@@ -851,3 +851,19 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
   Linux.
 - **0.2.36 publicada** (tag `v0.2.36`). Ponto de parada: medir a memória no app dele com a 0.2.36 e comparar com hoje
   (~590 MB de WebView2 com 4 workspaces); conferir o ditado "logo depois" ditando de verdade.
+
+## 2026-12-13 — 0.2.37 (primeira rodada no Linux do Paulo)
+
+- O Paulo migrou para o Linux: esta máquina é Fedora 45 KDE; a do trabalho também é Linux (`/home/ter02048`). Faltavam
+  bun e node aqui: o bun foi instalado em `~/.bun/bin` (pôr no PATH). O build do app (`cargo check -p atelier`) pede o
+  `atelier-mcp` compilado em `src-tauri/binaries/atelier-mcp-x86_64-unknown-linux-gnu` (copiar de `target/debug`).
+- Lista de 16 itens (13 trazidos de um MD da máquina do trabalho + 3 ditos na conversa); feitos na worktree
+  `proxima-versao`, sem commit, esperando o "fecha a versão" (ver a "Próxima versão" em PENDENCIAS.md).
+- Teste da tela no Linux sem Chrome: `bun run teste <pasta>` e o Firefox do sistema dirigido pelo `puppeteer-core`
+  (`browser: "firefox", executablePath: "/usr/bin/firefox"`), instalado num scratchpad fora do repo. Testados: mermaid
+  no .md e no .mmd, SVG relativo, comentar no PDF, zoom na barra, `tela estado`; pelo MCP de verdade: `trazer_arquivos`,
+  `esquema` e a recusa de status inventado.
+- Não testado na janela de verdade: o AppImage (tirar o MCP da imagem, o fontconfig sem COLRv1), os hooks do Antigravity
+  num `agy` de verdade (se o hook herda o ATELIER_SESSAO do terminal não está documentado), o robozinho no Windows.
+- "Fecha a versão" no mesmo dia: commit, versão 0.2.37, tag `v0.2.37`, push e CI. Worktree juntada no master e removida.
+  Ponto de parada: o Paulo confere no uso o AppImage (MCP no caminho fixo, emoji), os hooks do Antigravity e o robozinho no Windows.

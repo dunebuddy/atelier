@@ -25,8 +25,9 @@ total para o Claude via MCP**. Ele nasceu numa conversa de 2026-10-30, no posto 
   mensagens, MCP). No código, no banco (tabela `itens`, rota `{ v: "item" }`, `/api/itens`) e na pasta do disco
   (`<bancada>/itens/`) continua **item**, de propósito: renomear isso não muda nada para o Paulo e quebraria dados.
   As ferramentas do MCP se chamam `*_documento`; os nomes antigos (`ler_item`...) ainda são aceitos.
-- **Windows 11**, shell padrão PowerShell 7. A máquina tem Node 22, Bun 1.4, Rust/Cargo 1.96, git e gh (conta
-  GitHub `dunebuddy`).
+- **Máquinas:** desde dez/2026 o Paulo usa **Linux** (Fedora 45 KDE em casa; a do trabalho também é Linux), com bash.
+  O app ainda roda no Windows 11 (instalador), que continua alvo. No Fedora: Rust/Cargo, git e o Bun em `~/.bun/bin`;
+  sem Node e sem `gh` (o push precisa de credencial do GitHub, conta `dunebuddy`).
 
 ## Regras duras (valem aqui como no resto da máquina)
 

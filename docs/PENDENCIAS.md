@@ -59,6 +59,41 @@ Como usar:
 - Configurações → Integrações → Claude Code: instalar o MCP e marcar **Comando**.
 
 ## Feito
+- **0.2.37** (2026-12-13) · Lista trazida pelo Paulo em 2026-12-13
+  (os `nao_consigo` da máquina do trabalho, os Problemas #cc8a971 e #5d6723c da bancada MDB e o que ele notou no uso):
+  - **Mermaid no visualizador de arquivos** (#cc8a971): bloco ```mermaid dentro de `.md` e arquivo `.mmd`/`.mermaid`
+    sozinho (espécie nova `diagrama`, edita como texto). O desenho é feito no app e vai pronto para a moldura, que não
+    roda script (`src/mermaid.ts`, o mesmo do editor).
+  - **Imagem por caminho relativo no `.md`** (#5d6723c): não era o SVG, era qualquer imagem relativa. A moldura do Markdown
+    não tinha endereço de base; agora tem o da pasta do arquivo (`/api/ver/...`).
+  - **MCP do AppImage com caminho `/tmp/.mount_*`** (Gemini/Antigravity e qualquer agente): na abertura o app tira o
+    `atelier-mcp` da imagem para `~/.local/share/atelier/atelier-mcp` (só se mudou) e conserta os configs dos agentes
+    (MCP e hooks) que ficaram com o caminho da montagem (`integracoes::tirar_servidor_da_imagem`).
+  - **Queda do WebKit do AppImage com emoji COLRv1** (Fedora 45): dentro do AppImage, o app abre com um fontconfig que
+    esconde as fontes COLRv1 (o emoji sai em preto e branco); os programas abertos pelo atelier não herdam isso
+    (`sistema::fontes_sem_colrv1`). O contorno com FONTCONFIG_FILE no wrapper deixa de ser preciso.
+  - **"(histórico)" no nome do status**: o `esquema` dá os nomes limpos e uma lista `historico` à parte; gravar tira o
+    "(histórico)" colado e acha a opção sem olhar maiúsculas; status que não existe é recusado (a não ser com
+    `criar_opcoes: true`); ao abrir o banco, as opções falsas "X (histórico)" se juntam em X (`db::limpar_marca_historico`).
+  - **Trazer arquivos de fora da bancada**: ferramenta `trazer_arquivos` no MCP (copia para insumos/artefatos/rascunho,
+    sem sobrescrever, com nota).
+  - **Aba atual e zoom no `tela estado`**: linha "Aba atual (a que o Paulo está vendo agora)" e o zoom. Na barra de
+    título, o zoom fora de 100% aparece com − e +, e clicar no número volta a 100%.
+  - **Copiar segredo no checklist**: no painel Parâmetros, o valor no cofre ganha "Copiar" (sem mostrar) ao lado de
+    "Abrir no Cofre". (Revelar e copiar na tela do Cofre já existiam.)
+  - **Botão "abrir no navegador" no Linux**: passava pelo plugin do Tauri, que no AppImage chamava o `xdg-open` com o
+    ambiente da imagem. Agora vai pelo núcleo (`/api/abrir-url`, ambiente limpo), e os links das propriedades e do
+    editor também. A aba em branco da wiki do ADO é o site proibindo moldura: não tem conserto dentro do app.
+  - **Comentar em PDF**: o PDF ganha a camada de texto do pdf.js (selecionar), a caixinha de comentar embaixo e os
+    grifos; mesmo arquivo `.comentarios.json`, o agente lê e resolve pelo `comentarios` (`src/pdfComentarios.ts`).
+  - **Hooks do Antigravity**: instalar em Integrações põe um hook "atelier" em `~/.gemini/config/hooks.json`
+    (PreInvocation = trabalhando, Stop = terminou; o Antigravity não tem evento de "esperando você").
+  - **Hooks do Codex: "já tem outro notify"**: era o nosso, que o atelier não reconhecia na forma de lista. Se for mesmo
+    de outro programa, instalar troca (o antigo fica comentado no arquivo, e há backup).
+  - **Robozinho parado no Windows**: a animação respeitava o "menos movimento" do sistema (efeitos de animação
+    desligados no Windows); agora mexe sempre, e a pílula do agente também pisca.
+  - Já resolvidos antes (da lista): código só com dígitos em `criar_pasta`/`atualizar_documento`/`ler_documento`/`anotar`
+    (0.2.36, `db::id_por_numero`).
 - **0.2.36** (2026-11-27) · Pedidos do dia:
   - **Zoom no PDF e na imagem** (2026-11-27, pedido do Paulo: "abri um PDF e não tem como mudar o zoom"). Barrinha no
     canto de baixo (−, porcentagem, +, caber) e Ctrl+roda do mouse (e o pinçar do touchpad), com o ponto embaixo do

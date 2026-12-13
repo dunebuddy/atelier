@@ -32,6 +32,7 @@ const GUARDAR_PASSOS = 15;
 function podarJanelas(e: EstadoPainel): EstadoPainel {
   return {
     ...e,
+    novo: undefined,
     metades: e.metades.map((m) => ({
       ...m,
       janelas: m.janelas.map((j) => {
@@ -87,7 +88,8 @@ export function salvar(bancada: string, w: Workspaces) {
 /** Vai para o workspace (criando o do item, se ainda não existe: começa com o próprio item aberto). */
 export function abrir(w: Workspaces, chave: string, info?: InfoWorkspace): Workspaces {
   const id = itemDa(chave);
-  const estados = w.estados[chave] ? w.estados : { ...w.estados, [chave]: P.inicial(id != null ? { v: "item", id } : { v: "inicio" }) };
+  // nasce marcado como novo: o App troca pelo painel padrão (Configurações → Painel padrão), se houver
+  const estados = w.estados[chave] ? w.estados : { ...w.estados, [chave]: { ...P.inicial(id != null ? { v: "item", id } : { v: "inicio" }), novo: true } };
   return {
     ...w,
     ativo: chave,

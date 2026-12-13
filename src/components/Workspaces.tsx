@@ -4,6 +4,7 @@ import {
   Archive, ArchiveRestore, ChevronDown, ChevronRight, Cpu, GalleryHorizontalEnd, HardDrive, LayoutDashboard, LayoutPanelLeft, MemoryStick, PanelTop, Pencil, Power, Search, Trash2, X,
 } from "lucide-react";
 import { rotaDe } from "../painel";
+import type * as P from "../painel";
 import { api, BASE } from "../api";
 import { casaBusca, GERAL, InfoWorkspace, itemDa, porUso, sessoesDe, workspaceDaSessao, Workspaces } from "../workspaces";
 import { guardar, ler } from "../ui";
@@ -615,8 +616,10 @@ export function VisaoGeralWorkspaces({ ws, aoEscolher, aoFechar, fecharWs, renom
               </div>
               {/* esboço das metades e das janelas */}
               <div className="ws-esboco">
-                {e.metades.map((mt, mi) => (
-                  <div key={mi} className="ws-metade">
+                {(() => {
+                  // um grupo (painel) do workspace, com as janelas dele
+                  const grupo = (mt: (typeof e.metades)[number], mi: number) => (
+                  <div key={mi} className={`ws-metade${mt.escondida ? " escondida" : ""}`}>
                     <div className="ws-modo">{ICONE_MODO[mt.modo]}</div>
                     {mt.janelas.map((j) => {
                       const r = rotaDe(j);
@@ -631,7 +634,18 @@ export function VisaoGeralWorkspaces({ ws, aoEscolher, aoFechar, fecharWs, renom
                     })}
                     {mt.janelas.length === 0 && <div className="ws-janela vazia">vazio</div>}
                   </div>
-                ))}
+                  );
+                  // o arranjo: colunas lado a lado e linhas uma embaixo da outra, aninhadas como no painel
+                  const no = (n: P.No, k: string | number): React.ReactNode => {
+                    if ("g" in n) { const mi = e.metades.findIndex((x) => x.id === n.g); return mi >= 0 ? grupo(e.metades[mi], mi) : null; }
+                    return (
+                      <div key={k} className={`ws-divisao ${n.d}`}>
+                        {n.f.map((f, i) => <div key={i} className="ws-fatia" style={{ flex: n.t[i] }}>{no(f, i)}</div>)}
+                      </div>
+                    );
+                  };
+                  return e.arranjo ? no(e.arranjo, "raiz") : e.metades.map(grupo);
+                })()}
               </div>
               <div className={`ws-cartao-pe${aberto ? " vivo" : ""}`}>
                 <span>{aberto ? (k === ws.ativo ? "atual" : "aberto") : info.arquivado ? `arquivado em ${new Date(info.arquivado).toLocaleDateString("pt-BR")}` : "guardado"}</span>

@@ -27,7 +27,7 @@ total para o Claude via MCP**. Ele nasceu numa conversa de 2026-10-30, no posto 
   As ferramentas do MCP se chamam `*_documento`; os nomes antigos (`ler_item`...) ainda são aceitos.
 - **Máquinas:** desde dez/2026 o Paulo usa **Linux** (Fedora 45 KDE em casa; a do trabalho também é Linux), com bash.
   O app ainda roda no Windows 11 (instalador), que continua alvo. No Fedora: Rust/Cargo, git e o Bun em `~/.bun/bin`;
-  sem Node e sem `gh` (o push precisa de credencial do GitHub, conta `dunebuddy`).
+  sem Node. O `gh` está instalado e autenticado (conta `dunebuddy`) desde 2026-12-13.
 
 ## Regras duras (valem aqui como no resto da máquina)
 

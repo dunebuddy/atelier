@@ -103,6 +103,10 @@ pub struct Preferencias {
     /// tamanho da letra em % (100 = normal)
     #[serde(default = "cem")]
     pub zoom: u32,
+    /// o painel com que nasce o workspace novo (Configurações → Painel padrão): o modelo em JSON (o TOML não guarda
+    /// nulos, e o modelo é da tela); vazio = sem padrão, o workspace nasce só com o documento
+    #[serde(default)]
+    pub painel_padrao: String,
     #[serde(default)]
     pub backup: Backup,
     #[serde(default)]
@@ -208,6 +212,7 @@ impl Default for Preferencias {
             tema: tema_padrao(),
             idioma: idioma_padrao(),
             zoom: 100,
+            painel_padrao: String::new(),
             backup: Backup::default(),
             captura: Captura::default(),
             lixeira: LixeiraAuto::default(),

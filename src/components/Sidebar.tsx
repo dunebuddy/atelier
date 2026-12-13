@@ -20,6 +20,9 @@ export interface Navegacao {
   irPara: (i: number) => void;
 }
 
+/** Largura da barra fechada (Ctrl+B): só os ícones. */
+export const TRILHO = 52;
+
 export function Sidebar({
   visoes, esquema, rota, ir, bancadas, abrirConfig, trocarBancada, fechada, aoMudarVisoes, largura, setLargura,
 }: {
@@ -149,6 +152,7 @@ export function Sidebar({
       data-soltar-visao={v.id}
       onPointerDown={pegar(v)}
       className={`sb-item${rota.v === "visao" && rota.id === v.id ? " ativo" : ""}${sobre === v.id ? " soltar-antes" : ""}${arrastando === v.id ? " arrastando" : ""}`}
+      title={fechada ? `${v.nome}${contagens[v.id] != null ? ` (${contagens[v.id]})` : ""}` : undefined}
       onClick={() => { if (!acabouDeArrastar.current) ir({ v: "visao", id: v.id }); }}
     >
       <span className="tipo-chip">{v.icone}</span>
@@ -185,9 +189,10 @@ export function Sidebar({
   }, [bancadas?.ativa?.caminho]);
 
   return (
-    <aside className={`sidebar${fechada ? " fechada" : ""}`} style={{ width: largura, marginLeft: fechada ? -largura : undefined }}>
-      <div className="sb-alca" onMouseDown={arrastarBorda} title="Arraste para mudar a largura" />
-      {visaoFocada ? (
+    // fechada (Ctrl+B): vira uma trilha estreita só com os ícones (o nome aparece ao passar o mouse)
+    <aside className={`sidebar${fechada ? " trilho" : ""}`} style={{ width: fechada ? TRILHO : largura }}>
+      {!fechada && <div className="sb-alca" onMouseDown={arrastarBorda} title="Arraste para mudar a largura" />}
+      {visaoFocada && !fechada ? (
         <div className="sb-rolagem">
           <ArvoreVisao visao={visaoFocada} esquema={esquema} rota={rota} ir={ir} aoSair={() => setFocada(null)} aoMudarVisoes={aoMudarVisoes} />
         </div>
@@ -196,7 +201,7 @@ export function Sidebar({
         <button
           className={`sb-item sb-favoritos${rota.v === "consulta" && rota.filtro?.favoritos ? " ativo" : ""}`}
           style={{ marginTop: 6 }}
-          title="Os documentos com estrela, de todos os tipos"
+          title={fechada ? "Favoritos" : "Os documentos com estrela, de todos os tipos"}
           onClick={() => ir({ v: "consulta", titulo: "Favoritos", icone: "⭐", filtro: { favoritos: true } })}
         >
           <span className="sb-icone">⭐</span> <span className="sb-rotulo">Favoritos</span>
@@ -207,7 +212,7 @@ export function Sidebar({
             <button title="Nova consulta (SQL só de leitura)" onClick={() => ir({ v: "sql" })}><Plus size={14} /></button>
           </div>
           {consultas.map((c) => (
-            <button key={c.id} className={`sb-item${rota.v === "sql" && rota.id === c.id ? " ativo" : ""}`} title={c.sql} onClick={() => ir({ v: "sql", id: c.id })}>
+            <button key={c.id} className={`sb-item${rota.v === "sql" && rota.id === c.id ? " ativo" : ""}`} title={fechada ? c.nome : c.sql} onClick={() => ir({ v: "sql", id: c.id })}>
               <span className="tipo-chip">🔎</span>
               <span className="rotulo">{c.nome}</span>
             </button>
@@ -230,7 +235,7 @@ export function Sidebar({
                 >
                   {fechado ? <ChevronRight size={13} /> : <ChevronDown size={13} />} {g}
                 </button>
-                {!fechado && visoes.filter((v) => v.grupo === g).map(linha)}
+                {(!fechado || fechada) && visoes.filter((v) => v.grupo === g).map(linha)}
               </div>
             );
           })}
@@ -245,14 +250,14 @@ export function Sidebar({
           <span className="tipo-chip vazio" style={{ borderStyle: "solid" }}><Lock size={14} /></span>
           <span className="rotulo">Cofre</span>
         </button>
-        <button className={`sb-item${rota.v === "lixeira" ? " ativo" : ""}`} onClick={() => ir({ v: "lixeira" })} style={{ color: "var(--texto-3)" }}>
+        <button className={`sb-item${rota.v === "lixeira" ? " ativo" : ""}`} onClick={() => ir({ v: "lixeira" })} style={{ color: "var(--texto-3)" }} title="Lixeira">
           <span className="tipo-chip vazio" style={{ borderStyle: "solid" }}><Trash2 size={14} /></span>
           <span className="rotulo">Lixeira</span>
         </button>
       </div>
 
       <div className="sb-rodape">
-        <button className="bancada-atual" onClick={seletor.abrir} title="Trocar de bancada">
+        <button className="bancada-atual" onClick={seletor.abrir} title={fechada ? `Bancada ${bancadas?.ativa?.nome ?? ""}: trocar` : "Trocar de bancada"}>
           <span className="bancada-icone">{bancadas?.ativa?.nome.slice(0, 1).toUpperCase() ?? "?"}</span>
           <span className="rotulo">
             <span className="sobre">Bancada</span>

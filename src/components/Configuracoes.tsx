@@ -4,6 +4,7 @@ import { abrirNoNavegador, Agente, api, Bancada, Bancadas, Esquema, Integracoes,
 import { SecaoAutomacao, SecaoGeral } from "./Automacao";
 import { SecaoHooks, SecaoNotificacoes } from "./Avisos";
 import { SecaoAtalhos } from "./ConfigAtalhos";
+import { SecaoPainelPadrao } from "./ConfigPainel";
 import { procurarAtualizacao } from "./Atualizacao";
 import { avisar, falhou, Tema } from "../ui";
 import { abrirWorkspace } from "./Workspaces";
@@ -13,7 +14,7 @@ import { mudarPerguntarLink, perguntarLink } from "../linkTerminal";
 import { FONTE_PADRAO, guardarFonteTerminal, instalada, lerFonteTerminal, pilhaDeFontes, SUGESTOES } from "../fonteTerminal";
 
 // as do app (engrenagem da barra de título) e as da bancada aberta (botão no rodapé da barra lateral)
-export type SecaoConfig = "aparencia" | "geral" | "bancadas" | "integracoes" | "ditado" | "automacao" | "editor" | "terminal" | "atalhos" | "notificacoes" | "sobre" | "bancada" | "tipos";
+export type SecaoConfig = "aparencia" | "geral" | "bancadas" | "integracoes" | "ditado" | "automacao" | "editor" | "terminal" | "painel" | "atalhos" | "notificacoes" | "sobre" | "bancada" | "tipos";
 type Secao = SecaoConfig;
 
 const TEMAS: { id: Tema; nome: string; cores: string[] }[] = [
@@ -91,6 +92,7 @@ export function Configuracoes({
               {item("ditado", <Mic size={15} />, "Ditado")}
               {item("editor", <FileCode size={15} />, "Editor de arquivos")}
               {item("terminal", <SquareTerminal size={15} />, "Terminal")}
+              {item("painel", <LayoutPanelLeft size={15} />, "Painel padrão")}
               {item("atalhos", <Keyboard size={15} />, "Atalhos")}
               {item("notificacoes", <Bell size={15} />, "Notificações")}
               {item("automacao", <Timer size={15} />, "Automação")}
@@ -118,6 +120,7 @@ export function Configuracoes({
           {secao === "integracoes" && <><SecaoIntegracoes /><SecaoHooks /></>}
           {secao === "notificacoes" && <SecaoNotificacoes />}
           {secao === "ditado" && <SecaoDitado />}
+          {secao === "painel" && prefs && <SecaoPainelPadrao prefs={prefs} mudar={mudarPrefs} />}
           {secao === "atalhos" && prefs && <SecaoAtalhos prefs={prefs} mudar={mudarPrefs} />}
           {secao === "automacao" && prefs && <SecaoAutomacao prefs={prefs} mudar={mudarPrefs} />}
           {secao === "sobre" && (

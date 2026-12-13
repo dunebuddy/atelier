@@ -42,10 +42,10 @@ export const ATALHOS: DefAtalho[] = [
   { id: "mover-direita", dois: "Shift+→", nome: "Mover a janela para a direita", grupo: "Painel de trabalho", padrao: "Ctrl+Shift+PgDn", extras: ["Ctrl+Alt+Shift+→"], tags: "arrastar reordenar aba posição" },
   { id: "maximizar", dois: "J", nome: "Maximizar a janela com foco (de novo: voltar)", grupo: "Painel de trabalho", padrao: "Ctrl+Alt+Shift+J", tags: "aumentar janela grande cheia ampliar esconder metade espaço zoom painel" },
   { id: "zen", dois: "Z", nome: "Modo Zen: a janela com foco na tela toda", grupo: "Painel de trabalho", padrao: "F11", tags: "tela cheia foco concentrar distração fullscreen esconder tudo" },
-  { id: "dividir", dois: "\\", nome: "Dividir o painel em dois (de novo: juntar)", grupo: "Painel de trabalho", padrao: "Ctrl+\\", extras: ["Ctrl+Alt+\\"], tags: "split lado a lado duas metades" },
+  { id: "dividir", dois: "\\", nome: "Dividir o painel (com vários: esconder ou mostrar os outros)", grupo: "Painel de trabalho", padrao: "Ctrl+\\", extras: ["Ctrl+Alt+\\"], tags: "split lado a lado duas metades" },
   { id: "painel-0", nome: "Foco no painel 0 (esquerda)", grupo: "Painel de trabalho", padrao: "Ctrl+1", tags: "metade esquerda primeiro grupo" },
-  { id: "painel-1", nome: "Foco no painel 1 (direita)", grupo: "Painel de trabalho", padrao: "Ctrl+2", tags: "metade direita segundo grupo" },
-  { id: "trocar-metade", dois: "O", nome: "Trocar o foco de painel", grupo: "Painel de trabalho", padrao: "Ctrl+Alt+O", tags: "metade outro lado alternar" },
+  { id: "painel-1", nome: "Foco no painel 1 (o segundo)", grupo: "Painel de trabalho", padrao: "Ctrl+2", tags: "metade direita segundo grupo" },
+  { id: "trocar-metade", dois: "O", nome: "Foco no próximo painel", grupo: "Painel de trabalho", padrao: "Ctrl+Alt+O", tags: "metade outro lado alternar" },
   { id: "modo-abas", dois: "1", nome: "Modo abas", grupo: "Painel de trabalho", padrao: "Ctrl+Alt+1", tags: "layout tabs" },
   { id: "modo-tile", dois: "2", nome: "Modo tile", grupo: "Painel de trabalho", padrao: "Ctrl+Alt+2", tags: "layout grade mosaico" },
   { id: "modo-fita", dois: "3", nome: "Modo fita", grupo: "Painel de trabalho", padrao: "Ctrl+Alt+3", tags: "layout colunas rolagem niri" },
@@ -53,6 +53,8 @@ export const ATALHOS: DefAtalho[] = [
   { id: "empilhar", dois: "↓", nome: "Fita: empilhar embaixo da anterior", grupo: "Painel de trabalho", padrao: "Ctrl+Alt+↓", tags: "coluna juntar embaixo" },
   { id: "desempilhar", dois: "↑", nome: "Fita: tirar da coluna", grupo: "Painel de trabalho", padrao: "Ctrl+Alt+↑", tags: "coluna separar" },
   { id: "promover", dois: "Enter", nome: "Tile: virar a janela principal", grupo: "Painel de trabalho", padrao: "Ctrl+Alt+Enter", tags: "principal grande destaque" },
+  // sem tecla de fábrica: pela lista de ações (Ctrl+Shift+P); dá para pôr uma em Configurações → Atalhos
+  { id: "painel-padrao", nome: "Usar este painel como o padrão dos workspaces novos", grupo: "Workspaces", padrao: "", tags: "painel padrão modelo layout formato salvar definir começar workspace novo template" },
   { id: "visao-geral", dois: "W", nome: "Visão geral dos workspaces", grupo: "Workspaces", padrao: "Ctrl+R", extras: ["Ctrl+Shift+O"], tags: "workspaces recentes todos abertos overview trocar" },
   { id: "workspace-proximo", nome: "Próximo workspace aberto", grupo: "Workspaces", padrao: "Ctrl+Alt+PgDn", tags: "trocar workspace seguinte" },
   { id: "workspace-anterior", nome: "Workspace anterior", grupo: "Workspaces", padrao: "Ctrl+Alt+PgUp", tags: "trocar workspace anterior" },
@@ -146,7 +148,8 @@ function semAcento(s: string) {
 /** Aperta o atalho `id` de mentira: a lista de ações executa assim (cada ação já escuta o seu atalho). */
 export function dispararAtalho(id: string) {
   const c = combinacao(id);
-  if (!c) return;
+  // ação sem tecla (a lista de ações chama assim): quem faz escuta o evento
+  if (!c) { window.dispatchEvent(new CustomEvent("atelier:acao", { detail: id })); return; }
   const p = partes(c);
   const tecla = p[p.length - 1];
   const codigoDe = Object.fromEntries(Object.entries(CODIGOS).map(([k, v]) => [v, k]));

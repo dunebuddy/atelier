@@ -588,6 +588,8 @@ export interface Preferencias {
   idioma: string;
   /** tamanho da letra em % */
   zoom: number;
+  /** o painel com que nasce o workspace novo: o modelo em JSON (src/painelPadrao.ts); "" = sem padrão */
+  painel_padrao: string;
   backup: { ativo: boolean; intervalo_horas: number; manter: number };
   captura: { ativo: boolean; atalho: string; bandeja: boolean };
   /** janela e sistema (Configurações → Geral); fechar para a bandeja é captura.bandeja */

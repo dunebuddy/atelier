@@ -867,3 +867,35 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
   num `agy` de verdade (se o hook herda o ATELIER_SESSAO do terminal não está documentado), o robozinho no Windows.
 - "Fecha a versão" no mesmo dia: commit, versão 0.2.37, tag `v0.2.37`, push e CI. Worktree juntada no master e removida.
   Ponto de parada: o Paulo confere no uso o AppImage (MCP no caminho fixo, emoji), os hooks do Antigravity e o robozinho no Windows.
+
+## 2026-12-13 — painel flexível (worktree `painel-flexivel`, sem versão)
+- Pedido do Paulo: arrastar a aba para qualquer lado. Na borda direita ou esquerda do painel vira uma coluna nova; na
+  borda de baixo ou de cima, uma linha inteira; na borda de um painel aberto, divide aquele painel (em cima, embaixo,
+  ao lado); no meio dele, vira aba dele. E o Ctrl+B deixa só os ícones da barra lateral (trilho de 52 px), em vez de
+  esconder tudo.
+- **Modelo** (`src/painel.ts`): `metades` continua sendo a lista dos grupos (os "painéis" 0, 1, 2... do agente), agora
+  com `id`, e o novo `arranjo` é a árvore `{ g } | { d: "h"|"v", f, t }`. `normalizar` deixa as metades na ordem de
+  leitura da árvore (o número do painel segue o que se vê) e limpa a árvore (sem divisão de um filho, sem divisão
+  dentro de outra na mesma direção). O estado antigo (duas metades e `divisao`) vira árvore em `restaurar`.
+  `geometria` calcula os retângulos e as alças; `soltar(e, id, destino)` faz o arrastar; grupo que fica vazio pelo
+  arrastar some (`fecharGrupo` também pelo menu da aba e pelo painel vazio). Ctrl+\ com vários painéis esconde
+  todos menos o 0. `juntar` junta todos num.
+- **Tela** (`Painel.tsx`): o destino sai da posição do ponteiro (faixas de 14 px na borda do painel; 28% da borda de
+  um grupo divide; meio vira aba; faixa de abas como antes), com uma prévia de onde cai; o destino é recalculado no
+  soltar (arrasto rápido). Alças entre todos os irmãos, em pé e deitadas.
+- MCP `tela`: descrição fala em painéis 0, 1, 2...; `estado` diz onde fica cada painel (esquerda/direita, em
+  cima/embaixo, com porcentagens); `painel` com número que não existe cria um à direita.
+- Visão geral dos workspaces desenha o arranjo. Teste: script em bun com os casos do modelo e arrastar de verdade no
+  Firefox sem janela (coluna, divisão embaixo, linha inteira, alça, Ctrl+B).
+- **Ponto de parada:** o Paulo testar na worktree (`bun run tauri dev` dentro de `.claude/worktrees/painel-flexivel`)
+  antes de juntar na `master`. Não foi testado com terminal de verdade dentro de um painel dividido em linha.
+- **Painel padrão** (mesmo dia, pedido do Paulo: "quando eu começo, eu sempre gosto que venha o documento e um
+  agente"). Workspace novo nasce de um modelo (`src/painelPadrao.ts`): grupos com abas-"peça" (documento do
+  workspace, visão pelo nome, documento pelo código, pasta do workspace em lista ou árvore, terminal com agente ou
+  shell, e o resto como rota: Início, Cofre, Favoritos, Lixeira, site) e o arranjo. Guardado na preferência
+  `painel_padrao` (JSON em texto no `config.toml`, vale para todas as bancadas). Ctrl+Shift+P → "Usar este painel
+  como o padrão" (ação sem tecla: `dispararAtalho` sem combinação manda `atelier:acao`), com desfazer no aviso.
+  Configurações → Painel padrão monta e edita (abas, ordem, a que fica à frente, modo, dividir, tirar painel, foco).
+  O `W.abrir` marca o estado como `novo`; o App monta o modelo se o painel continua intocado (só a aba com que
+  nasceu). Workspace aberto pelo agente que já abriu outra coisa nele fica como está.
+

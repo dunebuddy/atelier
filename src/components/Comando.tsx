@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Mic, RotateCcw, Sparkles, Square, X } from "lucide-react";
 import { AgenteCli, api, Bancadas, Visao } from "../api";
 import { bate, combinacao } from "../atalhos";
+import * as P from "../painel";
 import { janelaAtiva, rotaDe } from "../painel";
 import { abrir, avisar, guardar, ler, Rota } from "../ui";
 import { BotaoDitado } from "./Ditado";
@@ -38,7 +39,6 @@ export interface PedidoTela {
   agente?: string;
 }
 
-const LADOS = ["esquerda", "direita"];
 
 function descreverRota(r: Rota): string {
   switch (r.v) {
@@ -50,6 +50,14 @@ function descreverRota(r: Rota): string {
     case "site": return `site ${r.url}`;
     default: return r.v;
   }
+}
+
+/** Onde um painel fica, em palavras e porcentagens (num quadrado de 1000 × 1000). */
+function ondeFica(r: P.Retangulo): string {
+  const [x0, x1, y0, y1] = [r.x / 10, (r.x + r.w) / 10, r.y / 10, (r.y + r.h) / 10].map(Math.round);
+  const h = x0 <= 1 && x1 >= 99 ? "largura toda" : x0 <= 1 ? "esquerda" : x1 >= 99 ? "direita" : "meio";
+  const v = y0 <= 1 && y1 >= 99 ? "" : y0 <= 1 ? ", em cima" : y1 >= 99 ? ", embaixo" : ", no meio da altura";
+  return `${h}${v}: x ${x0}–${x1}%, y ${y0}–${y1}%`;
 }
 
 /** O que está na tela, em texto, para o agente saber onde o usuário está. */
@@ -64,17 +72,20 @@ export function descreverTela(ws: W.Workspaces, bancadas: Bancadas | null, visoe
   const e = ws.estados[ws.ativo];
   if (e) {
     const ativa = janelaAtiva(e);
-    // painéis numerados (0 = esquerda, 1 = direita) e cada janela com o id dela: o agente fecha/foca pelo id e abre
-    // no painel certo (tela: fechar/focar com janela, abrir com painel)
+    // painéis numerados (0, 1, 2... na ordem de leitura) e cada janela com o id dela: o agente fecha/foca pelo id e
+    // abre no painel certo (tela: fechar/focar com janela, abrir com painel)
     // a aba que o Paulo está olhando ("esse aqui"): a janela ativa do painel com o foco
     if (ativa) {
       const m = e.metades.findIndex((x) => x.janelas.some((j) => j.id === ativa.id));
       l.push(`Aba atual (a que o Paulo está vendo agora): janela "${ativa.id}" no painel ${m}: "${ativa.titulo ?? "…"}" — ${descreverRota(rotaDe(ativa))}.`);
     } else l.push("Aba atual: nenhuma (painel vazio).");
-    l.push(`Painéis: ${e.metades.length} (0 = esquerda${e.metades.length > 1 ? ", 1 = direita" : ""}); foco no painel ${e.foco}.`);
+    l.push(`Painéis: ${e.metades.length} (numerados na ordem de leitura, de cima para baixo e da esquerda para a direita); foco no painel ${e.foco}.`);
+    // onde cada painel fica, como se todos estivessem à vista
+    const geo = e.arranjo ? P.geometria(e.arranjo, { x: 0, y: 0, w: 1000, h: 1000 }, () => true, 0).grupos : null;
     e.metades.forEach((m, i) => {
       const js = m.janelas.map((j, pos) => `posição ${pos + 1}, janela "${j.id}"${j.id === ativa?.id ? " [em foco]" : ""}${j.fixada ? " [fixada]" : ""}${j.id === e.expandida ? " [expandida]" : ""}: "${j.titulo ?? "…"}" — ${descreverRota(rotaDe(j))}`);
-      l.push(`Painel ${i}${e.metades.length > 1 ? ` (${LADOS[i]})` : ""}${m.escondida ? " [escondido pelo Paulo]" : ""}, modo ${m.modo}: ${js.length ? js.join(" · ") : "vazio"}.`);
+      const r = m.id ? geo?.get(m.id) : undefined;
+      l.push(`Painel ${i}${e.metades.length > 1 && r ? ` (${ondeFica(r)})` : ""}${m.escondida ? " [escondido pelo Paulo]" : ""}, modo ${m.modo}: ${js.length ? js.join(" · ") : "vazio"}.`);
     });
   }
   l.push(`Zoom (tamanho da letra): ${zoom}%${zoom === 100 ? " (o normal)" : ""}.`);

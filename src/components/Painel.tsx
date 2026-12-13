@@ -40,6 +40,10 @@ type Mudar = (f: (e: EstadoPainel) => EstadoPainel) => void;
 
 // faixa de abas colada, da altura de uma linha (como a do VS Code)
 const CABECA = 35;
+/** Largura da faixa na borda do painel que, arrastando uma aba, cria coluna (esquerda, direita) ou linha inteira
+ *  (embaixo; em cima é mais fina, para não brigar com as abas do topo). */
+const FAIXA = 14;
+const FAIXA_CIMA = 10;
 // entre as metades, só uma linha fina
 const VAO = 1;
 
@@ -57,12 +61,12 @@ function SeletorModo({ modo, aoEscolher }: { modo: Modo; aoEscolher: (m: Modo) =
   const atual = MODOS.find((x) => x.id === modo) ?? MODOS[0];
   return (
     <span className="seletor-modo">
-      <button className="btn-icone" title={`Arrumação desta metade: ${atual.nome}`} onClick={pop.abrir}>
+      <button className="btn-icone" title={`Arrumação deste painel: ${atual.nome}`} onClick={pop.abrir}>
         {atual.icone}<ChevronDown size={12} />
       </button>
       {pop.ancora && (
         <Popover ancora={pop.ancora} aoFechar={pop.fechar} largura={290}>
-          <div className="menu-rotulo">Arrumar as janelas desta metade</div>
+          <div className="menu-rotulo">Arrumar as janelas deste painel</div>
           {MODOS.map((x) => (
             <button key={x.id} className="menu-item" onClick={() => { aoEscolher(x.id); pop.fechar(); }} style={x.id === modo ? { fontWeight: 600 } : undefined}>
               {x.icone} <span style={{ flex: 1 }}>{x.nome}</span> <kbd>{x.atalho}</kbd>
@@ -122,18 +126,15 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
     return () => obs.disconnect();
   }, []);
 
-  // a direita escondida (Ctrl+\) fica montada, só sem lugar na tela
+  // os grupos escondidos (Ctrl+\) ficam montados, só sem lugar na tela
   const duas = P.duasVisiveis(estado);
-  const escondida = (mi: number) => mi === 1 && !!estado.metades[1]?.escondida;
-  // expandida: a metade dela fica com 85% e a outra continua à vista, espremida
+  // expandida: o grupo dela fica com 85% em cada divisão do caminho e os outros continuam à vista, espremidos
   const miExpandida = estado.expandida ? P.acharJanela(estado, estado.expandida)?.mi ?? null : null;
-  const divisao = duas && miExpandida != null ? (miExpandida === 0 ? P.EXPANDIR : 1 - P.EXPANDIR) : estado.divisao;
-  const retMetade = (mi: number): P.Retangulo => {
-    if (escondida(mi)) return { x: tam.w, y: 0, w: 0, h: tam.h };
-    if (!duas) return { x: 0, y: 0, w: tam.w, h: tam.h };
-    const corte = Math.round(tam.w * divisao);
-    return mi === 0 ? { x: 0, y: 0, w: corte, h: tam.h } : { x: corte + VAO, y: 0, w: tam.w - corte - VAO, h: tam.h };
-  };
+  const arranjo = estado.arranjo ?? { g: estado.metades[0]?.id ?? "" };
+  const geo = P.geometria(arranjo, { x: 0, y: 0, w: tam.w, h: tam.h }, (g) => !estado.metades.find((m) => m.id === g)?.escondida, VAO,
+    duas && miExpandida != null ? estado.metades[miExpandida]?.id : null);
+  const escondida = (mi: number) => !geo.grupos.has(estado.metades[mi]?.id ?? "");
+  const retMetade = (mi: number): P.Retangulo => geo.grupos.get(estado.metades[mi]?.id ?? "") ?? { x: tam.w, y: 0, w: 0, h: tam.h };
   const corpoDe = (mi: number): P.Retangulo => {
     const m = retMetade(mi);
     return { x: m.x, y: m.y + CABECA, w: m.w, h: m.h - CABECA };
@@ -166,11 +167,16 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
   const todas = estado.metades.flatMap((m, mi) => m.janelas.map((j) => ({ j, mi })));
   todas.sort((a, b) => (a.j.id < b.j.id ? -1 : 1));
 
-  const arrastarDivisao = (e: React.MouseEvent) => {
+  // alça entre dois grupos (coluna com coluna, linha com linha): arrastar muda o tamanho dos dois
+  const arrastarAlca = (a: P.Alca) => (e: React.MouseEvent) => {
     e.preventDefault();
-    const x0 = caixa.current!.getBoundingClientRect().left;
-    const mover = (ev: MouseEvent) => mudar((s) => P.mudarDivisao(s, (ev.clientX - x0) / tam.w));
-    const soltar = () => { window.removeEventListener("mousemove", mover); window.removeEventListener("mouseup", soltar); };
+    const cr = caixa.current!.getBoundingClientRect();
+    const mover = (ev: MouseEvent) => {
+      const pos = a.d === "h" ? ev.clientX - cr.left : ev.clientY - cr.top;
+      mudar((s) => P.moverAlca(s, a.caminho, a.i, (pos - a.inicio) / a.total));
+    };
+    const soltar = () => { window.removeEventListener("mousemove", mover); window.removeEventListener("mouseup", soltar); document.body.classList.remove("redimensionando", "redimensionando-v"); };
+    document.body.classList.add(a.d === "h" ? "redimensionando" : "redimensionando-v");
     window.addEventListener("mousemove", mover);
     window.addEventListener("mouseup", soltar);
   };
@@ -186,7 +192,45 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
 
   // Arrastar janela por eventos de ponteiro, não pelo arrastar HTML5: no app instalado (WebView2) o soltar de
   // arquivos do sistema que o Tauri liga bloqueia o arrastar HTML5 dentro da página ("não pode soltar").
-  // Alvos marcados com data-soltar-metade (+ data-soltar-antes numa aba; data-soltar-chave é o realce).
+  // Na faixa de abas (data-soltar-metade, + data-soltar-antes numa aba; data-soltar-chave é o realce) a janela vira
+  // aba ali; nas faixinhas da borda do painel (data-soltar-borda) vira coluna ou linha inteira; no corpo de um grupo,
+  // pelo lugar: perto de uma borda divide o grupo para aquele lado, no meio vira aba dele. A prévia mostra onde cai.
+  const [previa, setPrevia] = useState<P.Retangulo | null>(null);
+  const destinoEm = (cx: number, cy: number, origem: string): { d: P.Destino; previa: P.Retangulo | null } | null => {
+    const cr = caixa.current!.getBoundingClientRect();
+    const x = cx - cr.left, y = cy - cr.top;
+    if (x < 0 || y < 0 || x > cr.width || y > cr.height) return null;
+    const el = document.elementFromPoint(cx, cy);
+    // a borda pela posição (as faixinhas só aparecem depois que o arrasto começa; um arrasto rápido chega antes)
+    const borda: P.Lado | undefined = x < FAIXA ? "esq" : x > cr.width - FAIXA ? "dir" : y < FAIXA_CIMA ? "cima" : y > cr.height - FAIXA ? "baixo" : undefined;
+    if (borda) {
+      const f = 0.3;
+      const pr = borda === "esq" ? { x: 0, y: 0, w: tam.w * f, h: tam.h } : borda === "dir" ? { x: tam.w * (1 - f), y: 0, w: tam.w * f, h: tam.h }
+        : borda === "cima" ? { x: 0, y: 0, w: tam.w, h: tam.h * f } : { x: 0, y: tam.h * (1 - f), w: tam.w, h: tam.h * f };
+      return { d: { t: "borda", lado: borda }, previa: pr };
+    }
+    const t = el?.closest<HTMLElement>("[data-soltar-metade]");
+    if (t && caixa.current!.contains(t)) return { d: { t: "aba", mi: Number(t.dataset.soltarMetade), antes: t.dataset.soltarAntes }, previa: null };
+    const mi = estado.metades.findIndex((_, i) => {
+      const r = retMetade(i);
+      return !escondida(i) && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+    });
+    if (mi < 0) return null;
+    const r = retMetade(mi);
+    const corpo = { x: r.x, y: r.y + CABECA, w: r.w, h: r.h - CABECA };
+    const fx = (x - corpo.x) / corpo.w, fy = (y - corpo.y) / corpo.h;
+    const dist: [P.Lado, number][] = [["esq", fx], ["dir", 1 - fx], ["cima", fy], ["baixo", 1 - fy]];
+    const [lado, perto] = dist.reduce((a, b) => (b[1] < a[1] ? b : a));
+    const sozinha = estado.metades[mi].janelas.length === 1 && estado.metades[mi].janelas[0].id === origem;
+    if (perto < 0.28) {
+      if (sozinha) return null; // a única janela do grupo, na borda dele mesmo: não muda nada
+      const pr = lado === "esq" ? { ...r, w: r.w / 2 } : lado === "dir" ? { ...r, x: r.x + r.w / 2, w: r.w / 2 }
+        : lado === "cima" ? { ...r, h: r.h / 2 } : { ...r, y: r.y + r.h / 2, h: r.h / 2 };
+      return { d: { t: "lado", mi, lado }, previa: pr };
+    }
+    if (sozinha) return null;
+    return { d: { t: "aba", mi }, previa: r };
+  };
   const fantasma = useRef<HTMLDivElement>(null);
   const posFantasma = useRef({ x: 0, y: 0 });
   const pegar = (j: Janela) => (e: React.PointerEvent<HTMLElement>) => {
@@ -195,9 +239,10 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
     const el = e.currentTarget;
     const { pointerId: pid, clientX: x0, clientY: y0 } = e;
     let ativo = false;
-    let alvo: { mi: number; antes?: string } | null = null;
+    let alvo: P.Destino | null = null;
     // fora da janela do atelier: soltar ali destaca a aba numa janelinha (terminal não destaca)
     let fora = false;
+    let ultimoPonto: { x: number; y: number } | null = null;
     // (de dentro de uma janela destacada, não: ela já é a janela separada)
     const podeSair = P.rotaDe(j).v !== "terminal" && !ROTA_SOLTA;
     const mover = (ev: PointerEvent) => {
@@ -214,10 +259,12 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
       if (fantasma.current) fantasma.current.style.transform = `translate(${ev.clientX + 12}px, ${ev.clientY + 10}px)`;
       fora = podeSair && (ev.clientX < 0 || ev.clientY < 0 || ev.clientX >= window.innerWidth || ev.clientY >= window.innerHeight);
       fantasma.current?.classList.toggle("fora", fora);
-      const t = fora ? null : document.elementFromPoint(ev.clientX, ev.clientY)?.closest<HTMLElement>("[data-soltar-metade]");
-      const dentro = !!t && !!caixa.current?.contains(t);
-      alvo = dentro ? { mi: Number(t.dataset.soltarMetade), antes: t.dataset.soltarAntes } : null;
-      setSobre(dentro ? t.dataset.soltarChave ?? null : null);
+      const achado = fora ? null : destinoEm(ev.clientX, ev.clientY, j.id);
+      ultimoPonto = { x: ev.clientX, y: ev.clientY };
+      alvo = achado?.d ?? null;
+      setPrevia(achado?.previa ?? null);
+      const t = achado && !achado.previa ? document.elementFromPoint(ev.clientX, ev.clientY)?.closest<HTMLElement>("[data-soltar-chave]") : null;
+      setSobre(t?.dataset.soltarChave ?? (achado?.d.t === "borda" ? `b-${achado.d.lado}` : null));
     };
     const fim = (soltar: boolean) => {
       window.removeEventListener("pointermove", mover);
@@ -232,12 +279,19 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
       setTimeout(() => window.removeEventListener("click", engolir, true), 0);
       setArrastando(null);
       setSobre(null);
+      setPrevia(null);
       const a = alvo;
       if (soltar && fora) destacar(j, { x: ultimo.x, y: ultimo.y });
-      else if (soltar && a) mudar((s) => P.mover(s, j.id, a.mi, a.antes));
+      else if (soltar && a) mudar((s) => P.soltar(s, j.id, a));
     };
     const ultimo = { x: 0, y: 0 };
-    const aoSoltar = (ev: PointerEvent) => { if (ev.pointerId === pid) { ultimo.x = ev.screenX; ultimo.y = ev.screenY; fim(true); } };
+    const aoSoltar = (ev: PointerEvent) => {
+      if (ev.pointerId !== pid) return;
+      ultimo.x = ev.screenX; ultimo.y = ev.screenY;
+      // soltou num ponto que o último movimento não viu: o destino é o de onde soltou
+      if (ativo && !fora && (ultimoPonto?.x !== ev.clientX || ultimoPonto?.y !== ev.clientY)) alvo = destinoEm(ev.clientX, ev.clientY, j.id)?.d ?? alvo;
+      fim(true);
+    };
     const aoCancelar = (ev: PointerEvent) => { if (ev.pointerId === pid) fim(false); };
     const aoTecla = (ev: KeyboardEvent) => { if (ev.key === "Escape" && ativo) { ev.stopPropagation(); fim(false); } };
     window.addEventListener("pointermove", mover);
@@ -292,12 +346,12 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
           <div
             key={`cab${mi}`}
             className={`metade-cabeca${focada ? " focada" : ""}${duas ? " dividido" : ""}${sobre === `m${mi}` ? " soltar" : ""}${maxi ? " maximizada" : ""}`}
-            style={{ left: r.x, width: r.w, height: CABECA, display: (maxi && !focada) || escondida(mi) ? "none" : undefined }}
+            style={{ left: r.x, top: r.y, width: r.w, height: CABECA, display: (maxi && !focada) || escondida(mi) ? "none" : undefined }}
             {...alvo(`m${mi}`, mi)}
             onMouseDown={() => !focada && mudar((s) => P.focar(s, mi))}
           >
             {m.janelas.length > 1 && (
-              <button className="btn-icone botao-abas" title="Todas as abas desta metade" onClick={(e) => setListaAbas({ ancora: e.currentTarget, mi })}>
+              <button className="btn-icone botao-abas" title="Todas as abas deste painel" onClick={(e) => setListaAbas({ ancora: e.currentTarget, mi })}>
                 <List size={15} />
               </button>
             )}
@@ -343,11 +397,15 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
             )}
             <SeletorModo modo={m.modo} aoEscolher={(x) => mudar((s) => P.mudarModo(s, mi, x))} />
             <BotaoTerminal />
-            {(duas ? mi === 1 : mi === 0) && (
+            <button className="btn-icone" title="Dividir: abre um painel vazio à direita deste (ou arraste uma aba para a borda de um painel)"
+              onClick={() => mudar((s) => P.dividirAqui(s, mi, "dir"))}>
+              <Columns2 size={15} />
+            </button>
+            {mi === 0 && estado.metades.length > 1 && (
               <button className="btn-icone"
-                title={`${duas ? "Esconder a metade da direita (as janelas ficam lá)" : estado.metades.length > 1 ? "Mostrar a metade da direita" : "Dividir o painel em dois"} (${combinacao("dividir")})`}
+                title={`${P.haEscondidos(estado) ? "Mostrar os outros painéis" : "Esconder os outros painéis (as janelas ficam lá)"} (${combinacao("dividir")})`}
                 onClick={() => mudar(P.dividir)}>
-                {duas ? <PanelRightClose size={15} /> : estado.metades.length > 1 ? <PanelRightOpen size={15} /> : <Columns2 size={15} />}
+                {P.haEscondidos(estado) ? <PanelRightOpen size={15} /> : <PanelRightClose size={15} />}
               </button>
             )}
           </div>
@@ -360,19 +418,27 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
         </button>
       )}
 
-      {duas && !maxi && miExpandida == null && <div className="alca-painel" title="Arraste para mudar o tamanho das metades" style={{ left: retMetade(0).w - 3, width: 7 }} onMouseDown={arrastarDivisao} />}
+      {!maxi && geo.alcas.map((a) => (
+        <div key={`alca-${a.caminho.join(".")}-${a.i}`} className={`alca-painel${a.d === "v" ? " horizontal" : ""}`}
+          title="Arraste para mudar o tamanho"
+          style={a.d === "h" ? { left: a.r.x - 3, top: a.r.y, width: 7, height: a.r.h, bottom: "auto" } : { left: a.r.x, top: a.r.y - 3, width: a.r.w, height: 7, bottom: "auto" }}
+          onMouseDown={arrastarAlca(a)} />
+      ))}
 
       {estado.metades.map((m, mi) =>
         m.modo === "tile" && m.janelas.length > 1 && !maxi && miExpandida !== mi && !escondida(mi) ? (
-          <div key={`prop${mi}`} className="alca-painel" style={{ left: corpoDe(mi).x + corpoDe(mi).w * m.proporcao - 3, top: CABECA, width: 6, bottom: 0 }} onMouseDown={arrastarProporcao(mi)} />
+          <div key={`prop${mi}`} className="alca-painel" style={{ left: corpoDe(mi).x + corpoDe(mi).w * m.proporcao - 3, top: corpoDe(mi).y, width: 6, height: corpoDe(mi).h, bottom: "auto" }} onMouseDown={arrastarProporcao(mi)} />
         ) : null,
       )}
 
       {estado.metades.map((m, mi) =>
         !m.janelas.length && !maxi && !escondida(mi) ? (
-          <div key={`vazia${mi}`} className="metade-vazia" style={{ left: corpoDe(mi).x, top: CABECA, width: corpoDe(mi).w, bottom: 0 }}
-            onMouseDown={() => mudar((s) => P.focar(s, mi))} {...alvo(`m${mi}`, mi)}>
-            Metade vazia. Clique aqui e escolha uma visão na barra ao lado, use {combinacao("busca")}, abra um terminal ou arraste uma aba para cá.
+          <div key={`vazia${mi}`} className="metade-vazia" style={{ left: corpoDe(mi).x, top: corpoDe(mi).y, width: corpoDe(mi).w, height: corpoDe(mi).h, bottom: "auto" }}
+            onMouseDown={() => mudar((s) => P.focar(s, mi))}>
+            <div>Painel vazio. Clique aqui e escolha uma visão na barra ao lado, use {combinacao("busca")}, abra um terminal ou arraste uma aba para cá.</div>
+            {estado.metades.length > 1 && (
+              <button className="btn" onMouseDown={(e) => e.stopPropagation()} onClick={() => mudar((s) => P.fecharGrupo(s, mi))}><X size={13} /> Fechar este painel</button>
+            )}
           </div>
         ) : null,
       )}
@@ -445,16 +511,12 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
         );
       })}
 
-      {arrastando && !duas && (
-        <div className={`soltar-metade${sobre === "nova" ? " sobre" : ""}`} style={{ left: tam.w / 2, top: CABECA, width: tam.w / 2, bottom: 0 }}
-          {...alvo("nova", 1)}>
-          Solte aqui para abrir na metade da direita
-        </div>
-      )}
-      {arrastando && duas && estado.metades.map((_, mi) => (
-        <div key={`zona${mi}`} className={`soltar-metade${sobre === `z${mi}` ? " sobre" : ""}`} style={{ left: corpoDe(mi).x, top: CABECA, width: corpoDe(mi).w, bottom: 0 }}
-          {...alvo(`z${mi}`, mi)} />
+      {/* arrastando uma aba: as faixinhas da borda do painel (coluna ou linha inteira) e a prévia de onde ela cai */}
+      {arrastando && !maxi && (["esq", "dir", "cima", "baixo"] as P.Lado[]).map((l) => (
+        <div key={`borda-${l}`} data-soltar-borda={l} className={`soltar-borda ${l}${sobre === `b-${l}` ? " sobre" : ""}`}
+          title={l === "esq" ? "Coluna nova à esquerda" : l === "dir" ? "Coluna nova à direita" : l === "cima" ? "Linha inteira em cima" : "Linha inteira embaixo"} />
       ))}
+      {arrastando && previa && <div className="soltar-previa" style={{ left: previa.x, top: previa.y, width: previa.w, height: previa.h }} />}
 
       {janelaArrastada && createPortal(
         <div className="aba-fantasma" ref={fantasma} style={{ transform: `translate(${posFantasma.current.x + 12}px, ${posFantasma.current.y + 10}px)` }}>
@@ -466,7 +528,7 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
 
       {listaAbas && estado.metades[listaAbas.mi] && (
         <Popover ancora={listaAbas.ancora} aoFechar={() => setListaAbas(null)} largura={300}>
-          <div className="menu-rotulo">Abas desta metade</div>
+          <div className="menu-rotulo">Abas deste painel</div>
           {estado.metades[listaAbas.mi].janelas.map((j) => {
             const ativa = j.id === estado.metades[listaAbas.mi].ativa;
             return (
@@ -500,12 +562,20 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
                     <ExternalLink size={14} /> Destacar
                   </button>
                 )}
-                <button className="menu-item" onClick={doMenu(P.moverParaOutraMetade)}>
-                  <Columns2 size={14} /> {estado.metades.length > 1 ? "Mover para a outra metade" : "Mover para a metade da direita"}
+                <button className="menu-item" onClick={doMenu((s, id, mi) => P.soltar(s, id, { t: "lado", mi, lado: "dir" }))}>
+                  <Columns2 size={14} /> Abrir num painel à direita
+                </button>
+                <button className="menu-item" onClick={doMenu((s, id, mi) => P.soltar(s, id, { t: "lado", mi, lado: "baixo" }))}>
+                  <Rows2 size={14} /> Abrir num painel embaixo
                 </button>
                 {estado.metades.length > 1 && (
-                  <button className="menu-item" onClick={doMenu((s) => P.juntar(s))}>
-                    <ArrowLeftToLine size={14} /> Juntar as metades (a direita vem para cá)
+                  <button className="menu-item" onClick={doMenu(P.moverParaOutraMetade)}>
+                    <ChevronRight size={14} /> Mover para o próximo painel
+                  </button>
+                )}
+                {estado.metades.length > 1 && (
+                  <button className="menu-item" onClick={doMenu((s, _id, mi) => P.juntar(s, mi))}>
+                    <ArrowLeftToLine size={14} /> Juntar todos os painéis neste
                   </button>
                 )}
                 {!j?.fixada && (
@@ -514,8 +584,13 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
                   </button>
                 )}
                 <button className="menu-item" onClick={doMenu(P.fecharOutras)}>
-                  <X size={14} /> Fechar as outras desta metade (menos as fixadas)
+                  <X size={14} /> Fechar as outras deste painel (menos as fixadas)
                 </button>
+                {estado.metades.length > 1 && (
+                  <button className="menu-item" onClick={doMenu((s, _id, mi) => P.fecharGrupo(s, mi))}>
+                    <X size={14} /> Fechar este painel (as janelas vão para o vizinho)
+                  </button>
+                )}
               </>
             );
           })()}

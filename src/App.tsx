@@ -21,6 +21,7 @@ import "./moldura";
 import { Sidebar, type Navegacao } from "./components/Sidebar";
 import { cliqueNoOutro, Contexto, PainelTrabalho } from "./components/Painel";
 import * as P from "./painel";
+import { capturar, escreverModelo, lerModelo, montar } from "./painelPadrao";
 import { EstadoPainel, janelaAtiva, rotaDe } from "./painel";
 import { avisar, falhou, guardar, ler, passoZoom, Rota, Tema } from "./ui";
 import { AposentarWorkspace } from "./components/Aposentar";
@@ -154,6 +155,66 @@ export default function App() {
   }, [irAoAgente]);
   // terminal e agente nascem na pasta do workspace: a do item (criada na hora, se ainda não tem) ou a raiz da bancada
   const wsAtivo = ws?.ativo;
+  const pastaDe = useCallback((chave: string) => async () => {
+    const id = W.itemDa(chave);
+    return id != null ? (await api.criarPasta(id)).pasta : bancadaAtual ?? undefined;
+  }, [bancadaAtual]);
+
+  // workspace que acabou de nascer: monta o painel padrão (Configurações → Painel padrão), se houver um. Se alguém
+  // mexeu no painel antes de montar (o agente abriu algo nele), fica o que está.
+  const novoAgora = wsAtivo && ws?.estados[wsAtivo]?.novo ? wsAtivo : null;
+  useEffect(() => {
+    if (!novoAgora || !prefs || !visoes) return;
+    const k = novoAgora;
+    const antes = wsRef.current?.estados[k];
+    const modelo = lerModelo(prefs.painel_padrao);
+    const tirarMarca = () => mudarDe(k)((s) => (s.novo ? { ...s, novo: undefined } : s));
+    if (!modelo || !antes) { tirarMarca(); return; }
+    montar(modelo, {
+      itemDoWorkspace: W.itemDa(k),
+      pastaDoWorkspace: pastaDe(k),
+      visoes,
+      idsDe: async (cods) => new Map((await api.resumos(cods)).map((r) => [r.codigo, r.id])),
+      terminal: rotaTerminal,
+    }).then((e) => mudarDe(k)((s) => {
+      // intocado: ainda só a aba com que nasceu (o título dela pode ter chegado), sem ter navegado
+      const so = s.metades.length === 1 && s.metades[0].janelas.length === 1 ? s.metades[0].janelas[0] : null;
+      const nasceu = antes.metades[0]?.janelas[0];
+      const intocado = !!so && !!nasceu && so.hist.length === 1 && P.chaveRota(so.hist[0]) === P.chaveRota(nasceu.hist[0]);
+      return intocado ? e : { ...s, novo: undefined };
+    }))
+      .catch((e) => { tirarMarca(); falhou(e); });
+  }, [novoAgora, !!prefs, !!visoes]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Ctrl+Shift+P → "Usar este painel como o padrão": o formato do painel de agora vira o modelo
+  const usarComoPadrao = useCallback(async () => {
+    const w = wsRef.current;
+    if (!w || !visoes || !prefs) return;
+    const e = w.estados[w.ativo];
+    const itemDoWs = W.itemDa(w.ativo);
+    const rotas = e.metades.filter((m) => !m.escondida).flatMap((m) => m.janelas.map(rotaDe));
+    const ids = [...new Set(rotas.flatMap((r) => (r.v === "item" && r.id !== itemDoWs ? [r.id] : [])))];
+    const codigos = new Map<number, { codigo: string; titulo: string }>();
+    try {
+      for (const id of ids) { const it = await api.item(id); codigos.set(id, { codigo: it.codigo, titulo: it.titulo }); }
+      // a pasta do workspace só interessa (e só é criada) se há terminal ou pasta aberta
+      const precisa = rotas.some((r) => r.v === "terminal" || r.v === "arquivos" || r.v === "pastas");
+      const pasta = precisa ? await pastaDe(w.ativo)().catch(() => undefined) : undefined;
+      const modelo = capturar(e, { itemDoWorkspace: itemDoWs, pastaDoWorkspace: pasta, visoes }, codigos);
+      const anterior = prefs.painel_padrao;
+      mudarPrefs({ painel_padrao: escreverModelo(modelo) });
+      const abas = modelo.grupos.reduce((n, g) => n + g.abas.length, 0);
+      avisar(`Painel padrão guardado: ${modelo.grupos.length} ${modelo.grupos.length === 1 ? "painel" : "painéis"}, ${abas} ${abas === 1 ? "aba" : "abas"}. Workspace novo já nasce assim (ajuste em Configurações → Painel padrão).`,
+        () => mudarPrefs({ painel_padrao: anterior }));
+    } catch (er) {
+      falhou(er);
+    }
+  }, [visoes, prefs, pastaDe]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    const f = (ev: Event) => { if ((ev as CustomEvent<string>).detail === "painel-padrao") usarComoPadrao(); };
+    window.addEventListener("atelier:acao", f);
+    return () => window.removeEventListener("atelier:acao", f);
+  }, [usarComoPadrao]);
   useEffect(() => {
     const id = wsAtivo ? W.itemDa(wsAtivo) : null;
     definirPastaDoWorkspace(async () => (id != null ? (await api.criarPasta(id)).pasta : bancadaAtual ?? undefined));
@@ -381,7 +442,7 @@ export default function App() {
     const setPainel = doAgente ? mudarDe(doAgente) : setPainelAtivo;
     const naMetade = (f: (s: EstadoPainel) => EstadoPainel) => setPainel((s) => {
       if (d.metade == null) return f(s);
-      const n = d.metade > 0 && s.metades.length < 2 ? P.dividir(s) : s;
+      const n = d.metade >= s.metades.length ? P.novoAoLado(s) : s;
       return f(P.focar(n, Math.min(d.metade, n.metades.length - 1)));
     });
     switch (d.acao) {
@@ -407,8 +468,9 @@ export default function App() {
       case "renomear_workspace":
         setWs((w) => (w ? W.renomear(w, d.item ? W.chaveItem(d.item.id) : W.GERAL, d.nome ?? "") : w));
         return;
-      case "dividir": case "mostrar_direita": setPainel((s) => (s.metades.length > 1 && !s.metades[1].escondida ? s : P.dividir(s))); return;
-      case "esconder_direita": setPainel((s) => (P.duasVisiveis(s) ? P.dividir(s) : s)); return;
+      // com um painel só, dividir cria outro à direita; com os outros escondidos (Ctrl+\\), mostra de novo
+      case "dividir": case "mostrar_direita": setPainel((s) => (s.metades.length < 2 || P.haEscondidos(s) ? P.dividir(s) : s)); return;
+      case "esconder_direita": setPainel((s) => (s.metades.length > 1 && !P.haEscondidos(s) ? P.dividir(s) : s)); return;
       case "fixar": case "desafixar": case "expandir": {
         const qual = d.janela ?? "atual";
         setPainel((s) => {
@@ -644,7 +706,7 @@ export default function App() {
         ["desempilhar", () => com((s, id) => P.empilhar(s, id, false))],
         ["promover", () => com(P.promover)],
         ["largura", () => com(P.proximaLargura)],
-        ["trocar-metade", () => setPainel((s) => (s.metades.length > 1 ? P.focar(s, 1 - s.foco) : s))],
+        ["trocar-metade", () => setPainel(P.focarProximoPainel)],
         ["workspace-proximo", () => setWs((w) => (w ? W.vizinho(w, 1) : w))],
         ["workspace-anterior", () => setWs((w) => (w ? W.vizinho(w, -1) : w))],
         ["menu", () => setFechada((x) => !x)],
@@ -783,7 +845,7 @@ export default function App() {
             : null
         }
       />
-      <div className={`corpo-app${fechada || zen ? " sem-barra" : ""}`}>
+      <div className={`corpo-app${zen ? " sem-barra" : ""}`}>
         <Sidebar
           visoes={visoes}
           esquema={esquema}

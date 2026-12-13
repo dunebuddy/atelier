@@ -5,7 +5,7 @@ import { Copy, Link2 } from "lucide-react";
 import { copiarCaminho, copiarLink, linkDoArquivo } from "../links";
 import {
   ArrowLeft, ArrowUp, ChevronDown, ChevronRight, Code2, Eye, File, FileSpreadsheet, FileText, Film, Folder, FolderOpen, Image, Music, Pencil,
-  ListChecks, RefreshCw, Save, Table,
+  ListChecks, RefreshCw, Save, Table, Workflow,
 } from "lucide-react";
 import { api, BASE, Entrada } from "../api";
 import { abrir, avisar, falhou } from "../ui";
@@ -14,7 +14,9 @@ import { dataHora } from "../visao";
 import { MenuPasta } from "./MenuPasta";
 import { DocumentoWord, Planilha } from "./Documentos";
 import { repasseDaMoldura, scriptDaMoldura } from "../moldura";
-import { BotaoComentarios, enviarGrifos, MargemComentarios, useComentarios } from "./Comentarios";
+import { comDiagramas, cssDiagrama, diagramaHtml } from "../mermaid";
+import { BotaoComentarios, Comentario, enviarGrifos, MargemComentarios, useComentarios } from "./Comentarios";
+import { acharTrecho, CONTEXTO, grifar, limparGrifos, posicao, textosDe } from "../pdfComentarios";
 import { verImagem } from "./VerImagem";
 import { ChecklistTela } from "./Checklist";
 import { ehChecklist } from "../checklist";
@@ -36,6 +38,7 @@ function Icone({ especie, nome }: { especie: string; nome?: string }) {
   switch (especie) {
     case "pasta": return <Folder {...P} />;
     case "pdf": case "markdown": case "documento": return <FileText {...P} />;
+    case "diagrama": return <Workflow {...P} />;
     case "planilha": return <FileSpreadsheet {...P} />;
     case "html": case "texto": return <Code2 {...P} />;
     case "imagem": return <Image {...P} />;
@@ -241,12 +244,12 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
   useEffect(() => { api.preferencias().then((p) => setAuto(p.editor)).catch(() => {}); }, []);
   const visivel = useVisivel();
 
-  const ehTexto = info && ["texto", "markdown", "html"].includes(info.especie);
+  const ehTexto = info && ["texto", "markdown", "html", "diagrama"].includes(info.especie);
   const carregar = useCallback(async () => {
     const i = await api.infoArquivo(caminho);
     setInfo(i);
     modRef.current = i.modificado;
-    if (["texto", "markdown", "html"].includes(i.especie)) {
+    if (["texto", "markdown", "html", "diagrama"].includes(i.especie)) {
       if (i.tamanho > 3 * 1024 * 1024) { setTexto(null); return; }
       setTexto(await fetch(urlDo(caminho), { cache: "no-store" }).then((r) => r.text()));
     }
@@ -290,6 +293,20 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
   useEffect(() => {
     if (ehMarkdown && !md) import("marked").then(setMd).catch(falhou);
   }, [ehMarkdown, md]);
+  // o HTML que vai para a moldura: Markdown com os blocos ```mermaid já desenhados, ou o arquivo .mmd inteiro
+  const ehDiagrama = info?.especie === "diagrama";
+  const fonte = editado ?? texto;
+  const [desenhado, setDesenhado] = useState<string | null>(null);
+  useEffect(() => {
+    if (fonte == null || (!ehDiagrama && !(ehMarkdown && md))) return;
+    let vivo = true;
+    const t = window.setTimeout(() => {
+      const p = ehDiagrama ? diagramaHtml(fonte) : comDiagramas(md!.marked.parse(fonte, { async: false }) as string);
+      p.then((h) => { if (vivo) setDesenhado(h); }).catch(falhou);
+    }, desenhado == null ? 0 : 300);
+    return () => { vivo = false; window.clearTimeout(t); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fonte, ehDiagrama, ehMarkdown, md]);
 
   const salvar = useCallback(async () => {
     if (editado == null) return;
@@ -330,7 +347,8 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
 
   // comentários: markdown, texto e HTML, vendo (não editando)
   const comoTabela = !!info && ehCsv && tabela && info.especie === "texto";
-  const comentavel = !!info && !editando && texto != null && !comoTabela && ["markdown", "texto", "html"].includes(info.especie);
+  const comentavel = !!info && !editando && !comoTabela
+    && ((texto != null && ["markdown", "texto", "html"].includes(info.especie)) || info.especie === "pdf");
   const { dados: coments, mexer } = useComentarios(caminho, comentavel);
   const [margem, setMargem] = useState<boolean | null>(null);
   const [focoC, setFocoC] = useState<number | null>(null);
@@ -433,8 +451,8 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
           <Planilha key={versao} url={urlDo(caminho) + `&v=${versao}`} />
         ) : info.especie === "documento" && ext === "docx" ? (
           <DocumentoWord key={versao} url={urlDo(caminho) + `&v=${versao}`} />
-        ) : info.especie === "markdown" && texto != null ? (
-          md && <Moldura html={md.marked.parse(editado ?? texto, { async: false }) as string} frame={moldura} aoCarregar={grifar} />
+        ) : (info.especie === "markdown" || info.especie === "diagrama") && texto != null ? (
+          desenhado != null && <Moldura html={desenhado} base={info.ver ? origemApi + info.ver : undefined} frame={moldura} aoCarregar={grifar} />
         ) : info.especie === "texto" && texto != null ? (
           <Moldura html={`<pre class="txt">${escaparHtml(editado ?? texto)}</pre>`} frame={moldura} aoCarregar={grifar} />
         ) : info.especie === "html" ? (
@@ -443,7 +461,9 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
             src={info.ver ? `${origemApi}${info.ver}?comentar=1&v=${versao}` : urlDo(caminho) + `&v=${versao}`}
             sandbox="allow-scripts allow-popups allow-forms" title="HTML" />
         ) : info.especie === "pdf" ? (
-          <Pdf key={versao} url={urlDo(caminho) + `&v=${versao}`} />
+          <Pdf key={versao} url={urlDo(caminho) + `&v=${versao}`} comentarios={coments.comentarios} foco={focoC}
+            aoComentar={(c) => { mexer("criar", c).then((r) => { if (r?.id != null) setFocoC(r.id); }); }}
+            aoClicarComentario={(id) => { setFocoC(id); setMargem(true); }} />
         ) : info.especie === "imagem" ? (
           <ImagemComZoom key={versao} src={urlDo(caminho) + `&v=${versao}`} nome={nomeDe(caminho)}
             aoClicar={() => verImagem([{ src: urlDo(caminho) + `&v=${versao}`, nome: nomeDe(caminho) }])} />
@@ -482,11 +502,11 @@ function escaparHtml(s: string) {
 }
 
 /** Markdown renderizado numa caixa isolada (sem script, sem acesso ao atelier), com as cores do tema. */
-function Moldura({ html, frame, aoCarregar }: { html: string; frame?: React.MutableRefObject<HTMLIFrameElement | null>; aoCarregar?: () => void }) {
+function Moldura({ html, base, frame, aoCarregar }: { html: string; base?: string; frame?: React.MutableRefObject<HTMLIFrameElement | null>; aoCarregar?: () => void }) {
   const comentar = useScriptComentar();
   const cs = getComputedStyle(document.documentElement);
   const v = (n: string) => cs.getPropertyValue(`--${n}`).trim();
-  const doc = `<!doctype html><html><head><meta charset="utf-8"><base target="_blank">${repasseDaMoldura()}${scriptDaMoldura(comentar)}<style>
+  const doc = `<!doctype html><html><head><meta charset="utf-8"><base target="_blank"${base ? ` href="${base.replace(/"/g, "%22")}"` : ""}>${repasseDaMoldura()}${scriptDaMoldura(comentar)}<style>
     body{margin:0;padding:18px 22px 40px;font:14.5px/1.65 "Inter Variable","Segoe UI",system-ui,sans-serif;color:${v("texto")};background:${v("bg")}}
     h1,h2,h3{font-family:"Fraunces Variable",Georgia,serif;font-weight:600;line-height:1.25;margin:1.2em 0 .4em}
     h1{font-size:26px} h2{font-size:21px} h3{font-size:17px}
@@ -495,6 +515,7 @@ function Moldura({ html, frame, aoCarregar }: { html: string; frame?: React.Muta
     blockquote{border-left:3px solid ${v("acento")};margin:.6em 0;padding:2px 14px;color:${v("texto-2")}}
     table{border-collapse:collapse} td,th{border:1px solid ${v("borda-forte")};padding:5px 9px}
     img{max-width:100%} hr{border:0;border-top:1px dashed ${v("borda-forte")}}
+    ${cssDiagrama}
     pre.txt{margin:0;padding:0;background:none;white-space:pre-wrap;word-break:break-word;font:13px/1.55 "Cascadia Code",Consolas,monospace}
   </style></head><body>${html}</body></html>`;
   return <iframe ref={frame} onLoad={aoCarregar} className="ex-moldura" sandbox="allow-popups allow-scripts" srcDoc={doc} title="Markdown" />;
@@ -503,9 +524,31 @@ function Moldura({ html, frame, aoCarregar }: { html: string; frame?: React.Muta
 /** PDF pelo pdf.js (igual no Windows e no Linux). As páginas ficam uma embaixo da outra, mas só as que estão à vista
  *  (e uma de folga em cada lado) são desenhadas; as que saem de vista soltam o desenho. Antes desenhava até 300 de
  *  uma vez, e um PDF grande comia centenas de MB. */
-function Pdf({ url }: { url: string }) {
+function Pdf({ url, comentarios, aoComentar, aoClicarComentario, foco }: {
+  url: string;
+  /** com `aoComentar`, as páginas ganham a camada de texto (selecionar e comentar) e os grifos dos comentários */
+  comentarios?: Comentario[];
+  aoComentar?: (c: { trecho: string; antes: string; depois: string; comentario: string }) => void;
+  aoClicarComentario?: (id: number) => void;
+  /** o comentário escolhido na margem: rola até ele */
+  foco?: number | null;
+}) {
   const rolagem = useRef<HTMLDivElement>(null);
   const caixa = useRef<HTMLDivElement>(null);
+  const comentavel = !!aoComentar;
+  const comRef = useRef(comentarios);
+  comRef.current = comentarios;
+  // o trecho selecionado, esperando o comentário (a caixinha embaixo)
+  const [novo, setNovo] = useState<{ trecho: string; antes: string; depois: string; camada: HTMLElement } | null>(null);
+  const [texto, setTexto] = useState("");
+  const grifarCamada = useCallback((camada: HTMLElement) => {
+    limparGrifos(camada);
+    for (const c of comRef.current ?? []) grifar(camada, { ...c, resolvido: !!c.resolvido });
+  }, []);
+  // a lista mudou (comentou, o agente resolveu): grifa de novo as páginas desenhadas
+  useEffect(() => {
+    caixa.current?.querySelectorAll<HTMLElement>(".textLayer").forEach(grifarCamada);
+  }, [comentarios, grifarCamada]);
   const { zoom, barra, manterAncora } = useZoom(rolagem);
   const [erro, setErro] = useState<string | null>(null);
   const [doc, setDoc] = useState<PDFDocumentProxy | null>(null);
@@ -573,8 +616,24 @@ function Pdf({ url }: { url: string }) {
           canvas.style.display = "block";
           lugar.style.height = `${(largura / base.width) * base.height}px`;
           await pag.render({ canvasContext: canvas.getContext("2d")!, viewport: vp }).promise;
+          // a camada de texto por cima (transparente): selecionar e comentar, e os grifos
+          let camada: HTMLDivElement | null = null;
+          if (comentavel) {
+            const pdfjs = await import("pdfjs-dist");
+            camada = document.createElement("div");
+            camada.className = "textLayer";
+            const escala = largura / base.width;
+            lugar.style.setProperty("--scale-factor", String(escala));
+            await new pdfjs.TextLayer({ textContentSource: await pag.getTextContent(), container: camada, viewport: pag.getViewport({ scale: escala }) }).render();
+          }
           // saiu de vista enquanto desenhava: não pendura o desenho (ninguém vai soltá-lo depois)
-          if (!cancelado && lugar.isConnected && lugar.dataset.vista === "1") lugar.appendChild(canvas);
+          if (!cancelado && lugar.isConnected && lugar.dataset.vista === "1") {
+            lugar.appendChild(canvas);
+            if (camada) {
+              lugar.appendChild(camada);
+              grifarCamada(camada);
+            }
+          }
         } finally {
           desenhando.delete(n);
         }
@@ -607,16 +666,96 @@ function Pdf({ url }: { url: string }) {
       cancelado = true;
       observador?.disconnect();
     };
-  }, [doc, area, zoom, manterAncora]);
+  }, [doc, area, zoom, manterAncora, comentavel, grifarCamada]);
+
+  // selecionou na camada de texto: o trecho fica azul e a caixinha embaixo espera o comentário
+  const aoSoltar = () => {
+    if (!comentavel) return;
+    window.setTimeout(() => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || !sel.rangeCount) return;
+      const r = sel.getRangeAt(0);
+      const camada = (r.startContainer.nodeType === 1 ? r.startContainer as Element : r.startContainer.parentElement)?.closest<HTMLElement>(".textLayer");
+      if (!camada || !caixa.current?.contains(camada)) return;
+      if (novo && texto.trim()) return; // já escrevendo outro: não perde o texto
+      const T = textosDe(camada);
+      const a = posicao(T, r.startContainer, r.startOffset);
+      // a seleção que passa para a página seguinte fica até o fim desta
+      const b = camada.contains(r.endContainer) ? posicao(T, r.endContainer, r.endOffset) : T.texto.length;
+      const trecho = T.texto.slice(a, b);
+      if (!trecho.trim()) return;
+      const n = { trecho, antes: T.texto.slice(Math.max(0, a - CONTEXTO), a), depois: T.texto.slice(b, b + CONTEXTO), camada };
+      sel.removeAllRanges();
+      if (novo) limparGrifos(novo.camada, "pendente");
+      grifar(camada, { id: "novo", ...n }, "pendente");
+      setNovo(n);
+      setTexto("");
+    }, 0);
+  };
+  const cancelar = () => {
+    if (novo) limparGrifos(novo.camada, "pendente");
+    setNovo(null);
+    setTexto("");
+  };
+  const enviar = () => {
+    if (!novo || !texto.trim() || !aoComentar) return;
+    aoComentar({ trecho: novo.trecho, antes: novo.antes, depois: novo.depois, comentario: texto.trim() });
+    cancelar();
+  };
+
+  // escolheu um comentário na margem: rola até o grifo; se a página dele não está desenhada, acha pelo texto
+  useEffect(() => {
+    if (foco == null || !doc) return;
+    caixa.current?.querySelectorAll("mark.atelier-c.ativo").forEach((m) => m.classList.remove("ativo"));
+    const marcas = caixa.current?.querySelectorAll<HTMLElement>(`mark.atelier-c[data-c="${foco}"]`);
+    if (marcas?.length) {
+      marcas.forEach((m) => m.classList.add("ativo"));
+      marcas[0].scrollIntoView({ block: "center", behavior: "smooth" });
+      return;
+    }
+    const c = comRef.current?.find((x) => x.id === foco);
+    if (!c) return;
+    let vivo = true;
+    (async () => {
+      for (let n = 1; n <= doc.numPages && vivo; n++) {
+        const t = (await (await doc.getPage(n)).getTextContent()).items.map((i) => ("str" in i ? i.str : "")).join("");
+        if (acharTrecho(t, c) >= 0) {
+          caixa.current?.querySelector(`[data-pagina="${n}"]`)?.scrollIntoView({ block: "center", behavior: "smooth" });
+          return;
+        }
+      }
+    })().catch(() => {});
+    return () => { vivo = false; };
+  }, [foco, doc]);
 
   if (erro) return <div className="vazio-grande">Não consegui mostrar o PDF ({erro}).</div>;
   return (
     <div className="zoom-caixa">
-      <div ref={rolagem} className="zoom-rolagem ex-pdf">
+      <div ref={rolagem} className={`zoom-rolagem ex-pdf${comentavel ? " comentavel" : ""}`} onMouseUp={aoSoltar}
+        onClick={(e) => {
+          const mk = (e.target as Element).closest<HTMLElement>("mark.atelier-c:not(.pendente)");
+          if (mk && aoClicarComentario) aoClicarComentario(Number(mk.dataset.c));
+        }}>
         {doc && <div className="ex-meta" style={{ padding: "4px 12px" }}>{doc.numPages} {doc.numPages === 1 ? "página" : "páginas"}</div>}
         <div ref={caixa} className="ex-pdf-paginas" />
       </div>
       {doc && barra}
+      {novo && (
+        <div className="ex-pdf-comentar">
+          <div className="ex-pdf-trecho" title={novo.trecho}>“{novo.trecho.length > 120 ? novo.trecho.slice(0, 120) + "…" : novo.trecho}”</div>
+          <textarea className="campo" autoFocus rows={2} placeholder="Comentar este trecho…" value={texto}
+            onChange={(e) => setTexto(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); enviar(); }
+              if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); cancelar(); }
+            }} />
+          <div className="ex-pdf-comentar-rodape">
+            <span>Enter salva · Shift+Enter quebra linha · Esc cancela</span>
+            <button className="btn" onClick={cancelar}>Cancelar</button>
+            <button className="btn primario" disabled={!texto.trim()} onClick={enviar}>Comentar</button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

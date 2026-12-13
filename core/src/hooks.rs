@@ -12,6 +12,10 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 const EVENTOS_CLAUDE: [(&str, &str); 3] = [("UserPromptSubmit", "trabalhando"), ("Notification", "esperando"), ("Stop", "terminou")];
+/// Antigravity: não há evento de "esperando você"; PreInvocation (antes de cada chamada ao modelo) = trabalhando.
+/// O hook do Antigravity tem de responder JSON (o Stop exige `decision`): o `antigravity` no fim do comando faz o
+/// atelier-mcp responder. Os nossos ficam num hook com nome próprio, "atelier", no topo do hooks.json.
+const EVENTOS_ANTIGRAVITY: [(&str, &str); 2] = [("PreInvocation", "trabalhando"), ("Stop", "terminou")];
 
 fn casa() -> PathBuf {
     PathBuf::from(std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).unwrap_or_default())
@@ -21,6 +25,8 @@ fn arquivo(id: &str) -> Option<PathBuf> {
     match id {
         "claude-code" => Some(casa().join(".claude").join("settings.json")),
         "codex" => Some(std::env::var("CODEX_HOME").map(PathBuf::from).unwrap_or(casa().join(".codex")).join("config.toml")),
+        // hooks globais do Antigravity (app, CLI `agy` e IDE): https://antigravity.google/docs/hooks
+        "antigravity" => Some(casa().join(".gemini").join("config").join("hooks.json")),
         _ => None,
     }
 }
@@ -30,9 +36,11 @@ fn comando(evento: &str) -> String {
     format!("\"{}\" hook {evento}", crate::integracoes::caminho_servidor().display())
 }
 
-/// É um hook nosso? (o comando chama o atelier-mcp com "hook")
+/// É um hook nosso? (o comando chama o atelier-mcp com "hook": `"…/atelier-mcp" hook terminou` no Claude Code, ou a
+/// lista `["…/atelier-mcp", "hook", "terminou"]` no `notify` do Codex; até a 0.2.36 a lista não era reconhecida e o
+/// atelier dizia que o Codex tinha "outro notify")
 fn nosso(cmd: &str) -> bool {
-    cmd.contains("atelier-mcp") && cmd.contains(" hook ")
+    cmd.contains("atelier-mcp") && (cmd.contains(" hook ") || cmd.contains("\"hook\""))
 }
 
 fn ler_json(p: &Path) -> Res<Value> {
@@ -97,12 +105,22 @@ pub fn listar() -> Value {
         let linha = notify_codex(&s);
         let inst = linha.is_some_and(nosso);
         let mut x = json!({ "id": "codex", "nome": "Codex", "instalado": inst, "arquivo": p, "eventos": "terminou" });
-        if linha.is_some() && !inst {
-            x["aviso"] = json!("o Codex já tem outro `notify` configurado; o atelier não troca");
+        if let Some(l) = linha.filter(|_| !inst) {
+            x["aviso"] = json!(format!("o Codex tem outro `notify` ({}); instalar troca pelo do atelier (o antigo fica comentado no arquivo)", l.trim()));
         }
         v.push(x);
     }
+    if let Some(p) = arquivo("antigravity") {
+        let inst = ler_json(&p).map(|j| instalado_antigravity(&j)).unwrap_or(false);
+        v.push(json!({ "id": "antigravity", "nome": "Google Antigravity", "instalado": inst, "arquivo": p, "eventos": "começou, terminou" }));
+    }
     json!(v)
+}
+
+fn instalado_antigravity(v: &Value) -> bool {
+    EVENTOS_ANTIGRAVITY.iter().all(|(ev, _)| {
+        v["atelier"][ev].as_array().into_iter().flatten().any(|h| nosso(h["command"].as_str().unwrap_or("")))
+    })
 }
 
 /// Instala ou tira os hooks de um agente.
@@ -135,17 +153,46 @@ pub fn aplicar(id: &str, instalar: bool) -> Res<Value> {
         }
         "codex" => {
             let s = std::fs::read_to_string(&p).unwrap_or_default();
-            if let Some(l) = notify_codex(&s) {
-                if !nosso(l) {
-                    return Err(Erro::Invalido("o Codex já tem outro `notify` configurado; tire ou junte à mão".into()));
+            // outro `notify` no topo: o Codex aceita um só; instalar troca pelo nosso e deixa o antigo comentado
+            let outro = notify_codex(&s).filter(|l| !nosso(l)).map(String::from);
+            let mut topo = true;
+            let mut linhas: Vec<String> = vec![];
+            for l in s.lines() {
+                if l.trim_start().starts_with('[') {
+                    topo = false;
                 }
+                let eh_notify = topo && l.trim_start().starts_with("notify") && l.contains('=');
+                if eh_notify && nosso(l) {
+                    continue;
+                }
+                if eh_notify && instalar && outro.as_deref() == Some(l) {
+                    linhas.push(format!("# notify anterior, trocado pelo do atelier: {}", l.trim()));
+                    continue;
+                }
+                linhas.push(l.to_string());
             }
-            let mut linhas: Vec<String> = s.lines().filter(|l| !(l.trim_start().starts_with("notify") && nosso(l))).map(String::from).collect();
             if instalar {
                 let exe = crate::integracoes::caminho_servidor().display().to_string().replace('\\', "\\\\");
                 linhas.insert(0, format!("notify = [\"{exe}\", \"hook\", \"terminou\"]"));
             }
             gravar(&p, &(linhas.join("\n") + "\n"))?;
+        }
+        "antigravity" => {
+            let mut v = ler_json(&p)?;
+            if !v.is_object() {
+                return Err(Erro::Invalido(format!("{} não é um objeto JSON", p.display())));
+            }
+            let o = v.as_object_mut().expect("é objeto");
+            if instalar {
+                let mut h = serde_json::Map::new();
+                for (ev, estado) in EVENTOS_ANTIGRAVITY {
+                    h.insert(ev.into(), json!([{ "type": "command", "command": format!("{} antigravity", comando(estado)), "timeout": 5 }]));
+                }
+                o.insert("atelier".into(), Value::Object(h));
+            } else if o.remove("atelier").is_none() {
+                return Ok(json!({ "ok": true, "arquivo": p }));
+            }
+            gravar(&p, &(serde_json::to_string_pretty(&v).unwrap_or_default() + "\n"))?;
         }
         _ => unreachable!(),
     }
@@ -169,5 +216,45 @@ mod testes {
         let sobra = sem_os_nossos(&v["hooks"]["Stop"]);
         assert_eq!(sobra.len(), 1);
         assert_eq!(sobra[0]["hooks"][0]["command"], "echo meu");
+    }
+
+    #[test]
+    fn codex_reconhece_o_nosso_e_troca_o_de_outro() {
+        assert!(nosso(r#"notify = ["/home/p/.local/share/atelier/atelier-mcp", "hook", "terminou"]"#));
+        assert!(nosso(r#""/x/atelier-mcp" hook terminou"#));
+        assert!(!nosso(r#"notify = ["notify-send", "Codex"]"#));
+        let casa = std::env::temp_dir().join(format!("atelier-hooks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&casa);
+        std::fs::create_dir_all(&casa).unwrap();
+        let p = casa.join("config.toml");
+        std::fs::write(&p, "notify = [\"notify-send\", \"Codex\"]\nmodel = \"x\"\n[tui]\nnotify = true\n").unwrap();
+        // SAFETY: teste isolado; o CODEX_HOME aponta para a pasta temporária
+        unsafe { std::env::set_var("CODEX_HOME", &casa) };
+        aplicar("codex", true).unwrap();
+        let s = std::fs::read_to_string(&p).unwrap();
+        assert!(notify_codex(&s).is_some_and(nosso), "{s}");
+        assert!(s.contains("# notify anterior, trocado pelo do atelier: notify = [\"notify-send\", \"Codex\"]"), "{s}");
+        assert!(s.contains("[tui]\nnotify = true"), "o notify de dentro de uma tabela fica: {s}");
+        assert_eq!(listar().as_array().unwrap().iter().find(|x| x["id"] == "codex").unwrap()["instalado"], true);
+        aplicar("codex", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap().matches("atelier-mcp").count(), 1, "instalar de novo não duplica");
+        aplicar("codex", false).unwrap();
+        assert!(notify_codex(&std::fs::read_to_string(&p).unwrap()).is_none());
+        let _ = std::fs::remove_dir_all(&casa);
+    }
+
+    #[test]
+    fn antigravity_ganha_um_hook_com_nome_proprio() {
+        let casa = std::env::temp_dir().join(format!("atelier-agy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&casa);
+        let p = casa.join(".gemini").join("config").join("hooks.json");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, r#"{"meu": {"Stop": [{"command": "echo oi"}]}}"#).unwrap();
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert!(!instalado_antigravity(&v));
+        v["atelier"] = json!({ "PreInvocation": [{ "command": format!("{} antigravity", comando("trabalhando")) }], "Stop": [{ "command": format!("{} antigravity", comando("terminou")) }] });
+        assert!(instalado_antigravity(&v));
+        assert!(v["atelier"]["Stop"][0]["command"].as_str().unwrap().ends_with("hook terminou antigravity"));
+        let _ = std::fs::remove_dir_all(&casa);
     }
 }

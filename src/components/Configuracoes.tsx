@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Check, Copy, FileCode, FolderOpen, FolderPlus, Keyboard, Languages, Info, LayoutPanelLeft, Mic, Package, Palette, Pencil, Plug, Plus, RefreshCw, Shapes, SquareTerminal, Timer, X, Bell } from "lucide-react";
-import { Agente, api, Bancada, Bancadas, Esquema, Integracoes, Preferencias, TemaArquivo, AgenteCli, UsoAgente } from "../api";
+import { abrirNoNavegador, Agente, api, Bancada, Bancadas, Esquema, Integracoes, Preferencias, TemaArquivo, AgenteCli, UsoAgente } from "../api";
 import { SecaoAutomacao, SecaoGeral } from "./Automacao";
 import { SecaoHooks, SecaoNotificacoes } from "./Avisos";
 import { SecaoAtalhos } from "./ConfigAtalhos";
@@ -34,7 +34,7 @@ async function escolherPasta(inicial?: string): Promise<string | null> {
 
 /** Abre um endereço no navegador do sistema (no navegador de teste, numa aba nova). */
 function abrirFora(url: string) {
-  import("@tauri-apps/plugin-opener").then((o) => o.openUrl(url)).catch(() => window.open(url, "_blank"));
+  abrirNoNavegador(url);
 }
 
 function slug(s: string) {

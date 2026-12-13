@@ -364,8 +364,8 @@ export function SecaoHooks() {
       {hooks?.map((h) => (
         <div key={h.id} className="linha-config">
           <span>{h.nome} <span className="dica" style={{ display: "inline" }}>· {h.eventos}{h.aviso ? ` · ${h.aviso}` : ""}</span></span>
-          <button className={`btn${h.instalado ? "" : " primario"}`} disabled={!!h.aviso && !h.instalado} onClick={() => mudar(h)}>
-            {h.instalado ? "Tirar hooks" : "Instalar hooks"}
+          <button className={`btn${h.instalado ? "" : " primario"}`} onClick={() => mudar(h)}>
+            {h.instalado ? "Tirar hooks" : h.aviso ? "Trocar pelo do atelier" : "Instalar hooks"}
           </button>
         </div>
       ))}

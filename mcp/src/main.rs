@@ -50,7 +50,18 @@ fn tipo_da_notificacao() -> Option<String> {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("hook") {
-        hook(args.get(2).map(String::as_str).unwrap_or(""));
+        let evento = args.get(2).map(String::as_str).unwrap_or("");
+        // Antigravity: manda o JSON do evento pela entrada e espera JSON de volta (o Stop exige `decision`; qualquer
+        // valor que não seja "continue" deixa o agente parar)
+        let antigravity = args.get(3).map(String::as_str) == Some("antigravity");
+        if antigravity {
+            let mut lixo = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut std::io::Read::take(std::io::stdin(), 4 << 20), &mut lixo);
+        }
+        hook(evento);
+        if antigravity {
+            println!("{}", if evento == "terminou" { r#"{"decision":"stop"}"# } else { "{}" });
+        }
         return;
     }
     let mut autor = String::from("Agente");
@@ -141,7 +152,8 @@ Cada documento tem um código de 7 hexadecimais (ex.: #a3f9c21); use esse códig
 PADRÃO DE PASTAS: nunca crie pasta de trabalho por conta própria. Quando o trabalho precisar de arquivos, peça ao \
 atelier: `criar_pasta` (ou `criar_documento` com `criar_pasta: true`). Ele cria `itens/<código>-<título>/` dentro da \
 bancada, com `insumos/` (o que entra), `artefatos/` (o que sai), `rascunho/` e um CLAUDE.md, e liga a pasta ao documento. \
-Guarde os arquivos nessas subpastas e registre o andamento no documento com `anotar`, não em arquivos soltos. \
+Guarde os arquivos nessas subpastas e registre o andamento no documento com `anotar`, não em arquivos soltos. Arquivo \
+de fora da bancada entra com `trazer_arquivos` (copia para insumos/, artefatos/ ou rascunho/ do documento). \
 TELA: com o app aberto, `tela` mostra as coisas para o usuário (abrir documento, visão, pasta, arquivo; metade esquerda ou \
 direita; workspaces; terminal; tema...); `tela` com acao \"estado\" diz o que está aberto agora. Vindo de um terminal do \
 atelier, a tela abre no SEU workspace (não no que o usuário está vendo). ARQUIVOS: o atelier mostra dentro do app HTML, \
@@ -163,13 +175,13 @@ fn ferramentas() -> Value {
     let ID = json!({ "type": ["string", "integer"], "description": "código do documento, sempre como texto, ex.: \"a3f9c21\" ou \"5585351\" (aparece como #a3f9c21)" });
     let props = json!({
         "type": "object",
-        "description": "Propriedades pelo NOME, ex.: {\"Status\": \"Em andamento\", \"Frente\": \"F2\", \"Tags\": [\"aws\"]}. Valor null apaga. Opção nova de seleção é criada sozinha.",
+        "description": "Propriedades pelo NOME, ex.: {\"Status\": \"Em andamento\", \"Frente\": \"F2\", \"Tags\": [\"aws\"]}. Valor null apaga. Opção nova de seleção é criada sozinha; de status, não (use as opções do `esquema`, ou criar_opcoes: true se o usuário pediu uma nova).",
         "additionalProperties": true
     });
     json!([
         {
             "name": "esquema",
-            "description": "Mostra a bancada aberta, os tipos (com suas propriedades e opções de status), todas as propriedades e os modelos. Chame antes de criar ou filtrar.",
+            "description": "Mostra a bancada aberta, os tipos (com suas propriedades e opções de status), todas as propriedades e os modelos. Chame antes de criar ou filtrar. Em cada propriedade, `historico` lista as opções que contam como concluído (o nome da opção é só o que está em `opcoes`).",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -198,6 +210,7 @@ fn ferramentas() -> Value {
                 "modelo": { "type": "string", "description": "nome do modelo do tipo" },
                 "corpo": { "type": "string", "description": "markdown" },
                 "propriedades": props,
+                "criar_opcoes": { "type": "boolean", "description": "true = pode criar opção nova de status (só se o usuário pediu)" },
                 "criar_pasta": { "type": "boolean", "description": "true = o atelier já cria a pasta de trabalho no padrão (preferível a passar `pasta`)" },
                 "pasta": { "type": "string", "description": "só para ligar uma pasta que JÁ existe fora do padrão" }
             }, "required": ["titulo"] }
@@ -211,6 +224,7 @@ fn ferramentas() -> Value {
                 "tipo": { "type": "string" },
                 "corpo": { "type": "string" },
                 "propriedades": props,
+                "criar_opcoes": { "type": "boolean", "description": "true = pode criar opção nova de status (só se o usuário pediu)" },
                 "pasta": { "type": ["string", "null"] },
                 "favorito": { "type": "boolean" }
             }, "required": ["id"] }
@@ -270,7 +284,7 @@ fn ferramentas() -> Value {
         },
         {
             "name": "tela",
-            "description": "Mexe na tela do app atelier (precisa estar aberto). O painel de trabalho tem uma ou duas metades (esquerda/direita), cada uma com janelas em abas, tile ou fita; cada documento tem um workspace (um painel só dele) e a bancada tem o seu. Ações: abrir (codigo = documento; visao = nome; lista = lista temporária, sem salvar; tipo = configuração do tipo; pasta = código do documento, abre a árvore da pasta dele; arquivo = caminho absoluto; url = site http/https, numa aba do atelier; lixeira: true) · workspace (codigo = do documento; sem codigo = o da bancada) · fechar_workspace · renomear_workspace (codigo = o do documento, sem codigo = o da bancada; nome; nome vazio volta ao título do documento; o workspace já acompanha sozinho o título do documento) · visao_geral (mostra todos os workspaces) · dividir (cria o painel da direita; se já existe e está escondido, mostra) · esconder_direita / mostrar_direita (a metade da direita some da tela sem fechar nada, como o Ctrl+barra invertida do Paulo) · juntar (passa as janelas da direita para a esquerda; só se ele pedir) · modo (modo: abas|tile|fita) · fechar (janela: id do estado|atual|todas|parte do título; janela fixada nunca fecha por aqui) · fixar / desafixar (janela: id do estado|atual; fixada = alfinete: nada troca o que ela mostra, o que se abre nela vai para uma janela nova, e só o Paulo fecha) · expandir (janela: id|atual; liga/desliga: ela fica com 85% do painel e o resto à vista) · focar (janela: id do estado, ou painel) · terminal (codigo = na pasta do documento; bancada: true = na raiz; programa = id do agente, ex.: claude-code; shell = pwsh|cmd|wsl...) · explorador_sistema (abre a pasta no Explorer: codigo ou a bancada; app = claude|codex|deepseek abre esse agente com janela própria na pasta, em vez do Explorer) · barra_lateral (mostrar) · tema (tema) · zoom (80-160) · configuracoes (secao: aparencia, bancadas, integracoes, editor, atalhos, automacao, bancada, tipos) · busca (texto: abre a busca rápida) · recarregar (depois de mudar coisas) · filtrar (texto, na visão aberta) · destacar (codigo) · estado (o que está aberto agora: os painéis numerados 0 e 1 e cada janela com id, posição e o que mostra). Em abrir e terminal, painel: 0|1 (ou lado: esquerda|direita) escolhe o painel (o 1 nasce se preciso) e ao_lado: true abre numa janela nova. Para trocar uma janela por outra no mesmo lugar: leia o estado, feche pelo id e abra no mesmo painel.",
+            "description": "Mexe na tela do app atelier (precisa estar aberto). O painel de trabalho tem uma ou duas metades (esquerda/direita), cada uma com janelas em abas, tile ou fita; cada documento tem um workspace (um painel só dele) e a bancada tem o seu. Ações: abrir (codigo = documento; visao = nome; lista = lista temporária, sem salvar; tipo = configuração do tipo; pasta = código do documento, abre a árvore da pasta dele; arquivo = caminho absoluto; url = site http/https, numa aba do atelier; lixeira: true) · workspace (codigo = do documento; sem codigo = o da bancada) · fechar_workspace · renomear_workspace (codigo = o do documento, sem codigo = o da bancada; nome; nome vazio volta ao título do documento; o workspace já acompanha sozinho o título do documento) · visao_geral (mostra todos os workspaces) · dividir (cria o painel da direita; se já existe e está escondido, mostra) · esconder_direita / mostrar_direita (a metade da direita some da tela sem fechar nada, como o Ctrl+barra invertida do Paulo) · juntar (passa as janelas da direita para a esquerda; só se ele pedir) · modo (modo: abas|tile|fita) · fechar (janela: id do estado|atual|todas|parte do título; janela fixada nunca fecha por aqui) · fixar / desafixar (janela: id do estado|atual; fixada = alfinete: nada troca o que ela mostra, o que se abre nela vai para uma janela nova, e só o Paulo fecha) · expandir (janela: id|atual; liga/desliga: ela fica com 85% do painel e o resto à vista) · focar (janela: id do estado, ou painel) · terminal (codigo = na pasta do documento; bancada: true = na raiz; programa = id do agente, ex.: claude-code; shell = pwsh|cmd|wsl...) · explorador_sistema (abre a pasta no Explorer: codigo ou a bancada; app = claude|codex|deepseek abre esse agente com janela própria na pasta, em vez do Explorer) · barra_lateral (mostrar) · tema (tema) · zoom (80-160) · configuracoes (secao: aparencia, bancadas, integracoes, editor, atalhos, automacao, bancada, tipos) · busca (texto: abre a busca rápida) · recarregar (depois de mudar coisas) · filtrar (texto, na visão aberta) · destacar (codigo) · estado (o que está aberto agora: a «Aba atual», que é a que o usuário está vendo, para «esse aqui»; os painéis numerados 0 e 1 e cada janela com id, posição e o que mostra; e o zoom atual). Em abrir e terminal, painel: 0|1 (ou lado: esquerda|direita) escolhe o painel (o 1 nasce se preciso) e ao_lado: true abre numa janela nova. Para trocar uma janela por outra no mesmo lugar: leia o estado, feche pelo id e abra no mesmo painel.",
             "inputSchema": { "type": "object", "properties": {
                 "acao": { "type": "string", "enum": ["abrir", "workspace", "fechar_workspace", "renomear_workspace", "visao_geral", "dividir", "esconder_direita", "mostrar_direita", "juntar", "modo", "fechar", "fixar", "desafixar", "expandir", "focar", "terminal", "explorador_sistema", "barra_lateral", "tema", "zoom", "configuracoes", "busca", "recarregar", "filtrar", "destacar", "estado"] },
                 "codigo": { "type": "string", "description": "código do documento" },
@@ -455,6 +469,15 @@ fn ferramentas() -> Value {
             "name": "criar_pasta",
             "description": "Cria a pasta de trabalho do item dentro da bancada (itens/00042-titulo/ com insumos, artefatos, rascunho e um CLAUDE.md) e liga ao item. Se já existe, devolve a mesma. Use quando o trabalho precisar de arquivos.",
             "inputSchema": { "type": "object", "properties": { "id": ID }, "required": ["id"] }
+        },
+        {
+            "name": "trazer_arquivos",
+            "description": "Copia arquivos ou pastas de QUALQUER lugar do disco (fora da bancada também: outro projeto, Downloads, o posto antigo) para a pasta de trabalho do documento, em insumos/ (padrão), artefatos/ ou rascunho/. Cria a pasta no padrão se ele ainda não tiver. Nunca sobrescreve: se o nome já existe, o novo ganha um sufixo. Fica nota na linha do tempo. É o jeito certo de trazer arquivo de fora (não copie por conta própria).",
+            "inputSchema": { "type": "object", "properties": {
+                "id": ID,
+                "caminhos": { "type": "array", "items": { "type": "string" }, "description": "caminhos absolutos dos arquivos ou pastas de origem" },
+                "destino": { "type": "string", "enum": ["insumos", "artefatos", "rascunho"] }
+            }, "required": ["id", "caminhos"] }
         },
         {
             "name": "criar_tipo",
@@ -747,22 +770,44 @@ impl Mapa {
             valor.is_some_and(|v| self.opcoes(item.tipo_id, pid).iter().any(|o| o["nome"] == v && o["historico"] == true))
         })
     }
-    /// `{ "Status": "x" }` → `{ "1": "x" }`, criando opções novas quando preciso.
-    fn props_por_id(&self, conn: &Connection, tipo_id: Option<i64>, por_nome: &Value) -> Result<Value, String> {
+    /// `{ "Status": "x" }` → `{ "1": "x" }`. Valor de opção casa com a opção que existe (sem olhar maiúsculas e sem o
+    /// "(histórico)" que versões antigas do `esquema` mostravam). Opção nova de seleção nasce sozinha, como na tela;
+    /// de status, só com `criar_opcoes` (status errado tira o documento das listas de pendentes ou de concluídos).
+    fn props_por_id(&self, conn: &Connection, tipo_id: Option<i64>, por_nome: &Value, criar_opcoes: bool) -> Result<Value, String> {
         let mut saida = Map::new();
         if let Some(obj) = por_nome.as_object() {
             for (nome, valor) in obj {
                 let p = self.prop(nome)?;
                 let pid = p["id"].as_i64().unwrap_or(0);
-                let valores: Vec<&str> = match valor {
-                    Value::String(s) => vec![s.as_str()],
-                    Value::Array(a) => a.iter().filter_map(|v| v.as_str()).collect(),
-                    _ => vec![],
-                };
-                for v in valores {
-                    db::garantir_opcao(conn, tipo_id, pid, v).map_err(|e| e.to_string())?;
+                let especie = p["especie"].as_str().unwrap_or("");
+                if !["selecao", "multisselecao", "status"].contains(&especie) {
+                    saida.insert(pid.to_string(), valor.clone());
+                    continue;
                 }
-                saida.insert(pid.to_string(), valor.clone());
+                let existentes = self.opcoes(tipo_id, pid);
+                let ajustar = |v: &str| -> Result<Value, String> {
+                    let v = db::sem_marca_historico(v);
+                    if let Some(o) = existentes.iter().find(|o| o["nome"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(v.trim()))) {
+                        return Ok(o["nome"].clone());
+                    }
+                    if especie == "status" && !criar_opcoes && !v.trim().is_empty() {
+                        let lista: Vec<&str> = existentes.iter().filter_map(|o| o["nome"].as_str()).collect();
+                        return Err(format!(
+                            "«{v}» não é opção de {}; as opções são: {}. Para criar uma opção nova de status, repita com criar_opcoes: true (só se o usuário pediu)",
+                            p["nome"].as_str().unwrap_or(nome), lista.join(", ")
+                        ));
+                    }
+                    db::garantir_opcao(conn, tipo_id, pid, v).map_err(|e| e.to_string())?;
+                    Ok(json!(v))
+                };
+                let novo = match valor {
+                    Value::String(s) => ajustar(s)?,
+                    Value::Array(a) => Value::Array(
+                        a.iter().map(|x| match x.as_str() { Some(s) => ajustar(s), None => Ok(x.clone()) }).collect::<Result<_, _>>()?,
+                    ),
+                    outro => outro.clone(),
+                };
+                saida.insert(pid.to_string(), novo);
             }
         }
         Ok(Value::Object(saida))
@@ -1062,12 +1107,14 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                         .filter_map(|tp| {
                             let pid = tp["propriedade_id"].as_i64()?;
                             let p = mapa.props().iter().find(|p| p["id"] == pid)?;
-                            let opcoes: Vec<Value> = mapa
-                                .opcoes(tid, pid)
-                                .iter()
-                                .map(|o| if o["historico"] == true { json!(format!("{} (histórico)", o["nome"].as_str().unwrap_or(""))) } else { o["nome"].clone() })
-                                .collect();
+                            let todas = mapa.opcoes(tid, pid);
+                            let opcoes: Vec<Value> = todas.iter().map(|o| o["nome"].clone()).collect();
                             let mut d = json!({ "nome": p["nome"], "especie": p["especie"], "opcoes": opcoes });
+                            // as de histórico (contam como concluído) vão à parte: o nome da opção é só o nome
+                            let historico: Vec<Value> = todas.iter().filter(|o| o["historico"] == true).map(|o| o["nome"].clone()).collect();
+                            if !historico.is_empty() {
+                                d["historico"] = json!(historico);
+                            }
                             if p["config"].as_object().is_some_and(|c| !c.is_empty()) {
                                 d["config"] = p["config"].clone();
                             }
@@ -1181,7 +1228,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 dados["pasta"] = json!(p);
             }
             if let Some(p) = a.get("propriedades") {
-                dados["props"] = mapa.props_por_id(&conn, tipo_id, p)?;
+                dados["props"] = mapa.props_por_id(&conn, tipo_id, p, a.get("criar_opcoes").and_then(|v| v.as_bool()).unwrap_or(false))?;
             }
             let id = db::criar_item(&conn, &dados).map_err(e)?;
             if a.get("criar_pasta").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -1210,7 +1257,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 dados["favorito"] = json!(f);
             }
             if let Some(p) = a.get("propriedades") {
-                dados["props"] = mapa.props_por_id(&conn, tipo_id, p)?;
+                dados["props"] = mapa.props_por_id(&conn, tipo_id, p, a.get("criar_opcoes").and_then(|v| v.as_bool()).unwrap_or(false))?;
             }
             db::atualizar_item(&conn, id, &dados).map_err(e)?;
             Ok(mapa.humano(&db::ler_item(&conn, id).map_err(e)?))
@@ -1334,6 +1381,23 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
             let id = id_de(&conn, a)?;
             let p = atelier_core::pastas::criar(&conn, std::path::Path::new(&banc.caminho), &banc.nome, id, autor).map_err(e)?;
             Ok(json!({ "pasta": p }))
+        }
+        "trazer_arquivos" => {
+            let id = id_de(&conn, a)?;
+            let destino = s(a, "destino").unwrap_or("insumos").to_string();
+            let origens: Vec<String> = a
+                .get("caminhos")
+                .and_then(|v| v.as_array())
+                .map(|l| l.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            if origens.is_empty() {
+                return Err("informe os caminhos (absolutos) dos arquivos".into());
+            }
+            let pasta = atelier_core::pastas::criar(&conn, std::path::Path::new(&banc.caminho), &banc.nome, id, autor).map_err(e)?;
+            let nomes = atelier_core::pastas::copiar_para(std::path::Path::new(&pasta), &destino, &origens).map_err(e)?;
+            db::anotar(&conn, id, &format!("Arquivos em {destino}/: {}", nomes.join(", ")), autor).map_err(e)?;
+            let _ = post_api("/api/tela", &json!({ "acao": "recarregar" }));
+            Ok(json!({ "ok": true, "pasta": pasta, "destino": destino, "copiados": nomes }))
         }
         "criar_tipo" => {
             let id = db::criar_tipo(&conn, &json!({ "nome": s(a, "nome"), "icone": s(a, "icone") })).map_err(e)?;
@@ -1619,7 +1683,9 @@ ao navegador do sistema, se ele quiser; você não abre o navegador por conta pr
 ser mostrados dentro de outro app: a aba fica em branco e o usuário usa o botão."),
         ("pastas", "Nunca crie pasta de trabalho por conta própria: `criar_pasta` (ou `criar_documento` com criar_pasta) cria \
 itens/<código>-<título>/ com insumos/ (o que entra), artefatos/ (o que sai), rascunho/ e um CLAUDE.md, ligada ao documento. \
-Registre o andamento no documento com `anotar`, não em arquivos soltos."),
+Registre o andamento no documento com `anotar`, não em arquivos soltos. Arquivo de fora da bancada (outro projeto, \
+Downloads) entra com `trazer_arquivos` (id, caminhos absolutos, destino insumos|artefatos|rascunho): copia sem sobrescrever \
+e anota na linha do tempo."),
         ("checklist", "Roteiro de execução com muitos passos é um arquivo <nome>.checklist.json na pasta do documento (a tela \
 mostra como checklist e grava o progresso). Leia o formato com `checklist` acao \"formato\" antes de criar. Parâmetros têm \
 nome único; `{{chave}}` é trocado no texto e no título do passo; valor secreto vai para o cofre e fica `cofre:<id>`."),

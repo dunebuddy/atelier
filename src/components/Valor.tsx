@@ -3,10 +3,9 @@ import { BotaoWorkspace } from "./BotaoWorkspace";
 import {
   CalendarDays, Clock, ExternalLink, Flag, Hash, Link2, Mail, PenLine, Phone, Plus, SquareCheck, Tag, Tags, Waypoints, X,
 } from "lucide-react";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   acrescentarOpcao, api, ConfigProp, Cor, corAleatoria, LISTAVEIS, Especie, Esquema, Item, Link as LinkItem, Opcao, opcoesDe, Propriedade, Props, propsDoTipo, Valor,
- linkDoMolde } from "../api";
+ linkDoMolde, abrirNoNavegador } from "../api";
 import { abrir } from "../ui";
 import { lembrarResumo, useResumos } from "../resumos";
 import { Popover, usePopover } from "./Popover";
@@ -165,7 +164,7 @@ export function ValorProp({
               className="btn-icone"
               style={{ width: 22, height: 22, flexShrink: 0 }}
               title={`Abrir ${link}`}
-              onClick={(e) => { e.stopPropagation(); openUrl(link).catch(() => window.open(link)); }}
+              onClick={(e) => { e.stopPropagation(); abrirNoNavegador(link); }}
             >
               <ExternalLink size={13} />
             </button>
@@ -182,7 +181,7 @@ export function ValorProp({
               className="btn-icone"
               style={{ width: 22, height: 22 }}
               title="Abrir no navegador"
-              onClick={(e) => { e.stopPropagation(); openUrl(valor).catch(() => window.open(valor)); }}
+              onClick={(e) => { e.stopPropagation(); abrirNoNavegador(valor); }}
             >
               <ExternalLink size={13} />
             </button>
@@ -200,7 +199,7 @@ export function ValorProp({
           onClick={(e) => {
             if (["url", "email", "telefone"].includes(prop.especie) && typeof valor === "string" && valor && (e.ctrlKey || e.metaKey)) {
               const u = prop.especie === "email" ? `mailto:${valor}` : prop.especie === "telefone" ? `tel:${valor.replace(/[^\d+]/g, "")}` : valor;
-              openUrl(u).catch(() => window.open(u));
+              abrirNoNavegador(u);
               return;
             }
             setEditando(true);
@@ -323,7 +322,7 @@ function ValorLinks({ valor, aoMudar, classe, linhaUnica }: { valor: Valor | und
               const f = ferramentaDo(l.url);
               return (
                 <span key={i} className="link-chip" title={l.url}>
-                  <button onClick={(e) => { e.stopPropagation(); openUrl(l.url).catch(() => window.open(l.url)); }}>
+                  <button onClick={(e) => { e.stopPropagation(); abrirNoNavegador(l.url); }}>
                     <span className={`selo cor-${f.cor}`}>{f.nome}</span>
                     <span className="link-rotulo">{l.rotulo ?? l.url.replace(/^https?:\/\//, "")}</span>
                   </button>

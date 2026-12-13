@@ -201,6 +201,7 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/aposentados/busca", get(buscar_aposentados))
         .route("/api/itens/{id}/arquivos", get(arquivos_do_item).post(trazer_arquivos))
         .route("/api/abrir-arquivo", post(abrir_arquivo))
+        .route("/api/abrir-url", post(abrir_url))
         .route("/api/explorar", get(crate::explorador::explorar))
         .route("/api/arquivo", get(crate::explorador::arquivo).put(crate::explorador::salvar))
         .route("/api/arquivo/info", get(crate::explorador::info))
@@ -795,6 +796,24 @@ async fn abrir_arquivo(Json(d): Json<Value>) -> R {
     Ok(Json(json!({ "ok": true })))
 }
 
+/// Abre um endereço (http, https, mailto) no navegador do sistema. Pelo núcleo, e não pelo plugin do Tauri, porque
+/// no AppImage o `xdg-open` precisa do ambiente do sistema (com o da imagem, ele não abria nada: ver
+/// `sistema::ajustes_de_ambiente`).
+async fn abrir_url(Json(d): Json<Value>) -> R {
+    let url = d.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let minusc = url.to_lowercase();
+    if !["http://", "https://", "mailto:"].iter().any(|p| minusc.starts_with(p)) || url.chars().any(|c| c.is_control()) {
+        return Err(Erro::Invalido("só abro endereço http, https ou mailto".into()));
+    }
+    let r = if cfg!(windows) {
+        std::process::Command::new("explorer").arg(url).spawn()
+    } else {
+        crate::sistema::ambiente_limpo(&mut std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" })).arg(url).spawn()
+    };
+    r.map_err(|e| Erro::Invalido(format!("não consegui abrir o navegador: {e}")))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
 /// Cria a pasta de trabalho do item dentro da bancada aberta.
 async fn criar_pasta(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     let banc = b.bancada_ativa().ok_or(Erro::Invalido("nenhuma bancada aberta".into()))?;
@@ -1058,7 +1077,7 @@ async fn tela(State(b): State<Banco>, Json(d): Json<Value>) -> R {
                 let raiz = crate::explorador::raiz(&b)?;
                 if crate::explorador::dentro(&raiz, p).is_err() {
                     return Err(Erro::Invalido(format!(
-                        "fora da bancada: o atelier só abre arquivos de dentro da bancada aberta ({}). Copie o arquivo para a pasta de um documento (criar_pasta) e abra de lá: {arq}",
+                        "fora da bancada: o atelier só abre arquivos de dentro da bancada aberta ({}). Traga o arquivo para a pasta de um documento (trazer_arquivos) e abra de lá: {arq}",
                         raiz.display()
                     )));
                 }

@@ -9,14 +9,13 @@ import TaskList from "@tiptap/extension-task-list";
 import TaskItem from "@tiptap/extension-task-item";
 import Link from "@tiptap/extension-link";
 import { Markdown } from "tiptap-markdown";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { CaixaPrompt, cancelarPrompt, ContextoPrompt, PromptPendente } from "./PromptAgente";
 import { blocosDeTabela, BlocoCodigo, Imagem, TarefasCompactas } from "./EditorBlocos";
 import { verImagem } from "./VerImagem";
 import {
   Bold, Code, Copy, Heading2, Heading3, Italic, Link2, List, ListChecks, ListOrdered, Lock, Paperclip, Quote, Scissors, SquareCode, Strikethrough, Table as IconeTabela,
 } from "lucide-react";
-import { api, Entrada } from "../api";
+import { abrirNoNavegador, api, Entrada } from "../api";
 import { abrirSite } from "./Site";
 import { Popover } from "./Popover";
 
@@ -31,7 +30,7 @@ export function abrirLink(url: string) {
     import("../api").then(({ api }) => api.abrirArquivo(decodeURI(url.slice(8)).replace(/\//g, navigator.userAgent.includes("Windows") ? "\\" : "/")));
     return;
   }
-  openUrl(url).catch(() => window.open(url, "_blank"));
+  abrirNoNavegador(url);
 }
 
 /** `#a3f9c21` no texto ganha destaque; Ctrl+clique abre o item. */

@@ -22,7 +22,7 @@ import { Sidebar, type Navegacao } from "./components/Sidebar";
 import { cliqueNoOutro, Contexto, PainelTrabalho } from "./components/Painel";
 import * as P from "./painel";
 import { EstadoPainel, janelaAtiva, rotaDe } from "./painel";
-import { avisar, falhou, guardar, ler, Rota, Tema } from "./ui";
+import { avisar, falhou, guardar, ler, passoZoom, Rota, Tema } from "./ui";
 import { AposentarWorkspace } from "./components/Aposentar";
 import type { Lugar } from "./components/JanelaSolta";
 
@@ -263,10 +263,8 @@ export default function App() {
   useEffect(() => definirAtalhos(prefs?.atalhos), [prefs?.atalhos]);
   useEffect(() => {
     const f = (e: KeyboardEvent) => {
-      const passos = [80, 85, 90, 100, 110, 125, 140, 160];
-      const i = passos.findIndex((p) => p >= zoom);
-      if (bate("zoom-mais", e)) { e.preventDefault(); mudarPrefs({ zoom: passos[Math.min(passos.length - 1, (passos[i] === zoom ? i : i - 1) + 1)] }); }
-      if (bate("zoom-menos", e)) { e.preventDefault(); mudarPrefs({ zoom: passos[Math.max(0, i - 1)] }); }
+      if (bate("zoom-mais", e)) { e.preventDefault(); mudarPrefs({ zoom: passoZoom(zoom, 1) }); }
+      if (bate("zoom-menos", e)) { e.preventDefault(); mudarPrefs({ zoom: passoZoom(zoom, -1) }); }
       if (bate("zoom-normal", e)) { e.preventDefault(); mudarPrefs({ zoom: 100 }); }
     };
     window.addEventListener("keydown", f);
@@ -596,7 +594,7 @@ export default function App() {
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // o que está na tela, em texto: vai para a API (o agente consulta com tela → estado) e para o Comando
-  const descricaoTela = useMemo(() => (ws ? descreverTela(ws, bancadas, visoes) : ""), [ws, bancadas, visoes]);
+  const descricaoTela = useMemo(() => (ws ? descreverTela(ws, bancadas, visoes, zoom) : ""), [ws, bancadas, visoes, zoom]);
   useEffect(() => {
     if (!descricaoTela) return;
     const t = window.setTimeout(() => api.estadoDaTela(descricaoTela).catch(() => {}), 400);
@@ -756,6 +754,8 @@ export default function App() {
         abrirConfig={() => setConfig("aparencia")}
         abrirAtalhos={() => setConfig("atalhos")}
         nav={nav}
+        zoom={zoom}
+        mudarZoom={(z) => mudarPrefs({ zoom: z })}
         workspace={
           <SeletorWorkspace
             ws={ws}

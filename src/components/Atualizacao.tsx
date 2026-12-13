@@ -2,7 +2,7 @@ import { createPortal } from "react-dom";
 import { configuracao, notificar } from "../notificacoes";
 import { useCallback, useEffect, useState } from "react";
 import { CircleCheck, Download, Sparkles, X } from "lucide-react";
-import { Preferencias } from "../api";
+import { abrirNoNavegador, Preferencias } from "../api";
 import { avisar, falhou, guardar, ler } from "../ui";
 import { procurarModelosNovos } from "../ditado";
 
@@ -144,5 +144,5 @@ export function AvisoAtualizacao({ prefs }: { prefs: Preferencias | null }) {
 
 function abrirNotas() {
   const url = "https://github.com/dunebuddy/atelier/releases";
-  import("@tauri-apps/plugin-opener").then((o) => o.openUrl(url)).catch(() => window.open(url, "_blank"));
+  abrirNoNavegador(url);
 }

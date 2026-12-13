@@ -177,13 +177,109 @@ fn agentes() -> Vec<Agente> {
     ]
 }
 
-/// Onde está o `atelier-mcp`: ao lado do executável do app.
+/// Onde está o `atelier-mcp`: ao lado do executável do app. Num AppImage, o executável fica numa montagem temporária
+/// (`/tmp/.mount_atelieXXXXXX`, nome novo a cada abertura): aí vale a cópia fixa que o app deixa fora da imagem
+/// (`~/.local/share/atelier/atelier-mcp`, ver `tirar_servidor_da_imagem`).
 pub fn caminho_servidor() -> PathBuf {
-    let nome = if cfg!(windows) { "atelier-mcp.exe" } else { "atelier-mcp" };
+    if let Some(fixo) = servidor_fixo() {
+        return fixo;
+    }
+    servidor_ao_lado()
+}
+
+fn nome_servidor() -> &'static str {
+    if cfg!(windows) { "atelier-mcp.exe" } else { "atelier-mcp" }
+}
+
+fn servidor_ao_lado() -> PathBuf {
     std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join(nome)))
-        .unwrap_or_else(|| PathBuf::from(nome))
+        .and_then(|p| p.parent().map(|d| d.join(nome_servidor())))
+        .unwrap_or_else(|| PathBuf::from(nome_servidor()))
+}
+
+/// Rodando de um AppImage, o caminho fixo do servidor, fora da imagem.
+fn servidor_fixo() -> Option<PathBuf> {
+    if cfg!(windows) || std::env::var_os("APPIMAGE").is_none() {
+        return None;
+    }
+    Some(dirs::data_local_dir()?.join("atelier").join(nome_servidor()))
+}
+
+/// Um caminho de dentro de uma montagem de AppImage (some quando o app fecha).
+fn eh_montagem(s: &str) -> bool {
+    s.contains("/.mount_")
+}
+
+/// Na abertura, rodando de um AppImage: copia o `atelier-mcp` de dentro da imagem para o caminho fixo (só se mudou,
+/// e trocando o arquivo inteiro, para não mexer num servidor que está rodando) e conserta as configurações dos
+/// agentes que ficaram com o caminho da montagem (as versões até a 0.2.36 gravavam esse). Fora de AppImage, nada.
+pub fn tirar_servidor_da_imagem() -> Res<()> {
+    let Some(fixo) = servidor_fixo() else { return Ok(()) };
+    let dentro = servidor_ao_lado();
+    if !dentro.is_file() {
+        return Ok(());
+    }
+    let novo = std::fs::read(&dentro).map_err(|e| Erro::Invalido(format!("não li {dentro:?}: {e}")))?;
+    if std::fs::read(&fixo).ok().as_deref() != Some(&novo[..]) {
+        if let Some(d) = fixo.parent() {
+            std::fs::create_dir_all(d).map_err(|e| Erro::Invalido(format!("não criei {d:?}: {e}")))?;
+        }
+        let tmp = fixo.with_extension("novo");
+        std::fs::write(&tmp, &novo).map_err(|e| Erro::Invalido(format!("não gravei {tmp:?}: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+        }
+        std::fs::rename(&tmp, &fixo).map_err(|e| Erro::Invalido(format!("não troquei {fixo:?}: {e}")))?;
+    }
+    consertar_caminhos(&fixo.to_string_lossy());
+    Ok(())
+}
+
+/// Troca, nas configurações dos agentes (MCP e hooks), o caminho de montagem do servidor pelo fixo.
+fn consertar_caminhos(fixo: &str) {
+    let l = lugares();
+    let mut arquivos: Vec<PathBuf> = agentes().iter().flat_map(|a| (a.arquivos)(&l)).collect();
+    // o Claude Code guarda o MCP no ~/.claude.json (pela CLI) e os hooks no settings.json
+    arquivos.push(l.home.join(".claude.json"));
+    arquivos.push(l.home.join(".claude").join("settings.json"));
+    arquivos.sort();
+    arquivos.dedup();
+    for p in arquivos {
+        let Ok(s) = std::fs::read_to_string(&p) else { continue };
+        if !eh_montagem(&s) {
+            continue;
+        }
+        let trocado = trocar_montagem(&s, fixo);
+        if trocado != s {
+            let _ = gravar(&p, &trocado);
+        }
+    }
+}
+
+/// `/tmp/.mount_xxx/usr/bin/atelier-mcp` (em qualquer lugar do texto) → o caminho fixo.
+fn trocar_montagem(s: &str, fixo: &str) -> String {
+    let fim = format!("/{}", nome_servidor());
+    let mut saida = String::with_capacity(s.len());
+    let mut resto = s;
+    while let Some(i) = resto.find("/.mount_") {
+        // o começo do caminho: volta até um separador (aspas, espaço, início)
+        let ini = resto[..i].rfind(|c: char| c == '"' || c == '\'' || c.is_whitespace() || c == '=').map(|k| k + 1).unwrap_or(0);
+        let depois = &resto[i..];
+        let corte = depois.find(|c: char| c == '"' || c == '\'' || c == '\\' || c.is_whitespace()).unwrap_or(depois.len());
+        let caminho = &resto[ini..i + corte];
+        saida.push_str(&resto[..ini]);
+        if caminho.ends_with(&fim) {
+            saida.push_str(fixo);
+        } else {
+            saida.push_str(caminho);
+        }
+        resto = &resto[i + corte..];
+    }
+    saida.push_str(resto);
+    saida
 }
 
 pub fn no_path(bin: &str) -> bool {
@@ -516,5 +612,19 @@ mod testes {
         for a in agentes() {
             assert!(trecho(&a, "/x/atelier-mcp").contains("/x/atelier-mcp"), "{}", a.id);
         }
+    }
+
+    #[test]
+    fn troca_o_caminho_da_montagem_do_appimage() {
+        let fixo = "/home/p/.local/share/atelier/atelier-mcp";
+        let json = r#"{"mcpServers":{"atelier":{"command":"/tmp/.mount_ateliecoblpG/usr/bin/atelier-mcp","args":[]},"x":{"command":"/tmp/.mount_outro/usr/bin/coisa"}}}"#;
+        let t = trocar_montagem(json, fixo);
+        assert!(t.contains(r#""command":"/home/p/.local/share/atelier/atelier-mcp""#), "{t}");
+        assert!(t.contains("/tmp/.mount_outro/usr/bin/coisa"), "o que não é nosso fica: {t}");
+        // hook do Claude Code: com aspas escapadas dentro do JSON e o argumento depois
+        let hook = r#""command": "\"/tmp/.mount_abc/usr/bin/atelier-mcp\" hook terminou""#;
+        assert_eq!(trocar_montagem(hook, fixo), r#""command": "\"/home/p/.local/share/atelier/atelier-mcp\" hook terminou""#);
+        let toml = "command = \"/tmp/.mount_q1/usr/bin/atelier-mcp\"\n";
+        assert_eq!(trocar_montagem(toml, fixo), "command = \"/home/p/.local/share/atelier/atelier-mcp\"\n");
     }
 }

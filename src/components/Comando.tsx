@@ -53,7 +53,7 @@ function descreverRota(r: Rota): string {
 }
 
 /** O que está na tela, em texto, para o agente saber onde o usuário está. */
-export function descreverTela(ws: W.Workspaces, bancadas: Bancadas | null, visoes: Visao[] | null): string {
+export function descreverTela(ws: W.Workspaces, bancadas: Bancadas | null, visoes: Visao[] | null, zoom = 100): string {
   const l: string[] = [];
   if (bancadas?.ativa) l.push(`Bancada aberta: ${bancadas.ativa.nome} (${bancadas.ativa.caminho}).`);
   const outras = bancadas?.bancadas.filter((b) => b.caminho !== bancadas.ativa?.caminho).map((b) => b.nome) ?? [];
@@ -66,12 +66,18 @@ export function descreverTela(ws: W.Workspaces, bancadas: Bancadas | null, visoe
     const ativa = janelaAtiva(e);
     // painéis numerados (0 = esquerda, 1 = direita) e cada janela com o id dela: o agente fecha/foca pelo id e abre
     // no painel certo (tela: fechar/focar com janela, abrir com painel)
+    // a aba que o Paulo está olhando ("esse aqui"): a janela ativa do painel com o foco
+    if (ativa) {
+      const m = e.metades.findIndex((x) => x.janelas.some((j) => j.id === ativa.id));
+      l.push(`Aba atual (a que o Paulo está vendo agora): janela "${ativa.id}" no painel ${m}: "${ativa.titulo ?? "…"}" — ${descreverRota(rotaDe(ativa))}.`);
+    } else l.push("Aba atual: nenhuma (painel vazio).");
     l.push(`Painéis: ${e.metades.length} (0 = esquerda${e.metades.length > 1 ? ", 1 = direita" : ""}); foco no painel ${e.foco}.`);
     e.metades.forEach((m, i) => {
       const js = m.janelas.map((j, pos) => `posição ${pos + 1}, janela "${j.id}"${j.id === ativa?.id ? " [em foco]" : ""}${j.fixada ? " [fixada]" : ""}${j.id === e.expandida ? " [expandida]" : ""}: "${j.titulo ?? "…"}" — ${descreverRota(rotaDe(j))}`);
       l.push(`Painel ${i}${e.metades.length > 1 ? ` (${LADOS[i]})` : ""}${m.escondida ? " [escondido pelo Paulo]" : ""}, modo ${m.modo}: ${js.length ? js.join(" · ") : "vazio"}.`);
     });
   }
+  l.push(`Zoom (tamanho da letra): ${zoom}%${zoom === 100 ? " (o normal)" : ""}.`);
   return l.join("\n");
 }
 

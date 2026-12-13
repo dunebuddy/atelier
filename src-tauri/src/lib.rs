@@ -253,6 +253,8 @@ fn link_inicial() -> Option<String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // AppImage no Linux: o WebKit da imagem cai com emoji COLRv1 (Fedora 45); esconde essas fontes antes do GTK
+    atelier_core::sistema::fontes_sem_colrv1();
     // quando o núcleo cai (pânico, falta de memória), o motivo fica no ~/atelier/erros.log
     atelier_core::queda::registrar(env!("CARGO_PKG_VERSION"));
     let estado = api::Estado::iniciar().unwrap_or_else(|e| panic!("não abri a bancada: {e}"));
@@ -299,6 +301,13 @@ pub fn run() {
                     }
                 }
             }
+
+            // AppImage: o servidor MCP sai da montagem temporária para um caminho fixo (o que os agentes gravam)
+            std::thread::spawn(|| {
+                if let Err(e) = atelier_core::integracoes::tirar_servidor_da_imagem() {
+                    eprintln!("atelier: não tirei o atelier-mcp da imagem: {e}");
+                }
+            });
 
             // bandeja: clique traz a janela; o menu tem Capturar, Abrir e Sair
             let capturar = MenuItem::with_id(app, "capturar", "Capturar…", true, None::<&str>)?;

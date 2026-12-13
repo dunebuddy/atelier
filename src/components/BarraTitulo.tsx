@@ -2,10 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { linkDoc, RE_CODIGO_SOLTO, RE_LINK, seguirLink } from "../links";
 import { BotaoWorkspace } from "./BotaoWorkspace";
 import {
-  ChevronLeft, ChevronRight, Copy, Keyboard, Minus, PanelLeft, Search, Settings, Sparkles, Square, Trash2, X,
+  ChevronLeft, ChevronRight, Copy, Keyboard, Minus, PanelLeft, Plus, Search, Settings, Sparkles, Square, Trash2, X,
 } from "lucide-react";
 import { api, Esquema, Item } from "../api";
-import { falhou, ler, Rota } from "../ui";
+import { falhou, ler, passoZoom, Rota } from "../ui";
 import { Popover, usePopover } from "./Popover";
 import { acharAtalhos, bate, combinacao, dispararAtalho } from "../atalhos";
 import type { Navegacao } from "./Sidebar";
@@ -25,8 +25,11 @@ async function janela() {
 export { Marca };
 
 export function BarraTitulo({
-  esquema, rota, ir, trilha, alternarMenu, abrirConfig, abrirAtalhos, aoApagarItem, workspace, nav,
+  esquema, rota, ir, trilha, alternarMenu, abrirConfig, abrirAtalhos, aoApagarItem, workspace, nav, zoom, mudarZoom,
 }: {
+  /** tamanho da letra (zoom) em %; fora de 100% aparece na barra, com − e + e o número voltando a 100% */
+  zoom: number;
+  mudarZoom: (z: number) => void;
   /** voltar/avançar da janela com o foco: ficam aqui em cima, à vista mesmo com a barra lateral escondida */
   nav: Navegacao;
   abrirAtalhos: () => void;
@@ -117,6 +120,13 @@ export function BarraTitulo({
           >
             <Trash2 size={16} /> {apagando && <span style={{ fontSize: 12.5 }}>Confirmar</span>}
           </button>
+        )}
+        {zoom !== 100 && (
+          <div className="bt-zoom" title="Tamanho da letra (zoom)">
+            <button className="bt-btn" title={`Letra menor (${combinacao("zoom-menos")})`} onClick={() => mudarZoom(passoZoom(zoom, -1))} disabled={zoom <= 80}><Minus size={13} /></button>
+            <button className="bt-zoom-valor" title={`Voltar a 100% (${combinacao("zoom-normal")})`} onClick={() => mudarZoom(100)}>{zoom}%</button>
+            <button className="bt-btn" title={`Letra maior (${combinacao("zoom-mais")})`} onClick={() => mudarZoom(passoZoom(zoom, 1))} disabled={zoom >= 160}><Plus size={13} /></button>
+          </div>
         )}
         <button className="bt-btn" title={`Comando para o agente (${combinacao("comando")})`} onClick={() => window.dispatchEvent(new Event("atelier:comando"))}><Sparkles size={16} /></button>
         <Sino />

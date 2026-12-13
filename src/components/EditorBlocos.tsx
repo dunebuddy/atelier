@@ -1,6 +1,6 @@
 // Blocos do editor que o markdown sabe guardar: tabela, imagem, código com cores e diagrama Mermaid.
 // Tudo volta para o markdown igual entrou (é o que o `tiptap-markdown` grava), para não perder nada ao editar.
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { Extension } from "@tiptap/core";
 import { NodeViewContent, NodeViewProps, NodeViewWrapper, ReactNodeViewRenderer } from "@tiptap/react";
 import type { Node as PMNode } from "@tiptap/pm/model";
@@ -14,6 +14,7 @@ import CodeBlockLowlight, { CodeBlockLowlightOptions } from "@tiptap/extension-c
 import { common, createLowlight } from "lowlight";
 import { api, BASE, Esquema, Item, Propriedade } from "../api";
 import { abrir } from "../ui";
+import { desenharMermaid } from "../mermaid";
 
 // célula com um parágrafo só: assim a tabela sempre volta como tabela de markdown (com lista ou várias linhas dentro,
 // o `tiptap-markdown` gravaria HTML, que o editor não lê de volta)
@@ -132,25 +133,18 @@ function VistaCodigo({ node, extension }: NodeViewProps) {
   );
 }
 
-let proximoDiagrama = 0;
-
 /** Desenha o Mermaid (a biblioteca só carrega quando aparece o primeiro diagrama). */
 function Diagrama({ codigo, aoClicar, aberto }: { codigo: string; aoClicar: () => void; aberto: boolean }) {
   const [svg, setSvg] = useState<string | null>(null);
   const [erro, setErro] = useState<string | null>(null);
-  const id = useRef(`mermaid-${++proximoDiagrama}`);
   useEffect(() => {
     let vivo = true;
     const t = window.setTimeout(async () => {
       try {
-        const { default: m } = await import("mermaid");
-        const escuro = getComputedStyle(document.documentElement).colorScheme.includes("dark");
-        m.initialize({ startOnLoad: false, theme: escuro ? "dark" : "default", securityLevel: "strict", fontFamily: "inherit" });
-        const r = await m.render(id.current, codigo);
-        if (vivo) { setSvg(r.svg); setErro(null); }
+        const r = await desenharMermaid(codigo);
+        if (vivo) { setSvg(r); setErro(null); }
       } catch (e) {
-        document.getElementById("d" + id.current)?.remove();
-        if (vivo) setErro(e instanceof Error ? e.message.split("\n")[0] : String(e));
+        if (vivo) setErro((e as Error).message);
       }
     }, 300);
     return () => { vivo = false; window.clearTimeout(t); };

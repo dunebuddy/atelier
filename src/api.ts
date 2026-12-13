@@ -308,6 +308,7 @@ export const api = {
   trazerArquivos: (id: number, caminhos: string[], destino = "insumos") =>
     req<{ copiados: string[] }>("POST", `/itens/${id}/arquivos`, { caminhos, destino }),
   abrirArquivo: (caminho: string) => req("POST", "/abrir-arquivo", { caminho }),
+  abrirUrl: (url: string) => req("POST", "/abrir-url", { url }),
   explorar: (caminho: string) => req<{ caminho: string; pai: string | null; entradas: Entrada[] }>("GET", `/explorar?caminho=${encodeURIComponent(caminho)}`),
   infoArquivo: (caminho: string) =>
     req<{ caminho: string; nome: string; especie: string; tamanho: number; modificado: string | null; ver?: string | null }>("GET", `/arquivo/info?caminho=${encodeURIComponent(caminho)}`),
@@ -664,4 +665,12 @@ export interface ResultadoAposentar {
   lixeira?: number;
   bytes_lixeira?: number;
   aviso?: string | null;
+}
+
+/** Abre um endereço no navegador do sistema: pelo núcleo (no AppImage do Linux o plugin do Tauri não abria nada); o
+ *  que o núcleo não abre (outro esquema) vai pelo plugin, e no navegador de teste numa aba nova. */
+export function abrirNoNavegador(url: string) {
+  api.abrirUrl(url)
+    .catch(() => import("@tauri-apps/plugin-opener").then((o) => o.openUrl(url)))
+    .catch(() => window.open(url, "_blank"));
 }

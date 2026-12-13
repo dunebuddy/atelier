@@ -50,6 +50,7 @@ pub fn espécie(nome: &str) -> &'static str {
     match ext.as_str() {
         "pdf" => "pdf",
         "md" | "markdown" => "markdown",
+        "mmd" | "mermaid" => "diagrama",
         "html" | "htm" => "html",
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" | "avif" => "imagem",
         "mp4" | "webm" | "mov" | "m4v" => "video",
@@ -151,7 +152,7 @@ pub async fn salvar(State(b): State<Banco>, Json(d): Json<Value>) -> Result<Json
     }
     // só texto: arquivo sem extensão (Dockerfile, LEIAME) também vale
     let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    if !ext.is_empty() && !matches!(espécie(&p.to_string_lossy()), "texto" | "markdown" | "html") {
+    if !ext.is_empty() && !matches!(espécie(&p.to_string_lossy()), "texto" | "markdown" | "html" | "diagrama") {
         return Err(Erro::Invalido(format!("arquivo .{ext} não é texto; abra no programa dele")));
     }
     let conteudo = d.get("conteudo").and_then(|v| v.as_str()).ok_or(Erro::Invalido("sem conteúdo".into()))?;
@@ -311,6 +312,7 @@ mod testes {
     fn especies() {
         assert_eq!(espécie("a.PDF"), "pdf");
         assert_eq!(espécie("leia.md"), "markdown");
+        assert_eq!(espécie("fluxo.mmd"), "diagrama");
         assert_eq!(espécie("x.tsx"), "texto");
         assert_eq!(espécie("foto.jpeg"), "imagem");
         assert_eq!(espécie("planilha.XLSX"), "planilha");

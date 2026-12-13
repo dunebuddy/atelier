@@ -140,6 +140,10 @@ fn ajustes(appdir: &str, vars: impl Iterator<Item = (String, String)>) -> Vec<(S
         if DA_IMAGEM.contains(&k.as_str()) {
             return Some((k, None));
         }
+        // o fontconfig sem COLRv1 é só para o WebKit da imagem; os programas do sistema desenham COLRv1
+        if k == "FONTCONFIG_FILE" && v.ends_with(CONF_SEM_COLRV1) {
+            return Some((k, None));
+        }
         if !v.contains(raiz) {
             return None;
         }
@@ -147,6 +151,67 @@ fn ajustes(appdir: &str, vars: impl Iterator<Item = (String, String)>) -> Vec<(S
         Some((k, if resto.is_empty() { None } else { Some(resto.join(":")) }))
     })
     .collect()
+}
+
+// ---------- emoji COLRv1 no AppImage ----------
+//
+// O AppImage leva o WebKitGTK do Ubuntu 22.04, cujo FreeType não sabe desenhar fonte COLRv1 e derruba o app ao
+// mostrar um emoji colorido. O Fedora 45 só tem o Noto Color Emoji nesse formato (`Noto-COLRv1.ttf`). Então, rodando de
+// um AppImage, o atelier abre com um fontconfig que inclui o do sistema e esconde as fontes COLRv1 (o emoji sai na
+// fonte de emoji em preto e branco, ou em outra colorida no formato antigo). Quem já pôs FONTCONFIG_FILE manda.
+
+/// O arquivo de configuração do fontconfig que esconde as fontes COLRv1 (nome reconhecido em `ajustes`).
+const CONF_SEM_COLRV1: &str = "atelier-sem-colrv1.conf";
+
+/// Chamar antes de abrir a janela (o GTK lê o fontconfig uma vez). Fora de um AppImage no Linux, nada.
+pub fn fontes_sem_colrv1() {
+    if !cfg!(target_os = "linux") || std::env::var_os("APPDIR").is_none() || std::env::var_os("FONTCONFIG_FILE").is_some() {
+        return;
+    }
+    let colrv1 = fontes_colrv1();
+    if colrv1.is_empty() {
+        return;
+    }
+    let Some(pasta) = dirs::cache_dir().map(|d| d.join("atelier")) else { return };
+    let arquivo = pasta.join(CONF_SEM_COLRV1);
+    let mut conf = String::from(
+        "<?xml version=\"1.0\"?>\n<!DOCTYPE fontconfig SYSTEM \"fonts.dtd\">\n<!-- gerado pelo atelier: esconde do WebKit do AppImage as fontes COLRv1 -->\n<fontconfig>\n  <include ignore_missing=\"yes\">/etc/fonts/fonts.conf</include>\n  <selectfont>\n    <rejectfont>\n",
+    );
+    for f in &colrv1 {
+        let f = f.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        conf.push_str(&format!("      <glob>{f}</glob>\n"));
+    }
+    conf.push_str("    </rejectfont>\n  </selectfont>\n</fontconfig>\n");
+    if std::fs::create_dir_all(&pasta).is_err() || std::fs::write(&arquivo, conf).is_err() {
+        return;
+    }
+    // antes de qualquer thread: é o começo do programa
+    unsafe { std::env::set_var("FONTCONFIG_FILE", &arquivo) };
+}
+
+/// As fontes coloridas do sistema que estão no formato COLRv1 (pelo `fc-list`, com o ambiente do sistema).
+fn fontes_colrv1() -> Vec<String> {
+    let mut c = std::process::Command::new("fc-list");
+    c.args([":color=true", "file"]);
+    ambiente_limpo(&mut c);
+    let Ok(saida) = c.output() else { return vec![] };
+    String::from_utf8_lossy(&saida.stdout)
+        .lines()
+        .map(|l| l.trim().trim_end_matches(':').trim().to_string())
+        .filter(|f| !f.is_empty() && std::fs::read(f).is_ok_and(|b| eh_colrv1(&b)))
+        .collect()
+}
+
+/// A fonte tem tabela COLR versão 1 ou mais? (TrueType/OpenType, ou a primeira de uma coleção .ttc)
+fn eh_colrv1(b: &[u8]) -> bool {
+    let u16_em = |i: usize| b.get(i..i + 2).map(|x| u16::from_be_bytes([x[0], x[1]]) as usize);
+    let u32_em = |i: usize| b.get(i..i + 4).map(|x| u32::from_be_bytes([x[0], x[1], x[2], x[3]]) as usize);
+    let inicio = if b.starts_with(b"ttcf") { u32_em(12).unwrap_or(0) } else { 0 };
+    let Some(n) = u16_em(inicio + 4) else { return false };
+    (0..n).any(|k| {
+        let r = inicio + 12 + k * 16;
+        b.get(r..r + 4) == Some(b"COLR") && u32_em(r + 8).and_then(u16_em).is_some_and(|v| v >= 1)
+    })
 }
 
 /// `ajustes_de_ambiente` aplicado num `std::process::Command`.
@@ -185,6 +250,7 @@ mod testes {
             ("GTK_THEME", "Adwaita:light"),
             ("HOME", "/home/p"),
             ("LANG", "pt_BR.UTF-8"),
+            ("FONTCONFIG_FILE", "/home/p/.cache/atelier/atelier-sem-colrv1.conf"),
         ]
         .map(|(k, v)| (k.to_string(), v.to_string()));
         let a: std::collections::HashMap<_, _> = super::ajustes(d, vars.into_iter()).into_iter().collect();
@@ -194,6 +260,7 @@ mod testes {
         assert_eq!(a["GTK_IM_MODULE_FILE"], None);
         assert_eq!(a["APPIMAGE"], None);
         assert_eq!(a["GTK_THEME"], None);
+        assert_eq!(a["FONTCONFIG_FILE"], None);
         assert!(!a.contains_key("HOME") && !a.contains_key("LANG"), "o resto fica como está");
     }
 
@@ -208,6 +275,25 @@ mod testes {
         assert!(super::medir()["sessoes"]["7"].is_object(), "outro pid não apaga");
         super::esquecer_sessao(7, std::process::id());
         assert!(super::medir()["sessoes"]["7"].is_null());
+    }
+
+
+    #[test]
+    fn reconhece_fonte_colrv1() {
+        // cabeçalho sfnt com uma tabela COLR no fim do arquivo
+        let fonte = |versao: u16| {
+            let mut b = vec![0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+            b.extend_from_slice(b"COLR");
+            b.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 28, 0, 0, 0, 2]);
+            b.extend_from_slice(&versao.to_be_bytes());
+            b
+        };
+        assert!(super::eh_colrv1(&fonte(1)));
+        assert!(!super::eh_colrv1(&fonte(0)));
+        assert!(!super::eh_colrv1(b"lixo"));
+        if let Ok(b) = std::fs::read("/usr/share/fonts/google-noto-color-emoji-fonts/Noto-COLRv1.ttf") {
+            assert!(super::eh_colrv1(&b));
+        }
     }
 }
 

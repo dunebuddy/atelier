@@ -4,10 +4,8 @@
 import { useState } from "react";
 import { ExternalLink, RotateCw } from "lucide-react";
 
-/** Abre no navegador do sistema (no app) ou numa aba nova (no navegador de teste). */
-export function abrirNoNavegador(url: string) {
-  import("@tauri-apps/plugin-opener").then((o) => o.openUrl(url)).catch(() => window.open(url, "_blank"));
-}
+import { abrirNoNavegador } from "../api";
+export { abrirNoNavegador };
 
 /** Abre o endereço numa aba de site do atelier, ao lado da atual. */
 export function abrirSite(url: string) {

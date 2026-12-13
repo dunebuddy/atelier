@@ -313,7 +313,6 @@ body.redimensionando .sidebar { transition: none; }
 .bs-pilula .carinha, .bs-pilula .carinha.esperando, .bs-pilula .carinha.terminou { flex-shrink: 0; color: inherit; }
 @keyframes pilula-pisca { 50% { background: #fff; color: #d92d20; } }
 @keyframes pilula-pulsa { 50% { box-shadow: 0 0 0 3px rgba(217, 45, 32, .35); } }
-@media (prefers-reduced-motion: reduce) { .bs-pilula { animation: none; } }
 .bs-pilula-nome { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .bs-medida { display: flex; align-items: center; gap: 5px; height: 18px; line-height: 1; color: var(--texto-3); font-size: 11.5px; padding: 0 6px; border-radius: 6px; font-variant-numeric: tabular-nums; }
 .bs-medida:hover { background: var(--hover); color: var(--texto); }
@@ -1331,7 +1330,8 @@ body.arrastando-visao, body.arrastando-visao * { user-select: none; cursor: grab
   50% { transform: rotate(12deg) translateY(0); }
   75% { transform: rotate(0deg) translateY(-1.5px); }
 }
-@media (prefers-reduced-motion: reduce) { .carinha.trabalhando svg { animation: none; } }
+/* o balanço é o sinal de "trabalhando", não enfeite: fica mesmo com "menos movimento" no sistema (o Windows com os
+   efeitos de animação desligados parava o robozinho, só laranja; pedido do Paulo, 13/12) */
 
 /* trocar de bancada: confirmação */
 .modal.confirmar-bancada { max-width: 460px; padding: 20px 22px 16px; }
@@ -1611,3 +1611,28 @@ input::-ms-reveal, input::-ms-clear { display: none; }
   .ex-corpo.com-margem { flex-direction: column; }
   .ex-corpo.com-margem .cm-margem { width: auto; max-height: 45%; border-left: 0; border-top: 1px solid var(--borda); }
 }
+
+/* zoom fora de 100%: aparece na barra de título, com − e + e o número voltando a 100% */
+.bt-zoom { display: flex; align-items: center; gap: 1px; border: 1px solid var(--borda); border-radius: 8px; padding: 0 2px; height: 28px; margin-right: 4px; }
+.bt-zoom .bt-btn { width: 22px; height: 22px; padding: 0; border-radius: 6px; color: var(--texto-3); }
+.bt-zoom-valor { font: 600 11.5px/1 inherit; color: var(--texto-2); background: none; border: 0; padding: 4px 4px; border-radius: 6px; cursor: pointer; min-width: 38px; }
+.bt-zoom-valor:hover { background: var(--hover); color: var(--texto); }
+
+/* PDF: camada de texto do pdf.js por cima da página (transparente, só para selecionar) e os comentários */
+.ex-pdf-pagina { position: relative; overflow: hidden; }
+.ex-pdf .textLayer { position: absolute; inset: 0; overflow: clip; opacity: 1; line-height: 1; text-align: initial; z-index: 0; forced-color-adjust: none; transform-origin: 0 0; caret-color: CanvasText; }
+.ex-pdf .textLayer :is(span, br) { color: transparent; position: absolute; white-space: pre; cursor: text; transform-origin: 0% 0%; }
+.ex-pdf .textLayer span.markedContent { top: 0; height: 0; }
+.ex-pdf .textLayer ::selection { background: rgba(40, 110, 255, .3); }
+.ex-pdf .textLayer br::selection { background: transparent; }
+.ex-pdf .textLayer .endOfContent { display: block; position: absolute; inset: 100% 0 0; z-index: -1; cursor: default; user-select: none; }
+.ex-pdf .textLayer mark.atelier-c { color: transparent; background: rgba(250, 200, 60, .42); border-bottom: 2px solid rgba(225, 160, 20, .9); border-radius: 2px; cursor: pointer; padding: 0; }
+.ex-pdf .textLayer mark.atelier-c:hover { background: rgba(250, 190, 40, .62); }
+.ex-pdf .textLayer mark.atelier-c.resolvido { background: transparent; border-bottom: 2px dotted rgba(120, 180, 120, .85); }
+.ex-pdf .textLayer mark.atelier-c.ativo { background: rgba(250, 170, 40, .7); outline: 2px solid rgba(240, 150, 20, .95); }
+.ex-pdf .textLayer mark.atelier-c.pendente { background: rgba(120, 170, 250, .35); border-bottom-color: rgba(80, 130, 230, .9); cursor: text; }
+.ex-pdf-comentar { position: absolute; left: 12px; right: 12px; bottom: 12px; z-index: 5; background: var(--bg); border: 1px solid var(--borda-forte); border-radius: 10px; box-shadow: var(--sombra); padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+.ex-pdf-trecho { font-size: 12px; color: var(--texto-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ex-pdf-comentar textarea { resize: none; min-height: 48px; }
+.ex-pdf-comentar-rodape { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--texto-3); }
+.ex-pdf-comentar-rodape span { flex: 1; }

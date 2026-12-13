@@ -45,6 +45,7 @@ pub fn abrir(caminho: &Path) -> Res<Connection> {
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
     let antes: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     migrar(&conn)?;
+    limpar_marca_historico(&conn)?;
     // bancada nasce limpa: as sementes das migrations antigas (Task, Dívida, Hoje...) saem de bancada ainda sem itens
     if antes < 12 && conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM itens)", [], |r| r.get::<_, bool>(0))? {
         limpar_sementes(&conn)?;
@@ -910,6 +911,85 @@ pub fn garantir_opcao(conn: &Connection, tipo_id: Option<i64>, prop_id: i64, val
         conn.execute("UPDATE propriedades SET opcoes = ? WHERE id = ?", params![txt, prop_id])?;
     }
     Ok(())
+}
+
+/// Até a 0.2.36 o `esquema` do MCP mostrava as opções de histórico como "Concluído (histórico)"; os agentes copiavam o
+/// texto e a opção falsa nascia. Tira essa marca do fim de um valor.
+pub fn sem_marca_historico(valor: &str) -> &str {
+    let v = valor.trim_end();
+    for marca in ["(histórico)", "(historico)", "(Histórico)", "(Historico)", "(HISTÓRICO)", "(HISTORICO)"] {
+        if let Some(base) = v.strip_suffix(marca) {
+            return base.trim_end();
+        }
+    }
+    v
+}
+
+/// Junta as opções falsas "X (histórico)" na opção X (os documentos passam a ter X). Roda ao abrir o banco; sem
+/// opção falsa, não faz nada.
+pub fn limpar_marca_historico(conn: &Connection) -> Res<usize> {
+    let mut listas: Vec<(Option<i64>, i64, String)> = conn
+        .prepare("SELECT tipo_id, propriedade_id, opcoes FROM tipo_propriedades WHERE opcoes LIKE '%(hist%'")?
+        .query_map([], |r| Ok((Some(r.get(0)?), r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    listas.extend(
+        conn.prepare("SELECT id, opcoes FROM propriedades WHERE opcoes LIKE '%(hist%'")?
+            .query_map([], |r| Ok((None, r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?,
+    );
+    let mut feitas = 0;
+    for (tipo_id, prop_id, opcoes) in listas {
+        let lista: Value = serde_json::from_str(&opcoes).unwrap_or(json!([]));
+        let nomes: Vec<String> = lista.as_array().into_iter().flatten().filter_map(|o| o["nome"].as_str().map(String::from)).collect();
+        for falsa in nomes.iter().filter(|n| sem_marca_historico(n) != n.as_str()) {
+            let base = sem_marca_historico(falsa).to_string();
+            let existe = nomes.iter().any(|n| n != falsa && n.eq_ignore_ascii_case(&base));
+            if existe {
+                fundir_opcao(conn, tipo_id, prop_id, falsa, &base)?;
+            } else {
+                mudar_opcao(conn, tipo_id, prop_id, falsa, &json!({ "nome": base, "historico": true }))?;
+            }
+            feitas += 1;
+        }
+    }
+    Ok(feitas)
+}
+
+/// Os documentos com a opção `de` passam a ter `para` (que já existe), e `de` sai da lista.
+fn fundir_opcao(conn: &Connection, tipo_id: Option<i64>, prop_id: i64, de: &str, para: &str) -> Res<()> {
+    let tx = conn.unchecked_transaction()?;
+    let chave = prop_id.to_string();
+    // o nome certo de `para` (a caixa pode ser outra)
+    let linhas: Vec<(i64, Option<i64>, String)> = tx
+        .prepare(&format!("SELECT id, tipo_id, props FROM itens WHERE json_extract(props, '$.\"{prop_id}\"') IS NOT NULL"))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    for (id, t, props) in linhas {
+        if tipo_id.is_some() && t != tipo_id {
+            continue;
+        }
+        let mut v: Value = serde_json::from_str(&props).unwrap_or(json!({}));
+        let novo = match &v[&chave] {
+            Value::String(x) if x == de => json!(para),
+            Value::Array(l) => {
+                let mut nova: Vec<Value> = vec![];
+                for x in l {
+                    let x = if x.as_str() == Some(de) { json!(para) } else { x.clone() };
+                    if !nova.contains(&x) {
+                        nova.push(x);
+                    }
+                }
+                json!(nova)
+            }
+            _ => continue,
+        };
+        if novo != v[&chave] {
+            v[&chave] = novo;
+            tx.execute("UPDATE itens SET props = ? WHERE id = ?", params![v.to_string(), id])?;
+        }
+    }
+    tx.commit()?;
+    mudar_opcao(conn, tipo_id, prop_id, de, &json!({ "apagar": true }))
 }
 
 // ---------- esquema: tipos e propriedades ----------
@@ -2498,6 +2578,23 @@ mod testes {
         mudar_opcao(&c, Some(1), 1, "Fazendo", &json!({"apagar": true})).unwrap();
         assert!(ler_item(&c, a).unwrap().props.get("1").is_none(), "opção apagada sai do documento");
         assert_eq!(itens_com_valor(&c, 1).unwrap(), 0);
+    }
+
+    #[test]
+    fn opcao_falsa_com_marca_de_historico_volta_para_a_verdadeira() {
+        let c = banco();
+        // tipo 1 (semente): Status 1 com "Feita" de histórico; o agente gravou "Feita (histórico)" e a opção nasceu
+        let a = criar_item(&c, &json!({"titulo": "a", "tipo_id": 1, "modelo_id": null, "props": {"1": "Feita (histórico)"}})).unwrap();
+        garantir_opcao(&c, Some(1), 1, "Feita (histórico)").unwrap();
+        let b = criar_item(&c, &json!({"titulo": "b", "tipo_id": 1, "modelo_id": null, "props": {"1": "Feita"}})).unwrap();
+        assert_eq!(limpar_marca_historico(&c).unwrap(), 1);
+        assert_eq!(ler_item(&c, a).unwrap().props["1"], "Feita");
+        assert_eq!(ler_item(&c, b).unwrap().props["1"], "Feita");
+        let ops = esquema(&c).unwrap()["tipos"][0]["propriedades"][0]["opcoes"].clone();
+        assert!(!ops.to_string().contains("(hist"), "{ops}");
+        assert_eq!(limpar_marca_historico(&c).unwrap(), 0, "da segunda vez não há nada");
+        assert_eq!(sem_marca_historico("Concluído (histórico)"), "Concluído");
+        assert_eq!(sem_marca_historico("Concluído"), "Concluído");
     }
 
     #[test]

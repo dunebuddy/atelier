@@ -79,4 +79,10 @@ export function quando(iso: string) {
   return d.toLocaleDateString("pt-BR", { day: "2-digit", month: "short" }) + " " + hh;
 }
 
-
+/** Os passos do zoom (Ctrl+/Ctrl−, os botões da barra): o próximo acima (dir 1) ou abaixo (−1) do atual. */
+const PASSOS_ZOOM = [80, 85, 90, 100, 110, 125, 140, 160];
+export function passoZoom(zoom: number, dir: 1 | -1): number {
+  const i = PASSOS_ZOOM.findIndex((p) => p >= zoom);
+  if (dir > 0) return PASSOS_ZOOM[Math.min(PASSOS_ZOOM.length - 1, (PASSOS_ZOOM[i] === zoom ? i : i - 1) + 1)];
+  return PASSOS_ZOOM[Math.max(0, i - 1)];
+}

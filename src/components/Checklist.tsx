@@ -2,7 +2,7 @@ import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useS
 import { copiarSegredo } from "./Cofre";
 import { copiarLink, linkDoArquivo } from "../links";
 import {
-  ArrowDown, ArrowLeft, ArrowUp, Braces, Check, ChevronDown, ChevronRight, FilePlus, FileText, GripVertical, Link2, ListChecks,
+  ArrowDown, ArrowLeft, ArrowUp, Braces, Check, ChevronDown, ChevronRight, Copy, FilePlus, FileText, GripVertical, Link2, ListChecks,
   AlertTriangle, KeyRound, Lock, Paperclip, Pencil, Plus, RefreshCw, SkipForward, Trash2, Undo2, X,
 } from "lucide-react";
 import { api, BASE, Esquema, Props, Resumo } from "../api";
@@ -1078,6 +1078,8 @@ function EntradaValor({ ctx, k, placeholder }: { ctx: Ctx; k: string; placeholde
     return (
       <span className="ck-valor-cofre">
         <span className="ck-valor-cofre-txt" title="O valor está no cofre de segredos; no arquivo fica só a referência"><Lock size={12} /> no cofre</span>
+        <button className="btn ck-abrir-cofre" title="Copiar o valor sem mostrar (a área de transferência se limpa em 30 s)"
+          onClick={() => copiarSegredo(noCofre, doc.campos?.[k] ?? k)}><Copy size={13} /> Copiar</button>
         <button className="btn ck-abrir-cofre" title="Abrir este segredo no Cofre (ver, copiar, trocar)"
           onClick={(ev) => abrir({ v: "cofre", segredo: noCofre }, ev.ctrlKey || ev.metaKey)}><KeyRound size={13} /> Abrir no Cofre</button>
       </span>

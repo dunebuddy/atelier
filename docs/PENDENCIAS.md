@@ -26,10 +26,6 @@ Como usar:
   dele: só depois de um espaço, o acento seguinte faz o xterm reenviar a caixinha escondida inteira. Correção: a
   caixinha fica vazia depois de cada envio (`TerminalXterm.tsx`). **Falta confirmar** na máquina dele.
 ### Melhorias pedidas
-- **Painel flexível** (2026-12-13): arrastar a aba para qualquer borda cria coluna, linha inteira ou divide um painel;
-  Ctrl+B deixa só os ícones da barra. Junto, o **painel padrão** do workspace novo
-  (Configurações → Painel padrão e Ctrl+Shift+P → "Usar este painel como o padrão"). Feito na branch
-  `painel-flexivel` (worktree), **falta o Paulo testar** e juntar.
 ### Ideias antigas (ninguém pediu agora)
 - Migrar o posto `daily-work` para dentro do atelier (é trabalho no outro repositório, não aqui).
 
@@ -63,6 +59,15 @@ Como usar:
 - Configurações → Integrações → Claude Code: instalar o MCP e marcar **Comando**.
 
 ## Feito
+- **0.2.38** (2026-12-13) · Pedidos do Paulo no mesmo dia:
+  - **Painel flexível:** arrastar a aba para a borda do painel cria uma coluna (esquerda, direita) ou uma linha
+    inteira (em cima, embaixo); para a borda de um painel aberto divide ele; no meio vira aba dele. Prévia de onde
+    cai, alças em todas as divisões, painel que fica vazio pelo arrastar some. Ctrl+\ esconde e mostra os painéis
+    menos o 0. O layout antigo de duas metades vira o novo sozinho.
+  - **Painel padrão** do workspace novo: Configurações → Painel padrão e Ctrl+Shift+P → "Usar este painel como o
+    padrão" (documento do workspace, visões, documento específico, pasta, agentes, shells, Cofre, Favoritos...).
+  - **Ctrl+B** deixa só os ícones da barra lateral.
+  - MCP `tela`: painéis 0, 1, 2... e onde cada um fica; visão geral dos workspaces desenha o arranjo.
 - **0.2.37** (2026-12-13) · Lista trazida pelo Paulo em 2026-12-13
   (os `nao_consigo` da máquina do trabalho, os Problemas #cc8a971 e #5d6723c da bancada MDB e o que ele notou no uso):
   - **Mermaid no visualizador de arquivos** (#cc8a971): bloco ```mermaid dentro de `.md` e arquivo `.mmd`/`.mermaid`

@@ -887,8 +887,8 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
   cima/embaixo, com porcentagens); `painel` com número que não existe cria um à direita.
 - Visão geral dos workspaces desenha o arranjo. Teste: script em bun com os casos do modelo e arrastar de verdade no
   Firefox sem janela (coluna, divisão embaixo, linha inteira, alça, Ctrl+B).
-- **Ponto de parada:** o Paulo testar na worktree (`bun run tauri dev` dentro de `.claude/worktrees/painel-flexivel`)
-  antes de juntar na `master`. Não foi testado com terminal de verdade dentro de um painel dividido em linha.
+- Não foi testado com terminal de verdade dentro de um painel dividido em linha, nem o painel padrão com um agente
+  de verdade (o teste sem janela não tem agente ligado).
 - **Painel padrão** (mesmo dia, pedido do Paulo: "quando eu começo, eu sempre gosto que venha o documento e um
   agente"). Workspace novo nasce de um modelo (`src/painelPadrao.ts`): grupos com abas-"peça" (documento do
   workspace, visão pelo nome, documento pelo código, pasta do workspace em lista ou árvore, terminal com agente ou
@@ -898,4 +898,5 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
   Configurações → Painel padrão monta e edita (abas, ordem, a que fica à frente, modo, dividir, tirar painel, foco).
   O `W.abrir` marca o estado como `novo`; o App monta o modelo se o painel continua intocado (só a aba com que
   nasceu). Workspace aberto pelo agente que já abriu outra coisa nele fica como está.
-
+- **0.2.38 publicada** (tag `v0.2.38`), a pedido do Paulo, direto da branch (sem ele testar antes). Ponto de parada:
+  ver no uso o arrastar com terminais e o painel padrão com o agente dele.

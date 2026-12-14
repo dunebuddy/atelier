@@ -925,3 +925,5 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
   separador); aberta continua (o + de criar está nela). Só CSS em `.sidebar.trilho` e duas condições no `Sidebar.tsx`.
 - Testado no Firefox sem janela (`bun run teste` + puppeteer), sem consulta e com consulta + 5 visões.
 - As duas correções (AppImage e barra) vão juntas, a pedido do Paulo.
+- **0.2.39 publicada** (tag `v0.2.39`), a pedido do Paulo. Ponto de parada: ver a barra recolhida no uso e, no
+  Linux, se os erros do grep/flatpak somem (a reabertura limpa só vale a partir da atualização seguinte à 0.2.39).

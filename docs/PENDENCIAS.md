@@ -22,13 +22,6 @@ Como usar:
 > 0.2.7). Pedido novo entra aqui.
 
 ### Bugs
-- **Linux/AppImage: erros do grep (libpcre2-8.so.0) e do flatpak (g_once_init_leave_pointer) ao abrir** (2026-12-14,
-  0.2.38 em outra máquina; aqui também na primeira vez). São programas do sistema rodando com as bibliotecas do
-  AppImage (Ubuntu 22.04). Dois furos: (1) depois de uma atualização, a versão nova era aberta pela antiga e herdava o
-  ambiente dela; a limpeza só tirava a montagem atual, e a antiga (ainda montada) ia para o terminal; (2) o plugin de
-  deep link rodava `xdg-mime` (script com grep) com o ambiente da imagem a cada abertura. **Corrigido no código:**
-  limpeza tira qualquer montagem de AppImage, reabrir depois de atualizar vai pelo núcleo com o ambiente do sistema,
-  registro do `atelier://` no Linux pelo núcleo (e só quando muda). Falta conferir na próxima atualização.
 - **Claude Code: o "á" ainda dava salto no Fedora do Paulo** (2026-11-21, depois da 0.2.31). Medido na máquina
   dele: só depois de um espaço, o acento seguinte faz o xterm reenviar a caixinha escondida inteira. Correção: a
   caixinha fica vazia depois de cada envio (`TerminalXterm.tsx`). **Falta confirmar** na máquina dele.
@@ -66,6 +59,15 @@ Como usar:
 - Configurações → Integrações → Claude Code: instalar o MCP e marcar **Comando**.
 
 ## Feito
+- **0.2.39** (2026-12-14) · Pedidos do Paulo no mesmo dia:
+  - **Barra lateral recolhida (Ctrl+B) no jeito do VS Code:** trilho de 48 px, botões na largura toda com o ícone
+    maior e sem caixa, apagados quando fechados, e o aberto marcado por uma barrinha na borda esquerda. Recolhida,
+    seção sem consulta ou sem visão não aparece (nem o separador dela).
+  - **Linux/AppImage:** os erros do grep (`libpcre2-8.so.0`) e do flatpak (`g_once_init_leave_pointer`) vinham de
+    programas do sistema rodando com as bibliotecas da imagem. A limpeza do ambiente tira qualquer montagem de
+    AppImage (não só a atual), a versão nova reabre com o ambiente do sistema depois de atualizar, e o registro do
+    `atelier://` não roda mais o `xdg-mime` com o ambiente da imagem. **Falta conferir** na atualização para a
+    0.2.39 (é ela que reabre a versão nova; a partir da próxima a reabertura já sai limpa).
 - **0.2.38** (2026-12-13) · Pedidos do Paulo no mesmo dia:
   - **Painel flexível:** arrastar a aba para a borda do painel cria uma coluna (esquerda, direita) ou uma linha
     inteira (em cima, embaixo); para a borda de um painel aberto divide ele; no meio vira aba dele. Prévia de onde

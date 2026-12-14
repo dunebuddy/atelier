@@ -186,7 +186,8 @@ impl Drop for Cliente {
     }
 }
 
-/// `initialize` com o que o atelier sabe receber (plano por id, compactação, avisos). Não anuncia `fs` nem
+/// `initialize` com o que o atelier sabe receber (plano por id, compactação, avisos, formulários: as perguntas
+/// nativas dos agentes, como o AskUserQuestion do Claude Code, e os pedidos dos servidores MCP). Não anuncia `fs` nem
 /// `terminal`: o agente lê, grava e roda comandos ele mesmo, direto na máquina.
 pub async fn iniciar(c: &Cliente) -> Resposta {
     c.pedir(
@@ -194,7 +195,7 @@ pub async fn iniciar(c: &Cliente) -> Resposta {
         json!({
             "protocolVersion": 1,
             "clientInfo": { "name": "atelier", "title": "atelier", "version": env!("CARGO_PKG_VERSION") },
-            "clientCapabilities": { "plan": {}, "session": { "compaction": {}, "notices": {} } },
+            "clientCapabilities": { "plan": {}, "session": { "compaction": {}, "notices": {} }, "elicitation": { "form": {}, "url": {} } },
         }),
         60,
     )

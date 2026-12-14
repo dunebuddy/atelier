@@ -400,3 +400,16 @@
 .cv-miniatura:hover { border-color: var(--borda-forte); }
 .cv-imagens-lateral .cv-imagens { margin: 4px 0 0; }
 .cv-imagens-lateral .cv-miniatura img { max-width: 76px; max-height: 60px; width: 76px; height: 60px; object-fit: cover; }
+
+/* formulário do agente */
+.cv-form-campo { display: flex; flex-direction: column; gap: 4px; }
+.cv-form-campo + .cv-form-campo { margin-top: 6px; }
+.cv-form-rotulo { font-size: 13px; }
+.cv-form-obrig { color: var(--t-red, #e5484d); }
+.cv-form-desc { font-size: 12px; }
+.cv-form-msg { white-space: pre-wrap; }
+.cv-form-simnao { display: flex; gap: 6px; }
+.cv-form-url { font-family: var(--mono, monospace); font-size: 12px; word-break: break-all; }
+.cv-opcao-desc { display: block; font-weight: 400; font-size: 12px; color: var(--texto-3); }
+.cv-form-recusar { gap: 6px; }
+.cv-form-nota { margin-top: 2px; }

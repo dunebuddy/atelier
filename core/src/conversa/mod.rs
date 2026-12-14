@@ -120,6 +120,8 @@ pub enum Cmd {
     /// desfazer as mudanças de arquivo do turno que começa na mensagem `evento` (None = a conversa toda), só de
     /// `caminho` se vier
     Desfazer { evento: Option<usize>, caminho: Option<String> },
+    /// a resposta a um formulário do agente: `accept` (com o conteúdo), `decline` ou `cancel`
+    Formulario { evento: usize, acao: String, conteudo: Value },
     /// liga ou desliga o modo Planejar (vale na próxima mensagem)
     Planejar { ligar: bool },
     /// sai do Planejar e manda o agente executar o plano que fez
@@ -160,6 +162,8 @@ struct Ator {
     nota: Option<String>,
     /// o modo Planejar que a sessão viva do agente tem agora (None = não sabe: aplica na próxima mensagem)
     planejar_aplicado: Option<bool>,
+    /// formulários do agente esperando resposta (`elicitation/create`): evento → id do pedido
+    formularios: HashMap<usize, Value>,
 }
 
 async fn receber(e: &mut Option<mpsc::UnboundedReceiver<Entrada>>) -> Option<Entrada> {
@@ -213,7 +217,7 @@ impl Ator {
         };
         Ator {
             viva, conn, bancada, id, cliente: None, entrada: None, sessao_viva: None, agente_vivo: agente, turno: None,
-            precisa_historico: false, carregando: false, corrente: None, ferramentas: HashMap::new(), nota: None, planejar_aplicado: None,
+            precisa_historico: false, carregando: false, corrente: None, ferramentas: HashMap::new(), nota: None, planejar_aplicado: None, formularios: HashMap::new(),
             compactacoes: HashMap::new(), permissoes: HashMap::new(), sujos: BTreeSet::new(), linha_suja: false,
             ultimo_uso: Instant::now(), proximo_componente: n as u64 + 1,
         }
@@ -742,6 +746,22 @@ impl Ator {
                 }
             }
             Cmd::Usado { evento } => self.mudar_evento(evento, |e| e["usado"] = json!(true)),
+            Cmd::Formulario { evento, acao, conteudo } => {
+                if let Some(id) = self.formularios.remove(&evento) {
+                    let mut r = json!({ "action": acao });
+                    if acao == "accept" {
+                        r["content"] = conteudo.clone();
+                    }
+                    if let Some(c) = &self.cliente {
+                        let _ = c.responder(id, r).await;
+                    }
+                    self.mudar_evento(evento, |e| e["resposta"] = json!({ "acao": acao, "conteudo": conteudo }));
+                    if self.q(|q| q.trabalhando) {
+                        avisar_tela(self.id, "trabalhando");
+                    }
+                    self.gravar();
+                }
+            }
             Cmd::Planejar { ligar } => {
                 self.mudar_estado("planejar", json!(ligar));
                 self.meta();
@@ -871,6 +891,13 @@ impl Ator {
                 let _ = c.responder(id, json!({ "outcome": { "outcome": "cancelled" } })).await;
             }
         }
+        let c = self.cliente.clone();
+        for (i, id) in self.formularios.drain().collect::<Vec<_>>() {
+            if let Some(c) = &c {
+                let _ = c.responder(id, json!({ "action": "cancel" })).await;
+            }
+            self.mudar_evento(i, |e| e["resposta"] = json!({ "acao": "cancel" }));
+        }
         if self.turno.is_none() {
             self.q(|q| q.trabalhando = false);
             self.meta();
@@ -888,6 +915,7 @@ impl Ator {
         }
         self.encerrar_agente();
         self.permissoes.clear();
+        self.formularios.clear();
         let a2 = agente.clone();
         self.mudar_linha(|l| {
             l.agente = a2;
@@ -1026,6 +1054,19 @@ impl Ator {
                         self.permissoes.insert(i, id);
                         self.mandar(json!({ "op": "fim", "motivo": "permissao" }));
                     }
+                } else if metodo == "elicitation/create" {
+                    // o agente (ou um servidor MCP dele) pergunta com um formulário: vira um cartão de pergunta
+                    let agente = self.agente_vivo.clone();
+                    self.corrente = None;
+                    let modo = params["mode"].as_str().unwrap_or(if params["url"].is_string() { "url" } else { "form" }).to_string();
+                    let i = self.novo_evento(json!({
+                        "tipo": "formulario", "agente": agente, "modo": modo,
+                        "mensagem": params["message"], "esquema": params["requestedSchema"], "url": params["url"],
+                        "resposta": null,
+                    }));
+                    self.formularios.insert(i, id);
+                    self.mandar(json!({ "op": "fim", "motivo": "pergunta" }));
+                    self.gravar();
                 } else {
                     let _ = c.recusar(id, "o atelier não oferece isso").await;
                 }
@@ -1422,6 +1463,16 @@ pub fn transcricao(eventos: &[Value]) -> String {
                 }
             }
             "texto" => s.push_str(&format!("\n### {}\n{}\n", ag(e), e["texto"].as_str().unwrap_or(""))),
+            "formulario" => {
+                let r = &e["resposta"];
+                let resp = match r["acao"].as_str() {
+                    Some("accept") => format!("respondeu: {}", r["conteudo"]),
+                    Some("decline") => "recusou".into(),
+                    Some(_) => "cancelou".into(),
+                    None => "não respondeu".into(),
+                };
+                s.push_str(&format!("\n({} perguntou: {} — o Paulo {resp})\n", ag(e), e["mensagem"].as_str().unwrap_or("")))
+            }
             "imagem" => s.push_str(&format!("\n({} mostrou uma imagem: {})\n", ag(e), e["caminho"].as_str().unwrap_or(""))),
             "ferramenta" if e["oculta"] == true => {}
             "ferramenta" if e["sub"].is_object() => {
@@ -1788,6 +1839,11 @@ async fn ligar(socket: WebSocket, viva: Arc<Viva>) {
             "opcao" => Cmd::Opcao { config: d["config"].as_str().unwrap_or("").to_string(), valor: d["valor"].clone() },
             "tirar_da_fila" => Cmd::TirarDaFila { i: i("i") },
             "usado" => Cmd::Usado { evento: i("evento") },
+            "formulario" => Cmd::Formulario {
+                evento: i("evento"),
+                acao: d["acao"].as_str().unwrap_or("cancel").to_string(),
+                conteudo: d["conteudo"].clone(),
+            },
             "planejar" => Cmd::Planejar { ligar: d["ligar"].as_bool().unwrap_or(false) },
             "executar_plano" => Cmd::ExecutarPlano,
             "desfazer" => Cmd::Desfazer {

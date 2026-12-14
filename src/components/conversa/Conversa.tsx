@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { BASE } from "../../api";
 import { verImagem } from "../VerImagem";
+import { Formulario } from "./Formulario";
 import { BANCADA_DA_JANELA } from "../../janela";
 import { notificar } from "../../notificacoes";
 import { atender } from "../../agentes";
@@ -28,7 +29,7 @@ const WS = BASE.replace(/^http/, "ws");
 // ---------- o que vem do núcleo ----------
 
 export interface Ev {
-  tipo: "usuario" | "texto" | "pensamento" | "ferramenta" | "troca" | "componente" | "pergunta" | "permissao" | "aviso" | "imagem";
+  tipo: "usuario" | "texto" | "pensamento" | "ferramenta" | "troca" | "componente" | "pergunta" | "permissao" | "aviso" | "imagem" | "formulario";
   hora?: string;
   agente?: string;
   texto?: string;
@@ -51,6 +52,8 @@ export interface Ev {
   de?: string; para?: string;
   // componente / pergunta / permissão
   cid?: number; spec?: Record<string, unknown>; resposta?: unknown; usado?: boolean;
+  /** formulário do agente (elicitation) */
+  modo?: string; mensagem?: string; esquema?: unknown; url?: string;
   /** pedido para sair do modo Planejar: o plano que o agente fez */
   plano?: string;
   opcoes?: { id: string; nome: string; tipo: string }[];
@@ -734,6 +737,8 @@ function agrupar(eventos: Ev[], inicial: string, pais: Set<string>): Grupo[] {
       return;
     }
     if (e.tipo === "ferramenta" && interna(e)) return;
+    // a ferramenta de pergunta nativa vira o formulário (o cartão dela seria repetido)
+    if (e.tipo === "ferramenta" && (e.nome === "AskUserQuestion" || e.nome === "request_user_input" || e.nome === "ask_user" || e.nome === "ask_question")) return;
     if (e.agente) atual = e.agente;
     const ultimo = grupos[grupos.length - 1];
     if (ultimo?.t === "bloco" && ultimo.agente === atual) ultimo.itens.push({ e, i });
@@ -882,6 +887,7 @@ function EventoDoBloco({ e, i, mandar, yolo }: { e: Ev; i: number; mandar: (d: R
   switch (e.tipo) {
     case "texto": return <div className="cv-msg cv-agente-msg"><Markdown texto={e.texto ?? ""} /></div>;
     case "imagem": return e.caminho ? <Miniaturas lista={[e.caminho]} /> : null;
+    case "formulario": return <Formulario e={e} i={i} mandar={mandar} />;
     case "pensamento": return <Pensamento e={e} />;
     case "componente": return <Componente e={e} i={i} mandar={mandar} />;
     case "pergunta": return <Pergunta e={e} i={i} mandar={mandar} />;

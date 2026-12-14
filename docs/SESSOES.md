@@ -1046,3 +1046,13 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
   que vêm dentro do Claude Code (code-review, dataviz...) aparecem como dele. A lista guardada só ganha a origem
   quando o agente liga de novo.
 - Parada: saiu na **0.2.46**.
+
+## 2026-12-14 (depois da 0.2.46) — microfone no AppImage
+- A causa de verdade do #16: o AppImage não levava plugin nenhum do GStreamer, e o GStreamer empacotado (do Ubuntu
+  22.04) procura os do sistema no caminho do Debian. Sem plugin, o WebKit não acha microfone ("Invalid constraint").
+  Correção: `bundle.linux.appimage.bundleMediaFramework` e, no CI, `gstreamer1.0-plugins-base/-good/-alsa`.
+- Como conferir sem o Paulo: montar o AppImage num contêiner Ubuntu 22.04 (podman; o build vai em `~/.cache`, a
+  pasta temporária enche) e rodar com `ATELIER_TESTE_MICROFONE=1` (o resultado sai no `~/atelier/erros.log`). No
+  contêiner precisa `dbus-run-session` e `WEBKIT_DISABLE_COMPOSITING_MODE=1`, senão o WebKit trava ao subir.
+  Passou em Ubuntu 24.04, Fedora 43 e Arch.
+- Parada: na master, sem versão.

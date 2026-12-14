@@ -238,14 +238,50 @@ export async function terminarStreaming(): Promise<string> {
 
 /** Começa a gravar do microfone (mono, 16 kHz, que é o que os modelos esperam). `parar()` devolve o áudio.
  *  Com `aoPedaco`, cada pedaço também sai na hora (o ditado de streaming). */
+/** O microfone, pedindo do mais ajustado ao mais simples: o WebKitGTK (Linux) recusa alguns ajustes com
+ * "Invalid constraint" (OverconstrainedError); o microfone puro ele dá. Permissão negada não adianta repetir. */
+async function abrirMicrofone(): Promise<MediaStream> {
+  const pedidos: MediaStreamConstraints[] = [
+    { audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } },
+    { audio: { echoCancellation: true, noiseSuppression: true } },
+    { audio: true },
+  ];
+  let erro: unknown;
+  for (const p of pedidos) {
+    try { return await navigator.mediaDevices.getUserMedia(p); } catch (e) {
+      erro = e;
+      if (e instanceof DOMException && (e.name === "NotAllowedError" || e.name === "SecurityError")) break;
+    }
+  }
+  throw erro;
+}
+
+/** Leva o áudio de `taxa` para 16 kHz (média do trecho de cada amostra nova: serve para voz). */
+function reamostrar(x: Float32Array, taxa: number): Float32Array {
+  const passo = taxa / 16000;
+  const n = Math.floor(x.length / passo);
+  const y = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const a = Math.floor(i * passo), b = Math.min(x.length, Math.max(a + 1, Math.floor((i + 1) * passo)));
+    let soma = 0;
+    for (let j = a; j < b; j++) soma += x[j];
+    y[i] = soma / (b - a);
+  }
+  return y;
+}
+
 export async function gravar(aoPedaco?: (p: Float32Array) => void): Promise<{ parar: () => Promise<Float32Array>; cancelar: () => void }> {
-  const fluxo = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
-  const ctx = new AudioContext({ sampleRate: 16000 });
+  const fluxo = await abrirMicrofone();
+  // o modelo quer 16 kHz; o WebKitGTK pode não aceitar escolher a taxa: aí grava na do sistema e converte
+  let ctx: AudioContext;
+  try { ctx = new AudioContext({ sampleRate: 16000 }); } catch { ctx = new AudioContext(); }
+  const taxa = ctx.sampleRate;
   const fonte = ctx.createMediaStreamSource(fluxo);
   const proc = ctx.createScriptProcessor(4096, 1, 1);
   const pedacos: Float32Array[] = [];
   proc.onaudioprocess = (e) => {
-    const p = new Float32Array(e.inputBuffer.getChannelData(0));
+    const bruto = e.inputBuffer.getChannelData(0);
+    const p = taxa === 16000 ? new Float32Array(bruto) : reamostrar(bruto, taxa);
     pedacos.push(p);
     aoPedaco?.(p.slice());
   };

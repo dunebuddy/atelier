@@ -13,7 +13,10 @@ Como usar:
 
 ## Próxima versão
 
-(vazio — escolher da caixa de entrada)
+- **Atalho do ditado** (2026-12-14, pedido do Paulo: "não quero ficar apertando no microfonezinho"): **Ctrl+M** liga
+  e desliga o microfone da caixa em que está o cursor (conversa, Comando, captura); segurado por mais de meio
+  segundo, grava enquanto a tecla está apertada e transcreve ao soltar. Mudável em Configurações → Atalhos. No
+  terminal o Ctrl+M fica com ele (é o Enter). O texto ditado cai na caixa para editar; "enviar" no fim manda.
 
 ## Caixa de entrada
 
@@ -27,8 +30,8 @@ Como usar:
   caixinha fica vazia depois de cada envio (`TerminalXterm.tsx`). **Falta confirmar** na máquina dele.
 ### Melhorias pedidas
 - **Conversa com os agentes, depois da 0.2.40:** menção `@` a arquivos e documentos; editar e reenviar no lugar
-  (hoje copia para a caixa); "voltar até aqui" e "nova conversa a partir desta"; atalho de teclado para o ditado;
-  mostrar as conversas na página do documento.
+  (hoje copia para a caixa); "voltar até aqui" e "nova conversa a partir desta"; mostrar as conversas na página do
+  documento.
 ### Ideias antigas (ninguém pediu agora)
 - Migrar o posto `daily-work` para dentro do atelier (é trabalho no outro repositório, não aqui).
 

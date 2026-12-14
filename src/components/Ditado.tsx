@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, Download, Loader2, Mic, Square, Trash2 } from "lucide-react";
 import { api } from "../api";
+import { bate } from "../atalhos";
 import * as D from "../ditado";
 import { avisar, falhou } from "../ui";
 import "../ditado.css";
@@ -24,6 +25,7 @@ const abrirConfig = () => window.dispatchEvent(new CustomEvent("atelier:config",
 export function BotaoDitado({ aoTexto, titulo = "Ditar por voz" }: { aoTexto: (t: string) => void; titulo?: string }) {
   useDitado();
   const [fase, setFase] = useState<"parado" | "gravando" | "transcrevendo">("parado");
+  const botao = useRef<HTMLButtonElement>(null);
   const gravacao = useRef<Awaited<ReturnType<typeof D.gravar>> | null>(null);
   // streaming: o texto que já saiu enquanto você fala (aparece ao lado do microfone) e a fila de envio do áudio
   const [parcial, setParcial] = useState("");
@@ -110,11 +112,25 @@ export function BotaoDitado({ aoTexto, titulo = "Ditar por voz" }: { aoTexto: (t
     }
   };
 
+  // o atalho (Ctrl+M) chega aqui pelo registro de microfones abaixo
+  const eu = useRef<Microfone>({ el: null, fase: "parado", alternar: () => {} });
+  eu.current.el = botao.current;
+  eu.current.fase = fase;
+  eu.current.alternar = clicar;
+  useEffect(() => {
+    const m = eu.current;
+    m.el = botao.current;
+    microfones.add(m);
+    ouvirAtalhoDoDitado();
+    return () => { microfones.delete(m); };
+  }, []);
+
   return (
     <>
     {parcial && <span className="ditado-parcial" title={parcial}>{parcial.length > 60 ? `…${parcial.slice(-60)}` : parcial}</span>}
     <button
       type="button"
+      ref={botao}
       className={`btn-icone ditado-botao ${fase}`}
       title={fase === "gravando" ? "Gravando: clique para parar (Esc cancela)" : fase === "transcrevendo" ? "Transcrevendo…" : titulo}
       onClick={clicar}
@@ -123,6 +139,60 @@ export function BotaoDitado({ aoTexto, titulo = "Ditar por voz" }: { aoTexto: (t
     </button>
     </>
   );
+}
+
+// ---------- o atalho do ditado ----------
+// Um atalho só para todos os microfones: vale o que está gravando; senão o da caixa em que está o cursor (a área
+// marcada com data-ditado, ou o bloco em volta do botão); senão o primeiro microfone visível. Toque liga e desliga;
+// segurado por mais de meio segundo, grava enquanto a tecla está apertada (solta, transcreve).
+
+interface Microfone { el: HTMLButtonElement | null; fase: string; alternar: () => void }
+const microfones = new Set<Microfone>();
+let ouvindoAtalho = false;
+
+function visivel(el: HTMLElement) {
+  return el.isConnected && el.getClientRects().length > 0 && !el.closest("[hidden], .dormindo");
+}
+
+function escolherMicrofone(): Microfone | undefined {
+  const lista = [...microfones].filter((m) => m.el && visivel(m.el));
+  const gravando = lista.find((m) => m.fase !== "parado");
+  if (gravando) return gravando;
+  const foco = document.activeElement;
+  if (foco && foco !== document.body) {
+    const perto = lista.find((m) => {
+      const area = m.el!.closest("[data-ditado]") ?? m.el!.parentElement?.parentElement;
+      return area?.contains(foco);
+    });
+    if (perto) return perto;
+  }
+  return lista[0];
+}
+
+function ouvirAtalhoDoDitado() {
+  if (ouvindoAtalho) return;
+  ouvindoAtalho = true;
+  let segurando: { m: Microfone; desde: number; code: string } | null = null;
+  window.addEventListener("keydown", (e) => {
+    if (e.repeat && segurando) { e.preventDefault(); return; }
+    if (!bate("ditar", e)) return;
+    // no terminal Ctrl+M é o Enter: a tecla fica com ele
+    if (document.activeElement?.closest(".xterm")) return;
+    const m = escolherMicrofone();
+    if (!m) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const comecou = m.fase === "parado";
+    m.alternar();
+    segurando = comecou ? { m, desde: Date.now(), code: e.code } : null;
+  }, true);
+  window.addEventListener("keyup", (e) => {
+    if (!segurando || e.code !== segurando.code) return;
+    const s = segurando;
+    segurando = null;
+    // segurou: soltar para de gravar e transcreve
+    if (Date.now() - s.desde > 500 && s.m.fase === "gravando") s.m.alternar();
+  }, true);
 }
 
 function juntar(partes: Float32Array[]): Float32Array {
@@ -187,7 +257,7 @@ export function SecaoDitado() {
     <>
       <h3>Ditado</h3>
       <p className="dica">
-        Fale em vez de escrever (o microfone aparece no Comando e na captura). Tudo roda nesta máquina: o áudio não
+        Fale em vez de escrever (o microfone aparece na conversa com os agentes, no Comando e na captura; o atalho Ctrl+M liga e desliga o da caixa em que você está, e segurado grava enquanto segura). Tudo roda nesta máquina: o áudio não
         sai daqui. Baixe um modelo e escolha qual usar; sem modelo, o microfone não grava. A lista de modelos vem do
         repositório do atelier e o app avisa quando aparece um novo.
       </p>

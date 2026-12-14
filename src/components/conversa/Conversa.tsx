@@ -15,6 +15,7 @@ import { BANCADA_DA_JANELA } from "../../janela";
 import { notificar } from "../../notificacoes";
 import { abrir, avisar, falhou, lerBase64, quando } from "../../ui";
 import { BotaoDitado } from "../Ditado";
+import { combinacao } from "../../atalhos";
 import { AGENTES, IDS, lembrarAgente, nomeDo, Selo, type AgenteId } from "./agentes";
 import { contar, diffLinhas, type LinhaDiff } from "./diff";
 import "./conversa.css";
@@ -720,7 +721,7 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
   const p = porcento(meta.estado.uso) ?? 0;
   const ocupado = meta.trabalhando || meta.iniciando;
   return (
-    <div className={`cv-compositor${p > 0.9 ? " cheio" : ""}`}>
+    <div className={`cv-compositor${p > 0.9 ? " cheio" : ""}`} data-ditado>
       {sugestoes.length > 0 && (
         <div className="cv-sugestoes">
           {sugestoes.map((c, k) => (
@@ -757,7 +758,7 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
           {meta.conversa.yolo ? <><Zap size={12} /> YOLO</> : <><ShieldCheck size={12} /> pede licença</>}
         </button>
         <span style={{ flex: 1 }} />
-        <BotaoDitado titulo="Ditar (diga “enviar” no fim para mandar)" aoTexto={(t) => {
+        <BotaoDitado titulo={`Ditar (${combinacao("ditar")}; segure para falar). Diga “enviar” no fim para mandar`} aoTexto={(t) => {
           // a palavra "enviar" no fim do ditado manda a mensagem
           const m = /^(.*?)[\s,.]*\benvia(r)?[.!]?\s*$/is.exec(t);
           const junto = (x: string) => (rascunho.trim() ? `${rascunho.trimEnd()} ${x}` : x);

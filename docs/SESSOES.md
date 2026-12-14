@@ -1045,4 +1045,4 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
 - #20: ícone de origem no "/". O núcleo classifica pelos nomes de pasta com SKILL.md (`nomes_de_skills`); as skills
   que vêm dentro do Claude Code (code-review, dataviz...) aparecem como dele. A lista guardada só ganha a origem
   quando o agente liga de novo.
-- Parada: na master, sem versão.
+- Parada: saiu na **0.2.46**.

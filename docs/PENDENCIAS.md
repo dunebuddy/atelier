@@ -7,6 +7,11 @@ pelo Paulo (o "á" no Fedora, a lista antiga de conferir no uso, o MCP no Comand
 faz sob demanda).
 
 ## Feito
+- **0.2.46** (2026-12-14):
+  - Ditado no Linux: o microfone abre mesmo quando o WebKitGTK recusa os ajustes ("Invalid constraint"). (#16)
+  - Conversa: respostas seguidas do agente em blocos separados (depois de responder a uma pergunta, e quando o
+    agente fala fora de um turno). (#19)
+  - Conversa: ícone de onde vem cada comando do "/" (o agente, skill, plugin, MCP ou o atelier). (#20)
 - **0.2.45** (2026-12-14) · Correções do uso no Linux e da conversa:
   - Ditado no Linux: o microfone liga (o WebKitGTK vinha com a captura desligada e negava). (#16)
   - Conversa: o "/" mostra todos os comandos do agente (os do Claude Code ficavam atrás das skills); botões @ e /

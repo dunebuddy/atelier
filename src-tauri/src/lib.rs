@@ -41,12 +41,40 @@ fn trazer_para_frente(app: &tauri::AppHandle) {
 /// o resto (outras origens, outras permissões) segue o padrão, que é negar.
 #[cfg(target_os = "linux")]
 fn microfone_linux(janela: &tauri::WebviewWindow) {
-    let _ = janela.with_webview(|w| {
+    let teste = std::env::var_os("ATELIER_TESTE_MICROFONE").is_some();
+    if teste {
+        eprintln!("MICROFONE teste: ligando o microfone na janela {}", janela.label());
+    }
+    if std::env::var_os("ATELIER_TESTE_MICROFONE").is_some() {
+        let j = janela.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(6));
+            eprintln!("MICROFONE teste: pedindo");
+            let _ = j.eval(
+                "console.log('MICROFONE console ok'); (async () => { try { const f = await navigator.mediaDevices.getUserMedia({ audio: true }); \
+                 const ctx = new AudioContext(); const src = ctx.createMediaStreamSource(f); const p = ctx.createScriptProcessor(4096, 1, 1); \
+                 let n = 0; p.onaudioprocess = (e) => { n += e.inputBuffer.length; }; src.connect(p); p.connect(ctx.destination); \
+                 setTimeout(() => console.log('MICROFONE OK amostras=' + n + ' taxa=' + ctx.sampleRate), 2000); \
+                 } catch (e) { console.log('MICROFONE ERRO ' + e.name + ': ' + e.message); } })()",
+            );
+        });
+    }
+    let _ = janela.with_webview(move |w| {
         use webkit2gtk::glib::object::Cast;
         use webkit2gtk::{PermissionRequestExt, SettingsExt, UserMediaPermissionRequest, WebViewExt};
         let wv = w.inner();
         if let Some(s) = WebViewExt::settings(&wv) {
             s.set_enable_media_stream(true);
+            if teste {
+                eprintln!("MICROFONE teste: captura ligada ({})", s.enables_media_stream());
+            }
+        }
+        // ATELIER_TESTE_MICROFONE=1: abre o microfone ao iniciar e escreve o resultado no terminal (para conferir o
+        // AppImage em cada distro sem clicar em nada)
+        if std::env::var_os("ATELIER_TESTE_MICROFONE").is_some() {
+            if let Some(s) = WebViewExt::settings(&wv) {
+                s.set_enable_write_console_messages_to_stdout(true);
+            }
         }
         wv.connect_permission_request(|wv, req| {
             let do_app = wv.uri().is_some_and(|u| ["tauri://localhost", "http://tauri.localhost", "http://localhost:1420"].iter().any(|o| u.starts_with(o)));

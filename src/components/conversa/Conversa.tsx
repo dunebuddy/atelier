@@ -11,6 +11,7 @@ import {
   X, Zap,
 } from "lucide-react";
 import { BASE } from "../../api";
+import { verImagem } from "../VerImagem";
 import { BANCADA_DA_JANELA } from "../../janela";
 import { notificar } from "../../notificacoes";
 import { atender } from "../../agentes";
@@ -27,7 +28,7 @@ const WS = BASE.replace(/^http/, "ws");
 // ---------- o que vem do núcleo ----------
 
 export interface Ev {
-  tipo: "usuario" | "texto" | "pensamento" | "ferramenta" | "troca" | "componente" | "pergunta" | "permissao" | "aviso";
+  tipo: "usuario" | "texto" | "pensamento" | "ferramenta" | "troca" | "componente" | "pergunta" | "permissao" | "aviso" | "imagem";
   hora?: string;
   agente?: string;
   texto?: string;
@@ -40,6 +41,8 @@ export interface Ev {
   sub?: Sub;
   /** passo de dentro de um subagente: o id da ferramenta que o lançou */
   pai?: string;
+  /** imagens que a ferramenta trouxe (caminhos na pasta da conversa); `caminho`: o evento "imagem" */
+  imagens?: string[]; caminho?: string;
   /** arquivos (caminho como veio do agente) cujas mudanças o Paulo desfez */
   desfeitos?: string[];
   /** ferramenta de bastidor (a espera do Codex pelos subagentes, o "Complete subagent"): não aparece */
@@ -406,6 +409,38 @@ function Mais({ meta, renomear, sair }: { meta: Meta; renomear: () => void; sair
 /** Diffs: recolhidos por padrão e abertos no próprio fio, na largura toda. A lista "Arquivos mudados" da direita é
  *  atalho: clicar num arquivo rola o fio até a última edição dele e abre a mudança ali. */
 const Pedido = createContext<{ evento: number; vez: number } | null>(null);
+
+/** Todas as imagens da conversa, na ordem (o visualizador passa por elas com ← →). */
+const ImagensDaConversa = createContext<string[]>([]);
+const urlImagem = (c: string) => `${BASE}/arquivo?caminho=${encodeURIComponent(c)}`;
+
+function imagensDe(eventos: Ev[]) {
+  const l: string[] = [];
+  for (const e of eventos) {
+    if (e?.tipo === "imagem" && e.caminho) l.push(e.caminho);
+    for (const c of e?.imagens ?? []) l.push(c);
+  }
+  return [...new Set(l)];
+}
+
+/** Miniaturas: clicar abre grande no visualizador do atelier. */
+function Miniaturas({ lista }: { lista: string[] }) {
+  const todas = useContext(ImagensDaConversa);
+  if (!lista.length) return null;
+  const abrir = (c: string) => {
+    const l = todas.includes(c) ? todas : lista;
+    verImagem(l.map((x) => ({ src: urlImagem(x), nome: nomeDoArquivo(x) })), l.indexOf(c));
+  };
+  return (
+    <div className="cv-imagens">
+      {lista.map((c) => (
+        <button key={c} className="cv-miniatura" onClick={() => abrir(c)} title="Abrir a imagem">
+          <img src={urlImagem(c)} alt="" loading="lazy" />
+        </button>
+      ))}
+    </div>
+  );
+}
 
 function Diff({ linhas }: { linhas: LinhaDiff[] }) {
   return (
@@ -774,6 +809,9 @@ function Fio({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta; man
         const ativo = ultimoBloco && f === itens.length && ocupado;
         if (seq.length >= 3 && !ativo) partes.push(<Passos key={`p${seq[0].i}`} itens={seq} cwd={cwd} ativo={false} />);
         else seq.forEach(({ e, i }) => partes.push(<ItemFerramenta key={i} e={e} i={i} cwd={cwd} />));
+        // as imagens que essas ferramentas trouxeram ficam à vista (mesmo com os passos recolhidos)
+        const imgs = [...new Set(seq.flatMap(({ e }) => e.imagens ?? []))];
+        if (imgs.length) partes.push(<Miniaturas key={`m${seq[0].i}`} lista={imgs} />);
         k = f;
         continue;
       }
@@ -843,6 +881,7 @@ function EventoSolto({ e, reusar }: { e: Ev; reusar: (t: string) => void }) {
 function EventoDoBloco({ e, i, mandar, yolo }: { e: Ev; i: number; mandar: (d: Record<string, unknown>) => void; yolo: boolean }) {
   switch (e.tipo) {
     case "texto": return <div className="cv-msg cv-agente-msg"><Markdown texto={e.texto ?? ""} /></div>;
+    case "imagem": return e.caminho ? <Miniaturas lista={[e.caminho]} /> : null;
     case "pensamento": return <Pensamento e={e} />;
     case "componente": return <Componente e={e} i={i} mandar={mandar} />;
     case "pergunta": return <Pergunta e={e} i={i} mandar={mandar} />;
@@ -1211,6 +1250,7 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   }, [eventos]);
   const subsRodando = subs.filter(({ e }) => e.sub!.estado === "rodando").length;
   const irAoSub = (i: number) => setPedido((p) => ({ evento: i, vez: (p?.vez ?? 0) + 1 }));
+  const imagens = useMemo(() => imagensDe(eventos), [eventos]);
   const arquivos = useMemo(() => {
     const m = new Map<string, { evento: number; mais: number; menos: number }>();
     eventos.forEach((e, i) => {
@@ -1276,7 +1316,9 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
                 </div>
               )}
               <Pedido.Provider value={pedido}>
-                <Fio eventos={eventos} meta={meta} mandar={mandar} reusar={(t) => { setRascunho(t); caixa.current?.focus(); }} />
+                <ImagensDaConversa.Provider value={imagens}>
+                  <Fio eventos={eventos} meta={meta} mandar={mandar} reusar={(t) => { setRascunho(t); caixa.current?.focus(); }} />
+                </ImagensDaConversa.Provider>
               </Pedido.Provider>
             </div>
           </div>
@@ -1319,6 +1361,12 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
                     <span className="nome">{e.sub!.nome || "subagente"}</span>
                   </button>
                 ))}
+              </div>
+            )}
+            {imagens.length > 0 && (
+              <div className="cv-lateral-secao">
+                <div className="cv-lista-rotulo">Imagens · {imagens.length}</div>
+                <div className="cv-imagens-lateral"><Miniaturas lista={imagens} /></div>
               </div>
             )}
             <div className="cv-lateral-secao">

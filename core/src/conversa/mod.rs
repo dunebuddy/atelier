@@ -399,6 +399,29 @@ impl Ator {
         self.gravar();
     }
 
+    /// Guarda a imagem que o agente mandou (base64) em `<bancada>/conversas/<id>/`, com o nome pelo conteúdo (a
+    /// mesma imagem de novo não repete). Devolve o caminho.
+    fn guardar_imagem(&self, c: &Value) -> Option<String> {
+        use base64::Engine;
+        let dados = base64::engine::general_purpose::STANDARD.decode(c["data"].as_str()?.trim()).ok()?;
+        let ext = match c["mimeType"].as_str().unwrap_or("image/png") {
+            "image/jpeg" | "image/jpg" => "jpg",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            "image/svg+xml" => "svg",
+            _ => "png",
+        };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&dados, &mut h);
+        let pasta = PathBuf::from(&self.bancada).join("conversas").join(self.id.to_string());
+        std::fs::create_dir_all(&pasta).ok()?;
+        let p = pasta.join(format!("imagem-{:016x}.{ext}", std::hash::Hasher::finish(&h)));
+        if !p.exists() {
+            std::fs::write(&p, &dados).ok()?;
+        }
+        Some(p.to_string_lossy().into_owned())
+    }
+
     fn aviso(&mut self, texto: &str, nivel: &str) -> usize {
         self.corrente = None;
         self.novo_evento(json!({ "tipo": "aviso", "texto": texto, "nivel": nivel }))
@@ -1029,6 +1052,13 @@ impl Ator {
                 if tipo == "user_message_chunk" && !self.carregando {
                     return;
                 }
+                if u["content"]["type"] == "image" && tipo != "user_message_chunk" {
+                    if let Some(p) = self.guardar_imagem(&u["content"]) {
+                        self.corrente = None;
+                        self.novo_evento(json!({ "tipo": "imagem", "agente": agente, "caminho": p }));
+                    }
+                    return;
+                }
                 let t = texto_do(&u["content"]);
                 if t.is_empty() {
                     return;
@@ -1074,7 +1104,15 @@ impl Ator {
                         i
                     }
                 };
-                let u = u.clone();
+                let mut u = u.clone();
+                if let Some(l) = u.get_mut("content").and_then(|c| c.as_array_mut()) {
+                    for c in l.iter_mut() {
+                        if c["content"]["type"] == "image" {
+                            let p = self.guardar_imagem(&c["content"]);
+                            c["content"] = json!({ "type": "image", "caminho": p });
+                        }
+                    }
+                }
                 // Codex: "Complete subagent X" fecha o cartão do "Start subagent X" (mesmo agentThreadId) e some
                 let completou = (u["rawInput"]["activityKind"] == "completed").then(|| u["rawInput"]["agentThreadId"].as_str().map(String::from)).flatten();
                 self.mudar_evento(i, move |e| mesclar_ferramenta(e, &u));
@@ -1278,6 +1316,15 @@ fn mesclar_ferramenta(e: &mut Value, u: &Value) {
                     "antes": c["oldText"].as_str().map(|s| cortar(s, 200_000)),
                     "depois": cortar(c["newText"].as_str().unwrap_or(""), 200_000),
                 })),
+                Some("content") if c["content"]["type"] == "image" => {
+                    if let Some(p) = c["content"]["caminho"].as_str() {
+                        let mut l = e["imagens"].as_array().cloned().unwrap_or_default();
+                        if !l.iter().any(|x| x == p) {
+                            l.push(json!(p));
+                        }
+                        e["imagens"] = Value::Array(l);
+                    }
+                }
                 Some("content") => {
                     let t = texto_do(&c["content"]);
                     if !t.is_empty() {
@@ -1375,6 +1422,7 @@ pub fn transcricao(eventos: &[Value]) -> String {
                 }
             }
             "texto" => s.push_str(&format!("\n### {}\n{}\n", ag(e), e["texto"].as_str().unwrap_or(""))),
+            "imagem" => s.push_str(&format!("\n({} mostrou uma imagem: {})\n", ag(e), e["caminho"].as_str().unwrap_or(""))),
             "ferramenta" if e["oculta"] == true => {}
             "ferramenta" if e["sub"].is_object() => {
                 let sub = &e["sub"];

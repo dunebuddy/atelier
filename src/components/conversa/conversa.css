@@ -392,3 +392,11 @@
 .cv-chip-opcao:hover { background: var(--hover); color: var(--texto); }
 .cv-chip-opcao.atual { background: var(--acento, var(--hover)); color: var(--acento-texto, var(--texto)); border-color: transparent; font-weight: 600; }
 .cv-pop-nota { padding: 4px 10px 8px; font-size: 12px; color: var(--texto-3); max-width: 280px; }
+
+/* imagens que o agente trouxe */
+.cv-imagens { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 6px 29px; }
+.cv-miniatura { padding: 0; border-radius: 8px; overflow: hidden; border: 1px solid var(--borda); background: var(--fundo-2, var(--hover)); line-height: 0; cursor: zoom-in; }
+.cv-miniatura img { display: block; max-width: 260px; max-height: 180px; object-fit: contain; }
+.cv-miniatura:hover { border-color: var(--borda-forte); }
+.cv-imagens-lateral .cv-imagens { margin: 4px 0 0; }
+.cv-imagens-lateral .cv-miniatura img { max-width: 76px; max-height: 60px; width: 76px; height: 60px; object-fit: cover; }

@@ -959,4 +959,5 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
 - Testado no app de teste (`ATELIER_ACP=... bun scripts/teste.mjs <home>` + puppeteer/Firefox): conversa nova com o
   Claude pela tela (tarefas, arquivo, pergunta respondida por clique), diffs abrindo pela lista da direita, gráfico
   OpenUI, troca entre os três, importação do Codex pela tela.
-- **Ponto de parada:** o Paulo testar; commit na branch `conversa` (sem push) com o ok dele.
+- O Paulo mandou juntar na `master` e publicar: **0.2.40**. O protótipo saiu da árvore (fica no histórico da branch,
+  `cc033e1`). Ponto de parada: o Paulo testar a conversa no app instalado.

@@ -26,11 +26,9 @@ Como usar:
   dele: só depois de um espaço, o acento seguinte faz o xterm reenviar a caixinha escondida inteira. Correção: a
   caixinha fica vazia depois de cada envio (`TerminalXterm.tsx`). **Falta confirmar** na máquina dele.
 ### Melhorias pedidas
-- **Conversa com os agentes** (2026-12-14, branch `conversa`, entra na `master` quando o Paulo disser "é isso que eu
-  quero"). Plano em `docs/conversa/PLANO.md`. Feito na branch: tela, troca de agente, importar sessões, tarefas,
-  contexto, ditado, componentes OpenUI. **Depois:** menção `@` a arquivos e documentos; editar e reenviar no lugar
+- **Conversa com os agentes, depois da 0.2.40:** menção `@` a arquivos e documentos; editar e reenviar no lugar
   (hoje copia para a caixa); "voltar até aqui" e "nova conversa a partir desta"; atalho de teclado para o ditado;
-  testar no Windows (adaptadores e o Bun, que o Codex exige); mostrar as conversas na página do documento.
+  mostrar as conversas na página do documento.
 ### Ideias antigas (ninguém pediu agora)
 - Migrar o posto `daily-work` para dentro do atelier (é trabalho no outro repositório, não aqui).
 
@@ -64,6 +62,14 @@ Como usar:
 - Configurações → Integrações → Claude Code: instalar o MCP e marcar **Comando**.
 
 ## Feito
+- **0.2.40** (2026-12-14) · Pedido do Paulo no mesmo dia:
+  - **Conversa com os agentes** (Claude Code, Codex e Antigravity pelo ACP), numa aba do workspace, aberta pelo
+    botão ao lado do terminal: trocar de agente no meio levando a conversa inteira, importar sessões dos agentes e
+    continuar delas, lista de tarefas, medidor de contexto com compactar, ditado ("enviar" no fim manda), fila,
+    perguntas com opções, componentes do OpenUI (gráfico, tabela, formulário...), diffs que abrem pela lista de
+    arquivos mudados, YOLO por padrão. Plano e decisões em `docs/conversa/PLANO.md`. Os adaptadores do Claude Code
+    e do Codex são baixados na primeira conversa ("Baixar agora"); o do Codex precisa do Bun. **Falta conferir**
+    no app instalado (Linux e Windows).
 - **0.2.39** (2026-12-14) · Pedidos do Paulo no mesmo dia:
   - **Barra lateral recolhida (Ctrl+B) no jeito do VS Code:** trilho de 48 px, botões na largura toda com o ícone
     maior e sem caixa, apagados quando fechados, e o aberto marcado por uma barrinha na borda esquerda. Recolhida,

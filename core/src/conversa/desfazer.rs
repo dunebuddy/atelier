@@ -17,6 +17,8 @@ struct Diff {
     caminho: PathBuf,
     antes: Option<String>,
     depois: String,
+    /// o agente não disse o que havia antes (arquivo inteiro reescrito): não dá para desfazer
+    incerto: bool,
 }
 
 fn caminho(c: &str, cwd: Option<&Path>) -> PathBuf {
@@ -44,7 +46,7 @@ fn diffs(eventos: &[Value], desde: usize, ate: usize, so: Option<&str>, cwd: Opt
             if ja_desfeito(e, c) || so.is_some_and(|s| s != c) {
                 continue;
             }
-            l.push(Diff { caminho: caminho(c, cwd), antes: d["antes"].as_str().map(String::from), depois: d["depois"].as_str().unwrap_or("").to_string() });
+            l.push(Diff { caminho: caminho(c, cwd), antes: d["antes"].as_str().map(String::from), depois: d["depois"].as_str().unwrap_or("").to_string(), incerto: d["incerto"] == true });
         }
     }
     l
@@ -89,7 +91,7 @@ pub fn desfazer(eventos: &[Value], desde: usize, ate: usize, so: Option<&str>, c
             continue;
         }
         let atual = std::fs::read_to_string(&d.caminho).ok();
-        let ok = match (&d.antes, &atual) {
+        let ok = !d.incerto && match (&d.antes, &atual) {
             // criado pelo agente: some, se ainda está como ele deixou
             (None, Some(a)) if igual(a, &d.depois) => std::fs::remove_file(&d.caminho).is_ok(),
             // criado e já apagado: nada a fazer

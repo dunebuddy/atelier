@@ -320,8 +320,8 @@
 .cv-modal { width: min(640px, 92vw); max-height: 80vh; display: flex; flex-direction: column; gap: 8px; background: var(--bg-elev); border: 1px solid var(--borda); border-radius: 14px; box-shadow: var(--sombra); padding: 14px 16px; }
 .cv-modal-cab { display: flex; align-items: center; justify-content: space-between; font-family: "Fraunces Variable", Georgia, serif; font-size: 16px; }
 .cv-modal p { margin: 0; font-size: 12.5px; line-height: 1.5; }
-.cv-abas-agente { display: flex; gap: 4px; }
-.cv-abas-agente button { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 8px; font-size: 12.5px; color: var(--texto-2); }
+.cv-abas-agente { display: flex; flex-wrap: wrap; gap: 4px; }
+.cv-abas-agente button { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 8px; font-size: 12.5px; color: var(--texto-2); white-space: nowrap; }
 .cv-abas-agente button.ativo { background: var(--acento-suave); color: var(--texto); }
 .cv-modal-lista { overflow-y: auto; display: flex; flex-direction: column; gap: 2px; min-height: 120px; }
 .cv-sessao { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 7px 10px; border-radius: 8px; text-align: left; }

@@ -7,6 +7,14 @@
 //! - Antigravity: nativo, `agy acp`. YOLO: `--dangerously-skip-permissions`. As instruções do atelier vão no
 //!   `_meta.antigravity.systemPrompt.append` (ele ignora o `systemPrompt` padrão; testado em 1.5.30).
 //!
+//! - Gemini CLI (`gemini --acp`), OpenCode (`opencode acp`), Kiro CLI (`kiro-cli acp`) e GitHub Copilot CLI
+//!   (`copilot --acp --stdio`): nativos. YOLO: o modo ou a opção de permissão que cada um anuncia (ver
+//!   `aplicar_yolo` em mod.rs); de todo jeito, no YOLO o atelier aprova sozinho os pedidos de licença.
+//! - pi: pelo adaptador da comunidade `pi-acp` (npm, rodado pelo Bun), que chama o `pi` instalado.
+//!
+//! Os CLIs feitos em Node (Gemini, Copilot, pi) rodam sem o Node instalado: o atelier põe no PATH deles um `node`
+//! que é o Bun (o Bun se comporta como Node quando chamado por esse nome).
+//!
 //! Os adaptadores baixados ficam em `<dados locais>/atelier/acp/` (Linux `~/.local/share`, Windows
 //! `%LOCALAPPDATA%`), fora da pasta do app, e sobrevivem às atualizações.
 
@@ -17,7 +25,48 @@ use std::path::{Path, PathBuf};
 pub const CLAUDE_ACP_VERSAO: &str = "0.117.1";
 pub const CODEX_ACP_VERSAO: &str = "2.14.1";
 
-pub const AGENTES: [(&str, &str); 3] = [("claude", "Claude Code"), ("codex", "Codex"), ("antigravity", "Antigravity")];
+pub const PI_ACP_VERSAO: &str = "0.0.36";
+
+pub const AGENTES: [(&str, &str); 8] = [
+    ("claude", "Claude Code"),
+    ("codex", "Codex"),
+    ("antigravity", "Antigravity"),
+    ("gemini", "Gemini CLI"),
+    ("opencode", "OpenCode"),
+    ("kiro", "Kiro"),
+    ("copilot", "GitHub Copilot"),
+    ("pi", "pi"),
+];
+
+/// O comando do CLI de cada agente e como instalar e entrar (para a tela dizer o que falta).
+fn cli_e_ajuda(id: &str) -> (&'static str, &'static str) {
+    match id {
+        "claude" => ("claude", "Instale o Claude Code (comando `claude`) e faça o login nele."),
+        "codex" => ("codex", "Instale o Codex (comando `codex`) e faça o login nele."),
+        "antigravity" => ("agy", "Instale o Antigravity CLI (comando `agy`) e faça o login nele."),
+        "gemini" => ("gemini", "Instale o Gemini CLI (`bun add -g @google/gemini-cli`) e faça o login: rode `gemini` no terminal uma vez."),
+        "opencode" => ("opencode", "Instale o OpenCode (`curl -fsSL https://opencode.ai/install | bash`). Ele já vem com modelos grátis; para outros, `opencode auth login`."),
+        "kiro" => ("kiro-cli", "Instale o Kiro CLI (`curl -fsSL https://cli.kiro.dev/install | bash`) e faça o login: `kiro-cli login`."),
+        "copilot" => ("copilot", "Instale o GitHub Copilot CLI (`bun add -g @github/copilot`) e faça o login: `copilot login`."),
+        "pi" => ("pi", "Instale o pi (`bun add -g @earendil-works/pi-coding-agent`) e configure: rode `pi` no terminal e use /login."),
+        _ => ("", ""),
+    }
+}
+
+/// Como entrar no agente, para quando ele recusar abrir a sessão por falta de login.
+pub fn dica_login(id: &str) -> &'static str {
+    match id {
+        "gemini" => "Rode `gemini` no terminal uma vez e faça o login (ou configure a GEMINI_API_KEY).",
+        "opencode" => "Rode `opencode auth login` no terminal.",
+        "kiro" => "Rode `kiro-cli login` no terminal.",
+        "copilot" => "Rode `copilot login` no terminal.",
+        "pi" => "Rode `pi` no terminal e use /login (ou configure a chave de API do provedor).",
+        "claude" => "Rode `claude` no terminal e faça o login.",
+        "codex" => "Rode `codex login` no terminal.",
+        "antigravity" => "Rode `agy` no terminal e faça o login.",
+        _ => "",
+    }
+}
 
 pub fn nome(id: &str) -> &'static str {
     AGENTES.iter().find(|a| a.0 == id).map(|a| a.1).unwrap_or("Agente")
@@ -40,7 +89,10 @@ pub fn achar(bin: &str) -> Option<PathBuf> {
         return Some(p);
     }
     let casa = dirs::home_dir()?;
-    let mut lugares = vec![casa.join(".local/bin"), casa.join(".bun/bin"), casa.join("bin"), PathBuf::from("/usr/local/bin")];
+    let mut lugares = vec![
+        casa.join(".local/bin"), casa.join(".bun/bin"), casa.join("bin"), PathBuf::from("/usr/local/bin"),
+        casa.join(".opencode/bin"), casa.join(".npm-global/bin"), casa.join(".kiro/bin"),
+    ];
     if cfg!(windows) {
         if let Some(l) = dirs::data_local_dir() {
             lugares.push(l.join("Programs").join("claude"));
@@ -53,12 +105,29 @@ pub fn achar(bin: &str) -> Option<PathBuf> {
 }
 
 fn cli_do(id: &str) -> Option<PathBuf> {
-    match id {
-        "claude" => achar("claude"),
-        "codex" => achar("codex"),
-        "antigravity" => achar("agy"),
-        _ => None,
+    let (bin, _) = cli_e_ajuda(id);
+    if bin.is_empty() { None } else { achar(bin) }
+}
+
+fn adaptador_pi() -> PathBuf {
+    pasta_acp().join("pi").join("node_modules").join("pi-acp").join("dist").join("index.js")
+}
+
+/// Uma pasta com um `node` que é o Bun, para os CLIs feitos em Node rodarem sem o Node instalado (Linux e Mac;
+/// no Windows quem instala pelo npm já tem o Node). None: não precisa (já há Node) ou não dá (sem Bun).
+fn pasta_node() -> Option<PathBuf> {
+    if cfg!(windows) || achar("node").is_some() {
+        return None;
     }
+    let bun = achar("bun")?;
+    let d = pasta_acp().join("bin");
+    let n = d.join("node");
+    if !n.exists() {
+        std::fs::create_dir_all(&d).ok()?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&bun, &n).ok()?;
+    }
+    Some(d)
 }
 
 fn adaptador_claude() -> PathBuf {
@@ -81,11 +150,14 @@ pub fn situacao() -> Vec<Value> {
                 "codex" if cli.is_none() => (false, Some("Instale o Codex (comando `codex`) e faça o login nele.".into())),
                 "codex" if achar("bun").is_none() => (false, Some("O adaptador do Codex roda pelo Bun: instale o Bun (bun.sh).".into())),
                 "codex" => (adaptador_codex().is_file(), (!adaptador_codex().is_file()).then(|| "Falta baixar o adaptador ACP do Codex (~18 MB).".into())),
-                "antigravity" if cli.is_none() => (false, Some("Instale o Antigravity CLI (comando `agy`) e faça o login nele.".into())),
+                _ if cli.is_none() => (false, Some(cli_e_ajuda(id).1.into())),
+                "pi" if achar("bun").is_none() => (false, Some("O adaptador do pi roda pelo Bun: instale o Bun (bun.sh).".into())),
+                "pi" => (adaptador_pi().is_file(), (!adaptador_pi().is_file()).then(|| "Falta baixar o adaptador ACP do pi (pi-acp, ~2 MB).".into())),
                 _ => (true, None),
             };
+            let baixa = matches!(*id, "claude" | "codex" | "pi");
             json!({ "id": id, "nome": nome, "instalado": cli.is_some(), "pronto": pronto, "falta": falta,
-                    "preparavel": cli.is_some() && !pronto && *id != "antigravity" && !(*id == "codex" && achar("bun").is_none()) })
+                    "preparavel": cli.is_some() && !pronto && baixa && !(*id != "claude" && achar("bun").is_none()) })
         })
         .collect()
 }
@@ -117,9 +189,32 @@ pub fn lancamento(id: &str, yolo: bool, cwd: &Path) -> Result<Lancamento, String
             }
             (bun, vec![a.to_string_lossy().into_owned()])
         }
-        "antigravity" => (cli, vec!["acp".to_string()]),
+        "antigravity" => (cli.clone(), vec!["acp".to_string()]),
+        "gemini" => (cli.clone(), vec!["--acp".to_string()]),
+        "opencode" => (cli.clone(), vec!["acp".to_string()]),
+        "kiro" => (cli.clone(), vec!["acp".to_string()]),
+        "copilot" => (cli.clone(), vec!["--acp".to_string(), "--stdio".to_string()]),
+        "pi" => {
+            let a = adaptador_pi();
+            if !a.is_file() {
+                return Err("o adaptador do pi ainda não foi baixado: use o botão Baixar agora, logo acima da caixa de escrever".into());
+            }
+            let bun = achar("bun").ok_or("o adaptador do pi roda pelo Bun, que não está instalado")?;
+            // o pi-acp chama o `pi` instalado
+            env.push(("PI_ACP_PI_COMMAND".into(), cli.to_string_lossy().into_owned()));
+            (bun, vec![a.to_string_lossy().into_owned()])
+        }
         _ => return Err(format!("agente desconhecido: {id}")),
     };
+    // PATH: o `node` de mentira (o Bun) e a pasta do próprio CLI na frente
+    let mut extra: Vec<PathBuf> = vec![];
+    if let Some(d) = pasta_node() { extra.push(d); }
+    if let Some(d) = cli.parent() { extra.push(d.to_path_buf()); }
+    if let Some(b) = achar("bun").and_then(|b| b.parent().map(|p| p.to_path_buf())) { extra.push(b); }
+    let atual = std::env::var_os("PATH").unwrap_or_default();
+    if let Ok(p) = std::env::join_paths(extra.into_iter().chain(std::env::split_paths(&atual))) {
+        env.push(("PATH".into(), p.to_string_lossy().into_owned()));
+    }
     if id == "antigravity" && yolo {
         args.push("--dangerously-skip-permissions".into());
     }
@@ -214,7 +309,17 @@ pub fn preparar(id: &str) -> Result<(), String> {
                 "baixar o adaptador do Codex",
             )
         }
-        "antigravity" => Ok(()),
+        "pi" => {
+            let bun = achar("bun").ok_or("o adaptador do pi precisa do Bun (bun.sh)")?;
+            let pasta = pasta_acp().join("pi");
+            std::fs::create_dir_all(&pasta).map_err(|e| e.to_string())?;
+            let pj = pasta.join("package.json");
+            if !pj.exists() {
+                std::fs::write(&pj, r#"{ "name": "atelier-pi-acp", "private": true }"#).map_err(|e| e.to_string())?;
+            }
+            rodar(std::process::Command::new(bun).arg("add").arg(format!("pi-acp@{PI_ACP_VERSAO}")).current_dir(&pasta), "baixar o adaptador do pi")
+        }
+        _ if AGENTES.iter().any(|a| a.0 == id) => Ok(()),
         _ => Err(format!("agente desconhecido: {id}")),
     }
 }

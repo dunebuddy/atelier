@@ -81,6 +81,18 @@ fn avisar_tela(id: i64, estado: &str) {
     }
 }
 
+/// O modo de sessão sem pedir licença, entre os que o agente anuncia.
+fn modo_yolo_de(agente: &str, modos: &[String]) -> Option<String> {
+    let mut quer: Vec<&str> = agentes::modo_yolo(agente).into_iter().collect();
+    quer.extend(["bypassPermissions", "agent-full-access", "yolo", "full-access"]);
+    quer.into_iter().find_map(|q| modos.iter().find(|m| m.as_str() == q || m.ends_with(&format!("#{q}"))).cloned())
+}
+
+/// O modo de planejar (`plan`, ou um id que termina em `#plan`, como o do Copilot).
+fn e_plano(id: &str) -> bool {
+    id == "plan" || id.ends_with("#plan")
+}
+
 fn viva_se_houver(bancada: &str, id: i64) -> Option<Arc<Viva>> {
     VIVAS.lock().unwrap_or_else(|e| e.into_inner()).get(&(chave(bancada), id)).cloned()
 }
@@ -328,22 +340,26 @@ impl Ator {
         let (Some(c), Some(sid)) = (self.cliente.clone(), self.sessao_viva.clone()) else { return Ok(()) };
         let (estado, yolo, agente) = self.q(|q| (q.linha.estado.clone(), q.linha.yolo, q.linha.agente.clone()));
         let modos: Vec<String> = estado["modos"]["availableModes"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(String::from)).collect();
+        // sem a lista de modos, o modo vem como opção (o OpenCode: `mode` = build | plan)
         let opcao_plano = estado["opcoes"].as_array().into_iter().flatten().find(|o| {
-            o["id"] != "mode" && o["options"].as_array().is_some_and(|l| l.iter().any(|x| x["value"] == "plan"))
+            (o["id"] != "mode" || modos.is_empty()) && o["options"].as_array().is_some_and(|l| l.iter().any(|x| x["value"].as_str().is_some_and(e_plano)))
         }).cloned();
-        if modos.iter().any(|m| m == "plan") {
+        if let Some(plano) = modos.iter().find(|m| e_plano(m)).cloned() {
             let alvo = if ligar {
-                "plan".to_string()
+                plano
             } else {
-                let yolo_m = if yolo { agentes::modo_yolo(&agente) } else { None };
-                yolo_m.filter(|m| modos.iter().any(|x| x == m)).map(String::from)
+                let yolo_m = if yolo { modo_yolo_de(&agente, &modos) } else { None };
+                yolo_m
                     .or_else(|| modos.iter().find(|m| *m == "default").cloned())
-                    .unwrap_or_else(|| modos.iter().find(|m| *m != "plan").cloned().unwrap_or_default())
+                    .unwrap_or_else(|| modos.iter().find(|m| !e_plano(m)).cloned().unwrap_or_default())
             };
             c.pedir("session/set_mode", json!({ "sessionId": sid, "modeId": alvo }), 30).await.map(|_| ())
         } else if let Some(o) = opcao_plano {
-            let valor = if ligar { "plan".to_string() } else {
-                o["options"].as_array().into_iter().flatten().find(|x| x["value"] != "plan").and_then(|x| x["value"].as_str()).unwrap_or("default").to_string()
+            let valores: Vec<String> = o["options"].as_array().into_iter().flatten().filter_map(|x| x["value"].as_str().map(String::from)).collect();
+            let valor = if ligar {
+                valores.iter().find(|v| e_plano(v)).cloned().unwrap_or_else(|| "plan".into())
+            } else {
+                valores.iter().find(|v| !e_plano(v)).cloned().unwrap_or_else(|| "default".into())
             };
             let r = c.pedir("session/set_config_option", json!({ "sessionId": sid, "configId": o["id"], "value": valor }), 30).await?;
             if let Some(l) = r.get("configOptions").filter(|l| l.is_array()) {
@@ -699,10 +715,19 @@ impl Ator {
         });
         // YOLO: o modo sem pedir permissão, se o agente tem
         if yolo {
-            if let Some(m) = agentes::modo_yolo(&agente) {
-                let tem = r["modes"]["availableModes"].as_array().is_some_and(|l| l.iter().any(|x| x["id"] == m));
-                if tem {
-                    let _ = c.pedir("session/set_mode", json!({ "sessionId": sid, "modeId": m }), 30).await;
+            let modos: Vec<String> = r["modes"]["availableModes"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(String::from)).collect();
+            if let Some(m) = modo_yolo_de(&agente, &modos) {
+                let _ = c.pedir("session/set_mode", json!({ "sessionId": sid, "modeId": m }), 30).await;
+            }
+            // a opção de permissão (o "Allow All" do Copilot)
+            let perm = r["configOptions"].as_array().into_iter().flatten()
+                .find(|o| o["category"] == "permissions" && o["options"].as_array().is_some_and(|l| l.iter().any(|x| x["value"] == "on")))
+                .and_then(|o| o["id"].as_str().map(String::from));
+            if let Some(o) = perm {
+                if let Ok(v) = c.pedir("session/set_config_option", json!({ "sessionId": sid, "configId": o, "value": "on" }), 30).await {
+                    if let Some(l) = v.get("configOptions").filter(|l| l.is_array()) {
+                        self.mudar_estado("opcoes", l.clone());
+                    }
                 }
             }
         }
@@ -879,7 +904,9 @@ impl Ator {
         self.meta();
         if let Err(e) = self.garantir().await {
             self.q(|q| q.trabalhando = false);
-            self.aviso(&format!("Não consegui falar com o {}: {e}", agentes::nome(&agente)), "erro");
+            let login = ["auth", "login", "api key", "credential", "unauthorized", "not logged"].iter().any(|k| e.to_lowercase().contains(k));
+            let dica = if login { format!("\n\nParece que falta entrar na sua conta. {}", agentes::dica_login(&agente)) } else { String::new() };
+            self.aviso(&format!("Não consegui falar com o {}: {e}{dica}", agentes::nome(&agente)), "erro");
             self.mandar(json!({ "op": "fim", "motivo": "erro" }));
             self.gravar();
             return;
@@ -1435,6 +1462,21 @@ fn mesclar_ferramenta(e: &mut Value, u: &Value) {
         }
         if !saida.is_empty() {
             e["saida"] = json!(cortar(saida.trim_end(), 8000));
+        }
+    }
+    // sem diff no conteúdo (o OpenCode): monta pela entrada da ferramenta de edição
+    if e["kind"] == "edit" && e["diffs"].as_array().is_none_or(|l| l.is_empty()) && u["rawInput"].is_object() {
+        let ri = &u["rawInput"];
+        let arq = ri["filePath"].as_str().or(ri["file_path"].as_str()).or(ri["path"].as_str());
+        if let Some(arq) = arq {
+            let novo = ri["newString"].as_str().or(ri["new_string"].as_str());
+            let velho = ri["oldString"].as_str().or(ri["old_string"].as_str());
+            if let (Some(n), Some(v)) = (novo, velho) {
+                e["diffs"] = json!([{ "caminho": arq, "antes": cortar(v, 200_000), "depois": cortar(n, 200_000) }]);
+            } else if let Some(c) = ri["content"].as_str() {
+                // arquivo inteiro: o que havia antes não veio (o desfazer não mexe nele)
+                e["diffs"] = json!([{ "caminho": arq, "antes": null, "depois": cortar(c, 200_000), "incerto": true }]);
+            }
         }
     }
     if e["saida"].as_str().is_none_or(|s| s.is_empty()) {

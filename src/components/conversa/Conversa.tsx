@@ -273,7 +273,7 @@ function outrasOpcoes(e: Estado) {
     return g.options ?? [g as { value: string; name: string; description?: string }];
   });
   return (e.opcoes ?? [])
-    .filter((o) => o.category !== "model" && o.id !== "model" && o.category !== "mode" && o.id !== "mode")
+    .filter((o) => o.category !== "model" && o.id !== "model" && o.category !== "mode" && o.id !== "mode" && o.category !== "permissions")
     .filter((o) => !planos(o).some((x) => x.value === "plan"))
     .map((o) => ({ id: o.id, nome: NOMES_OPCAO[o.category ?? ""] ?? NOMES_OPCAO[o.id] ?? o.name, atual: String(o.currentValue ?? ""), lista: planos(o) }))
     .filter((o) => o.lista.length > 1);

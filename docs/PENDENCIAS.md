@@ -7,6 +7,14 @@ pelo Paulo (o "á" no Fedora, a lista antiga de conferir no uso, o MCP no Comand
 faz sob demanda).
 
 ## Feito
+- **0.2.43** (2026-12-14) · Pedidos do Paulo no mesmo dia (issues #7 e #1):
+  - **Subagentes na conversa, nos três agentes:** cada subagente vira um cartão (nome, tipo, trabalhando ou
+    terminou, tempo, passos, tokens; aberto: o pedido, os passos de dentro e o resultado), os lançados juntos ficam
+    em "N agentes em paralelo", e a barra da direita ganha **Agentes** (no compacto, uma faixa em cima da caixa de
+    escrever). O Claude Code conta os passos e o resultado de cada um; o Antigravity (`/boost`) e o Codex só dizem
+    que lançaram (e o Codex, quando acabou): o resto vem na resposta do agente.
+  - **Foco ao voltar ao workspace:** o cursor volta para o campo exato em que estava (terminal, caixa da conversa,
+    editor), no painel dele. A conversa não rouba mais o foco de outro painel ao aparecer.
 - **0.2.42** (2026-12-14) · Pedidos do Paulo no mesmo dia (issue #6):
   - **Chat no menu do terminal:** a setinha do terminal abre uma conversa nova do workspace com o agente padrão.
   - **Agente padrão da conversa** em Configurações → Conversa (Claude Code, Codex ou Antigravity), com a situação

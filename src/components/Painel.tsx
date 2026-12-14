@@ -111,6 +111,34 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
     }, DORMIR_MS);
     return () => window.clearTimeout(t);
   }, [ativo]);
+  // o campo em que você estava (terminal, caixa da conversa, editor): ao voltar ao workspace, o foco volta para ele,
+  // e o painel dele volta a ser o painel com foco
+  const ultimoFoco = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    const el = caixa.current;
+    if (!el) return;
+    const f = (e: FocusEvent) => { if (e.target instanceof HTMLElement && e.target !== el) ultimoFoco.current = e.target; };
+    el.addEventListener("focusin", f);
+    return () => el.removeEventListener("focusin", f);
+  }, []);
+  const estadoRef = useRef(estado);
+  estadoRef.current = estado;
+  useEffect(() => {
+    if (!ativo) return;
+    // depois de o terminal e a conversa se ajeitarem ao aparecer (eles pegam o foco num microtask ou em 50 ms)
+    const t = window.setTimeout(() => {
+      const alvo = ultimoFoco.current;
+      if (!alvo?.isConnected || !alvo.getClientRects().length) return;
+      const id = alvo.closest<HTMLElement>("section[data-janela]")?.dataset.janela;
+      const onde = id ? P.acharJanela(estadoRef.current, id) : null;
+      if (onde && (onde.mi !== estadoRef.current.foco || estadoRef.current.metades[onde.mi]?.ativa !== id)) {
+        mudar((s) => P.ativar(s, onde.mi, id!));
+      }
+      alvo.focus({ preventScroll: true });
+    }, 90);
+    return () => window.clearTimeout(t);
+  }, [ativo]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const [tam, setTam] = useState({ w: 0, h: 0 });
   const [rolagem, setRolagem] = useState<number[]>([0, 0]);
   const [arrastando, setArrastando] = useState<string | null>(null);

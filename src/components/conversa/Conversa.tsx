@@ -5,7 +5,7 @@
 import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { marked } from "marked";
 import {
-  Archive, ArrowRight, Brain, Check, ChevronDown, ChevronRight, Circle, CircleDot, Copy, Download, FileText, GitBranch,
+  Archive, ArrowRight, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, CircleDot, Copy, Download, FileText, GitBranch,
   Globe, History, ListChecks, Loader2, MessageSquarePlus, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
   PanelRight, PanelRightDashed, Paperclip, Pencil, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Wrench,
   X, Zap,
@@ -35,12 +35,23 @@ export interface Ev {
   // ferramenta
   id?: string; titulo?: string; kind?: string; status?: string; nome?: string; entrada?: string; saida?: string;
   diffs?: { caminho: string; antes?: string | null; depois: string }[]; locais?: string[];
+  /** a ferramenta lança um subagente (o núcleo junta o jeito de cada agente nisto) */
+  sub?: Sub;
+  /** passo de dentro de um subagente: o id da ferramenta que o lançou */
+  pai?: string;
+  /** ferramenta de bastidor (a espera do Codex pelos subagentes, o "Complete subagent"): não aparece */
+  oculta?: boolean;
   // troca
   de?: string; para?: string;
   // componente / pergunta / permissão
   cid?: number; spec?: Record<string, unknown>; resposta?: unknown; usado?: boolean;
   opcoes?: { id: string; nome: string; tipo: string }[];
   nivel?: string;
+}
+
+interface Sub {
+  nome?: string; tipo?: string; pedido?: string; estado: "rodando" | "feito" | "erro" | "parado";
+  resultado?: string; ms?: number; tokens?: number; passos?: number;
 }
 
 interface Tarefa { texto: string; estado: "pendente" | "fazendo" | "feito" | "cancelado" }
@@ -458,6 +469,65 @@ function Passos({ itens, cwd, ativo }: { itens: { e: Ev; i: number }[]; cwd: str
   );
 }
 
+const tempo = (ms?: number) => (ms == null ? "" : ms < 60_000 ? `${Math.max(1, Math.round(ms / 1000))} s` : `${Math.floor(ms / 60_000)} min ${Math.round((ms % 60_000) / 1000)} s`);
+const ESTADO_SUB: Record<Sub["estado"], string> = { rodando: "trabalhando", feito: "terminou", erro: "falhou", parado: "parado" };
+
+/** Um subagente: o que pediram a ele, os passos dele (quando o agente conta) e o resultado. */
+function Subagente({ e, i, filhos, cwd }: { e: Ev; i: number; filhos: { e: Ev; i: number }[]; cwd: string | null }) {
+  const s = e.sub!;
+  const pedido = useContext(Pedido);
+  const [aberto, setAberto] = useState(false);
+  const [verPedido, setVerPedido] = useState(false);
+  const [destacado, setDestacado] = useState(false);
+  const caixa = useRef<HTMLDivElement>(null);
+  const alvo = pedido != null && (pedido.evento === i || filhos.some((f) => f.i === pedido.evento));
+  useEffect(() => {
+    if (!alvo) return;
+    setAberto(true);
+    if (pedido!.evento !== i) return; // o passo de dentro rola sozinho
+    setDestacado(true);
+    requestAnimationFrame(() => caixa.current?.scrollIntoView({ behavior: "smooth", block: "center" }));
+    const t = setTimeout(() => setDestacado(false), 1600);
+    return () => clearTimeout(t);
+  }, [alvo, pedido, i]);
+  const rodando = s.estado === "rodando";
+  const ultimo = [...filhos].reverse().find((f) => f.e.titulo)?.e;
+  const numeros = [tempo(s.ms), s.passos != null ? `${s.passos} ${s.passos === 1 ? "passo" : "passos"}` : filhos.length ? `${filhos.length} ${filhos.length === 1 ? "passo" : "passos"}` : "", s.tokens ? `${Math.round(s.tokens / 1000)} mil tokens` : ""].filter(Boolean).join(" · ");
+  return (
+    <div ref={caixa} className={`cv-sub ${s.estado}${destacado ? " destacado" : ""}`}>
+      <button className="cv-sub-linha" onClick={() => setAberto(!aberto)}>
+        <span className="cv-sub-icone">
+          {rodando ? <Loader2 size={14} className="cv-gira" /> : s.estado === "feito" ? <Check size={14} /> : s.estado === "erro" ? <X size={14} /> : <Square size={11} />}
+        </span>
+        <span className="cv-sub-nome">{s.nome || "Subagente"}</span>
+        {s.tipo && <span className="cv-sub-tipo">{s.tipo}</span>}
+        <span className="cv-sub-estado">
+          {rodando && ultimo ? tituloCurto(ultimo.titulo ?? "", cwd) : numeros || ESTADO_SUB[s.estado]}
+        </span>
+        {aberto ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+      </button>
+      {aberto && (
+        <div className="cv-sub-corpo">
+          {s.pedido && (
+            <button className="cv-sub-pedido" onClick={() => setVerPedido(!verPedido)} title="O que o agente pediu a este subagente">
+              {verPedido ? <ChevronDown size={12} /> : <ChevronRight size={12} />} Pedido
+              {!verPedido && <span className="cv-fraco"> · {s.pedido.slice(0, 120)}</span>}
+            </button>
+          )}
+          {verPedido && s.pedido && <div className="cv-sub-texto"><Markdown texto={s.pedido} /></div>}
+          {filhos.map(({ e: f, i: fi }) => <ItemFerramenta key={fi} e={f} i={fi} cwd={cwd} />)}
+          {!filhos.length && (rodando || !s.resultado) && (
+            <div className="cv-fraco cv-sub-nota">
+              {rodando ? "O agente não mostra os passos deste subagente enquanto ele trabalha." : "O agente não mostra os passos nem o resultado deste subagente; o que ele trouxe está na resposta do agente."}
+            </div>
+          )}
+          {s.resultado && <div className="cv-sub-texto cv-sub-resultado"><Markdown texto={s.resultado} /></div>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function Pensamento({ e }: { e: Ev }) {
   const [aberto, setAberto] = useState(false);
   const seg = e.hora && e.fim ? Math.max(1, Math.round((new Date(e.fim).getTime() - new Date(e.hora).getTime()) / 1000)) : null;
@@ -531,11 +601,12 @@ function Componente({ e, i, mandar }: { e: Ev; i: number; mandar: (d: Record<str
 type Grupo = { t: "solto"; e: Ev; i: number } | { t: "bloco"; agente: string; hora?: string; itens: { e: Ev; i: number }[] };
 
 /** Tudo o que um agente faz entre duas mensagens do Paulo (ou uma troca) vira um bloco só. */
-function agrupar(eventos: Ev[], inicial: string): Grupo[] {
+function agrupar(eventos: Ev[], inicial: string, pais: Set<string>): Grupo[] {
   const grupos: Grupo[] = [];
   let atual = inicial;
   eventos.forEach((e, i) => {
-    if (!e) return;
+    if (!e || e.oculta) return;
+    if (e.pai && pais.has(e.pai)) return;
     if (e.tipo === "usuario" || e.tipo === "troca" || (e.tipo === "aviso" && !e.agente)) {
       if (e.tipo === "troca" && e.para) atual = e.para;
       grupos.push({ t: "solto", e, i });
@@ -573,7 +644,14 @@ function MsgUsuario({ e, reusar }: { e: Ev; reusar: (t: string) => void }) {
 function Fio({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta; mandar: (d: Record<string, unknown>) => void; reusar: (t: string) => void }) {
   const cwd = meta.conversa.cwd;
   const inicial = eventos.find((e) => e?.agente)?.agente ?? meta.conversa.agente;
-  const grupos = agrupar(eventos, inicial);
+  // subagentes: os passos de dentro saem do fio e vão para o cartão do subagente que os lançou
+  const filhos = useMemo(() => {
+    const m = new Map<string, { e: Ev; i: number }[]>();
+    eventos.forEach((e, i) => { if (e?.pai && !e.oculta) m.set(e.pai, [...(m.get(e.pai) ?? []), { e, i }]); });
+    return m;
+  }, [eventos]);
+  const pais = useMemo(() => new Set(eventos.filter((e) => e?.sub && e.id).map((e) => e.id!)), [eventos]);
+  const grupos = agrupar(eventos, inicial, pais);
   const fim = grupos[grupos.length - 1];
   const ocupado = meta.trabalhando || meta.iniciando;
   const continua = fim?.t === "bloco" && fim.agente === meta.conversa.agente;
@@ -589,9 +667,23 @@ function Fio({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta; man
     const partes: React.ReactNode[] = [];
     let k = 0;
     while (k < itens.length) {
+      if (itens[k].e.sub) {
+        // subagentes seguidos (os lançados juntos) ficam num grupo
+        let f = k;
+        while (f < itens.length && itens[f].e.sub) f++;
+        const seq = itens.slice(k, f);
+        partes.push(
+          <div key={`s${seq[0].i}`} className="cv-subagentes">
+            {seq.length > 1 && <div className="cv-subagentes-cab"><Bot size={13} /> {seq.length} agentes em paralelo</div>}
+            {seq.map(({ e, i }) => <Subagente key={i} e={e} i={i} filhos={filhos.get(e.id ?? "") ?? []} cwd={cwd} />)}
+          </div>,
+        );
+        k = f;
+        continue;
+      }
       if (itens[k].e.tipo === "ferramenta") {
         let f = k;
-        while (f < itens.length && itens[f].e.tipo === "ferramenta") f++;
+        while (f < itens.length && itens[f].e.tipo === "ferramenta" && !itens[f].e.sub) f++;
         const seq = itens.slice(k, f);
         const ativo = ultimoBloco && f === itens.length && ocupado;
         if (seq.length >= 3 && !ativo) partes.push(<Passos key={`p${seq[0].i}`} itens={seq} cwd={cwd} ativo={false} />);
@@ -989,8 +1081,20 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
     return () => { ouvintes.delete(f); };
   }, [id, ouvintes]);
 
-  useEffect(() => { if (visivel) setTimeout(() => caixa.current?.focus(), 50); }, [visivel, id]);
+  // ao aparecer, a caixa pega o teclado só se esta é a janela ativa do painel com foco (senão roubava o foco de
+  // outro painel ao voltar ao workspace)
+  useEffect(() => {
+    if (visivel) setTimeout(() => { if (caixa.current?.closest(".janela.ativa")) caixa.current.focus(); }, 50);
+  }, [visivel, id]);
 
+  // os subagentes da última mensagem para cá (e os que ainda rodam de antes)
+  const subs = useMemo(() => {
+    let desde = 0;
+    eventos.forEach((e, i) => { if (e?.tipo === "usuario") desde = i; });
+    return eventos.map((e, i) => ({ e, i })).filter(({ e, i }) => e?.sub && !e.oculta && (i >= desde || e.sub.estado === "rodando"));
+  }, [eventos]);
+  const subsRodando = subs.filter(({ e }) => e.sub!.estado === "rodando").length;
+  const irAoSub = (i: number) => setPedido((p) => ({ evento: i, vez: (p?.vez ?? 0) + 1 }));
   const arquivos = useMemo(() => {
     const m = new Map<string, { evento: number; mais: number; menos: number }>();
     eventos.forEach((e, i) => {
@@ -1066,6 +1170,14 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
                 {situacao.preparavel && <button className="cv-botao" disabled={preparando} onClick={preparar}>{preparando ? <><Loader2 size={13} className="cv-gira" /> baixando…</> : <><Download size={13} /> Baixar agora</>}</button>}
               </div>
             )}
+            {!largo && subsRodando > 0 && (
+              <div className="cv-subs-faixa">
+                <Loader2 size={13} className="cv-gira" /> {subsRodando} {subsRodando === 1 ? "agente trabalhando" : "agentes trabalhando"}:
+                {subs.filter(({ e }) => e.sub!.estado === "rodando").map(({ e, i }) => (
+                  <button key={i} onClick={() => irAoSub(i)}>{e.sub!.nome || "subagente"}</button>
+                ))}
+              </div>
+            )}
             {!largo && plano && <Plano plano={plano} />}
             <Fila meta={meta} mandar={mandar} />
             <Compositor meta={meta} mandar={mandar} rascunho={rascunho} setRascunho={setRascunho} caixa={caixa} />
@@ -1075,6 +1187,17 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
           <aside className="cv-lateral" style={{ width: lDir }}>
             <div className="cv-alca esquerda" onMouseDown={arrastarDir(-1)} title="Arraste para mudar a largura" />
             {plano ? <Plano plano={plano} lateral /> : <div className="cv-lateral-vazio"><ListChecks size={14} /> As tarefas do agente aparecem aqui.</div>}
+            {subs.length > 0 && (
+              <div className="cv-lateral-secao">
+                <div className="cv-lista-rotulo">Agentes · {subsRodando > 0 ? `${subsRodando} trabalhando` : `${subs.length}`}</div>
+                {subs.map(({ e, i }) => (
+                  <button key={i} className={`cv-arq cv-sub-lado ${e.sub!.estado}`} title={`${e.sub!.nome ?? ""}${e.sub!.tipo ? ` (${e.sub!.tipo})` : ""}\nVer no chat`} onClick={() => irAoSub(i)}>
+                    {e.sub!.estado === "rodando" ? <Loader2 size={12} className="cv-gira" /> : e.sub!.estado === "feito" ? <Check size={12} /> : <X size={12} />}
+                    <span className="nome">{e.sub!.nome || "subagente"}</span>
+                  </button>
+                ))}
+              </div>
+            )}
             <div className="cv-lateral-secao">
               <div className="cv-lista-rotulo">Arquivos mudados · {arquivos.length}</div>
               {arquivos.map((a) => (

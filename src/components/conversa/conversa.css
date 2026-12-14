@@ -339,3 +339,30 @@
 .cv-titulo { min-width: 0; }
 @container cvchat (max-width: 620px) { .cv-agente-modelo { display: none; } }
 @container cvchat (max-width: 440px) { .cv-agente-nome { display: none; } }
+
+/* subagentes: um cartão por subagente, com os passos dele dentro */
+.cv-subagentes { display: flex; flex-direction: column; gap: 6px; margin-left: 29px; }
+.cv-subagentes-cab { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--texto-3); }
+.cv-sub { border: 1px solid var(--borda); border-radius: 10px; background: var(--bg); overflow: hidden; transition: box-shadow .3s; }
+.cv-sub.rodando { border-color: color-mix(in srgb, var(--cor, var(--acento)) 45%, var(--borda)); }
+.cv-sub.destacado { box-shadow: 0 0 0 2px var(--acento); }
+.cv-sub-linha { width: 100%; display: flex; align-items: center; gap: 8px; padding: 7px 10px; text-align: left; font-size: 13px; }
+.cv-sub-linha:hover { background: var(--hover); }
+.cv-sub-icone { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 6px; background: var(--hover); color: var(--texto-2); flex: none; }
+.cv-sub.feito .cv-sub-icone { color: var(--t-green); }
+.cv-sub.erro .cv-sub-icone { color: var(--t-red); }
+.cv-sub.rodando .cv-sub-icone { color: var(--cor, var(--acento)); }
+.cv-sub-nome { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 0 1 auto; }
+.cv-sub-tipo { font-size: 11px; padding: 1px 6px; border-radius: 99px; background: var(--hover); color: var(--texto-3); white-space: nowrap; flex: none; }
+.cv-sub-estado { flex: 1; min-width: 0; font-size: 12px; color: var(--texto-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: right; }
+.cv-sub-corpo { display: flex; flex-direction: column; gap: 6px; padding: 4px 10px 10px; border-top: 1px solid var(--borda); }
+.cv-sub-pedido { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--texto-2); padding: 3px 0; text-align: left; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.cv-sub-texto .cv-md { padding-left: 0; font-size: 13px; }
+.cv-sub-resultado { border-left: 2px solid var(--borda-forte); padding-left: 10px; }
+.cv-sub-nota { font-size: 12px; }
+.cv-subs-faixa { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; color: var(--texto-2); margin: 0 4px 6px; }
+.cv-subs-faixa button { font-size: 12px; padding: 1px 8px; border-radius: 99px; background: var(--hover); color: var(--texto); }
+.cv-subs-faixa button:hover { background: var(--acento-suave); }
+.cv-sub-lado.feito svg { color: var(--t-green); }
+.cv-sub-lado.erro svg { color: var(--t-red); }
+.cv-sub-corpo .cv-ferramenta { margin-left: 0; }

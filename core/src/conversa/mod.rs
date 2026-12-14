@@ -756,6 +756,12 @@ impl Ator {
                 "erro".into()
             }
         };
+        // subagentes que o agente não diz quando acabam (Antigravity): o turno acabou, eles também
+        let fim = if motivo == "end_turn" { "feito" } else { "parado" };
+        let rodando: Vec<usize> = self.q(|q| q.eventos.iter().enumerate().filter(|(_, e)| e["sub"]["estado"] == "rodando").map(|(i, _)| i).collect());
+        for i in rodando {
+            self.mudar_evento(i, |e| e["sub"]["estado"] = json!(fim));
+        }
         // terminou tudo: o que estava "fazendo" no plano fica como está (o agente marca); a tela avisa
         self.meta();
         self.mandar(json!({ "op": "fim", "motivo": motivo }));
@@ -874,7 +880,16 @@ impl Ator {
                     }
                 };
                 let u = u.clone();
+                // Codex: "Complete subagent X" fecha o cartão do "Start subagent X" (mesmo agentThreadId) e some
+                let completou = (u["rawInput"]["activityKind"] == "completed").then(|| u["rawInput"]["agentThreadId"].as_str().map(String::from)).flatten();
                 self.mudar_evento(i, move |e| mesclar_ferramenta(e, &u));
+                if let Some(t) = completou {
+                    let alvo = self.q(|q| q.eventos.iter().position(|e| e["sub"]["fio"].as_str() == Some(t.as_str())));
+                    if let Some(a) = alvo {
+                        self.mudar_evento(a, |e| e["sub"]["estado"] = json!("feito"));
+                    }
+                    self.mudar_evento(i, |e| e["oculta"] = json!(true));
+                }
             }
             "plan" => {
                 let itens: Vec<Value> = u["entries"].as_array().into_iter().flatten()
@@ -1096,6 +1111,60 @@ fn mesclar_ferramenta(e: &mut Value, u: &Value) {
             e["saida"] = json!(cortar(&t, 8000));
         }
     }
+    subagente(e, u);
+}
+
+/// Subagentes, cada agente do seu jeito, num formato só: o evento da ferramenta que lança ganha `sub` (nome, tipo,
+/// pedido, estado rodando|feito|erro|parado, resultado, números) e os passos de dentro ganham `pai` (o id dela).
+/// - Claude Code: ferramenta "Agent" (ou "Task"); os passos de dentro trazem `_meta.claudeCode.parentToolUseId`.
+/// - Antigravity: `invoke_subagent` (Role, TypeName, Prompt); termina na hora do lançamento e não diz quando o
+///   subagente acaba (o fim do turno fecha); os passos de dentro não chegam.
+/// - Codex: "Start subagent X" e "Complete subagent X" (`rawInput.activityKind`, ligados pelo `agentThreadId`);
+///   as esperas ("wait") somem.
+fn subagente(e: &mut Value, u: &Value) {
+    if let Some(p) = u["_meta"]["claudeCode"]["parentToolUseId"].as_str() {
+        e["pai"] = json!(p);
+    }
+    let nome = e["nome"].as_str().unwrap_or("").to_string();
+    let ri = &u["rawInput"];
+    let status = e["status"].as_str().unwrap_or("").to_string();
+    let antes = e["sub"].clone();
+    let estado_antes = antes["estado"].as_str().unwrap_or("rodando").to_string();
+    if nome == "Agent" || nome == "Task" {
+        let mut sub = if antes.is_object() { antes } else { json!({ "estado": "rodando" }) };
+        if let Some(d) = ri["description"].as_str() { sub["nome"] = json!(d); }
+        if let Some(t) = ri["subagent_type"].as_str() { sub["tipo"] = json!(t); }
+        if let Some(p) = ri["prompt"].as_str() { sub["pedido"] = json!(cortar(p, 4000)); }
+        let resp = &u["_meta"]["claudeCode"]["toolResponse"];
+        if resp.is_object() {
+            if let Some(t) = resp["agentType"].as_str() { sub["tipo"] = json!(t); }
+            let texto: String = resp["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n");
+            if !texto.is_empty() { sub["resultado"] = json!(cortar(&texto, 8000)); }
+            if let Some(n) = resp["totalDurationMs"].as_u64() { sub["ms"] = json!(n); }
+            if let Some(n) = resp["totalTokens"].as_u64() { sub["tokens"] = json!(n); }
+            if let Some(n) = resp["totalToolUseCount"].as_u64() { sub["passos"] = json!(n); }
+        }
+        sub["estado"] = json!(match status.as_str() { "completed" => "feito", "failed" => "erro", _ => "rodando" });
+        // enquanto roda, o "conteúdo" da ferramenta é o pedido; o resultado só no fim
+        if status == "completed" && sub["resultado"].is_null() {
+            if let Some(t) = e["saida"].as_str() { sub["resultado"] = json!(t); }
+        }
+        e["sub"] = sub;
+    } else if nome == "invoke_subagent" {
+        let a = if u["args"].is_object() { &u["args"] } else { ri };
+        let mut sub = if antes.is_object() { antes } else { json!({ "estado": "rodando" }) };
+        if let Some(d) = a["Role"].as_str() { sub["nome"] = json!(d); }
+        if let Some(t) = a["TypeName"].as_str() { sub["tipo"] = json!(t); }
+        if let Some(p) = a["Prompt"].as_str() { sub["pedido"] = json!(cortar(p, 4000)); }
+        sub["estado"] = json!(if status == "failed" { "erro" } else { estado_antes.as_str() });
+        e["sub"] = sub;
+    } else if ri["activityKind"] == "started" {
+        let caminho = ri["agentPath"].as_str().unwrap_or("");
+        let nome = caminho.rsplit('/').next().filter(|x| !x.is_empty()).unwrap_or("subagente");
+        e["sub"] = json!({ "nome": nome, "estado": estado_antes, "fio": ri["agentThreadId"] });
+    } else if e["titulo"] == "wait" && !ri["senderThreadId"].is_null() {
+        e["oculta"] = json!(true);
+    }
 }
 
 /// A conversa em markdown (para o agente novo numa troca, para `ler_conversa` e para exportar).
@@ -1111,6 +1180,15 @@ pub fn transcricao(eventos: &[Value]) -> String {
                 }
             }
             "texto" => s.push_str(&format!("\n### {}\n{}\n", ag(e), e["texto"].as_str().unwrap_or(""))),
+            "ferramenta" if e["oculta"] == true => {}
+            "ferramenta" if e["sub"].is_object() => {
+                let sub = &e["sub"];
+                s.push_str(&format!(
+                    "- [{}] subagente \"{}\" ({}): {}{}\n", ag(e), sub["nome"].as_str().unwrap_or("subagente"),
+                    sub["estado"].as_str().unwrap_or(""), cortar(sub["pedido"].as_str().unwrap_or(""), 300),
+                    sub["resultado"].as_str().map(|r| format!(" → {}", cortar(r, 600))).unwrap_or_default()
+                ));
+            }
             "ferramenta" => {
                 let arquivos: Vec<&str> = e["diffs"].as_array().into_iter().flatten().filter_map(|d| d["caminho"].as_str()).collect();
                 let extra = if arquivos.is_empty() { String::new() } else { format!(" → {}", arquivos.join(", ")) };
@@ -1475,4 +1553,60 @@ async fn ligar(socket: WebSocket, viva: Arc<Viva>) {
         }
     }
     envio.abort();
+}
+
+#[cfg(test)]
+mod testes_subagentes {
+    use super::*;
+
+    fn novo() -> Value {
+        json!({ "tipo": "ferramenta", "titulo": "", "kind": "other", "status": "pending", "diffs": [], "saida": "", "locais": [] })
+    }
+
+    #[test]
+    fn claude_agent_e_passos_de_dentro() {
+        let mut e = novo();
+        mesclar_ferramenta(&mut e, &json!({ "toolCallId": "t1", "title": "Task", "kind": "think", "status": "pending", "_meta": { "claudeCode": { "toolName": "Agent" } } }));
+        mesclar_ferramenta(&mut e, &json!({ "toolCallId": "t1", "rawInput": { "description": "Contar nota1", "prompt": "Leia nota1.txt", "subagent_type": "general-purpose" },
+            "content": [{ "type": "content", "content": { "type": "text", "text": "Leia nota1.txt" } }], "_meta": { "claudeCode": { "toolName": "Agent" } } }));
+        assert_eq!(e["sub"]["nome"], "Contar nota1");
+        assert_eq!(e["sub"]["estado"], "rodando");
+        assert!(e["sub"]["resultado"].is_null(), "enquanto roda, o conteúdo é o pedido, não o resultado");
+        mesclar_ferramenta(&mut e, &json!({ "toolCallId": "t1", "_meta": { "claudeCode": { "toolName": "Agent", "toolResponse": {
+            "agentType": "general-purpose", "content": [{ "type": "text", "text": "3 linhas" }], "totalDurationMs": 5372, "totalTokens": 22101, "totalToolUseCount": 1 } } } }));
+        mesclar_ferramenta(&mut e, &json!({ "toolCallId": "t1", "status": "completed", "content": [{ "type": "content", "content": { "type": "text", "text": "3 linhas" } }], "_meta": { "claudeCode": { "toolName": "Agent" } } }));
+        assert_eq!(e["sub"]["estado"], "feito");
+        assert_eq!(e["sub"]["resultado"], "3 linhas");
+        assert_eq!(e["sub"]["passos"], 1);
+
+        let mut f = novo();
+        mesclar_ferramenta(&mut f, &json!({ "toolCallId": "t2", "title": "Read nota1.txt", "kind": "read", "status": "pending", "_meta": { "claudeCode": { "toolName": "Read", "parentToolUseId": "t1" } } }));
+        assert_eq!(f["pai"], "t1");
+        assert!(f["sub"].is_null());
+    }
+
+    #[test]
+    fn antigravity_invoke_subagent_fica_rodando_ate_o_fim_do_turno() {
+        let mut e = novo();
+        let args = json!({ "Prompt": "Conte nota1", "Role": "Contador nota1.txt", "TypeName": "DeepInvestigator" });
+        mesclar_ferramenta(&mut e, &json!({ "toolCallId": "c1", "name": "invoke_subagent", "args": args, "status": "in_progress", "title": "Run invoke_subagent" }));
+        mesclar_ferramenta(&mut e, &json!({ "toolCallId": "c1", "name": "invoke_subagent", "args": args, "status": "completed" }));
+        assert_eq!(e["sub"]["nome"], "Contador nota1.txt");
+        assert_eq!(e["sub"]["tipo"], "DeepInvestigator");
+        assert_eq!(e["sub"]["estado"], "rodando", "o completed do Antigravity é só o lançamento");
+    }
+
+    #[test]
+    fn codex_start_e_wait() {
+        let mut e = novo();
+        mesclar_ferramenta(&mut e, &json!({ "toolCallId": "s1", "title": "Start subagent nota1", "status": "in_progress",
+            "rawInput": { "agentThreadId": "th1", "agentPath": "/root/nota1", "activityKind": "started" } }));
+        mesclar_ferramenta(&mut e, &json!({ "toolCallId": "s1", "status": "completed" }));
+        assert_eq!(e["sub"]["nome"], "nota1");
+        assert_eq!(e["sub"]["fio"], "th1");
+        assert_eq!(e["sub"]["estado"], "rodando");
+        let mut w = novo();
+        mesclar_ferramenta(&mut w, &json!({ "toolCallId": "w1", "title": "wait", "status": "in_progress", "rawInput": { "senderThreadId": "x", "status": "inProgress" } }));
+        assert_eq!(w["oculta"], true);
+    }
 }

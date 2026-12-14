@@ -982,3 +982,19 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
   `/api/preferencias` só aceita as chaves da lista em `mudar_preferencias`, e a nova entrou nela) com a situação de
   cada agente e o Baixar agora. A conversa nova não usa mais o "último escolhido" do localStorage.
 - #5 fechada pelo Paulo: a lista de conversas da própria tela já cobre.
+
+## 2026-12-14 — subagentes (#7) e foco ao voltar ao workspace (#1) → 0.2.43
+- Gravado o que cada agente manda num caso real (`grava.mjs` na scratchpad): **Claude Code** = ferramenta `Agent`
+  (rawInput description/prompt/subagent_type; fim em `_meta.claudeCode.toolResponse` com o texto, tempo, tokens e
+  passos), passos de dentro com `_meta.claudeCode.parentToolUseId`, sem texto do subagente em pedaços.
+  **Antigravity** (`/boost`, "Boost multi-agent orchestrator") = `invoke_subagent` (Role, TypeName, Prompt), que
+  termina no lançamento; nada de passos nem resultado. **Codex** (`multi_agent`) = "Start subagent X" /
+  "Complete subagent X" (`rawInput.activityKind`, `agentThreadId`) e ferramentas "wait".
+- Núcleo: `subagente()` em `core/src/conversa/mod.rs` normaliza em `sub` (+ `pai` nos passos, `oculta` no que é
+  bastidor); fim do turno fecha o que o agente não fecha. Testes `testes_subagentes`.
+- Tela: cartão `Subagente`, grupo "N agentes em paralelo", seção Agentes na lateral, faixa no compacto.
+- Foco: a conversa só pega o teclado ao aparecer se for a janela ativa (era ela que roubava); `PainelTrabalho`
+  guarda o último campo focado (focusin) e devolve ao voltar o workspace, ativando a janela dele. Provado no
+  Firefox sem janela: com o código antigo o foco ia para o body; com o novo, volta à caixa do 2º painel.
+- Achado: o Claude Code só usa o AskUserQuestion se o cliente declarar `elicitation.form` (não declaramos); o
+  ExitPlanMode chega como permissão "Ready to code?" (o YOLO aprova). Viraram issues.

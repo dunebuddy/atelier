@@ -91,9 +91,11 @@ impl Estado {
         if let Err(e) = crate::temas::semear() {
             eprintln!("atelier: temas: {e}");
         }
+        let tela = tokio::sync::broadcast::channel(64).0;
+        crate::conversa::avisar_tela_por(tela.clone());
         Ok(Arc::new(Estado {
             conn: Mutex::new(conn), outras: Mutex::new(Default::default()), cfg: Mutex::new(cfg),
-            tela: tokio::sync::broadcast::channel(64).0, tela_estado: Mutex::new(Default::default()),
+            tela, tela_estado: Mutex::new(Default::default()),
             cofre: Cofre::default(),
         }))
     }

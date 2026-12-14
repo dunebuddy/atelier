@@ -104,7 +104,7 @@ export default function App() {
   wsRef.current = ws;
   // abriu o workspace: o agente que tinha terminado ali já foi visto
   useEffect(() => {
-    if (ws?.estados[ws.ativo]) verSessoes(W.sessoesDe(ws.estados[ws.ativo]).map((t) => t.sessao));
+    if (ws?.estados[ws.ativo]) verSessoes(W.agentesDe(ws.estados[ws.ativo]).map((t) => t.sessao));
   }, [ws?.ativo]); // eslint-disable-line react-hooks/exhaustive-deps
   // muda o painel de um workspace (o ativo, se não disser qual)
   const mudarDe = useCallback((chave?: string) => (f: EstadoPainel | ((e: EstadoPainel) => EstadoPainel)) =>
@@ -532,20 +532,21 @@ export default function App() {
         // o mesmo aviso repetido (sem ninguém ter ido ver) não vira outro toast
         if (d.estado === "trabalhando" || !deveAvisar(d.sessao, d.estado as EstadoAgente)) return;
         const w = wsRef.current;
-        const k = w ? Object.keys(w.estados).find((x) => W.sessoesDe(w.estados[x]).some((t) => t.sessao === d.sessao)) : undefined;
+        const k = w ? W.workspaceDaSessao(w, d.sessao) : undefined;
         // o agente que você está olhando agora (app em foco, workspace dele aberto, terminal dele à vista) não vira
         // toast: vai só para o sininho, e a carinha muda de cor
         const est = k && w && k === w.ativo ? w.estados[k] : null;
         const aVista = sessaoEmFoco() === d.sessao || document.hasFocus() && !verWs && !!est && est.metades.some((m, mi) => {
           if (est.maximizada && mi !== est.foco) return false;
           return m.janelas.some((j) => {
-            const r = P.rotaDe(j);
-            if (r.v !== "terminal" || r.sessao !== d.sessao) return false;
+            if (!W.janelaDoAgente(P.rotaDe(j), d.sessao!)) return false;
             return (m.modo === "tile" && !est.maximizada) || m.ativa === j.id;
           });
         });
         // olhando para ele: já foi atendido (não entra na fila da barra de status)
         if (aVista) atender([d.sessao]);
+        // a conversa avisa o sininho por conta própria (com o texto do que aconteceu)
+        if (d.sessao < 0) return;
         // quem manda é o workspace (o nome dele em destaque); clicar vai até o agente
         notificar({
           msg: d.estado === "esperando" ? "um agente está esperando você." : "um agente terminou.",

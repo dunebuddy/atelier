@@ -182,9 +182,22 @@ export function autoArquivar(w: Workspaces, dias: number): { w: Workspaces; arqu
   return { w: novo, arquivados: quais.map((k) => w.info[k]?.titulo ?? k) };
 }
 
-/** Onde está o terminal desta sessão (qual workspace). */
+/** Os agentes de um workspace, para o status (a carinha, a fila): as sessões de terminal e as conversas abertas
+ * nele, estas com a sessão `-id` (o núcleo avisa assim). */
+export function agentesDe(e: EstadoPainel): { sessao: number; programa?: string }[] {
+  const conversas = e.metades.flatMap((m) => m.janelas).map((j) => P.rotaDe(j))
+    .flatMap((r) => (r.v === "conversa" ? [{ sessao: -r.id, programa: "conversa" }] : []));
+  return [...sessoesDe(e), ...conversas];
+}
+
+/** Onde está o terminal (ou a conversa, sessão negativa) desta sessão (qual workspace). */
 export function workspaceDaSessao(w: Workspaces, sessao: number): string | undefined {
-  return Object.keys(w.estados).find((k) => sessoesDe(w.estados[k]).some((t) => t.sessao === sessao));
+  return Object.keys(w.estados).find((k) => agentesDe(w.estados[k]).some((t) => t.sessao === sessao));
+}
+
+/** A janela é deste agente (terminal da sessão, ou a conversa `-sessao`)? */
+export function janelaDoAgente(r: Rota, sessao: number) {
+  return sessao < 0 ? r.v === "conversa" && r.id === -sessao : r.v === "terminal" && r.sessao === sessao;
 }
 
 /** Vai para o workspace do agente e põe o foco no terminal dele. */
@@ -193,9 +206,9 @@ export function irAoAgente(w: Workspaces, sessao: number): Workspaces {
   if (!k) return w;
   const aberto = abrir(w, k);
   const e = aberto.estados[k];
-  const mi = e.metades.findIndex((m) => m.janelas.some((j) => { const r = P.rotaDe(j); return r.v === "terminal" && r.sessao === sessao; }));
+  const mi = e.metades.findIndex((m) => m.janelas.some((j) => janelaDoAgente(P.rotaDe(j), sessao)));
   if (mi < 0) return aberto;
-  const j = e.metades[mi].janelas.find((x) => { const r = P.rotaDe(x); return r.v === "terminal" && r.sessao === sessao; })!;
+  const j = e.metades[mi].janelas.find((x) => janelaDoAgente(P.rotaDe(x), sessao))!;
   return { ...aberto, estados: { ...aberto.estados, [k]: P.ativar(e, mi, j.id) } };
 }
 

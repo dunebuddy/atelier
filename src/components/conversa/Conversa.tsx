@@ -13,6 +13,7 @@ import {
 import { BASE } from "../../api";
 import { BANCADA_DA_JANELA } from "../../janela";
 import { notificar } from "../../notificacoes";
+import { atender } from "../../agentes";
 import { abrir, avisar, falhou, lerBase64, quando } from "../../ui";
 import { BotaoDitado } from "../Ditado";
 import { combinacao } from "../../atalhos";
@@ -1164,6 +1165,8 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   // outro painel ao voltar ao workspace)
   useEffect(() => {
     if (visivel) setTimeout(() => { if (caixa.current?.closest(".janela.ativa")) caixa.current.focus(); }, 50);
+    // à vista: o que ela avisou (terminou, espera você) já foi visto
+    if (visivel) atender([-id]);
   }, [visivel, id]);
 
   // os subagentes da última mensagem para cá (e os que ainda rodam de antes)

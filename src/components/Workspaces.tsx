@@ -6,7 +6,7 @@ import {
 import { rotaDe } from "../painel";
 import type * as P from "../painel";
 import { api, BASE } from "../api";
-import { casaBusca, GERAL, InfoWorkspace, itemDa, porUso, sessoesDe, workspaceDaSessao, Workspaces } from "../workspaces";
+import { agentesDe as agentesDoPainel, casaBusca, GERAL, InfoWorkspace, itemDa, porUso, sessoesDe, workspaceDaSessao, Workspaces } from "../workspaces";
 import { guardar, ler } from "../ui";
 import { Popover, usePopover } from "./Popover";
 import { Marca } from "./Marca";
@@ -131,11 +131,11 @@ export function SeletorWorkspace({ ws, trocar, fechar, esquecer, renomear, arqui
   }, []);
   const agentesDe = (k: string) => {
     const e = ws.estados[k];
-    const ss = e ? sessoesDe(e) : [];
+    const ss = e ? agentesDoPainel(e) : [];
     return { estado: estadoDe(ss.map((s) => s.sessao)), temAgente: ss.some((s) => !!s.programa) };
   };
   // no botão: o mais importante entre todos os workspaces abertos
-  const todos = ws.abertos.flatMap((k) => (ws.estados[k] ? sessoesDe(ws.estados[k]) : []));
+  const todos = ws.abertos.flatMap((k) => (ws.estados[k] ? agentesDoPainel(ws.estados[k]) : []));
   const geral = { estado: estadoDe(todos.map((s) => s.sessao)), temAgente: todos.some((s) => !!s.programa) };
   // o da bancada sempre em primeiro (ligado ou não; ele nunca é apagado nem arquivado); depois os ativos (abertos),
   // os fechados e, à parte, no fim, os arquivados
@@ -584,7 +584,8 @@ export function VisaoGeralWorkspaces({ ws, aoEscolher, aoFechar, fecharWs, renom
           const cpu = ss.reduce((n, s) => n + (m?.sessoes[String(s.sessao)]?.cpu ?? 0), 0);
           const janelas = e.metades.reduce((n, x) => n + x.janelas.length, 0);
           // o mesmo sinal da lista da barra de título: trabalhando, esperando você, terminou, parado
-          const agente = { estado: estadoDe(ss.map((s) => s.sessao)), temAgente: ss.some((s) => !!s.programa) };
+          const ag = agentesDoPainel(e);
+          const agente = { estado: estadoDe(ag.map((s) => s.sessao)), temAgente: ag.some((s) => !!s.programa) };
           return (
             <div
               key={k}

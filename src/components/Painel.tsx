@@ -24,6 +24,7 @@ import { BotaoTerminal, TerminalJanela } from "./Terminal";
 import { ConversaJanela } from "./conversa/Conversa";
 import { BotaoConversa } from "./conversa/Botao";
 import { itemDa } from "../workspaces";
+import { estadoDaSessao } from "../agentes";
 import { VisaoTela } from "./Visao";
 import { VisivelContext } from "../visivel";
 import { Popover, usePopover } from "./Popover";
@@ -81,13 +82,26 @@ function SeletorModo({ modo, aoEscolher }: { modo: Modo; aoEscolher: (m: Modo) =
   );
 }
 
+/** O ícone da aba da conversa, na cor do agente: trabalhando, esperando você, terminou (sem ter visto). */
+function IconeConversa({ id }: { id: number }) {
+  const [, setN] = useState(0);
+  useEffect(() => {
+    const f = () => setN((n) => n + 1);
+    window.addEventListener("atelier:agentes", f);
+    return () => window.removeEventListener("atelier:agentes", f);
+  }, []);
+  const e = estadoDaSessao(-id);
+  const dica = e === "trabalhando" ? "O agente está trabalhando" : e === "esperando" ? "O agente está esperando você" : e === "terminou" ? "O agente terminou" : undefined;
+  return <span className={`j-conversa ${e ?? ""}`} title={dica}><MessageSquare size={13} />{e && e !== "parado" && <i />}</span>;
+}
+
 function IconeJanela({ j }: { j: Janela }) {
   const r = rotaDe(j);
   if (r.v === "terminal") return r.programa ? <Bot size={13} /> : <SquareTerminal size={13} />;
   if (r.v === "arquivos") return <FolderOpen size={13} />;
   if (r.v === "pastas") return <FolderTree size={13} />;
   if (r.v === "site") return <Globe size={13} />;
-  if (r.v === "conversa") return <MessageSquare size={13} />;
+  if (r.v === "conversa") return <IconeConversa id={r.id} />;
   return <span className="j-emoji">{j.icone ?? "·"}</span>;
 }
 

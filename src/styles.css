@@ -1705,3 +1705,11 @@ input::-ms-reveal, input::-ms-clear { display: none; }
 .pp-mais:hover { color: var(--texto); border-color: var(--texto-3); }
 .pp-menu { max-height: 60vh; overflow-y: auto; }
 .pp-nada { font-size: 12px; color: var(--texto-3); padding: 2px 10px 4px; }
+
+/* a aba da conversa: o estado do agente (a bolinha no ícone) */
+.j-conversa { position: relative; display: inline-flex; line-height: 0; }
+.j-conversa i { position: absolute; right: -3px; top: -3px; width: 7px; height: 7px; border-radius: 50%; border: 1.5px solid var(--fundo); }
+.j-conversa.trabalhando i { background: var(--t-orange, #f76b15); animation: j-pulsa 1.2s ease-in-out infinite; }
+.j-conversa.esperando i { background: var(--t-red, #e5484d); }
+.j-conversa.terminou i { background: var(--t-green, #30a46c); }
+@keyframes j-pulsa { 50% { opacity: .35; } }

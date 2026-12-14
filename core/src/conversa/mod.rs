@@ -67,6 +67,20 @@ fn chave(bancada: &str) -> String {
     bancada.to_lowercase().replace('\\', "/")
 }
 
+static TELA: std::sync::OnceLock<tokio::sync::broadcast::Sender<String>> = std::sync::OnceLock::new();
+
+/// O canal da tela (o mesmo dos hooks dos agentes de terminal): a conversa avisa nele quando trabalha, espera você ou
+/// termina, para a aba e o workspace acenderem como os agentes do terminal. A sessão é `-id` (não colide com terminal).
+pub fn avisar_tela_por(tx: tokio::sync::broadcast::Sender<String>) {
+    let _ = TELA.set(tx);
+}
+
+fn avisar_tela(id: i64, estado: &str) {
+    if let Some(t) = TELA.get() {
+        let _ = t.send(json!({ "acao": "agente", "sessao": -id, "conversa": id, "estado": estado }).to_string());
+    }
+}
+
 fn viva_se_houver(bancada: &str, id: i64) -> Option<Arc<Viva>> {
     VIVAS.lock().unwrap_or_else(|e| e.into_inner()).get(&(chave(bancada), id)).cloned()
 }
@@ -246,6 +260,10 @@ impl Ator {
     }
 
     fn mandar(&self, v: Value) {
+        if v["op"] == "fim" {
+            let m = v["motivo"].as_str().unwrap_or("");
+            avisar_tela(self.id, if m == "pergunta" || m == "permissao" { "esperando" } else { "terminou" });
+        }
         let _ = self.viva.saida.send(v.to_string());
     }
 
@@ -662,6 +680,7 @@ impl Ator {
                     if let Some(c) = &self.cliente {
                         let _ = c.responder(id, json!({ "outcome": { "outcome": "selected", "optionId": opcao } })).await;
                     }
+                    avisar_tela(self.id, "trabalhando");
                     let era_plano = self.q(|q| q.eventos.get(evento).is_some_and(|e| e["plano"].is_string()));
                     let aprovou = opcao != "reject" && !opcao.contains("reject");
                     self.mudar_evento(evento, |e| e["resposta"] = json!(opcao));
@@ -738,6 +757,7 @@ impl Ator {
             }
         }
         self.q(|q| q.trabalhando = true);
+        avisar_tela(self.id, "trabalhando");
         self.meta();
         if let Err(e) = self.garantir().await {
             self.q(|q| q.trabalhando = false);

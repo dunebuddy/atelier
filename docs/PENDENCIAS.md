@@ -1,7 +1,7 @@
 # Pendências
 
 **Desde 2026-12-14 as pendências moram nas issues do GitHub**: https://github.com/dunebuddy/atelier/issues
-(etiquetas `bug`, `melhoria`, `feat` e `investigar`; ver o `CLAUDE.md`). Este arquivo guarda só o histórico do que
+(etiquetas `bug`, `enhancement`, `feat` e `investigate`; ver o `CLAUDE.md`). Este arquivo guarda só o histórico do que
 saiu em cada versão. As pendências abertas que estavam aqui viraram as issues #2 a #5 ou foram dadas como resolvidas
 pelo Paulo (o "á" no Fedora, a lista antiga de conferir no uso, o MCP no Comando); a ideia do `daily-work` saiu (se
 faz sob demanda).

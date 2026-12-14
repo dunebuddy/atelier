@@ -970,7 +970,8 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
 
 ## 2026-12-14 — pendências passam para issues do GitHub
 - Ideia do Paulo: anotar nos dois computadores levava a pedaços soltos (havia uma pendência não commitada só nesta
-  máquina). Agora tudo vira issue em `dunebuddy/atelier`; etiquetas `bug`, `melhoria`, `feat`, `investigar`.
+  máquina). Agora tudo vira issue em `dunebuddy/atelier`; etiquetas em inglês: `bug`, `enhancement`, `feat`, `investigate` (sem as
+  repetidas; `melhoria` virou `enhancement`).
 - Criadas: #1 (foco ao voltar ao workspace, `bug`), #2 a #5 (conversa: `@`, editar no lugar, voltar/ramificar,
   conversas na página do documento). O resto das pendências antigas o Paulo deu como resolvido.
 - `PENDENCIAS.md` ficou só com o histórico (Feito); regra nova no `CLAUDE.md`.

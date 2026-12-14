@@ -998,3 +998,24 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
   Firefox sem janela: com o código antigo o foco ia para o body; com o novo, volta à caixa do 2º painel.
 - Achado: o Claude Code só usa o AskUserQuestion se o cliente declarar `elicitation.form` (não declaramos); o
   ExitPlanMode chega como permissão "Ready to code?" (o YOLO aprova). Viraram issues.
+
+## 2026-12-14 — todas as issues da conversa (#2, #3, #4, #8 a #14), sem versão ainda
+- Pedido do Paulo: "pega todas, uma por uma, só para quando tiver feito tudo". O padrão é YOLO + fazer; Planejar
+  é opcional.
+- #11 desfazer: `core/src/conversa/desfazer.rs` (de trás para frente; trecho ou arquivo inteiro; o que mudou por
+  fora fica; diff `incerto` não se desfaz). Eventos ganham `desfeitos`; o agente recebe uma nota na próxima mensagem.
+- #9 Planejar: `estado.planejar`, aplicado na próxima mensagem (`aplicar_planejar`: modo `plan`/`…#plan` ou opção
+  com valor `plan`, como o `collaboration_mode` do Codex e o `mode` do OpenCode). O pedido de sair do plano
+  (ExitPlanMode do Claude, "implement_plan" do Codex) vira cartão "Aprovar o plano" mesmo no YOLO.
+- #12: o núcleo avisa a tela (`acao: agente`, sessão `-id`) e a tela reaproveita a carinha/fila dos terminais
+  (`agentesDe` em workspaces.ts); bolinha no ícone da aba.
+- #13: `outrasOpcoes`; escolhas em `estado.escolhas[agente]`, reaplicadas na sessão nova.
+- #14: imagens em `<bancada>/conversas/<id>/imagem-<hash>.<ext>`; evento `imagem` ou `imagens` na ferramenta.
+- #10: `elicitation: { form, url }` no initialize; `elicitation/create` vira evento `formulario`
+  (`Formulario.tsx`). Os três agentes usam: Claude (AskUserQuestion, campos `question_N` + `_custom`), Codex
+  (`request_user_input`, notas `role: user_note`), Antigravity (`ask_question`, `qN` + `_other`).
+- #3/#4: `cortar()` tira os eventos (tela e banco) e fecha a sessão; a próxima mensagem abre outra com a
+  transcrição. Ramo: `POST /api/conversas/{id}/ramo`.
+- #2: `GET /api/conversas/{id}/mencoes?q=`.
+- #8: agentes novos em `agentes.rs` (tabela `cli_e_ajuda`, `dica_login`, `pasta_node` com o `node` = Bun).
+- Ponto de parada: tudo na master, issues fechadas pelos commits. **Falta só o ok do Paulo para gerar a versão.**

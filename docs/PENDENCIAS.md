@@ -7,6 +7,21 @@ pelo Paulo (o "á" no Fedora, a lista antiga de conferir no uso, o MCP no Comand
 faz sob demanda).
 
 ## Feito
+- **Na master, ainda sem versão** (2026-12-14) · Todas as issues abertas da conversa (#2, #3, #4, #8 a #14):
+  - **Desfazer** o que o agente mudou nos arquivos: o turno inteiro (rodapé do turno) ou um arquivo (lista de
+    arquivos mudados); o agente fica sabendo na mensagem seguinte. (#11)
+  - **Planejar**, opcional (o padrão continua fazer direto): o agente planeja, o plano aparece num cartão para
+    aprovar e executar ou continuar planejando. (#9)
+  - **Estado do agente na aba e no workspace:** trabalhando, esperando você, terminou; entra na fila da barra de
+    status como os agentes do terminal. (#12)
+  - **Todas as opções do agente** no menu dele (raciocínio, modo rápido...), guardadas por conversa. (#13)
+  - **Imagens** que o agente traz aparecem no fio, abrem grandes e ficam listadas à direita. (#14)
+  - **Formulários nativos** dos agentes (AskUserQuestion do Claude Code, perguntas do Codex e do Antigravity,
+    pedidos de servidores MCP) viram cartão de pergunta. (#10)
+  - **Editar uma mensagem no lugar**, **voltar até aqui** e **nova conversa daqui** (ramo); pergunta se desfaz os
+    arquivos mudados depois. (#3, #4)
+  - **@** na caixa de escrever cita arquivos da pasta e documentos do atelier. (#2)
+  - **Agentes novos:** Gemini CLI, OpenCode, Kiro, GitHub Copilot e pi. (#8)
 - **0.2.43** (2026-12-14) · Pedidos do Paulo no mesmo dia (issues #7 e #1):
   - **Subagentes na conversa, nos três agentes:** cada subagente vira um cartão (nome, tipo, trabalhando ou
     terminou, tempo, passos, tokens; aberto: o pedido, os passos de dentro e o resultado), os lançados juntos ficam

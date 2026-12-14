@@ -14,6 +14,12 @@ quero". Pesquisa que embasa o plano, com as fontes: [`pesquisa-acp.md`](pesquisa
   Antigravity e continuo". A troca **passa a conversa inteira** e o agente novo monta o contexto dele. Não é comum,
   mas tem de ter. É o único jeito: não precisa avisar na tela que "leva a conversa".
 - Agentes: **Claude Code, Antigravity e Codex** (os importantes).
+  Desde 2026-12-14 também **Gemini CLI** (`gemini --acp`), **OpenCode** (`opencode acp`), **Kiro** (`kiro-cli acp`),
+  **GitHub Copilot** (`copilot --acp --stdio`) e **pi** (adaptador `pi-acp`, baixado pelo atelier). O YOLO deles é
+  genérico: um modo sem licença que o agente anuncie (`yolo`, `bypassPermissions`...) ou a opção de permissão
+  "on" (o Allow All do Copilot), e de todo jeito o atelier aprova os pedidos de licença. Provados de verdade:
+  OpenCode (modelos grátis, MCP do atelier, Planejar pela opção `mode`, importação). Gemini, Copilot e pi
+  respondem ao `initialize` e pedem login; o Kiro não foi instalado aqui.
 - **YOLO por padrão.**
 - A conversa **mora no workspace** (o documento). Os agentes sabem que podem consultar as conversas **da árvore
   inteira**: pai, filhos, irmãos, e acima e abaixo ("comecei com o pai e desci para a demanda filha").

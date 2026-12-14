@@ -1031,4 +1031,4 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
 - #18: o "/" cortava nos 8 primeiros (as skills vinham antes dos comandos do Claude Code). Agora todos, com rolagem.
   Voltaram do protótipo os botões @ e / e o rodapé com MCP e pasta. Do protótipo ficaram de fora, por não existirem
   no ACP: gráfico e cartões de números no fio.
-- Parada: tudo na master, sem versão (esperando o ok do Paulo).
+- Parada: saiu na **0.2.45**.

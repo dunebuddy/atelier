@@ -22,9 +22,9 @@ export function Selo({ agente, tamanho = 22 }: { agente?: string; tamanho?: numb
   return <img className="cv-selo" src={a.icone} alt={a.nome} title={a.nome} width={tamanho} height={tamanho} draggable={false} />;
 }
 
-/** O agente escolhido por último (a conversa nova nasce com ele). */
-export const ultimoAgente = (): AgenteId => {
-  const a = localStorage.getItem("atelier.conversa.agente");
-  return a && a in AGENTES ? (a as AgenteId) : "claude";
-};
-export const lembrarAgente = (a: string) => localStorage.setItem("atelier.conversa.agente", a);
+/** O agente padrão (Configurações → Conversa): a conversa nova nasce com ele. O App define ao ler as preferências. */
+let padrao: AgenteId = "claude";
+export const agentePadrao = (): AgenteId => padrao;
+export function definirAgentePadrao(a: string | undefined) {
+  padrao = a && a in AGENTES ? (a as AgenteId) : "claude";
+}

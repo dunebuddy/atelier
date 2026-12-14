@@ -1,5 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from "react";
-import { AppWindow, Bot, ChevronDown, FolderOpen, FolderTree, SquareTerminal } from "lucide-react";
+import { AppWindow, Bot, ChevronDown, FolderOpen, FolderTree, MessageSquare, SquareTerminal } from "lucide-react";
+import { agentePadrao, nomeDo } from "./conversa/agentes";
+import { novaConversa } from "./conversa/Conversa";
 import { Popover, usePopover } from "./Popover";
 import { api, BASE } from "../api";
 import { abrir, avisar, falhou, Rota } from "../ui";
@@ -31,6 +33,8 @@ export interface InfoWorkspace {
   nome: string;
   /** o item aberto na janela em foco, se for outro que não o do workspace: oferece a pasta dele */
   outroItem?: { id: number; codigo?: string; titulo: string } | null;
+  /** o documento do workspace (null = workspace da bancada): a conversa nova nasce nele */
+  item?: number | null;
 }
 let infoWorkspace: () => InfoWorkspace = () => ({ nome: "workspace" });
 export function definirInfoWorkspace(f: () => InfoWorkspace) {
@@ -103,6 +107,10 @@ export function BotaoTerminal() {
       <button className="btn-icone seta" title="Outro terminal, um agente ou a pasta do workspace" onClick={pop.abrir}><ChevronDown size={12} /></button>
       {pop.ancora && (
         <Popover ancora={pop.ancora} aoFechar={pop.fechar} largura={250}>
+          <button className="menu-item" title={`Conversa nova deste workspace com o ${nomeDo(agentePadrao())} (o agente padrão, em Configurações → Conversa)`}
+            onClick={() => { pop.fechar(); novaConversa(infoWorkspace().item ?? null, agentePadrao()); }}>
+            <MessageSquare size={14} /> Chat
+          </button>
           <div className="menu-rotulo">Terminal</div>
           {(d?.shells ?? []).map((s) => (
             <button key={s.id} className="menu-item" onClick={() => { abrirTerminal(undefined, undefined, s.nome, s.id); pop.fechar(); }}>

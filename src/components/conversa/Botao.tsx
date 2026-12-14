@@ -1,10 +1,10 @@
 // Botão de conversa na barra do painel (ao lado do terminal): clique abre uma conversa nova do workspace com o
-// agente usado por último; a setinha escolhe o agente ou reabre uma conversa recente do workspace.
+// agente padrão (Configurações → Conversa); a setinha escolhe o agente ou reabre uma conversa recente do workspace.
 import { useEffect, useState } from "react";
 import { ChevronDown, MessageSquare } from "lucide-react";
 import { abrir } from "../../ui";
 import { Popover, usePopover } from "../Popover";
-import { AGENTES, IDS, nomeDo, Selo, ultimoAgente } from "./agentes";
+import { agentePadrao, AGENTES, IDS, nomeDo, Selo } from "./agentes";
 import { apiConversa, novaConversa } from "./Conversa";
 
 export function BotaoConversa({ item }: { item: number | null }) {
@@ -13,7 +13,7 @@ export function BotaoConversa({ item }: { item: number | null }) {
   useEffect(() => {
     if (pop.ancora) apiConversa.listar(item, false).then((l) => setRecentes(l.slice(0, 8))).catch(() => setRecentes([]));
   }, [pop.ancora, item]);
-  const agente = ultimoAgente();
+  const agente = agentePadrao();
   return (
     <span className="botao-terminal">
       <button className="btn-icone" title={`Nova conversa com o ${nomeDo(agente)}`} onClick={() => novaConversa(item, agente)}><MessageSquare size={15} /></button>

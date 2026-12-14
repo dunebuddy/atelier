@@ -16,7 +16,7 @@ import { notificar } from "../../notificacoes";
 import { abrir, avisar, falhou, lerBase64, quando } from "../../ui";
 import { BotaoDitado } from "../Ditado";
 import { combinacao } from "../../atalhos";
-import { AGENTES, IDS, lembrarAgente, nomeDo, Selo, type AgenteId } from "./agentes";
+import { AGENTES, IDS, nomeDo, Selo, type AgenteId } from "./agentes";
 import { contar, diffLinhas, type LinhaDiff } from "./diff";
 import "./conversa.css";
 
@@ -89,7 +89,6 @@ export const apiConversa = {
 /** Abre uma conversa nova do documento `item` (com o agente escolhido por último, ou `agente`). */
 export async function novaConversa(item: number | null, agente: string, nova = true) {
   try {
-    lembrarAgente(agente);
     const { id } = await apiConversa.criar(item, agente);
     abrir({ v: "conversa", id }, nova);
     return id;
@@ -862,7 +861,7 @@ function NovaConversa({ item, ir }: { item: number | null; ir: (id: number) => v
           {IDS.map((id) => (
             <button key={id} className="cv-pop-item" onClick={async () => {
               setAberto(false);
-              try { lembrarAgente(id); const { id: n } = await apiConversa.criar(item, id); ir(n); } catch (e) { falhou(e); }
+              try { const { id: n } = await apiConversa.criar(item, id); ir(n); } catch (e) { falhou(e); }
             }}>
               <Selo agente={id} tamanho={20} /><span className="cv-pop-texto"><b>{AGENTES[id].nome}</b></span>
             </button>
@@ -1040,7 +1039,7 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
             </div>
             <span style={{ flex: 1 }} />
             <SeletorAgente agente={c.agente} estado={meta.estado}
-              trocar={(a) => { lembrarAgente(a); mandar({ op: "trocar", agente: a }); }}
+              trocar={(a) => mandar({ op: "trocar", agente: a })}
               modelo={(config, valor) => mandar({ op: "opcao", config, valor })} />
             <SeletorModo modo={modo} setModo={setModo} expandido={largo} />
             <Contexto uso={meta.estado.uso} trabalhando={meta.trabalhando} compactar={() => mandar({ op: "compactar" })} />

@@ -30,6 +30,7 @@ import type { Lugar } from "./components/JanelaSolta";
 type Devolvida = { rota: Rota; de?: Lugar | null };
 import * as W from "./workspaces";
 import { bate, definirAtalhos, doPainel } from "./atalhos";
+import { definirAgentePadrao } from "./components/conversa/agentes";
 import { BarraStatus, diasAutoArquivar, SeletorWorkspace, VisaoGeralWorkspaces } from "./components/Workspaces";
 
 // só carrega quando abre (é grande e quase nunca está na tela)
@@ -231,6 +232,7 @@ export default function App() {
     definirInfoWorkspace(() => ({
       nome: id != null ? `${ws?.info[wsAtivo!]?.titulo ?? "item"}` : `bancada ${bancadas?.ativa?.nome ?? ""}`.trim(),
       outroItem: doItem != null ? { id: doItem, titulo: ativa?.titulo ?? "item" } : null,
+      item: id,
     }));
   });
   useEffect(() => {
@@ -323,6 +325,7 @@ export default function App() {
   }, [zoom]);
   // atalhos que o Paulo mudou (Configurações → Atalhos)
   useEffect(() => definirAtalhos(prefs?.atalhos), [prefs?.atalhos]);
+  useEffect(() => definirAgentePadrao(prefs?.conversa_agente), [prefs?.conversa_agente]);
   useEffect(() => {
     const f = (e: KeyboardEvent) => {
       if (bate("zoom-mais", e)) { e.preventDefault(); mudarPrefs({ zoom: passoZoom(zoom, 1) }); }

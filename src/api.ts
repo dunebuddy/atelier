@@ -590,6 +590,8 @@ export interface Preferencias {
   zoom: number;
   /** o painel com que nasce o workspace novo: o modelo em JSON (src/painelPadrao.ts); "" = sem padrão */
   painel_padrao: string;
+  /** o agente com que nasce a conversa nova: "claude" | "codex" | "antigravity" */
+  conversa_agente: string;
   backup: { ativo: boolean; intervalo_horas: number; manter: number };
   captura: { ativo: boolean; atalho: string; bandeja: boolean };
   /** janela e sistema (Configurações → Geral); fechar para a bandeja é captura.bandeja */

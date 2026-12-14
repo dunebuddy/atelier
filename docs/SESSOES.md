@@ -975,3 +975,10 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
 - Criadas: #1 (foco ao voltar ao workspace, `bug`), #2 a #5 (conversa: `@`, editar no lugar, voltar/ramificar,
   conversas na página do documento). O resto das pendências antigas o Paulo deu como resolvido.
 - `PENDENCIAS.md` ficou só com o histórico (Feito); regra nova no `CLAUDE.md`.
+
+## 2026-12-14 — Chat no menu do terminal e agente padrão (#6)
+- Menu da setinha do terminal ganhou **Chat** no topo (conversa nova do workspace com o agente padrão).
+- Configurações → **Conversa**: agente padrão (`preferencias.conversa_agente`, padrão "claude"; o PATCH de
+  `/api/preferencias` só aceita as chaves da lista em `mudar_preferencias`, e a nova entrou nela) com a situação de
+  cada agente e o Baixar agora. A conversa nova não usa mais o "último escolhido" do localStorage.
+- #5 fechada pelo Paulo: a lista de conversas da própria tela já cobre.

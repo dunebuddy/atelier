@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Check, Copy, FileCode, FolderOpen, FolderPlus, Keyboard, Languages, Info, LayoutPanelLeft, Mic, Package, Palette, Pencil, Plug, Plus, RefreshCw, Shapes, SquareTerminal, Timer, X, Bell } from "lucide-react";
+import { Check, Copy, FileCode, FolderOpen, FolderPlus, Keyboard, Languages, Info, LayoutPanelLeft, MessageSquare, Mic, Package, Palette, Pencil, Plug, Plus, RefreshCw, Shapes, SquareTerminal, Timer, X, Bell } from "lucide-react";
 import { abrirNoNavegador, Agente, api, Bancada, Bancadas, Esquema, Integracoes, Preferencias, TemaArquivo, AgenteCli, UsoAgente } from "../api";
 import { SecaoAutomacao, SecaoGeral } from "./Automacao";
 import { SecaoHooks, SecaoNotificacoes } from "./Avisos";
@@ -9,12 +9,13 @@ import { procurarAtualizacao } from "./Atualizacao";
 import { avisar, falhou, Tema } from "../ui";
 import { abrirWorkspace } from "./Workspaces";
 import { SecaoDitado } from "./Ditado";
+import { SecaoConversa } from "./conversa/Config";
 import { Marca } from "./Marca";
 import { mudarPerguntarLink, perguntarLink } from "../linkTerminal";
 import { FONTE_PADRAO, guardarFonteTerminal, instalada, lerFonteTerminal, pilhaDeFontes, SUGESTOES } from "../fonteTerminal";
 
 // as do app (engrenagem da barra de título) e as da bancada aberta (botão no rodapé da barra lateral)
-export type SecaoConfig = "aparencia" | "geral" | "bancadas" | "integracoes" | "ditado" | "automacao" | "editor" | "terminal" | "painel" | "atalhos" | "notificacoes" | "sobre" | "bancada" | "tipos";
+export type SecaoConfig = "aparencia" | "geral" | "bancadas" | "integracoes" | "ditado" | "conversa" | "automacao" | "editor" | "terminal" | "painel" | "atalhos" | "notificacoes" | "sobre" | "bancada" | "tipos";
 type Secao = SecaoConfig;
 
 const TEMAS: { id: Tema; nome: string; cores: string[] }[] = [
@@ -89,6 +90,7 @@ export function Configuracoes({
               {item("geral", <Languages size={15} />, "Geral")}
               {item("bancadas", <Package size={15} />, "Bancadas")}
               {item("integracoes", <Plug size={15} />, "Integrações")}
+              {item("conversa", <MessageSquare size={15} />, "Conversa")}
               {item("ditado", <Mic size={15} />, "Ditado")}
               {item("editor", <FileCode size={15} />, "Editor de arquivos")}
               {item("terminal", <SquareTerminal size={15} />, "Terminal")}
@@ -120,6 +122,7 @@ export function Configuracoes({
           {secao === "integracoes" && <><SecaoIntegracoes /><SecaoHooks /></>}
           {secao === "notificacoes" && <SecaoNotificacoes />}
           {secao === "ditado" && <SecaoDitado />}
+          {secao === "conversa" && prefs && <SecaoConversa prefs={prefs} mudar={mudarPrefs} />}
           {secao === "painel" && prefs && <SecaoPainelPadrao prefs={prefs} mudar={mudarPrefs} />}
           {secao === "atalhos" && prefs && <SecaoAtalhos prefs={prefs} mudar={mudarPrefs} />}
           {secao === "automacao" && prefs && <SecaoAutomacao prefs={prefs} mudar={mudarPrefs} />}

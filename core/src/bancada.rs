@@ -107,6 +107,9 @@ pub struct Preferencias {
     /// nulos, e o modelo é da tela); vazio = sem padrão, o workspace nasce só com o documento
     #[serde(default)]
     pub painel_padrao: String,
+    /// o agente com que nasce a conversa nova (Configurações → Conversa): "claude", "codex" ou "antigravity"
+    #[serde(default = "agente_conversa_padrao")]
+    pub conversa_agente: String,
     #[serde(default)]
     pub backup: Backup,
     #[serde(default)]
@@ -158,6 +161,10 @@ impl Default for Atualizacao {
 
 fn tema_padrao() -> String {
     "nord".into()
+}
+
+fn agente_conversa_padrao() -> String {
+    "claude".into()
 }
 
 fn idioma_padrao() -> String {
@@ -213,6 +220,7 @@ impl Default for Preferencias {
             idioma: idioma_padrao(),
             zoom: 100,
             painel_padrao: String::new(),
+            conversa_agente: agente_conversa_padrao(),
             backup: Backup::default(),
             captura: Captura::default(),
             lixeira: LixeiraAuto::default(),

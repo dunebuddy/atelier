@@ -58,7 +58,8 @@ total para o Claude via MCP**. Ele nasceu numa conversa de 2026-10-30, no posto 
   Título curto do que muda; no corpo, o que acontece, o que deve acontecer (com as palavras dele quando ajudar) e
   uma pista de onde mexer. **O repositório é público: issue sem nada da empresa** (nomes, hosts, contas); o detalhe
   sensível fica em `privado/`. Antes de criar, `gh issue list` para não repetir. Cada versão é montada escolhendo
-  issues com ele; o commit que resolve diz `Fecha #N` (o GitHub fecha ao entrar na `master`). O
+  issues com ele; o commit que resolve termina com `Closes #N` (tem de ser a palavra em inglês: "Fecha" o
+  GitHub não entende; ele fecha a issue ao entrar na `master`). O
   [`docs/PENDENCIAS.md`](docs/PENDENCIAS.md) guarda o histórico do que saiu em cada versão (seção Feito); as
   pendências abertas antigas ainda estão lá até passarem para issues. Commit e push sem tag, à vontade; tag
   (versão) só com o ok dele.

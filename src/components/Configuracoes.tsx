@@ -9,7 +9,8 @@ import { procurarAtualizacao } from "./Atualizacao";
 import { avisar, falhou, Tema } from "../ui";
 import { abrirWorkspace } from "./Workspaces";
 import { SecaoDitado } from "./Ditado";
-import { SecaoConversa } from "./conversa/Config";
+import { LinhaConversa, SecaoConversa } from "./conversa/Config";
+import { apiConversa, SituacaoAgente } from "./conversa/Conversa";
 import { Marca } from "./Marca";
 import { mudarPerguntarLink, perguntarLink } from "../linkTerminal";
 import { FONTE_PADRAO, guardarFonteTerminal, instalada, lerFonteTerminal, pilhaDeFontes, SUGESTOES } from "../fonteTerminal";
@@ -489,7 +490,11 @@ function SecaoIntegracoes() {
   const [clis, setClis] = useState<AgenteCli[]>([]);
   const [testes, setTestes] = useState<Record<string, { ok: boolean; versao?: string; erro?: string | null } | "testando">>({});
 
-  const carregar = () => Promise.all([api.integracoes().then(setDados), api.agentes().then((r) => setClis(r.agentes))]).catch(falhou);
+  const [conversa, setConversa] = useState<SituacaoAgente[] | null>(null);
+  const carregar = () => Promise.all([
+    api.integracoes().then(setDados), api.agentes().then((r) => setClis(r.agentes)),
+    apiConversa.agentes().then(setConversa).catch(() => setConversa([])),
+  ]).catch(falhou);
   useEffect(() => { carregar(); }, []);
 
   const testar = async (id: string) => {
@@ -584,6 +589,7 @@ function SecaoIntegracoes() {
                 ))}
               </div>
               {a.erro && <div className="agente-nota erro">{a.erro}</div>}
+              <LinhaConversa integracao={a.id} situacao={conversa} aoMudar={setConversa} />
               {(() => {
                 const c = clis.find((x) => x.id === a.id);
                 if (!c) return null;

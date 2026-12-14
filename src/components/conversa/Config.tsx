@@ -1,10 +1,10 @@
 // Configurações → Conversa: o agente padrão (a conversa nova nasce com ele) e a situação de cada agente, com o
-// botão de baixar o adaptador quando falta.
+// botão de baixar o adaptador quando falta. `LinhaConversa` é a mesma situação dentro de Integrações.
 import { useEffect, useState } from "react";
 import { Download, Loader2 } from "lucide-react";
 import type { Preferencias } from "../../api";
 import { avisar, falhou } from "../../ui";
-import { AGENTES, IDS, nomeDo, Selo } from "./agentes";
+import { AGENTES, AgenteId, IDS, nomeDo, Selo } from "./agentes";
 import { apiConversa } from "./Conversa";
 
 type Situacao = Awaited<ReturnType<typeof apiConversa.agentes>>;
@@ -34,10 +34,10 @@ export function SecaoConversa({ prefs, mudar }: { prefs: Preferencias; mudar: (d
               <input type="radio" checked={prefs.conversa_agente === id} onChange={() => mudar({ conversa_agente: id })} />
               <strong style={{ display: "inline-flex", alignItems: "center", gap: 8 }}><Selo agente={id} tamanho={18} /> {AGENTES[id].nome}</strong>
               <small>
-                {!situacao ? "vendo se está pronto…" : s?.pronto ? "Pronto." : s?.falta ?? ""}
+                {!situacao ? "vendo se está pronto…" : s?.desatualizado ? `Adaptador antigo (${s.versao ?? "sem versão"}; o atual é ${s.esperada}).` : s?.pronto ? "Pronto." : s?.falta ?? ""}
                 {s?.preparavel && (
                   <button className="btn" style={{ marginLeft: 8 }} disabled={baixando != null} onClick={(e) => { e.preventDefault(); baixar(id); }}>
-                    {baixando === id ? <><Loader2 size={13} className="girando" /> baixando…</> : <><Download size={13} /> Baixar agora</>}
+                    {baixando === id ? <><Loader2 size={13} className="girando" /> baixando…</> : <><Download size={13} /> {s.desatualizado ? "Atualizar" : "Baixar agora"}</>}
                   </button>
                 )}
               </small>
@@ -46,5 +46,41 @@ export function SecaoConversa({ prefs, mudar }: { prefs: Preferencias; mudar: (d
         })}
       </div>
     </>
+  );
+}
+
+/** O id do agente da conversa para cada integração (os nomes das duas listas não batem). */
+export const CONVERSA_DA_INTEGRACAO: Record<string, AgenteId> = {
+  "claude-code": "claude", codex: "codex", "gemini-cli": "gemini", antigravity: "antigravity",
+  opencode: "opencode", kiro: "kiro", "copilot-cli": "copilot", pi: "pi",
+};
+
+/** Em Integrações: se o agente está pronto para a conversa (o chat do atelier), com o botão de baixar ou
+ * atualizar o adaptador ACP dele. */
+export function LinhaConversa({ integracao, situacao, aoMudar }: { integracao: string; situacao: Situacao | null; aoMudar: (s: Situacao) => void }) {
+  const [baixando, setBaixando] = useState(false);
+  const id = CONVERSA_DA_INTEGRACAO[integracao];
+  if (!id) return null;
+  const s = situacao?.find((x) => x.id === id);
+  if (!s || !s.instalado) return null;
+  const baixar = async () => {
+    setBaixando(true);
+    try { aoMudar(await apiConversa.preparar(id)); avisar(`${nomeDo(id)} pronto para conversar.`); } catch (e) { falhou(e); }
+    setBaixando(false);
+  };
+  const texto = s.desatualizado
+    ? `adaptador ACP antigo (${s.versao ?? "sem versão"}; o atual é ${s.esperada})`
+    : s.pronto ? (s.adaptador ? `pronta (adaptador ACP ${s.versao ?? ""})` : "pronta (fala ACP direto)") : s.falta ?? "";
+  return (
+    <div className="agente-uso">
+      <span className="agente-cli"><Selo agente={id} tamanho={14} /> Conversa:</span>
+      <span className={`tag cor-${s.pronto && !s.desatualizado ? "green" : "orange"}`}>{s.desatualizado ? "antigo" : s.pronto ? "pronta" : "falta"}</span>
+      <span className="dica-inline">{texto}</span>
+      {s.preparavel && (
+        <button className="btn" disabled={baixando} onClick={baixar}>
+          {baixando ? <><Loader2 size={13} className="girando" /> baixando…</> : <><Download size={13} /> {s.desatualizado ? "Atualizar adaptador" : "Instalar adaptador"}</>}
+        </button>
+      )}
+    </div>
   );
 }

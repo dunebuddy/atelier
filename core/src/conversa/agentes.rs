@@ -138,6 +138,27 @@ fn adaptador_codex() -> PathBuf {
     pasta_acp().join("codex").join("node_modules").join("@agentclientprotocol").join("codex-acp").join("dist").join("index.js")
 }
 
+/// A versão do adaptador baixado (None: não há, ou é de antes de o atelier anotar a versão).
+fn versao_adaptador(id: &str) -> Option<String> {
+    let pj = |p: PathBuf| std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["version"].as_str().map(String::from));
+    match id {
+        "claude" => std::fs::read_to_string(pasta_acp().join("claude").join("VERSAO")).ok().map(|v| v.trim().to_string()),
+        "codex" => pj(pasta_acp().join("codex").join("node_modules").join("@agentclientprotocol").join("codex-acp").join("package.json")),
+        "pi" => pj(pasta_acp().join("pi").join("node_modules").join("pi-acp").join("package.json")),
+        _ => None,
+    }
+}
+
+/// A versão do adaptador que esta versão do atelier usa.
+fn versao_esperada(id: &str) -> Option<&'static str> {
+    match id {
+        "claude" => Some(CLAUDE_ACP_VERSAO),
+        "codex" => Some(CODEX_ACP_VERSAO),
+        "pi" => Some(PI_ACP_VERSAO),
+        _ => None,
+    }
+}
+
 /// Situação de cada agente para a tela: instalado (o CLI), pronto (o adaptador), e o que falta.
 pub fn situacao() -> Vec<Value> {
     AGENTES
@@ -156,8 +177,13 @@ pub fn situacao() -> Vec<Value> {
                 _ => (true, None),
             };
             let baixa = matches!(*id, "claude" | "codex" | "pi");
+            let versao = if pronto { versao_adaptador(id) } else { None };
+            // baixado, mas de outra versão (ou de antes de o atelier anotar a versão): dá para atualizar
+            let desatualizado = pronto && baixa && versao.as_deref() != versao_esperada(id);
+            let pode = cli.is_some() && baixa && !(*id != "claude" && achar("bun").is_none());
             json!({ "id": id, "nome": nome, "instalado": cli.is_some(), "pronto": pronto, "falta": falta,
-                    "preparavel": cli.is_some() && !pronto && baixa && !(*id != "claude" && achar("bun").is_none()) })
+                    "adaptador": baixa, "versao": versao, "esperada": versao_esperada(id), "desatualizado": desatualizado,
+                    "preparavel": pode && (!pronto || desatualizado) })
         })
         .collect()
 }
@@ -288,6 +314,7 @@ pub fn preparar(id: &str) -> Result<(), String> {
                 if !temp.join(exe("claude-agent-acp")).is_file() {
                     return Err("o pacote do adaptador do Claude não trouxe o executável".to_string());
                 }
+                let _ = std::fs::write(temp.join("VERSAO"), CLAUDE_ACP_VERSAO);
                 let _ = std::fs::remove_dir_all(&pasta);
                 std::fs::rename(&temp, &pasta).map_err(|e| e.to_string())
             })();

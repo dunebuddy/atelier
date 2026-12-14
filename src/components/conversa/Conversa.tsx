@@ -7,7 +7,7 @@ import { marked } from "marked";
 import {
   Archive, ArrowRight, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, CircleDot, Copy, Download, FileText, GitBranch,
   Globe, History, ListChecks, Loader2, MessageSquarePlus, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
-  PanelRight, PanelRightDashed, Paperclip, Pencil, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Wrench,
+  PanelRight, PanelRightDashed, Paperclip, Pencil, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Undo2, Wrench,
   X, Zap,
 } from "lucide-react";
 import { BASE } from "../../api";
@@ -39,6 +39,8 @@ export interface Ev {
   sub?: Sub;
   /** passo de dentro de um subagente: o id da ferramenta que o lançou */
   pai?: string;
+  /** arquivos (caminho como veio do agente) cujas mudanças o Paulo desfez */
+  desfeitos?: string[];
   /** ferramenta de bastidor (a espera do Codex pelos subagentes, o "Complete subagent"): não aparece */
   oculta?: boolean;
   // troca
@@ -432,12 +434,12 @@ function ItemFerramenta({ e, i, cwd }: { e: Ev; i: number; cwd: string | null })
       <button className="cv-ferr-linha" onClick={() => temCorpo && setAberto(!aberto)} title={titulo}>
         <span className="cv-ferr-icone">{estado === "rodando" ? <Loader2 size={13} className="cv-gira" /> : <Icone size={13} />}</span>
         <span className="cv-ferr-titulo">{titulo}</span>
-        {diffs.length > 0 && <Stat {...total} />}
+        {diffs.length > 0 && (e.desfeitos?.length && e.desfeitos.length >= diffs.length ? <span className="cv-tag-desfeito">desfeito</span> : <Stat {...total} />)}
         {temCorpo && (aberto ? <ChevronDown size={13} /> : <ChevronRight size={13} />)}
       </button>
       {aberto && diffs.map((d) => (
-        <div key={d.caminho}>
-          {diffs.length > 1 && <div className="cv-diff-arq">{tituloCurto(d.caminho, cwd)}</div>}
+        <div key={d.caminho} className={e.desfeitos?.includes(d.caminho) ? "cv-desfeito" : ""}>
+          {(diffs.length > 1 || e.desfeitos?.includes(d.caminho)) && <div className="cv-diff-arq">{tituloCurto(d.caminho, cwd)}{e.desfeitos?.includes(d.caminho) && <span className="cv-tag-desfeito">desfeito</span>}</div>}
           <Diff linhas={d.linhas} />
         </div>
       ))}
@@ -445,6 +447,28 @@ function ItemFerramenta({ e, i, cwd }: { e: Ev; i: number; cwd: string | null })
       {aberto && !diffs.length && e.saida && <pre className="cv-saida">{e.saida}</pre>}
     </div>
   );
+}
+
+/** Os arquivos que o agente mudou nos eventos [desde, ate) e que ainda não foram desfeitos. */
+function arquivosDoTurno(eventos: Ev[], desde: number, ate: number) {
+  const l = new Set<string>();
+  for (let k = desde; k < ate; k++) {
+    const e = eventos[k];
+    if (e?.tipo !== "ferramenta") continue;
+    for (const d of e.diffs ?? []) if (!e.desfeitos?.includes(d.caminho)) l.add(d.caminho);
+  }
+  return [...l];
+}
+
+const nomeDoArquivo = (c: string) => c.split(/[\\/]/).pop() ?? c;
+
+/** Pergunta e manda desfazer: o turno da mensagem `evento`, ou só `caminho` (na conversa toda). */
+function pedirDesfazer(mandar: (d: Record<string, unknown>) => void, arquivos: string[], o: { evento?: number; caminho?: string }) {
+  const lista = arquivos.map((c) => `• ${nomeDoArquivo(c)}`).join("\n");
+  const msg = o.caminho
+    ? `Desfazer o que o agente mudou em ${nomeDoArquivo(o.caminho)} nesta conversa?\n\nO arquivo volta a ser como era antes (ou some, se foi o agente que criou).`
+    : `Desfazer o que o agente mudou nos arquivos neste turno?\n\n${lista}\n\nCada arquivo volta a ser como era antes (ou some, se foi o agente que criou). O agente fica sabendo na próxima mensagem.`;
+  if (window.confirm(msg)) mandar({ op: "desfazer", ...o });
 }
 
 /** Muitas ferramentas seguidas viram "N passos" recolhidos (abre se a lista de arquivos pedir um diff de dentro). */
@@ -699,13 +723,37 @@ function Fio({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta; man
   };
   return (
     <>
-      {grupos.map((g, k) => g.t === "solto" ? <EventoSolto key={g.i} e={g.e} reusar={reusar} /> : (
-        <div key={`b${g.itens[0].i}`} className={`cv-bloco ag-${g.agente}`}>
-          <div className="cv-autor"><Selo agente={g.agente} /> <b>{nomeDo(g.agente)}</b> <span className="cv-fraco">{hora(g.hora)}</span></div>
-          {conteudo(g.itens, k === grupos.length - 1)}
-          {k === grupos.length - 1 && continua && trab}
-        </div>
-      ))}
+      {grupos.map((g, k) => {
+        if (g.t === "solto") return <EventoSolto key={g.i} e={g.e} reusar={reusar} />;
+        // fim do turno (o próximo é uma mensagem sua, ou é o último e o agente parou): o que ele mudou, e desfazer
+        const prox = grupos[k + 1];
+        const fimDoTurno = prox ? prox.t === "solto" && prox.e.tipo === "usuario" : !ocupado;
+        let rodape: React.ReactNode = null;
+        if (fimDoTurno) {
+          let u = -1;
+          for (let x = g.itens[0].i; x >= 0; x--) if (eventos[x]?.tipo === "usuario") { u = x; break; }
+          const ate = prox && prox.t === "solto" ? prox.i : eventos.length;
+          const mudados = arquivosDoTurno(eventos, u + 1, ate);
+          if (mudados.length) {
+            rodape = (
+              <div className="cv-turno-rodape">
+                <Pencil size={12} /> {mudados.length === 1 ? `mudou ${nomeDoArquivo(mudados[0])}` : `mudou ${mudados.length} arquivos`}
+                <button onClick={() => pedirDesfazer(mandar, mudados, u >= 0 ? { evento: u } : {})} title="Os arquivos voltam a ser como eram antes deste turno">
+                  <Undo2 size={12} /> Desfazer
+                </button>
+              </div>
+            );
+          }
+        }
+        return (
+          <div key={`b${g.itens[0].i}`} className={`cv-bloco ag-${g.agente}`}>
+            <div className="cv-autor"><Selo agente={g.agente} /> <b>{nomeDo(g.agente)}</b> <span className="cv-fraco">{hora(g.hora)}</span></div>
+            {conteudo(g.itens, k === grupos.length - 1)}
+            {k === grupos.length - 1 && continua && trab}
+            {rodape}
+          </div>
+        );
+      })}
       {!continua && trab && (
         <div className={`cv-bloco ag-${meta.conversa.agente}`}>
           <div className="cv-autor"><Selo agente={meta.conversa.agente} /> <b>{nomeDo(meta.conversa.agente)}</b></div>
@@ -1100,6 +1148,7 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
     eventos.forEach((e, i) => {
       if (e?.tipo !== "ferramenta") return;
       for (const d of e.diffs ?? []) {
+        if (e.desfeitos?.includes(d.caminho)) continue;
         const c = contar(diffLinhas(d.antes, d.depois));
         const antes = m.get(d.caminho);
         m.set(d.caminho, { evento: i, mais: (antes?.mais ?? 0) + c.mais, menos: (antes?.menos ?? 0) + c.menos });
@@ -1206,6 +1255,10 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
                   <Pencil size={12} />
                   <span className="nome">{tituloCurto(a.caminho, c.cwd)}</span>
                   <Stat mais={a.mais} menos={a.menos} />
+                  <span role="button" className="cv-arq-desfazer" title="Desfazer o que o agente mudou neste arquivo"
+                    onClick={(ev) => { ev.stopPropagation(); pedirDesfazer(mandar, [a.caminho], { caminho: a.caminho }); }}>
+                    <Undo2 size={12} />
+                  </span>
                 </button>
               ))}
             </div>

@@ -366,3 +366,13 @@
 .cv-sub-lado.feito svg { color: var(--t-green); }
 .cv-sub-lado.erro svg { color: var(--t-red); }
 .cv-sub-corpo .cv-ferramenta { margin-left: 0; }
+
+/* desfazer */
+.cv-turno-rodape { display: flex; align-items: center; gap: 6px; margin: 2px 0 0 29px; font-size: 12px; color: var(--texto-3); }
+.cv-turno-rodape button { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 6px; color: var(--texto-2); }
+.cv-turno-rodape button:hover { background: var(--hover); color: var(--texto); }
+.cv-tag-desfeito { font-size: 11px; padding: 0 6px; border-radius: 99px; background: var(--hover); color: var(--texto-3); margin-left: 6px; }
+.cv-desfeito .cv-diff { opacity: .5; text-decoration: line-through; }
+.cv-arq-desfazer { display: none; place-items: center; padding: 2px; border-radius: 4px; color: var(--texto-3); }
+.cv-arq:hover .cv-arq-desfazer { display: grid; }
+.cv-arq-desfazer:hover { background: var(--hover); color: var(--texto); }

@@ -11,6 +11,7 @@
 pub mod acp;
 pub mod agentes;
 pub mod banco;
+pub mod desfazer;
 
 use crate::api::Banco;
 use crate::db::{self, Erro};
@@ -102,6 +103,9 @@ pub enum Cmd {
     TirarDaFila { i: usize },
     /// o Paulo respondeu num componente (botão, formulário): trava ele
     Usado { evento: usize },
+    /// desfazer as mudanças de arquivo do turno que começa na mensagem `evento` (None = a conversa toda), só de
+    /// `caminho` se vier
+    Desfazer { evento: Option<usize>, caminho: Option<String> },
     EnviarAgora { i: usize },
     Mudou,
     Ferramenta { nome: String, args: Value, resp: oneshot::Sender<Result<Value, String>> },
@@ -134,6 +138,8 @@ struct Ator {
     ultimo_uso: Instant,
     /// a mensagem que entrou na fila do agente sem aparecer no fio (resposta de pergunta já aparece; compactar)
     proximo_componente: u64,
+    /// o que o agente precisa saber na próxima mensagem (o Paulo desfez mudanças dele)
+    nota: Option<String>,
 }
 
 async fn receber(e: &mut Option<mpsc::UnboundedReceiver<Entrada>>) -> Option<Entrada> {
@@ -187,7 +193,7 @@ impl Ator {
         };
         Ator {
             viva, conn, bancada, id, cliente: None, entrada: None, sessao_viva: None, agente_vivo: agente, turno: None,
-            precisa_historico: false, carregando: false, corrente: None, ferramentas: HashMap::new(),
+            precisa_historico: false, carregando: false, corrente: None, ferramentas: HashMap::new(), nota: None,
             compactacoes: HashMap::new(), permissoes: HashMap::new(), sujos: BTreeSet::new(), linha_suja: false,
             ultimo_uso: Instant::now(), proximo_componente: n as u64 + 1,
         }
@@ -281,6 +287,57 @@ impl Ator {
 
     fn mudar_estado(&mut self, campo: &str, v: Value) {
         self.mudar_linha(|l| l.estado[campo] = v);
+    }
+
+    fn desfazer(&mut self, evento: Option<usize>, caminho: Option<String>) {
+        if self.q(|q| q.trabalhando || q.iniciando) {
+            self.aviso("Espere o agente terminar (ou pare ele) para desfazer.", "aviso");
+            self.gravar();
+            return;
+        }
+        let (eventos, cwd) = self.q(|q| (q.eventos.clone(), q.linha.cwd.clone()));
+        let (desde, ate) = match evento {
+            Some(u) => (u + 1, eventos.iter().enumerate().skip(u + 1).find(|(_, e)| e["tipo"] == "usuario").map(|(i, _)| i).unwrap_or(eventos.len())),
+            None => (0, eventos.len()),
+        };
+        let cwd = cwd.map(PathBuf::from);
+        let r = desfazer::desfazer(&eventos, desde, ate, caminho.as_deref(), cwd.as_deref());
+        let feitos: Vec<String> = r.voltaram.iter().chain(&r.apagados).cloned().collect();
+        if feitos.is_empty() && r.ficaram.is_empty() {
+            self.aviso("Nada a desfazer: o agente não mudou arquivos aí.", "info");
+            self.gravar();
+            return;
+        }
+        // marca nos eventos o que voltou (para a tela e para não desfazer duas vezes)
+        let absoluto = |c: &str| { let p = PathBuf::from(c); match &cwd { Some(d) if p.is_relative() => d.join(p), _ => p }.to_string_lossy().into_owned() };
+        for (i, e) in eventos.iter().enumerate().take(ate).skip(desde) {
+            if e["tipo"] != "ferramenta" { continue; }
+            let novos: Vec<String> = e["diffs"].as_array().into_iter().flatten()
+                .filter_map(|d| d["caminho"].as_str())
+                .filter(|c| caminho.as_deref().is_none_or(|s| s == *c) && feitos.contains(&absoluto(c)) && !desfazer::ja_desfeito(e, c))
+                .map(String::from).collect();
+            if !novos.is_empty() {
+                self.mudar_evento(i, move |e| {
+                    let mut l = e["desfeitos"].as_array().cloned().unwrap_or_default();
+                    l.extend(novos.into_iter().map(Value::from));
+                    e["desfeitos"] = Value::Array(l);
+                });
+            }
+        }
+        let curto = |l: &[String]| l.iter().map(|c| c.rsplit(['/', '\\']).next().unwrap_or(c).to_string()).collect::<Vec<_>>().join(", ");
+        let mut partes = vec![];
+        if !r.voltaram.is_empty() { partes.push(format!("voltaram como eram: {}", curto(&r.voltaram))); }
+        if !r.apagados.is_empty() { partes.push(format!("apagados (o agente tinha criado): {}", curto(&r.apagados))); }
+        if !r.ficaram.is_empty() { partes.push(format!("ficaram como estão, porque mudaram depois: {}", curto(&r.ficaram))); }
+        self.aviso(&format!("Desfeito. {}.", partes.join("; ")), if r.ficaram.is_empty() { "info" } else { "aviso" });
+        if !feitos.is_empty() {
+            let lista = feitos.iter().map(|c| format!("- {c}")).collect::<Vec<_>>().join("\n");
+            self.nota = Some(format!(
+                "[atelier] Antes desta mensagem, o Paulo desfez mudanças suas nestes arquivos (voltaram ao que eram antes de você mexer, \
+                 ou foram apagados se você os tinha criado). Leia de novo antes de mexer neles:\n{lista}"
+            ));
+        }
+        self.gravar();
     }
 
     fn aviso(&mut self, texto: &str, nivel: &str) -> usize {
@@ -572,6 +629,7 @@ impl Ator {
                 }
             }
             Cmd::Usado { evento } => self.mudar_evento(evento, |e| e["usado"] = json!(true)),
+            Cmd::Desfazer { evento, caminho } => self.desfazer(evento, caminho),
             Cmd::TirarDaFila { i } => {
                 self.q(|q| if i < q.fila.len() { q.fila.remove(i); });
                 self.meta();
@@ -644,6 +702,9 @@ impl Ator {
             );
         }
         self.precisa_historico = false;
+        if let Some(n) = self.nota.take() {
+            corpo = format!("{n}\n\n{corpo}");
+        }
         let mut blocos = vec![json!({ "type": "text", "text": corpo })];
         for a in &anexos {
             match a["tipo"].as_str() {
@@ -1545,6 +1606,10 @@ async fn ligar(socket: WebSocket, viva: Arc<Viva>) {
             "opcao" => Cmd::Opcao { config: d["config"].as_str().unwrap_or("").to_string(), valor: d["valor"].clone() },
             "tirar_da_fila" => Cmd::TirarDaFila { i: i("i") },
             "usado" => Cmd::Usado { evento: i("evento") },
+            "desfazer" => Cmd::Desfazer {
+                evento: d["evento"].as_u64().map(|x| x as usize),
+                caminho: d["caminho"].as_str().map(String::from),
+            },
             "enviar_agora" => Cmd::EnviarAgora { i: i("i") },
             _ => continue,
         };

@@ -36,6 +36,29 @@ fn trazer_para_frente(app: &tauri::AppHandle) {
     }
 }
 
+/// O microfone (ditado) no Linux: o WebKitGTK vem com a captura de mídia desligada e, sem ninguém responder ao
+/// pedido de permissão, nega. Liga a captura e aprova o microfone só para a tela do próprio app (como no Windows);
+/// o resto (outras origens, outras permissões) segue o padrão, que é negar.
+#[cfg(target_os = "linux")]
+fn microfone_linux(janela: &tauri::WebviewWindow) {
+    let _ = janela.with_webview(|w| {
+        use webkit2gtk::glib::object::Cast;
+        use webkit2gtk::{PermissionRequestExt, SettingsExt, UserMediaPermissionRequest, WebViewExt};
+        let wv = w.inner();
+        if let Some(s) = WebViewExt::settings(&wv) {
+            s.set_enable_media_stream(true);
+        }
+        wv.connect_permission_request(|wv, req| {
+            let do_app = wv.uri().is_some_and(|u| ["tauri://localhost", "http://tauri.localhost", "http://localhost:1420"].iter().any(|o| u.starts_with(o)));
+            if do_app && req.downcast_ref::<UserMediaPermissionRequest>().is_some() {
+                req.allow();
+                return true;
+            }
+            false
+        });
+    });
+}
+
 /// Ajustes da janela que o Tauri não faz no Windows:
 /// - ícone **grande** (o da barra de tarefas): o Tauri só põe o pequeno, e sem o grande o Windows mostra o ícone
 ///   que guardou em cache para o exe (o redemoinho das primeiras versões);
@@ -307,6 +330,10 @@ pub fn run() {
             #[cfg(windows)]
             if let Some(w) = app.get_webview_window("main") {
                 ajustar_janela(&w);
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(w) = app.get_webview_window("main") {
+                microfone_linux(&w);
             }
             // aberto pelo sistema no início da sessão com "iniciar escondido": vai direto para a bandeja
             if std::env::args().any(|a| a == "--escondido") {

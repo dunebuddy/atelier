@@ -25,6 +25,10 @@ tauri-plugin-process = "2"
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 tauri-plugin-deep-link = "2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# o microfone do ditado no WebKitGTK (vem desligado e nega o pedido); a mesma versão que o wry já usa
+webkit2gtk = { version = "2.0", features = ["v2_40"] }
+
 [target.'cfg(windows)'.dependencies]
 # o ícone grande da janela (barra de tarefas) e as permissões do WebView2; nas mesmas versões que o Tauri já usa
 webview2-com = "0.39"

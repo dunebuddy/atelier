@@ -5,7 +5,7 @@
 import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { marked } from "marked";
 import {
-  Archive, ArrowRight, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, CircleDot, Copy, Download, FileText, GitBranch,
+  Archive, ArrowDownToLine, ArrowRight, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, CircleDot, Copy, Download, FileText, GitBranch,
   Globe, History, ListChecks, Loader2, MessageSquarePlus, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
   PanelRight, PanelRightDashed, Paperclip, Pencil, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Undo2, Wrench,
   X, Zap,
@@ -548,6 +548,31 @@ function pedirDesfazer(mandar: (d: Record<string, unknown>) => void, arquivos: s
   if (window.confirm(msg)) mandar({ op: "desfazer", ...o });
 }
 
+/** Pergunta se desfaz também os arquivos que o agente mudou de `desde` em diante (null: desistiu). */
+function desfazerDepois(eventos: Ev[], desde: number): boolean | null {
+  const depois = arquivosDoTurno(eventos, desde, eventos.length);
+  if (!depois.length) return false;
+  const lista = depois.slice(0, 12).map((c) => `• ${nomeDoArquivo(c)}`).join("\n") + (depois.length > 12 ? `\n… e mais ${depois.length - 12}` : "");
+  return window.confirm(`Depois deste ponto o agente mudou arquivos:\n\n${lista}\n\nDesfazer essas mudanças também? (OK desfaz; Cancelar deixa os arquivos como estão)`);
+}
+
+/** A conversa volta ao evento `i` (o que veio depois sai). */
+function voltarAte(mandar: (d: Record<string, unknown>) => void, eventos: Ev[], i: number) {
+  if (!window.confirm("Voltar a conversa até aqui?\n\nO que veio depois sai da conversa, e a próxima mensagem segue deste ponto.")) return;
+  const desfazer = desfazerDepois(eventos, i + 1);
+  mandar({ op: "voltar", evento: i, desfazer: !!desfazer });
+}
+
+/** Outra conversa com tudo até o evento `i`. */
+async function ramoAte(id: number, i: number) {
+  try {
+    const r = await req<{ id: number }>("POST", `/conversas/${id}/ramo`, { evento: i });
+    abrir({ v: "conversa", id: r.id }, true);
+  } catch (e) {
+    falhou(e);
+  }
+}
+
 /** Muitas ferramentas seguidas viram "N passos" recolhidos (abre se a lista de arquivos pedir um diff de dentro). */
 function Passos({ itens, cwd, ativo }: { itens: { e: Ev; i: number }[]; cwd: string | null; ativo: boolean }) {
   const pedido = useContext(Pedido);
@@ -753,14 +778,47 @@ function hora(iso?: string) {
   return isNaN(d.getTime()) ? "" : d.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
 }
 
-function MsgUsuario({ e, reusar }: { e: Ev; reusar: (t: string) => void }) {
+function MsgUsuario({ e, i, reusar, mandar, eventos }: { e: Ev; i: number; reusar: (t: string) => void; mandar: (d: Record<string, unknown>) => void; eventos: Ev[] }) {
+  const [editando, setEditando] = useState<string | null>(null);
+  const caixa = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    if (editando == null || !caixa.current) return;
+    caixa.current.style.height = "auto";
+    caixa.current.style.height = `${caixa.current.scrollHeight}px`;
+  }, [editando]);
+  const reenviar = () => {
+    const t = editando?.trim();
+    if (!t) return;
+    const depois = eventos.length > i + 1;
+    if (depois && !window.confirm("Reenviar a mensagem editada?\n\nO que veio depois dela sai da conversa, e o agente responde à versão nova.")) return;
+    const desfazer = depois ? desfazerDepois(eventos, i + 1) : false;
+    mandar({ op: "editar", evento: i, texto: t, desfazer: !!desfazer });
+    setEditando(null);
+  };
+  if (editando != null) {
+    return (
+      <div className="cv-msg cv-usuario cv-editando">
+        <textarea ref={caixa} className="cv-balao cv-balao-edicao" value={editando} autoFocus
+          onChange={(x) => { setEditando(x.target.value); x.target.style.height = "auto"; x.target.style.height = `${x.target.scrollHeight}px`; }}
+          onKeyDown={(x) => {
+            if (x.key === "Escape") setEditando(null);
+            if (x.key === "Enter" && !x.shiftKey) { x.preventDefault(); reenviar(); }
+          }} />
+        <div className="cv-edicao-botoes">
+          <button className="cv-opcao" onClick={() => setEditando(null)}><span><b>Cancelar</b></span></button>
+          <button className="cv-botao" onClick={reenviar} disabled={!editando.trim()}><Check size={14} /> Reenviar</button>
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="cv-msg cv-usuario">
       <div className="cv-balao">{e.texto}</div>
       {!!e.anexos?.length && <div className="cv-anexos cv-anexos-msg">{e.anexos.map((a, k) => <span key={k} className="cv-chip"><Paperclip size={11} /> {a.nome ?? a.caminho}</span>)}</div>}
       <div className="cv-acoes-msg">
         <span>{hora(e.hora)}</span>
-        <button title="Editar e mandar de novo (copia para a caixa)" onClick={() => reusar(e.texto ?? "")}><Pencil size={12} /></button>
+        <button title="Editar aqui e reenviar (o que veio depois sai)" onClick={() => setEditando(e.texto ?? "")}><Pencil size={12} /></button>
+        <button title="Copiar para a caixa de escrever" onClick={() => reusar(e.texto ?? "")}><ArrowDownToLine size={12} /></button>
         <button title="Copiar" onClick={() => navigator.clipboard.writeText(e.texto ?? "").then(() => avisar("Copiado."))}><Copy size={12} /></button>
       </div>
     </div>
@@ -829,7 +887,7 @@ function Fio({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta; man
   return (
     <>
       {grupos.map((g, k) => {
-        if (g.t === "solto") return <EventoSolto key={g.i} e={g.e} reusar={reusar} />;
+        if (g.t === "solto") return <EventoSolto key={g.i} e={g.e} i={g.i} reusar={reusar} mandar={mandar} eventos={eventos} />;
         // fim do turno (o próximo é uma mensagem sua, ou é o último e o agente parou): o que ele mudou, e desfazer
         const prox = grupos[k + 1];
         const fimDoTurno = prox ? prox.t === "solto" && prox.e.tipo === "usuario" : !ocupado;
@@ -839,16 +897,29 @@ function Fio({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta; man
           for (let x = g.itens[0].i; x >= 0; x--) if (eventos[x]?.tipo === "usuario") { u = x; break; }
           const ate = prox && prox.t === "solto" ? prox.i : eventos.length;
           const mudados = arquivosDoTurno(eventos, u + 1, ate);
-          if (mudados.length) {
-            rodape = (
-              <div className="cv-turno-rodape">
-                <Pencil size={12} /> {mudados.length === 1 ? `mudou ${nomeDoArquivo(mudados[0])}` : `mudou ${mudados.length} arquivos`}
-                <button onClick={() => pedirDesfazer(mandar, mudados, u >= 0 ? { evento: u } : {})} title="Os arquivos voltam a ser como eram antes deste turno">
-                  <Undo2 size={12} /> Desfazer
+          const ultimo = ate >= eventos.length;
+          rodape = (
+            <div className="cv-turno-rodape">
+              {mudados.length > 0 && (
+                <>
+                  <Pencil size={12} /> {mudados.length === 1 ? `mudou ${nomeDoArquivo(mudados[0])}` : `mudou ${mudados.length} arquivos`}
+                  <button onClick={() => pedirDesfazer(mandar, mudados, u >= 0 ? { evento: u } : {})} title="Os arquivos voltam a ser como eram antes deste turno">
+                    <Undo2 size={12} /> Desfazer
+                  </button>
+                </>
+              )}
+              <span className="cv-turno-acoes">
+                {!ultimo && (
+                  <button onClick={() => voltarAte(mandar, eventos, ate - 1)} title="A conversa volta a este ponto: o que veio depois sai, e a próxima mensagem segue daqui">
+                    <History size={12} /> Voltar até aqui
+                  </button>
+                )}
+                <button onClick={() => ramoAte(meta.conversa.id, ate - 1)} title="Abre outra conversa com tudo até aqui; esta fica como está">
+                  <GitBranch size={12} /> Nova conversa daqui
                 </button>
-              </div>
-            );
-          }
+              </span>
+            </div>
+          );
         }
         return (
           <div key={`b${g.itens[0].i}`} className={`cv-bloco ag-${g.agente}`}>
@@ -869,8 +940,8 @@ function Fio({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta; man
   );
 }
 
-function EventoSolto({ e, reusar }: { e: Ev; reusar: (t: string) => void }) {
-  if (e.tipo === "usuario") return <MsgUsuario e={e} reusar={reusar} />;
+function EventoSolto({ e, i, reusar, mandar, eventos }: { e: Ev; i: number; reusar: (t: string) => void; mandar: (d: Record<string, unknown>) => void; eventos: Ev[] }) {
+  if (e.tipo === "usuario") return <MsgUsuario e={e} i={i} reusar={reusar} mandar={mandar} eventos={eventos} />;
   if (e.tipo === "troca") {
     return (
       <div className="cv-troca">

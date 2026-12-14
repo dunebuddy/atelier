@@ -94,6 +94,12 @@ pub fn eventos(conn: &Connection, id: i64) -> Res<Vec<Value>> {
     Ok(v)
 }
 
+/// Tira da conversa os eventos de `desde` em diante (voltar a um ponto, editar uma mensagem).
+pub fn cortar(conn: &Connection, id: i64, desde: usize) -> Res<()> {
+    conn.execute("DELETE FROM conversa_eventos WHERE conversa_id = ? AND seq >= ?", params![id, desde as i64])?;
+    Ok(())
+}
+
 pub fn gravar_evento(conn: &Connection, id: i64, seq: usize, ev: &Value) -> Res<()> {
     conn.execute(
         "INSERT OR REPLACE INTO conversa_eventos (conversa_id, seq, tipo, dados, hora) VALUES (?, ?, ?, ?, ?)",

@@ -122,6 +122,11 @@ pub enum Cmd {
     Desfazer { evento: Option<usize>, caminho: Option<String> },
     /// a resposta a um formulário do agente: `accept` (com o conteúdo), `decline` ou `cancel`
     Formulario { evento: usize, acao: String, conteudo: Value },
+    /// a conversa volta ao evento `evento` (o que veio depois sai); `desfazer`: desfaz também as mudanças de arquivo
+    /// feitas depois
+    Voltar { evento: usize, desfazer: bool },
+    /// a mensagem `evento` (sua) muda para `texto`: o que veio dela em diante sai e a nova vai ao agente
+    Editar { evento: usize, texto: String, desfazer: bool },
     /// liga ou desliga o modo Planejar (vale na próxima mensagem)
     Planejar { ligar: bool },
     /// sai do Planejar e manda o agente executar o plano que fez
@@ -350,6 +355,41 @@ impl Ator {
         } else {
             Ok(())
         }
+    }
+
+    /// Tira os eventos de `desde` em diante (da tela, do banco) e fecha a sessão do agente: a próxima mensagem abre
+    /// uma sessão nova, que recebe a conversa até aqui (o ACP não sabe voltar atrás numa sessão).
+    async fn cortar(&mut self, desde: usize, desfazer: bool) {
+        if self.q(|q| q.trabalhando) {
+            self.parar().await;
+            self.turno = None;
+            self.q(|q| q.trabalhando = false);
+        }
+        if desfazer {
+            let (eventos, cwd) = self.q(|q| (q.eventos.clone(), q.linha.cwd.clone()));
+            let cwd = cwd.map(PathBuf::from);
+            desfazer::desfazer(&eventos, desde, eventos.len(), None, cwd.as_deref());
+        }
+        self.q(|q| q.eventos.truncate(desde));
+        self.sujos.retain(|i| *i < desde);
+        let _ = banco::cortar(&self.conn, self.id, desde);
+        self.encerrar_agente();
+        self.permissoes.clear();
+        self.formularios.clear();
+        self.ferramentas.clear();
+        self.compactacoes.clear();
+        self.corrente = None;
+        self.planejar_aplicado = None;
+        self.mudar_linha(|l| {
+            l.sessao = None;
+            l.sessao_agente = None;
+            l.estado.as_object_mut().map(|o| { o.remove("plano"); o.remove("uso"); });
+        });
+        // a tela recebe a conversa de novo, inteira
+        let mut f = self.q(|q| q.resumo());
+        f["op"] = json!("tudo");
+        f["eventos"] = json!(self.q(|q| q.eventos.clone()));
+        self.mandar(f);
     }
 
     fn desfazer(&mut self, evento: Option<usize>, caminho: Option<String>) {
@@ -746,6 +786,20 @@ impl Ator {
                 }
             }
             Cmd::Usado { evento } => self.mudar_evento(evento, |e| e["usado"] = json!(true)),
+            Cmd::Voltar { evento, desfazer } => {
+                self.cortar(evento + 1, desfazer).await;
+                self.aviso("A conversa voltou a este ponto: o que veio depois saiu. A próxima mensagem segue daqui.", "info");
+                self.gravar();
+            }
+            Cmd::Editar { evento, texto, desfazer } => {
+                let anexos = self.q(|q| q.eventos.get(evento).map(|e| e["anexos"].clone()));
+                if self.q(|q| q.eventos.get(evento).is_some_and(|e| e["tipo"] == "usuario")) && !texto.trim().is_empty() {
+                    self.cortar(evento, desfazer).await;
+                    // os anexos de arquivo (caminho) seguem; imagem colada não fica guardada
+                    let anexos: Vec<Value> = anexos.and_then(|a| a.as_array().cloned()).unwrap_or_default().into_iter().filter(|a| a["caminho"].is_string()).collect();
+                    self.enviar(texto, anexos, false).await;
+                }
+            }
             Cmd::Formulario { evento, acao, conteudo } => {
                 if let Some(id) = self.formularios.remove(&evento) {
                     let mut r = json!({ "action": acao });
@@ -1620,6 +1674,39 @@ pub async fn apagar(State(b): State<Banco>, Path(id): Path<i64>) -> R {
 }
 
 /// `GET /api/conversas/{id}/markdown`
+/// `POST /api/conversas/{id}/ramo { evento }`: conversa nova com tudo até o evento (a original fica como está).
+pub async fn ramo(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
+    let banc = bancada_de(&b)?;
+    let ate = d["evento"].as_u64().unwrap_or(0) as usize;
+    let vivos = viva_se_houver(&banc.caminho, id).map(|v| v.quadro.lock().unwrap_or_else(|e| e.into_inner()).eventos.clone());
+    let novo = bloqueando(move || {
+        let c = conexao(&banc.caminho)?;
+        let l = banco::ler(&c, id)?;
+        let eventos = match vivos { Some(v) => v, None => banco::eventos(&c, id)? };
+        let titulo = if l.titulo.is_empty() { "Conversa".to_string() } else { l.titulo.clone() };
+        let mut estado = json!({});
+        if let Some(e) = l.estado.get("escolhas") {
+            estado["escolhas"] = e.clone();
+        }
+        let n = banco::criar(&c, l.item_id, &l.agente, l.cwd.as_deref(), &format!("{titulo} (ramo)"), &estado)?;
+        let mut seq = 0;
+        banco::gravar_evento(&c, n, seq, &json!({ "tipo": "aviso", "nivel": "info", "hora": db::agora(),
+            "texto": format!("Nova conversa a partir de “{titulo}”: tudo até ali veio junto; a original continua como estava.") }))?;
+        for e in eventos.iter().take(ate + 1) {
+            seq += 1;
+            banco::gravar_evento(&c, n, seq, e)?;
+        }
+        if !l.yolo {
+            let mut nl = banco::ler(&c, n)?;
+            nl.yolo = false;
+            banco::gravar(&c, &nl)?;
+        }
+        Ok(n)
+    })
+    .await?;
+    Ok(Json(json!({ "id": novo })))
+}
+
 pub async fn markdown(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     let banc = bancada_de(&b)?;
     let (l, ev) = bloqueando(move || {
@@ -1844,6 +1931,8 @@ async fn ligar(socket: WebSocket, viva: Arc<Viva>) {
                 acao: d["acao"].as_str().unwrap_or("cancel").to_string(),
                 conteudo: d["conteudo"].clone(),
             },
+            "voltar" => Cmd::Voltar { evento: i("evento"), desfazer: d["desfazer"] == true },
+            "editar" => Cmd::Editar { evento: i("evento"), texto: d["texto"].as_str().unwrap_or("").to_string(), desfazer: d["desfazer"] == true },
             "planejar" => Cmd::Planejar { ligar: d["ligar"].as_bool().unwrap_or(false) },
             "executar_plano" => Cmd::ExecutarPlano,
             "desfazer" => Cmd::Desfazer {

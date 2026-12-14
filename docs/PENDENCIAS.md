@@ -7,6 +7,10 @@ pelo Paulo (o "á" no Fedora, a lista antiga de conferir no uso, o MCP no Comand
 faz sob demanda).
 
 ## Feito
+- **0.2.48** (2026-12-14) · Retorno do ditado:
+  - Enquanto grava, um aviso na parte de baixo da tela mostra o espectro da voz. (#21)
+  - O texto do streaming aparece no próprio campo (só leitura até o fim do ditado). (#22)
+  - A caixa da conversa cresce com o texto até um limite de linhas (Configurações → Conversa, padrão 20). (#23)
 - **0.2.47** (2026-12-14):
   - Ditado no Linux: o AppImage leva os plugins de áudio do GStreamer; sem eles o microfone não abria ("Invalid
     constraint") no Arch e no Fedora. Conferido em Ubuntu, Fedora e Arch. (#16)

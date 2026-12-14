@@ -1066,4 +1066,4 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
   localStorage), sem passar de 60% da altura da conversa.
 - Conferido no Firefox com microfone falso (`media.navigator.streams.fake`). O parcial do streaming não foi
   testado com o modelo de verdade (790 MB).
-- Parada: na master, sem versão.
+- Parada: saiu na **0.2.48**.

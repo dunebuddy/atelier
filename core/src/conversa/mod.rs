@@ -1674,6 +1674,58 @@ pub async fn apagar(State(b): State<Banco>, Path(id): Path<i64>) -> R {
 }
 
 /// `GET /api/conversas/{id}/markdown`
+/// `GET /api/conversas/{id}/mencoes?q=`: o que dá para citar com `@` na caixa de escrever: arquivos da pasta da
+/// conversa (pelo caminho) e documentos do atelier (pelo título ou código).
+pub async fn mencoes(State(b): State<Banco>, Path(id): Path<i64>, Query(q): Query<HashMap<String, String>>) -> R {
+    let banc = bancada_de(&b)?;
+    let busca = q.get("q").cloned().unwrap_or_default().to_lowercase();
+    let v = bloqueando(move || {
+        let c = conexao(&banc.caminho)?;
+        let l = banco::ler(&c, id)?;
+        let mut arquivos: Vec<(String, String)> = vec![];
+        if let Some(raiz) = l.cwd.as_deref().map(std::path::PathBuf::from).filter(|p| p.is_dir()) {
+            // anda pela pasta (sem as pastas pesadas e as escondidas), até um limite
+            let mut pilha = vec![(raiz.clone(), 0usize)];
+            let mut vistos = 0;
+            while let Some((dir, nivel)) = pilha.pop() {
+                let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+                for e in rd.flatten() {
+                    vistos += 1;
+                    if vistos > 20_000 { break; }
+                    let nome = e.file_name().to_string_lossy().into_owned();
+                    if nome.starts_with('.') || ["node_modules", "target", "dist", "__pycache__", "venv"].contains(&nome.as_str()) { continue; }
+                    let p = e.path();
+                    let rel = p.strip_prefix(&raiz).map(|x| x.to_string_lossy().replace('\\', "/")).unwrap_or(nome.clone());
+                    if p.is_dir() {
+                        if nivel < 8 { pilha.push((p.clone(), nivel + 1)); }
+                        if busca.is_empty() || rel.to_lowercase().contains(&busca) { arquivos.push((format!("{rel}/"), p.to_string_lossy().into_owned())); }
+                    } else if busca.is_empty() || rel.to_lowercase().contains(&busca) {
+                        arquivos.push((rel, p.to_string_lossy().into_owned()));
+                    }
+                }
+            }
+        }
+        // o nome começando pela busca primeiro, depois os caminhos mais curtos
+        let nome_bate = |r: &str| { let n = r.trim_end_matches('/').rsplit('/').next().unwrap_or(r).to_lowercase(); !busca.is_empty() && n.starts_with(&busca) };
+        arquivos.sort_by(|a, b| nome_bate(&b.0).cmp(&nome_bate(&a.0)).then(a.0.matches('/').count().cmp(&b.0.matches('/').count())).then(a.0.cmp(&b.0)));
+        arquivos.truncate(12);
+        let like = format!("%{}%", busca.trim_start_matches('#'));
+        let mut st = c.prepare(
+            "SELECT codigo, titulo FROM itens WHERE apagado_em IS NULL AND codigo IS NOT NULL AND (lower(titulo) LIKE ?1 OR codigo LIKE ?1) \
+             ORDER BY atualizado_em DESC LIMIT 8",
+        ).map_err(|e| Erro::Invalido(e.to_string()))?;
+        let docs: Vec<Value> = st.query_map([&like], |r| Ok(json!({ "codigo": r.get::<_, String>(0)?, "titulo": r.get::<_, String>(1)? })))
+            .map_err(|e| Erro::Invalido(e.to_string()))?
+            .filter_map(|x| x.ok()).collect();
+        Ok(json!({
+            "arquivos": arquivos.into_iter().map(|(r, p)| json!({ "rel": r, "caminho": p })).collect::<Vec<_>>(),
+            "documentos": docs,
+        }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
 /// `POST /api/conversas/{id}/ramo { evento }`: conversa nova com tudo até o evento (a original fica como está).
 pub async fn ramo(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
     let banc = bancada_de(&b)?;

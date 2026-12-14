@@ -5,7 +5,7 @@
 import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { marked } from "marked";
 import {
-  Archive, ArrowDownToLine, ArrowRight, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, CircleDot, Copy, Download, FileText, GitBranch,
+  Archive, ArrowDownToLine, ArrowRight, FolderOpen, Hash, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, CircleDot, Copy, Download, FileText, GitBranch,
   Globe, History, ListChecks, Loader2, MessageSquarePlus, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
   PanelRight, PanelRightDashed, Paperclip, Pencil, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Undo2, Wrench,
   X, Zap,
@@ -1001,7 +1001,34 @@ function Plano({ plano, lateral }: { plano: NonNullable<Estado["plano"]>; latera
   );
 }
 
-interface Anexo { tipo: "imagem" | "arquivo"; nome: string; caminho?: string; base64?: string; mime?: string }
+interface Anexo { tipo: "imagem" | "arquivo"; nome: string; caminho?: string; base64?: string; mime?: string; mencao?: string }
+
+type Mencao = { tipo: "arquivo"; rel: string; caminho: string } | { tipo: "documento"; codigo: string; titulo: string };
+
+/** O `@algo` logo antes do cursor (o que está sendo citado), ou null. */
+function mencaoAntes(texto: string, cursor: number) {
+  const m = /(?:^|\s)@([^\s@]*)$/.exec(texto.slice(0, cursor));
+  return m ? { busca: m[1], inicio: cursor - m[1].length - 1 } : null;
+}
+
+/** As sugestões do `@` (arquivos da pasta da conversa e documentos), buscadas no núcleo com um respiro. */
+function useMencoes(id: number, busca: string | null) {
+  const [l, setL] = useState<Mencao[]>([]);
+  useEffect(() => {
+    if (busca == null) { setL([]); return; }
+    let vivo = true;
+    const t = window.setTimeout(() => {
+      req<{ arquivos: { rel: string; caminho: string }[]; documentos: { codigo: string; titulo: string }[] }>("GET", `/conversas/${id}/mencoes?q=${encodeURIComponent(busca)}`)
+        .then((d) => vivo && setL([
+          ...d.arquivos.map((a) => ({ tipo: "arquivo" as const, ...a })),
+          ...d.documentos.map((x) => ({ tipo: "documento" as const, ...x })),
+        ]))
+        .catch(() => vivo && setL([]));
+    }, 120);
+    return () => { vivo = false; window.clearTimeout(t); };
+  }, [id, busca]);
+  return l;
+}
 
 function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
   meta: Meta; mandar: (d: Record<string, unknown>) => void; rascunho: string; setRascunho: (t: string) => void;
@@ -1014,10 +1041,29 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
   // "/" no começo: os comandos que o agente anuncia
   const barra = /^\/(\S*)$/.exec(rascunho);
   const sugestoes = barra ? comandos.filter((c) => c.nome.startsWith(barra[1])).slice(0, 8) : [];
+  // "@": citar um arquivo da pasta ou um documento
+  const [cursor, setCursor] = useState(0);
+  const [semMencao, setSemMencao] = useState(false);
+  const mencao = !barra && !semMencao ? mencaoAntes(rascunho, cursor) : null;
+  const mencoes = useMencoes(meta.conversa.id, mencao ? mencao.busca : null);
+  const listaAberta = mencao != null && mencoes.length > 0;
+  const citar = (m: Mencao) => {
+    if (!mencao) return;
+    const fim = mencao.inicio + 1 + mencao.busca.length;
+    const ref = m.tipo === "arquivo" ? `@${m.rel}` : `#${m.codigo} (${m.titulo})`;
+    const novo = `${rascunho.slice(0, mencao.inicio)}${ref} ${rascunho.slice(fim)}`;
+    setRascunho(novo);
+    if (m.tipo === "arquivo" && !m.rel.endsWith("/")) setAnexos((a) => (a.some((x) => x.caminho === m.caminho) ? a : [...a, { tipo: "arquivo", nome: m.rel, caminho: m.caminho, mencao: ref }]));
+    const pos = mencao.inicio + ref.length + 1;
+    requestAnimationFrame(() => { caixa.current?.focus(); caixa.current?.setSelectionRange(pos, pos); setCursor(pos); });
+    setSel(0);
+  };
   const enviar = (texto = rascunho) => {
     const t = texto.trim();
     if (!t && !anexos.length) return;
-    mandar({ op: "enviar", texto: t, anexos });
+    // o arquivo citado com @ que saiu do texto não vai
+    const vao = anexos.filter((a) => !a.mencao || t.includes(a.mencao)).map(({ mencao: _m, ...a }) => a);
+    mandar({ op: "enviar", texto: t, anexos: vao });
     setRascunho("");
     setAnexos([]);
   };
@@ -1039,6 +1085,17 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
   const ocupado = meta.trabalhando || meta.iniciando;
   return (
     <div className={`cv-compositor${p > 0.9 ? " cheio" : ""}`} data-ditado>
+      {listaAberta && (
+        <div className="cv-sugestoes cv-mencoes">
+          {mencoes.map((m, k) => (
+            <button key={m.tipo === "arquivo" ? m.caminho : m.codigo} className={k === sel ? "atual" : ""} onMouseDown={(e) => { e.preventDefault(); citar(m); }}>
+              {m.tipo === "arquivo"
+                ? <>{m.rel.endsWith("/") ? <FolderOpen size={13} /> : <FileText size={13} />} <b>{m.rel}</b></>
+                : <><Hash size={13} /> <b>{m.titulo || "(sem título)"}</b> <span>#{m.codigo}</span></>}
+            </button>
+          ))}
+        </div>
+      )}
       {sugestoes.length > 0 && (
         <div className="cv-sugestoes">
           {sugestoes.map((c, k) => (
@@ -1059,9 +1116,16 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
         </div>
       )}
       <textarea
-        ref={caixa} rows={2} value={rascunho} onChange={(e) => { setRascunho(e.target.value); setSel(0); }} onPaste={colar}
-        placeholder={ocupado ? `Escreva: vai para a fila do ${nomeDo(agente)}…` : `Fale com o ${nomeDo(agente)}…  ( / comandos )`}
+        ref={caixa} rows={2} value={rascunho} onPaste={colar}
+        onChange={(e) => { setRascunho(e.target.value); setSel(0); setCursor(e.target.selectionStart); setSemMencao(false); }}
+        onSelect={(e) => setCursor((e.target as HTMLTextAreaElement).selectionStart)}
+        placeholder={ocupado ? `Escreva: vai para a fila do ${nomeDo(agente)}…` : `Fale com o ${nomeDo(agente)}…  ( / comandos, @ arquivos e documentos )`}
         onKeyDown={(e) => {
+          if (listaAberta) {
+            if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); setSel((s) => (s + (e.key === "ArrowDown" ? 1 : -1) + mencoes.length) % mencoes.length); return; }
+            if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) { e.preventDefault(); citar(mencoes[Math.min(sel, mencoes.length - 1)]); return; }
+            if (e.key === "Escape") { e.preventDefault(); setSemMencao(true); return; }
+          }
           if (sugestoes.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) { e.preventDefault(); setSel((s) => (s + (e.key === "ArrowDown" ? 1 : -1) + sugestoes.length) % sugestoes.length); return; }
           if (sugestoes.length && e.key === "Tab") { e.preventDefault(); setRascunho(`/${sugestoes[sel].nome} `); return; }
           if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); enviar(); }

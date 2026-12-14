@@ -23,7 +23,7 @@
 .cv-icone:hover { background: var(--hover); color: var(--texto); }
 
 /* ---------- lista de conversas (do workspace e da árvore) ---------- */
-.cv-lista { width: 250px; flex-shrink: 0; border-right: 1px solid var(--borda); display: flex; flex-direction: column; padding: 10px 8px; gap: 4px; overflow-y: auto; background: var(--bg-fundo); }
+.cv-lista { width: 250px; flex-shrink: 0; border-right: 1px solid var(--borda); display: flex; flex-direction: column; padding: 10px 8px; gap: 4px; overflow-y: auto; overflow-x: hidden; background: var(--bg-fundo); }
 .cv-lista-cab { display: flex; align-items: center; justify-content: space-between; padding: 0 4px 4px 8px; }
 .cv-busca { display: flex; align-items: center; gap: 6px; margin: 0 2px 6px; padding: 5px 8px; border: 1px solid var(--borda); border-radius: 8px; color: var(--texto-3); background: var(--bg); }
 .cv-busca input { border: none; outline: none; background: none; color: var(--texto); font: inherit; font-size: 12.5px; flex: 1; min-width: 0; }
@@ -215,6 +215,8 @@
 /* o mesmo cursor e a mesma alça do resto do app (.sb-alca, body.redimensionando em styles.css) */
 .cv-alca { position: absolute; top: 0; bottom: 0; width: 8px; cursor: ew-resize; z-index: 5; }
 .cv-alca.direita { right: -4px; } .cv-alca.esquerda { left: -4px; }
+/* dentro da lista (que rola) a alça fica na borda: para fora, ela criava uma barra de rolagem horizontal */
+.cv-lista > .cv-alca.direita { right: 0; }
 .cv-alca:hover { background: var(--acento-suave); }
 
 
@@ -368,7 +370,7 @@
 .cv-sub-corpo .cv-ferramenta { margin-left: 0; }
 
 /* desfazer */
-.cv-turno-rodape { display: flex; align-items: center; gap: 6px; margin: 2px 0 0 29px; font-size: 12px; color: var(--texto-3); }
+.cv-turno-rodape { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 2px 0 0 29px; font-size: 12px; color: var(--texto-3); }
 .cv-turno-rodape button { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 6px; color: var(--texto-2); }
 .cv-turno-rodape button:hover { background: var(--hover); color: var(--texto); }
 .cv-tag-desfeito { font-size: 11px; padding: 0 6px; border-radius: 99px; background: var(--hover); color: var(--texto-3); margin-left: 6px; }

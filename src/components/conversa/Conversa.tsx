@@ -259,6 +259,23 @@ function modelosDe(e: Estado): { config: string; atual: string; lista: { valor: 
   return null;
 }
 
+/** As outras opções que o agente anuncia (raciocínio, velocidade...): o modelo tem lista própria, e o modo de
+ * permissão e o de planejar são o YOLO e o Planejar do compositor. */
+function outrasOpcoes(e: Estado) {
+  const planos = (o: OpcaoConfig) => (o.options as unknown[] | undefined ?? []).flatMap((x) => {
+    const g = x as { options?: { value: string; name: string; description?: string }[]; value?: string; name?: string; description?: string };
+    return g.options ?? [g as { value: string; name: string; description?: string }];
+  });
+  return (e.opcoes ?? [])
+    .filter((o) => o.category !== "model" && o.id !== "model" && o.category !== "mode" && o.id !== "mode")
+    .filter((o) => !planos(o).some((x) => x.value === "plan"))
+    .map((o) => ({ id: o.id, nome: NOMES_OPCAO[o.category ?? ""] ?? NOMES_OPCAO[o.id] ?? o.name, atual: String(o.currentValue ?? ""), lista: planos(o) }))
+    .filter((o) => o.lista.length > 1);
+}
+
+const NOMES_OPCAO: Record<string, string> = { thought_level: "Raciocínio", speed: "Modo rápido", effort: "Raciocínio", fast: "Modo rápido" };
+const NOMES_VALOR: Record<string, string> = { off: "Desligado", on: "Ligado", default: "Padrão", low: "Baixo", medium: "Médio", high: "Alto", xhigh: "Muito alto", max: "Máximo", minimal: "Mínimo" };
+
 function SeletorAgente({ agente, estado, trocar, modelo }: { agente: AgenteId; estado: Estado; trocar: (a: AgenteId) => void; modelo: (config: string, valor: string) => void }) {
   const [aberto, setAberto] = useState(false);
   const ref = useFora(aberto, useCallback(() => setAberto(false), []));
@@ -280,6 +297,23 @@ function SeletorAgente({ agente, estado, trocar, modelo }: { agente: AgenteId; e
               {id === agente && <Check size={14} />}
             </button>
           ))}
+          {outrasOpcoes(estado).map((o) => (
+            <div key={o.id}>
+              <div className="cv-pop-sep" />
+              <div className="cv-pop-titulo">{o.nome}</div>
+              <div className="cv-pop-chips">
+                {o.lista.map((x) => (
+                  <button key={x.value} className={`cv-chip-opcao${x.value === o.atual ? " atual" : ""}`} title={x.description}
+                    onClick={() => modelo(o.id, x.value)}>
+                    {NOMES_VALOR[x.value] ?? x.name}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ))}
+          {!estado.opcoes?.length && !estado.modelos && (
+            <><div className="cv-pop-sep" /><div className="cv-pop-nota">O modelo e as outras opções do agente aparecem depois da primeira mensagem.</div></>
+          )}
           {m && m.lista.length > 1 && (
             <>
               <div className="cv-pop-sep" />

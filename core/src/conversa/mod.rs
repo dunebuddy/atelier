@@ -639,6 +639,27 @@ impl Ator {
                 }
             }
         }
+        // as opções que o Paulo escolheu para este agente (modelo, raciocínio...) valem na sessão nova também
+        let escolhas = self.q(|q| q.linha.estado["escolhas"][agente.as_str()].as_object().cloned()).unwrap_or_default();
+        for (config, valor) in escolhas {
+            let atual = if config == "_modelo" {
+                self.q(|q| q.linha.estado["modelos"]["currentModelId"].clone())
+            } else {
+                self.q(|q| q.linha.estado["opcoes"].as_array().and_then(|l| l.iter().find(|o| o["id"] == config.as_str()).map(|o| o["currentValue"].clone())).unwrap_or(Value::Null))
+            };
+            if atual.is_null() || atual == valor {
+                continue;
+            }
+            if config == "_modelo" {
+                if c.pedir("session/set_model", json!({ "sessionId": sid, "modelId": valor }), 30).await.is_ok() {
+                    self.mudar_linha(|l| l.estado["modelos"]["currentModelId"] = valor);
+                }
+            } else if let Ok(r) = c.pedir("session/set_config_option", json!({ "sessionId": sid, "configId": config, "value": valor }), 30).await {
+                if let Some(o) = r.get("configOptions").filter(|o| o.is_array()) {
+                    self.mudar_estado("opcoes", o.clone());
+                }
+            }
+        }
         self.cliente = Some(c);
         self.entrada = Some(rx);
         self.sessao_viva = Some(sid);
@@ -861,6 +882,16 @@ impl Ator {
 
     async fn opcao(&mut self, config: &str, valor: Value) -> Result<(), String> {
         self.garantir().await?;
+        // lembra a escolha (por agente): vale de novo quando a sessão reabrir
+        if config != "_modo" {
+            let ag = self.agente_vivo.clone();
+            let (k, v) = (config.to_string(), valor.clone());
+            self.mudar_linha(|l| {
+                if !l.estado["escolhas"].is_object() { l.estado["escolhas"] = json!({}); }
+                if !l.estado["escolhas"][ag.as_str()].is_object() { l.estado["escolhas"][ag.as_str()] = json!({}); }
+                l.estado["escolhas"][ag.as_str()][k] = v;
+            });
+        }
         let c = self.cliente.clone().ok_or("sem agente")?;
         let sid = self.sessao_viva.clone().unwrap_or_default();
         if config == "_modelo" {

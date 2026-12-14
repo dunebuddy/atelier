@@ -51,7 +51,9 @@ total para o Claude via MCP**. Ele nasceu numa conversa de 2026-10-30, no posto 
   página com markdown + MCP de leitura e escrita).
 - **Desde a 0.1.3 o Paulo usa o atelier no dia a dia.** Desde 2026-12-14, todo pedido, bug ou ideia vira uma
   **issue no GitHub** (`gh issue create -R dunebuddy/atelier`), qualquer que seja a máquina de onde ele falou: a
-  lista fica num lugar só. Etiquetas: `bug`, `melhoria`, `ideia`, `a conferir` (feito, falta ele confirmar no uso).
+  lista fica num lugar só. Etiquetas: `bug` (não funciona como deveria), `melhoria` (melhora uma
+  funcionalidade que já existe), `feat` (funcionalidade nova) e `investigar` (olhar de perto antes de decidir:
+  confirmar se ainda acontece, achar a causa).
   Título curto do que muda; no corpo, o que acontece, o que deve acontecer (com as palavras dele quando ajudar) e
   uma pista de onde mexer. **O repositório é público: issue sem nada da empresa** (nomes, hosts, contas); o detalhe
   sensível fica em `privado/`. Antes de criar, `gh issue list` para não repetir. Cada versão é montada escolhendo

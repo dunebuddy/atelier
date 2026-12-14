@@ -7,6 +7,10 @@ pelo Paulo (o "á" no Fedora, a lista antiga de conferir no uso, o MCP no Comand
 faz sob demanda).
 
 ## Feito
+- **0.2.42** (2026-12-14) · Pedidos do Paulo no mesmo dia (issue #6):
+  - **Chat no menu do terminal:** a setinha do terminal abre uma conversa nova do workspace com o agente padrão.
+  - **Agente padrão da conversa** em Configurações → Conversa (Claude Code, Codex ou Antigravity), com a situação
+    de cada um e o Baixar agora.
 - **0.2.41** (2026-12-14) · Pedido do Paulo no mesmo dia:
   - **Atalho do ditado: F9** (mudável em Configurações → Atalhos). Um toque liga e desliga o microfone da caixa em
     que está o cursor (conversa, Comando, captura); segurado por mais de meio segundo, grava enquanto a tecla está

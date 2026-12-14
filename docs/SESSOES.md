@@ -1055,4 +1055,4 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
   pasta temporária enche) e rodar com `ATELIER_TESTE_MICROFONE=1` (o resultado sai no `~/atelier/erros.log`). No
   contêiner precisa `dbus-run-session` e `WEBKIT_DISABLE_COMPOSITING_MODE=1`, senão o WebKit trava ao subir.
   Passou em Ubuntu 24.04, Fedora 43 e Arch.
-- Parada: na master, sem versão.
+- Parada: saiu na **0.2.47**.

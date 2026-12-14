@@ -7,6 +7,9 @@ pelo Paulo (o "á" no Fedora, a lista antiga de conferir no uso, o MCP no Comand
 faz sob demanda).
 
 ## Feito
+- **0.2.47** (2026-12-14):
+  - Ditado no Linux: o AppImage leva os plugins de áudio do GStreamer; sem eles o microfone não abria ("Invalid
+    constraint") no Arch e no Fedora. Conferido em Ubuntu, Fedora e Arch. (#16)
 - **0.2.46** (2026-12-14):
   - Ditado no Linux: o microfone abre mesmo quando o WebKitGTK recusa os ajustes ("Invalid constraint"). (#16)
   - Conversa: respostas seguidas do agente em blocos separados (depois de responder a uma pergunta, e quando o

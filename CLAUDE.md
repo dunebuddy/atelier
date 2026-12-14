@@ -49,8 +49,15 @@ total para o Claude via MCP**. Ele nasceu numa conversa de 2026-10-30, no posto 
 - 2026-10-30: pasta criada com o contexto e os requisitos. **Nenhum código ainda.** Próximo passo: o primeiro Claude
   aberto aqui monta o esqueleto (Tauri + SQLite + servidor HTTP/MCP embutido) e a primeira fatia (item + tabela +
   página com markdown + MCP de leitura e escrita).
-- **Desde a 0.1.3 o Paulo usa o atelier no dia a dia.** Todo pedido, bug ou ideia entra primeiro em
-  [`docs/PENDENCIAS.md`](docs/PENDENCIAS.md); cada versão é montada escolhendo itens de lá com ele. Commit e push sem
-  tag, à vontade; tag (versão) só com o ok dele.
+- **Desde a 0.1.3 o Paulo usa o atelier no dia a dia.** Desde 2026-12-14, todo pedido, bug ou ideia vira uma
+  **issue no GitHub** (`gh issue create -R dunebuddy/atelier`), qualquer que seja a máquina de onde ele falou: a
+  lista fica num lugar só. Etiquetas: `bug`, `melhoria`, `ideia`, `a conferir` (feito, falta ele confirmar no uso).
+  Título curto do que muda; no corpo, o que acontece, o que deve acontecer (com as palavras dele quando ajudar) e
+  uma pista de onde mexer. **O repositório é público: issue sem nada da empresa** (nomes, hosts, contas); o detalhe
+  sensível fica em `privado/`. Antes de criar, `gh issue list` para não repetir. Cada versão é montada escolhendo
+  issues com ele; o commit que resolve diz `Fecha #N` (o GitHub fecha ao entrar na `master`). O
+  [`docs/PENDENCIAS.md`](docs/PENDENCIAS.md) guarda o histórico do que saiu em cada versão (seção Feito); as
+  pendências abertas antigas ainda estão lá até passarem para issues. Commit e push sem tag, à vontade; tag
+  (versão) só com o ok dele.
 - Mantenha um registro curto em `docs/SESSOES.md` (o que foi feito, o que ficou, ponto de parada), para o próximo
   Claude retomar.

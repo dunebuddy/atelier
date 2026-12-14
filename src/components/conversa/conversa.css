@@ -429,3 +429,5 @@
 .cv-rodape span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cv-sugestoes button b { flex: none; white-space: nowrap; }
 .cv-sugestoes button span { min-width: 0; }
+/* o ícone de onde vem o comando, à esquerda do nome */
+.cv-cmd-origem { flex: none; align-self: center; display: inline-flex; width: 16px; justify-content: center; color: var(--texto-2); font-style: normal; }

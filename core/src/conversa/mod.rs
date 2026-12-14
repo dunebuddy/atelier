@@ -26,7 +26,7 @@ use banco::Linha;
 use futures_util::{SinkExt, StreamExt};
 use rusqlite::Connection;
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -161,6 +161,12 @@ struct Ator {
     sessao_viva: Option<String>,
     agente_vivo: String,
     turno: Option<oneshot::Receiver<Resposta>>,
+    /// o agente já começou a falar fora de um turno (um subagente em segundo plano que acabou, por exemplo): o
+    /// primeiro evento disso abre um bloco novo na tela (`novo_bloco`); volta a false quando um turno começa
+    fora_do_turno: bool,
+    /// foi uma mensagem que não aparece no fio (a resposta a uma pergunta ou formulário): o que o agente disser
+    /// depois abre um bloco novo
+    quebrar_bloco: bool,
     /// a próxima mensagem leva a conversa inteira (sessão nova depois de troca, ou sem como retomar)
     precisa_historico: bool,
     /// recebendo o histórico de uma sessão importada (`session/load`): vira evento
@@ -233,7 +239,7 @@ impl Ator {
             (q.linha.agente.clone(), q.eventos.iter().filter(|e| e["tipo"] == "componente" || e["tipo"] == "pergunta").count())
         };
         Ator {
-            viva, conn, bancada, id, cliente: None, entrada: None, sessao_viva: None, agente_vivo: agente, turno: None,
+            viva, conn, bancada, id, cliente: None, entrada: None, sessao_viva: None, agente_vivo: agente, turno: None, fora_do_turno: false, quebrar_bloco: false,
             precisa_historico: false, carregando: false, corrente: None, ferramentas: HashMap::new(), nota: None, planejar_aplicado: None, formularios: HashMap::new(),
             compactacoes: HashMap::new(), permissoes: HashMap::new(), sujos: BTreeSet::new(), linha_suja: false,
             ultimo_uso: Instant::now(), proximo_componente: n as u64 + 1,
@@ -298,6 +304,12 @@ impl Ator {
     fn novo_evento(&mut self, mut ev: Value) -> usize {
         if ev.get("hora").is_none() {
             ev["hora"] = json!(db::agora());
+        }
+        let do_agente = ev["agente"].is_string() && !matches!(ev["tipo"].as_str(), Some("usuario" | "troca"));
+        if do_agente && ((self.turno.is_none() && self.cliente.is_some() && !self.fora_do_turno) || self.quebrar_bloco) {
+            ev["novo_bloco"] = json!(true);
+            self.fora_do_turno = self.turno.is_none();
+            self.quebrar_bloco = false;
         }
         let i = self.q(|q| {
             q.eventos.push(ev.clone());
@@ -890,6 +902,8 @@ impl Ator {
             return;
         }
         let agente = self.q(|q| q.linha.agente.clone());
+        // a resposta a uma pergunta não tem balão: quem marca o começo da resposta do agente é um bloco novo
+        self.quebrar_bloco = oculto;
         if !oculto {
             let nomes: Vec<Value> = anexos.iter().map(|a| json!({ "nome": a["nome"], "tipo": a["tipo"], "caminho": a["caminho"] })).collect();
             self.corrente = None;
@@ -954,7 +968,10 @@ impl Ator {
         let sid = self.sessao_viva.clone().unwrap_or_default();
         let c = self.cliente.clone().expect("garantido");
         match c.enviar("session/prompt", json!({ "sessionId": sid, "prompt": blocos })).await {
-            Ok(rx) => self.turno = Some(rx),
+            Ok(rx) => {
+                self.turno = Some(rx);
+                self.fora_do_turno = false;
+            }
             Err(e) => {
                 self.q(|q| q.trabalhando = false);
                 self.aviso(&format!("O agente não recebeu a mensagem: {e}"), "erro");
@@ -1274,8 +1291,13 @@ impl Ator {
                 self.mudar_estado("uso", uso);
             }
             "available_commands_update" => {
+                let cwd = self.q(|q| q.linha.cwd.clone());
+                let skills = nomes_de_skills(cwd.as_deref().map(std::path::Path::new));
                 let l: Vec<Value> = u["availableCommands"].as_array().into_iter().flatten()
-                    .map(|c| json!({ "nome": c["name"], "descricao": c["description"], "dica": c["input"]["hint"] }))
+                    .map(|c| {
+                        let nome = c["name"].as_str().unwrap_or("");
+                        json!({ "nome": c["name"], "descricao": c["description"], "dica": c["input"]["hint"], "origem": origem_do_comando(nome, &skills) })
+                    })
                     .collect();
                 self.mudar_estado("comandos", json!(l));
             }
@@ -1544,6 +1566,60 @@ fn subagente(e: &mut Value, u: &Value) {
     } else if e["titulo"] == "wait" && !ri["senderThreadId"].is_null() {
         e["oculta"] = json!(true);
     }
+}
+
+/// De onde vem um comando do "/" (o ícone ao lado dele): `atelier` (prompt do MCP do atelier), `mcp` (de outro
+/// servidor MCP), `plugin` (outro nome com "plugin:"), `skill` (há uma pasta com SKILL.md com esse nome), `agente` (do
+/// próprio agente). Os agentes não dizem a origem pelo ACP; o Claude Code só diz ao cliente do JetBrains.
+fn origem_do_comando(nome: &str, skills: &HashSet<String>) -> &'static str {
+    if let Some(resto) = nome.strip_prefix("mcp:") {
+        return if resto.starts_with("atelier") { "atelier" } else { "mcp" };
+    }
+    // "plugin:skill" (as skills de um plugin vêm com o nome dele na frente) também é skill
+    if skills.contains(nome) || nome.split_once(':').is_some_and(|(_, n)| skills.contains(n)) {
+        return "skill";
+    }
+    if nome.contains(':') {
+        return "plugin";
+    }
+    "agente"
+}
+
+/// Os nomes das skills desta máquina e da pasta da conversa: as pastas com SKILL.md onde os agentes procuram
+/// (Claude Code, com as sincronizadas e as de plugins; Codex e o padrão `.agents`; OpenCode; Gemini).
+fn nomes_de_skills(cwd: Option<&std::path::Path>) -> HashSet<String> {
+    fn varrer(p: &std::path::Path, fundo: u8, nomes: &mut HashSet<String>) {
+        let Ok(l) = std::fs::read_dir(p) else { return };
+        for e in l.flatten() {
+            let c = e.path();
+            if !c.is_dir() {
+                continue;
+            }
+            if c.join("SKILL.md").is_file() {
+                if let Some(n) = c.file_name().and_then(|n| n.to_str()) {
+                    nomes.insert(n.to_string());
+                }
+            } else if fundo > 0 && !e.file_name().to_string_lossy().starts_with(".trash") {
+                varrer(&c, fundo - 1, nomes);
+            }
+        }
+    }
+    let mut nomes = HashSet::new();
+    let mut bases: Vec<PathBuf> = Vec::new();
+    if let Some(casa) = dirs::home_dir() {
+        for d in [".claude/skills", ".claude/plugins", ".codex/skills", ".agents/skills", ".config/opencode/skill", ".config/opencode/skills", ".gemini/skills", ".gemini/extensions"] {
+            bases.push(casa.join(d));
+        }
+    }
+    if let Some(c) = cwd {
+        for d in [".claude/skills", ".agents/skills", ".codex/skills", ".opencode/skill", ".opencode/skills", ".gemini/skills"] {
+            bases.push(c.join(d));
+        }
+    }
+    for b in bases {
+        varrer(&b, 5, &mut nomes);
+    }
+    nomes
 }
 
 /// A conversa em markdown (para o agente novo numa troca, para `ler_conversa` e para exportar).

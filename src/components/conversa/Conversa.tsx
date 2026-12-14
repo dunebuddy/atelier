@@ -7,7 +7,7 @@ import { marked } from "marked";
 import {
   Archive, ArrowDownToLine, ArrowRight, FolderOpen, Hash, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, CircleDot, Copy, Download, FileText, GitBranch,
   Globe, History, ListChecks, Loader2, MessageSquarePlus, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
-  PanelRight, PanelRightDashed, Paperclip, AtSign, Slash, Pencil, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Undo2, Wrench,
+  PanelRight, PanelRightDashed, Paperclip, AtSign, Slash, Package, Puzzle, Plug, Pencil, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Undo2, Wrench,
   X, Zap,
 } from "lucide-react";
 import { BASE } from "../../api";
@@ -18,6 +18,7 @@ import { notificar } from "../../notificacoes";
 import { atender } from "../../agentes";
 import { abrir, avisar, falhou, lerBase64, quando } from "../../ui";
 import { BotaoDitado } from "../Ditado";
+import { Marca } from "../Marca";
 import { combinacao } from "../../atalhos";
 import { AGENTES, IDS, nomeDo, Selo, type AgenteId } from "./agentes";
 import { contar, diffLinhas, type LinhaDiff } from "./diff";
@@ -48,6 +49,8 @@ export interface Ev {
   desfeitos?: string[];
   /** ferramenta de bastidor (a espera do Codex pelos subagentes, o "Complete subagent"): não aparece */
   oculta?: boolean;
+  /** o agente começou a falar fora de um turno: abre um bloco novo */
+  novo_bloco?: boolean;
   // troca
   de?: string; para?: string;
   // componente / pergunta / permissão
@@ -70,7 +73,8 @@ interface OpcaoConfig { id: string; name: string; category?: string; type?: stri
 interface Estado {
   uso?: { usado: number; total: number; custo?: { amount: number; currency: string } | null };
   plano?: { agente: string; itens: Tarefa[] };
-  comandos?: { nome: string; descricao?: string; dica?: string }[];
+  /** origem: de onde vem o comando (o ícone ao lado dele na lista do "/") */
+  comandos?: { nome: string; descricao?: string; dica?: string; origem?: "agente" | "skill" | "plugin" | "mcp" | "atelier" }[];
   opcoes?: OpcaoConfig[];
   modelos?: { availableModels: { modelId: string; name: string }[]; currentModelId: string };
   importada?: { agente: string; sessao: string };
@@ -753,7 +757,9 @@ function Componente({ e, i, mandar }: { e: Ev; i: number; mandar: (d: Record<str
 
 type Grupo = { t: "solto"; e: Ev; i: number } | { t: "bloco"; agente: string; hora?: string; itens: { e: Ev; i: number }[] };
 
-/** Tudo o que um agente faz entre duas mensagens do Paulo (ou uma troca) vira um bloco só. */
+/** Tudo o que um agente faz entre duas mensagens do Paulo (ou uma troca) vira um bloco só. Também abre bloco novo:
+ * a resposta a uma pergunta ou formulário (vai ao agente sem balão: o cartão já mostra) e o agente falando fora de
+ * um turno (`novo_bloco`: um subagente em segundo plano que acabou), mesmo que o agente seja o mesmo. */
 function agrupar(eventos: Ev[], inicial: string, pais: Set<string>): Grupo[] {
   const grupos: Grupo[] = [];
   let atual = inicial;
@@ -770,7 +776,7 @@ function agrupar(eventos: Ev[], inicial: string, pais: Set<string>): Grupo[] {
     if (e.tipo === "ferramenta" && (e.nome === "AskUserQuestion" || e.nome === "request_user_input" || e.nome === "ask_user" || e.nome === "ask_question")) return;
     if (e.agente) atual = e.agente;
     const ultimo = grupos[grupos.length - 1];
-    if (ultimo?.t === "bloco" && ultimo.agente === atual) ultimo.itens.push({ e, i });
+    if (ultimo?.t === "bloco" && ultimo.agente === atual && !e.novo_bloco) ultimo.itens.push({ e, i });
     else grupos.push({ t: "bloco", agente: atual, hora: e.hora, itens: [{ e, i }] });
   });
   return grupos;
@@ -1110,7 +1116,7 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
         <div className="cv-sugestoes">
           {sugestoes.map((c, k) => (
             <button key={c.nome} ref={k === sel ? (el) => el?.scrollIntoView({ block: "nearest" }) : undefined} className={k === sel ? "atual" : ""} onMouseDown={(e) => { e.preventDefault(); setRascunho(`/${c.nome} `); caixa.current?.focus(); }}>
-              <b>/{c.nome}</b> <span>{c.descricao}</span>
+              <OrigemComando origem={c.origem} agente={agente} /> <b>/{c.nome}</b> <span>{c.descricao}</span>
             </button>
           ))}
         </div>
@@ -1178,6 +1184,16 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
         <button className="cv-enviar" onClick={() => enviar()} disabled={!rascunho.trim() && !anexos.length} title={ocupado ? "Pôr na fila (Enter)" : "Enviar (Enter)"}><ArrowRight size={16} style={{ transform: "rotate(-90deg)" }} /></button>
       </div>
     </div>
+  );
+}
+
+/** O ícone de onde vem um comando do "/": o do agente, uma skill (pacote), um plugin, um servidor MCP ou o atelier. */
+function OrigemComando({ origem, agente }: { origem?: string; agente: AgenteId }) {
+  const [Icone, titulo] = origem === "skill" ? [Package, "Skill"] : origem === "plugin" ? [Puzzle, "Plugin"] : origem === "mcp" ? [Plug, "De um servidor MCP"] : [null, ""];
+  return (
+    <i className="cv-cmd-origem" title={origem === "atelier" ? "Do atelier" : Icone ? titulo : `Do ${nomeDo(agente)}`}>
+      {origem === "atelier" ? <Marca tamanho={14} /> : Icone ? <Icone size={14} /> : <Selo agente={agente} tamanho={14} />}
+    </i>
   );
 }
 

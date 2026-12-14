@@ -7,7 +7,7 @@ import { marked } from "marked";
 import {
   Archive, ArrowDownToLine, ArrowRight, FolderOpen, Hash, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, CircleDot, Copy, Download, FileText, GitBranch,
   Globe, History, ListChecks, Loader2, MessageSquarePlus, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
-  PanelRight, PanelRightDashed, Paperclip, Pencil, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Undo2, Wrench,
+  PanelRight, PanelRightDashed, Paperclip, AtSign, Slash, Pencil, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Undo2, Wrench,
   X, Zap,
 } from "lucide-react";
 import { BASE } from "../../api";
@@ -85,7 +85,11 @@ interface Resumo extends InfoConversa {
   documento: { id: number | null; codigo: string | null; titulo: string | null };
 }
 
-interface SituacaoAgente { id: AgenteId; nome: string; instalado: boolean; pronto: boolean; falta: string | null; preparavel: boolean }
+export interface SituacaoAgente {
+  id: AgenteId; nome: string; instalado: boolean; pronto: boolean; falta: string | null; preparavel: boolean;
+  /** o atelier baixa um adaptador para este agente (os outros falam ACP direto) */
+  adaptador?: boolean; versao?: string | null; esperada?: string | null; desatualizado?: boolean;
+}
 
 async function req<T>(metodo: string, caminho: string, corpo?: unknown): Promise<T> {
   const r = await fetch(BASE + caminho, {
@@ -1040,7 +1044,13 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
   const comandos = meta.estado.comandos ?? [];
   // "/" no começo: os comandos que o agente anuncia
   const barra = /^\/(\S*)$/.exec(rascunho);
-  const sugestoes = barra ? comandos.filter((c) => c.nome.startsWith(barra[1])).slice(0, 8) : [];
+  // todos (com rolagem): cortar nos primeiros escondia os comandos do Claude Code atrás das skills. Os que começam
+  // com o que foi digitado vêm antes; depois os que só contêm.
+  const sugestoes = barra ? (() => {
+    const q = barra[1].toLowerCase();
+    const comeca = comandos.filter((c) => c.nome.toLowerCase().startsWith(q));
+    return [...comeca, ...comandos.filter((c) => !comeca.includes(c) && c.nome.toLowerCase().includes(q))];
+  })() : [];
   // "@": citar um arquivo da pasta ou um documento
   const [cursor, setCursor] = useState(0);
   const [semMencao, setSemMencao] = useState(false);
@@ -1099,7 +1109,7 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
       {sugestoes.length > 0 && (
         <div className="cv-sugestoes">
           {sugestoes.map((c, k) => (
-            <button key={c.nome} className={k === sel ? "atual" : ""} onMouseDown={(e) => { e.preventDefault(); setRascunho(`/${c.nome} `); caixa.current?.focus(); }}>
+            <button key={c.nome} ref={k === sel ? (el) => el?.scrollIntoView({ block: "nearest" }) : undefined} className={k === sel ? "atual" : ""} onMouseDown={(e) => { e.preventDefault(); setRascunho(`/${c.nome} `); caixa.current?.focus(); }}>
               <b>/{c.nome}</b> <span>{c.descricao}</span>
             </button>
           ))}
@@ -1134,6 +1144,21 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
       />
       <div className="cv-comp-barra">
         <button className="cv-icone" title="Anexar arquivo (ou cole uma imagem na caixa)" onClick={anexar}><Paperclip size={16} /></button>
+        <button className="cv-icone" title="Citar um arquivo da pasta ou um documento (ou digite @)" onClick={() => {
+          const el = caixa.current;
+          const pos = el?.selectionStart ?? rascunho.length;
+          const antes = rascunho.slice(0, pos);
+          const ins = antes && !/\s$/.test(antes) ? " @" : "@";
+          setRascunho(antes + ins + rascunho.slice(pos));
+          setSemMencao(false);
+          setCursor(pos + ins.length);
+          requestAnimationFrame(() => { el?.focus(); el?.setSelectionRange(pos + ins.length, pos + ins.length); });
+        }}><AtSign size={16} /></button>
+        <button className="cv-icone" title="Comandos do agente (ou digite / no começo)" disabled={!comandos.length} onClick={() => {
+          if (!rascunho.startsWith("/")) setRascunho(rascunho.trim() ? `/ ${rascunho}` : "/");
+          setSel(0);
+          requestAnimationFrame(() => { caixa.current?.focus(); caixa.current?.setSelectionRange(1, 1); });
+        }}><Slash size={16} /></button>
         <button className={`cv-modo${meta.conversa.yolo ? "" : " desligado"}`} onClick={() => apiConversa.mudar(meta.conversa.id, { yolo: !meta.conversa.yolo }).catch(falhou)}
           title={meta.conversa.yolo ? "YOLO: o agente roda tudo sem pedir licença (clique para desligar)" : "O agente pede licença antes de agir (clique para ligar o YOLO)"}>
           {meta.conversa.yolo ? <><Zap size={12} /> YOLO</> : <><ShieldCheck size={12} /> pede licença</>}
@@ -1487,6 +1512,11 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
             )}
             <Fila meta={meta} mandar={mandar} />
             <Compositor meta={meta} mandar={mandar} rascunho={rascunho} setRascunho={setRascunho} caixa={caixa} />
+            {meta.conversa.cwd && (
+              <div className="cv-rodape" title={meta.conversa.cwd}>
+                <Wrench size={11} /> <span>MCP do atelier ligado · pasta: {meta.conversa.cwd.replace(/^\/home\/[^/]+|^[A-Za-z]:\\Users\\[^\\]+/, "~")}</span>
+              </div>
+            )}
           </div>
         </section>
         {largo && (

@@ -291,8 +291,8 @@
 
 .cv-compositor { position: relative; }
 .cv-compositor.cheio { border-color: var(--t-orange); }
-.cv-sugestoes { position: absolute; left: 8px; right: 8px; bottom: calc(100% + 6px); z-index: 10; background: var(--bg-elev); border: 1px solid var(--borda); border-radius: 10px; box-shadow: var(--sombra); padding: 4px; display: flex; flex-direction: column; }
-.cv-sugestoes button { display: flex; gap: 8px; align-items: baseline; padding: 5px 8px; border-radius: 6px; text-align: left; font-size: 12.5px; }
+.cv-sugestoes { position: absolute; left: 8px; right: 8px; bottom: calc(100% + 6px); z-index: 10; max-height: min(320px, 50vh); overflow-y: auto; background: var(--bg-elev); border: 1px solid var(--borda); border-radius: 10px; box-shadow: var(--sombra); padding: 4px; display: flex; flex-direction: column; }
+.cv-sugestoes button { flex: none; display: flex; gap: 8px; align-items: baseline; padding: 5px 8px; border-radius: 6px; text-align: left; font-size: 12.5px; }
 .cv-sugestoes button.atual, .cv-sugestoes button:hover { background: var(--hover); }
 .cv-sugestoes span { color: var(--texto-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cv-chip img { width: 18px; height: 18px; object-fit: cover; border-radius: 3px; }
@@ -423,3 +423,9 @@
 .cv-balao-edicao { width: 100%; min-height: 60px; resize: none; font: inherit; color: inherit; border: 1px solid var(--borda-forte); outline: none; }
 .cv-edicao-botoes { display: flex; justify-content: flex-end; gap: 6px; margin-top: 6px; }
 .cv-mencoes button { align-items: center; } .cv-mencoes svg { flex-shrink: 0; color: var(--texto-3); }
+
+/* embaixo da caixa: o MCP e a pasta em que o agente trabalha (como no protótipo) */
+.cv-rodape { display: flex; align-items: center; gap: 5px; justify-content: center; min-width: 0; font-size: 11px; color: var(--texto-3); padding-top: 6px; }
+.cv-rodape span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cv-sugestoes button b { flex: none; white-space: nowrap; }
+.cv-sugestoes button span { min-width: 0; }

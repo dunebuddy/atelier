@@ -1019,3 +1019,16 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
 - #2: `GET /api/conversas/{id}/mencoes?q=`.
 - #8: agentes novos em `agentes.rs` (tabela `cli_e_ajuda`, `dica_login`, `pasta_node` com o `node` = Bun).
 - Ponto de parada: saiu na **0.2.44**.
+
+## 2026-12-14 (depois da 0.2.44)
+
+- #15: a lista de conversas não tem mais barra de rolagem horizontal (a alça de largura passava da borda).
+- #16: ditado no Linux. O WebKitGTK vem com a captura de mídia desligada e nega o microfone; `src-tauri/src/lib.rs`
+  (`microfone_linux`) liga e aprova só para a tela do app. Conferido num WebKitGTK 2.54 com página mínima (antes
+  NotAllowedError, depois áudio a 16 kHz); falta o Paulo conferir no app instalado.
+- #17: Integrações mostram, em cada agente, se está pronto para a conversa, com instalar/atualizar o adaptador ACP.
+  O adaptador do Claude passa a gravar `VERSAO`; o baixado antes disso aparece como "antigo" uma vez.
+- #18: o "/" cortava nos 8 primeiros (as skills vinham antes dos comandos do Claude Code). Agora todos, com rolagem.
+  Voltaram do protótipo os botões @ e / e o rodapé com MCP e pasta. Do protótipo ficaram de fora, por não existirem
+  no ACP: gráfico e cartões de números no fio.
+- Parada: tudo na master, sem versão (esperando o ok do Paulo).

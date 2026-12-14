@@ -963,7 +963,7 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
   `cc033e1`). Ponto de parada: o Paulo testar a conversa no app instalado.
 
 ## 2026-12-14 — atalho do ditado (depois da 0.2.40)
-- Pedido do Paulo: atalho de teclado para ditar, sem clicar no microfone. `ditar` em `atalhos.ts` (Ctrl+M); em
+- Pedido do Paulo: atalho de teclado para ditar, sem clicar no microfone. `ditar` em `atalhos.ts` (F9, a pedido dele; primeiro foi Ctrl+M); em
   `Ditado.tsx` um registro de microfones escolhe o que está gravando, senão o da área com o foco (`data-ditado` ou o
-  bloco em volta do botão), senão o primeiro visível. Toque alterna; segurar (>0,5 s) grava até soltar. Fora do
-  terminal (lá Ctrl+M é Enter). Testado no app de teste (Ctrl+M na caixa da conversa chega ao microfone dela).
+  bloco em volta do botão), senão o primeiro visível. Toque alterna; segurar (>0,5 s) grava até soltar. Combinação com
+  Ctrl não dispara dentro do terminal. Testado no app de teste (Ctrl+M na caixa da conversa chega ao microfone dela).

@@ -25,7 +25,7 @@ export const ATALHOS: DefAtalho[] = [
   { id: "config", nome: "Configurações", grupo: "Geral", padrao: "Ctrl+,", tags: "preferências opções ajustes settings" },
   { id: "atalhos", nome: "Atalhos (ver e mudar)", grupo: "Geral", padrao: "Ctrl+/", tags: "teclado teclas lista cola cheat keyboard" },
   { id: "menu", nome: "Mostrar ou esconder a barra lateral", grupo: "Geral", padrao: "Ctrl+B", tags: "menu esquerda lado sidebar esconder visões" },
-  { id: "ditar", nome: "Ditar por voz (liga e desliga o microfone da caixa em que você está; segurado, grava enquanto segura)", grupo: "Geral", padrao: "Ctrl+M", tags: "ditado microfone falar voz gravar áudio transcrever" },
+  { id: "ditar", nome: "Ditar por voz (liga e desliga o microfone da caixa em que você está; segurado, grava enquanto segura)", grupo: "Geral", padrao: "F9", tags: "ditado microfone falar voz gravar áudio transcrever" },
   { id: "terminal", nome: "Novo terminal", grupo: "Geral", padrao: "Ctrl+Shift+`", tags: "shell console prompt powershell abrir terminal" },
   { id: "ir-terminal", nome: "Ir para o terminal (abre um, se não há)", grupo: "Geral", padrao: "Ctrl+`", tags: "shell console focar terminal agente" },
   { id: "explorador", nome: "Explorador da pasta do workspace", grupo: "Geral", padrao: "Ctrl+Shift+E", tags: "arquivos pastas árvore explorer" },

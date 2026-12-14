@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, Download, Loader2, Mic, Square, Trash2 } from "lucide-react";
 import { api } from "../api";
-import { bate } from "../atalhos";
+import { bate, combinacao } from "../atalhos";
 import * as D from "../ditado";
 import { avisar, falhou } from "../ui";
 import "../ditado.css";
@@ -112,7 +112,7 @@ export function BotaoDitado({ aoTexto, titulo = "Ditar por voz" }: { aoTexto: (t
     }
   };
 
-  // o atalho (Ctrl+M) chega aqui pelo registro de microfones abaixo
+  // o atalho (F9) chega aqui pelo registro de microfones abaixo
   const eu = useRef<Microfone>({ el: null, fase: "parado", alternar: () => {} });
   eu.current.el = botao.current;
   eu.current.fase = fase;
@@ -176,8 +176,8 @@ function ouvirAtalhoDoDitado() {
   window.addEventListener("keydown", (e) => {
     if (e.repeat && segurando) { e.preventDefault(); return; }
     if (!bate("ditar", e)) return;
-    // no terminal Ctrl+M é o Enter: a tecla fica com ele
-    if (document.activeElement?.closest(".xterm")) return;
+    // no terminal, combinação com Ctrl (se o Paulo mudar para uma) é do shell: fica com ele
+    if (/^Ctrl\+/.test(combinacao("ditar")) && document.activeElement?.closest(".xterm")) return;
     const m = escolherMicrofone();
     if (!m) return;
     e.preventDefault();
@@ -257,7 +257,7 @@ export function SecaoDitado() {
     <>
       <h3>Ditado</h3>
       <p className="dica">
-        Fale em vez de escrever (o microfone aparece na conversa com os agentes, no Comando e na captura; o atalho Ctrl+M liga e desliga o da caixa em que você está, e segurado grava enquanto segura). Tudo roda nesta máquina: o áudio não
+        Fale em vez de escrever (o microfone aparece na conversa com os agentes, no Comando e na captura; o atalho F9 liga e desliga o da caixa em que você está, e segurado grava enquanto segura). Tudo roda nesta máquina: o áudio não
         sai daqui. Baixe um modelo e escolha qual usar; sem modelo, o microfone não grava. A lista de modelos vem do
         repositório do atelier e o app avisa quando aparece um novo.
       </p>

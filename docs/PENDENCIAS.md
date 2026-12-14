@@ -13,10 +13,10 @@ Como usar:
 
 ## Próxima versão
 
-- **Atalho do ditado** (2026-12-14, pedido do Paulo: "não quero ficar apertando no microfonezinho"): **Ctrl+M** liga
-  e desliga o microfone da caixa em que está o cursor (conversa, Comando, captura); segurado por mais de meio
-  segundo, grava enquanto a tecla está apertada e transcreve ao soltar. Mudável em Configurações → Atalhos. No
-  terminal o Ctrl+M fica com ele (é o Enter). O texto ditado cai na caixa para editar; "enviar" no fim manda.
+- **Atalho do ditado** (2026-12-14, pedido do Paulo: "não quero ficar apertando no microfonezinho"): **F9** liga e
+  desliga o microfone da caixa em que está o cursor (conversa, Comando, captura); segurado por mais de meio
+  segundo, grava enquanto a tecla está apertada e transcreve ao soltar. Mudável em Configurações → Atalhos. Vale
+  também com o cursor no terminal (vai para o microfone visível). O texto ditado cai na caixa para editar; "enviar" no fim manda.
 
 ## Caixa de entrada
 

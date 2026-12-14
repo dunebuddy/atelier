@@ -128,6 +128,8 @@ O mesmo mecanismo serve para "nova conversa a partir desta", para reabrir uma co
     escondível a qualquer hora (botão e atalho), largura arrastável;
   - meio: **o papo**, da borda esquerda à direita, sem limite de largura;
   - direita: **coisas opcionais** (tarefas, arquivos mudados, e o que entrar depois), largura arrastável.
+  - as alças de largura usam as mesmas do resto do app (cursor de redimensionar e `body.redimensionando`), para o
+    mouse ser igual em todo lugar.
 - **Modo de layout**, num botão do cabeçalho: **Compacto** (a direita some e tudo vai para dentro do chat: as tarefas
   em cima da caixa de escrever), **Expandido** (a barra da direita) e **Automático**, o padrão: expandido quando o
   painel tem 2/3 da janela ou mais, compacto abaixo disso (metade da tela, o uso normal do Paulo, fica compacto).
@@ -148,10 +150,16 @@ O mesmo mecanismo serve para "nova conversa a partir desta", para reabrir uma co
   atelier; colar ou arrastar imagem e arquivo (chips removíveis); selo YOLO; rascunho guardado por conversa;
   **fila**: escrever enquanto o agente trabalha põe na fila, com "enviar agora".
 - **Diffs escondidos por padrão** (pedido do Paulo: "o meu padrão, eu não quero ver os diff"): no fio a edição é
-  só uma linha "Editou arquivo +2 −1", para saber que aconteceu. No modo expandido, clicar nela destaca a linha e
-  abre a mudança na barra da direita, em **Arquivos mudados** (a lista de tudo o que a conversa mexeu, com +/−, cada
-  arquivo abre e fecha ali). No compacto, a mudança abre na própria linha, só quando ele clica. Mudança grande
-  também abre no visualizador de arquivos do atelier.
+  só uma linha "Editou arquivo +2 −1", para saber que aconteceu; clicar abre a mudança ali mesmo, na largura toda.
+  Na direita, **Arquivos mudados** lista tudo o que a conversa mexeu, com +/−; clicar num arquivo rola o fio até a
+  última edição dele, abre a mudança e pisca o contorno (na barra lateral ficaria pequeno demais para ler).
+- **Ícones e cores dos agentes** (SVG do @lobehub/icons, MIT): Claude, a estrela da Anthropic; Codex, o logo da
+  OpenAI, de uma cor só, na cor do texto do tema; Antigravity, o arco colorido. Em todo lugar que mostra o agente:
+  lista de conversas, cabeçalho, blocos, troca, tarefa em andamento, aba.
+- **Bloco do agente**: tudo o que um agente faz entre duas mensagens do Paulo (ou uma troca) vira um bloco só, com o
+  nome em cima, o fundo levemente tingido com a cor dele e uma barrinha de 2 px descendo do ícone até o fim do bloco.
+  Cores: Claude, o laranja dele; Codex, o degradê azul-roxo do Codex; Antigravity, um degradê com as cores do Google
+  na barrinha (azul, verde, amarelo, vermelho) e o azul no fundo.
 - **Avisos**: notificação do sistema e ponto colorido na aba quando o agente termina ou precisa do Paulo (o mesmo
   esquema de avisos que o terminal já tem).
 - **Atalhos** (configuráveis, como os outros): nova conversa, mostrar/esconder conversas, mostrar/esconder a direita,

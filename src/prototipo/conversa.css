@@ -1,6 +1,10 @@
 /* Protótipo da conversa com agentes. Usa as variáveis de tema do atelier (styles.css). */
 
-:root { --ag-claude: #c96442; --ag-codex: #3f8f6b; --ag-antigravity: #4a74d9; }
+:root { --ag-claude: #d97757; --ag-codex: #7a9dff; --ag-antigravity: #4285f4; }
+/* cor de cada agente no bloco: o tingido do fundo e a barrinha (o Antigravity leva as cores do Google na barra) */
+.ag-claude { --cor: var(--ag-claude); --barra: var(--ag-claude); }
+.ag-codex { --cor: var(--ag-codex); --barra: linear-gradient(to bottom, #b1a7ff, #7a9dff 50%, #3941ff); }
+.ag-antigravity { --cor: var(--ag-antigravity); --barra: linear-gradient(to bottom, #4285f4, #00b95c 35%, #ffe432 65%, #fc413d); }
 
 html, body, #root { height: 100%; margin: 0; }
 body { background: var(--moldura); color: var(--texto); font-family: "Inter Variable", system-ui, sans-serif; font-size: 14px; }
@@ -27,10 +31,9 @@ button { font: inherit; color: inherit; background: none; border: none; cursor: 
 
 .cv-corpo { flex: 1; min-height: 0; display: flex; margin: 0 10px 10px; background: var(--bg); border-radius: 0 12px 12px 12px; box-shadow: var(--sombra-folha); overflow: hidden; }
 
-.cv-selo {
-  display: inline-grid; place-items: center; border-radius: 6px; color: #fff; font-weight: 700; flex-shrink: 0;
-  font-family: "Fraunces Variable", Georgia, serif; line-height: 1;
-}
+.cv-selo { display: inline-block; flex-shrink: 0; object-fit: contain; vertical-align: middle; }
+.cv-selo.mono { color: var(--texto); display: inline-grid; place-items: center; }
+.cv-selo.mono svg { width: 100%; height: 100%; }
 .cv-icone { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 8px; color: var(--texto-2); }
 .cv-icone:hover { background: var(--hover); color: var(--texto); }
 
@@ -227,16 +230,17 @@ button { font: inherit; color: inherit; background: none; border: none; cursor: 
 
 /* alças de largura das colunas */
 .cv-lista, .cv-lateral { position: relative; }
-.cv-alca { position: absolute; top: 0; bottom: 0; width: 7px; cursor: ew-resize; z-index: 5; }
+/* o mesmo cursor e a mesma alça do resto do app (.sb-alca, body.redimensionando em styles.css) */
+.cv-alca { position: absolute; top: 0; bottom: 0; width: 8px; cursor: ew-resize; z-index: 5; }
 .cv-alca.direita { right: -4px; } .cv-alca.esquerda { left: -4px; }
 .cv-alca:hover { background: var(--acento-suave); }
-body.cv-arrastando, body.cv-arrastando * { cursor: ew-resize !important; user-select: none; }
 
 .cv-modo-tela { position: relative; }
 .cv-modo-a { position: absolute; right: 2px; bottom: 2px; font-size: 8.5px; font-weight: 800; line-height: 1; padding: 1px 2px; border-radius: 3px; background: var(--acento); color: var(--acento-texto); }
 
 /* diffs: recolhidos; no expandido abrem na barra da direita */
-.cv-ferramenta.destacado { border-color: var(--acento); box-shadow: 0 0 0 2px var(--acento-suave); }
+.cv-ferramenta { transition: border-color .4s, box-shadow .4s; }
+.cv-ferramenta.destacado { border-color: var(--acento); box-shadow: 0 0 0 3px var(--acento-suave); }
 .cv-ao-lado { color: var(--texto-3); }
 .cv-arq-caixa { border-radius: 8px; overflow: hidden; }
 .cv-arq-caixa.aberto { background: var(--bg); border: 1px solid var(--borda); }
@@ -244,3 +248,12 @@ body.cv-arrastando, body.cv-arrastando * { cursor: ew-resize !important; user-se
 .cv-arq .nome { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cv-arq-caixa .cv-diff { font-size: 11px; }
 .cv-arq-caixa .cv-diff div { white-space: pre-wrap; word-break: break-all; padding-left: 26px; text-indent: -16px; }
+
+/* bloco do agente: fundo levemente tingido e a barrinha de 2 px saindo do ícone até o fim do bloco */
+.cv-bloco {
+  position: relative; display: flex; flex-direction: column; gap: 10px; margin-top: 6px;
+  padding: 10px 14px 12px 12px; border-radius: 12px; background: color-mix(in srgb, var(--cor) 6%, transparent);
+}
+.cv-bloco::before { content: ""; position: absolute; left: 22px; top: 36px; bottom: 14px; width: 2px; border-radius: 2px; background: var(--barra); opacity: .85; }
+.cv-bloco .cv-agente-msg { margin-top: 0; }
+.cv-bloco .cv-trabalhando { margin: 0 0 0 29px; }

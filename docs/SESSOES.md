@@ -938,6 +938,8 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
 - Protótipo ao vivo (`prototipo.html`, `src/prototipo/`), ajustado com ele: sem aviso de "leva a conversa"; três
   colunas (conversas escondíveis, chat sem limite de largura, direita com tarefas e arquivos), alças de largura,
   modo compacto/expandido/automático (expandido a partir de 2/3 da janela).
-- Diffs recolhidos por padrão; no expandido abrem ao lado, em "Arquivos mudados"; no compacto, na própria linha.
+- Diffs recolhidos por padrão, abrem no próprio fio; "Arquivos mudados" (direita) leva até a edição e abre ali.
+- Ícones oficiais dos agentes (`src/assets/agentes/`, do @lobehub/icons, MIT; o Codex usa o logo da OpenAI, em texto
+  com currentColor, porque o do Codex "parece do PowerShell"). Bloco por agente com fundo tingido e barrinha de 2 px.
 - **Ponto de parada:** o Paulo seguir ajustando o protótipo e aprovar o plano; depois, o passo 2 do plano (prova dos
   três agentes pelo ACP, sobretudo o Antigravity).

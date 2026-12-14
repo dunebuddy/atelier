@@ -7,13 +7,19 @@ import {
   Square, SquareTerminal, Wrench, Zap,
 } from "lucide-react";
 
+// ícones oficiais dos agentes (SVG do @lobehub/icons, MIT)
+import iconeClaude from "../assets/agentes/claude.svg";
+import svgOpenai from "../assets/agentes/openai.svg?raw";
+import iconeAntigravity from "../assets/agentes/antigravity.svg";
+
 // ---------- dados de mentira ----------
 
 type AgenteId = "claude" | "codex" | "antigravity";
-const AGENTES: Record<AgenteId, { nome: string; modelo: string; cor: string; sigla: string; limite: number }> = {
-  claude: { nome: "Claude Code", modelo: "Opus 5.5", cor: "var(--ag-claude)", sigla: "C", limite: 200_000 },
-  codex: { nome: "Codex", modelo: "gpt-5.3-codex", cor: "var(--ag-codex)", sigla: "X", limite: 272_000 },
-  antigravity: { nome: "Antigravity", modelo: "Gemini 3 Pro", cor: "var(--ag-antigravity)", sigla: "A", limite: 1_000_000 },
+// mono: ícone de uma cor só (o SVG em texto, com currentColor), desenhado na cor do texto do tema (o da OpenAI, no Codex)
+const AGENTES: Record<AgenteId, { nome: string; modelo: string; cor: string; icone: string; mono?: boolean; limite: number }> = {
+  claude: { nome: "Claude Code", modelo: "Opus 5.5", cor: "var(--ag-claude)", icone: iconeClaude, limite: 200_000 },
+  codex: { nome: "Codex", modelo: "gpt-5.3-codex", cor: "var(--ag-codex)", icone: svgOpenai, mono: true, limite: 272_000 },
+  antigravity: { nome: "Antigravity", modelo: "Gemini 3 Pro", cor: "var(--ag-antigravity)", icone: iconeAntigravity, limite: 1_000_000 },
 };
 
 type Tarefa = { texto: string; estado: "feita" | "fazendo" | "pendente" };
@@ -35,8 +41,8 @@ type Evento =
 const TAREFAS: Tarefa[] = [
   { texto: "Ler o fluxo atual de cobrança e as dívidas abertas", estado: "feita" },
   { texto: "Montar a consulta das dívidas por credor", estado: "feita" },
-  { texto: "Criar a visão “Dívidas por mês” com gráfico", estado: "fazendo" },
-  { texto: "Anotar no documento o que mudou", estado: "pendente" },
+  { texto: "Criar a visão “Dívidas por mês” com gráfico", estado: "feita" },
+  { texto: "Anotar no documento o que mudou", estado: "fazendo" },
   { texto: "Conferir com o Paulo e ajustar", estado: "pendente" },
 ];
 
@@ -91,12 +97,25 @@ const EVENTOS: Evento[] = [
     t: "agente", agente: "codex", hora: "10:02",
     texto: "Li a conversa inteira. Fico com a tarefa 3 (a visão com gráfico) e sigo do ponto em que o Claude parou: a tabela já está ordenada por vencimento com a cor do credor.",
   },
-  { t: "ferramenta", tipo: "buscar", titulo: "Procurou “cor_da_linha”", detalhe: "3 resultados em src/", estado: "rodando" },
+  { t: "ferramenta", tipo: "buscar", titulo: "Procurou “cor_da_linha”", detalhe: "3 resultados em src/", estado: "ok" },
+  { t: "ferramenta", tipo: "editar", titulo: "Editou visao-dividas.json", arquivo: "visao-dividas.json", estado: "ok", diff: [
+    { tipo: " ", linha: '  "cor_da_linha": "credor",' },
+    { tipo: "+", linha: '  "grafico": { "tipo": "barra", "x": "mes", "y": "total" },' },
+  ] },
+  { t: "agente", agente: "codex", hora: "10:04", texto: "A tabela ganhou o gráfico por mês em cima. Falta anotar no documento e conferir com você." },
+  { t: "usuario", hora: "10:20", texto: "Passa pro Antigravity terminar, quero ver como ele anota." },
+  { t: "troca", de: "codex", para: "antigravity", tokens: 52_300 },
+  {
+    t: "agente", agente: "antigravity", hora: "10:21",
+    pensamento: "A conversa já tem a visão pronta. Faltam as tarefas 4 e 5: anotar no documento e conferir. Vou anotar em tópicos curtos.",
+    texto: "Peguei daqui. Vou anotar no documento **Dívidas** o que mudou e depois te mostro para conferir.",
+  },
+  { t: "ferramenta", tipo: "mcp", titulo: "atelier · anotar", detalhe: "#a3f9c21 Dívidas: visão nova “Dívidas por mês”, consulta por credor", estado: "rodando" },
 ];
 
 const CONVERSAS = [
   { grupo: "Este workspace", itens: [
-    { titulo: "Organizar as dívidas", agente: "codex" as AgenteId, quando: "agora", ativa: true },
+    { titulo: "Organizar as dívidas", agente: "antigravity" as AgenteId, quando: "agora", ativa: true },
     { titulo: "Renegociação do Banco X", agente: "claude" as AgenteId, quando: "ontem" },
   ] },
   { grupo: "Pai · Finanças 2026", itens: [
@@ -115,7 +134,8 @@ const CONVERSAS = [
 
 function Selo({ agente, tamanho = 22 }: { agente: AgenteId; tamanho?: number }) {
   const a = AGENTES[agente];
-  return <span className="cv-selo" style={{ background: a.cor, width: tamanho, height: tamanho, fontSize: tamanho * 0.5 }}>{a.sigla}</span>;
+  if (a.mono) return <span className="cv-selo mono" role="img" aria-label={a.nome} title={a.nome} style={{ width: tamanho, height: tamanho }} dangerouslySetInnerHTML={{ __html: a.icone }} />;
+  return <img className="cv-selo" src={a.icone} alt={a.nome} title={a.nome} width={tamanho} height={tamanho} draggable={false} />;
 }
 
 function Markdown({ texto }: { texto: string }) {
@@ -180,8 +200,9 @@ function SeletorAgente({ agente, trocar }: { agente: AgenteId; trocar: (a: Agent
   );
 }
 
-/** Diffs: recolhidos por padrão. Expandido, a linha de edição abre o arquivo na barra da direita; compacto, abre ali. */
-const Diffs = createContext<{ aoLado: boolean; aberto: string | null; abrir: (arquivo: string) => void }>({ aoLado: false, aberto: null, abrir: () => {} });
+/** Diffs: recolhidos por padrão e abertos no próprio fio, na largura toda. A lista "Arquivos mudados" da direita é
+ *  atalho: clicar num arquivo rola o fio até a última edição dele e abre a mudança ali. */
+const Diffs = createContext<{ pedido: { evento: number; vez: number } | null }>({ pedido: null });
 
 function Diff({ linhas }: { linhas: Linha[] }) {
   return <pre className="cv-diff">{linhas.map((l, i) => <div key={i} className={l.tipo === "+" ? "mais" : l.tipo === "-" ? "menos" : ""}><span>{l.tipo}</span>{l.linha}</div>)}</pre>;
@@ -196,24 +217,32 @@ function Stat({ linhas }: { linhas?: Linha[] }) {
   return <span className="cv-diffstat">{mais > 0 && <b className="mais">+{mais}</b>} {menos > 0 && <b className="menos">−{menos}</b>}</span>;
 }
 
-function ItemFerramenta({ e }: { e: Ferramenta }) {
-  const diffs = useContext(Diffs);
+function ItemFerramenta({ e, i }: { e: Ferramenta; i: number }) {
+  const { pedido } = useContext(Diffs);
   const [aberto, setAberto] = useState(false);
-  const aoLado = diffs.aoLado && !!e.diff && !!e.arquivo;
-  const destacado = aoLado && diffs.aberto === e.arquivo;
+  const [destacado, setDestacado] = useState(false);
+  const caixa = useRef<HTMLDivElement>(null);
+  // pedido da lista de arquivos: abre, rola até aqui e pisca o contorno
+  useEffect(() => {
+    if (pedido?.evento !== i) return;
+    setAberto(true);
+    setDestacado(true);
+    requestAnimationFrame(() => caixa.current?.scrollIntoView({ behavior: "smooth", block: "center" }));
+    const t = setTimeout(() => setDestacado(false), 1600);
+    return () => clearTimeout(t);
+  }, [pedido, i]);
   const Icone = { ler: FileText, editar: Pencil, comando: SquareTerminal, buscar: Search, mcp: Sparkles }[e.tipo];
   const temCorpo = !!(e.diff || e.saida);
   return (
-    <div className={`cv-ferramenta ${e.estado}${destacado ? " destacado" : ""}`}>
-      <button className="cv-ferr-linha" title={aoLado ? "Ver a mudança ao lado" : undefined}
-        onClick={() => aoLado ? diffs.abrir(e.arquivo!) : temCorpo && setAberto(!aberto)}>
+    <div ref={caixa} className={`cv-ferramenta ${e.estado}${destacado ? " destacado" : ""}`}>
+      <button className="cv-ferr-linha" onClick={() => temCorpo && setAberto(!aberto)}>
         <span className="cv-ferr-icone">{e.estado === "rodando" ? <Loader2 size={13} className="gira" /> : <Icone size={13} />}</span>
         <span className="cv-ferr-titulo">{e.titulo}</span>
         {e.detalhe && <span className="cv-ferr-detalhe">{e.detalhe}</span>}
         {e.diff && <Stat linhas={e.diff} />}
-        {aoLado ? <ChevronRight size={13} className="cv-ao-lado" /> : temCorpo && (aberto ? <ChevronDown size={13} /> : <ChevronRight size={13} />)}
+        {temCorpo && (aberto ? <ChevronDown size={13} /> : <ChevronRight size={13} />)}
       </button>
-      {aberto && !aoLado && e.diff && <Diff linhas={e.diff} />}
+      {aberto && e.diff && <Diff linhas={e.diff} />}
       {aberto && e.saida && <pre className="cv-saida">{e.saida}</pre>}
     </div>
   );
@@ -253,7 +282,38 @@ function Pergunta({ e }: { e: Extract<Evento, { t: "pergunta" }> }) {
   );
 }
 
-function MostrarEvento({ e }: { e: Evento }) {
+/** Tudo o que um agente faz entre duas mensagens do Paulo (ou uma troca) vira um bloco só, com o nome dele em cima,
+ *  fundo tingido e a barrinha na cor dele descendo do ícone. */
+type Grupo = { t: "solto"; e: Evento; i: number } | { t: "bloco"; agente: AgenteId; hora?: string; itens: { e: Evento; i: number }[] };
+function agrupar(eventos: Evento[], inicial: AgenteId): Grupo[] {
+  const grupos: Grupo[] = [];
+  let atual = inicial;
+  eventos.forEach((e, i) => {
+    if (e.t === "usuario" || e.t === "troca") {
+      if (e.t === "troca") atual = e.para;
+      grupos.push({ t: "solto", e, i });
+      return;
+    }
+    if (e.t === "agente") atual = e.agente;
+    const ultimo = grupos[grupos.length - 1];
+    if (ultimo?.t === "bloco" && ultimo.agente === atual) ultimo.itens.push({ e, i });
+    else grupos.push({ t: "bloco", agente: atual, itens: [{ e, i }] });
+    const bloco = grupos[grupos.length - 1] as Extract<Grupo, { t: "bloco" }>;
+    if (!bloco.hora && e.t === "agente") bloco.hora = e.hora;
+  });
+  return grupos;
+}
+
+function Bloco({ agente, hora, children }: { agente: AgenteId; hora?: string; children: React.ReactNode }) {
+  return (
+    <div className={`cv-bloco ag-${agente}`}>
+      <div className="cv-autor"><Selo agente={agente} /> <b>{AGENTES[agente].nome}</b> {hora && <span className="cv-fraco">{hora}</span>}</div>
+      {children}
+    </div>
+  );
+}
+
+function MostrarEvento({ e, i }: { e: Evento; i: number }) {
   switch (e.t) {
     case "usuario":
       return (
@@ -265,13 +325,12 @@ function MostrarEvento({ e }: { e: Evento }) {
     case "agente":
       return (
         <div className="cv-msg cv-agente-msg">
-          <div className="cv-autor"><Selo agente={e.agente} /> <b>{AGENTES[e.agente].nome}</b> <span className="cv-fraco">{e.hora}</span></div>
           {e.pensamento && <Pensamento texto={e.pensamento} />}
           <Markdown texto={e.texto} />
         </div>
       );
     case "ferramenta":
-      return <ItemFerramenta e={e} />;
+      return <ItemFerramenta e={e} i={i} />;
     case "plano":
       return <div className="cv-evento-plano"><ListChecks size={13} /> {e.resumo}</div>;
     case "troca":
@@ -424,8 +483,8 @@ function useLargura(chave: string, padrao: number, min: number, max: number) {
     e.preventDefault();
     const x0 = e.clientX, l0 = l;
     const mover = (ev: MouseEvent) => setL(Math.min(max, Math.max(min, l0 + sinal * (ev.clientX - x0))));
-    const soltar = () => { window.removeEventListener("mousemove", mover); window.removeEventListener("mouseup", soltar); document.body.classList.remove("cv-arrastando"); };
-    document.body.classList.add("cv-arrastando");
+    const soltar = () => { window.removeEventListener("mousemove", mover); window.removeEventListener("mouseup", soltar); document.body.classList.remove("redimensionando"); };
+    document.body.classList.add("redimensionando");
     window.addEventListener("mousemove", mover);
     window.addEventListener("mouseup", soltar);
   };
@@ -453,7 +512,7 @@ export function Prototipo() {
     window.addEventListener("resize", medir);
     return () => { ro.disconnect(); window.removeEventListener("resize", medir); };
   }, []);
-  const [agente, setAgente] = useState<AgenteId>("codex");
+  const [agente, setAgente] = useState<AgenteId>("antigravity");
   const [eventos, setEventos] = useState<Evento[]>(EVENTOS);
   const [trabalhando, setTrabalhando] = useState(true);
   const rolagem = useRef<HTMLDivElement>(null);
@@ -461,11 +520,11 @@ export function Prototipo() {
   const [lDir, arrastarDir] = useLargura("proto.lDir", 280, 220, 480);
   // arquivos mudados na conversa (o último diff de cada um) e o que está aberto na barra da direita
   const arquivos = useMemo(() => {
-    const m = new Map<string, Linha[]>();
-    for (const e of eventos) if (e.t === "ferramenta" && e.arquivo && e.diff) m.set(e.arquivo, e.diff);
-    return [...m].map(([arquivo, diff]) => ({ arquivo, diff }));
+    const m = new Map<string, { diff: Linha[]; evento: number }>();
+    eventos.forEach((e, i) => { if (e.t === "ferramenta" && e.arquivo && e.diff) m.set(e.arquivo, { diff: e.diff, evento: i }); });
+    return [...m].map(([arquivo, v]) => ({ arquivo, ...v }));
   }, [eventos]);
-  const [arqAberto, setArqAberto] = useState<string | null>(null);
+  const [pedido, setPedido] = useState<{ evento: number; vez: number } | null>(null);
   const largo = modo === "expandido" || (modo === "auto" && fracao >= 2 / 3 - 0.01);
   useEffect(() => { document.documentElement.dataset.tema = tema; localStorage.setItem("proto.tema", tema); }, [tema]);
   useEffect(() => { rolagem.current?.scrollTo({ top: 1e9 }); }, [eventos.length]);
@@ -478,7 +537,7 @@ export function Prototipo() {
   const enviar = (texto: string) => {
     setEventos((ev) => [...ev, { t: "usuario", texto, hora: "10:05" }]);
     setTrabalhando(true);
-    setTimeout(() => setEventos((ev) => [...ev, { t: "agente", agente, hora: "10:05", texto: "Feito: o **total do mês** fica em destaque em cima da tabela. Marquei a tarefa 3 como concluída." }]), 900);
+    setTimeout(() => setEventos((ev) => [...ev, { t: "agente", agente, hora: "10:05", texto: "Feito: o **total do mês** fica em destaque em cima da tabela. Marquei a tarefa 4 como concluída." }]), 900);
   };
 
   return (
@@ -535,14 +594,31 @@ export function Prototipo() {
           </header>
           <div className="cv-rolagem" ref={rolagem}>
             <div className="cv-fio">
-              <Diffs.Provider value={{ aoLado: largo, aberto: arqAberto, abrir: setArqAberto }}>
-                {eventos.map((e, i) => <MostrarEvento key={i} e={e} />)}
+              <Diffs.Provider value={{ pedido }}>
+                {(() => {
+                  const grupos = agrupar(eventos, "claude");
+                  const fim = grupos[grupos.length - 1];
+                  const continua = fim?.t === "bloco" && fim.agente === agente;
+                  const trab = trabalhando && (
+                    <div className="cv-trabalhando"><span className="pontos"><i /><i /><i /></span> trabalhando na tarefa 4…
+                      <button className="cv-parar" onClick={() => setTrabalhando(false)}><Square size={10} fill="currentColor" /> Parar</button>
+                    </div>
+                  );
+                  return (
+                    <>
+                      {grupos.map((g, k) => g.t === "solto"
+                        ? <MostrarEvento key={g.i} e={g.e} i={g.i} />
+                        : (
+                          <Bloco key={`b${g.itens[0].i}`} agente={g.agente} hora={g.hora}>
+                            {g.itens.map(({ e, i }) => <MostrarEvento key={i} e={e} i={i} />)}
+                            {k === grupos.length - 1 && continua && trab}
+                          </Bloco>
+                        ))}
+                      {!continua && trab && <Bloco agente={agente}>{trab}</Bloco>}
+                    </>
+                  );
+                })()}
               </Diffs.Provider>
-              {trabalhando && (
-                <div className="cv-trabalhando"><Selo agente={agente} tamanho={16} /> <span className="pontos"><i /><i /><i /></span> trabalhando na tarefa 3…
-                  <button className="cv-parar" onClick={() => setTrabalhando(false)}><Square size={10} fill="currentColor" /> Parar</button>
-                </div>
-              )}
             </div>
           </div>
           <div className="cv-base">
@@ -558,14 +634,12 @@ export function Prototipo() {
             <div className="cv-lateral-secao">
               <div className="cv-lista-rotulo">Arquivos mudados · {arquivos.length}</div>
               {arquivos.map((a) => (
-                <div key={a.arquivo} className={`cv-arq-caixa${arqAberto === a.arquivo ? " aberto" : ""}`}>
-                  <button className="cv-arq" onClick={() => setArqAberto(arqAberto === a.arquivo ? null : a.arquivo)}>
-                    {arqAberto === a.arquivo ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                    <span className="nome">{a.arquivo}</span>
-                    <Stat linhas={a.diff} />
-                  </button>
-                  {arqAberto === a.arquivo && <Diff linhas={a.diff} />}
-                </div>
+                <button key={a.arquivo} className="cv-arq" title="Ver a mudança no chat"
+                  onClick={() => setPedido((p) => ({ evento: a.evento, vez: (p?.vez ?? 0) + 1 }))}>
+                  <Pencil size={12} />
+                  <span className="nome">{a.arquivo}</span>
+                  <Stat linhas={a.diff} />
+                </button>
               ))}
             </div>
           </aside>

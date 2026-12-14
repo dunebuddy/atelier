@@ -16,8 +16,8 @@ import { Formulario } from "./Formulario";
 import { BANCADA_DA_JANELA } from "../../janela";
 import { notificar } from "../../notificacoes";
 import { atender } from "../../agentes";
-import { abrir, avisar, falhou, lerBase64, quando } from "../../ui";
-import { BotaoDitado } from "../Ditado";
+import { abrir, avisar, falhou, ler, lerBase64, quando } from "../../ui";
+import { BotaoDitado, useCampoDitado } from "../Ditado";
 import { Marca } from "../Marca";
 import { combinacao } from "../../atalhos";
 import { AGENTES, IDS, nomeDo, Selo, type AgenteId } from "./agentes";
@@ -1040,6 +1040,9 @@ function useMencoes(id: number, busca: string | null) {
   return l;
 }
 
+/** até quantas linhas a caixa da conversa cresce antes da rolagem (Configurações → Conversa) */
+export const LINHAS_PADRAO = 20;
+
 function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
   meta: Meta; mandar: (d: Record<string, unknown>) => void; rascunho: string; setRascunho: (t: string) => void;
   caixa: React.RefObject<HTMLTextAreaElement | null>;
@@ -1047,6 +1050,23 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
   const [anexos, setAnexos] = useState<Anexo[]>([]);
   const [sel, setSel] = useState(0);
   const agente = meta.conversa.agente;
+  // ditando: a caixa mostra o texto que vai saindo e fica só de leitura até o fim
+  const ditado = useCampoDitado(rascunho);
+  // a caixa cresce com o texto até o limite de linhas (Configurações → Conversa), sem passar de 60% da conversa
+  useEffect(() => {
+    const c = caixa.current;
+    if (!c) return;
+    const linhas = ler<number>("conversa.linhas", LINHAS_PADRAO);
+    const st = getComputedStyle(c);
+    const linha = parseFloat(st.lineHeight) || 21;
+    const sobra = parseFloat(st.paddingTop) + parseFloat(st.paddingBottom);
+    const conversa = c.closest(".cv-tela")?.clientHeight ?? window.innerHeight;
+    const max = Math.max(linha * 2 + sobra, Math.min(linhas * linha + sobra, conversa * 0.6));
+    c.style.height = "auto";
+    c.style.height = `${Math.min(c.scrollHeight, max)}px`;
+    c.style.overflowY = c.scrollHeight > max ? "auto" : "hidden";
+    if (ditado.ditando) c.scrollTop = c.scrollHeight;
+  }, [ditado.mostrado, ditado.ditando, caixa]);
   const comandos = meta.estado.comandos ?? [];
   // "/" no começo: os comandos que o agente anuncia
   const barra = /^\/(\S*)$/.exec(rascunho);
@@ -1132,11 +1152,12 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
         </div>
       )}
       <textarea
-        ref={caixa} rows={2} value={rascunho} onPaste={colar}
+        ref={caixa} rows={2} value={ditado.mostrado} readOnly={ditado.ditando} className={ditado.ditando ? "ditando" : undefined} onPaste={colar}
         onChange={(e) => { setRascunho(e.target.value); setSel(0); setCursor(e.target.selectionStart); setSemMencao(false); }}
         onSelect={(e) => setCursor((e.target as HTMLTextAreaElement).selectionStart)}
         placeholder={ocupado ? `Escreva: vai para a fila do ${nomeDo(agente)}…` : `Fale com o ${nomeDo(agente)}…  ( / comandos, @ arquivos e documentos )`}
         onKeyDown={(e) => {
+          if (ditado.ditando) return;
           if (listaAberta) {
             if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); setSel((s) => (s + (e.key === "ArrowDown" ? 1 : -1) + mencoes.length) % mencoes.length); return; }
             if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) { e.preventDefault(); citar(mencoes[Math.min(sel, mencoes.length - 1)]); return; }
@@ -1174,7 +1195,7 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
           <ListChecks size={12} /> {meta.estado.planejar ? "Planejar" : "Fazer"}
         </button>
         <span style={{ flex: 1 }} />
-        <BotaoDitado titulo={`Ditar (${combinacao("ditar")}; segure para falar). Diga “enviar” no fim para mandar`} aoTexto={(t) => {
+        <BotaoDitado titulo={`Ditar (${combinacao("ditar")}; segure para falar). Diga “enviar” no fim para mandar`} aoParcial={ditado.aoParcial} aoTexto={(t) => {
           // a palavra "enviar" no fim do ditado manda a mensagem
           const m = /^(.*?)[\s,.]*\benvia(r)?[.!]?\s*$/is.exec(t);
           const junto = (x: string) => (rascunho.trim() ? `${rascunho.trimEnd()} ${x}` : x);

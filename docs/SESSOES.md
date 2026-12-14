@@ -1056,3 +1056,14 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
   contêiner precisa `dbus-run-session` e `WEBKIT_DISABLE_COMPOSITING_MODE=1`, senão o WebKit trava ao subir.
   Passou em Ubuntu 24.04, Fedora 43 e Arch.
 - Parada: saiu na **0.2.47**.
+
+## 2026-12-14 (depois da 0.2.47) — retorno do ditado (#21, #22, #23)
+- #21: enquanto grava, um aviso meio transparente no meio da parte de baixo da tela mostra o espectro da voz
+  (`AnalyserNode` em `gravar`, `niveis(n)`; `AvisoGravando` em `Ditado.tsx`, num portal).
+- #22: `useCampoDitado` + `aoParcial`: o campo fica só de leitura durante o ditado e mostra o texto do streaming
+  enquanto sai; no fim entra o texto final. Vale para a conversa, o Comando e a Captura.
+- #23: a caixa da conversa cresce até N linhas (Configurações → Conversa, padrão 20; `atelier.conversa.linhas` no
+  localStorage), sem passar de 60% da altura da conversa.
+- Conferido no Firefox com microfone falso (`media.navigator.streams.fake`). O parcial do streaming não foi
+  testado com o modelo de verdade (790 MB).
+- Parada: na master, sem versão.

@@ -5,7 +5,7 @@ import { bate, combinacao } from "../atalhos";
 import * as P from "../painel";
 import { janelaAtiva, rotaDe } from "../painel";
 import { abrir, avisar, guardar, ler, Rota } from "../ui";
-import { BotaoDitado } from "./Ditado";
+import { BotaoDitado, useCampoDitado } from "./Ditado";
 import * as W from "../workspaces";
 
 /** Pedido que chega para a tela pelo websocket (do MCP ou do Comando). Veja ACOES_TELA em core/src/api.rs. */
@@ -109,6 +109,7 @@ interface Troca {
 export function ComandoAgente({ descricao }: { descricao: string }) {
   const [aberto, setAberto] = useState(false);
   const [texto, setTexto] = useState("");
+  const ditado = useCampoDitado(texto);
   const [conversa, setConversa] = useState<Troca[]>(() => ler<Troca[]>("comando.conversa", []));
   const [agentes, setAgentes] = useState<AgenteCli[] | null>(null);
   const [agente, setAgente] = useState<string>(() => ler("comando.agente", ""));
@@ -160,7 +161,7 @@ export function ComandoAgente({ descricao }: { descricao: string }) {
     if (!c) return;
     c.style.height = "auto";
     c.style.height = `${Math.min(c.scrollHeight, 220)}px`;
-  }, [texto, aberto]);
+  }, [ditado.mostrado, aberto]);
 
   const enviar = async () => {
     const pedido = texto.trim();
@@ -188,6 +189,7 @@ export function ComandoAgente({ descricao }: { descricao: string }) {
   };
 
   const teclas = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (ditado.ditando) return;
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); enviar(); return; }
     // ↑ com a caixa vazia: traz o último pedido para editar e mandar de novo
     if (e.key === "ArrowUp" && !texto) {
@@ -255,15 +257,16 @@ export function ComandoAgente({ descricao }: { descricao: string }) {
           <div className="comando-entrada">
             <textarea
               ref={caixa}
-              className="campo"
+              className={`campo${ditado.ditando ? " ditando" : ""}`}
               rows={1}
-              value={texto}
+              value={ditado.mostrado}
+              readOnly={ditado.ditando}
               placeholder="Ex.: vai na bancada Firefly e cria um personagem chamado Kaylee, mecânica da nave…"
               onChange={(e) => setTexto(e.target.value)}
               onKeyDown={teclas}
               disabled={!agente}
             />
-            <BotaoDitado aoTexto={(t) => { setTexto((x) => (x.trim() ? `${x.trimEnd()} ${t}` : t)); caixa.current?.focus(); }} />
+            <BotaoDitado aoParcial={ditado.aoParcial} aoTexto={(t) => { setTexto((x) => (x.trim() ? `${x.trimEnd()} ${t}` : t)); caixa.current?.focus(); }} />
             <button className="btn primario" onClick={enviar} disabled={!texto.trim() || !!trabalhando || !agente}>Mandar</button>
           </div>
           <div className="comando-dica">

@@ -3,15 +3,16 @@
 import { useEffect, useState } from "react";
 import { Download, Loader2 } from "lucide-react";
 import type { Preferencias } from "../../api";
-import { avisar, falhou } from "../../ui";
+import { avisar, falhou, guardar, ler } from "../../ui";
 import { AGENTES, AgenteId, IDS, nomeDo, Selo } from "./agentes";
-import { apiConversa } from "./Conversa";
+import { apiConversa, LINHAS_PADRAO } from "./Conversa";
 
 type Situacao = Awaited<ReturnType<typeof apiConversa.agentes>>;
 
 export function SecaoConversa({ prefs, mudar }: { prefs: Preferencias; mudar: (d: Partial<Preferencias>) => void }) {
   const [situacao, setSituacao] = useState<Situacao | null>(null);
   const [baixando, setBaixando] = useState<string | null>(null);
+  const [linhas, setLinhas] = useState(() => ler<number>("conversa.linhas", LINHAS_PADRAO));
   useEffect(() => { apiConversa.agentes().then(setSituacao).catch(() => setSituacao([])); }, []);
   const baixar = async (id: string) => {
     setBaixando(id);
@@ -45,6 +46,14 @@ export function SecaoConversa({ prefs, mudar }: { prefs: Preferencias; mudar: (d
           );
         })}
       </div>
+      <h4>Caixa de mensagem</h4>
+      <p className="dica">A caixa cresce com o texto (digitando ou ditando) até este tamanho; passou disso, rola.</p>
+      <label className="ditado-tempo">
+        Cresce até
+        <select className="campo" value={linhas} onChange={(e) => { const n = Number(e.target.value); setLinhas(n); guardar("conversa.linhas", n); }}>
+          {[5, 10, 15, 20, 30, 40].map((n) => <option key={n} value={n}>{n} linhas{n === LINHAS_PADRAO ? " (padrão)" : ""}</option>)}
+        </select>
+      </label>
     </>
   );
 }

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Check, Download, Loader2, Mic, Square, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { bate, combinacao } from "../atalhos";
@@ -18,17 +19,38 @@ function useDitado() {
 
 const abrirConfig = () => window.dispatchEvent(new CustomEvent("atelier:config", { detail: "ditado" }));
 
+/** O texto do ditado junto do que já estava no campo (com um espaço entre os dois). */
+export const juntarDitado = (x: string, t: string) => (!t ? x : x.trim() ? `${x.trimEnd()} ${t}` : t);
+
+/**
+ * O campo de um microfone: enquanto o ditado roda, o campo fica só de leitura e mostra o texto que já saiu (no
+ * streaming, vai aparecendo enquanto você fala); ao terminar, o texto final entra pelo `aoTexto` do botão.
+ * Uso: `value={c.mostrado}`, `readOnly={c.ditando}` no campo e `aoParcial={c.aoParcial}` no `BotaoDitado`.
+ */
+export function useCampoDitado(texto: string) {
+  const [parcial, setParcial] = useState<string | null>(null);
+  return { ditando: parcial !== null, mostrado: parcial === null ? texto : juntarDitado(texto, parcial), aoParcial: setParcial };
+}
+
 /**
  * Microfone: clique para falar, clique de novo para parar; o texto vai para `aoTexto`. Sem modelo baixado e escolhido,
- * avisa e leva às Configurações. Esc cancela a gravação.
+ * avisa e leva às Configurações. Esc cancela a gravação. Com `aoParcial`, o campo acompanha o ditado (ver
+ * `useCampoDitado`): "" quando começa, o texto que já saiu (streaming), e null quando acaba. Enquanto grava, um aviso
+ * na parte de baixo da tela mostra o espectro da voz, para saber que o microfone está pegando.
  */
-export function BotaoDitado({ aoTexto, titulo = "Ditar por voz" }: { aoTexto: (t: string) => void; titulo?: string }) {
+export function BotaoDitado({ aoTexto, aoParcial, titulo = "Ditar por voz" }: { aoTexto: (t: string) => void; aoParcial?: (t: string | null) => void; titulo?: string }) {
   useDitado();
   const [fase, setFase] = useState<"parado" | "gravando" | "transcrevendo">("parado");
   const botao = useRef<HTMLButtonElement>(null);
-  const gravacao = useRef<Awaited<ReturnType<typeof D.gravar>> | null>(null);
-  // streaming: o texto que já saiu enquanto você fala (aparece ao lado do microfone) e a fila de envio do áudio
-  const [parcial, setParcial] = useState("");
+  const gravacao = useRef<D.Gravacao | null>(null);
+  // streaming: o texto que já saiu enquanto você fala (vai para o campo, ou aparece ao lado do microfone) e a fila
+  // de envio do áudio
+  const [parcial, setParcialEstado] = useState("");
+  const parcialRef = useRef("");
+  const avisarCampo = useRef(aoParcial);
+  avisarCampo.current = aoParcial;
+  const setParcial = (t: string) => { parcialRef.current = t; setParcialEstado(t); avisarCampo.current?.(t); };
+  const acabou = () => { parcialRef.current = ""; setParcialEstado(""); avisarCampo.current?.(null); };
   const envio = useRef<{ buffer: Float32Array[]; tam: number; fila: Promise<unknown> } | null>(null);
 
   useEffect(() => {
@@ -39,12 +61,15 @@ export function BotaoDitado({ aoTexto, titulo = "Ditar por voz" }: { aoTexto: (t
       gravacao.current?.cancelar();
       gravacao.current = null;
       envio.current = null;
-      setParcial("");
+      acabou();
       setFase("parado");
     };
     window.addEventListener("keydown", f, true);
     return () => window.removeEventListener("keydown", f, true);
   }, [fase]);
+
+  // saiu da tela no meio do ditado: solta o microfone
+  useEffect(() => () => { gravacao.current?.cancelar(); }, []);
 
   const clicar = async () => {
     if (fase === "transcrevendo") return;
@@ -64,16 +89,18 @@ export function BotaoDitado({ aoTexto, titulo = "Ditar por voz" }: { aoTexto: (t
           await stream.fila;
           t = await D.terminarStreaming();
         } else {
-          if (audio.length < 16000 * 0.3) { setFase("parado"); return; }
+          if (audio.length < 16000 * 0.3) { acabou(); setFase("parado"); return; }
           t = await D.transcrever(audio);
         }
+        // o parcial sai e o texto final entra no lugar (o campo junta com o que já tinha)
+        acabou();
         if (t) aoTexto(t);
         else avisar("Não entendi nada. Tente falar mais perto do microfone.");
       } catch (e) {
         falhou(e);
       } finally {
+        acabou();
         setFase("parado");
-        setParcial("");
       }
       return;
     }
@@ -87,7 +114,6 @@ export function BotaoDitado({ aoTexto, titulo = "Ditar por voz" }: { aoTexto: (t
         // streaming: junta ~0,5 s de áudio e manda; o texto que volta aparece na hora
         const s = { buffer: [] as Float32Array[], tam: 0, fila: D.comecarStreaming() as Promise<unknown> };
         envio.current = s;
-        setParcial("");
         s.fila.catch(falhou);
         gravacao.current = await D.gravar((p) => {
           if (envio.current !== s) return;
@@ -98,16 +124,19 @@ export function BotaoDitado({ aoTexto, titulo = "Ditar por voz" }: { aoTexto: (t
           s.buffer = [];
           s.tam = 0;
           s.fila = s.fila.then(() => D.enviarStreaming(audio)).then((novo) => {
-            if (novo && envio.current === s) setParcial((t) => (t + novo).replace(/^\s+/, ""));
+            if (novo && envio.current === s) setParcial((parcialRef.current + novo).replace(/^\s+/, ""));
           }).catch(() => {});
         });
+        setParcial("");
         setFase("gravando");
         return;
       }
       gravacao.current = await D.gravar();
+      setParcial("");
       setFase("gravando");
       D.preparar(); // carrega o modelo enquanto você fala
     } catch (e) {
+      acabou();
       falhou(`Não consegui usar o microfone: ${e instanceof Error ? e.message : e}`);
     }
   };
@@ -127,7 +156,7 @@ export function BotaoDitado({ aoTexto, titulo = "Ditar por voz" }: { aoTexto: (t
 
   return (
     <>
-    {parcial && <span className="ditado-parcial" title={parcial}>{parcial.length > 60 ? `…${parcial.slice(-60)}` : parcial}</span>}
+    {parcial && !aoParcial && <span className="ditado-parcial" title={parcial}>{parcial.length > 60 ? `…${parcial.slice(-60)}` : parcial}</span>}
     <button
       type="button"
       ref={botao}
@@ -137,7 +166,53 @@ export function BotaoDitado({ aoTexto, titulo = "Ditar por voz" }: { aoTexto: (t
     >
       {fase === "transcrevendo" ? <Loader2 size={15} className="girando" /> : fase === "gravando" ? <Square size={13} /> : <Mic size={15} />}
     </button>
+    {fase !== "parado" && createPortal(<AvisoGravando fase={fase} gravacao={gravacao} />, botao.current?.ownerDocument.body ?? document.body)}
     </>
+  );
+}
+
+const FAIXAS = 28;
+
+/** O aviso no meio da parte de baixo da tela enquanto grava: o espectro da voz (mexe quando o microfone pega). */
+function AvisoGravando({ fase, gravacao }: { fase: "gravando" | "transcrevendo"; gravacao: React.RefObject<D.Gravacao | null> }) {
+  const tela = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    const c = tela.current;
+    if (!c) return;
+    const dpr = window.devicePixelRatio || 1;
+    const w = c.clientWidth, h = c.clientHeight;
+    c.width = Math.round(w * dpr);
+    c.height = Math.round(h * dpr);
+    const g = c.getContext("2d")!;
+    g.scale(dpr, dpr);
+    const cor = getComputedStyle(c).color;
+    const passo = w / FAIXAS, larg = Math.max(2, passo * 0.55);
+    let quadro = 0;
+    const desenhar = () => {
+      const n = fase === "gravando" ? gravacao.current?.niveis(FAIXAS) : null;
+      g.clearRect(0, 0, w, h);
+      g.fillStyle = cor;
+      for (let i = 0; i < FAIXAS; i++) {
+        // parado (transcrevendo) ou silêncio: um tracinho; falando: a barra sobe a partir do meio
+        const v = n ? n[i] : 0;
+        const alt = Math.max(3, v * h);
+        const x = i * passo + (passo - larg) / 2;
+        g.globalAlpha = 0.45 + 0.55 * v;
+        g.beginPath();
+        g.roundRect(x, (h - alt) / 2, larg, alt, larg / 2);
+        g.fill();
+      }
+      quadro = requestAnimationFrame(desenhar);
+    };
+    desenhar();
+    return () => cancelAnimationFrame(quadro);
+  }, [fase, gravacao]);
+  return (
+    <div className={`ditado-aviso ${fase}`} role="status">
+      <span className="ditado-aviso-ponto" />
+      <canvas ref={tela} className="ditado-espectro" />
+      <span className="ditado-aviso-texto">{fase === "gravando" ? <>Ouvindo · <kbd>Esc</kbd> cancela</> : "Transcrevendo…"}</span>
+    </div>
   );
 }
 

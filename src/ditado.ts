@@ -270,7 +270,14 @@ function reamostrar(x: Float32Array, taxa: number): Float32Array {
   return y;
 }
 
-export async function gravar(aoPedaco?: (p: Float32Array) => void): Promise<{ parar: () => Promise<Float32Array>; cancelar: () => void }> {
+export interface Gravacao {
+  parar: () => Promise<Float32Array>;
+  cancelar: () => void;
+  /** a voz agora, em `n` faixas de 0 a 1 (do grave ao agudo, até 4 kHz): é o espectro que aparece enquanto grava */
+  niveis: (n: number) => number[];
+}
+
+export async function gravar(aoPedaco?: (p: Float32Array) => void): Promise<Gravacao> {
   const fluxo = await abrirMicrofone();
   // o modelo quer 16 kHz; o WebKitGTK pode não aceitar escolher a taxa: aí grava na do sistema e converte
   let ctx: AudioContext;
@@ -287,7 +294,29 @@ export async function gravar(aoPedaco?: (p: Float32Array) => void): Promise<{ pa
   };
   fonte.connect(proc);
   proc.connect(ctx.destination);
+  const analisador = ctx.createAnalyser();
+  analisador.fftSize = 512;
+  analisador.smoothingTimeConstant = 0.55;
+  analisador.minDecibels = -85;
+  analisador.maxDecibels = -20;
+  fonte.connect(analisador);
+  const freq = new Uint8Array(analisador.frequencyBinCount);
+  // a voz mora até uns 4 kHz; o que passa disso quase não mexe
+  const ultimo = Math.max(8, Math.min(freq.length, Math.round(4000 / (taxa / analisador.fftSize))));
+  const niveis = (n: number) => {
+    analisador.getByteFrequencyData(freq);
+    const r: number[] = [];
+    for (let i = 0; i < n; i++) {
+      // faixas mais estreitas no grave (onde a voz tem mais energia), mais largas no agudo
+      const de = Math.floor(1 + (ultimo - 1) * (i / n) ** 1.6), ate = Math.max(de + 1, Math.floor(1 + (ultimo - 1) * ((i + 1) / n) ** 1.6));
+      let m = 0;
+      for (let k = de; k < ate; k++) m = Math.max(m, freq[k]);
+      r.push(m / 255);
+    }
+    return r;
+  };
   const fechar = () => {
+    analisador.disconnect();
     proc.disconnect();
     fonte.disconnect();
     fluxo.getTracks().forEach((t) => t.stop());
@@ -303,6 +332,7 @@ export async function gravar(aoPedaco?: (p: Float32Array) => void): Promise<{ pa
       return audio;
     },
     cancelar: fechar,
+    niveis,
   };
 }
 

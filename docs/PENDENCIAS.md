@@ -7,7 +7,7 @@ pelo Paulo (o "á" no Fedora, a lista antiga de conferir no uso, o MCP no Comand
 faz sob demanda).
 
 ## Feito
-- **Na master, ainda sem versão** (2026-12-14) · Todas as issues abertas da conversa (#2, #3, #4, #8 a #14):
+- **0.2.44** (2026-12-14) · Todas as issues abertas da conversa (#2, #3, #4, #8 a #14):
   - **Desfazer** o que o agente mudou nos arquivos: o turno inteiro (rodapé do turno) ou um arquivo (lista de
     arquivos mudados); o agente fica sabendo na mensagem seguinte. (#11)
   - **Planejar**, opcional (o padrão continua fazer direto): o agente planeja, o plano aparece num cartão para

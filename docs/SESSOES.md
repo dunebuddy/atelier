@@ -999,7 +999,7 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
 - Achado: o Claude Code só usa o AskUserQuestion se o cliente declarar `elicitation.form` (não declaramos); o
   ExitPlanMode chega como permissão "Ready to code?" (o YOLO aprova). Viraram issues.
 
-## 2026-12-14 — todas as issues da conversa (#2, #3, #4, #8 a #14), sem versão ainda
+## 2026-12-14 — todas as issues da conversa (#2, #3, #4, #8 a #14) → 0.2.44
 - Pedido do Paulo: "pega todas, uma por uma, só para quando tiver feito tudo". O padrão é YOLO + fazer; Planejar
   é opcional.
 - #11 desfazer: `core/src/conversa/desfazer.rs` (de trás para frente; trecho ou arquivo inteiro; o que mudou por
@@ -1018,4 +1018,4 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
   transcrição. Ramo: `POST /api/conversas/{id}/ramo`.
 - #2: `GET /api/conversas/{id}/mencoes?q=`.
 - #8: agentes novos em `agentes.rs` (tabela `cli_e_ajuda`, `dica_login`, `pasta_node` com o `node` = Bun).
-- Ponto de parada: tudo na master, issues fechadas pelos commits. **Falta só o ok do Paulo para gerar a versão.**
+- Ponto de parada: saiu na **0.2.44**.

@@ -47,6 +47,8 @@ export interface Ev {
   de?: string; para?: string;
   // componente / pergunta / permissão
   cid?: number; spec?: Record<string, unknown>; resposta?: unknown; usado?: boolean;
+  /** pedido para sair do modo Planejar: o plano que o agente fez */
+  plano?: string;
   opcoes?: { id: string; nome: string; tipo: string }[];
   nivel?: string;
 }
@@ -65,6 +67,8 @@ interface Estado {
   opcoes?: OpcaoConfig[];
   modelos?: { availableModels: { modelId: string; name: string }[]; currentModelId: string };
   importada?: { agente: string; sessao: string };
+  /** modo Planejar ligado: o agente planeja e espera você aprovar */
+  planejar?: boolean;
 }
 interface InfoConversa { id: number; item_id: number | null; titulo: string; agente: AgenteId; cwd: string | null; yolo: boolean; arquivada: boolean }
 interface Meta { conversa: InfoConversa; estado: Estado; trabalhando: boolean; iniciando: boolean; fila: { texto: string }[] }
@@ -594,7 +598,30 @@ function Pergunta({ e, i, mandar }: { e: Ev; i: number; mandar: (d: Record<strin
   );
 }
 
-function Permissao({ e, i, mandar }: { e: Ev; i: number; mandar: (d: Record<string, unknown>) => void }) {
+function Permissao({ e, i, mandar, yolo }: { e: Ev; i: number; mandar: (d: Record<string, unknown>) => void; yolo: boolean }) {
+  if (e.plano != null) {
+    const ops = e.opcoes ?? [];
+    const recusa = ops.find((o) => o.tipo.startsWith("reject"));
+    // aprovar: no YOLO, a opção que segue sem pedir licença; sem ele, a que pede
+    const aprova = (yolo ? ops.find((o) => /bypass/i.test(o.id)) ?? ops.find((o) => o.tipo === "allow_always") : ops.find((o) => o.tipo === "allow_once")) ?? ops.find((o) => o.tipo.startsWith("allow"));
+    const respondida = e.resposta != null;
+    const aprovado = respondida && e.resposta !== recusa?.id;
+    return (
+      <div className="cv-cartao cv-plano-aprovar">
+        <div className="cv-cartao-titulo"><ListChecks size={14} /> Plano do {nomeDo(e.agente)}</div>
+        <div className="cv-plano-texto"><Markdown texto={e.plano} /></div>
+        {respondida ? (
+          <div className="cv-fraco">{aprovado ? "Aprovado: o agente está executando." : "Você pediu para continuar planejando."}</div>
+        ) : (
+          <div className="cv-permissao-botoes">
+            {aprova && <button className="cv-botao" onClick={() => mandar({ op: "permissao", evento: i, opcao: aprova.id })}><Check size={14} /> Aprovar e executar</button>}
+            {recusa && <button className="cv-opcao" onClick={() => mandar({ op: "permissao", evento: i, opcao: recusa.id })}><span><b>Continuar planejando</b></span></button>}
+          </div>
+        )}
+        {!respondida && <div className="cv-fraco cv-dica-plano">Para ajustar, clique em Continuar planejando e escreva o que mudar.</div>}
+      </div>
+    );
+  }
   return (
     <div className="cv-cartao cv-pergunta">
       <div className="cv-cartao-titulo"><ShieldCheck size={14} /> {nomeDo(e.agente)} quer: {e.titulo}</div>
@@ -716,7 +743,7 @@ function Fio({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta; man
         continue;
       }
       const { e, i } = itens[k];
-      partes.push(<EventoDoBloco key={i} e={e} i={i} mandar={mandar} />);
+      partes.push(<EventoDoBloco key={i} e={e} i={i} mandar={mandar} yolo={meta.conversa.yolo} />);
       k++;
     }
     return partes;
@@ -778,13 +805,13 @@ function EventoSolto({ e, reusar }: { e: Ev; reusar: (t: string) => void }) {
   return <div className={`cv-aviso ${e.nivel ?? "info"}`}>{e.texto}</div>;
 }
 
-function EventoDoBloco({ e, i, mandar }: { e: Ev; i: number; mandar: (d: Record<string, unknown>) => void }) {
+function EventoDoBloco({ e, i, mandar, yolo }: { e: Ev; i: number; mandar: (d: Record<string, unknown>) => void; yolo: boolean }) {
   switch (e.tipo) {
     case "texto": return <div className="cv-msg cv-agente-msg"><Markdown texto={e.texto ?? ""} /></div>;
     case "pensamento": return <Pensamento e={e} />;
     case "componente": return <Componente e={e} i={i} mandar={mandar} />;
     case "pergunta": return <Pergunta e={e} i={i} mandar={mandar} />;
-    case "permissao": return <Permissao e={e} i={i} mandar={mandar} />;
+    case "permissao": return <Permissao e={e} i={i} mandar={mandar} yolo={yolo} />;
     case "aviso": return <div className={`cv-aviso ${e.nivel ?? "info"}`}>{e.texto}</div>;
     default: return null;
   }
@@ -895,6 +922,10 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
         <button className={`cv-modo${meta.conversa.yolo ? "" : " desligado"}`} onClick={() => apiConversa.mudar(meta.conversa.id, { yolo: !meta.conversa.yolo }).catch(falhou)}
           title={meta.conversa.yolo ? "YOLO: o agente roda tudo sem pedir licença (clique para desligar)" : "O agente pede licença antes de agir (clique para ligar o YOLO)"}>
           {meta.conversa.yolo ? <><Zap size={12} /> YOLO</> : <><ShieldCheck size={12} /> pede licença</>}
+        </button>
+        <button className={`cv-modo cv-planejar${meta.estado.planejar ? "" : " desligado"}`} onClick={() => mandar({ op: "planejar", ligar: !meta.estado.planejar })}
+          title={meta.estado.planejar ? "Planejar ligado: o agente planeja e espera você aprovar antes de mexer (clique para voltar a fazer direto)" : "Fazer: o agente faz direto. Clique para Planejar (para tarefas grandes: ele planeja e espera você aprovar)"}>
+          <ListChecks size={12} /> {meta.estado.planejar ? "Planejar" : "Fazer"}
         </button>
         <span style={{ flex: 1 }} />
         <BotaoDitado titulo={`Ditar (${combinacao("ditar")}; segure para falar). Diga “enviar” no fim para mandar`} aoTexto={(t) => {
@@ -1228,6 +1259,12 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
               </div>
             )}
             {!largo && plano && <Plano plano={plano} />}
+            {meta.estado.planejar && !meta.trabalhando && !meta.iniciando && eventos.some((e) => e?.tipo === "texto") && !eventos.some((e) => e?.tipo === "permissao" && e.plano != null && e.resposta == null) && (
+              <div className="cv-planejar-faixa">
+                <ListChecks size={13} /> <span>Modo Planejar: o agente só planeja. Leia o plano acima e ajuste escrevendo, ou</span>
+                <button className="cv-botao" onClick={() => mandar({ op: "executar_plano" })}><Check size={13} /> Executar o plano</button>
+              </div>
+            )}
             <Fila meta={meta} mandar={mandar} />
             <Compositor meta={meta} mandar={mandar} rascunho={rascunho} setRascunho={setRascunho} caixa={caixa} />
           </div>

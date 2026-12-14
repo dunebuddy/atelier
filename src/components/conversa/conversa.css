@@ -376,3 +376,12 @@
 .cv-arq-desfazer { display: none; place-items: center; padding: 2px; border-radius: 4px; color: var(--texto-3); }
 .cv-arq:hover .cv-arq-desfazer { display: grid; }
 .cv-arq-desfazer:hover { background: var(--hover); color: var(--texto); }
+
+/* Planejar */
+.cv-planejar:not(.desligado) { color: var(--t-purple); background: var(--c-purple); }
+.cv-planejar.desligado { color: var(--texto-3); background: var(--hover); }
+.cv-plano-aprovar .cv-plano-texto { max-height: 420px; overflow-y: auto; border-left: 2px solid var(--borda-forte); padding-left: 10px; }
+.cv-plano-aprovar .cv-plano-texto .cv-md { padding-left: 0; }
+.cv-dica-plano { font-size: 12px; }
+.cv-planejar-faixa { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0 0 8px; padding: 8px 12px; border-radius: 10px; font-size: 12.5px; background: var(--c-purple); color: var(--t-purple); }
+.cv-planejar-faixa span { flex: 1; min-width: 200px; }

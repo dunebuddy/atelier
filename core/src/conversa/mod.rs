@@ -106,6 +106,10 @@ pub enum Cmd {
     /// desfazer as mudanças de arquivo do turno que começa na mensagem `evento` (None = a conversa toda), só de
     /// `caminho` se vier
     Desfazer { evento: Option<usize>, caminho: Option<String> },
+    /// liga ou desliga o modo Planejar (vale na próxima mensagem)
+    Planejar { ligar: bool },
+    /// sai do Planejar e manda o agente executar o plano que fez
+    ExecutarPlano,
     EnviarAgora { i: usize },
     Mudou,
     Ferramenta { nome: String, args: Value, resp: oneshot::Sender<Result<Value, String>> },
@@ -140,6 +144,8 @@ struct Ator {
     proximo_componente: u64,
     /// o que o agente precisa saber na próxima mensagem (o Paulo desfez mudanças dele)
     nota: Option<String>,
+    /// o modo Planejar que a sessão viva do agente tem agora (None = não sabe: aplica na próxima mensagem)
+    planejar_aplicado: Option<bool>,
 }
 
 async fn receber(e: &mut Option<mpsc::UnboundedReceiver<Entrada>>) -> Option<Entrada> {
@@ -193,7 +199,7 @@ impl Ator {
         };
         Ator {
             viva, conn, bancada, id, cliente: None, entrada: None, sessao_viva: None, agente_vivo: agente, turno: None,
-            precisa_historico: false, carregando: false, corrente: None, ferramentas: HashMap::new(), nota: None,
+            precisa_historico: false, carregando: false, corrente: None, ferramentas: HashMap::new(), nota: None, planejar_aplicado: None,
             compactacoes: HashMap::new(), permissoes: HashMap::new(), sujos: BTreeSet::new(), linha_suja: false,
             ultimo_uso: Instant::now(), proximo_componente: n as u64 + 1,
         }
@@ -287,6 +293,41 @@ impl Ator {
 
     fn mudar_estado(&mut self, campo: &str, v: Value) {
         self.mudar_linha(|l| l.estado[campo] = v);
+    }
+
+    /// Liga ou desliga o planejar no agente vivo: o modo `plan` (Claude Code, Antigravity) ou uma opção com o valor
+    /// `plan` (o "collaboration mode" do Codex). Desligado, volta ao modo do YOLO (ou ao padrão).
+    async fn aplicar_planejar(&mut self, ligar: bool) -> Result<(), String> {
+        let (Some(c), Some(sid)) = (self.cliente.clone(), self.sessao_viva.clone()) else { return Ok(()) };
+        let (estado, yolo, agente) = self.q(|q| (q.linha.estado.clone(), q.linha.yolo, q.linha.agente.clone()));
+        let modos: Vec<String> = estado["modos"]["availableModes"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(String::from)).collect();
+        let opcao_plano = estado["opcoes"].as_array().into_iter().flatten().find(|o| {
+            o["id"] != "mode" && o["options"].as_array().is_some_and(|l| l.iter().any(|x| x["value"] == "plan"))
+        }).cloned();
+        if modos.iter().any(|m| m == "plan") {
+            let alvo = if ligar {
+                "plan".to_string()
+            } else {
+                let yolo_m = if yolo { agentes::modo_yolo(&agente) } else { None };
+                yolo_m.filter(|m| modos.iter().any(|x| x == m)).map(String::from)
+                    .or_else(|| modos.iter().find(|m| *m == "default").cloned())
+                    .unwrap_or_else(|| modos.iter().find(|m| *m != "plan").cloned().unwrap_or_default())
+            };
+            c.pedir("session/set_mode", json!({ "sessionId": sid, "modeId": alvo }), 30).await.map(|_| ())
+        } else if let Some(o) = opcao_plano {
+            let valor = if ligar { "plan".to_string() } else {
+                o["options"].as_array().into_iter().flatten().find(|x| x["value"] != "plan").and_then(|x| x["value"].as_str()).unwrap_or("default").to_string()
+            };
+            let r = c.pedir("session/set_config_option", json!({ "sessionId": sid, "configId": o["id"], "value": valor }), 30).await?;
+            if let Some(l) = r.get("configOptions").filter(|l| l.is_array()) {
+                self.mudar_estado("opcoes", l.clone());
+            }
+            Ok(())
+        } else if ligar {
+            Err(format!("o {} não tem modo de planejar", agentes::nome(&agente)))
+        } else {
+            Ok(())
+        }
     }
 
     fn desfazer(&mut self, evento: Option<usize>, caminho: Option<String>) {
@@ -584,6 +625,7 @@ impl Ator {
         self.entrada = Some(rx);
         self.sessao_viva = Some(sid);
         self.agente_vivo = agente;
+        self.planejar_aplicado = Some(false);
         Ok(())
     }
 
@@ -620,7 +662,15 @@ impl Ator {
                     if let Some(c) = &self.cliente {
                         let _ = c.responder(id, json!({ "outcome": { "outcome": "selected", "optionId": opcao } })).await;
                     }
+                    let era_plano = self.q(|q| q.eventos.get(evento).is_some_and(|e| e["plano"].is_string()));
+                    let aprovou = opcao != "reject" && !opcao.contains("reject");
                     self.mudar_evento(evento, |e| e["resposta"] = json!(opcao));
+                    if era_plano && aprovou {
+                        // o agente sai do plano sozinho; o atelier acompanha (e na próxima volta ao modo do YOLO)
+                        self.mudar_estado("planejar", json!(false));
+                        self.planejar_aplicado = None;
+                        self.meta();
+                    }
                 }
             }
             Cmd::Opcao { config, valor } => {
@@ -629,6 +679,16 @@ impl Ator {
                 }
             }
             Cmd::Usado { evento } => self.mudar_evento(evento, |e| e["usado"] = json!(true)),
+            Cmd::Planejar { ligar } => {
+                self.mudar_estado("planejar", json!(ligar));
+                self.meta();
+                self.gravar();
+            }
+            Cmd::ExecutarPlano => {
+                self.mudar_estado("planejar", json!(false));
+                self.meta();
+                self.enviar("Plano aprovado: pode executar.".into(), vec![], false).await;
+            }
             Cmd::Desfazer { evento, caminho } => self.desfazer(evento, caminho),
             Cmd::TirarDaFila { i } => {
                 self.q(|q| if i < q.fila.len() { q.fila.remove(i); });
@@ -685,6 +745,13 @@ impl Ator {
             self.mandar(json!({ "op": "fim", "motivo": "erro" }));
             self.gravar();
             return;
+        }
+        let quer = self.q(|q| q.linha.estado["planejar"] == true);
+        if self.planejar_aplicado != Some(quer) {
+            match self.aplicar_planejar(quer).await {
+                Ok(()) => self.planejar_aplicado = Some(quer),
+                Err(e) => { self.aviso(&format!("Não consegui {} o modo Planejar: {e}", if quer { "ligar" } else { "desligar" }), "aviso"); }
+            }
         }
         let mut corpo = texto.clone();
         if self.precisa_historico && !oculto {
@@ -850,7 +917,23 @@ impl Ator {
                 if metodo == "session/request_permission" {
                     let yolo = self.q(|q| q.linha.yolo);
                     let opcoes = params["options"].as_array().cloned().unwrap_or_default();
-                    if yolo {
+                    // o agente terminou de planejar e pede para sair do plano: isso é com o Paulo, mesmo no YOLO
+                    let tc = &params["toolCall"];
+                    let plano = (tc["name"] == "ExitPlanMode" || tc["_meta"]["claudeCode"]["toolName"] == "ExitPlanMode" || tc["kind"] == "switch_mode")
+                        .then(|| tc["rawInput"]["plan"].as_str().map(String::from)
+                            .or_else(|| tc["content"].as_array().and_then(|l| l.iter().find_map(|x| x["content"]["text"].as_str().map(String::from)))))
+                        .flatten();
+                    if let Some(plano) = plano {
+                        let agente = self.agente_vivo.clone();
+                        self.corrente = None;
+                        let i = self.novo_evento(json!({
+                            "tipo": "permissao", "agente": agente, "titulo": "Aprovar o plano", "plano": plano,
+                            "opcoes": opcoes.iter().map(|o| json!({ "id": o["optionId"], "nome": o["name"], "tipo": o["kind"] })).collect::<Vec<_>>(),
+                            "resposta": null,
+                        }));
+                        self.permissoes.insert(i, id);
+                        self.mandar(json!({ "op": "fim", "motivo": "permissao" }));
+                    } else if yolo {
                         let o = ["allow_always", "allow_once"].iter().find_map(|k| opcoes.iter().find(|o| o["kind"] == *k)).or(opcoes.first());
                         let r = match o {
                             Some(o) => json!({ "outcome": { "outcome": "selected", "optionId": o["optionId"] } }),
@@ -1606,6 +1689,8 @@ async fn ligar(socket: WebSocket, viva: Arc<Viva>) {
             "opcao" => Cmd::Opcao { config: d["config"].as_str().unwrap_or("").to_string(), valor: d["valor"].clone() },
             "tirar_da_fila" => Cmd::TirarDaFila { i: i("i") },
             "usado" => Cmd::Usado { evento: i("evento") },
+            "planejar" => Cmd::Planejar { ligar: d["ligar"].as_bool().unwrap_or(false) },
+            "executar_plano" => Cmd::ExecutarPlano,
             "desfazer" => Cmd::Desfazer {
                 evento: d["evento"].as_u64().map(|x| x as usize),
                 caminho: d["caminho"].as_str().map(String::from),

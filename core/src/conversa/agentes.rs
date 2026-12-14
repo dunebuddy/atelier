@@ -1,0 +1,220 @@
+//! Os agentes da conversa e como abrir o adaptador ACP de cada um.
+//!
+//! - Claude Code: `claude-agent-acp`, o executável pronto do release oficial (não precisa de Node), apontando para o
+//!   `claude` já instalado (`CLAUDE_CODE_EXECUTABLE`). YOLO: modo `bypassPermissions` logo depois de abrir a sessão.
+//! - Codex: `@agentclientprotocol/codex-acp` (TypeScript), rodado pelo Bun, apontando para o `codex` instalado
+//!   (`CODEX_PATH`). YOLO: `INITIAL_AGENT_MODE=agent-full-access`.
+//! - Antigravity: nativo, `agy acp`. YOLO: `--dangerously-skip-permissions`. As instruções do atelier vão no
+//!   `_meta.antigravity.systemPrompt.append` (ele ignora o `systemPrompt` padrão; testado em 1.5.30).
+//!
+//! Os adaptadores baixados ficam em `<dados locais>/atelier/acp/` (Linux `~/.local/share`, Windows
+//! `%LOCALAPPDATA%`), fora da pasta do app, e sobrevivem às atualizações.
+
+use super::acp::Lancamento;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+pub const CLAUDE_ACP_VERSAO: &str = "0.117.1";
+pub const CODEX_ACP_VERSAO: &str = "2.14.1";
+
+pub const AGENTES: [(&str, &str); 3] = [("claude", "Claude Code"), ("codex", "Codex"), ("antigravity", "Antigravity")];
+
+pub fn nome(id: &str) -> &'static str {
+    AGENTES.iter().find(|a| a.0 == id).map(|a| a.1).unwrap_or("Agente")
+}
+
+pub fn pasta_acp() -> PathBuf {
+    if let Ok(p) = std::env::var("ATELIER_ACP") {
+        return p.into();
+    }
+    dirs::data_local_dir().unwrap_or_else(|| crate::bancada::pasta_atelier()).join("atelier").join("acp")
+}
+
+fn exe(nome: &str) -> String {
+    if cfg!(windows) { format!("{nome}.exe") } else { nome.to_string() }
+}
+
+/// Acha um programa no PATH ou nos lugares de costume (o app aberto pelo menu nem sempre tem o PATH do shell).
+pub fn achar(bin: &str) -> Option<PathBuf> {
+    if let Some(p) = crate::agentes::onde(bin) {
+        return Some(p);
+    }
+    let casa = dirs::home_dir()?;
+    let mut lugares = vec![casa.join(".local/bin"), casa.join(".bun/bin"), casa.join("bin"), PathBuf::from("/usr/local/bin")];
+    if cfg!(windows) {
+        if let Some(l) = dirs::data_local_dir() {
+            lugares.push(l.join("Programs").join("claude"));
+        }
+        lugares.push(casa.join(".bun").join("bin"));
+        lugares.push(casa.join("AppData").join("Roaming").join("npm"));
+    }
+    let nomes: Vec<String> = if cfg!(windows) { vec![exe(bin), format!("{bin}.cmd")] } else { vec![bin.to_string()] };
+    lugares.into_iter().find_map(|d| nomes.iter().map(|n| d.join(n)).find(|p| p.is_file()))
+}
+
+fn cli_do(id: &str) -> Option<PathBuf> {
+    match id {
+        "claude" => achar("claude"),
+        "codex" => achar("codex"),
+        "antigravity" => achar("agy"),
+        _ => None,
+    }
+}
+
+fn adaptador_claude() -> PathBuf {
+    pasta_acp().join("claude").join(exe("claude-agent-acp"))
+}
+
+fn adaptador_codex() -> PathBuf {
+    pasta_acp().join("codex").join("node_modules").join("@agentclientprotocol").join("codex-acp").join("dist").join("index.js")
+}
+
+/// Situação de cada agente para a tela: instalado (o CLI), pronto (o adaptador), e o que falta.
+pub fn situacao() -> Vec<Value> {
+    AGENTES
+        .iter()
+        .map(|(id, nome)| {
+            let cli = cli_do(id);
+            let (pronto, falta): (bool, Option<String>) = match *id {
+                "claude" if cli.is_none() => (false, Some("Instale o Claude Code (comando `claude`) e faça o login nele.".into())),
+                "claude" => (adaptador_claude().is_file(), (!adaptador_claude().is_file()).then(|| "Falta baixar o adaptador ACP do Claude Code (~110 MB).".into())),
+                "codex" if cli.is_none() => (false, Some("Instale o Codex (comando `codex`) e faça o login nele.".into())),
+                "codex" if achar("bun").is_none() => (false, Some("O adaptador do Codex roda pelo Bun: instale o Bun (bun.sh).".into())),
+                "codex" => (adaptador_codex().is_file(), (!adaptador_codex().is_file()).then(|| "Falta baixar o adaptador ACP do Codex (~18 MB).".into())),
+                "antigravity" if cli.is_none() => (false, Some("Instale o Antigravity CLI (comando `agy`) e faça o login nele.".into())),
+                _ => (true, None),
+            };
+            json!({ "id": id, "nome": nome, "instalado": cli.is_some(), "pronto": pronto, "falta": falta,
+                    "preparavel": cli.is_some() && !pronto && *id != "antigravity" && !(*id == "codex" && achar("bun").is_none()) })
+        })
+        .collect()
+}
+
+/// Como abrir o agente `id` na pasta `cwd`.
+pub fn lancamento(id: &str, yolo: bool, cwd: &Path) -> Result<Lancamento, String> {
+    let cli = cli_do(id).ok_or_else(|| format!("{} não está instalado nesta máquina", nome(id)))?;
+    let mut env = vec![];
+    let (programa, mut args) = match id {
+        "claude" => {
+            let a = adaptador_claude();
+            if !a.is_file() {
+                return Err("o adaptador do Claude Code ainda não foi baixado: use o botão Baixar agora, logo acima da caixa de escrever".into());
+            }
+            env.push(("CLAUDE_CODE_EXECUTABLE".into(), cli.to_string_lossy().into_owned()));
+            // a lista de tarefas (TodoWrite) vira o plano do ACP; nos modelos novos ela vem desligada
+            env.push(("CLAUDE_CODE_ENABLE_TODO_TOOLS".into(), "1".into()));
+            (a, vec![])
+        }
+        "codex" => {
+            let a = adaptador_codex();
+            if !a.is_file() {
+                return Err("o adaptador do Codex ainda não foi baixado: use o botão Baixar agora, logo acima da caixa de escrever".into());
+            }
+            let bun = achar("bun").ok_or("o adaptador do Codex roda pelo Bun, que não está instalado")?;
+            env.push(("CODEX_PATH".into(), cli.to_string_lossy().into_owned()));
+            if yolo {
+                env.push(("INITIAL_AGENT_MODE".into(), "agent-full-access".into()));
+            }
+            (bun, vec![a.to_string_lossy().into_owned()])
+        }
+        "antigravity" => (cli, vec!["acp".to_string()]),
+        _ => return Err(format!("agente desconhecido: {id}")),
+    };
+    if id == "antigravity" && yolo {
+        args.push("--dangerously-skip-permissions".into());
+    }
+    Ok(Lancamento { programa, args, env, cwd: cwd.to_path_buf() })
+}
+
+/// O modo "sem pedir permissão" de cada agente, quando ele vem por `session/set_mode` depois de abrir a sessão.
+pub fn modo_yolo(id: &str) -> Option<&'static str> {
+    match id {
+        "claude" => Some("bypassPermissions"),
+        "codex" => Some("agent-full-access"),
+        _ => None,
+    }
+}
+
+/// As instruções vão no `systemPrompt` (padrão do ACP) ou, no Antigravity, no `_meta` dele.
+pub fn instrucoes_na_sessao(id: &str, texto: &str, params: &mut Value) {
+    if id == "antigravity" {
+        params["_meta"] = json!({ "antigravity": { "systemPrompt": { "append": texto } } });
+    } else {
+        params["systemPrompt"] = json!({ "mode": "append", "content": [{ "type": "text", "text": texto }] });
+    }
+}
+
+fn rodar(c: &mut std::process::Command, o_que: &str) -> Result<(), String> {
+    crate::sistema::ambiente_limpo(c);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    let s = c.output().map_err(|e| format!("{o_que}: {e}"))?;
+    if !s.status.success() {
+        let err = String::from_utf8_lossy(&s.stderr);
+        return Err(format!("{o_que}: {}", err.lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" ")));
+    }
+    Ok(())
+}
+
+/// Baixa o adaptador do agente (bloqueia; rodar fora do runtime). O do Claude vem do release oficial no GitHub
+/// (curl + tar, que o Windows 11 também tem); o do Codex, do npm pelo Bun, sem as dependências opcionais (que trariam
+/// outra cópia do Codex: usamos a instalada).
+pub fn preparar(id: &str) -> Result<(), String> {
+    match id {
+        "claude" => {
+            let alvo = match (std::env::consts::OS, std::env::consts::ARCH) {
+                ("linux", "x86_64") => "linux-x64.tar.gz",
+                ("linux", "aarch64") => "linux-arm64.tar.gz",
+                ("windows", "aarch64") => "windows-arm64.zip",
+                ("windows", _) => "windows-x64.zip",
+                ("macos", "aarch64") => "darwin-arm64.zip",
+                ("macos", _) => "darwin-x64.zip",
+                (os, arch) => return Err(format!("sem adaptador do Claude para {os}/{arch}")),
+            };
+            let url = format!("https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v{CLAUDE_ACP_VERSAO}/claude-agent-acp-{alvo}");
+            let pasta = pasta_acp().join("claude");
+            let temp = pasta_acp().join(format!("claude-novo-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&temp);
+            std::fs::create_dir_all(&temp).map_err(|e| e.to_string())?;
+            let arquivo = temp.join(format!("pacote.{}", if alvo.ends_with(".zip") { "zip" } else { "tar.gz" }));
+            let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+            let r = (|| {
+                rodar(std::process::Command::new(curl).args(["-fsSL", "--retry", "2", "-o"]).arg(&arquivo).arg(&url), "baixar o adaptador do Claude")?;
+                let tar = if cfg!(windows) { "tar.exe" } else { "tar" };
+                rodar(std::process::Command::new(tar).arg("-xf").arg(&arquivo).arg("-C").arg(&temp), "descompactar o adaptador do Claude")?;
+                let _ = std::fs::remove_file(&arquivo);
+                // o pacote traz uma cópia do `claude`: com o instalado, ela só ocupa espaço
+                if achar("claude").is_some() {
+                    let _ = std::fs::remove_file(temp.join(exe("claude")));
+                }
+                if !temp.join(exe("claude-agent-acp")).is_file() {
+                    return Err("o pacote do adaptador do Claude não trouxe o executável".to_string());
+                }
+                let _ = std::fs::remove_dir_all(&pasta);
+                std::fs::rename(&temp, &pasta).map_err(|e| e.to_string())
+            })();
+            if r.is_err() {
+                let _ = std::fs::remove_dir_all(&temp);
+            }
+            r
+        }
+        "codex" => {
+            let bun = achar("bun").ok_or("o adaptador do Codex precisa do Bun (bun.sh)")?;
+            let pasta = pasta_acp().join("codex");
+            std::fs::create_dir_all(&pasta).map_err(|e| e.to_string())?;
+            let pj = pasta.join("package.json");
+            if !pj.exists() {
+                std::fs::write(&pj, r#"{ "name": "atelier-codex-acp", "private": true }"#).map_err(|e| e.to_string())?;
+            }
+            rodar(
+                std::process::Command::new(bun).arg("add").arg(format!("@agentclientprotocol/codex-acp@{CODEX_ACP_VERSAO}")).args(["--omit", "optional"]).current_dir(&pasta),
+                "baixar o adaptador do Codex",
+            )
+        }
+        "antigravity" => Ok(()),
+        _ => Err(format!("agente desconhecido: {id}")),
+    }
+}

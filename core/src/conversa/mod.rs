@@ -1,0 +1,1478 @@
+//! Conversa com os agentes (Claude Code, Codex, Antigravity) pelo ACP, dentro do atelier.
+//!
+//! Cada conversa aberta tem um "ator" (uma tarefa do Tokio) que é dono do processo do agente e dos eventos. Os
+//! eventos normalizados (mensagem do Paulo, texto do agente, pensamento, ferramenta, troca de agente, componente,
+//! pergunta, aviso) são a fonte da verdade: vão para o banco da bancada (`conversa_eventos`) e, ao vivo, para as
+//! telas abertas por WebSocket. Trocar de agente encerra o processo e abre o do outro, que recebe a conversa inteira
+//! no primeiro pedido.
+//!
+//! Plano: `docs/conversa/PLANO.md`.
+
+pub mod acp;
+pub mod agentes;
+pub mod banco;
+
+use crate::api::Banco;
+use crate::db::{self, Erro};
+use acp::{Cliente, Entrada, Resposta};
+use axum::{
+    extract::{ws::{Message, WebSocket, WebSocketUpgrade}, Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use banco::Linha;
+use futures_util::{SinkExt, StreamExt};
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, mpsc, oneshot};
+
+type R = Result<Json<Value>, Erro>;
+
+// ---------- estado compartilhado ----------
+
+/// Uma conversa viva (com ator rodando). A tela lê o quadro direto (foto ao conectar) e recebe as mudanças pela
+/// `saida`; os pedidos vão ao ator pelo `cmd`.
+pub struct Viva {
+    cmd: mpsc::UnboundedSender<Cmd>,
+    saida: broadcast::Sender<String>,
+    quadro: Mutex<Quadro>,
+}
+
+struct Quadro {
+    linha: Linha,
+    eventos: Vec<Value>,
+    trabalhando: bool,
+    iniciando: bool,
+    fila: Vec<Value>,
+}
+
+impl Quadro {
+    fn resumo(&self) -> Value {
+        json!({
+            "conversa": self.linha.json(), "estado": self.linha.estado, "trabalhando": self.trabalhando,
+            "iniciando": self.iniciando, "fila": self.fila,
+        })
+    }
+}
+
+static VIVAS: LazyLock<Mutex<HashMap<(String, i64), Arc<Viva>>>> = LazyLock::new(Default::default);
+
+fn chave(bancada: &str) -> String {
+    bancada.to_lowercase().replace('\\', "/")
+}
+
+fn viva_se_houver(bancada: &str, id: i64) -> Option<Arc<Viva>> {
+    VIVAS.lock().unwrap_or_else(|e| e.into_inner()).get(&(chave(bancada), id)).cloned()
+}
+
+/// A conversa viva (abre o ator se ainda não está rodando).
+fn obter(bancada: &str, id: i64) -> Result<Arc<Viva>, Erro> {
+    let mut vivas = VIVAS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = vivas.get(&(chave(bancada), id)) {
+        return Ok(v.clone());
+    }
+    let conn = db::abrir(&crate::bancada::banco_da(bancada))?;
+    let linha = banco::ler(&conn, id)?;
+    let eventos = banco::eventos(&conn, id)?;
+    let (tx, rx) = mpsc::unbounded_channel();
+    let viva = Arc::new(Viva {
+        cmd: tx,
+        saida: broadcast::channel(1024).0,
+        quadro: Mutex::new(Quadro { linha, eventos, trabalhando: false, iniciando: false, fila: vec![] }),
+    });
+    vivas.insert((chave(bancada), id), viva.clone());
+    let ator = Ator::novo(viva.clone(), conn, bancada.to_string(), id);
+    tokio::spawn(ator.rodar(rx));
+    Ok(viva)
+}
+
+pub enum Cmd {
+    Enviar { texto: String, anexos: Vec<Value>, oculto: bool },
+    Parar,
+    Trocar { agente: String },
+    Compactar,
+    Responder { evento: usize, valor: Value },
+    Permissao { evento: usize, opcao: String },
+    Opcao { config: String, valor: Value },
+    TirarDaFila { i: usize },
+    /// o Paulo respondeu num componente (botão, formulário): trava ele
+    Usado { evento: usize },
+    EnviarAgora { i: usize },
+    Mudou,
+    Ferramenta { nome: String, args: Value, resp: oneshot::Sender<Result<Value, String>> },
+    Fechar,
+}
+
+// ---------- o ator ----------
+
+struct Ator {
+    viva: Arc<Viva>,
+    conn: Connection,
+    bancada: String,
+    id: i64,
+    cliente: Option<Arc<Cliente>>,
+    entrada: Option<mpsc::UnboundedReceiver<Entrada>>,
+    sessao_viva: Option<String>,
+    agente_vivo: String,
+    turno: Option<oneshot::Receiver<Resposta>>,
+    /// a próxima mensagem leva a conversa inteira (sessão nova depois de troca, ou sem como retomar)
+    precisa_historico: bool,
+    /// recebendo o histórico de uma sessão importada (`session/load`): vira evento
+    carregando: bool,
+    /// o fluxo que está chegando aos pedaços: (tipo, índice, id da mensagem)
+    corrente: Option<(String, usize, Option<String>)>,
+    ferramentas: HashMap<String, usize>,
+    compactacoes: HashMap<String, usize>,
+    permissoes: HashMap<usize, Value>,
+    sujos: BTreeSet<usize>,
+    linha_suja: bool,
+    ultimo_uso: Instant,
+    /// a mensagem que entrou na fila do agente sem aparecer no fio (resposta de pergunta já aparece; compactar)
+    proximo_componente: u64,
+}
+
+async fn receber(e: &mut Option<mpsc::UnboundedReceiver<Entrada>>) -> Option<Entrada> {
+    match e {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn esperar_turno(t: &mut Option<oneshot::Receiver<Resposta>>) -> Resposta {
+    match t {
+        Some(rx) => rx.await.unwrap_or_else(|_| Err("o agente fechou".into())),
+        None => std::future::pending().await,
+    }
+}
+
+fn texto_do(conteudo: &Value) -> String {
+    match conteudo["type"].as_str() {
+        Some("text") => conteudo["text"].as_str().unwrap_or("").to_string(),
+        Some("resource_link") => format!("[{}]", conteudo["name"].as_str().or(conteudo["uri"].as_str()).unwrap_or("arquivo")),
+        Some("image") => "[imagem]".into(),
+        _ => String::new(),
+    }
+}
+
+fn cortar(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut i = max;
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    format!("{}\n… (cortado: {} caracteres a mais)", &s[..i], s.len() - i)
+}
+
+fn estado_do_plano(s: &str) -> &'static str {
+    match s {
+        "in_progress" | "fazendo" => "fazendo",
+        "completed" | "feito" => "feito",
+        "cancelled" | "cancelado" => "cancelado",
+        _ => "pendente",
+    }
+}
+
+impl Ator {
+    fn novo(viva: Arc<Viva>, conn: Connection, bancada: String, id: i64) -> Ator {
+        let (agente, n) = {
+            let q = viva.quadro.lock().unwrap_or_else(|e| e.into_inner());
+            (q.linha.agente.clone(), q.eventos.iter().filter(|e| e["tipo"] == "componente" || e["tipo"] == "pergunta").count())
+        };
+        Ator {
+            viva, conn, bancada, id, cliente: None, entrada: None, sessao_viva: None, agente_vivo: agente, turno: None,
+            precisa_historico: false, carregando: false, corrente: None, ferramentas: HashMap::new(),
+            compactacoes: HashMap::new(), permissoes: HashMap::new(), sujos: BTreeSet::new(), linha_suja: false,
+            ultimo_uso: Instant::now(), proximo_componente: n as u64 + 1,
+        }
+    }
+
+    async fn rodar(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
+        let mut relogio = tokio::time::interval(Duration::from_millis(400));
+        // a conversa importada carrega o histórico do agente logo ao abrir
+        let importar = self.q(|q| q.linha.estado["importar"] == true);
+        if importar {
+            if let Err(e) = self.garantir().await {
+                self.aviso(&format!("Não consegui importar a sessão: {e}"), "erro");
+            }
+            self.gravar();
+        }
+        loop {
+            tokio::select! {
+                c = rx.recv() => match c {
+                    None | Some(Cmd::Fechar) => break,
+                    Some(c) => { self.ultimo_uso = Instant::now(); self.comando(c).await }
+                },
+                e = receber(&mut self.entrada) => match e {
+                    Some(e) => self.do_agente(e).await,
+                    None => { self.entrada = None; }
+                },
+                r = esperar_turno(&mut self.turno) => { self.turno = None; self.fim_do_turno(r).await }
+                _ = relogio.tick() => {
+                    self.gravar();
+                    // ninguém olhando e parado há 20 min: fecha o processo do agente (reabre sozinho ao mandar)
+                    let parado = !self.q(|q| q.trabalhando) && self.viva.saida.receiver_count() == 0;
+                    if parado && self.cliente.is_some() && self.ultimo_uso.elapsed() > Duration::from_secs(20 * 60) {
+                        self.encerrar_agente();
+                    }
+                }
+            }
+        }
+        self.encerrar_agente();
+        self.gravar();
+    }
+
+    fn q<T>(&self, f: impl FnOnce(&mut Quadro) -> T) -> T {
+        let mut q = self.viva.quadro.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut q)
+    }
+
+    fn mandar(&self, v: Value) {
+        let _ = self.viva.saida.send(v.to_string());
+    }
+
+    fn meta(&mut self) {
+        let r = self.q(|q| q.resumo());
+        let mut v = r;
+        v["op"] = json!("meta");
+        self.mandar(v);
+    }
+
+    fn novo_evento(&mut self, mut ev: Value) -> usize {
+        if ev.get("hora").is_none() {
+            ev["hora"] = json!(db::agora());
+        }
+        let i = self.q(|q| {
+            q.eventos.push(ev.clone());
+            q.eventos.len() - 1
+        });
+        self.sujos.insert(i);
+        self.mandar(json!({ "op": "ev", "i": i, "ev": ev }));
+        i
+    }
+
+    fn mudar_evento(&mut self, i: usize, f: impl FnOnce(&mut Value)) {
+        let ev = self.q(|q| {
+            q.eventos.get_mut(i).map(|e| {
+                f(e);
+                e.clone()
+            })
+        });
+        if let Some(ev) = ev {
+            self.sujos.insert(i);
+            self.mandar(json!({ "op": "ev", "i": i, "ev": ev }));
+        }
+    }
+
+    fn mudar_linha(&mut self, f: impl FnOnce(&mut Linha)) {
+        self.q(|q| {
+            f(&mut q.linha);
+            q.linha.atualizada_em = db::agora();
+        });
+        self.linha_suja = true;
+        self.meta();
+    }
+
+    fn mudar_estado(&mut self, campo: &str, v: Value) {
+        self.mudar_linha(|l| l.estado[campo] = v);
+    }
+
+    fn aviso(&mut self, texto: &str, nivel: &str) -> usize {
+        self.corrente = None;
+        self.novo_evento(json!({ "tipo": "aviso", "texto": texto, "nivel": nivel }))
+    }
+
+    fn gravar(&mut self) {
+        if self.sujos.is_empty() && !self.linha_suja {
+            return;
+        }
+        let (eventos, linha): (Vec<(usize, Value)>, Option<Linha>) = self.q(|q| {
+            (
+                self.sujos.iter().filter_map(|i| q.eventos.get(*i).map(|e| (*i, e.clone()))).collect(),
+                self.linha_suja.then(|| q.linha.clone()),
+            )
+        });
+        let tx = self.conn.unchecked_transaction();
+        for (i, e) in &eventos {
+            if let Err(e) = banco::gravar_evento(&self.conn, self.id, *i, e) {
+                eprintln!("atelier: conversa {}: {e}", self.id);
+            }
+        }
+        if let Some(l) = linha {
+            if let Err(e) = banco::gravar(&self.conn, &l) {
+                eprintln!("atelier: conversa {}: {e}", self.id);
+            }
+        }
+        if let Ok(tx) = tx {
+            let _ = tx.commit();
+        }
+        self.sujos.clear();
+        self.linha_suja = false;
+    }
+
+    fn encerrar_agente(&mut self) {
+        if let Some(c) = self.cliente.take() {
+            c.encerrar();
+        }
+        self.entrada = None;
+        self.sessao_viva = None;
+    }
+
+    fn set_iniciando(&mut self, sim: bool) {
+        self.q(|q| q.iniciando = sim);
+        self.meta();
+    }
+
+    // ----- abrir o agente -----
+
+    fn servidores_mcp(&self) -> Value {
+        // `ATELIER_MCP`: o servidor de teste (bun run teste) roda de target/debug/examples, longe do atelier-mcp
+        let servidor = std::env::var("ATELIER_MCP").map(PathBuf::from).unwrap_or_else(|_| crate::integracoes::caminho_servidor());
+        json!([{
+            "name": "atelier-conversa",
+            "command": servidor.to_string_lossy(),
+            "args": ["conversa", self.id.to_string()],
+            "env": [
+                { "name": "ATELIER_BANCADA", "value": self.bancada },
+                { "name": "ATELIER_CONVERSA", "value": self.id.to_string() },
+            ],
+        }])
+    }
+
+    /// O texto que o atelier soma às instruções do agente.
+    fn instrucoes(&self, agente: &str) -> String {
+        let (titulo, item, cwd) = self.q(|q| (q.linha.titulo.clone(), q.linha.item_id, q.linha.cwd.clone().unwrap_or_default()));
+        let doc = item.and_then(|i| db::resumo_item(&self.conn, i).ok());
+        let mut s = String::new();
+        s.push_str("Você está numa conversa do **atelier**, o sistema pessoal do Paulo para organizar o trabalho dele (documentos, \
+                    workspaces, notas). O Paulo fala com você por uma tela de chat do atelier, não por um terminal, e muitas vezes por \
+                    ditado (pode haver erro de transcrição). Responda em português do Brasil, em markdown.\n\n");
+        s.push_str(&format!("- Esta é a conversa {} (\"{}\")", self.id, if titulo.is_empty() { "sem título" } else { &titulo }));
+        if let Some((cod, t)) = &doc {
+            s.push_str(&format!(", no workspace do documento #{cod} \"{t}\""));
+        }
+        s.push_str(&format!(". Pasta de trabalho: {cwd}\n"));
+        s.push_str(&format!("- O servidor MCP `atelier-conversa` é desta conversa (passe sempre `conversa: {}`). Ferramentas:\n", self.id));
+        if agente == "claude" {
+            s.push_str("  - Lista de tarefas: use a sua ferramenta de tarefas (TodoWrite/TaskCreate) para todo trabalho com mais de um passo; \
+                        o atelier mostra a lista ao lado do chat. Marque cada item ao começar e ao terminar.\n");
+        } else {
+            s.push_str("  - `plano`: a lista de tarefas que o Paulo vê ao lado do chat. ANTES de um trabalho com mais de um passo, defina a \
+                        lista (acao \"definir\"); ao começar cada item, marque \"fazendo\"; ao terminar, \"feito\". Use sempre esta, não \
+                        uma lista sua em arquivo.\n");
+        }
+        s.push_str("  - `mostrar`: desenha componentes ricos no chat (gráficos, tabelas, cartões, números, formulários com botões) a \
+                    partir de um programa OpenUI Lang; leia `como_mostrar` antes do primeiro uso. Use quando ver for melhor do que ler. \
+                    `atualizar` muda um já mostrado.\n\
+                    \x20 - `perguntar`: mostra ao Paulo uma pergunta com opções (ou texto livre). Retorna na hora; a resposta dele chega \
+                    como a próxima mensagem. Depois de perguntar, encerre o turno.\n\
+                    \x20 - `conversas`, `ler_conversa`, `buscar_conversas`: as outras conversas da árvore deste workspace (documento pai, \
+                    filhos, irmãos). Consulte quando o Paulo citar algo que foi conversado antes.\n\
+                    - O servidor MCP `atelier` (se você tiver) é o sistema inteiro: documentos, notas (`anotar`), visões, tela. Ao terminar \
+                    algo importante, registre no documento com `anotar`.\n\
+                    - Ao fim de um trabalho com vários passos, feche com um resumo curto do que foi feito e do que ficou.\n");
+        if let Some(i) = item {
+            if let Ok(l) = banco::listar(&self.conn, Some(i), true, false) {
+                let outras: Vec<String> = l
+                    .iter()
+                    .filter(|c| c["id"] != self.id)
+                    .take(15)
+                    .map(|c| {
+                        format!(
+                            "  - {} · \"{}\" · {} · #{} {} · {}",
+                            c["id"], c["titulo"].as_str().unwrap_or(""), agentes::nome(c["agente"].as_str().unwrap_or("")),
+                            c["documento"]["codigo"].as_str().unwrap_or(""), c["documento"]["titulo"].as_str().unwrap_or(""),
+                            c["atualizada_em"].as_str().unwrap_or("").get(..10).unwrap_or("")
+                        )
+                    })
+                    .collect();
+                if !outras.is_empty() {
+                    s.push_str("\nOutras conversas da árvore deste workspace (use `ler_conversa`):\n");
+                    s.push_str(&outras.join("\n"));
+                    s.push('\n');
+                }
+            }
+        }
+        s
+    }
+
+    /// Garante o processo do agente e a sessão: retoma a sessão gravada (se for deste agente), carrega a importada
+    /// ou abre uma nova.
+    async fn garantir(&mut self) -> Result<(), String> {
+        if self.cliente.is_some() && self.sessao_viva.is_some() {
+            return Ok(());
+        }
+        self.encerrar_agente();
+        self.set_iniciando(true);
+        let r = self.abrir_agente().await;
+        self.set_iniciando(false);
+        if r.is_err() {
+            self.encerrar_agente();
+        }
+        r
+    }
+
+    async fn abrir_agente(&mut self) -> Result<(), String> {
+        let (agente, yolo, cwd, sessao, sessao_agente, importar) = self.q(|q| {
+            let l = &q.linha;
+            (l.agente.clone(), l.yolo, l.cwd.clone(), l.sessao.clone(), l.sessao_agente.clone(), l.estado["importar"] == true)
+        });
+        let cwd = PathBuf::from(cwd.filter(|c| !c.is_empty()).ok_or("a conversa não tem pasta de trabalho")?);
+        if !cwd.is_dir() {
+            std::fs::create_dir_all(&cwd).map_err(|e| format!("a pasta {} não existe e não consegui criar: {e}", cwd.display()))?;
+        }
+        let l = agentes::lancamento(&agente, yolo, &cwd)?;
+        let (c, mut rx) = Cliente::abrir(&l)?;
+        let ini = acp::iniciar(&c).await.map_err(|e| format!("{e}\n{}", c.ultimo_erro()))?;
+        let caps = ini["agentCapabilities"].clone();
+        let instr = self.instrucoes(&agente);
+        let mut base = json!({ "cwd": cwd.to_string_lossy(), "mcpServers": self.servidores_mcp() });
+        agentes::instrucoes_na_sessao(&agente, &instr, &mut base);
+
+        let mut resposta: Option<Value> = None;
+        let mut id_sessao: Option<String> = None;
+        if let Some(s) = sessao.filter(|_| sessao_agente.as_deref() == Some(agente.as_str())) {
+            let mut p = base.clone();
+            p["sessionId"] = json!(s);
+            let pode_retomar = caps["sessionCapabilities"].get("resume").is_some();
+            let pode_carregar = caps["loadSession"] == true;
+            if importar && pode_carregar {
+                // importada: o histórico do agente vira a conversa do atelier
+                self.aviso(&format!("Importada do {} (sessão {s}).", agentes::nome(&agente)), "info");
+                let antes = self.q(|q| q.eventos.len());
+                let r = c.pedir("session/load", p.clone(), 300).await;
+                self.carregando = true;
+                while let Ok(e) = rx.try_recv() {
+                    self.tratar_entrada(&c, e).await;
+                }
+                self.carregando = false;
+                self.corrente = None;
+                // sessão que já passou pelo atelier: a mensagem com a conversa anterior colada fica só com o pedido
+                let depois = self.q(|q| q.eventos.len());
+                for i in antes..depois {
+                    let t = self.q(|q| (q.eventos[i]["tipo"] == "usuario").then(|| q.eventos[i]["texto"].as_str().unwrap_or("").to_string()));
+                    if let Some(t) = t.filter(|t| t.starts_with("[atelier] ")) {
+                        if let Some((_, pedido)) = t.split_once("\nMensagem nova do Paulo:\n") {
+                            let pedido = pedido.to_string();
+                            self.mudar_evento(i, |e| e["texto"] = json!(pedido));
+                        }
+                    }
+                }
+                match r {
+                    Ok(v) => {
+                        resposta = Some(v);
+                        id_sessao = Some(s.clone());
+                        self.mudar_linha(|l| {
+                            l.estado.as_object_mut().map(|o| o.remove("importar"));
+                        });
+                    }
+                    Err(e) => return Err(format!("o agente não carregou a sessão: {e}")),
+                }
+            } else if pode_retomar {
+                if let Ok(v) = c.pedir("session/resume", p.clone(), 120).await {
+                    resposta = Some(v);
+                    id_sessao = Some(s.clone());
+                }
+            }
+            if resposta.is_none() && !importar && pode_carregar {
+                // sem resume: carrega e descarta a repetição do histórico (a conversa já está no atelier)
+                if let Ok(v) = c.pedir("session/load", p, 300).await {
+                    while rx.try_recv().is_ok() {}
+                    resposta = Some(v);
+                    id_sessao = Some(s.clone());
+                }
+            }
+        }
+        if resposta.is_none() {
+            let v = c.pedir("session/new", base, 120).await.map_err(|e| format!("{e}\n{}", c.ultimo_erro()))?;
+            id_sessao = v["sessionId"].as_str().map(String::from);
+            resposta = Some(v);
+            // sessão nova numa conversa que já tem história: o agente recebe a conversa inteira
+            self.precisa_historico = self.q(|q| q.eventos.iter().any(|e| e["tipo"] == "texto" || e["tipo"] == "ferramenta"));
+        }
+        let sid = id_sessao.ok_or("o agente não devolveu o id da sessão")?;
+        let r = resposta.unwrap_or_default();
+        // modelos, modos e opções que o agente anuncia
+        if let Some(o) = r.get("configOptions").filter(|o| o.is_array()) {
+            self.mudar_estado("opcoes", o.clone());
+        }
+        if let Some(m) = r.get("models").filter(|m| m.is_object()) {
+            self.mudar_estado("modelos", m.clone());
+        }
+        if let Some(m) = r.get("modes").filter(|m| m.is_object()) {
+            self.mudar_estado("modos", m.clone());
+        }
+        let ag = agente.clone();
+        let s2 = sid.clone();
+        self.mudar_linha(|l| {
+            l.sessao = Some(s2);
+            l.sessao_agente = Some(ag);
+        });
+        // YOLO: o modo sem pedir permissão, se o agente tem
+        if yolo {
+            if let Some(m) = agentes::modo_yolo(&agente) {
+                let tem = r["modes"]["availableModes"].as_array().is_some_and(|l| l.iter().any(|x| x["id"] == m));
+                if tem {
+                    let _ = c.pedir("session/set_mode", json!({ "sessionId": sid, "modeId": m }), 30).await;
+                }
+            }
+        }
+        self.cliente = Some(c);
+        self.entrada = Some(rx);
+        self.sessao_viva = Some(sid);
+        self.agente_vivo = agente;
+        Ok(())
+    }
+
+    // ----- comandos da tela e do MCP -----
+
+    async fn comando(&mut self, c: Cmd) {
+        match c {
+            Cmd::Enviar { texto, anexos, oculto } => self.enviar(texto, anexos, oculto).await,
+            Cmd::Parar => self.parar().await,
+            Cmd::Trocar { agente } => self.trocar(agente).await,
+            Cmd::Compactar => {
+                if self.q(|q| q.trabalhando) {
+                    return;
+                }
+                self.aviso("Compactando o contexto…", "info");
+                self.enviar("/compact".into(), vec![], true).await;
+            }
+            Cmd::Responder { evento, valor } => {
+                let pergunta = self.q(|q| q.eventos.get(evento).map(|e| e["spec"]["pergunta"].as_str().unwrap_or("").to_string()));
+                let Some(pergunta) = pergunta else { return };
+                let v2 = valor.clone();
+                self.mudar_evento(evento, |e| e["resposta"] = v2);
+                let resposta = match &valor {
+                    Value::String(s) => s.clone(),
+                    Value::Array(l) => l.iter().map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())).collect::<Vec<_>>().join(", "),
+                    Value::Object(_) => valor.to_string(),
+                    outro => outro.to_string(),
+                };
+                // o cartão da pergunta já mostra a resposta: vai ao agente sem balão repetido no fio
+                self.enviar(format!("Resposta à pergunta \"{pergunta}\": {resposta}"), vec![], true).await;
+            }
+            Cmd::Permissao { evento, opcao } => {
+                if let Some(id) = self.permissoes.remove(&evento) {
+                    if let Some(c) = &self.cliente {
+                        let _ = c.responder(id, json!({ "outcome": { "outcome": "selected", "optionId": opcao } })).await;
+                    }
+                    self.mudar_evento(evento, |e| e["resposta"] = json!(opcao));
+                }
+            }
+            Cmd::Opcao { config, valor } => {
+                if let Err(e) = self.opcao(&config, valor).await {
+                    self.aviso(&format!("Não consegui mudar: {e}"), "erro");
+                }
+            }
+            Cmd::Usado { evento } => self.mudar_evento(evento, |e| e["usado"] = json!(true)),
+            Cmd::TirarDaFila { i } => {
+                self.q(|q| if i < q.fila.len() { q.fila.remove(i); });
+                self.meta();
+            }
+            Cmd::EnviarAgora { i } => {
+                let m = self.q(|q| (i < q.fila.len()).then(|| q.fila.remove(i)));
+                if let Some(m) = m {
+                    // interrompe o turno atual e manda esta na frente
+                    self.q(|q| q.fila.insert(0, m));
+                    self.parar().await;
+                }
+            }
+            Cmd::Mudou => {
+                let l = banco::ler(&self.conn, self.id);
+                if let Ok(l) = l {
+                    let yolo_mudou = self.q(|q| q.linha.yolo != l.yolo);
+                    self.q(|q| q.linha = l);
+                    if yolo_mudou && !self.q(|q| q.trabalhando) {
+                        // o modo de permissão vale ao abrir: reabre na próxima mensagem
+                        self.encerrar_agente();
+                    }
+                    self.meta();
+                }
+            }
+            Cmd::Ferramenta { nome, args, resp } => {
+                let _ = resp.send(self.ferramenta(&nome, &args));
+            }
+            Cmd::Fechar => {}
+        }
+    }
+
+    async fn enviar(&mut self, texto: String, anexos: Vec<Value>, oculto: bool) {
+        if self.q(|q| q.trabalhando || q.iniciando) {
+            self.q(|q| q.fila.push(json!({ "texto": texto, "anexos": anexos, "oculto": oculto })));
+            self.meta();
+            return;
+        }
+        let agente = self.q(|q| q.linha.agente.clone());
+        if !oculto {
+            let nomes: Vec<Value> = anexos.iter().map(|a| json!({ "nome": a["nome"], "tipo": a["tipo"], "caminho": a["caminho"] })).collect();
+            self.corrente = None;
+            self.novo_evento(json!({ "tipo": "usuario", "texto": texto, "anexos": nomes }));
+            if self.q(|q| q.linha.titulo.is_empty()) {
+                let t: String = texto.lines().next().unwrap_or("").chars().take(60).collect();
+                self.mudar_linha(|l| l.titulo = t);
+            }
+        }
+        self.q(|q| q.trabalhando = true);
+        self.meta();
+        if let Err(e) = self.garantir().await {
+            self.q(|q| q.trabalhando = false);
+            self.aviso(&format!("Não consegui falar com o {}: {e}", agentes::nome(&agente)), "erro");
+            self.mandar(json!({ "op": "fim", "motivo": "erro" }));
+            self.gravar();
+            return;
+        }
+        let mut corpo = texto.clone();
+        if self.precisa_historico && !oculto {
+            let ultimo = self.q(|q| q.eventos.len().saturating_sub(1));
+            let historia = self.q(|q| transcricao(&q.eventos[..ultimo]));
+            let de = self.q(|q| q.eventos.iter().rev().find(|e| e["tipo"] == "troca").and_then(|e| e["de"].as_str().map(String::from)));
+            let origem = match de {
+                Some(d) if d != agente => format!("começou com outro agente ({}) e agora continua com você", agentes::nome(&d)),
+                _ => "foi retomada numa sessão nova".to_string(),
+            };
+            corpo = format!(
+                "[atelier] Esta conversa {origem}. A conversa inteira até aqui vai abaixo: leia, monte o seu contexto (a lista de \
+                 tarefas, os arquivos mexidos) e então responda à mensagem nova do Paulo, no fim.\n\n<conversa>\n{historia}\n</conversa>\n\n\
+                 Mensagem nova do Paulo:\n{texto}"
+            );
+        }
+        self.precisa_historico = false;
+        let mut blocos = vec![json!({ "type": "text", "text": corpo })];
+        for a in &anexos {
+            match a["tipo"].as_str() {
+                Some("imagem") if a["base64"].is_string() => {
+                    blocos.push(json!({ "type": "image", "data": a["base64"], "mimeType": a["mime"].as_str().unwrap_or("image/png") }))
+                }
+                _ if a["caminho"].is_string() => {
+                    let c = a["caminho"].as_str().unwrap_or("");
+                    let uri = if cfg!(windows) { format!("file:///{}", c.replace('\\', "/")) } else { format!("file://{c}") };
+                    blocos.push(json!({ "type": "resource_link", "uri": uri, "name": a["nome"].as_str().unwrap_or(c) }));
+                }
+                _ => {}
+            }
+        }
+        let sid = self.sessao_viva.clone().unwrap_or_default();
+        let c = self.cliente.clone().expect("garantido");
+        match c.enviar("session/prompt", json!({ "sessionId": sid, "prompt": blocos })).await {
+            Ok(rx) => self.turno = Some(rx),
+            Err(e) => {
+                self.q(|q| q.trabalhando = false);
+                self.aviso(&format!("O agente não recebeu a mensagem: {e}"), "erro");
+                self.encerrar_agente();
+                self.mandar(json!({ "op": "fim", "motivo": "erro" }));
+            }
+        }
+        self.gravar();
+    }
+
+    async fn parar(&mut self) {
+        if let (Some(c), Some(s)) = (&self.cliente, &self.sessao_viva) {
+            let _ = c.notificar("session/cancel", json!({ "sessionId": s })).await;
+            for (_, id) in self.permissoes.drain() {
+                let _ = c.responder(id, json!({ "outcome": { "outcome": "cancelled" } })).await;
+            }
+        }
+        if self.turno.is_none() {
+            self.q(|q| q.trabalhando = false);
+            self.meta();
+        }
+    }
+
+    async fn trocar(&mut self, agente: String) {
+        let de = self.q(|q| q.linha.agente.clone());
+        if de == agente || !agentes::AGENTES.iter().any(|a| a.0 == agente) {
+            return;
+        }
+        // trocar no meio do trabalho: para o atual de vez
+        if self.turno.take().is_some() {
+            self.q(|q| q.trabalhando = false);
+        }
+        self.encerrar_agente();
+        self.permissoes.clear();
+        let a2 = agente.clone();
+        self.mudar_linha(|l| {
+            l.agente = a2;
+            l.sessao = None;
+            l.sessao_agente = None;
+            for k in ["opcoes", "modelos", "modos", "comandos", "uso"] {
+                l.estado.as_object_mut().map(|o| o.remove(k));
+            }
+        });
+        self.corrente = None;
+        self.novo_evento(json!({ "tipo": "troca", "de": de, "para": agente }));
+        self.precisa_historico = true;
+        self.gravar();
+    }
+
+    async fn opcao(&mut self, config: &str, valor: Value) -> Result<(), String> {
+        self.garantir().await?;
+        let c = self.cliente.clone().ok_or("sem agente")?;
+        let sid = self.sessao_viva.clone().unwrap_or_default();
+        if config == "_modelo" {
+            c.pedir("session/set_model", json!({ "sessionId": sid, "modelId": valor }), 30).await?;
+            let v2 = valor.clone();
+            self.mudar_linha(|l| l.estado["modelos"]["currentModelId"] = v2);
+            return Ok(());
+        }
+        if config == "_modo" {
+            c.pedir("session/set_mode", json!({ "sessionId": sid, "modeId": valor }), 30).await?;
+            let v2 = valor.clone();
+            self.mudar_linha(|l| l.estado["modos"]["currentModeId"] = v2);
+            return Ok(());
+        }
+        let r = c.pedir("session/set_config_option", json!({ "sessionId": sid, "configId": config, "value": valor }), 30).await?;
+        if let Some(o) = r.get("configOptions").filter(|o| o.is_array()) {
+            self.mudar_estado("opcoes", o.clone());
+        }
+        Ok(())
+    }
+
+    async fn fim_do_turno(&mut self, r: Resposta) {
+        self.corrente = None;
+        self.q(|q| q.trabalhando = false);
+        let motivo = match r {
+            Ok(v) => {
+                let m = v["stopReason"].as_str().unwrap_or("end_turn").to_string();
+                match m.as_str() {
+                    "cancelled" => { self.aviso("Parado.", "info"); }
+                    "max_tokens" => { self.aviso("O agente parou: chegou ao limite de tokens da resposta.", "aviso"); }
+                    "max_turn_requests" => { self.aviso("O agente parou: chegou ao limite de passos do turno.", "aviso"); }
+                    "refusal" => { self.aviso("O agente recusou o pedido.", "aviso"); }
+                    _ => {}
+                }
+                m
+            }
+            Err(e) => {
+                let mais = self.cliente.as_ref().map(|c| c.ultimo_erro()).unwrap_or_default();
+                let texto = if mais.trim().is_empty() { e } else { format!("{e}\n{mais}") };
+                self.aviso(&format!("O agente parou com erro: {}", cortar(&texto, 1500)), "erro");
+                "erro".into()
+            }
+        };
+        // terminou tudo: o que estava "fazendo" no plano fica como está (o agente marca); a tela avisa
+        self.meta();
+        self.mandar(json!({ "op": "fim", "motivo": motivo }));
+        self.gravar();
+        let proxima = self.q(|q| (!q.fila.is_empty()).then(|| q.fila.remove(0)));
+        if let Some(m) = proxima {
+            let anexos = m["anexos"].as_array().cloned().unwrap_or_default();
+            let oculto = m["oculto"].as_bool().unwrap_or(false);
+            Box::pin(self.enviar(m["texto"].as_str().unwrap_or("").to_string(), anexos, oculto)).await;
+        }
+    }
+
+    // ----- o que o agente manda -----
+
+    async fn do_agente(&mut self, e: Entrada) {
+        let Some(c) = self.cliente.clone() else { return };
+        self.tratar_entrada(&c, e).await;
+    }
+
+    async fn tratar_entrada(&mut self, c: &Arc<Cliente>, e: Entrada) {
+        match e {
+            Entrada::Aviso { metodo, params } if metodo == "session/update" => self.atualizacao(&params["update"]),
+            Entrada::Aviso { .. } => {}
+            Entrada::Pedido { id, metodo, params } => {
+                if metodo == "session/request_permission" {
+                    let yolo = self.q(|q| q.linha.yolo);
+                    let opcoes = params["options"].as_array().cloned().unwrap_or_default();
+                    if yolo {
+                        let o = ["allow_always", "allow_once"].iter().find_map(|k| opcoes.iter().find(|o| o["kind"] == *k)).or(opcoes.first());
+                        let r = match o {
+                            Some(o) => json!({ "outcome": { "outcome": "selected", "optionId": o["optionId"] } }),
+                            None => json!({ "outcome": { "outcome": "cancelled" } }),
+                        };
+                        let _ = c.responder(id, r).await;
+                    } else {
+                        let agente = self.agente_vivo.clone();
+                        self.corrente = None;
+                        let i = self.novo_evento(json!({
+                            "tipo": "permissao", "agente": agente,
+                            "titulo": params["toolCall"]["title"].as_str().unwrap_or("uma ação"),
+                            "opcoes": opcoes.iter().map(|o| json!({ "id": o["optionId"], "nome": o["name"], "tipo": o["kind"] })).collect::<Vec<_>>(),
+                            "resposta": null,
+                        }));
+                        self.permissoes.insert(i, id);
+                        self.mandar(json!({ "op": "fim", "motivo": "permissao" }));
+                    }
+                } else {
+                    let _ = c.recusar(id, "o atelier não oferece isso").await;
+                }
+            }
+            Entrada::Saiu { erro } => {
+                let estava = self.cliente.as_ref().is_some_and(|x| Arc::ptr_eq(x, c));
+                if estava {
+                    self.cliente = None;
+                    self.entrada = None;
+                    self.sessao_viva = None;
+                    if self.turno.is_none() && !erro.trim().is_empty() && self.q(|q| q.trabalhando) {
+                        self.aviso(&format!("O agente fechou: {}", cortar(&erro, 1500)), "erro");
+                    }
+                }
+            }
+        }
+    }
+
+    fn atualizacao(&mut self, u: &Value) {
+        let tipo = u["sessionUpdate"].as_str().unwrap_or("");
+        let agente = self.agente_vivo.clone();
+        match tipo {
+            "agent_message_chunk" | "agent_thought_chunk" | "user_message_chunk" => {
+                if tipo == "user_message_chunk" && !self.carregando {
+                    return;
+                }
+                let t = texto_do(&u["content"]);
+                if t.is_empty() {
+                    return;
+                }
+                let nosso = match tipo {
+                    "agent_message_chunk" => "texto",
+                    "agent_thought_chunk" => "pensamento",
+                    _ => "usuario",
+                };
+                let mid = u["messageId"].as_str().map(String::from);
+                if let Some((k, i, m)) = self.corrente.clone() {
+                    if k == nosso && (mid.is_none() || m.is_none() || m == mid) {
+                        let agora = db::agora();
+                        self.mudar_evento(i, |e| {
+                            let antes = e["texto"].as_str().unwrap_or("").to_string();
+                            e["texto"] = json!(antes + &t);
+                            if nosso == "pensamento" {
+                                e["fim"] = json!(agora);
+                            }
+                        });
+                        return;
+                    }
+                }
+                let ev = match nosso {
+                    "usuario" => json!({ "tipo": "usuario", "texto": t, "anexos": [] }),
+                    "pensamento" => json!({ "tipo": "pensamento", "agente": agente, "texto": t, "fim": db::agora() }),
+                    _ => json!({ "tipo": "texto", "agente": agente, "texto": t }),
+                };
+                let i = self.novo_evento(ev);
+                self.corrente = Some((nosso.to_string(), i, mid));
+            }
+            "tool_call" | "tool_call_update" => {
+                self.corrente = None;
+                let tid = u["toolCallId"].as_str().unwrap_or("").to_string();
+                let i = match self.ferramentas.get(&tid) {
+                    Some(i) => *i,
+                    None => {
+                        let i = self.novo_evento(json!({
+                            "tipo": "ferramenta", "agente": agente, "id": tid, "titulo": "", "kind": "other", "status": "pending",
+                            "diffs": [], "saida": "", "locais": [],
+                        }));
+                        self.ferramentas.insert(tid, i);
+                        i
+                    }
+                };
+                let u = u.clone();
+                self.mudar_evento(i, move |e| mesclar_ferramenta(e, &u));
+            }
+            "plan" => {
+                let itens: Vec<Value> = u["entries"].as_array().into_iter().flatten()
+                    .map(|x| json!({ "texto": x["content"], "estado": estado_do_plano(x["status"].as_str().unwrap_or("")) }))
+                    .collect();
+                self.plano(itens, &agente);
+            }
+            "plan_update" => {
+                let p = &u["plan"];
+                if p["type"] == "markdown" {
+                    let md = p["content"].as_str().unwrap_or("").to_string();
+                    self.mudar_estado("plano_md", json!({ "agente": agente, "texto": md }));
+                } else {
+                    let itens: Vec<Value> = p["entries"].as_array().into_iter().flatten()
+                        .map(|x| json!({ "texto": x["content"], "estado": estado_do_plano(x["status"].as_str().unwrap_or("")) }))
+                        .collect();
+                    self.plano(itens, &agente);
+                }
+            }
+            "plan_removed" => {
+                self.mudar_linha(|l| {
+                    l.estado.as_object_mut().map(|o| o.remove("plano"));
+                });
+            }
+            "usage_update" => {
+                let uso = json!({ "usado": u["used"], "total": u["size"], "custo": u["cost"] });
+                self.mudar_estado("uso", uso);
+            }
+            "available_commands_update" => {
+                let l: Vec<Value> = u["availableCommands"].as_array().into_iter().flatten()
+                    .map(|c| json!({ "nome": c["name"], "descricao": c["description"], "dica": c["input"]["hint"] }))
+                    .collect();
+                self.mudar_estado("comandos", json!(l));
+            }
+            "config_option_update" => {
+                if let Some(o) = u.get("configOptions").filter(|o| o.is_array()) {
+                    self.mudar_estado("opcoes", o.clone());
+                }
+            }
+            "current_mode_update" => {
+                let m = u["currentModeId"].clone();
+                self.mudar_linha(|l| l.estado["modos"]["currentModeId"] = m);
+            }
+            "session_info_update" => {
+                if let Some(t) = u["title"].as_str().filter(|t| !t.trim().is_empty()) {
+                    if !self.q(|q| q.linha.titulo_manual) {
+                        let t = t.to_string();
+                        self.mudar_linha(|l| l.titulo = t);
+                    }
+                }
+            }
+            "compaction_update" => {
+                let cid = u["compactionId"].as_str().unwrap_or("").to_string();
+                let texto = match u["status"].as_str() {
+                    Some("completed") => "Contexto compactado.",
+                    Some("failed") => "A compactação falhou.",
+                    Some("cancelled") => "Compactação cancelada.",
+                    _ => "Compactando o contexto…",
+                };
+                match self.compactacoes.get(&cid) {
+                    Some(i) => {
+                        let i = *i;
+                        self.mudar_evento(i, |e| e["texto"] = json!(texto));
+                    }
+                    None => {
+                        let i = self.aviso(texto, "info");
+                        self.compactacoes.insert(cid, i);
+                    }
+                }
+            }
+            "notice" => {
+                let t = u["message"].as_str().or(u["text"].as_str()).unwrap_or("").to_string();
+                if !t.is_empty() {
+                    self.aviso(&t, "info");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn plano(&mut self, itens: Vec<Value>, agente: &str) {
+        if itens.is_empty() {
+            self.mudar_linha(|l| {
+                l.estado.as_object_mut().map(|o| o.remove("plano"));
+            });
+            return;
+        }
+        self.mudar_estado("plano", json!({ "agente": agente, "itens": itens, "hora": db::agora() }));
+    }
+
+    /// As ferramentas do MCP da conversa que mexem na tela (plano, componentes, perguntas).
+    fn ferramenta(&mut self, nome: &str, a: &Value) -> Result<Value, String> {
+        let agente = self.agente_vivo.clone();
+        match nome {
+            "plano" => {
+                let acao = a["acao"].as_str().unwrap_or("ler");
+                match acao {
+                    "definir" => {
+                        let itens: Vec<Value> = a["itens"].as_array().ok_or("informe itens (lista de textos)")?.iter()
+                            .map(|x| match x {
+                                Value::String(s) => json!({ "texto": s, "estado": "pendente" }),
+                                o => json!({ "texto": o["texto"], "estado": estado_do_plano(o["estado"].as_str().unwrap_or("")) }),
+                            })
+                            .collect();
+                        self.plano(itens, &agente);
+                    }
+                    "marcar" => {
+                        let n = a["item"].as_u64().ok_or("informe item (o número, começando em 1)")? as usize;
+                        let est = estado_do_plano(a["estado"].as_str().unwrap_or("feito"));
+                        let mut p = self.q(|q| q.linha.estado["plano"].clone());
+                        let l = p["itens"].as_array_mut().ok_or("ainda não há plano: use acao definir")?;
+                        let total = l.len();
+                        let it = l.get_mut(n.wrapping_sub(1)).ok_or(format!("o plano tem {total} itens"))?;
+                        it["estado"] = json!(est);
+                        let itens = l.clone();
+                        self.plano(itens, &agente);
+                    }
+                    "limpar" => self.plano(vec![], &agente),
+                    _ => {}
+                }
+                let p = self.q(|q| q.linha.estado["plano"].clone());
+                let l = p["itens"].as_array().cloned().unwrap_or_default();
+                let feitos = l.iter().filter(|x| x["estado"] == "feito").count();
+                let linhas: Vec<String> = l.iter().enumerate().map(|(i, x)| format!("{}. [{}] {}", i + 1, x["estado"].as_str().unwrap_or(""), x["texto"].as_str().unwrap_or(""))).collect();
+                Ok(json!(format!("Plano: {feitos} de {} feitos.\n{}", l.len(), linhas.join("\n"))))
+            }
+            "mostrar" => {
+                let codigo = a["openui"].as_str().filter(|s| !s.trim().is_empty()).ok_or("informe `openui` (o programa OpenUI Lang; veja `como_mostrar`)")?;
+                let spec = json!({ "tipo": "openui", "codigo": codigo, "titulo": a["titulo"] });
+                let cid = self.proximo_componente;
+                self.proximo_componente += 1;
+                self.corrente = None;
+                self.novo_evento(json!({ "tipo": "componente", "agente": agente, "cid": cid, "spec": spec }));
+                Ok(json!(format!("Mostrado ao Paulo (componente {cid}; use `atualizar` com id {cid} para mudar).")))
+            }
+            "atualizar" => {
+                let cid = a["id"].as_u64().ok_or("informe id (o número do componente)")?;
+                let codigo = a["openui"].as_str().ok_or("informe `openui`")?;
+                let spec = json!({ "tipo": "openui", "codigo": codigo, "titulo": a["titulo"] });
+                let i = self.q(|q| q.eventos.iter().position(|e| e["tipo"] == "componente" && e["cid"] == cid)).ok_or(format!("não há componente {cid}"))?;
+                self.mudar_evento(i, |e| e["spec"] = spec);
+                Ok(json!("Atualizado."))
+            }
+            "perguntar" => {
+                let pergunta = a["pergunta"].as_str().filter(|s| !s.trim().is_empty()).ok_or("informe pergunta")?;
+                let spec = json!({
+                    "pergunta": pergunta, "opcoes": a["opcoes"], "multipla": a["multipla"] == true,
+                    "livre": a["livre"] == true || a["opcoes"].as_array().is_none_or(|l| l.is_empty()), "detalhe": a["detalhe"],
+                });
+                self.corrente = None;
+                self.novo_evento(json!({ "tipo": "pergunta", "agente": agente, "spec": spec, "resposta": null }));
+                self.mandar(json!({ "op": "fim", "motivo": "pergunta" }));
+                Ok(json!("Pergunta mostrada ao Paulo. Encerre o turno agora: a resposta dele chega como a próxima mensagem."))
+            }
+            outro => Err(format!("ferramenta desconhecida: {outro}")),
+        }
+    }
+}
+
+/// Junta um `tool_call`/`tool_call_update` do ACP no evento de ferramenta do atelier.
+fn mesclar_ferramenta(e: &mut Value, u: &Value) {
+    if let Some(t) = u["title"].as_str().filter(|t| !t.is_empty()) {
+        e["titulo"] = json!(t);
+    }
+    if let Some(k) = u["kind"].as_str() {
+        e["kind"] = json!(k);
+    }
+    if let Some(s) = u["status"].as_str() {
+        e["status"] = json!(s);
+    }
+    if let Some(n) = u["_meta"]["claudeCode"]["toolName"].as_str().or(u["name"].as_str()) {
+        e["nome"] = json!(n);
+    }
+    let entrada = if u["rawInput"].is_null() || u["rawInput"] == json!({}) { u["args"].clone() } else { u["rawInput"].clone() };
+    if !entrada.is_null() && entrada != json!({}) {
+        e["entrada"] = json!(cortar(&entrada.to_string(), 4000));
+    }
+    if let Some(l) = u["locations"].as_array() {
+        let locais: Vec<Value> = l.iter().filter_map(|x| x["path"].as_str().map(|p| json!(p))).collect();
+        if !locais.is_empty() {
+            e["locais"] = json!(locais);
+        }
+    }
+    if let Some(cs) = u["content"].as_array() {
+        let mut saida = String::new();
+        let mut diffs = vec![];
+        for c in cs {
+            match c["type"].as_str() {
+                Some("diff") => diffs.push(json!({
+                    "caminho": c["path"],
+                    "antes": c["oldText"].as_str().map(|s| cortar(s, 200_000)),
+                    "depois": cortar(c["newText"].as_str().unwrap_or(""), 200_000),
+                })),
+                Some("content") => {
+                    let t = texto_do(&c["content"]);
+                    if !t.is_empty() {
+                        saida.push_str(&t);
+                        saida.push('\n');
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !diffs.is_empty() {
+            e["diffs"] = json!(diffs);
+        }
+        if !saida.is_empty() {
+            e["saida"] = json!(cortar(saida.trim_end(), 8000));
+        }
+    }
+    if e["saida"].as_str().is_none_or(|s| s.is_empty()) {
+        let bruto = &u["rawOutput"];
+        let t = match bruto {
+            Value::String(s) => s.clone(),
+            Value::Null => String::new(),
+            outro => outro.to_string(),
+        };
+        if !t.is_empty() {
+            e["saida"] = json!(cortar(&t, 8000));
+        }
+    }
+}
+
+/// A conversa em markdown (para o agente novo numa troca, para `ler_conversa` e para exportar).
+pub fn transcricao(eventos: &[Value]) -> String {
+    let mut s = String::new();
+    for e in eventos {
+        let ag = |e: &Value| agentes::nome(e["agente"].as_str().unwrap_or(""));
+        match e["tipo"].as_str().unwrap_or("") {
+            "usuario" => {
+                s.push_str(&format!("\n### Paulo\n{}\n", e["texto"].as_str().unwrap_or("")));
+                for a in e["anexos"].as_array().into_iter().flatten() {
+                    s.push_str(&format!("(anexo: {})\n", a["caminho"].as_str().or(a["nome"].as_str()).unwrap_or("")));
+                }
+            }
+            "texto" => s.push_str(&format!("\n### {}\n{}\n", ag(e), e["texto"].as_str().unwrap_or(""))),
+            "ferramenta" => {
+                let arquivos: Vec<&str> = e["diffs"].as_array().into_iter().flatten().filter_map(|d| d["caminho"].as_str()).collect();
+                let extra = if arquivos.is_empty() { String::new() } else { format!(" → {}", arquivos.join(", ")) };
+                s.push_str(&format!("- [{}] {} ({}){extra}\n", ag(e), e["titulo"].as_str().unwrap_or("ferramenta"), e["status"].as_str().unwrap_or("")));
+            }
+            "troca" => s.push_str(&format!(
+                "\n--- a conversa passou de {} para {} ---\n",
+                agentes::nome(e["de"].as_str().unwrap_or("")), agentes::nome(e["para"].as_str().unwrap_or(""))
+            )),
+            "componente" => s.push_str(&format!("- [{}] mostrou ao Paulo: {}\n", ag(e), cortar(&e["spec"].to_string(), 600))),
+            "pergunta" => s.push_str(&format!(
+                "- [{}] perguntou: {} → resposta: {}\n", ag(e), e["spec"]["pergunta"].as_str().unwrap_or(""),
+                if e["resposta"].is_null() { "(sem resposta)".to_string() } else { e["resposta"].to_string() }
+            )),
+            "aviso" => s.push_str(&format!("- (atelier: {})\n", e["texto"].as_str().unwrap_or(""))),
+            _ => {}
+        }
+    }
+    // conversa enorme: fica o fim (o começo está em `ler_conversa`)
+    const MAX: usize = 400_000;
+    if s.len() > MAX {
+        let mut i = s.len() - MAX;
+        while !s.is_char_boundary(i) {
+            i += 1;
+        }
+        s = format!("(o começo da conversa foi cortado; leia com a ferramenta `ler_conversa`)\n{}", &s[i..]);
+    }
+    s
+}
+
+// ---------- HTTP e WebSocket ----------
+
+fn bancada_de(b: &Banco) -> Result<crate::bancada::Bancada, Erro> {
+    b.bancada_ativa().ok_or(Erro::Invalido("nenhuma bancada aberta".into()))
+}
+
+async fn bloqueando<T: Send + 'static>(f: impl FnOnce() -> Result<T, Erro> + Send + 'static) -> Result<T, Erro> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| Erro::Invalido(e.to_string()))?
+}
+
+fn conexao(bancada: &str) -> Result<Connection, Erro> {
+    db::abrir(&crate::bancada::banco_da(bancada))
+}
+
+/// `GET /api/conversas?item=&arvore=1&arquivadas=1`
+pub async fn listar(State(b): State<Banco>, Query(q): Query<HashMap<String, String>>) -> R {
+    let banc = bancada_de(&b)?;
+    let item = q.get("item").and_then(|s| s.parse().ok());
+    let arvore = q.get("arvore").is_some_and(|s| s == "1");
+    let arquivadas = q.get("arquivadas").is_some_and(|s| s == "1");
+    let caminho = banc.caminho.clone();
+    let mut l = bloqueando(move || banco::listar(&conexao(&caminho)?, item, arvore, arquivadas)).await?;
+    for c in &mut l {
+        let id = c["id"].as_i64().unwrap_or(0);
+        if let Some(v) = viva_se_houver(&banc.caminho, id) {
+            let q = v.quadro.lock().unwrap_or_else(|e| e.into_inner());
+            c["trabalhando"] = json!(q.trabalhando || q.iniciando);
+        }
+    }
+    Ok(Json(json!(l)))
+}
+
+/// `POST /api/conversas { item_id, agente }`: a conversa nasce na pasta do documento (criada se ainda não há).
+pub async fn criar(State(b): State<Banco>, Json(d): Json<Value>) -> R {
+    let banc = bancada_de(&b)?;
+    let agente = d["agente"].as_str().filter(|a| agentes::AGENTES.iter().any(|x| x.0 == *a)).unwrap_or("claude").to_string();
+    let item = d["item_id"].as_i64();
+    let id = bloqueando(move || {
+        let conn = conexao(&banc.caminho)?;
+        let cwd = match item {
+            Some(i) => crate::pastas::criar(&conn, std::path::Path::new(&banc.caminho), &banc.nome, i, "Paulo")?,
+            None => banc.caminho.clone(),
+        };
+        banco::criar(&conn, item, &agente, Some(&cwd), "", &json!({}))
+    })
+    .await?;
+    Ok(Json(json!({ "id": id })))
+}
+
+/// `PATCH /api/conversas/{id} { titulo?, arquivada?, yolo?, item_id? }`
+pub async fn mudar(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
+    let banc = bancada_de(&b)?;
+    let caminho = banc.caminho.clone();
+    // conversa viva: o ator é dono da linha; muda no quadro dele e grava
+    let viva = viva_se_houver(&banc.caminho, id);
+    let aplicar = move |l: &mut Linha| {
+        if let Some(t) = d["titulo"].as_str() {
+            l.titulo = t.trim().to_string();
+            l.titulo_manual = true;
+        }
+        if let Some(a) = d["arquivada"].as_bool() {
+            l.arquivada = a;
+        }
+        if let Some(y) = d["yolo"].as_bool() {
+            l.yolo = y;
+        }
+        if d.get("item_id").is_some() {
+            l.item_id = d["item_id"].as_i64();
+        }
+        l.atualizada_em = db::agora();
+    };
+    match viva {
+        Some(v) => {
+            let l = {
+                let mut q = v.quadro.lock().unwrap_or_else(|e| e.into_inner());
+                aplicar(&mut q.linha);
+                q.linha.clone()
+            };
+            bloqueando(move || banco::gravar(&conexao(&caminho)?, &l)).await?;
+            let _ = v.cmd.send(Cmd::Mudou);
+        }
+        None => {
+            bloqueando(move || {
+                let conn = conexao(&caminho)?;
+                let mut l = banco::ler(&conn, id)?;
+                aplicar(&mut l);
+                banco::gravar(&conn, &l)
+            })
+            .await?;
+        }
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn apagar(State(b): State<Banco>, Path(id): Path<i64>) -> R {
+    let banc = bancada_de(&b)?;
+    if let Some(v) = VIVAS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(chave(&banc.caminho), id)) {
+        let _ = v.cmd.send(Cmd::Fechar);
+        let _ = v.saida.send(json!({ "op": "apagada" }).to_string());
+    }
+    // dá tempo do ator gravar o que tinha antes de apagar
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    bloqueando(move || banco::apagar(&conexao(&banc.caminho)?, id)).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// `GET /api/conversas/{id}/markdown`
+pub async fn markdown(State(b): State<Banco>, Path(id): Path<i64>) -> R {
+    let banc = bancada_de(&b)?;
+    let (l, ev) = bloqueando(move || {
+        let c = conexao(&banc.caminho)?;
+        Ok((banco::ler(&c, id)?, banco::eventos(&c, id)?))
+    })
+    .await?;
+    Ok(Json(json!({ "titulo": l.titulo, "markdown": format!("# {}\n{}", if l.titulo.is_empty() { "Conversa" } else { &l.titulo }, transcricao(&ev)) })))
+}
+
+pub async fn agentes_situacao() -> Json<Value> {
+    Json(json!(tokio::task::spawn_blocking(agentes::situacao).await.unwrap_or_default()))
+}
+
+pub async fn preparar(Path(id): Path<String>) -> R {
+    tokio::task::spawn_blocking(move || agentes::preparar(&id)).await.map_err(|e| Erro::Invalido(e.to_string()))?.map_err(Erro::Invalido)?;
+    Ok(Json(json!(tokio::task::spawn_blocking(agentes::situacao).await.unwrap_or_default())))
+}
+
+/// `GET /api/conversas/importaveis?agente=`: as sessões que o agente guardou (de qualquer pasta), para importar.
+pub async fn importaveis(State(b): State<Banco>, Query(q): Query<HashMap<String, String>>) -> R {
+    let banc = bancada_de(&b)?;
+    let agente = q.get("agente").cloned().unwrap_or_default();
+    let l = agentes::lancamento(&agente, false, std::path::Path::new(&banc.caminho)).map_err(Erro::Invalido)?;
+    let (c, _rx) = Cliente::abrir(&l).map_err(Erro::Invalido)?;
+    let ini = acp::iniciar(&c).await.map_err(|e| Erro::Invalido(format!("{e}\n{}", c.ultimo_erro())))?;
+    if ini["agentCapabilities"]["sessionCapabilities"].get("list").is_none() {
+        return Err(Erro::Invalido(format!("o {} não sabe listar as sessões", agentes::nome(&agente))));
+    }
+    let mut sessoes = vec![];
+    let mut cursor: Option<String> = None;
+    for _ in 0..20 {
+        let mut p = json!({});
+        if let Some(cu) = &cursor {
+            p["cursor"] = json!(cu);
+        }
+        let r = c.pedir("session/list", p, 60).await.map_err(Erro::Invalido)?;
+        sessoes.extend(r["sessions"].as_array().cloned().unwrap_or_default());
+        cursor = r["nextCursor"].as_str().map(String::from);
+        if cursor.is_none() || sessoes.len() >= 1000 {
+            break;
+        }
+    }
+    c.encerrar();
+    // as que já foram importadas (para a tela marcar)
+    let caminho = banc.caminho.clone();
+    let ja: Vec<String> = bloqueando(move || {
+        let conn = conexao(&caminho)?;
+        let mut st = conn.prepare("SELECT json_extract(estado, '$.importada.sessao') FROM conversas WHERE json_extract(estado, '$.importada.sessao') IS NOT NULL")?;
+        let v = st.query_map([], |r| r.get::<_, String>(0))?.filter_map(|x| x.ok()).collect();
+        Ok(v)
+    })
+    .await?;
+    let l: Vec<Value> = sessoes
+        .into_iter()
+        .map(|s| {
+            let id = s["sessionId"].as_str().unwrap_or("").to_string();
+            json!({ "sessao": id, "titulo": s["title"], "cwd": s["cwd"], "atualizada": s["updatedAt"], "importada": ja.contains(&id) })
+        })
+        .collect();
+    Ok(Json(json!(l)))
+}
+
+/// `POST /api/conversas/importar { agente, sessao, cwd, titulo, item_id }`: vira uma conversa do atelier; o
+/// histórico chega pelo `session/load`, e a conversa continua na mesma sessão do agente.
+pub async fn importar(State(b): State<Banco>, Json(d): Json<Value>) -> R {
+    let banc = bancada_de(&b)?;
+    let agente = d["agente"].as_str().unwrap_or("").to_string();
+    let sessao = d["sessao"].as_str().ok_or(Erro::Invalido("informe sessao".into()))?.to_string();
+    let cwd = d["cwd"].as_str().map(String::from);
+    let titulo = d["titulo"].as_str().unwrap_or("").to_string();
+    let item = d["item_id"].as_i64();
+    let caminho = banc.caminho.clone();
+    let id = bloqueando(move || {
+        let conn = conexao(&caminho)?;
+        let estado = json!({ "importar": true, "importada": { "agente": agente, "sessao": sessao, "em": db::agora() } });
+        let id = banco::criar(&conn, item, &agente, cwd.as_deref(), &titulo, &estado)?;
+        let mut l = banco::ler(&conn, id)?;
+        l.sessao = Some(sessao);
+        l.sessao_agente = Some(agente);
+        banco::gravar(&conn, &l)?;
+        Ok(id)
+    })
+    .await?;
+    obter(&banc.caminho, id)?;
+    Ok(Json(json!({ "id": id })))
+}
+
+/// `POST /api/conversas/{id}/ferramenta { nome, args }`: as ferramentas do MCP `atelier-conversa`.
+pub async fn ferramenta(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
+    let banc = bancada_de(&b)?;
+    let nome = d["nome"].as_str().unwrap_or("").to_string();
+    let args = d["args"].clone();
+    let caminho = banc.caminho.clone();
+    match nome.as_str() {
+        "conversas" => {
+            let r = bloqueando(move || {
+                let conn = conexao(&caminho)?;
+                let l = banco::ler(&conn, id)?;
+                let todas = args["todas"] == true || l.item_id.is_none();
+                let v = banco::listar(&conn, if todas { None } else { l.item_id }, true, args["arquivadas"] == true)?;
+                Ok(v.into_iter().map(|c| json!({
+                    "id": c["id"], "titulo": c["titulo"], "agente": c["agente"], "documento": c["documento"],
+                    "mensagens": c["mensagens"], "atualizada_em": c["atualizada_em"], "esta": c["id"] == id,
+                })).collect::<Vec<_>>())
+            })
+            .await?;
+            Ok(Json(json!({ "ok": true, "resultado": r })))
+        }
+        "ler_conversa" => {
+            let alvo = args["id"].as_i64().unwrap_or(id);
+            let r = bloqueando(move || {
+                let conn = conexao(&caminho)?;
+                let l = banco::ler(&conn, alvo)?;
+                let ev = banco::eventos(&conn, alvo)?;
+                let t = transcricao(&ev);
+                let desde = args["desde"].as_u64().unwrap_or(0) as usize;
+                let max = args["max"].as_u64().unwrap_or(60_000).clamp(2000, 200_000) as usize;
+                let mut ini = desde.min(t.len());
+                while !t.is_char_boundary(ini) {
+                    ini += 1;
+                }
+                let mut fim = (ini + max).min(t.len());
+                while !t.is_char_boundary(fim) {
+                    fim -= 1;
+                }
+                let mais = (fim < t.len()).then(|| format!("\n\n(continua: chame de novo com desde = {fim})"));
+                Ok(json!(format!("# Conversa {} — {} ({})\n{}{}", l.id, l.titulo, agentes::nome(&l.agente), &t[ini..fim], mais.unwrap_or_default())))
+            })
+            .await?;
+            Ok(Json(json!({ "ok": true, "resultado": r })))
+        }
+        "buscar_conversas" => {
+            let texto = args["texto"].as_str().unwrap_or("").to_string();
+            let r = bloqueando(move || {
+                let conn = conexao(&caminho)?;
+                let l = banco::ler(&conn, id)?;
+                banco::buscar(&conn, if args["todas"] == true { None } else { l.item_id }, &texto)
+            })
+            .await?;
+            Ok(Json(json!({ "ok": true, "resultado": r })))
+        }
+        _ => {
+            let v = obter(&banc.caminho, id)?;
+            let (tx, rx) = oneshot::channel();
+            v.cmd.send(Cmd::Ferramenta { nome, args, resp: tx }).map_err(|_| Erro::Invalido("a conversa fechou".into()))?;
+            match tokio::time::timeout(Duration::from_secs(20), rx).await {
+                Ok(Ok(Ok(r))) => Ok(Json(json!({ "ok": true, "resultado": r }))),
+                Ok(Ok(Err(e))) => Ok(Json(json!({ "ok": false, "erro": e }))),
+                _ => Err(Erro::Invalido("a conversa não respondeu".into())),
+            }
+        }
+    }
+}
+
+/// `GET /api/conversas/{id}/ws` (WebSocket): a foto da conversa ao conectar, depois cada mudança. A tela manda
+/// `{op: "enviar" | "parar" | "trocar" | "compactar" | "responder" | "permissao" | "opcao" | ...}`.
+pub async fn ws(State(b): State<Banco>, Path(id): Path<i64>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
+    let origem = headers.get("origin").and_then(|v| v.to_str().ok()).unwrap_or("");
+    if !crate::terminal::origem_permitida(origem) {
+        return (StatusCode::FORBIDDEN, "origem não permitida").into_response();
+    }
+    let Some(banc) = b.bancada_ativa() else { return (StatusCode::BAD_REQUEST, "nenhuma bancada aberta").into_response() };
+    let viva = match obter(&banc.caminho, id) {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    ws.max_message_size(64 << 20).on_upgrade(move |s| ligar(s, viva))
+}
+
+async fn ligar(socket: WebSocket, viva: Arc<Viva>) {
+    let (mut tx, mut rx) = socket.split();
+    // foto + inscrição sob o mesmo trinco: nada se perde entre uma e outra
+    let (foto, mut sub) = {
+        let q = viva.quadro.lock().unwrap_or_else(|e| e.into_inner());
+        let mut f = q.resumo();
+        f["op"] = json!("tudo");
+        f["eventos"] = json!(q.eventos);
+        (f.to_string(), viva.saida.subscribe())
+    };
+    if tx.send(Message::Text(foto.into())).await.is_err() {
+        return;
+    }
+    let envio = tokio::spawn(async move {
+        loop {
+            match sub.recv().await {
+                Ok(m) => {
+                    if tx.send(Message::Text(m.into())).await.is_err() {
+                        break;
+                    }
+                }
+                // ficou para trás: a tela pede a foto de novo
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    if tx.send(Message::Text(json!({ "op": "atrasou" }).to_string().into())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    while let Some(Ok(m)) = rx.next().await {
+        let Message::Text(t) = m else { continue };
+        let Ok(d) = serde_json::from_str::<Value>(&t) else { continue };
+        let i = |k: &str| d[k].as_u64().unwrap_or(0) as usize;
+        let c = match d["op"].as_str().unwrap_or("") {
+            "enviar" => Cmd::Enviar {
+                texto: d["texto"].as_str().unwrap_or("").to_string(),
+                anexos: d["anexos"].as_array().cloned().unwrap_or_default(),
+                oculto: false,
+            },
+            "parar" => Cmd::Parar,
+            "trocar" => Cmd::Trocar { agente: d["agente"].as_str().unwrap_or("").to_string() },
+            "compactar" => Cmd::Compactar,
+            "responder" => Cmd::Responder { evento: i("evento"), valor: d["valor"].clone() },
+            "permissao" => Cmd::Permissao { evento: i("evento"), opcao: d["opcao"].as_str().unwrap_or("").to_string() },
+            "opcao" => Cmd::Opcao { config: d["config"].as_str().unwrap_or("").to_string(), valor: d["valor"].clone() },
+            "tirar_da_fila" => Cmd::TirarDaFila { i: i("i") },
+            "usado" => Cmd::Usado { evento: i("evento") },
+            "enviar_agora" => Cmd::EnviarAgora { i: i("i") },
+            _ => continue,
+        };
+        if viva.cmd.send(c).is_err() {
+            break;
+        }
+    }
+    envio.abort();
+}

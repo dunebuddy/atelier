@@ -19,6 +19,8 @@ const env = {
   ATELIER_ORIGEM: `http://localhost:${TELA}`,
   ATELIER_VITE_PORTA: String(TELA),
   VITE_ATELIER_API: `http://127.0.0.1:${API}/api`,
+  // a conversa com os agentes injeta o servidor MCP da conversa: o do build de debug
+  ATELIER_MCP: path.resolve("target", "debug", process.platform === "win32" ? "atelier-mcp.exe" : "atelier-mcp"),
 };
 // no Windows, o ConPTY novo ao lado do servidor de teste, como o instalador faz com o app (src-tauri/conpty/LEIAME.md)
 if (process.platform === "win32") {

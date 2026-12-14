@@ -9,6 +9,7 @@ pub mod checklist;
 pub mod comentarios;
 pub mod cofre;
 pub mod consultas;
+pub mod conversa;
 pub mod db;
 pub mod disco;
 pub mod explorador;

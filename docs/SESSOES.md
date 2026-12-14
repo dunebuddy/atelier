@@ -943,3 +943,20 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
   com currentColor, porque o do Codex "parece do PowerShell"). Bloco por agente com fundo tingido e barrinha de 2 px.
 - **Ponto de parada:** o Paulo seguir ajustando o protótipo e aprovar o plano; depois, o passo 2 do plano (prova dos
   três agentes pelo ACP, sobretudo o Antigravity).
+
+## 2026-12-14 — conversa com os agentes: integração (worktree `conversa`)
+- O Paulo aprovou o protótipo ("pode integrar, tome seu tempo") e pediu **importar sessões** dos agentes, e usar o
+  **pacote do OpenUI** em vez de componentes nossos. Autorizou rodar os três agentes soltos para testar.
+- Prova real dos três pelo ACP (sonda em scratchpad): ver `PLANO.md` §3. MCP da conversa = `atelier-conversa`.
+- **Núcleo** (`core/src/conversa/`): `acp.rs` (cliente JSON-RPC por stdio), `agentes.rs` (lançar, YOLO, baixar os
+  adaptadores para `<dados locais>/atelier/acp`, `ATELIER_ACP` muda a pasta), `banco.rs` (migração 18: `conversas`,
+  `conversa_eventos`), `mod.rs` (um ator por conversa aberta: processo do agente, eventos normalizados, fila, troca
+  de agente com a transcrição, importação por `session/load`, ferramentas, WebSocket `/api/conversas/{id}/ws`).
+- **MCP** (`mcp/src/conversa.rs`, `atelier-mcp conversa <id>`): plano, como_mostrar, mostrar, atualizar, perguntar,
+  conversas, ler_conversa, buscar_conversas.
+- **Tela** (`src/components/conversa/`): `Conversa.tsx` (rota `{ v: "conversa", id }`), `Botao.tsx` (ao lado do
+  terminal, na barra do painel), `OpenUI.tsx`/`openuiLib.ts`/`openuiTema.ts`, `diff.ts`, `conversa.css`.
+- Testado no app de teste (`ATELIER_ACP=... bun scripts/teste.mjs <home>` + puppeteer/Firefox): conversa nova com o
+  Claude pela tela (tarefas, arquivo, pergunta respondida por clique), diffs abrindo pela lista da direita, gráfico
+  OpenUI, troca entre os três, importação do Codex pela tela.
+- **Ponto de parada:** o Paulo testar; commit na branch `conversa` (sem push) com o ok dele.

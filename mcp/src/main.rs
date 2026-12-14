@@ -14,6 +14,8 @@ use std::io::{BufRead, Write};
 
 const VERSAO_PROTOCOLO: &str = "2025-06-18";
 
+mod conversa;
+
 /// `atelier-mcp hook <trabalhando|esperando|terminou>`: o hook dos agentes (instalado em Integrações). Só age dentro
 /// de um terminal do atelier (`ATELIER_SESSAO`); avisa a API e sai sempre com sucesso, rápido, para nunca travar o
 /// agente (com o app fechado, não faz nada). Da entrada do agente só se olha o `notification_type` do "esperando";
@@ -62,6 +64,12 @@ fn main() {
         if antigravity {
             println!("{}", if evento == "terminou" { r#"{"decision":"stop"}"# } else { "{}" });
         }
+        return;
+    }
+    // o servidor de uma conversa do atelier (injetado pelo app na sessão ACP): só as ferramentas da conversa
+    if args.get(1).map(String::as_str) == Some("conversa") {
+        let id = args.get(2).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+        conversa::servir(id);
         return;
     }
     let mut autor = String::from("Agente");
@@ -927,7 +935,7 @@ fn post_api(caminho: &str, corpo: &Value) -> Result<Value, String> {
 }
 
 /// Como `post_api`, mas esperando a resposta por mais tempo (o pedido ao cofre espera o Paulo responder na tela).
-fn post_api_esperando(caminho: &str, corpo: &Value, segundos: u64) -> Result<Value, String> {
+pub(crate) fn post_api_esperando(caminho: &str, corpo: &Value, segundos: u64) -> Result<Value, String> {
     use std::io::Read;
     use std::net::TcpStream;
     let mut s = TcpStream::connect(("127.0.0.1", atelier_core::api::porta())).map_err(|_| "o app atelier não está aberto (o valor de um segredo só sai com o Paulo permitindo na tela)".to_string())?;

@@ -1,0 +1,202 @@
+//! Cliente ACP (Agent Client Protocol, v1) mínimo: JSON-RPC 2.0, uma mensagem por linha, no stdin/stdout do
+//! adaptador do agente (Claude Code, Codex, Antigravity). Feito à mão, sem o crate do protocolo: a API do crate muda
+//! a cada versão maior e cada agente manda campos a mais; aqui tudo é `serde_json::Value`.
+
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{mpsc, oneshot};
+
+/// O que chega do agente sem ter sido pedido.
+pub enum Entrada {
+    /// notificação (`session/update` e outras)
+    Aviso { metodo: String, params: Value },
+    /// pedido que espera resposta (`session/request_permission`...)
+    Pedido { id: Value, metodo: String, params: Value },
+    /// o processo terminou; `erro` traz o fim da saída de erro
+    Saiu { erro: String },
+}
+
+pub type Resposta = Result<Value, String>;
+
+/// Como abrir o adaptador de um agente.
+pub struct Lancamento {
+    pub programa: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub cwd: PathBuf,
+}
+
+pub struct Cliente {
+    escrita: tokio::sync::Mutex<ChildStdin>,
+    pendentes: Arc<Mutex<HashMap<u64, oneshot::Sender<Resposta>>>>,
+    proximo: AtomicU64,
+    filho: Mutex<Option<Child>>,
+    /// as últimas linhas da saída de erro (para explicar quando o agente cai)
+    pub erros: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl Cliente {
+    pub fn abrir(l: &Lancamento) -> Result<(Arc<Cliente>, mpsc::UnboundedReceiver<Entrada>), String> {
+        let mut c = Command::new(&l.programa);
+        c.args(&l.args)
+            .current_dir(&l.cwd)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        // rodando de um AppImage: o agente não herda as bibliotecas da imagem
+        crate::sistema::ambiente_limpo_tokio(&mut c);
+        for (k, v) in &l.env {
+            c.env(k, v);
+        }
+        #[cfg(windows)]
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let mut filho = c.spawn().map_err(|e| format!("não consegui abrir {}: {e}", l.programa.display()))?;
+        let stdin = filho.stdin.take().ok_or("sem stdin")?;
+        let stdout = filho.stdout.take().ok_or("sem stdout")?;
+        let stderr = filho.stderr.take().ok_or("sem stderr")?;
+        let pendentes: Arc<Mutex<HashMap<u64, oneshot::Sender<Resposta>>>> = Default::default();
+        let erros: Arc<Mutex<VecDeque<String>>> = Default::default();
+        let (tx, rx) = mpsc::unbounded_channel();
+
+        let e2 = erros.clone();
+        tokio::spawn(async move {
+            let mut linhas = BufReader::new(stderr).lines();
+            while let Ok(Some(l)) = linhas.next_line().await {
+                let mut e = e2.lock().unwrap_or_else(|x| x.into_inner());
+                if e.len() >= 40 {
+                    e.pop_front();
+                }
+                e.push_back(l);
+            }
+        });
+
+        let p2 = pendentes.clone();
+        let e3 = erros.clone();
+        tokio::spawn(async move {
+            let mut leitor = BufReader::with_capacity(1 << 16, stdout);
+            let mut linha = String::new();
+            loop {
+                linha.clear();
+                match leitor.read_line(&mut linha).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let Ok(m) = serde_json::from_str::<Value>(linha.trim()) else { continue };
+                let metodo = m.get("method").and_then(|x| x.as_str()).map(String::from);
+                let id = m.get("id").filter(|i| !i.is_null()).cloned();
+                match (metodo, id) {
+                    (None, Some(id)) => {
+                        let Some(n) = id.as_u64() else { continue };
+                        let s = p2.lock().unwrap_or_else(|x| x.into_inner()).remove(&n);
+                        if let Some(s) = s {
+                            let r = match m.get("error") {
+                                Some(e) => Err(e.get("message").and_then(|x| x.as_str()).map(String::from).unwrap_or_else(|| e.to_string())),
+                                None => Ok(m.get("result").cloned().unwrap_or(Value::Null)),
+                            };
+                            let _ = s.send(r);
+                        }
+                    }
+                    (Some(metodo), Some(id)) => {
+                        let _ = tx.send(Entrada::Pedido { id, metodo, params: m.get("params").cloned().unwrap_or(Value::Null) });
+                    }
+                    (Some(metodo), None) => {
+                        let _ = tx.send(Entrada::Aviso { metodo, params: m.get("params").cloned().unwrap_or(Value::Null) });
+                    }
+                    _ => {}
+                }
+            }
+            for (_, s) in p2.lock().unwrap_or_else(|x| x.into_inner()).drain() {
+                let _ = s.send(Err("o agente fechou".into()));
+            }
+            // dá um instante para a saída de erro terminar de chegar
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let erro = e3.lock().unwrap_or_else(|x| x.into_inner()).iter().rev().take(8).rev().cloned().collect::<Vec<_>>().join("\n");
+            let _ = tx.send(Entrada::Saiu { erro });
+        });
+
+        Ok((
+            Arc::new(Cliente { escrita: tokio::sync::Mutex::new(stdin), pendentes, proximo: AtomicU64::new(1), filho: Mutex::new(Some(filho)), erros }),
+            rx,
+        ))
+    }
+
+    async fn escrever(&self, v: &Value) -> Result<(), String> {
+        let mut s = v.to_string();
+        s.push('\n');
+        let mut w = self.escrita.lock().await;
+        w.write_all(s.as_bytes()).await.map_err(|e| format!("o agente não está ouvindo: {e}"))?;
+        w.flush().await.map_err(|e| e.to_string())
+    }
+
+    /// Manda um pedido e devolve onde a resposta vai chegar (sem esperar).
+    pub async fn enviar(&self, metodo: &str, params: Value) -> Result<oneshot::Receiver<Resposta>, String> {
+        let id = self.proximo.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pendentes.lock().unwrap_or_else(|x| x.into_inner()).insert(id, tx);
+        if let Err(e) = self.escrever(&json!({ "jsonrpc": "2.0", "id": id, "method": metodo, "params": params })).await {
+            self.pendentes.lock().unwrap_or_else(|x| x.into_inner()).remove(&id);
+            return Err(e);
+        }
+        Ok(rx)
+    }
+
+    /// Pedido com espera pela resposta (com limite de tempo).
+    pub async fn pedir(&self, metodo: &str, params: Value, segundos: u64) -> Resposta {
+        let rx = self.enviar(metodo, params).await?;
+        match tokio::time::timeout(std::time::Duration::from_secs(segundos), rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => Err("o agente fechou".into()),
+            Err(_) => Err(format!("o agente não respondeu a {metodo} em {segundos} s")),
+        }
+    }
+
+    pub async fn notificar(&self, metodo: &str, params: Value) -> Result<(), String> {
+        self.escrever(&json!({ "jsonrpc": "2.0", "method": metodo, "params": params })).await
+    }
+
+    pub async fn responder(&self, id: Value, resultado: Value) -> Result<(), String> {
+        self.escrever(&json!({ "jsonrpc": "2.0", "id": id, "result": resultado })).await
+    }
+
+    pub async fn recusar(&self, id: Value, mensagem: &str) -> Result<(), String> {
+        self.escrever(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": mensagem } })).await
+    }
+
+    pub fn ultimo_erro(&self) -> String {
+        self.erros.lock().unwrap_or_else(|x| x.into_inner()).iter().rev().take(8).rev().cloned().collect::<Vec<_>>().join("\n")
+    }
+
+    /// Encerra o processo do agente (e o que ele abriu, no que der).
+    pub fn encerrar(&self) {
+        if let Some(mut f) = self.filho.lock().unwrap_or_else(|x| x.into_inner()).take() {
+            let _ = f.start_kill();
+        }
+    }
+}
+
+impl Drop for Cliente {
+    fn drop(&mut self) {
+        self.encerrar();
+    }
+}
+
+/// `initialize` com o que o atelier sabe receber (plano por id, compactação, avisos). Não anuncia `fs` nem
+/// `terminal`: o agente lê, grava e roda comandos ele mesmo, direto na máquina.
+pub async fn iniciar(c: &Cliente) -> Resposta {
+    c.pedir(
+        "initialize",
+        json!({
+            "protocolVersion": 1,
+            "clientInfo": { "name": "atelier", "title": "atelier", "version": env!("CARGO_PKG_VERSION") },
+            "clientCapabilities": { "plan": {}, "session": { "compaction": {}, "notices": {} } },
+        }),
+        60,
+    )
+    .await
+}

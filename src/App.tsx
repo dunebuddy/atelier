@@ -61,6 +61,7 @@ function rotuloSimples(r: Rota): string {
     case "arquivos": return r.titulo ?? "arquivos";
     case "pastas": return r.titulo ?? "pastas";
     case "site": return r.titulo ?? r.url;
+    case "conversa": return "Conversa";
     default: return r.v;
   }
 }

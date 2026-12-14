@@ -1,0 +1,145 @@
+//! `atelier-mcp conversa <id>`: o servidor MCP que o app injeta em cada sessão de conversa (ACP). Só as ferramentas
+//! da conversa: lista de tarefas, componentes no chat (OpenUI), perguntas e as outras conversas da árvore. O resto do
+//! atelier continua no servidor `atelier` normal do agente.
+
+use serde_json::{json, Value};
+use std::io::{BufRead, Write};
+
+/// O manual da linguagem OpenUI (gerado de `@openuidev/react-ui` por `scripts/openui-manual.mjs`, na mesma versão
+/// do pacote que a tela usa para desenhar).
+const MANUAL_OPENUI: &str = include_str!("openui.md");
+
+const INSTRUCOES: &str = "Ferramentas da conversa do atelier em que você está (o chat que o Paulo vê). `plano`: a lista de \
+tarefas ao lado do chat. `mostrar`: desenha componentes ricos no chat (gráficos, tabelas, formulários, cartões) a partir de \
+um programa OpenUI Lang; leia `como_mostrar` uma vez antes do primeiro uso. `perguntar`: pergunta com opções; a resposta \
+chega como a próxima mensagem. `conversas`, `ler_conversa`, `buscar_conversas`: as outras conversas da árvore do workspace.";
+
+fn ferramentas() -> Value {
+    let conversa = json!({ "type": "integer", "description": "o número desta conversa (vem nas instruções do atelier); pode omitir" });
+    json!([
+        {
+            "name": "plano",
+            "description": "A lista de tarefas desta conversa, que o Paulo vê ao lado do chat (no jeito do Antigravity). Antes de um trabalho com mais de um passo: acao \"definir\" com os itens. Ao começar um item: acao \"marcar\", item N, estado \"fazendo\"; ao terminar: estado \"feito\". acao \"ler\" devolve a lista; \"limpar\" apaga.",
+            "inputSchema": { "type": "object", "properties": {
+                "conversa": conversa,
+                "acao": { "type": "string", "enum": ["definir", "marcar", "ler", "limpar"] },
+                "itens": { "type": "array", "items": { "type": "string" }, "description": "definir: os itens, em ordem" },
+                "item": { "type": "integer", "description": "marcar: o número do item, começando em 1" },
+                "estado": { "type": "string", "enum": ["pendente", "fazendo", "feito", "cancelado"] }
+            }, "required": ["acao"] }
+        },
+        {
+            "name": "como_mostrar",
+            "description": "O manual da linguagem OpenUI Lang (os componentes que `mostrar` desenha e como escrever). Leia antes de usar `mostrar` pela primeira vez nesta conversa.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "mostrar",
+            "description": "Desenha componentes ricos no chat do Paulo: gráficos (barra, linha, área, pizza...), tabelas, cartões, números, etiquetas, passos, abas, formulários com botões. Recebe um programa OpenUI Lang (veja `como_mostrar`). Use quando ver for melhor do que ler. Botões e formulários mandam a escolha do Paulo como a próxima mensagem. Devolve o id do componente (para `atualizar`).",
+            "inputSchema": { "type": "object", "properties": {
+                "conversa": conversa,
+                "openui": { "type": "string", "description": "o programa OpenUI Lang (começa por `root = ...`)" },
+                "titulo": { "type": "string", "description": "opcional: uma linha que aparece acima" }
+            }, "required": ["openui"] }
+        },
+        {
+            "name": "atualizar",
+            "description": "Troca o conteúdo de um componente já mostrado (por exemplo, um progresso ou números que mudaram).",
+            "inputSchema": { "type": "object", "properties": {
+                "conversa": conversa,
+                "id": { "type": "integer" },
+                "openui": { "type": "string" },
+                "titulo": { "type": "string" }
+            }, "required": ["id", "openui"] }
+        },
+        {
+            "name": "perguntar",
+            "description": "Mostra ao Paulo uma pergunta com opções clicáveis (ou texto livre, sem opções). Retorna na hora; a resposta dele chega como a próxima mensagem. Depois de perguntar, encerre o turno.",
+            "inputSchema": { "type": "object", "properties": {
+                "conversa": conversa,
+                "pergunta": { "type": "string" },
+                "opcoes": { "type": "array", "items": { "type": "string" } },
+                "multipla": { "type": "boolean", "description": "pode escolher mais de uma" },
+                "livre": { "type": "boolean", "description": "aceita também texto livre" },
+                "detalhe": { "type": "string", "description": "uma linha de contexto, opcional" }
+            }, "required": ["pergunta"] }
+        },
+        {
+            "name": "conversas",
+            "description": "As conversas da árvore deste workspace (o documento, o pai, os filhos, os irmãos), com título, agente, documento e data. `todas`: as da bancada inteira.",
+            "inputSchema": { "type": "object", "properties": { "conversa": conversa, "todas": { "type": "boolean" }, "arquivadas": { "type": "boolean" } } }
+        },
+        {
+            "name": "ler_conversa",
+            "description": "Lê uma conversa em markdown (mensagens do Paulo e dos agentes, ferramentas em uma linha). Longa: vem em partes; chame de novo com `desde`.",
+            "inputSchema": { "type": "object", "properties": {
+                "conversa": conversa,
+                "id": { "type": "integer", "description": "a conversa a ler (sem: esta)" },
+                "desde": { "type": "integer" },
+                "max": { "type": "integer", "description": "caracteres por parte (padrão 60000)" }
+            } }
+        },
+        {
+            "name": "buscar_conversas",
+            "description": "Busca um texto nas mensagens das conversas da árvore deste workspace (`todas`: da bancada inteira).",
+            "inputSchema": { "type": "object", "properties": { "conversa": conversa, "texto": { "type": "string" }, "todas": { "type": "boolean" } }, "required": ["texto"] }
+        }
+    ])
+}
+
+fn chamar(id_padrao: i64, nome: &str, a: &Value) -> Result<String, String> {
+    if nome == "como_mostrar" {
+        return Ok(MANUAL_OPENUI.to_string());
+    }
+    let id = a["conversa"].as_i64().filter(|i| *i > 0).unwrap_or(id_padrao);
+    if id <= 0 {
+        return Err("informe `conversa` (o número da conversa, que vem nas instruções do atelier)".into());
+    }
+    let r = crate::post_api_esperando(&format!("/api/conversas/{id}/ferramenta"), &json!({ "nome": nome, "args": a }), 30)?;
+    if r["ok"] == true {
+        Ok(match &r["resultado"] {
+            Value::String(s) => s.clone(),
+            v => serde_json::to_string_pretty(v).unwrap_or_default(),
+        })
+    } else {
+        Err(r["erro"].as_str().map(String::from).unwrap_or_else(|| r.to_string()))
+    }
+}
+
+pub fn servir(id: i64) {
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout().lock();
+    for linha in stdin.lock().lines() {
+        let Ok(linha) = linha else { break };
+        let Ok(msg) = serde_json::from_str::<Value>(&linha) else { continue };
+        let Some(rid) = msg.get("id").cloned() else { continue };
+        let params = msg.get("params").cloned().unwrap_or(json!({}));
+        let r: Result<Value, (i64, String)> = match msg["method"].as_str().unwrap_or("") {
+            "initialize" => Ok(json!({
+                "protocolVersion": params["protocolVersion"].as_str().unwrap_or(crate::VERSAO_PROTOCOLO),
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "atelier-conversa", "version": env!("CARGO_PKG_VERSION") },
+                "instructions": INSTRUCOES,
+            })),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": ferramentas() })),
+            "tools/call" => {
+                let nome = params["name"].as_str().unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                Ok(match chamar(id, nome, &args) {
+                    Ok(t) => json!({ "content": [{ "type": "text", "text": t }] }),
+                    Err(e) => json!({ "content": [{ "type": "text", "text": format!("Erro: {e}") }], "isError": true }),
+                })
+            }
+            "resources/list" => Ok(json!({ "resources": [] })),
+            "prompts/list" => Ok(json!({ "prompts": [] })),
+            outro => Err((-32601, format!("método desconhecido: {outro}"))),
+        };
+        let resp = match r {
+            Ok(v) => json!({ "jsonrpc": "2.0", "id": rid, "result": v }),
+            Err((code, message)) => json!({ "jsonrpc": "2.0", "id": rid, "error": { "code": code, "message": message } }),
+        };
+        let _ = writeln!(out, "{resp}");
+        let _ = out.flush();
+    }
+}

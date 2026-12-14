@@ -80,8 +80,25 @@ para a conversa" baixa o adaptador para `~/.local/share/atelier/acp/` (Windows: 
 assinatura/soma. O do Claude vem do release dele; o do Codex nós compilamos no CI do atelier (com Bun) e publicamos
 junto das releases do atelier, porque o Paulo não tem Node. O Antigravity não precisa de nada.
 
-**A testar logo no começo** (decide detalhes, não o desenho): o Antigravity aceita `mcpServers` e `systemPrompt` no
-`session/new`? Manda algum plano? Qual o comando de compactar? Os adaptadores sobem bem no Windows?
+**Prova real (2026-12-14):**
+- **Antigravity** (`agy acp --dangerously-skip-permissions`, 1.5.30): conversa, `usage_update` (janela de 1M),
+  título automático (`session_info_update`), `/compact` anunciado, `session/list` com as sessões dele. **Ignora o
+  `systemPrompt` padrão**; as instruções vão em `_meta: { antigravity: { systemPrompt: { append: "texto" } } }` (testado:
+  obedeceu). **Aceita MCP stdio do cliente** (chama por `call_mcp_tool`), mas um servidor com o mesmo nome de um que
+  já está na config global dele perde para o global: por isso as ferramentas da conversa recebem o código da
+  conversa como parâmetro (vem nas instruções), em vez de depender só de variável de ambiente.
+- **Claude Code** (`claude-agent-acp` 0.117.1, executável do release; o `claude` que vem junto é apagado quando o
+  Paulo já tem o dele, apontado por `CLAUDE_CODE_EXECUTABLE`): `systemPrompt` append obedecido, `plan_update` (com
+  `CLAUDE_CODE_ENABLE_TODO_TOOLS=1`), `usage_update` com custo, `session/list` com todas as sessões. Um MCP injetado
+  com o mesmo nome de um global ("atelier") some: o da conversa se chama **`atelier-conversa`**.
+- **Codex** (`@agentclientprotocol/codex-acp` 2.14.1 rodando pelo Bun, `--omit optional` = 18 MB; 418 MB sem isso):
+  `systemPrompt` obedecido, `usage_update` (janela de 475 mil), mas o `update_plan` não apareceu: usa a ferramenta
+  `plano` do atelier.
+- Prova completa pelo app de teste: Antigravity fez plano + arquivo + gráfico OpenUI; troca para o Claude (sabia do
+  trabalho anterior) e para o Codex (mexeu no mesmo arquivo); importação de sessão do Claude e do Codex continuando
+  na mesma sessão; pergunta com opções respondida por clique.
+
+**Ainda a testar:** os adaptadores no Windows (e o Bun lá, que o Codex exige).
 
 ## 4. O que o atelier ensina aos agentes (systemPrompt append + MCP)
 
@@ -118,6 +135,16 @@ Toda conversa começa com um texto curto do atelier (append, não substitui o do
 
 O mesmo mecanismo serve para "nova conversa a partir desta", para reabrir uma conversa de agente que não tem
 `resume`, e para o "voltar até aqui" quando o agente não sabe voltar.
+
+## 5b. Importar sessões dos agentes (pedido do Paulo, 2026-12-14)
+
+"Seria legal se eu conseguisse carregar as sessões dos outros agentes... importar para o atelier, aí ela vem como uma
+conversa do atelier e eu posso continuar dela." Na lista de conversas, **Importar de um agente**: escolhe o agente,
+o atelier pede `session/list` (todas as sessões dele, com título, pasta e data; filtro por pasta e busca), o Paulo
+escolhe uma e o atelier faz `session/load`: o agente **reproduz a conversa inteira** como `session/update`, que o
+atelier grava como eventos de uma conversa nova do workspace (marcada "importada do Claude Code, sessão X"). A
+conversa continua com a mesma sessão do agente (sem perder nada) ou, se trocar de agente, pelo caminho da seção 5.
+Limitação conhecida: no Antigravity, conversas criadas no app ou no IDE dele não aparecem no `session/list`.
 
 ## 6. A tela
 
@@ -167,11 +194,17 @@ O mesmo mecanismo serve para "nova conversa a partir desta", para reabrir uma co
 
 ## 7. Componentes que o agente mostra ("Open UI")
 
-O "Open UI" que o Paulo viu é quase certamente o **OpenUI da Thesys** (padrão aberto de UI gerada por modelo). Os
-parecidos: A2UI do Google, MCP Apps, json-render da Vercel. Nenhum dos três agentes desenha esses padrões sozinho
-pelo ACP, então o caminho confiável é **o catálogo ser do atelier**, chamado pelas ferramentas `mostrar`/`perguntar`
-do MCP do atelier, com os dados validados por esquema (erro claro de volta ao agente se vier errado). O desenho segue
-o estilo e os temas do atelier.
+**Decisão (2026-12-14, a pedido do Paulo: "vai ser estúpido a gente não utilizar o pacote"): o pacote do OpenUI
+da Thesys** (`@openuidev/react-ui` 0.20.4 + `react-lang` 1.3.0, MIT, roda 100% local, sem conta). O protótipo tinha
+componentes inventados por nós; a tela de verdade usa os do pacote. O agente escreve OpenUI Lang na ferramenta
+`mostrar` (o manual vem de `como_mostrar`, gerado do próprio pacote por `scripts/openui-manual.mjs` para
+`mcp/src/openui.md`); a tela desenha com o `Renderer`, carregado só quando aparece. Tema pelo `ThemeProvider` com as
+variáveis `--openui-*` apontando para as do atelier (`openuiTema.ts`): segue claro, escuro, Nord e os de arquivo.
+Fora da biblioteca (`openuiLib.ts`): imagens, carrossel, radar/radial, tabela editável, follow-ups. Botão do
+componente vira mensagem ao agente; link abre no atelier; componente respondido fica travado. A pergunta simples
+continua sendo a ferramenta `perguntar` (cartão próprio, resposta vai ao agente sem balão repetido).
+
+O texto abaixo foi o plano antes da decisão, mantido para histórico:
 
 Catálogo (★ entra já; o resto também entra nesta leva, como o Paulo pediu "tudo de uma vez"):
 ★ pergunta (única, múltipla, texto, confirmar) · ★ formulário · ★ botões de ação · ★ gráfico (linha, barra, área,

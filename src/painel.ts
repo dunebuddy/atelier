@@ -311,7 +311,7 @@ export function fecharGrupo(e: EstadoPainel, mi: number): EstadoPainel {
 export const rotaDe = (j: Janela): Rota => j.hist[j.pos];
 
 /** Terminal e arquivos não navegam para outra coisa: o que se abre "nele" vai para uma janela nova. */
-export const fixa = (r: Rota) => r.v === "terminal" || r.v === "arquivos" || r.v === "pastas" || r.v === "site";
+export const fixa = (r: Rota) => r.v === "terminal" || r.v === "arquivos" || r.v === "pastas" || r.v === "site" || r.v === "conversa";
 
 export function novaJanela(r: Rota, largura = 2): Janela {
   return { id: novoId(), hist: [r], pos: 0, largura };

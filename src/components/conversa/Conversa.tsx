@@ -1,0 +1,1094 @@
+// A conversa com os agentes (Claude Code, Codex, Antigravity) pelo ACP. Mora numa aba do painel, no workspace do
+// documento. Três colunas, pensadas para metade da tela: conversas da árvore à esquerda (escondível), o papo no
+// meio (da borda esquerda à direita) e, com espaço, tarefas e arquivos mudados à direita. O núcleo (core/src/conversa)
+// é dono do processo do agente e dos eventos; a tela só desenha e manda pedidos pelo WebSocket.
+import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { marked } from "marked";
+import {
+  Archive, ArrowRight, Brain, Check, ChevronDown, ChevronRight, Circle, CircleDot, Copy, Download, FileText, GitBranch,
+  Globe, History, ListChecks, Loader2, MessageSquarePlus, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
+  PanelRight, PanelRightDashed, Paperclip, Pencil, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Wrench,
+  X, Zap,
+} from "lucide-react";
+import { BASE } from "../../api";
+import { BANCADA_DA_JANELA } from "../../janela";
+import { notificar } from "../../notificacoes";
+import { abrir, avisar, falhou, lerBase64, quando } from "../../ui";
+import { BotaoDitado } from "../Ditado";
+import { AGENTES, IDS, lembrarAgente, nomeDo, Selo, type AgenteId } from "./agentes";
+import { contar, diffLinhas, type LinhaDiff } from "./diff";
+import "./conversa.css";
+
+const OpenUI = lazy(() => import("./OpenUI"));
+const WS = BASE.replace(/^http/, "ws");
+
+// ---------- o que vem do núcleo ----------
+
+export interface Ev {
+  tipo: "usuario" | "texto" | "pensamento" | "ferramenta" | "troca" | "componente" | "pergunta" | "permissao" | "aviso";
+  hora?: string;
+  agente?: string;
+  texto?: string;
+  fim?: string;
+  anexos?: { nome?: string; tipo?: string; caminho?: string }[];
+  // ferramenta
+  id?: string; titulo?: string; kind?: string; status?: string; nome?: string; entrada?: string; saida?: string;
+  diffs?: { caminho: string; antes?: string | null; depois: string }[]; locais?: string[];
+  // troca
+  de?: string; para?: string;
+  // componente / pergunta / permissão
+  cid?: number; spec?: Record<string, unknown>; resposta?: unknown; usado?: boolean;
+  opcoes?: { id: string; nome: string; tipo: string }[];
+  nivel?: string;
+}
+
+interface Tarefa { texto: string; estado: "pendente" | "fazendo" | "feito" | "cancelado" }
+interface OpcaoConfig { id: string; name: string; category?: string; type?: string; currentValue?: unknown; options?: { value: string; name: string; description?: string }[] | { group?: string; options: { value: string; name: string }[] }[] }
+interface Estado {
+  uso?: { usado: number; total: number; custo?: { amount: number; currency: string } | null };
+  plano?: { agente: string; itens: Tarefa[] };
+  comandos?: { nome: string; descricao?: string; dica?: string }[];
+  opcoes?: OpcaoConfig[];
+  modelos?: { availableModels: { modelId: string; name: string }[]; currentModelId: string };
+  importada?: { agente: string; sessao: string };
+}
+interface InfoConversa { id: number; item_id: number | null; titulo: string; agente: AgenteId; cwd: string | null; yolo: boolean; arquivada: boolean }
+interface Meta { conversa: InfoConversa; estado: Estado; trabalhando: boolean; iniciando: boolean; fila: { texto: string }[] }
+
+interface Resumo extends InfoConversa {
+  atualizada_em: string; mensagens: number; trabalhando?: boolean;
+  documento: { id: number | null; codigo: string | null; titulo: string | null };
+}
+
+interface SituacaoAgente { id: AgenteId; nome: string; instalado: boolean; pronto: boolean; falta: string | null; preparavel: boolean }
+
+async function req<T>(metodo: string, caminho: string, corpo?: unknown): Promise<T> {
+  const r = await fetch(BASE + caminho, {
+    method: metodo,
+    headers: corpo !== undefined ? { "Content-Type": "application/json" } : undefined,
+    body: corpo !== undefined ? JSON.stringify(corpo) : undefined,
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.erro ?? `erro ${r.status}`);
+  return d as T;
+}
+
+export const apiConversa = {
+  listar: (item: number | null, arvore = true) => req<Resumo[]>("GET", `/conversas?${item != null ? `item=${item}&` : ""}arvore=${arvore ? 1 : 0}`),
+  criar: (item_id: number | null, agente: string) => req<{ id: number }>("POST", "/conversas", { item_id, agente }),
+  mudar: (id: number, d: Partial<{ titulo: string; arquivada: boolean; yolo: boolean; item_id: number | null }>) => req("PATCH", `/conversas/${id}`, d),
+  apagar: (id: number) => req("DELETE", `/conversas/${id}`),
+  markdown: (id: number) => req<{ titulo: string; markdown: string }>("GET", `/conversas/${id}/markdown`),
+  agentes: () => req<SituacaoAgente[]>("GET", "/conversas/agentes"),
+  preparar: (id: string) => req<SituacaoAgente[]>("POST", `/conversas/agentes/${id}/preparar`),
+  importaveis: (agente: string) => req<{ sessao: string; titulo: string | null; cwd: string; atualizada: string; importada: boolean }[]>("GET", `/conversas/importaveis?agente=${agente}`),
+  importar: (d: { agente: string; sessao: string; cwd: string; titulo: string; item_id: number | null }) => req<{ id: number }>("POST", "/conversas/importar", d),
+};
+
+/** Abre uma conversa nova do documento `item` (com o agente escolhido por último, ou `agente`). */
+export async function novaConversa(item: number | null, agente: string, nova = true) {
+  try {
+    lembrarAgente(agente);
+    const { id } = await apiConversa.criar(item, agente);
+    abrir({ v: "conversa", id }, nova);
+    return id;
+  } catch (e) {
+    falhou(e);
+  }
+}
+
+// ---------- ligação ao vivo ----------
+
+function useConversa(id: number) {
+  const [meta, setMeta] = useState<Meta | null>(null);
+  const [eventos, setEventos] = useState<Ev[]>([]);
+  const [conectado, setConectado] = useState(false);
+  const [apagada, setApagada] = useState(false);
+  const ws = useRef<WebSocket | null>(null);
+  const ouvintes = useRef(new Set<(d: { op: string; motivo?: string }) => void>());
+  useEffect(() => {
+    let vivo = true;
+    let espera = 500;
+    let timer = 0;
+    const ligar = () => {
+      const q = BANCADA_DA_JANELA ? `?bancada=${encodeURIComponent(BANCADA_DA_JANELA)}` : "";
+      const s = new WebSocket(`${WS}/conversas/${id}/ws${q}`);
+      ws.current = s;
+      s.onopen = () => { espera = 500; setConectado(true); };
+      s.onmessage = (m) => {
+        const d = JSON.parse(m.data);
+        switch (d.op) {
+          case "tudo": setEventos(d.eventos); setMeta(d); break;
+          case "ev": setEventos((l) => { const n = l.slice(); n[d.i] = d.ev; return n; }); break;
+          case "meta": setMeta(d); break;
+          case "atrasou": s.close(); break;
+          case "apagada": setApagada(true); vivo = false; s.close(); break;
+        }
+        if (d.op === "fim") ouvintes.current.forEach((f) => f(d));
+      };
+      s.onclose = () => {
+        setConectado(false);
+        if (!vivo) return;
+        timer = window.setTimeout(ligar, espera);
+        espera = Math.min(espera * 2, 8000);
+      };
+    };
+    ligar();
+    return () => { vivo = false; clearTimeout(timer); ws.current?.close(); };
+  }, [id]);
+  const mandar = useCallback((d: Record<string, unknown>) => {
+    if (ws.current?.readyState === WebSocket.OPEN) ws.current.send(JSON.stringify(d));
+    else avisar("A conversa está reconectando; tente de novo em um instante.");
+  }, []);
+  return { meta, eventos, conectado, apagada, mandar, ouvintes: ouvintes.current };
+}
+
+// ---------- peças ----------
+
+/** Fecha um popover ao clicar fora. */
+function useFora(aberto: boolean, fechar: () => void) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!aberto) return;
+    const f = (e: MouseEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) fechar(); };
+    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") fechar(); };
+    window.addEventListener("mousedown", f);
+    window.addEventListener("keydown", esc);
+    return () => { window.removeEventListener("mousedown", f); window.removeEventListener("keydown", esc); };
+  }, [aberto, fechar]);
+  return ref;
+}
+
+/** Links do markdown do agente: `#código` abre o documento; arquivo abre no atelier; site abre dentro do atelier. */
+function clicarNoMarkdown(e: React.MouseEvent) {
+  const a = (e.target as HTMLElement).closest("a");
+  if (!a) return;
+  e.preventDefault();
+  const href = a.getAttribute("href") ?? "";
+  if (/^https?:/.test(href)) abrir({ v: "site", url: href }, true);
+  else if (href.startsWith("atelier://")) window.dispatchEvent(new CustomEvent("atelier:link", { detail: href }));
+  else {
+    const caminho = decodeURIComponent(href.replace(/^file:\/\//, "")).replace(/#.*$/, "");
+    if (caminho.startsWith("/") || /^[a-z]:[\\/]/i.test(caminho)) abrirArquivo(caminho);
+  }
+}
+
+function abrirArquivo(caminho: string) {
+  const partes = caminho.split(/[\\/]/);
+  const nome = partes.pop() ?? caminho;
+  abrir({ v: "arquivos", raiz: partes.join("/") || "/", arquivo: caminho, titulo: nome }, true);
+}
+
+function Markdown({ texto }: { texto: string }) {
+  const html = useMemo(() => {
+    // #código vira link para o documento
+    const t = texto.replace(/(^|[\s(])#([0-9a-f]{7})\b/g, "$1[#$2](atelier://doc/$2)");
+    return marked.parse(t, { async: false, gfm: true, breaks: false }) as string;
+  }, [texto]);
+  return <div className="cv-md" onClick={clicarNoMarkdown} dangerouslySetInnerHTML={{ __html: html }} />;
+}
+
+function porcento(uso?: Estado["uso"]) {
+  if (!uso?.total) return null;
+  return Math.min(1, uso.usado / uso.total);
+}
+
+function Contexto({ uso, compactar, trabalhando }: { uso?: Estado["uso"]; compactar: () => void; trabalhando: boolean }) {
+  const [aberto, setAberto] = useState(false);
+  const ref = useFora(aberto, useCallback(() => setAberto(false), []));
+  const p = porcento(uso);
+  if (p == null || !uso) return null;
+  // as faixas do ACP: normal até 75%, atenção até 90, alerta até 95, crítico acima
+  const tom = p > 0.9 ? "ruim" : p > 0.75 ? "atencao" : "bom";
+  const r = 7, c = 2 * Math.PI * r;
+  const mil = (n: number) => (n >= 100_000 ? `${Math.round(n / 1000)} mil` : `${(n / 1000).toFixed(1).replace(".", ",")} mil`);
+  return (
+    <div className="cv-contexto-caixa" ref={ref}>
+      <button className={`cv-contexto ${tom}`} onClick={() => setAberto(!aberto)} title="Contexto usado nesta conversa">
+        <svg width="18" height="18" viewBox="0 0 18 18">
+          <circle cx="9" cy="9" r={r} className="trilho" />
+          <circle cx="9" cy="9" r={r} className="cheio" strokeDasharray={`${c * p} ${c}`} transform="rotate(-90 9 9)" />
+        </svg>
+        {Math.round(p * 100)}%
+      </button>
+      {aberto && (
+        <div className="cv-pop cv-contexto-pop">
+          <div className="cv-pop-titulo">Contexto</div>
+          <div className="cv-barra"><span className={tom} style={{ width: `${p * 100}%` }} /></div>
+          <div className="cv-linha-num"><span>{mil(uso.usado)} de {mil(uso.total)} tokens</span><b>{Math.round(p * 100)}%</b></div>
+          {uso.custo && <div className="cv-linha-num"><span>Custo desta sessão</span><b>{uso.custo.currency === "USD" ? "US$" : uso.custo.currency} {uso.custo.amount.toFixed(2).replace(".", ",")}</b></div>}
+          <p className="cv-dica">{tom === "bom" ? "Folgado. Compacte quando passar de 75%." : "Está enchendo: compactar resume a conversa e libera espaço."}</p>
+          <button className="cv-botao" disabled={trabalhando} onClick={() => { compactar(); setAberto(false); }}><Zap size={14} /> Compactar agora</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Os modelos que o agente anuncia: a config option da categoria "model" (Claude, Codex) ou a lista `models` (Antigravity). */
+function modelosDe(e: Estado): { config: string; atual: string; lista: { valor: string; nome: string; nota?: string }[] } | null {
+  const o = e.opcoes?.find((x) => x.category === "model" || x.id === "model");
+  if (o?.options) {
+    const planos = (o.options as unknown[]).flatMap((x) => {
+      const g = x as { options?: { value: string; name: string; description?: string }[]; value?: string; name?: string; description?: string };
+      return g.options ?? [g as { value: string; name: string; description?: string }];
+    });
+    return { config: o.id, atual: String(o.currentValue ?? ""), lista: planos.map((x) => ({ valor: x.value, nome: x.name, nota: x.description })) };
+  }
+  if (e.modelos?.availableModels?.length) {
+    return { config: "_modelo", atual: e.modelos.currentModelId, lista: e.modelos.availableModels.map((m) => ({ valor: m.modelId, nome: m.name })) };
+  }
+  return null;
+}
+
+function SeletorAgente({ agente, estado, trocar, modelo }: { agente: AgenteId; estado: Estado; trocar: (a: AgenteId) => void; modelo: (config: string, valor: string) => void }) {
+  const [aberto, setAberto] = useState(false);
+  const ref = useFora(aberto, useCallback(() => setAberto(false), []));
+  const m = modelosDe(estado);
+  const nomeModelo = m?.lista.find((x) => x.valor === m.atual)?.nome;
+  return (
+    <div className="cv-agente-caixa" ref={ref}>
+      <button className="cv-agente" onClick={() => setAberto(!aberto)}>
+        <Selo agente={agente} tamanho={18} /> <span className="cv-agente-nome">{AGENTES[agente].nome}</span>
+        {nomeModelo && <span className="cv-fraco cv-agente-modelo">{nomeModelo}</span>} <ChevronDown size={13} />
+      </button>
+      {aberto && (
+        <div className="cv-pop cv-agente-pop">
+          <div className="cv-pop-titulo">Continuar com</div>
+          {IDS.map((id) => (
+            <button key={id} className={`cv-pop-item${id === agente ? " atual" : ""}`} onClick={() => { trocar(id); setAberto(false); }}>
+              <Selo agente={id} tamanho={20} />
+              <span className="cv-pop-texto"><b>{AGENTES[id].nome}</b></span>
+              {id === agente && <Check size={14} />}
+            </button>
+          ))}
+          {m && m.lista.length > 1 && (
+            <>
+              <div className="cv-pop-sep" />
+              <div className="cv-pop-titulo">Modelo</div>
+              <div className="cv-pop-rolagem">
+                {m.lista.map((x) => (
+                  <button key={x.valor} className={`cv-pop-item${x.valor === m.atual ? " atual" : ""}`} onClick={() => { modelo(m.config, x.valor); setAberto(false); }}>
+                    <span className="cv-pop-texto"><b>{x.nome}</b>{x.nota && <span>{x.nota}</span>}</span>
+                    {x.valor === m.atual && <Check size={14} />}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+type Modo = "auto" | "compacto" | "expandido";
+
+function SeletorModo({ modo, setModo, expandido }: { modo: Modo; setModo: (m: Modo) => void; expandido: boolean }) {
+  const [aberto, setAberto] = useState(false);
+  const ref = useFora(aberto, useCallback(() => setAberto(false), []));
+  const op: [Modo, string, string, typeof PanelRight][] = [
+    ["auto", "Automático", "expandido quando o painel tem 2/3 da janela ou mais", MonitorCog],
+    ["compacto", "Compacto", "tarefas e o resto dentro do chat", PanelRightDashed],
+    ["expandido", "Expandido", "tarefas e o resto na barra da direita", PanelRight],
+  ];
+  return (
+    <div className="cv-agente-caixa" ref={ref}>
+      <button className="cv-icone" title={`Layout: ${op.find((o) => o[0] === modo)![1].toLowerCase()}${modo === "auto" ? ` (agora ${expandido ? "expandido" : "compacto"})` : ""}`} onClick={() => setAberto(!aberto)}>
+        {expandido ? <PanelRight size={16} /> : <PanelRightDashed size={16} />}
+      </button>
+      {aberto && (
+        <div className="cv-pop">
+          <div className="cv-pop-titulo">Layout</div>
+          {op.map(([v, nome, nota, Icone]) => (
+            <button key={v} className={`cv-pop-item${v === modo ? " atual" : ""}`} onClick={() => { setModo(v); setAberto(false); }}>
+              <Icone size={16} />
+              <span className="cv-pop-texto"><b>{nome}</b><span>{nota}</span></span>
+              {v === modo && <Check size={14} />}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Mais({ meta, renomear, sair }: { meta: Meta; renomear: () => void; sair: () => void }) {
+  const [aberto, setAberto] = useState(false);
+  const ref = useFora(aberto, useCallback(() => setAberto(false), []));
+  const c = meta.conversa;
+  const exportar = async () => {
+    try {
+      const { markdown } = await apiConversa.markdown(c.id);
+      await navigator.clipboard.writeText(markdown);
+      avisar("Conversa copiada em markdown.");
+    } catch (e) { falhou(e); }
+  };
+  const item = (Icone: typeof Copy, texto: string, f: () => void, nota?: string) => (
+    <button className="cv-pop-item" onClick={() => { setAberto(false); f(); }}>
+      <Icone size={15} /><span className="cv-pop-texto"><b>{texto}</b>{nota && <span>{nota}</span>}</span>
+    </button>
+  );
+  return (
+    <div className="cv-agente-caixa" ref={ref}>
+      <button className="cv-icone" title="Mais" onClick={() => setAberto(!aberto)}><MoreHorizontal size={16} /></button>
+      {aberto && (
+        <div className="cv-pop">
+          {item(Pencil, "Renomear", renomear)}
+          {item(Zap, c.yolo ? "Desligar o YOLO" : "Ligar o YOLO", () => apiConversa.mudar(c.id, { yolo: !c.yolo }).catch(falhou),
+            c.yolo ? "o agente passa a pedir licença antes de agir" : "o agente roda tudo sem pedir licença")}
+          {item(Copy, "Copiar em markdown", exportar)}
+          {c.cwd && item(SquareTerminal, "Terminal na pasta", () => window.dispatchEvent(new CustomEvent("atelier:terminal", { detail: { cwd: c.cwd } })))}
+          <div className="cv-pop-sep" />
+          {item(Archive, c.arquivada ? "Desarquivar" : "Arquivar", () => apiConversa.mudar(c.id, { arquivada: !c.arquivada }).catch(falhou))}
+          {item(Trash2, "Apagar a conversa", async () => {
+            if (!confirm("Apagar esta conversa do atelier? (a sessão continua guardada no agente)")) return;
+            try { await apiConversa.apagar(c.id); sair(); } catch (e) { falhou(e); }
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Diffs: recolhidos por padrão e abertos no próprio fio, na largura toda. A lista "Arquivos mudados" da direita é
+ *  atalho: clicar num arquivo rola o fio até a última edição dele e abre a mudança ali. */
+const Pedido = createContext<{ evento: number; vez: number } | null>(null);
+
+function Diff({ linhas }: { linhas: LinhaDiff[] }) {
+  return (
+    <pre className="cv-diff">
+      {linhas.map((l, i) => l.tipo === "…"
+        ? <div key={i} className="pulo">⋯</div>
+        : <div key={i} className={l.tipo === "+" ? "mais" : l.tipo === "-" ? "menos" : ""}><span>{l.tipo}</span>{l.texto}</div>)}
+    </pre>
+  );
+}
+
+function Stat({ mais, menos }: { mais: number; menos: number }) {
+  return <span className="cv-diffstat">{mais > 0 && <b className="mais">+{mais}</b>} {menos > 0 && <b className="menos">−{menos}</b>}</span>;
+}
+
+/** As ferramentas da própria conversa (MCP atelier-conversa), em português. */
+const NOMES: Record<string, string> = {
+  plano: "Atualizou as tarefas", como_mostrar: "Leu o manual de componentes", mostrar: "Desenhou um componente",
+  atualizar: "Atualizou um componente", perguntar: "Perguntou a você", conversas: "Olhou as conversas da árvore",
+  ler_conversa: "Leu outra conversa", buscar_conversas: "Buscou nas conversas",
+};
+function nomeDaFerramenta(t: string) {
+  const m = /^(?:MCP Tool:?\s*|mcp__atelier-conversa__|atelier-conversa\s*[.:/_]+\s*)(\w+)$/i.exec(t.trim());
+  return m && NOMES[m[1]] ? NOMES[m[1]] : null;
+}
+
+/** Título curto da ferramenta: sem os "../../" do Antigravity e com o caminho relativo à pasta da conversa. */
+function tituloCurto(t: string, cwd: string | null) {
+  const nome = nomeDaFerramenta(t);
+  if (nome) return nome;
+  let s = t.replace(/(\.\.\/)+/g, "…/");
+  if (cwd) s = s.split(cwd.replace(/\/$/, "") + "/").join("");
+  return s;
+}
+
+/** As ferramentas internas do Antigravity (ler o esquema do MCP, os passos dele): ruído no fio. */
+const interna = (e: Ev) => /\.gemini\/antigravity-cli\//.test(e.titulo ?? "") || /^ToolSearch$/.test(e.titulo ?? "");
+
+function iconeDa(e: Ev) {
+  if (/^mcp__|^MCP Tool|call_mcp_tool/.test(e.titulo ?? "") || /^mcp__|call_mcp_tool/.test(e.nome ?? "")) return Sparkles;
+  return ({ read: FileText, edit: Pencil, delete: Trash2, move: ArrowRight, search: Search, execute: SquareTerminal, think: Brain, fetch: Globe } as Record<string, typeof Wrench>)[e.kind ?? ""] ?? Wrench;
+}
+
+function ItemFerramenta({ e, i, cwd }: { e: Ev; i: number; cwd: string | null }) {
+  const pedido = useContext(Pedido);
+  const [aberto, setAberto] = useState(false);
+  const [destacado, setDestacado] = useState(false);
+  const caixa = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (pedido?.evento !== i) return;
+    setAberto(true);
+    setDestacado(true);
+    requestAnimationFrame(() => caixa.current?.scrollIntoView({ behavior: "smooth", block: "center" }));
+    const t = setTimeout(() => setDestacado(false), 1600);
+    return () => clearTimeout(t);
+  }, [pedido, i]);
+  const diffs = useMemo(() => (aberto || e.diffs?.length ? (e.diffs ?? []).map((d) => ({ caminho: d.caminho, linhas: diffLinhas(d.antes, d.depois) })) : []), [aberto, e.diffs]);
+  const total = diffs.reduce((n, d) => { const c = contar(d.linhas); return { mais: n.mais + c.mais, menos: n.menos + c.menos }; }, { mais: 0, menos: 0 });
+  const estado = e.status === "failed" ? "erro" : e.status === "completed" ? "ok" : "rodando";
+  const Icone = iconeDa(e);
+  const temCorpo = !!(diffs.length || e.saida || e.entrada);
+  const titulo = tituloCurto(e.titulo || e.nome || "ferramenta", cwd);
+  return (
+    <div ref={caixa} className={`cv-ferramenta ${estado}${destacado ? " destacado" : ""}`}>
+      <button className="cv-ferr-linha" onClick={() => temCorpo && setAberto(!aberto)} title={titulo}>
+        <span className="cv-ferr-icone">{estado === "rodando" ? <Loader2 size={13} className="cv-gira" /> : <Icone size={13} />}</span>
+        <span className="cv-ferr-titulo">{titulo}</span>
+        {diffs.length > 0 && <Stat {...total} />}
+        {temCorpo && (aberto ? <ChevronDown size={13} /> : <ChevronRight size={13} />)}
+      </button>
+      {aberto && diffs.map((d) => (
+        <div key={d.caminho}>
+          {diffs.length > 1 && <div className="cv-diff-arq">{tituloCurto(d.caminho, cwd)}</div>}
+          <Diff linhas={d.linhas} />
+        </div>
+      ))}
+      {aberto && !diffs.length && e.entrada && <pre className="cv-saida cv-entrada">{e.entrada}</pre>}
+      {aberto && !diffs.length && e.saida && <pre className="cv-saida">{e.saida}</pre>}
+    </div>
+  );
+}
+
+/** Muitas ferramentas seguidas viram "N passos" recolhidos (abre se a lista de arquivos pedir um diff de dentro). */
+function Passos({ itens, cwd, ativo }: { itens: { e: Ev; i: number }[]; cwd: string | null; ativo: boolean }) {
+  const pedido = useContext(Pedido);
+  const [aberto, setAberto] = useState(false);
+  const dentro = pedido != null && itens.some((x) => x.i === pedido.evento);
+  useEffect(() => { if (dentro) setAberto(true); }, [dentro, pedido]);
+  const ultimo = itens[itens.length - 1].e;
+  if (aberto || ativo) {
+    return (
+      <div className="cv-passos aberto">
+        {!ativo && <button className="cv-passos-cab" onClick={() => setAberto(false)}><ChevronDown size={13} /> {itens.length} passos</button>}
+        {itens.map(({ e, i }) => <ItemFerramenta key={i} e={e} i={i} cwd={cwd} />)}
+      </div>
+    );
+  }
+  return (
+    <button className="cv-passos-cab fechado" onClick={() => setAberto(true)}>
+      <ChevronRight size={13} /> {itens.length} passos <span className="cv-fraco">· {tituloCurto(ultimo.titulo || "", cwd)}</span>
+    </button>
+  );
+}
+
+function Pensamento({ e }: { e: Ev }) {
+  const [aberto, setAberto] = useState(false);
+  const seg = e.hora && e.fim ? Math.max(1, Math.round((new Date(e.fim).getTime() - new Date(e.hora).getTime()) / 1000)) : null;
+  return (
+    <div className="cv-pensamento">
+      <button onClick={() => setAberto(!aberto)}><Brain size={13} /> {seg ? `Pensou por ${seg} s` : "Pensou"} {aberto ? <ChevronDown size={12} /> : <ChevronRight size={12} />}</button>
+      {aberto && <p>{e.texto}</p>}
+    </div>
+  );
+}
+
+function Pergunta({ e, i, mandar }: { e: Ev; i: number; mandar: (d: Record<string, unknown>) => void }) {
+  const s = e.spec as { pergunta: string; opcoes?: string[] | null; multipla?: boolean; livre?: boolean; detalhe?: string | null };
+  const respondida = e.resposta != null;
+  const [marcadas, setMarcadas] = useState<string[]>([]);
+  const [livre, setLivre] = useState("");
+  const resp = Array.isArray(e.resposta) ? (e.resposta as string[]) : e.resposta != null ? [String(e.resposta)] : [];
+  const responder = (v: unknown) => mandar({ op: "responder", evento: i, valor: v });
+  return (
+    <div className="cv-cartao cv-pergunta">
+      <div className="cv-cartao-titulo"><CircleDot size={14} /> {s.pergunta}</div>
+      {s.detalhe && <div className="cv-fraco cv-pergunta-detalhe">{s.detalhe}</div>}
+      {(s.opcoes ?? []).map((o, k) => {
+        const escolhida = respondida ? resp.includes(o) : marcadas.includes(o);
+        return (
+          <button key={k} className={`cv-opcao${escolhida ? " escolhida" : ""}`} disabled={respondida}
+            onClick={() => (s.multipla ? setMarcadas((m) => (m.includes(o) ? m.filter((x) => x !== o) : [...m, o])) : responder(o))}>
+            <span className="cv-opcao-marca">{escolhida ? <Check size={12} /> : k + 1}</span>
+            <span><b>{o}</b></span>
+          </button>
+        );
+      })}
+      {!respondida && s.multipla && marcadas.length > 0 && <button className="cv-botao" onClick={() => responder(marcadas)}><Check size={14} /> Responder</button>}
+      {!respondida && (s.livre || !(s.opcoes ?? []).length) && (
+        <input className="cv-opcao-livre" placeholder={(s.opcoes ?? []).length ? "Outra coisa… (Enter responde)" : "Sua resposta (Enter responde)"} value={livre}
+          onChange={(x) => setLivre(x.target.value)} onKeyDown={(x) => { if (x.key === "Enter" && livre.trim()) responder(livre.trim()); }} />
+      )}
+      {respondida && !resp.some((r) => (s.opcoes ?? []).includes(r)) && <div className="cv-resposta-livre">“{resp.join(", ")}”</div>}
+    </div>
+  );
+}
+
+function Permissao({ e, i, mandar }: { e: Ev; i: number; mandar: (d: Record<string, unknown>) => void }) {
+  return (
+    <div className="cv-cartao cv-pergunta">
+      <div className="cv-cartao-titulo"><ShieldCheck size={14} /> {nomeDo(e.agente)} quer: {e.titulo}</div>
+      <div className="cv-permissao-botoes">
+        {(e.opcoes ?? []).map((o) => (
+          <button key={o.id} className={`cv-opcao${e.resposta === o.id ? " escolhida" : ""}`} disabled={e.resposta != null}
+            onClick={() => mandar({ op: "permissao", evento: i, opcao: o.id })}>
+            <span><b>{o.nome}</b></span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function Componente({ e, i, mandar }: { e: Ev; i: number; mandar: (d: Record<string, unknown>) => void }) {
+  const s = e.spec as { tipo: string; codigo?: string; titulo?: string | null };
+  if (s.tipo !== "openui" || !s.codigo) return <pre className="cv-saida">{JSON.stringify(s, null, 1)}</pre>;
+  return (
+    <div className="cv-componente">
+      <Suspense fallback={<div className="cv-fraco"><Loader2 size={13} className="cv-gira" /> desenhando…</div>}>
+        <OpenUI codigo={s.codigo} usado={e.usado} aoAgir={(texto) => { mandar({ op: "usado", evento: i }); mandar({ op: "enviar", texto, anexos: [] }); }} />
+      </Suspense>
+    </div>
+  );
+}
+
+type Grupo = { t: "solto"; e: Ev; i: number } | { t: "bloco"; agente: string; hora?: string; itens: { e: Ev; i: number }[] };
+
+/** Tudo o que um agente faz entre duas mensagens do Paulo (ou uma troca) vira um bloco só. */
+function agrupar(eventos: Ev[], inicial: string): Grupo[] {
+  const grupos: Grupo[] = [];
+  let atual = inicial;
+  eventos.forEach((e, i) => {
+    if (!e) return;
+    if (e.tipo === "usuario" || e.tipo === "troca" || (e.tipo === "aviso" && !e.agente)) {
+      if (e.tipo === "troca" && e.para) atual = e.para;
+      grupos.push({ t: "solto", e, i });
+      return;
+    }
+    if (e.tipo === "ferramenta" && interna(e)) return;
+    if (e.agente) atual = e.agente;
+    const ultimo = grupos[grupos.length - 1];
+    if (ultimo?.t === "bloco" && ultimo.agente === atual) ultimo.itens.push({ e, i });
+    else grupos.push({ t: "bloco", agente: atual, hora: e.hora, itens: [{ e, i }] });
+  });
+  return grupos;
+}
+
+function hora(iso?: string) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return isNaN(d.getTime()) ? "" : d.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+}
+
+function MsgUsuario({ e, reusar }: { e: Ev; reusar: (t: string) => void }) {
+  return (
+    <div className="cv-msg cv-usuario">
+      <div className="cv-balao">{e.texto}</div>
+      {!!e.anexos?.length && <div className="cv-anexos cv-anexos-msg">{e.anexos.map((a, k) => <span key={k} className="cv-chip"><Paperclip size={11} /> {a.nome ?? a.caminho}</span>)}</div>}
+      <div className="cv-acoes-msg">
+        <span>{hora(e.hora)}</span>
+        <button title="Editar e mandar de novo (copia para a caixa)" onClick={() => reusar(e.texto ?? "")}><Pencil size={12} /></button>
+        <button title="Copiar" onClick={() => navigator.clipboard.writeText(e.texto ?? "").then(() => avisar("Copiado."))}><Copy size={12} /></button>
+      </div>
+    </div>
+  );
+}
+
+function Fio({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta; mandar: (d: Record<string, unknown>) => void; reusar: (t: string) => void }) {
+  const cwd = meta.conversa.cwd;
+  const inicial = eventos.find((e) => e?.agente)?.agente ?? meta.conversa.agente;
+  const grupos = agrupar(eventos, inicial);
+  const fim = grupos[grupos.length - 1];
+  const ocupado = meta.trabalhando || meta.iniciando;
+  const continua = fim?.t === "bloco" && fim.agente === meta.conversa.agente;
+  const fazendo = meta.estado.plano?.itens.findIndex((t) => t.estado === "fazendo") ?? -1;
+  const trab = ocupado && (
+    <div className="cv-trabalhando"><span className="pontos"><i /><i /><i /></span>
+      {meta.iniciando ? `abrindo o ${nomeDo(meta.conversa.agente)}…` : fazendo >= 0 ? `trabalhando na tarefa ${fazendo + 1}…` : "trabalhando…"}
+      <button className="cv-parar" onClick={() => mandar({ op: "parar" })} title="Parar (Esc)"><Square size={10} fill="currentColor" /> Parar</button>
+    </div>
+  );
+  const conteudo = (itens: { e: Ev; i: number }[], ultimoBloco: boolean) => {
+    // ferramentas seguidas: 3 ou mais viram "N passos"
+    const partes: React.ReactNode[] = [];
+    let k = 0;
+    while (k < itens.length) {
+      if (itens[k].e.tipo === "ferramenta") {
+        let f = k;
+        while (f < itens.length && itens[f].e.tipo === "ferramenta") f++;
+        const seq = itens.slice(k, f);
+        const ativo = ultimoBloco && f === itens.length && ocupado;
+        if (seq.length >= 3 && !ativo) partes.push(<Passos key={`p${seq[0].i}`} itens={seq} cwd={cwd} ativo={false} />);
+        else seq.forEach(({ e, i }) => partes.push(<ItemFerramenta key={i} e={e} i={i} cwd={cwd} />));
+        k = f;
+        continue;
+      }
+      const { e, i } = itens[k];
+      partes.push(<EventoDoBloco key={i} e={e} i={i} mandar={mandar} />);
+      k++;
+    }
+    return partes;
+  };
+  return (
+    <>
+      {grupos.map((g, k) => g.t === "solto" ? <EventoSolto key={g.i} e={g.e} reusar={reusar} /> : (
+        <div key={`b${g.itens[0].i}`} className={`cv-bloco ag-${g.agente}`}>
+          <div className="cv-autor"><Selo agente={g.agente} /> <b>{nomeDo(g.agente)}</b> <span className="cv-fraco">{hora(g.hora)}</span></div>
+          {conteudo(g.itens, k === grupos.length - 1)}
+          {k === grupos.length - 1 && continua && trab}
+        </div>
+      ))}
+      {!continua && trab && (
+        <div className={`cv-bloco ag-${meta.conversa.agente}`}>
+          <div className="cv-autor"><Selo agente={meta.conversa.agente} /> <b>{nomeDo(meta.conversa.agente)}</b></div>
+          {trab}
+        </div>
+      )}
+    </>
+  );
+}
+
+function EventoSolto({ e, reusar }: { e: Ev; reusar: (t: string) => void }) {
+  if (e.tipo === "usuario") return <MsgUsuario e={e} reusar={reusar} />;
+  if (e.tipo === "troca") {
+    return (
+      <div className="cv-troca">
+        <span className="linha" />
+        <span className="cv-troca-texto"><Selo agente={e.de} tamanho={16} /> <ArrowRight size={12} /> <Selo agente={e.para} tamanho={16} /> Continuou no <b>{nomeDo(e.para)}</b></span>
+        <span className="linha" />
+      </div>
+    );
+  }
+  return <div className={`cv-aviso ${e.nivel ?? "info"}`}>{e.texto}</div>;
+}
+
+function EventoDoBloco({ e, i, mandar }: { e: Ev; i: number; mandar: (d: Record<string, unknown>) => void }) {
+  switch (e.tipo) {
+    case "texto": return <div className="cv-msg cv-agente-msg"><Markdown texto={e.texto ?? ""} /></div>;
+    case "pensamento": return <Pensamento e={e} />;
+    case "componente": return <Componente e={e} i={i} mandar={mandar} />;
+    case "pergunta": return <Pergunta e={e} i={i} mandar={mandar} />;
+    case "permissao": return <Permissao e={e} i={i} mandar={mandar} />;
+    case "aviso": return <div className={`cv-aviso ${e.nivel ?? "info"}`}>{e.texto}</div>;
+    default: return null;
+  }
+}
+
+/** A lista de tarefas do agente (o jeito do Antigravity): em cima da caixa de escrever, ou na barra da direita. */
+function Plano({ plano, lateral }: { plano: NonNullable<Estado["plano"]>; lateral?: boolean }) {
+  const [aberto, setAberto] = useState(true);
+  const tarefas = plano.itens;
+  const feitas = tarefas.filter((t) => t.estado === "feito").length;
+  const atual = tarefas.find((t) => t.estado === "fazendo");
+  return (
+    <div className={`cv-plano${aberto ? " aberto" : ""}${lateral ? " lateral" : ""}`}>
+      <button className="cv-plano-cab" onClick={() => setAberto(!aberto)}>
+        <ListChecks size={14} />
+        <b>Tarefas</b>
+        <span className="cv-plano-prog"><span style={{ width: `${tarefas.length ? (feitas / tarefas.length) * 100 : 0}%` }} /></span>
+        <span className="cv-fraco">{feitas} de {tarefas.length}</span>
+        {!aberto && atual && <span className="cv-plano-atual"><Loader2 size={12} className="cv-gira" /> {atual.texto}</span>}
+        <span style={{ marginLeft: "auto" }}>{aberto ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</span>
+      </button>
+      {aberto && (
+        <ol className="cv-tarefas">
+          {tarefas.map((t, i) => (
+            <li key={i} className={t.estado}>
+              <span className="marca">
+                {t.estado === "feito" ? <Check size={11} strokeWidth={3} /> : t.estado === "fazendo" ? <Loader2 size={12} className="cv-gira" /> : t.estado === "cancelado" ? <X size={11} /> : <Circle size={11} />}
+              </span>
+              <span className="texto">{t.texto}</span>
+              {t.estado === "fazendo" && <Selo agente={plano.agente} tamanho={16} />}
+            </li>
+          ))}
+        </ol>
+      )}
+    </div>
+  );
+}
+
+interface Anexo { tipo: "imagem" | "arquivo"; nome: string; caminho?: string; base64?: string; mime?: string }
+
+function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
+  meta: Meta; mandar: (d: Record<string, unknown>) => void; rascunho: string; setRascunho: (t: string) => void;
+  caixa: React.RefObject<HTMLTextAreaElement | null>;
+}) {
+  const [anexos, setAnexos] = useState<Anexo[]>([]);
+  const [sel, setSel] = useState(0);
+  const agente = meta.conversa.agente;
+  const comandos = meta.estado.comandos ?? [];
+  // "/" no começo: os comandos que o agente anuncia
+  const barra = /^\/(\S*)$/.exec(rascunho);
+  const sugestoes = barra ? comandos.filter((c) => c.nome.startsWith(barra[1])).slice(0, 8) : [];
+  const enviar = (texto = rascunho) => {
+    const t = texto.trim();
+    if (!t && !anexos.length) return;
+    mandar({ op: "enviar", texto: t, anexos });
+    setRascunho("");
+    setAnexos([]);
+  };
+  const colar = async (e: React.ClipboardEvent) => {
+    const imgs = [...e.clipboardData.files].filter((f) => f.type.startsWith("image/"));
+    if (!imgs.length) return;
+    e.preventDefault();
+    for (const f of imgs) setAnexos((a) => [...a, { tipo: "imagem", nome: f.name || "imagem colada", mime: f.type }]), lerBase64(f).then((b) => setAnexos((a) => a.map((x) => (x.nome === (f.name || "imagem colada") && !x.base64 ? { ...x, base64: b } : x))));
+  };
+  const anexar = async () => {
+    try {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      const r = await open({ multiple: true, title: "Anexar à conversa" });
+      const l = (Array.isArray(r) ? r : r ? [r] : []) as string[];
+      setAnexos((a) => [...a, ...l.map((c) => ({ tipo: "arquivo" as const, nome: c.split(/[\\/]/).pop() ?? c, caminho: c }))]);
+    } catch (e) { falhou(e); }
+  };
+  const p = porcento(meta.estado.uso) ?? 0;
+  const ocupado = meta.trabalhando || meta.iniciando;
+  return (
+    <div className={`cv-compositor${p > 0.9 ? " cheio" : ""}`}>
+      {sugestoes.length > 0 && (
+        <div className="cv-sugestoes">
+          {sugestoes.map((c, k) => (
+            <button key={c.nome} className={k === sel ? "atual" : ""} onMouseDown={(e) => { e.preventDefault(); setRascunho(`/${c.nome} `); caixa.current?.focus(); }}>
+              <b>/{c.nome}</b> <span>{c.descricao}</span>
+            </button>
+          ))}
+        </div>
+      )}
+      {anexos.length > 0 && (
+        <div className="cv-anexos">
+          {anexos.map((a, k) => (
+            <span key={k} className="cv-chip">
+              {a.tipo === "imagem" && a.base64 ? <img src={`data:${a.mime};base64,${a.base64}`} alt="" /> : <Paperclip size={12} />} {a.nome}
+              <button onClick={() => setAnexos((l) => l.filter((_, x) => x !== k))} title="Tirar"><X size={11} /></button>
+            </span>
+          ))}
+        </div>
+      )}
+      <textarea
+        ref={caixa} rows={2} value={rascunho} onChange={(e) => { setRascunho(e.target.value); setSel(0); }} onPaste={colar}
+        placeholder={ocupado ? `Escreva: vai para a fila do ${nomeDo(agente)}…` : `Fale com o ${nomeDo(agente)}…  ( / comandos )`}
+        onKeyDown={(e) => {
+          if (sugestoes.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) { e.preventDefault(); setSel((s) => (s + (e.key === "ArrowDown" ? 1 : -1) + sugestoes.length) % sugestoes.length); return; }
+          if (sugestoes.length && e.key === "Tab") { e.preventDefault(); setRascunho(`/${sugestoes[sel].nome} `); return; }
+          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); enviar(); }
+          if (e.key === "Escape" && ocupado && !rascunho) { e.preventDefault(); mandar({ op: "parar" }); }
+        }}
+      />
+      <div className="cv-comp-barra">
+        <button className="cv-icone" title="Anexar arquivo (ou cole uma imagem na caixa)" onClick={anexar}><Paperclip size={16} /></button>
+        <button className={`cv-modo${meta.conversa.yolo ? "" : " desligado"}`} onClick={() => apiConversa.mudar(meta.conversa.id, { yolo: !meta.conversa.yolo }).catch(falhou)}
+          title={meta.conversa.yolo ? "YOLO: o agente roda tudo sem pedir licença (clique para desligar)" : "O agente pede licença antes de agir (clique para ligar o YOLO)"}>
+          {meta.conversa.yolo ? <><Zap size={12} /> YOLO</> : <><ShieldCheck size={12} /> pede licença</>}
+        </button>
+        <span style={{ flex: 1 }} />
+        <BotaoDitado titulo="Ditar (diga “enviar” no fim para mandar)" aoTexto={(t) => {
+          // a palavra "enviar" no fim do ditado manda a mensagem
+          const m = /^(.*?)[\s,.]*\benvia(r)?[.!]?\s*$/is.exec(t);
+          const junto = (x: string) => (rascunho.trim() ? `${rascunho.trimEnd()} ${x}` : x);
+          if (m) enviar(junto(m[1]));
+          else { setRascunho(junto(t)); caixa.current?.focus(); }
+        }} />
+        <button className="cv-enviar" onClick={() => enviar()} disabled={!rascunho.trim() && !anexos.length} title={ocupado ? "Pôr na fila (Enter)" : "Enviar (Enter)"}><ArrowRight size={16} style={{ transform: "rotate(-90deg)" }} /></button>
+      </div>
+    </div>
+  );
+}
+
+function Fila({ meta, mandar }: { meta: Meta; mandar: (d: Record<string, unknown>) => void }) {
+  if (!meta.fila.length) return null;
+  return (
+    <div className="cv-fila">
+      {meta.fila.map((m, i) => (
+        <div key={i} className="cv-fila-item">
+          <History size={12} /> <span className="texto">{m.texto}</span>
+          <button onClick={() => mandar({ op: "enviar_agora", i })} title="Para o que o agente está fazendo e manda esta agora">enviar agora</button>
+          <button onClick={() => mandar({ op: "tirar_da_fila", i })} title="Tirar da fila"><X size={12} /></button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** Largura de uma coluna que se arrasta pela borda (lembrada); a mesma alça e cursor do resto do app. */
+function useLargura(chave: string, padrao: number, min: number, max: number) {
+  const [l, setL] = useState(() => Number(localStorage.getItem(chave)) || padrao);
+  useEffect(() => localStorage.setItem(chave, String(l)), [chave, l]);
+  const arrastar = (sinal: 1 | -1) => (e: React.MouseEvent) => {
+    e.preventDefault();
+    const x0 = e.clientX, l0 = l;
+    const mover = (ev: MouseEvent) => setL(Math.min(max, Math.max(min, l0 + sinal * (ev.clientX - x0))));
+    const soltar = () => { window.removeEventListener("mousemove", mover); window.removeEventListener("mouseup", soltar); document.body.classList.remove("redimensionando"); };
+    document.body.classList.add("redimensionando");
+    window.addEventListener("mousemove", mover);
+    window.addEventListener("mouseup", soltar);
+  };
+  return [l, arrastar] as const;
+}
+
+// ---------- lista de conversas (da árvore do workspace) e importação ----------
+
+function Importar({ item, fechar, ir }: { item: number | null; fechar: () => void; ir: (id: number) => void }) {
+  const [agente, setAgente] = useState<AgenteId>("claude");
+  const [lista, setLista] = useState<Awaited<ReturnType<typeof apiConversa.importaveis>> | null>(null);
+  const [erro, setErro] = useState<string | null>(null);
+  const [busca, setBusca] = useState("");
+  const [indo, setIndo] = useState<string | null>(null);
+  useEffect(() => {
+    setLista(null);
+    setErro(null);
+    apiConversa.importaveis(agente).then(setLista).catch((e) => setErro(e.message));
+  }, [agente]);
+  const ref = useFora(true, fechar);
+  const filtradas = (lista ?? []).filter((s) => !busca || `${s.titulo} ${s.cwd}`.toLowerCase().includes(busca.toLowerCase()));
+  return (
+    <div className="cv-modal-fundo">
+      <div className="cv-modal" ref={ref}>
+        <div className="cv-modal-cab"><b>Importar uma sessão</b><button className="cv-icone" onClick={fechar}><X size={15} /></button></div>
+        <p className="cv-fraco">As conversas que você teve com o agente fora do atelier (no terminal). A escolhida vira uma conversa deste workspace e continua de onde parou.</p>
+        <div className="cv-abas-agente">
+          {IDS.map((id) => <button key={id} className={id === agente ? "ativo" : ""} onClick={() => setAgente(id)}><Selo agente={id} tamanho={16} /> {AGENTES[id].nome}</button>)}
+        </div>
+        <label className="cv-busca"><Search size={13} /><input autoFocus placeholder="Buscar pelo título ou pasta" value={busca} onChange={(e) => setBusca(e.target.value)} /></label>
+        <div className="cv-modal-lista">
+          {erro && <div className="cv-aviso erro">{erro}</div>}
+          {!lista && !erro && <div className="cv-fraco"><Loader2 size={13} className="cv-gira" /> perguntando ao {AGENTES[agente].nome}…</div>}
+          {lista && !filtradas.length && <div className="cv-fraco">Nenhuma sessão.</div>}
+          {filtradas.map((s) => (
+            <button key={s.sessao} className="cv-sessao" disabled={!!indo} onClick={async () => {
+              setIndo(s.sessao);
+              try {
+                const { id } = await apiConversa.importar({ agente, sessao: s.sessao, cwd: s.cwd, titulo: (s.titulo ?? "").slice(0, 80), item_id: item });
+                fechar();
+                ir(id);
+              } catch (e) { falhou(e); setIndo(null); }
+            }}>
+              <span className="titulo">{(s.titulo ?? "(sem título)").replace(/^\[atelier\][^\n]*/, "(continuação de uma conversa do atelier)").slice(0, 140)}</span>
+              <span className="cv-fraco">{s.cwd} · {quando(s.atualizada)}{s.importada ? " · já importada" : ""}</span>
+              {indo === s.sessao && <Loader2 size={13} className="cv-gira" />}
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function NovaConversa({ item, ir }: { item: number | null; ir: (id: number) => void }) {
+  const [aberto, setAberto] = useState(false);
+  const ref = useFora(aberto, useCallback(() => setAberto(false), []));
+  return (
+    <div className="cv-agente-caixa" ref={ref}>
+      <button className="cv-icone" title="Nova conversa" onClick={() => setAberto(!aberto)}><MessageSquarePlus size={15} /></button>
+      {aberto && (
+        <div className="cv-pop cv-pop-esq">
+          <div className="cv-pop-titulo">Nova conversa com</div>
+          {IDS.map((id) => (
+            <button key={id} className="cv-pop-item" onClick={async () => {
+              setAberto(false);
+              try { lembrarAgente(id); const { id: n } = await apiConversa.criar(item, id); ir(n); } catch (e) { falhou(e); }
+            }}>
+              <Selo agente={id} tamanho={20} /><span className="cv-pop-texto"><b>{AGENTES[id].nome}</b></span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Lista({ meta, ir, esconder, largura, arrastar, versao }: {
+  meta: Meta; ir: (id: number) => void; esconder: () => void; largura: number; arrastar: (e: React.MouseEvent) => void; versao: number;
+}) {
+  const item = meta.conversa.item_id;
+  const [lista, setLista] = useState<Resumo[]>([]);
+  const [busca, setBusca] = useState("");
+  const [importar, setImportar] = useState(false);
+  const [arquivadas, setArquivadas] = useState(false);
+  useEffect(() => {
+    let vivo = true;
+    const ler = () => apiConversa.listar(item).then((l) => vivo && setLista(l)).catch(() => {});
+    ler();
+    const t = setInterval(ler, 5000);
+    return () => { vivo = false; clearInterval(t); };
+  }, [item, versao]);
+  const filtradas = lista.filter((c) => (!busca || c.titulo.toLowerCase().includes(busca.toLowerCase())) && (arquivadas || !c.arquivada || c.id === meta.conversa.id));
+  // este workspace primeiro; depois um grupo por documento da árvore
+  const grupos = new Map<string, Resumo[]>();
+  for (const c of filtradas) {
+    const k = c.item_id === item ? "Este workspace" : c.documento.titulo ? `${c.documento.titulo}` : "Sem documento";
+    grupos.set(k, [...(grupos.get(k) ?? []), c]);
+  }
+  const ordem = [...grupos.keys()].sort((a, b) => (a === "Este workspace" ? -1 : b === "Este workspace" ? 1 : a.localeCompare(b)));
+  return (
+    <aside className="cv-lista" style={{ width: largura }}>
+      <div className="cv-alca direita" onMouseDown={arrastar} title="Arraste para mudar a largura" />
+      <div className="cv-lista-cab">
+        <b>Conversas</b>
+        <NovaConversa item={item} ir={ir} />
+        <button className="cv-icone" title="Importar uma sessão de um agente (Claude Code, Codex, Antigravity)" onClick={() => setImportar(true)}><Download size={15} /></button>
+        <button className="cv-icone" title="Esconder as conversas" onClick={esconder}><PanelLeftClose size={15} /></button>
+      </div>
+      <label className="cv-busca"><Search size={13} /><input placeholder="Buscar nas conversas da árvore" value={busca} onChange={(e) => setBusca(e.target.value)} /></label>
+      {ordem.map((g) => (
+        <div key={g} className="cv-lista-grupo">
+          <div className="cv-lista-rotulo" title={g}>{g}</div>
+          {grupos.get(g)!.map((c) => (
+            <button key={c.id} className={`cv-lista-item${c.id === meta.conversa.id ? " ativo" : ""}${c.arquivada ? " arquivada" : ""}`} onClick={() => c.id !== meta.conversa.id && ir(c.id)} title={c.titulo}>
+              <Selo agente={c.agente} tamanho={18} />
+              <span className="titulo">{c.titulo || "Conversa nova"}</span>
+              {c.trabalhando ? <Loader2 size={12} className="cv-gira" /> : <span className="quando">{quando(c.atualizada_em).replace(/^hoje /, "")}</span>}
+            </button>
+          ))}
+        </div>
+      ))}
+      <button className="cv-lista-rodape" onClick={() => setArquivadas(!arquivadas)}><Archive size={12} /> {arquivadas ? "Esconder as arquivadas" : "Mostrar as arquivadas"}</button>
+      {importar && <Importar item={item} fechar={() => setImportar(false)} ir={ir} />}
+    </aside>
+  );
+}
+
+// ---------- a tela ----------
+
+export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
+  id: number; visivel: boolean; irPara: (id: number) => void; rotular: (titulo: string) => void; fechar: () => void;
+}) {
+  const { meta, eventos, conectado, apagada, mandar, ouvintes } = useConversa(id);
+  const [lista, setLista] = useState(() => localStorage.getItem("atelier.conversa.lista") !== "0");
+  useEffect(() => localStorage.setItem("atelier.conversa.lista", lista ? "1" : "0"), [lista]);
+  const [modo, setModo] = useState<Modo>(() => (localStorage.getItem("atelier.conversa.modo") as Modo) ?? "auto");
+  useEffect(() => localStorage.setItem("atelier.conversa.modo", modo), [modo]);
+  const [lEsq, arrastarEsq] = useLargura("atelier.conversa.lEsq", 240, 180, 420);
+  const [lDir, arrastarDir] = useLargura("atelier.conversa.lDir", 280, 220, 480);
+  const janela = useRef<HTMLDivElement>(null);
+  const [fracao, setFracao] = useState(0.5);
+  useEffect(() => {
+    const medir = () => janela.current && window.innerWidth && setFracao(janela.current.offsetWidth / window.innerWidth);
+    const ro = new ResizeObserver(medir);
+    if (janela.current) ro.observe(janela.current);
+    window.addEventListener("resize", medir);
+    return () => { ro.disconnect(); window.removeEventListener("resize", medir); };
+  }, [meta == null]);
+  const largo = modo === "expandido" || (modo === "auto" && fracao >= 2 / 3 - 0.01);
+  const [pedido, setPedido] = useState<{ evento: number; vez: number } | null>(null);
+  const [rascunho, setRascunhoEstado] = useState(() => localStorage.getItem(`atelier.conversa.rascunho.${id}`) ?? "");
+  const setRascunho = (t: string) => { setRascunhoEstado(t); if (t) localStorage.setItem(`atelier.conversa.rascunho.${id}`, t); else localStorage.removeItem(`atelier.conversa.rascunho.${id}`); };
+  const caixa = useRef<HTMLTextAreaElement>(null);
+  const rolagem = useRef<HTMLDivElement>(null);
+  const [colado, setColado] = useState(true);
+  const [agentes, setAgentes] = useState<SituacaoAgente[] | null>(null);
+  const [preparando, setPreparando] = useState(false);
+  const [versaoLista, setVersaoLista] = useState(0);
+  const [renomeando, setRenomeando] = useState<string | null>(null);
+
+  useEffect(() => { apiConversa.agentes().then(setAgentes).catch(() => {}); }, []);
+  // título da aba
+  const titulo = meta?.conversa.titulo || "Conversa nova";
+  useEffect(() => { if (meta) rotular(titulo); }, [titulo, meta != null]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (meta) setVersaoLista((v) => v + 1); }, [meta?.conversa.titulo, meta?.conversa.agente, meta?.conversa.arquivada]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (apagada) fechar(); }, [apagada]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // rola junto com o que chega, se você estava no fim
+  useEffect(() => {
+    if (colado) rolagem.current?.scrollTo({ top: rolagem.current.scrollHeight });
+  }, [eventos, meta?.trabalhando, colado]);
+  const aoRolar = () => {
+    const r = rolagem.current;
+    if (r) setColado(r.scrollHeight - r.scrollTop - r.clientHeight < 80);
+  };
+
+  // avisos: terminou ou espera você (com a conversa fora de vista)
+  const visivelRef = useRef(visivel);
+  visivelRef.current = visivel;
+  const metaRef = useRef(meta);
+  metaRef.current = meta;
+  useEffect(() => {
+    const f = (d: { op: string; motivo?: string }) => {
+      const m = metaRef.current;
+      if (!m || (visivelRef.current && document.hasFocus())) return;
+      const nome = nomeDo(m.conversa.agente);
+      const msg = d.motivo === "pergunta" || d.motivo === "permissao" ? `${nome} está esperando você.` : d.motivo === "erro" ? `${nome} parou com erro.` : `${nome} terminou.`;
+      notificar({ msg, nivel: d.motivo === "erro" ? "erro" : d.motivo === "pergunta" || d.motivo === "permissao" ? "aviso" : "info", assunto: "agente", de: m.conversa.titulo || "Conversa", rota: { v: "conversa", id } });
+    };
+    ouvintes.add(f);
+    return () => { ouvintes.delete(f); };
+  }, [id, ouvintes]);
+
+  useEffect(() => { if (visivel) setTimeout(() => caixa.current?.focus(), 50); }, [visivel, id]);
+
+  const arquivos = useMemo(() => {
+    const m = new Map<string, { evento: number; mais: number; menos: number }>();
+    eventos.forEach((e, i) => {
+      if (e?.tipo !== "ferramenta") return;
+      for (const d of e.diffs ?? []) {
+        const c = contar(diffLinhas(d.antes, d.depois));
+        const antes = m.get(d.caminho);
+        m.set(d.caminho, { evento: i, mais: (antes?.mais ?? 0) + c.mais, menos: (antes?.menos ?? 0) + c.menos });
+      }
+    });
+    return [...m].map(([caminho, v]) => ({ caminho, ...v }));
+  }, [eventos]);
+
+  if (!meta) {
+    return <div className="cv-tela cv-carregando"><Loader2 size={16} className="cv-gira" /> {conectado ? "abrindo a conversa…" : "conectando…"}</div>;
+  }
+  const c = meta.conversa;
+  const situacao = agentes?.find((a) => a.id === c.agente);
+  const plano = meta.estado.plano?.itens.length ? meta.estado.plano : null;
+  const preparar = async () => {
+    setPreparando(true);
+    try { setAgentes(await apiConversa.preparar(c.agente)); avisar(`${nomeDo(c.agente)} pronto para conversar.`); } catch (e) { falhou(e); }
+    setPreparando(false);
+  };
+  const salvarTitulo = () => {
+    if (renomeando != null && renomeando.trim() && renomeando.trim() !== c.titulo) apiConversa.mudar(c.id, { titulo: renomeando.trim() }).catch(falhou);
+    setRenomeando(null);
+  };
+
+  return (
+    <div className={`cv-tela${largo ? " largo" : ""}`} ref={janela}>
+      {lista && <Lista meta={meta} ir={irPara} esconder={() => setLista(false)} largura={lEsq} arrastar={arrastarEsq(1)} versao={versaoLista} />}
+      <div className="cv-meio">
+        <section className="cv-chat">
+          <header className="cv-cab">
+            {!lista && <button className="cv-icone" title="Mostrar as conversas" onClick={() => setLista(true)}><PanelLeftOpen size={16} /></button>}
+            <div className="cv-titulo">
+              {renomeando != null
+                ? <input className="cv-titulo-campo" autoFocus value={renomeando} onChange={(e) => setRenomeando(e.target.value)} onBlur={salvarTitulo} onKeyDown={(e) => { if (e.key === "Enter") salvarTitulo(); if (e.key === "Escape") setRenomeando(null); }} />
+                : <b onDoubleClick={() => setRenomeando(c.titulo)} title="Clique duas vezes para renomear">{titulo}</b>}
+              <span className="cv-fraco">
+                {!conectado && <span className="cv-desligado">reconectando… </span>}
+                {meta.estado.importada && <>importada do {nomeDo(meta.estado.importada.agente)} · </>}
+                <GitBranch size={11} /> {c.cwd ? c.cwd.split(/[\\/]/).filter(Boolean).pop() : "sem pasta"}
+              </span>
+            </div>
+            <span style={{ flex: 1 }} />
+            <SeletorAgente agente={c.agente} estado={meta.estado}
+              trocar={(a) => { lembrarAgente(a); mandar({ op: "trocar", agente: a }); }}
+              modelo={(config, valor) => mandar({ op: "opcao", config, valor })} />
+            <SeletorModo modo={modo} setModo={setModo} expandido={largo} />
+            <Contexto uso={meta.estado.uso} trabalhando={meta.trabalhando} compactar={() => mandar({ op: "compactar" })} />
+            <Mais meta={meta} renomear={() => setRenomeando(c.titulo)} sair={fechar} />
+          </header>
+          <div className="cv-rolagem" ref={rolagem} onScroll={aoRolar}>
+            <div className="cv-fio">
+              {eventos.length === 0 && !meta.trabalhando && (
+                <div className="cv-vazio">
+                  <Selo agente={c.agente} tamanho={40} />
+                  <b>{nomeDo(c.agente)}</b>
+                  <span className="cv-fraco">na pasta {c.cwd ?? "da bancada"}. Pode falar (ou ditar).</span>
+                </div>
+              )}
+              <Pedido.Provider value={pedido}>
+                <Fio eventos={eventos} meta={meta} mandar={mandar} reusar={(t) => { setRascunho(t); caixa.current?.focus(); }} />
+              </Pedido.Provider>
+            </div>
+          </div>
+          <div className="cv-base">
+            {situacao && !situacao.pronto && (
+              <div className="cv-falta">
+                <Wrench size={14} /> <span>{situacao.falta}</span>
+                {situacao.preparavel && <button className="cv-botao" disabled={preparando} onClick={preparar}>{preparando ? <><Loader2 size={13} className="cv-gira" /> baixando…</> : <><Download size={13} /> Baixar agora</>}</button>}
+              </div>
+            )}
+            {!largo && plano && <Plano plano={plano} />}
+            <Fila meta={meta} mandar={mandar} />
+            <Compositor meta={meta} mandar={mandar} rascunho={rascunho} setRascunho={setRascunho} caixa={caixa} />
+          </div>
+        </section>
+        {largo && (
+          <aside className="cv-lateral" style={{ width: lDir }}>
+            <div className="cv-alca esquerda" onMouseDown={arrastarDir(-1)} title="Arraste para mudar a largura" />
+            {plano ? <Plano plano={plano} lateral /> : <div className="cv-lateral-vazio"><ListChecks size={14} /> As tarefas do agente aparecem aqui.</div>}
+            <div className="cv-lateral-secao">
+              <div className="cv-lista-rotulo">Arquivos mudados · {arquivos.length}</div>
+              {arquivos.map((a) => (
+                <button key={a.caminho} className="cv-arq" title={`${a.caminho}\nVer a mudança no chat`}
+                  onClick={() => setPedido((p) => ({ evento: a.evento, vez: (p?.vez ?? 0) + 1 }))}>
+                  <Pencil size={12} />
+                  <span className="nome">{tituloCurto(a.caminho, c.cwd)}</span>
+                  <Stat mais={a.mais} menos={a.menos} />
+                </button>
+              ))}
+            </div>
+          </aside>
+        )}
+      </div>
+    </div>
+  );
+}

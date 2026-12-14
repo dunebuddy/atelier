@@ -365,6 +365,34 @@ const MIGRACOES: &[&str] = &[
     ALTER TABLE itens ADD COLUMN favorito INTEGER NOT NULL DEFAULT 0;
     CREATE INDEX itens_favorito ON itens (favorito) WHERE favorito = 1;
     "#,
+    // 18 — conversas com os agentes (ACP; ver conversa/). Cada conversa mora no workspace de um documento; os eventos
+    //      normalizados (mensagens, ferramentas, trocas de agente) são a fonte da verdade, não o histórico do agente.
+    r#"
+    CREATE TABLE conversas (
+      id INTEGER PRIMARY KEY,
+      item_id INTEGER,
+      titulo TEXT NOT NULL DEFAULT '',
+      titulo_manual INTEGER NOT NULL DEFAULT 0,
+      agente TEXT NOT NULL,
+      sessao TEXT,
+      sessao_agente TEXT,
+      cwd TEXT,
+      yolo INTEGER NOT NULL DEFAULT 1,
+      estado TEXT NOT NULL DEFAULT '{}',
+      criada_em TEXT NOT NULL,
+      atualizada_em TEXT NOT NULL,
+      arquivada INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX conversas_item ON conversas (item_id);
+    CREATE TABLE conversa_eventos (
+      conversa_id INTEGER NOT NULL,
+      seq INTEGER NOT NULL,
+      tipo TEXT NOT NULL,
+      dados TEXT NOT NULL,
+      hora TEXT NOT NULL,
+      PRIMARY KEY (conversa_id, seq)
+    );
+    "#,
 ];
 
 // ---------- relações ----------

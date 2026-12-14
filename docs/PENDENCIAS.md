@@ -26,6 +26,11 @@ Como usar:
   dele: só depois de um espaço, o acento seguinte faz o xterm reenviar a caixinha escondida inteira. Correção: a
   caixinha fica vazia depois de cada envio (`TerminalXterm.tsx`). **Falta confirmar** na máquina dele.
 ### Melhorias pedidas
+- **Conversa com os agentes** (2026-12-14, branch `conversa`, entra na `master` quando o Paulo disser "é isso que eu
+  quero"). Plano em `docs/conversa/PLANO.md`. Feito na branch: tela, troca de agente, importar sessões, tarefas,
+  contexto, ditado, componentes OpenUI. **Depois:** menção `@` a arquivos e documentos; editar e reenviar no lugar
+  (hoje copia para a caixa); "voltar até aqui" e "nova conversa a partir desta"; atalho de teclado para o ditado;
+  testar no Windows (adaptadores e o Bun, que o Codex exige); mostrar as conversas na página do documento.
 ### Ideias antigas (ninguém pediu agora)
 - Migrar o posto `daily-work` para dentro do atelier (é trabalho no outro repositório, não aqui).
 

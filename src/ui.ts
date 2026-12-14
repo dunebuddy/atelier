@@ -21,7 +21,9 @@ export type Rota =
   /** árvore de pastas: clicar num arquivo abre ele numa janela ao lado */
   | { v: "pastas"; raiz: string; titulo?: string }
   /** um site (http/https) dentro do atelier, com botão para o navegador do sistema */
-  | { v: "site"; url: string; titulo?: string };
+  | { v: "site"; url: string; titulo?: string }
+  /** conversa com os agentes (ACP), do workspace de um documento */
+  | { v: "conversa"; id: number };
 
 /** Abre uma rota de qualquer lugar (um chip de relação, a barra lateral, o MCP). `nova`: ao lado, sem trocar a atual.
  *  `outro`: na outra metade do painel (a referência fica à vista ao lado do que você está fazendo). */

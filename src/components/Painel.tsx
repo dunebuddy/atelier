@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ExternalLink, Globe, Undo2,
+import { ExternalLink, Globe, MessageSquare, Undo2,
 } from "lucide-react";
 import { destacarEmJanela, devolverAba, ROTA_SOLTA } from "./JanelaSolta";
 import { Site } from "./Site";
@@ -21,6 +21,9 @@ import { ArvoreArquivos, Explorador } from "./Explorador";
 import { Lixeira } from "./Lixeira";
 import { PaginaItem } from "./PaginaItem";
 import { BotaoTerminal, TerminalJanela } from "./Terminal";
+import { ConversaJanela } from "./conversa/Conversa";
+import { BotaoConversa } from "./conversa/Botao";
+import { itemDa } from "../workspaces";
 import { VisaoTela } from "./Visao";
 import { VisivelContext } from "../visivel";
 import { Popover, usePopover } from "./Popover";
@@ -84,6 +87,7 @@ function IconeJanela({ j }: { j: Janela }) {
   if (r.v === "arquivos") return <FolderOpen size={13} />;
   if (r.v === "pastas") return <FolderTree size={13} />;
   if (r.v === "site") return <Globe size={13} />;
+  if (r.v === "conversa") return <MessageSquare size={13} />;
   return <span className="j-emoji">{j.icone ?? "·"}</span>;
 }
 
@@ -396,6 +400,7 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
               </button>
             )}
             <SeletorModo modo={m.modo} aoEscolher={(x) => mudar((s) => P.mudarModo(s, mi, x))} />
+            <BotaoConversa item={workspace ? itemDa(workspace) : null} />
             <BotaoTerminal />
             <button className="btn-icone" title="Dividir: abre um painel vazio à direita deste (ou arraste uma aba para a borda de um painel)"
               onClick={() => mudar((s) => P.dividirAqui(s, mi, "dir"))}>
@@ -456,7 +461,8 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
           left: Math.max(0, corpo.x - l.r.x),
         };
         const ativa = m.ativa === j.id && estado.foco === mi;
-        const dorme = acordadas != null && P.rotaDe(j).v !== "terminal" && !acordadas.has(j.id);
+        // terminal e conversa não dormem: o processo e os avisos continuam vivos
+        const dorme = acordadas != null && P.rotaDe(j).v !== "terminal" && P.rotaDe(j).v !== "conversa" && !acordadas.has(j.id);
         return (
           <section
             key={j.id}
@@ -739,6 +745,17 @@ function Conteudo({ j, ctx, visivel, mudar }: { j: Janela; ctx: Contexto; visive
       return <ArvoreArquivos key={r.raiz} raiz={r.raiz} titulo={r.titulo} />;
     case "site":
       return <Site url={r.url} />;
+    case "conversa":
+      return (
+        <ConversaJanela
+          key={r.id}
+          id={r.id}
+          visivel={visivel}
+          irPara={(id) => mudar((s) => P.substituir(s, j.id, { v: "conversa", id }))}
+          rotular={(titulo) => rotular({ titulo, tipo_id: null })}
+          fechar={() => mudar((s) => P.fechar(s, j.id))}
+        />
+      );
     case "arquivos":
       return <Explorador key={r.raiz + (r.arquivo ?? "")} raiz={r.raiz} arquivo={r.arquivo} titulo={r.titulo} />;
     default:

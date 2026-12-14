@@ -967,3 +967,10 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
   `Ditado.tsx` um registro de microfones escolhe o que está gravando, senão o da área com o foco (`data-ditado` ou o
   bloco em volta do botão), senão o primeiro visível. Toque alterna; segurar (>0,5 s) grava até soltar. Combinação com
   Ctrl não dispara dentro do terminal. Testado no app de teste (Ctrl+M na caixa da conversa chega ao microfone dela).
+
+## 2026-12-14 — pendências passam para issues do GitHub
+- Ideia do Paulo: anotar nos dois computadores levava a pedaços soltos (havia uma pendência não commitada só nesta
+  máquina). Agora tudo vira issue em `dunebuddy/atelier`; etiquetas `bug`, `melhoria`, `feat`, `investigar`.
+- Criadas: #1 (foco ao voltar ao workspace, `bug`), #2 a #5 (conversa: `@`, editar no lugar, voltar/ramificar,
+  conversas na página do documento). O resto das pendências antigas o Paulo deu como resolvido.
+- `PENDENCIAS.md` ficou só com o histórico (Feito); regra nova no `CLAUDE.md`.

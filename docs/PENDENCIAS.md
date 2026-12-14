@@ -1,70 +1,16 @@
 # Pendências
 
-Desde a 0.1.3 o Paulo usa o atelier de verdade, no dia a dia. Então nada vai direto para uma versão: tudo o que surgir
-(pedido, bug, ideia, decisão em aberto) entra aqui primeiro, e cada release é montada escolhendo itens desta lista,
-com cuidado para não quebrar o uso.
-
-Como usar:
-- Item novo entra em **Caixa de entrada**, com data e de onde veio.
-- Na hora de montar uma versão, os itens escolhidos vão para **Próxima versão**; o resto fica.
-- Quando sai a versão, os itens dela vão para **Feito**, com o número da versão.
-- Os itens são agrupados em pacotes e ordenados em [`ROADMAP.md`](ROADMAP.md); item novo entra aqui e, na triagem,
-  ganha lugar num pacote de lá.
-
-## Próxima versão
-
-- **Atalho do ditado** (2026-12-14, pedido do Paulo: "não quero ficar apertando no microfonezinho"): **F9** liga e
-  desliga o microfone da caixa em que está o cursor (conversa, Comando, captura); segurado por mais de meio
-  segundo, grava enquanto a tecla está apertada e transcreve ao soltar. Mudável em Configurações → Atalhos. Vale
-  também com o cursor no terminal (vai para o microfone visível). O texto ditado cai na caixa para editar; "enviar" no fim manda.
-
-## Caixa de entrada
-
-> **Limpa em 2026-11-13** (0.2.22, "uma versão com 100% de tudo"): o que estava aqui foi feito na 0.2.22 ou já
-> tinha sido feito antes (pedidos do agente de novembro: 0.2.4 a 0.2.6; links `atelier://`: 0.2.8; fórmulas:
-> 0.2.7). Pedido novo entra aqui.
-
-### Bugs
-- **Claude Code: o "á" ainda dava salto no Fedora do Paulo** (2026-11-21, depois da 0.2.31). Medido na máquina
-  dele: só depois de um espaço, o acento seguinte faz o xterm reenviar a caixinha escondida inteira. Correção: a
-  caixinha fica vazia depois de cada envio (`TerminalXterm.tsx`). **Falta confirmar** na máquina dele.
-### Melhorias pedidas
-- **Conversa com os agentes, depois da 0.2.40:** menção `@` a arquivos e documentos; editar e reenviar no lugar
-  (hoje copia para a caixa); "voltar até aqui" e "nova conversa a partir desta"; mostrar as conversas na página do
-  documento.
-### Ideias antigas (ninguém pediu agora)
-- Migrar o posto `daily-work` para dentro do atelier (é trabalho no outro repositório, não aqui).
-
-### A conferir no uso
-- **0.2.32 no Fedora do Paulo (KDE, notebook):** o "á" depois de espaço no Claude Code sem salto, e o terminal novo
-  pegando o foco sozinho. Se ainda saltar: o leitor de bytes (`python3 -c ...` em `docs/SESSOES.md`, 2026-11-21).
-- **0.2.29 no app instalado:** o Claude Code de verdade no terminal (emoji, resize) e o `OpenConsole.exe` ao lado do
-  `atelier.exe` depois da atualização; colar imagem (Ctrl+V com print na área de transferência); arquivar um workspace
-  de verdade (caixa dos arquivos grandes, Lixeira, zip em `aposentados/`) e reabrir.
-- **0.2.22 no app de verdade** (o teste sem janela não tem Tauri nem o Credential Manager): o cofre criando a chave
-  no Credential Manager (aparece como `atelier-cofre` em Credenciais do Windows), o pedido do agente pelo MCP real
-  (`segredo` ler), a janelinha destacada com "sempre por cima", o Ctrl+K no WebView2, e um link de arquivo
-  `atelier://doc/<código>/<caminho>` clicado fora do app (com ele aberto e fechado).
-- **0.2.11:** ditar com o Nemotron no microfone de verdade (baixar em Configurações → Ditado; o primeiro ditado
-  demora uns segundos carregando); o robô animado; renomear workspace; a tela "isto quebrou" se algo der errado
-  (e o `erros.log`).
-- **0.2.8 no app de verdade** (o teste sem janela não tem Tauri): abrir uma bancada em nova janela, fechar essa
-  janela (fecha de verdade; a principal vai para a bandeja), clicar num link `atelier://doc/<código>` com o app
-  aberto e com ele fechado, e a janela nova abrindo o documento de outra bancada.
-- **Hooks dos agentes** (0.2.7): instalar em Integrações → Claude Code e ver a carinha mudar num agente de verdade.
-- Microfone do ditado na janela de verdade (só foi testado no navegador; o WebView2 pode pedir permissão).
-- Comando para o agente com o MCP instalado no Claude Code real.
-- Ler `~/atelier/pedidos-ao-atelier.md` (o que os agentes não conseguiram fazer) e trazer para cá. Lido em
-  2026-11-01 (4 pedidos, triados acima).
-- **"Bloqueia" com título antigo** (o agente notou "07 · Etapa 5…" com o número na frente). A relação guarda só o
-  código e o título é lido na hora (`db::resumos`), então a lista de verdade acompanha a troca de título. O que
-  guarda o título da época é a linha do tempo ("Ligado: Bloqueia #código título"), e isso é histórico: está certo.
-  Se aparecer de novo fora da linha do tempo, anotar onde (ficha, tabela ou MCP) e reabrir como bug.
-
-## Do lado do Paulo (fora do código)
-- Configurações → Integrações → Claude Code: instalar o MCP e marcar **Comando**.
+**Desde 2026-12-14 as pendências moram nas issues do GitHub**: https://github.com/dunebuddy/atelier/issues
+(etiquetas `bug`, `melhoria`, `feat` e `investigar`; ver o `CLAUDE.md`). Este arquivo guarda só o histórico do que
+saiu em cada versão. As pendências abertas que estavam aqui viraram as issues #2 a #5 ou foram dadas como resolvidas
+pelo Paulo (o "á" no Fedora, a lista antiga de conferir no uso, o MCP no Comando); a ideia do `daily-work` saiu (se
+faz sob demanda).
 
 ## Feito
+- **0.2.41** (2026-12-14) · Pedido do Paulo no mesmo dia:
+  - **Atalho do ditado: F9** (mudável em Configurações → Atalhos). Um toque liga e desliga o microfone da caixa em
+    que está o cursor (conversa, Comando, captura); segurado por mais de meio segundo, grava enquanto a tecla está
+    apertada e transcreve ao soltar. O texto cai na caixa para editar; "enviar" no fim da fala manda.
 - **0.2.40** (2026-12-14) · Pedido do Paulo no mesmo dia:
   - **Conversa com os agentes** (Claude Code, Codex e Antigravity pelo ACP), numa aba do workspace, aberta pelo
     botão ao lado do terminal: trocar de agente no meio levando a conversa inteira, importar sessões dos agentes e

@@ -927,3 +927,17 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
 - As duas correções (AppImage e barra) vão juntas, a pedido do Paulo.
 - **0.2.39 publicada** (tag `v0.2.39`), a pedido do Paulo. Ponto de parada: ver a barra recolhida no uso e, no
   Linux, se os erros do grep/flatpak somem (a reabertura limpa só vale a partir da atualização seguinte à 0.2.39).
+
+## 2026-12-14 — conversa com os agentes (worktree `conversa`, só planejamento e protótipo)
+- Pedido do Paulo: chat único no atelier falando com Claude Code, Codex e Antigravity pelo ACP, troca de agente
+  levando a conversa inteira, conversas no workspace consultáveis pela árvore, YOLO por padrão, lista de tarefas do
+  jeito do Antigravity, medidor de contexto, ditado, componentes de interface para os agentes; tudo de uma vez.
+  Só entra na `master` quando ele disser.
+- Três pesquisas (ACP e adaptadores, funcionalidades das outras interfaces, UI generativa) em
+  `docs/conversa/pesquisa-*.md`; o plano em `docs/conversa/PLANO.md`.
+- Protótipo ao vivo (`prototipo.html`, `src/prototipo/`), ajustado com ele: sem aviso de "leva a conversa"; três
+  colunas (conversas escondíveis, chat sem limite de largura, direita com tarefas e arquivos), alças de largura,
+  modo compacto/expandido/automático (expandido a partir de 2/3 da janela).
+- Diffs recolhidos por padrão; no expandido abrem ao lado, em "Arquivos mudados"; no compacto, na própria linha.
+- **Ponto de parada:** o Paulo seguir ajustando o protótipo e aprovar o plano; depois, o passo 2 do plano (prova dos
+  três agentes pelo ACP, sobretudo o Antigravity).

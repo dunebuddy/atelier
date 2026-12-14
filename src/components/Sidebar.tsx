@@ -21,7 +21,7 @@ export interface Navegacao {
 }
 
 /** Largura da barra fechada (Ctrl+B): só os ícones. */
-export const TRILHO = 52;
+export const TRILHO = 48;
 
 export function Sidebar({
   visoes, esquema, rota, ir, bancadas, abrirConfig, trocarBancada, fechada, aoMudarVisoes, largura, setLargura,
@@ -206,7 +206,8 @@ export function Sidebar({
         >
           <span className="sb-icone">⭐</span> <span className="sb-rotulo">Favoritos</span>
         </button>
-        <div className="sb-secao">
+        {/* recolhida, seção vazia não aparece (nem o separador dela); aberta, fica pelo + */}
+        {(!fechada || consultas.length > 0) && <div className="sb-secao">
           <div className="sb-titulo-secao">
             <span>Consultas</span>
             <button title="Nova consulta (SQL só de leitura)" onClick={() => ir({ v: "sql" })}><Plus size={14} /></button>
@@ -217,8 +218,8 @@ export function Sidebar({
               <span className="rotulo">{c.nome}</span>
             </button>
           ))}
-        </div>
-        <div className="sb-secao">
+        </div>}
+        {(!fechada || visoes.length > 0) && <div className="sb-secao">
           <div className="sb-titulo-secao">
             <span>Visões</span>
             <button title="Nova visão" onClick={novaVisao}><Plus size={14} /></button>
@@ -239,7 +240,7 @@ export function Sidebar({
               </div>
             );
           })}
-        </div>
+        </div>}
       </div>
       )}
 

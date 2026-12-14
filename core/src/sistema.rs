@@ -144,13 +144,58 @@ fn ajustes(appdir: &str, vars: impl Iterator<Item = (String, String)>) -> Vec<(S
         if k == "FONTCONFIG_FILE" && v.ends_with(CONF_SEM_COLRV1) {
             return Some((k, None));
         }
-        if !v.contains(raiz) {
+        if !v.split(':').any(|p| da_imagem(p, raiz)) {
             return None;
         }
-        let resto: Vec<&str> = v.split(':').filter(|p| !p.is_empty() && !p.starts_with(raiz)).collect();
+        let resto: Vec<&str> = v.split(':').filter(|p| !p.is_empty() && !da_imagem(p, raiz)).collect();
         Some((k, if resto.is_empty() { None } else { Some(resto.join(":")) }))
     })
     .collect()
+}
+
+/// Um caminho de dentro desta imagem ou de outra montagem de AppImage. Depois de uma atualização, o atelier novo é
+/// aberto pelo antigo e herda o ambiente dele: o LD_LIBRARY_PATH fica com a montagem nova na frente e a antiga atrás.
+/// Se a antiga continua montada (um programa aberto por ela ainda roda), o terminal pegava as bibliotecas dela.
+fn da_imagem(p: &str, raiz: &str) -> bool {
+    p.starts_with(raiz) || p.split('/').any(|c| c.starts_with(".mount_") || c.starts_with("appimage_extracted_"))
+}
+
+/// Reabre o atelier depois de uma atualização. Num AppImage, abre o arquivo da imagem (o novo) com o ambiente do
+/// sistema, e não com o desta montagem; devolve false fora de um AppImage (aí quem chama usa o reinício do Tauri).
+pub fn reabrir_appimage() -> bool {
+    let Some(img) = std::env::var_os("APPIMAGE").filter(|_| cfg!(target_os = "linux")) else { return false };
+    let mut c = std::process::Command::new(img);
+    c.args(std::env::args_os().skip(1));
+    ambiente_limpo(&mut c);
+    c.spawn().is_ok()
+}
+
+/// Registra o atelier como quem abre os links atelier:// (Linux). Faz o que o plugin de deep link faz, mas com o
+/// ambiente do sistema: o plugin roda o `xdg-mime` (um script que chama o grep) com as bibliotecas do AppImage, e o
+/// grep do sistema reclamava da libpcre2 da imagem. Só mexe quando a entrada mudou.
+pub fn registrar_links_linux() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let exec = std::env::var_os("APPIMAGE").map(std::path::PathBuf::from).or_else(|| std::env::current_exe().ok());
+    let (Some(exec), Some(dados)) = (exec, dirs::data_dir()) else { return };
+    let pasta = dados.join("applications");
+    let arquivo = pasta.join("atelier-handler.desktop");
+    let conteudo = format!(
+        "[Desktop Entry]\nType=Application\nName=atelier\nExec=\"{}\" %u\nTerminal=false\nMimeType=x-scheme-handler/atelier\nNoDisplay=true\n",
+        exec.display()
+    );
+    if std::fs::read_to_string(&arquivo).is_ok_and(|a| a == conteudo) {
+        return;
+    }
+    if std::fs::create_dir_all(&pasta).is_err() || std::fs::write(&arquivo, conteudo).is_err() {
+        return;
+    }
+    let rodar = |c: &mut std::process::Command| {
+        ambiente_limpo(c).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status()
+    };
+    let _ = rodar(std::process::Command::new("update-desktop-database").arg(&pasta));
+    let _ = rodar(std::process::Command::new("xdg-mime").args(["default", "atelier-handler.desktop", "x-scheme-handler/atelier"]));
 }
 
 // ---------- emoji COLRv1 no AppImage ----------
@@ -262,6 +307,21 @@ mod testes {
         assert_eq!(a["GTK_THEME"], None);
         assert_eq!(a["FONTCONFIG_FILE"], None);
         assert!(!a.contains_key("HOME") && !a.contains_key("LANG"), "o resto fica como está");
+    }
+
+    #[test]
+    fn tira_tambem_a_montagem_da_versao_anterior() {
+        // aberto pelo atelier antigo depois de uma atualização: a montagem antiga vem atrás no ambiente herdado
+        let vars = [
+            ("LD_LIBRARY_PATH", "/tmp/.mount_atelieN/usr/lib/:/tmp/.mount_atelieV/usr/lib/:/opt/x/lib"),
+            ("PATH", "/tmp/.mount_atelieN/usr/bin/:/tmp/.mount_atelieV/usr/bin/:/usr/bin"),
+            ("GIO_MODULE_DIR", "/tmp/appimage_extracted_abc/usr/lib/gio/modules"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        let a: std::collections::HashMap<_, _> = super::ajustes("/tmp/.mount_atelieN", vars.into_iter()).into_iter().collect();
+        assert_eq!(a["LD_LIBRARY_PATH"].as_deref(), Some("/opt/x/lib"));
+        assert_eq!(a["PATH"].as_deref(), Some("/usr/bin"));
+        assert_eq!(a["GIO_MODULE_DIR"], None);
     }
 
     #[test]

@@ -25,8 +25,9 @@ async function procurar(): Promise<Achada | null> {
         if (ev.event === "Started") total = ev.data.contentLength ?? 0;
         if (ev.event === "Progress") { baixado += ev.data.chunkLength; if (total) progresso(Math.round((baixado / total) * 100)); }
       });
-      const { relaunch } = await import("@tauri-apps/plugin-process");
-      await relaunch();
+      // pelo núcleo: no AppImage a versão nova abre com o ambiente do sistema, não com o desta montagem
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("reiniciar_app");
     },
   };
 }

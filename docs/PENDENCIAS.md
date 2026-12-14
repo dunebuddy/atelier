@@ -22,6 +22,13 @@ Como usar:
 > 0.2.7). Pedido novo entra aqui.
 
 ### Bugs
+- **Linux/AppImage: erros do grep (libpcre2-8.so.0) e do flatpak (g_once_init_leave_pointer) ao abrir** (2026-12-14,
+  0.2.38 em outra máquina; aqui também na primeira vez). São programas do sistema rodando com as bibliotecas do
+  AppImage (Ubuntu 22.04). Dois furos: (1) depois de uma atualização, a versão nova era aberta pela antiga e herdava o
+  ambiente dela; a limpeza só tirava a montagem atual, e a antiga (ainda montada) ia para o terminal; (2) o plugin de
+  deep link rodava `xdg-mime` (script com grep) com o ambiente da imagem a cada abertura. **Corrigido no código:**
+  limpeza tira qualquer montagem de AppImage, reabrir depois de atualizar vai pelo núcleo com o ambiente do sistema,
+  registro do `atelier://` no Linux pelo núcleo (e só quando muda). Falta conferir na próxima atualização.
 - **Claude Code: o "á" ainda dava salto no Fedora do Paulo** (2026-11-21, depois da 0.2.31). Medido na máquina
   dele: só depois de um espaço, o acento seguinte faz o xterm reenviar a caixinha escondida inteira. Correção: a
   caixinha fica vazia depois de cada envio (`TerminalXterm.tsx`). **Falta confirmar** na máquina dele.

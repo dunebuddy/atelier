@@ -900,3 +900,28 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
   nasceu). Workspace aberto pelo agente que já abriu outra coisa nele fica como está.
 - **0.2.38 publicada** (tag `v0.2.38`), a pedido do Paulo, direto da branch (sem ele testar antes). Ponto de parada:
   ver no uso o arrastar com terminais e o painel padrão com o agente dele.
+
+## 2026-12-14 — erros do grep e do flatpak no AppImage
+- Paulo viu, abrindo a 0.2.38 noutra máquina, 3 erros do grep (`libpcre2-8.so.0: no version information`) e 1 do
+  flatpak (`libaccountsservice.so.1: undefined symbol: g_once_init_leave_pointer`). É a assinatura de um `bash -l`
+  (o `/etc/profile.d` do Fedora roda `colorgrep`, `colorxzgrep`, `colorzgrep` e `flatpak.sh`) com o
+  `LD_LIBRARY_PATH` do AppImage (a imagem leva a libpcre2 e a GLib 2.72 do Ubuntu 22.04). Reproduzido com
+  `LD_LIBRARY_PATH=<imagem>/usr/lib bash -lc true`.
+- Causas: o terminal já limpava o ambiente (0.2.31), mas só tirava a montagem *atual*. Depois de atualizar, o
+  `app.restart()`/`relaunch()` abre a versão nova com o ambiente da antiga; se a montagem antiga continua de pé, o
+  terminal novo carregava as bibliotecas dela. E o `register_all` do plugin de deep link rodava `xdg-mime` e
+  `update-desktop-database` com o ambiente da imagem, a cada abertura, com a saída no terminal de onde o app abriu.
+- Correção: `sistema::da_imagem` (qualquer `.mount_*`/`appimage_extracted_*` sai), `sistema::reabrir_appimage` +
+  comando `reiniciar_app` (a tela de atualização e o atualizador sozinho usam), `sistema::registrar_links_linux`
+  (no Linux, no lugar do `register_all`; só roda quando a entrada muda; saída descartada). Teste novo no core.
+- Não testado: a atualização de verdade (só dá para ver na próxima versão publicada).
+
+## 2026-12-14 — barra lateral recolhida no jeito do VS Code
+- Pedido do Paulo: os botões do Ctrl+B "ficaram pequenos, esquisitos"; quer algo como a barra de atividades do VS
+  Code. E sem consulta (ou sem visão) sobrava um separador vazio.
+- Trilho de 48 px; cada botão ocupa a largura toda (44 px de altura), ícone sem caixa (emoji 20 px, ícone 22 px),
+  apagado (opacidade .55) quando não está aberto, aceso ao passar o mouse; o aberto ganha uma barrinha de 2 px na
+  cor de acento na borda esquerda. Separadores entre seções recuados. Recolhida, seção vazia não aparece (nem o
+  separador); aberta continua (o + de criar está nela). Só CSS em `.sidebar.trilho` e duas condições no `Sidebar.tsx`.
+- Testado no Firefox sem janela (`bun run teste` + puppeteer), sem consulta e com consulta + 5 visões.
+- As duas correções (AppImage e barra) vão juntas, a pedido do Paulo.

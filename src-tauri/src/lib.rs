@@ -95,6 +95,21 @@ fn anotar_atualizacao(t: &str) {
     }
 }
 
+/// Reabre o atelier (depois de instalar uma versão). No AppImage, a versão nova abre com o ambiente do sistema: com
+/// o reinício do Tauri ela herdava o desta montagem, e o terminal dela pegava as bibliotecas da imagem antiga.
+fn reiniciar(app: tauri::AppHandle) -> ! {
+    if atelier_core::sistema::reabrir_appimage() {
+        app.cleanup_before_exit();
+        std::process::exit(0);
+    }
+    app.restart()
+}
+
+#[tauri::command]
+fn reiniciar_app(app: tauri::AppHandle) {
+    reiniciar(app)
+}
+
 async fn atualizar_sozinho(app: tauri::AppHandle) {
     use tauri_plugin_updater::UpdaterExt;
     anotar_atualizacao("procurando versão nova");
@@ -108,7 +123,7 @@ async fn atualizar_sozinho(app: tauri::AppHandle) {
             match u.download_and_install(|_, _| {}, || {}).await {
                 Ok(()) => {
                     anotar_atualizacao("instalada; reiniciando");
-                    app.restart();
+                    reiniciar(app);
                 }
                 Err(e) => anotar_atualizacao(&format!("falhou ao instalar: {e}")),
             }
@@ -278,9 +293,13 @@ pub fn run() {
             tauri::async_runtime::spawn(api::servir(estado));
             // atelier:// registrado para este executável (o instalador também registra); aberto por um link, guarda
             {
+                #[cfg(windows)]
                 use tauri_plugin_deep_link::DeepLinkExt;
-                #[cfg(any(windows, target_os = "linux"))]
+                #[cfg(windows)]
                 let _ = app.deep_link().register_all();
+                // no Linux, pelo núcleo: o do plugin roda o xdg-mime com as bibliotecas do AppImage
+                #[cfg(target_os = "linux")]
+                atelier_core::sistema::registrar_links_linux();
                 if let Some(link) = std::env::args().find(|a| a.starts_with("atelier://")) {
                     *LINK_INICIAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(link);
                 }
@@ -342,7 +361,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![abrir_janela_solta, abrir_janela_bancada, link_inicial, seguir_link])
+        .invoke_handler(tauri::generate_handler![abrir_janela_solta, abrir_janela_bancada, link_inicial, seguir_link, reiniciar_app])
         .on_window_event(|janela, ev| match ev {
             // "fechar vai para a bandeja" (Configurações → Geral): o × só esconde; sair é pelo menu da bandeja.
             // As janelas de outras bancadas fecham de verdade.

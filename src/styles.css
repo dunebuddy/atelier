@@ -208,19 +208,34 @@ kbd {
   transition: margin-left 0.2s ease, opacity 0.2s ease; user-select: none;
 }
 .sidebar { transition: width 0.18s ease; }
-/* fechada (Ctrl+B): trilha estreita só com os ícones */
-.sidebar.trilho .sb-rolagem { padding: 4px 6px 12px; scrollbar-width: none; }
+/* fechada (Ctrl+B): trilha estreita só com os ícones, no jeito da barra de atividades do VS Code: o botão ocupa a
+   largura toda, o ícone sem caixa, apagado quando não está aberto, e o aberto com uma barrinha na borda esquerda */
+.sidebar.trilho .sb-rolagem { padding: 4px 0 8px; scrollbar-width: none; }
 .sidebar.trilho .sb-rolagem::-webkit-scrollbar { display: none; }
-.sidebar.trilho .sb-fixos { padding: 6px 6px 0; }
-.sidebar.trilho .sb-item { justify-content: center; padding: 4px 0; gap: 0; }
+.sidebar.trilho .sb-fixos { padding: 4px 0 0; }
+.sidebar.trilho .sb-item {
+  justify-content: center; height: 44px; padding: 0; gap: 0; margin: 0; border-radius: 0;
+  background: none !important; box-shadow: none !important; opacity: .55; transition: opacity .12s ease;
+}
+.sidebar.trilho .sb-item:hover, .sidebar.trilho .sb-item.ativo { opacity: 1; color: var(--texto) !important; }
+.sidebar.trilho .sb-item.ativo::before {
+  content: ""; position: absolute; left: 0; top: 6px; bottom: 6px; width: 2px; border-radius: 0 2px 2px 0; background: var(--acento);
+}
 .sidebar.trilho .sb-item .rotulo, .sidebar.trilho .sb-item .conta, .sidebar.trilho .sb-item .sb-expandir,
 .sidebar.trilho .sb-item .sb-rotulo, .sidebar.trilho .sb-item .acao { display: none !important; }
-.sidebar.trilho .sb-favoritos .sb-icone { display: grid; place-items: center; width: 26px; height: 26px; }
-.sidebar.trilho .sb-secao { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--borda); }
+.sidebar.trilho .sb-item .tipo-chip, .sidebar.trilho .sb-favoritos .sb-icone {
+  display: grid; place-items: center; width: 28px; height: 28px; border: none !important; background: none !important;
+  font-size: 20px; color: inherit !important;
+}
+.sidebar.trilho .sb-item .tipo-chip svg { width: 22px; height: 22px; }
+.sidebar.trilho .sb-favoritos { margin-top: 0 !important; }
+.sidebar.trilho .sb-secao { margin: 4px 10px 0; padding-top: 4px; border-top: 1px solid var(--borda); }
+.sidebar.trilho .sb-secao .sb-item { margin: 0 -10px; width: calc(100% + 20px); }
 .sidebar.trilho .sb-titulo-secao, .sidebar.trilho .sb-grupo-titulo { display: none; }
 .sidebar.trilho .sb-grupo { margin-top: 0; }
-.sidebar.trilho .sb-rodape { padding: 6px 0 2px; justify-content: center; }
-.sidebar.trilho .bancada-atual { flex: 0 0 auto; padding: 6px; }
+.sidebar.trilho .sb-rodape { padding: 4px 0 6px; justify-content: center; }
+.sidebar.trilho .bancada-atual { flex: 0 0 auto; padding: 4px; border-radius: 8px; }
+.sidebar.trilho .bancada-icone { width: 28px; height: 28px; border-radius: 8px; }
 .sidebar.trilho .bancada-atual .rotulo, .sidebar.trilho .bancada-atual > svg, .sidebar.trilho .sb-rodape > .btn-icone { display: none; }
 .sidebar { position: relative; }
 body.redimensionando, body.redimensionando * { cursor: ew-resize !important; user-select: none; }

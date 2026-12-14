@@ -1032,3 +1032,17 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
   Voltaram do protótipo os botões @ e / e o rodapé com MCP e pasta. Do protótipo ficaram de fora, por não existirem
   no ACP: gráfico e cartões de números no fio.
 - Parada: saiu na **0.2.45**.
+
+## 2026-12-14 (depois da 0.2.45)
+
+- #16 de novo: na 0.2.45 a permissão passou, mas o pedido falhava com "Invalid constraint" (o WebKitGTK do AppImage
+  recusa algum ajuste). `src/ditado.ts`: `abrirMicrofone` tenta do mais ajustado ao `audio: true`; sem AudioContext
+  a 16 kHz, grava na taxa do sistema e `reamostrar` converte. Não reproduzido aqui (o app desta máquina é o 0.2.30
+  e o Paulo usa outra); conferir com ele.
+- #19: blocos separados. O núcleo marca `novo_bloco` no primeiro evento do agente depois de uma resposta escondida
+  (pergunta/formulário) e no primeiro fora de um turno (subagente em segundo plano). Não testado com um subagente
+  em segundo plano de verdade.
+- #20: ícone de origem no "/". O núcleo classifica pelos nomes de pasta com SKILL.md (`nomes_de_skills`); as skills
+  que vêm dentro do Claude Code (code-review, dataviz...) aparecem como dele. A lista guardada só ganha a origem
+  quando o agente liga de novo.
+- Parada: na master, sem versão.

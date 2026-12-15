@@ -312,6 +312,29 @@ async fn seguir_link(app: tauri::AppHandle, url: String) {
     tratar_link(&app, &url);
 }
 
+/// Os arquivos copiados no gerenciador de arquivos, para colar na conversa: o WebKitGTK não conta o caminho à tela. Nos
+/// outros sistemas a lista vem vazia (lá o próprio "colar" traz o arquivo).
+#[tauri::command]
+async fn arquivos_copiados(app: tauri::AppHandle) -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = app.run_on_main_thread(move || {
+            gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).request_uris(move |_, uris| {
+                let l = uris.iter().filter_map(|u| gtk::glib::filename_from_uri(u).ok()).map(|(p, _)| p.to_string_lossy().into_owned());
+                let _ = tx.send(l.collect());
+            });
+        });
+        // o programa de onde veio a cópia pode não responder
+        tauri::async_runtime::spawn_blocking(move || rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap_or_default()).await.unwrap_or_default()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = app;
+        vec![]
+    }
+}
+
 #[tauri::command]
 fn link_inicial() -> Option<String> {
     LINK_INICIAL.lock().ok().and_then(|mut l| l.take())
@@ -416,7 +439,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![abrir_janela_solta, abrir_janela_bancada, link_inicial, seguir_link, reiniciar_app])
+        .invoke_handler(tauri::generate_handler![abrir_janela_solta, abrir_janela_bancada, link_inicial, seguir_link, reiniciar_app, arquivos_copiados])
         .on_window_event(|janela, ev| match ev {
             // "fechar vai para a bandeja" (Configurações → Geral): o × só esconde; sair é pelo menu da bandeja.
             // As janelas de outras bancadas fecham de verdade.

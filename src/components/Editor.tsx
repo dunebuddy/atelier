@@ -12,6 +12,8 @@ import { Markdown } from "tiptap-markdown";
 import { CaixaPrompt, cancelarPrompt, ContextoPrompt, PromptPendente } from "./PromptAgente";
 import { blocosDeTabela, BlocoCodigo, Imagem, TarefasCompactas } from "./EditorBlocos";
 import { verImagem } from "./VerImagem";
+import { colarEspecial } from "../colar";
+import { falhou } from "../ui";
 import {
   Bold, Code, Copy, Heading2, Heading3, Italic, Link2, List, ListChecks, ListOrdered, Lock, Paperclip, Quote, Scissors, SquareCode, Strikethrough, Table as IconeTabela,
 } from "lucide-react";
@@ -123,9 +125,11 @@ function juntar(base: string, rel: string): string {
 /** Caminho de `alvo` visto a partir de `base` (com `../` se for preciso; absoluto se não têm nada em comum). */
 function relativo(base: string, alvo: string): string {
   const b = barra(base).replace(/\/+$/, "").split("/"), a = barra(alvo).replace(/\/+$/, "").split("/");
-  if (!b[0] || b[0].toLowerCase() !== a[0].toLowerCase()) return barra(alvo);
+  if (!base || b[0].toLowerCase() !== a[0].toLowerCase()) return barra(alvo);
   let i = 0;
   while (i < b.length && i < a.length && b[i].toLowerCase() === a[i].toLowerCase()) i++;
+  // no Linux todo caminho começa em "/" (primeira parte vazia): só a raiz em comum é como outro disco
+  if (!b[0] && i < 2) return barra(alvo);
   return [...Array(b.length - i).fill(".."), ...a.slice(i)].join("/");
 }
 
@@ -246,16 +250,20 @@ export function Editor({
         return false;
       },
       handlePaste: (_view, ev) => {
+        if (!aoColarRef.current) return false;
         const arquivos = [...(ev.clipboardData?.files ?? [])];
-        if (!arquivos.length || !aoColarRef.current) return false;
+        const escondida = arquivos.length ? null : colarEspecial(ev.clipboardData);
+        if (!arquivos.length && !escondida) return false;
         ev.preventDefault();
         (async () => {
-          for (const f of arquivos) {
+          for (const f of escondida ? (await escondida).imagens : arquivos) {
             const caminho = await aoColarRef.current!(f);
             if (!caminho || !editorRef.current) continue;
             // imagem colada (print, Ctrl+V) entra como imagem, com caminho relativo à pasta (insumos/...)
             if (f.type.startsWith("image/")) {
               const nome = caminho.split(/[\\/]/).pop() ?? f.name;
+              // o primeiro colado cria a pasta do documento, e a página ainda não recarregou: sai do próprio caminho
+              pastaRef.current ??= barra(caminho).match(/^(.*)\/insumos\/[^/]+$/)?.[1];
               const p = pastaRef.current;
               const src = p && barra(caminho).toLowerCase().startsWith(barra(p).toLowerCase()) ? relativo(p, caminho) : `insumos/${nome}`;
               editorRef.current.chain().focus().insertContent({ type: "image", attrs: { src, alt: nome } }).run();
@@ -265,7 +273,7 @@ export function Editor({
             const href = "file:///" + encodeURI(caminho.replace(/\\/g, "/"));
             editorRef.current.chain().focus().insertContent([{ type: "text", text: nome, marks: [{ type: "link", attrs: { href } }] }, { type: "text", text: " " }]).run();
           }
-        })();
+        })().catch(falhou);
         return true;
       },
       handleClick: (_view, _pos, ev) => {

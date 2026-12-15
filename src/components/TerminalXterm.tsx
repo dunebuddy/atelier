@@ -7,6 +7,7 @@ import { bate, doPainel } from "../atalhos";
 import { atender, estadoDaSessao, marcarAgente, sessaoEmFoco } from "../agentes";
 import { BANCADA_DA_JANELA } from "../janela";
 import { usarLarguras } from "../larguras";
+import { imagemEscondida } from "../colar";
 import { fonteEmbutidaPronta, lerFonteTerminal, pilhaDeFontes } from "../fonteTerminal";
 import { abrirLinkDoTerminal } from "../linkTerminal";
 
@@ -99,7 +100,7 @@ export function TerminalXterm({ aba, visivel }: { aba: Aba; visivel: boolean; ao
     const colar = (e: ClipboardEvent) => {
       const d = e.clipboardData;
       if (!d || d.getData("text/plain")) return;
-      if (![...d.items].some((i) => i.kind === "file" && i.type.startsWith("image/"))) return;
+      if (![...d.items].some((i) => i.kind === "file" && i.type.startsWith("image/")) && !imagemEscondida(d)) return;
       e.preventDefault();
       e.stopPropagation();
       if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: "i", d: navigator.userAgent.includes("Windows") ? "\x1bv" : "\x16" }));

@@ -19,6 +19,7 @@ import { atender } from "../../agentes";
 import { abrir, avisar, falhou, ler, lerBase64, quando } from "../../ui";
 import { BotaoDitado, useCampoDitado } from "../Ditado";
 import { Marca } from "../Marca";
+import { colarEspecial } from "../../colar";
 import { bate, combinacao } from "../../atalhos";
 import { AGENTES, IDS, nomeDo, Selo, type AgenteId } from "./agentes";
 import { contar, diffLinhas, type LinhaDiff } from "./diff";
@@ -1074,11 +1075,15 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
     setRascunho("");
     setAnexos([]);
   };
-  const colar = async (e: React.ClipboardEvent) => {
-    const imgs = [...e.clipboardData.files].filter((f) => f.type.startsWith("image/"));
-    if (!imgs.length) return;
+  const colar = (e: React.ClipboardEvent) => {
+    const c = colarEspecial(e.clipboardData, true);
+    if (!c) return;
     e.preventDefault();
-    for (const f of imgs) setAnexos((a) => [...a, { tipo: "imagem", nome: f.name || "imagem colada", mime: f.type }]), lerBase64(f).then((b) => setAnexos((a) => a.map((x) => (x.nome === (f.name || "imagem colada") && !x.base64 ? { ...x, base64: b } : x))));
+    c.then(async ({ imagens, caminhos }) => {
+      const l: Anexo[] = caminhos.map((x) => ({ tipo: "arquivo", nome: x.split(/[\\/]/).pop() ?? x, caminho: x }));
+      for (const f of imagens) l.push({ tipo: "imagem", nome: !f.name || /^image\.\w+$/.test(f.name) ? "imagem colada" : f.name, mime: f.type, base64: await lerBase64(f) });
+      setAnexos((a) => [...a, ...l]);
+    }).catch(falhou);
   };
   const anexar = async () => {
     try {

@@ -2,7 +2,7 @@
 // documento. Três colunas, pensadas para metade da tela: conversas da árvore à esquerda (escondível), o papo no
 // meio (da borda esquerda à direita) e, com espaço, tarefas e arquivos mudados à direita. O núcleo (core/src/conversa)
 // é dono do processo do agente e dos eventos; a tela só desenha e manda pedidos pelo WebSocket.
-import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Archive, ArrowDown, ArrowDownToLine, ArrowRight, FolderOpen, Hash, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, Copy, Download, FileDiff, FileText, GitBranch,
   Globe, Hammer, History, Image as IconeImagem, ListChecks, Loader2, MessageSquarePlus, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
@@ -1385,7 +1385,10 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   const setRascunho = (t: string) => { setRascunhoEstado(t); guardarRascunho(id, t); };
   const caixa = useRef<HTMLTextAreaElement>(null);
   const rolagem = useRef<HTMLDivElement>(null);
-  const [colado, setColado] = useState(true);
+  // no fim da conversa: ela segue o que chega. O ref vale na hora, entre um desenho e outro
+  const [colado, setColadoEstado] = useState(true);
+  const coladoRef = useRef(true);
+  const setColado = useCallback((v: boolean) => { coladoRef.current = v; setColadoEstado(v); }, []);
   // chegou algo enquanto você lia lá em cima
   const [novidade, setNovidade] = useState(false);
   const [agentes, setAgentes] = useState<SituacaoAgente[] | null>(null);
@@ -1400,18 +1403,45 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   useEffect(() => { if (meta) setVersaoLista((v) => v + 1); }, [meta?.conversa.titulo, meta?.conversa.agente, meta?.conversa.arquivada]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (apagada) fechar(); }, [apagada]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // rola junto com o que chega, se você estava no fim
+  // se você estava no fim, continua no fim, seja qual for o motivo de a altura mudar: mensagem nova, imagem ou gráfico
+  // que carrega depois, janela redimensionada, aba que volta a aparecer (escondida, ela mede zero e nada rola)
+  const ultimoTopo = useRef(0);
+  const mexeuEm = useRef(0);
+  useLayoutEffect(() => {
+    const r = rolagem.current;
+    if (!r) return;
+    let escondida = r.clientHeight === 0;
+    const ro = new ResizeObserver(() => {
+      if (r.clientHeight === 0) { escondida = true; return; }
+      const voltou = escondida;
+      escondida = false;
+      if (!coladoRef.current) {
+        if (voltou) r.scrollTop = ultimoTopo.current;
+        return;
+      }
+      // foi você que abriu um detalhe: o que clicou fica onde está
+      if (!voltou && performance.now() - mexeuEm.current < 400) {
+        if (r.scrollHeight - r.scrollTop - r.clientHeight >= 80) setColado(false);
+        return;
+      }
+      r.scrollTop = r.scrollHeight;
+      ultimoTopo.current = r.scrollTop;
+    });
+    ro.observe(r);
+    if (r.firstElementChild) ro.observe(r.firstElementChild);
+    return () => ro.disconnect();
+  }, [meta == null, setColado]);
+  // o que cresce por causa de uma mensagem não conta como um detalhe que você abriu
+  useLayoutEffect(() => { mexeuEm.current = 0; }, [eventos]);
   useEffect(() => {
     if (colado) rolagem.current?.scrollTo({ top: rolagem.current.scrollHeight });
   }, [eventos, meta?.trabalhando, colado]);
-  const coladoRef = useRef(colado);
-  coladoRef.current = colado;
   useEffect(() => { if (colado) setNovidade(false); }, [colado]);
   useEffect(() => { if (!coladoRef.current) setNovidade(true); }, [eventos]);
   const descer = useCallback(() => {
     rolagem.current?.scrollTo({ top: rolagem.current.scrollHeight });
     setColado(true);
-  }, []);
+  }, [setColado]);
   // o atalho vale para a conversa da janela ativa, com o cursor em qualquer lugar dela (a caixa continua com o foco)
   useEffect(() => {
     if (!visivel) return;
@@ -1426,7 +1456,12 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   }, [visivel, descer]);
   const aoRolar = () => {
     const r = rolagem.current;
-    if (r) setColado(r.scrollHeight - r.scrollTop - r.clientHeight < 80);
+    if (!r || !r.clientHeight) return;
+    const subiu = r.scrollTop < ultimoTopo.current - 1;
+    ultimoTopo.current = r.scrollTop;
+    // só solta do fim quem sobe; o fim que se afasta (conteúdo que cresceu) é com o observador de cima
+    if (r.scrollHeight - r.scrollTop - r.clientHeight < 80) setColado(true);
+    else if (subiu) setColado(false);
   };
 
   // avisos: terminou ou espera você (com a conversa fora de vista)
@@ -1461,7 +1496,7 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
     return eventos.map((e, i) => ({ e, i })).filter(({ e, i }) => e?.sub && !e.oculta && (i >= desde || e.sub.estado === "rodando"));
   }, [eventos]);
   const subsRodando = subs.filter(({ e }) => e.sub!.estado === "rodando").length;
-  const irAoSub = (i: number) => setPedido((p) => ({ evento: i, vez: (p?.vez ?? 0) + 1 }));
+  const irAo = (i: number) => { mexeuEm.current = performance.now(); setPedido((p) => ({ evento: i, vez: (p?.vez ?? 0) + 1 })); };
   const imagens = useMemo(() => imagensDe(eventos), [eventos]);
   const arquivos = useMemo(() => {
     const m = new Map<string, { evento: number; mais: number; menos: number }>();
@@ -1495,7 +1530,7 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   if (subs.length) secoes.push({
     id: "agentes", icone: <Bot size={14} />, titulo: "Agentes", resumo: subsRodando > 0 ? `${subsRodando} trabalhando` : subs.length,
     corpo: subs.map(({ e, i }) => (
-      <button key={i} className={`cv-arq cv-sub-lado ${e.sub!.estado}`} title={`${e.sub!.nome ?? ""}${e.sub!.tipo ? ` (${e.sub!.tipo})` : ""}\nVer no chat`} onClick={() => irAoSub(i)}>
+      <button key={i} className={`cv-arq cv-sub-lado ${e.sub!.estado}`} title={`${e.sub!.nome ?? ""}${e.sub!.tipo ? ` (${e.sub!.tipo})` : ""}\nVer no chat`} onClick={() => irAo(i)}>
         {e.sub!.estado === "rodando" ? <Loader2 size={12} className="cv-gira" /> : e.sub!.estado === "feito" ? <Check size={12} /> : <X size={12} />}
         <span className="nome">{e.sub!.nome || "subagente"}</span>
       </button>
@@ -1506,7 +1541,7 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
     id: "arquivos", icone: <FileDiff size={14} />, titulo: "Arquivos mudados", resumo: arquivos.length || undefined,
     corpo: arquivos.length ? arquivos.map((a) => (
       <button key={a.caminho} className="cv-arq" title={`${a.caminho}\nVer a mudança no chat`}
-        onClick={() => setPedido((p) => ({ evento: a.evento, vez: (p?.vez ?? 0) + 1 }))}>
+        onClick={() => irAo(a.evento)}>
         <Pencil size={12} />
         <span className="nome">{tituloCurto(a.caminho, c.cwd)}</span>
         <Stat mais={a.mais} menos={a.menos} />
@@ -1550,7 +1585,7 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
             <Contexto uso={meta.estado.uso} trabalhando={meta.trabalhando} compactar={() => mandar({ op: "compactar" })} />
             <Mais meta={meta} renomear={() => setRenomeando(c.titulo)} sair={fechar} />
           </header>
-          <div className="cv-rolagem" ref={rolagem} onScroll={aoRolar}>
+          <div className="cv-rolagem" ref={rolagem} onScroll={aoRolar} onClickCapture={() => { mexeuEm.current = performance.now(); }}>
             <div className="cv-fio">
               {eventos.length === 0 && !meta.trabalhando && (
                 <div className="cv-vazio">
@@ -1584,7 +1619,7 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
               <div className="cv-subs-faixa">
                 <Loader2 size={13} className="cv-gira" /> {subsRodando} {subsRodando === 1 ? "agente trabalhando" : "agentes trabalhando"}:
                 {subs.filter(({ e }) => e.sub!.estado === "rodando").map(({ e, i }) => (
-                  <button key={i} onClick={() => irAoSub(i)}>{e.sub!.nome || "subagente"}</button>
+                  <button key={i} onClick={() => irAo(i)}>{e.sub!.nome || "subagente"}</button>
                 ))}
               </div>
             )}

@@ -3,6 +3,7 @@
 // lista (sem precisar de versão nova do app). O usuário escolhe, baixa e apaga em Configurações → Ditado; sem modelo
 // escolhido e baixado, o microfone não grava.
 import catalogoLocal from "../modelos-ditado.json";
+import { BASE } from "./api";
 import { avisar, guardar, ler } from "./ui";
 
 export interface ModeloDitado {
@@ -106,11 +107,45 @@ export function mudarMinutos(n: number) {
 }
 export const estadoDitado = () => estado;
 
+// ---------- streaming no núcleo (onnxruntime nativo) ----------
+// A tela do app no Linux (WebKitGTK) não tem placa de vídeo (WebGPU) nem threads: lá o Nemotron no Worker leva ~13 s
+// por segundo de fala. Sem WebGPU, o streaming roda no núcleo do app (core/src/ditado.rs), com todas as threads; a
+// tela só manda o áudio e recebe o texto. Os arquivos ficam no disco, baixados pelo núcleo.
+
+/** O modelo de streaming roda no núcleo do app (sem placa de vídeo na tela). */
+export const streamingNativo = () => !("gpu" in navigator);
+const nativo = (m?: ModeloDitado | null) => !!m && m.motor === "streaming" && streamingNativo();
+
+async function apiNativo<T>(metodo: string, caminho: string, corpo?: BodyInit): Promise<T> {
+  const r = await fetch(`${BASE}/ditado/nativo${caminho}`, { method: metodo, body: corpo });
+  if (!r.ok) {
+    const t = await r.text();
+    let msg = t;
+    try { msg = JSON.parse(t).erro ?? t; } catch { /* texto puro */ }
+    throw new Error(msg || `HTTP ${r.status}`);
+  }
+  return r.json() as Promise<T>;
+}
+const repoQ = (m: ModeloDitado) => `repo=${encodeURIComponent(m.repo)}`;
+
+async function baixarNativo(m: ModeloDitado, progresso?: (fracao: number) => void) {
+  await apiNativo("POST", `/baixar?${repoQ(m)}`);
+  for (;;) {
+    await new Promise((r) => setTimeout(r, 500));
+    const s = await apiNativo<{ baixado: boolean; progresso: { baixando: boolean; feito: number; total: number; erro: string | null } }>("GET", `?${repoQ(m)}`);
+    if (s.progresso.total) progresso?.(Math.min(1, s.progresso.feito / s.progresso.total));
+    if (s.progresso.baixando) continue;
+    if (s.progresso.erro) throw new Error(s.progresso.erro);
+    if (!s.baixado) throw new Error("o download parou no meio");
+    return;
+  }
+}
+
 /** Marca uso agora e reprograma a descarga. */
 function usado(m?: ModeloDitado, onde: Dispositivo = dispositivo(), fim = false) {
   if (m) {
     const mesmo = estado?.modelo.id === m.id;
-    estado = { modelo: m, desde: mesmo ? estado!.desde : Date.now(), ultimoUso: Date.now(), dispositivo: onde, ramAntes: mesmo ? estado!.ramAntes : ramAntesDoWorker };
+    estado = { modelo: m, desde: mesmo ? estado!.desde : Date.now(), ultimoUso: Date.now(), dispositivo: onde, ramAntes: nativo(m) ? null : mesmo ? estado!.ramAntes : ramAntesDoWorker };
   }
   else if (estado) estado = { ...estado, ultimoUso: Date.now() };
   window.clearTimeout(relogio);
@@ -125,6 +160,7 @@ function usado(m?: ModeloDitado, onde: Dispositivo = dispositivo(), fim = false)
 /** Tira o modelo da memória agora (encerra o Worker). O próximo ditado carrega de novo, do disco. */
 export function descarregar() {
   window.clearTimeout(relogio);
+  if (nativo(estado?.modelo)) apiNativo("POST", "/descarregar").catch(() => {});
   worker?.terminate();
   worker = null;
   modeloNoWorker = null;
@@ -166,6 +202,12 @@ function pedir<T>(msg: { t: string; modelo: ModeloDitado; [k: string]: unknown }
 
 /** Só baixa (se ainda não tem): o modelo não fica na memória; o primeiro ditado carrega. `progresso` recebe 0–1. */
 export async function baixar(m: ModeloDitado, progresso?: (fracao: number) => void) {
+  if (nativo(m)) {
+    await baixarNativo(m, progresso);
+    guardar("ditado.baixados", [...new Set([...baixados(), m.id])]);
+    avisarMudanca();
+    return;
+  }
   const arquivos = new Map<string, { feito: number; total: number }>();
   ouvinteProgresso = (p) => {
     arquivos.set(p.arquivo, p);
@@ -188,6 +230,13 @@ export async function baixar(m: ModeloDitado, progresso?: (fracao: number) => vo
 
 export async function apagar(m: ModeloDitado) {
   if (estado?.modelo.id === m.id) descarregar();
+  if (nativo(m)) {
+    await apiNativo("DELETE", `?${repoQ(m)}`);
+    guardar("ditado.baixados", baixados().filter((x) => x !== m.id));
+    if (modeloEscolhido() === m.id) guardar("ditado.modelo", "");
+    avisarMudanca();
+    return;
+  }
   await pedir({ t: "apagar", modelo: m });
   if (!estado) { worker?.terminate(); worker = null; modeloNoWorker = null; }
   guardar("ditado.baixados", baixados().filter((x) => x !== m.id));
@@ -215,6 +264,11 @@ export async function transcrever(audio: Float32Array): Promise<string> {
 export async function comecarStreaming() {
   const m = modeloAtual();
   if (!m) throw new Error("Nenhum modelo de ditado escolhido (Configurações → Ditado).");
+  if (nativo(m)) {
+    await apiNativo("POST", `/inicio?${repoQ(m)}&idioma=auto`);
+    usado(m, "cpu");
+    return;
+  }
   const r = await pedir<{ dispositivo: Dispositivo }>({ t: "stream_inicio", modelo: m });
   usado(m, r.dispositivo);
 }
@@ -222,6 +276,7 @@ export async function comecarStreaming() {
 export async function enviarStreaming(audio: Float32Array): Promise<string> {
   const m = modeloAtual();
   if (!m) return "";
+  if (nativo(m)) return (await apiNativo<{ texto: string }>("POST", "/audio", audio.buffer as ArrayBuffer)).texto;
   const r = await pedir<{ texto: string }>({ t: "stream_audio", modelo: m, audio }, [audio.buffer]);
   return r.texto;
 }
@@ -229,6 +284,11 @@ export async function enviarStreaming(audio: Float32Array): Promise<string> {
 export async function terminarStreaming(): Promise<string> {
   const m = modeloAtual();
   if (!m) return "";
+  if (nativo(m)) {
+    const r = await apiNativo<{ texto: string }>("POST", "/fim");
+    usado(m, "cpu", true);
+    return r.texto;
+  }
   const r = await pedir<{ texto: string; dispositivo: Dispositivo }>({ t: "stream_fim", modelo: m });
   usado(m, r.dispositivo, true);
   return r.texto;

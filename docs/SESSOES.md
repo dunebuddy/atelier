@@ -1076,3 +1076,19 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
 - #25: Enter ou o botão de enviar no meio do ditado param, transcrevem e mandam (`controle`/`aoEnviar` no
   `BotaoDitado`); vale na conversa, no Comando e na Captura.
 - Parada: saiu na **0.2.49**.
+
+## 2026-12-14 (depois da 0.2.49) — Nemotron nativo no núcleo (#26)
+- O Nemotron roda no núcleo do app quando a tela não tem WebGPU (o Linux): `core/src/ditado.rs`, porte do
+  `src/nemotron.ts` para Rust com o crate `ort` em `load-dynamic`: o onnxruntime oficial da Microsoft (1.32, glibc
+  2.28) é baixado junto com o modelo para `<...>/ditado/onnxruntime/<versão>/` e carregado na hora. O pré-compilado do
+  crate (`download-binaries`) pedia glibc 2.38 e não ligava no Ubuntu 22.04 do CI. Threads: metade das lógicas, de 2 a 8 (`ATELIER_DITADO_THREADS` muda). O decoder só roda quando sai letra
+  nova (o TS rodava a cada quadro).
+- API: `/api/ditado/nativo` (situação, DELETE apaga), `/baixar` (curl em thread, progresso pelo tamanho do
+  `.parcial`), `/inicio`, `/audio` (f32 LE cru), `/fim`, `/descarregar`. Arquivos em `<dados locais>/atelier/ditado/`
+  (`ATELIER_DITADO` muda). A tela (`src/ditado.ts`) escolhe pelo `streamingNativo()` (= sem `navigator.gpu`).
+- Medido: nesta máquina, 200–330 ms por pedaço de 560 ms (8 threads), ~230 ms com 4, até 500 ms com 2. A voz do
+  espeak-ng não é reconhecida (nem pelo TS): testar com gravação de verdade (`Narsil/asr_dummy` 1.flac). De ponta a
+  ponta no WebKitGTK 2.54: baixou pela API (o onnxruntime junto), carregou em 2 s, o parcial saiu enquanto o
+  áudio chegava (250–390 ms por pedaço, servidor de teste em debug).
+- Exemplo para medir: `cargo run --release -p atelier-core --example nemotron -- <pasta> <audio.f32>`.
+- Parada: na master, sem versão.

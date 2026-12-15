@@ -25,6 +25,10 @@ getrandom = "0.2"
 # cold storage dos workspaces: a pasta aposentada vira zip; os arquivos grandes que o Paulo dispensa vão para a Lixeira
 zip = { version = "2", default-features = false, features = ["deflate"] }
 trash = "5"
+# ditado: o Nemotron (streaming) roda aqui, no processador com todas as threads, quando a tela não tem placa de vídeo
+# (o WebKitGTK do Linux não tem WebGPU nem threads). O onnxruntime é carregado na hora (load-dynamic): o oficial da
+# Microsoft, baixado junto com o modelo (o pré-compilado do crate pede glibc 2.38 e não liga no Ubuntu 22.04 do CI)
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-24"] }
 
 [target.'cfg(windows)'.dependencies]
 # terminal que mata a árvore inteira (Job Object) e iniciar com o sistema (chave Run); a mesma versão do Tauri

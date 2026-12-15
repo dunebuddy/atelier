@@ -49,4 +49,3 @@
 
 /* o campo enquanto o ditado roda: só leitura, sem o cursor piscando */
 .ditando { caret-color: transparent; cursor: default; }
-.ditado-info small.ditado-aviso-modelo { color: var(--t-orange, var(--texto-2)); }

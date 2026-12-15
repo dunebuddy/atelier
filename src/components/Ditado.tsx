@@ -376,9 +376,8 @@ export function SecaoDitado() {
         {D.catalogo().map((m) => {
           const tem = baixados.includes(m.id);
           const b = baixando?.id === m.id ? baixando : null;
-          // o streaming precisa da placa de vídeo (WebGPU): sem ela (o WebView do Linux não tem, nem várias threads),
-          // no processador leva uns 13 s para cada segundo de fala (medido no WebKitGTK 2.54, dez/2026)
-          const semPlaca = m.motor === "streaming" && !("gpu" in navigator);
+          // sem placa de vídeo na tela (o Linux), o streaming roda no núcleo do app, no processador (core/src/ditado.rs)
+          const noNucleo = m.motor === "streaming" && D.streamingNativo();
           return (
             <label key={m.id} className={`ditado-modelo${escolhido === m.id ? " escolhido" : ""}${tem ? "" : " sem"}`}>
               <input type="radio" checked={escolhido === m.id} disabled={!tem} onChange={() => D.escolher(m.id)} />
@@ -388,7 +387,7 @@ export function SecaoDitado() {
                   {m.nota} · {m.idiomas} · download ~{m.tamanho_mb >= 1000 ? `${(m.tamanho_mb / 1000).toFixed(1)} GB` : `${m.tamanho_mb} MB`}
                   {D.memoriaMedida(m.id) != null && ` · carregado ocupa ~${D.memoriaMedida(m.id)} MB`}
                 </small>
-                {semPlaca && <small className="ditado-aviso-modelo">Aqui não dá: este modelo precisa da placa de vídeo (WebGPU), que a tela do app não tem nesta máquina (no Linux, nunca). No processador ele leva uns 13 segundos para cada segundo de fala.</small>}
+                {noNucleo && <small>Aqui ele roda no processador, direto no núcleo do app (a tela não tem placa de vídeo), usando vários núcleos.</small>}
                 {b && <span className="ditado-barra"><span style={{ width: `${Math.round(b.fracao * 100)}%` }} /></span>}
               </div>
               {tem ? (
@@ -397,7 +396,7 @@ export function SecaoDitado() {
                   <button className="btn-icone" title="Apagar do disco" disabled={apagando === m.id} onClick={(e) => { e.preventDefault(); apagar(m); }}><Trash2 size={14} /></button>
                 </span>
               ) : (
-                <button className="btn" disabled={!!baixando || semPlaca} onClick={(e) => { e.preventDefault(); baixar(m); }}>
+                <button className="btn" disabled={!!baixando} onClick={(e) => { e.preventDefault(); baixar(m); }}>
                   {b ? <><Loader2 size={13} className="girando" /> {Math.round(b.fracao * 100)}%</> : <><Download size={13} /> Baixar</>}
                 </button>
               )}

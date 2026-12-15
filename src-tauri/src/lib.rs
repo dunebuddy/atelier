@@ -36,6 +36,17 @@ fn trazer_para_frente(app: &tauri::AppHandle) {
     }
 }
 
+/// O que toda janela do atelier precisa ao nascer (a principal, a de outra bancada e a solta). Janela nova no código
+/// passa por aqui: sem isso ela fica sem microfone no Linux.
+fn preparar_janela(janela: &tauri::WebviewWindow) {
+    #[cfg(windows)]
+    ajustar_janela(janela);
+    #[cfg(target_os = "linux")]
+    microfone_linux(janela);
+    #[cfg(target_os = "macos")]
+    let _ = janela;
+}
+
 /// O microfone (ditado) no Linux: o WebKitGTK vem com a captura de mídia desligada e, sem ninguém responder ao
 /// pedido de permissão, nega. Liga a captura e aprova o microfone só para a tela do próprio app (como no Windows);
 /// o resto (outras origens, outras permissões) segue o padrão, que é negar.
@@ -233,8 +244,7 @@ fn abrir_bancada_em_janela(app: tauri::AppHandle, caminho: String, nome: String,
         .decorations(false)
         .build()
         .map_err(|e| e.to_string())?;
-    #[cfg(windows)]
-    ajustar_janela(&w);
+    preparar_janela(&w);
     let _ = w.set_focus();
     Ok(())
 }
@@ -272,8 +282,7 @@ async fn abrir_janela_solta(app: tauri::AppHandle, rota: String, titulo: String,
     let w = w
         .build()
         .map_err(|e| e.to_string())?;
-    #[cfg(windows)]
-    ajustar_janela(&w);
+    preparar_janela(&w);
     let _ = w.set_focus();
     Ok(())
 }
@@ -378,13 +387,8 @@ pub fn run() {
                     *LINK_INICIAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(link);
                 }
             }
-            #[cfg(windows)]
             if let Some(w) = app.get_webview_window("main") {
-                ajustar_janela(&w);
-            }
-            #[cfg(target_os = "linux")]
-            if let Some(w) = app.get_webview_window("main") {
-                microfone_linux(&w);
+                preparar_janela(&w);
             }
             // aberto pelo sistema no início da sessão com "iniciar escondido": vai direto para a bandeja
             if std::env::args().any(|a| a == "--escondido") {

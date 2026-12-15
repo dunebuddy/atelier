@@ -1,7 +1,7 @@
 import { lazy, Suspense, useState } from "react";
 import { ArrowDown, ArrowUp, Plus, Star, Trash2 } from "lucide-react";
 import { api, CORES, Cor, ESPECIES, Esquema, Modelo, Opcao, opcoesDe, Propriedade, propsDoTipo, Tipo } from "../api";
-import { falhou, Rota } from "../ui";
+import { avisar, falhou, Rota } from "../ui";
 import { SeletorIcone } from "./SeletorIcone";
 import { Popover, usePopover } from "./Popover";
 import { AdicionarProp, BotaoAdicionarProp, MenuProp } from "./Propriedades";
@@ -164,13 +164,15 @@ function EditorOpcoes({ esquema, tipo, prop, aoMudarEsquema }: { esquema: Esquem
       falhou(e);
     }
   };
-  const gravar = async (lista: Opcao[]) => {
+  const gravar = async (lista: Opcao[]): Promise<boolean> => {
     try {
       if (proprias || prop.especie === "status") await api.porPropNoTipo(tipo.id, prop.id, { opcoes: lista });
       else await api.atualizarProp(prop.id, { opcoes: lista });
       await aoMudarEsquema();
+      return true;
     } catch (e) {
       falhou(e);
+      return false;
     }
   };
 
@@ -182,7 +184,13 @@ function EditorOpcoes({ esquema, tipo, prop, aoMudarEsquema }: { esquema: Esquem
         </span>
       ))}
       <button className="btn" style={{ padding: "1px 6px", fontSize: 12.5 }} onClick={nova.abrir}><Plus size={13} /> opção</button>
-      {prop.especie === "status" && <span style={{ fontSize: 12, color: "var(--texto-3)" }}>opções só deste tipo · clique para marcar como histórico</span>}
+      {prop.especie === "status" && <span style={{ fontSize: 12, color: "var(--texto-3)" }}>opções só deste tipo · clique numa para dizer se ela conta como concluído</span>}
+      {prop.especie === "status" && opcoes.some((o) => o.historico) && (
+        <button className="btn" style={{ padding: "1px 6px", fontSize: 12.5 }} title="Nenhuma opção deste tipo conta mais como concluída"
+          onClick={() => { const antes = opcoes; gravar(opcoes.map(({ historico: _, ...o }) => o)).then((ok) => ok && avisar("Nenhuma opção conta como concluída agora.", async () => { await gravar(antes); })); }}>
+          Limpar os concluídos
+        </button>
+      )}
 
       {nova.ancora && (
         <Popover ancora={nova.ancora} aoFechar={nova.fechar} largura={230}>
@@ -256,7 +264,7 @@ function EditarOpcao({
               onChange={(e) => aoGravar({ ...opcao, historico: e.target.checked || undefined })}
               style={{ accentColor: "var(--acento)" }}
             />
-            É histórico (some da lista ativa)
+            Conta como concluído
           </label>
         </>
       )}

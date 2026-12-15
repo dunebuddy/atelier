@@ -264,7 +264,7 @@ export function VisaoTela({
           <button
             className={`btn${f.esconder_historico ? " com-filtro" : ""}`}
             onClick={() => mudar({ filtro: { ...f, esconder_historico: !f.esconder_historico } })}
-            title="Documentos com status de histórico (feitos, descartados…). A escolha fica guardada nesta visão."
+            title="Documentos em status que conta como concluído. A escolha fica guardada nesta visão."
           >
             {f.esconder_historico ? <Eye size={14} /> : <EyeOff size={14} />} {f.esconder_historico ? `Mostrar concluídos (${escondidos})` : "Esconder concluídos"}
           </button>

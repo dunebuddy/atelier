@@ -1231,12 +1231,13 @@ pub fn criar_tipo(conn: &Connection, dados: &Value) -> Res<i64> {
     )
     .map_err(|e| duplicado(e, "já existe um tipo com esse nome"))?;
     let id = conn.last_insert_rowid();
-    // todo tipo nasce com Status, que é o mínimo para tabela e kanban fazerem sentido
+    // todo tipo nasce com Status, que é o mínimo para tabela e kanban fazerem sentido; nenhuma opção nasce contando como
+    // concluída (`historico`): quem quiser marca na configuração do tipo
     let status: Option<i64> = conn.query_row("SELECT id FROM propriedades WHERE especie = 'status' ORDER BY id LIMIT 1", [], |r| r.get(0)).optional()?;
     if let Some(pid) = status {
         conn.execute(
             "INSERT INTO tipo_propriedades (tipo_id, propriedade_id, ordem, opcoes) VALUES (?, ?, 1, ?)",
-            params![id, pid, r#"[{"nome":"A fazer","cor":"gray"},{"nome":"Em andamento","cor":"blue"},{"nome":"Feito","cor":"green","historico":true}]"#],
+            params![id, pid, r#"[{"nome":"A fazer","cor":"gray"},{"nome":"Em andamento","cor":"blue"},{"nome":"Feito","cor":"green"}]"#],
         )?;
     }
     // e já aparece no menu como uma visão em tabela
@@ -2425,6 +2426,8 @@ mod testes {
     fn tipo_novo_propriedade_nova_e_troca_de_tipo() {
         let c = banco();
         let tipo = criar_tipo(&c, &json!({"nome": "Demanda", "icone": "📥"})).unwrap();
+        let ops: String = c.query_row("SELECT opcoes FROM tipo_propriedades WHERE tipo_id = ?", [tipo], |r| r.get(0)).unwrap();
+        assert!(ops.contains("Feito") && !ops.contains("historico"), "nenhuma opção nasce contando como concluída: {ops}");
         let prop = criar_propriedade(&c, &json!({"nome": "Solicitante", "especie": "texto"})).unwrap();
         tipo_por_propriedade(&c, tipo, prop, &json!({})).unwrap();
         let item = criar_item(&c, &json!({"titulo": "Simulador X", "tipo_id": tipo, "props": {prop.to_string(): "Fulano", "1": "A fazer"}})).unwrap();

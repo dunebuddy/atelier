@@ -592,8 +592,6 @@ function EscolherOpcao({
   const b = busca.trim().toLowerCase();
   const filtradas = opcoes.filter((o) => o.nome.toLowerCase().includes(b));
   const exata = opcoes.some((o) => o.nome.toLowerCase() === b);
-  const ativas = filtradas.filter((o) => !o.historico);
-  const historico = filtradas.filter((o) => o.historico);
 
   const linha = (o: Opcao) => (
     <button key={o.nome} className="menu-item" onClick={() => aoEscolher(o.nome)}>
@@ -616,10 +614,7 @@ function EscolherOpcao({
           else if (!exata) aoCriar(busca.trim());
         }}
       />
-      {status && ativas.length > 0 && historico.length > 0 && <div className="menu-rotulo">Ativos</div>}
-      {ativas.map(linha)}
-      {historico.length > 0 && <div className="menu-rotulo">{status ? "Histórico" : ""}</div>}
-      {historico.map(linha)}
+      {filtradas.map(linha)}
       {b && !exata && (
         <button className="menu-item" onClick={() => aoCriar(busca.trim())}>
           <Plus size={14} /> Criar <span className="tag cor-gray">{busca.trim()}</span>

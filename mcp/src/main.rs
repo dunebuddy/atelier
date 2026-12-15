@@ -189,18 +189,18 @@ fn ferramentas() -> Value {
     json!([
         {
             "name": "esquema",
-            "description": "Mostra a bancada aberta, os tipos (com suas propriedades e opções de status), todas as propriedades e os modelos. Chame antes de criar ou filtrar. Em cada propriedade, `historico` lista as opções que contam como concluído (o nome da opção é só o que está em `opcoes`).",
+            "description": "Mostra a bancada aberta, os tipos (com suas propriedades e opções de status), todas as propriedades e os modelos. Chame antes de criar ou filtrar. Em cada propriedade, `concluidos` lista as opções que contam como concluído (o nome da opção é só o que está em `opcoes`).",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "buscar",
-            "description": "Busca documentos por texto (título e corpo), tipo e propriedades. Por padrão esconde os documentos com status de histórico (feitos, descartados).",
+            "description": "Busca documentos por texto (título e corpo), tipo e propriedades. Por padrão esconde os documentos concluídos (em status que conta como concluído).",
             "inputSchema": { "type": "object", "properties": {
                 "texto": { "type": "string" },
                 "tipo": { "type": "string", "description": "nome do tipo, ex.: Dívida" },
                 "filtros": { "type": "object", "description": "propriedade → valor, ex.: {\"Frente\": \"F2\"}", "additionalProperties": true },
                 "livres": { "type": "array", "items": { "type": "string" }, "description": "relações em que tudo o que está ligado já foi concluído (ou nada): [\"Bloqueado por\"] = o que pode andar agora" },
-                "incluir_historico": { "type": "boolean" },
+                "incluir_concluidos": { "type": "boolean" },
                 "limite": { "type": "integer", "description": "padrão 50" }
             } }
         },
@@ -554,11 +554,11 @@ fn ferramentas() -> Value {
         },
         {
             "name": "mudar_opcao",
-            "description": "Mexe numa opção de seleção ou status: novo_nome (os documentos com o nome antigo passam a ter o novo), cor, historico (true = conta como concluído) ou apagar: true (os documentos perdem esse valor). Com tipo, mexe na lista daquele tipo (status é sempre por tipo).",
+            "description": "Mexe numa opção de seleção ou status: novo_nome (os documentos com o nome antigo passam a ter o novo), cor, concluido (true = conta como concluído) ou apagar: true (os documentos perdem esse valor). Com tipo, mexe na lista daquele tipo (status é sempre por tipo).",
             "inputSchema": { "type": "object", "properties": {
                 "propriedade": { "type": "string" }, "opcao": { "type": "string" }, "tipo": { "type": "string" },
                 "novo_nome": { "type": "string" }, "cor": { "type": "string", "enum": ["gray", "brown", "orange", "yellow", "green", "blue", "purple", "pink", "red"] },
-                "historico": { "type": "boolean" }, "apagar": { "type": "boolean" }
+                "concluido": { "type": "boolean" }, "apagar": { "type": "boolean" }
             }, "required": ["propriedade", "opcao"] }
         },
         {
@@ -1118,10 +1118,10 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                             let todas = mapa.opcoes(tid, pid);
                             let opcoes: Vec<Value> = todas.iter().map(|o| o["nome"].clone()).collect();
                             let mut d = json!({ "nome": p["nome"], "especie": p["especie"], "opcoes": opcoes });
-                            // as de histórico (contam como concluído) vão à parte: o nome da opção é só o nome
+                            // as que contam como concluído vão à parte: o nome da opção é só o nome
                             let historico: Vec<Value> = todas.iter().filter(|o| o["historico"] == true).map(|o| o["nome"].clone()).collect();
                             if !historico.is_empty() {
-                                d["historico"] = json!(historico);
+                                d["concluidos"] = json!(historico);
                             }
                             if p["config"].as_object().is_some_and(|c| !c.is_empty()) {
                                 d["config"] = p["config"].clone();
@@ -1170,7 +1170,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                     .unwrap_or_default(),
                 ..Default::default()
             };
-            let historico = a.get("incluir_historico").and_then(|v| v.as_bool()).unwrap_or(false);
+            let historico = a.get("incluir_concluidos").or(a.get("incluir_historico")).and_then(|v| v.as_bool()).unwrap_or(false);
             let limite = a.get("limite").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
             let todos = db::listar_itens(&conn, &filtro).map_err(e)?;
             let total = todos.len();
@@ -1180,7 +1180,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 .take(limite)
                 .map(|it| mapa.humano(it))
                 .collect();
-            Ok(json!({ "encontrados": itens.len(), "total_sem_filtro_de_historico": total, "itens": itens }))
+            Ok(json!({ "encontrados": itens.len(), "total_com_concluidos": total, "itens": itens }))
         }
         "ler_documento" => {
             let id = id_de(&conn, a)?;
@@ -1500,7 +1500,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
             let pid = mapa.prop(s(a, "propriedade").unwrap_or(""))?["id"].as_i64().unwrap_or(0);
             let tid = s(a, "tipo").map(|t| mapa.tipo_id(t)).transpose()?;
             let mut d = json!({});
-            for (de, para) in [("novo_nome", "nome"), ("cor", "cor"), ("historico", "historico"), ("apagar", "apagar")] {
+            for (de, para) in [("novo_nome", "nome"), ("cor", "cor"), ("historico", "historico"), ("concluido", "historico"), ("apagar", "apagar")] {
                 if let Some(v) = a.get(de) {
                     d[para] = v.clone();
                 }

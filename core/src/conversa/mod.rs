@@ -160,6 +160,8 @@ struct Ator {
     entrada: Option<mpsc::UnboundedReceiver<Entrada>>,
     sessao_viva: Option<String>,
     agente_vivo: String,
+    /// a permissão com que o agente foi aberto: ela vale ao abrir, então mudou, reabre
+    yolo_vivo: bool,
     turno: Option<oneshot::Receiver<Resposta>>,
     /// o agente já começou a falar fora de um turno (um subagente em segundo plano que acabou, por exemplo): o
     /// primeiro evento disso abre um bloco novo na tela (`novo_bloco`); volta a false quando um turno começa
@@ -239,7 +241,7 @@ impl Ator {
             (q.linha.agente.clone(), q.eventos.iter().filter(|e| e["tipo"] == "componente" || e["tipo"] == "pergunta").count())
         };
         Ator {
-            viva, conn, bancada, id, cliente: None, entrada: None, sessao_viva: None, agente_vivo: agente, turno: None, fora_do_turno: false, quebrar_bloco: false,
+            viva, conn, bancada, id, cliente: None, entrada: None, sessao_viva: None, agente_vivo: agente, yolo_vivo: false, turno: None, fora_do_turno: false, quebrar_bloco: false,
             precisa_historico: false, carregando: false, corrente: None, ferramentas: HashMap::new(), nota: None, planejar_aplicado: None, formularios: HashMap::new(),
             compactacoes: HashMap::new(), permissoes: HashMap::new(), sujos: BTreeSet::new(), linha_suja: false,
             ultimo_uso: Instant::now(), proximo_componente: n as u64 + 1,
@@ -616,7 +618,9 @@ impl Ator {
     /// Garante o processo do agente e a sessão: retoma a sessão gravada (se for deste agente), carrega a importada
     /// ou abre uma nova.
     async fn garantir(&mut self) -> Result<(), String> {
-        if self.cliente.is_some() && self.sessao_viva.is_some() {
+        let mudou_permissao = self.yolo_vivo != self.q(|q| q.linha.yolo);
+        // com um turno rodando, a permissão nova espera a próxima mensagem
+        if self.cliente.is_some() && self.sessao_viva.is_some() && !(mudou_permissao && self.turno.is_none()) {
             return Ok(());
         }
         self.encerrar_agente();
@@ -768,6 +772,7 @@ impl Ator {
         self.entrada = Some(rx);
         self.sessao_viva = Some(sid);
         self.agente_vivo = agente;
+        self.yolo_vivo = yolo;
         self.planejar_aplicado = Some(false);
         Ok(())
     }
@@ -879,12 +884,8 @@ impl Ator {
             Cmd::Mudou => {
                 let l = banco::ler(&self.conn, self.id);
                 if let Ok(l) = l {
-                    let yolo_mudou = self.q(|q| q.linha.yolo != l.yolo);
+                    // se a permissão mudou, `garantir` reabre o agente na próxima mensagem
                     self.q(|q| q.linha = l);
-                    if yolo_mudou && !self.q(|q| q.trabalhando) {
-                        // o modo de permissão vale ao abrir: reabre na próxima mensagem
-                        self.encerrar_agente();
-                    }
                     self.meta();
                 }
             }

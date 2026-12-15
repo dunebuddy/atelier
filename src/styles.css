@@ -636,7 +636,9 @@ table.tabela { border-collapse: separate; border-spacing: 0; min-width: 100%; fo
 .tabela tbody tr:hover td { background: var(--hover); }
 .tabela tbody tr:hover td:first-child { box-shadow: inset 3px 0 0 var(--acento); }
 .celula { padding: 5px 12px; min-height: 39px; display: flex; align-items: center; cursor: pointer; min-width: 120px; max-width: 320px; }
-.celula.titulo { min-width: 300px; max-width: 520px; font-weight: 550; gap: 9px; }
+/* o teto só limita quanto um título comprido pede de largura; a célula enche a coluna (min-width ganha de max-width) */
+.celula.titulo { min-width: 100%; max-width: 520px; font-weight: 550; gap: 9px; }
+.tabela:not(.larguras-fixas) td:has(> .celula.titulo) { min-width: 300px; }
 /* larguras escolhidas à mão: a célula ocupa a coluna inteira (sem o teto e o piso do automático) */
 .tabela.larguras-fixas { table-layout: fixed; }
 .tabela.larguras-fixas td { overflow: hidden; }

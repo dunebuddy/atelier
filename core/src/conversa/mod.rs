@@ -631,11 +631,17 @@ impl Ator {
                         lista (acao \"definir\"); ao começar cada item, marque \"fazendo\"; ao terminar, \"feito\". Use sempre esta, não \
                         uma lista sua em arquivo.\n");
         }
-        s.push_str("  - `mostrar`: desenha componentes ricos no chat (gráficos, tabelas, cartões, números, formulários com botões) a \
-                    partir de um programa OpenUI Lang; leia `como_mostrar` antes do primeiro uso. Use quando ver for melhor do que ler. \
-                    `atualizar` muda um já mostrado.\n\
-                    \x20 - `perguntar`: mostra ao Paulo uma pergunta com opções (ou texto livre). Retorna na hora; a resposta dele chega \
-                    como a próxima mensagem. Depois de perguntar, encerre o turno.\n\
+        s.push_str("  - O que você escreve já aparece formatado, com botão de copiar na resposta, em cada bloco de código e em cada \
+                    tabela. Texto corrido, lista curta e tabela simples: escreva em markdown. Texto para o Paulo copiar (mensagem, comando, \
+                    e-mail): ponha sozinho num bloco de código, com a linguagem (`text` para mensagem).\n\
+                    \x20 - `mostrar`: componentes prontos no chat, a partir de um programa OpenUI Lang. USE, sem esperar o Paulo pedir, \
+                    quando a resposta tiver: números para comparar ou ao longo do tempo (gráfico); indicadores de um resumo (cartões); \
+                    opções com vários atributos (tabela com botões para escolher); passo a passo; ou dois ou mais dados que ele precisa \
+                    preencher (formulário). Não use para resposta de uma ou duas frases nem para repetir o que o texto já diz. Leia \
+                    `como_mostrar` antes do primeiro uso. `atualizar` muda um já mostrado (progresso, números novos). Nunca desenhe \
+                    gráfico ou tabela com caracteres, nem gere um arquivo HTML só para mostrar isso.\n\
+                    \x20 - `perguntar`: toda decisão que depende do Paulo, com as opções (ou texto livre); não deixe a pergunta perdida no \
+                    meio do texto. Retorna na hora; a resposta dele chega como a próxima mensagem. Depois de perguntar, encerre o turno.\n\
                     \x20 - `conversas`, `ler_conversa`, `buscar_conversas`: as outras conversas da árvore deste workspace (documento pai, \
                     filhos, irmãos). Consulte quando o Paulo citar algo que foi conversado antes.\n\
                     - O servidor MCP `atelier` (se você tiver) é o sistema inteiro: documentos, notas (`anotar`), visões, tela. Ao terminar \

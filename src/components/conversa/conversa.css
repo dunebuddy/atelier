@@ -5,6 +5,11 @@
 .ag-claude { --cor: var(--ag-claude); --barra: var(--ag-claude); }
 .ag-codex { --cor: var(--ag-codex); --barra: linear-gradient(to bottom, #b1a7ff, #7a9dff 50%, #3941ff); }
 .ag-antigravity { --cor: var(--ag-antigravity); --barra: linear-gradient(to bottom, #4285f4, #00b95c 35%, #ffe432 65%, #fc413d); }
+.ag-gemini { --cor: #8e7cf0; --barra: linear-gradient(to bottom, #4285f4, #9b72cb 60%, #d96570); }
+.ag-kiro { --cor: #9046ff; --barra: #9046ff; }
+.ag-opencode { --cor: var(--texto-3); --barra: var(--texto-3); }
+.ag-copilot { --cor: #3fb27f; --barra: linear-gradient(to bottom, #3fb27f, #8957e5); }
+.ag-pi { --cor: #d4a72c; --barra: #d4a72c; }
 
 
 /* a tela inteira: conversas | papo | (tarefas e arquivos) */
@@ -91,9 +96,6 @@
 .cv-usuario:hover .cv-acoes-msg { opacity: 1; }
 .cv-agente-msg { gap: 4px; margin-top: 4px; }
 .cv-autor { display: flex; align-items: center; gap: 7px; font-size: 13px; }
-.cv-md { line-height: 1.62; color: var(--texto); padding-left: 29px; }
-.cv-md p { margin: 0 0 6px; }
-.cv-md code { background: var(--codigo); padding: 1px 5px; border-radius: 4px; font-size: 12.5px; }
 
 .cv-pensamento { padding-left: 29px; }
 .cv-pensamento button { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--texto-3); padding: 2px 6px 2px 0; }
@@ -247,14 +249,6 @@
 .cv-cab { min-width: 0; }
 .cv-titulo { flex: 0 1 auto; overflow: hidden; }
 
-.cv-md { padding-left: 29px; overflow-wrap: anywhere; }
-.cv-md pre { background: var(--codigo); padding: 8px 12px; border-radius: 8px; overflow-x: auto; font-size: 12.5px; }
-.cv-md pre code { background: none; padding: 0; }
-.cv-md ul, .cv-md ol { margin: 0 0 6px; padding-left: 22px; }
-.cv-md a { color: var(--acento); cursor: pointer; }
-.cv-md table { border-collapse: collapse; margin: 4px 0 8px; font-size: 13px; }
-.cv-md th, .cv-md td { border: 1px solid var(--borda); padding: 4px 8px; }
-.cv-md h1, .cv-md h2, .cv-md h3 { font-family: "Fraunces Variable", Georgia, serif; font-size: 15px; margin: 10px 0 4px; }
 
 .cv-ferr-titulo { overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1; }
 .cv-diff .pulo { color: var(--texto-3); text-align: center; }
@@ -274,8 +268,6 @@
 .cv-componente { margin-left: 29px; display: flex; flex-direction: column; gap: 6px; }
 .cv-openui { border-radius: 12px; }
 .cv-openui.usado { opacity: .7; pointer-events: none; }
-.cv-pergunta-detalhe { font-size: 12.5px; margin: -4px 0 4px; }
-.cv-resposta-livre { font-size: 13px; color: var(--texto-2); font-style: italic; }
 .cv-permissao-botoes { display: flex; gap: 6px; flex-wrap: wrap; }
 .cv-pergunta .cv-botao { align-self: flex-start; }
 
@@ -351,7 +343,6 @@
 .cv-sub-estado { flex: 1; min-width: 0; font-size: 12px; color: var(--texto-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: right; }
 .cv-sub-corpo { display: flex; flex-direction: column; gap: 6px; padding: 4px 10px 10px; border-top: 1px solid var(--borda); }
 .cv-sub-pedido { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--texto-2); padding: 3px 0; text-align: left; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.cv-sub-texto .cv-md { padding-left: 0; font-size: 13px; }
 .cv-sub-resultado { border-left: 2px solid var(--borda-forte); padding-left: 10px; }
 .cv-sub-nota { font-size: 12px; }
 .cv-subs-faixa { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; color: var(--texto-2); margin: 0 4px 6px; }
@@ -373,7 +364,6 @@
 
 /* Planejar */
 .cv-plano-aprovar .cv-plano-texto { max-height: 420px; overflow-y: auto; border-left: 2px solid var(--borda-forte); padding-left: 10px; }
-.cv-plano-aprovar .cv-plano-texto .cv-md { padding-left: 0; }
 .cv-dica-plano { font-size: 12px; }
 .cv-planejar-faixa { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0 0 8px; padding: 8px 12px; border-radius: 10px; font-size: 12.5px; background: var(--c-purple); color: var(--t-purple); }
 .cv-planejar-faixa span { flex: 1; min-width: 200px; }
@@ -534,3 +524,71 @@
 .cv-lista-recolhe svg { flex-shrink: 0; transition: transform .15s; }
 .cv-lista-recolhe[aria-expanded="false"] .cvs-seta { transform: rotate(-90deg); }
 .cv-lista-recolhe[aria-expanded="true"] .cvs-seta { transform: none; }
+
+/* ---------- acabamento do OpenUI na conversa ---------- */
+.cvr { margin-left: 29px; min-width: 0; overflow-wrap: anywhere; }
+.cvr .openui-markdown-renderer, .cvr .openui-markdown-renderer :is(p, li, ul, ol, a, li::marker) { font: 400 14px/1.62 "Inter Variable", "Segoe UI", system-ui, sans-serif; letter-spacing: normal; }
+.cvr .openui-markdown-renderer strong { font: inherit; font-weight: 650; letter-spacing: normal; }
+.cvr .openui-markdown-renderer > * { margin: 0 0 10px; }
+.cvr .openui-markdown-renderer > :last-child { margin-bottom: 0; }
+.cvr .openui-markdown-renderer :is(h1, h2, h3, h4, h5, h6) { font: 600 15px/1.4 "Fraunces Variable", Georgia, serif; margin: 16px 0 5px; }
+.cvr .openui-markdown-renderer h1 { font-size: 18px; } .cvr .openui-markdown-renderer h2 { font-size: 16.5px; }
+.cvr .openui-markdown-renderer > :first-child { margin-top: 0; }
+.cvr .openui-markdown-renderer :is(ul, ol) { padding-left: 22px; }
+.cvr .openui-markdown-renderer li { margin: 0 0 3px; }
+.cvr .openui-markdown-renderer li :is(ul, ol) { margin: 3px 0 0; }
+.cvr .openui-markdown-renderer li.task-list-item { list-style: none; }
+.cvr .openui-markdown-renderer li input { accent-color: var(--acento); margin: 0 5px 0 -18px; vertical-align: -1px; }
+.cvr .openui-markdown-renderer-link { color: var(--acento) !important; }
+.cvr .openui-markdown-renderer-code { font: 12.5px var(--mono); font-variation-settings: normal; letter-spacing: normal; background: var(--codigo); border: 0; padding: 1px 5px; }
+.cvr .openui-markdown-renderer hr { border: 0; border-top: 1px solid var(--borda); margin: 16px 0; }
+.cvr .openui-markdown-renderer blockquote { border-left: 3px solid var(--borda-forte); padding: 0 0 0 12px; color: var(--texto-2); font-style: normal; quotes: none; line-height: 1.62; }
+.cvr .openui-markdown-renderer blockquote > *::before, .cvr .openui-markdown-renderer blockquote > *::after { content: none !important; }
+
+/* código: o fundo e a letra do atelier, com as cores do pacote */
+.cvr .openui-markdown-renderer .openui-code-block-syntax-highlighter { background: var(--codigo) !important; border: 1px solid var(--borda); border-radius: 10px !important; padding: 10px 14px !important; margin: 0 !important; font: 12.5px/1.55 var(--mono) !important; }
+.cvr .openui-code-block-syntax-highlighter code.language-text, .cvr .openui-code-block-syntax-highlighter code.language-text * { white-space: pre-wrap !important; overflow-wrap: anywhere; }
+.cvr .openui-code-block-syntax-highlighter code, .cvr .openui-code-block-syntax-highlighter code * { font: inherit !important; background: none !important; text-shadow: none !important; }
+.cvr .openui-code-block-wrapper .openui-code-block-copy-button { top: 5px; right: 5px; width: 26px; height: 26px; opacity: .55; }
+.cvr .openui-code-block-wrapper:hover .openui-code-block-copy-button, .cvr .openui-code-block-copy-button:focus-visible { opacity: 1; }
+
+/* tabela */
+.cvr-tabela { position: relative; }
+.cvr .openui-table-container { margin: 0 !important; border-color: var(--borda-forte); border-radius: 10px; }
+.cvr .openui-table, .cvr .openui-table .openui-table-head-label { font-size: 13px; }
+.cvr .openui-table .openui-table-head-label { font-weight: 600; }
+.cvr .openui-table-head { border-bottom-color: var(--borda-forte); }
+.cvr .openui-table :is(th, td) { padding: 6px 12px; white-space: normal; overflow-wrap: normal; }
+.cvr .openui-table th[style*="right"] .openui-table-head-label { justify-content: flex-end; }
+.cvr .openui-table th[style*="center"] .openui-table-head-label { justify-content: center; }
+.cvr-copiar { position: absolute !important; top: -21px; right: 8px; background: var(--bg-elev) !important; border: 1px solid var(--borda-forte) !important; opacity: 0; transition: opacity .15s; }
+.cvr-tabela:hover .cvr-copiar, .cvr-copiar:focus-visible { opacity: 1; }
+
+/* pergunta */
+.cvr-pergunta { margin-left: 29px; display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding: 12px 14px 14px; border: 1px solid var(--borda); border-radius: 12px; background: var(--bg-elev); }
+.cvr-pergunta-titulo { font-size: 14px; font-weight: 650; }
+.cvr-pergunta-detalhe { font-size: 12.5px; color: var(--texto-2); margin-top: -6px; }
+.cvr-pergunta .openui-option-card { padding: 9px 12px; }
+.cvr-pergunta .openui-option-cards__grid, .cvr-pergunta .openui-option-cards__row { gap: 8px; }
+.cvr-pergunta .openui-option-card__title { font-size: 13.5px; line-height: 1.4; font-weight: 550; }
+.cvr-pergunta .openui-option-card--selected { background: var(--acento-suave); }
+.cvr-pergunta.respondida .openui-option-card--selected { opacity: 1; }
+.cvr-pergunta.respondida .openui-option-card--disabled:not(.openui-option-card--selected) { opacity: .8; }
+.cvr-pergunta .openui-button-base:disabled { opacity: .55; color: var(--texto-2); }
+.cvr .openui-markdown-renderer li::marker { font-size: 13px; line-height: 1; color: var(--texto-3); }
+.cvr-pergunta.respondida .openui-option-card--selected .openui-option-card__title { color: var(--texto); }
+.cvr-pergunta input { font-size: 13.5px !important; }
+.cvr-pergunta .openui-option-cards__item:disabled { cursor: default; }
+
+/* a resposta inteira */
+.cvr-copiar-tudo { margin-left: auto; opacity: 0; transition: opacity .15s; }
+.cv-bloco:hover .cvr-copiar-tudo, .cvr-copiar-tudo:focus-within { opacity: 1; }
+.cvr-espera { white-space: pre-wrap; line-height: 1.62; }
+.cv-sub-texto .cvr, .cv-plano-texto .cvr { margin-left: 0; }
+
+/* código nos componentes do `mostrar` */
+.cv-openui .openui-code-block-syntax-highlighter { background: var(--codigo) !important; border: 1px solid var(--borda); }
+.cv-openui .openui-code-block-syntax-highlighter :is(code, code *) { background: none !important; text-shadow: none !important; }
+.cv-openui .openui-code-block-syntax-highlighter, .cv-openui .openui-code-block-syntax-highlighter code, .cv-openui .openui-code-block-syntax-highlighter code * { font-family: var(--mono) !important; }
+/* o WebKit não passa o alinhamento do texto para as linhas de dentro: o nome do eixo subia para cima das barras */
+.cv-openui text[dominant-baseline="hanging"] tspan { dominant-baseline: hanging; }

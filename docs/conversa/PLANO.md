@@ -206,9 +206,15 @@ componentes inventados por nós; a tela de verdade usa os do pacote. O agente es
 `mostrar` (o manual vem de `como_mostrar`, gerado do próprio pacote por `scripts/openui-manual.mjs` para
 `mcp/src/openui.md`); a tela desenha com o `Renderer`, carregado só quando aparece. Tema pelo `ThemeProvider` com as
 variáveis `--openui-*` apontando para as do atelier (`openuiTema.ts`): segue claro, escuro, Nord e os de arquivo.
-Fora da biblioteca (`openuiLib.ts`): imagens, carrossel, radar/radial, tabela editável, follow-ups. Botão do
-componente vira mensagem ao agente; link abre no atelier; componente respondido fica travado. A pergunta simples
-continua sendo a ferramenta `perguntar` (cartão próprio, resposta vai ao agente sem balão repetido).
+Fora da biblioteca (`openuiLib.ts`): imagens, carrossel, radar/radial, tabela editável. Botão do componente vira
+mensagem ao agente; link abre no atelier; componente respondido fica travado.
+
+**Desde a 0.2.53, tudo o que o agente mostra sai pelo pacote** (#58): o texto (`MarkDownRenderer`), as perguntas da
+ferramenta `perguntar` (`OptionCards`, `Input`) e os botões de copiar ficam em `RespostaOpenUI.tsx`. Componente novo para
+a conversa: primeiro ver se o pacote já tem. Continuam nossos a lista de tarefas, as mudanças de arquivo e a permissão.
+Um tema só serve a todas as mensagens (`openuiComTema.tsx`). Os textos fixos em inglês do pacote viram português na
+geração (`vite.openui.ts`), que falha dizendo qual texto mudou quando o pacote é atualizado. Quando usar cada componente:
+`REGRAS` em `openuiLib.ts` (vai para o manual) e as instruções da conversa em `core/src/conversa/mod.rs`.
 
 O texto abaixo foi o plano antes da decisão, mantido para histórico:
 

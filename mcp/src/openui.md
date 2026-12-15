@@ -90,6 +90,8 @@ IconButton(name: string, icon: Icon, action?: ActionExpression, variant?: "prima
 ### Lists & Follow-ups
 ListBlock(items: ListItem[], variant?: "number" | "image", size?: "default" | "small") — A list of items with number or image indicators. Each item can optionally have an action. size small renders a compact list.
 ListItem(title: string, subtitle?: string, image?: {src: string, alt: string}, actionLabel?: string, action?: ActionExpression) — Item in a ListBlock — displays a title with an optional subtitle and image. When action is provided, the item becomes clickable.
+FollowUpBlock(items: FollowUpItem[]) — List of clickable follow-up suggestions placed at the end of a response
+FollowUpItem(text: string) — Clickable follow-up suggestion — when clicked, sends text as user message
 - Use ListBlock with ListItem references for numbered lists.
 - Use FollowUpBlock with FollowUpItem references at the end of a response to suggest next actions.
 - A ListItem is clickable ONLY when given an action (5th argument); without one it is plain text.
@@ -98,7 +100,7 @@ ListItem(title: string, subtitle?: string, image?: {src: string, alt: string}, a
 
 ### Sections
 SectionBlock(sections: SectionItem[], isFoldable?: boolean) — Collapsible accordion sections. Auto-opens sections as they stream in. Use SectionItem for each section.
-SectionItem(value: string, trigger: string, content: (TextContent | MarkDownRenderer | CardHeader | Callout | TextCallout | CodeBlock | Separator | HorizontalBarChart | PieChart | SingleStackedBarChart | ScatterChart | AreaChart | BarChart | LineChart | Table | TagBlock | Form | Buttons | IconButton | Steps | InlineHeader | EntityList | SnippetCardBlock | ListBlock | Tabs | Accordion)[]) — Section with a label and collapsible content — used inside SectionBlock
+SectionItem(value: string, trigger: string, content: (TextContent | MarkDownRenderer | CardHeader | Callout | TextCallout | CodeBlock | Separator | HorizontalBarChart | PieChart | SingleStackedBarChart | ScatterChart | AreaChart | BarChart | LineChart | Table | TagBlock | Form | Buttons | IconButton | Steps | InlineHeader | EntityList | SnippetCardBlock | OverviewCardBlock | ListBlock | FollowUpBlock | Tabs | Accordion)[]) — Section with a label and collapsible content — used inside SectionBlock
 - SectionBlock renders collapsible accordion sections that auto-open as they stream.
 - Each section needs a unique `value` id, a `trigger` label, and a `content` array.
 - Example: sections = SectionBlock([s1, s2])  s1 = SectionItem("intro", "Introduction", [content1])
@@ -106,9 +108,9 @@ SectionItem(value: string, trigger: string, content: (TextContent | MarkDownRend
 
 ### Layout
 Tabs(items: TabItem[]) — Tabbed container
-TabItem(value: string, trigger: string, content: (TextContent | MarkDownRenderer | CardHeader | Callout | TextCallout | CodeBlock | Separator | HorizontalBarChart | PieChart | SingleStackedBarChart | ScatterChart | AreaChart | BarChart | LineChart | Table | TagBlock | Form | Buttons | IconButton | Steps | InlineHeader | EntityList | SnippetCardBlock | ListBlock | Accordion)[]) — value is unique id, trigger is tab label, content is array of components
+TabItem(value: string, trigger: string, content: (TextContent | MarkDownRenderer | CardHeader | Callout | TextCallout | CodeBlock | Separator | HorizontalBarChart | PieChart | SingleStackedBarChart | ScatterChart | AreaChart | BarChart | LineChart | Table | TagBlock | Form | Buttons | IconButton | Steps | InlineHeader | EntityList | SnippetCardBlock | OverviewCardBlock | ListBlock | FollowUpBlock | Accordion)[]) — value is unique id, trigger is tab label, content is array of components
 Accordion(items: AccordionItem[]) — Collapsible sections
-AccordionItem(value: string, trigger: string, content: (TextContent | MarkDownRenderer | CardHeader | Callout | TextCallout | CodeBlock | Separator | HorizontalBarChart | PieChart | SingleStackedBarChart | ScatterChart | AreaChart | BarChart | LineChart | Table | TagBlock | Form | Buttons | IconButton | Steps | InlineHeader | EntityList | SnippetCardBlock | ListBlock)[]) — value is unique id, trigger is section title
+AccordionItem(value: string, trigger: string, content: (TextContent | MarkDownRenderer | CardHeader | Callout | TextCallout | CodeBlock | Separator | HorizontalBarChart | PieChart | SingleStackedBarChart | ScatterChart | AreaChart | BarChart | LineChart | Table | TagBlock | Form | Buttons | IconButton | Steps | InlineHeader | EntityList | SnippetCardBlock | OverviewCardBlock | ListBlock | FollowUpBlock)[]) — value is unique id, trigger is section title
 Steps(items: StepsItem[]) — Step-by-step guide
 StepsItem(title: string, details: string) — title and details text for one step
 - Use Tabs to present alternative views — each TabItem has a value id, trigger label, and content array.
@@ -126,6 +128,8 @@ EntityList(rows?: {left: string, right: string, rightVariant?: "text" | "number"
 ### Cards
 SnippetCardBlock(items: SnippetCardItem[], layout?: "grid", responsive?: boolean, action?: ActionExpression, gap?: number | string) — A responsive grid of compact label/value cards (2 per row) for showing several short facts side by side; optionally clickable with a shared action.
 SnippetCardItem(id?: string, lhs: IconText, rhs?: Text | BoldText) — One row-style snippet card: a label on the left (IconText or ImageText) and an optional value on the right (Text or BoldText).
+OverviewCardBlock(items: OverviewCardItem[], layout?: "grid" | "carousel", responsive?: boolean, action?: ActionExpression, gap?: number | string) — A grid or horizontal carousel of compact overview cards, each with a heading (icon/image/text) on top and an inline metric below; optionally clickable with a shared action.
+OverviewCardItem(id?: string, top: IconText | Text, bottom?: MetricIndicatorInline) — One overview card: a heading slot at the top (IconText, ImageText or Text) and an optional MetricIndicatorInline at the bottom.
 Text(variant?: "text" | "number", value: string, subtext?: string, subtextVariant?: "text" | "number" | "metric", size?: "xs" | "sm" | "md" | "lg") — Plain text line with optional subtext. variant 'number' uses tabular number styling; subtextVariant 'metric' colors a leading +/- subtext green/red.
 BoldText(variant?: "text" | "number", value: string, subtext?: string, subtextVariant?: "text" | "number" | "metric", size?: "xs" | "sm" | "md" | "lg") — Emphasized (bold) text line with optional subtext. variant 'number' uses tabular number styling; subtextVariant 'metric' colors a leading +/- subtext green/red.
 IconText(icon: Icon, iconVariant?: "neutral" | "info" | "success" | "warning" | "danger" | "inverted" | "filled" | "soft", iconSize?: "xs" | "s" | "m" | "l" | "xl" | "sm" | "md" | "lg", title: string, subtitle?: string, bold?: boolean, layout?: "horizontal" | "vertical") — An icon badge with a title and optional subtitle, laid out horizontally or vertically. iconVariant sets the badge color.
@@ -139,7 +143,7 @@ MetricIndicatorInline(value: string, subtext?: string, trend?: {direction: "up" 
 - Text / BoldText / IconText / ImageText / ImageTextLarge / MetricIndicator* are the inline building blocks used INSIDE card items; do not place them directly in the root Card.
 
 ### Other
-Card(children: (TextContent | MarkDownRenderer | CardHeader | Callout | TextCallout | CodeBlock | Separator | HorizontalBarChart | PieChart | SingleStackedBarChart | ScatterChart | AreaChart | BarChart | LineChart | Table | TagBlock | Form | Buttons | IconButton | Steps | InlineHeader | EntityList | SnippetCardBlock | ListBlock | SectionBlock | Tabs)[], sources?: {url?: string, title: string, sourceName: string}[]) — Vertical container for all content in a chat response. Children stack top to bottom automatically. Optional sources ([{ title, sourceName, url }]) render as a Sources strip at the bottom and back inline [n] citations in TextContent.
+Card(children: (TextContent | MarkDownRenderer | CardHeader | Callout | TextCallout | CodeBlock | Separator | HorizontalBarChart | PieChart | SingleStackedBarChart | ScatterChart | AreaChart | BarChart | LineChart | Table | TagBlock | Form | Buttons | IconButton | Steps | InlineHeader | EntityList | SnippetCardBlock | OverviewCardBlock | ListBlock | FollowUpBlock | SectionBlock | Tabs)[], sources?: {url?: string, title: string, sourceName: string}[]) — Vertical container for all content in a chat response. Children stack top to bottom automatically. Optional sources ([{ title, sourceName, url }]) render as a Sources strip at the bottom and back inline [n] citations in TextContent.
 
 ## Action — Button Behavior
 
@@ -177,6 +181,8 @@ Before finishing, walk your output and verify:
 1. root = Card(...) is the FIRST line (for optimal streaming).
 2. Every referenced name is defined. Every defined name (other than root) is reachable from root.
 
+- Qual usar: números por categoria, BarChart; no tempo, LineChart; partes de um todo, PieChart ou SingleStackedBarChart; nomes compridos ou ranking, HorizontalBarChart; comparar opções com vários atributos, Table; poucos números soltos, OverviewCardBlock (com variação) ou SnippetCardBlock; lista de nome e valor, EntityList; passo a passo, Steps; itens que o Paulo pode escolher com um clique, ListBlock com ação; dois ou mais campos para ele preencher, Form; vistas do mesmo assunto, Tabs; detalhe que pode ficar escondido, Accordion; aviso de sucesso, atenção ou erro, TextCallout.
+- Um assunto por `mostrar`, com no máximo uns cinco blocos. No fim, se houver próximos passos naturais, FollowUpBlock com até três.
 - Escreva `root = ...` primeiro: a estrutura aparece enquanto o resto chega.
 - Botões e formulários: use @ToAssistant("texto") — o clique vira a próxima mensagem do Paulo para você. Não use links externos.
 - Para citar um documento do atelier, escreva o código com # (ex.: #a3f9c21) num texto: o Paulo clica e abre.

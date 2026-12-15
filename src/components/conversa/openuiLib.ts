@@ -9,9 +9,7 @@ const FORA = [
   "CompositeCardBlock", "CompositeCardItem", "Carousel",
   // pouco uso aqui, e encurtam o manual
   "RadarChart", "RadialChart", "MetricIndicatorWithStrikethrough", "EditableTable",
-  "OverviewCardBlock", "OverviewCardItem", "ContextCardBlock", "ContextCardItem",
-  // textos fixos em inglês ("Related Queries")
-  "FollowUpBlock", "FollowUpItem",
+  "ContextCardBlock", "ContextCardItem",
 ];
 
 export const PREAMBULO =
@@ -20,6 +18,12 @@ export const PREAMBULO =
   "Todo texto visível em português do Brasil.";
 
 export const REGRAS = [
+  "Qual usar: números por categoria, BarChart; no tempo, LineChart; partes de um todo, PieChart ou SingleStackedBarChart; " +
+    "nomes compridos ou ranking, HorizontalBarChart; comparar opções com vários atributos, Table; poucos números soltos, " +
+    "OverviewCardBlock (com variação) ou SnippetCardBlock; lista de nome e valor, EntityList; passo a passo, Steps; itens que o " +
+    "Paulo pode escolher com um clique, ListBlock com ação; dois ou mais campos para ele preencher, Form; vistas do mesmo assunto, " +
+    "Tabs; detalhe que pode ficar escondido, Accordion; aviso de sucesso, atenção ou erro, TextCallout.",
+  "Um assunto por `mostrar`, com no máximo uns cinco blocos. No fim, se houver próximos passos naturais, FollowUpBlock com até três.",
   "Escreva `root = ...` primeiro: a estrutura aparece enquanto o resto chega.",
   "Botões e formulários: use @ToAssistant(\"texto\") — o clique vira a próxima mensagem do Paulo para você. Não use links externos.",
   "Para citar um documento do atelier, escreva o código com # (ex.: #a3f9c21) num texto: o Paulo clica e abre.",

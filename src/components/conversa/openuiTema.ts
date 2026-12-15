@@ -2,6 +2,10 @@
 // Os valores são var(...) — o tema do atelier troca as variáveis e o OpenUI acompanha sem recalcular nada.
 import { createTheme, defaultLightTheme, type Theme } from "@openuidev/react-ui";
 
+// a letra do pacote é maior que a da conversa (14px): cada tamanho desce um degrau
+const DEGRAU: Record<string, string> = { "14px": "13px", "16px": "14px", "18px": "16px", "24px": "20px", "28px": "24px", "32px": "28px" };
+const menor = (v: string) => v.replace(/\b\d+px/, (t) => DEGRAU[t] ?? t);
+
 const INTER = '"Inter Variable", "Segoe UI", system-ui, sans-serif';
 const FRAUNCES = '"Fraunces Variable", Georgia, serif';
 
@@ -12,7 +16,7 @@ function fontes(): Theme {
   for (const [k, v] of Object.entries(defaultLightTheme)) {
     if (typeof v !== "string" || !v.includes('"Inter", sans-serif')) continue;
     const familia = k.startsWith("textHeading") || k === "fontHeading" ? FRAUNCES : INTER;
-    t[k] = v.replace('"Inter", sans-serif', familia);
+    t[k] = menor(v).replace('"Inter", sans-serif', familia);
   }
   return t as Theme;
 }
@@ -59,7 +63,7 @@ export const temaAtelier: Theme = createTheme({
   interactiveAccentPressed: "color-mix(in srgb, var(--acento) 78%, black)",
   interactiveAccentDisabled: "var(--acento-suave)",
   // bordas
-  borderDefault: "var(--borda)",
+  borderDefault: "var(--borda-forte)",
   borderInteractive: "var(--borda-forte)",
   borderInteractiveEmphasis: "var(--texto-3)",
   borderInteractiveSelected: "var(--acento)",

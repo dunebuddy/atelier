@@ -11,7 +11,7 @@ const MANUAL_OPENUI: &str = include_str!("openui.md");
 
 const INSTRUCOES: &str = "Ferramentas da conversa do atelier em que você está (o chat que o Paulo vê). `plano`: a lista de \
 tarefas ao lado do chat. `mostrar`: desenha componentes ricos no chat (gráficos, tabelas, formulários, cartões) a partir de \
-um programa OpenUI Lang; leia `como_mostrar` uma vez antes do primeiro uso. `perguntar`: pergunta com opções; a resposta \
+um programa OpenUI Lang; use para números, comparações, passo a passo e formulários, sem esperar o pedido; leia `como_mostrar` uma vez antes do primeiro uso. `perguntar`: pergunta com opções; a resposta \
 chega como a próxima mensagem. `conversas`, `ler_conversa`, `buscar_conversas`: as outras conversas da árvore do workspace.";
 
 fn ferramentas() -> Value {
@@ -35,7 +35,7 @@ fn ferramentas() -> Value {
         },
         {
             "name": "mostrar",
-            "description": "Desenha componentes ricos no chat do Paulo: gráficos (barra, linha, área, pizza...), tabelas, cartões, números, etiquetas, passos, abas, formulários com botões. Recebe um programa OpenUI Lang (veja `como_mostrar`). Use quando ver for melhor do que ler. Botões e formulários mandam a escolha do Paulo como a próxima mensagem. Devolve o id do componente (para `atualizar`).",
+            "description": "Desenha componentes ricos no chat do Paulo: gráficos (barra, linha, área, pizza...), tabelas, cartões, números, etiquetas, passos, abas, formulários com botões. Recebe um programa OpenUI Lang (veja `como_mostrar`). Use, sem esperar o Paulo pedir, quando houver números para comparar ou no tempo, indicadores de um resumo, opções com vários atributos, passo a passo ou dois ou mais dados para ele preencher. Não use para resposta de uma ou duas frases. Botões e formulários mandam a escolha do Paulo como a próxima mensagem. Devolve o id do componente (para `atualizar`).",
             "inputSchema": { "type": "object", "properties": {
                 "conversa": conversa,
                 "openui": { "type": "string", "description": "o programa OpenUI Lang (começa por `root = ...`)" },

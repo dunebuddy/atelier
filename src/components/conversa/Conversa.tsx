@@ -3,9 +3,8 @@
 // meio (da borda esquerda à direita) e, com espaço, tarefas e arquivos mudados à direita. O núcleo (core/src/conversa)
 // é dono do processo do agente e dos eventos; a tela só desenha e manda pedidos pelo WebSocket.
 import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { marked } from "marked";
 import {
-  Archive, ArrowDown, ArrowDownToLine, ArrowRight, FolderOpen, Hash, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, CircleDot, Copy, Download, FileDiff, FileText, GitBranch,
+  Archive, ArrowDown, ArrowDownToLine, ArrowRight, FolderOpen, Hash, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, Copy, Download, FileDiff, FileText, GitBranch,
   Globe, Hammer, History, Image as IconeImagem, ListChecks, Loader2, MessageSquarePlus, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
   PanelRight, PanelRightDashed, Paperclip, AtSign, Slash, Package, Puzzle, Plug, Pencil, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Undo2, Wrench,
   X, Zap,
@@ -28,6 +27,11 @@ import { SeletorModelo, SeletorOpcao, type EstadoOpcoes, type OpcaoModo } from "
 import "./conversa.css";
 
 const OpenUI = lazy(() => import("./OpenUI"));
+// o texto e as perguntas do agente: pedido já na abertura da conversa, para estar pronto quando o texto chegar
+const resposta = import("./RespostaOpenUI");
+const Texto = lazy(() => resposta.then((m) => ({ default: m.Texto })));
+const PerguntaOpenUI = lazy(() => resposta.then((m) => ({ default: m.PerguntaOpenUI })));
+const CopiarResposta = lazy(() => resposta.then((m) => ({ default: m.CopiarResposta })));
 const WS = BASE.replace(/^http/, "ws");
 
 // ---------- o que vem do núcleo ----------
@@ -216,12 +220,7 @@ function abrirArquivo(caminho: string) {
 }
 
 function Markdown({ texto }: { texto: string }) {
-  const html = useMemo(() => {
-    // #código vira link para o documento
-    const t = texto.replace(/(^|[\s(])#([0-9a-f]{7})\b/g, "$1[#$2](atelier://doc/$2)");
-    return marked.parse(t, { async: false, gfm: true, breaks: false }) as string;
-  }, [texto]);
-  return <div className="cv-md" onClick={clicarNoMarkdown} dangerouslySetInnerHTML={{ __html: html }} />;
+  return <div onClick={clicarNoMarkdown}><Suspense fallback={<div className="cvr cvr-espera">{texto}</div>}><Texto texto={texto} /></Suspense></div>;
 }
 
 function porcento(uso?: Estado["uso"]) {
@@ -612,33 +611,8 @@ function Pensamento({ e }: { e: Ev }) {
 
 function Pergunta({ e, i, mandar }: { e: Ev; i: number; mandar: (d: Record<string, unknown>) => void }) {
   const s = e.spec as { pergunta: string; opcoes?: string[] | null; multipla?: boolean; livre?: boolean; detalhe?: string | null };
-  const respondida = e.resposta != null;
-  const [marcadas, setMarcadas] = useState<string[]>([]);
-  const [livre, setLivre] = useState("");
-  const resp = Array.isArray(e.resposta) ? (e.resposta as string[]) : e.resposta != null ? [String(e.resposta)] : [];
-  const responder = (v: unknown) => mandar({ op: "responder", evento: i, valor: v });
-  return (
-    <div className="cv-cartao cv-pergunta">
-      <div className="cv-cartao-titulo"><CircleDot size={14} /> {s.pergunta}</div>
-      {s.detalhe && <div className="cv-fraco cv-pergunta-detalhe">{s.detalhe}</div>}
-      {(s.opcoes ?? []).map((o, k) => {
-        const escolhida = respondida ? resp.includes(o) : marcadas.includes(o);
-        return (
-          <button key={k} className={`cv-opcao${escolhida ? " escolhida" : ""}`} disabled={respondida}
-            onClick={() => (s.multipla ? setMarcadas((m) => (m.includes(o) ? m.filter((x) => x !== o) : [...m, o])) : responder(o))}>
-            <span className="cv-opcao-marca">{escolhida ? <Check size={12} /> : k + 1}</span>
-            <span><b>{o}</b></span>
-          </button>
-        );
-      })}
-      {!respondida && s.multipla && marcadas.length > 0 && <button className="cv-botao" onClick={() => responder(marcadas)}><Check size={14} /> Responder</button>}
-      {!respondida && (s.livre || !(s.opcoes ?? []).length) && (
-        <input className="cv-opcao-livre" placeholder={(s.opcoes ?? []).length ? "Outra coisa… (Enter responde)" : "Sua resposta (Enter responde)"} value={livre}
-          onChange={(x) => setLivre(x.target.value)} onKeyDown={(x) => { if (x.key === "Enter" && livre.trim()) responder(livre.trim()); }} />
-      )}
-      {respondida && !resp.some((r) => (s.opcoes ?? []).includes(r)) && <div className="cv-resposta-livre">“{resp.join(", ")}”</div>}
-    </div>
-  );
+  const dada = e.resposta == null ? null : Array.isArray(e.resposta) ? (e.resposta as string[]) : [String(e.resposta)];
+  return <Suspense fallback={<div className="cvr cvr-espera">{s.pergunta}</div>}><PerguntaOpenUI s={s} resposta={dada} responder={(v) => mandar({ op: "responder", evento: i, valor: v })} /></Suspense>;
 }
 
 function Permissao({ e, i, mandar, yolo }: { e: Ev; i: number; mandar: (d: Record<string, unknown>) => void; yolo: boolean }) {
@@ -868,9 +842,12 @@ function Fio({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta; man
             </div>
           );
         }
+        const dito = g.itens.filter(({ e }) => e.tipo === "texto" && e.texto?.trim()).map(({ e }) => e.texto!.trim()).join("\n\n");
         return (
           <div key={`b${g.itens[0].i}`} className={`cv-bloco ag-${g.agente}`}>
-            <div className="cv-autor"><Selo agente={g.agente} /> <b>{nomeDo(g.agente)}</b> <span className="cv-fraco">{hora(g.hora)}</span></div>
+            <div className="cv-autor"><Selo agente={g.agente} /> <b>{nomeDo(g.agente)}</b> <span className="cv-fraco">{hora(g.hora)}</span>
+              {dito && <Suspense fallback={null}><CopiarResposta texto={dito} /></Suspense>}
+            </div>
             {conteudo(g.itens, k === grupos.length - 1)}
             {k === grupos.length - 1 && continua && trab}
             {rodape}

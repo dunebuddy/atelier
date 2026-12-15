@@ -2,20 +2,8 @@
 // `mostrar` desenhado com a biblioteca do atelier e os temas dele. Carregado só quando aparece (o pacote é grande).
 import { Component, type ReactNode } from "react";
 import { Renderer, type ActionEvent } from "@openuidev/react-lang";
-import { ThemeProvider } from "@openuidev/react-ui";
-import "@openuidev/react-ui/styles/index.css";
 import { bibliotecaDoAtelier } from "./openuiLib";
-import { temaAtelier } from "./openuiTema";
-
-/** O tema do atelier é claro ou escuro? (pela luz do fundo; vale também para os temas em arquivo) */
-function escuro(): boolean {
-  const bg = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
-  const m = bg.match(/^#([0-9a-f]{6})$/i);
-  if (!m) return document.documentElement.dataset.tema !== "claro";
-  const n = parseInt(m[1], 16);
-  const [r, g, b] = [(n >> 16) & 255, (n >> 8) & 255, n & 255];
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b < 128;
-}
+import { ComTema } from "./openuiComTema";
 
 class Guarda extends Component<{ children: ReactNode; codigo: string }, { erro: string | null }> {
   state = { erro: null as string | null };
@@ -39,10 +27,9 @@ export function textoDaAcao(e: ActionEvent): string {
 }
 
 export default function OpenUI({ codigo, aoAgir, usado }: { codigo: string; aoAgir: (texto: string) => void; usado?: boolean }) {
-  const modo = escuro() ? "dark" : "light";
   return (
     <Guarda codigo={codigo}>
-      <ThemeProvider mode={modo} lightTheme={temaAtelier} darkTheme={temaAtelier} cssSelector=".cv-openui">
+      <ComTema>
         <div className={`cv-openui${usado ? " usado" : ""}`}>
           <Renderer
             response={codigo}
@@ -58,7 +45,7 @@ export default function OpenUI({ codigo, aoAgir, usado }: { codigo: string; aoAg
             }}
           />
         </div>
-      </ThemeProvider>
+      </ComTema>
     </Guarda>
   );
 }

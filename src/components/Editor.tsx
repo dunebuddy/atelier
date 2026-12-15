@@ -23,17 +23,53 @@ import { Popover } from "./Popover";
 
 /** Site (http/https) abre numa aba do atelier (lá tem o botão para o navegador do sistema); o resto (mailto...) vai
  *  para o sistema. */
-export function abrirLink(url: string) {
+export function abrirLink(url: string, pasta?: string) {
   if (/^https?:\/\//i.test(url)) { abrirSite(url); return; }
   // atelier://doc/..., atelier://cofre/...: dentro do próprio atelier
   if (/^atelier:\/\//i.test(url)) { import("../links").then(({ seguirLink }) => seguirLink(url)); return; }
-  // arquivo local (imagem colada etc.): abre no programa padrão
-  if (url.startsWith("file:///")) {
-    import("../api").then(({ api }) => api.abrirArquivo(decodeURI(url.slice(8)).replace(/\//g, navigator.userAgent.includes("Windows") ? "\\" : "/")));
+  // arquivo: `insumos/x.pdf` sai da pasta do documento; `file:///...` é o caminho completo. Abre no programa padrão
+  const inteiro = /^file:\/\/\//i.test(url);
+  if (inteiro || !/^([a-z][a-z0-9+.-]*:|#)/i.test(url)) {
+    let c = inteiro ? url.slice(8) : url;
+    try { c = decodeURIComponent(c); } catch { /* nome com % solto: vai como está */ }
+    if (inteiro && !ehAbsoluto(c)) c = "/" + c;
+    if (!ehAbsoluto(c)) {
+      if (!pasta) { falhou("Este documento ainda não tem pasta: não sei onde está o arquivo."); return; }
+      c = juntar(pasta, c);
+    }
+    api.abrirArquivo(/^[a-z]:/i.test(c) || c.startsWith("//") ? c.replace(/\//g, "\\") : c).catch(falhou);
     return;
   }
   abrirNoNavegador(url);
 }
+/** O link de um arquivo: relativo se ele mora na pasta do documento (abre em qualquer computador), completo se não. */
+function linkDeArquivo(caminho: string, pasta?: string): string {
+  const codificar = (c: string) => encodeURI(c).replace(/[#?]/g, encodeURIComponent);
+  const c = barra(caminho);
+  if (!ehAbsoluto(c)) return c.split("/").includes("..") && pasta ? "file:///" + codificar(juntar(pasta, c)) : codificar(c);
+  const rel = pasta ? relativo(pasta, c) : c;
+  return ehAbsoluto(rel) || rel.startsWith("../") ? "file:///" + codificar(c) : codificar(rel);
+}
+
+/** O editor e o markdown dele só aceitam endereço de internet. Aqui também valem o arquivo da pasta do documento
+ *  (`insumos/x.pdf`, sem esquema) e o caminho completo (`file:///`); `javascript:` e companhia continuam de fora. */
+const ehArquivo = (u: string) => /^file:\/\//i.test(u) || !/^[^/?#]*:/.test(u);
+const LinkDoAtelier = Link.extend({
+  addStorage() {
+    return {
+      markdown: {
+        parse: {
+          setup(md: { validateLink: (u: string) => boolean; atelier?: boolean }) {
+            if (md.atelier) return; // o mesmo leitor passa por aqui a cada leitura
+            const antes = md.validateLink;
+            md.validateLink = (u) => antes(u) || /^file:\/\//i.test(u.trim());
+            md.atelier = true;
+          },
+        },
+      },
+    };
+  },
+});
 
 /** `#a3f9c21` no texto ganha destaque; Ctrl+clique abre o item. */
 const Mencao = Extension.create<{ aoAbrir: (codigo: string) => void }>({
@@ -225,7 +261,7 @@ export function Editor({
       TaskItem.configure({ nested: true }),
       // clique simples continua editando; Ctrl+clique (ou Cmd) abre o link
       Mencao.configure({ aoAbrir: (c) => aoMencaoRef.current?.(c) }),
-      Link.configure({ openOnClick: false, autolink: true, protocols: ["atelier"], HTMLAttributes: { title: "Ctrl+clique para abrir" } }),
+      LinkDoAtelier.configure({ isAllowedUri: (u, c) => c.defaultValidate(u) || ehArquivo(u), openOnClick: false, autolink: true, protocols: ["atelier"], HTMLAttributes: { title: "Ctrl+clique para abrir" } }),
       Placeholder.configure({ placeholder: placeholder ?? "Escreva aqui… (markdown funciona: ## título, - lista, [ ] tarefa)" }),
       Markdown.configure({ html: false, linkify: true, transformPastedText: true, breaks: false }),
       PromptPendente.configure({ aoCancelar: (id) => editorRef.current && cancelarPrompt(editorRef.current, id) }),
@@ -266,18 +302,18 @@ export function Editor({
           if (caminhos.length) for (const c of (await aoColarCaminhosRef.current?.(caminhos)) ?? []) guardados.push({ caminho: c, imagem: EH_IMAGEM.test(c) });
           for (const { caminho, imagem } of guardados) {
             if (!caminho || !editorRef.current) continue;
+            // o primeiro colado cria a pasta do documento, e a página ainda não recarregou: sai do próprio caminho
+            pastaRef.current ??= barra(caminho).match(/^(.*)\/insumos\/[^/]+$/)?.[1];
             // imagem colada (print, Ctrl+V) entra como imagem, com caminho relativo à pasta (insumos/...)
             if (imagem) {
               const nome = caminho.split(/[\\/]/).pop() ?? caminho;
-              // o primeiro colado cria a pasta do documento, e a página ainda não recarregou: sai do próprio caminho
-              pastaRef.current ??= barra(caminho).match(/^(.*)\/insumos\/[^/]+$/)?.[1];
               const p = pastaRef.current;
               const src = p && barra(caminho).toLowerCase().startsWith(barra(p).toLowerCase()) ? relativo(p, caminho) : `insumos/${nome}`;
               editorRef.current.chain().focus().insertContent({ type: "image", attrs: { src, alt: nome } }).run();
               continue;
             }
             const nome = caminho.split(/[\\/]/).pop() ?? caminho;
-            const href = "file:///" + encodeURI(caminho.replace(/\\/g, "/"));
+            const href = linkDeArquivo(caminho, pastaRef.current);
             editorRef.current.chain().focus().insertContent([{ type: "text", text: nome, marks: [{ type: "link", attrs: { href } }] }, { type: "text", text: " " }]).run();
           }
         })().catch(falhou);
@@ -295,7 +331,7 @@ export function Editor({
         const a = (ev.target as HTMLElement).closest("a");
         if (a && (ev.ctrlKey || ev.metaKey)) {
           ev.preventDefault();
-          abrirLink(a.getAttribute("href") ?? "");
+          abrirLink(a.getAttribute("href") ?? "", pastaRef.current);
           return true;
         }
         return false;
@@ -414,9 +450,7 @@ export function Editor({
     const nome = caminho.split("/").filter(Boolean).pop() ?? caminho;
     if (tipo === "image") ch.insertContent({ type: "image", attrs: { src: caminho, alt: nome } });
     else {
-      const p = pastaRef.current;
-      const abs = ehAbsoluto(caminho) ? barra(caminho) : p ? juntar(p, caminho) : caminho;
-      const href = "file:///" + encodeURI(abs);
+      const href = linkDeArquivo(caminho, pastaRef.current);
       ch.insertContent([{ type: "text", text: nome, marks: [{ type: "link", attrs: { href } }] }, { type: "text", text: " " }]);
     }
     ch.run();

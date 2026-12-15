@@ -7,6 +7,10 @@ pelo Paulo (o "á" no Fedora, a lista antiga de conferir no uso, o MCP no Comand
 faz sob demanda).
 
 ## Feito
+- **0.2.49** (2026-12-14):
+  - Ditado: enviar no meio da gravação (Enter ou o botão) para, transcreve e manda. (#25)
+  - Ditado: o Nemotron guarda o modelo onde der (o Linux não tem OPFS); sem placa de vídeo (WebGPU) o download fica
+    bloqueado, com o motivo (no processador do Linux leva ~13 s por segundo de fala). (#24)
 - **0.2.48** (2026-12-14) · Retorno do ditado:
   - Enquanto grava, um aviso na parte de baixo da tela mostra o espectro da voz. (#21)
   - O texto do streaming aparece no próprio campo (só leitura até o fim do ditado). (#22)

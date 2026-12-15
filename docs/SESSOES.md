@@ -1075,4 +1075,4 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
   motivo na lista de modelos. Rodar o Nemotron fora do WebView (nativo, no núcleo) seria outra conversa.
 - #25: Enter ou o botão de enviar no meio do ditado param, transcrevem e mandam (`controle`/`aoEnviar` no
   `BotaoDitado`); vale na conversa, no Comando e na Captura.
-- Parada: na master, sem versão.
+- Parada: saiu na **0.2.49**.

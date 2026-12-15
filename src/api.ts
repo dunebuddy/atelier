@@ -1,7 +1,14 @@
 // Cliente da API local do atelier (a mesma que o Claude e o MCP usam).
 
 // o teste sem janela (`bun run teste`) aponta para outra porta, ao lado do app aberto
+import { BANCADA_DA_JANELA, bancadaNaQuery } from "./janela";
+
 export const BASE: string = import.meta.env.VITE_ATELIER_API ?? "http://127.0.0.1:7477/api";
+
+/** Endereço de um arquivo da bancada para `<img>`, `<iframe>`, `<video>`... Eles não mandam o cabeçalho da bancada, então
+ * ela vai na query: sem isso, a janela que não é a principal procurava o arquivo na bancada errada. */
+export const urlDoArquivo = (caminho: string) =>
+  `${BASE}/arquivo?caminho=${encodeURIComponent(caminho)}${BANCADA_DA_JANELA ? `&${bancadaNaQuery()}` : ""}`;
 
 export type Cor = "gray" | "brown" | "orange" | "yellow" | "green" | "blue" | "purple" | "pink" | "red";
 export const CORES: Cor[] = ["gray", "brown", "orange", "yellow", "green", "blue", "purple", "pink", "red"];

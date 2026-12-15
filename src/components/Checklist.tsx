@@ -5,7 +5,7 @@ import {
   ArrowDown, ArrowLeft, ArrowUp, Braces, Check, ChevronDown, ChevronRight, Copy, FilePlus, FileText, GripVertical, Link2, ListChecks,
   AlertTriangle, KeyRound, Lock, Paperclip, Pencil, Plus, RefreshCw, SkipForward, Trash2, Undo2, X,
 } from "lucide-react";
-import { api, BASE, Esquema, Props, Resumo } from "../api";
+import { api, Esquema, Props, Resumo, urlDoArquivo } from "../api";
 import { abrir, avisar, falhou, guardar, ler, lerBase64 } from "../ui";
 import { useAoReaparecer, useVisivel } from "../visivel";
 import { lembrarResumo, useResumos } from "../resumos";
@@ -22,7 +22,6 @@ import {
 } from "../checklist";
 import "../checklist.css";
 
-const urlDo = (caminho: string) => `${BASE}/arquivo?caminho=${encodeURIComponent(caminho)}`;
 const pastaDe = (c: string) => c.slice(0, Math.max(c.lastIndexOf("\\"), c.lastIndexOf("/")));
 const nomeDe = (c: string) => c.split(/[\\/]/).filter(Boolean).pop() ?? c;
 const clonar = <T,>(x: T): T => JSON.parse(JSON.stringify(x));
@@ -79,7 +78,7 @@ function limpar(html: string, pasta: string, valores?: Record<string, string>): 
     const src = img.getAttribute("src") ?? "";
     if (src && !/^(https?:|data:|blob:)/i.test(src)) {
       const abs = src.startsWith("file:///") ? decodeURI(src.slice(8)) : juntar(pasta, decodeURI(src));
-      img.setAttribute("src", urlDo(abs));
+      img.setAttribute("src", urlDoArquivo(abs));
     }
   });
   d.querySelectorAll("script, style, iframe, object, embed, link, meta, form").forEach((n) => n.remove());
@@ -301,7 +300,7 @@ export function ChecklistTela({ caminho, raiz, aoVoltar, aoVerTexto }: { caminho
 
   const lerDoDisco = useCallback(async () => {
     const i = await api.infoArquivo(caminho);
-    const texto = await fetch(urlDo(caminho), { cache: "no-store" }).then((r) => r.text());
+    const texto = await fetch(urlDoArquivo(caminho), { cache: "no-store" }).then((r) => r.text());
     return { ...lerChecklist(texto), modificado: i.modificado };
   }, [caminho]);
 

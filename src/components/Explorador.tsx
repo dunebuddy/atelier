@@ -7,7 +7,7 @@ import {
   ArrowLeft, ArrowUp, ChevronDown, ChevronRight, Code2, Eye, File, FileSpreadsheet, FileText, Film, Folder, FolderOpen, Image, Music, Pencil,
   ListChecks, RefreshCw, Save, Table, Workflow,
 } from "lucide-react";
-import { api, BASE, Entrada } from "../api";
+import { api, BASE, Entrada, urlDoArquivo } from "../api";
 import { abrir, avisar, falhou } from "../ui";
 import { useAoReaparecer, useVisivel } from "../visivel";
 import { dataHora } from "../visao";
@@ -27,7 +27,6 @@ export function abrirExplorador(raiz: string, arquivo?: string, titulo?: string)
   abrir({ v: "arquivos", raiz, arquivo, titulo }, true);
 }
 
-const urlDo = (caminho: string) => `${BASE}/arquivo?caminho=${encodeURIComponent(caminho)}`;
 const separador = (c: string) => (c.includes("\\") ? "\\" : "/");
 const pai = (c: string) => c.slice(0, Math.max(c.lastIndexOf("\\"), c.lastIndexOf("/")));
 const nomeDe = (c: string) => c.split(/[\\/]/).filter(Boolean).pop() ?? c;
@@ -251,7 +250,7 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
     modRef.current = i.modificado;
     if (["texto", "markdown", "html", "diagrama"].includes(i.especie)) {
       if (i.tamanho > 3 * 1024 * 1024) { setTexto(null); return; }
-      setTexto(await fetch(urlDo(caminho), { cache: "no-store" }).then((r) => r.text()));
+      setTexto(await fetch(urlDoArquivo(caminho), { cache: "no-store" }).then((r) => r.text()));
     }
     setVersao((v) => v + 1);
     setMudouFora(false);
@@ -448,9 +447,9 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
         ) : comoTabela && texto != null ? (
           <Planilha texto={editado ?? texto} />
         ) : info.especie === "planilha" ? (
-          <Planilha key={versao} url={urlDo(caminho) + `&v=${versao}`} />
+          <Planilha key={versao} url={urlDoArquivo(caminho) + `&v=${versao}`} />
         ) : info.especie === "documento" && ext === "docx" ? (
-          <DocumentoWord key={versao} url={urlDo(caminho) + `&v=${versao}`} />
+          <DocumentoWord key={versao} url={urlDoArquivo(caminho) + `&v=${versao}`} />
         ) : (info.especie === "markdown" || info.especie === "diagrama") && texto != null ? (
           desenhado != null && <Moldura html={desenhado} base={info.ver ? origemApi + info.ver : undefined} frame={moldura} aoCarregar={grifar} />
         ) : info.especie === "texto" && texto != null ? (
@@ -458,19 +457,19 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
         ) : info.especie === "html" ? (
           // pelo caminho da pasta (CSS, imagens e scripts relativos funcionam), com o script de comentar
           <iframe key={versao} ref={moldura} onLoad={grifar} className="ex-moldura"
-            src={info.ver ? `${origemApi}${info.ver}?comentar=1&v=${versao}` : urlDo(caminho) + `&v=${versao}`}
+            src={info.ver ? `${origemApi}${info.ver}?comentar=1&v=${versao}` : urlDoArquivo(caminho) + `&v=${versao}`}
             sandbox="allow-scripts allow-popups allow-forms" title="HTML" />
         ) : info.especie === "pdf" ? (
-          <Pdf key={versao} url={urlDo(caminho) + `&v=${versao}`} comentarios={coments.comentarios} foco={focoC}
+          <Pdf key={versao} url={urlDoArquivo(caminho) + `&v=${versao}`} comentarios={coments.comentarios} foco={focoC}
             aoComentar={(c) => { mexer("criar", c).then((r) => { if (r?.id != null) setFocoC(r.id); }); }}
             aoClicarComentario={(id) => { setFocoC(id); setMargem(true); }} />
         ) : info.especie === "imagem" ? (
-          <ImagemComZoom key={versao} src={urlDo(caminho) + `&v=${versao}`} nome={nomeDe(caminho)}
-            aoClicar={() => verImagem([{ src: urlDo(caminho) + `&v=${versao}`, nome: nomeDe(caminho) }])} />
+          <ImagemComZoom key={versao} src={urlDoArquivo(caminho) + `&v=${versao}`} nome={nomeDe(caminho)}
+            aoClicar={() => verImagem([{ src: urlDoArquivo(caminho) + `&v=${versao}`, nome: nomeDe(caminho) }])} />
         ) : info.especie === "video" ? (
-          <div className="ex-centro"><video src={urlDo(caminho)} controls /></div>
+          <div className="ex-centro"><video src={urlDoArquivo(caminho)} controls /></div>
         ) : info.especie === "audio" ? (
-          <div className="ex-centro"><audio src={urlDo(caminho)} controls /></div>
+          <div className="ex-centro"><audio src={urlDoArquivo(caminho)} controls /></div>
         ) : (
           <div className="vazio-grande">
             {info.especie === "documento"

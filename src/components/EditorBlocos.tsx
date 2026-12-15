@@ -12,7 +12,7 @@ import TableCell from "@tiptap/extension-table-cell";
 import Image, { ImageOptions } from "@tiptap/extension-image";
 import CodeBlockLowlight, { CodeBlockLowlightOptions } from "@tiptap/extension-code-block-lowlight";
 import { common, createLowlight } from "lowlight";
-import { api, BASE, Esquema, Item, Propriedade } from "../api";
+import { api, Esquema, Item, Propriedade, urlDoArquivo } from "../api";
 import { abrir } from "../ui";
 import { desenharMermaid } from "../mermaid";
 
@@ -59,7 +59,7 @@ export function srcDaImagem(src: string, pasta?: string): string {
     if (!pasta) return src;
     caminho = `${pasta.replace(/[\\/]+$/, "")}/${caminho.replace(/^\.\//, "")}`;
   }
-  return `${BASE}/arquivo?caminho=${encodeURIComponent(caminho)}`;
+  return urlDoArquivo(caminho);
 }
 
 /** Imagem do markdown (`![](caminho)`): a tela mostra o arquivo, o markdown guarda o caminho como estava. */

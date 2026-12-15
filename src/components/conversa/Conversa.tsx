@@ -10,12 +10,12 @@ import {
   PanelRight, PanelRightDashed, Paperclip, AtSign, Slash, Package, Puzzle, Plug, Pencil, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Undo2, Wrench,
   X, Zap,
 } from "lucide-react";
-import { BASE } from "../../api";
+import { BASE, urlDoArquivo } from "../../api";
 import { verImagem } from "../VerImagem";
 import { Formulario } from "./Formulario";
 import { BANCADA_DA_JANELA } from "../../janela";
+import { VisivelContext } from "../../visivel";
 import { notificar } from "../../notificacoes";
-import { atender } from "../../agentes";
 import { abrir, avisar, falhou, ler, lerBase64, quando } from "../../ui";
 import { BotaoDitado, useCampoDitado } from "../Ditado";
 import { Marca } from "../Marca";
@@ -360,7 +360,6 @@ const Pedido = createContext<{ evento: number; vez: number } | null>(null);
 
 /** Todas as imagens da conversa, na ordem (o visualizador passa por elas com ← →). */
 const ImagensDaConversa = createContext<string[]>([]);
-const urlImagem = (c: string) => `${BASE}/arquivo?caminho=${encodeURIComponent(c)}`;
 
 function imagensDe(eventos: Ev[]) {
   const l: string[] = [];
@@ -377,13 +376,13 @@ function Miniaturas({ lista }: { lista: string[] }) {
   if (!lista.length) return null;
   const abrir = (c: string) => {
     const l = todas.includes(c) ? todas : lista;
-    verImagem(l.map((x) => ({ src: urlImagem(x), nome: nomeDoArquivo(x) })), l.indexOf(c));
+    verImagem(l.map((x) => ({ src: urlDoArquivo(x), nome: nomeDoArquivo(x) })), l.indexOf(c));
   };
   return (
     <div className="cv-imagens">
       {lista.map((c) => (
         <button key={c} className="cv-miniatura" onClick={() => abrir(c)} title="Abrir a imagem">
-          <img src={urlImagem(c)} alt="" loading="lazy" />
+          <img src={urlDoArquivo(c)} alt="" loading="lazy" />
         </button>
       ))}
     </div>
@@ -1425,14 +1424,16 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   };
 
   // avisos: terminou ou espera você (com a conversa fora de vista)
-  const visivelRef = useRef(visivel);
-  visivelRef.current = visivel;
+  // à vista de verdade: `visivel` é só o lugar no painel, e o workspace dela pode estar escondido
+  const naTela = useContext(VisivelContext) && visivel;
+  const naTelaRef = useRef(naTela);
+  naTelaRef.current = naTela;
   const metaRef = useRef(meta);
   metaRef.current = meta;
   useEffect(() => {
     const f = (d: AvisoWs) => {
       const m = metaRef.current;
-      if (d.op !== "fim" || !m || (visivelRef.current && document.hasFocus())) return;
+      if (d.op !== "fim" || !m || (naTelaRef.current && document.hasFocus())) return;
       const nome = nomeDo(m.conversa.agente);
       const msg = d.motivo === "pergunta" || d.motivo === "permissao" ? `${nome} está esperando você.` : d.motivo === "erro" ? `${nome} parou com erro.` : `${nome} terminou.`;
       notificar({ msg, nivel: d.motivo === "erro" ? "erro" : d.motivo === "pergunta" || d.motivo === "permissao" ? "aviso" : "info", assunto: "agente", de: m.conversa.titulo || "Conversa", rota: { v: "conversa", id } });
@@ -1445,8 +1446,6 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   // outro painel ao voltar ao workspace)
   useEffect(() => {
     if (visivel) setTimeout(() => { if (caixa.current?.closest(".janela.ativa")) caixa.current.focus(); }, 50);
-    // à vista: o que ela avisou (terminou, espera você) já foi visto
-    if (visivel) atender([-id]);
   }, [visivel, id]);
 
   // os subagentes da última mensagem para cá (e os que ainda rodam de antes)

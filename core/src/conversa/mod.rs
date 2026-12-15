@@ -94,9 +94,10 @@ pub fn avisar_tela_por(tx: tokio::sync::broadcast::Sender<String>) {
     let _ = TELA.set(tx);
 }
 
-fn avisar_tela(id: i64, estado: &str) {
+/// Vai com a bancada: o número da conversa se repete entre elas, e sem isso a janela de outra acendia a conversa errada.
+fn avisar_tela(bancada: &str, id: i64, estado: &str) {
     if let Some(t) = TELA.get() {
-        let _ = t.send(json!({ "acao": "agente", "sessao": -id, "conversa": id, "estado": estado }).to_string());
+        let _ = t.send(json!({ "acao": "agente", "sessao": -id, "conversa": id, "estado": estado, "bancada": bancada }).to_string());
     }
 }
 
@@ -312,7 +313,7 @@ impl Ator {
     fn mandar(&self, v: Value) {
         if v["op"] == "fim" {
             let m = v["motivo"].as_str().unwrap_or("");
-            avisar_tela(self.id, if m == "pergunta" || m == "permissao" { "esperando" } else { "terminou" });
+            avisar_tela(&self.bancada, self.id, if m == "pergunta" || m == "permissao" { "esperando" } else { "terminou" });
         }
         let _ = self.viva.saida.send(v.to_string());
     }
@@ -837,7 +838,7 @@ impl Ator {
                     if let Some(c) = &self.cliente {
                         let _ = c.responder(id, json!({ "outcome": { "outcome": "selected", "optionId": opcao } })).await;
                     }
-                    avisar_tela(self.id, "trabalhando");
+                    avisar_tela(&self.bancada, self.id, "trabalhando");
                     let era_plano = self.q(|q| q.eventos.get(evento).is_some_and(|e| e["plano"].is_string()));
                     let aprovou = opcao != "reject" && !opcao.contains("reject");
                     self.mudar_evento(evento, |e| e["resposta"] = json!(opcao));
@@ -880,7 +881,7 @@ impl Ator {
                     }
                     self.mudar_evento(evento, |e| e["resposta"] = json!({ "acao": acao, "conteudo": conteudo }));
                     if self.q(|q| q.trabalhando) {
-                        avisar_tela(self.id, "trabalhando");
+                        avisar_tela(&self.bancada, self.id, "trabalhando");
                     }
                     self.gravar();
                 }
@@ -953,7 +954,7 @@ impl Ator {
             }
         }
         self.q(|q| q.trabalhando = true);
-        avisar_tela(self.id, "trabalhando");
+        avisar_tela(&self.bancada, self.id, "trabalhando");
         self.meta();
         if let Err(e) = self.garantir().await {
             self.q(|q| q.trabalhando = false);

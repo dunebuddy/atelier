@@ -5,7 +5,7 @@ import { partesDoLink } from "./links";
 import { abrirJanelaDaBancada, ABRIR_AO_CARREGAR, BANCADA_DA_JANELA, bancadaNaQuery, codificarBancada, decodificarBancada, mesmaBancada } from "./janela";
 import { desfazerAgora, notificarFalta, PilhaDeAvisos } from "./components/Avisos";
 import { notificar } from "./notificacoes";
-import { atender, deveAvisar, EstadoAgente, marcarAgente, sessaoEmFoco, verSessoes } from "./agentes";
+import { atender, deveAvisar, EstadoAgente, filaDeEspera, marcarAgente, sessaoEmFoco, verSessoes } from "./agentes";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, BASE, Bancadas, Esquema, Preferencias, TemaArquivo, Visao } from "./api";
 import { aplicarTema } from "./tema";
@@ -106,6 +106,27 @@ export default function App() {
   useEffect(() => {
     if (ws?.estados[ws.ativo]) verSessoes(W.agentesDe(ws.estados[ws.ativo]).map((t) => t.sessao));
   }, [ws?.ativo]); // eslint-disable-line react-hooks/exhaustive-deps
+  // o agente está diante da pessoa: app em foco, workspace dele aberto e a janela dele (terminal ou conversa) à vista
+  const agenteAVista = (sessao: number) => {
+    if (sessaoEmFoco() === sessao) return true;
+    const est = wsRef.current?.estados[wsRef.current.ativo];
+    return document.hasFocus() && !verWs && !!est && est.metades.some((m, mi) => {
+      if (est.maximizada && mi !== est.foco) return false;
+      return m.janelas.some((j) => W.janelaDoAgente(P.rotaDe(j), sessao) && ((m.modo === "tile" && !est.maximizada) || m.ativa === j.id));
+    });
+  };
+  // voltou ao app, ou trocou de aba ou de workspace: quem esperava e ficou à vista já foi visto (sai da barra de status)
+  const verOsDaTela = useRef(() => {});
+  verOsDaTela.current = () => {
+    const vistos = filaDeEspera().map((f) => f.sessao).filter(agenteAVista);
+    if (vistos.length) atender(vistos);
+  };
+  useEffect(() => { verOsDaTela.current(); }, [ws, verWs]);
+  useEffect(() => {
+    const f = () => verOsDaTela.current();
+    window.addEventListener("focus", f);
+    return () => window.removeEventListener("focus", f);
+  }, []);
   // muda o painel de um workspace (o ativo, se não disser qual)
   const mudarDe = useCallback((chave?: string) => (f: EstadoPainel | ((e: EstadoPainel) => EstadoPainel)) =>
     setWs((w) => {
@@ -535,14 +556,7 @@ export default function App() {
         const k = w ? W.workspaceDaSessao(w, d.sessao) : undefined;
         // o agente que você está olhando agora (app em foco, workspace dele aberto, terminal dele à vista) não vira
         // toast: vai só para o sininho, e a carinha muda de cor
-        const est = k && w && k === w.ativo ? w.estados[k] : null;
-        const aVista = sessaoEmFoco() === d.sessao || document.hasFocus() && !verWs && !!est && est.metades.some((m, mi) => {
-          if (est.maximizada && mi !== est.foco) return false;
-          return m.janelas.some((j) => {
-            if (!W.janelaDoAgente(P.rotaDe(j), d.sessao!)) return false;
-            return (m.modo === "tile" && !est.maximizada) || m.ativa === j.id;
-          });
-        });
+        const aVista = agenteAVista(d.sessao);
         // olhando para ele: já foi atendido (não entra na fila da barra de status)
         if (aVista) atender([d.sessao]);
         // a conversa avisa o sininho por conta própria (com o texto do que aconteceu)

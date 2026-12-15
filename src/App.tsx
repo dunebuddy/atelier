@@ -74,7 +74,7 @@ export default function App() {
   const [offline, setOffline] = useState(false);
   const [tema, setTemaEstado] = useState<Tema>(() => ler("tema", "nord"));
   const [fechada, setFechada] = useState<boolean>(() => ler("sidebarFechada", false));
-  const [largura, setLargura] = useState<number>(() => ler("sidebarLargura", 248));
+  const [largura, setLargura] = useState<number>(() => ler("sidebarLargura", 280));
   useEffect(() => guardar("sidebarLargura", largura), [largura]);
   // workspaces da bancada aberta (o painel de agora é o do workspace ativo)
   const [ws, setWs] = useState<W.Workspaces | null>(null);
@@ -865,7 +865,7 @@ export default function App() {
             : null
         }
       />
-      <div className={`corpo-app${zen ? " sem-barra" : ""}`}>
+      <div className="corpo-app">
         <Sidebar
           visoes={visoes}
           esquema={esquema}
@@ -878,6 +878,7 @@ export default function App() {
           aoMudarVisoes={carregarVisoes}
           largura={largura}
           setLargura={setLargura}
+          setFechada={setFechada}
         />
         <main className="principal">
           {/* os workspaces abertos ficam montados por trás: trocar não mata terminal nem agente */}

@@ -1,9 +1,8 @@
 import type { SecaoConfig } from "./Configuracoes";
-import { Lock } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import { Check, ChevronDown, ChevronRight, ChevronsUpDown, ExternalLink, ListTree, Plus, Settings2, Trash2 } from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Check, ChevronDown, ChevronRight, ExternalLink, Layers, List, ListTree, Lock, Plus, Search, Settings2, Star, Trash2 } from "lucide-react";
 import { abrirJanelaDaBancada } from "../janela";
-import { api, Bancadas, Esquema, Visao } from "../api";
+import { api, Bancadas, Esquema, Item, Visao } from "../api";
 import { falhou, guardar, ler, Rota } from "../ui";
 import { datasDo } from "../visao";
 import { visivelNaVisao } from "./Visao";
@@ -20,11 +19,13 @@ export interface Navegacao {
   irPara: (i: number) => void;
 }
 
-/** Largura da barra fechada (Ctrl+B): só os ícones. */
-export const TRILHO = 48;
+/** Largura da coluna de ícones: é tudo o que fica com a barra fechada (Ctrl+B). */
+const TRILHO = 48;
+/** As partes da barra: cada ícone da coluna abre a sua no painel ao lado. */
+type Parte = "favoritos" | "visoes" | "consultas";
 
 export function Sidebar({
-  visoes, esquema, rota, ir, bancadas, abrirConfig, trocarBancada, fechada, aoMudarVisoes, largura, setLargura,
+  visoes, esquema, rota, ir, bancadas, abrirConfig, trocarBancada, fechada, setFechada, aoMudarVisoes, largura, setLargura,
 }: {
   largura: number;
   setLargura: (n: number) => void;
@@ -36,9 +37,12 @@ export function Sidebar({
   abrirConfig: (secao?: SecaoConfig) => void;
   trocarBancada: (caminho: string) => void;
   fechada: boolean;
+  setFechada: (f: boolean) => void;
   aoMudarVisoes: () => Promise<void>;
 }) {
   const seletor = usePopover();
+  const [parte, setParte] = useState<Parte>(() => ler("sidebarParte", "visoes"));
+  useEffect(() => guardar("sidebarParte", parte), [parte]);
   const [fechados, setFechados] = useState<string[]>(() => ler("gruposFechados", []));
   const [arrastando, setArrastando] = useState<number | null>(null);
   const [sobre, setSobre] = useState<number | string | null>(null);
@@ -51,7 +55,7 @@ export function Sidebar({
   const arrastarBorda = (e: React.MouseEvent) => {
     e.preventDefault();
     const x0 = e.clientX, l0 = largura;
-    const mover = (ev: MouseEvent) => setLargura(Math.min(520, Math.max(180, l0 + ev.clientX - x0)));
+    const mover = (ev: MouseEvent) => setLargura(Math.min(520, Math.max(220, l0 + ev.clientX - x0)));
     const soltar = () => { window.removeEventListener("mousemove", mover); window.removeEventListener("mouseup", soltar); document.body.classList.remove("redimensionando"); };
     document.body.classList.add("redimensionando");
     window.addEventListener("mousemove", mover);
@@ -152,7 +156,6 @@ export function Sidebar({
       data-soltar-visao={v.id}
       onPointerDown={pegar(v)}
       className={`sb-item${rota.v === "visao" && rota.id === v.id ? " ativo" : ""}${sobre === v.id ? " soltar-antes" : ""}${arrastando === v.id ? " arrastando" : ""}`}
-      title={fechada ? `${v.nome}${contagens[v.id] != null ? ` (${contagens[v.id]})` : ""}` : undefined}
       onClick={() => { if (!acabouDeArrastar.current) ir({ v: "visao", id: v.id }); }}
     >
       <span className="tipo-chip">{v.icone}</span>
@@ -188,88 +191,93 @@ export function Sidebar({
     return () => { window.removeEventListener("atelier:consultas", carregar); window.removeEventListener("focus", carregar); };
   }, [bancadas?.ativa?.caminho]);
 
+  // favoritos: os documentos com estrela, um por um
+  const [favoritos, setFavoritos] = useState<Item[]>([]);
+  useEffect(() => {
+    const carregar = () => api.itensDaVisao({ favoritos: true }, null).then(setFavoritos).catch(() => setFavoritos([]));
+    carregar();
+    window.addEventListener("atelier:favoritos", carregar);
+    window.addEventListener("focus", carregar);
+    return () => { window.removeEventListener("atelier:favoritos", carregar); window.removeEventListener("focus", carregar); };
+  }, [bancadas?.ativa?.caminho]);
+
+  // a coluna de ícones: clicar na parte que já está aberta recolhe a barra
+  const icone = (id: Parte, nome: string, desenho: ReactNode) => (
+    <button className={`sb-botao${parte === id ? " ativo" : ""}`} title={nome} aria-label={nome} aria-expanded={!fechada && parte === id}
+      onClick={() => { if (!fechada && parte === id) setFechada(true); else { setParte(id); setFechada(false); } }}>{desenho}</button>
+  );
+  const titulo = (nome: string, dica: string, desenho: ReactNode, aoClicar: () => void) => (
+    <div className="sb-titulo"><span>{nome}</span><button className="btn-icone" title={dica} aria-label={dica} onClick={aoClicar}>{desenho}</button></div>
+  );
+
   return (
-    // fechada (Ctrl+B): vira uma trilha estreita só com os ícones (o nome aparece ao passar o mouse)
-    <aside className={`sidebar${fechada ? " trilho" : ""}`} style={{ width: fechada ? TRILHO : largura }}>
-      {!fechada && <div className="sb-alca" onMouseDown={arrastarBorda} title="Arraste para mudar a largura" />}
-      {visaoFocada && !fechada ? (
-        <div className="sb-rolagem">
-          <ArvoreVisao visao={visaoFocada} esquema={esquema} rota={rota} ir={ir} aoSair={() => setFocada(null)} aoMudarVisoes={aoMudarVisoes} />
-        </div>
-      ) : (
-      <div className="sb-rolagem">
-        <button
-          className={`sb-item sb-favoritos${rota.v === "consulta" && rota.filtro?.favoritos ? " ativo" : ""}`}
-          style={{ marginTop: 6 }}
-          title={fechada ? "Favoritos" : "Os documentos com estrela, de todos os tipos"}
-          onClick={() => ir({ v: "consulta", titulo: "Favoritos", icone: "⭐", filtro: { favoritos: true } })}
-        >
-          <span className="sb-icone">⭐</span> <span className="sb-rotulo">Favoritos</span>
-        </button>
-        {/* recolhida, seção vazia não aparece (nem o separador dela); aberta, fica pelo + */}
-        {(!fechada || consultas.length > 0) && <div className="sb-secao">
-          <div className="sb-titulo-secao">
-            <span>Consultas</span>
-            <button title="Nova consulta (SQL só de leitura)" onClick={() => ir({ v: "sql" })}><Plus size={14} /></button>
-          </div>
-          {consultas.map((c) => (
-            <button key={c.id} className={`sb-item${rota.v === "sql" && rota.id === c.id ? " ativo" : ""}`} title={fechada ? c.nome : c.sql} onClick={() => ir({ v: "sql", id: c.id })}>
-              <span className="tipo-chip">🔎</span>
-              <span className="rotulo">{c.nome}</span>
-            </button>
-          ))}
-        </div>}
-        {(!fechada || visoes.length > 0) && <div className="sb-secao">
-          <div className="sb-titulo-secao">
-            <span>Visões</span>
-            <button title="Nova visão" onClick={novaVisao}><Plus size={14} /></button>
-          </div>
-          {soltas.map(linha)}
-          {grupos.map((g) => {
-            const fechado = fechados.includes(g);
-            return (
-              <div key={g} className="sb-grupo">
-                <button
-                  data-soltar-visao={`g:${g}`}
-                  className={`sb-grupo-titulo${sobre === `g:${g}` ? " soltar-antes" : ""}`}
-                  onClick={() => alternarGrupo(g)}
-                >
-                  {fechado ? <ChevronRight size={13} /> : <ChevronDown size={13} />} {g}
-                </button>
-                {(!fechado || fechada) && visoes.filter((v) => v.grupo === g).map(linha)}
-              </div>
-            );
-          })}
-        </div>}
-      </div>
-      )}
-
-      {/* Cofre e Lixeira ficam sempre à vista, colados no seletor de bancada: a rolagem acaba em cima deles */}
-      <div className="sb-fixos">
-        <button className={`sb-item${rota.v === "cofre" ? " ativo" : ""}`} onClick={() => ir({ v: "cofre" })} style={{ color: "var(--texto-3)" }}
-          title="Cofre de segredos da bancada (criptografado)">
-          <span className="tipo-chip vazio" style={{ borderStyle: "solid" }}><Lock size={14} /></span>
-          <span className="rotulo">Cofre</span>
-        </button>
-        <button className={`sb-item${rota.v === "lixeira" ? " ativo" : ""}`} onClick={() => ir({ v: "lixeira" })} style={{ color: "var(--texto-3)" }} title="Lixeira">
-          <span className="tipo-chip vazio" style={{ borderStyle: "solid" }}><Trash2 size={14} /></span>
-          <span className="rotulo">Lixeira</span>
-        </button>
-      </div>
-
-      <div className="sb-rodape">
-        <button className="bancada-atual" onClick={seletor.abrir} title={fechada ? `Bancada ${bancadas?.ativa?.nome ?? ""}: trocar` : "Trocar de bancada"}>
+    <aside className={`sidebar${fechada ? " fechada" : ""}`} style={{ width: fechada ? TRILHO : Math.max(220, largura) }}>
+      <nav className="sb-faixa">
+        {icone("favoritos", "Favoritos", <Star />)}
+        {icone("visoes", "Visões", <Layers />)}
+        {icone("consultas", "Consultas", <Search />)}
+        <span className="sb-vao" />
+        <button className={`sb-botao${rota.v === "cofre" ? " aberto" : ""}`} title="Cofre de segredos da bancada (criptografado)" aria-label="Cofre" onClick={() => ir({ v: "cofre" })}><Lock /></button>
+        <button className={`sb-botao${rota.v === "lixeira" ? " aberto" : ""}`} title="Lixeira" aria-label="Lixeira" onClick={() => ir({ v: "lixeira" })}><Trash2 /></button>
+        <button className="sb-botao" title={`Bancada ${bancadas?.ativa?.nome ?? ""}: trocar`} aria-label="Trocar de bancada" onClick={seletor.abrir}>
           <span className="bancada-icone">{bancadas?.ativa?.nome.slice(0, 1).toUpperCase() ?? "?"}</span>
-          <span className="rotulo">
-            <span className="sobre">Bancada</span>
-            {bancadas?.ativa?.nome ?? "…"}
-          </span>
-          <ChevronsUpDown size={14} />
         </button>
-        <button className="btn-icone" title="Configurações da bancada (tipos, modelos, workspace)" onClick={() => abrirConfig("bancada")}>
-          <Settings2 size={16} />
-        </button>
-      </div>
+        <button className="sb-botao" title="Configurações da bancada (tipos, modelos, workspace)" aria-label="Configurações da bancada" onClick={() => abrirConfig("bancada")}><Settings2 /></button>
+      </nav>
+
+      {!fechada && <div className="sb-painel">
+        {parte === "visoes" && (visaoFocada ? (
+          <div className="sb-rolagem">
+            <ArvoreVisao visao={visaoFocada} esquema={esquema} rota={rota} ir={ir} aoSair={() => setFocada(null)} aoMudarVisoes={aoMudarVisoes} />
+          </div>
+        ) : <>
+          {titulo("Visões", "Nova visão", <Plus size={15} />, novaVisao)}
+          <div className="sb-rolagem">
+            {soltas.map(linha)}
+            {grupos.map((g) => {
+              const fechado = fechados.includes(g), dela = visoes.filter((v) => v.grupo === g);
+              return (
+                <div key={g} className="sb-grupo">
+                  <button
+                    data-soltar-visao={`g:${g}`}
+                    className={`sb-grupo-titulo${sobre === `g:${g}` ? " soltar-antes" : ""}`}
+                    aria-expanded={!fechado}
+                    onClick={() => alternarGrupo(g)}
+                  >
+                    {fechado ? <ChevronRight size={14} /> : <ChevronDown size={14} />} <span className="rotulo">{g}</span> <span className="sb-selo">{dela.length}</span>
+                  </button>
+                  {!fechado && dela.map(linha)}
+                </div>
+              );
+            })}
+          </div>
+        </>)}
+        {parte === "favoritos" && <>
+          {titulo("Favoritos", "Abrir como lista no painel", <List size={15} />, () => ir({ v: "consulta", titulo: "Favoritos", icone: "⭐", filtro: { favoritos: true } }))}
+          <div className="sb-rolagem">
+            {favoritos.length === 0 && <p className="sb-vazio">Marque a estrela de um documento para ele aparecer aqui.</p>}
+            {favoritos.map((f) => (
+              <button key={f.id} className={`sb-item${rota.v === "item" && rota.id === f.id ? " ativo" : ""}`} title={`#${f.codigo}`} onClick={() => ir({ v: "item", id: f.id })}>
+                <span className="tipo-chip">{esquema.tipos.find((x) => x.id === f.tipo_id)?.icone ?? "·"}</span>
+                <span className="rotulo">{f.titulo || "Sem título"}</span>
+              </button>
+            ))}
+          </div>
+        </>}
+        {parte === "consultas" && <>
+          {titulo("Consultas", "Nova consulta (SQL só de leitura)", <Plus size={15} />, () => ir({ v: "sql" }))}
+          <div className="sb-rolagem">
+            {consultas.length === 0 && <p className="sb-vazio">As consultas que você salvar aparecem aqui.</p>}
+            {consultas.map((c) => (
+              <button key={c.id} className={`sb-item${rota.v === "sql" && rota.id === c.id ? " ativo" : ""}`} title={c.sql} onClick={() => ir({ v: "sql", id: c.id })}>
+                <span className="tipo-chip">🔎</span>
+                <span className="rotulo">{c.nome}</span>
+              </button>
+            ))}
+          </div>
+        </>}
+      </div>}
+      {!fechada && <div className="sb-alca" onMouseDown={arrastarBorda} title="Arraste para mudar a largura" />}
 
       {seletor.ancora && bancadas && (
         <Popover ancora={seletor.ancora} aoFechar={seletor.fechar} largura={260}>

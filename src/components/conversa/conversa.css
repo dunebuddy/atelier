@@ -186,7 +186,7 @@
 .cv-compositor textarea { width: 100%; overflow-y: hidden; border: none; outline: none; resize: none; background: none; color: var(--texto); font: inherit; font-size: 14px; line-height: 1.5; padding: 4px 0; box-sizing: border-box; }
 .cv-compositor textarea::placeholder { color: var(--texto-3); }
 .cv-comp-barra { display: flex; align-items: center; gap: 2px; }
-.cv-modo { display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 650; letter-spacing: .04em; color: var(--t-orange); background: var(--c-orange); }
+.cv-modo { display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 650; letter-spacing: .04em; }
 .cv-mic.ligado { color: #fff; background: var(--t-red); }
 .cv-enviar { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 10px; background: var(--acento); color: var(--acento-texto); margin-left: 4px; }
 .cv-enviar:disabled { opacity: .35; cursor: default; }
@@ -244,7 +244,6 @@
 .cv-chat { min-height: 0; }
 .cv-meio { min-height: 0; }
 .cv-agente-nome { white-space: nowrap; }
-.cv-agente-modelo { max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cv-pop-rolagem { max-height: 260px; overflow-y: auto; }
 .cv-pop-esq { left: 0; right: auto; }
 .cv-titulo b { cursor: default; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -299,7 +298,6 @@
 .cv-chip button { display: grid; place-items: center; padding: 0; color: var(--texto-3); }
 .cv-anexos-msg { justify-content: flex-end; margin-top: 4px; }
 .cv-modo { border: none; cursor: pointer; }
-.cv-modo.desligado { color: var(--t-blue); background: var(--c-blue); }
 .cv-comp-barra .ditado-botao { width: 30px; height: 30px; }
 
 .cv-fila { display: flex; flex-direction: column; gap: 4px; margin: 0 10px 6px; }
@@ -335,11 +333,10 @@
 .cv-tela:not(.largo) .cv-fio { padding: 16px 16px 10px; }
 .cv-tela:not(.largo) .cv-base { padding: 0 14px 10px; }
 
-/* cabeçalho em painel estreito: uma linha só, e o modelo some antes do título */
+/* cabeçalho em painel estreito: uma linha só, e o nome do agente some antes do título */
 .cv-chat { container-type: inline-size; container-name: cvchat; }
 .cv-titulo > span { white-space: nowrap; overflow: hidden; }
 .cv-titulo { min-width: 0; }
-@container cvchat (max-width: 620px) { .cv-agente-modelo { display: none; } }
 @container cvchat (max-width: 440px) { .cv-agente-nome { display: none; } }
 
 /* subagentes: um cartão por subagente, com os passos dele dentro */
@@ -380,8 +377,6 @@
 .cv-arq-desfazer:hover { background: var(--hover); color: var(--texto); }
 
 /* Planejar */
-.cv-planejar:not(.desligado) { color: var(--t-purple); background: var(--c-purple); }
-.cv-planejar.desligado { color: var(--texto-3); background: var(--hover); }
 .cv-plano-aprovar .cv-plano-texto { max-height: 420px; overflow-y: auto; border-left: 2px solid var(--borda-forte); padding-left: 10px; }
 .cv-plano-aprovar .cv-plano-texto .cv-md { padding-left: 0; }
 .cv-dica-plano { font-size: 12px; }
@@ -389,7 +384,6 @@
 .cv-planejar-faixa span { flex: 1; min-width: 200px; }
 
 /* opções do agente (raciocínio, modo rápido...) */
-.cv-pop-chips { display: flex; flex-wrap: wrap; gap: 4px; padding: 2px 8px 6px; }
 .cv-chip-opcao { padding: 3px 10px; border-radius: 99px; font-size: 12px; border: 1px solid var(--borda); color: var(--texto-2); }
 .cv-chip-opcao:hover { background: var(--hover); color: var(--texto); }
 .cv-chip-opcao.atual { background: var(--acento, var(--hover)); color: var(--acento-texto, var(--texto)); border-color: transparent; font-weight: 600; }
@@ -431,3 +425,74 @@
 .cv-sugestoes button span { min-width: 0; }
 /* o ícone de onde vem o comando, à esquerda do nome */
 .cv-cmd-origem { flex: none; align-self: center; display: inline-flex; width: 16px; justify-content: center; color: var(--texto-2); font-style: normal; }
+
+/* ---------- a barra da caixa de texto (Seletores.tsx): modelo e esforço, permissão e modo ---------- */
+/* sem position: o painel se ancora na caixa de texto e nunca sai dela */
+.cvm { display: flex; min-width: 0; }
+.cvm-botao { display: flex; align-items: center; gap: 6px; min-width: 0; height: 30px; padding: 0 8px; border-radius: 8px; font-size: 12.5px; color: var(--texto-2); white-space: nowrap; }
+.cvm-botao:hover, .cvm-botao.aberto { background: var(--hover); color: var(--texto); }
+.cvm-botao svg { flex-shrink: 0; }
+.cvm-nome { font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+.cvm-nivel { color: var(--texto-3); }
+.cvm-botao .cvm-ic { color: var(--acento); }
+
+.cvm-painel { position: absolute; right: 8px; bottom: calc(100% + 6px); z-index: 20; width: min(330px, calc(100% - 16px)); overflow-y: auto; display: flex; flex-direction: column; background: var(--bg-elev); border: 1px solid var(--borda-forte); border-radius: 12px; box-shadow: var(--sombra); padding: 8px; }
+.cvm-rotulo { flex: none; font-size: 11.5px; font-weight: 600; color: var(--texto-3); padding: 2px 8px 4px; }
+.cvm-nota { font-size: 12.5px; color: var(--texto-2); padding: 6px 8px; }
+/* só a lista de modelos rola; o resto fica sempre à vista */
+.cvm-modelos { flex: 0 1 auto; min-height: 60px; overflow-y: auto; display: flex; flex-direction: column; gap: 1px; }
+.cvm-modelo { flex: none; display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 7px; text-align: left; font-size: 13px; }
+.cvm-modelo b { font-weight: 550; white-space: nowrap; }
+.cvm-modelo span { flex: 1; min-width: 0; font-size: 11.5px; color: var(--texto-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cvm-modelo:hover { background: var(--hover); }
+.cvm-modelo.atual { background: var(--acento-suave); }
+.cvm-modelo.atual svg { color: var(--acento); flex-shrink: 0; }
+.cvm-modelo.mais { color: var(--texto-2); font-size: 12.5px; gap: 4px; }
+
+.cvm-secao { flex: none; border-top: 1px solid var(--borda); margin-top: 8px; padding-top: 8px; }
+.cvm-linha { display: flex; align-items: center; gap: 4px; padding-right: 8px; }
+.cvm-linha .cvm-rotulo { padding-bottom: 2px; }
+.cvm-valor { font-size: 12.5px; font-weight: 600; margin-right: auto; }
+.cvm-padrao { font-size: 11.5px; color: var(--texto-2); padding: 1px 8px; border-radius: 99px; border: 1px solid var(--borda-forte); }
+.cvm-padrao:hover { background: var(--hover); }
+.cvm-padrao.atual { background: var(--acento-suave); border-color: var(--acento); color: var(--texto); }
+
+.cvm-degraus { padding: 12px 16px 10px; cursor: pointer; touch-action: none; border-radius: 8px; outline: none; }
+.cvm-degraus:focus-visible { box-shadow: 0 0 0 2px var(--acento-suave); }
+.cvm-trilho { position: relative; height: 4px; border-radius: 99px; background: var(--borda-forte); }
+.cvm-cheio { position: absolute; inset: 0 auto 0 0; border-radius: 99px; background: var(--acento); transition: width .12s; }
+.cvm-trilho i { position: absolute; top: 50%; width: 8px; height: 8px; border-radius: 50%; transform: translate(-50%, -50%); background: var(--bg-elev); border: 2px solid var(--borda-forte); transition: width .12s, height .12s; }
+.cvm-trilho i.passou { border-color: var(--acento); background: var(--acento); }
+.cvm-trilho i.atual { width: 16px; height: 16px; border-color: var(--acento); background: var(--bg-elev); border-width: 4px; }
+.cvm-degraus.padrao { opacity: .6; }
+
+.cvm-extras { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-left: 4px; padding-right: 4px; }
+.cvm-chave { display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 8px; border: 1px solid var(--borda-forte); font-size: 12.5px; color: var(--texto-2); }
+.cvm-chave:hover { background: var(--hover); }
+.cvm-chave.ligada { background: var(--acento); border-color: var(--acento); color: var(--acento-texto); font-weight: 600; }
+.cvm-lista { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--texto-2); padding: 2px 4px; }
+.cvm-lista select { max-width: 130px; background: var(--bg); border: 1px solid var(--borda-forte); border-radius: 7px; padding: 3px 6px; color: var(--texto); }
+
+/* permissão e modo: botão com a lista que abre para cima */
+.cvo { position: relative; display: flex; }
+.cvo .cv-modo { height: 24px; white-space: nowrap; }
+.cvo-seta { opacity: .65; margin-left: -1px; }
+.cvo .cv-modo:hover { filter: brightness(1.08); }
+.cv-modo.blue, .cvo-item.blue .cvo-ic { color: var(--t-blue); background: var(--c-blue); }
+.cv-modo.orange, .cvo-item.orange .cvo-ic { color: var(--t-orange); background: var(--c-orange); }
+.cv-modo.purple, .cvo-item.purple .cvo-ic { color: var(--t-purple); background: var(--c-purple); }
+.cv-modo.green, .cvo-item.green .cvo-ic { color: var(--t-green); background: var(--c-green); }
+.cv-modo.gray, .cvo-item.gray .cvo-ic { color: var(--t-gray); background: var(--c-gray); }
+.cvo-lista { position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 20; width: 250px; display: flex; flex-direction: column; gap: 1px; padding: 8px; background: var(--bg-elev); border: 1px solid var(--borda-forte); border-radius: 12px; box-shadow: var(--sombra); }
+.cvo-item { display: flex; align-items: center; gap: 9px; padding: 6px 8px; border-radius: 8px; text-align: left; }
+.cvo-item:hover { background: var(--hover); }
+.cvo-item.atual { background: var(--acento-suave); }
+.cvo-item > svg { color: var(--acento); flex-shrink: 0; }
+.cvo-ic { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 7px; flex-shrink: 0; }
+.cvo-texto { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.35; }
+.cvo-texto b { font-size: 13px; font-weight: 600; }
+.cvo-texto span { font-size: 11.5px; color: var(--texto-3); }
+
+/* pouco espaço: os modos viram ícone, depois some o nível */
+@container cvchat (max-width: 520px) { .cvo-nome, .cvo-seta { display: none; } }
+@container cvchat (max-width: 440px) { .cvm-nivel { display: none; } }

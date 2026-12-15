@@ -6,7 +6,7 @@ import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useM
 import { marked } from "marked";
 import {
   Archive, ArrowDownToLine, ArrowRight, FolderOpen, Hash, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, CircleDot, Copy, Download, FileText, GitBranch,
-  Globe, History, ListChecks, Loader2, MessageSquarePlus, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
+  Globe, Hammer, History, ListChecks, Loader2, MessageSquarePlus, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
   PanelRight, PanelRightDashed, Paperclip, AtSign, Slash, Package, Puzzle, Plug, Pencil, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Undo2, Wrench,
   X, Zap,
 } from "lucide-react";
@@ -22,6 +22,7 @@ import { Marca } from "../Marca";
 import { combinacao } from "../../atalhos";
 import { AGENTES, IDS, nomeDo, Selo, type AgenteId } from "./agentes";
 import { contar, diffLinhas, type LinhaDiff } from "./diff";
+import { SeletorModelo, SeletorOpcao, type EstadoOpcoes, type OpcaoModo } from "./Seletores";
 import "./conversa.css";
 
 const OpenUI = lazy(() => import("./OpenUI"));
@@ -69,14 +70,11 @@ interface Sub {
 }
 
 interface Tarefa { texto: string; estado: "pendente" | "fazendo" | "feito" | "cancelado" }
-interface OpcaoConfig { id: string; name: string; category?: string; type?: string; currentValue?: unknown; options?: { value: string; name: string; description?: string }[] | { group?: string; options: { value: string; name: string }[] }[] }
-interface Estado {
+interface Estado extends EstadoOpcoes {
   uso?: { usado: number; total: number; custo?: { amount: number; currency: string } | null };
   plano?: { agente: string; itens: Tarefa[] };
   /** origem: de onde vem o comando (o ícone ao lado dele na lista do "/") */
   comandos?: { nome: string; descricao?: string; dica?: string; origem?: "agente" | "skill" | "plugin" | "mcp" | "atelier" }[];
-  opcoes?: OpcaoConfig[];
-  modelos?: { availableModels: { modelId: string; name: string }[]; currentModelId: string };
   importada?: { agente: string; sessao: string };
   /** modo Planejar ligado: o agente planeja e espera você aprovar */
   planejar?: boolean;
@@ -257,49 +255,14 @@ function Contexto({ uso, compactar, trabalhando }: { uso?: Estado["uso"]; compac
   );
 }
 
-/** Os modelos que o agente anuncia: a config option da categoria "model" (Claude, Codex) ou a lista `models` (Antigravity). */
-function modelosDe(e: Estado): { config: string; atual: string; lista: { valor: string; nome: string; nota?: string }[] } | null {
-  const o = e.opcoes?.find((x) => x.category === "model" || x.id === "model");
-  if (o?.options) {
-    const planos = (o.options as unknown[]).flatMap((x) => {
-      const g = x as { options?: { value: string; name: string; description?: string }[]; value?: string; name?: string; description?: string };
-      return g.options ?? [g as { value: string; name: string; description?: string }];
-    });
-    return { config: o.id, atual: String(o.currentValue ?? ""), lista: planos.map((x) => ({ valor: x.value, nome: x.name, nota: x.description })) };
-  }
-  if (e.modelos?.availableModels?.length) {
-    return { config: "_modelo", atual: e.modelos.currentModelId, lista: e.modelos.availableModels.map((m) => ({ valor: m.modelId, nome: m.name })) };
-  }
-  return null;
-}
-
-/** As outras opções que o agente anuncia (raciocínio, velocidade...): o modelo tem lista própria, e o modo de
- * permissão e o de planejar são o YOLO e o Planejar do compositor. */
-function outrasOpcoes(e: Estado) {
-  const planos = (o: OpcaoConfig) => (o.options as unknown[] | undefined ?? []).flatMap((x) => {
-    const g = x as { options?: { value: string; name: string; description?: string }[]; value?: string; name?: string; description?: string };
-    return g.options ?? [g as { value: string; name: string; description?: string }];
-  });
-  return (e.opcoes ?? [])
-    .filter((o) => o.category !== "model" && o.id !== "model" && o.category !== "mode" && o.id !== "mode" && o.category !== "permissions")
-    .filter((o) => !planos(o).some((x) => x.value === "plan"))
-    .map((o) => ({ id: o.id, nome: NOMES_OPCAO[o.category ?? ""] ?? NOMES_OPCAO[o.id] ?? o.name, atual: String(o.currentValue ?? ""), lista: planos(o) }))
-    .filter((o) => o.lista.length > 1);
-}
-
-const NOMES_OPCAO: Record<string, string> = { thought_level: "Raciocínio", speed: "Modo rápido", effort: "Raciocínio", fast: "Modo rápido" };
-const NOMES_VALOR: Record<string, string> = { off: "Desligado", on: "Ligado", default: "Padrão", low: "Baixo", medium: "Médio", high: "Alto", xhigh: "Muito alto", max: "Máximo", minimal: "Mínimo" };
-
-function SeletorAgente({ agente, estado, trocar, modelo }: { agente: AgenteId; estado: Estado; trocar: (a: AgenteId) => void; modelo: (config: string, valor: string) => void }) {
+/** O provedor da conversa. O modelo, o esforço e as opções dele ficam na barra da caixa de texto (Seletores.tsx). */
+function SeletorAgente({ agente, trocar }: { agente: AgenteId; trocar: (a: AgenteId) => void }) {
   const [aberto, setAberto] = useState(false);
   const ref = useFora(aberto, useCallback(() => setAberto(false), []));
-  const m = modelosDe(estado);
-  const nomeModelo = m?.lista.find((x) => x.valor === m.atual)?.nome;
   return (
     <div className="cv-agente-caixa" ref={ref}>
       <button className="cv-agente" onClick={() => setAberto(!aberto)}>
-        <Selo agente={agente} tamanho={18} /> <span className="cv-agente-nome">{AGENTES[agente].nome}</span>
-        {nomeModelo && <span className="cv-fraco cv-agente-modelo">{nomeModelo}</span>} <ChevronDown size={13} />
+        <Selo agente={agente} tamanho={18} /> <span className="cv-agente-nome">{AGENTES[agente].nome}</span> <ChevronDown size={13} />
       </button>
       {aberto && (
         <div className="cv-pop cv-agente-pop">
@@ -311,37 +274,6 @@ function SeletorAgente({ agente, estado, trocar, modelo }: { agente: AgenteId; e
               {id === agente && <Check size={14} />}
             </button>
           ))}
-          {outrasOpcoes(estado).map((o) => (
-            <div key={o.id}>
-              <div className="cv-pop-sep" />
-              <div className="cv-pop-titulo">{o.nome}</div>
-              <div className="cv-pop-chips">
-                {o.lista.map((x) => (
-                  <button key={x.value} className={`cv-chip-opcao${x.value === o.atual ? " atual" : ""}`} title={x.description}
-                    onClick={() => modelo(o.id, x.value)}>
-                    {NOMES_VALOR[x.value] ?? x.name}
-                  </button>
-                ))}
-              </div>
-            </div>
-          ))}
-          {!estado.opcoes?.length && !estado.modelos && (
-            <><div className="cv-pop-sep" /><div className="cv-pop-nota">O modelo e as outras opções do agente aparecem depois da primeira mensagem.</div></>
-          )}
-          {m && m.lista.length > 1 && (
-            <>
-              <div className="cv-pop-sep" />
-              <div className="cv-pop-titulo">Modelo</div>
-              <div className="cv-pop-rolagem">
-                {m.lista.map((x) => (
-                  <button key={x.valor} className={`cv-pop-item${x.valor === m.atual ? " atual" : ""}`} onClick={() => { modelo(m.config, x.valor); setAberto(false); }}>
-                    <span className="cv-pop-texto"><b>{x.nome}</b>{x.nota && <span>{x.nota}</span>}</span>
-                    {x.valor === m.atual && <Check size={14} />}
-                  </button>
-                ))}
-              </div>
-            </>
-          )}
         </div>
       )}
     </div>
@@ -1049,6 +981,15 @@ function guardarRascunho(id: number, t: string) {
   else localStorage.removeItem(`atelier.conversa.rascunho.${id}`);
 }
 
+const PERMISSOES: OpcaoModo[] = [
+  { valor: "pede", nome: "Pede licença", nota: "Pergunta antes de agir", icone: <ShieldCheck size={13} />, cor: "blue" },
+  { valor: "yolo", nome: "YOLO", nota: "Roda tudo sem perguntar", icone: <Zap size={13} />, cor: "orange" },
+];
+const MODOS: OpcaoModo[] = [
+  { valor: "fazer", nome: "Fazer", nota: "Vai direto ao trabalho", icone: <Hammer size={13} />, cor: "blue" },
+  { valor: "planejar", nome: "Planejar", nota: "Planeja e espera o seu ok", icone: <ListChecks size={13} />, cor: "purple" },
+];
+
 function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
   meta: Meta; mandar: (d: Record<string, unknown>) => void; rascunho: string; setRascunho: (t: string) => void;
   caixa: React.RefObject<HTMLTextAreaElement | null>;
@@ -1125,6 +1066,7 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
   };
   const p = porcento(meta.estado.uso) ?? 0;
   const ocupado = meta.trabalhando || meta.iniciando;
+  const focar = () => caixa.current?.focus();
   return (
     <div className={`cv-compositor${p > 0.9 ? " cheio" : ""}`} data-ditado>
       {listaAberta && (
@@ -1193,15 +1135,13 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
           setSel(0);
           requestAnimationFrame(() => { caixa.current?.focus(); caixa.current?.setSelectionRange(1, 1); });
         }}><Slash size={16} /></button>
-        <button className={`cv-modo${meta.conversa.yolo ? "" : " desligado"}`} onClick={() => apiConversa.mudar(meta.conversa.id, { yolo: !meta.conversa.yolo }).catch(falhou)}
-          title={meta.conversa.yolo ? "YOLO: o agente roda tudo sem pedir licença (clique para desligar)" : "O agente pede licença antes de agir (clique para ligar o YOLO)"}>
-          {meta.conversa.yolo ? <><Zap size={12} /> YOLO</> : <><ShieldCheck size={12} /> pede licença</>}
-        </button>
-        <button className={`cv-modo cv-planejar${meta.estado.planejar ? "" : " desligado"}`} onClick={() => mandar({ op: "planejar", ligar: !meta.estado.planejar })}
-          title={meta.estado.planejar ? "Planejar ligado: o agente planeja e espera você aprovar antes de mexer (clique para voltar a fazer direto)" : "Fazer: o agente faz direto. Clique para Planejar (para tarefas grandes: ele planeja e espera você aprovar)"}>
-          <ListChecks size={12} /> {meta.estado.planejar ? "Planejar" : "Fazer"}
-        </button>
+        <SeletorOpcao titulo="Permissão" opcoes={PERMISSOES} atual={meta.conversa.yolo ? "yolo" : "pede"} aoFechar={focar}
+          mudar={(v) => apiConversa.mudar(meta.conversa.id, { yolo: v === "yolo" }).catch(falhou)} />
+        <SeletorOpcao titulo="Modo" opcoes={MODOS} atual={meta.estado.planejar ? "planejar" : "fazer"} aoFechar={focar}
+          mudar={(v) => mandar({ op: "planejar", ligar: v === "planejar" })} />
         <span style={{ flex: 1 }} />
+        <SeletorModelo key={`${meta.conversa.id}-${agente}`} agente={agente} estado={meta.estado} aoFechar={focar}
+          opcao={(config, valor) => mandar({ op: "opcao", config, valor })} />
         <BotaoDitado titulo={`Ditar (${combinacao("ditar")}; segure para falar). Diga “enviar” no fim para mandar`} aoParcial={ditado.aoParcial} controle={ditado.controle} aoEnviar={(t) => enviar(rascunho.trim() ? `${rascunho.trimEnd()} ${t}` : t)} aoTexto={(t) => {
           // a palavra "enviar" no fim do ditado manda a mensagem
           const m = /^(.*?)[\s,.]*\benvia(r)?[.!]?\s*$/is.exec(t);
@@ -1509,9 +1449,7 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
               </span>
             </div>
             <span style={{ flex: 1 }} />
-            <SeletorAgente agente={c.agente} estado={meta.estado}
-              trocar={(a) => mandar({ op: "trocar", agente: a })}
-              modelo={(config, valor) => mandar({ op: "opcao", config, valor })} />
+            <SeletorAgente agente={c.agente} trocar={(a) => mandar({ op: "trocar", agente: a })} />
             <SeletorModo modo={modo} setModo={setModo} expandido={largo} />
             <Contexto uso={meta.estado.uso} trabalhando={meta.trabalhando} compactar={() => mandar({ op: "compactar" })} />
             <Mais meta={meta} renomear={() => setRenomeando(c.titulo)} sair={fechar} />

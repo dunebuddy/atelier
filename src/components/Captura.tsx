@@ -1,4 +1,4 @@
-import { BotaoDitado, juntarDitado, useCampoDitado } from "./Ditado";
+import { BotaoDitado, useCampoDitado } from "./Ditado";
 import { useEffect, useRef, useState } from "react";
 import { CornerDownLeft, Inbox } from "lucide-react";
 import { api, Preferencias } from "../api";
@@ -20,8 +20,8 @@ async function janela() {
 export function CapturaGlobal({ prefs }: { prefs: Preferencias | null }) {
   const [aberta, setAberta] = useState(false);
   const [texto, setTexto] = useState("");
-  const ditado = useCampoDitado(texto);
   const campo = useRef<HTMLInputElement>(null);
+  const ditado = useCampoDitado(campo, texto, setTexto);
 
   // atalho do sistema
   useEffect(() => {
@@ -98,7 +98,7 @@ export function CapturaGlobal({ prefs }: { prefs: Preferencias | null }) {
               if (e.key === "Escape") setAberta(false);
             }}
           />
-          <BotaoDitado aoParcial={ditado.aoParcial} controle={ditado.controle} aoEnviar={(t) => enviar(juntarDitado(texto, t))} aoTexto={(t) => { setTexto((x) => (x.trim() ? `${x.trimEnd()} ${t}` : t)); campo.current?.focus(); }} />
+          <BotaoDitado aoParcial={ditado.aoParcial} controle={ditado.controle} aoEnviar={(t) => enviar(ditado.juntar(t))} aoTexto={ditado.aoTexto} />
           <kbd><CornerDownLeft size={11} /></kbd>
         </div>
       </div>

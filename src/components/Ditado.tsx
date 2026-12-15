@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { Check, Download, Loader2, Mic, Square, Trash2 } from "lucide-react";
 import { api } from "../api";
@@ -19,31 +19,99 @@ function useDitado() {
 
 const abrirConfig = () => window.dispatchEvent(new CustomEvent("atelier:config", { detail: "ditado" }));
 
-/** O texto do ditado junto do que já estava no campo (com um espaço entre os dois). */
-export const juntarDitado = (x: string, t: string) => (!t ? x : x.trim() ? `${x.trimEnd()} ${t}` : t);
+type Campo = HTMLTextAreaElement | HTMLInputElement;
+interface Lugar { ini: number; fim: number }
+
+/** Põe o ditado `t` em `texto` no lugar do trecho `ini`–`fim` (igual: só insere), acertando os espaços em volta: nem
+ *  palavra grudada, nem espaço dobrado. `cursor` fica logo depois do que entrou. */
+export function encaixarDitado(texto: string, { ini, fim }: Lugar, t: string): { texto: string; cursor: number } {
+  const dito = t.trim();
+  if (!dito) return { texto, cursor: fim };
+  const antes = texto.slice(0, ini), depois = texto.slice(fim);
+  const e = antes && !/[\s([{“‘]$/.test(antes) ? " " : "";
+  const d = depois && !/^[\s.,;:!?…)\]}”’]/.test(depois) ? " " : "";
+  return { texto: antes + e + dito + d + depois, cursor: (antes + e + dito).length };
+}
+
+/** Rola o campo até o ponto `pos` do texto ficar à vista (mede numa cópia escondida, com a mesma letra e largura). */
+function mostrarPonto(el: Campo, pos: number) {
+  if (pos >= el.value.length) { el.scrollTop = el.scrollHeight; el.scrollLeft = el.scrollWidth; return; }
+  const st = getComputedStyle(el);
+  const c = document.createElement("div");
+  for (const k of ["fontFamily", "fontSize", "fontWeight", "fontFeatureSettings", "letterSpacing", "lineHeight", "padding", "tabSize"] as const) c.style[k] = st[k];
+  const linha = el instanceof HTMLInputElement;
+  Object.assign(c.style, { position: "fixed", left: "-9999px", top: "0", visibility: "hidden", boxSizing: "border-box", whiteSpace: linha ? "pre" : "pre-wrap", overflowWrap: "break-word", width: linha ? "max-content" : `${el.clientWidth}px` });
+  c.textContent = el.value.slice(0, pos) + "\u200b";
+  document.body.append(c);
+  const { offsetHeight: h, offsetWidth: w } = c;
+  c.remove();
+  if (linha) { if (w > el.scrollLeft + el.clientWidth || w < el.scrollLeft) el.scrollLeft = w - el.clientWidth * 0.7; }
+  else if (h > el.scrollTop + el.clientHeight || h < el.scrollTop + 24) el.scrollTop = h - el.clientHeight;
+}
 
 /**
- * O campo de um microfone: enquanto o ditado roda, o campo fica só de leitura e mostra o texto que já saiu (no
- * streaming, vai aparecendo enquanto você fala); ao terminar, o texto final entra pelo `aoTexto` do botão.
+ * O campo de um microfone: o ditado entra onde o cursor estava quando começou (e no lugar do que estava selecionado).
+ * Enquanto ele roda, o campo fica só de leitura e mostra o texto que já saiu nesse ponto; no fim, `aoTexto` põe o
+ * texto e deixa o cursor depois dele. Esc deixa tudo como estava. Campo em que o cursor nunca esteve: entra no fim.
  * Com `guardarRascunho`, o texto parcial é guardado a cada pedaço.
- * Uso: `value={c.mostrado}`, `readOnly={c.ditando}` no campo e `aoParcial={c.aoParcial}` no `BotaoDitado`.
+ * Uso: `value={c.mostrado}`, `readOnly={c.ditando}` no campo e `aoParcial`, `controle` e `aoTexto` no `BotaoDitado`;
+ * no `aoEnviar`, `c.juntar(t)` dá o texto inteiro para mandar.
  */
-export function useCampoDitado(texto: string, guardarRascunho?: (t: string) => void) {
+export function useCampoDitado(campo: RefObject<Campo | null>, texto: string, setTexto: (t: string) => void, guardarRascunho?: (t: string) => void) {
   const [parcial, setParcial] = useState<string | null>(null);
+  const ditandoRef = useRef(false);
+  const lugar = useRef<Lugar>({ ini: 0, fim: 0 });
+  // o ditado termina numa volta antiga do React: o texto de agora vem daqui
+  const atual = useRef(texto);
+  atual.current = texto;
+  // o campo em que o cursor já esteve (clicar no microfone tira o foco, mas o campo lembra a seleção)
+  const visitado = useRef<EventTarget | null>(null);
+  useEffect(() => {
+    const f = (e: FocusEvent) => { if (e.target === campo.current) visitado.current = e.target; };
+    document.addEventListener("focusin", f);
+    if (campo.current && document.activeElement === campo.current) visitado.current = campo.current;
+    return () => document.removeEventListener("focusin", f);
+  }, [campo]);
+  const por = (cursor: Lugar) => requestAnimationFrame(() => { const el = campo.current; if (!el) return; el.setSelectionRange(cursor.ini, cursor.fim); mostrarPonto(el, cursor.fim); });
+
+  const aoParcial = (t: string | null) => {
+    if (t !== null && !ditandoRef.current) {
+      const el = campo.current, fim = atual.current.length;
+      lugar.current = el && visitado.current === el ? { ini: el.selectionStart ?? fim, fim: el.selectionEnd ?? fim } : { ini: fim, fim };
+    }
+    // acabou: com texto, o `aoTexto` vem logo depois e põe o cursor no lugar dele
+    if (t === null && ditandoRef.current) por(lugar.current);
+    ditandoRef.current = t !== null;
+    setParcial(t);
+  };
+  const juntar = (t: string) => encaixarDitado(atual.current, lugar.current, t).texto;
+  const mostrado = parcial === null ? texto : juntar(parcial);
+  useEffect(() => {
+    if (parcial && campo.current) mostrarPonto(campo.current, encaixarDitado(texto, lugar.current, parcial).cursor);
+  }, [parcial, texto, campo]);
+
   // o que já saiu vai para o rascunho enquanto você fala: se o app fechar no meio, está lá ao reabrir
   const salvar = useRef(guardarRascunho);
   salvar.current = guardarRascunho;
   const ditou = useRef(false);
   useEffect(() => {
-    if (parcial) { ditou.current = true; salvar.current?.(juntarDitado(texto, parcial)); }
+    if (parcial) { ditou.current = true; salvar.current?.(mostrado); }
     else if (parcial === null && ditou.current) { ditou.current = false; salvar.current?.(texto); }
-  }, [parcial, texto]);
+  }, [parcial, texto, mostrado]);
   const controle = useRef<ControleDitado | null>(null);
   return {
     ditando: parcial !== null,
-    mostrado: parcial === null ? texto : juntarDitado(texto, parcial),
-    aoParcial: setParcial,
+    mostrado,
+    aoParcial,
     controle,
+    /** o texto do campo com o ditado no lugar dele */
+    juntar,
+    aoTexto: (t: string) => {
+      const r = encaixarDitado(atual.current, lugar.current, t);
+      setTexto(r.texto);
+      campo.current?.focus();
+      por({ ini: r.cursor, fim: r.cursor });
+    },
     /** enviar no meio do ditado: para, transcreve e manda pelo `aoEnviar` do botão. false = não estava ditando */
     enviarDitando: () => controle.current?.enviar() ?? false,
   };

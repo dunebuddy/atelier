@@ -5,7 +5,7 @@ import { bate, combinacao } from "../atalhos";
 import * as P from "../painel";
 import { janelaAtiva, rotaDe } from "../painel";
 import { abrir, avisar, guardar, ler, Rota } from "../ui";
-import { BotaoDitado, juntarDitado, useCampoDitado } from "./Ditado";
+import { BotaoDitado, useCampoDitado } from "./Ditado";
 import * as W from "../workspaces";
 
 /** Pedido que chega para a tela pelo websocket (do MCP ou do Comando). Veja ACOES_TELA em core/src/api.rs. */
@@ -109,13 +109,13 @@ interface Troca {
 export function ComandoAgente({ descricao }: { descricao: string }) {
   const [aberto, setAberto] = useState(false);
   const [texto, setTexto] = useState("");
-  const ditado = useCampoDitado(texto);
+  const caixa = useRef<HTMLTextAreaElement>(null);
+  const ditado = useCampoDitado(caixa, texto, setTexto);
   const [conversa, setConversa] = useState<Troca[]>(() => ler<Troca[]>("comando.conversa", []));
   const [agentes, setAgentes] = useState<AgenteCli[] | null>(null);
   const [agente, setAgente] = useState<string>(() => ler("comando.agente", ""));
   const [trabalhando, setTrabalhando] = useState<{ desde: number; ctl: AbortController } | null>(null);
   const [, setTique] = useState(0);
-  const caixa = useRef<HTMLTextAreaElement>(null);
   const fim = useRef<HTMLDivElement>(null);
   const abertoRef = useRef(aberto);
   abertoRef.current = aberto;
@@ -266,7 +266,7 @@ export function ComandoAgente({ descricao }: { descricao: string }) {
               onKeyDown={teclas}
               disabled={!agente}
             />
-            <BotaoDitado aoParcial={ditado.aoParcial} controle={ditado.controle} aoEnviar={(t) => enviar(juntarDitado(texto, t))} aoTexto={(t) => { setTexto((x) => (x.trim() ? `${x.trimEnd()} ${t}` : t)); caixa.current?.focus(); }} />
+            <BotaoDitado aoParcial={ditado.aoParcial} controle={ditado.controle} aoEnviar={(t) => enviar(ditado.juntar(t))} aoTexto={ditado.aoTexto} />
             <button className="btn primario" onClick={() => { if (!ditado.enviarDitando()) enviar(); }} disabled={(!ditado.ditando && !texto.trim()) || !!trabalhando || !agente}>Mandar</button>
           </div>
           <div className="comando-dica">

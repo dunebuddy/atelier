@@ -998,7 +998,7 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
   const [sel, setSel] = useState(0);
   const agente = meta.conversa.agente;
   // ditando: a caixa mostra o texto que vai saindo e fica só de leitura até o fim
-  const ditado = useCampoDitado(rascunho, (t) => guardarRascunho(meta.conversa.id, t));
+  const ditado = useCampoDitado(caixa, rascunho, setRascunho, (t) => guardarRascunho(meta.conversa.id, t));
   // a caixa cresce com o texto até o limite de linhas (Configurações → Conversa), sem passar de 60% da conversa
   useEffect(() => {
     const c = caixa.current;
@@ -1012,7 +1012,6 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
     c.style.height = "auto";
     c.style.height = `${Math.min(c.scrollHeight, max)}px`;
     c.style.overflowY = c.scrollHeight > max ? "auto" : "hidden";
-    if (ditado.ditando) c.scrollTop = c.scrollHeight;
   }, [ditado.mostrado, ditado.ditando, caixa]);
   const comandos = meta.estado.comandos ?? [];
   // "/" no começo: os comandos que o agente anuncia
@@ -1142,12 +1141,11 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
         <span style={{ flex: 1 }} />
         <SeletorModelo key={`${meta.conversa.id}-${agente}`} agente={agente} estado={meta.estado} aoFechar={focar}
           opcao={(config, valor) => mandar({ op: "opcao", config, valor })} />
-        <BotaoDitado titulo={`Ditar (${combinacao("ditar")}; segure para falar). Diga “enviar” no fim para mandar`} aoParcial={ditado.aoParcial} controle={ditado.controle} aoEnviar={(t) => enviar(rascunho.trim() ? `${rascunho.trimEnd()} ${t}` : t)} aoTexto={(t) => {
+        <BotaoDitado titulo={`Ditar (${combinacao("ditar")}; segure para falar). Diga “enviar” no fim para mandar`} aoParcial={ditado.aoParcial} controle={ditado.controle} aoEnviar={(t) => enviar(ditado.juntar(t))} aoTexto={(t) => {
           // a palavra "enviar" no fim do ditado manda a mensagem
           const m = /^(.*?)[\s,.]*\benvia(r)?[.!]?\s*$/is.exec(t);
-          const junto = (x: string) => (rascunho.trim() ? `${rascunho.trimEnd()} ${x}` : x);
-          if (m) enviar(junto(m[1]));
-          else { setRascunho(junto(t)); caixa.current?.focus(); }
+          if (m) enviar(ditado.juntar(m[1]));
+          else ditado.aoTexto(t);
         }} />
         <button className="cv-enviar" onClick={() => { if (!ditado.enviarDitando()) enviar(); }} disabled={!ditado.ditando && !rascunho.trim() && !anexos.length} title={ocupado ? "Pôr na fila (Enter)" : "Enviar (Enter)"}><ArrowRight size={16} style={{ transform: "rotate(-90deg)" }} /></button>
       </div>

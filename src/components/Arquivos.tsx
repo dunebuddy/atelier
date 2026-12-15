@@ -14,6 +14,13 @@ export async function trazerArquivos(item: Item, caminhos: string[], destino = "
   return r.copiados.map((n) => `${destino}/${n}`);
 }
 
+/** O mesmo, com o caminho inteiro de cada um (o colar no texto, que pode estar criando a pasta agora). */
+export async function trazerArquivosInteiros(id: number, caminhos: string[]): Promise<string[]> {
+  const r = await api.trazerArquivos(id, caminhos, "insumos");
+  avisar(`Copiado para insumos/: ${r.copiados.join(", ")}`);
+  return r.copiados.map((n) => `${r.pasta}/insumos/${n}`);
+}
+
 /** Arquivos da pasta do item, com "Adicionar…" (escolher no sistema). Arrastar sobre a página também funciona. */
 export function Arquivos({ item, recarga, aoMudar }: { item: Item; recarga: number; aoMudar: () => void }) {
   // o agente grava arquivos enquanto você olha: relê de tempos em tempos (só com a página à vista), ao voltar e no botão

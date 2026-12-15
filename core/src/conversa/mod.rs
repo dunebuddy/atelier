@@ -518,6 +518,35 @@ impl Ator {
         Some(p.to_string_lossy().into_owned())
     }
 
+    /// Arquivo colado sem caminho (o Windows entrega só o conteúdo): vai para `<bancada>/conversas/<id>/anexos/`, e o
+    /// anexo passa a ter o caminho, como o do clipe.
+    fn guardar_colados(&mut self, anexos: Vec<Value>) -> Vec<Value> {
+        use base64::Engine;
+        let dir = PathBuf::from(&self.bancada).join("conversas").join(self.id.to_string()).join("anexos");
+        let mut l = vec![];
+        for mut a in anexos {
+            if a["tipo"] == "arquivo" && a["base64"].is_string() {
+                let nome = a["nome"].as_str().unwrap_or("colado.bin").to_string();
+                let feito = base64::engine::general_purpose::STANDARD
+                    .decode(a["base64"].as_str().unwrap_or(""))
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| crate::pastas::gravar_em(&dir, &nome, &b).map_err(|e| e.to_string()));
+                match feito {
+                    Ok(p) => {
+                        a["caminho"] = json!(p.to_string_lossy());
+                        a.as_object_mut().map(|o| o.remove("base64"));
+                    }
+                    Err(e) => {
+                        self.aviso(&format!("Não guardei o arquivo colado {nome}: {e}"), "erro");
+                        continue;
+                    }
+                }
+            }
+            l.push(a);
+        }
+        l
+    }
+
     fn aviso(&mut self, texto: &str, nivel: &str) -> usize {
         self.corrente = None;
         self.novo_evento(json!({ "tipo": "aviso", "texto": texto, "nivel": nivel }))
@@ -804,6 +833,7 @@ impl Ator {
     async fn comando(&mut self, c: Cmd) {
         match c {
             Cmd::Enviar { texto, anexos, oculto, da_fila } => {
+                let anexos = self.guardar_colados(anexos);
                 if da_fila.is_some() && self.q(|q| q.trabalhando || q.iniciando) {
                     self.por_na_fila(texto, anexos, oculto, da_fila);
                 } else {
@@ -2085,7 +2115,8 @@ pub async fn ws(State(b): State<Banco>, Path(id): Path<i64>, headers: HeaderMap,
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
-    ws.max_message_size(64 << 20).on_upgrade(move |s| ligar(s, viva))
+    // um anexo colado vai inteiro num quadro só (o padrão do quadro é 16 MB)
+    ws.max_message_size(64 << 20).max_frame_size(64 << 20).on_upgrade(move |s| ligar(s, viva))
 }
 
 async fn ligar(socket: WebSocket, viva: Arc<Viva>) {

@@ -152,10 +152,14 @@ pub fn copiar_para(pasta: &Path, destino: &str, origens: &[String]) -> Res<Vec<S
 
 /// Grava bytes (ex.: imagem colada) em `<pasta>/insumos/<nome>` sem sobrescrever. Devolve o caminho.
 pub fn gravar_em_insumos(pasta: &Path, nome: &str, bytes: &[u8]) -> Res<std::path::PathBuf> {
-    let dir = pasta.join("insumos");
-    std::fs::create_dir_all(&dir).map_err(|e| Erro::Invalido(format!("não criei {dir:?}: {e}")))?;
+    gravar_em(&pasta.join("insumos"), nome, bytes)
+}
+
+/// Grava em `dir` (cria se faltar), com o nome limpo e sem sobrescrever o que já existe.
+pub fn gravar_em(dir: &Path, nome: &str, bytes: &[u8]) -> Res<std::path::PathBuf> {
+    std::fs::create_dir_all(dir).map_err(|e| Erro::Invalido(format!("não criei {dir:?}: {e}")))?;
     let limpo: String = nome.chars().map(|c| if c.is_alphanumeric() || ".-_ ".contains(c) { c } else { '_' }).collect();
-    let alvo = nome_livre(&dir, if limpo.trim().is_empty() { "colado.bin" } else { &limpo });
+    let alvo = nome_livre(dir, if limpo.trim().is_empty() { "colado.bin" } else { &limpo });
     std::fs::write(&alvo, bytes).map_err(|e| Erro::Invalido(format!("não gravei {alvo:?}: {e}")))?;
     Ok(alvo)
 }

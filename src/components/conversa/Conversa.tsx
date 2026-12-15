@@ -1075,12 +1075,19 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
     setAnexos([]);
   };
   const colar = (e: React.ClipboardEvent) => {
-    const c = colarEspecial(e.clipboardData, true);
+    const c = colarEspecial(e.clipboardData);
     if (!c) return;
     e.preventDefault();
-    c.then(async ({ imagens, caminhos }) => {
+    c.then(async ({ arquivos, caminhos }) => {
       const l: Anexo[] = caminhos.map((x) => ({ tipo: "arquivo", nome: x.split(/[\\/]/).pop() ?? x, caminho: x }));
-      for (const f of imagens) l.push({ tipo: "imagem", nome: !f.name || /^image\.\w+$/.test(f.name) ? "imagem colada" : f.name, mime: f.type, base64: await lerBase64(f) });
+      // vão dentro da mensagem, que tem limite; o clipe manda só o caminho
+      let soma = anexos.reduce((n, a) => n + (a.base64?.length ?? 0), 0);
+      for (const f of arquivos) {
+        soma += f.size * 4 / 3;
+        if (soma > 40 * 1024 * 1024) { falhou(new Error("Os arquivos colados passam de 30 MB. Use o clipe para anexar.")); break; }
+        const imagem = f.type.startsWith("image/");
+        l.push({ tipo: imagem ? "imagem" : "arquivo", nome: imagem && (!f.name || /^image\.\w+$/.test(f.name)) ? "imagem colada" : f.name || "arquivo colado", mime: f.type, base64: await lerBase64(f) });
+      }
       setAnexos((a) => [...a, ...l]);
     }).catch(falhou);
   };

@@ -704,13 +704,13 @@ async fn trazer_arquivos(State(b): State<Banco>, Path(id): Path<i64>, Json(d): J
     if origens.is_empty() {
         return Err(Erro::Invalido("nenhum arquivo".into()));
     }
-    let nomes = com(&b, |c| {
+    let (nomes, pasta) = com(&b, |c| {
         let pasta = crate::pastas::criar(c, std::path::Path::new(&banc.caminho), &banc.nome, id, "Paulo")?;
         let nomes = crate::pastas::copiar_para(std::path::Path::new(&pasta), &destino, &origens)?;
         db::anotar(c, id, &format!("Arquivos em {destino}/: {}", nomes.join(", ")), "Paulo")?;
-        Ok(nomes)
+        Ok((nomes, pasta))
     })?;
-    Ok(Json(json!({ "copiados": nomes })))
+    Ok(Json(json!({ "copiados": nomes, "pasta": pasta })))
 }
 
 /// Imagem (ou arquivo) colada no texto: `{ "nome": "print.png", "base64": "..." }` → `insumos/` do item.

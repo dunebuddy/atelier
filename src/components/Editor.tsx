@@ -112,6 +112,7 @@ const RE_CAMINHO = new RegExp(`(?:^|\\s)\\/(${[...DE_ARQUIVO.keys()].join("|")})
 type Opcao = { tipo: "pasta" | "arquivo" | "subir" | "doc" | "escolher"; rotulo: string; dica?: string; completa: string; especie?: string };
 
 const ehAbsoluto = (c: string) => /^([a-z]:[\\/]|[\\/])/i.test(c);
+const EH_IMAGEM = /\.(png|jpe?g|gif|webp|bmp|svg|avif|ico)$/i;
 const barra = (c: string) => c.replace(/\\/g, "/");
 /** `base` + `rel` com `..` resolvido (tudo com /). */
 function juntar(base: string, rel: string): string {
@@ -144,7 +145,7 @@ export type DocComPasta = { codigo: string; titulo: string; icone?: string; past
 export type InserirArquivos = (caminhos: string[], ponto?: { x: number; y: number }) => void;
 
 export function Editor({
-  valor, aoMudar, placeholder, aoMencao, aoColarArquivo, prompt, pasta, codigo, aoEscolherArquivo, relacionados, inserirRef, barra: comBarra, autoFoco,
+  valor, aoMudar, placeholder, aoMencao, aoColarArquivo, aoColarCaminhos, prompt, pasta, codigo, aoEscolherArquivo, relacionados, inserirRef, barra: comBarra, autoFoco,
 }: {
   /** mostra a barra de botões (negrito, listas, código, link, arquivo...) em cima do texto */
   barra?: boolean;
@@ -168,11 +169,15 @@ export function Editor({
   aoMencao?: (codigo: string) => void;
   /** recebe o arquivo colado e devolve o caminho onde ficou (ou null) */
   aoColarArquivo?: (f: File) => Promise<string | null>;
+  /** recebe os arquivos copiados no gerenciador, copia para a pasta do documento e devolve onde ficaram */
+  aoColarCaminhos?: (caminhos: string[]) => Promise<string[]>;
 }) {
   const aoMencaoRef = useRef(aoMencao);
   aoMencaoRef.current = aoMencao;
   const aoColarRef = useRef(aoColarArquivo);
   aoColarRef.current = aoColarArquivo;
+  const aoColarCaminhosRef = useRef(aoColarCaminhos);
+  aoColarCaminhosRef.current = aoColarCaminhos;
   // o menu do "/": comandos, ou (depois de "/image ") o autocomplete de caminho
   const [menu, setMenu] = useState<{ de: number; filtro: string; top: number; left: number; caminho?: { tipo: "image" | "link" | "file"; parcial: string } } | null>(null);
   const [opcoes, setOpcoes] = useState<Opcao[]>([]);
@@ -251,17 +256,19 @@ export function Editor({
       },
       handlePaste: (_view, ev) => {
         if (!aoColarRef.current) return false;
-        const arquivos = [...(ev.clipboardData?.files ?? [])];
-        const escondida = arquivos.length ? null : colarEspecial(ev.clipboardData);
-        if (!arquivos.length && !escondida) return false;
+        const especial = colarEspecial(ev.clipboardData);
+        if (!especial) return false;
         ev.preventDefault();
         (async () => {
-          for (const f of escondida ? (await escondida).imagens : arquivos) {
-            const caminho = await aoColarRef.current!(f);
+          const { arquivos, caminhos } = await especial;
+          const guardados: { caminho: string | null; imagem: boolean }[] = [];
+          for (const f of arquivos) guardados.push({ caminho: await aoColarRef.current!(f), imagem: f.type.startsWith("image/") });
+          if (caminhos.length) for (const c of (await aoColarCaminhosRef.current?.(caminhos)) ?? []) guardados.push({ caminho: c, imagem: EH_IMAGEM.test(c) });
+          for (const { caminho, imagem } of guardados) {
             if (!caminho || !editorRef.current) continue;
             // imagem colada (print, Ctrl+V) entra como imagem, com caminho relativo à pasta (insumos/...)
-            if (f.type.startsWith("image/")) {
-              const nome = caminho.split(/[\\/]/).pop() ?? f.name;
+            if (imagem) {
+              const nome = caminho.split(/[\\/]/).pop() ?? caminho;
               // o primeiro colado cria a pasta do documento, e a página ainda não recarregou: sai do próprio caminho
               pastaRef.current ??= barra(caminho).match(/^(.*)\/insumos\/[^/]+$/)?.[1];
               const p = pastaRef.current;
@@ -269,7 +276,7 @@ export function Editor({
               editorRef.current.chain().focus().insertContent({ type: "image", attrs: { src, alt: nome } }).run();
               continue;
             }
-            const nome = caminho.split(/[\\/]/).pop() ?? f.name;
+            const nome = caminho.split(/[\\/]/).pop() ?? caminho;
             const href = "file:///" + encodeURI(caminho.replace(/\\/g, "/"));
             editorRef.current.chain().focus().insertContent([{ type: "text", text: nome, marks: [{ type: "link", attrs: { href } }] }, { type: "text", text: " " }]).run();
           }
@@ -453,7 +460,7 @@ export function Editor({
       if (!e) return;
       const pos = ponto ? e.view.posAtCoords({ left: ponto.x, top: ponto.y })?.pos : undefined;
       if (pos != null) e.commands.setTextSelection(pos);
-      for (const c of caminhos) inserirArquivo(e, /\.(png|jpe?g|gif|webp|bmp|svg|avif|ico)$/i.test(c) ? "image" : "file", c);
+      for (const c of caminhos) inserirArquivo(e, EH_IMAGEM.test(c) ? "image" : "file", c);
     };
     return () => { inserirRef.current = null; };
   });

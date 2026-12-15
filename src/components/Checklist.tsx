@@ -12,7 +12,7 @@ import { lembrarResumo, useResumos } from "../resumos";
 import { abrirCodigo } from "./Mencoes";
 import { ChipItem, EscolherItem } from "./Valor";
 import { Popover, usePopover } from "./Popover";
-import { trazerArquivos } from "./Arquivos";
+import { trazerArquivos, trazerArquivosInteiros } from "./Arquivos";
 // o editor (TipTap) só carrega quando um texto do checklist é editado: import direto puxava ele na abertura do app
 const Editor = lazy(() => import("./Editor").then((m) => ({ default: m.Editor })));
 import {
@@ -1014,6 +1014,10 @@ function EditorTexto({ ctx, rotulo, valor, placeholder, aoMudar }: {
           const caminhos = Array.isArray(r) ? r : typeof r === "string" ? [r] : [];
           const copiados = await trazerArquivos(await api.item(it.id), caminhos);
           return copiados.map((c) => relativo(pasta, juntar(dono.pasta, c)));
+        }}
+        aoColarCaminhos={async (caminhos) => {
+          const it = await itemDono();
+          return it ? trazerArquivosInteiros(it.id, caminhos) : [];
         }}
         aoColarArquivo={async (f) => {
           const it = await itemDono();

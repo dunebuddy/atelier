@@ -2,7 +2,8 @@
 // há uma imagem na área de transferência; a imagem só sai pelo navigator.clipboard.read(). E, com arquivos copiados no
 // gerenciador, ele esconde o caminho: quem lê é o app (comando arquivos_copiados).
 
-export interface Colado { imagens: File[]; caminhos: string[] }
+/** `arquivos`: o conteúdo (imagem e, no Windows, qualquer arquivo); `caminhos`: os arquivos copiados no Linux. */
+export interface Colado { arquivos: File[]; caminhos: string[] }
 
 /** Só uma imagem em HTML (o que o navegador copia junto da imagem), sem texto nenhum. */
 function soImagem(html: string) {
@@ -28,24 +29,22 @@ async function lerImagens(): Promise<File[]> {
 }
 
 /**
- * O que colar além de texto: imagens e, com `arquivos`, os caminhos dos arquivos copiados no gerenciador. null: é texto,
- * segue o colar normal. Tem de ser chamada dentro do evento (depois dele a área de transferência fecha). A promessa
+ * O que colar além de texto: imagens e os arquivos copiados no gerenciador. null: é texto, segue o colar normal. Tem de ser chamada dentro do evento (depois dele a área de transferência fecha). A promessa
  * falha com um motivo para mostrar.
  */
-export function colarEspecial(d: DataTransfer | null, arquivos = false): Promise<Colado> | null {
+export function colarEspecial(d: DataTransfer | null): Promise<Colado> | null {
   if (!d) return null;
-  const imagens = [...d.files].filter((f) => f.type.startsWith("image/"));
-  if (imagens.length) return Promise.resolve({ imagens, caminhos: [] });
+  if (d.files.length) return Promise.resolve({ arquivos: [...d.files], caminhos: [] });
   // endereço de arquivo: o tipo aparece, o valor vem vazio (link de site vem com o valor)
-  if (arquivos && d.types.includes("text/uri-list") && !d.getData("text/uri-list")) {
+  if (d.types.includes("text/uri-list") && !d.getData("text/uri-list")) {
     return import("@tauri-apps/api/core").then(({ invoke }) => invoke<string[]>("arquivos_copiados")).then((caminhos) => {
       if (!caminhos.length) throw new Error("Não consegui ler os arquivos copiados. Use o clipe para anexar.");
-      return { imagens: [], caminhos };
+      return { arquivos: [], caminhos };
     });
   }
   if (!imagemEscondida(d)) return null;
   return lerImagens().then(
-    (l) => { if (!l.length) throw new Error("Não há texto nem imagem para colar."); return { imagens: l, caminhos: [] }; },
+    (l) => { if (!l.length) throw new Error("Não há texto nem imagem para colar."); return { arquivos: l, caminhos: [] }; },
     (e) => { throw new Error(`Não consegui ler a imagem copiada (${e instanceof Error ? e.message : e}).`); },
   );
 }

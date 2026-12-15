@@ -313,7 +313,7 @@ export const api = {
   restaurarPasta: (id: number) => req<{ restaurada: boolean; arquivos?: number }>("POST", `/itens/${id}/restaurar-pasta`),
   arquivos: (id: number) => req<Arquivo[]>("GET", `/itens/${id}/arquivos`),
   trazerArquivos: (id: number, caminhos: string[], destino = "insumos") =>
-    req<{ copiados: string[] }>("POST", `/itens/${id}/arquivos`, { caminhos, destino }),
+    req<{ copiados: string[]; pasta: string }>("POST", `/itens/${id}/arquivos`, { caminhos, destino }),
   abrirArquivo: (caminho: string) => req("POST", "/abrir-arquivo", { caminho }),
   abrirUrl: (url: string) => req("POST", "/abrir-url", { url }),
   explorar: (caminho: string) => req<{ caminho: string; pai: string | null; entradas: Entrada[] }>("GET", `/explorar?caminho=${encodeURIComponent(caminho)}`),

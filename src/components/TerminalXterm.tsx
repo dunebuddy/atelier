@@ -7,9 +7,10 @@ import { bate, doPainel } from "../atalhos";
 import { atender, estadoDaSessao, marcarAgente, sessaoEmFoco } from "../agentes";
 import { BANCADA_DA_JANELA } from "../janela";
 import { usarLarguras } from "../larguras";
-import { imagemEscondida } from "../colar";
+import { colarEspecial, imagemEscondida } from "../colar";
 import { fonteEmbutidaPronta, lerFonteTerminal, pilhaDeFontes } from "../fonteTerminal";
 import { abrirLinkDoTerminal } from "../linkTerminal";
+import { falhou } from "../ui";
 
 // O terminal em si (xterm ligado ao processo pelo WebSocket). Fica num arquivo à parte para ser carregado só quando
 // o primeiro terminal abre (ver TerminalJanela em Terminal.tsx).
@@ -100,6 +101,15 @@ export function TerminalXterm({ aba, visivel }: { aba: Aba; visivel: boolean; ao
     const colar = (e: ClipboardEvent) => {
       const d = e.clipboardData;
       if (!d || d.getData("text/plain")) return;
+      // arquivos copiados no gerenciador: cola os caminhos, com aspas onde precisa (como arrastar para um terminal)
+      if (d.types.includes("text/uri-list")) {
+        const c = colarEspecial(d);
+        if (!c) return;
+        e.preventDefault();
+        e.stopPropagation();
+        c.then(({ caminhos }) => !morto && caminhos.length && term.paste(caminhos.map((x) => (/^[\w./+:@%-]+$/.test(x) ? x : `'${x.replace(/'/g, "'\\''")}'`)).join(" ") + " ")).catch(falhou);
+        return;
+      }
       if (![...d.items].some((i) => i.kind === "file" && i.type.startsWith("image/")) && !imagemEscondida(d)) return;
       e.preventDefault();
       e.stopPropagation();

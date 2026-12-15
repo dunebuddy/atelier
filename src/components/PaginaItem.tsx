@@ -12,7 +12,7 @@ import { Historico } from "./Historico";
 import { abrirCodigo, ComMencoes } from "./Mencoes";
 import { abrirTerminalEmbutido, MenuPasta } from "./MenuPasta";
 import { ListaCurta, Relacoes } from "./Relacoes";
-import { Arquivos, trazerArquivos } from "./Arquivos";
+import { Arquivos, trazerArquivos, trazerArquivosInteiros } from "./Arquivos";
 import { abrirExplorador } from "./Explorador";
 import { Popover, usePopover } from "./Popover";
 import { AdicionarProp, BotaoAdicionarProp, MenuProp } from "./Propriedades";
@@ -417,6 +417,12 @@ export function PaginaItem({
                 return docs.filter((d): d is Item => !!d?.pasta).map((d): DocComPasta => ({
                   codigo: d.codigo, titulo: d.titulo, pasta: d.pasta!, icone: esquema.tipos.find((t) => t.id === d.tipo_id)?.icone,
                 }));
+              }}
+              aoColarCaminhos={async (caminhos) => {
+                const l = await trazerArquivosInteiros(item.id, caminhos);
+                setRecargaArquivos((n) => n + 1);
+                if (!item.pasta) carregar();
+                return l;
               }}
               aoColarArquivo={async (f) => {
                 try {

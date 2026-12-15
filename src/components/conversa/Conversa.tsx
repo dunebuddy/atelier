@@ -80,7 +80,11 @@ interface Estado extends EstadoOpcoes {
   planejar?: boolean;
 }
 interface InfoConversa { id: number; item_id: number | null; titulo: string; agente: AgenteId; cwd: string | null; yolo: boolean; arquivada: boolean }
-interface Meta { conversa: InfoConversa; estado: Estado; trabalhando: boolean; iniciando: boolean; fila: { texto: string }[] }
+interface Meta { conversa: InfoConversa; estado: Estado; trabalhando: boolean; iniciando: boolean; fila: NaFila[] }
+/** Uma mensagem que espera a vez. `oculto`: é do atelier, não de quem escreve. */
+interface NaFila { id: number; texto: string; anexos?: Anexo[]; oculto?: boolean }
+/** O que a conversa avisa fora do fio: o fim de um turno, ou a mensagem que saiu da fila para edição. */
+interface AvisoWs { op: string; motivo?: string; quem?: string; mensagem?: NaFila }
 
 interface Resumo extends InfoConversa {
   atualizada_em: string; mensagens: number; trabalhando?: boolean;
@@ -135,7 +139,7 @@ function useConversa(id: number) {
   const [conectado, setConectado] = useState(false);
   const [apagada, setApagada] = useState(false);
   const ws = useRef<WebSocket | null>(null);
-  const ouvintes = useRef(new Set<(d: { op: string; motivo?: string }) => void>());
+  const ouvintes = useRef(new Set<(d: AvisoWs) => void>());
   useEffect(() => {
     let vivo = true;
     let espera = 500;
@@ -154,7 +158,7 @@ function useConversa(id: number) {
           case "atrasou": s.close(); break;
           case "apagada": setApagada(true); vivo = false; s.close(); break;
         }
-        if (d.op === "fim") ouvintes.current.forEach((f) => f(d));
+        if (d.op === "fim" || d.op === "editar_da_fila") ouvintes.current.forEach((f) => f(d));
       };
       s.onclose = () => {
         setConectado(false);
@@ -990,8 +994,8 @@ const MODOS: OpcaoModo[] = [
   { valor: "planejar", nome: "Planejar", nota: "Planeja e espera o seu ok", icone: <ListChecks size={13} />, cor: "purple" },
 ];
 
-function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
-  meta: Meta; mandar: (d: Record<string, unknown>) => void; rascunho: string; setRascunho: (t: string) => void;
+function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
+  meta: Meta; ouvintes: Set<(d: AvisoWs) => void>; mandar: (d: Record<string, unknown>) => void; rascunho: string; setRascunho: (t: string) => void;
   caixa: React.RefObject<HTMLTextAreaElement | null>;
 }) {
   const [anexos, setAnexos] = useState<Anexo[]>([]);
@@ -1040,12 +1044,33 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
     requestAnimationFrame(() => { caixa.current?.focus(); caixa.current?.setSelectionRange(pos, pos); setCursor(pos); });
     setSel(0);
   };
+  // editar uma da fila: o núcleo tira ela de lá e devolve para cá; `daFila` guarda o lugar dela até mandar de novo
+  const daFila = useRef<number | null>(null);
+  const eu = useRef(Math.random().toString(36).slice(2));
+  const vazio = !rascunho && !anexos.length && !ditado.ditando;
+  const editarDaFila = (id: number) => { if (vazio) mandar({ op: "tirar_da_fila", id, editar: eu.current }); };
+  const receber = useRef<(m: NaFila) => void>(() => {});
+  receber.current = (m) => {
+    daFila.current = m.id;
+    // o que foi digitado enquanto ela vinha continua, embaixo
+    const t = rascunho ? `${m.texto}\n${rascunho}` : m.texto;
+    setRascunho(t);
+    // o arquivo citado com @ volta a depender da citação: tirou do texto, não vai
+    setAnexos((a) => [...(m.anexos ?? []).map((x) => (x.tipo === "arquivo" && m.texto.includes(`@${x.nome}`) ? { ...x, mencao: `@${x.nome}` } : x)), ...a]);
+    requestAnimationFrame(() => { const c = caixa.current; c?.focus(); c?.setSelectionRange(m.texto.length, m.texto.length); setCursor(m.texto.length); setSemMencao(true); });
+  };
+  useEffect(() => {
+    const f = (d: AvisoWs) => { if (d.op === "editar_da_fila" && d.quem === eu.current && d.mensagem) receber.current(d.mensagem); };
+    ouvintes.add(f);
+    return () => { ouvintes.delete(f); };
+  }, [ouvintes]);
   const enviar = (texto = rascunho) => {
     const t = texto.trim();
     if (!t && !anexos.length) return;
     // o arquivo citado com @ que saiu do texto não vai
     const vao = anexos.filter((a) => !a.mencao || t.includes(a.mencao)).map(({ mencao: _m, ...a }) => a);
-    mandar({ op: "enviar", texto: t, anexos: vao });
+    mandar({ op: "enviar", texto: t, anexos: vao, ...(daFila.current != null ? { da_fila: daFila.current } : {}) });
+    daFila.current = null;
     setRascunho("");
     setAnexos([]);
   };
@@ -1067,6 +1092,8 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
   const ocupado = meta.trabalhando || meta.iniciando;
   const focar = () => caixa.current?.focus();
   return (
+    <>
+    <Fila meta={meta} mandar={mandar} editar={editarDaFila} podeEditar={vazio} />
     <div className={`cv-compositor${p > 0.9 ? " cheio" : ""}`} data-ditado>
       {listaAberta && (
         <div className="cv-sugestoes cv-mencoes">
@@ -1100,7 +1127,7 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
       )}
       <textarea
         ref={caixa} rows={2} value={ditado.mostrado} readOnly={ditado.ditando} className={ditado.ditando ? "ditando" : undefined} onPaste={colar}
-        onChange={(e) => { setRascunho(e.target.value); setSel(0); setCursor(e.target.selectionStart); setSemMencao(false); }}
+        onChange={(e) => { if (!e.target.value) daFila.current = null; setRascunho(e.target.value); setSel(0); setCursor(e.target.selectionStart); setSemMencao(false); }}
         onSelect={(e) => setCursor((e.target as HTMLTextAreaElement).selectionStart)}
         placeholder={ocupado ? `Escreva: vai para a fila do ${nomeDo(agente)}…` : `Fale com o ${nomeDo(agente)}…  ( / comandos, @ arquivos e documentos )`}
         onKeyDown={(e) => {
@@ -1113,6 +1140,9 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
           }
           if (sugestoes.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) { e.preventDefault(); setSel((s) => (s + (e.key === "ArrowDown" ? 1 : -1) + sugestoes.length) % sugestoes.length); return; }
           if (sugestoes.length && e.key === "Tab") { e.preventDefault(); setRascunho(`/${sugestoes[sel].nome} `); return; }
+          // ↑ com a caixa vazia: a última da fila volta para edição
+          const ultima = e.key === "ArrowUp" && vazio && !e.shiftKey && !e.ctrlKey && !e.altKey ? meta.fila.filter((m) => !m.oculto).pop() : undefined;
+          if (ultima) { e.preventDefault(); editarDaFila(ultima.id); return; }
           if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); enviar(); }
           if (e.key === "Escape" && ocupado && !rascunho) { e.preventDefault(); mandar({ op: "parar" }); }
         }}
@@ -1150,6 +1180,7 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
         <button className="cv-enviar" onClick={() => { if (!ditado.enviarDitando()) enviar(); }} disabled={!ditado.ditando && !rascunho.trim() && !anexos.length} title={ocupado ? "Pôr na fila (Enter)" : "Enviar (Enter)"}><ArrowRight size={16} style={{ transform: "rotate(-90deg)" }} /></button>
       </div>
     </div>
+    </>
   );
 }
 
@@ -1163,15 +1194,16 @@ function OrigemComando({ origem, agente }: { origem?: string; agente: AgenteId }
   );
 }
 
-function Fila({ meta, mandar }: { meta: Meta; mandar: (d: Record<string, unknown>) => void }) {
+function Fila({ meta, mandar, editar, podeEditar }: { meta: Meta; mandar: (d: Record<string, unknown>) => void; editar: (id: number) => void; podeEditar: boolean }) {
   if (!meta.fila.length) return null;
   return (
     <div className="cv-fila">
-      {meta.fila.map((m, i) => (
-        <div key={i} className="cv-fila-item">
+      {meta.fila.map((m) => (
+        <div key={m.id} className="cv-fila-item">
           <History size={12} /> <span className="texto">{m.texto}</span>
-          <button onClick={() => mandar({ op: "enviar_agora", i })} title="Para o que o agente está fazendo e manda esta agora">enviar agora</button>
-          <button onClick={() => mandar({ op: "tirar_da_fila", i })} title="Tirar da fila"><X size={12} /></button>
+          {!m.oculto && <button disabled={!podeEditar} onClick={() => editar(m.id)} title={podeEditar ? "Voltar para a caixa e editar (↑ com a caixa vazia traz a última)" : "Para editar esta, esvazie a caixa de texto antes"}><Pencil size={12} /></button>}
+          <button onClick={() => mandar({ op: "enviar_agora", id: m.id })} title="Para o que o agente está fazendo e manda esta agora">enviar agora</button>
+          <button onClick={() => mandar({ op: "tirar_da_fila", id: m.id })} title="Tirar da fila"><X size={12} /></button>
         </div>
       ))}
     </div>
@@ -1393,9 +1425,9 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   const metaRef = useRef(meta);
   metaRef.current = meta;
   useEffect(() => {
-    const f = (d: { op: string; motivo?: string }) => {
+    const f = (d: AvisoWs) => {
       const m = metaRef.current;
-      if (!m || (visivelRef.current && document.hasFocus())) return;
+      if (d.op !== "fim" || !m || (visivelRef.current && document.hasFocus())) return;
       const nome = nomeDo(m.conversa.agente);
       const msg = d.motivo === "pergunta" || d.motivo === "permissao" ? `${nome} está esperando você.` : d.motivo === "erro" ? `${nome} parou com erro.` : `${nome} terminou.`;
       notificar({ msg, nivel: d.motivo === "erro" ? "erro" : d.motivo === "pergunta" || d.motivo === "permissao" ? "aviso" : "info", assunto: "agente", de: m.conversa.titulo || "Conversa", rota: { v: "conversa", id } });
@@ -1519,8 +1551,7 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
                 <button className="cv-botao" onClick={() => mandar({ op: "executar_plano" })}><Check size={13} /> Executar o plano</button>
               </div>
             )}
-            <Fila meta={meta} mandar={mandar} />
-            <Compositor meta={meta} mandar={mandar} rascunho={rascunho} setRascunho={setRascunho} caixa={caixa} />
+            <Compositor meta={meta} mandar={mandar} ouvintes={ouvintes} rascunho={rascunho} setRascunho={setRascunho} caixa={caixa} />
             {meta.conversa.cwd && (
               <div className="cv-rodape" title={meta.conversa.cwd}>
                 <Wrench size={11} /> <span>MCP do atelier ligado · pasta: {meta.conversa.cwd.replace(/^\/home\/[^/]+|^[A-Za-z]:\\Users\\[^\\]+/, "~")}</span>

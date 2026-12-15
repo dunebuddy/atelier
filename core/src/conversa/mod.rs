@@ -49,7 +49,26 @@ struct Quadro {
     eventos: Vec<Value>,
     trabalhando: bool,
     iniciando: bool,
+    /// as mensagens que esperam a vez; cada uma com um `id` que cresce (o lugar muda quando a fila anda, o id não)
     fila: Vec<Value>,
+    proximo_id: u64,
+    /// o maior id que já saiu da fila para o agente
+    fila_passou: u64,
+}
+
+/// Põe a mensagem na fila. Uma que saiu para edição volta com o `id` que tinha, para o mesmo lugar; se a fila já passou
+/// dele, vai para o fim.
+fn entrar_na_fila(fila: &mut Vec<Value>, proximo_id: &mut u64, passou: u64, mut m: Value, era: Option<u64>) {
+    let id_de = |v: &Value| v["id"].as_u64().unwrap_or(0);
+    if let Some(id) = era.filter(|id| *id > passou && *id < *proximo_id && !fila.iter().any(|v| id_de(v) == *id)) {
+        m["id"] = json!(id);
+        let i = fila.iter().position(|v| id_de(v) > id).unwrap_or(fila.len());
+        fila.insert(i, m);
+    } else {
+        m["id"] = json!(*proximo_id);
+        *proximo_id += 1;
+        fila.push(m);
+    }
 }
 
 impl Quadro {
@@ -110,7 +129,7 @@ fn obter(bancada: &str, id: i64) -> Result<Arc<Viva>, Erro> {
     let viva = Arc::new(Viva {
         cmd: tx,
         saida: broadcast::channel(1024).0,
-        quadro: Mutex::new(Quadro { linha, eventos, trabalhando: false, iniciando: false, fila: vec![] }),
+        quadro: Mutex::new(Quadro { linha, eventos, trabalhando: false, iniciando: false, fila: vec![], proximo_id: 1, fila_passou: 0 }),
     });
     vivas.insert((chave(bancada), id), viva.clone());
     let ator = Ator::novo(viva.clone(), conn, bancada.to_string(), id);
@@ -119,14 +138,16 @@ fn obter(bancada: &str, id: i64) -> Result<Arc<Viva>, Erro> {
 }
 
 pub enum Cmd {
-    Enviar { texto: String, anexos: Vec<Value>, oculto: bool },
+    /// `da_fila`: a mensagem saiu da fila para edição, com este id, e volta para o lugar dela
+    Enviar { texto: String, anexos: Vec<Value>, oculto: bool, da_fila: Option<u64> },
     Parar,
     Trocar { agente: String },
     Compactar,
     Responder { evento: usize, valor: Value },
     Permissao { evento: usize, opcao: String },
     Opcao { config: String, valor: Value },
-    TirarDaFila { i: usize },
+    /// `editar`: devolve a mensagem a quem pediu (o valor identifica a tela), para a caixa de texto
+    TirarDaFila { id: u64, editar: Option<String> },
     /// o Paulo respondeu num componente (botão, formulário): trava ele
     Usado { evento: usize },
     /// desfazer as mudanças de arquivo do turno que começa na mensagem `evento` (None = a conversa toda), só de
@@ -143,7 +164,7 @@ pub enum Cmd {
     Planejar { ligar: bool },
     /// sai do Planejar e manda o agente executar o plano que fez
     ExecutarPlano,
-    EnviarAgora { i: usize },
+    EnviarAgora { id: u64 },
     Mudou,
     Ferramenta { nome: String, args: Value, resp: oneshot::Sender<Result<Value, String>> },
     Fechar,
@@ -781,7 +802,13 @@ impl Ator {
 
     async fn comando(&mut self, c: Cmd) {
         match c {
-            Cmd::Enviar { texto, anexos, oculto } => self.enviar(texto, anexos, oculto).await,
+            Cmd::Enviar { texto, anexos, oculto, da_fila } => {
+                if da_fila.is_some() && self.q(|q| q.trabalhando || q.iniciando) {
+                    self.por_na_fila(texto, anexos, oculto, da_fila);
+                } else {
+                    self.enviar(texto, anexos, oculto).await;
+                }
+            }
             Cmd::Parar => self.parar().await,
             Cmd::Trocar { agente } => self.trocar(agente).await,
             Cmd::Compactar => {
@@ -869,14 +896,20 @@ impl Ator {
                 self.enviar("Plano aprovado: pode executar.".into(), vec![], false).await;
             }
             Cmd::Desfazer { evento, caminho } => self.desfazer(evento, caminho),
-            Cmd::TirarDaFila { i } => {
-                self.q(|q| if i < q.fila.len() { q.fila.remove(i); });
+            Cmd::TirarDaFila { id, editar } => {
+                let m = self.q(|q| q.fila.iter().position(|v| v["id"] == id).map(|i| q.fila.remove(i)));
                 self.meta();
+                // se o agente pegou a mensagem antes, não há o que devolver: ela já foi
+                if let (Some(m), Some(quem)) = (m, editar) {
+                    self.mandar(json!({ "op": "editar_da_fila", "quem": quem, "mensagem": m }));
+                }
             }
-            Cmd::EnviarAgora { i } => {
-                let m = self.q(|q| (i < q.fila.len()).then(|| q.fila.remove(i)));
-                if let Some(m) = m {
-                    // interrompe o turno atual e manda esta na frente
+            Cmd::EnviarAgora { id } => {
+                let m = self.q(|q| q.fila.iter().position(|v| v["id"] == id).map(|i| q.fila.remove(i)));
+                if let Some(mut m) = m {
+                    // interrompe o turno atual e manda esta na frente; sem id, porque furou a fila: as outras não
+                    // ficaram para trás (`fila_passou`)
+                    m["id"] = json!(0);
                     self.q(|q| q.fila.insert(0, m));
                     self.parar().await;
                 }
@@ -896,10 +929,15 @@ impl Ator {
         }
     }
 
+    fn por_na_fila(&mut self, texto: String, anexos: Vec<Value>, oculto: bool, era: Option<u64>) {
+        let m = json!({ "texto": texto, "anexos": anexos, "oculto": oculto });
+        self.q(|q| entrar_na_fila(&mut q.fila, &mut q.proximo_id, q.fila_passou, m, era));
+        self.meta();
+    }
+
     async fn enviar(&mut self, texto: String, anexos: Vec<Value>, oculto: bool) {
         if self.q(|q| q.trabalhando || q.iniciando) {
-            self.q(|q| q.fila.push(json!({ "texto": texto, "anexos": anexos, "oculto": oculto })));
-            self.meta();
+            self.por_na_fila(texto, anexos, oculto, None);
             return;
         }
         let agente = self.q(|q| q.linha.agente.clone());
@@ -1097,6 +1135,7 @@ impl Ator {
         self.gravar();
         let proxima = self.q(|q| (!q.fila.is_empty()).then(|| q.fila.remove(0)));
         if let Some(m) = proxima {
+            self.q(|q| q.fila_passou = q.fila_passou.max(m["id"].as_u64().unwrap_or(0)));
             let anexos = m["anexos"].as_array().cloned().unwrap_or_default();
             let oculto = m["oculto"].as_bool().unwrap_or(false);
             Box::pin(self.enviar(m["texto"].as_str().unwrap_or("").to_string(), anexos, oculto)).await;
@@ -2088,6 +2127,7 @@ async fn ligar(socket: WebSocket, viva: Arc<Viva>) {
                 texto: d["texto"].as_str().unwrap_or("").to_string(),
                 anexos: d["anexos"].as_array().cloned().unwrap_or_default(),
                 oculto: false,
+                da_fila: d["da_fila"].as_u64(),
             },
             "parar" => Cmd::Parar,
             "trocar" => Cmd::Trocar { agente: d["agente"].as_str().unwrap_or("").to_string() },
@@ -2095,7 +2135,7 @@ async fn ligar(socket: WebSocket, viva: Arc<Viva>) {
             "responder" => Cmd::Responder { evento: i("evento"), valor: d["valor"].clone() },
             "permissao" => Cmd::Permissao { evento: i("evento"), opcao: d["opcao"].as_str().unwrap_or("").to_string() },
             "opcao" => Cmd::Opcao { config: d["config"].as_str().unwrap_or("").to_string(), valor: d["valor"].clone() },
-            "tirar_da_fila" => Cmd::TirarDaFila { i: i("i") },
+            "tirar_da_fila" => Cmd::TirarDaFila { id: d["id"].as_u64().unwrap_or(0), editar: d["editar"].as_str().map(String::from) },
             "usado" => Cmd::Usado { evento: i("evento") },
             "formulario" => Cmd::Formulario {
                 evento: i("evento"),
@@ -2110,7 +2150,7 @@ async fn ligar(socket: WebSocket, viva: Arc<Viva>) {
                 evento: d["evento"].as_u64().map(|x| x as usize),
                 caminho: d["caminho"].as_str().map(String::from),
             },
-            "enviar_agora" => Cmd::EnviarAgora { i: i("i") },
+            "enviar_agora" => Cmd::EnviarAgora { id: d["id"].as_u64().unwrap_or(0) },
             _ => continue,
         };
         if viva.cmd.send(c).is_err() {
@@ -2118,6 +2158,38 @@ async fn ligar(socket: WebSocket, viva: Arc<Viva>) {
         }
     }
     envio.abort();
+}
+
+#[cfg(test)]
+mod testes_fila {
+    use super::*;
+
+    fn textos(f: &[Value]) -> Vec<&str> {
+        f.iter().map(|v| v["texto"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn a_editada_volta_para_o_lugar() {
+        let (mut f, mut prox) = (vec![], 1);
+        for t in ["a", "b", "c"] {
+            entrar_na_fila(&mut f, &mut prox, 0, json!({ "texto": t }), None);
+        }
+        let b = f.remove(1);
+        entrar_na_fila(&mut f, &mut prox, 0, json!({ "texto": "b2" }), b["id"].as_u64());
+        assert_eq!(textos(&f), ["a", "b2", "c"]);
+        // a fila andou além dela: entra no fim, com id novo
+        let a = f.remove(0);
+        let passou = f.remove(0)["id"].as_u64().unwrap();
+        entrar_na_fila(&mut f, &mut prox, passou, json!({ "texto": "a2" }), a["id"].as_u64());
+        assert_eq!(textos(&f), ["c", "a2"]);
+        // id repetido ou inventado não fura a fila
+        let c = f[0]["id"].as_u64();
+        entrar_na_fila(&mut f, &mut prox, passou, json!({ "texto": "x" }), c);
+        entrar_na_fila(&mut f, &mut prox, passou, json!({ "texto": "y" }), Some(999));
+        assert_eq!(textos(&f), ["c", "a2", "x", "y"]);
+        let ids: std::collections::HashSet<u64> = f.iter().map(|v| v["id"].as_u64().unwrap()).collect();
+        assert_eq!(ids.len(), f.len());
+    }
 }
 
 #[cfg(test)]

@@ -7,6 +7,10 @@ pelo Paulo (o "á" no Fedora, a lista antiga de conferir no uso, o MCP no Comand
 faz sob demanda).
 
 ## Feito
+- **0.2.50** (2026-12-14):
+  - Ditado: o Nemotron funciona no Linux. Ele roda no núcleo do app (onnxruntime nativo, vários núcleos do
+    processador), porque a tela do Linux não tem placa de vídeo nem threads; o núcleo baixa o modelo e o onnxruntime
+    oficial. No Windows nada muda. (#26)
 - **0.2.49** (2026-12-14):
   - Ditado: enviar no meio da gravação (Enter ou o botão) para, transcreve e manda. (#25)
   - Ditado: o Nemotron guarda o modelo onde der (o Linux não tem OPFS); sem placa de vídeo (WebGPU) o download fica

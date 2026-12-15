@@ -1091,4 +1091,28 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
   ponta no WebKitGTK 2.54: baixou pela API (o onnxruntime junto), carregou em 2 s, o parcial saiu enquanto o
   áudio chegava (250–390 ms por pedaço, servidor de teste em debug).
 - Exemplo para medir: `cargo run --release -p atelier-core --example nemotron -- <pasta> <audio.f32>`.
-- Parada: na master, sem versão.
+- Parada: saiu na **0.2.50** (gerada com o ok do Paulo antes de ele dormir; o computador foi desligado com o CI rodando).
+
+### Para explicar ao Paulo (ele vai perguntar "por quê" no dia seguinte)
+Em palavras simples, a história do Nemotron no Linux (2026-12-14, à noite):
+1. **O erro do download** ("navigator.storage.getDirectory"): o Nemotron guardava o modelo num "disco privado do
+   navegador" (OPFS). A tela do app no Linux é o WebKitGTK, o navegador do GNOME, que não tem isso. O Parakeet
+   guarda em outro lugar (IndexedDB), que o WebKitGTK tem; por isso o Parakeet baixava e o Nemotron não. A 0.2.49
+   passou o Nemotron a guardar no IndexedDB quando o OPFS não existe.
+2. **Por que mesmo baixado não dava para usar**: o Nemotron foi feito para rodar na placa de vídeo (WebGPU), e o
+   WebKitGTK também não tem WebGPU nem deixa usar mais de um núcleo do processador. Medido aqui: 6 a 7 s para cada
+   meio segundo de fala (13 vezes mais lento que falar). O aviso "WebGPU não suportado" que o Paulo viu era isso: a
+   placa falhava e ele caía para o processador. Por isso a 0.2.49 bloqueou o download no Linux, com o motivo.
+3. **A solução (0.2.50, #26)**: rodar o Nemotron fora da tela, no núcleo do app (Rust), com o onnxruntime de
+   verdade, usando vários núcleos. A tela só manda o áudio e recebe o texto. Medido: 200 a 400 ms por meio segundo de
+   fala (rápido o bastante; com 2 núcleos fica no limite). Testado de ponta a ponta no mesmo WebKitGTK do app, com
+   uma gravação de voz real (em inglês: a voz sintética do espeak não é reconhecida nem pelo código antigo).
+4. **O tropeço no caminho**: a primeira versão colava o onnxruntime dentro do app, mas o pré-compilado do crate só
+   funciona em Linux novo (glibc 2.38); o app é montado num Ubuntu 22.04 (para rodar em qualquer distro) e não
+   compilou lá. Troquei para o onnxruntime oficial da Microsoft (feito para Linux antigo, glibc 2.28), que o app
+   baixa junto com o modelo (~35 MB a mais no download) e carrega na hora. Conferido: compila no Windows e no
+   Ubuntu 22.04.
+5. **O que o Paulo faz**: atualizar para a 0.2.50, Configurações → Ditado → Baixar o Nemotron (agora o núcleo baixa,
+   ~825 MB com o onnxruntime), escolher e ditar. O texto aparece no campo enquanto fala.
+6. **O que não foi testado**: português falado de verdade (só a gravação em inglês) e o AppImage da 0.2.50 em
+   si (o CI monta; o teste foi com o servidor de teste no mesmo WebKitGTK). No Windows nada muda (lá tem WebGPU).

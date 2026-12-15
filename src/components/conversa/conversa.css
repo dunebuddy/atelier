@@ -496,3 +496,9 @@
 /* pouco espaço: os modos viram ícone, depois some o nível */
 @container cvchat (max-width: 520px) { .cvo-nome, .cvo-seta { display: none; } }
 @container cvchat (max-width: 440px) { .cvm-nivel { display: none; } }
+
+/* ---------- descer até o fim: flutua sobre o fio, encostado no que houver acima da caixa ---------- */
+.cv-descer { position: relative; height: 0; z-index: 5; }
+.cv-descer button { position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; color: var(--texto-2); background: var(--bg-elev); border: 1px solid var(--borda-forte); box-shadow: var(--sombra); }
+.cv-descer button:hover { color: var(--texto); border-color: var(--acento); }
+.cv-descer i { position: absolute; top: -1px; right: -1px; width: 9px; height: 9px; border-radius: 50%; background: var(--acento); box-shadow: 0 0 0 2px var(--bg); }

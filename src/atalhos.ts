@@ -34,6 +34,7 @@ export const ATALHOS: DefAtalho[] = [
   { id: "zoom-normal", nome: "Letra no tamanho normal", grupo: "Geral", padrao: "Ctrl+0", tags: "zoom voltar fonte tamanho padrão" },
   { id: "voltar", nome: "Voltar na janela com o foco", grupo: "Navegação", padrao: "Alt+←", tags: "anterior histórico back" },
   { id: "avancar", nome: "Avançar na janela com o foco", grupo: "Navegação", padrao: "Alt+→", tags: "próximo histórico forward" },
+  { id: "fim-da-conversa", nome: "Conversa: descer até o fim", grupo: "Navegação", padrao: "Ctrl+Alt+End", tags: "chat rolar final última mensagem agente voltar embaixo" },
   { id: "fechar-janela", nome: "Fechar a janela com o foco", grupo: "Painel de trabalho", padrao: "Ctrl+W", tags: "fechar aba sair" },
   { id: "proxima-janela", nome: "Próxima janela da metade", grupo: "Painel de trabalho", padrao: "Ctrl+Tab", extras: ["Ctrl+PgDn"], tags: "próxima aba trocar janela seguinte" },
   { id: "janela-anterior", nome: "Janela anterior da metade", grupo: "Painel de trabalho", padrao: "Ctrl+Shift+Tab", extras: ["Ctrl+PgUp"], tags: "aba anterior trocar janela" },

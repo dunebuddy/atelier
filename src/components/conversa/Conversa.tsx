@@ -5,7 +5,7 @@
 import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { marked } from "marked";
 import {
-  Archive, ArrowDownToLine, ArrowRight, FolderOpen, Hash, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, CircleDot, Copy, Download, FileText, GitBranch,
+  Archive, ArrowDown, ArrowDownToLine, ArrowRight, FolderOpen, Hash, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, CircleDot, Copy, Download, FileText, GitBranch,
   Globe, Hammer, History, ListChecks, Loader2, MessageSquarePlus, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
   PanelRight, PanelRightDashed, Paperclip, AtSign, Slash, Package, Puzzle, Plug, Pencil, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Undo2, Wrench,
   X, Zap,
@@ -19,7 +19,7 @@ import { atender } from "../../agentes";
 import { abrir, avisar, falhou, ler, lerBase64, quando } from "../../ui";
 import { BotaoDitado, useCampoDitado } from "../Ditado";
 import { Marca } from "../Marca";
-import { combinacao } from "../../atalhos";
+import { bate, combinacao } from "../../atalhos";
 import { AGENTES, IDS, nomeDo, Selo, type AgenteId } from "./agentes";
 import { contar, diffLinhas, type LinhaDiff } from "./diff";
 import { SeletorModelo, SeletorOpcao, type EstadoOpcoes, type OpcaoModo } from "./Seletores";
@@ -1344,6 +1344,8 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   const caixa = useRef<HTMLTextAreaElement>(null);
   const rolagem = useRef<HTMLDivElement>(null);
   const [colado, setColado] = useState(true);
+  // chegou algo enquanto você lia lá em cima
+  const [novidade, setNovidade] = useState(false);
   const [agentes, setAgentes] = useState<SituacaoAgente[] | null>(null);
   const [preparando, setPreparando] = useState(false);
   const [versaoLista, setVersaoLista] = useState(0);
@@ -1360,6 +1362,26 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   useEffect(() => {
     if (colado) rolagem.current?.scrollTo({ top: rolagem.current.scrollHeight });
   }, [eventos, meta?.trabalhando, colado]);
+  const coladoRef = useRef(colado);
+  coladoRef.current = colado;
+  useEffect(() => { if (colado) setNovidade(false); }, [colado]);
+  useEffect(() => { if (!coladoRef.current) setNovidade(true); }, [eventos]);
+  const descer = useCallback(() => {
+    rolagem.current?.scrollTo({ top: rolagem.current.scrollHeight });
+    setColado(true);
+  }, []);
+  // o atalho vale para a conversa da janela ativa, com o cursor em qualquer lugar dela (a caixa continua com o foco)
+  useEffect(() => {
+    if (!visivel) return;
+    const f = (e: KeyboardEvent) => {
+      const j = janela.current?.closest(".janela");
+      if (!bate("fim-da-conversa", e) || (j && !j.classList.contains("ativa"))) return;
+      e.preventDefault();
+      descer();
+    };
+    window.addEventListener("keydown", f);
+    return () => window.removeEventListener("keydown", f);
+  }, [visivel, descer]);
   const aoRolar = () => {
     const r = rolagem.current;
     if (r) setColado(r.scrollHeight - r.scrollTop - r.clientHeight < 80);
@@ -1469,6 +1491,13 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
             </div>
           </div>
           <div className="cv-base">
+            {!colado && (
+              <div className="cv-descer">
+                <button onClick={descer} title={`${novidade ? "Chegou mensagem nova. " : ""}Descer até o fim (${combinacao("fim-da-conversa")})`}>
+                  <ArrowDown size={16} />{novidade && <i />}
+                </button>
+              </div>
+            )}
             {situacao && !situacao.pronto && (
               <div className="cv-falta">
                 <Wrench size={14} /> <span>{situacao.falta}</span>

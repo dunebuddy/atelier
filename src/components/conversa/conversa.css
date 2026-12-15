@@ -202,11 +202,6 @@
 .cv-lista-cab b { margin-right: auto; }
 .cv-meio { flex: 1; min-width: 0; display: flex; }
 .cv-lateral { width: 280px; flex-shrink: 0; border-left: 1px solid var(--borda); background: var(--bg-fundo); padding: 10px; display: flex; flex-direction: column; gap: 12px; overflow-y: auto; }
-.cv-plano.lateral { margin: 0; border: 1px solid var(--borda); border-radius: 12px; background: var(--bg); }
-.cv-plano.lateral .cv-tarefas { max-height: none; }
-.cv-plano.lateral .cv-tarefas li { align-items: flex-start; }
-.cv-plano.lateral .cv-tarefas .marca { margin-top: 1px; }
-.cv-lateral-secao { display: flex; flex-direction: column; gap: 2px; }
 .cv-arq { display: flex; align-items: center; gap: 7px; padding: 5px 8px; border-radius: 7px; font-size: 12.5px; color: var(--texto-2); }
 .cv-arq:hover { background: var(--hover); color: var(--texto); }
 
@@ -311,7 +306,6 @@
 .cv-falta span { flex: 1; }
 .cv-botao:disabled { opacity: .55; }
 
-.cv-lateral-vazio { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--texto-3); padding: 8px 4px; }
 .cv-lista-item.arquivada { opacity: .6; }
 .cv-lista-rodape { margin-top: auto; display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--texto-3); padding: 8px; }
 .cv-lista-rodape:hover { color: var(--texto-2); }
@@ -395,8 +389,6 @@
 .cv-miniatura { padding: 0; border-radius: 8px; overflow: hidden; border: 1px solid var(--borda); background: var(--fundo-2, var(--hover)); line-height: 0; cursor: zoom-in; }
 .cv-miniatura img { display: block; max-width: 260px; max-height: 180px; object-fit: contain; }
 .cv-miniatura:hover { border-color: var(--borda-forte); }
-.cv-imagens-lateral .cv-imagens { margin: 4px 0 0; }
-.cv-imagens-lateral .cv-miniatura img { max-width: 76px; max-height: 60px; width: 76px; height: 60px; object-fit: cover; }
 
 /* formulário do agente */
 .cv-form-campo { display: flex; flex-direction: column; gap: 4px; }
@@ -503,3 +495,42 @@
 .cv-descer button { position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; color: var(--texto-2); background: var(--bg-elev); border: 1px solid var(--borda-forte); box-shadow: var(--sombra); }
 .cv-descer button:hover { color: var(--texto); border-color: var(--acento); }
 .cv-descer i { position: absolute; top: -1px; right: -1px; width: 9px; height: 9px; border-radius: 50%; background: var(--acento); box-shadow: 0 0 0 2px var(--bg); }
+
+/* lateral da conversa: um card só (#59) */
+.cvs-lista { display: flex; flex-direction: column; gap: 8px; }
+.cvs { border: 1px solid var(--borda); border-radius: 12px; background: var(--bg); flex-shrink: 0; }
+.cvs.pega { position: relative; z-index: 5; border-color: var(--acento); box-shadow: 0 8px 24px rgb(0 0 0 / .28); }
+.cvs-lista.arrastando, .cvs-lista.arrastando * { cursor: grabbing !important; user-select: none; }
+.cvs-cab { display: flex; align-items: center; padding-left: 4px; }
+.cvs-pega { display: grid; place-items: center; width: 18px; height: 26px; border-radius: 6px; color: var(--texto-3); opacity: .55; cursor: grab; touch-action: none; flex-shrink: 0; }
+.cvs-cab:hover .cvs-pega, .cvs-pega:focus-visible { opacity: 1; }
+.cvs-pega:hover { background: var(--hover); color: var(--texto); }
+.cvs-titulo { display: flex; align-items: center; gap: 7px; flex: 1; min-width: 0; padding: 8px 10px 8px 4px; font-size: 12.5px; text-align: left; }
+.cvs-titulo > svg { flex-shrink: 0; color: var(--texto-3); }
+.cvs-titulo b { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cvs-resumo { display: inline-flex; align-items: center; gap: 7px; margin-left: auto; color: var(--texto-3); font-size: 12px; white-space: nowrap; }
+.cvs-resumo .cv-plano-prog { width: 44px; }
+.cvs-seta { transition: transform .15s; transform: rotate(-90deg); }
+.cvs.aberta .cvs-seta { transform: none; }
+.cvs-corpo { padding: 0 6px 8px; }
+.cvs-corpo .cv-tarefas { max-height: none; padding: 0 8px 2px; }
+.cvs-corpo .cv-tarefas li { gap: 7px; font-size: 12.5px; align-items: flex-start; }
+.cvs-corpo .cv-tarefas .marca { width: 12px; height: 18px; border-radius: 0; background: none; color: var(--texto-3); }
+.cvs-corpo .cv-tarefas .feito .marca { color: var(--t-green); }
+.cvs-corpo .cv-tarefas .feito .texto { color: var(--texto-3); }
+.cvs-corpo .cv-tarefas .fazendo .marca { color: var(--acento); }
+.cvs-agora { display: flex; align-items: center; gap: 7px; padding: 0 12px 9px 26px; font-size: 12.5px; color: var(--texto-2); }
+.cvs-agora span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cvs-agora svg { flex-shrink: 0; color: var(--acento); }
+.cvs-vazio { padding: 2px 8px 4px; font-size: 12.5px; color: var(--texto-3); }
+@media (prefers-reduced-motion: reduce) { .cvs-seta { transition: none; } }
+.cvs-corpo .cv-imagens { display: grid; grid-template-columns: repeat(auto-fill, minmax(72px, 1fr)); gap: 6px; margin: 0; padding: 2px 6px 4px; }
+.cvs-corpo .cv-miniatura img { width: 100%; max-width: none; height: 56px; object-fit: cover; }
+.cvs-corpo .cv-tarefas li .texto { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+/* os grupos da lista de conversas recolhem pelo título */
+.cv-lista-recolhe { display: flex; align-items: center; gap: 5px; width: 100%; text-align: left; border-radius: 6px; }
+.cv-lista-recolhe:hover { background: var(--hover); color: var(--texto-2); }
+.cv-lista-recolhe .nome { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.cv-lista-recolhe svg { flex-shrink: 0; transition: transform .15s; }
+.cv-lista-recolhe[aria-expanded="false"] .cvs-seta { transform: rotate(-90deg); }
+.cv-lista-recolhe[aria-expanded="true"] .cvs-seta { transform: none; }

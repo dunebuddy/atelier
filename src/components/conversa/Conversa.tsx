@@ -5,8 +5,8 @@
 import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { marked } from "marked";
 import {
-  Archive, ArrowDown, ArrowDownToLine, ArrowRight, FolderOpen, Hash, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, CircleDot, Copy, Download, FileText, GitBranch,
-  Globe, Hammer, History, ListChecks, Loader2, MessageSquarePlus, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
+  Archive, ArrowDown, ArrowDownToLine, ArrowRight, FolderOpen, Hash, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, CircleDot, Copy, Download, FileDiff, FileText, GitBranch,
+  Globe, Hammer, History, Image as IconeImagem, ListChecks, Loader2, MessageSquarePlus, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
   PanelRight, PanelRightDashed, Paperclip, AtSign, Slash, Package, Puzzle, Plug, Pencil, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Undo2, Wrench,
   X, Zap,
 } from "lucide-react";
@@ -15,6 +15,7 @@ import { verImagem } from "../VerImagem";
 import { Formulario } from "./Formulario";
 import { BANCADA_DA_JANELA } from "../../janela";
 import { VisivelContext } from "../../visivel";
+import { Lateral, useGuardada, type SecaoLateral } from "./Lateral";
 import { notificar } from "../../notificacoes";
 import { abrir, avisar, falhou, ler, lerBase64, quando } from "../../ui";
 import { BotaoDitado, useCampoDitado } from "../Ditado";
@@ -914,14 +915,30 @@ function EventoDoBloco({ e, i, mandar, yolo }: { e: Ev; i: number; mandar: (d: R
   }
 }
 
-/** A lista de tarefas do agente (o jeito do Antigravity): em cima da caixa de escrever, ou na barra da direita. */
-function Plano({ plano, lateral }: { plano: NonNullable<Estado["plano"]>; lateral?: boolean }) {
+function ListaDeTarefas({ plano }: { plano: NonNullable<Estado["plano"]> }) {
+  return (
+    <ol className="cv-tarefas">
+      {plano.itens.map((t, i) => (
+        <li key={i} className={t.estado}>
+          <span className="marca">
+            {t.estado === "feito" ? <Check size={11} strokeWidth={3} /> : t.estado === "fazendo" ? <Loader2 size={12} className="cv-gira" /> : t.estado === "cancelado" ? <X size={11} /> : <Circle size={11} />}
+          </span>
+          <span className="texto">{t.texto}</span>
+          {t.estado === "fazendo" && <Selo agente={plano.agente} tamanho={16} />}
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+/** A lista de tarefas em cima da caixa de escrever (janela estreita, sem a barra da direita). */
+function Plano({ plano }: { plano: NonNullable<Estado["plano"]> }) {
   const [aberto, setAberto] = useState(true);
   const tarefas = plano.itens;
   const feitas = tarefas.filter((t) => t.estado === "feito").length;
   const atual = tarefas.find((t) => t.estado === "fazendo");
   return (
-    <div className={`cv-plano${aberto ? " aberto" : ""}${lateral ? " lateral" : ""}`}>
+    <div className={`cv-plano${aberto ? " aberto" : ""}`}>
       <button className="cv-plano-cab" onClick={() => setAberto(!aberto)}>
         <ListChecks size={14} />
         <b>Tarefas</b>
@@ -930,19 +947,7 @@ function Plano({ plano, lateral }: { plano: NonNullable<Estado["plano"]>; latera
         {!aberto && atual && <span className="cv-plano-atual"><Loader2 size={12} className="cv-gira" /> {atual.texto}</span>}
         <span style={{ marginLeft: "auto" }}>{aberto ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</span>
       </button>
-      {aberto && (
-        <ol className="cv-tarefas">
-          {tarefas.map((t, i) => (
-            <li key={i} className={t.estado}>
-              <span className="marca">
-                {t.estado === "feito" ? <Check size={11} strokeWidth={3} /> : t.estado === "fazendo" ? <Loader2 size={12} className="cv-gira" /> : t.estado === "cancelado" ? <X size={11} /> : <Circle size={11} />}
-              </span>
-              <span className="texto">{t.texto}</span>
-              {t.estado === "fazendo" && <Selo agente={plano.agente} tamanho={16} />}
-            </li>
-          ))}
-        </ol>
-      )}
+      {aberto && <ListaDeTarefas plano={plano} />}
     </div>
   );
 }
@@ -1331,6 +1336,10 @@ function Lista({ meta, ir, esconder, largura, arrastar, versao }: {
     grupos.set(k, [...(grupos.get(k) ?? []), c]);
   }
   const ordem = [...grupos.keys()].sort((a, b) => (a === "Este workspace" ? -1 : b === "Este workspace" ? 1 : a.localeCompare(b)));
+  // os grupos recolhidos pelo título; buscando, tudo aparece
+  const [recolhidos, setRecolhidos] = useGuardada("lista.recolhidos");
+  const chaveDe = (g: string) => (g === "Este workspace" ? "este" : grupos.get(g)?.[0].documento.codigo ?? "sem");
+  const recolhido = (g: string) => !busca && recolhidos.includes(chaveDe(g));
   return (
     <aside className="cv-lista" style={{ width: largura }}>
       <div className="cv-alca direita" onMouseDown={arrastar} title="Arraste para mudar a largura" />
@@ -1343,8 +1352,11 @@ function Lista({ meta, ir, esconder, largura, arrastar, versao }: {
       <label className="cv-busca"><Search size={13} /><input placeholder="Buscar nas conversas da árvore" value={busca} onChange={(e) => setBusca(e.target.value)} /></label>
       {ordem.map((g) => (
         <div key={g} className="cv-lista-grupo">
-          <div className="cv-lista-rotulo" title={g}>{g}</div>
-          {grupos.get(g)!.map((c) => (
+          <button className="cv-lista-rotulo cv-lista-recolhe" title={g} aria-expanded={!recolhido(g)}
+            onClick={() => setRecolhidos(recolhido(g) ? recolhidos.filter((x) => x !== chaveDe(g)) : [...recolhidos, chaveDe(g)])}>
+            <ChevronDown size={12} className="cvs-seta" /><span className="nome">{g}</span>{recolhido(g) && grupos.get(g)!.length}
+          </button>
+          {!recolhido(g) && grupos.get(g)!.map((c) => (
             <button key={c.id} className={`cv-lista-item${c.id === meta.conversa.id ? " ativo" : ""}${c.arquivada ? " arquivada" : ""}`} onClick={() => c.id !== meta.conversa.id && ir(c.id)} title={c.titulo}>
               <Selo agente={c.agente} tamanho={18} />
               <span className="titulo">{c.titulo || "Conversa nova"}</span>
@@ -1484,6 +1496,40 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   const c = meta.conversa;
   const situacao = agentes?.find((a) => a.id === c.agente);
   const plano = meta.estado.plano?.itens.length ? meta.estado.plano : null;
+  // as seções da lateral: um card só para todas (Lateral.tsx); a que não tem o que mostrar fica de fora
+  const feitas = plano?.itens.filter((t) => t.estado === "feito").length ?? 0;
+  const fazendo = plano?.itens.find((t) => t.estado === "fazendo");
+  const secoes: SecaoLateral[] = [{
+    id: "tarefas", icone: <ListChecks size={14} />, titulo: "Tarefas",
+    resumo: plano && <><span className="cv-plano-prog"><span style={{ width: `${(feitas / plano.itens.length) * 100}%` }} /></span>{feitas} de {plano.itens.length}</>,
+    agora: fazendo && <><Loader2 size={12} className="cv-gira" /> <span>{fazendo.texto}</span></>,
+    corpo: plano ? <ListaDeTarefas plano={plano} /> : <div className="cvs-vazio">As tarefas do agente aparecem aqui.</div>,
+  }];
+  if (subs.length) secoes.push({
+    id: "agentes", icone: <Bot size={14} />, titulo: "Agentes", resumo: subsRodando > 0 ? `${subsRodando} trabalhando` : subs.length,
+    corpo: subs.map(({ e, i }) => (
+      <button key={i} className={`cv-arq cv-sub-lado ${e.sub!.estado}`} title={`${e.sub!.nome ?? ""}${e.sub!.tipo ? ` (${e.sub!.tipo})` : ""}\nVer no chat`} onClick={() => irAoSub(i)}>
+        {e.sub!.estado === "rodando" ? <Loader2 size={12} className="cv-gira" /> : e.sub!.estado === "feito" ? <Check size={12} /> : <X size={12} />}
+        <span className="nome">{e.sub!.nome || "subagente"}</span>
+      </button>
+    )),
+  });
+  if (imagens.length) secoes.push({ id: "imagens", icone: <IconeImagem size={14} />, titulo: "Imagens", resumo: imagens.length, corpo: <Miniaturas lista={imagens} /> });
+  secoes.push({
+    id: "arquivos", icone: <FileDiff size={14} />, titulo: "Arquivos mudados", resumo: arquivos.length || undefined,
+    corpo: arquivos.length ? arquivos.map((a) => (
+      <button key={a.caminho} className="cv-arq" title={`${a.caminho}\nVer a mudança no chat`}
+        onClick={() => setPedido((p) => ({ evento: a.evento, vez: (p?.vez ?? 0) + 1 }))}>
+        <Pencil size={12} />
+        <span className="nome">{tituloCurto(a.caminho, c.cwd)}</span>
+        <Stat mais={a.mais} menos={a.menos} />
+        <span role="button" className="cv-arq-desfazer" title="Desfazer o que o agente mudou neste arquivo"
+          onClick={(ev) => { ev.stopPropagation(); pedirDesfazer(mandar, [a.caminho], { caminho: a.caminho }); }}>
+          <Undo2 size={12} />
+        </span>
+      </button>
+    )) : <div className="cvs-vazio">Nenhum arquivo mudado ainda.</div>,
+  });
   const preparar = async () => {
     setPreparando(true);
     try { setAgentes(await apiConversa.preparar(c.agente)); avisar(`${nomeDo(c.agente)} pronto para conversar.`); } catch (e) { falhou(e); }
@@ -1573,39 +1619,7 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
         {largo && (
           <aside className="cv-lateral" style={{ width: lDir }}>
             <div className="cv-alca esquerda" onMouseDown={arrastarDir(-1)} title="Arraste para mudar a largura" />
-            {plano ? <Plano plano={plano} lateral /> : <div className="cv-lateral-vazio"><ListChecks size={14} /> As tarefas do agente aparecem aqui.</div>}
-            {subs.length > 0 && (
-              <div className="cv-lateral-secao">
-                <div className="cv-lista-rotulo">Agentes · {subsRodando > 0 ? `${subsRodando} trabalhando` : `${subs.length}`}</div>
-                {subs.map(({ e, i }) => (
-                  <button key={i} className={`cv-arq cv-sub-lado ${e.sub!.estado}`} title={`${e.sub!.nome ?? ""}${e.sub!.tipo ? ` (${e.sub!.tipo})` : ""}\nVer no chat`} onClick={() => irAoSub(i)}>
-                    {e.sub!.estado === "rodando" ? <Loader2 size={12} className="cv-gira" /> : e.sub!.estado === "feito" ? <Check size={12} /> : <X size={12} />}
-                    <span className="nome">{e.sub!.nome || "subagente"}</span>
-                  </button>
-                ))}
-              </div>
-            )}
-            {imagens.length > 0 && (
-              <div className="cv-lateral-secao">
-                <div className="cv-lista-rotulo">Imagens · {imagens.length}</div>
-                <div className="cv-imagens-lateral"><Miniaturas lista={imagens} /></div>
-              </div>
-            )}
-            <div className="cv-lateral-secao">
-              <div className="cv-lista-rotulo">Arquivos mudados · {arquivos.length}</div>
-              {arquivos.map((a) => (
-                <button key={a.caminho} className="cv-arq" title={`${a.caminho}\nVer a mudança no chat`}
-                  onClick={() => setPedido((p) => ({ evento: a.evento, vez: (p?.vez ?? 0) + 1 }))}>
-                  <Pencil size={12} />
-                  <span className="nome">{tituloCurto(a.caminho, c.cwd)}</span>
-                  <Stat mais={a.mais} menos={a.menos} />
-                  <span role="button" className="cv-arq-desfazer" title="Desfazer o que o agente mudou neste arquivo"
-                    onClick={(ev) => { ev.stopPropagation(); pedirDesfazer(mandar, [a.caminho], { caminho: a.caminho }); }}>
-                    <Undo2 size={12} />
-                  </span>
-                </button>
-              ))}
-            </div>
+            <Lateral secoes={secoes} />
           </aside>
         )}
       </div>

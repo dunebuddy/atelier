@@ -4,6 +4,7 @@
 // escolhido e baixado, o microfone não grava.
 import catalogoLocal from "../modelos-ditado.json";
 import { BASE } from "./api";
+import { registrarErro } from "./components/Quebrou";
 import { avisar, guardar, ler } from "./ui";
 
 export interface ModeloDitado {
@@ -70,6 +71,8 @@ type Resposta =
 
 let worker: Worker | null = null;
 let fila: Promise<unknown> = Promise.resolve();
+/** recusa o pedido que está com o Worker: se ele for encerrado ou cair, ninguém fica esperando para sempre */
+let recusarPedido: ((e: Error) => void) | null = null;
 /** o modelo que este Worker já carregou: a memória do WASM não volta ao trocar, então outro modelo pede Worker novo */
 let modeloNoWorker: string | null = null;
 
@@ -98,14 +101,35 @@ export function anotarRamInterface(n: number | null) {
 }
 let estado: EstadoDitado | null = null;
 let relogio: number | undefined;
-// -1 = logo depois de cada ditado; 0 = nunca. Padrão 1 minuto desde 2026-11-27 (antes 5): o modelo ocupa 700 a 900 MB
-// e, num pico de memória da máquina, isso derrubava o app (ver core/src/queda.rs)
-export const minutosParaDescarregar = (): number => ler("ditado.descarregar_min", 1);
+// -1 = logo depois de cada ditado; 0 = nunca. O modelo ocupa de 700 MB a mais de 2 GB; o tempo só conta parado: durante
+// um ditado o relógio não anda (#46)
+export const minutosParaDescarregar = (): number => ler("ditado.descarregar_min", 10);
 export function mudarMinutos(n: number) {
   guardar("ditado.descarregar_min", n);
   usado();
 }
 export const estadoDitado = () => estado;
+
+// Um ditado em andamento segura o modelo na memória: o relógio da descarga fica parado, e "Descarregar agora", a troca
+// de dispositivo e o apagar esperam ele acabar.
+let emAndamento = 0;
+let descarregarNoFim = false;
+export const ditandoAgora = () => emAndamento > 0;
+/** Começou um ditado. Devolve quem solta o modelo no fim (chamar de novo não faz nada). */
+export function segurarModelo(): () => void {
+  emAndamento++;
+  window.clearTimeout(relogio);
+  avisarMudanca();
+  let solto = false;
+  return () => {
+    if (solto) return;
+    solto = true;
+    emAndamento--;
+    if (emAndamento) return;
+    if (descarregarNoFim) descarregar();
+    else usado();
+  };
+}
 
 // ---------- streaming no núcleo (onnxruntime nativo) ----------
 // A tela do app no Linux (WebKitGTK) não tem placa de vídeo (WebGPU) nem threads: lá o Nemotron no Worker leva ~13 s
@@ -141,8 +165,8 @@ async function baixarNativo(m: ModeloDitado, progresso?: (fracao: number) => voi
   }
 }
 
-/** Marca uso agora e reprograma a descarga. */
-function usado(m?: ModeloDitado, onde: Dispositivo = dispositivo(), fim = false) {
+/** Marca uso agora e reprograma a descarga (que só conta fora de um ditado). */
+function usado(m?: ModeloDitado, onde: Dispositivo = dispositivo()) {
   if (m) {
     const mesmo = estado?.modelo.id === m.id;
     estado = { modelo: m, desde: mesmo ? estado!.desde : Date.now(), ultimoUso: Date.now(), dispositivo: onde, ramAntes: nativo(m) ? null : mesmo ? estado!.ramAntes : ramAntesDoWorker };
@@ -150,23 +174,37 @@ function usado(m?: ModeloDitado, onde: Dispositivo = dispositivo(), fim = false)
   else if (estado) estado = { ...estado, ultimoUso: Date.now() };
   window.clearTimeout(relogio);
   const min = minutosParaDescarregar();
-  if (estado && min > 0) relogio = window.setTimeout(descarregar, min * 60_000);
-  // logo depois do ditado: sai uns segundos depois do texto pronto; no meio de um ditado (o modelo acabou de subir),
-  // espera o fim, com 5 minutos de garantia se o fim nunca vier
-  else if (estado && min < 0) relogio = window.setTimeout(descarregar, fim ? 3_000 : 5 * 60_000);
+  // min < 0 é "logo depois do ditado": uns segundos depois do texto pronto
+  if (estado && !emAndamento && min !== 0) relogio = window.setTimeout(descarregar, min > 0 ? min * 60_000 : 3_000);
   avisarMudanca();
 }
 
-/** Tira o modelo da memória agora (encerra o Worker). O próximo ditado carrega de novo, do disco. */
+/** Tira o modelo da memória (encerra o Worker); no meio de um ditado, só quando ele acabar. O próximo ditado carrega
+ * de novo, do disco. */
 export function descarregar() {
   window.clearTimeout(relogio);
-  if (nativo(estado?.modelo)) apiNativo("POST", "/descarregar").catch(() => {});
+  if (emAndamento) { descarregarNoFim = true; return; }
+  descarregarNoFim = false;
+  if (nativo(estado?.modelo)) descarregarNativo();
+  encerrarWorker("o modelo saiu da memória");
+  estado = null;
+  avisarMudanca();
+}
+
+/** O núcleo recusa enquanto está recebendo áudio (outra janela pode estar ditando): tenta de novo depois. */
+function descarregarNativo() {
+  apiNativo<{ ocupado?: boolean }>("POST", "/descarregar").then((r) => {
+    if (r.ocupado) window.setTimeout(() => { if (!estado) descarregarNativo(); }, 15_000);
+  }).catch(() => {});
+}
+
+function encerrarWorker(motivo: string) {
   worker?.terminate();
   worker = null;
   modeloNoWorker = null;
   fila = Promise.resolve();
-  estado = null;
-  avisarMudanca();
+  recusarPedido?.(new Error(motivo));
+  recusarPedido = null;
 }
 let ouvinteProgresso: ((p: { arquivo: string; feito: number; total: number }) => void) | null = null;
 /** memória da interface quando o Worker deste modelo nasceu */
@@ -174,6 +212,7 @@ let ramAntesDoWorker: number | null = null;
 
 function pedir<T>(msg: { t: string; modelo: ModeloDitado; [k: string]: unknown }, transferir: Transferable[] = []): Promise<T> {
   const vez = fila.then(() => new Promise<T>((ok, erro) => {
+    recusarPedido = erro;
     // trocar de modelo: encerra o Worker do anterior (na vez dele na fila, sem cortar um pedido no meio)
     if (msg.t !== "apagar") {
       if (worker && modeloNoWorker && modeloNoWorker !== msg.modelo.id) {
@@ -186,6 +225,7 @@ function pedir<T>(msg: { t: string; modelo: ModeloDitado; [k: string]: unknown }
     if (!worker) {
       ramAntesDoWorker = ramInterface;
       worker = new Worker(new URL("./ditado.worker.ts", import.meta.url), { type: "module" });
+      worker.onerror = (e) => encerrarWorker(`o ditado caiu: ${e.message || "sem motivo"}`);
     }
     worker.onmessage = (e: MessageEvent<Resposta>) => {
       const d = e.data;
@@ -194,7 +234,7 @@ function pedir<T>(msg: { t: string; modelo: ModeloDitado; [k: string]: unknown }
       if (d.t === "erro") erro(new Error(d.erro));
       else ok(d as T);
     };
-    worker.postMessage({ ...msg, dispositivo: dispositivo() }, transferir);
+    worker.postMessage({ dispositivo: dispositivo(), ...msg }, transferir);
   }));
   fila = vez.catch(() => {});
   return vez;
@@ -229,6 +269,7 @@ export async function baixar(m: ModeloDitado, progresso?: (fracao: number) => vo
 }
 
 export async function apagar(m: ModeloDitado) {
+  if (emAndamento) throw new Error("Espere o ditado terminar para apagar o modelo.");
   if (estado?.modelo.id === m.id) descarregar();
   if (nativo(m)) {
     await apiNativo("DELETE", `?${repoQ(m)}`);
@@ -254,44 +295,138 @@ export async function transcrever(audio: Float32Array): Promise<string> {
   const m = modeloAtual();
   if (!m) throw new Error("Nenhum modelo de ditado escolhido (Configurações → Ditado).");
   const r = await pedir<{ texto: string; dispositivo: Dispositivo }>({ t: "transcrever", modelo: m, audio }, [audio.buffer]);
-  usado(m, r.dispositivo, true);
+  usado(m, r.dispositivo);
   return r.texto;
 }
 
 // ---------- streaming: o texto sai enquanto você fala ----------
 
-/** Começa um ditado de streaming (zera o que o modelo lembrava do anterior; carrega o modelo, se preciso). */
-export async function comecarStreaming() {
+/** quantas amostras o modelo consome por vez (`chunk_samples`): o resto espera o próximo pedaço */
+const BLOCO = 8960;
+/** no máximo tanto áudio por pedido (4 s), para alcançar a fala depois de uma recuperação */
+const MAX_PEDIDO = 64_000;
+const TENTATIVAS = 2;
+
+export interface DitadoStreaming {
+  /** mais áudio do microfone (16 kHz, mono) */
+  mandar: (audio: Float32Array) => void;
+  /** Fim: espera o que falta e devolve o texto inteiro. Nunca falha: se o modelo não voltar, vem o que já saiu. */
+  terminar: () => Promise<string>;
+  cancelar: () => void;
+}
+
+/**
+ * Um ditado de streaming. O áudio só sai da fila quando o texto dele volta; se o modelo cair no meio, o texto que já
+ * saiu fica guardado, o modelo é recarregado e só o que faltou é reenviado. Sem conseguir, `aoDesistir` recebe o
+ * motivo (uma vez), e `terminar` ainda devolve o que saiu.
+ */
+export function ditarStreaming({ aoTexto, aoRecuperar, aoDesistir }: {
+  aoTexto: (texto: string) => void;
+  aoRecuperar: (sim: boolean) => void;
+  aoDesistir: (e: Error) => void;
+}): DitadoStreaming {
   const m = modeloAtual();
   if (!m) throw new Error("Nenhum modelo de ditado escolhido (Configurações → Ditado).");
-  if (nativo(m)) {
-    await apiNativo("POST", `/inicio?${repoQ(m)}&idioma=auto`);
-    usado(m, "cpu");
-    return;
-  }
-  const r = await pedir<{ dispositivo: Dispositivo }>({ t: "stream_inicio", modelo: m });
-  usado(m, r.dispositivo);
+  // trocar de modelo ou de dispositivo nas Configurações só vale no próximo ditado
+  const onde = dispositivo();
+  /** o texto das vezes anteriores que o modelo subiu, e o desta */
+  let firme = "", vivo = "";
+  const espera: Float32Array[] = [];
+  /** o áudio que o modelo recebeu mas ainda não ouviu (menos de um bloco): se ele cair, vai de novo */
+  let sobra = new Float32Array(0);
+  let pronto = false, falhas = 0, parado = false, desistiu = false;
+  let rodando: Promise<void> | null = null;
+  const texto = () => [firme, vivo.trim()].filter(Boolean).join(" ");
+
+  const comecar = async (recarregar: boolean) => {
+    if (nativo(m)) {
+      await apiNativo("POST", `/inicio?${repoQ(m)}&idioma=auto${recarregar ? "&recarregar=1" : ""}`);
+      usado(m, "cpu");
+    } else {
+      if (recarregar) encerrarWorker("recarregando o ditado");
+      const r = await pedir<{ dispositivo: Dispositivo }>({ t: "stream_inicio", modelo: m, dispositivo: onde });
+      usado(m, r.dispositivo);
+    }
+  };
+  const ouvir = async (audio: Float32Array): Promise<string> => {
+    if (nativo(m)) return (await apiNativo<{ texto: string }>("POST", "/audio", audio.slice().buffer as ArrayBuffer)).texto;
+    const copia = audio.slice();
+    return (await pedir<{ texto: string }>({ t: "stream_audio", modelo: m, audio: copia, dispositivo: onde }, [copia.buffer])).texto;
+  };
+  const fechar = async (): Promise<string> =>
+    nativo(m) ? (await apiNativo<{ texto: string }>("POST", "/fim")).texto
+      : (await pedir<{ texto: string }>({ t: "stream_fim", modelo: m, dispositivo: onde })).texto;
+
+  /** Tenta um passo; se falhar, recomeça o modelo e tenta outra vez. Devolve null se desistiu ou foi cancelado. */
+  const comRecuperacao = async <T,>(passo: () => Promise<T>): Promise<T | null> => {
+    while (!parado && !desistiu) {
+      try {
+        if (!pronto) {
+          if (falhas) await new Promise((r) => setTimeout(r, 400 * falhas));
+          await comecar(falhas > 0);
+          pronto = true;
+        }
+        const r = await passo();
+        if (falhas) { falhas = 0; aoRecuperar(false); }
+        return r;
+      } catch (e) {
+        if (parado) return null;
+        const erro = e instanceof Error ? e : new Error(String(e));
+        falhas++;
+        registrarErro(erro, `ditado (${m.nome}), falha ${falhas}`);
+        pronto = false;
+        firme = texto();
+        vivo = "";
+        if (sobra.length) { espera.unshift(sobra); sobra = new Float32Array(0); }
+        if (falhas > TENTATIVAS) { desistiu = true; aoRecuperar(false); aoDesistir(erro); }
+        else aoRecuperar(true);
+      }
+    }
+    return null;
+  };
+
+  const esvaziar = async () => {
+    while (espera.length && !parado && !desistiu) {
+      const novo = await comRecuperacao(async () => {
+        // junta o que couber num pedido; só sai da fila depois que o texto volta
+        let n = 1, tam = espera[0].length;
+        while (n < espera.length && tam + espera[n].length <= MAX_PEDIDO) tam += espera[n++].length;
+        const audio = juntarAudio(espera.slice(0, n));
+        const t = await ouvir(audio);
+        espera.splice(0, n);
+        const tudo = juntarAudio([sobra, audio]);
+        sobra = tudo.slice(tudo.length - (tudo.length % BLOCO));
+        return t;
+      });
+      if (novo && !parado) { vivo += novo; aoTexto(texto()); }
+    }
+  };
+  const rodar = () => { rodando ??= esvaziar().finally(() => { rodando = null; }); return rodando; };
+
+  // carrega o modelo já, enquanto a pessoa começa a falar
+  rodando = comRecuperacao(async () => {}).then(esvaziar).finally(() => { rodando = null; });
+
+  return {
+    mandar: (audio) => { if (!parado && !desistiu) { espera.push(audio); void rodar(); } },
+    terminar: async () => {
+      // a queda pode vir no próprio fechamento: o que faltava volta para a fila, e aí esvazia e fecha de novo
+      for (let vez = 0; vez <= TENTATIVAS && !parado && !desistiu; vez++) {
+        do await rodar(); while (espera.length && !parado && !desistiu);
+        const ultimo = await comRecuperacao(async () => (espera.length ? null : fechar()));
+        if (ultimo !== null) { vivo = ultimo; break; }
+      }
+      parado = true;
+      return texto();
+    },
+    cancelar: () => { parado = true; },
+  };
 }
-/** Manda mais áudio; volta o texto novo que saiu dele. */
-export async function enviarStreaming(audio: Float32Array): Promise<string> {
-  const m = modeloAtual();
-  if (!m) return "";
-  if (nativo(m)) return (await apiNativo<{ texto: string }>("POST", "/audio", audio.buffer as ArrayBuffer)).texto;
-  const r = await pedir<{ texto: string }>({ t: "stream_audio", modelo: m, audio }, [audio.buffer]);
-  return r.texto;
-}
-/** Fim: volta o texto inteiro do ditado. */
-export async function terminarStreaming(): Promise<string> {
-  const m = modeloAtual();
-  if (!m) return "";
-  if (nativo(m)) {
-    const r = await apiNativo<{ texto: string }>("POST", "/fim");
-    usado(m, "cpu", true);
-    return r.texto;
-  }
-  const r = await pedir<{ texto: string; dispositivo: Dispositivo }>({ t: "stream_fim", modelo: m });
-  usado(m, r.dispositivo, true);
-  return r.texto;
+
+export function juntarAudio(partes: Float32Array[]): Float32Array {
+  const a = new Float32Array(partes.reduce((n, p) => n + p.length, 0));
+  let i = 0;
+  for (const p of partes) { a.set(p, i); i += p.length; }
+  return a;
 }
 
 // ---------- microfone ----------

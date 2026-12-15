@@ -1043,6 +1043,12 @@ function useMencoes(id: number, busca: string | null) {
 /** até quantas linhas a caixa da conversa cresce antes da rolagem (Configurações → Conversa) */
 export const LINHAS_PADRAO = 20;
 
+/** O rascunho da caixa, por conversa: continua lá se a aba ou o app fechar. */
+function guardarRascunho(id: number, t: string) {
+  if (t) localStorage.setItem(`atelier.conversa.rascunho.${id}`, t);
+  else localStorage.removeItem(`atelier.conversa.rascunho.${id}`);
+}
+
 function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
   meta: Meta; mandar: (d: Record<string, unknown>) => void; rascunho: string; setRascunho: (t: string) => void;
   caixa: React.RefObject<HTMLTextAreaElement | null>;
@@ -1051,7 +1057,7 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
   const [sel, setSel] = useState(0);
   const agente = meta.conversa.agente;
   // ditando: a caixa mostra o texto que vai saindo e fica só de leitura até o fim
-  const ditado = useCampoDitado(rascunho);
+  const ditado = useCampoDitado(rascunho, (t) => guardarRascunho(meta.conversa.id, t));
   // a caixa cresce com o texto até o limite de linhas (Configurações → Conversa), sem passar de 60% da conversa
   useEffect(() => {
     const c = caixa.current;
@@ -1396,7 +1402,7 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   const largo = modo === "expandido" || (modo === "auto" && fracao >= 2 / 3 - 0.01);
   const [pedido, setPedido] = useState<{ evento: number; vez: number } | null>(null);
   const [rascunho, setRascunhoEstado] = useState(() => localStorage.getItem(`atelier.conversa.rascunho.${id}`) ?? "");
-  const setRascunho = (t: string) => { setRascunhoEstado(t); if (t) localStorage.setItem(`atelier.conversa.rascunho.${id}`, t); else localStorage.removeItem(`atelier.conversa.rascunho.${id}`); };
+  const setRascunho = (t: string) => { setRascunhoEstado(t); guardarRascunho(id, t); };
   const caixa = useRef<HTMLTextAreaElement>(null);
   const rolagem = useRef<HTMLDivElement>(null);
   const [colado, setColado] = useState(true);

@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use ort::session::Session;
 use ort::value::Tensor;
@@ -632,9 +633,25 @@ pub fn apagar(repo: &str) -> Result<(), String> {
 
 // ---------- o ditado (a tela manda o áudio aos pedaços) ----------
 
-/// Começa um ditado: carrega o modelo, se ainda não está na memória, e zera o que ele lembrava.
-pub fn comecar(repo: &str, idioma: &str) -> Result<(), String> {
+/// Quando chegou o último áudio de um ditado que ainda não fechou. O modelo é um só para todas as janelas, e cada uma
+/// tem o seu relógio de descarga: sem isto, uma janela parada tirava o modelo de outra que estava ditando.
+static ULTIMO_AUDIO: Mutex<Option<Instant>> = Mutex::new(None);
+/// Sem áudio por este tempo, o ditado foi abandonado (a tela manda um pedaço a cada quarto de segundo).
+const ABANDONADO: Duration = Duration::from_secs(10);
+
+const SEM_MODELO: &str = "o modelo de ditado não está na memória";
+
+fn em_uso(ultimo: Option<Instant>) -> bool {
+    ultimo.is_some_and(|t| t.elapsed() < ABANDONADO)
+}
+
+/// Começa um ditado: carrega o modelo, se ainda não está na memória, e zera o que ele lembrava. `recarregar` joga fora
+/// o que está na memória e carrega de novo (a tela pede quando o modelo falhou no meio).
+pub fn comecar(repo: &str, idioma: &str, recarregar: bool) -> Result<(), String> {
     let mut g = CARREGADO.lock().unwrap();
+    if recarregar {
+        *g = None;
+    }
     match g.as_mut() {
         Some(n) => {
             n.lang_id = lang_id(idioma);
@@ -647,22 +664,34 @@ pub fn comecar(repo: &str, idioma: &str) -> Result<(), String> {
             *g = Some(Nemotron::abrir(&pasta_modelo(repo), idioma)?);
         }
     }
+    *ULTIMO_AUDIO.lock().unwrap() = Some(Instant::now());
     Ok(())
 }
 
 pub fn aceitar(audio: &[f32]) -> Result<String, String> {
-    CARREGADO.lock().unwrap().as_mut().ok_or("o ditado não começou")?.aceitar(audio)
+    let mut g = CARREGADO.lock().unwrap();
+    let novo = g.as_mut().ok_or(SEM_MODELO)?.aceitar(audio);
+    // depois da conta: um pedaço demorado não pode parecer abandono
+    *ULTIMO_AUDIO.lock().unwrap() = Some(Instant::now());
+    novo
 }
 
 pub fn terminar() -> Result<String, String> {
     let mut g = CARREGADO.lock().unwrap();
-    let n = g.as_mut().ok_or("o ditado não começou")?;
+    let n = g.as_mut().ok_or(SEM_MODELO)?;
     n.fechar()?;
+    *ULTIMO_AUDIO.lock().unwrap() = None;
     Ok(n.texto())
 }
 
-pub fn descarregar() {
-    *CARREGADO.lock().unwrap() = None;
+/// Tira o modelo da memória. `false` se há um ditado em andamento: aí ele fica.
+pub fn descarregar() -> bool {
+    let mut g = CARREGADO.lock().unwrap();
+    if em_uso(*ULTIMO_AUDIO.lock().unwrap()) {
+        return false;
+    }
+    *g = None;
+    true
 }
 
 // ---------- API ----------
@@ -709,11 +738,12 @@ pub async fn api_apagar(Query(q): Query<std::collections::HashMap<String, String
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-/// `POST /api/ditado/nativo/inicio?repo=&idioma=`
+/// `POST /api/ditado/nativo/inicio?repo=&idioma=&recarregar=1`
 pub async fn api_inicio(Query(q): Query<std::collections::HashMap<String, String>>) -> R {
     let repo = repo_de(&q)?;
     let idioma = q.get("idioma").cloned().unwrap_or_else(|| "auto".into());
-    bloqueando(move || comecar(&repo, &idioma)).await?;
+    let recarregar = q.get("recarregar").is_some_and(|v| v == "1");
+    bloqueando(move || comecar(&repo, &idioma, recarregar)).await?;
     Ok(Json(serde_json::json!({ "ok": true, "threads": threads() })))
 }
 
@@ -730,8 +760,28 @@ pub async fn api_fim() -> R {
     Ok(Json(serde_json::json!({ "texto": texto })))
 }
 
-/// `POST /api/ditado/nativo/descarregar`: tira o modelo da memória.
+/// `POST /api/ditado/nativo/descarregar`: tira o modelo da memória; `ocupado` se alguma janela está ditando.
 pub async fn api_descarregar() -> R {
-    bloqueando(|| { descarregar(); Ok(()) }).await?;
-    Ok(Json(serde_json::json!({ "ok": true })))
+    let saiu = bloqueando(|| Ok(descarregar())).await?;
+    Ok(Json(serde_json::json!({ "ok": saiu, "ocupado": !saiu })))
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn o_modelo_fica_enquanto_alguem_dita() {
+        assert!(!em_uso(None), "ninguém ditou");
+        assert!(em_uso(Some(Instant::now())), "acabou de chegar áudio");
+        // ditado largado no meio (a janela fechou): depois de um tempo o modelo pode sair
+        assert!(!em_uso(Instant::now().checked_sub(ABANDONADO)));
+
+        *ULTIMO_AUDIO.lock().unwrap() = Some(Instant::now());
+        assert!(!descarregar(), "outra janela está ditando");
+        *ULTIMO_AUDIO.lock().unwrap() = None;
+        assert!(descarregar());
+        // sem modelo, a tela recebe um erro que diz o que houve (e recomeça o ditado)
+        assert_eq!(aceitar(&[0.0; 10]).unwrap_err(), SEM_MODELO);
+    }
 }

@@ -25,10 +25,19 @@ export const juntarDitado = (x: string, t: string) => (!t ? x : x.trim() ? `${x.
 /**
  * O campo de um microfone: enquanto o ditado roda, o campo fica só de leitura e mostra o texto que já saiu (no
  * streaming, vai aparecendo enquanto você fala); ao terminar, o texto final entra pelo `aoTexto` do botão.
+ * Com `guardarRascunho`, o texto parcial é guardado a cada pedaço.
  * Uso: `value={c.mostrado}`, `readOnly={c.ditando}` no campo e `aoParcial={c.aoParcial}` no `BotaoDitado`.
  */
-export function useCampoDitado(texto: string) {
+export function useCampoDitado(texto: string, guardarRascunho?: (t: string) => void) {
   const [parcial, setParcial] = useState<string | null>(null);
+  // o que já saiu vai para o rascunho enquanto você fala: se o app fechar no meio, está lá ao reabrir
+  const salvar = useRef(guardarRascunho);
+  salvar.current = guardarRascunho;
+  const ditou = useRef(false);
+  useEffect(() => {
+    if (parcial) { ditou.current = true; salvar.current?.(juntarDitado(texto, parcial)); }
+    else if (parcial === null && ditou.current) { ditou.current = false; salvar.current?.(texto); }
+  }, [parcial, texto]);
   const controle = useRef<ControleDitado | null>(null);
   return {
     ditando: parcial !== null,
@@ -61,15 +70,27 @@ export function BotaoDitado({ aoTexto, aoParcial, aoEnviar, controle, titulo = "
   const [fase, setFase] = useState<"parado" | "gravando" | "transcrevendo">("parado");
   const botao = useRef<HTMLButtonElement>(null);
   const gravacao = useRef<D.Gravacao | null>(null);
-  // streaming: o texto que já saiu enquanto você fala (vai para o campo, ou aparece ao lado do microfone) e a fila
-  // de envio do áudio
+  // streaming: o texto que já saiu enquanto você fala (vai para o campo, ou aparece ao lado do microfone)
   const [parcial, setParcialEstado] = useState("");
   const parcialRef = useRef("");
   const avisarCampo = useRef(aoParcial);
   avisarCampo.current = aoParcial;
   const setParcial = (t: string) => { parcialRef.current = t; setParcialEstado(t); avisarCampo.current?.(t); };
   const acabou = () => { parcialRef.current = ""; setParcialEstado(""); avisarCampo.current?.(null); };
-  const envio = useRef<{ buffer: Float32Array[]; tam: number; fila: Promise<unknown> } | null>(null);
+  const stream = useRef<D.DitadoStreaming | null>(null);
+  const [recuperando, setRecuperando] = useState(false);
+  // enquanto o ditado dura, o modelo não sai da memória
+  const soltarModelo = useRef<(() => void) | null>(null);
+  const soltar = () => { soltarModelo.current?.(); soltarModelo.current = null; };
+  /** larga tudo sem transcrever: Esc, saiu da tela, ou o microfone não abriu */
+  const abandonar = () => {
+    gravacao.current?.cancelar();
+    gravacao.current = null;
+    stream.current?.cancelar();
+    stream.current = null;
+    enviarNoFim.current = false;
+    soltar();
+  };
   // enviar apertado enquanto grava: ao terminar a transcrição, manda em vez de só pôr no campo
   const enviarNoFim = useRef(false);
 
@@ -78,10 +99,8 @@ export function BotaoDitado({ aoTexto, aoParcial, aoEnviar, controle, titulo = "
     const f = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       e.stopPropagation();
-      gravacao.current?.cancelar();
-      gravacao.current = null;
-      envio.current = null;
-      enviarNoFim.current = false;
+      abandonar();
+      setRecuperando(false);
       acabou();
       setFase("parado");
     };
@@ -90,7 +109,7 @@ export function BotaoDitado({ aoTexto, aoParcial, aoEnviar, controle, titulo = "
   }, [fase]);
 
   // saiu da tela no meio do ditado: solta o microfone
-  useEffect(() => () => { gravacao.current?.cancelar(); }, []);
+  useEffect(() => () => abandonar(), []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const clicar = async () => {
     if (fase === "transcrevendo") return;
@@ -99,16 +118,12 @@ export function BotaoDitado({ aoTexto, aoParcial, aoEnviar, controle, titulo = "
       gravacao.current = null;
       if (!g) return;
       setFase("transcrevendo");
-      const stream = envio.current;
-      envio.current = null;
+      const s = stream.current;
       try {
         const audio = await g.parar();
         let t: string;
-        if (stream) {
-          // manda o que ficou no buffer, espera a fila e fecha o ditado
-          if (stream.tam) stream.fila = stream.fila.then(() => D.enviarStreaming(juntar(stream.buffer)));
-          await stream.fila;
-          t = await D.terminarStreaming();
+        if (s) {
+          t = await s.terminar();
         } else {
           t = audio.length < 16000 * 0.3 ? "" : await D.transcrever(audio);
         }
@@ -123,6 +138,9 @@ export function BotaoDitado({ aoTexto, aoParcial, aoEnviar, controle, titulo = "
         enviarNoFim.current = false;
         falhou(e);
       } finally {
+        stream.current = null;
+        soltar();
+        setRecuperando(false);
         acabou();
         setFase("parado");
       }
@@ -133,25 +151,31 @@ export function BotaoDitado({ aoTexto, aoParcial, aoEnviar, controle, titulo = "
       abrirConfig();
       return;
     }
+    if (D.ditandoAgora()) { avisar("Já tem um ditado em andamento: termine ele antes de começar outro."); return; }
+    soltarModelo.current = D.segurarModelo();
     try {
       if (D.modeloAtual()?.motor === "streaming") {
-        // streaming: junta ~0,5 s de áudio e manda; o texto que volta aparece na hora
-        const s = { buffer: [] as Float32Array[], tam: 0, fila: D.comecarStreaming() as Promise<unknown> };
-        envio.current = s;
-        s.fila.catch(falhou);
-        gravacao.current = await D.gravar((p) => {
-          if (envio.current !== s) return;
-          s.buffer.push(p);
-          s.tam += p.length;
-          if (s.tam < 8000) return;
-          const audio = juntar(s.buffer);
-          s.buffer = [];
-          s.tam = 0;
-          s.fila = s.fila.then(() => D.enviarStreaming(audio)).then((novo) => {
-            if (novo && envio.current === s) setParcial((parcialRef.current + novo).replace(/^\s+/, ""));
-          }).catch(() => {});
+        // o texto que volta aparece na hora; a fila e a recuperação são do ditarStreaming
+        let desistiu = false;
+        const s = D.ditarStreaming({
+          aoTexto: (t) => { if (stream.current === s) setParcial(t); },
+          aoRecuperar: (sim) => { if (stream.current === s) setRecuperando(sim); },
+          aoDesistir: (e) => {
+            if (stream.current !== s) return;
+            desistiu = true;
+            enviarNoFim.current = false; // incompleto: fica no campo para você conferir, não vai sozinho
+            falhou(`O ditado parou e não consegui recuperar (${e.message}). O que já tinha saído ficou no campo.`);
+            if (gravacao.current) eu.current.alternar();
+          },
         });
-        setParcial("");
+        stream.current = s;
+        const g = await D.gravar(s.mandar);
+        // Esc ou fechar a tela enquanto o microfone abria
+        if (stream.current !== s) { g.cancelar(); return; }
+        gravacao.current = g;
+        // o modelo nem subiu (o aviso já saiu): não adianta gravar
+        if (desistiu) { abandonar(); acabou(); return; }
+        setParcial(parcialRef.current);
         setFase("gravando");
         return;
       }
@@ -160,6 +184,7 @@ export function BotaoDitado({ aoTexto, aoParcial, aoEnviar, controle, titulo = "
       setFase("gravando");
       D.preparar(); // carrega o modelo enquanto você fala
     } catch (e) {
+      abandonar();
       acabou();
       falhou(`Não consegui usar o microfone: ${e instanceof Error ? e.message : e}`);
     }
@@ -198,7 +223,7 @@ export function BotaoDitado({ aoTexto, aoParcial, aoEnviar, controle, titulo = "
     >
       {fase === "transcrevendo" ? <Loader2 size={15} className="girando" /> : fase === "gravando" ? <Square size={13} /> : <Mic size={15} />}
     </button>
-    {fase !== "parado" && createPortal(<AvisoGravando fase={fase} gravacao={gravacao} />, botao.current?.ownerDocument.body ?? document.body)}
+    {fase !== "parado" && createPortal(<AvisoGravando fase={fase} gravacao={gravacao} recuperando={recuperando} />, botao.current?.ownerDocument.body ?? document.body)}
     </>
   );
 }
@@ -206,7 +231,7 @@ export function BotaoDitado({ aoTexto, aoParcial, aoEnviar, controle, titulo = "
 const FAIXAS = 28;
 
 /** O aviso no meio da parte de baixo da tela enquanto grava: o espectro da voz (mexe quando o microfone pega). */
-function AvisoGravando({ fase, gravacao }: { fase: "gravando" | "transcrevendo"; gravacao: React.RefObject<D.Gravacao | null> }) {
+function AvisoGravando({ fase, gravacao, recuperando }: { fase: "gravando" | "transcrevendo"; gravacao: React.RefObject<D.Gravacao | null>; recuperando: boolean }) {
   const tela = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     const c = tela.current;
@@ -243,7 +268,7 @@ function AvisoGravando({ fase, gravacao }: { fase: "gravando" | "transcrevendo";
     <div className={`ditado-aviso ${fase}`} role="status">
       <span className="ditado-aviso-ponto" />
       <canvas ref={tela} className="ditado-espectro" />
-      <span className="ditado-aviso-texto">{fase === "gravando" ? <>Ouvindo · <kbd>Esc</kbd> cancela</> : "Transcrevendo…"}</span>
+      <span className="ditado-aviso-texto">{recuperando ? (fase === "gravando" ? "Recuperando… pode continuar falando" : "Recuperando…") : fase === "gravando" ? <>Ouvindo · <kbd>Esc</kbd> cancela</> : "Transcrevendo…"}</span>
     </div>
   );
 }
@@ -302,14 +327,7 @@ function ouvirAtalhoDoDitado() {
   }, true);
 }
 
-function juntar(partes: Float32Array[]): Float32Array {
-  const a = new Float32Array(partes.reduce((n, p) => n + p.length, 0));
-  let i = 0;
-  for (const p of partes) { a.set(p, i); i += p.length; }
-  return a;
-}
-
-const TEMPOS: [number, string][] = [[-1, "Logo depois do ditado"], [1, "depois de 1 minuto"], [5, "depois de 5 minutos"], [15, "depois de 15 minutos"], [30, "depois de 30 minutos"], [0, "Nunca (fica carregado)"]];
+const TEMPOS: [number, string][] = [[-1, "Logo depois do ditado"], [1, "depois de 1 minuto"], [5, "depois de 5 minutos"], [10, "depois de 10 minutos"], [15, "depois de 15 minutos"], [30, "depois de 30 minutos"], [0, "Nunca (fica carregado)"]];
 
 /** Configurações → Ditado: a lista de modelos; baixar, escolher, apagar; quanto tempo o modelo fica na memória. */
 export function SecaoDitado() {
@@ -420,8 +438,8 @@ export function SecaoDitado() {
 
       <h4>Memória</h4>
       <p className="dica">
-        Baixar só guarda no disco; o modelo carrega quando você dita e sai da memória depois de um tempo sem uso (a
-        barra de status mostra enquanto ele está carregado, com a memória medida de verdade).
+        Baixar só guarda no disco; o modelo carrega quando você dita e sai da memória depois de um tempo sem uso, que só
+        começa a contar quando o ditado termina (a barra de status mostra enquanto ele está carregado, com a memória medida de verdade).
       </p>
       <label className="ditado-tempo">
         Descarregar
@@ -430,7 +448,7 @@ export function SecaoDitado() {
         </select>
         {D.minutosParaDescarregar() >= 0 && "sem uso"}
       </label>
-      {carregado && <button className="btn" style={{ marginTop: 10 }} onClick={D.descarregar}>Descarregar agora</button>}
+      {carregado && <button className="btn" style={{ marginTop: 10 }} disabled={D.ditandoAgora()} title={D.ditandoAgora() ? "Espere o ditado terminar" : undefined} onClick={D.descarregar}>Descarregar agora</button>}
 
       <h4>Testar</h4>
       <TesteDitado />
@@ -466,13 +484,15 @@ export function IndicadorDitado({ interfaceRam }: { interfaceRam: number | null 
   const mb = ram != null ? `~${Math.round(ram / 1048576)} MB` : "…";
   const onde = e.dispositivo === "gpu" ? "na placa de vídeo" : "no processador";
   const min = D.minutosParaDescarregar();
-  const resta = min > 0 ? Math.max(0, Math.ceil((e.ultimoUso + min * 60_000 - Date.now()) / 60_000)) : null;
+  const ditando = D.ditandoAgora();
+  const resta = min > 0 && !ditando ? Math.max(0, Math.ceil((e.ultimoUso + min * 60_000 - Date.now()) / 60_000)) : null;
   // "logo depois do ditado": aparece só enquanto você dita
   return (
     <button
       className="bs-medida ditado-indicador"
+      disabled={ditando}
       onClick={D.descarregar}
-      title={`Ditado: ${e.modelo.nome} carregado ${onde} (a interface cresceu ${mb} desde que ele subiu)${resta != null ? ` · descarrega em ${resta} min sem uso` : ""}. Clique para descarregar agora.`}
+      title={`Ditado: ${e.modelo.nome} carregado ${onde} (a interface cresceu ${mb} desde que ele subiu)${resta != null ? ` · descarrega em ${resta} min sem uso` : ""}. ${ditando ? "Fica na memória até o ditado terminar." : "Clique para descarregar agora."}`}
     >
       <Mic size={12} /> {e.modelo.nome} · {mb}{e.dispositivo === "gpu" ? " · placa" : ""}{resta != null ? ` · ${resta} min` : ""}
     </button>

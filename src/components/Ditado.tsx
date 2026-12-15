@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { Check, Download, Loader2, Mic, Square, Trash2 } from "lucide-react";
 import { api } from "../api";
@@ -49,9 +49,37 @@ function mostrarPonto(el: Campo, pos: number) {
   else if (h > el.scrollTop + el.clientHeight || h < el.scrollTop + 24) el.scrollTop = h - el.clientHeight;
 }
 
+/** O trecho que ainda está vindo do modelo aparece mais apagado. A caixa de escrever não aceita duas cores: o texto dela
+ *  fica transparente e uma cópia, com a mesma letra e no mesmo lugar, é desenhada por cima. Devolve como desfazer. */
+function apagarTrecho(el: Campo, { ini, fim }: Lugar): () => void {
+  const st = getComputedStyle(el), linha = el instanceof HTMLInputElement;
+  const capa = document.createElement("div"), texto = document.createElement("div"), dito = document.createElement("span");
+  capa.className = "ditado-capa";
+  capa.ariaHidden = "true";
+  dito.className = "ditado-vindo";
+  dito.textContent = el.value.slice(ini, fim);
+  texto.append(el.value.slice(0, ini), dito, el.value.slice(fim) + "\u200b");
+  for (const k of ["fontFamily", "fontSize", "fontWeight", "fontStyle", "fontFeatureSettings", "fontVariationSettings", "letterSpacing", "lineHeight", "textAlign", "padding", "tabSize", "color"] as const) texto.style[k] = st[k];
+  texto.style.whiteSpace = linha ? "pre" : "pre-wrap";
+  capa.append(texto);
+  const ajeitar = () => {
+    Object.assign(capa.style, { left: `${el.offsetLeft + el.clientLeft}px`, top: `${el.offsetTop + el.clientTop}px`, width: `${el.clientWidth}px`, height: `${el.clientHeight}px` });
+    // o campo de uma linha centraliza o texto na altura dele
+    if (linha) texto.style.lineHeight = `${el.clientHeight - parseFloat(st.paddingTop) - parseFloat(st.paddingBottom)}px`;
+    texto.style.transform = `translate(${-el.scrollLeft}px, ${-el.scrollTop}px)`;
+  };
+  el.after(capa);
+  ajeitar();
+  el.dataset.ditadoVindo = "";
+  el.addEventListener("scroll", ajeitar);
+  const obs = new ResizeObserver(ajeitar);
+  obs.observe(el);
+  return () => { obs.disconnect(); el.removeEventListener("scroll", ajeitar); capa.remove(); delete el.dataset.ditadoVindo; };
+}
+
 /**
  * O campo de um microfone: o ditado entra onde o cursor estava quando começou (e no lugar do que estava selecionado).
- * Enquanto ele roda, o campo fica só de leitura e mostra o texto que já saiu nesse ponto; no fim, `aoTexto` põe o
+ * Enquanto ele roda, o campo fica só de leitura e mostra o texto que já saiu nesse ponto, mais apagado; no fim, `aoTexto` põe o
  * texto e deixa o cursor depois dele. Esc deixa tudo como estava. Campo em que o cursor nunca esteve: entra no fim.
  * Com `guardarRascunho`, o texto parcial é guardado a cada pedaço.
  * Uso: `value={c.mostrado}`, `readOnly={c.ditando}` no campo e `aoParcial`, `controle` e `aoTexto` no `BotaoDitado`;
@@ -86,8 +114,12 @@ export function useCampoDitado(campo: RefObject<Campo | null>, texto: string, se
   };
   const juntar = (t: string) => encaixarDitado(atual.current, lugar.current, t).texto;
   const mostrado = parcial === null ? texto : juntar(parcial);
-  useEffect(() => {
-    if (parcial && campo.current) mostrarPonto(campo.current, encaixarDitado(texto, lugar.current, parcial).cursor);
+  useLayoutEffect(() => {
+    const el = campo.current;
+    if (!parcial || !el) return;
+    const { cursor } = encaixarDitado(texto, lugar.current, parcial);
+    mostrarPonto(el, cursor);
+    return apagarTrecho(el, { ini: lugar.current.ini, fim: cursor });
   }, [parcial, texto, campo]);
 
   // o que já saiu vai para o rascunho enquanto você fala: se o app fechar no meio, está lá ao reabrir
@@ -122,7 +154,7 @@ export interface ControleDitado { enviar: () => boolean }
 
 /**
  * Microfone: clique para falar, clique de novo para parar; o texto vai para `aoTexto`. Sem modelo baixado e escolhido,
- * avisa e leva às Configurações. Esc cancela a gravação. Com `aoParcial`, o campo acompanha o ditado (ver
+ * avisa e leva às Configurações. Esc descarta o ditado. Com `aoParcial`, o campo acompanha o ditado (ver
  * `useCampoDitado`): "" quando começa, o texto que já saiu (streaming), e null quando acaba. Enquanto grava, um aviso
  * na parte de baixo da tela mostra o espectro da voz, para saber que o microfone está pegando.
  */
@@ -286,7 +318,7 @@ export function BotaoDitado({ aoTexto, aoParcial, aoEnviar, controle, titulo = "
       type="button"
       ref={botao}
       className={`btn-icone ditado-botao ${fase}`}
-      title={fase === "gravando" ? "Gravando: clique para parar (Esc cancela)" : fase === "transcrevendo" ? "Transcrevendo…" : titulo}
+      title={fase === "gravando" ? `Gravando: clique ou ${combinacao("ditar")} para terminar (Esc descarta o que foi dito)` : fase === "transcrevendo" ? "Transcrevendo…" : titulo}
       onClick={clicar}
     >
       {fase === "transcrevendo" ? <Loader2 size={15} className="girando" /> : fase === "gravando" ? <Square size={13} /> : <Mic size={15} />}
@@ -336,7 +368,7 @@ function AvisoGravando({ fase, gravacao, recuperando }: { fase: "gravando" | "tr
     <div className={`ditado-aviso ${fase}`} role="status">
       <span className="ditado-aviso-ponto" />
       <canvas ref={tela} className="ditado-espectro" />
-      <span className="ditado-aviso-texto">{recuperando ? (fase === "gravando" ? "Recuperando… pode continuar falando" : "Recuperando…") : fase === "gravando" ? <>Ouvindo · <kbd>Esc</kbd> cancela</> : "Transcrevendo…"}</span>
+      <span className="ditado-aviso-texto">{recuperando ? (fase === "gravando" ? "Recuperando… pode continuar falando" : "Recuperando…") : fase === "gravando" ? <>Ouvindo · <kbd>{combinacao("ditar")}</kbd> termina <span className="ditado-descarta">· <kbd>Esc</kbd> descarta</span></> : "Transcrevendo…"}</span>
     </div>
   );
 }

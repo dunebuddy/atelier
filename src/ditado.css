@@ -49,3 +49,10 @@
 
 /* o campo enquanto o ditado roda: só leitura, sem o cursor piscando */
 .ditando { caret-color: transparent; cursor: default; }
+
+/* o trecho que ainda vem do modelo, mais apagado que o que você escreveu (ver apagarTrecho) */
+[data-ditado-vindo] { -webkit-text-fill-color: transparent; }
+.ditado-capa { position: absolute; overflow: hidden; pointer-events: none; }
+.ditado-capa > div { box-sizing: border-box; overflow-wrap: break-word; transform-origin: 0 0; }
+.ditado-vindo { opacity: .55; }
+.ditado-descarta { opacity: .6; }

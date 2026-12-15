@@ -734,7 +734,7 @@ function MsgUsuario({ e, i, reusar, mandar, eventos }: { e: Ev; i: number; reusa
   }
   return (
     <div className="cv-msg cv-usuario">
-      <div className="cv-balao">{e.texto}</div>
+      {!!e.texto?.trim() && <div className="cv-balao">{e.texto}</div>}
       {!!e.anexos?.length && <div className="cv-anexos cv-anexos-msg">{e.anexos.map((a, k) => <span key={k} className="cv-chip"><Paperclip size={11} /> {a.nome ?? a.caminho}</span>)}</div>}
       <div className="cv-acoes-msg">
         <span>{hora(e.hora)}</span>

@@ -2,7 +2,7 @@
 .ck:focus { outline: none; }
 .ck-folha { max-width: 920px; width: 100%; margin: 0 auto; padding: 18px 22px 60px; box-sizing: border-box; }
 .ck-cabeca { display: flex; align-items: center; gap: 10px; color: var(--acento); }
-.ck-h1 { flex: 1; min-width: 0; font-family: "Fraunces Variable", Georgia, serif; font-size: 24px; font-weight: 600; color: var(--texto); background: none; border: 0; border-radius: 6px; padding: 2px 4px; }
+.ck-h1 { flex: 1; min-width: 0; font-family: "Fraunces Variable", "Atelier Emoji", Georgia, serif; font-size: 24px; font-weight: 600; color: var(--texto); background: none; border: 0; border-radius: 6px; padding: 2px 4px; }
 .ck-h1:hover { background: var(--hover); }
 .ck-h1:focus { outline: none; background: var(--hover); }
 /* a barra "X de Y passos" fica presa no topo ao rolar (só ela) */
@@ -11,9 +11,9 @@
 .ck-barra { flex: 1; height: 7px; border-radius: 99px; background: var(--borda); overflow: hidden; }
 .ck-barra > div { height: 100%; background: var(--acento); transition: width .25s; }
 .ck-avisos { margin: 8px 0; display: block; font-size: 13px; }
-.ck-folha h2 { font-family: "Fraunces Variable", Georgia, serif; font-size: 18px; font-weight: 600; margin: 26px 0 8px; }
+.ck-folha h2 { font-family: "Fraunces Variable", "Atelier Emoji", Georgia, serif; font-size: 18px; font-weight: 600; margin: 26px 0 8px; }
 .ck-h-recolhe button { border: 0; background: none; font: inherit; color: inherit; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; padding: 0; }
-.ck-conta { font-family: "Inter Variable", system-ui, sans-serif; font-size: 11px; font-weight: 500; opacity: .7; }
+.ck-conta { font-family: "Inter Variable", "Atelier Emoji", system-ui, sans-serif; font-size: 11px; font-weight: 500; opacity: .7; }
 .ck-vazio { color: var(--texto-3); font-size: 13.5px; padding: 6px 0; }
 .ck-nada { color: var(--texto-3); font-size: 12.5px; font-style: italic; }
 .ck-check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--texto-2); cursor: pointer; }

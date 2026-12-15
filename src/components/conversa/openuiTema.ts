@@ -6,8 +6,8 @@ import { createTheme, defaultLightTheme, type Theme } from "@openuidev/react-ui"
 const DEGRAU: Record<string, string> = { "14px": "13px", "16px": "14px", "18px": "16px", "24px": "20px", "28px": "24px", "32px": "28px" };
 const menor = (v: string) => v.replace(/\b\d+px/, (t) => DEGRAU[t] ?? t);
 
-const INTER = '"Inter Variable", "Segoe UI", system-ui, sans-serif';
-const FRAUNCES = '"Fraunces Variable", Georgia, serif';
+const INTER = '"Inter Variable", "Atelier Emoji", "Segoe UI", system-ui, sans-serif';
+const FRAUNCES = '"Fraunces Variable", "Atelier Emoji", Georgia, serif';
 
 // Os tokens de tipografia compostos ("400 16px/1.5 \"Inter\", sans-serif") trazem a fonte embutida:
 // trocar só fontBody não basta, então reescrevemos todos a partir do tema padrão.

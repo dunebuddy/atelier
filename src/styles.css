@@ -4,6 +4,8 @@
 @import "@fontsource-variable/inter";
 @import "@fontsource-variable/fraunces";
 @import "@fontsource-variable/cascadia-code";
+/* os emojis: desenhos do Lucide dentro das três famílias (scripts/emojis) */
+@import "./fontes/emojis.css";
 
 :root,
 [data-tema="claro"] {
@@ -116,7 +118,7 @@
 }
 
 /* a fonte de código, num lugar só */
-:root { --mono: "Cascadia Code Variable", "Cascadia Code", monospace; }
+:root { --mono: "Cascadia Code Variable", "Atelier Emoji", "Cascadia Code", monospace; }
 
 * { box-sizing: border-box; }
 
@@ -125,7 +127,7 @@ html, body, #root { height: 100%; margin: 0; }
 body {
   background: var(--moldura);
   color: var(--texto);
-  font-family: "Inter Variable", "Segoe UI", system-ui, sans-serif;
+  font-family: "Inter Variable", "Atelier Emoji", "Segoe UI", system-ui, sans-serif;
   font-size: 14px;
   line-height: 1.5;
   font-feature-settings: "cv11", "ss01";
@@ -149,7 +151,7 @@ kbd {
 ::-webkit-scrollbar-thumb:hover { background: var(--texto-3); background-clip: content-box; border: 3px solid transparent; }
 
 .serif, h1, .titulo-grande, .config-corpo h3 {
-  font-family: "Fraunces Variable", Georgia, serif;
+  font-family: "Fraunces Variable", "Atelier Emoji", Georgia, serif;
   font-optical-sizing: auto;
   font-variation-settings: "SOFT" 50, "WONK" 0;
 }
@@ -268,7 +270,7 @@ body.redimensionando-v, body.redimensionando-v * { cursor: ns-resize !important;
 
 .bancada-icone {
   width: 30px; height: 30px; border-radius: 9px; flex-shrink: 0; display: grid; place-items: center; font-weight: 700; font-size: 13px;
-  background: var(--acento); color: var(--acento-texto); font-family: "Fraunces Variable", Georgia, serif;
+  background: var(--acento); color: var(--acento-texto); font-family: "Fraunces Variable", "Atelier Emoji", Georgia, serif;
 }
 .bancada-icone.pequeno { width: 20px; height: 20px; border-radius: 6px; font-size: 11px; }
 
@@ -756,7 +758,7 @@ tr:hover .celula .vazio, .prop-valor .vazio { opacity: 1; }
 .editor .diagrama-svg svg { max-width: 100%; height: auto; }
 .editor .diagrama-erro { color: var(--texto-3); font-size: 13px; }
 .editor .diagrama-botao { margin-top: 8px; font-size: 12px; padding: 2px 8px; }
-.editor .ProseMirror h1, .editor .ProseMirror h2, .editor .ProseMirror h3 { font-family: "Fraunces Variable", Georgia, serif; font-weight: 600; letter-spacing: -0.01em; line-height: 1.25; }
+.editor .ProseMirror h1, .editor .ProseMirror h2, .editor .ProseMirror h3 { font-family: "Fraunces Variable", "Atelier Emoji", Georgia, serif; font-weight: 600; letter-spacing: -0.01em; line-height: 1.25; }
 .editor .ProseMirror h1 { font-size: 27px; margin: 1.2em 0 0.25em; }
 .editor .ProseMirror h2 { font-size: 21px; margin: 1.1em 0 0.2em; }
 .editor .ProseMirror h3 { font-size: 17px; margin: 1em 0 0.1em; }
@@ -977,7 +979,7 @@ button.tipo-chip.grande:hover { border-color: var(--acento); }
 .ldt-dia { margin-bottom: 30px; }
 .ldt-data { font-size: 19px; font-weight: 600; margin: 0 0 12px; display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
 .ldt-data::first-letter { text-transform: uppercase; }
-.ldt-conta { font-family: "Inter Variable", system-ui, sans-serif; font-size: 12px; font-weight: 500; color: var(--texto-3); }
+.ldt-conta { font-family: "Inter Variable", "Atelier Emoji", system-ui, sans-serif; font-size: 12px; font-weight: 500; color: var(--texto-3); }
 .ldt-lista { list-style: none; margin: 0; padding: 0; position: relative; }
 .ldt-lista::before { content: ""; position: absolute; left: 89px; top: 10px; bottom: 10px; width: 2px; background: var(--borda); border-radius: 2px; }
 .ldt-evento { display: grid; grid-template-columns: 76px 28px 1fr; align-items: start; position: relative; padding: 7px 0; }

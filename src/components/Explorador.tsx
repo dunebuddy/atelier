@@ -21,6 +21,7 @@ import { verImagem } from "./VerImagem";
 import { ChecklistTela } from "./Checklist";
 import { ehChecklist } from "../checklist";
 import "../documentos.css";
+import { useFonteEmojis } from "../fontes/embutida";
 
 /** Abre o explorador numa janela ao lado, na pasta (e, se vier, já mostrando um arquivo). */
 export function abrirExplorador(raiz: string, arquivo?: string, titulo?: string) {
@@ -503,20 +504,22 @@ function escaparHtml(s: string) {
 /** Markdown renderizado numa caixa isolada (sem script, sem acesso ao atelier), com as cores do tema. */
 function Moldura({ html, base, frame, aoCarregar }: { html: string; base?: string; frame?: React.MutableRefObject<HTMLIFrameElement | null>; aoCarregar?: () => void }) {
   const comentar = useScriptComentar();
+  const emojis = useFonteEmojis(html);
   const cs = getComputedStyle(document.documentElement);
   const v = (n: string) => cs.getPropertyValue(`--${n}`).trim();
-  const doc = `<!doctype html><html><head><meta charset="utf-8"><base target="_blank"${base ? ` href="${base.replace(/"/g, "%22")}"` : ""}>${repasseDaMoldura()}${scriptDaMoldura(comentar)}<style>
-    body{margin:0;padding:18px 22px 40px;font:14.5px/1.65 "Inter Variable","Segoe UI",system-ui,sans-serif;color:${v("texto")};background:${v("bg")}}
-    h1,h2,h3{font-family:"Fraunces Variable",Georgia,serif;font-weight:600;line-height:1.25;margin:1.2em 0 .4em}
+  const doc = `<!doctype html><html><head><meta charset="utf-8"><base target="_blank"${base ? ` href="${base.replace(/"/g, "%22")}"` : ""}>${repasseDaMoldura()}${scriptDaMoldura(comentar)}<style>${emojis ?? ""}
+    body{margin:0;padding:18px 22px 40px;font:14.5px/1.65 "Atelier Emoji","Inter Variable","Segoe UI",system-ui,sans-serif;color:${v("texto")};background:${v("bg")}}
+    h1,h2,h3{font-family:"Atelier Emoji","Fraunces Variable",Georgia,serif;font-weight:600;line-height:1.25;margin:1.2em 0 .4em}
     h1{font-size:26px} h2{font-size:21px} h3{font-size:17px}
-    a{color:${v("acento")}} code{background:${v("codigo")};padding:1px 5px;border-radius:5px;font:12.5px "Cascadia Code",Consolas,monospace}
+    a{color:${v("acento")}} code{background:${v("codigo")};padding:1px 5px;border-radius:5px;font:12.5px "Atelier Emoji","Cascadia Code",Consolas,monospace}
     pre{background:${v("codigo")};padding:12px 14px;border-radius:9px;overflow:auto} pre code{background:none;padding:0}
     blockquote{border-left:3px solid ${v("acento")};margin:.6em 0;padding:2px 14px;color:${v("texto-2")}}
     table{border-collapse:collapse} td,th{border:1px solid ${v("borda-forte")};padding:5px 9px}
     img{max-width:100%} hr{border:0;border-top:1px dashed ${v("borda-forte")}}
     ${cssDiagrama}
-    pre.txt{margin:0;padding:0;background:none;white-space:pre-wrap;word-break:break-word;font:13px/1.55 "Cascadia Code",Consolas,monospace}
+    pre.txt{margin:0;padding:0;background:none;white-space:pre-wrap;word-break:break-word;font:13px/1.55 "Atelier Emoji","Cascadia Code",Consolas,monospace}
   </style></head><body>${html}</body></html>`;
+  if (emojis == null) return null;
   return <iframe ref={frame} onLoad={aoCarregar} className="ex-moldura" sandbox="allow-popups allow-scripts" srcDoc={doc} title="Markdown" />;
 }
 

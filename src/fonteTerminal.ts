@@ -7,6 +7,9 @@ import { guardar, ler } from "./ui";
 /** A Cascadia Code vai junto com o app (styles.css), com este nome: o terminal padrão é igual em qualquer computador. */
 const EMBUTIDA = "Cascadia Code Variable";
 
+/** Os emojis do app (src/fontes): as famílias embutidas já os trazem; esta completa as teclas (1️⃣). */
+const EMOJI = "Atelier Emoji";
+
 export interface FonteTerminal { familia: string; tamanho: number }
 
 export const FONTE_PADRAO: FonteTerminal = { familia: "Cascadia Code", tamanho: 13 };
@@ -41,7 +44,7 @@ export function guardarFonteTerminal(f: FonteTerminal) {
 
 /** A pilha de fontes para o xterm: a escolhida, as Nerd Fonts para os ícones e as de sempre. */
 export function pilhaDeFontes(familia: string): string {
-  const lista = [familia === FONTE_PADRAO.familia ? EMBUTIDA : familia, ...SIMBOLOS, EMBUTIDA];
+  const lista = [familia === FONTE_PADRAO.familia ? EMBUTIDA : familia, ...SIMBOLOS, EMBUTIDA, EMOJI];
   return [...new Set(lista)].map(aspas).join(", ") + ", monospace";
 }
 
@@ -59,9 +62,9 @@ export function instalada(familia: string): boolean {
   });
 }
 
-/** Espera a fonte embutida (letras, negrito e as linhas das caixas): o terminal mede a largura da coluna com ela. */
+/** Espera a fonte embutida (letras, negrito, as linhas das caixas e os emojis): o terminal mede a largura da coluna com ela. */
 export function fonteEmbutidaPronta(): Promise<unknown> {
   const f = document.fonts;
   if (!f) return Promise.resolve();
-  return Promise.all([f.load(`13px "${EMBUTIDA}"`, "aã─█"), f.load(`700 13px "${EMBUTIDA}"`, "a"), f.ready]).catch(() => {});
+  return Promise.all([f.load(`13px "${EMBUTIDA}"`, "aã─█"), f.load(`700 13px "${EMBUTIDA}"`, "a"), f.load(`13px "${EMBUTIDA}"`, "🚀"), f.load(`13px "${EMOJI}"`, "1"), f.ready]).catch(() => {});
 }

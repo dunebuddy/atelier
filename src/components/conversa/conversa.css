@@ -44,7 +44,7 @@
 .cv-chat { flex: 1; min-width: 0; display: flex; flex-direction: column; position: relative; }
 .cv-cab { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--borda); }
 .cv-titulo { display: flex; flex-direction: column; line-height: 1.25; min-width: 0; }
-.cv-titulo b { font-family: "Fraunces Variable", Georgia, serif; font-size: 15px; font-weight: 600; }
+.cv-titulo b { font-family: "Fraunces Variable", "Atelier Emoji", Georgia, serif; font-size: 15px; font-weight: 600; }
 .cv-titulo .cv-fraco { font-size: 11.5px; display: flex; align-items: center; gap: 4px; }
 
 .cv-agente-caixa, .cv-contexto-caixa { position: relative; }
@@ -140,7 +140,7 @@
 .cv-cartoes .cv-cartao { margin: 0; }
 .cv-stat { display: flex; flex-direction: column; gap: 2px; }
 .cv-stat .rotulo { font-size: 11.5px; color: var(--texto-3); }
-.cv-stat b { font-size: 20px; font-family: "Fraunces Variable", Georgia, serif; font-weight: 600; }
+.cv-stat b { font-size: 20px; font-family: "Fraunces Variable", "Atelier Emoji", Georgia, serif; font-weight: 600; }
 .cv-stat b.bom { color: var(--t-green); } .cv-stat b.ruim { color: var(--t-red); }
 .cv-stat .nota { font-size: 11.5px; color: var(--texto-3); }
 .cv-pergunta { display: flex; flex-direction: column; gap: 6px; }
@@ -244,7 +244,7 @@
 .cv-pop-rolagem { max-height: 260px; overflow-y: auto; }
 .cv-pop-esq { left: 0; right: auto; }
 .cv-titulo b { cursor: default; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cv-titulo-campo { font-family: "Fraunces Variable", Georgia, serif; font-size: 15px; font-weight: 600; border: 1px solid var(--acento); border-radius: 6px; background: var(--bg); color: var(--texto); padding: 1px 6px; outline: none; }
+.cv-titulo-campo { font-family: "Fraunces Variable", "Atelier Emoji", Georgia, serif; font-size: 15px; font-weight: 600; border: 1px solid var(--acento); border-radius: 6px; background: var(--bg); color: var(--texto); padding: 1px 6px; outline: none; }
 .cv-desligado { color: var(--t-orange); }
 .cv-cab { min-width: 0; }
 .cv-titulo { flex: 0 1 auto; overflow: hidden; }
@@ -272,7 +272,7 @@
 .cv-pergunta .cv-botao { align-self: flex-start; }
 
 .cv-vazio { display: flex; flex-direction: column; align-items: center; gap: 6px; margin: 12vh auto 0; text-align: center; }
-.cv-vazio b { font-family: "Fraunces Variable", Georgia, serif; font-size: 18px; }
+.cv-vazio b { font-family: "Fraunces Variable", "Atelier Emoji", Georgia, serif; font-size: 18px; }
 .cv-vazio .cv-fraco { font-size: 12.5px; max-width: 420px; overflow-wrap: anywhere; }
 
 .cv-compositor { position: relative; }
@@ -305,7 +305,7 @@
 
 .cv-modal-fundo { position: fixed; inset: 0; z-index: 50; background: rgba(0,0,0,.35); display: grid; place-items: center; }
 .cv-modal { width: min(640px, 92vw); max-height: 80vh; display: flex; flex-direction: column; gap: 8px; background: var(--bg-elev); border: 1px solid var(--borda); border-radius: 14px; box-shadow: var(--sombra); padding: 14px 16px; }
-.cv-modal-cab { display: flex; align-items: center; justify-content: space-between; font-family: "Fraunces Variable", Georgia, serif; font-size: 16px; }
+.cv-modal-cab { display: flex; align-items: center; justify-content: space-between; font-family: "Fraunces Variable", "Atelier Emoji", Georgia, serif; font-size: 16px; }
 .cv-modal p { margin: 0; font-size: 12.5px; line-height: 1.5; }
 .cv-abas-agente { display: flex; flex-wrap: wrap; gap: 4px; }
 .cv-abas-agente button { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 8px; font-size: 12.5px; color: var(--texto-2); white-space: nowrap; }
@@ -528,11 +528,11 @@
 
 /* ---------- acabamento do OpenUI na conversa ---------- */
 .cvr { margin-left: 29px; min-width: 0; overflow-wrap: anywhere; }
-.cvr .openui-markdown-renderer, .cvr .openui-markdown-renderer :is(p, li, ul, ol, a, li::marker) { font: 400 14px/1.62 "Inter Variable", "Segoe UI", system-ui, sans-serif; letter-spacing: normal; }
+.cvr .openui-markdown-renderer, .cvr .openui-markdown-renderer :is(p, li, ul, ol, a, li::marker) { font: 400 14px/1.62 "Inter Variable", "Atelier Emoji", "Segoe UI", system-ui, sans-serif; letter-spacing: normal; }
 .cvr .openui-markdown-renderer strong { font: inherit; font-weight: 650; letter-spacing: normal; }
 .cvr .openui-markdown-renderer > * { margin: 0 0 10px; }
 .cvr .openui-markdown-renderer > :last-child { margin-bottom: 0; }
-.cvr .openui-markdown-renderer :is(h1, h2, h3, h4, h5, h6) { font: 600 15px/1.4 "Fraunces Variable", Georgia, serif; margin: 16px 0 5px; }
+.cvr .openui-markdown-renderer :is(h1, h2, h3, h4, h5, h6) { font: 600 15px/1.4 "Fraunces Variable", "Atelier Emoji", Georgia, serif; margin: 16px 0 5px; }
 .cvr .openui-markdown-renderer h1 { font-size: 18px; } .cvr .openui-markdown-renderer h2 { font-size: 16.5px; }
 .cvr .openui-markdown-renderer > :first-child { margin-top: 0; }
 .cvr .openui-markdown-renderer :is(ul, ol) { padding-left: 22px; }

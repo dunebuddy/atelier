@@ -258,15 +258,15 @@ body.redimensionando-v, body.redimensionando-v * { cursor: ns-resize !important;
 }
 .sb-item:hover { background: var(--hover); color: var(--texto); }
 .sb-item.ativo { background: var(--ativo); color: var(--texto); }
-.sb-item .tipo-chip { width: 28px; border: none; background: none; font-size: 16px; }
+.sb-item .tipo-chip { width: 28px; }
 .sb-item .rotulo { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .tipo-chip {
-  width: 26px; height: 26px; border-radius: 8px; display: grid; place-items: center; flex-shrink: 0; font-size: 14px;
-  background: var(--bg-fundo); border: 1px solid var(--borda); line-height: 1;
+  width: 26px; height: 26px; border-radius: 8px; display: grid; place-items: center; flex-shrink: 0; font-size: 16px; line-height: 1;
 }
-.tipo-chip.pequeno { width: 22px; height: 22px; border-radius: 6px; font-size: 12px; }
-.tipo-chip.grande { width: 52px; height: 52px; border-radius: 15px; font-size: 26px; color: var(--acento); }
+/* o ícone fica solto, sem caixa nem borda; o que é botão ganha só o fundo com o mouse em cima */
+.tipo-chip.pequeno { width: 22px; height: 22px; border-radius: 6px; font-size: 15px; color: var(--texto-2); }
+.tipo-chip.grande { width: 48px; height: 48px; margin-left: -7px; border-radius: 12px; font-size: 29px; color: var(--acento); }
 
 .bancada-icone {
   width: 30px; height: 30px; border-radius: 9px; flex-shrink: 0; display: grid; place-items: center; font-weight: 700; font-size: 13px;
@@ -655,8 +655,7 @@ tr:hover .celula .vazio, .prop-valor .vazio { opacity: 1; }
 .pagina { max-width: 1180px; margin: 0 auto; padding: 40px 44px 120px; }
 .pagina-cabeca { margin-bottom: 26px; }
 .pagina-icone {
-  width: 58px; height: 58px; border-radius: 16px; display: grid; place-items: center; font-size: 30px; flex-shrink: 0;
-  background: var(--bg-fundo); border: 1px solid var(--borda);
+  width: 48px; height: 48px; margin-left: -7px; display: grid; place-items: center; font-size: 31px; line-height: 1; flex-shrink: 0; color: var(--acento);
 }
 .pagina-meta { display: flex; align-items: center; gap: 7px; color: var(--texto-3); font-size: 12.5px; margin-bottom: 14px; }
 /* ícone à esquerda, título à direita (quebra ao lado do ícone); as ações vêm embaixo */
@@ -895,7 +894,7 @@ pre.trecho {
 }
 .titulo-visao:hover { background: var(--hover); }
 .titulo-visao:focus { background: var(--hover); }
-button.tipo-chip.grande:hover { border-color: var(--acento); }
+button.tipo-chip.grande[title]:hover { background: var(--hover); }
 
 .vista-ferramentas { flex-wrap: wrap; }
 .seletor-layout { display: inline-flex; background: var(--hover); border-radius: 10px; padding: 3px; gap: 2px; }

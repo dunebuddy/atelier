@@ -566,7 +566,7 @@ function PastaValor({ pasta, aoMudar, aoCriar }: { pasta: string | null; aoMudar
     <div className="prop-valor" onClick={() => setEditando(true)} style={{ gap: 6 }} title={pasta ?? "Clique para ligar uma pasta existente"}>
       {pasta ? (
         <>
-          <span style={{ fontFamily: "Cascadia Code, Consolas, monospace", fontSize: 12, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+          <span style={{ fontFamily: "var(--mono)", fontSize: 12, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
             {pasta.split(/[\\/]/).filter(Boolean).pop()}
           </span>
           <span style={{ marginLeft: "auto" }} onClick={(e) => e.stopPropagation()}>

@@ -7,7 +7,7 @@ import { bate, doPainel } from "../atalhos";
 import { atender, estadoDaSessao, marcarAgente, sessaoEmFoco } from "../agentes";
 import { BANCADA_DA_JANELA } from "../janela";
 import { usarLarguras } from "../larguras";
-import { lerFonteTerminal, pilhaDeFontes } from "../fonteTerminal";
+import { fonteEmbutidaPronta, lerFonteTerminal, pilhaDeFontes } from "../fonteTerminal";
 import { abrirLinkDoTerminal } from "../linkTerminal";
 
 // O terminal em si (xterm ligado ao processo pelo WebSocket). Fica num arquivo à parte para ser carregado só quando
@@ -69,7 +69,7 @@ export function TerminalXterm({ aba, visivel }: { aba: Aba; visivel: boolean; ao
     focar.current = () => { if (!morto && caixa.current?.closest(".janela.ativa")) term.focus(); };
     focar.current();
     // a fonte pode chegar depois do open: mede de novo a célula e redesenha
-    document.fonts?.ready.then(() => {
+    void fonteEmbutidaPronta().then(() => {
       if (morto) return;
       term.options.fontFamily = term.options.fontFamily + " ";
       ajustar.current();

@@ -111,7 +111,7 @@
 .cv-ferr-detalhe { color: var(--texto-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
 .cv-diffstat { margin-left: auto; font-size: 11.5px; font-variant-numeric: tabular-nums; }
 .cv-diffstat .mais { color: var(--t-green); } .cv-diffstat .menos { color: var(--t-red); }
-.cv-diff, .cv-saida { margin: 0; border-top: 1px solid var(--borda); font-family: ui-monospace, "JetBrains Mono", monospace; font-size: 12px; line-height: 1.55; background: var(--codigo); overflow-x: auto; }
+.cv-diff, .cv-saida { margin: 0; border-top: 1px solid var(--borda); font-family: var(--mono); font-size: 12px; line-height: 1.55; background: var(--codigo); overflow-x: auto; }
 .cv-diff { padding: 6px 0; }
 .cv-diff div { padding: 0 12px; white-space: pre; }
 .cv-diff div span { display: inline-block; width: 16px; color: var(--texto-3); }
@@ -406,7 +406,7 @@
 .cv-form-desc { font-size: 12px; }
 .cv-form-msg { white-space: pre-wrap; }
 .cv-form-simnao { display: flex; gap: 6px; }
-.cv-form-url { font-family: var(--mono, monospace); font-size: 12px; word-break: break-all; }
+.cv-form-url { font-family: var(--mono); font-size: 12px; word-break: break-all; }
 .cv-opcao-desc { display: block; font-weight: 400; font-size: 12px; color: var(--texto-3); }
 .cv-form-recusar { gap: 6px; }
 .cv-form-nota { margin-top: 2px; }

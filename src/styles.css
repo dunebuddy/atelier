@@ -1,8 +1,9 @@
 /* atelier — identidade própria: moldura (barra + menu) numa cor, o trabalho numa "folha" arredondada por cima.
-   Títulos em Fraunces (serifada), texto em Inter. Fontes embutidas: mesmo visual no Windows e no Linux. */
+   Títulos em Fraunces (serifada), texto em Inter, código em Cascadia Code (--mono). Fontes embutidas: mesmo visual no Windows e no Linux. */
 
 @import "@fontsource-variable/inter";
 @import "@fontsource-variable/fraunces";
+@import "@fontsource-variable/cascadia-code";
 
 :root,
 [data-tema="claro"] {
@@ -113,6 +114,9 @@
   --marca-letra: var(--bg);
   --marca-travessa: var(--marca-letra);
 }
+
+/* a fonte de código, num lugar só */
+:root { --mono: "Cascadia Code Variable", "Cascadia Code", monospace; }
 
 * { box-sizing: border-box; }
 
@@ -477,7 +481,7 @@ body.redimensionando-v, body.redimensionando-v * { cursor: ns-resize !important;
 .usos label { display: flex; align-items: center; gap: 5px; padding: 3px 9px; border: 1px solid var(--borda); border-radius: 999px; cursor: pointer; color: var(--texto-2); }
 .usos label.ligado { border-color: var(--acento); color: var(--texto); background: var(--acento-suave); }
 .usos input { accent-color: var(--acento); }
-.campo.mono { font-family: "Cascadia Code", Consolas, monospace; font-size: 12.5px; }
+.campo.mono { font-family: var(--mono); font-size: 12.5px; }
 .botao-terminal { display: flex; align-items: center; }
 .botao-terminal .seta { width: 18px; margin-left: -4px; }
 
@@ -598,7 +602,7 @@ body.redimensionando-v, body.redimensionando-v * { cursor: ns-resize !important;
   width: 100%; background: var(--bg-elev); border: 1px solid var(--borda-forte); border-radius: 8px; padding: 6px 10px; outline: none;
 }
 .campo:focus { border-color: var(--acento); box-shadow: 0 0 0 3px var(--acento-suave); }
-.campo.mono { font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace; font-size: 12.5px; }
+.campo.mono { font-family: var(--mono); font-size: 12.5px; }
 
 /* ---------- etiquetas (opções) ---------- */
 
@@ -798,7 +802,7 @@ tr:hover .celula .vazio, .prop-valor .vazio { opacity: 1; }
 .editor .ProseMirror li::marker { color: var(--acento); }
 .editor .ProseMirror li p { margin: 0; }
 .editor .ProseMirror blockquote { border-left: 3px solid var(--acento); margin: 0.5em 0; padding: 2px 14px; color: var(--texto-2); background: var(--bg-fundo); border-radius: 0 8px 8px 0; }
-.editor .ProseMirror code { background: var(--codigo); border: 1px solid var(--borda); border-radius: 5px; padding: 0 5px; font-size: 0.86em; font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace; }
+.editor .ProseMirror code { background: var(--codigo); border: 1px solid var(--borda); border-radius: 5px; padding: 0 5px; font-size: 0.86em; font-family: var(--mono); }
 .editor .ProseMirror pre { background: var(--codigo); border: 1px solid var(--borda); border-radius: 10px; padding: 12px 16px; overflow-x: auto; }
 .editor .ProseMirror pre code { background: none; border: 0; padding: 0; }
 .editor .ProseMirror a { color: var(--acento); text-decoration: underline; text-underline-offset: 3px; }
@@ -864,7 +868,7 @@ tr:hover .celula .vazio, .prop-valor .vazio { opacity: 1; }
 .config-corpo h3 { font-size: 24px; font-weight: 600; margin: 0 0 6px; letter-spacing: -0.01em; }
 .config-corpo h4 { font-size: 10.5px; font-weight: 650; color: var(--texto-3); text-transform: uppercase; letter-spacing: .08em; margin: 30px 0 10px; }
 .config-corpo .dica { color: var(--texto-3); font-size: 13px; margin: 0 0 18px; }
-.config-corpo code { font-family: "Cascadia Code", Consolas, monospace; font-size: 12px; background: var(--codigo); padding: 1px 5px; border-radius: 5px; }
+.config-corpo code { font-family: var(--mono); font-size: 12px; background: var(--codigo); padding: 1px 5px; border-radius: 5px; }
 
 .temas-grade { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
 .tema-cartao { border: 2px solid var(--borda); border-radius: 14px; padding: 8px; text-align: left; transition: border-color .12s; }
@@ -881,7 +885,7 @@ tr:hover .celula .vazio, .prop-valor .vazio { opacity: 1; }
 .bancada-linha.ativa { border-color: var(--acento); background: var(--acento-suave); }
 .bancada-info { flex: 1; min-width: 0; }
 .bancada-nome { font-weight: 600; display: flex; align-items: center; gap: 8px; }
-.bancada-caminho { font-family: "Cascadia Code", Consolas, monospace; font-size: 11.5px; color: var(--texto-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bancada-caminho { font-family: var(--mono); font-size: 11.5px; color: var(--texto-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .selo { font-size: 10px; font-weight: 650; text-transform: uppercase; letter-spacing: .07em; color: var(--acento); }
 .nova-bancada { display: flex; flex-direction: column; gap: 10px; max-width: 560px; }
 .nova-bancada label { display: flex; flex-direction: column; gap: 4px; }
@@ -915,7 +919,7 @@ tr:hover .celula .vazio, .prop-valor .vazio { opacity: 1; }
 .selo-aviso { font-size: 10px; font-weight: 650; text-transform: uppercase; letter-spacing: .06em; color: var(--t-yellow); }
 pre.trecho {
   background: var(--codigo); border: 1px solid var(--borda); border-radius: 9px; padding: 10px 12px; margin: 0 0 8px;
-  font-family: "Cascadia Code", Consolas, monospace; font-size: 12px; overflow-x: auto; white-space: pre;
+  font-family: var(--mono); font-size: 12px; overflow-x: auto; white-space: pre;
 }
 
 /* ---------- visões ---------- */
@@ -1020,7 +1024,7 @@ button.tipo-chip.grande:hover { border-color: var(--acento); }
 .ldt-campo { font-weight: 600; color: var(--texto); }
 .ldt-valor { background: var(--hover); border-radius: 5px; padding: 0 6px; }
 .ldt-seta { color: var(--texto-3); }
-.ldt-pasta { display: inline-flex; align-items: center; gap: 5px; font-family: "Cascadia Code", Consolas, monospace; font-size: 12px; padding: 1px 7px; border-radius: 6px; border: 1px solid var(--borda); }
+.ldt-pasta { display: inline-flex; align-items: center; gap: 5px; font-family: var(--mono); font-size: 12px; padding: 1px 7px; border-radius: 6px; border: 1px solid var(--borda); }
 .ldt-pasta:hover { border-color: var(--acento); color: var(--acento); }
 .ldt-nota { margin-top: 5px; padding: 7px 11px; border-radius: 0 10px 10px 10px; background: var(--bg-elev); border: 1px solid var(--borda); white-space: pre-wrap; font-size: 13.5px; }
 
@@ -1052,7 +1056,7 @@ button.id-item.copiar:hover { background: var(--hover); color: var(--acento); }
 .hv-autor { font-size: 11px; color: var(--texto-3); font-weight: 400; }
 .hv-previa {
   white-space: pre-wrap; background: var(--bg-elev); border: 1px solid var(--borda); border-radius: 10px; padding: 14px 16px;
-  font-family: "Cascadia Code", Consolas, monospace; font-size: 12.5px; max-height: 380px; overflow: auto; margin: 0 0 14px;
+  font-family: var(--mono); font-size: 12.5px; max-height: 380px; overflow: auto; margin: 0 0 14px;
 }
 button.quando.editada { text-decoration: underline dotted; text-underline-offset: 3px; }
 button.quando.editada:hover { color: var(--acento); }
@@ -1159,7 +1163,7 @@ button.mencao:hover { text-decoration: underline; text-underline-offset: 2px; }
 .sb-grupo { margin-top: 8px; }
 .sb-grupo-titulo { display: flex; align-items: center; gap: 4px; width: 100%; padding: 3px 6px; font-size: 11px; font-weight: 650; color: var(--texto-3); text-transform: uppercase; letter-spacing: .07em; border-radius: 6px; }
 .sb-grupo-titulo:hover { color: var(--texto-2); background: var(--hover); }
-.menu-barra { position: fixed; z-index: 70; } .mono-dica { font-family: 'Cascadia Code', Consolas, monospace; font-size: 11px; }
+.menu-barra { position: fixed; z-index: 70; } .mono-dica { font-family: var(--mono); font-size: 11px; }
 
 /* atalhos e relatório */
 .modal.atalhos, .modal.relatorio { display: flex; flex-direction: column; padding: 20px 24px; gap: 12px; width: min(680px, calc(100vw - 48px)); }
@@ -1197,7 +1201,7 @@ button.mencao:hover { text-decoration: underline; text-underline-offset: 2px; }
 .ex-conteudo { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; }
 .ex-editor {
   flex: 1; width: 100%; border: 0; outline: none; resize: none; padding: 14px 16px; background: var(--bg-fundo); color: var(--texto);
-  font: 12.8px/1.6 "Cascadia Code", "JetBrains Mono", Consolas, monospace; tab-size: 2; white-space: pre; overflow: auto;
+  font: 12.8px/1.6 var(--mono); tab-size: 2; white-space: pre; overflow: auto;
 }
 .ex-moldura { flex: 1; width: 100%; border: 0; background: white; min-height: 300px; }
 .ex-centro { flex: 1; display: grid; place-items: center; padding: 16px; background: var(--bg-fundo); }
@@ -1399,7 +1403,7 @@ body.arrastando-visao, body.arrastando-visao * { user-select: none; cursor: grab
 .consulta-sql { display: flex; flex-direction: column; gap: 10px; }
 .consulta-topo { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .consulta-nome { flex: 1; min-width: 180px; font-weight: 600; }
-.consulta-sql-texto { width: 100%; min-height: 130px; resize: vertical; font-family: var(--mono, ui-monospace, Consolas, monospace); font-size: 13px; line-height: 1.5;
+.consulta-sql-texto { width: 100%; min-height: 130px; resize: vertical; font-family: var(--mono); font-size: 13px; line-height: 1.5;
   background: var(--bg-fundo); color: var(--texto); border: 1px solid var(--borda); border-radius: 10px; padding: 10px 12px; outline: none; }
 .consulta-sql-texto:focus { border-color: var(--acento); }
 .consulta-resultado { overflow: auto; max-height: 60vh; border: 1px solid var(--borda); border-radius: 10px; }
@@ -1407,7 +1411,7 @@ body.arrastando-visao, body.arrastando-visao * { user-select: none; cursor: grab
 .consulta-resultado th { position: sticky; top: 0; background: var(--bg-fundo); text-align: left; font-weight: 650; }
 .consulta-resultado th, .consulta-resultado td { border-bottom: 1px solid var(--borda); padding: 5px 10px; max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .prop-valor.calculada { cursor: default; font-variant-numeric: tabular-nums; }
-.formula-campo { font-family: var(--mono, ui-monospace, Consolas, monospace); font-size: 12.5px; width: 100%; resize: vertical; }
+.formula-campo { font-family: var(--mono); font-size: 12.5px; width: 100%; resize: vertical; }
 .formula-dica { font-size: 11.5px; padding: 2px 10px 6px; }
 
 /* janela (ou o app) que quebrou ao desenhar */
@@ -1550,9 +1554,9 @@ body.arrastando-visao, body.arrastando-visao * { user-select: none; cursor: grab
 .cofre-icone { color: var(--acento); margin-top: 2px; flex-shrink: 0; }
 .cofre-info { flex: 1; min-width: 0; }
 .cofre-nome { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-weight: 600; }
-.cofre-chave { font: 12px "Cascadia Code", Consolas, monospace; color: var(--texto-2); background: var(--codigo); padding: 0 6px; border-radius: 5px; font-weight: 400; }
+.cofre-chave { font: 12px var(--mono); color: var(--texto-2); background: var(--codigo); padding: 0 6px; border-radius: 5px; font-weight: 400; }
 .cofre-desc { color: var(--texto-2); font-size: 12.5px; margin-top: 2px; white-space: pre-wrap; }
-.cofre-valor { margin-top: 3px; font: 12.5px "Cascadia Code", Consolas, monospace; color: var(--texto-3); overflow-wrap: anywhere; }
+.cofre-valor { margin-top: 3px; font: 12.5px var(--mono); color: var(--texto-3); overflow-wrap: anywhere; }
 .cofre-valor code { color: var(--texto); background: var(--codigo); padding: 1px 6px; border-radius: 5px; }
 /* clique copia (como o código solto no checklist) */
 .cofre-linha code.copiavel { cursor: copy; }
@@ -1580,7 +1584,7 @@ body.arrastando-visao, body.arrastando-visao * { user-select: none; cursor: grab
 .cofre-rot { font-size: 12px; font-weight: 600; color: var(--texto-2); margin-top: 8px; }
 .cofre-opcional { font-weight: 400; color: var(--texto-3); }
 .cofre-desc-campo { resize: vertical; min-height: 54px; font-family: inherit; }
-.cofre-mono { font-family: "Cascadia Code", Consolas, monospace; }
+.cofre-mono { font-family: var(--mono); }
 .cofre-campo-valor { resize: vertical; min-height: 96px; white-space: pre; }
 /* esconder o que se digita sem type=password: um olhinho só (o nosso) e funciona no texto de várias linhas */
 .campo.mascarado:not(:placeholder-shown) { -webkit-text-security: disc; }

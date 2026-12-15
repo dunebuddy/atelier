@@ -41,7 +41,7 @@ export function MenuPasta({ pasta, children, classe = "mini-acao", titulo }: { p
           <button className="menu-item" onClick={() => { const a = pop.ancora ?? undefined; pop.fechar(); abrirTerminalEmbutido(pasta, "agente", undefined, a); }}>
             <Bot size={14} /> Agente aqui no atelier…
           </button>
-          <div className="menu-rotulo" style={{ textTransform: "none", letterSpacing: 0, fontWeight: 400, fontFamily: "Cascadia Code, Consolas, monospace", fontSize: 11 }}>{pasta}</div>
+          <div className="menu-rotulo" style={{ textTransform: "none", letterSpacing: 0, fontWeight: 400, fontFamily: "var(--mono)", fontSize: 11 }}>{pasta}</div>
         </Popover>
       )}
     </>

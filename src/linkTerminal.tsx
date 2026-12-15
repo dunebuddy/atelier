@@ -40,7 +40,7 @@ function Pergunta({ uri, fechar }: { uri: string; fechar: () => void }) {
     <div className="modal-fundo" onMouseDown={(e) => e.target === e.currentTarget && fechar()}>
       <div className="modal" style={{ width: 520, maxWidth: "calc(100vw - 32px)", height: "auto", minHeight: 0, padding: 20 }}>
         <h3 style={{ marginTop: 0 }}>Abrir este link no navegador?</h3>
-        <p style={{ fontFamily: "Cascadia Code, Consolas, monospace", fontSize: 12.5, wordBreak: "break-all", margin: "8px 0 16px" }}>{uri}</p>
+        <p style={{ fontFamily: "var(--mono)", fontSize: 12.5, wordBreak: "break-all", margin: "8px 0 16px" }}>{uri}</p>
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", flexWrap: "wrap" }}>
           <button className="btn" onClick={fechar}>Cancelar</button>
           <button className="btn" onClick={() => abrir(true)} title="Volta a perguntar em Configurações → Terminal">Abrir e não perguntar mais</button>

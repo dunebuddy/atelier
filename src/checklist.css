@@ -129,7 +129,7 @@ button.ck-grupo-nome:hover { background: var(--hover); color: var(--texto-2); }
 
 .ck-md { font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
 .ck-md p, .ck-md ul, .ck-md ol { margin: .5em 0; }
-.ck-md code { background: var(--codigo); padding: 1px 5px; border-radius: 5px; font: 12.5px "Cascadia Code", Consolas, monospace; cursor: copy; }
+.ck-md code { background: var(--codigo); padding: 1px 5px; border-radius: 5px; font: 12.5px var(--mono); cursor: copy; }
 .ck-md pre { position: relative; background: var(--codigo); padding: 12px 14px; border-radius: 9px; overflow: auto; }
 .ck-md pre code { background: none; padding: 0; cursor: text; white-space: pre; }
 .ck-md .ck-copiar { position: absolute; top: 6px; right: 6px; font-size: 11px; border: 1px solid var(--borda-forte); background: var(--bg-elev); color: var(--texto-2); border-radius: 6px; padding: 1px 7px; cursor: pointer; }
@@ -168,7 +168,7 @@ button.ck-grupo-nome:hover { background: var(--hover); color: var(--texto-2); }
 /* edição do passo (dentro do painel) */
 .ck-edicao { display: grid; gap: 10px; }
 .ck-ed-linha { display: grid; gap: 4px; font-size: 12.5px; color: var(--texto-2); }
-.ck-painel .ck-ed-corpo { min-height: 220px; font: 12.5px/1.5 "Cascadia Code", Consolas, monospace !important; resize: vertical; }
+.ck-painel .ck-ed-corpo { min-height: 220px; font: 12.5px/1.5 var(--mono) !important; resize: vertical; }
 .ck-ed-grade { display: flex; flex-wrap: wrap; gap: 14px; align-items: end; }
 .ck-ed-grade .ck-ed-linha { flex: 1 1 260px; }
 
@@ -233,14 +233,14 @@ button.ck-grupo-nome:hover { background: var(--hover); color: var(--texto-2); }
 .ck-md .ck-ref {
   display: inline-flex; align-items: center; gap: 3px; padding: 0 3px 0 6px; border-radius: 5px; cursor: copy;
   background: color-mix(in srgb, var(--acento) 14%, transparent); border: 1px solid color-mix(in srgb, var(--acento) 40%, transparent);
-  font: 12.5px "Cascadia Code", Consolas, monospace; white-space: nowrap;
+  font: 12.5px var(--mono); white-space: nowrap;
 }
 .ck-md .ck-ref.vazio { color: var(--texto-3); border-style: dashed; cursor: default; }
 .ck-md .ck-ref-lapis { cursor: pointer; opacity: .45; font-family: inherit; padding: 0 2px; border-radius: 3px; }
 .ck-md .ck-ref:hover .ck-ref-lapis { opacity: 1; }
 .ck-md .ck-ref-lapis:hover { background: var(--hover); }
 .ck-ref-editar { display: flex; gap: 6px; padding: 4px 8px 6px; }
-.ck-ref-editar .campo { flex: 1; font-family: "Cascadia Code", Consolas, monospace; font-size: 12.5px; }
+.ck-ref-editar .campo { flex: 1; font-family: var(--mono); font-size: 12.5px; }
 .ck-historico { margin-top: 10px; font-size: 12.5px; color: var(--texto-2); }
 .ck-historico summary { cursor: pointer; color: var(--texto-3); }
 .ck-historico ul { margin: 6px 0 0; padding-left: 18px; }
@@ -259,6 +259,6 @@ button.ck-grupo-nome:hover { background: var(--hover); color: var(--texto-2); }
 /* parâmetros agrupados pelo passo dono; a chave pequena ao lado do nome; nome repetido em alerta */
 .ck-param-grupo + .ck-param-grupo { margin-top: 10px; }
 .ck-param-dono { font-size: 11.5px; font-weight: 600; color: var(--texto-3); margin: 2px 0 4px; }
-.ck-campo-chave { font: 10.5px "Cascadia Code", Consolas, monospace; color: var(--texto-3); background: none; padding: 0 2px; }
+.ck-campo-chave { font: 10.5px var(--mono); color: var(--texto-3); background: none; padding: 0 2px; }
 .ck-campo-rot.repetido { color: var(--t-orange, var(--t-red)); }
 .ck-abrir-cofre { padding: 2px 8px; font-size: 12px; display: inline-flex; align-items: center; gap: 4px; }

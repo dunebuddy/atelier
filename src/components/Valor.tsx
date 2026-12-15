@@ -7,6 +7,7 @@ import {
   acrescentarOpcao, api, ConfigProp, Cor, corAleatoria, LISTAVEIS, Especie, Esquema, Item, Link as LinkItem, Opcao, opcoesDe, Propriedade, Props, propsDoTipo, Valor,
  linkDoMolde, abrirNoNavegador } from "../api";
 import { abrir } from "../ui";
+import { Estrela, MarcaFavorito, useFavorito } from "./Estrela";
 import { lembrarResumo, useResumos } from "../resumos";
 import { Popover, usePopover } from "./Popover";
 import "../tabela.css";
@@ -472,12 +473,13 @@ export function codigos(valor: Valor | undefined): string[] {
 /** Chip de um item: abre com clique (Ctrl+clique: ao lado). */
 export function ChipItem({ esquema, r, codigo, remover, comStatus }: {
   esquema: Esquema;
-  r: { id: number; codigo: string; titulo: string; tipo_id: number | null; na_lixeira?: boolean; props?: Props } | null;
+  r: { id: number; codigo: string; titulo: string; tipo_id: number | null; na_lixeira?: boolean; favorito?: boolean; props?: Props } | null;
   codigo?: string;
   remover?: () => void;
   /** pílula do status ao lado (nas listas da ficha) */
   comStatus?: boolean;
 }) {
+  const [favorito, setFavorito] = useFavorito(r);
   const t = esquema.tipos.find((x) => x.id === r?.tipo_id);
   // o status do tipo dele, como nas listas: a primeira propriedade de status do tipo que está preenchida
   let status: Opcao | null = null;
@@ -500,10 +502,16 @@ export function ChipItem({ esquema, r, codigo, remover, comStatus }: {
         <span>{t?.icone ?? "·"}</span>
         <span className="id-item">#{r?.codigo ?? codigo}</span>
         <span className="rel-titulo">{r ? r.titulo || "Sem título" : "…"}</span>
+        {favorito && <MarcaFavorito tam={11} />}
         {status && <Etiqueta opcao={status} status />}
       </button>
-      {r && <BotaoWorkspace esquema={esquema} item={r} tam={11} classe="botao-ws rel-ws" />}
-      {remover && <button className="rel-tirar" title="Desligar" onClick={(e) => { e.stopPropagation(); remover(); }}><X size={11} /></button>}
+      {(r || remover) && (
+        <span className="acoes-linha">
+          {r && <BotaoWorkspace esquema={esquema} item={r} tam={11} classe="botao-ws rel-ws" />}
+          {r && <Estrela item={{ id: r.id, favorito }} tam={11} classe="estrela-linha" aoMudar={setFavorito} />}
+          {remover && <button className="rel-tirar" title="Desligar" onClick={(e) => { e.stopPropagation(); remover(); }}><X size={11} /></button>}
+        </span>
+      )}
     </span>
   );
 }

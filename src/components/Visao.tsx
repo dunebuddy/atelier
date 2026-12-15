@@ -185,7 +185,7 @@ export function VisaoTela({
             mudar({ config: Object.keys(lg).length ? { ...resto, larguras: lg } : resto });
           }} />
       )}
-      {v.layout === "lista" && <ListaCompacta esquema={esquema} itens={l} colunas={colunas} ir={ir} />}
+      {v.layout === "lista" && <ListaCompacta esquema={esquema} itens={l} todos={itens} colunas={colunas} ir={ir} aoMudarItens={(n) => setItens(n)} />}
     </>
   );
 

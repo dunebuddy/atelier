@@ -4,7 +4,7 @@ import { api, ConfigProp, Esquema, Item, Opcao, opcoesDe, Propriedade, Valor } f
 import { avisar, falhou, Rota } from "../ui";
 import { dataHora } from "../visao";
 import { BotaoWorkspace } from "./BotaoWorkspace";
-import { Estrela } from "./Estrela";
+import { Estrela, MarcaFavorito } from "./Estrela";
 import { MenuPasta } from "./MenuPasta";
 import { Etiqueta, IconeEspecie, textoSimples, urgencia, valorDe, ValorProp } from "./Valor";
 
@@ -24,6 +24,8 @@ function useMudarProp(todos: Item[], aoMudarItens: (l: Item[]) => void, esquema?
     }
   };
 }
+
+const comFavorito = (l: Item[], id: number, favorito: boolean) => l.map((x) => (x.id === id ? { ...x, favorito } : x));
 
 function BotaoPasta({ pasta }: { pasta: string | null }) {
   if (!pasta) return null;
@@ -211,10 +213,11 @@ export function Tabela({
                     <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {it.titulo || <span className="vazio" style={{ opacity: 1 }}>Sem título</span>}
                     </span>
-                    <Estrela item={it} tam={13} classe="estrela-linha" aoMudar={(fav) => aoMudarItens((todos ?? itens).map((x) => (x.id === it.id ? { ...x, favorito: fav } : x)))} />
+                    {it.favorito && <MarcaFavorito />}
                     <span className="acoes-linha">
-                      <BotaoWorkspace esquema={esquema} item={it} />
                       <BotaoPasta pasta={it.pasta} />
+                      <BotaoWorkspace esquema={esquema} item={it} />
+                      <Estrela item={it} tam={13} classe="estrela-linha" aoMudar={(fav) => aoMudarItens(comFavorito(todos, it.id, fav))} />
                       <span className="abrir"><Maximize2 size={11} /> Abrir</span>
                     </span>
                   </div>
@@ -242,7 +245,9 @@ export function Tabela({
 
 // ---------- lista ----------
 
-export function ListaCompacta({ esquema, itens, colunas, ir }: { esquema: Esquema; itens: Item[]; colunas: Propriedade[]; ir: (r: Rota) => void }) {
+export function ListaCompacta({ esquema, itens, todos, colunas, ir, aoMudarItens }: {
+  esquema: Esquema; itens: Item[]; todos: Item[]; colunas: Propriedade[]; ir: (r: Rota) => void; aoMudarItens: (l: Item[]) => void;
+}) {
   if (itens.length === 0) return <div className="vazio-grande">Nada por aqui com esse filtro.</div>;
   return (
     <div className="lista-compacta">
@@ -252,12 +257,18 @@ export function ListaCompacta({ esquema, itens, colunas, ir }: { esquema: Esquem
           <div key={it.id} data-codigo={it.codigo} className="lc-linha" onClick={() => ir({ v: "item", id: it.id })} onAuxClick={(e) => { if (e.button === 1) { e.preventDefault(); ir({ v: "item", id: it.id }); } }}>
             <span className="tipo-chip pequeno">{t?.icone ?? "·"}</span>
             <span className="id-item">#{it.codigo}</span>
-            <span className="lc-titulo">{it.titulo || "Sem título"}</span>
+            <span className="lc-caixa">
+              <span className="lc-titulo">{it.titulo || "Sem título"}</span>
+              {it.favorito && <MarcaFavorito />}
+              <span className="acoes-linha">
+                <BotaoPasta pasta={it.pasta} />
+                <BotaoWorkspace esquema={esquema} item={it} />
+                <Estrela item={it} tam={13} classe="estrela-linha" aoMudar={(fav) => aoMudarItens(comFavorito(todos, it.id, fav))} />
+              </span>
+            </span>
             <span className="lc-props">
               {colunas.map((p) => <Resumo key={p.id} esquema={esquema} prop={p} item={it} />)}
             </span>
-            <BotaoWorkspace esquema={esquema} item={it} />
-            <BotaoPasta pasta={it.pasta} />
             <span className="data-hora">{dataHora(it.atualizado_em)}</span>
           </div>
         );
@@ -355,6 +366,7 @@ export function Kanban({
                 <div className="kb-rodape">
                   <span className="id-item">#{it.codigo}</span>
                   <BotaoWorkspace esquema={esquema} item={it} />
+                  <Estrela item={it} tam={13} classe="estrela-linha" aoMudar={(fav) => aoMudarItens(comFavorito(todos, it.id, fav))} />
                   <BotaoPasta pasta={it.pasta} />
                   <span className="data-hora">{dataHora(it.atualizado_em)}</span>
                 </div>

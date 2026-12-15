@@ -1184,7 +1184,7 @@ function ChipDoc({ esquema, r, codigo, remover }: { esquema: Esquema; r: Resumo 
       className="ck-doc"
       title="Abrir na outra metade"
       onClickCapture={(ev) => {
-        if ((ev.target as HTMLElement).closest(".rel-tirar, .rel-ws") || !r) return;
+        if ((ev.target as HTMLElement).closest(".acoes-linha") || !r) return;
         ev.stopPropagation();
         abrir({ v: "item", id: r.id }, true, true);
       }}

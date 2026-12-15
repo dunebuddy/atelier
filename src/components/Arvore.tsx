@@ -4,6 +4,7 @@ import { api, Esquema, Item, Sentido, Visao } from "../api";
 import { abrir, falhou, Rota } from "../ui";
 import { datasDo } from "../visao";
 import { BotaoWorkspace } from "./BotaoWorkspace";
+import { Estrela, MarcaFavorito, useFavorito } from "./Estrela";
 import { Popover, usePopover } from "./Popover";
 import { codigos } from "./Valor";
 import { ehHistorico, visivelNaVisao } from "./Visao";
@@ -124,6 +125,7 @@ function No({ item, esquema, rota, ir, prop, sentido, nivel, caminho, esconder }
   esconder: boolean;
 }) {
   const [aberto, setAberto] = useState(false);
+  const [favorito, setFavorito] = useFavorito(item);
   const [filhos, setFilhos] = useState<Item[] | null>(null);
   const t = esquema.tipos.find((x) => x.id === item.tipo_id);
   // "aponta" já se sabe pelo próprio valor; "apontado" só perguntando
@@ -155,7 +157,11 @@ function No({ item, esquema, rota, ir, prop, sentido, nivel, caminho, esconder }
         <span className="arv-icone">{t?.icone ?? "·"}</span>
         <span className="id-item arv-codigo">#{item.codigo}</span>
         <span className="rotulo">{item.titulo || "Sem título"}</span>
-        <BotaoWorkspace esquema={esquema} item={item} />
+        {favorito && <MarcaFavorito tam={11} />}
+        <span className="acoes-linha">
+          <BotaoWorkspace esquema={esquema} item={item} />
+          <Estrela item={{ id: item.id, favorito }} tam={13} classe="estrela-linha" aoMudar={setFavorito} />
+        </span>
       </div>
       {aberto && filhos === null && <div className="arv-vazio" style={{ paddingLeft: 30 + nivel * 14 }}>…</div>}
       {aberto && filhos?.length === 0 && <div className="arv-vazio" style={{ paddingLeft: 30 + nivel * 14 }}>nada embaixo</div>}

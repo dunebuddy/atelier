@@ -539,14 +539,14 @@ pub fn ligar(conn: &Connection, de: i64, prop: i64, para: i64, desligar: bool, a
 
 /// Resumo dos itens com estes códigos (para mostrar as relações sem carregar cada item).
 pub fn resumos(conn: &Connection, cods: &[String]) -> Res<Vec<Value>> {
-    let mut st = conn.prepare("SELECT id, codigo, titulo, tipo_id, apagado_em IS NOT NULL, props FROM itens WHERE codigo = ?")?;
+    let mut st = conn.prepare("SELECT id, codigo, titulo, tipo_id, apagado_em IS NOT NULL, props, favorito FROM itens WHERE codigo = ?")?;
     let mut v = vec![];
     for c in cods {
         let c = c.trim().trim_start_matches('#').to_lowercase();
         if let Some(x) = st
             .query_row([&c], |r| {
                 Ok(json!({ "id": r.get::<_, i64>(0)?, "codigo": r.get::<_, String>(1)?, "titulo": r.get::<_, String>(2)?,
-                           "tipo_id": r.get::<_, Option<i64>>(3)?, "na_lixeira": r.get::<_, bool>(4)?, "props": json_col(r.get(5)?) }))
+                           "tipo_id": r.get::<_, Option<i64>>(3)?, "na_lixeira": r.get::<_, bool>(4)?, "props": json_col(r.get(5)?), "favorito": r.get::<_, bool>(6)? }))
             })
             .optional()?
         {
@@ -671,7 +671,7 @@ pub fn ramo(conn: &Connection, id: i64, prop: i64, sentido: &str) -> Res<Vec<Ite
 pub fn referencias_do_item(conn: &Connection, id: i64) -> Res<(Value, Value)> {
     let codigo: String = conn.query_row("SELECT COALESCE(codigo, '') FROM itens WHERE id = ?", [id], |r| r.get(0))?;
     let mut st = conn.prepare(
-        "SELECT DISTINCT o.id, COALESCE(o.codigo, ''), o.titulo, o.tipo_id, p.id, p.nome, p.config, o.props, o.atualizado_em \
+        "SELECT DISTINCT o.id, COALESCE(o.codigo, ''), o.titulo, o.tipo_id, p.id, p.nome, p.config, o.props, o.atualizado_em, o.favorito \
          FROM ligacoes l JOIN itens o ON o.id = l.item_id JOIN propriedades p ON p.id = l.prop_id AND p.especie = 'relacao' \
          WHERE l.alvo = lower(?2) AND o.apagado_em IS NULL AND o.id <> ?1 \
          ORDER BY p.nome, o.atualizado_em DESC",
@@ -684,7 +684,7 @@ pub fn referencias_do_item(conn: &Connection, id: i64) -> Res<(Value, Value)> {
                 "prop_id": r.get::<_, i64>(4)?, "rotulo": rotulo_inverso(&nome, &config),
                 "outro_lado": config.get("outro_lado").and_then(|v| v.as_bool()).unwrap_or(true),
                 "item": { "id": r.get::<_, i64>(0)?, "codigo": r.get::<_, String>(1)?, "titulo": r.get::<_, String>(2)?,
-                          "tipo_id": r.get::<_, Option<i64>>(3)?, "props": json_col(r.get(7)?) },
+                          "tipo_id": r.get::<_, Option<i64>>(3)?, "props": json_col(r.get(7)?), "favorito": r.get::<_, bool>(9)? },
             }))
         })?
         .collect::<Result<_, _>>()?;
@@ -692,12 +692,12 @@ pub fn referencias_do_item(conn: &Connection, id: i64) -> Res<(Value, Value)> {
     if !codigo.is_empty() {
         let padrao = codigo.to_lowercase();
         let mut st = conn.prepare(
-            "SELECT DISTINCT i.id, i.codigo, i.titulo, i.tipo_id, i.atualizado_em, i.props FROM mencoes m JOIN itens i ON i.id = m.item_id \
+            "SELECT DISTINCT i.id, i.codigo, i.titulo, i.tipo_id, i.atualizado_em, i.props, i.favorito FROM mencoes m JOIN itens i ON i.id = m.item_id \
              WHERE m.codigo = ?2 AND i.id <> ?1 AND i.apagado_em IS NULL ORDER BY i.atualizado_em DESC LIMIT 50",
         )?;
         men = st
             .query_map(params![id, padrao], |r| {
-                Ok(json!({ "id": r.get::<_, i64>(0)?, "codigo": r.get::<_, String>(1)?, "titulo": r.get::<_, String>(2)?, "tipo_id": r.get::<_, Option<i64>>(3)?, "props": json_col(r.get(5)?) }))
+                Ok(json!({ "id": r.get::<_, i64>(0)?, "codigo": r.get::<_, String>(1)?, "titulo": r.get::<_, String>(2)?, "tipo_id": r.get::<_, Option<i64>>(3)?, "props": json_col(r.get(5)?), "favorito": r.get::<_, bool>(6)? }))
             })?
             .collect::<Result<_, _>>()?;
     }

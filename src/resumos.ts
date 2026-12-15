@@ -25,6 +25,12 @@ window.addEventListener("focus", () => {
   ouvintes.forEach((f) => f());
 });
 
+// a estrela clicada em qualquer lugar vale para o resumo guardado
+window.addEventListener("atelier:favoritos", (e) => {
+  const d = (e as CustomEvent<{ id: number; favorito: boolean } | null>).detail;
+  if (d) for (const [c, r] of cache) if (r?.id === d.id) cache.set(c, { ...r, favorito: d.favorito });
+});
+
 export function lembrarResumo(r: Resumo) {
   cache.set(r.codigo, r);
 }

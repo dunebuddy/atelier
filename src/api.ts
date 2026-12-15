@@ -218,6 +218,7 @@ export interface Resumo {
   titulo: string;
   tipo_id: number | null;
   na_lixeira?: boolean;
+  favorito?: boolean;
   /** as propriedades, para mostrar o status ao lado */
   props?: Props;
 }

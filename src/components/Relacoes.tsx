@@ -54,7 +54,7 @@ export function Relacoes({ esquema, item }: { esquema: Esquema; item: Item }) {
 }
 
 /** Os primeiros da lista e um "ver mais": com 100, a ficha não vira a página toda. */
-export function ListaCurta({ itens, esquema, limite = 8 }: { itens: { id: number; codigo: string; titulo: string; tipo_id: number | null; props?: Props }[]; esquema: Esquema; limite?: number }) {
+export function ListaCurta({ itens, esquema, limite = 8 }: { itens: { id: number; codigo: string; titulo: string; tipo_id: number | null; favorito?: boolean; props?: Props }[]; esquema: Esquema; limite?: number }) {
   const [todos, setTodos] = useState(false);
   const vistos = todos ? itens : itens.slice(0, limite);
   return (

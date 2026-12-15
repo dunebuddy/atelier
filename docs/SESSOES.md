@@ -1067,3 +1067,12 @@ atualização automática testada). O Paulo achou "bem utilizável". Para a pró
 - Conferido no Firefox com microfone falso (`media.navigator.streams.fake`). O parcial do streaming não foi
   testado com o modelo de verdade (790 MB).
 - Parada: saiu na **0.2.48**.
+
+## 2026-12-14 (depois da 0.2.48) — Nemotron no Linux (#24) e enviar ditando (#25)
+- #24: o WebKitGTK 2.54 não tem `navigator.storage` (nem OPFS), nem WebGPU, nem `SharedArrayBuffer`. Sem OPFS, o
+  streaming guarda no IndexedDB em pedaços de 32 MB (`armazemIdb` no worker); baixou e carregou no WebKitGTK. Mas no
+  processador, numa thread só, leva 6 a 7 s para cada 0,5 s de áudio: sem WebGPU o download fica bloqueado, com o
+  motivo na lista de modelos. Rodar o Nemotron fora do WebView (nativo, no núcleo) seria outra conversa.
+- #25: Enter ou o botão de enviar no meio do ditado param, transcrevem e mandam (`controle`/`aoEnviar` no
+  `BotaoDitado`); vale na conversa, no Comando e na Captura.
+- Parada: na master, sem versão.

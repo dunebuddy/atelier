@@ -29,8 +29,19 @@ export const juntarDitado = (x: string, t: string) => (!t ? x : x.trim() ? `${x.
  */
 export function useCampoDitado(texto: string) {
   const [parcial, setParcial] = useState<string | null>(null);
-  return { ditando: parcial !== null, mostrado: parcial === null ? texto : juntarDitado(texto, parcial), aoParcial: setParcial };
+  const controle = useRef<ControleDitado | null>(null);
+  return {
+    ditando: parcial !== null,
+    mostrado: parcial === null ? texto : juntarDitado(texto, parcial),
+    aoParcial: setParcial,
+    controle,
+    /** enviar no meio do ditado: para, transcreve e manda pelo `aoEnviar` do botão. false = não estava ditando */
+    enviarDitando: () => controle.current?.enviar() ?? false,
+  };
 }
+
+/** O que o campo pede ao microfone: `enviar` para a gravação e manda o texto pelo `aoEnviar` (false se parado). */
+export interface ControleDitado { enviar: () => boolean }
 
 /**
  * Microfone: clique para falar, clique de novo para parar; o texto vai para `aoTexto`. Sem modelo baixado e escolhido,
@@ -38,7 +49,14 @@ export function useCampoDitado(texto: string) {
  * `useCampoDitado`): "" quando começa, o texto que já saiu (streaming), e null quando acaba. Enquanto grava, um aviso
  * na parte de baixo da tela mostra o espectro da voz, para saber que o microfone está pegando.
  */
-export function BotaoDitado({ aoTexto, aoParcial, titulo = "Ditar por voz" }: { aoTexto: (t: string) => void; aoParcial?: (t: string | null) => void; titulo?: string }) {
+export function BotaoDitado({ aoTexto, aoParcial, aoEnviar, controle, titulo = "Ditar por voz" }: {
+  aoTexto: (t: string) => void;
+  aoParcial?: (t: string | null) => void;
+  /** enviar apertado no meio do ditado: o texto transcrito ("" se não saiu nada), para juntar ao campo e mandar */
+  aoEnviar?: (t: string) => void;
+  controle?: React.MutableRefObject<ControleDitado | null>;
+  titulo?: string;
+}) {
   useDitado();
   const [fase, setFase] = useState<"parado" | "gravando" | "transcrevendo">("parado");
   const botao = useRef<HTMLButtonElement>(null);
@@ -52,6 +70,8 @@ export function BotaoDitado({ aoTexto, aoParcial, titulo = "Ditar por voz" }: { 
   const setParcial = (t: string) => { parcialRef.current = t; setParcialEstado(t); avisarCampo.current?.(t); };
   const acabou = () => { parcialRef.current = ""; setParcialEstado(""); avisarCampo.current?.(null); };
   const envio = useRef<{ buffer: Float32Array[]; tam: number; fila: Promise<unknown> } | null>(null);
+  // enviar apertado enquanto grava: ao terminar a transcrição, manda em vez de só pôr no campo
+  const enviarNoFim = useRef(false);
 
   useEffect(() => {
     if (fase !== "gravando") return;
@@ -61,6 +81,7 @@ export function BotaoDitado({ aoTexto, aoParcial, titulo = "Ditar por voz" }: { 
       gravacao.current?.cancelar();
       gravacao.current = null;
       envio.current = null;
+      enviarNoFim.current = false;
       acabou();
       setFase("parado");
     };
@@ -89,14 +110,17 @@ export function BotaoDitado({ aoTexto, aoParcial, titulo = "Ditar por voz" }: { 
           await stream.fila;
           t = await D.terminarStreaming();
         } else {
-          if (audio.length < 16000 * 0.3) { acabou(); setFase("parado"); return; }
-          t = await D.transcrever(audio);
+          t = audio.length < 16000 * 0.3 ? "" : await D.transcrever(audio);
         }
         // o parcial sai e o texto final entra no lugar (o campo junta com o que já tinha)
         acabou();
-        if (t) aoTexto(t);
-        else avisar("Não entendi nada. Tente falar mais perto do microfone.");
+        const mandar = enviarNoFim.current && aoEnviar;
+        enviarNoFim.current = false;
+        if (mandar) aoEnviar(t);
+        else if (t) aoTexto(t);
+        else if (audio.length >= 16000 * 0.3) avisar("Não entendi nada. Tente falar mais perto do microfone.");
       } catch (e) {
+        enviarNoFim.current = false;
         falhou(e);
       } finally {
         acabou();
@@ -146,6 +170,14 @@ export function BotaoDitado({ aoTexto, aoParcial, titulo = "Ditar por voz" }: { 
   eu.current.el = botao.current;
   eu.current.fase = fase;
   eu.current.alternar = clicar;
+  if (controle) controle.current = {
+    enviar: () => {
+      if (eu.current.fase === "parado") return false;
+      enviarNoFim.current = true;
+      if (eu.current.fase === "gravando") eu.current.alternar();
+      return true;
+    },
+  };
   useEffect(() => {
     const m = eu.current;
     m.el = botao.current;
@@ -344,6 +376,9 @@ export function SecaoDitado() {
         {D.catalogo().map((m) => {
           const tem = baixados.includes(m.id);
           const b = baixando?.id === m.id ? baixando : null;
+          // o streaming precisa da placa de vídeo (WebGPU): sem ela (o WebView do Linux não tem, nem várias threads),
+          // no processador leva uns 13 s para cada segundo de fala (medido no WebKitGTK 2.54, dez/2026)
+          const semPlaca = m.motor === "streaming" && !("gpu" in navigator);
           return (
             <label key={m.id} className={`ditado-modelo${escolhido === m.id ? " escolhido" : ""}${tem ? "" : " sem"}`}>
               <input type="radio" checked={escolhido === m.id} disabled={!tem} onChange={() => D.escolher(m.id)} />
@@ -353,6 +388,7 @@ export function SecaoDitado() {
                   {m.nota} · {m.idiomas} · download ~{m.tamanho_mb >= 1000 ? `${(m.tamanho_mb / 1000).toFixed(1)} GB` : `${m.tamanho_mb} MB`}
                   {D.memoriaMedida(m.id) != null && ` · carregado ocupa ~${D.memoriaMedida(m.id)} MB`}
                 </small>
+                {semPlaca && <small className="ditado-aviso-modelo">Aqui não dá: este modelo precisa da placa de vídeo (WebGPU), que a tela do app não tem nesta máquina (no Linux, nunca). No processador ele leva uns 13 segundos para cada segundo de fala.</small>}
                 {b && <span className="ditado-barra"><span style={{ width: `${Math.round(b.fracao * 100)}%` }} /></span>}
               </div>
               {tem ? (
@@ -361,7 +397,7 @@ export function SecaoDitado() {
                   <button className="btn-icone" title="Apagar do disco" disabled={apagando === m.id} onClick={(e) => { e.preventDefault(); apagar(m); }}><Trash2 size={14} /></button>
                 </span>
               ) : (
-                <button className="btn" disabled={!!baixando} onClick={(e) => { e.preventDefault(); baixar(m); }}>
+                <button className="btn" disabled={!!baixando || semPlaca} onClick={(e) => { e.preventDefault(); baixar(m); }}>
                   {b ? <><Loader2 size={13} className="girando" /> {Math.round(b.fracao * 100)}%</> : <><Download size={13} /> Baixar</>}
                 </button>
               )}

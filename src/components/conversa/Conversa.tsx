@@ -1157,7 +1157,8 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
         onSelect={(e) => setCursor((e.target as HTMLTextAreaElement).selectionStart)}
         placeholder={ocupado ? `Escreva: vai para a fila do ${nomeDo(agente)}…` : `Fale com o ${nomeDo(agente)}…  ( / comandos, @ arquivos e documentos )`}
         onKeyDown={(e) => {
-          if (ditado.ditando) return;
+          // ditando: Enter para a gravação e manda o que foi dito (Shift+Enter e o resto não fazem nada)
+          if (ditado.ditando) { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); ditado.enviarDitando(); } return; }
           if (listaAberta) {
             if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); setSel((s) => (s + (e.key === "ArrowDown" ? 1 : -1) + mencoes.length) % mencoes.length); return; }
             if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) { e.preventDefault(); citar(mencoes[Math.min(sel, mencoes.length - 1)]); return; }
@@ -1195,14 +1196,14 @@ function Compositor({ meta, mandar, rascunho, setRascunho, caixa }: {
           <ListChecks size={12} /> {meta.estado.planejar ? "Planejar" : "Fazer"}
         </button>
         <span style={{ flex: 1 }} />
-        <BotaoDitado titulo={`Ditar (${combinacao("ditar")}; segure para falar). Diga “enviar” no fim para mandar`} aoParcial={ditado.aoParcial} aoTexto={(t) => {
+        <BotaoDitado titulo={`Ditar (${combinacao("ditar")}; segure para falar). Diga “enviar” no fim para mandar`} aoParcial={ditado.aoParcial} controle={ditado.controle} aoEnviar={(t) => enviar(rascunho.trim() ? `${rascunho.trimEnd()} ${t}` : t)} aoTexto={(t) => {
           // a palavra "enviar" no fim do ditado manda a mensagem
           const m = /^(.*?)[\s,.]*\benvia(r)?[.!]?\s*$/is.exec(t);
           const junto = (x: string) => (rascunho.trim() ? `${rascunho.trimEnd()} ${x}` : x);
           if (m) enviar(junto(m[1]));
           else { setRascunho(junto(t)); caixa.current?.focus(); }
         }} />
-        <button className="cv-enviar" onClick={() => enviar()} disabled={!rascunho.trim() && !anexos.length} title={ocupado ? "Pôr na fila (Enter)" : "Enviar (Enter)"}><ArrowRight size={16} style={{ transform: "rotate(-90deg)" }} /></button>
+        <button className="cv-enviar" onClick={() => { if (!ditado.enviarDitando()) enviar(); }} disabled={!ditado.ditando && !rascunho.trim() && !anexos.length} title={ocupado ? "Pôr na fila (Enter)" : "Enviar (Enter)"}><ArrowRight size={16} style={{ transform: "rotate(-90deg)" }} /></button>
       </div>
     </div>
   );

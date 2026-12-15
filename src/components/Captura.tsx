@@ -1,4 +1,4 @@
-import { BotaoDitado, useCampoDitado } from "./Ditado";
+import { BotaoDitado, juntarDitado, useCampoDitado } from "./Ditado";
 import { useEffect, useRef, useState } from "react";
 import { CornerDownLeft, Inbox } from "lucide-react";
 import { api, Preferencias } from "../api";
@@ -67,8 +67,8 @@ export function CapturaGlobal({ prefs }: { prefs: Preferencias | null }) {
 
   if (!aberta) return null;
 
-  const enviar = async () => {
-    const t = texto.trim();
+  const enviar = async (dito?: string) => {
+    const t = (dito ?? texto).trim();
     if (!t) return;
     try {
       const it = await api.criarItem({ titulo: t, tipo_id: null, modelo_id: null });
@@ -93,12 +93,12 @@ export function CapturaGlobal({ prefs }: { prefs: Preferencias | null }) {
             className={ditado.ditando ? "ditando" : undefined}
             onChange={(e) => setTexto(e.target.value)}
             onKeyDown={(e) => {
-              if (ditado.ditando) return;
+              if (ditado.ditando) { if (e.key === "Enter") { e.preventDefault(); ditado.enviarDitando(); } return; }
               if (e.key === "Enter") enviar();
               if (e.key === "Escape") setAberta(false);
             }}
           />
-          <BotaoDitado aoParcial={ditado.aoParcial} aoTexto={(t) => { setTexto((x) => (x.trim() ? `${x.trimEnd()} ${t}` : t)); campo.current?.focus(); }} />
+          <BotaoDitado aoParcial={ditado.aoParcial} controle={ditado.controle} aoEnviar={(t) => enviar(juntarDitado(texto, t))} aoTexto={(t) => { setTexto((x) => (x.trim() ? `${x.trimEnd()} ${t}` : t)); campo.current?.focus(); }} />
           <kbd><CornerDownLeft size={11} /></kbd>
         </div>
       </div>

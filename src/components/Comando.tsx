@@ -5,7 +5,7 @@ import { bate, combinacao } from "../atalhos";
 import * as P from "../painel";
 import { janelaAtiva, rotaDe } from "../painel";
 import { abrir, avisar, guardar, ler, Rota } from "../ui";
-import { BotaoDitado, useCampoDitado } from "./Ditado";
+import { BotaoDitado, juntarDitado, useCampoDitado } from "./Ditado";
 import * as W from "../workspaces";
 
 /** Pedido que chega para a tela pelo websocket (do MCP ou do Comando). Veja ACOES_TELA em core/src/api.rs. */
@@ -163,8 +163,8 @@ export function ComandoAgente({ descricao }: { descricao: string }) {
     c.style.height = `${Math.min(c.scrollHeight, 220)}px`;
   }, [ditado.mostrado, aberto]);
 
-  const enviar = async () => {
-    const pedido = texto.trim();
+  const enviar = async (dito?: string) => {
+    const pedido = (dito ?? texto).trim();
     if (!pedido || trabalhando || !agente) return;
     const nome = agentes?.find((a) => a.id === agente)?.nome ?? agente;
     const anteriores = conversa.filter((t) => t.resposta).slice(-6).map((t) => ({ pedido: t.pedido, resposta: t.resposta! }));
@@ -189,7 +189,7 @@ export function ComandoAgente({ descricao }: { descricao: string }) {
   };
 
   const teclas = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (ditado.ditando) return;
+    if (ditado.ditando) { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); ditado.enviarDitando(); } return; }
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); enviar(); return; }
     // ↑ com a caixa vazia: traz o último pedido para editar e mandar de novo
     if (e.key === "ArrowUp" && !texto) {
@@ -266,8 +266,8 @@ export function ComandoAgente({ descricao }: { descricao: string }) {
               onKeyDown={teclas}
               disabled={!agente}
             />
-            <BotaoDitado aoParcial={ditado.aoParcial} aoTexto={(t) => { setTexto((x) => (x.trim() ? `${x.trimEnd()} ${t}` : t)); caixa.current?.focus(); }} />
-            <button className="btn primario" onClick={enviar} disabled={!texto.trim() || !!trabalhando || !agente}>Mandar</button>
+            <BotaoDitado aoParcial={ditado.aoParcial} controle={ditado.controle} aoEnviar={(t) => enviar(juntarDitado(texto, t))} aoTexto={(t) => { setTexto((x) => (x.trim() ? `${x.trimEnd()} ${t}` : t)); caixa.current?.focus(); }} />
+            <button className="btn primario" onClick={() => { if (!ditado.enviarDitando()) enviar(); }} disabled={(!ditado.ditando && !texto.trim()) || !!trabalhando || !agente}>Mandar</button>
           </div>
           <div className="comando-dica">
             Enter manda · Shift+Enter quebra a linha · ↑ edita o último pedido · <Mic size={11} /> o microfone dita (dá para editar antes de mandar)

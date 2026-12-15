@@ -9,6 +9,11 @@ use std::time::{Duration, Instant};
 const VALIDADE: Duration = Duration::from_secs(300);
 static GUARDADO: Mutex<Option<HashMap<PathBuf, (u64, Instant)>>> = Mutex::new(None);
 
+/// Esquece o que foi medido: a próxima medida é feita de novo (o botão de medir na hora).
+pub fn esquecer() {
+    *GUARDADO.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// Bytes de uma pasta e de tudo dentro dela, sem seguir atalhos e links (que apontariam para fora ou em ciclo).
 pub fn tamanho(p: &Path) -> u64 {
     {
@@ -73,6 +78,11 @@ mod testes {
         assert_eq!(somar(&raiz), 150);
         assert_eq!(somar_pastas([raiz.join("a"), dentro.clone(), raiz.join("a")]), 150, "a de dentro e a repetida não contam de novo");
         assert_eq!(somar_pastas([dentro, raiz.join("nao-existe")]), 50);
+        // a medida guardada vale até alguém pedir de novo
+        std::fs::write(raiz.join("a").join("z.txt"), [0u8; 30]).unwrap();
+        assert_eq!(somar_pastas([raiz.join("a")]), 150);
+        esquecer();
+        assert_eq!(somar_pastas([raiz.join("a")]), 180);
         let _ = std::fs::remove_dir_all(&raiz);
     }
 }

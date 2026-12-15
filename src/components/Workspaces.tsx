@@ -1,13 +1,13 @@
 import { IndicadorDitado } from "./Ditado";
 import { useEffect, useRef, useState } from "react";
 import {
-  Archive, ArchiveRestore, ChevronDown, ChevronRight, Cpu, GalleryHorizontalEnd, HardDrive, LayoutDashboard, LayoutPanelLeft, MemoryStick, PanelTop, Pencil, Power, Search, Trash2, X,
+  Archive, ArchiveRestore, ChevronDown, ChevronRight, Cpu, GalleryHorizontalEnd, HardDrive, LayoutDashboard, LayoutPanelLeft, MemoryStick, PanelTop, Pencil, Power, RefreshCw, Search, Trash2, X,
 } from "lucide-react";
 import { rotaDe } from "../painel";
 import type * as P from "../painel";
 import { api, BASE } from "../api";
 import { agentesDe as agentesDoPainel, casaBusca, GERAL, InfoWorkspace, itemDa, porUso, sessoesDe, workspaceDaSessao, Workspaces } from "../workspaces";
-import { guardar, ler } from "../ui";
+import { falhou, guardar, ler } from "../ui";
 import { Popover, usePopover } from "./Popover";
 import { Marca } from "./Marca";
 import { CarinhaAgente } from "./Avisos";
@@ -285,13 +285,21 @@ function IndicadorDisco({ ativo }: { ativo: string }) {
   const [item, setItem] = useState<{ proprio: number; com_filhos: number; filhos: number } | null>(null);
   const [bancada, setBancada] = useState<number | null>(null);
   const pop = usePopover();
+  const [medindo, setMedindo] = useState(false);
+  const medirRef = useRef<() => Promise<unknown>>(async () => {});
+  // na hora: joga fora as medidas guardadas no núcleo antes de pedir
+  const medirDeNovo = async () => {
+    setMedindo(true);
+    try { await api.esquecerTamanhos(); await medirRef.current(); } catch (e) { falhou(e); } finally { setMedindo(false); }
+  };
   useEffect(() => {
     let vivo = true;
-    const medir = () => {
-      if (id != null) api.tamanhoDoItem(id).then((r) => vivo && setItem(r)).catch(() => {});
-      else setItem(null);
-      api.tamanhoDaBancada().then((r) => vivo && setBancada(r.bytes)).catch(() => {});
-    };
+    const pedir = () => Promise.all([
+      id != null ? api.tamanhoDoItem(id).then((r) => { if (vivo) setItem(r); }) : setItem(null),
+      api.tamanhoDaBancada().then((r) => { if (vivo) setBancada(r.bytes); }),
+    ]);
+    medirRef.current = pedir;
+    const medir = () => { pedir().catch(() => {}); };
     setItem(null);
     medir();
     // de 5 em 5 minutos, só com o app à vista (minimizado ou na bandeja não mede)
@@ -307,7 +315,10 @@ function IndicadorDisco({ ativo }: { ativo: string }) {
       </button>
       {pop.ancora && (
         <Popover ancora={pop.ancora} aoFechar={pop.fechar} largura={300}>
-          <div className="menu-rotulo">Espaço em disco</div>
+          <div className="bs-disco-cab">
+            <div className="menu-rotulo">Espaço em disco</div>
+            <button className="btn-icone" onClick={medirDeNovo} disabled={medindo} title="Medir de novo agora"><RefreshCw size={13} className={medindo ? "girando" : undefined} /></button>
+          </div>
           {id != null && (
             <div className="bs-grupo">
               <div className="bs-linha forte"><span>Só este documento</span><span>{item ? tamanho(item.proprio) : "calculando…"}</span></div>
@@ -321,7 +332,7 @@ function IndicadorDisco({ ativo }: { ativo: string }) {
           </div>
           <div className="menu-rotulo" style={{ textTransform: "none", letterSpacing: 0 }}>
             Filhos são os itens que têm este como Pai, descendo a árvore. Para ver um filho, abra o workspace dele (ou
-            pergunte ao agente da bancada). A medida é refeita a cada 5 minutos.
+            pergunte ao agente da bancada). A medida é refeita a cada 5 minutos, ou na hora pelo botão acima.
           </div>
         </Popover>
       )}

@@ -240,7 +240,7 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/itens/{id}/ligar", post(ligar))
         .route("/api/itens/{id}/ramo", get(ramo))
         .route("/api/itens/{id}/tamanho", get(tamanho_item))
-        .route("/api/bancadas/tamanho", get(tamanho_bancada))
+        .route("/api/bancadas/tamanho", get(tamanho_bancada).delete(esquecer_tamanhos))
         .route("/api/resumos", get(resumos))
         .route("/api/versoes/{id}/restaurar", post(restaurar_versao))
         .route("/api/lixeira", get(lixeira).delete(esvaziar_lixeira))
@@ -407,6 +407,12 @@ async fn tamanho_item(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     .await
     .map_err(|e| Erro::Invalido(e.to_string()))?;
     Ok(Json(r))
+}
+
+/// Joga fora as medidas guardadas: a tela chama antes de medir de novo na hora.
+async fn esquecer_tamanhos() -> R {
+    crate::disco::esquecer();
+    Ok(Json(json!({ "ok": true })))
 }
 
 /// Quanto a bancada aberta ocupa no disco (a pasta inteira: itens, banco, anexos).

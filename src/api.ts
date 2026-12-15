@@ -345,6 +345,8 @@ export const api = {
   placasDeVideo: () => req<{ nome: string; vram_mb: number; dedicada: boolean }[]>("GET", "/sistema/placas"),
   tamanhoDoItem: (id: number) => req<{ proprio: number; com_filhos: number; filhos: number }>("GET", `/itens/${id}/tamanho`),
   tamanhoDaBancada: () => req<{ bytes: number }>("GET", "/bancadas/tamanho"),
+  /** esquece as medidas guardadas (valem 5 minutos): a próxima é feita na hora */
+  esquecerTamanhos: () => req<{ ok: boolean }>("DELETE", "/bancadas/tamanho"),
   itensDaVisao: (f: FiltroVisao, periodo: { de: string; ate: string } | null, q?: string) =>
     req<Item[]>("GET", `/itens?${queryFiltro(f, periodo, q)}`),
   linha: (de: string, ate: string, f: FiltroVisao) => req<Evento[]>("GET", `/linha?${queryFiltro(f, { de, ate })}`),

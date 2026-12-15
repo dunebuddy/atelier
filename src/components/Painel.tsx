@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { ExternalLink, Globe, MessageSquare, Undo2,
 } from "lucide-react";
 import { destacarEmJanela, devolverAba, ROTA_SOLTA } from "./JanelaSolta";
@@ -166,9 +167,21 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
   useLayoutEffect(() => {
     const el = caixa.current;
     if (!el) return;
-    const obs = new ResizeObserver(() => setTam({ w: el.clientWidth, h: el.clientHeight }));
+    // escondido (outro workspace à vista) mede zero: fica com o último tamanho, senão as janelas "cresceriam" ao voltar
+    const medir = () => {
+      const w = el.clientWidth, h = el.clientHeight;
+      if (w && h) setTam((t) => (t.w === w && t.h === h ? t : { w, h }));
+    };
+    // o painel mudou de tamanho (barra lateral, janela do app): as janelas acompanham no mesmo quadro, sem deslizar.
+    // Deslizar é só para quando o arranjo muda
+    const obs = new ResizeObserver(() => {
+      el.dataset.medindo = "";
+      flushSync(medir);
+      void el.offsetWidth; // aplica os tamanhos novos ainda sem a transição
+      delete el.dataset.medindo;
+    });
     obs.observe(el);
-    setTam({ w: el.clientWidth, h: el.clientHeight });
+    medir();
     return () => obs.disconnect();
   }, []);
 
@@ -188,7 +201,7 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
 
   // fita: a janela ativa sempre inteira à vista; a de antes fica junto quando cabe (como no Niri)
   const ativasAntes = useRef<(string | null)[]>([]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     setRolagem((rs) => estado.metades.map((m, mi) => (m.modo === "fita" ? P.rolagemPara(m, corpoDe(mi).w, m.ativa, rs[mi] ?? 0, ativasAntes.current[mi]) : 0)));
     ativasAntes.current = estado.metades.map((m) => m.ativa);
   }, [estado, tam.w]); // eslint-disable-line react-hooks/exhaustive-deps

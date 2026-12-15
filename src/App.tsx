@@ -30,6 +30,7 @@ import type { Lugar } from "./components/JanelaSolta";
 
 type Devolvida = { rota: Rota; de?: Lugar | null };
 import * as W from "./workspaces";
+import { useTrocaDeWorkspace } from "./trocaDeWorkspace";
 import { bate, definirAtalhos, doPainel } from "./atalhos";
 import { definirAgentePadrao } from "./components/conversa/agentes";
 import { BarraStatus, diasAutoArquivar, SeletorWorkspace, VisaoGeralWorkspaces } from "./components/Workspaces";
@@ -78,6 +79,8 @@ export default function App() {
   useEffect(() => guardar("sidebarLargura", largura), [largura]);
   // workspaces da bancada aberta (o painel de agora é o do workspace ativo)
   const [ws, setWs] = useState<W.Workspaces | null>(null);
+  const palco = useRef<HTMLElement>(null);
+  useTrocaDeWorkspace(palco, ws);
   const [bancadas, setBancadas] = useState<Bancadas | null>(null);
   const [config, setConfig] = useState<null | SecaoConfig>(null);
   const [temas, setTemas] = useState<TemaArquivo[]>([]);
@@ -875,15 +878,15 @@ export default function App() {
           abrirConfig={(secao) => setConfig(secao ?? "aparencia")}
           trocarBancada={trocarBancada}
           fechada={fechada}
+          setFechada={setFechada}
           aoMudarVisoes={carregarVisoes}
           largura={largura}
           setLargura={setLargura}
-          setFechada={setFechada}
         />
-        <main className="principal">
+        <main className="principal" ref={palco}>
           {/* os workspaces abertos ficam montados por trás: trocar não mata terminal nem agente */}
           {ws.abertos.filter((k) => ws.estados[k]).map((k) => (
-            <div key={k} className="workspace" style={{ display: k === ws.ativo ? undefined : "none" }}>
+            <div key={k} data-ws={k} className="workspace" style={{ display: k === ws.ativo ? undefined : "none" }}>
               <PainelTrabalho estado={ws.estados[k]} mudar={mudarDe(k)} ctx={ctx} ativo={k === ws.ativo} workspace={k} />
             </div>
           ))}

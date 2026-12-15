@@ -274,11 +274,14 @@ body.redimensionando-v, body.redimensionando-v * { cursor: ns-resize !important;
 
 /* ---------- a folha (área de trabalho) ---------- */
 
-.principal { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.principal { position: relative; flex: 1; display: flex; flex-direction: column; min-width: 0; }
 .conteudo { flex: 1; overflow: auto; }
 
 /* workspaces e barra de status */
 .workspace { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+/* trocando de workspace: o que sai desliza por cima do lugar dele; o recorte deixa passar a borda de 1 px dos painéis */
+.principal.trocando { clip-path: inset(-1px); }
+.workspace.saindo { position: absolute; inset: 0; pointer-events: none; }
 .seletor-ws { gap: 6px; max-width: 240px; border: 1px solid var(--borda); }
 .seletor-ws .ws-nome { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
 .ws-conta { font-size: 10.5px; background: var(--acento-suave); color: var(--acento); border-radius: 999px; padding: 0 6px; }
@@ -515,6 +518,7 @@ body.redimensionando-v, body.redimensionando-v * { cursor: ns-resize !important;
 .painel.animar .janela { transition: left .18s ease, top .18s ease, width .18s ease, height .18s ease; }
 /* a fita desliza como a do Niri (o corte acompanha, senão a janela some antes de chegar) */
 .painel.animar .janela.na-fita { transition: left .26s cubic-bezier(.2, .8, .2, 1), top .26s cubic-bezier(.2, .8, .2, 1), width .26s cubic-bezier(.2, .8, .2, 1), height .26s cubic-bezier(.2, .8, .2, 1), clip-path .26s cubic-bezier(.2, .8, .2, 1); }
+.painel[data-medindo] .janela { transition: none !important; }
 /* destaque da janela ativa numa camada por cima do conteúdo: como outline, a tabela que rola pintava por cima dele */
 .janela.moldura { isolation: isolate; }
 .janela.moldura.ativa::after {

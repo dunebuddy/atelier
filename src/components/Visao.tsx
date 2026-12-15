@@ -1,11 +1,11 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link2 } from "lucide-react";
 import { copiarLink, linkVisao } from "../links";
 import {
-  Activity, ArrowUpDown, FileDown, ChevronDown, ChevronLeft, ChevronRight, Columns3, Eye, EyeOff, Filter, Layers, List, MoreHorizontal, Search,
-  SlidersHorizontal, Table2, Trash2,
+  Activity, ArrowDown, ArrowUp, ArrowUpDown, FileDown, ChevronDown, ChevronLeft, ChevronRight, Columns3, Eye, EyeOff, Filter, Layers, List, MoreHorizontal, Pencil, Plus, Rows3, Search,
+  SlidersHorizontal, Star, Table2, Trash2, X,
 } from "lucide-react";
-import { api, Esquema, FiltroData, FiltroVisao, Item, Layout, opcoesDe, Propriedade, propsDoTipo, SecaoVisao, SECOES_PADRAO, Visao } from "../api";
+import { api, Esquema, FiltroData, FiltroSecao, FiltroVisao, intervaloData, Item, Layout, opcoesDe, Propriedade, propsDoTipo, SecaoVisao, Visao } from "../api";
 import { falhou, Rota } from "../ui";
 import { SeletorIcone } from "./SeletorIcone";
 import { ordenarItens } from "../ordem";
@@ -68,6 +68,25 @@ export function passaRecorte(e: Esquema, r: { favoritos?: boolean; recentes_dias
   return true;
 }
 
+/** O filtro de uma seção, conferido no documento carregado com as mesmas regras do núcleo (`sql_filtro`, em db.rs). */
+export function passaFiltro(f: FiltroSecao, it: Item) {
+  if ((f.tipos?.length || f.sem_tipo) && !(it.tipo_id == null ? f.sem_tipo : f.tipos?.includes(it.tipo_id))) return false;
+  for (const [pid, aceitos] of Object.entries(f.props ?? {})) {
+    if (aceitos.length && ![it.props[pid]].flat().some((x) => x != null && aceitos.includes(String(x)))) return false;
+  }
+  for (const [pid, fd] of Object.entries(f.datas ?? {})) {
+    const valor = [it.props[pid]].flat().filter((x) => x != null && x !== "").map(String);
+    const intervalo = intervaloData(fd);
+    if (intervalo === "vazio") {
+      if (valor.length) return false;
+      continue;
+    }
+    const [de, ate] = intervalo.split("..");
+    if (!valor.length || (de && valor[0] < de) || (ate && valor[0] > ate)) return false;
+  }
+  return true;
+}
+
 export function visivelNaVisao(e: Esquema, f: FiltroVisao, it: Item) {
   if (!passaRecorte(e, f, it)) return false;
   if (!f.esconder_historico || !ehHistorico(e, it)) return true;
@@ -112,6 +131,10 @@ export function VisaoTela({
   const pMenu = usePopover();
   const pIcone = usePopover();
   const pOrdem = usePopover();
+  const pSecoes = usePopover();
+  const botaoSecoes = useRef<HTMLButtonElement>(null);
+  /** a seção que o menu abre direto (o lápis no título dela); null = a lista de seções */
+  const [secaoInicial, setSecaoInicial] = useState<number | null>(null);
 
   const periodo = f.periodo ?? (v.layout === "linha" ? "hoje" : null);
   const datas = periodo ? datasDo(periodo, desloca) : null;
@@ -255,6 +278,11 @@ export function VisaoTela({
         {(v.layout === "tabela" || v.layout === "lista") && (
           <button className="btn" onClick={pColunas.abrir}><SlidersHorizontal size={14} /> Propriedades</button>
         )}
+        {(v.layout === "tabela" || v.layout === "lista") && (
+          <button ref={botaoSecoes} className="btn" onClick={(e) => { setSecaoInicial(null); pSecoes.abrir(e); }} title="Separar a lista em blocos, cada um com o seu filtro">
+            <Rows3 size={14} /> Seções{secoes.length ? ` · ${secoes.length}` : ""}
+          </button>
+        )}
         {v.layout !== "linha" && (
           <button className="btn" onClick={pOrdem.abrir}>
             <ArrowUpDown size={14} /> {ordenar ? `${nomeDaColuna(esquema, ordenar.prop)} ${ordenar.asc ? "↑" : "↓"}` : "Ordem"}
@@ -270,8 +298,8 @@ export function VisaoTela({
           </button>
         )}
         {v.layout !== "linha" && (
-          <button className="btn" onClick={() => setExportando(true)} disabled={!visiveis.length} title="Exportar os documentos desta visão (Markdown, HTML, PDF, Excel, CSV)">
-            <FileDown size={14} /> Exportar
+          <button className="btn" onClick={() => setExportando(true)} disabled={!visiveis.length} aria-label="Exportar" title="Exportar os documentos desta visão (Markdown, HTML, PDF, Excel, CSV)">
+            <FileDown size={14} />
           </button>
         )}
       </div>
@@ -282,7 +310,8 @@ export function VisaoTela({
       {secoes.length > 0 && itens && (
         <div className="secoes-visao">
           {secoes.map((s, i) => (
-            <SecaoDaVisao key={i + s.titulo} secao={s} itens={visiveis.filter((it) => passaRecorte(esquema, s, it))} desenhar={(l) => desenhar(l)} />
+            <SecaoDaVisao key={i + s.titulo} secao={s} itens={visiveis.filter((it) => passaRecorte(esquema, s, it) && passaFiltro(s.filtro ?? {}, it))} desenhar={(l) => desenhar(l)}
+              aoEditar={() => { if (botaoSecoes.current) { setSecaoInicial(i); pSecoes.abrir({ currentTarget: botaoSecoes.current }); } }} />
           ))}
         </div>
       )}
@@ -301,6 +330,14 @@ export function VisaoTela({
         </Suspense>
       )}
       {pFiltro.ancora && <EditorFiltro esquema={esquema} filtro={f} aoMudar={(nf) => mudar({ filtro: nf })} ancora={pFiltro.ancora} aoFechar={pFiltro.fechar} />}
+
+      {pSecoes.ancora && (
+        <EditorSecoes esquema={esquema} filtro={f} secoes={secoes} inicial={secaoInicial} ancora={pSecoes.ancora} aoFechar={pSecoes.fechar}
+          aoMudar={(l) => {
+            const { secoes: _s, ...resto } = v.config ?? {};
+            mudar({ config: l.length ? { ...resto, secoes: l } : resto });
+          }} />
+      )}
 
       {pAgrupar.ancora && (
         <Popover ancora={pAgrupar.ancora} aoFechar={pAgrupar.fechar} largura={230}>
@@ -368,14 +405,6 @@ export function VisaoTela({
 
       {pMenu.ancora && aoApagar && (
         <Popover ancora={pMenu.ancora} aoFechar={pMenu.fechar} largura={250}>
-          <div className="menu-rotulo">Seções (tabela e lista)</div>
-          <button className="menu-item" title="Favoritas · Recentes (15 dias) · Abertas · Todas" onClick={() => { mudar({ config: { ...v.config, secoes: SECOES_PADRAO } }); pMenu.fechar(); }}>
-            Seções padrão{(v.config?.secoes?.length ?? 0) > 0 && JSON.stringify(v.config?.secoes) === JSON.stringify(SECOES_PADRAO) && <span className="dir">✓</span>}
-          </button>
-          {(v.config?.secoes?.length ?? 0) > 0 && (
-            <button className="menu-item" onClick={() => { const { secoes: _s, ...resto } = v.config ?? {}; mudar({ config: resto }); pMenu.fechar(); }}>Sem seções (uma lista só)</button>
-          )}
-          <div className="menu-sep" />
           <div className="menu-rotulo">Grupo no menu</div>
           <input
             className="campo"
@@ -410,11 +439,26 @@ export function VisaoTela({
   );
 }
 
-function EditorFiltro({ esquema, filtro, aoMudar, ancora, aoFechar }: { esquema: Esquema; filtro: FiltroVisao; aoMudar: (f: FiltroVisao) => void; ancora: HTMLElement; aoFechar: () => void }) {
+function EditorFiltro({ ancora, aoFechar, filtro, aoMudar, esquema }: { esquema: Esquema; filtro: FiltroVisao; aoMudar: (f: FiltroVisao) => void; ancora: HTMLElement; aoFechar: () => void }) {
+  return (
+    <Popover ancora={ancora} aoFechar={aoFechar} largura={330}>
+      <CamposFiltro esquema={esquema} filtro={filtro} aoMudar={aoMudar} />
+      <div className="menu-sep" />
+      <button className="menu-item" onClick={() => aoMudar({ esconder_historico: filtro.esconder_historico })}>Limpar filtros</button>
+    </Popover>
+  );
+}
+
+/** Os campos do filtro. Com `daVisao`, é o filtro de uma seção: só os tipos que a visão já alcança, e sem o que precisa
+ *  de consulta (período com atividade, "tudo concluído" das relações). */
+function CamposFiltro({ esquema, filtro, aoMudar, daVisao }: { esquema: Esquema; filtro: FiltroVisao; aoMudar: (f: FiltroVisao) => void; daVisao?: FiltroVisao }) {
   const f = filtro;
-  const props = propsDaVisao(esquema, f).filter((p) => ["status", "selecao", "multisselecao"].includes(p.especie));
-  const datas = propsDaVisao(esquema, f).filter((p) => p.especie === "data");
-  const relacoes = propsDaVisao(esquema, f).filter((p) => p.especie === "relacao");
+  const alcance: FiltroVisao = f.tipos?.length ? f : daVisao ?? f;
+  const tipos = daVisao ? tiposDaVisao(esquema, daVisao) : esquema.tipos;
+  const semTipo = !daVisao || !daVisao.tipos?.length || !!daVisao.sem_tipo;
+  const props = propsDaVisao(esquema, alcance).filter((p) => ["status", "selecao", "multisselecao"].includes(p.especie));
+  const datas = propsDaVisao(esquema, alcance).filter((p) => p.especie === "data");
+  const relacoes = propsDaVisao(esquema, alcance).filter((p) => p.especie === "relacao");
   const mudarData = (pid: number, fd: FiltroData | null) => {
     const ds: Record<string, FiltroData> = { ...(f.datas ?? {}) };
     if (fd) ds[pid] = fd;
@@ -434,7 +478,7 @@ function EditorFiltro({ esquema, filtro, aoMudar, ancora, aoFechar }: { esquema:
   };
   const opcoesDaVisao = (p: Propriedade) => {
     const nomes = new Map<string, ReturnType<typeof opcoesDe>[number]>();
-    for (const t of tiposDaVisao(esquema, f)) {
+    for (const t of tiposDaVisao(esquema, alcance)) {
       if (!t.propriedades.some((x) => x.propriedade_id === p.id)) continue;
       for (const o of opcoesDe(esquema, p, t.id)) if (!nomes.has(o.nome)) nomes.set(o.nome, o);
     }
@@ -442,23 +486,23 @@ function EditorFiltro({ esquema, filtro, aoMudar, ancora, aoFechar }: { esquema:
   };
 
   return (
-    <Popover ancora={ancora} aoFechar={aoFechar} largura={330}>
-      <div className="menu-rotulo">Tipos</div>
+    <>
+      {(tipos.length > 1 || semTipo) && <><div className="menu-rotulo">Tipos</div>
       <div className="filtro-chips">
-        {esquema.tipos.map((t) => (
+        {tipos.map((t) => (
           <button key={t.id} className={`chip${f.tipos?.includes(t.id) ? " ligado" : ""}`} onClick={() => alternarTipo(t.id)}>
             {t.icone} {t.nome}
           </button>
         ))}
-        <button className={`chip${f.sem_tipo ? " ligado" : ""}`} onClick={() => aoMudar({ ...f, sem_tipo: !f.sem_tipo })}>· Sem tipo</button>
-      </div>
-      <div className="menu-rotulo">Período (com atividade)</div>
+        {semTipo && <button className={`chip${f.sem_tipo ? " ligado" : ""}`} onClick={() => aoMudar({ ...f, sem_tipo: !f.sem_tipo })}>· Sem tipo</button>}
+      </div></>}
+      {!daVisao && <><div className="menu-rotulo">Período (com atividade)</div>
       <div className="filtro-chips">
         <button className={`chip${!f.periodo ? " ligado" : ""}`} onClick={() => aoMudar({ ...f, periodo: null })}>Sempre</button>
         {PERIODOS.map((p) => (
           <button key={p.id} className={`chip${f.periodo === p.id ? " ligado" : ""}`} onClick={() => aoMudar({ ...f, periodo: p.id })}>{p.nome}</button>
         ))}
-      </div>
+      </div></>}
       {datas.map((p) => {
         const fd = f.datas?.[p.id];
         const chip = (rotulo: string, novo: FiltroData | null, ligado: boolean) => (
@@ -504,13 +548,13 @@ function EditorFiltro({ esquema, filtro, aoMudar, ancora, aoFechar }: { esquema:
               <button className={`chip${!fd && !livre ? " ligado" : ""}`} onClick={() => { mudarData(p.id, null); }}>Qualquer</button>
               <button className={`chip${fd?.modo === "preenchido" ? " ligado" : ""}`} onClick={() => mudarData(p.id, { modo: "preenchido" })}>Preenchida</button>
               <button className={`chip${fd?.modo === "sem" ? " ligado" : ""}`} onClick={() => mudarData(p.id, { modo: "sem" })}>Vazia</button>
-              <button
+              {!daVisao && <button
                 className={`chip${livre ? " ligado" : ""}`}
                 title="Todos os documentos ligados aqui já estão concluídos, ou não há nenhum. Ex.: em Bloqueado por, o que pode andar agora."
                 onClick={() => aoMudar({ ...f, livres: livre ? (f.livres ?? []).filter((x) => x !== p.id) : [...(f.livres ?? []), p.id] })}
               >
                 Tudo concluído
-              </button>
+              </button>}
               {/* "contém #código" (vem das visões abertas a partir de um item) */}
               {(f.props?.[p.id] ?? []).map((cod) => (
                 <button key={cod} className="chip ligado" title="Tirar do filtro" onClick={() => alternarValor(p.id, cod)}>contém #{cod} ×</button>
@@ -535,25 +579,120 @@ function EditorFiltro({ esquema, filtro, aoMudar, ancora, aoFechar }: { esquema:
           </div>
         );
       })}
-      <div className="menu-sep" />
-      <button className="menu-item" onClick={() => aoMudar({ esconder_historico: f.esconder_historico })}>Limpar filtros</button>
+    </>
+  );
+}
+
+/** Seções prontas, para quem quer só separar as favoritas do resto. */
+const FAVORITAS: SecaoVisao = { titulo: "Favoritas", favoritos: true, limite: 0 };
+const TODAS: SecaoVisao = { titulo: "Todas", limite: 0 };
+const semRecorte = (s: SecaoVisao) =>
+  !s.favoritos && !s.recentes_dias && !s.abertos && !s.filtro?.tipos?.length && !s.filtro?.sem_tipo
+  && !Object.keys(s.filtro?.props ?? {}).length && !Object.keys(s.filtro?.datas ?? {}).length;
+
+/** O menu das seções: a lista (criar, mudar a ordem, apagar) e, dentro de uma, o nome e o filtro dela. */
+function EditorSecoes({ esquema, filtro, secoes, inicial, aoMudar, ancora, aoFechar }: {
+  esquema: Esquema; filtro: FiltroVisao; secoes: SecaoVisao[]; inicial: number | null; aoMudar: (s: SecaoVisao[]) => void; ancora: HTMLElement; aoFechar: () => void;
+}) {
+  const [editando, setEditando] = useState(inicial);
+  const trocar = (i: number, s: SecaoVisao) => aoMudar(secoes.map((x, n) => (n === i ? s : x)));
+  const mover = (i: number, para: number) => {
+    const l = [...secoes];
+    l.splice(para, 0, ...l.splice(i, 1));
+    aoMudar(l);
+  };
+  const tirar = (i: number) => aoMudar(secoes.filter((_, n) => n !== i));
+  const nova = () => {
+    const s: SecaoVisao = { titulo: "Nova seção", limite: 0 };
+    // a primeira vem com "Todas" embaixo, para nenhum documento sumir da visão
+    if (!secoes.length) { aoMudar([s, TODAS]); setEditando(0); return; }
+    // entra antes da "Todas", quando ela é a última
+    const i = semRecorte(secoes[secoes.length - 1]) ? secoes.length - 1 : secoes.length;
+    aoMudar([...secoes.slice(0, i), s, ...secoes.slice(i)]);
+    setEditando(i);
+  };
+
+  const s = editando == null ? undefined : secoes[editando];
+  if (editando != null && s) {
+    const mudar = (d: Partial<SecaoVisao>) => trocar(editando, { ...s, ...d });
+    const f: FiltroVisao = s.filtro ?? {};
+    return (
+      <Popover key="uma" ancora={ancora} aoFechar={aoFechar} largura={330}>
+        <button className="menu-item" onClick={() => setEditando(null)}><ChevronLeft size={14} /> Todas as seções</button>
+        <NomeSecao key={editando} nome={s.titulo} aoMudar={(titulo) => mudar({ titulo })} />
+        <div className="menu-rotulo">Mostrar só</div>
+        <div className="filtro-chips">
+          <button className={`chip${s.favoritos ? " ligado" : ""}`} onClick={() => mudar({ favoritos: !s.favoritos || undefined })}>Favoritos</button>
+          <button className={`chip${s.abertos ? " ligado" : ""}`} title="Sem os que estão num status que conta como concluído" onClick={() => mudar({ abertos: !s.abertos || undefined })}>Não concluídos</button>
+          <span className={`chip chip-dias${s.recentes_dias ? " ligado" : ""}`} onClick={() => mudar({ recentes_dias: s.recentes_dias ? undefined : 7 })}>
+            Mexidos nos últimos
+            <input type="number" min={1} value={s.recentes_dias ?? 7} onClick={(e) => e.stopPropagation()} onChange={(e) => mudar({ recentes_dias: Math.max(1, Number(e.target.value) || 1) })} />
+            dias
+          </span>
+        </div>
+        <CamposFiltro esquema={esquema} filtro={f} daVisao={filtro} aoMudar={({ tipos, sem_tipo, props, datas }) => mudar({ filtro: { tipos, sem_tipo, props, datas } })} />
+        <div className="menu-rotulo">Quantos aparecem antes do “ver mais”</div>
+        <div className="filtro-chips">
+          {[5, 10, 25, 0].map((n) => (
+            <button key={n} className={`chip${(s.limite ?? 10) === n ? " ligado" : ""}`} onClick={() => mudar({ limite: n })}>{n || "Todos"}</button>
+          ))}
+        </div>
+        <div className="menu-sep" />
+        <button className="menu-item" style={{ color: "var(--t-red)" }} onClick={() => { tirar(editando); setEditando(null); }}><Trash2 size={14} /> Apagar esta seção</button>
+      </Popover>
+    );
+  }
+  return (
+    <Popover key="lista" ancora={ancora} aoFechar={aoFechar} largura={300}>
+      <div className="menu-rotulo">Seções (tabela e lista)</div>
+      {secoes.map((x, i) => (
+        <div key={i} className="secao-item">
+          <button className="menu-item" title="Mudar o nome e o filtro" onClick={() => setEditando(i)}><span>{x.titulo}</span></button>
+          <button className="btn-icone" title="Subir" disabled={i === 0} onClick={() => mover(i, i - 1)}><ArrowUp size={13} /></button>
+          <button className="btn-icone" title="Descer" disabled={i === secoes.length - 1} onClick={() => mover(i, i + 1)}><ArrowDown size={13} /></button>
+          <button className="btn-icone" title="Apagar a seção" onClick={() => tirar(i)}><X size={13} /></button>
+        </div>
+      ))}
+      {secoes.length > 0 && <div className="menu-sep" />}
+      <button className="menu-item" onClick={nova}><Plus size={14} /> Nova seção com filtro</button>
+      {!secoes.length && <button className="menu-item" onClick={() => { aoMudar([FAVORITAS, TODAS]); aoFechar(); }}><Star size={14} /> Favoritas e todas</button>}
+      {secoes.length > 0 && !secoes.some((x) => x.favoritos) && <button className="menu-item" onClick={() => aoMudar([FAVORITAS, ...secoes])}><Star size={14} /> Seção de favoritas</button>}
+      {secoes.length > 0 && !secoes.some(semRecorte) && <button className="menu-item" onClick={() => aoMudar([...secoes, TODAS])}><List size={14} /> Seção com todas</button>}
+      {secoes.length > 0 && <button className="menu-item" onClick={() => { aoMudar([]); aoFechar(); }}><X size={14} /> Sem seções (uma lista só)</button>}
     </Popover>
   );
 }
 
+/** O nome da seção: grava ao sair do campo, no Enter e também quando o menu fecha com ele ainda aberto. */
+function NomeSecao({ nome, aoMudar }: { nome: string; aoMudar: (n: string) => void }) {
+  const [texto, setTexto] = useState(nome);
+  const agora = useRef({ texto, nome, aoMudar });
+  agora.current = { texto, nome, aoMudar };
+  const gravar = () => {
+    const { texto: t, nome: n, aoMudar: m } = agora.current;
+    if (t.trim() && t.trim() !== n) m(t.trim());
+  };
+  useEffect(() => () => gravar(), []); // eslint-disable-line react-hooks/exhaustive-deps
+  return (
+    <input className="campo" aria-label="Nome da seção" placeholder="Nome da seção" value={texto} autoFocus onFocus={(e) => e.target.select()}
+      onChange={(e) => setTexto(e.target.value)} onBlur={gravar} onKeyDown={(e) => e.key === "Enter" && gravar()} />
+  );
+}
+
 /** Uma seção da visão: título (recolhível), quantos são, e os primeiros N com "ver mais". */
-function SecaoDaVisao({ secao, itens, desenhar }: { secao: SecaoVisao; itens: Item[]; desenhar: (l: Item[]) => React.ReactNode }) {
+function SecaoDaVisao({ secao, itens, desenhar, aoEditar }: { secao: SecaoVisao; itens: Item[]; desenhar: (l: Item[]) => React.ReactNode; aoEditar: () => void }) {
   const [aberta, setAberta] = useState(true);
   const [todos, setTodos] = useState(false);
   const limite = secao.limite ?? 10;
   const vistos = !todos && limite > 0 ? itens.slice(0, limite) : itens;
   return (
     <section className="secao-visao">
-      <button className="secao-visao-titulo" onClick={() => setAberta((a) => !a)}>
+      <div className="secao-visao-cabeca"><button className="secao-visao-titulo" onClick={() => setAberta((a) => !a)}>
         {aberta ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
         <span>{secao.titulo}</span>
         <span className="secao-visao-conta">{itens.length}</span>
       </button>
+      <button className="btn-icone" title="Mudar o nome e o filtro desta seção" onClick={aoEditar}><Pencil size={13} /></button></div>
       {aberta && (itens.length ? (
         <>
           {desenhar(vistos)}

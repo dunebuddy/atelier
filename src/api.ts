@@ -428,17 +428,14 @@ export interface SecaoVisao {
   favoritos?: boolean;
   recentes_dias?: number;
   abertos?: boolean;
+  /** o filtro da seção, por cima do da visão */
+  filtro?: FiltroSecao;
   /** quantos mostra antes do "ver mais" (padrão 10; 0 = todos) */
   limite?: number;
 }
 
-/** As seções que todo tipo novo ganha na visão dele (e o botão "seções padrão" põe nas que já existem). */
-export const SECOES_PADRAO: SecaoVisao[] = [
-  { titulo: "Favoritas", favoritos: true, limite: 0 },
-  { titulo: "Recentes (15 dias)", recentes_dias: 15 },
-  { titulo: "Abertas", abertos: true },
-  { titulo: "Todas" },
-];
+/** O que uma seção filtra: só o que dá para conferir no documento já carregado (o resto é do filtro da visão). */
+export type FiltroSecao = Pick<FiltroVisao, "tipos" | "sem_tipo" | "props" | "datas">;
 
 export type Sentido = "aponta" | "apontado";
 

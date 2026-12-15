@@ -337,7 +337,7 @@ fn ferramentas() -> Value {
         },
         {
             "name": "criar_visao",
-            "description": "Cria uma visão: uma lista SALVA, que fica para sempre no menu da esquerda. Só crie quando o usuário pedir uma visão nova; para mostrar uma lista a ele (filhos, passos, uma busca), use tela abrir com lista, que é temporária. Campos: nome, layout (tabela, lista, kanban, linha), tipos (nomes), filtros (propriedade → valores aceitos; numa relação, o código do documento: {\"Pai\": [\"#abc1234\"]} = filhos dele), livres (relações em que tudo o que está ligado já foi concluído, ou não há nada: livres [\"Bloqueado por\"] = pode andar agora), sem_tipo (só documentos sem tipo), texto, agrupar_por (kanban: nome da propriedade), grupo (pasta no menu), icone (emoji), ordenar ({propriedade, crescente}; null volta à ordem padrão), colunas (nomes das propriedades na ordem em que aparecem na tabela; [] volta ao padrão), secoes (blocos um embaixo do outro na tabela/lista, cada um {titulo, favoritos?: true, recentes_dias?: N, abertos?: true, limite?: N (padrão 10, 0 = todos)}; o padrão de tipo novo é Favoritas · Recentes (15 dias) · Abertas · Todas; [] volta a uma lista só), larguras (coluna → px; Título, Tipo e Atualizado também; {} volta ao automático).",
+            "description": "Cria uma visão: uma lista SALVA, que fica para sempre no menu da esquerda. Só crie quando o usuário pedir uma visão nova; para mostrar uma lista a ele (filhos, passos, uma busca), use tela abrir com lista, que é temporária. Campos: nome, layout (tabela, lista, kanban, linha), tipos (nomes), filtros (propriedade → valores aceitos; numa relação, o código do documento: {\"Pai\": [\"#abc1234\"]} = filhos dele), livres (relações em que tudo o que está ligado já foi concluído, ou não há nada: livres [\"Bloqueado por\"] = pode andar agora), sem_tipo (só documentos sem tipo), texto, agrupar_por (kanban: nome da propriedade), grupo (pasta no menu), icone (emoji), ordenar ({propriedade, crescente}; null volta à ordem padrão), colunas (nomes das propriedades na ordem em que aparecem na tabela; [] volta ao padrão), secoes (blocos um embaixo do outro na tabela/lista, cada um {titulo, tipos?, filtros?, sem_tipo? (como os da visão, por cima do filtro dela), favoritos?: true, recentes_dias?: N, abertos?: true, limite?: N (padrão 10, 0 = todos)}; a visão nasce sem seções; só crie se o usuário pedir; [] volta a uma lista só), larguras (coluna → px; Título, Tipo e Atualizado também; {} volta ao automático).",
             "inputSchema": { "type": "object", "properties": {
                 "nome": { "type": "string" },
                 "layout": { "type": "string", "enum": ["tabela", "lista", "kanban", "linha"] },
@@ -651,6 +651,33 @@ impl Mapa {
             .unwrap_or(id)
             .to_string()
     }
+    /// `tipos`, `filtros` e `sem_tipo`, por nome → o filtro gravado (o da visão e o de cada seção).
+    fn filtro_por_nome(&self, a: &Value) -> Result<Value, String> {
+        let mut f = json!({});
+        if let Some(l) = a.get("tipos").and_then(|v| v.as_array()) {
+            f["tipos"] = json!(l.iter().filter_map(|t| t.as_str()).map(|t| self.tipo_id(t)).collect::<Result<Vec<_>, _>>()?);
+        }
+        if let Some(o) = a.get("filtros").and_then(|v| v.as_object()) {
+            let mut props = Map::new();
+            for (k, v) in o {
+                let pid = self.prop(k)?["id"].as_i64().unwrap_or(0);
+                let mut vals: Vec<Value> = match v {
+                    Value::Array(l) => l.clone(),
+                    outro => vec![outro.clone()],
+                };
+                // relação: o valor é o código do item ("#abc1234" ou "abc1234")
+                if self.prop(k)?["especie"] == "relacao" {
+                    vals = vals.iter().map(|x| json!(x.as_str().unwrap_or("").trim().trim_start_matches('#').to_lowercase())).collect();
+                }
+                props.insert(pid.to_string(), json!(vals));
+            }
+            f["props"] = Value::Object(props);
+        }
+        if a.get("sem_tipo").and_then(|v| v.as_bool()) == Some(true) {
+            f["sem_tipo"] = json!(true);
+        }
+        Ok(f)
+    }
     /// `{ tipos: [nomes], filtros: {prop: [valores]}, ... }` → o que `db::criar_visao`/`atualizar_visao` entendem.
     fn dados_visao(&self, a: &Value) -> Result<Value, String> {
         let mut d = json!({});
@@ -661,29 +688,7 @@ impl Mapa {
         }
         let quer_filtro = ["tipos", "filtros", "sem_tipo", "texto", "livres"].iter().any(|k| a.get(*k).is_some());
         if quer_filtro {
-            let mut f = json!({});
-            if let Some(l) = a.get("tipos").and_then(|v| v.as_array()) {
-                f["tipos"] = json!(l.iter().filter_map(|t| t.as_str()).map(|t| self.tipo_id(t)).collect::<Result<Vec<_>, _>>()?);
-            }
-            if let Some(o) = a.get("filtros").and_then(|v| v.as_object()) {
-                let mut props = Map::new();
-                for (k, v) in o {
-                    let pid = self.prop(k)?["id"].as_i64().unwrap_or(0);
-                    let mut vals: Vec<Value> = match v {
-                        Value::Array(l) => l.clone(),
-                        outro => vec![outro.clone()],
-                    };
-                    // relação: o valor é o código do item ("#abc1234" ou "abc1234")
-                    if self.prop(k)?["especie"] == "relacao" {
-                        vals = vals.iter().map(|x| json!(x.as_str().unwrap_or("").trim().trim_start_matches('#').to_lowercase())).collect();
-                    }
-                    props.insert(pid.to_string(), json!(vals));
-                }
-                f["props"] = Value::Object(props);
-            }
-            if a.get("sem_tipo").and_then(|v| v.as_bool()) == Some(true) {
-                f["sem_tipo"] = json!(true);
-            }
+            let mut f = self.filtro_por_nome(a)?;
             if let Some(t) = s(a, "texto") {
                 f["texto"] = json!(t);
             }
@@ -717,11 +722,24 @@ impl Mapa {
         }
         // seções: blocos um embaixo do outro, cada um com o seu recorte ([] volta a uma lista só)
         if let Some(l) = a.get("secoes").and_then(|v| v.as_array()) {
-            let ok = l.iter().all(|x| x.get("titulo").and_then(|t| t.as_str()).is_some());
-            if !ok {
-                return Err("secoes: cada uma precisa de titulo".into());
+            let mut secoes = vec![];
+            for x in l {
+                let titulo = s(x, "titulo").filter(|t| !t.trim().is_empty()).ok_or("secoes: cada uma precisa de titulo")?;
+                let mut sec = json!({ "titulo": titulo });
+                for (k, v) in x.as_object().into_iter().flatten() {
+                    match k.as_str() {
+                        "titulo" | "tipos" | "filtros" | "sem_tipo" => {}
+                        "favoritos" | "recentes_dias" | "abertos" | "limite" => sec[k] = v.clone(),
+                        outro => return Err(format!("secoes: \"{outro}\" não existe (titulo, tipos, filtros, sem_tipo, favoritos, recentes_dias, abertos, limite)")),
+                    }
+                }
+                let f = self.filtro_por_nome(x)?;
+                if f.as_object().is_some_and(|o| !o.is_empty()) {
+                    sec["filtro"] = f;
+                }
+                secoes.push(sec);
             }
-            cfg.insert("secoes".into(), if l.is_empty() { Value::Null } else { json!(l) });
+            cfg.insert("secoes".into(), if secoes.is_empty() { Value::Null } else { json!(secoes) });
         }
         if let Some(l) = a.get("colunas").and_then(|v| v.as_array()) {
             let ids = l.iter().filter_map(|c| c.as_str()).map(|c| Ok(self.prop(c)?["id"].clone())).collect::<Result<Vec<_>, String>>()?;

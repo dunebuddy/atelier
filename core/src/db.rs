@@ -1241,14 +1241,8 @@ pub fn criar_tipo(conn: &Connection, dados: &Value) -> Res<i64> {
         )?;
     }
     // e já aparece no menu como uma visão em tabela
-    // a visão do tipo já nasce com as seções padrão (as mesmas de SECOES_PADRAO, em src/api.ts)
-    let secoes = json!([
-        { "titulo": "Favoritas", "favoritos": true, "limite": 0 },
-        { "titulo": "Recentes (15 dias)", "recentes_dias": 15 },
-        { "titulo": "Abertas", "abertos": true },
-        { "titulo": "Todas" },
-    ]);
-    criar_visao(conn, &json!({ "nome": nome, "icone": icone, "layout": "tabela", "filtro": { "tipos": [id] }, "config": { "secoes": secoes } }))?;
+    // sem seções: uma lista só. Quem quiser cria as suas, com filtro, no botão Seções da visão
+    criar_visao(conn, &json!({ "nome": nome, "icone": icone, "layout": "tabela", "filtro": { "tipos": [id] } }))?;
     Ok(id)
 }
 

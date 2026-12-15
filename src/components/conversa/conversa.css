@@ -171,7 +171,7 @@
 .cv-plano-prog { width: 70px; height: 5px; border-radius: 99px; background: var(--hover); overflow: hidden; }
 .cv-plano-prog span { display: block; height: 100%; background: var(--t-green); border-radius: 99px; }
 .cv-plano-atual { display: inline-flex; align-items: center; gap: 5px; color: var(--texto-2); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; }
-.cv-tarefas { list-style: none; margin: 0; padding: 0 12px 10px; display: flex; flex-direction: column; gap: 3px; max-height: 180px; overflow-y: auto; }
+.cv-tarefas { list-style: none; margin: 0; padding: 0 12px 10px; display: flex; flex-direction: column; gap: 3px; position: relative; max-height: 180px; overflow-y: auto; }
 .cv-tarefas li { display: flex; align-items: center; gap: 9px; font-size: 13px; padding: 3px 0; }
 .cv-tarefas .marca { display: grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; flex-shrink: 0; color: var(--texto-3); }
 .cv-tarefas .feita .marca { background: var(--t-green); color: var(--bg); }
@@ -502,8 +502,9 @@
 .cvs-resumo .cv-plano-prog { width: 44px; }
 .cvs-seta { transition: transform .15s; transform: rotate(-90deg); }
 .cvs.aberta .cvs-seta { transform: none; }
-.cvs-corpo { padding: 0 6px 8px; }
-.cvs-corpo .cv-tarefas { max-height: none; padding: 0 8px 2px; }
+/* toda seção tem o mesmo teto e rola por dentro: uma comprida não empurra as outras para fora da tela */
+.cvs-corpo { position: relative; max-height: min(240px, 40vh); overflow-y: auto; margin-bottom: 6px; padding: 0 6px 2px; }
+.cvs-corpo .cv-tarefas { max-height: none; overflow: visible; padding: 0 8px 2px; }
 .cvs-corpo .cv-tarefas li { gap: 7px; font-size: 12.5px; align-items: flex-start; }
 .cvs-corpo .cv-tarefas .marca { width: 12px; height: 18px; border-radius: 0; background: none; color: var(--texto-3); }
 .cvs-corpo .cv-tarefas .feito .marca { color: var(--t-green); }

@@ -893,8 +893,18 @@ function EventoDoBloco({ e, i, mandar, yolo }: { e: Ev; i: number; mandar: (d: R
 }
 
 function ListaDeTarefas({ plano }: { plano: NonNullable<Estado["plano"]> }) {
+  // a lista tem altura limitada: a tarefa em andamento fica sempre à vista
+  const lista = useRef<HTMLOListElement>(null);
+  const atual = plano.itens.findIndex((t) => t.estado === "fazendo");
+  useEffect(() => {
+    const li = lista.current?.children[atual];
+    const rola = lista.current?.closest<HTMLElement>(".cvs-corpo") ?? lista.current;
+    if (!li || !rola) return;
+    const r = li.getBoundingClientRect(), c = rola.getBoundingClientRect();
+    if (r.top < c.top || r.bottom > c.bottom) rola.scrollTop += r.top - c.top - (c.height - r.height) / 2;
+  }, [atual]);
   return (
-    <ol className="cv-tarefas">
+    <ol className="cv-tarefas" ref={lista}>
       {plano.itens.map((t, i) => (
         <li key={i} className={t.estado}>
           <span className="marca">
@@ -1491,7 +1501,7 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
       </button>
     )),
   });
-  if (imagens.length) secoes.push({ id: "imagens", icone: <IconeImagem size={14} />, titulo: "Imagens", resumo: imagens.length, corpo: <Miniaturas lista={imagens} /> });
+  if (imagens.length) secoes.push({ id: "imagens", icone: <IconeImagem size={14} />, titulo: "Imagens", resumo: imagens.length, corpo: <Miniaturas lista={[...imagens].reverse()} /> /* a mais recente primeiro */ });
   secoes.push({
     id: "arquivos", icone: <FileDiff size={14} />, titulo: "Arquivos mudados", resumo: arquivos.length || undefined,
     corpo: arquivos.length ? arquivos.map((a) => (

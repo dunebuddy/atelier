@@ -1,5 +1,9 @@
 # SESSOES — atelier
 
+> **Arquivo, até a 0.2.50 (2026-12-14).** Não acrescente nada: pendência e ponto de parada ficam nas
+> [issues](https://github.com/dunebuddy/atelier/issues). O que aqui aparece como "a conferir" ou "próximo" é da época e não vale como pendência.
+> `PENDENCIAS.md` e `ROADMAP.md`, citados abaixo, saíram do repositório; estão no histórico do git (tag `v0.2.50`).
+
 ## 2026-10-30 — nascimento (no posto `daily-work`)
 - Ideia e decisões na conversa do posto: ver `CONTEXTO.md` e `REQUISITOS.md`.
 - Criados só os docs. Sem código, sem git e sem repo no GitHub.

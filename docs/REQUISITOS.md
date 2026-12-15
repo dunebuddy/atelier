@@ -171,5 +171,5 @@ legalmente distinta** ("até as pílulas e o ícone de status estavam iguais"). 
 
 ## 6. Fora do MVP (por enquanto)
 
-Sincronia entre máquinas, multiusuário, mobile, integração ativa com ADO e chamados (puxar dado sozinho). Link para
+Sincronia entre máquinas ([issue #27](https://github.com/dunebuddy/atelier/issues/27)), multiusuário, mobile, integração ativa com ADO e chamados (puxar dado sozinho). Link para
 essas ferramentas, sim; integração, depois.

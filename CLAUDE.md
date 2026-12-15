@@ -5,9 +5,9 @@ frentes de trabalho, dívidas, pendências, desejos, notas e links, com **gerenc
 total para o Claude via MCP**. Ele nasceu numa conversa de 2026-10-30, no posto de trabalho (`daily-work`).
 
 **Leia antes de qualquer coisa:**
-1. [`docs/CONTEXTO.md`](docs/CONTEXTO.md) (a versão completa, com o que é da empresa, está em `privado/`, só nesta
-   máquina e fora do git; o repositório é público) — de onde veio, as dores, os pedidos do Paulo **nas palavras dele** e as
-   decisões já tomadas.
+1. [`docs/CONTEXTO.md`](docs/CONTEXTO.md) (a versão completa, com o que é da empresa, está em `privado/`, fora
+   do git e só no computador em que foi escrita; o repositório é público) — de onde veio, as dores, os pedidos do
+   Paulo **nas palavras dele** e as decisões já tomadas.
 2. [`docs/REQUISITOS.md`](docs/REQUISITOS.md) — o MVP: modelo, telas, MCP/API, controle da tela, empacotamento,
    e o que fica para depois.
 
@@ -25,9 +25,22 @@ total para o Claude via MCP**. Ele nasceu numa conversa de 2026-10-30, no posto 
   mensagens, MCP). No código, no banco (tabela `itens`, rota `{ v: "item" }`, `/api/itens`) e na pasta do disco
   (`<bancada>/itens/`) continua **item**, de propósito: renomear isso não muda nada para o Paulo e quebraria dados.
   As ferramentas do MCP se chamam `*_documento`; os nomes antigos (`ler_item`...) ainda são aceitos.
-- **Máquinas:** desde dez/2026 o Paulo usa **Linux** (Fedora 45 KDE em casa; a do trabalho também é Linux), com bash.
-  O app ainda roda no Windows 11 (instalador), que continua alvo. No Fedora: Rust/Cargo, git e o Bun em `~/.bun/bin`;
-  sem Node. O `gh` está instalado e autenticado (conta `dunebuddy`) desde 2026-12-13.
+- **Máquinas:** o Paulo trabalha no atelier em **três computadores**, no que estiver à mão. Não suponha sistema,
+  distribuição, shell, usuário nem caminho: confira. O app tem de funcionar no Linux e no Windows 11. Precisa de git, `gh` autenticado (conta `dunebuddy`), Rust e Bun.
+
+## Trabalhar de qualquer computador
+
+Nada do que o próximo computador precisa pode ficar só neste. A bancada do atelier é local (a sincronização é a
+issue #27): serve para abrir o agente e conversar, não para guardar.
+
+- **Ao começar:** `git fetch`, `git status` e `git pull --ff-only` (com mudança local ou branch divergente, pare e
+  mostre ao Paulo), depois `gh issue list -R dunebuddy/atelier`. Se a issue já está em andamento, leia os comentários.
+- **Pendência, bug, ideia, plano:** issue. Nunca em arquivo do repositório, documento da bancada ou memória do agente.
+- **Decisão ou regra que vale para sempre:** neste arquivo ou em `docs/`.
+- **Ao parar no meio:** commit numa branch `issue-N-assunto`, push (com o ok dele) e um comentário na issue com o que
+  foi feito, o que falta, como testar e o nome da branch. Trabalho sem push é trabalho preso na máquina: avise.
+- **Pedidos anotados pelo `nao_consigo`** ficam em `~/atelier/pedidos-ao-atelier.md` de cada máquina (#30): ao
+  começar, passe os que faltam para issues, sem dado da bancada.
 
 ## Regras duras (valem aqui como no resto da máquina)
 
@@ -36,9 +49,7 @@ total para o Claude via MCP**. Ele nasceu numa conversa de 2026-10-30, no posto 
   mensagem ao Paulo antes de commitar.
 - **Repositório:** `dunebuddy/atelier` é **público** desde 2026-10-31 (para as releases e a atualização automática).
   Nada da empresa entra nele: contexto de trabalho vai para `privado/` (fora do git). Antes era privado, com o ok
-  dele antes de criar. Nesta máquina o git não tem credencial do GitHub: para push, usar
-  `git -c credential.helper= -c "credential.helper=!gh auth git-credential" push`, ou pedir ao Paulo para rodar
-  `gh auth setup-git` uma vez.
+  dele antes de criar. Se o push pedir senha, rodar `gh auth setup-git` uma vez naquele computador.
 - **Dado do Paulo não vai para o Git.** O banco (`*.db`), anexos e exports ficam fora do repo (`.gitignore` desde o
   primeiro commit). O conteúdo de trabalho tem dados da empresa onde ele trabalha: nomes de
   pessoas, hosts internos, IDs de conta. O código é público para ele; o dado não.
@@ -46,9 +57,6 @@ total para o Claude via MCP**. Ele nasceu numa conversa de 2026-10-30, no posto 
 
 ## Estado
 
-- 2026-10-30: pasta criada com o contexto e os requisitos. **Nenhum código ainda.** Próximo passo: o primeiro Claude
-  aberto aqui monta o esqueleto (Tauri + SQLite + servidor HTTP/MCP embutido) e a primeira fatia (item + tabela +
-  página com markdown + MCP de leitura e escrita).
 - **Desde a 0.1.3 o Paulo usa o atelier no dia a dia.** Desde 2026-12-14, todo pedido, bug ou ideia vira uma
   **issue no GitHub** (`gh issue create -R dunebuddy/atelier`), qualquer que seja a máquina de onde ele falou: a
   lista fica num lugar só. Etiquetas em inglês: `bug` (não funciona como deveria), `enhancement`
@@ -59,9 +67,8 @@ total para o Claude via MCP**. Ele nasceu numa conversa de 2026-10-30, no posto 
   uma pista de onde mexer. **O repositório é público: issue sem nada da empresa** (nomes, hosts, contas); o detalhe
   sensível fica em `privado/`. Antes de criar, `gh issue list` para não repetir. Cada versão é montada escolhendo
   issues com ele; o commit que resolve termina com `Closes #N` (tem de ser a palavra em inglês: "Fecha" o
-  GitHub não entende; ele fecha a issue ao entrar na `master`). O
-  [`docs/PENDENCIAS.md`](docs/PENDENCIAS.md) guarda o histórico do que saiu em cada versão (seção Feito); as
-  pendências abertas antigas ainda estão lá até passarem para issues. Commit e push sem tag, à vontade; tag
-  (versão) só com o ok dele.
-- Mantenha um registro curto em `docs/SESSOES.md` (o que foi feito, o que ficou, ponto de parada), para o próximo
-  Claude retomar.
+  GitHub não entende; ele fecha a issue ao entrar na `master`). O que saiu em
+  cada versão está nas issues fechadas, nas releases e no git. Push e tag (versão) só com o
+  ok dele.
+- [`docs/SESSOES.md`](docs/SESSOES.md) é arquivo: o diário técnico até a 0.2.50, bom para procurar o porquê de uma
+  solução. Não acrescente nada lá; o registro do trabalho agora fica na issue e no commit.

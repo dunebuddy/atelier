@@ -4,7 +4,7 @@ import { BASE } from "./api";
 
 // Quantas colunas cada caractere ocupa no terminal. A conta do xterm tem de bater com a de quem está do outro lado,
 // senão o texto cai no lugar errado (letra trocada, linha sobreposta). Medido e testado em 2026-11-19 com a bateria
-// de scripts/terminal/ (ver docs/PENDENCIAS.md e src-tauri/conpty/LEIAME.md):
+// de scripts/terminal/ (ver src-tauri/conpty/LEIAME.md):
 // - "graphemes" (padrão; Linux e o ConPTY novo que o instalador do Windows leva): um emoji é um grapheme de 2 colunas,
 //   com U+FE0F (⚙️ = 2), ZWJ (👨‍💻 = 2), tom de pele (👍🏽 = 2), bandeira (🇧🇷 = 2) e keycap (1️⃣ = 2). É também a
 //   conta do Claude Code e dos apps de tela (string-width), que pulam o cursor para a coluna que eles calculam.

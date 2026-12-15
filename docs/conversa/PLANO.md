@@ -235,9 +235,7 @@ seletor de modelo e de esforço (o que o agente anunciar) · YOLO liga/desliga p
 componentes do agente (seção 7) · cartão de permissão (quando o YOLO estiver desligado) · subagentes como passos
 recolhidos.
 
-Fica para depois (motivo): conversa por voz ao vivo (precisa de síntese de voz) · mesmo pedido para vários agentes
-ao mesmo tempo (best-of-N) · agendar conversas · navegador controlado pelo agente · revisão por trecho de diff com
-aceitar/rejeitar (em YOLO a rede de segurança é o "voltar até aqui") · fork com setas ‹1/2› entre versões.
+O que ficou para depois está na [issue #31](https://github.com/dunebuddy/atelier/issues/31).
 
 ## 9. Ordem de construção (tudo sai junto, mas é construído nesta ordem)
 

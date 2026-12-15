@@ -86,11 +86,4 @@ médio e seguro de fazer depois, porque a arquitetura já permite.
 desde que **só um atelier fique aberto de cada vez**: SQLite aberto nas duas pontas ao mesmo tempo corrompe.
 Se for usar assim, vale um aviso de trava ("esta bancada está aberta em outra máquina"), que é pequeno de fazer.
 
-## Ainda para discutir
-
-| # | Ideia | O que eu acho |
-|---|---|---|
-| 5b | Aviso do sistema (notificação) quando um prazo chega | Pode incomodar; só se quiser, e desligado por padrão. |
-| 18 | Página com várias visões dentro (como no Notion) | As visões já fazem o papel; ver se faz falta. |
-| 19 | Trava de bancada aberta em outra máquina (para pasta sincronizada) | Pequeno; útil se o 9 for usado. |
-| 22 | Configurações no estilo do VS Code: **busca** nas configurações e botão "editar o arquivo" (`config.toml` já faz o papel do `settings.json`) | Bom quando a lista de opções crescer; hoje são poucas. |
+O que ficou sem decisão está nas [issues](https://github.com/dunebuddy/atelier/issues) (#27 e #31).

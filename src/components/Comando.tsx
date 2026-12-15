@@ -4,7 +4,7 @@ import { AgenteCli, api, Bancadas, Visao } from "../api";
 import { bate, combinacao } from "../atalhos";
 import * as P from "../painel";
 import { janelaAtiva, rotaDe } from "../painel";
-import { abrir, avisar, guardar, ler, Rota } from "../ui";
+import { avisar, guardar, ler, Rota } from "../ui";
 import { BotaoDitado, useCampoDitado } from "./Ditado";
 import * as W from "../workspaces";
 
@@ -215,7 +215,7 @@ export function ComandoAgente({ descricao }: { descricao: string }) {
           <button
             className="btn comando-pedidos"
             title="O que os agentes não conseguiram fazer pelo atelier (vira lista de recursos)"
-            onClick={() => { const a = pedidos.arquivo; abrir({ v: "arquivos", raiz: a.slice(0, Math.max(a.lastIndexOf("\\"), a.lastIndexOf("/"))), arquivo: a, titulo: "Pedidos ao atelier" }, true); setAberto(false); }}
+            onClick={() => { window.dispatchEvent(new Event("atelier:pedidos")); setAberto(false); }}
           >
             {pedidos.abertos} {pedidos.abertos === 1 ? "pedido anotado" : "pedidos anotados"}
           </button>

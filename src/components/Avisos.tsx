@@ -155,6 +155,7 @@ export function PilhaDeAvisos() {
     marcarLida(n.id);
     if (n.rota) abrir(n.rota);
     if (n.agente != null) irAoAgente(n.agente);
+    if (n.pedidos) window.dispatchEvent(new Event("atelier:pedidos"));
     fechar(n.id);
   };
 
@@ -181,7 +182,7 @@ export function PilhaDeAvisos() {
           onClick={() => agir(n)}
           // botão direito em qualquer canto fecha (fica no sininho)
           onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); fechar(n.id); }}
-          title={`${n.agente != null ? "Clique para ir até o agente" : n.rota ? "Clique para abrir" : "Clique para fechar"} · botão direito fecha`}
+          title={`${n.agente != null ? "Clique para ir até o agente" : n.rota || n.pedidos ? "Clique para abrir" : "Clique para fechar"} · botão direito fecha`}
         >
           <div className="ca-cabeca">
             <Icone n={n} />
@@ -270,8 +271,9 @@ export function Sino() {
                 <div className="sino-texto" onClick={() => {
                   if (n.rota) abrir(n.rota);
                   if (n.agente != null) irAoAgente(n.agente);
-                  if (n.rota || n.agente != null) { marcarLida(n.id); pop.fechar(); }
-                }} style={n.rota || n.agente != null ? { cursor: "pointer" } : undefined}>
+                  if (n.pedidos) window.dispatchEvent(new Event("atelier:pedidos"));
+                  if (n.rota || n.agente != null || n.pedidos) { marcarLida(n.id); pop.fechar(); }
+                }} style={n.rota || n.agente != null || n.pedidos ? { cursor: "pointer" } : undefined}>
                   <div>{n.de ? <strong>{n.de}: </strong> : null}{n.msg}</div>
                   <div className="sino-quando">{quando(n.quando)}</div>
                 </div>
@@ -394,5 +396,5 @@ export function irAoAgente(sessao: number) {
 
 /** Para a API do agente avisar pela tela (o caso do `nao_consigo`). */
 export function notificarFalta(texto: string, agente?: string) {
-  notificar({ msg: `não sabe fazer isto pelo atelier: “${texto}”. Ficou anotado nos pedidos.`, nivel: "aviso", assunto: "agente", de: agente ?? "Agente" });
+  notificar({ msg: `não sabe fazer isto pelo atelier: “${texto}”. Ficou anotado: clique para ver e mandar ao GitHub.`, nivel: "aviso", pedidos: true, assunto: "agente", de: agente ?? "Agente" });
 }

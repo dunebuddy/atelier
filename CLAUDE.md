@@ -39,8 +39,9 @@ issue #27): serve para abrir o agente e conversar, não para guardar.
 - **Decisão ou regra que vale para sempre:** neste arquivo ou em `docs/`.
 - **Ao parar no meio:** commit numa branch `issue-N-assunto`, push (com o ok dele) e um comentário na issue com o que
   foi feito, o que falta, como testar e o nome da branch. Trabalho sem push é trabalho preso na máquina: avise.
-- **Pedidos anotados pelo `nao_consigo`** ficam em `~/atelier/pedidos-ao-atelier.md` de cada máquina (#30): ao
-  começar, passe os que faltam para issues, sem dado da bancada.
+- **Pedidos anotados pelo `nao_consigo`** ficam em `~/atelier/pedidos-ao-atelier.md` de cada máquina. O Paulo manda cada
+  um como issue pela própria tela (clique no aviso, ou no botão de pedidos do Comando), depois de conferir o texto. Não
+  mande por ele.
 
 ## Regras duras (valem aqui como no resto da máquina)
 

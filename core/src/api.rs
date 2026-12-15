@@ -275,6 +275,7 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/tela/eventos", get(tela_eventos))
         .route("/api/tela/estado", post(tela_estado))
         .route("/api/falta", post(falta).get(pedidos))
+        .route("/api/falta/issue", post(pedido_vira_issue))
         .route("/api/agentes/{id}/testar", post(testar_agente))
         .route("/api/executar", post(executar))
         .route("/api/comando", post(comando))
@@ -1268,11 +1269,53 @@ async fn tela_estado(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     Ok(Json(json!({ "ok": true })))
 }
 
-/// Onde estão os pedidos anotados e quantos ainda estão em aberto (`- [ ]`).
+/// Onde estão os pedidos anotados e quais ainda estão em aberto (`- [ ]`).
 async fn pedidos() -> R {
-    let arq = bancada::pasta_atelier().join("pedidos-ao-atelier.md");
-    let abertos = std::fs::read_to_string(&arq).map(|t| t.lines().filter(|l| l.starts_with("- [ ]")).count()).unwrap_or(0);
-    Ok(Json(json!({ "arquivo": arq, "existe": arq.exists(), "abertos": abertos })))
+    let (arq, itens) = bancada::pedidos_abertos();
+    Ok(Json(json!({ "arquivo": arq, "existe": arq.exists(), "abertos": itens.len(), "itens": itens })))
+}
+
+/// O repositório do atelier, público: para onde vão os pedidos que o usuário manda como issue.
+const REPO: &str = "dunebuddy/atelier";
+
+/// Um pedido anotado vira issue, com o `gh` da máquina. Só pela tela: o repositório é público e o texto passa pelo
+/// usuário antes. Sem `gh` ou sem rede, o pedido continua no arquivo.
+async fn pedido_vira_issue(headers: axum::http::HeaderMap, Json(d): Json<Value>) -> R {
+    use tokio::io::AsyncWriteExt;
+    if !crate::terminal::origem_permitida(headers.get("origin").and_then(|v| v.to_str().ok()).unwrap_or("")) {
+        return Err(Erro::Invalido("só o usuário manda um pedido para o GitHub, pela tela do atelier".into()));
+    }
+    let campo = |k: &str| d.get(k).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let (linha, titulo, corpo) = (campo("linha"), campo("titulo"), campo("corpo"));
+    if titulo.is_empty() || corpo.is_empty() {
+        return Err(Erro::Invalido("a issue precisa de título e de descrição".into()));
+    }
+    let gh = crate::conversa::agentes::achar("gh").ok_or(Erro::Invalido("não achei o `gh` (GitHub CLI) nesta máquina. O pedido continua anotado.".into()))?;
+    let mut c = tokio::process::Command::new(gh);
+    crate::sistema::ambiente_limpo_tokio(&mut c);
+    c.args(["issue", "create", "--repo", REPO, "--body-file", "-"]).arg(format!("--title={titulo}"));
+    c.env("GH_PROMPT_DISABLED", "1").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
+    #[cfg(windows)]
+    c.creation_flags(0x0800_0000); // sem janela de console piscando
+    let mandar = async {
+        let mut f = c.spawn()?;
+        if let Some(mut e) = f.stdin.take() {
+            e.write_all(corpo.as_bytes()).await?;
+        }
+        f.wait_with_output().await
+    };
+    let o = tokio::time::timeout(std::time::Duration::from_secs(40), mandar)
+        .await
+        .map_err(|_| Erro::Invalido("o GitHub não respondeu em 40 s. Antes de mandar de novo, confira se a issue não foi criada.".into()))?
+        .map_err(|e| Erro::Invalido(format!("não consegui rodar o gh: {e}")))?;
+    let saida = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    if !o.status.success() {
+        return Err(Erro::Invalido(format!("o GitHub não aceitou: {}. O pedido continua anotado.", String::from_utf8_lossy(&o.stderr).trim())));
+    }
+    let url = saida.lines().rev().find(|l| l.starts_with("https://")).unwrap_or("").to_string();
+    // a issue já existe: não conseguir marcar o arquivo não pode parecer que o envio falhou
+    let marcado = bancada::fechar_pedido(&linha, &url).is_ok();
+    Ok(Json(json!({ "ok": true, "url": url, "marcado": marcado })))
 }
 
 /// O agente não soube fazer algo pelo atelier: anota em `~/atelier/pedidos-ao-atelier.md` e avisa na tela.

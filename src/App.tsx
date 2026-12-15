@@ -15,6 +15,7 @@ import { abrirTerminal, rotaTerminal, definirInfoWorkspace, definirPastaDoWorksp
 import { ComandoAgente, descreverTela, PedidoTela } from "./components/Comando";
 import { AvisoAtualizacao } from "./components/Atualizacao";
 import { CapturaGlobal } from "./components/Captura";
+import { PedidosDosAgentes } from "./components/Pedidos";
 import { Atalhos } from "./components/Atalhos";
 import { VisualizadorDeImagem } from "./components/VerImagem";
 import "./moldura";
@@ -907,6 +908,7 @@ export default function App() {
         </Suspense>
       )}
       <ComandoAgente descricao={descricaoTela} />
+      <PedidosDosAgentes />
       <BarraStatus ws={ws} irAoAgente={irAoAgente} />
       <CapturaGlobal prefs={prefs} />
       <VisualizadorDeImagem />

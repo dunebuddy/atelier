@@ -368,7 +368,9 @@ export const api = {
         if (!r.ok) throw new Error(dados.erro ?? `erro ${r.status}`);
         return dados as { saida: string; segundos: number };
       }),
-  pedidos: () => req<{ arquivo: string; existe: boolean; abertos: number }>("GET", "/falta"),
+  pedidos: () => req<{ arquivo: string; existe: boolean; abertos: number; itens: string[] }>("GET", "/falta"),
+  /** um pedido anotado vira issue no GitHub (o texto que o usuário conferiu na tela) */
+  pedidoViraIssue: (d: { linha: string; titulo: string; corpo: string }) => req<{ ok: true; url: string; marcado: boolean }>("POST", "/falta/issue", d),
   estadoDaTela: (texto: string) => req("POST", "/tela/estado", { texto }),
   /** redigir com um agente (relatório): só texto entra e sai; `html` = o relatório inteiro */
   redigir: (d: { agente: string; modelo?: string; instrucao: string; texto: string; html?: boolean }, sinal?: AbortSignal) =>

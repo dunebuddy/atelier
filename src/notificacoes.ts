@@ -20,6 +20,8 @@ export interface Notificacao {
   rota?: Rota;
   /** clicar vai até este agente (a sessão do terminal dele): o workspace dele, com o foco no terminal */
   agente?: number;
+  /** clicar abre os pedidos que os agentes não souberam atender */
+  pedidos?: boolean;
   /** "Desfazer" (só enquanto o app está aberto; não vai para o histórico guardado) */
   desfazer?: () => Promise<unknown> | void;
 }

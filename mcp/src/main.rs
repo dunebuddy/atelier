@@ -1058,7 +1058,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 Ok(r) if r["ok"] == true => r["arquivo"].as_str().unwrap_or("").to_string(),
                 _ => bancada::anotar_pedido(pedido, motivo, autor).map_err(|e| e.to_string())?,
             };
-            return Ok(json!({ "ok": true, "anotado_em": arq, "diga_ao_usuario": "isso ainda não dá para fazer pelo atelier; ficou anotado como pedido de recurso" }));
+            return Ok(json!({ "ok": true, "anotado_em": arq, "diga_ao_usuario": "isso ainda não dá para fazer pelo atelier; ficou anotado, e o aviso na tela deixa mandar como issue para o GitHub (não mande por conta própria)" }));
         }
         _ => {}
     }

@@ -270,10 +270,43 @@ pub fn anotar_pedido(pedido: &str, motivo: &str, agente: &str) -> Res<String> {
         .append(true)
         .open(&arq)
         .map_err(|e| Erro::Invalido(format!("não abri {arq:?}: {e}")))?;
+    // um pedido por linha, para a lista da tela ler de volta
+    let uma_linha = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (pedido, motivo) = (uma_linha(pedido), uma_linha(motivo));
     let cab = if novo { "# Pedidos ao atelier\n\nO que os agentes não conseguiram fazer pelo app (vira lista de recursos a implementar).\n\n" } else { "" };
-    let linha = format!("{cab}- [ ] {} · {agente}: {}{}\n", &crate::db::agora()[..16], pedido.trim(), if motivo.trim().is_empty() { String::new() } else { format!(" — {}", motivo.trim()) });
+    let linha = format!("{cab}- [ ] {} · {agente}: {}{}\n", &crate::db::agora()[..16], pedido, if motivo.is_empty() { String::new() } else { format!(" — {motivo}") });
     f.write_all(linha.as_bytes()).map_err(|e| Erro::Invalido(e.to_string()))?;
     Ok(arq.to_string_lossy().to_string())
+}
+
+/// Os pedidos ainda em aberto (`- [ ] ...`), o mais novo primeiro. A linha inteira é a identidade de cada um.
+pub fn pedidos_abertos() -> (PathBuf, Vec<String>) {
+    let arq = pasta_atelier().join("pedidos-ao-atelier.md");
+    let mut l: Vec<String> = std::fs::read_to_string(&arq).map(|t| t.lines().filter(|l| l.starts_with("- [ ] ")).map(String::from).collect()).unwrap_or_default();
+    l.reverse();
+    (arq, l)
+}
+
+/// O pedido virou issue: a linha dele fica marcada, com o endereço.
+pub fn fechar_pedido(linha: &str, url: &str) -> Res<()> {
+    let arq = pasta_atelier().join("pedidos-ao-atelier.md");
+    let erro = |e: std::io::Error| Erro::Invalido(format!("não gravei {arq:?}: {e}"));
+    let texto = std::fs::read_to_string(&arq).map_err(erro)?;
+    let mut achou = false;
+    let novo: Vec<String> = texto
+        .lines()
+        .map(|l| match l.strip_prefix("- [ ] ") {
+            Some(resto) if !achou && l == linha => {
+                achou = true;
+                format!("- [x] {resto} → {url}")
+            }
+            _ => l.to_string(),
+        })
+        .collect();
+    if achou {
+        std::fs::write(&arq, novo.join("\n") + "\n").map_err(erro)?;
+    }
+    Ok(())
 }
 
 /// Onde nascem as bancadas novas por padrão.

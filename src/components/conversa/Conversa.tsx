@@ -128,10 +128,15 @@ export const apiConversa = {
   importar: (d: { agente: string; sessao: string; cwd: string; titulo: string; item_id: number | null }) => req<{ id: number }>("POST", "/conversas/importar", d),
 };
 
-/** Abre uma conversa nova do documento `item` (com o agente escolhido por último, ou `agente`). */
-export async function novaConversa(item: number | null, agente: string, nova = true) {
+/** A primeira mensagem de uma conversa que acabou de nascer (`/nova texto`): sai quando ela conectar. */
+const primeiras = new Map<number, string>();
+
+/** Abre uma conversa nova do documento `item` (com o agente escolhido por último, ou `agente`), já com a `primeira`
+ *  mensagem, se houver. */
+export async function novaConversa(item: number | null, agente: string, nova = true, primeira = "") {
   try {
     const { id } = await apiConversa.criar(item, agente);
+    if (primeira) primeiras.set(id, primeira);
     abrir({ v: "conversa", id }, nova);
     return id;
   } catch (e) {
@@ -1048,6 +1053,12 @@ function useMencoes(id: number, busca: string | null) {
 /** até quantas linhas a caixa da conversa cresce antes da rolagem (Configurações → Conversa) */
 export const LINHAS_PADRAO = 20;
 
+/** Os comandos do próprio atelier no "/": valem com qualquer agente e não vão para ele. `apelidos` são os nomes que cada
+ *  agente dá à mesma coisa no terminal, que não chegam pelo ACP. */
+const COMANDOS_ATELIER = [
+  { nome: "nova", apelidos: ["clear", "new", "limpar"], descricao: "Conversa nova no mesmo documento e com o mesmo agente. Esta continua na lista. O que vier depois do comando já vai como a primeira mensagem.", origem: "atelier" as const },
+];
+
 /** O rascunho da caixa, por conversa: continua lá se a aba ou o app fechar. */
 function guardarRascunho(id: number, t: string) {
   if (t) localStorage.setItem(`atelier.conversa.rascunho.${id}`, t);
@@ -1086,14 +1097,15 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
     c.style.height = `${Math.min(c.scrollHeight, max)}px`;
     c.style.overflowY = c.scrollHeight > max ? "auto" : "hidden";
   }, [ditado.mostrado, ditado.ditando, caixa]);
-  const comandos = meta.estado.comandos ?? [];
-  // "/" no começo: os comandos que o agente anuncia
+  const doAgente = meta.estado.comandos ?? [];
+  const comandos: { nome: string; apelidos?: string[]; descricao?: string; origem?: string }[] = [...COMANDOS_ATELIER, ...doAgente];
+  // "/" no começo: os comandos do atelier e os que o agente anuncia
   const barra = /^\/(\S*)$/.exec(rascunho);
   // todos (com rolagem): cortar nos primeiros escondia os comandos do Claude Code atrás das skills. Os que começam
   // com o que foi digitado vêm antes; depois os que só contêm.
   const sugestoes = barra ? (() => {
     const q = barra[1].toLowerCase();
-    const comeca = comandos.filter((c) => c.nome.toLowerCase().startsWith(q));
+    const comeca = comandos.filter((c) => [c.nome, ...(c.apelidos ?? [])].some((n) => n.toLowerCase().startsWith(q)));
     // o nome exato vem primeiro: quem digitou o comando inteiro não manda outro mais comprido
     comeca.sort((a, b) => Number(b.nome.toLowerCase() === q) - Number(a.nome.toLowerCase() === q));
     return [...comeca, ...comandos.filter((c) => !comeca.includes(c) && c.nome.toLowerCase().includes(q))];
@@ -1138,6 +1150,15 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
   const enviar = (texto = rascunho) => {
     const t = texto.trim();
     if (!t && !anexos.length) return;
+    // comando do atelier: não vai para o agente (a não ser que ele tenha um com o mesmo nome)
+    const cmd = /^\/(\S+)\s*([\s\S]*)$/.exec(t);
+    const nome = cmd?.[1].toLowerCase() ?? "";
+    if (cmd && COMANDOS_ATELIER.some((c) => c.nome === nome || (c.apelidos.includes(nome) && !doAgente.some((d) => d.nome.toLowerCase() === nome)))) {
+      if (anexos.length) { falhou(new Error("Os anexos não vão para a conversa nova: abra com /nova e anexe lá.")); return; }
+      setRascunho("");
+      void novaConversa(meta.conversa.item_id ?? null, agente, false, cmd[2].trim());
+      return;
+    }
     // o arquivo citado com @ que saiu do texto não vai
     const vao = anexos.filter((a) => !a.mencao || t.includes(a.mencao)).map(({ mencao: _m, ...a }) => a);
     mandar({ op: "enviar", texto: t, anexos: vao, ...(daFila.current != null ? { da_fila: daFila.current } : {}) });
@@ -1460,6 +1481,12 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   id: number; visivel: boolean; irPara: (id: number) => void; rotular: (titulo: string) => void; fechar: () => void;
 }) {
   const { meta, eventos, conectado, apagada, mandar, ouvintes } = useConversa(id);
+  useEffect(() => {
+    const t = conectado ? primeiras.get(id) : undefined;
+    if (t === undefined) return;
+    primeiras.delete(id);
+    mandar({ op: "enviar", texto: t, anexos: [] });
+  }, [conectado, id, mandar]);
   const [lista, setLista] = useState(() => localStorage.getItem("atelier.conversa.lista") !== "0");
   useEffect(() => localStorage.setItem("atelier.conversa.lista", lista ? "1" : "0"), [lista]);
   const [modo, setModo] = useState<Modo>(() => (localStorage.getItem("atelier.conversa.modo") as Modo) ?? "auto");

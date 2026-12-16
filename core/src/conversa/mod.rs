@@ -65,6 +65,14 @@ fn sugestao_de(u: &Value) -> Option<String> {
     (!t.is_empty()).then(|| t.to_string())
 }
 
+/// A fila inteira numa mensagem só, na ordem: mandadas uma a uma, cada uma interromperia a anterior. Só fica fora do fio
+/// (`oculto`) se todas ficariam.
+fn juntar_fila(fila: &[Value]) -> Value {
+    let textos: Vec<&str> = fila.iter().filter_map(|m| m["texto"].as_str()).map(str::trim).filter(|t| !t.is_empty()).collect();
+    let anexos: Vec<Value> = fila.iter().flat_map(|m| m["anexos"].as_array().cloned().unwrap_or_default()).collect();
+    json!({ "id": 0, "texto": textos.join("\n\n"), "anexos": anexos, "oculto": fila.iter().all(|m| m["oculto"] == true) })
+}
+
 /// Põe a mensagem na fila. Uma que saiu para edição volta com o `id` que tinha, para o mesmo lugar; se a fila já passou
 /// dele, vai para o fim.
 fn entrar_na_fila(fila: &mut Vec<Value>, proximo_id: &mut u64, passou: u64, mut m: Value, era: Option<u64>) {
@@ -86,6 +94,25 @@ impl Quadro {
             "conversa": self.linha.json(), "estado": self.linha.estado, "trabalhando": self.trabalhando,
             "iniciando": self.iniciando, "fila": self.fila, "sugestao": self.sugestao,
         })
+    }
+}
+
+/// Quanto o agente espera, com a aba fechada, antes de sair: recarregar a tela, a conexão oscilar ou a aba ir para outra
+/// janela não o derrubam.
+const FOLGA: Duration = Duration::from_secs(10);
+/// O trabalho em segundo plano segura o agente por até isto sem dar notícia (ele pode ter acabado sem avisar).
+const LIMITE_SEGUNDO_PLANO: Duration = Duration::from_secs(60 * 60);
+
+/// A ferramenta acabou, mas deixou trabalho rodando: o Claude Code diz isso no resultado do Bash e do Agent.
+fn ficou_em_segundo_plano(e: &Value) -> bool {
+    if e["status"] != "completed" {
+        return false;
+    }
+    let inicio: String = e["saida"].as_str().unwrap_or("").trim_start_matches("```console").trim_start().chars().take(400).collect::<String>().to_lowercase();
+    match e["nome"].as_str() {
+        Some("Bash" | "PowerShell") => inicio.starts_with("command running in background") || inicio.starts_with("command was moved to the background"),
+        Some("Agent" | "Task") => inicio.starts_with("async agent launched"),
+        _ => false,
     }
 }
 
@@ -175,6 +202,10 @@ pub enum Cmd {
     /// sai do Planejar e manda o agente executar o plano que fez
     ExecutarPlano,
     EnviarAgora { id: u64 },
+    /// manda a próxima da fila agora, interrompendo o turno; `tudo`: a fila inteira, junta numa mensagem só
+    Empurrar { tudo: bool },
+    /// a aba fechou e o Paulo não quer esperar: para tudo e tira o agente da memória
+    Encerrar,
     Mudou,
     Ferramenta { nome: String, args: Value, resp: oneshot::Sender<Result<Value, String>> },
     Fechar,
@@ -211,7 +242,14 @@ struct Ator {
     permissoes: HashMap<usize, Value>,
     sujos: BTreeSet<usize>,
     linha_suja: bool,
-    ultimo_uso: Instant,
+    /// a última vez que o agente mandou alguma coisa
+    ultimo_sinal: Instant,
+    /// desde quando nenhuma tela está com a conversa aberta (as abas dos outros workspaces contam como abertas)
+    sem_tela: Option<Instant>,
+    /// o que a tela já sabe da conversa fechada com o agente ocupado (`Ocupado`), para não avisar duas vezes
+    avisado: Option<&'static str>,
+    /// trabalhos que o agente deixou em segundo plano (ferramentas, pelo id) e ainda não disse que acabaram
+    segundo_plano: Vec<String>,
     /// a mensagem que entrou na fila do agente sem aparecer no fio (resposta de pergunta já aparece; compactar)
     proximo_componente: u64,
     /// o que o agente precisa saber na próxima mensagem (o Paulo desfez mudanças dele)
@@ -275,7 +313,7 @@ impl Ator {
             viva, conn, bancada, id, cliente: None, entrada: None, sessao_viva: None, agente_vivo: agente, yolo_vivo: false, turno: None, fora_do_turno: false, quebrar_bloco: false,
             precisa_historico: false, carregando: false, corrente: None, ferramentas: HashMap::new(), nota: None, planejar_aplicado: None, formularios: HashMap::new(),
             compactacoes: HashMap::new(), permissoes: HashMap::new(), sujos: BTreeSet::new(), linha_suja: false,
-            ultimo_uso: Instant::now(), proximo_componente: n as u64 + 1,
+            ultimo_sinal: Instant::now(), sem_tela: None, avisado: None, segundo_plano: vec![], proximo_componente: n as u64 + 1,
         }
     }
 
@@ -293,24 +331,108 @@ impl Ator {
             tokio::select! {
                 c = rx.recv() => match c {
                     None | Some(Cmd::Fechar) => break,
-                    Some(c) => { self.ultimo_uso = Instant::now(); self.comando(c).await }
+                    Some(c) => self.comando(c).await,
                 },
                 e = receber(&mut self.entrada) => match e {
-                    Some(e) => self.do_agente(e).await,
+                    Some(e) => { self.ouviu(); self.do_agente(e).await }
                     None => { self.entrada = None; }
                 },
                 r = esperar_turno(&mut self.turno) => { self.turno = None; self.fim_do_turno(r).await }
                 _ = relogio.tick() => {
                     self.gravar();
-                    // ninguém olhando e parado há 20 min: fecha o processo do agente (reabre sozinho ao mandar)
-                    let parado = !self.q(|q| q.trabalhando) && self.viva.saida.receiver_count() == 0;
-                    if parado && self.cliente.is_some() && self.ultimo_uso.elapsed() > Duration::from_secs(20 * 60) {
-                        self.encerrar_agente();
-                    }
+                    self.ver_se_fechou();
                 }
             }
         }
         self.encerrar_agente();
+        self.gravar();
+    }
+
+    /// Chegou algo do agente. Fora de um turno, depois de um silêncio, é ele contando que um trabalho em segundo plano
+    /// acabou (não há outro sinal disso pelo ACP).
+    fn ouviu(&mut self) {
+        if self.turno.is_none() && !self.segundo_plano.is_empty() && self.ultimo_sinal.elapsed() > FOLGA {
+            self.segundo_plano.remove(0);
+        }
+        self.ultimo_sinal = Instant::now();
+    }
+
+    /// Por que o agente não pode sair agora: "trabalhando", "esperando" (uma resposta do Paulo) ou "segundo_plano".
+    fn ocupado(&self) -> Option<&'static str> {
+        if !self.permissoes.is_empty() || !self.formularios.is_empty() {
+            return Some("esperando");
+        }
+        if self.q(|q| q.trabalhando || q.iniciando) {
+            return Some("trabalhando");
+        }
+        (!self.segundo_plano.is_empty() && self.ultimo_sinal.elapsed() < LIMITE_SEGUNDO_PLANO).then_some("segundo_plano")
+    }
+
+    /// Fechou a aba, o agente sai da memória: logo, se está parado; quando acabar, se está trabalhando (e a tela
+    /// pergunta se é para esperar). Ele volta de onde parou na próxima mensagem.
+    fn ver_se_fechou(&mut self) {
+        if self.viva.saida.receiver_count() > 0 {
+            self.sem_tela = None;
+            if self.avisado.take().is_some() {
+                self.avisar_fechada("aberta");
+            }
+            return;
+        }
+        let desde = self.sem_tela.get_or_insert_with(Instant::now).elapsed();
+        if self.cliente.is_none() {
+            return;
+        }
+        match self.ocupado() {
+            Some(como) => {
+                if desde > Duration::from_millis(1500) && self.avisado != Some(como) {
+                    self.avisado = Some(como);
+                    self.avisar_fechada(como);
+                }
+            }
+            None => {
+                // falando fora de um turno não há sinal de fim: só o silêncio
+                let silencio = if self.fora_do_turno { Duration::from_secs(60) } else { FOLGA };
+                if desde > FOLGA && self.ultimo_sinal.elapsed() > silencio {
+                    self.encerrar_agente();
+                    if self.avisado.take().is_some() {
+                        let pergunta = self.q(|q| q.eventos.iter().rev().find(|e| e["tipo"] != "aviso").is_some_and(|e| e["tipo"] == "pergunta" && e["resposta"].is_null()));
+                        self.avisar_fechada(if pergunta { "perguntou" } else { "terminou" });
+                    }
+                }
+            }
+        }
+    }
+
+    fn avisar_fechada(&self, estado: &str) {
+        let (titulo, agente) = self.q(|q| (q.linha.titulo.clone(), q.linha.agente.clone()));
+        if let Some(t) = TELA.get() {
+            let _ = t.send(json!({
+                "acao": "conversa_fechada", "conversa": self.id, "estado": estado, "titulo": titulo, "agente": agente, "bancada": self.bancada,
+            }).to_string());
+        }
+    }
+
+    /// Para o que está fazendo, sem passar a vez à fila (ela fica para quando a conversa reabrir), e tira da memória.
+    async fn encerrar_ja(&mut self) {
+        let trabalhava = self.ocupado().is_some();
+        for i in self.permissoes.keys().copied().collect::<Vec<_>>() {
+            self.mudar_evento(i, |e| e["resposta"] = json!("cancelado"));
+        }
+        self.parar().await;
+        self.turno = None;
+        self.corrente = None;
+        self.q(|q| { q.trabalhando = false; q.iniciando = false; });
+        let rodando: Vec<usize> = self.q(|q| q.eventos.iter().enumerate().filter(|(_, e)| e["sub"]["estado"] == "rodando").map(|(i, _)| i).collect());
+        for i in rodando {
+            self.mudar_evento(i, |e| e["sub"]["estado"] = json!("parado"));
+        }
+        self.encerrar_agente();
+        if trabalhava {
+            self.aviso("Encerrado ao fechar a aba, antes de terminar. A próxima mensagem continua daqui.", "info");
+            avisar_tela(&self.bancada, self.id, "parado");
+        }
+        self.avisado = None;
+        self.meta();
         self.gravar();
     }
 
@@ -598,6 +720,7 @@ impl Ator {
         }
         self.entrada = None;
         self.sessao_viva = None;
+        self.segundo_plano.clear();
     }
 
     fn set_iniciando(&mut self, sim: bool) {
@@ -859,6 +982,7 @@ impl Ator {
                 }
             }
             Cmd::Parar => self.parar().await,
+            Cmd::Encerrar => self.encerrar_ja().await,
             Cmd::Trocar { agente } => self.trocar(agente).await,
             Cmd::Compactar => {
                 if self.q(|q| q.trabalhando) {
@@ -960,8 +1084,20 @@ impl Ator {
                     // ficaram para trás (`fila_passou`)
                     m["id"] = json!(0);
                     self.q(|q| q.fila.insert(0, m));
-                    self.parar().await;
+                    self.passar_a_vez().await;
                 }
+            }
+            Cmd::Empurrar { tudo } => {
+                if self.q(|q| q.fila.is_empty()) {
+                    return;
+                }
+                if tudo {
+                    self.q(|q| {
+                        q.fila_passou = q.fila.iter().filter_map(|m| m["id"].as_u64()).fold(q.fila_passou, u64::max);
+                        q.fila = vec![juntar_fila(&q.fila)];
+                    });
+                }
+                self.passar_a_vez().await;
             }
             Cmd::Mudou => {
                 let l = banco::ler(&self.conn, self.id);
@@ -975,6 +1111,25 @@ impl Ator {
                 let _ = resp.send(self.ferramenta(&nome, &args));
             }
             Cmd::Fechar => {}
+        }
+    }
+
+    /// Para o turno atual: o fim dele manda a primeira da fila. Sem turno (a conversa foi encerrada com a fila cheia),
+    /// manda já.
+    async fn passar_a_vez(&mut self) {
+        self.parar().await;
+        if self.turno.is_none() {
+            self.proxima_da_fila().await;
+        }
+    }
+
+    async fn proxima_da_fila(&mut self) {
+        let proxima = self.q(|q| (!q.fila.is_empty()).then(|| q.fila.remove(0)));
+        if let Some(m) = proxima {
+            self.q(|q| q.fila_passou = q.fila_passou.max(m["id"].as_u64().unwrap_or(0)));
+            let anexos = m["anexos"].as_array().cloned().unwrap_or_default();
+            let oculto = m["oculto"].as_bool().unwrap_or(false);
+            Box::pin(self.enviar(m["texto"].as_str().unwrap_or("").to_string(), anexos, oculto)).await;
         }
     }
 
@@ -1190,13 +1345,7 @@ impl Ator {
         self.meta();
         self.mandar(json!({ "op": "fim", "motivo": motivo }));
         self.gravar();
-        let proxima = self.q(|q| (!q.fila.is_empty()).then(|| q.fila.remove(0)));
-        if let Some(m) = proxima {
-            self.q(|q| q.fila_passou = q.fila_passou.max(m["id"].as_u64().unwrap_or(0)));
-            let anexos = m["anexos"].as_array().cloned().unwrap_or_default();
-            let oculto = m["oculto"].as_bool().unwrap_or(false);
-            Box::pin(self.enviar(m["texto"].as_str().unwrap_or("").to_string(), anexos, oculto)).await;
-        }
+        self.proxima_da_fila().await;
     }
 
     // ----- o que o agente manda -----
@@ -1352,6 +1501,11 @@ impl Ator {
                 // Codex: "Complete subagent X" fecha o cartão do "Start subagent X" (mesmo agentThreadId) e some
                 let completou = (u["rawInput"]["activityKind"] == "completed").then(|| u["rawInput"]["agentThreadId"].as_str().map(String::from)).flatten();
                 self.mudar_evento(i, move |e| mesclar_ferramenta(e, &u));
+                if let Some(tid) = self.q(|q| q.eventos.get(i).filter(|e| ficou_em_segundo_plano(e)).and_then(|e| e["id"].as_str().map(String::from))) {
+                    if !self.segundo_plano.contains(&tid) {
+                        self.segundo_plano.push(tid);
+                    }
+                }
                 if let Some(t) = completou {
                     let alvo = self.q(|q| q.eventos.iter().position(|e| e["sub"]["fio"].as_str() == Some(t.as_str())));
                     if let Some(a) = alvo {
@@ -1896,6 +2050,15 @@ pub async fn apagar(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     Ok(Json(json!({ "ok": true })))
 }
 
+/// `POST /api/conversas/{id}/encerrar`: tira o agente da memória agora, trabalhando ou não. A conversa fica.
+pub async fn encerrar(State(b): State<Banco>, Path(id): Path<i64>) -> R {
+    let banc = bancada_de(&b)?;
+    if let Some(v) = viva_se_houver(&banc.caminho, id) {
+        let _ = v.cmd.send(Cmd::Encerrar);
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
 /// `GET /api/conversas/{id}/markdown`
 /// `GET /api/conversas/{id}/mencoes?q=`: o que dá para citar com `@` na caixa de escrever: arquivos da pasta da
 /// conversa (pelo caminho) e documentos do atelier (pelo título ou código).
@@ -2216,6 +2379,7 @@ async fn ligar(socket: WebSocket, viva: Arc<Viva>) {
                 evento: d["evento"].as_u64().map(|x| x as usize),
                 caminho: d["caminho"].as_str().map(String::from),
             },
+            "empurrar" => Cmd::Empurrar { tudo: d["tudo"] == true },
             "enviar_agora" => Cmd::EnviarAgora { id: d["id"].as_u64().unwrap_or(0) },
             _ => continue,
         };
@@ -2229,6 +2393,26 @@ async fn ligar(socket: WebSocket, viva: Arc<Viva>) {
 #[cfg(test)]
 mod testes_fila {
     use super::*;
+
+    #[test]
+    fn fila_junta() {
+        let m = juntar_fila(&[
+            json!({ "id": 3, "texto": "um", "anexos": [{ "nome": "a" }], "oculto": false }),
+            json!({ "id": 4, "texto": " ", "anexos": [{ "nome": "b" }], "oculto": true }),
+            json!({ "id": 5, "texto": "dois\n", "anexos": [], "oculto": false }),
+        ]);
+        assert_eq!(m, json!({ "id": 0, "texto": "um\n\ndois", "anexos": [{ "nome": "a" }, { "nome": "b" }], "oculto": false }));
+    }
+
+    #[test]
+    fn segundo_plano() {
+        let f = |nome: &str, status: &str, saida: &str| ficou_em_segundo_plano(&json!({ "nome": nome, "status": status, "saida": saida }));
+        assert!(f("Bash", "completed", "```console\nCommand running in background with ID: b1. Output"));
+        assert!(!f("Bash", "pending", "Command running in background with ID: b1"));
+        assert!(!f("Bash", "completed", "achei: Command running in background"));
+        assert!(f("Agent", "completed", "Async agent launched successfully. (This tool result is internal metadata)\nagentId: a1"));
+        assert!(!f("Agent", "completed", "Terminei a tarefa."));
+    }
 
     #[test]
     fn sugestao_do_agente() {

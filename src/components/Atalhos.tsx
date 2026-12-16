@@ -11,6 +11,8 @@ const FIXOS: [string, string][] = [
   ["/prompt", "No texto do documento: pede a um agente para escrever ali (ligue em Configurações → Integrações)"],
   ["#código", "No texto ou numa nota: cita outro documento (vira link e aparece em \"Mencionado em\")"],
   ["Enter / Shift Enter", "Na anotação: anota / quebra linha"],
+  ["Ctrl Enter", "Na conversa, com mensagens na fila: manda a próxima agora"],
+  ["Ctrl Shift Enter", "Na conversa, com mensagens na fila: junta todas numa só e manda agora"],
   ["Esc", "Fecha menus e janelas"],
   ["Ctrl K", "Atalho em dois tempos: aperte Ctrl+K, solte, e a segunda tecla (a lista aparece embaixo). Fora do terminal. A segunda tecla muda em Configurações → Atalhos"],
 ];

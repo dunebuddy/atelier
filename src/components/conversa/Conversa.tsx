@@ -120,6 +120,8 @@ export const apiConversa = {
   listar: (item: number | null, arvore = true) => req<Resumo[]>("GET", `/conversas?${item != null ? `item=${item}&` : ""}arvore=${arvore ? 1 : 0}`),
   criar: (item_id: number | null, agente: string) => req<{ id: number }>("POST", "/conversas", { item_id, agente }),
   mudar: (id: number, d: Partial<{ titulo: string; arquivada: boolean; yolo: boolean; item_id: number | null }>) => req("PATCH", `/conversas/${id}`, d),
+  /** tira o agente da memória agora, mesmo trabalhando (a conversa fica) */
+  encerrar: (id: number) => req("POST", `/conversas/${id}/encerrar`),
   apagar: (id: number) => req("DELETE", `/conversas/${id}`),
   markdown: (id: number) => req<{ titulo: string; markdown: string }>("GET", `/conversas/${id}/markdown`),
   agentes: () => req<SituacaoAgente[]>("GET", "/conversas/agentes"),
@@ -1262,6 +1264,8 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
           // ↑ com a caixa vazia: a última da fila volta para edição
           const ultima = e.key === "ArrowUp" && vazio && !e.shiftKey && !e.ctrlKey && !e.altKey ? meta.fila.filter((m) => !m.oculto).pop() : undefined;
           if (ultima) { e.preventDefault(); editarDaFila(ultima.id); return; }
+          // com fila: Ctrl+Enter empurra a próxima; com Shift, todas juntas numa mensagem só. O texto da caixa fica
+          if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && meta.fila.length && !e.nativeEvent.isComposing) { e.preventDefault(); mandar({ op: "empurrar", tudo: e.shiftKey }); return; }
           if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); enviar(); }
           if (e.key === "Escape" && ocupado && !rascunho) { e.preventDefault(); mandar({ op: "parar" }); }
         }}
@@ -1318,11 +1322,15 @@ function Fila({ meta, mandar, editar, podeEditar }: { meta: Meta; mandar: (d: Re
   if (!meta.fila.length) return null;
   return (
     <div className="cv-fila">
-      {meta.fila.map((m) => (
+      {meta.fila.length > 1 && (
+        <button className="cv-fila-todas" onClick={() => mandar({ op: "empurrar", tudo: true })}
+          title="Junta as mensagens da fila numa só, na ordem, e manda agora">mandar as {meta.fila.length} juntas <kbd>Ctrl Shift Enter</kbd></button>
+      )}
+      {meta.fila.map((m, k) => (
         <div key={m.id} className="cv-fila-item">
           <History size={12} /> <span className="texto">{m.texto}</span>
           {!m.oculto && <button disabled={!podeEditar} onClick={() => editar(m.id)} title={podeEditar ? "Voltar para a caixa e editar (↑ com a caixa vazia traz a última)" : "Para editar esta, esvazie a caixa de texto antes"}><Pencil size={12} /></button>}
-          <button onClick={() => mandar({ op: "enviar_agora", id: m.id })} title="Para o que o agente está fazendo e manda esta agora">enviar agora</button>
+          <button onClick={() => mandar({ op: "enviar_agora", id: m.id })} title={`Para o que o agente está fazendo e manda esta agora${k === 0 ? " (Ctrl+Enter)" : ""}`}>enviar agora</button>
           <button onClick={() => mandar({ op: "tirar_da_fila", id: m.id })} title="Tirar da fila"><X size={12} /></button>
         </div>
       ))}

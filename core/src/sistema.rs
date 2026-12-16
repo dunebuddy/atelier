@@ -49,6 +49,36 @@ fn arvore(filhos: &HashMap<Pid, Vec<Pid>>, raiz: Pid) -> Vec<Pid> {
     v
 }
 
+/// Os processos abaixo de `raiz`, com a hora em que começaram (o número de um que já saiu pode ser reaproveitado).
+pub fn descendentes(raiz: u32) -> Vec<(u32, u64)> {
+    let Some(sys) = sistema() else { return vec![] };
+    let mut sys = sys.lock().unwrap_or_else(|e| e.into_inner());
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().without_tasks());
+    let mut filhos: HashMap<Pid, Vec<Pid>> = HashMap::new();
+    for (pid, p) in sys.processes() {
+        if p.thread_kind().is_none() {
+            if let Some(pai) = p.parent() {
+                filhos.entry(pai).or_default().push(*pid);
+            }
+        }
+    }
+    arvore(&filhos, Pid::from_u32(raiz)).into_iter().skip(1)
+        .filter_map(|p| sys.process(p).map(|x| (p.as_u32(), x.start_time()))).collect()
+}
+
+/// Mata os que ainda estão de pé e são os mesmos de `descendentes`.
+pub fn matar(l: &[(u32, u64)]) {
+    let Some(sys) = sistema() else { return };
+    let mut sys = sys.lock().unwrap_or_else(|e| e.into_inner());
+    let pids: Vec<Pid> = l.iter().map(|(p, _)| Pid::from_u32(*p)).collect();
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&pids), true, ProcessRefreshKind::nothing().without_tasks());
+    for (pid, inicio) in l {
+        if let Some(p) = sys.process(Pid::from_u32(*pid)).filter(|p| p.start_time() == *inicio) {
+            p.kill();
+        }
+    }
+}
+
 /// Medição agora. A CPU é a média desde a medição anterior (a tela pede a cada poucos segundos).
 pub fn medir() -> Value {
     let Some(sys) = sistema() else { return json!({ "erro": "medição indisponível neste sistema" }) };

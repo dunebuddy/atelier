@@ -175,7 +175,15 @@ impl Cliente {
     /// Encerra o processo do agente (e o que ele abriu, no que der).
     pub fn encerrar(&self) {
         if let Some(mut f) = self.filho.lock().unwrap_or_else(|x| x.into_inner()).take() {
+            let resto = f.id().map(crate::sistema::descendentes).unwrap_or_default();
             let _ = f.start_kill();
+            // os de baixo saem sozinhos quando a entrada deles fecha; quem não sair logo, sai à força
+            if !resto.is_empty() {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    crate::sistema::matar(&resto);
+                });
+            }
         }
     }
 }

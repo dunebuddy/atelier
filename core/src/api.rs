@@ -220,6 +220,7 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/conversas/importar", post(crate::conversa::importar))
         .route("/api/conversas/{id}", patch(crate::conversa::mudar).delete(crate::conversa::apagar))
         .route("/api/conversas/{id}/markdown", get(crate::conversa::markdown))
+        .route("/api/conversas/{id}/encerrar", post(crate::conversa::encerrar))
         .route("/api/conversas/{id}/ramo", post(crate::conversa::ramo))
         .route("/api/conversas/{id}/mencoes", get(crate::conversa::mencoes))
         .route("/api/conversas/{id}/ferramenta", post(crate::conversa::ferramenta))

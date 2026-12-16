@@ -13,6 +13,7 @@ import { BarraTitulo } from "./components/BarraTitulo";
 import type { SecaoConfig } from "./components/Configuracoes";
 import { abrirTerminal, rotaTerminal, definirInfoWorkspace, definirPastaDoWorkspace, EscolherAgente } from "./components/Terminal";
 import { ComandoAgente, descreverTela, PedidoTela } from "./components/Comando";
+import { ConversasFechadas } from "./components/conversa/ConversaFechada";
 import { AvisoAtualizacao } from "./components/Atualizacao";
 import { CapturaGlobal } from "./components/Captura";
 import { PedidosDosAgentes } from "./components/Pedidos";
@@ -549,6 +550,7 @@ export default function App() {
       case "cofre-pedido": case "cofre-pedido-fim": case "cofre-mudou":
         window.dispatchEvent(new CustomEvent("atelier:cofre", { detail: d }));
         return;
+      case "conversa_fechada": window.dispatchEvent(new CustomEvent("atelier:conversa-fechada", { detail: d })); return;
       // o hook de um agente avisou: acende o workspace e, se terminou ou espera você, avisa
       case "agente": {
         if (d.sessao == null || !d.estado) return;
@@ -915,6 +917,7 @@ export default function App() {
       <VisualizadorDeImagem />
       <EscolherAgente />
       <AvisoAtualizacao prefs={prefs} />
+      <ConversasFechadas />
       {verAtalhos && <Atalhos aoFechar={() => setVerAtalhos(false)} />}
       {verWs && (
         <VisaoGeralWorkspaces

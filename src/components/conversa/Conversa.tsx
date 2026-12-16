@@ -11,6 +11,7 @@ import {
   X, Zap,
 } from "lucide-react";
 import { BASE, urlDaMiniatura, urlDoArquivo } from "../../api";
+import { Popover, usePopover } from "../Popover";
 import { verImagem } from "../VerImagem";
 import { Formulario } from "./Formulario";
 import { BANCADA_DA_JANELA } from "../../janela";
@@ -1466,26 +1467,41 @@ function Importar({ item, fechar, ir }: { item: number | null; fechar: () => voi
 }
 
 function NovaConversa({ item, ir }: { item: number | null; ir: (id: number) => void }) {
-  const [aberto, setAberto] = useState(false);
-  const ref = useFora(aberto, useCallback(() => setAberto(false), []));
+  // flutua por cima de tudo: dentro da coluna, que rola, o menu saía cortado na borda dela
+  const pop = usePopover();
   return (
-    <div className="cv-agente-caixa" ref={ref}>
-      <button className="cv-icone" title="Nova conversa" onClick={() => setAberto(!aberto)}><MessageSquarePlus size={15} /></button>
-      {aberto && (
-        <div className="cv-pop cv-pop-esq">
+    <>
+      <button className="cv-icone" title="Nova conversa" onClick={pop.abrir}><MessageSquarePlus size={15} /></button>
+      {pop.ancora && (
+        <Popover ancora={pop.ancora} aoFechar={pop.fechar} largura={230}>
           <div className="cv-pop-titulo">Nova conversa com</div>
           {IDS.map((id) => (
             <button key={id} className="cv-pop-item" onClick={async () => {
-              setAberto(false);
+              pop.fechar();
               try { const { id: n } = await apiConversa.criar(item, id); ir(n); } catch (e) { falhou(e); }
             }}>
               <Selo agente={id} tamanho={20} /><span className="cv-pop-texto"><b>{AGENTES[id].nome}</b></span>
             </button>
           ))}
-        </div>
+        </Popover>
       )}
-    </div>
+    </>
   );
+}
+
+/** O título da conversa em edição: Enter (ou clicar fora) salva, Esc desiste. */
+function CampoTitulo({ id, titulo, fechar, aoMudar }: { id: number; titulo: string; fechar: () => void; aoMudar?: (t: string) => void }) {
+  const [t, setT] = useState(titulo);
+  const acabou = useRef(false);
+  const acabar = (salvar: boolean) => {
+    if (acabou.current) return;
+    acabou.current = true;
+    const novo = t.trim();
+    if (salvar && novo && novo !== titulo) { aoMudar?.(novo); apiConversa.mudar(id, { titulo: novo }).catch(falhou); }
+    fechar();
+  };
+  return <input className="cv-titulo-campo" autoFocus aria-label="Título da conversa" value={t} onFocus={(e) => e.target.select()} onChange={(e) => setT(e.target.value)} onBlur={() => acabar(true)}
+    onKeyDown={(e) => { if (e.nativeEvent.isComposing) return; if (e.key === "Enter") acabar(true); if (e.key === "Escape") { e.stopPropagation(); acabar(false); } }} />;
 }
 
 function Lista({ meta, ir, esconder, largura, arrastar, versao }: {
@@ -1496,6 +1512,7 @@ function Lista({ meta, ir, esconder, largura, arrastar, versao }: {
   const [busca, setBusca] = useState("");
   const [importar, setImportar] = useState(false);
   const [arquivadas, setArquivadas] = useState(false);
+  const [editando, setEditando] = useState<number | null>(null);
   useEffect(() => {
     let vivo = true;
     const ler = () => apiConversa.listar(item).then((l) => vivo && setLista(l)).catch(() => {});
@@ -1531,10 +1548,16 @@ function Lista({ meta, ir, esconder, largura, arrastar, versao }: {
             onClick={() => setRecolhidos(recolhido(g) ? recolhidos.filter((x) => x !== chaveDe(g)) : [...recolhidos, chaveDe(g)])}>
             <ChevronDown size={12} className="cvs-seta" /><span className="nome">{g}</span>{recolhido(g) && grupos.get(g)!.length}
           </button>
-          {!recolhido(g) && grupos.get(g)!.map((c) => (
+          {!recolhido(g) && grupos.get(g)!.map((c) => c.id === editando ? (
+            <div key={c.id} className="cv-lista-item editando">
+              <Selo agente={c.agente} tamanho={18} />
+              <CampoTitulo id={c.id} titulo={c.titulo} fechar={() => setEditando(null)} aoMudar={(t) => setLista((l) => l.map((x) => (x.id === c.id ? { ...x, titulo: t } : x)))} />
+            </div>
+          ) : (
             <button key={c.id} className={`cv-lista-item${c.id === meta.conversa.id ? " ativo" : ""}${c.arquivada ? " arquivada" : ""}`} onClick={() => c.id !== meta.conversa.id && ir(c.id)} title={c.titulo}>
               <Selo agente={c.agente} tamanho={18} />
               <span className="titulo">{c.titulo || "Conversa nova"}</span>
+              <span role="button" className="cv-renomear" title="Mudar o título" onClick={(e) => { e.stopPropagation(); setEditando(c.id); }}><Pencil size={12} /></span>
               {c.trabalhando ? <Loader2 size={12} className="cv-gira" /> : <span className="quando">{quando(c.atualizada_em).replace(/^hoje /, "")}</span>}
             </button>
           ))}
@@ -1592,7 +1615,7 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   const [agentes, setAgentes] = useState<SituacaoAgente[] | null>(null);
   const [preparando, setPreparando] = useState(false);
   const [versaoLista, setVersaoLista] = useState(0);
-  const [renomeando, setRenomeando] = useState<string | null>(null);
+  const [renomeando, setRenomeando] = useState(false);
 
   useEffect(() => { apiConversa.agentes().then(setAgentes).catch(() => {}); }, []);
   // título da aba
@@ -1813,10 +1836,6 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
     try { setAgentes(await apiConversa.preparar(c.agente)); avisar(`${nomeDo(c.agente)} pronto para conversar.`); } catch (e) { falhou(e); }
     setPreparando(false);
   };
-  const salvarTitulo = () => {
-    if (renomeando != null && renomeando.trim() && renomeando.trim() !== c.titulo) apiConversa.mudar(c.id, { titulo: renomeando.trim() }).catch(falhou);
-    setRenomeando(null);
-  };
 
   return (
     <div className={`cv-tela${largo ? " largo" : ""}`} ref={janela}>
@@ -1826,9 +1845,12 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
           <header className="cv-cab">
             {!lista && <button className="cv-icone" title="Mostrar as conversas" onClick={() => setLista(true)}><PanelLeftOpen size={16} /></button>}
             <div className="cv-titulo">
-              {renomeando != null
-                ? <input className="cv-titulo-campo" autoFocus value={renomeando} onChange={(e) => setRenomeando(e.target.value)} onBlur={salvarTitulo} onKeyDown={(e) => { if (e.key === "Enter") salvarTitulo(); if (e.key === "Escape") setRenomeando(null); }} />
-                : <b onDoubleClick={() => setRenomeando(c.titulo)} title="Clique duas vezes para renomear">{titulo}</b>}
+              {renomeando
+                ? <CampoTitulo id={c.id} titulo={c.titulo} fechar={() => setRenomeando(false)} />
+                : <span className="cv-titulo-linha">
+                    <b onDoubleClick={() => setRenomeando(true)} title={titulo}>{titulo}</b>
+                    <button className="cv-renomear" title="Mudar o título" onClick={() => setRenomeando(true)}><Pencil size={12} /></button>
+                  </span>}
               <span className="cv-fraco">
                 {!conectado && <span className="cv-desligado">reconectando… </span>}
                 {meta.estado.importada && <>importada do {nomeDo(meta.estado.importada.agente)} · </>}
@@ -1840,7 +1862,7 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
             <SeletorAgente agente={c.agente} trocar={(a) => mandar({ op: "trocar", agente: a })} />
             <SeletorModo modo={modo} setModo={setModo} expandido={largo} />
             <Contexto uso={meta.estado.uso} trabalhando={meta.trabalhando} compactar={() => mandar({ op: "compactar" })} />
-            <Mais meta={meta} renomear={() => setRenomeando(c.titulo)} sair={fechar} />
+            <Mais meta={meta} renomear={() => setRenomeando(true)} sair={fechar} />
           </header>
           <div className="cv-rolagem" ref={rolagem} onScroll={aoRolar} onWheel={gesticulou} onTouchMove={gesticulou} onPointerDown={() => { gesticulou(); gesto.current.segurando = true; }}
             onClickCapture={() => { mexeuEm.current = performance.now(); }}>

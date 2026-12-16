@@ -258,7 +258,6 @@
 .cv-meio { min-height: 0; }
 .cv-agente-nome { white-space: nowrap; }
 .cv-pop-rolagem { max-height: 260px; overflow-y: auto; }
-.cv-pop-esq { left: 0; right: auto; }
 .cv-titulo b { cursor: default; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cv-titulo-campo { font-family: "Fraunces Variable", "Atelier Emoji", Georgia, serif; font-size: 15px; font-weight: 600; border: 1px solid var(--acento); border-radius: 6px; background: var(--bg); color: var(--texto); padding: 1px 6px; outline: none; }
 .cv-desligado { color: var(--t-orange); }
@@ -631,3 +630,15 @@
 .cv-chip .cv-chip-ver:not(:disabled):hover { color: var(--texto); }
 .cv-enviado .quando { font-size: 11px; color: var(--texto-3); white-space: nowrap; }
 .cv-enviado:hover .quando { display: none; }
+
+/* mudar o título: o lápis aparece com o mouse em cima, na lista (no lugar da hora) e no cabeçalho */
+.cv-renomear { display: grid; place-items: center; flex-shrink: 0; padding: 3px; border-radius: 5px; color: var(--texto-3); }
+.cv-renomear:hover { background: var(--hover); color: var(--texto); }
+.cv-lista-item .cv-renomear { display: none; margin: -3px 0; }
+.cv-lista-item:hover .cv-renomear { display: grid; }
+.cv-lista-item:hover .quando { display: none; }
+.cv-lista-item.editando { padding: 3px 6px 3px 8px; }
+.cv-lista-item .cv-titulo-campo { flex: 1; min-width: 0; width: 0; font: inherit; font-size: 13px; }
+.cv-titulo-linha { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.cv-titulo-linha .cv-renomear { opacity: 0; }
+.cv-cab:hover .cv-titulo-linha .cv-renomear, .cv-titulo-linha .cv-renomear:focus-visible { opacity: 1; }

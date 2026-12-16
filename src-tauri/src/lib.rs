@@ -344,6 +344,40 @@ async fn arquivos_copiados(app: tauri::AppHandle) -> Vec<String> {
     }
 }
 
+/// O destaque (`:hover`) e a mãozinha no WebKitGTK: ele só os refaz quando o mouse se mexe. Se o conteúdo andou com o
+/// ponteiro parado, o link de antes continua marcado longe do ponteiro (o 2.50 do AppImage não se corrige sozinho, e
+/// sem o foco na janela nem a rolagem resolve). A tela (`src/ponteiro.ts`) percebe e pede: o WebKit recebe de novo a
+/// posição do ponteiro, como se o mouse tivesse se mexido ali mesmo. Nos outros sistemas não faz nada.
+#[tauri::command]
+fn repor_ponteiro(janela: tauri::WebviewWindow, x: f64, y: f64) {
+    #[cfg(target_os = "linux")]
+    let _ = janela.with_webview(move |w| {
+        use gtk::gdk;
+        use gtk::glib::translate::{IntoGlibPtr, ToGlibPtrMut};
+        use gtk::prelude::*;
+        let wv = w.inner();
+        let Some(win) = wv.window() else { return };
+        let Some(mouse) = win.display().default_seat().and_then(|s| s.pointer()) else { return };
+        let (_, ox, oy) = win.origin();
+        let mut ev = gdk::Event::new(gdk::EventType::MotionNotify);
+        ev.set_device(Some(&mouse));
+        // o gdk não tem como montar este evento por fora do ffi; a janela vai com referência própria (o evento a solta)
+        unsafe {
+            let cru: *mut gdk::ffi::GdkEvent = ev.to_glib_none_mut().0;
+            let m = &mut (*cru).motion;
+            m.window = win.into_glib_ptr();
+            m.send_event = 1;
+            m.x = x;
+            m.y = y;
+            m.x_root = f64::from(ox) + x;
+            m.y_root = f64::from(oy) + y;
+        }
+        wv.event(&ev);
+    });
+    #[cfg(not(target_os = "linux"))]
+    let _ = (janela, x, y);
+}
+
 #[tauri::command]
 fn link_inicial() -> Option<String> {
     LINK_INICIAL.lock().ok().and_then(|mut l| l.take())
@@ -443,7 +477,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![abrir_janela_solta, abrir_janela_bancada, link_inicial, seguir_link, reiniciar_app, arquivos_copiados])
+        .invoke_handler(tauri::generate_handler![abrir_janela_solta, abrir_janela_bancada, link_inicial, seguir_link, reiniciar_app, arquivos_copiados, repor_ponteiro])
         .on_window_event(|janela, ev| match ev {
             // "fechar vai para a bandeja" (Configurações → Geral): o × só esconde; sair é pelo menu da bandeja.
             // As janelas de outras bancadas fecham de verdade.

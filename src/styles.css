@@ -1343,12 +1343,12 @@ body.arrastando-visao, body.arrastando-visao * { user-select: none; cursor: grab
 .sino-topo { display: flex; align-items: center; justify-content: space-between; }
 .sino-topo .btn { font-size: 11.5px; padding: 1px 8px; text-transform: none; letter-spacing: 0; }
 .sino-lista { max-height: 60vh; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
-.sino-filtro { display: inline-flex; gap: 2px; margin-left: auto; margin-right: 6px; }
+.sino-filtro { display: inline-flex; gap: 2px; margin-left: auto; }
 .sino-filtro button { position: relative; display: grid; place-items: center; width: 26px; height: 24px; border-radius: 7px; color: var(--texto-3); opacity: .5; }
 .sino-filtro button:hover { background: var(--hover); opacity: .85; }
 .sino-filtro button.ativo { color: var(--acento); opacity: 1; }
 .sino-filtro-conta { position: absolute; top: -3px; right: -3px; min-width: 13px; height: 13px; padding: 0 3px; border-radius: 999px; font-size: 8.5px; font-weight: 700; line-height: 13px; text-align: center; background: var(--borda-forte); color: var(--texto); }
-.sino-limpar { display: flex; flex-wrap: wrap; gap: 4px; padding: 0 8px 8px; }
+.sino-limpar { display: flex; flex-wrap: wrap; align-items: center; font-size: 11.5px; color: var(--texto-3); gap: 4px; padding: 0 8px 8px; }
 .sino-limpar .btn { font-size: 11.5px; padding: 2px 8px; display: inline-flex; align-items: center; gap: 4px; }
 .sino-item { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border-radius: 8px; font-size: 13px; }
 .sino-item:hover { background: var(--hover); }

@@ -221,9 +221,12 @@ export function Sino() {
   const lista = todas.filter(visivel);
   const naoLidas = lista.filter((n) => !n.lida).length;
   const alternar = (a: Assunto) => esconderAssuntos(escondidos.includes(a) ? escondidos.filter((x) => x !== a) : [...escondidos, a]);
-  // Limpar abre as opções: tudo (mostrando ou não) ou um assunto só
-  const [limpando, setLimpando] = useState(false);
-  const limpar = (a?: Assunto) => { limparNotificacoes(a ? (n) => n.assunto === a : undefined); setLimpando(false); pop.fechar(); };
+  // limpar tudo (mostrando ou não) ou um assunto só, num clique; sobrou alguma, a lista continua aberta
+  const limpar = (a?: Assunto) => {
+    const sobra = !!a && todas.some((n) => n.assunto !== a);
+    limparNotificacoes(a ? (n) => n.assunto === a : undefined);
+    if (!sobra) pop.fechar();
+  };
   return (
     <>
       <button className="bt-btn sino" title={naoLidas ? `${naoLidas} notificações novas` : "Notificações"} onClick={(e) => { if (pop.ancora) marcarTodasLidas(); pop.abrir(e); }}>
@@ -231,7 +234,7 @@ export function Sino() {
         {naoLidas > 0 && <span className="sino-conta">{naoLidas > 99 ? "99+" : naoLidas}</span>}
       </button>
       {pop.ancora && (
-        <Popover ancora={pop.ancora} aoFechar={() => { marcarTodasLidas(); setLimpando(false); pop.fechar(); }} largura={380}>
+        <Popover ancora={pop.ancora} aoFechar={() => { marcarTodasLidas(); pop.fechar(); }} largura={380}>
           <div className="menu-rotulo sino-topo">
             <span>Notificações</span>
             <span className="sino-filtro">
@@ -251,15 +254,15 @@ export function Sino() {
                 );
               })}
             </span>
-            {todas.length > 0 && <button className="btn" onClick={() => setLimpando((l) => !l)}>Limpar</button>}
           </div>
-          {limpando && (
+          {todas.length > 0 && (
             <div className="sino-limpar">
-              <button className="btn" onClick={() => limpar()}>Limpar tudo ({todas.length})</button>
+              <span>Limpar:</span>
+              <button className="btn" onClick={() => limpar()}><Trash2 size={13} /> Tudo ({todas.length})</button>
               {ASSUNTOS.map((a) => {
                 const n = todas.filter((x) => x.assunto === a.id).length;
                 const Ic = ICONE_ASSUNTO[a.id];
-                return n > 0 && <button key={a.id} className="btn" onClick={() => limpar(a.id)}><Ic size={13} /> {a.nome} ({n})</button>;
+                return n > 0 && <button key={a.id} className="btn" title={`Limpar só ${a.nome}`} onClick={() => limpar(a.id)}><Ic size={13} /> {a.nome} ({n})</button>;
               })}
             </div>
           )}

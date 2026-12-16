@@ -199,6 +199,10 @@
 .cv-chip { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 6px; background: var(--hover); font-size: 11.5px; color: var(--texto-2); }
 .cv-compositor textarea { width: 100%; overflow-y: hidden; border: none; outline: none; resize: none; background: none; color: var(--texto); font: inherit; font-size: 14px; line-height: 1.5; padding: 4px 0; box-sizing: border-box; }
 .cv-compositor textarea::placeholder { color: var(--texto-3); }
+/* a mensagem que o agente sugere: apagada, com a tecla que aceita no canto */
+.cv-compositor textarea.sugerida { padding-right: 48px; }
+.cv-aceitar { position: absolute; top: 12px; right: 10px; padding: 1px 7px; border: 1px solid var(--borda-forte); border-radius: 5px; font-size: 11px; color: var(--texto-3); }
+.cv-aceitar:hover { background: var(--hover); color: var(--texto); }
 .cv-comp-barra { display: flex; align-items: center; gap: 2px; }
 .cv-modo { display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 650; letter-spacing: .04em; }
 .cv-mic.ligado { color: #fff; background: var(--t-red); }

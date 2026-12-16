@@ -88,7 +88,7 @@ interface Estado extends EstadoOpcoes {
   planejar?: boolean;
 }
 interface InfoConversa { id: number; item_id: number | null; titulo: string; agente: AgenteId; cwd: string | null; yolo: boolean; arquivada: boolean }
-interface Meta { conversa: InfoConversa; estado: Estado; trabalhando: boolean; iniciando: boolean; fila: NaFila[] }
+interface Meta { conversa: InfoConversa; estado: Estado; trabalhando: boolean; iniciando: boolean; fila: NaFila[]; sugestao?: string | null }
 /** Uma mensagem que espera a vez. `oculto`: é do atelier, não de quem escreve. */
 interface NaFila { id: number; texto: string; anexos?: Anexo[]; oculto?: boolean }
 /** O que a conversa avisa fora do fio: o fim de um turno, ou a mensagem que saiu da fila para edição. */
@@ -1171,6 +1171,14 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
   const p = porcento(meta.estado.uso) ?? 0;
   const ocupado = meta.trabalhando || meta.iniciando;
   const focar = () => caixa.current?.focus();
+  // a próxima mensagem que o agente sugere: apagada na caixa vazia; Tab ou → aceita, e ela vira texto normal
+  const sugerida = vazio && !ocupado ? meta.sugestao || null : null;
+  const aceitar = () => {
+    if (!sugerida) return;
+    setRascunho(sugerida);
+    const n = sugerida.length;
+    requestAnimationFrame(() => { caixa.current?.focus(); caixa.current?.setSelectionRange(n, n); setCursor(n); });
+  };
   return (
     <>
     <Fila meta={meta} mandar={mandar} editar={editarDaFila} podeEditar={vazio} />
@@ -1206,10 +1214,10 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
         </div>
       )}
       <textarea
-        ref={caixa} rows={2} value={ditado.mostrado} readOnly={ditado.ditando} className={ditado.ditando ? "ditando" : undefined} onPaste={colar}
+        ref={caixa} rows={2} value={ditado.mostrado} readOnly={ditado.ditando} className={ditado.ditando ? "ditando" : sugerida ? "sugerida" : undefined} onPaste={colar}
         onChange={(e) => { if (!e.target.value) daFila.current = null; setRascunho(e.target.value); setSel(0); setCursor(e.target.selectionStart); setSemMencao(false); }}
         onSelect={(e) => setCursor((e.target as HTMLTextAreaElement).selectionStart)}
-        placeholder={ocupado ? `Escreva: vai para a fila do ${nomeDo(agente)}…` : `Fale com o ${nomeDo(agente)}…  ( / comandos, @ arquivos e documentos )`}
+        placeholder={sugerida ?? (ocupado ? `Escreva: vai para a fila do ${nomeDo(agente)}…` : `Fale com o ${nomeDo(agente)}…  ( / comandos, @ arquivos e documentos )`)}
         onKeyDown={(e) => {
           // ditando: Enter para a gravação e manda o que foi dito (Shift+Enter e o resto não fazem nada)
           if (ditado.ditando) { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); ditado.enviarDitando(); } return; }
@@ -1220,6 +1228,7 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
           }
           if (sugestoes.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) { e.preventDefault(); setSel((s) => (s + (e.key === "ArrowDown" ? 1 : -1) + sugestoes.length) % sugestoes.length); return; }
           if (sugestoes.length && e.key === "Tab") { e.preventDefault(); setRascunho(`/${sugestoes[sel].nome} `); return; }
+          if (sugerida && (e.key === "Tab" || e.key === "ArrowRight") && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) { e.preventDefault(); aceitar(); return; }
           // ↑ com a caixa vazia: a última da fila volta para edição
           const ultima = e.key === "ArrowUp" && vazio && !e.shiftKey && !e.ctrlKey && !e.altKey ? meta.fila.filter((m) => !m.oculto).pop() : undefined;
           if (ultima) { e.preventDefault(); editarDaFila(ultima.id); return; }
@@ -1227,6 +1236,7 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
           if (e.key === "Escape" && ocupado && !rascunho) { e.preventDefault(); mandar({ op: "parar" }); }
         }}
       />
+      {sugerida && <button className="cv-aceitar" tabIndex={-1} title="Usar a sugestão do agente (Tab ou →)" onMouseDown={(e) => { e.preventDefault(); aceitar(); }}>Tab</button>}
       <div className="cv-comp-barra">
         <button className="cv-icone" title="Anexar arquivo (ou cole uma imagem na caixa)" onClick={anexar}><Paperclip size={16} /></button>
         <button className="cv-icone" title="Citar um arquivo da pasta ou um documento (ou digite @)" onClick={() => {

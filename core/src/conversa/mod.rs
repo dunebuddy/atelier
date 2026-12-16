@@ -54,6 +54,15 @@ struct Quadro {
     proximo_id: u64,
     /// o maior id que já saiu da fila para o agente
     fila_passou: u64,
+    /// a próxima mensagem que o agente sugere (aparece apagada na caixa vazia); não fica gravada
+    sugestao: Option<String>,
+}
+
+/// O texto da primeira sugestão de um `prompt_suggestions_update` (ACP, ainda instável).
+fn sugestao_de(u: &Value) -> Option<String> {
+    let t: String = u["suggestions"][0]["prompt"].as_array()?.iter().filter_map(|b| b["text"].as_str()).collect();
+    let t = t.trim();
+    (!t.is_empty()).then(|| t.to_string())
 }
 
 /// Põe a mensagem na fila. Uma que saiu para edição volta com o `id` que tinha, para o mesmo lugar; se a fila já passou
@@ -75,7 +84,7 @@ impl Quadro {
     fn resumo(&self) -> Value {
         json!({
             "conversa": self.linha.json(), "estado": self.linha.estado, "trabalhando": self.trabalhando,
-            "iniciando": self.iniciando, "fila": self.fila,
+            "iniciando": self.iniciando, "fila": self.fila, "sugestao": self.sugestao,
         })
     }
 }
@@ -130,7 +139,7 @@ fn obter(bancada: &str, id: i64) -> Result<Arc<Viva>, Erro> {
     let viva = Arc::new(Viva {
         cmd: tx,
         saida: broadcast::channel(1024).0,
-        quadro: Mutex::new(Quadro { linha, eventos, trabalhando: false, iniciando: false, fila: vec![], proximo_id: 1, fila_passou: 0 }),
+        quadro: Mutex::new(Quadro { linha, eventos, trabalhando: false, iniciando: false, fila: vec![], proximo_id: 1, fila_passou: 0, sugestao: None }),
     });
     vivas.insert((chave(bancada), id), viva.clone());
     let ator = Ator::novo(viva.clone(), conn, bancada.to_string(), id);
@@ -422,7 +431,10 @@ impl Ator {
             let cwd = cwd.map(PathBuf::from);
             desfazer::desfazer(&eventos, desde, eventos.len(), None, cwd.as_deref());
         }
-        self.q(|q| q.eventos.truncate(desde));
+        self.q(|q| {
+            q.eventos.truncate(desde);
+            q.sugestao = None;
+        });
         self.sujos.retain(|i| *i < desde);
         let _ = banco::cortar(&self.conn, self.id, desde);
         self.encerrar_agente();
@@ -980,6 +992,7 @@ impl Ator {
         let agente = self.q(|q| q.linha.agente.clone());
         // a resposta a uma pergunta não tem balão: quem marca o começo da resposta do agente é um bloco novo
         self.quebrar_bloco = oculto;
+        self.q(|q| q.sugestao = None);
         if !oculto {
             let nomes: Vec<Value> = anexos.iter().map(|a| json!({ "nome": a["nome"], "tipo": a["tipo"], "caminho": a["caminho"] })).collect();
             self.corrente = None;
@@ -1087,6 +1100,7 @@ impl Ator {
         if self.turno.take().is_some() {
             self.q(|q| q.trabalhando = false);
         }
+        self.q(|q| q.sugestao = None);
         self.encerrar_agente();
         self.permissoes.clear();
         self.formularios.clear();
@@ -1392,6 +1406,14 @@ impl Ator {
             "current_mode_update" => {
                 let m = u["currentModeId"].clone();
                 self.mudar_linha(|l| l.estado["modos"]["currentModeId"] = m);
+            }
+            // chega logo depois do fim do turno; lista vazia apaga a que estava
+            "prompt_suggestions_update" => {
+                let nova = sugestao_de(u);
+                if self.q(|q| !q.trabalhando && q.sugestao != nova) {
+                    self.q(|q| q.sugestao = nova);
+                    self.meta();
+                }
             }
             "session_info_update" => {
                 if let Some(t) = u["title"].as_str().filter(|t| !t.trim().is_empty()) {
@@ -2207,6 +2229,14 @@ async fn ligar(socket: WebSocket, viva: Arc<Viva>) {
 #[cfg(test)]
 mod testes_fila {
     use super::*;
+
+    #[test]
+    fn sugestao_do_agente() {
+        let com = |s: Value| sugestao_de(&json!({ "sessionUpdate": "prompt_suggestions_update", "suggestions": s }));
+        assert_eq!(com(json!([{ "prompt": [{ "type": "text", "text": " Rode o teste \n" }] }])).as_deref(), Some("Rode o teste"));
+        assert_eq!(com(json!([])), None);
+        assert_eq!(com(json!([{ "prompt": [{ "type": "image", "data": "" }] }])), None);
+    }
 
     fn textos(f: &[Value]) -> Vec<&str> {
         f.iter().map(|v| v["texto"].as_str().unwrap()).collect()

@@ -44,6 +44,8 @@ export interface Ev {
   fim?: string;
   /** no último evento do turno: a hora em que ele acabou */
   acabou?: string;
+  /** a mensagem foi empurrada (Ctrl+Enter, "enviar agora") e interrompeu o agente: quantas da fila ela junta */
+  empurrada?: number;
   anexos?: { nome?: string; tipo?: string; caminho?: string }[];
   // ferramenta
   id?: string; titulo?: string; kind?: string; status?: string; nome?: string; entrada?: string; saida?: string;
@@ -715,7 +717,7 @@ function Componente({ e, i, mandar }: { e: Ev; i: number; mandar: (d: Record<str
   );
 }
 
-type Grupo = { t: "solto"; e: Ev; i: number } | { t: "bloco"; agente: string; hora?: string; itens: { e: Ev; i: number }[] };
+type Grupo = { t: "solto"; e: Ev; i: number } | { t: "bloco"; agente: string; hora?: string; itens: { e: Ev; i: number }[]; parado?: boolean };
 
 /** Tudo o que um agente faz entre duas mensagens do Paulo (ou uma troca) vira um bloco só. Também abre bloco novo:
  * a resposta a uma pergunta ou formulário (vai ao agente sem balão: o cartão já mostra) e o agente falando fora de
@@ -726,6 +728,11 @@ function agrupar(eventos: Ev[], inicial: string, pais: Set<string>): Grupo[] {
   eventos.forEach((e, i) => {
     if (!e || e.oculta) return;
     if (e.pai && pais.has(e.pai)) return;
+    // o turno foi interrompido: quem diz é a última linha do bloco dele (se ele chegou a falar)
+    if (e.tipo === "aviso" && !e.agente && e.texto === "Parado.") {
+      const g = grupos[grupos.length - 1];
+      if (g?.t === "bloco") { g.parado = true; return; }
+    }
     if (e.tipo === "usuario" || e.tipo === "troca" || (e.tipo === "aviso" && !e.agente)) {
       if (e.tipo === "troca" && e.para) atual = e.para;
       grupos.push({ t: "solto", e, i });
@@ -807,7 +814,9 @@ function MsgUsuario({ e, i, reusar, mandar, eventos }: { e: Ev; i: number; reusa
           <button title="Copiar para a caixa de escrever" onClick={() => reusar(e.texto ?? "")}><ArrowDownToLine size={12} /></button>
           <button title="Copiar" onClick={() => navigator.clipboard.writeText(e.texto ?? "").then(() => avisar("Copiado."))}><Copy size={12} /></button>
         </div>
-        {temTexto ? <div className="cv-balao">{e.texto}<span className="cv-hora-vao" aria-hidden />{aHora}</div> : anexos}
+        {temTexto ? <div className="cv-balao">
+          {!!e.empurrada && <span className="cv-empurrada"><Zap size={11} /> {e.empurrada > 1 ? `Empurrada · ${e.empurrada} mensagens juntas` : "Empurrada"}</span>}
+          {e.texto}<span className="cv-hora-vao" aria-hidden />{aHora}</div> : anexos}
       </div>
       {temTexto && anexos}
     </div>
@@ -892,7 +901,10 @@ function FioSolto({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta
         const ultimoEv = g.itens[g.itens.length - 1].e;
         const acabou = ultimoEv.acabou ?? ultimoEv.hora;
         const horaDoFim = (prox || !ocupado) && <time className="cv-hora" dateTime={acabou} title={`Começou às ${hora(g.hora)}`}>{hora(acabou)}</time>;
-        let rodape: React.ReactNode = horaDoFim && <div className="cv-turno-rodape">{horaDoFim}</div>;
+        const parado = g.parado && (
+          <span className="cv-parado"><Square size={9} fill="currentColor" /> {prox?.t === "solto" && prox.e.empurrada ? "Parado por outra mensagem" : "Parado"}</span>
+        );
+        let rodape: React.ReactNode = (parado || horaDoFim) && <div className="cv-turno-rodape">{parado}{horaDoFim}</div>;
         if (fimDoTurno) {
           let u = -1;
           for (let x = g.itens[0].i; x >= 0; x--) if (eventos[x]?.tipo === "usuario") { u = x; break; }
@@ -901,6 +913,7 @@ function FioSolto({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta
           const ultimo = ate >= eventos.length;
           rodape = (
             <div className="cv-turno-rodape">
+              {parado}
               {mudados.length > 0 && (
                 <>
                   <Pencil size={12} /> {mudados.length === 1 ? `mudou ${nomeDoArquivo(mudados[0])}` : `mudou ${mudados.length} arquivos`}

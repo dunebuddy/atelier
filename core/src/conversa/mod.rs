@@ -70,7 +70,7 @@ fn sugestao_de(u: &Value) -> Option<String> {
 fn juntar_fila(fila: &[Value]) -> Value {
     let textos: Vec<&str> = fila.iter().filter_map(|m| m["texto"].as_str()).map(str::trim).filter(|t| !t.is_empty()).collect();
     let anexos: Vec<Value> = fila.iter().flat_map(|m| m["anexos"].as_array().cloned().unwrap_or_default()).collect();
-    json!({ "id": 0, "texto": textos.join("\n\n"), "anexos": anexos, "oculto": fila.iter().all(|m| m["oculto"] == true) })
+    json!({ "id": 0, "texto": textos.join("\n\n"), "anexos": anexos, "oculto": fila.iter().all(|m| m["oculto"] == true), "juntas": fila.len() })
 }
 
 /// Põe a mensagem na fila. Uma que saiu para edição volta com o `id` que tinha, para o mesmo lugar; se a fila já passou
@@ -248,6 +248,8 @@ struct Ator {
     sem_tela: Option<Instant>,
     /// o que a tela já sabe da conversa fechada com o agente ocupado (`Ocupado`), para não avisar duas vezes
     avisado: Option<&'static str>,
+    /// a mensagem que vai sair agora furou a vez, interrompendo o turno: quantas da fila ela junta
+    empurrada: Option<u64>,
     /// trabalhos que o agente deixou em segundo plano (ferramentas, pelo id) e ainda não disse que acabaram
     segundo_plano: Vec<String>,
     /// a mensagem que entrou na fila do agente sem aparecer no fio (resposta de pergunta já aparece; compactar)
@@ -313,7 +315,7 @@ impl Ator {
             viva, conn, bancada, id, cliente: None, entrada: None, sessao_viva: None, agente_vivo: agente, yolo_vivo: false, turno: None, fora_do_turno: false, quebrar_bloco: false,
             precisa_historico: false, carregando: false, corrente: None, ferramentas: HashMap::new(), nota: None, planejar_aplicado: None, formularios: HashMap::new(),
             compactacoes: HashMap::new(), permissoes: HashMap::new(), sujos: BTreeSet::new(), linha_suja: false,
-            ultimo_sinal: Instant::now(), sem_tela: None, avisado: None, segundo_plano: vec![], proximo_componente: n as u64 + 1,
+            ultimo_sinal: Instant::now(), sem_tela: None, avisado: None, empurrada: None, segundo_plano: vec![], proximo_componente: n as u64 + 1,
         }
     }
 
@@ -1117,6 +1119,10 @@ impl Ator {
     /// Para o turno atual: o fim dele manda a primeira da fila. Sem turno (a conversa foi encerrada com a fila cheia),
     /// manda já.
     async fn passar_a_vez(&mut self) {
+        // a mensagem diz no balão que furou a vez (só se havia o que interromper)
+        if self.turno.is_some() {
+            self.q(|q| if let Some(m) = q.fila.first_mut() { m["empurrada"] = json!(true); });
+        }
         self.parar().await;
         if self.turno.is_none() {
             self.proxima_da_fila().await;
@@ -1129,6 +1135,7 @@ impl Ator {
             self.q(|q| q.fila_passou = q.fila_passou.max(m["id"].as_u64().unwrap_or(0)));
             let anexos = m["anexos"].as_array().cloned().unwrap_or_default();
             let oculto = m["oculto"].as_bool().unwrap_or(false);
+            self.empurrada = (m["empurrada"] == true).then(|| m["juntas"].as_u64().unwrap_or(1));
             Box::pin(self.enviar(m["texto"].as_str().unwrap_or("").to_string(), anexos, oculto)).await;
         }
     }
@@ -1151,7 +1158,11 @@ impl Ator {
         if !oculto {
             let nomes: Vec<Value> = anexos.iter().map(|a| json!({ "nome": a["nome"], "tipo": a["tipo"], "caminho": a["caminho"] })).collect();
             self.corrente = None;
-            self.novo_evento(json!({ "tipo": "usuario", "texto": texto, "anexos": nomes }));
+            let mut ev = json!({ "tipo": "usuario", "texto": texto, "anexos": nomes });
+            if let Some(n) = self.empurrada.take() {
+                ev["empurrada"] = json!(n);
+            }
+            self.novo_evento(ev);
             if self.q(|q| q.linha.titulo.is_empty()) {
                 let t: String = texto.lines().next().unwrap_or("").chars().take(60).collect();
                 self.mudar_linha(|l| l.titulo = t);
@@ -2401,7 +2412,7 @@ mod testes_fila {
             json!({ "id": 4, "texto": " ", "anexos": [{ "nome": "b" }], "oculto": true }),
             json!({ "id": 5, "texto": "dois\n", "anexos": [], "oculto": false }),
         ]);
-        assert_eq!(m, json!({ "id": 0, "texto": "um\n\ndois", "anexos": [{ "nome": "a" }, { "nome": "b" }], "oculto": false }));
+        assert_eq!(m, json!({ "id": 0, "texto": "um\n\ndois", "anexos": [{ "nome": "a" }, { "nome": "b" }], "oculto": false, "juntas": 3 }));
     }
 
     #[test]

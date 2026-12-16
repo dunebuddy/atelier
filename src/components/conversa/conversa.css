@@ -97,6 +97,7 @@
 .cv-usuario:hover .cv-acoes-msg, .cv-acoes-msg:focus-within { opacity: 1; }
 /* a hora, sempre no canto direito embaixo; no balão, o vão no fim do texto guarda o lugar dela na última linha */
 .cv-hora { font-size: 11px; line-height: 1; color: var(--texto-3); font-variant-numeric: tabular-nums; white-space: nowrap; user-select: none; }
+.cv-empurrada { display: flex; align-items: center; gap: 5px; margin-bottom: 3px; font-size: 11.5px; line-height: 1.3; font-weight: 600; color: var(--t-orange); user-select: none; }
 .cv-hora-vao { display: inline-block; width: 40px; }
 .cv-balao .cv-hora { position: absolute; right: 12px; bottom: 8px; color: color-mix(in srgb, var(--texto) 60%, transparent); }
 .cv-anexos-msg { align-items: center; }
@@ -375,6 +376,12 @@
 
 /* desfazer */
 .cv-turno-rodape { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 2px 0 0 29px; font-size: 12px; color: var(--texto-3); }
+.cv-parado { display: inline-flex; align-items: center; gap: 6px; color: var(--t-orange); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cv-bloco:hover .cv-parado { max-width: calc(100% - 330px); }
+/* parado: os botões, que só aparecem com o mouse em cima, não empurram a hora para outra linha */
+.cv-turno-rodape:has(> .cv-parado) { position: relative; }
+.cv-turno-rodape:has(> .cv-parado) > .cv-hora { margin-left: auto; }
+.cv-turno-rodape:has(> .cv-parado) > .cv-turno-acoes { position: absolute; right: 40px; top: 50%; translate: 0 -50%; white-space: nowrap; }
 .cv-turno-rodape button { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 6px; color: var(--texto-2); }
 .cv-turno-rodape button:hover { background: var(--hover); color: var(--texto); }
 .cv-tag-desfeito { font-size: 11px; padding: 0 6px; border-radius: 99px; background: var(--hover); color: var(--texto-3); margin-left: 6px; }

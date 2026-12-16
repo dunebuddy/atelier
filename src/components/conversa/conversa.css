@@ -195,7 +195,6 @@
 .cv-onda { display: inline-flex; align-items: center; gap: 2px; height: 20px; margin-right: 6px; }
 .cv-onda i { width: 3px; border-radius: 2px; background: var(--t-red); animation: cv-onda .7s infinite ease-in-out alternate; }
 @keyframes cv-onda { from { height: 3px; } to { height: 18px; } }
-.cv-rodape { display: flex; align-items: center; gap: 5px; justify-content: center; font-size: 11px; color: var(--texto-3); padding-top: 6px; }
 
 
 /* esquerda: conversas (escondem a qualquer hora) · meio: o papo · direita: tarefas e o resto, se couber */
@@ -324,6 +323,10 @@
 .cv-chat { container-type: inline-size; container-name: cvchat; }
 .cv-titulo > span { white-space: nowrap; overflow: hidden; }
 .cv-titulo { min-width: 0; }
+/* sem espaço, o MCP vira só o ícone, e depois a pasta encurta */
+.cv-pasta { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.cv-mcp { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 1000; min-width: 11px; overflow: hidden; margin-left: 8px; }
+.cv-mcp svg { flex-shrink: 0; }
 @container cvchat (max-width: 440px) { .cv-agente-nome { display: none; } }
 
 /* subagentes: um cartão por subagente, com os passos dele dentro */
@@ -402,8 +405,6 @@
 .cv-mencoes button { align-items: center; } .cv-mencoes svg { flex-shrink: 0; color: var(--texto-3); }
 
 /* embaixo da caixa: o MCP e a pasta em que o agente trabalha (como no protótipo) */
-.cv-rodape { display: flex; align-items: center; gap: 5px; justify-content: center; min-width: 0; font-size: 11px; color: var(--texto-3); padding-top: 6px; }
-.cv-rodape span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cv-sugestoes button b { flex: none; white-space: nowrap; }
 .cv-sugestoes button span { min-width: 0; }
 /* o ícone de onde vem o comando, à esquerda do nome */

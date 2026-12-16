@@ -4,7 +4,7 @@
 // é dono do processo do agente e dos eventos; a tela só desenha e manda pedidos pelo WebSocket.
 import { createContext, Fragment, lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  Archive, ArrowDown, ArrowDownToLine, ArrowRight, FolderOpen, Hash, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, Copy, Download, FileDiff, FileText, GitBranch,
+  Archive, ArrowDown, ArrowDownToLine, ArrowRight, Folder, FolderOpen, Hash, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, Copy, Download, FileDiff, FileText, GitBranch,
   Globe, Hammer, History, Image as IconeImagem, ListChecks, Loader2, MessageSquarePlus, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
   PanelRight, PanelRightDashed, Paperclip, AtSign, Slash, Package, Puzzle, Plug, Pencil, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Undo2, Wrench,
   X, Zap,
@@ -1628,7 +1628,8 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
               <span className="cv-fraco">
                 {!conectado && <span className="cv-desligado">reconectando… </span>}
                 {meta.estado.importada && <>importada do {nomeDo(meta.estado.importada.agente)} · </>}
-                <GitBranch size={11} /> {c.cwd ? c.cwd.split(/[\\/]/).filter(Boolean).pop() : "sem pasta"}
+                <Folder size={11} /> <span className="cv-pasta" title={c.cwd ? `O agente trabalha nesta pasta:\n${c.cwd}` : undefined}>{c.cwd ? c.cwd.replace(/^\/home\/[^/]+|^[A-Za-z]:\\Users\\[^\\]+/, "~") : "sem pasta"}</span>
+                <span className="cv-mcp" title="O agente desta conversa recebe as ferramentas do atelier (documentos, notas, visões, tela)"><Plug size={11} /> MCP do atelier</span>
               </span>
             </div>
             <span style={{ flex: 1 }} />
@@ -1684,11 +1685,6 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
               </div>
             )}
             <Compositor meta={meta} mandar={mandar} ouvintes={ouvintes} rascunho={rascunho} setRascunho={setRascunho} caixa={caixa} />
-            {meta.conversa.cwd && (
-              <div className="cv-rodape" title={meta.conversa.cwd}>
-                <Wrench size={11} /> <span>MCP do atelier ligado · pasta: {meta.conversa.cwd.replace(/^\/home\/[^/]+|^[A-Za-z]:\\Users\\[^\\]+/, "~")}</span>
-              </div>
-            )}
           </div>
         </section>
         {largo && (

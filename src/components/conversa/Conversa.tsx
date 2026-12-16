@@ -2,10 +2,11 @@
 // documento. Três colunas, pensadas para metade da tela: conversas da árvore à esquerda (escondível), o papo no
 // meio (da borda esquerda à direita) e, com espaço, tarefas e arquivos mudados à direita. O núcleo (core/src/conversa)
 // é dono do processo do agente e dos eventos; a tela só desenha e manda pedidos pelo WebSocket.
+import { createPortal } from "react-dom";
 import { createContext, Fragment, lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Archive, ArrowDown, ArrowDownToLine, ArrowRight, Folder, FolderOpen, Hash, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, Copy, Download, FileDiff, FileText, GitBranch,
-  Globe, Hammer, History, Image as IconeImagem, ListChecks, Loader2, MessageSquarePlus, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
+  Globe, Hammer, History, Image as IconeImagem, ListChecks, Loader2, MessageSquare, MessageSquarePlus, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
   PanelRight, PanelRightDashed, Paperclip, AtSign, Slash, Package, Puzzle, Plug, Pencil, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Undo2, Wrench,
   X, Zap,
 } from "lucide-react";
@@ -379,6 +380,50 @@ function imagensDe(eventos: Ev[]) {
     for (const c of e?.imagens ?? []) l.push(c);
   }
   return [...new Set(l)];
+}
+
+type AnexoDito = NonNullable<Ev["anexos"]>[number];
+const ehImagem = (a: AnexoDito) => a.tipo === "imagem" || /\.(png|jpe?g|gif|webp|svg|bmp|avif)$/i.test(a.caminho ?? "");
+/** Abre um anexo: a imagem no visualizador (← → passam pelas outras de `juntos`), o resto numa aba. */
+function abrirAnexo(a: AnexoDito, juntos: AnexoDito[]) {
+  if (!a.caminho) return;
+  if (ehImagem(a)) abrirImagem(a.caminho, [...new Set(juntos.filter((x) => x.caminho && ehImagem(x)).map((x) => x.caminho!))]);
+  else abrirArquivo(a.caminho);
+}
+/** A figurinha de uma imagem, do tamanho de um ícone. Com o mouse em cima do que está em volta (o botão), a prévia abre
+ *  junto do ponteiro. */
+function Figurinha({ mini, previa }: { mini: string; previa: string }) {
+  const eu = useRef<HTMLImageElement>(null);
+  const [onde, setOnde] = useState<{ x: number; y: number } | null>(null);
+  useEffect(() => {
+    const alvo = eu.current?.parentElement;
+    if (!alvo) return;
+    const mexeu = (e: PointerEvent) => setOnde({ x: e.clientX, y: e.clientY });
+    const saiu = () => setOnde(null);
+    alvo.addEventListener("pointermove", mexeu);
+    for (const n of ["pointerleave", "pointerdown"]) alvo.addEventListener(n, saiu);
+    return () => { alvo.removeEventListener("pointermove", mexeu); for (const n of ["pointerleave", "pointerdown"]) alvo.removeEventListener(n, saiu); };
+  }, []);
+  // abre para o lado em que há mais espaço, sem ficar debaixo do ponteiro
+  const direita = onde && onde.x > window.innerWidth / 2, baixo = onde && onde.y > window.innerHeight / 2;
+  return (
+    <>
+      <img ref={eu} className="cv-figurinha" src={mini} alt="" loading="lazy" decoding="async" />
+      {onde && createPortal(
+        <img className="cv-previa" src={previa} alt="" style={{
+          ...(direita ? { right: window.innerWidth - onde.x + 14 } : { left: onde.x + 14 }),
+          ...(baixo ? { bottom: window.innerHeight - onde.y + 14 } : { top: onde.y + 14 }),
+        }} />, document.body)}
+    </>
+  );
+}
+/** O que o Paulo mandou com uma mensagem: figurinha (ou ícone) e nome; clicar abre. */
+function AnexoDaMensagem({ a, juntos }: { a: AnexoDito; juntos: AnexoDito[] }) {
+  if (!a.caminho) {
+    return <span className="cv-chip" title={a.tipo === "imagem" ? "Colada antes de o atelier guardar uma cópia: não há o que abrir" : undefined}><Paperclip size={11} /> {a.nome}</span>;
+  }
+  return <button className="cv-chip cv-chip-abre" onClick={() => abrirAnexo(a, juntos)} title={ehImagem(a) ? undefined : `Abrir ${a.caminho}`}>
+    {ehImagem(a) ? <Figurinha mini={urlDaMiniatura(a.caminho, 120)} previa={urlDaMiniatura(a.caminho, 720)} /> : <FileText size={12} />} {a.nome ?? nomeDoArquivo(a.caminho)}</button>;
 }
 
 const abrirImagem = (c: string, l: string[]) => verImagem(l.map((x) => ({ src: urlDoArquivo(x), nome: nomeDoArquivo(x) })), l.indexOf(c));
@@ -802,7 +847,7 @@ function MsgUsuario({ e, i, reusar, mandar, eventos }: { e: Ev; i: number; reusa
   const aHora = <time className="cv-hora" dateTime={e.hora}>{hora(e.hora)}</time>;
   const anexos = !!e.anexos?.length && (
     <div className="cv-anexos cv-anexos-msg">
-      {e.anexos.map((a, k) => <span key={k} className="cv-chip"><Paperclip size={11} /> {a.nome ?? a.caminho}</span>)}
+      {e.anexos.map((a, k) => <AnexoDaMensagem key={k} a={a} juntos={e.anexos!} />)}
       {!temTexto && aHora}
     </div>
   );
@@ -1245,7 +1290,12 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
         <div className="cv-anexos">
           {anexos.map((a, k) => (
             <span key={k} className="cv-chip">
-              {a.tipo === "imagem" && a.base64 ? <img src={`data:${a.mime};base64,${a.base64}`} alt="" /> : <Paperclip size={12} />} {a.nome}
+              <button className="cv-chip-ver" disabled={!a.caminho && !(a.tipo === "imagem" && a.base64)}
+                title={ehImagem(a) ? undefined : a.caminho ? "Abrir para ver" : "Dá para abrir depois de enviar"}
+                onClick={() => (a.tipo === "imagem" && a.base64 ? verImagem([{ src: `data:${a.mime};base64,${a.base64}`, nome: a.nome }]) : abrirAnexo(a, anexos))}>
+                {a.tipo === "imagem" && a.base64 ? <Figurinha mini={`data:${a.mime};base64,${a.base64}`} previa={`data:${a.mime};base64,${a.base64}`} />
+                  : a.caminho && ehImagem(a) ? <Figurinha mini={urlDaMiniatura(a.caminho, 120)} previa={urlDaMiniatura(a.caminho, 720)} /> : <Paperclip size={12} />} {a.nome}
+              </button>
               <button onClick={() => setAnexos((l) => l.filter((_, x) => x !== k))} title="Tirar"><X size={11} /></button>
             </span>
           ))}
@@ -1692,6 +1742,7 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   const subsRodando = subs.filter(({ e }) => e.sub!.estado === "rodando").length;
   const irAo = (i: number) => { gesticulou(); mexeuEm.current = performance.now(); setPedido((p) => ({ evento: i, vez: (p?.vez ?? 0) + 1 })); };
   const imagens = useMemo(() => imagensDe(eventos), [eventos]);
+  const enviados = useMemo(() => eventos.flatMap((e, i) => (e?.tipo === "usuario" ? e.anexos ?? [] : []).filter((a) => a.caminho).map((a) => ({ ...a, i, hora: e.hora }))).reverse(), [eventos]);
   const arquivos = useMemo(() => {
     const m = new Map<string, { evento: number; mais: number; menos: number }>();
     eventos.forEach((e, i) => {
@@ -1727,6 +1778,17 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
       <button key={i} className={`cv-arq cv-sub-lado ${e.sub!.estado}`} title={`${e.sub!.nome ?? ""}${e.sub!.tipo ? ` (${e.sub!.tipo})` : ""}\nVer no chat`} onClick={() => irAo(i)}>
         {e.sub!.estado === "rodando" ? <Loader2 size={12} className="cv-gira" /> : e.sub!.estado === "feito" ? <Check size={12} /> : <X size={12} />}
         <span className="nome">{e.sub!.nome || "subagente"}</span>
+      </button>
+    )),
+  });
+  if (enviados.length) secoes.push({
+    id: "enviados", icone: <Paperclip size={14} />, titulo: "Enviados por você", resumo: enviados.length,
+    corpo: enviados.map((a, k) => (
+      <button key={`${a.i}-${k}`} className="cv-arq cv-enviado" title={ehImagem(a) ? undefined : `Abrir ${a.caminho}`} onClick={() => abrirAnexo(a, [...enviados].reverse())}>
+        {ehImagem(a) ? <Figurinha mini={urlDaMiniatura(a.caminho!, 120)} previa={urlDaMiniatura(a.caminho!, 720)} /> : <FileText size={14} />}
+        <span className="nome">{a.nome ?? nomeDoArquivo(a.caminho!)}</span>
+        <span className="quando">{a.hora ? quando(a.hora) : ""}</span>
+        <span role="button" className="cv-arq-desfazer" title="Ver a mensagem no chat" onClick={(ev) => { ev.stopPropagation(); irAo(a.i); }}><MessageSquare size={12} /></span>
       </button>
     )),
   });

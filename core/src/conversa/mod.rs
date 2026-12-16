@@ -661,6 +661,13 @@ impl Ator {
         let dir = PathBuf::from(&self.bancada).join("conversas").join(self.id.to_string()).join("anexos");
         let mut l = vec![];
         for mut a in anexos {
+            // a imagem colada vai inteira para o agente; a cópia é para abrir depois (e para outro agente poder ler)
+            if a["tipo"] == "imagem" && a["base64"].is_string() && !a["caminho"].is_string() {
+                match self.guardar_imagem(&json!({ "data": a["base64"], "mimeType": a["mime"] })) {
+                    Some(p) => a["caminho"] = json!(p),
+                    None => { self.aviso("A imagem colada foi para o agente, mas não consegui guardar uma cópia para abrir depois.", "aviso"); }
+                }
+            }
             if a["tipo"] == "arquivo" && a["base64"].is_string() {
                 let nome = a["nome"].as_str().unwrap_or("colado.bin").to_string();
                 let feito = base64::engine::general_purpose::STANDARD

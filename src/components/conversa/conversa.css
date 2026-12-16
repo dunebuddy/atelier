@@ -622,3 +622,12 @@
 .cv-openui .openui-code-block-syntax-highlighter, .cv-openui .openui-code-block-syntax-highlighter code, .cv-openui .openui-code-block-syntax-highlighter code * { font-family: var(--mono) !important; }
 /* o WebKit não passa o alinhamento do texto para as linhas de dentro: o nome do eixo subia para cima das barras */
 .cv-openui text[dominant-baseline="hanging"] tspan { dominant-baseline: hanging; }
+
+/* o que o Paulo mandou: clicar abre (na mensagem, na caixa e na lateral) */
+.cv-chip-abre:hover { background: var(--acento-suave); color: var(--texto); }
+.cv-figurinha, .cv-chip img.cv-figurinha { width: 18px; height: 14px; flex-shrink: 0; object-fit: cover; border-radius: 3px; }
+.cv-previa { position: fixed; z-index: 300; max-width: min(360px, 45vw); max-height: min(280px, 45vh); border-radius: 10px; border: 1px solid var(--borda-forte); background: var(--bg); box-shadow: 0 12px 32px rgb(0 0 0 / .35); pointer-events: none; }
+.cv-chip .cv-chip-ver { display: inline-flex; align-items: center; gap: 5px; color: inherit; }
+.cv-chip .cv-chip-ver:not(:disabled):hover { color: var(--texto); }
+.cv-enviado .quando { font-size: 11px; color: var(--texto-3); white-space: nowrap; }
+.cv-enviado:hover .quando { display: none; }

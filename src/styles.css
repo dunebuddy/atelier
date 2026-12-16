@@ -962,6 +962,10 @@ button.tipo-chip.grande[title]:hover { background: var(--hover); }
 .lc-titulo { font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lc-props { display: flex; gap: 5px; align-items: center; flex-shrink: 1; overflow: hidden; }
 .resumo-texto { font-size: 12.5px; color: var(--texto-2); white-space: nowrap; }
+.prazo-alerta { display: inline-flex; flex-shrink: 0; padding: 1px; border-radius: 50%; }
+.prazo-alerta.perto { color: var(--t-yellow); }
+.prazo-alerta.vencida { color: var(--t-red); }
+.prazo-alerta:focus-visible { outline: 2px solid var(--acento); outline-offset: -2px; }
 
 /* quadro */
 .kanban { display: flex; gap: 12px; align-items: flex-start; overflow-x: auto; padding-bottom: 12px; }

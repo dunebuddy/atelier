@@ -1,11 +1,12 @@
 import { useRef, useState } from "react";
-import { ArrowDown, ArrowUp, FolderOpen, Layers, Maximize2, Type } from "lucide-react";
+import { ArrowDown, ArrowUp, CircleAlert, FolderOpen, Layers, Maximize2, Type } from "lucide-react";
 import { api, ConfigProp, Esquema, Item, Opcao, opcoesDe, Propriedade, Valor } from "../api";
 import { avisar, falhou, Rota } from "../ui";
 import { dataHora } from "../visao";
 import { BotaoWorkspace } from "./BotaoWorkspace";
 import { Estrela, MarcaFavorito } from "./Estrela";
 import { MenuPasta } from "./MenuPasta";
+import { ehHistorico } from "./Visao";
 import { Etiqueta, IconeEspecie, textoSimples, urgencia, valorDe, ValorProp } from "./Valor";
 
 /** Grava uma propriedade com otimismo: a tela muda na hora e confirma com o banco. */
@@ -265,6 +266,7 @@ export function ListaCompacta({ esquema, itens, todos, colunas, ir, aoMudarItens
               </span>
             </span>
             <span className="lc-props">
+              <AlertaPrazo esquema={esquema} props={colunas} item={it} />
               {colunas.map((p) => <Resumo key={p.id} esquema={esquema} prop={p} item={it} />)}
             </span>
             <span className="data-hora">{dataHora(it.atualizado_em)}</span>
@@ -277,6 +279,31 @@ export function ListaCompacta({ esquema, itens, todos, colunas, ir, aoMudarItens
   );
 }
 
+/** Uma exclamação só para os prazos do resumo (perto ou vencido); o balão lista todas as datas. */
+function AlertaPrazo({ esquema, props, item }: { esquema: Esquema; props: Propriedade[]; item: Item }) {
+  if (ehHistorico(esquema, item)) return null;
+  const datas = props.filter((p) => p.especie === "data").flatMap((p) =>
+    [valorDe(item, p)].flat().filter((v): v is string => typeof v === "string" && v !== "").map((v) => ({ p, v, u: urgencia(v) })));
+  if (!datas.some((d) => d.u)) return null;
+  const dica = datas.map(({ p, v }) => `${p.nome}: ${textoSimples(v, p)}, ${quantoFalta(v)}`).join("\n");
+  return (
+    <span className={`prazo-alerta ${datas.some((d) => d.u === "vencida") ? "vencida" : "perto"}`} role="img" tabIndex={0} title={dica} aria-label={dica}>
+      <CircleAlert size={14} />
+    </span>
+  );
+}
+
+function quantoFalta(iso: string) {
+  // em UTC dos dois lados: conta dias de calendário, sem a hora nem o horário de verão atrapalharem
+  const [a, m, d] = iso.slice(0, 10).split("-").map(Number);
+  const h = new Date();
+  const dias = (Date.UTC(a, m - 1, d) - Date.UTC(h.getFullYear(), h.getMonth(), h.getDate())) / 86_400_000;
+  if (dias === 0) return "vence hoje";
+  if (dias === 1) return "vence amanhã";
+  if (dias > 0) return `faltam ${dias} dias`;
+  return `venceu há ${-dias} ${dias === -1 ? "dia" : "dias"}`;
+}
+
 /** Valor de propriedade só para ler (lista e cartões). */
 function Resumo({ esquema, prop, item }: { esquema: Esquema; prop: Propriedade; item: Item }) {
   const v = valorDe(item, prop);
@@ -285,7 +312,7 @@ function Resumo({ esquema, prop, item }: { esquema: Esquema; prop: Propriedade; 
   const achar = (n: string): Opcao => ops.find((o) => o.nome === n) ?? { nome: n };
   if (prop.especie === "status" || prop.especie === "selecao") return <Etiqueta opcao={achar(String(v))} status={prop.especie === "status"} />;
   if (prop.especie === "multisselecao" && Array.isArray(v)) return <>{(v as string[]).map((x) => <Etiqueta key={x} opcao={achar(x)} />)}</>;
-  if (prop.especie === "data" && typeof v === "string") return <span className={`resumo-texto data ${urgencia(v)}`}>{prop.nome} {v.split("-").reverse().join("/")}</span>;
+  if (prop.especie === "data") return null; // o prazo vira a exclamação (AlertaPrazo)
   if (prop.especie === "checkbox") return v ? <span className="resumo-texto">✓ {prop.nome}</span> : null;
   if (Array.isArray(v)) return <span className="resumo-texto">{(v as (string | number)[]).map((x) => textoSimples(x, prop)).join(", ")}</span>;
   return <span className="resumo-texto">{textoSimples(v, prop)}</span>;
@@ -350,6 +377,7 @@ export function Kanban({
         <div className="kb-cartoes">
           {cartoes.map((it) => {
             const t = esquema.tipos.find((x) => x.id === it.tipo_id);
+            const doTipo = outros.filter((p) => t?.propriedades.some((x) => x.propriedade_id === p.id));
             return (
               <div
                 key={it.id}
@@ -361,7 +389,8 @@ export function Kanban({
               >
                 <div className="kb-titulo"><span className="doc-icone">{t?.icone ?? "·"}</span> <span className="id-item">#{it.codigo}</span> {it.titulo || "Sem título"}</div>
                 <div className="kb-props">
-                  {outros.filter((p) => t?.propriedades.some((x) => x.propriedade_id === p.id)).map((p) => <Resumo key={p.id} esquema={esquema} prop={p} item={it} />)}
+                  <AlertaPrazo esquema={esquema} props={doTipo} item={it} />
+                  {doTipo.map((p) => <Resumo key={p.id} esquema={esquema} prop={p} item={it} />)}
                 </div>
                 <div className="kb-rodape">
                   <span className="id-item">#{it.codigo}</span>

@@ -155,8 +155,8 @@ export interface ControleDitado { enviar: () => boolean }
 /**
  * Microfone: clique para falar, clique de novo para parar; o texto vai para `aoTexto`. Sem modelo baixado e escolhido,
  * avisa e leva às Configurações. Esc descarta o ditado. Com `aoParcial`, o campo acompanha o ditado (ver
- * `useCampoDitado`): "" quando começa, o texto que já saiu (streaming), e null quando acaba. Enquanto grava, um aviso
- * na parte de baixo da tela mostra o espectro da voz, para saber que o microfone está pegando.
+ * `useCampoDitado`): "" quando começa, o texto que já saiu (streaming), e null quando acaba. Um aviso na parte de
+ * baixo da tela diz que o microfone está abrindo e, do primeiro som em diante, mostra o espectro da voz.
  */
 export function BotaoDitado({ aoTexto, aoParcial, aoEnviar, controle, titulo = "Ditar por voz" }: {
   aoTexto: (t: string) => void;
@@ -167,7 +167,11 @@ export function BotaoDitado({ aoTexto, aoParcial, aoEnviar, controle, titulo = "
   titulo?: string;
 }) {
   useDitado();
-  const [fase, setFase] = useState<"parado" | "gravando" | "transcrevendo">("parado");
+  const [fase, setFaseEstado] = useState<Fase>("parado");
+  // o atalho (F9) chega aqui pelo registro de microfones abaixo
+  const eu = useRef<Microfone>({ el: null, fase: "parado", alternar: () => {}, soltar: () => {} });
+  // o registro muda na hora: a próxima tecla pode vir antes de o React redesenhar
+  const setFase = (f: Fase) => { eu.current.fase = f; setFaseEstado(f); };
   const botao = useRef<HTMLButtonElement>(null);
   const gravacao = useRef<D.Gravacao | null>(null);
   // streaming: o texto que já saiu enquanto você fala (vai para o campo, ou aparece ao lado do microfone)
@@ -194,15 +198,19 @@ export function BotaoDitado({ aoTexto, aoParcial, aoEnviar, controle, titulo = "
   // enviar apertado enquanto grava: ao terminar a transcrição, manda em vez de só pôr no campo
   const enviarNoFim = useRef(false);
 
+  const descartar = () => {
+    abandonar();
+    setRecuperando(false);
+    acabou();
+    setFase("parado");
+  };
+
   useEffect(() => {
-    if (fase !== "gravando") return;
+    if (fase === "parado" || fase === "transcrevendo") return;
     const f = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       e.stopPropagation();
-      abandonar();
-      setRecuperando(false);
-      acabou();
-      setFase("parado");
+      descartar();
     };
     window.addEventListener("keydown", f, true);
     return () => window.removeEventListener("keydown", f, true);
@@ -212,7 +220,10 @@ export function BotaoDitado({ aoTexto, aoParcial, aoEnviar, controle, titulo = "
   useEffect(() => () => abandonar(), []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const clicar = async () => {
-    if (fase === "transcrevendo") return;
+    const fase = eu.current.fase;
+    // abrindo: apertar de novo, achando que não pegou, não cancela nem começa outro (Esc cancela)
+    if (fase === "transcrevendo" || fase === "abrindo") return;
+    if (fase === "mudo") { descartar(); return; }
     if (fase === "gravando") {
       const g = gravacao.current;
       gravacao.current = null;
@@ -220,7 +231,7 @@ export function BotaoDitado({ aoTexto, aoParcial, aoEnviar, controle, titulo = "
       setFase("transcrevendo");
       const s = stream.current;
       try {
-        const audio = await g.parar();
+        const audio = g.parar();
         let t: string;
         if (s) {
           t = await s.terminar();
@@ -253,51 +264,62 @@ export function BotaoDitado({ aoTexto, aoParcial, aoEnviar, controle, titulo = "
     }
     if (D.ditandoAgora()) { avisar("Já tem um ditado em andamento: termine ele antes de começar outro."); return; }
     soltarModelo.current = D.segurarModelo();
+    setFase("abrindo");
     try {
-      if (D.aoVivo(D.modeloAtual())) {
-        // o texto que volta aparece na hora; a fila e a recuperação são do ditarStreaming
-        let desistiu = false;
-        const s = D.ditarStreaming({
-          aoTexto: (t) => { if (stream.current === s) setParcial(t); },
-          aoRecuperar: (sim) => { if (stream.current === s) setRecuperando(sim); },
-          aoDesistir: (e) => {
-            if (stream.current !== s) return;
-            desistiu = true;
-            enviarNoFim.current = false; // incompleto: fica no campo para você conferir, não vai sozinho
-            falhou(`O ditado parou e não consegui recuperar (${e.message}). O que já tinha saído ficou no campo.`);
-            if (gravacao.current) eu.current.alternar();
-          },
-        });
-        stream.current = s;
-        const g = await D.gravar(s.mandar);
-        // Esc ou fechar a tela enquanto o microfone abria
-        if (stream.current !== s) { g.cancelar(); return; }
-        gravacao.current = g;
-        // o modelo nem subiu (o aviso já saiu): não adianta gravar
-        if (desistiu) { abandonar(); acabou(); return; }
-        setParcial(parcialRef.current);
-        setFase("gravando");
-        return;
-      }
-      gravacao.current = await D.gravar();
-      setParcial("");
-      setFase("gravando");
-      D.preparar(); // carrega o modelo enquanto você fala
+      const vivo = D.aoVivo(D.modeloAtual());
+      // o texto que volta aparece na hora; a fila e a recuperação são do ditarStreaming
+      const s = !vivo ? null : D.ditarStreaming({
+        aoTexto: (t) => { if (stream.current === s) setParcial(t); },
+        aoRecuperar: (sim) => { if (stream.current === s) setRecuperando(sim); },
+        aoDesistir: (e) => {
+          if (stream.current !== s) return;
+          enviarNoFim.current = false; // incompleto: fica no campo para você conferir, não vai sozinho
+          falhou(`O ditado parou e não consegui recuperar (${e.message}). O que já tinha saído ficou no campo.`);
+          if (eu.current.fase === "gravando") eu.current.alternar();
+          // o modelo nem subiu: não adianta gravar
+          else if (eu.current.fase !== "transcrevendo") descartar();
+        },
+      });
+      stream.current = s;
+      gravacao.current = D.gravar({
+        aoPedaco: s?.mandar,
+        aoSom: () => {
+          setParcial("");
+          setFase("gravando");
+          if (!vivo) D.preparar(); // carrega o modelo enquanto você fala
+        },
+        aoMudo: () => {
+          setFase("mudo");
+          falhou("O microfone abriu, mas não vem som nenhum dele. Veja se está mudo ou se o sistema está usando outro microfone. Se o som voltar, o ditado começa sozinho.");
+        },
+        aoFalhar: (e) => {
+          if (eu.current.fase === "gravando") {
+            falhou(`O microfone parou no meio do ditado: ${e.message} O que você já disse vai para o campo.`);
+            eu.current.alternar();
+            return;
+          }
+          descartar();
+          falhou(`Não consegui usar o microfone: ${e.message}`);
+        },
+      });
     } catch (e) {
-      abandonar();
-      acabou();
-      falhou(`Não consegui usar o microfone: ${e instanceof Error ? e.message : e}`);
+      descartar();
+      falhou(e);
     }
   };
 
-  // o atalho (F9) chega aqui pelo registro de microfones abaixo
-  const eu = useRef<Microfone>({ el: null, fase: "parado", alternar: () => {} });
   eu.current.el = botao.current;
   eu.current.fase = fase;
   eu.current.alternar = clicar;
+  eu.current.soltar = () => {
+    if (eu.current.fase === "gravando") { void clicar(); return; }
+    if (eu.current.fase === "abrindo") avisar("O microfone ainda estava abrindo e não pegou o que você disse. Segure até aparecer “Ouvindo” e fale.");
+    if (eu.current.fase === "abrindo" || eu.current.fase === "mudo") descartar();
+  };
   if (controle) controle.current = {
     enviar: () => {
-      if (eu.current.fase === "parado") return false;
+      // microfone ainda abrindo: não há nada ditado, o campo é enviado como está
+      if (eu.current.fase !== "gravando" && eu.current.fase !== "transcrevendo") return false;
       enviarNoFim.current = true;
       if (eu.current.fase === "gravando") eu.current.alternar();
       return true;
@@ -318,20 +340,21 @@ export function BotaoDitado({ aoTexto, aoParcial, aoEnviar, controle, titulo = "
       type="button"
       ref={botao}
       className={`btn-icone ditado-botao ${fase}`}
-      title={fase === "gravando" ? `Gravando: clique ou ${combinacao("ditar")} para terminar (Esc descarta o que foi dito)` : fase === "transcrevendo" ? "Transcrevendo…" : titulo}
+      title={fase === "gravando" ? `Gravando: clique ou ${combinacao("ditar")} para terminar (Esc descarta o que foi dito)` : fase === "transcrevendo" ? "Transcrevendo…" : fase === "abrindo" ? "Abrindo o microfone… (Esc cancela)" : fase === "mudo" ? "Sem som do microfone: clique para fechar" : titulo}
       onClick={clicar}
     >
-      {fase === "transcrevendo" ? <Loader2 size={15} className="girando" /> : fase === "gravando" ? <Square size={13} /> : <Mic size={15} />}
+      {fase === "transcrevendo" || fase === "abrindo" ? <Loader2 size={15} className="girando" /> : fase === "gravando" || fase === "mudo" ? <Square size={13} /> : <Mic size={15} />}
     </button>
-    {fase !== "parado" && createPortal(<AvisoGravando fase={fase} gravacao={gravacao} recuperando={recuperando} />, botao.current?.ownerDocument.body ?? document.body)}
+    {fase !== "parado" && createPortal(<AvisoGravando fase={fase} gravacao={gravacao} recuperando={recuperando} envia={!!aoEnviar} />, botao.current?.ownerDocument.body ?? document.body)}
     </>
   );
 }
 
 const FAIXAS = 28;
 
-/** O aviso no meio da parte de baixo da tela enquanto grava: o espectro da voz (mexe quando o microfone pega). */
-function AvisoGravando({ fase, gravacao, recuperando }: { fase: "gravando" | "transcrevendo"; gravacao: React.RefObject<D.Gravacao | null>; recuperando: boolean }) {
+/** O aviso no meio da parte de baixo da tela, do F9 ao texto: em cima, o espectro da voz (mexe quando o microfone
+ *  pega) e o que está acontecendo; embaixo, as teclas. `envia`: neste campo o Enter termina e manda. */
+function AvisoGravando({ fase, gravacao, recuperando, envia }: { fase: Fase; gravacao: React.RefObject<D.Gravacao | null>; recuperando: boolean; envia: boolean }) {
   const tela = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     const c = tela.current;
@@ -364,11 +387,27 @@ function AvisoGravando({ fase, gravacao, recuperando }: { fase: "gravando" | "tr
     desenhar();
     return () => cancelAnimationFrame(quadro);
   }, [fase, gravacao]);
+  const texto = fase === "abrindo" ? "Abrindo o microfone…"
+    : fase === "mudo" ? "Sem som do microfone"
+    : recuperando ? (fase === "gravando" ? "Recuperando… pode continuar falando" : "Recuperando…")
+    : fase === "gravando" ? "Ouvindo"
+    : "Transcrevendo…";
+  const teclas: [string, string][] = fase === "abrindo" ? [["Esc", "cancela"]]
+    : fase === "mudo" ? [["Esc", "fecha"]]
+    : fase === "gravando" ? [[combinacao("ditar"), "termina"], ["Esc", "descarta"], ...(envia ? [["Enter", "envia"] as [string, string]] : [])]
+    : [];
   return (
     <div className={`ditado-aviso ${fase}`} role="status">
-      <span className="ditado-aviso-ponto" />
-      <canvas ref={tela} className="ditado-espectro" />
-      <span className="ditado-aviso-texto">{recuperando ? (fase === "gravando" ? "Recuperando… pode continuar falando" : "Recuperando…") : fase === "gravando" ? <>Ouvindo · <kbd>{combinacao("ditar")}</kbd> termina <span className="ditado-descarta">· <kbd>Esc</kbd> descarta</span></> : "Transcrevendo…"}</span>
+      <div className="ditado-aviso-linha">
+        <span className="ditado-aviso-ponto" />
+        <canvas ref={tela} className="ditado-espectro" />
+        <span className="ditado-aviso-texto">{texto}</span>
+      </div>
+      {teclas.length > 0 && (
+        <div className="ditado-aviso-teclas">
+          {teclas.map(([tecla, faz]) => <span key={faz}><kbd>{tecla}</kbd> {faz}</span>)}
+        </div>
+      )}
     </div>
   );
 }
@@ -378,7 +417,9 @@ function AvisoGravando({ fase, gravacao, recuperando }: { fase: "gravando" | "tr
 // marcada com data-ditado, ou o bloco em volta do botão); senão o primeiro microfone visível. Toque liga e desliga;
 // segurado por mais de meio segundo, grava enquanto a tecla está apertada (solta, transcreve).
 
-interface Microfone { el: HTMLButtonElement | null; fase: string; alternar: () => void }
+/** abrindo: pediu o microfone e ainda não veio som; mudo: abriu, mas só vêm zeros */
+type Fase = "parado" | "abrindo" | "mudo" | "gravando" | "transcrevendo";
+interface Microfone { el: HTMLButtonElement | null; fase: Fase; alternar: () => void; /** soltou a tecla que estava segurando */ soltar: () => void }
 const microfones = new Set<Microfone>();
 let ouvindoAtalho = false;
 
@@ -406,25 +447,31 @@ function ouvirAtalhoDoDitado() {
   ouvindoAtalho = true;
   let segurando: { m: Microfone; desde: number; code: string } | null = null;
   window.addEventListener("keydown", (e) => {
-    if (e.repeat && segurando) { e.preventDefault(); return; }
+    if (e.repeat && segurando?.code === e.code) { e.preventDefault(); return; }
     if (!bate("ditar", e)) return;
     // no terminal, combinação com Ctrl (se o Paulo mudar para uma) é do shell: fica com ele
     if (/^Ctrl\+/.test(combinacao("ditar")) && document.activeElement?.closest(".xterm")) return;
+    // a repetição da tecla que terminou um ditado não começa outro
+    if (e.repeat) { e.preventDefault(); e.stopPropagation(); return; }
     const m = escolherMicrofone();
     if (!m) return;
     e.preventDefault();
     e.stopPropagation();
-    const comecou = m.fase === "parado";
+    // apertado de novo enquanto o microfone abre também vale como segurar; a tecla de mentira da lista de ações não
+    const comecou = e.isTrusted && (m.fase === "parado" || m.fase === "abrindo");
     m.alternar();
-    segurando = comecou ? { m, desde: Date.now(), code: e.code } : null;
+    segurando = comecou ? { m, desde: e.timeStamp, code: e.code } : null;
   }, true);
-  window.addEventListener("keyup", (e) => {
-    if (!segurando || e.code !== segurando.code) return;
+  // a hora da tecla, não a de agora: com a tela ocupada o keyup chega atrasado, e um toque pareceria segurado
+  const soltou = (e: Event) => {
     const s = segurando;
     segurando = null;
     // segurou: soltar para de gravar e transcreve
-    if (Date.now() - s.desde > 500 && s.m.fase === "gravando") s.m.alternar();
-  }, true);
+    if (s && e.timeStamp - s.desde > 500) s.m.soltar();
+  };
+  window.addEventListener("keyup", (e) => { if (e.code === segurando?.code) soltou(e); }, true);
+  // a janela perdeu o foco com a tecla apertada: o keyup não vem mais
+  window.addEventListener("blur", (e) => { if (e.target === window) soltou(e); });
 }
 
 const TEMPOS: [number, string][] = [[-1, "Logo depois do ditado"], [1, "depois de 1 minuto"], [5, "depois de 5 minutos"], [10, "depois de 10 minutos"], [15, "depois de 15 minutos"], [30, "depois de 30 minutos"], [0, "Nunca (fica carregado)"]];

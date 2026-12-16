@@ -479,8 +479,6 @@ export function juntarAudio(partes: Float32Array[]): Float32Array {
 
 // ---------- microfone ----------
 
-/** Começa a gravar do microfone (mono, 16 kHz, que é o que os modelos esperam). `parar()` devolve o áudio.
- *  Com `aoPedaco`, cada pedaço também sai na hora (o ditado de streaming). */
 /** O microfone, pedindo do mais ajustado ao mais simples: o WebKitGTK (Linux) recusa alguns ajustes com
  * "Invalid constraint" (OverconstrainedError); o microfone puro ele dá. Permissão negada não adianta repetir. */
 async function abrirMicrofone(): Promise<MediaStream> {
@@ -513,27 +511,25 @@ function reamostrar(x: Float32Array, taxa: number): Float32Array {
   return y;
 }
 
-export interface Gravacao {
-  parar: () => Promise<Float32Array>;
-  cancelar: () => void;
-  /** a voz agora, em `n` faixas de 0 a 1 (do grave ao agudo, até 4 kHz): é o espectro que aparece enquanto grava */
+/** Um microfone aberto: o fluxo ligado ao contexto de áudio, entregando os pedaços em 16 kHz. */
+interface Captura {
+  fechar: () => void;
   niveis: (n: number) => number[];
+  trilha: MediaStreamTrack | undefined;
+  /** contexto e trilha, para o log (sem o nome do aparelho) */
+  situacao: () => string;
 }
 
-export async function gravar(aoPedaco?: (p: Float32Array) => void): Promise<Gravacao> {
-  const fluxo = await abrirMicrofone();
+function capturar(fluxo: MediaStream, aoAudio: (p: Float32Array) => void): Captura {
   // o modelo quer 16 kHz; o WebKitGTK pode não aceitar escolher a taxa: aí grava na do sistema e converte
   let ctx: AudioContext;
   try { ctx = new AudioContext({ sampleRate: 16000 }); } catch { ctx = new AudioContext(); }
   const taxa = ctx.sampleRate;
   const fonte = ctx.createMediaStreamSource(fluxo);
   const proc = ctx.createScriptProcessor(4096, 1, 1);
-  const pedacos: Float32Array[] = [];
   proc.onaudioprocess = (e) => {
     const bruto = e.inputBuffer.getChannelData(0);
-    const p = taxa === 16000 ? new Float32Array(bruto) : reamostrar(bruto, taxa);
-    pedacos.push(p);
-    aoPedaco?.(p.slice());
+    aoAudio(taxa === 16000 ? new Float32Array(bruto) : reamostrar(bruto, taxa));
   };
   fonte.connect(proc);
   proc.connect(ctx.destination);
@@ -543,6 +539,10 @@ export async function gravar(aoPedaco?: (p: Float32Array) => void): Promise<Grav
   analisador.minDecibels = -85;
   analisador.maxDecibels = -20;
   fonte.connect(analisador);
+  // o contexto pode nascer suspenso, ou ser suspenso pelo sistema no meio: parado, ele não entrega nada
+  const acordar = () => { if (ctx.state !== "running" && ctx.state !== "closed") ctx.resume().catch(() => {}); };
+  ctx.onstatechange = acordar;
+  acordar();
   const freq = new Uint8Array(analisador.frequencyBinCount);
   // a voz mora até uns 4 kHz; o que passa disso quase não mexe
   const ultimo = Math.max(8, Math.min(freq.length, Math.round(4000 / (taxa / analisador.fftSize))));
@@ -558,24 +558,146 @@ export async function gravar(aoPedaco?: (p: Float32Array) => void): Promise<Grav
     }
     return r;
   };
-  const fechar = () => {
-    analisador.disconnect();
-    proc.disconnect();
-    fonte.disconnect();
-    fluxo.getTracks().forEach((t) => t.stop());
-    ctx.close().catch(() => {});
-  };
+  const trilha = fluxo.getAudioTracks()[0];
   return {
-    parar: async () => {
-      fechar();
-      const total = pedacos.reduce((n, p) => n + p.length, 0);
-      const audio = new Float32Array(total);
-      let i = 0;
-      for (const p of pedacos) { audio.set(p, i); i += p.length; }
-      return audio;
+    fechar: () => {
+      ctx.onstatechange = null;
+      proc.onaudioprocess = null;
+      analisador.disconnect();
+      proc.disconnect();
+      fonte.disconnect();
+      fluxo.getTracks().forEach((t) => t.stop());
+      ctx.close().catch(() => {});
     },
-    cancelar: fechar,
     niveis,
+    trilha,
+    situacao: () => `contexto ${ctx.state}, ${taxa} Hz; trilha ${trilha ? `${trilha.readyState}${trilha.muted ? ", muda" : ""}` : "nenhuma"}`,
+  };
+}
+
+/** Espera a tela mostrar o que mudou (com a janela escondida não há quadro: segue assim mesmo). */
+const telaPintada = () => new Promise<void>((r) => {
+  requestAnimationFrame(() => requestAnimationFrame(() => r()));
+  window.setTimeout(r, 100);
+});
+
+/** Microfone aberto que em tanto tempo não deu som nenhum (ms): reabre uma vez; na segunda, avisa. */
+const ESPERA_SOM = 1500;
+/** O sistema nem respondeu ao pedido do microfone (ms). */
+const ESPERA_ABRIR = 10_000;
+
+export interface Gravacao {
+  /** fecha o microfone e devolve o áudio inteiro */
+  parar: () => Float32Array;
+  cancelar: () => void;
+  /** a voz agora, em `n` faixas de 0 a 1 (do grave ao agudo, até 4 kHz): é o espectro que aparece enquanto grava */
+  niveis: (n: number) => number[];
+}
+
+/**
+ * Grava do microfone (mono, 16 kHz, que é o que os modelos esperam). Volta na hora, com o microfone ainda abrindo:
+ * só está gravando de verdade quando `aoSom` chega, no primeiro som. Microfone morto manda zeros exatos, ou nada;
+ * ambiente quieto sempre tem algum ruído, então não se confunde com ele. Depois de `parar` ou `cancelar`, nenhum
+ * aviso chega mais.
+ */
+export function gravar({ aoPedaco, aoSom, aoMudo, aoFalhar }: {
+  /** cada pedaço também sai na hora (o ditado de streaming) */
+  aoPedaco?: (p: Float32Array) => void;
+  aoSom: () => void;
+  /** reabriu e continuam vindo só zeros: segue aberto, e `aoSom` ainda pode chegar */
+  aoMudo: () => void;
+  /** o microfone não abriu, não entregou nada ou caiu no meio e não voltou (o que já gravou continua em `parar`) */
+  aoFalhar: (e: Error) => void;
+}): Gravacao {
+  const inicio = performance.now();
+  const pedacos: Float32Array[] = [];
+  let captura: Captura | null = null;
+  let fim = false, reabriu = false, ouviu = false;
+  let vigia: number | undefined;
+
+  const registrar = (oque: string, detalhe: string) => {
+    const e = new Error(`${oque} (${detalhe}; ${Math.round(performance.now() - inicio)} ms desde o pedido; ${captura?.situacao() ?? "sem captura"})`);
+    e.stack = "";
+    registrarErro(e, "microfone do ditado");
+  };
+  const encerrar = () => {
+    fim = true;
+    window.clearTimeout(vigia);
+    captura?.fechar();
+  };
+  const desistir = (e: Error, detalhe: string) => {
+    if (fim) return;
+    registrar("desisti do microfone", detalhe);
+    encerrar();
+    aoFalhar(e);
+  };
+
+  const abrir = async () => {
+    const pedido = performance.now();
+    const desde = () => `${Math.round(performance.now() - pedido)} ms`;
+    vigia = window.setTimeout(() => desistir(new Error("o sistema não respondeu ao pedido do microfone."), `sem resposta em ${desde()}`), ESPERA_ABRIR);
+    try {
+      const fluxo = await abrirMicrofone();
+      // desistiu ou cancelou enquanto abria: não deixa o microfone ligado
+      if (fim) { fluxo.getTracks().forEach((t) => t.stop()); return; }
+      window.clearTimeout(vigia);
+      const abriu = desde();
+      let primeiro = "", som = false;
+      try {
+        captura = capturar(fluxo, (p) => {
+          if (fim) return;
+          primeiro ||= desde();
+          if (!som && p.some((x) => x !== 0)) {
+            som = true;
+            window.clearTimeout(vigia);
+            if (reabriu) registrar("o microfone voltou depois de reabrir", `primeiro som em ${desde()}`);
+            reabriu = false;
+            if (!ouviu) { ouviu = true; aoSom(); }
+          }
+          // zeros antes do primeiro som não são fala: nem guarda
+          if (!ouviu) return;
+          pedacos.push(p);
+          aoPedaco?.(p.slice());
+        });
+      } catch (e) {
+        fluxo.getTracks().forEach((t) => t.stop());
+        throw e;
+      }
+      const tentarDeNovo = (motivo: string): boolean => {
+        if (reabriu) return false;
+        registrar("reabri o microfone", motivo);
+        reabriu = true;
+        window.clearTimeout(vigia);
+        captura?.fechar();
+        captura = null;
+        void abrir();
+        return true;
+      };
+      captura.trilha?.addEventListener("ended", () => {
+        if (fim || captura?.trilha !== fluxo.getAudioTracks()[0]) return;
+        const motivo = `a trilha acabou; aberto em ${abriu}`;
+        if (!tentarDeNovo(motivo)) desistir(new Error("ele foi desligado."), motivo);
+      });
+      vigia = window.setTimeout(() => {
+        if (fim || som) return;
+        const motivo = `aberto em ${abriu}; ${primeiro ? `primeiro áudio em ${primeiro}, só zeros` : "nenhum áudio"}`;
+        if (tentarDeNovo(motivo)) return;
+        if (primeiro && !ouviu) { registrar("microfone mudo", motivo); aoMudo(); }
+        else desistir(new Error("ele abriu, mas não mandou nenhum som. Confira o microfone nas configurações de som do sistema e tente de novo."), motivo);
+      }, ESPERA_SOM);
+    } catch (e) {
+      // só o nome do erro vai para o log: a mensagem pode citar o aparelho
+      desistir(e instanceof Error ? e : new Error(String(e)), `erro ${e instanceof Error ? e.name : "desconhecido"} em ${desde()}`);
+    }
+  };
+  // no WebKitGTK o primeiro pedido trava a tela enquanto o GStreamer sobe (de décimos a segundos): o "abrindo" tem de
+  // estar na tela antes
+  void telaPintada().then(() => { if (!fim) return abrir(); });
+
+  return {
+    parar: () => { encerrar(); return juntarAudio(pedacos); },
+    cancelar: encerrar,
+    niveis: (n) => captura?.niveis(n) ?? new Array(n).fill(0),
   };
 }
 

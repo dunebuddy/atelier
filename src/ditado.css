@@ -1,6 +1,7 @@
 /* Ditado: microfone, lista de modelos nas Configurações e o indicador na barra de status. */
 .ditado-botao.gravando { color: var(--t-red); background: color-mix(in srgb, var(--t-red) 18%, transparent); animation: ditado-pulsar 1.1s ease-in-out infinite; }
-.ditado-botao.transcrevendo { color: var(--acento); }
+.ditado-botao.transcrevendo, .ditado-botao.abrindo { color: var(--acento); }
+.ditado-botao.mudo { color: var(--t-red); }
 @keyframes ditado-pulsar { 50% { background: color-mix(in srgb, var(--t-red) 6%, transparent); } }
 .girando { animation: ditado-girar 1s linear infinite; }
 @keyframes ditado-girar { to { transform: rotate(360deg); } }
@@ -34,17 +35,20 @@
 /* enquanto grava: o aviso meio transparente no meio da parte de baixo da tela, com o espectro da voz */
 .ditado-aviso {
   position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 9000; pointer-events: none;
-  display: flex; align-items: center; gap: 12px; padding: 9px 16px 9px 14px; border-radius: 999px;
+  display: flex; flex-direction: column; align-items: center; gap: 5px; padding: 9px 18px 10px; border-radius: 22px;
   background: rgba(18, 18, 22, 0.72); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
   color: #f2f2f4; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.28); font-size: 12.5px;
   animation: ditado-aviso-entrar .16s ease-out;
 }
 @keyframes ditado-aviso-entrar { from { opacity: 0; transform: translate(-50%, 8px); } }
+.ditado-aviso-linha { display: flex; align-items: center; gap: 12px; }
+.ditado-aviso-teclas { display: flex; gap: 14px; font-size: 11.5px; color: rgba(242, 242, 244, 0.62); white-space: nowrap; }
 .ditado-aviso-ponto { width: 8px; height: 8px; border-radius: 50%; background: var(--t-red, #e5484d); flex: none; animation: ditado-pulsar-ponto 1.1s ease-in-out infinite; }
-.ditado-aviso.transcrevendo .ditado-aviso-ponto { background: var(--acento); animation: none; }
+.ditado-aviso:not(.gravando) .ditado-aviso-ponto { background: var(--acento); animation: none; }
+.ditado-aviso.mudo .ditado-aviso-ponto { background: var(--t-red, #e5484d); }
 @keyframes ditado-pulsar-ponto { 50% { opacity: .35; } }
 .ditado-espectro { width: 168px; height: 28px; color: #f2f2f4; display: block; }
-.ditado-aviso.transcrevendo .ditado-espectro { opacity: .5; }
+.ditado-aviso:not(.gravando) .ditado-espectro { opacity: .5; }
 .ditado-aviso-texto { color: rgba(242, 242, 244, 0.78); white-space: nowrap; }
 .ditado-aviso kbd { font: inherit; font-size: 11px; padding: 0 5px; border-radius: 4px; border: 1px solid rgba(255, 255, 255, 0.25); }
 
@@ -56,4 +60,3 @@
 .ditado-capa { position: absolute; overflow: hidden; pointer-events: none; }
 .ditado-capa > div { box-sizing: border-box; overflow-wrap: break-word; transform-origin: 0 0; }
 .ditado-vindo { opacity: .55; }
-.ditado-descarta { opacity: .6; }

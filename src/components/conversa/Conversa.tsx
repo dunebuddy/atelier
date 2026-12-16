@@ -1094,6 +1094,8 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
   const sugestoes = barra ? (() => {
     const q = barra[1].toLowerCase();
     const comeca = comandos.filter((c) => c.nome.toLowerCase().startsWith(q));
+    // o nome exato vem primeiro: quem digitou o comando inteiro não manda outro mais comprido
+    comeca.sort((a, b) => Number(b.nome.toLowerCase() === q) - Number(a.nome.toLowerCase() === q));
     return [...comeca, ...comandos.filter((c) => !comeca.includes(c) && c.nome.toLowerCase().includes(q))];
   })() : [];
   // "@": citar um arquivo da pasta ou um documento
@@ -1227,7 +1229,14 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
             if (e.key === "Escape") { e.preventDefault(); setSemMencao(true); return; }
           }
           if (sugestoes.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) { e.preventDefault(); setSel((s) => (s + (e.key === "ArrowDown" ? 1 : -1) + sugestoes.length) % sugestoes.length); return; }
-          if (sugestoes.length && e.key === "Tab") { e.preventDefault(); setRascunho(`/${sugestoes[sel].nome} `); return; }
+          if (sugestoes.length) {
+            // Enter manda o comando selecionado (não o que foi digitado pela metade); Tab, ou → no fim do texto, só copia
+            const nome = sugestoes[Math.min(sel, sugestoes.length - 1)].nome;
+            const semTecla = !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey;
+            const noFim = e.currentTarget.selectionStart === rascunho.length;
+            if (semTecla && (e.key === "Tab" || (e.key === "ArrowRight" && noFim))) { e.preventDefault(); setRascunho(`/${nome} `); return; }
+            if (semTecla && e.key === "Enter" && !e.nativeEvent.isComposing) { e.preventDefault(); enviar(`/${nome}`); setSel(0); return; }
+          }
           if (sugerida && (e.key === "Tab" || e.key === "ArrowRight") && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) { e.preventDefault(); aceitar(); return; }
           // ↑ com a caixa vazia: a última da fila volta para edição
           const ultima = e.key === "ArrowUp" && vazio && !e.shiftKey && !e.ctrlKey && !e.altKey ? meta.fila.filter((m) => !m.oculto).pop() : undefined;

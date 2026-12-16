@@ -1,0 +1,869 @@
+//! Quem acorda, quando começa e o que volta ao canal.
+
+use super::falar::Ouviu;
+use super::super::{banco as conversas, conexao, cortar, obter, viva_se_houver, Ator, Cmd};
+use super::{banco::{self, Agente, Canal}, tela, texto};
+use crate::db::{self, Erro, Res};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
+use std::time::{Duration, Instant};
+
+/// O que um agente pode fazer sem pedir. Quem é chamado por outro trabalha com a menor das duas: pedir a alguém não dá a
+/// ninguém uma permissão que não tem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Licenca {
+    Planeja,
+    Pede,
+    Yolo,
+}
+
+impl Licenca {
+    pub fn texto(self) -> &'static str {
+        match self { Licenca::Planeja => "planeja", Licenca::Pede => "pede", Licenca::Yolo => "yolo" }
+    }
+
+    pub fn de(s: &str) -> Licenca {
+        match s { "yolo" => Licenca::Yolo, "planeja" => Licenca::Planeja, _ => Licenca::Pede }
+    }
+}
+
+/// O que o chat pede ao ator de uma conversa.
+pub enum Pedido {
+    /// há um chamado para ela no banco
+    Chamado,
+    /// o Paulo parou ou encerrou este canal: para o turno, se é dele
+    Parar { canal: i64 },
+    /// o Paulo está escrevendo nesta conversa (`false`: apagou o texto)
+    Digitando(bool),
+}
+
+/// O que o ator guarda do chat.
+#[derive(Default)]
+pub struct NoAtor {
+    /// pode haver chamado no banco: o relógio procura
+    procurar: bool,
+    /// o chamado que o turno de agora atende
+    atual: Option<Atual>,
+    digitando: Option<Instant>,
+    /// os pedidos de ajuda desta conversa já foram conferidos com o canal, depois que ela abriu
+    conferiu: bool,
+    /// o que a tela do chat soube por último: a situação, as permissões que esperam o Paulo, o título e o agente
+    contado: (&'static str, Vec<usize>, String, String),
+}
+
+struct Atual {
+    entrega: texto::Entrega,
+    /// onde, nos eventos da conversa, o turno dele começa
+    inicio: usize,
+    /// até onde as permissões respondidas já foram ditas no canal
+    contadas: usize,
+    /// pediu ajuda ao Paulo: o que disser daqui até o fim do turno não vai para o canal
+    pediu: bool,
+}
+
+/// Enquanto o Paulo escreve numa conversa, o chamado espera, até este tempo sem tecla nova.
+const DIGITANDO: Duration = Duration::from_secs(120);
+
+/// O que disseram a esta conversa neste turno e no anterior: as mensagens, com quem as escreveu, e as perguntas que o Paulo
+/// respondeu. A lista de quem está no canal não vem aqui: estar nela não é alguém ter dito quem chamar.
+fn ouviu(eventos: &[Value]) -> Ouviu {
+    let (mut o, mut turnos) = (Ouviu::default(), 0);
+    for e in eventos.iter().rev() {
+        match e["tipo"].as_str() {
+            Some("pergunta") if !e["resposta"].is_null() => o.respondida(&escrito(&e["spec"]), &escrito(&e["resposta"])),
+            Some("usuario" | "chamado" | "retorno") => {
+                o.dito.push_str(&format!("{} {}\n", e["citados"], e["texto"].as_str().unwrap_or("")));
+                turnos += 1;
+                if turnos == 2 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    o
+}
+
+/// Os textos de um JSON, um por linha.
+fn escrito(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(l) => l.iter().map(escrito).collect::<Vec<_>>().join("\n"),
+        Value::Object(m) => m.values().map(escrito).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// O que o agente responde quando não tem nada a acrescentar.
+pub const CALADO: &str = "[nada a dizer]";
+
+// ---------- o que o Paulo faz ----------
+
+/// O agente deste endereço, se ainda dá para chamar: o endereço é de uma conversa só, e nunca passa a outra.
+pub fn chamavel(c: &Connection, bancada: &str, endereco: &str) -> Res<Agente> {
+    let mut a = banco::do_endereco(c, endereco)?;
+    if a.is_none() {
+        // uma conversa que ninguém listou ainda
+        tela::conhecer_todas(c, bancada)?;
+        a = banco::do_endereco(c, endereco)?;
+    }
+    let a = a.ok_or_else(|| Erro::Invalido(format!("{endereco} não existe")))?;
+    let apagada = || Erro::Invalido(format!("A conversa de {endereco} (\"{}\") foi apagada.", a.nome));
+    let l = conversas::ler(&tela::da_pasta(&a.bancada)?, a.conversa.ok_or_else(apagada)?).map_err(|e| if matches!(e, Erro::NaoEncontrado(_)) { apagada() } else { e })?;
+    // a pasta da bancada é outra, e o número também voltou
+    if l.criada_em != a.nascida {
+        return Err(apagada());
+    }
+    if l.arquivada {
+        return Err(Erro::Invalido(format!("\"{}\" está arquivada. Tire do arquivo para chamar.", banco::titulo(&l))));
+    }
+    banco::registrar(c, &a.bancada, &l)
+}
+
+fn do_canal(c: &Connection, bancada: &str, k: &Canal, endereco: &str) -> Res<Agente> {
+    let dentro = banco::membros(c, k.id)?.iter().any(|a| a.endereco == endereco);
+    let a = chamavel(c, bancada, endereco)?;
+    if !dentro && (k.especie != "geral" || a.bancada != bancada) {
+        return Err(Erro::Invalido(format!("{endereco} não está neste canal")));
+    }
+    Ok(a)
+}
+
+fn citados(l: &[Agente]) -> String {
+    let mut l: Vec<String> = l.iter().map(|a| format!("@{}", a.endereco)).collect();
+    match l.pop() {
+        Some(ultimo) if l.is_empty() => ultimo,
+        Some(ultimo) => format!("{} e {ultimo}", l.join(", ")),
+        None => String::new(),
+    }
+}
+
+/// Põe no canal quem ainda não está. Um canal é de uma bancada só enquanto os agentes não falam entre bancadas.
+fn por_no_canal(c: &Connection, bancada: &str, canal: i64, enderecos: &[String]) -> Res<Vec<Agente>> {
+    let dentro = banco::membros(c, canal)?;
+    if dentro.iter().any(|a| a.bancada != bancada) {
+        return Err(Erro::Invalido("este canal é de outra bancada".into()));
+    }
+    let mut novos: Vec<Agente> = vec![];
+    for e in enderecos {
+        let a = chamavel(c, bancada, e)?;
+        if a.bancada != bancada {
+            return Err(Erro::Invalido(format!("{e} não é desta bancada")));
+        }
+        if !dentro.iter().chain(&novos).any(|x| x.id == a.id) {
+            banco::entrar(c, canal, a.id)?;
+            novos.push(a);
+        }
+    }
+    Ok(novos)
+}
+
+/// O papel da conversa no chat; vazio, tira.
+pub fn papel(bancada: &str, l: &conversas::Linha, papel: &str) -> Res<()> {
+    if l.pai_id.is_some() {
+        return Err(Erro::Invalido("uma tarefa do orquestrador não tem papel no chat".into()));
+    }
+    let conn = conexao(bancada)?;
+    let fora = |n: i64| conversas::ler(&conn, n).map_or(true, |l| l.arquivada);
+    banco::com(|c| banco::definir_papel(c, &banco::registrar(c, bancada, l)?, papel, fora))?;
+    tela::agente_mudou(bancada, l.id);
+    Ok(())
+}
+
+pub fn criar(bancada: &str, nome: &str, assunto: &str, enderecos: &[String]) -> Res<i64> {
+    let nome = nome.trim();
+    if nome.is_empty() {
+        return Err(Erro::Invalido("o canal precisa de nome".into()));
+    }
+    let id = banco::com(|c| {
+        c.execute("INSERT INTO canais (especie, nome, assunto, criado_em) VALUES ('canal', ?, ?, ?)", params![nome, assunto.trim(), db::agora()])?;
+        let id = c.last_insert_rowid();
+        let novos = por_no_canal(c, bancada, id, enderecos)?;
+        let convidou = if novos.is_empty() { String::new() } else { format!(" e convidou {}", citados(&novos)) };
+        banco::dizer(c, id, "aviso", None, &format!("Você criou o canal{convidou}"))?;
+        Ok(id)
+    })?;
+    tela::canal_mudou(id);
+    Ok(id)
+}
+
+pub fn convidar(bancada: &str, canal: i64, enderecos: &[String]) -> Res<()> {
+    banco::com(|c| {
+        if banco::aberto(c, canal)?.especie != "canal" {
+            return Err(Erro::Invalido("só dá para convidar para um canal".into()));
+        }
+        let novos = por_no_canal(c, bancada, canal, enderecos)?;
+        if !novos.is_empty() {
+            banco::dizer(c, canal, "aviso", None, &format!("Você convidou {}", citados(&novos)))?;
+        }
+        Ok(())
+    })?;
+    tela::canal_mudou(canal);
+    Ok(())
+}
+
+pub fn tirar(canal: i64, endereco: &str) -> Res<()> {
+    let sai = banco::com(|c| {
+        if banco::aberto(c, canal)?.especie != "canal" {
+            return Err(Erro::Invalido("só dá para tirar alguém de um canal".into()));
+        }
+        let a = banco::membros(c, canal)?.into_iter().find(|a| a.endereco == endereco).ok_or_else(|| Erro::Invalido(format!("{endereco} não está neste canal")))?;
+        c.execute("UPDATE membros SET saiu_em = ? WHERE canal = ? AND agente = ?", params![db::agora(), canal, a.id])?;
+        banco::dizer(c, canal, "aviso", None, &format!("Você tirou @{} do canal", a.endereco))?;
+        desistir(c, canal, Some(a.id))?;
+        Ok(a)
+    })?;
+    interromper(canal, vec![sai]);
+    // ele podia ser o último que faltava responder, ou o que segurava a fila à espera do Paulo
+    cutucar(&[canal], true);
+    Ok(())
+}
+
+pub fn encerrar(canal: i64, conclusao: &str) -> Res<()> {
+    let conclusao = conclusao.trim();
+    if conclusao.is_empty() {
+        return Err(Erro::Invalido("diga em uma frase o que ficou decidido".into()));
+    }
+    let membros = banco::com(|c| {
+        if banco::aberto(c, canal)?.especie != "canal" {
+            return Err(Erro::Invalido("este não se encerra".into()));
+        }
+        c.execute("UPDATE canais SET encerrado_em = ?, conclusao = ? WHERE id = ?", params![db::agora(), conclusao, canal])?;
+        desistir(c, canal, None)?;
+        banco::membros(c, canal)
+    })?;
+    interromper(canal, membros);
+    Ok(())
+}
+
+/// O Paulo para a troca: quem trabalhava por causa dela para, e ninguém acorda com o que já chegou. Um agente não a
+/// recomeça sozinho (`falar`): só o Paulo, aqui ou na conversa dele.
+pub fn parar(canal: i64) -> Res<()> {
+    let membros = banco::com(|c| {
+        let membros = banco::membros(c, canal)?;
+        let trabalha = membros.iter().any(|a| tela::trabalha_em(a, canal));
+        if desistir(c, canal, None)? || trabalha {
+            banco::dizer(c, canal, "aviso", None, "Você parou a troca. Ninguém volta a trabalhar aqui até ser chamado")?;
+        }
+        c.execute("UPDATE canais SET parado = 1 WHERE id = ?", [canal])?;
+        Ok(membros)
+    })?;
+    interromper(canal, membros);
+    Ok(())
+}
+
+/// Fecha os chamados do canal (os de um agente só, se vier), e ninguém é acordado pelo que eles já responderam. O pedido
+/// de ajuda aberto continua esperando o Paulo. Devolve se havia algum.
+fn desistir(c: &Connection, canal: i64, so: Option<i64>) -> Res<bool> {
+    let dele = so.map(|a| format!(" AND h.agente = {a}")).unwrap_or_default();
+    let mut havia = !banco::fechar(c, &format!("m.canal = {canal}{dele}"), "parado", "")?.is_empty();
+    if so.is_none() {
+        havia |= c.execute("UPDATE chamados SET lida_em = ?1 WHERE lida_em IS NULL AND mensagem IN (SELECT id FROM mensagens WHERE autor IS NOT NULL AND canal = ?2)", params![db::agora(), canal])? > 0;
+        c.execute("UPDATE chamados SET lida_em = ? WHERE lida_em IS NULL AND devolve = ?", params![db::agora(), canal])?;
+    }
+    Ok(havia)
+}
+
+/// Para o turno de quem trabalhava por causa deste canal.
+fn interromper(canal: i64, quem: Vec<Agente>) {
+    tela::canal_mudou(canal);
+    for a in quem {
+        if let Some(v) = a.conversa.and_then(|n| viva_se_houver(&a.bancada, n)) {
+            let _ = v.cmd.send(Cmd::Chat(Pedido::Parar { canal }));
+        }
+    }
+}
+
+/// Avisa a conversa de que há o que ler; fechada, ela acorda.
+pub fn chamar(l: &[Agente]) {
+    for a in l {
+        let Some(n) = a.conversa else { continue };
+        if let Ok(v) = obter(&a.bancada, n) {
+            let _ = v.cmd.send(Cmd::Chat(Pedido::Chamado));
+        }
+    }
+}
+
+/// Acorda quem esperava respostas que chegaram nestes canais. `fila`: e quem tem chamado esperando neles (um canal que
+/// deixou de esperar o Paulo). Quem acorda confere no banco se já é hora.
+pub fn cutucar(canais: &[i64], fila: bool) {
+    let nestes = canais.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(",");
+    let na_fila = if fila { format!("OR a.id IN (SELECT h.agente FROM chamados h JOIN mensagens m ON m.id = h.mensagem WHERE h.estado = 'fila' AND m.canal IN ({nestes}))") } else { String::new() };
+    let l = banco::com(|c| banco::agentes(c, &format!(
+        "WHERE a.id IN (SELECT m.autor FROM chamados h JOIN mensagens m ON m.id = h.mensagem WHERE h.lida_em IS NULL AND h.terminou_em IS NOT NULL AND (m.canal IN ({nestes}) OR h.devolve IN ({nestes}))) {na_fila}"
+    ), []));
+    match l {
+        Ok(l) => chamar(&l),
+        Err(e) => eprintln!("atelier: chat, canais {nestes}: {e}"),
+    }
+}
+
+/// O Paulo fala no canal. `para`: quem a tela disse que ia acordar; vazio, ninguém. `todos`: escreveu @todos, e quem não foi
+/// citado pelo nome só acorda se está conectado. `responde`: o pedido de ajuda que a opção clicada responde; escrita, a fala
+/// responde a todos os abertos. Quem pediu acorda com ela.
+pub fn falar(bancada: &str, canal: i64, texto: &str, para: &[String], todos: bool, responde: Option<i64>) -> Res<i64> {
+    let texto = texto.trim();
+    if texto.is_empty() {
+        return Err(Erro::Invalido("mensagem vazia".into()));
+    }
+    let (id, chamados, respondeu) = banco::com(|c| {
+        let k = banco::aberto(c, canal)?;
+        let mut ajudas = banco::ajudas(c, canal)?;
+        if let Some(r) = responde {
+            ajudas.retain(|a| a.0 == r);
+            if ajudas.is_empty() {
+                return Err(Erro::Invalido("este pedido já foi respondido".into()));
+            }
+        }
+        let id = banco::dizer(c, canal, "fala", None, texto)?;
+        let mut chamados: Vec<Agente> = vec![];
+        for (ajuda, autor) in &ajudas {
+            c.execute("UPDATE mensagens SET resposta = ? WHERE id = ?", [id, *ajuda])?;
+            // arquivado no meio, não acorda; a resposta fica no canal
+            if let Ok(a) = chamavel(c, bancada, &banco::agente(c, *autor)?.endereco) {
+                chamados.push(a);
+            }
+        }
+        let citados = banco::enderecos(texto);
+        for e in para {
+            let a = do_canal(c, bancada, &k, e)?;
+            if !todos || citados.iter().any(|x| x.0 == e) || tela::conectado(&a) {
+                chamados.push(a);
+            }
+        }
+        chamados.sort_by_key(|a| a.id);
+        chamados.dedup_by_key(|a| a.id);
+        for a in &chamados {
+            banco::entrar(c, canal, a.id)?;
+            c.execute("INSERT INTO chamados (mensagem, agente) VALUES (?, ?)", [id, a.id])?;
+        }
+        Ok((id, chamados, !ajudas.is_empty()))
+    })?;
+    tela::disse(canal, id);
+    chamar(&chamados);
+    if respondeu {
+        cutucar(&[canal], true);
+    }
+    Ok(id)
+}
+
+/// O app fechou antes da resposta, e o Paulo chama de novo. `aviso`: a mensagem do canal que conta isso.
+pub fn de_novo(bancada: &str, canal: i64, aviso: i64) -> Res<()> {
+    let (a, avisos) = banco::com(|c| {
+        banco::aberto(c, canal)?;
+        let autor: Option<i64> = c.query_row("SELECT autor FROM mensagens WHERE id = ? AND canal = ?", [aviso, canal], |r| r.get(0)).optional()?.flatten();
+        let autor = match autor { Some(a) if banco::da_para_repetir(c, aviso)? => a, _ => return Err(Erro::Invalido("este chamado já foi refeito".into())) };
+        let a = chamavel(c, bancada, &banco::agente(c, autor)?.endereco)?;
+        let avisos: Vec<i64> = c.prepare("SELECT id FROM mensagens WHERE canal = ? AND autor = ? AND especie = 'aviso'")?.query_map([canal, a.id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let avisos = avisos.into_iter().filter(|m| banco::da_para_repetir(c, *m).unwrap_or(false)).collect::<Vec<_>>();
+        banco::repetir(c, canal, a.id)?;
+        Ok((a, avisos))
+    })?;
+    // o botão sai dos avisos
+    avisos.into_iter().for_each(|m| tela::disse(canal, m));
+    chamar(&[a]);
+    Ok(())
+}
+
+/// A conversa foi arquivada: sai do chat, e o que ela ainda ia responder não vem mais.
+pub fn conversa_arquivada(bancada: &str, conversa: i64) {
+    let r = banco::com(|c| {
+        let Some(a) = banco::da_conversa(c, bancada, conversa)? else { return Ok(None) };
+        Ok(Some((banco::fechar(c, &format!("h.agente = {}", a.id), "parado", "Você arquivou a conversa antes da resposta de")?, a)))
+    });
+    match r {
+        Ok(Some((canais, a))) => {
+            canais.iter().for_each(|k| interromper(*k, vec![a.clone()]));
+            cutucar(&canais, false);
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("atelier: chat, conversa {conversa} arquivada: {e}"),
+    }
+}
+
+/// A conversa foi apagada. O número dela pode voltar em outra; o endereço, não.
+pub fn conversa_apagada(bancada: &str, conversa: i64) {
+    let r = banco::com(|c| {
+        let Some(a) = banco::da_conversa(c, bancada, conversa)? else { return Ok(None) };
+        let canais = banco::soltar(c, &a)?;
+        Ok(Some((banco::agente(c, a.id)?, canais)))
+    });
+    match r {
+        Ok(Some((a, canais))) => {
+            tela::agente_saiu(&a);
+            canais.iter().copied().for_each(tela::canal_mudou);
+            cutucar(&canais, true);
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("atelier: chat, conversa {conversa} apagada: {e}"),
+    }
+}
+
+// ---------- o ator ----------
+
+/// Como um turno de chamado acaba.
+#[derive(Debug, PartialEq)]
+enum Fim {
+    Respondeu(String),
+    Calado,
+    Falhou(String),
+    /// uma mensagem do Paulo furou a vez: o chamado volta para a fila
+    Furado,
+    /// o Paulo parou a conversa
+    Parado,
+    /// pediu ajuda ao Paulo: quem o chamou continua esperando
+    Pediu,
+}
+
+/// `eventos`: os do turno. `furou`: foi interrompido por uma mensagem do Paulo.
+fn como_acabou(motivo: &str, eventos: &[Value], furou: bool) -> Fim {
+    let ultimo = |tipo: &str| eventos.iter().rev().find(|e| e["tipo"] == tipo && e["pai"].is_null()).and_then(|e| e["texto"].as_str()).unwrap_or("").trim().to_string();
+    let texto = ultimo("texto");
+    match motivo {
+        "cancelled" if furou => Fim::Furado,
+        "cancelled" => Fim::Parado,
+        "erro" => Fim::Falhou(ultimo("aviso")),
+        _ if texto == CALADO => Fim::Calado,
+        _ if !texto.is_empty() => Fim::Respondeu(texto),
+        "end_turn" => Fim::Calado,
+        _ => Fim::Falhou(ultimo("aviso")),
+    }
+}
+
+/// O que o Paulo respondeu a uma permissão; None se ela acabou sem resposta dele.
+fn permitiu(permissao: &Value) -> Option<bool> {
+    let o = permissao["opcoes"].as_array()?.iter().find(|o| o["id"] == permissao["resposta"])?;
+    Some(!o["tipo"].as_str().unwrap_or("").starts_with("reject"))
+}
+
+impl Ator {
+    pub(in super::super) fn em_chamado(&self) -> bool {
+        self.chat.atual.is_some()
+    }
+
+    /// O canal em que a última mensagem deste turno vai aparecer. None: ela fica na conversa, para o Paulo, mesmo que o turno
+    /// tenha começado com respostas de outros agentes.
+    pub(in super::super) fn responde_em(&self) -> Option<i64> {
+        self.chat.atual.as_ref()?.entrega.destino
+    }
+
+    /// O que este turno pode fazer: o que a conversa pode ou, chamada por outro agente, o que ele podia, se for menos.
+    pub(in super::super) fn licenca(&self) -> Licenca {
+        let dela = self.q(|q| if q.linha.estado["planejar"] == true { Licenca::Planeja } else if q.linha.yolo { Licenca::Yolo } else { Licenca::Pede });
+        self.chat.atual.as_ref().and_then(|a| a.entrega.licenca).map_or(dela, |l| l.min(dela))
+    }
+
+    /// A permissão com que o agente tem de estar aberto. A de planejar é um modo da sessão: não conta aqui.
+    pub(in super::super) fn com_yolo(&self) -> bool {
+        self.q(|q| q.linha.yolo) && self.chat.atual.as_ref().is_none_or(|a| a.entrega.licenca.is_none_or(|l| l == Licenca::Yolo))
+    }
+
+    pub(in super::super) async fn pedido_do_chat(&mut self, p: Pedido) {
+        match p {
+            Pedido::Chamado => self.chat.procurar = true,
+            Pedido::Parar { canal } => {
+                self.conferir_ajudas();
+                if self.chat.atual.as_ref().is_some_and(|a| a.entrega.canal == canal || a.entrega.destino == Some(canal)) {
+                    self.parar().await;
+                }
+            }
+            Pedido::Digitando(sim) => self.chat.digitando = sim.then(Instant::now),
+        }
+    }
+
+    /// A cada batida do relógio: conta à tela do chat se a situação mudou e, com a conversa parada, solta o próximo chamado.
+    pub(in super::super) async fn cuidar_do_chat(&mut self) {
+        if self.filha() {
+            return;
+        }
+        if !self.chat.conferiu {
+            self.chat.conferiu = true;
+            self.conferir_ajudas();
+        }
+        self.contar_situacao();
+        if self.turno.is_some() || self.q(|q| q.trabalhando || q.iniciando) {
+            return;
+        }
+        // o turno sumiu sem fim: o Paulo trocou o agente, voltou a conversa ou a encerrou no meio
+        if self.em_chamado() {
+            self.chamado_acabou("cancelled");
+        }
+        if !self.chat.procurar || !self.permissoes.is_empty() || !self.formularios.is_empty() || self.chat.digitando.is_some_and(|t| t.elapsed() < DIGITANDO) {
+            return;
+        }
+        // a ajuda que o Paulo acabou de responder já não é pergunta em aberto
+        self.conferir_ajudas();
+        let pergunta = self.q(|q| tela::pergunta_aberta(&q.eventos));
+        let (nascida, sessao) = self.q(|q| (q.linha.criada_em.clone(), q.linha.sessao.clone()));
+        // abrir com menos permissão fecha o agente, e com ele o que deixou rodando: o chamado espera aquilo acabar
+        let so_yolo = self.yolo_vivo && self.em_segundo_plano();
+        let entrega = match banco::com(|c| texto::proxima(c, &self.bancada, self.id, &nascida, sessao.as_deref(), pergunta, so_yolo)) {
+            Ok(Some(e)) => e,
+            Ok(None) => {
+                self.chat.procurar = so_yolo;
+                return;
+            }
+            Err(e) => {
+                self.chat.procurar = false;
+                eprintln!("atelier: chat, conversa {}: {e}", self.id);
+                return;
+            }
+        };
+        let (texto, evento) = (entrega.texto.clone(), entrega.evento.clone());
+        tela::canal_mudou(entrega.canal);
+        self.chat.atual = Some(Atual { entrega, inicio: self.q(|q| q.eventos.len()), contadas: 0, pediu: false });
+        self.enviar(texto, vec![], false, Some(evento)).await;
+        if self.turno.is_none() {
+            self.chamado_acabou("erro");
+        }
+        self.contar_situacao();
+    }
+
+    fn contar_situacao(&mut self) {
+        // a tarefa do orquestrador não está no chat
+        if self.filha() {
+            return;
+        }
+        self.contar_respostas();
+        let mut permissoes: Vec<usize> = self.permissoes.keys().copied().collect();
+        permissoes.sort();
+        let (titulo, agente) = self.q(|q| (q.linha.titulo.clone(), q.linha.agente.clone()));
+        let agora = (tela::situacao(&self.viva), permissoes, titulo, agente);
+        if agora != self.chat.contado {
+            self.chat.contado = agora;
+            tela::agente_mudou(&self.bancada, self.id);
+            if let Some(a) = &self.chat.atual {
+                canais_mudaram(&a.entrega);
+            }
+        }
+    }
+
+    /// O cartão de cada pedido de ajuda na conversa acompanha o do canal: respondido lá, ou sem efeito (encerrado, tirado).
+    fn conferir_ajudas(&mut self) {
+        let abertas: Vec<(usize, i64)> = self.q(|q| q.eventos.iter().enumerate().filter(|(_, e)| e["tipo"] == "pergunta" && e["resposta"].is_null()).filter_map(|(i, e)| Some((i, e["mensagem"].as_i64()?))).collect());
+        for (i, mensagem) in abertas {
+            if let Ok(Ok(fim)) = banco::com(|c| banco::fim_da_ajuda(c, mensagem)) {
+                self.mudar_evento(i, |e| e["resposta"] = serde_json::json!(fim.unwrap_or_default()));
+            }
+        }
+    }
+
+    /// `perguntar` num turno que responde num canal: a pergunta vai para lá, com o que o agente explicou antes dela, e a troca
+    /// espera o Paulo.
+    pub(in super::super) fn pedir_ajuda(&mut self, canal: i64, spec: Value) -> Result<Value, String> {
+        let Some(a) = &self.chat.atual else { return Err("este turno não é de um canal".into()) };
+        let (inicio, agente, ja_pediu) = (a.inicio, a.entrega.agente, a.pediu);
+        let antes = self.q(|q| q.eventos[inicio..].iter().rev().find(|e| e["tipo"] == "texto" && e["pai"].is_null()).and_then(|e| e["texto"].as_str()).unwrap_or("").trim().to_string());
+        let mut pergunta = spec["pergunta"].as_str().unwrap_or("").trim().to_string();
+        if let Some(d) = spec["detalhe"].as_str().filter(|d| !d.trim().is_empty()) {
+            pergunta.push_str(&format!("\n\n{d}"));
+        }
+        let (contexto, ajuda, titulo) = banco::com(|c| {
+            let k = banco::aberto(c, canal)?;
+            let contexto = if antes.is_empty() || ja_pediu { None } else { Some(banco::dizer(c, canal, "fala", Some(agente), &antes)?) };
+            let ajuda = banco::dizer(c, canal, "ajuda", Some(agente), &pergunta)?;
+            c.execute("UPDATE mensagens SET opcoes = ? WHERE id = ?", params![spec["opcoes"].as_array().map(|l| serde_json::json!(l).to_string()), ajuda])?;
+            Ok((contexto, ajuda, k.titulo().to_string()))
+        }).map_err(|e| e.to_string())?;
+        contexto.into_iter().chain([ajuda]).for_each(|m| tela::disse(canal, m));
+        if let Some(a) = &mut self.chat.atual {
+            a.pediu = true;
+        }
+        self.corrente = None;
+        let quem = self.agente_vivo.clone();
+        self.novo_evento(serde_json::json!({ "tipo": "pergunta", "agente": quem, "spec": spec, "resposta": null, "canal": canal, "nome": titulo, "mensagem": ajuda }));
+        self.mandar(serde_json::json!({ "op": "fim", "motivo": "pergunta", "chamado": true }));
+        Ok(serde_json::json!("Pedido de ajuda mostrado ao Paulo no canal. Encerre o turno agora e aguarde: o que você disser daqui em diante não vai para o canal, e a resposta dele acorda você."))
+    }
+
+    /// `chat` e `falar`: o agente desta conversa fala com os outros.
+    pub(in super::super) fn no_chat(&mut self, nome: &str, a: &Value) -> Result<Value, String> {
+        if self.filha() {
+            return Err("uma tarefa do orquestrador não participa do chat: devolva no relato o que precisa".into());
+        }
+        let linha = self.q(|q| q.linha.clone());
+        let r = match nome {
+            "chat" => super::falar::quem_esta(&self.bancada, &linha, a),
+            _ => super::falar::falar(&self.bancada, &linha, self.em_chamado(), self.responde_em(), self.licenca(), &self.q(|q| ouviu(&q.eventos)), a),
+        };
+        r.map(Value::String).map_err(|e| e.to_string())
+    }
+
+    /// As permissões que o Paulo respondeu, no canal ou na conversa, ficam ditas no canal do chamado.
+    fn contar_respostas(&mut self) {
+        let Some(a) = &self.chat.atual else { return };
+        let novas: Vec<(usize, bool, String)> = self.q(|q| {
+            q.eventos.iter().enumerate().skip(a.inicio.max(a.contadas)).filter(|(_, e)| e["tipo"] == "permissao")
+                .map_while(|(i, e)| permitiu(e).map(|sim| (i, sim, e["titulo"].as_str().unwrap_or("").to_string()))).collect()
+        });
+        let (canal, agente) = (a.entrega.destino.unwrap_or(a.entrega.canal), a.entrega.agente);
+        for (i, sim, titulo) in novas {
+            let verbo = if sim { "permitiu" } else { "não permitiu" };
+            if let Ok(m) = banco::com(|c| banco::dizer(c, canal, "aviso", None, &format!("Você {verbo} a @{}: {titulo}", banco::agente(c, agente)?.endereco))) {
+                tela::disse(canal, m);
+            }
+            if let Some(a) = &mut self.chat.atual {
+                a.contadas = i + 1;
+            }
+        }
+    }
+
+    /// O fim do turno passa na frente do que o agente disse logo antes dele: num chamado (a resposta do canal) e numa
+    /// tarefa do orquestrador (o relato), a última mensagem é o resultado, e tem de estar lida.
+    pub(in super::super) async fn ouvir_o_resto(&mut self) {
+        while self.em_chamado() || self.filha() {
+            let Some(Ok(e)) = self.entrada.as_mut().map(|r| r.try_recv()) else { return };
+            self.do_agente(e).await;
+        }
+    }
+
+    /// Acabou um turno. Se era de um chamado, a resposta vai para o canal. Depois de um Parar, a conversa não emenda um
+    /// chamado: ele espera o próximo turno dela, ou um chamado novo.
+    pub(in super::super) fn chamado_acabou(&mut self, motivo: &str) {
+        self.contar_situacao();
+        let furou = self.q(|q| q.fila.first().is_some_and(|m| m["empurrada"] == true));
+        // o Paulo parou a conversa: ela não espera mais as respostas que pediu
+        if motivo == "cancelled" && !furou {
+            let _ = banco::com(|c| Ok(c.execute(
+                "UPDATE chamados SET lida_em = ? WHERE lida_em IS NULL AND mensagem IN (SELECT m.id FROM mensagens m JOIN agentes a ON a.id = m.autor WHERE a.bancada = ? AND a.conversa = ?)",
+                params![db::agora(), self.bancada, self.id],
+            )?));
+        }
+        let Some(a) = self.chat.atual.take() else {
+            self.chat.procurar = motivo != "cancelled";
+            return;
+        };
+        let fim = match self.q(|q| como_acabou(motivo, q.eventos.get(a.inicio..).unwrap_or_default(), furou)) {
+            Fim::Respondeu(_) | Fim::Calado if a.pediu => Fim::Pediu,
+            f => f,
+        };
+        let licenca = a.entrega.licenca.map_or(self.licenca(), |l| l.min(self.licenca()));
+        let sessao = self.q(|q| q.linha.sessao.clone());
+        let chute = match (&fim, a.entrega.destino) {
+            (Fim::Respondeu(t), Some(d)) => citados_no_chute(&self.bancada, a.entrega.agente, d, t, &self.q(|q| ouviu(&q.eventos))),
+            _ => Ok(vec![]),
+        };
+        let valia = match chute.and_then(|chute| banco::com(|c| entregar(c, &a.entrega, &fim, &chute, licenca, sessao.as_deref()))) {
+            Ok(r) => {
+                if let Some((canal, m)) = r.mensagem {
+                    [Some(m), r.aviso].into_iter().flatten().for_each(|m| tela::disse(canal, m));
+                }
+                canais_mudaram(&a.entrega);
+                // o cartão na conversa leva à resposta no canal
+                if let (Fim::Respondeu(_), Some((_, m))) = (&fim, r.mensagem) {
+                    self.mudar_evento(a.inicio, |e| e["resposta"] = serde_json::json!(m));
+                }
+                chamar(&r.chamados);
+                let canais: Vec<i64> = [Some(a.entrega.canal), a.entrega.destino].into_iter().flatten().collect();
+                cutucar(&canais, false);
+                if r.falta {
+                    // um deles demora: passado o prazo, quem chamou acorda com o que houver
+                    tokio::spawn(async move {
+                        tokio::time::sleep(texto::PRAZO).await;
+                        let _ = tokio::task::spawn_blocking(move || cutucar(&canais, false)).await;
+                    });
+                }
+                r.valia
+            }
+            Err(e) => {
+                eprintln!("atelier: chat, resposta da conversa {}: {e}", self.id);
+                false
+            }
+        };
+        // parado pelo canal, os chamados dos outros canais seguem
+        self.chat.procurar = fim != Fim::Parado || !valia;
+    }
+}
+
+fn canais_mudaram(e: &texto::Entrega) {
+    tela::canal_mudou(e.canal);
+    if let Some(d) = e.destino.filter(|d| *d != e.canal) {
+        tela::canal_mudou(d);
+    }
+}
+
+/// O pedido de permissão é para usar o próprio chat? Num chamado ele passa sozinho: senão, falar ou pedir ajuda viraria outro
+/// pedido. O nome tem de ser só o da ferramenta: um comando com esse texto no meio não passa. `evento`: o da ferramenta que
+/// pede; o Antigravity só diz nele de que servidor ela é.
+pub fn do_chat(pedido: &Value, evento: &Value) -> bool {
+    let uma = |f: &str| matches!(f, "chat" | "falar" | "perguntar");
+    if evento["nome"] == "call_mcp_tool" {
+        let entrada: Value = evento["entrada"].as_str().and_then(|e| serde_json::from_str(e).ok()).unwrap_or_default();
+        return entrada["ServerName"] == "atelier-conversa" && entrada["ToolName"].as_str().is_some_and(uma);
+    }
+    pedido["kind"] != "execute" && [&pedido["name"], &pedido["_meta"]["claudeCode"]["toolName"], &pedido["title"]].into_iter().filter_map(Value::as_str).any(|n| {
+        let n = n.trim().trim_start_matches("Tool: ").trim_start_matches("mcp__").replace('-', "_");
+        n.strip_prefix("atelier_conversa").is_some_and(|f| uma(f.trim_start_matches(['_', '.', '/', ':'])))
+    })
+}
+
+#[derive(Default)]
+struct Entregue {
+    /// `false`: o canal já tinha desistido deste turno (Parar, encerrar), e nada foi publicado
+    valia: bool,
+    /// o canal e a mensagem que foi para ele
+    mensagem: Option<(i64, i64)>,
+    /// depois dela: quem foi citado e não foi chamado
+    aviso: Option<i64>,
+    /// quem a resposta citou
+    chamados: Vec<Agente>,
+    /// quem chamou ainda espera outros
+    falta: bool,
+}
+
+/// Grava como o turno acabou, publica a última mensagem e chama quem ela cita, menos os de `chute`.
+fn entregar(c: &Connection, e: &texto::Entrega, fim: &Fim, chute: &[i64], licenca: Licenca, sessao: Option<&str>) -> Res<Entregue> {
+    let em = |l: &[i64]| l.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let chamados = em(&e.chamados);
+    let valia = if e.chamados.is_empty() {
+        // acordou com respostas: vale enquanto o canal a que responde não foi parado
+        match e.destino { Some(d) => { let k = banco::canal(c, d)?; !k.parado && k.encerrado_em.is_none() } None => true }
+    } else {
+        c.query_row(&format!("SELECT COUNT(*) FROM chamados WHERE id IN ({chamados}) AND estado = 'lendo'"), [], |r| r.get::<_, i64>(0))? > 0
+    };
+    if !valia {
+        return Ok(Entregue::default());
+    }
+    if *fim == Fim::Furado {
+        c.execute(&format!("UPDATE chamados SET estado = 'fila' WHERE id IN ({chamados})"), [])?;
+        c.execute(&format!("UPDATE chamados SET lida_em = NULL WHERE id IN ({})", em(&e.respostas)), [])?;
+        return Ok(Entregue { valia, ..Default::default() });
+    }
+    if matches!(fim, Fim::Respondeu(_) | Fim::Calado | Fim::Pediu) {
+        e.lido(c, sessao)?;
+    }
+    let Some(destino) = e.destino else { return Ok(Entregue { valia, ..Default::default() }) };
+    let quem = format!("@{}", banco::agente(c, e.agente)?.endereco);
+    // chamou alguém para poder responder, e ainda espera: o que disse agora não é o fim
+    let espera = *fim == Fim::Pediu || c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM chamados h JOIN mensagens m ON m.id = h.mensagem WHERE m.autor = ? AND h.devolve = ? AND h.lida_em IS NULL AND h.estado IN ('fila', 'lendo', 'esperando'))",
+        [e.agente, destino], |r| r.get(0),
+    )?;
+    let (estado, mensagem) = match fim {
+        Fim::Respondeu(t) => ("respondido", Some(banco::dizer(c, destino, "fala", Some(e.agente), t)?)),
+        Fim::Calado => ("calado", None),
+        Fim::Pediu | Fim::Furado => ("esperando", None),
+        Fim::Falhou(m) => ("falhou", Some(banco::dizer(c, destino, "aviso", Some(e.agente), &format!("{quem} não conseguiu responder. {}", cortar(m, 500)))?)),
+        Fim::Parado => ("parado", Some(banco::dizer(c, destino, "aviso", None, &format!("Você parou {quem} antes da resposta"))?)),
+    };
+    let resposta = mensagem.filter(|_| matches!(fim, Fim::Respondeu(_)));
+    let (citados, em_duvida) = match (fim, resposta) {
+        (Fim::Respondeu(t), Some(m)) => citados_na_resposta(c, e, destino, m, t, chute, licenca)?,
+        _ => Default::default(),
+    };
+    let aviso = if em_duvida.is_empty() { None } else {
+        let quem = em_duvida.iter().map(|a| format!("@{}", a.endereco)).collect::<Vec<_>>().join(" e ");
+        let nao = if em_duvida.len() > 1 { "não foram chamados" } else { "não foi chamado" };
+        Some(banco::dizer(c, destino, "aviso", None, &format!("{quem} {nao}: há mais de um agente com esse nome. Para chamar, escreva @ e escolha na lista."))?)
+    };
+    let aberto = espera && matches!(estado, "respondido" | "calado" | "esperando");
+    c.execute(
+        &format!("UPDATE chamados SET estado = ?, resposta = ?, terminou_em = ? WHERE id IN ({chamados})"),
+        params![if aberto { "esperando" } else { estado }, resposta, (!aberto).then(db::agora)],
+    )?;
+    if !aberto {
+        // os que esperavam por este fim acabam juntos; calado, vale o que ele já tinha dito
+        c.execute(
+            "UPDATE chamados SET estado = IIF(?1 = 'calado' AND resposta IS NOT NULL, 'respondido', ?1), resposta = COALESCE(?2, resposta), terminou_em = ?3 \
+             WHERE agente = ?4 AND estado = 'esperando' AND mensagem IN (SELECT id FROM mensagens WHERE canal = ?5)",
+            params![estado, resposta, db::agora(), e.agente, destino],
+        )?;
+    }
+    // citado na resposta, quem chamou já acorda com ela: não acorda de novo
+    let (lidas, atendidas) = (em(&citados.iter().map(|a| a.id).collect::<Vec<_>>()), resposta.unwrap_or(0));
+    c.execute(&format!("UPDATE chamados SET lida_em = ? WHERE resposta = ? AND lida_em IS NULL AND estado <> 'esperando' AND mensagem IN (SELECT id FROM mensagens WHERE autor IN ({lidas}))"), params![db::agora(), atendidas])?;
+    let falta = c.query_row(
+        &format!("SELECT EXISTS (SELECT 1 FROM chamados h WHERE h.estado IN ('fila', 'lendo') AND h.mensagem IN (SELECT h.mensagem FROM chamados h JOIN mensagens m ON m.id = h.mensagem WHERE h.id IN ({chamados}) AND m.autor IS NOT NULL))"),
+        [], |r| r.get(0),
+    )?;
+    Ok(Entregue { valia, mensagem: mensagem.map(|m| (destino, m)), aviso, chamados: citados, falta })
+}
+
+/// Os que a resposta cita sem que ninguém tenha dito ao agente qual é, havendo outro de mesmo nome: a mesma regra de `falar`.
+fn citados_no_chute(bancada: &str, agente: i64, canal: i64, texto: &str, ouviu: &Ouviu) -> Res<Vec<i64>> {
+    let (eu, citados) = banco::com(|c| {
+        let citados = banco::enderecos(texto).into_iter().filter_map(|(e, _)| banco::do_endereco(c, e).transpose()).collect::<Res<Vec<_>>>()?;
+        Ok((banco::agente(c, agente)?, citados))
+    })?;
+    let mut l = vec![];
+    for a in citados {
+        if !super::falar::no_chute(bancada, &eu, Some(canal), ouviu, &a)?.is_empty() {
+            l.push(a.id);
+        }
+    }
+    Ok(l)
+}
+
+/// Quem a resposta cita e está no canal é chamado por ela. O resto é só menção: a resposta já foi dita, e não há a quem recusar.
+/// Devolve os chamados e os que, citados no chute, não foram.
+fn citados_na_resposta(c: &Connection, e: &texto::Entrega, canal: i64, mensagem: i64, texto: &str, chute: &[i64], licenca: Licenca) -> Res<(Vec<Agente>, Vec<Agente>)> {
+    let eu = banco::agente(c, e.agente)?;
+    let membros = banco::membros(c, canal)?;
+    let (mut l, mut em_duvida): (Vec<Agente>, Vec<Agente>) = Default::default();
+    for (endereco, _) in banco::enderecos(texto) {
+        if endereco == eu.endereco || !membros.iter().any(|a| a.endereco == endereco && a.bancada == eu.bancada) || l.iter().chain(&em_duvida).any(|a| a.endereco == endereco) {
+            continue;
+        }
+        let Ok(a) = chamavel(c, &eu.bancada, endereco) else { continue };
+        if chute.contains(&a.id) {
+            em_duvida.push(a);
+        } else {
+            chamado_de_agente(c, mensagem, a.id, Some(canal), licenca)?;
+            l.push(a);
+        }
+    }
+    Ok((l, em_duvida))
+}
+
+pub fn chamado_de_agente(c: &Connection, mensagem: i64, agente: i64, devolve: Option<i64>, licenca: Licenca) -> Res<()> {
+    c.execute("INSERT INTO chamados (mensagem, agente, devolve, licenca) VALUES (?, ?, ?, ?)", params![mensagem, agente, devolve, licenca.texto()])?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn o_que_vai_para_o_canal() {
+        let t = |s: &str| json!({ "tipo": "texto", "texto": s });
+        let turno = [json!({ "tipo": "chamado", "texto": "oi" }), t("vou ver"), json!({ "tipo": "ferramenta" }), t(" pronto "), json!({ "tipo": "texto", "texto": "de um subagente", "pai": "x" })];
+        assert_eq!(como_acabou("end_turn", &turno, false), Fim::Respondeu("pronto".into()), "só a última mensagem");
+        assert_eq!(como_acabou("end_turn", &[t(CALADO)], false), Fim::Calado);
+        assert_eq!(como_acabou("end_turn", &[], false), Fim::Calado);
+        assert_eq!(como_acabou("max_tokens", &turno, false), Fim::Respondeu("pronto".into()));
+        assert_eq!(como_acabou("refusal", &[json!({ "tipo": "aviso", "texto": "recusou" })], false), Fim::Falhou("recusou".into()));
+        assert_eq!(como_acabou("erro", &[t("comecei"), json!({ "tipo": "aviso", "texto": "caiu" })], false), Fim::Falhou("caiu".into()));
+        assert_eq!(como_acabou("cancelled", &turno, true), Fim::Furado);
+        assert_eq!(como_acabou("cancelled", &turno, false), Fim::Parado);
+    }
+
+    #[test]
+    fn so_as_ferramentas_do_chat_passam_sozinhas() {
+        let do_chat = |p: &Value| super::do_chat(p, &Value::Null);
+        for t in ["mcp__atelier-conversa__falar", "atelier-conversa.perguntar", "Tool: atelier-conversa/chat"] {
+            assert!(do_chat(&json!({ "title": t })), "{t}");
+        }
+        for t in ["mcp__atelier-conversa__mostrar", "mcp__atelier__falar", "atelier-conversa.falar; rm -rf x", "git push # atelier-conversa.falar"] {
+            assert!(!do_chat(&json!({ "title": t })), "{t}");
+        }
+        assert!(!do_chat(&json!({ "title": "atelier-conversa.falar", "kind": "execute" })));
+        assert!(do_chat(&json!({ "title": "Falar", "_meta": { "claudeCode": { "toolName": "mcp__atelier-conversa__falar" } } })));
+        // o Antigravity: o pedido só tem o título, e o servidor está na entrada da ferramenta
+        let agy = |nome: &str, entrada: Value| super::do_chat(&json!({ "title": "MCP Tool falar", "kind": "execute" }), &json!({ "nome": nome, "entrada": entrada.to_string() }));
+        assert!(agy("call_mcp_tool", json!({ "ServerName": "atelier-conversa", "ToolName": "falar", "Arguments": {} })));
+        assert!(!agy("call_mcp_tool", json!({ "ServerName": "outro", "ToolName": "falar" })));
+        assert!(!agy("call_mcp_tool", json!({ "ServerName": "atelier-conversa", "ToolName": "mostrar" })));
+        assert!(!agy("run_command", json!({ "ServerName": "atelier-conversa", "ToolName": "falar", "CommandLine": "rm -rf x" })));
+    }
+
+    #[test]
+    fn a_menor_licenca() {
+        assert_eq!(Licenca::Yolo.min(Licenca::Pede), Licenca::Pede);
+        assert_eq!(Licenca::Pede.min(Licenca::Planeja), Licenca::Planeja);
+        for l in [Licenca::Yolo, Licenca::Pede, Licenca::Planeja] {
+            assert_eq!(Licenca::de(l.texto()), l);
+        }
+    }
+}

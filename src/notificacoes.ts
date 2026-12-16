@@ -20,6 +20,8 @@ export interface Notificacao {
   rota?: Rota;
   /** clicar vai até este agente (a sessão do terminal dele): o workspace dele, com o foco no terminal */
   agente?: number;
+  /** clicar abre o chat neste canal, nesta mensagem; sem ela, no fim */
+  canal?: { id: number; mensagem?: number };
   /** clicar abre os pedidos que os agentes não souberam atender */
   pedidos?: boolean;
   /** "Desfazer" (só enquanto o app está aberto; não vai para o histórico guardado) */
@@ -92,6 +94,17 @@ export function marcarLida(id: number) {
   lista = lista.map((n) => (n.id === id ? { ...n, lida: true } : n));
   salvar();
 }
+
+/** O Paulo está vendo de onde estes avisos vieram: estão lidos, e os toasts deles saem da tela. */
+function vistas(serve: (n: Notificacao) => boolean) {
+  if (lista.some((n) => serve(n) && !n.lida)) {
+    lista = lista.map((n) => (serve(n) ? { ...n, lida: true } : n));
+    salvar();
+  }
+  window.dispatchEvent(new CustomEvent("atelier:notificacoes-vistas", { detail: serve }));
+}
+export const conversaVista = (id: number) => vistas((n) => n.rota?.v === "conversa" && n.rota.id === id);
+export const canalVisto = (id: number) => vistas((n) => n.canal?.id === id);
 
 export function marcarTodasLidas() {
   if (!lista.some((n) => !n.lida)) return;

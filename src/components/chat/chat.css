@@ -1,0 +1,181 @@
+/* O chat dos agentes. Só o que o conversa.css e o styles.css não têm; prefixo ch-. */
+
+.ch-vao { flex: 1; }
+.ch-nada { margin: 0; padding: 6px 8px; font-size: 12px; color: var(--texto-3); }
+
+/* quem é: selo, papel e bancada, sempre juntos */
+.ch-quem { display: inline-flex; align-items: center; gap: 5px; min-width: 0; white-space: nowrap; vertical-align: bottom; }
+.ch-quem b { font-weight: 600; color: var(--texto); overflow: hidden; text-overflow: ellipsis; }
+.ch-bancada { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; font-size: 12px; font-weight: 400; color: var(--texto-2); white-space: nowrap; }
+.ch-bancada .bancada-icone { width: 15px; height: 15px; border-radius: 4.5px; font-size: 9.5px; line-height: 1; }
+.ch-estado { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--texto-3); }
+.ch-estado.esperando { color: var(--t-orange); }
+.ch-estado.trabalhando { color: var(--texto-2); }
+
+/* sinal discreto na lista */
+.ch-sinal { width: 7px; height: 7px; border-radius: 50%; background: var(--acento); flex-shrink: 0; }
+/* alguém parou e espera o Paulo: o único sinal com palavra e fundo cheio */
+.ch-espera { flex-shrink: 0; padding: 1px 7px; border-radius: 99px; background: var(--t-orange); color: var(--bg); font-size: 11px; font-weight: 650; line-height: 16px; }
+/* conversa longa: seguem trabalhando, é só para o Paulo saber */
+.ch-exclama { display: inline-flex; flex-shrink: 0; color: var(--t-yellow); }
+
+/* a lista de canais */
+.ch-tela { position: relative; }
+.ch-lista .cv-lista-cab b { font-family: "Fraunces Variable", "Atelier Emoji", Georgia, serif; font-size: 15px; font-weight: 600; }
+.ch-item > svg { flex-shrink: 0; color: var(--texto-3); }
+.ch-item.novo .titulo { color: var(--texto); font-weight: 600; }
+/* entre dois agentes: o assunto, e quem conversa embaixo */
+.ch-assunto { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.ch-assunto .titulo { flex: none; }
+.ch-dupla { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; font-weight: 400; color: var(--texto-3); white-space: nowrap; }
+/* cada um ocupa o que precisa; sem espaço, só o nome comprido é cortado, e o curto fica inteiro */
+.ch-dupla > span { display: flex; align-items: center; gap: 5px; flex: 1 1 0; min-width: 0; max-width: max-content; }
+.ch-dupla > span > span:last-child { overflow: hidden; text-overflow: ellipsis; }
+.ch-dupla i { font-style: normal; }
+.ch-dupla:not(.curta) > span > span:last-child { color: var(--texto-2); font-weight: 550; }
+.ch-dupla .ch-bancada { color: var(--texto-3); }
+.ch-dupla.curta .ch-bancada { font-size: 0; gap: 0; }
+
+/* o cabeçalho do canal */
+.ch-cab .cv-titulo.direta { flex: 1; }
+.ch-cab .cv-titulo.direta + .ch-vao { display: none; }
+.ch-cab { min-height: 53px; container-type: inline-size; }
+.ch-total { display: inline-flex; flex-shrink: 0; align-items: center; gap: 4px; margin-right: 4px; font-size: 12px; color: var(--texto-3); }
+/* sem espaço, o total sai primeiro; depois, a palavra do botão */
+@container (max-width: 460px) { .ch-total { display: none; } }
+@container (max-width: 400px) { .ch-some { display: none; } .ch-cab .ch-dupla .ch-bancada { font-size: 0; gap: 0; } }
+.ch-cab .btn { flex-shrink: 0; }
+.ch-cab .cv-titulo b { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.ch-cab .cv-titulo b > svg { flex-shrink: 0; }
+.ch-cab .cv-titulo b > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ch-cab .cv-titulo .cv-fraco > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ch-ligado { background: var(--ativo); color: var(--texto); }
+
+/* o fio */
+.ch-fio { gap: 16px; max-width: 860px; margin: 0 auto; }
+.ch-fala { display: grid; grid-template-columns: 24px minmax(0, 1fr); gap: 11px; border-radius: 10px; }
+.ch-fala-selo { align-self: start; border-radius: 6px; }
+.ch-fala header { display: flex; align-items: center; gap: 8px; margin-bottom: 2px; }
+.ch-fala header > button { font-weight: 600; text-align: left; }
+.ch-fala header > button:hover { text-decoration: underline; }
+.ch-fala header .cv-hora { margin-left: 2px; }
+.ch-tela .cvr { margin-left: 0; }
+.ch-minha { margin-top: 0; gap: 4px; }
+.ch-minha .cv-balao { white-space: normal; padding: 8px 14px; }
+.ch-para { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--texto-3); }
+.ch-para .cv-hora { margin-left: 4px; }
+/* os nomes citados no texto: abrem a ficha do agente */
+.ch-texto .cvr a[href^="atelier://agente/"] { color: var(--texto) !important; font-weight: 600; text-decoration: none; background: var(--acento-suave); border-radius: 5px; padding: 0 5px; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+.ch-aviso { align-self: center; display: flex; align-items: center; gap: 6px; max-width: 100%; font-size: 12.5px; line-height: 1.7; color: var(--texto-3); text-align: center; }
+.ch-aviso b { font-weight: 550; color: var(--texto-2); }
+.ch-aviso .ch-bancada { color: var(--texto-3); }
+.ch-vazio { align-self: center; margin: auto; padding: 24px; font-size: 13px; color: var(--texto-3); text-align: center; }
+.ch-antes { align-self: center; }
+.ch-escrevendo > span:not(.ch-quem, .cv-pontinhos) { font-size: 12.5px; color: var(--texto-3); }
+.ch-escrevendo > span.ch-estado.esperando { color: var(--t-orange); }
+.ch-escrevendo { display: flex; align-items: center; gap: 9px; font-size: 13px; }
+.ch-foco { animation: ch-foco 2.4s ease-out; }
+@keyframes ch-foco { 0%, 45% { background: var(--acento-suave); box-shadow: 0 0 0 8px var(--acento-suave); } }
+
+/* o que espera o Paulo */
+.ch-cartao { border: 1px solid var(--borda-forte); border-radius: 12px; background: var(--bg-elev); padding: 12px 14px; font-size: 13.5px; }
+.ch-cartao header { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ch-cartao header > svg { color: var(--t-orange); flex-shrink: 0; }
+.ch-cartao p { margin: 6px 0 0; color: var(--texto-2); }
+.ch-cartao pre { margin: 8px 0 0; padding: 7px 10px; border-radius: 8px; background: var(--codigo); font: 12.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.ch-plano { margin-top: 8px; max-height: 340px; overflow-y: auto; }
+.ch-cartao footer { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+.ch-direita { margin-left: auto; }
+.ch-ajuda.aberta { border-color: var(--t-orange); }
+.ch-ajuda:not(.aberta) { background: none; border-color: var(--borda); }
+.ch-ajuda:not(.aberta) header > svg { color: var(--texto-3); }
+.ch-ajuda header .cv-hora { margin-left: auto; }
+.ch-ajuda .ch-texto { margin-top: 6px; color: var(--texto-2); }
+.ch-ajuda.aberta .ch-texto { color: var(--texto); }
+.ch-ajuda small { display: block; margin-top: 10px; font-size: 12px; color: var(--texto-3); }
+/* na conversa do agente, alinhado ao que ele diz */
+.cv-bloco .ch-ajuda { margin-left: 29px; }
+.cv-bloco .ch-ajuda .cvr { margin-left: 0; }
+.ch-opcoes { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.ch-opcoes .cv-opcao { align-items: center; border-color: var(--borda-forte); }
+
+.ch-conclusao { display: flex; gap: 11px; padding: 13px 15px; border-radius: 12px; background: var(--c-green); }
+.ch-conclusao > svg { flex-shrink: 0; margin-top: 2px; color: var(--t-green); }
+.ch-conclusao p { margin: 0 0 4px; font-size: 14.5px; line-height: 1.5; }
+.ch-conclusao small { font-size: 12px; color: var(--texto-2); }
+.ch-so-leitura { margin: 0; padding: 12px 20px 14px; text-align: center; font-size: 12.5px; color: var(--texto-3); border-top: 1px solid var(--borda); }
+
+.ch-caiu { margin: 0; padding: 6px 20px; text-align: center; font-size: 12.5px; color: var(--t-orange); }
+
+/* escrever */
+.ch-base { max-width: 860px; margin: 0 auto; }
+.ch-acorda { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; min-height: 30px; padding: 0 4px 6px; font-size: 12.5px; color: var(--texto-3); }
+.ch-acorda > button { display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; border-radius: 99px; background: var(--hover); color: var(--texto-2); }
+.ch-chamado { display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px; border-radius: 99px; background: var(--hover); }
+.ch-chamado > button { display: grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; color: var(--texto-3); }
+.ch-chamado > button:hover { background: var(--hover); color: var(--texto); }
+/* o @ que não deu em ninguém, ou em mais de um */
+.ch-duvida { display: inline-flex; align-items: center; gap: 5px; color: var(--t-orange); }
+.ch-duvida button { color: var(--texto); text-decoration: underline; text-underline-offset: 2px; }
+.ch-nomes button { align-items: center; }
+.ch-nomes em { margin-left: auto; font-style: normal; color: var(--texto-3); white-space: nowrap; }
+.ch-nomes small { min-width: 0; font-size: 12px; color: var(--texto-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ch-nomes button > b { font-weight: 600; }
+.ch-nomes .ch-quem .bancada-icone { color: var(--acento-texto); }
+
+/* quem está aqui */
+.ch-membros { width: 236px; gap: 14px; }
+.ch-membros-cab { display: flex; align-items: center; gap: 4px; min-height: 28px; padding: 0 0 0 8px; }
+.ch-membros-cab b { margin-right: auto; font-size: 13px; }
+.ch-membros h4 { margin: 0 0 4px; padding: 0 8px; }
+.ch-membro { display: flex; align-items: flex-start; gap: 9px; width: 100%; padding: 6px 8px; border-radius: 8px; text-align: left; }
+.ch-membro:hover { background: var(--hover); }
+.ch-membro > span:last-child { display: flex; flex-direction: column; min-width: 0; line-height: 1.35; }
+.ch-membro b { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ch-membros > .ch-nada:last-child { margin-top: auto; }
+.ch-fechadas { display: flex; flex-direction: column; gap: 8px; }
+.ch-cortina { position: absolute; inset: 0; z-index: 25; display: flex; background: rgb(0 0 0 / .3); }
+.ch-cortina > .ch-membros { margin-left: auto; width: 270px; }
+
+/* a ficha do agente */
+.ch-ficha { display: flex; flex-direction: column; gap: 10px; padding: 8px 8px 6px; }
+.ch-ficha-topo { display: flex; gap: 10px; align-items: flex-start; }
+.ch-ficha-topo > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; line-height: 1.35; }
+.ch-ficha-topo > div > span { display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--texto-3); }
+.ch-papel { display: flex; flex-direction: column; gap: 4px; }
+.ch-papel label { font-size: 12px; color: var(--texto-2); }
+.ch-papel > div { display: flex; gap: 6px; }
+.ch-papel .campo { margin: 0; }
+.ch-papel small { font-size: 11.5px; color: var(--texto-3); }
+
+/* janelinhas */
+.ch-dialogo { width: min(480px, 92vw); gap: 14px; padding: 16px 18px; }
+.ch-dialogo footer { display: flex; justify-content: flex-end; gap: 6px; }
+.ch-dialogo textarea { resize: vertical; }
+.ch-campo { display: flex; flex-direction: column; gap: 5px; min-height: 0; }
+.ch-campo > span { font-size: 12.5px; color: var(--texto-2); }
+.ch-escolher { display: grid; gap: 10px; max-height: 300px; overflow-y: auto; border: 1px solid var(--borda); border-radius: 10px; padding: 10px 8px; }
+.ch-escolher fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+.ch-escolher legend { padding: 0 6px 3px; }
+.ch-escolher label { display: flex; align-items: center; gap: 8px; padding: 5px 6px; border-radius: 7px; font-size: 13px; cursor: pointer; }
+.ch-escolher label:hover { background: var(--hover); }
+.ch-escolher input { accent-color: var(--acento); margin: 0; flex-shrink: 0; }
+.ch-escolher b { font-weight: 600; white-space: nowrap; }
+.ch-escolher label .ch-estado { margin-left: auto; flex-shrink: 0; }
+.ch-escolher label > span:not(.ch-estado) { color: var(--texto-3); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+
+/* na conversa do agente: o chamado do chat */
+.ch-recado { border: 1px solid var(--borda); border-radius: 12px; background: var(--bg-fundo); padding: 8px 12px 10px; margin-top: 6px; }
+.ch-recado > div > button { display: flex; align-items: center; gap: 7px; width: 100%; font-size: 12.5px; text-align: left; min-width: 0; }
+.ch-recado > div > button > svg { flex-shrink: 0; color: var(--texto-3); }
+.ch-recado > div > button > span:not(.ch-quem) { color: var(--texto-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ch-recado .cv-hora { margin-left: auto; }
+.ch-seta { transition: transform .15s; }
+.ch-recado.aberto .ch-seta { transform: rotate(180deg); }
+.ch-recado p { margin: 4px 0 0 22px; font-size: 13px; color: var(--texto-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ch-recado.aberto p { white-space: normal; color: var(--texto); }
+.ch-recado > .btn { margin: 6px 0 0 14px; }
+.ch-publicada { display: inline-flex; align-items: center; gap: 5px; align-self: flex-start; margin-left: 29px; font-size: 12px; color: var(--texto-3); }
+.ch-publicada:hover { color: var(--texto); text-decoration: underline; }
+
+:is(.ch-tela, .ch-dialogo, .ch-ficha) button:focus-visible, .ch-tela .cv-rolagem:focus-visible { outline: 2px solid var(--acento); outline-offset: -2px; }

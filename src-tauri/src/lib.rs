@@ -204,7 +204,8 @@ fn rotulo_da_bancada(caminho: &str) -> String {
 }
 
 /// Abre a bancada numa janela nova (ou traz para a frente a que já está com ela). A janela principal é a da bancada
-/// ativa: pedir a ativa só traz a principal. `abrir` (código de documento) é aberto quando a janela carrega.
+/// ativa: pedir a ativa só traz a principal. `abrir` (código de documento, ou `conversa/<número>`) é aberto quando a
+/// janela carrega.
 // Criar janela num comando síncrono trava o WebView2 no Windows (a janela nova fica branca e nada fecha): os
 // comandos que abrem janela são `async`.
 #[tauri::command]
@@ -228,7 +229,7 @@ fn abrir_bancada_em_janela(app: tauri::AppHandle, caminho: String, nome: String,
             let _ = w.set_focus();
         }
         if let Some(c) = abrir {
-            let _ = w.emit("atelier:link", format!("atelier://doc/{c}"));
+            let _ = w.emit("atelier:link", if c.starts_with("conversa/") { format!("atelier://{c}") } else { format!("atelier://doc/{c}") });
         }
         return Ok(());
     }

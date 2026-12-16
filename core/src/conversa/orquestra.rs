@@ -338,6 +338,7 @@ fn despachar(bancada: &str, pai: &banco::Linha, a: &Value) -> Result<Value, Stri
     ).map_err(erro)?;
     let tid = tx.last_insert_rowid();
     tx.commit().map_err(erro)?;
+    fechar(bancada, filha);
     avisar_pai(bancada, pai.id, None);
     andar(bancada);
     let estado: String = conn.query_row("SELECT estado FROM conversa_tarefas WHERE id = ?", [tid], |r| r.get(0)).map_err(erro)?;
@@ -401,8 +402,9 @@ pub fn parar_todas(bancada: &str, conn: &Connection, pai: i64, desde: Option<usi
     }
 }
 
-/// Tira da memória a conversa de uma tarefa (a dela vai ser apagada).
-fn fechar(bancada: &str, conversa: i64) {
+/// Tira da memória uma conversa que vai ser apagada, ou a que tinha este número antes (a pasta da bancada foi trocada por
+/// outra): a nova não pode cair nela.
+pub fn fechar(bancada: &str, conversa: i64) {
     if let Some(v) = VIVAS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(super::chave(bancada), conversa)) {
         let _ = v.cmd.send(Cmd::Fechar);
     }

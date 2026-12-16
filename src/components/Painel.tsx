@@ -1,6 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { ExternalLink, Globe, MessageSquare, Undo2,
+import { ExternalLink, Globe, MessageSquare, MessagesSquare, Undo2,
 } from "lucide-react";
 import { destacarEmJanela, devolverAba, ROTA_SOLTA } from "./JanelaSolta";
 import { Site } from "./Site";
@@ -22,6 +22,7 @@ import { ArvoreArquivos, Explorador } from "./Explorador";
 import { Lixeira } from "./Lixeira";
 import { PaginaItem } from "./PaginaItem";
 import { BotaoTerminal, TerminalJanela } from "./Terminal";
+import { Chat } from "./chat/Chat";
 import { ConversaJanela } from "./conversa/Conversa";
 import { BotaoConversa } from "./conversa/Botao";
 import { itemDa } from "../workspaces";
@@ -104,6 +105,7 @@ function IconeJanela({ j }: { j: Janela }) {
   if (r.v === "pastas") return <FolderTree size={13} />;
   if (r.v === "site") return <Globe size={13} />;
   if (r.v === "conversa") return <IconeConversa id={r.id} />;
+  if (r.v === "chat") return <MessagesSquare size={13} />;
   return <span className="j-emoji">{j.icone ?? "·"}</span>;
 }
 
@@ -744,6 +746,7 @@ const Conteudo = memo(function Conteudo({ j, ctx, visivel, mudar }: { j: Janela;
     else if (r.v === "consulta") rotular({ titulo: r.titulo, icone: r.icone ?? "🔗", tipo_id: null });
     else if (r.v === "lixeira") rotular({ titulo: "Lixeira", icone: "🗑️", tipo_id: null });
     else if (r.v === "cofre") rotular({ titulo: "Cofre", icone: "🔒", tipo_id: null });
+    else if (r.v === "chat") rotular({ titulo: "Chat", tipo_id: null });
     else if (r.v === "sql") rotular({ titulo: "Consulta", icone: "🔎", tipo_id: null });
     else if (tipoConfig) rotular({ titulo: `Tipo: ${tipoConfig.nome}`, icone: tipoConfig.icone, tipo_id: null });
     else if (r.v === "terminal") rotular({ titulo: r.titulo ?? "terminal", tipo_id: null });
@@ -844,6 +847,8 @@ const Conteudo = memo(function Conteudo({ j, ctx, visivel, mudar }: { j: Janela;
           fechar={() => mudar((s) => P.fechar(s, j.id))}
         />
       );
+    case "chat":
+      return <Chat visivel={visivel} />;
     case "arquivos":
       return <Explorador key={r.raiz + (r.arquivo ?? "")} raiz={r.raiz} arquivo={r.arquivo} titulo={r.titulo} />;
     default:

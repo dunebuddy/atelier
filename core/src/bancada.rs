@@ -275,7 +275,7 @@ pub fn pasta_atelier() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| ".".into()).join("atelier")
 }
 
-fn arquivo_config() -> PathBuf {
+pub fn arquivo_config() -> PathBuf {
     pasta_atelier().join("config.toml")
 }
 

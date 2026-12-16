@@ -11,6 +11,7 @@ import {
   notificacoes, notificar, Posicao, viraToast,
 } from "../notificacoes";
 import { EstadoAgente } from "../agentes";
+import { irAoCanal } from "./chat/estado";
 
 /** O "desfazer" do toast que está na tela (o Ctrl+Z do app usa). */
 let desfazerNaTela: (() => void) | null = null;
@@ -139,9 +140,14 @@ export function PilhaDeAvisos() {
       if (pausada.current) resta.current.set(n.id, duracao(n));
       else correr(n.id, duracao(n));
     };
+    const vista = (e: Event) => {
+      const serve = (e as CustomEvent<(n: Notificacao) => boolean>).detail;
+      setToasts((l) => { const fica = l.filter((x) => !serve(x)); return fica.length === l.length ? l : fica; });
+    };
     window.addEventListener("atelier:aviso", aviso);
     window.addEventListener("atelier:notificacao", nova);
-    return () => { window.removeEventListener("atelier:aviso", aviso); window.removeEventListener("atelier:notificacao", nova); };
+    window.addEventListener("atelier:notificacoes-vistas", vista);
+    return () => { window.removeEventListener("atelier:aviso", aviso); window.removeEventListener("atelier:notificacao", nova); window.removeEventListener("atelier:notificacoes-vistas", vista); };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // o "desfazer" vale enquanto o toast dele está na tela
@@ -154,6 +160,7 @@ export function PilhaDeAvisos() {
   const agir = (n: Notificacao) => {
     marcarLida(n.id);
     if (n.rota) abrir(n.rota);
+    if (n.canal) irAoCanal(n.canal.id, n.canal.mensagem);
     if (n.agente != null) irAoAgente(n.agente);
     if (n.pedidos) window.dispatchEvent(new Event("atelier:pedidos"));
     fechar(n.id);
@@ -182,7 +189,7 @@ export function PilhaDeAvisos() {
           onClick={() => agir(n)}
           // botão direito em qualquer canto fecha (fica no sininho)
           onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); fechar(n.id); }}
-          title={`${n.agente != null ? "Clique para ir até o agente" : n.rota || n.pedidos ? "Clique para abrir" : "Clique para fechar"} · botão direito fecha`}
+          title={`${n.agente != null ? "Clique para ir até o agente" : n.rota || n.canal || n.pedidos ? "Clique para abrir" : "Clique para fechar"} · botão direito fecha`}
         >
           <div className="ca-cabeca">
             <Icone n={n} />
@@ -273,10 +280,11 @@ export function Sino() {
                 <Icone n={n} />
                 <div className="sino-texto" onClick={() => {
                   if (n.rota) abrir(n.rota);
+                  if (n.canal) irAoCanal(n.canal.id, n.canal.mensagem);
                   if (n.agente != null) irAoAgente(n.agente);
                   if (n.pedidos) window.dispatchEvent(new Event("atelier:pedidos"));
-                  if (n.rota || n.agente != null || n.pedidos) { marcarLida(n.id); pop.fechar(); }
-                }} style={n.rota || n.agente != null || n.pedidos ? { cursor: "pointer" } : undefined}>
+                  if (n.rota || n.canal || n.agente != null || n.pedidos) { marcarLida(n.id); pop.fechar(); }
+                }} style={n.rota || n.canal || n.agente != null || n.pedidos ? { cursor: "pointer" } : undefined}>
                   <div>{n.de ? <strong>{n.de}: </strong> : null}{n.msg}</div>
                   <div className="sino-quando">{quando(n.quando)}</div>
                 </div>

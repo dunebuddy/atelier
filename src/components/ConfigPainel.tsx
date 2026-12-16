@@ -153,6 +153,7 @@ function NovaAba({ visoes, programas, aoEscolher }: { visoes: Visao[]; programas
             {item({ t: "pasta" }, "Arquivos da pasta do workspace")}
             {item({ t: "pasta", arvore: true }, "Árvore da pasta do workspace")}
             {item({ t: "rota", rota: { v: "inicio" }, nome: "Início" })}
+            {item({ t: "rota", rota: { v: "chat" }, nome: "Chat" })}
             {item({ t: "rota", rota: { v: "cofre" }, nome: "Cofre" })}
             {item({ t: "rota", rota: { v: "consulta", titulo: "Favoritos", icone: "⭐", filtro: { favoritos: true } }, nome: "Favoritos" })}
             {item({ t: "rota", rota: { v: "lixeira" }, nome: "Lixeira" })}

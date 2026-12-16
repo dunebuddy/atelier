@@ -23,12 +23,19 @@ export type Rota =
   /** um site (http/https) dentro do atelier, com botão para o navegador do sistema */
   | { v: "site"; url: string; titulo?: string }
   /** conversa com os agentes (ACP), do workspace de um documento */
-  | { v: "conversa"; id: number };
+  | { v: "conversa"; id: number }
+  /** o chat dos agentes: os canais em que o Paulo e eles conversam */
+  | { v: "chat" };
 
 /** Abre uma rota de qualquer lugar (um chip de relação, a barra lateral, o MCP). `nova`: ao lado, sem trocar a atual.
  *  `outro`: na outra metade do painel (a referência fica à vista ao lado do que você está fazendo). */
 export function abrir(rota: Rota, nova = false, outro = false) {
   window.dispatchEvent(new CustomEvent("atelier:abrir", { detail: { rota, nova, outro } }));
+}
+
+/** Leva à janela que já mostra esta rota, em qualquer workspace; se não há, abre uma ao lado. */
+export function mostrar(rota: Rota) {
+  window.dispatchEvent(new CustomEvent("atelier:abrir", { detail: { rota, nova: true, achar: true } }));
 }
 
 /** "claro" | "escuro" | "nord" ou o id de um tema em arquivo (~/atelier/temas) */

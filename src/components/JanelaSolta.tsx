@@ -112,8 +112,11 @@ export function JanelaSolta({ rota }: { rota: Rota }) {
   // abrir algo daqui (um link, um documento): abre aqui mesmo, numa aba nova da janelinha
   useEffect(() => {
     const f = (e: Event) => {
-      const d = (e as CustomEvent<{ rota: Rota }>).detail;
-      setEstado((s) => P.abrirNova(s, d.rota));
+      const d = (e as CustomEvent<{ rota: Rota; achar?: boolean }>).detail;
+      setEstado((s) => {
+        const achada = d.achar ? P.janelaCom(s, d.rota) : null;
+        return achada ? P.ativar(s, achada.mi, achada.j.id) : P.abrirNova(s, d.rota);
+      });
     };
     window.addEventListener("atelier:abrir", f);
     return () => window.removeEventListener("atelier:abrir", f);

@@ -223,6 +223,8 @@ kbd {
 .sb-botao.aberto { background: var(--ativo); }
 .sb-botao.ativo::before { content: ""; position: absolute; left: -6px; top: 10px; bottom: 10px; width: 2.5px; border-radius: 0 3px 3px 0; background: var(--acento); }
 .sb-botao > svg { width: 21px; height: 21px; stroke-width: 1.5; }
+.sb-sinal { position: absolute; right: 5px; top: 8px; width: 9px; height: 9px; border-radius: 50%; background: var(--acento); border: 2px solid color-mix(in srgb, var(--moldura) 93%, #000); }
+.sb-sinal.espera { background: var(--t-orange); }
 .sb-botao .bancada-icone { width: 26px; height: 26px; border-radius: 8px; }
 .sb-painel { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; background: var(--bg-fundo); border-left: 1px solid var(--borda); border-radius: 0 12px 12px 0; }
 .sb-titulo { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; height: 46px; padding: 2px 8px 0 14px; font-size: 13px; font-weight: 600; white-space: nowrap; }

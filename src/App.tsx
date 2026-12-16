@@ -25,7 +25,9 @@ import { cliqueNoOutro, Contexto, PainelTrabalho } from "./components/Painel";
 import * as P from "./painel";
 import { capturar, escreverModelo, lerModelo, montar } from "./painelPadrao";
 import { EstadoPainel, janelaAtiva, rotaDe } from "./painel";
-import { avisar, falhou, guardar, ler, passoZoom, Rota, Tema } from "./ui";
+import { avisar, falhou, guardar, ler, passoZoom, Rota, Tema, mostrar } from "./ui";
+import { religarChat } from "./components/chat/estado";
+import { useAvisosDoChat } from "./components/chat/useAvisosDoChat";
 import { AposentarWorkspace } from "./components/Aposentar";
 import type { Lugar } from "./components/JanelaSolta";
 
@@ -67,6 +69,7 @@ function rotuloSimples(r: Rota): string {
     case "pastas": return r.titulo ?? "pastas";
     case "site": return r.titulo ?? r.url;
     case "conversa": return "Conversa";
+    case "chat": return "Chat";
     default: return r.v;
   }
 }
@@ -367,8 +370,11 @@ export default function App() {
     api.mudarPreferencias({ tema: t }).catch(falhou);
   };
 
+  useAvisosDoChat();
+
   // depois de trocar a bancada: tudo da bancada anterior sai de cena
   const aposTrocarBancada = useCallback(async () => {
+    religarChat();
     setConfig(null);
     setWs(null);
     setEsquema(null);
@@ -435,7 +441,12 @@ export default function App() {
   const abrirAoLado = useCallback((r: Rota) => setPainel((e) => P.abrirNova(e, r)), []);
   useEffect(() => {
     const f = (e: Event) => {
-      const d = (e as CustomEvent<{ rota: Rota; nova?: boolean; outro?: boolean }>).detail;
+      const d = (e as CustomEvent<{ rota: Rota; nova?: boolean; outro?: boolean; achar?: boolean }>).detail;
+      if (d.achar) {
+        setVerWs(false);
+        setWs((w) => w && W.mostrar(w, d.rota));
+        return;
+      }
       // Ctrl+Alt+clique (barra lateral, busca...) ou pedido explícito (referência do checklist): no outro painel
       if (d.outro || cliqueNoOutro()) setPainel((s) => P.abrirNoOutro(s, d.rota));
       else (d.nova ? abrirAoLado : ir)(d.rota);
@@ -648,7 +659,7 @@ export default function App() {
         const b = bancadasRef.current?.bancadas.find((x) => x.nome.toLowerCase() === valor.toLowerCase());
         if (b) abrirJanelaDaBancada(b.caminho, b.nome);
         else avisar(`A bancada “${valor}” não existe.`);
-      }
+      } else if (tipo === "conversa" && Number(valor)) mostrar({ v: "conversa", id: Number(valor) });
     };
     // no navegador de teste (sem o núcleo), o link colado na busca abre aqui mesmo
     const local = (e: Event) => seguir((e as CustomEvent<string>).detail);
@@ -674,7 +685,8 @@ export default function App() {
           if (inicial) await invoke("seguir_link", { url: inicial });
         }
       } catch { /* no navegador de teste não há Tauri */ }
-      if (ABRIR_AO_CARREGAR) window.setTimeout(() => seguir(`atelier://doc/${ABRIR_AO_CARREGAR}`), 800);
+      const inicial = ABRIR_AO_CARREGAR;
+      if (inicial) window.setTimeout(() => seguir(`atelier://${inicial.startsWith("conversa/") ? "" : "doc/"}${inicial}`), 800);
     })();
     return () => { solta?.(); window.removeEventListener("atelier:link-local", local); window.removeEventListener("atelier:devolver", devolvidaLocal); };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps

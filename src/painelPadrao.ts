@@ -218,7 +218,7 @@ export function nomeDaPeca(a: Peca, programas?: { id: string; nome: string }[]):
 }
 
 const ROTULO_ROTA: Record<string, string> = {
-  inicio: "Início", cofre: "Cofre", lixeira: "Lixeira", site: "Site", consulta: "Consulta", lista: "Lista", sql: "Consulta SQL", tipo: "Tipo",
+  inicio: "Início", chat: "Chat", cofre: "Cofre", lixeira: "Lixeira", site: "Site", consulta: "Consulta", lista: "Lista", sql: "Consulta SQL", tipo: "Tipo",
 };
 
 export function iconeDaPeca(a: Peca): string {
@@ -228,6 +228,6 @@ export function iconeDaPeca(a: Peca): string {
     case "doc": return "📌";
     case "pasta": return a.arvore ? "🌳" : "📁";
     case "terminal": return a.programa ? "🤖" : "›_";
-    case "rota": return a.rota.v === "cofre" ? "🔒" : a.rota.v === "lixeira" ? "🗑️" : a.rota.v === "site" ? "🌐" : a.rota.v === "consulta" ? "⭐" : "🏠";
+    case "rota": return a.rota.v === "chat" ? "💬" : a.rota.v === "cofre" ? "🔒" : a.rota.v === "lixeira" ? "🗑️" : a.rota.v === "site" ? "🌐" : a.rota.v === "consulta" ? "⭐" : "🏠";
   }
 }

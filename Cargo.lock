@@ -267,6 +267,7 @@ dependencies = [
  "sha2",
  "sysinfo",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
  "toml 0.8.2",
  "toml_edit 0.22.27",

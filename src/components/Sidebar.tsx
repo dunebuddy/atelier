@@ -1,10 +1,11 @@
 import { mudarBarra, TRILHO, useBarraFechada } from "../deslizarBarra";
 import type { SecaoConfig } from "./Configuracoes";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Check, ChevronDown, ChevronRight, ExternalLink, Layers, List, ListTree, Lock, Plus, Search, Settings2, Star, Trash2 } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, ExternalLink, Layers, List, ListTree, Lock, MessagesSquare, Plus, Search, Settings2, Star, Trash2 } from "lucide-react";
 import { abrirJanelaDaBancada } from "../janela";
 import { api, Bancadas, Esquema, Item, Visao } from "../api";
-import { falhou, guardar, ler, Rota } from "../ui";
+import { falhou, guardar, ler, mostrar, Rota } from "../ui";
+import { useSinal } from "./chat/estado";
 import { datasDo } from "../visao";
 import { visivelNaVisao } from "./Visao";
 import { Popover, usePopover } from "./Popover";
@@ -208,6 +209,7 @@ export function Sidebar({
     <div className="sb-titulo"><span>{nome}</span><button className="btn-icone" title={dica} aria-label={dica} onClick={aoClicar}>{desenho}</button></div>
   );
 
+  const doChat = useSinal();
   return (
     <aside className={`sidebar${fechada ? " fechada" : ""}`} style={{ width: fechada ? TRILHO : Math.max(220, largura) }}>
       <nav className="sb-faixa">
@@ -215,6 +217,10 @@ export function Sidebar({
         {icone("visoes", "Visões", <Layers />)}
         {icone("consultas", "Consultas", <Search />)}
         <span className="sb-vao" />
+        <button className={`sb-botao${rota.v === "chat" ? " aberto" : ""}`} aria-label="Chat" onClick={() => mostrar({ v: "chat" })}
+          title={doChat === "espera" ? "Chat: alguém espera a sua resposta" : doChat === "novo" ? "Chat: há mensagens novas" : "Chat dos agentes"}>
+          <MessagesSquare />{doChat && <i className={`sb-sinal ${doChat}`} />}
+        </button>
         <button className={`sb-botao${rota.v === "cofre" ? " aberto" : ""}`} title="Cofre de segredos da bancada (criptografado)" aria-label="Cofre" onClick={() => ir({ v: "cofre" })}><Lock /></button>
         <button className={`sb-botao${rota.v === "lixeira" ? " aberto" : ""}`} title="Lixeira" aria-label="Lixeira" onClick={() => ir({ v: "lixeira" })}><Trash2 /></button>
         <button className="sb-botao" title={`Bancada ${bancadas?.ativa?.nome ?? ""}: trocar`} aria-label="Trocar de bancada" onClick={seletor.abrir}>

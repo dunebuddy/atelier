@@ -227,6 +227,12 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/conversas/{id}/mencoes", get(crate::conversa::mencoes))
         .route("/api/conversas/{id}/ferramenta", post(crate::conversa::ferramenta))
         .route("/api/conversas/{id}/ws", get(crate::conversa::ws))
+        .route("/api/chat", get(crate::conversa::chat::rotas::ler))
+        .route("/api/chat/canais", post(crate::conversa::chat::rotas::criar))
+        .route("/api/chat/canais/{id}", post(crate::conversa::chat::rotas::mexer))
+        .route("/api/chat/canais/{id}/mensagens", get(crate::conversa::chat::rotas::mensagens).post(crate::conversa::chat::rotas::falar))
+        .route("/api/chat/agentes/{conversa}", patch(crate::conversa::chat::rotas::papel))
+        .route("/api/chat/ws", get(crate::conversa::chat::rotas::ws))
         .route("/api/ditado/nativo", get(crate::ditado::situacao).delete(crate::ditado::api_apagar))
         .route("/api/ditado/nativo/placas", get(crate::ditado::api_placas))
         .route("/api/ditado/nativo/baixar", post(crate::ditado::api_baixar))
@@ -1741,6 +1747,7 @@ async fn criar_bancada(State(b): State<Banco>, Json(d): Json<Value>) -> R {
             documento_da_bancada(&conn, &nova)?;
         }
         bancada::salvar(&cfg)?;
+        crate::conversa::chat::bancadas_mudaram();
         nova
     };
     if d.get("ativar").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -1789,6 +1796,7 @@ async fn renomear_bancada(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let mut cfg = cfg_de(&b);
     cfg.renomear(&caminho_de(&d)?, d.get("nome").and_then(|v| v.as_str()).unwrap_or(""))?;
     bancada::salvar(&cfg)?;
+    crate::conversa::chat::bancadas_mudaram();
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1796,6 +1804,7 @@ async fn remover_bancada(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let mut cfg = cfg_de(&b);
     cfg.remover(&caminho_de(&d)?)?;
     bancada::salvar(&cfg)?;
+    crate::conversa::chat::bancadas_mudaram();
     Ok(Json(json!({ "ok": true })))
 }
 

@@ -35,6 +35,10 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "
 libloading = "0.9"
 sha2 = "0.10"
 
+[dev-dependencies]
+# os testes do chat (tests/chat.rs) ligam no WebSocket como a tela faz; a mesma versão que o axum já usa
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake"] }
+
 [target.'cfg(windows)'.dependencies]
 # terminal que mata a árvore inteira (Job Object) e iniciar com o sistema (chave Run); a mesma versão do Tauri
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Registry", "Win32_Security", "Win32_System_Console"] }

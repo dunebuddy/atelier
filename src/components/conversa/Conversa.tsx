@@ -6,7 +6,7 @@ import { createPortal } from "react-dom";
 import { createContext, Fragment, lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Archive, ArrowDown, ArrowDownToLine, ArrowRight, Folder, FolderOpen, Hash, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, Copy, Download, FileDiff, FileText, GitBranch,
-  Globe, Hammer, History, Image as IconeImagem, ListChecks, Loader2, MessageSquare, MessageSquarePlus, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
+  Globe, Hammer, History, Image as IconeImagem, ListChecks, Loader2, MessageSquare, MessageSquarePlus, MessagesSquare, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
   PanelRight, PanelRightDashed, Paperclip, AtSign, Slash, Package, Puzzle, Plug, Pencil, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Undo2, Wrench,
   X, Zap, Waypoints } from "lucide-react";
 import { BASE, urlDaMiniatura, urlDoArquivo } from "../../api";
@@ -16,7 +16,7 @@ import { Formulario } from "./Formulario";
 import { BANCADA_DA_JANELA } from "../../janela";
 import { VisivelContext } from "../../visivel";
 import { Lateral, useGuardada, type SecaoLateral } from "./Lateral";
-import { notificar } from "../../notificacoes";
+import { conversaVista, notificar } from "../../notificacoes";
 import { abrir, avisar, falhou, ler, lerBase64, quando } from "../../ui";
 import { BotaoDitado, useCampoDitado } from "../Ditado";
 import { Marca } from "../Marca";
@@ -24,14 +24,21 @@ import { colarEspecial } from "../../colar";
 import { bate, combinacao } from "../../atalhos";
 import { AGENTES, IDS, nomeDo, Pontinhos, Selo, Trabalhando, type AgenteId } from "./agentes";
 import { contar, diffLinhas, type LinhaDiff } from "./diff";
+import { hora, nomeDoDia } from "./hora";
+import { abrirArquivo, Markdown } from "./Markdown";
 import { ativa, Equipe, FaixaEquipe, Retorno, type Relato, type Trabalho } from "./Trabalhos";
 import { SeletorModelo, SeletorOpcao, type EstadoOpcoes, type OpcaoModo } from "./Seletores";
+import { CartaoChamado, type Chamado, Publicada } from "../chat/CartaoChamado";
+import { CartaoAjuda } from "../chat/CartaoAjuda";
+import { irAoCanal, useAgenteDaConversa } from "../chat/estado";
+import { Ficha } from "../chat/Ficha";
+import { Papel } from "../chat/Papel";
+import { TextoDoChat } from "../chat/TextoDoChat";
 import "./conversa.css";
 
 const OpenUI = lazy(() => import("./OpenUI"));
-// o texto e as perguntas do agente: pedido já na abertura da conversa, para estar pronto quando o texto chegar
+// as perguntas do agente: pedido já na abertura da conversa, como o texto (Markdown.tsx)
 const resposta = import("./RespostaOpenUI");
-const Texto = lazy(() => resposta.then((m) => ({ default: m.Texto })));
 const PerguntaOpenUI = lazy(() => resposta.then((m) => ({ default: m.PerguntaOpenUI })));
 const CopiarResposta = lazy(() => resposta.then((m) => ({ default: m.CopiarResposta })));
 const WS = BASE.replace(/^http/, "ws");
@@ -44,7 +51,7 @@ interface Mudanca { caminho: string; antes?: string | null; depois: string; ince
 type MudancaDaTarefa = Mudanca & { arquivo: string };
 
 export interface Ev {
-  tipo: "usuario" | "texto" | "pensamento" | "ferramenta" | "troca" | "componente" | "pergunta" | "permissao" | "aviso" | "imagem" | "formulario" | "retorno";
+  tipo: "usuario" | "texto" | "pensamento" | "ferramenta" | "troca" | "componente" | "pergunta" | "permissao" | "aviso" | "imagem" | "formulario" | "retorno" | "chamado";
   hora?: string;
   agente?: string;
   texto?: string;
@@ -72,12 +79,16 @@ export interface Ev {
   // troca
   de?: string; para?: string;
   // componente / pergunta / permissão
+  /** pergunta feita num canal do chat: responde-se lá (`mensagem`: a do canal) */
+  canal?: number;
   cid?: number; spec?: Record<string, unknown>; resposta?: unknown; usado?: boolean;
   /** formulário do agente (elicitation) */
   modo?: string; mensagem?: string; esquema?: unknown; url?: string;
   /** pedido para sair do modo Planejar: o plano que o agente fez */
   plano?: string;
   opcoes?: { id: string; nome: string; tipo: string }[];
+  /** permissão: o comando que ele quer rodar, quando é um */
+  comando?: string | null;
   nivel?: string;
   /** o relato de tarefas que o orquestrador passou a outros modelos */
   tarefas?: Relato[];
@@ -107,7 +118,7 @@ interface Meta { conversa: InfoConversa; estado: Estado; trabalhando: boolean; i
 /** Uma mensagem que espera a vez. `oculto`: é do atelier, não de quem escreve. */
 interface NaFila { id: number; texto: string; anexos?: Anexo[]; oculto?: boolean; /** relatos da equipe: não aparecem na fila */ retorno?: unknown }
 /** O que a conversa avisa fora do fio: o fim de um turno, ou a mensagem que saiu da fila para edição. */
-interface AvisoWs { op: string; motivo?: string; quem?: string; mensagem?: NaFila }
+interface AvisoWs { op: string; motivo?: string; /** o turno era de um chamado do chat */ chamado?: boolean; quem?: string; mensagem?: NaFila }
 
 interface Resumo extends InfoConversa {
   atualizada_em: string; mensagens: number; trabalhando?: boolean;
@@ -204,9 +215,9 @@ function useConversa(id: number) {
     ligar();
     return () => { vivo = false; clearTimeout(timer); ws.current?.close(); };
   }, [id]);
-  const mandar = useCallback((d: Record<string, unknown>) => {
+  const mandar = useCallback((d: Record<string, unknown>, calado = false) => {
     if (ws.current?.readyState === WebSocket.OPEN) ws.current.send(JSON.stringify(d));
-    else avisar("A conversa está reconectando; tente de novo em um instante.");
+    else if (!calado) avisar("A conversa está reconectando; tente de novo em um instante.");
   }, []);
   return { meta, eventos, conectado, apagada, mandar, ouvintes: ouvintes.current };
 }
@@ -225,30 +236,6 @@ function useFora(aberto: boolean, fechar: () => void) {
     return () => { window.removeEventListener("mousedown", f); window.removeEventListener("keydown", esc); };
   }, [aberto, fechar]);
   return ref;
-}
-
-/** Links do markdown do agente: `#código` abre o documento; arquivo abre no atelier; site abre dentro do atelier. */
-function clicarNoMarkdown(e: React.MouseEvent) {
-  const a = (e.target as HTMLElement).closest("a");
-  if (!a) return;
-  e.preventDefault();
-  const href = a.getAttribute("href") ?? "";
-  if (/^https?:/.test(href)) abrir({ v: "site", url: href }, true);
-  else if (href.startsWith("atelier://")) window.dispatchEvent(new CustomEvent("atelier:link", { detail: href }));
-  else {
-    const caminho = decodeURIComponent(href.replace(/^file:\/\//, "")).replace(/#.*$/, "");
-    if (caminho.startsWith("/") || /^[a-z]:[\\/]/i.test(caminho)) abrirArquivo(caminho);
-  }
-}
-
-function abrirArquivo(caminho: string) {
-  const partes = caminho.split(/[\\/]/);
-  const nome = partes.pop() ?? caminho;
-  abrir({ v: "arquivos", raiz: partes.join("/") || "/", arquivo: caminho, titulo: nome }, true);
-}
-
-function Markdown({ texto }: { texto: string }) {
-  return <div onClick={clicarNoMarkdown}><Suspense fallback={<div className="cvr cvr-espera">{texto}</div>}><Texto texto={texto} /></Suspense></div>;
 }
 
 function porcento(uso?: Estado["uso"]) {
@@ -348,6 +335,8 @@ function Mais({ meta, renomear, sair }: { meta: Meta; renomear: () => void; sair
   const [aberto, setAberto] = useState(false);
   const ref = useFora(aberto, useCallback(() => setAberto(false), []));
   const c = meta.conversa;
+  const noChat = useAgenteDaConversa(c.id);
+  const [papel, setPapel] = useState(false);
   const exportar = async () => {
     try {
       const { markdown } = await apiConversa.markdown(c.id);
@@ -366,6 +355,7 @@ function Mais({ meta, renomear, sair }: { meta: Meta; renomear: () => void; sair
       {aberto && (
         <div className="cv-pop">
           {item(Pencil, "Renomear", renomear)}
+          {noChat && item(MessagesSquare, "Papel no chat", () => setPapel(true), noChat.papel ?? "sem papel")}
           {item(Zap, c.yolo ? "Desligar o YOLO" : "Ligar o YOLO", () => apiConversa.mudar(c.id, { yolo: !c.yolo }).catch(falhou),
             c.yolo ? "o agente passa a pedir licença antes de agir" : "o agente roda tudo sem pedir licença")}
           {item(Copy, "Copiar em markdown", exportar)}
@@ -378,6 +368,7 @@ function Mais({ meta, renomear, sair }: { meta: Meta; renomear: () => void; sair
           })}
         </div>
       )}
+      {papel && noChat && <Popover ancora={ref.current} aoFechar={() => setPapel(false)} largura={290}><div className="ch-ficha"><Papel agente={noChat} salvo={() => setPapel(false)} /></div></Popover>}
     </div>
   );
 }
@@ -819,6 +810,7 @@ function Permissao({ e, i, mandar, yolo }: { e: Ev; i: number; mandar: (d: Recor
   return (
     <div className="cv-cartao cv-pergunta">
       <div className="cv-cartao-titulo"><ShieldCheck size={14} /> {nomeDo(e.agente)} quer: {e.titulo}</div>
+      {e.comando && <pre className="cv-saida">{e.comando}</pre>}
       <div className="cv-permissao-botoes">
         {(e.opcoes ?? []).map((o) => (
           <button key={o.id} className={`cv-opcao${e.resposta === o.id ? " escolhida" : ""}`} disabled={e.resposta != null}
@@ -843,6 +835,10 @@ function Componente({ e, i, mandar }: { e: Ev; i: number; mandar: (d: Record<str
   );
 }
 
+/** Começa um turno: uma mensagem do Paulo, ou um chamado do chat (os campos dele: CartaoChamado.tsx). */
+const abreTurno = (e?: Ev) => e?.tipo === "usuario" || e?.tipo === "chamado";
+const chamadoDe = (e?: Ev) => (e?.tipo === "chamado" ? (e as unknown as Chamado) : null);
+
 type Grupo = { t: "solto"; e: Ev; i: number } | { t: "bloco"; agente: string; hora?: string; itens: { e: Ev; i: number }[]; parado?: boolean };
 
 /** Tudo o que um agente faz entre duas mensagens do Paulo (ou uma troca) vira um bloco só. Também abre bloco novo:
@@ -859,7 +855,7 @@ function agrupar(eventos: Ev[], inicial: string, pais: Set<string>): Grupo[] {
       const g = grupos[grupos.length - 1];
       if (g?.t === "bloco") { g.parado = true; return; }
     }
-    if (e.tipo === "usuario" || e.tipo === "retorno" || e.tipo === "troca" || (e.tipo === "aviso" && !e.agente)) {
+    if (e.tipo === "usuario" || e.tipo === "retorno" || e.tipo === "chamado" || e.tipo === "troca" || (e.tipo === "aviso" && !e.agente)) {
       if (e.tipo === "troca" && e.para) atual = e.para;
       grupos.push({ t: "solto", e, i });
       return;
@@ -873,22 +869,6 @@ function agrupar(eventos: Ev[], inicial: string, pais: Set<string>): Grupo[] {
     else grupos.push({ t: "bloco", agente: atual, hora: e.hora, itens: [{ e, i }] });
   });
   return grupos;
-}
-
-function hora(iso?: string) {
-  if (!iso) return "";
-  const d = new Date(iso);
-  return isNaN(d.getTime()) ? "" : d.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
-}
-
-/** O dia de um evento, para a linha que separa os dias: Hoje, Ontem ou a data por extenso. */
-function nomeDoDia(d: Date) {
-  const hoje = new Date();
-  const ontem = new Date(hoje.getFullYear(), hoje.getMonth(), hoje.getDate() - 1);
-  if (d.toDateString() === hoje.toDateString()) return "Hoje";
-  if (d.toDateString() === ontem.toDateString()) return "Ontem";
-  const t = d.toLocaleDateString("pt-BR", { weekday: "long", day: "numeric", month: "long", year: d.getFullYear() === hoje.getFullYear() ? undefined : "numeric" });
-  return t[0].toUpperCase() + t.slice(1);
 }
 
 function MsgUsuario({ e, i, reusar, mandar, eventos }: { e: Ev; i: number; reusar: (t: string) => void; mandar: (d: Record<string, unknown>) => void; eventos: Ev[] }) {
@@ -973,7 +953,7 @@ function FioSolto({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta
       <button className="cv-parar" onClick={() => mandar({ op: "parar" })} title="Parar (Esc)"><Square size={10} fill="currentColor" /> Parar</button>
     </div>
   );
-  const conteudo = (itens: { e: Ev; i: number }[], ultimoBloco: boolean) => {
+  const conteudo = (itens: { e: Ev; i: number }[], ultimoBloco: boolean, doChat: boolean) => {
     // ferramentas seguidas: 3 ou mais viram "N passos"
     const partes: React.ReactNode[] = [];
     let k = 0;
@@ -1006,15 +986,18 @@ function FioSolto({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta
         continue;
       }
       const { e, i } = itens[k];
-      partes.push(<EventoDoBloco key={i} e={e} i={i} mandar={mandar} yolo={meta.conversa.yolo} />);
+      partes.push(<EventoDoBloco key={i} e={e} i={i} mandar={mandar} yolo={meta.conversa.yolo} doChat={doChat} conversa={meta.conversa.id} />);
       k++;
     }
     return partes;
   };
   let dia = "";
+  /** o chamado do chat que o turno atende */
+  let chamado: Chamado | null = null;
   return (
     <>
       {grupos.map((g, k) => {
+        if (g.t === "solto" && abreTurno(g.e)) chamado = chamadoDe(g.e);
         // mudou o dia: uma linha com a data antes do que vem
         const inicio = new Date((g.t === "solto" ? g.e.hora : g.hora) ?? "");
         const mudouDia = !isNaN(inicio.getTime()) && inicio.toDateString() !== dia;
@@ -1023,7 +1006,7 @@ function FioSolto({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta
         if (g.t === "solto") return <Fragment key={g.i}>{separador}<EventoSolto e={g.e} i={g.i} reusar={reusar} mandar={mandar} eventos={eventos} /></Fragment>;
         // fim do turno (o próximo é uma mensagem sua, ou é o último e o agente parou): o que ele mudou, e desfazer
         const prox = grupos[k + 1];
-        const fimDoTurno = prox ? prox.t === "solto" && prox.e.tipo === "usuario" : !ocupado;
+        const fimDoTurno = prox ? prox.t === "solto" && abreTurno(prox.e) : !ocupado;
         // a hora em que o bloco acabou, no canto direito embaixo (enquanto ele trabalha, ainda não há)
         const ultimoEv = g.itens[g.itens.length - 1].e;
         const acabou = ultimoEv.acabou ?? ultimoEv.hora;
@@ -1034,7 +1017,7 @@ function FioSolto({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta
         let rodape: React.ReactNode = (parado || horaDoFim) && <div className="cv-turno-rodape">{parado}{horaDoFim}</div>;
         if (fimDoTurno) {
           let u = -1;
-          for (let x = g.itens[0].i; x >= 0; x--) if (eventos[x]?.tipo === "usuario") { u = x; break; }
+          for (let x = g.itens[0].i; x >= 0; x--) if (abreTurno(eventos[x])) { u = x; break; }
           const ate = prox && prox.t === "solto" ? prox.i : eventos.length;
           const mudados = arquivosDoTurno(eventos, u + 1, ate), voltam = arquivosDoTurno(eventos, u + 1, ate, true);
           const ultimo = ate >= eventos.length;
@@ -1071,7 +1054,8 @@ function FioSolto({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta
             <div className="cv-autor"><Selo agente={g.agente} /> <b>{nomeDo(g.agente)}</b>
               {dito && <Suspense fallback={null}><CopiarResposta texto={dito} /></Suspense>}
             </div>
-            {conteudo(g.itens, k === grupos.length - 1)}
+            {conteudo(g.itens, k === grupos.length - 1, !!chamado)}
+            {fimDoTurno && chamado?.resposta && <Publicada canal={chamado.destino ?? chamado.canal} mensagem={chamado.resposta} />}
             {k === grupos.length - 1 && continua && trab}
             {rodape}
           </div>
@@ -1094,6 +1078,7 @@ function FioSolto({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta
 function EventoSolto({ e, i, reusar, mandar, eventos }: { e: Ev; i: number; reusar: (t: string) => void; mandar: (d: Record<string, unknown>) => void; eventos: Ev[] }) {
   if (e.tipo === "usuario") return <MsgUsuario e={e} i={i} reusar={reusar} mandar={mandar} eventos={eventos} />;
   if (e.tipo === "retorno") return <VerArquivo.Consumer>{(ver) => <Retorno verArquivo={ver} tarefas={e.tarefas ?? []} texto={(t) => <Markdown texto={t} />} hora={<time className="cv-hora" dateTime={e.hora}>{hora(e.hora)}</time>} />}</VerArquivo.Consumer>;
+  if (e.tipo === "chamado") return <CartaoChamado c={chamadoDe(e)!} />;
   if (e.tipo === "troca") {
     return (
       <div className="cv-troca">
@@ -1106,14 +1091,36 @@ function EventoSolto({ e, i, reusar, mandar, eventos }: { e: Ev; i: number; reus
   return <div className={`cv-aviso ${e.nivel ?? "info"}`}>{e.texto}</div>;
 }
 
-function EventoDoBloco({ e, i, mandar, yolo }: { e: Ev; i: number; mandar: (d: Record<string, unknown>) => void; yolo: boolean }) {
+/** O agente pediu ajuda num canal do chat: a resposta é lá. */
+function AjudaNoCanal({ e, conversa }: { e: Ev; conversa: number }) {
+  const s = e.spec as { pergunta: string; detalhe?: string | null; opcoes?: string[] | null };
+  const agente = useAgenteDaConversa(conversa);
+  const [ficha, setFicha] = useState<{ id: string; ancora: HTMLElement } | null>(null);
+  const mensagem = Number(e.mensagem);
+  return <>
+    <CartaoAjuda mensagem={mensagem} autor={agente?.id} quando={e.hora} texto={s.detalhe ? `${s.pergunta}\n\n${s.detalhe}` : s.pergunta} opcoes={s.opcoes ?? []}
+      aberta={e.resposta == null} resposta={e.resposta ? String(e.resposta) : undefined} verAgente={(id, ancora) => setFicha({ id, ancora })} abrir={() => irAoCanal(e.canal!, mensagem)} />
+    {ficha && <Ficha key={ficha.id} {...ficha} fechar={() => setFicha(null)} />}
+  </>;
+}
+
+/** O que o agente diz num turno do chat: os endereços dos outros agentes viram nomes, e cada um abre a ficha. */
+function TextoDoChamado({ texto }: { texto: string }) {
+  const [ficha, setFicha] = useState<{ id: string; ancora: HTMLElement } | null>(null);
+  return <>
+    <TextoDoChat texto={texto} verAgente={(id, ancora) => setFicha({ id, ancora })} />
+    {ficha && <Ficha key={ficha.id} {...ficha} fechar={() => setFicha(null)} />}
+  </>;
+}
+
+function EventoDoBloco({ e, i, mandar, yolo, doChat, conversa }: { e: Ev; i: number; mandar: (d: Record<string, unknown>) => void; yolo: boolean; doChat: boolean; conversa: number }) {
   switch (e.tipo) {
-    case "texto": return <div className="cv-msg cv-agente-msg"><Markdown texto={e.texto ?? ""} /></div>;
+    case "texto": return <div className="cv-msg cv-agente-msg">{doChat ? <TextoDoChamado texto={e.texto ?? ""} /> : <Markdown texto={e.texto ?? ""} />}</div>;
     case "imagem": return e.caminho ? <Miniaturas lista={[e.caminho]} /> : null;
     case "formulario": return <Formulario e={e} i={i} mandar={mandar} />;
     case "pensamento": return <Pensamento e={e} />;
     case "componente": return <Componente e={e} i={i} mandar={mandar} />;
-    case "pergunta": return <Pergunta e={e} i={i} mandar={mandar} />;
+    case "pergunta": return e.canal != null ? <AjudaNoCanal e={e} conversa={conversa} /> : <Pergunta e={e} i={i} mandar={mandar} />;
     case "permissao": return <Permissao e={e} i={i} mandar={mandar} yolo={yolo} />;
     case "aviso": return <div className={`cv-aviso ${e.nivel ?? "info"}`}>{e.texto}</div>;
     default: return null;
@@ -1263,7 +1270,7 @@ const MODOS: OpcaoModo[] = [
   { valor: "orquestrar", nome: "Orquestrar", nota: "Divide entre modelos e confere", icone: <Waypoints size={13} />, cor: "green" },
 ];
 function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
-  meta: Meta; ouvintes: Set<(d: AvisoWs) => void>; mandar: (d: Record<string, unknown>) => void; rascunho: string; setRascunho: (t: string) => void;
+  meta: Meta; ouvintes: Set<(d: AvisoWs) => void>; mandar: (d: Record<string, unknown>, calado?: boolean) => void; rascunho: string; setRascunho: (t: string) => void;
   caixa: React.RefObject<HTMLTextAreaElement | null>;
 }) {
   const [anexos, setAnexos] = useState<Anexo[]>([]);
@@ -1271,6 +1278,18 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
   const agente = meta.conversa.agente;
   // ditando: a caixa mostra o texto que vai saindo e fica só de leitura até o fim
   const ditado = useCampoDitado(caixa, rascunho, setRascunho, (t) => guardarRascunho(meta.conversa.id, t));
+  // enquanto se escreve aqui, um chamado do chat espera a vez. O núcleo esquece em 2 minutos: quem segue escrevendo repete
+  const escrevendo = useRef<{ antes: string; em: number }>({ antes: rascunho, em: 0 });
+  useEffect(() => {
+    const d = escrevendo.current, agora = Date.now();
+    if (d.antes === rascunho) return;
+    d.antes = rascunho;
+    const sim = !!rascunho.trim();
+    if (sim ? agora - d.em < 30_000 : !d.em) return;
+    d.em = sim ? agora : 0;
+    mandar({ op: "digitando", sim }, true);
+  }, [rascunho, mandar]);
+  useEffect(() => () => { if (escrevendo.current.em) mandar({ op: "digitando", sim: false }, true); }, [mandar]);
   // a caixa cresce com o texto até o limite de linhas (Configurações → Conversa), sem passar de 60% da conversa
   useEffect(() => {
     const c = caixa.current;
@@ -1882,6 +1901,14 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   const naTela = useContext(VisivelContext) && visivel;
   const naTelaRef = useRef(naTela);
   naTelaRef.current = naTela;
+  // abriu a conversa, por qualquer caminho: o aviso dela sai do canto
+  useEffect(() => {
+    if (!naTela) return;
+    const f = () => { if (document.hasFocus()) conversaVista(id); };
+    f();
+    window.addEventListener("focus", f);
+    return () => window.removeEventListener("focus", f);
+  }, [naTela, id]);
   const metaRef = useRef(meta);
   metaRef.current = meta;
   useEffect(() => {
@@ -1890,6 +1917,8 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
       if (d.op !== "fim" || !m || (naTelaRef.current && document.hasFocus())) return;
       // o orquestrador parou para esperar a equipe: ainda não terminou
       if (d.motivo === "end_turn" && m.equipe?.some(ativa)) return;
+      // a resposta de um chamado do chat aparece lá, e o pedido de ajuda é avisado de lá (useAvisosDoChat)
+      if (d.chamado) return;
       const nome = nomeDo(m.conversa.agente);
       const msg = d.motivo === "pergunta" || d.motivo === "permissao" ? `${nome} está esperando você.` : d.motivo === "erro" ? `${nome} parou com erro.` : `${nome} terminou.`;
       notificar({ msg, nivel: d.motivo === "erro" ? "erro" : d.motivo === "pergunta" || d.motivo === "permissao" ? "aviso" : "info", assunto: "agente", de: m.conversa.titulo || "Conversa", rota: { v: "conversa", id } });
@@ -1913,7 +1942,7 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   // os subagentes da última mensagem para cá (e os que ainda rodam de antes)
   const subs = useMemo(() => {
     let desde = 0;
-    eventos.forEach((e, i) => { if (e?.tipo === "usuario") desde = i; });
+    eventos.forEach((e, i) => { if (abreTurno(e)) desde = i; });
     return todosSubs.filter(({ e, i }) => i >= desde || e.sub!.estado === "rodando");
   }, [eventos, todosSubs]);
   // sem nenhum agora, os últimos de antes: o card não some a cada mensagem

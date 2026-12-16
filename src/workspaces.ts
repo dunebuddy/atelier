@@ -212,6 +212,15 @@ export function irAoAgente(w: Workspaces, sessao: number): Workspaces {
   return { ...aberto, estados: { ...aberto.estados, [k]: P.ativar(e, mi, j.id) } };
 }
 
+/** Vai à janela que já mostra a rota (no workspace ativo, ou em outro aberto); se não há, abre uma no ativo. */
+export function mostrar(w: Workspaces, r: Rota): Workspaces {
+  for (const k of [w.ativo, ...w.abertos]) {
+    const achada = w.estados[k] && P.janelaCom(w.estados[k], r);
+    if (achada) return { ...w, ativo: k, estados: { ...w.estados, [k]: P.ativar(w.estados[k], achada.mi, achada.j.id) } };
+  }
+  return { ...w, estados: { ...w.estados, [w.ativo]: P.abrirNova(w.estados[w.ativo], r) } };
+}
+
 /** Próximo/anterior entre os abertos. */
 export function vizinho(w: Workspaces, passo: number): Workspaces {
   const i = w.abertos.indexOf(w.ativo);

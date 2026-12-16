@@ -13,7 +13,7 @@ const INSTRUCOES: &str = "Ferramentas da conversa do atelier em que você está 
 tarefas ao lado do chat. `mostrar`: desenha componentes ricos no chat (gráficos, tabelas, formulários, cartões) a partir de \
 um programa OpenUI Lang; use para números, comparações, passo a passo e formulários, sem esperar o pedido; leia `como_mostrar` uma vez antes do primeiro uso. `perguntar`: pergunta com opções; a resposta \
 chega como a próxima mensagem. `conversas`, `ler_conversa`, `buscar_conversas`: as outras conversas da árvore do workspace. `modelos`, `despachar`, `tarefas`, `parar_tarefa`: só no modo Orquestrar, para passar \
-tarefas a outros modelos.";
+tarefas a outros modelos. `chat`, `falar`: os outros agentes do atelier, cada um na conversa dele.";
 
 fn ferramentas() -> Value {
     let conversa = json!({ "type": "integer", "description": "o número desta conversa (vem nas instruções do atelier); pode omitir" });
@@ -55,7 +55,7 @@ fn ferramentas() -> Value {
         },
         {
             "name": "perguntar",
-            "description": "Mostra ao Paulo uma pergunta com opções clicáveis (ou texto livre, sem opções). Retorna na hora; a resposta dele chega como a próxima mensagem. Depois de perguntar, encerre o turno.",
+            "description": "Mostra ao Paulo uma pergunta com opções clicáveis (ou texto livre, sem opções). Antes, explique o contexto numa mensagem. Num turno que veio de um canal do chat, a pergunta vai para o canal. Retorna na hora; a resposta dele chega como a próxima mensagem. Depois de perguntar, encerre o turno.",
             "inputSchema": { "type": "object", "properties": {
                 "conversa": conversa,
                 "pergunta": { "type": "string" },
@@ -84,6 +84,24 @@ fn ferramentas() -> Value {
             "name": "buscar_conversas",
             "description": "Busca um texto nas mensagens das conversas da árvore deste workspace (`todas`: da bancada inteira).",
             "inputSchema": { "type": "object", "properties": { "conversa": conversa, "texto": { "type": "string" }, "todas": { "type": "boolean" } }, "required": ["texto"] }
+        },
+        {
+            "name": "chat",
+            "description": "Quem são os outros agentes do atelier (cada um é outra conversa do Paulo, com o próprio trabalho), com o endereço, o papel, a bancada, o título e se está ocupado; e os canais em que você já fala. Não acorda ninguém. Leia antes de `falar`. `papel` define o papel desta conversa no chat: só quando o Paulo mandar.",
+            "inputSchema": { "type": "object", "properties": {
+                "procura": { "type": "string", "description": "só os que têm isto no papel, no título ou no endereço" },
+                "papel": { "type": "string", "description": "o papel desta conversa (Gerente, Revisor); vazio tira" }
+            } }
+        },
+        {
+            "name": "falar",
+            "description": "Manda uma mensagem a outro agente do atelier, ou a um canal, e o chama para trabalhar (gasta a cota do Paulo). Só quando o Paulo pedir, ou quando você foi chamado num canal e precisa do outro para responder. Ele não vê esta conversa: diga o contexto, a pergunta e o que precisa de volta. Retorna na hora: encerre o turno, e a resposta chega sozinha. Só vale o endereço exato que `chat` mostra (bancada/número), nunca o nome: na dúvida de qual é, pergunte ao Paulo.",
+            "inputSchema": { "type": "object", "properties": {
+                "onde": { "type": "string", "description": "o endereço de um agente (casa/12) ou o número de um canal em que você está" },
+                "texto": { "type": "string", "description": "a mensagem, em markdown. Num canal, @ e o endereço (@casa/12) chamam" },
+                "assunto": { "type": "string", "description": "com um endereço: em poucas palavras, o que se quer resolver. O mesmo assunto continua a mesma conversa" },
+                "chamar": { "type": "boolean", "description": "false: é só um aviso, e ninguém trabalha agora" }
+            }, "required": ["onde", "texto"] }
         },
         {
             "name": "modelos",
@@ -119,11 +137,17 @@ fn ferramentas() -> Value {
     ])
 }
 
+/// Cada processo é de uma conversa, e vale o número dela: chamado num canal, o agente passa às vezes o do canal, que pode ser o
+/// da conversa de outro.
+fn de_quem(id_padrao: i64, a: &Value) -> i64 {
+    if id_padrao > 0 { id_padrao } else { a["conversa"].as_i64().unwrap_or(0) }
+}
+
 fn chamar(id_padrao: i64, nome: &str, a: &Value) -> Result<String, String> {
     if nome == "como_mostrar" {
         return Ok(MANUAL_OPENUI.to_string());
     }
-    let id = a["conversa"].as_i64().filter(|i| *i > 0).unwrap_or(id_padrao);
+    let id = de_quem(id_padrao, a);
     if id <= 0 {
         return Err("informe `conversa` (o número da conversa, que vem nas instruções do atelier)".into());
     }
@@ -173,5 +197,17 @@ pub fn servir(id: i64) {
         };
         let _ = writeln!(out, "{resp}");
         let _ = out.flush();
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn o_numero_e_o_da_conversa_do_processo() {
+        assert_eq!(de_quem(2, &json!({ "conversa": 11 })), 2, "11 é o canal, ou a conversa de outro");
+        assert_eq!(de_quem(2, &json!({})), 2);
+        assert_eq!(de_quem(0, &json!({ "conversa": 3 })), 3);
     }
 }

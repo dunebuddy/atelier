@@ -3,16 +3,18 @@
 // lista (sem precisar de versão nova do app). O usuário escolhe, baixa e apaga em Configurações → Ditado; sem modelo
 // escolhido e baixado, o microfone não grava.
 import catalogoLocal from "../modelos-ditado.json";
-import { BASE } from "./api";
+import { api, BASE } from "./api";
 import { registrarErro } from "./components/Quebrou";
 import { avisar, guardar, ler } from "./ui";
 
 export interface ModeloDitado {
   id: string;
   nome: string;
-  /** parakeet e whisper transcrevem ao parar; streaming escreve enquanto você fala */
-  motor: "parakeet" | "whisper" | "streaming";
+  /** parakeet e whisper transcrevem ao parar; streaming e transcribe escrevem enquanto você fala */
+  motor: "parakeet" | "whisper" | "streaming" | "transcribe";
   repo: string;
+  /** transcribe: o .gguf dentro do repositório */
+  arquivo?: string;
   tamanho_mb: number;
   idiomas: string;
   nota: string;
@@ -22,26 +24,44 @@ export interface ModeloDitado {
 const URL_CATALOGO = "https://raw.githubusercontent.com/dunebuddy/atelier/master/modelos-ditado.json";
 
 /** Os modelos conhecidos: os que vieram com o app mais os que apareceram depois no GitHub. */
-const MOTORES = ["parakeet", "whisper", "streaming"];
+const MOTORES = ["parakeet", "whisper", "streaming", "transcribe"];
+/** O que esta versão sabe rodar aqui: o transcribe é do núcleo, e por enquanto só no Linux (core/src/voz.rs). */
+const roda = (m: ModeloDitado) => MOTORES.includes(m.motor) && (m.motor !== "transcribe" || (streamingNativo() && !!m.arquivo));
 
 export function catalogo(): ModeloDitado[] {
   const daqui = catalogoLocal.modelos as ModeloDitado[];
   const de_la = ler<ModeloDitado[]>("ditado.catalogo", []);
   // modelo de um motor que esta versão não conhece (vindo do GitHub, para versões mais novas) não aparece
-  return [...daqui, ...de_la.filter((m) => !daqui.some((x) => x.id === m.id))].filter((m) => MOTORES.includes(m.motor));
+  return [...daqui, ...de_la.filter((m) => !daqui.some((x) => x.id === m.id))].filter(roda)
+    // o recomendado é um só: onde o transcribe roda, é ele
+    .map((m, _, l) => (m.motor !== "transcribe" && m.recomendado && l.some((x) => x.motor === "transcribe" && x.recomendado) ? { ...m, recomendado: false } : m));
 }
 
-/** Onde o modelo roda: processador (RAM) ou placa de vídeo (VRAM, pelo WebGPU). */
+/** Onde o modelo roda: processador (RAM) ou placa de vídeo (VRAM; pelo WebGPU na tela, por Vulkan no núcleo). */
 export type Dispositivo = "cpu" | "gpu";
-export const dispositivo = (): Dispositivo => ler<Dispositivo>("ditado.dispositivo", "cpu");
-export function mudarDispositivo(d: Dispositivo) {
-  if (d === dispositivo()) return;
-  guardar("ditado.dispositivo", d);
+/** A placa de vídeo é o padrão; só não é usada se a pessoa marcar esta opção. Quem já tinha trocado de volta para o
+ *  processador no seletor antigo continua nele. */
+export const forcarProcessador = (): boolean => ler("ditado.forcar_processador", ler<string | null>("ditado.dispositivo", null) === "cpu");
+export function mudarForcarProcessador(sim: boolean) {
+  if (sim === forcarProcessador()) return;
+  guardar("ditado.forcar_processador", sim);
   // o modelo carregado é do outro jeito: sai da memória; o próximo ditado carrega do jeito novo
   descarregar();
 }
+/** Parakeet e Whisper têm um arquivo para cada lugar (o da placa é bem maior): qual foi baixado. Sem registro, é de
+ *  antes: vale o seletor antigo, para não começar um download de surpresa no meio de um ditado. */
+const baixadoPara = (id: string): Dispositivo =>
+  ler<Record<string, Dispositivo>>("ditado.baixado_para", {})[id] ?? ler<Dispositivo>("ditado.dispositivo", "cpu");
+/** Onde este modelo vai rodar no próximo ditado (se a placa falhar, ele cai para o processador e avisa). */
+export function dispositivoDe(m: ModeloDitado): Dispositivo {
+  if (forcarProcessador()) return "cpu";
+  if (m.motor === "transcribe") return "gpu";
+  // na tela do Linux não há WebGPU
+  if (streamingNativo()) return "cpu";
+  return m.motor === "streaming" ? "gpu" : baixadoPara(m.id);
+}
 /** o que o modelo ocupa carregado, medido na última vez (MB), por modelo e dispositivo */
-export const memoriaMedida = (id: string): number | null => ler<Record<string, number>>("ditado.memoria", {})[`${id}@${dispositivo()}`] ?? null;
+export const memoriaMedida = (m: ModeloDitado): number | null => ler<Record<string, number>>("ditado.memoria", {})[`${m.id}@${dispositivoDe(m)}`] ?? null;
 
 export const modeloEscolhido = (): string => ler("ditado.modelo", "");
 export const baixados = (): string[] => ler<string[]>("ditado.baixados", []);
@@ -86,6 +106,9 @@ export interface EstadoDitado {
   dispositivo: Dispositivo;
   /** memória da interface antes de o modelo subir: a diferença para agora é o que o modelo ocupa */
   ramAntes: number | null;
+  /** no núcleo: a placa em que ficou e a memória que ele mesmo mediu (MB) */
+  placa?: string | null;
+  memoria?: number | null;
 }
 // a barra de status mede a memória da interface a cada poucos segundos e conta aqui (para medir o modelo)
 let ramInterface: number | null = null;
@@ -131,14 +154,22 @@ export function segurarModelo(): () => void {
   };
 }
 
-// ---------- streaming no núcleo (onnxruntime nativo) ----------
+// ---------- no núcleo: Nemotron (onnxruntime, processador) e transcribe.cpp (placa de vídeo) ----------
 // A tela do app no Linux (WebKitGTK) não tem placa de vídeo (WebGPU) nem threads: lá o Nemotron no Worker leva ~13 s
 // por segundo de fala. Sem WebGPU, o streaming roda no núcleo do app (core/src/ditado.rs), com todas as threads; a
 // tela só manda o áudio e recebe o texto. Os arquivos ficam no disco, baixados pelo núcleo.
 
 /** O modelo de streaming roda no núcleo do app (sem placa de vídeo na tela). */
-export const streamingNativo = () => !("gpu" in navigator);
-const nativo = (m?: ModeloDitado | null) => !!m && m.motor === "streaming" && streamingNativo();
+export function streamingNativo() { return !("gpu" in navigator); }
+/** Escreve enquanto você fala (os outros só transcrevem ao parar). */
+export const aoVivo = (m?: ModeloDitado | null) => m?.motor === "streaming" || m?.motor === "transcribe";
+const nativo = (m?: ModeloDitado | null) => !!m && aoVivo(m) && streamingNativo();
+
+/** onde o núcleo pôs o modelo; `aviso` é por que ele saiu da placa */
+interface MotorNativo { onde: Dispositivo; placa?: string | null; memoria_mb?: number | null; aviso?: string }
+export interface Placa { nome: string; vram_mb: number; dedicada: boolean }
+/** as placas que o motor do núcleo enxerga (vazio antes de baixar um modelo dele) */
+export const placasNativas = () => apiNativo<Placa[]>("GET", "/placas");
 
 async function apiNativo<T>(metodo: string, caminho: string, corpo?: BodyInit): Promise<T> {
   const r = await fetch(`${BASE}/ditado/nativo${caminho}`, { method: metodo, body: corpo });
@@ -150,7 +181,7 @@ async function apiNativo<T>(metodo: string, caminho: string, corpo?: BodyInit): 
   }
   return r.json() as Promise<T>;
 }
-const repoQ = (m: ModeloDitado) => `repo=${encodeURIComponent(m.repo)}`;
+const repoQ = (m: ModeloDitado) => `repo=${encodeURIComponent(m.repo)}${m.arquivo ? `&arquivo=${encodeURIComponent(m.arquivo)}` : ""}`;
 
 async function baixarNativo(m: ModeloDitado, progresso?: (fracao: number) => void) {
   await apiNativo("POST", `/baixar?${repoQ(m)}`);
@@ -166,10 +197,10 @@ async function baixarNativo(m: ModeloDitado, progresso?: (fracao: number) => voi
 }
 
 /** Marca uso agora e reprograma a descarga (que só conta fora de um ditado). */
-function usado(m?: ModeloDitado, onde: Dispositivo = dispositivo()) {
+function usado(m?: ModeloDitado, onde: Dispositivo = "cpu", motor?: MotorNativo) {
   if (m) {
     const mesmo = estado?.modelo.id === m.id;
-    estado = { modelo: m, desde: mesmo ? estado!.desde : Date.now(), ultimoUso: Date.now(), dispositivo: onde, ramAntes: nativo(m) ? null : mesmo ? estado!.ramAntes : ramAntesDoWorker };
+    estado = { modelo: m, desde: mesmo ? estado!.desde : Date.now(), ultimoUso: Date.now(), dispositivo: onde, ramAntes: nativo(m) ? null : mesmo ? estado!.ramAntes : ramAntesDoWorker, placa: motor?.placa, memoria: motor?.memoria_mb };
   }
   else if (estado) estado = { ...estado, ultimoUso: Date.now() };
   window.clearTimeout(relogio);
@@ -234,7 +265,7 @@ function pedir<T>(msg: { t: string; modelo: ModeloDitado; [k: string]: unknown }
       if (d.t === "erro") erro(new Error(d.erro));
       else ok(d as T);
     };
-    worker.postMessage({ dispositivo: dispositivo(), ...msg }, transferir);
+    worker.postMessage({ dispositivo: dispositivoDe(msg.modelo), ...msg }, transferir);
   }));
   fila = vez.catch(() => {});
   return vez;
@@ -256,8 +287,12 @@ export async function baixar(m: ModeloDitado, progresso?: (fracao: number) => vo
     if (total) progresso?.(feito / total);
   };
   const jaCarregado = estado != null;
+  // o arquivo da placa só interessa com placa dedicada (a integrada usa a própria RAM) e se a pessoa não a recusou
+  const deLote = !aoVivo(m);
+  const para: Dispositivo = deLote && !forcarProcessador() && !streamingNativo() && (await api.placasDeVideo().catch(() => [])).some((p) => p.dedicada) ? "gpu" : "cpu";
   try {
-    await pedir({ t: "baixar", modelo: m });
+    await pedir({ t: "baixar", modelo: m, dispositivo: para });
+    if (deLote) guardar("ditado.baixado_para", { ...ler<Record<string, Dispositivo>>("ditado.baixado_para", {}), [m.id]: para });
   } finally {
     ouvinteProgresso = null;
   }
@@ -328,7 +363,7 @@ export function ditarStreaming({ aoTexto, aoRecuperar, aoDesistir }: {
   const m = modeloAtual();
   if (!m) throw new Error("Nenhum modelo de ditado escolhido (Configurações → Ditado).");
   // trocar de modelo ou de dispositivo nas Configurações só vale no próximo ditado
-  const onde = dispositivo();
+  const onde = dispositivoDe(m);
   /** o texto das vezes anteriores que o modelo subiu, e o desta */
   let firme = "", vivo = "";
   const espera: Float32Array[] = [];
@@ -338,20 +373,33 @@ export function ditarStreaming({ aoTexto, aoRecuperar, aoDesistir }: {
   let rodando: Promise<void> | null = null;
   const texto = () => [firme, vivo.trim()].filter(Boolean).join(" ");
 
+  // o núcleo diz onde o modelo está; se ele saiu da placa, avisa (uma vez)
+  let motorAntes = "";
+  const anotarMotor = (r: MotorNativo) => {
+    const agora = JSON.stringify(r);
+    if (agora === motorAntes) return;
+    motorAntes = agora;
+    usado(m, r.onde, r);
+    if (r.aviso) avisar(`A placa de vídeo não rodou o ditado (${r.aviso}); ficou no processador.`, undefined, true);
+  };
   const comecar = async (recarregar: boolean) => {
     if (nativo(m)) {
-      await apiNativo("POST", `/inicio?${repoQ(m)}&idioma=auto${recarregar ? "&recarregar=1" : ""}`);
-      usado(m, "cpu");
+      anotarMotor(await apiNativo<MotorNativo>("POST", `/inicio?${repoQ(m)}&idioma=auto&onde=${onde}${recarregar ? "&recarregar=1" : ""}`));
     } else {
       if (recarregar) encerrarWorker("recarregando o ditado");
       const r = await pedir<{ dispositivo: Dispositivo }>({ t: "stream_inicio", modelo: m, dispositivo: onde });
       usado(m, r.dispositivo);
     }
   };
+  /** devolve o texto inteiro desta vez (no núcleo, o fim dele pode mudar: o modelo se corrige com o que vem depois) */
   const ouvir = async (audio: Float32Array): Promise<string> => {
-    if (nativo(m)) return (await apiNativo<{ texto: string }>("POST", "/audio", audio.slice().buffer as ArrayBuffer)).texto;
+    if (nativo(m)) {
+      const r = await apiNativo<{ texto: string; motor: MotorNativo }>("POST", "/audio", audio.slice().buffer as ArrayBuffer);
+      anotarMotor(r.motor);
+      return r.texto;
+    }
     const copia = audio.slice();
-    return (await pedir<{ texto: string }>({ t: "stream_audio", modelo: m, audio: copia, dispositivo: onde }, [copia.buffer])).texto;
+    return vivo + (await pedir<{ texto: string }>({ t: "stream_audio", modelo: m, audio: copia, dispositivo: onde }, [copia.buffer])).texto;
   };
   const fechar = async (): Promise<string> =>
     nativo(m) ? (await apiNativo<{ texto: string }>("POST", "/fim")).texto
@@ -398,7 +446,7 @@ export function ditarStreaming({ aoTexto, aoRecuperar, aoDesistir }: {
         sobra = tudo.slice(tudo.length - (tudo.length % BLOCO));
         return t;
       });
-      if (novo && !parado) { vivo += novo; aoTexto(texto()); }
+      if (novo !== null && novo !== vivo && !parado) { vivo = novo; aoTexto(texto()); }
     }
   };
   const rodar = () => { rodando ??= esvaziar().finally(() => { rodando = null; }); return rodando; };
@@ -541,7 +589,7 @@ export async function procurarModelosNovos() {
     const remoto = ((await r.json()) as { modelos?: ModeloDitado[] }).modelos ?? [];
     guardar("ditado.catalogo", remoto);
     const vistos = ler<string[] | null>("ditado.vistos", null) ?? catalogo().map((m) => m.id);
-    const novos = remoto.filter((m) => !vistos.includes(m.id) && MOTORES.includes(m.motor));
+    const novos = remoto.filter((m) => !vistos.includes(m.id) && roda(m));
     guardar("ditado.vistos", [...new Set([...vistos, ...remoto.map((m) => m.id)])]);
     if (novos.length) {
       avisar(`Tem modelo de ditado novo: ${novos.map((m) => m.nome).join(", ")}. Veja em Configurações → Ditado.`);

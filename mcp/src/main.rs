@@ -66,6 +66,11 @@ fn main() {
         }
         return;
     }
+    // o motor do ditado na placa de vídeo, num processo à parte (o app abre e fecha)
+    if args.get(1).map(String::as_str) == Some("voz") {
+        atelier_core::voz::servir(&args[2..]);
+        return;
+    }
     // o servidor de uma conversa do atelier (injetado pelo app na sessão ACP): só as ferramentas da conversa
     if args.get(1).map(String::as_str) == Some("conversa") {
         let id = args.get(2).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);

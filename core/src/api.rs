@@ -225,6 +225,7 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/conversas/{id}/ferramenta", post(crate::conversa::ferramenta))
         .route("/api/conversas/{id}/ws", get(crate::conversa::ws))
         .route("/api/ditado/nativo", get(crate::ditado::situacao).delete(crate::ditado::api_apagar))
+        .route("/api/ditado/nativo/placas", get(crate::ditado::api_placas))
         .route("/api/ditado/nativo/baixar", post(crate::ditado::api_baixar))
         .route("/api/ditado/nativo/inicio", post(crate::ditado::api_inicio))
         .route("/api/ditado/nativo/audio", post(crate::ditado::api_audio))

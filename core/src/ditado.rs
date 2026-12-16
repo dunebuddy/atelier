@@ -5,7 +5,10 @@
 //!
 //! Os arquivos ficam em `<dados locais>/atelier/ditado/<repo>/`, baixados por aqui mesmo (curl, como os adaptadores
 //! da conversa), e o onnxruntime oficial (a biblioteca, ~35 MB) em `<...>/ditado/onnxruntime/`, carregado na hora. A
-//! tela manda o áudio aos pedaços pela API (`/api/ditado/...`) e recebe o texto novo.
+//! tela manda o áudio aos pedaços pela API (`/api/ditado/...`) e recebe o texto até ali.
+//!
+//! Há dois motores: este (Nemotron, só processador) e o `voz.rs` (transcribe.cpp, na placa de vídeo), usado pelos
+//! modelos do catálogo que dizem o `arquivo` (.gguf).
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -14,6 +17,8 @@ use std::time::{Duration, Instant};
 use ort::session::Session;
 use ort::value::Tensor;
 use serde::Deserialize;
+
+use crate::voz;
 
 pub const REPO_NEMOTRON: &str = "onnx-community/nemotron-3.5-asr-streaming-0.6b-onnx-int4";
 pub const ARQUIVOS: [&str; 8] = [
@@ -213,7 +218,7 @@ pub struct Nemotron {
 }
 
 /// Threads do onnxruntime: os núcleos físicos (as lógicas a mais quase não ajudam), deixando um para a tela.
-fn threads() -> usize {
+pub(crate) fn threads() -> usize {
     if let Some(n) = std::env::var("ATELIER_DITADO_THREADS").ok().and_then(|v| v.parse().ok()) {
         return n;
     }
@@ -465,23 +470,7 @@ fn ambiente() -> Result<ort::environment::Environment, String> {
     Ok(e)
 }
 
-/// Baixa e tira do pacote a biblioteca do onnxruntime, se ainda não tem.
-fn baixar_ort() -> Result<(), String> {
-    let (pacote, dentro) = ort_pacote().ok_or("o ditado no núcleo não roda neste sistema")?;
-    let lib = biblioteca_ort().ok_or("sem onnxruntime para este sistema")?;
-    if lib.is_file() {
-        return Ok(());
-    }
-    let pasta = lib.parent().unwrap().to_path_buf();
-    let temp = pasta.join("baixando");
-    let _ = std::fs::remove_dir_all(&temp);
-    std::fs::create_dir_all(&temp).map_err(|e| format!("não criei {}: {e}", temp.display()))?;
-    let arquivo = temp.join(&pacote);
-    let url = format!("https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSAO}/{pacote}");
-    let s = curl().args(["-fsSL", "--retry", "3", "-o"]).arg(&arquivo).arg(&url).output().map_err(|e| format!("curl: {e}"))?;
-    if !s.status.success() {
-        return Err(format!("onnxruntime: {}", String::from_utf8_lossy(&s.stderr).trim()));
-    }
+fn tar() -> std::process::Command {
     // o tar do Windows 11 (bsdtar) também abre zip
     let mut tar = std::process::Command::new(if cfg!(windows) { "tar.exe" } else { "tar" });
     crate::sistema::ambiente_limpo(&mut tar);
@@ -490,13 +479,86 @@ fn baixar_ort() -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         tar.creation_flags(0x0800_0000);
     }
-    let s = tar.arg("-xf").arg(&arquivo).arg("-C").arg(&temp).arg(&dentro).output().map_err(|e| format!("tar: {e}"))?;
+    tar
+}
+
+/// Baixa um pacote para `temp` (pasta nova) e abre ali mesmo; `so` limita ao que interessa, `sha256` confere.
+fn baixar_pacote(nome: &str, url: &str, temp: &Path, so: Option<&str>, sha256: Option<&str>) -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(temp);
+    std::fs::create_dir_all(temp).map_err(|e| format!("não criei {}: {e}", temp.display()))?;
+    let arquivo = temp.join("pacote");
+    let s = curl().args(["-fsSL", "--retry", "3", "-o"]).arg(&arquivo).arg(url).output().map_err(|e| format!("curl: {e}"))?;
     if !s.status.success() {
-        return Err(format!("onnxruntime: {}", String::from_utf8_lossy(&s.stderr).trim()));
+        return Err(format!("{nome}: {}", String::from_utf8_lossy(&s.stderr).trim()));
     }
+    if let Some(certo) = sha256 {
+        use sha2::Digest;
+        let bytes = std::fs::read(&arquivo).map_err(|e| format!("{nome}: {e}"))?;
+        let veio: String = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        if veio != certo {
+            let _ = std::fs::remove_dir_all(temp);
+            return Err(format!("{nome}: o arquivo baixado não é o esperado (sha256 {veio})"));
+        }
+    }
+    let s = tar().arg("-xf").arg(&arquivo).arg("-C").arg(temp).args(so).output().map_err(|e| format!("tar: {e}"))?;
+    if !s.status.success() {
+        return Err(format!("{nome}: {}", String::from_utf8_lossy(&s.stderr).trim()));
+    }
+    let _ = std::fs::remove_file(&arquivo);
+    Ok(())
+}
+
+/// Baixa e tira do pacote a biblioteca do onnxruntime, se ainda não tem.
+fn baixar_ort() -> Result<(), String> {
+    let (pacote, dentro) = ort_pacote().ok_or("o ditado no núcleo não roda neste sistema")?;
+    let lib = biblioteca_ort().ok_or("sem onnxruntime para este sistema")?;
+    if lib.is_file() {
+        return Ok(());
+    }
+    let temp = lib.parent().unwrap().join("baixando");
+    let url = format!("https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSAO}/{pacote}");
+    baixar_pacote("onnxruntime", &url, &temp, Some(&dentro), None)?;
     std::fs::rename(temp.join(&dentro), &lib).map_err(|e| format!("onnxruntime: {e}"))?;
     let _ = std::fs::remove_dir_all(&temp);
     Ok(())
+}
+
+/// Onde fica o transcribe.cpp (a biblioteca e os módulos da placa e do processador).
+fn pasta_voz() -> PathBuf {
+    pasta_base().join("transcribe").join(voz::VERSAO)
+}
+
+fn baixar_voz() -> Result<(), String> {
+    let pasta = pasta_voz();
+    if voz::biblioteca(&pasta).is_file() {
+        return Ok(());
+    }
+    let (pacote, sha) = voz::pacote().ok_or("o ditado na placa ainda não roda neste sistema")?;
+    let temp = pasta.with_file_name("baixando");
+    let url = format!("https://github.com/handy-computer/transcribe.cpp/releases/download/v{}/{pacote}", voz::VERSAO);
+    baixar_pacote("transcribe.cpp", &url, &temp, None, Some(sha))?;
+    // o pacote traz uma pasta só, com tudo dentro
+    let dentro = std::fs::read_dir(&temp).ok().and_then(|d| d.flatten().map(|f| f.path()).find(|p| voz::biblioteca(p).is_file())).ok_or("transcribe.cpp: o pacote veio sem a biblioteca")?;
+    let _ = std::fs::remove_dir_all(&pasta);
+    std::fs::rename(dentro, &pasta).map_err(|e| format!("transcribe.cpp: {e}"))?;
+    let _ = std::fs::remove_dir_all(&temp);
+    Ok(())
+}
+
+/// Um modelo do catálogo: o repositório no Hugging Face e, nos do transcribe.cpp, o arquivo dentro dele.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Modelo {
+    pub repo: String,
+    pub arquivo: Option<String>,
+}
+
+impl Modelo {
+    fn arquivos(&self) -> Vec<&str> {
+        match &self.arquivo {
+            Some(a) => vec![a],
+            None => ARQUIVOS.to_vec(),
+        }
+    }
 }
 
 /// Onde os arquivos do modelo ficam no disco.
@@ -504,16 +566,29 @@ pub fn pasta_modelo(repo: &str) -> PathBuf {
     pasta_base().join(repo.replace(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_'), "--"))
 }
 
-pub fn baixado(repo: &str) -> bool {
-    if !biblioteca_ort().is_some_and(|l| l.is_file()) {
-        return false;
-    }
-    let p = pasta_modelo(repo);
-    ARQUIVOS.iter().all(|f| p.join(f).metadata().map(|m| m.len() > 0).unwrap_or(false))
+pub fn baixado(m: &Modelo) -> bool {
+    let motor = match m.arquivo {
+        Some(_) => voz::biblioteca(&pasta_voz()).is_file(),
+        None => biblioteca_ort().is_some_and(|l| l.is_file()),
+    };
+    let p = pasta_modelo(&m.repo);
+    motor && m.arquivos().iter().all(|f| p.join(f).metadata().map(|m| m.len() > 0).unwrap_or(false))
+}
+
+enum Motor {
+    Nemotron(Box<Nemotron>),
+    Voz(Box<voz::AoVivo>),
+}
+
+pub struct Carregado {
+    modelo: Modelo,
+    /// a tela pediu na placa
+    na_placa: bool,
+    motor: Motor,
 }
 
 /// O modelo na memória (um só).
-pub static CARREGADO: Mutex<Option<Nemotron>> = Mutex::new(None);
+static CARREGADO: Mutex<Option<Carregado>> = Mutex::new(None);
 
 // ---------- download ----------
 
@@ -555,7 +630,7 @@ fn tamanhos(repo: &str) -> std::collections::HashMap<String, u64> {
 
 /// Começa a baixar o que falta (numa thread); o andamento sai em `progresso()`. Cada arquivo vai para `.parcial` e só
 /// ganha o nome certo quando termina.
-pub fn baixar(repo: &str) {
+pub fn baixar(modelo: &Modelo) {
     {
         let mut p = PROGRESSO.lock().unwrap();
         if p.baixando {
@@ -563,17 +638,19 @@ pub fn baixar(repo: &str) {
         }
         *p = Progresso { baixando: true, ..Default::default() };
     }
-    let repo = repo.to_string();
+    let modelo = modelo.clone();
     std::thread::spawn(move || {
         let r = (|| -> Result<(), String> {
-            let pasta = pasta_modelo(&repo);
+            let repo = &modelo.repo;
+            let pasta = pasta_modelo(repo);
             std::fs::create_dir_all(&pasta).map_err(|e| format!("não criei a pasta do modelo: {e}"))?;
-            baixar_ort()?;
-            let tam = tamanhos(&repo);
-            let total: u64 = ARQUIVOS.iter().map(|f| tam.get(*f).copied().unwrap_or(0)).sum();
+            if modelo.arquivo.is_some() { baixar_voz()? } else { baixar_ort()? }
+            let tam = tamanhos(repo);
+            let arquivos = modelo.arquivos();
+            let total: u64 = arquivos.iter().map(|f| tam.get(*f).copied().unwrap_or(0)).sum();
             let mut prontos: u64 = 0;
             PROGRESSO.lock().unwrap().total = total;
-            for f in ARQUIVOS {
+            for f in arquivos {
                 let destino = pasta.join(f);
                 if destino.metadata().map(|m| m.len() > 0).unwrap_or(false) {
                     prontos += destino.metadata().map(|m| m.len()).unwrap_or(0);
@@ -646,42 +723,65 @@ fn em_uso(ultimo: Option<Instant>) -> bool {
 }
 
 /// Começa um ditado: carrega o modelo, se ainda não está na memória, e zera o que ele lembrava. `recarregar` joga fora
-/// o que está na memória e carrega de novo (a tela pede quando o modelo falhou no meio).
-pub fn comecar(repo: &str, idioma: &str, recarregar: bool) -> Result<(), String> {
+/// o que está na memória e carrega de novo (a tela pede quando o modelo falhou no meio). Devolve onde ele roda.
+pub fn comecar(modelo: &Modelo, idioma: &str, na_placa: bool, recarregar: bool) -> Result<serde_json::Value, String> {
     let mut g = CARREGADO.lock().unwrap();
-    if recarregar {
+    if recarregar || g.as_ref().is_some_and(|c| c.modelo != *modelo || c.na_placa != na_placa) {
         *g = None;
     }
-    match g.as_mut() {
-        Some(n) => {
+    let ja_estava = g.is_some();
+    if !ja_estava {
+        if !baixado(modelo) {
+            return Err("o modelo não está baixado (Configurações → Ditado)".into());
+        }
+        let pasta = pasta_modelo(&modelo.repo);
+        let motor = match &modelo.arquivo {
+            Some(a) => Motor::Voz(Box::new(voz::AoVivo::abrir(&pasta_voz(), &pasta.join(a), na_placa)?)),
+            None => Motor::Nemotron(Box::new(Nemotron::abrir(&pasta, idioma)?)),
+        };
+        *g = Some(Carregado { modelo: modelo.clone(), na_placa, motor });
+    }
+    let info = match &mut g.as_mut().ok_or(SEM_MODELO)?.motor {
+        Motor::Nemotron(n) => {
             n.lang_id = lang_id(idioma);
             n.recomecar();
+            serde_json::json!({ "onde": "cpu" })
         }
-        None => {
-            if !baixado(repo) {
-                return Err("o modelo não está baixado (Configurações → Ditado)".into());
+        Motor::Voz(v) => {
+            if ja_estava {
+                v.recomecar()?;
             }
-            *g = Some(Nemotron::abrir(&pasta_modelo(repo), idioma)?);
+            v.info().clone()
         }
-    }
+    };
     *ULTIMO_AUDIO.lock().unwrap() = Some(Instant::now());
-    Ok(())
+    Ok(info)
 }
 
-pub fn aceitar(audio: &[f32]) -> Result<String, String> {
+/// Mais áudio. Devolve o texto inteiro até aqui (no transcribe.cpp o fim dele se corrige enquanto a pessoa fala) e onde
+/// o modelo está rodando (pode ter saído da placa no meio).
+pub fn aceitar(audio: &[f32]) -> Result<(String, serde_json::Value), String> {
     let mut g = CARREGADO.lock().unwrap();
-    let novo = g.as_mut().ok_or(SEM_MODELO)?.aceitar(audio);
+    let r = match &mut g.as_mut().ok_or(SEM_MODELO)?.motor {
+        Motor::Nemotron(n) => n.aceitar(audio).map(|_| (n.texto(), serde_json::json!({ "onde": "cpu" }))),
+        Motor::Voz(v) => v.aceitar(audio).map(|t| (t, v.info().clone())),
+    };
     // depois da conta: um pedaço demorado não pode parecer abandono
     *ULTIMO_AUDIO.lock().unwrap() = Some(Instant::now());
-    novo
+    r
 }
 
 pub fn terminar() -> Result<String, String> {
     let mut g = CARREGADO.lock().unwrap();
-    let n = g.as_mut().ok_or(SEM_MODELO)?;
-    n.fechar()?;
+    let t = match &mut g.as_mut().ok_or(SEM_MODELO)?.motor {
+        Motor::Nemotron(n) => {
+            n.fechar()?;
+            n.texto()
+        }
+        Motor::Voz(v) => v.fechar()?,
+    };
     *ULTIMO_AUDIO.lock().unwrap() = None;
-    Ok(n.texto())
+    Ok(t)
 }
 
 /// Tira o modelo da memória. `false` se há um ditado em andamento: aí ele fica.
@@ -702,13 +802,19 @@ use crate::db::Erro;
 
 type R = Result<Json<serde_json::Value>, Erro>;
 
-fn repo_de(q: &std::collections::HashMap<String, String>) -> Result<String, Erro> {
-    // só o que o catálogo usa: <dono>/<nome>, sem subir pastas
-    let r = q.get("repo").cloned().unwrap_or_else(|| REPO_NEMOTRON.to_string());
-    if r.split('/').count() != 2 || r.contains("..") || r.chars().any(|c| !(c.is_ascii_alphanumeric() || "/._-".contains(c))) {
-        return Err(Erro::Invalido(format!("repositório inválido: {r}")));
+/// O modelo do pedido: `repo` e, nos do transcribe.cpp, `arquivo`.
+fn modelo_de(q: &std::collections::HashMap<String, String>) -> Result<Modelo, Erro> {
+    // só o que o catálogo usa: <dono>/<nome> e <nome>.gguf, sem subir pastas
+    let limpo = |s: &str, barras: usize| s.split('/').count() == barras + 1 && !s.contains("..") && s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c));
+    let repo = q.get("repo").cloned().unwrap_or_else(|| REPO_NEMOTRON.to_string());
+    if !limpo(&repo, 1) {
+        return Err(Erro::Invalido(format!("repositório inválido: {repo}")));
     }
-    Ok(r)
+    let arquivo = q.get("arquivo").cloned();
+    if let Some(a) = arquivo.as_deref().filter(|a| !limpo(a, 0) || !a.ends_with(".gguf") || a.starts_with('.')) {
+        return Err(Erro::Invalido(format!("arquivo inválido: {a}")));
+    }
+    Ok(Modelo { repo, arquivo })
 }
 
 async fn bloqueando<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, Erro> {
@@ -717,41 +823,46 @@ async fn bloqueando<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + S
 
 /// `GET /api/ditado/nativo?repo=`: se está baixado, carregado e o andamento do download.
 pub async fn situacao(Query(q): Query<std::collections::HashMap<String, String>>) -> R {
-    let repo = repo_de(&q)?;
+    let modelo = modelo_de(&q)?;
     Ok(Json(serde_json::json!({
-        "baixado": baixado(&repo),
+        "baixado": baixado(&modelo),
         "carregado": CARREGADO.try_lock().map(|g| g.is_some()).unwrap_or(true),
         "progresso": progresso(),
     })))
 }
 
+/// `GET /api/ditado/nativo/placas`: as placas de vídeo que o motor do ditado enxerga.
+pub async fn api_placas() -> R {
+    Ok(Json(serde_json::json!(bloqueando(|| Ok(voz::placas(&pasta_voz()))).await?)))
+}
+
 /// `POST /api/ditado/nativo/baixar?repo=`: começa a baixar (o andamento em `GET /api/ditado/nativo`).
 pub async fn api_baixar(Query(q): Query<std::collections::HashMap<String, String>>) -> R {
-    baixar(&repo_de(&q)?);
+    baixar(&modelo_de(&q)?);
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 /// `DELETE /api/ditado/nativo?repo=`
 pub async fn api_apagar(Query(q): Query<std::collections::HashMap<String, String>>) -> R {
-    let repo = repo_de(&q)?;
-    bloqueando(move || apagar(&repo)).await?;
+    let modelo = modelo_de(&q)?;
+    bloqueando(move || apagar(&modelo.repo)).await?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-/// `POST /api/ditado/nativo/inicio?repo=&idioma=&recarregar=1`
+/// `POST /api/ditado/nativo/inicio?repo=&arquivo=&idioma=&onde=gpu|cpu&recarregar=1`: onde o modelo ficou.
 pub async fn api_inicio(Query(q): Query<std::collections::HashMap<String, String>>) -> R {
-    let repo = repo_de(&q)?;
+    let modelo = modelo_de(&q)?;
     let idioma = q.get("idioma").cloned().unwrap_or_else(|| "auto".into());
     let recarregar = q.get("recarregar").is_some_and(|v| v == "1");
-    bloqueando(move || comecar(&repo, &idioma, recarregar)).await?;
-    Ok(Json(serde_json::json!({ "ok": true, "threads": threads() })))
+    let na_placa = q.get("onde").is_none_or(|v| v != "cpu");
+    Ok(Json(bloqueando(move || comecar(&modelo, &idioma, na_placa, recarregar)).await?))
 }
 
-/// `POST /api/ditado/nativo/audio` (corpo: f32 little-endian, 16 kHz, mono): o texto novo.
+/// `POST /api/ditado/nativo/audio` (corpo: f32 little-endian, 16 kHz, mono): o texto inteiro até aqui.
 pub async fn api_audio(corpo: axum::body::Bytes) -> R {
     let audio: Vec<f32> = corpo.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-    let novo = bloqueando(move || aceitar(&audio)).await?;
-    Ok(Json(serde_json::json!({ "texto": novo })))
+    let (texto, motor) = bloqueando(move || aceitar(&audio)).await?;
+    Ok(Json(serde_json::json!({ "texto": texto, "motor": motor })))
 }
 
 /// `POST /api/ditado/nativo/fim`: o texto inteiro.

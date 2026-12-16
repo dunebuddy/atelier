@@ -297,8 +297,7 @@ async function abrirStreaming(m: ModeloDitado, d: Dispositivo): Promise<Motor> {
 }
 
 async function abrir(m: ModeloDitado, pedido: Dispositivo): Promise<Motor> {
-  // o de streaming tenta sempre a placa primeiro (no processador não acompanha a fala); cai para o processador se falhar
-  const d: Dispositivo = m.motor === "streaming" && !caiuStreaming ? "gpu" : pedido;
+  const d: Dispositivo = m.motor === "streaming" && caiuStreaming ? "cpu" : pedido;
   try {
     if (m.motor === "streaming") return await abrirStreaming(m, d);
     return m.motor === "parakeet" ? await abrirParakeet(m, d) : (await abrirWhisper(m, d)).motor;

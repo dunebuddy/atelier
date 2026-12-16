@@ -12,6 +12,7 @@ pub mod consultas;
 pub mod conversa;
 pub mod db;
 pub mod ditado;
+pub mod voz;
 pub mod disco;
 pub mod explorador;
 pub mod exportar;

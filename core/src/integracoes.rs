@@ -191,7 +191,7 @@ fn nome_servidor() -> &'static str {
     if cfg!(windows) { "atelier-mcp.exe" } else { "atelier-mcp" }
 }
 
-fn servidor_ao_lado() -> PathBuf {
+pub(crate) fn servidor_ao_lado() -> PathBuf {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join(nome_servidor())))

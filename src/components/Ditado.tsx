@@ -254,7 +254,7 @@ export function BotaoDitado({ aoTexto, aoParcial, aoEnviar, controle, titulo = "
     if (D.ditandoAgora()) { avisar("Já tem um ditado em andamento: termine ele antes de começar outro."); return; }
     soltarModelo.current = D.segurarModelo();
     try {
-      if (D.modeloAtual()?.motor === "streaming") {
+      if (D.aoVivo(D.modeloAtual())) {
         // o texto que volta aparece na hora; a fila e a recuperação são do ditarStreaming
         let desistiu = false;
         const s = D.ditarStreaming({
@@ -451,7 +451,17 @@ export function SecaoDitado() {
   const motivo = placas === null || webgpu === null ? "procurando a placa de vídeo…"
     : !dedicada ? `sem placa de vídeo dedicada (${placas.map((p) => p.nome).join(", ") || "nenhuma achada"}: usa a própria RAM, não economiza nada)`
     : webgpu === "" ? "o WebView desta máquina não tem WebGPU" : "";
-  const dispositivo = D.dispositivo();
+  const forcar = D.forcarProcessador();
+  // no Linux, o motor do núcleo acha as placas por Vulkan (depois de baixado)
+  const noNucleo = D.streamingNativo();
+  const temNativo = D.catalogo().some((m) => m.motor === "transcribe" && baixados.includes(m.id));
+  const [nativas, setNativas] = useState<D.Placa[] | null>(null);
+  useEffect(() => {
+    if (noNucleo && temNativo) D.placasNativas().then(setNativas).catch(() => setNativas([]));
+    else setNativas(null);
+  }, [noNucleo, temNativo]);
+  const placa = noNucleo ? nativas?.[0]?.nome : podeGpu ? dedicada?.nome : undefined;
+  const semPlaca = noNucleo ? (nativas?.length === 0 ? "Não achei placa de vídeo com Vulkan." : "") : podeGpu ? "" : `Placa de vídeo indisponível: ${motivo}.`;
 
   const baixar = async (m: D.ModeloDitado) => {
     setBaixando({ id: m.id, fracao: 0 });
@@ -494,8 +504,6 @@ export function SecaoDitado() {
         {D.catalogo().map((m) => {
           const tem = baixados.includes(m.id);
           const b = baixando?.id === m.id ? baixando : null;
-          // sem placa de vídeo na tela (o Linux), o streaming roda no núcleo do app, no processador (core/src/ditado.rs)
-          const noNucleo = m.motor === "streaming" && D.streamingNativo();
           return (
             <label key={m.id} className={`ditado-modelo${escolhido === m.id ? " escolhido" : ""}${tem ? "" : " sem"}`}>
               <input type="radio" checked={escolhido === m.id} disabled={!tem} onChange={() => D.escolher(m.id)} />
@@ -503,9 +511,8 @@ export function SecaoDitado() {
                 <strong>{m.nome}{m.recomendado && <span className="tag cor-green">recomendado</span>}{carregado?.modelo.id === m.id && <span className="tag cor-blue">na memória</span>}</strong>
                 <small>
                   {m.nota} · {m.idiomas} · download ~{m.tamanho_mb >= 1000 ? `${(m.tamanho_mb / 1000).toFixed(1)} GB` : `${m.tamanho_mb} MB`}
-                  {D.memoriaMedida(m.id) != null && ` · carregado ocupa ~${D.memoriaMedida(m.id)} MB`}
+                  {D.memoriaMedida(m) != null && ` · carregado ocupa ~${D.memoriaMedida(m)} MB`}
                 </small>
-                {noNucleo && <small>Aqui ele roda no processador, direto no núcleo do app (a tela não tem placa de vídeo), usando vários núcleos.</small>}
                 {b && <span className="ditado-barra"><span style={{ width: `${Math.round(b.fracao * 100)}%` }} /></span>}
               </div>
               {tem ? (
@@ -525,15 +532,16 @@ export function SecaoDitado() {
 
       <h4>Onde o modelo roda</h4>
       <label className="ditado-tempo">
-        <select className="campo" value={dispositivo === "gpu" && podeGpu ? "gpu" : "cpu"} onChange={(e) => D.mudarDispositivo(e.target.value as D.Dispositivo)}>
-          <option value="cpu">Processador (RAM)</option>
-          <option value="gpu" disabled={!podeGpu}>Placa de vídeo (VRAM){dedicada ? ` · ${dedicada.nome}, ${Math.round(dedicada.vram_mb / 1024)} GB` : ""}</option>
-        </select>
+        <input type="checkbox" checked={forcar} style={{ accentColor: "var(--acento)" }} onChange={(e) => D.mudarForcarProcessador(e.target.checked)} />
+        Forçar no processador (não usar a placa de vídeo)
       </label>
       <p className="dica">
-        {podeGpu
-          ? "Na placa de vídeo o ditado sai da RAM e fica mais rápido. O Parakeet na placa usa o modelo em 32 bits (o de 8 bits erra no WebGPU): é outro download, bem maior (~2,4 GB). Se a placa falhar ao carregar, o ditado volta sozinho para o processador e avisa."
-          : `Placa de vídeo indisponível: ${motivo}.`}
+        {forcar ? "O ditado fica no processador, mesmo com placa de vídeo."
+          : semPlaca ? `${semPlaca} O ditado fica no processador.`
+          : <>Com placa de vídeo, o ditado usa ela{placa ? ` (aqui, ${placa})` : ""}. Se ela falhar, passa sozinho para o processador e avisa.</>}
+        {!forcar && !semPlaca && (noNucleo
+          ? " No Linux, só o Cohere Transcribe usa a placa; os outros modelos rodam no processador."
+          : " O Parakeet e o Whisper usam na placa um arquivo maior (o Parakeet, ~2,4 GB): baixados antes para o processador, continuam nele até você baixar de novo.")}
       </p>
 
       <h4>Memória</h4>
@@ -581,8 +589,9 @@ export function IndicadorDitado({ interfaceRam }: { interfaceRam: number | null 
   if (!e) return null;
   // medida de verdade: a interface agora menos a interface antes de o modelo subir (sem a medida de antes, "…")
   const ram = interfaceRam != null && e.ramAntes != null ? Math.max(0, interfaceRam - e.ramAntes) : null;
-  const mb = ram != null ? `~${Math.round(ram / 1048576)} MB` : "…";
-  const onde = e.dispositivo === "gpu" ? "na placa de vídeo" : "no processador";
+  const mb = e.memoria != null ? `~${e.memoria} MB` : ram != null ? `~${Math.round(ram / 1048576)} MB` : "";
+  const onde = e.dispositivo === "gpu" ? `na placa de vídeo${e.placa ? ` (${e.placa})` : ""}` : "no processador";
+  const ocupa = !mb ? "" : e.memoria != null ? `, ocupa ${mb}` : ` (a interface cresceu ${mb} desde que ele subiu)`;
   const min = D.minutosParaDescarregar();
   const ditando = D.ditandoAgora();
   const resta = min > 0 && !ditando ? Math.max(0, Math.ceil((e.ultimoUso + min * 60_000 - Date.now()) / 60_000)) : null;
@@ -592,9 +601,9 @@ export function IndicadorDitado({ interfaceRam }: { interfaceRam: number | null 
       className="bs-medida ditado-indicador"
       disabled={ditando}
       onClick={D.descarregar}
-      title={`Ditado: ${e.modelo.nome} carregado ${onde} (a interface cresceu ${mb} desde que ele subiu)${resta != null ? ` · descarrega em ${resta} min sem uso` : ""}. ${ditando ? "Fica na memória até o ditado terminar." : "Clique para descarregar agora."}`}
+      title={`Ditado: ${e.modelo.nome} carregado ${onde}${ocupa}${resta != null ? ` · descarrega em ${resta} min sem uso` : ""}. ${ditando ? "Fica na memória até o ditado terminar." : "Clique para descarregar agora."}`}
     >
-      <Mic size={12} /> {e.modelo.nome} · {mb}{e.dispositivo === "gpu" ? " · placa" : ""}{resta != null ? ` · ${resta} min` : ""}
+      <Mic size={12} /> {e.modelo.nome}{mb && ` · ${mb}`}{e.dispositivo === "gpu" ? " · placa" : ""}{resta != null ? ` · ${resta} min` : ""}
     </button>
   );
 }

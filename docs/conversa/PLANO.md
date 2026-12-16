@@ -276,3 +276,20 @@ vai para a `master`: quando a tela de verdade existir, ele sai.
   ACP. É o mesmo que o Zed e o JetBrains fazem; fica registrado.
 - **Peso**: os adaptadores são baixados à parte (não engordam o instalador).
 - **Windows** continua alvo: adaptadores e caminhos testados lá também.
+
+## 12. Orquestrador (0.2.61, #70)
+
+Modo da conversa (Fazer, Planejar, Orquestrar): o agente divide o pedido e passa cada tarefa a outro modelo pelas ferramentas
+`modelos`, `despachar`, `tarefas` e `parar_tarefa` do MCP da conversa. Código em `core/src/conversa/orquestra.rs`; os modelos,
+com a diretiva de fábrica e o que cada provedor consegue fazer, em `catalogo.json`; quanto resta de cada conta em `cota.rs`
+(perguntado ao agente instalado, sem ler credencial).
+
+- Cada tarefa é uma conversa com `pai_id`: não aparece na lista nem na busca, e sai junto com a de cima.
+- Só o orquestrador fala com a equipe. O relato volta como mensagem dele (evento `retorno`), e ele confere.
+- Até 3 ao mesmo tempo por conversa; na mesma pasta, só uma que escreve por vez (uma worktree por tarefa fica para depois).
+- Conta com menos de 10% é poupada se outra liberada tem folga. Sem resposta, a cota é "desconhecida", nunca cheia nem vazia.
+- O app fechou no meio: as tarefas ficam "interrompidas", e o orquestrador sabe disso na próxima mensagem.
+- Arquivos mudados: os da equipe entram na mesma lista, com o selo de quem mudou (lidos da conversa da tarefa por
+  `GET /api/conversas/{id}/tarefas/{tarefa}`). O que muda por comando de terminal é medido em `mudou.rs`, pelo estado do git antes
+  e depois de cada comando: só dentro de um repositório, e sem desfazer (pode ter mudança do Paulo no meio). Quem só lê não é
+  medido, nem o orquestrador enquanto a equipe trabalha.

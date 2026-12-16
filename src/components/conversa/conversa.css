@@ -88,7 +88,7 @@
 
 .cv-msg { display: flex; flex-direction: column; }
 .cv-usuario { align-items: flex-end; margin-top: 6px; }
-.cv-balao { background: var(--acento-suave); color: var(--texto); padding: 9px 14px; border-radius: 16px 16px 4px 16px; max-width: 80%; line-height: 1.5; white-space: pre-wrap; position: relative; }
+.cv-balao { background: var(--acento-suave); color: var(--texto); padding: 9px 14px; border-radius: 16px 16px 4px 16px; max-width: 80%; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; position: relative; }
 /* os botões ficam ao lado do balão: embaixo, escondidos, eles abriam um vão maior que o de cima */
 .cv-linha-balao { align-self: stretch; display: flex; justify-content: flex-end; align-items: center; gap: 6px; }
 .cv-acoes-msg { flex: none; display: flex; align-items: center; gap: 2px; color: var(--texto-3); opacity: 0; transition: opacity .15s; }
@@ -275,7 +275,7 @@
 .cv-passos-cab:hover { color: var(--texto); }
 .cv-passos-cab .cv-fraco { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 420px; }
 
-.cv-aviso { align-self: center; font-size: 12px; color: var(--texto-3); padding: 3px 10px; border-radius: 99px; background: var(--hover); white-space: pre-wrap; max-width: 90%; }
+.cv-aviso { align-self: center; font-size: 12px; color: var(--texto-3); padding: 3px 10px; border-radius: 99px; background: var(--hover); white-space: pre-wrap; overflow-wrap: anywhere; max-width: 90%; }
 .cv-bloco .cv-aviso { align-self: flex-start; margin-left: 29px; border-radius: 8px; }
 .cv-aviso.erro { color: var(--t-red); background: color-mix(in srgb, var(--t-red) 10%, transparent); }
 .cv-aviso.aviso { color: var(--t-yellow); background: color-mix(in srgb, var(--t-yellow) 12%, transparent); }
@@ -642,3 +642,32 @@
 .cv-titulo-linha { display: flex; align-items: center; gap: 4px; min-width: 0; }
 .cv-titulo-linha .cv-renomear { opacity: 0; }
 .cv-cab:hover .cv-titulo-linha .cv-renomear, .cv-titulo-linha .cv-renomear:focus-visible { opacity: 1; }
+
+/* as listas de tarefas que já terminaram */
+.cv-antes-cab { display: flex; align-items: center; gap: 5px; width: 100%; padding: 6px 8px; border-radius: 7px; font-size: 12px; color: var(--texto-3); text-align: left; }
+.cv-antes-cab:hover { color: var(--texto); }
+.cv-antes-cab[aria-expanded="true"] .cvs-seta { transform: none; }
+.cv-antes-lista > div:first-child { display: flex; align-items: center; border-radius: 8px; }
+.cv-antes-lista > div:first-child:hover, .cv-antes-lista > div:first-child:focus-within { background: var(--hover); }
+.cv-antes-lista > div > button:first-child { flex: 1; min-width: 0; padding: 5px 8px; text-align: left; }
+.cv-antes-lista b, .cv-antes-lista > div > button > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cv-antes-lista b { font-size: 12.5px; font-weight: 500; color: var(--texto-2); }
+.cv-antes-lista > div > button > span { font-size: 11.5px; color: var(--texto-3); }
+.cv-antes-ir { flex-shrink: 0; display: grid; place-items: center; width: 24px; height: 24px; margin-right: 4px; border-radius: 6px; color: var(--texto-3); opacity: 0; }
+.cv-antes-lista > div:hover .cv-antes-ir, .cv-antes-ir:focus-visible { opacity: 1; }
+.cv-antes-ir:hover { color: var(--texto); }
+.cv-trab-tarefa { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.cv-pontinhos { display: inline-flex; gap: 2px; flex-shrink: 0; }
+.cv-pontinhos i { width: 3px; height: 3px; border-radius: 50%; background: var(--acento); animation: cv-pulinho 1.2s infinite ease-in-out; }
+.cv-pontinhos i:nth-child(2) { animation-delay: .15s; } .cv-pontinhos i:nth-child(3) { animation-delay: .3s; }
+@keyframes cv-pulinho { 0%, 60%, 100% { transform: none; opacity: .5; } 30% { transform: translateY(-3px); opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .cv-pontinhos i { animation: none; } }
+.orq-trab.rodando.refazendo .cv-pontinhos i { background: var(--t-orange); }
+
+/* janela estreita: a lista de conversas abre por cima do chat, sem espremer */
+.cv-tela.por-cima { position: relative; }
+.cv-tela.por-cima > .cv-lista { position: absolute; inset: 0 auto 0 0; z-index: 30; max-width: 85%; box-shadow: 6px 0 24px rgb(0 0 0 / .3); }
+.cv-veu { position: absolute; inset: 0; z-index: 29; background: rgb(0 0 0 / .25); }
+/* sem a barra do lado, a faixa da equipe já diz isso em cima da caixa */
+.cv-tela:not(.largo) .cv-espera-equipe { display: none; }

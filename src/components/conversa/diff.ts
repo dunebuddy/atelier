@@ -3,6 +3,8 @@
 export type LinhaDiff = { tipo: "+" | "-" | " " | "…"; texto: string };
 
 export function diffLinhas(antes: string | null | undefined, depois: string): LinhaDiff[] {
+  // mudou, mas não é texto
+  if (!antes && !depois) return [];
   const a = (antes ?? "").split("\n");
   const b = depois.split("\n");
   if (!antes) return b.map((texto) => ({ tipo: "+", texto }));

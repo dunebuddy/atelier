@@ -1,0 +1,237 @@
+// Configurações → Orquestrador: de onde ele pode escolher (só o provedor da conversa, ou os modelos marcados de
+// vários), o texto que descreve cada modelo (numa página própria, que pode ser longo) e o que cada provedor consegue fazer.
+import { useEffect, useRef, useState } from "react";
+import { ArrowLeft, Check, ChevronRight, Minus, Pencil, Undo2 } from "lucide-react";
+import { BASE, type Preferencias } from "../../api";
+import { falhou, quando } from "../../ui";
+import { Selo } from "./agentes";
+import { CAPACIDADES, FAZ, PROVEDORES, type CapacidadeId, type ModeloOrq, type ProvedorId, type ProvedorOrq } from "./modelosOrquestrador";
+import "./orquestrador.css";
+
+type PrefsOrq = { escolhe: string; liberados: string[]; vetados: string[]; diretivas: Record<string, string>; ligado: boolean };
+const chaveDe = (p: ProvedorId, m: string) => `${p}/${m}`;
+/** os que vêm marcados de fábrica no Mix & match */
+const DE_FABRICA = PROVEDORES.flatMap((p) => p.modelos.filter((m) => !m.desligado).map((m) => chaveDe(p.id, m.id)));
+const resumo = (t: string) => t.split(/\n\s*\n/)[0];
+
+/** Quanto sobra de cada conta. `null`: o agente não está nesta máquina. */
+interface CotaOrq { janelas: { nome: string; usado: number; volta?: string | null }[]; acabou?: boolean }
+type Cotas = Partial<Record<ProvedorId, CotaOrq | null>>;
+
+export function SecaoOrquestrador({ prefs, mudar: mudarPrefs }: { prefs: Preferencias; mudar: (d: Partial<Preferencias>) => void }) {
+  const p: PrefsOrq = { ...prefs.orquestrador, liberados: prefs.orquestrador.liberados ?? DE_FABRICA };
+  const [cotas, setCotas] = useState<Cotas | null>(null);
+  useEffect(() => {
+    fetch(`${BASE}/orquestrador/cotas`).then(async (r) => (r.ok ? setCotas(await r.json()) : Promise.reject(new Error(`erro ${r.status}`)))).catch((e) => { setCotas({}); falhou(e); });
+  }, []);
+  const [aba, setAba] = useState<"modelos" | "capacidades">("modelos");
+  const [aberto, setAberto] = useState<{ prov: ProvedorOrq; m: ModeloOrq } | null>(null);
+  const topo = useRef<HTMLDivElement>(null);
+  const rolou = useRef(0);
+  const mudar = (d: Partial<PrefsOrq>) => mudarPrefs({ orquestrador: { ...prefs.orquestrador, ...d } });
+  const mix = p.escolhe === "mix";
+  const marcar = (ks: string[], sim: boolean) => mudar({ liberados: sim ? [...new Set([...p.liberados, ...ks])] : p.liberados.filter((x) => !ks.includes(x)) });
+  const gravar = (k: string, texto: string, fabrica: string) => {
+    const { [k]: _, ...resto } = p.diretivas;
+    const t = texto.trim();
+    mudar({ diretivas: !t || t === fabrica ? resto : { ...resto, [k]: t } });
+  };
+  // a página do modelo abre no começo; ao voltar, a lista fica onde estava
+  const corpo = () => topo.current?.closest<HTMLElement>(".config-corpo");
+  const abrir = (x: typeof aberto) => { if (x) rolou.current = corpo()?.scrollTop ?? 0; setAberto(x); };
+  useEffect(() => { corpo()?.scrollTo({ top: aberto ? 0 : rolou.current }); }, [aberto]);
+
+  if (aberto) {
+    const k = chaveDe(aberto.prov.id, aberto.m.id);
+    return <div ref={topo}><PaginaModelo key={k} {...aberto} texto={p.diretivas[k]} gravar={(t) => gravar(k, t, aberto.m.diretiva)} voltar={() => abrir(null)} /></div>;
+  }
+  const usaveis = PROVEDORES.filter((x) => cotas?.[x.id] !== null).flatMap((x) => x.modelos.map((m) => chaveDe(x.id, m.id)));
+  const nenhum = mix && !usaveis.some((k) => p.liberados.includes(k));
+  return (
+    <div ref={topo}>
+      <h3>Orquestrador</h3>
+      <p className="dica">
+        No modo Orquestrar, o agente da conversa divide o pedido em tarefas, passa cada uma ao modelo mais barato que
+        a faz bem, confere o resultado e entrega tudo a você.
+      </p>
+      <h4>Orquestrador pode escolher</h4>
+      <div className="inicio-bancada">
+        <label className={mix ? "" : "ligado"}>
+          <input type="radio" name="orq" checked={!mix} onChange={() => mudar({ escolhe: "provedor" })} />
+          <strong>Modelos do mesmo provedor <span className="dica-inline">(padrão)</span></strong>
+          <small>Conversando com o Claude, ele usa só modelos da Anthropic; com o Codex, só os da OpenAI. Não precisa configurar nada.</small>
+        </label>
+        <label className={mix ? "ligado" : ""}>
+          <input type="radio" name="orq" checked={mix} onChange={() => mudar({ escolhe: "mix" })} />
+          <strong>Mix &amp; match</strong>
+          <small>Você marca os modelos, de qualquer provedor. Ele usa o mais barato que faz bem e equilibra as contas: se uma está no fim, o trabalho vai para outra.</small>
+        </label>
+      </div>
+      {nenhum && <p className="orq-alerta" role="status">Marque pelo menos um modelo. Sem nenhum, vale o padrão: os do provedor da conversa.</p>}
+
+      <div className="orq-abas" role="tablist">
+        {([["modelos", "Modelos"], ["capacidades", "O que cada um consegue fazer"]] as const).map(([id, nome]) => (
+          <button key={id} role="tab" aria-selected={aba === id} onClick={() => setAba(id)}>{nome}</button>
+        ))}
+      </div>
+      {aba === "modelos" ? (
+        <>
+          {PROVEDORES.map((prov) => {
+            const fora = cotas?.[prov.id] === null;
+            const ks = prov.modelos.map((m) => chaveDe(prov.id, m.id));
+            const ligados = ks.filter((k) => p.liberados.includes(k)).length;
+            return (
+              <section key={prov.id} className={`orq-prov${fora ? " fora" : ""}`}>
+                <header>
+                  {mix && <Caixa ligada={!fora && ligados === ks.length} meia={!fora && ligados > 0 && ligados < ks.length} desligada={fora} nome={`Todos da ${prov.nome}`} mudar={(v) => marcar(ks, v)} />}
+                  <Selo agente={prov.agente} tamanho={18} /><b>{prov.nome}</b><Cota c={cotas ? cotas[prov.id] : "lendo"} />
+                </header>
+                {prov.modelos.map((m) => {
+                  const k = chaveDe(prov.id, m.id), minha = p.diretivas[k];
+                  const solto = mix && !p.liberados.includes(k);
+                  return (
+                    <div key={k} className={`orq-modelo${solto ? " solto" : ""}`}>
+                      {mix && <Caixa ligada={!fora && !solto} desligada={fora} nome={m.nome} mudar={(v) => marcar([k], v)} />}
+                      <button onClick={() => abrir({ prov, m })} title={`Ver e mudar o texto do ${m.nome}`}>
+                        <span className="orq-nome"><b>{m.nome}</b><Gasto n={m.gasto} /></span>
+                        <span className="orq-resumo">{resumo(minha ?? m.diretiva)}</span>
+                        {minha && <span className="tag cor-blue">editado</span>}
+                        <ChevronRight size={15} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </section>
+            );
+          })}
+        </>
+      ) : <Quadro cotas={cotas ?? {}} p={p} mix={mix} mudar={(vetados) => mudar({ vetados })} />}
+
+      <h4>Conversa nova</h4>
+      <label className="menu-item" style={{ cursor: "pointer", paddingLeft: 0 }}>
+        <input type="checkbox" checked={p.ligado} style={{ accentColor: "var(--acento)" }} onChange={(e) => mudar({ ligado: e.target.checked })} />
+        Começar no modo Orquestrar
+      </label>
+    </div>
+  );
+}
+
+/** O quadro de capacidades: uma linha por coisa a fazer, uma coluna por provedor. No Mix & match a marca se desliga. */
+function Quadro({ cotas, p, mix, mudar }: { cotas: Cotas; p: PrefsOrq; mix: boolean; mudar: (v: string[]) => void }) {
+  const pode = (prov: ProvedorOrq, c: CapacidadeId) => cotas[prov.id] !== null && !!FAZ[prov.id][c] && !p.vetados.includes(chaveDe(prov.id, c))
+    && prov.modelos.some((m) => p.liberados.includes(chaveDe(prov.id, m.id)));
+  return (
+    <>
+      <p className="dica">
+        Antes de olhar o preço, o orquestrador descarta quem não consegue fazer a tarefa.
+        {mix ? " Desmarque o que você não quer que um provedor faça: só imagem pelo Google, por exemplo." : " Se o provedor da conversa não consegue, ele avisa e sugere outro caminho. No Mix & match você escolhe quem faz o quê."}
+      </p>
+      <table className="orq-quadro">
+        <thead><tr><th />{PROVEDORES.map((x) => <th key={x.id} className={cotas[x.id] === null ? "fora" : ""}><span><Selo agente={x.agente} tamanho={15} /> {x.nome}</span></th>)}</tr></thead>
+        <tbody>
+          {CAPACIDADES.map((c) => (
+            <tr key={c.id}>
+              <th scope="row">{c.nome}{mix && !PROVEDORES.some((x) => pode(x, c.id)) && PROVEDORES.some((x) => FAZ[x.id][c.id]) && <small>ninguém liberado</small>}{PROVEDORES.every((x) => FAZ[x.id][c.id] === null) && <small className="nenhum">o agente sugere outro caminho</small>}</th>
+              {PROVEDORES.map((x) => {
+                const f = FAZ[x.id][c.id], k = chaveDe(x.id, c.id), fora = cotas[x.id] === null;
+                const ligada = !p.vetados.includes(k);
+                return (
+                  <td key={x.id} className={fora ? "fora" : ""}>
+                    {f === undefined ? <span className="orq-nsei">a confirmar</span> : f === null ? <Minus size={14} className="orq-nao" aria-label="Não faz" /> : (
+                      <label title={f.melhor ? "O melhor nesta tarefa, pelas comparações publicadas" : undefined}>
+                        {mix ? <Caixa ligada={ligada && !fora} desligada={fora} nome={`${c.nome}: ${x.nome}`} mudar={(v) => mudar(v ? p.vetados.filter((y) => y !== k) : [...p.vetados, k])} /> : <Check size={14} className="orq-sim" aria-label="Faz" />}
+                        <span className={mix && !ligada ? "solto" : ""}>{f.como}{f.melhor && <em>melhor</em>}</span>
+                      </label>
+                    )}
+                  </td>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </>
+  );
+}
+
+/** A página de um modelo: o texto inteiro que o orquestrador lê, para ver com calma ou mudar. */
+function PaginaModelo({ prov, m, texto, gravar, voltar }: { prov: ProvedorOrq; m: ModeloOrq; texto?: string; gravar: (t: string) => void; voltar: () => void }) {
+  const [edicao, setEdicao] = useState<string | null>(null);
+  const vale = texto ?? m.diretiva;
+  return (
+    <div className="orq-pagina">
+      <button className="orq-voltar" onClick={voltar}><ArrowLeft size={14} /> Orquestrador</button>
+      <div className="orq-pagina-cab">
+        <Selo agente={prov.agente} tamanho={26} />
+        <div><h3>{m.nome}</h3><span>{prov.nome} <Gasto n={m.gasto} com /></span></div>
+      </div>
+      {m.desligado && <p className="orq-alerta">{m.desligado}</p>}
+      <div className="orq-pagina-barra">
+        <h4>Quando usar este modelo{texto && <span className="tag cor-blue">editado por você</span>}</h4>
+        {edicao == null && <>
+          {texto && <button className="btn" onClick={() => gravar("")}><Undo2 size={13} /> Voltar ao original</button>}
+          <button className="btn" onClick={() => setEdicao(vale)}><Pencil size={13} /> Editar</button>
+        </>}
+      </div>
+      {edicao == null ? <Texto t={vale} /> : (
+        <div className="orq-editor">
+          <textarea autoFocus className="campo" value={edicao} aria-label={`Quando usar o ${m.nome}`} onChange={(e) => setEdicao(e.target.value)} onKeyDown={(e) => {
+            if (e.key === "Escape") { e.stopPropagation(); e.nativeEvent.stopImmediatePropagation(); if (edicao === vale) setEdicao(null); }
+            if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); gravar(edicao); setEdicao(null); }
+          }} />
+          <div>
+            <button className="btn primario" onClick={() => { gravar(edicao); setEdicao(null); }}><Check size={13} /> Salvar</button>
+            <button className="btn" onClick={() => setEdicao(null)}>Cancelar</button>
+            <span className="dica-inline">O primeiro parágrafo é o resumo que aparece na lista.</span>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** O texto com o pouco de formato que ele usa: parágrafos, linhas com "-" e títulos terminados em ":". */
+function Texto({ t }: { t: string }) {
+  return (
+    <div className="orq-texto">
+      {t.split(/\n\s*\n/).map((bloco, i) => {
+        const linhas = bloco.split("\n");
+        const titulo = linhas.length > 1 && /^[^-].*:$/.test(linhas[0].trim()) ? linhas.shift()!.trim().slice(0, -1) : null;
+        const lista = linhas.every((l) => /^\s*-\s/.test(l));
+        return (
+          <div key={i}>
+            {titulo && <b>{titulo}</b>}
+            {lista ? <ul>{linhas.map((l, k) => <li key={k}>{l.replace(/^\s*-\s/, "")}</li>)}</ul> : <p>{linhas.join("\n")}</p>}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function Cota({ c }: { c: CotaOrq | null | undefined | "lendo" }) {
+  return (
+    <span className="orq-cotas">
+      {c === "lendo" ? "Vendo quanto resta da conta…" : c === null ? "Não instalado neste computador" : !c?.janelas.length ? (c?.acabou ? "A conta está sem cota agora" : "Uso da conta: não informado") : c.janelas.map((j) => {
+        const resta = Math.max(0, 100 - j.usado);
+        return (
+          <span key={j.nome} className={`orq-cota${resta < 10 ? " fim" : resta < 30 ? " pouco" : ""}`} title={`${j.nome}: resta ${resta}%.${j.volta ? ` Renova ${quando(j.volta)}.` : ""}`}>
+            {j.nome} <i><em style={{ width: `${resta}%` }} /></i> resta {resta}%
+          </span>
+        );
+      })}
+    </span>
+  );
+}
+
+/** Quanto o modelo gasta da conta, de 1 a 4. */
+function Gasto({ n, com }: { n: number; com?: boolean }) {
+  const t = ["", "Gasta pouco", "Gasto médio", "Gasta bastante", "É o que mais gasta"][n];
+  return <><span className="orq-gasto" role="img" aria-label={t} title={t}>{[1, 2, 3, 4].map((i) => <i key={i} className={i <= n ? "cheio" : ""} />)}</span>{com && t}</>;
+}
+
+function Caixa({ ligada, meia, desligada, nome, mudar }: { ligada: boolean; meia?: boolean; desligada?: boolean; nome: string; mudar: (v: boolean) => void }) {
+  const r = useRef<HTMLInputElement>(null);
+  useEffect(() => { if (r.current) r.current.indeterminate = !!meia; }, [meia]);
+  return <input ref={r} type="checkbox" className="orq-caixa" checked={ligada} disabled={desligada} aria-label={nome} onChange={(e) => mudar(e.target.checked)} />;
+}

@@ -393,6 +393,37 @@ const MIGRACOES: &[&str] = &[
       PRIMARY KEY (conversa_id, seq)
     );
     "#,
+    // 19 — o orquestrador (conversa/orquestra.rs): cada trabalho que ele passa a outro modelo é uma conversa com `pai_id`
+    //      (não aparece na lista nem na busca) e uma linha em `conversa_tarefas`, que diz em que pé está.
+    r#"
+    ALTER TABLE conversas ADD COLUMN pai_id INTEGER;
+    CREATE INDEX conversas_pai ON conversas (pai_id) WHERE pai_id IS NOT NULL;
+    CREATE TABLE conversa_tarefas (
+      id INTEGER PRIMARY KEY,
+      pai_id INTEGER NOT NULL,
+      conversa_id INTEGER NOT NULL,
+      evento INTEGER NOT NULL DEFAULT 0,
+      titulo TEXT NOT NULL,
+      pedido TEXT NOT NULL,
+      agente TEXT NOT NULL,
+      modelo TEXT NOT NULL,
+      esforco TEXT NOT NULL DEFAULT '',
+      motivo TEXT NOT NULL DEFAULT '',
+      pasta TEXT NOT NULL,
+      escreve INTEGER NOT NULL DEFAULT 1,
+      estado TEXT NOT NULL DEFAULT 'fila',
+      vez INTEGER NOT NULL DEFAULT 1,
+      agora TEXT NOT NULL DEFAULT '',
+      mudou INTEGER NOT NULL DEFAULT 0,
+      espera TEXT,
+      resultado TEXT,
+      criada_em TEXT NOT NULL,
+      comecou_em TEXT,
+      terminou_em TEXT
+    );
+    CREATE INDEX conversa_tarefas_pai ON conversa_tarefas (pai_id);
+    CREATE INDEX conversa_tarefas_conversa ON conversa_tarefas (conversa_id);
+    "#,
 ];
 
 // ---------- relações ----------

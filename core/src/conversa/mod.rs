@@ -11,7 +11,10 @@
 pub mod acp;
 pub mod agentes;
 pub mod banco;
+pub mod cota;
 pub mod desfazer;
+mod mudou;
+pub mod orquestra;
 
 use crate::api::Banco;
 use crate::db::{self, Erro};
@@ -56,6 +59,8 @@ struct Quadro {
     fila_passou: u64,
     /// a próxima mensagem que o agente sugere (aparece apagada na caixa vazia); não fica gravada
     sugestao: Option<String>,
+    /// as tarefas que esta conversa passou a outros modelos (orquestra.rs)
+    equipe: Vec<Value>,
 }
 
 /// O texto da primeira sugestão de um `prompt_suggestions_update` (ACP, ainda instável).
@@ -71,6 +76,21 @@ fn juntar_fila(fila: &[Value]) -> Value {
     let textos: Vec<&str> = fila.iter().filter_map(|m| m["texto"].as_str()).map(str::trim).filter(|t| !t.is_empty()).collect();
     let anexos: Vec<Value> = fila.iter().flat_map(|m| m["anexos"].as_array().cloned().unwrap_or_default()).collect();
     json!({ "id": 0, "texto": textos.join("\n\n"), "anexos": anexos, "oculto": fila.iter().all(|m| m["oculto"] == true), "juntas": fila.len() })
+}
+
+/// A primeira da fila. Relatos da equipe seguidos vão juntos: o orquestrador confere tudo de uma vez.
+fn tirar_a_proxima(fila: &mut Vec<Value>) -> Option<Value> {
+    if fila.is_empty() {
+        return None;
+    }
+    let mut m = fila.remove(0);
+    while m["retorno"].is_array() && fila.first().is_some_and(|n| n["retorno"].is_array()) {
+        let n = fila.remove(0);
+        m["texto"] = json!(format!("{}\n\n{}", m["texto"].as_str().unwrap_or(""), n["texto"].as_str().unwrap_or("")));
+        let mais = n["retorno"].as_array().cloned().unwrap_or_default();
+        m["retorno"].as_array_mut().unwrap().extend(mais);
+    }
+    Some(m)
 }
 
 /// Põe a mensagem na fila. Uma que saiu para edição volta com o `id` que tinha, para o mesmo lugar; se a fila já passou
@@ -92,7 +112,7 @@ impl Quadro {
     fn resumo(&self) -> Value {
         json!({
             "conversa": self.linha.json(), "estado": self.linha.estado, "trabalhando": self.trabalhando,
-            "iniciando": self.iniciando, "fila": self.fila, "sugestao": self.sugestao,
+            "iniciando": self.iniciando, "fila": self.fila, "sugestao": self.sugestao, "equipe": self.equipe,
         })
     }
 }
@@ -162,21 +182,26 @@ fn obter(bancada: &str, id: i64) -> Result<Arc<Viva>, Erro> {
     let conn = db::abrir(&crate::bancada::banco_da(bancada))?;
     let linha = banco::ler(&conn, id)?;
     let eventos = banco::eventos(&conn, id)?;
+    let nota = orquestra::recuperar(&conn, id, |c| vivas.contains_key(&(chave(bancada), c)));
+    let equipe = orquestra::equipe(&conn, id);
     let (tx, rx) = mpsc::unbounded_channel();
     let viva = Arc::new(Viva {
         cmd: tx,
         saida: broadcast::channel(1024).0,
-        quadro: Mutex::new(Quadro { linha, eventos, trabalhando: false, iniciando: false, fila: vec![], proximo_id: 1, fila_passou: 0, sugestao: None }),
+        quadro: Mutex::new(Quadro { linha, eventos, trabalhando: false, iniciando: false, fila: vec![], proximo_id: 1, fila_passou: 0, sugestao: None, equipe }),
     });
     vivas.insert((chave(bancada), id), viva.clone());
-    let ator = Ator::novo(viva.clone(), conn, bancada.to_string(), id);
+    let ator = Ator::novo(viva.clone(), conn, bancada.to_string(), id, nota);
     tokio::spawn(ator.rodar(rx));
     Ok(viva)
 }
 
 pub enum Cmd {
     /// `da_fila`: a mensagem saiu da fila para edição, com este id, e volta para o lugar dela
-    Enviar { texto: String, anexos: Vec<Value>, oculto: bool, da_fila: Option<u64> },
+    /// `retorno`: não é do Paulo, é o relato de tarefas que terminaram (o que o cartão no fio mostra)
+    Enviar { texto: String, anexos: Vec<Value>, oculto: bool, da_fila: Option<u64>, retorno: Option<Value> },
+    /// uma tarefa da equipe mudou; `nota`: o que o orquestrador fica sabendo na próxima mensagem
+    Equipe { nota: Option<String>, aviso: Option<(String, &'static str)> },
     Parar,
     Trocar { agente: String },
     Compactar,
@@ -197,8 +222,8 @@ pub enum Cmd {
     Voltar { evento: usize, desfazer: bool },
     /// a mensagem `evento` (sua) muda para `texto`: o que veio dela em diante sai e a nova vai ao agente
     Editar { evento: usize, texto: String, desfazer: bool },
-    /// liga ou desliga o modo Planejar (vale na próxima mensagem)
-    Planejar { ligar: bool },
+    /// "fazer", "planejar" ou "orquestrar" (vale na próxima mensagem)
+    Modo { modo: String },
     /// sai do Planejar e manda o agente executar o plano que fez
     ExecutarPlano,
     EnviarAgora { id: u64 },
@@ -260,6 +285,17 @@ struct Ator {
     planejar_aplicado: Option<bool>,
     /// formulários do agente esperando resposta (`elicitation/create`): evento → id do pedido
     formularios: HashMap<usize, Value>,
+    /// o agente vivo sabe que está (ou não) no modo Orquestrar
+    orquestrar_aplicado: bool,
+    /// esta conversa é uma tarefa que outra passou (orquestra.rs)
+    pai: Option<i64>,
+    /// a tarefa acabou, com este estado, e falta entregar
+    entregar: Option<&'static str>,
+    /// o último "o que faz agora" que a tarefa contou, e quando
+    contou: String,
+    contou_em: Instant,
+    /// o que os comandos do agente mudam nos arquivos
+    vigia: mudou::Vigia,
 }
 
 async fn receber(e: &mut Option<mpsc::UnboundedReceiver<Entrada>>) -> Option<Entrada> {
@@ -285,6 +321,14 @@ fn texto_do(conteudo: &Value) -> String {
     }
 }
 
+/// Trabalho curto que bloqueia (o git, o disco) sem segurar as outras tarefas do Tokio.
+fn bloquear_aqui<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
+
 fn cortar(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
@@ -294,6 +338,49 @@ fn cortar(s: &str, max: usize) -> String {
         i -= 1;
     }
     format!("{}\n… (cortado: {} caracteres a mais)", &s[..i], s.len() - i)
+}
+
+/// Listas de tarefas terminadas que a conversa lembra.
+const LOTES_GUARDADOS: usize = 200;
+
+/// As tarefas vão em lotes: com todas terminadas, a lista fica à vista até começar coisa nova, e aí as de antes saem.
+/// Os agentes mandam sempre a lista inteira (a do Claude só cresce), então `antes` guarda os textos das que já saíram.
+/// Devolve (antes, as que aparecem). Uma tarefa antiga reaberta volta a aparecer.
+fn lote_de_tarefas(anterior: &Value, novas: Vec<Value>) -> (Vec<Value>, Vec<Value>) {
+    let acabou = |x: &Value| matches!(x["estado"].as_str(), Some("feito" | "cancelado"));
+    let mut antes = anterior["antes"].as_array().cloned().unwrap_or_default();
+    let vistas = anterior["itens"].as_array().cloned().unwrap_or_default();
+    if vistas.iter().all(acabou) && !novas.iter().all(acabou) {
+        antes.extend(vistas.iter().map(|x| x["texto"].clone()));
+    }
+    let mut sairam = vec![];
+    let itens = novas.into_iter().filter(|x| {
+        let Some(i) = antes.iter().position(|a| acabou(x) && *a == x["texto"]) else { return true };
+        sairam.push(antes.remove(i));
+        false
+    }).collect();
+    (sairam, itens)
+}
+
+/// A lista que estava à vista deu lugar a outra (ou acabou): nenhuma das tarefas dela continua.
+fn trocou_de_lote(anterior: &Value, itens: &[Value]) -> bool {
+    let vistas = anterior["itens"].as_array().map(Vec::as_slice).unwrap_or_default();
+    !vistas.is_empty() && !vistas.iter().any(|v| itens.iter().any(|x| x["texto"] == v["texto"]))
+}
+
+/// Guarda a lista que saiu em `tarefas_antes` (a mais nova no fim). Sem nada feito, não há o que lembrar.
+fn guardar_lote(estado: &mut Value, lote: &Value) {
+    if !lote["itens"].as_array().is_some_and(|l| l.iter().any(|x| x["estado"] == "feito")) {
+        return;
+    }
+    if !estado["tarefas_antes"].is_array() {
+        estado["tarefas_antes"] = json!([]);
+    }
+    let l = estado["tarefas_antes"].as_array_mut().unwrap();
+    l.push(json!({ "agente": lote["agente"], "itens": lote["itens"], "desde": lote["desde"], "ate": lote["hora"], "evento": lote["evento"] }));
+    if l.len() > LOTES_GUARDADOS {
+        l.remove(0);
+    }
 }
 
 fn estado_do_plano(s: &str) -> &'static str {
@@ -306,16 +393,17 @@ fn estado_do_plano(s: &str) -> &'static str {
 }
 
 impl Ator {
-    fn novo(viva: Arc<Viva>, conn: Connection, bancada: String, id: i64) -> Ator {
-        let (agente, n) = {
+    fn novo(viva: Arc<Viva>, conn: Connection, bancada: String, id: i64, nota: Option<String>) -> Ator {
+        let (agente, pai, n) = {
             let q = viva.quadro.lock().unwrap_or_else(|e| e.into_inner());
-            (q.linha.agente.clone(), q.eventos.iter().filter(|e| e["tipo"] == "componente" || e["tipo"] == "pergunta").count())
+            (q.linha.agente.clone(), q.linha.pai_id, q.eventos.iter().filter(|e| e["tipo"] == "componente" || e["tipo"] == "pergunta").count())
         };
         Ator {
             viva, conn, bancada, id, cliente: None, entrada: None, sessao_viva: None, agente_vivo: agente, yolo_vivo: false, turno: None, fora_do_turno: false, quebrar_bloco: false,
-            precisa_historico: false, carregando: false, corrente: None, ferramentas: HashMap::new(), nota: None, planejar_aplicado: None, formularios: HashMap::new(),
+            precisa_historico: false, carregando: false, corrente: None, ferramentas: HashMap::new(), nota, planejar_aplicado: None, formularios: HashMap::new(),
             compactacoes: HashMap::new(), permissoes: HashMap::new(), sujos: BTreeSet::new(), linha_suja: false,
             ultimo_sinal: Instant::now(), sem_tela: None, avisado: None, empurrada: None, segundo_plano: vec![], proximo_componente: n as u64 + 1,
+            orquestrar_aplicado: false, pai, entregar: None, contou: String::new(), contou_em: Instant::now(), vigia: Default::default(),
         }
     }
 
@@ -342,6 +430,7 @@ impl Ator {
                 r = esperar_turno(&mut self.turno) => { self.turno = None; self.fim_do_turno(r).await }
                 _ = relogio.tick() => {
                     self.gravar();
+                    self.cuidar_da_tarefa();
                     self.ver_se_fechou();
                 }
             }
@@ -367,12 +456,17 @@ impl Ator {
         if self.q(|q| q.trabalhando || q.iniciando) {
             return Some("trabalhando");
         }
-        (!self.segundo_plano.is_empty() && self.ultimo_sinal.elapsed() < LIMITE_SEGUNDO_PLANO).then_some("segundo_plano")
+        let dele = !self.segundo_plano.is_empty() && self.ultimo_sinal.elapsed() < LIMITE_SEGUNDO_PLANO;
+        (dele || self.equipe_ativa()).then_some("segundo_plano")
     }
 
     /// Fechou a aba, o agente sai da memória: logo, se está parado; quando acabar, se está trabalhando (e a tela
     /// pergunta se é para esperar). Ele volta de onde parou na próxima mensagem.
     fn ver_se_fechou(&mut self) {
+        // a tarefa nunca teve tela: sai quando entrega
+        if self.filha() {
+            return;
+        }
         if self.viva.saida.receiver_count() > 0 {
             self.sem_tela = None;
             if self.avisado.take().is_some() {
@@ -386,7 +480,9 @@ impl Ator {
         }
         match self.ocupado() {
             Some(como) => {
-                if desde > Duration::from_millis(1500) && self.avisado != Some(como) {
+                // com a equipe trabalhando, o orquestrador acorda e para várias vezes: uma pergunta só basta
+                let ja_perguntou = self.avisado.is_some() && como != "esperando" && self.equipe_ativa();
+                if desde > Duration::from_millis(1500) && self.avisado != Some(como) && !ja_perguntou {
                     self.avisado = Some(como);
                     self.avisar_fechada(como);
                 }
@@ -429,9 +525,16 @@ impl Ator {
             self.mudar_evento(i, |e| e["sub"]["estado"] = json!("parado"));
         }
         self.encerrar_agente();
-        if trabalhava {
-            self.aviso("Encerrado ao fechar a aba, antes de terminar. A próxima mensagem continua daqui.", "info");
-            avisar_tela(&self.bancada, self.id, "parado");
+        if self.filha() {
+            self.aviso("Parada antes de terminar.", "info");
+            self.tarefa_parou();
+        } else {
+            orquestra::parar_todas(&self.bancada, &self.conn, self.id, None);
+            self.ler_equipe();
+            if trabalhava {
+                self.aviso("Encerrado ao fechar a aba, antes de terminar. A próxima mensagem continua daqui.", "info");
+                self.avisar("parado");
+            }
         }
         self.avisado = None;
         self.meta();
@@ -443,10 +546,20 @@ impl Ator {
         f(&mut q)
     }
 
+    /// Acende a aba e o workspace. A tarefa não tem aba: quem acende é a conversa que a passou.
+    fn avisar(&self, estado: &str) {
+        match self.pai {
+            None => avisar_tela(&self.bancada, self.id, estado),
+            Some(p) if estado == "esperando" => avisar_tela(&self.bancada, p, estado),
+            Some(_) => {}
+        }
+    }
+
     fn mandar(&self, v: Value) {
         if v["op"] == "fim" {
             let m = v["motivo"].as_str().unwrap_or("");
-            avisar_tela(&self.bancada, self.id, if m == "pergunta" || m == "permissao" { "esperando" } else { "terminou" });
+            // o orquestrador parou, mas a equipe continua: ainda não terminou
+            self.avisar(if m == "pergunta" || m == "permissao" { "esperando" } else if self.equipe_ativa() { "trabalhando" } else { "terminou" });
         }
         let _ = self.viva.saida.send(v.to_string());
     }
@@ -487,6 +600,43 @@ impl Ator {
         if let Some(ev) = ev {
             self.sujos.insert(i);
             self.mandar(json!({ "op": "ev", "i": i, "ev": ev }));
+        }
+    }
+
+    /// Uma ferramenta andou: se é um comando, mede o que ele mudou nos arquivos (mudou.rs). `tinha`: os diffs de antes.
+    fn medir_mudancas(&mut self, i: usize, tinha: &Value) {
+        let Some((e, cwd)) = self.q(|q| q.eventos.get(i).cloned().map(|e| (e, q.linha.cwd.clone()))) else { return };
+        let cwd = cwd.map(PathBuf::from);
+        let id = e["id"].as_str().unwrap_or("").to_string();
+        let acabou = matches!(e["status"].as_str(), Some("completed" | "failed"));
+        if self.carregando {
+            return;
+        }
+        if e["kind"] == "execute" {
+            if acabou {
+                self.fechar_medida(i);
+            } else if !self.vigia.aberto(&id) && e["entrada"].is_string() && self.mede_comandos() {
+                // `entrada` é o JSON em texto, que pode vir cortado
+                let entrada = e["entrada"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_else(|| json!(e["entrada"].as_str().unwrap_or("").replace("\\n", "\n").replace("\\\"", "\"")));
+                bloquear_aqui(|| self.vigia.comecou(&id, &entrada, cwd.as_deref()));
+            }
+        } else if e["diffs"] != *tinha {
+            let l: Vec<PathBuf> = e["diffs"].as_array().into_iter().flatten().filter_map(|d| d["caminho"].as_str())
+                .map(|c| match &cwd { Some(d) => d.join(c), None => PathBuf::from(c) }).collect();
+            bloquear_aqui(|| self.vigia.ja_contado(&l));
+            self.tarefa_mudou_arquivos();
+        }
+    }
+
+    fn fechar_medida(&mut self, i: usize) {
+        let id = self.q(|q| q.eventos[i]["id"].as_str().unwrap_or("").to_string());
+        if !self.vigia.aberto(&id) {
+            return;
+        }
+        let l = bloquear_aqui(|| self.vigia.acabou(&id));
+        if !l.is_empty() {
+            self.mudar_evento(i, |e| e["diffs"] = json!(l));
+            self.tarefa_mudou_arquivos();
         }
     }
 
@@ -550,6 +700,12 @@ impl Ator {
             self.turno = None;
             self.q(|q| q.trabalhando = false);
         }
+        // a equipe passada depois deste ponto sai junto, e o que ela mudou também se desfaz
+        let da_equipe = if desfazer { orquestra::eventos_da_equipe(&self.bancada, &self.conn, self.id, desde) } else { vec![] };
+        orquestra::parar_todas(&self.bancada, &self.conn, self.id, Some(desde));
+        for (eventos, pasta) in da_equipe {
+            desfazer::desfazer(&eventos, 0, eventos.len(), None, Some(std::path::Path::new(&pasta)));
+        }
         if desfazer {
             let (eventos, cwd) = self.q(|q| (q.eventos.clone(), q.linha.cwd.clone()));
             let cwd = cwd.map(PathBuf::from);
@@ -561,6 +717,8 @@ impl Ator {
         });
         self.sujos.retain(|i| *i < desde);
         let _ = banco::cortar(&self.conn, self.id, desde);
+        self.q(|q| q.fila.retain(|m| m["retorno"].is_null()));
+        self.ler_equipe();
         self.encerrar_agente();
         self.permissoes.clear();
         self.formularios.clear();
@@ -572,6 +730,10 @@ impl Ator {
             l.sessao = None;
             l.sessao_agente = None;
             l.estado.as_object_mut().map(|o| { o.remove("plano"); o.remove("uso"); });
+            // as listas de tarefas de mensagens que saíram vão junto
+            if let Some(a) = l.estado["tarefas_antes"].as_array_mut() {
+                a.retain(|x| x["evento"].as_u64().is_none_or(|e| (e as usize) < desde));
+            }
         });
         // a tela recebe a conversa de novo, inteira
         let mut f = self.q(|q| q.resumo());
@@ -620,7 +782,9 @@ impl Ator {
         if !r.voltaram.is_empty() { partes.push(format!("voltaram como eram: {}", curto(&r.voltaram))); }
         if !r.apagados.is_empty() { partes.push(format!("apagados (o agente tinha criado): {}", curto(&r.apagados))); }
         if !r.ficaram.is_empty() { partes.push(format!("ficaram como estão, porque mudaram depois: {}", curto(&r.ficaram))); }
-        self.aviso(&format!("Desfeito. {}.", partes.join("; ")), if r.ficaram.is_empty() { "info" } else { "aviso" });
+        let nivel = if r.ficaram.is_empty() { "info" } else { "aviso" };
+        self.aviso(&format!("Desfeito. {}.", partes.join("; ")), nivel);
+        self.tarefa_desfeita(&format!("Desfeito o que a tarefa mudou. {}.", partes.join("; ")), nivel, &feitos);
         if !feitos.is_empty() {
             let lista = feitos.iter().map(|c| format!("- {c}")).collect::<Vec<_>>().join("\n");
             self.nota = Some(format!(
@@ -740,6 +904,10 @@ impl Ator {
     // ----- abrir o agente -----
 
     fn servidores_mcp(&self) -> Value {
+        // a tarefa não fala com o Paulo nem passa trabalho adiante: as ferramentas da conversa não são dela
+        if self.filha() {
+            return json!([]);
+        }
         // `ATELIER_MCP`: o servidor de teste (bun run teste) roda de target/debug/examples, longe do atelier-mcp
         let servidor = std::env::var("ATELIER_MCP").map(PathBuf::from).unwrap_or_else(|_| crate::integracoes::caminho_servidor());
         json!([{
@@ -749,12 +917,18 @@ impl Ator {
             "env": [
                 { "name": "ATELIER_BANCADA", "value": self.bancada },
                 { "name": "ATELIER_CONVERSA", "value": self.id.to_string() },
+                // o Codex não repassa o ambiente dele aos servidores MCP
+                { "name": "ATELIER_PORTA", "value": crate::api::porta().to_string() },
+                { "name": "ATELIER_HOME", "value": crate::bancada::pasta_atelier().to_string_lossy() },
             ],
         }])
     }
 
     /// O texto que o atelier soma às instruções do agente.
     fn instrucoes(&self, agente: &str) -> String {
+        if self.filha() {
+            return self.instrucoes_de_tarefa();
+        }
         let (titulo, item, cwd) = self.q(|q| (q.linha.titulo.clone(), q.linha.item_id, q.linha.cwd.clone().unwrap_or_default()));
         let doc = item.and_then(|i| db::resumo_item(&self.conn, i).ok());
         let mut s = String::new();
@@ -812,6 +986,11 @@ impl Ator {
                     s.push('\n');
                 }
             }
+        }
+        if self.q(|q| q.linha.estado["orquestrar"] == true) {
+            s.push_str("\n## ");
+            s.push_str(orquestra::INSTRUCOES);
+            s.push('\n');
         }
         s
     }
@@ -969,12 +1148,14 @@ impl Ator {
                 }
             }
         }
+        self.fixar_modelo(&c, &sid).await?;
         self.cliente = Some(c);
         self.entrada = Some(rx);
         self.sessao_viva = Some(sid);
         self.agente_vivo = agente;
         self.yolo_vivo = yolo;
         self.planejar_aplicado = Some(false);
+        self.orquestrar_aplicado = self.q(|q| q.linha.estado["orquestrar"] == true);
         Ok(())
     }
 
@@ -982,12 +1163,26 @@ impl Ator {
 
     async fn comando(&mut self, c: Cmd) {
         match c {
-            Cmd::Enviar { texto, anexos, oculto, da_fila } => {
+            Cmd::Enviar { texto, anexos, oculto, da_fila, retorno } => {
                 let anexos = self.guardar_colados(anexos);
                 if da_fila.is_some() && self.q(|q| q.trabalhando || q.iniciando) {
-                    self.por_na_fila(texto, anexos, oculto, da_fila);
+                    self.por_na_fila(texto, anexos, oculto, da_fila, None);
                 } else {
-                    self.enviar(texto, anexos, oculto).await;
+                    self.enviar(texto, anexos, oculto, retorno).await;
+                }
+            }
+            Cmd::Equipe { nota, aviso } => {
+                self.ler_equipe();
+                if let Some((t, nivel)) = aviso {
+                    self.aviso(&t, nivel);
+                    self.gravar();
+                }
+                if let Some(n) = nota {
+                    self.somar_nota(n);
+                    // o Paulo parou a última: o orquestrador já estava parado, e nenhum relato vem
+                    if !self.equipe_ativa() && !self.q(|q| q.trabalhando || q.iniciando) {
+                        self.avisar("parado");
+                    }
                 }
             }
             Cmd::Parar => self.parar().await,
@@ -998,7 +1193,7 @@ impl Ator {
                     return;
                 }
                 self.aviso("Compactando o contexto…", "info");
-                self.enviar("/compact".into(), vec![], true).await;
+                self.enviar("/compact".into(), vec![], true, None).await;
             }
             Cmd::Responder { evento, valor } => {
                 let pergunta = self.q(|q| q.eventos.get(evento).map(|e| e["spec"]["pergunta"].as_str().unwrap_or("").to_string()));
@@ -1012,17 +1207,18 @@ impl Ator {
                     outro => outro.to_string(),
                 };
                 // o cartão da pergunta já mostra a resposta: vai ao agente sem balão repetido no fio
-                self.enviar(format!("Resposta à pergunta \"{pergunta}\": {resposta}"), vec![], true).await;
+                self.enviar(format!("Resposta à pergunta \"{pergunta}\": {resposta}"), vec![], true, None).await;
             }
             Cmd::Permissao { evento, opcao } => {
                 if let Some(id) = self.permissoes.remove(&evento) {
                     if let Some(c) = &self.cliente {
                         let _ = c.responder(id, json!({ "outcome": { "outcome": "selected", "optionId": opcao } })).await;
                     }
-                    avisar_tela(&self.bancada, self.id, "trabalhando");
+                    self.avisar("trabalhando");
                     let era_plano = self.q(|q| q.eventos.get(evento).is_some_and(|e| e["plano"].is_string()));
                     let aprovou = opcao != "reject" && !opcao.contains("reject");
                     self.mudar_evento(evento, |e| e["resposta"] = json!(opcao));
+                    self.tarefa_espera(None);
                     if era_plano && aprovou {
                         // o agente sai do plano sozinho; o atelier acompanha (e na próxima volta ao modo do YOLO)
                         self.mudar_estado("planejar", json!(false));
@@ -1048,7 +1244,7 @@ impl Ator {
                     self.cortar(evento, desfazer).await;
                     // os anexos de arquivo (caminho) seguem; imagem colada não fica guardada
                     let anexos: Vec<Value> = anexos.and_then(|a| a.as_array().cloned()).unwrap_or_default().into_iter().filter(|a| a["caminho"].is_string()).collect();
-                    self.enviar(texto, anexos, false).await;
+                    self.enviar(texto, anexos, false, None).await;
                 }
             }
             Cmd::Formulario { evento, acao, conteudo } => {
@@ -1062,20 +1258,22 @@ impl Ator {
                     }
                     self.mudar_evento(evento, |e| e["resposta"] = json!({ "acao": acao, "conteudo": conteudo }));
                     if self.q(|q| q.trabalhando) {
-                        avisar_tela(&self.bancada, self.id, "trabalhando");
+                        self.avisar("trabalhando");
                     }
                     self.gravar();
                 }
             }
-            Cmd::Planejar { ligar } => {
-                self.mudar_estado("planejar", json!(ligar));
-                self.meta();
+            Cmd::Modo { modo } => {
+                self.mudar_linha(|l| {
+                    l.estado["planejar"] = json!(modo == "planejar");
+                    l.estado["orquestrar"] = json!(modo == "orquestrar");
+                });
                 self.gravar();
             }
             Cmd::ExecutarPlano => {
                 self.mudar_estado("planejar", json!(false));
                 self.meta();
-                self.enviar("Plano aprovado: pode executar.".into(), vec![], false).await;
+                self.enviar("Plano aprovado: pode executar.".into(), vec![], false, None).await;
             }
             Cmd::Desfazer { evento, caminho } => self.desfazer(evento, caminho),
             Cmd::TirarDaFila { id, editar } => {
@@ -1103,10 +1301,26 @@ impl Ator {
                 if tudo {
                     self.q(|q| {
                         q.fila_passou = q.fila.iter().filter_map(|m| m["id"].as_u64()).fold(q.fila_passou, u64::max);
-                        q.fila = vec![juntar_fila(&q.fila)];
+                        // os relatos da equipe não se misturam com as mensagens do Paulo: vão depois
+                        let (dele, relatos): (Vec<Value>, Vec<Value>) = q.fila.drain(..).partition(|m| m["retorno"].is_null());
+                        if !dele.is_empty() {
+                            q.fila.push(juntar_fila(&dele));
+                        }
+                        q.fila.extend(relatos);
                     });
                 }
-                self.passar_a_vez().await;
+                // a primeira do Paulo: os relatos da equipe que esperam não furam a vez por ele
+                let tem = self.q(|q| {
+                    let i = q.fila.iter().position(|m| m["retorno"].is_null());
+                    if let Some(i) = i {
+                        let m = q.fila.remove(i);
+                        q.fila.insert(0, m);
+                    }
+                    i.is_some()
+                });
+                if tem {
+                    self.passar_a_vez().await;
+                }
             }
             Cmd::Mudou => {
                 let l = banco::ler(&self.conn, self.id);
@@ -1137,37 +1351,46 @@ impl Ator {
     }
 
     async fn proxima_da_fila(&mut self) {
-        let proxima = self.q(|q| (!q.fila.is_empty()).then(|| q.fila.remove(0)));
+        let proxima = self.q(|q| tirar_a_proxima(&mut q.fila));
         if let Some(m) = proxima {
             self.q(|q| q.fila_passou = q.fila_passou.max(m["id"].as_u64().unwrap_or(0)));
             let anexos = m["anexos"].as_array().cloned().unwrap_or_default();
             let oculto = m["oculto"].as_bool().unwrap_or(false);
             self.empurrada = (m["empurrada"] == true).then(|| m["juntas"].as_u64().unwrap_or(1));
-            Box::pin(self.enviar(m["texto"].as_str().unwrap_or("").to_string(), anexos, oculto)).await;
+            Box::pin(self.enviar(m["texto"].as_str().unwrap_or("").to_string(), anexos, oculto, m.get("retorno").filter(|r| !r.is_null()).cloned())).await;
         }
     }
 
-    fn por_na_fila(&mut self, texto: String, anexos: Vec<Value>, oculto: bool, era: Option<u64>) {
-        let m = json!({ "texto": texto, "anexos": anexos, "oculto": oculto });
+    fn por_na_fila(&mut self, texto: String, anexos: Vec<Value>, oculto: bool, era: Option<u64>, retorno: Option<Value>) {
+        let m = json!({ "texto": texto, "anexos": anexos, "oculto": oculto, "retorno": retorno });
         self.q(|q| entrar_na_fila(&mut q.fila, &mut q.proximo_id, q.fila_passou, m, era));
         self.meta();
     }
 
-    async fn enviar(&mut self, texto: String, anexos: Vec<Value>, oculto: bool) {
+    async fn enviar(&mut self, texto: String, anexos: Vec<Value>, oculto: bool, retorno: Option<Value>) {
         if self.q(|q| q.trabalhando || q.iniciando) {
-            self.por_na_fila(texto, anexos, oculto, None);
+            self.por_na_fila(texto, anexos, oculto, None, retorno);
             return;
         }
         let agente = self.q(|q| q.linha.agente.clone());
         // a resposta a uma pergunta não tem balão: quem marca o começo da resposta do agente é um bloco novo
-        self.quebrar_bloco = oculto;
+        self.quebrar_bloco = oculto || retorno.is_some();
         self.q(|q| q.sugestao = None);
-        if !oculto {
+        if self.filha() {
+            self.tarefa_comecou();
+        }
+        if let Some(t) = &retorno {
+            self.corrente = None;
+            self.novo_evento(json!({ "tipo": "retorno", "tarefas": t }));
+        } else if !oculto {
             let nomes: Vec<Value> = anexos.iter().map(|a| json!({ "nome": a["nome"], "tipo": a["tipo"], "caminho": a["caminho"] })).collect();
             self.corrente = None;
             let mut ev = json!({ "tipo": "usuario", "texto": texto, "anexos": nomes });
             if let Some(n) = self.empurrada.take() {
                 ev["empurrada"] = json!(n);
+            }
+            if self.filha() {
+                ev["orquestrador"] = json!(true);
             }
             self.novo_evento(ev);
             if self.q(|q| q.linha.titulo.is_empty()) {
@@ -1176,7 +1399,7 @@ impl Ator {
             }
         }
         self.q(|q| q.trabalhando = true);
-        avisar_tela(&self.bancada, self.id, "trabalhando");
+        self.avisar("trabalhando");
         self.meta();
         if let Err(e) = self.garantir().await {
             self.q(|q| q.trabalhando = false);
@@ -1185,6 +1408,8 @@ impl Ator {
             self.aviso(&format!("Não consegui falar com o {}: {e}{dica}", agentes::nome(&agente)), "erro");
             self.mandar(json!({ "op": "fim", "motivo": "erro" }));
             self.gravar();
+            self.entregar = Some("falhou");
+            self.tentar_entregar();
             return;
         }
         let quer = self.q(|q| q.linha.estado["planejar"] == true);
@@ -1193,6 +1418,11 @@ impl Ator {
                 Ok(()) => self.planejar_aplicado = Some(quer),
                 Err(e) => { self.aviso(&format!("Não consegui {} o modo Planejar: {e}", if quer { "ligar" } else { "desligar" }), "aviso"); }
             }
+        }
+        let orquestrar = self.q(|q| q.linha.estado["orquestrar"] == true);
+        if self.orquestrar_aplicado != orquestrar {
+            self.orquestrar_aplicado = orquestrar;
+            self.somar_nota(if orquestrar { format!("[atelier] {}", orquestra::INSTRUCOES) } else { orquestra::SAIU.into() });
         }
         let mut corpo = texto.clone();
         if self.precisa_historico && !oculto {
@@ -1239,6 +1469,8 @@ impl Ator {
                 self.aviso(&format!("O agente não recebeu a mensagem: {e}"), "erro");
                 self.encerrar_agente();
                 self.mandar(json!({ "op": "fim", "motivo": "erro" }));
+                self.entregar = Some("falhou");
+                self.tentar_entregar();
             }
         }
         self.gravar();
@@ -1347,6 +1579,12 @@ impl Ator {
                 "erro".into()
             }
         };
+        // um comando interrompido no meio também mudou o que mudou
+        let abertos: Vec<usize> = self.q(|q| q.eventos.iter().enumerate().filter(|(_, e)| e["id"].as_str().is_some_and(|t| self.vigia.aberto(t))).map(|(i, _)| i).collect());
+        for i in abertos {
+            self.fechar_medida(i);
+        }
+        self.vigia.limpar();
         // subagentes que o agente não diz quando acabam (Antigravity): o turno acabou, eles também
         let fim = if motivo == "end_turn" { "feito" } else { "parado" };
         let rodando: Vec<usize> = self.q(|q| q.eventos.iter().enumerate().filter(|(_, e)| e["sub"]["estado"] == "rodando").map(|(i, _)| i).collect());
@@ -1363,7 +1601,9 @@ impl Ator {
         self.meta();
         self.mandar(json!({ "op": "fim", "motivo": motivo }));
         self.gravar();
+        self.entregar = Some(match motivo.as_str() { "end_turn" => "pronta", "cancelled" => "parada", _ => "falhou" });
         self.proxima_da_fila().await;
+        self.tentar_entregar();
     }
 
     // ----- o que o agente manda -----
@@ -1414,8 +1654,13 @@ impl Ator {
                             "resposta": null,
                         }));
                         self.permissoes.insert(i, id);
+                        let pedido = self.q(|q| json!({ "evento": i, "titulo": q.eventos[i]["titulo"], "opcoes": q.eventos[i]["opcoes"] }));
+                        self.tarefa_espera(Some(pedido));
                         self.mandar(json!({ "op": "fim", "motivo": "permissao" }));
                     }
+                } else if metodo == "elicitation/create" && self.filha() {
+                    // a tarefa não pergunta no meio: termina e devolve a pergunta ao orquestrador
+                    let _ = c.responder(id, json!({ "action": "decline" })).await;
                 } else if metodo == "elicitation/create" {
                     // o agente (ou um servidor MCP dele) pergunta com um formulário: vira um cartão de pergunta
                     let agente = self.agente_vivo.clone();
@@ -1518,7 +1763,9 @@ impl Ator {
                 }
                 // Codex: "Complete subagent X" fecha o cartão do "Start subagent X" (mesmo agentThreadId) e some
                 let completou = (u["rawInput"]["activityKind"] == "completed").then(|| u["rawInput"]["agentThreadId"].as_str().map(String::from)).flatten();
+                let tinha = self.q(|q| q.eventos[i]["diffs"].clone());
                 self.mudar_evento(i, move |e| mesclar_ferramenta(e, &u));
+                self.medir_mudancas(i, &tinha);
                 if let Some(tid) = self.q(|q| q.eventos.get(i).filter(|e| ficou_em_segundo_plano(e)).and_then(|e| e["id"].as_str().map(String::from))) {
                     if !self.segundo_plano.contains(&tid) {
                         self.segundo_plano.push(tid);
@@ -1551,9 +1798,7 @@ impl Ator {
                 }
             }
             "plan_removed" => {
-                self.mudar_linha(|l| {
-                    l.estado.as_object_mut().map(|o| o.remove("plano"));
-                });
+                self.plano(vec![], &agente);
             }
             "usage_update" => {
                 let uso = json!({ "usado": u["used"], "total": u["size"], "custo": u["cost"] });
@@ -1625,13 +1870,21 @@ impl Ator {
     }
 
     fn plano(&mut self, itens: Vec<Value>, agente: &str) {
-        if itens.is_empty() {
-            self.mudar_linha(|l| {
+        let (anterior, pedido) = self.q(|q| (q.linha.estado["plano"].clone(), q.eventos.iter().rposition(|e| e["tipo"] == "usuario")));
+        let (antes, itens) = lote_de_tarefas(&anterior, itens);
+        let trocou = trocou_de_lote(&anterior, &itens);
+        self.mudar_linha(|l| {
+            if trocou {
+                guardar_lote(&mut l.estado, &anterior);
+            }
+            if itens.is_empty() && antes.is_empty() {
                 l.estado.as_object_mut().map(|o| o.remove("plano"));
-            });
-            return;
-        }
-        self.mudar_estado("plano", json!({ "agente": agente, "itens": itens, "hora": db::agora() }));
+                return;
+            }
+            let novo = trocou || anterior["desde"].is_null();
+            let (desde, evento) = if novo { (json!(db::agora()), json!(pedido)) } else { (anterior["desde"].clone(), anterior["evento"].clone()) };
+            l.estado["plano"] = json!({ "agente": agente, "itens": itens, "antes": antes, "desde": desde, "evento": evento, "hora": db::agora() });
+        });
     }
 
     /// As ferramentas do MCP da conversa que mexem na tela (plano, componentes, perguntas).
@@ -1906,11 +2159,15 @@ pub fn transcricao(eventos: &[Value]) -> String {
         let ag = |e: &Value| agentes::nome(e["agente"].as_str().unwrap_or(""));
         match e["tipo"].as_str().unwrap_or("") {
             "usuario" => {
-                s.push_str(&format!("\n### Paulo\n{}\n", e["texto"].as_str().unwrap_or("")));
+                s.push_str(&format!("\n### {}\n{}\n", if e["orquestrador"] == true { "Orquestrador" } else { "Paulo" }, e["texto"].as_str().unwrap_or("")));
                 for a in e["anexos"].as_array().into_iter().flatten() {
                     s.push_str(&format!("(anexo: {})\n", a["caminho"].as_str().or(a["nome"].as_str()).unwrap_or("")));
                 }
             }
+            "retorno" => for t in e["tarefas"].as_array().into_iter().flatten() {
+                let v = |k: &str| t[k].as_str().unwrap_or("").to_string();
+                s.push_str(&format!("\n(tarefa {} \"{}\", com o {}: {})\n{}\n", t["id"], v("tarefa"), v("modelo"), v("estado"), v("texto")));
+            },
             "texto" => s.push_str(&format!("\n### {}\n{}\n", ag(e), e["texto"].as_str().unwrap_or(""))),
             "formulario" => {
                 let r = &e["resposta"];
@@ -1988,7 +2245,7 @@ pub async fn listar(State(b): State<Banco>, Query(q): Query<HashMap<String, Stri
         let id = c["id"].as_i64().unwrap_or(0);
         if let Some(v) = viva_se_houver(&banc.caminho, id) {
             let q = v.quadro.lock().unwrap_or_else(|e| e.into_inner());
-            c["trabalhando"] = json!(q.trabalhando || q.iniciando);
+            c["trabalhando"] = json!(q.trabalhando || q.iniciando || q.equipe.iter().any(orquestra::ativa));
         }
     }
     Ok(Json(json!(l)))
@@ -2005,7 +2262,8 @@ pub async fn criar(State(b): State<Banco>, Json(d): Json<Value>) -> R {
             Some(i) => crate::pastas::criar(&conn, std::path::Path::new(&banc.caminho), &banc.nome, i, "Paulo")?,
             None => banc.caminho.clone(),
         };
-        banco::criar(&conn, item, &agente, Some(&cwd), "", &json!({}))
+        let estado = if crate::bancada::carregar().preferencias.orquestrador.ligado { json!({ "orquestrar": true }) } else { json!({}) };
+        banco::criar(&conn, item, &agente, Some(&cwd), "", &estado)
     })
     .await?;
     Ok(Json(json!({ "id": id })))
@@ -2058,6 +2316,8 @@ pub async fn mudar(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Va
 
 pub async fn apagar(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     let banc = bancada_de(&b)?;
+    let caminho = banc.caminho.clone();
+    bloqueando(move || { orquestra::dispensar(&caminho, &conexao(&caminho)?, id); Ok(()) }).await?;
     if let Some(v) = VIVAS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(chave(&banc.caminho), id)) {
         let _ = v.cmd.send(Cmd::Fechar);
         let _ = v.saida.send(json!({ "op": "apagada" }).to_string());
@@ -2257,6 +2517,9 @@ pub async fn ferramenta(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Js
     let nome = d["nome"].as_str().unwrap_or("").to_string();
     let args = d["args"].clone();
     let caminho = banc.caminho.clone();
+    if let Some(r) = orquestra::ferramenta(&caminho, id, &nome, &args).await {
+        return Ok(Json(match r { Ok(v) => json!({ "ok": true, "resultado": v }), Err(e) => json!({ "ok": false, "erro": e }) }));
+    }
     match nome.as_str() {
         "conversas" => {
             let r = bloqueando(move || {
@@ -2375,6 +2638,7 @@ async fn ligar(socket: WebSocket, viva: Arc<Viva>) {
                 anexos: d["anexos"].as_array().cloned().unwrap_or_default(),
                 oculto: false,
                 da_fila: d["da_fila"].as_u64(),
+                retorno: None,
             },
             "parar" => Cmd::Parar,
             "trocar" => Cmd::Trocar { agente: d["agente"].as_str().unwrap_or("").to_string() },
@@ -2391,7 +2655,7 @@ async fn ligar(socket: WebSocket, viva: Arc<Viva>) {
             },
             "voltar" => Cmd::Voltar { evento: i("evento"), desfazer: d["desfazer"] == true },
             "editar" => Cmd::Editar { evento: i("evento"), texto: d["texto"].as_str().unwrap_or("").to_string(), desfazer: d["desfazer"] == true },
-            "planejar" => Cmd::Planejar { ligar: d["ligar"].as_bool().unwrap_or(false) },
+            "modo" => Cmd::Modo { modo: d["modo"].as_str().unwrap_or("fazer").to_string() },
             "executar_plano" => Cmd::ExecutarPlano,
             "desfazer" => Cmd::Desfazer {
                 evento: d["evento"].as_u64().map(|x| x as usize),
@@ -2413,6 +2677,26 @@ mod testes_fila {
     use super::*;
 
     #[test]
+    fn tarefas_em_lotes() {
+        let l = |v: &[(&str, &str)]| v.iter().map(|(t, e)| json!({ "texto": t, "estado": e })).collect::<Vec<_>>();
+        let mut p = Value::Null;
+        let mut manda = |v: &[(&str, &str)]| {
+            let (antes, itens) = lote_de_tarefas(&p, l(v));
+            p = json!({ "antes": antes, "itens": itens });
+            itens.iter().map(|x| x["texto"].as_str().unwrap().to_string()).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(manda(&[("a", "feito"), ("b", "fazendo")]), "a b");
+        assert_eq!(manda(&[("a", "feito"), ("b", "feito")]), "a b", "terminou: continua à vista");
+        assert_eq!(manda(&[("a", "feito"), ("b", "feito"), ("c", "pendente")]), "c", "começou outro lote");
+        assert_eq!(manda(&[("a", "feito"), ("b", "feito"), ("c", "feito")]), "c");
+        assert_eq!(manda(&[("a", "feito"), ("b", "feito"), ("c", "feito"), ("a", "fazendo")]), "a", "nome repetido");
+        assert_eq!(manda(&[("a", "feito"), ("b", "feito"), ("c", "feito"), ("a", "feito")]), "a");
+        assert_eq!(manda(&[("a", "feito"), ("b", "fazendo"), ("c", "feito"), ("a", "feito")]), "b", "reaberta volta");
+        assert_eq!(manda(&[("x", "pendente"), ("y", "pendente")]), "x y", "lista toda nova");
+        assert_eq!(manda(&[("x", "feito"), ("y", "pendente")]), "x y");
+    }
+
+    #[test]
     fn fila_junta() {
         let m = juntar_fila(&[
             json!({ "id": 3, "texto": "um", "anexos": [{ "nome": "a" }], "oculto": false }),
@@ -2420,6 +2704,34 @@ mod testes_fila {
             json!({ "id": 5, "texto": "dois\n", "anexos": [], "oculto": false }),
         ]);
         assert_eq!(m, json!({ "id": 0, "texto": "um\n\ndois", "anexos": [{ "nome": "a" }, { "nome": "b" }], "oculto": false, "juntas": 3 }));
+    }
+
+    #[test]
+    fn relatos_vao_juntos() {
+        let r = |n: i64| json!({ "id": n, "texto": format!("t{n}"), "retorno": [{ "id": n }] });
+        let mut f = vec![r(1), r(2), json!({ "id": 3, "texto": "do Paulo", "retorno": null }), r(4)];
+        let m = tirar_a_proxima(&mut f).unwrap();
+        assert_eq!((m["texto"].as_str(), m["retorno"].as_array().unwrap().len()), (Some("t1\n\nt2"), 2));
+        assert_eq!(tirar_a_proxima(&mut f).unwrap()["texto"], "do Paulo");
+        assert_eq!(tirar_a_proxima(&mut f).unwrap()["id"], 4);
+        assert!(tirar_a_proxima(&mut f).is_none());
+    }
+
+    #[test]
+    fn lotes_guardados() {
+        let l = |v: &[(&str, &str)]| v.iter().map(|(t, e)| json!({ "texto": t, "estado": e })).collect::<Vec<_>>();
+        let p = json!({ "itens": l(&[("a", "feito"), ("b", "fazendo")]), "evento": 3 });
+        assert!(!trocou_de_lote(&p, &l(&[("a", "feito"), ("b", "feito")])));
+        assert!(!trocou_de_lote(&p, &l(&[("b", "fazendo")])), "tirou só uma");
+        assert!(trocou_de_lote(&p, &l(&[("x", "pendente")])));
+        assert!(trocou_de_lote(&p, &[]), "limpou");
+        assert!(!trocou_de_lote(&Value::Null, &l(&[("x", "pendente")])));
+        let mut e = json!({});
+        guardar_lote(&mut e, &json!({ "itens": l(&[("a", "pendente")]) }));
+        assert!(e["tarefas_antes"].is_null(), "nada feito, nada a lembrar");
+        guardar_lote(&mut e, &p);
+        assert_eq!(e["tarefas_antes"][0]["evento"], 3);
+        assert_eq!(e["tarefas_antes"][0]["itens"].as_array().unwrap().len(), 2);
     }
 
     #[test]

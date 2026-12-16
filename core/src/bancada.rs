@@ -124,12 +124,34 @@ pub struct Preferencias {
     /// como a janela se comporta no sistema (Configurações → Geral)
     #[serde(default)]
     pub janela: Janela,
+    #[serde(default)]
+    pub orquestrador: Orquestrador,
     /// atalhos de teclado mudados pelo Paulo: id → combinação ("Ctrl+Alt+R"); vazio = o padrão
     #[serde(default)]
     pub atalhos: std::collections::BTreeMap<String, String>,
     /// por id da integração ("claude-code", "codex"...)
     #[serde(default)]
     pub agentes: std::collections::BTreeMap<String, UsoAgente>,
+}
+
+/// De onde o modo Orquestrar da conversa escolhe os modelos (Configurações → Orquestrador).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Orquestrador {
+    /// "mix": os `liberados`, de qualquer provedor; qualquer outra coisa: só os do provedor da conversa
+    #[serde(default)]
+    pub escolhe: String,
+    /// a conversa nova já nasce no modo Orquestrar
+    #[serde(default)]
+    pub ligado: bool,
+    /// "provedor/modelo"; None: os que vêm marcados de fábrica
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liberados: Option<Vec<String>>,
+    /// "provedor/capacidade" que a pessoa não quer que o provedor faça (só no "mix")
+    #[serde(default)]
+    pub vetados: Vec<String>,
+    /// só as diretivas que a pessoa mudou: "provedor/modelo" → texto
+    #[serde(default)]
+    pub diretivas: std::collections::BTreeMap<String, String>,
 }
 
 /// Janela e sistema. Fechar (×) para a bandeja continua em `captura.bandeja` (onde sempre esteve).
@@ -227,6 +249,7 @@ impl Default for Preferencias {
             editor: EditorArquivos::default(),
             atualizacao: Atualizacao::default(),
             janela: Janela::default(),
+            orquestrador: Orquestrador::default(),
             atalhos: Default::default(),
             agentes: Default::default(),
         }

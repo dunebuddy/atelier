@@ -38,3 +38,6 @@ export const agentePadrao = (): AgenteId => padrao;
 export function definirAgentePadrao(a: string | undefined) {
   padrao = a && a in AGENTES ? (a as AgenteId) : "claude";
 }
+
+/** Três pontinhos subindo e descendo, em miniatura: alguém está trabalhando. (A rodinha é só para o que carrega.) */
+export const Pontinhos = () => <span className="cv-pontinhos" aria-hidden="true"><i /><i /><i /></span>;

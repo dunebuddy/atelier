@@ -214,6 +214,8 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/itens/{id}/colar", post(colar_arquivo))
         .route("/api/relatorios", post(salvar_relatorio))
         .route("/api/conversas", get(crate::conversa::listar).post(crate::conversa::criar))
+        .route("/api/orquestrador/cotas", get(crate::conversa::orquestra::cotas))
+        .route("/api/conversas/{id}/tarefas/{tarefa}", get(crate::conversa::orquestra::mudancas).post(crate::conversa::orquestra::mexer))
         .route("/api/conversas/agentes", get(crate::conversa::agentes_situacao))
         .route("/api/conversas/agentes/{id}/preparar", post(crate::conversa::preparar))
         .route("/api/conversas/importaveis", get(crate::conversa::importaveis))
@@ -1708,7 +1710,7 @@ async fn mudar_preferencias(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     }
     // zoom, backup, captura, lixeira: mescla só o que veio
     let mut atual = serde_json::to_value(&cfg.preferencias).map_err(|e| Erro::Invalido(e.to_string()))?;
-    for chave in ["zoom", "painel_padrao", "conversa_agente", "backup", "captura", "lixeira", "editor", "agentes", "atualizacao", "atalhos", "janela"] {
+    for chave in ["zoom", "painel_padrao", "conversa_agente", "backup", "captura", "lixeira", "editor", "agentes", "atualizacao", "atalhos", "janela", "orquestrador"] {
         match (d.get(chave), atual.get_mut(chave)) {
             (Some(Value::Object(novo)), Some(Value::Object(velho))) => velho.extend(novo.clone()),
             (Some(v), Some(velho)) if !v.is_object() => *velho = v.clone(),

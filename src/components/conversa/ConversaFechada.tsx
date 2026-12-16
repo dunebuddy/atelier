@@ -1,11 +1,11 @@
 // Fechou a aba de uma conversa com o agente ocupado: pergunta se é para deixar terminar ou encerrar já. Quem percebe é o
 // núcleo (nenhuma tela com a conversa aberta), então vale para qualquer jeito de fechar.
-import { Loader2, MessageCircleQuestion, X } from "lucide-react";
+import { MessageCircleQuestion, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { notificar } from "../../notificacoes";
 import { abrir, falhou } from "../../ui";
-import { type AgenteId, nomeDo } from "./agentes";
+import { type AgenteId, nomeDo, Pontinhos } from "./agentes";
 import { apiConversa } from "./Conversa";
 
 export interface Fechada { conversa: number; titulo: string; agente: AgenteId; estado: "trabalhando" | "esperando" | "segundo_plano" | "terminou" | "perguntou" | "aberta" }
@@ -38,7 +38,7 @@ export function ConversasFechadas() {
     return (
       <div key={c.conversa} className="cartao-aviso" role="dialog" aria-label="Conversa fechada com o agente ocupado">
         <div className="ca-cabeca">
-          {espera ? <MessageCircleQuestion size={16} className="ca-icone" /> : <Loader2 size={16} className="ca-icone cv-gira" />}
+          {espera ? <MessageCircleQuestion size={16} className="ca-icone" /> : <span className="ca-icone"><Pontinhos /></span>}
           <span className="ca-titulo">{espera ? `${nome} está esperando você` : `${nome} ainda está trabalhando`}</span>
           <button className="btn-icone" title={espera ? "Fechar o aviso" : "Fechar o aviso (ele termina e sai sozinho)"} onClick={() => tirar(c.conversa)}><X size={14} /></button>
         </div>

@@ -12,7 +12,8 @@ const MANUAL_OPENUI: &str = include_str!("openui.md");
 const INSTRUCOES: &str = "Ferramentas da conversa do atelier em que você está (o chat que o Paulo vê). `plano`: a lista de \
 tarefas ao lado do chat. `mostrar`: desenha componentes ricos no chat (gráficos, tabelas, formulários, cartões) a partir de \
 um programa OpenUI Lang; use para números, comparações, passo a passo e formulários, sem esperar o pedido; leia `como_mostrar` uma vez antes do primeiro uso. `perguntar`: pergunta com opções; a resposta \
-chega como a próxima mensagem. `conversas`, `ler_conversa`, `buscar_conversas`: as outras conversas da árvore do workspace.";
+chega como a próxima mensagem. `conversas`, `ler_conversa`, `buscar_conversas`: as outras conversas da árvore do workspace. `modelos`, `despachar`, `tarefas`, `parar_tarefa`: só no modo Orquestrar, para passar \
+tarefas a outros modelos.";
 
 fn ferramentas() -> Value {
     let conversa = json!({ "type": "integer", "description": "o número desta conversa (vem nas instruções do atelier); pode omitir" });
@@ -83,6 +84,37 @@ fn ferramentas() -> Value {
             "name": "buscar_conversas",
             "description": "Busca um texto nas mensagens das conversas da árvore deste workspace (`todas`: da bancada inteira).",
             "inputSchema": { "type": "object", "properties": { "conversa": conversa, "texto": { "type": "string" }, "todas": { "type": "boolean" } }, "required": ["texto"] }
+        },
+        {
+            "name": "modelos",
+            "description": "Só no modo Orquestrar: os modelos a quem você pode passar tarefas, o que cada um faz bem, quanto gasta, o que o provedor consegue fazer (criar imagem, analisar vídeo...) e quanto resta da conta. Leia antes da primeira `despachar`.",
+            "inputSchema": { "type": "object", "properties": { "conversa": conversa } }
+        },
+        {
+            "name": "despachar",
+            "description": "Só no modo Orquestrar: passa uma tarefa a outro modelo, que trabalha sozinho e sem ver esta conversa. Retorna na hora; o relato chega como a próxima mensagem. Com `tarefa_id`, a mesma tarefa continua (refazer, corrigir, mudar uma regra no meio) e só `pedido` é preciso.",
+            "inputSchema": { "type": "object", "properties": {
+                "conversa": conversa,
+                "titulo": { "type": "string", "description": "o mesmo texto do item na lista de tarefas" },
+                "pedido": { "type": "string", "description": "tudo o que ele precisa: objetivo, contexto, arquivos, regras, o que não mexer, como conferir, o que devolver" },
+                "modelo": { "type": "string", "description": "um dos ids de `modelos`" },
+                "esforco": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
+                "motivo": { "type": "string", "description": "por que este modelo, numa frase curta (o Paulo lê)" },
+                "pasta": { "type": "string", "description": "onde ele trabalha (sem: a pasta desta conversa)" },
+                "escreve": { "type": "boolean", "description": "false se ele só lê (pode rodar junto com outros na mesma pasta); padrão true" },
+                "precisa": { "type": "array", "items": { "type": "string", "enum": ["ver_imagem", "criar_imagem", "editar_imagem", "analisar_video", "criar_video", "ouvir_audio", "criar_audio", "ler_pdf", "buscar_web", "usar_navegador"] }, "description": "o que a tarefa exige além de texto e código" },
+                "tarefa_id": { "type": "integer", "description": "continua uma tarefa já passada" }
+            }, "required": ["pedido"] }
+        },
+        {
+            "name": "tarefas",
+            "description": "Só no modo Orquestrar: em que pé está cada tarefa que você passou. O relato chega sozinho: não fique consultando.",
+            "inputSchema": { "type": "object", "properties": { "conversa": conversa } }
+        },
+        {
+            "name": "parar_tarefa",
+            "description": "Só no modo Orquestrar: para uma tarefa que você passou (na fila ou em andamento).",
+            "inputSchema": { "type": "object", "properties": { "conversa": conversa, "tarefa_id": { "type": "integer" } }, "required": ["tarefa_id"] }
         }
     ])
 }

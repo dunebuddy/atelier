@@ -19,6 +19,8 @@ pub struct Linha {
     pub criada_em: String,
     pub atualizada_em: String,
     pub arquivada: bool,
+    /// a conversa que passou este trabalho (orquestra.rs); com ele, fica fora da lista e da busca
+    pub pai_id: Option<i64>,
 }
 
 impl Linha {
@@ -31,7 +33,7 @@ impl Linha {
     }
 }
 
-const COLUNAS: &str = "id, item_id, titulo, titulo_manual, agente, sessao, sessao_agente, cwd, yolo, estado, criada_em, atualizada_em, arquivada";
+const COLUNAS: &str = "id, item_id, titulo, titulo_manual, agente, sessao, sessao_agente, cwd, yolo, estado, criada_em, atualizada_em, arquivada, pai_id";
 
 fn da_linha(r: &rusqlite::Row) -> rusqlite::Result<Linha> {
     Ok(Linha {
@@ -48,6 +50,7 @@ fn da_linha(r: &rusqlite::Row) -> rusqlite::Result<Linha> {
         criada_em: r.get(10)?,
         atualizada_em: r.get(11)?,
         arquivada: r.get::<_, i64>(12)? != 0,
+        pai_id: r.get(13)?,
     })
 }
 
@@ -78,7 +81,13 @@ pub fn gravar(conn: &Connection, l: &Linha) -> Res<()> {
     Ok(())
 }
 
+/// Apaga a conversa e os trabalhos que ela passou.
 pub fn apagar(conn: &Connection, id: i64) -> Res<()> {
+    let filhas: Vec<i64> = conn.prepare("SELECT id FROM conversas WHERE pai_id = ?")?.query_map([id], |r| r.get(0))?.filter_map(|x| x.ok()).collect();
+    for f in filhas {
+        apagar(conn, f)?;
+    }
+    conn.execute("DELETE FROM conversa_tarefas WHERE pai_id = ?1 OR conversa_id = ?1", [id])?;
     conn.execute("DELETE FROM conversa_eventos WHERE conversa_id = ?", [id])?;
     conn.execute("DELETE FROM conversas WHERE id = ?", [id])?;
     Ok(())
@@ -135,7 +144,7 @@ pub fn listar(conn: &Connection, item: Option<i64>, arvore: bool, arquivadas: bo
         Some(v) => format!("WHERE c.item_id IN ({})", v.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")),
         None => "WHERE 1".into(),
     };
-    let arq = if arquivadas { "" } else { " AND c.arquivada = 0" };
+    let arq = if arquivadas { " AND c.pai_id IS NULL" } else { " AND c.pai_id IS NULL AND c.arquivada = 0" };
     let mut st = conn.prepare(&format!(
         "SELECT {}, i.codigo, i.titulo, (SELECT COUNT(*) FROM conversa_eventos e WHERE e.conversa_id = c.id AND e.tipo = 'usuario') \
          FROM conversas c LEFT JOIN itens i ON i.id = c.item_id {filtro}{arq} ORDER BY c.atualizada_em DESC LIMIT 300",
@@ -145,8 +154,8 @@ pub fn listar(conn: &Connection, item: Option<i64>, arvore: bool, arquivadas: bo
         .query_map([], |r| {
             let l = da_linha(r)?;
             let mut j = l.json();
-            j["documento"] = json!({ "id": l.item_id, "codigo": r.get::<_, Option<String>>(13)?, "titulo": r.get::<_, Option<String>>(14)? });
-            j["mensagens"] = json!(r.get::<_, i64>(15)?);
+            j["documento"] = json!({ "id": l.item_id, "codigo": r.get::<_, Option<String>>(14)?, "titulo": r.get::<_, Option<String>>(15)? });
+            j["mensagens"] = json!(r.get::<_, i64>(16)?);
             Ok(j)
         })?
         .filter_map(|x| x.ok())
@@ -166,7 +175,7 @@ pub fn buscar(conn: &Connection, item: Option<i64>, texto: &str) -> Res<Vec<Valu
     };
     let mut st = conn.prepare(&format!(
         "SELECT c.id, c.titulo, c.agente, e.seq, e.dados FROM conversa_eventos e JOIN conversas c ON c.id = e.conversa_id \
-         WHERE e.tipo IN ('usuario', 'texto') AND e.dados LIKE ?1 {filtro} ORDER BY c.atualizada_em DESC, e.seq LIMIT 60"
+         WHERE e.tipo IN ('usuario', 'texto') AND c.pai_id IS NULL AND e.dados LIKE ?1 {filtro} ORDER BY c.atualizada_em DESC, e.seq LIMIT 60"
     ))?;
     let padrao = format!("%{}%", texto.replace('%', "\\%"));
     let v = st

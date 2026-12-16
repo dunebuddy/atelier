@@ -615,6 +615,8 @@ export interface Preferencias {
   atalhos: Record<string, string>;
   /** ao abrir, procura versão nova no GitHub e avisa */
   atualizacao: { avisar: boolean };
+  /** de onde o modo Orquestrar escolhe os modelos; `liberados` ausente = os marcados de fábrica */
+  orquestrador: { escolhe: string; ligado: boolean; liberados?: string[]; vetados: string[]; diretivas: Record<string, string> };
   /** por id da integração: Terminal, Executor e Prompt (tudo desligado até ligar) */
   agentes: Record<string, UsoAgente>;
 }

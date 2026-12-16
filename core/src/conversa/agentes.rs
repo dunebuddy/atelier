@@ -96,6 +96,7 @@ pub fn achar(bin: &str) -> Option<PathBuf> {
     if cfg!(windows) {
         if let Some(l) = dirs::data_local_dir() {
             lugares.push(l.join("Programs").join("claude"));
+            lugares.push(l.join("agy").join("bin"));
         }
         lugares.push(casa.join(".bun").join("bin"));
         lugares.push(casa.join("AppData").join("Roaming").join("npm"));

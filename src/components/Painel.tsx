@@ -28,6 +28,7 @@ import { itemDa } from "../workspaces";
 import { estadoDaSessao } from "../agentes";
 import { VisaoTela } from "./Visao";
 import { VisivelContext } from "../visivel";
+import { useTrocaDeAba } from "../trocaDeAba";
 import { Popover, usePopover } from "./Popover";
 import "../painel-arrastar.css";
 
@@ -222,6 +223,27 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
   const lugares: Lugar[] = estado.metades
     .flatMap((m, mi) => P.arrumar(m, mi, corpoDe(mi), rolagem[mi] ?? 0, VAO, estado.expandida).map((l) => (escondida(mi) ? { ...l, visivel: false } : l)))
     .map((l) => (!maxi ? l : l.id === maxi.id ? { ...l, r: { x: 0, y: CABECA, w: tam.w, h: tam.h - CABECA }, visivel: true } : { ...l, visivel: false }));
+  /** o último lugar à vista de cada janela */
+  const tamanhos = useRef(new Map<string, P.Retangulo>());
+  // as guardadas não recebem o teclado: `inert` só entra quando alguém usa o Tab (pôr e tirar em toda troca custa caro
+  // numa conversa comprida) e sai quando a janela volta à vista
+  useEffect(() => {
+    const f = (e: KeyboardEvent) => { if (e.key === "Tab") caixa.current?.querySelectorAll(":scope > .guardada").forEach((x) => x.setAttribute("inert", "")); };
+    window.addEventListener("keydown", f, true);
+    return () => window.removeEventListener("keydown", f, true);
+  }, []);
+  const estavamGuardadas = useRef(new Set<HTMLElement>());
+  useLayoutEffect(() => {
+    const voltaram = [...estavamGuardadas.current].filter((x) => x.isConnected && !x.classList.contains("guardada"));
+    estavamGuardadas.current = new Set(caixa.current?.querySelectorAll<HTMLElement>(":scope > .guardada"));
+    for (const x of voltaram) {
+      x.removeAttribute("inert");
+      // o painel pode ter mudado de tamanho enquanto ela estava atrás: volta já no tamanho certo, sem crescer à vista
+      x.style.transition = "none";
+      window.setTimeout(() => { x.style.transition = ""; }, 300);
+    }
+  }, [estado]);
+  useTrocaDeAba(caixa, estado.metades, !ativo || !!maxi);
   // todas as janelas num lugar só do DOM: mudar de modo ou de metade não desmonta nada (o terminal continua vivo)
   const todas = estado.metades.flatMap((m, mi) => m.janelas.map((j) => ({ j, mi })));
   todas.sort((a, b) => (a.j.id < b.j.id ? -1 : 1));
@@ -518,15 +540,22 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
         const ativa = m.ativa === j.id && estado.foco === mi;
         // terminal e conversa não dormem: o processo e os avisos continuam vivos
         const dorme = acordadas != null && P.rotaDe(j).v !== "terminal" && P.rotaDe(j).v !== "conversa" && !acordadas.has(j.id);
+        const aVista = l.visivel || (m.modo === "fita" && !maxi);
+        // a conversa escondida continua montada e arrumada, invisível e do tamanho que tinha: voltar a ela não refaz a
+        // tela (numa comprida, era o que demorava), e redimensionar o painel não mexe nas que estão atrás
+        const guardada = !aVista && P.rotaDe(j).v === "conversa" && tamanhos.current.has(j.id);
+        const r = guardada ? tamanhos.current.get(j.id)! : l.r;
+        if (aVista) tamanhos.current.set(j.id, l.r);
         return (
           <section
             key={j.id}
             data-janela={j.id}
-            className={`janela${ativa ? " ativa" : ""}${m.modo !== "abas" && m.janelas.length > 1 ? " moldura" : ""}${m.modo === "fita" ? " na-fita" : ""}`}
+            aria-hidden={guardada || undefined}
+            className={`janela${guardada ? " guardada" : ""}${ativa ? " ativa" : ""}${m.modo !== "abas" && m.janelas.length > 1 ? " moldura" : ""}${m.modo === "fita" ? " na-fita" : ""}`}
             style={{
-              left: l.r.x, top: l.r.y, width: l.r.w, height: l.r.h,
+              left: r.x, top: r.y, width: r.w, height: r.h,
               // na fita, as janelas de fora seguem no lugar (cortadas): assim deslizam para dentro em vez de surgir
-              display: l.visivel || (m.modo === "fita" && !maxi) ? undefined : "none",
+              display: aVista || guardada ? undefined : "none",
               // na fita o corte vale sempre (mesmo zerado), para animar junto com a posição
               clipPath: m.modo === "fita" || corte.top || corte.right || corte.bottom || corte.left ? `inset(${corte.top}px ${corte.right}px ${corte.bottom}px ${corte.left}px)` : undefined,
             }}

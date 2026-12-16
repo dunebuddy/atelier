@@ -462,7 +462,8 @@ body.redimensionando-v, body.redimensionando-v * { cursor: ns-resize !important;
 
 /* como no VS Code: faixa de abas colada em cima, janelas encostadas, metades separadas por uma linha fina (o fundo
    do painel é a cor da borda, e é ela que aparece no vão de 1 px) */
-.painel { position: relative; flex: 1; min-height: 0; overflow: hidden; background: var(--borda); border-radius: 12px; box-shadow: 0 0 0 1px var(--borda); }
+/* `clip`: nem o foco numa aba que está entrando rola o painel */
+.painel { position: relative; flex: 1; min-height: 0; overflow: hidden; overflow: clip; background: var(--borda); border-radius: 12px; box-shadow: 0 0 0 1px var(--borda); }
 .metade-cabeca {
   position: absolute; top: 0; display: flex; align-items: stretch; gap: 0; padding: 0 4px 0 0; z-index: 2;
   background: var(--bg-fundo); border-bottom: 1px solid var(--borda); box-sizing: border-box; transition: background 0.15s;
@@ -521,6 +522,12 @@ body.redimensionando-v, body.redimensionando-v * { cursor: ns-resize !important;
 /* a fita desliza como a do Niri (o corte acompanha, senão a janela some antes de chegar) */
 .painel.animar .janela.na-fita { transition: left .26s cubic-bezier(.2, .8, .2, 1), top .26s cubic-bezier(.2, .8, .2, 1), width .26s cubic-bezier(.2, .8, .2, 1), height .26s cubic-bezier(.2, .8, .2, 1), clip-path .26s cubic-bezier(.2, .8, .2, 1); }
 .painel[data-medindo] .janela { transition: none !important; }
+.janela.saindo { pointer-events: none; }
+/* escondida, mas arrumada (a conversa): fora da vista, do mouse e do teclado (`inert`, posto no Painel quando se usa o Tab), e sem gastar com animação */
+.janela.guardada { transition: none !important; }
+/* recortada, e não com `visibility`: esse obriga a recalcular cada pedaço da conversa ao voltar (3 vezes mais lento) */
+.janela.guardada:not(.saindo) { clip-path: inset(100%) !important; z-index: -1; }
+.janela.guardada:not(.saindo) :is(.cv-gira, .pontos i, .cv-onda i) { animation-play-state: paused; }
 /* destaque da janela ativa numa camada por cima do conteúdo: como outline, a tabela que rola pintava por cima dele */
 .janela.moldura { isolation: isolate; }
 .janela.moldura.ativa::after {

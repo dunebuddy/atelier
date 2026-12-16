@@ -2,7 +2,7 @@
 import { useLayoutEffect, useRef, type RefObject } from "react";
 import type { Workspaces } from "./workspaces";
 
-const TEMPO = { duration: 260, easing: "cubic-bezier(.2, .8, .2, 1)" };
+export const TEMPO = { duration: 260, easing: "cubic-bezier(.2, .8, .2, 1)" };
 /** o vão entre os dois, igual ao que separa os cartões da tela */
 const VAO = 8;
 

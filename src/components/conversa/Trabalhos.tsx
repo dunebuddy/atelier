@@ -2,7 +2,7 @@
 // para conversar: quem fala com a equipe é o orquestrador, e o Paulo fala com ele. `Retorno`: o relato de uma tarefa no fio.
 import { useState } from "react";
 import { Check, ChevronDown, Clock, Hand, Square, X } from "lucide-react";
-import { Pontinhos, Selo } from "./agentes";
+import { Pontinhos, Selo, Trabalhando } from "./agentes";
 import "./orquestrador.css";
 
 export interface Trabalho {
@@ -25,7 +25,7 @@ export type Relato = Pick<Trabalho, "id" | "tarefa" | "agente" | "modelo" | "est
 export const ativa = (t: Trabalho) => t.estado === "fila" || t.estado === "rodando" || t.estado === "esperando";
 const ESTADO: Record<Trabalho["estado"], string> = { fila: "Na fila", rodando: "Trabalhando", esperando: "Esperando você", pronta: "Terminou", falhou: "Não conseguiu", parada: "Parada", interrompida: "Interrompida" };
 const nomeDoEstado = (t: Trabalho) => (t.estado === "rodando" && t.vez > 1 ? "Refazendo" : ESTADO[t.estado]);
-const ICONE: Record<Trabalho["estado"], React.ReactNode> = { fila: <Clock size={13} />, rodando: <Pontinhos />, esperando: <Hand size={13} />, pronta: <Check size={13} />, falhou: <X size={13} />, parada: <Square size={10} />, interrompida: <Square size={10} /> };
+const ICONE: Record<Trabalho["estado"], React.ReactNode> = { fila: <Clock size={13} />, rodando: <Trabalhando />, esperando: <Hand size={13} />, pronta: <Check size={13} />, falhou: <X size={13} />, parada: <Square size={10} />, interrompida: <Square size={10} /> };
 const Icone = ({ t }: { t: Trabalho }) => <span className="orq-trab-ic" title={nomeDoEstado(t)}>{ICONE[t.estado]}</span>;
 
 function duracao(t: Trabalho) {
@@ -51,7 +51,7 @@ export function Equipe({ lista, parar, permitir }: { lista: Trabalho[]; parar: (
         <div key={t.id} className={`orq-trab ${t.estado}${t.vez > 1 ? " refazendo" : ""}${aberto === t.id ? " aberto" : ""}`}>
           <button aria-expanded={aberto === t.id} onClick={() => setAberto(aberto === t.id ? null : t.id)}>
             <Selo agente={t.agente} tamanho={18} />
-            <span className="orq-trab-texto"><b>{t.modelo}</b><span>{t.estado === "esperando" && t.espera ? t.espera.titulo : t.estado === "rodando" && t.agora ? t.agora : t.tarefa}</span></span>
+            <span className="orq-trab-texto"><b>{t.modelo}</b><span title={t.tarefa}>{t.tarefa}</span></span>
             <Icone t={t} />
           </button>
           {t.estado === "esperando" && t.espera && (
@@ -62,8 +62,8 @@ export function Equipe({ lista, parar, permitir }: { lista: Trabalho[]; parar: (
           )}
           {aberto === t.id && (
             <div className="orq-trab-mais">
-              <p><b>{t.tarefa}</b></p>
               <p>{[nomeDoEstado(t), duracao(t)].filter(Boolean).join(", ")}</p>
+              {t.estado === "rodando" && t.agora && <p className="orq-trab-agora" title={t.agora}>Agora: {t.agora}</p>}
               {t.motivo && <p>Por que ele: {t.motivo}</p>}
               {!ativa(t) && t.resultado && <p className="orq-trab-res">{t.resultado}</p>}
               {ativa(t) && <button className="btn" onClick={() => parar(t)}><Square size={10} fill="currentColor" /> {t.estado === "fila" ? "Tirar da fila" : "Parar"}</button>}

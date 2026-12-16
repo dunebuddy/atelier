@@ -41,3 +41,6 @@ export function definirAgentePadrao(a: string | undefined) {
 
 /** Três pontinhos subindo e descendo, em miniatura: alguém está trabalhando. (A rodinha é só para o que carrega.) */
 export const Pontinhos = () => <span className="cv-pontinhos" aria-hidden="true"><i /><i /><i /></span>;
+
+/** Nas listas da lateral, onde vários trabalham ao mesmo tempo: um ponto que respira (a luz no nome é do CSS). */
+export const Trabalhando = () => <svg className="cv-respira" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="3.5" fill="currentColor" /></svg>;

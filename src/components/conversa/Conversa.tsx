@@ -22,7 +22,7 @@ import { BotaoDitado, useCampoDitado } from "../Ditado";
 import { Marca } from "../Marca";
 import { colarEspecial } from "../../colar";
 import { bate, combinacao } from "../../atalhos";
-import { AGENTES, IDS, nomeDo, Pontinhos, Selo, type AgenteId } from "./agentes";
+import { AGENTES, IDS, nomeDo, Pontinhos, Selo, Trabalhando, type AgenteId } from "./agentes";
 import { contar, diffLinhas, type LinhaDiff } from "./diff";
 import { ativa, Equipe, FaixaEquipe, Retorno, type Relato, type Trabalho } from "./Trabalhos";
 import { SeletorModelo, SeletorOpcao, type EstadoOpcoes, type OpcaoModo } from "./Seletores";
@@ -1149,7 +1149,7 @@ function ListaDeTarefas({ plano }: { plano: NonNullable<Estado["plano"]> }) {
       {itens.map(({ t, k }) => (
         <li key={k} data-k={k} className={t.estado}>
           <span className="marca">
-            {t.estado === "feito" ? <Check size={11} strokeWidth={3} /> : t.estado === "fazendo" ? <Pontinhos /> : t.estado === "cancelado" ? <X size={11} /> : <Circle size={11} />}
+            {t.estado === "feito" ? <Check size={11} strokeWidth={3} /> : t.estado === "fazendo" ? <Trabalhando /> : t.estado === "cancelado" ? <X size={11} /> : <Circle size={11} />}
           </span>
           <span className="texto">{t.texto}</span>
           {t.quem ? <span className="quem" title={t.quem.modelo}><Selo agente={t.quem.agente} tamanho={15} /></span> : t.estado === "fazendo" && <Selo agente={plano.agente} tamanho={16} />}
@@ -1281,9 +1281,14 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
     const sobra = parseFloat(st.paddingTop) + parseFloat(st.paddingBottom);
     const conversa = c.closest(".cv-tela")?.clientHeight ?? window.innerHeight;
     const max = Math.max(linha * 2 + sobra, Math.min(linhas * linha + sobra, conversa * 0.6));
+    // para medir o texto a caixa encolhe um instante; o quadro em volta segura a altura, senão a conversa crescia junto
+    // e o navegador puxava a rolagem para cima (no WebKitGTK ela não voltava, e o fim ficava atrás da caixa)
+    const quadro = c.parentElement!;
+    quadro.style.minHeight = getComputedStyle(quadro).height;
     c.style.height = "auto";
     c.style.height = `${Math.min(c.scrollHeight, max)}px`;
     c.style.overflowY = c.scrollHeight > max ? "auto" : "hidden";
+    quadro.style.minHeight = "";
   }, [ditado.mostrado, ditado.ditando, caixa]);
   const doAgente = meta.estado.comandos ?? [];
   const comandos: { nome: string; apelidos?: string[]; descricao?: string; origem?: string }[] = [...COMANDOS_ATELIER, ...doAgente];
@@ -1794,6 +1799,7 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
     const r = rolagem.current;
     if (!r) return;
     let escondida = r.clientHeight === 0;
+    let altura = r.clientHeight;
     largura.current = r.clientWidth;
     const ro = new ResizeObserver(() => {
       if (r.clientHeight === 0) { escondida = true; return; }
@@ -1801,12 +1807,15 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
       escondida = false;
       const outraLargura = r.clientWidth !== largura.current;
       largura.current = r.clientWidth;
+      const outraAltura = r.clientHeight !== altura;
+      altura = r.clientHeight;
       if (!coladoRef.current) {
         if (voltou || outraLargura) voltarAoTrecho(r);
         return;
       }
-      // foi você que abriu um detalhe: o que clicou fica onde está
-      if (!voltou && performance.now() - mexeuEm.current < 400) {
+      // foi você que abriu um detalhe: o que clicou fica onde está. Se a altura da rolagem mudou, não foi um detalhe
+      // (foi a caixa de escrever, uma faixa em cima dela ou a janela), e o fim continua à vista
+      if (!voltou && !outraAltura && performance.now() - mexeuEm.current < 400) {
         if (r.scrollHeight - r.scrollTop - r.clientHeight >= 80) setColado(false);
         return;
       }
@@ -1948,7 +1957,7 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   const secoes: SecaoLateral[] = [{
     id: "tarefas", icone: <ListChecks size={14} />, titulo: "Tarefas",
     resumo: plano && <><span className="cv-plano-prog"><span style={{ width: `${(feitas / plano.itens.length) * 100}%` }} /></span>{feitas} de {plano.itens.length}</>,
-    agora: fazendo && <><Pontinhos /> <span>{fazendo.texto}</span></>,
+    agora: fazendo && <><Trabalhando /> <span className="cv-luz">{fazendo.texto}</span></>,
     corpo: <>
       {plano ? <ListaDeTarefas plano={plano} /> : !meta.estado.tarefas_antes?.length && <div className="cvs-vazio">As tarefas do agente aparecem aqui.</div>}
       {!!meta.estado.tarefas_antes?.length && <TarefasAntes lista={meta.estado.tarefas_antes} irAo={irAo} />}
@@ -1963,7 +1972,7 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
     id: "agentes", icone: <Bot size={14} />, titulo: "Subagentes", resumo: subsRodando > 0 ? `${subsRodando} trabalhando` : subs.length || undefined,
     corpo: subsVistos.map(({ e, i }) => (
       <button key={i} className={`cv-arq cv-sub-lado ${e.sub!.estado}`} title={`${e.sub!.nome ?? ""}${e.sub!.tipo ? ` (${e.sub!.tipo})` : ""}\nVer no chat`} onClick={() => irAo(i)}>
-        {e.sub!.estado === "rodando" ? <Pontinhos /> : e.sub!.estado === "feito" ? <Check size={12} /> : <X size={12} />}
+        {e.sub!.estado === "rodando" ? <Trabalhando /> : e.sub!.estado === "feito" ? <Check size={12} /> : <X size={12} />}
         <span className="nome">{e.sub!.nome || "subagente"}</span>
       </button>
     )),

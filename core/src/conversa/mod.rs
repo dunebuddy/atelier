@@ -329,6 +329,19 @@ fn bloquear_aqui<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
+/// A primeira mensagem de uma sessão nova: a conversa inteira e o que chegou agora. `relato`: é da equipe, não do Paulo.
+fn com_historia(origem: &str, historia: &str, texto: &str, relato: bool) -> String {
+    let (faca, rotulo) = if relato {
+        ("continue a partir do que chegou agora, no fim", "Chegou agora (não é mensagem do Paulo, nem pedido ou autorização dele)")
+    } else {
+        ("responda à mensagem nova do Paulo, no fim", "Mensagem nova do Paulo")
+    };
+    format!(
+        "[atelier] Esta conversa {origem}. A conversa inteira até aqui vai abaixo: leia, monte o seu contexto (a lista de \
+         tarefas, os arquivos mexidos) e então {faca}.\n\n<conversa>\n{historia}\n</conversa>\n\n{rotulo}:\n{texto}"
+    )
+}
+
 fn cortar(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
@@ -1425,21 +1438,20 @@ impl Ator {
             self.somar_nota(if orquestrar { format!("[atelier] {}", orquestra::INSTRUCOES) } else { orquestra::SAIU.into() });
         }
         let mut corpo = texto.clone();
-        if self.precisa_historico && !oculto {
-            let ultimo = self.q(|q| q.eventos.len().saturating_sub(1));
+        // compactar uma sessão vazia não diz nada ao agente: a história espera a próxima mensagem
+        let compactar = oculto && texto == "/compact";
+        if self.precisa_historico && !compactar {
+            // a mensagem de agora já está no fio, menos a resposta a uma pergunta, que não tem balão
+            let ultimo = self.q(|q| q.eventos.len().saturating_sub(!oculto as usize));
             let historia = self.q(|q| transcricao(&q.eventos[..ultimo]));
             let de = self.q(|q| q.eventos.iter().rev().find(|e| e["tipo"] == "troca").and_then(|e| e["de"].as_str().map(String::from)));
             let origem = match de {
                 Some(d) if d != agente => format!("começou com outro agente ({}) e agora continua com você", agentes::nome(&d)),
                 _ => "foi retomada numa sessão nova".to_string(),
             };
-            corpo = format!(
-                "[atelier] Esta conversa {origem}. A conversa inteira até aqui vai abaixo: leia, monte o seu contexto (a lista de \
-                 tarefas, os arquivos mexidos) e então responda à mensagem nova do Paulo, no fim.\n\n<conversa>\n{historia}\n</conversa>\n\n\
-                 Mensagem nova do Paulo:\n{texto}"
-            );
+            corpo = com_historia(&origem, &historia, &texto, retorno.is_some());
+            self.precisa_historico = false;
         }
-        self.precisa_historico = false;
         if let Some(n) = self.nota.take() {
             corpo = format!("{n}\n\n{corpo}");
         }
@@ -2777,6 +2789,17 @@ mod testes_fila {
         assert_eq!(textos(&f), ["c", "a2", "x", "y"]);
         let ids: std::collections::HashSet<u64> = f.iter().map(|v| v["id"].as_u64().unwrap()).collect();
         assert_eq!(ids.len(), f.len());
+    }
+}
+
+#[cfg(test)]
+mod testes_historia {
+    #[test]
+    fn relato_nao_passa_por_mensagem_do_paulo() {
+        let do_paulo = super::com_historia("foi retomada numa sessão nova", "oi", "faz", false);
+        assert!(do_paulo.contains("<conversa>\noi\n</conversa>") && do_paulo.ends_with("Mensagem nova do Paulo:\nfaz"));
+        let relato = super::com_historia("foi retomada numa sessão nova", "oi", "[atelier] A tarefa 1", true);
+        assert!(!relato.contains("ensagem nova do Paulo") && relato.contains("não é mensagem do Paulo"));
     }
 }
 

@@ -17,6 +17,7 @@ pub mod explorador;
 pub mod exportar;
 pub mod formulas;
 pub mod hooks;
+pub mod miniatura;
 pub mod integracoes;
 pub mod manutencao;
 pub mod pastas;

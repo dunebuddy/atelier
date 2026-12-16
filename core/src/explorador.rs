@@ -118,6 +118,36 @@ pub async fn arquivo(State(b): State<Banco>, Query(q): Query<HashMap<String, Str
     }
 }
 
+/// `GET /api/arquivo/miniatura?caminho=<imagem>&lado=<px>` → a imagem pequena (miniatura.rs); a que não dá para reduzir
+/// (SVG, AVIF) vai como é.
+pub async fn miniatura(State(b): State<Banco>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let p = match raiz(&b).and_then(|r| dentro(&r, &caminho_de(&q)?)) {
+        Ok(p) if p.is_file() && espécie(&p.to_string_lossy()) == "imagem" => p,
+        Ok(_) => return Erro::Invalido("não é uma imagem".into()).into_response(),
+        Err(e) => return e.into_response(),
+    };
+    use crate::miniatura as m;
+    let lado = q.get("lado").and_then(|l| l.parse::<u32>().ok()).unwrap_or(240).clamp(*m::LADO.start(), *m::LADO.end());
+    let pronta = match m::guardada(&p, lado) {
+        Some(x) => Some(x),
+        None => {
+            let _vaga = m::VAGAS.acquire().await;
+            let p = p.clone();
+            tokio::task::spawn_blocking(move || m::fazer(&p, lado)).await.ok().flatten()
+        }
+    };
+    match pronta {
+        // vale uns minutos no navegador: a lista virtual pede de novo a que sai e volta à vista
+        Some((tipo, bytes)) => {
+            ([(header::CONTENT_TYPE, tipo), (header::CACHE_CONTROL, "private, max-age=300"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], bytes).into_response()
+        }
+        None => {
+            let tipo = mime_guess::from_path(&p).first_or_octet_stream().essence_str().to_string();
+            servir(p, tipo).await
+        }
+    }
+}
+
 /// Manda o arquivo (em fluxo), com o tipo certo; HTML e SVG com CSP `sandbox` (script roda isolado, sem o atelier).
 async fn servir(p: PathBuf, tipo: String) -> Response {
     // em fluxo: um vídeo ou PDF grande não entra inteiro na memória

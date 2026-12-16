@@ -9,7 +9,7 @@ import {
   PanelRight, PanelRightDashed, Paperclip, AtSign, Slash, Package, Puzzle, Plug, Pencil, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Undo2, Wrench,
   X, Zap,
 } from "lucide-react";
-import { BASE, urlDoArquivo } from "../../api";
+import { BASE, urlDaMiniatura, urlDoArquivo } from "../../api";
 import { verImagem } from "../VerImagem";
 import { Formulario } from "./Formulario";
 import { BANCADA_DA_JANELA } from "../../janela";
@@ -370,21 +370,61 @@ function imagensDe(eventos: Ev[]) {
   return [...new Set(l)];
 }
 
+const abrirImagem = (c: string, l: string[]) => verImagem(l.map((x) => ({ src: urlDoArquivo(x), nome: nomeDoArquivo(x) })), l.indexOf(c));
+
 /** Miniaturas: clicar abre grande no visualizador do atelier. */
 function Miniaturas({ lista }: { lista: string[] }) {
   const todas = useContext(ImagensDaConversa);
   if (!lista.length) return null;
-  const abrir = (c: string) => {
-    const l = todas.includes(c) ? todas : lista;
-    verImagem(l.map((x) => ({ src: urlDoArquivo(x), nome: nomeDoArquivo(x) })), l.indexOf(c));
-  };
+  const abrir = (c: string) => abrirImagem(c, todas.includes(c) ? todas : lista);
   return (
     <div className="cv-imagens">
       {lista.map((c) => (
         <button key={c} className="cv-miniatura" onClick={() => abrir(c)} title="Abrir a imagem">
-          <img src={urlDoArquivo(c)} alt="" loading="lazy" />
+          <img src={urlDaMiniatura(c, 360)} alt="" loading="lazy" decoding="async" />
         </button>
       ))}
+    </div>
+  );
+}
+
+const GRADE = { largura: 72, altura: 58, vao: 6, folga: 3 };
+/** Todas as imagens da conversa, na lateral. Lista virtual: só as fileiras à vista (e umas de folga) existem na tela; as
+ *  outras entram ao rolar. Quem rola é o corpo da seção (`.cvs-corpo`). */
+function GradeDeImagens({ lista }: { lista: string[] }) {
+  const caixa = useRef<HTMLDivElement>(null);
+  const [v, setV] = useState({ colunas: 3, de: 0, ate: 8 });
+  const passo = GRADE.altura + GRADE.vao;
+  useLayoutEffect(() => {
+    const el = caixa.current, rola = el?.closest<HTMLElement>(".cvs-corpo");
+    if (!el || !rola) return;
+    const medir = () => {
+      // escondida mede zero: fica como estava
+      if (!rola.clientHeight || !el.clientWidth) return;
+      const colunas = Math.max(1, Math.floor((el.clientWidth + GRADE.vao) / (GRADE.largura + GRADE.vao)));
+      const topo = rola.getBoundingClientRect().top - el.getBoundingClientRect().top;
+      const de = Math.max(0, Math.floor(topo / passo) - GRADE.folga), ate = Math.ceil((topo + rola.clientHeight) / passo) + GRADE.folga;
+      setV((a) => (a.colunas === colunas && a.de === de && a.ate === ate ? a : { colunas, de, ate }));
+    };
+    medir();
+    const ro = new ResizeObserver(medir);
+    ro.observe(rola);
+    ro.observe(el);
+    rola.addEventListener("scroll", medir, { passive: true });
+    return () => { ro.disconnect(); rola.removeEventListener("scroll", medir); };
+  }, [passo]);
+  const fileiras = Math.ceil(lista.length / v.colunas);
+  // a lista pode ter encolhido desde a última medida
+  const de = Math.min(v.de, Math.max(0, fileiras - 1));
+  return (
+    <div ref={caixa} className="cv-grade" style={{ height: fileiras * passo - GRADE.vao }}>
+      <div className="cv-grade-vista" style={{ top: de * passo, gridTemplateColumns: `repeat(${v.colunas}, minmax(0, 1fr))`, gridAutoRows: GRADE.altura, gap: GRADE.vao }}>
+        {lista.slice(de * v.colunas, v.ate * v.colunas).map((c) => (
+          <button key={c} className="cv-miniatura" onClick={() => abrirImagem(c, [...lista].reverse())} title="Abrir a imagem">
+            <img src={urlDaMiniatura(c, 120)} alt="" decoding="async" />
+          </button>
+        ))}
+      </div>
     </div>
   );
 }
@@ -1588,7 +1628,7 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
       </button>
     )),
   });
-  if (imagens.length) secoes.push({ id: "imagens", icone: <IconeImagem size={14} />, titulo: "Imagens", resumo: imagens.length, corpo: <Miniaturas lista={[...imagens].reverse()} /> /* a mais recente primeiro */ });
+  if (imagens.length) secoes.push({ id: "imagens", icone: <IconeImagem size={14} />, titulo: "Imagens", resumo: imagens.length, corpo: <GradeDeImagens lista={[...imagens].reverse()} /> /* a mais recente primeiro */ });
   secoes.push({
     id: "arquivos", icone: <FileDiff size={14} />, titulo: "Arquivos mudados", resumo: arquivos.length || undefined,
     corpo: arquivos.length ? arquivos.map((a) => (

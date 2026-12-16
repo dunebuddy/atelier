@@ -10,6 +10,9 @@ export const BASE: string = import.meta.env.VITE_ATELIER_API ?? "http://127.0.0.
 export const urlDoArquivo = (caminho: string) =>
   `${BASE}/arquivo?caminho=${encodeURIComponent(caminho)}${BANCADA_DA_JANELA ? `&${bancadaNaQuery()}` : ""}`;
 
+/** A imagem pequena, feita pelo núcleo: `lado` é o lado menor em px (peça o dobro do que vai mostrar). */
+export const urlDaMiniatura = (caminho: string, lado: number) => urlDoArquivo(caminho).replace("/arquivo?", `/arquivo/miniatura?lado=${lado}&`);
+
 export type Cor = "gray" | "brown" | "orange" | "yellow" | "green" | "blue" | "purple" | "pink" | "red";
 export const CORES: Cor[] = ["gray", "brown", "orange", "yellow", "green", "blue", "purple", "pink", "red"];
 

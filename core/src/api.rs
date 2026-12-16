@@ -206,6 +206,7 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/abrir-url", post(abrir_url))
         .route("/api/explorar", get(crate::explorador::explorar))
         .route("/api/arquivo", get(crate::explorador::arquivo).put(crate::explorador::salvar))
+        .route("/api/arquivo/miniatura", get(crate::explorador::miniatura))
         .route("/api/arquivo/info", get(crate::explorador::info))
         .route("/api/ver/{banc}/{*resto}", get(crate::explorador::ver))
         .route("/api/comentar.js", get(crate::explorador::comentar_js))

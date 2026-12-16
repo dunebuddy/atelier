@@ -516,8 +516,11 @@
 .cvs-agora svg { flex-shrink: 0; color: var(--acento); }
 .cvs-vazio { padding: 2px 8px 4px; font-size: 12.5px; color: var(--texto-3); }
 @media (prefers-reduced-motion: reduce) { .cvs-seta { transition: none; } }
-.cvs-corpo .cv-imagens { display: grid; grid-template-columns: repeat(auto-fill, minmax(72px, 1fr)); gap: 6px; margin: 0; padding: 2px 6px 4px; }
-.cvs-corpo .cv-miniatura img { width: 100%; max-width: none; height: 56px; object-fit: cover; }
+/* a lista de imagens é virtual: a caixa tem a altura de todas, e só as fileiras à vista existem (GradeDeImagens) */
+.cv-grade { position: relative; margin: 2px 6px 4px; }
+.cv-grade-vista { position: absolute; left: 0; right: 0; display: grid; }
+.cv-grade .cv-miniatura { min-width: 0; }
+.cv-grade .cv-miniatura img { width: 100%; max-width: none; height: 100%; max-height: none; object-fit: cover; }
 .cvs-corpo .cv-tarefas li .texto { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 /* os grupos da lista de conversas recolhem pelo título */
 .cv-lista-recolhe { display: flex; align-items: center; gap: 5px; width: 100%; text-align: left; border-radius: 6px; }

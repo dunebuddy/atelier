@@ -1,6 +1,6 @@
 [package]
 name = "atelier"
-version = "0.2.57"
+version = "0.2.58"
 description = "atelier — gestão pessoal do Paulo"
 authors = ["Paulo"]
 edition = "2024"

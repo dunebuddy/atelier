@@ -30,6 +30,7 @@ import type { Lugar } from "./components/JanelaSolta";
 
 type Devolvida = { rota: Rota; de?: Lugar | null };
 import * as W from "./workspaces";
+import { mudarBarra } from "./deslizarBarra";
 import { useTrocaDeWorkspace } from "./trocaDeWorkspace";
 import { bate, definirAtalhos, doPainel } from "./atalhos";
 import { definirAgentePadrao } from "./components/conversa/agentes";
@@ -74,7 +75,6 @@ export default function App() {
   const [visoes, setVisoes] = useState<Visao[] | null>(null);
   const [offline, setOffline] = useState(false);
   const [tema, setTemaEstado] = useState<Tema>(() => ler("tema", "nord"));
-  const [fechada, setFechada] = useState<boolean>(() => ler("sidebarFechada", false));
   const [largura, setLargura] = useState<number>(() => ler("sidebarLargura", 280));
   useEffect(() => guardar("sidebarLargura", largura), [largura]);
   // workspaces da bancada aberta (o painel de agora é o do workspace ativo)
@@ -416,7 +416,6 @@ export default function App() {
     setPedidoTroca({ caminho, nome: b?.nome ?? caminho, doAgente: false });
   };
 
-  useEffect(() => guardar("sidebarFechada", fechada), [fechada]);
 
   // Ctrl+Z desfaz a última ação que ofereceu "Desfazer" (fora de campos de texto, que têm o seu próprio)
   useEffect(() => {
@@ -532,7 +531,7 @@ export default function App() {
         // espera o foco mudar de metade antes de abrir
         window.setTimeout(() => abrirTerminal(d.cwd ?? undefined, d.programa ?? undefined, d.titulo ?? undefined, d.shell ?? undefined), 0);
         return;
-      case "barra_lateral": setFechada(!d.mostrar); return;
+      case "barra_lateral": mudarBarra(!d.mostrar); return;
       case "tema": if (d.tema) setTema(d.tema); return;
       case "zoom": if (d.zoom) mudarPrefs({ zoom: d.zoom }); return;
       case "configuracoes": setConfig((d.secao as SecaoConfig) ?? "aparencia"); return;
@@ -732,7 +731,7 @@ export default function App() {
         ["trocar-metade", () => setPainel(P.focarProximoPainel)],
         ["workspace-proximo", () => setWs((w) => (w ? W.vizinho(w, 1) : w))],
         ["workspace-anterior", () => setWs((w) => (w ? W.vizinho(w, -1) : w))],
-        ["menu", () => setFechada((x) => !x)],
+        ["menu", () => mudarBarra((x) => !x)],
         ["config", () => setConfig("aparencia")],
         ["atalhos", () => setConfig("atalhos")],
         ["maximizar", () => setPainel((s) => P.alternarExpandida(s))],
@@ -835,7 +834,7 @@ export default function App() {
         rota={rota}
         ir={ir}
         trilha={trilha}
-        alternarMenu={() => setFechada((f) => !f)}
+        alternarMenu={() => mudarBarra((f) => !f)}
         abrirConfig={() => setConfig("aparencia")}
         abrirAtalhos={() => setConfig("atalhos")}
         nav={nav}
@@ -877,8 +876,6 @@ export default function App() {
           bancadas={bancadas}
           abrirConfig={(secao) => setConfig(secao ?? "aparencia")}
           trocarBancada={trocarBancada}
-          fechada={fechada}
-          setFechada={setFechada}
           aoMudarVisoes={carregarVisoes}
           largura={largura}
           setLargura={setLargura}

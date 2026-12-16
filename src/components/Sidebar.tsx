@@ -1,3 +1,4 @@
+import { mudarBarra, TRILHO, useBarraFechada } from "../deslizarBarra";
 import type { SecaoConfig } from "./Configuracoes";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Check, ChevronDown, ChevronRight, ExternalLink, Layers, List, ListTree, Lock, Plus, Search, Settings2, Star, Trash2 } from "lucide-react";
@@ -19,13 +20,11 @@ export interface Navegacao {
   irPara: (i: number) => void;
 }
 
-/** Largura da coluna de ícones: é tudo o que fica com a barra fechada (Ctrl+B). */
-const TRILHO = 48;
 /** As partes da barra: cada ícone da coluna abre a sua no painel ao lado. */
 type Parte = "favoritos" | "visoes" | "consultas";
 
 export function Sidebar({
-  visoes, esquema, rota, ir, bancadas, abrirConfig, trocarBancada, fechada, setFechada, aoMudarVisoes, largura, setLargura,
+  visoes, esquema, rota, ir, bancadas, abrirConfig, trocarBancada, aoMudarVisoes, largura, setLargura,
 }: {
   largura: number;
   setLargura: (n: number) => void;
@@ -36,10 +35,9 @@ export function Sidebar({
   bancadas: Bancadas | null;
   abrirConfig: (secao?: SecaoConfig) => void;
   trocarBancada: (caminho: string) => void;
-  fechada: boolean;
-  setFechada: (f: boolean) => void;
   aoMudarVisoes: () => Promise<void>;
 }) {
+  const fechada = useBarraFechada();
   const seletor = usePopover();
   const [parte, setParte] = useState<Parte>(() => ler("sidebarParte", "visoes"));
   useEffect(() => guardar("sidebarParte", parte), [parte]);
@@ -204,7 +202,7 @@ export function Sidebar({
   // a coluna de ícones: clicar na parte que já está aberta recolhe a barra
   const icone = (id: Parte, nome: string, desenho: ReactNode) => (
     <button className={`sb-botao${parte === id ? " ativo" : ""}`} title={nome} aria-label={nome} aria-expanded={!fechada && parte === id}
-      onClick={() => { if (!fechada && parte === id) setFechada(true); else { setParte(id); setFechada(false); } }}>{desenho}</button>
+      onClick={() => { if (!fechada && parte === id) mudarBarra(true); else { setParte(id); mudarBarra(false); } }}>{desenho}</button>
   );
   const titulo = (nome: string, dica: string, desenho: ReactNode, aoClicar: () => void) => (
     <div className="sb-titulo"><span>{nome}</span><button className="btn-icone" title={dica} aria-label={dica} onClick={aoClicar}>{desenho}</button></div>

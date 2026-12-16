@@ -1494,18 +1494,18 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   const [lEsq, arrastarEsq] = useLargura("atelier.conversa.lEsq", 240, 180, 420);
   const [lDir, arrastarDir] = useLargura("atelier.conversa.lDir", 280, 220, 480);
   const janela = useRef<HTMLDivElement>(null);
-  const [fracao, setFracao] = useState(0.5);
+  const [ampla, setAmpla] = useState(false);
   // antes do primeiro desenho: senão ela nascia sem a lateral, que entrava depois apertando o texto
   useLayoutEffect(() => {
     // escondida ela mede zero: fica a última medida, senão a lateral sumia e, na volta, reaparecia empurrando o texto
-    const medir = () => { const l = janela.current?.offsetWidth; if (l && window.innerWidth) setFracao(l / window.innerWidth); };
+    const medir = () => { const l = janela.current?.offsetWidth; if (l && window.innerWidth) setAmpla(l / window.innerWidth >= 2 / 3 - 0.01); };
     medir();
     const ro = new ResizeObserver(medir);
     if (janela.current) ro.observe(janela.current);
     window.addEventListener("resize", medir);
     return () => { ro.disconnect(); window.removeEventListener("resize", medir); };
   }, [meta == null]);
-  const largo = modo === "expandido" || (modo === "auto" && fracao >= 2 / 3 - 0.01);
+  const largo = modo === "expandido" || (modo === "auto" && ampla);
   const [pedido, setPedido] = useState<{ evento: number; vez: number } | null>(null);
   const [rascunho, setRascunhoEstado] = useState(() => localStorage.getItem(`atelier.conversa.rascunho.${id}`) ?? "");
   const setRascunho = (t: string) => { setRascunhoEstado(t); guardarRascunho(id, t); };

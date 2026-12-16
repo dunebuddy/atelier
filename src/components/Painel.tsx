@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { ExternalLink, Globe, MessageSquare, Undo2,
 } from "lucide-react";
@@ -175,15 +175,19 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
     };
     // o painel mudou de tamanho (barra lateral, janela do app): as janelas acompanham no mesmo quadro, sem deslizar.
     // Deslizar é só para quando o arranjo muda
-    const obs = new ResizeObserver(() => {
+    const assentar = () => {
+      if (!el.clientWidth) return;
       el.dataset.medindo = "";
       flushSync(medir);
       void el.offsetWidth; // aplica os tamanhos novos ainda sem a transição
       delete el.dataset.medindo;
-    });
+    };
+    const obs = new ResizeObserver(assentar);
     obs.observe(el);
+    // a barra lateral pede a conta na hora, para saber onde cada parte vai ficar
+    window.addEventListener("atelier:medir", assentar);
     medir();
-    return () => obs.disconnect();
+    return () => { obs.disconnect(); window.removeEventListener("atelier:medir", assentar); };
   }, []);
 
   // os grupos escondidos (Ctrl+\) ficam montados, só sem lugar na tela
@@ -708,8 +712,8 @@ export function cliqueNoOutro(): boolean {
 window.addEventListener("click", marcar, true);
 window.addEventListener("auxclick", marcar, true);
 
-/** O que a janela mostra, conforme a rota dela. */
-function Conteudo({ j, ctx, visivel, mudar }: { j: Janela; ctx: Contexto; visivel: boolean; mudar: Mudar }) {
+/** O que a janela mostra, conforme a rota dela. `memo`: mudar o tamanho do painel não refaz o conteúdo das janelas. */
+const Conteudo = memo(function Conteudo({ j, ctx, visivel, mudar }: { j: Janela; ctx: Contexto; visivel: boolean; mudar: Mudar }) {
   const r = rotaDe(j);
   const ir = (nova: Rota) => {
     const outro = cliqueNoOutro();
@@ -845,7 +849,7 @@ function Conteudo({ j, ctx, visivel, mudar }: { j: Janela; ctx: Contexto; visive
     default:
       return null;
   }
-}
+});
 
 function hostDe(url: string) {
   try { return new URL(url).host || url; } catch { return url; }

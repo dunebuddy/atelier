@@ -210,7 +210,10 @@ kbd {
 
 /* um cartão com dois tons: a coluna de ícones (a mais escura) e o painel da parte aberta; a área de trabalho é a mais
    clara. Fechada (Ctrl+B), fica só a coluna, no mesmo lugar */
-.sidebar { position: relative; flex-shrink: 0; display: flex; min-height: 0; border-radius: 12px; background: color-mix(in srgb, var(--moldura) 93%, #000); box-shadow: 0 0 0 1px var(--borda); transition: width .18s ease; user-select: none; }
+.sidebar { position: relative; flex-shrink: 0; display: flex; min-height: 0; border-radius: 12px; background: color-mix(in srgb, var(--moldura) 93%, #000); box-shadow: 0 0 0 1px var(--borda); user-select: none; }
+/* abrindo (deslizarBarra.ts): a tela já encolheu, e o que ela mostrava ainda está saindo do lugar da barra */
+.sem-corte { overflow: visible !important; clip-path: none !important; min-width: 0 !important; min-height: 0 !important; }
+.barra-abrindo::before { content: ""; position: absolute; top: 0; bottom: 0; right: 100%; width: var(--sobra); background: var(--bg); }
 .sb-faixa { width: 48px; flex-shrink: 0; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 6px 0; overflow: hidden auto; scrollbar-width: none; }
 .sb-faixa::-webkit-scrollbar { display: none; }
 .sb-vao { flex: 1; }
@@ -225,9 +228,7 @@ kbd {
 .sb-titulo { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; height: 46px; padding: 2px 8px 0 14px; font-size: 13px; font-weight: 600; white-space: nowrap; }
 .sb-vazio { margin: 0; padding: 4px 8px; font-size: 12.5px; color: var(--texto-3); }
 :is(.sb-botao, .sb-item, .sb-grupo-titulo):focus-visible { outline: 2px solid var(--acento); outline-offset: -2px; }
-@media (prefers-reduced-motion: reduce) { .sidebar { transition: none; } }
 body.redimensionando, body.redimensionando * { cursor: ew-resize !important; user-select: none; }
-body.redimensionando .sidebar { transition: none; }
 body.redimensionando-v, body.redimensionando-v * { cursor: ns-resize !important; user-select: none; }
 .sb-alca { position: absolute; right: -7px; top: 12px; bottom: 12px; width: 6px; border-radius: 4px; cursor: ew-resize; z-index: 4; }
 .sb-alca:hover { background: var(--acento); opacity: .5; }

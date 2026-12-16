@@ -47,7 +47,8 @@ export function useFavorito(item: { id: number; favorito?: boolean } | null): [b
   return [f, setF];
 }
 
-/** A estrelinha fixa ao lado do título de quem é favorito (some quando os botões da linha aparecem). */
+/** A estrela de quem é favorito, presa na ponta direita da linha, exatamente onde fica o botão dela (que a cobre
+ * com o mouse na linha): o tamanho tem de ser o mesmo do botão. */
 export function MarcaFavorito({ tam = 12 }: { tam?: number }) {
   return <Star className="estrela-marca" size={tam} fill="currentColor" aria-label="Favorito" />;
 }

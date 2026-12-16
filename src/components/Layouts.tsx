@@ -213,12 +213,12 @@ export function Tabela({
                     <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {it.titulo || <span className="vazio" style={{ opacity: 1 }}>Sem título</span>}
                     </span>
-                    {it.favorito && <MarcaFavorito />}
+                    {it.favorito && <MarcaFavorito tam={13} />}
                     <span className="acoes-linha">
                       <BotaoPasta pasta={it.pasta} />
                       <BotaoWorkspace esquema={esquema} item={it} />
-                      <Estrela item={it} tam={13} classe="estrela-linha" aoMudar={(fav) => aoMudarItens(comFavorito(todos, it.id, fav))} />
                       <span className="abrir"><Maximize2 size={11} /> Abrir</span>
+                      <Estrela item={it} tam={13} classe="estrela-linha" aoMudar={(fav) => aoMudarItens(comFavorito(todos, it.id, fav))} />
                     </span>
                   </div>
                 </td>
@@ -259,17 +259,17 @@ export function ListaCompacta({ esquema, itens, todos, colunas, ir, aoMudarItens
             <span className="id-item">#{it.codigo}</span>
             <span className="lc-caixa">
               <span className="lc-titulo">{it.titulo || "Sem título"}</span>
-              {it.favorito && <MarcaFavorito />}
               <span className="acoes-linha">
                 <BotaoPasta pasta={it.pasta} />
                 <BotaoWorkspace esquema={esquema} item={it} />
-                <Estrela item={it} tam={13} classe="estrela-linha" aoMudar={(fav) => aoMudarItens(comFavorito(todos, it.id, fav))} />
               </span>
             </span>
             <span className="lc-props">
               {colunas.map((p) => <Resumo key={p.id} esquema={esquema} prop={p} item={it} />)}
             </span>
             <span className="data-hora">{dataHora(it.atualizado_em)}</span>
+            {/* no fim da linha: as propriedades têm larguras diferentes e empurravam a estrela */}
+            <Estrela item={it} tam={13} classe="estrela-linha" aoMudar={(fav) => aoMudarItens(comFavorito(todos, it.id, fav))} />
           </div>
         );
       })}

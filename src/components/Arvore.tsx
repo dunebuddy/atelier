@@ -157,7 +157,7 @@ function No({ item, esquema, rota, ir, prop, sentido, nivel, caminho, esconder }
         <span className="arv-icone">{t?.icone ?? "·"}</span>
         <span className="id-item arv-codigo">#{item.codigo}</span>
         <span className="rotulo">{item.titulo || "Sem título"}</span>
-        {favorito && <MarcaFavorito tam={11} />}
+        {favorito && <MarcaFavorito tam={13} />}
         <span className="acoes-linha">
           <BotaoWorkspace esquema={esquema} item={item} />
           <Estrela item={{ id: item.id, favorito }} tam={13} classe="estrela-linha" aoMudar={setFavorito} />

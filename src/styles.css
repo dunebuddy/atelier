@@ -937,9 +937,15 @@ button.tipo-chip.grande[title]:hover { background: var(--hover); }
 .arv-no .acoes-linha { border-radius: 0 8px 8px 0; }
 .rel-chip { --realce-linha: transparent; }
 .rel-chip .acoes-linha { gap: 0; padding: 0 2px 0 0; border-radius: 0 7px 7px 0; }
-.estrela-marca { flex-shrink: 0; color: var(--t-yellow, #e5a50a); }
-:is(tr, .lc-linha, .arv-no, .rel-chip):hover .estrela-marca { visibility: hidden; }
-.kb-cartao:not(:hover) .estrela-linha:not(.marcada, :focus-visible) { opacity: 0; }
+/* a estrela tem lugar fixo na ponta direita: o centro dela é o do botão (22px, encostado no recuo dos botões) */
+.estrela-marca { position: absolute; right: 17px; top: 50%; transform: translate(50%, -50%); color: var(--t-yellow, #e5a50a); }
+:is(.celula.titulo, .arv-no):has(> .estrela-marca) { padding-right: 32px; }
+.rel-chip .estrela-marca { right: 13px; }
+.rel-chip:has(.rel-tirar) .estrela-marca { right: 36px; }
+.rel-chip:has(.estrela-marca) > button:first-child { padding-right: 28px; }
+.rel-chip:has(.estrela-marca):has(.rel-tirar) > button:first-child { padding-right: 50px; }
+:is(tr, .arv-no, .rel-chip):hover .estrela-marca { visibility: hidden; }
+:is(.kb-cartao, .lc-linha):not(:hover) .estrela-linha:not(.marcada, :focus-visible) { opacity: 0; }
 .mini-acao {
   width: 24px; height: 22px; border-radius: 6px; display: inline-grid; place-items: center; color: var(--texto-3); flex-shrink: 0;
   border: 1px solid transparent;

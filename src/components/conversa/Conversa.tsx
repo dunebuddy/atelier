@@ -2,7 +2,7 @@
 // documento. Três colunas, pensadas para metade da tela: conversas da árvore à esquerda (escondível), o papo no
 // meio (da borda esquerda à direita) e, com espaço, tarefas e arquivos mudados à direita. O núcleo (core/src/conversa)
 // é dono do processo do agente e dos eventos; a tela só desenha e manda pedidos pelo WebSocket.
-import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createContext, Fragment, lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Archive, ArrowDown, ArrowDownToLine, ArrowRight, FolderOpen, Hash, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, Copy, Download, FileDiff, FileText, GitBranch,
   Globe, Hammer, History, Image as IconeImagem, ListChecks, Loader2, MessageSquarePlus, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
@@ -746,7 +746,9 @@ function MsgUsuario({ e, i, reusar, mandar, eventos }: { e: Ev; i: number; reusa
   );
 }
 
-function Fio({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta; mandar: (d: Record<string, unknown>) => void; reusar: (t: string) => void }) {
+/** As mensagens. `memo`: trocar de aba ou escrever na caixa não redesenha a conversa inteira, só o que chega nela. */
+const Fio = memo(FioSolto);
+function FioSolto({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta; mandar: (d: Record<string, unknown>) => void; reusar: (t: string) => void }) {
   const cwd = meta.conversa.cwd;
   const inicial = eventos.find((e) => e?.agente)?.agente ?? meta.conversa.agente;
   // subagentes: os passos de dentro saem do fio e vão para o cartão do subagente que os lançou
@@ -1372,8 +1374,11 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   const [lDir, arrastarDir] = useLargura("atelier.conversa.lDir", 280, 220, 480);
   const janela = useRef<HTMLDivElement>(null);
   const [fracao, setFracao] = useState(0.5);
-  useEffect(() => {
-    const medir = () => janela.current && window.innerWidth && setFracao(janela.current.offsetWidth / window.innerWidth);
+  // antes do primeiro desenho: senão ela nascia sem a lateral, que entrava depois apertando o texto
+  useLayoutEffect(() => {
+    // escondida ela mede zero: fica a última medida, senão a lateral sumia e, na volta, reaparecia empurrando o texto
+    const medir = () => { const l = janela.current?.offsetWidth; if (l && window.innerWidth) setFracao(l / window.innerWidth); };
+    medir();
     const ro = new ResizeObserver(medir);
     if (janela.current) ro.observe(janela.current);
     window.addEventListener("resize", medir);
@@ -1384,6 +1389,7 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   const [rascunho, setRascunhoEstado] = useState(() => localStorage.getItem(`atelier.conversa.rascunho.${id}`) ?? "");
   const setRascunho = (t: string) => { setRascunhoEstado(t); guardarRascunho(id, t); };
   const caixa = useRef<HTMLTextAreaElement>(null);
+  const reusar = useCallback((t: string) => { setRascunhoEstado(t); guardarRascunho(id, t); caixa.current?.focus(); }, [id]);
   const rolagem = useRef<HTMLDivElement>(null);
   // no fim da conversa: ela segue o que chega. O ref vale na hora, entre um desenho e outro
   const [colado, setColadoEstado] = useState(true);
@@ -1407,16 +1413,44 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   // que carrega depois, janela redimensionada, aba que volta a aparecer (escondida, ela mede zero e nada rola)
   const ultimoTopo = useRef(0);
   const mexeuEm = useRef(0);
+  // lendo lá em cima: o trecho que está no alto da tela (o elemento e a altura dele, de 0 a 1, que encosta no alto; ou,
+  // se ele começa logo abaixo, a distância em px). Com
+  // outra largura o texto quebra em outros lugares e a mesma rolagem em px cai noutro ponto: volta-se ao trecho
+  const trecho = useRef<{ el: Element; parte: number; px: number; topo: number } | null>(null);
+  /** a última largura que o observador de baixo já tratou */
+  const largura = useRef(0);
+  const marcarTrecho = (r: HTMLElement) => {
+    // a rolagem que nós mesmos fizemos para voltar ao trecho não escolhe outro
+    if (trecho.current?.el.isConnected && Math.abs(trecho.current.topo - r.scrollTop) < 1) return;
+    trecho.current = null;
+    const c = r.getBoundingClientRect();
+    // desce até o menor pedaço que ainda passa do alto (parágrafo, linha de código)
+    let el: Element | undefined = r.firstElementChild ?? undefined;
+    for (let dentro = el; dentro; dentro = [...dentro.children].find((f) => { const q = f.getBoundingClientRect(); return q.height > 0 && q.bottom > c.top + 1; })) el = dentro;
+    if (!el) return;
+    const e = el.getBoundingClientRect(), fora = c.top - e.top;
+    trecho.current = { el, parte: fora > 0 ? fora / e.height : 0, px: Math.min(fora, 0), topo: r.scrollTop };
+  };
+  const voltarAoTrecho = (r: HTMLElement) => {
+    const t = trecho.current;
+    if (!t?.el.isConnected) { r.scrollTop = ultimoTopo.current; return; }
+    const e = t.el.getBoundingClientRect();
+    r.scrollTop += e.top + t.parte * e.height + t.px - r.getBoundingClientRect().top;
+    ultimoTopo.current = t.topo = r.scrollTop;
+  };
   useLayoutEffect(() => {
     const r = rolagem.current;
     if (!r) return;
     let escondida = r.clientHeight === 0;
+    largura.current = r.clientWidth;
     const ro = new ResizeObserver(() => {
       if (r.clientHeight === 0) { escondida = true; return; }
       const voltou = escondida;
       escondida = false;
+      const outraLargura = r.clientWidth !== largura.current;
+      largura.current = r.clientWidth;
       if (!coladoRef.current) {
-        if (voltou) r.scrollTop = ultimoTopo.current;
+        if (voltou || outraLargura) voltarAoTrecho(r);
         return;
       }
       // foi você que abriu um detalhe: o que clicou fica onde está
@@ -1454,14 +1488,32 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
     window.addEventListener("keydown", f);
     return () => window.removeEventListener("keydown", f);
   }, [visivel, descer]);
+  // o seu gesto de rolar (roda, toque, teclas, arrastar a barra ou uma seleção). O navegador também rola sozinho, quando
+  // o conteúdo encolhe por um instante (a fonte carrega, o texto quebra de novo), e isso não é você saindo do fim
+  const gesto = useRef({ em: -1e9, segurando: false });
+  const gesticulou = () => { gesto.current.em = performance.now(); };
+  useEffect(() => {
+    const solta = (e: PointerEvent) => { if (e.type === "pointerup" || e.type === "pointercancel" || !e.buttons) gesto.current.segurando = false; };
+    const tecla = (e: KeyboardEvent) => {
+      if (["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown", " ", "Tab"].includes(e.key) && !(e.target as Element | null)?.closest?.("input, textarea, [contenteditable=true]")) gesto.current.em = performance.now();
+    };
+    for (const t of ["pointerup", "pointercancel", "pointermove"] as const) window.addEventListener(t, solta, true);
+    window.addEventListener("keydown", tecla, true);
+    return () => { for (const t of ["pointerup", "pointercancel", "pointermove"] as const) window.removeEventListener(t, solta, true); window.removeEventListener("keydown", tecla, true); };
+  }, []);
   const aoRolar = () => {
     const r = rolagem.current;
-    if (!r || !r.clientHeight) return;
+    // a largura acabou de mudar: quem rolou foi o texto que quebrou de outro jeito, não você; o observador acerta
+    if (!r || !r.clientHeight || r.clientWidth !== largura.current) return;
     const subiu = r.scrollTop < ultimoTopo.current - 1;
     ultimoTopo.current = r.scrollTop;
     // só solta do fim quem sobe; o fim que se afasta (conteúdo que cresceu) é com o observador de cima
     if (r.scrollHeight - r.scrollTop - r.clientHeight < 80) setColado(true);
-    else if (subiu) setColado(false);
+    else if (subiu && coladoRef.current) {
+      if (gesto.current.segurando || performance.now() - gesto.current.em < 1000) setColado(false);
+      else { r.scrollTop = r.scrollHeight; ultimoTopo.current = r.scrollTop; }
+    }
+    if (!coladoRef.current) marcarTrecho(r);
   };
 
   // avisos: terminou ou espera você (com a conversa fora de vista)
@@ -1486,7 +1538,7 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   // ao aparecer, a caixa pega o teclado só se esta é a janela ativa do painel com foco (senão roubava o foco de
   // outro painel ao voltar ao workspace)
   useEffect(() => {
-    if (visivel) setTimeout(() => { if (caixa.current?.closest(".janela.ativa")) caixa.current.focus(); }, 50);
+    if (visivel) setTimeout(() => { if (caixa.current?.closest(".janela.ativa")) caixa.current.focus({ preventScroll: true }); }, 50);
   }, [visivel, id]);
 
   // os subagentes da última mensagem para cá (e os que ainda rodam de antes)
@@ -1496,7 +1548,7 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
     return eventos.map((e, i) => ({ e, i })).filter(({ e, i }) => e?.sub && !e.oculta && (i >= desde || e.sub.estado === "rodando"));
   }, [eventos]);
   const subsRodando = subs.filter(({ e }) => e.sub!.estado === "rodando").length;
-  const irAo = (i: number) => { mexeuEm.current = performance.now(); setPedido((p) => ({ evento: i, vez: (p?.vez ?? 0) + 1 })); };
+  const irAo = (i: number) => { gesticulou(); mexeuEm.current = performance.now(); setPedido((p) => ({ evento: i, vez: (p?.vez ?? 0) + 1 })); };
   const imagens = useMemo(() => imagensDe(eventos), [eventos]);
   const arquivos = useMemo(() => {
     const m = new Map<string, { evento: number; mais: number; menos: number }>();
@@ -1585,7 +1637,8 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
             <Contexto uso={meta.estado.uso} trabalhando={meta.trabalhando} compactar={() => mandar({ op: "compactar" })} />
             <Mais meta={meta} renomear={() => setRenomeando(c.titulo)} sair={fechar} />
           </header>
-          <div className="cv-rolagem" ref={rolagem} onScroll={aoRolar} onClickCapture={() => { mexeuEm.current = performance.now(); }}>
+          <div className="cv-rolagem" ref={rolagem} onScroll={aoRolar} onWheel={gesticulou} onTouchMove={gesticulou} onPointerDown={() => { gesticulou(); gesto.current.segurando = true; }}
+            onClickCapture={() => { mexeuEm.current = performance.now(); }}>
             <div className="cv-fio">
               {eventos.length === 0 && !meta.trabalhando && (
                 <div className="cv-vazio">
@@ -1596,7 +1649,7 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
               )}
               <Pedido.Provider value={pedido}>
                 <ImagensDaConversa.Provider value={imagens}>
-                  <Fio eventos={eventos} meta={meta} mandar={mandar} reusar={(t) => { setRascunho(t); caixa.current?.focus(); }} />
+                  <Fio eventos={eventos} meta={meta} mandar={mandar} reusar={reusar} />
                 </ImagensDaConversa.Provider>
               </Pedido.Provider>
             </div>

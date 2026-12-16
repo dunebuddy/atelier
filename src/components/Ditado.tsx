@@ -383,7 +383,7 @@ const microfones = new Set<Microfone>();
 let ouvindoAtalho = false;
 
 function visivel(el: HTMLElement) {
-  return el.isConnected && el.getClientRects().length > 0 && !el.closest("[hidden], .dormindo");
+  return el.isConnected && el.getClientRects().length > 0 && !el.closest("[hidden], .guardada, .dormindo");
 }
 
 function escolherMicrofone(): Microfone | undefined {

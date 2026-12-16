@@ -87,13 +87,25 @@
 .cv-fio { padding: 22px 28px 12px; display: flex; flex-direction: column; gap: 10px; }
 
 .cv-msg { display: flex; flex-direction: column; }
-.cv-usuario { align-items: flex-end; margin-top: 10px; }
-.cv-balao { background: var(--acento-suave); color: var(--texto); padding: 9px 14px; border-radius: 16px 16px 4px 16px; max-width: 80%; line-height: 1.5; white-space: pre-wrap; }
-.cv-acoes-msg { display: flex; align-items: center; gap: 2px; font-size: 11px; color: var(--texto-3); opacity: 0; transition: opacity .15s; margin-top: 3px; }
+.cv-usuario { align-items: flex-end; margin-top: 6px; }
+.cv-balao { background: var(--acento-suave); color: var(--texto); padding: 9px 14px; border-radius: 16px 16px 4px 16px; max-width: 80%; line-height: 1.5; white-space: pre-wrap; position: relative; }
+/* os botões ficam ao lado do balão: embaixo, escondidos, eles abriam um vão maior que o de cima */
+.cv-linha-balao { align-self: stretch; display: flex; justify-content: flex-end; align-items: center; gap: 6px; }
+.cv-acoes-msg { flex: none; display: flex; align-items: center; gap: 2px; color: var(--texto-3); opacity: 0; transition: opacity .15s; }
 .cv-acoes-msg button { padding: 3px; border-radius: 5px; color: var(--texto-3); display: grid; }
 .cv-acoes-msg button:hover { background: var(--hover); color: var(--texto); }
-.cv-acoes-msg span { margin-right: 4px; }
-.cv-usuario:hover .cv-acoes-msg { opacity: 1; }
+.cv-usuario:hover .cv-acoes-msg, .cv-acoes-msg:focus-within { opacity: 1; }
+/* a hora, sempre no canto direito embaixo; no balão, o vão no fim do texto guarda o lugar dela na última linha */
+.cv-hora { font-size: 11px; line-height: 1; color: var(--texto-3); font-variant-numeric: tabular-nums; white-space: nowrap; user-select: none; }
+.cv-hora-vao { display: inline-block; width: 40px; }
+.cv-balao .cv-hora { position: absolute; right: 12px; bottom: 8px; color: color-mix(in srgb, var(--texto) 60%, transparent); }
+.cv-anexos-msg { align-items: center; }
+.cv-turno-rodape > .cv-hora { margin-left: auto; }
+.cv-turno-acoes + .cv-hora { margin-left: 4px; }
+/* mudou o dia: tracejado com a data no meio, como a divisória do checklist */
+.cv-dia { display: flex; align-items: center; gap: 10px; margin: 12px 0 0; }
+.cv-dia::before, .cv-dia::after { content: ""; flex: 1; border-top: 1px dashed var(--borda-forte); }
+.cv-dia span { border: 1px dashed var(--borda-forte); background: var(--bg); color: var(--texto-3); border-radius: 99px; padding: 2px 10px; font-size: 12px; }
 .cv-agente-msg { gap: 4px; margin-top: 4px; }
 .cv-autor { display: flex; align-items: center; gap: 7px; font-size: 13px; }
 

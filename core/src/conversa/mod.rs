@@ -1166,6 +1166,12 @@ impl Ator {
         for i in rodando {
             self.mudar_evento(i, |e| e["sub"]["estado"] = json!(fim));
         }
+        // a hora em que o turno acabou, no último evento do agente (a `hora` dele é a de quando o passo começou)
+        if let Some(i) = self.q(|q| q.eventos.iter().rposition(|e| e["agente"].is_string() && e["pai"].is_null() && e["oculta"] != true)) {
+            if self.q(|q| !q.eventos[i + 1..].iter().any(|e| e["tipo"] == "usuario")) {
+                self.mudar_evento(i, |e| e["acabou"] = json!(db::agora()));
+            }
+        }
         // terminou tudo: o que estava "fazendo" no plano fica como está (o agente marca); a tela avisa
         self.meta();
         self.mandar(json!({ "op": "fim", "motivo": motivo }));

@@ -42,6 +42,8 @@ export interface Ev {
   agente?: string;
   texto?: string;
   fim?: string;
+  /** no último evento do turno: a hora em que ele acabou */
+  acabou?: string;
   anexos?: { nome?: string; tipo?: string; caminho?: string }[];
   // ferramenta
   id?: string; titulo?: string; kind?: string; status?: string; nome?: string; entrada?: string; saida?: string;
@@ -739,6 +741,16 @@ function hora(iso?: string) {
   return isNaN(d.getTime()) ? "" : d.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
 }
 
+/** O dia de um evento, para a linha que separa os dias: Hoje, Ontem ou a data por extenso. */
+function nomeDoDia(d: Date) {
+  const hoje = new Date();
+  const ontem = new Date(hoje.getFullYear(), hoje.getMonth(), hoje.getDate() - 1);
+  if (d.toDateString() === hoje.toDateString()) return "Hoje";
+  if (d.toDateString() === ontem.toDateString()) return "Ontem";
+  const t = d.toLocaleDateString("pt-BR", { weekday: "long", day: "numeric", month: "long", year: d.getFullYear() === hoje.getFullYear() ? undefined : "numeric" });
+  return t[0].toUpperCase() + t.slice(1);
+}
+
 function MsgUsuario({ e, i, reusar, mandar, eventos }: { e: Ev; i: number; reusar: (t: string) => void; mandar: (d: Record<string, unknown>) => void; eventos: Ev[] }) {
   const [editando, setEditando] = useState<string | null>(null);
   const caixa = useRef<HTMLTextAreaElement>(null);
@@ -772,16 +784,25 @@ function MsgUsuario({ e, i, reusar, mandar, eventos }: { e: Ev; i: number; reusa
       </div>
     );
   }
+  const temTexto = !!e.texto?.trim();
+  const aHora = <time className="cv-hora" dateTime={e.hora}>{hora(e.hora)}</time>;
+  const anexos = !!e.anexos?.length && (
+    <div className="cv-anexos cv-anexos-msg">
+      {e.anexos.map((a, k) => <span key={k} className="cv-chip"><Paperclip size={11} /> {a.nome ?? a.caminho}</span>)}
+      {!temTexto && aHora}
+    </div>
+  );
   return (
     <div className="cv-msg cv-usuario">
-      {!!e.texto?.trim() && <div className="cv-balao">{e.texto}</div>}
-      {!!e.anexos?.length && <div className="cv-anexos cv-anexos-msg">{e.anexos.map((a, k) => <span key={k} className="cv-chip"><Paperclip size={11} /> {a.nome ?? a.caminho}</span>)}</div>}
-      <div className="cv-acoes-msg">
-        <span>{hora(e.hora)}</span>
-        <button title="Editar aqui e reenviar (o que veio depois sai)" onClick={() => setEditando(e.texto ?? "")}><Pencil size={12} /></button>
-        <button title="Copiar para a caixa de escrever" onClick={() => reusar(e.texto ?? "")}><ArrowDownToLine size={12} /></button>
-        <button title="Copiar" onClick={() => navigator.clipboard.writeText(e.texto ?? "").then(() => avisar("Copiado."))}><Copy size={12} /></button>
+      <div className="cv-linha-balao">
+        <div className="cv-acoes-msg">
+          <button title="Editar aqui e reenviar (o que veio depois sai)" onClick={() => setEditando(e.texto ?? "")}><Pencil size={12} /></button>
+          <button title="Copiar para a caixa de escrever" onClick={() => reusar(e.texto ?? "")}><ArrowDownToLine size={12} /></button>
+          <button title="Copiar" onClick={() => navigator.clipboard.writeText(e.texto ?? "").then(() => avisar("Copiado."))}><Copy size={12} /></button>
+        </div>
+        {temTexto ? <div className="cv-balao">{e.texto}<span className="cv-hora-vao" aria-hidden />{aHora}</div> : anexos}
       </div>
+      {temTexto && anexos}
     </div>
   );
 }
@@ -847,14 +868,24 @@ function FioSolto({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta
     }
     return partes;
   };
+  let dia = "";
   return (
     <>
       {grupos.map((g, k) => {
-        if (g.t === "solto") return <EventoSolto key={g.i} e={g.e} i={g.i} reusar={reusar} mandar={mandar} eventos={eventos} />;
+        // mudou o dia: uma linha com a data antes do que vem
+        const inicio = new Date((g.t === "solto" ? g.e.hora : g.hora) ?? "");
+        const mudouDia = !isNaN(inicio.getTime()) && inicio.toDateString() !== dia;
+        if (mudouDia) dia = inicio.toDateString();
+        const separador = mudouDia && <div className="cv-dia"><span>{nomeDoDia(inicio)}</span></div>;
+        if (g.t === "solto") return <Fragment key={g.i}>{separador}<EventoSolto e={g.e} i={g.i} reusar={reusar} mandar={mandar} eventos={eventos} /></Fragment>;
         // fim do turno (o próximo é uma mensagem sua, ou é o último e o agente parou): o que ele mudou, e desfazer
         const prox = grupos[k + 1];
         const fimDoTurno = prox ? prox.t === "solto" && prox.e.tipo === "usuario" : !ocupado;
-        let rodape: React.ReactNode = null;
+        // a hora em que o bloco acabou, no canto direito embaixo (enquanto ele trabalha, ainda não há)
+        const ultimoEv = g.itens[g.itens.length - 1].e;
+        const acabou = ultimoEv.acabou ?? ultimoEv.hora;
+        const horaDoFim = (prox || !ocupado) && <time className="cv-hora" dateTime={acabou} title={`Começou às ${hora(g.hora)}`}>{hora(acabou)}</time>;
+        let rodape: React.ReactNode = horaDoFim && <div className="cv-turno-rodape">{horaDoFim}</div>;
         if (fimDoTurno) {
           let u = -1;
           for (let x = g.itens[0].i; x >= 0; x--) if (eventos[x]?.tipo === "usuario") { u = x; break; }
@@ -881,19 +912,23 @@ function FioSolto({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta
                   <GitBranch size={12} /> Nova conversa daqui
                 </button>
               </span>
+              {horaDoFim}
             </div>
           );
         }
         const dito = g.itens.filter(({ e }) => e.tipo === "texto" && e.texto?.trim()).map(({ e }) => e.texto!.trim()).join("\n\n");
         return (
-          <div key={`b${g.itens[0].i}`} className={`cv-bloco ag-${g.agente}`}>
-            <div className="cv-autor"><Selo agente={g.agente} /> <b>{nomeDo(g.agente)}</b> <span className="cv-fraco">{hora(g.hora)}</span>
+          <Fragment key={`b${g.itens[0].i}`}>
+          {separador}
+          <div className={`cv-bloco ag-${g.agente}`}>
+            <div className="cv-autor"><Selo agente={g.agente} /> <b>{nomeDo(g.agente)}</b>
               {dito && <Suspense fallback={null}><CopiarResposta texto={dito} /></Suspense>}
             </div>
             {conteudo(g.itens, k === grupos.length - 1)}
             {k === grupos.length - 1 && continua && trab}
             {rodape}
           </div>
+          </Fragment>
         );
       })}
       {!continua && trab && (

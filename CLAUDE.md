@@ -70,6 +70,13 @@ issue #27): serve para abrir o agente e conversar, não para guardar.
   issues com ele; o commit que resolve termina com `Closes #N` (tem de ser a palavra em inglês: "Fecha" o
   GitHub não entende; ele fecha a issue ao entrar na `master`). O que saiu em
   cada versão está nas issues fechadas, nas releases e no git. Push e tag (versão) só com o
-  ok dele.
+  ok dele. A ordem da versão é: commit, push da `master`, esperar o workflow "testes" daquele commit passar
+  (`gh run watch`) e só então criar e subir a tag; se falhar, consertar em novo commit, sem tag.
+- **Número da versão:** o projeto segue o versionamento semântico.
+  - **Minor (0.3.0, 0.4.0...):** uma capacidade nova grande, que muda como o Paulo usa o atelier (ex.: o Chat, o
+    orquestrador, o ditado no app). A revisão volta a zero.
+  - **Revisão (0.3.1, 0.3.2...):** correções e ajustes pequenos.
+  - **1.0:** quando o Paulo passar uma semana usando sem achar nada que precise arrumar na hora. Hoje, a edição de
+    arquivos (Markdown à mão) ainda impede.
 - [`docs/SESSOES.md`](docs/SESSOES.md) é arquivo: o diário técnico até a 0.2.50, bom para procurar o porquê de uma
   solução. Não acrescente nada lá; o registro do trabalho agora fica na issue e no commit.

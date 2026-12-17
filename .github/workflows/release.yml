@@ -1,6 +1,7 @@
 # Release: ao subir uma tag v* (ex.: v0.2.0), gera os instaladores de Windows e Linux, assina as atualizações e
 # publica a release com o latest.json que o app consulta para avisar de versão nova.
-# Antes da tag: node scripts/versao.mjs 0.2.0 (muda a versão em todos os arquivos) e commit.
+# Antes da tag: node scripts/versao.mjs X.Y.Z (muda a versão em todos os arquivos), commit, push da master e esperar o
+# workflow "testes" (testes.yml) passar naquele commit; só então criar e subir a tag.
 name: release
 
 on:

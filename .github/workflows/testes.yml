@@ -1,0 +1,19 @@
+# Testes: a cada push na master e em pull request, roda os testes do core.
+# Tem de passar antes de criar a tag v* (release.yml): versão que falha aqui não ganha tag.
+name: testes
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  testes:
+    name: Testes do núcleo
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - run: cargo test -p atelier-core

@@ -42,11 +42,23 @@ Testes do núcleo: `cargo test -p atelier-core`. Para testar sem mexer nos seus 
 
 ## Publicar uma versão
 
+O projeto segue o versionamento semântico. Para escolher o número:
+
+- **Minor (0.3.0, 0.4.0...):** uma capacidade nova grande, que muda como o Paulo usa o atelier (ex.: o Chat, o
+  orquestrador, o ditado no app). A revisão volta a zero.
+- **Revisão (0.3.1, 0.3.2...):** correções e ajustes pequenos.
+- **1.0:** quando o Paulo passar uma semana usando sem achar nada que precise arrumar na hora. Hoje, a edição de
+  arquivos (Markdown à mão) ainda impede.
+
 ```bash
-node scripts/versao.mjs 0.2.0
-git commit -am "Versão 0.2.0"
-git tag v0.2.0
-git push && git push --tags
+node scripts/versao.mjs X.Y.Z
+git commit -am "Versão X.Y.Z"
+git push origin master
+gh run watch            # escolha o "testes" deste commit e espere passar
+git tag vX.Y.Z          # só com os testes verdes
+git push origin vX.Y.Z
 ```
+
+Se os testes falharem: conserte, faça um novo commit e não crie a tag.
 
 O GitHub Actions gera os instaladores, assina as atualizações e publica a release.

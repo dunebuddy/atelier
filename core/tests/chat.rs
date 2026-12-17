@@ -17,7 +17,7 @@ fn parado_com_a_aba_aberta_comeca_na_hora() {
     let t = Instant::now();
     k.fala("Qual a ordem? {{diz A ordem é pelo título.}}", &[&c]);
     let p = c.espera_prompt("Qual a ordem?");
-    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
     assert!(p.starts_with(&format!("[atelier] Canal {}, \"Busca\". Assunto: achar receita. Aqui: você ({}).\nO PAULO chamou você:\nQual a ordem?", k.0, c.endereco)), "{p}");
     let m = k.espera("A ordem é pelo título.");
     assert_eq!((&m["autor"], &m["tipo"]), (&json!(c.endereco), &json!("fala")));

@@ -35,7 +35,9 @@ fn agente_que_cai_ao_abrir() {
     std::fs::write(&defeito, "").unwrap();
     let mut aba = c.aba();
     aba.manda(json!({ "op": "enviar", "texto": "oi" }));
-    parou_de_trabalhar(&mut aba, "banco de sessões de outra versão");
+    // o porquê, que o agente escreveu antes de cair
+    let erro = "banco de sessões de outra versão";
+    parou_de_trabalhar(&mut aba, erro);
     c.espera_situacao("parado");
 
     // pelo chat: o canal conta, e o agente que o chamou acorda sabendo
@@ -46,7 +48,7 @@ fn agente_que_cai_ao_abrir() {
     let l = pedir("GET", "/api/chat", Value::Null)["canais"].clone();
     let k = Canal(l.as_array().unwrap().iter().find(|k| k["assunto"] == "quem cai").unwrap()["id"].as_i64().unwrap());
     let m = k.espera("não conseguiu responder");
-    assert!(m["texto"].as_str().unwrap().contains("banco de sessões de outra versão"), "{m}");
+    assert!(m["texto"].as_str().unwrap().contains(erro), "{m}");
     assert_eq!(k.ver()["trabalhando"], json!([]));
 
     // consertado, a próxima mensagem tenta abrir de novo

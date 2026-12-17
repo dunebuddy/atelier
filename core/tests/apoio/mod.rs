@@ -24,12 +24,10 @@ pub struct Casa {
 pub static CASA: LazyLock<Casa> = LazyLock::new(|| {
     let casa = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(env!("CARGO_CRATE_NAME"));
     let _ = std::fs::remove_dir_all(&casa);
-    let exe = |n: &str| if cfg!(windows) { format!("{n}.exe") } else { n.to_string() };
-    // o `cargo test -p atelier-core` compila os exemplos junto: target/debug/examples, ao lado de target/debug/deps
-    let falso = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("examples").join(exe("agente_falso"));
+    let falso = exemplo("agente_falso");
     for (pasta, nome) in [("acp/claude", "claude-agent-acp"), ("bin", "claude")] {
         std::fs::create_dir_all(casa.join(pasta)).unwrap();
-        std::fs::copy(&falso, casa.join(pasta).join(exe(nome))).unwrap_or_else(|e| panic!("{falso:?}: {e}. Para rodar só estes, antes: cargo build -p atelier-core --example agente_falso"));
+        std::fs::copy(&falso, casa.join(pasta).join(exe(nome))).unwrap();
     }
     let porta = porta_livre();
     for (k, v) in ambiente(&casa, porta) {
@@ -42,6 +40,25 @@ pub static CASA: LazyLock<Casa> = LazyLock::new(|| {
     esperar("a API subir", || TcpStream::connect(("127.0.0.1", porta)).ok());
     Casa { porta, log: casa.join("log"), pasta: casa, runtime }
 });
+
+fn exe(nome: &str) -> String {
+    if cfg!(windows) { format!("{nome}.exe") } else { nome.to_string() }
+}
+
+/// Um dos `examples/`, que o `cargo test -p atelier-core` compila junto. Fica em `<perfil>/examples`, e o binário do teste em
+/// algum lugar abaixo de `<perfil>`, que muda com a versão do Rust: sobe daqui até achar, sem sair da pasta de compilação.
+pub fn exemplo(nome: &str) -> PathBuf {
+    let antes = format!("Para rodar só um dos testes, antes: cargo build -p atelier-core --example {nome}");
+    let (teste, alvo) = (std::env::current_exe().unwrap(), Path::new(env!("CARGO_TARGET_TMPDIR")).parent().unwrap());
+    let achado = teste.ancestors().skip(1).take_while(|p| p.starts_with(alvo)).map(|p| p.join("examples").join(exe(nome))).find(|p| p.is_file())
+        .unwrap_or_else(|| panic!("não achei o exemplo {nome} a partir de {teste:?}. {antes}"));
+    // sem compilar de novo, ele seria o de antes: o .d diz de que fontes saiu
+    let quando = |p: &Path| p.metadata().and_then(|m| m.modified()).ok();
+    let fontes = std::fs::read_to_string(achado.with_extension("d")).unwrap_or_default();
+    let mudou = fontes.split_whitespace().skip(1).find(|f| quando(Path::new(f)) > quando(&achado));
+    assert!(mudou.is_none(), "o exemplo {nome} é mais velho que {}. {antes}", mudou.unwrap_or_default());
+    achado
+}
 
 pub fn porta_livre() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()

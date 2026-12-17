@@ -14,8 +14,7 @@ struct Servidor {
 
 impl Servidor {
     fn abrir(casa: &Path, porta: u16) -> Servidor {
-        let exe = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("examples").join(if cfg!(windows) { "servidor.exe" } else { "servidor" });
-        let processo = Command::new(exe).envs(ambiente(casa, porta)).env("ATELIER_ORIGEM", TELA).spawn().unwrap();
+        let processo = Command::new(exemplo("servidor")).envs(ambiente(casa, porta)).env("ATELIER_ORIGEM", TELA).spawn().unwrap();
         esperar("o servidor subir", || std::net::TcpStream::connect(("127.0.0.1", porta)).ok());
         Servidor { processo, porta }
     }

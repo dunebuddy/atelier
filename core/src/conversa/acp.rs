@@ -38,6 +38,8 @@ pub struct Cliente {
     filho: Mutex<Option<Child>>,
     /// as últimas linhas da saída de erro (para explicar quando o agente cai)
     pub erros: Arc<Mutex<VecDeque<String>>>,
+    /// a saída de erro acabou: o agente saiu, e tudo o que ele escreveu nela já está em `erros`
+    erros_acabaram: tokio::sync::watch::Receiver<bool>,
 }
 
 impl Cliente {
@@ -65,6 +67,7 @@ impl Cliente {
         let (tx, rx) = mpsc::unbounded_channel();
 
         let e2 = erros.clone();
+        let (acabou, erros_acabaram) = tokio::sync::watch::channel(false);
         tokio::spawn(async move {
             let mut linhas = BufReader::new(stderr).lines();
             while let Ok(Some(l)) = linhas.next_line().await {
@@ -74,6 +77,7 @@ impl Cliente {
                 }
                 e.push_back(l);
             }
+            let _ = acabou.send(true);
         });
 
         let p2 = pendentes.clone();
@@ -121,7 +125,7 @@ impl Cliente {
         });
 
         Ok((
-            Arc::new(Cliente { escrita: tokio::sync::Mutex::new(stdin), pendentes, proximo: AtomicU64::new(1), filho: Mutex::new(Some(filho)), erros }),
+            Arc::new(Cliente { escrita: tokio::sync::Mutex::new(stdin), pendentes, proximo: AtomicU64::new(1), filho: Mutex::new(Some(filho)), erros, erros_acabaram }),
             rx,
         ))
     }
@@ -168,7 +172,11 @@ impl Cliente {
         self.escrever(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": mensagem } })).await
     }
 
-    pub fn ultimo_erro(&self) -> String {
+    /// O fim da saída de erro. Um pedido falha assim que o agente cai, e o que ele escreveu antes de cair (o porquê) ainda
+    /// pode estar a caminho: espera um instante por ela.
+    pub async fn ultimo_erro(&self) -> String {
+        let mut acabou = self.erros_acabaram.clone();
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), acabou.wait_for(|a| *a)).await;
         self.erros.lock().unwrap_or_else(|x| x.into_inner()).iter().rev().take(8).rev().cloned().collect::<Vec<_>>().join("\n")
     }
 
@@ -208,4 +216,22 @@ pub async fn iniciar(c: &Cliente) -> Resposta {
         60,
     )
     .await
+}
+
+#[cfg(all(test, unix))]
+mod testes {
+    use super::*;
+
+    /// O agente cai, e o porquê chega à saída de erro um pouco depois de a saída normal fechar.
+    #[test]
+    fn o_porque_de_cair_chega_ao_aviso() {
+        let l = Lancamento {
+            programa: "sh".into(), args: vec!["-c".into(), "exec 1>&-; sleep 0.2; echo banco de outra versão >&2".into()], env: vec![], cwd: std::env::temp_dir(),
+        };
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (c, _rx) = Cliente::abrir(&l).unwrap();
+            assert_eq!(iniciar(&c).await, Err("o agente fechou".into()));
+            assert_eq!(c.ultimo_erro().await, "banco de outra versão");
+        });
+    }
 }

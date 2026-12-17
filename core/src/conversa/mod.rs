@@ -1069,7 +1069,7 @@ impl Ator {
         }
         let l = agentes::lancamento(&agente, yolo, &cwd)?;
         let (c, mut rx) = Cliente::abrir(&l)?;
-        let ini = acp::iniciar(&c).await.map_err(|e| format!("{e}\n{}", c.ultimo_erro()))?;
+        let ini = match acp::iniciar(&c).await { Ok(i) => i, Err(e) => return Err(format!("{e}\n{}", c.ultimo_erro().await)) };
         let caps = ini["agentCapabilities"].clone();
         let instr = self.instrucoes(&agente);
         let mut base = json!({ "cwd": cwd.to_string_lossy(), "mcpServers": self.servidores_mcp() });
@@ -1130,7 +1130,7 @@ impl Ator {
             }
         }
         if resposta.is_none() {
-            let v = c.pedir("session/new", base, 120).await.map_err(|e| format!("{e}\n{}", c.ultimo_erro()))?;
+            let v = match c.pedir("session/new", base, 120).await { Ok(v) => v, Err(e) => return Err(format!("{e}\n{}", c.ultimo_erro().await)) };
             id_sessao = v["sessionId"].as_str().map(String::from);
             resposta = Some(v);
             // sessão nova numa conversa que já tem história: o agente recebe a conversa inteira
@@ -1620,7 +1620,7 @@ impl Ator {
                 m
             }
             Err(e) => {
-                let mais = self.cliente.as_ref().map(|c| c.ultimo_erro()).unwrap_or_default();
+                let mais = match self.cliente.clone() { Some(c) => c.ultimo_erro().await, None => String::new() };
                 let texto = if mais.trim().is_empty() { e } else { format!("{e}\n{mais}") };
                 self.aviso(&format!("O agente parou com erro: {}", cortar(&texto, 1500)), "erro");
                 "erro".into()
@@ -2527,7 +2527,7 @@ pub async fn importaveis(State(b): State<Banco>, Query(q): Query<HashMap<String,
     let agente = q.get("agente").cloned().unwrap_or_default();
     let l = agentes::lancamento(&agente, false, std::path::Path::new(&banc.caminho)).map_err(Erro::Invalido)?;
     let (c, _rx) = Cliente::abrir(&l).map_err(Erro::Invalido)?;
-    let ini = acp::iniciar(&c).await.map_err(|e| Erro::Invalido(format!("{e}\n{}", c.ultimo_erro())))?;
+    let ini = match acp::iniciar(&c).await { Ok(i) => i, Err(e) => return Err(Erro::Invalido(format!("{e}\n{}", c.ultimo_erro().await))) };
     if ini["agentCapabilities"]["sessionCapabilities"].get("list").is_none() {
         return Err(Erro::Invalido(format!("o {} não sabe listar as sessões", agentes::nome(&agente))));
     }

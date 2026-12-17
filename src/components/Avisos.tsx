@@ -12,6 +12,7 @@ import {
 } from "../notificacoes";
 import { EstadoAgente } from "../agentes";
 import { irAoCanal } from "./chat/estado";
+import { menuDe } from "../menuContexto";
 
 /** O "desfazer" do toast que está na tela (o Ctrl+Z do app usa). */
 let desfazerNaTela: (() => void) | null = null;
@@ -275,23 +276,33 @@ export function Sino() {
           )}
           <div className="sino-lista">
             {lista.length === 0 && <div className="sino-vazio">{todas.length ? "Nada com este filtro." : "Nada por aqui."}</div>}
-            {lista.map((n) => (
-              <div key={n.id} className={`sino-item${n.lida ? "" : " nova"}${n.nivel === "erro" ? " erro" : ""}`}>
+            {lista.map((n) => {
+              const temDestino = !!(n.rota || n.canal || n.agente != null || n.pedidos);
+              const ir = () => {
+                if (n.rota) abrir(n.rota);
+                if (n.canal) irAoCanal(n.canal.id, n.canal.mensagem);
+                if (n.agente != null) irAoAgente(n.agente);
+                if (n.pedidos) window.dispatchEvent(new Event("atelier:pedidos"));
+                if (temDestino) { marcarLida(n.id); pop.fechar(); }
+              };
+              const desfazer = () => { n.desfazer?.(); apagarNotificacao(n.id); };
+              return (
+              <div key={n.id} className={`sino-item${n.lida ? "" : " nova"}${n.nivel === "erro" ? " erro" : ""}`}
+                onContextMenu={menuDe(() => [
+                  temDestino && { rotulo: "Abrir", ao: ir },
+                  !!n.desfazer && { rotulo: "Desfazer", ao: desfazer },
+                  { rotulo: "Apagar", icone: <Trash2 size={14} />, ao: () => apagarNotificacao(n.id) },
+                ])}>
                 <Icone n={n} />
-                <div className="sino-texto" onClick={() => {
-                  if (n.rota) abrir(n.rota);
-                  if (n.canal) irAoCanal(n.canal.id, n.canal.mensagem);
-                  if (n.agente != null) irAoAgente(n.agente);
-                  if (n.pedidos) window.dispatchEvent(new Event("atelier:pedidos"));
-                  if (n.rota || n.canal || n.agente != null || n.pedidos) { marcarLida(n.id); pop.fechar(); }
-                }} style={n.rota || n.canal || n.agente != null || n.pedidos ? { cursor: "pointer" } : undefined}>
+                <div className="sino-texto" onClick={ir} style={temDestino ? { cursor: "pointer" } : undefined}>
                   <div>{n.de ? <strong>{n.de}: </strong> : null}{n.msg}</div>
                   <div className="sino-quando">{quando(n.quando)}</div>
                 </div>
-                {n.desfazer && <button className="btn" onClick={() => { n.desfazer?.(); apagarNotificacao(n.id); }}>Desfazer</button>}
+                {n.desfazer && <button className="btn" onClick={desfazer}>Desfazer</button>}
                 <button className="btn-icone mini" title="Apagar" onClick={() => apagarNotificacao(n.id)}><Trash2 size={12} /></button>
               </div>
-            ))}
+              );
+            })}
           </div>
         </Popover>
       )}

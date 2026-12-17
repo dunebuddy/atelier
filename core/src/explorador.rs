@@ -252,7 +252,7 @@ pub async fn ver(axum::extract::Path((banc, resto)): axum::extract::Path<(String
     if tipo == "text/html" && q.get("comentar").is_some_and(|v| v == "1") {
         let Ok(mut html) = std::fs::read_to_string(&p) else { return servir(p, tipo).await };
         // embutido (não por endereço): carregar de outro lugar pode ser barrado
-        let script = format!("<script>{}</script>", include_str!("comentar.js"));
+        let script = format!("<script>{}</script><script>{}</script>", include_str!("comentar.js"), include_str!("moldura_menu.js"));
         match html.to_lowercase().rfind("</body>") {
             Some(i) => html.insert_str(i, &script),
             None => html.push_str(&script),

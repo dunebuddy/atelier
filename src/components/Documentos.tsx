@@ -125,5 +125,5 @@ export function DocumentoWord({ url }: { url: string }) {
     table{border-collapse:collapse;margin:.6em 0} td,th{border:1px solid #bbb;padding:4px 8px;vertical-align:top}
     td p,th p{margin:0}
   </style></head><body><div class="folha">${html || "<p><em>Documento sem texto.</em></p>"}</div></body></html>`;
-  return <iframe className="ex-moldura" sandbox="allow-popups allow-scripts" srcDoc={doc} title="Documento" />;
+  return <iframe className="ex-moldura" data-repassa sandbox="allow-popups allow-scripts" srcDoc={doc} title="Documento" />;
 }

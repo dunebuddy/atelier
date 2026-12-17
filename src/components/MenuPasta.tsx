@@ -4,11 +4,26 @@ import { abrirExplorador } from "./Explorador";
 import { api } from "../api";
 import { falhou } from "../ui";
 import { Popover, usePopover } from "./Popover";
+import type { ItemMenu } from "../menuContexto";
 
 /** Pede ao app para abrir o terminal embutido (com um agente ou só o shell) nesta pasta. */
 /** `programa: "agente"` mostra a escolha do agente (num popover junto de `ancora`, o botão clicado). */
 export function abrirTerminalEmbutido(cwd: string, programa?: string, titulo?: string, ancora?: HTMLElement) {
   window.dispatchEvent(new CustomEvent("atelier:terminal", { detail: { cwd, programa, titulo, ancora } }));
+}
+
+/** As mesmas opções do botão de pasta, para o menu do botão direito. */
+export function itensDaPasta(pasta: string): ItemMenu[] {
+  const com = (c: string) => () => api.abrirPasta(pasta, c).catch(falhou);
+  return [
+    { rotulo: "Aqui no atelier (ver e editar)", icone: <PanelRight size={14} />, ao: () => abrirExplorador(pasta) },
+    { rotulo: "No gerenciador de arquivos", icone: <FolderOpen size={14} />, ao: com("arquivos") },
+    { rotulo: "No VS Code", icone: <Code2 size={14} />, ao: com("vscode") },
+    { rotulo: "Num terminal do sistema", icone: <SquareTerminal size={14} />, ao: com("terminal") },
+    "sep",
+    { rotulo: "Terminal aqui no atelier", icone: <SquareTerminal size={14} />, ao: () => abrirTerminalEmbutido(pasta) },
+    { rotulo: "Agente aqui no atelier…", icone: <Bot size={14} />, ao: () => abrirTerminalEmbutido(pasta, "agente") },
+  ];
 }
 
 /** Botão que abre um menu: gerenciador de arquivos, VS Code, terminal do sistema ou terminal no atelier. */

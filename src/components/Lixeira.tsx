@@ -3,6 +3,8 @@ import { RotateCcw, Trash2 } from "lucide-react";
 import { api, Esquema, Item } from "../api";
 import { avisar, falhou, Rota } from "../ui";
 import { dataHora } from "../visao";
+import { menuDe } from "../menuContexto";
+import { itensDeAbrir } from "../menus";
 
 interface NotaApagada {
   id: number;
@@ -23,6 +25,19 @@ export function Lixeira({ esquema, ir }: { esquema: Esquema; ir: (r: Rota) => vo
 
   const carregar = () => api.lixeira().then(setDados).catch(falhou);
   useEffect(() => { carregar(); }, []);
+  const restaurar = async (it: Item) => {
+    await api.restaurarItem(it.id).catch(falhou);
+    avisar(`#${it.codigo} restaurado.`);
+    carregar();
+  };
+  const apagar = async (it: Item) => {
+    await api.apagarDeVez(it.id).catch(falhou);
+    carregar();
+  };
+  const restaurarNota = async (id: number) => {
+    await api.restaurarNota(id).catch(falhou);
+    carregar();
+  };
   if (!dados) return null;
   const vazia = !dados.itens.length && !dados.notas.length;
 
@@ -64,19 +79,20 @@ export function Lixeira({ esquema, ir }: { esquema: Esquema; ir: (r: Rota) => vo
             {dados.itens.map((it) => {
               const t = esquema.tipos.find((x) => x.id === it.tipo_id);
               return (
-                <div key={it.id} className="lc-linha" onClick={() => ir({ v: "item", id: it.id })}>
+                <div key={it.id} className="lc-linha" onClick={() => ir({ v: "item", id: it.id })}
+                  onContextMenu={menuDe(() => [
+                    ...itensDeAbrir({ v: "item", id: it.id }, ir),
+                    "sep",
+                    { rotulo: "Restaurar", icone: <RotateCcw size={14} />, ao: () => restaurar(it) },
+                    { rotulo: "Apagar de vez", icone: <Trash2 size={14} />, perigo: true, confirmar: "Confirmar: apagar de vez", ao: () => apagar(it) },
+                  ])}>
                   <span className="tipo-chip pequeno">{t?.icone ?? "·"}</span>
                   <span className="id-item">#{it.codigo}</span>
                   <span className="lc-titulo">{it.titulo || "Sem título"}</span>
                   <span className="data-hora">apagado {it.apagado_em ? dataHora(it.apagado_em) : ""}</span>
                   <button
                     className="btn"
-                    onClick={async (e) => {
-                      e.stopPropagation();
-                      await api.restaurarItem(it.id).catch(falhou);
-                      avisar(`#${it.codigo} restaurado.`);
-                      carregar();
-                    }}
+                    onClick={(e) => { e.stopPropagation(); void restaurar(it); }}
                   >
                     <RotateCcw size={13} /> Restaurar
                   </button>
@@ -85,8 +101,7 @@ export function Lixeira({ esquema, ir }: { esquema: Esquema; ir: (r: Rota) => vo
                     onClick={async (e) => {
                       e.stopPropagation();
                       if (deVez !== it.id) { setDeVez(it.id); window.setTimeout(() => setDeVez(null), 3000); return; }
-                      await api.apagarDeVez(it.id).catch(falhou);
-                      carregar();
+                      await apagar(it);
                     }}
                   >
                     {deVez === it.id ? "Confirmar" : "Apagar de vez"}
@@ -103,7 +118,12 @@ export function Lixeira({ esquema, ir }: { esquema: Esquema; ir: (r: Rota) => vo
           <div className="secao-titulo">Anotações</div>
           <div className="lista-compacta">
             {dados.notas.map((n) => (
-              <div key={n.id} className="lc-linha" onClick={() => ir({ v: "item", id: n.item_id })}>
+              <div key={n.id} className="lc-linha" onClick={() => ir({ v: "item", id: n.item_id })}
+                onContextMenu={menuDe(() => [
+                  ...itensDeAbrir({ v: "item", id: n.item_id }, ir),
+                  "sep",
+                  { rotulo: "Restaurar", icone: <RotateCcw size={14} />, ao: () => restaurarNota(n.id) },
+                ])}>
                 <span className="id-item">#{n.codigo}</span>
                 <span className="lc-titulo" style={{ fontWeight: 400 }}>
                   <strong>{n.autor}:</strong> {n.texto}
@@ -111,11 +131,7 @@ export function Lixeira({ esquema, ir }: { esquema: Esquema; ir: (r: Rota) => vo
                 <span className="data-hora">apagada {dataHora(n.apagado_em)}</span>
                 <button
                   className="btn"
-                  onClick={async (e) => {
-                    e.stopPropagation();
-                    await api.restaurarNota(n.id).catch(falhou);
-                    carregar();
-                  }}
+                  onClick={(e) => { e.stopPropagation(); void restaurarNota(n.id); }}
                 >
                   <RotateCcw size={13} /> Restaurar
                 </button>

@@ -152,12 +152,17 @@ export function dispararAtalho(id: string) {
   const c = combinacao(id);
   // ação sem tecla (a lista de ações chama assim): quem faz escuta o evento
   if (!c) { window.dispatchEvent(new CustomEvent("atelier:acao", { detail: id })); return; }
+  dispararCombo(c);
+}
+
+/** A tecla de mentira da combinação, como se tivesse sido apertada em `alvo`. */
+export function dispararCombo(c: string, alvo: Element = document.body, repete = false) {
   const p = partes(c);
   const tecla = p[p.length - 1];
   const codigoDe = Object.fromEntries(Object.entries(CODIGOS).map(([k, v]) => [v, k]));
   const code = /^[A-Z]$/.test(tecla) ? `Key${tecla}` : /^\d$/.test(tecla) ? `Digit${tecla}` : /^F\d{1,2}$/.test(tecla) ? tecla : codigoDe[tecla] ?? tecla;
-  document.body.dispatchEvent(new KeyboardEvent("keydown", {
-    key: tecla.length === 1 ? tecla.toLowerCase() : tecla, code, bubbles: true, cancelable: true,
+  alvo.dispatchEvent(new KeyboardEvent("keydown", {
+    key: tecla.length === 1 ? tecla.toLowerCase() : tecla, code, bubbles: true, cancelable: true, repeat: repete,
     ctrlKey: p.includes("Ctrl"), altKey: p.includes("Alt"), shiftKey: p.includes("Shift"),
   }));
 }
@@ -202,9 +207,42 @@ export function segundaDe(e: KeyboardEvent): string | null {
 let esperando = 0;
 const avisarModo = (ativo: boolean) => window.dispatchEvent(new CustomEvent("atelier:dois-tempos", { detail: ativo }));
 
+// a moldura (site, leitor) de onde veio o Ctrl+K: o foco sai dela para a segunda tecla chegar ao app
+let moldura: HTMLElement | null = null;
+// para onde o foco vai enquanto isso (o `blur()` da moldura não tira o teclado dela no WebKit)
+let apoio: HTMLElement | null = null;
+
+function focarApp() {
+  if (!apoio?.isConnected) {
+    apoio = document.body.appendChild(document.createElement("span"));
+    apoio.tabIndex = -1;
+    apoio.style.cssText = "position:fixed;left:0;top:0;width:0;height:0;outline:none";
+  }
+  apoio.focus({ preventScroll: true });
+}
+
+function sair(voltar = false) {
+  window.clearTimeout(esperando);
+  esperando = 0;
+  // desistiu (Esc, outra tecla, demorou): o foco volta para onde estava
+  if (voltar && (document.activeElement === apoio || document.activeElement === document.body)) moldura?.focus();
+  moldura = null;
+  avisarModo(false);
+}
+
+/** O Ctrl+K: espera a segunda tecla. `origem`: onde a tecla foi apertada, quando não foi na própria página. */
+export function armarDoisTempos(origem?: Element) {
+  window.clearTimeout(esperando);
+  if (origem instanceof HTMLIFrameElement) {
+    moldura = origem;
+    focarApp();
+  }
+  avisarModo(true);
+  esperando = window.setTimeout(() => sair(true), ESPERA);
+}
+
 /** Liga os atalhos em dois tempos (uma vez, no App). Ctrl+K arma; a tecla seguinte, sem Ctrl, dispara o atalho. */
 export function instalarDoisTempos() {
-  const sair = () => { window.clearTimeout(esperando); esperando = 0; avisarModo(false); };
   window.addEventListener("keydown", (e) => {
     if (!e.isTrusted) return; // o dispararAtalho manda teclas de mentira: não são para cá
     if (esperando) {
@@ -213,7 +251,7 @@ export function instalarDoisTempos() {
       e.stopImmediatePropagation();
       const seg = segundaDe(e);
       const a = !e.ctrlKey && !e.altKey && seg ? ATALHOS.find((x) => segunda(x.id) === seg) : undefined;
-      sair();
+      sair(!a);
       if (a) window.setTimeout(() => dispararAtalho(a.id), 0);
       return;
     }
@@ -221,8 +259,7 @@ export function instalarDoisTempos() {
     if ((document.activeElement as HTMLElement | null)?.closest(".pt-term")) return; // no terminal, é do shell
     e.preventDefault();
     e.stopImmediatePropagation();
-    avisarModo(true);
-    esperando = window.setTimeout(sair, ESPERA);
+    armarDoisTempos();
   }, true);
 }
 

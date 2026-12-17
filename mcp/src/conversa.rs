@@ -11,9 +11,9 @@ const MANUAL_OPENUI: &str = include_str!("openui.md");
 
 const INSTRUCOES: &str = "Ferramentas da conversa do atelier em que você está (o chat que o Paulo vê). `plano`: a lista de \
 tarefas ao lado do chat. `mostrar`: desenha componentes ricos no chat (gráficos, tabelas, formulários, cartões) a partir de \
-um programa OpenUI Lang; use para números, comparações, passo a passo e formulários, sem esperar o pedido; leia `como_mostrar` uma vez antes do primeiro uso. `perguntar`: pergunta com opções; a resposta \
+um programa OpenUI Lang; use para números, comparações, passo a passo e formulários, sem esperar o pedido; leia `como_mostrar` uma vez antes do primeiro uso. `perguntar`: pergunta com opções; antes, explique o contexto numa mensagem; a resposta \
 chega como a próxima mensagem. `conversas`, `ler_conversa`, `buscar_conversas`: as outras conversas da árvore do workspace. `modelos`, `despachar`, `tarefas`, `parar_tarefa`: só no modo Orquestrar, para passar \
-tarefas a outros modelos. `chat`, `falar`: os outros agentes do atelier, cada um na conversa dele.";
+tarefas a outros modelos; `esperando`, também só nele, mostra ao Paulo o que você aguarda de fora. `chat`, `falar`: os outros agentes do atelier, cada um na conversa dele.";
 
 fn ferramentas() -> Value {
     let conversa = json!({ "type": "integer", "description": "o número desta conversa (vem nas instruções do atelier); pode omitir" });
@@ -55,7 +55,7 @@ fn ferramentas() -> Value {
         },
         {
             "name": "perguntar",
-            "description": "Mostra ao Paulo uma pergunta com opções clicáveis (ou texto livre, sem opções). Antes, explique o contexto numa mensagem. Num turno que veio de um canal do chat, a pergunta vai para o canal. Retorna na hora; a resposta dele chega como a próxima mensagem. Depois de perguntar, encerre o turno.",
+            "description": "Mostra ao Paulo uma pergunta com opções clicáveis (ou texto livre, sem opções). Antes de chamar, explique numa mensagem o que ele precisa saber para decidir (ele pode não ter lido o que veio antes); a pergunta tem de se entender sozinha. Num turno que veio de um canal do chat, a pergunta vai para o canal. Retorna na hora; a resposta dele chega como a próxima mensagem. Depois de perguntar, encerre o turno.",
             "inputSchema": { "type": "object", "properties": {
                 "conversa": conversa,
                 "pergunta": { "type": "string" },
@@ -110,10 +110,10 @@ fn ferramentas() -> Value {
         },
         {
             "name": "despachar",
-            "description": "Só no modo Orquestrar: passa uma tarefa a outro modelo, que trabalha sozinho e sem ver esta conversa. Retorna na hora; o relato chega como a próxima mensagem. Com `tarefa_id`, a mesma tarefa continua (refazer, corrigir, mudar uma regra no meio) e só `pedido` é preciso.",
+            "description": "Só no modo Orquestrar: passa uma tarefa a outro modelo, que trabalha sozinho e sem ver esta conversa. Retorna na hora; o relato chega como a próxima mensagem. Com `tarefa_id`, a mesma tarefa continua (refazer, corrigir, mudar uma regra no meio) e só `pedido` é preciso; se o trabalho dela mudou, mande também o `titulo` novo.",
             "inputSchema": { "type": "object", "properties": {
                 "conversa": conversa,
-                "titulo": { "type": "string", "description": "o mesmo texto do item na lista de tarefas" },
+                "titulo": { "type": "string", "description": "o mesmo texto do item na lista de tarefas; com `tarefa_id`, o título novo quando o trabalho mudou" },
                 "pedido": { "type": "string", "description": "tudo o que ele precisa: objetivo, contexto, arquivos, regras, o que não mexer, como conferir, o que devolver" },
                 "modelo": { "type": "string", "description": "um dos ids de `modelos`" },
                 "esforco": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
@@ -123,6 +123,18 @@ fn ferramentas() -> Value {
                 "precisa": { "type": "array", "items": { "type": "string", "enum": ["ver_imagem", "criar_imagem", "editar_imagem", "analisar_video", "criar_video", "ouvir_audio", "criar_audio", "ler_pdf", "buscar_web", "usar_navegador"] }, "description": "o que a tarefa exige além de texto e código" },
                 "tarefa_id": { "type": "integer", "description": "continua uma tarefa já passada" }
             }, "required": ["pedido"] }
+        },
+        {
+            "name": "esperando",
+            "description": "Só no modo Orquestrar: mostra ao Paulo, no card Orquestração, o que você está esperando de fora (um build no GitHub, os instaladores de uma versão, um comando demorado em segundo plano). Para registrar: `o_que` (e `link`, `tipico_min` se souber); volta um id. Quando souber o resultado: `id` e `fim`. Não vigia nada: quem confere é você. Sem o fim, vira \"sem notícia\" em 2 h (no dobro do tempo típico, se for mais) e sai.",
+            "inputSchema": { "type": "object", "properties": {
+                "conversa": conversa,
+                "o_que": { "type": "string", "description": "registrar: o que se espera, numa frase curta" },
+                "link": { "type": "string", "description": "registrar: endereço http(s) para acompanhar" },
+                "tipico_min": { "type": "integer", "description": "registrar: quantos minutos costuma levar" },
+                "id": { "type": "integer", "description": "encerrar: o número que voltou ao registrar" },
+                "fim": { "type": "string", "enum": ["ok", "falhou"], "description": "encerrar: o resultado" }
+            } }
         },
         {
             "name": "tarefas",

@@ -3,6 +3,8 @@ import { ArrowLeft, ChevronDown, ChevronRight, ListTree, RefreshCw } from "lucid
 import { api, Esquema, Item, Sentido, Visao } from "../api";
 import { abrir, falhou, Rota } from "../ui";
 import { datasDo } from "../visao";
+import { itensDoDocumento } from "../menus";
+import { menuDe } from "../menuContexto";
 import { BotaoWorkspace } from "./BotaoWorkspace";
 import { Estrela, MarcaFavorito, useFavorito } from "./Estrela";
 import { Popover, usePopover } from "./Popover";
@@ -146,6 +148,7 @@ function No({ item, esquema, rota, ir, prop, sentido, nivel, caminho, esconder }
       <div
         className={`arv-no${rota.v === "item" && rota.id === item.id ? " ativo" : ""}`}
         data-codigo={item.codigo}
+        onContextMenu={menuDe(() => itensDoDocumento(esquema, { ...item, favorito }, { ir, aoFavorito: setFavorito }))}
         style={{ paddingLeft: 4 + nivel * 14 }}
         onClick={(e) => (e.ctrlKey || e.metaKey ? abrir({ v: "item", id: item.id }, true) : ir({ v: "item", id: item.id }))}
         onAuxClick={(e) => { if (e.button === 1) { e.preventDefault(); abrir({ v: "item", id: item.id }, true); } }}

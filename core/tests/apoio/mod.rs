@@ -227,7 +227,19 @@ impl Conversa {
         self.aba().manda(json!({ "op": "enviar", "texto": texto }));
     }
 
-    /// O que o agente recebeu deste tipo ("new", "resume", "modo", "prompt"), em ordem.
+    /// Uma conversa com a pasta só dela, para os arquivos que mudam o agente falso (`nao-abre`, `sem-retomar`).
+    pub fn na_propria_pasta() -> (Conversa, PathBuf) {
+        let item = pedir("POST", "/api/itens", json!({ "titulo": "Pasta própria", "tipo": "nota" }))["id"].clone();
+        let id = pedir("POST", "/api/conversas", json!({ "agente": "claude", "item_id": item }))["id"].as_i64().unwrap();
+        let l = pedir("GET", "/api/chat", Value::Null)["agentes"].clone();
+        let endereco = l.as_array().unwrap().iter().find(|a| a["conversa"] == id).unwrap()["id"].as_str().unwrap().to_string();
+        let mut c = Conversa { id, endereco, pasta: String::new() };
+        let pasta = PathBuf::from(c.aba().chegou[0]["conversa"]["cwd"].as_str().unwrap());
+        c.pasta = pasta.file_name().unwrap().to_string_lossy().into_owned();
+        (c, pasta)
+    }
+
+    /// O que o agente recebeu deste tipo ("new", "resume", "pid", "modo", "prompt"), em ordem.
     pub fn recebeu(&self, oque: &str) -> Vec<String> {
         let t = std::fs::read_to_string(CASA.log.join(&self.pasta).join(format!("{}.jsonl", self.id))).unwrap_or_default();
         t.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v["oque"] == oque).map(|v| v["texto"].as_str().unwrap().to_string()).collect()

@@ -34,4 +34,4 @@ gtk = "0.18"
 [target.'cfg(windows)'.dependencies]
 # o ícone grande da janela (barra de tarefas) e as permissões do WebView2; nas mesmas versões que o Tauri já usa
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse"] }

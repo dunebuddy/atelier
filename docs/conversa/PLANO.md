@@ -280,7 +280,8 @@ vai para a `master`: quando a tela de verdade existir, ele sai.
 ## 12. Orquestrador (0.2.61, #70)
 
 Modo da conversa (Fazer, Planejar, Orquestrar): o agente divide o pedido e passa cada tarefa a outro modelo pelas ferramentas
-`modelos`, `despachar`, `tarefas` e `parar_tarefa` do MCP da conversa. Código em `core/src/conversa/orquestra.rs`; os modelos,
+`modelos`, `despachar`, `tarefas` e `parar_tarefa` do MCP da conversa (e `esperando`, para o que ele aguarda de fora:
+`esperas.rs`). Código em `core/src/conversa/orquestra.rs`; os modelos,
 com a diretiva de fábrica e o que cada provedor consegue fazer, em `catalogo.json`; quanto resta de cada conta em `cota.rs`
 (perguntado ao agente instalado, sem ler credencial).
 

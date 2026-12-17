@@ -20,8 +20,32 @@ export function linkDoArquivo(caminho: string): string | null {
   return m ? `${linkDoc(m[1])}/${m[2].split(/[\\/]/).map(encodeURIComponent).join("/")}` : null;
 }
 
+/** Com o cursor dentro de uma moldura (botão direito num arquivo aberto) a tela do app não pode escrever na área de
+ *  transferência: traz o foco de volta antes. */
+export function sairDaMoldura() {
+  if (!(document.activeElement instanceof HTMLIFrameElement)) return;
+  document.activeElement.blur();
+  window.focus();
+}
+
+/** Copia um texto de qualquer lugar da tela, inclusive com o cursor numa moldura. */
+export function copiarTexto(texto: string): Promise<void> {
+  sairDaMoldura();
+  let posto = false;
+  const por = (e: ClipboardEvent) => {
+    e.clipboardData?.setData("text/plain", texto);
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    posto = true;
+  };
+  window.addEventListener("copy", por, true);
+  document.execCommand("copy");
+  window.removeEventListener("copy", por, true);
+  return posto ? Promise.resolve() : navigator.clipboard.writeText(texto);
+}
+
 export function copiarLink(url: string) {
-  navigator.clipboard.writeText(url).then(() => avisar(`Link copiado: ${url}`)).catch(falhou);
+  copiarTexto(url).then(() => avisar(`Link copiado: ${url}`)).catch(falhou);
 }
 
 /** O caminho de verdade no disco (para colar no Explorer, no Teams, num e-mail), não o link do atelier. */

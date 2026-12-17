@@ -7,6 +7,8 @@ import { dataHora, diaPorExtenso, hora, rotuloIntervalo } from "../visao";
 import { ComMencoes } from "./Mencoes";
 import { MenuPasta } from "./MenuPasta";
 import { Etiqueta } from "./Valor";
+import { menuDe } from "../menuContexto";
+import { itensDoDocumento } from "../menus";
 
 const AGENTES = new Set(["Claude", "Codex", "Gemini", "Antigravity", "OpenCode", "Kiro", "Copilot", "Cursor", "Windsurf", "Zed", "Pi", "Agente"]);
 
@@ -207,7 +209,8 @@ function EventoLinha({ esquema, e, ir }: { esquema: Esquema; e: Evento; ir: (r: 
       <div className="ldt-corpo">
         <div className="ldt-linha1">
           <span className={`ldt-autor${agente ? " por-agente" : ""}`}>{e.autor}</span>
-          <button className="ldt-item" onClick={() => ir({ v: "item", id: e.item_id })} title="Abrir o documento">
+          <button className="ldt-item" onClick={() => ir({ v: "item", id: e.item_id })} title="Abrir o documento"
+              onContextMenu={menuDe(() => itensDoDocumento(esquema, { id: e.item_id, codigo: e.codigo, titulo: e.titulo, tipo_id: e.tipo_id }, { ir }))}>
             <span>{tipo?.icone ?? "·"}</span>
             <span className="id-item">#{e.codigo}</span>
             <span className="ldt-titulo">{e.titulo || "Sem título"}</span>

@@ -6,6 +6,26 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System};
 
+/// Linux com glibc: o malloc abre uma reserva ("arena") por linha de execução que disputa memória, até 8 por núcleo, e o
+/// que se solta numa arena dificilmente volta ao sistema. Com duas, o atelier fica com muito menos memória parada.
+/// Chamar no começo do processo, antes de criar qualquer linha de execução: arena já criada não sai. É `mallopt`, e não
+/// a variável `MALLOC_ARENA_MAX`, para não valer nos agentes e terminais que o app abre. Nos outros sistemas, nada.
+pub fn poupar_memoria() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
+}
+
+/// Depois de soltar muita memória de uma vez (uma conversa, o modelo do ditado): o glibc só devolve sozinho o que está
+/// no topo de cada arena; o `malloc_trim` devolve também os buracos do meio.
+pub fn devolver_memoria() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// Sessão do terminal (o número que a tela dá) → processo que ela abriu.
 fn sessoes() -> &'static Mutex<HashMap<u64, u32>> {
     static S: OnceLock<Mutex<HashMap<u64, u32>>> = OnceLock::new();

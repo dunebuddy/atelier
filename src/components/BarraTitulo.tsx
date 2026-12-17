@@ -11,6 +11,8 @@ import { acharAtalhos, bate, combinacao, dispararAtalho } from "../atalhos";
 import type { Navegacao } from "./Sidebar";
 import { Marca } from "./Marca";
 import { Sino } from "./Avisos";
+import { menuDe } from "../menuContexto";
+import { itensDoDocumento } from "../menus";
 
 /** Janela do Tauri, se estivermos no app (no navegador de teste não há). */
 async function janela() {
@@ -196,14 +198,14 @@ function BuscaRapida({ esquema, ir, aoFechar, inicial = "" }: { esquema: Esquema
         icone: esquema.tipos.find((t) => t.id === r.tipo_id)?.icone ?? "·",
         detalhe: `#${r.codigo} · recente`,
         rota: { v: "item", id: r.id } as Rota,
-        item: r,
+        item: itens.find((i) => i.id === r.id) ?? r,
       }))
     : [];
   // colou um link atelier:// ou um código que não está nesta bancada: abrir pelo link (acha a bancada certa)
   const ehLink = RE_LINK.test(q.trim());
   const codigoSolto = q.trim().match(RE_CODIGO_SOLTO)?.[1].toLowerCase();
   const link = ehLink ? q.trim() : codigoSolto && !itens.some((i) => i.codigo === codigoSolto) ? linkDoc(codigoSolto) : null;
-  const opcoes: { rotulo: string; icone: string; detalhe: string; rota?: Rota; acao?: string; link?: string; item?: { id: number; titulo: string; tipo_id: number | null } }[] = emAcoes
+  const opcoes: { rotulo: string; icone: string; detalhe: string; rota?: Rota; acao?: string; link?: string; item?: { id: number; codigo: string; titulo: string; tipo_id: number | null; pasta?: string | null; favorito?: boolean } }[] = emAcoes
     ? acharAtalhos(q.slice(1)).map((a) => ({ rotulo: a.nome, icone: "⌨", detalhe: combinacao(a.id), acao: a.id }))
     : [
     ...(link ? [{ rotulo: ehLink ? "Abrir o link" : `Procurar #${codigoSolto} nas outras bancadas`, icone: "🔗", detalhe: link, link }] : []),
@@ -249,7 +251,8 @@ function BuscaRapida({ esquema, ir, aoFechar, inicial = "" }: { esquema: Esquema
         </div>
         <div className="br-lista" ref={lista}>
           {opcoes.map((o, i) => (
-            <button key={i} className={`br-item${i === foco ? " foco" : ""}`} onMouseEnter={() => setFoco(i)} onClick={() => escolher(i)}>
+            <button key={i} className={`br-item${i === foco ? " foco" : ""}`} onMouseEnter={() => setFoco(i)} onClick={() => escolher(i)}
+              onContextMenu={o.item ? menuDe(() => itensDoDocumento(esquema, o.item!, { ir, aoSair: aoFechar })) : undefined}>
               <span className="tipo-chip pequeno">{o.icone}</span>
               <span className="br-rotulo">{o.rotulo}</span>
               <span className="br-detalhe">{o.detalhe}</span>

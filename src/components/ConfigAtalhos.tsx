@@ -80,6 +80,13 @@ export function SecaoAtalhos({ prefs, mudar }: { prefs: Preferencias; mudar: (d:
         Na coluna do {PREFIXO.replace("+", " ")}, clique e aperte a segunda tecla do atalho em dois tempos (sozinha ou com
         Shift); Backspace tira.
       </p>
+      <p className="dica">
+        Os atalhos desta lista valem também com o foco num site ou num HTML aberto no atelier, e ali o atelier ganha da
+        página: Ctrl+R abre a visão geral (para recarregar o site há o botão na barra dele), Ctrl+P a busca, Ctrl+B a
+        barra lateral. O que não está na lista (Ctrl+C, Ctrl+V, Ctrl+F, setas, espaço, o que você digita) continua da
+        página. Para deixar uma combinação com os sites, mude o atalho aqui. Nos terminais, algumas seguem com o shell
+        (Ctrl+R, Ctrl+W, Ctrl+B, Ctrl+J, Ctrl+K).
+      </p>
       {mudados > 0 && (
         <button className="btn" style={{ marginBottom: 10 }} onClick={() => mudar({ atalhos: Object.fromEntries(ATALHOS.flatMap((a) => [[a.id, ""], [chaveDois(a.id), ""]])) })}>
           <RotateCcw size={14} /> Voltar todos ao padrão ({mudados} mudados)

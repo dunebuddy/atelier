@@ -14,6 +14,8 @@ import { abrirCodigo } from "./Mencoes";
 import { Popover, usePopover } from "./Popover";
 import { ChipItem, EscolherItem } from "./Valor";
 import { lembrarResumo, useResumos } from "../resumos";
+import { menuDe } from "../menuContexto";
+import { itensDeAbrir } from "../menus";
 
 const LIMPAR_EM = 30_000;
 let limpeza = 0;
@@ -104,7 +106,14 @@ function LinhaSegredo({ s, aoMudar, foco }: { s: Segredo; aoMudar: () => void; f
   };
   const obj = valor != null ? objetoJson(valor) : null;
   return (
-    <div className={`cofre-linha${foco ? " foco" : ""}`} ref={ref}>
+    <div className={`cofre-linha${foco ? " foco" : ""}`} ref={ref} onContextMenu={menuDe(() => [
+      { rotulo: valor != null ? "Esconder" : "Mostrar o valor", icone: valor != null ? <EyeOff size={14} /> : <Eye size={14} />, ao: mostrar },
+      { rotulo: "Copiar segredo", icone: <Lock size={14} />, ao: () => copiarSegredo(s.id, s.nome) },
+      !!s.chave && { rotulo: "Copiar chave", icone: <KeyRound size={14} />, ao: () => copiarAberto(s.chave) },
+      "sep",
+      { rotulo: "Editar", icone: <Pencil size={14} />, ao: () => novoSegredo({ inicial: s }) },
+      { rotulo: "Apagar do cofre", icone: <Trash2 size={14} />, perigo: true, confirmar: "Apagar de vez? Clique de novo", ao: () => api.cofreApagar(s.id).then(aoMudar) },
+    ])}>
       <KeyRound size={15} className="cofre-icone" />
       <div className="cofre-info">
         <div className="cofre-nome">
@@ -468,6 +477,7 @@ function ChaveDoCofre({ aoMudar, aoFechar }: { aoMudar: () => void; aoFechar: ()
 function ItemDaFicha({ s }: { s: Segredo }) {
   return (
     <button className="cofre-ficha-item" title="Abrir no Cofre (ver, copiar, editar)"
+      onContextMenu={menuDe(() => itensDeAbrir({ v: "cofre", segredo: s.id }))}
       onClick={(e) => abrir({ v: "cofre", segredo: s.id }, e.ctrlKey || e.metaKey)}>
       <KeyRound size={14} className="cofre-icone" />
       <span className="cofre-info">

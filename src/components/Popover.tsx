@@ -7,11 +7,13 @@ export function Popover({
   aoFechar,
   children,
   largura,
+  classe,
 }: {
   ancora: HTMLElement | null;
   aoFechar: () => void;
   children: ReactNode;
   largura?: number;
+  classe?: string;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
@@ -43,7 +45,7 @@ export function Popover({
   return createPortal(
     <div
       ref={ref}
-      className="popover"
+      className={classe ? `popover ${classe}` : "popover"}
       style={{ top: pos?.top ?? -9999, left: pos?.left ?? -9999, width: largura }}
     >
       {children}

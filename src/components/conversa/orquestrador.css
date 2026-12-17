@@ -82,6 +82,17 @@
 .orq-trab-mais .btn { margin: 4px 0 0 -8px; font-size: 12px; }
 .cv-tarefas .quem { flex-shrink: 0; height: 18px; display: grid; place-items: center; }
 .cv-tarefas li:not(.fazendo) .quem { opacity: .55; }
+/* o title é o de quem faz (o modelo ou o orquestrador), não o do desenho */
+.cv-tarefas .quem .cv-selo { pointer-events: none; }
+.cv-tarefas .nota { flex-shrink: 0; white-space: nowrap; font-size: 11px; color: var(--texto-3); }
+/* o resumo do card pode ser uma frase ("aguardando ..."): quem encolhe é ele, não o nome do card */
+.cvs-resumo .orq-resumo-card { min-width: 0; white-space: normal; text-align: right; line-height: 1.3; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.cvs-titulo:has(.orq-resumo-card) b { flex-shrink: 0; }
+.cvs-titulo:has(.orq-resumo-card) .cvs-resumo { min-width: 0; }
+/* aguardando: parado, sem a luz que corre no nome de quem trabalha */
+.cv-tarefas .fazendo.aguardando .marca { color: var(--texto-3); }
+.cvs-corpo .cv-tarefas .fazendo.aguardando .marca { color: var(--texto-3); }
+.cv-tarefas .fazendo.aguardando .texto { animation: none; background: none; -webkit-text-fill-color: currentColor; font-weight: 500; }
 
 .orq-trab-res { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow-y: auto; }
 .orq-trab-mais p { overflow-wrap: anywhere; }
@@ -116,3 +127,13 @@
 .cv-mudanca-corpo { overflow: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; font-size: 13px; color: var(--texto-2); }
 .orq-trab-mais .orq-trab-agora { color: var(--texto-3); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .orq-trab.aberto > button .orq-trab-texto > span { white-space: normal; overflow-wrap: anywhere; }
+
+/* o que o orquestrador aguarda de fora */
+.orq-espera > div { display: flex; align-items: center; gap: 9px; padding: 6px 8px; }
+.orq-espera .orq-trab-ic { width: 18px; }
+.orq-espera .orq-trab-texto b { overflow-wrap: anywhere; }
+.orq-espera-link { flex-shrink: 0; color: var(--texto-3); display: grid; place-items: center; padding: 3px; }
+.orq-espera-link:hover { color: var(--texto); }
+.orq-espera-barra { display: block; height: 3px; margin: 0 8px 5px 35px; border-radius: 9px; background: var(--borda); overflow: hidden; }
+.orq-espera-barra em { display: block; height: 100%; background: var(--t-orange); }
+.orq-trab-mais .orq-trab-antes { color: var(--texto-3); font-size: 11.5px; }

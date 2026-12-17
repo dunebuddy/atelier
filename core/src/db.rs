@@ -424,6 +424,8 @@ const MIGRACOES: &[&str] = &[
     CREATE INDEX conversa_tarefas_pai ON conversa_tarefas (pai_id);
     CREATE INDEX conversa_tarefas_conversa ON conversa_tarefas (conversa_id);
     "#,
+    // 20 — o título de uma tarefa da equipe muda quando o trabalho dela muda; os de antes ficam aqui (lista em JSON).
+    "ALTER TABLE conversa_tarefas ADD COLUMN titulos TEXT NOT NULL DEFAULT '[]';",
 ];
 
 // ---------- relações ----------

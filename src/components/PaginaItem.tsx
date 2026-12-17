@@ -13,6 +13,7 @@ import { abrirCodigo, ComMencoes } from "./Mencoes";
 import { abrirTerminalEmbutido, MenuPasta } from "./MenuPasta";
 import { ListaCurta, Relacoes } from "./Relacoes";
 import { Arquivos, trazerArquivos, trazerArquivosInteiros } from "./Arquivos";
+import { pontoDoArraste } from "../soltar";
 import { abrirExplorador } from "./Explorador";
 import { Popover, usePopover } from "./Popover";
 import { AdicionarProp, BotaoAdicionarProp, MenuProp } from "./Propriedades";
@@ -21,6 +22,7 @@ import { IconeEspecie, valorDe, ValorProp } from "./Valor";
 // pesados e nem sempre na tela: só carregam quando aparecem pela primeira vez
 const Editor = lazy(() => import("./Editor").then((m) => ({ default: m.Editor })));
 import type { DocComPasta, InserirArquivos } from "./Editor";
+import { menuDe } from "../menuContexto";
 const Exportar = lazy(() => import("./Exportar").then((m) => ({ default: m.Exportar })));
 
 export function PaginaItem({
@@ -81,15 +83,16 @@ export function PaginaItem({
           // o evento chega em todas as páginas montadas: só a que está à vista recebe o arquivo
           if (!visivelRef.current) { setArrastando(false); return; }
           const p = ev.payload;
-          if (p.type === "enter" || p.type === "over") setArrastando(true);
+          // em cima de uma conversa o arquivo é dela: a página não se oferece nem copia
+          const ponto = p.type === "leave" ? undefined : pontoDoArraste(p.position);
+          const naConversa = !!ponto && !!document.elementFromPoint(ponto.x, ponto.y)?.closest(".cv-chat");
+          if (p.type === "enter" || p.type === "over") setArrastando(!naConversa);
           else if (p.type === "leave") setArrastando(false);
           else if (p.type === "drop") {
             setArrastando(false);
             const it = itemRef.current;
-            if (!it) return;
+            if (!it || naConversa) return;
             // com as duas metades à vista, só a página onde soltou recebe
-            const dpr = window.devicePixelRatio || 1;
-            const ponto = p.position ? { x: p.position.x / dpr, y: p.position.y / dpr } : undefined;
             const el = ponto ? document.elementFromPoint(ponto.x, ponto.y) : null;
             if (el && el.closest(".pagina") && raizRef.current && !raizRef.current.contains(el)) return;
             try {
@@ -232,6 +235,7 @@ export function PaginaItem({
         onPointerDown={fora ? undefined : pegarProp(p)}
         title={fora ? undefined : "Clique: opções · arraste para mudar a ordem (vale para o tipo todo)"}
         onClick={(e) => { if (!acabouDeArrastar.current) setMenuProp({ ancora: e.currentTarget, prop: p }); }}
+        onContextMenu={(e) => { e.preventDefault(); setMenuProp({ ancora: e.currentTarget, prop: p }); }}
       >
         <IconeEspecie especie={p.especie} /> {p.nome}
       </div>
@@ -606,6 +610,12 @@ function NotaLinha({ nota, ir, aoMudar, aoHistorico }: { nota: Nota; ir: (r: Rot
   const [texto, setTexto] = useState(nota.texto);
   const [apagar, setApagar] = useState(false);
   const agente = AGENTES.has(nota.autor);
+  const editar = () => { setTexto(nota.texto); setEditando(true); };
+  const paraLixeira = async () => {
+    await api.apagarNota(nota.id).catch(falhou);
+    avisar("Anotação na lixeira.", async () => { await api.restaurarNota(nota.id); aoMudar(); });
+    aoMudar();
+  };
 
   const gravar = async () => {
     if (!texto.trim() || texto.trim() === nota.texto) return setEditando(false);
@@ -619,7 +629,11 @@ function NotaLinha({ nota, ir, aoMudar, aoHistorico }: { nota: Nota; ir: (r: Rot
   };
 
   return (
-    <div className="nota">
+    <div className="nota" onContextMenu={editando ? undefined : menuDe(() => [
+      { rotulo: "Editar", icone: <Pencil size={14} />, ao: editar },
+      !!nota.editado_em && { rotulo: "Ver versões anteriores", icone: <History size={14} />, ao: aoHistorico },
+      { rotulo: "Mover para a lixeira", icone: <Trash2 size={14} />, perigo: true, confirmar: "Clique de novo: vai para a lixeira", ao: paraLixeira },
+    ])}>
       <span className={`nota-ponto${agente ? " claude" : ""}`} />
       <div style={{ minWidth: 0 }}>
         <div className="nota-cabeca">
@@ -630,15 +644,13 @@ function NotaLinha({ nota, ir, aoMudar, aoHistorico }: { nota: Nota; ir: (r: Rot
           )}
           {!editando && (
             <span className="nota-acoes">
-              <button className="mini-acao" title="Editar" onClick={() => { setTexto(nota.texto); setEditando(true); }}><Pencil size={12} /></button>
+              <button className="mini-acao" title="Editar" onClick={editar}><Pencil size={12} /></button>
               <button
                 className={`mini-acao${apagar ? " perigo" : ""}`}
                 title={apagar ? "Clique de novo: vai para a lixeira" : "Mover para a lixeira"}
                 onClick={async () => {
                   if (!apagar) { setApagar(true); window.setTimeout(() => setApagar(false), 3000); return; }
-                  await api.apagarNota(nota.id).catch(falhou);
-                  avisar("Anotação na lixeira.", async () => { await api.restaurarNota(nota.id); aoMudar(); });
-                  aoMudar();
+                  await paraLixeira();
                 }}
               >
                 <Trash2 size={12} />

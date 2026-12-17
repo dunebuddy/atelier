@@ -570,7 +570,7 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
             onFocusCapture={() => { if (m.ativa !== j.id || estado.foco !== mi) mudar((s) => P.ativar(s, mi, j.id)); }}
           >
             {l.cabeca && m.janelas.length > 1 && (
-              <div className="janela-cabeca" onPointerDown={pegar(j)} onDoubleClick={() => mudar((s) => P.alternarExpandida(P.ativar(s, mi, j.id), j.id))}>
+              <div className="janela-cabeca" onPointerDown={pegar(j)} onContextMenu={(e) => { e.preventDefault(); setMenu({ ancora: e.currentTarget, id: j.id, mi }); }} onDoubleClick={() => mudar((s) => P.alternarExpandida(P.ativar(s, mi, j.id), j.id))}>
                 <IconeJanela j={j} />
                 <span className="aba-rotulo">{j.titulo ?? "…"}</span>
                 {j.fixada && <button className="btn-icone mini" title="Fixada. Clique para tirar o alfinete" onClick={() => mudar((s) => P.alternarFixada(s, j.id))}><Pin size={12} /></button>}

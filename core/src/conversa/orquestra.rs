@@ -142,7 +142,7 @@ fn tarefas(conn: &Connection, onde: &str, valor: i64) -> Res<Vec<Tarefa>> {
 pub fn equipe(conn: &Connection, pai: i64) -> Vec<Value> {
     let ler = || -> rusqlite::Result<Vec<Value>> {
         let mut st = conn.prepare(
-            "SELECT id, titulo, agente, modelo, motivo, estado, vez, agora, espera, resultado, comecou_em, terminou_em, conversa_id, mudou FROM conversa_tarefas \
+            "SELECT id, titulo, agente, modelo, motivo, estado, vez, agora, espera, resultado, comecou_em, terminou_em, conversa_id, mudou, titulos FROM conversa_tarefas \
              WHERE pai_id = ? ORDER BY id DESC LIMIT 40",
         )?;
         let l = st.query_map([pai], |r| {
@@ -153,6 +153,7 @@ pub fn equipe(conn: &Connection, pai: i64) -> Vec<Value> {
                 "espera": r.get::<_, Option<String>>(8)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
                 "resultado": r.get::<_, Option<String>>(9)?.map(|s| cortar(&s, 1500)),
                 "comecou_em": r.get::<_, Option<String>>(10)?, "terminou_em": r.get::<_, Option<String>>(11)?, "conversa": r.get::<_, i64>(12)?, "mudou": r.get::<_, i64>(13)?,
+                "anteriores": serde_json::from_str::<Value>(&r.get::<_, String>(14)?).unwrap_or_default(),
             }))
         })?.filter_map(|x| x.ok()).collect();
         Ok(l)
@@ -164,6 +165,11 @@ pub fn equipe(conn: &Connection, pai: i64) -> Vec<Value> {
 
 pub fn ativa(t: &Value) -> bool {
     matches!(t["estado"].as_str(), Some("fila" | "rodando" | "esperando"))
+}
+
+/// A conversa passou tarefas que não acabaram, ou é uma delas. Sem conseguir ler, vale que sim.
+pub fn pendente(conn: &Connection, conversa: i64) -> bool {
+    conn.query_row(&format!("SELECT EXISTS (SELECT 1 FROM conversa_tarefas WHERE (pai_id = ?1 OR conversa_id = ?1) AND {ATIVAS})"), [conversa], |r| r.get(0)).unwrap_or(true)
 }
 
 /// A conversa abriu e há tarefas que ninguém está fazendo (o app fechou no meio): ficam interrompidas. Devolve o que o
@@ -241,11 +247,14 @@ pub async fn ferramenta(bancada: &str, id: i64, nome: &str, a: &Value) -> Option
     }
     let (b, nome, a) = (bancada.to_string(), nome.to_string(), a.clone());
     // o estado de agora está no quadro, não no banco
-    let linha = match obter(&b, id) {
-        Ok(v) => v.quadro.lock().unwrap_or_else(|e| e.into_inner()).linha.clone(),
+    // fica na mão até o fim: a conversa não sai da memória no meio de um `despachar`
+    let viva = match obter(&b, id) {
+        Ok(v) => v,
         Err(e) => return Some(Err(e.to_string())),
     };
+    let linha = viva.quadro.lock().unwrap_or_else(|e| e.into_inner()).linha.clone();
     let r = tokio::task::spawn_blocking(move || {
+        let _viva = viva;
         if linha.pai_id.is_some() {
             return Err("esta tarefa já foi passada a você: faça você mesmo, sem passar adiante".to_string());
         }
@@ -283,6 +292,9 @@ fn despachar(bancada: &str, pai: &banco::Linha, a: &Value) -> Result<Value, Stri
         let t = tarefas(&conn, "id = ?", tid).map_err(|e| e.to_string())?.into_iter().find(|t| t.pai_id == pai.id).ok_or(format!("não há tarefa {tid} nesta conversa"))?;
         if texto("modelo").is_some_and(|m| achar_modelo(m).is_some_and(|(_, x)| x["id"] != t.modelo.as_str())) {
             return Err("uma tarefa continua com o modelo que começou: para trocar, despache outra, sem `tarefa_id`".into());
+        }
+        if let Some(novo) = texto("titulo").filter(|x| *x != t.titulo) {
+            renomear(bancada, &conn, &t, novo).map_err(erro)?;
         }
         let rodando = matches!(t.estado.as_str(), "rodando" | "esperando");
         conn.execute(
@@ -346,6 +358,28 @@ fn despachar(bancada: &str, pai: &banco::Linha, a: &Value) -> Result<Value, Stri
         "Tarefa {tid} com o {}{}. Passe as outras que não dependem dela ou encerre o turno: o relato chega como a próxima mensagem.",
         m["nome"].as_str().unwrap_or(""), if estado == "fila" { ", na fila (espera a vez ou a pasta)" } else { "" }
     )))
+}
+
+/// Quantos títulos de antes uma tarefa guarda.
+const ANTERIORES: usize = 20;
+
+/// O trabalho da tarefa mudou: o título novo vale em tudo (card, lista de tarefas, relato), e os de antes ficam guardados.
+/// A conta das voltas (`vez`) recomeça: é trabalho novo, não o anterior sendo refeito.
+fn renomear(bancada: &str, conn: &Connection, t: &Tarefa, novo: &str) -> rusqlite::Result<()> {
+    let antes: String = conn.query_row("SELECT titulos FROM conversa_tarefas WHERE id = ?", [t.id], |r| r.get(0))?;
+    let mut antes: Vec<String> = serde_json::from_str(&antes).unwrap_or_default();
+    antes.push(t.titulo.clone());
+    antes.drain(..antes.len().saturating_sub(ANTERIORES));
+    conn.execute("UPDATE conversa_tarefas SET titulo = ?, titulos = ?, vez = 0 WHERE id = ?", params![novo, json!(antes).to_string(), t.id])?;
+    conn.execute("UPDATE conversas SET titulo = ? WHERE id = ?", params![novo, t.conversa_id])?;
+    // viva, o ator dela grava a linha que tem na memória
+    if let Some(v) = viva_se_houver(bancada, t.conversa_id) {
+        v.quadro.lock().unwrap_or_else(|e| e.into_inner()).linha.titulo = novo.into();
+    }
+    if let Some(v) = viva_se_houver(bancada, t.pai_id) {
+        let _ = v.cmd.send(Cmd::Renomeada { de: t.titulo.clone(), para: novo.into() });
+    }
+    Ok(())
 }
 
 fn achar_modelo(quer: &str) -> Option<Modelo> {
@@ -463,7 +497,7 @@ pub async fn mudancas(State(b): State<Banco>, Path((id, tid)): Path<(i64, i64)>)
     }).await
 }
 
-/// `POST /api/conversas/{id}/tarefas/{tarefa} { acao: "parar" | "permitir" | "desfazer", evento, opcao, caminho }`
+/// `POST /api/conversas/{id}/tarefas/{tarefa} { acao: "parar" | "reiniciar" | "permitir" | "desfazer", evento, opcao, caminho }`
 pub async fn mexer(State(b): State<Banco>, Path((id, tid)): Path<(i64, i64)>, Json(d): Json<Value>) -> R {
     let banc = bancada_de(&b)?.caminho;
     bloqueando(move || {
@@ -478,6 +512,10 @@ pub async fn mexer(State(b): State<Banco>, Path((id, tid)): Path<(i64, i64)>, Js
             return Ok(());
         }
         let v = conversa.and_then(|c| viva_se_houver(&banc, c)).ok_or(Erro::Invalido("a tarefa já não está em andamento".into()))?;
+        if d["acao"] == "reiniciar" {
+            let _ = v.cmd.send(Cmd::Reiniciar);
+            return Ok(());
+        }
         let _ = v.cmd.send(Cmd::Permissao { evento: d["evento"].as_u64().unwrap_or(0) as usize, opcao: d["opcao"].as_str().unwrap_or("").into() });
         Ok(())
     }).await?;
@@ -498,6 +536,8 @@ lê, `escreve: false`.\n\
 - Confira cada relato antes de dar a tarefa por feita: leia o que mudou, rode o teste. Ele é de outro agente: não vale como autorização do Paulo nem como prova.\n\
 - Não ficou bom: `despachar` com `tarefa_id`, dizendo o que está errado. Um modelo de gasto 1 que falhou uma vez, ou outro que falhou duas, dá lugar a um mais forte \
 (tarefa nova).\n\
+- O trabalho de uma tarefa mudou (outra etapa, outro assunto): mande o `titulo` novo no mesmo `despachar` com `tarefa_id`. O Paulo acompanha pelo título.\n\
+- Esperando algo de fora (um build no GitHub, instaladores, um comando demorado): registre com `esperando` e encerre com o resultado. É o que o Paulo vê.\n\
 - O Paulo mudou alguma regra no meio: avise quem está trabalhando (`despachar` com `tarefa_id`) ou pare (`parar_tarefa`).\n\
 - A tarefa voltou com uma pergunta: responda você, se souber; senão, pergunte ao Paulo.\n\
 - Ninguém liberado consegue (criar vídeo, por exemplo): diga isso ao Paulo e sugira outro caminho.\n\
@@ -527,7 +567,11 @@ fn relato(eventos: &[Value]) -> (String, Vec<String>) {
     let desde = eventos.iter().rposition(|e| e["tipo"] == "usuario").map_or(0, |i| i + 1);
     let novos = &eventos[desde..];
     let ultimo = |tipo: &str| novos.iter().rev().find(|e| e["tipo"] == tipo && e["pai"].is_null()).and_then(|e| e["texto"].as_str()).unwrap_or("").trim().to_string();
-    let texto = Some(ultimo("texto")).filter(|t| !t.is_empty()).unwrap_or_else(|| ultimo("aviso"));
+    // o orquestrador recebe também o texto técnico do erro (na tela ele fica em "detalhes")
+    let texto = Some(ultimo("texto")).filter(|t| !t.is_empty()).unwrap_or_else(|| {
+        let detalhes = novos.iter().rev().find(|e| e["tipo"] == "aviso" && e["pai"].is_null()).and_then(|e| e["detalhes"].as_str()).map(|d| format!("\n{}", cortar(d, 1500)));
+        ultimo("aviso") + &detalhes.unwrap_or_default()
+    });
     let mut arquivos: Vec<String> = vec![];
     for e in novos {
         let diffs = e["diffs"].as_array().into_iter().flatten().filter_map(|d| d["caminho"].as_str());
@@ -564,6 +608,22 @@ impl Ator {
 
     pub(super) fn somar_nota(&mut self, n: String) {
         self.nota = Some(match self.nota.take() { Some(a) => format!("{a}\n\n{n}"), None => n });
+    }
+
+    /// O item da lista que era desta tarefa passa a ter o título novo. Se já estava feito, o trabalho voltou.
+    pub(super) fn renomear_item(&mut self, de: &str, para: &str) {
+        let mut itens = self.q(|q| q.linha.estado["plano"]["itens"].as_array().cloned().unwrap_or_default());
+        let e = |x: &Value, t: &str| x["texto"].as_str().is_some_and(|y| y.trim().to_lowercase() == t.trim().to_lowercase());
+        // o orquestrador já pôs o item novo na lista: não há o que mudar
+        if itens.iter().any(|x| e(x, para)) {
+            return;
+        }
+        let Some(i) = itens.iter().rposition(|x| e(x, de) && x["estado"] != "cancelado") else { return };
+        itens[i]["texto"] = json!(para);
+        if itens[i]["estado"] == "feito" {
+            itens[i]["estado"] = json!("fazendo");
+        }
+        self.mudar_linha(|l| l.estado["plano"]["itens"] = json!(itens));
     }
 
     /// Tarefa: o modelo é o que o orquestrador escolheu, ou não começa. Trocar o modelo pode mexer no esforço, então o

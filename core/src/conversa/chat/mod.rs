@@ -13,8 +13,8 @@ pub mod rotas;
 mod tela;
 mod texto;
 
-pub use chamar::{conversa_apagada, conversa_arquivada, do_chat, Licenca, NoAtor, Pedido};
-pub use tela::{agente_mudou, bancadas_mudaram};
+pub use chamar::{conversa_apagada, conversa_arquivada, do_chat, pendente, Licenca, NoAtor, Pedido};
+pub use tela::{agente_mudou, bancadas_mudaram, pergunta_aberta};
 
 /// Os endereços levam o nome da bancada, que vem da configuração: os testes não leem a do Paulo.
 #[cfg(test)]

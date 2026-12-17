@@ -279,6 +279,12 @@
 .cv-bloco .cv-aviso { align-self: flex-start; margin-left: 29px; border-radius: 8px; }
 .cv-aviso.erro { color: var(--t-red); background: color-mix(in srgb, var(--t-red) 10%, transparent); }
 .cv-aviso.aviso { color: var(--t-yellow); background: color-mix(in srgb, var(--t-yellow) 12%, transparent); }
+.cv-aviso.cv-aviso-cartao { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; border-radius: 10px; padding: 8px 12px; }
+.cv-aviso-cartao details { align-self: stretch; }
+.cv-aviso-cartao summary { cursor: pointer; color: var(--texto-3); }
+.cv-aviso-cartao pre { margin: 6px 0; padding: 8px; max-height: 220px; overflow: auto; border-radius: 8px; background: var(--bg-elev); color: var(--texto-2); font-size: 11.5px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.cv-aviso-botao { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 7px; border: 1px solid var(--borda-forte); background: var(--bg-elev); color: var(--texto); font-size: 12px; }
+.cv-aviso-botao:hover { border-color: var(--acento); }
 
 .cv-componente { margin-left: 29px; display: flex; flex-direction: column; gap: 6px; }
 .cv-openui { border-radius: 12px; }
@@ -686,3 +692,8 @@
 .cv-veu { position: absolute; inset: 0; z-index: 29; background: rgb(0 0 0 / .25); }
 /* sem a barra do lado, a faixa da equipe já diz isso em cima da caixa */
 .cv-tela:not(.largo) .cv-espera-equipe { display: none; }
+
+/* arquivo arrastado por cima: a conversa inteira recebe (soltar.ts) */
+.cv-chat[data-soltando] { position: relative; }
+.cv-chat[data-soltando]::after { content: "Solte para anexar"; position: absolute; inset: 8px; z-index: 40; display: flex; align-items: center; justify-content: center; border: 2px dashed var(--acento); border-radius: 14px; background: color-mix(in srgb, var(--bg) 85%, var(--acento)); color: var(--texto); font-weight: 600; pointer-events: none; }
+.arq-fantasma { position: fixed; top: 0; left: 0; z-index: 1000; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 3px 9px; border: 1px solid var(--borda-forte); border-radius: 7px; background: var(--bg-elev); box-shadow: var(--sombra); font-size: 12px; pointer-events: none; }

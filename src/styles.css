@@ -614,6 +614,10 @@ body.redimensionando-v, body.redimensionando-v * { cursor: ns-resize !important;
 .menu-item:hover, .menu-item.foco { background: var(--hover); }
 .menu-item .dir { margin-left: auto; color: var(--texto-3); display: grid; }
 .menu-sep { height: 1px; background: var(--borda); margin: 5px 2px; }
+/* o menu do botão direito fica acima de tudo (janelas, avisos, imagem em tela cheia) */
+.popover.menu-contexto { z-index: 1100; min-width: 190px; max-height: calc(100vh - 16px); overflow-y: auto; }
+.menu-contexto .menu-item.perigo { color: var(--t-red); }
+.menu-contexto .menu-item:disabled { opacity: .4; cursor: default; background: none; }
 .menu-rotulo { font-size: 10.5px; color: var(--texto-3); padding: 6px 8px 3px; font-weight: 650; text-transform: uppercase; letter-spacing: .07em; }
 .popover .campo { margin-bottom: 4px; }
 

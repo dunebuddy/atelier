@@ -11,6 +11,8 @@ import { colarEspecial, imagemEscondida } from "../colar";
 import { fonteEmbutidaPronta, lerFonteTerminal, pilhaDeFontes } from "../fonteTerminal";
 import { abrirLinkDoTerminal } from "../linkTerminal";
 import { falhou } from "../ui";
+import { colar, itensDoLink, menuDe } from "../menuContexto";
+import { abrirNoNavegador } from "./Site";
 
 // O terminal em si (xterm ligado ao processo pelo WebSocket). Fica num arquivo à parte para ser carregado só quando
 // o primeiro terminal abre (ver TerminalJanela em Terminal.tsx).
@@ -35,6 +37,9 @@ export function TerminalXterm({ aba, visivel }: { aba: Aba; visivel: boolean; ao
   // o teclado vem para cá quando o terminal nasce ou reaparece na janela ativa (senão fica no botão que o abriu e o
   // que se digita se perde)
   const focar = useRef<() => void>(() => {});
+  // para o botão direito: o terminal e o link (marcado pelo programa) que está embaixo do mouse
+  const terminal = useRef<XTerm | null>(null);
+  const linkSob = useRef<string | null>(null);
   // o xterm só nasce quando a aba aparece pela primeira vez (criado escondido, sem tamanho, ele quebra)
   const [pronto, setPronto] = useState(false);
   useEffect(() => {
@@ -50,7 +55,11 @@ export function TerminalXterm({ aba, visivel }: { aba: Aba; visivel: boolean; ao
       fontSize: lerFonteTerminal().tamanho,
       cursorBlink: true,
       // Ctrl+clique em link: a pergunta é do atelier (com "não perguntar mais"), não o confirm do navegador
-      linkHandler: { activate: (_e, uri) => abrirLinkDoTerminal(uri) },
+      linkHandler: {
+        activate: (e, uri) => { if (e.button !== 2) abrirLinkDoTerminal(uri); },
+        hover: (_e, uri) => { linkSob.current = uri; },
+        leave: () => { linkSob.current = null; },
+      },
       allowProposedApi: true,
       // do outro lado está o ConPTY do Windows: sem isto, ao ganhar linhas o xterm puxa o histórico para a tela e o
       // ConPTY acha que elas estão vazias; o redesenho seguinte do agente sai com palavra comida e quebra fora do lugar
@@ -67,6 +76,7 @@ export function TerminalXterm({ aba, visivel }: { aba: Aba; visivel: boolean; ao
     // quantas colunas cada caractere ocupa, igual ao outro lado (ver larguras.ts); a saída só é escrita depois disso
     const larguras = usarLarguras(term);
     term.open(caixa.current!);
+    terminal.current = term;
     try { fit.fit(); } catch { /* ainda sem tamanho */ }
     focar.current = () => { if (!morto && caixa.current?.closest(".janela.ativa")) term.focus(); };
     focar.current();
@@ -192,6 +202,7 @@ export function TerminalXterm({ aba, visivel }: { aba: Aba; visivel: boolean; ao
 
     return () => {
       morto = true;
+      terminal.current = null;
       clearTimeout(espera);
       obs.disconnect();
       window.removeEventListener("atelier:fonte-terminal", novaFonte);
@@ -211,5 +222,23 @@ export function TerminalXterm({ aba, visivel }: { aba: Aba; visivel: boolean; ao
   }, [visivel]);
 
   // pôr o foco no terminal é ir até o agente: sai da fila da barra de status na hora, sem precisar clicar na pílula
-  return <div className="pt-term" ref={caixa} data-sessao={aba.id} onFocus={() => atender([aba.id])} style={{ display: visivel ? "block" : "none" }} />;
+  // o terminal tem a própria seleção e o próprio colar: o menu é todo dele
+  const menu = menuDe(() => {
+    const term = terminal.current;
+    if (!term) return [];
+    const link = linkSob.current;
+    return [
+      ...(link ? [...itensDoLink(link, () => abrirNoNavegador(link)), "sep" as const] : []),
+      { rotulo: "Copiar", desligado: !term.hasSelection(), ao: () => navigator.clipboard.writeText(term.getSelection()) },
+      { rotulo: "Colar", ao: () => {
+        term.focus();
+        // o xterm deixa a seleção na caixinha escondida no botão direito: vazia, o colar não se mistura com ela
+        if (term.textarea) term.textarea.value = "";
+        return colar();
+      } },
+      { rotulo: "Selecionar tudo", ao: () => term.selectAll() },
+    ];
+  }, { noCampo: true, sozinho: true });
+
+  return <div className="pt-term" ref={caixa} data-sessao={aba.id} onFocus={() => atender([aba.id])} onContextMenu={menu} style={{ display: visivel ? "block" : "none" }} />;
 }

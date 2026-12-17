@@ -140,7 +140,8 @@
   }
 
   function aoSoltar(e) {
-    if (e && nosso(e.target)) return;
+    // o botão direito só abre o menu
+    if (e && (nosso(e.target) || e.button === 2)) return;
     setTimeout(function () {
       var s = window.getSelection();
       if (!s || s.isCollapsed || !s.rangeCount) return;
@@ -340,7 +341,7 @@
     botao.addEventListener("click", function (e) { e.preventDefault(); enviar(); });
     // clicar fora fecha a caixa (se não escreveu nada) e a dica presa
     document.addEventListener("mousedown", function (e) {
-      if (nosso(e.target)) return;
+      if (nosso(e.target) || e.button === 2) return;
       if (caixa.style.display !== "none" && !campo.value.trim()) fecharCaixa();
       if (dicaPresa) fecharDica();
     });

@@ -7,6 +7,8 @@ import {
   acrescentarOpcao, api, ConfigProp, Cor, corAleatoria, LISTAVEIS, Especie, Esquema, Item, Link as LinkItem, Opcao, opcoesDe, Propriedade, Props, propsDoTipo, Valor,
  linkDoMolde, abrirNoNavegador } from "../api";
 import { abrir } from "../ui";
+import { itensDoCodigo, itensDoDocumento } from "../menus";
+import { itensDoLink, menuDe } from "../menuContexto";
 import { Estrela, MarcaFavorito, useFavorito } from "./Estrela";
 import { lembrarResumo, useResumos } from "../resumos";
 import { Popover, usePopover } from "./Popover";
@@ -190,9 +192,12 @@ export function ValorProp({
         );
       }
       // Ctrl+clique num link abre em vez de editar
+      const endereco = link ?? (typeof valor !== "string" || !valor ? null : prop.especie === "url" ? valor
+        : prop.especie === "email" ? `mailto:${valor}` : prop.especie === "telefone" ? `tel:${valor.replace(/[^\d+]/g, "")}` : null);
       return (
         <div
           className={classe}
+          onContextMenu={endereco ? menuDe(() => itensDoLink(link || prop.especie === "url" ? endereco : String(valor), () => abrirNoNavegador(endereco))) : undefined}
           title={[
             linhaUnica && valor != null && valor !== "" ? textoSimples(valor, prop) : "",
             ["url", "email", "telefone"].includes(prop.especie) && valor ? "Ctrl+clique para abrir" : "",
@@ -322,7 +327,7 @@ function ValorLinks({ valor, aoMudar, classe, linhaUnica }: { valor: Valor | und
             {lista.map((l, i) => {
               const f = ferramentaDo(l.url);
               return (
-                <span key={i} className="link-chip" title={l.url}>
+                <span key={i} className="link-chip" title={l.url} onContextMenu={menuDe(() => itensDoLink(l.url, () => abrirNoNavegador(l.url)))}>
                   <button onClick={(e) => { e.stopPropagation(); abrirNoNavegador(l.url); }}>
                     <span className={`selo cor-${f.cor}`}>{f.nome}</span>
                     <span className="link-rotulo">{l.rotulo ?? l.url.replace(/^https?:\/\//, "")}</span>
@@ -493,7 +498,14 @@ export function ChipItem({ esquema, r, codigo, remover, comStatus }: {
     }
   }
   return (
-    <span className={`rel-chip${r?.na_lixeira ? " na-lixeira" : ""}`}>
+    <span
+      className={`rel-chip${r?.na_lixeira ? " na-lixeira" : ""}`}
+      onContextMenu={menuDe(() => [
+        ...(r ? itensDoDocumento(esquema, { ...r, favorito }, { aoFavorito: setFavorito }) : codigo ? itensDoCodigo(codigo) : []),
+        "sep",
+        !!remover && { rotulo: "Desligar", icone: <X size={14} />, ao: remover },
+      ])}
+    >
       <button
         onClick={(e) => { e.stopPropagation(); if (r) abrir({ v: "item", id: r.id }, e.ctrlKey || e.metaKey); }}
         onAuxClick={(e) => { if (e.button === 1 && r) { e.preventDefault(); abrir({ v: "item", id: r.id }, true); } }}

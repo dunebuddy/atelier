@@ -5,6 +5,8 @@ import { Play, Save, Table2, Trash2 } from "lucide-react";
 import { api, Esquema } from "../api";
 import { abrir, avisar, falhou } from "../ui";
 import { abrirCodigo } from "./Mencoes";
+import { menuDe } from "../menuContexto";
+import { itensDoCodigo } from "../menus";
 
 export interface Consulta { id: number; nome: string; sql: string; atualizado_em: string }
 
@@ -122,7 +124,7 @@ export function PaginaConsulta({ id, esquema, aoMudarConsultas, criarVisao }: {
                     {l.map((v, j) => (
                       <td key={j}>
                         {j === colCodigo && typeof v === "string" ? (
-                          <button className="lista-abrir" title="Abrir (Ctrl+clique: ao lado)" onClick={(e) => abrirPorCodigo(v, e.ctrlKey || e.metaKey)}>#{v}</button>
+                          <button className="lista-abrir" title="Abrir (Ctrl+clique: ao lado)" onClick={(e) => abrirPorCodigo(v, e.ctrlKey || e.metaKey)} onContextMenu={menuDe(() => itensDoCodigo(v))}>#{v}</button>
                         ) : celula(v)}
                       </td>
                     ))}

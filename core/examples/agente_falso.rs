@@ -3,7 +3,9 @@
 //!
 //! Faz o que o Paulo manda entre chaves na mensagem, nesta ordem: `{{pede}}` (uma permissão), `{{plano TEXTO}}` (aprovar o plano), `{{demora 2}}` (segundos),
 //! `{{erro}}`, `{{cai}}`, `{{antes TEXTO}}` (uma mensagem no meio), `{{falar ONDE | ASSUNTO | TEXTO}}`, `{{pergunta TEXTO | A | B}}`
-//! e `{{diz TEXTO}}`; `{{lento 60}}`: daí em diante, todo turno demora isto. `{{surdo}}`: depois deste pedido, não ouve mais nada. Numa pasta com o arquivo `nao-abre`, cai ao abrir.
+//! e `{{diz TEXTO}}`; `{{lento 60}}`: daí em diante, todo turno demora isto. `{{surdo}}`: depois deste pedido, não ouve mais nada; `{{mcp NOME}}`: avisa que o servidor MCP não
+//! ligou, como o adaptador do Codex. Numa pasta com o arquivo `nao-abre`, cai ao abrir (e o que houver nele vai para a
+//! saída de erro); com `sem-retomar`, recusa retomar a sessão. Cada sessão aberta anota o processo (`pid`).
 //! Sem `diz`, responde "entendido", ou o que `{{sempre TEXTO}}` mandou responder daí em diante. O que recebe e
 //! o que as ferramentas devolvem vai para `FALSO_LOG/<pasta em que trabalha>/<conversa>.jsonl`.
 
@@ -125,6 +127,12 @@ impl Falso {
         if mandou("cai").is_some() {
             std::process::exit(3);
         }
+        if let Some(n) = mandou("mcp") {
+            mandar(json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": p["sessionId"], "update": {
+                "sessionUpdate": "tool_call", "toolCallId": format!("mcp_startup.{n}.1"), "title": format!("mcp__{n}__startup"), "kind": "other", "status": "failed",
+                "content": [{ "type": "content", "content": { "type": "text", "text": "handshake failed: connection closed" } }],
+            } } }));
+        }
         if let Some(t) = mandou("antes") {
             self.dizer(&p["sessionId"], t);
             // o atelier lê as falas e as ferramentas por caminhos diferentes
@@ -147,8 +155,8 @@ fn main() {
     if std::env::args().len() > 1 {
         return;
     }
-    if std::path::Path::new("nao-abre").exists() {
-        eprintln!("banco de sessões de outra versão");
+    if let Ok(t) = std::fs::read_to_string("nao-abre") {
+        eprintln!("{}", if t.is_empty() { "banco de sessões de outra versão" } else { &t });
         std::process::exit(1);
     }
     let (tx, entrada) = channel();
@@ -170,6 +178,9 @@ fn main() {
         let (id, p) = (&m["id"], &m["params"]);
         match m["method"].as_str().unwrap_or("") {
             "initialize" => responder(id, json!({ "protocolVersion": 1, "agentCapabilities": { "sessionCapabilities": { "resume": {} } } })),
+            "session/resume" if std::path::Path::new("sem-retomar").exists() => {
+                mandar(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32002, "message": "sessão não encontrada" } }));
+            }
             abriu @ ("session/new" | "session/resume") => {
                 if let Some(c) = p["mcpServers"][0]["args"][1].as_str() {
                     eu.conversa = c.into();
@@ -177,6 +188,7 @@ fn main() {
                 eu.mcp = p["mcpServers"][0]["env"].clone();
                 eu.pasta = std::path::Path::new(p["cwd"].as_str().unwrap_or("")).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                 eu.anotar(&abriu[8..], p["sessionId"].as_str().unwrap_or(""));
+                eu.anotar("pid", &std::process::id().to_string());
                 let modos: Vec<Value> = ["default", "plan", "bypassPermissions"].iter().map(|m| json!({ "id": m, "name": m })).collect();
                 responder(id, json!({
                     "sessionId": p["sessionId"].as_str().map(String::from).unwrap_or(format!("falsa-{}", eu.conversa)),

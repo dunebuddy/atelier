@@ -1,3 +1,7 @@
+mod teclas;
+#[cfg(windows)]
+mod teclas_windows;
+
 use atelier_core::{api, bancada};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -42,9 +46,14 @@ fn preparar_janela(janela: &tauri::WebviewWindow) {
     #[cfg(windows)]
     ajustar_janela(janela);
     #[cfg(target_os = "linux")]
-    microfone_linux(janela);
+    {
+        microfone_linux(janela);
+        menu_linux(janela);
+    }
     #[cfg(target_os = "macos")]
     let _ = janela;
+    // os atalhos do atelier com o foco num site
+    teclas::ligar(janela);
 }
 
 /// O microfone (ditado) no Linux: o WebKitGTK vem com a captura de mídia desligada e, sem ninguém responder ao
@@ -98,6 +107,59 @@ fn microfone_linux(janela: &tauri::WebviewWindow) {
     });
 }
 
+/// O botão direito no Linux: a tela barra o menu do navegador e mostra o do atelier. O que ela não alcança (um site de
+/// outra origem aberto numa aba) cai aqui: ficam só copiar, colar e afins, em português; nada de voltar, parar ou
+/// recarregar (recarregaria o atelier inteiro). Sem nada disso, não aparece menu.
+#[cfg(target_os = "linux")]
+fn menu_linux(janela: &tauri::WebviewWindow) {
+    let _ = janela.with_webview(|w| {
+        use webkit2gtk::{ContextMenuAction as Acao, ContextMenuExt, ContextMenuItem, ContextMenuItemExt, WebViewExt};
+        w.inner().connect_context_menu(|_, menu, _, _| {
+            let ficam: Vec<(Acao, &str)> = menu
+                .items()
+                .iter()
+                .filter_map(|i| {
+                    let acao = i.stock_action();
+                    let rotulo = match acao {
+                        Acao::Cut => "Recortar",
+                        Acao::Copy => "Copiar",
+                        Acao::Paste => "Colar",
+                        Acao::SelectAll => "Selecionar tudo",
+                        Acao::CopyLinkToClipboard => "Copiar o endereço",
+                        Acao::CopyImageToClipboard => "Copiar imagem",
+                        _ => return None,
+                    };
+                    Some((acao, rotulo))
+                })
+                .collect();
+            menu.remove_all();
+            for (acao, rotulo) in &ficam {
+                menu.append(&ContextMenuItem::from_stock_action_with_label(*acao, rotulo));
+            }
+            // verdadeiro = não mostrar nada
+            ficam.is_empty()
+        });
+    });
+}
+
+/// O "Colar" do menu do botão direito: no Linux, o mesmo comando do Ctrl+V dado ao WebKit (se a tela lesse a área de
+/// transferência, ele abriria uma caixinha "Colar" por cima). Nos outros sistemas devolve falso e a tela lê ela mesma.
+#[tauri::command]
+fn colar_na_tela(janela: tauri::WebviewWindow) -> bool {
+    #[cfg(target_os = "linux")]
+    return janela
+        .with_webview(|w| {
+            use webkit2gtk::WebViewExt;
+            w.inner().execute_editing_command("Paste");
+        })
+        .is_ok();
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = janela;
+        false
+    }
+}
+
 /// Ajustes da janela que o Tauri não faz no Windows:
 /// - ícone **grande** (o da barra de tarefas): o Tauri só põe o pequeno, e sem o grande o Windows mostra o ícone
 ///   que guardou em cache para o exe (o redemoinho das primeiras versões);
@@ -146,6 +208,11 @@ fn ajustar_janela(janela: &tauri::WebviewWindow) {
         }));
         let mut token = 0i64;
         let _ = core.add_PermissionRequested(&handler, &mut token);
+        // sem o menu do navegador em lugar nenhum, nem nos sites abertos em aba; o `contextmenu` da tela continua
+        // chegando, e é nele que o atelier mostra o menu dele
+        if let Ok(ajustes) = core.Settings() {
+            let _ = ajustes.SetAreDefaultContextMenusEnabled(false);
+        }
     });
 }
 
@@ -322,6 +389,17 @@ async fn seguir_link(app: tauri::AppHandle, url: String) {
     tratar_link(&app, &url);
 }
 
+/// A foto arrastada para a conversa, para entrar como a colada (miniatura e tudo). Só imagem, e até o limite do colar.
+#[tauri::command]
+async fn imagem_solta(caminho: std::path::PathBuf) -> Result<tauri::ipc::Response, String> {
+    let ext = caminho.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let cabe = std::fs::metadata(&caminho).is_ok_and(|m| m.is_file() && m.len() <= 30 * 1024 * 1024);
+    if !["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str()) || !cabe {
+        return Err("não é uma imagem que caiba na mensagem".into());
+    }
+    std::fs::read(caminho).map(tauri::ipc::Response::new).map_err(|e| e.to_string())
+}
+
 /// Os arquivos copiados no gerenciador de arquivos, para colar na conversa: o WebKitGTK não conta o caminho à tela. Nos
 /// outros sistemas a lista vem vazia (lá o próprio "colar" traz o arquivo).
 #[tauri::command]
@@ -386,6 +464,8 @@ fn link_inicial() -> Option<String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // primeiro de tudo, antes de existir outra linha de execução: menos memória parada no Linux
+    atelier_core::sistema::poupar_memoria();
     // AppImage no Linux: o WebKit da imagem cai com emoji COLRv1 (Fedora 45); esconde essas fontes antes do GTK
     atelier_core::sistema::fontes_sem_colrv1();
     // quando o núcleo cai (pânico, falta de memória), o motivo fica no ~/atelier/erros.log
@@ -478,7 +558,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![abrir_janela_solta, abrir_janela_bancada, link_inicial, seguir_link, reiniciar_app, arquivos_copiados, repor_ponteiro])
+        .invoke_handler(tauri::generate_handler![abrir_janela_solta, abrir_janela_bancada, link_inicial, seguir_link, reiniciar_app, arquivos_copiados, imagem_solta, repor_ponteiro, colar_na_tela, teclas::atalhos_da_janela])
         .on_window_event(|janela, ev| match ev {
             // "fechar vai para a bandeja" (Configurações → Geral): o × só esconde; sair é pelo menu da bandeja.
             // As janelas de outras bancadas fecham de verdade.

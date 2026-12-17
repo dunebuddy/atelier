@@ -791,6 +791,8 @@ pub fn descarregar() -> bool {
         return false;
     }
     *g = None;
+    drop(g);
+    crate::sistema::devolver_memoria();
     true
 }
 

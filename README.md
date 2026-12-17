@@ -69,6 +69,8 @@ git tag vX.Y.Z          # só com os testes verdes
 git push origin vX.Y.Z
 ```
 
+O workflow "testes" roda os testes do núcleo, confere os nomes e os tipos da tela e compila o app no Windows (sem gerar instalador).
+
 Se os testes falharem: conserte, faça um novo commit e não crie a tag.
 
 O GitHub Actions gera os instaladores, assina as atualizações e publica a release.

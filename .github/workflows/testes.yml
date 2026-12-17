@@ -1,4 +1,4 @@
-# Testes: a cada push na master e em pull request, roda os testes do core.
+# Testes: a cada push na master e em pull request, roda os testes do core, confere a tela e compila o app no Windows.
 # Tem de passar antes de criar a tag v* (release.yml): versão que falha aqui não ganha tag.
 name: testes
 
@@ -36,3 +36,23 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
       - run: node_modules/.bin/tsc --noEmit -p .
+
+  # Há código que só existe no Windows e que o Linux nem lê: sem este job, o erro só aparece depois da tag, no
+  # instalador (release.yml). Compila o app sem gerar instalador; os testes do núcleo são compilados, não rodados.
+  windows:
+    name: Compilação no Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      # aqui em cima porque o passo seguinte, sem --locked, acertaria um Cargo.lock desatualizado sem avisar
+      - name: Cargo.lock em dia
+        run: cargo fetch --locked
+      # o build do Tauri exige o atelier-mcp em src-tauri/binaries/; o mesmo script do instalador faz e copia
+      - name: atelier-mcp junto do app
+        run: node scripts/mcp-junto.mjs debug
+      - name: App
+        run: cargo check -p atelier --locked
+      - name: Testes do núcleo (só compilar)
+        run: cargo test -p atelier-core --no-run --locked

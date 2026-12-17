@@ -1,7 +1,7 @@
 import { mudarBarra, TRILHO, useBarraFechada } from "../deslizarBarra";
 import type { SecaoConfig } from "./Configuracoes";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Check, ChevronDown, ChevronRight, ExternalLink, Layers, List, ListTree, Lock, MessagesSquare, Plus, Search, Settings2, Star, Trash2 } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, ExternalLink, Layers, Link2, List, ListTree, Lock, MessagesSquare, Plus, Search, Settings2, Star, Trash2 } from "lucide-react";
 import { abrirJanelaDaBancada } from "../janela";
 import { api, Bancadas, Esquema, Item, Visao } from "../api";
 import { falhou, guardar, ler, mostrar, Rota } from "../ui";
@@ -10,6 +10,9 @@ import { datasDo } from "../visao";
 import { visivelNaVisao } from "./Visao";
 import { Popover, usePopover } from "./Popover";
 import { ArvoreVisao } from "./Arvore";
+import { copiarLink, linkVisao } from "../links";
+import { menuDe } from "../menuContexto";
+import { itensDeAbrir, itensDoDocumento } from "../menus";
 
 /** Navegação da janela com o foco: voltar, avançar e a lista do histórico. */
 export interface Navegacao {
@@ -154,6 +157,12 @@ export function Sidebar({
       key={v.id}
       data-soltar-visao={v.id}
       onPointerDown={pegar(v)}
+      onContextMenu={menuDe(() => [
+        ...itensDeAbrir({ v: "visao", id: v.id }, ir),
+        { rotulo: "Ver os documentos aqui na barra", icone: <ListTree size={14} />, ao: () => setFocada(v.id) },
+        "sep",
+        { rotulo: "Copiar link da visão", icone: <Link2 size={14} />, ao: () => copiarLink(linkVisao(v.nome)) },
+      ])}
       className={`sb-item${rota.v === "visao" && rota.id === v.id ? " ativo" : ""}${sobre === v.id ? " soltar-antes" : ""}${arrastando === v.id ? " arrastando" : ""}`}
       onClick={() => { if (!acabouDeArrastar.current) ir({ v: "visao", id: v.id }); }}
     >
@@ -261,7 +270,7 @@ export function Sidebar({
           <div className="sb-rolagem">
             {favoritos.length === 0 && <p className="sb-vazio">Marque a estrela de um documento para ele aparecer aqui.</p>}
             {favoritos.map((f) => (
-              <button key={f.id} className={`sb-item${rota.v === "item" && rota.id === f.id ? " ativo" : ""}`} title={`#${f.codigo}`} onClick={() => ir({ v: "item", id: f.id })}>
+              <button key={f.id} className={`sb-item${rota.v === "item" && rota.id === f.id ? " ativo" : ""}`} title={`#${f.codigo}`} onClick={() => ir({ v: "item", id: f.id })} onContextMenu={menuDe(() => itensDoDocumento(esquema, f, { ir }))}>
                 <span className="tipo-chip">{esquema.tipos.find((x) => x.id === f.tipo_id)?.icone ?? "·"}</span>
                 <span className="rotulo">{f.titulo || "Sem título"}</span>
               </button>
@@ -273,7 +282,7 @@ export function Sidebar({
           <div className="sb-rolagem">
             {consultas.length === 0 && <p className="sb-vazio">As consultas que você salvar aparecem aqui.</p>}
             {consultas.map((c) => (
-              <button key={c.id} className={`sb-item${rota.v === "sql" && rota.id === c.id ? " ativo" : ""}`} title={c.sql} onClick={() => ir({ v: "sql", id: c.id })}>
+              <button key={c.id} className={`sb-item${rota.v === "sql" && rota.id === c.id ? " ativo" : ""}`} title={c.sql} onClick={() => ir({ v: "sql", id: c.id })} onContextMenu={menuDe(() => itensDeAbrir({ v: "sql", id: c.id }, ir))}>
                 <span className="tipo-chip">🔎</span>
                 <span className="rotulo">{c.nome}</span>
               </button>
@@ -291,6 +300,10 @@ export function Sidebar({
               key={b.caminho}
               className="menu-item"
               title={b.caminho}
+              onContextMenu={menuDe(() => b.caminho === bancadas.ativa?.caminho ? [] : [
+                { rotulo: "Trocar para esta bancada", icone: <Check size={14} />, ao: () => { seletor.fechar(); trocarBancada(b.caminho); } },
+                { rotulo: "Abrir em nova janela", icone: <ExternalLink size={14} />, ao: () => { seletor.fechar(); abrirJanelaDaBancada(b.caminho, b.nome); } },
+              ])}
               onClick={() => { seletor.fechar(); if (b.caminho !== bancadas.ativa?.caminho) trocarBancada(b.caminho); }}
             >
               <span className="bancada-icone pequeno">{b.nome.slice(0, 1).toUpperCase()}</span> {b.nome}

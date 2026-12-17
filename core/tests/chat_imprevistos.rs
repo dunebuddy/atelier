@@ -6,22 +6,10 @@ mod apoio;
 use apoio::*;
 use serde_json::{json, Value};
 
-/// Uma conversa com a pasta só dela, para o agente falso cair ao abrir (`nao-abre`).
-fn na_propria_pasta() -> (Conversa, std::path::PathBuf) {
-    let item = pedir("POST", "/api/itens", json!({ "titulo": "Agente que cai", "tipo": "nota" }))["id"].clone();
-    let id = pedir("POST", "/api/conversas", json!({ "agente": "claude", "item_id": item }))["id"].as_i64().unwrap();
-    let l = pedir("GET", "/api/chat", Value::Null)["agentes"].clone();
-    let endereco = l.as_array().unwrap().iter().find(|a| a["conversa"] == id).unwrap()["id"].as_str().unwrap().to_string();
-    let mut c = Conversa { id, endereco, pasta: String::new() };
-    let pasta = std::path::PathBuf::from(c.aba().chegou[0]["conversa"]["cwd"].as_str().unwrap());
-    c.pasta = pasta.file_name().unwrap().to_string_lossy().into_owned();
-    (c, pasta)
-}
-
 /// O último estado que a tela recebeu diz que ninguém trabalha, e ele veio depois do erro.
 #[track_caller]
 fn parou_de_trabalhar(aba: &mut Aba, erro: &str) {
-    aba.espera(erro, |m| m["ev"]["tipo"] == "aviso" && m["ev"]["texto"].as_str().is_some_and(|t| t.contains(erro)));
+    aba.espera(erro, |m| m["ev"]["tipo"] == "aviso" && [&m["ev"]["texto"], &m["ev"]["detalhes"]].iter().any(|t| t.as_str().is_some_and(|t| t.contains(erro))));
     aba.espera("o fim", |m| m["op"] == "fim");
     let onde = aba.chegou.iter().position(|m| m["ev"]["tipo"] == "aviso").unwrap();
     let ultimo = aba.chegou[onde..].iter().rev().find(|m| m["op"] == "meta").expect("o estado depois do erro");
@@ -30,7 +18,7 @@ fn parou_de_trabalhar(aba: &mut Aba, erro: &str) {
 
 #[test]
 fn agente_que_cai_ao_abrir() {
-    let (c, pasta) = na_propria_pasta();
+    let (c, pasta) = Conversa::na_propria_pasta();
     let defeito = pasta.join("nao-abre");
     std::fs::write(&defeito, "").unwrap();
     let mut aba = c.aba();
@@ -48,7 +36,9 @@ fn agente_que_cai_ao_abrir() {
     let l = pedir("GET", "/api/chat", Value::Null)["canais"].clone();
     let k = Canal(l.as_array().unwrap().iter().find(|k| k["assunto"] == "quem cai").unwrap()["id"].as_i64().unwrap());
     let m = k.espera("não conseguiu responder");
-    assert!(m["texto"].as_str().unwrap().contains(erro), "{m}");
+    // no canal vai a frase, sem o texto técnico (ele fica em "detalhes", na conversa dele)
+    let texto = m["texto"].as_str().unwrap();
+    assert!(texto.contains("Não consegui abrir o Claude Code") && !texto.contains(erro), "{m}");
     assert_eq!(k.ver()["trabalhando"], json!([]));
 
     // consertado, a próxima mensagem tenta abrir de novo

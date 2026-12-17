@@ -22,6 +22,9 @@ import { ChecklistTela } from "./Checklist";
 import { ehChecklist } from "../checklist";
 import "../documentos.css";
 import { useFonteEmojis } from "../fontes/embutida";
+import { arrastarArquivo } from "../soltar";
+import { menuDe } from "../menuContexto";
+import { itensDoArquivo } from "../menus";
 
 /** Abre o explorador numa janela ao lado, na pasta (e, se vier, já mostrando um arquivo). */
 export function abrirExplorador(raiz: string, arquivo?: string, titulo?: string) {
@@ -105,7 +108,9 @@ export function RamoPasta({ raiz, dir, nivel, recarga, titulo, abertasAntes, esc
           <button
             className="ex-entrada"
             style={{ paddingLeft: 8 + nivel * 16 }}
+            onPointerDown={e.pasta ? undefined : arrastarArquivo(e.caminho, e.nome)}
             onClick={() => (e.pasta ? alternar(e.caminho) : abrirExplorador(raiz, e.caminho, titulo ?? nomeDe(raiz)))}
+            onContextMenu={menuDe(() => itensDoArquivo(e.caminho, e.pasta, () => (e.pasta ? alternar(e.caminho) : abrirExplorador(raiz, e.caminho, titulo ?? nomeDe(raiz)))))}
             title={`${e.caminho}${e.modificado ? `\nmodificado ${dataHora(e.modificado)}` : ""}`}
           >
             {e.pasta ? (abertas.has(e.caminho) ? <ChevronDown size={13} /> : <ChevronRight size={13} />) : <span style={{ width: 13 }} />}
@@ -214,7 +219,9 @@ export function Explorador({ raiz, arquivo, titulo }: { raiz: string; arquivo?: 
             <button
               key={e.caminho}
               className="ex-entrada"
+              onPointerDown={e.pasta ? undefined : arrastarArquivo(e.caminho, e.nome)}
               onClick={() => setEstado({ ...estado, ...(e.pasta ? { dir: e.caminho, arquivo: null } : { arquivo: e.caminho }) })}
+              onContextMenu={menuDe(() => itensDoArquivo(e.caminho, e.pasta, () => setEstado({ ...estado, ...(e.pasta ? { dir: e.caminho, arquivo: null } : { arquivo: e.caminho }) })))}
               title={`${e.caminho}${e.modificado ? `\nmodificado ${dataHora(e.modificado)}` : ""}`}
             >
               <Icone especie={e.especie} nome={e.nome} />
@@ -240,6 +247,16 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
   const [tabela, setTabela] = useState(true);
   const [versao, setVersao] = useState(0);
   const modRef = useRef<string | null>(null);
+  // o que está no disco e o que está no editor, em dia mesmo no meio de uma gravação ou leitura
+  const textoRef = useRef<string | null>(null);
+  const editadoRef = useRef<string | null>(null);
+  const mudarTexto = useCallback((v: string) => { textoRef.current = v; setTexto(v); }, []);
+  const mudarEditado = useCallback((v: string | null) => { editadoRef.current = v; setEditado(v); }, []);
+  const temPendencia = useCallback(() => editadoRef.current != null && editadoRef.current !== textoRef.current, []);
+  // as gravações andam em fila: uma nova não parte antes de a anterior trazer a data do arquivo
+  const fila = useRef<Promise<boolean>>(Promise.resolve(true));
+  const gravando = useRef(0);
+  const [salvoAs, setSalvoAs] = useState<string | null>(null);
   const [auto, setAuto] = useState<{ auto_salvar: string; atraso_ms: number }>({ auto_salvar: "desligado", atraso_ms: 1000 });
   useEffect(() => { api.preferencias().then((p) => setAuto(p.editor)).catch(() => {}); }, []);
   const visivel = useVisivel();
@@ -247,15 +264,21 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
   const ehTexto = info && ["texto", "markdown", "html", "diagrama"].includes(info.especie);
   const carregar = useCallback(async () => {
     const i = await api.infoArquivo(caminho);
+    const ler = ["texto", "markdown", "html", "diagrama"].includes(i.especie);
+    const grande = ler && i.tamanho > 3 * 1024 * 1024;
+    const novo = ler && !grande ? await fetch(urlDoArquivo(caminho), { cache: "no-store" }).then((r) => r.text()) : null;
+    // há o que salvar (talvez digitado durante a leitura): não troca o texto nem a data, para não gravar por cima
+    if (temPendencia()) {
+      if (i.modificado !== modRef.current) setMudouFora(true);
+      return;
+    }
     setInfo(i);
     modRef.current = i.modificado;
-    if (["texto", "markdown", "html", "diagrama"].includes(i.especie)) {
-      if (i.tamanho > 3 * 1024 * 1024) { setTexto(null); return; }
-      setTexto(await fetch(urlDoArquivo(caminho), { cache: "no-store" }).then((r) => r.text()));
-    }
+    if (grande) { textoRef.current = null; setTexto(null); return; }
+    if (novo != null) { mudarTexto(novo); mudarEditado(null); }
     setVersao((v) => v + 1);
     setMudouFora(false);
-  }, [caminho]);
+  }, [caminho, temPendencia, mudarTexto, mudarEditado]);
 
   useEffect(() => { carregar().catch(falhou); }, [carregar]);
   // o agente pediu para abrir este arquivo, que já está aberto: relê
@@ -271,8 +294,12 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
   // mudou fora (o agente editou)? recarrega sozinho, a não ser que você esteja com edição pendente
   const pendente = editado != null && editado !== texto;
   const verificar = useCallback(async () => {
+    if (gravando.current > 0) return;
     try {
+      const antes = modRef.current;
       const i = await api.infoArquivo(caminho);
+      // a data que mudou pode ser a da nossa própria gravação
+      if (gravando.current > 0 || modRef.current !== antes) return;
       if (i.modificado !== modRef.current) {
         if (pendente) setMudouFora(true);
         else carregar();
@@ -308,24 +335,35 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fonte, ehDiagrama, ehMarkdown, md]);
 
-  const salvar = useCallback(async () => {
-    if (editado == null) return;
-    try {
-      const r = await api.salvarArquivo(caminho, editado, modRef.current);
-      modRef.current = r.modificado;
-      setTexto(editado);
-      setEditado(null);
-      setEditando(false);
-      avisar(`Salvo: ${nomeDe(caminho)}`);
-    } catch (e) {
-      falhou(e);
-    }
-  }, [caminho, editado]);
+  // salvar não sai do modo editar. `avisando`: o botão e o Ctrl+S; o auto-salvar só atualiza o "salvo às" da barra
+  const salvar = useCallback((avisando = false) => {
+    gravando.current++;
+    fila.current = fila.current.then(async () => {
+      const conteudo = editadoRef.current;
+      if (conteudo == null || conteudo === textoRef.current) return true;
+      try {
+        const r = await api.salvarArquivo(caminho, conteudo, modRef.current);
+        modRef.current = r.modificado;
+        mudarTexto(conteudo);
+        // o que foi digitado durante a gravação continua pendente, para o próximo salvamento
+        if (editadoRef.current === conteudo) mudarEditado(null);
+        setInfo((i) => i && { ...i, modificado: r.modificado, tamanho: new Blob([conteudo]).size });
+        setSalvoAs(new Date().toLocaleTimeString("pt-BR"));
+        if (avisando) avisar(`Salvo: ${nomeDe(caminho)}`);
+        return true;
+      } catch (e) {
+        if (String(e).includes("mudou enquanto")) setMudouFora(true);
+        falhou(e);
+        return false;
+      }
+    }).finally(() => { gravando.current--; });
+    return fila.current;
+  }, [caminho, mudarTexto, mudarEditado]);
 
   // auto-salvar "depois de uma pausa" (nunca por cima de uma mudança feita fora)
   useEffect(() => {
     if (auto.auto_salvar !== "atraso" || !pendente || mudouFora) return;
-    const t = window.setTimeout(salvar, Math.max(200, auto.atraso_ms));
+    const t = window.setTimeout(() => salvar(), Math.max(200, auto.atraso_ms));
     return () => window.clearTimeout(t);
   }, [editado, auto, pendente, mudouFora, salvar]);
 
@@ -339,11 +377,12 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
 
   useEffect(() => {
     const f = (e: KeyboardEvent) => {
-      if (e.ctrlKey && e.key.toLowerCase() === "s" && pendente) { e.preventDefault(); salvar(); }
+      // editando e já salvo, o Ctrl+S continua sendo nosso (não o "salvar página" do navegador)
+      if (e.ctrlKey && e.key.toLowerCase() === "s" && (pendente || editando)) { e.preventDefault(); salvar(true); }
     };
     window.addEventListener("keydown", f);
     return () => window.removeEventListener("keydown", f);
-  }, [pendente, salvar]);
+  }, [pendente, editando, salvar]);
 
   // comentários: markdown, texto e HTML, vendo (não editando)
   const comoTabela = !!info && ehCsv && tabela && info.especie === "texto";
@@ -394,7 +433,7 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
         <button
           className="btn"
           onClick={async () => {
-            if (pendente && auto.auto_salvar !== "desligado" && !mudouFora) { await salvar(); aoVoltar(); return; }
+            if (pendente && auto.auto_salvar !== "desligado" && !mudouFora) { if (await salvar()) aoVoltar(); return; }
             if (!pendente || window.confirm("Descartar as mudanças não salvas?")) aoVoltar();
           }}
         >
@@ -416,15 +455,18 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
         {ehCsv && info.especie === "texto" && (
           <button className="btn" onClick={() => setTabela((v) => !v)}>{tabela ? <><Pencil size={14} /> Editar</> : <><Table size={14} /> Tabela</>}</button>
         )}
-        {pendente && <button className="btn primario" onClick={salvar}><Save size={14} /> Salvar <kbd>Ctrl S</kbd></button>}
-        {!pendente && auto.auto_salvar !== "desligado" && ehTexto && <span className="ex-meta">auto-salvar ligado</span>}
+        {/* sem roubar o foco: o cursor fica no editor */}
+        {pendente && <button className="btn primario" onMouseDown={(e) => e.preventDefault()} onClick={() => salvar(true)}><Save size={14} /> Salvar <kbd>Ctrl S</kbd></button>}
+        {!pendente && ehTexto && (salvoAs
+          ? <span className="ex-meta">salvo às {salvoAs}</span>
+          : auto.auto_salvar !== "desligado" && <span className="ex-meta">auto-salvar ligado</span>)}
         <button className="btn-icone" title="Recarregar" onClick={() => carregar().catch(falhou)}><RefreshCw size={14} /></button>
         <button className="btn-icone" title="Abrir no programa padrão" onClick={() => api.abrirArquivo(caminho).catch(falhou)}><FolderOpen size={14} /></button>
       </div>
       {mudouFora && (
         <div className="aviso-lixeira" style={{ margin: "8px 10px 0" }}>
           O arquivo mudou fora daqui (talvez o agente).
-          <button className="btn" onClick={() => { setEditado(null); carregar(); }}>Recarregar e perder a edição</button>
+          <button className="btn" onClick={() => { mudarEditado(null); carregar().catch(falhou); }}>Recarregar e perder a edição</button>
         </div>
       )}
       <div className={`ex-corpo${verMargem ? " com-margem" : ""}`}>
@@ -434,13 +476,13 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
             className="ex-editor"
             spellCheck={false}
             value={editado ?? texto}
-            onChange={(e) => setEditado(e.target.value)}
+            onChange={(e) => mudarEditado(e.target.value)}
             onBlur={() => { if (auto.auto_salvar === "foco" && pendente && !mudouFora) salvar(); }}
             onKeyDown={(e) => {
               if (e.key === "Tab") {
                 e.preventDefault();
                 const t = e.currentTarget, ini = t.selectionStart, fim = t.selectionEnd, v = editado ?? texto;
-                setEditado(v.slice(0, ini) + "  " + v.slice(fim));
+                mudarEditado(v.slice(0, ini) + "  " + v.slice(fim));
                 requestAnimationFrame(() => { t.selectionStart = t.selectionEnd = ini + 2; });
               }
             }}
@@ -520,7 +562,7 @@ function Moldura({ html, base, frame, aoCarregar }: { html: string; base?: strin
     pre.txt{margin:0;padding:0;background:none;white-space:pre-wrap;word-break:break-word;font:13px/1.55 "Atelier Emoji","Cascadia Code",Consolas,monospace}
   </style></head><body>${html}</body></html>`;
   if (emojis == null) return null;
-  return <iframe ref={frame} onLoad={aoCarregar} className="ex-moldura" sandbox="allow-popups allow-scripts" srcDoc={doc} title="Markdown" />;
+  return <iframe ref={frame} onLoad={aoCarregar} className="ex-moldura" data-repassa sandbox="allow-popups allow-scripts" srcDoc={doc} title="Markdown" />;
 }
 
 /** PDF pelo pdf.js (igual no Windows e no Linux). As páginas ficam uma embaixo da outra, mas só as que estão à vista
@@ -671,8 +713,9 @@ function Pdf({ url, comentarios, aoComentar, aoClicarComentario, foco }: {
   }, [doc, area, zoom, manterAncora, comentavel, grifarCamada]);
 
   // selecionou na camada de texto: o trecho fica azul e a caixinha embaixo espera o comentário
-  const aoSoltar = () => {
-    if (!comentavel) return;
+  const aoSoltar = (e: React.MouseEvent) => {
+    // o botão direito só abre o menu
+    if (!comentavel || e.button === 2) return;
     window.setTimeout(() => {
       const sel = window.getSelection();
       if (!sel || sel.isCollapsed || !sel.rangeCount) return;

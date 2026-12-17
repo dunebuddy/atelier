@@ -5,6 +5,7 @@ import { AgenteCli, api, BASE, Cor, Esquema, Item, Link, Propriedade, propsDoTip
 import { CampoRel, DocRel, htmlRelatorio, Layout, LAYOUTS } from "../relatorio";
 import { avisar, falhou, guardar, ler } from "../ui";
 import { dataBR, ferramentaDo, textoSimples, valorDe } from "./Valor";
+import { menuNaPrevia } from "../menuContexto";
 
 // Tudo pode virar relatório: um item ou os itens de uma visão, em Markdown, HTML, PDF, Excel ou CSV, com os campos
 // escolhidos. O conteúdo é montado aqui; o backend só grava (e monta a planilha do Excel).
@@ -502,7 +503,7 @@ export function Exportar({ esquema, ids, nome, aoFechar }: {
         {comLayout && (
           <div className="exportar-previa">
             <div className="menu-rotulo">Prévia{ajustado && previa === ajustado.html ? " · ajustada pelo agente" : ""}</div>
-            {previa ? <iframe title="Prévia do relatório" sandbox="" srcDoc={previa} /> : <div className="vazio-grande">Montando…</div>}
+            {previa ? <iframe title="Prévia do relatório" sandbox="allow-same-origin" srcDoc={previa} onLoad={menuNaPrevia} /> : <div className="vazio-grande">Montando…</div>}
           </div>
         )}
       </div>

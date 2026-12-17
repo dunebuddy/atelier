@@ -21,6 +21,8 @@ import {
   gruposDeParametros, idNoCofre, marcarRefs, rotuloRepetido, progresso, REF_FIM, REF_INI, relativo, renomearSecao, rotuloDe, tagsDe, trocarValor, valorParaOCofre,
 } from "../checklist";
 import "../checklist.css";
+import { itensDoLink, menuDe } from "../menuContexto";
+import { copiarCaminho } from "../links";
 
 const pastaDe = (c: string) => c.slice(0, Math.max(c.lastIndexOf("\\"), c.lastIndexOf("/")));
 const nomeDe = (c: string) => c.split(/[\\/]/).filter(Boolean).pop() ?? c;
@@ -777,6 +779,16 @@ function CartaoPasso({ ctx, p, proximo, aberto, alternar, editando, setEditando,
   return (
     <div
       data-passo={p.id}
+      onContextMenu={menuDe(() => [
+        ...(ok
+          ? [{ rotulo: "Desfazer", icone: <Undo2 size={14} />, ao: () => desmarcar(p) }]
+          : [{ rotulo: "Pronto", icone: <Check size={14} />, ao: () => marcar(p) },
+             { rotulo: "Ignorar", icone: <SkipForward size={14} />, ao: () => marcar(p, true) }]),
+        "sep",
+        { rotulo: editando ? "Terminar a edição" : "Editar o passo", icone: <Pencil size={14} />, ao: () => setEditando(!editando) },
+        { rotulo: "Apagar o passo", icone: <Trash2 size={14} />, perigo: true, confirmar: "Apagar? Dá para desfazer. Clique de novo",
+          ao: () => { mudar(`Apagar · ${p.titulo}`, (d) => apagarPasso(d, p.id)); avisar(`Passo ${n} apagado: ${p.titulo}`, ctx.desfazer); } },
+      ])}
       className={`ck-passo${proximo ? " proximo" : ""}${ok ? " feito" : ""}${aberto ? " aberto" : ""}${editando ? " editando" : ""}${arrastar?.estado?.id === p.id ? " arrastando" : ""}${comDrop}`}
       draggable={!!arrastar && !editando && pega}
       onDragStart={(ev) => { if (!arrastar) return; ev.dataTransfer.effectAllowed = "move"; ev.dataTransfer.setData("text/plain", p.id); arrastar.inicio(); }}
@@ -890,7 +902,15 @@ function CartaoPasso({ ctx, p, proximo, aberto, alternar, editando, setEditando,
                 const tirar = () => mudarPasso("Tirar link", (x) => { x.links = (x.links ?? []).filter((_, j) => j !== i); if (!x.links.length) delete x.links; });
                 if (a.tipo === "doc" && esquema) return <ChipDoc key={i} esquema={esquema} r={resumos.get(a.codigo) ?? null} codigo={a.codigo} remover={tirar} />;
                 return (
-                  <span key={i} className="ck-link">
+                  <span key={i} className="ck-link" onContextMenu={menuDe(() => [
+                    ...(a.tipo === "url"
+                      ? itensDoLink(a.url, () => seguir(l, pasta, raiz))
+                      : a.tipo === "arquivo"
+                        ? [{ rotulo: "Abrir", ao: () => seguir(l, pasta, raiz) }, { rotulo: "Copiar o caminho", ao: () => copiarCaminho(a.caminho) }]
+                        : [{ rotulo: "Abrir", ao: () => seguir(l, pasta, raiz) }]),
+                    "sep",
+                    { rotulo: "Tirar o link", icone: <X size={14} />, ao: tirar },
+                  ])}>
                     <button onClick={() => seguir(l, pasta, raiz)} title={a.tipo === "arquivo" ? `${a.caminho}\n(abre na outra metade)` : a.tipo === "url" ? a.url : ""}>
                       {a.tipo === "url" ? "🌐" : <FileText size={12} />} {rotuloDe(l)}
                     </button>
@@ -962,7 +982,11 @@ function BlocoComentario({ ctx, id, editandoAoNascer, aoTerminar }: { ctx: Ctx; 
     if (!c.texto.trim()) mudar(null, (d) => apagarComentario(d, id));
   };
   return (
-    <div className={`ck-comentario${editando ? " editando" : ""}`}>
+    <div className={`ck-comentario${editando ? " editando" : ""}`} onContextMenu={menuDe(() => editando ? [] : [
+      { rotulo: "Editar o comentário", icone: <Pencil size={14} />, ao: () => setEditando(true) },
+      { rotulo: "Apagar o comentário", icone: <Trash2 size={14} />, perigo: true, confirmar: "Apagar? Dá para desfazer. Clique de novo",
+        ao: () => { mudar("Apagar comentário", (d) => apagarComentario(d, id)); avisar("Comentário apagado", ctx.desfazer); } },
+    ])}>
       <span className="ck-comentario-acoes">
         {editando ? (
           <button className="btn primario ck-btn-26" onClick={pronto} title="Termina a edição do comentário"><Check size={13} /> Pronto</button>

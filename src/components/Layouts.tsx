@@ -3,6 +3,8 @@ import { ArrowDown, ArrowUp, CircleAlert, FolderOpen, Layers, Maximize2, Type } 
 import { api, ConfigProp, Esquema, Item, Opcao, opcoesDe, Propriedade, Valor } from "../api";
 import { avisar, falhou, Rota } from "../ui";
 import { dataHora } from "../visao";
+import { itensDoDocumento } from "../menus";
+import { menuDe } from "../menuContexto";
 import { BotaoWorkspace } from "./BotaoWorkspace";
 import { Estrela, MarcaFavorito } from "./Estrela";
 import { MenuPasta } from "./MenuPasta";
@@ -206,7 +208,7 @@ export function Tabela({
             const t = esquema.tipos.find((x) => x.id === it.tipo_id);
             const doTipo = new Set(t?.propriedades.map((p) => p.propriedade_id));
             return (
-              <tr key={it.id} data-codigo={it.codigo}>
+              <tr key={it.id} data-codigo={it.codigo} onContextMenu={menuDe(() => itensDoDocumento(esquema, it, { ir, aoFavorito: (fav) => aoMudarItens(comFavorito(todos, it.id, fav)) }))}>
                 <td>
                   <div className="celula titulo" onClick={() => ir({ v: "item", id: it.id })} onAuxClick={(e) => { if (e.button === 1) { e.preventDefault(); ir({ v: "item", id: it.id }); } }}>
                     <span className="doc-icone">{t?.icone ?? "·"}</span>
@@ -255,7 +257,7 @@ export function ListaCompacta({ esquema, itens, todos, colunas, ir, aoMudarItens
       {itens.map((it) => {
         const t = esquema.tipos.find((x) => x.id === it.tipo_id);
         return (
-          <div key={it.id} data-codigo={it.codigo} className="lc-linha" onClick={() => ir({ v: "item", id: it.id })} onAuxClick={(e) => { if (e.button === 1) { e.preventDefault(); ir({ v: "item", id: it.id }); } }}>
+          <div key={it.id} data-codigo={it.codigo} className="lc-linha" onContextMenu={menuDe(() => itensDoDocumento(esquema, it, { ir, aoFavorito: (fav) => aoMudarItens(comFavorito(todos, it.id, fav)) }))} onClick={() => ir({ v: "item", id: it.id })} onAuxClick={(e) => { if (e.button === 1) { e.preventDefault(); ir({ v: "item", id: it.id }); } }}>
             <span className="tipo-chip pequeno">{t?.icone ?? "·"}</span>
             <span className="id-item">#{it.codigo}</span>
             <span className="lc-caixa">
@@ -384,6 +386,7 @@ export function Kanban({
                 data-codigo={it.codigo}
                 className="kb-cartao"
                 draggable
+                onContextMenu={menuDe(() => itensDoDocumento(esquema, it, { ir, aoFavorito: (fav) => aoMudarItens(comFavorito(todos, it.id, fav)) }))}
                 onDragStart={(e) => { e.dataTransfer.setData("text/atelier-item", String(it.id)); e.dataTransfer.effectAllowed = "move"; }}
                 onClick={() => ir({ v: "item", id: it.id })} onAuxClick={(e) => { if (e.button === 1) { e.preventDefault(); ir({ v: "item", id: it.id }); } }}
               >

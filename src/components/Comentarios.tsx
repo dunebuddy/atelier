@@ -7,6 +7,7 @@ import { Check, MessageSquare, Pencil, RotateCcw, Trash2, X } from "lucide-react
 import { BASE } from "../api";
 import { falhou } from "../ui";
 import { dataHora } from "../visao";
+import { menuDe } from "../menuContexto";
 
 export type Comentario = {
   id: number;
@@ -133,7 +134,13 @@ export function MargemComentarios({ dados, mexer, foco, aoIr }: {
 
       {lista.map((c) => (
         <div key={c.id} data-comentario={c.id} title={foco === c.id ? undefined : c.comentario}
-          className={`cm-cartao${c.resolvido ? " resolvido" : ""}${foco === c.id ? " foco" : editando?.id === c.id ? "" : " recolhido"}`} onClick={() => aoIr(c.id)}>
+          className={`cm-cartao${c.resolvido ? " resolvido" : ""}${foco === c.id ? " foco" : editando?.id === c.id ? "" : " recolhido"}`} onClick={() => aoIr(c.id)}
+          onContextMenu={menuDe(() => [
+            !c.resolvido && editando?.id !== c.id && { rotulo: "Editar", icone: <Pencil size={14} />, ao: () => setEditando({ id: c.id, texto: c.comentario }) },
+            !c.resolvido && editando?.id !== c.id && { rotulo: "Marcar como resolvido", icone: <Check size={14} />, ao: () => mexer("resolver", { id: c.id, resposta: "" }) },
+            !!c.resolvido && { rotulo: "Reabrir", icone: <RotateCcw size={14} />, ao: () => mexer("reabrir", { id: c.id }) },
+            { rotulo: "Apagar", icone: <X size={14} />, perigo: true, confirmar: "Apagar? Clique de novo", ao: () => mexer("apagar", { id: c.id }) },
+          ])}>
           <blockquote className="cm-trecho">{c.trecho}</blockquote>
           {editando?.id === c.id ? (
             <>

@@ -1,5 +1,7 @@
 import { Fragment } from "react";
 import { api } from "../api";
+import { menuDe } from "../menuContexto";
+import { itensDoCodigo } from "../menus";
 import { avisar, falhou, Rota } from "../ui";
 
 /** `#a3f9c21` em qualquer texto: 7 hexadecimais depois de #, sem letra ou número colado. */
@@ -34,7 +36,7 @@ export function ComMencoes({ texto, ir }: { texto: string; ir: (r: Rota) => void
         typeof p === "string" ? (
           <Fragment key={i}>{p}</Fragment>
         ) : (
-          <button key={i} className="mencao" onClick={(e) => { e.stopPropagation(); abrirCodigo(p.codigo, ir); }} title="Abrir o documento">
+          <button key={i} className="mencao" onContextMenu={menuDe(() => itensDoCodigo(p.codigo, ir))} onClick={(e) => { e.stopPropagation(); abrirCodigo(p.codigo, ir); }} title="Abrir o documento">
             #{p.codigo.toLowerCase()}
           </button>
         ),

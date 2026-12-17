@@ -399,6 +399,20 @@ pub fn conversa_apagada(bancada: &str, conversa: i64) {
     }
 }
 
+/// A conversa tem o que fazer ou o que esperar no chat: um chamado para ela sem fim, ou um que ela fez e ainda não leu a
+/// resposta. Sem conseguir ler, vale que sim.
+pub fn pendente(bancada: &str, conversa: i64) -> bool {
+    banco::com(|c| {
+        let Some(a) = banco::da_conversa(c, bancada, conversa)? else { return Ok(false) };
+        Ok(c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM chamados h JOIN mensagens m ON m.id = h.mensagem \
+             WHERE (h.agente = ?1 AND h.estado IN ('fila', 'lendo', 'esperando')) OR (m.autor = ?1 AND h.lida_em IS NULL))",
+            [a.id], |r| r.get(0),
+        )?)
+    })
+    .unwrap_or(true)
+}
+
 // ---------- o ator ----------
 
 /// Como um turno de chamado acaba.

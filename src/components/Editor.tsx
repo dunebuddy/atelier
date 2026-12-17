@@ -15,11 +15,12 @@ import { verImagem } from "./VerImagem";
 import { colarEspecial } from "../colar";
 import { falhou } from "../ui";
 import {
-  Bold, Code, Copy, Heading2, Heading3, Italic, Link2, List, ListChecks, ListOrdered, Lock, Paperclip, Quote, Scissors, SquareCode, Strikethrough, Table as IconeTabela,
+  Bold, Code, Heading2, Heading3, Italic, Link2, List, ListChecks, ListOrdered, Lock, Paperclip, Quote, SquareCode, Strikethrough, Table as IconeTabela,
 } from "lucide-react";
 import { abrirNoNavegador, api, Entrada } from "../api";
 import { abrirSite } from "./Site";
-import { Popover } from "./Popover";
+import { menuDe } from "../menuContexto";
+import { itensDoCodigo } from "../menus";
 
 /** Site (http/https) abre numa aba do atelier (lá tem o botão para o navegador do sistema); o resto (mailto...) vai
  *  para o sistema. */
@@ -233,7 +234,6 @@ export function Editor({
   promptRef.current = prompt;
   const [pedindo, setPedindo] = useState<{ pos: number; top: number; left: number } | null>(null);
   // botão direito com texto selecionado: o nosso menu (Guardar no cofre); sem seleção fica o do sistema
-  const [menuSel, setMenuSel] = useState<{ x: number; y: number } | null>(null);
   const filtrados = (f: string) => {
     const t = sem_acento(f);
     return [...(promptRef.current ? [PROMPT] : []), ...COMANDOS].filter((c) => c.id.startsWith(t) || (c.apelidos ?? []).some((a) => a.startsWith(t)) || sem_acento(c.nome).includes(t));
@@ -527,14 +527,14 @@ export function Editor({
           aoEscolherRef.current?.().then((cs) => { const ed = editorRef.current; if (ed) cs.forEach((c) => inserirArquivo(ed, "file", c)); }).catch(() => {});
         } : undefined} />
       )}
+      {/* botão direito: o menu do app junta às ações de texto o cofre (com trecho selecionado) e o documento citado */}
       <EditorContent editor={editor} className="editor" onContextMenu={(e: React.MouseEvent) => {
-        if (!editor || editor.state.selection.empty || e.shiftKey) return;
-        e.preventDefault();
-        setMenuSel({ x: e.clientX, y: e.clientY });
+        const citado = (e.target as Element).closest?.("[data-codigo]")?.getAttribute("data-codigo");
+        menuDe(() => [
+          !!editor && !editor.state.selection.empty && { rotulo: "Guardar no cofre", icone: <Lock size={14} />, ao: () => guardarNoCofre(editor, codigo) },
+          ...(citado ? ["sep" as const, ...itensDoCodigo(citado)] : []),
+        ], { noCampo: true, abrirLink: (url) => abrirLink(url, pasta) })(e);
       }} />
-      {menuSel && editor && (
-        <MenuDaSelecao editor={editor} x={menuSel.x} y={menuSel.y} documento={codigo} aoFechar={() => setMenuSel(null)} />
-      )}
       {pedindo && editor && prompt && (
         <CaixaPrompt editor={editor} pos={pedindo.pos} top={pedindo.top} left={pedindo.left} ctx={prompt} aoFechar={() => setPedindo(null)} />
       )}
@@ -568,25 +568,6 @@ export function Editor({
         </div>
       )}
     </>
-  );
-}
-
-/** O menu do botão direito com texto selecionado. (Shift+botão direito: o menu do sistema.) */
-function MenuDaSelecao({ editor, x, y, documento, aoFechar }: { editor: Ed; x: number; y: number; documento?: string; aoFechar: () => void }) {
-  // o Popover só pede a posição e o "contains" da âncora: um ponto onde o mouse estava
-  const ancora = { getBoundingClientRect: () => DOMRect.fromRect({ x, y, width: 0, height: 0 }), contains: () => false } as unknown as HTMLElement;
-  const copiar = (recortar: boolean) => {
-    const { from, to } = editor.state.selection;
-    navigator.clipboard.writeText(editor.state.doc.textBetween(from, to, "\n")).catch(() => {});
-    if (recortar) editor.chain().focus().deleteSelection().run();
-    aoFechar();
-  };
-  return (
-    <Popover ancora={ancora} aoFechar={aoFechar} largura={210}>
-      <button className="menu-item" onClick={() => { aoFechar(); guardarNoCofre(editor, documento); }}><Lock size={14} /> Guardar no cofre</button>
-      <button className="menu-item" onClick={() => copiar(false)}><Copy size={14} /> Copiar</button>
-      <button className="menu-item" onClick={() => copiar(true)}><Scissors size={14} /> Recortar</button>
-    </Popover>
   );
 }
 

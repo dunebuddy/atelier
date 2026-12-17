@@ -36,6 +36,7 @@ import * as W from "./workspaces";
 import { mudarBarra } from "./deslizarBarra";
 import { useTrocaDeWorkspace } from "./trocaDeWorkspace";
 import { bate, definirAtalhos, doPainel } from "./atalhos";
+import { ouvirTeclasDaJanela } from "./teclasDaJanela";
 import { definirAgentePadrao } from "./components/conversa/agentes";
 import { BarraStatus, diasAutoArquivar, SeletorWorkspace, VisaoGeralWorkspaces } from "./components/Workspaces";
 
@@ -354,6 +355,7 @@ export default function App() {
   }, [zoom]);
   // atalhos que o Paulo mudou (Configurações → Atalhos)
   useEffect(() => definirAtalhos(prefs?.atalhos), [prefs?.atalhos]);
+  useEffect(() => ouvirTeclasDaJanela(), []);
   useEffect(() => definirAgentePadrao(prefs?.conversa_agente), [prefs?.conversa_agente]);
   useEffect(() => {
     const f = (e: KeyboardEvent) => {

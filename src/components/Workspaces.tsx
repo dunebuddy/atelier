@@ -13,6 +13,7 @@ import { Marca } from "./Marca";
 import { CarinhaAgente } from "./Avisos";
 import { Interruptor } from "./Automacao";
 import { atender, estadoDe, filaDeEspera } from "../agentes";
+import { ItemMenu, menuDe } from "../menuContexto";
 
 /** Pede para abrir o workspace de um item (ou o "Geral", sem id). */
 /** O ícone do workspace: o da bancada (fixo, nunca some) é a marca do atelier; o de um documento, o ícone dele. */
@@ -107,6 +108,23 @@ function ApagarWs({ aoApagar }: { aoApagar: () => void }) {
       <button className="btn mini" onClick={() => setConfirmando(false)}>Não</button>
     </span>
   );
+}
+
+/** Botão direito num workspace (linha da lista ou cartão): os mesmos botões que ele mostra. */
+function itensDoWorkspace({ k, aberto, atual, arquivado, abrir, renomear, desligar, arquivar, desarquivar, apagar }: {
+  k: string; aberto: boolean; atual: boolean; arquivado: boolean;
+  abrir: () => void; renomear?: () => void; desligar: () => void; arquivar: () => void; desarquivar: () => void; apagar: () => void;
+}): (ItemMenu | false)[] {
+  const guardado = !aberto && k !== GERAL;
+  return [
+    { rotulo: "Abrir", icone: <LayoutDashboard size={14} />, ao: abrir },
+    !!renomear && { rotulo: "Renomear", icone: <Pencil size={14} />, ao: renomear },
+    "sep",
+    aberto && !(k === GERAL && atual) && { rotulo: "Desligar (para os terminais)", icone: <Power size={14} />, ao: desligar },
+    guardado && !arquivado && { rotulo: "Arquivar", icone: <Archive size={14} />, ao: arquivar },
+    guardado && arquivado && { rotulo: "Desarquivar", icone: <ArchiveRestore size={14} />, ao: desarquivar },
+    guardado && { rotulo: "Apagar o workspace", icone: <Trash2 size={14} />, perigo: true, confirmar: "Apagar? O documento fica. Clique de novo", ao: apagar },
+  ];
 }
 
 export function SeletorWorkspace({ ws, trocar, fechar, esquecer, renomear, arquivar, desarquivar }: {
@@ -207,7 +225,12 @@ export function SeletorWorkspace({ ws, trocar, fechar, esquecer, renomear, arqui
             const aberto = ws.abertos.includes(k);
             const janelas = ws.estados[k].metades.reduce((n, m) => n + m.janelas.length, 0);
             return (
-              <div key={k} className={`menu-item ws-linha${k === ws.ativo ? " atual" : ""}`} onClick={() => { if (editando !== k) { trocar(k); pop.fechar(); } }}>
+              <div key={k} className={`menu-item ws-linha${k === ws.ativo ? " atual" : ""}`} onClick={() => { if (editando !== k) { trocar(k); pop.fechar(); } }}
+                onContextMenu={menuDe(() => itensDoWorkspace({
+                  k, aberto, atual: k === ws.ativo, arquivado: false,
+                  abrir: () => { trocar(k); pop.fechar(); }, renomear: () => setEditando(k), desligar: () => fechar(k),
+                  arquivar: () => arquivar(k), desarquivar: () => desarquivar(k), apagar: () => esquecer(k),
+                }))}>
                 <span className={`ws-ponto${aberto ? " vivo" : ""}`} title={aberto ? "Aberto (terminais rodando)" : "Fechado (as janelas voltam ao abrir)"} />
                 <NomeWs info={i} editando={editando === k} aoGravar={(n) => renomear(k, n)} aoSair={() => setEditando(null)} classe="ws-titulo">
                   <IconeWs k={k} icone={i.icone} />
@@ -238,7 +261,12 @@ export function SeletorWorkspace({ ws, trocar, fechar, esquecer, renomear, arqui
               {mostrarArquivados && arquivados.map((k) => {
                 const i = ws.info[k] ?? { titulo: k };
                 return (
-                  <div key={k} className="menu-item ws-linha arquivada" title="Clique para abrir (desarquiva)" onClick={() => { trocar(k); pop.fechar(); }}>
+                  <div key={k} className="menu-item ws-linha arquivada" title="Clique para abrir (desarquiva)" onClick={() => { trocar(k); pop.fechar(); }}
+                    onContextMenu={menuDe(() => itensDoWorkspace({
+                      k, aberto: false, atual: false, arquivado: true,
+                      abrir: () => { trocar(k); pop.fechar(); }, desligar: () => fechar(k),
+                      arquivar: () => arquivar(k), desarquivar: () => desarquivar(k), apagar: () => esquecer(k),
+                    }))}>
                     <span className="ws-ponto" />
                     <span className="ws-titulo"><IconeWs k={k} icone={i.icone} />{i.titulo}</span>
                     <span className="dir" style={{ fontSize: 11 }}>{i.arquivado ? `desde ${new Date(i.arquivado).toLocaleDateString("pt-BR")}` : ""}</span>
@@ -603,6 +631,11 @@ export function VisaoGeralWorkspaces({ ws, aoEscolher, aoFechar, fecharWs, renom
               className={`ws-cartao${i === sel ? " sel" : ""}${k === ws.ativo ? " atual" : ""}${aberto ? "" : " guardado"}${info.arquivado ? " arquivado" : ""}`}
               onMouseMove={(ev) => { if (mexeu(ev) && sel !== i) setSel(i); }}
               onClick={() => editando !== k && aoEscolher(k)}
+              onContextMenu={menuDe(() => itensDoWorkspace({
+                k, aberto, atual: k === ws.ativo, arquivado: !!info.arquivado,
+                abrir: () => aoEscolher(k), renomear: () => setEditando(k), desligar: () => fecharWs(k),
+                arquivar: () => arquivar(k), desarquivar: () => desarquivar(k), apagar: () => esquecer(k),
+              }))}
             >
               <div className="ws-cartao-cabeca">
                 <span className="ws-cartao-icone">{k === GERAL ? <Marca tamanho={18} /> : info.icone ?? "📄"}</span>

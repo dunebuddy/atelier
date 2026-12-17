@@ -4,6 +4,18 @@ import { Star } from "lucide-react";
 import { api } from "../api";
 import { falhou } from "../ui";
 
+/** Marca ou desmarca: a tela muda na hora e volta atrás se o banco recusar. */
+export async function marcarFavorito(id: number, favorito: boolean, aoMudar?: (f: boolean) => void) {
+  aoMudar?.(favorito);
+  try {
+    await api.atualizarItem(id, { favorito });
+    window.dispatchEvent(new CustomEvent("atelier:favoritos", { detail: { id, favorito } }));
+  } catch (erro) {
+    aoMudar?.(!favorito);
+    falhou(erro);
+  }
+}
+
 export function Estrela({ item, aoMudar, tam = 14, classe = "" }: {
   item: { id: number; favorito?: boolean };
   aoMudar: (favorito: boolean) => void;
@@ -15,16 +27,9 @@ export function Estrela({ item, aoMudar, tam = 14, classe = "" }: {
     <button
       className={`estrela${f ? " marcada" : ""} ${classe}`}
       title={f ? "Favorito (clique para tirar)" : "Marcar como favorito"}
-      onClick={async (e) => {
+      onClick={(e) => {
         e.stopPropagation();
-        aoMudar(!f);
-        try {
-          await api.atualizarItem(item.id, { favorito: !f });
-          window.dispatchEvent(new CustomEvent("atelier:favoritos", { detail: { id: item.id, favorito: !f } }));
-        } catch (erro) {
-          aoMudar(f);
-          falhou(erro);
-        }
+        void marcarFavorito(item.id, !f, aoMudar);
       }}
     >
       <Star size={tam} fill={f ? "currentColor" : "none"} />

@@ -6,6 +6,8 @@
 //! telas abertas por WebSocket. Trocar de agente encerra o processo e abre o do outro, que recebe a conversa inteira
 //! no primeiro pedido.
 //!
+//! A conversa sem aba, sem trabalho e sem pendência há `PARADA` sai da memória (`soltar`), e `obter` a recarrega do banco.
+//!
 //! Plano: `docs/conversa/PLANO.md`.
 
 pub mod acp;
@@ -14,8 +16,11 @@ pub mod banco;
 pub mod chat;
 pub mod cota;
 pub mod desfazer;
+mod erros;
+mod esperas;
 mod mudou;
 pub mod orquestra;
+mod reiniciar;
 
 use crate::api::Banco;
 use crate::db::{self, Erro};
@@ -27,6 +32,7 @@ use axum::{
     Json,
 };
 use banco::Linha;
+use erros::Quando;
 use futures_util::{SinkExt, StreamExt};
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -123,6 +129,11 @@ impl Quadro {
 const FOLGA: Duration = Duration::from_secs(10);
 /// O trabalho em segundo plano segura o agente por até isto sem dar notícia (ele pode ter acabado sem avisar).
 const LIMITE_SEGUNDO_PLANO: Duration = Duration::from_secs(60 * 60);
+/// Quanto a conversa que ninguém usa fica na memória, com o histórico inteiro. `ATELIER_SOLTA_CONVERSA` (segundos) é dos
+/// testes.
+static PARADA: LazyLock<Duration> = LazyLock::new(|| {
+    Duration::from_secs(std::env::var("ATELIER_SOLTA_CONVERSA").ok().and_then(|s| s.parse().ok()).unwrap_or(120))
+});
 
 /// A ferramenta acabou, mas deixou trabalho rodando: o Claude Code diz isso no resultado do Bash e do Agent.
 fn ficou_em_segundo_plano(e: &Value) -> bool {
@@ -174,6 +185,12 @@ fn viva_se_houver(bancada: &str, id: i64) -> Option<Arc<Viva>> {
     VIVAS.lock().unwrap_or_else(|e| e.into_inner()).get(&(chave(bancada), id)).cloned()
 }
 
+/// Se a conversa está na memória (os testes conferem o que sai).
+#[doc(hidden)]
+pub fn na_memoria(bancada: &str, id: i64) -> bool {
+    viva_se_houver(bancada, id).is_some()
+}
+
 /// A conversa viva (abre o ator se ainda não está rodando).
 fn obter(bancada: &str, id: i64) -> Result<Arc<Viva>, Erro> {
     let mut vivas = VIVAS.lock().unwrap_or_else(|e| e.into_inner());
@@ -205,6 +222,8 @@ pub enum Cmd {
     /// uma tarefa da equipe mudou; `nota`: o que o orquestrador fica sabendo na próxima mensagem
     Equipe { nota: Option<String>, aviso: Option<(String, &'static str)> },
     Parar,
+    /// encerra o processo do agente e abre de novo (reiniciar.rs)
+    Reiniciar,
     Trocar { agente: String },
     Compactar,
     Responder { evento: usize, valor: Value },
@@ -226,6 +245,8 @@ pub enum Cmd {
     Editar { evento: usize, texto: String, desfazer: bool },
     /// "fazer", "planejar" ou "orquestrar" (vale na próxima mensagem)
     Modo { modo: String },
+    /// o título de uma tarefa da equipe mudou: o item dela na lista de tarefas muda junto (orquestra.rs)
+    Renomeada { de: String, para: String },
     /// sai do Planejar e manda o agente executar o plano que fez
     ExecutarPlano,
     EnviarAgora { id: u64 },
@@ -274,6 +295,10 @@ struct Ator {
     ultimo_sinal: Instant,
     /// desde quando nenhuma tela está com a conversa aberta (as abas dos outros workspaces contam como abertas)
     sem_tela: Option<Instant>,
+    /// desde quando nada depende deste ator: depois de `PARADA`, a conversa sai da memória
+    sem_uso: Option<Instant>,
+    /// algo não foi para o banco: o que está na memória é a única cópia, e a conversa fica
+    falhou_ao_gravar: bool,
     /// o que a tela já sabe da conversa fechada com o agente ocupado (`Ocupado`), para não avisar duas vezes
     avisado: Option<&'static str>,
     /// a mensagem que vai sair agora furou a vez, interrompendo o turno: quantas da fila ela junta
@@ -432,7 +457,7 @@ impl Ator {
             viva, conn, bancada, id, cliente: None, entrada: None, sessao_viva: None, agente_vivo: agente, yolo_vivo: false, turno: None, fora_do_turno: false, quebrar_bloco: false,
             precisa_historico: false, carregando: false, corrente: None, ferramentas: HashMap::new(), nota, planejar_aplicado: None, formularios: HashMap::new(),
             compactacoes: HashMap::new(), permissoes: HashMap::new(), sujos: BTreeSet::new(), linha_suja: false,
-            ultimo_sinal: Instant::now(), sem_tela: None, avisado: None, empurrada: None, segundo_plano: vec![], proximo_componente: n as u64 + 1,
+            ultimo_sinal: Instant::now(), sem_tela: None, sem_uso: None, falhou_ao_gravar: false, avisado: None, empurrada: None, segundo_plano: vec![], proximo_componente: n as u64 + 1,
             orquestrar_aplicado: false, pai, entregar: None, contou: String::new(), contou_em: Instant::now(), vigia: Default::default(), chat: Default::default(),
         }
     }
@@ -443,7 +468,8 @@ impl Ator {
         let importar = self.q(|q| q.linha.estado["importar"] == true);
         if importar {
             if let Err(e) = self.garantir().await {
-                self.aviso(&format!("Não consegui importar a sessão: {e}"), "erro");
+                let agente = self.q(|q| q.linha.agente.clone());
+                self.aviso_de_erro(Quando::Importar, &agente, &e);
             }
             self.gravar();
         }
@@ -451,23 +477,72 @@ impl Ator {
             tokio::select! {
                 c = rx.recv() => match c {
                     None | Some(Cmd::Fechar) => break,
-                    Some(c) => self.comando(c).await,
+                    Some(c) => { self.sem_uso = None; self.comando(c).await }
                 },
                 e = receber(&mut self.entrada) => match e {
                     Some(e) => { self.ouviu(); self.do_agente(e).await }
                     None => { self.entrada = None; }
                 },
-                r = esperar_turno(&mut self.turno) => { self.ouvir_o_resto().await; self.turno = None; self.fim_do_turno(r).await }
+                r = esperar_turno(&mut self.turno) => { self.ouvir_o_resto().await; self.turno = None; self.fim_do_turno(r, true).await }
                 _ = relogio.tick() => {
                     self.gravar();
                     self.cuidar_da_tarefa();
+                    self.cuidar_das_esperas();
                     self.cuidar_do_chat().await;
                     self.ver_se_fechou();
+                    if self.soltar(&rx) {
+                        break;
+                    }
                 }
             }
         }
         self.encerrar_agente();
         self.gravar();
+        // o histórico sai aqui, e a memória dele volta ao sistema
+        drop(self);
+        crate::sistema::devolver_memoria();
+    }
+
+    /// Nada depende deste ator: nem aba, nem trabalho, nem pendência. O que só existe na memória também o segura (a fila, o
+    /// recado para a próxima mensagem, a história que a sessão do agente ainda não recebeu), para nada se perder.
+    fn dispensavel(&self) -> bool {
+        // `entregar` só vale para a tarefa: nas outras, o fim do turno o preenche e ninguém o usa
+        self.viva.saida.receiver_count() == 0 && self.turno.is_none() && !(self.filha() && self.entregar.is_some()) && self.ocupado().is_none()
+            && self.nota.is_none() && !self.em_chamado() && !self.falhou_ao_gravar
+            && self.q(|q| q.fila.is_empty() && !(self.precisa_historico && q.linha.sessao.is_some()) && !chat::pergunta_aberta(&q.eventos))
+    }
+
+    /// Sem uso há `PARADA`, a conversa sai do mapa (o histórico está no banco, e `obter` a recarrega). `true`: saiu, e o ator
+    /// acaba.
+    fn soltar(&mut self, rx: &mpsc::UnboundedReceiver<Cmd>) -> bool {
+        if !self.dispensavel() {
+            self.sem_uso = None;
+            return false;
+        }
+        // o agente ainda aberto também tem de estar quieto
+        if self.sem_uso.get_or_insert_with(Instant::now).elapsed() < *PARADA || (self.cliente.is_some() && self.ultimo_sinal.elapsed() < *PARADA) {
+            return false;
+        }
+        // o que só os bancos sabem, perguntado só agora
+        if orquestra::pendente(&self.conn, self.id) || chat::pendente(&self.bancada, self.id) {
+            self.sem_uso = None;
+            return false;
+        }
+        self.gravar();
+        if self.falhou_ao_gravar {
+            return false;
+        }
+        self.encerrar_agente();
+        let mut vivas = VIVAS.lock().unwrap_or_else(|e| e.into_inner());
+        let k = (chave(&self.bancada), self.id);
+        // com o mapa trancado ninguém mais pega a conversa: só o mapa e o ator a têm, e não há pedido esperando
+        let so_nos = vivas.get(&k).is_some_and(|v| Arc::ptr_eq(v, &self.viva)) && Arc::strong_count(&self.viva) == 2;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        if !so_nos || !rx.is_empty() {
+            return false;
+        }
+        vivas.remove(&k);
+        true
     }
 
     /// Chegou algo do agente. Fora de um turno, depois de um silêncio, é ele contando que um trabalho em segundo plano
@@ -908,16 +983,21 @@ impl Ator {
         let tx = self.conn.unchecked_transaction();
         for (i, e) in &eventos {
             if let Err(e) = banco::gravar_evento(&self.conn, self.id, *i, e) {
+                self.falhou_ao_gravar = true;
                 eprintln!("atelier: conversa {}: {e}", self.id);
             }
         }
         if let Some(l) = linha {
             if let Err(e) = banco::gravar(&self.conn, &l) {
+                self.falhou_ao_gravar = true;
                 eprintln!("atelier: conversa {}: {e}", self.id);
             }
         }
         if let Ok(tx) = tx {
-            let _ = tx.commit();
+            if let Err(e) = tx.commit() {
+                self.falhou_ao_gravar = true;
+                eprintln!("atelier: conversa {}: {e}", self.id);
+            }
         }
         self.sujos.clear();
         self.linha_suja = false;
@@ -995,7 +1075,8 @@ impl Ator {
                     `como_mostrar` antes do primeiro uso. `atualizar` muda um já mostrado (progresso, números novos). Nunca desenhe \
                     gráfico ou tabela com caracteres, nem gere um arquivo HTML só para mostrar isso.\n\
                     \x20 - `perguntar`: toda decisão que depende do Paulo, com as opções (ou texto livre); não deixe a pergunta perdida no \
-                    meio do texto. Antes, explique o contexto. Retorna na hora; a resposta dele chega como a próxima mensagem. Depois de perguntar, encerre o turno.\n\
+                    meio do texto. Antes de chamar, explique numa mensagem o que o Paulo precisa saber para decidir (ele pode não ter lido o \
+                    que veio antes); a pergunta tem de se entender sozinha. Retorna na hora; a resposta dele chega como a próxima mensagem. Depois de perguntar, encerre o turno.\n\
                     \x20 - `conversas`, `ler_conversa`, `buscar_conversas`: as outras conversas da árvore deste workspace (documento pai, \
                     filhos, irmãos). Consulte quando o Paulo citar algo que foi conversado antes.\n\
                     \x20 - Chat (`chat`, `falar`): os outros agentes do atelier, cada um com o próprio trabalho. O endereço é bancada/número.\n\
@@ -1231,6 +1312,8 @@ impl Ator {
                 }
             }
             Cmd::Parar => self.parar().await,
+            Cmd::Reiniciar => self.reiniciar().await,
+            Cmd::Renomeada { de, para } => self.renomear_item(&de, &para),
             Cmd::Encerrar => self.encerrar_ja().await,
             Cmd::Trocar { agente } => self.trocar(agente).await,
             Cmd::Compactar => {
@@ -1274,7 +1357,8 @@ impl Ator {
             }
             Cmd::Opcao { config, valor } => {
                 if let Err(e) = self.opcao(&config, valor).await {
-                    self.aviso(&format!("Não consegui mudar: {e}"), "erro");
+                    let agente = self.q(|q| q.linha.agente.clone());
+                    self.aviso_de_erro(Quando::Mudar, &agente, &e);
                 }
             }
             Cmd::Usado { evento } => self.mudar_evento(evento, |e| e["usado"] = json!(true)),
@@ -1449,9 +1533,7 @@ impl Ator {
         self.meta();
         if let Err(e) = self.garantir().await {
             self.q(|q| q.trabalhando = false);
-            let login = ["auth", "login", "api key", "credential", "unauthorized", "not logged"].iter().any(|k| e.to_lowercase().contains(k));
-            let dica = if login { format!("\n\nParece que falta entrar na sua conta. {}", agentes::dica_login(&agente)) } else { String::new() };
-            self.aviso(&format!("Não consegui falar com o {}: {e}{dica}", agentes::nome(&agente)), "erro");
+            self.aviso_de_erro(Quando::Abrir, &agente, &e);
             self.meta();
             self.mandar(json!({ "op": "fim", "motivo": "erro" }));
             self.gravar();
@@ -1512,7 +1594,7 @@ impl Ator {
             }
             Err(e) => {
                 self.q(|q| q.trabalhando = false);
-                self.aviso(&format!("O agente não recebeu a mensagem: {e}"), "erro");
+                self.aviso_de_erro(Quando::Enviar, &agente, &e);
                 self.encerrar_agente();
                 self.meta();
                 self.mandar(json!({ "op": "fim", "motivo": "erro" }));
@@ -1604,7 +1686,8 @@ impl Ator {
         Ok(())
     }
 
-    async fn fim_do_turno(&mut self, r: Resposta) {
+    /// `segue`: false quando a sessão vai reiniciar, e a fila e a entrega da tarefa ficam para depois.
+    async fn fim_do_turno(&mut self, r: Resposta, segue: bool) {
         self.corrente = None;
         self.q(|q| q.trabalhando = false);
         let motivo = match r {
@@ -1622,7 +1705,8 @@ impl Ator {
             Err(e) => {
                 let mais = match self.cliente.clone() { Some(c) => c.ultimo_erro().await, None => String::new() };
                 let texto = if mais.trim().is_empty() { e } else { format!("{e}\n{mais}") };
-                self.aviso(&format!("O agente parou com erro: {}", cortar(&texto, 1500)), "erro");
+                let agente = self.agente_vivo.clone();
+                self.aviso_de_erro(Quando::Turno, &agente, &texto);
                 "erro".into()
             }
         };
@@ -1649,6 +1733,9 @@ impl Ator {
         self.mandar(json!({ "op": "fim", "motivo": motivo, "chamado": self.responde_em().is_some() }));
         self.gravar();
         self.chamado_acabou(&motivo);
+        if !segue {
+            return;
+        }
         self.entregar = Some(match motivo.as_str() { "end_turn" => "pronta", "cancelled" => "parada", _ => "falhou" });
         self.proxima_da_fila().await;
         self.tentar_entregar();
@@ -1745,7 +1832,8 @@ impl Ator {
                     self.entrada = None;
                     self.sessao_viva = None;
                     if self.turno.is_none() && !erro.trim().is_empty() && self.q(|q| q.trabalhando) {
-                        self.aviso(&format!("O agente fechou: {}", cortar(&erro, 1500)), "erro");
+                        let agente = self.agente_vivo.clone();
+                        self.aviso_de_erro(Quando::Turno, &agente, &format!("o agente fechou\n{erro}"));
                     }
                 }
             }
@@ -1799,6 +1887,9 @@ impl Ator {
                 self.corrente = Some((nosso.to_string(), i, mid));
             }
             "tool_call" | "tool_call_update" => {
+                if self.mcp_nao_ligou(u) {
+                    return;
+                }
                 self.corrente = None;
                 let tid = u["toolCallId"].as_str().unwrap_or("").to_string();
                 let i = match self.ferramentas.get(&tid) {
@@ -2015,6 +2106,7 @@ impl Ator {
                 Ok(json!("Pergunta mostrada ao Paulo. Encerre o turno agora: a resposta dele chega como a próxima mensagem."))
             }
             "chat" | "falar" => self.no_chat(nome, a),
+            "esperando" => self.esperando(a),
             outro => Err(format!("ferramenta desconhecida: {outro}")),
         }
     }
@@ -2722,6 +2814,7 @@ async fn ligar(socket: WebSocket, viva: Arc<Viva>) {
                 retorno: None,
             },
             "parar" => Cmd::Parar,
+            "reiniciar" => Cmd::Reiniciar,
             "trocar" => Cmd::Trocar { agente: d["agente"].as_str().unwrap_or("").to_string() },
             "compactar" => Cmd::Compactar,
             "responder" => Cmd::Responder { evento: i("evento"), valor: d["valor"].clone() },

@@ -1,7 +1,7 @@
 // O que sai e o que entra num texto ou num código: o mesmo diff das edições de arquivo da conversa.
 import { useMemo } from "react";
 import { contar, diffLinhas } from "../diff";
-import { Diff, Stat } from "../Diff";
+import { Diff, Stat } from "../VistaDiff";
 import { ComCopiar } from "./Copiar";
 import { Entrada } from "./Entrada";
 

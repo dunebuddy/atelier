@@ -28,7 +28,7 @@ import { useSoltarArquivos } from "../../soltar";
 import { bate, combinacao } from "../../atalhos";
 import { AGENTES, IDS, nomeDo, Pontinhos, Selo, Trabalhando, type AgenteId } from "./agentes";
 import { contar, diffLinhas, type LinhaDiff } from "./diff";
-import { Diff, Stat } from "./Diff";
+import { Diff, Stat } from "./VistaDiff";
 import { hora, nomeDoDia } from "./hora";
 import { abrirChamada, IdDaConversa } from "./daConversa";
 import { abrirArquivo, Markdown } from "./Markdown";

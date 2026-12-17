@@ -50,6 +50,16 @@ O projeto segue o versionamento semântico. Para escolher o número:
 - **1.0:** quando o Paulo passar uma semana usando sem achar nada que precise arrumar na hora. Hoje, a edição de
   arquivos (Markdown à mão) ainda impede.
 
+Antes de tudo, deixe as ferramentas deste computador iguais às do GitHub. O GitHub usa sempre a versão estável mais nova; se aqui estiver mais velha, os testes passam aqui e falham lá.
+
+```bash
+rustup update stable && rustc --version   # o mesmo Rust (e Cargo) do GitHub
+bun upgrade && bun --version               # o mesmo Bun do setup-bun
+node --version                             # o Node que o Vite pede
+```
+
+Se alguma versão mudou, rodar os testes (`cargo test -p atelier-core`) e o `tsc` aqui antes do commit da versão.
+
 ```bash
 node scripts/versao.mjs X.Y.Z
 git commit -am "Versão X.Y.Z"

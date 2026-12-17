@@ -70,7 +70,7 @@ issue #27): serve para abrir o agente e conversar, não para guardar.
   issues com ele; o commit que resolve termina com `Closes #N` (tem de ser a palavra em inglês: "Fecha" o
   GitHub não entende; ele fecha a issue ao entrar na `master`). O que saiu em
   cada versão está nas issues fechadas, nas releases e no git. Push e tag (versão) só com o
-  ok dele. A ordem da versão é: commit, push da `master`, esperar o workflow "testes" daquele commit passar
+  ok dele. A ordem da versão é: atualizar Rust, Bun e Node (se mudou, rodar os testes e o `tsc` antes do commit), commit, push da `master`, esperar o workflow "testes" daquele commit passar
   (`gh run watch`) e só então criar e subir a tag; se falhar, consertar em novo commit, sem tag.
 - **Número da versão:** o projeto segue o versionamento semântico.
   - **Minor (0.3.0, 0.4.0...):** uma capacidade nova grande, que muda como o Paulo usa o atelier (ex.: o Chat, o

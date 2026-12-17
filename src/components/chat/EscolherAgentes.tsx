@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Selo } from "../conversa/agentes";
 import { Bancada } from "./Bancada";
-import { Estado } from "./Estado";
+import { SituacaoDoAgente } from "./SituacaoDoAgente";
 import { useNomes } from "./estado";
 import { procurar } from "./nomes";
 import { chamavel, conectado, type Agente } from "./tipos";
@@ -29,7 +29,7 @@ export function EscolherAgentes({ agentes, marcados, mudar }: { agentes: Agente[
               {daqui.map((a) => (
                 <label key={a.id}>
                   <input type="checkbox" checked={marcados.includes(a.id)} onChange={(e) => mudar(e.target.checked ? [...marcados, a.id] : marcados.filter((x) => x !== a.id))} />
-                  <Selo agente={a.agente} tamanho={18} /> <b>{nomes.nome(a.id)}</b>{a.papel && <span>{a.titulo}</span>}{!conectado(a) && <Estado situacao={a.situacao} />}
+                  <Selo agente={a.agente} tamanho={18} /> <b>{nomes.nome(a.id)}</b>{a.papel && <span>{a.titulo}</span>}{!conectado(a) && <SituacaoDoAgente situacao={a.situacao} />}
                 </label>
               ))}
             </fieldset>

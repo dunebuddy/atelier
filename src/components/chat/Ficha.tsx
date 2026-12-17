@@ -2,7 +2,7 @@ import { MessageSquare, UserMinus } from "lucide-react";
 import { nomeDo, Selo } from "../conversa/agentes";
 import { Popover } from "../Popover";
 import { Bancada } from "./Bancada";
-import { Estado } from "./Estado";
+import { SituacaoDoAgente } from "./SituacaoDoAgente";
 import { falarDireto, useAgente, useChat } from "./estado";
 import { Papel } from "./Papel";
 
@@ -18,7 +18,7 @@ export function Ficha({ id, ancora, fechar, tirar }: { id: string; ancora: HTMLE
           <Selo agente={agente.agente} tamanho={26} />
           <div><b>{agente.titulo}</b><span>{nomeDo(agente.agente)}{agente.conversa != null && ` #${agente.conversa}`} · <Bancada de={id} /></span></div>
         </div>
-        <Estado situacao={agente.situacao} />
+        <SituacaoDoAgente situacao={agente.situacao} />
         {agente.conversa != null && (daqui ? <Papel agente={agente} salvo={fechar} /> : agente.papel && <span>Papel no chat: <b>{agente.papel}</b></span>)}
       </div>
       {(agente.conversa != null || tirar) && <div className="menu-sep" />}

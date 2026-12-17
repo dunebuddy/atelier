@@ -17,3 +17,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
       - run: cargo test -p atelier-core
+
+  # No Windows e no macOS o disco não diferencia maiúsculas: dois nomes que só mudam nisso quebram o build lá.
+  tela:
+    name: Nomes e tipos da tela
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Nomes de arquivo que só diferem na maiúscula
+        run: |
+          iguais=$(git ls-files | sort -f | uniq -di)
+          # o import não leva a extensão: estado.ts e Estado.tsx também se confundem
+          modulos=$(git ls-files | sed -nE 's/\.(d\.ts|tsx?|jsx?|mjs|json)$//p' | sort -u | sort -f | uniq -di)
+          if [ -n "$iguais$modulos" ]; then
+            printf 'Nomes que só diferem na maiúscula:\n%s\n%s\n' "$iguais" "$modulos"
+            exit 1
+          fi
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: node_modules/.bin/tsc --noEmit -p .

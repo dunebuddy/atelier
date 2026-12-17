@@ -2,7 +2,7 @@ import { useState } from "react";
 import { ChevronDown, UserPlus, X } from "lucide-react";
 import { Selo } from "../conversa/agentes";
 import { Bancada } from "./Bancada";
-import { Estado } from "./Estado";
+import { SituacaoDoAgente } from "./SituacaoDoAgente";
 import { useNomes } from "./estado";
 import { conectado, type Agente, type Canal } from "./tipos";
 
@@ -20,7 +20,7 @@ function PorBancada({ agentes, ver }: { agentes: Agente[]; ver: (id: string, anc
         {daqui.map((a) => (
           <button key={a.id} className="ch-membro" onClick={(e) => ver(a.id, e.currentTarget)} title={a.titulo}>
             <Selo agente={a.agente} tamanho={20} />
-            <span><b>{nomes.nome(a.id)}</b><Estado situacao={a.situacao} /></span>
+            <span><b>{nomes.nome(a.id)}</b><SituacaoDoAgente situacao={a.situacao} /></span>
           </button>
         ))}
       </section>

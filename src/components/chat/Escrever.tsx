@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, AtSign, Users } from "lucide-react";
 import { falhou, guardar, ler as lerGuardado } from "../../ui";
-import { Estado } from "./Estado";
+import { SituacaoDoAgente } from "./SituacaoDoAgente";
 import { apiChat, useChat, useNomes } from "./estado";
 import { ler, mesmoNome, procurar, rotuloPara, type Duvida } from "./nomes";
 import { Quem } from "./Quem";
@@ -112,7 +112,7 @@ export function Escrever({ canal, membros }: { canal: Canal; membros: Agente[] }
             {opcoes.map((o, k) => (
               <button key={o === TODOS ? o : o.id} role="option" aria-selected={k === atual} className={k === atual ? "atual" : ""} title={o === TODOS ? undefined : o.titulo} onMouseDown={(e) => { e.preventDefault(); citar(o); }}>
                 {o === TODOS ? <><Users size={16} /> <b>todos</b> <em>chama os {daqui.filter(conectado).length} conectados</em></>
-                  : <><Quem id={o.id} />{o.papel && <small>{o.titulo}</small>} <em><Estado situacao={o.situacao} /></em></>}
+                  : <><Quem id={o.id} />{o.papel && <small>{o.titulo}</small>} <em><SituacaoDoAgente situacao={o.situacao} /></em></>}
               </button>
             ))}
           </div>

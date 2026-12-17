@@ -126,12 +126,49 @@ pub struct Preferencias {
     pub janela: Janela,
     #[serde(default)]
     pub orquestrador: Orquestrador,
+    /// quanto demora cada etapa e quanta memória e CPU o app usa, só neste computador (Configurações → Desempenho)
+    #[serde(default)]
+    pub telemetria: Telemetria,
     /// atalhos de teclado mudados pelo Paulo: id → combinação ("Ctrl+Alt+R"); vazio = o padrão
     #[serde(default)]
     pub atalhos: std::collections::BTreeMap<String, String>,
     /// por id da integração ("claude-code", "codex"...)
     #[serde(default)]
     pub agentes: std::collections::BTreeMap<String, UsoAgente>,
+    #[serde(default)]
+    pub graficos: Graficos,
+}
+
+/// As cores dos gráficos da conversa (Configurações → Aparência): os ids de `graficos/esquemas.ts`; vazio = o padrão.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Graficos {
+    #[serde(default)]
+    pub categorias: String,
+    #[serde(default)]
+    pub escala: String,
+}
+
+/// A coleta de desempenho (core/src/telemetria): vem ligada.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Telemetria {
+    #[serde(default = "verdadeiro")]
+    pub ativa: bool,
+    /// quantos dias guardar
+    #[serde(default = "trinta")]
+    pub dias: u32,
+    /// teto de disco: passando, saem os dias mais velhos
+    #[serde(default = "duzentos")]
+    pub max_mb: u32,
+}
+
+impl Default for Telemetria {
+    fn default() -> Self {
+        Telemetria { ativa: true, dias: 30, max_mb: 200 }
+    }
+}
+
+fn duzentos() -> u32 {
+    200
 }
 
 /// De onde o modo Orquestrar da conversa escolhe os modelos (Configurações → Orquestrador).
@@ -152,6 +189,15 @@ pub struct Orquestrador {
     /// só as diretivas que a pessoa mudou: "provedor/modelo" → texto
     #[serde(default)]
     pub diretivas: std::collections::BTreeMap<String, String>,
+    /// quantas tarefas de cada conversa rodam ao mesmo tempo, de 1 a 10; None: 5
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub juntas: Option<u32>,
+}
+
+impl Orquestrador {
+    pub fn juntas(&self) -> usize {
+        self.juntas.unwrap_or(5).clamp(1, 10) as usize
+    }
 }
 
 /// Janela e sistema. Fechar (×) para a bandeja continua em `captura.bandeja` (onde sempre esteve).
@@ -249,9 +295,11 @@ impl Default for Preferencias {
             editor: EditorArquivos::default(),
             atualizacao: Atualizacao::default(),
             janela: Janela::default(),
+            telemetria: Default::default(),
             orquestrador: Orquestrador::default(),
             atalhos: Default::default(),
             agentes: Default::default(),
+            graficos: Default::default(),
         }
     }
 }

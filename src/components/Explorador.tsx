@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { ImagemComZoom, useZoom } from "./Zoom";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import { Copy, Link2 } from "lucide-react";
 import { copiarCaminho, copiarLink, linkDoArquivo } from "../links";
 import {
-  ArrowLeft, ArrowUp, ChevronDown, ChevronRight, Code2, Eye, File, FileSpreadsheet, FileText, Film, Folder, FolderOpen, Image, Music, Pencil,
+  ArrowLeft, ArrowUp, Braces, ChevronDown, ChevronRight, Code2, Eye, File, FileSpreadsheet, FileText, Film, Folder, FolderOpen, Image, Music, Pencil,
   ListChecks, RefreshCw, Save, Table, Workflow,
 } from "lucide-react";
 import { api, BASE, Entrada, urlDoArquivo } from "../api";
@@ -25,6 +25,19 @@ import { useFonteEmojis } from "../fontes/embutida";
 import { arrastarArquivo } from "../soltar";
 import { menuDe } from "../menuContexto";
 import { itensDoArquivo } from "../menus";
+import type { EditorMd } from "./EditorMarkdown";
+import { comBom, decodificar, separador as quebraDe } from "../markdown/texto";
+
+// o CodeMirror só é baixado quando se edita um .md
+const EditorMarkdown = lazy(() => import("./EditorMarkdown").then((m) => ({ default: m.EditorMarkdown })));
+
+import { formatoDoArquivo } from "../dados/detectar";
+
+// árvore, jq e os leitores de YAML e TOML: só baixam quando um arquivo de dados abre
+const VisorDados = lazy(() => import("./dados/VisorDados").then((m) => ({ default: m.VisorDados })));
+/** Até aqui um arquivo de texto abre, edita e aceita comentário; o de dados abre no visualizador até o segundo limite. */
+const TEXTO_MAXIMO = 3 * 1024 * 1024;
+const DADOS_MAXIMO = 100 * 1024 * 1024;
 
 /** Abre o explorador numa janela ao lado, na pasta (e, se vier, já mostrando um arquivo). */
 export function abrirExplorador(raiz: string, arquivo?: string, titulo?: string) {
@@ -245,6 +258,9 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
   const [mudouFora, setMudouFora] = useState(false);
   const ehCsv = /\.(csv|tsv)$/i.test(caminho);
   const [tabela, setTabela] = useState(true);
+  const dados = formatoDoArquivo(caminho);
+  // arquivo de dados visto como texto corrido (é onde os comentários aparecem)
+  const [corrido, setCorrido] = useState(false);
   const [versao, setVersao] = useState(0);
   const modRef = useRef<string | null>(null);
   // o que está no disco e o que está no editor, em dia mesmo no meio de uma gravação ou leitura
@@ -256,6 +272,25 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
   // as gravações andam em fila: uma nova não parte antes de a anterior trazer a data do arquivo
   const fila = useRef<Promise<boolean>>(Promise.resolve(true));
   const gravando = useRef(0);
+  // o que o disco tem e o editor não mostra: a marca BOM e, nos textos fora o .md, a quebra do Windows
+  const bom = useRef(false);
+  const crlf = useRef(false);
+  const [utf8, setUtf8] = useState(true);
+  const utf8Ref = useRef(true);
+  const mudarUtf8 = useCallback((v: boolean) => { utf8Ref.current = v; setUtf8(v); }, []);
+  // o editor dos .md: depois de aberto fica montado (cursor e desfazer), escondido enquanto se vê
+  const editorMd = useRef<EditorMd | null>(null);
+  const [mdAberto, setMdAberto] = useState(false);
+  const [conflitos, setConflitos] = useState(0);
+  const conflitosRef = useRef(0);
+  const mudarConflitos = useCallback((n: number) => { conflitosRef.current = n; setConflitos(n); }, []);
+  const [entrou, setEntrou] = useState(0); // quando a última mudança de fora entrou no editor (para o aviso)
+  useEffect(() => {
+    if (!entrou) return;
+    const t = window.setTimeout(() => setEntrou(0), 6000);
+    return () => window.clearTimeout(t);
+  }, [entrou]);
+  const leitura = useRef(0);
   const [salvoAs, setSalvoAs] = useState<string | null>(null);
   const [auto, setAuto] = useState<{ auto_salvar: string; atraso_ms: number }>({ auto_salvar: "desligado", atraso_ms: 1000 });
   useEffect(() => { api.preferencias().then((p) => setAuto(p.editor)).catch(() => {}); }, []);
@@ -263,10 +298,43 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
 
   const ehTexto = info && ["texto", "markdown", "html", "diagrama"].includes(info.especie);
   const carregar = useCallback(async () => {
+    const n = ++leitura.current;
+    const antes = modRef.current;
     const i = await api.infoArquivo(caminho);
     const ler = ["texto", "markdown", "html", "diagrama"].includes(i.especie);
-    const grande = ler && i.tamanho > 3 * 1024 * 1024;
-    const novo = ler && !grande ? await fetch(urlDoArquivo(caminho), { cache: "no-store" }).then((r) => r.text()) : null;
+    const grande = ler && i.tamanho > (formatoDoArquivo(caminho) ? DADOS_MAXIMO : TEXTO_MAXIMO);
+    let novo: string | null = null;
+    if (ler && !grande) {
+      const r = await fetch(urlDoArquivo(caminho), { cache: "no-store" });
+      if (!r.ok) throw new Error(`Não consegui ler ${nomeDe(caminho)}.`);
+      const lido = decodificar(await r.arrayBuffer());
+      if (n !== leitura.current) return; // já há uma leitura mais nova
+      const md = i.especie === "markdown";
+      const windows = !md && quebraDe(lido.texto) === "\r\n";
+      // o editor de .md aberto recebe a mudança sem perder o que está sendo escrito
+      const ed = md ? editorMd.current : null;
+      if (ed && textoRef.current != null) {
+        // gravamos durante a leitura: o que veio pode ser o de antes; a próxima conferência resolve
+        if (gravando.current > 0 || modRef.current !== antes) return;
+        mudarUtf8(lido.utf8);
+        if (!lido.utf8) return; // regravado noutra codificação: não entra no editor, e o salvar recusa
+        bom.current = lido.bom;
+        if (lido.texto !== textoRef.current) {
+          ed.receber(textoRef.current, lido.texto);
+          setEntrou(Date.now());
+        }
+        mudarTexto(lido.texto);
+        mudarEditado(ed.texto() === lido.texto ? null : ed.texto());
+        modRef.current = i.modificado;
+        setInfo(i);
+        setVersao((v) => v + 1);
+        setMudouFora(false);
+        return;
+      }
+      novo = windows ? lido.texto.replace(/\r\n/g, "\n") : lido.texto;
+      if (!temPendencia()) { bom.current = lido.bom; crlf.current = windows; mudarUtf8(lido.utf8); }
+    }
+    if (n !== leitura.current) return;
     // há o que salvar (talvez digitado durante a leitura): não troca o texto nem a data, para não gravar por cima
     if (temPendencia()) {
       if (i.modificado !== modRef.current) setMudouFora(true);
@@ -278,7 +346,7 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
     if (novo != null) { mudarTexto(novo); mudarEditado(null); }
     setVersao((v) => v + 1);
     setMudouFora(false);
-  }, [caminho, temPendencia, mudarTexto, mudarEditado]);
+  }, [caminho, temPendencia, mudarTexto, mudarEditado, mudarUtf8]);
 
   useEffect(() => { carregar().catch(falhou); }, [carregar]);
   // o agente pediu para abrir este arquivo, que já está aberto: relê
@@ -301,8 +369,8 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
       // a data que mudou pode ser a da nossa própria gravação
       if (gravando.current > 0 || modRef.current !== antes) return;
       if (i.modificado !== modRef.current) {
-        if (pendente) setMudouFora(true);
-        else carregar();
+        if (pendente && !editorMd.current) setMudouFora(true);
+        else carregar().catch(falhou);
       }
     } catch { /* arquivo sumiu */ }
   }, [caminho, pendente, carregar]);
@@ -325,7 +393,8 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
   const fonte = editado ?? texto;
   const [desenhado, setDesenhado] = useState<string | null>(null);
   useEffect(() => {
-    if (fonte == null || (!ehDiagrama && !(ehMarkdown && md))) return;
+    // escrevendo um .md a moldura não está na tela: redesenha ao voltar para "Ver"
+    if (fonte == null || (ehMarkdown && editando) || (!ehDiagrama && !(ehMarkdown && md))) return;
     let vivo = true;
     const t = window.setTimeout(() => {
       const p = ehDiagrama ? diagramaHtml(fonte) : comDiagramas(md!.marked.parse(fonte, { async: false }) as string);
@@ -333,39 +402,57 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
     }, desenhado == null ? 0 : 300);
     return () => { vivo = false; window.clearTimeout(t); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [fonte, ehDiagrama, ehMarkdown, md]);
+  }, [fonte, ehDiagrama, ehMarkdown, md, editando]);
 
   // salvar não sai do modo editar. `avisando`: o botão e o Ctrl+S; o auto-salvar só atualiza o "salvo às" da barra
-  const salvar = useCallback((avisando = false) => {
+  const salvar = useCallback((avisando = false, repetir = true): Promise<boolean> => {
     gravando.current++;
+    let mudouNoDisco = false;
     fila.current = fila.current.then(async () => {
       const conteudo = editadoRef.current;
       if (conteudo == null || conteudo === textoRef.current) return true;
+      if (!utf8Ref.current) {
+        if (avisando) avisar("O arquivo não está em UTF-8: salvar aqui estragaria os acentos.");
+        return false;
+      }
+      if (conflitosRef.current) {
+        if (avisando) avisar("Antes de salvar, escolha: manter a sua versão ou pegar a do agente.");
+        return false;
+      }
+      const disco = comBom(crlf.current ? conteudo.replace(/\n/g, "\r\n") : conteudo, bom.current);
       try {
-        const r = await api.salvarArquivo(caminho, conteudo, modRef.current);
+        const r = await api.salvarArquivo(caminho, disco, modRef.current);
         modRef.current = r.modificado;
         mudarTexto(conteudo);
         // o que foi digitado durante a gravação continua pendente, para o próximo salvamento
         if (editadoRef.current === conteudo) mudarEditado(null);
-        setInfo((i) => i && { ...i, modificado: r.modificado, tamanho: new Blob([conteudo]).size });
+        setInfo((i) => i && { ...i, modificado: r.modificado, tamanho: new Blob([disco]).size });
         setSalvoAs(new Date().toLocaleTimeString("pt-BR"));
         if (avisando) avisar(`Salvo: ${nomeDe(caminho)}`);
         return true;
       } catch (e) {
-        if (String(e).includes("mudou enquanto")) setMudouFora(true);
+        if (String(e).includes("mudou enquanto")) {
+          // no editor de .md as duas mudanças se juntam; nos outros, a escolha é recarregar
+          if (editorMd.current && repetir) { mudouNoDisco = true; return false; }
+          if (!editorMd.current) setMudouFora(true);
+        }
         falhou(e);
         return false;
       }
     }).finally(() => { gravando.current--; });
-    return fila.current;
-  }, [caminho, mudarTexto, mudarEditado]);
+    return fila.current.then(async (ok) => {
+      if (!mudouNoDisco) return ok;
+      await carregar().catch(falhou);
+      return salvar(avisando, false);
+    });
+  }, [caminho, mudarTexto, mudarEditado, carregar]);
 
   // auto-salvar "depois de uma pausa" (nunca por cima de uma mudança feita fora)
   useEffect(() => {
-    if (auto.auto_salvar !== "atraso" || !pendente || mudouFora) return;
+    if (auto.auto_salvar !== "atraso" || !pendente || mudouFora || conflitos) return;
     const t = window.setTimeout(() => salvar(), Math.max(200, auto.atraso_ms));
     return () => window.clearTimeout(t);
-  }, [editado, auto, pendente, mudouFora, salvar]);
+  }, [editado, auto, pendente, mudouFora, conflitos, salvar]);
 
   // "ao sair do arquivo": trocar de janela também conta
   useEffect(() => {
@@ -386,13 +473,16 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
 
   // comentários: markdown, texto e HTML, vendo (não editando)
   const comoTabela = !!info && ehCsv && tabela && info.especie === "texto";
-  const comentavel = !!info && !editando && !comoTabela
+  // o arquivo de dados grande só abre no visualizador (sem editar nem comentar)
+  const soVisor = !!dados && !!info && info.tamanho > TEXTO_MAXIMO;
+  const comentavel = !!info && !editando && !comoTabela && !soVisor
     && ((texto != null && ["markdown", "texto", "html"].includes(info.especie)) || info.especie === "pdf");
   const { dados: coments, mexer } = useComentarios(caminho, comentavel);
   const [margem, setMargem] = useState<boolean | null>(null);
   const [focoC, setFocoC] = useState<number | null>(null);
   const moldura = useRef<HTMLIFrameElement | null>(null);
-  const verMargem = comentavel && (margem ?? false);
+  const noVisor = !!dados && info?.especie === "texto" && !editando && !corrido;
+  const verMargem = comentavel && !noVisor && (margem ?? false);
   const grifar = useCallback(() => enviarGrifos(moldura.current, coments.comentarios), [coments]);
   useEffect(() => { grifar(); }, [grifar]);
   useEffect(() => {
@@ -423,6 +513,7 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
   if (!info) return <div className="vazio-grande">Abrindo…</div>;
   // CSV/TSV abre como tabela; "Editar" volta para o texto. Texto abre para ler (e comentar); "Editar" edita.
   const mostrarEditor = ehTexto && editando && !comoTabela;
+  const comEditorMd = mdAberto && ehMarkdown && texto != null;
   const origemApi = BASE.replace(/\/api\/?$/, "");
   const ext = caminho.split(".").pop()?.toLowerCase();
 
@@ -433,7 +524,7 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
         <button
           className="btn"
           onClick={async () => {
-            if (pendente && auto.auto_salvar !== "desligado" && !mudouFora) { if (await salvar()) aoVoltar(); return; }
+            if (pendente && auto.auto_salvar !== "desligado" && !mudouFora && !conflitos) { if (await salvar()) aoVoltar(); return; }
             if (!pendente || window.confirm("Descartar as mudanças não salvas?")) aoVoltar();
           }}
         >
@@ -447,13 +538,19 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
         )}
         {aoVerChecklist && <button className="btn" onClick={aoVerChecklist}><ListChecks size={14} /> Ver como checklist</button>}
         {comentavel && (
-          <BotaoComentarios abertos={coments.abertos} total={coments.comentarios.length} aberto={verMargem} alternar={() => setMargem(!verMargem)} />
+          <BotaoComentarios abertos={coments.abertos} total={coments.comentarios.length} aberto={verMargem}
+            alternar={() => { if (noVisor) setCorrido(true); setMargem(!verMargem); }} />
         )}
-        {ehTexto && !(ehCsv && info.especie === "texto") && (
-          <button className="btn" onClick={() => setEditando((v) => !v)}>{editando ? <><Eye size={14} /> Ver</> : <><Pencil size={14} /> Editar</>}</button>
+        {dados && corrido && !editando && <button className="btn" onClick={() => setCorrido(false)}><Braces size={14} /> Visualizador</button>}
+        {ehTexto && !soVisor && !(ehCsv && info.especie === "texto") && (
+          <button className="btn" disabled={!utf8} title={utf8 ? undefined : "O arquivo não está em UTF-8: editar aqui estragaria os acentos. Abra no programa padrão."}
+            onClick={() => {
+              if (!editando && ehMarkdown) { setMdAberto(true); setDesenhado(null); }
+              setEditando(!editando);
+            }}>{editando ? <><Eye size={14} /> Ver</> : <><Pencil size={14} /> Editar</>}</button>
         )}
         {ehCsv && info.especie === "texto" && (
-          <button className="btn" onClick={() => setTabela((v) => !v)}>{tabela ? <><Pencil size={14} /> Editar</> : <><Table size={14} /> Tabela</>}</button>
+          <button className="btn" onClick={() => { setTabela(!tabela); setEditando(tabela); }}>{tabela ? <><Pencil size={14} /> Editar</> : <><Table size={14} /> Tabela</>}</button>
         )}
         {/* sem roubar o foco: o cursor fica no editor */}
         {pendente && <button className="btn primario" onMouseDown={(e) => e.preventDefault()} onClick={() => salvar(true)}><Save size={14} /> Salvar <kbd>Ctrl S</kbd></button>}
@@ -463,6 +560,15 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
         <button className="btn-icone" title="Recarregar" onClick={() => carregar().catch(falhou)}><RefreshCw size={14} /></button>
         <button className="btn-icone" title="Abrir no programa padrão" onClick={() => api.abrirArquivo(caminho).catch(falhou)}><FolderOpen size={14} /></button>
       </div>
+      {conflitos > 0 ? (
+        <div className="aviso-lixeira md-aviso" style={{ margin: "8px 10px 0" }} role="alert">
+          Você e o agente mexeram {conflitos > 1 ? `nas mesmas linhas (${conflitos} trechos marcados` : "na mesma linha (marcada"} em amarelo).
+          <button className="btn" onClick={() => { editorMd.current?.manterMeu(); editorMd.current?.focar(); }}>Manter a minha</button>
+          <button className="btn" onClick={() => { editorMd.current?.pegarDoAgente(); editorMd.current?.focar(); }}>Pegar a do agente</button>
+        </div>
+      ) : entrou > 0 && mostrarEditor && (
+        <div className="md-entrou" role="status">O arquivo mudou fora daqui (talvez o agente): a mudança entrou no texto.</div>
+      )}
       {mudouFora && (
         <div className="aviso-lixeira" style={{ margin: "8px 10px 0" }}>
           O arquivo mudou fora daqui (talvez o agente).
@@ -471,7 +577,17 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
       )}
       <div className={`ex-corpo${verMargem ? " com-margem" : ""}`}>
       <div className="ex-conteudo">
-        {mostrarEditor && texto != null ? (
+        {comEditorMd && (
+          <Suspense fallback={mostrarEditor ? <div className="vazio-grande">Abrindo o editor…</div> : null}>
+            <EditorMarkdown
+              inicial={texto} pasta={pai(caminho)} oculto={!mostrarEditor} api={editorMd}
+              aoMudar={(v) => mudarEditado(v === textoRef.current ? null : v)}
+              aoConflito={mudarConflitos}
+              aoSair={() => { if (auto.auto_salvar === "foco" && temPendencia() && !mudouFora) salvar(); }}
+            />
+          </Suspense>
+        )}
+        {comEditorMd && mostrarEditor ? null : mostrarEditor && !ehMarkdown && texto != null ? (
           <textarea
             className="ex-editor"
             spellCheck={false}
@@ -495,6 +611,8 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
           <DocumentoWord key={versao} url={urlDoArquivo(caminho) + `&v=${versao}`} />
         ) : (info.especie === "markdown" || info.especie === "diagrama") && texto != null ? (
           desenhado != null && <Moldura html={desenhado} base={info.ver ? origemApi + info.ver : undefined} frame={moldura} aoCarregar={grifar} />
+        ) : noVisor && texto != null ? (
+          <Suspense fallback={<div className="vazio-grande">Abrindo…</div>}><VisorDados texto={editado ?? texto} formato={dados} /></Suspense>
         ) : info.especie === "texto" && texto != null ? (
           <Moldura html={`<pre class="txt">${escaparHtml(editado ?? texto)}</pre>`} frame={moldura} aoCarregar={grifar} />
         ) : info.especie === "html" ? (

@@ -8,6 +8,7 @@ import { api, Esquema, Item, Nota, Propriedade, propsDoTipo, Valor } from "../ap
 import { avisar, falhou, guardar, ler, lerBase64, Rota } from "../ui";
 import { useAoReaparecer, useVisivel } from "../visivel";
 import { dataHora } from "../visao";
+import { cronometro } from "../telemetria";
 import { Historico } from "./Historico";
 import { abrirCodigo, ComMencoes } from "./Mencoes";
 import { abrirTerminalEmbutido, MenuPasta } from "./MenuPasta";
@@ -48,19 +49,22 @@ export function PaginaItem({
   // quem avisa muda a cada desenho do painel: guardado num ref para não recarregar o item em laço
   const avisarCarga = useRef(aoCarregar);
   avisarCarga.current = aoCarregar;
+  const visivel = useVisivel();
+  const visivelRef = useRef(visivel);
+  visivelRef.current = visivel;
+  // telemetria: da abertura do documento até ele na tela (as releituras não contam)
+  const medindo = useRef<ReturnType<typeof cronometro> | null>(null);
   const carregar = useCallback(() => {
-    api.item(id).then((it) => { setItem(it); avisarCarga.current(it); }).catch(falhou);
+    api.item(id).then((it) => { setItem(it); avisarCarga.current(it); medindo.current?.(); medindo.current = null; }).catch(falhou);
   }, [id]);
 
   useEffect(() => {
+    medindo.current = cronometro("abrir.documento", visivelRef.current);
     setItem(null);
     carregar();
   }, [carregar]);
 
   // relê ao voltar para o app e ao reaparecer (aba, workspace); escondida, fica quieta
-  const visivel = useVisivel();
-  const visivelRef = useRef(visivel);
-  visivelRef.current = visivel;
   useEffect(() => {
     if (!visivel) return;
     window.addEventListener("focus", carregar);

@@ -200,23 +200,12 @@ Limitação conhecida: no Antigravity, conversas criadas no app ou no IDE dele n
 
 ## 7. Componentes que o agente mostra ("Open UI")
 
-**Decisão (2026-12-14, a pedido do Paulo: "vai ser estúpido a gente não utilizar o pacote"): o pacote do OpenUI
-da Thesys** (`@openuidev/react-ui` 0.20.4 + `react-lang` 1.3.0, MIT, roda 100% local, sem conta). O protótipo tinha
-componentes inventados por nós; a tela de verdade usa os do pacote. O agente escreve OpenUI Lang na ferramenta
-`mostrar` (o manual vem de `como_mostrar`, gerado do próprio pacote por `scripts/openui-manual.mjs` para
-`mcp/src/openui.md`); a tela desenha com o `Renderer`, carregado só quando aparece. Tema pelo `ThemeProvider` com as
-variáveis `--openui-*` apontando para as do atelier (`openuiTema.ts`): segue claro, escuro, Nord e os de arquivo.
-Fora da biblioteca (`openuiLib.ts`): imagens, carrossel, radar/radial, tabela editável. Botão do componente vira
-mensagem ao agente; link abre no atelier; componente respondido fica travado.
+**Hoje (issue #100):** os componentes são do atelier (`src/components/conversa/componentes/`); o agente continua
+escrevendo OpenUI Lang na ferramenta `mostrar`, e o manual (`como_mostrar`) é `mcp/src/componentes.md`. Como ficou e o
+destino de cada componente: [COMPONENTES.md](COMPONENTES.md). Antes disso (0.2.53 a 0.3.2) a tela usava o pacote
+`@openuidev/*` da Thesys.
 
-**Desde a 0.2.53, tudo o que o agente mostra sai pelo pacote** (#58): o texto (`MarkDownRenderer`), as perguntas da
-ferramenta `perguntar` (`OptionCards`, `Input`) e os botões de copiar ficam em `RespostaOpenUI.tsx`. Componente novo para
-a conversa: primeiro ver se o pacote já tem. Continuam nossos a lista de tarefas, as mudanças de arquivo e a permissão.
-Um tema só serve a todas as mensagens (`openuiComTema.tsx`). Os textos fixos em inglês do pacote viram português na
-geração (`vite.openui.ts`), que falha dizendo qual texto mudou quando o pacote é atualizado. Quando usar cada componente:
-`REGRAS` em `openuiLib.ts` (vai para o manual) e as instruções da conversa em `core/src/conversa/mod.rs`.
-
-O texto abaixo foi o plano antes da decisão, mantido para histórico:
+O texto abaixo foi o primeiro plano, mantido para histórico:
 
 Catálogo (★ entra já; o resto também entra nesta leva, como o Paulo pediu "tudo de uma vez"):
 ★ pergunta (única, múltipla, texto, confirmar) · ★ formulário · ★ botões de ação · ★ gráfico (linha, barra, área,
@@ -287,7 +276,7 @@ com a diretiva de fábrica e o que cada provedor consegue fazer, em `catalogo.js
 
 - Cada tarefa é uma conversa com `pai_id`: não aparece na lista nem na busca, e sai junto com a de cima.
 - Só o orquestrador fala com a equipe. O relato volta como mensagem dele (evento `retorno`), e ele confere.
-- Até 3 ao mesmo tempo por conversa; na mesma pasta, só uma que escreve por vez (uma worktree por tarefa fica para depois).
+- Até 5 ao mesmo tempo por conversa (de 1 a 10, em Configurações → Orquestrador); na mesma pasta, só uma que escreve por vez (uma worktree por tarefa fica para depois).
 - Conta com menos de 10% é poupada se outra liberada tem folga. Sem resposta, a cota é "desconhecida", nunca cheia nem vazia.
 - O app fechou no meio: as tarefas ficam "interrompidas", e o orquestrador sabe disso na próxima mensagem.
 - Arquivos mudados: os da equipe entram na mesma lista, com o selo de quem mudou (lidos da conversa da tarefa por

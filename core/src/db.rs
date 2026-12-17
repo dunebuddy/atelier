@@ -41,7 +41,8 @@ pub fn abrir(caminho: &Path) -> Res<Connection> {
     if let Some(dir) = caminho.parent() {
         std::fs::create_dir_all(dir).map_err(|e| Erro::Invalido(format!("não criei {dir:?}: {e}")))?;
     }
-    let conn = Connection::open(caminho)?;
+    let mut conn = Connection::open(caminho)?;
+    conn.profile(Some(crate::telemetria::consulta_sqlite));
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
     let antes: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     migrar(&conn)?;

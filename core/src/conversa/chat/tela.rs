@@ -60,9 +60,9 @@ fn esperando<'a>(eventos: &'a [Value], tipos: &'a [&str]) -> impl Iterator<Item 
         .filter(|(_, e)| e["tipo"].as_str().is_some_and(|t| tipos.contains(&t)) && e["resposta"].is_null())
 }
 
-/// O agente perguntou ao Paulo (`perguntar`), e ele ainda não respondeu nem falou com ele depois.
+/// O agente perguntou ao Paulo (`perguntar`), e ele ainda não respondeu, ignorou nem falou com ele depois.
 pub fn pergunta_aberta(eventos: &[Value]) -> bool {
-    eventos.iter().rev().take_while(|e| e["tipo"] != "usuario").any(|e| e["tipo"] == "pergunta" && e["resposta"].is_null())
+    eventos.iter().rev().take_while(|e| e["tipo"] != "usuario").any(|e| e["tipo"] == "pergunta" && e["resposta"].is_null() && e["ignorada"] != true)
 }
 
 /// "trabalhando", "esperando" (o Paulo), "parado" ou "fechada" (sem aba: acorda se for chamada).

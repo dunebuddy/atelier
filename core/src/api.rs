@@ -208,6 +208,8 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/arquivo", get(crate::explorador::arquivo).put(crate::explorador::salvar))
         .route("/api/arquivo/miniatura", get(crate::explorador::miniatura))
         .route("/api/arquivo/info", get(crate::explorador::info))
+        .route("/api/imagem", get(crate::explorador::imagem))
+        .route("/api/midia", get(crate::explorador::midia))
         .route("/api/ver/{banc}/{*resto}", get(crate::explorador::ver))
         .route("/api/comentar.js", get(crate::explorador::comentar_js))
         .route("/api/comentarios", get(crate::explorador::comentarios).post(crate::explorador::mexer_comentarios))
@@ -216,6 +218,8 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/conversas", get(crate::conversa::listar).post(crate::conversa::criar))
         .route("/api/orquestrador/cotas", get(crate::conversa::orquestra::cotas))
         .route("/api/conversas/{id}/tarefas/{tarefa}", get(crate::conversa::orquestra::mudancas).post(crate::conversa::orquestra::mexer))
+        .route("/api/conversas/{id}/tarefas/{tarefa}/ferramentas", get(crate::conversa::orquestra::ferramentas))
+        .route("/api/conversas/{id}/texto", get(crate::conversa::texto))
         .route("/api/conversas/agentes", get(crate::conversa::agentes_situacao))
         .route("/api/conversas/agentes/{id}/preparar", post(crate::conversa::preparar))
         .route("/api/conversas/importaveis", get(crate::conversa::importaveis))
@@ -242,6 +246,10 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/ditado/nativo/descarregar", post(crate::ditado::api_descarregar))
         .route("/api/terminal", get(crate::terminal::terminal))
         .route("/api/terminal/programas", get(crate::terminal::programas))
+        .route("/api/mcp-agentes", get(crate::mcp_agentes::agentes_instalados))
+        .route("/api/mcp-agentes/{agente}", get(crate::mcp_agentes::servidores))
+        .route("/api/mcp-agentes/{agente}/entrar", post(crate::mcp_agentes::comecar_entrada))
+        .route("/api/mcp-agentes/entradas/{id}", get(crate::mcp_agentes::ver_entrada).delete(crate::mcp_agentes::cancelar_entrada))
         .route("/api/terminal/conpty", get(|| async { Json(serde_json::json!({ "conpty": crate::terminal::conpty() })) }))
         .route("/api/notas/{id}", patch(editar_nota).delete(apagar_nota))
         .route("/api/notas/{id}/restaurar", post(restaurar_nota))
@@ -293,6 +301,11 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/redigir", post(redigir))
         .route("/api/integracoes/{id}", post(instalar_integracao).delete(remover_integracao))
         .route("/api/temas", get(|| async { Json(json!({ "pasta": crate::temas::pasta(), "temas": crate::temas::listar() })) }))
+        .route("/api/telemetria", get(crate::telemetria::geral))
+        .route("/api/telemetria/etapa", get(crate::telemetria::etapa))
+        .route("/api/telemetria/caso", get(crate::telemetria::caso))
+        .route("/api/telemetria/eventos", post(crate::telemetria::eventos))
+        .layer(axum::middleware::from_fn(crate::telemetria::medir_rota))
         .layer(cors)
         .layer(axum::middleware::from_fn(escolher_bancada))
         .layer(axum::middleware::from_fn(guarda))
@@ -1704,7 +1717,17 @@ async fn preferencias(State(b): State<Banco>) -> R {
 }
 
 async fn mudar_preferencias(State(b): State<Banco>, Json(d): Json<Value>) -> R {
-    let mut cfg = cfg_de(&b);
+    let preferencias = gravar_preferencias(&b, &d)?;
+    // a retenção da telemetria mexe em arquivos: fora do trinco da configuração
+    if d.get("telemetria").is_some() {
+        let t = preferencias.telemetria.clone();
+        let _ = tokio::task::spawn_blocking(move || crate::telemetria::configurar(&t)).await;
+    }
+    Ok(Json(json!(preferencias)))
+}
+
+fn gravar_preferencias(b: &Banco, d: &Value) -> db::Res<bancada::Preferencias> {
+    let mut cfg = cfg_de(b);
     if let Some(t) = d.get("tema").and_then(|v| v.as_str()) {
         if !crate::temas::existe(t) {
             return Err(Erro::Invalido(format!("tema desconhecido: {t}")));
@@ -1716,7 +1739,7 @@ async fn mudar_preferencias(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     }
     // zoom, backup, captura, lixeira: mescla só o que veio
     let mut atual = serde_json::to_value(&cfg.preferencias).map_err(|e| Erro::Invalido(e.to_string()))?;
-    for chave in ["zoom", "painel_padrao", "conversa_agente", "backup", "captura", "lixeira", "editor", "agentes", "atualizacao", "atalhos", "janela", "orquestrador"] {
+    for chave in ["zoom", "painel_padrao", "conversa_agente", "backup", "captura", "lixeira", "editor", "agentes", "atualizacao", "atalhos", "janela", "orquestrador", "telemetria", "graficos"] {
         match (d.get(chave), atual.get_mut(chave)) {
             (Some(Value::Object(novo)), Some(Value::Object(velho))) => velho.extend(novo.clone()),
             (Some(v), Some(velho)) if !v.is_object() => *velho = v.clone(),
@@ -1730,7 +1753,11 @@ async fn mudar_preferencias(State(b): State<Banco>, Json(d): Json<Value>) -> R {
         crate::arvore::iniciar_com_sistema(j.iniciar_com_sistema, j.iniciar_escondido).map_err(Erro::Invalido)?;
     }
     bancada::salvar(&cfg)?;
-    Ok(Json(json!(cfg.preferencias)))
+    if d.get("orquestrador").is_some() {
+        let bancadas: Vec<String> = cfg.bancadas.iter().map(|x| x.caminho.clone()).collect();
+        tokio::task::spawn_blocking(move || crate::conversa::orquestra::reavaliar(&bancadas));
+    }
+    Ok(cfg.preferencias.clone())
 }
 
 /// Cria uma bancada nova ou acrescenta uma pasta que já é bancada. `"ativar": true` já abre.

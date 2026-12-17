@@ -2,10 +2,15 @@
 //! do Claude Code (`ATELIER_ACP`) e do próprio `claude`.
 //!
 //! Faz o que o Paulo manda entre chaves na mensagem, nesta ordem: `{{pede}}` (uma permissão), `{{plano TEXTO}}` (aprovar o plano), `{{demora 2}}` (segundos),
-//! `{{erro}}`, `{{cai}}`, `{{antes TEXTO}}` (uma mensagem no meio), `{{falar ONDE | ASSUNTO | TEXTO}}`, `{{pergunta TEXTO | A | B}}`
+//! `{{formulario PERGUNTA}}`, `{{entrar ENDEREÇO}}` (o login de um MCP: um endereço para abrir), `{{erro}}`, `{{cai}}`, `{{antes TEXTO}}` (uma mensagem no meio), `{{falar ONDE | ASSUNTO | TEXTO}}`, `{{pergunta TEXTO | A | B}}`
 //! e `{{diz TEXTO}}`; `{{lento 60}}`: daí em diante, todo turno demora isto. `{{surdo}}`: depois deste pedido, não ouve mais nada; `{{mcp NOME}}`: avisa que o servidor MCP não
-//! ligou, como o adaptador do Codex. Numa pasta com o arquivo `nao-abre`, cai ao abrir (e o que houver nele vai para a
+//! ligou, como o adaptador do Codex; `{{le TÍTULO | ARQUIVO}}` (pode repetir): uma chamada de ferramenta que devolve o
+//! arquivo. Numa pasta com o arquivo `nao-abre`, cai ao abrir (e o que houver nele vai para a
 //! saída de erro); com `sem-retomar`, recusa retomar a sessão. Cada sessão aberta anota o processo (`pid`).
+//! Login de servidor MCP, como o adaptador do Claude Code: `{{login NOME}}` pede o endereço e, aceito, diz que
+//! terminou; `{{desiste NOME}}` pede e cancela o pedido; `{{semlogin NOME}}` diz que o servidor espera login; e o
+//! `/mcp reconnect NOME` pede o endereço depois do turno. Chamado como `claude mcp list`, mostra o arquivo `mcp-list`
+//! da pasta.
 //! Sem `diz`, responde "entendido", ou o que `{{sempre TEXTO}}` mandou responder daí em diante. O que recebe e
 //! o que as ferramentas devolvem vai para `FALSO_LOG/<pasta em que trabalha>/<conversa>.jsonl`.
 
@@ -22,6 +27,18 @@ fn mandar(v: Value) {
 
 fn responder(id: &Value, r: Value) {
     mandar(json!({ "jsonrpc": "2.0", "id": id, "result": r }));
+}
+
+fn avisar(metodo: &str, p: Value) {
+    mandar(json!({ "jsonrpc": "2.0", "method": metodo, "params": p }));
+}
+
+/// O pedido de login de um servidor MCP, como o adaptador do Claude Code manda.
+fn pedir_login(id: u64, sessao: &Value, nome: &str) {
+    mandar(json!({ "jsonrpc": "2.0", "id": id, "method": "elicitation/create", "params": {
+        "sessionId": sessao, "mode": "url", "message": format!("Authenticate with MCP server {nome}"),
+        "url": "https://auth.exemplo.com/authorize?x=1", "elicitationId": format!("mcp-oauth-{id}"),
+    } }));
 }
 
 struct Falso {
@@ -102,6 +119,41 @@ impl Falso {
         }
         let fim = |motivo: &str| responder(id, json!({ "stopReason": motivo }));
 
+        let sessao = &p["sessionId"];
+        if let Some(nome) = texto.strip_prefix("/mcp reconnect ") {
+            self.dizer(sessao, "Couldn't reconnect: needs-auth");
+            fim("end_turn");
+            std::thread::sleep(Duration::from_millis(200));
+            return pedir_login(9002, sessao, nome);
+        }
+        if let Some(nome) = mandou("semlogin") {
+            avisar("_claude/sdkMessage", json!({ "sessionId": sessao, "message": {
+                "type": "system", "subtype": "init", "mcp_servers": [{ "name": nome, "status": "needs-auth" }],
+            } }));
+        }
+        if let Some(nome) = mandou("comlogin") {
+            avisar("_claude/sdkMessage", json!({ "sessionId": sessao, "message": {
+                "type": "system", "subtype": "init", "mcp_servers": [{ "name": nome, "status": "connected" }],
+            } }));
+        }
+        if let Some(nome) = mandou("login") {
+            pedir_login(9001, sessao, nome);
+            let (tx, rx) = channel();
+            if self.esperar(Duration::from_secs(30), |m| m["id"] == 9001 && tx.send(m["result"]["action"].clone()).is_ok()).is_err() {
+                return fim("cancelled");
+            }
+            let acao = rx.try_recv().unwrap_or(Value::Null);
+            self.anotar("login", acao.as_str().unwrap_or(""));
+            if acao == "accept" {
+                avisar("elicitation/complete", json!({ "elicitationId": "mcp-oauth-9001" }));
+            }
+        }
+        if let Some(nome) = mandou("desiste") {
+            pedir_login(9003, sessao, nome);
+            std::thread::sleep(Duration::from_millis(300));
+            avisar("$/cancel_request", json!({ "requestId": 9003 }));
+        }
+
         let plano = mandou("plano");
         if mandou("pede").is_some() || plano.is_some() {
             let ferramenta = match plano {
@@ -113,6 +165,14 @@ impl Falso {
                 "options": [{ "optionId": "sim", "name": "Permitir", "kind": "allow_once" }, { "optionId": "nao", "name": "Recusar", "kind": "reject_once" }],
             } }));
             if self.esperar(Duration::from_secs(600), |m| m["id"] == 9000).is_err() {
+                return fim("cancelled");
+            }
+        }
+        let formulario = mandou("formulario").map(|t| json!({ "mode": "form", "message": t, "requestedSchema": { "type": "object", "properties": { "nome": { "type": "string" } } } }));
+        if let Some(mut pede) = formulario.or_else(|| mandou("entrar").map(|u| json!({ "mode": "url", "message": "Entrar no MCP", "url": u }))) {
+            pede["sessionId"] = p["sessionId"].clone();
+            mandar(json!({ "jsonrpc": "2.0", "id": 9001, "method": "elicitation/create", "params": pede }));
+            if self.esperar(Duration::from_secs(600), |m| m["id"] == 9001).is_err() {
                 return fim("cancelled");
             }
         }
@@ -139,6 +199,14 @@ impl Falso {
             std::thread::sleep(Duration::from_millis(300));
         }
         let partes = |t: &str| t.split('|').map(|x| x.trim().to_string()).collect::<Vec<_>>();
+        for (n, f) in pedido.split("{{le ").skip(1).filter_map(|x| x.split("}}").next()).map(partes).enumerate() {
+            let arquivo = f.get(1).cloned().unwrap_or_default();
+            mandar(json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": p["sessionId"], "update": {
+                "sessionUpdate": "tool_call", "toolCallId": format!("le-{id}-{n}"), "title": f[0], "kind": "read", "status": "completed",
+                "rawInput": { "file_path": arquivo },
+                "content": [{ "type": "content", "content": { "type": "text", "text": std::fs::read_to_string(&arquivo).unwrap_or_default() } }],
+            } } }));
+        }
         if let Some(f) = mandou("falar").map(partes) {
             self.ferramenta("falar", json!({ "onde": f[0], "assunto": f.get(1), "texto": f.get(2) }));
         }
@@ -151,8 +219,12 @@ impl Falso {
 }
 
 fn main() {
-    // chamado como `claude` (a leitura da cota): não há o que contar
-    if std::env::args().len() > 1 {
+    // chamado como `claude` (a leitura da cota, a lista de MCP): só há o que contar na lista
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        if args == ["mcp", "list"] {
+            print!("{}", std::fs::read_to_string("mcp-list").unwrap_or_default());
+        }
         return;
     }
     if let Ok(t) = std::fs::read_to_string("nao-abre") {
@@ -204,6 +276,14 @@ fn main() {
                 responder(id, json!({ "configOptions": eu.opcoes() }));
             }
             "session/prompt" => eu.turno(id, p),
+            // a resposta ao pedido de login feito fora do turno
+            "" if *id == 9002 => {
+                eu.anotar("login", m["result"]["action"].as_str().unwrap_or(""));
+                if m["result"]["action"] == "accept" {
+                    avisar("elicitation/complete", json!({ "elicitationId": "mcp-oauth-9002" }));
+                }
+            }
+            "" => {}
             _ if id.is_null() => {}
             _ => mandar(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "não sei" } })),
         }

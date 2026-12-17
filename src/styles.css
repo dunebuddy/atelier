@@ -854,6 +854,14 @@ tr:hover .celula .vazio, .prop-valor .vazio { opacity: 1; }
 .tema-cartao { border: 2px solid var(--borda); border-radius: 14px; padding: 8px; text-align: left; transition: border-color .12s; }
 .tema-cartao:hover { border-color: var(--borda-forte); }
 .tema-cartao.ativo { border-color: var(--acento); }
+.esquemas-grade { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 200px), 1fr)); gap: 10px; }
+.esquema-cartao { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; }
+.esquema-cartao .tema-nome { padding: 3px 2px 0; }
+.esquema-amostra { display: flex; align-items: flex-end; gap: 3px; width: 100%; height: 44px; }
+.esquema-amostra i { flex: 1; border-radius: 4px 4px 1px 1px; }
+.esquema-rampa { width: 100%; height: 26px; border-radius: 7px; border: 1px solid var(--borda); }
+.esquema-calor { display: grid; grid-template-columns: repeat(7, 1fr); gap: 3px; max-width: 320px; margin-top: 12px; }
+.esquema-calor i { aspect-ratio: 1.6; border-radius: 4px; }
 .tema-amostra { height: 88px; border-radius: 9px; display: flex; overflow: hidden; border: 1px solid rgba(128,128,128,.2); }
 .tema-amostra > div:first-child { width: 30%; }
 .tema-amostra > div:last-child { flex: 1; padding: 12px 10px; display: flex; flex-direction: column; gap: 7px; }
@@ -896,6 +904,12 @@ tr:hover .celula .vazio, .prop-valor .vazio { opacity: 1; }
 .agente-detalhe { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--borda); }
 .agente-nota { font-size: 12.5px; color: var(--texto-2); margin-bottom: 8px; }
 .agente-nota.erro { color: var(--t-red); margin: 6px 0 0; }
+.mcp-agente h4 { display: flex; align-items: center; gap: 8px; margin: 18px 0 8px; }
+.mcp-agente h4 .dica-inline { display: inline-flex; align-items: center; gap: 4px; font-weight: 400; }
+.mcp-linha { display: flex; align-items: center; gap: 12px; }
+.mcp-linha .bancada-nome { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mcp-entrando { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mcp-entrando .agente-nota { flex: 1 1 100%; margin: 0; }
 .selo-aviso { font-size: 10px; font-weight: 650; text-transform: uppercase; letter-spacing: .06em; color: var(--t-yellow); }
 pre.trecho {
   background: var(--codigo); border: 1px solid var(--borda); border-radius: 9px; padding: 10px 12px; margin: 0 0 8px;

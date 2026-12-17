@@ -17,7 +17,6 @@
 :where(.cv-tela) button { font: inherit; color: inherit; background: none; border: none; cursor: pointer; }
 :where(.cv-tela) button:disabled { cursor: default; }
 .cv-carregando { align-items: center; justify-content: center; gap: 8px; color: var(--texto-3); }
-.cv-gira { animation: cv-gira 1s linear infinite; }
 @keyframes cv-gira { to { transform: rotate(360deg); } }
 .cv-fraco { color: var(--texto-3); font-weight: 400; }
 
@@ -129,7 +128,8 @@
 .cv-diff, .cv-saida { margin: 0; border-top: 1px solid var(--borda); font-family: var(--mono); font-size: 12px; line-height: 1.55; background: var(--codigo); overflow-x: auto; }
 .cv-diff { padding: 6px 0; }
 .cv-diff div { padding: 0 12px; white-space: pre; }
-.cv-diff div span { display: inline-block; width: 16px; color: var(--texto-3); }
+.cv-diff div span { display: inline-block; width: 16px; color: var(--texto-3); text-indent: 0; }
+.cv-diff.quebra div { white-space: pre-wrap; overflow-wrap: anywhere; padding-left: 28px; text-indent: -16px; }
 .cv-diff .mais { background: color-mix(in srgb, var(--t-green) 14%, transparent); }
 .cv-diff .menos { background: color-mix(in srgb, var(--t-red) 14%, transparent); }
 .cv-saida { padding: 8px 12px; color: var(--texto-2); }
@@ -167,7 +167,6 @@
 .cv-opcao > span:last-child > span { font-size: 12px; color: var(--texto-3); }
 .cv-opcao-marca { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 6px; background: var(--hover); font-size: 11px; font-weight: 700; color: var(--texto-2); flex-shrink: 0; }
 .cv-opcao.escolhida .cv-opcao-marca { background: var(--acento); color: var(--acento-texto); }
-.cv-opcao-livre { padding: 7px 10px; border: 1px dashed var(--borda-forte); border-radius: 9px; background: none; color: var(--texto); font: inherit; font-size: 13px; outline: none; }
 
 .cv-trabalhando { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--texto-3); margin: 6px 0 0 0; }
 .cv-trabalhando .pontos { display: inline-flex; gap: 3px; }
@@ -287,8 +286,6 @@
 .cv-aviso-botao:hover { border-color: var(--acento); }
 
 .cv-componente { margin-left: 29px; display: flex; flex-direction: column; gap: 6px; }
-.cv-openui { border-radius: 12px; }
-.cv-openui.usado { opacity: .7; pointer-events: none; }
 .cv-permissao-botoes { display: flex; gap: 6px; flex-wrap: wrap; }
 .cv-pergunta .cv-botao { align-self: flex-start; }
 
@@ -402,9 +399,6 @@
 .cv-planejar-faixa span { flex: 1; min-width: 200px; }
 
 /* opções do agente (raciocínio, modo rápido...) */
-.cv-chip-opcao { padding: 3px 10px; border-radius: 99px; font-size: 12px; border: 1px solid var(--borda); color: var(--texto-2); }
-.cv-chip-opcao:hover { background: var(--hover); color: var(--texto); }
-.cv-chip-opcao.atual { background: var(--acento, var(--hover)); color: var(--acento-texto, var(--texto)); border-color: transparent; font-weight: 600; }
 .cv-pop-nota { padding: 4px 10px 8px; font-size: 12px; color: var(--texto-3); max-width: 280px; }
 
 /* imagens que o agente trouxe */
@@ -414,17 +408,20 @@
 .cv-miniatura:hover { border-color: var(--borda-forte); }
 
 /* formulário do agente */
-.cv-form-campo { display: flex; flex-direction: column; gap: 4px; }
-.cv-form-campo + .cv-form-campo { margin-top: 6px; }
-.cv-form-rotulo { font-size: 13px; }
-.cv-form-obrig { color: var(--t-red, #e5484d); }
-.cv-form-desc { font-size: 12px; }
-.cv-form-msg { white-space: pre-wrap; }
-.cv-form-simnao { display: flex; gap: 6px; }
 .cv-form-url { font-family: var(--mono); font-size: 12px; word-break: break-all; }
-.cv-opcao-desc { display: block; font-weight: 400; font-size: 12px; color: var(--texto-3); }
-.cv-form-recusar { gap: 6px; }
-.cv-form-nota { margin-top: 2px; }
+/* login de um servidor MCP */
+.cv-login-mcp { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.cv-login-mcp .cv-cartao-titulo { margin: 0; align-items: flex-start; }
+.cv-login-mcp .cv-cartao-titulo svg { flex-shrink: 0; margin-top: 2px; }
+.cv-login-mcp .cv-cartao-titulo > span { min-width: 0; overflow-wrap: anywhere; }
+.cv-login-mcp.ok { border-color: var(--b-green); }
+.cv-login-mcp.ok .cv-cartao-titulo svg { color: var(--t-green); }
+.cv-login-mcp.ruim { border-color: var(--b-red); }
+.cv-login-mcp.ruim .cv-cartao-titulo svg { color: var(--t-red); }
+.cv-login-mcp .cv-form-url { max-height: 3.2em; overflow: auto; user-select: text; }
+.cv-login-mcp details { align-self: stretch; }
+.cv-login-mcp summary { cursor: pointer; color: var(--texto-3); font-size: 12px; }
+.cv-login-mcp pre { margin: 6px 0 0; padding: 8px; max-height: 180px; overflow: auto; border-radius: 8px; background: var(--hover); font-size: 11.5px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 
 /* voltar até aqui, nova conversa daqui, editar no lugar */
 .cv-turno-acoes { margin-left: auto; display: inline-flex; gap: 2px; opacity: 0; transition: opacity .15s; }
@@ -560,73 +557,14 @@
 .cv-lista-recolhe[aria-expanded="false"] .cvs-seta { transform: rotate(-90deg); }
 .cv-lista-recolhe[aria-expanded="true"] .cvs-seta { transform: none; }
 
-/* ---------- acabamento do OpenUI na conversa ---------- */
-.cvr { margin-left: 29px; min-width: 0; overflow-wrap: anywhere; }
-.cvr .openui-markdown-renderer, .cvr .openui-markdown-renderer :is(p, li, ul, ol, a, li::marker) { font: 400 14px/1.62 "Inter Variable", "Atelier Emoji", "Segoe UI", system-ui, sans-serif; letter-spacing: normal; }
-.cvr .openui-markdown-renderer strong { font: inherit; font-weight: 650; letter-spacing: normal; }
-.cvr .openui-markdown-renderer > * { margin: 0 0 10px; }
-.cvr .openui-markdown-renderer > :last-child { margin-bottom: 0; }
-.cvr .openui-markdown-renderer :is(h1, h2, h3, h4, h5, h6) { font: 600 15px/1.4 "Fraunces Variable", "Atelier Emoji", Georgia, serif; margin: 16px 0 5px; }
-.cvr .openui-markdown-renderer h1 { font-size: 18px; } .cvr .openui-markdown-renderer h2 { font-size: 16.5px; }
-.cvr .openui-markdown-renderer > :first-child { margin-top: 0; }
-.cvr .openui-markdown-renderer :is(ul, ol) { padding-left: 22px; }
-.cvr .openui-markdown-renderer li { margin: 0 0 3px; }
-.cvr .openui-markdown-renderer li :is(ul, ol) { margin: 3px 0 0; }
-.cvr .openui-markdown-renderer li.task-list-item { list-style: none; }
-.cvr .openui-markdown-renderer li input { accent-color: var(--acento); margin: 0 5px 0 -18px; vertical-align: -1px; }
-.cvr .openui-markdown-renderer-link { color: var(--acento) !important; }
-.cvr .openui-markdown-renderer-code { font: 12.5px var(--mono); font-variation-settings: normal; letter-spacing: normal; background: var(--codigo); border: 0; padding: 1px 5px; }
-.cvr .openui-markdown-renderer hr { border: 0; border-top: 1px solid var(--borda); margin: 16px 0; }
-.cvr .openui-markdown-renderer blockquote { border-left: 3px solid var(--borda-forte); padding: 0 0 0 12px; color: var(--texto-2); font-style: normal; quotes: none; line-height: 1.62; }
-.cvr .openui-markdown-renderer blockquote > *::before, .cvr .openui-markdown-renderer blockquote > *::after { content: none !important; }
-
-/* código: o fundo e a letra do atelier, com as cores do pacote */
-.cvr .openui-markdown-renderer .openui-code-block-syntax-highlighter { background: var(--codigo) !important; border: 1px solid var(--borda); border-radius: 10px !important; padding: 10px 14px !important; margin: 0 !important; font: 12.5px/1.55 var(--mono) !important; }
-.cvr .openui-code-block-syntax-highlighter code.language-text, .cvr .openui-code-block-syntax-highlighter code.language-text * { white-space: pre-wrap !important; overflow-wrap: anywhere; }
-.cvr .openui-code-block-syntax-highlighter code, .cvr .openui-code-block-syntax-highlighter code * { font: inherit !important; background: none !important; text-shadow: none !important; }
-.cvr .openui-code-block-wrapper .openui-code-block-copy-button { top: 5px; right: 5px; width: 26px; height: 26px; opacity: .55; }
-.cvr .openui-code-block-wrapper:hover .openui-code-block-copy-button, .cvr .openui-code-block-copy-button:focus-visible { opacity: 1; }
-
-/* tabela */
-.cvr-tabela { position: relative; }
-.cvr .openui-table-container { margin: 0 !important; border-color: var(--borda-forte); border-radius: 10px; }
-.cvr .openui-table, .cvr .openui-table .openui-table-head-label { font-size: 13px; }
-.cvr .openui-table .openui-table-head-label { font-weight: 600; }
-.cvr .openui-table-head { border-bottom-color: var(--borda-forte); }
-.cvr .openui-table :is(th, td) { padding: 6px 12px; white-space: normal; overflow-wrap: normal; }
-.cvr .openui-table th[style*="right"] .openui-table-head-label { justify-content: flex-end; }
-.cvr .openui-table th[style*="center"] .openui-table-head-label { justify-content: center; }
-.cvr-copiar { position: absolute !important; top: -21px; right: 8px; background: var(--bg-elev) !important; border: 1px solid var(--borda-forte) !important; opacity: 0; transition: opacity .15s; }
-.cvr-tabela:hover .cvr-copiar, .cvr-copiar:focus-visible { opacity: 1; }
-
-/* pergunta */
-.cvr-pergunta { margin-left: 29px; display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding: 12px 14px 14px; border: 1px solid var(--borda); border-radius: 12px; background: var(--bg-elev); }
-.cvr-pergunta-titulo { font-size: 14px; font-weight: 650; }
-.cvr-pergunta-detalhe { font-size: 12.5px; color: var(--texto-2); margin-top: -6px; }
-.cvr-pergunta .openui-option-card { padding: 9px 12px; }
-.cvr-pergunta .openui-option-cards__grid, .cvr-pergunta .openui-option-cards__row { gap: 8px; }
-.cvr-pergunta .openui-option-card__title { font-size: 13.5px; line-height: 1.4; font-weight: 550; }
-.cvr-pergunta .openui-option-card--selected { background: var(--acento-suave); }
-.cvr-pergunta.respondida .openui-option-card--selected { opacity: 1; }
-.cvr-pergunta.respondida .openui-option-card--disabled:not(.openui-option-card--selected) { opacity: .8; }
-.cvr-pergunta .openui-button-base:disabled { opacity: .55; color: var(--texto-2); }
-.cvr .openui-markdown-renderer li::marker { font-size: 13px; line-height: 1; color: var(--texto-3); }
-.cvr-pergunta.respondida .openui-option-card--selected .openui-option-card__title { color: var(--texto); }
-.cvr-pergunta input { font-size: 13.5px !important; }
-.cvr-pergunta .openui-option-cards__item:disabled { cursor: default; }
-
-/* a resposta inteira */
-.cvr-copiar-tudo { margin-left: auto; opacity: 0; transition: opacity .15s; }
-.cv-bloco:hover .cvr-copiar-tudo, .cvr-copiar-tudo:focus-within { opacity: 1; }
+/* ---------- o texto do agente e os componentes dele (componentes/) ---------- */
+.cvr { margin-left: 29px; min-width: 0; overflow-wrap: anywhere; font-size: 14px; }
 .cvr-espera { white-space: pre-wrap; line-height: 1.62; }
 .cv-sub-texto .cvr, .cv-plano-texto .cvr { margin-left: 0; }
-
-/* código nos componentes do `mostrar` */
-.cv-openui .openui-code-block-syntax-highlighter { background: var(--codigo) !important; border: 1px solid var(--borda); }
-.cv-openui .openui-code-block-syntax-highlighter :is(code, code *) { background: none !important; text-shadow: none !important; }
-.cv-openui .openui-code-block-syntax-highlighter, .cv-openui .openui-code-block-syntax-highlighter code, .cv-openui .openui-code-block-syntax-highlighter code * { font-family: var(--mono) !important; }
-/* o WebKit não passa o alinhamento do texto para as linhas de dentro: o nome do eixo subia para cima das barras */
-.cv-openui text[dominant-baseline="hanging"] tspan { dominant-baseline: hanging; }
+/* copiar a resposta inteira: no cabeçalho do bloco */
+.cv-copiar-tudo { margin-left: auto; opacity: 0; transition: opacity .15s; }
+.cv-bloco:hover .cv-copiar-tudo, .cv-copiar-tudo:focus-visible { opacity: 1; }
+@media (hover: none) { .cv-copiar-tudo { opacity: 1; } }
 
 /* o que o Paulo mandou: clicar abre (na mensagem, na caixa e na lateral) */
 .cv-chip-abre:hover { background: var(--acento-suave); color: var(--texto); }
@@ -649,9 +587,10 @@
 .cv-titulo-linha .cv-renomear { opacity: 0; }
 .cv-cab:hover .cv-titulo-linha .cv-renomear, .cv-titulo-linha .cv-renomear:focus-visible { opacity: 1; }
 
-/* as listas de tarefas que já terminaram */
+/* o que já passou, recolhido: as listas de tarefas anteriores e o "Do ciclo anterior" das outras seções */
 .cv-antes-cab { display: flex; align-items: center; gap: 5px; width: 100%; padding: 6px 8px; border-radius: 7px; font-size: 12px; color: var(--texto-3); text-align: left; }
 .cv-antes-cab:hover { color: var(--texto); }
+.cv-antes-cab[aria-expanded="false"] .cvs-seta { transform: rotate(-90deg); }
 .cv-antes-cab[aria-expanded="true"] .cvs-seta { transform: none; }
 .cv-antes-lista > div:first-child { display: flex; align-items: center; border-radius: 8px; }
 .cv-antes-lista > div:first-child:hover, .cv-antes-lista > div:first-child:focus-within { background: var(--hover); }
@@ -674,10 +613,8 @@
    passa pelo nome de quem trabalha */
 .cv-respira { flex-shrink: 0; color: var(--acento); animation: cv-respira 2.4s infinite ease-in-out; }
 @keyframes cv-respira { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
-.orq-trab.refazendo { --luz: var(--t-orange); }
-.orq-trab.refazendo .cv-respira { color: var(--luz); }
 .cv-luz, .cv-tarefas .fazendo .texto, .orq-trab.rodando .orq-trab-texto b, .cv-sub-lado.rodando .nome {
-  background: linear-gradient(100deg, var(--texto) 38%, var(--luz, var(--acento)) 46%, var(--luz, var(--acento)) 54%, var(--texto) 62%) 100% 0 / 300% 100% no-repeat;
+  background: linear-gradient(100deg, var(--texto) 38%, var(--acento) 46%, var(--acento) 54%, var(--texto) 62%) 100% 0 / 300% 100% no-repeat;
   -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; animation: cv-luz 5s infinite cubic-bezier(.4, 0, .6, 1);
 }
 @keyframes cv-luz { 0% { background-position: 100% 0; } 28%, 100% { background-position: 0 0; } }
@@ -697,3 +634,39 @@
 .cv-chat[data-soltando] { position: relative; }
 .cv-chat[data-soltando]::after { content: "Solte para anexar"; position: absolute; inset: 8px; z-index: 40; display: flex; align-items: center; justify-content: center; border: 2px dashed var(--acento); border-radius: 14px; background: color-mix(in srgb, var(--bg) 85%, var(--acento)); color: var(--texto); font-weight: 600; pointer-events: none; }
 .arq-fantasma { position: fixed; top: 0; left: 0; z-index: 1000; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 3px 9px; border: 1px solid var(--borda-forte); border-radius: 7px; background: var(--bg-elev); box-shadow: var(--sombra); font-size: 12px; pointer-events: none; }
+
+/* a entrada e o resultado de uma chamada, com o "Abrir" de cada um */
+.cv-trecho { border-top: 1px solid var(--borda); }
+.cv-trecho-cab { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 6px 2px 12px; font-size: 11px; color: var(--texto-3); background: var(--codigo); }
+.cv-trecho-cab button { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 6px; font-size: 11.5px; color: var(--texto-2); }
+.cv-trecho-cab button:hover { background: var(--hover); color: var(--texto); }
+.cv-trecho .cv-saida { border-top: 0; }
+
+/* o que espera por você (Pendencias.tsx) */
+.cv-pend-ind { position: relative; display: flex; align-items: center; flex: none; border: 1px solid color-mix(in srgb, var(--t-orange) 45%, transparent); border-radius: 8px; background: color-mix(in srgb, var(--t-orange) 12%, transparent); color: var(--t-orange); }
+.cv-pend-ind button { display: flex; align-items: center; justify-content: center; height: 26px; min-width: 24px; padding: 0 4px; }
+.cv-pend-ind button:first-child { border-radius: 7px 0 0 7px; }
+.cv-pend-ind button:last-child { border-radius: 0 7px 7px 0; }
+.cv-pend-ind button:only-child { border-radius: 7px; }
+.cv-pend-ind button:hover { background: color-mix(in srgb, var(--t-orange) 18%, transparent); }
+.cv-pend-ind button.confirmando { background: var(--t-red); color: var(--bg); }
+.cv-pend-ind .cv-pend-conta { min-width: 34px; padding: 0 8px 0 6px; }
+.cv-pend-selo { align-self: flex-start; min-width: 13px; margin: 2px 0 0 -4px; padding: 0 3px; border-radius: 99px; background: var(--t-orange); color: var(--bg); font-size: 9.5px; font-weight: 700; line-height: 13px; font-variant-numeric: tabular-nums; }
+.cv-pend-pe { display: flex; justify-content: flex-end; margin-top: 2px; color: var(--texto-3); }
+.cv-pend-pe > * { position: relative; display: flex; padding: 3px 6px; border-radius: 6px; }
+.cv-pend-pe button:hover { background: var(--hover); color: var(--texto); }
+/* o balão: no mouse e no foco do teclado. No cabeçalho ele se apoia no grupo, para não sair da conversa */
+.cv-pend-ind [data-dica]::after, .cv-pend-pe [data-dica]::after, .cv-lista-espera::after {
+  content: attr(data-dica); position: absolute; right: 0; z-index: 30; width: max-content; max-width: 240px; padding: 4px 8px;
+  border: 1px solid var(--borda); border-radius: 7px; background: var(--bg-elev); box-shadow: var(--sombra-folha); color: var(--texto);
+  font-size: 11.5px; font-weight: 500; line-height: 1.4; text-align: left; white-space: normal; pointer-events: none; opacity: 0; visibility: hidden;
+}
+.cv-pend-ind [data-dica]::after { top: calc(100% + 6px); }
+.cv-pend-pe [data-dica]::after, .cv-lista-espera::after { bottom: calc(100% + 4px); }
+.cv-pend-ind [data-dica]:hover::after, .cv-pend-pe [data-dica]:hover::after { opacity: 1; visibility: visible; transition: opacity .1s .25s, visibility 0s .25s; }
+.cv-pend-ind [data-dica]:focus-visible::after, .cv-pend-pe [data-dica]:focus-visible::after, .cv-lista-item:focus-visible .cv-lista-espera::after { opacity: 1; visibility: visible; }
+.cv-pend.ignorada > :not(.cv-pend-pe) { opacity: .55; }
+.cv-pend.ignorada:hover > :not(.cv-pend-pe), .cv-pend.ignorada:focus-within > :not(.cv-pend-pe) { opacity: 1; }
+.cv-pend.cv-pend-destaque > :first-child { animation: cv-pend-destaque 2s ease-out; }
+@keyframes cv-pend-destaque { 0%, 50% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--t-orange) 70%, transparent); } 100% { box-shadow: 0 0 0 3px transparent; } }
+.cv-lista-espera { position: relative; display: inline-flex; align-items: center; gap: 3px; flex: none; font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--t-orange); }

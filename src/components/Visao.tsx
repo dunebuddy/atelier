@@ -15,6 +15,7 @@ import { LinhaDoTempo } from "./LinhaDoTempo";
 import { Popover, usePopover } from "./Popover";
 import { Etiqueta, IconeEspecie } from "./Valor";
 import { useAoReaparecer, useVisivel } from "../visivel";
+import { cronometro } from "../telemetria";
 
 // só carrega quando o Paulo pede para exportar
 const Exportar = lazy(() => import("./Exportar").then((m) => ({ default: m.Exportar })));
@@ -143,18 +144,25 @@ export function VisaoTela({
   const carregar = useCallback(() => setRecarga((n) => n + 1), []);
   // a releitura de 15 s quase sempre traz o mesmo: só troca a lista (e redesenha) se algo mudou. Compara com a lista
   // da tela (não com a última lida), porque o quadro e a tabela também mexem nela por conta própria.
+  // telemetria: da abertura da visão até a lista na tela (a linha do tempo carrega por conta própria e fica de fora)
+  const visivel = useVisivel();
+  const medindo = useRef<ReturnType<typeof cronometro> | null>(null);
+  useEffect(() => { medindo.current = cronometro("abrir.visao", visivel); }, [visao.id]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (v.layout === "linha") return;
     const t = window.setTimeout(() => {
       api.itensDaVisao(f, datas, busca)
-        .then((novo) => setItens((atual) => (atual && JSON.stringify(atual) === JSON.stringify(novo) ? atual : novo)))
+        .then((novo) => {
+          setItens((atual) => (atual && JSON.stringify(atual) === JSON.stringify(novo) ? atual : novo));
+          medindo.current?.(`layout=${v.layout} itens=${novo.length}`);
+          medindo.current = null;
+        })
         .catch(falhou);
     }, busca ? 200 : 0);
     return () => window.clearTimeout(t);
   }, [JSON.stringify(f), datas?.de, datas?.ate, busca, v.layout, recarga]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // o agente pode pedir para filtrar a visão aberta (MCP: tela filtrar): só a que está à vista
-  const visivel = useVisivel();
   useEffect(() => {
     if (!visivel) return;
     const f = (e: Event) => setBusca((e as CustomEvent<{ texto: string }>).detail.texto);

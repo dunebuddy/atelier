@@ -6,6 +6,7 @@ import { bate, combinacao } from "../atalhos";
 import * as D from "../ditado";
 import { avisar, falhou } from "../ui";
 import "../ditado.css";
+import { anotar } from "../telemetria";
 
 /** Redesenha quando o ditado muda (modelo escolhido, baixado, carregado, descarregado). */
 function useDitado() {
@@ -230,6 +231,8 @@ export function BotaoDitado({ aoTexto, aoParcial, aoEnviar, controle, titulo = "
       if (!g) return;
       setFase("transcrevendo");
       const s = stream.current;
+      // telemetria: de parar de falar até o texto pronto (só tempos, nada do que foi dito)
+      const parou = performance.now();
       try {
         const audio = g.parar();
         let t: string;
@@ -238,6 +241,7 @@ export function BotaoDitado({ aoTexto, aoParcial, aoEnviar, controle, titulo = "
         } else {
           t = audio.length < 16000 * 0.3 ? "" : await D.transcrever(audio);
         }
+        anotar("ditado.transcrever", performance.now() - parou, `motor=${s ? "ao_vivo" : "no_fim"} audio_s=${Math.round(audio.length / 16000)}`);
         // o parcial sai e o texto final entra no lugar (o campo junta com o que já tinha)
         acabou();
         const mandar = enviarNoFim.current && aoEnviar;

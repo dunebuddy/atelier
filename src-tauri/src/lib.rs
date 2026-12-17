@@ -227,6 +227,7 @@ fn anotar_atualizacao(t: &str) {
 /// Reabre o atelier (depois de instalar uma versão). No AppImage, a versão nova abre com o ambiente do sistema: com
 /// o reinício do Tauri ela herdava o desta montagem, e o terminal dela pegava as bibliotecas da imagem antiga.
 fn reiniciar(app: tauri::AppHandle) -> ! {
+    atelier_core::telemetria::despejar();
     if atelier_core::sistema::reabrir_appimage() {
         app.cleanup_before_exit();
         std::process::exit(0);
@@ -462,6 +463,13 @@ fn link_inicial() -> Option<String> {
     LINK_INICIAL.lock().ok().and_then(|mut l| l.take())
 }
 
+/// O simulador do chat roda script numa moldura sem rede; o WebRTC passa por fora da CSP, então sai das molduras. Vai em
+/// todos os quadros de todas as janelas (no WebView2 não há argumento que o desligue: o da política de IP barra o UDP e
+/// deixa passar o TURN por TCP). Quem confere que valeu é a tela (`semWebRTC`, em moldura.ts).
+fn moldura_sem_webrtc() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    tauri::plugin::Builder::new("moldura").js_init_script_on_all_frames(include_str!("sem_webrtc.js")).build()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // primeiro de tudo, antes de existir outra linha de execução: menos memória parada no Linux
@@ -470,6 +478,8 @@ pub fn run() {
     atelier_core::sistema::fontes_sem_colrv1();
     // quando o núcleo cai (pânico, falta de memória), o motivo fica no ~/atelier/erros.log
     atelier_core::queda::registrar(env!("CARGO_PKG_VERSION"));
+    // quanto demora cada etapa (só neste computador); aqui começa a contar o "abrir o app até pronto"
+    atelier_core::telemetria::ligar(env!("CARGO_PKG_VERSION"));
     let estado = api::Estado::iniciar().unwrap_or_else(|e| panic!("não abri a bancada: {e}"));
 
     tauri::Builder::default()
@@ -483,6 +493,7 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(moldura_sem_webrtc())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
@@ -577,6 +588,12 @@ pub fn run() {
             }
             _ => {}
         })
-        .run(tauri::generate_context!())
-        .expect("erro ao rodar o atelier");
+        .build(tauri::generate_context!())
+        .expect("erro ao rodar o atelier")
+        .run(|_, ev| {
+            // o que a telemetria ainda não gravou
+            if let tauri::RunEvent::Exit = ev {
+                atelier_core::telemetria::despejar();
+            }
+        });
 }

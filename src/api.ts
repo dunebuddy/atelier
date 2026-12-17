@@ -13,6 +13,21 @@ export const urlDoArquivo = (caminho: string) =>
 /** A imagem pequena, feita pelo núcleo: `lado` é o lado menor em px (peça o dobro do que vai mostrar). */
 export const urlDaMiniatura = (caminho: string, lado: number) => urlDoArquivo(caminho).replace("/arquivo?", `/arquivo/miniatura?lado=${lado}&`);
 
+/** Uma imagem de qualquer pasta, só para exibir na conversa (o núcleo confere que é mesmo imagem). Com `lado`, vem reduzida. */
+export const urlDaImagem = (caminho: string, lado?: number) => `${BASE}/imagem?caminho=${encodeURIComponent(caminho)}${lado ? `&lado=${lado}` : ""}`;
+
+/** Áudio ou vídeo do computador, para os tocadores da conversa (aceita `Range`). */
+export const urlDaMidia = (caminho: string) => `${BASE}/midia?caminho=${encodeURIComponent(caminho)}`;
+
+/** De um endereço escrito num texto (markdown ou `file://`), o caminho no computador. `null`: é da internet, ou relativo. */
+export function caminhoLocal(endereco: string): string | null {
+  let c = endereco.replace(/^file:\/\/(localhost(?=\/))?/i, "");
+  // o markdown entrega o endereço codificado (espaço vira %20)
+  try { c = decodeURIComponent(c); } catch { /* um % solto: fica como está */ }
+  c = c.replace(/^\/(?=[a-z]:[\\/])/i, "");
+  return /^\/(?![\\/])/.test(c) || /^[a-z]:[\\/]/i.test(c) ? c : null;
+}
+
 export type Cor = "gray" | "brown" | "orange" | "yellow" | "green" | "blue" | "purple" | "pink" | "red";
 export const CORES: Cor[] = ["gray", "brown", "orange", "yellow", "green", "blue", "purple", "pink", "red"];
 
@@ -613,10 +628,14 @@ export interface Preferencias {
   editor: { auto_salvar: "desligado" | "atraso" | "foco"; atraso_ms: number };
   /** atalhos mudados: id → combinação ("Ctrl+Alt+R"); vazio = padrão */
   atalhos: Record<string, string>;
+  /** cores dos gráficos: para separar categorias e para a escala contínua; "" = o padrão do atelier */
+  graficos: { categorias: string; escala: string };
   /** ao abrir, procura versão nova no GitHub e avisa */
   atualizacao: { avisar: boolean };
+  /** a coleta de desempenho, só neste computador (Configurações → Desempenho) */
+  telemetria: { ativa: boolean; dias: number; max_mb: number };
   /** de onde o modo Orquestrar escolhe os modelos; `liberados` ausente = os marcados de fábrica */
-  orquestrador: { escolhe: string; ligado: boolean; liberados?: string[]; vetados: string[]; diretivas: Record<string, string> };
+  orquestrador: { escolhe: string; ligado: boolean; liberados?: string[]; vetados: string[]; diretivas: Record<string, string>; juntas?: number };
   /** por id da integração: Terminal, Executor e Prompt (tudo desligado até ligar) */
   agentes: Record<string, UsoAgente>;
 }
@@ -692,3 +711,34 @@ export function abrirNoNavegador(url: string) {
     .catch(() => import("@tauri-apps/plugin-opener").then((o) => o.openUrl(url)))
     .catch(() => window.open(url, "_blank"));
 }
+
+/** Os servidores MCP de cada agente e o login neles (core/src/mcp_agentes). O atelier não vê token nenhum. */
+export interface AgenteMcp {
+  id: string;
+  nome: string;
+  /** o atelier sabe listar os MCP dele */
+  lista: boolean;
+}
+
+export interface ServidorMcp {
+  nome: string;
+  dominio?: string | null;
+  estado: "conectado" | "precisa" | "venceu" | "falhou" | "sem_login" | "desligado" | "nao_sei";
+  detalhe?: string | null;
+  desde?: string | null;
+  entrar?: "app" | "terminal" | null;
+}
+
+export interface EntradaMcp {
+  estado: "abrindo" | "esperando" | "conferindo" | "conectado" | "terminou" | "falhou" | "venceu" | "cancelado";
+  url?: string | null;
+  erro?: string | null;
+}
+
+export const apiMcp = {
+  agentes: () => req<AgenteMcp[]>("GET", "/mcp-agentes"),
+  servidores: (agente: string) => req<{ servidores: ServidorMcp[] | null }>("GET", `/mcp-agentes/${agente}`),
+  entrar: (agente: string, nome: string) => req<{ id: number }>("POST", `/mcp-agentes/${agente}/entrar`, { nome }),
+  entrada: (id: number) => req<EntradaMcp>("GET", `/mcp-agentes/entradas/${id}`),
+  cancelar: (id: number) => req<unknown>("DELETE", `/mcp-agentes/entradas/${id}`),
+};

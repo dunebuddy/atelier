@@ -1,6 +1,6 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { lazy, memo, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { ExternalLink, Globe, MessageSquare, MessagesSquare, Undo2,
+import { Braces, ExternalLink, Globe, MessageSquare, MessagesSquare, Undo2,
 } from "lucide-react";
 import { destacarEmJanela, devolverAba, ROTA_SOLTA } from "./JanelaSolta";
 import { Site } from "./Site";
@@ -26,12 +26,16 @@ import { Chat } from "./chat/Chat";
 import { ConversaJanela } from "./conversa/Conversa";
 import { BotaoConversa } from "./conversa/Botao";
 import { itemDa } from "../workspaces";
-import { estadoDaSessao } from "../agentes";
+import { estadoDaSessao, pendenciasDe } from "../agentes";
 import { VisaoTela } from "./Visao";
 import { VisivelContext } from "../visivel";
 import { useTrocaDeAba } from "../trocaDeAba";
 import { Popover, usePopover } from "./Popover";
 import "../painel-arrastar.css";
+
+const JanelaDados = lazy(() => import("./dados/JanelaDados"));
+// só carrega quando abre
+const Desempenho = lazy(() => import("./desempenho/Desempenho").then((m) => ({ default: m.Desempenho })));
 
 export interface Contexto {
   esquema: Esquema;
@@ -93,8 +97,9 @@ function IconeConversa({ id }: { id: number }) {
     window.addEventListener("atelier:agentes", f);
     return () => window.removeEventListener("atelier:agentes", f);
   }, []);
-  const e = estadoDaSessao(-id);
-  const dica = e === "trabalhando" ? "O agente está trabalhando" : e === "esperando" ? "O agente está esperando você" : e === "terminou" ? "O agente terminou" : undefined;
+  const n = pendenciasDe(-id);
+  const e = n ? "esperando" : estadoDaSessao(-id);
+  const dica = n ? `Aguardando você: ${n} ${n === 1 ? "pendência" : "pendências"}` : e === "trabalhando" ? "O agente está trabalhando" : e === "esperando" ? "O agente está esperando você" : e === "terminou" ? "O agente terminou" : undefined;
   return <span className={`j-conversa ${e ?? ""}`} title={dica}><MessageSquare size={13} />{e && e !== "parado" && <i />}</span>;
 }
 
@@ -106,6 +111,7 @@ function IconeJanela({ j }: { j: Janela }) {
   if (r.v === "site") return <Globe size={13} />;
   if (r.v === "conversa") return <IconeConversa id={r.id} />;
   if (r.v === "chat") return <MessagesSquare size={13} />;
+  if (r.v === "dados") return <Braces size={13} />;
   return <span className="j-emoji">{j.icone ?? "·"}</span>;
 }
 
@@ -745,6 +751,7 @@ const Conteudo = memo(function Conteudo({ j, ctx, visivel, mudar }: { j: Janela;
     else if (tipoDaLista) rotular({ titulo: tipoDaLista.nome, icone: tipoDaLista.icone, tipo_id: tipoDaLista.id });
     else if (r.v === "consulta") rotular({ titulo: r.titulo, icone: r.icone ?? "🔗", tipo_id: null });
     else if (r.v === "lixeira") rotular({ titulo: "Lixeira", icone: "🗑️", tipo_id: null });
+    else if (r.v === "desempenho") rotular({ titulo: "Desempenho", icone: "📈", tipo_id: null });
     else if (r.v === "cofre") rotular({ titulo: "Cofre", icone: "🔒", tipo_id: null });
     else if (r.v === "chat") rotular({ titulo: "Chat", tipo_id: null });
     else if (r.v === "sql") rotular({ titulo: "Consulta", icone: "🔎", tipo_id: null });
@@ -752,6 +759,7 @@ const Conteudo = memo(function Conteudo({ j, ctx, visivel, mudar }: { j: Janela;
     else if (r.v === "terminal") rotular({ titulo: r.titulo ?? "terminal", tipo_id: null });
     else if (r.v === "pastas") rotular({ titulo: r.titulo ?? r.raiz.split(/[\\/]/).filter(Boolean).pop() ?? "pastas", tipo_id: null });
     else if (r.v === "site") rotular({ titulo: r.titulo ?? hostDe(r.url), tipo_id: null });
+    else if (r.v === "dados") rotular({ titulo: r.titulo, tipo_id: null });
     else if (r.v === "arquivos") rotular({ titulo: r.titulo ?? r.raiz.split(/[\\/]/).filter(Boolean).pop() ?? "arquivos", tipo_id: null });
   }, [JSON.stringify(r), visao?.nome, visao?.icone, tipoDaLista?.nome, tipoConfig?.nome]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -813,6 +821,8 @@ const Conteudo = memo(function Conteudo({ j, ctx, visivel, mudar }: { j: Janela;
       );
     case "lixeira":
       return <Lixeira esquema={esquema} ir={ir} />;
+    case "desempenho":
+      return <Suspense fallback={null}><Desempenho /></Suspense>;
     case "cofre":
       return <TelaCofre foco={r.segredo} />;
     case "sql":
@@ -831,7 +841,7 @@ const Conteudo = memo(function Conteudo({ j, ctx, visivel, mudar }: { j: Janela;
     case "tipo":
       return <ConfigTipo key={r.id} esquema={esquema} id={r.id} ir={ir} aoMudarEsquema={ctx.aoMudarEsquema} />;
     case "terminal":
-      return <TerminalJanela sessao={r.sessao} cwd={r.cwd} programa={r.programa} shell={r.shell} visivel={visivel} />;
+      return <TerminalJanela sessao={r.sessao} cwd={r.cwd} programa={r.programa} shell={r.shell} mcp={r.mcp} visivel={visivel} />;
     case "pastas":
       return <ArvoreArquivos key={r.raiz} raiz={r.raiz} titulo={r.titulo} />;
     case "site":
@@ -849,6 +859,12 @@ const Conteudo = memo(function Conteudo({ j, ctx, visivel, mudar }: { j: Janela;
       );
     case "chat":
       return <Chat visivel={visivel} />;
+    case "dados":
+      return (
+        <Suspense fallback={<div className="vazio-grande">Abrindo…</div>}>
+          <JanelaDados key={P.chaveRota(r)} conversa={r.conversa} evento={r.evento} ferramenta={r.ferramenta} campo={r.campo} titulo={r.titulo} />
+        </Suspense>
+      );
     case "arquivos":
       return <Explorador key={r.raiz + (r.arquivo ?? "")} raiz={r.raiz} arquivo={r.arquivo} titulo={r.titulo} />;
     default:

@@ -68,7 +68,25 @@ fn shell() -> (String, bool) {
     }
 }
 
-/// `GET /api/terminal?cwd=<pasta>&programa=<id do agente ou vazio>&shell=<id>&cols=&rows=` (websocket)
+/// O programa e os argumentos, cada um entre aspas simples, do jeito de cada shell.
+fn linha_do_agente(programa: &str, args: &[String], windows: bool) -> String {
+    let aspas = |a: &str| format!("'{}'", a.replace('\'', if windows { "''" } else { "'\\''" }));
+    std::iter::once(programa).chain(args.iter().map(String::as_str)).map(aspas).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn linha_do_agente_entre_aspas() {
+        assert_eq!(linha_do_agente("/a/gemini", &["-i".into(), "/mcp auth x".into()], false), "'/a/gemini' '-i' '/mcp auth x'");
+        assert_eq!(linha_do_agente("/a/d'x", &[], false), "'/a/d'\\''x'");
+        assert_eq!(linha_do_agente(r"C:\d'x", &[], true), r"'C:\d''x'");
+    }
+}
+
+/// `GET /api/terminal?cwd=<pasta>&programa=<id do agente ou vazio>&shell=<id>&cols=&rows=&mcp=<servidor>` (websocket)
 pub async fn terminal(ws: WebSocketUpgrade, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
     let origem = headers.get("origin").and_then(|v| v.to_str().ok()).unwrap_or("");
     if !origem_permitida(origem) {
@@ -78,11 +96,17 @@ pub async fn terminal(ws: WebSocketUpgrade, headers: HeaderMap, Query(q): Query<
     // agente: só os ligados como Terminal nas Configurações; shell: só os da lista
     let agente = if programa.is_empty() {
         None
+    } else if let Some(nome) = q.get("mcp") {
+        // entrar num MCP pelo terminal: qualquer agente instalado, com os argumentos montados aqui
+        let Some(exe) = crate::mcp_agentes::comandos::cli(&programa) else {
+            return (StatusCode::BAD_REQUEST, "agente não instalado").into_response();
+        };
+        Some((exe, crate::mcp_agentes::comandos::no_terminal(&programa, nome)))
     } else {
         let prefs = crate::bancada::carregar().preferencias;
         let p = programa.clone();
         match tokio::task::spawn_blocking(move || crate::agentes::habilitado(&prefs, &p, "terminal")).await {
-            Ok(Ok((_, exe, _))) => Some(exe),
+            Ok(Ok((_, exe, _))) => Some((exe, vec![])),
             _ => return (StatusCode::BAD_REQUEST, "agente não ligado como terminal").into_response(),
         }
     };
@@ -104,7 +128,7 @@ pub async fn terminal(ws: WebSocketUpgrade, headers: HeaderMap, Query(q): Query<
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn sessao(socket: WebSocket, num: Option<u64>, banc: Option<String>, agente: Option<std::path::PathBuf>, escolhido: Option<std::path::PathBuf>, cwd: Option<String>, cols: u16, rows: u16) {
+async fn sessao(socket: WebSocket, num: Option<u64>, banc: Option<String>, agente: Option<(std::path::PathBuf, Vec<String>)>, escolhido: Option<std::path::PathBuf>, cwd: Option<String>, cols: u16, rows: u16) {
     let (mut saida, mut entrada) = socket.split();
     let par = match native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }) {
         Ok(p) => p,
@@ -128,13 +152,13 @@ async fn sessao(socket: WebSocket, num: Option<u64>, banc: Option<String>, agent
         }
     }
     let nome_sh = std::path::Path::new(&sh).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
-    if let Some(a) = &agente {
-        let a = a.to_string_lossy().replace('\'', "''");
+    if let Some((a, args)) = &agente {
+        let linha = linha_do_agente(&a.to_string_lossy(), args, windows);
         if windows {
-            cmd.args(["-NoLogo", "-NoExit", "-Command", &format!("& '{a}'")]);
+            cmd.args(["-NoLogo", "-NoExit", "-Command", &format!("& {linha}")]);
         } else {
             // roda o agente e, quando ele sair, fica no shell
-            cmd.args(["-lc", &format!("'{a}'; exec {sh}")]);
+            cmd.args(["-lc", &format!("{linha}; exec {sh}")]);
         }
     } else if nome_sh == "pwsh" || nome_sh == "powershell" {
         cmd.arg("-NoLogo");

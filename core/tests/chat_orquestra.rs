@@ -53,3 +53,28 @@ fn as_esperas_aparecem_na_conversa() {
     let mut outra = c.aba();
     assert_eq!(outra.espera("a foto", |m| m["op"] == "tudo")["estado"]["esperas"][0]["fim"], "ok");
 }
+
+#[test]
+fn o_numero_de_tarefas_juntas_e_o_configurado() {
+    let c = Conversa::nova();
+    let mut aba = c.aba();
+    pedir("PATCH", "/api/preferencias", json!({ "orquestrador": { "juntas": 2 } }));
+    // com a sessão já aberta, ligar o modo manda as instruções junto da próxima mensagem
+    aba.manda(json!({ "op": "enviar", "texto": "oi" }));
+    c.espera_prompt("oi");
+    aba.manda(json!({ "op": "modo", "modo": "orquestrar" }));
+    aba.espera("o modo", |m| m["estado"]["orquestrar"] == true);
+    aba.manda(json!({ "op": "enviar", "texto": "comece" }));
+    c.espera_prompt("no máximo 2 ao mesmo tempo");
+    for t in ["Uma", "Duas", "Três"] {
+        c.ferramenta("despachar", json!({ "titulo": t, "modelo": "claude-haiku-5-5", "pedido": "{{demora 60}}", "escreve": false }));
+    }
+    let estados = |m: &Value| m["equipe"].as_array().map(|l| l.iter().map(|t| t["estado"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>());
+    let m = aba.espera("duas rodando e a terceira na fila", |m| estados(m).is_some_and(|e| e == ["rodando", "rodando", "fila"]));
+
+    pedir("PATCH", "/api/preferencias", json!({ "orquestrador": { "juntas": 3 } }));
+    aba.espera("a terceira sair da fila", |m| estados(m).is_some_and(|e| e == ["rodando", "rodando", "rodando"]));
+    for t in m["equipe"].as_array().unwrap() {
+        pedir("POST", &format!("/api/conversas/{}/tarefas/{}", c.id, t["id"]), json!({ "acao": "parar" }));
+    }
+}

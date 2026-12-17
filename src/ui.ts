@@ -4,6 +4,8 @@ import type { FiltroVisao, Layout, Visao } from "./api";
 export type Rota =
   | { v: "inicio" }
   | { v: "lixeira" }
+  /** quanto demora cada etapa do app e quanta memória e processador ele usa */
+  | { v: "desempenho" }
   /** o cofre de segredos da bancada */
   | { v: "cofre"; segredo?: number }
   | { v: "visao"; id: number }
@@ -15,11 +17,13 @@ export type Rota =
   | { v: "item"; id: number }
   | { v: "tipo"; id: number }
   /** janela de terminal: `sessao` identifica o processo (muda = outro terminal) */
-  | { v: "terminal"; sessao: number; cwd?: string; programa?: string; shell?: string; titulo?: string }
+  | { v: "terminal"; sessao: number; cwd?: string; programa?: string; shell?: string; mcp?: string; titulo?: string }
   /** janela de arquivos: navega a partir de `raiz` */
   | { v: "arquivos"; raiz: string; arquivo?: string; titulo?: string }
   /** árvore de pastas: clicar num arquivo abre ele numa janela ao lado */
   | { v: "pastas"; raiz: string; titulo?: string }
+  /** a entrada ou o resultado de uma chamada de ferramenta, no visualizador (o texto inteiro vem do núcleo) */
+  | { v: "dados"; conversa: number; evento: number; ferramenta: string; campo: "entrada" | "saida"; titulo: string }
   /** um site (http/https) dentro do atelier, com botão para o navegador do sistema */
   | { v: "site"; url: string; titulo?: string }
   /** conversa com os agentes (ACP), do workspace de um documento */

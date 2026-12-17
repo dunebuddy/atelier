@@ -9,8 +9,6 @@ import { MenuDeContexto } from "./menuContexto";
 import "./styles.css";
 
 ouvirErrosSoltos();
-// o inspetor que o OpenUI põe na tela em desenvolvimento (na versão final ele não existe): marcado como já montado
-if (import.meta.env.DEV) Object.assign(globalThis, { [Symbol.for("openui.devtools.autoMount")]: true });
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <Quebrou onde="app" global>

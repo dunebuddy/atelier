@@ -99,6 +99,62 @@ pub fn matar(l: &[(u32, u64)]) {
     }
 }
 
+/// Filhos de cada processo (sem as threads, que o Linux lista como processos).
+fn filhos_de(sys: &System) -> HashMap<Pid, Vec<Pid>> {
+    let mut filhos: HashMap<Pid, Vec<Pid>> = HashMap::new();
+    for (pid, p) in sys.processes() {
+        if p.thread_kind().is_none() {
+            if let Some(pai) = p.parent() {
+                filhos.entry(pai).or_default().push(*pid);
+            }
+        }
+    }
+    filhos
+}
+
+/// A interface roda no WebView (Edge WebView2 no Windows, WebKit no Linux), filho do app.
+fn e_da_interface(p: &Process) -> bool {
+    let n = p.name().to_string_lossy().to_lowercase();
+    n.contains("webview") || n.contains("webkit")
+}
+
+/// Uma amostra para a telemetria: o app (núcleo e interface) e o total (com os agentes e terminais abertos).
+pub struct Amostra {
+    pub ram: u64,
+    pub ram_total: u64,
+    /// % da máquina
+    pub cpu: f32,
+    pub cpu_total: f32,
+}
+
+/// `sys` é de quem chama: a conta de CPU é a média desde a amostra anterior dele, sem mexer na da barra de status.
+pub fn amostrar(sys: &mut System) -> Amostra {
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().without_tasks());
+    let filhos = filhos_de(sys);
+    let eu = sysinfo::get_current_pid().ok();
+    let tudo = eu.map(|e| arvore(&filhos, e)).unwrap_or_default();
+    let mut total = tudo.clone();
+    for pid in sessoes().lock().unwrap_or_else(|e| e.into_inner()).values() {
+        total.extend(arvore(&filhos, Pid::from_u32(*pid)));
+    }
+    total.sort();
+    total.dedup();
+    let mut app: Vec<Pid> = eu.into_iter().collect();
+    for p in tudo.iter().filter(|p| sys.process(**p).is_some_and(e_da_interface)) {
+        app.extend(arvore(&filhos, *p));
+    }
+    app.sort();
+    app.dedup();
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&total), false, ProcessRefreshKind::nothing().without_tasks().with_memory().with_cpu());
+    let nucleos = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f32;
+    let soma = |pids: &[Pid]| -> (u64, f32) {
+        pids.iter().filter_map(|p| sys.process(*p)).fold((0, 0.0), |(m, c), p| (m + memoria(p), c + p.cpu_usage()))
+    };
+    let (ram, cpu) = soma(&app);
+    let (ram_total, cpu_total) = soma(&total);
+    Amostra { ram, ram_total, cpu: cpu / nucleos, cpu_total: cpu_total / nucleos }
+}
+
 /// Medição agora. A CPU é a média desde a medição anterior (a tela pede a cada poucos segundos).
 pub fn medir() -> Value {
     let Some(sys) = sistema() else { return json!({ "erro": "medição indisponível neste sistema" }) };
@@ -109,15 +165,7 @@ pub fn medir() -> Value {
     // inteiro, e a soma contava o app uma vez por thread (32 GB e 3600% de CPU)
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().without_tasks());
     let nucleos = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f32;
-    let mut filhos: HashMap<Pid, Vec<Pid>> = HashMap::new();
-    for (pid, p) in sys.processes() {
-        if p.thread_kind().is_some() {
-            continue;
-        }
-        if let Some(pai) = p.parent() {
-            filhos.entry(pai).or_default().push(*pid);
-        }
-    }
+    let filhos = filhos_de(&sys);
     let eu = sysinfo::get_current_pid().ok();
     let tudo = eu.map(|e| arvore(&filhos, e)).unwrap_or_default();
     let mut nossos = tudo.clone();
@@ -132,19 +180,7 @@ pub fn medir() -> Value {
     };
     let (ram, cpu) = soma(&tudo);
     let nucleo = eu.and_then(|e| sys.process(e)).map(memoria).unwrap_or(0);
-    // a interface roda no WebView (Edge WebView2 no Windows, WebKit no Linux), filho do app
-    let interface: Vec<Pid> = tudo
-        .iter()
-        .copied()
-        .filter(|p| {
-            sys.process(*p)
-                .map(|x| {
-                    let n = x.name().to_string_lossy().to_lowercase();
-                    n.contains("webview") || n.contains("webkit")
-                })
-                .unwrap_or(false)
-        })
-        .collect();
+    let interface: Vec<Pid> = tudo.iter().copied().filter(|p| sys.process(*p).is_some_and(e_da_interface)).collect();
     let (ram_interface, _) = soma(&interface);
     let por_sessao: serde_json::Map<String, Value> = sessoes()
         .lock()

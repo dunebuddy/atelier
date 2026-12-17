@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
-import { Check, Copy, FileCode, FolderOpen, FolderPlus, Keyboard, Languages, Info, LayoutPanelLeft, MessageSquare, Mic, Package, Palette, Pencil, Plug, Plus, RefreshCw, Shapes, SquareTerminal, Timer, Waypoints, X, Bell } from "lucide-react";
+import { Activity, Check, Copy, FileCode, FolderOpen, FolderPlus, Keyboard, Languages, Info, LayoutPanelLeft, MessageSquare, Mic, Package, Palette, Pencil, Plug, Plus, RefreshCw, Shapes, SquareTerminal, Timer, Waypoints, X, Bell } from "lucide-react";
 import { abrirNoNavegador, Agente, api, Bancada, Bancadas, Esquema, Integracoes, Preferencias, TemaArquivo, AgenteCli, UsoAgente } from "../api";
 import { SecaoAutomacao, SecaoGeral } from "./Automacao";
+import { SecaoDesempenho } from "./desempenho/Config";
 import { SecaoHooks, SecaoNotificacoes } from "./Avisos";
+import { McpsAgentes } from "./McpsAgentes";
 import { SecaoAtalhos } from "./ConfigAtalhos";
 import { SecaoPainelPadrao } from "./ConfigPainel";
 import { procurarAtualizacao } from "./Atualizacao";
@@ -15,9 +17,10 @@ import { apiConversa, SituacaoAgente } from "./conversa/Conversa";
 import { Marca } from "./Marca";
 import { mudarPerguntarLink, perguntarLink } from "../linkTerminal";
 import { FONTE_PADRAO, guardarFonteTerminal, instalada, lerFonteTerminal, pilhaDeFontes, SUGESTOES } from "../fonteTerminal";
+import { CATEGORICAS, ESCALAS, achar, naEscala, type Base, type Esquema as EsquemaDeCor } from "./conversa/componentes/graficos/esquemas";
 
 // as do app (engrenagem da barra de título) e as da bancada aberta (botão no rodapé da barra lateral)
-export type SecaoConfig = "aparencia" | "geral" | "bancadas" | "integracoes" | "ditado" | "conversa" | "orquestrador" | "automacao" | "editor" | "terminal" | "painel" | "atalhos" | "notificacoes" | "sobre" | "bancada" | "tipos";
+export type SecaoConfig = "aparencia" | "geral" | "bancadas" | "integracoes" | "mcps" | "ditado" | "conversa" | "orquestrador" | "automacao" | "editor" | "terminal" | "painel" | "atalhos" | "notificacoes" | "desempenho" | "sobre" | "bancada" | "tipos";
 type Secao = SecaoConfig;
 
 const TEMAS: { id: Tema; nome: string; cores: string[] }[] = [
@@ -92,6 +95,7 @@ export function Configuracoes({
               {item("geral", <Languages size={15} />, "Geral")}
               {item("bancadas", <Package size={15} />, "Bancadas")}
               {item("integracoes", <Plug size={15} />, "Integrações")}
+              {item("mcps", <Waypoints size={15} />, "MCPs dos agentes")}
               {item("conversa", <MessageSquare size={15} />, "Conversa")}
               {item("orquestrador", <Waypoints size={15} />, "Orquestrador")}
               {item("ditado", <Mic size={15} />, "Ditado")}
@@ -101,6 +105,7 @@ export function Configuracoes({
               {item("atalhos", <Keyboard size={15} />, "Atalhos")}
               {item("notificacoes", <Bell size={15} />, "Notificações")}
               {item("automacao", <Timer size={15} />, "Automação")}
+              {item("desempenho", <Activity size={15} />, "Desempenho")}
               {item("sobre", <Info size={15} />, "Sobre")}
             </>
           )}
@@ -108,7 +113,8 @@ export function Configuracoes({
         <section className="config-corpo">
           <button className="btn-icone fechar" onClick={aoFechar} title="Fechar (Esc)"><X size={17} /></button>
           {secao === "aparencia" && (
-            <SecaoAparencia tema={tema} temas={temas} setTema={setTema} recarregar={recarregarTemas} zoom={prefs?.zoom ?? 100} setZoom={(z) => mudarPrefs({ zoom: z })} />
+            <SecaoAparencia tema={tema} temas={temas} setTema={setTema} recarregar={recarregarTemas} zoom={prefs?.zoom ?? 100} setZoom={(z) => mudarPrefs({ zoom: z })}
+              graficos={prefs?.graficos} setGraficos={(g) => mudarPrefs({ graficos: g })} />
           )}
           {secao === "geral" && (
             <>
@@ -123,6 +129,7 @@ export function Configuracoes({
           {secao === "bancadas" && <SecaoBancadas aoTrocar={aoTrocarBancada} />}
           {secao === "bancada" && bancada && <SecaoEstaBancada bancada={bancada} aoFechar={aoFechar} />}
           {secao === "integracoes" && <><SecaoIntegracoes /><SecaoHooks /></>}
+          {secao === "mcps" && <McpsAgentes aoFechar={aoFechar} />}
           {secao === "notificacoes" && <SecaoNotificacoes />}
           {secao === "ditado" && <SecaoDitado />}
           {secao === "conversa" && prefs && <SecaoConversa prefs={prefs} mudar={mudarPrefs} />}
@@ -130,6 +137,7 @@ export function Configuracoes({
           {secao === "painel" && prefs && <SecaoPainelPadrao prefs={prefs} mudar={mudarPrefs} />}
           {secao === "atalhos" && prefs && <SecaoAtalhos prefs={prefs} mudar={mudarPrefs} />}
           {secao === "automacao" && prefs && <SecaoAutomacao prefs={prefs} mudar={mudarPrefs} />}
+          {secao === "desempenho" && prefs && <SecaoDesempenho prefs={prefs} mudar={mudarPrefs} aoFechar={aoFechar} />}
           {secao === "sobre" && (
             <>
               <h3>Sobre o atelier</h3>
@@ -430,7 +438,39 @@ function Amostra({ cores }: { cores: string[] }) {
   );
 }
 
-function SecaoAparencia({ tema, temas, setTema, recarregar, zoom, setZoom }: { tema: Tema; temas: TemaArquivo[]; setTema: (t: Tema) => void; recarregar: () => void; zoom: number; setZoom: (z: number) => void }) {
+const ALTURAS = [62, 88, 44, 74, 55, 96];
+const CALOR = [[0.05, 0.2, 0.35, 0.3, 0.6, 0.1, 0], [0.15, 0.45, 0.7, 0.55, 0.8, 0.2, 0.05], [0.3, 0.6, 1, 0.85, 0.9, 0.35, 0.15]];
+
+/** Os esquemas de cor dos gráficos: cada um é só o nome e as amostras. */
+function CoresDosGraficos({ base, graficos, mudar }: { base: Base; graficos: Preferencias["graficos"]; mudar: (g: Preferencias["graficos"]) => void }) {
+  const categorias = achar(CATEGORICAS, graficos.categorias), escala = achar(ESCALAS, graficos.escala);
+  const cartao = (e: EsquemaDeCor, ativo: boolean, continua: boolean) => (
+    <button key={e.id} type="button" role="radio" aria-checked={ativo} className={`tema-cartao esquema-cartao${ativo ? " ativo" : ""}`}
+      onClick={() => mudar(continua ? { ...graficos, escala: e.id } : { ...graficos, categorias: e.id })}>
+      {continua ? <span className="esquema-rampa" style={{ background: `linear-gradient(to right in oklab, ${e.cores[base].join(", ")})` }} />
+        : <span className="esquema-amostra">{e.cores[base].map((c, i) => <i key={i} style={{ background: c, height: `${ALTURAS[i]}%` }} />)}</span>}
+      <span className="tema-nome">{ativo && <Check size={13} />} {e.nome}</span>
+    </button>
+  );
+  return (
+    <>
+      <h4>Cores dos gráficos</h4>
+      <p className="dica">Para separar categorias (séries, fatias).</p>
+      <div className="esquemas-grade" role="radiogroup" aria-label="Cores das categorias">
+        {CATEGORICAS.map((e) => cartao(e, e.id === categorias.id, false))}
+      </div>
+      <p className="dica" style={{ marginTop: 14 }}>Para uma escala contínua: quanto, do menor ao maior.</p>
+      <div className="esquemas-grade" role="radiogroup" aria-label="Escala contínua">
+        {ESCALAS.map((e) => cartao(e, e.id === escala.id, true))}
+      </div>
+      <div className="esquema-calor" role="img" aria-label={`Exemplo com a escala ${escala.nome}`}>
+        {CALOR.flat().map((v, i) => <i key={i} style={{ background: naEscala(v) }} />)}
+      </div>
+    </>
+  );
+}
+
+function SecaoAparencia({ tema, temas, setTema, recarregar, zoom, setZoom, graficos, setGraficos }: { tema: Tema; temas: TemaArquivo[]; setTema: (t: Tema) => void; recarregar: () => void; zoom: number; setZoom: (z: number) => void; graficos?: Preferencias["graficos"]; setGraficos: (g: Preferencias["graficos"]) => void }) {
   const [pasta, setPasta] = useState("");
   useEffect(() => {
     recarregar();
@@ -473,6 +513,7 @@ function SecaoAparencia({ tema, temas, setTema, recarregar, zoom, setZoom }: { t
         <button className="btn" onClick={() => pasta && api.abrirPasta(pasta).catch(falhou)}><FolderOpen size={14} /> Abrir pasta de temas</button>
         <button className="btn" onClick={recarregar}><RefreshCw size={14} /> Recarregar</button>
       </div>
+      {graficos && <CoresDosGraficos base={tema === "claro" || temas.find((t) => t.id === tema)?.base === "claro" ? "claro" : "escuro"} graficos={graficos} mudar={setGraficos} />}
     </>
   );
 }

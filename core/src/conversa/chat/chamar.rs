@@ -569,6 +569,14 @@ impl Ator {
         let (inicio, agente, ja_pediu) = (a.inicio, a.entrega.agente, a.pediu);
         let antes = self.q(|q| q.eventos[inicio..].iter().rev().find(|e| e["tipo"] == "texto" && e["pai"].is_null()).and_then(|e| e["texto"].as_str()).unwrap_or("").trim().to_string());
         let mut pergunta = spec["pergunta"].as_str().unwrap_or("").trim().to_string();
+        // várias de uma vez: no canal a resposta é escrita, então vão numeradas, com as opções ditas
+        if let Some(l) = spec["perguntas"].as_array() {
+            pergunta = l.iter().enumerate().map(|(i, p)| {
+                let opcoes: Vec<&str> = p["opcoes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let opcoes = if opcoes.is_empty() { String::new() } else { format!(" ({})", opcoes.join(" · ")) };
+                format!("{}. {}{opcoes}", i + 1, p["pergunta"].as_str().unwrap_or("").trim())
+            }).collect::<Vec<_>>().join("\n");
+        }
         if let Some(d) = spec["detalhe"].as_str().filter(|d| !d.trim().is_empty()) {
             pergunta.push_str(&format!("\n\n{d}"));
         }

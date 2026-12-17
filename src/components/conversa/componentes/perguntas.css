@@ -1,0 +1,39 @@
+/* 1 · perguntas em passo a passo */
+.nc-perguntas { display: flex; flex-direction: column; gap: 10px; }
+.nc-perg-cab { display: flex; align-items: center; gap: 7px; font-size: 13px; color: var(--acento); }
+.nc-perg-cab b { font-weight: 650; }
+.nc-perg-cab .nc-ok { color: var(--t-green); }
+.nc-perg-conta { margin-left: auto; font-size: 12px; color: var(--texto-3); font-variant-numeric: tabular-nums; }
+.nc-bolinhas { display: flex; align-items: center; justify-content: center; gap: 2px; padding-bottom: 8px; border-bottom: 1px solid var(--borda); }
+.nc-bolinha { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; }
+.nc-bolinha:hover { background: var(--hover); }
+/* vazada = falta; preenchida = a atual; verde = respondida */
+.nc-bolinha i { width: 11px; height: 11px; border-radius: 50%; border: 2px solid var(--texto-3); transition: transform .15s, background .15s, border-color .15s; }
+.nc-bolinha.feita i { background: var(--t-green); border-color: var(--t-green); }
+.nc-bolinha.atual i { background: var(--acento); border-color: var(--acento); transform: scale(1.25); }
+.nc-bolinhas-vao { width: 14px; height: 1px; background: var(--borda-forte); margin: 0 3px; }
+.nc-passos-pilha { display: grid; }
+.nc-passo { grid-area: 1 / 1; visibility: hidden; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.nc-passo.atual { visibility: visible; animation: nc-entra .18s ease-out; }
+@keyframes nc-entra { from { opacity: 0; transform: translateX(8px); } }
+.nc-passo h4 { margin: 0; font-size: 14.5px; font-weight: 650; line-height: 1.4; }
+.nc-passo > p { margin: -4px 0 0; }
+.nc-outra { border-style: dashed; resize: none; }
+.nc-perg-pe { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; padding-top: 10px; border-top: 1px solid var(--borda); }
+.nc-perg-pe .nc-ir-resumo { border: 1px solid var(--borda-forte); }
+.nc-perg-pe .btn { display: inline-flex; align-items: center; gap: 4px; }
+.nc-recusar { white-space: nowrap; font-size: 12px; color: var(--texto-3); padding: 4px 8px; border-radius: 7px; }
+.nc-recusar:hover { background: var(--hover); color: var(--texto); }
+.nc-resumo { margin: 0; display: flex; flex-direction: column; border: 1px solid var(--borda); border-radius: 10px; overflow: hidden; }
+.nc-resumo > div { padding: 8px 12px; }
+.nc-resumo > div + div { border-top: 1px solid var(--borda); }
+.nc-resumo dt { font-size: 12px; color: var(--texto-2); }
+.nc-resumo dd { margin: 2px 0 0; font-weight: 600; font-size: 13.5px; }
+.nc-resumo dd i { font-weight: 400; color: var(--t-orange); }
+.nc-resumo dd i.nc-fraco { color: var(--texto-3); }
+.nc-resumo dd button { text-align: left; font-weight: inherit; border-radius: 5px; }
+.nc-resumo dd button:hover { color: var(--acento); text-decoration: underline; }
+.nc-resumo.travado dd i { color: var(--texto-3); }
+@media (prefers-reduced-motion: reduce) { .nc-passo.atual { animation: none; } .nc-bolinha i { transition: none; } }
+.nc-recado { margin: -2px 0 0; font-size: 13px; color: var(--texto-2); white-space: pre-wrap; }
+input.nc-outra, input.nc-campo { height: auto; }

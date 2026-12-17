@@ -18,8 +18,10 @@ pub mod cota;
 pub mod desfazer;
 mod erros;
 mod esperas;
+mod mcp_login;
 mod mudou;
 pub mod orquestra;
+mod pendencias;
 mod reiniciar;
 
 use crate::api::Banco;
@@ -68,6 +70,8 @@ struct Quadro {
     sugestao: Option<String>,
     /// as tarefas que esta conversa passou a outros modelos (orquestra.rs)
     equipe: Vec<Value>,
+    /// o que espera o Paulo (pendencias.rs)
+    pendencias: Vec<Value>,
 }
 
 /// O texto da primeira sugestão de um `prompt_suggestions_update` (ACP, ainda instável).
@@ -119,7 +123,7 @@ impl Quadro {
     fn resumo(&self) -> Value {
         json!({
             "conversa": self.linha.json(), "estado": self.linha.estado, "trabalhando": self.trabalhando,
-            "iniciando": self.iniciando, "fila": self.fila, "sugestao": self.sugestao, "equipe": self.equipe,
+            "iniciando": self.iniciando, "fila": self.fila, "sugestao": self.sugestao, "equipe": self.equipe, "pendencias": self.pendencias,
         })
     }
 }
@@ -202,11 +206,13 @@ fn obter(bancada: &str, id: i64) -> Result<Arc<Viva>, Erro> {
     let eventos = banco::eventos(&conn, id)?;
     let nota = orquestra::recuperar(&conn, id, |c| vivas.contains_key(&(chave(bancada), c)));
     let equipe = orquestra::equipe(&conn, id);
+    // ao carregar ninguém espera resposta de formulário nem de permissão: só as perguntas continuam
+    let pendencias = pendencias::calcular(&eventos, |_, _| false, &equipe, &linha.estado["equipe_ignorada"]);
     let (tx, rx) = mpsc::unbounded_channel();
     let viva = Arc::new(Viva {
         cmd: tx,
         saida: broadcast::channel(1024).0,
-        quadro: Mutex::new(Quadro { linha, eventos, trabalhando: false, iniciando: false, fila: vec![], proximo_id: 1, fila_passou: 0, sugestao: None, equipe }),
+        quadro: Mutex::new(Quadro { linha, eventos, trabalhando: false, iniciando: false, fila: vec![], proximo_id: 1, fila_passou: 0, sugestao: None, equipe, pendencias }),
     });
     vivas.insert((chave(bancada), id), viva.clone());
     let ator = Ator::novo(viva.clone(), conn, bancada.to_string(), id, nota);
@@ -222,6 +228,12 @@ pub enum Cmd {
     /// uma tarefa da equipe mudou; `nota`: o que o orquestrador fica sabendo na próxima mensagem
     Equipe { nota: Option<String>, aviso: Option<(String, &'static str)> },
     Parar,
+    /// um botão do cartão de login de MCP (mcp_login.rs)
+    McpLogin { evento: usize, acao: String },
+    /// o agente respondeu se o servidor entrou
+    McpConferido { evento: usize, estado: Option<crate::mcp_agentes::Estado> },
+    /// os servidores MCP do agente que estão sem login
+    McpSemLogin { nomes: Vec<String> },
     /// encerra o processo do agente e abre de novo (reiniciar.rs)
     Reiniciar,
     Trocar { agente: String },
@@ -231,8 +243,10 @@ pub enum Cmd {
     Opcao { config: String, valor: Value },
     /// `editar`: devolve a mensagem a quem pediu (o valor identifica a tela), para a caixa de texto
     TirarDaFila { id: u64, editar: Option<String> },
-    /// o Paulo respondeu num componente (botão, formulário): trava ele
-    Usado { evento: usize },
+    /// o Paulo respondeu num componente (botão, formulário): trava ele; `valores`: o que respondeu, para continuar à vista
+    Usado { evento: usize, valores: Value },
+    /// pendências saem da contagem sem resposta: `so` esta (evento e tarefa da equipe), ou todas (pendencias.rs)
+    Ignorar { so: Option<(usize, Option<i64>)> },
     /// desfazer as mudanças de arquivo do turno que começa na mensagem `evento` (None = a conversa toda), só de
     /// `caminho` se vier
     Desfazer { evento: Option<usize>, caminho: Option<String> },
@@ -301,6 +315,11 @@ struct Ator {
     falhou_ao_gravar: bool,
     /// o que a tela já sabe da conversa fechada com o agente ocupado (`Ocupado`), para não avisar duas vezes
     avisado: Option<&'static str>,
+    /// quando a mensagem saiu para o agente, para a telemetria: até a primeira resposta e o turno inteiro
+    enviado_em: Option<Instant>,
+    respondeu: bool,
+    /// o agente precisou ser aberto para esta mensagem
+    partida_fria: bool,
     /// a mensagem que vai sair agora furou a vez, interrompendo o turno: quantas da fila ela junta
     empurrada: Option<u64>,
     /// trabalhos que o agente deixou em segundo plano (ferramentas, pelo id) e ainda não disse que acabaram
@@ -313,6 +332,14 @@ struct Ator {
     planejar_aplicado: Option<bool>,
     /// formulários do agente esperando resposta (`elicitation/create`): evento → id do pedido
     formularios: HashMap<usize, Value>,
+    /// os logins de MCP em andamento, pelo evento do cartão (mcp_login.rs)
+    mcp_logins: HashMap<usize, mcp_login::Login>,
+    /// os servidores MCP que o Claude Code disse, no começo do turno, que esperam login
+    mcp_sem_login: BTreeSet<String>,
+    /// turno do `/mcp reconnect` que um botão mandou: o que o agente escreve fica aqui
+    mudo: Option<String>,
+    /// um turno acabou assim, e o cartão de login ainda vai olhar o que ele disse
+    mcp_fim: Option<(String, Instant)>,
     /// o agente vivo sabe que está (ou não) no modo Orquestrar
     orquestrar_aplicado: bool,
     /// esta conversa é uma tarefa que outra passou (orquestra.rs)
@@ -423,16 +450,36 @@ fn trocou_de_lote(anterior: &Value, itens: &[Value]) -> bool {
     !vistas.is_empty() && !vistas.iter().any(|v| itens.iter().any(|x| x["texto"] == v["texto"]))
 }
 
+/// Sem nada feito, a lista que sai não é lembrada: não conta como um trabalho que terminou.
+fn tem_feito(lote: &Value) -> bool {
+    lote["itens"].as_array().is_some_and(|l| l.iter().any(|x| x["estado"] == "feito"))
+}
+
+/// Onde começa o ciclo de uma lista nova (o painel ao lado separa o que é dele): o índice do evento e a hora. É a
+/// mensagem que pediu o trabalho; se a lista de antes já era dela (duas no mesmo turno, ou sem mensagem nova), é daqui
+/// em diante. `de_antes`: onde começou o ciclo anterior.
+fn comeco_do_ciclo(eventos: &[Value], de_antes: Option<u64>) -> (usize, Value) {
+    match eventos.iter().rposition(|e| e["tipo"] == "usuario") {
+        Some(i) if de_antes.is_none_or(|a| a < i as u64) => (i, eventos[i]["hora"].clone()),
+        _ => (eventos.len(), json!(db::agora())),
+    }
+}
+
+/// O índice em que começou o ciclo de uma lista (as de antes desta conta só têm `evento`).
+fn inicio_do_ciclo(lista: &Value) -> Option<u64> {
+    lista["inicio"].as_u64().or_else(|| lista["evento"].as_u64())
+}
+
 /// Guarda a lista que saiu em `tarefas_antes` (a mais nova no fim). Sem nada feito, não há o que lembrar.
 fn guardar_lote(estado: &mut Value, lote: &Value) {
-    if !lote["itens"].as_array().is_some_and(|l| l.iter().any(|x| x["estado"] == "feito")) {
+    if !tem_feito(lote) {
         return;
     }
     if !estado["tarefas_antes"].is_array() {
         estado["tarefas_antes"] = json!([]);
     }
     let l = estado["tarefas_antes"].as_array_mut().unwrap();
-    l.push(json!({ "agente": lote["agente"], "itens": lote["itens"], "desde": lote["desde"], "ate": lote["hora"], "evento": lote["evento"] }));
+    l.push(json!({ "agente": lote["agente"], "itens": lote["itens"], "desde": lote["desde"], "ate": lote["hora"], "evento": lote["evento"], "inicio": lote["inicio"] }));
     if l.len() > LOTES_GUARDADOS {
         l.remove(0);
     }
@@ -453,13 +500,16 @@ impl Ator {
             let q = viva.quadro.lock().unwrap_or_else(|e| e.into_inner());
             (q.linha.agente.clone(), q.linha.pai_id, q.eventos.iter().filter(|e| e["tipo"] == "componente" || e["tipo"] == "pergunta").count())
         };
-        Ator {
+        let mut a = Ator {
             viva, conn, bancada, id, cliente: None, entrada: None, sessao_viva: None, agente_vivo: agente, yolo_vivo: false, turno: None, fora_do_turno: false, quebrar_bloco: false,
             precisa_historico: false, carregando: false, corrente: None, ferramentas: HashMap::new(), nota, planejar_aplicado: None, formularios: HashMap::new(),
             compactacoes: HashMap::new(), permissoes: HashMap::new(), sujos: BTreeSet::new(), linha_suja: false,
-            ultimo_sinal: Instant::now(), sem_tela: None, sem_uso: None, falhou_ao_gravar: false, avisado: None, empurrada: None, segundo_plano: vec![], proximo_componente: n as u64 + 1,
+            ultimo_sinal: Instant::now(), enviado_em: None, respondeu: false, partida_fria: false, sem_tela: None, sem_uso: None, falhou_ao_gravar: false, avisado: None, empurrada: None, segundo_plano: vec![], proximo_componente: n as u64 + 1,
             orquestrar_aplicado: false, pai, entregar: None, contou: String::new(), contou_em: Instant::now(), vigia: Default::default(), chat: Default::default(),
-        }
+            mcp_logins: HashMap::new(), mcp_sem_login: BTreeSet::new(), mudo: None, mcp_fim: None,
+        };
+        a.mcp_retomar();
+        a
     }
 
     async fn rodar(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
@@ -477,7 +527,7 @@ impl Ator {
             tokio::select! {
                 c = rx.recv() => match c {
                     None | Some(Cmd::Fechar) => break,
-                    Some(c) => { self.sem_uso = None; self.comando(c).await }
+                    Some(c) => { self.sem_uso = None; self.comando(c).await; self.ver_pendencias() }
                 },
                 e = receber(&mut self.entrada) => match e {
                     Some(e) => { self.ouviu(); self.do_agente(e).await }
@@ -485,9 +535,11 @@ impl Ator {
                 },
                 r = esperar_turno(&mut self.turno) => { self.ouvir_o_resto().await; self.turno = None; self.fim_do_turno(r, true).await }
                 _ = relogio.tick() => {
+                    self.ver_pendencias();
                     self.gravar();
                     self.cuidar_da_tarefa();
                     self.cuidar_das_esperas();
+                    self.mcp_vigiar().await;
                     self.cuidar_do_chat().await;
                     self.ver_se_fechou();
                     if self.soltar(&rx) {
@@ -561,7 +613,7 @@ impl Ator {
 
     /// Por que o agente não pode sair agora: "trabalhando", "esperando" (uma resposta do Paulo) ou "segundo_plano".
     fn ocupado(&self) -> Option<&'static str> {
-        if !self.permissoes.is_empty() || !self.formularios.is_empty() {
+        if !self.permissoes.is_empty() || !self.formularios.is_empty() || !self.mcp_logins.is_empty() {
             return Some("esperando");
         }
         if self.q(|q| q.trabalhando || q.iniciando) {
@@ -603,7 +655,7 @@ impl Ator {
                 if desde > FOLGA && self.ultimo_sinal.elapsed() > silencio {
                     self.encerrar_agente();
                     if self.avisado.take().is_some() {
-                        let pergunta = self.q(|q| q.eventos.iter().rev().find(|e| e["tipo"] != "aviso").is_some_and(|e| e["tipo"] == "pergunta" && e["resposta"].is_null()));
+                        let pergunta = self.q(|q| q.eventos.iter().rev().find(|e| e["tipo"] != "aviso").is_some_and(|e| e["tipo"] == "pergunta" && e["resposta"].is_null() && e["ignorada"] != true));
                         self.avisar_fechada(if pergunta { "perguntou" } else { "terminou" });
                     }
                 }
@@ -696,7 +748,11 @@ impl Ator {
             q.eventos.len() - 1
         });
         self.sujos.insert(i);
+        let pergunta = ev["tipo"] == "pergunta";
         self.mandar(json!({ "op": "ev", "i": i, "ev": ev }));
+        if pergunta {
+            self.ver_pendencias();
+        }
         i
     }
 
@@ -704,12 +760,21 @@ impl Ator {
         let ev = self.q(|q| {
             q.eventos.get_mut(i).map(|e| {
                 f(e);
+                // respondida (ou o login resolvido), deixa de ser "ignorada"
+                let login_resolvido = e["tipo"] == "mcp_login" && matches!(e["estado"].as_str(), Some("conectado" | "terminou" | "recusado" | "cancelado"));
+                if !e["resposta"].is_null() || login_resolvido {
+                    e.as_object_mut().map(|o| o.remove("ignorada"));
+                }
                 e.clone()
             })
         });
         if let Some(ev) = ev {
             self.sujos.insert(i);
             self.mandar(json!({ "op": "ev", "i": i, "ev": ev }));
+            // já, e não no fim do pedido: responder pode levar um tempo (o agente reabre)
+            if matches!(ev["tipo"].as_str(), Some("pergunta" | "formulario" | "permissao" | "mcp_login")) {
+                self.ver_pendencias();
+            }
         }
     }
 
@@ -833,6 +898,7 @@ impl Ator {
         self.encerrar_agente();
         self.permissoes.clear();
         self.formularios.clear();
+        self.mcp_logins.retain(|i, _| *i < desde);
         self.ferramentas.clear();
         self.compactacoes.clear();
         self.corrente = None;
@@ -929,6 +995,27 @@ impl Ator {
         Some(p.to_string_lossy().into_owned())
     }
 
+    /// A entrada ou o resultado que não coube no evento fica inteiro em `<bancada>/conversas/<id>/ferramentas/`: é o que
+    /// o "Abrir" da conversa mostra.
+    fn guardar_inteiros(&mut self, i: usize, ferramenta: &str, inteiros: Vec<(&'static str, String)>) {
+        if inteiros.is_empty() {
+            return;
+        }
+        let pasta = PathBuf::from(&self.bancada).join("conversas").join(self.id.to_string()).join("ferramentas");
+        if std::fs::create_dir_all(&pasta).is_err() {
+            return;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(ferramenta, &mut h);
+        let nome = std::hash::Hasher::finish(&h);
+        for (campo, texto) in inteiros {
+            let p = pasta.join(format!("{i}-{nome:016x}-{campo}.txt"));
+            if std::fs::write(&p, texto).is_ok() {
+                self.mudar_evento(i, |e| e[format!("{campo}_arquivo")] = json!(p.to_string_lossy()));
+            }
+        }
+    }
+
     /// Arquivo colado sem caminho (o Windows entrega só o conteúdo): vai para `<bancada>/conversas/<id>/anexos/`, e o
     /// anexo passa a ter o caminho, como o do clipe.
     fn guardar_colados(&mut self, anexos: Vec<Value>) -> Vec<Value> {
@@ -1004,12 +1091,16 @@ impl Ator {
     }
 
     fn encerrar_agente(&mut self) {
+        self.mcp_expirar();
         if let Some(c) = self.cliente.take() {
             c.encerrar();
         }
         self.entrada = None;
         self.sessao_viva = None;
         self.segundo_plano.clear();
+        // sem o agente, ninguém recebe a resposta: deixa de ser pendência
+        self.permissoes.clear();
+        self.formularios.clear();
     }
 
     fn set_iniciando(&mut self, sim: bool) {
@@ -1068,14 +1159,14 @@ impl Ator {
         s.push_str("  - O que você escreve já aparece formatado, com botão de copiar na resposta, em cada bloco de código e em cada \
                     tabela. Texto corrido, lista curta e tabela simples: escreva em markdown. Texto para o Paulo copiar (mensagem, comando, \
                     e-mail): ponha sozinho num bloco de código, com a linguagem (`text` para mensagem).\n\
-                    \x20 - `mostrar`: componentes prontos no chat, a partir de um programa OpenUI Lang. USE, sem esperar o Paulo pedir, \
+                    \x20 - `mostrar`: componentes prontos no chat, a partir de um programa curto. USE, sem esperar o Paulo pedir, \
                     quando a resposta tiver: números para comparar ou ao longo do tempo (gráfico); indicadores de um resumo (cartões); \
-                    opções com vários atributos (tabela com botões para escolher); passo a passo; ou dois ou mais dados que ele precisa \
+                    opções com vários atributos (tabela com botões para escolher); passo a passo; andamento de um trabalho demorado (progresso); ou dois ou mais dados que ele precisa \
                     preencher (formulário). Não use para resposta de uma ou duas frases nem para repetir o que o texto já diz. Leia \
                     `como_mostrar` antes do primeiro uso. `atualizar` muda um já mostrado (progresso, números novos). Nunca desenhe \
                     gráfico ou tabela com caracteres, nem gere um arquivo HTML só para mostrar isso.\n\
                     \x20 - `perguntar`: toda decisão que depende do Paulo, com as opções (ou texto livre); não deixe a pergunta perdida no \
-                    meio do texto. Antes de chamar, explique numa mensagem o que o Paulo precisa saber para decidir (ele pode não ter lido o \
+                    meio do texto. Mais de uma decisão: todas numa chamada só (`perguntas`), e ele responde passo a passo. Antes de chamar, explique numa mensagem o que o Paulo precisa saber para decidir (ele pode não ter lido o \
                     que veio antes); a pergunta tem de se entender sozinha. Retorna na hora; a resposta dele chega como a próxima mensagem. Depois de perguntar, encerre o turno.\n\
                     \x20 - `conversas`, `ler_conversa`, `buscar_conversas`: as outras conversas da árvore deste workspace (documento pai, \
                     filhos, irmãos). Consulte quando o Paulo citar algo que foi conversado antes.\n\
@@ -1114,7 +1205,7 @@ impl Ator {
         }
         if self.q(|q| q.linha.estado["orquestrar"] == true) {
             s.push_str("\n## ");
-            s.push_str(orquestra::INSTRUCOES);
+            s.push_str(&orquestra::instrucoes());
             s.push('\n');
         }
         s
@@ -1130,7 +1221,11 @@ impl Ator {
         }
         self.encerrar_agente();
         self.set_iniciando(true);
+        let t = Instant::now();
         let r = self.abrir_agente().await;
+        if r.is_ok() {
+            crate::telemetria::registrar("agente.abrir", t.elapsed(), Some(format!("agente={}", self.agente_vivo)));
+        }
         self.set_iniciando(false);
         if r.is_err() {
             self.encerrar_agente();
@@ -1282,6 +1377,7 @@ impl Ator {
         self.yolo_vivo = yolo;
         self.planejar_aplicado = Some(false);
         self.orquestrar_aplicado = self.q(|q| q.linha.estado["orquestrar"] == true);
+        self.mcp_procurar_sem_login();
         Ok(())
     }
 
@@ -1312,6 +1408,9 @@ impl Ator {
                 }
             }
             Cmd::Parar => self.parar().await,
+            Cmd::McpLogin { evento, acao } => self.mcp_acao(evento, &acao).await,
+            Cmd::McpConferido { evento, estado } => self.mcp_conferido(evento, estado).await,
+            Cmd::McpSemLogin { nomes } => self.mcp_faltam(nomes),
             Cmd::Reiniciar => self.reiniciar().await,
             Cmd::Renomeada { de, para } => self.renomear_item(&de, &para),
             Cmd::Encerrar => self.encerrar_ja().await,
@@ -1324,18 +1423,11 @@ impl Ator {
                 self.enviar("/compact".into(), vec![], true, None).await;
             }
             Cmd::Responder { evento, valor } => {
-                let pergunta = self.q(|q| q.eventos.get(evento).map(|e| e["spec"]["pergunta"].as_str().unwrap_or("").to_string()));
-                let Some(pergunta) = pergunta else { return };
-                let v2 = valor.clone();
-                self.mudar_evento(evento, |e| e["resposta"] = v2);
-                let resposta = match &valor {
-                    Value::String(s) => s.clone(),
-                    Value::Array(l) => l.iter().map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())).collect::<Vec<_>>().join(", "),
-                    Value::Object(_) => valor.to_string(),
-                    outro => outro.to_string(),
-                };
+                let Some(spec) = self.q(|q| q.eventos.get(evento).map(|e| e["spec"].clone())) else { return };
+                let resposta = resposta_ao_agente(&spec, &valor);
+                self.mudar_evento(evento, |e| e["resposta"] = valor);
                 // o cartão da pergunta já mostra a resposta: vai ao agente sem balão repetido no fio
-                self.enviar(format!("Resposta à pergunta \"{pergunta}\": {resposta}"), vec![], true, None).await;
+                self.enviar(resposta, vec![], true, None).await;
             }
             Cmd::Permissao { evento, opcao } => {
                 if let Some(id) = self.permissoes.remove(&evento) {
@@ -1361,7 +1453,13 @@ impl Ator {
                     self.aviso_de_erro(Quando::Mudar, &agente, &e);
                 }
             }
-            Cmd::Usado { evento } => self.mudar_evento(evento, |e| e["usado"] = json!(true)),
+            Cmd::Ignorar { so } => self.ignorar(so),
+            Cmd::Usado { evento, valores } => self.mudar_evento(evento, |e| {
+                e["usado"] = json!(true);
+                if !valores.is_null() {
+                    e["valores"] = valores;
+                }
+            }),
             Cmd::Voltar { evento, desfazer } => {
                 self.cortar(evento + 1, desfazer).await;
                 self.aviso("A conversa voltou a este ponto: o que veio depois saiu. A próxima mensagem segue daqui.", "info");
@@ -1430,12 +1528,13 @@ impl Ator {
                 if tudo {
                     self.q(|q| {
                         q.fila_passou = q.fila.iter().filter_map(|m| m["id"].as_u64()).fold(q.fila_passou, u64::max);
-                        // os relatos da equipe não se misturam com as mensagens do Paulo: vão depois
-                        let (dele, relatos): (Vec<Value>, Vec<Value>) = q.fila.drain(..).partition(|m| m["retorno"].is_null());
+                        // os relatos da equipe não se misturam com as mensagens do Paulo: vão depois. O `/mcp reconnect` de um
+                        // cartão também: junto de outra mensagem, ele deixaria de ser comando
+                        let (dele, outros): (Vec<Value>, Vec<Value>) = q.fila.drain(..).partition(|m| m["retorno"].is_null() && !mcp_login::comando_na_fila(m));
                         if !dele.is_empty() {
                             q.fila.push(juntar_fila(&dele));
                         }
-                        q.fila.extend(relatos);
+                        q.fila.extend(outros);
                     });
                 }
                 // a primeira do Paulo: os relatos da equipe que esperam não furam a vez por ele
@@ -1502,6 +1601,7 @@ impl Ator {
             self.por_na_fila(texto, anexos, oculto, None, retorno);
             return;
         }
+        self.mcp_turno_acabou();
         let agente = self.q(|q| q.linha.agente.clone());
         // a resposta a uma pergunta não tem balão: quem marca o começo da resposta do agente é um bloco novo
         self.quebrar_bloco = oculto || retorno.is_some();
@@ -1531,7 +1631,11 @@ impl Ator {
         self.q(|q| q.trabalhando = true);
         self.avisar("trabalhando");
         self.meta();
+        self.enviado_em = Some(Instant::now());
+        self.respondeu = false;
+        self.partida_fria = self.cliente.is_none();
         if let Err(e) = self.garantir().await {
+            self.enviado_em = None;
             self.q(|q| q.trabalhando = false);
             self.aviso_de_erro(Quando::Abrir, &agente, &e);
             self.meta();
@@ -1551,12 +1655,17 @@ impl Ator {
         let orquestrar = self.q(|q| q.linha.estado["orquestrar"] == true);
         if self.orquestrar_aplicado != orquestrar {
             self.orquestrar_aplicado = orquestrar;
-            self.somar_nota(if orquestrar { format!("[atelier] {}", orquestra::INSTRUCOES) } else { orquestra::SAIU.into() });
+            self.somar_nota(if orquestrar { format!("[atelier] {}", orquestra::instrucoes()) } else { orquestra::SAIU.into() });
         }
         let mut corpo = texto.clone();
         // compactar uma sessão vazia não diz nada ao agente: a história espera a próxima mensagem
         let compactar = oculto && texto == "/compact";
-        if self.precisa_historico && !compactar {
+        // o `/mcp ...` só é comando se for a mensagem inteira: sem história nem nota na frente
+        let cru = anexos.is_empty() && (texto == "/mcp" || texto.starts_with("/mcp "));
+        if cru && oculto {
+            self.mcp_reconnect_saiu();
+        }
+        if self.precisa_historico && !compactar && !cru {
             // a mensagem de agora já está no fio, menos a resposta a uma pergunta, que não tem balão
             let ultimo = self.q(|q| q.eventos.len().saturating_sub(!oculto as usize));
             let historia = self.q(|q| transcricao(&q.eventos[..ultimo]));
@@ -1568,7 +1677,7 @@ impl Ator {
             corpo = com_historia(&origem, &historia, &texto, retorno.as_ref().is_some_and(|r| r["de"] != "paulo"));
             self.precisa_historico = false;
         }
-        if let Some(n) = self.nota.take() {
+        if let Some(n) = self.nota.take_if(|_| !cru) {
             corpo = format!("{n}\n\n{corpo}");
         }
         let mut blocos = vec![json!({ "type": "text", "text": corpo })];
@@ -1606,6 +1715,7 @@ impl Ator {
     }
 
     async fn parar(&mut self) {
+        self.mcp_parar().await;
         if let (Some(c), Some(s)) = (&self.cliente, &self.sessao_viva) {
             let _ = c.notificar("session/cancel", json!({ "sessionId": s })).await;
             for (_, id) in self.permissoes.drain() {
@@ -1688,6 +1798,9 @@ impl Ator {
 
     /// `segue`: false quando a sessão vai reiniciar, e a fila e a entrega da tarefa ficam para depois.
     async fn fim_do_turno(&mut self, r: Resposta, segue: bool) {
+        if let Some(t) = self.enviado_em.take() {
+            crate::telemetria::registrar("agente.turno", t.elapsed(), Some(format!("agente={}", self.agente_vivo)));
+        }
         self.corrente = None;
         self.q(|q| q.trabalhando = false);
         let motivo = match r {
@@ -1710,6 +1823,7 @@ impl Ator {
                 "erro".into()
             }
         };
+        self.mcp_fim = Some((motivo.clone(), Instant::now()));
         // um comando interrompido no meio também mudou o que mudou
         let abertos: Vec<usize> = self.q(|q| q.eventos.iter().enumerate().filter(|(_, e)| e["id"].as_str().is_some_and(|t| self.vigia.aberto(t))).map(|(i, _)| i).collect());
         for i in abertos {
@@ -1762,7 +1876,7 @@ impl Ator {
     async fn tratar_entrada(&mut self, c: &Arc<Cliente>, e: Entrada) {
         match e {
             Entrada::Aviso { metodo, params } if metodo == "session/update" => self.atualizacao(&params["update"]),
-            Entrada::Aviso { .. } => {}
+            Entrada::Aviso { metodo, params } => self.mcp_aviso(c, &metodo, &params).await,
             Entrada::Pedido { id, metodo, params } => {
                 if metodo == "session/request_permission" {
                     // falar no chat e pedir ajuda passam sozinhos num turno que veio de lá
@@ -1783,6 +1897,7 @@ impl Ator {
                             "resposta": null,
                         }));
                         self.permissoes.insert(i, id);
+                        self.ver_pendencias();
                         self.mandar(json!({ "op": "fim", "motivo": "permissao" }));
                     } else if sozinho {
                         let o = (if self.com_yolo() { ["allow_always", "allow_once"] } else { ["allow_once", "allow_always"] }).iter().find_map(|k| opcoes.iter().find(|o| o["kind"] == *k)).or(opcoes.first());
@@ -1801,6 +1916,7 @@ impl Ator {
                             "resposta": null,
                         }));
                         self.permissoes.insert(i, id);
+                        self.ver_pendencias();
                         let pedido = self.q(|q| json!({ "evento": i, "titulo": q.eventos[i]["titulo"], "comando": q.eventos[i]["comando"], "opcoes": q.eventos[i]["opcoes"] }));
                         self.tarefa_espera(Some(pedido));
                         self.mandar(json!({ "op": "fim", "motivo": "permissao" }));
@@ -1808,6 +1924,8 @@ impl Ator {
                 } else if metodo == "elicitation/create" && self.filha() {
                     // a tarefa não pergunta no meio: termina e devolve a pergunta ao orquestrador
                     let _ = c.responder(id, json!({ "action": "decline" })).await;
+                } else if let Some(servidor) = mcp_login::servidor_do_pedido(&params).filter(|_| metodo == "elicitation/create") {
+                    self.mcp_pediu(c, Some(id), &servidor, params["url"].as_str().unwrap_or(""), params["elicitationId"].as_str()).await;
                 } else if metodo == "elicitation/create" {
                     // o agente (ou um servidor MCP dele) pergunta com um formulário: vira um cartão de pergunta
                     let agente = self.agente_vivo.clone();
@@ -1815,10 +1933,11 @@ impl Ator {
                     let modo = params["mode"].as_str().unwrap_or(if params["url"].is_string() { "url" } else { "form" }).to_string();
                     let i = self.novo_evento(json!({
                         "tipo": "formulario", "agente": agente, "modo": modo,
-                        "mensagem": params["message"], "esquema": params["requestedSchema"], "url": params["url"],
+                        "mensagem": params["message"], "esquema": params["requestedSchema"], "url": params["url"], "eid": params["elicitationId"],
                         "resposta": null,
                     }));
                     self.formularios.insert(i, id);
+                    self.ver_pendencias();
                     self.mandar(json!({ "op": "fim", "motivo": "pergunta" }));
                     self.gravar();
                 } else {
@@ -1831,6 +1950,8 @@ impl Ator {
                     self.cliente = None;
                     self.entrada = None;
                     self.sessao_viva = None;
+                    self.permissoes.clear();
+                    self.formularios.clear();
                     if self.turno.is_none() && !erro.trim().is_empty() && self.q(|q| q.trabalhando) {
                         let agente = self.agente_vivo.clone();
                         self.aviso_de_erro(Quando::Turno, &agente, &format!("o agente fechou\n{erro}"));
@@ -1843,6 +1964,13 @@ impl Ator {
     fn atualizacao(&mut self, u: &Value) {
         let tipo = u["sessionUpdate"].as_str().unwrap_or("");
         let agente = self.agente_vivo.clone();
+        if !self.respondeu && !self.carregando && matches!(tipo, "agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "plan") {
+            if let Some(t) = self.enviado_em {
+                self.respondeu = true;
+                let partida = if self.partida_fria { "fria" } else { "quente" };
+                crate::telemetria::registrar("agente.primeira_resposta", t.elapsed(), Some(format!("agente={agente} partida={partida}")));
+            }
+        }
         match tipo {
             "agent_message_chunk" | "agent_thought_chunk" | "user_message_chunk" => {
                 if tipo == "user_message_chunk" && !self.carregando {
@@ -1856,6 +1984,12 @@ impl Ator {
                     return;
                 }
                 let t = texto_do(&u["content"]);
+                if let Some(dito) = self.mudo.as_mut().filter(|_| tipo != "user_message_chunk") {
+                    if tipo == "agent_message_chunk" && dito.len() < 4000 {
+                        dito.push_str(&t);
+                    }
+                    return;
+                }
                 if t.is_empty() {
                     return;
                 }
@@ -1899,7 +2033,7 @@ impl Ator {
                             "tipo": "ferramenta", "agente": agente, "id": tid, "titulo": "", "kind": "other", "status": "pending",
                             "diffs": [], "saida": "", "locais": [],
                         }));
-                        self.ferramentas.insert(tid, i);
+                        self.ferramentas.insert(tid.clone(), i);
                         i
                     }
                 };
@@ -1915,7 +2049,9 @@ impl Ator {
                 // Codex: "Complete subagent X" fecha o cartão do "Start subagent X" (mesmo agentThreadId) e some
                 let completou = (u["rawInput"]["activityKind"] == "completed").then(|| u["rawInput"]["agentThreadId"].as_str().map(String::from)).flatten();
                 let tinha = self.q(|q| q.eventos[i]["diffs"].clone());
-                self.mudar_evento(i, move |e| mesclar_ferramenta(e, &u));
+                let mut inteiros = vec![];
+                self.mudar_evento(i, |e| inteiros = mesclar_ferramenta(e, &u));
+                self.guardar_inteiros(i, &tid, inteiros);
                 self.medir_mudancas(i, &tinha);
                 if let Some(tid) = self.q(|q| q.eventos.get(i).filter(|e| ficou_em_segundo_plano(e)).and_then(|e| e["id"].as_str().map(String::from))) {
                     if !self.segundo_plano.contains(&tid) {
@@ -2024,6 +2160,13 @@ impl Ator {
         let (anterior, pedido) = self.q(|q| (q.linha.estado["plano"].clone(), q.eventos.iter().rposition(|e| e["tipo"] == "usuario")));
         let (antes, itens) = lote_de_tarefas(&anterior, itens);
         let trocou = trocou_de_lote(&anterior, &itens);
+        // o ciclo recomeça com a primeira lista, ou quando a de antes vai para as anteriores
+        let ciclo = (anterior["desde"].is_null() || (trocou && tem_feito(&anterior))).then(|| {
+            self.q(|q| {
+                let de_antes = inicio_do_ciclo(&anterior).or_else(|| q.linha.estado["tarefas_antes"].as_array().and_then(|l| l.last()).and_then(inicio_do_ciclo));
+                comeco_do_ciclo(&q.eventos, de_antes)
+            })
+        });
         self.mudar_linha(|l| {
             if trocou {
                 guardar_lote(&mut l.estado, &anterior);
@@ -2034,7 +2177,8 @@ impl Ator {
             }
             let novo = trocou || anterior["desde"].is_null();
             let (desde, evento) = if novo { (json!(db::agora()), json!(pedido)) } else { (anterior["desde"].clone(), anterior["evento"].clone()) };
-            l.estado["plano"] = json!({ "agente": agente, "itens": itens, "antes": antes, "desde": desde, "evento": evento, "hora": db::agora() });
+            let (inicio, inicio_em) = ciclo.map_or_else(|| (anterior["inicio"].clone(), anterior["inicio_em"].clone()), |(i, em)| (json!(i), em));
+            l.estado["plano"] = json!({ "agente": agente, "itens": itens, "antes": antes, "desde": desde, "evento": evento, "hora": db::agora(), "inicio": inicio, "inicio_em": inicio_em });
         });
     }
 
@@ -2075,7 +2219,7 @@ impl Ator {
                 Ok(json!(format!("Plano: {feitos} de {} feitos.\n{}", l.len(), linhas.join("\n"))))
             }
             "mostrar" => {
-                let codigo = a["openui"].as_str().filter(|s| !s.trim().is_empty()).ok_or("informe `openui` (o programa OpenUI Lang; veja `como_mostrar`)")?;
+                let codigo = a["openui"].as_str().filter(|s| !s.trim().is_empty()).ok_or("informe `openui` (o programa; veja `como_mostrar`)")?;
                 let spec = json!({ "tipo": "openui", "codigo": codigo, "titulo": a["titulo"] });
                 let cid = self.proximo_componente;
                 self.proximo_componente += 1;
@@ -2092,11 +2236,7 @@ impl Ator {
                 Ok(json!("Atualizado."))
             }
             "perguntar" => {
-                let pergunta = a["pergunta"].as_str().filter(|s| !s.trim().is_empty()).ok_or("informe pergunta")?;
-                let spec = json!({
-                    "pergunta": pergunta, "opcoes": a["opcoes"], "multipla": a["multipla"] == true,
-                    "livre": a["livre"] == true || a["opcoes"].as_array().is_none_or(|l| l.is_empty()), "detalhe": a["detalhe"],
-                });
+                let spec = spec_da_pergunta(a)?;
                 if let Some(canal) = self.responde_em() {
                     return self.pedir_ajuda(canal, spec);
                 }
@@ -2112,8 +2252,68 @@ impl Ator {
     }
 }
 
-/// Junta um `tool_call`/`tool_call_update` do ACP no evento de ferramenta do atelier.
-fn mesclar_ferramenta(e: &mut Value, u: &Value) {
+/// Uma pergunta de `perguntar`, como a tela a desenha. Sem opções, a resposta é escrita.
+fn uma_pergunta(a: &Value) -> Result<Value, String> {
+    let pergunta = a.as_str().or(a["pergunta"].as_str()).filter(|s| !s.trim().is_empty()).ok_or("informe pergunta")?;
+    Ok(json!({
+        "pergunta": pergunta, "opcoes": a["opcoes"], "multipla": a["multipla"] == true,
+        "livre": a["livre"] == true || a["opcoes"].as_array().is_none_or(|l| l.is_empty()), "detalhe": a["detalhe"],
+    }))
+}
+
+/// O `spec` do evento `pergunta`. Uma só fica como sempre foi; várias vão em `perguntas` (o passo a passo da tela), e
+/// `pergunta` leva os textos delas, para quem lê só o texto (o canal do chat, o histórico).
+fn spec_da_pergunta(a: &Value) -> Result<Value, String> {
+    let Some(l) = a["perguntas"].as_array().filter(|l| !l.is_empty()) else { return uma_pergunta(a) };
+    let perguntas = l.iter().map(|x| {
+        let mut p = uma_pergunta(x)?;
+        p["opcional"] = json!(x["opcional"] == true);
+        Ok(p)
+    }).collect::<Result<Vec<_>, String>>()?;
+    if let [uma] = &perguntas[..] {
+        return Ok(uma.clone());
+    }
+    let textos = perguntas.iter().map(|p| p["pergunta"].as_str().unwrap_or("")).collect::<Vec<_>>().join("\n");
+    Ok(json!({ "pergunta": textos, "perguntas": perguntas, "detalhe": a["detalhe"] }))
+}
+
+/// O que o agente recebe quando o Paulo responde. Várias perguntas: `valor` traz um texto para cada uma.
+fn resposta_ao_agente(spec: &Value, valor: &Value) -> String {
+    let texto = |v: &Value| match v {
+        Value::String(s) => s.clone(),
+        Value::Array(l) => l.iter().map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())).collect::<Vec<_>>().join(", "),
+        outro => outro.to_string(),
+    };
+    let Some(perguntas) = spec["perguntas"].as_array() else {
+        return format!("Resposta à pergunta \"{}\": {}", spec["pergunta"].as_str().unwrap_or(""), texto(valor));
+    };
+    let linhas = perguntas.iter().enumerate().map(|(i, p)| {
+        let p = p["pergunta"].as_str().unwrap_or("").trim();
+        let r = Some(texto(&valor[i])).filter(|r| !r.is_empty() && !valor[i].is_null()).unwrap_or_else(|| "(sem resposta)".into());
+        let dois_pontos = if p.ends_with(['?', ':']) { "" } else { ":" };
+        format!("- {p}{dois_pontos} {r}")
+    });
+    format!("Respostas às perguntas:\n{}", linhas.collect::<Vec<_>>().join("\n"))
+}
+
+/// O que o evento guarda da entrada e do resultado; o resto vai para um arquivo (`guardar_inteiros`).
+const MAX_ENTRADA: usize = 4000;
+const MAX_SAIDA: usize = 8000;
+
+/// Põe `texto` no campo, cortado; se cortou, devolve o inteiro em `inteiros`.
+fn por_texto(e: &mut Value, campo: &'static str, texto: &str, max: usize, inteiros: &mut Vec<(&'static str, String)>) {
+    e[campo] = json!(cortar(texto, max));
+    inteiros.retain(|(c, _)| *c != campo);
+    if texto.len() > max {
+        inteiros.push((campo, texto.to_string()));
+    } else if let Some(o) = e.as_object_mut() {
+        o.remove(&format!("{campo}_arquivo"));
+    }
+}
+
+/// Junta um `tool_call`/`tool_call_update` do ACP no evento de ferramenta do atelier. Devolve os textos que não couberam.
+fn mesclar_ferramenta(e: &mut Value, u: &Value) -> Vec<(&'static str, String)> {
+    let mut inteiros = vec![];
     if let Some(t) = u["title"].as_str().filter(|t| !t.is_empty()) {
         e["titulo"] = json!(t);
     }
@@ -2128,7 +2328,7 @@ fn mesclar_ferramenta(e: &mut Value, u: &Value) {
     }
     let entrada = if u["rawInput"].is_null() || u["rawInput"] == json!({}) { u["args"].clone() } else { u["rawInput"].clone() };
     if !entrada.is_null() && entrada != json!({}) {
-        e["entrada"] = json!(cortar(&entrada.to_string(), 4000));
+        por_texto(e, "entrada", &entrada.to_string(), MAX_ENTRADA, &mut inteiros);
     }
     if let Some(l) = u["locations"].as_array() {
         let locais: Vec<Value> = l.iter().filter_map(|x| x["path"].as_str().map(|p| json!(p))).collect();
@@ -2169,7 +2369,7 @@ fn mesclar_ferramenta(e: &mut Value, u: &Value) {
             e["diffs"] = json!(diffs);
         }
         if !saida.is_empty() {
-            e["saida"] = json!(cortar(saida.trim_end(), 8000));
+            por_texto(e, "saida", saida.trim_end(), MAX_SAIDA, &mut inteiros);
         }
     }
     // sem diff no conteúdo (o OpenCode): monta pela entrada da ferramenta de edição
@@ -2195,10 +2395,11 @@ fn mesclar_ferramenta(e: &mut Value, u: &Value) {
             outro => outro.to_string(),
         };
         if !t.is_empty() {
-            e["saida"] = json!(cortar(&t, 8000));
+            por_texto(e, "saida", &t, MAX_SAIDA, &mut inteiros);
         }
     }
     subagente(e, u);
+    inteiros
 }
 
 /// Subagentes, cada agente do seu jeito, num formato só: o evento da ferramenta que lança ganha `sub` (nome, tipo,
@@ -2326,6 +2527,7 @@ pub fn transcricao(eventos: &[Value]) -> String {
             },
             "chamado" => s.push_str(&format!("\n### Canal \"{}\" do chat, {}\n{}\n", e["nome"].as_str().unwrap_or(""), if e["de"] == "paulo" { "Paulo" } else { e["de"].as_str().unwrap_or("") }, e["texto"].as_str().unwrap_or(""))),
             "texto" => s.push_str(&format!("\n### {}\n{}\n", ag(e), e["texto"].as_str().unwrap_or(""))),
+            "mcp_login" if e["estado"] == "conectado" => s.push_str(&format!("\n(o Paulo entrou no servidor MCP {})\n", e["servidor"].as_str().unwrap_or(""))),
             "formulario" => {
                 let r = &e["resposta"];
                 let resp = match r["acao"].as_str() {
@@ -2403,6 +2605,7 @@ pub async fn listar(State(b): State<Banco>, Query(q): Query<HashMap<String, Stri
         if let Some(v) = viva_se_houver(&banc.caminho, id) {
             let q = v.quadro.lock().unwrap_or_else(|e| e.into_inner());
             c["trabalhando"] = json!(q.trabalhando || q.iniciando || q.equipe.iter().any(orquestra::ativa));
+            c["pendencias"] = json!(pendencias::ativas(&q.pendencias));
         }
     }
     Ok(Json(json!(l)))
@@ -2495,6 +2698,32 @@ pub async fn apagar(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     tokio::time::sleep(Duration::from_millis(300)).await;
     bloqueando(move || { banco::apagar(&conexao(&banc.caminho)?, id)?; chat::conversa_apagada(&banc.caminho, id); Ok(()) }).await?;
     Ok(Json(json!({ "ok": true })))
+}
+
+/// `GET /api/conversas/{id}/texto?evento=&ferramenta=&campo=entrada|saida`: a entrada ou o resultado inteiro de uma
+/// chamada de ferramenta. `evento` é a posição na conversa; `ferramenta`, o id dela (a posição muda ao voltar atrás).
+pub async fn texto(State(b): State<Banco>, Path(id): Path<i64>, Query(q): Query<HashMap<String, String>>) -> Result<String, Erro> {
+    let banc = bancada_de(&b)?.caminho;
+    let campo = match q.get("campo").map(String::as_str) {
+        Some(c @ ("entrada" | "saida")) => c.to_string(),
+        _ => return Err(Erro::Invalido("informe campo=entrada ou saida".into())),
+    };
+    let ferramenta = q.get("ferramenta").cloned().unwrap_or_default();
+    let evento = q.get("evento").and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
+    bloqueando(move || {
+        let eventos = orquestra::eventos_da_tarefa(&banc, &conexao(&banc)?, id);
+        let serve = |e: &&Value| e["tipo"] == "ferramenta" && e["id"] == ferramenta.as_str();
+        let e = eventos.get(evento).filter(serve).or_else(|| eventos.iter().rev().find(serve))
+            .ok_or(Erro::NaoEncontrado("essa chamada de ferramenta".into()))?;
+        match e[format!("{campo}_arquivo")].as_str() {
+            Some(p) => {
+                let p = crate::explorador::dentro(&PathBuf::from(&banc).join("conversas"), std::path::Path::new(p))?;
+                std::fs::read_to_string(p).map_err(|x| Erro::Invalido(format!("não li o texto guardado: {x}")))
+            }
+            None => Ok(e[campo.as_str()].as_str().unwrap_or("").to_string()),
+        }
+    })
+    .await
 }
 
 /// `POST /api/conversas/{id}/encerrar`: tira o agente da memória agora, trabalhando ou não. A conversa fica.
@@ -2821,7 +3050,10 @@ async fn ligar(socket: WebSocket, viva: Arc<Viva>) {
             "permissao" => Cmd::Permissao { evento: i("evento"), opcao: d["opcao"].as_str().unwrap_or("").to_string() },
             "opcao" => Cmd::Opcao { config: d["config"].as_str().unwrap_or("").to_string(), valor: d["valor"].clone() },
             "tirar_da_fila" => Cmd::TirarDaFila { id: d["id"].as_u64().unwrap_or(0), editar: d["editar"].as_str().map(String::from) },
-            "usado" => Cmd::Usado { evento: i("evento") },
+            "usado" => Cmd::Usado { evento: i("evento"), valores: d["valores"].clone() },
+            "ignorar" => Cmd::Ignorar { so: Some((i("evento"), d["tarefa"].as_i64())) },
+            "ignorar_todas" => Cmd::Ignorar { so: None },
+            "mcp_login" => Cmd::McpLogin { evento: i("evento"), acao: d["acao"].as_str().unwrap_or("").to_string() },
             "formulario" => Cmd::Formulario {
                 evento: i("evento"),
                 acao: d["acao"].as_str().unwrap_or("cancel").to_string(),
@@ -2845,6 +3077,28 @@ async fn ligar(socket: WebSocket, viva: Arc<Viva>) {
         }
     }
     envio.abort();
+}
+
+#[cfg(test)]
+mod testes_perguntas {
+    use super::*;
+
+    #[test]
+    fn uma_pergunta_fica_como_sempre_foi() {
+        let s = spec_da_pergunta(&json!({ "pergunta": "Sigo?", "opcoes": ["Sim", "Não"] })).unwrap();
+        assert_eq!(s, json!({ "pergunta": "Sigo?", "opcoes": ["Sim", "Não"], "multipla": false, "livre": false, "detalhe": null }));
+        assert_eq!(spec_da_pergunta(&json!({ "perguntas": [{ "pergunta": "Nome?" }] })).unwrap()["livre"], true);
+        assert_eq!(resposta_ao_agente(&s, &json!("Sim")), "Resposta à pergunta \"Sigo?\": Sim");
+        assert!(spec_da_pergunta(&json!({ "perguntas": [] })).is_err());
+    }
+
+    #[test]
+    fn varias_perguntas_voltam_numa_mensagem_so() {
+        let s = spec_da_pergunta(&json!({ "perguntas": [{ "pergunta": "Sigo?", "opcoes": ["Sim"] }, "Quando", { "pergunta": "Obs.", "opcional": true }] })).unwrap();
+        assert_eq!(s["perguntas"].as_array().unwrap().len(), 3);
+        assert_eq!(s["perguntas"][2]["opcional"], true);
+        assert_eq!(resposta_ao_agente(&s, &json!(["Sim", "hoje", ""])), "Respostas às perguntas:\n- Sigo? Sim\n- Quando: hoje\n- Obs.: (sem resposta)");
+    }
 }
 
 #[cfg(test)]
@@ -2907,6 +3161,18 @@ mod testes_fila {
         guardar_lote(&mut e, &p);
         assert_eq!(e["tarefas_antes"][0]["evento"], 3);
         assert_eq!(e["tarefas_antes"][0]["itens"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn comeco_de_cada_ciclo() {
+        let ev = |tipo: &str, hora: &str| json!({ "tipo": tipo, "hora": hora });
+        let fio = [ev("usuario", "h0"), ev("texto", "h1"), ev("usuario", "h2"), ev("ferramenta", "h3")];
+        assert_eq!(comeco_do_ciclo(&fio, None), (2, json!("h2")), "a mensagem que pediu");
+        assert_eq!(comeco_do_ciclo(&fio, Some(0)), (2, json!("h2")), "a de antes era de outra mensagem");
+        assert_eq!(comeco_do_ciclo(&fio, Some(2)).0, 4, "outra lista no mesmo turno: daqui em diante");
+        assert_eq!(comeco_do_ciclo(&fio, Some(4)).0, 4);
+        assert_eq!(inicio_do_ciclo(&json!({ "evento": 3 })), Some(3), "lista gravada antes desta conta");
+        assert_eq!(inicio_do_ciclo(&json!({ "inicio": 5, "evento": 3 })), Some(5));
     }
 
     #[test]

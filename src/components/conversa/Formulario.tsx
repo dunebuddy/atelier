@@ -1,13 +1,48 @@
-// O formulário que o agente pede (`elicitation/create` do ACP): as perguntas nativas dos agentes (o AskUserQuestion do
-// Claude Code, o request_user_input do Codex, o ask_user do Antigravity) e os pedidos dos servidores MCP deles.
-// O esquema é o do MCP: texto, número, sim/não, escolha (enum/oneOf) e escolha múltipla (array). A resposta volta
-// como `accept` (com os valores), `decline` (recusou) ou `cancel`.
-import { useState } from "react";
-import { Check, CircleDot, ExternalLink, X } from "lucide-react";
+// As perguntas que o agente faz ao Paulo, desenhadas com o passo a passo (componentes/Perguntas.tsx):
+// - `Pergunta`: a ferramenta `perguntar` do atelier (uma, ou várias de uma vez);
+// - `Formulario`: as perguntas nativas dos agentes (`elicitation/create` do ACP: o AskUserQuestion do Claude Code, o
+//   request_user_input do Codex, o ask_user do Antigravity) e os pedidos dos servidores MCP deles. O esquema é o do
+//   MCP: texto, número, sim/não, escolha (enum/oneOf) e escolha múltipla (array). A resposta volta como `accept`
+//   (com os valores), `decline` (recusou) ou `cancel`.
+import { Check, ExternalLink } from "lucide-react";
 import { abrirNoNavegador } from "../../api";
 import { AGENTES, AgenteId } from "./agentes";
+import { Perguntas, type Dada, type DadosPergunta } from "./componentes/Perguntas";
 
 const nomeAgente = (a?: string) => (a && a in AGENTES ? AGENTES[a as AgenteId].nome : "O agente");
+
+// ---------- a ferramenta `perguntar` ----------
+
+interface Simples { pergunta: string; detalhe?: string | null; opcoes?: string[] | null; multipla?: boolean; livre?: boolean; opcional?: boolean }
+
+const dePergunta = (s: Simples, i: number): DadosPergunta => {
+  const opcoes = [...new Set((s.opcoes ?? []).map(String))];
+  return {
+    id: String(i), pergunta: s.pergunta, detalhe: s.detalhe ?? undefined, opcional: !!s.opcional,
+    tipo: !opcoes.length ? "texto" : s.multipla ? "multipla" : "unica",
+    opcoes: opcoes.map((o) => ({ valor: o, titulo: o })), livre: !!s.livre && opcoes.length > 0,
+  };
+};
+
+export function Pergunta({ e, i, mandar }: {
+  e: { agente?: string; spec?: Record<string, unknown>; resposta?: unknown }; i: number; mandar: (d: Record<string, unknown>) => void;
+}) {
+  const s = (e.spec ?? {}) as unknown as Simples & { perguntas?: Simples[] };
+  const varias = s.perguntas?.length ? s.perguntas : null;
+  const perguntas = (varias ?? [s]).map(dePergunta);
+  const r = e.resposta;
+  const respondidas = r == null ? undefined
+    : varias ? (Array.isArray(r) ? r.map(String) : [String(r)])
+    : [Array.isArray(r) ? r.join(", ") : String(r)];
+  const responder = (dadas: Dada[]) => {
+    const [d] = dadas;
+    const valor = varias ? dadas.map((x) => x.texto) : s.multipla && s.opcoes?.length ? [...d.marcadas, ...(d.escrito.trim() ? [d.escrito.trim()] : [])] : d.texto;
+    mandar({ op: "responder", evento: i, valor });
+  };
+  return <div className="cv-componente"><Perguntas quem={nomeAgente(e.agente)} perguntas={perguntas} respondidas={respondidas} aoEnviar={responder} /></div>;
+}
+
+// ---------- as perguntas nativas ----------
 
 interface Opcao { valor: string; titulo: string; descricao?: string }
 interface Campo {
@@ -55,33 +90,43 @@ function mostrar(v: unknown, c?: Campo): string {
   return o ? o.titulo : String(v);
 }
 
+/** Uma pergunta do cartão para cada campo principal; o campo de observação entra junto da pergunta dele. */
+function emPerguntas(campos: Campo[], mensagem: string | undefined) {
+  const principais = campos.filter((c) => !c.nota);
+  const notas = new Map<string, Campo>();
+  for (const n of campos.filter((c) => c.nota)) {
+    const dono = principais.find((c) => c.id === n.id.replace(/_(custom|other)$/, "")) ?? campos.slice(0, campos.indexOf(n)).reverse().find((c) => !c.nota);
+    if (dono && !notas.has(dono.id)) notas.set(dono.id, n);
+    else principais.push(n);
+  }
+  const perguntas = principais.map((c): DadosPergunta => {
+    const titulo = c.titulo !== c.id ? c.titulo : undefined;
+    const desc = c.descricao !== c.titulo ? c.descricao : undefined;
+    // o título às vezes é só um rótulo curto, e a pergunta vem na descrição
+    const naDesc = !!desc?.trim().endsWith("?") && !titulo?.trim().endsWith("?");
+    const texto = c.tipo === "texto" || c.tipo === "numero";
+    const nota = notas.get(c.id);
+    const padrao = c.padrao;
+    return {
+      id: c.id, pergunta: (naDesc ? desc : titulo ?? desc) ?? mensagem ?? "Sua resposta", detalhe: naDesc ? undefined : titulo ? desc : undefined,
+      opcional: !c.obrigatorio,
+      tipo: texto ? "texto" : c.tipo === "multipla" ? "multipla" : "unica",
+      opcoes: c.tipo === "sim_nao" ? [{ valor: "sim", titulo: "Sim" }, { valor: "nao", titulo: "Não" }] : c.opcoes,
+      livre: !!nota, observacao: !!nota,
+      entrada: c.secreto ? "password" : c.tipo === "numero" ? "number" : c.formato === "date" ? "date" : undefined,
+      inicial: padrao === undefined ? undefined : texto ? { escrito: String(padrao) }
+        : { marcadas: c.tipo === "sim_nao" ? [padrao ? "sim" : "nao"] : (Array.isArray(padrao) ? padrao : [padrao]).map(String) },
+    };
+  });
+  return { principais, notas, perguntas };
+}
+
 export function Formulario({ e, i, mandar }: {
   e: { agente?: string; modo?: string; mensagem?: string; esquema?: unknown; url?: string; resposta?: unknown };
   i: number; mandar: (d: Record<string, unknown>) => void;
 }) {
-  const campos = camposDe(e.esquema);
-  // mensagens genéricas dos adaptadores (em inglês): o nome do agente basta
-  const generica = !e.mensagem || /^(Please answer the following questions\.?|Codex needs your input to continue\.?|The agent has a question\.?)$/i.test(e.mensagem.trim());
-  const mensagem = generica ? `${nomeAgente(e.agente)} pergunta` : e.mensagem;
-  const [valores, setValores] = useState<Record<string, unknown>>(() =>
-    Object.fromEntries(campos.filter((c) => c.padrao !== undefined).map((c) => [c.id, c.padrao])));
   const r = e.resposta as { acao: string; conteudo?: Record<string, unknown> } | null | undefined;
   const responder = (acao: string, conteudo?: Record<string, unknown>) => mandar({ op: "formulario", evento: i, acao, conteudo: conteudo ?? null });
-  const por = (id: string, v: unknown) => setValores((x) => ({ ...x, [id]: v }));
-  const prontos = campos.every((c) => !c.obrigatorio || !vazio(valores[c.id]));
-  // uma escolha só (com ou sem a caixa de outra resposta): clicar já responde
-  const principais = campos.filter((c) => !c.nota);
-  const umClique = principais.length === 1 && principais[0].tipo === "escolha";
-  const enviar = (extra?: Record<string, unknown>) => {
-    const v = { ...valores, ...extra };
-    const c: Record<string, unknown> = {};
-    for (const x of campos) {
-      const y = v[x.id];
-      if (vazio(y)) continue;
-      c[x.id] = x.tipo === "numero" ? Number(y) : y;
-    }
-    responder("accept", c);
-  };
 
   if (e.modo === "url") {
     return (
@@ -99,66 +144,37 @@ export function Formulario({ e, i, mandar }: {
     );
   }
 
+  // mensagens genéricas dos adaptadores (em inglês): o nome do agente basta
+  const generica = !e.mensagem || /^(Please answer the following questions\.?|Codex needs your input to continue\.?|The agent has a question\.?)$/i.test(e.mensagem.trim());
+  const mensagem = generica ? undefined : e.mensagem;
+  const { principais, notas, perguntas } = emPerguntas(camposDe(e.esquema), mensagem);
+
+  const enviar = (dadas: Dada[]) => {
+    const c: Record<string, unknown> = {};
+    principais.forEach((x, k) => {
+      const d = dadas[k];
+      const escrito = d.escrito.trim();
+      const v = x.tipo === "multipla" ? d.marcadas : x.tipo === "sim_nao" ? (d.marcadas[0] === undefined ? undefined : d.marcadas[0] === "sim")
+        : x.tipo === "escolha" ? d.marcadas[0] : x.tipo === "numero" ? (escrito ? Number(escrito) : undefined) : d.escrito;
+      if (!vazio(v)) c[x.id] = v;
+      const nota = notas.get(x.id);
+      if (nota && escrito) c[nota.id] = d.escrito;
+    });
+    responder("accept", c);
+  };
+
+  const respondidas = r?.acao !== "accept" ? undefined : principais.map((x) => {
+    const v = r.conteudo?.[x.id];
+    const nota = notas.get(x.id);
+    const dito = nota ? r.conteudo?.[nota.id] : undefined;
+    return [vazio(v) ? "" : x.secreto ? "••••••" : mostrar(v, x), vazio(dito) ? "" : String(dito)].filter(Boolean).join(", ");
+  });
+
   return (
-    <div className="cv-cartao cv-pergunta cv-formulario">
-      <div className="cv-cartao-titulo"><CircleDot size={14} /> <span className="cv-form-msg">{mensagem}</span></div>
-      {campos.map((c) => {
-        const v = r?.conteudo?.[c.id] ?? valores[c.id];
-        const travado = !!r;
-        if (c.nota) {
-          if (travado) return vazio(v) ? null : <div key={c.id} className="cv-resposta-livre">“{String(v)}”</div>;
-          return (
-            <input key={c.id} className="cv-opcao-livre cv-form-nota" value={String(v ?? "")} placeholder="Outra resposta ou observação (opcional)"
-              onChange={(x) => por(c.id, x.target.value)} onKeyDown={(x) => { if (x.key === "Enter" && prontos) enviar(); }} />
-          );
-        }
-        return (
-          <div key={c.id} className="cv-form-campo">
-            {(principais.length > 1 || c.titulo !== c.id) && (
-              <div className="cv-form-rotulo"><b>{c.titulo}</b>{c.obrigatorio && !travado && <span className="cv-form-obrig"> *</span>}</div>
-            )}
-            {c.descricao && c.descricao !== c.titulo && <div className="cv-fraco cv-form-desc">{c.descricao}</div>}
-            {(c.tipo === "escolha" || c.tipo === "multipla") && (c.opcoes ?? []).map((o, k) => {
-              const marcada = c.tipo === "multipla" ? Array.isArray(v) && (v as string[]).includes(o.valor) : v === o.valor;
-              return (
-                <button key={o.valor} className={`cv-opcao${marcada ? " escolhida" : ""}`} disabled={travado}
-                  onClick={() => {
-                    if (c.tipo === "multipla") {
-                      const l = Array.isArray(v) ? (v as string[]) : [];
-                      por(c.id, l.includes(o.valor) ? l.filter((x) => x !== o.valor) : [...l, o.valor]);
-                    } else if (umClique) enviar({ [c.id]: o.valor });
-                    else por(c.id, o.valor);
-                  }}>
-                  <span className="cv-opcao-marca">{marcada ? <Check size={12} /> : k + 1}</span>
-                  <span><b>{o.titulo}</b>{o.descricao && <span className="cv-opcao-desc">{o.descricao}</span>}</span>
-                </button>
-              );
-            })}
-            {c.tipo === "sim_nao" && (
-              <div className="cv-form-simnao">
-                {[true, false].map((b) => (
-                  <button key={String(b)} className={`cv-chip-opcao${v === b ? " atual" : ""}`} disabled={travado} onClick={() => por(c.id, b)}>{b ? "Sim" : "Não"}</button>
-                ))}
-              </div>
-            )}
-            {(c.tipo === "texto" || c.tipo === "numero") && (travado
-              ? <div className="cv-resposta-livre">{vazio(v) ? "—" : c.secreto ? "••••••" : `“${mostrar(v)}”`}</div>
-              : <input className="cv-opcao-livre" type={c.secreto ? "password" : c.tipo === "numero" ? "number" : c.formato === "date" ? "date" : "text"}
-                  value={String(v ?? "")} placeholder={campos.length === 1 ? "Sua resposta (Enter responde)" : ""}
-                  onChange={(x) => por(c.id, x.target.value)}
-                  onKeyDown={(x) => { if (x.key === "Enter" && prontos) enviar(); }} />
-            )}
-          </div>
-        );
-      })}
-      {r ? (
-        <div className="cv-fraco">{r.acao === "accept" ? (umClique ? "" : "Respondido.") : r.acao === "decline" ? "Você recusou responder." : "Cancelado."}</div>
-      ) : (
-        <div className="cv-permissao-botoes">
-          {!umClique && <button className="cv-botao" disabled={!prontos} onClick={() => enviar()}><Check size={14} /> Responder</button>}
-          <button className="cv-opcao cv-form-recusar" onClick={() => responder("decline")}><X size={13} /><span><b>Não responder</b></span></button>
-        </div>
-      )}
+    <div className="cv-componente">
+      <Perguntas quem={nomeAgente(e.agente)} perguntas={perguntas} mensagem={perguntas.some((p) => p.pergunta === mensagem) ? undefined : mensagem}
+        respondidas={respondidas} recusada={!r || r.acao === "accept" ? undefined : r.acao === "decline" ? "Você recusou responder" : "Cancelado"}
+        aoEnviar={enviar} aoRecusar={() => responder("decline")} />
     </div>
   );
 }

@@ -51,6 +51,15 @@ export function atender(sessoes: number[]) {
   if (mudou) window.dispatchEvent(new Event("atelier:agentes"));
 }
 
+/** Quantas coisas cada conversa espera de você (a sessão é `-id`): acende a aba, mesmo com o turno já terminado. */
+const pendencias = new Map<number, number>();
+export function marcarPendencias(sessao: number, n: number) {
+  if ((pendencias.get(sessao) ?? 0) === n) return;
+  pendencias.set(sessao, n);
+  window.dispatchEvent(new Event("atelier:agentes"));
+}
+export const pendenciasDe = (sessao: number) => pendencias.get(sessao) ?? 0;
+
 /** A sessão do terminal que está com o foco agora (o app em foco e o cursor nele), ou null. */
 export function sessaoEmFoco(): number | null {
   if (!document.hasFocus()) return null;

@@ -5,10 +5,11 @@ import { partesDoLink } from "./links";
 import { abrirJanelaDaBancada, ABRIR_AO_CARREGAR, BANCADA_DA_JANELA, bancadaNaQuery, codificarBancada, decodificarBancada, mesmaBancada } from "./janela";
 import { desfazerAgora, notificarFalta, PilhaDeAvisos } from "./components/Avisos";
 import { notificar } from "./notificacoes";
+import { anotar } from "./telemetria";
 import { atender, deveAvisar, EstadoAgente, filaDeEspera, marcarAgente, sessaoEmFoco, verSessoes } from "./agentes";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, BASE, Bancadas, Esquema, Preferencias, TemaArquivo, Visao } from "./api";
-import { aplicarTema } from "./tema";
+import { aplicarTema, definirGraficos } from "./tema";
 import { BarraTitulo } from "./components/BarraTitulo";
 import type { SecaoConfig } from "./components/Configuracoes";
 import { abrirTerminal, rotaTerminal, definirInfoWorkspace, definirPastaDoWorkspace, EscolherAgente } from "./components/Terminal";
@@ -64,6 +65,7 @@ function rotuloSimples(r: Rota): string {
     case "item": return `Documento ${r.id}`;
     case "visao": return "Visão";
     case "lixeira": return "Lixeira";
+    case "desempenho": return "Desempenho";
     case "sql": return "Consulta";
     case "terminal": return r.titulo ?? "terminal";
     case "arquivos": return r.titulo ?? "arquivos";
@@ -71,6 +73,7 @@ function rotuloSimples(r: Rota): string {
     case "site": return r.titulo ?? r.url;
     case "conversa": return "Conversa";
     case "chat": return "Chat";
+    case "dados": return r.titulo;
     default: return r.v;
   }
 }
@@ -109,6 +112,14 @@ export default function App() {
   }, []);
 
   const painel: EstadoPainel = ws?.estados[ws.ativo] ?? VAZIO;
+  // telemetria: o app ficou pronto (só a janela principal, uma vez)
+  const pronto = !!esquema && !!visoes && !!ws;
+  const anotouPronto = useRef(false);
+  useEffect(() => {
+    if (!pronto || anotouPronto.current || BANCADA_DA_JANELA) return;
+    anotouPronto.current = true;
+    requestAnimationFrame(() => anotar("abrir.tela", performance.now()));
+  }, [pronto]);
   const wsRef = useRef(ws);
   wsRef.current = ws;
   // abriu o workspace: o agente que tinha terminado ali já foi visto
@@ -349,6 +360,8 @@ export default function App() {
   }, []);
 
   // tamanho da letra (zoom da página inteira); Ctrl + / Ctrl − / Ctrl 0
+  useEffect(() => definirGraficos(prefs?.graficos), [prefs?.graficos]);
+
   const zoom = prefs?.zoom ?? 100;
   useEffect(() => {
     (document.body.style as CSSStyleDeclaration & { zoom: string }).zoom = String(zoom / 100);
@@ -450,7 +463,11 @@ export default function App() {
         return;
       }
       // Ctrl+Alt+clique (barra lateral, busca...) ou pedido explícito (referência do checklist): no outro painel
-      if (d.outro || cliqueNoOutro()) setPainel((s) => P.abrirNoOutro(s, d.rota));
+      if (d.outro || cliqueNoOutro()) setPainel((s) => {
+        // a mesma chamada já aberta volta para a frente, em vez de outra aba
+        const ja = d.rota.v === "dados" ? P.janelaCom(s, d.rota) : null;
+        return ja ? P.ativar(s, ja.mi, ja.j.id) : P.abrirNoOutro(s, d.rota);
+      });
       else (d.nova ? abrirAoLado : ir)(d.rota);
     };
     window.addEventListener("atelier:abrir", f);
@@ -769,7 +786,7 @@ export default function App() {
       ];
       for (const [id, faz] of acoes) {
         // Ctrl+B no texto é negrito: a barra lateral só fora do editor
-        if (id === "menu" && alvo.closest?.(".ProseMirror")) continue;
+        if (id === "menu" && alvo.closest?.(".ProseMirror, .cm-editor")) continue;
         if (bate(id, e)) { e.preventDefault(); faz(); return; }
       }
       // Esc duas vezes seguidas sai do modo Zen

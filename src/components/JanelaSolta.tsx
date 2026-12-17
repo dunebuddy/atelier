@@ -8,7 +8,7 @@ import { Copy, Minus, Pin, PinOff, Square, Undo2, X } from "lucide-react";
 import { api, Esquema, TemaArquivo, Visao } from "../api";
 import { falhou, ler, guardar, Rota } from "../ui";
 import * as P from "../painel";
-import { aplicarTema } from "../tema";
+import { aplicarTema, definirGraficos } from "../tema";
 import { PainelTrabalho, Contexto } from "./Painel";
 import { PilhaDeAvisos } from "./Avisos";
 import { JanelaSegredo, PedidoDoAgente } from "./Cofre";
@@ -100,6 +100,13 @@ export function JanelaSolta({ rota }: { rota: Rota }) {
     api.preferencias().then((p) => aplicarTema(p.tema, temas)).catch(() => aplicarTema(ler("tema", "escuro"), []));
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { api.preferencias().then((p) => aplicarTema(p.tema, temas)).catch(() => {}); }, [temas]);
+  // as cores dos gráficos, que se trocam na janela principal
+  useEffect(() => {
+    const ler = () => api.preferencias().then((p) => definirGraficos(p.graficos)).catch(() => {});
+    ler();
+    window.addEventListener("focus", ler);
+    return () => window.removeEventListener("focus", ler);
+  }, []);
 
   // o título acompanha a aba; o tamanho fica lembrado para a próxima janelinha
   const j = P.janelaAtiva(estado);

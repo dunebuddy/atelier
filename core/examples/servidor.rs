@@ -4,6 +4,7 @@
 fn main() {
     // como o app: antes de o Tokio criar as linhas de execução dele
     atelier_core::sistema::poupar_memoria();
+    atelier_core::telemetria::ligar(env!("CARGO_PKG_VERSION"));
     tokio::runtime::Runtime::new().expect("tokio").block_on(servir());
 }
 

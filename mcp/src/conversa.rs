@@ -1,17 +1,17 @@
 //! `atelier-mcp conversa <id>`: o servidor MCP que o app injeta em cada sessão de conversa (ACP). Só as ferramentas
-//! da conversa: lista de tarefas, componentes no chat (OpenUI), perguntas e as outras conversas da árvore. O resto do
+//! da conversa: lista de tarefas, componentes no chat, perguntas e as outras conversas da árvore. O resto do
 //! atelier continua no servidor `atelier` normal do agente.
 
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
-/// O manual da linguagem OpenUI (gerado de `@openuidev/react-ui` por `scripts/openui-manual.mjs`, na mesma versão
-/// do pacote que a tela usa para desenhar).
-const MANUAL_OPENUI: &str = include_str!("openui.md");
+/// O manual dos componentes de `mostrar`. Escrito à mão: anda junto com quem os desenha na tela
+/// (`src/components/conversa/componentes/Programa.tsx`).
+const MANUAL: &str = include_str!("componentes.md");
 
 const INSTRUCOES: &str = "Ferramentas da conversa do atelier em que você está (o chat que o Paulo vê). `plano`: a lista de \
 tarefas ao lado do chat. `mostrar`: desenha componentes ricos no chat (gráficos, tabelas, formulários, cartões) a partir de \
-um programa OpenUI Lang; use para números, comparações, passo a passo e formulários, sem esperar o pedido; leia `como_mostrar` uma vez antes do primeiro uso. `perguntar`: pergunta com opções; antes, explique o contexto numa mensagem; a resposta \
+um programa OpenUI Lang; use para números, comparações, passo a passo e formulários, sem esperar o pedido; leia `como_mostrar` uma vez antes do primeiro uso. `perguntar`: pergunta com opções (várias de uma vez em `perguntas`); antes, explique o contexto numa mensagem; a resposta \
 chega como a próxima mensagem. `conversas`, `ler_conversa`, `buscar_conversas`: as outras conversas da árvore do workspace. `modelos`, `despachar`, `tarefas`, `parar_tarefa`: só no modo Orquestrar, para passar \
 tarefas a outros modelos; `esperando`, também só nele, mostra ao Paulo o que você aguarda de fora. `chat`, `falar`: os outros agentes do atelier, cada um na conversa dele.";
 
@@ -31,12 +31,12 @@ fn ferramentas() -> Value {
         },
         {
             "name": "como_mostrar",
-            "description": "O manual da linguagem OpenUI Lang (os componentes que `mostrar` desenha e como escrever). Leia antes de usar `mostrar` pela primeira vez nesta conversa.",
+            "description": "O manual dos componentes: o que `mostrar` desenha e como escrever o programa. Leia antes de usar `mostrar` pela primeira vez nesta conversa.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "mostrar",
-            "description": "Desenha componentes ricos no chat do Paulo: gráficos (barra, linha, área, pizza...), tabelas, cartões, números, etiquetas, passos, abas, formulários com botões. Recebe um programa OpenUI Lang (veja `como_mostrar`). Use, sem esperar o Paulo pedir, quando houver números para comparar ou no tempo, indicadores de um resumo, opções com vários atributos, passo a passo ou dois ou mais dados para ele preencher. Não use para resposta de uma ou duas frases. Botões e formulários mandam a escolha do Paulo como a próxima mensagem. Devolve o id do componente (para `atualizar`).",
+            "description": "Desenha componentes ricos no chat do Paulo: gráficos (barra, linha, área, pizza...), tabelas, cartões, números, etiquetas, passos, progresso, linha do tempo, documentos e arquivos para abrir, imagens, áudio e vídeo do computador, abas, formulários com botões, diagramas (Mermaid), desenho em SVG, simulador em HTML, rascunho editável, antes e depois, comparação lado a lado, ordem de prioridade, agenda da semana e mapa de calor. Recebe um programa OpenUI Lang (veja `como_mostrar`). Use, sem esperar o Paulo pedir, quando houver números para comparar ou no tempo, indicadores de um resumo, opções com vários atributos, passo a passo, fluxo ou arquitetura para explicar, texto para ele revisar, mudança proposta ou dois ou mais dados para ele preencher. Não use para resposta de uma ou duas frases. Botões e formulários mandam a escolha do Paulo como a próxima mensagem. Devolve o id do componente (para `atualizar`).",
             "inputSchema": { "type": "object", "properties": {
                 "conversa": conversa,
                 "openui": { "type": "string", "description": "o programa OpenUI Lang (começa por `root = ...`)" },
@@ -55,15 +55,23 @@ fn ferramentas() -> Value {
         },
         {
             "name": "perguntar",
-            "description": "Mostra ao Paulo uma pergunta com opções clicáveis (ou texto livre, sem opções). Antes de chamar, explique numa mensagem o que ele precisa saber para decidir (ele pode não ter lido o que veio antes); a pergunta tem de se entender sozinha. Num turno que veio de um canal do chat, a pergunta vai para o canal. Retorna na hora; a resposta dele chega como a próxima mensagem. Depois de perguntar, encerre o turno.",
+            "description": "Mostra ao Paulo uma pergunta com opções clicáveis (ou texto livre, sem opções). Tem mais de uma decisão? Mande todas de uma vez em `perguntas`: ele responde uma por vez, revê e envia tudo junto, numa mensagem só; não faça uma chamada para cada. Antes de chamar, explique numa mensagem o que ele precisa saber para decidir (ele pode não ter lido o que veio antes); cada pergunta tem de se entender sozinha. Num turno que veio de um canal do chat, a pergunta vai para o canal. Retorna na hora; a resposta dele chega como a próxima mensagem. Depois de perguntar, encerre o turno.",
             "inputSchema": { "type": "object", "properties": {
                 "conversa": conversa,
-                "pergunta": { "type": "string" },
+                "pergunta": { "type": "string", "description": "uma pergunta só (ou use `perguntas`)" },
                 "opcoes": { "type": "array", "items": { "type": "string" } },
                 "multipla": { "type": "boolean", "description": "pode escolher mais de uma" },
                 "livre": { "type": "boolean", "description": "aceita também texto livre" },
-                "detalhe": { "type": "string", "description": "uma linha de contexto, opcional" }
-            }, "required": ["pergunta"] }
+                "detalhe": { "type": "string", "description": "uma linha de contexto, opcional" },
+                "perguntas": { "type": "array", "description": "várias perguntas de uma vez, na ordem", "items": { "type": "object", "properties": {
+                    "pergunta": { "type": "string" },
+                    "opcoes": { "type": "array", "items": { "type": "string" } },
+                    "multipla": { "type": "boolean" },
+                    "livre": { "type": "boolean" },
+                    "detalhe": { "type": "string" },
+                    "opcional": { "type": "boolean", "description": "ele pode enviar sem responder esta" }
+                }, "required": ["pergunta"] } }
+            } }
         },
         {
             "name": "conversas",
@@ -157,7 +165,7 @@ fn de_quem(id_padrao: i64, a: &Value) -> i64 {
 
 fn chamar(id_padrao: i64, nome: &str, a: &Value) -> Result<String, String> {
     if nome == "como_mostrar" {
-        return Ok(MANUAL_OPENUI.to_string());
+        return Ok(MANUAL.to_string());
     }
     let id = de_quem(id_padrao, a);
     if id <= 0 {

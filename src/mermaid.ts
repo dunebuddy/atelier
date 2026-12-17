@@ -5,18 +5,50 @@
 let proximo = 0;
 
 /** O SVG do diagrama; lança erro (a primeira linha da mensagem do Mermaid) se o código não desenha. */
-export async function desenharMermaid(codigo: string): Promise<string> {
+export async function desenharMermaid(codigo: string, comCoresDoTema = false): Promise<string> {
   const id = `mermaid-${++proximo}`;
   try {
     const { default: m } = await import("mermaid");
     const escuro = getComputedStyle(document.documentElement).colorScheme.includes("dark");
-    m.initialize({ startOnLoad: false, theme: escuro ? "dark" : "default", securityLevel: "strict", fontFamily: "inherit" });
+    const tema = comCoresDoTema ? { theme: "base" as const, themeVariables: coresDoTema(escuro) } : { theme: escuro ? ("dark" as const) : ("default" as const), themeVariables: {} };
+    // o Gantt se mede pela largura da página e depois encolhe: a letra some; na conversa ele já nasce na largura do cartão, com a data curta (a completa se atropela)
+    m.initialize({ startOnLoad: false, ...tema, ...(comCoresDoTema && { gantt: { useWidth: 640, axisFormat: "%d/%m" } }), securityLevel: "strict", fontFamily: "inherit" });
     return (await m.render(id, codigo)).svg;
   } catch (e) {
     // o Mermaid deixa no documento a caixa do desenho que falhou
     document.getElementById("d" + id)?.remove();
     throw new Error(e instanceof Error ? e.message.split("\n")[0] : String(e));
   }
+}
+
+/** As variáveis do tema em `#rrggbb`: o Mermaid não entende `var()`, `color-mix()` nem transparência. */
+function coresDoTema(escuro: boolean) {
+  const sonda = document.body.appendChild(document.createElement("i"));
+  const ler = (nome: string) => {
+    sonda.style.color = `var(${nome})`;
+    const c = getComputedStyle(sonda).color;
+    const n = c.match(/-?[\d.]+(e-?\d+)?/g)?.map(Number) ?? [0, 0, 0];
+    // `rgb(...)` vem de 0 a 255; `color(srgb ...)`, que é o que o color-mix devolve, de 0 a 1
+    const k = c.startsWith("color(") ? 255 : 1;
+    return { rgb: [n[0] * k, n[1] * k, n[2] * k], a: n[3] ?? 1 };
+  };
+  const fundo = ler("--bg-elev").rgb;
+  const cor = (nome: string) => {
+    const { rgb, a } = ler(nome);
+    return "#" + rgb.map((v, i) => Math.round(Math.max(0, Math.min(255, v * a + fundo[i] * (1 - a)))).toString(16).padStart(2, "0")).join("");
+  };
+  const [bg, elev, texto, texto2, borda, forte, acento, suave, sobre] = ["--bg", "--bg-elev", "--texto", "--texto-2", "--borda", "--borda-forte", "--acento", "--acento-suave", "--acento-texto"].map(cor);
+  sonda.remove();
+  return {
+    darkMode: escuro, background: elev, textColor: texto, titleColor: texto, lineColor: texto2, edgeLabelBackground: elev,
+    primaryColor: bg, primaryTextColor: texto, primaryBorderColor: acento, mainBkg: bg, nodeBorder: acento,
+    secondaryColor: suave, secondaryTextColor: texto, secondaryBorderColor: forte, tertiaryColor: bg, tertiaryTextColor: texto, tertiaryBorderColor: borda,
+    clusterBkg: elev, clusterBorder: forte, noteBkgColor: suave, noteTextColor: texto, noteBorderColor: forte,
+    actorBkg: bg, actorBorder: acento, actorTextColor: texto, actorLineColor: forte, signalColor: texto2, signalTextColor: texto, labelBoxBkgColor: bg, labelTextColor: texto, loopTextColor: texto,
+    sectionBkgColor: suave, sectionBkgColor2: suave, altSectionBkgColor: elev, gridColor: forte, todayLineColor: acento,
+    taskBkgColor: acento, taskBorderColor: acento, taskTextColor: sobre, taskTextLightColor: sobre, taskTextDarkColor: texto, taskTextOutsideColor: texto,
+    activeTaskBkgColor: suave, activeTaskBorderColor: acento, doneTaskBkgColor: forte, doneTaskBorderColor: texto2,
+  };
 }
 
 function desescapar(s: string) {

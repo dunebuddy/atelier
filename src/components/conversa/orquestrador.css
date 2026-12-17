@@ -75,7 +75,6 @@
 .orq-trab.parada .orq-trab-ic, .orq-trab.interrompida .orq-trab-ic { color: var(--texto-3); }
 .orq-trab.esperando .orq-trab-ic { color: var(--t-orange); }
 .orq-trab.fila .orq-trab-ic { color: var(--texto-3); }
-.orq-trab.rodando.refazendo .orq-trab-ic { color: var(--t-orange); }
 .orq-trab.fila > button .cv-selo, .orq-trab.pronta > button .cv-selo { opacity: .55; }
 .orq-trab-mais { padding: 0 10px 9px 35px; font-size: 12px; line-height: 1.5; color: var(--texto-2); }
 .orq-trab-mais p { margin: 0 0 4px; }
@@ -137,3 +136,12 @@
 .orq-espera-barra { display: block; height: 3px; margin: 0 8px 5px 35px; border-radius: 9px; background: var(--borda); overflow: hidden; }
 .orq-espera-barra em { display: block; height: 100%; background: var(--t-orange); }
 .orq-trab-mais .orq-trab-antes { color: var(--texto-3); font-size: 11.5px; }
+
+/* as chamadas de ferramenta de uma tarefa, cada uma com o que dá para abrir */
+.orq-chamadas { width: 100%; min-width: 0; }
+.orq-chamadas-cab { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--texto-2); }
+.orq-chamadas-cab[aria-expanded="false"] .cvs-seta { transform: rotate(-90deg); }
+.orq-chamada { display: flex; align-items: center; gap: 4px; padding: 1px 0; font-size: 12px; }
+.orq-chamada span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--texto-2); }
+.orq-chamada button { padding: 1px 6px; border-radius: 6px; font-size: 11.5px; border: 1px solid var(--borda); color: var(--texto-2); }
+.orq-chamada button:hover { background: var(--hover); color: var(--texto); }

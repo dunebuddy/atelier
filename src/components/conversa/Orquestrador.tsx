@@ -8,7 +8,7 @@ import { Selo } from "./agentes";
 import { CAPACIDADES, FAZ, PROVEDORES, type CapacidadeId, type ModeloOrq, type ProvedorId, type ProvedorOrq } from "./modelosOrquestrador";
 import "./orquestrador.css";
 
-type PrefsOrq = { escolhe: string; liberados: string[]; vetados: string[]; diretivas: Record<string, string>; ligado: boolean };
+type PrefsOrq = { escolhe: string; liberados: string[]; vetados: string[]; diretivas: Record<string, string>; ligado: boolean; juntas?: number };
 const chaveDe = (p: ProvedorId, m: string) => `${p}/${m}`;
 /** os que vêm marcados de fábrica no Mix & match */
 const DE_FABRICA = PROVEDORES.flatMap((p) => p.modelos.filter((m) => !m.desligado).map((m) => chaveDe(p.id, m.id)));
@@ -68,6 +68,17 @@ export function SecaoOrquestrador({ prefs, mudar: mudarPrefs }: { prefs: Prefere
         </label>
       </div>
       {nenhum && <p className="orq-alerta" role="status">Marque pelo menos um modelo. Sem nenhum, vale o padrão: os do provedor da conversa.</p>}
+
+      <h4>Tarefas ao mesmo tempo</h4>
+      <input className="campo" type="number" min={1} max={10} step={1} style={{ width: 80 }} aria-label="Tarefas ao mesmo tempo" aria-describedby="orq-juntas-ajuda"
+        key={p.juntas ?? 5} defaultValue={p.juntas ?? 5}
+        onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+        onBlur={(e) => {
+          const n = Math.min(10, Math.max(1, Math.round(Number(e.target.value) || 5)));
+          e.target.value = String(n);
+          if (n !== (p.juntas ?? 5)) mudar({ juntas: n });
+        }} />
+      <p className="dica" id="orq-juntas-ajuda">De 1 a 10, por conversa. As outras esperam na fila.</p>
 
       <div className="orq-abas" role="tablist">
         {([["modelos", "Modelos"], ["capacidades", "O que cada um consegue fazer"]] as const).map(([id, nome]) => (

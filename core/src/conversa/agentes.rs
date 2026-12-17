@@ -105,7 +105,8 @@ pub fn achar(bin: &str) -> Option<PathBuf> {
     lugares.into_iter().find_map(|d| nomes.iter().map(|n| d.join(n)).find(|p| p.is_file()))
 }
 
-fn cli_do(id: &str) -> Option<PathBuf> {
+/// O CLI do agente, se estiver instalado.
+pub fn cli(id: &str) -> Option<PathBuf> {
     let (bin, _) = cli_e_ajuda(id);
     if bin.is_empty() { None } else { achar(bin) }
 }
@@ -165,7 +166,7 @@ pub fn situacao() -> Vec<Value> {
     AGENTES
         .iter()
         .map(|(id, nome)| {
-            let cli = cli_do(id);
+            let cli = cli(id);
             let (pronto, falta): (bool, Option<String>) = match *id {
                 "claude" if cli.is_none() => (false, Some("Instale o Claude Code (comando `claude`) e faça o login nele.".into())),
                 "claude" => (adaptador_claude().is_file(), (!adaptador_claude().is_file()).then(|| "Falta baixar o adaptador ACP do Claude Code (~110 MB).".into())),
@@ -189,9 +190,19 @@ pub fn situacao() -> Vec<Value> {
         .collect()
 }
 
+/// O PATH com que um CLI de agente roda: o `node` de mentira (o Bun) e a pasta do próprio CLI na frente.
+pub fn path_com(cli: &Path) -> Option<String> {
+    let mut extra: Vec<PathBuf> = vec![];
+    if let Some(d) = pasta_node() { extra.push(d); }
+    if let Some(d) = cli.parent() { extra.push(d.to_path_buf()); }
+    if let Some(b) = achar("bun").and_then(|b| b.parent().map(|p| p.to_path_buf())) { extra.push(b); }
+    let atual = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(extra.into_iter().chain(std::env::split_paths(&atual))).ok().map(|p| p.to_string_lossy().into_owned())
+}
+
 /// Como abrir o agente `id` na pasta `cwd`.
 pub fn lancamento(id: &str, yolo: bool, cwd: &Path) -> Result<Lancamento, String> {
-    let cli = cli_do(id).ok_or_else(|| format!("{} não está instalado nesta máquina", nome(id)))?;
+    let cli = cli(id).ok_or_else(|| format!("{} não está instalado nesta máquina", nome(id)))?;
     let mut env = vec![];
     let (programa, mut args) = match id {
         "claude" => {
@@ -233,14 +244,8 @@ pub fn lancamento(id: &str, yolo: bool, cwd: &Path) -> Result<Lancamento, String
         }
         _ => return Err(format!("agente desconhecido: {id}")),
     };
-    // PATH: o `node` de mentira (o Bun) e a pasta do próprio CLI na frente
-    let mut extra: Vec<PathBuf> = vec![];
-    if let Some(d) = pasta_node() { extra.push(d); }
-    if let Some(d) = cli.parent() { extra.push(d.to_path_buf()); }
-    if let Some(b) = achar("bun").and_then(|b| b.parent().map(|p| p.to_path_buf())) { extra.push(b); }
-    let atual = std::env::var_os("PATH").unwrap_or_default();
-    if let Ok(p) = std::env::join_paths(extra.into_iter().chain(std::env::split_paths(&atual))) {
-        env.push(("PATH".into(), p.to_string_lossy().into_owned()));
+    if let Some(p) = path_com(&cli) {
+        env.push(("PATH".into(), p));
     }
     if id == "antigravity" && yolo {
         args.push("--dangerously-skip-permissions".into());
@@ -263,6 +268,10 @@ pub fn instrucoes_na_sessao(id: &str, texto: &str, params: &mut Value) {
         params["_meta"] = json!({ "antigravity": { "systemPrompt": { "append": texto } } });
     } else {
         params["systemPrompt"] = json!({ "mode": "append", "content": [{ "type": "text", "text": texto }] });
+    }
+    // o início de cada turno do Claude diz quais servidores MCP estão esperando login (conversa/mcp_login.rs)
+    if id == "claude" {
+        params["_meta"] = json!({ "claudeCode": { "emitRawSDKMessages": [{ "type": "system", "subtype": "init" }] } });
     }
 }
 

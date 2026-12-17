@@ -1,7 +1,7 @@
 import { mudarBarra, TRILHO, useBarraFechada } from "../deslizarBarra";
 import type { SecaoConfig } from "./Configuracoes";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Check, ChevronDown, ChevronRight, ExternalLink, Layers, Link2, List, ListTree, Lock, MessagesSquare, Plus, Search, Settings2, Star, Trash2 } from "lucide-react";
+import {Activity, Check, ChevronDown, ChevronRight, ExternalLink, Layers, Link2, List, ListTree, Lock, MessagesSquare, Plus, Search, Settings2, Star, Trash2 } from "lucide-react";
 import { abrirJanelaDaBancada } from "../janela";
 import { api, Bancadas, Esquema, Item, Visao } from "../api";
 import { falhou, guardar, ler, mostrar, Rota } from "../ui";
@@ -231,6 +231,7 @@ export function Sidebar({
           <MessagesSquare />{doChat && <i className={`sb-sinal ${doChat}`} />}
         </button>
         <button className={`sb-botao${rota.v === "cofre" ? " aberto" : ""}`} title="Cofre de segredos da bancada (criptografado)" aria-label="Cofre" onClick={() => ir({ v: "cofre" })}><Lock /></button>
+        <button className={`sb-botao${rota.v === "desempenho" ? " aberto" : ""}`} title="Desempenho: o que demora, memória e processador" aria-label="Desempenho" onClick={() => ir({ v: "desempenho" })}><Activity /></button>
         <button className={`sb-botao${rota.v === "lixeira" ? " aberto" : ""}`} title="Lixeira" aria-label="Lixeira" onClick={() => ir({ v: "lixeira" })}><Trash2 /></button>
         <button className="sb-botao" title={`Bancada ${bancadas?.ativa?.nome ?? ""}: trocar`} aria-label="Trocar de bancada" onClick={seletor.abrir}>
           <span className="bancada-icone">{bancadas?.ativa?.nome.slice(0, 1).toUpperCase() ?? "?"}</span>

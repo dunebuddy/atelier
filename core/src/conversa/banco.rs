@@ -145,8 +145,16 @@ pub fn listar(conn: &Connection, item: Option<i64>, arvore: bool, arquivadas: bo
         None => "WHERE 1".into(),
     };
     let arq = if arquivadas { " AND c.pai_id IS NULL" } else { " AND c.pai_id IS NULL AND c.arquivada = 0" };
+    // o que estava pela metade vira "venceu" quando a conversa carrega, e conta
+    let login = super::pendencias::LOGIN_ESPERA.iter().chain(&["conferindo"]).map(|e| format!("'{e}'")).collect::<Vec<_>>().join(",");
     let mut st = conn.prepare(&format!(
-        "SELECT {}, i.codigo, i.titulo, (SELECT COUNT(*) FROM conversa_eventos e WHERE e.conversa_id = c.id AND e.tipo = 'usuario') \
+        "SELECT {}, i.codigo, i.titulo, (SELECT COUNT(*) FROM conversa_eventos e WHERE e.conversa_id = c.id AND e.tipo = 'usuario'), \
+         (SELECT COUNT(*) FROM conversa_eventos e WHERE e.conversa_id = c.id AND e.tipo IN ('pergunta', 'mcp_login') \
+         AND json_extract(e.dados, '$.ignorada') IS NOT 1 AND CASE e.tipo \
+         WHEN 'pergunta' THEN json_extract(e.dados, '$.resposta') IS NULL \
+         ELSE json_extract(e.dados, '$.estado') IN ({login}) AND NOT EXISTS (SELECT 1 FROM conversa_eventos d \
+           WHERE d.conversa_id = c.id AND d.seq > e.seq AND d.tipo = 'mcp_login' \
+           AND json_extract(d.dados, '$.servidor') = json_extract(e.dados, '$.servidor')) END) \
          FROM conversas c LEFT JOIN itens i ON i.id = c.item_id {filtro}{arq} ORDER BY c.atualizada_em DESC LIMIT 300",
         COLUNAS.split(", ").map(|c| format!("c.{c}")).collect::<Vec<_>>().join(", ")
     ))?;
@@ -156,6 +164,8 @@ pub fn listar(conn: &Connection, item: Option<i64>, arvore: bool, arquivadas: bo
             let mut j = l.json();
             j["documento"] = json!({ "id": l.item_id, "codigo": r.get::<_, Option<String>>(14)?, "titulo": r.get::<_, Option<String>>(15)? });
             j["mensagens"] = json!(r.get::<_, i64>(16)?);
+            // fora da memória só as perguntas esperam; a conversa viva conta o resto (mod.rs, `listar`)
+            j["pendencias"] = json!(r.get::<_, i64>(17)?);
             Ok(j)
         })?
         .filter_map(|x| x.ok())

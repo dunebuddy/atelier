@@ -1,15 +1,20 @@
 // A equipe do orquestrador, na barra ao lado do chat: quem está trabalhando, em quê e o que faz agora. Não é um lugar
 // para conversar: quem fala com a equipe é o orquestrador, e o Paulo fala com ele. `Retorno`: o relato de uma tarefa no fio.
-import { useEffect, useState } from "react";
+import { useContext, useEffect, useState } from "react";
 import { Check, ChevronDown, Circle, CircleHelp, Clock, ExternalLink, Hand, Hourglass, RotateCw, Square, X } from "lucide-react";
-import { abrir } from "../../ui";
+import { abrir, falhou } from "../../ui";
+import { BASE } from "../../api";
+import { abrirChamada, IdDaConversa } from "./daConversa";
 import { Pontinhos, Selo, Trabalhando } from "./agentes";
+import { separar, type Ciclo } from "./ciclo";
+import { GrupoRecolhido } from "./GrupoRecolhido";
+import { Pendente } from "./Pendencias";
 import "./orquestrador.css";
 
 export interface Trabalho {
   id: number; tarefa: string; agente: string; modelo: string;
   estado: "fila" | "rodando" | "esperando" | "pronta" | "falhou" | "parada" | "interrompida";
-  /** quantas vezes o trabalho do título de agora já foi pedido: mais de uma, está refazendo */
+  /** quantas vezes o trabalho do título de agora já foi pedido: mais de uma, é uma nova rodada */
   vez: number;
   /** por que este modelo */
   motivo: string;
@@ -32,7 +37,7 @@ export type Relato = Pick<Trabalho, "id" | "tarefa" | "agente" | "modelo" | "est
 
 export const ativa = (t: Trabalho) => t.estado === "fila" || t.estado === "rodando" || t.estado === "esperando";
 const ESTADO: Record<Trabalho["estado"], string> = { fila: "Na fila", rodando: "Trabalhando", esperando: "Esperando você", pronta: "Terminou", falhou: "Não conseguiu", parada: "Parada", interrompida: "Interrompida" };
-const nomeDoEstado = (t: Trabalho) => (t.estado === "rodando" && t.vez > 1 ? "Refazendo" : ESTADO[t.estado]);
+const nomeDoEstado = (t: Trabalho) => (t.estado === "rodando" && t.vez > 1 ? `${ESTADO.rodando} · ${t.vez}ª rodada` : ESTADO[t.estado]);
 const ICONE: Record<Trabalho["estado"], React.ReactNode> = { fila: <Circle size={11} />, rodando: <Trabalhando />, esperando: <Hand size={13} />, pronta: <Check size={13} />, falhou: <X size={13} />, parada: <Square size={10} />, interrompida: <Square size={10} /> };
 const Icone = ({ t }: { t: Trabalho }) => <span className="orq-trab-ic" title={nomeDoEstado(t)}>{ICONE[t.estado]}</span>;
 
@@ -78,49 +83,92 @@ function Esperas({ lista }: { lista: Espera[] }) {
   );
 }
 
+interface Chamada { evento: number; id: string; titulo: string; entrada: boolean; saida: boolean }
+
+/** As chamadas de ferramenta de uma tarefa (ela não tem fio na tela): cada uma abre no visualizador, como na conversa. */
+function Chamadas({ t }: { t: Trabalho }) {
+  const conversa = useContext(IdDaConversa);
+  const [aberta, setAberta] = useState(false);
+  const [lista, setLista] = useState<{ conversa: number; chamadas: Chamada[] } | null>(null);
+  // enquanto ela trabalha, o que faz agora muda: relê
+  useEffect(() => {
+    if (!aberta) return;
+    fetch(`${BASE}/conversas/${conversa}/tarefas/${t.id}/ferramentas`)
+      .then(async (r) => { if (!r.ok) throw new Error(`erro ${r.status}`); setLista(await r.json()); })
+      .catch(falhou);
+  }, [aberta, conversa, t.id, t.agora, t.estado]);
+  return (
+    <div className="orq-chamadas">
+      <button className="orq-chamadas-cab" aria-expanded={aberta} onClick={() => setAberta(!aberta)}><ChevronDown size={12} className="cvs-seta" /> Chamadas de ferramenta{lista ? ` (${lista.chamadas.length})` : ""}</button>
+      {aberta && lista && !lista.chamadas.length && <p>Nenhuma até agora.</p>}
+      {aberta && lista?.chamadas.map((c) => (
+        <div key={c.evento} className="orq-chamada">
+          <span title={c.titulo}>{c.titulo || "ferramenta"}</span>
+          {(["entrada", "saida"] as const).map((campo) => c[campo] && (
+            <button key={campo} title={`Abrir ${campo === "entrada" ? "a entrada" : "o resultado"} ao lado`}
+              onClick={() => abrirChamada({ conversa: lista.conversa, evento: c.evento, ferramenta: c.id, campo, titulo: c.titulo || t.tarefa })}>
+              {campo === "entrada" ? "Entrada" : "Resultado"}
+            </button>
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 /** As terminadas que aparecem sem pedir. */
 const TERMINADAS = 5;
 
-interface PropsDaEquipe { lista: Trabalho[]; esperas: Espera[]; parar: (t: Trabalho) => void; reiniciar: (t: Trabalho) => void; permitir: (t: Trabalho, opcao: string) => void }
+interface PropsDaEquipe { lista: Trabalho[]; esperas: Espera[]; ciclo: Ciclo; parar: (t: Trabalho) => void; reiniciar: (t: Trabalho) => void; permitir: (t: Trabalho, opcao: string) => void }
 
-export function Equipe({ lista, esperas, parar, reiniciar, permitir }: PropsDaEquipe) {
+export function Equipe({ lista, esperas, ciclo, parar, reiniciar, permitir }: PropsDaEquipe) {
   const [aberto, setAberto] = useState<number | null>(null);
   const [todas, setTodas] = useState(false);
   // como nas tarefas: quem trabalha no topo, depois a fila, e quem terminou embaixo (a última primeiro)
-  const andando = lista.filter((t) => t.estado === "rodando" || t.estado === "esperando");
-  const terminadas = lista.filter((t) => !ativa(t)).reverse();
-  const vistas = [...andando, ...lista.filter((t) => t.estado === "fila"), ...(todas ? terminadas : terminadas.slice(0, TERMINADAS))];
+  const [agora, antes] = separar(lista, ciclo.tarefa);
+  const [esperasAgora, esperasAntes] = separar(esperas, ciclo.espera);
+  const andando = agora.filter((t) => t.estado === "rodando" || t.estado === "esperando");
+  const terminadas = agora.filter((t) => !ativa(t)).reverse();
+  const vistas = [...andando, ...agora.filter((t) => t.estado === "fila"), ...(todas ? terminadas : terminadas.slice(0, TERMINADAS))];
   if (!lista.length && !esperas.length) return <div className="cvs-vazio">Os modelos que o orquestrador chamar aparecem aqui.</div>;
-  return (
-    <>
-      <Esperas lista={esperas} />
-      {vistas.map((t) => (
-        <div key={t.id} className={`orq-trab ${t.estado}${t.vez > 1 ? " refazendo" : ""}${aberto === t.id ? " aberto" : ""}`}>
-          <button aria-expanded={aberto === t.id} onClick={() => setAberto(aberto === t.id ? null : t.id)}>
-            <Selo agente={t.agente} tamanho={18} />
-            <span className="orq-trab-texto"><b>{t.modelo}</b><span title={t.tarefa}>{t.tarefa}</span></span>
-            <Icone t={t} />
-          </button>
-          {t.estado === "esperando" && t.espera && (
+  const linha = (t: Trabalho) => (
+      <div key={t.id} className={`orq-trab ${t.estado}${aberto === t.id ? " aberto" : ""}`}>
+        <button aria-expanded={aberto === t.id} onClick={() => setAberto(aberto === t.id ? null : t.id)}>
+          <Selo agente={t.agente} tamanho={18} />
+          <span className="orq-trab-texto"><b>{t.modelo}</b><span title={t.tarefa}>{t.tarefa}</span></span>
+          <Icone t={t} />
+        </button>
+        {t.estado === "esperando" && t.espera && (
+          <Pendente evento={t.espera.evento} tarefa={t.id}>
             <div className="orq-trab-mais">
               <p>Pede permissão: <b>{t.espera.titulo}</b></p>
               <div className="orq-trab-pede">{t.espera.opcoes.map((o) => <button key={o.id} className="btn" onClick={() => permitir(t, o.id)}>{o.nome}</button>)}</div>
             </div>
-          )}
-          {aberto === t.id && (
-            <div className="orq-trab-mais">
-              <p>{[nomeDoEstado(t), duracao(t)].filter(Boolean).join(", ")}</p>
-              {t.estado === "rodando" && t.agora && <p className="orq-trab-agora" title={t.agora}>Agora: {t.agora}</p>}
-              {t.motivo && <p>Por que ele: {t.motivo}</p>}
-              {!!t.anteriores?.length && <p className="orq-trab-antes">Antes: {[...t.anteriores].reverse().join(" · ")}</p>}
-              {!ativa(t) && t.resultado && <p className="orq-trab-res">{t.resultado}</p>}
-              {ativa(t) && <button className="btn" onClick={() => parar(t)}><Square size={10} fill="currentColor" /> {t.estado === "fila" ? "Tirar da fila" : "Parar"}</button>}
-              {ativa(t) && t.estado !== "fila" && <button className="btn" onClick={() => reiniciar(t)}><RotateCw size={11} /> Reiniciar sessão</button>}
-            </div>
-          )}
-        </div>
-      ))}
+          </Pendente>
+        )}
+        {aberto === t.id && (
+          <div className="orq-trab-mais">
+            <p>{[nomeDoEstado(t), duracao(t)].filter(Boolean).join(", ")}</p>
+            {t.estado === "rodando" && t.agora && <p className="orq-trab-agora" title={t.agora}>Agora: {t.agora}</p>}
+            {t.motivo && <p>Por que ele: {t.motivo}</p>}
+            {!!t.anteriores?.length && <p className="orq-trab-antes">Antes: {[...t.anteriores].reverse().join(" · ")}</p>}
+            {!ativa(t) && t.resultado && <p className="orq-trab-res">{t.resultado}</p>}
+            <Chamadas t={t} />
+            {ativa(t) && <button className="btn" onClick={() => parar(t)}><Square size={10} fill="currentColor" /> {t.estado === "fila" ? "Tirar da fila" : "Parar"}</button>}
+            {ativa(t) && t.estado !== "fila" && <button className="btn" onClick={() => reiniciar(t)}><RotateCw size={11} /> Reiniciar sessão</button>}
+          </div>
+        )}
+      </div>
+  );
+  return (
+    <>
+      <Esperas lista={esperasAgora} />
+      {vistas.map(linha)}
       {terminadas.length > TERMINADAS && <button className="orq-trab-todas" onClick={() => setTodas(!todas)}>{todas ? "Mostrar menos" : `Mostrar mais ${terminadas.length - TERMINADAS}`}</button>}
+      <GrupoRecolhido titulo="Do ciclo anterior" n={antes.length + esperasAntes.length}>
+        <Esperas lista={esperasAntes} />
+        {[...antes].reverse().map(linha)}
+      </GrupoRecolhido>
     </>
   );
 }

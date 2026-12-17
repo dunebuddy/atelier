@@ -8,6 +8,9 @@ dist
 *.db-wal
 *.db-shm
 dados/
+# código da tela com "dados" no nome não é dado do Paulo
+!src/dados/
+!src/components/dados/
 exports/
 anexos/
 *.chave-atelier

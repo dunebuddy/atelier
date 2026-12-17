@@ -33,7 +33,8 @@ pub struct Lancamento {
 
 pub struct Cliente {
     escrita: tokio::sync::Mutex<ChildStdin>,
-    pendentes: Arc<Mutex<HashMap<u64, oneshot::Sender<Resposta>>>>,
+    /// os pedidos à espera de resposta; `None` depois que a saída do agente fechou: ninguém mais responde
+    pendentes: Arc<Mutex<Option<HashMap<u64, oneshot::Sender<Resposta>>>>>,
     proximo: AtomicU64,
     filho: Mutex<Option<Child>>,
     /// as últimas linhas da saída de erro (para explicar quando o agente cai)
@@ -62,7 +63,7 @@ impl Cliente {
         let stdin = filho.stdin.take().ok_or("sem stdin")?;
         let stdout = filho.stdout.take().ok_or("sem stdout")?;
         let stderr = filho.stderr.take().ok_or("sem stderr")?;
-        let pendentes: Arc<Mutex<HashMap<u64, oneshot::Sender<Resposta>>>> = Default::default();
+        let pendentes: Arc<Mutex<Option<HashMap<u64, oneshot::Sender<Resposta>>>>> = Arc::new(Mutex::new(Some(HashMap::new())));
         let erros: Arc<Mutex<VecDeque<String>>> = Default::default();
         let (tx, rx) = mpsc::unbounded_channel();
 
@@ -97,7 +98,7 @@ impl Cliente {
                 match (metodo, id) {
                     (None, Some(id)) => {
                         let Some(n) = id.as_u64() else { continue };
-                        let s = p2.lock().unwrap_or_else(|x| x.into_inner()).remove(&n);
+                        let s = p2.lock().unwrap_or_else(|x| x.into_inner()).as_mut().and_then(|p| p.remove(&n));
                         if let Some(s) = s {
                             let r = match m.get("error") {
                                 Some(e) => Err(e.get("message").and_then(|x| x.as_str()).map(String::from).unwrap_or_else(|| e.to_string())),
@@ -115,7 +116,9 @@ impl Cliente {
                     _ => {}
                 }
             }
-            for (_, s) in p2.lock().unwrap_or_else(|x| x.into_inner()).drain() {
+            // no mesmo lock em que se registra um pedido: o que vier depois falha na hora (`enviar`)
+            let fechados = p2.lock().unwrap_or_else(|x| x.into_inner()).take().unwrap_or_default();
+            for (_, s) in fechados {
                 let _ = s.send(Err("o agente fechou".into()));
             }
             // dá um instante para a saída de erro terminar de chegar
@@ -142,9 +145,14 @@ impl Cliente {
     pub async fn enviar(&self, metodo: &str, params: Value) -> Result<oneshot::Receiver<Resposta>, String> {
         let id = self.proximo.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pendentes.lock().unwrap_or_else(|x| x.into_inner()).insert(id, tx);
+        match self.pendentes.lock().unwrap_or_else(|x| x.into_inner()).as_mut() {
+            Some(p) => p.insert(id, tx),
+            None => return Err("o agente fechou".into()),
+        };
         if let Err(e) = self.escrever(&json!({ "jsonrpc": "2.0", "id": id, "method": metodo, "params": params })).await {
-            self.pendentes.lock().unwrap_or_else(|x| x.into_inner()).remove(&id);
+            if let Some(p) = self.pendentes.lock().unwrap_or_else(|x| x.into_inner()).as_mut() {
+                p.remove(&id);
+            }
             return Err(e);
         }
         Ok(rx)
@@ -222,16 +230,29 @@ pub async fn iniciar(c: &Cliente) -> Resposta {
 mod testes {
     use super::*;
 
+    fn que_cai(depois: &str) -> Lancamento {
+        Lancamento { programa: "sh".into(), args: vec!["-c".into(), format!("exec 1>&-; {depois}")], env: vec![], cwd: std::env::temp_dir() }
+    }
+
     /// O agente cai, e o porquê chega à saída de erro um pouco depois de a saída normal fechar.
     #[test]
     fn o_porque_de_cair_chega_ao_aviso() {
-        let l = Lancamento {
-            programa: "sh".into(), args: vec!["-c".into(), "exec 1>&-; sleep 0.2; echo banco de outra versão >&2".into()], env: vec![], cwd: std::env::temp_dir(),
-        };
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let (c, _rx) = Cliente::abrir(&l).unwrap();
+            let (c, _rx) = Cliente::abrir(&que_cai("sleep 0.2; echo banco de outra versão >&2")).unwrap();
             assert_eq!(iniciar(&c).await, Err("o agente fechou".into()));
             assert_eq!(c.ultimo_erro().await, "banco de outra versão");
+        });
+    }
+
+    /// A saída do agente fechou antes do pedido: ninguém vai responder, e ele falha na hora, sem esperar o prazo.
+    #[test]
+    fn pedido_depois_de_cair_nao_espera_o_prazo() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            // o processo segue vivo e lendo a entrada: escrever ainda dá certo
+            let (c, mut rx) = Cliente::abrir(&que_cai("sleep 3")).unwrap();
+            while !matches!(rx.recv().await, Some(Entrada::Saiu { .. }) | None) {}
+            let r = tokio::time::timeout(std::time::Duration::from_secs(2), c.pedir("session/new", json!({}), 120)).await;
+            assert_eq!(r, Ok(Err("o agente fechou".into())));
         });
     }
 }

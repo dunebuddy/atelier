@@ -8,6 +8,8 @@
 .nc-rascunho { font-size: 13.5px; resize: vertical; }
 .nc-mudanca { border: 1px solid var(--borda); border-radius: 10px; overflow: hidden; }
 .nc-mudanca .cv-diff { border-top: 0; max-height: 420px; overflow: auto; }
+.nc-mudanca .vd { border-top: 0; }
+.nc-mudanca .vd-rolagem { max-height: 420px; }
 .nc-mudanca-soma { display: flex; }
 .nc-caminhos { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 10px; }
 .nc-caminhos section { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--borda); border-radius: 10px; min-width: 0; }

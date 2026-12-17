@@ -257,7 +257,7 @@ function FormSegredo({ inicial, documento, esquema, wsItem, aoFechar, aoCriar, v
   };
   const mascara = ver ? "" : " mascarado";
   return (
-    <div className="cofre-form"
+    <div className="cofre-form" data-sem-ditado
       onKeyDown={(e) => {
         if (e.key === "Escape" && !docPop.ancora) aoFechar();
         if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); salvar(); }

@@ -17,6 +17,7 @@ import { ComandoAgente, descreverTela, PedidoTela } from "./components/Comando";
 import { ConversasFechadas } from "./components/conversa/ConversaFechada";
 import { AvisoAtualizacao } from "./components/Atualizacao";
 import { CapturaGlobal } from "./components/Captura";
+import { DitadoGlobal } from "./components/Ditado";
 import { PedidosDosAgentes } from "./components/Pedidos";
 import { Atalhos } from "./components/Atalhos";
 import { VisualizadorDeImagem } from "./components/VerImagem";
@@ -93,6 +94,7 @@ export default function App() {
   const [config, setConfig] = useState<null | SecaoConfig>(null);
   const [temas, setTemas] = useState<TemaArquivo[]>([]);
   const [prefs, setPrefs] = useState<Preferencias | null>(null);
+  const [configCaminho, setConfigCaminho] = useState<string | null>(null);
   const [verAtalhos, setVerAtalhos] = useState(false);
   const [verWs, setVerWs] = useState(false);
   // modo Zen: a janela com foco maximizada, sem barras, e o app em tela cheia (F11; Esc duas vezes sai)
@@ -339,7 +341,32 @@ export default function App() {
     carregarBancadas();
     // o tema mora no config.toml; o localStorage só evita piscar na abertura
     api.preferencias().then((p) => { setTemaEstado(p.tema); setPrefs(p); }).catch(() => {});
+    api.configInfo().then((r) => setConfigCaminho(r.caminho)).catch(() => {});
   }, [aoMudarEsquema, carregarBancadas]);
+
+  const recarregarConfig = useCallback(async () => {
+    const r = await api.recarregarPreferencias();
+    setConfigCaminho(r.caminho);
+    setTemaEstado(r.preferencias.tema);
+    setPrefs(r.preferencias);
+    carregarBancadas();
+    return r;
+  }, [carregarBancadas]);
+
+  // se o usuário editar e salvar config.toml dentro do próprio atelier, relê e valida na hora
+  useEffect(() => {
+    const norm = (p: string) => p.replace(/\\/g, "/").toLowerCase();
+    const aoSalvar = (e: Event) => {
+      const salvo = (e as CustomEvent<{ caminho?: string }>).detail?.caminho;
+      if (!salvo || !configCaminho) return;
+      if (norm(salvo) !== norm(configCaminho)) return;
+      recarregarConfig()
+        .then(() => avisar("config.toml recarregado."))
+        .catch((err) => falhou(err));
+    };
+    window.addEventListener("atelier:arquivo-salvo", aoSalvar);
+    return () => window.removeEventListener("atelier:arquivo-salvo", aoSalvar);
+  }, [configCaminho, recarregarConfig]);
 
   // temas em arquivo: relê ao voltar para a janela (quem editou o .toml vê na hora)
   const carregarTemas = useCallback(() => api.temas().then((r) => setTemas(r.temas)).catch(() => {}), []);
@@ -937,6 +964,8 @@ export default function App() {
             aoTrocarBancada={aposTrocarBancada}
             prefs={prefs}
             mudarPrefs={mudarPrefs}
+            configCaminho={configCaminho}
+            recarregarConfig={recarregarConfig}
             bancada={bancadas?.ativa ?? null}
           />
         </Suspense>
@@ -963,6 +992,7 @@ export default function App() {
         />
       )}
       <PilhaDeAvisos />
+      <DitadoGlobal />
       <SeloDoisTempos />
       <PedidoDoAgente />
       {esquema && <JanelaSegredo esquema={esquema} wsItem={ws ? W.itemDa(ws.ativo) : null} />}

@@ -599,22 +599,48 @@ pub fn eventos_da_equipe(bancada: &str, conn: &Connection, pai: i64, desde: usiz
         .map(|t| (eventos_da_tarefa(bancada, conn, t.conversa_id), t.pasta)).collect()
 }
 
+/// Lê o conteúdo atual de um arquivo no disco para reconstruir o diff consolidado (até 300 KB, texto UTF-8).
+fn ler_texto_atual(caminho: &Caminho) -> Option<String> {
+    let m = std::fs::metadata(caminho).ok()?;
+    if !m.is_file() || m.len() > 300_000 {
+        return None;
+    }
+    let bytes = std::fs::read(caminho).ok()?;
+    String::from_utf8(bytes).ok().filter(|s| !s.contains('\0'))
+}
+
+/// Coleta os diffs não desfeitos dos eventos da tarefa, na ordem, anexando `arquivo` (caminho inteiro)
+/// e `atual` (conteúdo atual no disco, uma vez por arquivo, na última edição dele) para consolidação na tela.
+fn coletar_mudancas(eventos: &[Value], pasta: &str) -> Vec<Value> {
+    let mut l: Vec<Value> = vec![];
+    let mut ultimo_indice: HashMap<String, usize> = HashMap::new();
+    for e in eventos {
+        for d in e["diffs"].as_array().into_iter().flatten() {
+            let Some(c) = d["caminho"].as_str().filter(|c| !super::desfazer::ja_desfeito(e, c)) else { continue };
+            let mut d = d.clone();
+            let arq = Caminho::new(pasta).join(c).to_string_lossy().into_owned();
+            d["arquivo"] = json!(arq);
+            ultimo_indice.insert(arq, l.len());
+            l.push(d);
+        }
+    }
+    for (arq, idx) in ultimo_indice {
+        if let Some(texto) = ler_texto_atual(Caminho::new(&arq)) {
+            l[idx]["atual"] = json!(texto);
+        }
+    }
+    l
+}
+
 /// `GET /api/conversas/{id}/tarefas/{tarefa}`: o que a tarefa mudou nos arquivos, na ordem, sem o que já foi desfeito.
-/// `caminho` é como o agente escreveu (o desfazer usa); `arquivo`, o caminho inteiro.
+/// `caminho` é como o agente escreveu (o desfazer usa); `arquivo`, o caminho inteiro; `atual`, o conteúdo atual no disco.
 pub async fn mudancas(State(b): State<Banco>, Path((id, tid)): Path<(i64, i64)>) -> R {
     let banc = bancada_de(&b)?.caminho;
     bloqueando(move || {
         let conn = conexao(&banc)?;
         let t = tarefas(&conn, "id = ?", tid)?.into_iter().find(|t| t.pai_id == id).ok_or(Erro::NaoEncontrado(format!("tarefa {tid}")))?;
-        let mut l = vec![];
-        for e in eventos_da_tarefa(&banc, &conn, t.conversa_id) {
-            for d in e["diffs"].as_array().into_iter().flatten() {
-                let Some(c) = d["caminho"].as_str().filter(|c| !super::desfazer::ja_desfeito(&e, c)) else { continue };
-                let mut d = d.clone();
-                d["arquivo"] = json!(Caminho::new(&t.pasta).join(c).to_string_lossy());
-                l.push(d);
-            }
-        }
+        let eventos = eventos_da_tarefa(&banc, &conn, t.conversa_id);
+        let l = coletar_mudancas(&eventos, &t.pasta);
         Ok(Json(json!(l)))
     }).await
 }
@@ -1227,5 +1253,26 @@ mod testes {
     fn instrucoes_usam_juntas_padrao_e_explicitas() {
         assert!(instrucoes_para(&Orquestrador::default()).contains("no máximo 3 ao mesmo tempo"));
         assert!(instrucoes_para(&Orquestrador { juntas: Some(5), ..Default::default() }).contains("no máximo 5 ao mesmo tempo"));
+    }
+
+    #[test]
+    fn coletar_mudancas_anexa_atual_so_na_ultima_edicao_do_arquivo() {
+        let dir = std::env::temp_dir().join(format!("atelier-orq-mudancas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("app.ts"), "linha 1\nlinha 2b\nlinha 3\n").unwrap();
+        let pasta = dir.to_string_lossy().into_owned();
+        let eventos = vec![
+            json!({ "tipo": "ferramenta", "diffs": [{ "caminho": "app.ts", "antes": "linha 2", "depois": "linha 2a" }] }),
+            json!({ "tipo": "ferramenta", "diffs": [{ "caminho": "app.ts", "antes": "linha 2a", "depois": "linha 2b" }] }),
+            json!({ "tipo": "ferramenta", "diffs": [{ "caminho": "desfeito.ts", "antes": "a", "depois": "b" }], "desfeitos": ["desfeito.ts"] }),
+            json!({ "tipo": "ferramenta", "diffs": [{ "caminho": "nao-existe.ts", "antes": null, "depois": "x" }] }),
+        ];
+        let l = coletar_mudancas(&eventos, &pasta);
+        assert_eq!(l.len(), 3, "desfeito deve ser filtrado");
+        assert!(l[0]["atual"].is_null(), "primeira edição de app.ts não duplica o texto atual");
+        assert_eq!(l[1]["atual"].as_str(), Some("linha 1\nlinha 2b\nlinha 3\n"));
+        assert!(l[2]["atual"].is_null(), "arquivo ausente não falha");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

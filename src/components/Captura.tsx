@@ -88,17 +88,14 @@ export function CapturaGlobal({ prefs }: { prefs: Preferencias | null }) {
           <input
             ref={campo}
             placeholder="O que chegou? Enter guarda na caixa de entrada"
-            value={ditado.mostrado}
-            readOnly={ditado.ditando}
-            className={ditado.ditando ? "ditando" : undefined}
+            value={texto}
             onChange={(e) => setTexto(e.target.value)}
             onKeyDown={(e) => {
-              if (ditado.ditando) { if (e.key === "Enter") { e.preventDefault(); ditado.enviarDitando(); } return; }
               if (e.key === "Enter") enviar();
               if (e.key === "Escape") setAberta(false);
             }}
           />
-          <BotaoDitado aoParcial={ditado.aoParcial} controle={ditado.controle} aoEnviar={(t) => enviar(ditado.juntar(t))} aoTexto={ditado.aoTexto} />
+          <BotaoDitado campo={ditado.campo} visitado={ditado.visitado} controle={ditado.controle} aoEnviar={enviar} destino="Captura rápida" />
           <kbd><CornerDownLeft size={11} /></kbd>
         </div>
       </div>

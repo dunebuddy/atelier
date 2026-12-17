@@ -429,6 +429,7 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
         if (editadoRef.current === conteudo) mudarEditado(null);
         setInfo((i) => i && { ...i, modificado: r.modificado, tamanho: new Blob([disco]).size });
         setSalvoAs(new Date().toLocaleTimeString("pt-BR"));
+        window.dispatchEvent(new CustomEvent("atelier:arquivo-salvo", { detail: { caminho } }));
         if (avisando) avisar(`Salvo: ${nomeDe(caminho)}`);
         return true;
       } catch (e) {

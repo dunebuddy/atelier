@@ -1,6 +1,7 @@
 import { MutableRefObject, ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { EditorContent, Extension, useEditor } from "@tiptap/react";
-import { Plugin, PluginKey } from "@tiptap/pm/state";
+import { Plugin, PluginKey, TextSelection } from "@tiptap/pm/state";
+import { calcularInsercao, descreverDestino, elementoAVista, registrarEditorDitado } from "../ditadoAlvo";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import { RE_MENCAO } from "./Mencoes";
 import StarterKit from "@tiptap/starter-kit";
@@ -353,6 +354,43 @@ export function Editor({
 
   const editorRef = useRef(editor);
   editorRef.current = editor;
+
+  // registra o editor Tiptap no ditado global (inserção em uma única transação ProseMirror para Ctrl+Z)
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) return;
+    const dom = editor.view.dom;
+    return registrarEditorDitado(dom, {
+      capturar: () => {
+        const { from: fromIni, to: toIni } = editor.state.selection;
+        const docInicial = editor.state.doc;
+        return {
+          elemento: dom,
+          destino: descreverDestino(dom),
+          envia: false,
+          vivo: () => !editor.isDestroyed && dom.isConnected,
+          aVista: () => elementoAVista(dom),
+          inserir: (t) => {
+            if (editor.isDestroyed || !dom.isConnected) return false;
+            const sel = editor.state.doc === docInicial ? { from: fromIni, to: toIni } : editor.state.selection;
+            const max = editor.state.doc.content.size;
+            const from = Math.max(0, Math.min(sel.from, max));
+            const to = Math.max(from, Math.min(sel.to, max));
+            const antes = from > 1 ? editor.state.doc.textBetween(from - 1, from, "\n", "\ufffc") : "";
+            const depois = to < max ? editor.state.doc.textBetween(to, to + 1, "\n", "\ufffc") : "";
+            const { inserir, cursorOffset } = calcularInsercao(antes, depois, t);
+            if (!inserir) return true;
+            editor.view.focus();
+            const tr = editor.state.tr.insertText(inserir, from, to);
+            const pos = Math.max(0, Math.min(from + cursorOffset, tr.doc.content.size));
+            tr.setSelection(TextSelection.create(tr.doc, pos));
+            tr.scrollIntoView();
+            editor.view.dispatch(tr);
+            return true;
+          },
+        };
+      },
+    });
+  }, [editor]);
 
   // "/" no começo da linha ou depois de espaço abre o menu de comandos; "/image " (e /link, /file) abre o de caminho
   function verMenu(e: NonNullable<typeof editor>) {

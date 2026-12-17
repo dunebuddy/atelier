@@ -1,7 +1,7 @@
 // O que sai e o que entra num texto ou num código: o mesmo diff das edições de arquivo da conversa.
 import { useMemo } from "react";
-import { contar, diffLinhas } from "../diff";
-import { Diff, Stat } from "../VistaDiff";
+import { calcularDiffCompleto } from "../diff";
+import { Stat, VistaDiff } from "../VistaDiff";
 import { ComCopiar } from "./Copiar";
 import { Entrada } from "./Entrada";
 
@@ -11,11 +11,13 @@ export function AntesDepois({ quem, antes, depois, titulo, codigo, perguntar, fe
   codigo?: boolean;
   perguntar: boolean; feito?: string; aoResponder: (escolha: string, mensagem: string) => void;
 }) {
-  const linhas = useMemo(() => diffLinhas(antes, depois), [antes, depois]);
-  const n = contar(linhas);
+  const n = useMemo(() => {
+    const d = calcularDiffCompleto(antes, depois);
+    return { mais: d.mais, menos: d.menos };
+  }, [antes, depois]);
   const corpo = n.mais + n.menos === 0 ? <p className="nc-fraco">Nada mudou.</p> : (
     <ComCopiar texto={() => depois} titulo="Copiar o texto novo">
-      <div className="nc-mudanca"><Diff linhas={linhas} quebra={!codigo} /></div>
+      <div className="nc-mudanca"><VistaDiff antes={antes} depois={depois} quebraInicial={!codigo} compacto /></div>
     </ComCopiar>
   );
   const soma = <div className="nc-mudanca-soma"><Stat {...n} /></div>;

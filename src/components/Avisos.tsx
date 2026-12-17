@@ -45,7 +45,7 @@ function Icone({ n }: { n: Notificacao }) {
  *  Desfazer); o que tem "Desfazer" e o de erro ficam um pouco mais. */
 function duracao(n: Notificacao): number {
   const cfg = configuracao();
-  return (cfg.segundos + (n.desfazer ? 5 : 0) + (n.nivel === "erro" ? 3 : 0)) * 1000;
+  return (cfg.segundos + (n.desfazer ? 5 : 0) + (n.acao ? 8 : 0) + (n.nivel === "erro" ? 3 : 0)) * 1000;
 }
 
 /** Quantas camadas aparecem atrás do toast da frente (o resto da pilha fica escondido). */
@@ -199,9 +199,14 @@ export function PilhaDeAvisos() {
           </div>
           {/* a barrinha do tempo: diminui até o toast fechar; com o mouse em cima para onde está */}
           <div className="toast-tempo" style={{ animationDuration: `${duracao(n)}ms`, animationDelay: `-${duracao(n) - falta(n)}ms` }} />
-          {n.desfazer && (
+          {(n.desfazer || n.acao) && (
             <div className="ca-acoes">
-              <button className="btn" onClick={(e) => { e.stopPropagation(); n.desfazer?.(); marcarLida(n.id); fechar(n.id); }}>Desfazer <kbd>Ctrl Z</kbd></button>
+              {n.desfazer && (
+                <button className="btn" onClick={(e) => { e.stopPropagation(); n.desfazer?.(); marcarLida(n.id); fechar(n.id); }}>Desfazer <kbd>Ctrl Z</kbd></button>
+              )}
+              {n.acao && (
+                <button className="btn primario" onClick={(e) => { e.stopPropagation(); n.acao?.fazer(); marcarLida(n.id); fechar(n.id); }}>{n.acao.rotulo}</button>
+              )}
             </div>
           )}
         </div>

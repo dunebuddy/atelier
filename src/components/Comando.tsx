@@ -162,7 +162,7 @@ export function ComandoAgente({ descricao }: { descricao: string }) {
     if (!c) return;
     c.style.height = "auto";
     c.style.height = `${Math.min(c.scrollHeight, 220)}px`;
-  }, [ditado.mostrado, aberto]);
+  }, [texto, aberto]);
 
   const enviar = async (dito?: string) => {
     const pedido = (dito ?? texto).trim();
@@ -190,7 +190,6 @@ export function ComandoAgente({ descricao }: { descricao: string }) {
   };
 
   const teclas = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (ditado.ditando) { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); ditado.enviarDitando(); } return; }
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); enviar(); return; }
     // ↑ com a caixa vazia: traz o último pedido para editar e mandar de novo
     if (e.key === "ArrowUp" && !texto) {
@@ -258,16 +257,15 @@ export function ComandoAgente({ descricao }: { descricao: string }) {
           <div className="comando-entrada">
             <textarea
               ref={caixa}
-              className={`campo${ditado.ditando ? " ditando" : ""}`}
+              className="campo"
               rows={1}
-              value={ditado.mostrado}
-              readOnly={ditado.ditando}
+              value={texto}
               placeholder="Ex.: vai na bancada Firefly e cria um personagem chamado Kaylee, mecânica da nave…"
               onChange={(e) => setTexto(e.target.value)}
               onKeyDown={teclas}
               disabled={!agente}
             />
-            <BotaoDitado aoParcial={ditado.aoParcial} controle={ditado.controle} aoEnviar={(t) => enviar(ditado.juntar(t))} aoTexto={ditado.aoTexto} />
+            <BotaoDitado campo={ditado.campo} visitado={ditado.visitado} controle={ditado.controle} aoEnviar={enviar} destino="Comando" />
             <button className="btn primario" onClick={() => { if (!ditado.enviarDitando()) enviar(); }} disabled={(!ditado.ditando && !texto.trim()) || !!trabalhando || !agente}>Mandar</button>
           </div>
           <div className="comando-dica">

@@ -2,6 +2,7 @@
 // Com uma pergunta só não há passo a passo: a escolha única responde no clique.
 import { useEffect, useRef, useState } from "react";
 import { Check, ChevronLeft, ChevronRight, CircleHelp, Send, X } from "lucide-react";
+import { registrarEnvioDitado } from "../../../ditadoAlvo";
 import { Opcao, type DadosOpcao } from "./Opcao";
 
 export interface DadosPergunta {
@@ -99,6 +100,28 @@ export function Perguntas({ quem, perguntas, mensagem, respondidas, recusada, ao
     const r = resposta(p);
     setMudadas((x) => ({ ...x, [p.id]: { marcadas: p.tipo === "unica" && !p.observacao && escrito ? [] : r.marcadas, escrito } }));
   };
+
+  // registra a ação de enviar no campo de texto da pergunta atual (Enter durante o ditado escreve e responde/avança)
+  const confirmarCampoRef = useRef<(p: DadosPergunta, escrito: string) => void>(() => {});
+  confirmarCampoRef.current = (p, escrito) => {
+    window.clearTimeout(espera.current);
+    const r = resposta(p);
+    const novas = { ...mudadas, [p.id]: { marcadas: p.tipo === "unica" && !p.observacao && escrito ? [] : r.marcadas, escrito } };
+    setMudadas(novas);
+    if (!(textoDe(p, novas[p.id]) || p.opcional)) return;
+    if (uma) enviar(novas);
+    else ir(passo + 1);
+  };
+  useEffect(() => {
+    const p = perguntas[passo];
+    if (!p || !(p.tipo === "texto" || p.livre) || p.entrada === "password") return;
+    const el = caixa.current?.querySelector<HTMLElement>(".nc-passo.atual :is(textarea, input)");
+    if (!el) return;
+    return registrarEnvioDitado(el, {
+      enviar: (t) => confirmarCampoRef.current(p, t),
+      destino: () => `${quem}: ${p.pergunta}`,
+    });
+  }, [passo, perguntas, quem]);
 
   const fechada = recusada ?? enviado?.recusada;
   const textos = respondidas ?? enviado?.textos;

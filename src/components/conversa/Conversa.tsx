@@ -5,9 +5,9 @@
 import { createPortal } from "react-dom";
 import { createContext, Fragment, lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  Hand, Archive, ExternalLink, ArrowDown, ArrowDownToLine, ArrowRight, Folder, FolderOpen, Hash, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, Clock, Copy, Download, FileDiff, FileText, GitBranch,
+  Hand, Archive, Columns2, ExternalLink, ArrowDown, ArrowDownToLine, ArrowRight, Folder, FolderOpen, Hash, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, Clock, Copy, Download, FileDiff, FileText, GitBranch,
   Globe, Hammer, History, Hourglass, Image as IconeImagem, ListChecks, Loader2, Maximize2, MessageSquare, MessageSquarePlus, MessagesSquare, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
-  PanelRight, PanelRightDashed, Paperclip, AtSign, Slash, Package, Puzzle, Plug, Pencil, RotateCw, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Undo2, Wrench,
+  PanelRight, PanelRightDashed, Paperclip, AtSign, Slash, Package, Power, Puzzle, Plug, Pencil, RotateCw, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Undo2, Wrench,
   X, Zap, Waypoints } from "lucide-react";
 import { BASE, urlDaMiniatura, urlDoArquivo } from "../../api";
 import { Popover, usePopover } from "../Popover";
@@ -16,20 +16,21 @@ import { McpLogin, type EvMcpLogin } from "./McpLogin";
 import { Formulario, Pergunta } from "./Formulario";
 import { Copiar } from "./componentes/Copiar";
 import { BANCADA_DA_JANELA } from "../../janela";
-import { VisivelContext } from "../../visivel";
+import { useVisivel, VisivelContext } from "../../visivel";
+import type { EstadoAtividade } from "./cacheConversa";
 import { cronometro } from "../../telemetria";
 import { Lateral, useGuardada, type SecaoLateral } from "./Lateral";
 import { conversaVista, notificar } from "../../notificacoes";
 import { abrir, avisar, falhou, ler, lerBase64, quando } from "../../ui";
-import { BotaoDitado, useCampoDitado } from "../Ditado";
+import { BotaoDitado, encaixarDitado, useCampoDitado } from "../Ditado";
 import { Marca } from "../Marca";
 import { Colado, colarEspecial } from "../../colar";
 import { ehTextoGrande, extensaoDoTexto, formatarLinhas, formatarTamanho, TAMANHO_MAXIMO_COLADO, type ExtensaoColada } from "../../colarTexto";
 import { useSoltarArquivos } from "../../soltar";
 import { bate, combinacao } from "../../atalhos";
 import { AGENTES, IDS, nomeDo, Pontinhos, Selo, Trabalhando, type AgenteId } from "./agentes";
-import { contar, diffLinhas, type LinhaDiff } from "./diff";
-import { Diff, Stat } from "./VistaDiff";
+import { calcularDiffCompleto, consolidarEdicoes, type DiffConsolidado } from "./diff";
+import { Stat, VistaDiff } from "./VistaDiff";
 import { hora, nomeDoDia } from "./hora";
 import { abrirChamada, IdDaConversa } from "./daConversa";
 import { abrirArquivo, Markdown } from "./Markdown";
@@ -57,8 +58,8 @@ const WS = BASE.replace(/^http/, "ws");
 
 /** `incerto`: mudou por um comando (ou o agente não disse o que havia antes): mostra, mas não desfaz. */
 interface Mudanca { caminho: string; antes?: string | null; depois: string; incerto?: boolean }
-/** `arquivo`: o caminho inteiro; `caminho`: como o agente escreveu. */
-type MudancaDaTarefa = Mudanca & { arquivo: string };
+/** `arquivo`: o caminho inteiro; `caminho`: como o agente escreveu; `atual`: conteúdo atual no disco (na última edição). */
+type MudancaDaTarefa = Mudanca & { arquivo: string; atual?: string | null };
 
 export interface Ev {
   tipo: "usuario" | "texto" | "pensamento" | "ferramenta" | "troca" | "componente" | "pergunta" | "permissao" | "aviso" | "imagem" | "formulario" | "mcp_login" | "retorno" | "chamado";
@@ -106,8 +107,8 @@ export interface Ev {
   /** permissão: o comando que ele quer rodar, quando é um */
   comando?: string | null;
   nivel?: string;
-  /** aviso de erro: o texto técnico, recolhido, e se ele oferece "Reiniciar sessão" */
-  detalhes?: string | null; reiniciar?: boolean;
+  /** aviso de erro: o texto técnico, recolhido, e se ele oferece "Reiniciar sessão" ou guardar bancos do Codex */
+  detalhes?: string | null; reiniciar?: boolean; reparar_codex?: boolean; codex_npm?: boolean;
   /** o relato de tarefas que o orquestrador passou a outros modelos */
   tarefas?: Relato[];
 }
@@ -154,6 +155,25 @@ export interface SituacaoAgente {
   adaptador?: boolean; versao?: string | null; esperada?: string | null; desatualizado?: boolean;
 }
 
+class ErroApi extends Error {
+  detalhes?: string | null;
+  reparar_codex?: boolean;
+  codex_npm?: boolean;
+  constructor(d: { erro?: string; detalhes?: string | null; reparar_codex?: boolean; codex_npm?: boolean }, status: number) {
+    super(d.erro ?? `erro ${status}`);
+    this.detalhes = d.detalhes ?? null;
+    this.reparar_codex = !!d.reparar_codex;
+    this.codex_npm = !!d.codex_npm;
+  }
+}
+
+interface ErroExplicado {
+  texto: string;
+  detalhes?: string | null;
+  reparar_codex?: boolean;
+  codex_npm?: boolean;
+}
+
 async function req<T>(metodo: string, caminho: string, corpo?: unknown): Promise<T> {
   const r = await fetch(BASE + caminho, {
     method: metodo,
@@ -161,7 +181,7 @@ async function req<T>(metodo: string, caminho: string, corpo?: unknown): Promise
     body: corpo !== undefined ? JSON.stringify(corpo) : undefined,
   });
   const d = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(d.erro ?? `erro ${r.status}`);
+  if (!r.ok) throw new ErroApi(d, r.status);
   return d as T;
 }
 
@@ -178,6 +198,7 @@ export const apiConversa = {
   markdown: (id: number) => req<{ titulo: string; markdown: string }>("GET", `/conversas/${id}/markdown`),
   agentes: () => req<SituacaoAgente[]>("GET", "/conversas/agentes"),
   preparar: (id: string) => req<SituacaoAgente[]>("POST", `/conversas/agentes/${id}/preparar`),
+  guardarBancosCodex: () => req<{ movidos: number; pasta: string | null; arquivos: string[]; mensagem: string; codex_npm: boolean }>("POST", "/conversas/codex/guardar-bancos"),
   importaveis: (agente: string) => req<{ sessao: string; titulo: string | null; cwd: string; atualizada: string; importada: boolean }[]>("GET", `/conversas/importaveis?agente=${agente}`),
   importar: (d: { agente: string; sessao: string; cwd: string; titulo: string; item_id: number | null }) => req<{ id: number }>("POST", "/conversas/importar", d),
   anexarTexto: async (id: number, texto: string, ext: ExtensaoColada) => {
@@ -376,14 +397,58 @@ function reiniciarSessao(mandar: (d: Record<string, unknown>) => void, ocupado: 
   mandar({ op: "reiniciar" });
 }
 
+async function guardarBancosCodexComConfirmacao(codexNpm: boolean, acaoDepois: string, avisoDepois: string, depois: () => void) {
+  const avisoNpm = codexNpm
+    ? "\n\nAtenção: o Codex em uso nesta máquina veio do npm. Vale instalar a versão avulsa oficial e remover a do npm (npm uninstall -g @openai/codex) para o conflito não voltar."
+    : "";
+  const ok = window.confirm(
+    `Guardar os bancos antigos do Codex e tentar de novo?\n\n` +
+    `Nada será apagado: os arquivos .sqlite, .sqlite-wal e .sqlite-shm da pasta .codex (ou de $CODEX_HOME, se definido) serão movidos para uma pasta datada ao lado (backup-sqlite-YYYYMMDD-HHMMSS), e depois o atelier vai ${acaoDepois}.` +
+    avisoNpm
+  );
+  if (!ok) return;
+  try {
+    const r = await apiConversa.guardarBancosCodex();
+    if (r.movidos > 0) {
+      avisar(`${r.mensagem} ${avisoDepois}`);
+      depois();
+    } else {
+      avisar(r.mensagem);
+    }
+  } catch (e) {
+    falhou(e);
+  }
+}
+
 /** Um aviso no fio. O de erro traz o texto técnico recolhido em "detalhes" e, quando ajuda, o "Reiniciar sessão". */
 function AvisoDoFio({ e, mandar, ocupado }: { e: Ev; mandar: (d: Record<string, unknown>) => void; ocupado: boolean }) {
+  const [guardando, setGuardando] = useState(false);
   const classe = `cv-aviso ${e.nivel ?? "info"}`;
-  if (!e.detalhes && !e.reiniciar) return <div className={classe}>{e.texto}</div>;
+  if (!e.detalhes && !e.reiniciar && !e.reparar_codex) return <div className={classe}>{e.texto}</div>;
   return (
     <div className={`${classe} cv-aviso-cartao`}>
       <span>{e.texto}</span>
-      {e.reiniciar && <button className="cv-aviso-botao" onClick={() => reiniciarSessao(mandar, ocupado)}><RotateCw size={12} /> Reiniciar sessão</button>}
+      {(e.reparar_codex || e.reiniciar) && (
+        <div className="cv-aviso-acoes">
+          {e.reparar_codex && (
+            <button
+              className="cv-aviso-botao"
+              disabled={guardando}
+              onClick={async () => {
+                setGuardando(true);
+                try {
+                  await guardarBancosCodexComConfirmacao(!!e.codex_npm, "reiniciar a sessão", "Reiniciando a sessão…", () => mandar({ op: "reiniciar" }));
+                } finally {
+                  setGuardando(false);
+                }
+              }}
+            >
+              <Archive size={12} /> Guardar bancos antigos do Codex e tentar de novo
+            </button>
+          )}
+          {e.reiniciar && <button className="cv-aviso-botao" onClick={() => reiniciarSessao(mandar, ocupado)}><RotateCw size={12} /> Reiniciar sessão</button>}
+        </div>
+      )}
       {e.detalhes && (
         <details>
           <summary>detalhes</summary>
@@ -611,8 +676,8 @@ function ItemFerramenta({ e, i, cwd }: { e: Ev; i: number; cwd: string | null })
     const t = setTimeout(() => setDestacado(false), 1600);
     return () => clearTimeout(t);
   }, [pedido, i]);
-  const diffs = useMemo(() => (aberto || e.diffs?.length ? (e.diffs ?? []).map((d) => ({ caminho: d.caminho, linhas: diffLinhas(d.antes, d.depois) })) : []), [aberto, e.diffs]);
-  const total = diffs.reduce((n, d) => { const c = contar(d.linhas); return { mais: n.mais + c.mais, menos: n.menos + c.menos }; }, { mais: 0, menos: 0 });
+  const diffs = useMemo(() => (aberto || e.diffs?.length ? (e.diffs ?? []).map((d) => ({ caminho: d.caminho, antes: d.antes, depois: d.depois, calc: calcularDiffCompleto(d.antes, d.depois) })) : []), [aberto, e.diffs]);
+  const total = diffs.reduce((n, d) => ({ mais: n.mais + d.calc.mais, menos: n.menos + d.calc.menos }), { mais: 0, menos: 0 });
   const estado = e.status === "failed" ? "erro" : e.status === "completed" ? "ok" : "rodando";
   const Icone = iconeDa(e);
   const temCorpo = !!(diffs.length || e.saida || e.entrada);
@@ -639,7 +704,7 @@ function ItemFerramenta({ e, i, cwd }: { e: Ev; i: number; cwd: string | null })
       {aberto && diffs.map((d) => (
         <div key={d.caminho} className={e.desfeitos?.includes(d.caminho) ? "cv-desfeito" : ""}>
           {(diffs.length > 1 || e.desfeitos?.includes(d.caminho)) && <div className="cv-diff-arq">{tituloCurto(d.caminho, cwd)}{e.desfeitos?.includes(d.caminho) && <span className="cv-tag-desfeito">desfeito</span>}</div>}
-          <Diff linhas={d.linhas} />
+          <VistaDiff antes={d.antes} depois={d.depois} caminho={d.caminho} compacto />
         </div>
       ))}
       {aberto && !diffs.length && trecho("entrada")}
@@ -671,8 +736,8 @@ function pedirDesfazer(mandar: (d: Record<string, unknown>) => void, arquivos: s
   if (window.confirm(msg)) mandar({ op: "desfazer", ...o });
 }
 
-/** Um arquivo que uma tarefa da equipe mudou, com todas as mudanças dela nele. */
-type ArquivoDaEquipe = { arquivo: string; caminho: string; tarefa: Trabalho; diffs: LinhaDiff[][]; mais: number; menos: number; volta: boolean };
+/** Um arquivo que uma tarefa da equipe mudou, consolidado numa vista única. */
+type ArquivoDaEquipe = { arquivo: string; caminho: string; tarefa: Trabalho; consolidado: DiffConsolidado; mais: number; menos: number; volta: boolean };
 const inteiro = (c: string, cwd: string | null) => (/^([\\/]|[A-Za-z]:)/.test(c) || !cwd ? c : `${cwd.replace(/[\\/]$/, "")}/${c}`);
 
 /** Os arquivos da equipe: cada tarefa é lida de novo só quando muda mais alguma coisa. */
@@ -690,13 +755,18 @@ function useArquivosDaEquipe(id: number, equipe: Trabalho[] | undefined) {
   return useMemo(() => {
     const r: ArquivoDaEquipe[] = [];
     for (const t of equipe ?? []) {
-      const m = new Map<string, ArquivoDaEquipe>();
+      const m = new Map<string, { arquivo: string; caminho: string; edicoes: Mudanca[]; atual?: string | null; volta: boolean }>();
       for (const d of lidas[t.id] ?? []) {
-        const a = m.get(d.arquivo) ?? { arquivo: d.arquivo, caminho: d.caminho, tarefa: t, diffs: [], mais: 0, menos: 0, volta: true };
-        const linhas = diffLinhas(d.antes, d.depois), n = contar(linhas);
-        m.set(d.arquivo, { ...a, diffs: [...a.diffs, linhas], mais: a.mais + n.mais, menos: a.menos + n.menos, volta: a.volta && !d.incerto });
+        const a = m.get(d.arquivo) ?? { arquivo: d.arquivo, caminho: d.caminho, edicoes: [], atual: undefined, volta: true };
+        a.edicoes.push(d);
+        if (d.atual !== undefined) a.atual = d.atual;
+        a.volta = a.volta && !d.incerto;
+        m.set(d.arquivo, a);
       }
-      r.push(...m.values());
+      for (const a of m.values()) {
+        const consolidado = consolidarEdicoes(a.edicoes, a.atual);
+        r.push({ arquivo: a.arquivo, caminho: a.caminho, tarefa: t, consolidado, mais: consolidado.mais, menos: consolidado.menos, volta: a.volta });
+      }
     }
     return r;
   }, [equipe, lidas]);
@@ -708,9 +778,10 @@ function desfazerDaEquipe(id: number, a: ArquivoDaEquipe) {
   }
 }
 
-/** O que uma tarefa da equipe mudou num arquivo: ela não está neste fio, então abre por cima. */
-function VerMudanca({ vendo, lista, cwd, fechar }: { vendo: { tarefa: number; arquivo: string }; lista: ArquivoDaEquipe[]; cwd: string | null; fechar: () => void }) {
+/** O que uma tarefa da equipe mudou num arquivo: abre numa janela única consolidada. */
+function VerMudanca({ vendo, lista, cwd, fechar }: { vendo: { tarefa: number; arquivo: string; consolidado?: DiffConsolidado }; lista: ArquivoDaEquipe[]; cwd: string | null; fechar: () => void }) {
   const a = lista.find((x) => x.tarefa.id === vendo.tarefa && (x.arquivo === vendo.arquivo || x.caminho === vendo.arquivo));
+  const consolidado = a?.consolidado ?? vendo.consolidado;
   useEffect(() => {
     const f = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); fechar(); } };
     window.addEventListener("keydown", f, true);
@@ -722,12 +793,16 @@ function VerMudanca({ vendo, lista, cwd, fechar }: { vendo: { tarefa: number; ar
         <header>
           {a && <Selo agente={a.tarefa.agente} tamanho={18} />}
           <span className="cv-mudanca-nome"><b title={vendo.arquivo}>{tituloCurto(vendo.arquivo, cwd)}</b>{a && <span>{a.tarefa.modelo}: {a.tarefa.tarefa}</span>}</span>
-          {a && <Stat mais={a.mais} menos={a.menos} />}
+          {consolidado && <Stat mais={consolidado.mais} menos={consolidado.menos} />}
           <button className="btn" onClick={() => abrirArquivo(a?.arquivo ?? inteiro(vendo.arquivo, cwd))}><FileText size={13} /> Abrir o arquivo</button>
           <button className="cv-icone" title="Fechar" onClick={fechar}><X size={16} /></button>
         </header>
         <div className="cv-mudanca-corpo">
-          {a ? a.diffs.map((l, i) => (l.length ? <Diff key={i} linhas={l} /> : <p key={i}>Mudou, mas não é texto (ou é grande demais para mostrar aqui).</p>)) : <p>Não há mudança de texto para mostrar: pode ser uma imagem, ou a mudança já foi desfeita.</p>}
+          {consolidado ? (
+            <VistaDiff consolidado={consolidado} caminho={a?.arquivo ?? vendo.arquivo} modalCheio />
+          ) : (
+            <p>Não há mudança de texto para mostrar: pode ser uma imagem, ou a mudança já foi desfeita.</p>
+          )}
         </div>
       </div>
     </div>, document.body);
@@ -1442,7 +1517,7 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
     c.style.height = `${Math.min(c.scrollHeight, max)}px`;
     c.style.overflowY = c.scrollHeight > max ? "auto" : "hidden";
     quadro.style.minHeight = "";
-  }, [ditado.mostrado, ditado.ditando, caixa]);
+  }, [rascunho, caixa]);
   const doAgente = meta.estado.comandos ?? [];
   const comandos: { nome: string; apelidos?: string[]; descricao?: string; origem?: string }[] = [...COMANDOS_ATELIER, ...doAgente];
   // "/" no começo: os comandos do atelier e os que o agente anuncia
@@ -1624,13 +1699,11 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
         </div>
       )}
       <textarea
-        ref={caixa} rows={2} value={ditado.mostrado} readOnly={ditado.ditando} className={ditado.ditando ? "ditando" : sugerida ? "sugerida" : undefined} onPaste={colar} onDrop={soltarTexto}
+        ref={caixa} rows={2} value={rascunho} className={sugerida ? "sugerida" : undefined} onPaste={colar} onDrop={soltarTexto}
         onChange={(e) => { if (!e.target.value) daFila.current = null; setRascunho(e.target.value); setSel(0); setCursor(e.target.selectionStart); setSemMencao(false); }}
         onSelect={(e) => setCursor((e.target as HTMLTextAreaElement).selectionStart)}
         placeholder={sugerida ?? (ocupado ? `Escreva: vai para a fila do ${nomeDo(agente)}…` : `Fale com o ${nomeDo(agente)}…  ( / comandos, @ arquivos e documentos )`)}
         onKeyDown={(e) => {
-          // ditando: Enter para a gravação e manda o que foi dito (Shift+Enter e o resto não fazem nada)
-          if (ditado.ditando) { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); ditado.enviarDitando(); } return; }
           if (listaAberta) {
             if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); setSel((s) => (s + (e.key === "ArrowDown" ? 1 : -1) + mencoes.length) % mencoes.length); return; }
             if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) { e.preventDefault(); citar(mencoes[Math.min(sel, mencoes.length - 1)]); return; }
@@ -1680,12 +1753,22 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
         <span style={{ flex: 1 }} />
         <SeletorModelo key={`${meta.conversa.id}-${agente}`} agente={agente} estado={meta.estado} aoFechar={focar}
           opcao={(config, valor) => mandar({ op: "opcao", config, valor })} />
-        <BotaoDitado titulo={`Ditar (${combinacao("ditar")}; segure para falar). Diga “enviar” no fim para mandar`} aoParcial={ditado.aoParcial} controle={ditado.controle} aoEnviar={(t) => enviar(ditado.juntar(t))} aoTexto={(t) => {
-          // a palavra "enviar" no fim do ditado manda a mensagem
-          const m = /^(.*?)[\s,.]*\benvia(r)?[.!]?\s*$/is.exec(t);
-          if (m) enviar(ditado.juntar(m[1]));
-          else ditado.aoTexto(t);
-        }} />
+        <BotaoDitado
+          campo={ditado.campo}
+          visitado={ditado.visitado}
+          controle={ditado.controle}
+          destino={meta.conversa.titulo || `Conversa com ${nomeDo(agente)}`}
+          titulo={`Ditar (${combinacao("ditar")}; segure para falar). Diga “enviar” no fim para mandar`}
+          aoEnviar={enviar}
+          aoTexto={(t, lugar) => {
+            // a palavra "enviar" no fim do ditado manda a mensagem
+            const m = /^(.*?)[\s,.]*\benvia(r)?[.!]?\s*$/is.exec(t);
+            if (!m) return false;
+            const pos = lugar ?? { ini: rascunho.length, fim: rascunho.length };
+            enviar(encaixarDitado(rascunho, pos, m[1]).texto);
+            return true;
+          }}
+        />
         <button className="cv-enviar" onClick={() => { if (!ditado.enviarDitando()) enviar(); }} disabled={!ditado.ditando && !rascunho.trim() && !anexos.length} title={ocupado ? "Pôr na fila (Enter)" : "Enviar (Enter)"}><ArrowRight size={16} style={{ transform: "rotate(-90deg)" }} /></button>
       </div>
     </div>
@@ -1752,14 +1835,28 @@ function useLargura(chave: string, padrao: number, min: number, max: number) {
 function Importar({ item, fechar, ir }: { item: number | null; fechar: () => void; ir: (id: number) => void }) {
   const [agente, setAgente] = useState<AgenteId>("claude");
   const [lista, setLista] = useState<Awaited<ReturnType<typeof apiConversa.importaveis>> | null>(null);
-  const [erro, setErro] = useState<string | null>(null);
+  const [erro, setErro] = useState<ErroExplicado | null>(null);
+  const [tentativa, setTentativa] = useState(0);
+  const [guardando, setGuardando] = useState(false);
   const [busca, setBusca] = useState("");
   const [indo, setIndo] = useState<string | null>(null);
   useEffect(() => {
+    let cancelado = false;
     setLista(null);
     setErro(null);
-    apiConversa.importaveis(agente).then(setLista).catch((e) => setErro(e.message));
-  }, [agente]);
+    apiConversa.importaveis(agente)
+      .then((l) => { if (!cancelado) setLista(l); })
+      .catch((e) => {
+        if (cancelado) return;
+        setErro({
+          texto: e?.message ?? String(e),
+          detalhes: e instanceof ErroApi ? e.detalhes : null,
+          reparar_codex: e instanceof ErroApi ? e.reparar_codex : false,
+          codex_npm: e instanceof ErroApi ? e.codex_npm : false,
+        });
+      });
+    return () => { cancelado = true; };
+  }, [agente, tentativa]);
   const ref = useFora(true, fechar);
   const filtradas = (lista ?? []).filter((s) => !busca || `${s.titulo} ${s.cwd}`.toLowerCase().includes(busca.toLowerCase()));
   return (
@@ -1772,7 +1869,37 @@ function Importar({ item, fechar, ir }: { item: number | null; fechar: () => voi
         </div>
         <label className="cv-busca"><Search size={13} /><input autoFocus placeholder="Buscar pelo título ou pasta" value={busca} onChange={(e) => setBusca(e.target.value)} /></label>
         <div className="cv-modal-lista">
-          {erro && <div className="cv-aviso erro">{erro}</div>}
+          {erro && (
+            <div className="cv-aviso erro cv-aviso-cartao">
+              <span>{erro.texto}</span>
+              <div className="cv-aviso-acoes">
+                {erro.reparar_codex && (
+                  <button
+                    className="cv-aviso-botao"
+                    disabled={guardando}
+                    onClick={async () => {
+                      setGuardando(true);
+                      try {
+                        await guardarBancosCodexComConfirmacao(!!erro.codex_npm, "listar as sessões de novo", "Tentando de novo…", () => setTentativa((n) => n + 1));
+                      } finally {
+                        setGuardando(false);
+                      }
+                    }}
+                  >
+                    <Archive size={12} /> Guardar bancos antigos do Codex e tentar de novo
+                  </button>
+                )}
+                <button className="cv-aviso-botao" onClick={() => setTentativa((n) => n + 1)}><RotateCw size={12} /> Tentar de novo</button>
+              </div>
+              {erro.detalhes && (
+                <details>
+                  <summary>detalhes</summary>
+                  <pre>{erro.detalhes}</pre>
+                  <button className="cv-aviso-botao" onClick={() => navigator.clipboard.writeText(erro.detalhes!).then(() => avisar("Copiado.")).catch(falhou)}><Copy size={12} /> Copiar</button>
+                </details>
+              )}
+            </div>
+          )}
           {!lista && !erro && <div className="cv-fraco"><Loader2 size={13} className="cv-gira" /> perguntando ao {AGENTES[agente].nome}…</div>}
           {lista && !filtradas.length && <div className="cv-fraco">Nenhuma sessão.</div>}
           {filtradas.map((s) => (
@@ -1833,23 +1960,64 @@ function CampoTitulo({ id, titulo, fechar, aoMudar }: { id: number; titulo: stri
     onKeyDown={(e) => { if (e.nativeEvent.isComposing) return; if (e.key === "Enter") acabar(true); if (e.key === "Escape") { e.stopPropagation(); acabar(false); } }} />;
 }
 
-function Lista({ meta, ir, esconder, largura, arrastar, versao }: {
-  meta: Meta; ir: (id: number) => void; esconder: () => void; largura: number; arrastar: (e: React.MouseEvent) => void; versao: number;
+function Lista({ meta, ir, abrirEmNovaAba, abrirAoLado, esconder, largura, arrastar, versao, visivel, conversasEmCache, atividadesEmCache, aoEncerrarSessao, aoRemoverDoCache }: {
+  meta: Meta;
+  ir: (id: number) => void;
+  abrirEmNovaAba?: (id: number) => void;
+  abrirAoLado?: (id: number) => void;
+  esconder: () => void;
+  largura: number;
+  arrastar: (e: React.MouseEvent) => void;
+  versao: number;
+  visivel: boolean;
+  conversasEmCache?: ReadonlySet<number>;
+  atividadesEmCache?: ReadonlyMap<number, EstadoAtividade>;
+  aoEncerrarSessao?: (id: number) => void;
+  aoRemoverDoCache?: (id: number) => void;
 }) {
   const item = meta.conversa.item_id;
-  const esperam = (c: Resumo) => (c.id === meta.conversa.id ? meta.pendencias?.filter((p) => !p.ignorada).length : c.pendencias) ?? 0;
+  const naTela = useVisivel() && visivel;
+  const atividadeDe = (c: Resumo) => atividadesEmCache?.get(c.id);
+  const trabalhandoDe = (c: Resumo) => {
+    if (c.id === meta.conversa.id) return Boolean(meta.trabalhando || meta.iniciando || meta.equipe?.some(ativa));
+    const act = atividadeDe(c);
+    if (act) return Boolean(act.trabalhando || act.iniciando || act.equipeAtiva);
+    return Boolean(c.trabalhando);
+  };
+  const esperam = (c: Resumo) => {
+    if (c.id === meta.conversa.id) return meta.pendencias?.filter((p) => !p.ignorada).length ?? 0;
+    const act = atividadeDe(c);
+    if (act && act.pendencias != null) return act.pendencias;
+    return c.pendencias ?? 0;
+  };
+  const sessaoViva = (c: Resumo) => c.id === meta.conversa.id || Boolean(conversasEmCache?.has(c.id)) || trabalhandoDe(c);
   const [lista, setLista] = useState<Resumo[]>([]);
   const [busca, setBusca] = useState("");
   const [importar, setImportar] = useState(false);
   const [arquivadas, setArquivadas] = useState(false);
   const [editando, setEditando] = useState<number | null>(null);
   useEffect(() => {
+    if (!naTela) return;
     let vivo = true;
     const ler = () => apiConversa.listar(item).then((l) => vivo && setLista(l)).catch(() => {});
     ler();
     const t = setInterval(ler, 5000);
     return () => { vivo = false; clearInterval(t); };
-  }, [item, versao]);
+  }, [item, versao, naTela]);
+  const encerrarConversa = async (c: Resumo) => {
+    const trabalhando = trabalhandoDe(c);
+    if (trabalhando && !window.confirm(`Encerrar a sessão do agente em "${c.titulo || "Conversa nova"}" agora?\n\nO que ele está fazendo será interrompido. O histórico da conversa continua aqui.`)) {
+      return;
+    }
+    try {
+      await apiConversa.encerrar(c.id);
+      if (c.id !== meta.conversa.id) aoEncerrarSessao?.(c.id);
+      setLista((l) => l.map((x) => (x.id === c.id ? { ...x, trabalhando: false } : x)));
+      avisar("Sessão encerrada; o histórico continua aqui.");
+    } catch (e) {
+      falhou(e);
+    }
+  };
   const filtradas = lista.filter((c) => (!busca || c.titulo.toLowerCase().includes(busca.toLowerCase())) && (arquivadas || !c.arquivada || c.id === meta.conversa.id));
   // este workspace primeiro; depois um grupo por documento da árvore
   const grupos = new Map<string, Resumo[]>();
@@ -1878,38 +2046,83 @@ function Lista({ meta, ir, esconder, largura, arrastar, versao }: {
             onClick={() => setRecolhidos(recolhido(g) ? recolhidos.filter((x) => x !== chaveDe(g)) : [...recolhidos, chaveDe(g)])}>
             <ChevronDown size={12} className="cvs-seta" /><span className="nome">{g}</span>{recolhido(g) && grupos.get(g)!.length}
           </button>
-          {!recolhido(g) && grupos.get(g)!.map((c) => c.id === editando ? (
-            <div key={c.id} className="cv-lista-item editando">
-              <Selo agente={c.agente} tamanho={18} />
-              <CampoTitulo id={c.id} titulo={c.titulo} fechar={() => setEditando(null)} aoMudar={(t) => setLista((l) => l.map((x) => (x.id === c.id ? { ...x, titulo: t } : x)))} />
-            </div>
-          ) : (
-            <button key={c.id} className={`cv-lista-item${c.id === meta.conversa.id ? " ativo" : ""}${c.arquivada ? " arquivada" : ""}`} onClick={() => c.id !== meta.conversa.id && ir(c.id)} title={c.titulo}
-              onContextMenu={menuDe(() => [
-                c.id !== meta.conversa.id && { rotulo: "Abrir", icone: <Maximize2 size={14} />, ao: () => ir(c.id) },
-                { rotulo: "Mudar o título", icone: <Pencil size={14} />, ao: () => setEditando(c.id) },
-                { rotulo: "Copiar em markdown", icone: <Copy size={14} />, ao: async () => {
-                  const { markdown } = await apiConversa.markdown(c.id);
-                  await navigator.clipboard.writeText(markdown);
-                  avisar("Conversa copiada em markdown.");
-                } },
-                "sep",
-                { rotulo: c.arquivada ? "Desarquivar" : "Arquivar", icone: <Archive size={14} />, ao: async () => {
-                  await apiConversa.mudar(c.id, { arquivada: !c.arquivada });
-                  setLista((l) => l.map((x) => (x.id === c.id ? { ...x, arquivada: !c.arquivada } : x)));
-                } },
-                c.id !== meta.conversa.id && { rotulo: "Apagar a conversa", icone: <Trash2 size={14} />, perigo: true, confirmar: "Apagar do atelier? Clique de novo", ao: async () => {
-                  await apiConversa.apagar(c.id);
-                  setLista((l) => l.filter((x) => x.id !== c.id));
-                } },
-              ])}>
-              <Selo agente={c.agente} tamanho={18} />
-              <span className="titulo">{c.titulo || "Conversa nova"}</span>
-              <span role="button" className="cv-renomear" title="Mudar o título" onClick={(e) => { e.stopPropagation(); setEditando(c.id); }}><Pencil size={12} /></span>
-              {esperam(c) > 0 && <span className="cv-lista-espera" role="img" title={`${esperam(c)} esperando você`} aria-label={`${esperam(c)} esperando você`} data-dica={`${esperam(c)} esperando você`}><Hand size={11} />{esperam(c)}</span>}
-              {c.trabalhando ? <Pontinhos /> : !esperam(c) && <span className="quando">{quando(c.atualizada_em).replace(/^hoje /, "")}</span>}
-            </button>
-          ))}
+          {!recolhido(g) && grupos.get(g)!.map((c) => {
+            if (c.id === editando) return (
+              <div key={c.id} className="cv-lista-item editando">
+                <Selo agente={c.agente} tamanho={18} />
+                <CampoTitulo id={c.id} titulo={c.titulo} fechar={() => setEditando(null)} aoMudar={(t) => setLista((l) => l.map((x) => (x.id === c.id ? { ...x, titulo: t } : x)))} />
+              </div>
+            );
+            const trabalhando = trabalhandoDe(c);
+            const viva = sessaoViva(c);
+            const nEsperam = esperam(c);
+            return (
+              <button
+                key={c.id}
+                className={`cv-lista-item${c.id === meta.conversa.id ? " ativo" : ""}${c.arquivada ? " arquivada" : ""}`}
+                onMouseDown={(e) => { if (e.button === 1) e.preventDefault(); }}
+                onClick={(e) => {
+                  if ((e.ctrlKey || e.metaKey) && e.altKey) {
+                    e.preventDefault();
+                    (abrirAoLado ?? abrirEmNovaAba ?? ir)(c.id);
+                    return;
+                  }
+                  if (e.ctrlKey || e.metaKey) {
+                    e.preventDefault();
+                    (abrirEmNovaAba ?? ir)(c.id);
+                    return;
+                  }
+                  if (c.id !== meta.conversa.id) ir(c.id);
+                }}
+                onAuxClick={(e) => {
+                  if (e.button === 1) {
+                    e.preventDefault();
+                    (abrirEmNovaAba ?? ir)(c.id);
+                  }
+                }}
+                title={c.titulo}
+                onContextMenu={menuDe(() => [
+                  c.id !== meta.conversa.id && { rotulo: "Abrir", icone: <Maximize2 size={14} />, ao: () => ir(c.id) },
+                  c.id !== meta.conversa.id && abrirEmNovaAba && { rotulo: "Abrir em nova aba", icone: <ExternalLink size={14} />, ao: () => abrirEmNovaAba(c.id) },
+                  c.id !== meta.conversa.id && abrirAoLado && { rotulo: "Abrir ao lado", icone: <Columns2 size={14} />, ao: () => abrirAoLado(c.id) },
+                  { rotulo: "Mudar o título", icone: <Pencil size={14} />, ao: () => setEditando(c.id) },
+                  { rotulo: "Copiar em markdown", icone: <Copy size={14} />, ao: async () => {
+                    const { markdown } = await apiConversa.markdown(c.id);
+                    await navigator.clipboard.writeText(markdown);
+                    avisar("Conversa copiada em markdown.");
+                  } },
+                  viva && { rotulo: "Encerrar sessão", icone: <Power size={14} />, ao: () => { void encerrarConversa(c); } },
+                  "sep",
+                  { rotulo: c.arquivada ? "Desarquivar" : "Arquivar", icone: <Archive size={14} />, ao: async () => {
+                    await apiConversa.mudar(c.id, { arquivada: !c.arquivada });
+                    setLista((l) => l.map((x) => (x.id === c.id ? { ...x, arquivada: !c.arquivada } : x)));
+                  } },
+                  c.id !== meta.conversa.id && { rotulo: "Apagar a conversa", icone: <Trash2 size={14} />, perigo: true, confirmar: "Apagar do atelier? Clique de novo", ao: async () => {
+                    await apiConversa.apagar(c.id);
+                    aoRemoverDoCache?.(c.id);
+                    setLista((l) => l.filter((x) => x.id !== c.id));
+                  } },
+                ])}
+              >
+                <Selo agente={c.agente} tamanho={18} />
+                <span className="titulo">{c.titulo || "Conversa nova"}</span>
+                <span role="button" className="cv-renomear" title="Mudar o título" onClick={(e) => { e.stopPropagation(); setEditando(c.id); }}><Pencil size={12} /></span>
+                {viva && (
+                  <span
+                    role="button"
+                    className="cv-encerrar"
+                    title="Encerrar sessão do agente (mantém o histórico)"
+                    aria-label="Encerrar sessão do agente"
+                    onClick={(e) => { e.stopPropagation(); void encerrarConversa(c); }}
+                  >
+                    <Power size={12} />
+                  </span>
+                )}
+                {nEsperam > 0 && <span className="cv-lista-espera" role="img" title={`${nEsperam} esperando você`} aria-label={`${nEsperam} esperando você`} data-dica={`${nEsperam} esperando você`}><Hand size={11} />{nEsperam}</span>}
+                {trabalhando ? <Pontinhos /> : !nEsperam && <span className="quando">{quando(c.atualizada_em).replace(/^hoje /, "")}</span>}
+              </button>
+            );
+          })}
         </div>
       ))}
       <button className="cv-lista-rodape" onClick={() => setArquivadas(!arquivadas)}><Archive size={12} /> {arquivadas ? "Esconder as arquivadas" : "Mostrar as arquivadas"}</button>
@@ -1920,8 +2133,19 @@ function Lista({ meta, ir, esconder, largura, arrastar, versao }: {
 
 // ---------- a tela ----------
 
-export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
-  id: number; visivel: boolean; irPara: (id: number) => void; rotular: (titulo: string) => void; fechar: () => void;
+export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLado, rotular, fechar, conversasEmCache, atividadesEmCache, aoMudarAtividade, aoEncerrarSessao, aoRemoverDoCache }: {
+  id: number;
+  visivel: boolean;
+  irPara: (id: number) => void;
+  abrirEmNovaAba?: (id: number) => void;
+  abrirAoLado?: (id: number) => void;
+  rotular: (titulo: string) => void;
+  fechar: () => void;
+  conversasEmCache?: ReadonlySet<number>;
+  atividadesEmCache?: ReadonlyMap<number, EstadoAtividade>;
+  aoMudarAtividade?: (id: number, a: EstadoAtividade) => void;
+  aoEncerrarSessao?: (id: number) => void;
+  aoRemoverDoCache?: (id: number) => void;
 }) {
   const { meta, eventos, conectado, apagada, mandar, ouvintes } = useConversa(id);
   useEffect(() => {
@@ -2155,24 +2379,44 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   const ignorarTodas = useCallback(() => mandar({ op: "ignorar_todas" }), [mandar]);
   const resumir = (p: Pendencia) => resumoDe(p, eventos[p.evento], meta?.equipe?.find((t) => t.id === p.tarefa));
   const pendencias = useMemo(() => ({ lista: meta?.pendencias ?? SEM_PENDENCIAS, ignorar }), [meta?.pendencias, ignorar]);
-  // o sinal da aba
+  // o sinal da aba e a proteção no cache LRU da aba
   useEffect(() => { if (meta) marcarPendencias(-id, nav.ativas.length); }, [id, meta != null, nav.ativas.length]); // eslint-disable-line react-hooks/exhaustive-deps
+  const trabalhandoAgora = Boolean(meta?.trabalhando);
+  const iniciandoAgora = Boolean(meta?.iniciando);
+  const equipeAtivaAgora = Boolean(meta?.equipe?.some(ativa));
+  const pendenciasAtivas = nav.ativas.length;
+  useEffect(() => {
+    aoMudarAtividade?.(id, {
+      trabalhando: trabalhandoAgora,
+      iniciando: iniciandoAgora,
+      equipeAtiva: equipeAtivaAgora,
+      pendencias: pendenciasAtivas,
+    });
+  }, [aoMudarAtividade, id, trabalhandoAgora, iniciandoAgora, equipeAtivaAgora, pendenciasAtivas]);
   const enviados = useMemo(() => eventos.flatMap((e, i) => (e?.tipo === "usuario" ? e.anexos ?? [] : []).filter((a) => a.caminho).map((a) => ({ ...a, i, hora: e.hora }))).reverse(), [eventos]);
   const arquivos = useMemo(() => {
-    const m = new Map<string, { evento: number; mais: number; menos: number; volta: boolean }>();
+    const m = new Map<string, { evento: number; edicoes: Mudanca[]; volta: boolean }>();
     eventos.forEach((e, i) => {
       if (e?.tipo !== "ferramenta") return;
       for (const d of e.diffs ?? []) {
         if (e.desfeitos?.includes(d.caminho)) continue;
-        const c = contar(diffLinhas(d.antes, d.depois));
         const antes = m.get(d.caminho);
-        m.set(d.caminho, { evento: i, mais: (antes?.mais ?? 0) + c.mais, menos: (antes?.menos ?? 0) + c.menos, volta: (antes?.volta ?? true) && !d.incerto });
+        if (antes) {
+          antes.evento = i;
+          antes.edicoes.push(d);
+          antes.volta = antes.volta && !d.incerto;
+        } else {
+          m.set(d.caminho, { evento: i, edicoes: [d], volta: !d.incerto });
+        }
       }
     });
-    return [...m].map(([caminho, v]) => ({ caminho, ...v }));
+    return [...m].map(([caminho, v]) => {
+      const consolidado = consolidarEdicoes(v.edicoes);
+      return { caminho, evento: v.evento, consolidado, mais: consolidado.mais, menos: consolidado.menos, volta: v.volta };
+    });
   }, [eventos]);
   const daEquipe = useArquivosDaEquipe(id, meta?.equipe);
-  const [vendo, setVendo] = useState<{ tarefa: number; arquivo: string } | null>(null);
+  const [vendo, setVendo] = useState<{ tarefa: number; arquivo: string; consolidado?: DiffConsolidado } | null>(null);
   const verArquivo = useCallback((tarefa: number, arquivo: string) => setVendo({ tarefa, arquivo }), []);
   const fecharMudanca = useCallback(() => setVendo(null), []);
 
@@ -2314,9 +2558,10 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   const [meusAgora, meusAntes] = separar(arquivos, (a) => mudadosAgora.has(inteiro(a.caminho, c.cwd)));
   const [equipeAgora, equipeAntes] = separar(daEquipe, (a) => mudadosAgora.has(a.arquivo));
   const linhaDoArquivo = (a: (typeof arquivos)[number]) => (
-    <button key={a.caminho} className="cv-arq" title={`${a.caminho}\nVer a mudança no chat`}
-      onClick={() => irAo(a.evento)}
+    <button key={a.caminho} className="cv-arq" title={`${a.caminho}\nVer o que mudou`}
+      onClick={() => setVendo({ tarefa: -1, arquivo: inteiro(a.caminho, c.cwd), consolidado: a.consolidado })}
       onContextMenu={menuDe(() => [
+        { rotulo: "Ver o que mudou", ao: () => setVendo({ tarefa: -1, arquivo: inteiro(a.caminho, c.cwd), consolidado: a.consolidado }) },
         { rotulo: "Ver a mudança no chat", ao: () => irAo(a.evento) },
         !!a.volta && { rotulo: "Desfazer o que o agente mudou", icone: <Undo2 size={14} />, ao: () => pedirDesfazer(mandar, [a.caminho], { caminho: a.caminho }) },
       ])}>
@@ -2364,7 +2609,23 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
     <PendenciasDaConversa.Provider value={pendencias}>
     <div className={`cv-tela${largo ? " largo" : ""}${listaAberta && !listaCabe ? " por-cima" : ""}`} ref={janela}>
       {listaAberta && !listaCabe && <div className="cv-veu" onClick={() => setListaPorCima(false)} />}
-      {listaAberta && <Lista meta={meta} ir={irPara} esconder={() => mostrarLista(false)} largura={lEsq} arrastar={arrastarEsq(1)} versao={versaoLista} />}
+      {listaAberta && (
+        <Lista
+          meta={meta}
+          ir={irPara}
+          abrirEmNovaAba={abrirEmNovaAba}
+          abrirAoLado={abrirAoLado}
+          esconder={() => mostrarLista(false)}
+          largura={lEsq}
+          arrastar={arrastarEsq(1)}
+          versao={versaoLista}
+          visivel={visivel}
+          conversasEmCache={conversasEmCache}
+          atividadesEmCache={atividadesEmCache}
+          aoEncerrarSessao={aoEncerrarSessao}
+          aoRemoverDoCache={aoRemoverDoCache}
+        />
+      )}
       <div className="cv-meio">
         <section className="cv-chat">
           <header className="cv-cab">

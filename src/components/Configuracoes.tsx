@@ -1,6 +1,8 @@
-import { useEffect, useState } from "react";
-import { Activity, Check, Copy, FileCode, FolderOpen, FolderPlus, Keyboard, Languages, Info, LayoutPanelLeft, MessageSquare, Mic, Package, Palette, Pencil, Plug, Plus, RefreshCw, Shapes, SquareTerminal, Timer, Waypoints, X, Bell } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Activity, AlertTriangle, Check, Copy, FileCode, FolderOpen, FolderPlus, Keyboard, Languages, Info, LayoutPanelLeft, MessageSquare, Mic, Package, Palette, Pencil, Plug, Plus, RefreshCw, Search, Shapes, SquareTerminal, Timer, Waypoints, X, Bell } from "lucide-react";
 import { abrirNoNavegador, Agente, api, Bancada, Bancadas, Esquema, Integracoes, Preferencias, TemaArquivo, AgenteCli, UsoAgente } from "../api";
+import { buscarConfig, normalizarTexto, type ResultadoBuscaConfig } from "../buscaConfig";
+import { abrirArquivo } from "./conversa/Markdown";
 import { SecaoAutomacao, SecaoGeral } from "./Automacao";
 import { SecaoDesempenho } from "./desempenho/Config";
 import { SecaoHooks, SecaoNotificacoes } from "./Avisos";
@@ -49,13 +51,15 @@ function slug(s: string) {
 }
 
 export function Configuracoes({
-  inicial = "aparencia", tema, temas, recarregarTemas, setTema, esquema, irTipo, aoMudarEsquema, aoFechar, aoTrocarBancada, prefs, mudarPrefs, bancada,
+  inicial = "aparencia", tema, temas, recarregarTemas, setTema, esquema, irTipo, aoMudarEsquema, aoFechar, aoTrocarBancada, prefs, mudarPrefs, bancada, configCaminho, recarregarConfig,
 }: {
   inicial?: Secao;
   /** a bancada aberta (para as configurações dela) */
   bancada: Bancada | null;
   prefs: Preferencias | null;
   mudarPrefs: (d: Partial<Preferencias>) => void;
+  configCaminho?: string | null;
+  recarregarConfig?: () => Promise<{ preferencias: Preferencias; caminho: string }>;
   esquema: Esquema;
   irTipo: (id: number) => void;
   aoMudarEsquema: () => Promise<void>;
@@ -67,16 +71,120 @@ export function Configuracoes({
   aoTrocarBancada: () => void;
 }) {
   const [secao, setSecao] = useState<Secao>(inicial);
+  const [busca, setBusca] = useState("");
+  const [selecionado, setSelecionado] = useState(0);
+  const [destaque, setDestaque] = useState<{ secao: Secao; alvo: string; vez: number } | null>(null);
+  const [caminhoLocal, setCaminhoLocal] = useState<string | null>(configCaminho ?? null);
+  const [recarregando, setRecarregando] = useState(false);
+  const [erroToml, setErroToml] = useState<string | null>(null);
+  const buscaRef = useRef<HTMLInputElement>(null);
+  const corpoRef = useRef<HTMLElement>(null);
+
   const daBancada = inicial === "bancada" || inicial === "tipos";
+  const escopo = daBancada ? "bancada" : "app";
+  const caminho = configCaminho ?? caminhoLocal;
+
+  useEffect(() => {
+    if (configCaminho) setCaminhoLocal(configCaminho);
+    else if (!daBancada) api.configInfo().then((r) => setCaminhoLocal(r.caminho)).catch(() => {});
+  }, [configCaminho, daBancada]);
+
+  const resultados = useMemo(() => buscarConfig(busca, escopo), [busca, escopo]);
+  useEffect(() => { setSelecionado(0); }, [busca]);
+
   const item = (id: Secao, icone: React.ReactNode, nome: string) => (
-    <button className={secao === id ? "ativo" : ""} onClick={() => setSecao(id)}>{icone} {nome}</button>
+    <button
+      className={!busca.trim() && secao === id ? "ativo" : ""}
+      onClick={() => { setBusca(""); setSecao(id); }}
+    >
+      {icone} {nome}
+    </button>
   );
 
   useEffect(() => {
-    const f = (e: KeyboardEvent) => e.key === "Escape" && aoFechar();
+    const f = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (busca.trim()) {
+        e.preventDefault();
+        setBusca("");
+        buscaRef.current?.focus();
+      } else {
+        aoFechar();
+      }
+    };
     window.addEventListener("keydown", f);
     return () => window.removeEventListener("keydown", f);
-  }, [aoFechar]);
+  }, [aoFechar, busca]);
+
+  const irParaResultado = (r: ResultadoBuscaConfig) => {
+    setBusca("");
+    setSecao(r.secao);
+    setDestaque({ secao: r.secao, alvo: r.alvo ?? r.titulo, vez: Date.now() });
+  };
+
+  useEffect(() => {
+    if (!destaque || destaque.secao !== secao || busca.trim()) return;
+    const alvoNorm = normalizarTexto(destaque.alvo);
+    let timerLimpar: number | undefined;
+    const aplicar = () => {
+      const raiz = corpoRef.current;
+      if (!raiz) return false;
+      const candidatos = Array.from(raiz.querySelectorAll<HTMLElement>("h4, h3, strong, .linha-config, .auto-bloco, label"));
+      const achado = candidatos.find((el) => normalizarTexto(el.textContent ?? "").includes(alvoNorm));
+      const el = achado?.closest<HTMLElement>(".auto-bloco, .linha-config") ?? achado;
+      if (!el) return false;
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      el.classList.remove("config-destaque");
+      void el.offsetWidth;
+      el.classList.add("config-destaque");
+      timerLimpar = window.setTimeout(() => el.classList.remove("config-destaque"), 2000);
+      return true;
+    };
+    const raf = requestAnimationFrame(() => {
+      if (!aplicar()) {
+        // seções assíncronas podem montar o conteúdo logo depois
+        window.setTimeout(aplicar, 180);
+      }
+    });
+    return () => {
+      cancelAnimationFrame(raf);
+      if (timerLimpar) window.clearTimeout(timerLimpar);
+    };
+  }, [destaque, secao, busca]);
+
+  const abrirConfigToml = async () => {
+    let arq = caminho;
+    if (!arq) {
+      try {
+        const info = await api.configInfo();
+        arq = info.caminho;
+        setCaminhoLocal(arq);
+      } catch (e) {
+        falhou(e);
+        return;
+      }
+    }
+    abrirArquivo(arq);
+    aoFechar();
+  };
+
+  const recarregarDoArquivo = async () => {
+    setRecarregando(true);
+    setErroToml(null);
+    try {
+      if (recarregarConfig) {
+        await recarregarConfig();
+      } else {
+        await api.recarregarPreferencias();
+      }
+      avisar("config.toml recarregado e validado.");
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setErroToml(msg);
+    } finally {
+      setRecarregando(false);
+    }
+  };
 
   return (
     <div className="modal-fundo" onMouseDown={(e) => e.target === e.currentTarget && aoFechar()}>
@@ -110,95 +218,210 @@ export function Configuracoes({
             </>
           )}
         </nav>
-        <section className="config-corpo">
-          <button className="btn-icone fechar" onClick={aoFechar} title="Fechar (Esc)"><X size={17} /></button>
-          {secao === "aparencia" && (
-            <SecaoAparencia tema={tema} temas={temas} setTema={setTema} recarregar={recarregarTemas} zoom={prefs?.zoom ?? 100} setZoom={(z) => mudarPrefs({ zoom: z })}
-              graficos={prefs?.graficos} setGraficos={(g) => mudarPrefs({ graficos: g })} />
-          )}
-          {secao === "geral" && (
-            <>
-              {prefs && <SecaoGeral prefs={prefs} mudar={mudarPrefs} />}
-              <h3>Idioma</h3>
-              <p className="dica">Por enquanto só português. Quando houver outros, aparecem aqui.</p>
-              <select className="campo" style={{ maxWidth: 260 }} value="pt-BR" disabled>
-                <option value="pt-BR">Português (Brasil)</option>
-              </select>
-            </>
-          )}
-          {secao === "bancadas" && <SecaoBancadas aoTrocar={aoTrocarBancada} />}
-          {secao === "bancada" && bancada && <SecaoEstaBancada bancada={bancada} aoFechar={aoFechar} />}
-          {secao === "integracoes" && <><SecaoIntegracoes /><SecaoHooks /></>}
-          {secao === "mcps" && <McpsAgentes aoFechar={aoFechar} />}
-          {secao === "notificacoes" && <SecaoNotificacoes />}
-          {secao === "ditado" && <SecaoDitado />}
-          {secao === "conversa" && prefs && <SecaoConversa prefs={prefs} mudar={mudarPrefs} />}
-          {secao === "orquestrador" && prefs && <SecaoOrquestrador prefs={prefs} mudar={mudarPrefs} />}
-          {secao === "painel" && prefs && <SecaoPainelPadrao prefs={prefs} mudar={mudarPrefs} />}
-          {secao === "atalhos" && prefs && <SecaoAtalhos prefs={prefs} mudar={mudarPrefs} />}
-          {secao === "automacao" && prefs && <SecaoAutomacao prefs={prefs} mudar={mudarPrefs} />}
-          {secao === "desempenho" && prefs && <SecaoDesempenho prefs={prefs} mudar={mudarPrefs} aoFechar={aoFechar} />}
-          {secao === "sobre" && (
-            <>
-              <h3>Sobre o atelier</h3>
-              <div className="sobre">
-                <Marca />
-                <div>
-                  <div className="sobre-nome">atelier <span className="tag cor-blue">versão {__VERSAO__}</span></div>
-                  <p className="dica" style={{ margin: "4px 0 0" }}>Gestão pessoal sob medida, com controle total para agentes de IA pelo MCP.</p>
-                </div>
-              </div>
-              <div style={{ display: "flex", gap: 8, marginTop: 14, flexWrap: "wrap" }}>
-                <button className="btn primario" onClick={procurarAtualizacao}>Procurar versão nova agora</button>
-                <button className="btn" onClick={() => abrirFora("https://github.com/dunebuddy/atelier/releases")}>O que mudou em cada versão</button>
-                <button className="btn" onClick={() => abrirFora("https://github.com/dunebuddy/atelier")}>Código no GitHub</button>
-              </div>
-              <p className="dica" style={{ marginTop: 14 }}>
-                O aviso automático de versão nova liga e desliga em Automação. As versões saem em github.com/dunebuddy/atelier/releases.
-              </p>
-            </>
-          )}
-          {secao === "automacao" && prefs && (
-            <>
-              <h4 style={{ marginTop: 22 }}>Atualização</h4>
-              <label className="menu-item" style={{ cursor: "pointer", paddingLeft: 0 }}>
-                <input type="checkbox" checked={prefs.atualizacao?.avisar ?? true} style={{ accentColor: "var(--acento)" }}
-                  onChange={(e) => mudarPrefs({ atualizacao: { avisar: e.target.checked } })} />
-                Ao abrir, ver se tem versão nova e avisar (só instala se você mandar)
-              </label>
-              <button className="btn" onClick={procurarAtualizacao}>Procurar versão nova agora</button>
-              <p className="dica">Versão instalada: {__VERSAO__}. As versões saem em github.com/dunebuddy/atelier/releases.</p>
-            </>
-          )}
-          {secao === "editor" && prefs && (
-            <>
-              <h3>Editor de arquivos</h3>
-              <p className="dica">Vale para os arquivos abertos no painel da direita (texto, código, Markdown, HTML).</p>
-              <h4>Salvar automaticamente</h4>
-              <div className="inicio-bancada">
-                {([
-                  ["desligado", "Desligado", "Você salva com Ctrl+S ou no botão Salvar."],
-                  ["atraso", "Depois de uma pausa", "Salva sozinho quando você para de digitar."],
-                  ["foco", "Ao sair do arquivo", "Salva quando o foco sai do editor (clicar em outro lugar, trocar de janela)."],
-                ] as const).map(([id, nome, dica]) => (
-                  <label key={id} className={prefs.editor.auto_salvar === id ? "ligado" : ""}>
-                    <input type="radio" checked={prefs.editor.auto_salvar === id} onChange={() => mudarPrefs({ editor: { ...prefs.editor, auto_salvar: id } })} />
-                    <strong>{nome}</strong>
-                    <small>{dica}</small>
-                  </label>
-                ))}
-              </div>
-              {prefs.editor.auto_salvar === "atraso" && (
-                <div className="auto-campos" style={{ marginTop: 10 }}>
-                  <label>Pausa de <input type="number" min={200} step={100} value={prefs.editor.atraso_ms} onChange={(e) => mudarPrefs({ editor: { ...prefs.editor, atraso_ms: Math.max(200, Number(e.target.value) || 1000) } })} /> ms</label>
-                </div>
+        <div className="config-direita">
+          <header className="config-topo">
+            <div className="config-busca">
+              <Search size={14} className="config-busca-icone" />
+              <input
+                ref={buscaRef}
+                type="text"
+                aria-label="Buscar nas configurações"
+                placeholder={daBancada ? "Buscar nesta bancada…" : "Buscar nas configurações…"}
+                value={busca}
+                onChange={(e) => setBusca(e.target.value)}
+                onKeyDown={(e) => {
+                  if (!busca.trim() || resultados.length === 0) return;
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setSelecionado((i) => (i + 1) % resultados.length);
+                  } else if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setSelecionado((i) => (i - 1 + resultados.length) % resultados.length);
+                  } else if (e.key === "Enter") {
+                    e.preventDefault();
+                    const alvo = resultados[selecionado] ?? resultados[0];
+                    if (alvo) irParaResultado(alvo);
+                  }
+                }}
+              />
+              {busca && (
+                <button
+                  type="button"
+                  className="config-busca-limpar"
+                  title="Limpar busca (Esc)"
+                  aria-label="Limpar busca"
+                  onClick={() => { setBusca(""); buscaRef.current?.focus(); }}
+                >
+                  <X size={13} />
+                </button>
               )}
-              <p className="dica" style={{ marginTop: 16 }}>Se o arquivo mudar fora daqui (o agente editou) enquanto você tem mudanças, nada é salvo por cima: o painel avisa.</p>
-            </>
+            </div>
+            {!daBancada && (
+              <div className="config-topo-acoes">
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={abrirConfigToml}
+                  title={caminho ? `Abrir ${caminho} no atelier` : "Abrir config.toml no atelier"}
+                >
+                  <FileCode size={14} /> Abrir config.toml
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={recarregarDoArquivo}
+                  disabled={recarregando}
+                  title="Recarregar e validar config.toml do disco"
+                >
+                  <RefreshCw size={14} className={recarregando ? "girando" : ""} /> Recarregar do arquivo
+                </button>
+              </div>
+            )}
+            <button type="button" className="btn-icone" onClick={aoFechar} title="Fechar (Esc)" aria-label="Fechar">
+              <X size={17} />
+            </button>
+          </header>
+          {erroToml && (
+            <div className="config-erro-toml" role="alert">
+              <AlertTriangle size={16} />
+              <div className="config-erro-toml-texto">
+                <strong>Não foi possível recarregar o config.toml</strong>
+                <span>{erroToml}</span>
+              </div>
+              <button type="button" className="btn" onClick={abrirConfigToml}>Abrir config.toml</button>
+              <button type="button" className="btn-icone" title="Fechar aviso" onClick={() => setErroToml(null)}><X size={14} /></button>
+            </div>
           )}
-          {secao === "terminal" && <SecaoTerminal />}
-          {secao === "tipos" && <SecaoTipos esquema={esquema} irTipo={irTipo} aoMudarEsquema={aoMudarEsquema} />}
-        </section>
+          <section className="config-corpo" ref={corpoRef}>
+            {busca.trim() ? (
+              <div className="config-resultados">
+                <div className="config-resultados-cabeca">
+                  {resultados.length > 0
+                    ? `${resultados.length} ${resultados.length === 1 ? "resultado" : "resultados"} para “${busca.trim()}”`
+                    : `Nenhum resultado para “${busca.trim()}”`}
+                </div>
+                {resultados.length > 0 ? (
+                  <div className="config-resultados-lista" role="listbox" aria-label="Resultados da busca nas configurações">
+                    {resultados.map((r, i) => (
+                      <button
+                        key={r.id}
+                        type="button"
+                        role="option"
+                        aria-selected={i === selecionado}
+                        className={`config-resultado${i === selecionado ? " ativo" : ""}`}
+                        onMouseEnter={() => setSelecionado(i)}
+                        onClick={() => irParaResultado(r)}
+                      >
+                        <div className="config-resultado-topo">
+                          <strong>{r.titulo}</strong>
+                          <span className="config-resultado-secao">{r.secaoNome}</span>
+                        </div>
+                        <span className="config-resultado-desc">{r.descricao}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="config-vazio">
+                    <p>Nenhuma configuração encontrada para “{busca.trim()}”.</p>
+                    <p className="dica">
+                      Tente outra palavra, como <code>fonte</code>, <code>tema</code>, <code>atalho</code>,{" "}
+                      <code>microfone</code>, <code>tempo</code>, <code>mcp</code> ou <code>orquestrador</code>.
+                    </p>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <>
+                {secao === "aparencia" && (
+                  <SecaoAparencia tema={tema} temas={temas} setTema={setTema} recarregar={recarregarTemas} zoom={prefs?.zoom ?? 100} setZoom={(z) => mudarPrefs({ zoom: z })}
+                    graficos={prefs?.graficos} setGraficos={(g) => mudarPrefs({ graficos: g })} />
+                )}
+                {secao === "geral" && (
+                  <>
+                    {prefs && <SecaoGeral prefs={prefs} mudar={mudarPrefs} />}
+                    <h3>Idioma</h3>
+                    <p className="dica">Por enquanto só português. Quando houver outros, aparecem aqui.</p>
+                    <select className="campo" style={{ maxWidth: 260 }} value="pt-BR" disabled>
+                      <option value="pt-BR">Português (Brasil)</option>
+                    </select>
+                  </>
+                )}
+                {secao === "bancadas" && <SecaoBancadas aoTrocar={aoTrocarBancada} aoAbrirConfig={abrirConfigToml} />}
+                {secao === "bancada" && bancada && <SecaoEstaBancada bancada={bancada} aoFechar={aoFechar} />}
+                {secao === "integracoes" && <><SecaoIntegracoes /><SecaoHooks /></>}
+                {secao === "mcps" && <McpsAgentes aoFechar={aoFechar} />}
+                {secao === "notificacoes" && <SecaoNotificacoes />}
+                {secao === "ditado" && <SecaoDitado />}
+                {secao === "conversa" && prefs && <SecaoConversa prefs={prefs} mudar={mudarPrefs} />}
+                {secao === "orquestrador" && prefs && <SecaoOrquestrador prefs={prefs} mudar={mudarPrefs} />}
+                {secao === "painel" && prefs && <SecaoPainelPadrao prefs={prefs} mudar={mudarPrefs} />}
+                {secao === "atalhos" && prefs && <SecaoAtalhos prefs={prefs} mudar={mudarPrefs} />}
+                {secao === "automacao" && prefs && <SecaoAutomacao prefs={prefs} mudar={mudarPrefs} />}
+                {secao === "desempenho" && prefs && <SecaoDesempenho prefs={prefs} mudar={mudarPrefs} aoFechar={aoFechar} />}
+                {secao === "sobre" && (
+                  <>
+                    <h3>Sobre o atelier</h3>
+                    <div className="sobre">
+                      <Marca />
+                      <div>
+                        <div className="sobre-nome">atelier <span className="tag cor-blue">versão {__VERSAO__}</span></div>
+                        <p className="dica" style={{ margin: "4px 0 0" }}>Gestão pessoal sob medida, com controle total para agentes de IA pelo MCP.</p>
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", gap: 8, marginTop: 14, flexWrap: "wrap" }}>
+                      <button className="btn primario" onClick={procurarAtualizacao}>Procurar versão nova agora</button>
+                      <button className="btn" onClick={() => abrirFora("https://github.com/dunebuddy/atelier/releases")}>O que mudou em cada versão</button>
+                      <button className="btn" onClick={() => abrirFora("https://github.com/dunebuddy/atelier")}>Código no GitHub</button>
+                    </div>
+                    <p className="dica" style={{ marginTop: 14 }}>
+                      O aviso automático de versão nova liga e desliga em Automação. As versões saem em github.com/dunebuddy/atelier/releases.
+                    </p>
+                  </>
+                )}
+                {secao === "automacao" && prefs && (
+                  <>
+                    <h4 style={{ marginTop: 22 }}>Atualização</h4>
+                    <label className="menu-item" style={{ cursor: "pointer", paddingLeft: 0 }}>
+                      <input type="checkbox" checked={prefs.atualizacao?.avisar ?? true} style={{ accentColor: "var(--acento)" }}
+                        onChange={(e) => mudarPrefs({ atualizacao: { avisar: e.target.checked } })} />
+                      Ao abrir, ver se tem versão nova e avisar (só instala se você mandar)
+                    </label>
+                    <button className="btn" onClick={procurarAtualizacao}>Procurar versão nova agora</button>
+                    <p className="dica">Versão instalada: {__VERSAO__}. As versões saem em github.com/dunebuddy/atelier/releases.</p>
+                  </>
+                )}
+                {secao === "editor" && prefs && (
+                  <>
+                    <h3>Editor de arquivos</h3>
+                    <p className="dica">Vale para os arquivos abertos no painel da direita (texto, código, Markdown, HTML).</p>
+                    <h4>Salvar automaticamente</h4>
+                    <div className="inicio-bancada">
+                      {([
+                        ["desligado", "Desligado", "Você salva com Ctrl+S ou no botão Salvar."],
+                        ["atraso", "Depois de uma pausa", "Salva sozinho quando você para de digitar."],
+                        ["foco", "Ao sair do arquivo", "Salva quando o foco sai do editor (clicar em outro lugar, trocar de janela)."],
+                      ] as const).map(([id, nome, dica]) => (
+                        <label key={id} className={prefs.editor.auto_salvar === id ? "ligado" : ""}>
+                          <input type="radio" checked={prefs.editor.auto_salvar === id} onChange={() => mudarPrefs({ editor: { ...prefs.editor, auto_salvar: id } })} />
+                          <strong>{nome}</strong>
+                          <small>{dica}</small>
+                        </label>
+                      ))}
+                    </div>
+                    {prefs.editor.auto_salvar === "atraso" && (
+                      <div className="auto-campos" style={{ marginTop: 10 }}>
+                        <label>Pausa de <input type="number" min={200} step={100} value={prefs.editor.atraso_ms} onChange={(e) => mudarPrefs({ editor: { ...prefs.editor, atraso_ms: Math.max(200, Number(e.target.value) || 1000) } })} /> ms</label>
+                      </div>
+                    )}
+                    <p className="dica" style={{ marginTop: 16 }}>Se o arquivo mudar fora daqui (o agente editou) enquanto você tem mudanças, nada é salvo por cima: o painel avisa.</p>
+                  </>
+                )}
+                {secao === "terminal" && <SecaoTerminal />}
+                {secao === "tipos" && <SecaoTipos esquema={esquema} irTipo={irTipo} aoMudarEsquema={aoMudarEsquema} />}
+              </>
+            )}
+          </section>
+        </div>
       </div>
     </div>
   );
@@ -285,7 +508,7 @@ function SecaoEstaBancada({ bancada, aoFechar }: { bancada: Bancada; aoFechar: (
   );
 }
 
-function SecaoBancadas({ aoTrocar }: { aoTrocar: () => void }) {
+function SecaoBancadas({ aoTrocar, aoAbrirConfig }: { aoTrocar: () => void; aoAbrirConfig: () => void }) {
   const [dados, setDados] = useState<Bancadas | null>(null);
   const [renomeando, setRenomeando] = useState<string | null>(null);
   const [nome, setNome] = useState("");
@@ -418,9 +641,12 @@ function SecaoBancadas({ aoTrocar }: { aoTrocar: () => void }) {
         </div>
       </div>
 
-      <p className="dica" style={{ marginTop: 22 }}>
-        Configuração geral em <code>{dados.pasta_atelier}{sep}config.toml</code>
-      </p>
+      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 22 }}>
+        <p className="dica" style={{ margin: 0 }}>
+          Configuração geral em <code>{dados.pasta_atelier}{sep}config.toml</code>
+        </p>
+        <button type="button" className="btn" onClick={aoAbrirConfig}><FileCode size={14} /> Abrir config.toml</button>
+      </div>
     </>
   );
 }

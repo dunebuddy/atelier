@@ -1166,8 +1166,11 @@ impl Ator {
                     `como_mostrar` antes do primeiro uso. `atualizar` muda um já mostrado (progresso, números novos). Nunca desenhe \
                     gráfico ou tabela com caracteres, nem gere um arquivo HTML só para mostrar isso.\n\
                     \x20 - `perguntar`: toda decisão que depende do Paulo, com as opções (ou texto livre); não deixe a pergunta perdida no \
-                    meio do texto. Mais de uma decisão: todas numa chamada só (`perguntas`), e ele responde passo a passo. Antes de chamar, explique numa mensagem o que o Paulo precisa saber para decidir (ele pode não ter lido o \
-                    que veio antes); a pergunta tem de se entender sozinha. Retorna na hora; a resposta dele chega como a próxima mensagem. Depois de perguntar, encerre o turno.\n\
+                    meio do texto. Mais de uma decisão: todas numa chamada só (`perguntas`), e ele responde passo a passo. O chat desenha \
+                    cada evento na ordem exata em que ele chega: escreva o contexto de que o Paulo precisa para decidir antes da chamada de \
+                    `perguntar` (no mesmo passo, antes de chamar a ferramenta — nunca depois do retorno, senão o cartão da pergunta aparece \
+                    em cima da explicação); a pergunta tem de se entender sozinha. Retorna na hora; a resposta dele chega como a próxima \
+                    mensagem. Depois que `perguntar` retornar, encerre o turno sem escrever mais texto abaixo do cartão.\n\
                     \x20 - `conversas`, `ler_conversa`, `buscar_conversas`: as outras conversas da árvore deste workspace (documento pai, \
                     filhos, irmãos). Consulte quando o Paulo citar algo que foi conversado antes.\n\
                     \x20 - Chat (`chat`, `falar`): os outros agentes do atelier, cada um com o próprio trabalho. O endereço é bancada/número.\n\
@@ -2936,14 +2939,54 @@ pub async fn preparar(Path(id): Path<String>) -> R {
 }
 
 /// `GET /api/conversas/importaveis?agente=`: as sessões que o agente guardou (de qualquer pasta), para importar.
-pub async fn importaveis(State(b): State<Banco>, Query(q): Query<HashMap<String, String>>) -> R {
-    let banc = bancada_de(&b)?;
+pub async fn importaveis(State(b): State<Banco>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let erro_agente = |agente: &str, cru: &str| {
+        let a = erros::explicar(Quando::ListarImportaveis, agente, cru);
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "erro": a.texto,
+                "detalhes": a.detalhes,
+                "reparar_codex": a.reparar_codex,
+                "codex_npm": a.codex_npm,
+            })),
+        )
+            .into_response()
+    };
+    let banc = match bancada_de(&b) {
+        Ok(x) => x,
+        Err(e) => return e.into_response(),
+    };
     let agente = q.get("agente").cloned().unwrap_or_default();
-    let l = agentes::lancamento(&agente, false, std::path::Path::new(&banc.caminho)).map_err(Erro::Invalido)?;
-    let (c, _rx) = Cliente::abrir(&l).map_err(Erro::Invalido)?;
-    let ini = match acp::iniciar(&c).await { Ok(i) => i, Err(e) => return Err(Erro::Invalido(format!("{e}\n{}", c.ultimo_erro().await))) };
+    let l = match agentes::lancamento(&agente, false, std::path::Path::new(&banc.caminho)) {
+        Ok(x) => x,
+        Err(e) => return erro_agente(&agente, &e),
+    };
+    let (c, _rx) = match Cliente::abrir(&l) {
+        Ok(x) => x,
+        Err(e) => return erro_agente(&agente, &e),
+    };
+    let ini = match acp::iniciar(&c).await {
+        Ok(i) => i,
+        Err(e) => {
+            let u = c.ultimo_erro().await;
+            c.encerrar();
+            let cru = if u.is_empty() { e } else { format!("{e}\n{u}") };
+            return erro_agente(&agente, &cru);
+        }
+    };
     if ini["agentCapabilities"]["sessionCapabilities"].get("list").is_none() {
-        return Err(Erro::Invalido(format!("o {} não sabe listar as sessões", agentes::nome(&agente))));
+        c.encerrar();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "erro": format!("O {} não sabe listar as sessões para importar.", agentes::nome(&agente)),
+                "detalhes": Value::Null,
+                "reparar_codex": false,
+                "codex_npm": false,
+            })),
+        )
+            .into_response();
     }
     let mut sessoes = vec![];
     let mut cursor: Option<String> = None;
@@ -2952,7 +2995,15 @@ pub async fn importaveis(State(b): State<Banco>, Query(q): Query<HashMap<String,
         if let Some(cu) = &cursor {
             p["cursor"] = json!(cu);
         }
-        let r = c.pedir("session/list", p, 60).await.map_err(Erro::Invalido)?;
+        let r = match c.pedir("session/list", p, 60).await {
+            Ok(r) => r,
+            Err(e) => {
+                let u = c.ultimo_erro().await;
+                c.encerrar();
+                let cru = if u.is_empty() { e } else { format!("{e}\n{u}") };
+                return erro_agente(&agente, &cru);
+            }
+        };
         sessoes.extend(r["sessions"].as_array().cloned().unwrap_or_default());
         cursor = r["nextCursor"].as_str().map(String::from);
         if cursor.is_none() || sessoes.len() >= 1000 {
@@ -2962,13 +3013,17 @@ pub async fn importaveis(State(b): State<Banco>, Query(q): Query<HashMap<String,
     c.encerrar();
     // as que já foram importadas (para a tela marcar)
     let caminho = banc.caminho.clone();
-    let ja: Vec<String> = bloqueando(move || {
+    let ja: Vec<String> = match bloqueando(move || {
         let conn = conexao(&caminho)?;
         let mut st = conn.prepare("SELECT json_extract(estado, '$.importada.sessao') FROM conversas WHERE json_extract(estado, '$.importada.sessao') IS NOT NULL")?;
         let v = st.query_map([], |r| r.get::<_, String>(0))?.filter_map(|x| x.ok()).collect();
         Ok(v)
     })
-    .await?;
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
     let l: Vec<Value> = sessoes
         .into_iter()
         .map(|s| {
@@ -2976,7 +3031,23 @@ pub async fn importaveis(State(b): State<Banco>, Query(q): Query<HashMap<String,
             json!({ "sessao": id, "titulo": s["title"], "cwd": s["cwd"], "atualizada": s["updatedAt"], "importada": ja.contains(&id) })
         })
         .collect();
-    Ok(Json(json!(l)))
+    Json(json!(l)).into_response()
+}
+
+/// `POST /api/conversas/codex/guardar-bancos`: move (nunca apaga) os arquivos `.sqlite*` de `~/.codex` (ou `$CODEX_HOME`)
+/// para uma subpasta datada `backup-sqlite-YYYYMMDD-HHMMSS`.
+pub async fn guardar_bancos_codex() -> R {
+    let r = tokio::task::spawn_blocking(erros::guardar_bancos_codex)
+        .await
+        .map_err(|e| Erro::Invalido(e.to_string()))?
+        .map_err(Erro::Invalido)?;
+    Ok(Json(json!({
+        "movidos": r.movidos,
+        "pasta": r.pasta_backup.map(|p| p.to_string_lossy().into_owned()),
+        "arquivos": r.arquivos,
+        "mensagem": r.mensagem,
+        "codex_npm": r.codex_npm,
+    })))
 }
 
 /// `POST /api/conversas/importar { agente, sessao, cwd, titulo, item_id }`: vira uma conversa do atelier; o

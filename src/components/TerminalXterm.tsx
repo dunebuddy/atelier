@@ -11,6 +11,7 @@ import { colarEspecial, imagemEscondida } from "../colar";
 import { fonteEmbutidaPronta, lerFonteTerminal, pilhaDeFontes } from "../fonteTerminal";
 import { abrirLinkDoTerminal } from "../linkTerminal";
 import { falhou } from "../ui";
+import { descreverDestino, elementoAVista, registrarEditorDitado } from "../ditadoAlvo";
 import { colar, itensDoLink, menuDe } from "../menuContexto";
 import { abrirNoNavegador } from "./Site";
 
@@ -129,6 +130,23 @@ export function TerminalXterm({ aba, visivel }: { aba: Aba; visivel: boolean; ao
       if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: "i", d: navigator.userAgent.includes("Windows") ? "\x1bv" : "\x16" }));
     };
     const caixaAtual = caixa.current!;
+    const soltarDitado = registrarEditorDitado(caixaAtual, {
+      capturar: () => ({
+        elemento: caixaAtual,
+        destino: aba.titulo || descreverDestino(caixaAtual),
+        envia: false,
+        vivo: () => !morto && caixaAtual.isConnected && ws.readyState === WebSocket.OPEN,
+        aVista: () => elementoAVista(caixaAtual),
+        inserir: (t) => {
+          if (morto || !caixaAtual.isConnected || ws.readyState !== WebSocket.OPEN) return false;
+          const limpo = t.trim();
+          if (!limpo) return true;
+          term.focus();
+          term.paste(limpo);
+          return true;
+        },
+      }),
+    });
     caixaAtual.addEventListener("paste", colar, true);
     // acento no Linux com o WebKitGTK antigo do AppImage e o teclado do KWin (plasma-keyboard, KDE no Wayland): o
     // acento chega como compositionend SEM compositionstart antes. A tecla (keyCode 229) já manda a letra certa, mas
@@ -205,6 +223,7 @@ export function TerminalXterm({ aba, visivel }: { aba: Aba; visivel: boolean; ao
 
     return () => {
       morto = true;
+      soltarDitado();
       terminal.current = null;
       clearTimeout(espera);
       obs.disconnect();

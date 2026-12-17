@@ -226,6 +226,7 @@ pub fn rotas(banco: Banco) -> Router {
         )
         .route("/api/conversas/agentes", get(crate::conversa::agentes_situacao))
         .route("/api/conversas/agentes/{id}/preparar", post(crate::conversa::preparar))
+        .route("/api/conversas/codex/guardar-bancos", post(crate::conversa::guardar_bancos_codex))
         .route("/api/conversas/importaveis", get(crate::conversa::importaveis))
         .route("/api/conversas/importar", post(crate::conversa::importar))
         .route("/api/conversas/{id}", patch(crate::conversa::mudar).delete(crate::conversa::apagar))
@@ -279,7 +280,9 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/apps", get(|| async { Json(json!(tokio::task::spawn_blocking(crate::apps::listar).await.unwrap_or_default())) }))
         .route("/api/bancadas", get(bancadas).post(criar_bancada).patch(renomear_bancada).delete(remover_bancada))
         .route("/api/bancadas/ativar", post(ativar_bancada))
+        .route("/api/config", get(config_info))
         .route("/api/preferencias", get(preferencias).patch(mudar_preferencias))
+        .route("/api/preferencias/recarregar", post(recarregar_preferencias))
         .route("/api/backup", get(backups).post(backup_agora))
         .route("/api/integracoes", get(|| async { Json(crate::integracoes::listar()) }))
         .route("/api/agentes", get(agentes))
@@ -1716,8 +1719,43 @@ async fn backup_agora(State(b): State<Banco>) -> R {
     Ok(Json(json!({ "caminho": p })))
 }
 
+async fn config_info() -> R {
+    let arq = bancada::arquivo_config();
+    Ok(Json(json!({ "caminho": arq, "existe": arq.exists() })))
+}
+
 async fn preferencias(State(b): State<Banco>) -> R {
     Ok(Json(json!(cfg_de(&b).preferencias)))
+}
+
+async fn recarregar_preferencias(State(b): State<Banco>) -> R {
+    let novo = bancada::carregar_estrito()?;
+    let (preferencias, tel_mudou, orq_mudou, bancadas) = {
+        let mut cfg = cfg_de(&b);
+        let j_antes = cfg.preferencias.janela.clone();
+        let j_depois = &novo.preferencias.janela;
+        if (j_depois.iniciar_com_sistema, j_depois.iniciar_escondido) != (j_antes.iniciar_com_sistema, j_antes.iniciar_escondido) {
+            crate::arvore::iniciar_com_sistema(j_depois.iniciar_com_sistema, j_depois.iniciar_escondido).map_err(Erro::Invalido)?;
+        }
+        let tel_mudou = serde_json::to_value(&cfg.preferencias.telemetria).ok() != serde_json::to_value(&novo.preferencias.telemetria).ok();
+        let orq_mudou = serde_json::to_value(&cfg.preferencias.orquestrador).ok() != serde_json::to_value(&novo.preferencias.orquestrador).ok();
+        let bancs_mudaram = cfg.bancadas.len() != novo.bancadas.len()
+            || cfg.bancadas.iter().zip(&novo.bancadas).any(|(a, b)| a.nome != b.nome || a.caminho != b.caminho);
+        *cfg = novo;
+        if bancs_mudaram {
+            crate::conversa::chat::bancadas_mudaram();
+        }
+        let bancadas: Vec<String> = cfg.bancadas.iter().map(|x| x.caminho.clone()).collect();
+        (cfg.preferencias.clone(), tel_mudou, orq_mudou, bancadas)
+    };
+    if tel_mudou {
+        let t = preferencias.telemetria.clone();
+        let _ = tokio::task::spawn_blocking(move || crate::telemetria::configurar(&t)).await;
+    }
+    if orq_mudou {
+        tokio::task::spawn_blocking(move || crate::conversa::orquestra::reavaliar(&bancadas));
+    }
+    Ok(Json(json!({ "preferencias": preferencias, "caminho": bancada::arquivo_config() })))
 }
 
 async fn mudar_preferencias(State(b): State<Banco>, Json(d): Json<Value>) -> R {

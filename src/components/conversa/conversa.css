@@ -13,6 +13,10 @@
 
 
 /* a tela inteira: conversas | papo | (tarefas e arquivos) */
+.cv-aba { position: relative; width: 100%; height: 100%; overflow: hidden; }
+.cv-aba-camada { position: absolute; inset: 0; }
+.cv-aba-camada.guardada { clip-path: inset(100%); z-index: -1; pointer-events: none; }
+.cv-aba-camada.guardada :is(.cv-gira, .pontos i, .cv-onda i) { animation-play-state: paused; }
 .cv-tela { height: 100%; min-height: 0; display: flex; background: var(--bg); color: var(--texto); font-size: 14px; overflow: hidden; }
 :where(.cv-tela) button { font: inherit; color: inherit; background: none; border: none; cursor: pointer; }
 :where(.cv-tela) button:disabled { cursor: default; }
@@ -281,11 +285,14 @@
 .cv-aviso.erro { color: var(--t-red); background: color-mix(in srgb, var(--t-red) 10%, transparent); }
 .cv-aviso.aviso { color: var(--t-yellow); background: color-mix(in srgb, var(--t-yellow) 12%, transparent); }
 .cv-aviso.cv-aviso-cartao { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; border-radius: 10px; padding: 8px 12px; }
+.cv-modal-lista .cv-aviso.cv-aviso-cartao { max-width: 100%; align-self: stretch; }
+.cv-aviso-acoes { display: flex; flex-wrap: wrap; gap: 6px; }
 .cv-aviso-cartao details { align-self: stretch; }
 .cv-aviso-cartao summary { cursor: pointer; color: var(--texto-3); }
 .cv-aviso-cartao pre { margin: 6px 0; padding: 8px; max-height: 220px; overflow: auto; border-radius: 8px; background: var(--bg-elev); color: var(--texto-2); font-size: 11.5px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .cv-aviso-botao { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 7px; border: 1px solid var(--borda-forte); background: var(--bg-elev); color: var(--texto); font-size: 12px; }
 .cv-aviso-botao:hover { border-color: var(--acento); }
+.cv-aviso-botao:disabled { opacity: 0.6; cursor: default; }
 
 .cv-componente { margin-left: 29px; display: flex; flex-direction: column; gap: 6px; }
 .cv-permissao-botoes { display: flex; gap: 6px; flex-wrap: wrap; }
@@ -389,7 +396,7 @@
 .cv-turno-rodape button { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 6px; color: var(--texto-2); }
 .cv-turno-rodape button:hover { background: var(--hover); color: var(--texto); }
 .cv-tag-desfeito { font-size: 11px; padding: 0 6px; border-radius: 99px; background: var(--hover); color: var(--texto-3); margin-left: 6px; }
-.cv-desfeito .cv-diff { opacity: .5; text-decoration: line-through; }
+.cv-desfeito .cv-diff, .cv-desfeito .vd { opacity: .5; text-decoration: line-through; }
 .cv-arq-desfazer { display: none; place-items: center; padding: 2px; border-radius: 4px; color: var(--texto-3); }
 .cv-arq:hover .cv-arq-desfazer { display: grid; }
 .cv-arq-desfazer:hover { background: var(--hover); color: var(--texto); }
@@ -580,10 +587,11 @@
 .cv-enviado:hover .quando { display: none; }
 
 /* mudar o título: o lápis aparece com o mouse em cima, na lista (no lugar da hora) e no cabeçalho */
-.cv-renomear { display: grid; place-items: center; flex-shrink: 0; padding: 3px; border-radius: 5px; color: var(--texto-3); }
+.cv-renomear, .cv-encerrar { display: grid; place-items: center; flex-shrink: 0; padding: 3px; border-radius: 5px; color: var(--texto-3); }
 .cv-renomear:hover { background: var(--hover); color: var(--texto); }
-.cv-lista-item .cv-renomear { display: none; margin: -3px 0; }
-.cv-lista-item:hover .cv-renomear { display: grid; }
+.cv-encerrar:hover { background: color-mix(in srgb, var(--t-red) 14%, transparent); color: var(--t-red); }
+.cv-lista-item .cv-renomear, .cv-lista-item .cv-encerrar { display: none; margin: -3px 0; }
+.cv-lista-item:hover .cv-renomear, .cv-lista-item:hover .cv-encerrar { display: grid; }
 .cv-lista-item:hover .quando { display: none; }
 .cv-lista-item.editando { padding: 3px 6px 3px 8px; }
 .cv-lista-item .cv-titulo-campo { flex: 1; min-width: 0; width: 0; font: inherit; font-size: 13px; }

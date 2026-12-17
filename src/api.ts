@@ -350,8 +350,10 @@ export const api = {
   renomearBancada: (caminho: string, nome: string) => req("PATCH", "/bancadas", { caminho, nome }),
   removerBancada: (caminho: string) => req("DELETE", "/bancadas", { caminho }),
 
+  configInfo: () => req<{ caminho: string; existe: boolean }>("GET", "/config"),
   preferencias: () => req<Preferencias>("GET", "/preferencias"),
   mudarPreferencias: (d: Partial<Preferencias>) => req<Preferencias>("PATCH", "/preferencias", d),
+  recarregarPreferencias: () => req<{ preferencias: Preferencias; caminho: string }>("POST", "/preferencias/recarregar"),
 
   temas: () => req<{ pasta: string; temas: TemaArquivo[] }>("GET", "/temas"),
   backups: () => req<{ pasta: string; copias: { nome: string; caminho: string; criado_em: string | null; tamanho: number }[] }>("GET", "/backup"),

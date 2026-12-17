@@ -23,7 +23,7 @@ import { Lixeira } from "./Lixeira";
 import { PaginaItem } from "./PaginaItem";
 import { BotaoTerminal, TerminalJanela } from "./Terminal";
 import { Chat } from "./chat/Chat";
-import { ConversaJanela } from "./conversa/Conversa";
+import { AbaConversa } from "./conversa/AbaConversa";
 import { BotaoConversa } from "./conversa/Botao";
 import { itemDa } from "../workspaces";
 import { estadoDaSessao, pendenciasDe } from "../agentes";
@@ -848,11 +848,27 @@ const Conteudo = memo(function Conteudo({ j, ctx, visivel, mudar }: { j: Janela;
       return <Site url={r.url} />;
     case "conversa":
       return (
-        <ConversaJanela
-          key={r.id}
+        <AbaConversa
+          abaId={j.id}
           id={r.id}
           visivel={visivel}
-          irPara={(id) => mudar((s) => P.substituir(s, j.id, { v: "conversa", id }))}
+          irPara={(id) => mudar((s) => {
+            const outra = P.janelaCom(s, { v: "conversa", id });
+            if (outra && outra.j.id !== j.id) return P.ativar(s, outra.mi, outra.j.id);
+            return P.substituir(s, j.id, { v: "conversa", id });
+          })}
+          abrirEmNovaAba={(id) => mudar((s) => {
+            const outra = P.janelaCom(s, { v: "conversa", id });
+            if (outra) return P.ativar(s, outra.mi, outra.j.id);
+            const mi = P.acharJanela(s, j.id)?.mi ?? s.foco;
+            return P.abrirNova(s, { v: "conversa", id }, mi);
+          })}
+          abrirAoLado={(id) => mudar((s) => {
+            const outra = P.janelaCom(s, { v: "conversa", id });
+            if (outra && outra.j.id !== j.id) return P.ativar(s, outra.mi, outra.j.id);
+            const mi = P.acharJanela(s, j.id)?.mi ?? s.foco;
+            return P.abrirNoOutro(s, { v: "conversa", id }, mi);
+          })}
           rotular={(titulo) => rotular({ titulo, tipo_id: null })}
           fechar={() => mudar((s) => P.fechar(s, j.id))}
         />

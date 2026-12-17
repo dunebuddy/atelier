@@ -1,0 +1,353 @@
+/* VistaDiff: visualização unificada ou lado a lado, números de linha, hunks recolhíveis,
+   realce intra-linha, realce de sintaxe e navegação entre blocos de mudança. */
+
+.vd {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--codigo);
+  border-top: 1px solid var(--borda);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.vd.modal-cheio {
+  flex: 1;
+  border-top: 0;
+  border-radius: 8px;
+  border: 1px solid var(--borda);
+  overflow: hidden;
+}
+
+/* Barra de ferramentas */
+.vd-barra {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: var(--bg-elev);
+  border-bottom: 1px solid var(--borda);
+  font-family: var(--sans, inherit);
+  font-size: 12px;
+  color: var(--texto-2);
+  flex-shrink: 0;
+}
+
+.vd.compacto .vd-barra {
+  padding: 4px 8px;
+  gap: 6px;
+}
+
+.vd-grupo {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: var(--hover);
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--borda);
+}
+
+.vd-modo-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  color: var(--texto-2);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.vd-modo-btn:hover:not(:disabled) {
+  color: var(--texto);
+}
+.vd-modo-btn.ativo {
+  background: var(--bg);
+  color: var(--texto);
+  font-weight: 550;
+  box-shadow: 0 1px 2px rgb(0 0 0 / .08);
+}
+.vd-modo-btn:disabled {
+  opacity: .45;
+  cursor: not-allowed;
+}
+
+.vd-versoes {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--texto-3);
+}
+.vd-versoes select {
+  font: inherit;
+  font-size: 11.5px;
+  color: var(--texto);
+  background: var(--bg);
+  border: 1px solid var(--borda);
+  border-radius: 6px;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+.vd-versoes select:hover {
+  border-color: var(--borda-forte);
+}
+
+.vd-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: auto;
+}
+
+.vd-ind {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--texto-3);
+  padding: 0 4px;
+  white-space: nowrap;
+}
+
+.vd-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  color: var(--texto-2);
+  border: 1px solid transparent;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.vd-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--texto);
+}
+.vd-btn.ativo {
+  background: var(--acento-suave);
+  border-color: color-mix(in srgb, var(--acento) 40%, transparent);
+  color: var(--texto);
+}
+.vd-btn:disabled {
+  opacity: .4;
+  cursor: not-allowed;
+}
+
+.vd-aviso {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 12px;
+  background: color-mix(in srgb, var(--t-yellow) 12%, transparent);
+  border-bottom: 1px solid var(--borda);
+  font-family: var(--sans, inherit);
+  font-size: 12px;
+  color: var(--texto-2);
+  flex-shrink: 0;
+}
+.vd-aviso svg {
+  flex-shrink: 0;
+  color: var(--t-yellow);
+}
+
+/* Área de rolagem única */
+.vd-rolagem {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.vd-vazio {
+  padding: 14px 12px;
+  font-family: var(--sans, inherit);
+  font-size: 12.5px;
+  color: var(--texto-3);
+  margin: 0;
+}
+
+/* Tabela do diff (unificado e lado a lado compartilham a mesma estrutura) */
+.vd-tabela {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.vd-tabela.sem-quebra {
+  table-layout: auto;
+}
+
+.vd-tabela td {
+  padding: 0;
+  vertical-align: top;
+}
+
+/* Colunas de número de linha */
+.vd-num {
+  width: 44px;
+  min-width: 44px;
+  max-width: 44px;
+  padding: 0 8px 0 6px !important;
+  text-align: right;
+  color: var(--texto-3);
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  border-right: 1px solid color-mix(in srgb, var(--borda) 65%, transparent);
+  background: color-mix(in srgb, var(--bg) 35%, transparent);
+}
+
+.vd-sinal {
+  width: 18px;
+  min-width: 18px;
+  max-width: 18px;
+  text-align: center;
+  user-select: none;
+  color: var(--texto-3);
+}
+
+.vd-cod {
+  padding: 0 12px 0 6px !important;
+  white-space: pre;
+  color: var(--texto);
+}
+
+.vd.quebra .vd-cod {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* Modo lado a lado: duas metades idênticas com divisória central */
+.vd-tabela.vd-lado .vd-col-cod {
+  width: 50%;
+}
+
+.vd-tabela.vd-lado .vd-meio {
+  border-left: 1px solid var(--borda);
+}
+
+/* Cores de adição, remoção e célula vazia (no lado a lado) */
+.vd-mais {
+  background: color-mix(in srgb, var(--t-green) 14%, transparent);
+}
+.vd-mais-num {
+  background: color-mix(in srgb, var(--t-green) 20%, transparent);
+  color: var(--t-green);
+}
+.vd-mais .vd-sinal,
+.vd-sinal.mais {
+  color: var(--t-green);
+  font-weight: 600;
+}
+
+.vd-menos {
+  background: color-mix(in srgb, var(--t-red) 14%, transparent);
+}
+.vd-menos-num {
+  background: color-mix(in srgb, var(--t-red) 20%, transparent);
+  color: var(--t-red);
+}
+.vd-menos .vd-sinal,
+.vd-sinal.menos {
+  color: var(--t-red);
+  font-weight: 600;
+}
+
+.vd-oco {
+  background: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 5px,
+    color-mix(in srgb, var(--borda) 35%, transparent) 5px,
+    color-mix(in srgb, var(--borda) 35%, transparent) 6px
+  );
+}
+
+/* Realce intra-linha */
+.vd-intra {
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 1px;
+}
+.vd-mais .vd-intra {
+  background: color-mix(in srgb, var(--t-green) 34%, transparent);
+}
+.vd-menos .vd-intra {
+  background: color-mix(in srgb, var(--t-red) 34%, transparent);
+}
+
+/* Bloco ativo pela navegação Anterior / Próxima */
+.vd-bloco-ativo > td:first-child {
+  box-shadow: inset 3px 0 0 var(--acento);
+}
+
+/* Trecho igual recolhido */
+.vd-pulo-linha td {
+  padding: 0;
+  border-top: 1px solid color-mix(in srgb, var(--borda) 75%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--borda) 75%, transparent);
+  background: color-mix(in srgb, var(--hover) 70%, transparent);
+}
+
+.vd-pulo-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  padding: 3px 10px;
+  font-family: var(--sans, inherit);
+  font-size: 11.5px;
+  color: var(--texto-3);
+  cursor: pointer;
+}
+.vd-pulo-btn:hover {
+  color: var(--texto);
+  background: var(--hover);
+}
+
+/* Realce de sintaxe (mesma paleta do Codigo.tsx e do editor) */
+.vd .hljs-comment, .vd .hljs-quote { color: var(--texto-3); font-style: italic; }
+.vd .hljs-keyword, .vd .hljs-selector-tag, .vd .hljs-literal { color: var(--t-purple); }
+.vd .hljs-string, .vd .hljs-addition, .vd .hljs-regexp { color: var(--t-green); }
+.vd .hljs-number, .vd .hljs-attr, .vd .hljs-variable { color: var(--t-orange); }
+.vd .hljs-title, .vd .hljs-section { color: var(--t-blue); }
+.vd .hljs-built_in, .vd .hljs-type, .vd .hljs-symbol { color: var(--t-yellow); }
+.vd .hljs-deletion { color: var(--t-red); }
+
+/* Pilha de trechos no fallback não consolidado */
+.vd-trechos {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+  overflow: auto;
+  flex: 1;
+  min-height: 0;
+}
+
+.vd-trecho-caixa {
+  border: 1px solid var(--borda);
+  border-radius: 8px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.vd-trecho-rotulo {
+  padding: 4px 10px;
+  font-family: var(--sans, inherit);
+  font-size: 11px;
+  color: var(--texto-3);
+  background: var(--bg-elev);
+  border-bottom: 1px solid var(--borda);
+}

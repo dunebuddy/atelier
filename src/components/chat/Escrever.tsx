@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, AtSign, Users } from "lucide-react";
 import { falhou, guardar, ler as lerGuardado } from "../../ui";
+import { registrarEnvioDitado } from "../../ditadoAlvo";
 import { SituacaoDoAgente } from "./SituacaoDoAgente";
 import { apiChat, useChat, useNomes } from "./estado";
 import { ler, mesmoNome, procurar, rotuloPara, type Duvida } from "./nomes";
@@ -90,15 +91,31 @@ export function Escrever({ canal, membros }: { canal: Canal; membros: Agente[] }
     escrever(texto.slice(0, inicio) + novo + depois, por.current, o === TODOS ? {} : { [rotulo]: o.id });
   };
   const escolher = (d: Duvida) => { setPerguntando(d.inicio); setSel(null); caixa.current?.focus(); };
-  const mandar = () => {
-    if (!texto.trim() || indo) return;
+  const mandar = (textoForcado?: string) => {
+    const atualTexto = textoForcado ?? texto;
+    if (!atualTexto.trim() || indo) return;
+    const lidoAgora = textoForcado === undefined ? lido : ler(atualTexto, escolhidos, daqui, todos, nomes);
+    const ambiguosAgora = lidoAgora.duvidas.filter((d) => d.opcoes.length);
     // o @ que serve para mais de um não sai no chute: a lista abre para escolher
-    if (ambiguos.length) return escolher(ambiguos[0]);
+    if (ambiguosAgora.length) return escolher(ambiguosAgora[0]);
+    const citouAgora = !!canal.ajudas || lidoAgora.citados.length > 0 || lidoAgora.todos || lidoAgora.duvidas.length > 0;
+    const sugeridoAgora = !citouAgora && !!padrao && (padraoSim ?? conectado(padrao));
+    const chamadosAgora = sugeridoAgora ? [padrao] : daqui.filter((a) => !resposta.includes(a)).filter((a) => lidoAgora.citados.includes(a.id) || (lidoAgora.todos && conectado(a)));
     setIndo(true);
-    apiChat.falar(canal.id, lido.texto.trim(), chamados.map((a) => a.id), { todos: lido.todos })
-      .then(() => { setRascunho((r) => (r === rascunho ? VAZIO : r)); setPadraoSim(null); }, falhou)
+    apiChat.falar(canal.id, lidoAgora.texto.trim(), chamadosAgora.map((a) => a.id), { todos: lidoAgora.todos })
+      .then(() => { setRascunho((r) => (r === rascunho || textoForcado !== undefined ? VAZIO : r)); setPadraoSim(null); }, falhou)
       .finally(() => setIndo(false));
   };
+  const mandarRef = useRef(mandar);
+  mandarRef.current = mandar;
+  useEffect(() => {
+    const el = caixa.current;
+    if (!el) return;
+    return registrarEnvioDitado(el, {
+      enviar: (t) => mandarRef.current(t),
+      destino: () => `Chat: ${canal.nome}`,
+    });
+  }, [canal.nome]);
 
   return (
     <div className="cv-base ch-base">
@@ -136,7 +153,7 @@ export function Escrever({ canal, membros }: { canal: Canal; membros: Agente[] }
             escrever(antes + ins + texto.slice(cursor), por.current);
           }}><AtSign size={16} /></button>
           <span className="ch-vao" />
-          <button className="cv-enviar" onMouseDown={(e) => e.preventDefault()} onClick={mandar} disabled={!texto.trim() || indo} title="Enviar (Enter)" aria-label="Enviar"><ArrowRight size={16} style={{ transform: "rotate(-90deg)" }} /></button>
+          <button className="cv-enviar" onMouseDown={(e) => e.preventDefault()} onClick={() => mandar()} disabled={!texto.trim() || indo} title="Enviar (Enter)" aria-label="Enviar"><ArrowRight size={16} style={{ transform: "rotate(-90deg)" }} /></button>
         </div>
       </div>
     </div>

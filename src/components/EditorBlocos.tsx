@@ -84,6 +84,80 @@ export const Imagem = Image.extend<ImageOptions & { pasta: () => string | undefi
   },
 }).configure({ inline: false, allowBase64: true });
 
+/** Marca `data-folga="1"` nos `<li>` que têm linha em branco depois (ou dentro), para que ao fatiar uma lista mista
+ *  saibamos se os itens da mesma fatia eram compactos (`- a\n- b`) ou soltos (`- a\n\n- b`). */
+function marcarItensSoltos(md: { core: { ruler: { push: (nome: string, fn: (state: Estado) => void) => void } }; atelierListas?: boolean }) {
+  if (md.atelierListas) return;
+  md.atelierListas = true;
+  md.core.ruler.push("atelier_listas_mistas", (state: Estado) => {
+    const tokens: Estado[] = state.tokens;
+    const pilha: { open: Estado; lastEnd: number; internoSolto: boolean }[] = [];
+    for (const t of tokens) {
+      if (t.type === "list_item_open") {
+        pilha.push({ open: t, lastEnd: t.map ? t.map[0] : 0, internoSolto: false });
+      } else if (t.type === "list_item_close") {
+        const top = pilha.pop();
+        if (top?.open.map && (top.internoSolto || top.open.map[1] > top.lastEnd)) {
+          top.open.attrSet("data-folga", "1");
+        }
+      } else if (pilha.length) {
+        const top = pilha[pilha.length - 1];
+        if (t.map) {
+          if (t.level === top.open.level + 1 && t.map[0] > top.lastEnd) top.internoSolto = true;
+          if (t.map[1] > top.lastEnd) top.lastEnd = t.map[1];
+        }
+      }
+    }
+  });
+}
+
+/** Lista mista (`- item` + `- [ ] tarefa` na mesma lista): `markdown-it-task-lists` marca o `<ul>` inteiro como
+ *  `taskList`, mas no Tiptap `taskList` só aceita `taskItem+` — o ProseMirror preenchia o começo com um `- [ ] ` vazio.
+ *  Separar em listas homogêneas contíguas antes do parse evita o item fantasma em listas raiz, aninhadas e numeradas. */
+function separarListasMistas(element: HTMLElement) {
+  const ehTarefa = (li: Element) => li.classList.contains("task-list-item") || li.getAttribute("data-type") === "taskItem";
+  const listas = [...element.querySelectorAll('ul.contains-task-list, ol.contains-task-list, ul[data-type="taskList"], ol[data-type="taskList"]')];
+  for (let idx = listas.length - 1; idx >= 0; idx--) {
+    const lista = listas[idx];
+    const itens = [...lista.children].filter((el): el is HTMLLIElement => el.tagName === "LI");
+    if (!itens.length) continue;
+    const temTarefa = itens.some(ehTarefa);
+    const temComum = itens.some((li) => !ehTarefa(li));
+    if (!temTarefa) {
+      if (lista.getAttribute("data-type") === "taskList") lista.removeAttribute("data-type");
+      lista.classList.remove("contains-task-list");
+      continue;
+    }
+    if (!temComum && lista.tagName !== "OL") continue;
+
+    const doc = element.ownerDocument;
+    const tagComum = lista.tagName === "OL" ? "ol" : "ul";
+    const startBase = tagComum === "ol" ? Number(lista.getAttribute("start") || 1) : 1;
+    let i = 0;
+    while (i < itens.length) {
+      const tarefa = ehTarefa(itens[i]);
+      const inicio = i;
+      while (i < itens.length && ehTarefa(itens[i]) === tarefa) i++;
+      const nova = doc.createElement(tarefa ? "ul" : tagComum);
+      if (tarefa) {
+        nova.className = "contains-task-list";
+        nova.setAttribute("data-type", "taskList");
+      } else if (tagComum === "ol" && (inicio > 0 || lista.hasAttribute("start"))) {
+        nova.setAttribute("start", String(startBase + inicio));
+      }
+      // se nenhum item interno (exceto o último da fatia) tinha linha em branco depois, a fatia é compacta
+      const solta = itens.slice(inicio, i - 1).some((li) => li.getAttribute("data-folga") === "1");
+      if (!solta) nova.setAttribute("data-tight", "true");
+      for (let k = inicio; k < i; k++) {
+        itens[k].removeAttribute("data-folga");
+        nova.appendChild(itens[k]);
+      }
+      lista.parentNode?.insertBefore(nova, lista);
+    }
+    lista.remove();
+  }
+}
+
 /** Lista de tarefas compacta como as outras listas (sem isso, cada gravação punha linha em branco entre os itens). */
 export const TarefasCompactas = Extension.create({
   name: "tarefasCompactas",
@@ -98,6 +172,16 @@ export const TarefasCompactas = Extension.create({
         },
       },
     }];
+  },
+  addStorage() {
+    return {
+      markdown: {
+        parse: {
+          setup: marcarItensSoltos,
+          updateDOM: separarListasMistas,
+        },
+      },
+    };
   },
 });
 

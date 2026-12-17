@@ -392,13 +392,29 @@ pub fn carregar() -> Config {
         .unwrap_or_default()
 }
 
+/// Lê e valida um arquivo `config.toml` específico. Se não existir, devolve o padrão; se o TOML tiver erro de sintaxe
+/// ou tipo, devolve `Err` com a mensagem do parser sem alterar nada.
+pub fn carregar_de(arq: &Path) -> Res<Config> {
+    let texto = match std::fs::read_to_string(arq) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(e) => return Err(Erro::Invalido(format!("não li {}: {e}", arq.display()))),
+    };
+    toml::from_str::<Config>(&texto).map_err(|e| Erro::Invalido(format!("erro no config.toml: {e}")))
+}
+
+/// Lê e valida o `config.toml` do atelier.
+pub fn carregar_estrito() -> Res<Config> {
+    carregar_de(&arquivo_config())
+}
+
 pub fn salvar(cfg: &Config) -> Res<()> {
     let arq = arquivo_config();
     if let Some(d) = arq.parent() {
         std::fs::create_dir_all(d).map_err(|e| Erro::Invalido(format!("não criei {d:?}: {e}")))?;
     }
     let texto = toml::to_string_pretty(cfg).map_err(|e| Erro::Invalido(e.to_string()))?;
-    let texto = format!("# Configuração do atelier. Dá para editar à mão com o app fechado.\n\n{texto}");
+    let texto = format!("# Configuração do atelier. Dá para editar à mão e recarregar nas Configurações.\n\n{texto}");
     std::fs::write(&arq, texto).map_err(|e| Erro::Invalido(format!("não gravei {arq:?}: {e}")))
 }
 
@@ -521,6 +537,34 @@ mod testes {
         assert_eq!(Orquestrador { juntas: Some(5), ..Default::default() }.juntas(), 5);
         assert_eq!(Orquestrador { juntas: Some(0), ..Default::default() }.juntas(), 1);
         assert_eq!(Orquestrador { juntas: Some(25), ..Default::default() }.juntas(), 10);
+    }
+
+    #[test]
+    fn carregar_de_valida_toml_sem_sobrescrever() {
+        let dir = std::env::temp_dir().join(format!("atelier-cfg-teste-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let arq = dir.join("config.toml");
+
+        // ausente -> padrão
+        let _ = std::fs::remove_file(&arq);
+        let padrao = carregar_de(&arq).unwrap();
+        assert_eq!(padrao.preferencias.tema, Config::default().preferencias.tema);
+        assert_eq!(padrao.preferencias.idioma, "pt-BR");
+
+        // válido -> lê valores
+        std::fs::write(&arq, "[preferencias]\ntema = \"escuro\"\nzoom = 110\n").unwrap();
+        let valido = carregar_de(&arq).unwrap();
+        assert_eq!(valido.preferencias.tema, "escuro");
+        assert_eq!(valido.preferencias.zoom, 110);
+
+        // inválido -> devolve erro claro e preserva o conteúdo do arquivo
+        let quebrado = "[preferencias\ntema = \"escuro\"\n";
+        std::fs::write(&arq, quebrado).unwrap();
+        let err = carregar_de(&arq).unwrap_err().to_string();
+        assert!(err.contains("config.toml"), "erro esperado mencionando config.toml, veio: {err}");
+        assert_eq!(std::fs::read_to_string(&arq).unwrap(), quebrado);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

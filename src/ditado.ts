@@ -74,8 +74,23 @@ export function escolher(id: string) {
 
 /** O modelo pronto para usar (escolhido e baixado), ou null. */
 export function modeloAtual(): ModeloDitado | null {
+  if (motorTeste?.modeloAtual) return motorTeste.modeloAtual();
   const id = modeloEscolhido();
   return (baixados().includes(id) && catalogo().find((m) => m.id === id)) || null;
+}
+
+/** Gancho apenas para testes automatizados (simular microfone e transcrição sem hardware nem modelo). */
+export interface MotorTesteDitado {
+  modeloAtual?: () => ModeloDitado | null;
+  gravar?: typeof gravar;
+  ditarStreaming?: typeof ditarStreaming;
+  transcrever?: (audio: Float32Array) => Promise<string>;
+  preparar?: () => void;
+}
+let motorTeste: MotorTesteDitado | null = null;
+export function definirMotorTesteDitado(m: MotorTesteDitado | null) {
+  motorTeste = m;
+  avisarMudanca();
 }
 
 // ---------- o Worker (um pedido de cada vez) ----------
@@ -322,11 +337,13 @@ export async function apagar(m: ModeloDitado) {
 
 /** Deixa o modelo escolhido na memória (o primeiro ditado fica rápido). */
 export function preparar() {
+  if (motorTeste?.preparar) { motorTeste.preparar(); return; }
   const m = modeloAtual();
   if (m) pedir<{ dispositivo: Dispositivo }>({ t: "carregar", modelo: m }).then((r) => usado(m, r.dispositivo)).catch(() => {});
 }
 
 export async function transcrever(audio: Float32Array): Promise<string> {
+  if (motorTeste?.transcrever) return motorTeste.transcrever(audio);
   const m = modeloAtual();
   if (!m) throw new Error("Nenhum modelo de ditado escolhido (Configurações → Ditado).");
   const r = await pedir<{ texto: string; dispositivo: Dispositivo }>({ t: "transcrever", modelo: m, audio }, [audio.buffer]);
@@ -360,6 +377,7 @@ export function ditarStreaming({ aoTexto, aoRecuperar, aoDesistir }: {
   aoRecuperar: (sim: boolean) => void;
   aoDesistir: (e: Error) => void;
 }): DitadoStreaming {
+  if (motorTeste?.ditarStreaming) return motorTeste.ditarStreaming({ aoTexto, aoRecuperar, aoDesistir });
   const m = modeloAtual();
   if (!m) throw new Error("Nenhum modelo de ditado escolhido (Configurações → Ditado).");
   // trocar de modelo ou de dispositivo nas Configurações só vale no próximo ditado
@@ -609,6 +627,7 @@ export function gravar({ aoPedaco, aoSom, aoMudo, aoFalhar }: {
   /** o microfone não abriu, não entregou nada ou caiu no meio e não voltou (o que já gravou continua em `parar`) */
   aoFalhar: (e: Error) => void;
 }): Gravacao {
+  if (motorTeste?.gravar) return motorTeste.gravar({ aoPedaco, aoSom, aoMudo, aoFalhar });
   const inicio = performance.now();
   const pedacos: Float32Array[] = [];
   let captura: Captura | null = null;

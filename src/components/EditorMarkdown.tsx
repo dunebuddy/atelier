@@ -8,6 +8,7 @@ import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { Bold, Code, Heading1, Heading2, Heading3, Italic, Link2, List, ListChecks, Strikethrough, Unlink } from "lucide-react";
 import { bate, ATALHOS } from "../atalhos";
 import { abrir } from "../ui";
+import { calcularInsercao, descreverDestino, elementoAVista, registrarEditorDitado } from "../ditadoAlvo";
 import { abrirLink } from "./Editor";
 import { abrirCodigo } from "./Mencoes";
 import { contexto, fimDoCabecalho } from "../markdown/base";
@@ -157,11 +158,43 @@ export function EditorMarkdown({ inicial, pasta, oculto, api, aoMudar, aoConflit
       pegarDoAgente: () => pegarDoAgente(v),
       focar: () => v.focus(),
     };
+    const soltarDitado = registrarEditorDitado(v.dom, {
+      capturar: () => {
+        const { from: fromIni, to: toIni } = v.state.selection.main;
+        const docInicial = v.state.doc;
+        return {
+          elemento: v.contentDOM,
+          destino: descreverDestino(v.dom),
+          envia: false,
+          vivo: () => v.dom.isConnected,
+          aVista: () => elementoAVista(v.contentDOM),
+          inserir: (t) => {
+            if (!v.dom.isConnected) return false;
+            const sel = v.state.doc === docInicial ? { from: fromIni, to: toIni } : v.state.selection.main;
+            const from = Math.max(0, Math.min(sel.from, v.state.doc.length));
+            const to = Math.max(from, Math.min(sel.to, v.state.doc.length));
+            const antes = from > 0 ? v.state.sliceDoc(from - 1, from) : "";
+            const depois = to < v.state.doc.length ? v.state.sliceDoc(to, to + 1) : "";
+            const { inserir, cursorOffset } = calcularInsercao(antes, depois, t);
+            if (!inserir) return true;
+            v.focus();
+            v.dispatch({
+              changes: { from, to, insert: inserir },
+              selection: { anchor: from + cursorOffset },
+              scrollIntoView: true,
+              userEvent: "input.dictate",
+            });
+            return true;
+          },
+        };
+      },
+    });
     // o cursor começa depois do cabeçalho YAML, para ele aparecer desenhado
     const fm = fimDoCabecalho(v.state);
     if (fm) v.dispatch({ selection: { anchor: Math.min(fm + 1, v.state.doc.length) } });
     setView(v);
     return () => {
+      soltarDitado();
       window.removeEventListener("mouseup", soltarBotao);
       window.clearTimeout(soltando);
       api.current = null;

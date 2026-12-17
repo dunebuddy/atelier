@@ -11,7 +11,7 @@ const MANUAL: &str = include_str!("componentes.md");
 
 const INSTRUCOES: &str = "Ferramentas da conversa do atelier em que você está (o chat que o Paulo vê). `plano`: a lista de \
 tarefas ao lado do chat. `mostrar`: desenha componentes ricos no chat (gráficos, tabelas, formulários, cartões) a partir de \
-um programa OpenUI Lang; use para números, comparações, passo a passo e formulários, sem esperar o pedido; leia `como_mostrar` uma vez antes do primeiro uso. `perguntar`: pergunta com opções (várias de uma vez em `perguntas`); antes, explique o contexto numa mensagem; a resposta \
+um programa OpenUI Lang; use para números, comparações, passo a passo e formulários, sem esperar o pedido; leia `como_mostrar` uma vez antes do primeiro uso. `perguntar`: pergunta com opções (várias de uma vez em `perguntas`); o chat desenha na ordem em que chega, então escreva o contexto antes de chamar (nunca depois) e encerre o turno ao retornar; a resposta \
 chega como a próxima mensagem. `conversas`, `ler_conversa`, `buscar_conversas`: as outras conversas da árvore do workspace. `modelos`, `despachar`, `tarefas`, `parar_tarefa`: só no modo Orquestrar, para passar \
 tarefas a outros modelos; `esperando`, também só nele, mostra ao Paulo o que você aguarda de fora. `chat`, `falar`: os outros agentes do atelier, cada um na conversa dele.";
 
@@ -55,7 +55,7 @@ fn ferramentas() -> Value {
         },
         {
             "name": "perguntar",
-            "description": "Mostra ao Paulo uma pergunta com opções clicáveis (ou texto livre, sem opções). Tem mais de uma decisão? Mande todas de uma vez em `perguntas`: ele responde uma por vez, revê e envia tudo junto, numa mensagem só; não faça uma chamada para cada. Antes de chamar, explique numa mensagem o que ele precisa saber para decidir (ele pode não ter lido o que veio antes); cada pergunta tem de se entender sozinha. Num turno que veio de um canal do chat, a pergunta vai para o canal. Retorna na hora; a resposta dele chega como a próxima mensagem. Depois de perguntar, encerre o turno.",
+            "description": "Mostra ao Paulo uma pergunta com opções clicáveis (ou texto livre, sem opções). Tem mais de uma decisão? Mande todas de uma vez em `perguntas`: ele responde uma por vez, revê e envia tudo junto, numa mensagem só; não faça uma chamada para cada. O chat desenha cada evento na ordem exata em que ele chega: escreva o texto com o contexto para ele decidir ANTES da chamada de `perguntar` (no mesmo passo, antes de chamar a ferramenta — nunca depois do retorno, senão o cartão da pergunta aparece em cima da explicação); cada pergunta tem de se entender sozinha. Num turno que veio de um canal do chat, a pergunta vai para o canal. Retorna na hora; a resposta dele chega como a próxima mensagem. Depois que `perguntar` retornar, encerre o turno sem despejar explicação abaixo do cartão.",
             "inputSchema": { "type": "object", "properties": {
                 "conversa": conversa,
                 "pergunta": { "type": "string", "description": "uma pergunta só (ou use `perguntas`)" },

@@ -15,13 +15,15 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Garante que `caminho` está dentro de `raiz` (os dois canônicos). Devolve o caminho canônico. A única exceção é o
-/// arquivo de pedidos ao atelier (`~/atelier/pedidos-ao-atelier.md`), que o Comando abre para leitura e edição.
+/// Garante que `caminho` está dentro de `raiz` (os dois canônicos). Devolve o caminho canônico. As exceções são o
+/// arquivo de pedidos ao atelier (`~/atelier/pedidos-ao-atelier.md`) e o `config.toml` (`~/atelier/config.toml`),
+/// abertos para leitura e edição dentro do próprio app.
 pub fn dentro(raiz: &Path, caminho: &Path) -> Result<PathBuf, Erro> {
     let r = raiz.canonicalize().map_err(|e| Erro::Invalido(format!("bancada inacessível: {e}")))?;
     let c = caminho.canonicalize().map_err(|_| Erro::NaoEncontrado(format!("{}", caminho.display())))?;
     let pedidos = crate::bancada::pasta_atelier().join("pedidos-ao-atelier.md").canonicalize().ok();
-    if !c.starts_with(&r) && pedidos.as_ref() != Some(&c) {
+    let config = crate::bancada::arquivo_config().canonicalize().ok();
+    if !c.starts_with(&r) && pedidos.as_ref() != Some(&c) && config.as_ref() != Some(&c) {
         return Err(Erro::Invalido("fora da bancada: o explorador só mostra arquivos da bancada aberta".into()));
     }
     Ok(sem_prefixo(c))

@@ -26,6 +26,8 @@ export interface Notificacao {
   pedidos?: boolean;
   /** "Desfazer" (só enquanto o app está aberto; não vai para o histórico guardado) */
   desfazer?: () => Promise<unknown> | void;
+  /** Botão de ação no toast (ex.: "Copiar" quando o campo do ditado fechou); não vai para o histórico guardado */
+  acao?: { rotulo: string; fazer: () => Promise<unknown> | void };
 }
 
 export type Posicao = "baixo-direita" | "baixo-esquerda" | "cima-direita" | "cima-esquerda";
@@ -52,8 +54,8 @@ let lista: Notificacao[] = ler<Notificacao[]>("notificacoes", []);
 let proximo = Math.max(0, ...lista.map((n) => n.id)) + 1;
 
 function salvar() {
-  // o "desfazer" é função: não vai para o guardado
-  guardar("notificacoes", lista.slice(0, MAX).map(({ desfazer: _d, ...n }) => n));
+  // o "desfazer" e a "acao" têm funções: não vão para o guardado
+  guardar("notificacoes", lista.slice(0, MAX).map(({ desfazer: _d, acao: _a, ...n }) => n));
   window.dispatchEvent(new Event("atelier:notificacoes"));
 }
 

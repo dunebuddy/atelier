@@ -41,11 +41,20 @@ fn pedir_login(id: u64, sessao: &Value, nome: &str) {
     } }));
 }
 
+struct EsforcoFalso {
+    id: String,
+    categoria: Option<String>,
+    atual: String,
+    opcoes: Vec<(String, String)>,
+    recusar: Vec<String>,
+}
+
 struct Falso {
     entrada: Receiver<Value>,
     pasta: String,
     conversa: String,
     modelo: String,
+    esforco: Option<EsforcoFalso>,
     /// o ambiente do servidor MCP da conversa: por onde as ferramentas chegam ao atelier
     mcp: Value,
     sempre: Option<String>,
@@ -86,8 +95,40 @@ impl Falso {
     }
 
     fn opcoes(&self) -> Value {
-        json!([{ "id": "model", "category": "model", "type": "select", "name": "Model", "currentValue": self.modelo,
-                 "options": [{ "value": "opus", "name": "Opus" }, { "value": "haiku", "name": "Haiku" }] }])
+        let mut l = vec![json!({
+            "id": "model", "category": "model", "type": "select", "name": "Model", "currentValue": self.modelo,
+            "options": [{ "value": "opus", "name": "Opus" }, { "value": "haiku", "name": "Haiku" }]
+        })];
+        if let Some(e) = &self.esforco {
+            let mut o = json!({
+                "id": e.id, "type": "select", "name": "Effort", "currentValue": e.atual,
+                "options": e.opcoes.iter().map(|(v, n)| json!({ "value": v, "name": n })).collect::<Vec<_>>(),
+            });
+            if let Some(cat) = &e.categoria {
+                o["category"] = json!(cat);
+            }
+            l.push(o);
+        }
+        Value::Array(l)
+    }
+
+    fn carregar_esforco(&mut self, cwd: &str) {
+        let arq = std::path::Path::new(cwd).join("opcoes-esforco.json");
+        let Ok(t) = std::fs::read_to_string(&arq) else { self.esforco = None; return };
+        let Ok(v) = serde_json::from_str::<Value>(&t) else { self.esforco = None; return };
+        let opcoes = v["options"].as_array().into_iter().flatten().filter_map(|x| match x {
+            Value::String(s) => Some((s.clone(), s.clone())),
+            Value::Object(_) => Some((x["value"].as_str()?.to_string(), x["name"].as_str().unwrap_or("").to_string())),
+            _ => None,
+        }).collect();
+        let recusar = v["recusar"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+        self.esforco = Some(EsforcoFalso {
+            id: v["id"].as_str().unwrap_or("effort").to_string(),
+            categoria: v["category"].as_str().map(String::from),
+            atual: v["currentValue"].as_str().unwrap_or("medium").to_string(),
+            opcoes,
+            recusar,
+        });
     }
 
     /// Espera por até `tempo` uma mensagem que sirva. `Err`: cancelaram o turno.
@@ -245,7 +286,7 @@ fn main() {
             }
         }
     });
-    let mut eu = Falso { entrada, pasta: String::new(), conversa: "tarefa".into(), modelo: "opus".into(), mcp: Value::Null, sempre: None, lento: None };
+    let mut eu = Falso { entrada, pasta: String::new(), conversa: "tarefa".into(), modelo: "opus".into(), esforco: None, mcp: Value::Null, sempre: None, lento: None };
     while let Ok(m) = eu.entrada.recv() {
         let (id, p) = (&m["id"], &m["params"]);
         match m["method"].as_str().unwrap_or("") {
@@ -258,7 +299,9 @@ fn main() {
                     eu.conversa = c.into();
                 }
                 eu.mcp = p["mcpServers"][0]["env"].clone();
-                eu.pasta = std::path::Path::new(p["cwd"].as_str().unwrap_or("")).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let cwd = p["cwd"].as_str().unwrap_or("");
+                eu.pasta = std::path::Path::new(cwd).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                eu.carregar_esforco(cwd);
                 eu.anotar(&abriu[8..], p["sessionId"].as_str().unwrap_or(""));
                 eu.anotar("pid", &std::process::id().to_string());
                 let modos: Vec<Value> = ["default", "plan", "bypassPermissions"].iter().map(|m| json!({ "id": m, "name": m })).collect();
@@ -272,7 +315,21 @@ fn main() {
                 responder(id, json!({}));
             }
             "session/set_config_option" => {
-                eu.modelo = p["value"].as_str().unwrap_or("").into();
+                let cid = p["configId"].as_str().unwrap_or("");
+                let val = p["value"].as_str().unwrap_or("");
+                if cid == "model" {
+                    eu.modelo = val.into();
+                } else {
+                    let anotado = eu.esforco.as_mut().filter(|e| e.id == cid).map(|e| {
+                        if !e.recusar.iter().any(|r| r == val) {
+                            e.atual = val.into();
+                        }
+                        e.atual.clone()
+                    });
+                    if let Some(a) = anotado {
+                        eu.anotar("esforco", &a);
+                    }
+                }
                 responder(id, json!({ "configOptions": eu.opcoes() }));
             }
             "session/prompt" => eu.turno(id, p),

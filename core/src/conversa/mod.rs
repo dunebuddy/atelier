@@ -1613,7 +1613,19 @@ impl Ator {
             self.corrente = None;
             self.novo_evento(if t.is_array() { json!({ "tipo": "retorno", "tarefas": t }) } else { t.clone() });
         } else if !oculto {
-            let nomes: Vec<Value> = anexos.iter().map(|a| json!({ "nome": a["nome"], "tipo": a["tipo"], "caminho": a["caminho"] })).collect();
+            let nomes: Vec<Value> = anexos
+                .iter()
+                .map(|a| {
+                    let mut o = json!({ "nome": a["nome"], "tipo": a["tipo"], "caminho": a["caminho"] });
+                    if let Some(t) = a.get("tamanho").filter(|v| v.is_u64()) {
+                        o["tamanho"] = t.clone();
+                    }
+                    if let Some(l) = a.get("linhas").filter(|v| v.is_u64()) {
+                        o["linhas"] = l.clone();
+                    }
+                    o
+                })
+                .collect();
             self.corrente = None;
             let mut ev = json!({ "tipo": "usuario", "texto": texto, "anexos": nomes });
             if let Some(n) = self.empurrada.take() {
@@ -2696,7 +2708,7 @@ pub async fn apagar(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     }
     // dá tempo do ator gravar o que tinha antes de apagar
     tokio::time::sleep(Duration::from_millis(300)).await;
-    bloqueando(move || { banco::apagar(&conexao(&banc.caminho)?, id)?; chat::conversa_apagada(&banc.caminho, id); Ok(()) }).await?;
+    bloqueando(move || { banco::apagar_e_limpar(&banc.caminho, &conexao(&banc.caminho)?, id)?; chat::conversa_apagada(&banc.caminho, id); Ok(()) }).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -2724,6 +2736,87 @@ pub async fn texto(State(b): State<Banco>, Path(id): Path<i64>, Query(q): Query<
         }
     })
     .await
+}
+
+/// `POST /api/conversas/{id}/anexo?ext=txt`: grava um texto colado grande em `<bancada>/conversas/<id>/anexos/`
+/// com nome `colado-1.<ext>`, `colado-2.<ext>`, … e devolve `{ nome, caminho, tamanho, linhas }`.
+pub async fn salvar_anexo(
+    State(b): State<Banco>,
+    Path(id): Path<i64>,
+    Query(q): Query<HashMap<String, String>>,
+    texto: String,
+) -> R {
+    let banc = bancada_de(&b)?.caminho;
+    let ext = match q.get("ext").map(String::as_str) {
+        Some(e @ ("har" | "json" | "jsonl" | "yaml" | "txt")) => e.to_string(),
+        _ => "txt".to_string(),
+    };
+    let v = bloqueando(move || {
+        let c = conexao(&banc)?;
+        banco::ler(&c, id)?;
+        let dir = PathBuf::from(&banc).join("conversas").join(id.to_string()).join("anexos");
+        std::fs::create_dir_all(&dir).map_err(|e| Erro::Invalido(format!("não criei {dir:?}: {e}")))?;
+        let alvo = proximo_colado(&dir, &ext);
+        std::fs::write(&alvo, texto.as_bytes()).map_err(|e| Erro::Invalido(format!("não gravei {alvo:?}: {e}")))?;
+        let nome = alvo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let linhas = contar_linhas(&texto);
+        Ok(json!({
+            "nome": nome,
+            "caminho": alvo.to_string_lossy(),
+            "tamanho": texto.len(),
+            "linhas": linhas,
+        }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+/// Próximo nome `colado-N.<ext>` livre na pasta de anexos da conversa, continuando após o maior `colado-K.*` já existente.
+fn proximo_colado(dir: &std::path::Path, ext: &str) -> PathBuf {
+    let mut maior: u64 = 0;
+    if let Ok(entradas) = std::fs::read_dir(dir) {
+        for e in entradas.flatten() {
+            let nome = e.file_name();
+            let s = nome.to_string_lossy();
+            if let Some(resto) = s.strip_prefix("colado-") {
+                let num = resto.split('.').next().unwrap_or("");
+                if let Ok(n) = num.parse::<u64>() {
+                    maior = maior.max(n);
+                }
+            }
+        }
+    }
+    ((maior + 1)..)
+        .map(|n| dir.join(format!("colado-{n}.{ext}")))
+        .find(|p| !p.exists())
+        .expect("sempre acha um nome livre")
+}
+
+/// Conta linhas com a mesma convenção do visualizador de texto (ignora quebra final solitária).
+fn contar_linhas(texto: &str) -> usize {
+    if texto.is_empty() {
+        return 0;
+    }
+    let s = texto
+        .strip_suffix("\r\n")
+        .or_else(|| texto.strip_suffix('\n'))
+        .or_else(|| texto.strip_suffix('\r'))
+        .unwrap_or(texto);
+    let bytes = s.as_bytes();
+    let mut n = 1;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            n += 1;
+        } else if bytes[i] == b'\r' {
+            n += 1;
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    n
 }
 
 /// `POST /api/conversas/{id}/encerrar`: tira o agente da memória agora, trabalhando ou não. A conversa fica.

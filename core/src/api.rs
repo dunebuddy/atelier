@@ -220,6 +220,10 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/conversas/{id}/tarefas/{tarefa}", get(crate::conversa::orquestra::mudancas).post(crate::conversa::orquestra::mexer))
         .route("/api/conversas/{id}/tarefas/{tarefa}/ferramentas", get(crate::conversa::orquestra::ferramentas))
         .route("/api/conversas/{id}/texto", get(crate::conversa::texto))
+        .route(
+            "/api/conversas/{id}/anexo",
+            post(crate::conversa::salvar_anexo).layer(axum::extract::DefaultBodyLimit::max(100 * 1024 * 1024)),
+        )
         .route("/api/conversas/agentes", get(crate::conversa::agentes_situacao))
         .route("/api/conversas/agentes/{id}/preparar", post(crate::conversa::preparar))
         .route("/api/conversas/importaveis", get(crate::conversa::importaveis))

@@ -1,10 +1,11 @@
 // Configurações → Orquestrador: de onde ele pode escolher (só o provedor da conversa, ou os modelos marcados de
 // vários), o texto que descreve cada modelo (numa página própria, que pode ser longo) e o que cada provedor consegue fazer.
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, Check, ChevronRight, Minus, Pencil, Undo2 } from "lucide-react";
+import { ArrowLeft, Check, ChevronRight, Download, Loader2, Minus, Pencil, Undo2 } from "lucide-react";
 import { BASE, type Preferencias } from "../../api";
-import { falhou, quando } from "../../ui";
-import { Selo } from "./agentes";
+import { avisar, falhou, quando } from "../../ui";
+import { nomeDo, Selo } from "./agentes";
+import { apiConversa, type SituacaoAgente } from "./Conversa";
 import { CAPACIDADES, FAZ, PROVEDORES, type CapacidadeId, type ModeloOrq, type ProvedorId, type ProvedorOrq } from "./modelosOrquestrador";
 import "./orquestrador.css";
 
@@ -21,9 +22,34 @@ type Cotas = Partial<Record<ProvedorId, CotaOrq | null>>;
 export function SecaoOrquestrador({ prefs, mudar: mudarPrefs }: { prefs: Preferencias; mudar: (d: Partial<Preferencias>) => void }) {
   const p: PrefsOrq = { ...prefs.orquestrador, liberados: prefs.orquestrador.liberados ?? DE_FABRICA };
   const [cotas, setCotas] = useState<Cotas | null>(null);
+  const [situacao, setSituacao] = useState<SituacaoAgente[] | null>(null);
+  const [preparando, setPreparando] = useState<string | null>(null);
+  const [erroPreparo, setErroPreparo] = useState<Record<string, string>>({});
+  const lerCotas = () => {
+    fetch(`${BASE}/orquestrador/cotas`)
+      .then(async (r) => (r.ok ? setCotas(await r.json()) : Promise.reject(new Error(`erro ${r.status}`))))
+      .catch((e) => { setCotas({}); falhou(e); });
+  };
   useEffect(() => {
-    fetch(`${BASE}/orquestrador/cotas`).then(async (r) => (r.ok ? setCotas(await r.json()) : Promise.reject(new Error(`erro ${r.status}`)))).catch((e) => { setCotas({}); falhou(e); });
+    lerCotas();
+    apiConversa.agentes().then(setSituacao).catch(() => setSituacao([]));
   }, []);
+  const preparar = async (agenteId: string) => {
+    setPreparando(agenteId);
+    setErroPreparo((e) => { const { [agenteId]: _, ...resto } = e; return resto; });
+    try {
+      setSituacao(await apiConversa.preparar(agenteId));
+      avisar(`${nomeDo(agenteId)} pronto para o orquestrador.`);
+      lerCotas();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setErroPreparo((x) => ({ ...x, [agenteId]: msg }));
+      falhou(e);
+    } finally {
+      setPreparando(null);
+    }
+  };
+  const situacaoDe = (agente: string) => situacao?.find((x) => x.id === agente);
   const [aba, setAba] = useState<"modelos" | "capacidades">("modelos");
   const [aberto, setAberto] = useState<{ prov: ProvedorOrq; m: ModeloOrq } | null>(null);
   const topo = useRef<HTMLDivElement>(null);
@@ -45,7 +71,11 @@ export function SecaoOrquestrador({ prefs, mudar: mudarPrefs }: { prefs: Prefere
     const k = chaveDe(aberto.prov.id, aberto.m.id);
     return <div ref={topo}><PaginaModelo key={k} {...aberto} texto={p.diretivas[k]} gravar={(t) => gravar(k, t, aberto.m.diretiva)} voltar={() => abrir(null)} /></div>;
   }
-  const usaveis = PROVEDORES.filter((x) => cotas?.[x.id] !== null).flatMap((x) => x.modelos.map((m) => chaveDe(x.id, m.id)));
+  const prontoDe = (x: ProvedorOrq) => {
+    const s = situacaoDe(x.agente);
+    return s ? s.pronto : cotas?.[x.id] !== null;
+  };
+  const usaveis = PROVEDORES.filter(prontoDe).flatMap((x) => x.modelos.map((m) => chaveDe(x.id, m.id)));
   const nenhum = mix && !usaveis.some((k) => p.liberados.includes(k));
   return (
     <div ref={topo}>
@@ -71,12 +101,12 @@ export function SecaoOrquestrador({ prefs, mudar: mudarPrefs }: { prefs: Prefere
 
       <h4>Tarefas ao mesmo tempo</h4>
       <input className="campo" type="number" min={1} max={10} step={1} style={{ width: 80 }} aria-label="Tarefas ao mesmo tempo" aria-describedby="orq-juntas-ajuda"
-        key={p.juntas ?? 5} defaultValue={p.juntas ?? 5}
+        key={p.juntas ?? 3} defaultValue={p.juntas ?? 3}
         onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
         onBlur={(e) => {
-          const n = Math.min(10, Math.max(1, Math.round(Number(e.target.value) || 5)));
+          const n = Math.min(10, Math.max(1, Math.round(Number(e.target.value) || 3)));
           e.target.value = String(n);
-          if (n !== (p.juntas ?? 5)) mudar({ juntas: n });
+          if (n !== (p.juntas ?? 3)) mudar({ juntas: n });
         }} />
       <p className="dica" id="orq-juntas-ajuda">De 1 a 10, por conversa. As outras esperam na fila.</p>
 
@@ -88,15 +118,46 @@ export function SecaoOrquestrador({ prefs, mudar: mudarPrefs }: { prefs: Prefere
       {aba === "modelos" ? (
         <>
           {PROVEDORES.map((prov) => {
-            const fora = cotas?.[prov.id] === null;
+            const s = situacaoDe(prov.agente);
+            const fora = s ? !s.instalado : cotas?.[prov.id] === null;
             const ks = prov.modelos.map((m) => chaveDe(prov.id, m.id));
             const ligados = ks.filter((k) => p.liberados.includes(k)).length;
+            const erro = erroPreparo[prov.agente];
             return (
               <section key={prov.id} className={`orq-prov${fora ? " fora" : ""}`}>
                 <header>
                   {mix && <Caixa ligada={!fora && ligados === ks.length} meia={!fora && ligados > 0 && ligados < ks.length} desligada={fora} nome={`Todos da ${prov.nome}`} mudar={(v) => marcar(ks, v)} />}
-                  <Selo agente={prov.agente} tamanho={18} /><b>{prov.nome}</b><Cota c={cotas ? cotas[prov.id] : "lendo"} />
+                  <Selo agente={prov.agente} tamanho={18} />
+                  <b>{prov.nome}</b>
+                  {s && <EstadoAgente s={s} />}
+                  {s?.preparavel && (
+                    <button
+                      type="button"
+                      className="btn orq-preparar"
+                      disabled={preparando != null}
+                      onClick={() => preparar(prov.agente)}
+                      title={s.desatualizado ? `Atualizar adaptador de ${s.versao ?? "sem versão"} para ${s.esperada}` : (s.falta ?? "Preparar adaptador")}
+                    >
+                      {preparando === prov.agente
+                        ? <><Loader2 size={13} className="girando" /> Preparando…</>
+                        : <><Download size={13} /> Preparar</>}
+                    </button>
+                  )}
+                  <Cota c={cotas ? cotas[prov.id] : "lendo"} naoInstalado={s ? !s.instalado : undefined} />
                 </header>
+                {erro && <p className="orq-prov-aviso erro" role="alert">Não foi possível preparar: {erro}</p>}
+                {!erro && s && s.instalado && !s.pronto && (
+                  <p className="orq-prov-aviso" role="status">
+                    {mix && ligados > 0
+                      ? `Os modelos da ${prov.nome} estão liberados, mas não aparecem para o orquestrador enquanto o agente não estiver pronto: ${s.falta ?? "falta o adaptador."}`
+                      : (s.falta ?? "O agente não está pronto neste computador.")}
+                  </p>
+                )}
+                {!erro && s && s.pronto && s.desatualizado && (
+                  <p className="orq-prov-aviso aviso-dica" role="status">
+                    Adaptador desatualizado ({s.versao ?? "sem versão"}; esperado {s.esperada}). Clique em Preparar para atualizar.
+                  </p>
+                )}
                 {prov.modelos.map((m) => {
                   const k = chaveDe(prov.id, m.id), minha = p.diretivas[k];
                   const solto = mix && !p.liberados.includes(k);
@@ -116,7 +177,7 @@ export function SecaoOrquestrador({ prefs, mudar: mudarPrefs }: { prefs: Prefere
             );
           })}
         </>
-      ) : <Quadro cotas={cotas ?? {}} p={p} mix={mix} mudar={(vetados) => mudar({ vetados })} />}
+      ) : <Quadro cotas={cotas ?? {}} situacao={situacao} p={p} mix={mix} mudar={(vetados) => mudar({ vetados })} />}
 
       <h4>Conversa nova</h4>
       <label className="menu-item" style={{ cursor: "pointer", paddingLeft: 0 }}>
@@ -128,8 +189,12 @@ export function SecaoOrquestrador({ prefs, mudar: mudarPrefs }: { prefs: Prefere
 }
 
 /** O quadro de capacidades: uma linha por coisa a fazer, uma coluna por provedor. No Mix & match a marca se desliga. */
-function Quadro({ cotas, p, mix, mudar }: { cotas: Cotas; p: PrefsOrq; mix: boolean; mudar: (v: string[]) => void }) {
-  const pode = (prov: ProvedorOrq, c: CapacidadeId) => cotas[prov.id] !== null && !!FAZ[prov.id][c] && !p.vetados.includes(chaveDe(prov.id, c))
+function Quadro({ cotas, situacao, p, mix, mudar }: { cotas: Cotas; situacao: SituacaoAgente[] | null; p: PrefsOrq; mix: boolean; mudar: (v: string[]) => void }) {
+  const foraDe = (prov: ProvedorOrq) => {
+    const s = situacao?.find((x) => x.id === prov.agente);
+    return s ? !s.pronto : cotas[prov.id] === null;
+  };
+  const pode = (prov: ProvedorOrq, c: CapacidadeId) => !foraDe(prov) && !!FAZ[prov.id][c] && !p.vetados.includes(chaveDe(prov.id, c))
     && prov.modelos.some((m) => p.liberados.includes(chaveDe(prov.id, m.id)));
   return (
     <>
@@ -138,13 +203,13 @@ function Quadro({ cotas, p, mix, mudar }: { cotas: Cotas; p: PrefsOrq; mix: bool
         {mix ? " Desmarque o que você não quer que um provedor faça: só imagem pelo Google, por exemplo." : " Se o provedor da conversa não consegue, ele avisa e sugere outro caminho. No Mix & match você escolhe quem faz o quê."}
       </p>
       <table className="orq-quadro">
-        <thead><tr><th />{PROVEDORES.map((x) => <th key={x.id} className={cotas[x.id] === null ? "fora" : ""}><span><Selo agente={x.agente} tamanho={15} /> {x.nome}</span></th>)}</tr></thead>
+        <thead><tr><th />{PROVEDORES.map((x) => <th key={x.id} className={foraDe(x) ? "fora" : ""}><span><Selo agente={x.agente} tamanho={15} /> {x.nome}</span></th>)}</tr></thead>
         <tbody>
           {CAPACIDADES.map((c) => (
             <tr key={c.id}>
               <th scope="row">{c.nome}{mix && !PROVEDORES.some((x) => pode(x, c.id)) && PROVEDORES.some((x) => FAZ[x.id][c.id]) && <small>ninguém liberado</small>}{PROVEDORES.every((x) => FAZ[x.id][c.id] === null) && <small className="nenhum">o agente sugere outro caminho</small>}</th>
               {PROVEDORES.map((x) => {
-                const f = FAZ[x.id][c.id], k = chaveDe(x.id, c.id), fora = cotas[x.id] === null;
+                const f = FAZ[x.id][c.id], k = chaveDe(x.id, c.id), fora = foraDe(x);
                 const ligada = !p.vetados.includes(k);
                 return (
                   <td key={x.id} className={fora ? "fora" : ""}>
@@ -220,10 +285,24 @@ function Texto({ t }: { t: string }) {
   );
 }
 
-function Cota({ c }: { c: CotaOrq | null | undefined | "lendo" }) {
+function EstadoAgente({ s }: { s: SituacaoAgente }) {
+  if (!s.instalado) {
+    return <span className="tag cor-gray" title={s.falta ?? undefined}>não instalado</span>;
+  }
+  if (!s.pronto) {
+    return <span className="tag cor-orange" title={s.falta ?? undefined}>{s.adaptador ? "falta o adaptador" : "indisponível"}</span>;
+  }
+  if (s.desatualizado) {
+    return <span className="tag cor-yellow" title={`Adaptador ${s.versao ?? "sem versão"}; o atual é ${s.esperada}`}>desatualizado</span>;
+  }
+  return <span className="tag cor-green">pronto</span>;
+}
+
+function Cota({ c, naoInstalado }: { c: CotaOrq | null | undefined | "lendo"; naoInstalado?: boolean }) {
+  const ausente = naoInstalado ?? c === null;
   return (
     <span className="orq-cotas">
-      {c === "lendo" ? "Vendo quanto resta da conta…" : c === null ? "Não instalado neste computador" : !c?.janelas.length ? (c?.acabou ? "A conta está sem cota agora" : "Uso da conta: não informado") : c.janelas.map((j) => {
+      {c === "lendo" ? "Vendo quanto resta da conta…" : ausente ? "Não instalado neste computador" : !c?.janelas.length ? (c?.acabou ? "A conta está sem cota agora" : "Uso da conta: não informado") : c.janelas.map((j) => {
         const resta = Math.max(0, 100 - j.usado);
         return (
           <span key={j.nome} className={`orq-cota${resta < 10 ? " fim" : resta < 30 ? " pouco" : ""}`} title={`${j.nome}: resta ${resta}%.${j.volta ? ` Renova ${quando(j.volta)}.` : ""}`}>

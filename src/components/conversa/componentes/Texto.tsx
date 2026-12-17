@@ -4,6 +4,8 @@ import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Codigo } from "./Codigo";
 import { ComCopiar, copiarTabela } from "./Copiar";
+import { ImagemExterna } from "./ImagemExterna";
+import { imagemExterna } from "./urlImagem";
 import { caminhoLocal, urlDaImagem } from "../../../api";
 
 function TabelaDoTexto({ children }: { children?: ReactNode }) {
@@ -22,15 +24,22 @@ const quebras = () => (arvore: No) => {
   passar(arvore);
 };
 const PLUGINS = [remarkGfm, quebras];
-// além de http(s), valem os documentos e os arquivos do atelier
-const endereco = (u: string) => (/^(atelier|file):\/\//.test(u) || /^[a-z]:([\\/]|%5c)/i.test(u) ? u : defaultUrlTransform(u));
-/** `![](...)` com um arquivo do computador (de qualquer pasta): o núcleo serve. Endereço da internet fica como era. */
+// além de http(s), valem os documentos, arquivos do atelier e imagens embutidas (data:/blob:)
+const endereco = (u: string, chave: string) => (
+  /^(atelier|file):\/\//.test(u) || /^[a-z]:([\\/]|%5c)/i.test(u) || (chave === "src" && /^(data:image\/|blob:)/i.test(u))
+    ? u
+    : defaultUrlTransform(u)
+);
+/** `![](...)` com arquivo do computador: o núcleo serve. Imagem da internet: só carrega depois do clique (#117). */
 function ImagemDoTexto({ src, alt, title }: { src?: string | Blob; alt?: string; title?: string }) {
-  const endereco = typeof src === "string" ? src : "";
-  const caminho = caminhoLocal(endereco);
+  const bruto = typeof src === "string" ? src : "";
+  const externa = imagemExterna(bruto);
+  if (externa) return <ImagemExterna url={externa.url} dominio={externa.dominio} alt={alt} title={title} />;
+  // `/api/...` já é rota do núcleo local, não caminho no disco
+  const caminho = bruto.startsWith("/api/") ? null : caminhoLocal(bruto);
   // reduzida, para uma conversa cheia de capturas não pesar; o GIF vai inteiro, senão para de se mexer
   const local = caminho && urlDaImagem(caminho, /\.gif$/i.test(caminho) ? undefined : 800);
-  return <img src={local ?? (endereco || undefined)} alt={alt ?? ""} title={title} loading="lazy" />;
+  return <img src={local ?? (bruto || undefined)} alt={alt ?? ""} title={title} loading="lazy" />;
 }
 
 const PARTES = {

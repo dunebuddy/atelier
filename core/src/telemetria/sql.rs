@@ -13,7 +13,7 @@ agentes bancadas busca canais chamados chave consultas conversa_eventos conversa
 mencoes mensagens modelos notas propriedades relacoes segredos tipo_propriedades tipos versoes visoes sqlite_master \
 a agente agora alvo alvo_id apagado_em arquivada assunto atualizada_em atualizado_em autor aviso calado canal codigo \
 comecou_em conclusao config conteudo conversa conversa_id cor corpo criada_em criado_em criado_por curto cwd dados de_id \
-descricao documento editado_em em encerrado_em encerrado_por endereco escreve esforco especie espera esperando estado \
+descricao documento editado_em em encerrado_em encerrado_por endereco escreve esforco esforco_aplicado esforco_erro especie espera esperando estado \
 evento exportada_em falhou favorito filtro fixa grupo hex hora icone id interrompido item_id layout lendo lida_em \
 mensagem modelo motivo mudou nome opcoes ordem origem padrao pai_id para_id parado pasta pede pedido prop_id \
 propriedade_id props ref respondido resultado saiu_em seq sessao sessao_agente sql terminou_em texto tipo tipo_id titulo \

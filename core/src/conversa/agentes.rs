@@ -140,15 +140,63 @@ fn adaptador_codex() -> PathBuf {
     pasta_acp().join("codex").join("node_modules").join("@agentclientprotocol").join("codex-acp").join("dist").join("index.js")
 }
 
-/// A versão do adaptador baixado (None: não há, ou é de antes de o atelier anotar a versão).
-fn versao_adaptador(id: &str) -> Option<String> {
-    let pj = |p: PathBuf| std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["version"].as_str().map(String::from));
+fn extrair_versao(saida: &str) -> Option<String> {
+    let linha = saida.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let tok = linha
+        .split_whitespace()
+        .map(|t| t.trim_start_matches('v'))
+        .find(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .unwrap_or_else(|| linha.trim_start_matches('v'));
+    (!tok.is_empty()).then(|| tok.to_string())
+}
+
+fn versao_do_executavel(bin: &Path) -> Option<String> {
+    if !bin.is_file() {
+        return None;
+    }
+    let mut c = std::process::Command::new(bin);
+    c.arg("--version");
+    crate::sistema::ambiente_limpo(&mut c);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    let s = c.output().ok()?;
+    if !s.status.success() {
+        return None;
+    }
+    extrair_versao(&String::from_utf8_lossy(&s.stdout))
+}
+
+fn versao_adaptador_em(pasta: &Path, id: &str) -> Option<String> {
+    let pj = |p: PathBuf| {
+        std::fs::read_to_string(p)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v["version"].as_str().map(|s| s.trim().to_string()))
+            .filter(|v| !v.is_empty())
+    };
     match id {
-        "claude" => std::fs::read_to_string(pasta_acp().join("claude").join("VERSAO")).ok().map(|v| v.trim().to_string()),
-        "codex" => pj(pasta_acp().join("codex").join("node_modules").join("@agentclientprotocol").join("codex-acp").join("package.json")),
-        "pi" => pj(pasta_acp().join("pi").join("node_modules").join("pi-acp").join("package.json")),
+        "claude" => {
+            let dir = pasta.join("claude");
+            let arq = dir.join("VERSAO");
+            if let Some(v) = std::fs::read_to_string(&arq).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+                return Some(v);
+            }
+            let v = versao_do_executavel(&dir.join(exe("claude-agent-acp")))?;
+            let _ = std::fs::write(&arq, &v);
+            Some(v)
+        }
+        "codex" => pj(pasta.join("codex").join("node_modules").join("@agentclientprotocol").join("codex-acp").join("package.json")),
+        "pi" => pj(pasta.join("pi").join("node_modules").join("pi-acp").join("package.json")),
         _ => None,
     }
+}
+
+/// A versão do adaptador baixado (None: não há ou não foi possível ler).
+fn versao_adaptador(id: &str) -> Option<String> {
+    versao_adaptador_em(&pasta_acp(), id)
 }
 
 /// A versão do adaptador que esta versão do atelier usa.
@@ -358,5 +406,72 @@ pub fn preparar(id: &str) -> Result<(), String> {
         }
         _ if AGENTES.iter().any(|a| a.0 == id) => Ok(()),
         _ => Err(format!("agente desconhecido: {id}")),
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    fn pasta_temp(nome: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("atelier-teste-agentes-{nome}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn extrair_versao_formatos() {
+        assert_eq!(extrair_versao("0.117.1\n").as_deref(), Some("0.117.1"));
+        assert_eq!(extrair_versao("v0.117.1\n").as_deref(), Some("0.117.1"));
+        assert_eq!(extrair_versao("claude-agent-acp 0.117.1\n").as_deref(), Some("0.117.1"));
+        assert_eq!(extrair_versao("   \n  "), None);
+    }
+
+    #[test]
+    fn versao_adaptador_claude_e_outros() {
+        let base = pasta_temp("versao");
+        let claude = base.join("claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::write(claude.join("VERSAO"), "0.117.1\n").unwrap();
+        assert_eq!(versao_adaptador_em(&base, "claude").as_deref(), Some("0.117.1"));
+
+        // codex e pi continuam lendo package.json
+        let codex = base.join("codex/node_modules/@agentclientprotocol/codex-acp");
+        std::fs::create_dir_all(&codex).unwrap();
+        std::fs::write(codex.join("package.json"), r#"{ "version": "2.14.1" }"#).unwrap();
+        assert_eq!(versao_adaptador_em(&base, "codex").as_deref(), Some("2.14.1"));
+
+        let pi = base.join("pi/node_modules/pi-acp");
+        std::fs::create_dir_all(&pi).unwrap();
+        std::fs::write(pi.join("package.json"), r#"{ "version": "0.0.36" }"#).unwrap();
+        assert_eq!(versao_adaptador_em(&base, "pi").as_deref(), Some("0.0.36"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn versao_claude_sem_arquivo_versao_usa_executavel() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = pasta_temp("claude-exec");
+        let claude = base.join("claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        let bin = claude.join(exe("claude-agent-acp"));
+        std::fs::write(&bin, "#!/bin/sh\necho 0.117.1\n").unwrap();
+        let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin, perms).unwrap();
+
+        // sem arquivo VERSAO: lê do executável e grava VERSAO
+        assert_eq!(versao_adaptador_em(&base, "claude").as_deref(), Some("0.117.1"));
+        assert_eq!(std::fs::read_to_string(claude.join("VERSAO")).unwrap().trim(), "0.117.1");
+
+        // com arquivo VERSAO vazio: também cai no executável
+        std::fs::write(claude.join("VERSAO"), "  \n").unwrap();
+        assert_eq!(versao_adaptador_em(&base, "claude").as_deref(), Some("0.117.1"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

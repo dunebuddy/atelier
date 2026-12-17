@@ -182,12 +182,14 @@
 .cv-plano-cab { display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 12px; font-size: 12.5px; text-align: left; }
 .cv-plano-prog { width: 70px; height: 5px; border-radius: 99px; background: var(--hover); overflow: hidden; }
 .cv-plano-prog span { display: block; height: 100%; background: var(--t-green); border-radius: 99px; }
-.cv-plano-atual { display: inline-flex; align-items: center; gap: 5px; color: var(--texto-2); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; }
+.cv-plano-atual { display: inline-flex; align-items: center; gap: 5px; color: var(--texto-2); overflow: hidden; white-space: nowrap; min-width: 0; flex: 1; }
+.cv-plano-atual > span:not(.cv-selo):not(.cv-pontinhos) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; }
 .cv-tarefas { list-style: none; margin: 0; padding: 0 12px 10px; display: flex; flex-direction: column; gap: 3px; position: relative; max-height: 180px; overflow-y: auto; }
 .cv-tarefas li { display: flex; align-items: center; gap: 9px; font-size: 13px; padding: 3px 0; }
-.cv-tarefas .marca { display: grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; flex-shrink: 0; color: var(--texto-3); }
-.cv-tarefas .feita .marca { background: var(--t-green); color: var(--bg); }
-.cv-tarefas .feita .texto { color: var(--texto-3); text-decoration: line-through; text-decoration-color: var(--borda-forte); }
+.cv-tarefas .texto { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.cv-tarefas .marca { display: grid; place-items: center; width: 16px; height: 18px; flex-shrink: 0; color: var(--texto-3); }
+.cv-tarefas .feito .marca { color: var(--t-green); }
+.cv-tarefas .feito .texto { color: var(--texto-3); text-decoration: line-through; text-decoration-color: var(--borda-forte); }
 .cv-tarefas .fazendo .marca { color: var(--acento); }
 .cv-tarefas .fazendo .texto { color: var(--texto); font-weight: 600; }
 .cv-tarefas .pendente .texto { color: var(--texto-2); }
@@ -534,13 +536,14 @@
 .cvs-corpo { position: relative; max-height: min(240px, 40vh); overflow-y: auto; margin-bottom: 6px; padding: 0 6px 2px; }
 .cvs-corpo .cv-tarefas { max-height: none; overflow: visible; padding: 0 8px 2px; }
 .cvs-corpo .cv-tarefas li { gap: 7px; font-size: 12.5px; align-items: flex-start; }
-.cvs-corpo .cv-tarefas .marca { width: 12px; height: 18px; border-radius: 0; background: none; color: var(--texto-3); }
+.cvs-corpo .cv-tarefas .marca { width: 14px; height: 18px; border-radius: 0; background: none; color: var(--texto-3); }
 .cvs-corpo .cv-tarefas .feito .marca { color: var(--t-green); }
 .cvs-corpo .cv-tarefas .feito .texto { color: var(--texto-3); }
 .cvs-corpo .cv-tarefas .fazendo .marca { color: var(--acento); }
-.cvs-agora { display: flex; align-items: center; gap: 7px; padding: 0 12px 9px 26px; font-size: 12.5px; color: var(--texto-2); }
-.cvs-agora span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cvs-agora svg { flex-shrink: 0; color: var(--acento); }
+.cvs-agora { display: flex; align-items: center; gap: 7px; padding: 0 12px 9px 14px; font-size: 12.5px; color: var(--texto-2); }
+.cvs-agora > span:not(.cv-selo):not(.cvs-agora-marca) { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cvs-agora-marca { flex-shrink: 0; display: grid; place-items: center; width: 14px; height: 18px; color: var(--acento); }
+.cvs-agora-marca.aguardando { color: var(--texto-3); }
 .cvs-vazio { padding: 2px 8px 4px; font-size: 12.5px; color: var(--texto-3); }
 @media (prefers-reduced-motion: reduce) { .cvs-seta { transition: none; } }
 /* a lista de imagens é virtual: a caixa tem a altura de todas, e só as fileiras à vista existem (GradeDeImagens) */
@@ -572,6 +575,7 @@
 .cv-previa { position: fixed; z-index: 300; max-width: min(360px, 45vw); max-height: min(280px, 45vh); border-radius: 10px; border: 1px solid var(--borda-forte); background: var(--bg); box-shadow: 0 12px 32px rgb(0 0 0 / .35); pointer-events: none; }
 .cv-chip .cv-chip-ver { display: inline-flex; align-items: center; gap: 5px; color: inherit; }
 .cv-chip .cv-chip-ver:not(:disabled):hover { color: var(--texto); }
+.cv-chip-meta { color: var(--texto-3); font-size: 11px; font-variant-numeric: tabular-nums; }
 .cv-enviado .quando { font-size: 11px; color: var(--texto-3); white-space: nowrap; }
 .cv-enviado:hover .quando { display: none; }
 

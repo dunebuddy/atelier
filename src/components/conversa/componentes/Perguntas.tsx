@@ -48,6 +48,7 @@ export function Perguntas({ quem, perguntas, mensagem, respondidas, recusada, ao
   const [enviado, setEnviado] = useState<{ textos?: string[]; recusada?: string } | null>(null);
   const espera = useRef<number | undefined>(undefined);
   const caixa = useRef<HTMLDivElement>(null);
+  const enviarBtn = useRef<HTMLButtonElement>(null);
   const andou = useRef(false);
   const viuResumo = useRef(false);
 
@@ -64,9 +65,14 @@ export function Perguntas({ quem, perguntas, mensagem, respondidas, recusada, ao
     if (i >= total) viuResumo.current = true;
     setPasso(Math.max(0, Math.min(total, i)));
   };
-  // ao chegar numa pergunta de escrever, o cursor já vai para o campo (só depois de o Paulo andar no cartão)
+  // ao chegar numa pergunta de escrever ou no resumo pronto, o foco vai para o lugar certo (só depois de andar no cartão)
   useEffect(() => {
-    if (andou.current) caixa.current?.querySelector<HTMLElement>(".nc-passo.atual :is(textarea, input)")?.focus({ preventScroll: true });
+    if (!andou.current) return;
+    if (resumo) {
+      if (faltam.length === 0) enviarBtn.current?.focus({ preventScroll: true });
+      return;
+    }
+    caixa.current?.querySelector<HTMLElement>(".nc-passo.atual :is(textarea, input)")?.focus({ preventScroll: true });
   }, [passo]);
   useEffect(() => () => window.clearTimeout(espera.current), []);
 
@@ -117,7 +123,17 @@ export function Perguntas({ quem, perguntas, mensagem, respondidas, recusada, ao
   // de volta. Na última pergunta o "Próxima" já leva ao resumo.
   const atalho = !uma && passo < total - 1 && faltam.length === 0 && (viuResumo.current || perguntas.every(respondida));
   return (
-    <div className="nc-cartao nc-perguntas" ref={caixa}>
+    <div
+      className="nc-cartao nc-perguntas"
+      ref={caixa}
+      onKeyDown={(e) => {
+        if (!resumo || faltam.length > 0 || e.key !== "Enter" || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || e.nativeEvent.isComposing) return;
+        const interativo = (e.target as HTMLElement | null)?.closest("button, a[href], [role='button'], input, textarea, select");
+        if (interativo && interativo !== enviarBtn.current) return;
+        e.preventDefault();
+        enviar();
+      }}
+    >
       <div className="nc-perg-cab">
         <CircleHelp size={14} /> <b>{quem} pergunta</b>
         {!uma && <span className="nc-perg-conta">{resumo ? "Resumo" : `${passo + 1} de ${total}`}</span>}
@@ -152,13 +168,14 @@ export function Perguntas({ quem, perguntas, mensagem, respondidas, recusada, ao
                 className: `nc-campo${p.tipo === "texto" ? "" : " nc-outra"}`,
                 value: resposta(p).escrito,
                 "aria-label": p.pergunta,
-                placeholder: p.observacao ? "Outra resposta ou observação (opcional)" : p.tipo === "texto" ? (uma ? "Sua resposta (Enter responde)" : "Sua resposta") : uma ? "Outra coisa… (Enter responde)" : "Outra coisa…",
+                placeholder: p.observacao ? "Outra resposta ou observação (opcional)" : p.tipo === "texto" ? (uma ? "Sua resposta (Enter responde)" : "Sua resposta (Enter avança)") : uma ? "Outra coisa… (Enter responde)" : "Outra coisa… (Enter avança)",
                 onChange: (e: { target: { value: string } }) => escrever(p, e.target.value),
                 onKeyDown: (e: React.KeyboardEvent) => {
                   if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
                   e.preventDefault();
-                  if (uma) { if (respondida(p) || p.opcional) enviar(); }
-                  else if (resposta(p).escrito.trim()) ir(passo + 1);
+                  if (!(respondida(p) || p.opcional)) return;
+                  if (uma) enviar();
+                  else ir(passo + 1);
                 },
               };
               return linha ? <input type={p.entrada ?? "text"} {...props} /> : <textarea rows={3} {...props} />;
@@ -187,7 +204,7 @@ export function Perguntas({ quem, perguntas, mensagem, respondidas, recusada, ao
         {atalho && <button type="button" className="btn nc-ir-resumo" onClick={() => ir(total)}>Ir ao resumo</button>}
         {resumo && faltam.length > 0 && <span className="nc-fraco">Falta a {faltam.map(({ i }) => i + 1).join(", ")}</span>}
         {uma ? comBotao && <button type="button" className="btn primario" disabled={!podeResponder} onClick={() => enviar()}><Check size={14} /> Responder</button>
-          : resumo ? <button type="button" className="btn primario" disabled={faltam.length > 0} onClick={() => enviar()}><Send size={13} /> Enviar</button>
+          : resumo ? <button ref={enviarBtn} type="button" className="btn primario" disabled={faltam.length > 0} onClick={() => enviar()}><Send size={13} /> Enviar</button>
           : <button type="button" className="btn primario" onClick={() => ir(passo + 1)}>Próxima <ChevronRight size={14} /></button>}
       </div>}
     </div>

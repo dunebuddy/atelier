@@ -276,7 +276,7 @@ com a diretiva de fábrica e o que cada provedor consegue fazer, em `catalogo.js
 
 - Cada tarefa é uma conversa com `pai_id`: não aparece na lista nem na busca, e sai junto com a de cima.
 - Só o orquestrador fala com a equipe. O relato volta como mensagem dele (evento `retorno`), e ele confere.
-- Até 5 ao mesmo tempo por conversa (de 1 a 10, em Configurações → Orquestrador); na mesma pasta, só uma que escreve por vez (uma worktree por tarefa fica para depois).
+- Até 3 ao mesmo tempo por conversa (de 1 a 10, em Configurações → Orquestrador); na mesma pasta, só uma que escreve por vez (uma worktree por tarefa fica para depois).
 - Conta com menos de 10% é poupada se outra liberada tem folga. Sem resposta, a cota é "desconhecida", nunca cheia nem vazia.
 - O app fechou no meio: as tarefas ficam "interrompidas", e o orquestrador sabe disso na próxima mensagem.
 - Arquivos mudados: os da equipe entram na mesma lista, com o selo de quem mudou (lidos da conversa da tarefa por

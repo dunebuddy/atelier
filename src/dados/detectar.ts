@@ -11,7 +11,7 @@ export interface Detectado {
 
 export function formatoDoArquivo(nome: string): Exclude<Formato, "texto"> | null {
   const ext = nome.split(".").pop()?.toLowerCase();
-  if (ext === "json") return "json";
+  if (ext === "json" || ext === "har") return "json";
   if (ext === "jsonl" || ext === "ndjson") return "jsonl";
   if (ext === "yaml" || ext === "yml") return "yaml";
   if (ext === "toml") return "toml";

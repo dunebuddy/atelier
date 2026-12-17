@@ -27,13 +27,37 @@ export interface Trabalho {
   resultado?: string | null; comecou_em?: string | null; terminou_em?: string | null;
   /** os títulos que ela já teve, o mais velho primeiro */
   anteriores?: string[];
+  /** esforço pedido, o efetivo e o motivo se não pôde ser aplicado */
+  esforco?: string;
+  esforco_aplicado?: string;
+  esforco_erro?: string;
 }
 /** O que o orquestrador aguarda de fora (esperas.rs). `fim` vazio: ainda esperando. */
 export interface Espera {
   id: number; o_que: string; link?: string | null; tipico_min?: number | null;
   desde: string; fim?: "ok" | "falhou" | "sem_noticia" | null; terminou_em?: string | null;
 }
-export type Relato = Pick<Trabalho, "id" | "tarefa" | "agente" | "modelo" | "estado"> & { texto: string; arquivos: string[] };
+export type Relato = Pick<Trabalho, "id" | "tarefa" | "agente" | "modelo" | "estado" | "esforco" | "esforco_aplicado" | "esforco_erro"> & { texto: string; arquivos: string[] };
+
+const ESFORCO: Record<string, string> = {
+  default: "padrão", none: "nenhum", minimal: "mínimo", low: "baixo", medium: "médio", high: "alto",
+  xhigh: "muito alto", extra_high: "muito alto", extra: "extra", max: "máximo", ultra: "ultra",
+};
+const nomeDoEsforco = (v?: string) => (v ? ESFORCO[v.toLowerCase()] ?? v : "");
+function detalheEsforco(t: Pick<Trabalho, "esforco" | "esforco_aplicado" | "esforco_erro">) {
+  if (t.esforco_erro) {
+    const onde = t.esforco_aplicado ? `; rodou em ${nomeDoEsforco(t.esforco_aplicado)}` : "; rodou no padrão";
+    return `Esforço: pedido ${nomeDoEsforco(t.esforco)} — ${t.esforco_erro}${onde}`;
+  }
+  if (t.esforco && t.esforco_aplicado) {
+    return t.esforco.toLowerCase() === t.esforco_aplicado.toLowerCase()
+      ? `Esforço: ${nomeDoEsforco(t.esforco_aplicado)}`
+      : `Esforço: ${nomeDoEsforco(t.esforco_aplicado)} (pedido ${nomeDoEsforco(t.esforco)})`;
+  }
+  if (t.esforco) return `Esforço pedido: ${nomeDoEsforco(t.esforco)}`;
+  if (t.esforco_aplicado) return `Esforço: ${nomeDoEsforco(t.esforco_aplicado)} (padrão)`;
+  return "";
+}
 
 export const ativa = (t: Trabalho) => t.estado === "fila" || t.estado === "rodando" || t.estado === "esperando";
 const ESTADO: Record<Trabalho["estado"], string> = { fila: "Na fila", rodando: "Trabalhando", esperando: "Esperando você", pronta: "Terminou", falhou: "Não conseguiu", parada: "Parada", interrompida: "Interrompida" };
@@ -49,9 +73,10 @@ function duracao(t: Trabalho) {
 
 const FIM = { ok: "Deu certo", falhou: "Falhou", sem_noticia: "Sem notícia" };
 const CLASSE_DO_FIM = { ok: "pronta", falhou: "falhou", sem_noticia: "interrompida" };
-const ICONE_DO_FIM = { ok: <Check size={13} />, falhou: <X size={13} />, sem_noticia: <CircleHelp size={13} /> };
+const ICONE_DO_FIM = { ok: <Check size={12} strokeWidth={2.5} />, falhou: <X size={12} />, sem_noticia: <CircleHelp size={12} /> };
 
-function Esperas({ lista }: { lista: Espera[] }) {
+/** O que o orquestrador aguarda de fora: exibido dentro do card Tarefas, alinhado com a lista (#123, #127). */
+export function Esperas({ lista, solo }: { lista: Espera[]; solo?: boolean }) {
   // o tempo passado anda sozinho
   const [, setAgora] = useState(0);
   const aberta = lista.some((e) => !e.fim);
@@ -60,26 +85,26 @@ function Esperas({ lista }: { lista: Espera[] }) {
     const t = window.setInterval(() => setAgora(Date.now()), 20_000);
     return () => window.clearInterval(t);
   }, [aberta]);
+  if (!lista.length) return null;
   return (
-    <>
+    <ul className={`cv-esperas${solo ? " solo" : ""}`}>
       {lista.map((e) => {
         const min = Math.max(0, Math.floor(((e.fim && e.terminou_em ? new Date(e.terminou_em).getTime() : Date.now()) - new Date(e.desde).getTime()) / 60_000));
         const tempo = e.fim ? `${FIM[e.fim]} em ${min} min` : e.tipico_min ? `${min} de ~${e.tipico_min} min` : `há ${min} min`;
         return (
-          <div key={e.id} className={`orq-trab orq-espera ${e.fim ? CLASSE_DO_FIM[e.fim] : "esperando"}`}>
-            <div>
-              <span className="orq-trab-ic">{e.fim ? ICONE_DO_FIM[e.fim] : <Hourglass size={13} />}</span>
-              <span className="orq-trab-texto">
-                <b title={e.o_que}>{e.o_que}</b>
-                <span>{e.fim === "sem_noticia" ? FIM.sem_noticia : tempo} · desde {new Date(e.desde).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}</span>
-              </span>
-              {e.link && <button className="orq-espera-link" title={e.link} aria-label={`Abrir o link de ${e.o_que}`} onClick={() => abrir({ v: "site", url: e.link! }, true)}><ExternalLink size={13} /></button>}
-            </div>
-            {!e.fim && !!e.tipico_min && <i className="orq-espera-barra"><em style={{ width: `${Math.min(100, (min / e.tipico_min) * 100)}%` }} /></i>}
-          </div>
+          <li key={e.id} className={`cv-espera ${e.fim ? CLASSE_DO_FIM[e.fim] : "esperando"}`}>
+            <span className="quem" title="Espera do orquestrador"><Hourglass size={13} /></span>
+            <span className="cv-espera-corpo">
+              <span className="cv-espera-titulo" title={e.o_que}>{e.o_que}</span>
+              <span className="cv-espera-det">{e.fim === "sem_noticia" ? FIM.sem_noticia : tempo} · desde {new Date(e.desde).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}</span>
+              {!e.fim && !!e.tipico_min && <i className="orq-espera-barra"><em style={{ width: `${Math.min(100, (min / e.tipico_min) * 100)}%` }} /></i>}
+            </span>
+            {e.link && <button className="orq-espera-link" title={e.link} aria-label={`Abrir o link de ${e.o_que}`} onClick={() => abrir({ v: "site", url: e.link! }, true)}><ExternalLink size={12} /></button>}
+            <span className="marca" title={e.fim ? FIM[e.fim] : "Aguardando"}>{e.fim ? ICONE_DO_FIM[e.fim] : <Clock size={12} />}</span>
+          </li>
         );
       })}
-    </>
+    </ul>
   );
 }
 
@@ -119,23 +144,29 @@ function Chamadas({ t }: { t: Trabalho }) {
 /** As terminadas que aparecem sem pedir. */
 const TERMINADAS = 5;
 
-interface PropsDaEquipe { lista: Trabalho[]; esperas: Espera[]; ciclo: Ciclo; parar: (t: Trabalho) => void; reiniciar: (t: Trabalho) => void; permitir: (t: Trabalho, opcao: string) => void }
+interface PropsDaEquipe { lista: Trabalho[]; ciclo: Ciclo; parar: (t: Trabalho) => void; reiniciar: (t: Trabalho) => void; permitir: (t: Trabalho, opcao: string) => void }
 
-export function Equipe({ lista, esperas, ciclo, parar, reiniciar, permitir }: PropsDaEquipe) {
+export function Equipe({ lista, ciclo, parar, reiniciar, permitir }: PropsDaEquipe) {
   const [aberto, setAberto] = useState<number | null>(null);
   const [todas, setTodas] = useState(false);
   // como nas tarefas: quem trabalha no topo, depois a fila, e quem terminou embaixo (a última primeiro)
   const [agora, antes] = separar(lista, ciclo.tarefa);
-  const [esperasAgora, esperasAntes] = separar(esperas, ciclo.espera);
   const andando = agora.filter((t) => t.estado === "rodando" || t.estado === "esperando");
   const terminadas = agora.filter((t) => !ativa(t)).reverse();
   const vistas = [...andando, ...agora.filter((t) => t.estado === "fila"), ...(todas ? terminadas : terminadas.slice(0, TERMINADAS))];
-  if (!lista.length && !esperas.length) return <div className="cvs-vazio">Os modelos que o orquestrador chamar aparecem aqui.</div>;
-  const linha = (t: Trabalho) => (
+  if (!lista.length) return <div className="cvs-vazio">Os modelos que o orquestrador chamar aparecem aqui.</div>;
+  const linha = (t: Trabalho) => {
+    const esf = detalheEsforco(t);
+    const seloEsforco = t.esforco_erro
+      ? <span className="orq-trab-esforco aviso" title={esf}>· {nomeDoEsforco(t.esforco)} (não aplicado)</span>
+      : t.esforco
+        ? <span className="orq-trab-esforco" title={esf}>· {nomeDoEsforco(t.esforco_aplicado || t.esforco)}</span>
+        : null;
+    return (
       <div key={t.id} className={`orq-trab ${t.estado}${aberto === t.id ? " aberto" : ""}`}>
         <button aria-expanded={aberto === t.id} onClick={() => setAberto(aberto === t.id ? null : t.id)}>
           <Selo agente={t.agente} tamanho={18} />
-          <span className="orq-trab-texto"><b>{t.modelo}</b><span title={t.tarefa}>{t.tarefa}</span></span>
+          <span className="orq-trab-texto"><b>{t.modelo}{seloEsforco}</b><span title={t.tarefa}>{t.tarefa}</span></span>
           <Icone t={t} />
         </button>
         {t.estado === "esperando" && t.espera && (
@@ -149,6 +180,7 @@ export function Equipe({ lista, esperas, ciclo, parar, reiniciar, permitir }: Pr
         {aberto === t.id && (
           <div className="orq-trab-mais">
             <p>{[nomeDoEstado(t), duracao(t)].filter(Boolean).join(", ")}</p>
+            {esf && <p className={t.esforco_erro ? "orq-trab-esforco-det aviso" : "orq-trab-esforco-det"}>{esf}</p>}
             {t.estado === "rodando" && t.agora && <p className="orq-trab-agora" title={t.agora}>Agora: {t.agora}</p>}
             {t.motivo && <p>Por que ele: {t.motivo}</p>}
             {!!t.anteriores?.length && <p className="orq-trab-antes">Antes: {[...t.anteriores].reverse().join(" · ")}</p>}
@@ -159,14 +191,13 @@ export function Equipe({ lista, esperas, ciclo, parar, reiniciar, permitir }: Pr
           </div>
         )}
       </div>
-  );
+    );
+  };
   return (
     <>
-      <Esperas lista={esperasAgora} />
       {vistas.map(linha)}
       {terminadas.length > TERMINADAS && <button className="orq-trab-todas" onClick={() => setTodas(!todas)}>{todas ? "Mostrar menos" : `Mostrar mais ${terminadas.length - TERMINADAS}`}</button>}
-      <GrupoRecolhido titulo="Do ciclo anterior" n={antes.length + esperasAntes.length}>
-        <Esperas lista={esperasAntes} />
+      <GrupoRecolhido titulo="Do ciclo anterior" n={antes.length}>
         {[...antes].reverse().map(linha)}
       </GrupoRecolhido>
     </>
@@ -175,17 +206,15 @@ export function Equipe({ lista, esperas, ciclo, parar, reiniciar, permitir }: Pr
 
 /** Quem faz o quê agora, numa linha: a mesma conta da faixa e do card Orquestração. `orq`: itens da lista em que o
  *  orquestrador está trabalhando neste turno. */
-export function contaDaEquipe(lista: Trabalho[], esperas: Espera[], orq: number) {
+export function contaDaEquipe(lista: Trabalho[], orq: number) {
   const n = (e: Trabalho["estado"]) => lista.filter((t) => t.estado === e).length;
   const rodando = n("rodando"), pede = n("esperando"), fila = n("fila");
-  const abertas = esperas.filter((e) => !e.fim);
   const partes = [
     pede && `${pede} esperando você`,
     rodando && `${rodando} ${orq ? "com a equipe" : "trabalhando"}`,
     orq && `${orq} com o orquestrador`,
     fila && `${fila} na fila`,
   ].filter(Boolean);
-  if (!rodando && !orq && !pede && abertas.length) partes.push(`aguardando ${abertas[0].o_que}${abertas.length > 1 ? ` e mais ${abertas.length - 1}` : ""}`);
   return partes.join(", ");
 }
 
@@ -193,13 +222,12 @@ export function contaDaEquipe(lista: Trabalho[], esperas: Espera[], orq: number)
 export function FaixaEquipe(p: PropsDaEquipe & { orq: number }) {
   const [aberta, setAberta] = useState(false);
   const espera = p.lista.some((t) => t.estado === "esperando");
-  // a faixa é da equipe e das esperas: o orquestrador sozinho já aparece na lista de tarefas
-  if (!p.lista.some(ativa) && !p.esperas.some((e) => !e.fim)) return null;
+  // a faixa é da equipe: o orquestrador sozinho e as esperas já aparecem em Tarefas
+  if (!p.lista.some(ativa)) return null;
   const trabalha = p.orq > 0 || p.lista.some((t) => t.estado === "rodando");
-  const parada = p.esperas.some((e) => !e.fim) || espera;
   return (
     <div className="orq-faixa">
-      <button aria-expanded={aberta || espera} onClick={() => setAberta(!aberta)}>{trabalha ? <Pontinhos /> : parada ? <Clock size={13} /> : <Circle size={11} />} {contaDaEquipe(p.lista, p.esperas, p.orq)} <ChevronDown size={13} className="cvs-seta" /></button>
+      <button aria-expanded={aberta || espera} onClick={() => setAberta(!aberta)}>{trabalha ? <Pontinhos /> : espera ? <Clock size={13} /> : <Circle size={11} />} {contaDaEquipe(p.lista, p.orq)} <ChevronDown size={13} className="cvs-seta" /></button>
       {(aberta || espera) && <div className="orq-faixa-lista"><Equipe {...p} /></div>}
     </div>
   );
@@ -221,6 +249,7 @@ export function Retorno({ tarefas, texto, hora, verArquivo }: { tarefas: Relato[
           </button>
           {aberta === i && (
             <div className="orq-retorno-corpo">
+              {t.esforco_erro && <p className="orq-trab-esforco-det aviso">{detalheEsforco(t)}</p>}
               {t.texto ? texto(t.texto) : <p>Não disse nada.</p>}
               {t.arquivos.length > 0 && <ul>{t.arquivos.map((a) => <li key={a}><button title={`${a}\nVer o que mudou`} onClick={() => verArquivo(t.id, a)}>{a}</button></li>)}</ul>}
             </div>

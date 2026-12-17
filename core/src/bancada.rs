@@ -189,14 +189,14 @@ pub struct Orquestrador {
     /// só as diretivas que a pessoa mudou: "provedor/modelo" → texto
     #[serde(default)]
     pub diretivas: std::collections::BTreeMap<String, String>,
-    /// quantas tarefas de cada conversa rodam ao mesmo tempo, de 1 a 10; None: 5
+    /// quantas tarefas de cada conversa rodam ao mesmo tempo, de 1 a 10; None: 3
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub juntas: Option<u32>,
 }
 
 impl Orquestrador {
     pub fn juntas(&self) -> usize {
-        self.juntas.unwrap_or(5).clamp(1, 10) as usize
+        self.juntas.unwrap_or(3).clamp(1, 10) as usize
     }
 }
 
@@ -513,6 +513,14 @@ mod testes {
         assert_eq!(normalizar("C:\\x\\trabalho\\"), "C:\\x\\trabalho");
         assert_eq!(normalizar("/home/p/trabalho/"), "/home/p/trabalho");
         assert_eq!(normalizar("/"), "/");
+    }
+
+    #[test]
+    fn orquestrador_juntas_padrao_e_limites() {
+        assert_eq!(Orquestrador::default().juntas(), 3);
+        assert_eq!(Orquestrador { juntas: Some(5), ..Default::default() }.juntas(), 5);
+        assert_eq!(Orquestrador { juntas: Some(0), ..Default::default() }.juntas(), 1);
+        assert_eq!(Orquestrador { juntas: Some(25), ..Default::default() }.juntas(), 10);
     }
 }
 

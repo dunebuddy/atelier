@@ -35,6 +35,7 @@ import { formatoDoArquivo } from "../dados/detectar";
 
 // árvore, jq e os leitores de YAML e TOML: só baixam quando um arquivo de dados abre
 const VisorDados = lazy(() => import("./dados/VisorDados").then((m) => ({ default: m.VisorDados })));
+const VisorTexto = lazy(() => import("./dados/VisorTexto").then((m) => ({ default: m.VisorTexto })));
 /** Até aqui um arquivo de texto abre, edita e aceita comentário; o de dados abre no visualizador até o segundo limite. */
 const TEXTO_MAXIMO = 3 * 1024 * 1024;
 const DADOS_MAXIMO = 100 * 1024 * 1024;
@@ -302,7 +303,7 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
     const antes = modRef.current;
     const i = await api.infoArquivo(caminho);
     const ler = ["texto", "markdown", "html", "diagrama"].includes(i.especie);
-    const grande = ler && i.tamanho > (formatoDoArquivo(caminho) ? DADOS_MAXIMO : TEXTO_MAXIMO);
+    const grande = ler && i.tamanho > (formatoDoArquivo(caminho) || i.especie === "texto" ? DADOS_MAXIMO : TEXTO_MAXIMO);
     let novo: string | null = null;
     if (ler && !grande) {
       const r = await fetch(urlDoArquivo(caminho), { cache: "no-store" });
@@ -473,8 +474,8 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
 
   // comentários: markdown, texto e HTML, vendo (não editando)
   const comoTabela = !!info && ehCsv && tabela && info.especie === "texto";
-  // o arquivo de dados grande só abre no visualizador (sem editar nem comentar)
-  const soVisor = !!dados && !!info && info.tamanho > TEXTO_MAXIMO;
+  // o arquivo de dados ou texto grande só abre no visualizador (sem editar nem comentar)
+  const soVisor = !!info && (!!dados || info.especie === "texto") && info.tamanho > TEXTO_MAXIMO;
   const comentavel = !!info && !editando && !comoTabela && !soVisor
     && ((texto != null && ["markdown", "texto", "html"].includes(info.especie)) || info.especie === "pdf");
   const { dados: coments, mexer } = useComentarios(caminho, comentavel);
@@ -614,7 +615,9 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
         ) : noVisor && texto != null ? (
           <Suspense fallback={<div className="vazio-grande">Abrindo…</div>}><VisorDados texto={editado ?? texto} formato={dados} /></Suspense>
         ) : info.especie === "texto" && texto != null ? (
-          <Moldura html={`<pre class="txt">${escaparHtml(editado ?? texto)}</pre>`} frame={moldura} aoCarregar={grifar} />
+          soVisor
+            ? <Suspense fallback={<div className="vazio-grande">Abrindo…</div>}><VisorTexto texto={texto} /></Suspense>
+            : <Moldura html={`<pre class="txt">${escaparHtml(editado ?? texto)}</pre>`} frame={moldura} aoCarregar={grifar} />
         ) : info.especie === "html" ? (
           // pelo caminho da pasta (CSS, imagens e scripts relativos funcionam), com o script de comentar
           <iframe key={versao} ref={moldura} onLoad={grifar} className="ex-moldura"

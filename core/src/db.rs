@@ -427,6 +427,11 @@ const MIGRACOES: &[&str] = &[
     "#,
     // 20 — o título de uma tarefa da equipe muda quando o trabalho dela muda; os de antes ficam aqui (lista em JSON).
     "ALTER TABLE conversa_tarefas ADD COLUMN titulos TEXT NOT NULL DEFAULT '[]';",
+    // 21 — o esforço que realmente valeu na tarefa e, quando o pedido não pôde ser aplicado, o motivo.
+    r#"
+    ALTER TABLE conversa_tarefas ADD COLUMN esforco_aplicado TEXT NOT NULL DEFAULT '';
+    ALTER TABLE conversa_tarefas ADD COLUMN esforco_erro TEXT NOT NULL DEFAULT '';
+    "#,
 ];
 
 // ---------- relações ----------

@@ -2,6 +2,11 @@
 .orq-prov { border: 1px solid var(--borda); border-radius: 12px; margin-bottom: 12px; overflow: hidden; }
 .orq-prov.fora > :not(header) { opacity: .5; }
 .orq-prov > header { display: flex; align-items: center; gap: 9px; padding: 9px 12px; background: var(--moldura); flex-wrap: wrap; }
+.orq-prov > header .tag { font-size: 11px; }
+.orq-preparar { padding: 3px 9px; font-size: 12px; }
+.orq-prov-aviso { margin: 0; padding: 8px 12px; border-top: 1px solid var(--borda); font-size: 12.5px; line-height: 1.45; background: var(--c-orange); color: var(--t-orange); }
+.orq-prov-aviso.erro { background: var(--c-red); color: var(--t-red); }
+.orq-prov-aviso.aviso-dica { background: var(--bg-fundo); color: var(--texto-2); }
 .orq-cotas { margin-left: auto; display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--texto-3); font-variant-numeric: tabular-nums; }
 .orq-cota { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .orq-cota > i { width: 44px; height: 5px; border-radius: 9px; background: var(--borda); overflow: hidden; }
@@ -79,11 +84,11 @@
 .orq-trab-mais { padding: 0 10px 9px 35px; font-size: 12px; line-height: 1.5; color: var(--texto-2); }
 .orq-trab-mais p { margin: 0 0 4px; }
 .orq-trab-mais .btn { margin: 4px 0 0 -8px; font-size: 12px; }
-.cv-tarefas .quem { flex-shrink: 0; height: 18px; display: grid; place-items: center; }
+.cv-tarefas .quem { flex-shrink: 0; width: 15px; height: 18px; display: grid; place-items: center; }
 .cv-tarefas li:not(.fazendo) .quem { opacity: .55; }
 /* o title é o de quem faz (o modelo ou o orquestrador), não o do desenho */
 .cv-tarefas .quem .cv-selo { pointer-events: none; }
-.cv-tarefas .nota { flex-shrink: 0; white-space: nowrap; font-size: 11px; color: var(--texto-3); }
+.cv-tarefas .nota { flex-shrink: 0; white-space: nowrap; font-size: 11px; line-height: 18px; color: var(--texto-3); }
 /* o resumo do card pode ser uma frase ("aguardando ..."): quem encolhe é ele, não o nome do card */
 .cvs-resumo .orq-resumo-card { min-width: 0; white-space: normal; text-align: right; line-height: 1.3; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .cvs-titulo:has(.orq-resumo-card) b { flex-shrink: 0; }
@@ -127,13 +132,31 @@
 .orq-trab-mais .orq-trab-agora { color: var(--texto-3); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .orq-trab.aberto > button .orq-trab-texto > span { white-space: normal; overflow-wrap: anywhere; }
 
-/* o que o orquestrador aguarda de fora */
-.orq-espera > div { display: flex; align-items: center; gap: 9px; padding: 6px 8px; }
-.orq-espera .orq-trab-ic { width: 18px; }
-.orq-espera .orq-trab-texto b { overflow-wrap: anywhere; }
-.orq-espera-link { flex-shrink: 0; color: var(--texto-3); display: grid; place-items: center; padding: 3px; }
-.orq-espera-link:hover { color: var(--texto); }
-.orq-espera-barra { display: block; height: 3px; margin: 0 8px 5px 35px; border-radius: 9px; background: var(--borda); overflow: hidden; }
+/* o que o orquestrador aguarda de fora (dentro do card Tarefas, alinhado com #123) */
+.cv-esperas { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; width: 100%; }
+.cvs-corpo .cv-esperas.solo { padding: 0 8px 2px; box-sizing: border-box; }
+.cv-plano .cv-esperas.solo { padding: 0 12px 10px; box-sizing: border-box; }
+.cv-tarefas li.cv-tarefas-esperas { padding: 2px 4px; margin: 1px -4px; border-radius: 8px; background: color-mix(in srgb, var(--hover) 55%, transparent); }
+.cv-espera { display: flex; align-items: flex-start; gap: 9px; padding: 3px 0; font-size: 13px; }
+.cvs-corpo .cv-espera { gap: 7px; font-size: 12.5px; }
+.cv-espera .quem { flex-shrink: 0; width: 15px; height: 18px; display: grid; place-items: center; color: var(--t-orange); }
+.cv-espera.pronta .quem, .cv-espera.interrompida .quem { color: var(--texto-3); opacity: .65; }
+.cv-espera.falhou .quem { color: var(--t-red); opacity: .8; }
+.cv-espera-corpo { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.cv-espera-titulo { font-weight: 550; line-height: 18px; overflow-wrap: anywhere; color: var(--texto); }
+.cv-espera.pronta .cv-espera-titulo, .cv-espera.interrompida .cv-espera-titulo { color: var(--texto-3); font-weight: 400; }
+.cv-espera-det { font-size: 11.5px; line-height: 1.3; color: var(--texto-3); }
+.cv-espera-link { flex-shrink: 0; color: var(--texto-3); display: grid; place-items: center; width: 18px; height: 18px; border-radius: 5px; }
+.cv-espera-link:hover { color: var(--texto); background: var(--hover); }
+.cv-espera .marca { display: grid; place-items: center; width: 16px; height: 18px; flex-shrink: 0; color: var(--texto-3); }
+.cvs-corpo .cv-espera .marca { width: 14px; }
+.cv-espera.esperando .marca { color: var(--t-orange); }
+.cv-espera.pronta .marca { color: var(--t-green); }
+.cv-espera.falhou .marca { color: var(--t-red); }
+.cv-espera-agora-ic { flex-shrink: 0; color: var(--t-orange); }
+.orq-espera-link { flex-shrink: 0; color: var(--texto-3); display: grid; place-items: center; width: 18px; height: 18px; border-radius: 5px; }
+.orq-espera-link:hover { color: var(--texto); background: var(--hover); }
+.orq-espera-barra { display: block; height: 3px; margin: 2px 0 1px; border-radius: 9px; background: var(--borda); overflow: hidden; }
 .orq-espera-barra em { display: block; height: 100%; background: var(--t-orange); }
 .orq-trab-mais .orq-trab-antes { color: var(--texto-3); font-size: 11.5px; }
 
@@ -145,3 +168,5 @@
 .orq-chamada span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--texto-2); }
 .orq-chamada button { padding: 1px 6px; border-radius: 6px; font-size: 11.5px; border: 1px solid var(--borda); color: var(--texto-2); }
 .orq-chamada button:hover { background: var(--hover); color: var(--texto); }
+.orq-trab-esforco { margin-left: 5px; font-weight: 400; font-size: 11px; color: var(--texto-3); }
+.orq-trab-esforco.aviso, .orq-trab-esforco-det.aviso { color: var(--t-orange); }

@@ -3,6 +3,7 @@
 use crate::db::{self, Erro, Res};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub struct Linha {
@@ -81,16 +82,254 @@ pub fn gravar(conn: &Connection, l: &Linha) -> Res<()> {
     Ok(())
 }
 
-/// Apaga a conversa e os trabalhos que ela passou.
-pub fn apagar(conn: &Connection, id: i64) -> Res<()> {
+/// Apaga a conversa e os trabalhos que ela passou. Devolve os IDs apagados (filhas e a própria).
+pub fn apagar(conn: &Connection, id: i64) -> Res<Vec<i64>> {
+    let mut apagados = vec![];
     let filhas: Vec<i64> = conn.prepare("SELECT id FROM conversas WHERE pai_id = ?")?.query_map([id], |r| r.get(0))?.filter_map(|x| x.ok()).collect();
     for f in filhas {
-        apagar(conn, f)?;
+        apagados.extend(apagar(conn, f)?);
     }
     conn.execute("DELETE FROM conversa_tarefas WHERE pai_id = ?1 OR conversa_id = ?1", [id])?;
     conn.execute("DELETE FROM conversa_eventos WHERE conversa_id = ?", [id])?;
     conn.execute("DELETE FROM conversas WHERE id = ?", [id])?;
+    apagados.push(id);
+    Ok(apagados)
+}
+
+/// Apaga a conversa (e suas tarefas filhas) do banco e limpa as pastas `<bancada>/conversas/<id>/`
+/// no disco, preservando arquivos que ainda sejam referenciados em documentos ou outras conversas.
+pub fn apagar_e_limpar(bancada: &str, conn: &Connection, id: i64) -> Res<()> {
+    let ids = apagar(conn, id)?;
+    limpar_pastas(bancada, conn, &ids);
     Ok(())
+}
+
+/// Limpa `<bancada>/conversas/<id>/` para cada conversa em `ids`, preservando arquivos ainda
+/// referenciados em documentos (`itens`, `notas`, arquivos `.md` em `<bancada>/itens/`) ou em
+/// outras conversas (`conversas`, `conversa_eventos`, `conversa_tarefas`).
+pub fn limpar_pastas(bancada: &str, conn: &Connection, ids: &[i64]) {
+    let mut alvos: Vec<(i64, PathBuf, Vec<(PathBuf, String)>)> = vec![];
+    for &id in ids {
+        let Some(pasta) = pasta_da_conversa_segura(bancada, id) else { continue };
+        let arquivos = coletar_arquivos(&pasta);
+        if arquivos.is_empty() {
+            let _ = std::fs::remove_dir_all(&pasta);
+        } else {
+            alvos.push((id, pasta, arquivos));
+        }
+    }
+    if alvos.is_empty() {
+        return;
+    }
+
+    let referencias = coletar_referencias(bancada, conn);
+    for (id, pasta, arquivos) in alvos {
+        let mut manter = vec![];
+        let mut apagar_arqs = vec![];
+        for (caminho, rel) in arquivos {
+            let marcador = format!("conversas/{id}/{rel}").to_lowercase();
+            if esta_referenciado(&marcador, &referencias) {
+                manter.push(caminho);
+            } else {
+                apagar_arqs.push(caminho);
+            }
+        }
+        if manter.is_empty() {
+            let _ = std::fs::remove_dir_all(&pasta);
+        } else {
+            for arq in apagar_arqs {
+                let _ = std::fs::remove_file(arq);
+            }
+            remover_pastas_vazias(&pasta);
+        }
+    }
+}
+
+/// Garante que `<bancada>/conversas/<id>` existe, é um diretório real (não symlink) e está
+/// estritamente dentro de `<bancada>/conversas/`.
+fn pasta_da_conversa_segura(bancada: &str, id: i64) -> Option<PathBuf> {
+    if id <= 0 {
+        return None;
+    }
+    let base = Path::new(bancada).join("conversas");
+    let pasta = base.join(id.to_string());
+    let meta = std::fs::symlink_metadata(&pasta).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    let base_canon = base.canonicalize().ok()?;
+    let pasta_canon = pasta.canonicalize().ok()?;
+    if !pasta_canon.starts_with(&base_canon) || pasta_canon == base_canon {
+        return None;
+    }
+    Some(pasta_canon)
+}
+
+/// Lista todos os arquivos (e symlinks) dentro de `raiz`, sem seguir symlinks, devolvendo
+/// `(caminho_completo, caminho_relativo_com_barra)`.
+fn coletar_arquivos(raiz: &Path) -> Vec<(PathBuf, String)> {
+    let mut saida = vec![];
+    let mut pilha = vec![raiz.to_path_buf()];
+    while let Some(dir) = pilha.pop() {
+        let Ok(entradas) = std::fs::read_dir(&dir) else { continue };
+        for ent in entradas.filter_map(|e| e.ok()) {
+            let Ok(ft) = ent.file_type() else { continue };
+            let p = ent.path();
+            if ft.is_dir() {
+                pilha.push(p);
+            } else if ft.is_file() || ft.is_symlink() {
+                if let Ok(rel) = p.strip_prefix(raiz) {
+                    let rel_slash = rel
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    saida.push((p, rel_slash));
+                }
+            }
+        }
+    }
+    saida
+}
+
+/// Remove subpastas vazias de baixo para cima (sem seguir symlinks), incluindo `dir` se ficar vazia.
+fn remover_pastas_vazias(dir: &Path) {
+    if let Ok(entradas) = std::fs::read_dir(dir) {
+        for ent in entradas.filter_map(|e| e.ok()) {
+            if ent.file_type().is_ok_and(|ft| ft.is_dir()) {
+                remover_pastas_vazias(&ent.path());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
+/// Textos normalizados de documentos (banco e arquivos `.md` em `<bancada>/itens/`) e de outras
+/// conversas que mencionam `conversas`.
+fn coletar_referencias(bancada: &str, conn: &Connection) -> Vec<String> {
+    let mut textos = vec![];
+    let consultas = [
+        "SELECT corpo FROM itens WHERE corpo LIKE '%conversas%'",
+        "SELECT props FROM itens WHERE props LIKE '%conversas%'",
+        "SELECT texto FROM notas WHERE texto LIKE '%conversas%'",
+        "SELECT dados FROM conversa_eventos WHERE dados LIKE '%conversas%'",
+        "SELECT estado FROM conversas WHERE estado LIKE '%conversas%'",
+        "SELECT pedido FROM conversa_tarefas WHERE pedido LIKE '%conversas%'",
+        "SELECT resultado FROM conversa_tarefas WHERE resultado LIKE '%conversas%'",
+    ];
+    for sql in consultas {
+        if let Ok(mut st) = conn.prepare(sql) {
+            if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
+                for s in rows.filter_map(|x| x.ok()) {
+                    adicionar_normalizado(&s, &mut textos);
+                }
+            }
+        }
+    }
+
+    let pasta_itens = Path::new(bancada).join("itens");
+    if pasta_itens.is_dir() {
+        coletar_markdowns(&pasta_itens, &mut textos);
+    }
+    textos
+}
+
+/// Lê arquivos `.md` e `.markdown` dentro de `<bancada>/itens/` (sem seguir symlinks) e adiciona
+/// os que mencionam `conversas` à lista de referências normalizadas.
+fn coletar_markdowns(raiz: &Path, saida: &mut Vec<String>) {
+    const MAX_BYTES: u64 = 16 * 1024 * 1024;
+    let mut pilha = vec![raiz.to_path_buf()];
+    while let Some(dir) = pilha.pop() {
+        let Ok(entradas) = std::fs::read_dir(&dir) else { continue };
+        for ent in entradas.filter_map(|e| e.ok()) {
+            let Ok(ft) = ent.file_type() else { continue };
+            let p = ent.path();
+            if ft.is_dir() {
+                let nome = ent.file_name();
+                let nome = nome.to_string_lossy();
+                if nome.starts_with('.') || nome == "node_modules" || nome == "target" {
+                    continue;
+                }
+                pilha.push(p);
+            } else if ft.is_file() {
+                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                if ext != "md" && ext != "markdown" {
+                    continue;
+                }
+                if ent.metadata().is_ok_and(|m| m.len() <= MAX_BYTES) {
+                    if let Ok(bytes) = std::fs::read(&p) {
+                        let texto = String::from_utf8_lossy(&bytes);
+                        if texto.to_ascii_lowercase().contains("conversas") {
+                            adicionar_normalizado(&texto, saida);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn adicionar_normalizado(s: &str, saida: &mut Vec<String>) {
+    let norm = normalizar_barras(s);
+    if s.contains('%') {
+        let dec = normalizar_barras(&decodificar_percent(s));
+        if dec != norm {
+            saida.push(dec);
+        }
+    }
+    saida.push(norm);
+}
+
+fn normalizar_barras(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut barra_anterior = false;
+    for ch in s.chars() {
+        let c = if ch == '\\' { '/' } else { ch };
+        if c == '/' {
+            if !barra_anterior {
+                out.push('/');
+                barra_anterior = true;
+            }
+        } else {
+            barra_anterior = false;
+            out.push(c);
+        }
+    }
+    out.to_lowercase()
+}
+
+fn decodificar_percent(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn esta_referenciado(marcador: &str, referencias: &[String]) -> bool {
+    let tem_espaco = marcador.contains(' ');
+    referencias.iter().any(|texto| {
+        texto.contains(marcador) || (tem_espaco && texto.contains('+') && texto.replace('+', " ").contains(marcador))
+    })
 }
 
 pub fn eventos(conn: &Connection, id: i64) -> Res<Vec<Value>> {

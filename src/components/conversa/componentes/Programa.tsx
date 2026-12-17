@@ -28,6 +28,7 @@ import { Formulario, type BotaoDoForm, type DadosCampo, type Regras, type Valore
 import { Guia } from "./Guia";
 import { Icone } from "./Icone";
 import { Imagens } from "./Imagens";
+import { imagemExterna } from "./urlImagem";
 import { Indicadores, type Indicador } from "./Indicadores";
 import { LinhaDoTempo } from "./LinhaDoTempo";
 import { ListaClicavel, Sugestoes } from "./ListaClicavel";
@@ -253,6 +254,8 @@ function Refs({ itens }: { itens: Elemento[] }) {
 const galeria = (itens: Elemento[]) => (
   <Imagens itens={itens.map((e) => {
     const escrito = txt(e.args[0]);
+    const externa = imagemExterna(escrito);
+    if (externa) return { src: externa.url, legenda: txt(e.args[1]) || externa.dominio };
     const caminho = /^file:/i.test(escrito) ? caminhoLocal(escrito) ?? escrito : escrito;
     return { src: urlDaImagem(caminho), mini: urlDaImagem(caminho, 360), legenda: txt(e.args[1]) || (caminho.split(/[\\/]/).pop() ?? "") };
   })} />

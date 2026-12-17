@@ -6,7 +6,7 @@ import { createPortal } from "react-dom";
 import { createContext, Fragment, lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Hand, Archive, ExternalLink, ArrowDown, ArrowDownToLine, ArrowRight, Folder, FolderOpen, Hash, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, Clock, Copy, Download, FileDiff, FileText, GitBranch,
-  Globe, Hammer, History, Image as IconeImagem, ListChecks, Loader2, Maximize2, MessageSquare, MessageSquarePlus, MessagesSquare, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
+  Globe, Hammer, History, Hourglass, Image as IconeImagem, ListChecks, Loader2, Maximize2, MessageSquare, MessageSquarePlus, MessagesSquare, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
   PanelRight, PanelRightDashed, Paperclip, AtSign, Slash, Package, Puzzle, Plug, Pencil, RotateCw, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Undo2, Wrench,
   X, Zap, Waypoints } from "lucide-react";
 import { BASE, urlDaMiniatura, urlDoArquivo } from "../../api";
@@ -24,6 +24,7 @@ import { abrir, avisar, falhou, ler, lerBase64, quando } from "../../ui";
 import { BotaoDitado, useCampoDitado } from "../Ditado";
 import { Marca } from "../Marca";
 import { Colado, colarEspecial } from "../../colar";
+import { ehTextoGrande, extensaoDoTexto, formatarLinhas, formatarTamanho, TAMANHO_MAXIMO_COLADO, type ExtensaoColada } from "../../colarTexto";
 import { useSoltarArquivos } from "../../soltar";
 import { bate, combinacao } from "../../atalhos";
 import { AGENTES, IDS, nomeDo, Pontinhos, Selo, Trabalhando, type AgenteId } from "./agentes";
@@ -32,7 +33,8 @@ import { Diff, Stat } from "./VistaDiff";
 import { hora, nomeDoDia } from "./hora";
 import { abrirChamada, IdDaConversa } from "./daConversa";
 import { abrirArquivo, Markdown } from "./Markdown";
-import { ativa, contaDaEquipe, Equipe, FaixaEquipe, Retorno, type Espera, type Relato, type Trabalho } from "./Trabalhos";
+import { ativa, contaDaEquipe, Equipe, Esperas, FaixaEquipe, Retorno, type Espera, type Relato, type Trabalho } from "./Trabalhos";
+import { correspondeAoTrabalho, trabalhoDaTarefa } from "./tarefas";
 import { cicloDe, separar } from "./ciclo";
 import { GrupoRecolhido } from "./GrupoRecolhido";
 import { Indicador, Pendente, PendenciasDaConversa, resumoDe, usePendencias, type Pendencia } from "./Pendencias";
@@ -68,7 +70,7 @@ export interface Ev {
   acabou?: string;
   /** a mensagem foi empurrada (Ctrl+Enter, "enviar agora") e interrompeu o agente: quantas da fila ela junta */
   empurrada?: number;
-  anexos?: { nome?: string; tipo?: string; caminho?: string }[];
+  anexos?: { nome?: string; tipo?: string; caminho?: string; tamanho?: number; linhas?: number }[];
   // ferramenta
   id?: string; titulo?: string; kind?: string; status?: string; nome?: string; entrada?: string; saida?: string;
   /** o texto era maior do que o que o evento guarda: o núcleo tem o inteiro */
@@ -178,6 +180,16 @@ export const apiConversa = {
   preparar: (id: string) => req<SituacaoAgente[]>("POST", `/conversas/agentes/${id}/preparar`),
   importaveis: (agente: string) => req<{ sessao: string; titulo: string | null; cwd: string; atualizada: string; importada: boolean }[]>("GET", `/conversas/importaveis?agente=${agente}`),
   importar: (d: { agente: string; sessao: string; cwd: string; titulo: string; item_id: number | null }) => req<{ id: number }>("POST", "/conversas/importar", d),
+  anexarTexto: async (id: number, texto: string, ext: ExtensaoColada) => {
+    const r = await fetch(`${BASE}/conversas/${id}/anexo?ext=${encodeURIComponent(ext)}`, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain; charset=utf-8" },
+      body: texto,
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.erro ?? `erro ${r.status}`);
+    return d as { nome: string; caminho: string; tamanho: number; linhas: number };
+  },
 };
 
 /** A primeira mensagem de uma conversa que acabou de nascer (`/nova texto`): sai quando ela conectar. */
@@ -479,13 +491,24 @@ function Figurinha({ mini, previa }: { mini: string; previa: string }) {
     </>
   );
 }
+function resumoAnexo(a: { tamanho?: number; linhas?: number }) {
+  const partes: string[] = [];
+  if (a.tamanho != null) partes.push(formatarTamanho(a.tamanho));
+  if (a.linhas != null) partes.push(formatarLinhas(a.linhas));
+  return partes.length ? partes.join(" · ") : null;
+}
+
 /** O que o Paulo mandou com uma mensagem: figurinha (ou ícone) e nome; clicar abre. */
 function AnexoDaMensagem({ a, juntos }: { a: AnexoDito; juntos: AnexoDito[] }) {
+  const meta = resumoAnexo(a);
   if (!a.caminho) {
     return <span className="cv-chip" title={a.tipo === "imagem" ? "Colada antes de o atelier guardar uma cópia: não há o que abrir" : undefined}><Paperclip size={11} /> {a.nome}</span>;
   }
   return <button className="cv-chip cv-chip-abre" onClick={() => abrirAnexo(a, juntos)} title={ehImagem(a) ? undefined : `Abrir ${a.caminho}`}>
-    {ehImagem(a) ? <Figurinha mini={urlDaMiniatura(a.caminho, 120)} previa={urlDaMiniatura(a.caminho, 720)} /> : <FileText size={12} />} {a.nome ?? nomeDoArquivo(a.caminho)}</button>;
+    {ehImagem(a) ? <Figurinha mini={urlDaMiniatura(a.caminho, 120)} previa={urlDaMiniatura(a.caminho, 720)} /> : <FileText size={12} />}
+    <span>{a.nome ?? nomeDoArquivo(a.caminho)}</span>
+    {meta && <span className="cv-chip-meta">{meta}</span>}
+  </button>;
 }
 
 const abrirImagem = (c: string, l: string[]) => verImagem(l.map((x) => ({ src: urlDoArquivo(x), nome: nomeDoArquivo(x) })), l.indexOf(c));
@@ -1195,7 +1218,7 @@ const VEZ: Record<Tarefa["estado"], number> = { fazendo: 0, pendente: 1, feito: 
 
 /** Em andamento no topo, depois as que faltam e as concluídas no fim; dentro de cada grupo vale a ordem do agente.
  *  Quando uma muda de lugar, ela desliza até lá. */
-function ListaDeTarefas({ plano }: { plano: NonNullable<Estado["plano"]> }) {
+function ListaDeTarefas({ plano, esperas = [] }: { plano: NonNullable<Estado["plano"]>; esperas?: Espera[] }) {
   const lista = useRef<HTMLOListElement>(null);
   const lugares = useRef(new Map<string, number>());
   const vezes = new Map<string, number>();
@@ -1209,31 +1232,61 @@ function ListaDeTarefas({ plano }: { plano: NonNullable<Estado["plano"]> }) {
     const parado = matchMedia("(prefers-reduced-motion: reduce)").matches;
     const novos = new Map<string, number>();
     for (const li of lista.current?.children as HTMLCollectionOf<HTMLElement>) {
-      const k = li.dataset.k!, y = li.offsetTop, antes = lugares.current.get(k);
+      const k = li.dataset.k;
+      if (!k) continue;
+      const y = li.offsetTop, antes = lugares.current.get(k);
       novos.set(k, y);
       if (antes != null && antes !== y && !parado) li.animate([{ transform: `translateY(${antes - y}px)` }, { transform: "none" }], { duration: 220, easing: "ease-out" });
     }
     lugares.current = novos;
   }, [ordem]);
+  let idxOrq = -1;
+  for (let i = itens.length - 1; i >= 0; i--) {
+    if (itens[i].t.estado === "fazendo" && !itens[i].t.quem) { idxOrq = i; break; }
+  }
   return (
-    <ol className="cv-tarefas" ref={lista}>
-      {itens.map(({ t, k }) => (
-        <li key={k} data-k={k} className={t.sit?.como === "aguardando" ? `${t.estado} aguardando` : t.estado}>
-          <span className="marca" title={t.sit?.motivo}>
-            {t.estado === "feito" ? <Check size={11} strokeWidth={3} /> : t.estado === "cancelado" ? <X size={11} /> : t.sit?.como === "trabalhando" ? <Trabalhando /> : t.estado === "fazendo" ? <Clock size={11} /> : <Circle size={11} />}
-          </span>
-          <span className="texto" title={t.sit?.como === "aguardando" ? t.sit.motivo : undefined}>{t.texto}</span>
-          {t.sit?.como === "fila" && <span className="nota">na fila</span>}
-          {t.quem ? <span className="quem" title={t.quem.modelo}><Selo agente={t.quem.agente} tamanho={15} /></span> : t.estado === "fazendo" && <span className="quem" title="Orquestrador"><Selo agente={plano.agente} tamanho={15} /></span>}
-        </li>
-      ))}
-    </ol>
+    <>
+      <ol className="cv-tarefas" ref={lista}>
+        {itens.map(({ t, k }, i) => (
+          <Fragment key={k}>
+            <li data-k={k} className={t.sit?.como === "aguardando" ? `${t.estado} aguardando` : t.estado}>
+              {t.quem ? (
+                <span className="quem" title={t.quem.modelo}><Selo agente={t.quem.agente} tamanho={15} /></span>
+              ) : t.estado === "fazendo" ? (
+                <span className="quem" title="Orquestrador"><Selo agente={plano.agente} tamanho={15} /></span>
+              ) : (
+                <span className="quem" aria-hidden="true" />
+              )}
+              <span className="texto" title={t.sit?.como === "aguardando" ? t.sit.motivo : undefined}>{t.texto}</span>
+              {t.sit?.como === "fila" && <span className="nota">na fila</span>}
+              <span className="marca" title={t.sit?.motivo}>
+                {t.estado === "feito" ? <Check size={12} strokeWidth={2.5} /> : t.estado === "cancelado" ? <X size={12} /> : t.sit?.como === "trabalhando" ? <Trabalhando /> : t.estado === "fazendo" ? <Clock size={12} /> : <Circle size={11} />}
+              </span>
+            </li>
+            {i === idxOrq && esperas.length > 0 && (
+              <li key="__esperas" data-k="__esperas" className="cv-tarefas-esperas">
+                <Esperas lista={esperas} />
+              </li>
+            )}
+          </Fragment>
+        ))}
+      </ol>
+      {idxOrq < 0 && esperas.length > 0 && <Esperas lista={esperas} solo />}
+    </>
   );
 }
 
 /** As listas que já terminaram, recolhidas embaixo da atual: a mais recente primeiro. */
-function TarefasAntes({ lista, irAo }: { lista: NonNullable<Estado["tarefas_antes"]>; irAo: (evento: number) => void }) {
+function TarefasAntes({ lista, equipe, irAo }: { lista: NonNullable<Estado["tarefas_antes"]>; equipe: Trabalho[]; irAo: (evento: number) => void }) {
   const [quais, setQuais] = useState<string[]>([]);
+  const comQuem = (l: NonNullable<Estado["plano"]>): NonNullable<Estado["plano"]> => ({
+    ...l,
+    itens: l.itens.map((t) => {
+      if (t.quem) return t;
+      const q = trabalhoDaTarefa(equipe, t.texto);
+      return q ? { ...t, quem: { agente: q.agente, modelo: q.modelo } } : t;
+    }),
+  });
   return (
     <GrupoRecolhido titulo="Listas anteriores" n={lista.length}>
       {[...lista].reverse().map((l, i) => {
@@ -1248,7 +1301,7 @@ function TarefasAntes({ lista, irAo }: { lista: NonNullable<Estado["tarefas_ante
               </button>
               {l.evento != null && <button className="cv-antes-ir" title="Ver no chat a mensagem que começou isto" aria-label="Ver no chat" onClick={() => irAo(l.evento!)}><MessageSquare size={12} /></button>}
             </div>
-            {abriu && <ListaDeTarefas plano={l} />}
+            {abriu && <ListaDeTarefas plano={comQuem(l)} />}
           </div>
         );
       })}
@@ -1257,27 +1310,47 @@ function TarefasAntes({ lista, irAo }: { lista: NonNullable<Estado["tarefas_ante
 }
 
 /** A lista de tarefas em cima da caixa de escrever (janela estreita, sem a barra da direita). */
-function Plano({ plano }: { plano: NonNullable<Estado["plano"]> }) {
+function Plano({ plano, esperas = [] }: { plano: NonNullable<Estado["plano"]> | null; esperas?: Espera[] }) {
   const [aberto, setAberto] = useState(true);
-  const tarefas = plano.itens;
+  const tarefas = plano?.itens ?? [];
   const feitas = tarefas.filter((t) => t.estado === "feito").length;
   const atual = tarefas.find((t) => t.sit?.como === "trabalhando") ?? tarefas.find((t) => t.estado === "fazendo");
+  const esperaAberta = esperas.find((e) => !e.fim);
+  const mostrarEsperaCab = !aberto && esperaAberta && (!atual || (atual.sit?.como === "aguardando" && !atual.quem));
   return (
     <div className={`cv-plano${aberto ? " aberto" : ""}`}>
       <button className="cv-plano-cab" onClick={() => setAberto(!aberto)}>
         <ListChecks size={14} />
         <b>Tarefas</b>
-        <span className="cv-plano-prog"><span style={{ width: `${tarefas.length ? (feitas / tarefas.length) * 100 : 0}%` }} /></span>
-        <span className="cv-fraco">{feitas} de {tarefas.length}</span>
-        {!aberto && atual && <span className="cv-plano-atual" title={atual.sit?.motivo}>{atual.sit?.como === "trabalhando" ? <Pontinhos /> : <Clock size={12} />} {atual.texto}</span>}
+        {plano ? (
+          <>
+            <span className="cv-plano-prog"><span style={{ width: `${tarefas.length ? (feitas / tarefas.length) * 100 : 0}%` }} /></span>
+            <span className="cv-fraco">{feitas} de {tarefas.length}</span>
+          </>
+        ) : esperaAberta && (
+          <span className="cv-fraco">aguardando</span>
+        )}
+        {mostrarEsperaCab ? (
+          <span className="cv-plano-atual" title={esperaAberta.o_que}>
+            <Hourglass size={13} className="cv-espera-agora-ic" />
+            <span>{esperaAberta.o_que}</span>
+            <Clock size={12} />
+          </span>
+        ) : !aberto && atual && (
+          <span className="cv-plano-atual" title={atual.sit?.motivo}>
+            <Selo agente={atual.quem?.agente ?? plano?.agente} tamanho={13} />
+            <span>{atual.texto}</span>
+            {atual.sit?.como === "trabalhando" ? <Pontinhos /> : <Clock size={12} />}
+          </span>
+        )}
         <span style={{ marginLeft: "auto" }}>{aberto ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</span>
       </button>
-      {aberto && <ListaDeTarefas plano={plano} />}
+      {aberto && (plano ? <ListaDeTarefas plano={plano} esperas={esperas} /> : <Esperas lista={esperas} solo />)}
     </div>
   );
 }
 
-interface Anexo { tipo: "imagem" | "arquivo"; nome: string; caminho?: string; base64?: string; mime?: string; mencao?: string }
+interface Anexo { tipo: "imagem" | "arquivo"; nome: string; caminho?: string; base64?: string; mime?: string; mencao?: string; tamanho?: number; linhas?: number }
 
 type Mencao = { tipo: "arquivo"; rel: string; caminho: string } | { tipo: "documento"; codigo: string; titulo: string };
 
@@ -1439,11 +1512,38 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
     setRascunho("");
     setAnexos([]);
   };
+  const anexarTextoGrande = (texto: string) => {
+    if (new Blob([texto]).size > TAMANHO_MAXIMO_COLADO) {
+      falhou(new Error("O texto colado passa de 100 MB. Salve num arquivo e anexe pelo clipe."));
+      return;
+    }
+    const ext = extensaoDoTexto(texto);
+    apiConversa.anexarTexto(meta.conversa.id, texto, ext)
+      .then((a) => {
+        setAnexos((l) => [...l, { tipo: "arquivo", nome: a.nome, caminho: a.caminho, tamanho: a.tamanho, linhas: a.linhas }]);
+        avisar(`Texto grande anexado como ${a.nome} (${formatarTamanho(a.tamanho)} · ${formatarLinhas(a.linhas)}).`);
+      })
+      .catch(falhou);
+  };
   const colar = (e: React.ClipboardEvent) => {
+    if (ditado.ditando) return;
     const c = colarEspecial(e.clipboardData);
-    if (!c) return;
+    if (c) {
+      e.preventDefault();
+      c.then(juntar).catch(falhou);
+      return;
+    }
+    const texto = e.clipboardData?.getData("text/plain") ?? "";
+    if (!ehTextoGrande(texto)) return;
     e.preventDefault();
-    c.then(juntar).catch(falhou);
+    anexarTextoGrande(texto);
+  };
+  const soltarTexto = (e: React.DragEvent) => {
+    if (ditado.ditando || e.dataTransfer.files.length) return;
+    const texto = e.dataTransfer.getData("text/plain") ?? "";
+    if (!ehTextoGrande(texto)) return;
+    e.preventDefault();
+    anexarTextoGrande(texto);
   };
   // o que foi colado ou arrastado entra por aqui: conteúdo (imagem) ou só o caminho (como o clipe)
   const juntar = async ({ arquivos, caminhos }: Colado) => {
@@ -1504,21 +1604,27 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
       )}
       {anexos.length > 0 && (
         <div className="cv-anexos">
-          {anexos.map((a, k) => (
-            <span key={k} className="cv-chip">
-              <button className="cv-chip-ver" disabled={!a.caminho && !(a.tipo === "imagem" && a.base64)}
-                title={ehImagem(a) ? undefined : a.caminho ? "Abrir para ver" : "Dá para abrir depois de enviar"}
-                onClick={() => (a.tipo === "imagem" && a.base64 ? verImagem([{ src: `data:${a.mime};base64,${a.base64}`, nome: a.nome }]) : abrirAnexo(a, anexos))}>
-                {a.tipo === "imagem" && a.base64 ? <Figurinha mini={`data:${a.mime};base64,${a.base64}`} previa={`data:${a.mime};base64,${a.base64}`} />
-                  : a.caminho && ehImagem(a) ? <Figurinha mini={urlDaMiniatura(a.caminho, 120)} previa={urlDaMiniatura(a.caminho, 720)} /> : <Paperclip size={12} />} {a.nome}
-              </button>
-              <button onClick={() => setAnexos((l) => l.filter((_, x) => x !== k))} title="Tirar"><X size={11} /></button>
-            </span>
-          ))}
+          {anexos.map((a, k) => {
+            const meta = resumoAnexo(a);
+            return (
+              <span key={k} className="cv-chip">
+                <button className="cv-chip-ver" disabled={!a.caminho && !(a.tipo === "imagem" && a.base64)}
+                  title={ehImagem(a) ? undefined : a.caminho ? "Abrir para ver" : "Dá para abrir depois de enviar"}
+                  onClick={() => (a.tipo === "imagem" && a.base64 ? verImagem([{ src: `data:${a.mime};base64,${a.base64}`, nome: a.nome }]) : abrirAnexo(a, anexos))}>
+                  {a.tipo === "imagem" && a.base64 ? <Figurinha mini={`data:${a.mime};base64,${a.base64}`} previa={`data:${a.mime};base64,${a.base64}`} />
+                    : a.caminho && ehImagem(a) ? <Figurinha mini={urlDaMiniatura(a.caminho, 120)} previa={urlDaMiniatura(a.caminho, 720)} />
+                    : meta ? <FileText size={12} /> : <Paperclip size={12} />}
+                  <span>{a.nome}</span>
+                  {meta && <span className="cv-chip-meta">{meta}</span>}
+                </button>
+                <button onClick={() => setAnexos((l) => l.filter((_, x) => x !== k))} title="Tirar"><X size={11} /></button>
+              </span>
+            );
+          })}
         </div>
       )}
       <textarea
-        ref={caixa} rows={2} value={ditado.mostrado} readOnly={ditado.ditando} className={ditado.ditando ? "ditando" : sugerida ? "sugerida" : undefined} onPaste={colar}
+        ref={caixa} rows={2} value={ditado.mostrado} readOnly={ditado.ditando} className={ditado.ditando ? "ditando" : sugerida ? "sugerida" : undefined} onPaste={colar} onDrop={soltarTexto}
         onChange={(e) => { if (!e.target.value) daFila.current = null; setRascunho(e.target.value); setSel(0); setCursor(e.target.selectionStart); setSemMencao(false); }}
         onSelect={(e) => setCursor((e.target as HTMLTextAreaElement).selectionStart)}
         placeholder={sugerida ?? (ocupado ? `Escreva: vai para a fila do ${nomeDo(agente)}…` : `Fale com o ${nomeDo(agente)}…  ( / comandos, @ arquivos e documentos )`)}
@@ -2081,9 +2187,8 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
     if (window.confirm(`Reiniciar a sessão do ${t.modelo}?\n\nO que ele está fazendo é interrompido, e ele continua a tarefa numa sessão nova do agente.`)) apiConversa.tarefa(c.id, t.id, { acao: "reiniciar" }).catch(falhou);
   };
   const permitirTarefa = (t: Trabalho, opcao: string) => { apiConversa.tarefa(c.id, t.id, { acao: "permitir", evento: t.espera!.evento, opcao }).catch(falhou); };
-  // o item da lista que o orquestrador passou a outro tem o mesmo texto da tarefa: mostra quem faz
-  const igual = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
-  const quemFaz = (texto: string) => equipe.findLast((t) => igual(t.tarefa, texto)) ?? equipe.findLast((t) => t.anteriores?.some((a) => igual(a, texto)));
+  // o item da lista que o orquestrador passou a outro tem o mesmo texto da tarefa (inclusive em gerúndio ou renomeada): mostra quem faz
+  const quemFaz = (texto: string) => trabalhoDaTarefa(equipe, texto);
   const esperas = meta.estado.esperas ?? [];
   // o que cada item faz agora: quem é da equipe segue a tarefa; o resto é do orquestrador, que só trabalha num turno
   const daVez = equipe.find((t) => t.estado === "rodando") ?? equipe.find(ativa);
@@ -2102,24 +2207,56 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
   };
   const plano = meta.estado.plano?.itens.length ? { ...meta.estado.plano, itens: meta.estado.plano.itens.map(situar) } : null;
   // os itens em que o orquestrador trabalha neste turno (os da equipe contam pela tarefa)
-  const comOrquestrador = plano?.itens.filter((t) => t.sit?.como === "trabalhando" && !equipe.some((e) => ativa(e) && igual(e.tarefa, t.texto))).length ?? 0;
+  const comOrquestrador = plano?.itens.filter((t) => t.sit?.como === "trabalhando" && !equipe.some((e) => ativa(e) && correspondeAoTrabalho(e, t.texto))).length ?? 0;
+  const [esperasAgora, esperasAntes] = separar(esperas, ciclo.espera);
+  const esperasAbertas = esperasAgora.filter((e) => !e.fim);
   // as seções da lateral: um card só para todas (Lateral.tsx); a que não tem o que mostrar fica de fora
   const feitas = plano?.itens.filter((t) => t.estado === "feito").length ?? 0;
   const fazendo = plano?.itens.find((t) => t.sit?.como === "trabalhando") ?? plano?.itens.find((t) => t.estado === "fazendo");
+  const mostrarEsperaAgora = !!espera && (!fazendo || (fazendo.sit?.como === "aguardando" && !fazendo.quem && !daVez));
   const secoes: SecaoLateral[] = [{
     id: "tarefas", icone: <ListChecks size={14} />, titulo: "Tarefas",
-    resumo: plano && <><span className="cv-plano-prog"><span style={{ width: `${(feitas / plano.itens.length) * 100}%` }} /></span>{feitas} de {plano.itens.length}</>,
-    agora: fazendo && (fazendo.sit?.como === "trabalhando" ? <><Trabalhando /> <span className="cv-luz">{fazendo.texto}</span></> : <><Clock size={12} /> <span title={fazendo.sit?.motivo}>{fazendo.texto}</span></>),
+    resumo: plano
+      ? <><span className="cv-plano-prog"><span style={{ width: `${(feitas / plano.itens.length) * 100}%` }} /></span>{feitas} de {plano.itens.length}</>
+      : esperasAbertas.length > 0
+        ? <span className="cv-fraco">{esperasAbertas.length === 1 ? "aguardando" : `${esperasAbertas.length} aguardando`}</span>
+        : undefined,
+    agora: mostrarEsperaAgora ? (
+      <>
+        <Hourglass size={13} className="cv-espera-agora-ic" />
+        <span title={espera.o_que}>{espera.o_que}</span>
+        <span className="cvs-agora-marca aguardando" title="Aguardando"><Clock size={12} /></span>
+      </>
+    ) : fazendo && (
+      <>
+        <Selo agente={fazendo.quem?.agente ?? plano?.agente} tamanho={14} />
+        <span className={fazendo.sit?.como === "trabalhando" ? "cv-luz" : undefined} title={fazendo.sit?.motivo}>{fazendo.texto}</span>
+        <span className={`cvs-agora-marca${fazendo.sit?.como === "aguardando" ? " aguardando" : ""}`} title={fazendo.sit?.motivo}>
+          {fazendo.sit?.como === "trabalhando" ? <Trabalhando /> : <Clock size={12} />}
+        </span>
+      </>
+    ),
     corpo: <>
-      {plano ? <ListaDeTarefas plano={plano} /> : !meta.estado.tarefas_antes?.length && <div className="cvs-vazio">As tarefas do agente aparecem aqui.</div>}
-      {!!meta.estado.tarefas_antes?.length && <TarefasAntes lista={meta.estado.tarefas_antes} irAo={irAo} />}
+      {plano ? (
+        <ListaDeTarefas plano={plano} esperas={esperasAgora} />
+      ) : esperasAgora.length > 0 ? (
+        <Esperas lista={esperasAgora} solo />
+      ) : !meta.estado.tarefas_antes?.length && !esperasAntes.length && (
+        <div className="cvs-vazio">As tarefas do agente aparecem aqui.</div>
+      )}
+      {esperasAntes.length > 0 && (
+        <GrupoRecolhido titulo="Do ciclo anterior" n={esperasAntes.length}>
+          <Esperas lista={esperasAntes} solo />
+        </GrupoRecolhido>
+      )}
+      {!!meta.estado.tarefas_antes?.length && <TarefasAntes lista={meta.estado.tarefas_antes} equipe={equipe} irAo={irAo} />}
     </>,
   }];
   // só conta o que anda ou está aberto, que é sempre do ciclo atual
-  const conta = contaDaEquipe(equipe, esperas, comOrquestrador);
-  if (meta.estado.orquestrar || equipe.length || esperas.length) secoes.push({
+  const conta = contaDaEquipe(equipe, comOrquestrador);
+  if (meta.estado.orquestrar || equipe.length) secoes.push({
     id: "orquestracao", icone: <Waypoints size={14} />, titulo: "Orquestração", resumo: conta && <span className="orq-resumo-card" title={conta}>{conta}</span>,
-    corpo: <Equipe lista={equipe} esperas={esperas} ciclo={ciclo} parar={pararTarefa} reiniciar={reiniciarTarefa} permitir={permitirTarefa} />,
+    corpo: <Equipe lista={equipe} ciclo={ciclo} parar={pararTarefa} reiniciar={reiniciarTarefa} permitir={permitirTarefa} />,
   });
   // sem lista, o card fica como sempre: sem nenhum agora, os últimos de antes, para não sumir a cada mensagem
   const [subsAgora, subsAntes] = ciclo.temLista
@@ -2294,8 +2431,8 @@ export function ConversaJanela({ id, visivel, irPara, rotular, fechar }: {
                 ))}
               </div>
             )}
-            {!largo && <FaixaEquipe lista={equipe} esperas={esperas} ciclo={ciclo} orq={comOrquestrador} parar={pararTarefa} reiniciar={reiniciarTarefa} permitir={permitirTarefa} />}
-            {!largo && plano && <Plano plano={plano} />}
+            {!largo && <FaixaEquipe lista={equipe} ciclo={ciclo} orq={comOrquestrador} parar={pararTarefa} reiniciar={reiniciarTarefa} permitir={permitirTarefa} />}
+            {!largo && (plano || esperasAbertas.length > 0) && <Plano plano={plano} esperas={esperasAgora} />}
             {meta.estado.planejar && !meta.trabalhando && !meta.iniciando && eventos.some((e) => e?.tipo === "texto") && !eventos.some((e) => e?.tipo === "permissao" && e.plano != null && e.resposta == null) && (
               <div className="cv-planejar-faixa">
                 <ListChecks size={13} /> <span>Modo Planejar: o agente só planeja. Leia o plano acima e ajuste escrevendo, ou</span>

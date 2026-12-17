@@ -73,17 +73,80 @@ fn texto_da_cota(c: &Value, modelo: &str) -> String {
     }
 }
 
-/// A ferramenta `modelos`: quem está liberado, o que cada um faz bem, quanto gasta e quanto resta da conta.
-fn listar_modelos(agente: &str) -> Result<Value, String> {
-    let (p, prontos) = (preferencias(), prontos());
-    let l = liberados(&p, agente, |a| prontos.iter().any(|x| x == a));
+fn motivo_indisponivel(sit: Option<&Value>) -> String {
+    let Some(s) = sit else { return "não instalado".into() };
+    if s["instalado"] != true {
+        return match s["falta"].as_str().filter(|t| !t.is_empty()) {
+            Some(f) => format!("não instalado ({f})"),
+            None => "não instalado".into(),
+        };
+    }
+    if s["pronto"] != true {
+        let falta = s["falta"].as_str().filter(|t| !t.is_empty());
+        return if s["adaptador"] == true && s["preparavel"] == true {
+            match falta {
+                Some(f) => format!("falta o adaptador — {f} Dá para preparar em Configurações → Orquestrador."),
+                None => "falta o adaptador — dá para preparar em Configurações → Orquestrador.".into(),
+            }
+        } else {
+            match falta {
+                Some(f) => format!("indisponível — {f}"),
+                None => "não está pronto".into(),
+            }
+        };
+    }
+    if s["desatualizado"] == true {
+        let v = s["versao"].as_str().filter(|x| !x.is_empty()).unwrap_or("sem versão");
+        let e = s["esperada"].as_str().unwrap_or("");
+        return format!("desatualizado (adaptador {v}; esperado {e}) — dá para atualizar em Configurações → Orquestrador.");
+    }
+    String::new()
+}
+
+/// Provedores liberados no modo mix mas que não estão prontos (ou estão desatualizados).
+fn avisos_mix(p: &Orquestrador, situacao: &[Value]) -> (Vec<String>, Vec<String>) {
+    if p.escolhe != "mix" {
+        return (vec![], vec![]);
+    }
+    let mut indisponiveis = vec![];
+    let mut desatualizados = vec![];
+    for v in provedores() {
+        let liberado = v["modelos"].as_array().into_iter().flatten().any(|m| match &p.liberados {
+            Some(l) => l.contains(&chave(v, m)),
+            None => m["desligado"].is_null(),
+        });
+        if !liberado {
+            continue;
+        }
+        let agente = v["agente"].as_str().unwrap_or("");
+        let nome_prov = v["nome"].as_str().unwrap_or("");
+        let sit = situacao.iter().find(|a| a["id"].as_str() == Some(agente));
+        if sit.is_none_or(|s| s["pronto"] != true) {
+            indisponiveis.push(format!("- {nome_prov} ({}): {}", agentes::nome(agente), motivo_indisponivel(sit)));
+        } else if sit.is_some_and(|s| s["desatualizado"] == true) {
+            desatualizados.push(format!("- {nome_prov} ({}): {}", agentes::nome(agente), motivo_indisponivel(sit)));
+        }
+    }
+    (indisponiveis, desatualizados)
+}
+
+fn listar_modelos_com(agente: &str, p: &Orquestrador, situacao: &[Value], cotas_fn: impl Fn(&[&str]) -> HashMap<String, Value>) -> Result<Value, String> {
+    let prontos: Vec<&str> = situacao.iter().filter(|a| a["pronto"] == true).filter_map(|a| a["id"].as_str()).collect();
+    let l = liberados(p, agente, |a| prontos.contains(&a));
+    let (indisponiveis, desatualizados) = avisos_mix(p, situacao);
     if l.is_empty() {
+        if !indisponiveis.is_empty() {
+            return Err(format!(
+                "não há modelos prontos para escolher. Provedores liberados no Mix & match mas indisponíveis neste computador:\n{}\nAvise o Paulo; por ora, faça você mesmo.",
+                indisponiveis.join("\n")
+            ));
+        }
         return Err(format!("não há modelos para escolher: o {} não está na lista do orquestrador, ou falta instalar o agente. O Paulo pode escolher modelos de outros \
                             provedores em Configurações → Orquestrador (Mix & match). Por ora, faça você mesmo.", agentes::nome(agente)));
     }
     let mut quais: Vec<&str> = l.iter().filter_map(|(v, _)| v["agente"].as_str()).collect();
     quais.dedup();
-    let cotas = cota::todas(&quais);
+    let cotas = cotas_fn(&quais);
     let nada = json!({});
     let mut s = String::from("Modelos liberados (use o id em `despachar`). Gasto vai de 1 (o mais barato) a 4.\n");
     let mut antes = "";
@@ -91,7 +154,7 @@ fn listar_modelos(agente: &str) -> Result<Value, String> {
         let id = v["id"].as_str().unwrap_or("");
         if id != antes {
             antes = id;
-            let (sim, nao): (Vec<_>, Vec<_>) = CATALOGO["capacidades"].as_array().into_iter().flatten().partition(|c| faz(&p, v, c["id"].as_str().unwrap_or("")));
+            let (sim, nao): (Vec<_>, Vec<_>) = CATALOGO["capacidades"].as_array().into_iter().flatten().partition(|c| faz(p, v, c["id"].as_str().unwrap_or("")));
             let nomes = |l: Vec<&Value>| l.iter().map(|c| {
                 let k = c["id"].as_str().unwrap_or("");
                 let como = v["faz"][k]["como"].as_str().map(|x| format!(", {x}")).unwrap_or_default();
@@ -104,7 +167,28 @@ fn listar_modelos(agente: &str) -> Result<Value, String> {
         let diretiva = p.diretivas.get(&chave(v, m)).map(String::as_str).or(m["diretiva"].as_str()).unwrap_or("");
         s.push_str(&format!("\n## {mid} ({}) · gasto {} · {}\n{diretiva}\n", m["nome"].as_str().unwrap_or(""), m["gasto"], texto_da_cota(c, mid)));
     }
+    if !indisponiveis.is_empty() {
+        s.push_str("\n# Provedores liberados mas indisponíveis\nEstes provedores estão liberados no Mix & match, mas não estão prontos neste computador (avise o Paulo):\n");
+        for linha in &indisponiveis {
+            s.push_str(linha);
+            s.push('\n');
+        }
+    }
+    if !desatualizados.is_empty() {
+        s.push_str("\n# Provedores com adaptador desatualizado\nEstes provedores estão disponíveis, mas o adaptador está desatualizado:\n");
+        for linha in &desatualizados {
+            s.push_str(linha);
+            s.push('\n');
+        }
+    }
     Ok(json!(s))
+}
+
+/// A ferramenta `modelos`: quem está liberado, o que cada um faz bem, quanto gasta e quanto resta da conta.
+fn listar_modelos(agente: &str) -> Result<Value, String> {
+    let p = preferencias();
+    let sit = agentes::situacao();
+    listar_modelos_com(agente, &p, &sit, cota::todas)
 }
 
 // ---------- as tarefas no banco ----------
@@ -119,6 +203,9 @@ struct Tarefa {
     pedido: String,
     agente: String,
     modelo: String,
+    esforco: String,
+    esforco_aplicado: String,
+    esforco_erro: String,
     pasta: String,
     escreve: bool,
     estado: String,
@@ -127,12 +214,15 @@ struct Tarefa {
 fn da_linha(r: &rusqlite::Row) -> rusqlite::Result<Tarefa> {
     Ok(Tarefa {
         id: r.get(0)?, pai_id: r.get(1)?, conversa_id: r.get(2)?, titulo: r.get(3)?, pedido: r.get(4)?, agente: r.get(5)?, modelo: r.get(6)?,
-        pasta: r.get(7)?, escreve: r.get::<_, i64>(8)? != 0, estado: r.get(9)?,
+        esforco: r.get(7)?, esforco_aplicado: r.get(8)?, esforco_erro: r.get(9)?, pasta: r.get(10)?, escreve: r.get::<_, i64>(11)? != 0, estado: r.get(12)?,
     })
 }
 
 fn tarefas(conn: &Connection, onde: &str, valor: i64) -> Res<Vec<Tarefa>> {
-    let mut st = conn.prepare(&format!("SELECT id, pai_id, conversa_id, titulo, pedido, agente, modelo, pasta, escreve, estado FROM conversa_tarefas WHERE {onde} ORDER BY id"))?;
+    let mut st = conn.prepare(&format!(
+        "SELECT id, pai_id, conversa_id, titulo, pedido, agente, modelo, esforco, esforco_aplicado, esforco_erro, pasta, escreve, estado \
+         FROM conversa_tarefas WHERE {onde} ORDER BY id"
+    ))?;
     let l = st.query_map([valor], da_linha)?.filter_map(|x| x.ok()).collect();
     Ok(l)
 }
@@ -141,7 +231,8 @@ fn tarefas(conn: &Connection, onde: &str, valor: i64) -> Res<Vec<Tarefa>> {
 pub fn equipe(conn: &Connection, pai: i64) -> Vec<Value> {
     let ler = || -> rusqlite::Result<Vec<Value>> {
         let mut st = conn.prepare(
-            "SELECT id, titulo, agente, modelo, motivo, estado, vez, agora, espera, resultado, comecou_em, terminou_em, conversa_id, mudou, titulos FROM conversa_tarefas \
+            "SELECT id, titulo, agente, modelo, motivo, estado, vez, agora, espera, resultado, comecou_em, terminou_em, conversa_id, mudou, titulos, \
+                    esforco, esforco_aplicado, esforco_erro FROM conversa_tarefas \
              WHERE pai_id = ? ORDER BY id DESC LIMIT 40",
         )?;
         let l = st.query_map([pai], |r| {
@@ -153,6 +244,7 @@ pub fn equipe(conn: &Connection, pai: i64) -> Vec<Value> {
                 "resultado": r.get::<_, Option<String>>(9)?.map(|s| cortar(&s, 1500)),
                 "comecou_em": r.get::<_, Option<String>>(10)?, "terminou_em": r.get::<_, Option<String>>(11)?, "conversa": r.get::<_, i64>(12)?, "mudou": r.get::<_, i64>(13)?,
                 "anteriores": serde_json::from_str::<Value>(&r.get::<_, String>(14)?).unwrap_or_default(),
+                "esforco": r.get::<_, String>(15)?, "esforco_aplicado": r.get::<_, String>(16)?, "esforco_erro": r.get::<_, String>(17)?,
             }))
         })?.filter_map(|x| x.ok()).collect();
         Ok(l)
@@ -299,27 +391,47 @@ fn despachar(bancada: &str, pai: &banco::Linha, a: &Value) -> Result<Value, Stri
 
     // de novo a mesma: continua a conversa dela, com o mesmo modelo
     if let Some(tid) = a["tarefa_id"].as_i64() {
-        let t = tarefas(&conn, "id = ?", tid).map_err(|e| e.to_string())?.into_iter().find(|t| t.pai_id == pai.id).ok_or(format!("não há tarefa {tid} nesta conversa"))?;
-        if texto("modelo").is_some_and(|m| achar_modelo(m).is_some_and(|(_, x)| x["id"] != t.modelo.as_str())) {
-            return Err("uma tarefa continua com o modelo que começou: para trocar, despache outra, sem `tarefa_id`".into());
-        }
-        if let Some(novo) = texto("titulo").filter(|x| *x != t.titulo) {
-            renomear(bancada, &conn, &t, novo).map_err(erro)?;
-        }
-        let rodando = matches!(t.estado.as_str(), "rodando" | "esperando");
-        conn.execute(
-            "UPDATE conversa_tarefas SET pedido = ?, vez = vez + 1, estado = ?, agora = '', espera = NULL, terminou_em = NULL WHERE id = ?",
-            params![pedido, if rodando { "rodando" } else { "fila" }, tid],
-        ).map_err(erro)?;
+        let (na_fila, rodando, conversa_id) = {
+            // trava a fila para `andar` não iniciar a tarefa no meio da atualização do pedido
+            let _g = FILA.lock().unwrap_or_else(|e| e.into_inner());
+            let t = tarefas(&conn, "id = ?", tid).map_err(|e| e.to_string())?.into_iter().find(|t| t.pai_id == pai.id).ok_or(format!("não há tarefa {tid} nesta conversa"))?;
+            if texto("modelo").is_some_and(|m| achar_modelo(m).is_some_and(|(_, x)| x["id"] != t.modelo.as_str())) {
+                return Err("uma tarefa continua com o modelo que começou: para trocar, despache outra, sem `tarefa_id`".into());
+            }
+            let renomeou = if let Some(novo) = texto("titulo").filter(|x| *x != t.titulo) {
+                renomear(bancada, &conn, &t, novo).map_err(erro)?;
+                true
+            } else {
+                false
+            };
+            let rodando = matches!(t.estado.as_str(), "rodando" | "esperando");
+            let na_fila = t.estado == "fila";
+            let novo_pedido = if na_fila {
+                format!("{}\n\n[acréscimo]\n{pedido}", t.pedido)
+            } else {
+                pedido.to_string()
+            };
+            let soma_vez: i64 = if na_fila && !renomeou { 0 } else { 1 };
+            conn.execute(
+                "UPDATE conversa_tarefas SET pedido = ?, vez = vez + ?, estado = ?, agora = '', espera = NULL, terminou_em = NULL WHERE id = ?",
+                params![novo_pedido, soma_vez, if rodando { "rodando" } else { "fila" }, tid],
+            ).map_err(erro)?;
+            (na_fila, rodando, t.conversa_id)
+        };
         if rodando {
-            if let Some(v) = viva_se_houver(bancada, t.conversa_id) {
+            if let Some(v) = viva_se_houver(bancada, conversa_id) {
                 let _ = v.cmd.send(Cmd::Parar);
                 let _ = v.cmd.send(Cmd::Enviar { texto: pedido.into(), anexos: vec![], oculto: false, da_fila: None, retorno: None });
             }
         }
         avisar_pai(bancada, pai.id, None);
         andar(bancada);
-        return Ok(json!(format!("A tarefa {tid} continua com o novo pedido. O relato chega como mensagem quando ela terminar.")));
+        let msg = if na_fila {
+            format!("A tarefa {tid} ainda está na fila; o acréscimo foi somado ao pedido dela. O relato chega como mensagem quando ela terminar.")
+        } else {
+            format!("A tarefa {tid} continua com o novo pedido. O relato chega como mensagem quando ela terminar.")
+        };
+        return Ok(json!(msg));
     }
 
     let titulo = texto("titulo").ok_or("informe `titulo` (o mesmo texto do item na lista de tarefas)")?;
@@ -441,7 +553,7 @@ pub fn parar_todas(bancada: &str, conn: &Connection, pai: i64, desde: Option<usi
     if let Some(d) = desde {
         for t in tarefas(conn, &format!("evento >= {d} AND pai_id = ?"), pai).unwrap_or_default() {
             fechar(bancada, t.conversa_id);
-            let _ = banco::apagar(conn, t.conversa_id);
+            let _ = banco::apagar_e_limpar(bancada, conn, t.conversa_id);
         }
     }
 }
@@ -552,7 +664,11 @@ pub async fn mexer(State(b): State<Banco>, Path((id, tid)): Path<(i64, i64)>, Js
 
 /// O texto do modo Orquestrar, com o número de tarefas juntas de agora.
 pub fn instrucoes() -> String {
-    INSTRUCOES.replace("{juntas}", &preferencias().juntas().to_string())
+    instrucoes_para(&preferencias())
+}
+
+fn instrucoes_para(p: &Orquestrador) -> String {
+    INSTRUCOES.replace("{juntas}", &p.juntas().to_string())
 }
 
 const INSTRUCOES: &str = "Modo Orquestrar, ligado pelo Paulo. Você é o orquestrador: entende o pedido, divide em tarefas, passa cada uma a outro modelo e confere \
@@ -617,6 +733,72 @@ fn relato(eventos: &[Value]) -> (String, Vec<String>) {
     (texto, arquivos)
 }
 
+/// Sinônimos conhecidos para cada nível de esforço da ferramenta `despachar`.
+/// Não faz downgrade silencioso (ex.: `max` não vira `high` nem `ultra`).
+fn aliases_esforco(nivel: &str) -> &'static [&'static str] {
+    match nivel {
+        "low" => &["low", "baixo"],
+        "medium" => &["medium", "med", "moderate", "normal", "médio", "medio"],
+        "high" => &["high", "alto"],
+        "xhigh" => &["xhigh", "extra_high", "extra-high", "extrahigh", "extra", "very_high", "very-high", "very high", "extra high", "muito alto"],
+        "max" => &["max", "maximum", "máximo", "maximo"],
+        _ => &[],
+    }
+}
+
+/// Mapeia o esforço pedido para um dos valores `(value, name)` anunciados pelo agente.
+fn resolver_esforco(pedido: &str, valores: &[(String, String)]) -> Option<String> {
+    let q = pedido.trim().to_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    if let Some((v, _)) = valores.iter().find(|(v, _)| v.trim().to_lowercase() == q) {
+        return Some(v.clone());
+    }
+    let aliases = aliases_esforco(&q);
+    if let Some((v, _)) = valores.iter().find(|(v, _)| aliases.iter().any(|a| v.trim().to_lowercase() == *a)) {
+        return Some(v.clone());
+    }
+    if let Some((v, _)) = valores.iter().find(|(_, n)| {
+        let nl = n.trim().to_lowercase();
+        nl == q || aliases.iter().any(|a| nl == *a)
+    }) {
+        return Some(v.clone());
+    }
+    None
+}
+
+/// Extrai `(id, valor atual, [(value, name)])` de uma entrada de `configOptions`.
+fn ler_opcao(o: &Value) -> Option<(String, String, Vec<(String, String)>)> {
+    let mut l = vec![];
+    for x in o["options"].as_array().into_iter().flatten() {
+        for y in x["options"].as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(x)) {
+            if let Some(v) = y["value"].as_str() {
+                l.push((v.to_string(), y["name"].as_str().unwrap_or("").to_string()));
+            }
+        }
+    }
+    Some((o["id"].as_str()?.to_string(), o["currentValue"].as_str().unwrap_or("").to_string(), l))
+}
+
+/// A linha sobre o esforço no relato ao orquestrador.
+fn nota_esforco(pedido: &str, aplicado: &str, erro: &str) -> Option<String> {
+    if !erro.is_empty() {
+        let onde = if !aplicado.is_empty() { format!("rodou em `{aplicado}`") } else { "rodou no padrão do agente".into() };
+        return Some(format!("Aviso de esforço: pedido `{pedido}`, mas {erro} ({onde})."));
+    }
+    if !pedido.is_empty() && !aplicado.is_empty() {
+        if pedido.eq_ignore_ascii_case(aplicado) {
+            return Some(format!("Esforço aplicado: `{aplicado}`."));
+        }
+        return Some(format!("Esforço aplicado: `{aplicado}` (pedido `{pedido}`)."));
+    }
+    if !aplicado.is_empty() {
+        return Some(format!("Esforço efetivo: `{aplicado}` (padrão do agente)."));
+    }
+    None
+}
+
 impl Ator {
     pub(super) fn filha(&self) -> bool {
         self.pai.is_some()
@@ -679,38 +861,81 @@ impl Ator {
             let alvo = aceitos.iter().find(|a| tem.contains(a)).ok_or(format!("o {nome} não está disponível nesta conta"))?;
             c.pedir("session/set_model", json!({ "sessionId": sid, "modelId": alvo }), 30).await.map_err(|e| format!("não consegui usar o {nome}: {e}"))?;
         }
-        if let Some(e) = fixo["esforco"].as_str().filter(|e| !e.is_empty()) {
-            if let Some((id, atual, valores)) = self.opcao_de("thought_level") {
-                if atual != e && valores.iter().any(|(v, _)| v == e) {
-                    let _ = self.mudar_opcao(c, sid, &id, e).await;
+        let pedido = fixo["esforco"].as_str().unwrap_or("").trim().to_string();
+        let (aplicado, erro_esforco) = match self.opcao_esforco() {
+            None if pedido.is_empty() => (String::new(), String::new()),
+            None => (String::new(), "opção de esforço não suportada pelo agente".to_string()),
+            Some((_, atual, _)) if pedido.is_empty() => (atual, String::new()),
+            Some((id, atual, valores)) => match resolver_esforco(&pedido, &valores) {
+                None => {
+                    let disp: Vec<&str> = valores.iter().map(|(v, _)| v.as_str()).filter(|v| !v.is_empty()).collect();
+                    let motivo = if disp.is_empty() {
+                        "não aceito: o agente não oferece esse nível".to_string()
+                    } else {
+                        format!("não aceito: o agente só oferece {}", disp.join(", "))
+                    };
+                    (atual, motivo)
                 }
-            }
-        }
+                Some(alvo) if atual.eq_ignore_ascii_case(&alvo) => (atual, String::new()),
+                Some(alvo) => match self.mudar_opcao(c, sid, &id, &alvo).await {
+                    Ok(atualizou) => {
+                        if !atualizou {
+                            (alvo, String::new())
+                        } else {
+                            let agora = self.opcao_esforco().map(|(_, a, _)| a).unwrap_or_default();
+                            if agora.trim().eq_ignore_ascii_case(&alvo) {
+                                (agora, String::new())
+                            } else if agora.is_empty() {
+                                (String::new(), "não aceito pelo agente".to_string())
+                            } else {
+                                (agora.clone(), format!("não aceito pelo agente (ficou em {agora})"))
+                            }
+                        }
+                    }
+                    Err(e) => (atual, format!("recusado pelo agente: {e}")),
+                },
+            },
+        };
+        self.registrar_esforco(&aplicado, &erro_esforco);
         Ok(())
     }
 
     /// A opção do agente por categoria: (id, valor de agora, os valores com o nome). Os valores podem vir em grupos.
     fn opcao_de(&self, categoria: &str) -> Option<(String, String, Vec<(String, String)>)> {
         self.q(|q| {
-            let o = q.linha.estado["opcoes"].as_array()?.iter().find(|o| o["category"] == categoria)?.clone();
-            let mut l = vec![];
-            for x in o["options"].as_array().into_iter().flatten() {
-                for y in x["options"].as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(x)) {
-                    if let Some(v) = y["value"].as_str() {
-                        l.push((v.to_string(), y["name"].as_str().unwrap_or("").to_string()));
-                    }
-                }
-            }
-            Some((o["id"].as_str()?.to_string(), o["currentValue"].as_str().unwrap_or("").to_string(), l))
+            let o = q.linha.estado["opcoes"].as_array()?.iter().find(|o| o["category"] == categoria)?;
+            ler_opcao(o)
         })
     }
 
-    async fn mudar_opcao(&mut self, c: &Cliente, sid: &str, id: &str, valor: &str) -> Result<(), String> {
+    /// A opção de esforço do agente: categoria ACP `thought_level`, ou ids usados pelos adaptadores.
+    fn opcao_esforco(&self) -> Option<(String, String, Vec<(String, String)>)> {
+        self.opcao_de("thought_level").or_else(|| {
+            self.q(|q| {
+                let opcoes = q.linha.estado["opcoes"].as_array()?;
+                ["thought_level", "effort", "reasoning_effort", "thinking_level"]
+                    .iter()
+                    .find_map(|id| opcoes.iter().find(|o| o["id"] == *id).and_then(ler_opcao))
+            })
+        })
+    }
+
+    fn registrar_esforco(&mut self, aplicado: &str, erro: &str) {
+        let Some(pai) = self.pai else { return };
+        let _ = self.conn.execute(
+            "UPDATE conversa_tarefas SET esforco_aplicado = ?2, esforco_erro = ?3 WHERE conversa_id = ?1",
+            params![self.id, aplicado, erro],
+        );
+        avisar_pai(&self.bancada, pai, None);
+    }
+
+    async fn mudar_opcao(&mut self, c: &Cliente, sid: &str, id: &str, valor: &str) -> Result<bool, String> {
         let r = c.pedir("session/set_config_option", json!({ "sessionId": sid, "configId": id, "value": valor }), 30).await?;
         if let Some(o) = r.get("configOptions").filter(|o| o.is_array()) {
             self.mudar_estado("opcoes", o.clone());
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// A tarefa recebeu um pedido.
@@ -831,6 +1056,9 @@ fn entregar(bancada: &str, conn: &Connection, pai: i64, filha: i64, estado: &str
     if texto.len() > RELATO_MAX {
         m.push_str(&format!("\nO relato inteiro: `ler_conversa` com id {filha}."));
     }
+    if let Some(ne) = nota_esforco(&t.esforco, &t.esforco_aplicado, &t.esforco_erro) {
+        m.push_str(&format!("\n{ne}"));
+    }
     if !arquivos.is_empty() {
         m.push_str(&format!("\nArquivos em que mexeu:\n{}", arquivos.iter().take(60).map(|a| format!("- {a}")).collect::<Vec<_>>().join("\n")));
     }
@@ -838,7 +1066,11 @@ fn entregar(bancada: &str, conn: &Connection, pai: i64, filha: i64, estado: &str
     if !faltam.is_empty() {
         m.push_str(&format!("\nAinda em andamento: {}.", faltam.join(", ")));
     }
-    let retorno = json!([{ "id": t.id, "tarefa": t.titulo, "agente": t.agente, "modelo": nome, "estado": estado, "texto": cortar(texto, RELATO_MAX), "arquivos": arquivos }]);
+    let retorno = json!([{
+        "id": t.id, "tarefa": t.titulo, "agente": t.agente, "modelo": nome, "estado": estado,
+        "texto": cortar(texto, RELATO_MAX), "arquivos": arquivos,
+        "esforco": t.esforco, "esforco_aplicado": t.esforco_aplicado, "esforco_erro": t.esforco_erro,
+    }]);
     let v: Arc<super::Viva> = obter(bancada, pai)?;
     let _ = v.cmd.send(Cmd::Equipe { nota: None, aviso: None });
     let _ = v.cmd.send(Cmd::Enviar { texto: m, anexos: vec![], oculto: false, da_fila: None, retorno: Some(retorno) });
@@ -891,7 +1123,10 @@ mod testes {
 
     #[test]
     fn vez_de_cada_uma() {
-        let t = |id, pai_id, pasta: &str, escreve| Tarefa { id, pai_id, conversa_id: id, titulo: String::new(), pedido: String::new(), agente: String::new(), modelo: String::new(), pasta: pasta.into(), escreve, estado: "fila".into() };
+        let t = |id, pai_id, pasta: &str, escreve| Tarefa {
+            id, pai_id, conversa_id: id, titulo: String::new(), pedido: String::new(), agente: String::new(), modelo: String::new(),
+            esforco: String::new(), esforco_aplicado: String::new(), esforco_erro: String::new(), pasta: pasta.into(), escreve, estado: "fila".into(),
+        };
         let (a, b, c, d, e) = (t(1, 9, "/x", true), t(2, 9, "/x/y", true), t(3, 9, "/x", false), t(4, 9, "/xis", true), t(5, 9, "/z", true));
         assert_eq!(podem_comecar(&[], &[&a, &b, &c, &d, &e], 3), [1, 3, 4], "b espera a pasta; e espera a vez");
         assert_eq!(podem_comecar(&[&c, &d], &[&b, &e], 3), [2]);
@@ -921,5 +1156,76 @@ mod testes {
         assert!(n.contains("1 (t), 2 (t)") && !n.contains("3 (t)"));
         assert!(recuperar(&c, 7, |_| false).is_none());
         assert_eq!(equipe(&c, 7).iter().filter(|t| t["estado"] == "interrompida").count(), 2);
+    }
+
+    #[test]
+    fn modelos_avisa_provedor_liberado_nao_pronto() {
+        let p = Orquestrador {
+            escolhe: "mix".into(),
+            liberados: Some(vec![
+                "anthropic/claude-sonnet-5-5".into(),
+                "openai/gpt-6.2-sol".into(),
+                "google/gemini-4-neon".into(),
+            ]),
+            ..Default::default()
+        };
+        let sit = vec![
+            json!({ "id": "claude", "instalado": true, "pronto": true, "adaptador": true, "versao": "0.117.1", "esperada": "0.117.1", "desatualizado": false, "preparavel": false }),
+            json!({ "id": "codex", "instalado": true, "pronto": false, "falta": "Falta baixar o adaptador ACP do Codex (~18 MB).", "adaptador": true, "desatualizado": false, "preparavel": true }),
+            json!({ "id": "antigravity", "instalado": false, "pronto": false, "falta": "Instale o Antigravity CLI (comando `agy`) e faça o login nele.", "adaptador": false, "desatualizado": false, "preparavel": false }),
+        ];
+        let texto = listar_modelos_com("claude", &p, &sit, |_| HashMap::new()).unwrap();
+        let s = texto.as_str().unwrap();
+        assert!(s.contains("claude-sonnet-5-5"));
+        assert!(!s.contains("## gpt-6.2-sol"));
+        assert!(s.contains("# Provedores liberados mas indisponíveis"), "faltou seção de aviso: {s}");
+        assert!(s.contains("OpenAI (Codex): falta o adaptador"), "faltou motivo do Codex: {s}");
+        assert!(s.contains("Google DeepMind (Antigravity): não instalado"), "faltou motivo do Antigravity: {s}");
+
+        // provedor pronto mas com adaptador desatualizado
+        let sit_antigo = vec![
+            json!({ "id": "claude", "instalado": true, "pronto": true, "adaptador": true, "versao": "0.110.0", "esperada": "0.117.1", "desatualizado": true, "preparavel": true }),
+        ];
+        let p_so_claude = Orquestrador { escolhe: "mix".into(), liberados: Some(vec!["anthropic/claude-sonnet-5-5".into()]), ..Default::default() };
+        let texto_antigo = listar_modelos_com("claude", &p_so_claude, &sit_antigo, |_| HashMap::new()).unwrap();
+        assert!(texto_antigo.as_str().unwrap().contains("desatualizado (adaptador 0.110.0; esperado 0.117.1)"));
+
+        // nenhum provedor pronto: erro também lista os motivos
+        let sit_nenhum = vec![
+            json!({ "id": "codex", "instalado": true, "pronto": false, "falta": "Falta baixar o adaptador ACP do Codex (~18 MB).", "adaptador": true, "desatualizado": false, "preparavel": true }),
+        ];
+        let p_so_codex = Orquestrador { escolhe: "mix".into(), liberados: Some(vec!["openai/gpt-6.2-sol".into()]), ..Default::default() };
+        let err = listar_modelos_com("codex", &p_so_codex, &sit_nenhum, |_| HashMap::new()).unwrap_err();
+        assert!(err.contains("OpenAI (Codex): falta o adaptador"), "erro sem motivo: {err}");
+    }
+
+    #[test]
+    fn mapeamento_de_esforco() {
+        let v = |l: &[(&str, &str)]| l.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        let claude = v(&[("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Very High"), ("max", "Max")]);
+        assert_eq!(resolver_esforco("high", &claude).as_deref(), Some("high"));
+        assert_eq!(resolver_esforco("max", &claude).as_deref(), Some("max"));
+
+        let gemini = v(&[("low", "Low"), ("medium", "Medium"), ("high", "High"), ("extra_high", "Extra")]);
+        assert_eq!(resolver_esforco("xhigh", &gemini).as_deref(), Some("extra_high"));
+        assert_eq!(resolver_esforco("max", &gemini), None, "Gemini não tem max: não faz downgrade silencioso");
+
+        let por_nome = v(&[("lvl_extra", "Extra")]);
+        assert_eq!(resolver_esforco("xhigh", &por_nome).as_deref(), Some("lvl_extra"));
+
+        let codex = v(&[("low", "Low"), ("medium", "Medium"), ("high", "High"), ("ultra", "Ultra")]);
+        assert_eq!(resolver_esforco("max", &codex), None, "ultra não é sinônimo de max");
+
+        assert_eq!(nota_esforco("high", "high", "").as_deref(), Some("Esforço aplicado: `high`."));
+        assert_eq!(nota_esforco("xhigh", "extra_high", "").as_deref(), Some("Esforço aplicado: `extra_high` (pedido `xhigh`)."));
+        assert!(nota_esforco("max", "medium", "não aceito: o agente só oferece low, medium, high").unwrap().contains("rodou em `medium`"));
+        assert!(nota_esforco("high", "", "opção de esforço não suportada pelo agente").unwrap().contains("padrão do agente"));
+        assert_eq!(nota_esforco("", "", ""), None);
+    }
+
+    #[test]
+    fn instrucoes_usam_juntas_padrao_e_explicitas() {
+        assert!(instrucoes_para(&Orquestrador::default()).contains("no máximo 3 ao mesmo tempo"));
+        assert!(instrucoes_para(&Orquestrador { juntas: Some(5), ..Default::default() }).contains("no máximo 5 ao mesmo tempo"));
     }
 }

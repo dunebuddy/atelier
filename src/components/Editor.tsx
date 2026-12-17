@@ -1,4 +1,4 @@
-import { MutableRefObject, useEffect, useRef, useState } from "react";
+import { MutableRefObject, ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { EditorContent, Extension, useEditor } from "@tiptap/react";
 import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
@@ -20,6 +20,7 @@ import {
 import { abrirNoNavegador, api, Entrada } from "../api";
 import { abrirSite } from "./Site";
 import { menuDe } from "../menuContexto";
+import { AncoraMenu, calcularPosicaoMenu, PosicaoMenu, zoomDoBody } from "../menuFlutuante";
 import { itensDoCodigo } from "../menus";
 
 /** Site (http/https) abre numa aba do atelier (lá tem o botão para o navegador do sistema); o resto (mailto...) vai
@@ -216,7 +217,7 @@ export function Editor({
   const aoColarCaminhosRef = useRef(aoColarCaminhos);
   aoColarCaminhosRef.current = aoColarCaminhos;
   // o menu do "/": comandos, ou (depois de "/image ") o autocomplete de caminho
-  const [menu, setMenu] = useState<{ de: number; filtro: string; top: number; left: number; caminho?: { tipo: "image" | "link" | "file"; parcial: string } } | null>(null);
+  const [menu, setMenu] = useState<{ de: number; filtro: string; ancora: AncoraMenu; caminho?: { tipo: "image" | "link" | "file"; parcial: string } } | null>(null);
   const [opcoes, setOpcoes] = useState<Opcao[]>([]);
   const opcoesRef = useRef(opcoes);
   opcoesRef.current = opcoes;
@@ -365,7 +366,7 @@ export function Editor({
       const tipo = DE_ARQUIVO.get(mc[1])!;
       setMenu((atual) => {
         if (!atual?.caminho || atual.caminho.parcial !== mc[2]) setSel(0);
-        return { de, filtro: "", top: c.bottom + 6, left: c.left, caminho: { tipo, parcial: mc[2] } };
+        return { de, filtro: "", ancora: { top: c.top, bottom: c.bottom, left: c.left }, caminho: { tipo, parcial: mc[2] } };
       });
       return;
     }
@@ -375,7 +376,7 @@ export function Editor({
     const c = e.view.coordsAtPos(de);
     setMenu((atual) => {
       if (!atual || atual.filtro !== m[1]) setSel(0);
-      return { de, filtro: m[1], top: c.bottom + 6, left: c.left };
+      return { de, filtro: m[1], ancora: { top: c.top, bottom: c.bottom, left: c.left } };
     });
   }
 
@@ -393,7 +394,11 @@ export function Editor({
     if (c.id === "prompt") {
       const pos = e.state.selection.from;
       const xy = e.view.coordsAtPos(pos);
-      setPedindo({ pos, top: Math.min(xy.bottom + 8, window.innerHeight - 220), left: Math.min(xy.left, window.innerWidth - 440) });
+      const p = calcularPosicaoMenu(
+        { top: xy.top, bottom: xy.bottom, left: xy.left },
+        { largura: 420, altura: 220, janelaLargura: window.innerWidth, janelaAltura: window.innerHeight, zoom: zoomDoBody(), larguraBase: 420 },
+      );
+      setPedindo({ pos, top: p.top, left: p.left });
       return;
     }
     c.faz(e);
@@ -539,7 +544,7 @@ export function Editor({
         <CaixaPrompt editor={editor} pos={pedindo.pos} top={pedindo.top} left={pedindo.left} ctx={prompt} aoFechar={() => setPedindo(null)} />
       )}
       {menu && !menu.caminho && lista.length > 0 && (
-        <div className="popover menu-barra" style={{ top: menu.top, left: menu.left, width: 290 }} onMouseDown={(e) => e.preventDefault()}>
+        <MenuBarra ancora={menu.ancora} largura={290} classe="popover menu-barra" chave={lista.length}>
           <div className="menu-rotulo">Inserir</div>
           {lista.map((c, i) => (
             <button key={c.id} className={`menu-item${i === iSel ? " foco" : ""}`} onMouseEnter={() => setSel(i)} onClick={() => aplicarRef.current(c)}>
@@ -547,10 +552,10 @@ export function Editor({
               <span className="dir mono-dica">/{c.id}</span>
             </button>
           ))}
-        </div>
+        </MenuBarra>
       )}
       {menu?.caminho && (
-        <div className="popover menu-barra menu-caminho" style={{ top: menu.top, left: menu.left, width: 380 }} onMouseDown={(e) => e.preventDefault()}>
+        <MenuBarra ancora={menu.ancora} largura={380} classe="popover menu-barra menu-caminho" chave={`${opcoes.length}|${chaveCaminho}`}>
           <div className="menu-rotulo">
             {menu.caminho.tipo === "image" ? "Imagem" : menu.caminho.tipo === "link" ? "Link" : "Arquivo"}: {pasta ? "a partir da pasta do documento" : "documento sem pasta"} · Tab completa · Enter insere
           </div>
@@ -565,9 +570,72 @@ export function Editor({
               </button>
             ))}
           </div>
-        </div>
+        </MenuBarra>
       )}
     </>
+  );
+}
+
+/** Caixinha flutuante do "/" e do autocomplete de caminho: abre abaixo ou acima conforme o espaço visível. */
+function MenuBarra({ ancora, largura, classe, chave, children }: {
+  ancora: AncoraMenu;
+  largura: number;
+  classe: string;
+  chave: string | number;
+  children: ReactNode;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [lugar, setLugar] = useState<PosicaoMenu | null>(null);
+
+  const posicionar = useCallback(() => {
+    const el = ref.current;
+    if (!el) return;
+    const prevMaxH = el.style.maxHeight;
+    const prevMaxW = el.style.maxWidth;
+    el.style.maxHeight = "";
+    el.style.maxWidth = "";
+    const prox = calcularPosicaoMenu(ancora, {
+      largura: el.offsetWidth,
+      altura: el.offsetHeight,
+      janelaLargura: window.innerWidth,
+      janelaAltura: window.innerHeight,
+      zoom: zoomDoBody(),
+      larguraBase: largura,
+    });
+    el.style.maxHeight = prevMaxH;
+    el.style.maxWidth = prevMaxW;
+    setLugar((ant) => (
+      ant
+      && ant.top === prox.top
+      && ant.left === prox.left
+      && ant.maxHeight === prox.maxHeight
+      && ant.maxWidth === prox.maxWidth
+      && ant.acima === prox.acima
+        ? ant
+        : prox
+    ));
+  }, [ancora, largura]);
+
+  useLayoutEffect(() => {
+    posicionar();
+  }, [posicionar, chave]);
+
+  useEffect(() => {
+    window.addEventListener("resize", posicionar);
+    return () => window.removeEventListener("resize", posicionar);
+  }, [posicionar]);
+
+  return (
+    <div
+      ref={ref}
+      className={classe}
+      style={lugar
+        ? { top: lugar.top, left: lugar.left, width: largura, maxHeight: lugar.maxHeight, maxWidth: lugar.maxWidth }
+        : { top: 0, left: 0, width: largura, visibility: "hidden" }}
+      onMouseDown={(e) => e.preventDefault()}
+    >
+      {children}
+    </div>
   );
 }
 

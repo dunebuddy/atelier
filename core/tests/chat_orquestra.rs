@@ -78,3 +78,107 @@ fn o_numero_de_tarefas_juntas_e_o_configurado() {
         pedir("POST", &format!("/api/conversas/{}/tarefas/{}", c.id, t["id"]), json!({ "acao": "parar" }));
     }
 }
+
+#[test]
+fn acrescimo_na_fila_soma_ao_pedido_original() {
+    let c = Conversa::nova();
+    let pasta = CASA.pasta.join("pasta-fila-118");
+    std::fs::create_dir_all(&pasta).unwrap();
+    let pasta_s = pasta.to_string_lossy().to_string();
+    let mut aba = c.aba();
+    aba.manda(json!({ "op": "modo", "modo": "orquestrar" }));
+    aba.espera("o modo", |m| m["estado"]["orquestrar"] == true);
+
+    // na mesma pasta, só uma tarefa que escreve roda por vez: a segunda fica na fila
+    c.ferramenta("despachar", json!({ "titulo": "Bloqueia a pasta", "modelo": "claude-haiku-5-5", "pasta": &pasta_s, "pedido": "{{demora 60}}", "escreve": true }));
+    c.ferramenta("despachar", json!({ "titulo": "Na fila", "modelo": "claude-haiku-5-5", "pasta": &pasta_s, "pedido": "parte original {{diz pronto}}", "escreve": true }));
+    let m = aba.espera("uma rodando e a outra na fila", |m| {
+        m["equipe"].as_array().is_some_and(|l| l.len() == 2 && l[0]["estado"] == "rodando" && l[1]["estado"] == "fila")
+    });
+    let t1 = m["equipe"][0]["id"].as_i64().unwrap();
+    let t2 = m["equipe"][1]["id"].as_i64().unwrap();
+
+    // acréscimo enquanto ainda está na fila deve se somar ao pedido original
+    let r = c.ferramenta("despachar", json!({ "tarefa_id": t2, "pedido": "parte acrescentada depois" }));
+    assert!(r.as_str().unwrap().contains("fila"), "{r}");
+
+    // libera a pasta para a segunda tarefa começar
+    c.ferramenta("parar_tarefa", json!({ "tarefa_id": t1 }));
+    c.espera_prompt("(Na fila), com o Haiku 5.5, terminou");
+
+    // a tarefa filha grava no log do agente falso como `tarefa.jsonl` dentro da pasta dela
+    let log = std::fs::read_to_string(CASA.pasta.join("log").join("pasta-fila-118").join("tarefa.jsonl")).unwrap_or_default();
+    let prompts: Vec<String> = log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["oque"] == "prompt" && v["texto"].as_str().is_some_and(|t| !t.contains("{{demora 60}}")))
+        .map(|v| v["texto"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(prompts.len(), 1, "deve ter recebido um único prompt inicial com as duas partes: {prompts:?}");
+    let primeiro = &prompts[0];
+    let i_orig = primeiro.find("parte original").expect("faltou o pedido original no primeiro prompt");
+    let i_acr = primeiro.find("parte acrescentada depois").expect("faltou o acréscimo no primeiro prompt");
+    assert!(i_orig < i_acr, "o pedido original deve vir antes do acréscimo: {primeiro}");
+}
+
+#[test]
+fn esforco_pedido_e_aplicado_na_tarefa() {
+    let c = Conversa::nova();
+    let pasta = CASA.pasta.join("pasta-esforco-122");
+    std::fs::create_dir_all(&pasta).unwrap();
+    let pasta_s = pasta.to_string_lossy().to_string();
+    let mut aba = c.aba();
+    aba.manda(json!({ "op": "modo", "modo": "orquestrar" }));
+    aba.espera("o modo", |m| m["estado"]["orquestrar"] == true);
+    let arq = pasta.join("opcoes-esforco.json");
+
+    let achar = |aba: &mut Aba, titulo: &str| {
+        let m = aba.espera(titulo, |m| {
+            m["equipe"].as_array().is_some_and(|l| l.iter().any(|t| t["tarefa"] == titulo && t["estado"] == "pronta"))
+        });
+        m["equipe"].as_array().unwrap().iter().find(|t| t["tarefa"] == titulo).unwrap().clone()
+    };
+
+    // 1. agente sem opção de esforço
+    let _ = std::fs::remove_file(&arq);
+    c.ferramenta("despachar", json!({ "titulo": "Sem opção", "modelo": "claude-haiku-5-5", "pasta": &pasta_s, "esforco": "high", "pedido": "{{diz feito 1}}", "escreve": false }));
+    let p1 = c.espera_prompt("(Sem opção), com o Haiku 5.5, terminou");
+    let t1 = achar(&mut aba, "Sem opção");
+    assert_eq!((&t1["esforco"], &t1["esforco_aplicado"]), (&json!("high"), &json!("")));
+    assert!(t1["esforco_erro"].as_str().unwrap().contains("não suportada"), "{t1}");
+    assert!(p1.contains("Aviso de esforço") && p1.contains("`high`"), "{p1}");
+
+    // 2. agente aceita o valor pedido diretamente
+    std::fs::write(&arq, json!({ "id": "effort", "category": "thought_level", "currentValue": "medium", "options": ["low", "medium", "high"] }).to_string()).unwrap();
+    c.ferramenta("despachar", json!({ "titulo": "Aceita direto", "modelo": "claude-haiku-5-5", "pasta": &pasta_s, "esforco": "high", "pedido": "{{diz feito 2}}", "escreve": false }));
+    let p2 = c.espera_prompt("(Aceita direto), com o Haiku 5.5, terminou");
+    let t2 = achar(&mut aba, "Aceita direto");
+    assert_eq!((&t2["esforco"], &t2["esforco_aplicado"], &t2["esforco_erro"]), (&json!("high"), &json!("high"), &json!("")));
+    assert!(p2.contains("Esforço aplicado: `high`."), "{p2}");
+
+    // 3. agente mapeia alias e usa id `reasoning_effort` sem `category`
+    std::fs::write(&arq, json!({ "id": "reasoning_effort", "currentValue": "medium", "options": ["low", "medium", "high", "extra_high"] }).to_string()).unwrap();
+    c.ferramenta("despachar", json!({ "titulo": "Mapeia alias", "modelo": "claude-haiku-5-5", "pasta": &pasta_s, "esforco": "xhigh", "pedido": "{{diz feito 3}}", "escreve": false }));
+    let p3 = c.espera_prompt("(Mapeia alias), com o Haiku 5.5, terminou");
+    let t3 = achar(&mut aba, "Mapeia alias");
+    assert_eq!((&t3["esforco"], &t3["esforco_aplicado"], &t3["esforco_erro"]), (&json!("xhigh"), &json!("extra_high"), &json!("")));
+    assert!(p3.contains("Esforço aplicado: `extra_high` (pedido `xhigh`)."), "{p3}");
+
+    // 4. agente não oferece o nível pedido (ex.: Gemini sem `max`)
+    std::fs::write(&arq, json!({ "id": "thought_level", "category": "thought_level", "currentValue": "medium", "options": ["low", "medium", "high", "xhigh"] }).to_string()).unwrap();
+    c.ferramenta("despachar", json!({ "titulo": "Sem max", "modelo": "claude-haiku-5-5", "pasta": &pasta_s, "esforco": "max", "pedido": "{{diz feito 4}}", "escreve": false }));
+    let p4 = c.espera_prompt("(Sem max), com o Haiku 5.5, terminou");
+    let t4 = achar(&mut aba, "Sem max");
+    assert_eq!((&t4["esforco"], &t4["esforco_aplicado"]), (&json!("max"), &json!("medium")));
+    assert!(t4["esforco_erro"].as_str().unwrap().contains("não aceito") && t4["esforco_erro"].as_str().unwrap().contains("xhigh"), "{t4}");
+    assert!(p4.contains("Aviso de esforço") && p4.contains("rodou em `medium`"), "{p4}");
+
+    // 5. agente anuncia o valor mas recusa aplicar
+    std::fs::write(&arq, json!({ "id": "effort", "category": "thought_level", "currentValue": "medium", "options": ["low", "medium", "high"], "recusar": ["high"] }).to_string()).unwrap();
+    c.ferramenta("despachar", json!({ "titulo": "Recusado", "modelo": "claude-haiku-5-5", "pasta": &pasta_s, "esforco": "high", "pedido": "{{diz feito 5}}", "escreve": false }));
+    let p5 = c.espera_prompt("(Recusado), com o Haiku 5.5, terminou");
+    let t5 = achar(&mut aba, "Recusado");
+    assert_eq!((&t5["esforco"], &t5["esforco_aplicado"]), (&json!("high"), &json!("medium")));
+    assert!(t5["esforco_erro"].as_str().unwrap().contains("não aceito pelo agente"), "{t5}");
+    assert!(p5.contains("Aviso de esforço") && p5.contains("rodou em `medium`"), "{p5}");
+}

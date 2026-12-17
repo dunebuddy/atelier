@@ -58,7 +58,7 @@ pub fn espécie(nome: &str) -> &'static str {
         "mp3" | "wav" | "ogg" | "m4a" | "flac" => "audio",
         "xlsx" | "xlsm" | "xls" | "ods" => "planilha",
         "docx" | "doc" | "odt" | "rtf" => "documento",
-        "txt" | "log" | "csv" | "tsv" | "json" | "jsonl" | "yaml" | "yml" | "toml" | "xml" | "ini" | "cfg" | "conf" | "env"
+        "txt" | "log" | "csv" | "tsv" | "json" | "jsonl" | "ndjson" | "har" | "yaml" | "yml" | "toml" | "xml" | "ini" | "cfg" | "conf" | "env"
         | "sql" | "py" | "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "css" | "scss" | "sh" | "bash" | "ps1" | "psm1"
         | "bat" | "cmd" | "go" | "java" | "kt" | "cs" | "c" | "h" | "cpp" | "hpp" | "rb" | "php" | "lua" | "r" | "tf" | "hcl"
         | "dockerfile" | "gitignore" | "properties" | "gradle" | "vue" | "svelte" => "texto",

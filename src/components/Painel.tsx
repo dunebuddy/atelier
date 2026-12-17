@@ -31,7 +31,7 @@ import { VisaoTela } from "./Visao";
 import { VisivelContext } from "../visivel";
 import { useTrocaDeAba } from "../trocaDeAba";
 import { Popover, usePopover } from "./Popover";
-import "../painel-arrastar.css";
+import "../painelArrastar.css";
 
 const JanelaDados = lazy(() => import("./dados/JanelaDados"));
 // só carrega quando abre

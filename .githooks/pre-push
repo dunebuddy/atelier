@@ -1,0 +1,5 @@
+#!/bin/sh
+set -e
+
+node scripts/conferir-nomes.mjs
+./node_modules/.bin/tsc --noEmit -p .

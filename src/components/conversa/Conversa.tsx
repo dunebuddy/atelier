@@ -1496,38 +1496,6 @@ function FioSolto({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta
         const parado = g.parado && (
           <span className="cv-parado"><Square size={9} fill="currentColor" /> {prox?.t === "solto" && prox.e.empurrada ? "Parado por outra mensagem" : "Parado"}</span>
         );
-        let rodape: React.ReactNode = (parado || horaDoFim) && <div className="cv-turno-rodape">{parado}{horaDoFim}</div>;
-        if (fimDoTurno) {
-          let u = -1;
-          for (let x = g.itens[0].i; x >= 0; x--) if (abreTurno(eventos[x])) { u = x; break; }
-          const ate = prox && prox.t === "solto" ? prox.i : eventos.length;
-          const mudados = arquivosDoTurno(eventos, u + 1, ate), voltam = arquivosDoTurno(eventos, u + 1, ate, true);
-          const ultimo = ate >= eventos.length;
-          rodape = (
-            <div className="cv-turno-rodape">
-              {parado}
-              {mudados.length > 0 && (
-                <>
-                  <Pencil size={12} /> {mudados.length === 1 ? `mudou ${nomeDoArquivo(mudados[0])}` : `mudou ${mudados.length} arquivos`}
-                  {voltam.length > 0 && <button onClick={() => pedirDesfazer(mandar, voltam, u >= 0 ? { evento: u } : {})} title={voltam.length < mudados.length ? `Voltam a ser como eram antes deste turno: ${voltam.map(nomeDoArquivo).join(", ")}. Os outros mudaram por comando de terminal, e esses o atelier não desfaz` : "Os arquivos voltam a ser como eram antes deste turno"}>
-                    <Undo2 size={12} /> Desfazer
-                  </button>}
-                </>
-              )}
-              <span className="cv-turno-acoes">
-                {!ultimo && (
-                  <button onClick={() => voltarAte(mandar, eventos, ate - 1)} title="A conversa volta a este ponto: o que veio depois sai, e a próxima mensagem segue daqui">
-                    <History size={12} /> Voltar até aqui
-                  </button>
-                )}
-                <button onClick={() => ramoAte(meta.conversa.id, ate - 1)} title="Abre outra conversa com tudo até aqui; esta fica como está">
-                  <GitBranch size={12} /> Nova conversa daqui
-                </button>
-              </span>
-              {horaDoFim}
-            </div>
-          );
-        }
         const textosBloco = g.itens.filter(({ e }, idx) =>
           e.tipo === "texto"
           && e.texto?.trim()
@@ -1546,6 +1514,51 @@ function FioSolto({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta
             refAcoes.adicionar({ tipo: "mensagem", evento: primeiroTexto?.i ?? g.itens[0].i, autor: g.agente, hora: primeiroTexto?.e.hora ?? g.hora, texto: dito });
           }
         };
+        const botaoResponder = dito && refAcoes && (
+          <button
+            type="button"
+            title="Responder a isto"
+            onMouseDown={(ev) => ev.preventDefault()}
+            onClick={(ev) => responderBloco(ev.currentTarget.closest(".cv-bloco"))}
+          >
+            <Reply size={12} /> Responder
+          </button>
+        );
+        let rodape: React.ReactNode = (parado || horaDoFim || botaoResponder) && (
+          <div className="cv-turno-rodape">{parado}{botaoResponder && <span className="cv-turno-acoes">{botaoResponder}</span>}{horaDoFim}</div>
+        );
+        if (fimDoTurno) {
+          let u = -1;
+          for (let x = g.itens[0].i; x >= 0; x--) if (abreTurno(eventos[x])) { u = x; break; }
+          const ate = prox && prox.t === "solto" ? prox.i : eventos.length;
+          const mudados = arquivosDoTurno(eventos, u + 1, ate), voltam = arquivosDoTurno(eventos, u + 1, ate, true);
+          const ultimo = ate >= eventos.length;
+          rodape = (
+            <div className="cv-turno-rodape">
+              {parado}
+              {mudados.length > 0 && (
+                <>
+                  <Pencil size={12} /> {mudados.length === 1 ? `mudou ${nomeDoArquivo(mudados[0])}` : `mudou ${mudados.length} arquivos`}
+                  {voltam.length > 0 && <button onClick={() => pedirDesfazer(mandar, voltam, u >= 0 ? { evento: u } : {})} title={voltam.length < mudados.length ? `Voltam a ser como eram antes deste turno: ${voltam.map(nomeDoArquivo).join(", ")}. Os outros mudaram por comando de terminal, e esses o atelier não desfaz` : "Os arquivos voltam a ser como eram antes deste turno"}>
+                    <Undo2 size={12} /> Desfazer
+                  </button>}
+                </>
+              )}
+              <span className="cv-turno-acoes">
+                {botaoResponder}
+                {!ultimo && (
+                  <button onClick={() => voltarAte(mandar, eventos, ate - 1)} title="A conversa volta a este ponto: o que veio depois sai, e a próxima mensagem segue daqui">
+                    <History size={12} /> Voltar até aqui
+                  </button>
+                )}
+                <button onClick={() => ramoAte(meta.conversa.id, ate - 1)} title="Abre outra conversa com tudo até aqui; esta fica como está">
+                  <GitBranch size={12} /> Nova conversa daqui
+                </button>
+              </span>
+              {horaDoFim}
+            </div>
+          );
+        }
         // o botão direito na resposta: o que o alto e o rodapé dela já oferecem
         const acoesDoBloco = () => {
           const ate = prox && prox.t === "solto" ? prox.i : eventos.length;
@@ -1570,17 +1583,6 @@ function FioSolto({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta
             <div className="cv-autor"><Selo agente={g.agente} /> <b>{nomeDo(g.agente)}</b>
               {dito && (
                 <div className="cv-autor-acoes">
-                  {refAcoes && (
-                    <button
-                      type="button"
-                      className="cv-resp-bloco"
-                      title="Responder a isto"
-                      onMouseDown={(ev) => ev.preventDefault()}
-                      onClick={(ev) => responderBloco(ev.currentTarget.closest(".cv-bloco"))}
-                    >
-                      <Reply size={13} /> <span>Responder</span>
-                    </button>
-                  )}
                   <Copiar className="cv-copiar-tudo" titulo="Copiar a resposta inteira" texto={() => dito} />
                 </div>
               )}

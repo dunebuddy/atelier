@@ -6,6 +6,7 @@
 @import "@fontsource-variable/cascadia-code";
 /* os emojis: desenhos do Lucide dentro das três famílias (scripts/emojis) */
 @import "./fontes/emojis.css";
+@import "./fontes/nerd.css";
 
 :root,
 [data-tema="claro"] {
@@ -1789,16 +1790,19 @@ input::-ms-reveal, input::-ms-clear { display: none; }
 .site-url { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--texto-3); }
 .site-moldura { flex: 1; min-height: 0; width: 100%; border: 0; background: #fff; }
 .site-bloqueado { flex: 1; min-height: 0; display: grid; place-items: center; padding: 24px; overflow: auto; }
-.site-bloqueado-cartao { display: flex; flex-direction: column; align-items: center; gap: 10px; max-width: 380px; padding: 28px 28px 22px; text-align: center; background: var(--bg-elev); border: 1px solid var(--borda); border-radius: 14px; }
+.site-bloqueado-cartao { display: flex; flex-direction: column; align-items: center; gap: 10px; max-width: 460px; padding: 28px 28px 22px; text-align: center; background: var(--bg-elev); border: 1px solid var(--borda); border-radius: 14px; }
 .site-bloqueado-icone { width: 48px; height: 48px; display: grid; place-items: center; border-radius: 50%; background: var(--acento-suave); color: var(--acento); }
 .site-bloqueado-cartao h3 { margin: 4px 0 0; font-size: 16px; }
 .site-bloqueado-dominio { font-size: 12.5px; font-weight: 600; color: var(--texto-2); }
 .site-bloqueado-cartao p { margin: 0; font-size: 13px; line-height: 1.45; color: var(--texto-2); }
 .site-bloqueado-cartao p.site-bloqueado-motivo { font-size: 11.5px; color: var(--texto-3); }
-.site-bloqueado-cartao .btn.primario { margin-top: 8px; padding: 8px 18px; }
+.site-bloqueado-acoes { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; margin-top: 8px; }
+.site-bloqueado-acoes .btn { padding: 8px 16px; border: 1px solid var(--borda); }
+.site-bloqueado-acoes .btn.primario { border-color: transparent; }
 .site-bloqueado-forcar { font-size: 12px; color: var(--texto-3); }
 .site-bloqueado-forcar:hover { color: var(--texto); text-decoration: underline; }
 .site-dica { flex-shrink: 0; padding: 3px 8px; font-size: 11px; color: var(--texto-3); border-top: 1px solid var(--borda); }
+.site-dica svg { vertical-align: -1.5px; }
 
 /* ---------- comentários num arquivo (Comentarios.tsx): a margem à direita do conteúdo ---------- */
 .ex-corpo { flex: 1; min-height: 0; display: flex; container-type: inline-size; }

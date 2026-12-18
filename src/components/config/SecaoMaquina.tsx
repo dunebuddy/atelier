@@ -281,8 +281,11 @@ export function SecaoBancadas({
 }
 
 const ic = (n: number) => String.fromCodePoint(n);
-const PREVIA = `${ic(0xf31a)} paulo@wks  ${ic(0xe5ff)} ~/projetos/atelier  ${ic(0xe0a0)} master ${ic(0xf00c)}
-ação, café, 0O1lI {} => != ->`;
+// ícones Nerd Font reais (vêm embutidos no app): pasta, ramo do git, check e a seta do Powerline
+const ICONE_PASTA = ic(0xf07c);
+const ICONE_RAMO = ic(0xe725);
+const ICONE_CHECK = ic(0xf00c);
+const SETA_POWERLINE = ic(0xe0b0);
 
 const FONTE_PERSONALIZADA = "__personalizada__";
 
@@ -317,7 +320,7 @@ export function SecaoTerminal() {
     <>
       <BlocoConfig
         titulo="Fonte e prévia"
-        descricao="Vale para todos os terminais e agentes desta máquina, na hora. Ícones de prompts (oh-my-posh, starship…) usam uma Nerd Font instalada."
+        descricao="Vale para todos os terminais e agentes desta máquina, na hora. Os ícones Nerd Font (Starship, oh-my-posh, Powerline, git, pastas) já vêm embutidos no atelier e funcionam com qualquer fonte escolhida: não precisa instalar nada."
         alvo="Fonte"
         acoes={
           (f.familia !== FONTE_PADRAO.familia || f.tamanho !== FONTE_PADRAO.tamanho || personalizada) ? (
@@ -387,8 +390,13 @@ export function SecaoTerminal() {
         <pre
           className="cfg-previa-terminal"
           style={{ fontFamily: pilhaDeFontes(f.familia), fontSize: f.tamanho }}
+          aria-label="Prévia do terminal com a fonte e os ícones Nerd Font"
         >
-          {PREVIA}
+          <span style={{ color: "var(--t-blue)" }}>{ICONE_PASTA} ~/projetos/atelier</span>{" "}
+          <span style={{ color: "var(--t-purple)" }}>{ICONE_RAMO} main</span>{" "}
+          <span style={{ color: "var(--t-green)" }}>{ICONE_CHECK}</span>{" "}
+          <span style={{ color: "var(--t-green)" }}>{SETA_POWERLINE}</span> git status{"\n"}
+          ação, café, 0O1lI {"{}"} =&gt; != -&gt;
         </pre>
       </BlocoConfig>
 

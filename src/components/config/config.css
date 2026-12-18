@@ -663,7 +663,7 @@
 .cfg-previa-terminal {
   padding: 12px 14px;
   border-radius: 8px;
-  background: var(--bg-fundo);
+  background: var(--codigo);
   border: 1px solid var(--borda);
   margin: 0;
   overflow-x: auto;

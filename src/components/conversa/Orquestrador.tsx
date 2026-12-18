@@ -1,9 +1,10 @@
-// Configurações → Orquestrador: de onde ele pode escolher (só o provedor da conversa, ou os modelos marcados de
-// vários), o texto que descreve cada modelo (numa página própria, que pode ser longo) e o que cada provedor consegue fazer.
+// Configurações → Orquestrador: regras e limites, modelos por provedor, cotas, texto de cada modelo e capacidades.
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, Check, ChevronRight, Download, Loader2, Minus, Pencil, Undo2 } from "lucide-react";
+import { ArrowLeft, Check, ChevronRight, Download, Layers, ListChecks, Loader2, Minus, Pencil, Undo2 } from "lucide-react";
 import { BASE, type Preferencias } from "../../api";
 import { avisar, falhou, quando } from "../../ui";
+import { Interruptor } from "../Automacao";
+import { AbasConfig, BlocoConfig, LinhaConfig } from "../config/Estrutura";
 import { nomeDo, Selo } from "./agentes";
 import { apiConversa, type SituacaoAgente } from "./Conversa";
 import { CAPACIDADES, FAZ, PROVEDORES, type CapacidadeId, type ModeloOrq, type ProvedorId, type ProvedorOrq } from "./modelosOrquestrador";
@@ -69,7 +70,17 @@ export function SecaoOrquestrador({ prefs, mudar: mudarPrefs }: { prefs: Prefere
 
   if (aberto) {
     const k = chaveDe(aberto.prov.id, aberto.m.id);
-    return <div ref={topo}><PaginaModelo key={k} {...aberto} texto={p.diretivas[k]} gravar={(t) => gravar(k, t, aberto.m.diretiva)} voltar={() => abrir(null)} /></div>;
+    return (
+      <div ref={topo} className="orq-wrap">
+        <PaginaModelo
+          key={k}
+          {...aberto}
+          texto={p.diretivas[k]}
+          gravar={(t) => gravar(k, t, aberto.m.diretiva)}
+          voltar={() => abrir(null)}
+        />
+      </div>
+    );
   }
   const prontoDe = (x: ProvedorOrq) => {
     const s = situacaoDe(x.agente);
@@ -78,45 +89,81 @@ export function SecaoOrquestrador({ prefs, mudar: mudarPrefs }: { prefs: Prefere
   const usaveis = PROVEDORES.filter(prontoDe).flatMap((x) => x.modelos.map((m) => chaveDe(x.id, m.id)));
   const nenhum = mix && !usaveis.some((k) => p.liberados.includes(k));
   return (
-    <div ref={topo}>
-      <h3>Orquestrador</h3>
-      <p className="dica">
-        No modo Orquestrar, o agente da conversa divide o pedido em tarefas, passa cada uma ao modelo mais barato que
-        a faz bem, confere o resultado e entrega tudo a você.
-      </p>
-      <h4>Orquestrador pode escolher</h4>
-      <div className="inicio-bancada">
-        <label className={mix ? "" : "ligado"}>
-          <input type="radio" name="orq" checked={!mix} onChange={() => mudar({ escolhe: "provedor" })} />
-          <strong>Modelos do mesmo provedor <span className="dica-inline">(padrão)</span></strong>
-          <small>Conversando com o Claude, ele usa só modelos da Anthropic; com o Codex, só os da OpenAI. Não precisa configurar nada.</small>
-        </label>
-        <label className={mix ? "ligado" : ""}>
-          <input type="radio" name="orq" checked={mix} onChange={() => mudar({ escolhe: "mix" })} />
-          <strong>Mix &amp; match</strong>
-          <small>Você marca os modelos, de qualquer provedor. Ele usa o mais barato que faz bem e equilibra as contas: se uma está no fim, o trabalho vai para outra.</small>
-        </label>
-      </div>
-      {nenhum && <p className="orq-alerta" role="status">Marque pelo menos um modelo. Sem nenhum, vale o padrão: os do provedor da conversa.</p>}
+    <div ref={topo} className="orq-wrap">
+      <BlocoConfig
+        titulo="Regras e limites"
+        descricao="No modo Orquestrar, o agente divide o pedido em tarefas, escolhe o modelo adequado, confere o resultado e entrega tudo a você."
+        alvo="Orquestrador pode escolher"
+        semPreenchimento
+      >
+        <div className="orq-modos-bloco">
+          <div className="orq-modos">
+            <label className={`orq-modo${!mix ? " ligado" : ""}`}>
+              <input type="radio" name="orq" checked={!mix} onChange={() => mudar({ escolhe: "provedor" })} />
+              <div className="orq-modo-texto">
+                <strong>Modelos do mesmo provedor <span className="dica-inline">(padrão)</span></strong>
+                <small>Usa apenas modelos do provedor da conversa atual. Não precisa configurar nada.</small>
+              </div>
+            </label>
+            <label className={`orq-modo${mix ? " ligado" : ""}`}>
+              <input type="radio" name="orq" checked={mix} onChange={() => mudar({ escolhe: "mix" })} />
+              <div className="orq-modo-texto">
+                <strong>Mix &amp; match</strong>
+                <small>Você escolhe modelos de qualquer provedor; o orquestrador equilibra custo e cotas entre contas.</small>
+              </div>
+            </label>
+          </div>
+          {nenhum && (
+            <p className="orq-alerta" role="status">
+              Marque pelo menos um modelo. Sem nenhum, vale o padrão: os do provedor da conversa.
+            </p>
+          )}
+        </div>
 
-      <h4>Tarefas ao mesmo tempo</h4>
-      <input className="campo" type="number" min={1} max={10} step={1} style={{ width: 80 }} aria-label="Tarefas ao mesmo tempo" aria-describedby="orq-juntas-ajuda"
-        key={p.juntas ?? 3} defaultValue={p.juntas ?? 3}
-        onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
-        onBlur={(e) => {
-          const n = Math.min(10, Math.max(1, Math.round(Number(e.target.value) || 3)));
-          e.target.value = String(n);
-          if (n !== (p.juntas ?? 3)) mudar({ juntas: n });
-        }} />
-      <p className="dica" id="orq-juntas-ajuda">De 1 a 10, por conversa. As outras esperam na fila.</p>
+        <LinhaConfig
+          rotulo="Tarefas ao mesmo tempo"
+          descricao="De 1 a 10 por conversa. As outras aguardam na fila."
+          alvo="Tarefas ao mesmo tempo"
+        >
+          <input
+            className="campo"
+            type="number"
+            min={1}
+            max={10}
+            step={1}
+            style={{ width: 76 }}
+            aria-label="Tarefas ao mesmo tempo"
+            key={p.juntas ?? 3}
+            defaultValue={p.juntas ?? 3}
+            onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+            onBlur={(e) => {
+              const n = Math.min(10, Math.max(1, Math.round(Number(e.target.value) || 3)));
+              e.target.value = String(n);
+              if (n !== (p.juntas ?? 3)) mudar({ juntas: n });
+            }}
+          />
+        </LinhaConfig>
 
-      <div className="orq-abas" role="tablist">
-        {([["modelos", "Modelos"], ["capacidades", "O que cada um consegue fazer"]] as const).map(([id, nome]) => (
-          <button key={id} role="tab" aria-selected={aba === id} onClick={() => setAba(id)}>{nome}</button>
-        ))}
-      </div>
+        <LinhaConfig
+          rotulo="Conversa nova"
+          descricao="Começar novas conversas já no modo Orquestrar."
+          alvo="Conversa nova"
+        >
+          <Interruptor ligado={p.ligado} aoMudar={(v) => mudar({ ligado: v })} />
+        </LinhaConfig>
+      </BlocoConfig>
+
+      <AbasConfig
+        ativa={aba}
+        aoMudar={setAba}
+        abas={[
+          { id: "modelos", rotulo: "Modelos por provedor", icone: <Layers size={14} /> },
+          { id: "capacidades", rotulo: "O que cada um consegue fazer", icone: <ListChecks size={14} /> },
+        ]}
+      />
+
       {aba === "modelos" ? (
-        <>
+        <div className="orq-provs">
           {PROVEDORES.map((prov) => {
             const s = situacaoDe(prov.agente);
             const fora = s ? !s.instalado : cotas?.[prov.id] === null;
@@ -126,7 +173,15 @@ export function SecaoOrquestrador({ prefs, mudar: mudarPrefs }: { prefs: Prefere
             return (
               <section key={prov.id} className={`orq-prov${fora ? " fora" : ""}`}>
                 <header>
-                  {mix && <Caixa ligada={!fora && ligados === ks.length} meia={!fora && ligados > 0 && ligados < ks.length} desligada={fora} nome={`Todos da ${prov.nome}`} mudar={(v) => marcar(ks, v)} />}
+                  {mix && (
+                    <Caixa
+                      ligada={!fora && ligados === ks.length}
+                      meia={!fora && ligados > 0 && ligados < ks.length}
+                      desligada={fora}
+                      nome={`Todos da ${prov.nome}`}
+                      mudar={(v) => marcar(ks, v)}
+                    />
+                  )}
                   <Selo agente={prov.agente} tamanho={18} />
                   <b>{prov.nome}</b>
                   {s && <EstadoAgente s={s} />}
@@ -164,7 +219,7 @@ export function SecaoOrquestrador({ prefs, mudar: mudarPrefs }: { prefs: Prefere
                   return (
                     <div key={k} className={`orq-modelo${solto ? " solto" : ""}`}>
                       {mix && <Caixa ligada={!fora && !solto} desligada={fora} nome={m.nome} mudar={(v) => marcar([k], v)} />}
-                      <button onClick={() => abrir({ prov, m })} title={`Ver e mudar o texto do ${m.nome}`}>
+                      <button type="button" onClick={() => abrir({ prov, m })} title={`Ver e mudar o texto do ${m.nome}`}>
                         <span className="orq-nome"><b>{m.nome}</b><Gasto n={m.gasto} /></span>
                         <span className="orq-resumo">{resumo(minha ?? m.diretiva)}</span>
                         {minha && <span className="tag cor-blue">editado</span>}
@@ -176,14 +231,19 @@ export function SecaoOrquestrador({ prefs, mudar: mudarPrefs }: { prefs: Prefere
               </section>
             );
           })}
-        </>
-      ) : <Quadro cotas={cotas ?? {}} situacao={situacao} p={p} mix={mix} mudar={(vetados) => mudar({ vetados })} />}
-
-      <h4>Conversa nova</h4>
-      <label className="menu-item" style={{ cursor: "pointer", paddingLeft: 0 }}>
-        <input type="checkbox" checked={p.ligado} style={{ accentColor: "var(--acento)" }} onChange={(e) => mudar({ ligado: e.target.checked })} />
-        Começar no modo Orquestrar
-      </label>
+        </div>
+      ) : (
+        <BlocoConfig
+          titulo="O que cada provedor consegue fazer"
+          descricao={
+            mix
+              ? "Antes de olhar o preço, o orquestrador descarta quem não faz a tarefa. Desmarque o que você não quer liberar para cada provedor."
+              : "Antes de olhar o preço, o orquestrador descarta quem não faz a tarefa. No Mix & match você escolhe quem faz o quê."
+          }
+        >
+          <Quadro cotas={cotas ?? {}} situacao={situacao} p={p} mix={mix} mudar={(vetados) => mudar({ vetados })} />
+        </BlocoConfig>
+      )}
     </div>
   );
 }
@@ -197,36 +257,30 @@ function Quadro({ cotas, situacao, p, mix, mudar }: { cotas: Cotas; situacao: Si
   const pode = (prov: ProvedorOrq, c: CapacidadeId) => !foraDe(prov) && !!FAZ[prov.id][c] && !p.vetados.includes(chaveDe(prov.id, c))
     && prov.modelos.some((m) => p.liberados.includes(chaveDe(prov.id, m.id)));
   return (
-    <>
-      <p className="dica">
-        Antes de olhar o preço, o orquestrador descarta quem não consegue fazer a tarefa.
-        {mix ? " Desmarque o que você não quer que um provedor faça: só imagem pelo Google, por exemplo." : " Se o provedor da conversa não consegue, ele avisa e sugere outro caminho. No Mix & match você escolhe quem faz o quê."}
-      </p>
-      <table className="orq-quadro">
-        <thead><tr><th />{PROVEDORES.map((x) => <th key={x.id} className={foraDe(x) ? "fora" : ""}><span><Selo agente={x.agente} tamanho={15} /> {x.nome}</span></th>)}</tr></thead>
-        <tbody>
-          {CAPACIDADES.map((c) => (
-            <tr key={c.id}>
-              <th scope="row">{c.nome}{mix && !PROVEDORES.some((x) => pode(x, c.id)) && PROVEDORES.some((x) => FAZ[x.id][c.id]) && <small>ninguém liberado</small>}{PROVEDORES.every((x) => FAZ[x.id][c.id] === null) && <small className="nenhum">o agente sugere outro caminho</small>}</th>
-              {PROVEDORES.map((x) => {
-                const f = FAZ[x.id][c.id], k = chaveDe(x.id, c.id), fora = foraDe(x);
-                const ligada = !p.vetados.includes(k);
-                return (
-                  <td key={x.id} className={fora ? "fora" : ""}>
-                    {f === undefined ? <span className="orq-nsei">a confirmar</span> : f === null ? <Minus size={14} className="orq-nao" aria-label="Não faz" /> : (
-                      <label title={f.melhor ? "O melhor nesta tarefa, pelas comparações publicadas" : undefined}>
-                        {mix ? <Caixa ligada={ligada && !fora} desligada={fora} nome={`${c.nome}: ${x.nome}`} mudar={(v) => mudar(v ? p.vetados.filter((y) => y !== k) : [...p.vetados, k])} /> : <Check size={14} className="orq-sim" aria-label="Faz" />}
-                        <span className={mix && !ligada ? "solto" : ""}>{f.como}{f.melhor && <em>melhor</em>}</span>
-                      </label>
-                    )}
-                  </td>
-                );
-              })}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </>
+    <table className="orq-quadro">
+      <thead><tr><th />{PROVEDORES.map((x) => <th key={x.id} className={foraDe(x) ? "fora" : ""}><span><Selo agente={x.agente} tamanho={15} /> {x.nome}</span></th>)}</tr></thead>
+      <tbody>
+        {CAPACIDADES.map((c) => (
+          <tr key={c.id}>
+            <th scope="row">{c.nome}{mix && !PROVEDORES.some((x) => pode(x, c.id)) && PROVEDORES.some((x) => FAZ[x.id][c.id]) && <small>ninguém liberado</small>}{PROVEDORES.every((x) => FAZ[x.id][c.id] === null) && <small className="nenhum">o agente sugere outro caminho</small>}</th>
+            {PROVEDORES.map((x) => {
+              const f = FAZ[x.id][c.id], k = chaveDe(x.id, c.id), fora = foraDe(x);
+              const ligada = !p.vetados.includes(k);
+              return (
+                <td key={x.id} className={fora ? "fora" : ""}>
+                  {f === undefined ? <span className="orq-nsei">a confirmar</span> : f === null ? <Minus size={14} className="orq-nao" aria-label="Não faz" /> : (
+                    <label title={f.melhor ? "O melhor nesta tarefa, pelas comparações publicadas" : undefined}>
+                      {mix ? <Caixa ligada={ligada && !fora} desligada={fora} nome={`${c.nome}: ${x.nome}`} mudar={(v) => mudar(v ? p.vetados.filter((y) => y !== k) : [...p.vetados, k])} /> : <Check size={14} className="orq-sim" aria-label="Faz" />}
+                      <span className={mix && !ligada ? "solto" : ""}>{f.como}{f.melhor && <em>melhor</em>}</span>
+                    </label>
+                  )}
+                </td>
+              );
+            })}
+          </tr>
+        ))}
+      </tbody>
+    </table>
   );
 }
 
@@ -235,8 +289,8 @@ function PaginaModelo({ prov, m, texto, gravar, voltar }: { prov: ProvedorOrq; m
   const [edicao, setEdicao] = useState<string | null>(null);
   const vale = texto ?? m.diretiva;
   return (
-    <div className="orq-pagina">
-      <button className="orq-voltar" onClick={voltar}><ArrowLeft size={14} /> Orquestrador</button>
+    <BlocoConfig className="orq-pagina">
+      <button type="button" className="orq-voltar" onClick={voltar}><ArrowLeft size={14} /> Voltar ao Orquestrador</button>
       <div className="orq-pagina-cab">
         <Selo agente={prov.agente} tamanho={26} />
         <div><h3>{m.nome}</h3><span>{prov.nome} <Gasto n={m.gasto} com /></span></div>
@@ -245,8 +299,8 @@ function PaginaModelo({ prov, m, texto, gravar, voltar }: { prov: ProvedorOrq; m
       <div className="orq-pagina-barra">
         <h4>Quando usar este modelo{texto && <span className="tag cor-blue">editado por você</span>}</h4>
         {edicao == null && <>
-          {texto && <button className="btn" onClick={() => gravar("")}><Undo2 size={13} /> Voltar ao original</button>}
-          <button className="btn" onClick={() => setEdicao(vale)}><Pencil size={13} /> Editar</button>
+          {texto && <button type="button" className="btn" onClick={() => gravar("")}><Undo2 size={13} /> Voltar ao original</button>}
+          <button type="button" className="btn" onClick={() => setEdicao(vale)}><Pencil size={13} /> Editar</button>
         </>}
       </div>
       {edicao == null ? <Texto t={vale} /> : (
@@ -256,13 +310,13 @@ function PaginaModelo({ prov, m, texto, gravar, voltar }: { prov: ProvedorOrq; m
             if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); gravar(edicao); setEdicao(null); }
           }} />
           <div>
-            <button className="btn primario" onClick={() => { gravar(edicao); setEdicao(null); }}><Check size={13} /> Salvar</button>
-            <button className="btn" onClick={() => setEdicao(null)}>Cancelar</button>
+            <button type="button" className="btn primario" onClick={() => { gravar(edicao); setEdicao(null); }}><Check size={13} /> Salvar</button>
+            <button type="button" className="btn" onClick={() => setEdicao(null)}>Cancelar</button>
             <span className="dica-inline">O primeiro parágrafo é o resumo que aparece na lista.</span>
           </div>
         </div>
       )}
-    </div>
+    </BlocoConfig>
   );
 }
 

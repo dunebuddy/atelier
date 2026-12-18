@@ -1,0 +1,1498 @@
+/* Configurações do atelier — layout amplo, calmo e 100% guiado pelos tokens do tema.
+   Todas as regras ficam escopadas a .config-modal ou prefixo .cfg- para não interferir em
+   modais irmãos (Histórico e Pedidos) que reutilizam .config-nav / .config-corpo. */
+
+.modal.config-modal {
+  display: flex;
+  width: min(1060px, 90vw);
+  height: min(760px, 88vh);
+  border-radius: 14px;
+  background: var(--bg);
+  border: 1px solid var(--borda-forte);
+  box-shadow: var(--sombra);
+  overflow: hidden;
+}
+
+/* ---------- barra lateral ---------- */
+
+.config-modal .config-nav {
+  width: 236px;
+  flex-shrink: 0;
+  background: var(--moldura);
+  border-right: 1px solid var(--borda);
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  overflow: hidden;
+}
+
+.cfg-nav-lista {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.cfg-nav-grupo {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cfg-nav-grupo.bancada {
+  margin-top: 2px;
+  padding-top: 12px;
+  border-top: 1px solid var(--borda);
+}
+
+.cfg-nav-grupo-cabeca {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 0 9px 5px;
+}
+
+.cfg-nav-grupo-titulo {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--texto-3);
+  white-space: nowrap;
+}
+
+.cfg-nav-bancada-nome {
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--acento);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 110px;
+}
+
+.config-modal .config-nav .cfg-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 6px 9px;
+  border-radius: 8px;
+  color: var(--texto-2);
+  text-align: left;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.35;
+  transition: background 0.1s, color 0.1s;
+}
+
+.config-modal .config-nav .cfg-nav-item svg {
+  flex-shrink: 0;
+  opacity: 0.8;
+}
+
+.config-modal .config-nav .cfg-nav-item:hover {
+  background: var(--hover);
+  color: var(--texto);
+}
+
+.config-modal .config-nav .cfg-nav-item.ativo {
+  background: var(--bg);
+  color: var(--texto);
+  font-weight: 550;
+  box-shadow: var(--sombra-folha);
+}
+
+.config-modal .config-nav .cfg-nav-item.ativo svg {
+  color: var(--acento);
+  opacity: 1;
+}
+
+/* rodapé discreto da barra lateral */
+
+.config-nav-pe {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--borda);
+  background: color-mix(in srgb, var(--moldura) 82%, var(--bg-fundo));
+}
+
+.config-modal .config-nav .cfg-nav-toml {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  color: var(--texto-2);
+  font-size: 12px;
+  font-weight: 500;
+  font-family: var(--mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.config-modal .config-nav .cfg-nav-toml:hover {
+  background: var(--hover);
+  color: var(--texto);
+}
+
+.config-modal .config-nav .cfg-nav-recarregar {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 7px;
+  color: var(--texto-3);
+}
+
+.config-modal .config-nav .cfg-nav-recarregar:hover {
+  background: var(--hover);
+  color: var(--texto);
+}
+
+/* ---------- área direita e topo minimalista ---------- */
+
+.config-modal .config-direita {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+.config-modal .config-topo {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px 12px 24px;
+  border-bottom: 1px solid var(--borda);
+  background: var(--bg);
+  flex-shrink: 0;
+}
+
+.config-modal .config-busca {
+  flex: 1;
+  max-width: 460px;
+  min-width: 180px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 11px;
+  border: 1px solid var(--borda);
+  border-radius: 9px;
+  background: var(--bg-fundo);
+  transition: border-color 0.12s, background 0.12s;
+}
+
+.config-modal .config-busca:focus-within {
+  border-color: var(--acento);
+  background: var(--bg-elev);
+}
+
+.config-modal .config-busca input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--texto);
+  font-size: 13px;
+}
+
+.cfg-busca-atalho {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  opacity: 0.75;
+}
+
+.cfg-topo-espaco {
+  flex: 1;
+}
+
+.config-modal .config-erro-toml {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 24px;
+  background: var(--c-red);
+  border-bottom: 1px solid var(--b-red);
+  color: var(--t-red);
+  font-size: 12.5px;
+  flex-shrink: 0;
+}
+
+.config-modal .config-erro-toml > svg {
+  color: var(--t-red);
+  flex-shrink: 0;
+}
+
+.config-modal .config-erro-toml-texto span {
+  color: var(--texto-2);
+}
+
+/* ---------- corpo e paginação ---------- */
+
+.config-modal .config-corpo {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 24px 28px 44px;
+  position: relative;
+}
+
+.cfg-pagina {
+  max-width: 760px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.cfg-pagina.larga {
+  max-width: 100%;
+}
+
+/* cabeçalho de seção */
+
+.cfg-cabeca {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--borda);
+}
+
+.cfg-cabeca-topo {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.cfg-titulo {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  line-height: 1.25;
+  color: var(--texto);
+  font-family: inherit;
+}
+
+.cfg-cabeca-dir {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.cfg-subtitulo {
+  margin: 0;
+  font-size: 13px;
+  color: var(--texto-2);
+  line-height: 1.45;
+}
+
+/* selo discreto de escopo */
+
+.cfg-selo {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 18px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cfg-selo.compacto {
+  padding: 1px 7px;
+  font-size: 10.5px;
+  line-height: 16px;
+}
+
+.cfg-selo.pessoal {
+  background: var(--c-blue);
+  color: var(--t-blue);
+  border: 1px solid var(--b-blue);
+}
+
+.cfg-selo.maquina {
+  background: var(--bg-fundo);
+  color: var(--texto-2);
+  border: 1px solid var(--borda);
+}
+
+.cfg-selo.bancada {
+  background: var(--acento-suave);
+  color: var(--acento);
+  border: 1px solid color-mix(in srgb, var(--acento) 34%, var(--borda));
+}
+
+/* cartões agrupados */
+
+.cfg-bloco {
+  background: var(--bg-elev);
+  border: 1px solid var(--borda);
+  border-radius: 10px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cfg-bloco.sem-pad {
+  padding: 0;
+  overflow: hidden;
+  gap: 0;
+}
+
+.cfg-bloco-cabeca {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.cfg-bloco.sem-pad .cfg-bloco-cabeca {
+  padding: 13px 16px 11px;
+  border-bottom: 1px solid var(--borda);
+}
+
+.cfg-bloco-texto {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.config-modal .config-corpo .cfg-bloco-titulo {
+  position: static;
+  background: transparent;
+  padding: 0;
+  margin: 0 !important;
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--texto);
+}
+
+.cfg-bloco-desc {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--texto-2);
+  line-height: 1.45;
+}
+
+.cfg-bloco-acoes {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.cfg-bloco-corpo {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cfg-bloco.sem-pad .cfg-bloco-corpo {
+  gap: 0;
+}
+
+/* linhas dentro de um BlocoConfig */
+
+.cfg-linha {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 16px;
+}
+
+.cfg-linha + .cfg-linha {
+  border-top: 1px solid var(--borda);
+}
+
+.cfg-linha-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cfg-linha-rotulo {
+  font-size: 13.5px;
+  font-weight: 550;
+  color: var(--texto);
+}
+
+.cfg-linha-desc {
+  font-size: 12.5px;
+  color: var(--texto-2);
+  line-height: 1.4;
+}
+
+.cfg-linha-controle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* abas internas (ex.: Agentes & MCPs) */
+
+.cfg-abas {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--bg-fundo);
+  border: 1px solid var(--borda);
+  align-self: flex-start;
+}
+
+.cfg-aba {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 12px;
+  border-radius: 7px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--texto-2);
+  transition: background 0.12s, color 0.12s;
+}
+
+.cfg-aba:hover {
+  color: var(--texto);
+  background: var(--hover);
+}
+
+.cfg-aba.ativa {
+  background: var(--bg-elev);
+  color: var(--texto);
+  font-weight: 550;
+  box-shadow: var(--sombra-folha);
+}
+
+.cfg-aba-conta {
+  font-size: 11px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--hover);
+  color: var(--texto-3);
+}
+
+/* âncoras sutis de salto dentro de seções compostas (Espaço de trabalho) */
+
+.cfg-ancoras {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cfg-ancora {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--borda);
+  background: var(--bg-elev);
+  color: var(--texto-2);
+  font-size: 12px;
+  font-weight: 500;
+  transition: border-color 0.12s, color 0.12s, background 0.12s;
+}
+
+.cfg-ancora:hover {
+  border-color: var(--borda-forte);
+  color: var(--texto);
+  background: var(--hover);
+}
+
+/* harmonização de componentes externos embutidos sob CabecaSecao / BlocoConfig */
+
+.cfg-embutido > h3,
+.cfg-embutido > div > h3 {
+  display: none;
+}
+
+.cfg-embutido.sem-h4 > h4:first-child {
+  display: none;
+}
+
+/* na subpágina de modelo do Orquestrador o h3 do modelo deve aparecer */
+.cfg-embutido .orq-pagina h3 {
+  display: block;
+}
+
+.config-modal .config-corpo .cfg-embutido > .dica:first-of-type {
+  margin-top: 0;
+}
+
+.config-modal .config-corpo h4 {
+  margin: 18px 0 8px;
+}
+
+.config-modal .config-corpo .cfg-bloco h4:first-child,
+.config-modal .config-corpo .cfg-embutido > h4:first-child {
+  margin-top: 2px;
+}
+
+.config-modal .config-corpo .dica {
+  margin: 0 0 12px;
+  color: var(--texto-2);
+}
+
+.config-modal .config-corpo .dica:last-child {
+  margin-bottom: 0;
+}
+
+.config-modal .config-corpo .auto-bloco {
+  background: var(--bg);
+  border-radius: 9px;
+}
+
+.config-modal .config-corpo .auto-bloco:last-child {
+  margin-bottom: 0;
+}
+
+.config-modal .config-corpo .linha-config {
+  padding: 8px 10px;
+  justify-content: space-between;
+}
+
+.config-modal .config-corpo .linha-config input[type="checkbox"] {
+  accent-color: var(--acento);
+}
+
+/* busca unificada */
+
+.config-modal .config-resultados {
+  padding-top: 0;
+  max-width: 760px;
+}
+
+.config-modal .config-resultado {
+  background: var(--bg-elev);
+  border: 1px solid var(--borda);
+  border-radius: 10px;
+  padding: 11px 14px;
+}
+
+.config-modal .config-resultado-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.config-modal .config-resultado-secao {
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--texto-2);
+  background: var(--bg-fundo);
+  border: 1px solid var(--borda);
+  padding: 1px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+/* blocos específicos (Sobre, Terminal, Aparência, Bancada) */
+
+.cfg-caminho-linha {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cfg-caminho-codigo {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--borda);
+  background: var(--bg-fundo);
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--texto-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cfg-acoes {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cfg-aviso-erro {
+  color: var(--t-red) !important;
+}
+
+.cfg-previa-terminal {
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--bg-fundo);
+  border: 1px solid var(--borda);
+  margin: 0;
+  overflow-x: auto;
+  line-height: 1.5;
+}
+
+.cfg-link-inline {
+  color: var(--acento);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  font-weight: 500;
+}
+
+.cfg-link-inline:hover {
+  opacity: 0.85;
+}
+
+.cfg-atalho-secao {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--acento);
+  font-size: 12.5px;
+  font-weight: 550;
+}
+
+.cfg-atalho-secao:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.cfg-check-linha {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  cursor: pointer;
+  font-size: 13.5px;
+  color: var(--texto);
+}
+
+.cfg-check-linha input[type="checkbox"] {
+  accent-color: var(--acento);
+}
+
+.cfg-secao-sobre-topo {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.cfg-secao-sobre-topo .marca {
+  width: 52px;
+  height: 52px;
+  margin: 0;
+  flex-shrink: 0;
+}
+
+/* ---------- Aparência compacta ---------- */
+
+.cfg-tema-linha {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.cfg-bolinhas-tema {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.cfg-bolinhas-tema i {
+  display: block;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 1px solid color-mix(in srgb, var(--texto) 22%, transparent);
+}
+
+/* Miniatura realista do atelier para prévia do tema selecionado */
+
+.cfg-tema-previa {
+  display: flex;
+  border-radius: 10px;
+  border: 1px solid var(--borda);
+  overflow: hidden;
+  user-select: none;
+}
+
+.cfg-tema-mini-nav {
+  width: 146px;
+  flex-shrink: 0;
+  padding: 11px 10px;
+  border-right: 1px solid var(--borda);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cfg-tema-mini-topo {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.cfg-tema-mini-marca {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  display: grid;
+  place-items: center;
+  font-family: "Fraunces Variable", Fraunces, Georgia, serif;
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.cfg-tema-mini-bancada {
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cfg-tema-mini-itens {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.cfg-tema-mini-item {
+  font-size: 11.5px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  line-height: 1.25;
+}
+
+.cfg-tema-mini-item.ativo {
+  font-weight: 600;
+}
+
+.cfg-tema-mini-origem {
+  margin-top: auto;
+  font-size: 10.5px;
+  opacity: 0.85;
+}
+
+.cfg-tema-mini-corpo {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.cfg-tema-mini-abas {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 14px;
+  height: 30px;
+  border-bottom: 1px solid var(--borda);
+}
+
+.cfg-tema-mini-aba {
+  font-size: 11px;
+  height: 100%;
+  display: inline-flex;
+  align-items: center;
+  border-bottom: 2px solid transparent;
+  box-sizing: border-box;
+}
+
+.cfg-tema-mini-aba.ativa {
+  font-weight: 600;
+}
+
+.cfg-tema-mini-aa {
+  margin-left: auto;
+  font-family: "Fraunces Variable", Fraunces, Georgia, serif;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.cfg-tema-mini-doc {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.cfg-tema-mini-meta {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.cfg-tema-mini-cod {
+  font-family: var(--mono);
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--borda);
+}
+
+.cfg-tema-mini-status {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+}
+
+.cfg-tema-mini-titulo {
+  font-family: "Fraunces Variable", Fraunces, Georgia, serif;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.015em;
+}
+
+.cfg-tema-mini-texto {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.cfg-tema-mini-cartao {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--borda);
+  margin-top: 2px;
+}
+
+.cfg-tema-mini-cartao-txt {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 11px;
+  min-width: 0;
+}
+
+.cfg-tema-mini-cartao-txt > span:first-child {
+  font-weight: 600;
+}
+
+.cfg-tema-mini-btn {
+  padding: 3px 9px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.cfg-tema-mini-pe {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 14px;
+  border-top: 1px solid var(--borda);
+  flex-wrap: wrap;
+}
+
+.cfg-tema-previa-swatch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  line-height: 1.2;
+}
+
+.cfg-tema-previa-swatch i {
+  display: block;
+  width: 9px;
+  height: 9px;
+  border-radius: 3px;
+  border: 1px solid var(--borda);
+  flex-shrink: 0;
+}
+
+/* Swatches e gradiente inline dentro dos seletores de gráficos */
+
+.cfg-swatches-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.cfg-swatches-inline i {
+  display: block;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  border: 1px solid color-mix(in srgb, var(--texto) 18%, transparent);
+}
+
+.cfg-rampa-inline {
+  display: inline-block;
+  width: 72px;
+  height: 12px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--texto) 16%, transparent);
+  flex-shrink: 0;
+}
+
+.cfg-dica-compacta {
+  font-size: 12px;
+  margin: 0 !important;
+}
+
+/* ---------- Conversa ---------- */
+
+.cfg-conversa-agente {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.cfg-agente-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.cfg-agente-status i {
+  display: block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.cfg-agente-status.pronto {
+  background: var(--c-green);
+  color: var(--t-green);
+  border: 1px solid var(--b-green);
+}
+
+.cfg-agente-status.pendente {
+  background: var(--c-red);
+  color: var(--t-red);
+  border: 1px solid var(--b-red);
+}
+
+.cfg-conversa-aviso {
+  font-size: 12.5px;
+  color: var(--t-orange);
+}
+
+/* ---------- Agentes & MCPs (acordeão unificado) ---------- */
+
+.cfg-ag-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cfg-ag-topo {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 14px;
+  border-radius: 10px;
+  background: var(--bg-elev);
+  border: 1px solid var(--borda);
+  flex-wrap: wrap;
+}
+
+.cfg-ag-topo.falta {
+  background: var(--c-red);
+  border-color: var(--b-red);
+  color: var(--t-red);
+}
+
+.cfg-ag-servidor {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  font-size: 13px;
+}
+
+.cfg-ag-servidor-ok {
+  color: var(--t-green);
+  flex-shrink: 0;
+}
+
+.cfg-ag-servidor-erro {
+  color: var(--t-red);
+  flex-shrink: 0;
+}
+
+.cfg-ag-servidor-texto {
+  font-weight: 550;
+  color: var(--texto);
+}
+
+.cfg-ag-topo.falta .cfg-ag-servidor-texto {
+  color: var(--t-red);
+}
+
+.cfg-ag-servidor-caminho {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--texto-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cfg-ag-lista {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--borda);
+  border-radius: 10px;
+  background: var(--bg-elev);
+  overflow: hidden;
+}
+
+.cfg-ag-item + .cfg-ag-item {
+  border-top: 1px solid var(--borda);
+}
+
+.cfg-ag-cabeca {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.1s;
+}
+
+.cfg-ag-cabeca:hover {
+  background: var(--hover);
+}
+
+.cfg-ag-cabeca:focus-visible {
+  outline: 2px solid var(--acento);
+  outline-offset: -2px;
+}
+
+.cfg-ag-item.aberto > .cfg-ag-cabeca {
+  background: var(--bg-fundo);
+}
+
+.cfg-ag-icone {
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--texto-2);
+}
+
+.cfg-ag-nome {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--texto);
+  white-space: nowrap;
+}
+
+.cfg-ag-cabeca .tag {
+  font-size: 11px;
+  line-height: 17px;
+  flex-shrink: 0;
+}
+
+.cfg-ag-ativos {
+  font-size: 12px;
+  color: var(--texto-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cfg-ag-espaco {
+  flex: 1;
+  min-width: 8px;
+}
+
+.cfg-ag-btn-mini {
+  padding: 3px 9px;
+  font-size: 12px;
+}
+
+.cfg-ag-seta {
+  color: var(--texto-3);
+  flex-shrink: 0;
+  transition: transform 0.14s ease;
+}
+
+.cfg-ag-seta.aberta {
+  transform: rotate(180deg);
+}
+
+.cfg-ag-corpo {
+  border-top: 1px solid var(--borda);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  background: var(--bg);
+}
+
+.cfg-ag-grupo {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cfg-ag-grupo-titulo {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--texto-3);
+}
+
+.cfg-ag-con-lista {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--borda);
+  border-radius: 9px;
+  background: var(--bg-elev);
+  overflow: hidden;
+}
+
+.cfg-ag-con-linha {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 12px;
+  flex-wrap: wrap;
+}
+
+.cfg-ag-con-linha + .cfg-ag-con-linha {
+  border-top: 1px solid var(--borda);
+}
+
+.cfg-ag-con-info {
+  flex: 1;
+  min-width: 200px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.cfg-ag-con-topo {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cfg-ag-con-nome {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--texto);
+}
+
+.cfg-ag-con-topo .tag {
+  font-size: 11px;
+  line-height: 17px;
+}
+
+.cfg-ag-con-det {
+  font-size: 12px;
+  color: var(--texto-2);
+  line-height: 1.4;
+}
+
+.cfg-ag-con-aviso {
+  font-size: 12px;
+  color: var(--t-orange);
+  line-height: 1.4;
+}
+
+.cfg-ag-con-acoes {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.cfg-ag-tecnico-wrap {
+  border-top: 1px dashed var(--borda);
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cfg-ag-tecnico-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  align-self: flex-start;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--texto-2);
+}
+
+.cfg-ag-tecnico-btn:hover {
+  color: var(--texto);
+}
+
+.cfg-ag-tecnico-btn svg {
+  transition: transform 0.14s ease;
+}
+
+.cfg-ag-tecnico-btn svg.aberta {
+  transform: rotate(90deg);
+}
+
+.cfg-ag-tecnico {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  border-radius: 9px;
+  background: var(--bg-elev);
+  border: 1px solid var(--borda);
+}
+
+.cfg-ag-tec-bloco {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.cfg-ag-tec-topo {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cfg-ag-tec-rotulo {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--texto-2);
+}
+
+.cfg-ag-tec-codigo {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--texto-2);
+  background: var(--bg-fundo);
+  border: 1px solid var(--borda);
+  border-radius: 6px;
+  padding: 5px 8px;
+  overflow-wrap: anywhere;
+}
+
+.cfg-ag-rodape {
+  display: flex;
+  justify-content: flex-start;
+}
+
+.cfg-ag-mais {
+  font-size: 12.5px;
+  color: var(--texto-3);
+  padding: 4px 2px;
+}
+
+.cfg-ag-mais:hover {
+  color: var(--texto);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* ---------- Atualizações & Releases ---------- */
+
+.cfg-att-versao {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cfg-att-versao .tag {
+  font-size: 11px;
+  line-height: 17px;
+}
+
+.cfg-rel-estado {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--texto-2);
+  padding: 6px 0;
+}
+
+.cfg-rel-erro {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cfg-rel-lista {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cfg-rel-item {
+  border: 1px solid var(--borda);
+  border-radius: 9px;
+  background: var(--bg);
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.cfg-rel-item.atual {
+  border-color: color-mix(in srgb, var(--acento) 45%, var(--borda));
+}
+
+.cfg-rel-cabeca {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cfg-rel-ident {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.cfg-rel-tag {
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--texto);
+}
+
+.cfg-rel-ident .tag {
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.cfg-rel-titulo {
+  font-size: 12.5px;
+  color: var(--texto-2);
+}
+
+.cfg-rel-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.cfg-rel-data {
+  font-size: 12px;
+  color: var(--texto-3);
+}
+
+.cfg-rel-notas {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--texto-2);
+}
+
+.cfg-rel-bloco p {
+  margin: 0;
+}
+
+.cfg-rel-bloco ul {
+  margin: 2px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cfg-rel-subtitulo {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--texto);
+  margin-bottom: 2px;
+}
+
+.cfg-rel-resumo {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--texto-3);
+}
+
+.cfg-rel-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--acento);
+}
+
+.cfg-rel-toggle:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}

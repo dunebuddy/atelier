@@ -618,20 +618,25 @@ input[type="number"]::-webkit-inner-spin-button, input[type="number"]::-webkit-o
 .seletor:focus-visible, .seletor.aberto { border-color: var(--acento); box-shadow: 0 0 0 3px var(--acento-suave); }
 .seletor-valor { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .seletor-valor.vazio { color: var(--texto-3); }
+.seletor-esq { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.seletor-dir { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; flex-shrink: 0; }
 .seletor-seta { flex-shrink: 0; color: var(--texto-3); }
 .seletor.aberto .seletor-seta { color: var(--acento); }
 .seletor-lista {
   position: fixed; z-index: 1150; box-sizing: border-box; max-width: calc(100vw - 16px); overflow-y: auto; padding: 4px; font-size: 13px;
   background: var(--bg-elev); border: 1px solid var(--borda-forte); border-radius: 10px; box-shadow: var(--sombra); animation: surgir 0.1s ease-out;
 }
-.seletor-opcao { display: flex; align-items: center; gap: 10px; padding: 5px 8px; border-radius: 7px; color: var(--texto); cursor: pointer; user-select: none; }
+.seletor-opcao { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 7px; color: var(--texto); cursor: pointer; user-select: none; }
 .seletor-opcao.ativa { background: var(--hover); }
-.seletor-opcao.marcada { color: var(--acento); font-weight: 600; }
+.seletor-opcao.marcada { background: var(--acento-suave); box-shadow: inset 3px 0 0 var(--acento); color: var(--texto); font-weight: 600; }
+.seletor-opcao.marcada.ativa { background: color-mix(in srgb, var(--acento-suave) 80%, var(--hover)); }
 .seletor-opcao.desligada { color: var(--texto-3); cursor: default; }
 .seletor-texto { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.seletor-marca { flex-shrink: 0; }
 .seletor-grupo { padding: 6px 8px 3px; font-size: 10.5px; font-weight: 650; color: var(--texto-3); text-transform: uppercase; letter-spacing: 0.07em; user-select: none; }
-.seletor-grupo:not(:first-child) { margin-top: 3px; border-top: 1px solid var(--borda); }
+.seletor-opcao + .seletor-grupo { margin-top: 3px; border-top: 1px solid var(--borda); }
+.seletor-busca { position: sticky; top: -4px; z-index: 1; display: flex; align-items: center; gap: 6px; padding: 6px 8px; margin: -4px -4px 4px; background: var(--bg-elev); border-bottom: 1px solid var(--borda); color: var(--texto-3); }
+.seletor-busca input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--texto); font-size: 12.5px; padding: 0; }
+.seletor-vazio { padding: 8px 10px; font-size: 12.5px; color: var(--texto-3); text-align: center; }
 
 /* confirmar / pedirTexto (src/dialogo.ts, DialogoConfirmar.tsx): fica acima de tudo, até das Configurações e da imagem em tela cheia */
 .modal-fundo.dialogo-fundo { z-index: 1200; }

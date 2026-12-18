@@ -418,6 +418,9 @@ export const api = {
       }),
   instalarIntegracao: (id: string) => req("POST", `/integracoes/${id}`),
   removerIntegracao: (id: string) => req("DELETE", `/integracoes/${id}`),
+  hooks: () => req<HookAgente[]>("GET", "/hooks"),
+  instalarHook: (id: string) => req<{ arquivo: string }>("POST", `/hooks/${id}`),
+  removerHook: (id: string) => req<{ arquivo: string }>("DELETE", `/hooks/${id}`),
 };
 
 export type Layout = "tabela" | "lista" | "kanban" | "linha";
@@ -601,6 +604,15 @@ export interface Integracoes {
   servidor: string;
   servidor_existe: boolean;
   agentes: Agente[];
+}
+
+export interface HookAgente {
+  id: string;
+  nome: string;
+  instalado: boolean;
+  arquivo: string;
+  eventos: string;
+  aviso?: string;
 }
 
 export interface Bancada {

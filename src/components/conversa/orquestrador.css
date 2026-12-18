@@ -1,10 +1,22 @@
-.orq-alerta { margin: 10px 0 0; padding: 8px 12px; border-radius: 10px; font-size: 13px; background: var(--c-orange); color: var(--t-orange); }
-.orq-prov { border: 1px solid var(--borda); border-radius: 12px; margin-bottom: 12px; overflow: hidden; }
+.orq-wrap { display: flex; flex-direction: column; gap: 16px; }
+.orq-modos-bloco { padding: 12px 16px 14px; border-bottom: 1px solid var(--borda); }
+.orq-modos { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; }
+.orq-modo { display: flex; align-items: flex-start; gap: 10px; padding: 11px 13px; border: 1px solid var(--borda); border-radius: 9px; background: var(--bg); cursor: pointer; transition: border-color .12s, background .12s; }
+.orq-modo:hover { border-color: var(--borda-forte); background: var(--hover); }
+.orq-modo.ligado { border-color: var(--acento); background: color-mix(in srgb, var(--acento-suave) 55%, var(--bg)); }
+.orq-modo input[type="radio"] { margin-top: 3px; accent-color: var(--acento); flex-shrink: 0; }
+.orq-modo-texto { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.orq-modo-texto strong { font-size: 13.5px; font-weight: 600; color: var(--texto); }
+.orq-modo-texto small { font-size: 12px; color: var(--texto-2); line-height: 1.4; }
+.orq-provs { display: flex; flex-direction: column; gap: 12px; }
+
+.orq-alerta { margin: 10px 0 0; padding: 8px 12px; border-radius: 9px; font-size: 12.5px; background: var(--c-orange); color: var(--t-orange); }
+.orq-prov { border: 1px solid var(--borda); border-radius: 10px; background: var(--bg-elev); overflow: hidden; }
 .orq-prov.fora > :not(header) { opacity: .5; }
-.orq-prov > header { display: flex; align-items: center; gap: 9px; padding: 9px 12px; background: var(--moldura); flex-wrap: wrap; }
+.orq-prov > header { display: flex; align-items: center; gap: 9px; padding: 10px 14px; background: var(--bg-fundo); flex-wrap: wrap; }
 .orq-prov > header .tag { font-size: 11px; }
 .orq-preparar { padding: 3px 9px; font-size: 12px; }
-.orq-prov-aviso { margin: 0; padding: 8px 12px; border-top: 1px solid var(--borda); font-size: 12.5px; line-height: 1.45; background: var(--c-orange); color: var(--t-orange); }
+.orq-prov-aviso { margin: 0; padding: 8px 14px; border-top: 1px solid var(--borda); font-size: 12.5px; line-height: 1.45; background: var(--c-orange); color: var(--t-orange); }
 .orq-prov-aviso.erro { background: var(--c-red); color: var(--t-red); }
 .orq-prov-aviso.aviso-dica { background: var(--bg-fundo); color: var(--texto-2); }
 .orq-cotas { margin-left: auto; display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--texto-3); font-variant-numeric: tabular-nums; }
@@ -15,14 +27,14 @@
 .orq-cota.fim em { background: var(--t-red); }
 .orq-cota.fim { color: var(--t-red); }
 .orq-modelo { display: flex; align-items: center; border-top: 1px solid var(--borda); }
-.orq-modelo > .orq-caixa { margin-left: 12px; }
-.orq-modelo > button { flex: 1; min-width: 0; display: flex; align-items: center; gap: 12px; padding: 10px 12px; text-align: left; }
+.orq-modelo > .orq-caixa { margin-left: 14px; }
+.orq-modelo > button { flex: 1; min-width: 0; display: flex; align-items: center; gap: 14px; padding: 10px 14px; text-align: left; }
 .orq-modelo > button:hover { background: var(--hover); }
 .orq-modelo > button > svg { flex-shrink: 0; color: var(--texto-3); }
 .orq-modelo.solto .orq-nome, .orq-modelo.solto .orq-resumo { opacity: .5; }
 .orq-modelo .tag { flex-shrink: 0; font-size: 11px; }
-.orq-nome { width: 138px; flex-shrink: 0; display: flex; flex-direction: column; gap: 5px; font-size: 13.5px; }
-.orq-resumo { flex: 1; min-width: 0; font-size: 13px; color: var(--texto-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.orq-nome { width: 156px; flex-shrink: 0; display: flex; flex-direction: column; gap: 5px; font-size: 13.5px; }
+.orq-resumo { flex: 1; min-width: 0; font-size: 12.5px; color: var(--texto-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .orq-gasto { display: inline-flex; gap: 2px; }
 .orq-gasto i { width: 10px; height: 4px; border-radius: 2px; background: var(--borda); }
 .orq-gasto i.cheio { background: var(--acento); }
@@ -51,12 +63,12 @@
 .orq-nao { color: var(--texto-3); opacity: .6; }
 .orq-nsei { color: var(--texto-3); font-size: 12px; }
 
-.orq-voltar { display: inline-flex; align-items: center; gap: 6px; margin-top: 26px; font-size: 12.5px; color: var(--texto-3); }
+.orq-voltar { display: inline-flex; align-items: center; gap: 6px; margin-top: 0; font-size: 12.5px; color: var(--texto-3); align-self: flex-start; }
 .orq-voltar:hover { color: var(--texto); }
-.orq-pagina-cab { display: flex; align-items: center; gap: 12px; margin-top: 14px; }
+.orq-pagina-cab { display: flex; align-items: center; gap: 12px; margin-top: 4px; }
 .orq-pagina .orq-pagina-cab h3 { position: static; padding: 0; margin: 0; }
 .orq-pagina-cab span { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--texto-3); }
-.orq-pagina-barra { display: flex; align-items: center; gap: 6px; margin-top: 22px; }
+.orq-pagina-barra { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
 .orq-pagina .orq-pagina-barra h4 { flex: 1; margin: 0; display: flex; align-items: center; gap: 8px; }
 .orq-pagina-barra h4 .tag { text-transform: none; letter-spacing: 0; font-size: 11px; }
 .orq-texto { max-width: 68ch; font-size: 14px; line-height: 1.6; color: var(--texto-2); }
@@ -134,8 +146,8 @@
 
 /* o que o orquestrador aguarda de fora (dentro do card Tarefas, alinhado com #123) */
 .cv-esperas { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; width: 100%; }
-.cvs-corpo .cv-esperas.solo { padding: 0 8px 2px; box-sizing: border-box; }
-.cv-plano .cv-esperas.solo { padding: 0 12px 10px; box-sizing: border-box; }
+.cvs-corpo .cv-esperas.solo { padding: 4px 8px 4px; box-sizing: border-box; }
+.cv-plano .cv-esperas.solo { padding: 6px 12px 6px; box-sizing: border-box; }
 .cv-tarefas li.cv-tarefas-esperas { padding: 2px 4px; margin: 1px -4px; border-radius: 8px; background: color-mix(in srgb, var(--hover) 55%, transparent); }
 .cv-espera { display: flex; align-items: flex-start; gap: 9px; padding: 3px 0; font-size: 13px; }
 .cvs-corpo .cv-espera { gap: 7px; font-size: 12.5px; }

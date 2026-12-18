@@ -17,6 +17,7 @@ import { ComandoAgente, descreverTela, PedidoTela } from "./components/Comando";
 import { ConversasFechadas } from "./components/conversa/ConversaFechada";
 import { notificarAbaConversaFechada } from "./components/conversa/daConversa";
 import { AvisoAtualizacao } from "./components/Atualizacao";
+import { DialogoConfirmar } from "./components/DialogoConfirmar";
 import { CapturaGlobal } from "./components/Captura";
 import { DitadoGlobal } from "./components/Ditado";
 import { PedidosDosAgentes } from "./components/Pedidos";
@@ -1030,6 +1031,7 @@ export default function App() {
         />
       )}
       <PilhaDeAvisos />
+      <DialogoConfirmar />
       <DitadoGlobal />
       <SeloDoisTempos />
       <PedidoDoAgente />

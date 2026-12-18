@@ -70,6 +70,10 @@
 .cv-pop-item { display: flex; align-items: center; gap: 10px; width: 100%; padding: 7px 8px; border-radius: 8px; text-align: left; font-size: 12px; }
 .cv-pop-item:hover { background: var(--hover); }
 .cv-pop-item.atual { background: var(--acento-suave); }
+.cv-pop-texto { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.cv-ag-selo { font-size: 10.5px; font-weight: 500; padding: 1px 6px; border-radius: 999px; white-space: nowrap; flex-shrink: 0; }
+.cv-ag-selo.ok { color: var(--t-green, #22c55e); background: var(--c-green, rgba(34, 197, 94, 0.12)); }
+.cv-ag-selo.falta { color: var(--t-yellow, #eab308); background: var(--c-yellow, rgba(234, 179, 8, 0.14)); }
 .cv-pop-texto { flex: 1; display: flex; flex-direction: column; }
 .cv-pop-texto b { font-size: 13px; font-weight: 600; }
 .cv-pop-texto span { color: var(--texto-3); }
@@ -323,8 +327,11 @@
 .cv-fila-item button:hover { background: var(--hover); }
 .cv-fila-item button:disabled { opacity: .4; }
 
-.cv-falta { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; padding: 8px 12px; border-radius: 10px; font-size: 12.5px; background: var(--c-yellow); color: var(--t-yellow); }
-.cv-falta span { flex: 1; }
+.cv-falta { display: flex; flex-direction: column; gap: 6px; margin: 0 0 8px; padding: 8px 12px; border-radius: 10px; font-size: 12.5px; background: var(--c-yellow); color: var(--t-yellow); }
+.cv-falta-linha { display: flex; align-items: center; gap: 8px; }
+.cv-falta-linha span { flex: 1; }
+.cv-falta.erro { background: var(--c-red, var(--c-yellow)); color: var(--t-red, var(--t-yellow)); }
+.cv-falta-erro { font-size: 12px; opacity: 0.92; padding-left: 22px; line-height: 1.4; }
 .cv-botao:disabled { opacity: .55; }
 
 .cv-lista-item.arquivada { opacity: .6; }
@@ -491,7 +498,7 @@
 .cvm-chave:hover { background: var(--hover); }
 .cvm-chave.ligada { background: var(--acento); border-color: var(--acento); color: var(--acento-texto); font-weight: 600; }
 .cvm-lista { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--texto-2); padding: 2px 4px; }
-.cvm-lista select { max-width: 130px; background: var(--bg); border: 1px solid var(--borda-forte); border-radius: 7px; padding: 3px 6px; color: var(--texto); }
+.cvm-lista .seletor { max-width: 130px; background: var(--bg); border: 1px solid var(--borda-forte); border-radius: 7px; padding: 3px 6px; color: var(--texto); }
 
 /* permissão e modo: botão com a lista que abre para cima */
 .cvo { position: relative; display: flex; }

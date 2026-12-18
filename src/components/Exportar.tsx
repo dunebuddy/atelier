@@ -2,10 +2,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Bot, Download, FileDown, Sparkles, Square, X } from "lucide-react";
 import { marked } from "marked";
 import { AgenteCli, api, BASE, Cor, Esquema, Item, Link, Propriedade, propsDoTipo } from "../api";
-import { CampoRel, DocRel, htmlRelatorio, Layout, LAYOUTS } from "../relatorio";
+import { CampoRel, DocRel, FONTES_RELATORIO, htmlRelatorio, Layout, LAYOUTS } from "../relatorio";
+import { comFontes } from "../fontes/fontesRelatorio";
 import { avisar, falhou, guardar, ler } from "../ui";
 import { dataBR, ferramentaDo, textoSimples, valorDe } from "./Valor";
 import { menuNaPrevia } from "../menuContexto";
+import { Seletor } from "./Seletor";
 
 // Tudo pode virar relatório: um item ou os itens de uma visão, em Markdown, HTML, PDF, Excel ou CSV, com os campos
 // escolhidos. O conteúdo é montado aqui; o backend só grava (e monta a planilha do Excel).
@@ -226,6 +228,8 @@ export function Exportar({ esquema, ids, nome, aoFechar }: {
         else htmlFinal = await ajustar(doc.html);
       }
       if (htmlFinal) doc.html = htmlFinal;
+      // o arquivo abre em outro computador: as fontes do atelier vão escritas dentro do HTML (e do PDF, que sai dele)
+      if (comLayout) doc.html = await comFontes(doc.html);
       setProgresso(null);
       if (o.formato === "pdf") {
         imprimir(doc.html);
@@ -281,13 +285,17 @@ export function Exportar({ esquema, ids, nome, aoFechar }: {
 
   // prévia (HTML e PDF): o relatório como vai sair, atualizado enquanto se mexe nas opções
   const [previa, setPrevia] = useState("");
+  const [previaAjustada, setPreviaAjustada] = useState(false);
   useEffect(() => {
     if (!comLayout || !itens) return;
+    let vivo = true;
     const t = window.setTimeout(() => {
       const d = montar(esquema, itens, itens.length, escolhidas, o, arranjo, nomeArq, redigidos);
-      setPrevia(ajustado?.base === d.html ? ajustado.html : d.html);
+      const ajustada = ajustado?.base === d.html;
+      // a prévia já sai com as fontes do atelier, como o arquivo
+      void comFontes(ajustada ? ajustado.html : d.html).then((h) => { if (vivo) { setPrevia(h); setPreviaAjustada(ajustada); } });
     }, 250);
-    return () => window.clearTimeout(t);
+    return () => { vivo = false; window.clearTimeout(t); };
   }, [comLayout, itens, JSON.stringify(o), nomeArq, redigidos, ajustado, escolhidas.length]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // "Rodar o agente" sem exportar: para ver na prévia antes
@@ -447,9 +455,9 @@ export function Exportar({ esquema, ids, nome, aoFechar }: {
               <div className="dica-inline">Nenhum agente ligado para redigir. Em Configurações → Integrações, ligue um agente como Executor, Prompt ou Comando.</div>
             ) : (
               <div className="exportar-agente">
-                <select className="campo" value={agente?.id ?? ""} onChange={(e) => mudar({ agente: e.target.value, modelo: "", modeloFinal: "" })}>
+                <Seletor className="campo" value={agente?.id ?? ""} aoMudar={(v) => mudar({ agente: v, modelo: "", modeloFinal: "" })}>
                   {(agentes ?? []).map((a) => <option key={a.id} value={a.id}>{a.nome}</option>)}
-                </select>
+                </Seletor>
                 {agente?.escolhe_modelo && (
                   <>
                     <label title="Para os resumos de cada documento: um modelo barato e rápido basta">
@@ -502,7 +510,7 @@ export function Exportar({ esquema, ids, nome, aoFechar }: {
         </div>
         {comLayout && (
           <div className="exportar-previa">
-            <div className="menu-rotulo">Prévia{ajustado && previa === ajustado.html ? " · ajustada pelo agente" : ""}</div>
+            <div className="menu-rotulo">Prévia{previaAjustada ? " · ajustada pelo agente" : ""}</div>
             {previa ? <iframe title="Prévia do relatório" sandbox="allow-same-origin" srcDoc={previa} onLoad={menuNaPrevia} /> : <div className="vazio-grande">Montando…</div>}
           </div>
         )}
@@ -633,7 +641,7 @@ function montar(esquema: Esquema, itensOrig: Item[], principais: number, props: 
     ? `<h1>${esc(nome)}</h1><p class="sub">Exportado do atelier em ${agora}.</p><table><thead><tr>${cabecalho.map((c) => `<th>${esc(c)}</th>`).join("")}</tr></thead><tbody>${linhas.map((l) => `<tr>${l.map((c) => `<td>${esc(c).replace(/\n/g, "<br>")}</td>`).join("")}</tr>`).join("")}</tbody></table>`
     : (marked.parse(mdTexto, { async: false }) as string);
   const html = `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>${esc(nome)}</title><style>
-body{font:15px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;color:#222;max-width:900px;margin:32px auto;padding:0 20px}
+body{font:15px/1.6 ${FONTES_RELATORIO.texto};color:#222;max-width:900px;margin:32px auto;padding:0 20px}
 h1{font-size:26px;margin-bottom:4px}h2{font-size:19px;margin-top:32px;padding-top:12px;border-top:1px solid #ddd}h3{font-size:15px;color:#555}
 .sub,em{color:#777}table{border-collapse:collapse;width:100%;font-size:13px}th,td{border:1px solid #ddd;padding:6px 8px;text-align:left;vertical-align:top}
 th{background:#f4f2ea}code{background:#f4f2ea;padding:1px 4px;border-radius:4px}ul{padding-left:20px}
@@ -652,9 +660,13 @@ function imprimir(html: string) {
   d.open();
   d.write(html);
   d.close();
+  // as fontes escritas no HTML carregam depois do document.write: imprime só quando terminarem (sem travar se não vierem)
   window.setTimeout(() => {
-    f.contentWindow?.focus();
-    f.contentWindow?.print();
-    window.setTimeout(() => f.remove(), 60_000);
+    const pronto = d.fonts?.ready ?? Promise.resolve();
+    void Promise.race([pronto, new Promise((ok) => window.setTimeout(ok, 4000))]).then(() => {
+      f.contentWindow?.focus();
+      f.contentWindow?.print();
+      window.setTimeout(() => f.remove(), 60_000);
+    });
   }, 300);
 }

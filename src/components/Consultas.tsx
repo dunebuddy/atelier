@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { Play, Save, Table2, Trash2 } from "lucide-react";
 import { api, Esquema } from "../api";
 import { abrir, avisar, falhou } from "../ui";
+import { confirmar, pedirTexto } from "../dialogo";
 import { abrirCodigo } from "./Mencoes";
 import { menuDe } from "../menuContexto";
 import { itensDoCodigo } from "../menus";
@@ -59,7 +60,7 @@ export function PaginaConsulta({ id, esquema, aoMudarConsultas, criarVisao }: {
     }
   };
   const salvar = async () => {
-    const n = nome.trim() || window.prompt("Nome da consulta:")?.trim();
+    const n = nome.trim() || (await pedirTexto("Nome da consulta:"))?.trim();
     if (!n) return;
     try {
       const r = await api.salvarConsulta({ id: atual, nome: n, sql });
@@ -72,7 +73,7 @@ export function PaginaConsulta({ id, esquema, aoMudarConsultas, criarVisao }: {
     }
   };
   const apagar = async () => {
-    if (atual == null || !window.confirm(`Apagar a consulta “${nome}”?`)) return;
+    if (atual == null || !(await confirmar(`Apagar a consulta “${nome}”?`, { confirmar: "Apagar", perigo: true }))) return;
     try {
       await api.apagarConsulta(atual);
       aoMudarConsultas();

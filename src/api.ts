@@ -241,9 +241,10 @@ export interface Resumo {
   props?: Props;
 }
 
-async function req<T>(metodo: string, caminho: string, corpo?: unknown): Promise<T> {
+async function req<T>(metodo: string, caminho: string, corpo?: unknown, signal?: AbortSignal): Promise<T> {
   const r = await fetch(BASE + caminho, {
     method: metodo,
+    signal,
     headers: corpo !== undefined ? { "Content-Type": "application/json" } : undefined,
     body: corpo !== undefined ? JSON.stringify(corpo) : undefined,
   });
@@ -335,6 +336,8 @@ export const api = {
     req<{ copiados: string[]; pasta: string }>("POST", `/itens/${id}/arquivos`, { caminhos, destino }),
   abrirArquivo: (caminho: string) => req("POST", "/abrir-arquivo", { caminho }),
   abrirUrl: (url: string) => req("POST", "/abrir-url", { url }),
+  verificarSite: (url: string, signal?: AbortSignal) =>
+    req<{ bloqueado: boolean; motivo: string | null; url_final: string | null }>("GET", `/site/verificar?url=${encodeURIComponent(url)}`, undefined, signal),
   explorar: (caminho: string) => req<{ caminho: string; pai: string | null; entradas: Entrada[] }>("GET", `/explorar?caminho=${encodeURIComponent(caminho)}`),
   infoArquivo: (caminho: string) =>
     req<{ caminho: string; nome: string; especie: string; tamanho: number; modificado: string | null; ver?: string | null }>("GET", `/arquivo/info?caminho=${encodeURIComponent(caminho)}`),

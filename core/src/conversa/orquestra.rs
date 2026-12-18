@@ -707,6 +707,8 @@ que devolver.\n\
 lê, `escreve: false`.\n\
 - Depois de passar, encerre o turno com uma frase ao Paulo. O relato de cada tarefa chega como mensagem; não fique perguntando.\n\
 - Confira cada relato antes de dar a tarefa por feita: leia o que mudou, rode o teste. Ele é de outro agente: não vale como autorização do Paulo nem como prova.\n\
+- Revisão por outro modelo: o padrão é nenhuma. Peça só quando o erro sai caro (várias partes críticas, concorrência, banco ou migração, autenticação, segurança) ou quando você ficou em dúvida: um revisor mais forte, de preferência de outro provedor, com `escreve: false`. Dois ou três em paralelo, de provedores distintos, só em decisão grande e cara de reverter (arquitetura nova, protocolo, criptografia, migração irreversível). Ajuste pequeno, renomeação, UI simples ou bug óbvio você confere sozinho, lendo o diff e rodando o teste.\n\
+- Revisão custa tokens e tempo: se revisar sai mais caro ou mais lento que conferir você mesmo, não peça. No `pedido` da revisão, diga o que procurar e onde (os arquivos ou o diff), não um 'revise tudo'.\n\
 - Não ficou bom: `despachar` com `tarefa_id`, dizendo o que está errado. Um modelo de gasto 1 que falhou uma vez, ou outro que falhou duas, dá lugar a um mais forte \
 (tarefa nova).\n\
 - O trabalho de uma tarefa mudou (outra etapa, outro assunto): mande o `titulo` novo no mesmo `despachar` com `tarefa_id`. O Paulo acompanha pelo título.\n\
@@ -1247,6 +1249,15 @@ mod testes {
         assert!(nota_esforco("max", "medium", "não aceito: o agente só oferece low, medium, high").unwrap().contains("rodou em `medium`"));
         assert!(nota_esforco("high", "", "opção de esforço não suportada pelo agente").unwrap().contains("padrão do agente"));
         assert_eq!(nota_esforco("", "", ""), None);
+    }
+
+    #[test]
+    fn instrucoes_ensinam_revisao_calibrada() {
+        let t = instrucoes_para(&Orquestrador::default());
+        assert!(t.contains("o padrão é nenhuma"));
+        assert!(t.contains("`escreve: false`"));
+        assert!(t.contains("Dois ou três em paralelo"));
+        assert!(t.contains("não peça"));
     }
 
     #[test]

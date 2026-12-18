@@ -7,6 +7,7 @@ import * as M from "../painelPadrao";
 import type { No, Modo } from "../painel";
 import { dispararAtalho } from "../atalhos";
 import { Popover, usePopover } from "./Popover";
+import { Seletor } from "./Seletor";
 
 interface Programas { shells: { id: string; nome: string }[]; agentes: { id: string; nome: string }[] }
 
@@ -97,9 +98,9 @@ function GrupoModeloCartao({ g, modelo, gravar, visoes, programas, todos }: Prop
     <div className={`pp-grupo${modelo.foco === g.id ? " foco" : ""}`}>
       <div className="pp-grupo-cabeca">
         <span className="pp-numero" title="O número do painel (o agente usa esse número)">{numero}</span>
-        <select className="campo mini" value={g.modo} onChange={(e) => mudarG((x) => ({ ...x, modo: e.target.value as Modo }))} title="Como as abas deste painel ficam arrumadas">
+        <Seletor className="campo mini" value={g.modo} aoMudar={(v) => mudarG((x) => ({ ...x, modo: v as Modo }))} title="Como as abas deste painel ficam arrumadas">
           {MODOS.map(([v, nome]) => <option key={v} value={v}>{nome}</option>)}
-        </select>
+        </Seletor>
         <span style={{ flex: 1 }} />
         <button className={`btn-icone mini${modelo.foco === g.id ? " ligado" : ""}`} title="O foco começa neste painel" onClick={() => gravar({ ...modelo, foco: g.id })}><Star size={13} /></button>
         <button className="btn-icone mini" title="Dividir: um painel à direita deste" onClick={() => gravar(M.dividirNoModelo(modelo, g.id, "dir"))}><Columns2 size={13} /></button>

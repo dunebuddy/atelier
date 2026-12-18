@@ -6,6 +6,7 @@ import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import { Bot } from "lucide-react";
 import { AgenteCli, api } from "../api";
 import { avisar, falhou } from "../ui";
+import { Seletor } from "./Seletor";
 
 /** O item que está sendo editado: vai para o agente como contexto (ele lê o resto pelo MCP). */
 export interface ContextoPrompt {
@@ -147,9 +148,9 @@ export function CaixaPrompt({ editor, pos, top, left, ctx, aoFechar }: {
         <strong style={{ fontSize: 13 }}>Pedir ao agente</strong>
         <span style={{ flex: 1 }} />
         {agentes && agentes.length > 0 && (
-          <select value={agente} onChange={(e) => setAgente(e.target.value)}>
+          <Seletor value={agente} aoMudar={setAgente}>
             {agentes.map((a) => <option key={a.id} value={a.id}>{a.nome}</option>)}
-          </select>
+          </Seletor>
         )}
       </div>
       {agentes && agentes.length === 0 ? (

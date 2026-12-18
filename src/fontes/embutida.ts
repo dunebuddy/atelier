@@ -4,20 +4,26 @@ import { useEffect, useState } from "react";
 import endereco from "./atelier-emoji.woff2?url";
 import css from "./emojis.css?raw";
 
-const TEM_EMOJI = /\p{Extended_Pictographic}|\p{Regional_Indicator}/u;
+export const TEM_EMOJI = /\p{Extended_Pictographic}|\p{Regional_Indicator}/u;
 /** Os códigos que a família do texto recebe (sem os algarismos, que são da fonte do texto). */
 const FAIXAS = /unicode-range: ([^;]+);/.exec(css)?.[1] ?? "U+1F000-1FAFF";
 
-let pedido: Promise<string> | null = null;
-function buscar(): Promise<string> {
-  pedido ??= fetch(endereco)
+/** O arquivo da fonte em base64 (para ir escrito dentro de um HTML que sai do app). */
+export function emBase64(url: string): Promise<string> {
+  return fetch(url)
     .then((r) => r.blob())
     .then((b) => new Promise<string>((ok, erro) => {
       const l = new FileReader();
       l.onload = () => ok(String(l.result).replace(/^data:[^,]*,/, ""));
       l.onerror = () => erro(l.error);
       l.readAsDataURL(b);
-    }))
+    }));
+}
+
+let pedido: Promise<string> | null = null;
+/** O `@font-face` da fonte de emojis, com o arquivo dentro (vazio se não deu para carregar). */
+export function cssFonteEmojis(): Promise<string> {
+  pedido ??= emBase64(endereco)
     .then((b64) => `@font-face{font-family:"Atelier Emoji";font-weight:100 900;src:url(data:font/woff2;base64,${b64}) format("woff2");unicode-range:${FAIXAS}}`)
     .catch(() => { pedido = null; return ""; });
   return pedido;
@@ -30,7 +36,7 @@ export function useFonteEmojis(html: string): string | null {
   useEffect(() => {
     if (!precisa) return;
     let vivo = true;
-    void buscar().then((f) => { if (vivo) setFonte(f); });
+    void cssFonteEmojis().then((f) => { if (vivo) setFonte(f); });
     return () => { vivo = false; };
   }, [precisa]);
   return precisa ? fonte : "";

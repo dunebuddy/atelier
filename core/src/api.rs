@@ -204,6 +204,7 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/itens/{id}/arquivos", get(arquivos_do_item).post(trazer_arquivos))
         .route("/api/abrir-arquivo", post(abrir_arquivo))
         .route("/api/abrir-url", post(abrir_url))
+        .route("/api/site/verificar", get(verificar_site))
         .route("/api/explorar", get(crate::explorador::explorar))
         .route("/api/arquivo", get(crate::explorador::arquivo).put(crate::explorador::salvar))
         .route("/api/arquivo/miniatura", get(crate::explorador::miniatura))
@@ -226,6 +227,7 @@ pub fn rotas(banco: Banco) -> Router {
         )
         .route("/api/conversas/agentes", get(crate::conversa::agentes_situacao))
         .route("/api/conversas/agentes/{id}/preparar", post(crate::conversa::preparar))
+        .route("/api/conversas/agentes/{id}/instalar", post(crate::conversa::instalar))
         .route("/api/conversas/codex/guardar-bancos", post(crate::conversa::guardar_bancos_codex))
         .route("/api/conversas/importaveis", get(crate::conversa::importaveis))
         .route("/api/conversas/importar", post(crate::conversa::importar))
@@ -870,6 +872,18 @@ async fn abrir_url(Json(d): Json<Value>) -> R {
     };
     r.map_err(|e| Erro::Invalido(format!("não consegui abrir o navegador: {e}")))?;
     Ok(Json(json!({ "ok": true })))
+}
+
+/// Aba de site: o endereço proíbe ser aberto num `<iframe>`? (`site.rs`; erro de rede nunca bloqueia)
+async fn verificar_site(Query(q): Query<std::collections::HashMap<String, String>>) -> R {
+    let url = q.get("url").map(|u| u.trim().to_string()).unwrap_or_default();
+    if !crate::site::url_valida(&url) {
+        return Err(Erro::Invalido("só verifico endereço http ou https".into()));
+    }
+    let r = tokio::task::spawn_blocking(move || crate::site::verificar(&url))
+        .await
+        .unwrap_or_else(|_| json!({ "bloqueado": false, "motivo": null, "url_final": null }));
+    Ok(Json(r))
 }
 
 /// Cria a pasta de trabalho do item dentro da bancada aberta.

@@ -15,6 +15,7 @@ import { common, createLowlight } from "lowlight";
 import { api, Esquema, Item, Propriedade, urlDoArquivo } from "../api";
 import { abrir } from "../ui";
 import { desenharMermaid } from "../mermaid";
+import { Seletor } from "./Seletor";
 
 // célula com um parágrafo só: assim a tabela sempre volta como tabela de markdown (com lista ou várias linhas dentro,
 // o `tiptap-markdown` gravaria HTML, que o editor não lê de volta)
@@ -321,10 +322,10 @@ function ListaNoTexto({ texto, codigo, aoClicar, aberto }: { texto: string; codi
                 {colunas.map((p) => (
                   <td key={p.id}>
                     {p.especie === "status" || p.especie === "selecao" ? (
-                      <select value={mostrar(it, p)} onChange={(e) => mudarStatus(it, p, e.target.value)}>
+                      <Seletor value={mostrar(it, p)} aoMudar={(v) => mudarStatus(it, p, v)}>
                         {!mostrar(it, p) && <option value="">—</option>}
                         {opcoesDe(it, p).map((o) => <option key={o} value={o}>{o}</option>)}
-                      </select>
+                      </Seletor>
                     ) : mostrar(it, p)}
                   </td>
                 ))}

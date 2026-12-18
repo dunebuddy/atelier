@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import { api, BASE, Entrada, urlDoArquivo } from "../api";
 import { abrir, avisar, falhou } from "../ui";
+import { confirmar } from "../dialogo";
 import { useAoReaparecer, useVisivel } from "../visivel";
 import { dataHora } from "../visao";
 import { MenuPasta } from "./MenuPasta";
@@ -527,7 +528,7 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
           className="btn"
           onClick={async () => {
             if (pendente && auto.auto_salvar !== "desligado" && !mudouFora && !conflitos) { if (await salvar()) aoVoltar(); return; }
-            if (!pendente || window.confirm("Descartar as mudanças não salvas?")) aoVoltar();
+            if (!pendente || await confirmar("Descartar as mudanças não salvas?", { confirmar: "Descartar", perigo: true })) aoVoltar();
           }}
         >
           <ArrowLeft size={14} /> Pasta

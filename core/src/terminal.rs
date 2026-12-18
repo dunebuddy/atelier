@@ -94,8 +94,16 @@ pub async fn terminal(ws: WebSocketUpgrade, headers: HeaderMap, Query(q): Query<
     }
     let programa = q.get("programa").cloned().unwrap_or_default();
     // agente: só os ligados como Terminal nas Configurações; shell: só os da lista
+    let mut path_extra: Option<String> = None;
     let agente = if programa.is_empty() {
         None
+    } else if q.get("login").is_some_and(|v| v == "1" || v == "true") {
+        // entrar na conta de um agente da conversa pelo terminal embutido
+        let Some(exe) = crate::conversa::agentes::cli(&programa) else {
+            return (StatusCode::BAD_REQUEST, "agente não instalado").into_response();
+        };
+        path_extra = crate::conversa::agentes::path_com(&exe);
+        Some((exe, crate::conversa::agentes::comando_login_args(&programa)))
     } else if let Some(nome) = q.get("mcp") {
         // entrar num MCP pelo terminal: qualquer agente instalado, com os argumentos montados aqui
         let Some(exe) = crate::mcp_agentes::comandos::cli(&programa) else {
@@ -124,11 +132,11 @@ pub async fn terminal(ws: WebSocketUpgrade, headers: HeaderMap, Query(q): Query<
     let num: Option<u64> = q.get("sessao").and_then(|v| v.parse().ok());
     // o agente que nascer aqui fica preso à bancada desta janela (o MCP dele usa ATELIER_BANCADA, não a ativa)
     let banc = crate::api::bancada_do_pedido().or_else(|| crate::bancada::carregar().ativa().map(|b| b.caminho.clone()));
-    ws.on_upgrade(move |s| sessao(s, num, banc, agente, escolhido, cwd, cols, rows))
+    ws.on_upgrade(move |s| sessao(s, num, banc, agente, path_extra, escolhido, cwd, cols, rows))
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn sessao(socket: WebSocket, num: Option<u64>, banc: Option<String>, agente: Option<(std::path::PathBuf, Vec<String>)>, escolhido: Option<std::path::PathBuf>, cwd: Option<String>, cols: u16, rows: u16) {
+async fn sessao(socket: WebSocket, num: Option<u64>, banc: Option<String>, agente: Option<(std::path::PathBuf, Vec<String>)>, path_extra: Option<String>, escolhido: Option<std::path::PathBuf>, cwd: Option<String>, cols: u16, rows: u16) {
     let (mut saida, mut entrada) = socket.split();
     let par = match native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }) {
         Ok(p) => p,
@@ -171,6 +179,9 @@ async fn sessao(socket: WebSocket, num: Option<u64>, banc: Option<String>, agent
         cmd.cwd(c);
     }
     cmd.env("TERM", "xterm-256color");
+    if let Some(p) = &path_extra {
+        cmd.env("PATH", p);
+    }
     // o hook do agente (atelier-mcp hook ...) diz à tela de qual terminal veio o aviso
     if let Some(n) = num {
         cmd.env("ATELIER_SESSAO", n.to_string());

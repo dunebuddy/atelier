@@ -17,7 +17,7 @@ export type Rota =
   | { v: "item"; id: number }
   | { v: "tipo"; id: number }
   /** janela de terminal: `sessao` identifica o processo (muda = outro terminal) */
-  | { v: "terminal"; sessao: number; cwd?: string; programa?: string; shell?: string; mcp?: string; titulo?: string }
+  | { v: "terminal"; sessao: number; cwd?: string; programa?: string; shell?: string; mcp?: string; login?: boolean; titulo?: string }
   /** janela de arquivos: navega a partir de `raiz` */
   | { v: "arquivos"; raiz: string; arquivo?: string; titulo?: string }
   /** árvore de pastas: clicar num arquivo abre ele numa janela ao lado */

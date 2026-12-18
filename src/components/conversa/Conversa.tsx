@@ -6,7 +6,7 @@ import { createPortal } from "react-dom";
 import { createContext, Fragment, lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Hand, Archive, Columns2, ExternalLink, ArrowDown, ArrowDownToLine, ArrowRight, Folder, FolderOpen, Hash, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, Clock, Copy, Download, FileDiff, FileText, GitBranch,
-  Globe, Hammer, History, Hourglass, Image as IconeImagem, ListChecks, Loader2, Maximize2, MessageSquare, MessageSquarePlus, MessagesSquare, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
+  Globe, Hammer, History, Hourglass, Image as IconeImagem, KeyRound, ListChecks, Loader2, Maximize2, MessageSquare, MessageSquarePlus, MessagesSquare, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
   PanelRight, PanelRightDashed, Paperclip, AtSign, Slash, Package, Power, Puzzle, Plug, Pencil, Reply, RotateCw, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Undo2, Wrench,
   X, Zap, Waypoints } from "lucide-react";
 import { BASE, urlDaMiniatura, urlDoArquivo } from "../../api";
@@ -22,6 +22,7 @@ import { cronometro } from "../../telemetria";
 import { Lateral, useGuardada, type SecaoLateral } from "./Lateral";
 import { conversaVista, notificar } from "../../notificacoes";
 import { abrir, avisar, falhou, ler, lerBase64, quando } from "../../ui";
+import { confirmar } from "../../dialogo";
 import { BotaoDitado, encaixarDitado, useCampoDitado } from "../Ditado";
 import { Marca } from "../Marca";
 import { Colado, colarEspecial } from "../../colar";
@@ -113,8 +114,8 @@ export interface Ev {
   /** permissão: o comando que ele quer rodar, quando é um */
   comando?: string | null;
   nivel?: string;
-  /** aviso de erro: o texto técnico, recolhido, e se ele oferece "Reiniciar sessão" ou guardar bancos do Codex */
-  detalhes?: string | null; reiniciar?: boolean; reparar_codex?: boolean; codex_npm?: boolean;
+  /** aviso de erro: o texto técnico, recolhido, e se ele oferece "Reiniciar sessão", guardar bancos do Codex ou entrar */
+  detalhes?: string | null; reiniciar?: boolean; reparar_codex?: boolean; codex_npm?: boolean; precisa_login?: boolean; agente_login?: string;
   /** o relato de tarefas que o orquestrador passou a outros modelos */
   tarefas?: Relato[];
 }
@@ -157,8 +158,28 @@ interface Resumo extends InfoConversa {
 
 export interface SituacaoAgente {
   id: AgenteId; nome: string; instalado: boolean; pronto: boolean; falta: string | null; preparavel: boolean;
+  /** ação recomendada: pronto, preparar (baixar adaptador), instalar (CLI) ou login (entrar na conta) */
+  acao?: "pronto" | "preparar" | "instalar" | "login";
+  instalavel?: boolean;
+  precisa_login?: boolean;
+  comando_login?: string | null;
   /** o atelier baixa um adaptador para este agente (os outros falam ACP direto) */
   adaptador?: boolean; versao?: string | null; esperada?: string | null; desatualizado?: boolean;
+}
+
+export function abrirLoginAgente(agente: string, cwd?: string | null) {
+  window.dispatchEvent(new CustomEvent("atelier:terminal", {
+    detail: { cwd: cwd ?? undefined, programa: agente, titulo: `Entrar · ${nomeDo(agente)}`, login: true },
+  }));
+}
+
+export function seloSituacaoAgente(s?: SituacaoAgente): { texto: string; classe: "ok" | "falta" } | null {
+  if (!s) return null;
+  const acao = s.acao ?? (s.pronto ? "pronto" : !s.instalado ? "instalar" : "preparar");
+  if (acao === "pronto") return { texto: "pronto", classe: "ok" };
+  if (acao === "instalar") return { texto: "precisa instalar", classe: "falta" };
+  if (acao === "login") return { texto: "precisa entrar", classe: "falta" };
+  return { texto: "baixar adaptador", classe: "falta" };
 }
 
 class ErroApi extends Error {
@@ -191,6 +212,47 @@ async function req<T>(metodo: string, caminho: string, corpo?: unknown): Promise
   return d as T;
 }
 
+async function reqStreamAgente(caminho: string, aoProgresso?: (msg: string) => void): Promise<SituacaoAgente[]> {
+  const r = await fetch(`${BASE}${caminho}?stream=1`, { method: "POST" });
+  if (!r.ok) {
+    const d = await r.json().catch(() => ({}));
+    throw new ErroApi(d, r.status);
+  }
+  if (!r.body) {
+    return await apiConversa.agentes();
+  }
+  const reader = r.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  let situacao: SituacaoAgente[] | null = null;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let idx: number;
+    while ((idx = buf.indexOf("\n")) >= 0) {
+      const linha = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (!linha) continue;
+      let ev: { etapa?: string; ok?: boolean; erro?: string; situacao?: SituacaoAgente[] };
+      try { ev = JSON.parse(linha); } catch { continue; }
+      if (ev.etapa) aoProgresso?.(ev.etapa);
+      if (ev.ok === false) throw new Error(ev.erro ?? "Não foi possível concluir a operação.");
+      if (ev.ok === true && ev.situacao) situacao = ev.situacao;
+    }
+  }
+  if (buf.trim()) {
+    try {
+      const ev = JSON.parse(buf.trim()) as { ok?: boolean; erro?: string; situacao?: SituacaoAgente[] };
+      if (ev.ok === false) throw new Error(ev.erro ?? "Não foi possível concluir a operação.");
+      if (ev.ok === true && ev.situacao) situacao = ev.situacao;
+    } catch (e) {
+      if (e instanceof Error && !(e instanceof SyntaxError)) throw e;
+    }
+  }
+  return situacao ?? await apiConversa.agentes();
+}
+
 export const apiConversa = {
   listar: (item: number | null, arvore = true) => req<Resumo[]>("GET", `/conversas?${item != null ? `item=${item}&` : ""}arvore=${arvore ? 1 : 0}`),
   criar: (item_id: number | null, agente: string) => req<{ id: number }>("POST", "/conversas", { item_id, agente }),
@@ -206,6 +268,9 @@ export const apiConversa = {
   markdown: (id: number) => req<{ titulo: string; markdown: string }>("GET", `/conversas/${id}/markdown`),
   agentes: () => req<SituacaoAgente[]>("GET", "/conversas/agentes"),
   preparar: (id: string) => req<SituacaoAgente[]>("POST", `/conversas/agentes/${id}/preparar`),
+  prepararStream: (id: string, aoProgresso?: (msg: string) => void) => reqStreamAgente(`/conversas/agentes/${id}/preparar`, aoProgresso),
+  instalar: (id: string) => req<SituacaoAgente[]>("POST", `/conversas/agentes/${id}/instalar`),
+  instalarStream: (id: string, aoProgresso?: (msg: string) => void) => reqStreamAgente(`/conversas/agentes/${id}/instalar`, aoProgresso),
   guardarBancosCodex: () => req<{ movidos: number; pasta: string | null; arquivos: string[]; mensagem: string; codex_npm: boolean }>("POST", "/conversas/codex/guardar-bancos"),
   importaveis: (agente: string) => req<{ sessao: string; titulo: string | null; cwd: string; atualizada: string; importada: boolean }[]>("GET", `/conversas/importaveis?agente=${agente}`),
   importar: (d: { agente: string; sessao: string; cwd: string; titulo: string; item_id: number | null }) => req<{ id: number }>("POST", "/conversas/importar", d),
@@ -344,24 +409,41 @@ function Contexto({ uso, compactar, trabalhando }: { uso?: Estado["uso"]; compac
 }
 
 /** O provedor da conversa. O modelo, o esforço e as opções dele ficam na barra da caixa de texto (Seletores.tsx). */
-function SeletorAgente({ agente, trocar }: { agente: AgenteId; trocar: (a: AgenteId) => void }) {
+function SeletorAgente({ agente, agentes, aoAbrir, trocar }: {
+  agente: AgenteId;
+  agentes: SituacaoAgente[] | null;
+  aoAbrir: () => void;
+  trocar: (a: AgenteId) => void;
+}) {
   const [aberto, setAberto] = useState(false);
   const ref = useFora(aberto, useCallback(() => setAberto(false), []));
+  const alternar = () => {
+    const proximo = !aberto;
+    setAberto(proximo);
+    if (proximo) aoAbrir();
+  };
   return (
     <div className="cv-agente-caixa" ref={ref}>
-      <button className="cv-agente" onClick={() => setAberto(!aberto)}>
+      <button className="cv-agente" onClick={alternar}>
         <Selo agente={agente} tamanho={18} /> <span className="cv-agente-nome">{AGENTES[agente].nome}</span> <ChevronDown size={13} />
       </button>
       {aberto && (
         <div className="cv-pop cv-agente-pop">
           <div className="cv-pop-titulo">Continuar com</div>
-          {IDS.map((id) => (
-            <button key={id} className={`cv-pop-item${id === agente ? " atual" : ""}`} onClick={() => { trocar(id); setAberto(false); }}>
-              <Selo agente={id} tamanho={20} />
-              <span className="cv-pop-texto"><b>{AGENTES[id].nome}</b></span>
-              {id === agente && <Check size={14} />}
-            </button>
-          ))}
+          {IDS.map((id) => {
+            const s = agentes?.find((x) => x.id === id);
+            const selo = seloSituacaoAgente(s);
+            return (
+              <button key={id} className={`cv-pop-item${id === agente ? " atual" : ""}`} title={s?.falta ?? "Pronto"} onClick={() => { trocar(id); setAberto(false); }}>
+                <Selo agente={id} tamanho={20} />
+                <span className="cv-pop-texto">
+                  <b>{AGENTES[id].nome}</b>
+                  {selo && <span className={`cv-ag-selo ${selo.classe}`}>{selo.texto}</span>}
+                </span>
+                {id === agente && <Check size={14} />}
+              </button>
+            );
+          })}
         </div>
       )}
     </div>
@@ -400,8 +482,8 @@ function SeletorModo({ modo, setModo, expandido }: { modo: Modo; setModo: (m: Mo
 }
 
 /** Fecha o processo do agente e abre de novo. No meio de um turno, pede a confirmação. */
-function reiniciarSessao(mandar: (d: Record<string, unknown>) => void, ocupado: boolean) {
-  if (ocupado && !window.confirm("Reiniciar a sessão agora?\n\nO que o agente está fazendo é interrompido. A conversa continua.")) return;
+async function reiniciarSessao(mandar: (d: Record<string, unknown>) => void, ocupado: boolean) {
+  if (ocupado && !(await confirmar("Reiniciar a sessão agora?\n\nO que o agente está fazendo é interrompido. A conversa continua.", { confirmar: "Reiniciar", perigo: true }))) return;
   mandar({ op: "reiniciar" });
 }
 
@@ -409,10 +491,11 @@ async function guardarBancosCodexComConfirmacao(codexNpm: boolean, acaoDepois: s
   const avisoNpm = codexNpm
     ? "\n\nAtenção: o Codex em uso nesta máquina veio do npm. Vale instalar a versão avulsa oficial e remover a do npm (npm uninstall -g @openai/codex) para o conflito não voltar."
     : "";
-  const ok = window.confirm(
+  const ok = await confirmar(
     `Guardar os bancos antigos do Codex e tentar de novo?\n\n` +
     `Nada será apagado: os arquivos .sqlite, .sqlite-wal e .sqlite-shm da pasta .codex (ou de $CODEX_HOME, se definido) serão movidos para uma pasta datada ao lado (backup-sqlite-YYYYMMDD-HHMMSS), e depois o atelier vai ${acaoDepois}.` +
-    avisoNpm
+    avisoNpm,
+    { confirmar: "Guardar e tentar de novo" },
   );
   if (!ok) return;
   try {
@@ -428,16 +511,21 @@ async function guardarBancosCodexComConfirmacao(codexNpm: boolean, acaoDepois: s
   }
 }
 
-/** Um aviso no fio. O de erro traz o texto técnico recolhido em "detalhes" e, quando ajuda, o "Reiniciar sessão". */
-function AvisoDoFio({ e, mandar, ocupado }: { e: Ev; mandar: (d: Record<string, unknown>) => void; ocupado: boolean }) {
+/** Um aviso no fio. O de erro traz o texto técnico recolhido em "detalhes" e, quando ajuda, o "Reiniciar sessão" ou "Entrar". */
+function AvisoDoFio({ e, mandar, ocupado, cwd }: { e: Ev; mandar: (d: Record<string, unknown>) => void; ocupado: boolean; cwd?: string | null }) {
   const [guardando, setGuardando] = useState(false);
   const classe = `cv-aviso ${e.nivel ?? "info"}`;
-  if (!e.detalhes && !e.reiniciar && !e.reparar_codex) return <div className={classe}>{e.texto}</div>;
+  if (!e.detalhes && !e.reiniciar && !e.reparar_codex && !e.precisa_login) return <div className={classe}>{e.texto}</div>;
   return (
     <div className={`${classe} cv-aviso-cartao`}>
       <span>{e.texto}</span>
-      {(e.reparar_codex || e.reiniciar) && (
+      {(e.reparar_codex || e.reiniciar || e.precisa_login) && (
         <div className="cv-aviso-acoes">
+          {e.precisa_login && e.agente_login && (
+            <button className="cv-aviso-botao" onClick={() => abrirLoginAgente(e.agente_login!, cwd)}>
+              <KeyRound size={12} /> Entrar no {nomeDo(e.agente_login)}
+            </button>
+          )}
           {e.reparar_codex && (
             <button
               className="cv-aviso-botao"
@@ -501,7 +589,7 @@ function Mais({ meta, renomear, sair, mandar }: { meta: Meta; renomear: () => vo
           <div className="cv-pop-sep" />
           {item(Archive, c.arquivada ? "Desarquivar" : "Arquivar", () => apiConversa.mudar(c.id, { arquivada: !c.arquivada }).catch(falhou))}
           {item(Trash2, "Apagar a conversa", async () => {
-            if (!confirm("Apagar esta conversa do atelier? (a sessão continua guardada no agente)")) return;
+            if (!(await confirmar("Apagar esta conversa do atelier? (a sessão continua guardada no agente)", { confirmar: "Apagar", perigo: true }))) return;
             try { await apiConversa.apagar(c.id); sair(); } catch (e) { falhou(e); }
           })}
         </div>
@@ -848,12 +936,12 @@ function arquivosDoTurno(eventos: Ev[], desde: number, ate: number, volta = fals
 const nomeDoArquivo = (c: string) => c.split(/[\\/]/).pop() ?? c;
 
 /** Pergunta e manda desfazer: o turno da mensagem `evento`, ou só `caminho` (na conversa toda). */
-function pedirDesfazer(mandar: (d: Record<string, unknown>) => void, arquivos: string[], o: { evento?: number; caminho?: string }) {
+async function pedirDesfazer(mandar: (d: Record<string, unknown>) => void, arquivos: string[], o: { evento?: number; caminho?: string }) {
   const lista = arquivos.map((c) => `• ${nomeDoArquivo(c)}`).join("\n");
   const msg = o.caminho
     ? `Desfazer o que o agente mudou em ${nomeDoArquivo(o.caminho)} nesta conversa?\n\nO arquivo volta a ser como era antes (ou some, se foi o agente que criou).`
     : `Desfazer o que o agente mudou nos arquivos neste turno?\n\n${lista}\n\nCada arquivo volta a ser como era antes (ou some, se foi o agente que criou). O agente fica sabendo na próxima mensagem.`;
-  if (window.confirm(msg)) mandar({ op: "desfazer", ...o });
+  if (await confirmar(msg, { confirmar: "Desfazer", perigo: true })) mandar({ op: "desfazer", ...o });
 }
 
 /** Um arquivo que uma tarefa da equipe mudou, consolidado numa vista única. */
@@ -892,8 +980,8 @@ function useArquivosDaEquipe(id: number, equipe: Trabalho[] | undefined) {
   }, [equipe, lidas]);
 }
 
-function desfazerDaEquipe(id: number, a: ArquivoDaEquipe) {
-  if (window.confirm(`Desfazer o que o ${a.tarefa.modelo} mudou em ${nomeDoArquivo(a.arquivo)}, na tarefa "${a.tarefa.tarefa}"?\n\nO arquivo volta a ser como era antes (ou some, se foi ele que criou). O orquestrador fica sabendo na próxima mensagem.`)) {
+async function desfazerDaEquipe(id: number, a: ArquivoDaEquipe) {
+  if (await confirmar(`Desfazer o que o ${a.tarefa.modelo} mudou em ${nomeDoArquivo(a.arquivo)}, na tarefa "${a.tarefa.tarefa}"?\n\nO arquivo volta a ser como era antes (ou some, se foi ele que criou). O orquestrador fica sabendo na próxima mensagem.`, { confirmar: "Desfazer", perigo: true })) {
     apiConversa.tarefa(id, a.tarefa.id, { acao: "desfazer", caminho: a.caminho }).catch(falhou);
   }
 }
@@ -929,17 +1017,17 @@ function VerMudanca({ vendo, lista, cwd, fechar }: { vendo: { tarefa: number; ar
 }
 
 /** Pergunta se desfaz também os arquivos que o agente mudou de `desde` em diante (null: desistiu). */
-function desfazerDepois(eventos: Ev[], desde: number): boolean | null {
+async function desfazerDepois(eventos: Ev[], desde: number): Promise<boolean | null> {
   const depois = [...new Set([...arquivosDoTurno(eventos, desde, eventos.length, true), ...eventos.slice(desde).flatMap((e) => (e?.tipo === "retorno" ? (e.tarefas ?? []).flatMap((t) => t.arquivos) : []))])];
   if (!depois.length) return false;
   const lista = depois.slice(0, 12).map((c) => `• ${nomeDoArquivo(c)}`).join("\n") + (depois.length > 12 ? `\n… e mais ${depois.length - 12}` : "");
-  return window.confirm(`Depois deste ponto o agente mudou arquivos:\n\n${lista}\n\nDesfazer essas mudanças também? (OK desfaz; Cancelar deixa os arquivos como estão)`);
+  return confirmar(`Depois deste ponto o agente mudou arquivos:\n\n${lista}\n\nDesfazer essas mudanças também? (Desfazer apaga as mudanças; Deixar mantém os arquivos como estão)`, { confirmar: "Desfazer", cancelar: "Deixar", perigo: true });
 }
 
 /** A conversa volta ao evento `i` (o que veio depois sai). */
-function voltarAte(mandar: (d: Record<string, unknown>) => void, eventos: Ev[], i: number) {
-  if (!window.confirm("Voltar a conversa até aqui?\n\nO que veio depois sai da conversa, e a próxima mensagem segue deste ponto.")) return;
-  const desfazer = desfazerDepois(eventos, i + 1);
+async function voltarAte(mandar: (d: Record<string, unknown>) => void, eventos: Ev[], i: number) {
+  if (!(await confirmar("Voltar a conversa até aqui?\n\nO que veio depois sai da conversa, e a próxima mensagem segue deste ponto.", { confirmar: "Voltar", perigo: true }))) return;
+  const desfazer = await desfazerDepois(eventos, i + 1);
   mandar({ op: "voltar", evento: i, desfazer: !!desfazer });
 }
 
@@ -1199,12 +1287,12 @@ function MsgUsuario({ e, i, reusar, mandar, eventos }: { e: Ev; i: number; reusa
     caixa.current.style.height = "auto";
     caixa.current.style.height = `${caixa.current.scrollHeight}px`;
   }, [editando]);
-  const reenviar = () => {
+  const reenviar = async () => {
     const t = editando?.trim();
     if (!t) return;
     const depois = eventos.length > i + 1;
-    if (depois && !window.confirm("Reenviar a mensagem editada?\n\nO que veio depois dela sai da conversa, e o agente responde à versão nova.")) return;
-    const desfazer = depois ? desfazerDepois(eventos, i + 1) : false;
+    if (depois && !(await confirmar("Reenviar a mensagem editada?\n\nO que veio depois dela sai da conversa, e o agente responde à versão nova.", { confirmar: "Reenviar", perigo: true }))) return;
+    const desfazer = depois ? await desfazerDepois(eventos, i + 1) : false;
     mandar({ op: "editar", evento: i, texto: t, desfazer: !!desfazer });
     setEditando(null);
   };
@@ -2281,20 +2369,32 @@ function Importar({ item, fechar, ir }: { item: number | null; fechar: () => voi
 function NovaConversa({ item, ir }: { item: number | null; ir: (id: number) => void }) {
   // flutua por cima de tudo: dentro da coluna, que rola, o menu saía cortado na borda dela
   const pop = usePopover();
+  const [agentes, setAgentes] = useState<SituacaoAgente[] | null>(null);
+  useEffect(() => {
+    if (pop.ancora) apiConversa.agentes().then(setAgentes).catch(() => {});
+  }, [pop.ancora]);
   return (
     <>
       <button className="cv-icone" title="Nova conversa" onClick={pop.abrir}><MessageSquarePlus size={15} /></button>
       {pop.ancora && (
-        <Popover ancora={pop.ancora} aoFechar={pop.fechar} largura={230}>
+        <Popover ancora={pop.ancora} aoFechar={pop.fechar} largura={265}>
           <div className="cv-pop-titulo">Nova conversa com</div>
-          {IDS.map((id) => (
-            <button key={id} className="cv-pop-item" onClick={async () => {
-              pop.fechar();
-              try { const { id: n } = await apiConversa.criar(item, id); ir(n); } catch (e) { falhou(e); }
-            }}>
-              <Selo agente={id} tamanho={20} /><span className="cv-pop-texto"><b>{AGENTES[id].nome}</b></span>
-            </button>
-          ))}
+          {IDS.map((id) => {
+            const s = agentes?.find((x) => x.id === id);
+            const selo = seloSituacaoAgente(s);
+            return (
+              <button key={id} className="cv-pop-item" title={s?.falta ?? "Pronto"} onClick={async () => {
+                pop.fechar();
+                try { const { id: n } = await apiConversa.criar(item, id); ir(n); } catch (e) { falhou(e); }
+              }}>
+                <Selo agente={id} tamanho={20} />
+                <span className="cv-pop-texto">
+                  <b>{AGENTES[id].nome}</b>
+                  {selo && <span className={`cv-ag-selo ${selo.classe}`}>{selo.texto}</span>}
+                </span>
+              </button>
+            );
+          })}
         </Popover>
       )}
     </>
@@ -2362,7 +2462,7 @@ function Lista({ meta, ir, abrirEmNovaAba, abrirAoLado, esconder, largura, arras
   }, [item, versao, naTela]);
   const encerrarConversa = async (c: Resumo) => {
     const trabalhando = trabalhandoDe(c);
-    if (trabalhando && !window.confirm(`Encerrar a sessão do agente em "${c.titulo || "Conversa nova"}" agora?\n\nO que ele está fazendo será interrompido. O histórico da conversa continua aqui.`)) {
+    if (trabalhando && !(await confirmar(`Encerrar a sessão do agente em "${c.titulo || "Conversa nova"}" agora?\n\nO que ele está fazendo será interrompido. O histórico da conversa continua aqui.`, { confirmar: "Encerrar", perigo: true }))) {
       return;
     }
     try {
@@ -2632,10 +2732,36 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
   const [novidade, setNovidade] = useState(false);
   const [agentes, setAgentes] = useState<SituacaoAgente[] | null>(null);
   const [preparando, setPreparando] = useState(false);
+  const [progressoAgente, setProgressoAgente] = useState<string | null>(null);
+  const [erroAgente, setErroAgente] = useState<string | null>(null);
+  const [conferindoAgente, setConferindoAgente] = useState(false);
   const [versaoLista, setVersaoLista] = useState(0);
   const [renomeando, setRenomeando] = useState(false);
 
-  useEffect(() => { apiConversa.agentes().then(setAgentes).catch(() => {}); }, []);
+  const recarregarAgentes = useCallback(() => {
+    return apiConversa.agentes().then((lista) => {
+      setAgentes(lista);
+      return lista;
+    }).catch(() => null);
+  }, []);
+
+  useEffect(() => { void recarregarAgentes(); }, [recarregarAgentes]);
+  // ao trocar de agente nesta conversa, limpa eventual erro/progresso do agente anterior
+  useEffect(() => {
+    setErroAgente(null);
+    setProgressoAgente(null);
+  }, [meta?.conversa.agente]);
+  // se o agente atual ainda tem pendência (instalar, baixar adaptador ou entrar), recheca ao voltar para a aba ou janela
+  const agenteAtual = meta?.conversa.agente;
+  const sitAgenteAtual = agentes?.find((a) => a.id === agenteAtual);
+  const agentePendente = !!sitAgenteAtual && (!sitAgenteAtual.pronto || sitAgenteAtual.acao === "login");
+  useEffect(() => {
+    if (!agenteAtual || !agentePendente) return;
+    if (visivel) void recarregarAgentes();
+    const aoFocar = () => { if (visivel) void recarregarAgentes(); };
+    window.addEventListener("focus", aoFocar);
+    return () => window.removeEventListener("focus", aoFocar);
+  }, [agenteAtual, agentePendente, visivel, recarregarAgentes]);
   // título da aba
   const titulo = meta?.conversa.titulo || "Conversa nova";
   useEffect(() => { if (meta) rotular(titulo); }, [titulo, meta != null]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -2894,8 +3020,8 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
   const situacao = agentes?.find((a) => a.id === c.agente);
   const equipe = meta.equipe ?? [];
   const pararTarefa = (t: Trabalho) => { apiConversa.tarefa(c.id, t.id, { acao: "parar" }).catch(falhou); };
-  const reiniciarTarefa = (t: Trabalho) => {
-    if (window.confirm(`Reiniciar a sessão do ${t.modelo}?\n\nO que ele está fazendo é interrompido, e ele continua a tarefa numa sessão nova do agente.`)) apiConversa.tarefa(c.id, t.id, { acao: "reiniciar" }).catch(falhou);
+  const reiniciarTarefa = async (t: Trabalho) => {
+    if (await confirmar(`Reiniciar a sessão do ${t.modelo}?\n\nO que ele está fazendo é interrompido, e ele continua a tarefa numa sessão nova do agente.`, { confirmar: "Reiniciar", perigo: true })) apiConversa.tarefa(c.id, t.id, { acao: "reiniciar" }).catch(falhou);
   };
   const permitirTarefa = (t: Trabalho, opcao: string) => { apiConversa.tarefa(c.id, t.id, { acao: "permitir", evento: t.espera!.evento, opcao }).catch(falhou); };
   // o item da lista que o orquestrador passou a outro tem o mesmo texto da tarefa (inclusive em gerúndio ou renomeada): mostra quem faz
@@ -3068,10 +3194,43 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
       </GrupoRecolhido>
     </> : <div className="cvs-vazio">Nenhum arquivo mudado ainda.</div>,
   });
-  const preparar = async () => {
+  const resolverAgente = async (modo: "instalar" | "preparar") => {
     setPreparando(true);
-    try { setAgentes(await apiConversa.preparar(c.agente)); avisar(`${nomeDo(c.agente)} pronto para conversar.`); } catch (e) { falhou(e); }
-    setPreparando(false);
+    setErroAgente(null);
+    setProgressoAgente(modo === "instalar" ? `Instalando ${nomeDo(c.agente)}…` : `Baixando adaptador do ${nomeDo(c.agente)}…`);
+    try {
+      const lista = modo === "instalar"
+        ? await apiConversa.instalarStream(c.agente, setProgressoAgente)
+        : await apiConversa.prepararStream(c.agente, setProgressoAgente);
+      setAgentes(lista);
+      const atual = lista.find((a) => a.id === c.agente);
+      if (atual?.acao === "login") {
+        avisar(`${nomeDo(c.agente)} instalado. Agora é só entrar na sua conta.`);
+      } else if (atual?.pronto) {
+        avisar(`${nomeDo(c.agente)} pronto para conversar.`);
+        requestAnimationFrame(() => caixa.current?.focus({ preventScroll: true }));
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setErroAgente(msg);
+      falhou(e);
+    } finally {
+      setPreparando(false);
+      setProgressoAgente(null);
+    }
+  };
+  const conferirLogin = async () => {
+    setConferindoAgente(true);
+    setErroAgente(null);
+    const lista = await recarregarAgentes();
+    setConferindoAgente(false);
+    const atual = lista?.find((a) => a.id === c.agente);
+    if (atual?.pronto && atual?.acao !== "login") {
+      avisar(`${nomeDo(c.agente)} pronto para conversar.`);
+      requestAnimationFrame(() => caixa.current?.focus({ preventScroll: true }));
+    } else {
+      avisar(`O login do ${nomeDo(c.agente)} ainda não foi detectado. Termine no terminal e tente de novo.`);
+    }
   };
 
   return (
@@ -3117,7 +3276,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
             </div>
             <span style={{ flex: 1 }} />
             <Indicador nav={nav} resumir={resumir} ignorar={ignorar} ignorarTodas={ignorarTodas} />
-            <SeletorAgente agente={c.agente} trocar={(a) => mandar({ op: "trocar", agente: a })} />
+            <SeletorAgente agente={c.agente} agentes={agentes} aoAbrir={recarregarAgentes} trocar={(a) => mandar({ op: "trocar", agente: a })} />
             <SeletorModo modo={modo} setModo={setModo} expandido={largo} />
             <Contexto uso={meta.estado.uso} trabalhando={meta.trabalhando} compactar={() => mandar({ op: "compactar" })} />
             <Mais meta={meta} renomear={() => setRenomeando(true)} sair={fechar} mandar={mandar} />
@@ -3149,10 +3308,33 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
                 </button>
               </div>
             )}
-            {situacao && !situacao.pronto && (
-              <div className="cv-falta">
-                <Wrench size={14} /> <span>{situacao.falta}</span>
-                {situacao.preparavel && <button className="cv-botao" disabled={preparando} onClick={preparar}>{preparando ? <><Loader2 size={13} className="cv-gira" /> baixando…</> : <><Download size={13} /> Baixar agora</>}</button>}
+            {situacao && (!situacao.pronto || situacao.acao === "login") && (
+              <div className={`cv-falta${erroAgente ? " erro" : ""}`}>
+                <div className="cv-falta-linha">
+                  {preparando ? <Loader2 size={14} className="cv-gira" /> : situacao.acao === "login" ? <KeyRound size={14} /> : <Wrench size={14} />}
+                  <span>{preparando && progressoAgente ? progressoAgente : situacao.falta}</span>
+                  {situacao.acao === "instalar" && situacao.instalavel && (
+                    <button className="cv-botao" disabled={preparando} onClick={() => resolverAgente("instalar")}>
+                      {preparando ? <><Loader2 size={13} className="cv-gira" /> instalando…</> : <><Download size={13} /> {erroAgente ? "Tentar de novo" : "Instalar"}</>}
+                    </button>
+                  )}
+                  {(situacao.acao === "preparar" || (situacao.preparavel && situacao.acao !== "instalar" && situacao.acao !== "login")) && (
+                    <button className="cv-botao" disabled={preparando} onClick={() => resolverAgente("preparar")}>
+                      {preparando ? <><Loader2 size={13} className="cv-gira" /> baixando…</> : <><Download size={13} /> {erroAgente ? "Tentar de novo" : "Baixar agora"}</>}
+                    </button>
+                  )}
+                  {situacao.acao === "login" && (
+                    <>
+                      <button className="cv-botao" onClick={() => abrirLoginAgente(c.agente, c.cwd)}>
+                        <KeyRound size={13} /> Entrar
+                      </button>
+                      <button className="cv-aviso-botao" disabled={conferindoAgente} onClick={conferirLogin} title="Conferir se o login já terminou">
+                        {conferindoAgente ? <Loader2 size={12} className="cv-gira" /> : <RotateCw size={12} />} Já entrei
+                      </button>
+                    </>
+                  )}
+                </div>
+                {erroAgente && !preparando && <div className="cv-falta-erro" role="alert">{erroAgente}</div>}
               </div>
             )}
             {!largo && subsRodando > 0 && (

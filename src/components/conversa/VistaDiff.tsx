@@ -13,6 +13,7 @@ import {
   type VersaoDiff,
 } from "./diff";
 import { combinarSintaxeEIntra, destacarLinhas, linguagemDoArquivo, type TokenSintaxe } from "./sintaxeDiff";
+import { Seletor } from "../Seletor";
 import "./vistaDiff.css";
 
 type ModoDiff = "lado-a-lado" | "unificado";
@@ -254,11 +255,11 @@ function PainelDiff({
 
           {temVersoes && (
             <div className="vd-versoes" aria-label="Comparar versões">
-              <select
+              <Seletor
                 aria-label="Versão inicial"
                 value={idxDe}
-                onChange={(e) => {
-                  const v = Number(e.target.value);
+                aoMudar={(x) => {
+                  const v = Number(x);
                   setIdxDe(v);
                   if (v >= idxAte) setIdxAte(Math.min(versoes!.length - 1, v + 1));
                 }}
@@ -266,13 +267,13 @@ function PainelDiff({
                 {versoes!.slice(0, -1).map((v, i) => (
                   <option key={i} value={i}>{v.rotulo}</option>
                 ))}
-              </select>
+              </Seletor>
               <span>→</span>
-              <select
+              <Seletor
                 aria-label="Versão final"
                 value={idxAte}
-                onChange={(e) => {
-                  const v = Number(e.target.value);
+                aoMudar={(x) => {
+                  const v = Number(x);
                   setIdxAte(v);
                   if (v <= idxDe) setIdxDe(Math.max(0, v - 1));
                 }}
@@ -280,7 +281,7 @@ function PainelDiff({
                 {versoes!.slice(1).map((v, i) => (
                   <option key={i + 1} value={i + 1}>{v.rotulo}</option>
                 ))}
-              </select>
+              </Seletor>
             </div>
           )}
 

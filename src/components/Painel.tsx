@@ -857,7 +857,7 @@ const Conteudo = memo(function Conteudo({ j, ctx, visivel, mudar }: { j: Janela;
     case "tipo":
       return <ConfigTipo key={r.id} esquema={esquema} id={r.id} ir={ir} aoMudarEsquema={ctx.aoMudarEsquema} />;
     case "terminal":
-      return <TerminalJanela sessao={r.sessao} cwd={r.cwd} programa={r.programa} shell={r.shell} mcp={r.mcp} visivel={visivel} />;
+      return <TerminalJanela sessao={r.sessao} cwd={r.cwd} programa={r.programa} shell={r.shell} mcp={r.mcp} login={r.login} visivel={visivel} />;
     case "pastas":
       return <ArvoreArquivos key={r.raiz} raiz={r.raiz} titulo={r.titulo} />;
     case "site":

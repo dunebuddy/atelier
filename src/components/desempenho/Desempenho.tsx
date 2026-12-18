@@ -9,6 +9,7 @@ import { Etapas } from "./Etapas";
 import { Recursos } from "./Recursos";
 import { Filtro, Geral, lerGeral, megas } from "./dados";
 import "./desempenho.css";
+import { Seletor } from "../Seletor";
 
 const AO_VIVO_MS = 10_000;
 
@@ -66,16 +67,16 @@ export function Desempenho() {
         {periodo(30, "30 dias")}
         <span className="dp-vao" />
         <label className="dp-filtro">Versão
-          <select className="campo" value={filtro.versao} onChange={(e) => setFiltro({ ...filtro, versao: e.target.value })}>
+          <Seletor className="campo" value={filtro.versao} aoMudar={(v) => setFiltro({ ...filtro, versao: v })}>
             <option value="">todas</option>
             {dados?.versoes.map((v) => <option key={v}>{v}</option>)}
-          </select>
+          </Seletor>
         </label>
         <label className="dp-filtro">Computador
-          <select className="campo" value={filtro.maquina} onChange={(e) => setFiltro({ ...filtro, maquina: e.target.value })}>
+          <Seletor className="campo" value={filtro.maquina} aoMudar={(v) => setFiltro({ ...filtro, maquina: v })}>
             <option value="">todos</option>
             {dados?.maquinas.map((m) => <option key={m}>{m}</option>)}
-          </select>
+          </Seletor>
         </label>
       </div>
 

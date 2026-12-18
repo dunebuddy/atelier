@@ -3023,9 +3023,53 @@ pub async fn agentes_situacao() -> Json<Value> {
     Json(json!(tokio::task::spawn_blocking(agentes::situacao).await.unwrap_or_default()))
 }
 
-pub async fn preparar(Path(id): Path<String>) -> R {
-    tokio::task::spawn_blocking(move || agentes::preparar(&id)).await.map_err(|e| Erro::Invalido(e.to_string()))?.map_err(Erro::Invalido)?;
-    Ok(Json(json!(tokio::task::spawn_blocking(agentes::situacao).await.unwrap_or_default())))
+async fn executar_acao_agente(
+    id: String,
+    stream: bool,
+    acao: fn(&str, &mut dyn FnMut(&str)) -> Result<(), String>,
+) -> Response {
+    if !stream {
+        let res = tokio::task::spawn_blocking(move || acao(&id, &mut |_| {})).await;
+        return match res {
+            Ok(Ok(())) => Json(json!(tokio::task::spawn_blocking(agentes::situacao).await.unwrap_or_default())).into_response(),
+            Ok(Err(e)) => Erro::Invalido(e).into_response(),
+            Err(e) => Erro::Invalido(e.to_string()).into_response(),
+        };
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Result<String, std::io::Error>>();
+    tokio::task::spawn_blocking(move || {
+        let res = acao(&id, &mut |msg| {
+            let linha = format!("{}\n", json!({ "etapa": msg }));
+            let _ = tx.send(Ok(linha));
+        });
+        match res {
+            Ok(()) => {
+                let sit = agentes::situacao();
+                let _ = tx.send(Ok(format!("{}\n", json!({ "ok": true, "situacao": sit }))));
+            }
+            Err(e) => {
+                let _ = tx.send(Ok(format!("{}\n", json!({ "ok": false, "erro": e }))));
+            }
+        }
+    });
+
+    let corpo = axum::body::Body::from_stream(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx)));
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
+        corpo,
+    )
+        .into_response()
+}
+
+pub async fn preparar(Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let stream = q.get("stream").is_some_and(|v| v == "1" || v == "true");
+    executar_acao_agente(id, stream, agentes::preparar_com_progresso).await
+}
+
+pub async fn instalar(Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let stream = q.get("stream").is_some_and(|v| v == "1" || v == "true");
+    executar_acao_agente(id, stream, agentes::instalar_com_progresso).await
 }
 
 /// `GET /api/conversas/importaveis?agente=`: as sessões que o agente guardou (de qualquer pasta), para importar.

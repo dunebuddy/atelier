@@ -13,6 +13,7 @@ import { abrirCodigo } from "./Mencoes";
 import { ChipItem, EscolherItem } from "./Valor";
 import { Popover, usePopover } from "./Popover";
 import { trazerArquivos, trazerArquivosInteiros } from "./Arquivos";
+import { Seletor } from "./Seletor";
 // o editor (TipTap) só carrega quando um texto do checklist é editado: import direto puxava ele na abertura do app
 const Editor = lazy(() => import("./Editor").then((m) => ({ default: m.Editor })));
 import {
@@ -957,9 +958,9 @@ function LinhaSecao({ ctx, p }: { ctx: Ctx; p: Passo }) {
   return (
     <div className="ck-linha-secao" onClick={(ev) => ev.stopPropagation()}>
       <span className="ck-parte-rot">Seção</span>
-      <select className="campo" value={minha} onChange={(ev) => mudar(`Seção · ${p.titulo}`, (d) => moverParaSecao(d, p.id, Number(ev.target.value)))}>
+      <Seletor className="campo" value={minha} aoMudar={(v) => mudar(`Seção · ${p.titulo}`, (d) => moverParaSecao(d, p.id, Number(v)))}>
         {bs.map((b, j) => <option key={j} value={j}>{b.nome || "(sem seção)"}</option>)}
-      </select>
+      </Seletor>
       <label className="ck-check">
         <input type="checkbox" checked={!!p.opcional}
           onChange={(ev) => { const v = ev.target.checked; mudar(`Opcional · ${p.titulo}`, (d) => { const x = passoDe(d, p.id); if (x) { if (v) x.opcional = true; else delete x.opcional; } }); }} />
@@ -1188,10 +1189,10 @@ function PainelDados({ ctx, p, editando }: { ctx: Ctx; p: Passo; editando: boole
       {editando && (
         <div className="ck-dados-mais">
           {outros.length > 0 && (
-            <select className="campo" value="" onChange={(ev) => { const k = ev.target.value; if (k) mudarPasso("Dado do passo", (x) => { x.pede = [...new Set([...(x.pede ?? []), k])]; }); }}>
+            <Seletor className="campo" value="" aoMudar={(k) => { if (k) mudarPasso("Dado do passo", (x) => { x.pede = [...new Set([...(x.pede ?? []), k])]; }); }}>
               <option value="">+ parâmetro que o checklist já tem…</option>
               {outros.map(([k, r]) => <option key={k} value={k}>{r}</option>)}
-            </select>
+            </Seletor>
           )}
           <input className="campo" placeholder="+ parâmetro novo: nome e Enter" value={novo}
             onChange={(ev) => setNovo(ev.target.value)} onKeyDown={(ev) => { if (ev.key === "Enter") criar(); }} />

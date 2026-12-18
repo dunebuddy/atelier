@@ -11,6 +11,7 @@ import {
   type EstadoCacheConversas,
 } from "./cacheConversa";
 import { ConversaJanela } from "./Conversa";
+import { registrarConversasDaAba } from "./daConversa";
 
 export interface AbaConversaProps {
   abaId: string;
@@ -101,6 +102,10 @@ export function AbaConversa({
     () => (cache.montadas.includes(id) ? cache.montadas : [...cache.montadas, id]),
     [cache.montadas, id],
   );
+
+  useEffect(() => {
+    registrarConversasDaAba(abaId, montadas);
+  }, [abaId, montadas]);
 
   useLayoutEffect(() => {
     const ativaEl = caixa.current?.querySelector<HTMLElement>(`:scope > .cv-aba-camada[data-conversa="${id}"]`);

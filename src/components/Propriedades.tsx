@@ -4,6 +4,7 @@ import { api, ConfigProp, Especie, ESPECIES, Esquema, LISTAVEIS, MOLDES, Proprie
 import { falhou } from "../ui";
 import { Popover } from "./Popover";
 import { IconeEspecie } from "./Valor";
+import { Seletor } from "./Seletor";
 
 /** Popover para pôr uma propriedade num tipo: escolhe uma existente ou cria nova. */
 export function AdicionarProp({
@@ -226,10 +227,10 @@ function ConfigLista({ esquema, prop, aoMudarEsquema }: { esquema: Esquema; prop
   return (
     <>
       <div className="menu-rotulo">Documentos que apontam para este por</div>
-      <select className="campo" value={c.relacao ?? ""} onChange={(e) => gravar({ relacao: Number(e.target.value) })}>
+      <Seletor className="campo" value={c.relacao ?? ""} aoMudar={(v) => gravar({ relacao: Number(v) })}>
         <option value="" disabled>escolha a relação…</option>
         {relacoes.map((r) => <option key={r.id} value={r.id}>{r.nome}</option>)}
-      </select>
+      </Seletor>
       <div className="menu-rotulo">Dos tipos (nenhum marcado: todos)</div>
       {esquema.tipos.map((t) => (
         <label key={t.id} className="menu-item" style={{ cursor: "pointer" }}>
@@ -239,11 +240,11 @@ function ConfigLista({ esquema, prop, aoMudarEsquema }: { esquema: Esquema; prop
         </label>
       ))}
       <div className="menu-rotulo">Em ordem de</div>
-      <select className="campo" value={String(c.ordenar ?? "titulo")} onChange={(e) => gravar({ ordenar: /^\d+$/.test(e.target.value) ? Number(e.target.value) : (e.target.value as "titulo" | "criado_em") })}>
+      <Seletor className="campo" value={String(c.ordenar ?? "titulo")} aoMudar={(v) => gravar({ ordenar: /^\d+$/.test(v) ? Number(v) : (v as "titulo" | "criado_em") })}>
         <option value="titulo">Título</option>
         <option value="criado_em">Criação</option>
         {ordenaveis.map((p) => <option key={p.id} value={p.id}>{p.nome}</option>)}
-      </select>
+      </Seletor>
       <label className="menu-item" style={{ cursor: "pointer" }}>
         <input type="checkbox" checked={!!c.desc} onChange={(e) => gravar({ desc: e.target.checked })} style={{ accentColor: "var(--acento)" }} />
         Do maior para o menor

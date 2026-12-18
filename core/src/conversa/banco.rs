@@ -121,6 +121,8 @@ impl Linha {
 const COLUNAS: &str = "id, item_id, titulo, titulo_manual, agente, sessao, sessao_agente, cwd, yolo, estado, criada_em, atualizada_em, arquivada, pai_id";
 
 fn da_linha(r: &rusqlite::Row) -> rusqlite::Result<Linha> {
+    let mut estado = serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or(json!({}));
+    sanitizar_estado_plano(&mut estado);
     Ok(Linha {
         id: r.get(0)?,
         item_id: r.get(1)?,
@@ -131,7 +133,7 @@ fn da_linha(r: &rusqlite::Row) -> rusqlite::Result<Linha> {
         sessao_agente: r.get(6)?,
         cwd: r.get(7)?,
         yolo: r.get::<_, i64>(8)? != 0,
-        estado: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or(json!({})),
+        estado,
         criada_em: r.get(10)?,
         atualizada_em: r.get(11)?,
         arquivada: r.get::<_, i64>(12)? != 0,
@@ -149,6 +151,85 @@ fn garantir_uuid_item(conn: &Connection, item_id: Option<i64>) -> Res<()> {
         )?;
     }
     Ok(())
+}
+
+pub fn estado_do_plano(s: &str) -> &'static str {
+    match s {
+        "in_progress" | "fazendo" => "fazendo",
+        "completed" | "feito" => "feito",
+        "cancelled" | "cancelado" => "cancelado",
+        _ => "pendente",
+    }
+}
+
+/// Extrai o texto de um item de plano (string ou objeto com `texto`, `content`, `titulo`, `title`, `descricao` ou `description`).
+/// Devolve `None` se ausente, nulo, não-string ou vazio.
+pub fn texto_do_item_plano(x: &Value) -> Option<String> {
+    match x {
+        Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        }
+        Value::Object(o) => ["texto", "content", "titulo", "title", "descricao", "description"]
+            .into_iter()
+            .find_map(|k| o.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from)),
+        _ => None,
+    }
+}
+
+/// Normaliza um item de plano garantindo `texto` string não vazio e `estado` válido.
+pub fn normalizar_item_plano(x: &Value) -> Option<Value> {
+    let texto = texto_do_item_plano(x)?;
+    let estado = match x {
+        Value::String(_) => "pendente",
+        _ => estado_do_plano(x["estado"].as_str().or_else(|| x["status"].as_str()).unwrap_or("")),
+    };
+    let mut item = json!({ "texto": texto, "estado": estado });
+    if let Some(quem) = x.get("quem").filter(|q| q.is_object()) {
+        item["quem"] = quem.clone();
+    }
+    Some(item)
+}
+
+pub fn normalizar_itens_plano(itens: &[Value]) -> Vec<Value> {
+    itens.iter().filter_map(normalizar_item_plano).collect()
+}
+
+/// Limpa dados legados ou malformados em `estado["plano"]` e `estado["tarefas_antes"]`.
+pub fn sanitizar_estado_plano(estado: &mut Value) {
+    let Some(obj) = estado.as_object_mut() else { return };
+    if let Some(plano) = obj.get_mut("plano") {
+        let remover = match plano.as_object_mut() {
+            Some(p) => {
+                let itens = p.get("itens").and_then(Value::as_array).map(|a| normalizar_itens_plano(a)).unwrap_or_default();
+                if let Some(antes) = p.get_mut("antes").and_then(Value::as_array_mut) {
+                    antes.retain(|a| a.as_str().is_some_and(|s| !s.trim().is_empty()));
+                }
+                let antes_vazio = p.get("antes").and_then(Value::as_array).is_none_or(Vec::is_empty);
+                if itens.is_empty() && antes_vazio {
+                    true
+                } else {
+                    p.insert("itens".into(), json!(itens));
+                    false
+                }
+            }
+            None => true,
+        };
+        if remover {
+            obj.remove("plano");
+        }
+    }
+    if let Some(antes) = obj.get_mut("tarefas_antes").and_then(Value::as_array_mut) {
+        antes.retain_mut(|lote| {
+            let Some(o) = lote.as_object_mut() else { return false };
+            let itens = o.get("itens").and_then(Value::as_array).map(|a| normalizar_itens_plano(a)).unwrap_or_default();
+            if itens.is_empty() {
+                return false;
+            }
+            o.insert("itens".into(), json!(itens));
+            true
+        });
+    }
 }
 
 pub fn criar(conn: &Connection, item_id: Option<i64>, agente: &str, cwd: Option<&str>, titulo: &str, estado: &Value) -> Res<i64> {

@@ -78,16 +78,16 @@ async function abrirNoApp(app: AppExterno, pasta: string) {
 }
 
 /** Abre um terminal (o shell, ou um agente) numa janela ao lado. */
-export async function abrirTerminal(cwd?: string, programa?: string, titulo?: string, shell?: string, mcp?: string) {
-  abrir(await rotaTerminal(cwd, programa, titulo, shell, mcp), true);
+export async function abrirTerminal(cwd?: string, programa?: string, titulo?: string, shell?: string, mcp?: string, login?: boolean) {
+  abrir(await rotaTerminal(cwd, programa, titulo, shell, mcp, login), true);
 }
 
 /** A rota de um terminal novo (sessão nova); sem `cwd`, a pasta do workspace à vista. */
-export async function rotaTerminal(cwd?: string, programa?: string, titulo?: string, shell?: string, mcp?: string): Promise<Rota> {
+export async function rotaTerminal(cwd?: string, programa?: string, titulo?: string, shell?: string, mcp?: string, login?: boolean): Promise<Rota> {
   cwd ??= await pastaDoWorkspace().catch(() => undefined);
   const sessao = proximaSessao++;
   vivas.add(sessao);
-  return { v: "terminal", sessao, cwd, programa, shell, mcp, titulo: titulo ?? nomePasta(cwd) ?? "terminal" };
+  return { v: "terminal", sessao, cwd, programa, shell, mcp, login, titulo: titulo ?? nomePasta(cwd) ?? "terminal" };
 }
 
 /** Botão de terminal, como no VS Code: clique abre o shell padrão; a setinha escolhe o tipo (shells e agentes). */
@@ -167,7 +167,7 @@ export function BotaoTerminal() {
 }
 
 /** Conteúdo de uma janela de terminal. A sessão vive enquanto a janela existir (trocar de aba ou de modo não mata). */
-export function TerminalJanela({ sessao, cwd, programa, shell, mcp, visivel }: { sessao: number; cwd?: string; programa?: string; shell?: string; mcp?: string; visivel: boolean }) {
+export function TerminalJanela({ sessao, cwd, programa, shell, mcp, login, visivel }: { sessao: number; cwd?: string; programa?: string; shell?: string; mcp?: string; login?: boolean; visivel: boolean }) {
   const [, setN] = useState(0);
   if (!vivas.has(sessao)) {
     return (
@@ -184,7 +184,7 @@ export function TerminalJanela({ sessao, cwd, programa, shell, mcp, visivel }: {
   return (
     <div className="janela-terminal">
       <Suspense fallback={null}>
-        <TerminalXterm aba={{ id: sessao, titulo: "", cwd, programa, shell, mcp }} visivel={visivel} aoSair={() => {}} />
+        <TerminalXterm aba={{ id: sessao, titulo: "", cwd, programa, shell, mcp, login }} visivel={visivel} aoSair={() => {}} />
       </Suspense>
     </div>
   );
@@ -211,9 +211,9 @@ export function EscolherAgente() {
 
   useEffect(() => {
     const f = (e: Event) => {
-      const d = (e as CustomEvent<{ cwd?: string; programa?: string; titulo?: string; ancora?: HTMLElement }>).detail;
+      const d = (e as CustomEvent<{ cwd?: string; programa?: string; titulo?: string; ancora?: HTMLElement; login?: boolean }>).detail;
       if (d.programa === "agente") setEscolher({ cwd: d.cwd, titulo: d.titulo, ancora: d.ancora });
-      else abrirTerminal(d.cwd, d.programa, d.programa ? rotulo(d.programa, d.titulo) : d.titulo);
+      else abrirTerminal(d.cwd, d.programa, d.login ? d.titulo : (d.programa ? rotulo(d.programa, d.titulo) : d.titulo), undefined, undefined, d.login);
     };
     const tecla = (e: KeyboardEvent) => {
       if (bate("terminal", e)) {

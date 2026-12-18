@@ -3,11 +3,13 @@
 //! Tipos e propriedades são dados (como no Notion). O item guarda os valores das propriedades num JSON
 //! `{ "<id da propriedade>": valor }`; trocar o tipo do item não apaga valor nenhum.
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug)]
 pub enum Erro {
@@ -38,6 +40,20 @@ pub fn agora() -> String {
     chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string()
 }
 
+static ABERTOS: OnceLock<Mutex<HashMap<PathBuf, crate::sync::DeviceLocal>>> = OnceLock::new();
+
+fn abertos() -> &'static Mutex<HashMap<PathBuf, crate::sync::DeviceLocal>> {
+    ABERTOS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn chave_banco(caminho: &Path) -> PathBuf {
+    std::fs::canonicalize(caminho).unwrap_or_else(|_| caminho.to_path_buf())
+}
+
+fn tx_escrita(conn: &Connection) -> rusqlite::Result<Transaction<'_>> {
+    Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+}
+
 pub fn abrir(caminho: &Path) -> Res<Connection> {
     let device = crate::sync::identidade::DeviceLocal::carregar_ou_criar()?;
     abrir_com_device(caminho, &device)
@@ -51,7 +67,7 @@ pub fn abrir_com_device(caminho: impl AsRef<Path>, device: &crate::sync::DeviceL
     }
     let mut conn = Connection::open(caminho)?;
     conn.profile(Some(crate::telemetria::consulta_sqlite));
-    conn.execute_batch("PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+    conn.execute_batch("PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
     let antes: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     migrar_com_contexto(&conn, caminho.parent(), device)?;
     configurar_contexto_sync(&conn, device, false)?;
@@ -63,6 +79,29 @@ pub fn abrir_com_device(caminho: impl AsRef<Path>, device: &crate::sync::DeviceL
             limpar_sementes(&conn)?;
         }
     }
+    abertos()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(chave_banco(caminho))
+        .or_insert_with(|| device.clone());
+    Ok(conn)
+}
+
+/// Abre uma nova conexão com um banco já inicializado (sem reexecutar `journal_mode=WAL`, migrações nem
+/// `limpar_marca_historico`). Se o arquivo ainda não foi inicializado neste processo, delega para `abrir`.
+pub fn abrir_conexao(caminho: &Path) -> Res<Connection> {
+    let device = if caminho.exists() {
+        abertos().lock().unwrap_or_else(|e| e.into_inner()).get(&chave_banco(caminho)).cloned()
+    } else {
+        None
+    };
+    let Some(device) = device else {
+        return abrir(caminho);
+    };
+    let mut conn = Connection::open(caminho)?;
+    conn.profile(Some(crate::telemetria::consulta_sqlite));
+    conn.execute_batch("PRAGMA busy_timeout=10000; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
+    configurar_contexto_sync(&conn, &device, false)?;
     Ok(conn)
 }
 
@@ -1197,7 +1236,7 @@ pub fn limpar_sementes(conn: &Connection) -> Res<()> {
     if itens > 0 {
         return Err(Erro::Invalido("a bancada já tem documentos; os tipos não foram tirados".into()));
     }
-    let tx = conn.unchecked_transaction()?;
+    let tx = tx_escrita(conn)?;
     tx.execute("DELETE FROM visoes WHERE fixa = 0", [])?;
     tx.execute("DELETE FROM tipos", [])?;
     tx.execute("DELETE FROM propriedades WHERE especie <> 'status'", [])?;
@@ -1402,7 +1441,7 @@ pub(crate) fn migrar_com_contexto(
 pub(crate) fn migrar_ate_versao_para_teste(conn: &Connection, ate: usize) -> Res<()> {
     let versao: usize = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize;
     for (i, sql) in MIGRACOES.iter().enumerate().take(ate).skip(versao) {
-        let tx = conn.unchecked_transaction()?;
+        let tx = tx_escrita(conn)?;
         tx.execute_batch(sql)?;
         tx.execute_batch(&format!("PRAGMA user_version = {}", i + 1))?;
         tx.commit()?;
@@ -2084,6 +2123,7 @@ pub fn mudar_opcao(conn: &Connection, tipo_id: Option<i64>, prop_id: i64, nome: 
             }
         }
     }
+
     let txt = lista.to_string();
     if no_tipo {
         let tid = tipo_id.ok_or_else(|| Erro::Invalido("tipo_id ausente".into()))?;
@@ -3028,6 +3068,7 @@ pub fn atualizar_item(conn: &Connection, id: i64, dados: &Value) -> Res<()> {
             return tx.commit();
         }
     }
+
     let mut eventos: Vec<String> = vec![];
     let mut editou_texto = false;
 

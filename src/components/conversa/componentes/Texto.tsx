@@ -1,12 +1,16 @@
 // O texto do agente (e o dos blocos de texto): markdown com código, tabela e o botão de copiar.
-import { isValidElement, memo, useDeferredValue, useRef, type ReactNode } from "react";
+import { isValidElement, memo, useContext, useDeferredValue, useRef, type ReactNode } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { Reply } from "lucide-react";
 import { Codigo } from "./Codigo";
 import { ComCopiar, copiarTabela } from "./Copiar";
 import { ImagemExterna } from "./ImagemExterna";
 import { imagemExterna } from "./urlImagem";
-import { caminhoLocal, urlDaImagem } from "../../../api";
+import { caminhoLocal, urlDaImagem, urlDoArquivo } from "../../../api";
+import { menuDe } from "../../../menuContexto";
+import { verImagem } from "../../VerImagem";
+import { OrigemMensagemContext, ReferenciaContext } from "../referencias";
 
 function TabelaDoTexto({ children }: { children?: ReactNode }) {
   const t = useRef<HTMLTableElement>(null);
@@ -32,6 +36,8 @@ const endereco = (u: string, chave: string) => (
 );
 /** `![](...)` com arquivo do computador: o núcleo serve. Imagem da internet: só carrega depois do clique (#117). */
 function ImagemDoTexto({ src, alt, title }: { src?: string | Blob; alt?: string; title?: string }) {
+  const refAcoes = useContext(ReferenciaContext);
+  const origem = useContext(OrigemMensagemContext);
   const bruto = typeof src === "string" ? src : "";
   const externa = imagemExterna(bruto);
   if (externa) return <ImagemExterna url={externa.url} dominio={externa.dominio} alt={alt} title={title} />;
@@ -39,7 +45,54 @@ function ImagemDoTexto({ src, alt, title }: { src?: string | Blob; alt?: string;
   const caminho = bruto.startsWith("/api/") ? null : caminhoLocal(bruto);
   // reduzida, para uma conversa cheia de capturas não pesar; o GIF vai inteiro, senão para de se mexer
   const local = caminho && urlDaImagem(caminho, /\.gif$/i.test(caminho) ? undefined : 800);
-  return <img src={local ?? (bruto || undefined)} alt={alt ?? ""} title={title} loading="lazy" />;
+  const imgSrc = local ?? (bruto || undefined);
+  if (!refAcoes || !imgSrc) {
+    return <img src={imgSrc} alt={alt ?? ""} title={title} loading="lazy" />;
+  }
+  const nome = alt?.trim() || (caminho ? caminho.split(/[\\/]/).pop() : undefined) || "imagem";
+  const responder = () => {
+    refAcoes.adicionar({
+      tipo: "imagem",
+      evento: origem?.evento,
+      autor: origem?.autor,
+      hora: origem?.hora,
+      caminho: caminho ?? bruto,
+      nome,
+    });
+  };
+  const srcGrande = caminho ? urlDoArquivo(caminho) : imgSrc;
+  return (
+    <span
+      className="cv-img-md"
+      data-ref-imagem={caminho ?? bruto}
+      onContextMenu={menuDe(() => [
+        { rotulo: "Responder a isto", icone: <Reply size={14} />, ao: responder },
+      ])}
+    >
+      <img
+        src={imgSrc}
+        alt={alt ?? ""}
+        title={title || "Clique para ampliar"}
+        loading="lazy"
+        onClick={(e) => {
+          e.stopPropagation();
+          verImagem([{ src: srcGrande, nome, responder }], 0);
+        }}
+      />
+      <button
+        type="button"
+        className="cv-miniatura-resp"
+        title="Responder a isto"
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={(e) => {
+          e.stopPropagation();
+          responder();
+        }}
+      >
+        <Reply size={12} /> <span>Responder</span>
+      </button>
+    </span>
+  );
 }
 
 const PARTES = {

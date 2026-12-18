@@ -11,6 +11,7 @@ import * as P from "../painel";
 import { aplicarTema, definirGraficos } from "../tema";
 import { PainelTrabalho, Contexto } from "./Painel";
 import { PilhaDeAvisos } from "./Avisos";
+import { DialogoConfirmar } from "./DialogoConfirmar";
 import { DitadoGlobal } from "./Ditado";
 import { JanelaSegredo, PedidoDoAgente } from "./Cofre";
 import { BANCADA_DA_JANELA } from "../janela";
@@ -195,6 +196,7 @@ export function JanelaSolta({ rota }: { rota: Rota }) {
         <PainelTrabalho estado={estado} mudar={setEstado} ctx={ctx} ativo />
       </div>
       <PilhaDeAvisos />
+      <DialogoConfirmar />
       <DitadoGlobal />
       <PedidoDoAgente />
       <JanelaSegredo esquema={esquema} wsItem={null} />

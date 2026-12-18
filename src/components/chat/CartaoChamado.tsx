@@ -42,6 +42,14 @@ export function CartaoChamado({ c }: { c: Chamado }) {
   );
 }
 
+/** O que o agente escreve para encerrar um chamado do canal sem dizer nada (CALADO, no núcleo). */
+export const calado = (texto?: string) => texto?.trim() === "[nada a dizer]";
+
+/** No lugar do balão de um chamado encerrado com `[nada a dizer]`: nada foi para o canal. */
+export function SemMensagem() {
+  return <span className="ch-calado">Sem nova mensagem no canal</span>;
+}
+
 /** Embaixo do que o agente disse: foi isto que apareceu no canal. */
 export function Publicada({ canal, mensagem }: { canal: number; mensagem: number }) {
   return <button className="ch-publicada" onClick={() => irAoCanal(canal, mensagem)}><CornerUpRight size={12} /> Esta resposta foi para o canal</button>;

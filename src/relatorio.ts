@@ -116,17 +116,24 @@ function contagens(docs: DocRel[]) {
   return { porTipo, porOpcao, primeira };
 }
 
+// As famílias são as do app (src/styles.css); as fontes em si entram no HTML por src/fontes/fontesRelatorio.ts, na hora de sair.
+export const FONTES_RELATORIO = {
+  texto: '"Inter Variable","Atelier Emoji","Segoe UI",system-ui,-apple-system,sans-serif',
+  titulo: '"Fraunces Variable","Atelier Emoji",Georgia,"Times New Roman",serif',
+  codigo: '"Cascadia Code Variable","Atelier Emoji",Consolas,monospace',
+};
+
 const BASE_CSS = `
 *{box-sizing:border-box}
 html{-webkit-print-color-adjust:exact;print-color-adjust:exact}
-body{margin:0;background:#f4f2ee;color:#22231f;font:14.5px/1.6 "Inter","Segoe UI",system-ui,-apple-system,sans-serif}
+body{margin:0;background:#f4f2ee;color:#22231f;font:14.5px/1.6 ${FONTES_RELATORIO.texto}}
 .folha{max-width:980px;margin:28px auto;background:#fff;padding:48px 56px 56px;border-radius:6px;box-shadow:0 1px 3px rgba(0,0,0,.08),0 8px 28px rgba(0,0,0,.06)}
-h1,h2,h3{font-family:"Fraunces","Iowan Old Style",Georgia,"Times New Roman",serif;font-weight:600;line-height:1.22;color:#1b1c19}
+h1,h2,h3{font-family:${FONTES_RELATORIO.titulo};font-weight:600;line-height:1.22;color:#1b1c19}
 h1{font-size:34px;margin:0 0 6px;letter-spacing:-.01em}
 h2{font-size:21px;margin:0 0 8px}
-h4{font:600 11px/1.4 "Inter","Segoe UI",sans-serif;text-transform:uppercase;letter-spacing:.08em;color:#8a877d;margin:16px 0 6px}
+h4{font:600 11px/1.4 ${FONTES_RELATORIO.texto};text-transform:uppercase;letter-spacing:.08em;color:#8a877d;margin:16px 0 6px}
 .sub{color:#7a776d;font-size:13px}
-.codigo{font:500 12px "Cascadia Code",Consolas,monospace;color:#9a978c;font-weight:400;vertical-align:middle}
+.codigo{font:500 12px ${FONTES_RELATORIO.codigo};color:#9a978c;font-weight:400;vertical-align:middle}
 .tipo{display:inline-block;font-size:11.5px;font-weight:600;padding:2px 8px;border-radius:999px;background:#ece9e1;color:#5b574d}
 .chips{display:flex;flex-wrap:wrap;align-items:center;gap:6px 4px;margin:8px 0 4px}
 .chip{display:inline-block;font-size:11.5px;font-weight:600;padding:1px 9px;border-radius:999px;border:1px solid}
@@ -140,6 +147,7 @@ dl.grade dd{margin:0}
 .corpo.redigido{border-left:3px solid #d9d4c8;padding-left:12px}
 .corpo table{border-collapse:collapse;font-size:13px}
 .corpo td,.corpo th{border:1px solid #ddd;padding:4px 8px}
+code,pre{font-family:${FONTES_RELATORIO.codigo}}
 code{background:#f4f2ea;padding:1px 4px;border-radius:4px;font-size:.9em}
 pre{background:#f4f2ea;padding:10px 12px;border-radius:6px;overflow:auto}
 .notas ul{list-style:none;padding:0;margin:0;font-size:12.5px;color:#55534b}
@@ -147,7 +155,7 @@ pre{background:#f4f2ea;padding:10px 12px;border-radius:6px;overflow:auto}
 .notas .quando{color:#9a978c;font-variant-numeric:tabular-nums}
 .apontado,.meta{font-size:12px;color:#8a877d;margin-top:8px}
 a{color:${ACENTO}}
-.parte{font:600 12px "Inter",sans-serif;text-transform:uppercase;letter-spacing:.1em;color:#8a877d;margin:40px 0 12px;padding-top:14px;border-top:2px solid #22231f}
+.parte{font:600 12px ${FONTES_RELATORIO.texto};text-transform:uppercase;letter-spacing:.1em;color:#8a877d;margin:40px 0 12px;padding-top:14px;border-top:2px solid #22231f}
 .rodape{margin-top:40px;font-size:11.5px;color:#a3a095;text-align:center}
 @page{size:A4;margin:14mm 13mm}
 @media print{
@@ -161,10 +169,10 @@ a{color:${ACENTO}}
 const CSS: Record<Layout, string> = {
   executivo: `
 .capa{border-bottom:2px solid #22231f;padding-bottom:22px;margin-bottom:22px}
-.capa .marca{font:600 11px "Inter",sans-serif;letter-spacing:.14em;text-transform:uppercase;color:${ACENTO};margin-bottom:14px}
+.capa .marca{font:600 11px ${FONTES_RELATORIO.texto};letter-spacing:.14em;text-transform:uppercase;color:${ACENTO};margin-bottom:14px}
 .numeros{display:flex;flex-wrap:wrap;gap:10px;margin-top:18px}
 .numero{min-width:120px;padding:10px 14px;border-radius:8px;background:#f7f5f0;border:1px solid #ebe8df}
-.numero b{display:block;font:600 24px "Fraunces",Georgia,serif;color:#1b1c19}
+.numero b{display:block;font:600 24px ${FONTES_RELATORIO.titulo};color:#1b1c19}
 .numero span{font-size:12px;color:#7a776d}
 .sumario{columns:2;column-gap:28px;font-size:13px;margin:6px 0 10px;padding:0;list-style:none}
 .sumario li{break-inside:avoid;padding:2px 0;border-bottom:1px dotted #e3e0d6}
@@ -184,7 +192,7 @@ section.doc h2{border-left:4px solid var(--c);padding-left:12px;margin-left:-16p
   compacto: `
 .cabeca{border-bottom:2px solid #22231f;padding-bottom:12px;margin-bottom:18px}
 table.lista{width:100%;border-collapse:collapse;font-size:12.5px}
-table.lista th{text-align:left;font:600 11px "Inter",sans-serif;text-transform:uppercase;letter-spacing:.06em;color:#8a877d;border-bottom:2px solid #22231f;padding:6px 8px}
+table.lista th{text-align:left;font:600 11px ${FONTES_RELATORIO.texto};text-transform:uppercase;letter-spacing:.06em;color:#8a877d;border-bottom:2px solid #22231f;padding:6px 8px}
 table.lista td{padding:8px;border-bottom:1px solid #ebe8df;vertical-align:top}
 table.lista tr:nth-child(even) td{background:#faf9f6}
 table.lista td.titulo{font-weight:600;min-width:180px;border-left:3px solid var(--c)}
@@ -193,13 +201,13 @@ table.lista .resumo p{margin:0 0 .3em}
 .folha{max-width:1180px}`,
   documento: `
 .folha{max-width:820px;padding:64px 72px}
-body{font-family:"Iowan Old Style","Fraunces",Georgia,serif;font-size:16px;line-height:1.7}
+body{font-family:${FONTES_RELATORIO.titulo};font-size:16px;line-height:1.7}
 h1{font-size:38px;text-align:center}
-.sub{text-align:center;font-family:"Inter",sans-serif}
+.sub{text-align:center;font-family:${FONTES_RELATORIO.texto}}
 article.doc{margin-top:46px}
 article.doc h2{font-size:25px;text-align:left}
 article.doc h2::after{content:"";display:block;width:56px;height:3px;background:var(--c);margin-top:10px}
-dl.grade,.chips,.notas,.apontado,.meta,h4{font-family:"Inter","Segoe UI",sans-serif}`,
+dl.grade,.chips,.notas,.apontado,.meta,h4{font-family:${FONTES_RELATORIO.texto}}`,
 };
 
 /** O HTML inteiro do relatório. */

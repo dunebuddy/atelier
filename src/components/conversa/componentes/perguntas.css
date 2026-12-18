@@ -34,6 +34,9 @@
 .nc-resumo dd button { text-align: left; font-weight: inherit; border-radius: 5px; }
 .nc-resumo dd button:hover { color: var(--acento); text-decoration: underline; }
 .nc-resumo.travado dd i { color: var(--texto-3); }
+.nc-resumo-obs { white-space: pre-wrap; font-weight: 500; }
+.nc-observacoes { display: flex; flex-direction: column; gap: 5px; margin-top: 2px; }
+.nc-observacoes label { font-size: 12.5px; font-weight: 600; color: var(--texto-2); }
 @media (prefers-reduced-motion: reduce) { .nc-passo.atual { animation: none; } .nc-bolinha i { transition: none; } }
 .nc-recado { margin: -2px 0 0; font-size: 13px; color: var(--texto-2); white-space: pre-wrap; }
 input.nc-outra, input.nc-campo { height: auto; }

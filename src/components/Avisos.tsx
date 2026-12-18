@@ -13,6 +13,7 @@ import {
 import { EstadoAgente } from "../agentes";
 import { irAoCanal } from "./chat/estado";
 import { menuDe } from "../menuContexto";
+import { Seletor } from "./Seletor";
 
 /** O "desfazer" do toast que está na tela (o Ctrl+Z do app usa). */
 let desfazerNaTela: (() => void) | null = null;
@@ -332,26 +333,26 @@ export function SecaoNotificacoes() {
       <p className="dica">Todo aviso do app fica no sininho, lá em cima, até você apagar. Aqui você escolhe quais aparecem na tela, onde e por quanto tempo.</p>
       <div className="linha-config">
         <span>Onde aparecem</span>
-        <select className="campo" value={c.posicao} onChange={(e) => mudarConfiguracao({ posicao: e.target.value as Posicao })}>
+        <Seletor className="campo" value={c.posicao} aoMudar={(v) => mudarConfiguracao({ posicao: v as Posicao })}>
           {POSICOES.map((p) => <option key={p.id} value={p.id}>{p.nome}</option>)}
-        </select>
+        </Seletor>
       </div>
       <div className="linha-config">
         <span>Tempo na tela (sem ação)</span>
-        <select className="campo" value={c.segundos} onChange={(e) => mudarConfiguracao({ segundos: Number(e.target.value) })}>
+        <Seletor className="campo" value={c.segundos} aoMudar={(v) => mudarConfiguracao({ segundos: Number(v) })}>
           {[3, 5, 8, 12, 20].map((s) => <option key={s} value={s}>{s} segundos</option>)}
-        </select>
+        </Seletor>
       </div>
       <label className="linha-config"><span>Não mostrar na tela, só guardar no sininho</span>
         <input type="checkbox" checked={c.soGuardar} onChange={(e) => mudarConfiguracao({ soGuardar: e.target.checked })} />
       </label>
       <div className="linha-config">
         <span>Mostrar na tela</span>
-        <select className="campo" value={c.nivel} onChange={(e) => mudarConfiguracao({ nivel: e.target.value as "erro" | "aviso" | "tudo" })}>
+        <Seletor className="campo" value={c.nivel} aoMudar={(v) => mudarConfiguracao({ nivel: v as "erro" | "aviso" | "tudo" })}>
           <option value="tudo">Tudo</option>
           <option value="aviso">Erros e avisos</option>
           <option value="erro">Só erros</option>
-        </select>
+        </Seletor>
       </div>
       <h4>Assuntos que aparecem na tela</h4>
       {([["app", "Avisos do app (salvo, copiado, desfazer)"], ["agente", "Agentes (terminou, esperando você, pedidos)"], ["atualizacao", "Versão nova e atualização"]] as const).map(([k, nome]) => (

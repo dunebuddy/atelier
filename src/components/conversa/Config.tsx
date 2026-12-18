@@ -6,6 +6,7 @@ import type { Preferencias } from "../../api";
 import { avisar, falhou, guardar, ler } from "../../ui";
 import { AGENTES, AgenteId, IDS, nomeDo, Selo } from "./agentes";
 import { apiConversa, LINHAS_PADRAO } from "./Conversa";
+import { Seletor } from "../Seletor";
 
 type Situacao = Awaited<ReturnType<typeof apiConversa.agentes>>;
 
@@ -50,9 +51,9 @@ export function SecaoConversa({ prefs, mudar }: { prefs: Preferencias; mudar: (d
       <p className="dica">A caixa cresce com o texto (digitando ou ditando) até este tamanho; passou disso, rola.</p>
       <label className="ditado-tempo">
         Cresce até
-        <select className="campo" value={linhas} onChange={(e) => { const n = Number(e.target.value); setLinhas(n); guardar("conversa.linhas", n); }}>
+        <Seletor className="campo" value={linhas} aoMudar={(v) => { const n = Number(v); setLinhas(n); guardar("conversa.linhas", n); }}>
           {[5, 10, 15, 20, 30, 40].map((n) => <option key={n} value={n}>{n} linhas{n === LINHAS_PADRAO ? " (padrão)" : ""}</option>)}
-        </select>
+        </Seletor>
       </label>
     </>
   );

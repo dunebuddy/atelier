@@ -16,6 +16,7 @@ import { ChipItem, EscolherItem } from "./Valor";
 import { lembrarResumo, useResumos } from "../resumos";
 import { menuDe } from "../menuContexto";
 import { itensDeAbrir } from "../menus";
+import { Seletor } from "./Seletor";
 
 const LIMPAR_EM = 30_000;
 let limpeza = 0;
@@ -564,9 +565,9 @@ export function PedidoDoAgente() {
           <button className="btn" onClick={() => responder(true, 0)}>Só desta vez</button>
           <span className="cofre-pedido-tempo">
             <button className="btn primario" autoFocus onClick={() => responder(true, minutos)}>Permitir por</button>
-            <select className="campo" value={minutos} onChange={(e) => setMinutos(Number(e.target.value))}>
+            <Seletor className="campo" value={minutos} aoMudar={(v) => setMinutos(Number(v))}>
               {[1, 5, 15, 30, 60].map((m) => <option key={m} value={m}>{m} min</option>)}
-            </select>
+            </Seletor>
           </span>
         </div>
         <div className="dica" style={{ marginTop: 8 }}>Por tempo: neste prazo, o agente lê esse segredo de novo sem perguntar. Toda leitura fica na linha do tempo do documento.</div>

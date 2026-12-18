@@ -20,6 +20,7 @@ import { Marca } from "./Marca";
 import { mudarPerguntarLink, perguntarLink } from "../linkTerminal";
 import { FONTE_PADRAO, guardarFonteTerminal, instalada, lerFonteTerminal, pilhaDeFontes, SUGESTOES } from "../fonteTerminal";
 import { CATEGORICAS, ESCALAS, achar, naEscala, type Base, type Esquema as EsquemaDeCor } from "./conversa/componentes/graficos/esquemas";
+import { Seletor } from "./Seletor";
 
 // as do app (engrenagem da barra de título) e as da bancada aberta (botão no rodapé da barra lateral)
 export type SecaoConfig = "aparencia" | "geral" | "bancadas" | "integracoes" | "mcps" | "ditado" | "conversa" | "orquestrador" | "automacao" | "editor" | "terminal" | "painel" | "atalhos" | "notificacoes" | "desempenho" | "sobre" | "bancada" | "tipos";
@@ -341,9 +342,9 @@ export function Configuracoes({
                     {prefs && <SecaoGeral prefs={prefs} mudar={mudarPrefs} />}
                     <h3>Idioma</h3>
                     <p className="dica">Por enquanto só português. Quando houver outros, aparecem aqui.</p>
-                    <select className="campo" style={{ maxWidth: 260 }} value="pt-BR" disabled>
+                    <Seletor className="campo" style={{ maxWidth: 260 }} value="pt-BR" disabled aoMudar={() => {}}>
                       <option value="pt-BR">Português (Brasil)</option>
-                    </select>
+                    </Seletor>
                   </>
                 )}
                 {secao === "bancadas" && <SecaoBancadas aoTrocar={aoTrocarBancada} aoAbrirConfig={abrirConfigToml} />}

@@ -26,6 +26,8 @@ export interface Aba {
   shell?: string;
   /** abrir o agente já no login deste servidor MCP ("" = só o agente, mesmo sem ele ligado como terminal) */
   mcp?: string;
+  /** abrir o agente já no fluxo de login da conta dele */
+  login?: boolean;
 }
 
 const WS = BASE.replace(/^http/, "ws");
@@ -95,6 +97,7 @@ export function TerminalXterm({ aba, visivel }: { aba: Aba; visivel: boolean; ao
     if (aba.programa) q.set("programa", aba.programa);
     if (aba.shell) q.set("shell", aba.shell);
     if (aba.mcp !== undefined) q.set("mcp", aba.mcp);
+    if (aba.login) q.set("login", "1");
     q.set("sessao", String(aba.id));
     if (BANCADA_DA_JANELA) q.set("bancada", BANCADA_DA_JANELA);
     const ws = new WebSocket(`${WS}/terminal?${q}`);

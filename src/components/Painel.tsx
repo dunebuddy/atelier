@@ -25,6 +25,7 @@ import { BotaoTerminal, TerminalJanela } from "./Terminal";
 import { Chat } from "./chat/Chat";
 import { AbaConversa } from "./conversa/AbaConversa";
 import { BotaoConversa } from "./conversa/Botao";
+import { notificarAbaConversaFechada } from "./conversa/daConversa";
 import { itemDa } from "../workspaces";
 import { estadoDaSessao, pendenciasDe } from "../agentes";
 import { VisaoTela } from "./Visao";
@@ -147,6 +148,21 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
   }, []);
   const estadoRef = useRef(estado);
   estadoRef.current = estado;
+  // detecta fechamento explícito de abas de conversa (saíram do estado do painel); quedas de ErrorBoundary ou troca de workspace não removem a janela
+  const abasConversaRef = useRef<Map<string, number>>(new Map());
+  useEffect(() => {
+    const atual = new Map<string, number>();
+    for (const m of estado.metades) {
+      for (const j of m.janelas) {
+        const r = P.rotaDe(j);
+        if (r.v === "conversa") atual.set(j.id, r.id);
+      }
+    }
+    for (const [abaId, cid] of abasConversaRef.current) {
+      if (!atual.has(abaId)) notificarAbaConversaFechada(abaId, cid);
+    }
+    abasConversaRef.current = atual;
+  }, [estado]);
   useEffect(() => {
     if (!ativo) return;
     // depois de o terminal e a conversa se ajeitarem ao aparecer (eles pegam o foco num microtask ou em 50 ms)
@@ -753,7 +769,7 @@ const Conteudo = memo(function Conteudo({ j, ctx, visivel, mudar }: { j: Janela;
     else if (r.v === "lixeira") rotular({ titulo: "Lixeira", icone: "🗑️", tipo_id: null });
     else if (r.v === "desempenho") rotular({ titulo: "Desempenho", icone: "📈", tipo_id: null });
     else if (r.v === "cofre") rotular({ titulo: "Cofre", icone: "🔒", tipo_id: null });
-    else if (r.v === "chat") rotular({ titulo: "Chat", tipo_id: null });
+    else if (r.v === "chat") rotular({ titulo: "Swarm", tipo_id: null });
     else if (r.v === "sql") rotular({ titulo: "Consulta", icone: "🔎", tipo_id: null });
     else if (tipoConfig) rotular({ titulo: `Tipo: ${tipoConfig.nome}`, icone: tipoConfig.icone, tipo_id: null });
     else if (r.v === "terminal") rotular({ titulo: r.titulo ?? "terminal", tipo_id: null });
@@ -841,7 +857,7 @@ const Conteudo = memo(function Conteudo({ j, ctx, visivel, mudar }: { j: Janela;
     case "tipo":
       return <ConfigTipo key={r.id} esquema={esquema} id={r.id} ir={ir} aoMudarEsquema={ctx.aoMudarEsquema} />;
     case "terminal":
-      return <TerminalJanela sessao={r.sessao} cwd={r.cwd} programa={r.programa} shell={r.shell} mcp={r.mcp} visivel={visivel} />;
+      return <TerminalJanela sessao={r.sessao} cwd={r.cwd} programa={r.programa} shell={r.shell} mcp={r.mcp} login={r.login} visivel={visivel} />;
     case "pastas":
       return <ArvoreArquivos key={r.raiz} raiz={r.raiz} titulo={r.titulo} />;
     case "site":

@@ -23,6 +23,7 @@ pub(super) struct Explicado {
     pub reiniciar: bool,
     pub reparar_codex: bool,
     pub codex_npm: bool,
+    pub precisa_login: bool,
 }
 
 pub(crate) struct BackupCodex {
@@ -52,6 +53,7 @@ pub(super) fn explicar(quando: Quando, agente: &str, cru: &str) -> Explicado {
         reiniciar,
         reparar_codex: false,
         codex_npm: false,
+        precisa_login: false,
     };
     if DO_ATELIER.iter().any(|t| cru.contains(t)) {
         return Explicado {
@@ -60,6 +62,7 @@ pub(super) fn explicar(quando: Quando, agente: &str, cru: &str) -> Explicado {
             reiniciar: true,
             reparar_codex: false,
             codex_npm: false,
+            precisa_login: false,
         };
     }
     if tem(&["failed to migrate state db", "previously applied but has been modified"]) {
@@ -71,6 +74,7 @@ pub(super) fn explicar(quando: Quando, agente: &str, cru: &str) -> Explicado {
             reiniciar: true,
             reparar_codex: true,
             codex_npm: npm,
+            precisa_login: false,
         };
     }
     if tem(&["limite de uso", "usage limit", "rate limit"]) {
@@ -80,7 +84,9 @@ pub(super) fn explicar(quando: Quando, agente: &str, cru: &str) -> Explicado {
         && tem(&["auth", "login", "api key", "credential", "unauthorized", "not logged"])
     {
         let fim = if quando == Quando::ListarImportaveis { "Depois, tente de novo." } else { "Depois, reinicie a sessão." };
-        return e(format!("O {nome} não abriu: parece que falta entrar na sua conta. {} {fim}", agentes::dica_login(agente)), true);
+        let mut ex = e(format!("O {nome} não abriu: parece que falta entrar na sua conta. {} {fim}", agentes::dica_login(agente)), true);
+        ex.precisa_login = true;
+        return ex;
     }
     let fechou = tem(&["o agente fechou", "o agente não está ouvindo"]);
     let texto = match quando {
@@ -222,6 +228,10 @@ impl Ator {
         if a.reparar_codex {
             ev["reparar_codex"] = json!(true);
             ev["codex_npm"] = json!(a.codex_npm);
+        }
+        if a.precisa_login {
+            ev["precisa_login"] = json!(true);
+            ev["agente_login"] = json!(agente);
         }
         self.novo_evento(ev);
     }

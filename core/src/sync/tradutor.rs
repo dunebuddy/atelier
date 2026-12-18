@@ -1415,10 +1415,41 @@ pub fn tarefa_pasta_para_rel(pasta_rel: &str, pasta_local: &str, bancada_dir: Op
 // ---------- conversa_eventos.dados ----------
 
 const CAMPOS_CAMINHO_EVENTO: &[&str] = &["entrada_arquivo", "saida_arquivo", "caminho"];
+const LISTAS_CAMINHO_EVENTO: &[&str] = &["anexos", "referencias"];
+
+fn traduzir_caminhos_em_lista<F>(
+    obj: &serde_json::Map<String, Value>,
+    out: &mut serde_json::Map<String, Value>,
+    campo: &str,
+    mut f: F,
+) -> ResTrad<()>
+where
+    F: FnMut(&str) -> ResTrad<String>,
+{
+    let Some(arr) = obj.get(campo).and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let mut novos = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(item_obj) = item.as_object() {
+            let mut novo_obj = item_obj.clone();
+            if let Some(s) = item_obj.get("caminho").and_then(Value::as_str) {
+                novo_obj.insert("caminho".into(), Value::String(f(s)?));
+            }
+            novos.push(Value::Object(novo_obj));
+        } else if let Some(s) = item.as_str() {
+            novos.push(Value::String(f(s)?));
+        } else {
+            novos.push(item.clone());
+        }
+    }
+    out.insert(campo.into(), Value::Array(novos));
+    Ok(())
+}
 
 /// Traduz `conversa_eventos.dados` para formato de rede:
 /// - `tarefas[].id` (`conversa_tarefas.id` → `uuid`) em eventos `retorno` (ou que contenham `tarefas`);
-/// - campos de caminho (`entrada_arquivo`, `saida_arquivo`, `caminho`, `anexos[].caminho`, `imagens[]`)
+/// - campos de caminho (`entrada_arquivo`, `saida_arquivo`, `caminho`, `anexos[].caminho`, `referencias[].caminho`, `imagens[]`)
 ///   para `@bancada/...` quando internos à bancada.
 pub fn evento_dados_para_uuid(
     conn: &Connection,
@@ -1459,22 +1490,8 @@ pub fn evento_dados_para_uuid(
         }
     }
 
-    if let Some(anexos) = obj.get("anexos").and_then(Value::as_array) {
-        let mut novos = Vec::with_capacity(anexos.len());
-        for a in anexos {
-            if let Some(a_obj) = a.as_object() {
-                let mut novo_a = a_obj.clone();
-                if let Some(s) = a_obj.get("caminho").and_then(Value::as_str) {
-                    novo_a.insert("caminho".into(), Value::String(caminho_para_relativo(s, bancada_dir)));
-                }
-                novos.push(Value::Object(novo_a));
-            } else if let Some(s) = a.as_str() {
-                novos.push(Value::String(caminho_para_relativo(s, bancada_dir)));
-            } else {
-                novos.push(a.clone());
-            }
-        }
-        out.insert("anexos".into(), Value::Array(novos));
+    for &campo in LISTAS_CAMINHO_EVENTO {
+        traduzir_caminhos_em_lista(obj, &mut out, campo, |s| Ok(caminho_para_relativo(s, bancada_dir)))?;
     }
 
     if let Some(imagens) = obj.get("imagens").and_then(Value::as_array) {
@@ -1548,22 +1565,8 @@ pub(crate) fn evento_dados_para_local_tolerante(
         }
     }
 
-    if let Some(anexos) = obj.get("anexos").and_then(Value::as_array) {
-        let mut novos = Vec::with_capacity(anexos.len());
-        for a in anexos {
-            if let Some(a_obj) = a.as_object() {
-                let mut novo_a = a_obj.clone();
-                if let Some(s) = a_obj.get("caminho").and_then(Value::as_str) {
-                    novo_a.insert("caminho".into(), Value::String(relativo_para_local(s, bancada_dir)?));
-                }
-                novos.push(Value::Object(novo_a));
-            } else if let Some(s) = a.as_str() {
-                novos.push(Value::String(relativo_para_local(s, bancada_dir)?));
-            } else {
-                novos.push(a.clone());
-            }
-        }
-        out.insert("anexos".into(), Value::Array(novos));
+    for &campo in LISTAS_CAMINHO_EVENTO {
+        traduzir_caminhos_em_lista(obj, &mut out, campo, |s| relativo_para_local(s, bancada_dir))?;
     }
 
     if let Some(imagens) = obj.get("imagens").and_then(Value::as_array) {
@@ -1983,5 +1986,79 @@ mod testes {
         assert_eq!(ev_loc["tarefas"][0]["id"], json!(40));
         assert!(ev_loc["tarefas"][1].get("id").is_none());
         assert_eq!(ev_loc["tarefas"][1]["titulo"], json!("Morta"));
+    }
+
+    #[test]
+    fn evento_referencias_caminho_roundtrip_e_bloqueio_traversal() {
+        let conn = banco_teste();
+        let bancada = Path::new("/home/paulo/atelier/trabalho");
+
+        let dados = json!({
+            "tipo": "usuario",
+            "texto": "Veja essa imagem",
+            "referencias": [
+                {
+                    "tipo": "imagem",
+                    "evento": 1,
+                    "autor": "claude",
+                    "caminho": "/home/paulo/atelier/trabalho/conversas/uuid-conv-30/imagem-abc.png",
+                    "nome": "imagem-abc.png"
+                },
+                {
+                    "tipo": "imagem",
+                    "caminho": "/etc/passwd"
+                },
+                {
+                    "tipo": "trecho",
+                    "texto": "trecho sem caminho"
+                }
+            ]
+        });
+
+        let rede = evento_dados_para_uuid(&conn, "usuario", &dados, Some(bancada)).unwrap();
+        assert_eq!(
+            rede["referencias"][0]["caminho"],
+            json!("@bancada/conversas/uuid-conv-30/imagem-abc.png")
+        );
+        assert_eq!(rede["referencias"][1]["caminho"], json!(""));
+        assert!(rede["referencias"][2].get("caminho").is_none());
+
+        let local = evento_dados_para_local(&conn, "usuario", &rede, Some(bancada)).unwrap();
+        assert_eq!(
+            local["referencias"][0]["caminho"],
+            json!(bancada
+                .join("conversas/uuid-conv-30/imagem-abc.png")
+                .to_string_lossy()
+                .as_ref())
+        );
+        assert_eq!(local["referencias"][1]["caminho"], json!(""));
+        assert_eq!(local["referencias"][2]["texto"], json!("trecho sem caminho"));
+
+        let local_tol =
+            evento_dados_para_local_tolerante(&conn, "usuario", &rede, Some(bancada), None)
+                .unwrap();
+        assert_eq!(local_tol, local);
+
+        // Bloqueia path traversal dentro de @bancada/ na entrada e sanitiza caminho externo
+        for malicioso in ["@bancada/../../etc/passwd", "@bancada\\..\\segredo"] {
+            let payload_malicioso = json!({
+                "tipo": "usuario",
+                "referencias": [{ "tipo": "imagem", "caminho": malicioso }]
+            });
+            let err = evento_dados_para_local(&conn, "usuario", &payload_malicioso, Some(bancada))
+                .unwrap_err();
+            assert!(
+                matches!(err, ErroTraducao::Invalido(_)),
+                "deveria rejeitar {malicioso}: {err:?}"
+            );
+        }
+
+        let payload_externo = json!({
+            "tipo": "usuario",
+            "referencias": [{ "tipo": "imagem", "caminho": "/etc/shadow" }]
+        });
+        let loc_externo =
+            evento_dados_para_local(&conn, "usuario", &payload_externo, Some(bancada)).unwrap();
+        assert_eq!(loc_externo["referencias"][0]["caminho"], json!(""));
     }
 }

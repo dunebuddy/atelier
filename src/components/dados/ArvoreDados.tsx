@@ -7,6 +7,7 @@ import { Abertura, aberto, abrirAte, buscar, caminho, Chave, circular, definir, 
 import { BarraBusca, copiar, useCtrlF, useTermo } from "./Busca";
 import { ListaVirtual } from "./ListaVirtual";
 import { VisorTexto } from "./VisorTexto";
+import { Seletor } from "../Seletor";
 
 const NIVEIS = [1, 2, 3, 4, 5, 6];
 const TIPOS = { texto: "texto", numero: "número", logico: "sim/não", nulo: "nulo", objeto: "objeto", lista: "lista" };
@@ -143,10 +144,10 @@ export function ArvoreDados({ valor, antes }: { valor: unknown; antes?: React.Re
             {antes}
             <button className="btn" onClick={() => ate(Infinity)}>Abrir tudo</button>
             <button className="btn" onClick={() => ate(1)}>Fechar tudo</button>
-            <select className="vd-nivel" title="Abrir até um nível" value="" onChange={(x) => ate(Number(x.target.value))}>
+            <Seletor className="vd-nivel" title="Abrir até um nível" value="" aoMudar={(v) => ate(Number(v))}>
               <option value="" disabled>Até o nível…</option>
               {NIVEIS.map((n) => <option key={n} value={n}>Nível {n}</option>)}
-            </select>
+            </Seletor>
             <span className="vd-vao" />
             <span className="vd-conta">{vistas.length} {vistas.length === 1 ? "linha" : "linhas"}</span>
             <button className="btn-icone" title="Procurar em chaves e valores (Ctrl+F)" onClick={procurar}><Search size={14} /></button>

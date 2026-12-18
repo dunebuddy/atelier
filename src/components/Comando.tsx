@@ -7,6 +7,7 @@ import { janelaAtiva, rotaDe } from "../painel";
 import { avisar, guardar, ler, Rota } from "../ui";
 import { BotaoDitado, useCampoDitado } from "./Ditado";
 import * as W from "../workspaces";
+import { Seletor } from "./Seletor";
 
 /** Pedido que chega para a tela pelo websocket (do MCP ou do Comando). Veja ACOES_TELA em core/src/api.rs. */
 export interface PedidoTela {
@@ -49,7 +50,7 @@ function descreverRota(r: Rota): string {
     case "pastas": return `árvore da pasta ${r.raiz}`;
     case "site": return `site ${r.url}`;
     case "conversa": return `conversa ${r.id}`;
-    case "chat": return "chat dos agentes";
+    case "chat": return "Swarm";
     default: return r.v;
   }
 }
@@ -206,9 +207,9 @@ export function ComandoAgente({ descricao }: { descricao: string }) {
         <Sparkles size={16} />
         <strong>Comando</strong>
         {agentes && agentes.length > 0 && (
-          <select className="campo comando-agente" value={agente} onChange={(e) => setAgente(e.target.value)} title="Qual agente faz">
+          <Seletor className="campo comando-agente" value={agente} aoMudar={setAgente} title="Qual agente faz">
             {agentes.map((a) => <option key={a.id} value={a.id}>{a.nome}</option>)}
-          </select>
+          </Seletor>
         )}
         <span className="espaco" />
         {pedidos && pedidos.abertos > 0 && (

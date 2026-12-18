@@ -36,10 +36,10 @@ pub fn abrir_gravacao(caminho: &Path) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let c = Connection::open_with_flags(caminho, flags)?;
     c.execute_batch(
-        "PRAGMA journal_mode = DELETE; \
+        "PRAGMA busy_timeout = 2000; \
+         PRAGMA journal_mode = DELETE; \
          PRAGMA synchronous = NORMAL; \
-         PRAGMA temp_store = MEMORY; \
-         PRAGMA busy_timeout = 2000;",
+         PRAGMA temp_store = MEMORY;",
     )?;
     c.execute_batch(ESQUEMA)?;
     Ok(c)

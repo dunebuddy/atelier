@@ -20,12 +20,211 @@
 
 use super::acp::Lancamento;
 use serde_json::{json, Value};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const CLAUDE_ACP_VERSAO: &str = "0.117.1";
 pub const CODEX_ACP_VERSAO: &str = "2.14.1";
 
 pub const PI_ACP_VERSAO: &str = "0.0.36";
+
+/// Versão fixa do Bun gerenciado pelo atelier (baixado automaticamente quando a máquina não tem Bun).
+pub const BUN_VERSAO: &str = "1.2.15";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtefatoBun {
+    pub arquivo: &'static str,
+    pub url: String,
+    pub sha256: &'static str,
+}
+
+/// Artefato oficial do Bun (versão fixa + SHA-256) para cada plataforma suportada.
+pub fn artefato_bun(os: &str, arch: &str) -> Option<ArtefatoBun> {
+    let (arquivo, sha256) = match (os, arch) {
+        ("linux", "x86_64") => (
+            "bun-linux-x64.zip",
+            "a261626367835bb3754a01ae07f884484ed17b0886b01e417b799591fa4d7901",
+        ),
+        ("linux", "aarch64") => (
+            "bun-linux-aarch64.zip",
+            "3c3d006148f37200f967fd8070eefb340468287bacb44524a31cad1ee9d3bb7b",
+        ),
+        ("windows", "x86_64") | ("windows", "aarch64") => (
+            "bun-windows-x64.zip",
+            "3cbfc2668aebd86718b9414fd4a4b4b1ec34a21ca544517310833563a937272f",
+        ),
+        ("macos", "aarch64") => (
+            "bun-darwin-aarch64.zip",
+            "ab0cd6fc7fc8d1ee4f8166d99b71086d4793c5aee0d0b5c73fdf9b70fa47ded4",
+        ),
+        ("macos", "x86_64") => (
+            "bun-darwin-x64.zip",
+            "a4d26f5f3c9e066493d7402d45a201defcde8f8f415cc1b54fb874d02d15940f",
+        ),
+        _ => return None,
+    };
+    Some(ArtefatoBun {
+        arquivo,
+        url: format!("https://github.com/oven-sh/bun/releases/download/bun-v{BUN_VERSAO}/{arquivo}"),
+        sha256,
+    })
+}
+
+pub fn pasta_bun() -> PathBuf {
+    if let Ok(p) = std::env::var("ATELIER_BUN") {
+        return p.into();
+    }
+    dirs::data_local_dir()
+        .unwrap_or_else(|| crate::bancada::pasta_atelier())
+        .join("atelier")
+        .join("ferramentas")
+        .join("bun")
+}
+
+/// Retorna o executável do Bun gerenciado dentro de `pasta`, se existir.
+pub fn bun_gerenciado_em(pasta: &Path) -> Option<PathBuf> {
+    let bin = pasta.join(exe("bun"));
+    bin.is_file().then_some(bin)
+}
+
+/// Resolve o Bun: prefere o do sistema se existir, senão usa o Bun gerenciado na pasta do atelier.
+pub fn achar_bun_com(do_sistema: Option<PathBuf>, pasta_gerenciada: &Path) -> Option<PathBuf> {
+    do_sistema.or_else(|| bun_gerenciado_em(pasta_gerenciada))
+}
+
+pub fn achar_bun() -> Option<PathBuf> {
+    achar_bun_com(achar_sistema("bun"), &pasta_bun())
+}
+
+pub fn sha256_arquivo(caminho: &Path) -> Result<String, String> {
+    use sha2::Digest;
+    let mut arq = std::fs::File::open(caminho).map_err(|e| format!("não consegui ler o arquivo baixado: {e}"))?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = arq.read(&mut buf).map_err(|e| format!("erro ao ler o arquivo baixado: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+pub fn verificar_sha256(caminho: &Path, esperado: &str) -> Result<(), String> {
+    let veio = sha256_arquivo(caminho)?;
+    if !veio.eq_ignore_ascii_case(esperado) {
+        return Err(format!(
+            "o arquivo baixado veio corrompido ou incompleto (SHA-256 não confere: esperado {esperado}, recebido {veio}). Tente novamente."
+        ));
+    }
+    Ok(())
+}
+
+/// Valida o SHA-256 de `zip_path`, extrai o binário `bun` numa pasta temporária e move atomicamente para `pasta_destino`.
+/// Em caso de erro (hash inválido, zip truncado, erro de disco), nada é deixado em `pasta_destino`.
+pub fn instalar_bun_de_zip(zip_path: &Path, sha256_esperado: &str, pasta_destino: &Path) -> Result<PathBuf, String> {
+    verificar_sha256(zip_path, sha256_esperado)?;
+
+    let pai = pasta_destino.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(pai).map_err(|e| format!("não consegui criar a pasta de ferramentas: {e}"))?;
+    let carimbo = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp = pai.join(format!("bun-novo-{}-{carimbo}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).map_err(|e| format!("não consegui criar pasta temporária: {e}"))?;
+
+    let resultado = (|| -> Result<PathBuf, String> {
+        let arq = std::fs::File::open(zip_path).map_err(|e| format!("não consegui abrir o pacote do Bun: {e}"))?;
+        let mut zip = zip::ZipArchive::new(arq).map_err(|e| format!("pacote do Bun inválido ou incompleto: {e}"))?;
+        let alvo_nome = exe("bun");
+        let mut achou = false;
+        let bin_temp = temp.join(&alvo_nome);
+        for i in 0..zip.len() {
+            let mut entrada = zip.by_index(i).map_err(|e| format!("erro ao ler o pacote do Bun: {e}"))?;
+            if entrada.is_dir() {
+                continue;
+            }
+            let nome = entrada.name().replace('\\', "/");
+            if nome == alvo_nome || nome.ends_with(&format!("/{alvo_nome}")) {
+                let mut saida = std::fs::File::create(&bin_temp).map_err(|e| format!("não consegui extrair o Bun: {e}"))?;
+                std::io::copy(&mut entrada, &mut saida).map_err(|e| format!("erro ao extrair o Bun: {e}"))?;
+                achou = true;
+                break;
+            }
+        }
+        if !achou {
+            return Err("o pacote baixado não contém o executável do Bun.".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&bin_temp).map_err(|e| e.to_string())?.permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bin_temp, perms).map_err(|e| e.to_string())?;
+        }
+        let _ = std::fs::write(temp.join("VERSAO"), BUN_VERSAO);
+
+        // Troca atômica: remove destino antigo se existir e renomeia temp -> pasta_destino
+        if pasta_destino.exists() {
+            let _ = std::fs::remove_dir_all(pasta_destino);
+        }
+        std::fs::rename(&temp, pasta_destino).map_err(|e| format!("não consegui finalizar a instalação do Bun: {e}"))?;
+        Ok(pasta_destino.join(&alvo_nome))
+    })();
+
+    if resultado.is_err() {
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+    resultado
+}
+
+/// Garante que existe um Bun utilizável (do sistema ou baixado e verificado pelo próprio atelier).
+pub fn garantir_bun(progresso: &mut dyn FnMut(&str)) -> Result<PathBuf, String> {
+    if let Some(p) = achar_bun() {
+        return Ok(p);
+    }
+    let artefato = artefato_bun(std::env::consts::OS, std::env::consts::ARCH).ok_or_else(|| {
+        format!(
+            "não há pacote automático do Bun para {}/{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+    })?;
+    let destino = pasta_bun();
+    let pai = destino.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(pai).map_err(|e| format!("não consegui criar a pasta de ferramentas: {e}"))?;
+    let carimbo = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let zip_temp = pai.join(format!("bun-download-{}-{carimbo}.zip", std::process::id()));
+
+    progresso(&format!("Baixando componente interno (Bun v{BUN_VERSAO})…"));
+    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let dl = rodar(
+        std::process::Command::new(curl)
+            .args(["-fsSL", "--connect-timeout", "20", "--retry", "2", "-o"])
+            .arg(&zip_temp)
+            .arg(&artefato.url),
+        "baixar o componente interno (Bun)",
+    );
+    if let Err(e) = dl {
+        let _ = std::fs::remove_file(&zip_temp);
+        return Err(format!(
+            "Não foi possível baixar o componente interno (Bun). Verifique sua conexão com a internet e tente novamente. ({e})"
+        ));
+    }
+
+    progresso("Conferindo integridade (SHA-256)…");
+    let res = instalar_bun_de_zip(&zip_temp, artefato.sha256, &destino);
+    let _ = std::fs::remove_file(&zip_temp);
+    let bin = res?;
+    progresso("Componente interno pronto.");
+    Ok(bin)
+}
 
 pub const AGENTES: [(&str, &str); 8] = [
     ("claude", "Claude Code"),
@@ -38,18 +237,51 @@ pub const AGENTES: [(&str, &str); 8] = [
     ("pi", "pi"),
 ];
 
-/// O comando do CLI de cada agente e como instalar e entrar (para a tela dizer o que falta).
+/// O comando do CLI de cada agente e o aviso curto quando não está instalado.
 fn cli_e_ajuda(id: &str) -> (&'static str, &'static str) {
     match id {
-        "claude" => ("claude", "Instale o Claude Code (comando `claude`) e faça o login nele."),
-        "codex" => ("codex", "Instale o Codex (comando `codex`) e faça o login nele."),
+        "claude" => ("claude", "O Claude Code ainda não está instalado nesta máquina."),
+        "codex" => ("codex", "O Codex ainda não está instalado nesta máquina."),
         "antigravity" => ("agy", "Instale o Antigravity CLI (comando `agy`) e faça o login nele."),
-        "gemini" => ("gemini", "Instale o Gemini CLI (`bun add -g @google/gemini-cli`) e faça o login: rode `gemini` no terminal uma vez."),
-        "opencode" => ("opencode", "Instale o OpenCode (`curl -fsSL https://opencode.ai/install | bash`). Ele já vem com modelos grátis; para outros, `opencode auth login`."),
-        "kiro" => ("kiro-cli", "Instale o Kiro CLI (`curl -fsSL https://cli.kiro.dev/install | bash`) e faça o login: `kiro-cli login`."),
-        "copilot" => ("copilot", "Instale o GitHub Copilot CLI (`bun add -g @github/copilot`) e faça o login: `copilot login`."),
-        "pi" => ("pi", "Instale o pi (`bun add -g @earendil-works/pi-coding-agent`) e configure: rode `pi` no terminal e use /login."),
+        "gemini" => ("gemini", "O Gemini CLI ainda não está instalado nesta máquina."),
+        "opencode" => ("opencode", "O OpenCode ainda não está instalado nesta máquina."),
+        "kiro" => ("kiro-cli", "O Kiro CLI ainda não está instalado nesta máquina."),
+        "copilot" => ("copilot", "O GitHub Copilot CLI ainda não está instalado nesta máquina."),
+        "pi" => ("pi", "O pi ainda não está instalado nesta máquina."),
         _ => ("", ""),
+    }
+}
+
+/// Se o atelier consegue instalar o CLI do agente automaticamente nesta plataforma.
+pub fn instalavel(id: &str) -> bool {
+    match id {
+        "claude" | "codex" | "gemini" | "copilot" | "pi" | "opencode" => true,
+        "kiro" => !cfg!(windows),
+        _ => false,
+    }
+}
+
+/// Argumentos passados ao CLI do agente para abrir o fluxo de login no terminal embutido.
+pub fn comando_login_args(id: &str) -> Vec<String> {
+    match id {
+        "codex" | "kiro" | "copilot" => vec!["login".into()],
+        "opencode" => vec!["auth".into(), "login".into()],
+        _ => vec![],
+    }
+}
+
+/// Texto amigável do comando de login de cada agente.
+pub fn comando_login_texto(id: &str) -> Option<&'static str> {
+    match id {
+        "claude" => Some("claude"),
+        "codex" => Some("codex login"),
+        "antigravity" => Some("agy"),
+        "gemini" => Some("gemini"),
+        "opencode" => Some("opencode auth login"),
+        "kiro" => Some("kiro-cli login"),
+        "copilot" => Some("copilot login"),
+        "pi" => Some("pi"),
+        _ => None,
     }
 }
 
@@ -68,6 +300,78 @@ pub fn dica_login(id: &str) -> &'static str {
     }
 }
 
+/// Verificação conservadora e local (sem rede e sem ler segredos) se há indício de login do agente.
+/// Retorna `false` apenas quando sabemos onde o agente guarda a sessão e nenhum arquivo/chave existe.
+pub fn parece_logado_em(id: &str, home: Option<&Path>, env_tem: impl Fn(&str) -> bool) -> bool {
+    match id {
+        // OpenCode já vem com modelos gratuitos sem exigir login
+        "opencode" => true,
+        "claude" => {
+            if env_tem("ANTHROPIC_API_KEY") || env_tem("CLAUDE_CODE_OAUTH_TOKEN") {
+                return true;
+            }
+            home.is_some_and(|h| {
+                h.join(".claude").join(".credentials.json").is_file() || h.join(".claude.json").is_file()
+            })
+        }
+        "codex" => {
+            if env_tem("OPENAI_API_KEY") || env_tem("CODEX_API_KEY") {
+                return true;
+            }
+            let codex_dir = std::env::var_os("CODEX_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| home.map(|h| h.join(".codex")));
+            codex_dir.is_some_and(|d| d.join("auth.json").is_file())
+        }
+        "gemini" => {
+            if env_tem("GEMINI_API_KEY") || env_tem("GOOGLE_API_KEY") {
+                return true;
+            }
+            home.is_some_and(|h| {
+                h.join(".gemini").join("oauth_creds.json").is_file()
+                    || h.join(".gemini").join("google_accounts.json").is_file()
+            })
+        }
+        "pi" => {
+            if env_tem("ANTHROPIC_API_KEY")
+                || env_tem("OPENAI_API_KEY")
+                || env_tem("GEMINI_API_KEY")
+                || env_tem("OPENROUTER_API_KEY")
+            {
+                return true;
+            }
+            home.is_some_and(|h| h.join(".pi").join("agent").join("auth.json").is_file())
+        }
+        "copilot" => {
+            if env_tem("COPILOT_GITHUB_TOKEN") || env_tem("GH_TOKEN") || env_tem("GITHUB_TOKEN") {
+                return true;
+            }
+            home.is_some_and(|h| {
+                h.join(".copilot").join("config.json").is_file()
+                    || h.join(".config").join("github-copilot").join("hosts.json").is_file()
+                    || h.join(".config").join("gh").join("hosts.yml").is_file()
+            })
+        }
+        "kiro" => home.is_some_and(|h| h.join(".kiro").exists() || h.join(".aws").join("sso").join("cache").exists()),
+        "antigravity" => home.is_some_and(|h| {
+            h.join(".gemini").join("antigravity").exists()
+                || h.join(".config").join("antigravity").exists()
+                || h.join(".antigravity").exists()
+        }),
+        _ => true,
+    }
+}
+
+fn parece_logado(id: &str) -> bool {
+    if std::env::var_os("FALSO_LOG").is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    parece_logado_em(id, dirs::home_dir().as_deref(), |k| {
+        std::env::var_os(k).is_some_and(|v| !v.is_empty())
+    })
+}
+
 pub fn nome(id: &str) -> &'static str {
     AGENTES.iter().find(|a| a.0 == id).map(|a| a.1).unwrap_or("Agente")
 }
@@ -83,8 +387,8 @@ fn exe(nome: &str) -> String {
     if cfg!(windows) { format!("{nome}.exe") } else { nome.to_string() }
 }
 
-/// Acha um programa no PATH ou nos lugares de costume (o app aberto pelo menu nem sempre tem o PATH do shell).
-pub fn achar(bin: &str) -> Option<PathBuf> {
+/// Procura um executável no PATH ou nos diretórios padrão do sistema (sem incluir o Bun gerenciado).
+fn achar_sistema(bin: &str) -> Option<PathBuf> {
     if let Some(p) = crate::agentes::onde(bin) {
         return Some(p);
     }
@@ -105,6 +409,14 @@ pub fn achar(bin: &str) -> Option<PathBuf> {
     lugares.into_iter().find_map(|d| nomes.iter().map(|n| d.join(n)).find(|p| p.is_file()))
 }
 
+/// Acha um programa no PATH, nos lugares de costume ou, no caso do Bun, na pasta gerenciada do atelier.
+pub fn achar(bin: &str) -> Option<PathBuf> {
+    if bin == "bun" {
+        return achar_bun();
+    }
+    achar_sistema(bin)
+}
+
 /// O CLI do agente, se estiver instalado.
 pub fn cli(id: &str) -> Option<PathBuf> {
     let (bin, _) = cli_e_ajuda(id);
@@ -121,10 +433,11 @@ fn pasta_node() -> Option<PathBuf> {
     if cfg!(windows) || achar("node").is_some() {
         return None;
     }
-    let bun = achar("bun")?;
+    let bun = achar_bun()?;
     let d = pasta_acp().join("bin");
     let n = d.join("node");
-    if !n.exists() {
+    if !n.is_file() {
+        let _ = std::fs::remove_file(&n);
         std::fs::create_dir_all(&d).ok()?;
         #[cfg(unix)]
         std::os::unix::fs::symlink(&bun, &n).ok()?;
@@ -209,31 +522,75 @@ fn versao_esperada(id: &str) -> Option<&'static str> {
     }
 }
 
-/// Situação de cada agente para a tela: instalado (o CLI), pronto (o adaptador), e o que falta.
+/// Monta os metadados de situação de um agente para a tela (seletor, aviso na conversa e configurações).
+pub fn montar_situacao(
+    id: &str,
+    nome_agente: &str,
+    tem_cli: bool,
+    tem_adaptador: bool,
+    versao_atual: Option<String>,
+    logado: bool,
+) -> Value {
+    let baixa = matches!(id, "claude" | "codex" | "pi");
+    let adaptador_ok = !baixa || tem_adaptador;
+    let pode_instalar = !tem_cli && instalavel(id);
+    let precisa_login = tem_cli && adaptador_ok && !logado;
+
+    let (acao, pronto, falta): (&str, bool, Option<String>) = if !tem_cli {
+        ("instalar", false, Some(cli_e_ajuda(id).1.into()))
+    } else if !adaptador_ok {
+        let msg = match id {
+            "claude" => "Falta baixar o adaptador do Claude Code (~110 MB).",
+            "codex" => "Falta baixar o adaptador do Codex (~18 MB).",
+            "pi" => "Falta baixar o adaptador do pi (~2 MB).",
+            _ => "Falta baixar o adaptador deste agente.",
+        };
+        ("preparar", false, Some(msg.into()))
+    } else if precisa_login {
+        // heurística local não-bloqueante: CLI + adaptador estão instalados (pronto = true),
+        // mas oferecemos o atalho de login no seletor e no aviso sem bloquear Keyring ou o Orquestrador
+        ("login", true, Some(format!("Falta entrar na sua conta do {nome_agente}.")))
+    } else {
+        ("pronto", true, None)
+    };
+
+    let versao = if adaptador_ok && baixa { versao_atual } else { None };
+    let desatualizado = adaptador_ok && baixa && versao.as_deref() != versao_esperada(id);
+    let preparavel = tem_cli && baixa && (!tem_adaptador || desatualizado);
+
+    json!({
+        "id": id,
+        "nome": nome_agente,
+        "instalado": tem_cli,
+        "pronto": pronto,
+        "acao": acao,
+        "falta": falta,
+        "instalavel": pode_instalar,
+        "precisa_login": precisa_login,
+        "comando_login": comando_login_texto(id),
+        "adaptador": baixa,
+        "versao": versao,
+        "esperada": versao_esperada(id),
+        "desatualizado": desatualizado,
+        "preparavel": preparavel,
+    })
+}
+
+/// Situação de cada agente para a tela: instalado (o CLI), pronto (o adaptador e login), e o que falta.
 pub fn situacao() -> Vec<Value> {
     AGENTES
         .iter()
-        .map(|(id, nome)| {
-            let cli = cli(id);
-            let (pronto, falta): (bool, Option<String>) = match *id {
-                "claude" if cli.is_none() => (false, Some("Instale o Claude Code (comando `claude`) e faça o login nele.".into())),
-                "claude" => (adaptador_claude().is_file(), (!adaptador_claude().is_file()).then(|| "Falta baixar o adaptador ACP do Claude Code (~110 MB).".into())),
-                "codex" if cli.is_none() => (false, Some("Instale o Codex (comando `codex`) e faça o login nele.".into())),
-                "codex" if achar("bun").is_none() => (false, Some("O adaptador do Codex roda pelo Bun: instale o Bun (bun.sh).".into())),
-                "codex" => (adaptador_codex().is_file(), (!adaptador_codex().is_file()).then(|| "Falta baixar o adaptador ACP do Codex (~18 MB).".into())),
-                _ if cli.is_none() => (false, Some(cli_e_ajuda(id).1.into())),
-                "pi" if achar("bun").is_none() => (false, Some("O adaptador do pi roda pelo Bun: instale o Bun (bun.sh).".into())),
-                "pi" => (adaptador_pi().is_file(), (!adaptador_pi().is_file()).then(|| "Falta baixar o adaptador ACP do pi (pi-acp, ~2 MB).".into())),
-                _ => (true, None),
+        .map(|(id, nome_agente)| {
+            let tem_cli = cli(id).is_some();
+            let tem_adaptador = match *id {
+                "claude" => adaptador_claude().is_file(),
+                "codex" => adaptador_codex().is_file(),
+                "pi" => adaptador_pi().is_file(),
+                _ => true,
             };
-            let baixa = matches!(*id, "claude" | "codex" | "pi");
-            let versao = if pronto { versao_adaptador(id) } else { None };
-            // baixado, mas de outra versão (ou de antes de o atelier anotar a versão): dá para atualizar
-            let desatualizado = pronto && baixa && versao.as_deref() != versao_esperada(id);
-            let pode = cli.is_some() && baixa && !(*id != "claude" && achar("bun").is_none());
-            json!({ "id": id, "nome": nome, "instalado": cli.is_some(), "pronto": pronto, "falta": falta,
-                    "adaptador": baixa, "versao": versao, "esperada": versao_esperada(id), "desatualizado": desatualizado,
-                    "preparavel": pode && (!pronto || desatualizado) })
+            let versao = if tem_cli && tem_adaptador { versao_adaptador(id) } else { None };
+            let logado = if tem_cli { parece_logado(id) } else { false };
+            montar_situacao(id, nome_agente, tem_cli, tem_adaptador, versao, logado)
         })
         .collect()
 }
@@ -268,7 +625,7 @@ pub fn lancamento(id: &str, yolo: bool, cwd: &Path) -> Result<Lancamento, String
             if !a.is_file() {
                 return Err("o adaptador do Codex ainda não foi baixado: use o botão Baixar agora, logo acima da caixa de escrever".into());
             }
-            let bun = achar("bun").ok_or("o adaptador do Codex roda pelo Bun, que não está instalado")?;
+            let bun = achar_bun().ok_or("o componente interno do Codex ainda não foi baixado: use o botão Baixar agora, logo acima da caixa de escrever")?;
             env.push(("CODEX_PATH".into(), cli.to_string_lossy().into_owned()));
             if yolo {
                 env.push(("INITIAL_AGENT_MODE".into(), "agent-full-access".into()));
@@ -285,7 +642,7 @@ pub fn lancamento(id: &str, yolo: bool, cwd: &Path) -> Result<Lancamento, String
             if !a.is_file() {
                 return Err("o adaptador do pi ainda não foi baixado: use o botão Baixar agora, logo acima da caixa de escrever".into());
             }
-            let bun = achar("bun").ok_or("o adaptador do pi roda pelo Bun, que não está instalado")?;
+            let bun = achar_bun().ok_or("o componente interno do pi ainda não foi baixado: use o botão Baixar agora, logo acima da caixa de escrever")?;
             // o pi-acp chama o `pi` instalado
             env.push(("PI_ACP_PI_COMMAND".into(), cli.to_string_lossy().into_owned()));
             (bun, vec![a.to_string_lossy().into_owned()])
@@ -338,10 +695,9 @@ fn rodar(c: &mut std::process::Command, o_que: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Baixa o adaptador do agente (bloqueia; rodar fora do runtime). O do Claude vem do release oficial no GitHub
-/// (curl + tar, que o Windows 11 também tem); o do Codex, do npm pelo Bun, sem as dependências opcionais (que trariam
-/// outra cópia do Codex: usamos a instalada).
-pub fn preparar(id: &str) -> Result<(), String> {
+/// Baixa o adaptador do agente (bloqueia; rodar fora do runtime), informando progresso em português.
+/// Para adaptadores que precisam de Bun (Codex e pi), baixa o Bun gerenciado automaticamente se não houver na máquina.
+pub fn preparar_com_progresso(id: &str, progresso: &mut dyn FnMut(&str)) -> Result<(), String> {
     match id {
         "claude" => {
             let alvo = match (std::env::consts::OS, std::env::consts::ARCH) {
@@ -361,7 +717,12 @@ pub fn preparar(id: &str) -> Result<(), String> {
             let arquivo = temp.join(format!("pacote.{}", if alvo.ends_with(".zip") { "zip" } else { "tar.gz" }));
             let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
             let r = (|| {
-                rodar(std::process::Command::new(curl).args(["-fsSL", "--retry", "2", "-o"]).arg(&arquivo).arg(&url), "baixar o adaptador do Claude")?;
+                progresso("Baixando adaptador do Claude Code…");
+                rodar(
+                    std::process::Command::new(curl).args(["-fsSL", "--connect-timeout", "20", "--retry", "2", "-o"]).arg(&arquivo).arg(&url),
+                    "baixar o adaptador do Claude",
+                )?;
+                progresso("Descompactando adaptador do Claude Code…");
                 let tar = if cfg!(windows) { "tar.exe" } else { "tar" };
                 rodar(std::process::Command::new(tar).arg("-xf").arg(&arquivo).arg("-C").arg(&temp), "descompactar o adaptador do Claude")?;
                 let _ = std::fs::remove_file(&arquivo);
@@ -382,31 +743,107 @@ pub fn preparar(id: &str) -> Result<(), String> {
             r
         }
         "codex" => {
-            let bun = achar("bun").ok_or("o adaptador do Codex precisa do Bun (bun.sh)")?;
+            let bun = garantir_bun(progresso)?;
             let pasta = pasta_acp().join("codex");
             std::fs::create_dir_all(&pasta).map_err(|e| e.to_string())?;
             let pj = pasta.join("package.json");
             if !pj.exists() {
                 std::fs::write(&pj, r#"{ "name": "atelier-codex-acp", "private": true }"#).map_err(|e| e.to_string())?;
             }
+            progresso("Baixando adaptador do Codex…");
             rodar(
                 std::process::Command::new(bun).arg("add").arg(format!("@agentclientprotocol/codex-acp@{CODEX_ACP_VERSAO}")).args(["--omit", "optional"]).current_dir(&pasta),
                 "baixar o adaptador do Codex",
             )
         }
         "pi" => {
-            let bun = achar("bun").ok_or("o adaptador do pi precisa do Bun (bun.sh)")?;
+            let bun = garantir_bun(progresso)?;
             let pasta = pasta_acp().join("pi");
             std::fs::create_dir_all(&pasta).map_err(|e| e.to_string())?;
             let pj = pasta.join("package.json");
             if !pj.exists() {
                 std::fs::write(&pj, r#"{ "name": "atelier-pi-acp", "private": true }"#).map_err(|e| e.to_string())?;
             }
+            progresso("Baixando adaptador do pi…");
             rodar(std::process::Command::new(bun).arg("add").arg(format!("pi-acp@{PI_ACP_VERSAO}")).current_dir(&pasta), "baixar o adaptador do pi")
         }
         _ if AGENTES.iter().any(|a| a.0 == id) => Ok(()),
         _ => Err(format!("agente desconhecido: {id}")),
     }
+}
+
+pub fn preparar(id: &str) -> Result<(), String> {
+    preparar_com_progresso(id, &mut |_| {})
+}
+
+/// Instala o CLI do agente (usando o Bun gerenciado quando precisar de runtime JS) e, se o agente usa adaptador ACP,
+/// baixa o adaptador em seguida.
+pub fn instalar_com_progresso(id: &str, progresso: &mut dyn FnMut(&str)) -> Result<(), String> {
+    if !AGENTES.iter().any(|a| a.0 == id) {
+        return Err(format!("agente desconhecido: {id}"));
+    }
+    if cli(id).is_none() {
+        let pacote_npm = match id {
+            "claude" => Some("@anthropic-ai/claude-code"),
+            "codex" => Some("@openai/codex"),
+            "gemini" => Some("@google/gemini-cli"),
+            "copilot" => Some("@github/copilot"),
+            "pi" => Some("@earendil-works/pi-coding-agent"),
+            "opencode" if cfg!(windows) => Some("opencode-ai"),
+            _ => None,
+        };
+        if let Some(pkg) = pacote_npm {
+            let bun = garantir_bun(progresso)?;
+            progresso(&format!("Instalando {}…", nome(id)));
+            rodar(
+                std::process::Command::new(&bun).args(["add", "-g", pkg]),
+                &format!("instalar {}", nome(id)),
+            )
+            .map_err(|e| {
+                format!(
+                    "Não foi possível instalar o {}. Verifique sua conexão com a internet e tente novamente. ({e})",
+                    nome(id)
+                )
+            })?;
+        } else if id == "opencode" {
+            progresso("Instalando OpenCode…");
+            rodar(
+                std::process::Command::new("sh").args(["-c", "curl -fsSL https://opencode.ai/install | bash"]),
+                "instalar OpenCode",
+            )
+            .map_err(|e| format!("Não foi possível instalar o OpenCode. Verifique sua conexão e tente novamente. ({e})"))?;
+        } else if id == "kiro" && !cfg!(windows) {
+            progresso("Instalando Kiro CLI…");
+            rodar(
+                std::process::Command::new("sh").args(["-c", "curl -fsSL https://cli.kiro.dev/install | bash"]),
+                "instalar Kiro CLI",
+            )
+            .map_err(|e| format!("Não foi possível instalar o Kiro CLI. Verifique sua conexão e tente novamente. ({e})"))?;
+        } else {
+            return Err(format!("O {} não tem instalador automático nesta máquina.", nome(id)));
+        }
+
+        if cli(id).is_none() {
+            return Err(format!(
+                "A instalação do {} terminou, mas o executável não foi encontrado. Tente reiniciar o atelier.",
+                nome(id)
+            ));
+        }
+    }
+
+    // Se o agente usa adaptador ACP e ele ainda não está pronto, já baixa na sequência
+    let precisa_adaptador = match id {
+        "claude" => !adaptador_claude().is_file(),
+        "codex" => !adaptador_codex().is_file(),
+        "pi" => !adaptador_pi().is_file(),
+        _ => false,
+    };
+    if precisa_adaptador {
+        preparar_com_progresso(id, progresso)?;
+    }
+
+    progresso(&format!("{} pronto!", nome(id)));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -473,5 +910,119 @@ mod testes {
         assert_eq!(versao_adaptador_em(&base, "claude").as_deref(), Some("0.117.1"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn artefato_bun_plataformas_suportadas() {
+        let lx64 = artefato_bun("linux", "x86_64").expect("linux x64");
+        assert_eq!(lx64.arquivo, "bun-linux-x64.zip");
+        assert!(lx64.url.contains(&format!("bun-v{BUN_VERSAO}/bun-linux-x64.zip")));
+        assert_eq!(lx64.sha256.len(), 64);
+
+        let larm = artefato_bun("linux", "aarch64").expect("linux aarch64");
+        assert_eq!(larm.arquivo, "bun-linux-aarch64.zip");
+        assert!(larm.url.contains(&format!("bun-v{BUN_VERSAO}/bun-linux-aarch64.zip")));
+        assert_eq!(larm.sha256.len(), 64);
+
+        let win = artefato_bun("windows", "x86_64").expect("windows x64");
+        assert_eq!(win.arquivo, "bun-windows-x64.zip");
+        assert!(win.url.contains(&format!("bun-v{BUN_VERSAO}/bun-windows-x64.zip")));
+        assert_eq!(win.sha256.len(), 64);
+
+        assert_ne!(lx64.sha256, larm.sha256);
+        assert_ne!(lx64.sha256, win.sha256);
+        assert!(artefato_bun("freebsd", "x86_64").is_none());
+    }
+
+    fn criar_zip_bun_teste(caminho: &Path, conteudo: &[u8]) {
+        use std::io::Write;
+        let arq = std::fs::File::create(caminho).unwrap();
+        let mut z = zip::ZipWriter::new(arq);
+        let opts = zip::write::SimpleFileOptions::default();
+        z.start_file(format!("bun-linux-x64/{}", exe("bun")), opts).unwrap();
+        z.write_all(conteudo).unwrap();
+        z.finish().unwrap();
+    }
+
+    #[test]
+    fn verificar_sha256_e_instalacao_atomica_do_bun() {
+        let base = pasta_temp("bun-sha");
+        let zip_ok = base.join("bun-ok.zip");
+        criar_zip_bun_teste(&zip_ok, b"#!/bin/sh\necho bun-fake\n");
+        let hash_real = sha256_arquivo(&zip_ok).unwrap();
+
+        // 1) SHA-256 inválido ou arquivo truncado é rejeitado e NÃO deixa lixo no destino final
+        let destino_falha = base.join("ferramentas").join("bun-falha");
+        let err = instalar_bun_de_zip(&zip_ok, "0000000000000000000000000000000000000000000000000000000000000000", &destino_falha).unwrap_err();
+        assert!(err.contains("SHA-256"), "erro inesperado: {err}");
+        assert!(!destino_falha.exists(), "destino final não deve existir após falha de SHA-256");
+
+        let zip_truncado = base.join("bun-truncado.zip");
+        let bytes = std::fs::read(&zip_ok).unwrap();
+        std::fs::write(&zip_truncado, &bytes[..bytes.len() / 2]).unwrap();
+        let err_trunc = instalar_bun_de_zip(&zip_truncado, &hash_real, &destino_falha).unwrap_err();
+        assert!(err_trunc.contains("SHA-256"), "erro inesperado no truncado: {err_trunc}");
+        assert!(!destino_falha.exists(), "destino final não deve existir após zip truncado");
+
+        // 2) SHA-256 válido extrai e move atomicamente para o destino final
+        let destino_ok = base.join("ferramentas").join("bun-ok");
+        let bin = instalar_bun_de_zip(&zip_ok, &hash_real, &destino_ok).unwrap();
+        assert!(bin.is_file());
+        assert_eq!(bin, destino_ok.join(exe("bun")));
+        assert_eq!(std::fs::read_to_string(destino_ok.join("VERSAO")).unwrap().trim(), BUN_VERSAO);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn deteccao_bun_gerenciado_antes_de_falhar() {
+        let base = pasta_temp("bun-deteccao");
+        let pasta_gerenciada = base.join("ferramentas").join("bun");
+        std::fs::create_dir_all(&pasta_gerenciada).unwrap();
+
+        // Sem Bun no sistema e sem Bun gerenciado -> None
+        assert!(achar_bun_com(None, &pasta_gerenciada).is_none());
+
+        // Com Bun gerenciado na pasta do atelier -> encontra antes de falhar
+        let bin_gerenciado = pasta_gerenciada.join(exe("bun"));
+        std::fs::write(&bin_gerenciado, b"bun").unwrap();
+        assert_eq!(achar_bun_com(None, &pasta_gerenciada), Some(bin_gerenciado.clone()));
+
+        // Com Bun no sistema -> usa o do sistema
+        let bin_sistema = base.join("sys-bun");
+        assert_eq!(achar_bun_com(Some(bin_sistema.clone()), &pasta_gerenciada), Some(bin_sistema));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn metadados_de_acao_para_seletor_e_aviso() {
+        // 1) Sem CLI -> acao = "instalar", instalavel = true, nunca pede Bun
+        let s_instalar = montar_situacao("codex", "Codex", false, false, None, false);
+        assert_eq!(s_instalar["acao"], "instalar");
+        assert_eq!(s_instalar["pronto"], false);
+        assert_eq!(s_instalar["instalavel"], true);
+        assert!(!s_instalar["falta"].as_str().unwrap().contains("bun.sh"));
+
+        // 2) Com CLI mas sem adaptador -> acao = "preparar", preparavel = true (sem exigir Bun prévio)
+        let s_prep = montar_situacao("codex", "Codex", true, false, None, true);
+        assert_eq!(s_prep["acao"], "preparar");
+        assert_eq!(s_prep["pronto"], false);
+        assert_eq!(s_prep["preparavel"], true);
+        assert!(!s_prep["falta"].as_str().unwrap().contains("bun.sh"));
+
+        // 3) Com CLI e adaptador, mas sem login detectado -> acao = "login", pronto = true (não-bloqueante), precisa_login = true
+        let s_login = montar_situacao("codex", "Codex", true, true, Some(CODEX_ACP_VERSAO.into()), false);
+        assert_eq!(s_login["acao"], "login");
+        assert_eq!(s_login["pronto"], true);
+        assert_eq!(s_login["precisa_login"], true);
+        assert_eq!(s_login["comando_login"], "codex login");
+
+        // 4) Tudo certo -> acao = "pronto", pronto = true
+        let s_pronto = montar_situacao("codex", "Codex", true, true, Some(CODEX_ACP_VERSAO.into()), true);
+        assert_eq!(s_pronto["acao"], "pronto");
+        assert_eq!(s_pronto["pronto"], true);
+        assert_eq!(s_pronto["precisa_login"], false);
+        assert!(s_pronto["falta"].is_null());
     }
 }

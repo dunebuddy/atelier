@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Check, ChevronDown, ChevronRight, FastForward, SlidersHorizontal, Sparkles } from "lucide-react";
 import { nomeDo, type AgenteId } from "./agentes";
+import { Seletor } from "../Seletor";
 
 // ---------- o que o agente anuncia ----------
 
@@ -279,10 +280,10 @@ export function SeletorModelo({ agente, estado, opcao, aoFechar }: { agente: Age
               ))}
               {listas.map((l) => (
                 <label key={l.config} className="cvm-lista">{l.nome}
-                  <select value={l.atual} onChange={(e) => mudar(l.config, e.target.value)}>
+                  <Seletor value={l.atual} aoMudar={(v) => mudar(l.config, v)}>
                     {!l.lista.some((v) => v.valor === l.atual) && <option value={l.atual} disabled>Escolher…</option>}
                     {l.lista.map((v) => <option key={v.valor} value={v.valor}>{v.nome}</option>)}
-                  </select>
+                  </Seletor>
                 </label>
               ))}
             </div>

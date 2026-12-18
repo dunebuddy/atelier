@@ -204,6 +204,7 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/itens/{id}/arquivos", get(arquivos_do_item).post(trazer_arquivos))
         .route("/api/abrir-arquivo", post(abrir_arquivo))
         .route("/api/abrir-url", post(abrir_url))
+        .route("/api/site/verificar", get(verificar_site))
         .route("/api/explorar", get(crate::explorador::explorar))
         .route("/api/arquivo", get(crate::explorador::arquivo).put(crate::explorador::salvar))
         .route("/api/arquivo/miniatura", get(crate::explorador::miniatura))
@@ -226,12 +227,14 @@ pub fn rotas(banco: Banco) -> Router {
         )
         .route("/api/conversas/agentes", get(crate::conversa::agentes_situacao))
         .route("/api/conversas/agentes/{id}/preparar", post(crate::conversa::preparar))
+        .route("/api/conversas/agentes/{id}/instalar", post(crate::conversa::instalar))
         .route("/api/conversas/codex/guardar-bancos", post(crate::conversa::guardar_bancos_codex))
         .route("/api/conversas/importaveis", get(crate::conversa::importaveis))
         .route("/api/conversas/importar", post(crate::conversa::importar))
         .route("/api/conversas/{id}", patch(crate::conversa::mudar).delete(crate::conversa::apagar))
         .route("/api/conversas/{id}/markdown", get(crate::conversa::markdown))
         .route("/api/conversas/{id}/encerrar", post(crate::conversa::encerrar))
+        .route("/api/conversas/{id}/aba-fechada", post(crate::conversa::aba_fechada))
         .route("/api/conversas/{id}/ramo", post(crate::conversa::ramo))
         .route("/api/conversas/{id}/mencoes", get(crate::conversa::mencoes))
         .route("/api/conversas/{id}/ferramenta", post(crate::conversa::ferramenta))
@@ -871,6 +874,18 @@ async fn abrir_url(Json(d): Json<Value>) -> R {
     Ok(Json(json!({ "ok": true })))
 }
 
+/// Aba de site: o endereço proíbe ser aberto num `<iframe>`? (`site.rs`; erro de rede nunca bloqueia)
+async fn verificar_site(Query(q): Query<std::collections::HashMap<String, String>>) -> R {
+    let url = q.get("url").map(|u| u.trim().to_string()).unwrap_or_default();
+    if !crate::site::url_valida(&url) {
+        return Err(Erro::Invalido("só verifico endereço http ou https".into()));
+    }
+    let r = tokio::task::spawn_blocking(move || crate::site::verificar(&url))
+        .await
+        .unwrap_or_else(|_| json!({ "bloqueado": false, "motivo": null, "url_final": null }));
+    Ok(Json(r))
+}
+
 /// Cria a pasta de trabalho do item dentro da bancada aberta.
 async fn criar_pasta(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     let banc = b.bancada_ativa().ok_or(Erro::Invalido("nenhuma bancada aberta".into()))?;
@@ -1220,7 +1235,7 @@ async fn tela(State(b): State<Banco>, Json(d): Json<Value>) -> R {
                 None => banc()?.caminho,
             };
             let p = std::path::Path::new(&pasta);
-            // app = claude|codex|deepseek: abre o agente com janela própria na pasta, em vez do Explorer
+            // app = claude|codex|deepseek|cursor|goose|opencode: abre o agente com janela própria na pasta, em vez do Explorer
             if let Some(app) = txt("app") {
                 let foi = crate::apps::abrir(&app, p).map_err(Erro::Invalido)?;
                 return Ok(Json(json!({ "ok": true, "pasta": pasta, "app": app, "pasta_foi_junto": foi })));

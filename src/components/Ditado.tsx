@@ -12,6 +12,7 @@ import { notificar } from "../notificacoes";
 import { avisar, falhou } from "../ui";
 import "../ditado.css";
 import { anotar } from "../telemetria";
+import { Seletor } from "./Seletor";
 
 export { encaixarDitado };
 
@@ -766,9 +767,9 @@ export function SecaoDitado() {
       </p>
       <label className="ditado-tempo">
         Descarregar
-        <select className="campo" value={D.minutosParaDescarregar()} onChange={(e) => D.mudarMinutos(Number(e.target.value))}>
+        <Seletor className="campo" value={D.minutosParaDescarregar()} aoMudar={(v) => D.mudarMinutos(Number(v))}>
           {TEMPOS.map(([n, nome]) => <option key={n} value={n}>{nome}</option>)}
-        </select>
+        </Seletor>
         {D.minutosParaDescarregar() >= 0 && "sem uso"}
       </label>
       {carregado && <button className="btn" style={{ marginTop: 10 }} disabled={D.ditandoAgora()} title={D.ditandoAgora() ? "Espere o ditado terminar" : undefined} onClick={D.descarregar}>Descarregar agora</button>}

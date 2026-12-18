@@ -7,6 +7,7 @@ pub mod aplicador;
 pub mod identidade;
 pub mod log;
 pub mod migracao;
+pub mod simulador;
 pub mod tradutor;
 
 pub use aplicador::{ResultadoAplicacao, aplicar_op_remota};

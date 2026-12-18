@@ -1885,7 +1885,11 @@ mod testes_bancada_nova {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let b = crate::bancada::Bancada { nome: "ponty".into(), caminho: dir.to_string_lossy().to_string() };
-        let conn = crate::db::abrir(&crate::bancada::banco_da(&b.caminho)).unwrap();
+        let dev = crate::sync::DeviceLocal::para_teste(
+            "teste-api-bancada",
+            crate::sync::identidade::os_normalizado(),
+        );
+        let conn = crate::db::abrir_com_device(&crate::bancada::banco_da(&b.caminho), &dev).unwrap();
         let id = super::documento_da_bancada(&conn, &b).unwrap();
         let it = crate::db::ler_item(&conn, id).unwrap();
         assert_eq!(it.titulo, "ponty");

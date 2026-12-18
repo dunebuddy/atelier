@@ -1,9 +1,93 @@
 //! As conversas no banco da bancada: a linha de cada conversa e os eventos normalizados dela.
 
 use crate::db::{self, Erro, Res};
+use crate::sync::identidade::{Autor, DeviceLocal, device_de_hlc as device_de_hlc_str};
+use crate::sync::log::{self as sync_log, ChaveLocal};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use uuid::Uuid;
+
+/// Guard RAII de transação SQLite: usa `BEGIN IMMEDIATE` quando fora de transação (respeitando
+/// `busy_timeout` sem deadlock de promoção SHARED→RESERVED) e `SAVEPOINT` quando já existe transação aberta.
+pub(crate) struct SavepointGuard<'a> {
+    conn: &'a Connection,
+    nome: Option<String>,
+    ativo: bool,
+}
+
+impl<'a> SavepointGuard<'a> {
+    pub(crate) fn iniciar(conn: &'a Connection) -> Res<Self> {
+        if conn.is_autocommit() {
+            conn.execute_batch("BEGIN IMMEDIATE;")?;
+            Ok(Self { conn, nome: None, ativo: true })
+        } else {
+            static CONTADOR: AtomicU64 = AtomicU64::new(1);
+            let id = CONTADOR.fetch_add(1, Ordering::Relaxed);
+            let nome = format!("sp_conv_{id}");
+            conn.execute_batch(&format!("SAVEPOINT {nome};"))?;
+            Ok(Self { conn, nome: Some(nome), ativo: true })
+        }
+    }
+
+    pub(crate) fn commit(mut self) -> Res<()> {
+        match &self.nome {
+            None => self.conn.execute_batch("COMMIT;")?,
+            Some(nome) => self.conn.execute_batch(&format!("RELEASE SAVEPOINT {nome};"))?,
+        }
+        self.ativo = false;
+        Ok(())
+    }
+}
+
+impl Drop for SavepointGuard<'_> {
+    fn drop(&mut self) {
+        if self.ativo {
+            match &self.nome {
+                None => {
+                    let _ = self.conn.execute_batch("ROLLBACK;");
+                }
+                Some(nome) => {
+                    let _ = self.conn.execute_batch(&format!(
+                        "ROLLBACK TO SAVEPOINT {nome}; RELEASE SAVEPOINT {nome};"
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn device_de_hlc_opt(hlc: &str) -> Option<&str> {
+    let d = device_de_hlc_str(hlc);
+    (!d.is_empty()).then_some(d)
+}
+
+/// Remove a chave transitória `"importar"` de `conversas.estado` para comparar apenas o estado sincronizável.
+fn estado_sincronizavel(v: &Value) -> Value {
+    let Some(obj) = v.as_object() else {
+        return v.clone();
+    };
+    let mut limpo = obj.clone();
+    limpo.remove("importar");
+    Value::Object(limpo)
+}
+
+/// Devolve o `uuid` persistido da conversa `id` (gerando e salvando um se ainda estiver vazio).
+pub fn uuid_da_conversa(conn: &Connection, id: i64) -> Res<String> {
+    let atual: Option<Option<String>> = conn
+        .query_row("SELECT uuid FROM conversas WHERE id = ?1", [id], |r| r.get(0))
+        .optional()?;
+    match atual {
+        None => Err(Erro::NaoEncontrado(format!("conversa {id}"))),
+        Some(Some(u)) if !u.trim().is_empty() => Ok(u),
+        Some(_) => {
+            let novo = Uuid::new_v4().to_string();
+            conn.execute("UPDATE conversas SET uuid = ?1 WHERE id = ?2", params![novo, id])?;
+            Ok(novo)
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Linha {
@@ -55,13 +139,58 @@ fn da_linha(r: &rusqlite::Row) -> rusqlite::Result<Linha> {
     })
 }
 
+/// Garante que o item referenciado por `item_id` possua `uuid` antes de serializar a conversa em `sync_ops`.
+fn garantir_uuid_item(conn: &Connection, item_id: Option<i64>) -> Res<()> {
+    if let Some(iid) = item_id {
+        let novo = Uuid::new_v4().to_string();
+        conn.execute(
+            "UPDATE itens SET uuid = ?1 WHERE id = ?2 AND (uuid IS NULL OR uuid = '')",
+            params![novo, iid],
+        )?;
+    }
+    Ok(())
+}
+
 pub fn criar(conn: &Connection, item_id: Option<i64>, agente: &str, cwd: Option<&str>, titulo: &str, estado: &Value) -> Res<i64> {
+    let (device, bancada_dir) = db::contexto_sync(conn)?;
+    let autor = Autor::humano_local(&device);
+    let autor_json = serde_json::to_string(&autor)
+        .map_err(|e| Erro::Invalido(format!("erro ao serializar autor: {e}")))?;
+    let uuid = Uuid::new_v4().to_string();
     let agora = db::agora();
+    let sp = SavepointGuard::iniciar(conn)?;
+    garantir_uuid_item(conn, item_id)?;
     conn.execute(
-        "INSERT INTO conversas (item_id, titulo, agente, cwd, estado, criada_em, atualizada_em) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        params![item_id, titulo, agente, cwd, estado.to_string(), agora, agora],
+        "INSERT INTO conversas \
+         (item_id, titulo, agente, cwd, estado, criada_em, atualizada_em, uuid, autor_json, mandatario_device_id, ultimo_os) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            item_id,
+            titulo,
+            agente,
+            cwd,
+            estado.to_string(),
+            agora,
+            agora,
+            uuid,
+            autor_json,
+            device.device_id,
+            device.os,
+        ],
     )?;
-    Ok(conn.last_insert_rowid())
+    let id = conn.last_insert_rowid();
+    sync_log::registrar_upsert(
+        conn,
+        "conversas",
+        ChaveLocal::Id(id),
+        None,
+        None,
+        &device,
+        &autor,
+        bancada_dir.as_deref(),
+    )?;
+    sp.commit()?;
+    Ok(id)
 }
 
 pub fn ler(conn: &Connection, id: i64) -> Res<Linha> {
@@ -71,6 +200,47 @@ pub fn ler(conn: &Connection, id: i64) -> Res<Linha> {
 }
 
 pub fn gravar(conn: &Connection, l: &Linha) -> Res<()> {
+    let (device, bancada_dir) = db::contexto_sync(conn)?;
+    let autor = Autor::humano_local(&device);
+    let sp = SavepointGuard::iniciar(conn)?;
+    garantir_uuid_item(conn, l.item_id)?;
+    let anterior: Option<(
+        Option<i64>,
+        String,
+        i64,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        i64,
+        String,
+        String,
+        i64,
+        String,
+    )> = conn
+        .query_row(
+            "SELECT item_id, titulo, titulo_manual, agente, sessao, sessao_agente, cwd, yolo, \
+                    estado, atualizada_em, arquivada, hlc \
+             FROM conversas WHERE id = ?1",
+            [l.id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                ))
+            },
+        )
+        .optional()?;
     conn.execute(
         "UPDATE conversas SET item_id = ?, titulo = ?, titulo_manual = ?, agente = ?, sessao = ?, sessao_agente = ?, cwd = ?, yolo = ?, \
          estado = ?, atualizada_em = ?, arquivada = ? WHERE id = ?",
@@ -79,16 +249,122 @@ pub fn gravar(conn: &Connection, l: &Linha) -> Res<()> {
             l.estado.to_string(), l.atualizada_em, l.arquivada as i64, l.id
         ],
     )?;
+
+    // M5: não emite sync_ops quando mudaram apenas campos estritamente locais (sessao, sessao_agente, cwd, yolo)
+    // ou quando nenhum campo sincronizável mudou.
+    let (deve_emitir_sync, hlc_anterior) = match anterior {
+        Some((
+            item_ant,
+            tit_ant,
+            tit_man_ant,
+            ag_ant,
+            ses_ant,
+            ses_ag_ant,
+            cwd_ant,
+            yolo_ant,
+            est_ant_str,
+            atu_ant,
+            arq_ant,
+            hlc_ant,
+        )) => {
+            let est_ant: Value = serde_json::from_str(&est_ant_str).unwrap_or_else(|_| json!({}));
+            let mudou_conteudo = item_ant != l.item_id
+                || tit_ant != l.titulo
+                || (tit_man_ant != 0) != l.titulo_manual
+                || ag_ant != l.agente
+                || estado_sincronizavel(&est_ant) != estado_sincronizavel(&l.estado)
+                || (arq_ant != 0) != l.arquivada;
+            let mudou_local = ses_ant != l.sessao
+                || ses_ag_ant != l.sessao_agente
+                || cwd_ant != l.cwd
+                || (yolo_ant != 0) != l.yolo;
+            let mudou_atu = atu_ant != l.atualizada_em;
+            let emitir = mudou_conteudo || (!mudou_local && mudou_atu);
+            (emitir, Some(hlc_ant))
+        }
+        None => (false, None),
+    };
+
+    if deve_emitir_sync {
+        let hlc_ant = hlc_anterior.as_deref().filter(|s| !s.trim().is_empty());
+        let dev_ant = hlc_ant.and_then(device_de_hlc_opt);
+        sync_log::registrar_upsert(
+            conn,
+            "conversas",
+            ChaveLocal::Id(l.id),
+            hlc_ant,
+            dev_ant,
+            &device,
+            &autor,
+            bancada_dir.as_deref(),
+        )?;
+    }
+    sp.commit()?;
     Ok(())
 }
 
-/// Apaga a conversa e os trabalhos que ela passou. Devolve os IDs apagados (filhas e a própria).
+/// Apaga a conversa e os trabalhos que ela passou, emitindo tombstones em `sync_ops` na mesma transação.
+/// Devolve os IDs apagados (filhas e a própria).
 pub fn apagar(conn: &Connection, id: i64) -> Res<Vec<i64>> {
+    let (device, _) = db::contexto_sync(conn)?;
+    let autor = Autor::humano_local(&device);
+    let sp = SavepointGuard::iniciar(conn)?;
+    let apagados = apagar_interno(conn, id, &device, &autor)?;
+    sp.commit()?;
+    Ok(apagados)
+}
+
+fn apagar_interno(conn: &Connection, id: i64, device: &DeviceLocal, autor: &Autor) -> Res<Vec<i64>> {
     let mut apagados = vec![];
-    let filhas: Vec<i64> = conn.prepare("SELECT id FROM conversas WHERE pai_id = ?")?.query_map([id], |r| r.get(0))?.filter_map(|x| x.ok()).collect();
+    let filhas: Vec<i64> = conn
+        .prepare("SELECT id FROM conversas WHERE pai_id = ?")?
+        .query_map([id], |r| r.get(0))?
+        .filter_map(|x| x.ok())
+        .collect();
     for f in filhas {
-        apagados.extend(apagar(conn, f)?);
+        apagados.extend(apagar_interno(conn, f, device, autor)?);
     }
+
+    // Emite tombstones antes dos DELETEs na mesma transação
+    let tarefas_alvo: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT uuid, hlc FROM conversa_tarefas \
+             WHERE (pai_id = ?1 OR conversa_id = ?1) AND uuid IS NOT NULL AND uuid != ''",
+        )?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .filter_map(|x| x.ok())
+        .collect();
+    for (uuid, hlc) in tarefas_alvo {
+        let hlc_ant = (!hlc.trim().is_empty()).then_some(hlc.as_str());
+        let dev_ant = hlc_ant.and_then(device_de_hlc_opt);
+        sync_log::registrar_tombstone(conn, "conversa_tarefas", &uuid, hlc_ant, dev_ant, device, autor)?;
+    }
+
+    let eventos_alvo: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT evento_uuid, hlc FROM conversa_eventos \
+             WHERE conversa_id = ?1 AND evento_uuid IS NOT NULL AND evento_uuid != ''",
+        )?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .filter_map(|x| x.ok())
+        .collect();
+    for (ev_uuid, hlc) in eventos_alvo {
+        let hlc_ant = (!hlc.trim().is_empty()).then_some(hlc.as_str());
+        let dev_ant = hlc_ant.and_then(device_de_hlc_opt);
+        sync_log::registrar_tombstone(conn, "conversa_eventos", &ev_uuid, hlc_ant, dev_ant, device, autor)?;
+    }
+
+    let conv_alvo: Option<(Option<String>, String)> = conn
+        .query_row("SELECT uuid, hlc FROM conversas WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    if let Some((Some(uuid), hlc)) = conv_alvo {
+        if !uuid.trim().is_empty() {
+            let hlc_ant = (!hlc.trim().is_empty()).then_some(hlc.as_str());
+            let dev_ant = hlc_ant.and_then(device_de_hlc_opt);
+            sync_log::registrar_tombstone(conn, "conversas", &uuid, hlc_ant, dev_ant, device, autor)?;
+        }
+    }
+
     conn.execute("DELETE FROM conversa_tarefas WHERE pai_id = ?1 OR conversa_id = ?1", [id])?;
     conn.execute("DELETE FROM conversa_eventos WHERE conversa_id = ?", [id])?;
     conn.execute("DELETE FROM conversas WHERE id = ?", [id])?;
@@ -96,26 +372,74 @@ pub fn apagar(conn: &Connection, id: i64) -> Res<Vec<i64>> {
     Ok(apagados)
 }
 
-/// Apaga a conversa (e suas tarefas filhas) do banco e limpa as pastas `<bancada>/conversas/<id>/`
-/// no disco, preservando arquivos que ainda sejam referenciados em documentos ou outras conversas.
+/// Coleta as chaves de pasta (`<conversa_uuid>` e fallback legado `<id>`) de uma conversa e suas filhas
+/// antes que sejam removidas do banco.
+fn coletar_chaves_pasta_arvore(conn: &Connection, id: i64, out: &mut Vec<String>) {
+    if let Ok(mut st) = conn.prepare("SELECT id FROM conversas WHERE pai_id = ?") {
+        if let Ok(rows) = st.query_map([id], |r| r.get::<_, i64>(0)) {
+            let filhas: Vec<i64> = rows.filter_map(|x| x.ok()).collect();
+            for f in filhas {
+                coletar_chaves_pasta_arvore(conn, f, out);
+            }
+        }
+    }
+    if let Ok(Some(Some(uuid))) = conn
+        .query_row("SELECT uuid FROM conversas WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0))
+        .optional()
+    {
+        if !uuid.trim().is_empty() {
+            out.push(uuid);
+        }
+    }
+    if id > 0 {
+        out.push(id.to_string());
+    }
+}
+
+/// Apaga a conversa (e suas tarefas filhas) do banco e limpa as pastas `<bancada>/conversas/<conversa_uuid>/`
+/// (e fallback legado `<id>/`) no disco, preservando arquivos que ainda sejam referenciados em documentos ou outras conversas.
 pub fn apagar_e_limpar(bancada: &str, conn: &Connection, id: i64) -> Res<()> {
-    let ids = apagar(conn, id)?;
-    limpar_pastas(bancada, conn, &ids);
+    let mut chaves = vec![];
+    coletar_chaves_pasta_arvore(conn, id, &mut chaves);
+    let _ids = apagar(conn, id)?;
+    limpar_pastas_chaves(bancada, conn, &chaves);
     Ok(())
 }
 
-/// Limpa `<bancada>/conversas/<id>/` para cada conversa em `ids`, preservando arquivos ainda
-/// referenciados em documentos (`itens`, `notas`, arquivos `.md` em `<bancada>/itens/`) ou em
-/// outras conversas (`conversas`, `conversa_eventos`, `conversa_tarefas`).
+/// Limpa `<bancada>/conversas/<conversa_uuid>/` (e fallback legado `<id>/`) para cada conversa em `ids`,
+/// preservando arquivos ainda referenciados em documentos (`itens`, `notas`, arquivos `.md` em `<bancada>/itens/`)
+/// ou em outras conversas (`conversas`, `conversa_eventos`, `conversa_tarefas`).
 pub fn limpar_pastas(bancada: &str, conn: &Connection, ids: &[i64]) {
-    let mut alvos: Vec<(i64, PathBuf, Vec<(PathBuf, String)>)> = vec![];
+    let mut chaves = vec![];
     for &id in ids {
-        let Some(pasta) = pasta_da_conversa_segura(bancada, id) else { continue };
+        if let Ok(Some(Some(uuid))) = conn
+            .query_row("SELECT uuid FROM conversas WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0))
+            .optional()
+        {
+            if !uuid.trim().is_empty() {
+                chaves.push(uuid);
+            }
+        }
+        if id > 0 {
+            chaves.push(id.to_string());
+        }
+    }
+    limpar_pastas_chaves(bancada, conn, &chaves);
+}
+
+fn limpar_pastas_chaves(bancada: &str, conn: &Connection, chaves: &[String]) {
+    let mut alvos: Vec<(String, PathBuf, Vec<(PathBuf, String)>)> = vec![];
+    let mut vistas = std::collections::HashSet::new();
+    for chave in chaves {
+        if !vistas.insert(chave.clone()) {
+            continue;
+        }
+        let Some(pasta) = pasta_da_conversa_segura(bancada, chave) else { continue };
         let arquivos = coletar_arquivos(&pasta);
         if arquivos.is_empty() {
             let _ = std::fs::remove_dir_all(&pasta);
         } else {
-            alvos.push((id, pasta, arquivos));
+            alvos.push((chave.clone(), pasta, arquivos));
         }
     }
     if alvos.is_empty() {
@@ -123,11 +447,11 @@ pub fn limpar_pastas(bancada: &str, conn: &Connection, ids: &[i64]) {
     }
 
     let referencias = coletar_referencias(bancada, conn);
-    for (id, pasta, arquivos) in alvos {
+    for (chave, pasta, arquivos) in alvos {
         let mut manter = vec![];
         let mut apagar_arqs = vec![];
         for (caminho, rel) in arquivos {
-            let marcador = format!("conversas/{id}/{rel}").to_lowercase();
+            let marcador = format!("conversas/{chave}/{rel}").to_lowercase();
             if esta_referenciado(&marcador, &referencias) {
                 manter.push(caminho);
             } else {
@@ -145,14 +469,22 @@ pub fn limpar_pastas(bancada: &str, conn: &Connection, ids: &[i64]) {
     }
 }
 
-/// Garante que `<bancada>/conversas/<id>` existe, é um diretório real (não symlink) e está
-/// estritamente dentro de `<bancada>/conversas/`.
-fn pasta_da_conversa_segura(bancada: &str, id: i64) -> Option<PathBuf> {
-    if id <= 0 {
+/// Garante que `<bancada>/conversas/<chave>` (UUID ou ID legado) existe, é um diretório real (não symlink)
+/// e está estritamente dentro de `<bancada>/conversas/`.
+fn pasta_da_conversa_segura(bancada: &str, chave: &str) -> Option<PathBuf> {
+    let chave = chave.trim();
+    if chave.is_empty()
+        || chave == "."
+        || chave == ".."
+        || chave.contains('/')
+        || chave.contains('\\')
+        || chave.contains(':')
+        || chave.contains('\0')
+    {
         return None;
     }
     let base = Path::new(bancada).join("conversas");
-    let pasta = base.join(id.to_string());
+    let pasta = base.join(chave);
     let meta = std::fs::symlink_metadata(&pasta).ok()?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return None;
@@ -342,18 +674,124 @@ pub fn eventos(conn: &Connection, id: i64) -> Res<Vec<Value>> {
     Ok(v)
 }
 
-/// Tira da conversa os eventos de `desde` em diante (voltar a um ponto, editar uma mensagem).
+/// Tira da conversa os eventos de `desde` em diante (voltar a um ponto, editar uma mensagem)
+/// e registra a operação `cortar` em `sync_ops` na mesma transação.
 pub fn cortar(conn: &Connection, id: i64, desde: usize) -> Res<()> {
+    let (device, _) = db::contexto_sync(conn)?;
+    let autor = Autor::humano_local(&device);
+    let sp = SavepointGuard::iniciar(conn)?;
+    let geracao: i64 = conn
+        .query_row("SELECT mandatario_geracao FROM conversas WHERE id = ?1", [id], |r| r.get(0))
+        .optional()?
+        .unwrap_or(0);
     conn.execute("DELETE FROM conversa_eventos WHERE conversa_id = ? AND seq >= ?", params![id, desde as i64])?;
+    sync_log::registrar_cortar(conn, id, desde as i64, geracao, &device, &autor)?;
+    sp.commit()?;
     Ok(())
 }
 
-pub fn gravar_evento(conn: &Connection, id: i64, seq: usize, ev: &Value) -> Res<()> {
+/// Persiste um evento de conversa sem usar `INSERT OR REPLACE` (preservando `evento_uuid` existente).
+///
+/// - `emitir_sync == false`: persiste apenas no SQLite local (streaming parcial de 400ms), sem gerar `sync_ops`,
+///   mantendo `evento_uuid` preenchido no SQLite.
+/// - `emitir_sync == true`: incrementa `revisao` se for atualização e registra `upsert` em `sync_ops` na mesma transação.
+pub fn gravar_evento_com_sync(conn: &Connection, id: i64, seq: usize, ev: &Value, emitir_sync: bool) -> Res<()> {
+    let ctx = if emitir_sync {
+        let (device, bancada_dir) = db::contexto_sync(conn)?;
+        let autor = Autor::humano_local(&device);
+        Some((device, autor, bancada_dir))
+    } else {
+        None
+    };
+    let sp = SavepointGuard::iniciar(conn)?;
+    let hlc_anterior: Option<String> = conn
+        .query_row(
+            "SELECT hlc FROM conversa_eventos WHERE conversa_id = ?1 AND seq = ?2",
+            params![id, seq as i64],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let geracao: i64 = conn
+        .query_row("SELECT mandatario_geracao FROM conversas WHERE id = ?1", [id], |r| r.get(0))
+        .optional()?
+        .unwrap_or(0);
+    let novo_uuid = Uuid::new_v4().to_string();
     conn.execute(
-        "INSERT OR REPLACE INTO conversa_eventos (conversa_id, seq, tipo, dados, hora) VALUES (?, ?, ?, ?, ?)",
-        params![id, seq as i64, ev["tipo"].as_str().unwrap_or(""), ev.to_string(), ev["hora"].as_str().unwrap_or("")],
+        "INSERT INTO conversa_eventos \
+         (conversa_id, seq, tipo, dados, hora, evento_uuid, mandatario_geracao, revisao) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1) \
+         ON CONFLICT(conversa_id, seq) DO UPDATE SET \
+             tipo = excluded.tipo, \
+             dados = excluded.dados, \
+             hora = excluded.hora, \
+             mandatario_geracao = excluded.mandatario_geracao, \
+             evento_uuid = CASE WHEN conversa_eventos.evento_uuid IS NULL OR conversa_eventos.evento_uuid = '' \
+                                THEN excluded.evento_uuid ELSE conversa_eventos.evento_uuid END, \
+             revisao = CASE WHEN ?8 != 0 THEN conversa_eventos.revisao + 1 ELSE conversa_eventos.revisao END",
+        params![
+            id,
+            seq as i64,
+            ev["tipo"].as_str().unwrap_or(""),
+            ev.to_string(),
+            ev["hora"].as_str().unwrap_or(""),
+            novo_uuid,
+            geracao,
+            emitir_sync as i64,
+        ],
     )?;
+    if let Some((device, autor, bancada_dir)) = ctx {
+        let hlc_ant = hlc_anterior.as_deref().filter(|s| !s.trim().is_empty());
+        let dev_ant = hlc_ant.and_then(device_de_hlc_opt);
+        sync_log::registrar_upsert(
+            conn,
+            "conversa_eventos",
+            ChaveLocal::Par(id, seq as i64),
+            hlc_ant,
+            dev_ant,
+            &device,
+            &autor,
+            bancada_dir.as_deref(),
+        )?;
+    }
+    sp.commit()?;
     Ok(())
+}
+
+/// Recuperação pós-crash (M5): fecha e emite `sync_ops` para quaisquer eventos da conversa
+/// que foram gravados durante streaming (`emitir_sync = false`) e ficaram sem `hlc` após queda.
+pub fn finalizar_eventos_pendentes_sync(conn: &Connection, conversa_id: i64) -> Res<usize> {
+    let pendentes: Vec<i64> = conn
+        .prepare(
+            "SELECT seq FROM conversa_eventos \
+             WHERE conversa_id = ?1 AND (hlc = '' OR hlc IS NULL) \
+             ORDER BY seq",
+        )?
+        .query_map([conversa_id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    if pendentes.is_empty() {
+        return Ok(0);
+    }
+    let (device, bancada_dir) = db::contexto_sync(conn)?;
+    let autor = Autor::humano_local(&device);
+    let sp = SavepointGuard::iniciar(conn)?;
+    for seq in &pendentes {
+        sync_log::registrar_upsert(
+            conn,
+            "conversa_eventos",
+            ChaveLocal::Par(conversa_id, *seq),
+            None,
+            None,
+            &device,
+            &autor,
+            bancada_dir.as_deref(),
+        )?;
+    }
+    sp.commit()?;
+    Ok(pendentes.len())
+}
+
+pub fn gravar_evento(conn: &Connection, id: i64, seq: usize, ev: &Value) -> Res<()> {
+    gravar_evento_com_sync(conn, id, seq, ev, true)
 }
 
 /// Os documentos da família de `item` (sobe até o de cima pelas relações de um só valor, como Pai, e desce a árvore
@@ -440,4 +878,112 @@ pub fn buscar(conn: &Connection, item: Option<i64>, texto: &str) -> Res<Vec<Valu
         .filter_map(|x| x.ok())
         .collect();
     Ok(v)
+}
+
+#[cfg(test)]
+mod testes_sync {
+    use super::*;
+    use crate::sync::log as sync_log;
+
+    fn banco_mem() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        db::migrar(&c).unwrap();
+        c
+    }
+
+    #[test]
+    fn gravar_evento_preserva_uuid_e_incrementa_revisao_sem_insert_or_replace() {
+        let c = banco_mem();
+        let cid = criar(&c, None, "claude", Some("/tmp/proj"), "Teste", &json!({})).unwrap();
+
+        gravar_evento(&c, cid, 0, &json!({ "tipo": "texto", "texto": "v1", "hora": "2026-12-18T10:00:00Z" })).unwrap();
+        let (uuid1, rev1): (String, i64) = c
+            .query_row(
+                "SELECT evento_uuid, revisao FROM conversa_eventos WHERE conversa_id = ?1 AND seq = 0",
+                [cid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(!uuid1.is_empty());
+        assert_eq!(rev1, 1);
+
+        gravar_evento(&c, cid, 0, &json!({ "tipo": "texto", "texto": "v2", "hora": "2026-12-18T10:00:01Z" })).unwrap();
+        let (uuid2, rev2): (String, i64) = c
+            .query_row(
+                "SELECT evento_uuid, revisao FROM conversa_eventos WHERE conversa_id = ?1 AND seq = 0",
+                [cid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(uuid1, uuid2, "evento_uuid deve ser preservado em atualizações");
+        assert_eq!(rev2, 2, "revisao deve ser incrementada sem INSERT OR REPLACE");
+    }
+
+    #[test]
+    fn streaming_parcial_nao_emite_sync_ops_e_finalizacao_emite_uma_op() {
+        let c = banco_mem();
+        let cid = criar(&c, None, "claude", None, "Stream", &json!({})).unwrap();
+
+        let ops_antes = sync_log::ler_ops_desde(&c, 0, 100).unwrap().len();
+        // Streaming parcial de 400ms (vários ticks)
+        gravar_evento_com_sync(&c, cid, 0, &json!({ "tipo": "texto", "texto": "Ol", "hora": "h1" }), false).unwrap();
+        gravar_evento_com_sync(&c, cid, 0, &json!({ "tipo": "texto", "texto": "Olá mun", "hora": "h1" }), false).unwrap();
+
+        // Persiste no SQLite local para resiliência a crash
+        let evs = eventos(&c, cid).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0]["texto"], "Olá mun");
+        // Mas NÃO cria linha em sync_ops
+        assert_eq!(sync_log::ler_ops_desde(&c, 0, 100).unwrap().len(), ops_antes);
+
+        let uuid_parcial: String = c
+            .query_row("SELECT evento_uuid FROM conversa_eventos WHERE conversa_id = ?1 AND seq = 0", [cid], |r| r.get(0))
+            .unwrap();
+
+        // Finalização do evento/turno emite exatamente 1 op em sync_ops preservando o mesmo evento_uuid
+        gravar_evento_com_sync(&c, cid, 0, &json!({ "tipo": "texto", "texto": "Olá mundo!", "hora": "h1" }), true).unwrap();
+        let ops_depois = sync_log::ler_ops_desde(&c, 0, 100).unwrap();
+        assert_eq!(ops_depois.len(), ops_antes + 1);
+        let op = ops_depois.last().unwrap();
+        assert_eq!(op.tabela, "conversa_eventos");
+        assert_eq!(op.tipo_op, "upsert");
+        assert_eq!(op.entidade_uuid, uuid_parcial);
+        assert_eq!(op.payload["dados"]["texto"], "Olá mundo!");
+    }
+
+    #[test]
+    fn cortar_emite_op_cortar_em_sync_ops() {
+        let c = banco_mem();
+        let cid = criar(&c, None, "claude", None, "Corte", &json!({})).unwrap();
+        gravar_evento(&c, cid, 0, &json!({ "tipo": "usuario", "texto": "oi", "hora": "h0" })).unwrap();
+        gravar_evento(&c, cid, 1, &json!({ "tipo": "texto", "texto": "olá", "hora": "h1" })).unwrap();
+        gravar_evento(&c, cid, 2, &json!({ "tipo": "usuario", "texto": "tchau", "hora": "h2" })).unwrap();
+
+        cortar(&c, cid, 1).unwrap();
+        assert_eq!(eventos(&c, cid).unwrap().len(), 1);
+
+        let ops = sync_log::ler_ops_desde(&c, 0, 100).unwrap();
+        let op_cortar = ops.last().unwrap();
+        assert_eq!(op_cortar.tabela, "conversa_eventos");
+        assert_eq!(op_cortar.tipo_op, "cortar");
+        assert_eq!(op_cortar.payload["desde_seq"], json!(1));
+        assert_eq!(op_cortar.payload["conversa_uuid"], json!(uuid_da_conversa(&c, cid).unwrap()));
+    }
+
+    #[test]
+    fn apagar_emite_tombstones_para_eventos_e_conversa() {
+        let c = banco_mem();
+        let cid = criar(&c, None, "claude", None, "Apagar", &json!({})).unwrap();
+        let conv_uuid = uuid_da_conversa(&c, cid).unwrap();
+        gravar_evento(&c, cid, 0, &json!({ "tipo": "usuario", "texto": "oi", "hora": "h0" })).unwrap();
+        let ev_uuid: String = c
+            .query_row("SELECT evento_uuid FROM conversa_eventos WHERE conversa_id = ?1 AND seq = 0", [cid], |r| r.get(0))
+            .unwrap();
+
+        apagar(&c, cid).unwrap();
+
+        let ops = sync_log::ler_ops_desde(&c, 0, 100).unwrap();
+        assert!(ops.iter().any(|o| o.tipo_op == "tombstone" && o.tabela == "conversa_eventos" && o.entidade_uuid == ev_uuid));
+        assert!(ops.iter().any(|o| o.tipo_op == "tombstone" && o.tabela == "conversas" && o.entidade_uuid == conv_uuid));
+    }
 }

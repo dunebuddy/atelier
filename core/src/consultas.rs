@@ -126,25 +126,36 @@ pub fn salvar(conn: &Connection, id: Option<i64>, nome: &str, sql: &str) -> Res<
     if nome.is_empty() {
         return Err(Erro::Invalido("dê um nome à consulta".into()));
     }
+    let tx = crate::db::TxGuard::iniciar(conn)?;
     let agora = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string();
-    match id {
+    let res_id = match id {
         Some(id) => {
+            let (hlc_ant, dev_ant) = crate::db::ler_hlc_anterior_por_id(conn, "consultas", id)?;
             let n = conn.execute("UPDATE consultas SET nome = ?, sql = ?, atualizado_em = ? WHERE id = ?", params![nome, sql, agora, id])?;
             if n == 0 {
                 return Err(Erro::NaoEncontrado(format!("consulta {id}")));
             }
-            Ok(id)
+            crate::db::emitir_upsert(conn, "consultas", id.into(), hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
+            id
         }
         None => {
             conn.execute("INSERT INTO consultas (nome, sql, criado_em, atualizado_em) VALUES (?, ?, ?, ?)", params![nome, sql, agora, agora])?;
-            Ok(conn.last_insert_rowid())
+            let novo_id = conn.last_insert_rowid();
+            crate::db::emitir_upsert(conn, "consultas", novo_id.into(), None, None, None)?;
+            novo_id
         }
-    }
+    };
+    tx.commit()?;
+    Ok(res_id)
 }
 
 pub fn apagar(conn: &Connection, id: i64) -> Res<()> {
+    let tx = crate::db::TxGuard::iniciar(conn)?;
+    if let Some((uuid, hlc_ant, dev_ant)) = crate::db::ler_uuid_e_hlc_por_id(conn, "consultas", id)? {
+        crate::db::emitir_tombstone(conn, "consultas", &uuid, hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
+    }
     conn.execute("DELETE FROM consultas WHERE id = ?", [id])?;
-    Ok(())
+    tx.commit()
 }
 
 pub fn por_nome(conn: &Connection, nome: &str) -> Res<Option<(i64, String)>> {
@@ -172,5 +183,34 @@ mod testes {
         assert_eq!(c.query_row("SELECT count(*) FROM itens", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
         db::criar_item(&c, &json!({"titulo": "Três"})).unwrap();
         assert_eq!(codigos(&c, "SELECT codigo FROM documentos ORDER BY titulo").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn salvar_e_apagar_consulta_emitem_sync_ops_e_tombstone() {
+        let dev = crate::sync::DeviceLocal::para_teste("dev-consulta", "linux");
+        let c = db::abrir_em_memoria_com_device(&dev).unwrap();
+        let id = salvar(&c, None, "Pendentes", "SELECT codigo FROM documentos").unwrap();
+        let ops = crate::sync::log::ler_ops_desde(&c, 0, 10).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].tabela, "consultas");
+        assert_eq!(ops[0].tipo_op, "upsert");
+        assert_eq!(ops[0].device_id, "dev-consulta");
+
+        let hlc_ant = ops[0].hlc.clone();
+        let uuid = ops[0].entidade_uuid.clone();
+        salvar(&c, Some(id), "Pendentes v2", "SELECT codigo, titulo FROM documentos").unwrap();
+        let ops2 = crate::sync::log::ler_ops_desde(&c, ops[0].seq, 10).unwrap();
+        assert_eq!(ops2.len(), 1);
+        assert_eq!(ops2[0].contexto_causal["hlc_anterior"], json!(hlc_ant));
+
+        apagar(&c, id).unwrap();
+        let ops3 = crate::sync::log::ler_ops_desde(&c, ops2[0].seq, 10).unwrap();
+        assert_eq!(ops3.len(), 1);
+        assert_eq!(ops3[0].tipo_op, "tombstone");
+        assert_eq!(ops3[0].entidade_uuid, uuid);
+        let tombs: i64 = c
+            .query_row("SELECT COUNT(*) FROM sync_tombstones WHERE tabela = 'consultas' AND entidade_uuid = ?", [&uuid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tombs, 1);
     }
 }

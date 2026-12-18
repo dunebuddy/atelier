@@ -8,12 +8,16 @@ use super::{agentes, banco, bancada_de, bloqueando, conexao, cortar, cota, obter
 use crate::api::Banco;
 use crate::bancada::Orquestrador;
 use crate::db::{self, Erro, Res};
+use crate::sync::identidade::{Autor, DeviceLocal};
+use crate::sync::log::{self as sync_log, ChaveLocal};
+use crate::sync::tradutor::caminho_para_relativo;
 use axum::{extract::{Path, State}, Json};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path as Caminho, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
+use uuid::Uuid;
 
 /// Quanto do relato vai na mensagem; o resto está em `ler_conversa`.
 const RELATO_MAX: usize = 12_000;
@@ -227,6 +231,90 @@ fn tarefas(conn: &Connection, onde: &str, valor: i64) -> Res<Vec<Tarefa>> {
     Ok(l)
 }
 
+fn tarefas_locais(conn: &Connection, onde: &str, valor: i64, local_device_id: &str) -> Res<Vec<Tarefa>> {
+    let mut st = conn.prepare(&format!(
+        "SELECT id, pai_id, conversa_id, titulo, pedido, agente, modelo, esforco, esforco_aplicado, esforco_erro, pasta, escreve, estado \
+         FROM conversa_tarefas WHERE {onde} AND (executor_device_id = '' OR executor_device_id = ?2) ORDER BY id"
+    ))?;
+    let l = st
+        .query_map(params![valor, local_device_id], da_linha)?
+        .filter_map(|x| x.ok())
+        .collect();
+    Ok(l)
+}
+
+/// Normaliza `pasta` para `pasta_rel` (`@bancada/...`); caminhos externos gravam `""`.
+fn calcular_pasta_rel(pasta: &str, bancada_dir: Option<&Caminho>) -> String {
+    let rel = caminho_para_relativo(pasta, bancada_dir);
+    if rel == "@bancada" || rel.starts_with("@bancada/") {
+        rel
+    } else {
+        String::new()
+    }
+}
+
+fn ler_hlc_tarefa(conn: &Connection, tid: i64) -> Option<String> {
+    conn.query_row("SELECT hlc FROM conversa_tarefas WHERE id = ?1", [tid], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten()
+}
+
+fn ler_id_hlc_tarefa_por_conversa(conn: &Connection, conversa_id: i64) -> Option<(i64, String)> {
+    conn.query_row(
+        "SELECT id, hlc FROM conversa_tarefas WHERE conversa_id = ?1",
+        [conversa_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+fn device_de_hlc_opt(hlc: &str) -> Option<&str> {
+    let d = crate::sync::identidade::device_de_hlc(hlc);
+    (!d.is_empty()).then_some(d)
+}
+
+/// Devolve o `mandatario_device_id` da conversa pai, caindo para o `device_id` local
+/// apenas se o da conversa pai estiver vazio (M1).
+fn executor_do_pai_ou_local(conn: &Connection, pai_id: i64, local_device_id: &str) -> String {
+    conn.query_row(
+        "SELECT mandatario_device_id FROM conversas WHERE id = ?1",
+        [pai_id],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| local_device_id.to_string())
+}
+
+fn emitir_upsert_tarefa(
+    conn: &Connection,
+    tid: i64,
+    hlc_anterior: Option<&str>,
+    device: &DeviceLocal,
+    bancada_dir: Option<&Caminho>,
+) -> Res<()> {
+    let autor = Autor::humano_local(device);
+    let hlc_ant = hlc_anterior.filter(|s| !s.trim().is_empty());
+    let dev_ant = hlc_ant.and_then(device_de_hlc_opt);
+    sync_log::registrar_upsert(
+        conn,
+        "conversa_tarefas",
+        ChaveLocal::Id(tid),
+        hlc_ant,
+        dev_ant,
+        device,
+        &autor,
+        bancada_dir,
+    )?;
+    Ok(())
+}
+
 /// A equipe como a tela mostra (as últimas 40 tarefas da conversa).
 pub fn equipe(conn: &Connection, pai: i64) -> Vec<Value> {
     let ler = || -> rusqlite::Result<Vec<Value>> {
@@ -263,12 +351,29 @@ pub fn pendente(conn: &Connection, conversa: i64) -> bool {
     conn.query_row(&format!("SELECT EXISTS (SELECT 1 FROM conversa_tarefas WHERE (pai_id = ?1 OR conversa_id = ?1) AND {ATIVAS})"), [conversa], |r| r.get(0)).unwrap_or(true)
 }
 
-/// A conversa abriu e há tarefas que ninguém está fazendo (o app fechou no meio): ficam interrompidas. Devolve o que o
-/// orquestrador precisa saber.
+/// A conversa abriu e há tarefas sob custódia deste dispositivo que ninguém está fazendo (o app fechou no meio):
+/// ficam interrompidas. Nunca interrompe tarefas sob custódia de outro `executor_device_id`.
+/// Devolve o que o orquestrador precisa saber.
 pub fn recuperar(conn: &Connection, pai: i64, viva: impl Fn(i64) -> bool) -> Option<String> {
-    let l: Vec<Tarefa> = tarefas(conn, &format!("pai_id = ? AND {ATIVAS}"), pai).ok()?.into_iter().filter(|t| !viva(t.conversa_id)).collect();
+    let (device, bancada_dir) = db::contexto_sync(conn).ok()?;
+    let l: Vec<Tarefa> = tarefas_locais(conn, &format!("pai_id = ?1 AND {ATIVAS}"), pai, &device.device_id)
+        .ok()?
+        .into_iter()
+        .filter(|t| !viva(t.conversa_id))
+        .collect();
     for t in &l {
-        let _ = conn.execute("UPDATE conversa_tarefas SET estado = 'interrompida', agora = '', espera = NULL, terminou_em = ? WHERE id = ?", params![db::agora(), t.id]);
+        let Ok(sp) = banco::SavepointGuard::iniciar(conn) else { continue };
+        let hlc_ant = ler_hlc_tarefa(conn, t.id);
+        if conn
+            .execute(
+                "UPDATE conversa_tarefas SET estado = 'interrompida', agora = '', espera = NULL, terminou_em = ?1 WHERE id = ?2",
+                params![db::agora(), t.id],
+            )
+            .is_ok()
+            && emitir_upsert_tarefa(conn, t.id, hlc_ant.as_deref(), &device, bancada_dir.as_deref()).is_ok()
+        {
+            let _ = sp.commit();
+        }
     }
     (!l.is_empty()).then(|| format!(
         "[atelier] O app fechou no meio destas tarefas, que ficaram pela metade: {}. Confira o que já foi feito e, se ainda fizer sentido, mande continuar \
@@ -303,18 +408,35 @@ fn podem_comecar<'a>(rodando: &[&'a Tarefa], fila: &[&'a Tarefa], juntas: usize)
     l
 }
 
-/// Começa o que pode começar.
+/// Começa o que pode começar (somente tarefas sob custódia deste dispositivo).
 fn andar(bancada: &str) {
     let _g = FILA.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(conn) = conexao(bancada) else { return };
+    let Ok((device, bancada_dir)) = db::contexto_sync(&conn) else { return };
     let viva = |id| viva_se_houver(bancada, id).is_some();
-    // sem a conversa de cima viva, é resto de uma queda (`recuperar` cuida)
-    let todas: Vec<Tarefa> = tarefas(&conn, &format!("id > ? AND {ATIVAS}"), 0).unwrap_or_default().into_iter().filter(|t| viva(t.pai_id)).collect();
+    // sem a conversa de cima viva, é resto de uma queda (`recuperar` cuida); ignora tarefas de outro device_id
+    let todas: Vec<Tarefa> = tarefas_locais(&conn, &format!("id > ?1 AND {ATIVAS}"), 0, &device.device_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| viva(t.pai_id))
+        .collect();
     let (fila, rodando): (Vec<&Tarefa>, Vec<&Tarefa>) = todas.iter().partition(|t| t.estado == "fila");
     let rodando: Vec<&Tarefa> = rodando.into_iter().filter(|t| viva(t.conversa_id)).collect();
     for id in podem_comecar(&rodando, &fila, preferencias().juntas()) {
         let Some(t) = fila.iter().find(|t| t.id == id) else { continue };
-        let _ = conn.execute("UPDATE conversa_tarefas SET estado = 'rodando', agora = 'Começando', comecou_em = ? WHERE id = ?", params![db::agora(), id]);
+        let Ok(sp) = banco::SavepointGuard::iniciar(&conn) else { continue };
+        let hlc_ant = ler_hlc_tarefa(&conn, id);
+        let pasta_rel = calcular_pasta_rel(&t.pasta, bancada_dir.as_deref());
+        let ok = conn
+            .execute(
+                "UPDATE conversa_tarefas SET estado = 'rodando', agora = 'Começando', comecou_em = ?1, executor_device_id = ?2, pasta_rel = ?3 WHERE id = ?4",
+                params![db::agora(), device.device_id, pasta_rel, id],
+            )
+            .is_ok()
+            && emitir_upsert_tarefa(&conn, id, hlc_ant.as_deref(), &device, bancada_dir.as_deref()).is_ok();
+        if !ok || sp.commit().is_err() {
+            continue;
+        }
         match obter(bancada, t.conversa_id) {
             Ok(v) => { let _ = v.cmd.send(Cmd::Enviar { texto: t.pedido.clone(), anexos: vec![], oculto: false, da_fila: None, retorno: None }); }
             Err(e) => eprintln!("atelier: tarefa {id}: {}", e.to_string()),
@@ -398,8 +520,11 @@ fn despachar(bancada: &str, pai: &banco::Linha, a: &Value) -> Result<Value, Stri
             if texto("modelo").is_some_and(|m| achar_modelo(m).is_some_and(|(_, x)| x["id"] != t.modelo.as_str())) {
                 return Err("uma tarefa continua com o modelo que começou: para trocar, despache outra, sem `tarefa_id`".into());
             }
+            let sp = banco::SavepointGuard::iniciar(&conn).map_err(|e| e.to_string())?;
+            let (device, bancada_dir) = db::contexto_sync(&conn).map_err(|e| e.to_string())?;
+            let exec_dev = executor_do_pai_ou_local(&conn, pai.id, &device.device_id);
             let renomeou = if let Some(novo) = texto("titulo").filter(|x| *x != t.titulo) {
-                renomear(bancada, &conn, &t, novo).map_err(erro)?;
+                renomear(bancada, &conn, &t, novo).map_err(|e| e.to_string())?;
                 true
             } else {
                 false
@@ -412,10 +537,15 @@ fn despachar(bancada: &str, pai: &banco::Linha, a: &Value) -> Result<Value, Stri
                 pedido.to_string()
             };
             let soma_vez: i64 = if na_fila && !renomeou { 0 } else { 1 };
+            let hlc_ant = ler_hlc_tarefa(&conn, tid);
+            let pasta_rel = calcular_pasta_rel(&t.pasta, bancada_dir.as_deref());
             conn.execute(
-                "UPDATE conversa_tarefas SET pedido = ?, vez = vez + ?, estado = ?, agora = '', espera = NULL, terminou_em = NULL WHERE id = ?",
-                params![novo_pedido, soma_vez, if rodando { "rodando" } else { "fila" }, tid],
+                "UPDATE conversa_tarefas SET pedido = ?1, vez = vez + ?2, estado = ?3, agora = '', espera = NULL, terminou_em = NULL, executor_device_id = ?4, pasta_rel = ?5 WHERE id = ?6",
+                params![novo_pedido, soma_vez, if rodando { "rodando" } else { "fila" }, exec_dev, pasta_rel, tid],
             ).map_err(erro)?;
+            emitir_upsert_tarefa(&conn, tid, hlc_ant.as_deref(), &device, bancada_dir.as_deref())
+                .map_err(|e| e.to_string())?;
+            sp.commit().map_err(|e| e.to_string())?;
             (na_fila, rodando, t.conversa_id)
         };
         if rodando {
@@ -461,16 +591,59 @@ fn despachar(bancada: &str, pai: &banco::Linha, a: &Value) -> Result<Value, Stri
 
     let esforco = texto("esforco").unwrap_or("");
     let estado = json!({ "fixo": { "modelo": modelo, "esforco": esforco } });
-    let tx = conn.unchecked_transaction().map_err(erro)?;
+    let mut conn = conn;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(erro)?;
+    let (device, bancada_dir) = db::contexto_sync(&tx).map_err(|e| e.to_string())?;
+    let exec_dev = executor_do_pai_ou_local(&tx, pai.id, &device.device_id);
+    let autor = Autor::humano_local(&device);
     let filha = banco::criar(&tx, pai.item_id, agente, Some(&pasta), titulo, &estado).map_err(|e| e.to_string())?;
+    let hlc_filha: Option<String> = tx
+        .query_row("SELECT hlc FROM conversas WHERE id = ?1", [filha], |r| r.get(0))
+        .optional()
+        .map_err(erro)?;
     tx.execute("UPDATE conversas SET pai_id = ?, titulo_manual = 1, yolo = ? WHERE id = ?", params![pai.id, pai.yolo as i64, filha]).map_err(erro)?;
+    let hlc_f_ant = hlc_filha.as_deref().filter(|s| !s.trim().is_empty());
+    let dev_f_ant = hlc_f_ant.and_then(device_de_hlc_opt);
+    sync_log::registrar_upsert(
+        &tx,
+        "conversas",
+        ChaveLocal::Id(filha),
+        hlc_f_ant,
+        dev_f_ant,
+        &device,
+        &autor,
+        bancada_dir.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
     let evento: i64 = tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM conversa_eventos WHERE conversa_id = ?", [pai.id], |r| r.get(0)).map_err(erro)?;
+    let pasta_rel = calcular_pasta_rel(&pasta, bancada_dir.as_deref());
+    let uuid_tarefa = Uuid::new_v4().to_string();
     tx.execute(
-        "INSERT INTO conversa_tarefas (pai_id, conversa_id, evento, titulo, pedido, agente, modelo, esforco, motivo, pasta, escreve, criada_em) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        params![pai.id, filha, evento, titulo, pedido, agente, modelo, esforco, texto("motivo").unwrap_or(""), pasta, (a["escreve"] != false) as i64, db::agora()],
+        "INSERT INTO conversa_tarefas \
+         (pai_id, conversa_id, evento, titulo, pedido, agente, modelo, esforco, motivo, pasta, pasta_rel, escreve, criada_em, uuid, executor_device_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        params![
+            pai.id,
+            filha,
+            evento,
+            titulo,
+            pedido,
+            agente,
+            modelo,
+            esforco,
+            texto("motivo").unwrap_or(""),
+            pasta,
+            pasta_rel,
+            (a["escreve"] != false) as i64,
+            db::agora(),
+            uuid_tarefa,
+            exec_dev,
+        ],
     ).map_err(erro)?;
     let tid = tx.last_insert_rowid();
+    emitir_upsert_tarefa(&tx, tid, None, &device, bancada_dir.as_deref()).map_err(|e| e.to_string())?;
     tx.commit().map_err(erro)?;
     fechar(bancada, filha);
     avisar_pai(bancada, pai.id, None);
@@ -487,13 +660,34 @@ const ANTERIORES: usize = 20;
 
 /// O trabalho da tarefa mudou: o título novo vale em tudo (card, lista de tarefas, relato), e os de antes ficam guardados.
 /// A conta das voltas (`vez`) recomeça: é trabalho novo, não o anterior sendo refeito.
-fn renomear(bancada: &str, conn: &Connection, t: &Tarefa, novo: &str) -> rusqlite::Result<()> {
+fn renomear(bancada: &str, conn: &Connection, t: &Tarefa, novo: &str) -> Res<()> {
+    let sp = banco::SavepointGuard::iniciar(conn)?;
+    let (device, bancada_dir) = db::contexto_sync(conn)?;
+    let autor = Autor::humano_local(&device);
+    let hlc_t = ler_hlc_tarefa(conn, t.id);
+    let hlc_c: Option<String> = conn
+        .query_row("SELECT hlc FROM conversas WHERE id = ?1", [t.conversa_id], |r| r.get(0))
+        .optional()?;
     let antes: String = conn.query_row("SELECT titulos FROM conversa_tarefas WHERE id = ?", [t.id], |r| r.get(0))?;
     let mut antes: Vec<String> = serde_json::from_str(&antes).unwrap_or_default();
     antes.push(t.titulo.clone());
     antes.drain(..antes.len().saturating_sub(ANTERIORES));
     conn.execute("UPDATE conversa_tarefas SET titulo = ?, titulos = ?, vez = 0 WHERE id = ?", params![novo, json!(antes).to_string(), t.id])?;
     conn.execute("UPDATE conversas SET titulo = ? WHERE id = ?", params![novo, t.conversa_id])?;
+    emitir_upsert_tarefa(conn, t.id, hlc_t.as_deref(), &device, bancada_dir.as_deref())?;
+    let hlc_c_ant = hlc_c.as_deref().filter(|s| !s.trim().is_empty());
+    let dev_c_ant = hlc_c_ant.and_then(device_de_hlc_opt);
+    sync_log::registrar_upsert(
+        conn,
+        "conversas",
+        ChaveLocal::Id(t.conversa_id),
+        hlc_c_ant,
+        dev_c_ant,
+        &device,
+        &autor,
+        bancada_dir.as_deref(),
+    )?;
+    sp.commit()?;
     // viva, o ator dela grava a linha que tem na memória
     if let Some(v) = viva_se_houver(bancada, t.conversa_id) {
         v.quadro.lock().unwrap_or_else(|e| e.into_inner()).linha.titulo = novo.into();
@@ -529,12 +723,18 @@ fn poupar(modelo: &str, agente: &str, l: &[Modelo], cotas: &HashMap<String, Valu
 fn parar(bancada: &str, pai: i64, tid: i64, paulo: bool) -> Result<(), String> {
     let conn = conexao(bancada).map_err(|e| e.to_string())?;
     let t = tarefas(&conn, "id = ?", tid).map_err(|e| e.to_string())?.into_iter().find(|t| t.pai_id == pai).ok_or(format!("não há tarefa {tid} nesta conversa"))?;
+    let sp = banco::SavepointGuard::iniciar(&conn).map_err(|e| e.to_string())?;
+    let (device, bancada_dir) = db::contexto_sync(&conn).map_err(|e| e.to_string())?;
+    let hlc_ant = ler_hlc_tarefa(&conn, tid);
     let n = conn.execute(
         &format!("UPDATE conversa_tarefas SET estado = 'parada', agora = '', espera = NULL, terminou_em = ? WHERE id = ? AND {ATIVAS}"), params![db::agora(), tid],
     ).map_err(|e| e.to_string())?;
     if n == 0 {
         return Err(format!("a tarefa {tid} já não estava em andamento ({})", t.estado));
     }
+    emitir_upsert_tarefa(&conn, tid, hlc_ant.as_deref(), &device, bancada_dir.as_deref())
+        .map_err(|e| e.to_string())?;
+    sp.commit().map_err(|e| e.to_string())?;
     if t.estado != "fila" {
         if let Some(v) = viva_se_houver(bancada, t.conversa_id) {
             let _ = v.cmd.send(Cmd::Encerrar);
@@ -948,10 +1148,33 @@ impl Ator {
 
     fn registrar_esforco(&mut self, aplicado: &str, erro: &str) {
         let Some(pai) = self.pai else { return };
-        let _ = self.conn.execute(
-            "UPDATE conversa_tarefas SET esforco_aplicado = ?2, esforco_erro = ?3 WHERE conversa_id = ?1",
-            params![self.id, aplicado, erro],
-        );
+        if let (Ok(sp), Ok((device, bancada_dir))) = (
+            banco::SavepointGuard::iniciar(&self.conn),
+            db::contexto_sync(&self.conn),
+        ) {
+            let alvo = ler_id_hlc_tarefa_por_conversa(&self.conn, self.id);
+            let ok = self
+                .conn
+                .execute(
+                    "UPDATE conversa_tarefas SET esforco_aplicado = ?2, esforco_erro = ?3 WHERE conversa_id = ?1",
+                    params![self.id, aplicado, erro],
+                )
+                .is_ok()
+                && match alvo {
+                    Some((tid, hlc_ant)) => emitir_upsert_tarefa(
+                        &self.conn,
+                        tid,
+                        Some(&hlc_ant),
+                        &device,
+                        bancada_dir.as_deref(),
+                    )
+                    .is_ok(),
+                    None => true,
+                };
+            if ok {
+                let _ = sp.commit();
+            }
+        }
         avisar_pai(&self.bancada, pai, None);
     }
 
@@ -991,9 +1214,48 @@ impl Ator {
     }
 
     fn mudar_tarefa(&mut self, campos: &str, valor: &str) {
+        self.mudar_tarefa_com_sync(campos, valor, true);
+    }
+
+    fn mudar_tarefa_com_sync(&mut self, campos: &str, valor: &str, emitir_sync: bool) {
         let Some(pai) = self.pai else { return };
-        // `?2 = ?2`: o valor vai sempre, mesmo quando `campos` não usa
-        let _ = self.conn.execute(&format!("UPDATE conversa_tarefas SET {campos} WHERE conversa_id = ?1 AND ?2 = ?2"), params![self.id, valor]);
+        if !emitir_sync {
+            // Tick efêmero (`agora` a cada 1,2s): persiste só localmente, sem poluir `sync_ops`.
+            let _ = self.conn.execute(
+                &format!("UPDATE conversa_tarefas SET {campos} WHERE conversa_id = ?1 AND ?2 = ?2"),
+                params![self.id, valor],
+            );
+            avisar_pai(&self.bancada, pai, None);
+            return;
+        }
+        if let (Ok(sp), Ok((device, bancada_dir))) = (
+            banco::SavepointGuard::iniciar(&self.conn),
+            db::contexto_sync(&self.conn),
+        ) {
+            let alvo = ler_id_hlc_tarefa_por_conversa(&self.conn, self.id);
+            let res = self.conn.execute(
+                &format!("UPDATE conversa_tarefas SET {campos} WHERE conversa_id = ?1 AND ?2 = ?2"),
+                params![self.id, valor],
+            );
+            let ok = match res {
+                Ok(n) if n > 0 => match alvo {
+                    Some((tid, hlc_ant)) => emitir_upsert_tarefa(
+                        &self.conn,
+                        tid,
+                        Some(&hlc_ant),
+                        &device,
+                        bancada_dir.as_deref(),
+                    )
+                    .is_ok(),
+                    None => true,
+                },
+                Ok(_) => true,
+                Err(_) => false,
+            };
+            if ok {
+                let _ = sp.commit();
+            }
+        }
         avisar_pai(&self.bancada, pai, None);
     }
 
@@ -1041,7 +1303,7 @@ impl Ator {
         if !agora.is_empty() && agora != self.contou {
             self.contou_em = std::time::Instant::now();
             self.contou = agora.clone();
-            self.mudar_tarefa("agora = ?2", &agora);
+            self.mudar_tarefa_com_sync("agora = ?2", &agora, false);
         }
     }
 
@@ -1057,12 +1319,27 @@ impl Ator {
         let (texto, arquivos) = self.q(|q| relato(&q.eventos));
         self.gravar();
         self.encerrar_agente();
-        let n = self.conn.execute(
-            &format!("UPDATE conversa_tarefas SET estado = ?, agora = '', espera = NULL, resultado = ?, terminou_em = ? WHERE conversa_id = ? AND {ATIVAS}"),
-            params![estado, texto, db::agora(), self.id],
-        );
+        let atualizado = (|| -> bool {
+            let Ok(sp) = banco::SavepointGuard::iniciar(&self.conn) else { return false };
+            let Ok((device, bancada_dir)) = db::contexto_sync(&self.conn) else { return false };
+            let alvo = ler_id_hlc_tarefa_por_conversa(&self.conn, self.id);
+            let Ok(n) = self.conn.execute(
+                &format!("UPDATE conversa_tarefas SET estado = ?, agora = '', espera = NULL, resultado = ?, terminou_em = ? WHERE conversa_id = ? AND {ATIVAS}"),
+                params![estado, texto, db::agora(), self.id],
+            ) else { return false };
+            if n == 0 {
+                let _ = sp.commit();
+                return false;
+            }
+            if let Some((tid, hlc_ant)) = alvo {
+                if emitir_upsert_tarefa(&self.conn, tid, Some(&hlc_ant), &device, bancada_dir.as_deref()).is_err() {
+                    return false;
+                }
+            }
+            sp.commit().is_ok()
+        })();
         let bancada = self.bancada.clone();
-        if matches!(n, Ok(n) if n > 0) {
+        if atualizado {
             if let Err(e) = entregar(&bancada, &self.conn, pai, self.id, estado, &texto, &arquivos) {
                 eprintln!("atelier: tarefa da conversa {}: {}", self.id, e.to_string());
             }
@@ -1175,13 +1452,62 @@ mod testes {
     fn queda_no_meio() {
         let c = Connection::open_in_memory().unwrap();
         db::migrar(&c).unwrap();
+        c.execute("INSERT INTO conversas (id, titulo, agente, criada_em, atualizada_em, uuid) VALUES (7, 'pai', 'claude', '', '', 'uuid-pai-7')", []).unwrap();
         for (id, estado) in [(1, "rodando"), (2, "fila"), (3, "pronta")] {
-            c.execute("INSERT INTO conversa_tarefas (id, pai_id, conversa_id, titulo, pedido, agente, modelo, pasta, estado, criada_em) VALUES (?1, 7, ?1 + 10, 't', 'p', 'claude', 'm', '/x', ?2, '')", params![id, estado]).unwrap();
+            c.execute("INSERT INTO conversas (id, pai_id, titulo, agente, criada_em, atualizada_em, uuid) VALUES (?1 + 10, 7, 'f', 'claude', '', '', ?2)", params![id, format!("uuid-f-{id}")]).unwrap();
+            c.execute("INSERT INTO conversa_tarefas (id, pai_id, conversa_id, titulo, pedido, agente, modelo, pasta, estado, criada_em, uuid) VALUES (?1, 7, ?1 + 10, 't', 'p', 'claude', 'm', '/x', ?2, '', ?3)", params![id, estado, format!("uuid-t-{id}")]).unwrap();
         }
         let n = recuperar(&c, 7, |_| false).unwrap();
         assert!(n.contains("1 (t), 2 (t)") && !n.contains("3 (t)"));
         assert!(recuperar(&c, 7, |_| false).is_none());
         assert_eq!(equipe(&c, 7).iter().filter(|t| t["estado"] == "interrompida").count(), 2);
+    }
+
+    #[test]
+    fn recuperar_preserva_tarefas_de_outro_executor_device_id() {
+        let c = Connection::open_in_memory().unwrap();
+        db::migrar(&c).unwrap();
+        let (dev_local, _) = db::contexto_sync(&c).unwrap();
+        c.execute("INSERT INTO conversas (id, titulo, agente, criada_em, atualizada_em, uuid) VALUES (7, 'pai', 'claude', '', '', 'uuid-pai-7')", []).unwrap();
+        for (id, estado, exec) in [
+            (1, "rodando", dev_local.device_id.as_str()),
+            (2, "fila", ""),
+            (3, "rodando", "outro-device-remoto"),
+            (4, "fila", "outro-device-remoto"),
+        ] {
+            c.execute("INSERT INTO conversas (id, pai_id, titulo, agente, criada_em, atualizada_em, uuid) VALUES (?1 + 20, 7, 'f', 'claude', '', '', ?2)", params![id, format!("uuid-f-{id}")]).unwrap();
+            c.execute(
+                "INSERT INTO conversa_tarefas (id, pai_id, conversa_id, titulo, pedido, agente, modelo, pasta, estado, criada_em, uuid, executor_device_id) \
+                 VALUES (?1, 7, ?1 + 20, ?2, 'p', 'claude', 'm', '/x', ?3, '', ?4, ?5)",
+                params![id, format!("t{id}"), estado, format!("uuid-t-{id}"), exec],
+            )
+            .unwrap();
+        }
+
+        let nota = recuperar(&c, 7, |_| false).unwrap();
+        assert!(nota.contains("1 (t1)") && nota.contains("2 (t2)"));
+        assert!(!nota.contains("3 (t3)") && !nota.contains("4 (t4)"), "não pode interromper tarefas de outro device: {nota}");
+
+        let estados: HashMap<i64, String> = c
+            .prepare("SELECT id, estado FROM conversa_tarefas WHERE pai_id = 7")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .filter_map(|x| x.ok())
+            .collect();
+        assert_eq!(estados[&1], "interrompida");
+        assert_eq!(estados[&2], "interrompida");
+        assert_eq!(estados[&3], "rodando", "tarefa sob custódia de outro device deve permanecer rodando");
+        assert_eq!(estados[&4], "fila", "tarefa na fila de outro device deve permanecer na fila");
+
+        let ops = sync_log::ler_ops_desde(&c, 0, 100).unwrap();
+        let uuids_sync: Vec<&str> = ops
+            .iter()
+            .filter(|o| o.tabela == "conversa_tarefas" && o.tipo_op == "upsert")
+            .map(|o| o.entidade_uuid.as_str())
+            .collect();
+        assert!(uuids_sync.contains(&"uuid-t-1") && uuids_sync.contains(&"uuid-t-2"));
+        assert!(!uuids_sync.contains(&"uuid-t-3") && !uuids_sync.contains(&"uuid-t-4"));
     }
 
     #[test]

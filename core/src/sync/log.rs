@@ -112,6 +112,119 @@ fn parse_json_opt(texto: Option<String>) -> Value {
     }
 }
 
+/// Funde na serialização de `itens.props` quaisquer relações pendentes de hidratação em
+/// `sync_inbox` (`op_id LIKE 'rel:%'`) pertencentes a `item_uuid` cujo HLC seja `>=` ao
+/// `props_hlc` atual da propriedade. Assim, editar outro campo do item antes do alvo chegar
+/// nunca emite `[]`/`null` sobrescrevendo a relação pendente (N1).
+fn fundir_relacoes_pendentes_na_serializacao(
+    conn: &Connection,
+    item_uuid: &str,
+    props: &mut Value,
+    props_hlc: &Value,
+) -> ResTrad<()> {
+    let Some(props_map) = props.as_object_mut() else {
+        return Ok(());
+    };
+    let phlc_map = props_hlc.as_object();
+
+    let pendentes_raw: Vec<String> = conn
+        .prepare("SELECT op_json FROM sync_inbox WHERE op_id LIKE 'rel:%' ORDER BY hlc ASC, op_id ASC")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+
+    for op_json in pendentes_raw {
+        let Ok(hid_op) = serde_json::from_str::<SyncOp>(&op_json) else {
+            continue;
+        };
+        if hid_op.tipo_op != "hidratar_relacao" {
+            continue;
+        }
+        let p = &hid_op.payload;
+        let alvo_item = p
+            .get("item_uuid")
+            .and_then(Value::as_str)
+            .unwrap_or(&hid_op.entidade_uuid);
+        if alvo_item != item_uuid {
+            continue;
+        }
+        let Some(prop_uuid) = p.get("prop_uuid").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(alvo_uuid) = p.get("alvo_uuid").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+
+        let prop_info: Option<(String, String)> = conn
+            .query_row(
+                "SELECT especie, config FROM propriedades WHERE uuid = ?1",
+                [prop_uuid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((especie, config_str)) = prop_info else {
+            continue;
+        };
+        if especie != "relacao" {
+            continue;
+        }
+
+        let h_atual = phlc_map
+            .and_then(|m| m.get(prop_uuid))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        if !h_atual.is_empty() {
+            let cmp = crate::sync::identidade::comparar_lww(
+                &hid_op.hlc,
+                &hid_op.device_id,
+                h_atual,
+                crate::sync::identidade::device_de_hlc(h_atual),
+            );
+            if cmp == std::cmp::Ordering::Less {
+                continue;
+            }
+        }
+
+        let cfg: Value = serde_json::from_str(&config_str).unwrap_or_else(|_| json!({}));
+        let um_so = cfg.get("um_so").and_then(Value::as_bool).unwrap_or(false);
+
+        if um_so {
+            let vazio = match props_map.get(prop_uuid) {
+                None | Some(Value::Null) => true,
+                Some(Value::String(s)) => s.trim().is_empty(),
+                Some(Value::Array(a)) => a.is_empty(),
+                _ => false,
+            };
+            if vazio {
+                props_map.insert(prop_uuid.to_string(), Value::String(alvo_uuid.to_string()));
+            }
+        } else {
+            let mut lista: Vec<String> = match props_map.get(prop_uuid) {
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|v| {
+                        v.as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .collect(),
+                Some(Value::String(s)) if !s.trim().is_empty() => vec![s.trim().to_string()],
+                _ => Vec::new(),
+            };
+            if !lista.iter().any(|s| s == alvo_uuid) {
+                lista.push(alvo_uuid.to_string());
+            }
+            props_map.insert(
+                prop_uuid.to_string(),
+                Value::Array(lista.into_iter().map(Value::String).collect()),
+            );
+        }
+    }
+
+    Ok(())
+}
+
 /// Serializa o estado completo (Row-State) de uma entidade em qualquer uma das 12 tabelas
 /// de domínio, traduzindo todas as chaves e referências para UUIDs e caminhos `@bancada/...`.
 ///
@@ -321,9 +434,13 @@ pub fn serializar_entidade(
                 Some(tid) => Some(exigir_uuid_de_id(conn, "tipos", tid)?),
                 None => None,
             };
-            let pasta = row.5.map(|p| caminho_para_relativo(&p, bancada_dir));
-            let props = props_para_uuid(conn, &parse_json(&row.6, json!({})))?;
+            let pasta = row
+                .5
+                .map(|p| caminho_para_relativo(&p, bancada_dir))
+                .filter(|s| !s.is_empty());
+            let mut props = props_para_uuid(conn, &parse_json(&row.6, json!({})))?;
             let props_hlc = props_hlc_para_uuid(conn, &parse_json(&row.7, json!({})))?;
+            fundir_relacoes_pendentes_na_serializacao(conn, &uuid, &mut props, &props_hlc)?;
             let autor_json = parse_json(&row.13, json!({}));
             let payload = json!({
                 "uuid": uuid,

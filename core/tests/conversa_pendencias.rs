@@ -77,7 +77,8 @@ fn a_ignorada_vale_com_a_conversa_fora_da_memoria() {
     c.espera_situacao("parado");
     // direto do banco, como depois de fechar o app
     let banco = pedir("GET", "/api/chat", Value::Null)["bancada"].as_str().unwrap().to_string();
-    let conn = atelier_core::db::abrir(&atelier_core::bancada::banco_da(&banco)).unwrap();
+    let dev = atelier_core::sync::DeviceLocal::para_teste("teste-conversa-pendencias", "linux");
+    let conn = atelier_core::db::abrir_com_device(&atelier_core::bancada::banco_da(&banco), &dev).unwrap();
     let guardado = atelier_core::conversa::banco::eventos(&conn, c.id).unwrap();
     assert!(guardado.iter().any(|e| e["tipo"] == "pergunta" && e["ignorada"] == true), "{guardado:?}");
     let na_lista = atelier_core::conversa::banco::listar(&conn, None, false, false).unwrap();
@@ -155,7 +156,8 @@ fn ignorar_todas_guarda_cada_uma() {
     let mut aba = c.aba();
     espera_pendencias(&mut aba, 0, 4);
     let banco = pedir("GET", "/api/chat", Value::Null)["bancada"].as_str().unwrap().to_string();
-    let conn = atelier_core::db::abrir(&atelier_core::bancada::banco_da(&banco)).unwrap();
+    let dev = atelier_core::sync::DeviceLocal::para_teste("teste-conversa-pendencias", "linux");
+    let conn = atelier_core::db::abrir_com_device(&atelier_core::bancada::banco_da(&banco), &dev).unwrap();
     let guardado = atelier_core::conversa::banco::eventos(&conn, c.id).unwrap();
     assert_eq!(guardado.iter().filter(|e| e["ignorada"] == true).count(), 3, "duas perguntas e a permissão: {guardado:?}");
     let linha = atelier_core::conversa::banco::ler(&conn, c.id).unwrap();
@@ -234,7 +236,8 @@ fn do_login_vencido_vale_o_cartao_mais_novo() {
     c.espera_situacao("parado");
     // direto do banco, como depois de fechar o app
     let banco = pedir("GET", "/api/chat", Value::Null)["bancada"].as_str().unwrap().to_string();
-    let conn = atelier_core::db::abrir(&atelier_core::bancada::banco_da(&banco)).unwrap();
+    let dev = atelier_core::sync::DeviceLocal::para_teste("teste-conversa-pendencias", "linux");
+    let conn = atelier_core::db::abrir_com_device(&atelier_core::bancada::banco_da(&banco), &dev).unwrap();
     let contadas = || atelier_core::conversa::banco::listar(&conn, None, false, false).unwrap().iter().find(|x| x["id"] == c.id).unwrap()["pendencias"].clone();
     esperar("gravar", || (contadas() == 1).then_some(()));
 

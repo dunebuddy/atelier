@@ -6,7 +6,8 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug)]
 pub enum Erro {
@@ -50,13 +51,17 @@ pub fn abrir_com_device(caminho: impl AsRef<Path>, device: &crate::sync::DeviceL
     }
     let mut conn = Connection::open(caminho)?;
     conn.profile(Some(crate::telemetria::consulta_sqlite));
-    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
+    conn.execute_batch("PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
     let antes: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     migrar_com_contexto(&conn, caminho.parent(), device)?;
-    limpar_marca_historico(&conn)?;
-    // bancada nasce limpa: as sementes das migrations antigas (Task, Dívida, Hoje...) saem de bancada ainda sem itens
-    if antes < 12 && conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM itens)", [], |r| r.get::<_, bool>(0))? {
-        limpar_sementes(&conn)?;
+    configurar_contexto_sync(&conn, device, false)?;
+    {
+        let _suprimir = SuprimirSyncGuard::ativar(&conn)?;
+        limpar_marca_historico(&conn)?;
+        // bancada nasce limpa: as sementes das migrations antigas (Task, Dívida, Hoje...) saem de bancada ainda sem itens
+        if antes < 12 && conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM itens)", [], |r| r.get::<_, bool>(0))? {
+            limpar_sementes(&conn)?;
+        }
     }
     Ok(conn)
 }
@@ -66,7 +71,290 @@ pub fn abrir_em_memoria_com_device(device: &crate::sync::DeviceLocal) -> Res<Con
     let conn = Connection::open_in_memory()?;
     conn.execute_batch("PRAGMA foreign_keys=ON;")?;
     migrar_com_contexto(&conn, None, device)?;
+    configurar_contexto_sync(&conn, device, false)?;
     Ok(conn)
+}
+
+// ---------- contexto de sync por conexão e transação/savepoint atômico ----------
+
+/// Guard RAII de transação atômica: usa `BEGIN IMMEDIATE` quando fora de transação
+/// (evita deadlock de upgrade sob WAL multi-processo) e `SAVEPOINT` quando aninhado.
+pub(crate) struct TxGuard<'a> {
+    conn: &'a Connection,
+    savepoint: Option<String>,
+    ativo: bool,
+}
+
+impl<'a> TxGuard<'a> {
+    pub(crate) fn iniciar(conn: &'a Connection) -> Res<Self> {
+        if conn.is_autocommit() {
+            conn.execute_batch("BEGIN IMMEDIATE;")?;
+            Ok(Self { conn, savepoint: None, ativo: true })
+        } else {
+            static CONTADOR: AtomicU64 = AtomicU64::new(1);
+            let id = CONTADOR.fetch_add(1, Ordering::Relaxed);
+            let nome = format!("sp_db_{id}");
+            conn.execute_batch(&format!("SAVEPOINT {nome};"))?;
+            Ok(Self { conn, savepoint: Some(nome), ativo: true })
+        }
+    }
+
+    pub(crate) fn commit(mut self) -> Res<()> {
+        match &self.savepoint {
+            None => self.conn.execute_batch("COMMIT;")?,
+            Some(nome) => self.conn.execute_batch(&format!("RELEASE SAVEPOINT {nome};"))?,
+        }
+        self.ativo = false;
+        Ok(())
+    }
+}
+
+impl Drop for TxGuard<'_> {
+    fn drop(&mut self) {
+        if self.ativo {
+            match &self.savepoint {
+                None => {
+                    let _ = self.conn.execute_batch("ROLLBACK;");
+                }
+                Some(nome) => {
+                    let _ = self.conn.execute_batch(&format!(
+                        "ROLLBACK TO SAVEPOINT {nome}; RELEASE SAVEPOINT {nome};"
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Registra o `DeviceLocal` e a flag `suprimir` numa `TEMP TABLE` isolada desta conexão SQLite.
+pub(crate) fn configurar_contexto_sync(
+    conn: &Connection,
+    device: &crate::sync::DeviceLocal,
+    suprimir: bool,
+) -> Res<()> {
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS _sync_ctx ( \
+             id INTEGER PRIMARY KEY CHECK (id = 1), \
+             device_id TEXT NOT NULL, \
+             encarnacao_id TEXT NOT NULL, \
+             nome TEXT NOT NULL, \
+             os TEXT NOT NULL, \
+             suprimir INTEGER NOT NULL DEFAULT 0 \
+         );",
+    )?;
+    conn.execute(
+        "INSERT INTO temp._sync_ctx (id, device_id, encarnacao_id, nome, os, suprimir) \
+         VALUES (1, ?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT(id) DO UPDATE SET \
+             device_id = excluded.device_id, \
+             encarnacao_id = excluded.encarnacao_id, \
+             nome = excluded.nome, \
+             os = excluded.os, \
+             suprimir = excluded.suprimir",
+        params![
+            device.device_id,
+            device.encarnacao_id,
+            device.nome,
+            device.os,
+            if suprimir { 1 } else { 0 },
+        ],
+    )?;
+    Ok(())
+}
+
+struct SuprimirSyncGuard<'a> {
+    conn: &'a Connection,
+    anterior: bool,
+}
+
+impl<'a> SuprimirSyncGuard<'a> {
+    fn ativar(conn: &'a Connection) -> Res<Self> {
+        let anterior = sync_suprimido(conn);
+        let _ = conn.execute("UPDATE temp._sync_ctx SET suprimir = 1 WHERE id = 1", []);
+        Ok(Self { conn, anterior })
+    }
+}
+
+impl Drop for SuprimirSyncGuard<'_> {
+    fn drop(&mut self) {
+        let val = if self.anterior { 1 } else { 0 };
+        let _ = self.conn.execute("UPDATE temp._sync_ctx SET suprimir = ?1 WHERE id = 1", [val]);
+    }
+}
+
+pub(crate) fn sync_suprimido(conn: &Connection) -> bool {
+    conn.query_row("SELECT suprimir FROM temp._sync_ctx WHERE id = 1", [], |r| r.get::<_, i64>(0))
+        .map(|v| v != 0)
+        .unwrap_or(false)
+}
+
+fn bancada_dir_da_conexao(conn: &Connection) -> Option<PathBuf> {
+    let mut st = conn.prepare("PRAGMA database_list").ok()?;
+    let mut rows = st.query([]).ok()?;
+    while let Ok(Some(r)) = rows.next() {
+        let nome: String = r.get(1).unwrap_or_default();
+        if nome == "main" {
+            let arq: String = r.get(2).unwrap_or_default();
+            let arq = arq.trim();
+            if !arq.is_empty() && !arq.starts_with(':') {
+                return Path::new(arq).parent().map(Path::to_path_buf);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Recupera `(DeviceLocal, bancada_dir)` associados à conexão sem tocar em `device.toml` em bancos `:memory:`.
+pub(crate) fn contexto_sync(conn: &Connection) -> Res<(crate::sync::DeviceLocal, Option<PathBuf>)> {
+    let bancada_dir = bancada_dir_da_conexao(conn);
+    let salvo = conn
+        .query_row(
+            "SELECT device_id, encarnacao_id, nome, os FROM temp._sync_ctx WHERE id = 1",
+            [],
+            |r| {
+                Ok(crate::sync::DeviceLocal {
+                    device_id: r.get(0)?,
+                    encarnacao_id: r.get(1)?,
+                    nome: r.get(2)?,
+                    os: r.get(3)?,
+                })
+            },
+        )
+        .optional();
+    if let Ok(Some(dev)) = salvo {
+        return Ok((dev, bancada_dir));
+    }
+    let dev = if bancada_dir.is_some() {
+        crate::sync::DeviceLocal::carregar_ou_criar()?
+    } else {
+        crate::sync::DeviceLocal::para_teste("local", crate::sync::identidade::os_normalizado())
+    };
+    let _ = configurar_contexto_sync(conn, &dev, false);
+    Ok((dev, bancada_dir))
+}
+
+fn device_de_hlc(hlc: &str) -> Option<String> {
+    let dev = crate::sync::identidade::device_de_hlc(hlc);
+    if dev.is_empty() { None } else { Some(dev.to_string()) }
+}
+
+pub(crate) fn ler_hlc_anterior_por_id(
+    conn: &Connection,
+    tabela: &str,
+    id: i64,
+) -> Res<(Option<String>, Option<String>)> {
+    let hlc: Option<String> = conn
+        .query_row(&format!("SELECT hlc FROM {tabela} WHERE id = ?1"), [id], |r| r.get(0))
+        .optional()?
+        .filter(|s: &String| !s.trim().is_empty());
+    let dev = hlc.as_deref().and_then(device_de_hlc);
+    Ok((hlc, dev))
+}
+
+fn ler_hlc_anterior_tipo_prop(
+    conn: &Connection,
+    tipo_id: i64,
+    prop_id: i64,
+) -> Res<(Option<String>, Option<String>)> {
+    let hlc: Option<String> = conn
+        .query_row(
+            "SELECT hlc FROM tipo_propriedades WHERE tipo_id = ?1 AND propriedade_id = ?2",
+            params![tipo_id, prop_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .filter(|s: &String| !s.trim().is_empty());
+    let dev = hlc.as_deref().and_then(device_de_hlc);
+    Ok((hlc, dev))
+}
+
+pub(crate) fn ler_uuid_e_hlc_por_id(
+    conn: &Connection,
+    tabela: &str,
+    id: i64,
+) -> Res<Option<(String, Option<String>, Option<String>)>> {
+    let row: Option<(Option<String>, String)> = conn
+        .query_row(&format!("SELECT uuid, hlc FROM {tabela} WHERE id = ?1"), [id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    Ok(row.and_then(|(u, h)| {
+        let uuid = u.filter(|s| !s.trim().is_empty())?;
+        let hlc = if h.trim().is_empty() { None } else { Some(h) };
+        let dev = hlc.as_deref().and_then(device_de_hlc);
+        Some((uuid, hlc, dev))
+    }))
+}
+
+fn avancar_hlc_local(conn: &Connection) -> Res<Option<String>> {
+    if sync_suprimido(conn) {
+        return Ok(None);
+    }
+    let (device, _) = contexto_sync(conn)?;
+    let hlc = crate::sync::identidade::avancar_hlc(
+        conn,
+        &device.device_id,
+        crate::sync::identidade::agora_ms(),
+    )?;
+    Ok(Some(hlc))
+}
+
+pub(crate) fn emitir_upsert(
+    conn: &Connection,
+    tabela: &str,
+    chave: crate::sync::log::ChaveLocal,
+    hlc_anterior: Option<&str>,
+    device_anterior: Option<&str>,
+    autor_texto: Option<&str>,
+) -> Res<()> {
+    if sync_suprimido(conn) {
+        return Ok(());
+    }
+    let (device, bancada_dir) = contexto_sync(conn)?;
+    let autor = match autor_texto {
+        Some(a) => crate::sync::Autor::de_legado(Some(a), &device),
+        None => crate::sync::Autor::humano_local(&device),
+    };
+    crate::sync::log::registrar_upsert(
+        conn,
+        tabela,
+        chave,
+        hlc_anterior,
+        device_anterior,
+        &device,
+        &autor,
+        bancada_dir.as_deref(),
+    )?;
+    Ok(())
+}
+
+pub(crate) fn emitir_tombstone(
+    conn: &Connection,
+    tabela: &str,
+    entidade_uuid: &str,
+    hlc_anterior: Option<&str>,
+    device_anterior: Option<&str>,
+    autor_texto: Option<&str>,
+) -> Res<()> {
+    if sync_suprimido(conn) || entidade_uuid.trim().is_empty() {
+        return Ok(());
+    }
+    let (device, _) = contexto_sync(conn)?;
+    let autor = match autor_texto {
+        Some(a) => crate::sync::Autor::de_legado(Some(a), &device),
+        None => crate::sync::Autor::humano_local(&device),
+    };
+    crate::sync::log::registrar_tombstone(
+        conn,
+        tabela,
+        entidade_uuid,
+        hlc_anterior,
+        device_anterior,
+        &device,
+        &autor,
+    )?;
+    Ok(())
 }
 
 // Cada posição é uma versão. Nunca editar uma migration que já rodou: acrescentar outra.
@@ -711,6 +999,7 @@ fn rotulo_inverso(nome: &str, config: &Value) -> String {
 
 /// Liga ou desliga um item numa propriedade de relação (atalho do MCP e da API: mexe na lista sem reenviar tudo).
 pub fn ligar(conn: &Connection, de: i64, prop: i64, para: i64, desligar: bool, autor: &str) -> Res<()> {
+    let tx = TxGuard::iniciar(conn)?;
     let (_, especie, _) = prop_info(conn, prop)?;
     if especie != "relacao" {
         return Err(Erro::Invalido("essa propriedade não é de relação".into()));
@@ -728,7 +1017,8 @@ pub fn ligar(conn: &Connection, de: i64, prop: i64, para: i64, desligar: bool, a
     } else if !cods.contains(&cod_para) {
         cods.push(cod_para);
     }
-    atualizar_item(conn, de, &json!({ "props": { prop.to_string(): cods }, "autor": autor }))
+    atualizar_item(conn, de, &json!({ "props": { prop.to_string(): cods }, "autor": autor }))?;
+    tx.commit()
 }
 
 /// Resumo dos itens com estes códigos (para mostrar as relações sem carregar cada item).
@@ -944,19 +1234,7 @@ pub fn listar_visoes(conn: &Connection) -> Res<Vec<Visao>> {
     Ok(v)
 }
 
-pub fn criar_visao(conn: &Connection, dados: &Value) -> Res<i64> {
-    let ordem: i64 = conn.query_row("SELECT COALESCE(MAX(ordem), 0) + 1 FROM visoes", [], |r| r.get(0))?;
-    conn.execute(
-        "INSERT INTO visoes (nome, ordem, criado_em) VALUES (?, ?, ?)",
-        params![texto(dados, "nome").filter(|s| !s.is_empty()).unwrap_or("Nova visão".into()), ordem, agora()],
-    )?;
-    let id = conn.last_insert_rowid();
-    atualizar_visao(conn, id, dados)?;
-    Ok(id)
-}
-
-pub fn atualizar_visao(conn: &Connection, id: i64, dados: &Value) -> Res<()> {
-    existe(conn, "visoes", id)?;
+fn aplicar_campos_visao(conn: &Connection, id: i64, dados: &Value) -> Res<()> {
     if let Some(n) = texto(dados, "nome").filter(|s| !s.is_empty()) {
         conn.execute("UPDATE visoes SET nome = ? WHERE id = ?", params![n, id])?;
     }
@@ -988,13 +1266,40 @@ pub fn atualizar_visao(conn: &Connection, id: i64, dados: &Value) -> Res<()> {
     Ok(())
 }
 
+pub fn criar_visao(conn: &Connection, dados: &Value) -> Res<i64> {
+    let tx = TxGuard::iniciar(conn)?;
+    let ordem: i64 = conn.query_row("SELECT COALESCE(MAX(ordem), 0) + 1 FROM visoes", [], |r| r.get(0))?;
+    conn.execute(
+        "INSERT INTO visoes (nome, ordem, criado_em) VALUES (?, ?, ?)",
+        params![texto(dados, "nome").filter(|s| !s.is_empty()).unwrap_or("Nova visão".into()), ordem, agora()],
+    )?;
+    let id = conn.last_insert_rowid();
+    aplicar_campos_visao(conn, id, dados)?;
+    emitir_upsert(conn, "visoes", id.into(), None, None, None)?;
+    tx.commit()?;
+    Ok(id)
+}
+
+pub fn atualizar_visao(conn: &Connection, id: i64, dados: &Value) -> Res<()> {
+    let tx = TxGuard::iniciar(conn)?;
+    existe(conn, "visoes", id)?;
+    let (hlc_ant, dev_ant) = ler_hlc_anterior_por_id(conn, "visoes", id)?;
+    aplicar_campos_visao(conn, id, dados)?;
+    emitir_upsert(conn, "visoes", id.into(), hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
+    tx.commit()
+}
+
 pub fn apagar_visao(conn: &Connection, id: i64) -> Res<()> {
+    let tx = TxGuard::iniciar(conn)?;
     existe(conn, "visoes", id)?;
     if conn.query_row("SELECT fixa FROM visoes WHERE id = ?", [id], |r| r.get::<_, bool>(0))? {
         return Err(Erro::Invalido("Todos os documentos é a visão fixa da bancada; não sai".into()));
     }
+    if let Some((uuid, hlc_ant, dev_ant)) = ler_uuid_e_hlc_por_id(conn, "visoes", id)? {
+        emitir_tombstone(conn, "visoes", &uuid, hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
+    }
     conn.execute("DELETE FROM visoes WHERE id = ?", [id])?;
-    Ok(())
+    tx.commit()
 }
 
 /// Sorteia um código de 7 hexadecimais que ainda não existe nesta bancada nem em nenhuma outra (um só no atelier).
@@ -1045,23 +1350,39 @@ pub(crate) fn migrar_com_contexto(
     bancada_dir: Option<&Path>,
     device: &crate::sync::DeviceLocal,
 ) -> Res<()> {
-    let versao: usize = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize;
+    let versao_inicial: usize =
+        conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize;
     let mut rodou_22 = false;
-    for (i, sql) in MIGRACOES.iter().enumerate().skip(versao) {
-        let tx = conn.unchecked_transaction()?;
-        tx.execute_batch(sql)?;
-        tx.execute_batch(&format!("PRAGMA user_version = {}", i + 1))?;
-        if i + 1 == 15 {
-            // as menções dos documentos que já existiam
-            let ids: Vec<i64> = tx.prepare("SELECT id FROM itens")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
-            for id in ids {
-                indexar_mencoes(&tx, id)?;
+    if versao_inicial < MIGRACOES.len() {
+        // M6: abre cada migração sob BEGIN IMMEDIATE e relê PRAGMA user_version dentro do lock
+        // para impedir corrida `duplicate column` quando app e atelier-mcp abrem simultaneamente.
+        loop {
+            let tx = TxGuard::iniciar(conn)?;
+            let atual: usize =
+                conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize;
+            if atual >= MIGRACOES.len() {
+                tx.commit()?;
+                break;
             }
+            let i = atual;
+            let sql = MIGRACOES[i];
+            conn.execute_batch(sql)?;
+            conn.execute_batch(&format!("PRAGMA user_version = {}", i + 1))?;
+            if i + 1 == 15 {
+                // as menções dos documentos que já existiam
+                let ids: Vec<i64> = conn
+                    .prepare("SELECT id FROM itens")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                for id in ids {
+                    indexar_mencoes(conn, id)?;
+                }
+            }
+            if i + 1 == 22 {
+                rodou_22 = true;
+            }
+            tx.commit()?;
         }
-        if i + 1 == 22 {
-            rodou_22 = true;
-        }
-        tx.commit()?;
     }
     let falta_bancada_id: bool = conn
         .query_row(
@@ -1073,6 +1394,7 @@ pub(crate) fn migrar_com_contexto(
     if rodou_22 || falta_bancada_id {
         crate::sync::migracao::backfill_fundacao(conn, bancada_dir, device)?;
     }
+    configurar_contexto_sync(conn, device, false)?;
     Ok(())
 }
 
@@ -1162,12 +1484,18 @@ pub fn garantir_opcao(conn: &Connection, tipo_id: Option<i64>, prop_id: i64, val
     }
     lista.push(json!({ "nome": valor, "cor": "gray" }));
     let txt = Value::Array(lista).to_string();
+    let tx = TxGuard::iniciar(conn)?;
     if no_tipo {
-        conn.execute("UPDATE tipo_propriedades SET opcoes = ? WHERE tipo_id = ? AND propriedade_id = ?", params![txt, tipo_id, prop_id])?;
+        let tid = tipo_id.ok_or_else(|| Erro::Invalido("tipo_id ausente".into()))?;
+        let (hlc_ant, dev_ant) = ler_hlc_anterior_tipo_prop(conn, tid, prop_id)?;
+        conn.execute("UPDATE tipo_propriedades SET opcoes = ? WHERE tipo_id = ? AND propriedade_id = ?", params![txt, tid, prop_id])?;
+        emitir_upsert(conn, "tipo_propriedades", (tid, prop_id).into(), hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
     } else {
+        let (hlc_ant, dev_ant) = ler_hlc_anterior_por_id(conn, "propriedades", prop_id)?;
         conn.execute("UPDATE propriedades SET opcoes = ? WHERE id = ?", params![txt, prop_id])?;
+        emitir_upsert(conn, "propriedades", prop_id.into(), hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
     }
-    Ok(())
+    tx.commit()
 }
 
 /// Até a 0.2.36 o `esquema` do MCP mostrava as opções de histórico como "Concluído (histórico)"; os agentes copiavam o
@@ -1214,18 +1542,19 @@ pub fn limpar_marca_historico(conn: &Connection) -> Res<usize> {
 
 /// Os documentos com a opção `de` passam a ter `para` (que já existe), e `de` sai da lista.
 fn fundir_opcao(conn: &Connection, tipo_id: Option<i64>, prop_id: i64, de: &str, para: &str) -> Res<()> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = TxGuard::iniciar(conn)?;
     let chave = prop_id.to_string();
     // o nome certo de `para` (a caixa pode ser outra)
-    let linhas: Vec<(i64, Option<i64>, String)> = tx
-        .prepare(&format!("SELECT id, tipo_id, props FROM itens WHERE json_extract(props, '$.\"{prop_id}\"') IS NOT NULL"))?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+    let linhas: Vec<(i64, Option<i64>, String, String, String)> = conn
+        .prepare(&format!("SELECT id, tipo_id, props, props_hlc, hlc FROM itens WHERE json_extract(props, '$.\"{prop_id}\"') IS NOT NULL"))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
         .collect::<Result<_, _>>()?;
-    for (id, t, props) in linhas {
+    for (id, t, props, props_hlc_str, hlc_str) in linhas {
         if tipo_id.is_some() && t != tipo_id {
             continue;
         }
-        let mut v: Value = serde_json::from_str(&props).unwrap_or(json!({}));
+        let v_antes: Value = serde_json::from_str(&props).unwrap_or(json!({}));
+        let mut v = v_antes.clone();
         let novo = match &v[&chave] {
             Value::String(x) if x == de => json!(para),
             Value::Array(l) => {
@@ -1242,11 +1571,20 @@ fn fundir_opcao(conn: &Connection, tipo_id: Option<i64>, prop_id: i64, de: &str,
         };
         if novo != v[&chave] {
             v[&chave] = novo;
-            tx.execute("UPDATE itens SET props = ? WHERE id = ?", params![v.to_string(), id])?;
+            let hlc_ant = if hlc_str.trim().is_empty() { None } else { Some(hlc_str) };
+            let dev_ant = hlc_ant.as_deref().and_then(device_de_hlc);
+            let props_hlc_atual: Value = serde_json::from_str(&props_hlc_str).unwrap_or(json!({}));
+            if let Some(hlc_props) = avancar_hlc_local(conn)? {
+                let phlc_novo = crate::sync::log::atualizar_props_hlc_diff(&v_antes, &v, &props_hlc_atual, &hlc_props);
+                conn.execute("UPDATE itens SET props = ?, props_hlc = ? WHERE id = ?", params![v.to_string(), phlc_novo.to_string(), id])?;
+            } else {
+                conn.execute("UPDATE itens SET props = ? WHERE id = ?", params![v.to_string(), id])?;
+            }
+            emitir_upsert(conn, "itens", id.into(), hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
         }
     }
-    tx.commit()?;
-    mudar_opcao(conn, tipo_id, prop_id, de, &json!({ "apagar": true }))
+    mudar_opcao(conn, tipo_id, prop_id, de, &json!({ "apagar": true }))?;
+    tx.commit()
 }
 
 // ---------- esquema: tipos e propriedades ----------
@@ -1409,21 +1747,7 @@ pub fn esquema(conn: &Connection) -> Res<Value> {
 
 // ---------- modelos (templates) ----------
 
-pub fn criar_modelo(conn: &Connection, dados: &Value) -> Res<i64> {
-    let tipo_id = dados.get("tipo_id").and_then(|v| v.as_i64()).ok_or(Erro::Invalido("o modelo precisa de tipo_id".into()))?;
-    existe(conn, "tipos", tipo_id)?;
-    let nome = texto(dados, "nome").filter(|s| !s.is_empty()).unwrap_or("Modelo".into());
-    conn.execute(
-        "INSERT INTO modelos (tipo_id, nome, criado_em) VALUES (?, ?, ?)",
-        params![tipo_id, nome, agora()],
-    )?;
-    let id = conn.last_insert_rowid();
-    atualizar_modelo(conn, id, dados)?;
-    Ok(id)
-}
-
-pub fn atualizar_modelo(conn: &Connection, id: i64, dados: &Value) -> Res<()> {
-    existe(conn, "modelos", id)?;
+fn aplicar_campos_modelo(conn: &Connection, id: i64, dados: &Value) -> Res<Vec<(i64, Option<String>, Option<String>)>> {
     if let Some(nome) = texto(dados, "nome").filter(|s| !s.is_empty()) {
         conn.execute("UPDATE modelos SET nome = ? WHERE id = ?", params![nome, id])?;
     }
@@ -1436,21 +1760,67 @@ pub fn atualizar_modelo(conn: &Connection, id: i64, dados: &Value) -> Res<()> {
     if let Some(p @ Value::Object(_)) = dados.get("props") {
         conn.execute("UPDATE modelos SET props = ? WHERE id = ?", params![p.to_string(), id])?;
     }
+    let mut desmarcados = vec![];
     if let Some(true) = dados.get("padrao").and_then(|v| v.as_bool()) {
+        let outros: Vec<(i64, String)> = conn
+            .prepare("SELECT id, hlc FROM modelos WHERE tipo_id = (SELECT tipo_id FROM modelos WHERE id = ?1) AND id <> ?1 AND padrao = 1")?
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (oid, ohlc) in outros {
+            let h = if ohlc.trim().is_empty() { None } else { Some(ohlc) };
+            let d = h.as_deref().and_then(device_de_hlc);
+            desmarcados.push((oid, h, d));
+        }
         conn.execute("UPDATE modelos SET padrao = (id = ?1) WHERE tipo_id = (SELECT tipo_id FROM modelos WHERE id = ?1)", [id])?;
     } else if let Some(false) = dados.get("padrao").and_then(|v| v.as_bool()) {
         conn.execute("UPDATE modelos SET padrao = 0 WHERE id = ?", [id])?;
     }
-    Ok(())
+    Ok(desmarcados)
+}
+
+pub fn criar_modelo(conn: &Connection, dados: &Value) -> Res<i64> {
+    let tx = TxGuard::iniciar(conn)?;
+    let tipo_id = dados.get("tipo_id").and_then(|v| v.as_i64()).ok_or(Erro::Invalido("o modelo precisa de tipo_id".into()))?;
+    existe(conn, "tipos", tipo_id)?;
+    let nome = texto(dados, "nome").filter(|s| !s.is_empty()).unwrap_or("Modelo".into());
+    conn.execute(
+        "INSERT INTO modelos (tipo_id, nome, criado_em) VALUES (?, ?, ?)",
+        params![tipo_id, nome, agora()],
+    )?;
+    let id = conn.last_insert_rowid();
+    let desmarcados = aplicar_campos_modelo(conn, id, dados)?;
+    emitir_upsert(conn, "modelos", id.into(), None, None, None)?;
+    for (oid, h, d) in desmarcados {
+        emitir_upsert(conn, "modelos", oid.into(), h.as_deref(), d.as_deref(), None)?;
+    }
+    tx.commit()?;
+    Ok(id)
+}
+
+pub fn atualizar_modelo(conn: &Connection, id: i64, dados: &Value) -> Res<()> {
+    let tx = TxGuard::iniciar(conn)?;
+    existe(conn, "modelos", id)?;
+    let (hlc_ant, dev_ant) = ler_hlc_anterior_por_id(conn, "modelos", id)?;
+    let desmarcados = aplicar_campos_modelo(conn, id, dados)?;
+    emitir_upsert(conn, "modelos", id.into(), hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
+    for (oid, h, d) in desmarcados {
+        emitir_upsert(conn, "modelos", oid.into(), h.as_deref(), d.as_deref(), None)?;
+    }
+    tx.commit()
 }
 
 pub fn apagar_modelo(conn: &Connection, id: i64) -> Res<()> {
+    let tx = TxGuard::iniciar(conn)?;
     existe(conn, "modelos", id)?;
+    if let Some((uuid, hlc_ant, dev_ant)) = ler_uuid_e_hlc_por_id(conn, "modelos", id)? {
+        emitir_tombstone(conn, "modelos", &uuid, hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
+    }
     conn.execute("DELETE FROM modelos WHERE id = ?", [id])?;
-    Ok(())
+    tx.commit()
 }
 
 pub fn criar_tipo(conn: &Connection, dados: &Value) -> Res<i64> {
+    let tx = TxGuard::iniciar(conn)?;
     let nome = texto(dados, "nome").filter(|s| !s.is_empty()).ok_or(Erro::Invalido("o tipo precisa de nome".into()))?;
     let icone = texto(dados, "icone").filter(|s| !s.is_empty()).unwrap_or("📄".into());
     let ordem: i64 = conn.query_row("SELECT COALESCE(MAX(ordem), 0) + 1 FROM tipos", [], |r| r.get(0))?;
@@ -1460,6 +1830,7 @@ pub fn criar_tipo(conn: &Connection, dados: &Value) -> Res<i64> {
     )
     .map_err(|e| duplicado(e, "já existe um tipo com esse nome"))?;
     let id = conn.last_insert_rowid();
+    emitir_upsert(conn, "tipos", id.into(), None, None, None)?;
     // todo tipo nasce com Status, que é o mínimo para tabela e kanban fazerem sentido; nenhuma opção nasce contando como
     // concluída (`historico`): quem quiser marca na configuração do tipo
     let status: Option<i64> = conn.query_row("SELECT id FROM propriedades WHERE especie = 'status' ORDER BY id LIMIT 1", [], |r| r.get(0)).optional()?;
@@ -1468,10 +1839,12 @@ pub fn criar_tipo(conn: &Connection, dados: &Value) -> Res<i64> {
             "INSERT INTO tipo_propriedades (tipo_id, propriedade_id, ordem, opcoes) VALUES (?, ?, 1, ?)",
             params![id, pid, r#"[{"nome":"A fazer","cor":"gray"},{"nome":"Em andamento","cor":"blue"},{"nome":"Feito","cor":"green"}]"#],
         )?;
+        emitir_upsert(conn, "tipo_propriedades", (id, pid).into(), None, None, None)?;
     }
     // e já aparece no menu como uma visão em tabela
     // sem seções: uma lista só. Quem quiser cria as suas, com filtro, no botão Seções da visão
     criar_visao(conn, &json!({ "nome": nome, "icone": icone, "layout": "tabela", "filtro": { "tipos": [id] } }))?;
+    tx.commit()?;
     Ok(id)
 }
 
@@ -1485,7 +1858,9 @@ fn duplicado(e: rusqlite::Error, msg: &str) -> Erro {
 }
 
 pub fn atualizar_tipo(conn: &Connection, id: i64, dados: &Value) -> Res<()> {
+    let tx = TxGuard::iniciar(conn)?;
     existe(conn, "tipos", id)?;
+    let (hlc_ant, dev_ant) = ler_hlc_anterior_por_id(conn, "tipos", id)?;
     if let Some(nome) = texto(dados, "nome").filter(|s| !s.is_empty()) {
         conn.execute("UPDATE tipos SET nome = ? WHERE id = ?", params![nome, id])
             .map_err(|e| duplicado(e, "já existe um tipo com esse nome"))?;
@@ -1499,18 +1874,127 @@ pub fn atualizar_tipo(conn: &Connection, id: i64, dados: &Value) -> Res<()> {
     if let Some(ordem) = dados.get("ordem").and_then(|v| v.as_i64()) {
         conn.execute("UPDATE tipos SET ordem = ? WHERE id = ?", params![ordem, id])?;
     }
-    Ok(())
+    emitir_upsert(conn, "tipos", id.into(), hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
+    tx.commit()
 }
 
 pub fn apagar_tipo(conn: &Connection, id: i64) -> Res<()> {
+    let tx = TxGuard::iniciar(conn)?;
     existe(conn, "tipos", id)?;
+    let tipo_info = ler_uuid_e_hlc_por_id(conn, "tipos", id)?;
+    // Captura tipo_propriedades, modelos, visões exclusivas e itens afetados ANTES do DELETE
+    let tps: Vec<(String, String)> = if let Some((ref tipo_uuid, _, _)) = tipo_info {
+        conn.prepare(
+            "SELECT COALESCE(p.uuid, ''), tp.hlc \
+             FROM tipo_propriedades tp JOIN propriedades p ON p.id = tp.propriedade_id \
+             WHERE tp.tipo_id = ?1",
+        )?
+        .query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|(pu, _)| !pu.is_empty())
+        .map(|(pu, h)| (format!("{tipo_uuid}:{pu}"), h))
+        .collect()
+    } else {
+        vec![]
+    };
+    let modelos_apagar: Vec<(String, String)> = conn
+        .prepare("SELECT COALESCE(uuid, ''), hlc FROM modelos WHERE tipo_id = ?1")?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let visoes_apagar: Vec<(String, String)> = conn
+        .prepare("SELECT COALESCE(uuid, ''), hlc FROM visoes WHERE json_extract(filtro, '$.tipos') = json_array(?1)")?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let itens_afetados: Vec<(i64, Option<String>, Option<String>)> = conn
+        .prepare("SELECT id, hlc FROM itens WHERE tipo_id = ?1")?
+        .query_map([id], |r| {
+            let iid: i64 = r.get(0)?;
+            let h: String = r.get(1)?;
+            let h_opt = if h.trim().is_empty() { None } else { Some(h) };
+            let d_opt = h_opt.as_deref().and_then(device_de_hlc);
+            Ok((iid, h_opt, d_opt))
+        })?
+        .collect::<Result<_, _>>()?;
+
+    for (chave, h) in tps {
+        let h_opt = if h.trim().is_empty() { None } else { Some(h) };
+        let d_opt = h_opt.as_deref().and_then(device_de_hlc);
+        emitir_tombstone(conn, "tipo_propriedades", &chave, h_opt.as_deref(), d_opt.as_deref(), None)?;
+    }
+    for (u, h) in modelos_apagar {
+        if !u.is_empty() {
+            let h_opt = if h.trim().is_empty() { None } else { Some(h) };
+            let d_opt = h_opt.as_deref().and_then(device_de_hlc);
+            emitir_tombstone(conn, "modelos", &u, h_opt.as_deref(), d_opt.as_deref(), None)?;
+        }
+    }
+    for (u, h) in visoes_apagar {
+        if !u.is_empty() {
+            let h_opt = if h.trim().is_empty() { None } else { Some(h) };
+            let d_opt = h_opt.as_deref().and_then(device_de_hlc);
+            emitir_tombstone(conn, "visoes", &u, h_opt.as_deref(), d_opt.as_deref(), None)?;
+        }
+    }
+    if let Some((uuid, hlc_ant, dev_ant)) = tipo_info {
+        emitir_tombstone(conn, "tipos", &uuid, hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
+    }
+
     conn.execute("DELETE FROM tipos WHERE id = ?", [id])?;
     // visões que eram só desse tipo ficariam vazias
     conn.execute("DELETE FROM visoes WHERE json_extract(filtro, '$.tipos') = json_array(?)", [id])?;
-    Ok(())
+
+    // C1: limpa referências ao tipo apagado nas visões e propriedades que permanecem
+    let rem_tipo = |tid: i64| tid == id;
+    let rem_prop = |_: i64| false;
+    {
+        let visoes_restantes: Vec<(i64, String, String, String)> = conn
+            .prepare("SELECT id, filtro, config, hlc FROM visoes WHERE filtro != '{}' OR config != '{}'")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<Result<_, _>>()?;
+        for (vid, filtro_str, config_str, hlc_str) in visoes_restantes {
+            let mut filtro: Value = serde_json::from_str(&filtro_str).unwrap_or_else(|_| json!({}));
+            let mut config: Value = serde_json::from_str(&config_str).unwrap_or_else(|_| json!({}));
+            let m1 = crate::sync::tradutor::limpar_refs_visao_filtro(&mut filtro, &rem_tipo, &rem_prop);
+            let m2 = crate::sync::tradutor::limpar_refs_visao_config(&mut config, &rem_tipo, &rem_prop);
+            if m1 || m2 {
+                let hlc_ant = if hlc_str.trim().is_empty() { None } else { Some(hlc_str) };
+                let dev_ant = hlc_ant.as_deref().and_then(device_de_hlc);
+                conn.execute(
+                    "UPDATE visoes SET filtro = ?1, config = ?2 WHERE id = ?3",
+                    params![filtro.to_string(), config.to_string(), vid],
+                )?;
+                emitir_upsert(conn, "visoes", vid.into(), hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
+            }
+        }
+    }
+    {
+        let props_restantes: Vec<(i64, String, String)> = conn
+            .prepare("SELECT id, config, hlc FROM propriedades WHERE config != '{}'")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        for (pid, config_str, hlc_str) in props_restantes {
+            let mut config: Value = serde_json::from_str(&config_str).unwrap_or_else(|_| json!({}));
+            if crate::sync::tradutor::limpar_refs_prop_config(&mut config, &rem_tipo, &rem_prop) {
+                let hlc_ant = if hlc_str.trim().is_empty() { None } else { Some(hlc_str) };
+                let dev_ant = hlc_ant.as_deref().and_then(device_de_hlc);
+                conn.execute(
+                    "UPDATE propriedades SET config = ?1 WHERE id = ?2",
+                    params![config.to_string(), pid],
+                )?;
+                emitir_upsert(conn, "propriedades", pid.into(), hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
+            }
+        }
+    }
+
+    for (iid, h_opt, d_opt) in itens_afetados {
+        emitir_upsert(conn, "itens", iid.into(), h_opt.as_deref(), d_opt.as_deref(), None)?;
+    }
+    tx.commit()
 }
 
 pub fn criar_propriedade(conn: &Connection, dados: &Value) -> Res<i64> {
+    let tx = TxGuard::iniciar(conn)?;
     let nome = texto(dados, "nome").filter(|s| !s.is_empty()).ok_or(Erro::Invalido("a propriedade precisa de nome".into()))?;
     let especie = texto(dados, "especie").unwrap_or("texto".into());
     if !ESPECIES.contains(&especie.as_str()) {
@@ -1523,11 +2007,16 @@ pub fn criar_propriedade(conn: &Connection, dados: &Value) -> Res<i64> {
         params![nome, especie, opcoes.to_string(), config.to_string(), agora()],
     )
     .map_err(|e| duplicado(e, "já existe uma propriedade com esse nome"))?;
-    Ok(conn.last_insert_rowid())
+    let id = conn.last_insert_rowid();
+    emitir_upsert(conn, "propriedades", id.into(), None, None, None)?;
+    tx.commit()?;
+    Ok(id)
 }
 
 pub fn atualizar_propriedade(conn: &Connection, id: i64, dados: &Value) -> Res<()> {
+    let tx = TxGuard::iniciar(conn)?;
     existe(conn, "propriedades", id)?;
+    let (hlc_ant, dev_ant) = ler_hlc_anterior_por_id(conn, "propriedades", id)?;
     if let Some(nome) = texto(dados, "nome").filter(|s| !s.is_empty()) {
         conn.execute("UPDATE propriedades SET nome = ? WHERE id = ?", params![nome, id])
             .map_err(|e| duplicado(e, "já existe uma propriedade com esse nome"))?;
@@ -1544,13 +2033,15 @@ pub fn atualizar_propriedade(conn: &Connection, id: i64, dados: &Value) -> Res<(
     if let Some(c @ Value::Object(_)) = dados.get("config") {
         conn.execute("UPDATE propriedades SET config = ? WHERE id = ?", params![c.to_string(), id])?;
     }
-    Ok(())
+    emitir_upsert(conn, "propriedades", id.into(), hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
+    tx.commit()
 }
 
 /// Mexe numa opção de seleção/status: renomear (os itens que tinham o nome antigo passam a ter o novo), cor,
 /// histórico (conta como concluído) ou apagar (os itens perdem esse valor). Com `tipo_id`, vale a lista do tipo (se
 /// ele tiver lista própria; status sempre tem); sem, a lista da propriedade.
 pub fn mudar_opcao(conn: &Connection, tipo_id: Option<i64>, prop_id: i64, nome: &str, mudanca: &Value) -> Res<()> {
+    let tx = TxGuard::iniciar(conn)?;
     let do_tipo: Option<Value> = match tipo_id {
         Some(t) => conn
             .query_row("SELECT opcoes FROM tipo_propriedades WHERE tipo_id = ? AND propriedade_id = ?", params![t, prop_id], |r| r.get::<_, Option<String>>(0))
@@ -1593,26 +2084,31 @@ pub fn mudar_opcao(conn: &Connection, tipo_id: Option<i64>, prop_id: i64, nome: 
             }
         }
     }
-    let tx = conn.unchecked_transaction()?;
     let txt = lista.to_string();
     if no_tipo {
-        tx.execute("UPDATE tipo_propriedades SET opcoes = ? WHERE tipo_id = ? AND propriedade_id = ?", params![txt, tipo_id, prop_id])?;
+        let tid = tipo_id.ok_or_else(|| Erro::Invalido("tipo_id ausente".into()))?;
+        let (hlc_ant, dev_ant) = ler_hlc_anterior_tipo_prop(conn, tid, prop_id)?;
+        conn.execute("UPDATE tipo_propriedades SET opcoes = ? WHERE tipo_id = ? AND propriedade_id = ?", params![txt, tid, prop_id])?;
+        emitir_upsert(conn, "tipo_propriedades", (tid, prop_id).into(), hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
     } else {
-        tx.execute("UPDATE propriedades SET opcoes = ? WHERE id = ?", params![txt, prop_id])?;
+        let (hlc_ant, dev_ant) = ler_hlc_anterior_por_id(conn, "propriedades", prop_id)?;
+        conn.execute("UPDATE propriedades SET opcoes = ? WHERE id = ?", params![txt, prop_id])?;
+        emitir_upsert(conn, "propriedades", prop_id.into(), hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
     }
     // os itens acompanham: valor simples ou dentro de uma lista (multisseleção); a lista do tipo vale só para ele
     if apagar || novo_nome.is_some() {
-        let mut st = tx.prepare(&format!("SELECT id, tipo_id, props FROM itens WHERE json_extract(props, '$.\"{prop_id}\"') IS NOT NULL"))?;
-        let linhas: Vec<(i64, Option<i64>, String)> = st
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        let mut st = conn.prepare(&format!("SELECT id, tipo_id, props, props_hlc, hlc FROM itens WHERE json_extract(props, '$.\"{prop_id}\"') IS NOT NULL"))?;
+        let linhas: Vec<(i64, Option<i64>, String, String, String)> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
             .collect::<Result<_, _>>()?;
         drop(st);
         let chave = prop_id.to_string();
-        for (id, t, props) in linhas {
+        for (id, t, props, props_hlc_str, hlc_str) in linhas {
             if no_tipo && t != tipo_id {
                 continue;
             }
-            let mut v: Value = serde_json::from_str(&props).unwrap_or(json!({}));
+            let v_antes: Value = serde_json::from_str(&props).unwrap_or(json!({}));
+            let mut v = v_antes.clone();
             let novo = match &v[&chave] {
                 Value::String(x) if x == &antigo => novo_nome.as_ref().map(|n| json!(n)).unwrap_or(Value::Null),
                 Value::Array(l) => json!(l
@@ -1628,11 +2124,21 @@ pub fn mudar_opcao(conn: &Connection, tipo_id: Option<i64>, prop_id: i64, nome: 
             } else {
                 v[&chave] = novo;
             }
-            tx.execute("UPDATE itens SET props = ? WHERE id = ?", params![v.to_string(), id])?;
+            if v != v_antes {
+                let hlc_ant = if hlc_str.trim().is_empty() { None } else { Some(hlc_str) };
+                let dev_ant = hlc_ant.as_deref().and_then(device_de_hlc);
+                let props_hlc_atual: Value = serde_json::from_str(&props_hlc_str).unwrap_or(json!({}));
+                if let Some(hlc_props) = avancar_hlc_local(conn)? {
+                    let phlc_novo = crate::sync::log::atualizar_props_hlc_diff(&v_antes, &v, &props_hlc_atual, &hlc_props);
+                    conn.execute("UPDATE itens SET props = ?, props_hlc = ? WHERE id = ?", params![v.to_string(), phlc_novo.to_string(), id])?;
+                } else {
+                    conn.execute("UPDATE itens SET props = ? WHERE id = ?", params![v.to_string(), id])?;
+                }
+                emitir_upsert(conn, "itens", id.into(), hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
+            }
         }
     }
-    tx.commit()?;
-    Ok(())
+    tx.commit()
 }
 
 /// A nota foi gravada pelo próprio atelier (criação, mudança de propriedade, ligação, pasta, texto editado), e não
@@ -1655,17 +2161,142 @@ pub fn itens_com_valor(conn: &Connection, prop_id: i64) -> Res<i64> {
 }
 
 pub fn apagar_propriedade(conn: &Connection, id: i64) -> Res<()> {
+    let tx = TxGuard::iniciar(conn)?;
     existe(conn, "propriedades", id)?;
-    let tx = conn.unchecked_transaction()?;
-    tx.execute("DELETE FROM propriedades WHERE id = ?", [id])?;
-    tx.execute(&format!("UPDATE itens SET props = json_remove(props, '$.\"{id}\"')"), [])?;
-    tx.commit()?;
-    Ok(())
+    let prop_info_sync = ler_uuid_e_hlc_por_id(conn, "propriedades", id)?;
+    let tps: Vec<(String, String)> = if let Some((ref prop_uuid, _, _)) = prop_info_sync {
+        conn.prepare(
+            "SELECT COALESCE(t.uuid, ''), tp.hlc \
+             FROM tipo_propriedades tp JOIN tipos t ON t.id = tp.tipo_id \
+             WHERE tp.propriedade_id = ?1",
+        )?
+        .query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|(tu, _)| !tu.is_empty())
+        .map(|(tu, h)| (format!("{tu}:{prop_uuid}"), h))
+        .collect()
+    } else {
+        vec![]
+    };
+
+    // Atualiza itens afetados e emite upsert ANTES do DELETE FROM propriedades
+    // (assim props_hlc ainda traduz o id da propriedade para uuid sem falhar).
+    let chave = id.to_string();
+    let itens_afetados: Vec<(i64, String, String, String)> = conn
+        .prepare(&format!(
+            "SELECT id, props, props_hlc, hlc FROM itens \
+             WHERE json_extract(props, '$.\"{id}\"') IS NOT NULL \
+                OR json_extract(props_hlc, '$.\"{id}\"') IS NOT NULL"
+        ))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+    for (iid, props_str, phlc_str, hlc_str) in itens_afetados {
+        let v_antes: Value = serde_json::from_str(&props_str).unwrap_or(json!({}));
+        let mut v_depois = v_antes.clone();
+        if let Some(o) = v_depois.as_object_mut() {
+            o.remove(&chave);
+        }
+        let phlc_atual: Value = serde_json::from_str(&phlc_str).unwrap_or(json!({}));
+        let mut phlc_novo = if let Some(hlc_props) = avancar_hlc_local(conn)? {
+            crate::sync::log::atualizar_props_hlc_diff(&v_antes, &v_depois, &phlc_atual, &hlc_props)
+        } else {
+            phlc_atual
+        };
+        // Remove a chave do props_hlc local após serialização? Não — primeiro emitimos com a propriedade ainda viva,
+        // mas depois que a propriedade sumir de `propriedades`, futuras serializações desse item não podem falhar
+        // tentando traduzir o id deletado! Por isso removemos a chave de `props_hlc` também: o tombstone da propriedade
+        // já garante a remoção dela nas outras réplicas.
+        if let Some(o) = phlc_novo.as_object_mut() {
+            o.remove(&chave);
+        }
+        let hlc_ant = if hlc_str.trim().is_empty() { None } else { Some(hlc_str) };
+        let dev_ant = hlc_ant.as_deref().and_then(device_de_hlc);
+        conn.execute(
+            "UPDATE itens SET props = ?, props_hlc = ? WHERE id = ?",
+            params![v_depois.to_string(), phlc_novo.to_string(), iid],
+        )?;
+        emitir_upsert(conn, "itens", iid.into(), hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
+    }
+
+    // C1: limpa referências à propriedade apagada também em modelos, visões e outras propriedades
+    let rem_tipo = |_: i64| false;
+    let rem_prop = |pid: i64| pid == id;
+    {
+        let modelos_afetados: Vec<(i64, String, String)> = conn
+            .prepare("SELECT id, props, hlc FROM modelos WHERE props != '{}'")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        for (mid, props_str, hlc_str) in modelos_afetados {
+            let mut props: Value = serde_json::from_str(&props_str).unwrap_or_else(|_| json!({}));
+            if crate::sync::tradutor::limpar_props_json(&mut props, &rem_prop) {
+                let hlc_ant = if hlc_str.trim().is_empty() { None } else { Some(hlc_str) };
+                let dev_ant = hlc_ant.as_deref().and_then(device_de_hlc);
+                conn.execute(
+                    "UPDATE modelos SET props = ?1 WHERE id = ?2",
+                    params![props.to_string(), mid],
+                )?;
+                emitir_upsert(conn, "modelos", mid.into(), hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
+            }
+        }
+    }
+    {
+        let visoes_afetadas: Vec<(i64, String, String, String)> = conn
+            .prepare("SELECT id, filtro, config, hlc FROM visoes WHERE filtro != '{}' OR config != '{}'")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<Result<_, _>>()?;
+        for (vid, filtro_str, config_str, hlc_str) in visoes_afetadas {
+            let mut filtro: Value = serde_json::from_str(&filtro_str).unwrap_or_else(|_| json!({}));
+            let mut config: Value = serde_json::from_str(&config_str).unwrap_or_else(|_| json!({}));
+            let m1 = crate::sync::tradutor::limpar_refs_visao_filtro(&mut filtro, &rem_tipo, &rem_prop);
+            let m2 = crate::sync::tradutor::limpar_refs_visao_config(&mut config, &rem_tipo, &rem_prop);
+            if m1 || m2 {
+                let hlc_ant = if hlc_str.trim().is_empty() { None } else { Some(hlc_str) };
+                let dev_ant = hlc_ant.as_deref().and_then(device_de_hlc);
+                conn.execute(
+                    "UPDATE visoes SET filtro = ?1, config = ?2 WHERE id = ?3",
+                    params![filtro.to_string(), config.to_string(), vid],
+                )?;
+                emitir_upsert(conn, "visoes", vid.into(), hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
+            }
+        }
+    }
+    {
+        let outras_props: Vec<(i64, String, String)> = conn
+            .prepare("SELECT id, config, hlc FROM propriedades WHERE id != ?1 AND config != '{}'")?
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        for (pid, config_str, hlc_str) in outras_props {
+            let mut config: Value = serde_json::from_str(&config_str).unwrap_or_else(|_| json!({}));
+            if crate::sync::tradutor::limpar_refs_prop_config(&mut config, &rem_tipo, &rem_prop) {
+                let hlc_ant = if hlc_str.trim().is_empty() { None } else { Some(hlc_str) };
+                let dev_ant = hlc_ant.as_deref().and_then(device_de_hlc);
+                conn.execute(
+                    "UPDATE propriedades SET config = ?1 WHERE id = ?2",
+                    params![config.to_string(), pid],
+                )?;
+                emitir_upsert(conn, "propriedades", pid.into(), hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
+            }
+        }
+    }
+
+    for (chave_tp, h) in tps {
+        let h_opt = if h.trim().is_empty() { None } else { Some(h) };
+        let d_opt = h_opt.as_deref().and_then(device_de_hlc);
+        emitir_tombstone(conn, "tipo_propriedades", &chave_tp, h_opt.as_deref(), d_opt.as_deref(), None)?;
+    }
+    if let Some((uuid, hlc_ant, dev_ant)) = prop_info_sync {
+        emitir_tombstone(conn, "propriedades", &uuid, hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
+    }
+    conn.execute("DELETE FROM propriedades WHERE id = ?", [id])?;
+    tx.commit()
 }
 
 pub fn tipo_por_propriedade(conn: &Connection, tipo_id: i64, prop_id: i64, dados: &Value) -> Res<()> {
+    let tx = TxGuard::iniciar(conn)?;
     existe(conn, "tipos", tipo_id)?;
     existe(conn, "propriedades", prop_id)?;
+    let (hlc_ant, dev_ant) = ler_hlc_anterior_tipo_prop(conn, tipo_id, prop_id)?;
     // sem ordem: a que já está no tipo fica onde está (mudar só as opções não a manda para o fim); nova vai no fim
     let atual: Option<i64> = conn
         .query_row("SELECT ordem FROM tipo_propriedades WHERE tipo_id = ? AND propriedade_id = ?", params![tipo_id, prop_id], |r| r.get(0))
@@ -1684,13 +2315,26 @@ pub fn tipo_por_propriedade(conn: &Connection, tipo_id: i64, prop_id: i64, dados
         let s = if opcoes.is_null() { None } else { Some(opcoes.to_string()) };
         conn.execute("UPDATE tipo_propriedades SET opcoes = ? WHERE tipo_id = ? AND propriedade_id = ?", params![s, tipo_id, prop_id])?;
     }
-    Ok(())
+    emitir_upsert(conn, "tipo_propriedades", (tipo_id, prop_id).into(), hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
+    tx.commit()
 }
 
 pub fn tipo_tira_propriedade(conn: &Connection, tipo_id: i64, prop_id: i64) -> Res<()> {
+    let tx = TxGuard::iniciar(conn)?;
+    let (hlc_ant, dev_ant) = ler_hlc_anterior_tipo_prop(conn, tipo_id, prop_id)?;
+    let existia: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tipo_propriedades WHERE tipo_id = ? AND propriedade_id = ?)",
+        params![tipo_id, prop_id],
+        |r| r.get(0),
+    )?;
+    if existia {
+        if let Ok(chave) = crate::sync::tradutor::tipo_prop_chave_para_uuid(conn, tipo_id, prop_id) {
+            emitir_tombstone(conn, "tipo_propriedades", &chave, hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
+        }
+    }
     // só tira do tipo; os valores ficam guardados nos itens
     conn.execute("DELETE FROM tipo_propriedades WHERE tipo_id = ? AND propriedade_id = ?", params![tipo_id, prop_id])?;
-    Ok(())
+    tx.commit()
 }
 
 fn existe(conn: &Connection, tabela: &str, id: i64) -> Res<()> {
@@ -2184,6 +2828,7 @@ fn autor(dados: &Value) -> String {
 /// Cria o item. Usa o modelo indicado em `modelo_id`, ou o modelo padrão do tipo (a não ser que venha
 /// `"modelo_id": null`). O que vier explícito em `dados` vence o modelo.
 pub fn criar_item(conn: &Connection, dados: &Value) -> Res<i64> {
+    let tx = TxGuard::iniciar(conn)?;
     let mut tipo_id = dados.get("tipo_id").and_then(|v| v.as_i64());
     let modelo: Option<(i64, String, String, String)> = match dados.get("modelo_id") {
         Some(Value::Null) => None,
@@ -2231,21 +2876,31 @@ pub fn criar_item(conn: &Connection, dados: &Value) -> Res<i64> {
             relacoes.insert(k.clone(), props.remove(&k).unwrap_or(Value::Null));
         }
     }
+    let props_val = Value::Object(props);
+    let props_hlc_val = if !props_val.as_object().is_some_and(Map::is_empty) {
+        if let Some(hlc_props) = avancar_hlc_local(conn)? {
+            crate::sync::log::atualizar_props_hlc_diff(&json!({}), &props_val, &json!({}), &hlc_props)
+        } else {
+            json!({})
+        }
+    } else {
+        json!({})
+    };
     let ts = agora();
+    let quem = autor(dados);
     conn.execute(
-        "INSERT INTO itens (codigo, titulo, tipo_id, corpo, pasta, props, criado_em, atualizado_em) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        params![novo_codigo(conn)?, titulo, tipo_id, corpo, pasta, Value::Object(props).to_string(), ts, ts],
+        "INSERT INTO itens (codigo, titulo, tipo_id, corpo, pasta, props, props_hlc, criado_em, atualizado_em) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params![novo_codigo(conn)?, titulo, tipo_id, corpo, pasta, props_val.to_string(), props_hlc_val.to_string(), ts, ts],
     )?;
     let id = conn.last_insert_rowid();
     indexar_mencoes(conn, id)?;
-    anotar(conn, id, "Criado.", &autor(dados))?;
+    emitir_upsert(conn, "itens", id.into(), None, None, Some(&quem))?;
+    anotar(conn, id, "Criado.", &quem)?;
     if !relacoes.is_empty() {
-        if let Err(e) = atualizar_item(conn, id, &json!({ "props": relacoes, "autor": autor(dados) })) {
-            // relação inválida não deixa item pela metade
-            conn.execute("DELETE FROM itens WHERE id = ?", [id])?;
-            return Err(e);
-        }
+        // Se a relação for inválida, o rollback do TxGuard desfaz item, nota e sync_ops atomicamente.
+        atualizar_item(conn, id, &json!({ "props": relacoes, "autor": quem }))?;
     }
+    tx.commit()?;
     Ok(id)
 }
 
@@ -2278,6 +2933,7 @@ pub fn editar_trecho(conn: &Connection, id: i64, trocas: &[(String, String, bool
     if trocas.is_empty() {
         return Err(Erro::Invalido("nenhuma troca: mande de e para (ou trocas: [{de, para}])".into()));
     }
+    let tx = TxGuard::iniciar(conn)?;
     let mut corpo: String = conn.query_row("SELECT corpo FROM itens WHERE id = ? AND apagado_em IS NULL", [id], |r| r.get(0))
         .optional()?
         .ok_or_else(|| Erro::NaoEncontrado("documento".into()))?;
@@ -2296,6 +2952,7 @@ pub fn editar_trecho(conn: &Connection, id: i64, trocas: &[(String, String, bool
     }
     let nota = format!("Texto: {}", resumo.join(" · "));
     atualizar_item(conn, id, &json!({ "corpo": corpo, "autor": autor, "nota_texto": nota }))?;
+    tx.commit()?;
     Ok(nota)
 }
 
@@ -2338,42 +2995,60 @@ const TEXTO_EDITADO: &str = "Texto editado.";
 /// Atualiza só o que veio. Em `props`, valor `null` apaga a propriedade do item.
 /// Toda mudança (título, tipo, propriedade, pasta, texto) vira nota datada na linha do tempo, com o autor.
 pub fn atualizar_item(conn: &Connection, id: i64, dados: &Value) -> Res<()> {
-    let (tipo_atual, props_atual, titulo_atual, corpo_atual, pasta_atual): (Option<i64>, String, String, String, Option<String>) = conn
-        .query_row("SELECT tipo_id, props, titulo, corpo, pasta FROM itens WHERE id = ?", [id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        })
+    let tx = TxGuard::iniciar(conn)?;
+    let (tipo_atual, props_atual, props_hlc_atual, titulo_atual, corpo_atual, pasta_atual, fav_atual, hlc_atual): (
+        Option<i64>,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        bool,
+        String,
+    ) = conn
+        .query_row(
+            "SELECT tipo_id, props, props_hlc, titulo, corpo, pasta, favorito, hlc FROM itens WHERE id = ?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get::<_, i64>(6)? != 0, r.get(7)?)),
+        )
         .optional()?
         .ok_or(Erro::NaoEncontrado(format!("documento {id}")))?;
+    let hlc_ant = if hlc_atual.trim().is_empty() { None } else { Some(hlc_atual) };
+    let dev_ant = hlc_ant.as_deref().and_then(device_de_hlc);
     let quem = autor(dados);
     // favorito: marca e pronto (não é mudança do documento: não mexe no "atualizado" nem na linha do tempo)
     if let Some(f) = dados.get("favorito").and_then(|v| v.as_bool()) {
-        conn.execute("UPDATE itens SET favorito = ? WHERE id = ?", params![f as i64, id])?;
+        if f != fav_atual {
+            conn.execute("UPDATE itens SET favorito = ? WHERE id = ?", params![f as i64, id])?;
+        }
         if dados.as_object().is_some_and(|o| o.keys().all(|k| k == "favorito" || k == "autor")) {
-            return Ok(());
+            if f != fav_atual {
+                emitir_upsert(conn, "itens", id.into(), hlc_ant.as_deref(), dev_ant.as_deref(), Some(&quem))?;
+            }
+            return tx.commit();
         }
     }
-    let tx = conn.unchecked_transaction()?;
     let mut eventos: Vec<String> = vec![];
     let mut editou_texto = false;
 
     if let Some(t) = dados.get("titulo").and_then(|v| v.as_str()) {
         let t = t.trim();
         if t != titulo_atual {
-            tx.execute("UPDATE itens SET titulo = ? WHERE id = ?", params![t, id])?;
+            conn.execute("UPDATE itens SET titulo = ? WHERE id = ?", params![t, id])?;
             eventos.push(format!("Título: {} → {}", if titulo_atual.is_empty() { "—" } else { &titulo_atual }, t));
         }
     }
     if let Some(c) = dados.get("corpo").and_then(|v| v.as_str()) {
         if c != corpo_atual {
-            tx.execute("UPDATE itens SET corpo = ? WHERE id = ?", params![c, id])?;
-            indexar_mencoes(&tx, id)?;
+            conn.execute("UPDATE itens SET corpo = ? WHERE id = ?", params![c, id])?;
+            indexar_mencoes(conn, id)?;
             editou_texto = true;
         }
     }
     if let Some(p) = dados.get("pasta") {
         let p = p.as_str().map(|s| s.trim()).filter(|s| !s.is_empty());
         if p != pasta_atual.as_deref() {
-            tx.execute("UPDATE itens SET pasta = ? WHERE id = ?", params![p, id])?;
+            conn.execute("UPDATE itens SET pasta = ? WHERE id = ?", params![p, id])?;
             eventos.push(match p {
                 Some(p) => format!("Pasta: {p}"),
                 None => "Pasta desligada.".into(),
@@ -2383,24 +3058,25 @@ pub fn atualizar_item(conn: &Connection, id: i64, dados: &Value) -> Res<()> {
     if let Some(t) = dados.get("tipo_id") {
         let novo = t.as_i64();
         if let Some(n) = novo {
-            existe(&tx, "tipos", n)?;
+            existe(conn, "tipos", n)?;
         }
         if novo != tipo_atual {
-            tx.execute("UPDATE itens SET tipo_id = ? WHERE id = ?", params![novo, id])?;
-            eventos.push(format!("Tipo: {} → {}", nome_tipo(&tx, tipo_atual)?, nome_tipo(&tx, novo)?));
+            conn.execute("UPDATE itens SET tipo_id = ? WHERE id = ?", params![novo, id])?;
+            eventos.push(format!("Tipo: {} → {}", nome_tipo(conn, tipo_atual)?, nome_tipo(conn, novo)?));
         }
     }
     // relação ligada ou desligada: (outro item, rótulo do lado dele, ligou?)
     let mut do_outro_lado: Vec<(String, String, bool)> = vec![];
     if let Some(Value::Object(novos)) = dados.get("props") {
-        let mut props: Map<String, Value> = serde_json::from_str(&props_atual).unwrap_or_default();
-        let (proprio, _) = resumo_item(&tx, id)?;
+        let props_antes_val: Value = serde_json::from_str(&props_atual).unwrap_or_else(|_| json!({}));
+        let mut props: Map<String, Value> = props_antes_val.as_object().cloned().unwrap_or_default();
+        let (proprio, _) = resumo_item(conn, id)?;
         for (k, v) in novos {
             let pid: i64 = k.parse().map_err(|_| Erro::Invalido(format!("propriedade inválida: {k}")))?;
-            let (nome, especie, config) = prop_info(&tx, pid)?;
+            let (nome, especie, config) = prop_info(conn, pid)?;
             let antes = props.get(k).cloned().unwrap_or(Value::Null);
             let v = if especie == "relacao" {
-                normalizar_relacao(&tx, Some(&proprio), v, config.get("um_so").and_then(|x| x.as_bool()).unwrap_or(false))?
+                normalizar_relacao(conn, Some(&proprio), v, config.get("um_so").and_then(|x| x.as_bool()).unwrap_or(false))?
             } else if especie == "links" {
                 normalizar_links(v)?
             } else {
@@ -2411,7 +3087,7 @@ pub fn atualizar_item(conn: &Connection, id: i64, dados: &Value) -> Res<()> {
             }
             if especie == "relacao" {
                 let (a, d) = (codigos_de(&antes), codigos_de(&v));
-                eventos.push(format!("{nome}: {} → {}", codigos_legiveis(&tx, &a), codigos_legiveis(&tx, &d)));
+                eventos.push(format!("{nome}: {} → {}", codigos_legiveis(conn, &a), codigos_legiveis(conn, &d)));
                 let inv = rotulo_inverso(&nome, &config);
                 do_outro_lado.extend(d.iter().filter(|c| !a.contains(c)).map(|c| (c.clone(), inv.clone(), true)));
                 do_outro_lado.extend(a.iter().filter(|c| !d.contains(c)).map(|c| (c.clone(), inv.clone(), false)));
@@ -2424,68 +3100,99 @@ pub fn atualizar_item(conn: &Connection, id: i64, dados: &Value) -> Res<()> {
                 props.insert(k.clone(), v);
             }
         }
-        let titulo: String = tx.query_row("SELECT titulo FROM itens WHERE id = ?", [id], |r| r.get(0))?;
+        let titulo: String = conn.query_row("SELECT titulo FROM itens WHERE id = ?", [id], |r| r.get(0))?;
         for (cod, rotulo, ligou) in &do_outro_lado {
-            if let Ok(outro) = id_por_codigo(&tx, cod) {
+            if let Ok(outro) = id_por_codigo(conn, cod) {
                 let verbo = if *ligou { "Ligado" } else { "Desligado" };
-                anotar(&tx, outro, &format!("{verbo}: {rotulo} #{proprio} {titulo}").trim_end().to_string(), &quem)?;
+                anotar(conn, outro, &format!("{verbo}: {rotulo} #{proprio} {titulo}").trim_end().to_string(), &quem)?;
             }
         }
-        tx.execute("UPDATE itens SET props = ? WHERE id = ?", params![Value::Object(props).to_string(), id])?;
+        let props_depois_val = Value::Object(props);
+        if props_depois_val != props_antes_val {
+            let phlc_atual_val: Value = serde_json::from_str(&props_hlc_atual).unwrap_or_else(|_| json!({}));
+            if let Some(hlc_props) = avancar_hlc_local(conn)? {
+                let phlc_novo = crate::sync::log::atualizar_props_hlc_diff(
+                    &props_antes_val,
+                    &props_depois_val,
+                    &phlc_atual_val,
+                    &hlc_props,
+                );
+                conn.execute(
+                    "UPDATE itens SET props = ?, props_hlc = ? WHERE id = ?",
+                    params![props_depois_val.to_string(), phlc_novo.to_string(), id],
+                )?;
+            } else {
+                conn.execute("UPDATE itens SET props = ? WHERE id = ?", params![props_depois_val.to_string(), id])?;
+            }
+        }
     }
-    tx.execute("UPDATE itens SET atualizado_em = ? WHERE id = ?", params![agora(), id])?;
+    conn.execute("UPDATE itens SET atualizado_em = ? WHERE id = ?", params![agora(), id])?;
+    emitir_upsert(conn, "itens", id.into(), hlc_ant.as_deref(), dev_ant.as_deref(), Some(&quem))?;
     for e in eventos {
-        anotar(&tx, id, &e, &quem)?;
+        anotar(conn, id, &e, &quem)?;
     }
     // quem diz o que mudou (o `editar_trecho`) ganha uma linha própria, com a versão de antes guardada
     let nota_texto = dados.get("nota_texto").and_then(|v| v.as_str()).filter(|t| !t.trim().is_empty());
     if let (true, Some(t)) = (editou_texto, nota_texto) {
-        guardar_versao(&tx, "item", id, &corpo_atual, &quem)?;
-        anotar(&tx, id, t, &quem)?;
+        guardar_versao(conn, "item", id, &corpo_atual, &quem)?;
+        anotar(conn, id, t, &quem)?;
     } else if editou_texto {
         // edições seguidas (até 30 min) da mesma pessoa viram uma entrada só, com a hora da última
-        let ultima: Option<(i64, String, String)> = tx
-            .query_row("SELECT id, texto, criado_em FROM notas WHERE item_id = ? AND autor = ? ORDER BY criado_em DESC, id DESC LIMIT 1", params![id, quem], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
+        let ultima: Option<(i64, String, String, String)> = conn
+            .query_row(
+                "SELECT id, texto, criado_em, hlc FROM notas WHERE item_id = ? AND autor = ? ORDER BY criado_em DESC, id DESC LIMIT 1",
+                params![id, quem],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
             .optional()?;
-        let recente = ultima.as_ref().is_some_and(|(_, t, quando)| {
+        let recente = ultima.as_ref().is_some_and(|(_, t, quando, _)| {
             t == TEXTO_EDITADO
                 && chrono::DateTime::parse_from_str(quando, "%Y-%m-%dT%H:%M:%S%:z")
                     .is_ok_and(|d| chrono::Local::now().signed_duration_since(d).num_minutes() < 30)
         });
         match ultima {
-            Some((nid, _, _)) if recente => {
-                tx.execute("UPDATE notas SET criado_em = ? WHERE id = ?", params![agora(), nid])?;
+            Some((nid, _, _, nhlc)) if recente => {
+                let nh = if nhlc.trim().is_empty() { None } else { Some(nhlc) };
+                let nd = nh.as_deref().and_then(device_de_hlc);
+                conn.execute("UPDATE notas SET criado_em = ? WHERE id = ?", params![agora(), nid])?;
+                emitir_upsert(conn, "notas", nid.into(), nh.as_deref(), nd.as_deref(), Some(&quem))?;
             }
             _ => {
                 // sessão nova de edição: guarda como o texto estava antes dela
-                guardar_versao(&tx, "item", id, &corpo_atual, &quem)?;
-                anotar(&tx, id, TEXTO_EDITADO, &quem)?;
+                guardar_versao(conn, "item", id, &corpo_atual, &quem)?;
+                anotar(conn, id, TEXTO_EDITADO, &quem)?;
             }
         }
     }
-    tx.commit()?;
-    Ok(())
+    tx.commit()
 }
 
 /// Manda para a lixeira (não apaga de verdade). Some das visões, da busca e do MCP até ser restaurado.
 pub fn apagar_item(conn: &Connection, id: i64, autor: &str) -> Res<()> {
+    let tx = TxGuard::iniciar(conn)?;
     existe(conn, "itens", id)?;
-    conn.execute("UPDATE itens SET apagado_em = ? WHERE id = ? AND apagado_em IS NULL", params![agora(), id])?;
+    let (hlc_ant, dev_ant) = ler_hlc_anterior_por_id(conn, "itens", id)?;
+    let n = conn.execute("UPDATE itens SET apagado_em = ? WHERE id = ? AND apagado_em IS NULL", params![agora(), id])?;
+    if n > 0 {
+        emitir_upsert(conn, "itens", id.into(), hlc_ant.as_deref(), dev_ant.as_deref(), Some(autor))?;
+    }
     anotar(conn, id, "Movido para a lixeira.", autor)?;
-    Ok(())
+    tx.commit()
 }
 
 pub fn restaurar_item(conn: &Connection, id: i64, autor: &str) -> Res<()> {
+    let tx = TxGuard::iniciar(conn)?;
     existe(conn, "itens", id)?;
+    let (hlc_ant, dev_ant) = ler_hlc_anterior_por_id(conn, "itens", id)?;
     conn.execute("UPDATE itens SET apagado_em = NULL WHERE id = ?", [id])?;
+    emitir_upsert(conn, "itens", id.into(), hlc_ant.as_deref(), dev_ant.as_deref(), Some(autor))?;
     anotar(conn, id, "Restaurado da lixeira.", autor)?;
-    Ok(())
+    tx.commit()
 }
 
 /// Apaga de verdade um item que já está na lixeira (com notas e versões). A pasta no disco fica.
 pub fn apagar_de_vez(conn: &Connection, id: i64) -> Res<()> {
+    let tx = TxGuard::iniciar(conn)?;
     let na_lixeira: bool = conn
         .query_row("SELECT apagado_em IS NOT NULL FROM itens WHERE id = ?", [id], |r| r.get(0))
         .optional()?
@@ -2493,20 +3200,92 @@ pub fn apagar_de_vez(conn: &Connection, id: i64) -> Res<()> {
     if !na_lixeira {
         return Err(Erro::Invalido("só apaga de vez o que já está na lixeira".into()));
     }
-    let tx = conn.unchecked_transaction()?;
-    tx.execute("DELETE FROM versoes WHERE (alvo = 'item' AND alvo_id = ?1) OR (alvo = 'nota' AND alvo_id IN (SELECT id FROM notas WHERE item_id = ?1))", [id])?;
-    tx.execute("DELETE FROM itens WHERE id = ?", [id])?;
-    tx.commit()?;
-    Ok(())
+    let item_info = ler_uuid_e_hlc_por_id(conn, "itens", id)?;
+    let notas_apagar: Vec<(String, String)> = conn
+        .prepare("SELECT COALESCE(uuid, ''), hlc FROM notas WHERE item_id = ?1")?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let versoes_apagar: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT COALESCE(uuid, ''), hlc FROM versoes \
+             WHERE (alvo = 'item' AND alvo_id = ?1) \
+                OR (alvo = 'nota' AND alvo_id IN (SELECT id FROM notas WHERE item_id = ?1))",
+        )?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+
+    for (u, h) in versoes_apagar {
+        if !u.is_empty() {
+            let h_opt = if h.trim().is_empty() { None } else { Some(h) };
+            let d_opt = h_opt.as_deref().and_then(device_de_hlc);
+            emitir_tombstone(conn, "versoes", &u, h_opt.as_deref(), d_opt.as_deref(), None)?;
+        }
+    }
+    for (u, h) in notas_apagar {
+        if !u.is_empty() {
+            let h_opt = if h.trim().is_empty() { None } else { Some(h) };
+            let d_opt = h_opt.as_deref().and_then(device_de_hlc);
+            emitir_tombstone(conn, "notas", &u, h_opt.as_deref(), d_opt.as_deref(), None)?;
+        }
+    }
+    if let Some((uuid, hlc_ant, dev_ant)) = item_info {
+        emitir_tombstone(conn, "itens", &uuid, hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
+    }
+
+    conn.execute("DELETE FROM versoes WHERE (alvo = 'item' AND alvo_id = ?1) OR (alvo = 'nota' AND alvo_id IN (SELECT id FROM notas WHERE item_id = ?1))", [id])?;
+    conn.execute("DELETE FROM itens WHERE id = ?", [id])?;
+    tx.commit()
 }
 
 /// Esvazia a lixeira: itens e notas apagados somem de vez. Devolve quantos itens e notas saíram.
 pub fn esvaziar_lixeira(conn: &Connection) -> Res<(usize, usize)> {
-    let tx = conn.unchecked_transaction()?;
-    tx.execute("DELETE FROM versoes WHERE alvo = 'item' AND alvo_id IN (SELECT id FROM itens WHERE apagado_em IS NOT NULL)", [])?;
-    tx.execute("DELETE FROM versoes WHERE alvo = 'nota' AND alvo_id IN (SELECT id FROM notas WHERE apagado_em IS NOT NULL OR item_id IN (SELECT id FROM itens WHERE apagado_em IS NOT NULL))", [])?;
-    let notas = tx.execute("DELETE FROM notas WHERE apagado_em IS NOT NULL", [])?;
-    let itens = tx.execute("DELETE FROM itens WHERE apagado_em IS NOT NULL", [])?;
+    let tx = TxGuard::iniciar(conn)?;
+    let versoes_apagar: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT COALESCE(uuid, ''), hlc FROM versoes \
+             WHERE (alvo = 'item' AND alvo_id IN (SELECT id FROM itens WHERE apagado_em IS NOT NULL)) \
+                OR (alvo = 'nota' AND alvo_id IN (SELECT id FROM notas WHERE apagado_em IS NOT NULL OR item_id IN (SELECT id FROM itens WHERE apagado_em IS NOT NULL)))",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let notas_apagar: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT COALESCE(uuid, ''), hlc FROM notas \
+             WHERE apagado_em IS NOT NULL OR item_id IN (SELECT id FROM itens WHERE apagado_em IS NOT NULL)",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let itens_apagar: Vec<(String, String)> = conn
+        .prepare("SELECT COALESCE(uuid, ''), hlc FROM itens WHERE apagado_em IS NOT NULL")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+
+    for (u, h) in versoes_apagar {
+        if !u.is_empty() {
+            let h_opt = if h.trim().is_empty() { None } else { Some(h) };
+            let d_opt = h_opt.as_deref().and_then(device_de_hlc);
+            emitir_tombstone(conn, "versoes", &u, h_opt.as_deref(), d_opt.as_deref(), None)?;
+        }
+    }
+    for (u, h) in notas_apagar {
+        if !u.is_empty() {
+            let h_opt = if h.trim().is_empty() { None } else { Some(h) };
+            let d_opt = h_opt.as_deref().and_then(device_de_hlc);
+            emitir_tombstone(conn, "notas", &u, h_opt.as_deref(), d_opt.as_deref(), None)?;
+        }
+    }
+    for (u, h) in itens_apagar {
+        if !u.is_empty() {
+            let h_opt = if h.trim().is_empty() { None } else { Some(h) };
+            let d_opt = h_opt.as_deref().and_then(device_de_hlc);
+            emitir_tombstone(conn, "itens", &u, h_opt.as_deref(), d_opt.as_deref(), None)?;
+        }
+    }
+
+    conn.execute("DELETE FROM versoes WHERE alvo = 'item' AND alvo_id IN (SELECT id FROM itens WHERE apagado_em IS NOT NULL)", [])?;
+    conn.execute("DELETE FROM versoes WHERE alvo = 'nota' AND alvo_id IN (SELECT id FROM notas WHERE apagado_em IS NOT NULL OR item_id IN (SELECT id FROM itens WHERE apagado_em IS NOT NULL))", [])?;
+    let notas = conn.execute("DELETE FROM notas WHERE apagado_em IS NOT NULL", [])?;
+    let itens = conn.execute("DELETE FROM itens WHERE apagado_em IS NOT NULL", [])?;
     tx.commit()?;
     Ok((itens, notas))
 }
@@ -2514,11 +3293,53 @@ pub fn esvaziar_lixeira(conn: &Connection) -> Res<(usize, usize)> {
 /// Apaga de vez o que está na lixeira há mais de `dias` dias (itens e notas).
 pub fn esvaziar_lixeira_antiga(conn: &Connection, dias: u32) -> Res<(usize, usize)> {
     let corte = (chrono::Local::now() - chrono::Duration::days(dias as i64)).format("%Y-%m-%dT%H:%M:%S%:z").to_string();
-    let tx = conn.unchecked_transaction()?;
-    tx.execute("DELETE FROM versoes WHERE alvo = 'item' AND alvo_id IN (SELECT id FROM itens WHERE apagado_em < ?)", [&corte])?;
-    tx.execute("DELETE FROM versoes WHERE alvo = 'nota' AND alvo_id IN (SELECT id FROM notas WHERE apagado_em < ?1 OR item_id IN (SELECT id FROM itens WHERE apagado_em < ?1))", [&corte])?;
-    let notas = tx.execute("DELETE FROM notas WHERE apagado_em < ?", [&corte])?;
-    let itens = tx.execute("DELETE FROM itens WHERE apagado_em < ?", [&corte])?;
+    let tx = TxGuard::iniciar(conn)?;
+    let versoes_apagar: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT COALESCE(uuid, ''), hlc FROM versoes \
+             WHERE (alvo = 'item' AND alvo_id IN (SELECT id FROM itens WHERE apagado_em < ?1)) \
+                OR (alvo = 'nota' AND alvo_id IN (SELECT id FROM notas WHERE apagado_em < ?1 OR item_id IN (SELECT id FROM itens WHERE apagado_em < ?1)))",
+        )?
+        .query_map([&corte], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let notas_apagar: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT COALESCE(uuid, ''), hlc FROM notas \
+             WHERE apagado_em < ?1 OR item_id IN (SELECT id FROM itens WHERE apagado_em < ?1)",
+        )?
+        .query_map([&corte], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let itens_apagar: Vec<(String, String)> = conn
+        .prepare("SELECT COALESCE(uuid, ''), hlc FROM itens WHERE apagado_em < ?1")?
+        .query_map([&corte], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+
+    for (u, h) in versoes_apagar {
+        if !u.is_empty() {
+            let h_opt = if h.trim().is_empty() { None } else { Some(h) };
+            let d_opt = h_opt.as_deref().and_then(device_de_hlc);
+            emitir_tombstone(conn, "versoes", &u, h_opt.as_deref(), d_opt.as_deref(), None)?;
+        }
+    }
+    for (u, h) in notas_apagar {
+        if !u.is_empty() {
+            let h_opt = if h.trim().is_empty() { None } else { Some(h) };
+            let d_opt = h_opt.as_deref().and_then(device_de_hlc);
+            emitir_tombstone(conn, "notas", &u, h_opt.as_deref(), d_opt.as_deref(), None)?;
+        }
+    }
+    for (u, h) in itens_apagar {
+        if !u.is_empty() {
+            let h_opt = if h.trim().is_empty() { None } else { Some(h) };
+            let d_opt = h_opt.as_deref().and_then(device_de_hlc);
+            emitir_tombstone(conn, "itens", &u, h_opt.as_deref(), d_opt.as_deref(), None)?;
+        }
+    }
+
+    conn.execute("DELETE FROM versoes WHERE alvo = 'item' AND alvo_id IN (SELECT id FROM itens WHERE apagado_em < ?)", [&corte])?;
+    conn.execute("DELETE FROM versoes WHERE alvo = 'nota' AND alvo_id IN (SELECT id FROM notas WHERE apagado_em < ?1 OR item_id IN (SELECT id FROM itens WHERE apagado_em < ?1))", [&corte])?;
+    let notas = conn.execute("DELETE FROM notas WHERE apagado_em < ?", [&corte])?;
+    let itens = conn.execute("DELETE FROM itens WHERE apagado_em < ?", [&corte])?;
     tx.commit()?;
     Ok((itens, notas))
 }
@@ -2549,11 +3370,14 @@ fn guardar_versao(conn: &Connection, alvo: &str, alvo_id: i64, conteudo: &str, a
     if conteudo.trim().is_empty() {
         return Ok(());
     }
+    let tx = TxGuard::iniciar(conn)?;
     conn.execute(
         "INSERT INTO versoes (alvo, alvo_id, conteudo, autor, criado_em) VALUES (?, ?, ?, ?, ?)",
         params![alvo, alvo_id, conteudo, autor, agora()],
     )?;
-    Ok(())
+    let vid = conn.last_insert_rowid();
+    emitir_upsert(conn, "versoes", vid.into(), None, None, Some(autor))?;
+    tx.commit()
 }
 
 /// Versões anteriores de um texto (`alvo` = "item" para o corpo, "nota" para uma nota), mais recente primeiro.
@@ -2570,58 +3394,73 @@ pub fn versoes(conn: &Connection, alvo: &str, alvo_id: i64) -> Res<Vec<Value>> {
 
 /// Volta um texto a uma versão anterior. O texto atual vira versão também (nada se perde).
 pub fn restaurar_versao(conn: &Connection, versao_id: i64, autor: &str) -> Res<()> {
+    let tx = TxGuard::iniciar(conn)?;
     let (alvo, alvo_id, conteudo): (String, i64, String) = conn
         .query_row("SELECT alvo, alvo_id, conteudo FROM versoes WHERE id = ?", [versao_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?
         .ok_or(Erro::NaoEncontrado(format!("versão {versao_id}")))?;
     match alvo.as_str() {
         "item" => {
-            let atual: String = conn.query_row("SELECT corpo FROM itens WHERE id = ?", [alvo_id], |r| r.get(0))?;
+            let (atual, hlc_atual): (String, String) = conn.query_row("SELECT corpo, hlc FROM itens WHERE id = ?", [alvo_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let hlc_ant = if hlc_atual.trim().is_empty() { None } else { Some(hlc_atual) };
+            let dev_ant = hlc_ant.as_deref().and_then(device_de_hlc);
             guardar_versao(conn, "item", alvo_id, &atual, autor)?;
             conn.execute("UPDATE itens SET corpo = ?, atualizado_em = ? WHERE id = ?", params![conteudo, agora(), alvo_id])?;
             indexar_mencoes(conn, alvo_id)?;
+            emitir_upsert(conn, "itens", alvo_id.into(), hlc_ant.as_deref(), dev_ant.as_deref(), Some(autor))?;
             anotar(conn, alvo_id, "Texto restaurado de uma versão anterior.", autor)?;
         }
         "nota" => editar_nota(conn, alvo_id, &conteudo, autor)?,
         outro => return Err(Erro::Invalido(format!("versão de tipo desconhecido: {outro}"))),
     }
-    Ok(())
+    tx.commit()
 }
 
 /// Corrige o texto de uma nota; a hora original continua, e a da edição fica em `editado_em`.
 pub fn editar_nota(conn: &Connection, id: i64, texto: &str, autor: &str) -> Res<()> {
-    let antes: String = conn
-        .query_row("SELECT texto FROM notas WHERE id = ?", [id], |r| r.get(0))
+    let tx = TxGuard::iniciar(conn)?;
+    let (antes, hlc_atual): (String, String) = conn
+        .query_row("SELECT texto, hlc FROM notas WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?
         .ok_or(Erro::NaoEncontrado(format!("nota {id}")))?;
     if texto.trim().is_empty() {
         return Err(Erro::Invalido("nota vazia".into()));
     }
     if antes == texto.trim() {
-        return Ok(());
+        return tx.commit();
     }
+    let hlc_ant = if hlc_atual.trim().is_empty() { None } else { Some(hlc_atual) };
+    let dev_ant = hlc_ant.as_deref().and_then(device_de_hlc);
     guardar_versao(conn, "nota", id, &antes, autor)?;
     conn.execute("UPDATE notas SET texto = ?, editado_em = ? WHERE id = ?", params![texto.trim(), agora(), id])?;
     indexar_mencoes(conn, item_da_nota(conn, id)?)?;
-    Ok(())
+    emitir_upsert(conn, "notas", id.into(), hlc_ant.as_deref(), dev_ant.as_deref(), Some(autor))?;
+    tx.commit()
 }
 
 /// Nota vai para a lixeira (some da linha do tempo; dá para restaurar).
 pub fn apagar_nota(conn: &Connection, id: i64) -> Res<()> {
+    let tx = TxGuard::iniciar(conn)?;
     existe(conn, "notas", id)?;
+    let (hlc_ant, dev_ant) = ler_hlc_anterior_por_id(conn, "notas", id)?;
     conn.execute("UPDATE notas SET apagado_em = ? WHERE id = ?", params![agora(), id])?;
     indexar_mencoes(conn, item_da_nota(conn, id)?)?;
-    Ok(())
+    emitir_upsert(conn, "notas", id.into(), hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
+    tx.commit()
 }
 
 pub fn restaurar_nota(conn: &Connection, id: i64) -> Res<()> {
+    let tx = TxGuard::iniciar(conn)?;
     existe(conn, "notas", id)?;
+    let (hlc_ant, dev_ant) = ler_hlc_anterior_por_id(conn, "notas", id)?;
     conn.execute("UPDATE notas SET apagado_em = NULL WHERE id = ?", [id])?;
     indexar_mencoes(conn, item_da_nota(conn, id)?)?;
-    Ok(())
+    emitir_upsert(conn, "notas", id.into(), hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
+    tx.commit()
 }
 
 pub fn anotar(conn: &Connection, item_id: i64, texto: &str, autor: &str) -> Res<i64> {
+    let tx = TxGuard::iniciar(conn)?;
     conn.execute(
         "INSERT INTO notas (item_id, texto, autor, criado_em) VALUES (?, ?, ?, ?)",
         params![item_id, texto, autor, agora()],
@@ -2631,6 +3470,8 @@ pub fn anotar(conn: &Connection, item_id: i64, texto: &str, autor: &str) -> Res<
     if texto.contains('#') {
         indexar_mencoes(conn, item_id)?;
     }
+    emitir_upsert(conn, "notas", id.into(), None, None, Some(autor))?;
+    tx.commit()?;
     Ok(id)
 }
 
@@ -2941,7 +3782,8 @@ mod testes {
             c.execute_batch(&format!("PRAGMA user_version = {}", i + 1)).unwrap();
         }
         c.execute_batch(
-            "INSERT INTO itens (id, codigo, titulo, tipo_id, props, criado_em, atualizado_em) VALUES
+            "INSERT INTO propriedades (id, nome, especie, opcoes, criado_em) VALUES (9, 'Extra', 'marca', '[]', 'x');
+             INSERT INTO itens (id, codigo, titulo, tipo_id, props, criado_em, atualizado_em) VALUES
                (1, 'aaaaaaa', 'Frente', NULL, '{}', 'x', 'x'),
                (2, 'bbbbbbb', 'Filha', 1, '{\"2\":\"Alta\",\"9\":true}', 'x', 'x'),
                (3, 'ccccccc', 'Outra', NULL, '{}', 'x', 'x');
@@ -3058,8 +3900,10 @@ mod testes {
     #[test]
     fn busca_acha_pelo_valor_de_texto_das_propriedades() {
         let c = banco();
-        criar_item(&c, &json!({"titulo": "Conta da AWS", "props": {"7": "ACC-998877", "8": ["prod", "rede"]}, "modelo_id": null})).unwrap();
-        criar_item(&c, &json!({"titulo": "Outra", "props": {"7": "XYZ"}, "modelo_id": null})).unwrap();
+        let p_conta = criar_propriedade(&c, &json!({"nome": "Conta", "especie": "texto"})).unwrap();
+        let p_amb = criar_propriedade(&c, &json!({"nome": "Ambiente", "especie": "multisselecao"})).unwrap();
+        criar_item(&c, &json!({"titulo": "Conta da AWS", "props": {p_conta.to_string(): "ACC-998877", p_amb.to_string(): ["prod", "rede"]}, "modelo_id": null})).unwrap();
+        criar_item(&c, &json!({"titulo": "Outra", "props": {p_conta.to_string(): "XYZ"}, "modelo_id": null})).unwrap();
         let achar = |q: &str| listar_itens(&c, &Filtro { texto: Some(q.into()), ..Default::default() }).unwrap().into_iter().map(|i| i.titulo).collect::<Vec<_>>();
         assert_eq!(achar("acc-9988"), ["Conta da AWS"], "pedaço do valor, sem diferenciar maiúscula");
         assert_eq!(achar("xyz"), ["Outra"]);

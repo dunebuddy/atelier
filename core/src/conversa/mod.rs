@@ -202,6 +202,7 @@ fn obter(bancada: &str, id: i64) -> Result<Arc<Viva>, Erro> {
         return Ok(v.clone());
     }
     let conn = db::abrir(&crate::bancada::banco_da(bancada))?;
+    let _ = banco::finalizar_eventos_pendentes_sync(&conn, id);
     let linha = banco::ler(&conn, id)?;
     let eventos = banco::eventos(&conn, id)?;
     let nota = orquestra::recuperar(&conn, id, |c| vivas.contains_key(&(chave(bancada), c)));
@@ -281,6 +282,7 @@ struct Ator {
     conn: Connection,
     bancada: String,
     id: i64,
+    uuid: String,
     cliente: Option<Arc<Cliente>>,
     entrada: Option<mpsc::UnboundedReceiver<Entrada>>,
     sessao_viva: Option<String>,
@@ -304,6 +306,8 @@ struct Ator {
     compactacoes: HashMap<String, usize>,
     permissoes: HashMap<usize, Value>,
     sujos: BTreeSet<usize>,
+    /// eventos gravados localmente durante streaming de 400ms (sem `sync_ops`) aguardando finalização para emitir `sync_ops`
+    streaming_sem_sync: BTreeSet<usize>,
     linha_suja: bool,
     /// a última vez que o agente mandou alguma coisa
     ultimo_sinal: Instant,
@@ -500,10 +504,11 @@ impl Ator {
             let q = viva.quadro.lock().unwrap_or_else(|e| e.into_inner());
             (q.linha.agente.clone(), q.linha.pai_id, q.eventos.iter().filter(|e| e["tipo"] == "componente" || e["tipo"] == "pergunta").count())
         };
+        let uuid = banco::uuid_da_conversa(&conn, id).unwrap_or_else(|_| id.to_string());
         let mut a = Ator {
-            viva, conn, bancada, id, cliente: None, entrada: None, sessao_viva: None, agente_vivo: agente, yolo_vivo: false, turno: None, fora_do_turno: false, quebrar_bloco: false,
+            viva, conn, bancada, id, uuid, cliente: None, entrada: None, sessao_viva: None, agente_vivo: agente, yolo_vivo: false, turno: None, fora_do_turno: false, quebrar_bloco: false,
             precisa_historico: false, carregando: false, corrente: None, ferramentas: HashMap::new(), nota, planejar_aplicado: None, formularios: HashMap::new(),
-            compactacoes: HashMap::new(), permissoes: HashMap::new(), sujos: BTreeSet::new(), linha_suja: false,
+            compactacoes: HashMap::new(), permissoes: HashMap::new(), sujos: BTreeSet::new(), streaming_sem_sync: BTreeSet::new(), linha_suja: false,
             ultimo_sinal: Instant::now(), enviado_em: None, respondeu: false, partida_fria: false, sem_tela: None, sem_uso: None, falhou_ao_gravar: false, avisado: None, empurrada: None, segundo_plano: vec![], proximo_componente: n as u64 + 1,
             orquestrar_aplicado: false, pai, entregar: None, contou: String::new(), contou_em: Instant::now(), vigia: Default::default(), chat: Default::default(),
             mcp_logins: HashMap::new(), mcp_sem_login: BTreeSet::new(), mudo: None, mcp_fim: None,
@@ -892,6 +897,7 @@ impl Ator {
             q.sugestao = None;
         });
         self.sujos.retain(|i| *i < desde);
+        self.streaming_sem_sync.retain(|i| *i < desde);
         let _ = banco::cortar(&self.conn, self.id, desde);
         self.q(|q| q.fila.retain(|m| m["retorno"].is_null()));
         self.ler_equipe();
@@ -972,8 +978,13 @@ impl Ator {
         self.gravar();
     }
 
-    /// Guarda a imagem que o agente mandou (base64) em `<bancada>/conversas/<id>/`, com o nome pelo conteúdo (a
-    /// mesma imagem de novo não repete). Devolve o caminho.
+    /// Pasta persistente desta conversa em `<bancada>/conversas/<conversa_uuid>/`.
+    fn pasta_conversa(&self) -> PathBuf {
+        PathBuf::from(&self.bancada).join("conversas").join(&self.uuid)
+    }
+
+    /// Guarda a imagem que o agente mandou (base64) em `<bancada>/conversas/<conversa_uuid>/`, com nome
+    /// determinístico BLAKE3 pelo conteúdo (a mesma imagem de novo não repete). Devolve o caminho.
     fn guardar_imagem(&self, c: &Value) -> Option<String> {
         use base64::Engine;
         let dados = base64::engine::general_purpose::STANDARD.decode(c["data"].as_str()?.trim()).ok()?;
@@ -984,43 +995,40 @@ impl Ator {
             "image/svg+xml" => "svg",
             _ => "png",
         };
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        std::hash::Hash::hash(&dados, &mut h);
-        let pasta = PathBuf::from(&self.bancada).join("conversas").join(self.id.to_string());
+        let hex16 = &blake3::hash(&dados).to_hex()[..16];
+        let pasta = self.pasta_conversa();
         std::fs::create_dir_all(&pasta).ok()?;
-        let p = pasta.join(format!("imagem-{:016x}.{ext}", std::hash::Hasher::finish(&h)));
+        let p = pasta.join(format!("imagem-{hex16}.{ext}"));
         if !p.exists() {
             std::fs::write(&p, &dados).ok()?;
         }
         Some(p.to_string_lossy().into_owned())
     }
 
-    /// A entrada ou o resultado que não coube no evento fica inteiro em `<bancada>/conversas/<id>/ferramentas/`: é o que
-    /// o "Abrir" da conversa mostra.
+    /// A entrada ou o resultado que não coube no evento fica inteiro em `<bancada>/conversas/<conversa_uuid>/ferramentas/`:
+    /// é o que o "Abrir" da conversa mostra.
     fn guardar_inteiros(&mut self, i: usize, ferramenta: &str, inteiros: Vec<(&'static str, String)>) {
         if inteiros.is_empty() {
             return;
         }
-        let pasta = PathBuf::from(&self.bancada).join("conversas").join(self.id.to_string()).join("ferramentas");
+        let pasta = self.pasta_conversa().join("ferramentas");
         if std::fs::create_dir_all(&pasta).is_err() {
             return;
         }
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        std::hash::Hash::hash(ferramenta, &mut h);
-        let nome = std::hash::Hasher::finish(&h);
+        let hex16 = &blake3::hash(ferramenta.as_bytes()).to_hex()[..16];
         for (campo, texto) in inteiros {
-            let p = pasta.join(format!("{i}-{nome:016x}-{campo}.txt"));
+            let p = pasta.join(format!("{i}-{hex16}-{campo}.txt"));
             if std::fs::write(&p, texto).is_ok() {
                 self.mudar_evento(i, |e| e[format!("{campo}_arquivo")] = json!(p.to_string_lossy()));
             }
         }
     }
 
-    /// Arquivo colado sem caminho (o Windows entrega só o conteúdo): vai para `<bancada>/conversas/<id>/anexos/`, e o
-    /// anexo passa a ter o caminho, como o do clipe.
+    /// Arquivo colado sem caminho (o Windows entrega só o conteúdo): vai para `<bancada>/conversas/<conversa_uuid>/anexos/`,
+    /// e o anexo passa a ter o caminho, como o do clipe.
     fn guardar_colados(&mut self, anexos: Vec<Value>) -> Vec<Value> {
         use base64::Engine;
-        let dir = PathBuf::from(&self.bancada).join("conversas").join(self.id.to_string()).join("anexos");
+        let dir = self.pasta_conversa().join("anexos");
         let mut l = vec![];
         for mut a in anexos {
             // a imagem colada vai inteira para o agente; a cópia é para abrir depois (e para outro agente poder ler)
@@ -1057,37 +1065,100 @@ impl Ator {
         self.novo_evento(json!({ "tipo": "aviso", "texto": texto, "nivel": nivel }))
     }
 
+    /// Indica se o evento `idx` ainda está mutável em andamento durante o turno atual (M5).
+    /// Enquanto `trabalhando == true`, eventos em andamento são gravados só no SQLite local
+    /// (`emitir_sync = false`) e só emitem `sync_ops` quando finalizam ou em `fim_do_turno()`.
+    fn evento_em_andamento(&self, idx: usize, ev: &Value, corrente_idx: Option<usize>) -> bool {
+        if Some(idx) == corrente_idx {
+            return true;
+        }
+        if ev["tipo"] == "ferramenta" {
+            if matches!(ev["status"].as_str(), Some("pending" | "in_progress" | "")) {
+                return true;
+            }
+            if ev["sub"]["estado"].as_str() == Some("rodando") {
+                return true;
+            }
+            if ev["id"].as_str().is_some_and(|t| self.vigia.aberto(t)) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn gravar(&mut self) {
-        if self.sujos.is_empty() && !self.linha_suja {
+        let trabalhando = self.q(|q| q.trabalhando);
+        let corrente_idx = if trabalhando {
+            self.corrente.as_ref().map(|(_, i, _)| *i)
+        } else {
+            None
+        };
+        let mut indices: BTreeSet<usize> = self.sujos.clone();
+        for &i in &self.streaming_sem_sync {
+            indices.insert(i);
+        }
+        if indices.is_empty() && !self.linha_suja {
             return;
         }
-        let (eventos, linha): (Vec<(usize, Value)>, Option<Linha>) = self.q(|q| {
+        let (candidatos, linha): (Vec<(usize, Value)>, Option<Linha>) = self.q(|q| {
             (
-                self.sujos.iter().filter_map(|i| q.eventos.get(*i).map(|e| (*i, e.clone()))).collect(),
+                indices.iter().filter_map(|i| q.eventos.get(*i).map(|e| (*i, e.clone()))).collect(),
                 self.linha_suja.then(|| q.linha.clone()),
             )
         });
-        let tx = self.conn.unchecked_transaction();
-        for (i, e) in &eventos {
-            if let Err(e) = banco::gravar_evento(&self.conn, self.id, *i, e) {
-                self.falhou_ao_gravar = true;
-                eprintln!("atelier: conversa {}: {e}", self.id);
+        let mut a_gravar: Vec<(usize, Value, bool)> = Vec::with_capacity(candidatos.len());
+        for (i, e) in candidatos {
+            let em_andamento = trabalhando && self.evento_em_andamento(i, &e, corrente_idx);
+            if em_andamento {
+                // Só reescreve no SQLite local se ficou sujo desde o último tick.
+                if self.sujos.contains(&i) {
+                    a_gravar.push((i, e, false));
+                }
+            } else {
+                a_gravar.push((i, e, true));
             }
         }
-        if let Some(l) = linha {
-            if let Err(e) = banco::gravar(&self.conn, &l) {
+        if a_gravar.is_empty() && linha.is_none() {
+            return;
+        }
+        let tx = match self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(tx) => tx,
+            Err(e) => {
                 self.falhou_ao_gravar = true;
                 eprintln!("atelier: conversa {}: {e}", self.id);
+                return;
+            }
+        };
+        for (i, e, emitir_sync) in &a_gravar {
+            if let Err(err) = banco::gravar_evento_com_sync(&tx, self.id, *i, e, *emitir_sync) {
+                self.falhou_ao_gravar = true;
+                eprintln!("atelier: conversa {}: {err}", self.id);
+                return;
             }
         }
-        if let Ok(tx) = tx {
-            if let Err(e) = tx.commit() {
+        if let Some(l) = &linha {
+            if let Err(err) = banco::gravar(&tx, l) {
                 self.falhou_ao_gravar = true;
-                eprintln!("atelier: conversa {}: {e}", self.id);
+                eprintln!("atelier: conversa {}: {err}", self.id);
+                return;
+            }
+        }
+        if let Err(err) = tx.commit() {
+            self.falhou_ao_gravar = true;
+            eprintln!("atelier: conversa {}: {err}", self.id);
+            return;
+        }
+        // Só limpa `sujos` e `linha_suja` após `tx.commit()` retornar `Ok(())`
+        for (i, _, emitir_sync) in &a_gravar {
+            if !*emitir_sync {
+                self.streaming_sem_sync.insert(*i);
+            } else {
+                self.streaming_sem_sync.remove(i);
             }
         }
         self.sujos.clear();
         self.linha_suja = false;
+        self.falhou_ao_gravar = false;
     }
 
     fn encerrar_agente(&mut self) {
@@ -2741,8 +2812,9 @@ pub async fn texto(State(b): State<Banco>, Path(id): Path<i64>, Query(q): Query<
     .await
 }
 
-/// `POST /api/conversas/{id}/anexo?ext=txt`: grava um texto colado grande em `<bancada>/conversas/<id>/anexos/`
-/// com nome `colado-1.<ext>`, `colado-2.<ext>`, … e devolve `{ nome, caminho, tamanho, linhas }`.
+/// `POST /api/conversas/{id}/anexo?ext=txt`: grava um texto colado grande em
+/// `<bancada>/conversas/<conversa_uuid>/anexos/` com nome determinístico `anexo-<16hex_blake3>.<ext>`
+/// e devolve `{ nome, caminho, tamanho, linhas }`.
 pub async fn salvar_anexo(
     State(b): State<Banco>,
     Path(id): Path<i64>,
@@ -2756,12 +2828,15 @@ pub async fn salvar_anexo(
     };
     let v = bloqueando(move || {
         let c = conexao(&banc)?;
-        banco::ler(&c, id)?;
-        let dir = PathBuf::from(&banc).join("conversas").join(id.to_string()).join("anexos");
+        let conversa_uuid = banco::uuid_da_conversa(&c, id)?;
+        let dir = PathBuf::from(&banc).join("conversas").join(&conversa_uuid).join("anexos");
         std::fs::create_dir_all(&dir).map_err(|e| Erro::Invalido(format!("não criei {dir:?}: {e}")))?;
-        let alvo = proximo_colado(&dir, &ext);
-        std::fs::write(&alvo, texto.as_bytes()).map_err(|e| Erro::Invalido(format!("não gravei {alvo:?}: {e}")))?;
-        let nome = alvo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let hex16 = &blake3::hash(texto.as_bytes()).to_hex()[..16];
+        let nome = format!("anexo-{hex16}.{ext}");
+        let alvo = dir.join(&nome);
+        if !alvo.exists() {
+            std::fs::write(&alvo, texto.as_bytes()).map_err(|e| Erro::Invalido(format!("não gravei {alvo:?}: {e}")))?;
+        }
         let linhas = contar_linhas(&texto);
         Ok(json!({
             "nome": nome,
@@ -2772,27 +2847,6 @@ pub async fn salvar_anexo(
     })
     .await?;
     Ok(Json(v))
-}
-
-/// Próximo nome `colado-N.<ext>` livre na pasta de anexos da conversa, continuando após o maior `colado-K.*` já existente.
-fn proximo_colado(dir: &std::path::Path, ext: &str) -> PathBuf {
-    let mut maior: u64 = 0;
-    if let Ok(entradas) = std::fs::read_dir(dir) {
-        for e in entradas.flatten() {
-            let nome = e.file_name();
-            let s = nome.to_string_lossy();
-            if let Some(resto) = s.strip_prefix("colado-") {
-                let num = resto.split('.').next().unwrap_or("");
-                if let Ok(n) = num.parse::<u64>() {
-                    maior = maior.max(n);
-                }
-            }
-        }
-    }
-    ((maior + 1)..)
-        .map(|n| dir.join(format!("colado-{n}.{ext}")))
-        .find(|p| !p.exists())
-        .expect("sempre acha um nome livre")
 }
 
 /// Conta linhas com a mesma convenção do visualizador de texto (ignora quebra final solitária).
@@ -3458,5 +3512,61 @@ mod testes_subagentes {
         let mut w = novo();
         mesclar_ferramenta(&mut w, &json!({ "toolCallId": "w1", "title": "wait", "status": "in_progress", "rawInput": { "senderThreadId": "x", "status": "inProgress" } }));
         assert_eq!(w["oculta"], true);
+    }
+}
+
+#[cfg(test)]
+mod testes_sync_ator {
+    use super::*;
+    use base64::Engine;
+
+    #[test]
+    fn imagem_e_inteiros_usam_conversa_uuid_e_blake3_deterministico() {
+        let dir = std::env::temp_dir().join(format!("atelier-ator-uuid-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        db::migrar(&conn).unwrap();
+        let cid = banco::criar(&conn, None, "claude", None, "Imgs", &json!({})).unwrap();
+        let conv_uuid = banco::uuid_da_conversa(&conn, cid).unwrap();
+        let linha = banco::ler(&conn, cid).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let viva = Arc::new(Viva {
+            cmd: tx,
+            saida: broadcast::channel(16).0,
+            quadro: Mutex::new(Quadro {
+                linha,
+                eventos: vec![json!({ "tipo": "ferramenta", "id": "tool-abc" })],
+                trabalhando: false,
+                iniciando: false,
+                fila: vec![],
+                proximo_id: 1,
+                fila_passou: 0,
+                sugestao: None,
+                equipe: vec![],
+                pendencias: vec![],
+            }),
+        });
+        let mut ator = Ator::novo(viva, conn, dir.to_string_lossy().into_owned(), cid, None);
+
+        // Imagem determinística BLAKE3 em conversas/<conversa_uuid>/
+        let bytes = b"png-falso-deterministico";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let hex_img = &blake3::hash(bytes).to_hex()[..16];
+        let p1 = ator.guardar_imagem(&json!({ "data": b64, "mimeType": "image/png" })).unwrap();
+        let p2 = ator.guardar_imagem(&json!({ "data": b64, "mimeType": "image/png" })).unwrap();
+        assert_eq!(p1, p2);
+        let p1_norm = p1.replace('\\', "/");
+        assert!(p1_norm.ends_with(&format!("/conversas/{conv_uuid}/imagem-{hex_img}.png")), "caminho inesperado: {p1_norm}");
+        assert!(std::path::Path::new(&p1).is_file());
+
+        // Inteiros de ferramenta em conversas/<conversa_uuid>/ferramentas/ com BLAKE3
+        let hex_tool = &blake3::hash(b"tool-abc").to_hex()[..16];
+        ator.guardar_inteiros(0, "tool-abc", vec![("saida", "conteudo grande".into())]);
+        let arq = ator.q(|q| q.eventos[0]["saida_arquivo"].as_str().unwrap().to_string());
+        let arq_norm = arq.replace('\\', "/");
+        assert!(arq_norm.ends_with(&format!("/conversas/{conv_uuid}/ferramentas/0-{hex_tool}-saida.txt")), "caminho inesperado: {arq_norm}");
+        assert_eq!(std::fs::read_to_string(&arq).unwrap(), "conteudo grande");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

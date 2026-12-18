@@ -1,12 +1,28 @@
 //! Backfill idempotente da Migração 22 (fundação de sincronização) e migração
 //! de pastas de anexos de conversa para `conversas/<conversa_uuid>/` com nomes BLAKE3.
 
-use crate::db::{Erro, Res};
+use crate::db::{Erro, Res, TxGuard};
 use crate::sync::identidade::{Autor, DeviceLocal, agora_ms, avancar_hlc};
+use crate::sync::tradutor::{
+    limpar_props_json, limpar_refs_prop_config, limpar_refs_visao_config, limpar_refs_visao_filtro,
+};
 use rusqlite::{Connection, params};
 use serde_json::{Map, Value};
+use std::collections::HashSet;
 use std::path::Path;
 use uuid::Uuid;
+
+/// Deriva UUID canônico determinístico para entidades semente de migração
+/// (`BLAKE3("semente\0" || bancada_id || "\0" || tabela || "\0" || nome)`).
+pub fn uuid_semente(bancada_id: &str, tabela: &str, nome: &str) -> String {
+    let entrada = format!("semente\0{bancada_id}\0{tabela}\0{nome}");
+    let hash = blake3::hash(entrada.as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hash.as_bytes()[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes).to_string()
+}
 
 /// Tabelas com chave primária `id INTEGER` e colunas `uuid` + `hlc`.
 const TABELAS_ID_UUID: &[&str] = &[
@@ -33,52 +49,150 @@ pub fn backfill_fundacao(
     device: &DeviceLocal,
 ) -> Res<()> {
     let now_ms = agora_ms();
-    let tx = conn.unchecked_transaction()?;
 
-    // 1. Metadados obrigatórios em sync_meta
-    garantir_meta(&tx, "bancada_id", &Uuid::new_v4().to_string())?;
-    garantir_meta(&tx, "poda_epoca", "1")?;
-    garantir_meta(&tx, "poda_cutoff_hlc", "")?;
-    garantir_meta(&tx, "encarnacao_id", &device.encarnacao_id)?;
+    // Fase 1 (SQLite puro sob BEGIN IMMEDIATE): metadados, sanitização de órfãos, UUIDs e HLCs.
+    // Commita ANTES de tocar no disco (M6) para que UUIDs nunca mudem se uma renomeação falhar.
+    {
+        let tx = TxGuard::iniciar(conn)?;
 
-    // 2. UUIDs e HLCs em todas as tabelas com id + uuid
-    for tabela in TABELAS_ID_UUID {
-        preencher_uuid_e_hlc_por_id(&tx, tabela, &device.device_id, now_ms)?;
+        // 1. Metadados obrigatórios em sync_meta
+        garantir_meta(conn, "bancada_id", &Uuid::new_v4().to_string())?;
+        garantir_meta(conn, "poda_epoca", "1")?;
+        garantir_meta(conn, "poda_cutoff_hlc", "")?;
+        garantir_meta(conn, "encarnacao_id", &device.encarnacao_id)?;
+
+        let bancada_id: String = conn.query_row(
+            "SELECT valor FROM sync_meta WHERE chave = 'bancada_id'",
+            [],
+            |r| r.get(0),
+        )?;
+
+        // 1b. Sanitiza referências órfãs a propriedades/tipos apagados em bancos legados (C1)
+        sanitizar_referencias_orfas(conn)?;
+
+        // 2. UUIDs (determinísticos para sementes) e HLCs em todas as tabelas com id + uuid
+        for tabela in TABELAS_ID_UUID {
+            preencher_uuid_e_hlc_por_id(conn, &bancada_id, tabela, &device.device_id, now_ms)?;
+        }
+
+        // conversa_eventos usa (conversa_id, seq) e evento_uuid
+        preencher_conversa_eventos(conn, &device.device_id, now_ms)?;
+
+        // tipo_propriedades usa (tipo_id, propriedade_id) e só tem hlc
+        preencher_tipo_propriedades_hlc(conn, &device.device_id, now_ms)?;
+
+        // 3. itens.props_hlc para todas as chaves presentes em itens.props
+        preencher_props_hlc(conn, &device.device_id, now_ms)?;
+
+        // 4. autor_json estruturado (zero NULL/vazio/"{}")
+        preencher_autores(conn, device)?;
+
+        // 5. Bastão e OS em conversas; executor e pasta_rel em conversa_tarefas
+        conn.execute(
+            "UPDATE conversas SET mandatario_device_id = ?1 WHERE mandatario_device_id = ''",
+            [&device.device_id],
+        )?;
+        conn.execute(
+            "UPDATE conversas SET ultimo_os = ?1 WHERE ultimo_os = ''",
+            [&device.os],
+        )?;
+        conn.execute(
+            "UPDATE conversa_tarefas SET executor_device_id = ?1 WHERE executor_device_id = ''",
+            [&device.device_id],
+        )?;
+        preencher_pasta_rel_tarefas(conn, bancada_dir)?;
+
+        tx.commit()?;
     }
 
-    // conversa_eventos usa (conversa_id, seq) e evento_uuid
-    preencher_conversa_eventos(&tx, &device.device_id, now_ms)?;
-
-    // tipo_propriedades usa (tipo_id, propriedade_id) e só tem hlc
-    preencher_tipo_propriedades_hlc(&tx, &device.device_id, now_ms)?;
-
-    // 3. itens.props_hlc para todas as chaves presentes em itens.props
-    preencher_props_hlc(&tx, &device.device_id, now_ms)?;
-
-    // 4. autor_json estruturado (zero NULL/vazio/"{}")
-    preencher_autores(&tx, device)?;
-
-    // 5. Bastão e OS em conversas; executor e pasta_rel em conversa_tarefas
-    tx.execute(
-        "UPDATE conversas SET mandatario_device_id = ?1 WHERE mandatario_device_id = ''",
-        [&device.device_id],
-    )?;
-    tx.execute(
-        "UPDATE conversas SET ultimo_os = ?1 WHERE ultimo_os = ''",
-        [&device.os],
-    )?;
-    tx.execute(
-        "UPDATE conversa_tarefas SET executor_device_id = ?1 WHERE executor_device_id = ''",
-        [&device.device_id],
-    )?;
-    preencher_pasta_rel_tarefas(&tx, bancada_dir)?;
-
-    // 6. Migração de pastas de anexos no disco + atualização de referências no banco
+    // Fase 2 (disco, FORA da transação de UUIDs — M6):
+    // migração de pastas de anexos + atualização de referências no banco.
     if let Some(dir) = bancada_dir {
-        migrar_pastas_anexos(&tx, dir)?;
+        migrar_pastas_anexos(conn, dir)?;
     }
 
-    tx.commit()?;
+    Ok(())
+}
+
+fn sanitizar_referencias_orfas(conn: &Connection) -> Res<()> {
+    let tipos_validos: HashSet<i64> = conn
+        .prepare("SELECT id FROM tipos")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let props_validas: HashSet<i64> = conn
+        .prepare("SELECT id FROM propriedades")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+
+    let rem_tipo = |id: i64| !tipos_validos.contains(&id);
+    let rem_prop = |id: i64| !props_validas.contains(&id);
+
+    // 1. itens.props e itens.props_hlc
+    {
+        let linhas: Vec<(i64, String, String)> = conn
+            .prepare("SELECT id, props, props_hlc FROM itens WHERE props != '{}' OR props_hlc != '{}'")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut upd = conn.prepare("UPDATE itens SET props = ?1, props_hlc = ?2 WHERE id = ?3")?;
+        for (id, props_str, phlc_str) in linhas {
+            let mut props: Value = serde_json::from_str(&props_str).unwrap_or_else(|_| Value::Object(Map::new()));
+            let mut phlc: Value = serde_json::from_str(&phlc_str).unwrap_or_else(|_| Value::Object(Map::new()));
+            let m1 = limpar_props_json(&mut props, &rem_prop);
+            let m2 = limpar_props_json(&mut phlc, &rem_prop);
+            if m1 || m2 {
+                upd.execute(params![props.to_string(), phlc.to_string(), id])?;
+            }
+        }
+    }
+
+    // 2. modelos.props
+    {
+        let linhas: Vec<(i64, String)> = conn
+            .prepare("SELECT id, props FROM modelos WHERE props != '{}'")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut upd = conn.prepare("UPDATE modelos SET props = ?1 WHERE id = ?2")?;
+        for (id, props_str) in linhas {
+            let mut props: Value = serde_json::from_str(&props_str).unwrap_or_else(|_| Value::Object(Map::new()));
+            if limpar_props_json(&mut props, &rem_prop) {
+                upd.execute(params![props.to_string(), id])?;
+            }
+        }
+    }
+
+    // 3. visoes.filtro e visoes.config
+    {
+        let linhas: Vec<(i64, String, String)> = conn
+            .prepare("SELECT id, filtro, config FROM visoes WHERE filtro != '{}' OR config != '{}'")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut upd = conn.prepare("UPDATE visoes SET filtro = ?1, config = ?2 WHERE id = ?3")?;
+        for (id, filtro_str, config_str) in linhas {
+            let mut filtro: Value = serde_json::from_str(&filtro_str).unwrap_or_else(|_| Value::Object(Map::new()));
+            let mut config: Value = serde_json::from_str(&config_str).unwrap_or_else(|_| Value::Object(Map::new()));
+            let m1 = limpar_refs_visao_filtro(&mut filtro, &rem_tipo, &rem_prop);
+            let m2 = limpar_refs_visao_config(&mut config, &rem_tipo, &rem_prop);
+            if m1 || m2 {
+                upd.execute(params![filtro.to_string(), config.to_string(), id])?;
+            }
+        }
+    }
+
+    // 4. propriedades.config
+    {
+        let linhas: Vec<(i64, String)> = conn
+            .prepare("SELECT id, config FROM propriedades WHERE config != '{}'")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut upd = conn.prepare("UPDATE propriedades SET config = ?1 WHERE id = ?2")?;
+        for (id, config_str) in linhas {
+            let mut config: Value = serde_json::from_str(&config_str).unwrap_or_else(|_| Value::Object(Map::new()));
+            if limpar_refs_prop_config(&mut config, &rem_tipo, &rem_prop) {
+                upd.execute(params![config.to_string(), id])?;
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -90,8 +204,78 @@ fn garantir_meta(conn: &Connection, chave: &str, valor: &str) -> Res<()> {
     Ok(())
 }
 
+fn uuid_semente_se_aplicavel(
+    conn: &Connection,
+    bancada_id: &str,
+    tabela: &str,
+    id: i64,
+) -> Res<Option<String>> {
+    match tabela {
+        "visoes" => {
+            let (nome, fixa): (String, i64) =
+                conn.query_row("SELECT nome, fixa FROM visoes WHERE id = ?1", [id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+            let eh_semente = fixa != 0
+                || matches!(
+                    nome.as_str(),
+                    "Todos os documentos"
+                        | "Todos os itens"
+                        | "Hoje"
+                        | "Caixa de entrada"
+                        | "Vence em breve"
+                );
+            if !eh_semente {
+                return Ok(None);
+            }
+            let cand = uuid_semente(bancada_id, "visoes", &nome);
+            let ocupado: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM visoes WHERE uuid = ?1)",
+                [&cand],
+                |r| r.get(0),
+            )?;
+            Ok((!ocupado).then_some(cand))
+        }
+        "propriedades" => {
+            let nome: String =
+                conn.query_row("SELECT nome FROM propriedades WHERE id = ?1", [id], |r| r.get(0))?;
+            if matches!(
+                nome.as_str(),
+                "Status" | "Prioridade" | "Prazo" | "Espaço" | "Tags" | "Frente"
+            ) {
+                let cand = uuid_semente(bancada_id, "propriedades", &nome);
+                let ocupado: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM propriedades WHERE uuid = ?1)",
+                    [&cand],
+                    |r| r.get(0),
+                )?;
+                Ok((!ocupado).then_some(cand))
+            } else {
+                Ok(None)
+            }
+        }
+        "tipos" => {
+            let nome: String =
+                conn.query_row("SELECT nome FROM tipos WHERE id = ?1", [id], |r| r.get(0))?;
+            if matches!(nome.as_str(), "Task" | "Dívida" | "Pendência" | "Desejo" | "Nota") {
+                let cand = uuid_semente(bancada_id, "tipos", &nome);
+                let ocupado: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tipos WHERE uuid = ?1)",
+                    [&cand],
+                    |r| r.get(0),
+                )?;
+                Ok((!ocupado).then_some(cand))
+            } else {
+                Ok(None)
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
 fn preencher_uuid_e_hlc_por_id(
     conn: &Connection,
+    bancada_id: &str,
     tabela: &str,
     device_id: &str,
     now_ms: u64,
@@ -113,7 +297,10 @@ fn preencher_uuid_e_hlc_por_id(
     let mut upd = conn.prepare(&sql_upd)?;
     for (id, uuid_atual, hlc_atual) in linhas {
         let uuid = if uuid_atual.is_empty() {
-            Uuid::new_v4().to_string()
+            match uuid_semente_se_aplicavel(conn, bancada_id, tabela, id)? {
+                Some(u) => u,
+                None => Uuid::new_v4().to_string(),
+            }
         } else {
             uuid_atual
         };
@@ -388,7 +575,9 @@ fn migrar_pastas_anexos(conn: &Connection, bancada_dir: &Path) -> Res<()> {
         }
 
         if moveu_pasta || !renomeados.is_empty() {
+            let tx = TxGuard::iniciar(conn)?;
             atualizar_referencias_conversa(conn, id, &uuid, &renomeados)?;
+            tx.commit()?;
         }
     }
 
@@ -803,6 +992,148 @@ mod testes {
         assert!(!bancada_id.is_empty());
 
         drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c1_backfill_sanitiza_orfaos_e_gera_uuid_deterministico_para_sementes() {
+        let dir1 = std::env::temp_dir().join(format!("atelier-sem1-{}", Uuid::new_v4()));
+        let dir2 = std::env::temp_dir().join(format!("atelier-sem2-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir1).unwrap();
+        std::fs::create_dir_all(&dir2).unwrap();
+        let p1 = dir1.join("atelier.db");
+        let p2 = dir2.join("atelier.db");
+        let bancada_fixa = "11111111-2222-4333-8444-555555555555";
+
+        for p in [&p1, &p2] {
+            let conn = Connection::open(p).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+            migrar_ate_versao_para_teste(&conn, 22).unwrap();
+            conn.execute(
+                "INSERT INTO sync_meta (chave, valor) VALUES ('bancada_id', ?1)",
+                [bancada_fixa],
+            )
+            .unwrap();
+            // Injeta referências órfãs a prop 999 e tipo 888
+            conn.execute_batch(
+                "INSERT INTO itens (id, codigo, titulo, tipo_id, corpo, props, props_hlc, criado_em, atualizado_em) VALUES
+                   (1, 'a1b2c3d', 'Doc', 1, '', '{\"1\":\"A fazer\",\"999\":\"fantasma\"}', '{\"1\":\"h1\",\"999\":\"h2\"}', '2026-01-01', '2026-01-01');
+                 UPDATE modelos SET props = '{\"1\":\"A fazer\",\"999\":\"fantasma\"}' WHERE id = 1;
+                 INSERT INTO visoes (id, nome, layout, filtro, config, criado_em) VALUES
+                   (90, 'Orfa', 'tabela', '{\"tipos\":[1,888],\"props\":{\"999\":[\"x\"]},\"livres\":[999]}', '{\"agrupar_por\":999,\"colunas\":[1,999],\"ordenar\":{\"prop\":999,\"asc\":true}}', '2026-01-01');
+                 UPDATE propriedades SET config = '{\"tipos\":[1,888],\"relacao\":999,\"ordenar\":999}' WHERE id = 2;",
+            )
+            .unwrap();
+        }
+
+        let dev1 = DeviceLocal::para_teste("dev-1", "linux");
+        let dev2 = DeviceLocal::para_teste("dev-2", "windows");
+        let c1 = abrir_com_device(&p1, &dev1).unwrap();
+        let c2 = abrir_com_device(&p2, &dev2).unwrap();
+        // Roda backfill explícito porque bancada_id já existia (simulando migração sobre bancada pareada)
+        backfill_fundacao(&c1, Some(&dir1), &dev1).unwrap();
+        backfill_fundacao(&c2, Some(&dir2), &dev2).unwrap();
+
+        // UUID determinístico das sementes idêntico nos dois dispositivos
+        let u_todos_1: String = c1
+            .query_row("SELECT uuid FROM visoes WHERE fixa = 1", [], |r| r.get(0))
+            .unwrap();
+        let u_todos_2: String = c2
+            .query_row("SELECT uuid FROM visoes WHERE fixa = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(u_todos_1, u_todos_2);
+        assert_eq!(u_todos_1, uuid_semente(bancada_fixa, "visoes", "Todos os documentos"));
+
+        let u_status_1: String = c1
+            .query_row("SELECT uuid FROM propriedades WHERE nome = 'Status'", [], |r| r.get(0))
+            .unwrap();
+        let u_status_2: String = c2
+            .query_row("SELECT uuid FROM propriedades WHERE nome = 'Status'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(u_status_1, u_status_2);
+        assert_eq!(u_status_1, uuid_semente(bancada_fixa, "propriedades", "Status"));
+
+        // Referências órfãs sanitizadas
+        let (ip, iph): (String, String) = c1
+            .query_row("SELECT props, props_hlc FROM itens WHERE id = 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert!(!ip.contains("999"), "{ip}");
+        assert!(!iph.contains("999"), "{iph}");
+
+        let mp: String = c1
+            .query_row("SELECT props FROM modelos WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert!(!mp.contains("999"), "{mp}");
+
+        let (vf, vc): (String, String) = c1
+            .query_row("SELECT filtro, config FROM visoes WHERE id = 90", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert!(!vf.contains("888") && !vf.contains("999"), "{vf}");
+        assert!(!vc.contains("999"), "{vc}");
+
+        let pc: String = c1
+            .query_row("SELECT config FROM propriedades WHERE id = 2", [], |r| r.get(0))
+            .unwrap();
+        assert!(!pc.contains("888") && !pc.contains("999"), "{pc}");
+
+        drop(c1);
+        drop(c2);
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn m6_migracao_concorrente_multi_conexao_sem_duplicate_column() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = std::env::temp_dir().join(format!("atelier-m6-race-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("atelier.db");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;").unwrap();
+            migrar_ate_versao_para_teste(&conn, 21).unwrap();
+            conn.execute(
+                "INSERT INTO itens (id, codigo, titulo, tipo_id, corpo, props, criado_em, atualizado_em) \
+                 VALUES (1, 'a1b2c3d', 'Concorrente', 1, 'corpo', '{}', '2026-01-01', '2026-01-01')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let n = 8usize;
+        let barreira = Arc::new(Barrier::new(n));
+        let mut handles = Vec::with_capacity(n);
+        for i in 0..n {
+            let b = barreira.clone();
+            let p = db_path.clone();
+            handles.push(std::thread::spawn(move || {
+                let dev = DeviceLocal::para_teste(&format!("dev-m6-{i}"), "linux");
+                b.wait();
+                let conn = abrir_com_device(&p, &dev).unwrap();
+                let versao: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+                assert_eq!(versao, 22);
+                let item_uuid: String = conn
+                    .query_row("SELECT uuid FROM itens WHERE id = 1", [], |r| r.get(0))
+                    .unwrap();
+                let bancada_id: String = conn
+                    .query_row("SELECT valor FROM sync_meta WHERE chave = 'bancada_id'", [], |r| r.get(0))
+                    .unwrap();
+                (bancada_id, item_uuid)
+            }));
+        }
+
+        let res: Vec<(String, String)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for par in &res[1..] {
+            assert_eq!(par, &res[0], "todas as conexões devem enxergar o mesmo bancada_id e item_uuid");
+        }
+        assert!(!res[0].0.is_empty() && !res[0].1.is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

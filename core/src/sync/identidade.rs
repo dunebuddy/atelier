@@ -26,15 +26,47 @@ pub struct DeviceLocal {
 }
 
 impl DeviceLocal {
-    /// Carrega `device.toml` de `pasta` ou cria um novo atomicamente (arquivo temporário + rename).
+    fn ler_valido(destino: &Path) -> Res<Option<Self>> {
+        let texto = match std::fs::read_to_string(destino) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Erro::Invalido(format!("não li {destino:?}: {e}"))),
+        };
+        let dev: DeviceLocal = toml::from_str(&texto)
+            .map_err(|e| Erro::Invalido(format!("device.toml inválido em {destino:?}: {e}")))?;
+        if !dev.device_id.trim().is_empty() && !dev.encarnacao_id.trim().is_empty() {
+            Ok(Some(dev))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn aguardar_e_ler_vencedor(destino: &Path) -> Res<Self> {
+        let mut ultimo_erro = None;
+        for tentativa in 0..20 {
+            match Self::ler_valido(destino) {
+                Ok(Some(dev)) => return Ok(dev),
+                Ok(None) => ultimo_erro = Some("device.toml vazio ou incompleto".to_string()),
+                Err(e) => ultimo_erro = Some(e.to_string()),
+            }
+            if tentativa < 19 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        Err(Erro::Invalido(format!(
+            "não consegui ler {destino:?} após criação concorrente: {}",
+            ultimo_erro.unwrap_or_default()
+        )))
+    }
+
+    /// Carrega `device.toml` de `pasta` ou cria um novo atomicamente sem sobrescrever
+    /// (`tmp + hard_link`, com fallback `OpenOptions::create_new` se o filesystem não suportar hard links).
     pub fn carregar_ou_criar_em(pasta: &Path) -> Res<Self> {
+        use std::io::Write;
+
         let destino = pasta.join("device.toml");
         if destino.exists() {
-            let texto = std::fs::read_to_string(&destino)
-                .map_err(|e| Erro::Invalido(format!("não li {destino:?}: {e}")))?;
-            let dev: DeviceLocal = toml::from_str(&texto)
-                .map_err(|e| Erro::Invalido(format!("device.toml inválido em {destino:?}: {e}")))?;
-            if !dev.device_id.trim().is_empty() && !dev.encarnacao_id.trim().is_empty() {
+            if let Some(dev) = Self::ler_valido(&destino)? {
                 return Ok(dev);
             }
         }
@@ -52,25 +84,54 @@ impl DeviceLocal {
         let conteudo = toml::to_string_pretty(&novo)
             .map_err(|e| Erro::Invalido(format!("falha ao serializar device.toml: {e}")))?;
         let tmp = pasta.join(format!(".device.toml.{}.tmp", Uuid::new_v4()));
-        std::fs::write(&tmp, &conteudo)
-            .map_err(|e| Erro::Invalido(format!("não gravei {tmp:?}: {e}")))?;
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|e| Erro::Invalido(format!("não criei {tmp:?}: {e}")))?;
+            f.write_all(conteudo.as_bytes())
+                .and_then(|_| f.sync_all())
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp);
+                    Erro::Invalido(format!("não gravei {tmp:?}: {e}"))
+                })?;
+        }
 
-        if let Err(e) = std::fs::rename(&tmp, &destino) {
-            let _ = std::fs::remove_file(&tmp);
-            // Se outro processo/thread criou `device.toml` em paralelo, usa o que venceu.
-            if destino.exists() {
-                let texto = std::fs::read_to_string(&destino)
-                    .map_err(|er| Erro::Invalido(format!("não li {destino:?}: {er}")))?;
-                if let Ok(dev) = toml::from_str::<DeviceLocal>(&texto) {
-                    if !dev.device_id.trim().is_empty() && !dev.encarnacao_id.trim().is_empty() {
-                        return Ok(dev);
+        // `hard_link` é 100% atômico em POSIX e Windows e NUNCA sobrescreve `destino` se já existir.
+        match std::fs::hard_link(&tmp, &destino) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Ok(novo);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&tmp);
+                return Self::aguardar_e_ler_vencedor(&destino);
+            }
+            Err(_) => {
+                // Fallback para filesystems sem suporte a hard link (ex.: FAT32/exFAT/alguns FUSE):
+                // usa `O_EXCL` (`create_new(true)`), também sem nunca sobrescrever `destino`.
+                let _ = std::fs::remove_file(&tmp);
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&destino)
+                {
+                    Ok(mut f) => {
+                        f.write_all(conteudo.as_bytes())
+                            .and_then(|_| f.sync_all())
+                            .map_err(|e| Erro::Invalido(format!("não gravei {destino:?}: {e}")))?;
+                        return Ok(novo);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        return Self::aguardar_e_ler_vencedor(&destino);
+                    }
+                    Err(e) => {
+                        return Err(Erro::Invalido(format!("não criei {destino:?}: {e}")));
                     }
                 }
             }
-            return Err(Erro::Invalido(format!("não movi {tmp:?} para {destino:?}: {e}")));
         }
-
-        Ok(novo)
     }
 
     /// Carrega ou cria `device.toml` na pasta padrão do atelier (`bancada::pasta_atelier()`).
@@ -390,6 +451,15 @@ pub fn mesclar_hlc_remoto(
     Ok(texto)
 }
 
+/// Extrai o `device_id` embutido em um HLC no formato `"{wall:016x}-{log:04x}-{device_id}"`.
+/// Retorna `""` se o HLC estiver vazio ou não contiver `device_id`.
+pub(crate) fn device_de_hlc(hlc: &str) -> &str {
+    let mut partes = hlc.splitn(3, '-');
+    let _ = partes.next();
+    let _ = partes.next();
+    partes.next().unwrap_or("").trim()
+}
+
 /// Ordem LWW determinística por `(hlc, device_id)`.
 pub fn comparar_lww(hlc_a: &str, dev_a: &str, hlc_b: &str, dev_b: &str) -> Ordering {
     hlc_a.cmp(hlc_b).then_with(|| dev_a.cmp(dev_b))
@@ -503,5 +573,34 @@ mod testes {
         // Mescla válida avança além do remoto
         let mesclado = mesclar_hlc_remoto(&c, "dev-a", &futuro_ok, 1_700_000_000_500).unwrap();
         assert!(mesclado > futuro_ok, "{mesclado} > {futuro_ok}");
+    }
+
+    #[test]
+    fn m3_device_local_criacao_concorrente_sem_corrida() {
+        use std::sync::{Arc, Barrier};
+        let dir = std::env::temp_dir().join(format!("atelier-dev-race-{}", Uuid::new_v4()));
+        let n = 16usize;
+        let barreira = Arc::new(Barrier::new(n));
+        let mut handles = Vec::with_capacity(n);
+        for _ in 0..n {
+            let b = barreira.clone();
+            let d = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                DeviceLocal::carregar_ou_criar_em(&d).unwrap()
+            }));
+        }
+        let resultados: Vec<DeviceLocal> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let primeiro = &resultados[0];
+        for r in &resultados[1..] {
+            assert_eq!(r, primeiro, "todas as threads devem convergir para o mesmo device.toml");
+        }
+        let sobras: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(sobras.is_empty(), "não pode sobrar arquivo .tmp: {sobras:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

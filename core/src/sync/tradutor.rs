@@ -119,6 +119,62 @@ pub fn exigir_id_de_uuid(conn: &Connection, tabela: &'static str, uuid: &str) ->
     })
 }
 
+/// Verifica se `(tabela, uuid)` já foi definitivamente apagada (em `sync_tombstones`)
+/// ou é anterior/igual a `poda_cutoff_hlc` (quando `op_hlc` é informado).
+pub(crate) fn entidade_apagada_ou_podada(
+    conn: &Connection,
+    tabela: &str,
+    uuid: &str,
+    op_hlc: Option<&str>,
+) -> Res<bool> {
+    let tomb: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sync_tombstones WHERE tabela = ?1 AND entidade_uuid = ?2)",
+        rusqlite::params![tabela, uuid],
+        |r| r.get(0),
+    )?;
+    if tomb {
+        return Ok(true);
+    }
+    if let Some(hlc) = op_hlc.map(str::trim).filter(|s| !s.is_empty()) {
+        let cutoff: Option<String> = conn
+            .query_row(
+                "SELECT valor FROM sync_meta WHERE chave = 'poda_cutoff_hlc'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(c) = cutoff.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            if hlc <= c.as_str() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Resolve `uuid → id` local de forma tolerante a entidades já apagadas:
+/// - `Ok(Some(id))` se existe localmente;
+/// - `Ok(None)` se não existe localmente mas está em `sync_tombstones` ou `<= poda_cutoff_hlc`;
+/// - `Err(DependenciaAusente)` se ainda não chegou (fora de ordem).
+pub(crate) fn resolver_id_tolerante(
+    conn: &Connection,
+    tabela: &'static str,
+    uuid: &str,
+    op_hlc: Option<&str>,
+) -> ResTrad<Option<i64>> {
+    let tab = validar_tabela_id_uuid(tabela)?;
+    if let Some(id) = id_de_uuid(conn, tab, uuid)? {
+        return Ok(Some(id));
+    }
+    if entidade_apagada_ou_podada(conn, tab, uuid, op_hlc)? {
+        return Ok(None);
+    }
+    Err(ErroTraducao::DependenciaAusente {
+        tabela: tab,
+        uuid: uuid.to_string(),
+    })
+}
+
 /// Busca o `evento_uuid` de um registro de `conversa_eventos` por `(conversa_id, seq)`.
 pub fn evento_uuid_de_chave(conn: &Connection, conversa_id: i64, seq: i64) -> Res<Option<String>> {
     let val: Option<Option<String>> = conn
@@ -221,6 +277,11 @@ fn tem_letra_drive(s: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
+fn eh_caminho_absoluto_externo(s: &str) -> bool {
+    let t = s.trim();
+    t.starts_with('/') || t.starts_with('\\') || tem_letra_drive(t)
+}
+
 fn validar_segmentos_relativos(resto: &str) -> ResTrad<Vec<String>> {
     if resto.contains('\0') {
         return Err(ErroTraducao::Invalido("caminho contém byte nulo".into()));
@@ -302,15 +363,25 @@ pub fn caminho_para_relativo(caminho: &str, bancada_dir: Option<&Path>) -> Strin
         }
     }
 
+    // Caminhos absolutos externos à bancada (Unix `/...`, Windows `C:\...` ou UNC `\\...`)
+    // ou caminhos relativos com path traversal (`..`), byte nulo ou `:` fora de `@bancada/`
+    // nunca devem vazar para payloads de rede.
+    if eh_caminho_absoluto_externo(bruto) || validar_segmentos_relativos(&caminho_norm).is_err() {
+        return String::new();
+    }
+
     caminho.to_string()
 }
 
 /// Resolve um caminho `@bancada/...` sobre `bancada_dir`, rejeitando *path traversal*,
 /// letras de drive, caminhos absolutos escondidos e Alternate Data Streams (`:`).
 /// Se `bancada_dir` for `None`, valida e mantém o formato normalizado `@bancada/...`.
-/// Caminhos que não começam com `@bancada` são devolvidos sem modificação.
+/// Caminhos absolutos externos fora de `@bancada/...` nunca são aceitos (retornam `""`).
 pub fn relativo_para_local(caminho: &str, bancada_dir: Option<&Path>) -> ResTrad<String> {
     let bruto = caminho.trim();
+    if bruto.is_empty() {
+        return Ok(String::new());
+    }
     if bruto == "@bancada" {
         return Ok(match bancada_dir {
             Some(dir) => dir.to_string_lossy().into_owned(),
@@ -322,6 +393,9 @@ pub fn relativo_para_local(caminho: &str, bancada_dir: Option<&Path>) -> ResTrad
         .strip_prefix("@bancada/")
         .or_else(|| bruto.strip_prefix("@bancada\\"))
     else {
+        if eh_caminho_absoluto_externo(bruto) || validar_segmentos_relativos(bruto).is_err() {
+            return Ok(String::new());
+        }
         return Ok(caminho.to_string());
     };
 
@@ -346,6 +420,139 @@ pub fn relativo_para_local(caminho: &str, bancada_dir: Option<&Path>) -> ResTrad
 
 // ---------- itens.props, itens.props_hlc, modelos.props ----------
 
+fn eh_codigo_item_7hex(s: &str) -> bool {
+    s.len() == 7 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn prop_especie_por_id(conn: &Connection, id: i64) -> Res<Option<String>> {
+    Ok(conn
+        .query_row("SELECT especie FROM propriedades WHERE id = ?1", [id], |r| r.get(0))
+        .optional()?)
+}
+
+fn prop_especie_por_uuid(conn: &Connection, uuid: &str) -> Res<Option<String>> {
+    Ok(conn
+        .query_row("SELECT especie FROM propriedades WHERE uuid = ?1", [uuid], |r| r.get(0))
+        .optional()?)
+}
+
+fn relacao_valor_para_uuid(conn: &Connection, val: &Value) -> ResTrad<Value> {
+    let traduzir_um = |s: &str| -> ResTrad<String> {
+        let limpo = s.trim().trim_start_matches('#');
+        if eh_codigo_item_7hex(limpo) {
+            let uuid: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT uuid FROM itens WHERE lower(codigo) = lower(?1)",
+                    [limpo],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(u) = uuid.flatten().filter(|u| !u.trim().is_empty()) {
+                return Ok(u);
+            }
+        }
+        Ok(s.to_string())
+    };
+
+    match val {
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for elem in arr {
+                if let Some(s) = elem.as_str() {
+                    out.push(Value::String(traduzir_um(s)?));
+                } else {
+                    out.push(elem.clone());
+                }
+            }
+            Ok(Value::Array(out))
+        }
+        Value::String(s) if !s.trim().is_empty() => Ok(Value::String(traduzir_um(s)?)),
+        outro => Ok(outro.clone()),
+    }
+}
+
+/// Relação de propriedade `especie = 'relacao'` cujo item alvo ainda não chegou localmente.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RelacaoPendente {
+    pub prop_uuid: String,
+    pub alvo_uuid: String,
+    pub valor_original: Value,
+}
+
+fn relacao_valor_para_local_tolerante(
+    conn: &Connection,
+    val: &Value,
+    op_hlc: Option<&str>,
+) -> ResTrad<(Value, Vec<String>)> {
+    let mut pendentes = Vec::new();
+    let mut traduzir_um = |s: &str| -> ResTrad<Option<String>> {
+        let limpo = s.trim();
+        if limpo.is_empty() || eh_codigo_item_7hex(limpo) {
+            return Ok(Some(s.to_string()));
+        }
+        let cod: Option<Option<String>> = conn
+            .query_row("SELECT codigo FROM itens WHERE uuid = ?1", [limpo], |r| r.get(0))
+            .optional()?;
+        match cod {
+            Some(Some(c)) if !c.trim().is_empty() => Ok(Some(c)),
+            Some(_) => Ok(None),
+            None => {
+                if entidade_apagada_ou_podada(conn, "itens", limpo, op_hlc)? {
+                    Ok(None)
+                } else {
+                    if !pendentes.iter().any(|u| u == limpo) {
+                        pendentes.push(limpo.to_string());
+                    }
+                    Ok(None)
+                }
+            }
+        }
+    };
+
+    let traduzido = match val {
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for elem in arr {
+                if let Some(s) = elem.as_str() {
+                    if let Some(cod) = traduzir_um(s)? {
+                        out.push(Value::String(cod));
+                    }
+                } else {
+                    out.push(elem.clone());
+                }
+            }
+            Value::Array(out)
+        }
+        Value::String(s) if !s.trim().is_empty() => match traduzir_um(s)? {
+            Some(cod) => Value::String(cod),
+            None => Value::Null,
+        },
+        outro => outro.clone(),
+    };
+
+    Ok((traduzido, pendentes))
+}
+
+/// Retraduz o valor original (em UUIDs) de uma propriedade `relacao` para códigos locais já disponíveis,
+/// preservando a ordem da operação original e respeitando `um_so`.
+pub(crate) fn retraduzir_relacao_para_local(
+    conn: &Connection,
+    valor_original: &Value,
+    um_so: bool,
+    op_hlc: Option<&str>,
+) -> ResTrad<Value> {
+    let (mut val, _) = relacao_valor_para_local_tolerante(conn, valor_original, op_hlc)?;
+    if um_so {
+        if let Value::Array(ref mut arr) = val {
+            if arr.len() > 1 {
+                let ultimo = arr.pop().unwrap();
+                *arr = vec![ultimo];
+            }
+        }
+    }
+    Ok(val)
+}
+
 fn mapa_chaves_prop_para_uuid(conn: &Connection, val: &Value) -> ResTrad<Value> {
     let Some(obj) = val.as_object() else {
         return Ok(val.clone());
@@ -353,7 +560,10 @@ fn mapa_chaves_prop_para_uuid(conn: &Connection, val: &Value) -> ResTrad<Value> 
     let mut out = Map::with_capacity(obj.len());
     for (k, v) in obj {
         let nova_chave = if let Ok(id) = k.parse::<i64>() {
-            exigir_uuid_de_id(conn, "propriedades", id)?
+            match uuid_de_id(conn, "propriedades", id)? {
+                Some(u) => u,
+                None => continue, // descarta silenciosamente referência órfã (C1)
+            }
         } else {
             k.clone()
         };
@@ -362,26 +572,93 @@ fn mapa_chaves_prop_para_uuid(conn: &Connection, val: &Value) -> ResTrad<Value> 
     Ok(Value::Object(out))
 }
 
-fn mapa_chaves_prop_para_local(conn: &Connection, val: &Value) -> ResTrad<Value> {
+fn mapa_chaves_prop_para_local_tolerante(
+    conn: &Connection,
+    val: &Value,
+    op_hlc: Option<&str>,
+) -> ResTrad<Value> {
     let Some(obj) = val.as_object() else {
         return Ok(val.clone());
     };
     let mut out = Map::with_capacity(obj.len());
     for (k, v) in obj {
-        let id = exigir_id_de_uuid(conn, "propriedades", k)?;
+        let Some(id) = resolver_id_tolerante(conn, "propriedades", k, op_hlc)? else {
+            continue; // descarta propriedade já tombstoned/podada (C2)
+        };
         out.insert(id.to_string(), v.clone());
     }
     Ok(Value::Object(out))
 }
 
-/// Traduz chaves `"<prop_id>"` → `"<prop_uuid>"` em `itens.props` e `modelos.props`.
+/// Traduz chaves `"<prop_id>"` → `"<prop_uuid>"` e valores relacionais (`codigo` → `item_uuid`)
+/// em `itens.props` e `modelos.props` (§5.4). Descarta silenciosamente chaves órfãs (C1).
 pub fn props_para_uuid(conn: &Connection, props: &Value) -> ResTrad<Value> {
-    mapa_chaves_prop_para_uuid(conn, props)
+    let Some(obj) = props.as_object() else {
+        return Ok(props.clone());
+    };
+    let mut out = Map::with_capacity(obj.len());
+    for (k, v) in obj {
+        let (nova_chave, especie) = if let Ok(id) = k.parse::<i64>() {
+            let Some(uuid) = uuid_de_id(conn, "propriedades", id)? else {
+                continue; // descarta silenciosamente propriedade apagada (C1)
+            };
+            let esp = prop_especie_por_id(conn, id)?;
+            (uuid, esp)
+        } else {
+            let esp = prop_especie_por_uuid(conn, k)?;
+            (k.clone(), esp)
+        };
+        let novo_valor = if especie.as_deref() == Some("relacao") {
+            relacao_valor_para_uuid(conn, v)?
+        } else {
+            v.clone()
+        };
+        out.insert(nova_chave, novo_valor);
+    }
+    Ok(Value::Object(out))
 }
 
-/// Traduz chaves `"<prop_uuid>"` → `"<prop_id>"` em `itens.props` e `modelos.props`.
+/// Traduz chaves `"<prop_uuid>"` → `"<prop_id>"` e valores relacionais (`item_uuid` → `codigo` local)
+/// de forma tolerante: descarta `prop_uuid` tombstoned/podada (C2) e retorna `RelacaoPendente`
+/// para alvos relacionais ainda ausentes em vez de bloquear em `sync_inbox` (C3).
+pub fn props_para_local_completo(
+    conn: &Connection,
+    props: &Value,
+    op_hlc: Option<&str>,
+) -> ResTrad<(Value, Vec<RelacaoPendente>)> {
+    let Some(obj) = props.as_object() else {
+        return Ok((props.clone(), Vec::new()));
+    };
+    let mut out = Map::with_capacity(obj.len());
+    let mut relacoes_pendentes = Vec::new();
+    for (k, v) in obj {
+        let Some(id) = resolver_id_tolerante(conn, "propriedades", k, op_hlc)? else {
+            continue;
+        };
+        let especie = prop_especie_por_id(conn, id)?;
+        let novo_valor = if especie.as_deref() == Some("relacao") {
+            let (val_local, alvos_pend) = relacao_valor_para_local_tolerante(conn, v, op_hlc)?;
+            for alvo_uuid in alvos_pend {
+                relacoes_pendentes.push(RelacaoPendente {
+                    prop_uuid: k.clone(),
+                    alvo_uuid,
+                    valor_original: v.clone(),
+                });
+            }
+            val_local
+        } else {
+            v.clone()
+        };
+        out.insert(id.to_string(), novo_valor);
+    }
+    Ok((Value::Object(out), relacoes_pendentes))
+}
+
+/// Traduz chaves `"<prop_uuid>"` → `"<prop_id>"` e valores relacionais (`item_uuid` → `codigo` local)
+/// em `itens.props` e `modelos.props` (§5.4).
 pub fn props_para_local(conn: &Connection, props: &Value) -> ResTrad<Value> {
-    mapa_chaves_prop_para_local(conn, props)
+    let (v, _) = props_para_local_completo(conn, props, None)?;
+    Ok(v)
 }
 
 /// Traduz chaves `"<prop_id>"` → `"<prop_uuid>"` em `itens.props_hlc`.
@@ -389,14 +666,24 @@ pub fn props_hlc_para_uuid(conn: &Connection, props_hlc: &Value) -> ResTrad<Valu
     mapa_chaves_prop_para_uuid(conn, props_hlc)
 }
 
+/// Traduz chaves `"<prop_uuid>"` → `"<prop_id>"` em `itens.props_hlc`, descartando tombstoned/podadas.
+pub(crate) fn props_hlc_para_local_tolerante(
+    conn: &Connection,
+    props_hlc: &Value,
+    op_hlc: Option<&str>,
+) -> ResTrad<Value> {
+    mapa_chaves_prop_para_local_tolerante(conn, props_hlc, op_hlc)
+}
+
 /// Traduz chaves `"<prop_uuid>"` → `"<prop_id>"` em `itens.props_hlc`.
 pub fn props_hlc_para_local(conn: &Connection, props_hlc: &Value) -> ResTrad<Value> {
-    mapa_chaves_prop_para_local(conn, props_hlc)
+    props_hlc_para_local_tolerante(conn, props_hlc, None)
 }
 
 // ---------- propriedades.config ----------
 
 /// Traduz `propriedades.config` (`tipos`, `relacao`, `ordenar` numérico) de IDs locais para UUIDs.
+/// Descarta silenciosamente referências órfãs (C1).
 pub fn prop_config_para_uuid(conn: &Connection, config: &Value) -> ResTrad<Value> {
     let Some(obj) = config.as_object() else {
         return Ok(config.clone());
@@ -407,7 +694,9 @@ pub fn prop_config_para_uuid(conn: &Connection, config: &Value) -> ResTrad<Value
         let mut tipos_uuid = Vec::with_capacity(arr.len());
         for v in arr {
             if let Some(id) = v.as_i64() {
-                tipos_uuid.push(Value::String(exigir_uuid_de_id(conn, "tipos", id)?));
+                if let Some(u) = uuid_de_id(conn, "tipos", id)? {
+                    tipos_uuid.push(Value::String(u));
+                }
             } else {
                 tipos_uuid.push(v.clone());
             }
@@ -417,21 +706,39 @@ pub fn prop_config_para_uuid(conn: &Connection, config: &Value) -> ResTrad<Value
 
     if let Some(rel) = obj.get("relacao") {
         if let Some(id) = rel.as_i64() {
-            out.insert("relacao".into(), Value::String(exigir_uuid_de_id(conn, "propriedades", id)?));
+            match uuid_de_id(conn, "propriedades", id)? {
+                Some(u) => {
+                    out.insert("relacao".into(), Value::String(u));
+                }
+                None => {
+                    out.remove("relacao");
+                }
+            }
         }
     }
 
     if let Some(ord) = obj.get("ordenar") {
         if let Some(id) = ord.as_i64() {
-            out.insert("ordenar".into(), Value::String(exigir_uuid_de_id(conn, "propriedades", id)?));
+            match uuid_de_id(conn, "propriedades", id)? {
+                Some(u) => {
+                    out.insert("ordenar".into(), Value::String(u));
+                }
+                None => {
+                    out.remove("ordenar");
+                }
+            }
         }
     }
 
     Ok(Value::Object(out))
 }
 
-/// Traduz `propriedades.config` (`tipos`, `relacao`, `ordenar` de propriedade) de UUIDs para IDs locais.
-pub fn prop_config_para_local(conn: &Connection, config: &Value) -> ResTrad<Value> {
+/// Traduz `propriedades.config` de UUIDs para IDs locais, descartando referências tombstoned/podadas (C2).
+pub(crate) fn prop_config_para_local_tolerante(
+    conn: &Connection,
+    config: &Value,
+    op_hlc: Option<&str>,
+) -> ResTrad<Value> {
     let Some(obj) = config.as_object() else {
         return Ok(config.clone());
     };
@@ -441,7 +748,9 @@ pub fn prop_config_para_local(conn: &Connection, config: &Value) -> ResTrad<Valu
         let mut tipos_id = Vec::with_capacity(arr.len());
         for v in arr {
             if let Some(u) = v.as_str() {
-                tipos_id.push(json!(exigir_id_de_uuid(conn, "tipos", u)?));
+                if let Some(id) = resolver_id_tolerante(conn, "tipos", u, op_hlc)? {
+                    tipos_id.push(json!(id));
+                }
             } else {
                 tipos_id.push(v.clone());
             }
@@ -451,14 +760,28 @@ pub fn prop_config_para_local(conn: &Connection, config: &Value) -> ResTrad<Valu
 
     if let Some(rel) = obj.get("relacao") {
         if let Some(u) = rel.as_str() {
-            out.insert("relacao".into(), json!(exigir_id_de_uuid(conn, "propriedades", u)?));
+            match resolver_id_tolerante(conn, "propriedades", u, op_hlc)? {
+                Some(id) => {
+                    out.insert("relacao".into(), json!(id));
+                }
+                None => {
+                    out.remove("relacao");
+                }
+            }
         }
     }
 
     if let Some(ord) = obj.get("ordenar") {
         if let Some(s) = ord.as_str() {
             if !ORDENAR_FIXO_PROP.contains(&s) {
-                out.insert("ordenar".into(), json!(exigir_id_de_uuid(conn, "propriedades", s)?));
+                match resolver_id_tolerante(conn, "propriedades", s, op_hlc)? {
+                    Some(id) => {
+                        out.insert("ordenar".into(), json!(id));
+                    }
+                    None => {
+                        out.remove("ordenar");
+                    }
+                }
             }
         }
     }
@@ -466,9 +789,15 @@ pub fn prop_config_para_local(conn: &Connection, config: &Value) -> ResTrad<Valu
     Ok(Value::Object(out))
 }
 
+/// Traduz `propriedades.config` (`tipos`, `relacao`, `ordenar` de propriedade) de UUIDs para IDs locais.
+pub fn prop_config_para_local(conn: &Connection, config: &Value) -> ResTrad<Value> {
+    prop_config_para_local_tolerante(conn, config, None)
+}
+
 // ---------- visoes.filtro e visoes.config ----------
 
 /// Traduz `visoes.filtro` (`tipos`, `props`, `datas`, `livres`) de IDs locais para UUIDs.
+/// Descarta silenciosamente referências órfãs (C1).
 pub fn visao_filtro_para_uuid(conn: &Connection, filtro: &Value) -> ResTrad<Value> {
     let Some(obj) = filtro.as_object() else {
         return Ok(filtro.clone());
@@ -479,7 +808,9 @@ pub fn visao_filtro_para_uuid(conn: &Connection, filtro: &Value) -> ResTrad<Valu
         let mut tipos_uuid = Vec::with_capacity(arr.len());
         for v in arr {
             if let Some(id) = v.as_i64() {
-                tipos_uuid.push(Value::String(exigir_uuid_de_id(conn, "tipos", id)?));
+                if let Some(u) = uuid_de_id(conn, "tipos", id)? {
+                    tipos_uuid.push(Value::String(u));
+                }
             } else {
                 tipos_uuid.push(v.clone());
             }
@@ -499,7 +830,9 @@ pub fn visao_filtro_para_uuid(conn: &Connection, filtro: &Value) -> ResTrad<Valu
         let mut livres_uuid = Vec::with_capacity(arr.len());
         for v in arr {
             if let Some(id) = v.as_i64() {
-                livres_uuid.push(Value::String(exigir_uuid_de_id(conn, "propriedades", id)?));
+                if let Some(u) = uuid_de_id(conn, "propriedades", id)? {
+                    livres_uuid.push(Value::String(u));
+                }
             } else {
                 livres_uuid.push(v.clone());
             }
@@ -510,8 +843,12 @@ pub fn visao_filtro_para_uuid(conn: &Connection, filtro: &Value) -> ResTrad<Valu
     Ok(Value::Object(out))
 }
 
-/// Traduz `visoes.filtro` (`tipos`, `props`, `datas`, `livres`) de UUIDs para IDs locais.
-pub fn visao_filtro_para_local(conn: &Connection, filtro: &Value) -> ResTrad<Value> {
+/// Traduz `visoes.filtro` de UUIDs para IDs locais, descartando referências tombstoned/podadas (C2).
+pub(crate) fn visao_filtro_para_local_tolerante(
+    conn: &Connection,
+    filtro: &Value,
+    op_hlc: Option<&str>,
+) -> ResTrad<Value> {
     let Some(obj) = filtro.as_object() else {
         return Ok(filtro.clone());
     };
@@ -521,7 +858,9 @@ pub fn visao_filtro_para_local(conn: &Connection, filtro: &Value) -> ResTrad<Val
         let mut tipos_id = Vec::with_capacity(arr.len());
         for v in arr {
             if let Some(u) = v.as_str() {
-                tipos_id.push(json!(exigir_id_de_uuid(conn, "tipos", u)?));
+                if let Some(id) = resolver_id_tolerante(conn, "tipos", u, op_hlc)? {
+                    tipos_id.push(json!(id));
+                }
             } else {
                 tipos_id.push(v.clone());
             }
@@ -530,18 +869,26 @@ pub fn visao_filtro_para_local(conn: &Connection, filtro: &Value) -> ResTrad<Val
     }
 
     if let Some(props) = obj.get("props") {
-        out.insert("props".into(), mapa_chaves_prop_para_local(conn, props)?);
+        out.insert(
+            "props".into(),
+            mapa_chaves_prop_para_local_tolerante(conn, props, op_hlc)?,
+        );
     }
 
     if let Some(datas) = obj.get("datas") {
-        out.insert("datas".into(), mapa_chaves_prop_para_local(conn, datas)?);
+        out.insert(
+            "datas".into(),
+            mapa_chaves_prop_para_local_tolerante(conn, datas, op_hlc)?,
+        );
     }
 
     if let Some(arr) = obj.get("livres").and_then(Value::as_array) {
         let mut livres_id = Vec::with_capacity(arr.len());
         for v in arr {
             if let Some(u) = v.as_str() {
-                livres_id.push(json!(exigir_id_de_uuid(conn, "propriedades", u)?));
+                if let Some(id) = resolver_id_tolerante(conn, "propriedades", u, op_hlc)? {
+                    livres_id.push(json!(id));
+                }
             } else {
                 livres_id.push(v.clone());
             }
@@ -552,8 +899,13 @@ pub fn visao_filtro_para_local(conn: &Connection, filtro: &Value) -> ResTrad<Val
     Ok(Value::Object(out))
 }
 
+/// Traduz `visoes.filtro` (`tipos`, `props`, `datas`, `livres`) de UUIDs para IDs locais.
+pub fn visao_filtro_para_local(conn: &Connection, filtro: &Value) -> ResTrad<Value> {
+    visao_filtro_para_local_tolerante(conn, filtro, None)
+}
+
 /// Traduz `visoes.config` (`agrupar_por`, `colunas`, `larguras`, `ordenar.prop`, `arvore.prop`,
-/// `secoes[].filtro`) de IDs locais para UUIDs.
+/// `secoes[].filtro`) de IDs locais para UUIDs. Descarta silenciosamente referências órfãs (C1).
 pub fn visao_config_para_uuid(conn: &Connection, config: &Value) -> ResTrad<Value> {
     let Some(obj) = config.as_object() else {
         return Ok(config.clone());
@@ -561,14 +913,23 @@ pub fn visao_config_para_uuid(conn: &Connection, config: &Value) -> ResTrad<Valu
     let mut out = obj.clone();
 
     if let Some(id) = obj.get("agrupar_por").and_then(Value::as_i64) {
-        out.insert("agrupar_por".into(), Value::String(exigir_uuid_de_id(conn, "propriedades", id)?));
+        match uuid_de_id(conn, "propriedades", id)? {
+            Some(u) => {
+                out.insert("agrupar_por".into(), Value::String(u));
+            }
+            None => {
+                out.remove("agrupar_por");
+            }
+        }
     }
 
     if let Some(arr) = obj.get("colunas").and_then(Value::as_array) {
         let mut cols = Vec::with_capacity(arr.len());
         for v in arr {
             if let Some(id) = v.as_i64() {
-                cols.push(Value::String(exigir_uuid_de_id(conn, "propriedades", id)?));
+                if let Some(u) = uuid_de_id(conn, "propriedades", id)? {
+                    cols.push(Value::String(u));
+                }
             } else {
                 cols.push(v.clone());
             }
@@ -580,7 +941,10 @@ pub fn visao_config_para_uuid(conn: &Connection, config: &Value) -> ResTrad<Valu
         let mut novas = Map::with_capacity(larguras.len());
         for (k, v) in larguras {
             let nova_chave = if let Ok(id) = k.parse::<i64>() {
-                exigir_uuid_de_id(conn, "propriedades", id)?
+                match uuid_de_id(conn, "propriedades", id)? {
+                    Some(u) => u,
+                    None => continue,
+                }
             } else {
                 k.clone()
             };
@@ -591,24 +955,47 @@ pub fn visao_config_para_uuid(conn: &Connection, config: &Value) -> ResTrad<Valu
 
     if let Some(ord) = obj.get("ordenar").and_then(Value::as_object) {
         let mut nova_ord = ord.clone();
+        let mut remover_ordenar = false;
         if let Some(p) = ord.get("prop") {
-            if let Some(id) = p.as_i64() {
-                nova_ord.insert("prop".into(), Value::String(exigir_uuid_de_id(conn, "propriedades", id)?));
-            } else if let Some(s) = p.as_str() {
-                if let Ok(id) = s.parse::<i64>() {
-                    nova_ord.insert("prop".into(), Value::String(exigir_uuid_de_id(conn, "propriedades", id)?));
+            let prop_id = p
+                .as_i64()
+                .or_else(|| p.as_str().and_then(|s| s.parse::<i64>().ok()));
+            if let Some(id) = prop_id {
+                match uuid_de_id(conn, "propriedades", id)? {
+                    Some(u) => {
+                        nova_ord.insert("prop".into(), Value::String(u));
+                    }
+                    None => {
+                        remover_ordenar = true;
+                    }
                 }
             }
         }
-        out.insert("ordenar".into(), Value::Object(nova_ord));
+        if remover_ordenar {
+            out.remove("ordenar");
+        } else {
+            out.insert("ordenar".into(), Value::Object(nova_ord));
+        }
     }
 
     if let Some(arvore) = obj.get("arvore").and_then(Value::as_object) {
         let mut nova_arvore = arvore.clone();
+        let mut remover_arvore = false;
         if let Some(id) = arvore.get("prop").and_then(Value::as_i64) {
-            nova_arvore.insert("prop".into(), Value::String(exigir_uuid_de_id(conn, "propriedades", id)?));
+            match uuid_de_id(conn, "propriedades", id)? {
+                Some(u) => {
+                    nova_arvore.insert("prop".into(), Value::String(u));
+                }
+                None => {
+                    remover_arvore = true;
+                }
+            }
         }
-        out.insert("arvore".into(), Value::Object(nova_arvore));
+        if remover_arvore {
+            out.remove("arvore");
+        } else {
+            out.insert("arvore".into(), Value::Object(nova_arvore));
+        }
     }
 
     if let Some(secoes) = obj.get("secoes").and_then(Value::as_array) {
@@ -630,23 +1017,35 @@ pub fn visao_config_para_uuid(conn: &Connection, config: &Value) -> ResTrad<Valu
     Ok(Value::Object(out))
 }
 
-/// Traduz `visoes.config` (`agrupar_por`, `colunas`, `larguras`, `ordenar.prop`, `arvore.prop`,
-/// `secoes[].filtro`) de UUIDs para IDs locais.
-pub fn visao_config_para_local(conn: &Connection, config: &Value) -> ResTrad<Value> {
+/// Traduz `visoes.config` de UUIDs para IDs locais, descartando referências tombstoned/podadas (C2).
+pub(crate) fn visao_config_para_local_tolerante(
+    conn: &Connection,
+    config: &Value,
+    op_hlc: Option<&str>,
+) -> ResTrad<Value> {
     let Some(obj) = config.as_object() else {
         return Ok(config.clone());
     };
     let mut out = obj.clone();
 
     if let Some(u) = obj.get("agrupar_por").and_then(Value::as_str) {
-        out.insert("agrupar_por".into(), json!(exigir_id_de_uuid(conn, "propriedades", u)?));
+        match resolver_id_tolerante(conn, "propriedades", u, op_hlc)? {
+            Some(id) => {
+                out.insert("agrupar_por".into(), json!(id));
+            }
+            None => {
+                out.remove("agrupar_por");
+            }
+        }
     }
 
     if let Some(arr) = obj.get("colunas").and_then(Value::as_array) {
         let mut cols = Vec::with_capacity(arr.len());
         for v in arr {
             if let Some(u) = v.as_str() {
-                cols.push(json!(exigir_id_de_uuid(conn, "propriedades", u)?));
+                if let Some(id) = resolver_id_tolerante(conn, "propriedades", u, op_hlc)? {
+                    cols.push(json!(id));
+                }
             } else {
                 cols.push(v.clone());
             }
@@ -660,7 +1059,10 @@ pub fn visao_config_para_local(conn: &Connection, config: &Value) -> ResTrad<Val
             let nova_chave = if COLUNAS_FIXAS_VISAO.contains(&k.as_str()) {
                 k.clone()
             } else {
-                exigir_id_de_uuid(conn, "propriedades", k)?.to_string()
+                match resolver_id_tolerante(conn, "propriedades", k, op_hlc)? {
+                    Some(id) => id.to_string(),
+                    None => continue,
+                }
             };
             novas.insert(nova_chave, v.clone());
         }
@@ -669,20 +1071,44 @@ pub fn visao_config_para_local(conn: &Connection, config: &Value) -> ResTrad<Val
 
     if let Some(ord) = obj.get("ordenar").and_then(Value::as_object) {
         let mut nova_ord = ord.clone();
+        let mut remover_ordenar = false;
         if let Some(s) = ord.get("prop").and_then(Value::as_str) {
             if !COLUNAS_FIXAS_VISAO.contains(&s) {
-                nova_ord.insert("prop".into(), json!(exigir_id_de_uuid(conn, "propriedades", s)?));
+                match resolver_id_tolerante(conn, "propriedades", s, op_hlc)? {
+                    Some(id) => {
+                        nova_ord.insert("prop".into(), json!(id));
+                    }
+                    None => {
+                        remover_ordenar = true;
+                    }
+                }
             }
         }
-        out.insert("ordenar".into(), Value::Object(nova_ord));
+        if remover_ordenar {
+            out.remove("ordenar");
+        } else {
+            out.insert("ordenar".into(), Value::Object(nova_ord));
+        }
     }
 
     if let Some(arvore) = obj.get("arvore").and_then(Value::as_object) {
         let mut nova_arvore = arvore.clone();
+        let mut remover_arvore = false;
         if let Some(u) = arvore.get("prop").and_then(Value::as_str) {
-            nova_arvore.insert("prop".into(), json!(exigir_id_de_uuid(conn, "propriedades", u)?));
+            match resolver_id_tolerante(conn, "propriedades", u, op_hlc)? {
+                Some(id) => {
+                    nova_arvore.insert("prop".into(), json!(id));
+                }
+                None => {
+                    remover_arvore = true;
+                }
+            }
         }
-        out.insert("arvore".into(), Value::Object(nova_arvore));
+        if remover_arvore {
+            out.remove("arvore");
+        } else {
+            out.insert("arvore".into(), Value::Object(nova_arvore));
+        }
     }
 
     if let Some(secoes) = obj.get("secoes").and_then(Value::as_array) {
@@ -691,7 +1117,10 @@ pub fn visao_config_para_local(conn: &Connection, config: &Value) -> ResTrad<Val
             if let Some(sec_obj) = s.as_object() {
                 let mut nova_sec = sec_obj.clone();
                 if let Some(filtro) = sec_obj.get("filtro") {
-                    nova_sec.insert("filtro".into(), visao_filtro_para_local(conn, filtro)?);
+                    nova_sec.insert(
+                        "filtro".into(),
+                        visao_filtro_para_local_tolerante(conn, filtro, op_hlc)?,
+                    );
                 }
                 novas_secoes.push(Value::Object(nova_sec));
             } else {
@@ -702,6 +1131,185 @@ pub fn visao_config_para_local(conn: &Connection, config: &Value) -> ResTrad<Val
     }
 
     Ok(Value::Object(out))
+}
+
+/// Traduz `visoes.config` (`agrupar_por`, `colunas`, `larguras`, `ordenar.prop`, `arvore.prop`,
+/// `secoes[].filtro`) de UUIDs para IDs locais.
+pub fn visao_config_para_local(conn: &Connection, config: &Value) -> ResTrad<Value> {
+    visao_config_para_local_tolerante(conn, config, None)
+}
+
+// ---------- helpers puros de sanitização de referências locais (C1 / C2) ----------
+
+/// Remove chaves numéricas de propriedade de um objeto JSON (`itens.props`, `itens.props_hlc`, `modelos.props`).
+/// Retorna `true` se o objeto foi modificado.
+pub(crate) fn limpar_props_json(val: &mut Value, rem_prop: &impl Fn(i64) -> bool) -> bool {
+    let Some(obj) = val.as_object_mut() else {
+        return false;
+    };
+    let antes = obj.len();
+    obj.retain(|k, _| match k.parse::<i64>() {
+        Ok(id) => !rem_prop(id),
+        Err(_) => true,
+    });
+    obj.len() != antes
+}
+
+/// Remove referências a `tipo_id` e `prop_id` em `propriedades.config`.
+/// Retorna `true` se o JSON foi modificado.
+pub(crate) fn limpar_refs_prop_config(
+    val: &mut Value,
+    rem_tipo: &impl Fn(i64) -> bool,
+    rem_prop: &impl Fn(i64) -> bool,
+) -> bool {
+    let Some(obj) = val.as_object_mut() else {
+        return false;
+    };
+    let mut mudou = false;
+
+    if let Some(arr) = obj.get_mut("tipos").and_then(Value::as_array_mut) {
+        let antes = arr.len();
+        arr.retain(|v| v.as_i64().is_none_or(|id| !rem_tipo(id)));
+        if arr.len() != antes {
+            mudou = true;
+        }
+    }
+
+    if obj
+        .get("relacao")
+        .and_then(Value::as_i64)
+        .is_some_and(rem_prop)
+    {
+        obj.remove("relacao");
+        mudou = true;
+    }
+
+    if obj
+        .get("ordenar")
+        .and_then(Value::as_i64)
+        .is_some_and(rem_prop)
+    {
+        obj.remove("ordenar");
+        mudou = true;
+    }
+
+    mudou
+}
+
+/// Remove referências a `tipo_id` e `prop_id` em `visoes.filtro`.
+/// Retorna `true` se o JSON foi modificado.
+pub(crate) fn limpar_refs_visao_filtro(
+    val: &mut Value,
+    rem_tipo: &impl Fn(i64) -> bool,
+    rem_prop: &impl Fn(i64) -> bool,
+) -> bool {
+    let Some(obj) = val.as_object_mut() else {
+        return false;
+    };
+    let mut mudou = false;
+
+    if let Some(arr) = obj.get_mut("tipos").and_then(Value::as_array_mut) {
+        let antes = arr.len();
+        arr.retain(|v| v.as_i64().is_none_or(|id| !rem_tipo(id)));
+        if arr.len() != antes {
+            mudou = true;
+        }
+    }
+
+    if let Some(props) = obj.get_mut("props") {
+        if limpar_props_json(props, rem_prop) {
+            mudou = true;
+        }
+    }
+
+    if let Some(datas) = obj.get_mut("datas") {
+        if limpar_props_json(datas, rem_prop) {
+            mudou = true;
+        }
+    }
+
+    if let Some(arr) = obj.get_mut("livres").and_then(Value::as_array_mut) {
+        let antes = arr.len();
+        arr.retain(|v| v.as_i64().is_none_or(|id| !rem_prop(id)));
+        if arr.len() != antes {
+            mudou = true;
+        }
+    }
+
+    mudou
+}
+
+/// Remove referências a `tipo_id` e `prop_id` em `visoes.config` (incluindo `secoes[].filtro`).
+/// Retorna `true` se o JSON foi modificado.
+pub(crate) fn limpar_refs_visao_config(
+    val: &mut Value,
+    rem_tipo: &impl Fn(i64) -> bool,
+    rem_prop: &impl Fn(i64) -> bool,
+) -> bool {
+    let Some(obj) = val.as_object_mut() else {
+        return false;
+    };
+    let mut mudou = false;
+
+    if obj
+        .get("agrupar_por")
+        .and_then(Value::as_i64)
+        .is_some_and(rem_prop)
+    {
+        obj.remove("agrupar_por");
+        mudou = true;
+    }
+
+    if let Some(arr) = obj.get_mut("colunas").and_then(Value::as_array_mut) {
+        let antes = arr.len();
+        arr.retain(|v| v.as_i64().is_none_or(|id| !rem_prop(id)));
+        if arr.len() != antes {
+            mudou = true;
+        }
+    }
+
+    if let Some(larguras) = obj.get_mut("larguras") {
+        if limpar_props_json(larguras, rem_prop) {
+            mudou = true;
+        }
+    }
+
+    let remover_ordenar = obj
+        .get("ordenar")
+        .and_then(Value::as_object)
+        .and_then(|ord| ord.get("prop"))
+        .and_then(|p| {
+            p.as_i64()
+                .or_else(|| p.as_str().and_then(|s| s.parse::<i64>().ok()))
+        })
+        .is_some_and(rem_prop);
+    if remover_ordenar {
+        obj.remove("ordenar");
+        mudou = true;
+    }
+
+    let remover_arvore = obj
+        .get("arvore")
+        .and_then(Value::as_object)
+        .and_then(|arv| arv.get("prop"))
+        .and_then(Value::as_i64)
+        .is_some_and(rem_prop);
+    if remover_arvore {
+        obj.remove("arvore");
+        mudou = true;
+    }
+
+    if let Some(secoes) = obj.get_mut("secoes").and_then(Value::as_array_mut) {
+        for s in secoes.iter_mut() {
+            if let Some(filtro) = s.as_object_mut().and_then(|sec| sec.get_mut("filtro")) {
+                if limpar_refs_visao_filtro(filtro, rem_tipo, rem_prop) {
+                    mudou = true;
+                }
+            }
+        }
+    }
+
+    mudou
 }
 
 // ---------- versoes.alvo_id ----------
@@ -742,8 +1350,9 @@ pub fn conversa_estado_para_uuid(conn: &Connection, estado: &Value) -> ResTrad<V
             if let Some(s) = v.as_str() {
                 if let Some((id_str, seq_str)) = s.rsplit_once(':') {
                     if let Ok(id) = id_str.parse::<i64>() {
-                        let uuid = exigir_uuid_de_id(conn, "conversa_tarefas", id)?;
-                        traduzidas.push(Value::String(format!("{uuid}:{seq_str}")));
+                        if let Some(uuid) = uuid_de_id(conn, "conversa_tarefas", id)? {
+                            traduzidas.push(Value::String(format!("{uuid}:{seq_str}")));
+                        }
                         continue;
                     }
                 }
@@ -757,6 +1366,8 @@ pub fn conversa_estado_para_uuid(conn: &Connection, estado: &Value) -> ResTrad<V
 }
 
 /// Traduz `conversas.estado` recebido da rede para IDs locais (`equipe_ignorada`).
+/// Nunca bloqueia a conversa pai em `sync_inbox` esperando `conversa_tarefas` (evita ciclo
+/// pai ↔ tarefa e entradas órfãs de tarefas apagadas): tarefas ausentes são descartadas.
 pub fn conversa_estado_para_local(conn: &Connection, estado: &Value) -> ResTrad<Value> {
     let Some(obj) = estado.as_object() else {
         return Ok(estado.clone());
@@ -768,8 +1379,9 @@ pub fn conversa_estado_para_local(conn: &Connection, estado: &Value) -> ResTrad<
         for v in arr {
             if let Some(s) = v.as_str() {
                 if let Some((uuid_str, seq_str)) = s.rsplit_once(':') {
-                    let id = exigir_id_de_uuid(conn, "conversa_tarefas", uuid_str)?;
-                    traduzidas.push(Value::String(format!("{id}:{seq_str}")));
+                    if let Some(id) = id_de_uuid(conn, "conversa_tarefas", uuid_str)? {
+                        traduzidas.push(Value::String(format!("{id}:{seq_str}")));
+                    }
                     continue;
                 }
             }
@@ -826,8 +1438,11 @@ pub fn evento_dados_para_uuid(
                 if let Some(t_obj) = item.as_object() {
                     let mut novo_t = t_obj.clone();
                     if let Some(id) = t_obj.get("id").and_then(Value::as_i64) {
-                        let uuid = exigir_uuid_de_id(conn, "conversa_tarefas", id)?;
-                        novo_t.insert("id".into(), Value::String(uuid));
+                        if let Some(uuid) = uuid_de_id(conn, "conversa_tarefas", id)? {
+                            novo_t.insert("id".into(), Value::String(uuid));
+                        } else {
+                            novo_t.remove("id");
+                        }
                     }
                     novas.push(Value::Object(novo_t));
                 } else {
@@ -884,6 +1499,19 @@ pub fn evento_dados_para_local(
     dados: &Value,
     bancada_dir: Option<&Path>,
 ) -> ResTrad<Value> {
+    evento_dados_para_local_tolerante(conn, tipo, dados, bancada_dir, None)
+}
+
+/// Traduz `conversa_eventos.dados` recebido da rede para IDs e caminhos locais de forma
+/// tolerante a tarefas já apagadas/podadas (`sync_tombstones` / `poda_cutoff_hlc`), removendo
+/// `tarefas[].id` órfão em vez de prender o evento em `sync_inbox` (N2).
+pub(crate) fn evento_dados_para_local_tolerante(
+    conn: &Connection,
+    tipo: &str,
+    dados: &Value,
+    bancada_dir: Option<&Path>,
+    op_hlc: Option<&str>,
+) -> ResTrad<Value> {
     let Some(obj) = dados.as_object() else {
         return Ok(dados.clone());
     };
@@ -896,8 +1524,14 @@ pub fn evento_dados_para_local(
                 if let Some(t_obj) = item.as_object() {
                     let mut novo_t = t_obj.clone();
                     if let Some(u) = t_obj.get("id").and_then(Value::as_str) {
-                        let id = exigir_id_de_uuid(conn, "conversa_tarefas", u)?;
-                        novo_t.insert("id".into(), json!(id));
+                        match resolver_id_tolerante(conn, "conversa_tarefas", u, op_hlc)? {
+                            Some(id) => {
+                                novo_t.insert("id".into(), json!(id));
+                            }
+                            None => {
+                                novo_t.remove("id");
+                            }
+                        }
                     }
                     novas.push(Value::Object(novo_t));
                 } else {
@@ -1144,7 +1778,7 @@ mod testes {
         assert_eq!(dados_rede["tarefas"][0]["id"], json!("uuid-tarefa-40"));
         assert_eq!(dados_rede["entrada_arquivo"], json!("@bancada/conversas/uuid-conv-30/in.txt"));
         assert_eq!(dados_rede["saida_arquivo"], json!("@bancada/conversas/uuid-conv-30/out.txt"));
-        assert_eq!(dados_rede["caminho"], json!("/tmp/externo/log.txt"));
+        assert_eq!(dados_rede["caminho"], json!(""));
         assert_eq!(
             dados_rede["anexos"][0]["caminho"],
             json!("@bancada/conversas/uuid-conv-30/anexos/anexo-1234.png")
@@ -1160,7 +1794,7 @@ mod testes {
             dados_local["entrada_arquivo"],
             json!(bancada.join("conversas/uuid-conv-30/in.txt").to_string_lossy().as_ref())
         );
-        assert_eq!(dados_local["caminho"], json!("/tmp/externo/log.txt"));
+        assert_eq!(dados_local["caminho"], json!(""));
 
         // tipo_propriedades
         let tp_chave = tipo_prop_chave_para_uuid(&conn, 1, 2).unwrap();
@@ -1209,7 +1843,145 @@ mod testes {
         );
         assert_eq!(
             caminho_para_relativo(r"C:\Projetos\externo\app.rs", Some(win_dir)),
-            r"C:\Projetos\externo\app.rs"
+            ""
         );
+        assert_eq!(
+            caminho_para_relativo("/etc/passwd", Some(bancada)),
+            ""
+        );
+        assert_eq!(
+            caminho_para_relativo(r"\\servidor\share\segredo.txt", Some(win_dir)),
+            ""
+        );
+        assert_eq!(
+            relativo_para_local("/etc/passwd", Some(bancada)).unwrap(),
+            ""
+        );
+        assert_eq!(
+            relativo_para_local(r"C:\Users\outro\doc.md", Some(bancada)).unwrap(),
+            ""
+        );
+    }
+
+    #[test]
+    fn c1_saida_descarta_referencias_orfas_sem_falhar() {
+        let conn = banco_teste();
+        let p1 = exigir_uuid_de_id(&conn, "propriedades", 1).unwrap();
+        let t1 = exigir_uuid_de_id(&conn, "tipos", 1).unwrap();
+
+        // props e props_hlc com propriedade 999 inexistente
+        let props_rede = props_para_uuid(&conn, &json!({ "1": "A fazer", "999": "orfao" })).unwrap();
+        assert_eq!(props_rede, json!({ p1.clone(): "A fazer" }));
+
+        let phlc_rede = props_hlc_para_uuid(&conn, &json!({ "1": "h1", "999": "h2" })).unwrap();
+        assert_eq!(phlc_rede, json!({ p1.clone(): "h1" }));
+
+        // prop_config com tipo 888 e props 998/999 inexistentes
+        let cfg_rede = prop_config_para_uuid(
+            &conn,
+            &json!({ "tipos": [1, 888], "relacao": 998, "ordenar": 999, "inverso": "Filhos" }),
+        )
+        .unwrap();
+        assert_eq!(cfg_rede["tipos"], json!([t1.clone()]));
+        assert!(cfg_rede.get("relacao").is_none());
+        assert!(cfg_rede.get("ordenar").is_none());
+        assert_eq!(cfg_rede["inverso"], json!("Filhos"));
+
+        // visao_filtro e visao_config com refs órfãs
+        let f_rede = visao_filtro_para_uuid(
+            &conn,
+            &json!({
+                "tipos": [1, 888],
+                "props": { "1": ["A fazer"], "999": ["X"] },
+                "datas": { "999": { "modo": "hoje" } },
+                "livres": [1, 999]
+            }),
+        )
+        .unwrap();
+        assert_eq!(f_rede["tipos"], json!([t1]));
+        assert_eq!(f_rede["props"], json!({ p1.clone(): ["A fazer"] }));
+        assert_eq!(f_rede["datas"], json!({}));
+        assert_eq!(f_rede["livres"], json!([p1.clone()]));
+
+        let vc_rede = visao_config_para_uuid(
+            &conn,
+            &json!({
+                "agrupar_por": 999,
+                "colunas": [1, 999],
+                "larguras": { "titulo": 200, "1": 120, "999": 80 },
+                "ordenar": { "prop": 999, "asc": true },
+                "arvore": { "prop": 999, "sentido": "aponta" },
+                "secoes": [{ "titulo": "S", "filtro": { "tipos": [888], "props": { "999": ["Z"] } } }]
+            }),
+        )
+        .unwrap();
+        assert!(vc_rede.get("agrupar_por").is_none());
+        assert_eq!(vc_rede["colunas"], json!([p1.clone()]));
+        assert_eq!(vc_rede["larguras"], json!({ "titulo": 200, p1: 120 }));
+        assert!(vc_rede.get("ordenar").is_none());
+        assert!(vc_rede.get("arvore").is_none());
+        assert_eq!(vc_rede["secoes"][0]["filtro"]["tipos"], json!([]));
+        assert_eq!(vc_rede["secoes"][0]["filtro"]["props"], json!({}));
+    }
+
+    #[test]
+    fn path_traversal_fora_de_bancada_e_sanitizado_e_n2_orfaos_nao_falham() {
+        let conn = banco_teste();
+        let bancada = Path::new("/home/paulo/atelier/trabalho");
+
+        // Path traversal fora de @bancada/ vira "" na saída e na entrada
+        for malicioso in ["../x", "a/../../b", "..\\segredo", "sub/..", "C:foo"] {
+            assert_eq!(caminho_para_relativo(malicioso, Some(bancada)), "", "saida: {malicioso}");
+            assert_eq!(relativo_para_local(malicioso, Some(bancada)).unwrap(), "", "entrada: {malicioso}");
+        }
+        // Caminho relativo benigno continua passando
+        assert_eq!(caminho_para_relativo("sub/arquivo.txt", Some(bancada)), "sub/arquivo.txt");
+        assert_eq!(relativo_para_local("sub/arquivo.txt", Some(bancada)).unwrap(), "sub/arquivo.txt");
+
+        // N2 saída: equipe_ignorada e retorno.tarefas[].id com tarefa órfã (999) não falham
+        let est_rede = conversa_estado_para_uuid(
+            &conn,
+            &json!({ "equipe_ignorada": ["40:1", "999:2"] }),
+        )
+        .unwrap();
+        assert_eq!(est_rede["equipe_ignorada"], json!(["uuid-tarefa-40:1"]));
+
+        let ev_rede = evento_dados_para_uuid(
+            &conn,
+            "retorno",
+            &json!({ "tarefas": [{ "id": 40, "titulo": "Viva" }, { "id": 999, "titulo": "Orfa" }] }),
+            Some(bancada),
+        )
+        .unwrap();
+        assert_eq!(ev_rede["tarefas"][0]["id"], json!("uuid-tarefa-40"));
+        assert!(ev_rede["tarefas"][1].get("id").is_none());
+        assert_eq!(ev_rede["tarefas"][1]["titulo"], json!("Orfa"));
+
+        // N2 entrada: tarefa ausente em equipe_ignorada é descartada sem bloquear (evita ciclo pai <-> tarefa)
+        let est_loc = conversa_estado_para_local(
+            &conn,
+            &json!({ "equipe_ignorada": ["uuid-tarefa-40:1", "uuid-tarefa-ausente:3"] }),
+        )
+        .unwrap();
+        assert_eq!(est_loc["equipe_ignorada"], json!(["40:1"]));
+
+        // N2 entrada: tarefa tombstoned em retorno.tarefas[].id remove id sem bloquear
+        conn.execute(
+            "INSERT INTO sync_tombstones (tabela, entidade_uuid, hlc, device_id, apagado_em) \
+             VALUES ('conversa_tarefas', 'uuid-tarefa-morta', '0002-0000-dev', 'dev', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        let ev_loc = evento_dados_para_local_tolerante(
+            &conn,
+            "retorno",
+            &json!({ "tarefas": [{ "id": "uuid-tarefa-40", "titulo": "Viva" }, { "id": "uuid-tarefa-morta", "titulo": "Morta" }] }),
+            Some(bancada),
+            Some("0002-0000-dev"),
+        )
+        .unwrap();
+        assert_eq!(ev_loc["tarefas"][0]["id"], json!(40));
+        assert!(ev_loc["tarefas"][1].get("id").is_none());
+        assert_eq!(ev_loc["tarefas"][1]["titulo"], json!("Morta"));
     }
 }

@@ -15,13 +15,14 @@ use super::log_dispositivos::{
     EstadoConfianca, EventoLogDispositivos, TipoEventoLog, aplicar_suspensoes_persistidas,
     reconstruir_estado, validar_autor_nao_suspenso,
 };
+use super::protocolo_p1::BancadaCatalogoSync;
 use super::tipos::{
     AtestadoVigencia, EnvelopeChave, ErroRede, EstadoDispositivo, EstadoWorker, PapelDispositivo,
     RegistroDispositivo, ResRede, TipoChave,
 };
 use super::vigencia::verificar_atestado;
 
-const SCHEMA_VERSAO: i32 = 2;
+const SCHEMA_VERSAO: i32 = 3;
 
 const SCHEMA_V2_TABELAS: &str = r#"
 CREATE TABLE IF NOT EXISTS suspensoes_dispositivos (
@@ -46,7 +47,8 @@ CREATE TABLE IF NOT EXISTS identidade_rede (
     r_pub BLOB NOT NULL,
     nick TEXT NOT NULL,
     tag TEXT NOT NULL,
-    criado_em TEXT NOT NULL
+    criado_em TEXT NOT NULL,
+    nick_atualizado_em INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS log_dispositivos (
@@ -131,6 +133,8 @@ pub struct IdentidadeRede {
     pub nick: String,
     pub tag: String,
     pub criado_em: String,
+    #[serde(default)]
+    pub nick_atualizado_em: i64,
 }
 
 /// Entrada do catálogo global de bancadas (`catalogo_bancadas`).
@@ -206,6 +210,9 @@ impl CatalogoDono {
             if versao < 2 {
                 tx.execute_batch(SCHEMA_V2_TABELAS)?;
             }
+            if versao < 3 {
+                garantir_coluna_nick_atualizado_em_tx(&tx)?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA_VERSAO)?;
             tx.commit()?;
         } else if versao > SCHEMA_VERSAO {
@@ -240,13 +247,19 @@ impl CatalogoDono {
                 )));
             }
             tx.execute(
-                "UPDATE identidade_rede SET r_pub = ?1, nick = ?2, tag = ?3 WHERE dono_id = ?4",
-                params![id.r_pub.as_slice(), &id.nick, &id.tag, &id.dono_id],
+                "UPDATE identidade_rede SET r_pub = ?1, nick = ?2, tag = ?3, nick_atualizado_em = ?4 WHERE dono_id = ?5",
+                params![
+                    id.r_pub.as_slice(),
+                    &id.nick,
+                    &id.tag,
+                    id.nick_atualizado_em,
+                    &id.dono_id
+                ],
             )?;
         } else {
             tx.execute(
-                "INSERT INTO identidade_rede (dono_id, raiz_pub, r_pub, nick, tag, criado_em)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO identidade_rede (dono_id, raiz_pub, r_pub, nick, tag, criado_em, nick_atualizado_em)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     &id.dono_id,
                     id.raiz_pub.as_slice(),
@@ -254,6 +267,7 @@ impl CatalogoDono {
                     &id.nick,
                     &id.tag,
                     &id.criado_em,
+                    id.nick_atualizado_em,
                 ],
             )?;
         }
@@ -301,8 +315,8 @@ impl CatalogoDono {
         )?;
 
         tx.execute(
-            "INSERT INTO identidade_rede (dono_id, raiz_pub, r_pub, nick, tag, criado_em)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO identidade_rede (dono_id, raiz_pub, r_pub, nick, tag, criado_em, nick_atualizado_em)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 &identidade.dono_id,
                 identidade.raiz_pub.as_slice(),
@@ -310,6 +324,7 @@ impl CatalogoDono {
                 &identidade.nick,
                 &identidade.tag,
                 &identidade.criado_em,
+                identidade.nick_atualizado_em,
             ],
         )?;
 
@@ -377,8 +392,8 @@ impl CatalogoDono {
         )?;
 
         tx.execute(
-            "INSERT INTO identidade_rede (dono_id, raiz_pub, r_pub, nick, tag, criado_em)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO identidade_rede (dono_id, raiz_pub, r_pub, nick, tag, criado_em, nick_atualizado_em)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 &identidade.dono_id,
                 identidade.raiz_pub.as_slice(),
@@ -386,6 +401,7 @@ impl CatalogoDono {
                 &identidade.nick,
                 &identidade.tag,
                 &identidade.criado_em,
+                identidade.nick_atualizado_em,
             ],
         )?;
 
@@ -521,6 +537,37 @@ impl CatalogoDono {
         ler_identidade_conn(&self.conn)
     }
 
+    /// Atualiza `@nick` em `identidade_rede` usando LWW determinístico por `(atualizado_em, nick)`.
+    ///
+    /// Retorna `Ok(true)` quando o apelido efetivamente mudou; `Ok(false)` quando o valor local
+    /// prevaleceu, era idêntico ou o apelido informado estava vazio.
+    pub fn atualizar_nick_lww(&self, novo_nick: &str, atualizado_em: i64) -> ResRede<bool> {
+        let nick_limpo = novo_nick.trim().trim_start_matches('@');
+        if nick_limpo.is_empty() {
+            return Ok(false);
+        }
+        let atual = ler_identidade_conn(&self.conn)?.ok_or_else(|| {
+            ErroRede::Invalido("identidade_rede não inicializada ao atualizar @nick".into())
+        })?;
+
+        let remoto_vence = if atualizado_em != atual.nick_atualizado_em {
+            atualizado_em > atual.nick_atualizado_em
+        } else {
+            nick_limpo > atual.nick.as_str()
+        };
+
+        if !remoto_vence {
+            return Ok(false);
+        }
+
+        let mudou_nick = nick_limpo != atual.nick;
+        self.conn.execute(
+            "UPDATE identidade_rede SET nick = ?1, nick_atualizado_em = ?2 WHERE dono_id = ?3",
+            params![nick_limpo, atualizado_em, &atual.dono_id],
+        )?;
+        Ok(mudou_nick)
+    }
+
     /// Anexa um novo evento validado ao `log_dispositivos`, reconstrói a projeção `dispositivos`
     /// (preservando `enderecos_json` e `visto_em`) e anula atestados afetados por revogação ou
     /// suspensão — tudo atomicamente em transação `BEGIN IMMEDIATE`.
@@ -571,6 +618,24 @@ impl CatalogoDono {
         eventos: &[EventoLogDispositivos],
         agora_secs: i64,
     ) -> ResRede<EstadoConfianca> {
+        self.reaplicar_log_completo(eventos, &[], agora_secs)
+    }
+
+    /// Reaplica uma cadeia completa de eventos preservando corretamente a ordem causal entre
+    /// `ArbitrarRaiz` e suspensões por fork (`suspensoes_dispositivos`):
+    ///
+    /// - Percorre os eventos novos (`eventos[prefixo_comum..]`) em ordem: ao passar por um
+    ///   `ArbitrarRaiz` válido da raiz, limpa apenas as suspensões anteriores (`suspensos_ativos`);
+    /// - Preserva quaisquer `novas_suspensoes` detectadas após o último `ArbitrarRaiz` (ou no lote),
+    ///   sem apagá-las cegamente só porque o lote continha um `ArbitrarRaiz` anterior;
+    /// - Ao final da transação, sincroniza `suspensoes_dispositivos` exatamente com o conjunto
+    ///   final de suspensos remanescentes, reconstrói `dispositivos` e anula atestados afetados.
+    pub fn reaplicar_log_completo(
+        &mut self,
+        eventos: &[EventoLogDispositivos],
+        novas_suspensoes: &[([u8; 32], String, i64)],
+        agora_secs: i64,
+    ) -> ResRede<EstadoConfianca> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -599,20 +664,51 @@ impl CatalogoDono {
             )));
         }
 
-        let suspensos = listar_pubs_suspensos_conn(&tx)?;
-        let mut suspensos_ativos: BTreeSet<[u8; 32]> = suspensos.iter().copied().collect();
+        let mut suspensos_ativos = listar_suspensoes_mapa_tx(&tx)?;
         for ev in &eventos[prefixo_comum..] {
             if ev.tipo == TipoEventoLog::ArbitrarRaiz && ev.ator_pub == identidade.raiz_pub {
                 suspensos_ativos.clear();
             } else {
-                validar_autor_nao_suspenso(ev, &identidade.raiz_pub, &suspensos_ativos)?;
+                let set_ativos: BTreeSet<[u8; 32]> = suspensos_ativos.keys().copied().collect();
+                validar_autor_nao_suspenso(ev, &identidade.raiz_pub, &set_ativos)?;
             }
         }
 
-        if tem_arbitrar_novo {
-            tx.execute("DELETE FROM suspensoes_dispositivos", [])?;
-        } else {
-            aplicar_suspensoes_persistidas(&mut estado, &suspensos);
+        // Preserva suspensões detectadas após o último ArbitrarRaiz / passadas no lote.
+        for (pk, motivo, detectado_em) in novas_suspensoes {
+            if !estado.revogados.contains(pk) {
+                suspensos_ativos.insert(*pk, (motivo.clone(), *detectado_em));
+            }
+        }
+
+        // Remove da lista de suspensões apenas chaves que não estão mais elegíveis (revogadas,
+        // aposentadas ou descartadas pela arbitragem).
+        suspensos_ativos.retain(|pk, _| {
+            !estado.revogados.contains(pk)
+                && estado.dispositivos.get(pk).is_some_and(|r| {
+                    !matches!(
+                        r.status,
+                        EstadoDispositivo::Revogado | EstadoDispositivo::Aposentado
+                    )
+                })
+        });
+
+        let pubs_suspensos_finais: Vec<[u8; 32]> = suspensos_ativos.keys().copied().collect();
+        aplicar_suspensoes_persistidas(&mut estado, &pubs_suspensos_finais);
+        if let Some((_, (motivo_primeiro, _))) = suspensos_ativos.iter().next()
+            && estado.sinal_atencao
+            && !novas_suspensoes.is_empty()
+        {
+            estado.motivo_atencao = Some(motivo_primeiro.clone());
+        }
+
+        tx.execute("DELETE FROM suspensoes_dispositivos", [])?;
+        for (pk, (motivo, detectado_em)) in &suspensos_ativos {
+            tx.execute(
+                "INSERT INTO suspensoes_dispositivos (device_pub, motivo, detectado_em)
+                 VALUES (?1, ?2, ?3)",
+                params![pk.as_slice(), motivo, detectado_em],
+            )?;
         }
 
         tx.execute("DELETE FROM log_dispositivos", [])?;
@@ -982,6 +1078,49 @@ impl CatalogoDono {
         Ok(out)
     }
 
+    /// Lista todos os envelopes destinados exclusivamente a `destino_x25519_pub`.
+    pub fn listar_envelopes_para_destinatario(
+        &self,
+        destino_x25519_pub: &[u8; 32],
+    ) -> ResRede<Vec<EnvelopeChave>> {
+        self.listar_envelopes(Some(destino_x25519_pub), None, None)
+    }
+
+    /// Valida integridade `BLAKE3` e presença em `hashes_autorizados` (anti-rollback §3.2)
+    /// e persiste atomicamente o lote de envelopes em `envelopes_chaves`.
+    pub fn salvar_envelopes_verificados(
+        &mut self,
+        envelopes: &[EnvelopeChave],
+        hashes_autorizados: &BTreeSet<[u8; 32]>,
+    ) -> ResRede<usize> {
+        for env in envelopes {
+            let hash_calc = *blake3::hash(&env.ciphertext).as_bytes();
+            if hash_calc != env.hash_blake3 {
+                return Err(ErroRede::Cripto(format!(
+                    "hash BLAKE3 divergente no envelope '{}' v{}",
+                    env.escopo_id, env.chave_versao
+                )));
+            }
+            if !hashes_autorizados.contains(&env.hash_blake3) {
+                return Err(ErroRede::AssinaturaInvalida(format!(
+                    "envelope '{}' v{} não consta nos hashes autorizados pelo log assinado",
+                    env.escopo_id, env.chave_versao
+                )));
+            }
+        }
+        if envelopes.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for env in envelopes {
+            inserir_envelope_tx(&tx, env)?;
+        }
+        tx.commit()?;
+        Ok(envelopes.len())
+    }
+
     /// Salva (upsert) uma entrada em `catalogo_bancadas` em transação `BEGIN IMMEDIATE`.
     pub fn salvar_bancada(&mut self, bancada: &BancadaCatalogo) -> ResRede<()> {
         let tx = self
@@ -1050,6 +1189,151 @@ impl CatalogoDono {
         tx.commit()?;
         Ok(afetados > 0)
     }
+
+    /// Lista as bancadas de `catalogo_bancadas` no formato sincronizável [`BancadaCatalogoSync`].
+    pub fn obter_ou_listar_bancadas_sync(&self) -> ResRede<Vec<BancadaCatalogoSync>> {
+        let mut out: Vec<BancadaCatalogoSync> = self
+            .listar_bancadas()?
+            .into_iter()
+            .map(|b| BancadaCatalogoSync {
+                bancada_id: b.bancada_id,
+                nome: b.nome,
+                chave_versao_vigente: b.chave_versao_vigente,
+                chave_versao_cofre: b.chave_versao_cofre,
+                atualizado_em: parsear_atualizado_em_secs(&b.atualizado_em),
+                metadados_json: b.metadados_json,
+            })
+            .collect();
+        out.sort_by(|a, b| a.bancada_id.cmp(&b.bancada_id));
+        Ok(out)
+    }
+
+    /// Mescla `remotas` em `catalogo_bancadas` usando LWW determinístico por `bancada_id`:
+    ///
+    /// - Compara `(atualizado_em, nome)` para desempatar deterministicamente;
+    /// - Versões de chave (`chave_versao_vigente`, `chave_versao_cofre`) avançam monotonicamente
+    ///   (`max(local, remoto)`);
+    /// - Devolve a lista consolidada de [`BancadaCatalogoSync`] ordenada por `bancada_id`.
+    pub fn mesclar_bancadas_sync(
+        &mut self,
+        remotas: &[BancadaCatalogoSync],
+    ) -> ResRede<Vec<BancadaCatalogoSync>> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut mapa: BTreeMap<String, BancadaCatalogoSync> = {
+            let mut stmt = tx.prepare(
+                "SELECT bancada_id, nome, chave_versao_vigente, chave_versao_cofre, metadados_json, atualizado_em
+                 FROM catalogo_bancadas
+                 ORDER BY bancada_id ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let atual: String = r.get(5)?;
+                Ok(BancadaCatalogoSync {
+                    bancada_id: r.get(0)?,
+                    nome: r.get(1)?,
+                    chave_versao_vigente: r.get(2)?,
+                    chave_versao_cofre: r.get(3)?,
+                    metadados_json: r.get(4)?,
+                    atualizado_em: parsear_atualizado_em_secs(&atual),
+                })
+            })?;
+            let mut m = BTreeMap::new();
+            for row in rows {
+                let b = row?;
+                m.insert(b.bancada_id.clone(), b);
+            }
+            m
+        };
+
+        for rem in remotas {
+            if rem.bancada_id.trim().is_empty() {
+                continue;
+            }
+            let vencedor = match mapa.get(&rem.bancada_id) {
+                None => Some(rem.clone()),
+                Some(loc) => {
+                    let v_vig = loc.chave_versao_vigente.max(rem.chave_versao_vigente);
+                    let v_cofre = loc.chave_versao_cofre.max(rem.chave_versao_cofre);
+                    let rem_vence =
+                        (rem.atualizado_em, rem.nome.as_str()) > (loc.atualizado_em, loc.nome.as_str());
+                    if rem_vence {
+                        Some(BancadaCatalogoSync {
+                            bancada_id: rem.bancada_id.clone(),
+                            nome: rem.nome.clone(),
+                            chave_versao_vigente: v_vig,
+                            chave_versao_cofre: v_cofre,
+                            atualizado_em: rem.atualizado_em,
+                            metadados_json: rem.metadados_json.clone(),
+                        })
+                    } else if v_vig != loc.chave_versao_vigente
+                        || v_cofre != loc.chave_versao_cofre
+                    {
+                        Some(BancadaCatalogoSync {
+                            chave_versao_vigente: v_vig,
+                            chave_versao_cofre: v_cofre,
+                            ..loc.clone()
+                        })
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            if let Some(v) = vencedor {
+                tx.execute(
+                    "INSERT INTO catalogo_bancadas
+                        (bancada_id, nome, chave_versao_vigente, chave_versao_cofre, metadados_json, atualizado_em)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(bancada_id) DO UPDATE SET
+                        nome = excluded.nome,
+                        chave_versao_vigente = excluded.chave_versao_vigente,
+                        chave_versao_cofre = excluded.chave_versao_cofre,
+                        metadados_json = excluded.metadados_json,
+                        atualizado_em = excluded.atualizado_em",
+                    params![
+                        &v.bancada_id,
+                        &v.nome,
+                        v.chave_versao_vigente,
+                        v.chave_versao_cofre,
+                        &v.metadados_json,
+                        v.atualizado_em.to_string(),
+                    ],
+                )?;
+                mapa.insert(v.bancada_id.clone(), v);
+            }
+        }
+
+        tx.commit()?;
+        Ok(mapa.into_values().collect())
+    }
+}
+
+fn garantir_coluna_nick_atualizado_em_tx(tx: &Transaction<'_>) -> ResRede<()> {
+    let tem_coluna = {
+        let mut stmt = tx.prepare("PRAGMA table_info(identidade_rede)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        cols.iter().any(|c| c == "nick_atualizado_em")
+    };
+    if !tem_coluna {
+        tx.execute_batch(
+            "ALTER TABLE identidade_rede ADD COLUMN nick_atualizado_em INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    Ok(())
+}
+
+fn parsear_atualizado_em_secs(valor: &str) -> i64 {
+    let limpo = valor.trim();
+    if let Ok(n) = limpo.parse::<i64>() {
+        return n;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(limpo) {
+        return dt.timestamp();
+    }
+    0
 }
 
 fn ler_identidade_tx(tx: &Transaction<'_>) -> ResRede<Option<IdentidadeRede>> {
@@ -1058,7 +1342,9 @@ fn ler_identidade_tx(tx: &Transaction<'_>) -> ResRede<Option<IdentidadeRede>> {
 
 fn ler_identidade_conn(conn: &Connection) -> ResRede<Option<IdentidadeRede>> {
     let mut stmt = conn.prepare(
-        "SELECT dono_id, raiz_pub, r_pub, nick, tag, criado_em FROM identidade_rede LIMIT 1",
+        "SELECT dono_id, raiz_pub, r_pub, nick, tag, criado_em, nick_atualizado_em
+         FROM identidade_rede
+         LIMIT 1",
     )?;
     let row = stmt
         .query_row([], |r| {
@@ -1068,20 +1354,32 @@ fn ler_identidade_conn(conn: &Connection) -> ResRede<Option<IdentidadeRede>> {
             let nick: String = r.get(3)?;
             let tag: String = r.get(4)?;
             let criado_em: String = r.get(5)?;
-            Ok((dono_id, raiz_blob, r_blob, nick, tag, criado_em))
+            let nick_atualizado_em: i64 = r.get(6)?;
+            Ok((
+                dono_id,
+                raiz_blob,
+                r_blob,
+                nick,
+                tag,
+                criado_em,
+                nick_atualizado_em,
+            ))
         })
         .optional()?;
 
     match row {
         None => Ok(None),
-        Some((dono_id, raiz_blob, r_blob, nick, tag, criado_em)) => Ok(Some(IdentidadeRede {
-            dono_id,
-            raiz_pub: blob_32(&raiz_blob, "raiz_pub")?,
-            r_pub: blob_32(&r_blob, "r_pub")?,
-            nick,
-            tag,
-            criado_em,
-        })),
+        Some((dono_id, raiz_blob, r_blob, nick, tag, criado_em, nick_atualizado_em)) => {
+            Ok(Some(IdentidadeRede {
+                dono_id,
+                raiz_pub: blob_32(&raiz_blob, "raiz_pub")?,
+                r_pub: blob_32(&r_blob, "r_pub")?,
+                nick,
+                tag,
+                criado_em,
+                nick_atualizado_em,
+            }))
+        }
     }
 }
 
@@ -1226,6 +1524,26 @@ fn listar_pubs_suspensos_conn(conn: &Connection) -> ResRede<Vec<[u8; 32]>> {
     let mut out = Vec::new();
     for row in rows {
         out.push(blob_32(&row?, "device_pub")?);
+    }
+    Ok(out)
+}
+
+fn listar_suspensoes_mapa_tx(
+    tx: &Transaction<'_>,
+) -> ResRede<BTreeMap<[u8; 32], (String, i64)>> {
+    let mut stmt = tx.prepare(
+        "SELECT device_pub, motivo, detectado_em FROM suspensoes_dispositivos",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let pub_b: Vec<u8> = r.get(0)?;
+        let motivo: String = r.get(1)?;
+        let detectado_em: i64 = r.get(2)?;
+        Ok((pub_b, motivo, detectado_em))
+    })?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let (pub_b, motivo, detectado_em) = row?;
+        out.insert(blob_32(&pub_b, "device_pub")?, (motivo, detectado_em));
     }
     Ok(out)
 }
@@ -1440,6 +1758,7 @@ fn mapear_dispositivo(r: &rusqlite::Row<'_>) -> rusqlite::Result<ResRede<Registr
             aceita_worker: aceita_worker_i != 0,
             max_slots: u32::try_from(max_slots_i).unwrap_or(0),
             estado_worker: estado_worker_from_str(&estado_worker_str)?,
+            revogado_em: None,
         })
     })())
 }
@@ -1619,6 +1938,7 @@ mod testes {
             nick: "paulo".into(),
             tag: "7k2m".into(),
             criado_em: "2026-12-18T10:00:00Z".into(),
+            nick_atualizado_em: 0,
         };
         cat.inicializar_identidade(&id).unwrap();
         assert_eq!(cat.obter_identidade().unwrap().unwrap(), id);
@@ -1885,6 +2205,7 @@ mod testes {
                 nick: "paulo".into(),
                 tag: "abcd".into(),
                 criado_em: "2026-12-18T10:00:00Z".into(),
+                nick_atualizado_em: 0,
             })
             .unwrap();
         }
@@ -1919,6 +2240,7 @@ mod testes {
             nick: "paulo".into(),
             tag: "7k2m".into(),
             criado_em: "2026-12-18T10:00:00Z".into(),
+            nick_atualizado_em: 0,
         };
 
         let e1 = EventoLogDispositivos::criar_delegar(
@@ -2095,5 +2417,262 @@ mod testes {
         assert_eq!(cat.listar_conflitos_bancadas().unwrap(), vec![conflito]);
         assert!(cat.remover_conflito_bancada("b-conf").unwrap());
         assert!(cat.listar_conflitos_bancadas().unwrap().is_empty());
+    }
+
+    #[test]
+    fn borda2_reaplicar_log_completo_preserva_suspensao_apos_arbitrar_raiz_no_mesmo_lote() {
+        use crate::rede::log_dispositivos::PayloadArbitrarRaiz;
+
+        let mut cat = CatalogoDono::abrir_em_memoria().unwrap();
+        let raiz = chave(170);
+        let par_a = chave(171);
+        let par_b = chave(172);
+        let par_c = chave(173);
+        let raiz_pub = raiz.verifying_key().to_bytes();
+        let a_pub = par_a.verifying_key().to_bytes();
+        let b_pub = par_b.verifying_key().to_bytes();
+        let c_pub = par_c.verifying_key().to_bytes();
+
+        cat.inicializar_identidade(&IdentidadeRede {
+            dono_id: "dono-borda2".into(),
+            raiz_pub,
+            r_pub: [0x77; 32],
+            nick: "paulo".into(),
+            tag: "1a2b".into(),
+            criado_em: "2026-12-18T10:00:00Z".into(),
+            nick_atualizado_em: T0,
+        })
+        .unwrap();
+
+        let e1 = EventoLogDispositivos::criar_delegar(
+            1,
+            [0u8; 32],
+            a_pub,
+            &PayloadDelegar {
+                device_id: "dev-a".into(),
+                x25519_pub: [0x11; 32],
+                nome: "PC A".into(),
+                papel: PapelDispositivo::Par,
+                capacidades: vec!["admin".into()],
+                os: "linux".into(),
+                agentes_disponiveis: vec![],
+                aceita_worker: false,
+                max_slots: 0,
+                estado_worker: EstadoWorker::Desligado,
+                envelopes_hashes: vec![],
+                chaves_versao: BTreeMap::new(),
+            },
+            "2026-12-18T10:00:00Z",
+            &raiz,
+        )
+        .unwrap();
+        let e2 = EventoLogDispositivos::criar_delegar(
+            2,
+            e1.hash,
+            b_pub,
+            &PayloadDelegar {
+                device_id: "dev-b".into(),
+                x25519_pub: [0x22; 32],
+                nome: "PC B".into(),
+                papel: PapelDispositivo::Par,
+                capacidades: vec!["admin".into()],
+                os: "linux".into(),
+                agentes_disponiveis: vec![],
+                aceita_worker: false,
+                max_slots: 0,
+                estado_worker: EstadoWorker::Desligado,
+                envelopes_hashes: vec![],
+                chaves_versao: BTreeMap::new(),
+            },
+            "2026-12-18T10:01:00Z",
+            &par_a,
+        )
+        .unwrap();
+        cat.anexar_evento_log(&e1, T0).unwrap();
+        cat.anexar_evento_log(&e2, T0 + 10).unwrap();
+
+        // Suspensão antiga de B antes da arbitragem.
+        cat.registrar_suspensao(&b_pub, "fork antigo de B", T0 + 20)
+            .unwrap();
+        assert!(cat.esta_suspenso(&b_pub).unwrap());
+
+        // Novo lote traz:
+        // - seq 3: ArbitrarRaiz liberando B (limpa suspensão antiga de B);
+        // - seq 4: Delegar C;
+        // - e uma NOVA suspensão de C detectada após esse ArbitrarRaiz no mesmo lote!
+        let e3_arb = EventoLogDispositivos::criar_arbitrar_raiz(
+            3,
+            e2.hash,
+            &PayloadArbitrarRaiz {
+                motivo: "resolve fork antigo de B".into(),
+                liberar_dispositivos: vec![b_pub],
+                ..Default::default()
+            },
+            "2026-12-18T10:02:00Z",
+            &raiz,
+        )
+        .unwrap();
+        let e4_del_c = EventoLogDispositivos::criar_delegar(
+            4,
+            e3_arb.hash,
+            c_pub,
+            &PayloadDelegar {
+                device_id: "dev-c".into(),
+                x25519_pub: [0x33; 32],
+                nome: "PC C".into(),
+                papel: PapelDispositivo::Par,
+                capacidades: vec!["admin".into()],
+                os: "linux".into(),
+                agentes_disponiveis: vec![],
+                aceita_worker: false,
+                max_slots: 0,
+                estado_worker: EstadoWorker::Desligado,
+                envelopes_hashes: vec![],
+                chaves_versao: BTreeMap::new(),
+            },
+            "2026-12-18T10:03:00Z",
+            &par_b, // B já está liberado após e3_arb!
+        )
+        .unwrap();
+
+        let estado_final = cat
+            .reaplicar_log_completo(
+                &[e1, e2, e3_arb, e4_del_c],
+                &[(c_pub, "novo fork de C apos arbitragem".into(), T0 + 50)],
+                T0 + 60,
+            )
+            .unwrap();
+
+        // Suspensão antiga de B foi limpa pelo ArbitrarRaiz...
+        assert!(!cat.esta_suspenso(&b_pub).unwrap());
+        assert_eq!(estado_final.dispositivos[&b_pub].status, EstadoDispositivo::Ativo);
+        // ...mas a nova suspensão de C DEVE ter sido preservada em `suspensoes_dispositivos`!
+        assert!(cat.esta_suspenso(&c_pub).unwrap());
+        assert_eq!(
+            estado_final.dispositivos[&c_pub].status,
+            EstadoDispositivo::Suspenso
+        );
+        assert!(estado_final.sinal_atencao);
+        let suspensoes = cat.listar_suspensoes().unwrap();
+        assert_eq!(suspensoes.len(), 1);
+        assert_eq!(suspensoes[0].0, c_pub);
+        assert_eq!(suspensoes[0].1, "novo fork de C apos arbitragem");
+
+        // Ao reconstruir do banco após reinício, C continua suspenso e B continua ativo.
+        let estado_reaberto = cat.reconstruir_estado_atual().unwrap();
+        assert_eq!(
+            estado_reaberto.dispositivos[&b_pub].status,
+            EstadoDispositivo::Ativo
+        );
+        assert_eq!(
+            estado_reaberto.dispositivos[&c_pub].status,
+            EstadoDispositivo::Suspenso
+        );
+    }
+
+    #[test]
+    fn migracao_v2_para_v3_nick_lww_e_mesclar_bancadas_sync() {
+        let dir = std::env::temp_dir().join(format!(
+            "atelier-catalogo-v2v3-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let caminho = dir.join("catalogo_dono.db");
+
+        // Simula banco v2 sem a coluna `nick_atualizado_em`.
+        {
+            let conn = Connection::open(&caminho).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE identidade_rede (
+                    dono_id TEXT PRIMARY KEY,
+                    raiz_pub BLOB NOT NULL,
+                    r_pub BLOB NOT NULL,
+                    nick TEXT NOT NULL,
+                    tag TEXT NOT NULL,
+                    criado_em TEXT NOT NULL
+                );
+                INSERT INTO identidade_rede (dono_id, raiz_pub, r_pub, nick, tag, criado_em)
+                VALUES ('dono-v2', X'0101010101010101010101010101010101010101010101010101010101010101',
+                        X'0202020202020202020202020202020202020202020202020202020202020202',
+                        'paulo', '9z9z', '2026-12-18T10:00:00Z');
+                CREATE TABLE catalogo_bancadas (
+                    bancada_id TEXT PRIMARY KEY,
+                    nome TEXT NOT NULL,
+                    chave_versao_vigente INTEGER NOT NULL DEFAULT 1,
+                    chave_versao_cofre INTEGER NOT NULL DEFAULT 1,
+                    metadados_json TEXT NOT NULL DEFAULT '{}',
+                    atualizado_em TEXT NOT NULL
+                );
+                PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+
+        // Abre via CatalogoDono -> migra v2 -> v3 com segurança e idempotência.
+        let mut cat = CatalogoDono::abrir(&caminho).unwrap();
+        let ver: i32 = cat
+            .conexao()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 3);
+        let id = cat.obter_identidade().unwrap().unwrap();
+        assert_eq!(id.nick, "paulo");
+        assert_eq!(id.nick_atualizado_em, 0);
+
+        // LWW @nick: timestamp mais novo vence; mais antigo perde; empate usa ordem lexicográfica.
+        assert!(cat.atualizar_nick_lww("@paulo-novo", 100).unwrap());
+        assert_eq!(cat.obter_identidade().unwrap().unwrap().nick, "paulo-novo");
+        assert!(!cat.atualizar_nick_lww("velho", 99).unwrap());
+        assert_eq!(cat.obter_identidade().unwrap().unwrap().nick, "paulo-novo");
+        assert!(!cat.atualizar_nick_lww("a-menor", 100).unwrap());
+        assert!(cat.atualizar_nick_lww("z-maior", 100).unwrap());
+        assert_eq!(cat.obter_identidade().unwrap().unwrap().nick, "z-maior");
+
+        // Merge LWW de bancadas: empate usa maior (atualizado_em, nome) e preserva max(versoes).
+        let r1 = cat
+            .mesclar_bancadas_sync(&[BancadaCatalogoSync {
+                bancada_id: "b-1".into(),
+                nome: "Casa".into(),
+                chave_versao_vigente: 2,
+                chave_versao_cofre: 1,
+                atualizado_em: 500,
+                metadados_json: "{}".into(),
+            }])
+            .unwrap();
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].nome, "Casa");
+
+        // Remoto mais antigo perde nome, mas versão maior é preservada.
+        let r2 = cat
+            .mesclar_bancadas_sync(&[BancadaCatalogoSync {
+                bancada_id: "b-1".into(),
+                nome: "Antigo".into(),
+                chave_versao_vigente: 3,
+                chave_versao_cofre: 2,
+                atualizado_em: 400,
+                metadados_json: "{}".into(),
+            }])
+            .unwrap();
+        assert_eq!(r2[0].nome, "Casa");
+        assert_eq!(r2[0].chave_versao_vigente, 3);
+        assert_eq!(r2[0].chave_versao_cofre, 2);
+
+        // Empate em atualizado_em=500: "Trabalho" > "Casa" vence!
+        let r3 = cat
+            .mesclar_bancadas_sync(&[BancadaCatalogoSync {
+                bancada_id: "b-1".into(),
+                nome: "Trabalho".into(),
+                chave_versao_vigente: 1,
+                chave_versao_cofre: 1,
+                atualizado_em: 500,
+                metadados_json: r#"{"cor":"verde"}"#.into(),
+            }])
+            .unwrap();
+        assert_eq!(r3[0].nome, "Trabalho");
+        assert_eq!(r3[0].chave_versao_vigente, 3);
+        assert_eq!(r3[0].chave_versao_cofre, 2);
+
+        drop(cat);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

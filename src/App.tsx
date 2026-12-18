@@ -635,9 +635,22 @@ export default function App() {
         window.dispatchEvent(new CustomEvent("atelier:cofre", { detail: d }));
         return;
       case "conversa_fechada": window.dispatchEvent(new CustomEvent("atelier:conversa-fechada", { detail: d })); return;
-      // rede pessoal: repassa para ConfigRede e IndicadorRede e alerta em caso de sinal de atenção (dispositivo revogado)
+      // rede pessoal: repassa para ConfigRede e IndicadorRede, recarrega bancadas e avisa conflito/atenção
       case "rede":
         window.dispatchEvent(new CustomEvent("atelier:rede", { detail: d }));
+        if (d.evento === "bancadas_mudaram") {
+          carregarBancadas();
+        }
+        if (d.evento === "conflito_salvo") {
+          const n = d.conflitos_salvos ?? 1;
+          notificar({
+            msg: n > 1
+              ? `${n} conflitos de edição concorrente foram salvos em Versões.`
+              : "Conflito de edição concorrente salvo em Versões.",
+            nivel: "aviso",
+            assunto: "app",
+          });
+        }
         if (d.evento === "sinal_atencao") {
           notificar({
             msg: `Atenção na Rede Pessoal: tentativa de acesso rejeitada (${d.motivo ?? "dispositivo revogado"}).`,

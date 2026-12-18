@@ -1649,3 +1649,643 @@ async fn b3_pareamento_persiste_delegar_antes_e_revoga_rotaciona_quando_falta_ac
     no_a.pausar_rede().await.unwrap();
     no_b.pausar_rede().await.unwrap();
 }
+
+/// Helper para aguardar uma condição assíncrona com polling leve e timeout fixo.
+async fn aguardar_ate<F>(prazo: Duration, mut cond: F, descricao: &str)
+where
+    F: FnMut() -> bool,
+{
+    let inicio = std::time::Instant::now();
+    loop {
+        if cond() {
+            return;
+        }
+        assert!(
+            inicio.elapsed() < prazo,
+            "timeout aguardando condição: {descricao}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+/// Fatia 3 Etapa 4 — E2E: Sync P1 inicial + push ao vivo com debounce + modo offline +
+/// conflito de texto em `versoes` + broadcast `mudou` + `EstadoRedeUi` (`p1_em_dia`, `pendencias_sync`, `conflitos_texto`).
+#[tokio::test]
+async fn f3e4_sync_p1_ao_vivo_offline_conflito_texto_e_broadcast_mudou() {
+    let tmp_a = PastaTemp::nova("f3e4-live-a");
+    let tmp_b = PastaTemp::nova("f3e4-live-b");
+    tmp_a.garantir();
+    tmp_b.garantir();
+
+    let banc_a = criar_bancada_local(tmp_a.path(), "Principal", "principal");
+    let mut cfg_a = Config::default();
+    cfg_a.bancadas.push(banc_a.clone());
+    cfg_a.ativa = Some(banc_a.caminho.clone());
+
+    let ch_a = Arc::new(ChaveiroMemoria::novo());
+    let ch_b = Arc::new(ChaveiroMemoria::novo());
+    let cfg_a_arc = Arc::new(RwLock::new(cfg_a));
+    let cfg_b_arc = Arc::new(RwLock::new(Config::default()));
+
+    let (tx_a, mut rx_a) = broadcast::channel(128);
+    let (tx_b, mut rx_b) = broadcast::channel(128);
+    let (tela_txt_b, mut rx_tela_txt_b) = broadcast::channel(128);
+
+    let no_a = Arc::new(
+        RedeGerente::novo(tmp_a.path().to_path_buf(), ch_a.clone(), cfg_a_arc.clone(), tx_a)
+            .com_loopback_teste(true),
+    );
+    let no_b = Arc::new(
+        RedeGerente::novo(tmp_b.path().to_path_buf(), ch_b.clone(), cfg_b_arc.clone(), tx_b)
+            .com_tela_texto(tela_txt_b)
+            .com_loopback_teste(true),
+    );
+
+    no_a.criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+        .await
+        .unwrap();
+    let addr_a = no_a.enderecos_ouvintes()[0];
+
+    let _ = parear_por_qr_com_aprovacao(
+        &no_a,
+        &mut rx_a,
+        &no_b,
+        PapelDispositivo::Par,
+        Vec::new(),
+        "Notebook B",
+    )
+    .await;
+
+    // 1. Conecta B -> A no canal Urgente: sync P1 inicial automático
+    no_b.conectar_e_registrar_par(addr_a, CanalTransporte::Urgente)
+        .await
+        .unwrap();
+
+    let dev_a = DeviceLocal::carregar_ou_criar_em(tmp_a.path()).unwrap();
+    let dev_b = DeviceLocal::carregar_ou_criar_em(tmp_b.path()).unwrap();
+
+    // Aguarda bancada conciliada em B e convergência do item inicial de A + `p1_em_dia == true`
+    let caminho_b = {
+        aguardar_ate(
+            Duration::from_secs(6),
+            || !cfg_b_arc.read().unwrap().bancadas.is_empty(),
+            "bancada Principal conciliada em B",
+        )
+        .await;
+        cfg_b_arc.read().unwrap().bancadas[0].caminho.clone()
+    };
+
+    let inicio = std::time::Instant::now();
+    loop {
+        let conn_b = atelier_core::db::abrir_com_device(&bancada::banco_da(&caminho_b), &dev_b);
+        let itens = conn_b
+            .as_ref()
+            .ok()
+            .and_then(|c| atelier_core::db::listar_itens(c, &atelier_core::db::Filtro::default()).ok())
+            .unwrap_or_default();
+        let st_a = no_a.estado_atual().unwrap();
+        let st_b = no_b.estado_atual().unwrap();
+        if itens.iter().any(|i| i.titulo == "Item local de Principal")
+            && st_a.p1_em_dia
+            && st_b.p1_em_dia
+            && st_a.pendencias_sync == 0
+            && st_b.pendencias_sync == 0
+        {
+            break;
+        }
+        assert!(
+            inicio.elapsed() < Duration::from_secs(6),
+            "timeout convergência P1 inicial: itens_b={:?}, inbox_b={:?}, st_a=(p1={}, pend={}, conf={}), st_b=(p1={}, pend={}, conf={})",
+            itens.iter().map(|i| &i.titulo).collect::<Vec<_>>(),
+            conn_b.as_ref().ok().and_then(|c| c.query_row("SELECT COUNT(*) FROM sync_inbox", [], |r| r.get::<_, i64>(0)).ok()),
+            st_a.p1_em_dia,
+            st_a.pendencias_sync,
+            st_a.conflitos_texto,
+            st_b.p1_em_dia,
+            st_b.pendencias_sync,
+            st_b.conflitos_texto,
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Confirma que a tela de B recebeu broadcast `{"acao":"mudou",...}`
+    let mut viu_mudou_inicial = false;
+    while let Ok(txt) = rx_tela_txt_b.try_recv() {
+        if let Ok(v) = serde_json::from_str::<Value>(&txt)
+            && v.get("acao").and_then(Value::as_str) == Some("mudou")
+        {
+            viu_mudou_inicial = true;
+        }
+    }
+    assert!(viu_mudou_inicial, "tela de B deve receber broadcast 'mudou' ao aplicar lote P1");
+
+    // 2. Push ao vivo com debounce: A cria um novo documento e chama `notificar_bancada_suja`
+    let id_doc_a = {
+        let conn_a =
+            atelier_core::db::abrir_com_device(&bancada::banco_da(&banc_a.caminho), &dev_a)
+                .unwrap();
+        atelier_core::db::criar_item(
+            &conn_a,
+            &serde_json::json!({ "titulo": "Doc Ao Vivo", "corpo": "Versao base comum" }),
+        )
+        .unwrap()
+    };
+    no_a.notificar_bancada_suja(&banc_a.caminho);
+
+    aguardar_ate(
+        Duration::from_secs(5),
+        || {
+            let conn_b =
+                atelier_core::db::abrir_com_device(&bancada::banco_da(&caminho_b), &dev_b)
+                    .unwrap();
+            let itens =
+                atelier_core::db::listar_itens(&conn_b, &atelier_core::db::Filtro::default())
+                    .unwrap();
+            let st_a = no_a.estado_atual().unwrap();
+            itens.iter().any(|i| i.titulo == "Doc Ao Vivo")
+                && st_a.pendencias_sync == 0
+                && st_a.p1_em_dia
+        },
+        "push ao vivo de 'Doc Ao Vivo' de A para B",
+    )
+    .await;
+
+    // 3. Modo Offline + edição concorrente do mesmo texto -> gera conflito em `versoes`!
+    no_b.pausar_rede().await.unwrap();
+    aguardar_ate(
+        Duration::from_secs(4),
+        || no_a.estado_atual().unwrap().dispositivos.iter().all(|d| !d.online),
+        "A detectar desconexão de B após pausar_rede",
+    )
+    .await;
+
+    // A edita o corpo enquanto B está offline
+    {
+        let conn_a =
+            atelier_core::db::abrir_com_device(&bancada::banco_da(&banc_a.caminho), &dev_a)
+                .unwrap();
+        atelier_core::db::atualizar_item(
+            &conn_a,
+            id_doc_a,
+            &serde_json::json!({ "corpo": "Edicao offline de A" }),
+        )
+        .unwrap();
+    }
+    let st_a_offline = no_a.estado_atual().unwrap();
+    assert!(
+        st_a_offline.pendencias_sync > 0,
+        "enquanto B está offline, A deve contabilizar pendencias_sync > 0"
+    );
+    assert!(
+        st_a_offline.p1_em_dia,
+        "A2: com B offline e nenhum par online pendente, p1_em_dia deve permanecer true mesmo com pendencias_sync > 0"
+    );
+
+    // B também edita o mesmo documento offline (garante HLC concorrente sobre a mesma base)
+    {
+        let conn_b =
+            atelier_core::db::abrir_com_device(&bancada::banco_da(&caminho_b), &dev_b)
+                .unwrap();
+        let id_doc_b =
+            atelier_core::db::listar_itens(&conn_b, &atelier_core::db::Filtro::default())
+                .unwrap()
+                .into_iter()
+                .find(|i| i.titulo == "Doc Ao Vivo")
+                .unwrap()
+                .id;
+        atelier_core::db::atualizar_item(
+            &conn_b,
+            id_doc_b,
+            &serde_json::json!({ "corpo": "Edicao offline concorrente de B" }),
+        )
+        .unwrap();
+    }
+
+    // B retoma a rede e reconecta em A
+    no_b.retomar_rede().await.unwrap();
+    no_b.conectar_e_registrar_par(addr_a, CanalTransporte::Urgente)
+        .await
+        .unwrap();
+
+    aguardar_ate(
+        Duration::from_secs(6),
+        || {
+            let st_a = no_a.estado_atual().unwrap();
+            let st_b = no_b.estado_atual().unwrap();
+            st_a.p1_em_dia
+                && st_b.p1_em_dia
+                && st_a.pendencias_sync == 0
+                && st_b.pendencias_sync == 0
+                && st_a.conflitos_texto >= 1
+                && st_b.conflitos_texto >= 1
+        },
+        "convergência pós-offline com conflito de texto em A e B",
+    )
+    .await;
+
+    // Confirma que ambos convergiram para o MESMO corpo vencedor
+    let corpo_a = {
+        let conn_a =
+            atelier_core::db::abrir_com_device(&bancada::banco_da(&banc_a.caminho), &dev_a)
+                .unwrap();
+        atelier_core::db::ler_item(&conn_a, id_doc_a)
+            .unwrap()
+            .corpo
+            .unwrap_or_default()
+    };
+    let corpo_b = {
+        let conn_b =
+            atelier_core::db::abrir_com_device(&bancada::banco_da(&caminho_b), &dev_b)
+                .unwrap();
+        let id_b =
+            atelier_core::db::listar_itens(&conn_b, &atelier_core::db::Filtro::default())
+                .unwrap()
+                .into_iter()
+                .find(|i| i.titulo == "Doc Ao Vivo")
+                .unwrap()
+                .id;
+        atelier_core::db::ler_item(&conn_b, id_b)
+            .unwrap()
+            .corpo
+            .unwrap_or_default()
+    };
+    assert_eq!(corpo_a, corpo_b, "A e B devem convergir para o mesmo corpo vencedor");
+
+    // E confirma que o canal `rx_b` recebeu evento `sync_p1`
+    let mut viu_sync_p1 = false;
+    while let Ok(ev) = rx_b.try_recv() {
+        if ev.get("acao").and_then(Value::as_str) == Some("rede")
+            && ev.get("evento").and_then(Value::as_str) == Some("sync_p1")
+        {
+            viu_sync_p1 = true;
+        }
+    }
+    assert!(viu_sync_p1, "deve emitir evento atelier:rede 'sync_p1'");
+
+    no_a.pausar_rede().await.unwrap();
+    no_b.pausar_rede().await.unwrap();
+}
+
+/// Fatia 3 Etapa 4 — E2E: Relay autêntico multi-hop (A → B → C) preservando assinatura original de A
+/// sem conexão direta entre A e C.
+#[tokio::test]
+async fn f3e4_relay_multi_hop_a_para_b_para_c_preserva_assinatura_original() {
+    let tmp_a = PastaTemp::nova("f3e4-hop-a");
+    let tmp_b = PastaTemp::nova("f3e4-hop-b");
+    let tmp_c = PastaTemp::nova("f3e4-hop-c");
+    tmp_a.garantir();
+    tmp_b.garantir();
+    tmp_c.garantir();
+
+    let banc_a = criar_bancada_local(tmp_a.path(), "Principal", "principal");
+    let mut cfg_a = Config::default();
+    cfg_a.bancadas.push(banc_a.clone());
+    cfg_a.ativa = Some(banc_a.caminho.clone());
+
+    let cfg_a_arc = Arc::new(RwLock::new(cfg_a));
+    let cfg_b_arc = Arc::new(RwLock::new(Config::default()));
+    let cfg_c_arc = Arc::new(RwLock::new(Config::default()));
+
+    let (tx_a, mut rx_a) = broadcast::channel(128);
+    let (tx_b, mut rx_b) = broadcast::channel(128);
+    let (tx_c, _rx_c) = broadcast::channel(128);
+
+    let no_a = Arc::new(
+        RedeGerente::novo(
+            tmp_a.path().to_path_buf(),
+            Arc::new(ChaveiroMemoria::novo()),
+            cfg_a_arc,
+            tx_a,
+        )
+        .com_loopback_teste(true),
+    );
+    let no_b = Arc::new(
+        RedeGerente::novo(
+            tmp_b.path().to_path_buf(),
+            Arc::new(ChaveiroMemoria::novo()),
+            cfg_b_arc.clone(),
+            tx_b,
+        )
+        .com_loopback_teste(true),
+    );
+    let no_c = Arc::new(
+        RedeGerente::novo(
+            tmp_c.path().to_path_buf(),
+            Arc::new(ChaveiroMemoria::novo()),
+            cfg_c_arc.clone(),
+            tx_c,
+        )
+        .com_loopback_teste(true),
+    );
+
+    no_a.criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+        .await
+        .unwrap();
+    let addr_a = no_a.enderecos_ouvintes()[0];
+
+    // B entra via A
+    let _ = parear_por_qr_com_aprovacao(
+        &no_a,
+        &mut rx_a,
+        &no_b,
+        PapelDispositivo::Par,
+        Vec::new(),
+        "No B",
+    )
+    .await;
+    let addr_b = no_b.enderecos_ouvintes()[0];
+
+    // C entra via B (B é par admin)
+    let _ = parear_por_qr_com_aprovacao(
+        &no_b,
+        &mut rx_b,
+        &no_c,
+        PapelDispositivo::Par,
+        Vec::new(),
+        "No C",
+    )
+    .await;
+
+    // Topologia em linha: A <-> B <-> C (ZERO conexão direta entre A e C!)
+    no_b.conectar_e_registrar_par(addr_a, CanalTransporte::Urgente)
+        .await
+        .unwrap();
+    no_c.conectar_e_registrar_par(addr_b, CanalTransporte::Urgente)
+        .await
+        .unwrap();
+
+    let dev_a = DeviceLocal::carregar_ou_criar_em(tmp_a.path()).unwrap();
+    let dev_c = DeviceLocal::carregar_ou_criar_em(tmp_c.path()).unwrap();
+
+    // Aguarda C conciliar a bancada Principal
+    aguardar_ate(
+        Duration::from_secs(6),
+        || !cfg_c_arc.read().unwrap().bancadas.is_empty(),
+        "bancada conciliada em C",
+    )
+    .await;
+    let caminho_c = cfg_c_arc.read().unwrap().bancadas[0].caminho.clone();
+
+    // A cria um documento e dispara push ao vivo -> deve atravessar B e chegar em C com assinatura original de A!
+    {
+        let conn_a =
+            atelier_core::db::abrir_com_device(&bancada::banco_da(&banc_a.caminho), &dev_a)
+                .unwrap();
+        atelier_core::db::criar_item(
+            &conn_a,
+            &serde_json::json!({ "titulo": "Via Relay Multi-Hop", "corpo": "De A via B para C" }),
+        )
+        .unwrap();
+    }
+    no_a.notificar_bancada_suja(&banc_a.caminho);
+
+    aguardar_ate(
+        Duration::from_secs(6),
+        || {
+            let Ok(conn_c) =
+                atelier_core::db::abrir_com_device(&bancada::banco_da(&caminho_c), &dev_c)
+            else {
+                return false;
+            };
+            atelier_core::db::listar_itens(&conn_c, &atelier_core::db::Filtro::default())
+                .unwrap_or_default()
+                .iter()
+                .any(|i| i.titulo == "Via Relay Multi-Hop")
+        },
+        "documento de A chegar em C via relay de B",
+    )
+    .await;
+
+    // Verifica que em C a op foi gravada com o `device_id` original de A e com a assinatura Ed25519 (64 bytes)!
+    let conn_c =
+        atelier_core::db::abrir_com_device(&bancada::banco_da(&caminho_c), &dev_c).unwrap();
+    let (dev_id_op, sig_len): (String, i64) = conn_c
+        .query_row(
+            "SELECT device_id, LENGTH(assinatura) FROM sync_ops
+             WHERE tabela = 'itens' AND payload LIKE '%Via Relay Multi-Hop%'
+             LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(dev_id_op, dev_a.device_id, "op em C deve preservar autor original A");
+    assert_eq!(sig_len, 64, "op em C deve preservar assinatura Ed25519 de 64 bytes de A");
+
+    no_a.pausar_rede().await.unwrap();
+    no_b.pausar_rede().await.unwrap();
+    no_c.pausar_rede().await.unwrap();
+}
+
+/// Fatia 3 Etapa 4 — E2E: Nova bancada criada em A propaga via `notificar_catalogo_mudou`
+/// e sessão `SomenteRenovacao` rejeita qualquer quadro P1 derrubando a conexão.
+#[tokio::test]
+async fn f3e4_catalogo_nova_bancada_ao_vivo_e_rejeicao_p1_em_somente_renovacao() {
+    let tmp_a = PastaTemp::nova("f3e4-cat-a");
+    let tmp_b = PastaTemp::nova("f3e4-cat-b");
+    let tmp_comp = PastaTemp::nova("f3e4-cat-comp");
+    tmp_a.garantir();
+    tmp_b.garantir();
+    tmp_comp.garantir();
+
+    let banc_a = criar_bancada_local(tmp_a.path(), "Principal", "principal");
+    let mut cfg_a = Config::default();
+    cfg_a.bancadas.push(banc_a);
+
+    let cfg_a_arc = Arc::new(RwLock::new(cfg_a));
+    let cfg_b_arc = Arc::new(RwLock::new(Config::default()));
+
+    let ch_a = Arc::new(ChaveiroMemoria::novo());
+    let ch_b = Arc::new(ChaveiroMemoria::novo());
+    let ch_comp = Arc::new(ChaveiroMemoria::novo());
+
+    let (tx_a, mut rx_a) = broadcast::channel(128);
+    let (tx_b, mut rx_b) = broadcast::channel(128);
+    let (tx_c, _rx_c) = broadcast::channel(64);
+
+    let no_a = Arc::new(
+        RedeGerente::novo(tmp_a.path().to_path_buf(), ch_a.clone(), cfg_a_arc.clone(), tx_a)
+            .com_loopback_teste(true),
+    );
+    let no_b = Arc::new(
+        RedeGerente::novo(tmp_b.path().to_path_buf(), ch_b, cfg_b_arc.clone(), tx_b)
+            .com_loopback_teste(true),
+    );
+    let no_comp = Arc::new(
+        RedeGerente::novo(
+            tmp_comp.path().to_path_buf(),
+            ch_comp.clone(),
+            Arc::new(RwLock::new(Config::default())),
+            tx_c,
+        )
+        .com_loopback_teste(true),
+    );
+
+    let criado_a = no_a
+        .criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+        .await
+        .unwrap();
+    let addr_a = no_a.enderecos_ouvintes()[0];
+
+    let _ = parear_por_qr_com_aprovacao(
+        &no_a,
+        &mut rx_a,
+        &no_b,
+        PapelDispositivo::Par,
+        Vec::new(),
+        "PC B",
+    )
+    .await;
+    no_b.conectar_e_registrar_par(addr_a, CanalTransporte::Urgente)
+        .await
+        .unwrap();
+
+    // (1) A cria uma nova bancada "Projetos" após a rede estar ativa e chama `notificar_catalogo_mudou()`
+    let banc_nova = criar_bancada_local(tmp_a.path(), "Projetos", "projetos");
+    {
+        let mut guard = cfg_a_arc.write().unwrap();
+        guard.bancadas.push(banc_nova.clone());
+    }
+    no_a.notificar_catalogo_mudou();
+
+    // B recebe `CatalogoSyncResposta` com a nova bancada + envelope `K_bancada`, concilia e sincroniza!
+    aguardar_ate(
+        Duration::from_secs(6),
+        || {
+            cfg_b_arc
+                .read()
+                .unwrap()
+                .bancadas
+                .iter()
+                .any(|b| b.nome == "Projetos")
+        },
+        "nova bancada 'Projetos' conciliada automaticamente em B",
+    )
+    .await;
+
+    let caminho_proj_b = cfg_b_arc
+        .read()
+        .unwrap()
+        .bancadas
+        .iter()
+        .find(|b| b.nome == "Projetos")
+        .unwrap()
+        .caminho
+        .clone();
+    let dev_b = DeviceLocal::carregar_ou_criar_em(tmp_b.path()).unwrap();
+
+    aguardar_ate(
+        Duration::from_secs(6),
+        || {
+            let Ok(conn) =
+                atelier_core::db::abrir_com_device(&bancada::banco_da(&caminho_proj_b), &dev_b)
+            else {
+                return false;
+            };
+            atelier_core::db::listar_itens(&conn, &atelier_core::db::Filtro::default())
+                .unwrap_or_default()
+                .iter()
+                .any(|i| i.titulo == "Item local de Projetos")
+        },
+        "documento da nova bancada 'Projetos' sincronizado em B",
+    )
+    .await;
+
+    let mut viu_bancadas_mudaram = false;
+    while let Ok(ev) = rx_b.try_recv() {
+        if ev.get("acao").and_then(Value::as_str) == Some("rede")
+            && ev.get("evento").and_then(Value::as_str) == Some("bancadas_mudaram")
+        {
+            viu_bancadas_mudaram = true;
+        }
+    }
+    assert!(viu_bancadas_mudaram, "B deve emitir evento 'bancadas_mudaram'");
+
+    // (2) Companion com atestado vencido conecta em modo `SomenteRenovacao` e tenta enviar quadro P1:
+    // servidor DEVE rejeitar com `ErroControle` e derrubar a conexão imediatamente!
+    let _ = parear_por_qr_com_aprovacao(
+        &no_a,
+        &mut rx_a,
+        &no_comp,
+        PapelDispositivo::Companion,
+        Vec::new(),
+        "Celular Comp",
+    )
+    .await;
+
+    // Força atestado vencido no Companion (coassinado pelo admin A)
+    {
+        let anel_a = ch_a.carregar_anel(&criado_a.dono_id).unwrap().unwrap();
+        let sk_a = SigningKey::from_bytes(&anel_a.device_ed25519_priv);
+        let anel_c = ch_comp.carregar_anel(&criado_a.dono_id).unwrap().unwrap();
+        let sk_c = SigningKey::from_bytes(&anel_c.device_ed25519_priv);
+        let pub_c = anel_c.device_ed25519_pub();
+        let cat_a = CatalogoDono::abrir(&no_a.caminho_catalogo()).unwrap();
+        let cabeca_a = cat_a.reconstruir_estado_atual().unwrap().cabeca_log;
+        let t_venc = agora_unix() - TTL_VIGENCIA_COMPANION_SEGS - 5 * 86_400;
+        let mut at_venc = criar_atestado_renovacao(
+            &criado_a.dono_id,
+            PapelDispositivo::Companion,
+            vec!["assinar".into(), "responder".into(), "parar".into()],
+            cabeca_a,
+            t_venc,
+            &sk_c,
+        )
+        .unwrap();
+        assinar_atestado(&mut at_venc, &sk_a);
+        let mut cat_c = CatalogoDono::abrir(&no_comp.caminho_catalogo()).unwrap();
+        cat_c
+            .conexao()
+            .execute(
+                "DELETE FROM atestados_vigencia WHERE device_pub = ?1",
+                [pub_c.as_slice()],
+            )
+            .unwrap();
+        cat_c.salvar_atestado(&at_venc).unwrap();
+        let mut cat_a_w = CatalogoDono::abrir(&no_a.caminho_catalogo()).unwrap();
+        cat_a_w
+            .conexao()
+            .execute(
+                "DELETE FROM atestados_vigencia WHERE device_pub = ?1",
+                [pub_c.as_slice()],
+            )
+            .unwrap();
+        cat_a_w.salvar_atestado(&at_venc).unwrap();
+    }
+
+    let mut conn_restrita = no_comp
+        .conectar_par(addr_a, CanalTransporte::Urgente)
+        .await
+        .unwrap();
+    assert!(conn_restrita.somente_renovacao);
+
+    let quadro_p1_proibido = serde_json::to_vec(&atelier_core::rede::protocolo_p1::MensagemP1::WatermarksPedido {
+        bancada_id: "qualquer".into(),
+        meu_max_seq_local: 0,
+        meu_ultimo_hlc: String::new(),
+        poda_epoca: 1,
+        poda_cutoff_hlc: String::new(),
+        encarnacao_id: String::new(),
+    })
+    .unwrap();
+    conn_restrita
+        .enviar_quadro(&QuadroTransporte::Dados(quadro_p1_proibido))
+        .await
+        .unwrap();
+
+    // Recebe ErroControle e em seguida conexão encerrada!
+    let resp = tokio::time::timeout(Duration::from_secs(3), conn_restrita.receber_quadro())
+        .await
+        .unwrap();
+    if let Ok(QuadroTransporte::Dados(bytes)) = resp {
+        let msg: MensagemControleRede = serde_json::from_slice(&bytes).unwrap();
+        assert!(matches!(msg, MensagemControleRede::ErroControle { .. }));
+        let prox = tokio::time::timeout(Duration::from_secs(3), conn_restrita.receber_quadro())
+            .await
+            .unwrap();
+        assert!(prox.is_err(), "conexão SomenteRenovacao deve cair após quadro P1 proibido");
+    }
+
+    no_a.pausar_rede().await.unwrap();
+    no_b.pausar_rede().await.unwrap();
+    no_comp.pausar_rede().await.unwrap();
+}

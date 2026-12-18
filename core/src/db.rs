@@ -105,6 +105,42 @@ pub fn abrir_conexao(caminho: &Path) -> Res<Connection> {
     Ok(conn)
 }
 
+/// Abre uma conexão leve para operações recorrentes de sync P1 com `device` explícito.
+///
+/// Configura os mesmos PRAGMAs (`busy_timeout=10000`, `journal_mode=WAL`, `foreign_keys=ON`,
+/// `synchronous=NORMAL`) e `_sync_ctx`; se o arquivo já existe, `PRAGMA user_version >= VERSAO_ATUAL`
+/// e `sync_meta['bancada_id']` já está presente, pula toda a rotina de migrações, backfill e sementes.
+/// Caso contrário, delega para [`abrir_com_device`].
+pub fn abrir_conexao_sync(caminho: &Path, device: &crate::sync::DeviceLocal) -> Res<Connection> {
+    if !caminho.exists() {
+        return abrir_com_device(caminho, device);
+    }
+    let mut conn = Connection::open(caminho)?;
+    conn.profile(Some(crate::telemetria::consulta_sqlite));
+    conn.execute_batch(
+        "PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;",
+    )?;
+    let versao: usize = conn
+        .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+        .unwrap_or(0)
+        .max(0) as usize;
+    if versao >= MIGRACOES.len() {
+        let tem_bancada_id: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sync_meta WHERE chave = 'bancada_id' AND trim(valor) != '')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if tem_bancada_id {
+            configurar_contexto_sync(&conn, device, false)?;
+            return Ok(conn);
+        }
+    }
+    drop(conn);
+    abrir_com_device(caminho, device)
+}
+
 /// Abre um banco SQLite em memória já migrado com um `DeviceLocal` explícito (nunca toca no disco).
 pub fn abrir_em_memoria_com_device(device: &crate::sync::DeviceLocal) -> Res<Connection> {
     let conn = Connection::open_in_memory()?;
@@ -2395,6 +2431,8 @@ pub struct Nota {
     pub criado_em: String,
     /// quando o texto da nota foi editado depois (a hora original fica em `criado_em`)
     pub editado_em: Option<String>,
+    /// true se existe ao menos uma versão de conflito pendente para esta nota
+    pub tem_conflito: bool,
 }
 
 #[derive(Serialize)]
@@ -2410,6 +2448,10 @@ pub struct Item {
     pub atualizado_em: String,
     /// favorito (a estrela): campo fixo, todo documento tem
     pub favorito: bool,
+    /// total de versões de conflito pendentes (no corpo deste documento e nas suas notas ativas)
+    pub conflitos_count: i64,
+    /// total de versões de conflito pendentes apenas no corpo deste documento
+    pub conflitos_corpo: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub corpo: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2442,6 +2484,8 @@ fn item_da_linha(r: &rusqlite::Row) -> rusqlite::Result<Item> {
         criado_em: r.get("criado_em")?,
         atualizado_em: r.get("atualizado_em")?,
         favorito: r.get::<_, i64>("favorito")? != 0,
+        conflitos_count: 0,
+        conflitos_corpo: 0,
         corpo: None,
         notas: None,
         apagado_em: r.get("apagado_em")?,
@@ -2628,6 +2672,27 @@ pub fn listar_itens(conn: &Connection, f: &Filtro) -> Res<Vec<Item>> {
         itens.retain(|it| pos.contains_key(it.codigo.as_str()));
         itens.sort_by_key(|it| pos[it.codigo.as_str()]);
     }
+    if !itens.is_empty() {
+        let mut st_c = conn.prepare(
+            "SELECT CASE WHEN v.alvo = 'item' THEN v.alvo_id ELSE n.item_id END AS iid, \
+                    COUNT(*), \
+                    SUM(CASE WHEN v.alvo = 'item' THEN 1 ELSE 0 END) \
+             FROM versoes v \
+             LEFT JOIN notas n ON v.alvo = 'nota' AND n.id = v.alvo_id AND n.apagado_em IS NULL \
+             WHERE v.conflito = 1 AND (v.alvo = 'item' OR (v.alvo = 'nota' AND n.item_id IS NOT NULL)) \
+             GROUP BY iid",
+        )?;
+        let mapa: std::collections::HashMap<i64, (i64, i64)> = st_c
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))))?
+            .collect::<Result<_, _>>()?;
+        if !mapa.is_empty() {
+            for it in &mut itens {
+                let &(total, corpo) = mapa.get(&it.id).unwrap_or(&(0, 0));
+                it.conflitos_count = total;
+                it.conflitos_corpo = corpo;
+            }
+        }
+    }
     crate::formulas::calcular(conn, &mut itens)?;
     Ok(itens)
 }
@@ -2693,11 +2758,37 @@ pub fn ler_item(conn: &Connection, id: i64) -> Res<Item> {
         })
         .optional()?
         .ok_or(Erro::NaoEncontrado(format!("documento {id}")))?;
-    let mut st = conn.prepare("SELECT id, texto, autor, criado_em, editado_em FROM notas WHERE item_id = ? AND apagado_em IS NULL ORDER BY criado_em DESC, id DESC")?;
+    let mut st = conn.prepare(
+        "SELECT n.id, n.texto, n.autor, n.criado_em, n.editado_em, \
+                EXISTS(SELECT 1 FROM versoes v WHERE v.alvo = 'nota' AND v.alvo_id = n.id AND v.conflito = 1) \
+         FROM notas n WHERE n.item_id = ? AND n.apagado_em IS NULL ORDER BY n.criado_em DESC, n.id DESC",
+    )?;
     item.notas = Some(
-        st.query_map([id], |r| Ok(Nota { id: r.get(0)?, texto: r.get(1)?, autor: r.get(2)?, criado_em: r.get(3)?, editado_em: r.get(4)? }))?
-            .collect::<Result<_, _>>()?,
+        st.query_map([id], |r| {
+            Ok(Nota {
+                id: r.get(0)?,
+                texto: r.get(1)?,
+                autor: r.get(2)?,
+                criado_em: r.get(3)?,
+                editado_em: r.get(4)?,
+                tem_conflito: r.get::<_, i64>(5)? != 0,
+            })
+        })?
+        .collect::<Result<_, _>>()?,
     );
+    item.conflitos_corpo = conn.query_row(
+        "SELECT COUNT(*) FROM versoes WHERE alvo = 'item' AND alvo_id = ?1 AND conflito = 1",
+        [id],
+        |r| r.get(0),
+    )?;
+    let conflitos_notas: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM versoes v \
+         JOIN notas n ON n.id = v.alvo_id AND n.item_id = ?1 AND n.apagado_em IS NULL \
+         WHERE v.alvo = 'nota' AND v.conflito = 1",
+        [id],
+        |r| r.get(0),
+    )?;
+    item.conflitos_count = item.conflitos_corpo + conflitos_notas;
     let (refs, men) = referencias_do_item(conn, id)?;
     item.referencias = Some(refs);
     item.mencionado_em = Some(men);
@@ -3421,23 +3512,114 @@ fn guardar_versao(conn: &Connection, alvo: &str, alvo_id: i64, conteudo: &str, a
     tx.commit()
 }
 
+#[derive(Serialize, Debug, Clone)]
+pub struct Versao {
+    pub id: i64,
+    pub conteudo: String,
+    pub autor: String,
+    pub criado_em: String,
+    pub conflito: bool,
+    pub conflito_origem: Option<String>,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct ConflitoTexto {
+    pub id: i64,
+    pub alvo: String,
+    pub alvo_id: i64,
+    pub item_id: i64,
+    pub item_codigo: String,
+    pub item_titulo: String,
+    pub conteudo: String,
+    pub autor: String,
+    pub conflito_origem: Option<String>,
+    pub criado_em: String,
+}
+
 /// Versões anteriores de um texto (`alvo` = "item" para o corpo, "nota" para uma nota), mais recente primeiro.
 /// `criado_em` é quando aquela versão foi substituída; `autor` é quem a substituiu.
-pub fn versoes(conn: &Connection, alvo: &str, alvo_id: i64) -> Res<Vec<Value>> {
-    let mut st = conn.prepare("SELECT id, conteudo, autor, criado_em FROM versoes WHERE alvo = ? AND alvo_id = ? ORDER BY criado_em DESC, id DESC")?;
+pub fn versoes(conn: &Connection, alvo: &str, alvo_id: i64) -> Res<Vec<Versao>> {
+    let mut st = conn.prepare(
+        "SELECT id, conteudo, autor, criado_em, conflito, conflito_origem \
+         FROM versoes WHERE alvo = ? AND alvo_id = ? ORDER BY criado_em DESC, id DESC",
+    )?;
     let v = st
         .query_map(params![alvo, alvo_id], |r| {
-            Ok(json!({ "id": r.get::<_, i64>(0)?, "conteudo": r.get::<_, String>(1)?, "autor": r.get::<_, String>(2)?, "criado_em": r.get::<_, String>(3)? }))
+            Ok(Versao {
+                id: r.get(0)?,
+                conteudo: r.get(1)?,
+                autor: r.get(2)?,
+                criado_em: r.get(3)?,
+                conflito: r.get::<_, i64>(4)? != 0,
+                conflito_origem: r.get(5)?,
+            })
         })?
         .collect::<Result<_, _>>()?;
     Ok(v)
 }
 
+/// Lista todas as versões de conflito pendentes (`versoes.conflito = 1`) da bancada, mais recente primeiro.
+/// Para notas, resolve o documento pai via `JOIN notas`; ignora registros órfãos cujos alvos foram apagados.
+pub fn listar_conflitos_texto(conn: &Connection) -> Res<Vec<ConflitoTexto>> {
+    let mut st = conn.prepare(
+        "SELECT v.id, v.alvo, v.alvo_id, i.id, COALESCE(i.codigo, ''), i.titulo, \
+                v.conteudo, v.autor, v.conflito_origem, v.criado_em \
+         FROM versoes v \
+         LEFT JOIN notas n ON v.alvo = 'nota' AND n.id = v.alvo_id AND n.apagado_em IS NULL \
+         INNER JOIN itens i ON i.id = CASE \
+             WHEN v.alvo = 'item' THEN v.alvo_id \
+             WHEN v.alvo = 'nota' THEN n.item_id \
+         END \
+         WHERE v.conflito = 1 \
+         ORDER BY v.criado_em DESC, v.id DESC",
+    )?;
+    let lista = st
+        .query_map([], |r| {
+            Ok(ConflitoTexto {
+                id: r.get(0)?,
+                alvo: r.get(1)?,
+                alvo_id: r.get(2)?,
+                item_id: r.get(3)?,
+                item_codigo: r.get(4)?,
+                item_titulo: r.get(5)?,
+                conteudo: r.get(6)?,
+                autor: r.get(7)?,
+                conflito_origem: r.get(8)?,
+                criado_em: r.get(9)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(lista)
+}
+
+/// Dispensa a marcação de conflito de uma versão (`conflito = 0`), preservando o texto intacto no histórico normal
+/// e emitindo `upsert` de `"versoes"` para propagar a resolução aos demais pares via P1.
+pub fn dispensar_conflito_versao(conn: &Connection, versao_id: i64) -> Res<()> {
+    let tx = TxGuard::iniciar(conn)?;
+    let (hlc_atual, conflito): (String, i64) = conn
+        .query_row("SELECT hlc, conflito FROM versoes WHERE id = ?", [versao_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .ok_or_else(|| Erro::NaoEncontrado(format!("versão {versao_id}")))?;
+    if conflito == 0 {
+        return tx.commit();
+    }
+    let hlc_ant = if hlc_atual.trim().is_empty() { None } else { Some(hlc_atual) };
+    let dev_ant = hlc_ant.as_deref().and_then(device_de_hlc);
+    conn.execute("UPDATE versoes SET conflito = 0 WHERE id = ?", [versao_id])?;
+    emitir_upsert(conn, "versoes", versao_id.into(), hlc_ant.as_deref(), dev_ant.as_deref(), None)?;
+    tx.commit()
+}
+
 /// Volta um texto a uma versão anterior. O texto atual vira versão também (nada se perde).
+/// Se a versão restaurada estava marcada como conflito, limpa `conflito = 0` e propaga via P1.
 pub fn restaurar_versao(conn: &Connection, versao_id: i64, autor: &str) -> Res<()> {
     let tx = TxGuard::iniciar(conn)?;
-    let (alvo, alvo_id, conteudo): (String, i64, String) = conn
-        .query_row("SELECT alvo, alvo_id, conteudo FROM versoes WHERE id = ?", [versao_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    let (alvo, alvo_id, conteudo, conflito, hlc_versao): (String, i64, String, i64, String) = conn
+        .query_row(
+            "SELECT alvo, alvo_id, conteudo, conflito, hlc FROM versoes WHERE id = ?",
+            [versao_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
         .optional()?
         .ok_or(Erro::NaoEncontrado(format!("versão {versao_id}")))?;
     match alvo.as_str() {
@@ -3453,6 +3635,12 @@ pub fn restaurar_versao(conn: &Connection, versao_id: i64, autor: &str) -> Res<(
         }
         "nota" => editar_nota(conn, alvo_id, &conteudo, autor)?,
         outro => return Err(Erro::Invalido(format!("versão de tipo desconhecido: {outro}"))),
+    }
+    if conflito != 0 {
+        let hlc_v_ant = if hlc_versao.trim().is_empty() { None } else { Some(hlc_versao) };
+        let dev_v_ant = hlc_v_ant.as_deref().and_then(device_de_hlc);
+        conn.execute("UPDATE versoes SET conflito = 0 WHERE id = ?", [versao_id])?;
+        emitir_upsert(conn, "versoes", versao_id.into(), hlc_v_ant.as_deref(), dev_v_ant.as_deref(), Some(autor))?;
     }
     tx.commit()
 }
@@ -3854,14 +4042,15 @@ mod testes {
         atualizar_item(&c, id, &json!({"corpo": "v3", "autor": "Paulo"})).unwrap(); // mesma sessão: sem versão nova
         let vs = versoes(&c, "item", id).unwrap();
         assert_eq!(vs.len(), 1);
-        assert_eq!(vs[0]["conteudo"], "v1");
-        restaurar_versao(&c, vs[0]["id"].as_i64().unwrap(), "Paulo").unwrap();
+        assert_eq!(vs[0].conteudo, "v1");
+        assert!(!vs[0].conflito);
+        restaurar_versao(&c, vs[0].id, "Paulo").unwrap();
         assert_eq!(ler_item(&c, id).unwrap().corpo.unwrap(), "v1");
-        assert!(versoes(&c, "item", id).unwrap().iter().any(|v| v["conteudo"] == "v3"), "o texto de antes da restauração não se perde");
+        assert!(versoes(&c, "item", id).unwrap().iter().any(|v| v.conteudo == "v3"), "o texto de antes da restauração não se perde");
 
         let nid = anotar(&c, id, "primeira", "Paulo").unwrap();
         editar_nota(&c, nid, "corrigida", "Paulo").unwrap();
-        assert_eq!(versoes(&c, "nota", nid).unwrap()[0]["conteudo"], "primeira");
+        assert_eq!(versoes(&c, "nota", nid).unwrap()[0].conteudo, "primeira");
         apagar_nota(&c, nid).unwrap();
         assert!(!ler_item(&c, id).unwrap().notas.unwrap().iter().any(|n| n.id == nid));
         restaurar_nota(&c, nid).unwrap();
@@ -4021,6 +4210,148 @@ mod testes {
         assert!(atualizar_item(&c, task, &json!({"props": {passos.to_string(): ["x"]}})).is_err());
         // o lado de lá diz que não aparece
         assert_eq!(it.referencias.unwrap().as_array().unwrap().iter().filter(|r| r["outro_lado"] == false).count(), 4);
+    }
+
+    #[test]
+    fn conflitos_texto_db_e_convergencia() {
+        use crate::sync::aplicador::{ResultadoAplicacao, aplicar_op_remota};
+        use crate::sync::identidade::{DeviceLocal, agora_ms};
+        use crate::sync::log::ler_ops_desde;
+
+        let dev_a = DeviceLocal::para_teste("dev-db-a", "linux");
+        let dev_b = DeviceLocal::para_teste("dev-db-b", "windows");
+        let ca = abrir_em_memoria_com_device(&dev_a).unwrap();
+        let cb = abrir_em_memoria_com_device(&dev_b).unwrap();
+
+        let id_a = criar_item(&ca, &json!({ "titulo": "Plano", "corpo": "Base", "modelo_id": null })).unwrap();
+        let nid_a = anotar(&ca, id_a, "Nota base", "Paulo").unwrap();
+
+        let init = ler_ops_desde(&ca, 0, 100).unwrap();
+        let seq_a0 = init.last().unwrap().seq;
+        for op in &init {
+            aplicar_op_remota(&cb, op, &dev_b, agora_ms(), None).unwrap();
+        }
+        let seq_b0 = ler_ops_desde(&cb, 0, 100).unwrap().last().map(|o| o.seq).unwrap_or(0);
+        let id_b: i64 = cb.query_row("SELECT id FROM itens WHERE titulo = 'Plano'", [], |r| r.get(0)).unwrap();
+        let nid_b: i64 = cb
+            .query_row("SELECT id FROM notas WHERE item_id = ?1 AND texto = 'Nota base'", [id_b], |r| r.get(0))
+            .unwrap();
+
+        // Edições concorrentes em A e B
+        atualizar_item(&ca, id_a, &json!({ "corpo": "Corpo A", "autor": "Paulo" })).unwrap();
+        editar_nota(&ca, nid_a, "Nota A", "Paulo").unwrap();
+        atualizar_item(&cb, id_b, &json!({ "corpo": "Corpo B", "autor": "Paulo" })).unwrap();
+        editar_nota(&cb, nid_b, "Nota B", "Paulo").unwrap();
+
+        let ops_a = ler_ops_desde(&ca, seq_a0, 100).unwrap();
+        let ops_b = ler_ops_desde(&cb, seq_b0, 100).unwrap();
+        let mut seq_a = ops_a.last().unwrap().seq;
+        for op in &ops_a {
+            aplicar_op_remota(&cb, op, &dev_b, agora_ms(), None).unwrap();
+        }
+        for op in &ops_b {
+            aplicar_op_remota(&ca, op, &dev_a, agora_ms(), None).unwrap();
+        }
+        seq_a = ler_ops_desde(&ca, seq_a, 100).unwrap().last().map(|o| o.seq).unwrap_or(seq_a);
+
+        // Insere um registro órfão (alvo apagado) em A: deve ser ignorado por listar_conflitos_texto
+        ca.execute(
+            "INSERT INTO versoes (uuid, alvo, alvo_id, conteudo, autor, conflito, conflito_origem, criado_em, hlc) \
+             VALUES ('orfao-1', 'nota', 99999, 'orfao', 'Paulo', 1, 'dev-db-b', '2026-01-01', '0001-0001-dev-db-b')",
+            [],
+        )
+        .unwrap();
+
+        let conflitos_a = listar_conflitos_texto(&ca).unwrap();
+        assert_eq!(conflitos_a.len(), 2);
+        let conf_item = conflitos_a.iter().find(|x| x.alvo == "item").unwrap();
+        let conf_nota = conflitos_a.iter().find(|x| x.alvo == "nota").unwrap();
+        assert_eq!(conf_item.item_id, id_a);
+        assert_eq!(conf_nota.item_id, id_a);
+        assert_eq!(ler_item(&ca, id_a).unwrap().conflitos_count, 2);
+        assert_eq!(ler_item(&ca, id_a).unwrap().conflitos_corpo, 1);
+        assert!(ler_item(&ca, id_a).unwrap().notas.unwrap().iter().any(|n| n.id == nid_a && n.tem_conflito));
+
+        // Menor #4: conflito em nota apagada NÃO conta em `conflitos_count` nem em `listar_conflitos_texto`
+        let nid_apagada = anotar(&ca, id_a, "Nota para apagar", "Paulo").unwrap();
+        ca.execute(
+            "INSERT INTO versoes (uuid, alvo, alvo_id, conteudo, autor, conflito, conflito_origem, criado_em, hlc) \
+             VALUES ('conf-nota-apagada', 'nota', ?1, 'conflito nota apagada', 'Paulo', 1, 'dev-db-b', '2026-01-01', '0001-0002-dev-db-b')",
+            [nid_apagada],
+        )
+        .unwrap();
+        assert_eq!(ler_item(&ca, id_a).unwrap().conflitos_count, 3);
+        assert_eq!(ler_item(&ca, id_a).unwrap().conflitos_corpo, 1);
+        ca.execute(
+            "UPDATE notas SET apagado_em = '2026-12-18T12:00:00Z' WHERE id = ?1",
+            [nid_apagada],
+        )
+        .unwrap();
+        assert_eq!(ler_item(&ca, id_a).unwrap().conflitos_count, 2);
+        assert_eq!(ler_item(&ca, id_a).unwrap().conflitos_corpo, 1);
+        assert_eq!(listar_itens(&ca, &Filtro::default()).unwrap()[0].conflitos_count, 2);
+        assert_eq!(listar_itens(&ca, &Filtro::default()).unwrap()[0].conflitos_corpo, 1);
+        assert_eq!(listar_conflitos_texto(&ca).unwrap().len(), 2);
+
+        // Dispensa conflito do item em A e propaga para B
+        dispensar_conflito_versao(&ca, conf_item.id).unwrap();
+        assert!(versoes(&ca, "item", id_a).unwrap().iter().any(|v| v.id == conf_item.id && !v.conflito));
+        let ops_disp = ler_ops_desde(&ca, seq_a, 100).unwrap();
+        assert!(ops_disp.iter().any(|o| o.tabela == "versoes" && o.payload["conflito"] == false));
+        seq_a = ops_disp.last().unwrap().seq;
+        for op in &ops_disp {
+            let r = aplicar_op_remota(&cb, op, &dev_b, agora_ms(), None).unwrap();
+            assert!(matches!(r, ResultadoAplicacao::Aplicada { .. }));
+        }
+        assert_eq!(listar_conflitos_texto(&cb).unwrap().len(), 1);
+        assert_eq!(listar_conflitos_texto(&cb).unwrap()[0].alvo, "nota");
+
+        // Restaura conflito da nota em A e propaga para B
+        let texto_esperado_nota = conf_nota.conteudo.clone();
+        restaurar_versao(&ca, conf_nota.id, "Paulo").unwrap();
+        assert!(listar_conflitos_texto(&ca).unwrap().is_empty());
+        assert_eq!(ler_item(&ca, id_a).unwrap().conflitos_count, 0);
+        let ops_rest = ler_ops_desde(&ca, seq_a, 100).unwrap();
+        assert!(ops_rest.iter().any(|o| o.tabela == "versoes" && o.payload["conflito"] == false));
+        for op in &ops_rest {
+            let r = aplicar_op_remota(&cb, op, &dev_b, agora_ms(), None).unwrap();
+            assert!(matches!(r, ResultadoAplicacao::Aplicada { .. }));
+        }
+        assert!(listar_conflitos_texto(&cb).unwrap().is_empty());
+        let lido_b = ler_item(&cb, id_b).unwrap();
+        assert_eq!(lido_b.conflitos_count, 0);
+        assert_eq!(
+            lido_b.notas.unwrap().into_iter().find(|n| n.id == nid_b).unwrap().texto,
+            texto_esperado_nota
+        );
+    }
+
+    #[test]
+    fn abrir_conexao_sync_leve_configura_ctx() {
+        let dir = std::env::temp_dir().join(format!("atelier-db-sync-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let arq = dir.join("atelier.db");
+        let dev = crate::sync::identidade::DeviceLocal::para_teste("dev-sync-leve", "linux");
+
+        // 1ª abertura inicializa e migra
+        let c1 = abrir_com_device(&arq, &dev).unwrap();
+        let id1 = criar_item(&c1, &json!({ "titulo": "Antes leve" })).unwrap();
+        assert!(id1 > 0);
+        drop(c1);
+
+        // 2ª abertura usa caminho leve (user_version >= VERSAO_ATUAL e bancada_id presente)
+        let c2 = abrir_conexao_sync(&arq, &dev).unwrap();
+        let (dev_ctx, _): (String, i64) = c2
+            .query_row("SELECT device_id, suprimir FROM temp._sync_ctx WHERE id = 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(dev_ctx, "dev-sync-leve");
+        let id2 = criar_item(&c2, &json!({ "titulo": "Depois leve" })).unwrap();
+        assert!(id2 > id1);
+        drop(c2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Mede (não roda no CI): 20 mil documentos, cada um filho de um de 200 pais; quanto custa ler um pai (lado de lá

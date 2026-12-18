@@ -176,12 +176,28 @@ export interface Nota {
   autor: string;
   criado_em: string;
   editado_em?: string | null;
+  tem_conflito?: boolean;
 }
 
 export interface Versao {
   id: number;
   conteudo: string;
   autor: string;
+  criado_em: string;
+  conflito?: boolean;
+  conflito_origem?: string | null;
+}
+
+export interface ConflitoTexto {
+  id: number;
+  alvo: "item" | "nota";
+  alvo_id: number;
+  item_id: number;
+  item_codigo: string;
+  item_titulo: string;
+  conteudo: string;
+  autor: string;
+  conflito_origem: string | null;
   criado_em: string;
 }
 
@@ -197,6 +213,10 @@ export interface Item {
   atualizado_em: string;
   /** a estrela: campo fixo de todo documento */
   favorito?: boolean;
+  /** total de versões de conflito pendentes no documento e nas suas notas ativas */
+  conflitos_count?: number;
+  /** total de versões de conflito pendentes apenas no corpo do documento */
+  conflitos_corpo?: number;
   corpo?: string;
   notas?: Nota[];
   /** na lixeira desde quando */
@@ -329,6 +349,8 @@ export const api = {
   versoesNota: (id: number) => req<Versao[]>("GET", `/notas/${id}/versoes`),
   versoesItem: (id: number) => req<Versao[]>("GET", `/itens/${id}/versoes`),
   restaurarVersao: (id: number) => req("POST", `/versoes/${id}/restaurar`),
+  conflitosTexto: () => req<ConflitoTexto[]>("GET", "/conflitos"),
+  dispensarConflito: (id: number) => req<{ ok: boolean }>("POST", `/versoes/${id}/dispensar`),
   restaurarItem: (id: number) => req("POST", `/itens/${id}/restaurar`),
   /** liga (ou desliga) o item `de` ao `para` numa propriedade de relação */
   ligar: (de: number, prop: number, para: number | string, desligar = false) => req("POST", `/itens/${de}/ligar`, { prop, para, desligar }),
@@ -808,6 +830,8 @@ export interface EstadoRedeUi {
   pareamento: PareamentoEstadoUi;
   pendencias_sync: number;
   conflitos_bancada: ConflitoBancadaUi[];
+  p1_em_dia: boolean;
+  conflitos_texto: number;
 }
 
 export type RotaInterfaceRede = "lan" | "tailscale" | "cgnat";
@@ -926,6 +950,9 @@ export interface EventoRedeTela {
   conflitos_bancada?: ConflitoBancadaUi[];
   revogados_em_cascata?: string[];
   controle_remoto_bloqueado?: boolean;
+  p1_em_dia?: boolean;
+  conflitos_salvos?: number;
+  aplicadas?: number;
 }
 
 // ---------- ajudantes do esquema ----------

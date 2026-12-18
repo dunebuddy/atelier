@@ -343,10 +343,10 @@ fn ponta_a_ponta_replica_a_para_replica_b_via_aplicar_op_remota() {
     let notas_b = pai_b.notas.as_ref().unwrap();
     assert!(notas_b.iter().any(|n| n.texto == "Nota final editada" && n.editado_em.is_some()));
     let versoes_item_b = db::versoes(&conn_b, "item", pai_b_id).unwrap();
-    assert!(versoes_item_b.iter().any(|v| v["conteudo"] == "Descrição inicial"));
+    assert!(versoes_item_b.iter().any(|v| v.conteudo == "Descrição inicial"));
     let nota_b_id = notas_b.iter().find(|n| n.texto == "Nota final editada").unwrap().id;
     let versoes_nota_b = db::versoes(&conn_b, "nota", nota_b_id).unwrap();
-    assert!(versoes_nota_b.iter().any(|v| v["conteudo"] == "Nota inicial"));
+    assert!(versoes_nota_b.iter().any(|v| v.conteudo == "Nota inicial"));
 
     // Consultas replicadas
     let consultas_b = consultas::listar(&conn_b).unwrap();
@@ -553,4 +553,116 @@ fn m1_e_m5_contexto_unificado_conversa_sem_ruido_local_e_recuperacao_streaming()
     assert_eq!(ops_rec[0].device_id, "dev-unificado-m1");
     // Chamar de novo é idempotente (0 pendentes)
     assert_eq!(cbanco::finalizar_eventos_pendentes_sync(&conn, conv_id).unwrap(), 0);
+}
+
+#[test]
+fn conflitos_texto_listar_dispensar_restaurar_e_convergir() {
+    let dev_a = DeviceLocal::para_teste("dev-conf-a", "linux");
+    let dev_b = DeviceLocal::para_teste("dev-conf-b", "windows");
+    let conn_a = db::abrir_em_memoria_com_device(&dev_a).unwrap();
+    let conn_b = db::abrir_em_memoria_com_device(&dev_b).unwrap();
+
+    // 1. Cria documento e nota em A e replica para B
+    let item_a = db::criar_item(&conn_a, &json!({
+        "titulo": "Doc concorrente",
+        "corpo": "Base comum",
+        "modelo_id": null,
+    }))
+    .unwrap();
+    let nota_a = db::anotar(&conn_a, item_a, "Nota base", "Paulo").unwrap();
+
+    let ops_init = ler_ops_desde(&conn_a, 0, 100).unwrap();
+    let seq_a_0 = ops_init.last().unwrap().seq;
+    for op in &ops_init {
+        let r = aplicar_op_remota(&conn_b, op, &dev_b, agora_ms(), None).unwrap();
+        assert!(matches!(r, ResultadoAplicacao::Aplicada { .. }), "{r:?}");
+    }
+    let seq_b_0 = ler_ops_desde(&conn_b, 0, 100).unwrap().last().map(|o| o.seq).unwrap_or(0);
+
+    let item_b: i64 = conn_b
+        .query_row("SELECT id FROM itens WHERE titulo = 'Doc concorrente'", [], |r| r.get(0))
+        .unwrap();
+    let nota_b: i64 = conn_b
+        .query_row("SELECT id FROM notas WHERE item_id = ?1 AND texto = 'Nota base'", [item_b], |r| r.get(0))
+        .unwrap();
+
+    // 2. Edições concorrentes offline em A e B no corpo do item e na nota
+    db::atualizar_item(&conn_a, item_a, &json!({ "corpo": "Versao de A", "autor": "Paulo" })).unwrap();
+    db::editar_nota(&conn_a, nota_a, "Nota editada em A", "Paulo").unwrap();
+
+    db::atualizar_item(&conn_b, item_b, &json!({ "corpo": "Versao de B", "autor": "Paulo" })).unwrap();
+    db::editar_nota(&conn_b, nota_b, "Nota editada em B", "Paulo").unwrap();
+
+    // 3. Troca de ops concorrentes A <-> B
+    let ops_a_conc = ler_ops_desde(&conn_a, seq_a_0, 100).unwrap();
+    let ops_b_conc = ler_ops_desde(&conn_b, seq_b_0, 100).unwrap();
+    let mut seq_a = ops_a_conc.last().unwrap().seq;
+    let mut seq_b = ops_b_conc.last().unwrap().seq;
+
+    for op in &ops_a_conc {
+        aplicar_op_remota(&conn_b, op, &dev_b, agora_ms(), None).unwrap();
+    }
+    for op in &ops_b_conc {
+        aplicar_op_remota(&conn_a, op, &dev_a, agora_ms(), None).unwrap();
+    }
+    seq_a = ler_ops_desde(&conn_a, seq_a, 100).unwrap().last().map(|o| o.seq).unwrap_or(seq_a);
+    let _ = seq_b;
+
+    // 4. Ambas as réplicas detectam 2 conflitos (1 do item, 1 da nota)
+    let conf_a = db::listar_conflitos_texto(&conn_a).unwrap();
+    let conf_b = db::listar_conflitos_texto(&conn_b).unwrap();
+    assert_eq!(conf_a.len(), 2, "A deve listar 2 conflitos (item + nota): {conf_a:?}");
+    assert_eq!(conf_b.len(), 2, "B deve listar 2 conflitos (item + nota): {conf_b:?}");
+
+    let lido_a = db::ler_item(&conn_a, item_a).unwrap();
+    assert_eq!(lido_a.conflitos_count, 2);
+    assert!(lido_a.notas.as_ref().unwrap().iter().any(|n| n.id == nota_a && n.tem_conflito));
+    assert_eq!(db::listar_itens(&conn_a, &db::Filtro::default()).unwrap()[0].conflitos_count, 2);
+
+    // 5. Dispensar o conflito da nota em A: preserva texto no histórico e propaga conflito=0 para B
+    let conf_nota_a = conf_a.iter().find(|c| c.alvo == "nota").unwrap();
+    let conteudo_nota_conf = conf_nota_a.conteudo.clone();
+    db::dispensar_conflito_versao(&conn_a, conf_nota_a.id).unwrap();
+
+    // Erro NaoEncontrado para versão inexistente
+    assert!(matches!(db::dispensar_conflito_versao(&conn_a, 999_999), Err(db::Erro::NaoEncontrado(_))));
+
+    // Versão preservada no histórico de A com conflito = false
+    let vs_nota_a = db::versoes(&conn_a, "nota", nota_a).unwrap();
+    assert!(vs_nota_a.iter().any(|v| v.id == conf_nota_a.id && !v.conflito && v.conteudo == conteudo_nota_conf));
+    assert_eq!(db::listar_conflitos_texto(&conn_a).unwrap().len(), 1);
+    assert!(!db::ler_item(&conn_a, item_a).unwrap().notas.unwrap().into_iter().find(|n| n.id == nota_a).unwrap().tem_conflito);
+
+    // Replica a dispensa A -> B
+    let ops_dispensa = ler_ops_desde(&conn_a, seq_a, 100).unwrap();
+    assert!(ops_dispensa.iter().any(|o| o.tabela == "versoes" && o.tipo_op == "upsert"));
+    seq_a = ops_dispensa.last().unwrap().seq;
+    for op in &ops_dispensa {
+        let r = aplicar_op_remota(&conn_b, op, &dev_b, agora_ms(), None).unwrap();
+        assert!(matches!(r, ResultadoAplicacao::Aplicada { .. }), "{r:?}");
+    }
+    assert_eq!(db::listar_conflitos_texto(&conn_b).unwrap().len(), 1, "dispensa deve limpar conflito em B");
+    assert!(!db::ler_item(&conn_b, item_b).unwrap().notas.unwrap().into_iter().find(|n| n.id == nota_b).unwrap().tem_conflito);
+
+    // 6. Restaurar o conflito do item em A: atualiza corpo, limpa conflito=0 e converge em B
+    let conf_item_a = db::listar_conflitos_texto(&conn_a).unwrap().into_iter().find(|c| c.alvo == "item").unwrap();
+    let texto_restaurado = conf_item_a.conteudo.clone();
+    db::restaurar_versao(&conn_a, conf_item_a.id, "Paulo").unwrap();
+
+    assert_eq!(db::ler_item(&conn_a, item_a).unwrap().corpo.as_deref(), Some(texto_restaurado.as_str()));
+    assert_eq!(db::ler_item(&conn_a, item_a).unwrap().conflitos_count, 0);
+    assert!(db::listar_conflitos_texto(&conn_a).unwrap().is_empty());
+
+    let ops_rest = ler_ops_desde(&conn_a, seq_a, 100).unwrap();
+    assert!(ops_rest.iter().any(|o| o.tabela == "versoes" && o.tipo_op == "upsert"));
+    for op in &ops_rest {
+        let r = aplicar_op_remota(&conn_b, op, &dev_b, agora_ms(), None).unwrap();
+        assert!(matches!(r, ResultadoAplicacao::Aplicada { .. }), "{r:?}");
+    }
+    let lido_b_final = db::ler_item(&conn_b, item_b).unwrap();
+    assert_eq!(lido_b_final.corpo.as_deref(), Some(texto_restaurado.as_str()));
+    assert_eq!(lido_b_final.conflitos_count, 0);
+    assert!(db::listar_conflitos_texto(&conn_b).unwrap().is_empty());
+    seq_b = ler_ops_desde(&conn_b, 0, 1000).unwrap().len() as i64;
+    assert!(seq_b > 0);
 }

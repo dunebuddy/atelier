@@ -371,8 +371,9 @@ pub fn recuperar(conn: &Connection, pai: i64, viva: impl Fn(i64) -> bool) -> Opt
             )
             .is_ok()
             && emitir_upsert_tarefa(conn, t.id, hlc_ant.as_deref(), &device, bancada_dir.as_deref()).is_ok()
+            && sp.commit().is_ok()
         {
-            let _ = sp.commit();
+            super::avisar_sync_opt(bancada_dir.as_deref());
         }
     }
     (!l.is_empty()).then(|| format!(
@@ -437,6 +438,7 @@ fn andar(bancada: &str) {
         if !ok || sp.commit().is_err() {
             continue;
         }
+        super::avisar_sync(bancada);
         match obter(bancada, t.conversa_id) {
             Ok(v) => { let _ = v.cmd.send(Cmd::Enviar { texto: t.pedido.clone(), anexos: vec![], referencias: vec![], oculto: false, da_fila: None, retorno: None }); }
             Err(e) => eprintln!("atelier: tarefa {id}: {}", e.to_string()),
@@ -546,6 +548,7 @@ fn despachar(bancada: &str, pai: &banco::Linha, a: &Value) -> Result<Value, Stri
             emitir_upsert_tarefa(&conn, tid, hlc_ant.as_deref(), &device, bancada_dir.as_deref())
                 .map_err(|e| e.to_string())?;
             sp.commit().map_err(|e| e.to_string())?;
+            super::avisar_sync(bancada);
             (na_fila, rodando, t.conversa_id)
         };
         if rodando {
@@ -644,6 +647,7 @@ fn despachar(bancada: &str, pai: &banco::Linha, a: &Value) -> Result<Value, Stri
     let tid = tx.last_insert_rowid();
     emitir_upsert_tarefa(&tx, tid, None, &device, bancada_dir.as_deref()).map_err(|e| e.to_string())?;
     tx.commit().map_err(erro)?;
+    super::avisar_sync(bancada);
     fechar(bancada, filha);
     avisar_pai(bancada, pai.id, None);
     andar(bancada);
@@ -687,6 +691,7 @@ fn renomear(bancada: &str, conn: &Connection, t: &Tarefa, novo: &str) -> Res<()>
         bancada_dir.as_deref(),
     )?;
     sp.commit()?;
+    super::avisar_sync(bancada);
     // viva, o ator dela grava a linha que tem na memória
     if let Some(v) = viva_se_houver(bancada, t.conversa_id) {
         v.quadro.lock().unwrap_or_else(|e| e.into_inner()).linha.titulo = novo.into();
@@ -734,6 +739,7 @@ fn parar(bancada: &str, pai: i64, tid: i64, paulo: bool) -> Result<(), String> {
     emitir_upsert_tarefa(&conn, tid, hlc_ant.as_deref(), &device, bancada_dir.as_deref())
         .map_err(|e| e.to_string())?;
     sp.commit().map_err(|e| e.to_string())?;
+    super::avisar_sync(bancada);
     if t.estado != "fila" {
         if let Some(v) = viva_se_houver(bancada, t.conversa_id) {
             let _ = v.cmd.send(Cmd::Encerrar);
@@ -1172,8 +1178,8 @@ impl Ator {
                     .is_ok(),
                     None => true,
                 };
-            if ok {
-                let _ = sp.commit();
+            if ok && sp.commit().is_ok() {
+                super::avisar_sync(&self.bancada);
             }
         }
         avisar_pai(&self.bancada, pai, None);
@@ -1253,8 +1259,8 @@ impl Ator {
                 Ok(_) => true,
                 Err(_) => false,
             };
-            if ok {
-                let _ = sp.commit();
+            if ok && sp.commit().is_ok() {
+                super::avisar_sync(&self.bancada);
             }
         }
         avisar_pai(&self.bancada, pai, None);
@@ -1341,6 +1347,7 @@ impl Ator {
         })();
         let bancada = self.bancada.clone();
         if atualizado {
+            super::avisar_sync(&bancada);
             if let Err(e) = entregar(&bancada, &self.conn, pai, self.id, estado, &texto, &arquivos) {
                 eprintln!("atelier: tarefa da conversa {}: {}", self.id, e.to_string());
             }

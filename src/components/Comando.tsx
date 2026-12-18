@@ -41,6 +41,8 @@ export interface PedidoTela {
   /** rede: eventos da Rede Pessoal (acao === "rede") */
   evento?: string;
   motivo?: string;
+  p1_em_dia?: boolean;
+  conflitos_salvos?: number;
 }
 
 

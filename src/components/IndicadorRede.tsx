@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { AlertTriangle, Pause, Play, Settings } from "lucide-react";
-import { api, type EstadoRedeUi } from "../api";
-import { avisar, falhou } from "../ui";
+import { api, type ConflitoTexto, type EstadoRedeUi } from "../api";
+import { avisar, falhou, mostrar } from "../ui";
+import { dataHora } from "../visao";
 import { Popover, usePopover } from "./Popover";
 import "../redeEstilos.css";
 
@@ -21,6 +22,7 @@ function rotuloPendencias(n: number): string {
 /** Indicador discreto da Rede Pessoal na barra de status. Oculto por completo quando a rede está desligada ou indisponível. */
 export function IndicadorRede() {
   const [estado, setEstado] = useState<EstadoRedeUi | null>(null);
+  const [conflitos, setConflitos] = useState<ConflitoTexto[] | null>(null);
   const [alternando, setAlternando] = useState(false);
   const pop = usePopover();
 
@@ -31,6 +33,13 @@ export function IndicadorRede() {
       .catch(() => {
         // Silencioso na barra de status se o núcleo ainda estiver subindo ou offline
       });
+  }, []);
+
+  const carregarConflitos = useCallback(() => {
+    api
+      .conflitosTexto()
+      .then((lista) => setConflitos(lista))
+      .catch(() => setConflitos([]));
   }, []);
 
   useEffect(() => {
@@ -47,6 +56,17 @@ export function IndicadorRede() {
     };
   }, [carregar]);
 
+  const conflitosTextoCount = estado?.conflitos_texto ?? 0;
+
+  useEffect(() => {
+    if (!pop.ancora) return;
+    if (conflitosTextoCount > 0) {
+      carregarConflitos();
+    } else {
+      setConflitos([]);
+    }
+  }, [pop.ancora, conflitosTextoCount, carregarConflitos]);
+
   // 100% opt-in: zero poluição visual quando desligada ou sem feature `rede`
   if (!estado || estado.estado === "desligada") return null;
 
@@ -57,30 +77,51 @@ export function IndicadorRede() {
 
   const pausada = estado.estado === "pausada";
   const atencao = estado.sinal_atencao;
-  const semParesOnline = !pausada && outrosAtivos.length > 0 && paresOnline.length === 0;
+  const temConflito = conflitosTextoCount > 0;
+  const emDia = estado.p1_em_dia;
 
+  // Prioridade visual (§7.5)
   let textoBotao: string;
   let classeEstado: string;
   if (atencao) {
-    textoBotao = pausada
-      ? `⚠ Atenção · Rede pausada`
-      : paresOnline.length > 0
-        ? `⚠ Atenção · ${paresOnline.length} ${paresOnline.length === 1 ? "par" : "pares"}`
-        : "⚠ Atenção · Rede";
+    textoBotao = "⚠ Atenção";
     classeEstado = "atencao";
+  } else if (temConflito) {
+    textoBotao = conflitosTextoCount > 1 ? `⚠ Conflito salvo (${conflitosTextoCount})` : "⚠ Conflito salvo";
+    classeEstado = "conflito";
   } else if (pausada) {
-    textoBotao = `⏸ Rede pausada · ${rotuloPendencias(estado.pendencias_sync)}`;
+    textoBotao =
+      estado.pendencias_sync > 0
+        ? `⏸ Rede pausada · ${rotuloPendencias(estado.pendencias_sync)}`
+        : "⏸ Rede pausada";
     classeEstado = "pausada";
-  } else if (paresOnline.length > 0) {
-    textoBotao = `✓ Rede · ${paresOnline.length} ${paresOnline.length === 1 ? "par" : "pares"}`;
-    classeEstado = "ativa";
-  } else if (semParesOnline) {
-    textoBotao = "○ Offline";
-    classeEstado = "offline";
-  } else {
+  } else if (outrosAtivos.length === 0) {
     textoBotao = "✓ Rede ativa";
     classeEstado = "ativa";
+  } else if (paresOnline.length > 0 && emDia) {
+    textoBotao = "✓ Sincronizado";
+    classeEstado = "ativa";
+  } else if (paresOnline.length > 0 && !emDia) {
+    textoBotao = "↻ Sincronizando…";
+    classeEstado = "sincronizando";
+  } else {
+    textoBotao = "○ Offline";
+    classeEstado = "offline";
   }
+
+  const seloCabecalho = atencao
+    ? { classe: "cor-red", texto: "atenção" }
+    : temConflito
+      ? { classe: "cor-yellow", texto: conflitosTextoCount > 1 ? `${conflitosTextoCount} conflitos` : "conflito" }
+      : pausada
+        ? { classe: "cor-yellow", texto: "pausada" }
+        : outrosAtivos.length === 0
+          ? { classe: "cor-green", texto: "ativa" }
+          : paresOnline.length > 0 && emDia
+            ? { classe: "cor-green", texto: "sincronizado" }
+            : paresOnline.length > 0
+              ? { classe: "cor-blue", texto: "sincronizando" }
+              : { classe: "cor-gray", texto: "offline" };
 
   const alternarPausa = async () => {
     setAlternando(true);
@@ -105,6 +146,11 @@ export function IndicadorRede() {
     window.dispatchEvent(new CustomEvent("atelier:config", { detail: "rede" }));
   };
 
+  const abrirDocumentoConflito = (itemId: number) => {
+    pop.fechar();
+    mostrar({ v: "item", id: itemId });
+  };
+
   const handle = estado.nick ? `@${estado.nick}${estado.tag ? `#${estado.tag}` : ""}` : "Rede Pessoal";
 
   return (
@@ -116,27 +162,87 @@ export function IndicadorRede() {
         title={
           atencao
             ? `Atenção na Rede Pessoal (${handle}): ${estado.motivo_atencao ?? "verifique as configurações de rede"}`
-            : `Rede Pessoal (${handle}): ${textoBotao}. Clique para ver pares ou pausar a rede.`
+            : temConflito
+              ? `Rede Pessoal (${handle}): ${conflitosTextoCount} ${conflitosTextoCount === 1 ? "conflito de edição salvo" : "conflitos de edição salvos"} em Versões. Clique para revisar.`
+              : `Rede Pessoal (${handle}): ${textoBotao}. Clique para ver pares ou pausar a rede.`
         }
       >
         <span>{textoBotao}</span>
       </button>
 
       {pop.ancora && (
-        <Popover ancora={pop.ancora} aoFechar={pop.fechar} largura={310}>
+        <Popover ancora={pop.ancora} aoFechar={pop.fechar} largura={320}>
           <div className="bs-rede-cab">
             <div className="menu-rotulo" style={{ padding: 0 }}>
               Rede Pessoal · {handle}
             </div>
-            <span className={`selo ${atencao ? "cor-red" : pausada ? "cor-yellow" : "cor-green"}`}>
-              {atencao ? "atenção" : pausada ? "pausada" : "ativa"}
-            </span>
+            <span className={`selo ${seloCabecalho.classe}`}>{seloCabecalho.texto}</span>
           </div>
 
           {atencao && (
             <div className="bs-rede-atencao" role="alert">
               <AlertTriangle size={14} />
               <span>{estado.motivo_atencao ?? "Condição de segurança detectada. Verifique Configurações → Rede."}</span>
+            </div>
+          )}
+
+          {temConflito && (
+            <div className="bs-rede-conflitos">
+              <div className="bs-rede-conflitos-titulo">
+                <span>⚠ Conflitos salvos</span>
+                <span className="selo cor-yellow">{conflitosTextoCount}</span>
+              </div>
+              {conflitos === null ? (
+                <div className="bs-linha">
+                  <span className="vazio">Carregando conflitos…</span>
+                </div>
+              ) : conflitos.length > 0 ? (
+                <>
+                  {conflitos.map((c) => (
+                    <button
+                      key={c.id}
+                      type="button"
+                      className="bs-rede-conflito-item"
+                      onClick={() => abrirDocumentoConflito(c.item_id)}
+                      title={`Abrir #${c.item_codigo} ${c.item_titulo || "Sem título"} para revisar o conflito`}
+                    >
+                      <span className="bs-rede-conflito-topo">
+                        <span className="id-item">#{c.item_codigo}</span>
+                        <span className="bs-rede-conflito-titulo">{c.item_titulo || "Sem título"}</span>
+                      </span>
+                      <span className="bs-rede-conflito-meta">
+                        <span>{c.alvo === "nota" ? "Nota" : "Texto"}</span>
+                        <span>·</span>
+                        <span>{dataHora(c.criado_em)}</span>
+                        {c.conflito_origem && (
+                          <>
+                            <span>·</span>
+                            <span>{c.conflito_origem}</span>
+                          </>
+                        )}
+                      </span>
+                    </button>
+                  ))}
+                  {conflitosTextoCount > conflitos.length && (
+                    <div className="bs-linha">
+                      <span className="vazio">
+                        E mais {conflitosTextoCount - conflitos.length}{" "}
+                        {conflitosTextoCount - conflitos.length === 1
+                          ? "conflito salvo"
+                          : "conflitos salvos"}{" "}
+                        em outra(s) bancada(s)
+                      </span>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="bs-linha">
+                  <span className="vazio">
+                    Há {conflitosTextoCount}{" "}
+                    {conflitosTextoCount === 1 ? "conflito salvo" : "conflitos salvos"} em outra(s) bancada(s)
+                  </span>
+                </div>
+              )}
             </div>
           )}
 

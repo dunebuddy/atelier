@@ -976,6 +976,11 @@ pub(crate) fn post_api_esperando(caminho: &str, corpo: &Value, segundos: u64) ->
     serde_json::from_str(corpo.trim()).map_err(|_| format!("resposta inesperada do app: {}", resp.lines().next().unwrap_or("")))
 }
 
+/// Avisa o app em melhor esforço que o MCP gravou em `atelier.db`, acordando o sync P1 ao vivo.
+fn notificar_sync_mcp() {
+    let _ = post_api("/api/sync/notificar", &json!({ "origem": "mcp" }));
+}
+
 fn chrono_hoje() -> String {
     db::agora()[..10].to_string()
 }
@@ -1119,6 +1124,9 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 db::anotar(&conn, item, &format!("🔒 Segredo guardado no cofre: «{nome_s}»"), autor).map_err(e)?;
             }
             let _ = post_api("/api/tela", &json!({ "acao": "recarregar" }));
+            if doc.is_some() {
+                notificar_sync_mcp();
+            }
             return Ok(json!({ "ok": true, "id": id, "diga_ao_usuario": format!("o segredo «{nome_s}» está no cofre; cite-o pelo nome, sem o valor") }));
         }
         _ => {}
@@ -1265,6 +1273,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
             if a.get("criar_pasta").and_then(|v| v.as_bool()).unwrap_or(false) {
                 atelier_core::pastas::criar(&conn, std::path::Path::new(&banc.caminho), &banc.nome, id, autor).map_err(e)?;
             }
+            notificar_sync_mcp();
             Ok(mapa.humano(&db::ler_item(&conn, id).map_err(e)?))
         }
         "atualizar_documento" => {
@@ -1291,6 +1300,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 dados["props"] = mapa.props_por_id(&conn, tipo_id, p, a.get("criar_opcoes").and_then(|v| v.as_bool()).unwrap_or(false))?;
             }
             db::atualizar_item(&conn, id, &dados).map_err(e)?;
+            notificar_sync_mcp();
             Ok(mapa.humano(&db::ler_item(&conn, id).map_err(e)?))
         }
         "editar_trecho" => {
@@ -1303,6 +1313,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 None => uma(a).into_iter().collect(),
             };
             let nota = db::editar_trecho(&conn, id, &trocas, autor).map_err(e)?;
+            notificar_sync_mcp();
             Ok(json!({ "ok": true, "trocas": trocas.len(), "linha_do_tempo": nota }))
         }
         "em_lote" => {
@@ -1330,6 +1341,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
             if let Some(nome) = s(a, "salvar_como").filter(|n| !n.trim().is_empty()) {
                 let id = atelier_core::consultas::por_nome(&conn, nome).map_err(e)?.map(|x| x.0);
                 atelier_core::consultas::salvar(&conn, id, nome, &sql).map_err(e)?;
+                notificar_sync_mcp();
                 r["salva_como"] = json!(nome);
             }
             Ok(r)
@@ -1340,6 +1352,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
             let t = s(a, "texto").filter(|t| !t.trim().is_empty()).ok_or("nota vazia")?;
             db::ler_item(&conn, id).map_err(e)?;
             db::anotar(&conn, id, t.trim(), autor).map_err(e)?;
+            notificar_sync_mcp();
             Ok(json!({ "ok": true, "item": id, "autor": autor }))
         }
         "relacionar" => {
@@ -1348,6 +1361,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
             let pid = mapa.prop(s(a, "propriedade").unwrap_or(""))?["id"].as_i64().unwrap_or(0);
             let remover = a.get("remover").and_then(|v| v.as_bool()).unwrap_or(false);
             db::ligar(&conn, id, pid, para, remover, autor).map_err(e)?;
+            notificar_sync_mcp();
             Ok(mapa.humano(&db::ler_item(&conn, id).map_err(e)?))
         }
         "linha_do_tempo" => {
@@ -1411,6 +1425,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
         "criar_pasta" => {
             let id = id_de(&conn, a)?;
             let p = atelier_core::pastas::criar(&conn, std::path::Path::new(&banc.caminho), &banc.nome, id, autor).map_err(e)?;
+            notificar_sync_mcp();
             Ok(json!({ "pasta": p }))
         }
         "trazer_arquivos" => {
@@ -1428,10 +1443,12 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
             let nomes = atelier_core::pastas::copiar_para(std::path::Path::new(&pasta), &destino, &origens).map_err(e)?;
             db::anotar(&conn, id, &format!("Arquivos em {destino}/: {}", nomes.join(", ")), autor).map_err(e)?;
             let _ = post_api("/api/tela", &json!({ "acao": "recarregar" }));
+            notificar_sync_mcp();
             Ok(json!({ "ok": true, "pasta": pasta, "destino": destino, "copiados": nomes }))
         }
         "criar_tipo" => {
             let id = db::criar_tipo(&conn, &json!({ "nome": s(a, "nome"), "icone": s(a, "icone") })).map_err(e)?;
+            notificar_sync_mcp();
             Ok(json!({ "ok": true, "id": id, "nome": s(a, "nome") }))
         }
         "criar_propriedade" => {
@@ -1464,6 +1481,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 db::tipo_por_propriedade(&conn, mapa.tipo_id(t)?, pid, &json!({})).map_err(e)?;
                 em.push(t.to_string());
             }
+            notificar_sync_mcp();
             Ok(json!({ "ok": true, "id": pid, "nos_tipos": em }))
         }
         "mudar_propriedade" => {
@@ -1485,6 +1503,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 d["config"] = Value::Object(cfg);
             }
             db::atualizar_propriedade(&conn, pid, &d).map_err(e)?;
+            notificar_sync_mcp();
             Ok(json!({ "ok": true }))
         }
         "apagar_propriedade" => {
@@ -1495,6 +1514,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                     "aviso": format!("{n} documentos têm valor nela e vão perdê-lo. Confirme com o usuário e chame de novo com confirmado: true.") }));
             }
             db::apagar_propriedade(&conn, pid).map_err(e)?;
+            notificar_sync_mcp();
             Ok(json!({ "apagado": true, "itens_que_perderam_valor": n }))
         }
         "mudar_tipo" => {
@@ -1507,6 +1527,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 d["icone"] = json!(i);
             }
             db::atualizar_tipo(&conn, tid, &d).map_err(e)?;
+            notificar_sync_mcp();
             Ok(json!({ "ok": true }))
         }
         "apagar_tipo" => {
@@ -1517,6 +1538,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                     "aviso": format!("{n} documentos são deste tipo e vão ficar sem tipo. Confirme com o usuário e chame de novo com confirmado: true.") }));
             }
             db::apagar_tipo(&conn, tid).map_err(e)?;
+            notificar_sync_mcp();
             Ok(json!({ "apagado": true, "itens_sem_tipo_agora": n }))
         }
         "mudar_opcao" => {
@@ -1529,6 +1551,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 }
             }
             db::mudar_opcao(&conn, tid, pid, s(a, "opcao").unwrap_or(""), &d).map_err(e)?;
+            notificar_sync_mcp();
             Ok(json!({ "ok": true }))
         }
         "ligar_propriedade" => {
@@ -1539,6 +1562,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
             } else {
                 db::tipo_por_propriedade(&conn, tid, pid, &json!({})).map_err(e)?;
             }
+            notificar_sync_mcp();
             Ok(json!({ "ok": true }))
         }
         "visoes" => {
@@ -1653,6 +1677,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
             d["nome"] = json!(s(a, "nome").unwrap_or("Nova visão"));
             let id = db::criar_visao(&conn, &d).map_err(e)?;
             let _ = post_api("/api/tela", &json!({ "acao": "recarregar" }));
+            notificar_sync_mcp();
             Ok(json!({ "ok": true, "id": id }))
         }
         "atualizar_visao" => {
@@ -1665,24 +1690,28 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
             }
             db::atualizar_visao(&conn, id, &d).map_err(e)?;
             let _ = post_api("/api/tela", &json!({ "acao": "recarregar" }));
+            notificar_sync_mcp();
             Ok(json!({ "ok": true }))
         }
         "apagar_visao" => {
             let id = visao_por_nome(&conn, s(a, "nome").unwrap_or(""))?;
             db::apagar_visao(&conn, id).map_err(e)?;
             let _ = post_api("/api/tela", &json!({ "acao": "recarregar" }));
+            notificar_sync_mcp();
             Ok(json!({ "ok": true }))
         }
         "apagar_documento" => {
             let id = id_de(&conn, a)?;
             db::apagar_item(&conn, id, autor).map_err(e)?;
             let _ = post_api("/api/tela", &json!({ "acao": "recarregar" }));
+            notificar_sync_mcp();
             Ok(json!({ "ok": true, "na_lixeira": true }))
         }
         "restaurar_documento" => {
             let id = id_de(&conn, a)?;
             db::restaurar_item(&conn, id, autor).map_err(e)?;
             let _ = post_api("/api/tela", &json!({ "acao": "recarregar" }));
+            notificar_sync_mcp();
             Ok(mapa.humano(&db::ler_item(&conn, id).map_err(e)?))
         }
         outro => Err(format!("ferramenta desconhecida: {outro}. Se o usuário precisa disso, registre com nao_consigo.")),

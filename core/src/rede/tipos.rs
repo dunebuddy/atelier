@@ -277,6 +277,9 @@ pub struct RegistroDispositivo {
     pub max_slots: u32,
     #[serde(default)]
     pub estado_worker: EstadoWorker,
+    /// Timestamp unix em segundos do evento `Revogar`/`ArbitrarRaiz` que revogou este dispositivo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revogado_em: Option<i64>,
 }
 
 /// Envelope de chave operacional cifrado para a chave pública X25519 de um destinatário autorizado.

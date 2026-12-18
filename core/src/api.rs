@@ -100,14 +100,19 @@ impl Estado {
         #[cfg(feature = "rede")]
         let rede = {
             let (tela_rede_tx, _) = tokio::sync::broadcast::channel(64);
-            Arc::new(
+            let r = Arc::new(
                 crate::rede::gerente::RedeGerente::nativo(
                     bancada::pasta_atelier(),
                     cfg.clone(),
                     tela_rede_tx,
                 )
                 .com_tela_texto(tela.clone()),
-            )
+            );
+            let r_cb = r.clone();
+            crate::conversa::avisar_sync_por(Arc::new(move |caminho: &str| {
+                r_cb.notificar_bancada_suja(caminho);
+            }));
+            r
         };
         Ok(Arc::new(Estado {
             conn: Mutex::new(conn),
@@ -119,6 +124,26 @@ impl Estado {
             #[cfg(feature = "rede")]
             rede,
         }))
+    }
+
+    /// Constrói um `Estado` com banco, `Config`, canal de tela e `RedeGerente` injetados
+    /// (útil para testes de integração isolados em `tempdir`, sem tocar em `ATELIER_HOME`).
+    #[cfg(feature = "rede")]
+    pub fn com_rede_para_teste(
+        conn: Connection,
+        cfg: Arc<std::sync::RwLock<Config>>,
+        tela: tokio::sync::broadcast::Sender<String>,
+        rede: Arc<crate::rede::gerente::RedeGerente>,
+    ) -> Banco {
+        Arc::new(Estado {
+            conn: Mutex::new(conn),
+            outras: Mutex::new(Default::default()),
+            cfg,
+            tela,
+            tela_estado: Mutex::new(Default::default()),
+            cofre: Cofre::default(),
+            rede,
+        })
     }
 
     /// A bancada deste pedido: a da janela (ou do agente) que pediu; sem ela, a ativa.
@@ -294,7 +319,9 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/itens/{id}/tamanho", get(tamanho_item))
         .route("/api/bancadas/tamanho", get(tamanho_bancada).delete(esquecer_tamanhos))
         .route("/api/resumos", get(resumos))
+        .route("/api/conflitos", get(listar_conflitos))
         .route("/api/versoes/{id}/restaurar", post(restaurar_versao))
+        .route("/api/versoes/{id}/dispensar", post(dispensar_conflito))
         .route("/api/lixeira", get(lixeira).delete(esvaziar_lixeira))
         .route("/api/lixeira/itens/{id}", axum::routing::delete(apagar_de_vez))
         .route("/api/abrir-pasta", post(abrir_pasta))
@@ -315,6 +342,7 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/integracoes", get(|| async { Json(crate::integracoes::listar()) }))
         .route("/api/agentes", get(agentes))
         .route("/api/tela", post(tela))
+        .route("/api/sync/notificar", post(sync_notificar))
         .route("/api/cofre", get(cofre_listar).post(cofre_criar))
         .route("/api/cofre/pedir", post(cofre_pedir))
         .route("/api/cofre/resposta", post(cofre_resposta))
@@ -498,11 +526,85 @@ async fn tamanho_bancada(State(b): State<Banco>) -> R {
     Ok(Json(json!({ "bytes": n })))
 }
 
+fn notificar_sync_bancada(b: &Banco) {
+    #[cfg(feature = "rede")]
+    if let Some(banc) = b.bancada_ativa() {
+        b.rede.notificar_bancada_suja(&banc.caminho);
+    }
+    #[cfg(not(feature = "rede"))]
+    let _ = b;
+}
+
+fn notificar_sync_caminho(b: &Banco, caminho: &str) {
+    #[cfg(feature = "rede")]
+    b.rede.notificar_bancada_suja(caminho);
+    #[cfg(not(feature = "rede"))]
+    let _ = (b, caminho);
+}
+
+fn notificar_sync_nova_bancada(b: &Banco, caminho: &str, banco_novo: bool) {
+    #[cfg(feature = "rede")]
+    {
+        if banco_novo {
+            b.rede.notificar_bancada_criada_na_rede(caminho);
+        } else {
+            b.rede.marcar_bancada_local_existente(caminho);
+        }
+    }
+    #[cfg(not(feature = "rede"))]
+    let _ = (b, caminho, banco_novo);
+}
+
+fn notificar_sync_renomeacao_bancada(b: &Banco) {
+    #[cfg(feature = "rede")]
+    b.rede.notificar_renomeacao_bancada();
+    #[cfg(not(feature = "rede"))]
+    let _ = b;
+}
+
+/// Acorda o motor de sync P1 após gravação externa em `atelier.db` (ex.: `atelier-mcp`).
+/// Protegida pela `guarda` global de loopback e validação contra `cfg.bancadas`.
+async fn sync_notificar(State(b): State<Banco>, body: Option<Json<Value>>) -> R {
+    let pedido = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    let caminho_explicito = pedido
+        .get("bancada")
+        .or_else(|| pedido.get("caminho"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let alvo = match caminho_explicito {
+        Some(c) => {
+            let cfg = b.cfg.read().unwrap_or_else(|e| e.into_inner());
+            cfg.bancadas
+                .iter()
+                .find(|x| bancada::mesmo_caminho(&x.caminho, c))
+                .cloned()
+                .ok_or_else(|| Erro::NaoEncontrado(format!("bancada {c}")))?
+        }
+        None => b
+            .bancada_ativa()
+            .ok_or_else(|| Erro::NaoEncontrado("bancada".into()))?,
+    };
+
+    #[cfg(feature = "rede")]
+    {
+        b.rede.notificar_bancada_suja(&alvo.caminho);
+        Ok(Json(json!({ "ok": true, "ativo": true })))
+    }
+    #[cfg(not(feature = "rede"))]
+    {
+        let _ = alvo;
+        Ok(Json(json!({ "ok": true, "ativo": false })))
+    }
+}
+
 /// Renomear (os itens acompanham), mudar cor ou histórico, ou apagar uma opção: `{ tipo_id?, opcao, nome?, cor?,
 /// historico?, apagar? }`.
 async fn mudar_opcao(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
     let opcao = d.get("opcao").and_then(|v| v.as_str()).unwrap_or("").to_string();
     com(&b, |c| db::mudar_opcao(c, d.get("tipo_id").and_then(|v| v.as_i64()), id, &opcao, &d))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -512,56 +614,67 @@ async fn esquema(State(b): State<Banco>) -> R {
 
 async fn criar_tipo(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let id = com(&b, |c| db::criar_tipo(c, &d))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "id": id })))
 }
 
 async fn atualizar_tipo(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
     com(&b, |c| db::atualizar_tipo(c, id, &d))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn apagar_tipo(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::apagar_tipo(c, id))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn tipo_poe_prop(State(b): State<Banco>, Path((id, pid)): Path<(i64, i64)>, Json(d): Json<Value>) -> R {
     com(&b, |c| db::tipo_por_propriedade(c, id, pid, &d))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn tipo_tira_prop(State(b): State<Banco>, Path((id, pid)): Path<(i64, i64)>) -> R {
     com(&b, |c| db::tipo_tira_propriedade(c, id, pid))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn criar_prop(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let id = com(&b, |c| db::criar_propriedade(c, &d))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "id": id })))
 }
 
 async fn atualizar_prop(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
     com(&b, |c| db::atualizar_propriedade(c, id, &d))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn apagar_prop(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::apagar_propriedade(c, id))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn criar_modelo(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let id = com(&b, |c| db::criar_modelo(c, &d))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "id": id })))
 }
 
 async fn atualizar_modelo(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
     com(&b, |c| db::atualizar_modelo(c, id, &d))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn apagar_modelo(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::apagar_modelo(c, id))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -630,16 +743,19 @@ async fn visoes(State(b): State<Banco>) -> R {
 
 async fn criar_visao(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let id = com(&b, |c| db::criar_visao(c, &d))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "id": id })))
 }
 
 async fn atualizar_visao(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
     com(&b, |c| db::atualizar_visao(c, id, &d))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn apagar_visao(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::apagar_visao(c, id))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -648,6 +764,7 @@ async fn criar_item(State(b): State<Banco>, Json(d): Json<Value>) -> R {
         let id = db::criar_item(c, &d)?;
         db::ler_item(c, id)
     })?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!(item)))
 }
 
@@ -660,11 +777,13 @@ async fn atualizar_item(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Js
         db::atualizar_item(c, id, &d)?;
         db::ler_item(c, id)
     })?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!(item)))
 }
 
 async fn apagar_item(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::apagar_item(c, id, "Paulo"))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -675,12 +794,14 @@ async fn anotar(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value
     }
     let autor = d.get("autor").and_then(|v| v.as_str()).unwrap_or("Paulo").to_string();
     let nid = com(&b, |c| db::anotar(c, id, &texto, &autor))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "id": nid })))
 }
 
 async fn editar_nota(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
     let texto = d.get("texto").and_then(|v| v.as_str()).unwrap_or("").to_string();
     com(&b, |c| db::editar_nota(c, id, &texto, "Paulo"))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -697,6 +818,7 @@ async fn ligar(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>
         let autor = d.get("autor").and_then(|v| v.as_str()).unwrap_or("Paulo");
         db::ligar(c, id, prop, para, d.get("desligar").and_then(|v| v.as_bool()).unwrap_or(false), autor)
     })?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -720,6 +842,7 @@ async fn resumos(State(b): State<Banco>, Query(q): Query<Vec<(String, String)>>)
 
 async fn restaurar_nota(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::restaurar_nota(c, id))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -731,13 +854,38 @@ async fn versoes_item(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     Ok(Json(json!(com(&b, |c| db::versoes(c, "item", id))?)))
 }
 
+async fn listar_conflitos(State(b): State<Banco>) -> R {
+    Ok(Json(json!(com(&b, db::listar_conflitos_texto)?)))
+}
+
+async fn dispensar_conflito(State(b): State<Banco>, Path(id): Path<i64>) -> R {
+    com(&b, |c| db::dispensar_conflito_versao(c, id))?;
+    notificar_sync_bancada(&b);
+    let _ = b.tela.send(json!({ "acao": "mudou", "bancada": b.chave_da_tela() }).to_string());
+    let _ = b.tela.send(json!({ "acao": "rede", "evento": "sync_p1" }).to_string());
+    Ok(Json(json!({ "ok": true })))
+}
+
 async fn restaurar_versao(State(b): State<Banco>, Path(id): Path<i64>) -> R {
-    com(&b, |c| db::restaurar_versao(c, id, "Paulo"))?;
+    let era_conflito = com(&b, |c| {
+        let era: bool = c
+            .query_row("SELECT conflito != 0 FROM versoes WHERE id = ?", [id], |r| r.get(0))
+            .optional()?
+            .unwrap_or(false);
+        db::restaurar_versao(c, id, "Paulo")?;
+        Ok(era)
+    })?;
+    notificar_sync_bancada(&b);
+    if era_conflito {
+        let _ = b.tela.send(json!({ "acao": "mudou", "bancada": b.chave_da_tela() }).to_string());
+        let _ = b.tela.send(json!({ "acao": "rede", "evento": "sync_p1" }).to_string());
+    }
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn restaurar_item(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::restaurar_item(c, id, "Paulo"))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -747,16 +895,19 @@ async fn lixeira(State(b): State<Banco>) -> R {
 
 async fn esvaziar_lixeira(State(b): State<Banco>) -> R {
     let (itens, notas) = com(&b, db::esvaziar_lixeira)?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "itens": itens, "notas": notas })))
 }
 
 async fn apagar_de_vez(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::apagar_de_vez(c, id))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn apagar_nota(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::apagar_nota(c, id))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -784,6 +935,7 @@ async fn trazer_arquivos(State(b): State<Banco>, Path(id): Path<i64>, Json(d): J
         db::anotar(c, id, &format!("Arquivos em {destino}/: {}", nomes.join(", ")), "Paulo")?;
         Ok((nomes, pasta))
     })?;
+    notificar_sync_caminho(&b, &banc.caminho);
     Ok(Json(json!({ "copiados": nomes, "pasta": pasta })))
 }
 
@@ -804,6 +956,7 @@ async fn colar_arquivo(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Jso
         db::anotar(c, id, &format!("Arquivos em insumos/: {}", alvo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), "Paulo")?;
         Ok(alvo)
     })?;
+    notificar_sync_caminho(&b, &banc.caminho);
     Ok(Json(json!({ "caminho": caminho })))
 }
 
@@ -853,11 +1006,13 @@ async fn salvar_consulta(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let nome = d.get("nome").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let sql = d.get("sql").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let id = com(&b, |c| crate::consultas::salvar(c, id, &nome, &sql))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "id": id })))
 }
 
 async fn apagar_consulta(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| crate::consultas::apagar(c, id))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -929,6 +1084,7 @@ async fn verificar_site(Query(q): Query<std::collections::HashMap<String, String
 async fn criar_pasta(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     let banc = b.bancada_ativa().ok_or(Erro::Invalido("nenhuma bancada aberta".into()))?;
     let caminho = com(&b, |c| crate::pastas::criar(c, std::path::Path::new(&banc.caminho), &banc.nome, id, "Paulo"))?;
+    notificar_sync_caminho(&b, &banc.caminho);
     Ok(Json(json!({ "pasta": caminho })))
 }
 
@@ -944,6 +1100,7 @@ async fn aposentar(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Va
     let banc = b.bancada_ativa().ok_or(Erro::Invalido("nenhuma bancada aberta".into()))?;
     let remover: Vec<String> = d.get("remover").and_then(|v| v.as_array()).map(|l| l.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     let r = com(&b, |c| crate::aposentar::aposentar(c, std::path::Path::new(&banc.caminho), id, &remover, "Paulo"))?;
+    notificar_sync_caminho(&b, &banc.caminho);
     Ok(Json(r))
 }
 
@@ -951,6 +1108,7 @@ async fn aposentar(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Va
 async fn restaurar_pasta(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     let banc = b.bancada_ativa().ok_or(Erro::Invalido("nenhuma bancada aberta".into()))?;
     let r = com(&b, |c| crate::aposentar::restaurar(c, std::path::Path::new(&banc.caminho), id, "Paulo"))?;
+    notificar_sync_caminho(&b, &banc.caminho);
     Ok(Json(r))
 }
 
@@ -1860,7 +2018,7 @@ fn gravar_preferencias(b: &Banco, d: &Value) -> db::Res<bancada::Preferencias> {
 async fn criar_bancada(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let caminho = caminho_de(&d)?;
     let nome = d.get("nome").and_then(|v| v.as_str()).unwrap_or("");
-    let nova = {
+    let (nova, banco_novo) = {
         let mut cfg = cfg_de(&b);
         let nova = cfg.acrescentar(nome, &caminho)?;
         let banco_novo = !bancada::banco_da(&nova.caminho).exists();
@@ -1871,10 +2029,14 @@ async fn criar_bancada(State(b): State<Banco>, Json(d): Json<Value>) -> R {
         }
         bancada::salvar(&cfg)?;
         crate::conversa::chat::bancadas_mudaram();
-        nova
+        (nova, banco_novo)
     };
     if d.get("ativar").and_then(|v| v.as_bool()).unwrap_or(false) {
         ativar(&b, &nova.caminho)?;
+    }
+    notificar_sync_nova_bancada(&b, &nova.caminho, banco_novo);
+    if banco_novo {
+        notificar_sync_caminho(&b, &nova.caminho);
     }
     Ok(Json(json!(nova)))
 }
@@ -1920,6 +2082,7 @@ async fn renomear_bancada(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     cfg.renomear(&caminho_de(&d)?, d.get("nome").and_then(|v| v.as_str()).unwrap_or(""))?;
     bancada::salvar(&cfg)?;
     crate::conversa::chat::bancadas_mudaram();
+    notificar_sync_renomeacao_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1952,6 +2115,60 @@ mod testes_bancada_nova {
         let pasta = std::path::PathBuf::from(it.pasta.expect("nasce com pasta"));
         assert!(pasta.join("insumos").is_dir() && pasta.join("CLAUDE.md").is_file());
         drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sync_notificar_valida_bancada_e_responde_ativo_conforme_feature() {
+        let dir = std::env::temp_dir().join(format!("atelier-sync-notif-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let caminho = dir.to_string_lossy().to_string();
+        let dev = crate::sync::DeviceLocal::para_teste("teste-sync-notif", crate::sync::identidade::os_normalizado());
+        let conn = crate::db::abrir_com_device(&crate::bancada::banco_da(&caminho), &dev).unwrap();
+        let mut cfg = crate::bancada::Config::default();
+        cfg.bancadas.push(crate::bancada::Bancada { nome: "Principal".into(), caminho: caminho.clone() });
+        cfg.ativa = Some(caminho.clone());
+        let cfg = std::sync::Arc::new(std::sync::RwLock::new(cfg));
+        let tela = tokio::sync::broadcast::channel(16).0;
+        #[cfg(feature = "rede")]
+        let rede = {
+            let (tx_rede, _) = tokio::sync::broadcast::channel(16);
+            std::sync::Arc::new(crate::rede::gerente::RedeGerente::novo(
+                dir.clone(),
+                std::sync::Arc::new(crate::rede::chaveiro::ChaveiroMemoria::novo()),
+                cfg.clone(),
+                tx_rede,
+            ))
+        };
+        let banco = std::sync::Arc::new(super::Estado {
+            conn: std::sync::Mutex::new(conn),
+            outras: std::sync::Mutex::new(Default::default()),
+            cfg,
+            tela,
+            tela_estado: std::sync::Mutex::new(Default::default()),
+            cofre: super::Cofre::default(),
+            #[cfg(feature = "rede")]
+            rede,
+        });
+
+        let ok = super::sync_notificar(
+            axum::extract::State(banco.clone()),
+            Some(axum::Json(serde_json::json!({ "origem": "mcp" }))),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(ok["ok"], serde_json::json!(true));
+        assert_eq!(ok["ativo"], serde_json::json!(cfg!(feature = "rede")));
+
+        let err = super::sync_notificar(
+            axum::extract::State(banco),
+            Some(axum::Json(serde_json::json!({ "bancada": "/caminho/inexistente" }))),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, crate::db::Erro::NaoEncontrado(_)));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

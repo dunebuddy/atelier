@@ -583,6 +583,15 @@
   color: var(--t-green);
 }
 
+.bs-rede.sincronizando {
+  color: var(--t-blue);
+}
+
+.bs-rede.conflito {
+  color: var(--t-yellow);
+  font-weight: 600;
+}
+
 .bs-rede.pausada {
   color: var(--t-yellow);
 }
@@ -594,6 +603,152 @@
 
 .bs-rede.offline {
   color: var(--texto-3);
+}
+
+.bs-rede-conflitos {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px 8px 6px;
+  border-top: 1px solid var(--borda);
+}
+
+.bs-rede-conflitos-titulo {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--t-yellow);
+  padding: 2px 0;
+}
+
+.bs-rede-conflito-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  text-align: left;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--b-yellow);
+  background: var(--c-yellow);
+  color: var(--texto);
+  cursor: pointer;
+}
+
+.bs-rede-conflito-item:hover {
+  border-color: var(--t-yellow);
+  background: var(--bg-elev);
+}
+
+.bs-rede-conflito-topo {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--texto);
+}
+
+.bs-rede-conflito-titulo {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bs-rede-conflito-meta {
+  font-size: 11px;
+  color: var(--texto-2);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* Selos e resolução de conflitos de texto (PaginaItem e Historico) */
+.btn.btn-conflito {
+  background: var(--c-yellow);
+  border-color: var(--b-yellow);
+  color: var(--t-yellow);
+  font-weight: 600;
+}
+
+.btn.btn-conflito:hover {
+  border-color: var(--t-yellow);
+  color: var(--t-yellow);
+}
+
+.nota-conflito-selo {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--b-yellow);
+  background: var(--c-yellow);
+  color: var(--t-yellow);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.nota-conflito-selo:hover {
+  border-color: var(--t-yellow);
+}
+
+.modal.historico .config-nav button.hv-conflito {
+  border-left: 2px solid var(--t-yellow);
+  background: var(--c-yellow);
+}
+
+.modal.historico .config-nav button.hv-conflito.ativo {
+  border-left: 2px solid var(--t-yellow);
+}
+
+.hv-item-topo {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+}
+
+.hv-badge-conflito {
+  font-size: 10.5px;
+  padding: 1px 6px;
+}
+
+.hv-alerta-conflito {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--b-yellow);
+  background: var(--c-yellow);
+  color: var(--t-yellow);
+  font-size: 12.5px;
+  line-height: 1.4;
+  margin-bottom: 12px;
+}
+
+.hv-alerta-conflito > svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.hv-acoes-conflito {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .bs-rede-atencao {

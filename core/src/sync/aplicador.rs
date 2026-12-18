@@ -1424,7 +1424,7 @@ fn reconciliar_versoes_conflito(
     for (uuid_conf, origem) in esperados {
         if !existentes_set.contains(&uuid_conf) {
             let criado_em = iso_de_hlc(&origem.hlc);
-            conn.execute(
+            let inseridas = conn.execute(
                 "INSERT INTO versoes \
                  (uuid, alvo, alvo_id, conteudo, autor, autor_json, conflito, conflito_origem, criado_em, hlc) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9) \
@@ -1441,7 +1441,9 @@ fn reconciliar_versoes_conflito(
                     origem.hlc,
                 ],
             )?;
-            inseriu_novo = true;
+            if inseridas > 0 {
+                inseriu_novo = true;
+            }
         }
     }
 

@@ -170,11 +170,31 @@ fn chave(bancada: &str) -> String {
 }
 
 static TELA: std::sync::OnceLock<tokio::sync::broadcast::Sender<String>> = std::sync::OnceLock::new();
+static AVISAR_SYNC: std::sync::OnceLock<Arc<dyn Fn(&str) + Send + Sync>> = std::sync::OnceLock::new();
 
 /// O canal da tela (o mesmo dos hooks dos agentes de terminal): a conversa avisa nele quando trabalha, espera você ou
 /// termina, para a aba e o workspace acenderem como os agentes do terminal. A sessão é `-id` (não colide com terminal).
 pub fn avisar_tela_por(tx: tokio::sync::broadcast::Sender<String>) {
     let _ = TELA.set(tx);
+}
+
+/// Callback opcional para notificar o motor de sync P1 quando uma mutação sincronizável de conversa é gravada.
+pub fn avisar_sync_por(f: Arc<dyn Fn(&str) + Send + Sync>) {
+    let _ = AVISAR_SYNC.set(f);
+}
+
+pub(crate) fn avisar_sync(bancada: &str) {
+    if !bancada.trim().is_empty()
+        && let Some(f) = AVISAR_SYNC.get()
+    {
+        f(bancada);
+    }
+}
+
+pub(crate) fn avisar_sync_opt(bancada_dir: Option<&std::path::Path>) {
+    if let Some(p) = bancada_dir {
+        avisar_sync(&p.to_string_lossy());
+    }
 }
 
 /// Vai com a bancada: o número da conversa se repete entre elas, e sem isso a janela de outra acendia a conversa errada.

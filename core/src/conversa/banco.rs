@@ -271,6 +271,7 @@ pub fn criar(conn: &Connection, item_id: Option<i64>, agente: &str, cwd: Option<
         bancada_dir.as_deref(),
     )?;
     sp.commit()?;
+    super::avisar_sync_opt(bancada_dir.as_deref());
     Ok(id)
 }
 
@@ -381,17 +382,23 @@ pub fn gravar(conn: &Connection, l: &Linha) -> Res<()> {
         )?;
     }
     sp.commit()?;
+    if deve_emitir_sync {
+        super::avisar_sync_opt(bancada_dir.as_deref());
+    }
     Ok(())
 }
 
 /// Apaga a conversa e os trabalhos que ela passou, emitindo tombstones em `sync_ops` na mesma transação.
 /// Devolve os IDs apagados (filhas e a própria).
 pub fn apagar(conn: &Connection, id: i64) -> Res<Vec<i64>> {
-    let (device, _) = db::contexto_sync(conn)?;
+    let (device, bancada_dir) = db::contexto_sync(conn)?;
     let autor = Autor::humano_local(&device);
     let sp = SavepointGuard::iniciar(conn)?;
     let apagados = apagar_interno(conn, id, &device, &autor)?;
     sp.commit()?;
+    if !apagados.is_empty() {
+        super::avisar_sync_opt(bancada_dir.as_deref());
+    }
     Ok(apagados)
 }
 
@@ -758,7 +765,7 @@ pub fn eventos(conn: &Connection, id: i64) -> Res<Vec<Value>> {
 /// Tira da conversa os eventos de `desde` em diante (voltar a um ponto, editar uma mensagem)
 /// e registra a operação `cortar` em `sync_ops` na mesma transação.
 pub fn cortar(conn: &Connection, id: i64, desde: usize) -> Res<()> {
-    let (device, _) = db::contexto_sync(conn)?;
+    let (device, bancada_dir) = db::contexto_sync(conn)?;
     let autor = Autor::humano_local(&device);
     let sp = SavepointGuard::iniciar(conn)?;
     let geracao: i64 = conn
@@ -768,6 +775,7 @@ pub fn cortar(conn: &Connection, id: i64, desde: usize) -> Res<()> {
     conn.execute("DELETE FROM conversa_eventos WHERE conversa_id = ? AND seq >= ?", params![id, desde as i64])?;
     sync_log::registrar_cortar(conn, id, desde as i64, geracao, &device, &autor)?;
     sp.commit()?;
+    super::avisar_sync_opt(bancada_dir.as_deref());
     Ok(())
 }
 
@@ -820,6 +828,7 @@ pub fn gravar_evento_com_sync(conn: &Connection, id: i64, seq: usize, ev: &Value
             emitir_sync as i64,
         ],
     )?;
+    let bancada_notificar = ctx.as_ref().and_then(|(_, _, dir)| dir.clone());
     if let Some((device, autor, bancada_dir)) = ctx {
         let hlc_ant = hlc_anterior.as_deref().filter(|s| !s.trim().is_empty());
         let dev_ant = hlc_ant.and_then(device_de_hlc_opt);
@@ -835,6 +844,9 @@ pub fn gravar_evento_com_sync(conn: &Connection, id: i64, seq: usize, ev: &Value
         )?;
     }
     sp.commit()?;
+    if emitir_sync {
+        super::avisar_sync_opt(bancada_notificar.as_deref());
+    }
     Ok(())
 }
 
@@ -868,6 +880,7 @@ pub fn finalizar_eventos_pendentes_sync(conn: &Connection, conversa_id: i64) -> 
         )?;
     }
     sp.commit()?;
+    super::avisar_sync_opt(bancada_dir.as_deref());
     Ok(pendentes.len())
 }
 

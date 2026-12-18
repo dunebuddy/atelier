@@ -524,7 +524,11 @@ impl EstadoConfianca {
     /// Todo dispositivo não-revogado que perdeu todos os caminhos válidos até `raiz_pub`
     /// (sem atravessar nós revogados) é automaticamente revogado em cascata.
     /// Retorna os dispositivos recém-revogados em cascata.
-    fn aplicar_cascata_revogacao(&mut self, causado_por_admin: bool) -> Vec<[u8; 32]> {
+    fn aplicar_cascata_revogacao(
+        &mut self,
+        causado_por_admin: bool,
+        revogado_em: Option<i64>,
+    ) -> Vec<[u8; 32]> {
         // BFS a partir da raiz sobre nós que não estão revogados nem suspensos.
         let mut alcancaveis: BTreeSet<[u8; 32]> = BTreeSet::new();
         let mut fila: VecDeque<[u8; 32]> = VecDeque::new();
@@ -564,6 +568,9 @@ impl EstadoConfianca {
                 let eh_admin = {
                     let reg = self.dispositivos.get_mut(&dev_pub).unwrap();
                     reg.status = EstadoDispositivo::Revogado;
+                    if reg.revogado_em.is_none() {
+                        reg.revogado_em = revogado_em;
+                    }
                     reg.papel == PapelDispositivo::Par
                         && reg.capacidades.iter().any(|c| c == "admin")
                 };
@@ -602,6 +609,17 @@ pub enum ResultadoMescla {
     Convergiu {
         eventos: Vec<EventoLogDispositivos>,
         estado: EstadoConfianca,
+    },
+    /// Divergência exclusivamente causada por `Rotacionar` de escopos estritamente disjuntos
+    /// (ex.: criação concorrente de bancadas `bancada:<uuid_A>` vs `bancada:<uuid_B>`).
+    ///
+    /// Desempate 100% simétrico para ambos os nós concordarem em `cadeia_vencedora`:
+    /// se o ramo local perdeu, `eventos_reaplicar_locais` contém os eventos locais que devem ser
+    /// reassinados no topo de `cadeia_vencedora`; se o ramo remoto perdeu, `eventos_reaplicar_locais`
+    /// vem vazio e o nó remoto fará o rebase ao receber `cadeia_vencedora`.
+    RebaseDisjunto {
+        cadeia_vencedora: Vec<EventoLogDispositivos>,
+        eventos_reaplicar_locais: Vec<EventoLogDispositivos>,
     },
     /// Fork incompatível / revogação mútua detectada: dispositivos conflitantes suspensos
     /// automaticamente até arbitragem assinada pela `raiz_pub` (`ArbitrarRaiz`).
@@ -865,6 +883,7 @@ fn aplicar_evento(
                     aceita_worker: payload.aceita_worker,
                     max_slots: payload.max_slots,
                     estado_worker: payload.estado_worker,
+                    revogado_em: None,
                 };
                 estado.dispositivos.insert(alvo_pub, reg);
                 estado
@@ -977,8 +996,12 @@ fn aplicar_evento(
                 )));
             }
 
+            let ts_rev = parsear_criado_em_unix(&evento.criado_em);
             if let Some(reg) = estado.dispositivos.get_mut(&alvo_pub) {
                 reg.status = EstadoDispositivo::Revogado;
+                if reg.revogado_em.is_none() {
+                    reg.revogado_em = ts_rev;
+                }
             }
             estado.revogados.insert(alvo_pub);
 
@@ -991,7 +1014,7 @@ fn aplicar_evento(
             }
 
             // Invalidação em cascata de todas as delegações assinadas pelo alvo sem reendosso vivo.
-            let _ = estado.aplicar_cascata_revogacao(!eh_raiz);
+            let _ = estado.aplicar_cascata_revogacao(!eh_raiz, ts_rev);
 
             aplicar_versoes_e_envelopes(
                 estado,
@@ -1044,6 +1067,7 @@ fn aplicar_evento(
                     ))
                 })?;
 
+            let ts_rev = parsear_criado_em_unix(&evento.criado_em);
             for alvo_pub in &payload.revogar_dispositivos {
                 if *alvo_pub == estado.raiz_pub {
                     return Err(ErroRede::NaoAutorizado(
@@ -1052,6 +1076,9 @@ fn aplicar_evento(
                 }
                 if let Some(reg) = estado.dispositivos.get_mut(alvo_pub) {
                     reg.status = EstadoDispositivo::Revogado;
+                    if reg.revogado_em.is_none() {
+                        reg.revogado_em = ts_rev;
+                    }
                 }
                 estado.revogados.insert(*alvo_pub);
                 estado.admins_revogados_por_admin.remove(alvo_pub);
@@ -1070,7 +1097,7 @@ fn aplicar_evento(
                 }
             }
 
-            let _ = estado.aplicar_cascata_revogacao(false);
+            let _ = estado.aplicar_cascata_revogacao(false, ts_rev);
 
             estado.ultimo_arbitrar_seq = Some(evento.seq);
             estado.sinal_atencao = false;
@@ -1311,8 +1338,6 @@ pub fn mesclar_cadeias(
         });
     }
 
-    let mut estado_suspenso = reconstruir_estado(raiz_pub, &local[..prefixo_comum])?;
-
     let atores_local: BTreeSet<[u8; 32]> = ramo_local
         .iter()
         .map(|e| e.ator_pub)
@@ -1323,6 +1348,44 @@ pub fn mesclar_cadeias(
         .map(|e| e.ator_pub)
         .filter(|p| p != raiz_pub)
         .collect();
+
+    // A1: Rebase automático de `Rotacionar` com escopos estritamente disjuntos (ex.: criação
+    // concorrente de bancadas `nova_bancada:*` offline por dois admins). Jamais rebasa em caso
+    // de equivocação do mesmo autor, conflito de escopo ou revogação do autor no outro ramo.
+    let local_pode_rebase =
+        pode_rebasear_ramo(ramo_local, ramo_remoto, &estado_remoto, raiz_pub, &atores_remoto);
+    let remoto_pode_rebase =
+        pode_rebasear_ramo(ramo_remoto, ramo_local, &estado_local, raiz_pub, &atores_local);
+
+    if local_pode_rebase || remoto_pode_rebase {
+        let local_vence = if local_pode_rebase && !remoto_pode_rebase {
+            false
+        } else if remoto_pode_rebase && !local_pode_rebase {
+            true
+        } else {
+            // Ambos os ramos são `Rotacionar` disjuntos: desempate 100% simétrico
+            // (cadeia mais longa vence; empate pelo menor hash do primeiro evento divergente).
+            match local.len().cmp(&remota.len()) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Less => false,
+                std::cmp::Ordering::Equal => ramo_local[0].hash < ramo_remoto[0].hash,
+            }
+        };
+
+        return if local_vence {
+            Ok(ResultadoMescla::RebaseDisjunto {
+                cadeia_vencedora: local.to_vec(),
+                eventos_reaplicar_locais: Vec::new(),
+            })
+        } else {
+            Ok(ResultadoMescla::RebaseDisjunto {
+                cadeia_vencedora: remota.to_vec(),
+                eventos_reaplicar_locais: ramo_local.to_vec(),
+            })
+        };
+    }
+
+    let mut estado_suspenso = reconstruir_estado(raiz_pub, &local[..prefixo_comum])?;
 
     let local_revogou_remoto = ramo_local.iter().any(|e| {
         e.tipo == TipoEventoLog::Revogar
@@ -1413,6 +1476,84 @@ pub fn mesclar_cadeias(
         revogacao_mutua,
         motivo,
     })
+}
+
+pub(crate) fn parsear_criado_em_unix(criado_em: &str) -> Option<i64> {
+    let limpo = criado_em.trim();
+    if limpo.is_empty() {
+        return None;
+    }
+    if let Ok(n) = limpo.parse::<i64>() {
+        return Some(n);
+    }
+    chrono::DateTime::parse_from_rfc3339(limpo)
+        .ok()
+        .map(|dt| dt.timestamp())
+}
+
+fn extrair_escopos_evento(ev: &EventoLogDispositivos) -> BTreeSet<String> {
+    match ev.tipo {
+        TipoEventoLog::Rotacionar => serde_json::from_str::<PayloadRotacionar>(&ev.payload_json)
+            .map(|p| p.nova_chave_versao.into_keys().collect())
+            .unwrap_or_default(),
+        TipoEventoLog::Revogar => serde_json::from_str::<PayloadRevogar>(&ev.payload_json)
+            .map(|p| p.nova_chave_versao.into_keys().collect())
+            .unwrap_or_default(),
+        TipoEventoLog::Delegar => serde_json::from_str::<PayloadDelegar>(&ev.payload_json)
+            .map(|p| p.chaves_versao.into_keys().collect())
+            .unwrap_or_default(),
+        TipoEventoLog::ArbitrarRaiz => {
+            serde_json::from_str::<PayloadArbitrarRaiz>(&ev.payload_json)
+                .map(|p| p.nova_chave_versao.into_keys().collect())
+                .unwrap_or_default()
+        }
+        TipoEventoLog::Aposentar => BTreeSet::new(),
+    }
+}
+
+fn pode_rebasear_ramo(
+    ramo_candidato: &[EventoLogDispositivos],
+    ramo_outro: &[EventoLogDispositivos],
+    estado_outro: &EstadoConfianca,
+    raiz_pub: &[u8; 32],
+    atores_outro: &BTreeSet<[u8; 32]>,
+) -> bool {
+    if ramo_candidato.is_empty() {
+        return false;
+    }
+
+    let mut escopos_candidato: BTreeSet<String> = BTreeSet::new();
+    for ev in ramo_candidato {
+        if ev.tipo != TipoEventoLog::Rotacionar {
+            return false;
+        }
+        // Equivocação: o mesmo autor assinou nos dois ramos divergentes.
+        if ev.ator_pub != *raiz_pub && atores_outro.contains(&ev.ator_pub) {
+            return false;
+        }
+        // O autor do evento a ser rebaseado precisa continuar autorizado (admin ativo ou raiz)
+        // no estado final do ramo vencedor (bloqueia rebase se foi revogado ou aposentado).
+        if ev.ator_pub != *raiz_pub && !estado_outro.eh_admin_ativo(&ev.ator_pub) {
+            return false;
+        }
+        let Ok(payload) = serde_json::from_str::<PayloadRotacionar>(&ev.payload_json) else {
+            return false;
+        };
+        if payload.substituir_envelopes
+            || !payload.envelopes_removidos.is_empty()
+            || payload.nova_chave_versao.is_empty()
+        {
+            return false;
+        }
+        escopos_candidato.extend(payload.nova_chave_versao.into_keys());
+    }
+
+    let mut escopos_outro: BTreeSet<String> = BTreeSet::new();
+    for ev in ramo_outro {
+        escopos_outro.extend(extrair_escopos_evento(ev));
+    }
+
+    escopos_candidato.is_disjoint(&escopos_outro)
 }
 
 pub(crate) fn hex_chave(chave: &[u8; 32]) -> String {
@@ -1946,7 +2087,9 @@ mod testes {
                 );
                 assert!(estado_suspenso.sinal_atencao);
             }
-            ResultadoMescla::Convergiu { .. } => panic!("deveria detectar conflito de fork"),
+            ResultadoMescla::Convergiu { .. } | ResultadoMescla::RebaseDisjunto { .. } => {
+                panic!("deveria detectar conflito de fork")
+            }
         }
 
         // Admin tentando emitir ArbitrarRaiz -> rejeitado
@@ -1995,7 +2138,7 @@ mod testes {
                 assert!(estado.modo_solo_permitido(&a_pub));
                 assert!(!estado.sinal_atencao);
             }
-            ResultadoMescla::Conflito { .. } => {
+            ResultadoMescla::Conflito { .. } | ResultadoMescla::RebaseDisjunto { .. } => {
                 panic!("ArbitrarRaiz deveria resolver o fork")
             }
         }
@@ -2378,7 +2521,9 @@ mod testes {
                 assert_eq!(estado_suspenso.dispositivos[&b_pub].status, EstadoDispositivo::Ativo);
                 assert_eq!(estado_suspenso.dispositivos[&c_pub].status, EstadoDispositivo::Ativo);
             }
-            ResultadoMescla::Convergiu { .. } => panic!("esperava conflito"),
+            ResultadoMescla::Convergiu { .. } | ResultadoMescla::RebaseDisjunto { .. } => {
+                panic!("esperava conflito")
+            }
         }
 
         // Aplicar suspensões persistidas marca A como Suspenso.
@@ -2501,5 +2646,190 @@ mod testes {
 
         // Autor não-raiz com atestado válido -> ACEITO!
         validar_vigencia_autor_evento(&e2_delegar, &estado, &atestados, t0 + 100).unwrap();
+    }
+
+    #[test]
+    fn a1_rebase_disjunto_rotacionar_concorrente_e_rejeicao_em_conflitos_reais() {
+        let raiz = chave(160);
+        let par_a = chave(161);
+        let par_b = chave(162);
+        let par_c = chave(163);
+        let raiz_pub = raiz.verifying_key().to_bytes();
+        let a_pub = par_a.verifying_key().to_bytes();
+        let b_pub = par_b.verifying_key().to_bytes();
+        let c_pub = par_c.verifying_key().to_bytes();
+
+        let e1 = EventoLogDispositivos::criar_delegar(
+            1,
+            [0u8; 32],
+            a_pub,
+            &payload_dispositivo("a", "Desktop A", PapelDispositivo::Par, &["admin"]),
+            "2026-12-18T10:00:00Z",
+            &raiz,
+        )
+        .unwrap();
+        let e2 = EventoLogDispositivos::criar_delegar(
+            2,
+            e1.hash,
+            b_pub,
+            &payload_dispositivo("b", "Notebook B", PapelDispositivo::Par, &["admin"]),
+            "2026-12-18T10:01:00Z",
+            &par_a,
+        )
+        .unwrap();
+
+        // 1) A cria LabA e B cria LabB no mesmo seq=3 (escopos estritamente disjuntos).
+        let mut esc_a = BTreeMap::new();
+        esc_a.insert("bancada:lab-a".into(), 1);
+        esc_a.insert("cofre:lab-a".into(), 1);
+        let rot_a = EventoLogDispositivos::criar_rotacionar(
+            3,
+            e2.hash,
+            &PayloadRotacionar {
+                motivo: Some("nova_bancada:lab-a".into()),
+                nova_chave_versao: esc_a,
+                envelopes_hashes: vec![[0xA1; 32]],
+                ..PayloadRotacionar::default()
+            },
+            "2026-12-18T10:02:00Z",
+            &par_a,
+        )
+        .unwrap();
+
+        let mut esc_b = BTreeMap::new();
+        esc_b.insert("bancada:lab-b".into(), 1);
+        esc_b.insert("cofre:lab-b".into(), 1);
+        let rot_b = EventoLogDispositivos::criar_rotacionar(
+            3,
+            e2.hash,
+            &PayloadRotacionar {
+                motivo: Some("nova_bancada:lab-b".into()),
+                nova_chave_versao: esc_b,
+                envelopes_hashes: vec![[0xB1; 32]],
+                ..PayloadRotacionar::default()
+            },
+            "2026-12-18T10:02:05Z",
+            &par_b,
+        )
+        .unwrap();
+
+        let cadeia_a = vec![e1.clone(), e2.clone(), rot_a.clone()];
+        let cadeia_b = vec![e1.clone(), e2.clone(), rot_b.clone()];
+
+        let res_em_a = mesclar_cadeias(&raiz_pub, &cadeia_a, &cadeia_b).unwrap();
+        let res_em_b = mesclar_cadeias(&raiz_pub, &cadeia_b, &cadeia_a).unwrap();
+
+        let (venc_a, reap_a) = match res_em_a {
+            ResultadoMescla::RebaseDisjunto {
+                cadeia_vencedora,
+                eventos_reaplicar_locais,
+            } => (cadeia_vencedora, eventos_reaplicar_locais),
+            outro => panic!("esperava RebaseDisjunto em A, veio {outro:?}"),
+        };
+        let (venc_b, reap_b) = match res_em_b {
+            ResultadoMescla::RebaseDisjunto {
+                cadeia_vencedora,
+                eventos_reaplicar_locais,
+            } => (cadeia_vencedora, eventos_reaplicar_locais),
+            outro => panic!("esperava RebaseDisjunto em B, veio {outro:?}"),
+        };
+
+        // Simetria: ambos escolhem exatamente a mesma cadeia_vencedora e exatamente 1 lado reaplica!
+        assert_eq!(venc_a, venc_b);
+        assert_ne!(reap_a.is_empty(), reap_b.is_empty());
+
+        // Simula o lado perdedor reassinando seu evento no topo da cadeia vencedora -> Convergiu!
+        let (ev_reap, sk_reap) = if !reap_a.is_empty() {
+            (&reap_a[0], &par_a)
+        } else {
+            (&reap_b[0], &par_b)
+        };
+        let payload_reap: PayloadRotacionar = serde_json::from_str(&ev_reap.payload_json).unwrap();
+        let cab = venc_a.last().unwrap();
+        let ev_topo = EventoLogDispositivos::criar_rotacionar(
+            cab.seq + 1,
+            cab.hash,
+            &payload_reap,
+            &ev_reap.criado_em,
+            sk_reap,
+        )
+        .unwrap();
+        let mut cadeia_final = venc_a.clone();
+        cadeia_final.push(ev_topo);
+
+        let conv = mesclar_cadeias(&raiz_pub, &venc_a, &cadeia_final).unwrap();
+        match conv {
+            ResultadoMescla::Convergiu { estado, .. } => {
+                assert_eq!(estado.chave_versao_vigente.get("bancada:lab-a"), Some(&1));
+                assert_eq!(estado.chave_versao_vigente.get("bancada:lab-b"), Some(&1));
+                assert!(!estado.sinal_atencao);
+            }
+            outro => panic!("esperava Convergiu após rebase, veio {outro:?}"),
+        }
+
+        // 2) Delegar (C) vs Rotacionar disjunto (LabB) -> Delegar vence, LabB é rebaseado!
+        let del_c = EventoLogDispositivos::criar_delegar(
+            3,
+            e2.hash,
+            c_pub,
+            &payload_dispositivo("c", "PC C", PapelDispositivo::Par, &["admin"]),
+            "2026-12-18T10:02:10Z",
+            &par_a,
+        )
+        .unwrap();
+        let cadeia_del_c = vec![e1.clone(), e2.clone(), del_c];
+        match mesclar_cadeias(&raiz_pub, &cadeia_b, &cadeia_del_c).unwrap() {
+            ResultadoMescla::RebaseDisjunto {
+                cadeia_vencedora,
+                eventos_reaplicar_locais,
+            } => {
+                assert_eq!(cadeia_vencedora, cadeia_del_c);
+                assert_eq!(eventos_reaplicar_locais, vec![rot_b.clone()]);
+            }
+            outro => panic!("esperava RebaseDisjunto com Delegar vencendo, veio {outro:?}"),
+        }
+
+        // 3) Mesmo escopo ("bancada:lab-a") nos dois ramos -> Conflito (NUNCA rebaseia!).
+        let mut esc_col = BTreeMap::new();
+        esc_col.insert("bancada:lab-a".into(), 1);
+        let rot_b_mesmo = EventoLogDispositivos::criar_rotacionar(
+            3,
+            e2.hash,
+            &PayloadRotacionar {
+                motivo: Some("nova_bancada:lab-a".into()),
+                nova_chave_versao: esc_col,
+                envelopes_hashes: vec![[0xB2; 32]],
+                ..PayloadRotacionar::default()
+            },
+            "2026-12-18T10:02:20Z",
+            &par_b,
+        )
+        .unwrap();
+        let cadeia_col = vec![e1.clone(), e2.clone(), rot_b_mesmo];
+        assert!(matches!(
+            mesclar_cadeias(&raiz_pub, &cadeia_a, &cadeia_col).unwrap(),
+            ResultadoMescla::Conflito { .. }
+        ));
+
+        // 4) A revoga B enquanto B cria LabB -> Conflito (NUNCA rebaseia autor revogado!).
+        let mut nv = BTreeMap::new();
+        nv.insert("rede".into(), 2);
+        let rev_b = EventoLogDispositivos::criar_revogar(
+            3,
+            e2.hash,
+            b_pub,
+            &PayloadRevogar {
+                nova_chave_versao: nv,
+                ..PayloadRevogar::default()
+            },
+            "2026-12-18T10:02:30Z",
+            &par_a,
+        )
+        .unwrap();
+        let cadeia_rev_b = vec![e1, e2, rev_b];
+        assert!(matches!(
+            mesclar_cadeias(&raiz_pub, &cadeia_b, &cadeia_rev_b).unwrap(),
+            ResultadoMescla::Conflito { .. }
+        ));
     }
 }

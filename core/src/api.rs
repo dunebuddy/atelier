@@ -60,13 +60,16 @@ pub struct Estado {
     conn: Mutex<Connection>,
     /// conexões das outras bancadas abertas em outras janelas (ou presas a agentes), abertas quando pedidas
     outras: Mutex<std::collections::HashMap<String, Arc<Mutex<Connection>>>>,
-    cfg: Mutex<Config>,
+    cfg: Arc<std::sync::RwLock<Config>>,
     /// pedidos para a tela (vindos do MCP e do Comando): veja ACOES_TELA
     tela: tokio::sync::broadcast::Sender<String>,
     /// o que cada janela está mostrando, em texto (ela manda a cada mudança), por bancada
     tela_estado: Mutex<std::collections::HashMap<String, String>>,
     /// cofre: os pedidos de valor do agente esperando a resposta na tela, e as permissões por tempo
     cofre: Cofre,
+    /// Rede Pessoal P2P (v0.5.0): nasce desligada, zero socket até ativação explícita
+    #[cfg(feature = "rede")]
+    pub rede: Arc<crate::rede::gerente::RedeGerente>,
 }
 
 /// Pedidos do agente ao cofre: cada um espera a pessoa responder na tela ("Permitir por 5 min", "Só desta vez",
@@ -93,16 +96,34 @@ impl Estado {
         }
         let tela = tokio::sync::broadcast::channel(64).0;
         crate::conversa::avisar_tela_por(tela.clone());
+        let cfg = Arc::new(std::sync::RwLock::new(cfg));
+        #[cfg(feature = "rede")]
+        let rede = {
+            let (tela_rede_tx, _) = tokio::sync::broadcast::channel(64);
+            Arc::new(
+                crate::rede::gerente::RedeGerente::nativo(
+                    bancada::pasta_atelier(),
+                    cfg.clone(),
+                    tela_rede_tx,
+                )
+                .com_tela_texto(tela.clone()),
+            )
+        };
         Ok(Arc::new(Estado {
-            conn: Mutex::new(conn), outras: Mutex::new(Default::default()), cfg: Mutex::new(cfg),
-            tela, tela_estado: Mutex::new(Default::default()),
+            conn: Mutex::new(conn),
+            outras: Mutex::new(Default::default()),
+            cfg,
+            tela,
+            tela_estado: Mutex::new(Default::default()),
             cofre: Cofre::default(),
+            #[cfg(feature = "rede")]
+            rede,
         }))
     }
 
     /// A bancada deste pedido: a da janela (ou do agente) que pediu; sem ela, a ativa.
     pub fn bancada_ativa(&self) -> Option<Bancada> {
-        let cfg = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
         let pedida = BANCADA_DO_PEDIDO.try_with(|b| b.clone()).ok().flatten();
         match pedida {
             Some(c) => cfg.bancadas.iter().find(|b| bancada::mesmo_caminho(&b.caminho, &c)).cloned(),
@@ -132,7 +153,7 @@ type R = Result<Json<Value>, Erro>;
 /// Roda `f` na conexão da bancada deste pedido (a ativa, ou a da janela/agente que pediu).
 fn com<T>(b: &Banco, f: impl FnOnce(&Connection) -> db::Res<T>) -> db::Res<T> {
     let pedida = BANCADA_DO_PEDIDO.try_with(|x| x.clone()).ok().flatten();
-    let ativa = b.cfg.lock().unwrap_or_else(|e| e.into_inner()).ativa().map(|x| x.caminho.clone());
+    let ativa = b.cfg.read().unwrap_or_else(|e| e.into_inner()).ativa().map(|x| x.caminho.clone());
     match pedida {
         Some(c) if !ativa.as_deref().is_some_and(|a| bancada::mesmo_caminho(a, &c)) => {
             let alvo = b.bancada_ativa().ok_or_else(|| Erro::NaoEncontrado(format!("bancada {c}")))?;
@@ -177,10 +198,14 @@ pub fn rotas(banco: Banco) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(origens)
         .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::PUT, Method::DELETE])
-        // a janela de outra bancada manda qual é a dela
-        .allow_headers([axum::http::header::CONTENT_TYPE, axum::http::HeaderName::from_static("x-atelier-bancada")]);
+        // a janela de outra bancada manda qual é a dela; rotas mutantes de rede exigem o token de sessão da janela
+        .allow_headers([
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderName::from_static("x-atelier-bancada"),
+            axum::http::HeaderName::from_static("x-atelier-rede-token"),
+        ]);
 
-    Router::new()
+    let app = Router::new()
         .route("/api/saude", get(|| async { Json(json!({ "ok": true, "app": "atelier", "versao": env!("CARGO_PKG_VERSION") })) }))
         .route("/api/esquema", get(esquema))
         .route("/api/tipos", post(criar_tipo))
@@ -314,7 +339,12 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/telemetria", get(crate::telemetria::geral))
         .route("/api/telemetria/etapa", get(crate::telemetria::etapa))
         .route("/api/telemetria/caso", get(crate::telemetria::caso))
-        .route("/api/telemetria/eventos", post(crate::telemetria::eventos))
+        .route("/api/telemetria/eventos", post(crate::telemetria::eventos));
+
+    #[cfg(feature = "rede")]
+    let app = app.merge(crate::rede::api::rotas(banco.clone()));
+
+    app
         .layer(axum::middleware::from_fn(crate::telemetria::medir_rota))
         .layer(cors)
         .layer(axum::middleware::from_fn(escolher_bancada))
@@ -420,6 +450,15 @@ async fn vigiar_banco(b: Banco) {
 pub async fn servir(banco: Banco) {
     tokio::spawn(manutencao(banco.clone()));
     tokio::spawn(vigiar_banco(banco.clone()));
+    #[cfg(feature = "rede")]
+    {
+        let rede = banco.rede.clone();
+        tokio::spawn(async move {
+            if let Err(e) = rede.inicializar_se_ativa().await {
+                eprintln!("atelier: rede pessoal não iniciou: {e}");
+            }
+        });
+    }
     let endereco = format!("127.0.0.1:{}", porta());
     match tokio::net::TcpListener::bind(&endereco).await {
         Ok(l) => {
@@ -1006,8 +1045,8 @@ fn abrir_com(com: &str, p: &std::path::Path) -> std::io::Result<()> {
 
 // ---------- bancadas ----------
 
-fn cfg_de(b: &Banco) -> std::sync::MutexGuard<'_, Config> {
-    b.cfg.lock().unwrap_or_else(|e| e.into_inner())
+fn cfg_de(b: &Banco) -> std::sync::RwLockWriteGuard<'_, Config> {
+    b.cfg.write().unwrap_or_else(|e| e.into_inner())
 }
 
 fn caminho_de(d: &Value) -> db::Res<String> {

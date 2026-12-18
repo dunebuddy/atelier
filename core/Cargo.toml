@@ -21,6 +21,7 @@ rede = [
     "dep:spake2",
     "dep:if-addrs",
     "dep:qrcode",
+    "dep:flate2",
 ]
 
 [dependencies]
@@ -72,6 +73,7 @@ data-encoding = { version = "2", optional = true }
 spake2 = { version = "0.4", optional = true }
 if-addrs = { version = "0.13", optional = true }
 qrcode = { version = "0.14", default-features = false, optional = true }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
 
 [dev-dependencies]
 # os testes do chat (tests/chat.rs) ligam no WebSocket como a tela faz; a mesma versão que o axum já usa

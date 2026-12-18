@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Activity, AlertTriangle, Check, Copy, FileCode, FolderOpen, FolderPlus, Keyboard, Languages, Info, LayoutPanelLeft, MessageSquare, Mic, Package, Palette, Pencil, Plug, Plus, RefreshCw, Search, Shapes, SquareTerminal, Timer, Waypoints, X, Bell } from "lucide-react";
-import { abrirNoNavegador, Agente, api, Bancada, Bancadas, Esquema, Integracoes, Preferencias, TemaArquivo, AgenteCli, UsoAgente } from "../api";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Activity, AlertTriangle, Check, Copy, FileCode, FolderOpen, FolderPlus, Keyboard, Languages, Info, LayoutPanelLeft, MessageSquare, Mic, Network, Package, Palette, Pencil, Plug, Plus, RefreshCw, Search, Shapes, SquareTerminal, Timer, Waypoints, X, Bell } from "lucide-react";
+import { abrirNoNavegador, Agente, api, Bancada, Bancadas, Esquema, Integracoes, Preferencias, ResultadoCriarRede, TemaArquivo, AgenteCli, UsoAgente } from "../api";
 import { buscarConfig, normalizarTexto, type ResultadoBuscaConfig } from "../buscaConfig";
 import { abrirArquivo } from "./conversa/Markdown";
 import { SecaoAutomacao, SecaoGeral } from "./Automacao";
@@ -9,6 +9,7 @@ import { SecaoHooks, SecaoNotificacoes } from "./Avisos";
 import { McpsAgentes } from "./McpsAgentes";
 import { SecaoAtalhos } from "./ConfigAtalhos";
 import { SecaoPainelPadrao } from "./ConfigPainel";
+import { SecaoRede } from "./ConfigRede";
 import { procurarAtualizacao } from "./Atualizacao";
 import { avisar, falhou, Tema } from "../ui";
 import { abrirWorkspace } from "./Workspaces";
@@ -23,7 +24,7 @@ import { CATEGORICAS, ESCALAS, achar, naEscala, type Base, type Esquema as Esque
 import { Seletor } from "./Seletor";
 
 // as do app (engrenagem da barra de título) e as da bancada aberta (botão no rodapé da barra lateral)
-export type SecaoConfig = "aparencia" | "geral" | "bancadas" | "integracoes" | "mcps" | "ditado" | "conversa" | "orquestrador" | "automacao" | "editor" | "terminal" | "painel" | "atalhos" | "notificacoes" | "desempenho" | "sobre" | "bancada" | "tipos";
+export type SecaoConfig = "aparencia" | "geral" | "bancadas" | "rede" | "integracoes" | "mcps" | "ditado" | "conversa" | "orquestrador" | "automacao" | "editor" | "terminal" | "painel" | "atalhos" | "notificacoes" | "desempenho" | "sobre" | "bancada" | "tipos";
 type Secao = SecaoConfig;
 
 const TEMAS: { id: Tema; nome: string; cores: string[] }[] = [
@@ -52,7 +53,7 @@ function slug(s: string) {
 }
 
 export function Configuracoes({
-  inicial = "aparencia", tema, temas, recarregarTemas, setTema, esquema, irTipo, aoMudarEsquema, aoFechar, aoTrocarBancada, prefs, mudarPrefs, bancada, configCaminho, recarregarConfig,
+  inicial = "aparencia", tema, temas, recarregarTemas, setTema, esquema, irTipo, aoMudarEsquema, aoFechar, aoTrocarBancada, prefs, mudarPrefs, bancada, configCaminho, recarregarConfig, recuperacaoPendente = null, setRecuperacaoPendente,
 }: {
   inicial?: Secao;
   /** a bancada aberta (para as configurações dela) */
@@ -70,6 +71,8 @@ export function Configuracoes({
   setTema: (t: Tema) => void;
   aoFechar: () => void;
   aoTrocarBancada: () => void;
+  recuperacaoPendente?: ResultadoCriarRede | null;
+  setRecuperacaoPendente?: (r: ResultadoCriarRede | null) => void;
 }) {
   const [secao, setSecao] = useState<Secao>(inicial);
   const [busca, setBusca] = useState("");
@@ -78,8 +81,24 @@ export function Configuracoes({
   const [caminhoLocal, setCaminhoLocal] = useState<string | null>(configCaminho ?? null);
   const [recarregando, setRecarregando] = useState(false);
   const [erroToml, setErroToml] = useState<string | null>(null);
+  const [avisoFecharRecuperacao, setAvisoFecharRecuperacao] = useState(false);
   const buscaRef = useRef<HTMLInputElement>(null);
   const corpoRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    if (!recuperacaoPendente) setAvisoFecharRecuperacao(false);
+  }, [recuperacaoPendente]);
+
+  const tentarFechar = useCallback(() => {
+    if (recuperacaoPendente) {
+      setAvisoFecharRecuperacao(true);
+      setBusca("");
+      setSecao("rede");
+      avisar("Guarde sua Chave de Recuperação antes de fechar: marque a confirmação e clique em Concluir.");
+      return;
+    }
+    aoFechar();
+  }, [recuperacaoPendente, aoFechar]);
 
   const daBancada = inicial === "bancada" || inicial === "tipos";
   const escopo = daBancada ? "bancada" : "app";
@@ -110,12 +129,13 @@ export function Configuracoes({
         setBusca("");
         buscaRef.current?.focus();
       } else {
-        aoFechar();
+        e.preventDefault();
+        tentarFechar();
       }
     };
     window.addEventListener("keydown", f);
     return () => window.removeEventListener("keydown", f);
-  }, [aoFechar, busca]);
+  }, [tentarFechar, busca]);
 
   const irParaResultado = (r: ResultadoBuscaConfig) => {
     setBusca("");
@@ -166,7 +186,7 @@ export function Configuracoes({
       }
     }
     abrirArquivo(arq);
-    aoFechar();
+    tentarFechar();
   };
 
   const recarregarDoArquivo = async () => {
@@ -188,7 +208,7 @@ export function Configuracoes({
   };
 
   return (
-    <div className="modal-fundo" onMouseDown={(e) => e.target === e.currentTarget && aoFechar()}>
+    <div className="modal-fundo" onMouseDown={(e) => e.target === e.currentTarget && tentarFechar()}>
       <div className="modal config-modal">
         <nav className="config-nav">
           {daBancada ? (
@@ -203,6 +223,7 @@ export function Configuracoes({
               {item("aparencia", <Palette size={15} />, "Aparência")}
               {item("geral", <Languages size={15} />, "Geral")}
               {item("bancadas", <Package size={15} />, "Bancadas")}
+              {item("rede", <Network size={15} />, "Rede")}
               {item("integracoes", <Plug size={15} />, "Integrações")}
               {item("mcps", <Waypoints size={15} />, "MCPs dos agentes")}
               {item("conversa", <MessageSquare size={15} />, "Conversa")}
@@ -278,10 +299,20 @@ export function Configuracoes({
                 </button>
               </div>
             )}
-            <button type="button" className="btn-icone" onClick={aoFechar} title="Fechar (Esc)" aria-label="Fechar">
+            <button type="button" className="btn-icone" onClick={tentarFechar} title={recuperacaoPendente ? "Confirme a guarda da Chave de Recuperação antes de fechar" : "Fechar (Esc)"} aria-label="Fechar">
               <X size={17} />
             </button>
           </header>
+          {avisoFecharRecuperacao && recuperacaoPendente && (
+            <div className="config-erro-toml" role="alert">
+              <AlertTriangle size={16} />
+              <div className="config-erro-toml-texto">
+                <strong>Chave de Recuperação pendente de confirmação</strong>
+                <span>Marque &ldquo;Guardei esta chave fora deste computador&rdquo; e clique em Concluir antes de fechar as Configurações.</span>
+              </div>
+              <button type="button" className="btn-icone" title="Fechar aviso" onClick={() => setAvisoFecharRecuperacao(false)}><X size={14} /></button>
+            </div>
+          )}
           {erroToml && (
             <div className="config-erro-toml" role="alert">
               <AlertTriangle size={16} />
@@ -348,6 +379,12 @@ export function Configuracoes({
                   </>
                 )}
                 {secao === "bancadas" && <SecaoBancadas aoTrocar={aoTrocarBancada} aoAbrirConfig={abrirConfigToml} />}
+                {secao === "rede" && (
+                  <SecaoRede
+                    recuperacaoPendente={recuperacaoPendente}
+                    setRecuperacaoPendente={setRecuperacaoPendente}
+                  />
+                )}
                 {secao === "bancada" && bancada && <SecaoEstaBancada bancada={bancada} aoFechar={aoFechar} />}
                 {secao === "integracoes" && <><SecaoIntegracoes /><SecaoHooks /></>}
                 {secao === "mcps" && <McpsAgentes aoFechar={aoFechar} />}

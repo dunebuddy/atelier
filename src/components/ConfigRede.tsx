@@ -1,0 +1,1747 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  AlertTriangle,
+  Check,
+  Copy,
+  FolderGit2,
+  KeyRound,
+  Laptop,
+  Link2,
+  Network,
+  Pause,
+  Play,
+  QrCode,
+  Radio,
+  RefreshCw,
+  ShieldAlert,
+  ShieldBan,
+  ShieldCheck,
+  Smartphone,
+  Server,
+  UserPlus,
+  X,
+} from "lucide-react";
+import {
+  api,
+  type Bancada,
+  type ConflitoBancadaUi,
+  type DispositivoRedeUi,
+  type EscolhaConflitoBancada,
+  type EstadoDispositivo,
+  type EstadoRedeUi,
+  type EventoRedeTela,
+  type InterfaceRedeUi,
+  type PapelDispositivo,
+  type PendenteAprovacaoUi,
+  type ResultadoCriarRede,
+  type ResultadoIniciarPareamento,
+  type ResultadoRevogarDispositivo,
+  type SasClientePendenteUi,
+} from "../api";
+import { confirmar } from "../dialogo";
+import { avisar, falhou } from "../ui";
+import { Interruptor } from "./Automacao";
+import "../redeEstilos.css";
+
+function dataUriSvgSeguro(svg: string): string {
+  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+}
+
+function formatarContagem(expiraEmUnix: number, agoraUnix: number): string {
+  const rest = Math.max(0, expiraEmUnix - agoraUnix);
+  const min = Math.floor(rest / 60);
+  const seg = rest % 60;
+  return `${min}:${String(seg).padStart(2, "0")}`;
+}
+
+function formatarDataUnix(unixSegs: number | null): string {
+  if (!unixSegs) return "sem atestado";
+  return new Date(unixSegs * 1000).toLocaleDateString("pt-BR");
+}
+
+function validarPorta(valor: string): number | null {
+  const limpo = valor.trim();
+  if (!/^\d+$/.test(limpo)) return null;
+  const n = Number(limpo);
+  return Number.isInteger(n) && n >= 1024 && n <= 65535 ? n : null;
+}
+
+function infoBadgeRota(rota: string | null | undefined): { rotulo: string; cor: string } {
+  if (!rota) return { rotulo: "privada", cor: "cor-gray" };
+  const r = rota.toLowerCase();
+  if (r === "tailscale") return { rotulo: "Tailscale", cor: "cor-purple" };
+  if (r === "lan") return { rotulo: "LAN", cor: "cor-blue" };
+  if (r === "cgnat") return { rotulo: "CGNAT", cor: "cor-yellow" };
+  return { rotulo: rota, cor: "cor-gray" };
+}
+
+function rotuloRota(rota: string | null | undefined): string {
+  return infoBadgeRota(rota).rotulo;
+}
+
+function rotuloPapel(papel: PapelDispositivo): string {
+  switch (papel) {
+    case "par":
+      return "Par completo";
+    case "librarian":
+      return "Librarian";
+    case "companion":
+      return "Companion";
+  }
+}
+
+function infoStatusDispositivo(status: EstadoDispositivo): { rotulo: string; cor: string } {
+  switch (status) {
+    case "ativo":
+      return { rotulo: "ativo", cor: "green" };
+    case "revogado":
+      return { rotulo: "revogado", cor: "red" };
+    case "aposentado":
+      return { rotulo: "aposentado", cor: "gray" };
+    case "suspenso":
+      return { rotulo: "suspenso", cor: "orange" };
+  }
+}
+
+function rotuloOs(os: string): string {
+  if (!os) return "";
+  if (os === "linux") return "Linux";
+  if (os === "windows") return "Windows";
+  if (os === "android") return "Android";
+  if (os === "macos") return "macOS";
+  return os;
+}
+
+function rotuloPendencias(n: number): string {
+  return `${n} ${n === 1 ? "pendência" : "pendências"}`;
+}
+
+function IconeDispositivo({ papel }: { papel: PapelDispositivo }) {
+  if (papel === "companion") return <Smartphone size={15} />;
+  if (papel === "librarian") return <Server size={15} />;
+  return <Laptop size={15} />;
+}
+
+interface InterfaceItemExibicao {
+  nome: string;
+  ip: string;
+  rota: string;
+  padrao_selecionada: boolean;
+}
+
+const OPCOES_PAPEL_PAREAMENTO: { id: PapelDispositivo; nome: string; descricao: string }[] = [
+  {
+    id: "par",
+    nome: "Par completo",
+    descricao: "Sincroniza bancadas e cofre, pode administrar dispositivos",
+  },
+  {
+    id: "companion",
+    nome: "Companion",
+    descricao: "Acesso restrito às bancadas selecionadas, sem cofre",
+  },
+  {
+    id: "librarian",
+    nome: "Librarian",
+    descricao: "Nó de apoio e testemunha de vigência",
+  },
+];
+
+export function SecaoRede({
+  recuperacaoPendente,
+  setRecuperacaoPendente,
+}: {
+  recuperacaoPendente?: ResultadoCriarRede | null;
+  setRecuperacaoPendente?: (r: ResultadoCriarRede | null) => void;
+}) {
+  const [carregando, setCarregando] = useState(true);
+  const [indisponivel, setIndisponivel] = useState(false);
+  const [erroCarregar, setErroCarregar] = useState<string | null>(null);
+  const [estado, setEstado] = useState<EstadoRedeUi | null>(null);
+  const [interfaces, setInterfaces] = useState<InterfaceRedeUi[]>([]);
+  const [bancadasLocais, setBancadasLocais] = useState<Bancada[]>([]);
+
+  // Chave de Recuperação (elevada em App.tsx em RAM; fallback local apenas se usado isoladamente)
+  const [chaveLocal, setChaveLocal] = useState<ResultadoCriarRede | null>(null);
+  const chaveRecuperacao = setRecuperacaoPendente ? (recuperacaoPendente ?? null) : chaveLocal;
+  const setChaveRecuperacao = setRecuperacaoPendente ?? setChaveLocal;
+  const [guardouChave, setGuardouChave] = useState(false);
+  const [copiouChave, setCopiouChave] = useState(false);
+
+  // Fluxo inicial (estado === "desligada")
+  const [modoInicial, setModoInicial] = useState<"criar" | "entrar">("criar");
+  const [nick, setNick] = useState("");
+  const [portaCriar, setPortaCriar] = useState("7478");
+  const [ifacesCriar, setIfacesCriar] = useState<string[]>([]);
+  const [ifacesCriarTocadas, setIfacesCriarTocadas] = useState(false);
+  const [criando, setCriando] = useState(false);
+
+  // Fluxo Entrar em Rede Existente
+  const [modoEntrar, setModoEntrar] = useState<"qr" | "pake">("qr");
+  const [qrPayload, setQrPayload] = useState("");
+  const [enderecoPake, setEnderecoPake] = useState("");
+  const [codigoCurto, setCodigoCurto] = useState("");
+  const [nomeDispositivo, setNomeDispositivo] = useState("");
+  const [portaEntrar, setPortaEntrar] = useState("7478");
+  const [ifacesEntrar, setIfacesEntrar] = useState<string[]>([]);
+  const [ifacesEntrarTocadas, setIfacesEntrarTocadas] = useState(false);
+  const [entrando, setEntrando] = useState(false);
+
+  // Abertura de pareamento (escolha explícita de papel + segredos só da sessão local de abertura)
+  const [configurandoPareamento, setConfigurandoPareamento] = useState(false);
+  const [papelPareamento, setPapelPareamento] = useState<PapelDispositivo>("par");
+  const [bancadasAutorizadas, setBancadasAutorizadas] = useState<string[]>([]);
+  const [pareamentoSessao, setPareamentoSessao] = useState<ResultadoIniciarPareamento | null>(null);
+  const [aprovacaoLocal, setAprovacaoLocal] = useState<PendenteAprovacaoUi | null>(null);
+  const [sasClienteLocal, setSasClienteLocal] = useState<SasClientePendenteUi | null>(null);
+  const [erroPareamento, setErroPareamento] = useState<string | null>(null);
+  const [ocupadoPareamento, setOcupadoPareamento] = useState(false);
+  const [confirmandoSas, setConfirmandoSas] = useState(false);
+  const [agoraUnix, setAgoraUnix] = useState(() => Math.floor(Date.now() / 1000));
+
+  // Transporte (quando ativa / pausada)
+  const [portaCfg, setPortaCfg] = useState("7478");
+  const [ifacesCfg, setIfacesCfg] = useState<string[]>([]);
+  const [salvandoTransporte, setSalvandoTransporte] = useState(false);
+  const [alternandoEstado, setAlternandoEstado] = useState(false);
+  const [salvandoToggle, setSalvandoToggle] = useState<string | null>(null);
+
+  // Conflitos de bancada e revogação
+  const [resolvendoConflito, setResolvendoConflito] = useState<string | null>(null);
+  const [revogandoId, setRevogandoId] = useState<string | null>(null);
+  const [posRevogacao, setPosRevogacao] = useState<{ nome: string; resultado: ResultadoRevogarDispositivo } | null>(null);
+
+  const carregar = useCallback(async (silencioso = false) => {
+    if (!silencioso) {
+      setCarregando(true);
+      setErroCarregar(null);
+    }
+    try {
+      const [est, ifaces] = await Promise.all([api.redeEstado(), api.redeInterfaces()]);
+      if (est === null) {
+        setIndisponivel(true);
+        setErroCarregar(null);
+        setEstado(null);
+      } else {
+        setIndisponivel(false);
+        setErroCarregar(null);
+        setEstado(est);
+        setPortaCfg(String(est.porta || 7478));
+        setIfacesCfg(est.interfaces);
+        if (!est.pareamento.ativa) {
+          setPareamentoSessao(null);
+          setAprovacaoLocal(null);
+        }
+        if (!est.pareamento.sas_cliente_pendente) {
+          setSasClienteLocal(null);
+        }
+      }
+      if (ifaces !== null) {
+        setInterfaces(ifaces);
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setIndisponivel(false);
+      setErroCarregar(msg);
+      if (silencioso) falhou(e);
+    } finally {
+      if (!silencioso) setCarregando(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    carregar();
+    api
+      .bancadas()
+      .then((b) => setBancadasLocais(b.bancadas))
+      .catch(() => {});
+  }, [carregar]);
+
+  // Pré-seleciona apenas interfaces marcadas com `padrao_selecionada` (nunca CGNAT nem bridges docker/virbr)
+  useEffect(() => {
+    if (interfaces.length === 0) return;
+    const padroes = interfaces.filter((i) => i.padrao_selecionada).map((i) => i.ip);
+    if (!ifacesCriarTocadas && ifacesCriar.length === 0 && padroes.length > 0) {
+      setIfacesCriar(padroes);
+    }
+    if (!ifacesEntrarTocadas && ifacesEntrar.length === 0 && padroes.length > 0) {
+      setIfacesEntrar(padroes);
+    }
+  }, [interfaces, ifacesCriarTocadas, ifacesCriar.length, ifacesEntrarTocadas, ifacesEntrar.length]);
+
+  // Assina eventos reativos WebSocket { acao: "rede", ... } vindos do núcleo
+  useEffect(() => {
+    const aoEvento = (e: Event) => {
+      const ev = (e as CustomEvent<EventoRedeTela>).detail;
+      if (!ev || ev.acao !== "rede") return;
+
+      if (ev.evento === "pareamento_sas" && ev.sessao_id) {
+        setErroPareamento(null);
+        if (ev.lado === "cliente" && ev.sas) {
+          setSasClienteLocal({
+            sessao_id: ev.sessao_id,
+            sas: ev.sas,
+            papel: ev.papel ?? "par",
+          });
+        } else if (ev.lado === "servidor") {
+          setAprovacaoLocal({
+            sessao_id: ev.sessao_id,
+            metodo: ev.metodo ?? (ev.sas ? "pake" : "qr"),
+            sas: ev.sas ?? null,
+            candidato_nome: ev.candidato_nome ?? "Novo aparelho",
+            candidato_os: ev.candidato_os ?? "",
+            papel: ev.papel ?? "par",
+          });
+        }
+      } else if (ev.evento === "pareamento_concluido") {
+        setAprovacaoLocal(null);
+        setSasClienteLocal(null);
+        setPareamentoSessao(null);
+        setErroPareamento(null);
+        if (ev.lado === "servidor") {
+          avisar(`Aparelho pareado com sucesso: ${ev.nome ?? ev.device_id ?? "novo dispositivo"}.`);
+        } else {
+          const handle = ev.nick ? `@${ev.nick}${ev.tag ? `#${ev.tag}` : ""}` : "Rede Pessoal";
+          avisar(`Conectado à Rede Pessoal (${handle}).`);
+        }
+      } else if (ev.evento === "pareamento_erro") {
+        setAprovacaoLocal(null);
+        setSasClienteLocal(null);
+        if (ev.erro) setErroPareamento(ev.erro);
+      } else if (ev.evento === "pareamento_fechado") {
+        setAprovacaoLocal(null);
+        setPareamentoSessao(null);
+      }
+
+      carregar(true);
+    };
+    window.addEventListener("atelier:rede", aoEvento);
+    return () => window.removeEventListener("atelier:rede", aoEvento);
+  }, [carregar]);
+
+  // Contagem regressiva ao vivo do TTL de pareamento
+  const expiraPareamento = estado?.pareamento.expira_em ?? pareamentoSessao?.expira_em ?? null;
+  useEffect(() => {
+    if (!expiraPareamento) return;
+    setAgoraUnix(Math.floor(Date.now() / 1000));
+    const t = window.setInterval(() => {
+      const agora = Math.floor(Date.now() / 1000);
+      setAgoraUnix(agora);
+      if (agora > expiraPareamento) {
+        carregar(true);
+      }
+    }, 1000);
+    return () => window.clearInterval(t);
+  }, [expiraPareamento, carregar]);
+
+  const copiarTexto = async (texto: string, mensagem: string) => {
+    try {
+      await navigator.clipboard.writeText(texto);
+      avisar(mensagem);
+      return true;
+    } catch (e) {
+      falhou(e);
+      return false;
+    }
+  };
+
+  const dispositivoLocal = useMemo(() => {
+    if (!estado?.device_id) return null;
+    return estado.dispositivos.find((d) => d.device_id === estado.device_id) ?? null;
+  }, [estado]);
+
+  const localEhAdmin = useMemo(() => {
+    if (!dispositivoLocal) return false;
+    return dispositivoLocal.status === "ativo" && dispositivoLocal.capacidades.includes("admin");
+  }, [dispositivoLocal]);
+
+  const dispositivosOrdenados = useMemo(() => {
+    if (!estado) return [];
+    return [...estado.dispositivos].sort((a, b) => {
+      const aLocal = a.device_id === estado.device_id ? 0 : 1;
+      const bLocal = b.device_id === estado.device_id ? 0 : 1;
+      if (aLocal !== bLocal) return aLocal - bLocal;
+      const aAtivo = a.status === "ativo" ? 0 : 1;
+      const bAtivo = b.status === "ativo" ? 0 : 1;
+      if (aAtivo !== bAtivo) return aAtivo - bAtivo;
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      return a.nome.localeCompare(b.nome, "pt-BR");
+    });
+  }, [estado]);
+
+  const transporteMudou = useMemo(() => {
+    if (!estado) return false;
+    const portaNum = Number(portaCfg);
+    if (portaNum !== estado.porta) return true;
+    const a = [...ifacesCfg].sort().join(",");
+    const b = [...estado.interfaces].sort().join(",");
+    return a !== b;
+  }, [estado, portaCfg, ifacesCfg]);
+
+  // Todas as interfaces exibidas no transporte: as detectadas + quaisquer IPs já salvos fora da detecção atual
+  const interfacesParaTransporte = useMemo<InterfaceItemExibicao[]>(() => {
+    const mapa = new Map<string, InterfaceItemExibicao>();
+    for (const i of interfaces) mapa.set(i.ip, i);
+    for (const ip of ifacesCfg) {
+      if (!mapa.has(ip)) {
+        mapa.set(ip, { nome: "configurada (offline)", ip, rota: "privada", padrao_selecionada: false });
+      }
+    }
+    return [...mapa.values()];
+  }, [interfaces, ifacesCfg]);
+
+  const alternarLista = (item: string, lista: string[], setLista: (v: string[]) => void) => {
+    if (lista.includes(item)) setLista(lista.filter((x) => x !== item));
+    else setLista([...lista, item]);
+  };
+
+  // --- Ações ---
+
+  const criarRede = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const nickLimpo = nick.trim().replace(/^@+/, "");
+    if (!nickLimpo) {
+      falhou(new Error("Informe um apelido (@nick) para a sua Rede Pessoal."));
+      return;
+    }
+    const porta = validarPorta(portaCriar);
+    if (porta === null) {
+      falhou(new Error("Informe uma porta TCP válida entre 1024 e 65535."));
+      return;
+    }
+    setCriando(true);
+    try {
+      const res = await api.redeCriar({
+        nick: nickLimpo,
+        porta,
+        interfaces: ifacesCriar,
+      });
+      setChaveRecuperacao(res);
+      setGuardouChave(false);
+      setCopiouChave(false);
+      setNick("");
+      avisar(`Rede Pessoal @${res.nick}#${res.tag} criada.`);
+      await carregar(true);
+    } catch (err) {
+      falhou(err);
+    } finally {
+      setCriando(false);
+    }
+  };
+
+  const entrarNaRede = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErroPareamento(null);
+    const porta = validarPorta(portaEntrar);
+    if (porta === null) {
+      falhou(new Error("Informe uma porta TCP válida entre 1024 e 65535."));
+      return;
+    }
+    setEntrando(true);
+    try {
+      const nome = nomeDispositivo.trim() || undefined;
+      const res =
+        modoEntrar === "qr"
+          ? await api.redeEntrar({
+              qr_payload: qrPayload.trim(),
+              nome_dispositivo: nome,
+              interfaces: ifacesEntrar,
+              porta,
+            })
+          : await api.redeEntrar({
+              endereco: enderecoPake.trim(),
+              codigo_curto: codigoCurto.trim(),
+              nome_dispositivo: nome,
+              interfaces: ifacesEntrar,
+              porta,
+            });
+
+      if (res.status === "aguardando_sas") {
+        setSasClienteLocal({
+          sessao_id: res.sessao_id,
+          sas: res.sas,
+          papel: res.papel,
+        });
+      } else {
+        setQrPayload("");
+        setCodigoCurto("");
+        avisar(`Conectado à Rede Pessoal @${res.nick}#${res.tag}.`);
+      }
+      await carregar(true);
+    } catch (err) {
+      falhou(err);
+    } finally {
+      setEntrando(false);
+    }
+  };
+
+  const alternarPausa = async () => {
+    if (!estado) return;
+    setAlternandoEstado(true);
+    try {
+      if (estado.estado === "ativa") {
+        await api.redePausar();
+        setPareamentoSessao(null);
+        setAprovacaoLocal(null);
+        setConfigurandoPareamento(false);
+        avisar("Rede Pessoal pausada (Modo offline).");
+      } else {
+        await api.redeRetomar();
+        avisar("Rede Pessoal retomada.");
+      }
+      await carregar(true);
+    } catch (err) {
+      falhou(err);
+    } finally {
+      setAlternandoEstado(false);
+    }
+  };
+
+  const iniciarPareamento = async () => {
+    setErroPareamento(null);
+    setOcupadoPareamento(true);
+    try {
+      const dados = await api.redePareamentoIniciar({
+        papel_autorizado: papelPareamento,
+        bancadas_autorizadas: papelPareamento === "companion" ? bancadasAutorizadas : [],
+      });
+      setPareamentoSessao(dados);
+      setConfigurandoPareamento(false);
+      await carregar(true);
+    } catch (err) {
+      falhou(err);
+    } finally {
+      setOcupadoPareamento(false);
+    }
+  };
+
+  const cancelarPareamento = async () => {
+    setOcupadoPareamento(true);
+    try {
+      await api.redePareamentoCancelar();
+      setPareamentoSessao(null);
+      setAprovacaoLocal(null);
+      setErroPareamento(null);
+      await carregar(true);
+    } catch (err) {
+      falhou(err);
+    } finally {
+      setOcupadoPareamento(false);
+    }
+  };
+
+  const responderAprovacao = async (sessaoId: string, aceito: boolean, metodo: string) => {
+    setConfirmandoSas(true);
+    try {
+      await api.redePareamentoConfirmarSas(sessaoId, aceito);
+      setAprovacaoLocal(null);
+      setSasClienteLocal(null);
+      if (aceito) {
+        avisar(
+          metodo === "qr"
+            ? "Pedido via QR Code autorizado. Concluindo pareamento…"
+            : "Código de segurança confirmado. Concluindo pareamento…",
+        );
+      } else {
+        avisar("Pareamento recusado.");
+      }
+      await carregar(true);
+    } catch (err) {
+      falhou(err);
+    } finally {
+      setConfirmandoSas(false);
+    }
+  };
+
+  const salvarTransporte = async () => {
+    const porta = validarPorta(portaCfg);
+    if (porta === null) {
+      falhou(new Error("Informe uma porta TCP válida entre 1024 e 65535."));
+      return;
+    }
+    setSalvandoTransporte(true);
+    try {
+      await api.redeAtualizarConfig({
+        porta,
+        interfaces: ifacesCfg,
+      });
+      // Limpa qualquer QR/código curto local imediatamente para não exibir endereços/porta antigos
+      setPareamentoSessao(null);
+      setAprovacaoLocal(null);
+      avisar("Configurações de transporte atualizadas.");
+      await carregar(true);
+    } catch (err) {
+      falhou(err);
+    } finally {
+      setSalvandoTransporte(false);
+    }
+  };
+
+  const mudarDescobertaLan = async (ligado: boolean) => {
+    setSalvandoToggle("descoberta");
+    try {
+      await api.redeAtualizarConfig({ descoberta_lan: ligado });
+      await carregar(true);
+    } catch (err) {
+      falhou(err);
+    } finally {
+      setSalvandoToggle(null);
+    }
+  };
+
+  const mudarControleRemoto = async (bloqueado: boolean) => {
+    setSalvandoToggle("remoto");
+    try {
+      await api.redeAtualizarConfig({ controle_remoto_bloqueado: bloqueado });
+      avisar(bloqueado ? "Controle remoto bloqueado neste computador." : "Controle remoto liberado neste computador.");
+      await carregar(true);
+    } catch (err) {
+      falhou(err);
+    } finally {
+      setSalvandoToggle(null);
+    }
+  };
+
+  const resolverConflito = async (c: ConflitoBancadaUi, escolha: EscolhaConflitoBancada) => {
+    if (escolha === "arquivar_local") {
+      const avisoCofre = c.tem_cofre
+        ? "\n\nATENÇÃO: esta bancada local possui um cofre (cofre.db) vinculado ao caminho local. É recomendável fechá-la e verificar seus segredos antes de arquivar."
+        : "";
+      const ok = await confirmar(
+        `Arquivar a bancada local “${c.nome_local}” (${c.caminho_local}) e usar a bancada “${c.nome_rede}” da rede no lugar dela?${avisoCofre}`,
+        {
+          titulo: "Arquivar bancada local",
+          confirmar: "Arquivar e usar a da rede",
+          cancelar: "Cancelar",
+          perigo: true,
+        },
+      );
+      if (!ok) return;
+    }
+
+    setResolvendoConflito(c.bancada_id);
+    try {
+      const res = await api.redeResolverConflitoBancada({
+        bancada_id: c.bancada_id,
+        nome_rede: c.nome_rede,
+        escolha,
+      });
+      if (escolha === "pasta_separada") {
+        avisar(`Bancada da rede criada como “${res.nome_bancada}” em pasta separada.`);
+      } else {
+        avisar(
+          res.caminho_arquivado
+            ? `Bancada local arquivada em ${res.caminho_arquivado}. A bancada “${res.nome_bancada}” agora usa a da rede.`
+            : `Bancada “${res.nome_bancada}” vinculada à rede.`,
+        );
+      }
+      await carregar(true);
+    } catch (err) {
+      falhou(err);
+    } finally {
+      setResolvendoConflito(null);
+    }
+  };
+
+  const revogarDispositivo = async (d: DispositivoRedeUi) => {
+    const ok = await confirmar(
+      `Revogar o aparelho “${d.nome}” (${rotuloPapel(d.papel)}${d.os ? ` · ${rotuloOs(d.os)}` : ""})?\n\n` +
+        "Esta ação derruba imediatamente as conexões dele, anula atestados de vigência, invalida em cascata aparelhos delegados só por ele e rotaciona todas as chaves operacionais da rede.",
+      {
+        titulo: "Revogar dispositivo da Rede Pessoal",
+        confirmar: "Revogar dispositivo",
+        cancelar: "Cancelar",
+        perigo: true,
+      },
+    );
+    if (!ok) return;
+
+    setRevogandoId(d.device_id);
+    try {
+      const res = await api.redeRevogarDispositivo(d.device_id, "revogado pela interface");
+      setPosRevogacao({ nome: d.nome, resultado: res });
+      avisar(`Dispositivo “${d.nome}” revogado e chaves da rede rotacionadas.`);
+      await carregar(true);
+    } catch (err) {
+      falhou(err);
+    } finally {
+      setRevogandoId(null);
+    }
+  };
+
+  if (carregando) {
+    return (
+      <>
+        <h3>Rede Pessoal</h3>
+        <p className="dica">Verificando estado da Rede Pessoal…</p>
+      </>
+    );
+  }
+
+  if (indisponivel) {
+    return (
+      <>
+        <h3>Rede Pessoal</h3>
+        <div className="rede-alerta info">
+          <Network size={16} />
+          <div className="rede-alerta-corpo">
+            <strong>Rede Pessoal indisponível nesta compilação</strong>
+            <p>
+              O núcleo em execução não foi compilado com o módulo de Rede Pessoal (<code>feature &quot;rede&quot;</code>).
+              O atelier continua operando normalmente em modo local.
+            </p>
+          </div>
+        </div>
+      </>
+    );
+  }
+
+  if (!estado) {
+    return (
+      <>
+        <h3>Rede Pessoal</h3>
+        <div className="rede-alerta erro" role="alert">
+          <AlertTriangle size={18} />
+          <div className="rede-alerta-corpo">
+            <strong>Não foi possível consultar a Rede Pessoal</strong>
+            <p>{erroCarregar ?? "Falha de comunicação com o núcleo local do atelier."}</p>
+            <div className="rede-acoes">
+              <button type="button" className="btn" onClick={() => carregar()}>
+                <RefreshCw size={14} /> Tentar novamente
+              </button>
+            </div>
+          </div>
+        </div>
+      </>
+    );
+  }
+
+  const parEstado = estado.pareamento;
+  const janelaServidorAberta = estado.estado === "ativa" && parEstado.ativa;
+  const aprovacaoPendente: PendenteAprovacaoUi | null = parEstado.pendente_aprovacao ?? aprovacaoLocal;
+  const sasClienteAtivo: SasClientePendenteUi | null = parEstado.sas_cliente_pendente ?? sasClienteLocal;
+  const papelAtivoPareamento = parEstado.papel_autorizado ?? pareamentoSessao?.papel_autorizado ?? null;
+  const tentativasRestantes = parEstado.tentativas_restantes;
+  const enderecosPareamento = pareamentoSessao?.enderecos ?? [];
+
+  const portaCriarValida = validarPorta(portaCriar) !== null;
+  const portaEntrarValida = validarPorta(portaEntrar) !== null;
+  const portaCfgValida = validarPorta(portaCfg) !== null;
+
+  return (
+    <>
+      <h3>Rede Pessoal</h3>
+      <p className="dica">
+        Sincronização P2P criptografada ponta a ponta entre seus computadores, exclusivamente em rede privada (LAN ou Tailscale).
+        Sempre desligada por padrão até você ativar.
+      </p>
+
+      {/* Banner de erro ao atualizar em segundo plano */}
+      {erroCarregar && (
+        <div className="rede-alerta erro" role="alert">
+          <AlertTriangle size={16} />
+          <div className="rede-alerta-corpo">
+            <strong>Falha ao atualizar o estado da rede</strong>
+            <p>{erroCarregar}</p>
+            <div className="rede-acoes">
+              <button type="button" className="btn" onClick={() => carregar()}>
+                <RefreshCw size={14} /> Tentar novamente
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Sinal de atenção de segurança (ex.: tentativa de acesso de dispositivo revogado ou conflito crítico) */}
+      {estado.sinal_atencao && (
+        <div className="rede-alerta erro" role="alert">
+          <ShieldAlert size={18} />
+          <div className="rede-alerta-corpo">
+            <strong>Atenção na Rede Pessoal</strong>
+            <p>
+              {estado.motivo_atencao ??
+                "Foi detectada uma tentativa de acesso rejeitada ou condição de segurança que requer verificação."}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Cartão de Chave de Recuperação — exibição única obrigatória após criar a Rede Pessoal */}
+      {chaveRecuperacao && (
+        <div className="rede-recuperacao" role="region" aria-label="Chave de Recuperação da Rede Pessoal">
+          <div className="rede-recuperacao-cab">
+            <KeyRound size={18} />
+            <strong>Guarde sua Chave de Recuperação agora (exibição única)</strong>
+          </div>
+          {chaveRecuperacao.aviso && (
+            <div className="rede-alerta aviso" role="alert" style={{ marginBottom: 0 }}>
+              <AlertTriangle size={16} />
+              <div className="rede-alerta-corpo">
+                <strong>Rede criada e chave gerada, mas a escuta de rede precisa de ajuste</strong>
+                <p>{chaveRecuperacao.aviso}</p>
+              </div>
+            </div>
+          )}
+          <p className="dica" style={{ margin: 0 }}>
+            Esta chave deriva a raiz offline da sua Rede Pessoal (<code>@{chaveRecuperacao.nick}#{chaveRecuperacao.tag}</code>).
+            Ela <strong>nunca é gravada em disco</strong> nem poderá ser exibida novamente depois que você fechar este cartão.
+            Anote em papel ou guarde num cofre externo seguro.
+          </p>
+          <div className="rede-chave-caixa">
+            <span className="rede-chave-codigo">{chaveRecuperacao.codigo_recuperacao}</span>
+            <button
+              type="button"
+              className="btn"
+              onClick={async () => {
+                const ok = await copiarTexto(chaveRecuperacao.codigo_recuperacao, "Chave de Recuperação copiada.");
+                if (ok) setCopiouChave(true);
+              }}
+            >
+              {copiouChave ? <Check size={14} /> : <Copy size={14} />}
+              {copiouChave ? "Copiada" : "Copiar chave"}
+            </button>
+          </div>
+          <label className="rede-confirmar-guarda">
+            <input
+              type="checkbox"
+              checked={guardouChave}
+              onChange={(e) => setGuardouChave(e.target.checked)}
+            />
+            Guardei esta chave fora deste computador
+          </label>
+          <div className="rede-acoes">
+            <button
+              type="button"
+              className="btn primario"
+              disabled={!guardouChave}
+              onClick={() => {
+                setChaveRecuperacao(null);
+                setGuardouChave(false);
+                setCopiouChave(false);
+              }}
+            >
+              <Check size={14} /> Concluir
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Alerta explícito de conflitos de bancadas pré-existentes (nunca merge cego) */}
+      {estado.conflitos_bancada.length > 0 && (
+        <div className="rede-alerta aviso" role="alert">
+          <FolderGit2 size={18} />
+          <div className="rede-alerta-corpo">
+            <strong>Conflito de bancadas pré-existentes</strong>
+            <p>
+              Este computador já possui bancadas locais com o mesmo nome de bancadas da rede. O atelier nunca faz
+              mesclagem automática — escolha o destino de cada bancada abaixo:
+            </p>
+            {estado.conflitos_bancada.map((c) => {
+              const ocupado = resolvendoConflito === c.bancada_id;
+              return (
+                <div key={c.bancada_id} className="rede-conflito-item">
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <strong>{c.nome_local}</strong>
+                    <span className="tag cor-yellow">colide com “{c.nome_rede}” na rede</span>
+                    {c.tem_cofre && <span className="tag cor-red">possui cofre.db</span>}
+                  </div>
+                  <div className="rede-conflito-caminho">{c.caminho_local}</div>
+                  <div className="rede-acoes">
+                    <button
+                      type="button"
+                      className="btn primario"
+                      disabled={ocupado}
+                      onClick={() => resolverConflito(c, "pasta_separada")}
+                    >
+                      Manter em pasta separada
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={ocupado}
+                      onClick={() => resolverConflito(c, "arquivar_local")}
+                    >
+                      Arquivar bancada local e usar a da rede
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Alerta pós-revogação listando os nomes dos segredos do cofre para rotação nos serviços de origem */}
+      {posRevogacao && (
+        <div className="rede-alerta aviso" role="alert">
+          <ShieldAlert size={18} />
+          <div className="rede-alerta-corpo">
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <strong>Aparelho “{posRevogacao.nome}” revogado — atenção aos segredos do cofre</strong>
+              <button
+                type="button"
+                className="btn-icone mini"
+                title="Fechar aviso"
+                aria-label="Fechar aviso"
+                onClick={() => setPosRevogacao(null)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <p>
+              As chaves operacionais da rede foram rotacionadas e novas conexões deste aparelho serão rejeitadas.
+              {posRevogacao.resultado.revogados_em_cascata.length > 0 &&
+                ` Também foram invalidados em cascata ${posRevogacao.resultado.revogados_em_cascata.length} dispositivo(s) delegados exclusivamente por ele.`}
+            </p>
+            {posRevogacao.resultado.segredos_para_trocar.length > 0 ? (
+              <>
+                <p>
+                  Como dados já baixados antes da revogação podem ter ficado em disco naquele aparelho, recomenda-se
+                  trocar nos serviços de origem os seguintes segredos do cofre:
+                </p>
+                <ul className="rede-segredos-lista">
+                  {posRevogacao.resultado.segredos_para_trocar.map((grupo) => (
+                    <li key={grupo.bancada_id ?? grupo.bancada}>
+                      <strong>{grupo.bancada}:</strong> {grupo.nomes.join(", ")}
+                    </li>
+                  ))}
+                </ul>
+              </>
+            ) : (
+              <p>Nenhum segredo local do cofre foi encontrado nas bancadas deste computador.</p>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Alerta de chaveiro nativo indisponível (sem fallback em arquivo) */}
+      {!estado.chaveiro_ok && (
+        <div className="rede-alerta erro" role="alert">
+          <AlertTriangle size={18} />
+          <div className="rede-alerta-corpo">
+            <strong>Chaveiro nativo do sistema indisponível</strong>
+            <p>
+              {estado.chaveiro_erro ??
+                "Não foi possível acessar o chaveiro nativo do sistema operacional (Secret Service no Linux / Gerenciador de Credenciais no Windows)."}
+            </p>
+            <p>
+              Por segurança, o atelier <strong>nunca</strong> grava chaves de rede em arquivos soltos no disco. Desbloqueie
+              ou habilite o chaveiro do sistema e tente novamente.
+            </p>
+            <div className="rede-acoes">
+              <button type="button" className="btn" onClick={() => carregar()}>
+                <RefreshCw size={14} /> Verificar novamente
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== ESTADO DESLIGADA ==================== */}
+      {estado.estado === "desligada" && (
+        <>
+          {/* Cartão SAS pendente no lado cliente (sobrevive à remontagem da tela) */}
+          {sasClienteAtivo && (
+            <div className="rede-sas-cartao" style={{ marginBottom: 14 }} role="alertdialog" aria-label="Conferência SAS">
+              <strong>Confira o código de segurança (SAS) nas duas telas</strong>
+              <div className="rede-meta">
+                Papel autorizado pelo administrador:{" "}
+                <span className="selo cor-blue">{rotuloPapel(sasClienteAtivo.papel)}</span>
+              </div>
+              <p className="dica" style={{ margin: 0, color: "var(--texto)" }}>
+                Verifique se os 6 dígitos abaixo são <strong>exatamente iguais</strong> aos exibidos no outro computador
+                antes de confirmar:
+              </p>
+              <div className="rede-sas-digitos">{sasClienteAtivo.sas}</div>
+              <div className="rede-acoes">
+                <button
+                  type="button"
+                  className="btn primario"
+                  disabled={confirmandoSas}
+                  onClick={() => responderAprovacao(sasClienteAtivo.sessao_id, true, "pake")}
+                >
+                  <Check size={14} /> Confirmar (batem)
+                </button>
+                <button
+                  type="button"
+                  className="btn perigo"
+                  disabled={confirmandoSas}
+                  onClick={() => responderAprovacao(sasClienteAtivo.sessao_id, false, "pake")}
+                >
+                  <X size={14} /> Recusar (não batem)
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="rede-abas" role="tablist" aria-label="Ativar Rede Pessoal">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={modoInicial === "criar"}
+              className={`rede-aba${modoInicial === "criar" ? " ativa" : ""}`}
+              onClick={() => setModoInicial("criar")}
+            >
+              <ShieldCheck size={14} /> Criar Rede Pessoal
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={modoInicial === "entrar"}
+              className={`rede-aba${modoInicial === "entrar" ? " ativa" : ""}`}
+              onClick={() => setModoInicial("entrar")}
+            >
+              <UserPlus size={14} /> Entrar em Rede Existente
+            </button>
+          </div>
+
+          {modoInicial === "criar" ? (
+            <div className="auto-bloco">
+              <div className="auto-cabeca">
+                <ShieldCheck size={16} />
+                <strong>Criar Rede Pessoal</strong>
+              </div>
+              <p className="dica">
+                Cria sua identidade criptográfica neste computador e exibe a Chave de Recuperação uma única vez.
+                A escuta ocorre somente nas interfaces privadas selecionadas — nunca em <code>0.0.0.0</code>.
+              </p>
+
+              <form className="rede-form" onSubmit={criarRede}>
+                <div className="rede-grade-2">
+                  <label className="rede-campo">
+                    <span>Apelido (@nick)</span>
+                    <input
+                      className="campo"
+                      placeholder="Ex.: paulo"
+                      value={nick}
+                      disabled={!estado.chaveiro_ok || criando}
+                      onChange={(e) => setNick(e.target.value)}
+                    />
+                  </label>
+                  <label className="rede-campo">
+                    <span>Porta TCP</span>
+                    <input
+                      type="number"
+                      min={1024}
+                      max={65535}
+                      className="campo mono"
+                      value={portaCriar}
+                      disabled={!estado.chaveiro_ok || criando}
+                      onChange={(e) => setPortaCriar(e.target.value)}
+                    />
+                  </label>
+                </div>
+                {!portaCriarValida && (
+                  <p className="dica" style={{ margin: 0, color: "var(--t-red)" }}>
+                    Informe uma porta TCP válida entre 1024 e 65535.
+                  </p>
+                )}
+
+                <div className="rede-campo">
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <span>Interfaces privadas / Tailscale para escuta</span>
+                    <button
+                      type="button"
+                      className="btn-icone mini"
+                      title="Recarregar interfaces de rede"
+                      aria-label="Recarregar interfaces de rede"
+                      onClick={() => carregar(true)}
+                    >
+                      <RefreshCw size={13} />
+                    </button>
+                  </div>
+                  {interfaces.length > 0 ? (
+                    <div className="rede-interfaces">
+                      {interfaces.map((iface) => {
+                        const marcada = ifacesCriar.includes(iface.ip);
+                        const badge = infoBadgeRota(iface.rota);
+                        return (
+                          <label
+                            key={`${iface.nome}-${iface.ip}`}
+                            className={`rede-interface-item${marcada ? " marcada" : ""}`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={marcada}
+                              disabled={!estado.chaveiro_ok || criando}
+                              onChange={() => {
+                                setIfacesCriarTocadas(true);
+                                alternarLista(iface.ip, ifacesCriar, setIfacesCriar);
+                              }}
+                            />
+                            <div className="rede-interface-info">
+                              <span className="rede-interface-ip">{iface.ip}</span>
+                              <span className="rede-interface-nome">{iface.nome}</span>
+                              <span className={`selo ${badge.cor}`}>{badge.rotulo}</span>
+                            </div>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p className="dica" style={{ margin: "4px 0 0" }}>
+                      Nenhuma interface privada (LAN ou Tailscale) detectada agora. Conecte-se a uma rede privada ou
+                      Tailscale e atualize.
+                    </p>
+                  )}
+                </div>
+
+                <div className="rede-acoes">
+                  <button
+                    type="submit"
+                    className="btn primario"
+                    disabled={!estado.chaveiro_ok || criando || !nick.trim() || !portaCriarValida}
+                  >
+                    <Network size={14} /> {criando ? "Criando Rede Pessoal…" : "Criar Rede Pessoal"}
+                  </button>
+                </div>
+              </form>
+            </div>
+          ) : (
+            <div className="auto-bloco">
+              <div className="auto-cabeca">
+                <UserPlus size={16} />
+                <strong>Entrar em Rede Existente</strong>
+              </div>
+              <p className="dica">
+                No computador que já está na Rede Pessoal, abra <b>Configurações → Rede → Parear novo aparelho</b> e escolha
+                um dos métodos abaixo:
+              </p>
+
+              {erroPareamento && (
+                <div className="rede-alerta erro" role="alert">
+                  <AlertTriangle size={16} />
+                  <div className="rede-alerta-corpo">
+                    <strong>Falha no pareamento</strong>
+                    <p>{erroPareamento}</p>
+                  </div>
+                </div>
+              )}
+
+              <div className="rede-abas">
+                <button
+                  type="button"
+                  className={`rede-aba${modoEntrar === "qr" ? " ativa" : ""}`}
+                  onClick={() => setModoEntrar("qr")}
+                >
+                  <QrCode size={14} /> Via QR Code
+                </button>
+                <button
+                  type="button"
+                  className={`rede-aba${modoEntrar === "pake" ? " ativa" : ""}`}
+                  onClick={() => setModoEntrar("pake")}
+                >
+                  <Link2 size={14} /> Via código curto (PAKE)
+                </button>
+              </div>
+
+              <form className="rede-form" onSubmit={entrarNaRede}>
+                {modoEntrar === "qr" ? (
+                  <label className="rede-campo">
+                    <span>Payload do QR Code</span>
+                    <textarea
+                      className="campo rede-textarea"
+                      placeholder="Cole aqui o texto/JSON do QR Code gerado no outro aparelho…"
+                      value={qrPayload}
+                      disabled={!estado.chaveiro_ok || entrando}
+                      onChange={(e) => setQrPayload(e.target.value)}
+                    />
+                  </label>
+                ) : (
+                  <>
+                    <label className="rede-campo">
+                      <span>Endereço do outro computador (IP:porta)</span>
+                      <input
+                        className="campo mono"
+                        placeholder="Ex.: 192.168.1.25:7478 ou 100.64.0.10:7478"
+                        value={enderecoPake}
+                        disabled={!estado.chaveiro_ok || entrando}
+                        onChange={(e) => setEnderecoPake(e.target.value)}
+                      />
+                    </label>
+                    <label className="rede-campo">
+                      <span>Código curto temporário</span>
+                      <input
+                        className="campo mono"
+                        placeholder="XXX-XXX-XXX"
+                        value={codigoCurto}
+                        disabled={!estado.chaveiro_ok || entrando}
+                        onChange={(e) => setCodigoCurto(e.target.value)}
+                      />
+                    </label>
+                  </>
+                )}
+
+                <div className="rede-grade-2">
+                  <label className="rede-campo">
+                    <span>Nome deste aparelho (opcional)</span>
+                    <input
+                      className="campo"
+                      placeholder={estado.device_nome ?? "Ex.: Notebook Windows, Desktop Escritório"}
+                      value={nomeDispositivo}
+                      disabled={!estado.chaveiro_ok || entrando}
+                      onChange={(e) => setNomeDispositivo(e.target.value)}
+                    />
+                  </label>
+                  <label className="rede-campo">
+                    <span>Porta TCP local</span>
+                    <input
+                      type="number"
+                      min={1024}
+                      max={65535}
+                      className="campo mono"
+                      value={portaEntrar}
+                      disabled={!estado.chaveiro_ok || entrando}
+                      onChange={(e) => setPortaEntrar(e.target.value)}
+                    />
+                  </label>
+                </div>
+                {!portaEntrarValida && (
+                  <p className="dica" style={{ margin: 0, color: "var(--t-red)" }}>
+                    Informe uma porta TCP válida entre 1024 e 65535.
+                  </p>
+                )}
+
+                <div className="rede-campo">
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <span>Interfaces privadas / Tailscale deste computador</span>
+                    <button
+                      type="button"
+                      className="btn-icone mini"
+                      title="Recarregar interfaces de rede"
+                      aria-label="Recarregar interfaces de rede"
+                      onClick={() => carregar(true)}
+                    >
+                      <RefreshCw size={13} />
+                    </button>
+                  </div>
+                  {interfaces.length > 0 ? (
+                    <div className="rede-interfaces">
+                      {interfaces.map((iface) => {
+                        const marcada = ifacesEntrar.includes(iface.ip);
+                        const badge = infoBadgeRota(iface.rota);
+                        return (
+                          <label
+                            key={`entrar-${iface.nome}-${iface.ip}`}
+                            className={`rede-interface-item${marcada ? " marcada" : ""}`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={marcada}
+                              disabled={!estado.chaveiro_ok || entrando}
+                              onChange={() => {
+                                setIfacesEntrarTocadas(true);
+                                alternarLista(iface.ip, ifacesEntrar, setIfacesEntrar);
+                              }}
+                            />
+                            <div className="rede-interface-info">
+                              <span className="rede-interface-ip">{iface.ip}</span>
+                              <span className="rede-interface-nome">{iface.nome}</span>
+                              <span className={`selo ${badge.cor}`}>{badge.rotulo}</span>
+                            </div>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p className="dica" style={{ margin: "4px 0 0" }}>
+                      Nenhuma interface privada detectada no momento.
+                    </p>
+                  )}
+                </div>
+
+                <div className="rede-acoes">
+                  <button
+                    type="submit"
+                    className="btn primario"
+                    disabled={
+                      !estado.chaveiro_ok ||
+                      entrando ||
+                      !portaEntrarValida ||
+                      (modoEntrar === "qr" ? !qrPayload.trim() : !enderecoPake.trim() || !codigoCurto.trim())
+                    }
+                  >
+                    <UserPlus size={14} />{" "}
+                    {entrando
+                      ? "Conectando…"
+                      : modoEntrar === "qr"
+                        ? "Entrar via QR Code"
+                        : "Conectar e gerar código SAS"}
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+        </>
+      )}
+
+      {/* ==================== ESTADO ATIVA OU PAUSADA ==================== */}
+      {estado.estado !== "desligada" && (
+        <>
+          {/* Cabeçalho com identidade, estado e ações principais */}
+          <div className={`rede-cabeca ${estado.estado}`}>
+            <div className="rede-identidade">
+              <div className="rede-identidade-linha">
+                <span className="rede-handle">
+                  @{estado.nick ?? "rede"}
+                  {estado.tag && <span className="rede-handle-tag">#{estado.tag}</span>}
+                </span>
+                {estado.estado === "ativa" ? (
+                  <span className="tag cor-green">✓ Rede ativa</span>
+                ) : (
+                  <span className="tag cor-yellow">
+                    ⏸ Rede pausada · {rotuloPendencias(estado.pendencias_sync)}
+                  </span>
+                )}
+              </div>
+              <div className="rede-meta">
+                <span>
+                  Este aparelho: <strong>{estado.device_nome ?? "Local"}</strong> ({rotuloOs(estado.os)})
+                </span>
+                <span>· Porta {estado.porta}</span>
+                {estado.controle_remoto_bloqueado && (
+                  <span className="selo cor-red">controle remoto bloqueado</span>
+                )}
+              </div>
+            </div>
+
+            <div className="rede-acoes">
+              <button
+                type="button"
+                className="btn"
+                disabled={alternandoEstado}
+                onClick={alternarPausa}
+              >
+                {estado.estado === "ativa" ? (
+                  <>
+                    <Pause size={14} /> Pausar rede
+                  </>
+                ) : (
+                  <>
+                    <Play size={14} /> Retomar rede
+                  </>
+                )}
+              </button>
+              {estado.estado === "ativa" && localEhAdmin && !janelaServidorAberta && (
+                <button
+                  type="button"
+                  className="btn primario"
+                  disabled={ocupadoPareamento}
+                  onClick={() => setConfigurandoPareamento((v) => !v)}
+                >
+                  <UserPlus size={14} /> {configurandoPareamento ? "Fechar opções" : "Parear novo aparelho"}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Seletor explícito de papel antes de abrir a janela de pareamento */}
+          {estado.estado === "ativa" && localEhAdmin && !janelaServidorAberta && configurandoPareamento && (
+            <div className="rede-pareamento">
+              <div className="auto-cabeca">
+                <UserPlus size={16} />
+                <strong>Abrir pareamento — escolha o papel do novo dispositivo</strong>
+              </div>
+              <p className="dica" style={{ margin: 0 }}>
+                O papel escolhido aqui é fixado pelo administrador: o novo dispositivo não pode solicitar privilégios maiores.
+              </p>
+
+              <div className="rede-papeis" role="radiogroup" aria-label="Papel do novo dispositivo">
+                {OPCOES_PAPEL_PAREAMENTO.map((op) => (
+                  <label
+                    key={op.id}
+                    className={`rede-papel-opcao${papelPareamento === op.id ? " ativo" : ""}`}
+                  >
+                    <input
+                      type="radio"
+                      name="papel-pareamento"
+                      checked={papelPareamento === op.id}
+                      onChange={() => setPapelPareamento(op.id)}
+                    />
+                    <div className="rede-papel-texto">
+                      <strong>{op.nome}</strong>
+                      <small>{op.descricao}</small>
+                    </div>
+                  </label>
+                ))}
+              </div>
+
+              {papelPareamento === "companion" && bancadasLocais.length > 0 && (
+                <div className="rede-campo">
+                  <span>Bancadas autorizadas para este Companion</span>
+                  <div className="rede-bancadas-lista">
+                    {bancadasLocais.map((b) => {
+                      const marcada = bancadasAutorizadas.includes(b.nome);
+                      return (
+                        <label
+                          key={b.caminho}
+                          className={`rede-bancada-chip${marcada ? " marcada" : ""}`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={marcada}
+                            onChange={() => alternarLista(b.nome, bancadasAutorizadas, setBancadasAutorizadas)}
+                          />
+                          {b.nome}
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="rede-acoes">
+                <button
+                  type="button"
+                  className="btn primario"
+                  disabled={ocupadoPareamento}
+                  onClick={iniciarPareamento}
+                >
+                  <QrCode size={14} /> {ocupadoPareamento ? "Abrindo…" : "Abrir pareamento"}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={ocupadoPareamento}
+                  onClick={() => setConfigurandoPareamento(false)}
+                >
+                  Cancelar
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Painel de pareamento ativo (janela aberta no dispositivo confiável) */}
+          {janelaServidorAberta && (
+            <div className="rede-pareamento">
+              <div className="auto-cabeca">
+                <QrCode size={16} />
+                <strong>Pareamento aberto</strong>
+                {papelAtivoPareamento && (
+                  <span className="tag cor-purple">{rotuloPapel(papelAtivoPareamento)}</span>
+                )}
+                {expiraPareamento && (
+                  <span className="tag cor-blue">
+                    expira em {formatarContagem(expiraPareamento, agoraUnix)}
+                  </span>
+                )}
+                <span className="tag cor-gray">
+                  {tentativasRestantes} {tentativasRestantes === 1 ? "tentativa restante" : "tentativas restantes"}
+                </span>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={ocupadoPareamento}
+                  onClick={cancelarPareamento}
+                >
+                  <X size={14} /> Cancelar
+                </button>
+              </div>
+
+              {erroPareamento && (
+                <div className="rede-alerta erro" role="alert" style={{ marginBottom: 0 }}>
+                  <AlertTriangle size={16} />
+                  <div className="rede-alerta-corpo">
+                    <strong>Tentativa de pareamento recusada</strong>
+                    <p>{erroPareamento}</p>
+                  </div>
+                </div>
+              )}
+
+              {/* Cartão de aprovação humana obrigatória — funciona para PAKE (com SAS) e QR Code */}
+              {aprovacaoPendente && (
+                <div className="rede-sas-cartao" role="alertdialog" aria-label="Aprovar novo aparelho">
+                  <strong>
+                    {aprovacaoPendente.metodo === "qr"
+                      ? "Pedido via QR Code aguardando sua aprovação"
+                      : "Novo aparelho aguardando aprovação — confira o SAS de 6 dígitos"}
+                  </strong>
+                  <div className="rede-meta">
+                    <span>
+                      Aparelho candidato: <strong>{aprovacaoPendente.candidato_nome || "Desconhecido"}</strong>
+                      {aprovacaoPendente.candidato_os && ` (${rotuloOs(aprovacaoPendente.candidato_os)})`}
+                    </span>
+                    <span className="selo cor-purple">{rotuloPapel(aprovacaoPendente.papel)}</span>
+                    <span className="selo cor-blue">
+                      {aprovacaoPendente.metodo === "qr" ? "QR Code" : "PAKE"}
+                    </span>
+                  </div>
+                  {aprovacaoPendente.metodo === "qr" ? (
+                    <p className="dica" style={{ margin: 0, color: "var(--texto)" }}>
+                      Confirme apenas se você acabou de escanear ou colar o QR Code no aparelho acima.
+                    </p>
+                  ) : (
+                    <>
+                      <p className="dica" style={{ margin: 0, color: "var(--texto)" }}>
+                        Só clique em <b>Confirmar e autorizar</b> se os 6 dígitos abaixo forem idênticos aos exibidos no novo computador:
+                      </p>
+                      {aprovacaoPendente.sas && (
+                        <div className="rede-sas-digitos">{aprovacaoPendente.sas}</div>
+                      )}
+                    </>
+                  )}
+                  <div className="rede-acoes">
+                    <button
+                      type="button"
+                      className="btn primario"
+                      disabled={confirmandoSas}
+                      onClick={() => responderAprovacao(aprovacaoPendente.sessao_id, true, aprovacaoPendente.metodo)}
+                    >
+                      <Check size={14} /> Confirmar e autorizar
+                    </button>
+                    <button
+                      type="button"
+                      className="btn perigo"
+                      disabled={confirmandoSas}
+                      onClick={() => responderAprovacao(aprovacaoPendente.sessao_id, false, aprovacaoPendente.metodo)}
+                    >
+                      <X size={14} /> Recusar
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {pareamentoSessao ? (
+                <div className="rede-pareamento-corpo">
+                  {pareamentoSessao.qr_svg && (
+                    <div className="rede-qr-quadro">
+                      <img src={dataUriSvgSeguro(pareamentoSessao.qr_svg)} alt="QR Code de pareamento" />
+                    </div>
+                  )}
+
+                  <div className="rede-pareamento-detalhes">
+                    {pareamentoSessao.codigo_curto && (
+                      <div>
+                        <div className="rede-meta" style={{ marginBottom: 4 }}>Código curto (PAKE)</div>
+                        <div className="rede-acoes">
+                          <span className="rede-codigo-curto">{pareamentoSessao.codigo_curto}</span>
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() => copiarTexto(pareamentoSessao.codigo_curto, "Código curto copiado.")}
+                          >
+                            <Copy size={14} /> Copiar código
+                          </button>
+                          {pareamentoSessao.qr_payload && (
+                            <button
+                              type="button"
+                              className="btn"
+                              onClick={() => copiarTexto(pareamentoSessao.qr_payload, "Payload do QR Code copiado.")}
+                            >
+                              <Copy size={14} /> Copiar payload QR
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {enderecosPareamento.length > 0 && (
+                      <div>
+                        <div className="rede-meta" style={{ marginBottom: 4 }}>Endereços candidatos</div>
+                        <div className="rede-enderecos">
+                          {enderecosPareamento.map((end) => (
+                            <button
+                              key={end}
+                              type="button"
+                              className="rede-endereco-chip"
+                              title="Clique para copiar o endereço"
+                              onClick={() => copiarTexto(end, `Endereço ${end} copiado.`)}
+                            >
+                              {end} <Copy size={11} />
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {pareamentoSessao.fingerprint_sha256 && (
+                      <div className="rede-meta">
+                        <span>Impressão digital TLS:</span>
+                        <code>
+                          {pareamentoSessao.fingerprint_sha256.slice(0, 16)}…{pareamentoSessao.fingerprint_sha256.slice(-8)}
+                        </code>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <p className="dica" style={{ margin: 0 }}>
+                  Janela de pareamento ativa em segundo plano. Por segurança, o QR Code e o código curto só são exibidos
+                  no momento da abertura — se precisar vê-los novamente, cancele e abra um novo pareamento.
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* Configurações de transporte e segurança */}
+          <h4>Transporte e segurança</h4>
+          <div className="auto-bloco">
+            <div className="auto-cabeca">
+              <Network size={16} />
+              <strong>Interfaces privadas e porta TCP</strong>
+              <button
+                type="button"
+                className="btn-icone mini"
+                title="Recarregar interfaces de rede"
+                aria-label="Recarregar interfaces de rede"
+                onClick={() => carregar(true)}
+              >
+                <RefreshCw size={13} />
+              </button>
+            </div>
+            <p className="dica">
+              O atelier vincula apenas às interfaces privadas/Tailscale marcadas abaixo (nunca em <code>0.0.0.0</code>).
+            </p>
+
+            <div className="rede-form" style={{ maxWidth: "100%" }}>
+              <div className="rede-interfaces">
+                {interfacesParaTransporte.map((iface) => {
+                  const marcada = ifacesCfg.includes(iface.ip);
+                  const badge = infoBadgeRota(iface.rota);
+                  return (
+                    <label
+                      key={`${iface.nome}-${iface.ip}`}
+                      className={`rede-interface-item${marcada ? " marcada" : ""}`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={marcada}
+                        disabled={salvandoTransporte}
+                        onChange={() => alternarLista(iface.ip, ifacesCfg, setIfacesCfg)}
+                      />
+                      <div className="rede-interface-info">
+                        <span className="rede-interface-ip">{iface.ip}</span>
+                        <span className="rede-interface-nome">{iface.nome}</span>
+                        <span className={`selo ${badge.cor}`}>{badge.rotulo}</span>
+                      </div>
+                    </label>
+                  );
+                })}
+                {interfacesParaTransporte.length === 0 && (
+                  <p className="dica" style={{ margin: 0 }}>
+                    Nenhuma interface privada detectada no momento.
+                  </p>
+                )}
+              </div>
+
+              <div className="rede-acoes">
+                <label className="auto-campos" style={{ margin: 0 }}>
+                  Porta TCP
+                  <input
+                    type="number"
+                    min={1024}
+                    max={65535}
+                    className="mono"
+                    style={{ width: 92 }}
+                    value={portaCfg}
+                    disabled={salvandoTransporte}
+                    onChange={(e) => setPortaCfg(e.target.value)}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="btn primario"
+                  disabled={!transporteMudou || !portaCfgValida || salvandoTransporte}
+                  onClick={salvarTransporte}
+                >
+                  {salvandoTransporte ? "Aplicando…" : "Aplicar transporte"}
+                </button>
+              </div>
+              {!portaCfgValida && (
+                <p className="dica" style={{ margin: 0, color: "var(--t-red)" }}>
+                  Informe uma porta TCP válida entre 1024 e 65535.
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="auto-bloco">
+            <div className="auto-cabeca">
+              <Radio size={16} />
+              <strong>Descoberta cega na LAN (UDP)</strong>
+              <Interruptor
+                ligado={estado.descoberta_lan}
+                aoMudar={(v) => salvandoToggle === null && mudarDescobertaLan(v)}
+              />
+            </div>
+            <p className="dica" style={{ marginBottom: 0 }}>
+              Acelera a localização de pares na mesma rede local usando pacotes UDP multicast opacos (sem mDNS, sem
+              nome do computador e sem vazar sistema operacional).
+            </p>
+          </div>
+
+          <div className="auto-bloco">
+            <div className="auto-cabeca">
+              <ShieldBan size={16} />
+              <strong>Bloquear controle remoto</strong>
+              <Interruptor
+                ligado={estado.controle_remoto_bloqueado}
+                aoMudar={(v) => salvandoToggle === null && mudarControleRemoto(v)}
+              />
+            </div>
+            <p className="dica" style={{ marginBottom: 0 }}>
+              Interruptor de emergência (kill-switch): bloqueia imediatamente qualquer comando remoto ou assinatura de
+              conversa vindo de outros aparelhos, mantendo apenas a sincronização local.
+            </p>
+          </div>
+
+          {/* Dispositivos da rede */}
+          <h4>Dispositivos da rede ({dispositivosOrdenados.length})</h4>
+          <div className="rede-dispositivos">
+            {dispositivosOrdenados.map((d) => {
+              const ehLocal = d.device_id === estado.device_id;
+              const statusInfo = infoStatusDispositivo(d.status);
+              const podeRevogar = localEhAdmin && !ehLocal && (d.status === "ativo" || d.status === "suspenso");
+              return (
+                <div
+                  key={d.device_id}
+                  className={`rede-disp-linha${d.status !== "ativo" ? " inativo" : ""}`}
+                >
+                  <IconeDispositivo papel={d.papel} />
+                  <div className="rede-disp-info">
+                    <div className="rede-disp-topo">
+                      <strong>{d.nome}</strong>
+                      {ehLocal && <span className="selo cor-blue">este aparelho</span>}
+                      <span className="selo cor-gray">{rotuloPapel(d.papel)}</span>
+                      {d.os && <span className="selo cor-gray">{rotuloOs(d.os)}</span>}
+                      <span className={`selo cor-${statusInfo.cor}`}>{statusInfo.rotulo}</span>
+                      {!ehLocal && d.status === "ativo" && (
+                        <span className={`selo ${d.online ? "cor-green" : "cor-gray"}`}>
+                          {d.online ? `online · ${rotuloRota(d.rota)}` : "offline"}
+                        </span>
+                      )}
+                    </div>
+                    <div className="rede-disp-meta">
+                      <span>
+                        Vigência:{" "}
+                        {d.vigencia_valida
+                          ? `válida até ${formatarDataUnix(d.vigencia_expira_em)}`
+                          : d.vigencia_expira_em
+                            ? `expirada/inválida (${formatarDataUnix(d.vigencia_expira_em)})`
+                            : "sem atestado válido"}
+                      </span>
+                      {d.capacidades.includes("admin") && <span>· admin</span>}
+                    </div>
+                  </div>
+                  {podeRevogar && (
+                    <button
+                      type="button"
+                      className="btn perigo"
+                      disabled={revogandoId === d.device_id}
+                      onClick={() => revogarDispositivo(d)}
+                    >
+                      <ShieldBan size={14} /> {revogandoId === d.device_id ? "Revogando…" : "Revogar"}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+            {dispositivosOrdenados.length === 0 && (
+              <p className="dica">Nenhum dispositivo registrado no catálogo desta rede.</p>
+            )}
+          </div>
+        </>
+      )}
+    </>
+  );
+}

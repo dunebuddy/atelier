@@ -241,6 +241,44 @@ export interface Resumo {
   props?: Props;
 }
 
+let tokenRedeCache: string | null = null;
+let tokenRedePromessa: Promise<string | null> | null = null;
+
+/** Obtém e mantém somente em RAM o token de sessão da janela (IPC Tauri `token_rede_janela`). */
+async function obterTokenRedeJanela(): Promise<string | null> {
+  if (tokenRedeCache) return tokenRedeCache;
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return null;
+  if (!tokenRedePromessa) {
+    tokenRedePromessa = import("@tauri-apps/api/core")
+      .then(({ invoke }) => invoke<string>("token_rede_janela"))
+      .then((tok) => {
+        tokenRedeCache = tok;
+        return tok;
+      })
+      .catch((err) => {
+        tokenRedePromessa = null;
+        throw err;
+      });
+  }
+  return tokenRedePromessa;
+}
+
+async function reqRedeMutante<T>(metodo: string, caminho: string, corpo?: unknown, signal?: AbortSignal): Promise<T> {
+  const token = await obterTokenRedeJanela();
+  const headers: Record<string, string> = {};
+  if (corpo !== undefined) headers["Content-Type"] = "application/json";
+  if (token) headers["x-atelier-rede-token"] = token;
+  const r = await fetch(BASE + caminho, {
+    method: metodo,
+    signal,
+    headers,
+    body: corpo !== undefined ? JSON.stringify(corpo) : undefined,
+  });
+  const dados = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(dados.erro ?? `erro ${r.status}`);
+  return dados as T;
+}
+
 async function req<T>(metodo: string, caminho: string, corpo?: unknown, signal?: AbortSignal): Promise<T> {
   const r = await fetch(BASE + caminho, {
     method: metodo,
@@ -415,6 +453,36 @@ export const api = {
       }),
   instalarIntegracao: (id: string) => req("POST", `/integracoes/${id}`),
   removerIntegracao: (id: string) => req("DELETE", `/integracoes/${id}`),
+
+  // Rede Pessoal (feature `rede` no núcleo; 404 = núcleo sem feature `rede`; outros erros lançam exceção)
+  redeEstado: async (): Promise<EstadoRedeUi | null> => {
+    const r = await fetch(BASE + "/rede/estado");
+    if (r.status === 404) return null;
+    const dados = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(dados.erro ?? `erro ${r.status}`);
+    return dados as EstadoRedeUi;
+  },
+  redeInterfaces: async (): Promise<InterfaceRedeUi[] | null> => {
+    const r = await fetch(BASE + "/rede/interfaces");
+    if (r.status === 404) return null;
+    const dados = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(dados.erro ?? `erro ${r.status}`);
+    return (dados.interfaces ?? []) as InterfaceRedeUi[];
+  },
+  redeAtualizarConfig: (d: AtualizarConfigRedeReq) => reqRedeMutante<ConfigRede>("PATCH", "/rede/config", d),
+  redeCriar: (d: { nick: string; interfaces?: string[]; porta?: number }) => reqRedeMutante<ResultadoCriarRede>("POST", "/rede/criar", d),
+  redePausar: () => reqRedeMutante<{ ok: boolean; estado: EstadoRede }>("POST", "/rede/pausar"),
+  redeRetomar: () => reqRedeMutante<{ ok: boolean; estado: EstadoRede }>("POST", "/rede/retomar"),
+  redePareamentoIniciar: (d?: ReqIniciarPareamento) =>
+    reqRedeMutante<ResultadoIniciarPareamento>("POST", "/rede/pareamento/iniciar", d ?? {}),
+  redePareamentoConfirmarSas: (sessao_id: string, aceito: boolean) =>
+    reqRedeMutante<ResultadoConfirmarSas>("POST", "/rede/pareamento/confirmar-sas", { sessao_id, aceito }),
+  redePareamentoCancelar: () => reqRedeMutante<{ ok: boolean }>("POST", "/rede/pareamento/cancelar"),
+  redeEntrar: (d: ReqEntrarRede) => reqRedeMutante<ResultadoEntrarRede>("POST", "/rede/entrar", d),
+  redeResolverConflitoBancada: (d: { bancada_id: string; nome_rede?: string; escolha: EscolhaConflitoBancada }) =>
+    reqRedeMutante<ResultadoResolverConflito>("POST", "/rede/bancadas/resolver-conflito", d),
+  redeRevogarDispositivo: (id: string, motivo?: string) =>
+    reqRedeMutante<ResultadoRevogarDispositivo>("POST", `/rede/dispositivos/${encodeURIComponent(id)}/revogar`, motivo !== undefined ? { motivo } : {}),
 };
 
 export type Layout = "tabela" | "lista" | "kanban" | "linha";
@@ -643,6 +711,221 @@ export interface Preferencias {
   orquestrador: { escolhe: string; ligado: boolean; liberados?: string[]; vetados: string[]; diretivas: Record<string, string>; juntas?: number };
   /** por id da integração: Terminal, Executor e Prompt (tudo desligado até ligar) */
   agentes: Record<string, UsoAgente>;
+  /** Rede Pessoal (Configurações → Rede): nasce sempre desligada */
+  rede?: ConfigRede;
+}
+
+// ---------- Rede Pessoal (core/src/rede/api.rs e gerente.rs) ----------
+
+export type EstadoRede = "desligada" | "ativa" | "pausada";
+export type PapelDispositivo = "par" | "librarian" | "companion";
+export type EstadoDispositivo = "ativo" | "revogado" | "aposentado" | "suspenso";
+export type EstadoWorker = "desligado" | "disponivel" | "drenando" | "pausado";
+export type EscolhaConflitoBancada = "pasta_separada" | "arquivar_local";
+
+export interface ConfigRede {
+  estado: EstadoRede;
+  porta: number;
+  interfaces: string[];
+  descoberta_lan: boolean;
+  controle_remoto_bloqueado: boolean;
+  enderecos_pares?: Record<string, string[]>;
+}
+
+export interface DispositivoRedeUi {
+  device_id: string;
+  device_pub: number[];
+  x25519_pub: number[];
+  nome: string;
+  papel: PapelDispositivo;
+  capacidades: string[];
+  status: EstadoDispositivo;
+  delegado_por?: string | null;
+  enderecos: string[];
+  visto_em?: string | null;
+  os: string;
+  agentes_disponiveis: string[];
+  aceita_worker: boolean;
+  max_slots: number;
+  estado_worker: EstadoWorker;
+  device_pub_hex: string;
+  vigencia_emitido_em: number | null;
+  vigencia_expira_em: number | null;
+  vigencia_valida: boolean;
+  online: boolean;
+  rota: string | null;
+}
+
+export interface PendenteAprovacaoUi {
+  sessao_id: string;
+  metodo: "pake" | "qr" | string;
+  sas: string | null;
+  candidato_nome: string;
+  candidato_os: string;
+  papel: PapelDispositivo;
+}
+
+export interface SasClientePendenteUi {
+  sessao_id: string;
+  sas: string;
+  papel: PapelDispositivo;
+}
+
+export interface PareamentoEstadoUi {
+  ativa: boolean;
+  expira_em: number | null;
+  tentativas_restantes: number;
+  papel_autorizado: PapelDispositivo | null;
+  pendente_aprovacao: PendenteAprovacaoUi | null;
+  sas_cliente_pendente: SasClientePendenteUi | null;
+}
+
+export interface ConflitoBancadaUi {
+  bancada_id: string;
+  nome_rede: string;
+  nome_local: string;
+  caminho_local: string;
+  tem_cofre: boolean;
+}
+
+export interface EstadoRedeUi {
+  estado: EstadoRede;
+  chaveiro_ok: boolean;
+  chaveiro_erro: string | null;
+  dono_id: string | null;
+  nick: string | null;
+  tag: string | null;
+  device_id: string | null;
+  device_nome: string | null;
+  os: string;
+  porta: number;
+  interfaces: string[];
+  descoberta_lan: boolean;
+  controle_remoto_bloqueado: boolean;
+  sinal_atencao: boolean;
+  motivo_atencao: string | null;
+  dispositivos: DispositivoRedeUi[];
+  pareamento: PareamentoEstadoUi;
+  pendencias_sync: number;
+  conflitos_bancada: ConflitoBancadaUi[];
+}
+
+export type RotaInterfaceRede = "lan" | "tailscale" | "cgnat";
+
+export interface InterfaceRedeUi {
+  nome: string;
+  ip: string;
+  rota: RotaInterfaceRede;
+  padrao_selecionada: boolean;
+}
+
+export type InterfaceRede = InterfaceRedeUi;
+
+export interface AtualizarConfigRedeReq {
+  porta?: number;
+  interfaces?: string[];
+  descoberta_lan?: boolean;
+  controle_remoto_bloqueado?: boolean;
+}
+
+export interface ResultadoCriarRede {
+  codigo_recuperacao: string;
+  dono_id: string;
+  nick: string;
+  tag: string;
+  device_id: string;
+  porta: number;
+  interfaces: string[];
+  aviso: string | null;
+}
+
+export interface ReqIniciarPareamento {
+  papel_autorizado?: PapelDispositivo;
+  bancadas_autorizadas?: string[];
+}
+
+export interface ResultadoIniciarPareamento {
+  codigo_curto: string;
+  qr_payload: string;
+  qr_svg: string;
+  fingerprint_sha256: string;
+  enderecos: string[];
+  expira_em: number;
+  tentativas_restantes: number;
+  papel_autorizado: PapelDispositivo;
+  bancadas_autorizadas: string[];
+}
+
+export interface ResultadoConfirmarSas {
+  sessao_id: string;
+  aceito: boolean;
+  lado: string;
+}
+
+export interface ReqEntrarRede {
+  qr_payload?: string;
+  endereco?: string;
+  codigo_curto?: string;
+  papel?: PapelDispositivo;
+  nome_dispositivo?: string;
+  interfaces?: string[];
+  porta?: number;
+}
+
+export type ResultadoEntrarRede =
+  | { status: "aguardando_sas"; sessao_id: string; sas: string; papel: PapelDispositivo }
+  | { status: "concluido"; dono_id: string; nick: string; tag: string; device_id: string; conflitos_bancada: ConflitoBancadaUi[]; aviso?: string | null };
+
+export interface ResultadoResolverConflito {
+  bancada_id: string;
+  escolha: EscolhaConflitoBancada | string;
+  nome_bancada: string;
+  caminho_rede: string;
+  caminho_arquivado: string | null;
+}
+
+export interface SegredosParaTrocarUi {
+  bancada: string;
+  bancada_id: string | null;
+  nomes: string[];
+}
+
+export interface ResultadoRevogarDispositivo {
+  device_id: string;
+  device_pub_hex: string;
+  revogados_em_cascata: string[];
+  novas_versoes: Record<string, number>;
+  segredos_para_trocar: SegredosParaTrocarUi[];
+}
+
+export interface EventoRedeTela {
+  acao: "rede";
+  evento: string;
+  estado?: EstadoRede;
+  dono_id?: string;
+  nick?: string;
+  tag?: string;
+  device_id?: string;
+  device_pub_hex?: string;
+  nome?: string;
+  os?: string;
+  papel?: PapelDispositivo;
+  rota?: string;
+  lado?: string;
+  metodo?: "pake" | "qr" | string;
+  sessao_id?: string;
+  sas?: string | null;
+  candidato_nome?: string | null;
+  candidato_os?: string | null;
+  expira_em?: number;
+  tentativas_restantes?: number;
+  erro?: string;
+  motivo?: string;
+  bancada_id?: string;
+  escolha?: string;
+  conflitos_bancada?: ConflitoBancadaUi[];
+  revogados_em_cascata?: string[];
+  controle_remoto_bloqueado?: boolean;
 }
 
 // ---------- ajudantes do esquema ----------

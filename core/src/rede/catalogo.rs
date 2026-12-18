@@ -1,0 +1,2099 @@
+//! Persistência SQLite do catálogo global do dono (`~/atelier/catalogo_dono.db`, §5.1).
+//!
+//! Armazena a identidade pública da rede (`dono_id`, `raiz_pub`, `r_pub`, `@nick#tag`),
+//! o log append-only de dispositivos, a projeção determinística de dispositivos (incluindo
+//! os ganchos reservados do Worker Remoto #134), os atestados de vigência, os envelopes
+//! cifrados de chaves operacionais e o catálogo de bancadas sincronizadas.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+
+use super::log_dispositivos::{
+    EstadoConfianca, EventoLogDispositivos, TipoEventoLog, aplicar_suspensoes_persistidas,
+    reconstruir_estado, validar_autor_nao_suspenso,
+};
+use super::tipos::{
+    AtestadoVigencia, EnvelopeChave, ErroRede, EstadoDispositivo, EstadoWorker, PapelDispositivo,
+    RegistroDispositivo, ResRede, TipoChave,
+};
+use super::vigencia::verificar_atestado;
+
+const SCHEMA_VERSAO: i32 = 2;
+
+const SCHEMA_V2_TABELAS: &str = r#"
+CREATE TABLE IF NOT EXISTS suspensoes_dispositivos (
+    device_pub BLOB PRIMARY KEY,
+    motivo TEXT NOT NULL,
+    detectado_em INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS conflitos_bancadas (
+    bancada_id TEXT PRIMARY KEY,
+    nome_remoto TEXT NOT NULL,
+    caminho_local TEXT NOT NULL,
+    nome_local TEXT NOT NULL,
+    detectado_em INTEGER NOT NULL
+);
+"#;
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS identidade_rede (
+    dono_id TEXT PRIMARY KEY,
+    raiz_pub BLOB NOT NULL,
+    r_pub BLOB NOT NULL,
+    nick TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    criado_em TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS log_dispositivos (
+    seq INTEGER PRIMARY KEY,
+    hash_anterior BLOB NOT NULL,
+    hash BLOB NOT NULL UNIQUE,
+    tipo TEXT NOT NULL,
+    ator_pub BLOB NOT NULL,
+    alvo_pub BLOB,
+    payload_json TEXT NOT NULL,
+    assinatura BLOB NOT NULL,
+    criado_em TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dispositivos (
+    device_id TEXT NOT NULL UNIQUE,
+    device_pub BLOB PRIMARY KEY,
+    x25519_pub BLOB NOT NULL,
+    nome TEXT NOT NULL,
+    papel TEXT NOT NULL,
+    capacidades_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL,
+    delegado_por TEXT,
+    enderecos_json TEXT NOT NULL DEFAULT '[]',
+    visto_em TEXT,
+    os TEXT NOT NULL DEFAULT '',
+    agentes_disponiveis_json TEXT NOT NULL DEFAULT '[]',
+    aceita_worker INTEGER NOT NULL DEFAULT 0,
+    max_slots INTEGER NOT NULL DEFAULT 0,
+    estado_worker TEXT NOT NULL DEFAULT 'desligado'
+);
+
+CREATE TABLE IF NOT EXISTS atestados_vigencia (
+    device_pub BLOB PRIMARY KEY,
+    atestado_json TEXT NOT NULL,
+    emitido_em INTEGER NOT NULL,
+    expira_em INTEGER NOT NULL,
+    anulado_em INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS envelopes_chaves (
+    escopo_id TEXT NOT NULL,
+    chave_versao INTEGER NOT NULL,
+    tipo_chave TEXT NOT NULL,
+    destinatario_pub BLOB NOT NULL,
+    ciphertext BLOB NOT NULL,
+    hash_blake3 BLOB NOT NULL,
+    criado_em TEXT NOT NULL,
+    PRIMARY KEY (escopo_id, chave_versao, tipo_chave, destinatario_pub)
+);
+
+CREATE TABLE IF NOT EXISTS catalogo_bancadas (
+    bancada_id TEXT PRIMARY KEY,
+    nome TEXT NOT NULL,
+    chave_versao_vigente INTEGER NOT NULL DEFAULT 1,
+    chave_versao_cofre INTEGER NOT NULL DEFAULT 1,
+    metadados_json TEXT NOT NULL DEFAULT '{}',
+    atualizado_em TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS suspensoes_dispositivos (
+    device_pub BLOB PRIMARY KEY,
+    motivo TEXT NOT NULL,
+    detectado_em INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS conflitos_bancadas (
+    bancada_id TEXT PRIMARY KEY,
+    nome_remoto TEXT NOT NULL,
+    caminho_local TEXT NOT NULL,
+    nome_local TEXT NOT NULL,
+    detectado_em INTEGER NOT NULL
+);
+"#;
+
+/// Identidade pública persistida da Rede Pessoal (nunca contém semente nem chaves privadas).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct IdentidadeRede {
+    pub dono_id: String,
+    pub raiz_pub: [u8; 32],
+    pub r_pub: [u8; 32],
+    pub nick: String,
+    pub tag: String,
+    pub criado_em: String,
+}
+
+/// Entrada do catálogo global de bancadas (`catalogo_bancadas`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct BancadaCatalogo {
+    pub bancada_id: String,
+    pub nome: String,
+    pub chave_versao_vigente: u32,
+    pub chave_versao_cofre: u32,
+    pub metadados_json: String,
+    pub atualizado_em: String,
+}
+
+/// Registro persistido de um atestado de vigência em `atestados_vigencia`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct RegistroAtestado {
+    pub device_pub: [u8; 32],
+    pub atestado: AtestadoVigencia,
+    pub emitido_em: i64,
+    pub expira_em: i64,
+    pub anulado_em: Option<i64>,
+}
+
+/// Conflito pendente entre bancada remota e bancada local pré-existente (`conflitos_bancadas`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ConflitoBancadaRegistro {
+    pub bancada_id: String,
+    pub nome_remoto: String,
+    pub caminho_local: String,
+    pub nome_local: String,
+    pub detectado_em: i64,
+}
+
+/// Banco SQLite local `catalogo_dono.db` da Rede Pessoal do Atelier.
+pub struct CatalogoDono {
+    conn: Connection,
+}
+
+impl CatalogoDono {
+    /// Abre (ou cria) `catalogo_dono.db` no caminho informado, aplicando PRAGMAs e schema.
+    pub fn abrir(caminho: &Path) -> ResRede<Self> {
+        if let Some(pai) = caminho.parent()
+            && !pai.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(pai)?;
+        }
+        let conn = Connection::open(caminho)?;
+        Self::inicializar_conexao(conn)
+    }
+
+    /// Abre um `CatalogoDono` em memória (`:memory:`), ideal para testes e simuladores.
+    pub fn abrir_em_memoria() -> ResRede<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::inicializar_conexao(conn)
+    }
+
+    fn inicializar_conexao(mut conn: Connection) -> ResRede<Self> {
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 10000;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;",
+        )?;
+
+        let versao: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if versao == 0 {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(SCHEMA_SQL)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSAO)?;
+            tx.commit()?;
+        } else if versao < SCHEMA_VERSAO {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if versao < 2 {
+                tx.execute_batch(SCHEMA_V2_TABELAS)?;
+            }
+            tx.pragma_update(None, "user_version", SCHEMA_VERSAO)?;
+            tx.commit()?;
+        } else if versao > SCHEMA_VERSAO {
+            return Err(ErroRede::Banco(format!(
+                "catalogo_dono.db está na versão {versao}, mais nova que a suportada ({SCHEMA_VERSAO})"
+            )));
+        }
+
+        Ok(Self { conn })
+    }
+
+    /// Acesso somente leitura à conexão (útil para inspeção/testes de PRAGMAs).
+    pub fn conexao(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Inicializa a identidade da rede em transação `BEGIN IMMEDIATE`.
+    ///
+    /// Se já houver uma identidade gravada com outro `dono_id` ou `raiz_pub`, retorna erro;
+    /// se for a mesma identidade, atualiza `nick` e `tag`.
+    pub fn inicializar_identidade(&mut self, id: &IdentidadeRede) -> ResRede<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let existente = ler_identidade_tx(&tx)?;
+        if let Some(atual) = existente {
+            if atual.dono_id != id.dono_id || atual.raiz_pub != id.raiz_pub {
+                return Err(ErroRede::ConflitoLog(format!(
+                    "identidade_rede já inicializada com outro dono_id ('{}')",
+                    atual.dono_id
+                )));
+            }
+            tx.execute(
+                "UPDATE identidade_rede SET r_pub = ?1, nick = ?2, tag = ?3 WHERE dono_id = ?4",
+                params![id.r_pub.as_slice(), &id.nick, &id.tag, &id.dono_id],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO identidade_rede (dono_id, raiz_pub, r_pub, nick, tag, criado_em)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    &id.dono_id,
+                    id.raiz_pub.as_slice(),
+                    id.r_pub.as_slice(),
+                    &id.nick,
+                    &id.tag,
+                    &id.criado_em,
+                ],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Inicializa uma nova Rede Pessoal gravando `identidade_rede`, evento de gênese, projeção
+    /// `dispositivos`, atestado inicial (validado), envelopes iniciais e bancadas iniciais em
+    /// **uma única transação `BEGIN IMMEDIATE ... COMMIT`**.
+    ///
+    /// Se qualquer validação ou escrita falhar, toda a transação sofre rollback sem deixar
+    /// estado parcial em disco.
+    pub fn inicializar_rede_atomica(
+        &mut self,
+        identidade: &IdentidadeRede,
+        evento_genese: &EventoLogDispositivos,
+        atestado_inicial: &AtestadoVigencia,
+        envelopes: &[EnvelopeChave],
+        bancadas: &[BancadaCatalogo],
+        agora_secs: i64,
+    ) -> ResRede<EstadoConfianca> {
+        let atestado_json = serde_json::to_string(atestado_inicial).map_err(|e| {
+            ErroRede::FormatoInvalido(format!("erro serializando atestado inicial: {e}"))
+        })?;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        if ler_identidade_tx(&tx)?.is_some() {
+            return Err(ErroRede::ConflitoLog(
+                "identidade_rede já inicializada neste catálogo".into(),
+            ));
+        }
+
+        let estado = reconstruir_estado(&identidade.raiz_pub, std::slice::from_ref(evento_genese))?;
+        verificar_atestado(
+            atestado_inicial,
+            &estado,
+            &identidade.dono_id,
+            &identidade.raiz_pub,
+            agora_secs,
+        )?;
+
+        tx.execute(
+            "INSERT INTO identidade_rede (dono_id, raiz_pub, r_pub, nick, tag, criado_em)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                &identidade.dono_id,
+                identidade.raiz_pub.as_slice(),
+                identidade.r_pub.as_slice(),
+                &identidade.nick,
+                &identidade.tag,
+                &identidade.criado_em,
+            ],
+        )?;
+
+        inserir_evento_tx(&tx, evento_genese)?;
+        sincronizar_dispositivos_tx(&tx, &estado)?;
+
+        tx.execute(
+            "INSERT INTO atestados_vigencia (device_pub, atestado_json, emitido_em, expira_em, anulado_em)
+             VALUES (?1, ?2, ?3, ?4, NULL)",
+            params![
+                atestado_inicial.device_pub.as_slice(),
+                &atestado_json,
+                atestado_inicial.emitido_em,
+                atestado_inicial.expira_em,
+            ],
+        )?;
+
+        for env in envelopes {
+            inserir_envelope_tx(&tx, env)?;
+        }
+        for b in bancadas {
+            inserir_bancada_tx(&tx, b)?;
+        }
+
+        tx.commit()?;
+        Ok(estado)
+    }
+
+    /// Persiste atomicamente a entrada de um dispositivo em uma Rede Pessoal existente
+    /// (`identidade_rede`, `log_dispositivos`, projeção `dispositivos`, atestados, envelopes,
+    /// bancadas e conflitos detectados) em **uma única transação `BEGIN IMMEDIATE ... COMMIT`**.
+    #[allow(clippy::too_many_arguments)]
+    pub fn entrar_rede_atomica(
+        &mut self,
+        identidade: &IdentidadeRede,
+        eventos: &[EventoLogDispositivos],
+        atestado_local: &AtestadoVigencia,
+        atestados_pares: &[AtestadoVigencia],
+        envelopes: &[EnvelopeChave],
+        bancadas: &[BancadaCatalogo],
+        conflitos: &[ConflitoBancadaRegistro],
+        agora_secs: i64,
+    ) -> ResRede<EstadoConfianca> {
+        let atestado_local_json = serde_json::to_string(atestado_local).map_err(|e| {
+            ErroRede::FormatoInvalido(format!("erro serializando atestado local: {e}"))
+        })?;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        if ler_identidade_tx(&tx)?.is_some() {
+            return Err(ErroRede::ConflitoLog(
+                "identidade_rede já inicializada neste catálogo".into(),
+            ));
+        }
+
+        let estado = reconstruir_estado(&identidade.raiz_pub, eventos)?;
+        verificar_atestado(
+            atestado_local,
+            &estado,
+            &identidade.dono_id,
+            &identidade.raiz_pub,
+            agora_secs,
+        )?;
+
+        tx.execute(
+            "INSERT INTO identidade_rede (dono_id, raiz_pub, r_pub, nick, tag, criado_em)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                &identidade.dono_id,
+                identidade.raiz_pub.as_slice(),
+                identidade.r_pub.as_slice(),
+                &identidade.nick,
+                &identidade.tag,
+                &identidade.criado_em,
+            ],
+        )?;
+
+        for ev in eventos {
+            inserir_evento_tx(&tx, ev)?;
+        }
+        sincronizar_dispositivos_tx(&tx, &estado)?;
+
+        tx.execute(
+            "INSERT INTO atestados_vigencia (device_pub, atestado_json, emitido_em, expira_em, anulado_em)
+             VALUES (?1, ?2, ?3, ?4, NULL)
+             ON CONFLICT(device_pub) DO UPDATE SET
+                 atestado_json = excluded.atestado_json,
+                 emitido_em = excluded.emitido_em,
+                 expira_em = excluded.expira_em,
+                 anulado_em = NULL",
+            params![
+                atestado_local.device_pub.as_slice(),
+                &atestado_local_json,
+                atestado_local.emitido_em,
+                atestado_local.expira_em,
+            ],
+        )?;
+
+        for at in atestados_pares {
+            if at.device_pub == atestado_local.device_pub {
+                continue;
+            }
+            if verificar_atestado(
+                at,
+                &estado,
+                &identidade.dono_id,
+                &identidade.raiz_pub,
+                agora_secs,
+            )
+            .is_ok()
+            {
+                let json = serde_json::to_string(at).map_err(|e| {
+                    ErroRede::FormatoInvalido(format!("erro serializando atestado do par: {e}"))
+                })?;
+                tx.execute(
+                    "INSERT INTO atestados_vigencia (device_pub, atestado_json, emitido_em, expira_em, anulado_em)
+                     VALUES (?1, ?2, ?3, ?4, NULL)
+                     ON CONFLICT(device_pub) DO UPDATE SET
+                         atestado_json = excluded.atestado_json,
+                         emitido_em = excluded.emitido_em,
+                         expira_em = excluded.expira_em,
+                         anulado_em = NULL",
+                    params![at.device_pub.as_slice(), &json, at.emitido_em, at.expira_em],
+                )?;
+            }
+        }
+
+        for env in envelopes {
+            inserir_envelope_tx(&tx, env)?;
+        }
+        for b in bancadas {
+            inserir_bancada_tx(&tx, b)?;
+        }
+        for c in conflitos {
+            tx.execute(
+                "INSERT INTO conflitos_bancadas
+                    (bancada_id, nome_remoto, caminho_local, nome_local, detectado_em)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(bancada_id) DO UPDATE SET
+                    nome_remoto = excluded.nome_remoto,
+                    caminho_local = excluded.caminho_local,
+                    nome_local = excluded.nome_local,
+                    detectado_em = excluded.detectado_em",
+                params![
+                    &c.bancada_id,
+                    &c.nome_remoto,
+                    &c.caminho_local,
+                    &c.nome_local,
+                    c.detectado_em,
+                ],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(estado)
+    }
+
+    /// Anexa um evento de log (`Revogar`, `Delegar`, `ArbitrarRaiz`, etc.), salva os novos envelopes
+    /// e atualiza as bancadas afetadas em **uma única transação `BEGIN IMMEDIATE ... COMMIT`**.
+    pub fn anexar_evento_com_envelopes_e_bancadas(
+        &mut self,
+        evento: &EventoLogDispositivos,
+        envelopes: &[EnvelopeChave],
+        bancadas: &[BancadaCatalogo],
+        agora_secs: i64,
+    ) -> ResRede<EstadoConfianca> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let identidade = ler_identidade_tx(&tx)?.ok_or_else(|| {
+            ErroRede::Invalido("identidade_rede não inicializada antes de anexar evento".into())
+        })?;
+
+        let suspensos = listar_pubs_suspensos_conn(&tx)?;
+        let suspensos_set: BTreeSet<[u8; 32]> = suspensos.iter().copied().collect();
+        validar_autor_nao_suspenso(evento, &identidade.raiz_pub, &suspensos_set)?;
+
+        let mut eventos = listar_log_tx(&tx)?;
+        eventos.push(evento.clone());
+
+        let mut estado = reconstruir_estado(&identidade.raiz_pub, &eventos)?;
+
+        if evento.tipo == TipoEventoLog::ArbitrarRaiz && evento.ator_pub == identidade.raiz_pub {
+            tx.execute("DELETE FROM suspensoes_dispositivos", [])?;
+        } else {
+            aplicar_suspensoes_persistidas(&mut estado, &suspensos);
+        }
+
+        inserir_evento_tx(&tx, evento)?;
+        sincronizar_dispositivos_tx(&tx, &estado)?;
+        anular_atestados_afetados_tx(&tx, &estado, agora_secs)?;
+
+        for env in envelopes {
+            inserir_envelope_tx(&tx, env)?;
+        }
+        for b in bancadas {
+            inserir_bancada_tx(&tx, b)?;
+        }
+
+        tx.commit()?;
+        Ok(estado)
+    }
+
+    /// Lê a identidade da rede configurada, se houver.
+    pub fn obter_identidade(&self) -> ResRede<Option<IdentidadeRede>> {
+        ler_identidade_conn(&self.conn)
+    }
+
+    /// Anexa um novo evento validado ao `log_dispositivos`, reconstrói a projeção `dispositivos`
+    /// (preservando `enderecos_json` e `visto_em`) e anula atestados afetados por revogação ou
+    /// suspensão — tudo atomicamente em transação `BEGIN IMMEDIATE`.
+    pub fn anexar_evento_log(
+        &mut self,
+        evento: &EventoLogDispositivos,
+        agora_secs: i64,
+    ) -> ResRede<EstadoConfianca> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let identidade = ler_identidade_tx(&tx)?.ok_or_else(|| {
+            ErroRede::Invalido("identidade_rede não inicializada antes de anexar evento".into())
+        })?;
+
+        let suspensos = listar_pubs_suspensos_conn(&tx)?;
+        let suspensos_set: BTreeSet<[u8; 32]> = suspensos.iter().copied().collect();
+        validar_autor_nao_suspenso(evento, &identidade.raiz_pub, &suspensos_set)?;
+
+        let mut eventos = listar_log_tx(&tx)?;
+        eventos.push(evento.clone());
+
+        let mut estado = reconstruir_estado(&identidade.raiz_pub, &eventos)?;
+
+        if evento.tipo == TipoEventoLog::ArbitrarRaiz && evento.ator_pub == identidade.raiz_pub {
+            tx.execute("DELETE FROM suspensoes_dispositivos", [])?;
+        } else {
+            aplicar_suspensoes_persistidas(&mut estado, &suspensos);
+        }
+
+        inserir_evento_tx(&tx, evento)?;
+        sincronizar_dispositivos_tx(&tx, &estado)?;
+        anular_atestados_afetados_tx(&tx, &estado, agora_secs)?;
+
+        tx.commit()?;
+        Ok(estado)
+    }
+
+    /// Substitui e reaplica uma cadeia completa de eventos (ex.: após `mesclar_cadeias` /
+    /// `ArbitrarRaiz` ou sincronização inicial), reconstruindo `dispositivos` e anulando
+    /// atestados afetados — atomicamente em transação `BEGIN IMMEDIATE`.
+    ///
+    /// **Anti-rollback:** rejeita qualquer cadeia mais curta que a local, a menos que o ramo
+    /// divergente da nova cadeia contenha um evento `ArbitrarRaiz` válido assinado por `raiz_pub`.
+    pub fn reaplicar_log(
+        &mut self,
+        eventos: &[EventoLogDispositivos],
+        agora_secs: i64,
+    ) -> ResRede<EstadoConfianca> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let identidade = ler_identidade_tx(&tx)?.ok_or_else(|| {
+            ErroRede::Invalido("identidade_rede não inicializada antes de reaplicar log".into())
+        })?;
+
+        let eventos_atuais = listar_log_tx(&tx)?;
+        let mut estado = reconstruir_estado(&identidade.raiz_pub, eventos)?;
+
+        let prefixo_comum = eventos_atuais
+            .iter()
+            .zip(eventos.iter())
+            .take_while(|(a, b)| a.seq == b.seq && a.hash == b.hash)
+            .count();
+        let tem_arbitrar_novo = eventos[prefixo_comum..]
+            .iter()
+            .any(|e| e.tipo == TipoEventoLog::ArbitrarRaiz && e.ator_pub == identidade.raiz_pub);
+
+        if eventos.len() < eventos_atuais.len() && !tem_arbitrar_novo {
+            return Err(ErroRede::ConflitoLog(format!(
+                "rollback de log rejeitado: cadeia recebida ({}) é mais curta que a local ({}) sem ArbitrarRaiz",
+                eventos.len(),
+                eventos_atuais.len()
+            )));
+        }
+
+        let suspensos = listar_pubs_suspensos_conn(&tx)?;
+        let mut suspensos_ativos: BTreeSet<[u8; 32]> = suspensos.iter().copied().collect();
+        for ev in &eventos[prefixo_comum..] {
+            if ev.tipo == TipoEventoLog::ArbitrarRaiz && ev.ator_pub == identidade.raiz_pub {
+                suspensos_ativos.clear();
+            } else {
+                validar_autor_nao_suspenso(ev, &identidade.raiz_pub, &suspensos_ativos)?;
+            }
+        }
+
+        if tem_arbitrar_novo {
+            tx.execute("DELETE FROM suspensoes_dispositivos", [])?;
+        } else {
+            aplicar_suspensoes_persistidas(&mut estado, &suspensos);
+        }
+
+        tx.execute("DELETE FROM log_dispositivos", [])?;
+        for ev in eventos {
+            inserir_evento_tx(&tx, ev)?;
+        }
+
+        sincronizar_dispositivos_tx(&tx, &estado)?;
+        anular_atestados_afetados_tx(&tx, &estado, agora_secs)?;
+
+        tx.commit()?;
+        Ok(estado)
+    }
+
+    /// Lista todos os eventos do log de dispositivos ordenados por `seq ASC`.
+    pub fn listar_log_dispositivos(&self) -> ResRede<Vec<EventoLogDispositivos>> {
+        listar_log_conn(&self.conn)
+    }
+
+    /// Reconstrói o [`EstadoConfianca`] atual diretamente a partir de `identidade_rede` +
+    /// `log_dispositivos`, aplicando eventuais suspensões por fork persistidas em
+    /// `suspensoes_dispositivos`.
+    pub fn reconstruir_estado_atual(&self) -> ResRede<EstadoConfianca> {
+        let identidade = ler_identidade_conn(&self.conn)?.ok_or_else(|| {
+            ErroRede::Invalido("identidade_rede não inicializada no catalogo_dono.db".into())
+        })?;
+        let eventos = listar_log_conn(&self.conn)?;
+        let mut estado = reconstruir_estado(&identidade.raiz_pub, &eventos)?;
+        let suspensos = listar_pubs_suspensos_conn(&self.conn)?;
+        aplicar_suspensoes_persistidas(&mut estado, &suspensos);
+        Ok(estado)
+    }
+
+    /// Persiste a suspensão por fork de um dispositivo em `suspensoes_dispositivos` (A4).
+    pub fn registrar_suspensao(
+        &self,
+        device_pub: &[u8; 32],
+        motivo: &str,
+        detectado_em: i64,
+    ) -> ResRede<()> {
+        self.conn.execute(
+            "INSERT INTO suspensoes_dispositivos (device_pub, motivo, detectado_em)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(device_pub) DO UPDATE SET
+                motivo = excluded.motivo,
+                detectado_em = excluded.detectado_em",
+            params![device_pub.as_slice(), motivo, detectado_em],
+        )?;
+        self.conn.execute(
+            "UPDATE dispositivos SET status = 'suspenso' WHERE device_pub = ?1 AND status = 'ativo'",
+            [device_pub.as_slice()],
+        )?;
+        Ok(())
+    }
+
+    /// Lista todas as suspensões persistidas ordenadas por `detectado_em ASC`.
+    pub fn listar_suspensoes(&self) -> ResRede<Vec<([u8; 32], String, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT device_pub, motivo, detectado_em
+             FROM suspensoes_dispositivos
+             ORDER BY detectado_em ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let pub_b: Vec<u8> = r.get(0)?;
+            let motivo: String = r.get(1)?;
+            let detectado_em: i64 = r.get(2)?;
+            Ok((pub_b, motivo, detectado_em))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (pub_b, motivo, detectado_em) = row?;
+            out.push((blob_32(&pub_b, "device_pub")?, motivo, detectado_em));
+        }
+        Ok(out)
+    }
+
+    /// Informa se `device_pub` possui suspensão por fork persistida em `suspensoes_dispositivos`.
+    pub fn esta_suspenso(&self, device_pub: &[u8; 32]) -> ResRede<bool> {
+        let existe: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM suspensoes_dispositivos WHERE device_pub = ?1 LIMIT 1",
+                [device_pub.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(existe.is_some())
+    }
+
+    /// Limpa todas as suspensões persistidas após arbitragem válida pela raiz (`ArbitrarRaiz`).
+    pub fn limpar_suspensoes_por_arbitragem(&self) -> ResRede<()> {
+        self.conn.execute("DELETE FROM suspensoes_dispositivos", [])?;
+        Ok(())
+    }
+
+    /// Persiste (upsert) um conflito de bancada pós-pareamento em `conflitos_bancadas`.
+    pub fn salvar_conflito_bancada(&self, conflito: &ConflitoBancadaRegistro) -> ResRede<()> {
+        self.conn.execute(
+            "INSERT INTO conflitos_bancadas
+                (bancada_id, nome_remoto, caminho_local, nome_local, detectado_em)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(bancada_id) DO UPDATE SET
+                nome_remoto = excluded.nome_remoto,
+                caminho_local = excluded.caminho_local,
+                nome_local = excluded.nome_local,
+                detectado_em = excluded.detectado_em",
+            params![
+                &conflito.bancada_id,
+                &conflito.nome_remoto,
+                &conflito.caminho_local,
+                &conflito.nome_local,
+                conflito.detectado_em,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Lista todos os conflitos de bancadas persistidos em `conflitos_bancadas`.
+    pub fn listar_conflitos_bancadas(&self) -> ResRede<Vec<ConflitoBancadaRegistro>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT bancada_id, nome_remoto, caminho_local, nome_local, detectado_em
+             FROM conflitos_bancadas
+             ORDER BY detectado_em ASC, bancada_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ConflitoBancadaRegistro {
+                bancada_id: r.get(0)?,
+                nome_remoto: r.get(1)?,
+                caminho_local: r.get(2)?,
+                nome_local: r.get(3)?,
+                detectado_em: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Remove um conflito de bancada resolvido de `conflitos_bancadas`.
+    pub fn remover_conflito_bancada(&self, bancada_id: &str) -> ResRede<bool> {
+        let afetados = self.conn.execute(
+            "DELETE FROM conflitos_bancadas WHERE bancada_id = ?1",
+            [bancada_id],
+        )?;
+        Ok(afetados > 0)
+    }
+
+    /// Lista todos os dispositivos projetados na tabela `dispositivos`.
+    pub fn listar_dispositivos(&self) -> ResRede<Vec<RegistroDispositivo>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT device_id, device_pub, x25519_pub, nome, papel, capacidades_json,
+                    status, delegado_por, enderecos_json, visto_em,
+                    os, agentes_disponiveis_json, aceita_worker, max_slots, estado_worker
+             FROM dispositivos
+             ORDER BY device_id ASC",
+        )?;
+        let rows = stmt.query_map([], mapear_dispositivo)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
+    /// Obtém um dispositivo pela sua chave pública Ed25519 (`device_pub`).
+    pub fn obter_dispositivo(
+        &self,
+        device_pub: &[u8; 32],
+    ) -> ResRede<Option<RegistroDispositivo>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT device_id, device_pub, x25519_pub, nome, papel, capacidades_json,
+                    status, delegado_por, enderecos_json, visto_em,
+                    os, agentes_disponiveis_json, aceita_worker, max_slots, estado_worker
+             FROM dispositivos
+             WHERE device_pub = ?1",
+        )?;
+        let row = stmt
+            .query_row([device_pub.as_slice()], mapear_dispositivo)
+            .optional()?;
+        row.transpose()
+    }
+
+    /// Atualiza `enderecos_json` e `visto_em` de um dispositivo em transação `BEGIN IMMEDIATE`.
+    /// Retorna `true` se o dispositivo existia e foi atualizado.
+    pub fn atualizar_contato_dispositivo(
+        &mut self,
+        device_pub: &[u8; 32],
+        enderecos: &[String],
+        visto_em: &str,
+    ) -> ResRede<bool> {
+        let enderecos_json = serde_json::to_string(enderecos).map_err(|e| {
+            ErroRede::FormatoInvalido(format!("erro serializando enderecos: {e}"))
+        })?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let afetados = tx.execute(
+            "UPDATE dispositivos SET enderecos_json = ?1, visto_em = ?2 WHERE device_pub = ?3",
+            params![&enderecos_json, visto_em, device_pub.as_slice()],
+        )?;
+        tx.commit()?;
+        Ok(afetados > 0)
+    }
+
+    /// Salva (upsert) um `AtestadoVigencia` em `atestados_vigencia` em transação `BEGIN IMMEDIATE`.
+    ///
+    /// **Anti-rollback:** rejeita um atestado mais antigo (`emitido_em < existente.emitido_em`)
+    /// para o mesmo `device_pub`, a menos que o atestado existente esteja anulado.
+    pub fn salvar_atestado(&mut self, atestado: &AtestadoVigencia) -> ResRede<()> {
+        let atestado_json = serde_json::to_string(atestado).map_err(|e| {
+            ErroRede::FormatoInvalido(format!("erro serializando atestado: {e}"))
+        })?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verificar_anti_rollback_atestado_tx(&tx, atestado)?;
+        tx.execute(
+            "INSERT INTO atestados_vigencia (device_pub, atestado_json, emitido_em, expira_em, anulado_em)
+             VALUES (?1, ?2, ?3, ?4, NULL)
+             ON CONFLICT(device_pub) DO UPDATE SET
+                 atestado_json = excluded.atestado_json,
+                 emitido_em = excluded.emitido_em,
+                 expira_em = excluded.expira_em,
+                 anulado_em = NULL",
+            params![
+                atestado.device_pub.as_slice(),
+                &atestado_json,
+                atestado.emitido_em,
+                atestado.expira_em,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Valida o atestado contra o estado atual do log (`verificar_atestado`) e só então persiste
+    /// atomicamente em transação `BEGIN IMMEDIATE` (com proteção anti-rollback de `emitido_em`).
+    pub fn salvar_atestado_verificado(
+        &mut self,
+        atestado: &AtestadoVigencia,
+        agora_secs: i64,
+    ) -> ResRede<()> {
+        let atestado_json = serde_json::to_string(atestado).map_err(|e| {
+            ErroRede::FormatoInvalido(format!("erro serializando atestado: {e}"))
+        })?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let identidade = ler_identidade_tx(&tx)?.ok_or_else(|| {
+            ErroRede::Invalido("identidade_rede não inicializada".into())
+        })?;
+        let eventos = listar_log_tx(&tx)?;
+        let mut estado = reconstruir_estado(&identidade.raiz_pub, &eventos)?;
+        let suspensos = listar_pubs_suspensos_conn(&tx)?;
+        aplicar_suspensoes_persistidas(&mut estado, &suspensos);
+        verificar_atestado(
+            atestado,
+            &estado,
+            &identidade.dono_id,
+            &identidade.raiz_pub,
+            agora_secs,
+        )?;
+        verificar_anti_rollback_atestado_tx(&tx, atestado)?;
+        tx.execute(
+            "INSERT INTO atestados_vigencia (device_pub, atestado_json, emitido_em, expira_em, anulado_em)
+             VALUES (?1, ?2, ?3, ?4, NULL)
+             ON CONFLICT(device_pub) DO UPDATE SET
+                 atestado_json = excluded.atestado_json,
+                 emitido_em = excluded.emitido_em,
+                 expira_em = excluded.expira_em,
+                 anulado_em = NULL",
+            params![
+                atestado.device_pub.as_slice(),
+                &atestado_json,
+                atestado.emitido_em,
+                atestado.expira_em,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Lê o atestado persistido de um dispositivo.
+    pub fn obter_atestado(&self, device_pub: &[u8; 32]) -> ResRede<Option<RegistroAtestado>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT device_pub, atestado_json, emitido_em, expira_em, anulado_em
+             FROM atestados_vigencia
+             WHERE device_pub = ?1",
+        )?;
+        let row = stmt
+            .query_row([device_pub.as_slice()], mapear_atestado)
+            .optional()?;
+        row.transpose()
+    }
+
+    /// Lista todos os atestados persistidos em `atestados_vigencia`.
+    pub fn listar_atestados(&self) -> ResRede<Vec<RegistroAtestado>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT device_pub, atestado_json, emitido_em, expira_em, anulado_em
+             FROM atestados_vigencia
+             ORDER BY emitido_em DESC",
+        )?;
+        let rows = stmt.query_map([], mapear_atestado)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
+    /// Salva (upsert) um `EnvelopeChave` em transação `BEGIN IMMEDIATE`.
+    pub fn salvar_envelope(&mut self, env: &EnvelopeChave) -> ResRede<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        inserir_envelope_tx(&tx, env)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Obtém um envelope específico pela chave primária composta.
+    pub fn obter_envelope(
+        &self,
+        escopo_id: &str,
+        chave_versao: u32,
+        tipo_chave: TipoChave,
+        destinatario_pub: &[u8; 32],
+    ) -> ResRede<Option<EnvelopeChave>> {
+        let tipo_str = tipo_chave_as_str(tipo_chave);
+        let mut stmt = self.conn.prepare(
+            "SELECT escopo_id, chave_versao, tipo_chave, destinatario_pub, ciphertext, hash_blake3, criado_em
+             FROM envelopes_chaves
+             WHERE escopo_id = ?1 AND chave_versao = ?2 AND tipo_chave = ?3 AND destinatario_pub = ?4",
+        )?;
+        let row = stmt
+            .query_row(
+                params![escopo_id, chave_versao, tipo_str, destinatario_pub.as_slice()],
+                mapear_envelope,
+            )
+            .optional()?;
+        row.transpose()
+    }
+
+    /// Lista envelopes filtrando opcionalmente por `destinatario_pub`, `escopo_id` e/ou `chave_versao`.
+    pub fn listar_envelopes(
+        &self,
+        destinatario_pub: Option<&[u8; 32]>,
+        escopo_id: Option<&str>,
+        chave_versao: Option<u32>,
+    ) -> ResRede<Vec<EnvelopeChave>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT escopo_id, chave_versao, tipo_chave, destinatario_pub, ciphertext, hash_blake3, criado_em
+             FROM envelopes_chaves
+             WHERE (?1 IS NULL OR destinatario_pub = ?1)
+               AND (?2 IS NULL OR escopo_id = ?2)
+               AND (?3 IS NULL OR chave_versao = ?3)
+             ORDER BY escopo_id ASC, chave_versao ASC, tipo_chave ASC",
+        )?;
+        let dest_slice: Option<&[u8]> = destinatario_pub.map(|p| p.as_slice());
+        let rows = stmt.query_map(params![dest_slice, escopo_id, chave_versao], mapear_envelope)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
+    /// Salva (upsert) uma entrada em `catalogo_bancadas` em transação `BEGIN IMMEDIATE`.
+    pub fn salvar_bancada(&mut self, bancada: &BancadaCatalogo) -> ResRede<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        inserir_bancada_tx(&tx, bancada)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Obtém uma bancada do catálogo pelo `bancada_id`.
+    pub fn obter_bancada(&self, bancada_id: &str) -> ResRede<Option<BancadaCatalogo>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT bancada_id, nome, chave_versao_vigente, chave_versao_cofre, metadados_json, atualizado_em
+             FROM catalogo_bancadas
+             WHERE bancada_id = ?1",
+        )?;
+        let row = stmt
+            .query_row([bancada_id], |r| {
+                Ok(BancadaCatalogo {
+                    bancada_id: r.get(0)?,
+                    nome: r.get(1)?,
+                    chave_versao_vigente: r.get(2)?,
+                    chave_versao_cofre: r.get(3)?,
+                    metadados_json: r.get(4)?,
+                    atualizado_em: r.get(5)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Lista todas as bancadas registradas em `catalogo_bancadas`.
+    pub fn listar_bancadas(&self) -> ResRede<Vec<BancadaCatalogo>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT bancada_id, nome, chave_versao_vigente, chave_versao_cofre, metadados_json, atualizado_em
+             FROM catalogo_bancadas
+             ORDER BY nome ASC, bancada_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(BancadaCatalogo {
+                bancada_id: r.get(0)?,
+                nome: r.get(1)?,
+                chave_versao_vigente: r.get(2)?,
+                chave_versao_cofre: r.get(3)?,
+                metadados_json: r.get(4)?,
+                atualizado_em: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Remove uma bancada do catálogo em transação `BEGIN IMMEDIATE`.
+    pub fn remover_bancada(&mut self, bancada_id: &str) -> ResRede<bool> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let afetados = tx.execute(
+            "DELETE FROM catalogo_bancadas WHERE bancada_id = ?1",
+            [bancada_id],
+        )?;
+        tx.commit()?;
+        Ok(afetados > 0)
+    }
+}
+
+fn ler_identidade_tx(tx: &Transaction<'_>) -> ResRede<Option<IdentidadeRede>> {
+    ler_identidade_conn(tx)
+}
+
+fn ler_identidade_conn(conn: &Connection) -> ResRede<Option<IdentidadeRede>> {
+    let mut stmt = conn.prepare(
+        "SELECT dono_id, raiz_pub, r_pub, nick, tag, criado_em FROM identidade_rede LIMIT 1",
+    )?;
+    let row = stmt
+        .query_row([], |r| {
+            let dono_id: String = r.get(0)?;
+            let raiz_blob: Vec<u8> = r.get(1)?;
+            let r_blob: Vec<u8> = r.get(2)?;
+            let nick: String = r.get(3)?;
+            let tag: String = r.get(4)?;
+            let criado_em: String = r.get(5)?;
+            Ok((dono_id, raiz_blob, r_blob, nick, tag, criado_em))
+        })
+        .optional()?;
+
+    match row {
+        None => Ok(None),
+        Some((dono_id, raiz_blob, r_blob, nick, tag, criado_em)) => Ok(Some(IdentidadeRede {
+            dono_id,
+            raiz_pub: blob_32(&raiz_blob, "raiz_pub")?,
+            r_pub: blob_32(&r_blob, "r_pub")?,
+            nick,
+            tag,
+            criado_em,
+        })),
+    }
+}
+
+fn listar_log_tx(tx: &Transaction<'_>) -> ResRede<Vec<EventoLogDispositivos>> {
+    listar_log_conn(tx)
+}
+
+fn listar_log_conn(conn: &Connection) -> ResRede<Vec<EventoLogDispositivos>> {
+    let mut stmt = conn.prepare(
+        "SELECT seq, hash_anterior, hash, tipo, ator_pub, alvo_pub, payload_json, assinatura, criado_em
+         FROM log_dispositivos
+         ORDER BY seq ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let seq: i64 = r.get(0)?;
+        let hash_anterior: Vec<u8> = r.get(1)?;
+        let hash: Vec<u8> = r.get(2)?;
+        let tipo_str: String = r.get(3)?;
+        let ator_pub: Vec<u8> = r.get(4)?;
+        let alvo_pub: Option<Vec<u8>> = r.get(5)?;
+        let payload_json: String = r.get(6)?;
+        let assinatura: Vec<u8> = r.get(7)?;
+        let criado_em: String = r.get(8)?;
+        Ok((
+            seq,
+            hash_anterior,
+            hash,
+            tipo_str,
+            ator_pub,
+            alvo_pub,
+            payload_json,
+            assinatura,
+            criado_em,
+        ))
+    })?;
+
+    let mut out = Vec::new();
+    for item in rows {
+        let (
+            seq,
+            hash_ant_b,
+            hash_b,
+            tipo_str,
+            ator_b,
+            alvo_opt,
+            payload_json,
+            assinatura,
+            criado_em,
+        ) = item?;
+        let alvo_pub = match alvo_opt {
+            Some(b) => Some(blob_32(&b, "alvo_pub")?),
+            None => None,
+        };
+        out.push(EventoLogDispositivos {
+            seq,
+            hash_anterior: blob_32(&hash_ant_b, "hash_anterior")?,
+            hash: blob_32(&hash_b, "hash")?,
+            tipo: TipoEventoLog::from_str_tipo(&tipo_str)?,
+            ator_pub: blob_32(&ator_b, "ator_pub")?,
+            alvo_pub,
+            payload_json,
+            assinatura,
+            criado_em,
+        });
+    }
+    Ok(out)
+}
+
+fn inserir_evento_tx(tx: &Transaction<'_>, evento: &EventoLogDispositivos) -> ResRede<()> {
+    let alvo_slice: Option<&[u8]> = evento.alvo_pub.as_ref().map(|p| p.as_slice());
+    tx.execute(
+        "INSERT INTO log_dispositivos
+            (seq, hash_anterior, hash, tipo, ator_pub, alvo_pub, payload_json, assinatura, criado_em)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            evento.seq,
+            evento.hash_anterior.as_slice(),
+            evento.hash.as_slice(),
+            evento.tipo.as_str(),
+            evento.ator_pub.as_slice(),
+            alvo_slice,
+            &evento.payload_json,
+            &evento.assinatura,
+            &evento.criado_em,
+        ],
+    )?;
+    Ok(())
+}
+
+fn inserir_envelope_tx(tx: &Transaction<'_>, env: &EnvelopeChave) -> ResRede<()> {
+    let tipo_str = tipo_chave_as_str(env.tipo_chave);
+    tx.execute(
+        "INSERT INTO envelopes_chaves
+            (escopo_id, chave_versao, tipo_chave, destinatario_pub, ciphertext, hash_blake3, criado_em)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(escopo_id, chave_versao, tipo_chave, destinatario_pub) DO UPDATE SET
+            ciphertext = excluded.ciphertext,
+            hash_blake3 = excluded.hash_blake3,
+            criado_em = excluded.criado_em",
+        params![
+            &env.escopo_id,
+            env.chave_versao,
+            tipo_str,
+            env.destinatario_pub.as_slice(),
+            &env.ciphertext,
+            env.hash_blake3.as_slice(),
+            &env.criado_em,
+        ],
+    )?;
+    Ok(())
+}
+
+fn inserir_bancada_tx(tx: &Transaction<'_>, bancada: &BancadaCatalogo) -> ResRede<()> {
+    tx.execute(
+        "INSERT INTO catalogo_bancadas
+            (bancada_id, nome, chave_versao_vigente, chave_versao_cofre, metadados_json, atualizado_em)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(bancada_id) DO UPDATE SET
+            nome = excluded.nome,
+            chave_versao_vigente = excluded.chave_versao_vigente,
+            chave_versao_cofre = excluded.chave_versao_cofre,
+            metadados_json = excluded.metadados_json,
+            atualizado_em = excluded.atualizado_em",
+        params![
+            &bancada.bancada_id,
+            &bancada.nome,
+            bancada.chave_versao_vigente,
+            bancada.chave_versao_cofre,
+            &bancada.metadados_json,
+            &bancada.atualizado_em,
+        ],
+    )?;
+    Ok(())
+}
+
+fn listar_pubs_suspensos_conn(conn: &Connection) -> ResRede<Vec<[u8; 32]>> {
+    let mut stmt = conn.prepare("SELECT device_pub FROM suspensoes_dispositivos")?;
+    let rows = stmt.query_map([], |r| {
+        let pub_b: Vec<u8> = r.get(0)?;
+        Ok(pub_b)
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(blob_32(&row?, "device_pub")?);
+    }
+    Ok(out)
+}
+
+fn verificar_anti_rollback_atestado_tx(
+    tx: &Transaction<'_>,
+    atestado: &AtestadoVigencia,
+) -> ResRede<()> {
+    let existente: Option<(i64, Option<i64>)> = tx
+        .query_row(
+            "SELECT emitido_em, anulado_em FROM atestados_vigencia WHERE device_pub = ?1",
+            [atestado.device_pub.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((emitido_existente, anulado_em)) = existente
+        && anulado_em.is_none()
+        && atestado.emitido_em < emitido_existente
+    {
+        return Err(ErroRede::VigenciaInvalida(format!(
+            "rollback de atestado rejeitado: emitido_em ({}) é anterior ao existente ({emitido_existente})",
+            atestado.emitido_em
+        )));
+    }
+    Ok(())
+}
+
+/// Sincroniza a tabela `dispositivos` com o `EstadoConfianca` reconstruído, preservando
+/// `enderecos_json` e `visto_em` locais já registrados e removendo eventuais linhas órfãs
+/// (ex.: após uma arbitragem de fork). Nunca usa `INSERT OR REPLACE`.
+fn sincronizar_dispositivos_tx(tx: &Transaction<'_>, estado: &EstadoConfianca) -> ResRede<()> {
+    // Preserva enderecos_json e visto_em existentes.
+    let mut contatos: BTreeMap<[u8; 32], (String, Option<String>)> = BTreeMap::new();
+    {
+        let mut stmt =
+            tx.prepare("SELECT device_pub, enderecos_json, visto_em FROM dispositivos")?;
+        let rows = stmt.query_map([], |r| {
+            let pub_b: Vec<u8> = r.get(0)?;
+            let end_j: String = r.get(1)?;
+            let visto: Option<String> = r.get(2)?;
+            Ok((pub_b, end_j, visto))
+        })?;
+        for row in rows {
+            let (pub_b, end_j, visto) = row?;
+            if let Ok(pk) = blob_32(&pub_b, "device_pub") {
+                contatos.insert(pk, (end_j, visto));
+            }
+        }
+    }
+
+    // Remove apenas dispositivos que não pertencem mais ao estado reconstruído (ex.: ramo descartado).
+    let presentes: BTreeSet<[u8; 32]> = estado.dispositivos.keys().copied().collect();
+    for pk in contatos.keys() {
+        if !presentes.contains(pk) {
+            tx.execute(
+                "DELETE FROM dispositivos WHERE device_pub = ?1",
+                [pk.as_slice()],
+            )?;
+        }
+    }
+
+    for (pub_key, reg) in &estado.dispositivos {
+        let caps_json = serde_json::to_string(&reg.capacidades).map_err(|e| {
+            ErroRede::FormatoInvalido(format!("erro serializando capacidades: {e}"))
+        })?;
+        let agentes_json = serde_json::to_string(&reg.agentes_disponiveis).map_err(|e| {
+            ErroRede::FormatoInvalido(format!("erro serializando agentes_disponiveis: {e}"))
+        })?;
+        let (enderecos_json, visto_em) = contatos
+            .get(pub_key)
+            .cloned()
+            .unwrap_or_else(|| ("[]".to_string(), reg.visto_em.clone()));
+
+        tx.execute(
+            "INSERT INTO dispositivos (
+                device_id, device_pub, x25519_pub, nome, papel, capacidades_json,
+                status, delegado_por, enderecos_json, visto_em,
+                os, agentes_disponiveis_json, aceita_worker, max_slots, estado_worker
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(device_pub) DO UPDATE SET
+                device_id = excluded.device_id,
+                x25519_pub = excluded.x25519_pub,
+                nome = excluded.nome,
+                papel = excluded.papel,
+                capacidades_json = excluded.capacidades_json,
+                status = excluded.status,
+                delegado_por = excluded.delegado_por,
+                enderecos_json = excluded.enderecos_json,
+                visto_em = excluded.visto_em,
+                os = excluded.os,
+                agentes_disponiveis_json = excluded.agentes_disponiveis_json,
+                aceita_worker = excluded.aceita_worker,
+                max_slots = excluded.max_slots,
+                estado_worker = excluded.estado_worker",
+            params![
+                &reg.device_id,
+                pub_key.as_slice(),
+                reg.x25519_pub.as_slice(),
+                &reg.nome,
+                reg.papel.as_str(),
+                &caps_json,
+                estado_dispositivo_as_str(reg.status),
+                reg.delegado_por.as_deref(),
+                &enderecos_json,
+                visto_em.as_deref(),
+                &reg.os,
+                &agentes_json,
+                if reg.aceita_worker { 1i64 } else { 0i64 },
+                reg.max_slots as i64,
+                estado_worker_as_str(reg.estado_worker),
+            ],
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Anula na tabela `atestados_vigencia` todos os atestados cujo dispositivo ou qualquer
+/// assinante/testemunha esteja `Revogado` ou `Suspenso` no `estado`.
+fn anular_atestados_afetados_tx(
+    tx: &Transaction<'_>,
+    estado: &EstadoConfianca,
+    agora_secs: i64,
+) -> ResRede<()> {
+    let mut invalidos: BTreeSet<[u8; 32]> = estado.revogados.clone();
+    for (pk, reg) in &estado.dispositivos {
+        if matches!(
+            reg.status,
+            EstadoDispositivo::Revogado | EstadoDispositivo::Suspenso
+        ) {
+            invalidos.insert(*pk);
+        }
+    }
+    if invalidos.is_empty() {
+        return Ok(());
+    }
+
+    let mut a_anular: Vec<Vec<u8>> = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT device_pub, atestado_json FROM atestados_vigencia WHERE anulado_em IS NULL",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let pub_b: Vec<u8> = r.get(0)?;
+            let json: String = r.get(1)?;
+            Ok((pub_b, json))
+        })?;
+        for row in rows {
+            let (pub_b, json) = row?;
+            let dev_pub = blob_32(&pub_b, "device_pub")?;
+            let mut afetado = invalidos.contains(&dev_pub);
+            if !afetado && let Ok(at) = serde_json::from_str::<AtestadoVigencia>(&json) {
+                afetado = at
+                    .assinaturas
+                    .iter()
+                    .any(|s| s.assinante_pub != estado.raiz_pub && invalidos.contains(&s.assinante_pub));
+            }
+            if afetado {
+                a_anular.push(pub_b);
+            }
+        }
+    }
+
+    for pub_b in a_anular {
+        tx.execute(
+            "UPDATE atestados_vigencia SET anulado_em = ?1 WHERE device_pub = ?2 AND anulado_em IS NULL",
+            params![agora_secs, &pub_b],
+        )?;
+    }
+
+    Ok(())
+}
+
+fn mapear_dispositivo(r: &rusqlite::Row<'_>) -> rusqlite::Result<ResRede<RegistroDispositivo>> {
+    let device_id: String = r.get(0)?;
+    let device_pub_b: Vec<u8> = r.get(1)?;
+    let x25519_pub_b: Vec<u8> = r.get(2)?;
+    let nome: String = r.get(3)?;
+    let papel_str: String = r.get(4)?;
+    let caps_json: String = r.get(5)?;
+    let status_str: String = r.get(6)?;
+    let delegado_por: Option<String> = r.get(7)?;
+    let enderecos_json: String = r.get(8)?;
+    let visto_em: Option<String> = r.get(9)?;
+    let os: String = r.get(10)?;
+    let agentes_json: String = r.get(11)?;
+    let aceita_worker_i: i64 = r.get(12)?;
+    let max_slots_i: i64 = r.get(13)?;
+    let estado_worker_str: String = r.get(14)?;
+
+    Ok((|| {
+        Ok(RegistroDispositivo {
+            device_id,
+            device_pub: blob_32(&device_pub_b, "device_pub")?,
+            x25519_pub: blob_32(&x25519_pub_b, "x25519_pub")?,
+            nome,
+            papel: papel_from_str(&papel_str)?,
+            capacidades: serde_json::from_str(&caps_json).map_err(|e| {
+                ErroRede::FormatoInvalido(format!("capacidades_json inválido: {e}"))
+            })?,
+            status: estado_dispositivo_from_str(&status_str)?,
+            delegado_por,
+            enderecos: serde_json::from_str(&enderecos_json).map_err(|e| {
+                ErroRede::FormatoInvalido(format!("enderecos_json inválido: {e}"))
+            })?,
+            visto_em,
+            os,
+            agentes_disponiveis: serde_json::from_str(&agentes_json).map_err(|e| {
+                ErroRede::FormatoInvalido(format!("agentes_disponiveis_json inválido: {e}"))
+            })?,
+            aceita_worker: aceita_worker_i != 0,
+            max_slots: u32::try_from(max_slots_i).unwrap_or(0),
+            estado_worker: estado_worker_from_str(&estado_worker_str)?,
+        })
+    })())
+}
+
+fn mapear_atestado(r: &rusqlite::Row<'_>) -> rusqlite::Result<ResRede<RegistroAtestado>> {
+    let pub_b: Vec<u8> = r.get(0)?;
+    let json: String = r.get(1)?;
+    let emitido_em: i64 = r.get(2)?;
+    let expira_em: i64 = r.get(3)?;
+    let anulado_em: Option<i64> = r.get(4)?;
+
+    Ok((|| {
+        let device_pub = blob_32(&pub_b, "device_pub")?;
+        let atestado: AtestadoVigencia = serde_json::from_str(&json)
+            .map_err(|e| ErroRede::FormatoInvalido(format!("atestado_json inválido: {e}")))?;
+        Ok(RegistroAtestado {
+            device_pub,
+            atestado,
+            emitido_em,
+            expira_em,
+            anulado_em,
+        })
+    })())
+}
+
+fn mapear_envelope(r: &rusqlite::Row<'_>) -> rusqlite::Result<ResRede<EnvelopeChave>> {
+    let escopo_id: String = r.get(0)?;
+    let chave_versao: u32 = r.get(1)?;
+    let tipo_str: String = r.get(2)?;
+    let dest_b: Vec<u8> = r.get(3)?;
+    let ciphertext: Vec<u8> = r.get(4)?;
+    let hash_b: Vec<u8> = r.get(5)?;
+    let criado_em: String = r.get(6)?;
+
+    Ok((|| {
+        Ok(EnvelopeChave {
+            escopo_id,
+            chave_versao,
+            tipo_chave: tipo_chave_from_str(&tipo_str)?,
+            destinatario_pub: blob_32(&dest_b, "destinatario_pub")?,
+            ciphertext,
+            hash_blake3: blob_32(&hash_b, "hash_blake3")?,
+            criado_em,
+        })
+    })())
+}
+
+fn blob_32(bytes: &[u8], campo: &str) -> ResRede<[u8; 32]> {
+    bytes.try_into().map_err(|_| {
+        ErroRede::FormatoInvalido(format!(
+            "campo '{campo}' esperava 32 bytes, recebido {}",
+            bytes.len()
+        ))
+    })
+}
+
+fn papel_from_str(s: &str) -> ResRede<PapelDispositivo> {
+    match s {
+        "par" => Ok(PapelDispositivo::Par),
+        "librarian" => Ok(PapelDispositivo::Librarian),
+        "companion" => Ok(PapelDispositivo::Companion),
+        outro => Err(ErroRede::FormatoInvalido(format!(
+            "papel desconhecido: {outro}"
+        ))),
+    }
+}
+
+fn estado_dispositivo_as_str(s: EstadoDispositivo) -> &'static str {
+    match s {
+        EstadoDispositivo::Ativo => "ativo",
+        EstadoDispositivo::Revogado => "revogado",
+        EstadoDispositivo::Aposentado => "aposentado",
+        EstadoDispositivo::Suspenso => "suspenso",
+    }
+}
+
+fn estado_dispositivo_from_str(s: &str) -> ResRede<EstadoDispositivo> {
+    match s {
+        "ativo" => Ok(EstadoDispositivo::Ativo),
+        "revogado" => Ok(EstadoDispositivo::Revogado),
+        "aposentado" => Ok(EstadoDispositivo::Aposentado),
+        "suspenso" => Ok(EstadoDispositivo::Suspenso),
+        outro => Err(ErroRede::FormatoInvalido(format!(
+            "status de dispositivo desconhecido: {outro}"
+        ))),
+    }
+}
+
+fn estado_worker_as_str(s: EstadoWorker) -> &'static str {
+    match s {
+        EstadoWorker::Desligado => "desligado",
+        EstadoWorker::Disponivel => "disponivel",
+        EstadoWorker::Drenando => "drenando",
+        EstadoWorker::Pausado => "pausado",
+    }
+}
+
+fn estado_worker_from_str(s: &str) -> ResRede<EstadoWorker> {
+    match s {
+        "desligado" => Ok(EstadoWorker::Desligado),
+        "disponivel" => Ok(EstadoWorker::Disponivel),
+        "drenando" => Ok(EstadoWorker::Drenando),
+        "pausado" => Ok(EstadoWorker::Pausado),
+        outro => Err(ErroRede::FormatoInvalido(format!(
+            "estado_worker desconhecido: {outro}"
+        ))),
+    }
+}
+
+fn tipo_chave_as_str(t: TipoChave) -> &'static str {
+    match t {
+        TipoChave::Rede => "rede",
+        TipoChave::Catalogo => "catalogo",
+        TipoChave::Bancada => "bancada",
+        TipoChave::CofreSync => "cofre_sync",
+        TipoChave::Canal => "canal",
+    }
+}
+
+fn tipo_chave_from_str(s: &str) -> ResRede<TipoChave> {
+    match s {
+        "rede" => Ok(TipoChave::Rede),
+        "catalogo" => Ok(TipoChave::Catalogo),
+        "bancada" => Ok(TipoChave::Bancada),
+        "cofre_sync" => Ok(TipoChave::CofreSync),
+        "canal" => Ok(TipoChave::Canal),
+        outro => Err(ErroRede::FormatoInvalido(format!(
+            "tipo_chave desconhecido: {outro}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use ed25519_dalek::SigningKey;
+
+    use super::*;
+    use crate::rede::log_dispositivos::{PayloadDelegar, PayloadRevogar};
+    use crate::rede::vigencia::{assinar_atestado, criar_atestado_inicial, criar_atestado_renovacao};
+
+    const T0: i64 = 1_760_000_000;
+
+    fn chave(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    #[test]
+    fn persistencia_completa_catalogo_worker_ganchos_envelopes_bancadas_e_anulacao() {
+        let mut cat = CatalogoDono::abrir_em_memoria().unwrap();
+
+        // Confere PRAGMAs básicos
+        let user_version: i32 = cat
+            .conexao()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        let fk: i32 = cat
+            .conexao()
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(user_version, SCHEMA_VERSAO);
+        assert_eq!(fk, 1);
+
+        let raiz = chave(80);
+        let par_a = chave(81);
+        let par_b = chave(82);
+        let comp_c = chave(83);
+        let raiz_pub = raiz.verifying_key().to_bytes();
+        let a_pub = par_a.verifying_key().to_bytes();
+        let b_pub = par_b.verifying_key().to_bytes();
+        let c_pub = comp_c.verifying_key().to_bytes();
+
+        // 1. Inicializar identidade
+        let id = IdentidadeRede {
+            dono_id: "dono-paulo".into(),
+            raiz_pub,
+            r_pub: [0x55; 32],
+            nick: "paulo".into(),
+            tag: "7k2m".into(),
+            criado_em: "2026-12-18T10:00:00Z".into(),
+        };
+        cat.inicializar_identidade(&id).unwrap();
+        assert_eq!(cat.obter_identidade().unwrap().unwrap(), id);
+
+        // 2. Delegar par A (com os 5 campos de gancho do Worker Remoto #134)
+        let e1 = EventoLogDispositivos::criar_delegar(
+            1,
+            [0u8; 32],
+            a_pub,
+            &PayloadDelegar {
+                device_id: "dev-linux".into(),
+                x25519_pub: [0x11; 32],
+                nome: "Desktop Linux".into(),
+                papel: PapelDispositivo::Par,
+                capacidades: vec!["sync".into(), "admin".into()],
+                os: "linux".into(),
+                agentes_disponiveis: vec!["claude".into(), "codex".into()],
+                aceita_worker: false,
+                max_slots: 0,
+                estado_worker: EstadoWorker::Desligado,
+                envelopes_hashes: vec![],
+                chaves_versao: BTreeMap::new(),
+            },
+            "2026-12-18T10:00:01Z",
+            &raiz,
+        )
+        .unwrap();
+        let st1 = cat.anexar_evento_log(&e1, T0).unwrap();
+
+        // Verifica projeção com os 5 campos de gancho do Worker Remoto
+        let dev_a = cat.obter_dispositivo(&a_pub).unwrap().unwrap();
+        assert_eq!(dev_a.os, "linux");
+        assert_eq!(dev_a.agentes_disponiveis, vec!["claude", "codex"]);
+        assert!(!dev_a.aceita_worker);
+        assert_eq!(dev_a.max_slots, 0);
+        assert_eq!(dev_a.estado_worker, EstadoWorker::Desligado);
+
+        // Atualiza endereços e visto_em de A (deve ser preservado nos próximos eventos do log!)
+        assert!(
+            cat.atualizar_contato_dispositivo(
+                &a_pub,
+                &["192.168.1.10:7478".into(), "100.64.0.1:7478".into()],
+                "2026-12-18T10:00:30Z",
+            )
+            .unwrap()
+        );
+
+        // 3. Delegar par B e companion C
+        let e2 = EventoLogDispositivos::criar_delegar(
+            2,
+            e1.hash,
+            b_pub,
+            &PayloadDelegar {
+                device_id: "dev-win".into(),
+                x25519_pub: [0x22; 32],
+                nome: "Notebook Win11".into(),
+                papel: PapelDispositivo::Par,
+                capacidades: vec!["sync".into(), "admin".into()],
+                os: "windows".into(),
+                agentes_disponiveis: vec!["claude".into()],
+                aceita_worker: false,
+                max_slots: 0,
+                estado_worker: EstadoWorker::Desligado,
+                envelopes_hashes: vec![],
+                chaves_versao: BTreeMap::new(),
+            },
+            "2026-12-18T10:01:00Z",
+            &par_a,
+        )
+        .unwrap();
+        cat.anexar_evento_log(&e2, T0 + 60).unwrap();
+
+        let e3 = EventoLogDispositivos::criar_delegar(
+            3,
+            e2.hash,
+            c_pub,
+            &PayloadDelegar {
+                device_id: "dev-android".into(),
+                x25519_pub: [0x33; 32],
+                nome: "Android".into(),
+                papel: PapelDispositivo::Companion,
+                capacidades: vec!["assinar".into()],
+                os: "android".into(),
+                agentes_disponiveis: vec![],
+                aceita_worker: false,
+                max_slots: 0,
+                estado_worker: EstadoWorker::Desligado,
+                envelopes_hashes: vec![],
+                chaves_versao: BTreeMap::new(),
+            },
+            "2026-12-18T10:02:00Z",
+            &par_a,
+        )
+        .unwrap();
+        let st3 = cat.anexar_evento_log(&e3, T0 + 120).unwrap();
+
+        // Contatos locais de A foram preservados após novos eventos no log
+        let dev_a_apos = cat.obter_dispositivo(&a_pub).unwrap().unwrap();
+        assert_eq!(
+            dev_a_apos.enderecos,
+            vec!["192.168.1.10:7478", "100.64.0.1:7478"]
+        );
+        assert_eq!(dev_a_apos.visto_em.as_deref(), Some("2026-12-18T10:00:30Z"));
+
+        // 4. Salvar atestados: A (assinado por A + raiz), B (assinado por B + A), C (testemunhado por B!)
+        let at_a = criar_atestado_inicial(
+            "dono-paulo",
+            PapelDispositivo::Par,
+            vec!["sync".into(), "admin".into()],
+            st1.cabeca_log,
+            T0,
+            &par_a,
+            &raiz,
+        )
+        .unwrap();
+        cat.salvar_atestado_verificado(&at_a, T0 + 120).unwrap();
+
+        let at_b = criar_atestado_inicial(
+            "dono-paulo",
+            PapelDispositivo::Par,
+            vec!["sync".into(), "admin".into()],
+            st3.cabeca_log,
+            T0 + 120,
+            &par_b,
+            &par_a,
+        )
+        .unwrap();
+        cat.salvar_atestado_verificado(&at_b, T0 + 120).unwrap();
+
+        let mut at_c = criar_atestado_renovacao(
+            "dono-paulo",
+            PapelDispositivo::Companion,
+            vec!["assinar".into()],
+            st3.cabeca_log,
+            T0 + 120,
+            &comp_c,
+        )
+        .unwrap();
+        assinar_atestado(&mut at_c, &par_b);
+        cat.salvar_atestado_verificado(&at_c, T0 + 120).unwrap();
+
+        // 5. Revogar B -> deve anular automaticamente tanto o atestado de B quanto o atestado de C
+        // (onde B era testemunha), mantendo o atestado de A intacto!
+        let e4 = EventoLogDispositivos::criar_revogar(
+            4,
+            e3.hash,
+            b_pub,
+            &PayloadRevogar {
+                envelopes_hashes: vec![*blake3::hash(b"rot-catalogo-e4").as_bytes()],
+                ..Default::default()
+            },
+            "2026-12-18T10:05:00Z",
+            &par_a,
+        )
+        .unwrap();
+        cat.anexar_evento_log(&e4, T0 + 300).unwrap();
+
+        assert!(cat.obter_atestado(&a_pub).unwrap().unwrap().anulado_em.is_none());
+        assert_eq!(
+            cat.obter_atestado(&b_pub).unwrap().unwrap().anulado_em,
+            Some(T0 + 300)
+        );
+        assert_eq!(
+            cat.obter_atestado(&c_pub).unwrap().unwrap().anulado_em,
+            Some(T0 + 300)
+        );
+
+        // 6. Envelopes de chaves
+        let env_cat = EnvelopeChave {
+            escopo_id: "catalogo_dono".into(),
+            chave_versao: 2,
+            tipo_chave: TipoChave::Catalogo,
+            destinatario_pub: [0x11; 32],
+            ciphertext: vec![1, 2, 3, 4],
+            hash_blake3: *blake3::hash(&[1, 2, 3, 4]).as_bytes(),
+            criado_em: "2026-12-18T10:05:00Z".into(),
+        };
+        let env_rec = EnvelopeChave {
+            escopo_id: "catalogo_dono".into(),
+            chave_versao: 2,
+            tipo_chave: TipoChave::Catalogo,
+            destinatario_pub: [0x55; 32],
+            ciphertext: vec![9, 8, 7, 6],
+            hash_blake3: *blake3::hash(&[9, 8, 7, 6]).as_bytes(),
+            criado_em: "2026-12-18T10:05:00Z".into(),
+        };
+        cat.salvar_envelope(&env_cat).unwrap();
+        cat.salvar_envelope(&env_rec).unwrap();
+
+        assert_eq!(
+            cat.obter_envelope("catalogo_dono", 2, TipoChave::Catalogo, &[0x11; 32])
+                .unwrap()
+                .unwrap(),
+            env_cat
+        );
+        assert_eq!(
+            cat.listar_envelopes(Some(&[0x55; 32]), Some("catalogo_dono"), Some(2))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            cat.listar_envelopes(None, Some("catalogo_dono"), Some(2))
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // 7. Catálogo de bancadas
+        let bancada = BancadaCatalogo {
+            bancada_id: "bancada-uuid-1".into(),
+            nome: "Trabalho".into(),
+            chave_versao_vigente: 2,
+            chave_versao_cofre: 3,
+            metadados_json: r#"{"cor":"azul"}"#.into(),
+            atualizado_em: "2026-12-18T10:06:00Z".into(),
+        };
+        cat.salvar_bancada(&bancada).unwrap();
+        assert_eq!(
+            cat.obter_bancada("bancada-uuid-1").unwrap().unwrap(),
+            bancada
+        );
+        assert_eq!(cat.listar_bancadas().unwrap().len(), 1);
+        assert!(cat.remover_bancada("bancada-uuid-1").unwrap());
+        assert!(cat.obter_bancada("bancada-uuid-1").unwrap().is_none());
+
+        // 8. Log e estado reconstruído batem
+        assert_eq!(cat.listar_log_dispositivos().unwrap().len(), 4);
+        let st_atual = cat.reconstruir_estado_atual().unwrap();
+        assert_eq!(st_atual.cabeca_log.seq, 4);
+        assert_eq!(cat.listar_dispositivos().unwrap().len(), 3);
+
+        // 9. Reaplicar cadeia (ex.: após arbitragem/sync) preserva contatos locais
+        let eventos = cat.listar_log_dispositivos().unwrap();
+        let st_reap = cat.reaplicar_log(&eventos, T0 + 400).unwrap();
+        assert_eq!(st_reap.cabeca_log.seq, 4);
+        let dev_a_reap = cat.obter_dispositivo(&a_pub).unwrap().unwrap();
+        assert_eq!(
+            dev_a_reap.enderecos,
+            vec!["192.168.1.10:7478", "100.64.0.1:7478"]
+        );
+    }
+
+    #[test]
+    fn abrir_em_arquivo_temporario_com_wal_e_reabrir() {
+        let dir = std::env::temp_dir().join(format!(
+            "atelier-catalogo-teste-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let caminho = dir.join("catalogo_dono.db");
+
+        {
+            let mut cat = CatalogoDono::abrir(&caminho).unwrap();
+            let modo: String = cat
+                .conexao()
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(modo.to_lowercase(), "wal");
+
+            cat.inicializar_identidade(&IdentidadeRede {
+                dono_id: "dono-tmp".into(),
+                raiz_pub: [1u8; 32],
+                r_pub: [2u8; 32],
+                nick: "paulo".into(),
+                tag: "abcd".into(),
+                criado_em: "2026-12-18T10:00:00Z".into(),
+            })
+            .unwrap();
+        }
+
+        // Reabre do disco e confirma persistência
+        {
+            let cat = CatalogoDono::abrir(&caminho).unwrap();
+            let id = cat.obter_identidade().unwrap().unwrap();
+            assert_eq!(id.dono_id, "dono-tmp");
+            assert_eq!(id.nick, "paulo");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a4_suspensoes_conflitos_inicializacao_atomica_e_anti_rollback() {
+        use crate::rede::log_dispositivos::PayloadArbitrarRaiz;
+
+        let mut cat = CatalogoDono::abrir_em_memoria().unwrap();
+        let raiz = chave(160);
+        let par_a = chave(161);
+        let par_b = chave(162);
+        let raiz_pub = raiz.verifying_key().to_bytes();
+        let a_pub = par_a.verifying_key().to_bytes();
+        let b_pub = par_b.verifying_key().to_bytes();
+
+        let id = IdentidadeRede {
+            dono_id: "dono-a4".into(),
+            raiz_pub,
+            r_pub: [0x44; 32],
+            nick: "paulo".into(),
+            tag: "7k2m".into(),
+            criado_em: "2026-12-18T10:00:00Z".into(),
+        };
+
+        let e1 = EventoLogDispositivos::criar_delegar(
+            1,
+            [0u8; 32],
+            a_pub,
+            &PayloadDelegar {
+                device_id: "dev-a".into(),
+                x25519_pub: [0x11; 32],
+                nome: "PC A".into(),
+                papel: PapelDispositivo::Par,
+                capacidades: vec!["admin".into()],
+                os: "linux".into(),
+                agentes_disponiveis: vec![],
+                aceita_worker: false,
+                max_slots: 0,
+                estado_worker: EstadoWorker::Desligado,
+                envelopes_hashes: vec![],
+                chaves_versao: BTreeMap::new(),
+            },
+            "2026-12-18T10:00:00Z",
+            &raiz,
+        )
+        .unwrap();
+
+        let cab1 = crate::rede::tipos::CabecaLog {
+            seq: 1,
+            hash: e1.hash,
+        };
+        let at_invalido = criar_atestado_inicial(
+            "outro-dono-errado",
+            PapelDispositivo::Par,
+            vec!["admin".into()],
+            cab1,
+            T0,
+            &par_a,
+            &raiz,
+        )
+        .unwrap();
+
+        // 1. inicializar_rede_atomica falha com rollback completo se o atestado for inválido!
+        assert!(
+            cat.inicializar_rede_atomica(&id, &e1, &at_invalido, &[], &[], T0)
+                .is_err()
+        );
+        assert!(
+            cat.obter_identidade().unwrap().is_none(),
+            "falha na inicialização atômica não pode deixar identidade_rede parcial"
+        );
+        assert!(cat.listar_log_dispositivos().unwrap().is_empty());
+
+        // 2. inicializar_rede_atomica com tudo válido grava identidade + log + atestado + envelopes + bancadas
+        let at_a = criar_atestado_inicial(
+            "dono-a4",
+            PapelDispositivo::Par,
+            vec!["admin".into()],
+            cab1,
+            T0 + 100,
+            &par_a,
+            &raiz,
+        )
+        .unwrap();
+        let env1 = EnvelopeChave {
+            escopo_id: "rede".into(),
+            chave_versao: 1,
+            tipo_chave: TipoChave::Rede,
+            destinatario_pub: [0x11; 32],
+            ciphertext: vec![1, 2, 3],
+            hash_blake3: *blake3::hash(&[1, 2, 3]).as_bytes(),
+            criado_em: "2026-12-18T10:00:00Z".into(),
+        };
+        let b1 = BancadaCatalogo {
+            bancada_id: "b-1".into(),
+            nome: "Principal".into(),
+            chave_versao_vigente: 1,
+            chave_versao_cofre: 1,
+            metadados_json: "{}".into(),
+            atualizado_em: "2026-12-18T10:00:00Z".into(),
+        };
+        cat.inicializar_rede_atomica(&id, &e1, &at_a, &[env1], &[b1], T0 + 100)
+            .unwrap();
+        assert_eq!(cat.obter_identidade().unwrap().unwrap(), id);
+        assert_eq!(cat.listar_bancadas().unwrap().len(), 1);
+        assert_eq!(cat.listar_envelopes(None, None, None).unwrap().len(), 1);
+
+        // 3. Anti-rollback em salvar_atestado: rejeita atestado com emitido_em mais antigo!
+        let at_a_antigo = criar_atestado_inicial(
+            "dono-a4",
+            PapelDispositivo::Par,
+            vec!["admin".into()],
+            cab1,
+            T0,
+            &par_a,
+            &raiz,
+        )
+        .unwrap();
+        assert!(matches!(
+            cat.salvar_atestado(&at_a_antigo),
+            Err(ErroRede::VigenciaInvalida(_))
+        ));
+
+        // 4. Delegar B -> cadeia tem 2 eventos
+        let e2 = EventoLogDispositivos::criar_delegar(
+            2,
+            e1.hash,
+            b_pub,
+            &PayloadDelegar {
+                device_id: "dev-b".into(),
+                x25519_pub: [0x22; 32],
+                nome: "PC B".into(),
+                papel: PapelDispositivo::Par,
+                capacidades: vec!["admin".into()],
+                os: "linux".into(),
+                agentes_disponiveis: vec![],
+                aceita_worker: false,
+                max_slots: 0,
+                estado_worker: EstadoWorker::Desligado,
+                envelopes_hashes: vec![],
+                chaves_versao: BTreeMap::new(),
+            },
+            "2026-12-18T10:01:00Z",
+            &par_a,
+        )
+        .unwrap();
+        cat.anexar_evento_log(&e2, T0 + 200).unwrap();
+
+        // 5. Anti-rollback em reaplicar_log: rejeita cadeia mais curta [e1] sem ArbitrarRaiz!
+        assert!(matches!(
+            cat.reaplicar_log(&[e1.clone()], T0 + 250),
+            Err(ErroRede::ConflitoLog(_))
+        ));
+
+        // 6. Suspensão persistida sobrevive a reconstruir_estado_atual()!
+        assert!(!cat.esta_suspenso(&b_pub).unwrap());
+        cat.registrar_suspensao(&b_pub, "fork detectado", T0 + 300)
+            .unwrap();
+        assert!(cat.esta_suspenso(&b_pub).unwrap());
+        assert_eq!(cat.listar_suspensoes().unwrap().len(), 1);
+        let st_susp = cat.reconstruir_estado_atual().unwrap();
+        assert_eq!(st_susp.dispositivos[&b_pub].status, EstadoDispositivo::Suspenso);
+        assert!(st_susp.sinal_atencao);
+
+        // ArbitrarRaiz em reaplicar_log (mesmo com cadeia divergente/mais curta após prefixo) é aceito e limpa suspensões!
+        let e2_arb = EventoLogDispositivos::criar_arbitrar_raiz(
+            2,
+            e1.hash,
+            &PayloadArbitrarRaiz {
+                motivo: "raiz descartou ramo divergente".into(),
+                ..Default::default()
+            },
+            "2026-12-18T10:02:00Z",
+            &raiz,
+        )
+        .unwrap();
+        cat.reaplicar_log(&[e1, e2_arb], T0 + 350).unwrap();
+        assert!(cat.listar_suspensoes().unwrap().is_empty());
+        assert!(!cat.esta_suspenso(&b_pub).unwrap());
+
+        // limpar_suspensoes_por_arbitragem direto também funciona
+        cat.registrar_suspensao(&a_pub, "teste", T0 + 400).unwrap();
+        assert!(cat.esta_suspenso(&a_pub).unwrap());
+        cat.limpar_suspensoes_por_arbitragem().unwrap();
+        assert!(!cat.esta_suspenso(&a_pub).unwrap());
+
+        // 7. conflitos_bancadas: salvar, listar e remover
+        let conflito = ConflitoBancadaRegistro {
+            bancada_id: "b-conf".into(),
+            nome_remoto: "Trabalho".into(),
+            caminho_local: "/tmp/trabalho".into(),
+            nome_local: "Trabalho".into(),
+            detectado_em: T0 + 500,
+        };
+        cat.salvar_conflito_bancada(&conflito).unwrap();
+        assert_eq!(cat.listar_conflitos_bancadas().unwrap(), vec![conflito]);
+        assert!(cat.remover_conflito_bancada("b-conf").unwrap());
+        assert!(cat.listar_conflitos_bancadas().unwrap().is_empty());
+    }
+}

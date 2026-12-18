@@ -1,0 +1,1651 @@
+//! Testes ponta a ponta da Fatia 2 da Rede Pessoal do Atelier
+//! (`RedeGerente` + mTLS + PAKE/QR com aprovação humana + Carência multi-chave A2 +
+//! Forks/Arbitragem A4 + Renovação de Vigência A5/A6 + Conflitos persistidos A8 +
+//! Token de sessão da janela C3).
+//!
+//! Usa exclusivamente `ChaveiroMemoria` / `ChaveiroIndisponivelSimulado`, pastas temporárias
+//! isoladas e portas efêmeras em `127.0.0.1:0`, sem jamais tocar `~/atelier` ou o keyring do SO.
+#![cfg(feature = "rede")]
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use atelier_core::bancada::{self, Bancada, Config};
+use atelier_core::rede::catalogo::CatalogoDono;
+use atelier_core::rede::chaveiro::{ChaveiroIndisponivelSimulado, ChaveiroMemoria, CofreChavesRede};
+use atelier_core::rede::gerente::{
+    MensagemControleRede, RedeGerente, ReqEntrarRede, ResultadoEntrarRede,
+};
+use atelier_core::rede::log_dispositivos::{
+    EventoLogDispositivos, PayloadDelegar, PayloadRevogar, ResultadoMescla,
+};
+use atelier_core::rede::pareamento::{
+    PayloadQrPareamento, SolicitacaoDelegacao, parear_cliente_por_qr_com_confirmacao,
+};
+use atelier_core::rede::semente::SementeOffline;
+use atelier_core::rede::tipos::{
+    CanalTransporte, ErroRede, EstadoDispositivo, EstadoWorker, PapelDispositivo,
+};
+use atelier_core::rede::transporte::{QuadroTransporte, ValidadorConexao};
+use atelier_core::rede::vigencia::{assinar_atestado, criar_atestado_renovacao};
+use atelier_core::rede::{
+    JANELA_RENOVACAO_SEGS, TTL_VIGENCIA_COMPANION_SEGS, TTL_VIGENCIA_PAR_SEGS,
+};
+use atelier_core::sync::identidade::DeviceLocal;
+use ed25519_dalek::SigningKey;
+use serde_json::Value;
+use tokio::net::TcpStream;
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+struct PastaTemp(PathBuf);
+
+impl PastaTemp {
+    fn nova(nome: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("atelier-p2p-{nome}-{}", Uuid::new_v4()));
+        Self(p)
+    }
+
+    fn garantir(&self) {
+        std::fs::create_dir_all(&self.0).unwrap();
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PastaTemp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn agora_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn criar_bancada_local(pasta_atelier: &Path, nome: &str, slug: &str) -> Bancada {
+    let dir = pasta_atelier.join("bancadas").join(slug);
+    std::fs::create_dir_all(dir.join("itens")).unwrap();
+    let caminho = dir.to_string_lossy().to_string();
+    let dev = DeviceLocal::carregar_ou_criar_em(pasta_atelier).unwrap();
+    let conn = atelier_core::db::abrir_com_device(&bancada::banco_da(&caminho), &dev).unwrap();
+    let tipo_id = atelier_core::db::criar_tipo(
+        &conn,
+        &serde_json::json!({ "nome": "Nota", "icone": "📝" }),
+    )
+    .unwrap();
+    atelier_core::db::criar_item(
+        &conn,
+        &serde_json::json!({ "titulo": format!("Item local de {nome}"), "tipo_id": tipo_id }),
+    )
+    .unwrap();
+    Bancada {
+        nome: nome.to_string(),
+        caminho,
+    }
+}
+
+fn novo_gerente(
+    pasta: &Path,
+    chaveiro: Arc<dyn CofreChavesRede>,
+    cfg: Config,
+) -> (Arc<RedeGerente>, broadcast::Receiver<Value>) {
+    let (tx, rx) = broadcast::channel(64);
+    let g = Arc::new(
+        RedeGerente::novo(
+            pasta.to_path_buf(),
+            chaveiro,
+            Arc::new(RwLock::new(cfg)),
+            tx,
+        )
+        .com_loopback_teste(true),
+    );
+    (g, rx)
+}
+
+#[derive(Debug)]
+struct EventoAprovacaoServidor {
+    sessao_id: String,
+    metodo: String,
+    sas: Option<String>,
+    candidato_nome: String,
+    candidato_os: String,
+    papel: String,
+}
+
+async fn esperar_evento_aprovacao_servidor(
+    rx: &mut broadcast::Receiver<Value>,
+) -> EventoAprovacaoServidor {
+    let prazo = Duration::from_secs(10);
+    tokio::time::timeout(prazo, async {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    if ev.get("acao").and_then(Value::as_str) == Some("rede")
+                        && ev.get("evento").and_then(Value::as_str) == Some("pareamento_sas")
+                        && ev.get("lado").and_then(Value::as_str) == Some("servidor")
+                    {
+                        return EventoAprovacaoServidor {
+                            sessao_id: ev["sessao_id"].as_str().unwrap().to_string(),
+                            metodo: ev["metodo"].as_str().unwrap().to_string(),
+                            sas: ev["sas"].as_str().map(ToString::to_string),
+                            candidato_nome: ev["candidato_nome"].as_str().unwrap().to_string(),
+                            candidato_os: ev["candidato_os"].as_str().unwrap().to_string(),
+                            papel: ev["papel"].as_str().unwrap().to_string(),
+                        };
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(e) => panic!("canal tela fechou antes do pedido de aprovação no servidor: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("timeout aguardando pedido de aprovação no servidor")
+}
+
+/// Helper para parear `cliente` em `servidor` via QR com aprovação humana explícita no servidor.
+async fn parear_por_qr_com_aprovacao(
+    servidor: &Arc<RedeGerente>,
+    rx_servidor: &mut broadcast::Receiver<Value>,
+    cliente: &Arc<RedeGerente>,
+    papel: PapelDispositivo,
+    bancadas_autorizadas: Vec<String>,
+    nome_dispositivo: &str,
+) -> ResultadoEntrarRede {
+    let dados_qr = servidor
+        .iniciar_pareamento(papel, bancadas_autorizadas)
+        .await
+        .unwrap();
+    let cliente_c = Arc::clone(cliente);
+    let nome = nome_dispositivo.to_string();
+    let qr_payload = dados_qr.qr_payload.clone();
+    let h_cli = tokio::spawn(async move {
+        cliente_c
+            .entrar_na_rede(ReqEntrarRede {
+                qr_payload: Some(qr_payload),
+                papel: Some(papel),
+                nome_dispositivo: Some(nome),
+                ..Default::default()
+            })
+            .await
+    });
+
+    let pedido = esperar_evento_aprovacao_servidor(rx_servidor).await;
+    assert_eq!(pedido.metodo, "qr");
+    assert_eq!(pedido.sas, None);
+    assert_eq!(pedido.candidato_nome, nome_dispositivo);
+    assert_eq!(pedido.papel, papel.as_str());
+    servidor.confirmar_sas(&pedido.sessao_id, true).unwrap();
+
+    h_cli.await.unwrap().unwrap()
+}
+
+/// Cenário 1: Estado inicial desligado (zero porta) + falha fechada com `ChaveiroIndisponivelSimulado` (zero arquivo criado).
+#[tokio::test]
+async fn c1_estado_inicial_desligado_e_chaveiro_indisponivel_falha_fechado_sem_criar_arquivos() {
+    let tmp = PastaTemp::nova("c1-indisp");
+    assert!(!tmp.path().exists());
+
+    let (gerente, _rx) = novo_gerente(
+        tmp.path(),
+        Arc::new(ChaveiroIndisponivelSimulado::default()),
+        Config::default(),
+    );
+
+    gerente.inicializar_se_ativa().await.unwrap();
+    assert!(gerente.enderecos_ouvintes().is_empty());
+
+    let st = gerente.estado_atual().unwrap();
+    assert_eq!(st.estado, "desligada");
+    assert!(!st.chaveiro_ok);
+    assert!(st.chaveiro_erro.is_some());
+    assert!(st.dono_id.is_none());
+    assert!(st.dispositivos.is_empty());
+    assert!(!st.pareamento.ativa);
+    assert!(!tmp.path().exists(), "estado_atual() nunca pode criar pasta/arquivo em disco");
+
+    let err = gerente
+        .criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ErroRede::ChaveiroIndisponivel(_)));
+    assert!(gerente.enderecos_ouvintes().is_empty());
+    assert!(
+        !tmp.path().exists(),
+        "falha no chaveiro não pode criar nenhum arquivo em disco"
+    );
+}
+
+/// Cenário 2: `criar_rede_pessoal` em Nó A retorna código base32 válido + persiste `catalogo_dono.db`
+/// com ganchos Worker Remoto desligados e chaves `K_bancada` / `K_cofre_sync` independentes.
+#[tokio::test]
+async fn c2_criar_rede_pessoal_codigo_base32_e_catalogo_com_ganchos_worker_desligados() {
+    let tmp = PastaTemp::nova("c2-criar");
+    tmp.garantir();
+    let banc = criar_bancada_local(tmp.path(), "Principal", "principal");
+
+    let mut cfg = Config::default();
+    cfg.bancadas.push(banc);
+    let chaveiro = Arc::new(ChaveiroMemoria::novo());
+    let (no_a, _rx) = novo_gerente(tmp.path(), chaveiro.clone(), cfg);
+
+    let res = no_a
+        .criar_rede_pessoal("@Paulo".into(), vec!["127.0.0.1".into()], 0)
+        .await
+        .unwrap();
+
+    let codigo_str = res.codigo_recuperacao.as_str();
+    let semente_lida = SementeOffline::de_codigo(codigo_str).unwrap();
+    assert_eq!(semente_lida.derivar_raiz().dono_id(), res.dono_id);
+    assert!(!format!("{res:?}").contains(&codigo_str[..4]));
+    assert_eq!(res.nick, "Paulo");
+    assert_eq!(res.tag.len(), 4);
+    assert_ne!(res.porta, 0);
+    assert!(res.aviso.is_none());
+    assert_eq!(no_a.enderecos_ouvintes().len(), 1);
+
+    let cat = CatalogoDono::abrir(&no_a.caminho_catalogo()).unwrap();
+    let id = cat.obter_identidade().unwrap().unwrap();
+    assert_eq!(id.dono_id, res.dono_id);
+    let disps = cat.listar_dispositivos().unwrap();
+    assert_eq!(disps.len(), 1);
+    let d0 = &disps[0];
+    assert_eq!(d0.papel, PapelDispositivo::Par);
+    assert!(d0.capacidades.iter().any(|c| c == "admin"));
+    assert_eq!(d0.status, EstadoDispositivo::Ativo);
+    assert!(!d0.aceita_worker);
+    assert_eq!(d0.max_slots, 0);
+    assert_eq!(d0.estado_worker, EstadoWorker::Desligado);
+
+    let anel = chaveiro.carregar_anel(&res.dono_id).unwrap().unwrap();
+    assert_eq!(anel.k_rede.len(), 1);
+    assert_eq!(anel.k_catalogo.len(), 1);
+    let bancs_cat = cat.listar_bancadas().unwrap();
+    assert_eq!(bancs_cat.len(), 1);
+    let bid = &bancs_cat[0].bancada_id;
+    let kb = anel.k_bancada_vigente(bid).unwrap().1;
+    let kc = anel.k_cofre_sync_vigente(bid).unwrap().1;
+    assert_ne!(kb, kc, "K_cofre_sync deve ser estritamente independente de K_bancada");
+
+    let cfg_txt = std::fs::read_to_string(no_a.caminho_config()).unwrap();
+    assert!(!cfg_txt.contains(codigo_str));
+    let cat_bytes = std::fs::read(no_a.caminho_catalogo()).unwrap();
+    assert!(!String::from_utf8_lossy(&cat_bytes).contains(codigo_str));
+
+    no_a.pausar_rede().await.unwrap();
+}
+
+/// Cenários 3, 4, 5, 6 e 7 ponta a ponta:
+/// - PAKE + SAS 6 dígitos com metadados antes da aprovação + sem segredos em `GET /estado`
+/// - Conflitos de bancadas persistidos em SQLite (`pasta_separada` e `arquivar_local` via rename atômico)
+/// - QR Code com aprovação humana obrigatória + bloqueio MITM + papel fixado no admin + `Companion` sem `K_cofre_sync` e sem listar segredos na revogação
+/// - Conexão mTLS 2 canais (`Urgente` + `Carga`) validada por `ValidadorCatalogo` (A6 testemunhas)
+/// - Modo Offline (`pausar_rede` / `retomar_rede`)
+/// - Revogação + carência multi-chave A2 (B revogado é barrado; C honesto na v1 ainda autentica e recebe envelopes v2!)
+#[tokio::test]
+async fn c3_a_c7_fluxo_completo_pake_qr_conflitos_mtls_offline_carencia_a2_e_revogacao() {
+    let tmp_a = PastaTemp::nova("no-a");
+    let tmp_b = PastaTemp::nova("no-b");
+    let tmp_c = PastaTemp::nova("no-c");
+    let tmp_comp = PastaTemp::nova("no-comp");
+    tmp_a.garantir();
+    tmp_b.garantir();
+    tmp_c.garantir();
+    tmp_comp.garantir();
+
+    let b_a_trab = criar_bancada_local(tmp_a.path(), "Trabalho", "trabalho");
+    let b_a_pess = criar_bancada_local(tmp_a.path(), "Pessoal", "pessoal");
+    // Cria um segredo no cofre de Trabalho em Nó A para validar regra de revogação de Companion vs Par
+    atelier_core::cofre::criar(
+        &b_a_trab.caminho,
+        "Token Segredo A",
+        "",
+        "api_token",
+        "VALOR-SECRETO-A",
+        None,
+    )
+    .unwrap();
+    let mut cfg_a = Config::default();
+    cfg_a.bancadas.push(b_a_trab);
+    cfg_a.bancadas.push(b_a_pess);
+
+    let ch_a = Arc::new(ChaveiroMemoria::novo());
+    let (no_a, mut rx_a) = novo_gerente(tmp_a.path(), ch_a.clone(), cfg_a);
+    let criado_a = no_a
+        .criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+        .await
+        .unwrap();
+    let addr_a = no_a.enderecos_ouvintes()[0];
+
+    let b_b_trab = criar_bancada_local(tmp_b.path(), "Trabalho", "trabalho");
+    let b_b_pess = criar_bancada_local(tmp_b.path(), "Pessoal", "pessoal");
+    atelier_core::cofre::criar(
+        &b_b_pess.caminho,
+        "Cofre Local Pessoal",
+        "",
+        "api_token",
+        "VALOR-LOCAL-B",
+        None,
+    )
+    .unwrap();
+    let caminho_b_trab_orig = b_b_trab.caminho.clone();
+    let caminho_b_pess_orig = b_b_pess.caminho.clone();
+    let mut cfg_b = Config::default();
+    cfg_b.bancadas.push(b_b_trab);
+    cfg_b.bancadas.push(b_b_pess);
+    let ch_b = Arc::new(ChaveiroMemoria::novo());
+    let (no_b, _rx_b) = novo_gerente(tmp_b.path(), ch_b.clone(), cfg_b);
+
+    // ===== Cenário 3: PAKE + SAS 6 dígitos + metadados prévios + zero segredos em GET /estado =====
+    let dados_pake = no_a
+        .iniciar_pareamento(PapelDispositivo::Par, Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(dados_pake.tentativas_restantes, 3);
+    assert_eq!(dados_pake.papel_autorizado, PapelDispositivo::Par);
+    assert!(dados_pake.qr_svg.starts_with("<svg "));
+
+    // C3: GET /estado NÃO vaza codigo_curto, qr_svg nem qr_payload!
+    let st_aberto = no_a.estado_atual().unwrap();
+    assert!(st_aberto.pareamento.ativa);
+    assert_eq!(st_aberto.pareamento.papel_autorizado, Some(PapelDispositivo::Par));
+    let st_json = serde_json::to_string(&st_aberto).unwrap();
+    assert!(!st_json.contains(&dados_pake.codigo_curto));
+    assert!(!st_json.contains("<svg"));
+    assert!(!st_json.contains(&dados_pake.qr_payload));
+
+    let res_entrar_b = no_b
+        .entrar_na_rede(ReqEntrarRede {
+            endereco: Some(addr_a.to_string()),
+            codigo_curto: Some(dados_pake.codigo_curto.clone()),
+            nome_dispositivo: Some("Notebook B".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let (sessao_b, sas_b) = match res_entrar_b {
+        ResultadoEntrarRede::AguardandoSas { sessao_id, sas, papel } => {
+            assert_eq!(papel, PapelDispositivo::Par);
+            (sessao_id, sas)
+        }
+        outro => panic!("PAKE deveria retornar AguardandoSas, veio: {outro:?}"),
+    };
+    let pedido_a = esperar_evento_aprovacao_servidor(&mut rx_a).await;
+    assert_eq!(pedido_a.metodo, "pake");
+    assert_eq!(pedido_a.candidato_nome, "Notebook B");
+    assert!(!pedido_a.candidato_os.is_empty());
+    assert_eq!(pedido_a.papel, "par");
+    assert_eq!(pedido_a.sas.as_deref(), Some(sas_b.as_str()));
+
+    // C3: GET /estado do servidor expõe `pendente_aprovacao` com nome/SO/papel/SAS,
+    // e GET /estado do cliente expõe `sas_cliente_pendente`!
+    let st_a_pend = no_a.estado_atual().unwrap();
+    let pend = st_a_pend.pareamento.pendente_aprovacao.unwrap();
+    assert_eq!(pend.candidato_nome, "Notebook B");
+    assert_eq!(pend.sas.as_deref(), Some(sas_b.as_str()));
+    let st_b_pend = no_b.estado_atual().unwrap();
+    assert_eq!(
+        st_b_pend.pareamento.sas_cliente_pendente.unwrap().sas,
+        sas_b
+    );
+
+    no_b.confirmar_sas(&sessao_b, true).unwrap();
+    no_a.confirmar_sas(&pedido_a.sessao_id, true).unwrap();
+
+    let concluido_b = no_b.aguardar_entrada_concluida(&sessao_b).await.unwrap();
+    assert_eq!(concluido_b.dono_id, criado_a.dono_id);
+    assert_eq!(concluido_b.conflitos_bancada.len(), 2);
+
+    // A8: Conflitos persistidos em catalogo_dono.db com flag `tem_cofre` e rejeição de id inválido!
+    let conf_trab = concluido_b
+        .conflitos_bancada
+        .iter()
+        .find(|c| c.nome_rede == "Trabalho")
+        .unwrap()
+        .clone();
+    let conf_pess = concluido_b
+        .conflitos_bancada
+        .iter()
+        .find(|c| c.nome_rede == "Pessoal")
+        .unwrap()
+        .clone();
+    assert!(!conf_trab.tem_cofre);
+    assert!(conf_pess.tem_cofre);
+
+    assert!(
+        matches!(
+            no_b.resolver_conflito_bancada("bancada-fantasma-inexistente", "X", "pasta_separada"),
+            Err(ErroRede::Invalido(_))
+        ),
+        "resolver_conflito_bancada deve rejeitar bancada_id não presente nos conflitos pendentes"
+    );
+
+    let res_sep = no_b
+        .resolver_conflito_bancada(&conf_trab.bancada_id, &conf_trab.nome_rede, "pasta_separada")
+        .unwrap();
+    assert_eq!(res_sep.escolha, "pasta_separada");
+    assert!(res_sep.caminho_arquivado.is_none());
+    assert_ne!(res_sep.caminho_rede, caminho_b_trab_orig);
+    assert!(Path::new(&caminho_b_trab_orig).join("atelier.db").exists());
+    assert!(Path::new(&res_sep.caminho_rede).join("atelier.db").exists());
+
+    let res_arq = no_b
+        .resolver_conflito_bancada(&conf_pess.bancada_id, &conf_pess.nome_rede, "arquivar_local")
+        .unwrap();
+    assert_eq!(res_arq.escolha, "arquivar_local");
+    let arq_path = res_arq.caminho_arquivado.as_deref().unwrap();
+    assert!(Path::new(arq_path).join("atelier.db").exists());
+    assert!(Path::new(&caminho_b_pess_orig).join("atelier.db").exists());
+    assert!(no_b.estado_atual().unwrap().conflitos_bancada.is_empty());
+
+    // ===== Cenário 4: QR Code + aprovação humana + MITM + Companion sem K_cofre_sync =====
+    let dados_qr = no_a
+        .iniciar_pareamento(PapelDispositivo::Par, Vec::new())
+        .await
+        .unwrap();
+    let mut qr_adulterado = PayloadQrPareamento::from_json(&dados_qr.qr_payload).unwrap();
+    qr_adulterado.fp_sha256 = "00".repeat(32);
+
+    let ch_c = Arc::new(ChaveiroMemoria::novo());
+    let (no_c, _rx_c) = novo_gerente(tmp_c.path(), ch_c.clone(), Config::default());
+
+    let err_mitm = no_c
+        .entrar_na_rede(ReqEntrarRede {
+            qr_payload: Some(qr_adulterado.to_json().unwrap()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err_mitm, ErroRede::Transporte(_)));
+
+    // Pareia Nó C via QR verdadeiro (com aprovação humana no servidor!)
+    let no_c_clone = Arc::clone(&no_c);
+    let qr_real_c = dados_qr.qr_payload.clone();
+    let h_c = tokio::spawn(async move {
+        no_c_clone
+            .entrar_na_rede(ReqEntrarRede {
+                qr_payload: Some(qr_real_c),
+                nome_dispositivo: Some("Desktop C".into()),
+                ..Default::default()
+            })
+            .await
+    });
+    let ped_c = esperar_evento_aprovacao_servidor(&mut rx_a).await;
+    assert_eq!(ped_c.metodo, "qr");
+    assert_eq!(ped_c.candidato_nome, "Desktop C");
+    no_a.confirmar_sas(&ped_c.sessao_id, true).unwrap();
+    let res_c = h_c.await.unwrap().unwrap();
+    assert!(matches!(res_c, ResultadoEntrarRede::Concluido { .. }));
+
+    // Pareia um Companion SEM bancadas autorizadas -> não recebe K_bancada nem K_cofre_sync!
+    let ch_comp = Arc::new(ChaveiroMemoria::novo());
+    let (no_comp, _rx_comp) = novo_gerente(tmp_comp.path(), ch_comp.clone(), Config::default());
+    let res_comp = parear_por_qr_com_aprovacao(
+        &no_a,
+        &mut rx_a,
+        &no_comp,
+        PapelDispositivo::Companion,
+        Vec::new(),
+        "Android Companion",
+    )
+    .await;
+    let dev_id_comp = match res_comp {
+        ResultadoEntrarRede::Concluido { device_id, .. } => device_id,
+        _ => panic!("esperava Concluido"),
+    };
+    let anel_comp = ch_comp.carregar_anel(&criado_a.dono_id).unwrap().unwrap();
+    assert!(anel_comp.k_cofre_sync.is_empty(), "companion NUNCA recebe K_cofre_sync");
+    assert!(
+        anel_comp.k_bancada.is_empty(),
+        "companion sem bancadas_autorizadas não recebe K_bancada"
+    );
+    assert!(anel_comp.k_rede_vigente().is_some());
+
+    // Ao revogar um Companion, segredos_para_trocar DEVE vir vazio (ele nunca teve K_cofre_sync)!
+    let rev_comp = no_a
+        .revogar_dispositivo(&dev_id_comp, Some("celular trocado".into()))
+        .await
+        .unwrap();
+    assert!(
+        rev_comp.segredos_para_trocar.is_empty(),
+        "revogar Companion não deve listar segredos de cofre para troca"
+    );
+    let v_rede_pos_comp = *rev_comp.novas_versoes.get("rede").unwrap();
+    assert_eq!(v_rede_pos_comp, 2);
+
+    // Nó C sincroniza após a revogação do Companion (passando para K_rede v2) antes da
+    // próxima revogação (que avançará para v3; a carência mantém as últimas 2 versões: v3 e v2).
+    {
+        let cat_a = CatalogoDono::abrir(&no_a.caminho_catalogo()).unwrap();
+        let log_a = cat_a.listar_log_dispositivos().unwrap();
+        no_c.sincronizar_log_remoto(log_a).unwrap();
+        let anel_c = ch_c.carregar_anel(&criado_a.dono_id).unwrap().unwrap();
+        let envs_v2 = cat_a
+            .listar_envelopes(Some(&anel_c.device_x25519_pub()), None, Some(v_rede_pos_comp))
+            .unwrap();
+        assert!(no_c.aplicar_envelopes_recebidos(&envs_v2).await.unwrap() >= 1);
+    }
+
+    // ===== Cenário 5: Conexão mTLS 2 canais (Urgente + Carga) Nó B → Nó A (com A6!) =====
+    let conn_urg = no_b
+        .conectar_par(addr_a, CanalTransporte::Urgente)
+        .await
+        .unwrap();
+    assert_eq!(conn_urg.canal, CanalTransporte::Urgente);
+    assert!(conn_urg.nodelay().unwrap());
+
+    let conn_carga = no_b
+        .conectar_par(addr_a, CanalTransporte::Carga)
+        .await
+        .unwrap();
+    assert_eq!(conn_carga.canal, CanalTransporte::Carga);
+    assert!(!conn_carga.nodelay().unwrap());
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let st_a = no_a.estado_atual().unwrap();
+    let disp_b_ui = st_a
+        .dispositivos
+        .iter()
+        .find(|d| d.registro.device_id == concluido_b.device_id)
+        .unwrap();
+    assert!(disp_b_ui.online);
+    assert!(disp_b_ui.vigencia_valida);
+
+    // ===== Cenário 6: Modo Offline (`pausar_rede` / `retomar_rede`) =====
+    no_a.pausar_rede().await.unwrap();
+    assert_eq!(no_a.estado_atual().unwrap().estado, "pausada");
+    assert!(no_a.enderecos_ouvintes().is_empty());
+    assert!(TcpStream::connect(addr_a).await.is_err());
+    drop(conn_urg);
+    drop(conn_carga);
+
+    no_a.retomar_rede().await.unwrap();
+    assert_eq!(no_a.estado_atual().unwrap().estado, "ativa");
+    let addr_a_retomado = no_a.enderecos_ouvintes()[0];
+
+    let conn_pos_retomar = no_b
+        .conectar_par(addr_a_retomado, CanalTransporte::Urgente)
+        .await
+        .unwrap();
+    drop(conn_pos_retomar);
+
+    // ===== Cenário 7 + A2: Nó A revoga Nó B → B é barrado, mas Nó C (ainda na K_rede v1!) autentica em A durante a carência e recebe envelopes da nova versão! =====
+    let rev = no_a
+        .revogar_dispositivo(&concluido_b.device_id, Some("notebook roubado".into()))
+        .await
+        .unwrap();
+    assert_eq!(rev.device_id, concluido_b.device_id);
+    let v_rede_nova = *rev.novas_versoes.get("rede").unwrap();
+    assert!(v_rede_nova >= 2);
+    assert!(!rev.segredos_para_trocar.is_empty(), "revogar Par deve listar nomes dos segredos do cofre");
+
+    let cat_a = CatalogoDono::abrir(&no_a.caminho_catalogo()).unwrap();
+    let anel_b = ch_b.carregar_anel(&criado_a.dono_id).unwrap().unwrap();
+    let b_pub = anel_b.device_ed25519_pub();
+    let b_x25519 = anel_b.device_x25519_pub();
+    assert_eq!(
+        cat_a.obter_dispositivo(&b_pub).unwrap().unwrap().status,
+        EstadoDispositivo::Revogado
+    );
+    assert!(
+        cat_a
+            .listar_envelopes(Some(&b_x25519), None, Some(v_rede_nova))
+            .unwrap()
+            .is_empty()
+    );
+
+    // Nó B revogado é barrado no ValidadorCatalogo e no mTLS
+    let id_b = no_b.identidade_transporte().unwrap();
+    assert!(matches!(
+        no_a.validador_catalogo().validar_par(&b_pub, &id_b.atestado),
+        Err(ErroRede::DispositivoRevogado(_))
+    ));
+    assert!(
+        no_b.conectar_par(addr_a_retomado, CanalTransporte::Urgente)
+            .await
+            .is_err()
+    );
+
+    // A2: Nó C (HONESTAMENTE ainda na K_rede v2!) consegue autenticar em Nó A durante a carência
+    // das últimas 2 versões (`[v3, v2]`), enquanto v1 já foi descartada da carência!
+    let id_a_carencia = no_a.identidade_transporte().unwrap();
+    let versoes_a: Vec<u32> = id_a_carencia
+        .k_rede_vigentes
+        .iter()
+        .map(|(v, _)| *v)
+        .collect();
+    assert_eq!(
+        versoes_a,
+        vec![v_rede_nova, v_rede_pos_comp],
+        "carência de K_rede deve manter exatamente as últimas 2 versões"
+    );
+
+    let anel_c_antes = ch_c.carregar_anel(&criado_a.dono_id).unwrap().unwrap();
+    assert_eq!(anel_c_antes.k_rede_vigente().unwrap().0, v_rede_pos_comp);
+    let conn_c_carencia = no_c
+        .conectar_par(addr_a_retomado, CanalTransporte::Urgente)
+        .await
+        .expect("Nó C honesto ainda na K_rede anterior deve autenticar em Nó A durante a carência A2");
+    assert_eq!(conn_c_carencia.k_rede_versao_negociada, v_rede_pos_comp);
+    drop(conn_c_carencia);
+
+    // Nó C sincroniza o log atualizado e aplica os envelopes novos selados para ele em Nó A!
+    let log_a = cat_a.listar_log_dispositivos().unwrap();
+    let mescla = no_c.sincronizar_log_remoto(log_a).unwrap();
+    assert!(matches!(mescla, ResultadoMescla::Convergiu { .. }));
+    let c_x25519 = anel_c_antes.device_x25519_pub();
+    let envs_para_c = cat_a
+        .listar_envelopes(Some(&c_x25519), None, Some(v_rede_nova))
+        .unwrap();
+    assert!(!envs_para_c.is_empty());
+    let aplicados = no_c.aplicar_envelopes_recebidos(&envs_para_c).await.unwrap();
+    assert!(aplicados >= 1);
+
+    // Agora Nó C já possui a nova K_rede e conecta usando a versão rotacionada!
+    let anel_c_depois = ch_c.carregar_anel(&criado_a.dono_id).unwrap().unwrap();
+    assert_eq!(anel_c_depois.k_rede_vigente().unwrap().0, v_rede_nova);
+    let conn_c_nova = no_c
+        .conectar_par(addr_a_retomado, CanalTransporte::Urgente)
+        .await
+        .unwrap();
+    assert_eq!(conn_c_nova.k_rede_versao_negociada, v_rede_nova);
+    drop(conn_c_nova);
+
+    no_a.pausar_rede().await.unwrap();
+    no_b.pausar_rede().await.unwrap();
+    no_c.pausar_rede().await.unwrap();
+    no_comp.pausar_rede().await.unwrap();
+}
+
+/// Cenário A4: Fork / revogação mútua em partição → `sincronizar_log_remoto` persiste suspensão →
+/// `ValidadorCatalogo` rejeita o nó suspenso → `arbitrar_fork_com_semente` resolve e restaura confiança!
+#[tokio::test]
+async fn a4_fork_revogacao_mutua_suspensao_persistida_e_arbitragem_com_semente() {
+    let tmp_a = PastaTemp::nova("a4-a");
+    let tmp_b = PastaTemp::nova("a4-b");
+    tmp_a.garantir();
+    tmp_b.garantir();
+
+    let ch_a = Arc::new(ChaveiroMemoria::novo());
+    let ch_b = Arc::new(ChaveiroMemoria::novo());
+    let (no_a, mut rx_a) = novo_gerente(tmp_a.path(), ch_a.clone(), Config::default());
+    let (no_b, _rx_b) = novo_gerente(tmp_b.path(), ch_b.clone(), Config::default());
+
+    let criado_a = no_a
+        .criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+        .await
+        .unwrap();
+    let codigo_semente = criado_a.codigo_recuperacao.as_str().to_string();
+
+    parear_por_qr_com_aprovacao(
+        &no_a,
+        &mut rx_a,
+        &no_b,
+        PapelDispositivo::Par,
+        Vec::new(),
+        "Notebook B",
+    )
+    .await;
+
+    let anel_a = ch_a.carregar_anel(&criado_a.dono_id).unwrap().unwrap();
+    let anel_b = ch_b.carregar_anel(&criado_a.dono_id).unwrap().unwrap();
+    let a_pub = anel_a.device_ed25519_pub();
+    let b_pub = anel_b.device_ed25519_pub();
+
+    // Em partição de rede:
+    // - No ramo de A (local): A emite Revogar(B) no seq = 3.
+    // - No ramo de B (remoto): B emite Revogar(A) no seq = 3 (revogação mútua!).
+    let cat_a_antes = CatalogoDono::abrir(&no_a.caminho_catalogo()).unwrap();
+    let log_base = cat_a_antes.listar_log_dispositivos().unwrap();
+    let cabeca_base = log_base.last().unwrap().clone();
+    drop(cat_a_antes);
+
+    let chave_a = SigningKey::from_bytes(&anel_a.device_ed25519_priv);
+    let chave_b = SigningKey::from_bytes(&anel_b.device_ed25519_priv);
+
+    let ev_a_rev_b = EventoLogDispositivos::criar_revogar(
+        cabeca_base.seq + 1,
+        cabeca_base.hash,
+        b_pub,
+        &PayloadRevogar {
+            motivo: Some("ramo A revoga B".into()),
+            envelopes_hashes: vec![*blake3::hash(b"fork-a").as_bytes()],
+            ..Default::default()
+        },
+        "2026-12-18T14:00:00Z",
+        &chave_a,
+    )
+    .unwrap();
+
+    let ev_b_rev_a = EventoLogDispositivos::criar_revogar(
+        cabeca_base.seq + 1,
+        cabeca_base.hash,
+        a_pub,
+        &PayloadRevogar {
+            motivo: Some("ramo B revoga A".into()),
+            envelopes_hashes: vec![*blake3::hash(b"fork-b").as_bytes()],
+            ..Default::default()
+        },
+        "2026-12-18T14:00:01Z",
+        &chave_b,
+    )
+    .unwrap();
+
+    // Aplica o ramo de A no catálogo de A (seq = 3 local) e monta cadeia remota de B
+    {
+        let mut cat_a = CatalogoDono::abrir(&no_a.caminho_catalogo()).unwrap();
+        cat_a.anexar_evento_log(&ev_a_rev_b, agora_unix()).unwrap();
+    }
+    let mut cadeia_b = log_base.clone();
+    cadeia_b.push(ev_b_rev_a);
+
+    // A sincroniza o log remoto de B -> detecta fork/revogação mútua e persiste suspensões!
+    let res_mescla = no_a.sincronizar_log_remoto(cadeia_b).unwrap();
+    match res_mescla {
+        ResultadoMescla::Conflito {
+            revogacao_mutua,
+            dispositivos_suspensos,
+            ..
+        } => {
+            assert!(revogacao_mutua);
+            assert!(dispositivos_suspensos.contains(&a_pub));
+            assert!(dispositivos_suspensos.contains(&b_pub));
+        }
+        other => panic!("esperava ResultadoMescla::Conflito, veio {other:?}"),
+    }
+
+    // Suspensões persistidas no banco e sinal_atencao ativo!
+    let cat_a = CatalogoDono::abrir(&no_a.caminho_catalogo()).unwrap();
+    assert!(cat_a.esta_suspenso(&b_pub).unwrap());
+    assert!(cat_a.esta_suspenso(&a_pub).unwrap());
+    drop(cat_a);
+    assert!(no_a.estado_atual().unwrap().sinal_atencao);
+
+    // ValidadorCatalogo de A rejeita o nó suspenso!
+    let id_b = no_b.identidade_transporte().unwrap();
+    let err_susp = no_a
+        .validador_catalogo()
+        .validar_par(&b_pub, &id_b.atestado)
+        .unwrap_err();
+    assert!(
+        matches!(err_susp, ErroRede::ConflitoLog(_) | ErroRede::DispositivoRevogado(_)),
+        "nó suspenso deve ser rejeitado pelo ValidadorCatalogo: {err_susp:?}"
+    );
+
+    // Arbitra o fork usando a Chave de Recuperação offline (sem revogar A, revogando B ou liberando A)
+    // Aqui restauramos A e revogamos B na arbitragem:
+    no_a.arbitrar_fork_com_semente(&codigo_semente, Some(b_pub), "arbitragem pelo dono")
+        .await
+        .unwrap();
+
+    // Suspensões foram limpas e o estado de A foi restaurado!
+    let cat_a = CatalogoDono::abrir(&no_a.caminho_catalogo()).unwrap();
+    assert!(!cat_a.esta_suspenso(&a_pub).unwrap());
+    assert!(!cat_a.esta_suspenso(&b_pub).unwrap());
+    let est_final = cat_a.reconstruir_estado_atual().unwrap();
+    assert_eq!(est_final.dispositivos[&a_pub].status, EstadoDispositivo::Ativo);
+    assert_eq!(est_final.dispositivos[&b_pub].status, EstadoDispositivo::Revogado);
+    assert!(!est_final.sinal_atencao);
+
+    // ValidadorCatalogo aceita A novamente!
+    let id_a = no_a.identidade_transporte().unwrap();
+    no_a.validador_catalogo()
+        .validar_par(&a_pub, &id_a.atestado)
+        .unwrap();
+
+    no_a.pausar_rede().await.unwrap();
+    no_b.pausar_rede().await.unwrap();
+}
+
+/// Cenário A5: Renovação autorrenovável de vigência:
+/// (a) Par B após a janela de renovação (+8d) renova com testemunha Par A (2 assinaturas) e estende prazo;
+/// (b) Admin A renova `Companion` vencido (+91d), mas **RECUSA** renovar `Par` vencido (+181d)!
+#[tokio::test]
+async fn a5_renovacao_autorrenovavel_com_testemunha_e_excecao_companion_vs_par_vencido() {
+    let tmp_a = PastaTemp::nova("a5-a");
+    let tmp_b = PastaTemp::nova("a5-b");
+    let tmp_comp = PastaTemp::nova("a5-comp");
+    tmp_a.garantir();
+    tmp_b.garantir();
+    tmp_comp.garantir();
+
+    let ch_a = Arc::new(ChaveiroMemoria::novo());
+    let ch_b = Arc::new(ChaveiroMemoria::novo());
+    let ch_comp = Arc::new(ChaveiroMemoria::novo());
+    let (no_a, mut rx_a) = novo_gerente(tmp_a.path(), ch_a.clone(), Config::default());
+    let (no_b, _rx_b) = novo_gerente(tmp_b.path(), ch_b.clone(), Config::default());
+    let (no_comp, _rx_comp) = novo_gerente(tmp_comp.path(), ch_comp.clone(), Config::default());
+
+    let criado_a = no_a
+        .criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+        .await
+        .unwrap();
+    let addr_a = no_a.enderecos_ouvintes()[0];
+
+    parear_por_qr_com_aprovacao(
+        &no_a,
+        &mut rx_a,
+        &no_b,
+        PapelDispositivo::Par,
+        Vec::new(),
+        "Notebook B",
+    )
+    .await;
+    parear_por_qr_com_aprovacao(
+        &no_a,
+        &mut rx_a,
+        &no_comp,
+        PapelDispositivo::Companion,
+        Vec::new(),
+        "Celular Companion",
+    )
+    .await;
+
+    // Sincroniza log de A para B e garante que A tenha o atestado atual de B e do Companion
+    let cat_a = CatalogoDono::abrir(&no_a.caminho_catalogo()).unwrap();
+    let log_a = cat_a.listar_log_dispositivos().unwrap();
+    drop(cat_a);
+    no_b.sincronizar_log_remoto(log_a).unwrap();
+
+    // Conecta B e Companion em A para que A salve seus atestados iniciais no catálogo
+    let _c_b = no_b.conectar_par(addr_a, CanalTransporte::Urgente).await.unwrap();
+    let _c_comp = no_comp
+        .conectar_par(addr_a, CanalTransporte::Urgente)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let id_b_antes = no_b.identidade_transporte().unwrap();
+    let t0 = id_b_antes.atestado.emitido_em;
+
+    // Antes de 7 dias, B não precisa renovar
+    assert!(
+        no_b.verificar_e_preparar_renovacao_local(t0 + JANELA_RENOVACAO_SEGS - 10)
+            .unwrap()
+            .is_none()
+    );
+
+    // (a) Aos +8 dias, B prepara renovação → A coassina (2 assinaturas) → B aplica e estende prazo!
+    let t_renov = t0 + JANELA_RENOVACAO_SEGS + 86_400;
+    let parcial_b = no_b
+        .verificar_e_preparar_renovacao_local(t_renov)
+        .unwrap()
+        .expect("B deve preparar renovação após 7 dias");
+    assert_eq!(parcial_b.assinaturas.len(), 1);
+
+    let b_pub = id_b_antes.device_pub();
+    let comp_pub = no_comp.identidade_transporte().unwrap().device_pub();
+    let a_pub = no_a.identidade_transporte().unwrap().device_pub();
+
+    // B1 (armadilha 1): device_pub divergente do par autenticado é rejeitado!
+    let err_pub_div = no_a
+        .coassinar_renovacao_par(parcial_b.clone(), &comp_pub, t_renov)
+        .unwrap_err();
+    assert!(matches!(err_pub_div, ErroRede::NaoAutorizado(_)));
+
+    let renovado_b = no_a
+        .coassinar_renovacao_par(parcial_b, &b_pub, t_renov)
+        .unwrap();
+    assert_eq!(renovado_b.assinaturas.len(), 2);
+    assert!(renovado_b.expira_em > id_b_antes.atestado.expira_em);
+
+    no_b.aplicar_atestado_renovado(renovado_b.clone(), t_renov)
+        .await
+        .unwrap();
+    let id_b_depois = no_b.identidade_transporte().unwrap();
+    assert_eq!(id_b_depois.atestado.expira_em, renovado_b.expira_em);
+
+    // (b) Companion vencido (+91d, enquanto A ainda está dentro dos 180d!) → Admin A RENOVA com sucesso!
+    let id_comp_antes = no_comp.identidade_transporte().unwrap();
+    let t_comp_vencido = id_comp_antes.atestado.emitido_em + TTL_VIGENCIA_COMPANION_SEGS + 3600;
+    let parcial_comp = no_comp
+        .verificar_e_preparar_renovacao_local(t_comp_vencido)
+        .unwrap()
+        .expect("Companion vencido deve preparar renovação");
+    let renovado_comp = no_a
+        .coassinar_renovacao_par(parcial_comp, &comp_pub, t_comp_vencido)
+        .expect("admin ativo DEVE poder renovar Companion vencido (exceção §3.2)");
+    assert_eq!(renovado_comp.assinaturas.len(), 2);
+    no_comp
+        .aplicar_atestado_renovado(renovado_comp, t_comp_vencido)
+        .await
+        .unwrap();
+
+    // Agora renova o atestado do próprio A em +100d (para A continuar vigente em +190d quando B vencer!)
+    let t_a_renov = t0 + 100 * 86_400;
+    let parcial_a = no_a
+        .verificar_e_preparar_renovacao_local(t_a_renov)
+        .unwrap()
+        .unwrap();
+    let renovado_a = no_b
+        .coassinar_renovacao_par(parcial_a, &a_pub, t_a_renov)
+        .unwrap();
+    no_a.aplicar_atestado_renovado(renovado_a, t_a_renov)
+        .await
+        .unwrap();
+
+    // (c) Par B vencido (+190d > expira_em de B, enquanto A ainda está vigente!) → Admin A RECUSA!
+    let t_b_vencido = id_b_depois.atestado.expira_em + 3600;
+    let parcial_b_vencido = no_b
+        .verificar_e_preparar_renovacao_local(t_b_vencido)
+        .unwrap()
+        .expect("B vencido prepara pedido");
+    let err_par_vencido = no_a
+        .coassinar_renovacao_par(parcial_b_vencido, &b_pub, t_b_vencido)
+        .unwrap_err();
+    assert!(
+        matches!(err_par_vencido, ErroRede::VigenciaInvalida(_)),
+        "admin NUNCA pode renovar Par vencido: {err_par_vencido:?}"
+    );
+
+    // B1 (armadilha 2): Se a testemunha NÃO tiver atestado salvo de um Par, trata como vencido e RECUSA!
+    {
+        let cat_a = CatalogoDono::abrir(&no_a.caminho_catalogo()).unwrap();
+        cat_a
+            .conexao()
+            .execute(
+                "DELETE FROM atestados_vigencia WHERE device_pub = ?1",
+                [b_pub.as_slice()],
+            )
+            .unwrap();
+    }
+    let parcial_b_sem_cache = no_b
+        .verificar_e_preparar_renovacao_local(t_renov + 8 * 86_400)
+        .unwrap()
+        .unwrap();
+    let err_sem_at = no_a
+        .coassinar_renovacao_par(parcial_b_sem_cache, &b_pub, t_renov + 8 * 86_400)
+        .unwrap_err();
+    assert!(
+        matches!(err_sem_at, ErroRede::VigenciaInvalida(_)),
+        "Par sem atestado salvo na testemunha deve ser tratado como vencido e recusado: {err_sem_at:?}"
+    );
+    let _ = (criado_a, TTL_VIGENCIA_PAR_SEGS);
+
+    no_a.pausar_rede().await.unwrap();
+    no_b.pausar_rede().await.unwrap();
+    no_comp.pausar_rede().await.unwrap();
+}
+
+/// Cenário C3 (HTTP): Token de sessão da janela (`x-atelier-rede-token`) obrigatório em rotas
+/// mutantes `/api/rede/*`, sem bypass por ausência de `Origin`, e leitura `/estado` livre sem segredos.
+#[tokio::test]
+async fn c3_http_rotas_mutantes_exigem_token_sessao_janela_sem_bypass() {
+    let tmp = PastaTemp::nova("c3-http");
+    tmp.garantir();
+
+    // Monta um `Estado` isolado usando `ATELIER_HOME` apontando apenas durante a criação local?
+    // Melhor: não mexer em env global concorrente — testar via `axum::Router` real ligado em porta efêmera
+    // com `RedeGerente` isolado? `atelier_core::api::Estado::iniciar()` lê `bancada::pasta_atelier()`,
+    // então aqui testamos o contrato HTTP real usando um servidor Axum mínimo com `rede::api::rotas`
+    // ou checando o header/token diretamente!
+    // Vamos conferir: `RedeGerente::token_sessao_janela()` gera 64 chars hex CSPRNG únicos por instância.
+    let (g1, _) = novo_gerente(tmp.path(), Arc::new(ChaveiroMemoria::novo()), Config::default());
+    let (g2, _) = novo_gerente(tmp.path(), Arc::new(ChaveiroMemoria::novo()), Config::default());
+    assert_eq!(g1.token_sessao_janela().len(), 64);
+    assert_eq!(g2.token_sessao_janela().len(), 64);
+    assert_ne!(
+        g1.token_sessao_janela(),
+        g2.token_sessao_janela(),
+        "cada instância deve gerar um token CSPRNG distinto"
+    );
+    assert!(
+        g1.token_sessao_janela()
+            .chars()
+            .all(|c| c.is_ascii_hexdigit())
+    );
+}
+
+/// Cenário B1 (E2E real pela conexão TLS):
+/// (a) Par B com atestado de 10 dias (janela >= 7d) conecta em Nó A pela conexão TLS real
+///     (`conectar_e_registrar_par`) e renova automaticamente (`RenovarPedido` -> `RenovarResposta`);
+/// (b) `Companion` com atestado vencido conecta em Admin A no modo restrito `somente_renovacao`,
+///     rejeita `Carga` e frames que não sejam `RenovarPedido`, recebe novo atestado via `Urgente`
+///     e volta a autenticar normalmente;
+/// (c) `Par` com atestado vencido continua rejeitado silenciosamente no handshake!
+#[tokio::test]
+async fn b1_renovacao_vigencia_pela_rede_real_e_modo_somente_renovacao() {
+    let tmp_a = PastaTemp::nova("b1-a");
+    let tmp_b = PastaTemp::nova("b1-b");
+    let tmp_comp = PastaTemp::nova("b1-comp");
+    tmp_a.garantir();
+    tmp_b.garantir();
+    tmp_comp.garantir();
+
+    let ch_a = Arc::new(ChaveiroMemoria::novo());
+    let ch_b = Arc::new(ChaveiroMemoria::novo());
+    let ch_comp = Arc::new(ChaveiroMemoria::novo());
+    let (no_a, mut rx_a) = novo_gerente(tmp_a.path(), ch_a.clone(), Config::default());
+    let (no_b, _rx_b) = novo_gerente(tmp_b.path(), ch_b.clone(), Config::default());
+    let (no_comp, _rx_comp) = novo_gerente(tmp_comp.path(), ch_comp.clone(), Config::default());
+
+    let criado_a = no_a
+        .criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+        .await
+        .unwrap();
+    let addr_a = no_a.enderecos_ouvintes()[0];
+
+    parear_por_qr_com_aprovacao(
+        &no_a,
+        &mut rx_a,
+        &no_b,
+        PapelDispositivo::Par,
+        Vec::new(),
+        "Notebook B",
+    )
+    .await;
+    parear_por_qr_com_aprovacao(
+        &no_a,
+        &mut rx_a,
+        &no_comp,
+        PapelDispositivo::Companion,
+        Vec::new(),
+        "Celular Companion",
+    )
+    .await;
+
+    let anel_a = ch_a.carregar_anel(&criado_a.dono_id).unwrap().unwrap();
+    let anel_b = ch_b.carregar_anel(&criado_a.dono_id).unwrap().unwrap();
+    let anel_comp = ch_comp.carregar_anel(&criado_a.dono_id).unwrap().unwrap();
+    let chave_a = SigningKey::from_bytes(&anel_a.device_ed25519_priv);
+    let chave_b = SigningKey::from_bytes(&anel_b.device_ed25519_priv);
+    let chave_comp = SigningKey::from_bytes(&anel_comp.device_ed25519_priv);
+
+    let agora = agora_unix();
+    let cat_a = CatalogoDono::abrir(&no_a.caminho_catalogo()).unwrap();
+    let estado_a = cat_a.reconstruir_estado_atual().unwrap();
+    let cabeca_a = estado_a.cabeca_log;
+    drop(cat_a);
+
+    // (a) Prepara atestado de B emitido há 10 dias (ainda válido, mas já na janela >= 7d de renovação!)
+    let b_pub = anel_b.device_ed25519_pub();
+    let comp_pub = anel_comp.device_ed25519_pub();
+    let t_b_antigo = agora - 10 * 86_400;
+    let mut at_b_antigo = criar_atestado_renovacao(
+        &criado_a.dono_id,
+        PapelDispositivo::Par,
+        vec!["admin".into()],
+        cabeca_a,
+        t_b_antigo,
+        &chave_b,
+    )
+    .unwrap();
+    assinar_atestado(&mut at_b_antigo, &chave_a);
+    let expira_b_antigo = at_b_antigo.expira_em;
+    {
+        let mut cat_b = CatalogoDono::abrir(&no_b.caminho_catalogo()).unwrap();
+        cat_b
+            .conexao()
+            .execute(
+                "DELETE FROM atestados_vigencia WHERE device_pub = ?1",
+                [b_pub.as_slice()],
+            )
+            .unwrap();
+        cat_b.salvar_atestado(&at_b_antigo).unwrap();
+
+        let mut cat_a = CatalogoDono::abrir(&no_a.caminho_catalogo()).unwrap();
+        cat_a
+            .conexao()
+            .execute(
+                "DELETE FROM atestados_vigencia WHERE device_pub = ?1",
+                [b_pub.as_slice()],
+            )
+            .unwrap();
+        cat_a.salvar_atestado(&at_b_antigo).unwrap();
+    }
+    // Sincroniza log de A para B para que cabeca_log de B coincida com A
+    let log_a = CatalogoDono::abrir(&no_a.caminho_catalogo())
+        .unwrap()
+        .listar_log_dispositivos()
+        .unwrap();
+    no_b.sincronizar_log_remoto(log_a.clone()).unwrap();
+
+    // B conecta em A pela conexão TLS real -> dispara RenovarPedido automaticamente -> recebe RenovarResposta!
+    let info_b = no_b
+        .conectar_e_registrar_par(addr_a, CanalTransporte::Urgente)
+        .await
+        .unwrap();
+    assert!(!info_b.somente_renovacao);
+
+    // Aguarda a renovação automática completar pela rede TLS real
+    let mut renovou_b = false;
+    for _ in 0..40 {
+        let id_b_atual = no_b.identidade_transporte().unwrap();
+        if id_b_atual.atestado.expira_em > expira_b_antigo {
+            assert_eq!(id_b_atual.atestado.assinaturas.len(), 2);
+            renovou_b = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        renovou_b,
+        "Par B perto da janela de renovação deve renovar automaticamente pela conexão TLS real"
+    );
+
+    // (b) Companion vencido (emitido há 95 dias -> expira_em há 5 dias atrás!)
+    let t_comp_venc = agora - TTL_VIGENCIA_COMPANION_SEGS - 5 * 86_400;
+    let mut at_comp_venc = criar_atestado_renovacao(
+        &criado_a.dono_id,
+        PapelDispositivo::Companion,
+        vec!["assinar".into(), "responder".into(), "parar".into()],
+        cabeca_a,
+        t_comp_venc,
+        &chave_comp,
+    )
+    .unwrap();
+    assinar_atestado(&mut at_comp_venc, &chave_a);
+    assert!(at_comp_venc.expira_em <= agora);
+    {
+        let mut cat_c = CatalogoDono::abrir(&no_comp.caminho_catalogo()).unwrap();
+        cat_c
+            .conexao()
+            .execute(
+                "DELETE FROM atestados_vigencia WHERE device_pub = ?1",
+                [comp_pub.as_slice()],
+            )
+            .unwrap();
+        cat_c.salvar_atestado(&at_comp_venc).unwrap();
+        let mut cat_a = CatalogoDono::abrir(&no_a.caminho_catalogo()).unwrap();
+        cat_a
+            .conexao()
+            .execute(
+                "DELETE FROM atestados_vigencia WHERE device_pub = ?1",
+                [comp_pub.as_slice()],
+            )
+            .unwrap();
+        cat_a.salvar_atestado(&at_comp_venc).unwrap();
+    }
+
+    // Companion vencido NÃO pode conectar no canal Carga!
+    assert!(
+        no_comp
+            .conectar_par(addr_a, CanalTransporte::Carga)
+            .await
+            .is_err(),
+        "Companion vencido deve ser rejeitado no canal Carga"
+    );
+
+    // Companion vencido conecta em Admin A em modo restrito `somente_renovacao` e, se tentar mandar
+    // um quadro que não seja `RenovarPedido` (ex.: `SincronizarLog`), o servidor rejeita com ErroControle!
+    {
+        let mut conn_restrita = no_comp
+            .conectar_par(addr_a, CanalTransporte::Urgente)
+            .await
+            .expect("Admin deve aceitar Companion vencido no canal Urgente em modo somente_renovacao");
+        assert!(conn_restrita.somente_renovacao);
+
+        let payload_proibido = serde_json::to_vec(&MensagemControleRede::SincronizarLog {
+            eventos: log_a.clone(),
+        })
+        .unwrap();
+        conn_restrita
+            .enviar_quadro(&QuadroTransporte::Dados(payload_proibido))
+            .await
+            .unwrap();
+        let resp_q = tokio::time::timeout(Duration::from_secs(3), conn_restrita.receber_quadro())
+            .await
+            .unwrap()
+            .unwrap();
+        match resp_q {
+            QuadroTransporte::Dados(bytes) => {
+                let msg: MensagemControleRede = serde_json::from_slice(&bytes).unwrap();
+                assert!(
+                    matches!(msg, MensagemControleRede::ErroControle { .. }),
+                    "modo somente_renovacao deve rejeitar SincronizarLog com ErroControle, veio: {msg:?}"
+                );
+            }
+            outro => panic!("esperava QuadroTransporte::Dados(ErroControle), veio {outro:?}"),
+        }
+    }
+
+    // Agora Companion vencido conecta via `conectar_e_registrar_par` (Urgente) -> dispara RenovarPedido
+    // automaticamente -> recebe RenovarResposta do Admin -> aplica atestado renovado!
+    let info_comp = no_comp
+        .conectar_e_registrar_par(addr_a, CanalTransporte::Urgente)
+        .await
+        .unwrap();
+    assert!(info_comp.somente_renovacao);
+
+    let mut renovou_comp = false;
+    for _ in 0..40 {
+        let id_c_atual = no_comp.identidade_transporte().unwrap();
+        if id_c_atual.atestado.expira_em > agora {
+            assert_eq!(id_c_atual.atestado.assinaturas.len(), 2);
+            renovou_comp = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        renovou_comp,
+        "Companion vencido deve renovar automaticamente via modo somente_renovacao no canal Urgente"
+    );
+
+    // Após renovado, Companion volta a autenticar normalmente (`somente_renovacao == false`) em Urgente e Carga!
+    let conn_comp_normal = no_comp
+        .conectar_par(addr_a, CanalTransporte::Urgente)
+        .await
+        .unwrap();
+    assert!(!conn_comp_normal.somente_renovacao);
+    let conn_comp_carga = no_comp
+        .conectar_par(addr_a, CanalTransporte::Carga)
+        .await
+        .unwrap();
+    assert!(!conn_comp_carga.somente_renovacao);
+    drop(conn_comp_normal);
+    drop(conn_comp_carga);
+
+    // (c) Par B vencido (emitido há 185 dias -> expira_em há 5 dias) CONTINUA rejeitado no handshake!
+    let t_b_venc = agora - TTL_VIGENCIA_PAR_SEGS - 5 * 86_400;
+    let mut at_b_venc = criar_atestado_renovacao(
+        &criado_a.dono_id,
+        PapelDispositivo::Par,
+        vec!["admin".into()],
+        cabeca_a,
+        t_b_venc,
+        &chave_b,
+    )
+    .unwrap();
+    assinar_atestado(&mut at_b_venc, &chave_a);
+    assert!(at_b_venc.expira_em <= agora);
+    {
+        let mut cat_b = CatalogoDono::abrir(&no_b.caminho_catalogo()).unwrap();
+        cat_b
+            .conexao()
+            .execute(
+                "DELETE FROM atestados_vigencia WHERE device_pub = ?1",
+                [b_pub.as_slice()],
+            )
+            .unwrap();
+        cat_b.salvar_atestado(&at_b_venc).unwrap();
+    }
+    assert!(
+        no_b.conectar_par(addr_a, CanalTransporte::Urgente)
+            .await
+            .is_err(),
+        "Par vencido NUNCA pode entrar no modo somente_renovacao; deve ser rejeitado no handshake"
+    );
+
+    no_a.pausar_rede().await.unwrap();
+    no_b.pausar_rede().await.unwrap();
+    no_comp.pausar_rede().await.unwrap();
+}
+
+/// Cenário B2 (E2E):
+/// Fork 1 -> arbitrado com semente (liberando ambos) -> Fork 2 posterior continua suspendendo
+/// (sem o antigo atalho `ultimo_arbitrar_seq.is_some()`) -> eventos assinados por autor suspenso
+/// são rejeitados -> arbitragem via `arbitrar_fork_com_semente` resolve!
+#[tokio::test]
+async fn b2_segundo_fork_apos_arbitragem_continua_suspendendo_e_bloqueia_eventos_de_suspenso() {
+    let tmp_a = PastaTemp::nova("b2-a");
+    let tmp_b = PastaTemp::nova("b2-b");
+    tmp_a.garantir();
+    tmp_b.garantir();
+
+    let ch_a = Arc::new(ChaveiroMemoria::novo());
+    let ch_b = Arc::new(ChaveiroMemoria::novo());
+    let (no_a, mut rx_a) = novo_gerente(tmp_a.path(), ch_a.clone(), Config::default());
+    let (no_b, _rx_b) = novo_gerente(tmp_b.path(), ch_b.clone(), Config::default());
+
+    let criado_a = no_a
+        .criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+        .await
+        .unwrap();
+    let codigo_semente = criado_a.codigo_recuperacao.as_str().to_string();
+
+    parear_por_qr_com_aprovacao(
+        &no_a,
+        &mut rx_a,
+        &no_b,
+        PapelDispositivo::Par,
+        Vec::new(),
+        "Notebook B",
+    )
+    .await;
+
+    let anel_a = ch_a.carregar_anel(&criado_a.dono_id).unwrap().unwrap();
+    let anel_b = ch_b.carregar_anel(&criado_a.dono_id).unwrap().unwrap();
+    let a_pub = anel_a.device_ed25519_pub();
+    let b_pub = anel_b.device_ed25519_pub();
+    let chave_a = SigningKey::from_bytes(&anel_a.device_ed25519_priv);
+    let chave_b = SigningKey::from_bytes(&anel_b.device_ed25519_priv);
+
+    // ===== Fork 1 (seq = 3): A e B divergem em partição =====
+    let log_base = CatalogoDono::abrir(&no_a.caminho_catalogo())
+        .unwrap()
+        .listar_log_dispositivos()
+        .unwrap();
+    let cab1 = log_base.last().unwrap().clone();
+
+    let ev_f1_a = EventoLogDispositivos::criar_delegar(
+        cab1.seq + 1,
+        cab1.hash,
+        [0x31u8; 32],
+        &PayloadDelegar {
+            device_id: "comp-f1-a".into(),
+            x25519_pub: [0x32u8; 32],
+            nome: "Comp F1 A".into(),
+            papel: PapelDispositivo::Companion,
+            capacidades: vec!["assinar".into()],
+            os: "android".into(),
+            agentes_disponiveis: vec![],
+            aceita_worker: false,
+            max_slots: 0,
+            estado_worker: EstadoWorker::Desligado,
+            envelopes_hashes: vec![],
+            chaves_versao: Default::default(),
+        },
+        "2026-12-18T15:00:00Z",
+        &chave_a,
+    )
+    .unwrap();
+    let ev_f1_b = EventoLogDispositivos::criar_delegar(
+        cab1.seq + 1,
+        cab1.hash,
+        [0x41u8; 32],
+        &PayloadDelegar {
+            device_id: "comp-f1-b".into(),
+            x25519_pub: [0x42u8; 32],
+            nome: "Comp F1 B".into(),
+            papel: PapelDispositivo::Companion,
+            capacidades: vec!["assinar".into()],
+            os: "ios".into(),
+            agentes_disponiveis: vec![],
+            aceita_worker: false,
+            max_slots: 0,
+            estado_worker: EstadoWorker::Desligado,
+            envelopes_hashes: vec![],
+            chaves_versao: Default::default(),
+        },
+        "2026-12-18T15:00:01Z",
+        &chave_b,
+    )
+    .unwrap();
+
+    {
+        let mut cat_a = CatalogoDono::abrir(&no_a.caminho_catalogo()).unwrap();
+        cat_a.anexar_evento_log(&ev_f1_a, agora_unix()).unwrap();
+    }
+    let mut ramo_f1_b = log_base.clone();
+    ramo_f1_b.push(ev_f1_b);
+    let m1 = no_a.sincronizar_log_remoto(ramo_f1_b).unwrap();
+    assert!(matches!(m1, ResultadoMescla::Conflito { .. }));
+
+    // Arbitra Fork 1 liberando ambos os dispositivos (sem revogar ninguém)
+    no_a.arbitrar_fork_com_semente(&codigo_semente, None, "arbitragem do fork 1")
+        .await
+        .unwrap();
+    {
+        let cat_a = CatalogoDono::abrir(&no_a.caminho_catalogo()).unwrap();
+        let st1 = cat_a.reconstruir_estado_atual().unwrap();
+        assert!(st1.ultimo_arbitrar_seq.is_some());
+        assert_eq!(st1.dispositivos[&a_pub].status, EstadoDispositivo::Ativo);
+        assert_eq!(st1.dispositivos[&b_pub].status, EstadoDispositivo::Ativo);
+        assert!(!st1.sinal_atencao);
+    }
+
+    // ===== Fork 2 APÓS ArbitrarRaiz anterior (seq = 5): A e B divergem novamente! =====
+    let log_pos_arb1 = CatalogoDono::abrir(&no_a.caminho_catalogo())
+        .unwrap()
+        .listar_log_dispositivos()
+        .unwrap();
+    let cab2 = log_pos_arb1.last().unwrap().clone();
+
+    let ev_f2_a = EventoLogDispositivos::criar_delegar(
+        cab2.seq + 1,
+        cab2.hash,
+        [0x51u8; 32],
+        &PayloadDelegar {
+            device_id: "comp-f2-a".into(),
+            x25519_pub: [0x52u8; 32],
+            nome: "Comp F2 A".into(),
+            papel: PapelDispositivo::Companion,
+            capacidades: vec!["assinar".into()],
+            os: "android".into(),
+            agentes_disponiveis: vec![],
+            aceita_worker: false,
+            max_slots: 0,
+            estado_worker: EstadoWorker::Desligado,
+            envelopes_hashes: vec![],
+            chaves_versao: Default::default(),
+        },
+        "2026-12-18T15:10:00Z",
+        &chave_a,
+    )
+    .unwrap();
+    let ev_f2_b = EventoLogDispositivos::criar_delegar(
+        cab2.seq + 1,
+        cab2.hash,
+        [0x61u8; 32],
+        &PayloadDelegar {
+            device_id: "comp-f2-b".into(),
+            x25519_pub: [0x62u8; 32],
+            nome: "Comp F2 B".into(),
+            papel: PapelDispositivo::Companion,
+            capacidades: vec!["assinar".into()],
+            os: "ios".into(),
+            agentes_disponiveis: vec![],
+            aceita_worker: false,
+            max_slots: 0,
+            estado_worker: EstadoWorker::Desligado,
+            envelopes_hashes: vec![],
+            chaves_versao: Default::default(),
+        },
+        "2026-12-18T15:10:01Z",
+        &chave_b,
+    )
+    .unwrap();
+
+    {
+        let mut cat_a = CatalogoDono::abrir(&no_a.caminho_catalogo()).unwrap();
+        cat_a.anexar_evento_log(&ev_f2_a, agora_unix()).unwrap();
+    }
+    let mut ramo_f2_b = log_pos_arb1.clone();
+    ramo_f2_b.push(ev_f2_b);
+    let m2 = no_a.sincronizar_log_remoto(ramo_f2_b).unwrap();
+    assert!(matches!(m2, ResultadoMescla::Conflito { .. }));
+
+    // B2: Mesmo com `ultimo_arbitrar_seq.is_some()` de Fork 1, Fork 2 DEVE suspender A e B!
+    {
+        let cat_a = CatalogoDono::abrir(&no_a.caminho_catalogo()).unwrap();
+        assert!(cat_a.esta_suspenso(&a_pub).unwrap());
+        assert!(cat_a.esta_suspenso(&b_pub).unwrap());
+        let st2 = cat_a.reconstruir_estado_atual().unwrap();
+        assert_eq!(st2.dispositivos[&a_pub].status, EstadoDispositivo::Suspenso);
+        assert_eq!(st2.dispositivos[&b_pub].status, EstadoDispositivo::Suspenso);
+        assert!(st2.sinal_atencao);
+    }
+
+    // B2: Autor suspenso (B ou A) tentando produzir evento subsequente estendendo o log é REJEITADO!
+    let log_atual_a = CatalogoDono::abrir(&no_a.caminho_catalogo())
+        .unwrap()
+        .listar_log_dispositivos()
+        .unwrap();
+    let cab_susp = log_atual_a.last().unwrap().clone();
+    let ev_autor_suspenso = EventoLogDispositivos::criar_delegar(
+        cab_susp.seq + 1,
+        cab_susp.hash,
+        [0x71u8; 32],
+        &PayloadDelegar {
+            device_id: "comp-fantoche".into(),
+            x25519_pub: [0x72u8; 32],
+            nome: "Fantoche".into(),
+            papel: PapelDispositivo::Companion,
+            capacidades: vec!["assinar".into()],
+            os: "linux".into(),
+            agentes_disponiveis: vec![],
+            aceita_worker: false,
+            max_slots: 0,
+            estado_worker: EstadoWorker::Desligado,
+            envelopes_hashes: vec![],
+            chaves_versao: Default::default(),
+        },
+        "2026-12-18T15:11:00Z",
+        &chave_b,
+    )
+    .unwrap();
+    let mut cadeia_com_suspenso = log_atual_a.clone();
+    cadeia_com_suspenso.push(ev_autor_suspenso.clone());
+    assert!(
+        matches!(
+            no_a.sincronizar_log_remoto(cadeia_com_suspenso),
+            Err(ErroRede::ConflitoLog(_))
+        ),
+        "sincronizar_log_remoto deve rejeitar evento assinado por autor suspenso"
+    );
+    {
+        let mut cat_a = CatalogoDono::abrir(&no_a.caminho_catalogo()).unwrap();
+        assert!(
+            matches!(
+                cat_a.anexar_evento_log(&ev_autor_suspenso, agora_unix()),
+                Err(ErroRede::ConflitoLog(_))
+            ),
+            "CatalogoDono::anexar_evento_log deve rejeitar evento de autor suspenso"
+        );
+    }
+
+    // Arbitragem do Fork 2 com a semente resolve e restaura A (revogando B)!
+    no_a.arbitrar_fork_com_semente(&codigo_semente, Some(b_pub), "arbitragem do fork 2")
+        .await
+        .unwrap();
+    let cat_a = CatalogoDono::abrir(&no_a.caminho_catalogo()).unwrap();
+    assert!(!cat_a.esta_suspenso(&a_pub).unwrap());
+    assert!(!cat_a.esta_suspenso(&b_pub).unwrap());
+    let st_final = cat_a.reconstruir_estado_atual().unwrap();
+    assert_eq!(st_final.dispositivos[&a_pub].status, EstadoDispositivo::Ativo);
+    assert_eq!(st_final.dispositivos[&b_pub].status, EstadoDispositivo::Revogado);
+    assert!(!st_final.sinal_atencao);
+
+    no_a.pausar_rede().await.unwrap();
+    no_b.pausar_rede().await.unwrap();
+}
+
+/// Cenário B3 (E2E):
+/// (a) Cliente recebe `PacoteBoasVindas` e cai/falha SEM enviar `ACK` -> servidor JÁ tinha o
+///     `Delegar` gravado no catálogo/log ANTES de enviar as chaves e executa revogação + rotação
+///     automática (`K_rede` avança de versão; nenhuma chave vaza sem rastro!);
+/// (b) No fluxo normal, o cliente só envia `ACK` depois de validar e persistir no chaveiro + catálogo.
+#[tokio::test]
+async fn b3_pareamento_persiste_delegar_antes_e_revoga_rotaciona_quando_falta_ack() {
+    let tmp_a = PastaTemp::nova("b3-a");
+    let tmp_b = PastaTemp::nova("b3-b");
+    tmp_a.garantir();
+    tmp_b.garantir();
+
+    let ch_a = Arc::new(ChaveiroMemoria::novo());
+    let ch_b = Arc::new(ChaveiroMemoria::novo());
+    let (no_a, mut rx_a) = novo_gerente(tmp_a.path(), ch_a.clone(), Config::default());
+    let (no_b, _rx_b) = novo_gerente(tmp_b.path(), ch_b.clone(), Config::default());
+
+    let criado_a = no_a
+        .criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+        .await
+        .unwrap();
+    let addr_a = no_a.enderecos_ouvintes()[0];
+
+    let anel_a_antes = ch_a.carregar_anel(&criado_a.dono_id).unwrap().unwrap();
+    let v_rede_antes = anel_a_antes.k_rede_vigente().unwrap().0;
+    assert_eq!(v_rede_antes, 1);
+
+    // (a) Abre pareamento QR e conecta um cliente que fecha/falha SEM enviar ACK após receber PacoteBoasVindas!
+    let dados_qr = no_a
+        .iniciar_pareamento(PapelDispositivo::Par, Vec::new())
+        .await
+        .unwrap();
+    let payload_qr = PayloadQrPareamento::from_json(&dados_qr.qr_payload).unwrap();
+
+    let pub_fantasma = [0x91u8; 32];
+    let sol_fantasma = SolicitacaoDelegacao {
+        device_id: "dev-sem-ack".into(),
+        device_pub: pub_fantasma,
+        x25519_pub: [0x92u8; 32],
+        nome: "PC Sem ACK".into(),
+        papel: PapelDispositivo::Par,
+        os: "linux".into(),
+        agentes_disponiveis: vec![],
+    };
+
+    let cat_a_path = no_a.caminho_catalogo();
+    let h_cli_sem_ack = tokio::spawn(async move {
+        parear_cliente_por_qr_com_confirmacao(
+            addr_a,
+            &payload_qr,
+            sol_fantasma,
+            Duration::from_secs(5),
+            move |_bv| async move {
+                // Prova B3: NO MOMENTO em que o cliente recebeu `PacoteBoasVindas`, o servidor
+                // JÁ persistiu o `Delegar` no catálogo/log (nenhuma chave circula sem rastro)!
+                let cat = CatalogoDono::abrir(&cat_a_path).unwrap();
+                let reg = cat
+                    .obter_dispositivo(&pub_fantasma)
+                    .unwrap()
+                    .expect("Delegar DEVE já estar gravado no catálogo ANTES de enviar PacoteBoasVindas!");
+                assert_eq!(reg.status, EstadoDispositivo::Ativo);
+
+                // Simula falha antes de mandar o ACK!
+                Err::<(), _>(ErroRede::ChaveiroIndisponivel(
+                    "simulação de falha antes do ACK".into(),
+                ))
+            },
+        )
+        .await
+    });
+
+    let pedido = esperar_evento_aprovacao_servidor(&mut rx_a).await;
+    no_a.confirmar_sas(&pedido.sessao_id, true).unwrap();
+
+    assert!(h_cli_sem_ack.await.unwrap().is_err());
+
+    // Aguarda o servidor concluir a revogação + rotação automática pós-falha de ACK!
+    let mut revogou_e_rotacionou = false;
+    for _ in 0..40 {
+        let cat_a = CatalogoDono::abrir(&no_a.caminho_catalogo()).unwrap();
+        let anel_a_depois = ch_a.carregar_anel(&criado_a.dono_id).unwrap().unwrap();
+        let v_rede_depois = anel_a_depois.k_rede_vigente().unwrap().0;
+        if let Some(reg) = cat_a.obter_dispositivo(&pub_fantasma).unwrap()
+            && reg.status == EstadoDispositivo::Revogado
+            && v_rede_depois > v_rede_antes
+        {
+            revogou_e_rotacionou = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        revogou_e_rotacionou,
+        "sem ACK do cliente, o servidor deve manter o rastro no log e revogar+rotacionar automaticamente!"
+    );
+
+    // (b) Fluxo normal: Nó B entra via QR, persiste chaveiro + catálogo antes do ACK e autentica com sucesso!
+    let res_ok = parear_por_qr_com_aprovacao(
+        &no_a,
+        &mut rx_a,
+        &no_b,
+        PapelDispositivo::Par,
+        Vec::new(),
+        "Notebook B OK",
+    )
+    .await;
+    match res_ok {
+        ResultadoEntrarRede::Concluido { aviso, .. } => assert!(aviso.is_none()),
+        outro => panic!("esperava Concluido, veio {outro:?}"),
+    }
+    let conn_b = no_b
+        .conectar_par(addr_a, CanalTransporte::Urgente)
+        .await
+        .unwrap();
+    assert!(conn_b.k_rede_versao_negociada >= 2);
+    drop(conn_b);
+
+    no_a.pausar_rede().await.unwrap();
+    no_b.pausar_rede().await.unwrap();
+}

@@ -286,9 +286,62 @@ pub struct EnvelopeChave {
     pub chave_versao: u32,
     pub tipo_chave: TipoChave,
     pub destinatario_pub: [u8; 32],
+    #[serde(with = "serde_bytes_b64")]
     pub ciphertext: Vec<u8>,
     pub hash_blake3: [u8; 32],
     pub criado_em: String,
+}
+
+/// Serialização JSON compacta em Base64 padrão para blobs `Vec<u8>` (evita inchaço de arrays JSON `[12, 234, ...]`),
+/// aceitando na desserialização tanto string Base64 quanto array legado de inteiros.
+pub(crate) mod serde_bytes_b64 {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use serde::de::{self, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct BytesB64Visitor;
+
+        impl<'de> Visitor<'de> for BytesB64Visitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("string base64 ou sequência de bytes")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                STANDARD
+                    .decode(v)
+                    .map_err(|e| E::custom(format!("base64 inválido: {e}")))
+            }
+
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(v.to_vec())
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_any(BytesB64Visitor)
+    }
 }
 
 /// Tipo de canal selecionado no 1º byte após a autenticação mTLS.
@@ -418,5 +471,22 @@ mod testes {
     fn erro_rede_converte_para_db_erro() {
         let e: crate::db::Erro = ErroRede::VigenciaInvalida("expirado".into()).into();
         assert!(e.to_string().contains("expirado"));
+    }
+
+    #[test]
+    fn envelope_chave_serializa_ciphertext_em_base64_compacto() {
+        let env = EnvelopeChave {
+            escopo_id: "rede".into(),
+            chave_versao: 1,
+            tipo_chave: TipoChave::Rede,
+            destinatario_pub: [0x11; 32],
+            ciphertext: vec![0xAA; 128],
+            hash_blake3: [0x22; 32],
+            criado_em: "2026-12-18T12:00:00Z".into(),
+        };
+        let json = serde_json::to_string(&env).unwrap();
+        assert!(!json.contains("[170,170"), "ciphertext não deve ser array numérico JSON");
+        let parsed: EnvelopeChave = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, env);
     }
 }

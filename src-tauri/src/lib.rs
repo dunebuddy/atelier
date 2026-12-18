@@ -458,6 +458,14 @@ fn repor_ponteiro(janela: tauri::WebviewWindow, x: f64, y: f64) {
     let _ = (janela, x, y);
 }
 
+/// Token efêmero da sessão da janela para autenticar rotas mutantes `/api/rede/*`.
+struct TokenRedeJanela(String);
+
+#[tauri::command]
+fn token_rede_janela(t: tauri::State<'_, TokenRedeJanela>) -> String {
+    t.0.clone()
+}
+
 #[tauri::command]
 fn link_inicial() -> Option<String> {
     LINK_INICIAL.lock().ok().and_then(|mut l| l.take())
@@ -481,8 +489,10 @@ pub fn run() {
     // quanto demora cada etapa (só neste computador); aqui começa a contar o "abrir o app até pronto"
     atelier_core::telemetria::ligar(env!("CARGO_PKG_VERSION"));
     let estado = api::Estado::iniciar().unwrap_or_else(|e| panic!("não abri a bancada: {e}"));
+    let token_rede = TokenRedeJanela(estado.rede.token_sessao_janela().to_string());
 
     tauri::Builder::default()
+        .manage(token_rede)
         // um atelier só: abrir de novo traz para a frente o que já está aberto (vem primeiro, antes de tudo)
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             // abrir de novo (ou clicar num link atelier://) com o app já aberto: o link vem aqui
@@ -569,7 +579,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![abrir_janela_solta, abrir_janela_bancada, link_inicial, seguir_link, reiniciar_app, arquivos_copiados, imagem_solta, repor_ponteiro, colar_na_tela, teclas::atalhos_da_janela])
+        .invoke_handler(tauri::generate_handler![abrir_janela_solta, abrir_janela_bancada, link_inicial, seguir_link, reiniciar_app, arquivos_copiados, imagem_solta, repor_ponteiro, colar_na_tela, token_rede_janela, teclas::atalhos_da_janela])
         .on_window_event(|janela, ev| match ev {
             // "fechar vai para a bandeja" (Configurações → Geral): o × só esconde; sair é pelo menu da bandeja.
             // As janelas de outras bancadas fecham de verdade.

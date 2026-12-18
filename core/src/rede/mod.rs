@@ -5,7 +5,18 @@
 //! Compilado somente quando a feature `rede` está ativa (habilitada no app desktop
 //! `src-tauri`, desabilitada no binário leve `atelier-mcp`).
 
+pub mod api;
+pub mod catalogo;
+pub mod chaveiro;
+pub mod cripto;
+pub mod descoberta;
+pub mod gerente;
+pub mod log_dispositivos;
+pub mod pareamento;
+pub mod semente;
 pub mod tipos;
+pub mod transporte;
+pub mod vigencia;
 
 pub use tipos::*;
 

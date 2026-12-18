@@ -38,6 +38,9 @@ export interface PedidoTela {
   sessao?: number;
   estado?: string;
   agente?: string;
+  /** rede: eventos da Rede Pessoal (acao === "rede") */
+  evento?: string;
+  motivo?: string;
 }
 
 

@@ -1,4 +1,5 @@
 import { IndicadorDitado } from "./Ditado";
+import { IndicadorRede } from "./IndicadorRede";
 import { useEffect, useRef, useState } from "react";
 import {
   Archive, ArchiveRestore, ChevronDown, ChevronRight, Cpu, GalleryHorizontalEnd, HardDrive, LayoutDashboard, LayoutPanelLeft, MemoryStick, PanelTop, Pencil, Power, RefreshCw, Search, Trash2, X,
@@ -422,7 +423,16 @@ export function BarraStatus({ ws, irAoAgente }: { ws: Workspaces; irAoAgente: (s
       <LayoutPanelLeft size={13} />
     </button>
   );
-  if (!m) return <footer className="barra-status">{botaoWs}<FilaAgentes ws={ws} irAoAgente={irAoAgente} /></footer>;
+  if (!m) {
+    return (
+      <footer className="barra-status">
+        {botaoWs}
+        <FilaAgentes ws={ws} irAoAgente={irAoAgente} />
+        <span style={{ flex: 1, minWidth: 8 }} />
+        <IndicadorRede />
+      </footer>
+    );
+  }
 
   const pct = Math.min(100, (m.ram / m.ram_maquina) * 100);
   // a máquina inteira: o nosso, o dos outros programas (Windows incluído) e o que sobra
@@ -443,6 +453,7 @@ export function BarraStatus({ ws, irAoAgente }: { ws: Workspaces; irAoAgente: (s
       {botaoWs}
       <FilaAgentes ws={ws} irAoAgente={irAoAgente} />
       <span style={{ flex: 1, minWidth: 8 }} />
+      <IndicadorRede />
       <IndicadorDitado interfaceRam={m.interface} />
       <IndicadorDisco ativo={ws.ativo} />
       <button className="bs-medida" onClick={pop.abrir}

@@ -8,7 +8,7 @@ import { notificar } from "./notificacoes";
 import { anotar } from "./telemetria";
 import { atender, deveAvisar, EstadoAgente, filaDeEspera, marcarAgente, sessaoEmFoco, verSessoes } from "./agentes";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, BASE, Bancadas, Esquema, Preferencias, TemaArquivo, Visao } from "./api";
+import { api, BASE, Bancadas, Esquema, Preferencias, ResultadoCriarRede, TemaArquivo, Visao } from "./api";
 import { aplicarTema, definirGraficos } from "./tema";
 import { BarraTitulo } from "./components/BarraTitulo";
 import type { SecaoConfig } from "./components/Configuracoes";
@@ -94,6 +94,18 @@ export default function App() {
   useTrocaDeWorkspace(palco, ws);
   const [bancadas, setBancadas] = useState<Bancadas | null>(null);
   const [config, setConfig] = useState<null | SecaoConfig>(null);
+  // Chave de Recuperação da Rede Pessoal (somente RAM — nunca localStorage/sessionStorage)
+  const [recuperacaoPendente, setRecuperacaoPendente] = useState<ResultadoCriarRede | null>(null);
+  // Previne recarregar/fechar a janela perdendo a Chave de Recuperação antes de o usuário confirmar
+  useEffect(() => {
+    if (!recuperacaoPendente) return;
+    const evitarFechar = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", evitarFechar);
+    return () => window.removeEventListener("beforeunload", evitarFechar);
+  }, [recuperacaoPendente]);
   const [temas, setTemas] = useState<TemaArquivo[]>([]);
   const [prefs, setPrefs] = useState<Preferencias | null>(null);
   const [configCaminho, setConfigCaminho] = useState<string | null>(null);
@@ -623,6 +635,17 @@ export default function App() {
         window.dispatchEvent(new CustomEvent("atelier:cofre", { detail: d }));
         return;
       case "conversa_fechada": window.dispatchEvent(new CustomEvent("atelier:conversa-fechada", { detail: d })); return;
+      // rede pessoal: repassa para ConfigRede e IndicadorRede e alerta em caso de sinal de atenção (dispositivo revogado)
+      case "rede":
+        window.dispatchEvent(new CustomEvent("atelier:rede", { detail: d }));
+        if (d.evento === "sinal_atencao") {
+          notificar({
+            msg: `Atenção na Rede Pessoal: tentativa de acesso rejeitada (${d.motivo ?? "dispositivo revogado"}).`,
+            nivel: "aviso",
+            assunto: "app",
+          });
+        }
+        return;
       // o hook de um agente avisou: acende o workspace e, se terminou ou espera você, avisa
       case "agente": {
         if (d.sessao == null || !d.estado) return;
@@ -994,6 +1017,8 @@ export default function App() {
             configCaminho={configCaminho}
             recarregarConfig={recarregarConfig}
             bancada={bancadas?.ativa ?? null}
+            recuperacaoPendente={recuperacaoPendente}
+            setRecuperacaoPendente={setRecuperacaoPendente}
           />
         </Suspense>
       )}

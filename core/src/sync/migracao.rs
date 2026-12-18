@@ -1,0 +1,808 @@
+//! Backfill idempotente da Migração 22 (fundação de sincronização) e migração
+//! de pastas de anexos de conversa para `conversas/<conversa_uuid>/` com nomes BLAKE3.
+
+use crate::db::{Erro, Res};
+use crate::sync::identidade::{Autor, DeviceLocal, agora_ms, avancar_hlc};
+use rusqlite::{Connection, params};
+use serde_json::{Map, Value};
+use std::path::Path;
+use uuid::Uuid;
+
+/// Tabelas com chave primária `id INTEGER` e colunas `uuid` + `hlc`.
+const TABELAS_ID_UUID: &[&str] = &[
+    "tipos",
+    "propriedades",
+    "modelos",
+    "itens",
+    "notas",
+    "visoes",
+    "versoes",
+    "consultas",
+    "conversas",
+    "conversa_tarefas",
+];
+
+/// Preenche metadados de sincronização, UUIDs, HLCs, `props_hlc`, `autor_json`,
+/// colunas de Bastão/executor e migra pastas `conversas/<id>/` → `conversas/<uuid>/`
+/// (renomeando `colado-N.<ext>` para `anexo-<16hex_blake3>.<ext>`).
+///
+/// É 100% idempotente: pode ser chamada repetidamente ao reabrir a bancada.
+pub fn backfill_fundacao(
+    conn: &Connection,
+    bancada_dir: Option<&Path>,
+    device: &DeviceLocal,
+) -> Res<()> {
+    let now_ms = agora_ms();
+    let tx = conn.unchecked_transaction()?;
+
+    // 1. Metadados obrigatórios em sync_meta
+    garantir_meta(&tx, "bancada_id", &Uuid::new_v4().to_string())?;
+    garantir_meta(&tx, "poda_epoca", "1")?;
+    garantir_meta(&tx, "poda_cutoff_hlc", "")?;
+    garantir_meta(&tx, "encarnacao_id", &device.encarnacao_id)?;
+
+    // 2. UUIDs e HLCs em todas as tabelas com id + uuid
+    for tabela in TABELAS_ID_UUID {
+        preencher_uuid_e_hlc_por_id(&tx, tabela, &device.device_id, now_ms)?;
+    }
+
+    // conversa_eventos usa (conversa_id, seq) e evento_uuid
+    preencher_conversa_eventos(&tx, &device.device_id, now_ms)?;
+
+    // tipo_propriedades usa (tipo_id, propriedade_id) e só tem hlc
+    preencher_tipo_propriedades_hlc(&tx, &device.device_id, now_ms)?;
+
+    // 3. itens.props_hlc para todas as chaves presentes em itens.props
+    preencher_props_hlc(&tx, &device.device_id, now_ms)?;
+
+    // 4. autor_json estruturado (zero NULL/vazio/"{}")
+    preencher_autores(&tx, device)?;
+
+    // 5. Bastão e OS em conversas; executor e pasta_rel em conversa_tarefas
+    tx.execute(
+        "UPDATE conversas SET mandatario_device_id = ?1 WHERE mandatario_device_id = ''",
+        [&device.device_id],
+    )?;
+    tx.execute(
+        "UPDATE conversas SET ultimo_os = ?1 WHERE ultimo_os = ''",
+        [&device.os],
+    )?;
+    tx.execute(
+        "UPDATE conversa_tarefas SET executor_device_id = ?1 WHERE executor_device_id = ''",
+        [&device.device_id],
+    )?;
+    preencher_pasta_rel_tarefas(&tx, bancada_dir)?;
+
+    // 6. Migração de pastas de anexos no disco + atualização de referências no banco
+    if let Some(dir) = bancada_dir {
+        migrar_pastas_anexos(&tx, dir)?;
+    }
+
+    tx.commit()?;
+    Ok(())
+}
+
+fn garantir_meta(conn: &Connection, chave: &str, valor: &str) -> Res<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO sync_meta (chave, valor) VALUES (?1, ?2)",
+        params![chave, valor],
+    )?;
+    Ok(())
+}
+
+fn preencher_uuid_e_hlc_por_id(
+    conn: &Connection,
+    tabela: &str,
+    device_id: &str,
+    now_ms: u64,
+) -> Res<()> {
+    let sql_sel = format!(
+        "SELECT id, COALESCE(uuid, ''), COALESCE(hlc, '') FROM {tabela} \
+         WHERE uuid IS NULL OR uuid = '' OR hlc = '' ORDER BY id"
+    );
+    let linhas: Vec<(i64, String, String)> = conn
+        .prepare(&sql_sel)?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+
+    if linhas.is_empty() {
+        return Ok(());
+    }
+
+    let sql_upd = format!("UPDATE {tabela} SET uuid = ?1, hlc = ?2 WHERE id = ?3");
+    let mut upd = conn.prepare(&sql_upd)?;
+    for (id, uuid_atual, hlc_atual) in linhas {
+        let uuid = if uuid_atual.is_empty() {
+            Uuid::new_v4().to_string()
+        } else {
+            uuid_atual
+        };
+        let hlc = if hlc_atual.is_empty() {
+            avancar_hlc(conn, device_id, now_ms)?
+        } else {
+            hlc_atual
+        };
+        upd.execute(params![uuid, hlc, id])?;
+    }
+    Ok(())
+}
+
+fn preencher_conversa_eventos(conn: &Connection, device_id: &str, now_ms: u64) -> Res<()> {
+    let linhas: Vec<(i64, i64, String, String)> = conn
+        .prepare(
+            "SELECT conversa_id, seq, COALESCE(evento_uuid, ''), COALESCE(hlc, '') \
+             FROM conversa_eventos \
+             WHERE evento_uuid IS NULL OR evento_uuid = '' OR hlc = '' \
+             ORDER BY conversa_id, seq",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+
+    if linhas.is_empty() {
+        return Ok(());
+    }
+
+    let mut upd = conn.prepare(
+        "UPDATE conversa_eventos SET evento_uuid = ?1, hlc = ?2 WHERE conversa_id = ?3 AND seq = ?4",
+    )?;
+    for (cid, seq, uuid_atual, hlc_atual) in linhas {
+        let uuid = if uuid_atual.is_empty() {
+            Uuid::new_v4().to_string()
+        } else {
+            uuid_atual
+        };
+        let hlc = if hlc_atual.is_empty() {
+            avancar_hlc(conn, device_id, now_ms)?
+        } else {
+            hlc_atual
+        };
+        upd.execute(params![uuid, hlc, cid, seq])?;
+    }
+    Ok(())
+}
+
+fn preencher_tipo_propriedades_hlc(conn: &Connection, device_id: &str, now_ms: u64) -> Res<()> {
+    let linhas: Vec<(i64, i64)> = conn
+        .prepare(
+            "SELECT tipo_id, propriedade_id FROM tipo_propriedades \
+             WHERE hlc = '' ORDER BY tipo_id, propriedade_id",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+
+    if linhas.is_empty() {
+        return Ok(());
+    }
+
+    let mut upd = conn.prepare(
+        "UPDATE tipo_propriedades SET hlc = ?1 WHERE tipo_id = ?2 AND propriedade_id = ?3",
+    )?;
+    for (tid, pid) in linhas {
+        let hlc = avancar_hlc(conn, device_id, now_ms)?;
+        upd.execute(params![hlc, tid, pid])?;
+    }
+    Ok(())
+}
+
+fn preencher_props_hlc(conn: &Connection, device_id: &str, now_ms: u64) -> Res<()> {
+    let linhas: Vec<(i64, String, String, String)> = conn
+        .prepare("SELECT id, props, props_hlc, hlc FROM itens WHERE props != '{}' ORDER BY id")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+
+    let mut upd = conn.prepare("UPDATE itens SET props_hlc = ?1 WHERE id = ?2")?;
+    for (id, props_str, props_hlc_str, item_hlc) in linhas {
+        let Ok(Value::Object(props)) = serde_json::from_str::<Value>(&props_str) else {
+            continue;
+        };
+        if props.is_empty() {
+            continue;
+        }
+        let mut phlc: Map<String, Value> = serde_json::from_str::<Value>(&props_hlc_str)
+            .ok()
+            .and_then(|v| match v {
+                Value::Object(m) => Some(m),
+                _ => None,
+            })
+            .unwrap_or_default();
+
+        let mut mudou = false;
+        let hlc_base = if item_hlc.is_empty() {
+            avancar_hlc(conn, device_id, now_ms)?
+        } else {
+            item_hlc
+        };
+
+        for k in props.keys() {
+            let ja_tem = phlc
+                .get(k)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty());
+            if !ja_tem {
+                phlc.insert(k.clone(), Value::String(hlc_base.clone()));
+                mudou = true;
+            }
+        }
+
+        if mudou {
+            upd.execute(params![Value::Object(phlc).to_string(), id])?;
+        }
+    }
+    Ok(())
+}
+
+fn preencher_autores(conn: &Connection, device: &DeviceLocal) -> Res<()> {
+    let humano_json = serde_json::to_string(&Autor::humano_local(device))
+        .map_err(|e| Erro::Invalido(format!("erro ao serializar autor humano: {e}")))?;
+
+    // itens e conversas não tinham coluna autor legada
+    conn.execute(
+        "UPDATE itens SET autor_json = ?1 WHERE autor_json = '' OR autor_json = '{}'",
+        [&humano_json],
+    )?;
+    conn.execute(
+        "UPDATE conversas SET autor_json = ?1 WHERE autor_json = '' OR autor_json = '{}'",
+        [&humano_json],
+    )?;
+
+    // notas
+    let notas: Vec<(i64, String)> = conn
+        .prepare("SELECT id, autor FROM notas WHERE autor_json = '' OR autor_json = '{}'")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    if !notas.is_empty() {
+        let mut upd = conn.prepare("UPDATE notas SET autor_json = ?1 WHERE id = ?2")?;
+        for (id, autor_txt) in notas {
+            let autor = Autor::de_legado(Some(&autor_txt), device);
+            let json_str = serde_json::to_string(&autor)
+                .map_err(|e| Erro::Invalido(format!("erro ao serializar autor: {e}")))?;
+            upd.execute(params![json_str, id])?;
+        }
+    }
+
+    // versoes
+    let versoes: Vec<(i64, String)> = conn
+        .prepare("SELECT id, autor FROM versoes WHERE autor_json = '' OR autor_json = '{}'")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    if !versoes.is_empty() {
+        let mut upd = conn.prepare("UPDATE versoes SET autor_json = ?1 WHERE id = ?2")?;
+        for (id, autor_txt) in versoes {
+            let autor = Autor::de_legado(Some(&autor_txt), device);
+            let json_str = serde_json::to_string(&autor)
+                .map_err(|e| Erro::Invalido(format!("erro ao serializar autor: {e}")))?;
+            upd.execute(params![json_str, id])?;
+        }
+    }
+
+    // conversa_eventos
+    let eventos: Vec<(i64, i64, String, String)> = conn
+        .prepare(
+            "SELECT e.conversa_id, e.seq, e.tipo, COALESCE(c.agente, '') \
+             FROM conversa_eventos e LEFT JOIN conversas c ON c.id = e.conversa_id \
+             WHERE e.autor_json = '' OR e.autor_json = '{}'",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+    if !eventos.is_empty() {
+        let mut upd = conn.prepare(
+            "UPDATE conversa_eventos SET autor_json = ?1 WHERE conversa_id = ?2 AND seq = ?3",
+        )?;
+        for (cid, seq, tipo, agente) in eventos {
+            let tipo_lower = tipo.to_lowercase();
+            let autor = if tipo_lower == "usuario" || tipo_lower == "humano" || agente.trim().is_empty() {
+                Autor::humano_local(device)
+            } else {
+                Autor::de_legado(Some(&agente), device)
+            };
+            let json_str = serde_json::to_string(&autor)
+                .map_err(|e| Erro::Invalido(format!("erro ao serializar autor: {e}")))?;
+            upd.execute(params![json_str, cid, seq])?;
+        }
+    }
+
+    Ok(())
+}
+
+fn preencher_pasta_rel_tarefas(conn: &Connection, bancada_dir: Option<&Path>) -> Res<()> {
+    let linhas: Vec<(i64, String)> = conn
+        .prepare("SELECT id, pasta FROM conversa_tarefas WHERE pasta_rel = '' AND pasta != ''")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+
+    if linhas.is_empty() {
+        return Ok(());
+    }
+
+    let mut upd = conn.prepare("UPDATE conversa_tarefas SET pasta_rel = ?1 WHERE id = ?2")?;
+    for (id, pasta) in linhas {
+        let rel = if pasta.starts_with("@bancada/") {
+            Some(pasta)
+        } else if let Some(dir) = bancada_dir {
+            normalizar_pasta_rel(&pasta, dir)
+        } else {
+            None
+        };
+        if let Some(r) = rel {
+            upd.execute(params![r, id])?;
+        }
+    }
+    Ok(())
+}
+
+fn normalizar_pasta_rel(pasta: &str, bancada_dir: &Path) -> Option<String> {
+    let p = Path::new(pasta);
+    let rel = p.strip_prefix(bancada_dir).ok()?;
+    let norm = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    if norm.is_empty() {
+        Some("@bancada".to_string())
+    } else {
+        Some(format!("@bancada/{norm}"))
+    }
+}
+
+/// Move `<bancada>/conversas/<id>/` → `<bancada>/conversas/<uuid>/`, renomeia
+/// `anexos/colado-N.<ext>` → `anexos/anexo-<16hex_blake3>.<ext>` e atualiza referências no banco.
+fn migrar_pastas_anexos(conn: &Connection, bancada_dir: &Path) -> Res<()> {
+    let raiz_conversas = bancada_dir.join("conversas");
+    let meta_raiz = match std::fs::symlink_metadata(&raiz_conversas) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => m,
+        _ => return Ok(()),
+    };
+    let _ = meta_raiz;
+
+    let conversas: Vec<(i64, String)> = conn
+        .prepare("SELECT id, uuid FROM conversas WHERE uuid IS NOT NULL AND uuid != '' ORDER BY id")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+
+    for (id, uuid) in conversas {
+        let origem = raiz_conversas.join(id.to_string());
+        let destino = raiz_conversas.join(&uuid);
+
+        let mut moveu_pasta = false;
+        if let Ok(meta) = std::fs::symlink_metadata(&origem) {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                if std::fs::symlink_metadata(&destino).is_err() {
+                    if std::fs::rename(&origem, &destino).is_ok() {
+                        moveu_pasta = true;
+                    }
+                }
+            }
+        }
+
+        let mut renomeados: Vec<(String, String)> = vec![];
+        if let Ok(meta_dest) = std::fs::symlink_metadata(&destino) {
+            if meta_dest.is_dir() && !meta_dest.file_type().is_symlink() {
+                let anexos_dir = destino.join("anexos");
+                if let Ok(meta_anexos) = std::fs::symlink_metadata(&anexos_dir) {
+                    if meta_anexos.is_dir() && !meta_anexos.file_type().is_symlink() {
+                        renomeados = renomear_anexos_colados(&anexos_dir)?;
+                    }
+                }
+            }
+        }
+
+        if moveu_pasta || !renomeados.is_empty() {
+            atualizar_referencias_conversa(conn, id, &uuid, &renomeados)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn renomear_anexos_colados(anexos_dir: &Path) -> Res<Vec<(String, String)>> {
+    let mut trocas = vec![];
+    let entradas = match std::fs::read_dir(anexos_dir) {
+        Ok(e) => e,
+        Err(_) => return Ok(trocas),
+    };
+
+    for entrada in entradas.flatten() {
+        let caminho = entrada.path();
+        let meta = match std::fs::symlink_metadata(&caminho) {
+            Ok(m) if m.is_file() && !m.file_type().is_symlink() => m,
+            _ => continue,
+        };
+        let _ = meta;
+
+        let Some(nome_antigo) = caminho.file_name().and_then(|n| n.to_str()).map(String::from) else {
+            continue;
+        };
+        if !eh_nome_colado(&nome_antigo) {
+            continue;
+        }
+
+        let Ok(bytes) = std::fs::read(&caminho) else {
+            continue;
+        };
+        let hash = blake3::hash(&bytes);
+        let hex16 = &hash.to_hex()[..16];
+        let ext = caminho.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let novo_nome = if ext.is_empty() {
+            format!("anexo-{hex16}")
+        } else {
+            format!("anexo-{hex16}.{ext}")
+        };
+
+        let novo_caminho = anexos_dir.join(&novo_nome);
+        if std::fs::symlink_metadata(&novo_caminho).is_err() {
+            if std::fs::rename(&caminho, &novo_caminho).is_ok() {
+                trocas.push((nome_antigo, novo_nome));
+            }
+        }
+    }
+
+    Ok(trocas)
+}
+
+fn eh_nome_colado(nome: &str) -> bool {
+    let Some(resto) = nome.strip_prefix("colado-") else {
+        return false;
+    };
+    let num = resto.split('.').next().unwrap_or("");
+    !num.is_empty() && num.chars().all(|c| c.is_ascii_digit())
+}
+
+fn substituir_referencias(
+    texto: &str,
+    id: i64,
+    uuid: &str,
+    renomeados: &[(String, String)],
+    escopo_conversa: bool,
+) -> String {
+    let mut out = texto.to_string();
+
+    // 1. Caminhos completos incluindo o arquivo colado renomeado
+    for (antigo, novo) in renomeados {
+        let padroes = [
+            format!("conversas/{id}/anexos/{antigo}"),
+            format!("conversas\\{id}\\anexos\\{antigo}"),
+            format!("conversas/{uuid}/anexos/{antigo}"),
+            format!("conversas\\{uuid}\\anexos\\{antigo}"),
+        ];
+        let destino = format!("conversas/{uuid}/anexos/{novo}");
+        for p in &padroes {
+            if out.contains(p) {
+                out = out.replace(p, &destino);
+            }
+        }
+    }
+
+    // 2. Prefixo geral da pasta da conversa
+    let pref_unix = format!("conversas/{id}/");
+    let pref_win = format!("conversas\\{id}\\");
+    let pref_novo = format!("conversas/{uuid}/");
+    if out.contains(&pref_unix) {
+        out = out.replace(&pref_unix, &pref_novo);
+    }
+    if out.contains(&pref_win) {
+        out = out.replace(&pref_win, &pref_novo);
+    }
+
+    // 3. Dentro da própria conversa, também atualiza nomes relativos/soltos dos anexos renomeados
+    if escopo_conversa {
+        for (antigo, novo) in renomeados {
+            let rel_unix = format!("anexos/{antigo}");
+            let rel_win = format!("anexos\\{antigo}");
+            let rel_novo = format!("anexos/{novo}");
+            if out.contains(&rel_unix) {
+                out = out.replace(&rel_unix, &rel_novo);
+            }
+            if out.contains(&rel_win) {
+                out = out.replace(&rel_win, &rel_novo);
+            }
+            let citado = format!("\"{antigo}\"");
+            let citado_novo = format!("\"{novo}\"");
+            if out.contains(&citado) {
+                out = out.replace(&citado, &citado_novo);
+            }
+        }
+    }
+
+    out
+}
+
+fn atualizar_referencias_conversa(
+    conn: &Connection,
+    id: i64,
+    uuid: &str,
+    renomeados: &[(String, String)],
+) -> Res<()> {
+    // conversa_eventos.dados
+    {
+        let linhas: Vec<(i64, i64, String)> = conn
+            .prepare("SELECT conversa_id, seq, dados FROM conversa_eventos")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut upd = conn.prepare(
+            "UPDATE conversa_eventos SET dados = ?1 WHERE conversa_id = ?2 AND seq = ?3",
+        )?;
+        for (cid, seq, dados) in linhas {
+            let novo = substituir_referencias(&dados, id, uuid, renomeados, cid == id);
+            if novo != dados {
+                upd.execute(params![novo, cid, seq])?;
+            }
+        }
+    }
+
+    // itens.corpo e itens.props
+    {
+        let linhas: Vec<(i64, String, String)> = conn
+            .prepare("SELECT id, corpo, props FROM itens")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut upd_corpo = conn.prepare("UPDATE itens SET corpo = ?1 WHERE id = ?2")?;
+        let mut upd_props = conn.prepare("UPDATE itens SET props = ?1 WHERE id = ?2")?;
+        for (iid, corpo, props) in linhas {
+            let novo_corpo = substituir_referencias(&corpo, id, uuid, renomeados, false);
+            if novo_corpo != corpo {
+                upd_corpo.execute(params![novo_corpo, iid])?;
+            }
+            let novo_props = substituir_referencias(&props, id, uuid, renomeados, false);
+            if novo_props != props {
+                upd_props.execute(params![novo_props, iid])?;
+            }
+        }
+    }
+
+    // notas.texto
+    {
+        let linhas: Vec<(i64, String)> = conn
+            .prepare("SELECT id, texto FROM notas")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut upd = conn.prepare("UPDATE notas SET texto = ?1 WHERE id = ?2")?;
+        for (nid, texto) in linhas {
+            let novo = substituir_referencias(&texto, id, uuid, renomeados, false);
+            if novo != texto {
+                upd.execute(params![novo, nid])?;
+            }
+        }
+    }
+
+    // conversas.estado
+    {
+        let linhas: Vec<(i64, String)> = conn
+            .prepare("SELECT id, estado FROM conversas")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut upd = conn.prepare("UPDATE conversas SET estado = ?1 WHERE id = ?2")?;
+        for (cid, estado) in linhas {
+            let novo = substituir_referencias(&estado, id, uuid, renomeados, cid == id);
+            if novo != estado {
+                upd.execute(params![novo, cid])?;
+            }
+        }
+    }
+
+    // conversa_tarefas.pedido e conversa_tarefas.resultado
+    {
+        let linhas: Vec<(i64, i64, i64, String, Option<String>)> = conn
+            .prepare("SELECT id, pai_id, conversa_id, pedido, resultado FROM conversa_tarefas")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut upd_pedido =
+            conn.prepare("UPDATE conversa_tarefas SET pedido = ?1 WHERE id = ?2")?;
+        let mut upd_res =
+            conn.prepare("UPDATE conversa_tarefas SET resultado = ?1 WHERE id = ?2")?;
+        for (tid, pai_id, cid, pedido, resultado) in linhas {
+            let escopo = pai_id == id || cid == id;
+            let novo_pedido = substituir_referencias(&pedido, id, uuid, renomeados, escopo);
+            if novo_pedido != pedido {
+                upd_pedido.execute(params![novo_pedido, tid])?;
+            }
+            if let Some(res) = resultado {
+                let novo_res = substituir_referencias(&res, id, uuid, renomeados, escopo);
+                if novo_res != res {
+                    upd_res.execute(params![novo_res, tid])?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+    use crate::db::{abrir_com_device, migrar_ate_versao_para_teste};
+
+    #[test]
+    fn migracao_v21_para_v22_com_anexos_blake3_e_idempotencia() {
+        let dir = std::env::temp_dir().join(format!("atelier-mig22-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("conversas/1/anexos")).unwrap();
+        let conteudo_anexo = b"conteudo de teste para hash blake3\n";
+        std::fs::write(dir.join("conversas/1/anexos/colado-1.txt"), conteudo_anexo).unwrap();
+
+        let esperado_hex16 = blake3::hash(conteudo_anexo).to_hex()[..16].to_string();
+        let nome_esperado = format!("anexo-{esperado_hex16}.txt");
+
+        let db_path = dir.join("atelier.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+            migrar_ate_versao_para_teste(&conn, 21).unwrap();
+
+            let pasta_tarefa = dir.join("itens/abc").to_string_lossy().to_string();
+            conn.execute_batch(&format!(
+                "INSERT INTO itens (id, codigo, titulo, tipo_id, corpo, props, criado_em, atualizado_em) VALUES
+                   (1, 'a1b2c3d', 'Doc legado', 1, 'Veja conversas/1/anexos/colado-1.txt', '{{\"1\":\"A fazer\",\"2\":\"Alta\",\"ref\":\"conversas/1/anexos/colado-1.txt\"}}', '2026-01-01', '2026-01-01');
+                 INSERT INTO notas (id, item_id, texto, autor, criado_em) VALUES
+                   (1, 1, 'Nota aponta conversas/1/anexos/colado-1.txt', 'Paulo', '2026-01-01'),
+                   (2, 1, 'Nota do agente', 'Claude', '2026-01-01');
+                 INSERT INTO versoes (id, alvo, alvo_id, conteudo, autor, criado_em) VALUES
+                   (1, 'item', 1, 'versao antiga', '', '2026-01-01');
+                 INSERT INTO consultas (id, nome, sql, criado_em, atualizado_em) VALUES
+                   (1, 'Tudo', 'SELECT id FROM itens', '2026-01-01', '2026-01-01');
+                 INSERT INTO conversas (id, item_id, titulo, agente, estado, criada_em, atualizada_em) VALUES
+                   (1, 1, 'Conversa 1', 'claude', '{{\"anexo\":\"conversas/1/anexos/colado-1.txt\"}}', '2026-01-01', '2026-01-01');
+                 INSERT INTO conversa_eventos (conversa_id, seq, tipo, dados, hora) VALUES
+                   (1, 1, 'usuario', '{{\"caminho\":\"conversas/1/anexos/colado-1.txt\",\"nome\":\"colado-1.txt\"}}', '2026-01-01'),
+                   (1, 2, 'agente', '{{\"texto\":\"ok\"}}', '2026-01-01');
+                 INSERT INTO conversa_tarefas (id, pai_id, conversa_id, titulo, pedido, agente, modelo, pasta, resultado, criada_em) VALUES
+                   (1, 1, 1, 'Tarefa 1', 'Ler conversas/1/anexos/colado-1.txt', 'claude', 'sonnet', '{pasta_tarefa}', 'Feito em conversas/1/anexos/colado-1.txt', '2026-01-01');"
+            ))
+            .unwrap();
+        }
+
+        let dev = DeviceLocal::para_teste("dev-teste-1", "linux");
+        let conn = abrir_com_device(&db_path, &dev).unwrap();
+
+        let versao: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(versao, 22);
+
+        // sync_meta preenchido
+        let bancada_id: String = conn
+            .query_row("SELECT valor FROM sync_meta WHERE chave = 'bancada_id'", [], |r| r.get(0))
+            .unwrap();
+        assert!(!bancada_id.is_empty());
+        let poda_epoca: String = conn
+            .query_row("SELECT valor FROM sync_meta WHERE chave = 'poda_epoca'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(poda_epoca, "1");
+        let encarnacao: String = conn
+            .query_row("SELECT valor FROM sync_meta WHERE chave = 'encarnacao_id'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(encarnacao, dev.encarnacao_id);
+
+        // UUID da conversa e migração da pasta/arquivo BLAKE3
+        let (conv_uuid, mand_dev, ultimo_os, conv_estado): (String, String, String, String) = conn
+            .query_row(
+                "SELECT uuid, mandatario_device_id, ultimo_os, estado FROM conversas WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert!(!conv_uuid.is_empty());
+        assert_eq!(mand_dev, "dev-teste-1");
+        assert_eq!(ultimo_os, "linux");
+
+        assert!(!dir.join("conversas/1").exists(), "pasta antiga deve ter sido movida");
+        let caminho_novo = dir.join("conversas").join(&conv_uuid).join("anexos").join(&nome_esperado);
+        assert!(caminho_novo.exists(), "anexo renomeado por BLAKE3 deve existir: {caminho_novo:?}");
+
+        let ref_esperada = format!("conversas/{conv_uuid}/anexos/{nome_esperado}");
+        assert!(conv_estado.contains(&ref_esperada), "{conv_estado}");
+
+        // Referências atualizadas nas demais tabelas
+        let (corpo, props, props_hlc, item_autor): (String, String, String, String) = conn
+            .query_row(
+                "SELECT corpo, props, props_hlc, autor_json FROM itens WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert!(corpo.contains(&ref_esperada), "{corpo}");
+        assert!(props.contains(&ref_esperada), "{props}");
+        let phlc_val: Value = serde_json::from_str(&props_hlc).unwrap();
+        assert!(phlc_val["1"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(phlc_val["2"].as_str().is_some_and(|s| !s.is_empty()));
+        let autor_item: Autor = serde_json::from_str(&item_autor).unwrap();
+        assert_eq!(autor_item.tipo, "humano");
+        assert_eq!(autor_item.id, "dev-teste-1");
+
+        let nota1_txt: String = conn
+            .query_row("SELECT texto FROM notas WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert!(nota1_txt.contains(&ref_esperada), "{nota1_txt}");
+
+        let nota2_autor: Autor = serde_json::from_str(
+            &conn.query_row::<String, _, _>("SELECT autor_json FROM notas WHERE id = 2", [], |r| r.get(0)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(nota2_autor.tipo, "agente");
+
+        let versao_autor: Autor = serde_json::from_str(
+            &conn.query_row::<String, _, _>("SELECT autor_json FROM versoes WHERE id = 1", [], |r| r.get(0)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(versao_autor.tipo, "humano");
+        assert_eq!(versao_autor.id, "dev-teste-1");
+
+        let (ev1_uuid, ev1_dados, ev1_autor): (String, String, String) = conn
+            .query_row(
+                "SELECT evento_uuid, dados, autor_json FROM conversa_eventos WHERE conversa_id = 1 AND seq = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(!ev1_uuid.is_empty());
+        assert!(ev1_dados.contains(&ref_esperada), "{ev1_dados}");
+        assert!(ev1_dados.contains(&nome_esperado), "{ev1_dados}");
+        assert_eq!(serde_json::from_str::<Autor>(&ev1_autor).unwrap().tipo, "humano");
+
+        let ev2_autor: Autor = serde_json::from_str(
+            &conn.query_row::<String, _, _>("SELECT autor_json FROM conversa_eventos WHERE conversa_id = 1 AND seq = 2", [], |r| r.get(0)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ev2_autor.tipo, "agente");
+
+        let (t_exec, t_rel, t_pedido, t_res): (String, String, String, String) = conn
+            .query_row(
+                "SELECT executor_device_id, pasta_rel, pedido, resultado FROM conversa_tarefas WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(t_exec, "dev-teste-1");
+        assert_eq!(t_rel, "@bancada/itens/abc");
+        assert!(t_pedido.contains(&ref_esperada), "{t_pedido}");
+        assert!(t_res.contains(&ref_esperada), "{t_res}");
+
+        drop(conn);
+
+        // Idempotência ao reabrir o banco já migrado e ao rodar backfill novamente
+        let conn2 = abrir_com_device(&db_path, &dev).unwrap();
+        backfill_fundacao(&conn2, Some(&dir), &dev).unwrap();
+        let bancada_id_2: String = conn2
+            .query_row("SELECT valor FROM sync_meta WHERE chave = 'bancada_id'", [], |r| r.get(0))
+            .unwrap();
+        let conv_uuid_2: String = conn2
+            .query_row("SELECT uuid FROM conversas WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(bancada_id, bancada_id_2);
+        assert_eq!(conv_uuid, conv_uuid_2);
+        assert!(caminho_novo.exists());
+
+        drop(conn2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrar_com_contexto_recupera_crash_entre_user_version_22_e_backfill() {
+        let dir = std::env::temp_dir().join(format!("atelier-crash22-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("atelier.db");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+            // Simula schema já em v22 sem ter executado `backfill_fundacao`
+            migrar_ate_versao_para_teste(&conn, 22).unwrap();
+            let tem_bancada_id: bool = conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM sync_meta WHERE chave = 'bancada_id')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(!tem_bancada_id);
+        }
+
+        let dev = DeviceLocal::para_teste("dev-crash-1", "linux");
+        let conn = abrir_com_device(&db_path, &dev).unwrap();
+        let bancada_id: String = conn
+            .query_row("SELECT valor FROM sync_meta WHERE chave = 'bancada_id'", [], |r| r.get(0))
+            .unwrap();
+        assert!(!bancada_id.is_empty());
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,4086 @@
+//! Aplicador cru de sincronização (camada de storage sem efeitos colaterais de domínio).
+//!
+//! Aplica operações remotas (`SyncOp`) sobre as 12 tabelas de domínio diretamente no SQLite
+//! com atomicidade via `SAVEPOINT`, idempotência por `op_id`, validação/avanço de HLC,
+//! anti-ressurreição (tombstones + `poda_cutoff_hlc`), caixa de entrada causal (`sync_inbox`),
+//! merge por propriedade (`props_hlc`), detecção causal de conflito em texto (`versoes`),
+//! resolução determinística de colisões `UNIQUE`, *split-brain* offline em `conversa_eventos`
+//! via ramo determinístico e `conversa.cortar` (§§5.2, 5.3, 5.4, 5.5, 6.1, 6.2).
+//!
+//! Regra dura: proibido `INSERT OR REPLACE` em qualquer tabela.
+
+use crate::db::{self, Erro, Res};
+use crate::sync::identidade::{
+    Autor, DeviceLocal, comparar_lww, mesclar_hlc_remoto, validar_hlc_remoto,
+};
+use crate::sync::log::{SyncOp, calcular_objeto_tag, chave_tag_local, ler_poda_info};
+use crate::sync::tradutor::{
+    ErroTraducao, ResTrad, conversa_estado_para_local, evento_dados_para_local,
+    exigir_id_de_uuid, id_de_uuid, prop_config_para_local, props_hlc_para_local,
+    props_para_local, relativo_para_local, tipo_prop_chave_para_local, versao_alvo_para_local,
+    visao_config_para_local, visao_filtro_para_local,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Map, Value, json};
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use uuid::Uuid;
+
+/// Resultado da tentativa de aplicação de uma operação remota (`SyncOp`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResultadoAplicacao {
+    Aplicada {
+        conflito_salvo: bool,
+        ramo_conflito_uuid: Option<String>,
+        drenadas_inbox: usize,
+    },
+    EnfileiradaInbox {
+        dep_tabela: String,
+        dep_uuid: String,
+    },
+    IgnoradaDuplicata,
+    IgnoradaAntigaOuTombstone,
+}
+
+/// Guard RAII de `SAVEPOINT` SQLite que funciona tanto fora quanto dentro de uma transação já aberta.
+struct SavepointGuard<'a> {
+    conn: &'a Connection,
+    nome: String,
+    ativo: bool,
+}
+
+impl<'a> SavepointGuard<'a> {
+    fn iniciar(conn: &'a Connection) -> Res<Self> {
+        static CONTADOR: AtomicU64 = AtomicU64::new(1);
+        let id = CONTADOR.fetch_add(1, AtomicOrdering::Relaxed);
+        let nome = format!("sp_sync_ap_{id}");
+        conn.execute_batch(&format!("SAVEPOINT {nome};"))?;
+        Ok(Self {
+            conn,
+            nome,
+            ativo: true,
+        })
+    }
+
+    fn commit(mut self) -> Res<()> {
+        self.conn
+            .execute_batch(&format!("RELEASE SAVEPOINT {};", self.nome))?;
+        self.ativo = false;
+        Ok(())
+    }
+
+    fn rollback(mut self) -> Res<()> {
+        self.conn.execute_batch(&format!(
+            "ROLLBACK TO SAVEPOINT {}; RELEASE SAVEPOINT {};",
+            self.nome, self.nome
+        ))?;
+        self.ativo = false;
+        Ok(())
+    }
+}
+
+impl Drop for SavepointGuard<'_> {
+    fn drop(&mut self) {
+        if self.ativo {
+            let _ = self.conn.execute_batch(&format!(
+                "ROLLBACK TO SAVEPOINT {}; RELEASE SAVEPOINT {};",
+                self.nome, self.nome
+            ));
+        }
+    }
+}
+
+// ---------- helpers determinísticos e leitura de payload ----------
+
+/// Extrai o `device_id` embutido em um HLC no formato `"{wall:016x}-{log:04x}-{device_id}"`.
+fn device_de_hlc(hlc: &str) -> &str {
+    let mut partes = hlc.splitn(3, '-');
+    let _ = partes.next();
+    let _ = partes.next();
+    partes.next().unwrap_or("")
+}
+
+fn device_de_hlc_ou<'a>(hlc: &'a str, fallback: &'a str) -> &'a str {
+    let d = device_de_hlc(hlc);
+    if d.is_empty() { fallback } else { d }
+}
+
+/// Deriva um UUID canônico determinístico a partir dos primeiros 16 bytes de `BLAKE3(entrada)`.
+fn uuid_de_blake3(entrada: &[u8]) -> String {
+    let hash = blake3::hash(entrada);
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hash.as_bytes()[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes).to_string()
+}
+
+/// UUID determinístico da versão de conflito (§5.2), convergente em todas as réplicas.
+pub fn uuid_versao_conflito(
+    tabela: &str,
+    entidade_uuid: &str,
+    hlc_vencedor: &str,
+    hlc_perdedor: &str,
+) -> String {
+    let entrada = format!(
+        "conflito-versao\0{tabela}\0{entidade_uuid}\0{hlc_vencedor}\0{hlc_perdedor}"
+    );
+    uuid_de_blake3(entrada.as_bytes())
+}
+
+/// UUID determinístico do ramo de conflito offline de conversa (§6.2).
+pub fn uuid_ramo_conflito(conversa_uuid: &str, gen_perdedora: i64, dev_perdedor: &str) -> String {
+    let entrada = format!("ramo-conflito\0{conversa_uuid}\0{gen_perdedora}\0{dev_perdedor}");
+    uuid_de_blake3(entrada.as_bytes())
+}
+
+fn campo_str<'a>(v: &'a Value, campo: &str) -> Option<&'a str> {
+    v.get(campo).and_then(Value::as_str)
+}
+
+fn campo_str_ou(v: &Value, campo: &str, padrao: &str) -> String {
+    campo_str(v, campo).unwrap_or(padrao).to_string()
+}
+
+fn campo_str_opt(v: &Value, campo: &str) -> Option<String> {
+    match v.get(campo) {
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn campo_i64_ou(v: &Value, campo: &str, padrao: i64) -> i64 {
+    v.get(campo).and_then(Value::as_i64).unwrap_or(padrao)
+}
+
+fn campo_bool_i64(v: &Value, campo: &str, padrao: bool) -> i64 {
+    match v.get(campo) {
+        Some(Value::Bool(b)) => i64::from(*b),
+        Some(Value::Number(n)) => i64::from(n.as_i64().unwrap_or(0) != 0),
+        _ => i64::from(padrao),
+    }
+}
+
+fn serializar_autor_payload(payload: &Value, fallback: &Autor) -> Res<String> {
+    if let Some(a) = payload.get("autor_json") {
+        if let Some(obj) = a.as_object() {
+            if !obj.is_empty() {
+                return Ok(a.to_string());
+            }
+        } else if let Some(s) = a.as_str() {
+            let t = s.trim();
+            if !t.is_empty() && t != "{}" {
+                return Ok(t.to_string());
+            }
+        }
+    }
+    serde_json::to_string(fallback)
+        .map_err(|e| Erro::Invalido(format!("erro ao serializar autor: {e}")))
+}
+
+fn parse_obj(s: &str) -> Map<String, Value> {
+    serde_json::from_str::<Value>(s)
+        .ok()
+        .and_then(|v| match v {
+            Value::Object(m) => Some(m),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn tabela_valida(tabela: &str) -> bool {
+    matches!(
+        tabela,
+        "tipos"
+            | "propriedades"
+            | "tipo_propriedades"
+            | "modelos"
+            | "itens"
+            | "notas"
+            | "visoes"
+            | "versoes"
+            | "consultas"
+            | "conversas"
+            | "conversa_eventos"
+            | "conversa_tarefas"
+    )
+}
+
+// ---------- ponto de entrada principal ----------
+
+/// Aplica atomicamente uma operação remota `SyncOp` na camada crua do SQLite.
+///
+/// - Idempotente por `op_id`.
+/// - Valida deriva futura de HLC (`<= agora_ms + 5 min`) e mescla HLC na transação.
+/// - Respeita anti-ressurreição (tombstones e `poda_cutoff_hlc`).
+/// - Enfileira em `sync_inbox` em caso de dependência ausente e drena dependentes ao aplicar pais.
+pub fn aplicar_op_remota(
+    conn: &Connection,
+    op: &SyncOp,
+    local_device: &DeviceLocal,
+    agora_ms: u64,
+    bancada_dir: Option<&Path>,
+) -> Res<ResultadoAplicacao> {
+    if op.op_id.trim().is_empty() {
+        return Err(Erro::Invalido("op_id vazio em SyncOp remota".into()));
+    }
+
+    // 1. Idempotência por op_id (leitura rápida antes de abrir savepoint)
+    if op_ja_registrada(conn, &op.op_id)? {
+        return Ok(ResultadoAplicacao::IgnoradaDuplicata);
+    }
+
+    // 2. Validação do HLC remoto (+5 min)
+    validar_hlc_remoto(&op.hlc, agora_ms).map_err(Erro::Invalido)?;
+
+    // 3. Execução atômica via SAVEPOINT (funciona com ou sem transação externa aberta)
+    let sp = SavepointGuard::iniciar(conn)?;
+    let res = aplicar_op_interna(conn, op, local_device, agora_ms, bancada_dir, true)?;
+    sp.commit()?;
+    Ok(res)
+}
+
+fn op_ja_registrada(conn: &Connection, op_id: &str) -> Res<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sync_ops WHERE op_id = ?1)",
+        [op_id],
+        |r| r.get(0),
+    )?)
+}
+
+fn gravar_sync_op_remota(conn: &Connection, op: &SyncOp) -> Res<()> {
+    let objeto_tag = if op.objeto_tag.is_empty() {
+        let chave = chave_tag_local(conn)?;
+        calcular_objeto_tag(&chave, &op.tabela, &op.entidade_uuid).to_vec()
+    } else {
+        op.objeto_tag.clone()
+    };
+    let autor_str = serde_json::to_string(&op.autor)
+        .map_err(|e| Erro::Invalido(format!("erro ao serializar autor da op: {e}")))?;
+    let criado_em = if op.criado_em.trim().is_empty() {
+        db::agora()
+    } else {
+        op.criado_em.clone()
+    };
+
+    conn.execute(
+        "INSERT INTO sync_ops \
+         (op_id, device_id, hlc, tabela, entidade_uuid, objeto_tag, tipo_op, contexto_causal, payload, autor_json, assinatura, origem, criado_em) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'remoto', ?12) \
+         ON CONFLICT(op_id) DO NOTHING",
+        params![
+            op.op_id,
+            op.device_id,
+            op.hlc,
+            op.tabela,
+            op.entidade_uuid,
+            objeto_tag,
+            op.tipo_op,
+            op.contexto_causal.to_string(),
+            op.payload.to_string(),
+            autor_str,
+            op.assinatura,
+            criado_em,
+        ],
+    )?;
+    Ok(())
+}
+
+fn enfileirar_inbox(
+    conn: &Connection,
+    op: &SyncOp,
+    dep_tabela: &str,
+    dep_uuid: &str,
+) -> Res<()> {
+    let op_json = serde_json::to_string(op)
+        .map_err(|e| Erro::Invalido(format!("erro ao serializar SyncOp para sync_inbox: {e}")))?;
+    conn.execute(
+        "INSERT INTO sync_inbox (op_id, dep_tabela, dep_uuid, hlc, op_json, recebido_em) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT(op_id) DO NOTHING",
+        params![op.op_id, dep_tabela, dep_uuid, op.hlc, op_json, db::agora()],
+    )?;
+    Ok(())
+}
+
+/// Drena iterativamente todas as operações em `sync_inbox` desbloqueadas por `(dep_tabela, dep_uuid)`.
+pub fn drenar_inbox(
+    conn: &Connection,
+    dep_tabela: &str,
+    dep_uuid: &str,
+    local_device: &DeviceLocal,
+    agora_ms: u64,
+    bancada_dir: Option<&Path>,
+) -> Res<usize> {
+    let mut fila: VecDeque<(String, String)> = VecDeque::new();
+    fila.push_back((dep_tabela.to_string(), dep_uuid.to_string()));
+    let mut total_drenadas = 0usize;
+
+    while let Some((tab, uuid)) = fila.pop_front() {
+        let pendentes: Vec<(String, String)> = conn
+            .prepare(
+                "SELECT op_id, op_json FROM sync_inbox \
+                 WHERE dep_tabela = ?1 AND dep_uuid = ?2 \
+                 ORDER BY hlc ASC, op_id ASC",
+            )?
+            .query_map(params![tab, uuid], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+
+        for (pend_op_id, op_json) in pendentes {
+            conn.execute("DELETE FROM sync_inbox WHERE op_id = ?1", [&pend_op_id])?;
+            let pend_op: SyncOp = serde_json::from_str(&op_json).map_err(|e| {
+                Erro::Invalido(format!("op_json corrompido em sync_inbox ({pend_op_id}): {e}"))
+            })?;
+
+            // Reaplica sem drenar recursivamente dentro da subchamada; enfileiramos os novos pais aqui.
+            match aplicar_op_interna(conn, &pend_op, local_device, agora_ms, bancada_dir, false)? {
+                ResultadoAplicacao::Aplicada {
+                    ramo_conflito_uuid, ..
+                } => {
+                    total_drenadas += 1;
+                    if pend_op.tipo_op == "upsert" {
+                        fila.push_back((pend_op.tabela.clone(), pend_op.entidade_uuid.clone()));
+                    }
+                    if let Some(ramo_uuid) = ramo_conflito_uuid {
+                        fila.push_back(("conversas".to_string(), ramo_uuid));
+                    }
+                }
+                ResultadoAplicacao::EnfileiradaInbox { .. }
+                | ResultadoAplicacao::IgnoradaDuplicata
+                | ResultadoAplicacao::IgnoradaAntigaOuTombstone => {}
+            }
+        }
+    }
+
+    Ok(total_drenadas)
+}
+
+#[derive(Debug)]
+enum DesfechoUnico {
+    Aplicada {
+        conflito_salvo: bool,
+        ramo_conflito_uuid: Option<String>,
+    },
+    IgnoradaAntigaOuTombstone,
+}
+
+fn aplicar_op_interna(
+    conn: &Connection,
+    op: &SyncOp,
+    local_device: &DeviceLocal,
+    agora_ms: u64,
+    bancada_dir: Option<&Path>,
+    deve_drenar: bool,
+) -> Res<ResultadoAplicacao> {
+    if op_ja_registrada(conn, &op.op_id)? {
+        return Ok(ResultadoAplicacao::IgnoradaDuplicata);
+    }
+
+    // Mescla HLC remoto no relógio local dentro da transação
+    mesclar_hlc_remoto(conn, &local_device.device_id, &op.hlc, agora_ms)?;
+
+    let sp_op = SavepointGuard::iniciar(conn)?;
+    let tentativa: ResTrad<DesfechoUnico> = match op.tipo_op.as_str() {
+        "upsert" => {
+            if !tabela_valida(&op.tabela) {
+                Err(ErroTraducao::Invalido(format!(
+                    "tabela não suportada no aplicador: {}",
+                    op.tabela
+                )))
+            } else {
+                aplicar_upsert(conn, op, bancada_dir)
+            }
+        }
+        "tombstone" => {
+            if !tabela_valida(&op.tabela) {
+                Err(ErroTraducao::Invalido(format!(
+                    "tabela não suportada em tombstone: {}",
+                    op.tabela
+                )))
+            } else {
+                aplicar_tombstone(conn, op).map_err(ErroTraducao::from)
+            }
+        }
+        "cortar" => aplicar_cortar(conn, op),
+        outro => Err(ErroTraducao::Invalido(format!(
+            "tipo_op não suportado no aplicador: {outro}"
+        ))),
+    };
+
+    match tentativa {
+        Ok(DesfechoUnico::Aplicada {
+            conflito_salvo,
+            ramo_conflito_uuid,
+        }) => {
+            gravar_sync_op_remota(conn, op)?;
+            sp_op.commit()?;
+
+            let mut drenadas_inbox = 0usize;
+            if deve_drenar {
+                if op.tipo_op == "upsert" {
+                    drenadas_inbox += drenar_inbox(
+                        conn,
+                        &op.tabela,
+                        &op.entidade_uuid,
+                        local_device,
+                        agora_ms,
+                        bancada_dir,
+                    )?;
+                }
+                if let Some(ref ramo_uuid) = ramo_conflito_uuid {
+                    drenadas_inbox += drenar_inbox(
+                        conn,
+                        "conversas",
+                        ramo_uuid,
+                        local_device,
+                        agora_ms,
+                        bancada_dir,
+                    )?;
+                }
+            }
+
+            Ok(ResultadoAplicacao::Aplicada {
+                conflito_salvo,
+                ramo_conflito_uuid,
+                drenadas_inbox,
+            })
+        }
+        Ok(DesfechoUnico::IgnoradaAntigaOuTombstone) => {
+            gravar_sync_op_remota(conn, op)?;
+            sp_op.commit()?;
+            Ok(ResultadoAplicacao::IgnoradaAntigaOuTombstone)
+        }
+        Err(ErroTraducao::DependenciaAusente { tabela, uuid }) => {
+            // Reverte qualquer efeito parcial de domínio e registra duravelmente em sync_inbox
+            sp_op.rollback()?;
+            enfileirar_inbox(conn, op, tabela, &uuid)?;
+            Ok(ResultadoAplicacao::EnfileiradaInbox {
+                dep_tabela: tabela.to_string(),
+                dep_uuid: uuid,
+            })
+        }
+        Err(ErroTraducao::Banco(e)) => {
+            let _ = sp_op.rollback();
+            Err(e)
+        }
+        Err(ErroTraducao::Invalido(msg)) => {
+            let _ = sp_op.rollback();
+            Err(Erro::Invalido(msg))
+        }
+    }
+}
+
+// ---------- anti-ressurreição e tombstones (§5.2) ----------
+
+fn entidade_existe_localmente(conn: &Connection, tabela: &str, entidade_uuid: &str) -> Res<bool> {
+    match tabela {
+        "tipo_propriedades" => match tipo_prop_chave_para_local(conn, entidade_uuid) {
+            Ok((tid, pid)) => Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tipo_propriedades WHERE tipo_id = ?1 AND propriedade_id = ?2)",
+                params![tid, pid],
+                |r| r.get(0),
+            )?),
+            Err(ErroTraducao::DependenciaAusente { .. }) => Ok(false),
+            Err(e) => Err(Erro::from(e)),
+        },
+        "conversa_eventos" => Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM conversa_eventos WHERE evento_uuid = ?1)",
+            [entidade_uuid],
+            |r| r.get(0),
+        )?),
+        "tipos" | "propriedades" | "modelos" | "itens" | "notas" | "visoes" | "versoes"
+        | "consultas" | "conversas" | "conversa_tarefas" => {
+            Ok(id_de_uuid(conn, tabela_estatica(tabela)?, entidade_uuid)?.is_some())
+        }
+        _ => Err(Erro::Invalido(format!("tabela inválida: {tabela}"))),
+    }
+}
+
+fn tabela_estatica(tabela: &str) -> Res<&'static str> {
+    match tabela {
+        "tipos" => Ok("tipos"),
+        "propriedades" => Ok("propriedades"),
+        "tipo_propriedades" => Ok("tipo_propriedades"),
+        "modelos" => Ok("modelos"),
+        "itens" => Ok("itens"),
+        "notas" => Ok("notas"),
+        "visoes" => Ok("visoes"),
+        "versoes" => Ok("versoes"),
+        "consultas" => Ok("consultas"),
+        "conversas" => Ok("conversas"),
+        "conversa_eventos" => Ok("conversa_eventos"),
+        "conversa_tarefas" => Ok("conversa_tarefas"),
+        _ => Err(Erro::Invalido(format!("tabela desconhecida: {tabela}"))),
+    }
+}
+
+/// Verifica se um `upsert` deve ser bloqueado por `sync_tombstones` ou por `poda_cutoff_hlc`.
+/// Retorna `true` se o `upsert` deve ser ignorado (anti-ressurreição).
+fn bloqueado_por_anti_ressurreicao(conn: &Connection, op: &SyncOp) -> Res<bool> {
+    // 1. Checa tombstone explícito em sync_tombstones
+    let tomb: Option<(String, String)> = conn
+        .query_row(
+            "SELECT hlc, device_id FROM sync_tombstones WHERE tabela = ?1 AND entidade_uuid = ?2",
+            params![op.tabela, op.entidade_uuid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    if let Some((tomb_hlc, tomb_dev)) = tomb {
+        if comparar_lww(&tomb_hlc, &tomb_dev, &op.hlc, &op.device_id) != Ordering::Less {
+            return Ok(true);
+        }
+    }
+
+    // 2. Se a entidade NÃO existe localmente e há poda_cutoff_hlc >= op.hlc, nunca recria
+    let existe = entidade_existe_localmente(conn, &op.tabela, &op.entidade_uuid)?;
+    if !existe {
+        let (_, cutoff_hlc) = ler_poda_info(conn)?;
+        if !cutoff_hlc.is_empty() && op.hlc.as_str() <= cutoff_hlc.as_str() {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+fn aplicar_tombstone(conn: &Connection, op: &SyncOp) -> Res<DesfechoUnico> {
+    let (epoca_local, _) = ler_poda_info(conn)?;
+    let epoca = campo_i64_ou(&op.payload, "epoca", epoca_local);
+    let apagado_em = campo_str_ou(&op.payload, "apagado_em", &db::agora());
+
+    // Verifica tombstone já existente
+    let tomb_atual: Option<(String, String)> = conn
+        .query_row(
+            "SELECT hlc, device_id FROM sync_tombstones WHERE tabela = ?1 AND entidade_uuid = ?2",
+            params![op.tabela, op.entidade_uuid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    let mut tombstone_mais_novo = true;
+    if let Some((t_hlc, t_dev)) = &tomb_atual {
+        if comparar_lww(&op.hlc, &op.device_id, t_hlc, t_dev) != Ordering::Greater {
+            tombstone_mais_novo = false;
+        }
+    }
+
+    if tomb_atual.is_none() || tombstone_mais_novo {
+        conn.execute(
+            "INSERT INTO sync_tombstones (tabela, entidade_uuid, hlc, device_id, apagado_em, epoca) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT(tabela, entidade_uuid) DO UPDATE SET \
+                 hlc = excluded.hlc, \
+                 device_id = excluded.device_id, \
+                 apagado_em = excluded.apagado_em, \
+                 epoca = excluded.epoca",
+            params![
+                op.tabela,
+                op.entidade_uuid,
+                op.hlc,
+                op.device_id,
+                apagado_em,
+                epoca
+            ],
+        )?;
+    }
+
+    // Se a entidade existe localmente, só remove se local <= tombstone (LWW)
+    match op.tabela.as_str() {
+        "tipo_propriedades" => match tipo_prop_chave_para_local(conn, &op.entidade_uuid) {
+            Ok((tid, pid)) => {
+                let local_hlc: Option<String> = conn
+                    .query_row(
+                        "SELECT hlc FROM tipo_propriedades WHERE tipo_id = ?1 AND propriedade_id = ?2",
+                        params![tid, pid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(hlc_l) = local_hlc {
+                    if comparar_lww(&hlc_l, device_de_hlc(&hlc_l), &op.hlc, &op.device_id)
+                        == Ordering::Greater
+                    {
+                        return Ok(DesfechoUnico::IgnoradaAntigaOuTombstone);
+                    }
+                    conn.execute(
+                        "DELETE FROM tipo_propriedades WHERE tipo_id = ?1 AND propriedade_id = ?2",
+                        params![tid, pid],
+                    )?;
+                }
+            }
+            Err(ErroTraducao::DependenciaAusente { .. }) => {}
+            Err(e) => return Err(Erro::from(e)),
+        },
+
+        "conversa_eventos" => {
+            let row: Option<(i64, i64, String)> = conn
+                .query_row(
+                    "SELECT conversa_id, seq, hlc FROM conversa_eventos WHERE evento_uuid = ?1",
+                    [&op.entidade_uuid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((cid, seq, hlc_l)) = row {
+                if comparar_lww(&hlc_l, device_de_hlc(&hlc_l), &op.hlc, &op.device_id)
+                    == Ordering::Greater
+                {
+                    return Ok(DesfechoUnico::IgnoradaAntigaOuTombstone);
+                }
+                conn.execute(
+                    "DELETE FROM conversa_eventos WHERE conversa_id = ?1 AND seq = ?2",
+                    params![cid, seq],
+                )?;
+            }
+        }
+
+        "itens" => {
+            let row: Option<(i64, String)> = conn
+                .query_row(
+                    "SELECT id, hlc FROM itens WHERE uuid = ?1",
+                    [&op.entidade_uuid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((id, hlc_l)) = row {
+                if comparar_lww(&hlc_l, device_de_hlc(&hlc_l), &op.hlc, &op.device_id)
+                    == Ordering::Greater
+                {
+                    return Ok(DesfechoUnico::IgnoradaAntigaOuTombstone);
+                }
+                conn.execute("DELETE FROM mencoes WHERE item_id = ?1", [id])?;
+                conn.execute("DELETE FROM itens WHERE id = ?1", [id])?;
+            }
+        }
+
+        "notas" => {
+            let row: Option<(i64, i64, String)> = conn
+                .query_row(
+                    "SELECT id, item_id, hlc FROM notas WHERE uuid = ?1",
+                    [&op.entidade_uuid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((id, item_id, hlc_l)) = row {
+                if comparar_lww(&hlc_l, device_de_hlc(&hlc_l), &op.hlc, &op.device_id)
+                    == Ordering::Greater
+                {
+                    return Ok(DesfechoUnico::IgnoradaAntigaOuTombstone);
+                }
+                conn.execute("DELETE FROM notas WHERE id = ?1", [id])?;
+                db::indexar_mencoes(conn, item_id)?;
+            }
+        }
+
+        tab @ ("tipos" | "propriedades" | "modelos" | "visoes" | "versoes" | "consultas"
+        | "conversas" | "conversa_tarefas") => {
+            let sql_sel = format!("SELECT id, hlc FROM {tab} WHERE uuid = ?1");
+            let row: Option<(i64, String)> = conn
+                .query_row(&sql_sel, [&op.entidade_uuid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            if let Some((id, hlc_l)) = row {
+                if comparar_lww(&hlc_l, device_de_hlc(&hlc_l), &op.hlc, &op.device_id)
+                    == Ordering::Greater
+                {
+                    return Ok(DesfechoUnico::IgnoradaAntigaOuTombstone);
+                }
+                let sql_del = format!("DELETE FROM {tab} WHERE id = ?1");
+                conn.execute(&sql_del, [id])?;
+            }
+        }
+
+        outra => return Err(Erro::Invalido(format!("tabela inválida em tombstone: {outra}"))),
+    }
+
+    if !tombstone_mais_novo && tomb_atual.is_some() {
+        Ok(DesfechoUnico::IgnoradaAntigaOuTombstone)
+    } else {
+        Ok(DesfechoUnico::Aplicada {
+            conflito_salvo: false,
+            ramo_conflito_uuid: None,
+        })
+    }
+}
+
+// ---------- detecção causal de conflito em texto (§5.2) ----------
+
+/// Verifica se existe conflito real concorrente entre a versão local (`hlc_local`) e `op`.
+///
+/// Retorna `false` quando:
+/// - `hlc_local` está vazio;
+/// - `op.contexto_causal["hlc_anterior"] == hlc_local`;
+/// - `op.hlc` e `hlc_local` pertencem à mesma cadeia causal em `sync_ops` (entrega fora de ordem);
+/// - ambos os HLCs pertencem ao mesmo `device_id` (cadeia linear de um único dispositivo).
+fn eh_conflito_causal_real(
+    conn: &Connection,
+    tabela: &str,
+    entidade_uuid: &str,
+    hlc_local: &str,
+    op: &SyncOp,
+) -> Res<bool> {
+    if hlc_local.trim().is_empty() {
+        return Ok(false);
+    }
+
+    let op_hlc_anterior = op
+        .contexto_causal
+        .get("hlc_anterior")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+
+    // Edição remota partiu diretamente do estado local
+    if op_hlc_anterior == Some(hlc_local) {
+        return Ok(false);
+    }
+
+    // Mesmo dispositivo nunca gera conflito consigo mesmo (cadeia linear)
+    let dev_local = device_de_hlc(hlc_local);
+    if !dev_local.is_empty() && dev_local == op.device_id {
+        return Ok(false);
+    }
+
+    // Monta mapa de ancestralidade causal `hlc -> hlc_anterior` a partir de sync_ops da entidade
+    let mut pais: HashMap<String, Vec<String>> = HashMap::new();
+    let mut st = conn.prepare(
+        "SELECT hlc, contexto_causal FROM sync_ops \
+         WHERE tabela = ?1 AND entidade_uuid = ?2 AND tipo_op = 'upsert'",
+    )?;
+    let linhas = st.query_map(params![tabela, entidade_uuid], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for linha in linhas {
+        let (h, ctx_str) = linha?;
+        if let Ok(ctx) = serde_json::from_str::<Value>(&ctx_str) {
+            if let Some(ant) = ctx
+                .get("hlc_anterior")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                pais.entry(h).or_default().push(ant.to_string());
+            }
+        }
+    }
+    if let Some(ant) = op_hlc_anterior {
+        pais.entry(op.hlc.clone()).or_default().push(ant.to_string());
+    }
+
+    // Se um é ancestral causal do outro, é entrega fora de ordem — não é conflito
+    if alcanca_ancestral(&pais, &op.hlc, hlc_local) || alcanca_ancestral(&pais, hlc_local, &op.hlc)
+    {
+        return Ok(false);
+    }
+
+    Ok(true)
+}
+
+fn alcanca_ancestral(pais: &HashMap<String, Vec<String>>, inicio: &str, alvo: &str) -> bool {
+    if inicio == alvo {
+        return true;
+    }
+    let mut visitados: HashSet<&str> = HashSet::new();
+    let mut fila: VecDeque<&str> = VecDeque::new();
+    visitados.insert(inicio);
+    fila.push_back(inicio);
+
+    while let Some(atual) = fila.pop_front() {
+        if let Some(anteriores) = pais.get(atual) {
+            for ant in anteriores {
+                let s = ant.as_str();
+                if s == alvo {
+                    return true;
+                }
+                if visitados.insert(s) {
+                    fila.push_back(s);
+                }
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn salvar_versao_conflito(
+    conn: &Connection,
+    tabela: &str,
+    alvo: &str,
+    alvo_id: i64,
+    entidade_uuid: &str,
+    hlc_vencedor: &str,
+    hlc_perdedor: &str,
+    dev_perdedor: &str,
+    conteudo_perdedor: &str,
+    autor_perdedor_nome: &str,
+    autor_perdedor_json: &str,
+) -> Res<()> {
+    let uuid = uuid_versao_conflito(tabela, entidade_uuid, hlc_vencedor, hlc_perdedor);
+    let criado_em = db::agora();
+    conn.execute(
+        "INSERT INTO versoes \
+         (uuid, alvo, alvo_id, conteudo, autor, autor_json, conflito, conflito_origem, criado_em, hlc) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9) \
+         ON CONFLICT(uuid) WHERE uuid IS NOT NULL DO NOTHING",
+        params![
+            uuid,
+            alvo,
+            alvo_id,
+            conteudo_perdedor,
+            autor_perdedor_nome,
+            autor_perdedor_json,
+            dev_perdedor,
+            criado_em,
+            hlc_perdedor,
+        ],
+    )?;
+    Ok(())
+}
+
+// ---------- resolução determinística de colisões UNIQUE (§5.5) ----------
+
+fn nome_ocupado(
+    conn: &Connection,
+    tabela: &str,
+    nocase: bool,
+    nome: &str,
+    exceto_uuid: &str,
+) -> Res<bool> {
+    let sql = if nocase {
+        format!(
+            "SELECT EXISTS(SELECT 1 FROM {tabela} WHERE nome = ?1 COLLATE NOCASE AND COALESCE(uuid, '') != ?2)"
+        )
+    } else {
+        format!(
+            "SELECT EXISTS(SELECT 1 FROM {tabela} WHERE nome = ?1 AND COALESCE(uuid, '') != ?2)"
+        )
+    };
+    Ok(conn.query_row(&sql, params![nome, exceto_uuid], |r| r.get(0))?)
+}
+
+fn proximo_nome_livre(
+    conn: &Connection,
+    tabela: &str,
+    nocase: bool,
+    nome_base: &str,
+    exceto_uuid: &str,
+) -> Res<String> {
+    for n in 2u64.. {
+        let candidato = format!("{nome_base} ({n})");
+        if !nome_ocupado(conn, tabela, nocase, &candidato, exceto_uuid)? {
+            return Ok(candidato);
+        }
+    }
+    Err(Erro::Invalido(format!(
+        "não encontrei sufixo livre para colisão de nome em {tabela}: {nome_base}"
+    )))
+}
+
+/// Resolve determinísticamente colisão de `UNIQUE` em `tipos.nome`, `propriedades.nome` ou `consultas.nome`.
+/// Retorna o nome final que a entidade sendo aplicada (`entidade_uuid`) deve usar.
+fn resolver_colisao_nome(
+    conn: &Connection,
+    tabela: &str,
+    nocase: bool,
+    entidade_uuid: &str,
+    nome_desejado: &str,
+    op_hlc: &str,
+    op_dev: &str,
+) -> Res<String> {
+    let sql_busca = if nocase {
+        format!(
+            "SELECT id, COALESCE(uuid, ''), nome, hlc FROM {tabela} \
+             WHERE nome = ?1 COLLATE NOCASE AND COALESCE(uuid, '') != ?2 LIMIT 1"
+        )
+    } else {
+        format!(
+            "SELECT id, COALESCE(uuid, ''), nome, hlc FROM {tabela} \
+             WHERE nome = ?1 AND COALESCE(uuid, '') != ?2 LIMIT 1"
+        )
+    };
+
+    let colidido: Option<(i64, String, String, String)> = conn
+        .query_row(&sql_busca, params![nome_desejado, entidade_uuid], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()?;
+
+    let Some((outro_id, outro_uuid, outro_nome, outro_hlc)) = colidido else {
+        return Ok(nome_desejado.to_string());
+    };
+
+    let cmp = comparar_lww(op_hlc, op_dev, &outro_hlc, device_de_hlc(&outro_hlc))
+        .then_with(|| entidade_uuid.cmp(&outro_uuid));
+
+    if cmp == Ordering::Greater {
+        // Entidade recebida vence: renomeia a existente perdedora
+        let novo_outro = proximo_nome_livre(conn, tabela, nocase, &outro_nome, &outro_uuid)?;
+        let sql_upd = format!("UPDATE {tabela} SET nome = ?1 WHERE id = ?2");
+        conn.execute(&sql_upd, params![novo_outro, outro_id])?;
+        Ok(nome_desejado.to_string())
+    } else {
+        // Entidade existente vence: entidade recebida recebe sufixo determinístico
+        proximo_nome_livre(conn, tabela, nocase, nome_desejado, entidade_uuid)
+    }
+}
+
+fn gerar_codigo_colisao(
+    conn: &Connection,
+    uuid_perdedor: &str,
+    codigo_colidido: &str,
+) -> Res<String> {
+    for nonce in 0u64.. {
+        let entrada = if nonce == 0 {
+            format!("colisao-codigo\0{uuid_perdedor}\0{codigo_colidido}")
+        } else {
+            format!("colisao-codigo\0{uuid_perdedor}\0{codigo_colidido}\0{nonce}")
+        };
+        let hex = blake3::hash(entrada.as_bytes()).to_hex();
+        let candidato = hex[..7].to_string();
+        if candidato == codigo_colidido {
+            continue;
+        }
+        let ocupado: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM itens WHERE codigo = ?1)",
+            [&candidato],
+            |r| r.get(0),
+        )?;
+        if !ocupado {
+            return Ok(candidato);
+        }
+    }
+    Err(Erro::Invalido(
+        "não consegui derivar código alternativo livre após colisão".into(),
+    ))
+}
+
+/// Atualiza referências ao `codigo_antigo` em propriedades de espécie `relacao` de `itens.props`
+/// e reindexa `mencoes` nos itens alterados.
+fn atualizar_relacoes_e_mencoes_codigo(
+    conn: &Connection,
+    codigo_antigo: &str,
+    codigo_novo: &str,
+) -> Res<()> {
+    let props_relacao: Vec<String> = conn
+        .prepare("SELECT CAST(id AS TEXT) FROM propriedades WHERE especie = 'relacao'")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+
+    if !props_relacao.is_empty() {
+        let rel_set: HashSet<&str> = props_relacao.iter().map(String::as_str).collect();
+        let itens_candidatos: Vec<(i64, String)> = conn
+            .prepare("SELECT id, props FROM itens WHERE props LIKE ?1")?
+            .query_map([format!("%{codigo_antigo}%")], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+
+        let mut upd = conn.prepare("UPDATE itens SET props = ?1 WHERE id = ?2")?;
+        for (iid, props_str) in itens_candidatos {
+            let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&props_str) else {
+                continue;
+            };
+            let mut mudou = false;
+            for (k, v) in obj.iter_mut() {
+                if !rel_set.contains(k.as_str()) {
+                    continue;
+                }
+                match v {
+                    Value::Array(arr) => {
+                        for elem in arr.iter_mut() {
+                            if elem.as_str().is_some_and(|s| s.eq_ignore_ascii_case(codigo_antigo))
+                            {
+                                *elem = Value::String(codigo_novo.to_string());
+                                mudou = true;
+                            }
+                        }
+                    }
+                    Value::String(s) if s.eq_ignore_ascii_case(codigo_antigo) => {
+                        *s = codigo_novo.to_string();
+                        mudou = true;
+                    }
+                    _ => {}
+                }
+            }
+            if mudou {
+                upd.execute(params![Value::Object(obj).to_string(), iid])?;
+                db::indexar_mencoes(conn, iid)?;
+            }
+        }
+    }
+
+    // Reindexa menções de quaisquer itens que citavam o código antigo
+    let mencionadores: Vec<i64> = conn
+        .prepare("SELECT DISTINCT item_id FROM mencoes WHERE codigo = ?1")?
+        .query_map([codigo_antigo.to_lowercase()], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for iid in mencionadores {
+        db::indexar_mencoes(conn, iid)?;
+    }
+
+    Ok(())
+}
+
+/// Resolve deterministicamente colisão de `UNIQUE` em `itens.codigo`.
+/// Retorna o código final para o item sendo aplicado (`entidade_uuid`).
+fn resolver_colisao_codigo_item(
+    conn: &Connection,
+    entidade_uuid: &str,
+    codigo_desejado: Option<&str>,
+    op_hlc: &str,
+    op_dev: &str,
+) -> Res<Option<String>> {
+    let Some(cod) = codigo_desejado.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+
+    let colidido: Option<(i64, String, String)> = conn
+        .query_row(
+            "SELECT id, COALESCE(uuid, ''), hlc FROM itens \
+             WHERE codigo = ?1 AND COALESCE(uuid, '') != ?2 LIMIT 1",
+            params![cod, entidade_uuid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+
+    let Some((outro_id, outro_uuid, outro_hlc)) = colidido else {
+        return Ok(Some(cod.to_string()));
+    };
+
+    let cmp = comparar_lww(op_hlc, op_dev, &outro_hlc, device_de_hlc(&outro_hlc))
+        .then_with(|| entidade_uuid.cmp(&outro_uuid));
+
+    if cmp == Ordering::Greater {
+        // Item recebido vence: item existente perdedor recebe novo código determinístico
+        let novo_cod = gerar_codigo_colisao(conn, &outro_uuid, cod)?;
+        conn.execute(
+            "UPDATE itens SET codigo = ?1 WHERE id = ?2",
+            params![novo_cod, outro_id],
+        )?;
+        atualizar_relacoes_e_mencoes_codigo(conn, cod, &novo_cod)?;
+        db::indexar_mencoes(conn, outro_id)?;
+        Ok(Some(cod.to_string()))
+    } else {
+        // Item existente vence: item recebido recebe novo código determinístico
+        let novo_cod = gerar_codigo_colisao(conn, entidade_uuid, cod)?;
+        Ok(Some(novo_cod))
+    }
+}
+
+/// Garante que haja no máximo um modelo com `padrao = 1` por `tipo_id`, desempatando por `(HLC DESC, device_id DESC)`.
+fn desempatar_modelo_padrao(
+    conn: &Connection,
+    tipo_id: i64,
+    modelo_id: i64,
+    modelo_uuid: &str,
+    modelo_hlc: &str,
+    modelo_dev: &str,
+) -> Res<()> {
+    let outros: Vec<(i64, String, String)> = conn
+        .prepare(
+            "SELECT id, COALESCE(uuid, ''), hlc FROM modelos \
+             WHERE tipo_id = ?1 AND padrao = 1 AND id != ?2 AND apagado_em IS NULL",
+        )?
+        .query_map(params![tipo_id, modelo_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<Result<_, _>>()?;
+
+    let mut atual_perdeu = false;
+    for (outro_id, outro_uuid, outro_hlc) in outros {
+        let cmp = comparar_lww(
+            modelo_hlc,
+            modelo_dev,
+            &outro_hlc,
+            device_de_hlc(&outro_hlc),
+        )
+        .then_with(|| modelo_uuid.cmp(&outro_uuid));
+
+        if cmp == Ordering::Greater {
+            conn.execute("UPDATE modelos SET padrao = 0 WHERE id = ?1", [outro_id])?;
+        } else {
+            atual_perdeu = true;
+        }
+    }
+
+    if atual_perdeu {
+        conn.execute("UPDATE modelos SET padrao = 0 WHERE id = ?1", [modelo_id])?;
+    }
+
+    Ok(())
+}
+
+// ---------- merge por propriedade em itens.props (§5.2) ----------
+
+/// Mescla `props` e `props_hlc` chave por chave comparando o HLC de cada propriedade via LWW.
+/// Suporta adição, edição e remoção concorrentes com convergência independente da ordem de entrega.
+fn mesclar_props_e_hlc(
+    props_local: &Map<String, Value>,
+    phlc_local: &Map<String, Value>,
+    hlc_linha_local: &str,
+    props_remoto: &Map<String, Value>,
+    phlc_remoto: &Map<String, Value>,
+    hlc_linha_remoto: &str,
+    dev_remoto: &str,
+) -> (Map<String, Value>, Map<String, Value>) {
+    let mut todas_chaves: HashSet<String> = HashSet::new();
+    for k in props_local
+        .keys()
+        .chain(phlc_local.keys())
+        .chain(props_remoto.keys())
+        .chain(phlc_remoto.keys())
+    {
+        todas_chaves.insert(k.clone());
+    }
+
+    let mut props_out = Map::new();
+    let mut phlc_out = Map::new();
+
+    for k in todas_chaves {
+        let h_local = phlc_local
+            .get(&k)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if props_local.contains_key(&k) {
+                    hlc_linha_local
+                } else {
+                    ""
+                }
+            });
+        let h_remoto = phlc_remoto
+            .get(&k)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if props_remoto.contains_key(&k) {
+                    hlc_linha_remoto
+                } else {
+                    ""
+                }
+            });
+
+        let d_local = device_de_hlc(h_local);
+        let d_remoto = if h_remoto.is_empty() {
+            ""
+        } else {
+            device_de_hlc_ou(h_remoto, dev_remoto)
+        };
+
+        let cmp = comparar_lww(h_remoto, d_remoto, h_local, d_local);
+        let remoto_vence = match cmp {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => {
+                // Desempate determinístico caso HLCs idênticos carreguem valores distintos
+                let vl = props_local.get(&k).map(Value::to_string).unwrap_or_default();
+                let vr = props_remoto.get(&k).map(Value::to_string).unwrap_or_default();
+                vr > vl
+            }
+        };
+
+        if remoto_vence {
+            if !h_remoto.is_empty() {
+                phlc_out.insert(k.clone(), Value::String(h_remoto.to_string()));
+            }
+            if let Some(v) = props_remoto.get(&k) {
+                props_out.insert(k, v.clone());
+            }
+        } else {
+            if !h_local.is_empty() {
+                phlc_out.insert(k.clone(), Value::String(h_local.to_string()));
+            }
+            if let Some(v) = props_local.get(&k) {
+                props_out.insert(k, v.clone());
+            }
+        }
+    }
+
+    (props_out, phlc_out)
+}
+
+// ---------- despacho de upsert para as 12 tabelas de domínio ----------
+
+fn aplicar_upsert(
+    conn: &Connection,
+    op: &SyncOp,
+    bancada_dir: Option<&Path>,
+) -> ResTrad<DesfechoUnico> {
+    if bloqueado_por_anti_ressurreicao(conn, op)? {
+        return Ok(DesfechoUnico::IgnoradaAntigaOuTombstone);
+    }
+
+    match op.tabela.as_str() {
+        "tipos" => aplicar_upsert_tipos(conn, op),
+        "propriedades" => aplicar_upsert_propriedades(conn, op),
+        "tipo_propriedades" => aplicar_upsert_tipo_propriedades(conn, op),
+        "modelos" => aplicar_upsert_modelos(conn, op),
+        "itens" => aplicar_upsert_itens(conn, op, bancada_dir),
+        "notas" => aplicar_upsert_notas(conn, op),
+        "visoes" => aplicar_upsert_visoes(conn, op),
+        "versoes" => aplicar_upsert_versoes(conn, op),
+        "consultas" => aplicar_upsert_consultas(conn, op),
+        "conversas" => aplicar_upsert_conversas(conn, op),
+        "conversa_eventos" => aplicar_upsert_conversa_eventos(conn, op, bancada_dir),
+        "conversa_tarefas" => aplicar_upsert_conversa_tarefas(conn, op, bancada_dir),
+        outra => Err(ErroTraducao::Invalido(format!(
+            "tabela não suportada: {outra}"
+        ))),
+    }
+}
+
+// 1. tipos
+fn aplicar_upsert_tipos(conn: &Connection, op: &SyncOp) -> ResTrad<DesfechoUnico> {
+    let p = &op.payload;
+    let uuid = campo_str(p, "uuid")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&op.entidade_uuid);
+    let nome_raw = campo_str_ou(p, "nome", "");
+    let icone = campo_str_ou(p, "icone", "📄");
+    let cor = campo_str_opt(p, "cor");
+    let ordem = campo_i64_ou(p, "ordem", 0);
+    let criado_em = campo_str_ou(p, "criado_em", &db::agora());
+    let apagado_em = campo_str_opt(p, "apagado_em");
+
+    let existente: Option<(i64, String)> = conn
+        .query_row("SELECT id, hlc FROM tipos WHERE uuid = ?1", [uuid], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+
+    if let Some((id, hlc_local)) = existente {
+        if comparar_lww(&op.hlc, &op.device_id, &hlc_local, device_de_hlc(&hlc_local))
+            != Ordering::Greater
+        {
+            return Ok(DesfechoUnico::IgnoradaAntigaOuTombstone);
+        }
+        let nome = resolver_colisao_nome(
+            conn,
+            "tipos",
+            true,
+            uuid,
+            &nome_raw,
+            &op.hlc,
+            &op.device_id,
+        )?;
+        conn.execute(
+            "UPDATE tipos SET nome = ?1, icone = ?2, cor = ?3, ordem = ?4, \
+             criado_em = ?5, hlc = ?6, apagado_em = ?7 WHERE id = ?8",
+            params![nome, icone, cor, ordem, criado_em, op.hlc, apagado_em, id],
+        )?;
+    } else {
+        let nome = resolver_colisao_nome(
+            conn,
+            "tipos",
+            true,
+            uuid,
+            &nome_raw,
+            &op.hlc,
+            &op.device_id,
+        )?;
+        conn.execute(
+            "INSERT INTO tipos (uuid, nome, icone, cor, ordem, criado_em, hlc, apagado_em) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![uuid, nome, icone, cor, ordem, criado_em, op.hlc, apagado_em],
+        )?;
+    }
+
+    Ok(DesfechoUnico::Aplicada {
+        conflito_salvo: false,
+        ramo_conflito_uuid: None,
+    })
+}
+
+// 2. propriedades
+fn aplicar_upsert_propriedades(conn: &Connection, op: &SyncOp) -> ResTrad<DesfechoUnico> {
+    let p = &op.payload;
+    let uuid = campo_str(p, "uuid")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&op.entidade_uuid);
+    let nome_raw = campo_str_ou(p, "nome", "");
+    let especie = campo_str_ou(p, "especie", "texto");
+    let opcoes = p.get("opcoes").cloned().unwrap_or_else(|| json!([]));
+    let config_raw = p.get("config").cloned().unwrap_or_else(|| json!({}));
+    let config_local = prop_config_para_local(conn, &config_raw)?;
+    let criado_em = campo_str_ou(p, "criado_em", &db::agora());
+    let apagado_em = campo_str_opt(p, "apagado_em");
+
+    let existente: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT id, hlc FROM propriedades WHERE uuid = ?1",
+            [uuid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    if let Some((id, hlc_local)) = existente {
+        if comparar_lww(&op.hlc, &op.device_id, &hlc_local, device_de_hlc(&hlc_local))
+            != Ordering::Greater
+        {
+            return Ok(DesfechoUnico::IgnoradaAntigaOuTombstone);
+        }
+        let nome = resolver_colisao_nome(
+            conn,
+            "propriedades",
+            true,
+            uuid,
+            &nome_raw,
+            &op.hlc,
+            &op.device_id,
+        )?;
+        conn.execute(
+            "UPDATE propriedades SET nome = ?1, especie = ?2, opcoes = ?3, config = ?4, \
+             criado_em = ?5, hlc = ?6, apagado_em = ?7 WHERE id = ?8",
+            params![
+                nome,
+                especie,
+                opcoes.to_string(),
+                config_local.to_string(),
+                criado_em,
+                op.hlc,
+                apagado_em,
+                id
+            ],
+        )?;
+    } else {
+        let nome = resolver_colisao_nome(
+            conn,
+            "propriedades",
+            true,
+            uuid,
+            &nome_raw,
+            &op.hlc,
+            &op.device_id,
+        )?;
+        conn.execute(
+            "INSERT INTO propriedades (uuid, nome, especie, opcoes, config, criado_em, hlc, apagado_em) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                uuid,
+                nome,
+                especie,
+                opcoes.to_string(),
+                config_local.to_string(),
+                criado_em,
+                op.hlc,
+                apagado_em
+            ],
+        )?;
+    }
+
+    Ok(DesfechoUnico::Aplicada {
+        conflito_salvo: false,
+        ramo_conflito_uuid: None,
+    })
+}
+
+// 3. tipo_propriedades
+fn aplicar_upsert_tipo_propriedades(conn: &Connection, op: &SyncOp) -> ResTrad<DesfechoUnico> {
+    let p = &op.payload;
+    let (tipo_id, prop_id) = match (campo_str(p, "tipo_uuid"), campo_str(p, "propriedade_uuid")) {
+        (Some(tu), Some(pu)) if !tu.is_empty() && !pu.is_empty() => (
+            exigir_id_de_uuid(conn, "tipos", tu)?,
+            exigir_id_de_uuid(conn, "propriedades", pu)?,
+        ),
+        _ => tipo_prop_chave_para_local(conn, &op.entidade_uuid)?,
+    };
+
+    let ordem = campo_i64_ou(p, "ordem", 0);
+    let opcoes: Option<String> = match p.get("opcoes") {
+        Some(Value::Null) | None => None,
+        Some(v) => Some(v.to_string()),
+    };
+    let apagado_em = campo_str_opt(p, "apagado_em");
+
+    let existente: Option<String> = conn
+        .query_row(
+            "SELECT hlc FROM tipo_propriedades WHERE tipo_id = ?1 AND propriedade_id = ?2",
+            params![tipo_id, prop_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+
+    if let Some(hlc_local) = existente {
+        if comparar_lww(&op.hlc, &op.device_id, &hlc_local, device_de_hlc(&hlc_local))
+            != Ordering::Greater
+        {
+            return Ok(DesfechoUnico::IgnoradaAntigaOuTombstone);
+        }
+    }
+
+    conn.execute(
+        "INSERT INTO tipo_propriedades (tipo_id, propriedade_id, ordem, opcoes, hlc, apagado_em) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT(tipo_id, propriedade_id) DO UPDATE SET \
+             ordem = excluded.ordem, \
+             opcoes = excluded.opcoes, \
+             hlc = excluded.hlc, \
+             apagado_em = excluded.apagado_em",
+        params![tipo_id, prop_id, ordem, opcoes, op.hlc, apagado_em],
+    )?;
+
+    Ok(DesfechoUnico::Aplicada {
+        conflito_salvo: false,
+        ramo_conflito_uuid: None,
+    })
+}
+
+// 4. modelos
+fn aplicar_upsert_modelos(conn: &Connection, op: &SyncOp) -> ResTrad<DesfechoUnico> {
+    let p = &op.payload;
+    let uuid = campo_str(p, "uuid")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&op.entidade_uuid);
+    let tipo_uuid = campo_str(p, "tipo_uuid")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ErroTraducao::Invalido("modelos sem tipo_uuid".into()))?;
+    let tipo_id = exigir_id_de_uuid(conn, "tipos", tipo_uuid)?;
+    let nome = campo_str_ou(p, "nome", "");
+    let titulo = campo_str_ou(p, "titulo", "");
+    let corpo = campo_str_ou(p, "corpo", "");
+    let props_raw = p.get("props").cloned().unwrap_or_else(|| json!({}));
+    let props_local = props_para_local(conn, &props_raw)?;
+    let padrao = campo_bool_i64(p, "padrao", false);
+    let criado_em = campo_str_ou(p, "criado_em", &db::agora());
+    let apagado_em = campo_str_opt(p, "apagado_em");
+
+    let existente: Option<(i64, String)> = conn
+        .query_row("SELECT id, hlc FROM modelos WHERE uuid = ?1", [uuid], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+
+    let modelo_id = if let Some((id, hlc_local)) = existente {
+        if comparar_lww(&op.hlc, &op.device_id, &hlc_local, device_de_hlc(&hlc_local))
+            != Ordering::Greater
+        {
+            return Ok(DesfechoUnico::IgnoradaAntigaOuTombstone);
+        }
+        conn.execute(
+            "UPDATE modelos SET tipo_id = ?1, nome = ?2, titulo = ?3, corpo = ?4, \
+             props = ?5, padrao = ?6, criado_em = ?7, hlc = ?8, apagado_em = ?9 WHERE id = ?10",
+            params![
+                tipo_id,
+                nome,
+                titulo,
+                corpo,
+                props_local.to_string(),
+                padrao,
+                criado_em,
+                op.hlc,
+                apagado_em,
+                id
+            ],
+        )?;
+        id
+    } else {
+        conn.execute(
+            "INSERT INTO modelos (uuid, tipo_id, nome, titulo, corpo, props, padrao, criado_em, hlc, apagado_em) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                uuid,
+                tipo_id,
+                nome,
+                titulo,
+                corpo,
+                props_local.to_string(),
+                padrao,
+                criado_em,
+                op.hlc,
+                apagado_em
+            ],
+        )?;
+        conn.last_insert_rowid()
+    };
+
+    if padrao != 0 && apagado_em.is_none() {
+        desempatar_modelo_padrao(conn, tipo_id, modelo_id, uuid, &op.hlc, &op.device_id)?;
+    }
+
+    Ok(DesfechoUnico::Aplicada {
+        conflito_salvo: false,
+        ramo_conflito_uuid: None,
+    })
+}
+
+// 5. itens (props_hlc merge, conflito causal de corpo, colisão de codigo, FTS5/ligacoes/mencoes)
+fn aplicar_upsert_itens(
+    conn: &Connection,
+    op: &SyncOp,
+    bancada_dir: Option<&Path>,
+) -> ResTrad<DesfechoUnico> {
+    let p = &op.payload;
+    let uuid = campo_str(p, "uuid")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&op.entidade_uuid);
+    let codigo_raw = campo_str_opt(p, "codigo");
+    let titulo = campo_str_ou(p, "titulo", "");
+    let tipo_id = match campo_str(p, "tipo_uuid").filter(|s| !s.is_empty()) {
+        Some(tu) => Some(exigir_id_de_uuid(conn, "tipos", tu)?),
+        None => None,
+    };
+    let corpo = campo_str_ou(p, "corpo", "");
+    let pasta = match campo_str_opt(p, "pasta") {
+        Some(s) if !s.is_empty() => Some(relativo_para_local(&s, bancada_dir)?),
+        Some(_) => Some(String::new()),
+        None => None,
+    };
+    let props_raw = p.get("props").cloned().unwrap_or_else(|| json!({}));
+    let props_remoto_val = props_para_local(conn, &props_raw)?;
+    let props_hlc_raw = p.get("props_hlc").cloned().unwrap_or_else(|| json!({}));
+    let props_hlc_remoto_val = props_hlc_para_local(conn, &props_hlc_raw)?;
+    let favorito = campo_bool_i64(p, "favorito", false);
+    let criado_em = campo_str_ou(p, "criado_em", &db::agora());
+    let atualizado_em = campo_str_ou(p, "atualizado_em", &criado_em);
+    let apagado_em = campo_str_opt(p, "apagado_em");
+    let autor_json_remoto = serializar_autor_payload(p, &op.autor)?;
+
+    let existente = conn
+        .query_row(
+            "SELECT id, codigo, corpo, props, props_hlc, hlc, autor_json \
+             FROM itens WHERE uuid = ?1",
+            [uuid],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((id, codigo_local, corpo_local, props_local_str, phlc_local_str, hlc_local, autor_local_json)) =
+        existente
+    else {
+        // Inserção de novo item
+        let codigo_final = resolver_colisao_codigo_item(
+            conn,
+            uuid,
+            codigo_raw.as_deref(),
+            &op.hlc,
+            &op.device_id,
+        )?;
+        conn.execute(
+            "INSERT INTO itens \
+             (uuid, codigo, titulo, tipo_id, corpo, pasta, props, props_hlc, favorito, \
+              criado_em, atualizado_em, apagado_em, hlc, autor_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                uuid,
+                codigo_final,
+                titulo,
+                tipo_id,
+                corpo,
+                pasta,
+                props_remoto_val.to_string(),
+                props_hlc_remoto_val.to_string(),
+                favorito,
+                criado_em,
+                atualizado_em,
+                apagado_em,
+                op.hlc,
+                autor_json_remoto,
+            ],
+        )?;
+        let novo_id = conn.last_insert_rowid();
+        db::indexar_mencoes(conn, novo_id)?;
+        return Ok(DesfechoUnico::Aplicada {
+            conflito_salvo: false,
+            ramo_conflito_uuid: None,
+        });
+    };
+
+    // Item já existe: faz merge chave-a-chave de props + props_hlc independentemente da ordem
+    let props_local_map = parse_obj(&props_local_str);
+    let phlc_local_map = parse_obj(&phlc_local_str);
+    let props_remoto_map = props_remoto_val.as_object().cloned().unwrap_or_default();
+    let phlc_remoto_map = props_hlc_remoto_val.as_object().cloned().unwrap_or_default();
+
+    let (props_merged, phlc_merged) = mesclar_props_e_hlc(
+        &props_local_map,
+        &phlc_local_map,
+        &hlc_local,
+        &props_remoto_map,
+        &phlc_remoto_map,
+        &op.hlc,
+        &op.device_id,
+    );
+    let props_mudou = props_merged != props_local_map || phlc_merged != phlc_local_map;
+
+    let cmp_linha = comparar_lww(&op.hlc, &op.device_id, &hlc_local, device_de_hlc(&hlc_local));
+    let remoto_vence = cmp_linha == Ordering::Greater;
+
+    // Detecção causal de conflito em itens.corpo
+    let mut conflito_salvo = false;
+    if corpo != corpo_local && eh_conflito_causal_real(conn, "itens", uuid, &hlc_local, op)? {
+        if remoto_vence {
+            let dev_local = device_de_hlc(&hlc_local);
+            let autor_nome = extrair_handle_autor(&autor_local_json, dev_local);
+            salvar_versao_conflito(
+                conn,
+                "itens",
+                "item",
+                id,
+                uuid,
+                &op.hlc,
+                &hlc_local,
+                dev_local,
+                &corpo_local,
+                &autor_nome,
+                &autor_local_json,
+            )?;
+        } else {
+            let autor_nome = extrair_handle_autor(&autor_json_remoto, &op.device_id);
+            salvar_versao_conflito(
+                conn,
+                "itens",
+                "item",
+                id,
+                uuid,
+                &hlc_local,
+                &op.hlc,
+                &op.device_id,
+                &corpo,
+                &autor_nome,
+                &autor_json_remoto,
+            )?;
+        }
+        conflito_salvo = true;
+    }
+
+    if remoto_vence {
+        let codigo_final = if codigo_raw != codigo_local && codigo_raw.is_some() {
+            resolver_colisao_codigo_item(
+                conn,
+                uuid,
+                codigo_raw.as_deref(),
+                &op.hlc,
+                &op.device_id,
+            )?
+        } else {
+            codigo_raw.or(codigo_local)
+        };
+        conn.execute(
+            "UPDATE itens SET codigo = ?1, titulo = ?2, tipo_id = ?3, corpo = ?4, pasta = ?5, \
+             props = ?6, props_hlc = ?7, favorito = ?8, criado_em = ?9, atualizado_em = ?10, \
+             apagado_em = ?11, hlc = ?12, autor_json = ?13 WHERE id = ?14",
+            params![
+                codigo_final,
+                titulo,
+                tipo_id,
+                corpo,
+                pasta,
+                Value::Object(props_merged).to_string(),
+                Value::Object(phlc_merged).to_string(),
+                favorito,
+                criado_em,
+                atualizado_em,
+                apagado_em,
+                op.hlc,
+                autor_json_remoto,
+                id,
+            ],
+        )?;
+        db::indexar_mencoes(conn, id)?;
+        Ok(DesfechoUnico::Aplicada {
+            conflito_salvo,
+            ramo_conflito_uuid: None,
+        })
+    } else if props_mudou || conflito_salvo {
+        if props_mudou {
+            conn.execute(
+                "UPDATE itens SET props = ?1, props_hlc = ?2 WHERE id = ?3",
+                params![
+                    Value::Object(props_merged).to_string(),
+                    Value::Object(phlc_merged).to_string(),
+                    id
+                ],
+            )?;
+        }
+        db::indexar_mencoes(conn, id)?;
+        Ok(DesfechoUnico::Aplicada {
+            conflito_salvo,
+            ramo_conflito_uuid: None,
+        })
+    } else {
+        Ok(DesfechoUnico::IgnoradaAntigaOuTombstone)
+    }
+}
+
+fn extrair_handle_autor(autor_json: &str, fallback: &str) -> String {
+    serde_json::from_str::<Autor>(autor_json)
+        .ok()
+        .map(|a| a.handle)
+        .filter(|h| !h.trim().is_empty())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+// 6. notas (conflito causal de texto, FTS5, mencoes)
+fn aplicar_upsert_notas(conn: &Connection, op: &SyncOp) -> ResTrad<DesfechoUnico> {
+    let p = &op.payload;
+    let uuid = campo_str(p, "uuid")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&op.entidade_uuid);
+    let item_uuid = campo_str(p, "item_uuid")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ErroTraducao::Invalido("notas sem item_uuid".into()))?;
+    let item_id = exigir_id_de_uuid(conn, "itens", item_uuid)?;
+    let texto = campo_str_ou(p, "texto", "");
+    let autor = campo_str_ou(p, "autor", &op.autor.handle);
+    let criado_em = campo_str_ou(p, "criado_em", &db::agora());
+    let editado_em = campo_str_opt(p, "editado_em");
+    let apagado_em = campo_str_opt(p, "apagado_em");
+    let autor_json_remoto = serializar_autor_payload(p, &op.autor)?;
+
+    let existente = conn
+        .query_row(
+            "SELECT id, item_id, texto, autor, hlc, autor_json FROM notas WHERE uuid = ?1",
+            [uuid],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((id, item_id_local, texto_local, autor_local, hlc_local, autor_local_json)) =
+        existente
+    else {
+        conn.execute(
+            "INSERT INTO notas (uuid, item_id, texto, autor, criado_em, editado_em, apagado_em, hlc, autor_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                uuid,
+                item_id,
+                texto,
+                autor,
+                criado_em,
+                editado_em,
+                apagado_em,
+                op.hlc,
+                autor_json_remoto,
+            ],
+        )?;
+        db::indexar_mencoes(conn, item_id)?;
+        return Ok(DesfechoUnico::Aplicada {
+            conflito_salvo: false,
+            ramo_conflito_uuid: None,
+        });
+    };
+
+    let remoto_vence = comparar_lww(&op.hlc, &op.device_id, &hlc_local, device_de_hlc(&hlc_local))
+        == Ordering::Greater;
+
+    let mut conflito_salvo = false;
+    if texto != texto_local && eh_conflito_causal_real(conn, "notas", uuid, &hlc_local, op)? {
+        if remoto_vence {
+            let dev_local = device_de_hlc(&hlc_local);
+            let nome = if autor_local.trim().is_empty() {
+                extrair_handle_autor(&autor_local_json, dev_local)
+            } else {
+                autor_local.clone()
+            };
+            salvar_versao_conflito(
+                conn,
+                "notas",
+                "nota",
+                id,
+                uuid,
+                &op.hlc,
+                &hlc_local,
+                dev_local,
+                &texto_local,
+                &nome,
+                &autor_local_json,
+            )?;
+        } else {
+            salvar_versao_conflito(
+                conn,
+                "notas",
+                "nota",
+                id,
+                uuid,
+                &hlc_local,
+                &op.hlc,
+                &op.device_id,
+                &texto,
+                &autor,
+                &autor_json_remoto,
+            )?;
+        }
+        conflito_salvo = true;
+    }
+
+    if remoto_vence {
+        conn.execute(
+            "UPDATE notas SET item_id = ?1, texto = ?2, autor = ?3, criado_em = ?4, \
+             editado_em = ?5, apagado_em = ?6, hlc = ?7, autor_json = ?8 WHERE id = ?9",
+            params![
+                item_id,
+                texto,
+                autor,
+                criado_em,
+                editado_em,
+                apagado_em,
+                op.hlc,
+                autor_json_remoto,
+                id,
+            ],
+        )?;
+        db::indexar_mencoes(conn, item_id)?;
+        if item_id_local != item_id {
+            db::indexar_mencoes(conn, item_id_local)?;
+        }
+        Ok(DesfechoUnico::Aplicada {
+            conflito_salvo,
+            ramo_conflito_uuid: None,
+        })
+    } else if conflito_salvo {
+        Ok(DesfechoUnico::Aplicada {
+            conflito_salvo: true,
+            ramo_conflito_uuid: None,
+        })
+    } else {
+        Ok(DesfechoUnico::IgnoradaAntigaOuTombstone)
+    }
+}
+
+// 7. visoes
+fn aplicar_upsert_visoes(conn: &Connection, op: &SyncOp) -> ResTrad<DesfechoUnico> {
+    let p = &op.payload;
+    let uuid = campo_str(p, "uuid")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&op.entidade_uuid);
+    let nome = campo_str_ou(p, "nome", "");
+    let grupo = campo_str_opt(p, "grupo");
+    let fixa = campo_bool_i64(p, "fixa", false);
+    let icone = campo_str_ou(p, "icone", "◇");
+    let ordem = campo_i64_ou(p, "ordem", 0);
+    let layout = campo_str_ou(p, "layout", "tabela");
+    let filtro_local = visao_filtro_para_local(conn, &p.get("filtro").cloned().unwrap_or_else(|| json!({})))?;
+    let config_local = visao_config_para_local(conn, &p.get("config").cloned().unwrap_or_else(|| json!({})))?;
+    let criado_em = campo_str_ou(p, "criado_em", &db::agora());
+    let apagado_em = campo_str_opt(p, "apagado_em");
+
+    let existente: Option<(i64, String)> = conn
+        .query_row("SELECT id, hlc FROM visoes WHERE uuid = ?1", [uuid], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+
+    if let Some((id, hlc_local)) = existente {
+        if comparar_lww(&op.hlc, &op.device_id, &hlc_local, device_de_hlc(&hlc_local))
+            != Ordering::Greater
+        {
+            return Ok(DesfechoUnico::IgnoradaAntigaOuTombstone);
+        }
+        conn.execute(
+            "UPDATE visoes SET nome = ?1, grupo = ?2, fixa = ?3, icone = ?4, ordem = ?5, \
+             layout = ?6, filtro = ?7, config = ?8, criado_em = ?9, hlc = ?10, apagado_em = ?11 \
+             WHERE id = ?12",
+            params![
+                nome,
+                grupo,
+                fixa,
+                icone,
+                ordem,
+                layout,
+                filtro_local.to_string(),
+                config_local.to_string(),
+                criado_em,
+                op.hlc,
+                apagado_em,
+                id,
+            ],
+        )?;
+    } else {
+        conn.execute(
+            "INSERT INTO visoes (uuid, nome, grupo, fixa, icone, ordem, layout, filtro, config, criado_em, hlc, apagado_em) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                uuid,
+                nome,
+                grupo,
+                fixa,
+                icone,
+                ordem,
+                layout,
+                filtro_local.to_string(),
+                config_local.to_string(),
+                criado_em,
+                op.hlc,
+                apagado_em,
+            ],
+        )?;
+    }
+
+    Ok(DesfechoUnico::Aplicada {
+        conflito_salvo: false,
+        ramo_conflito_uuid: None,
+    })
+}
+
+// 8. versoes
+fn aplicar_upsert_versoes(conn: &Connection, op: &SyncOp) -> ResTrad<DesfechoUnico> {
+    let p = &op.payload;
+    let uuid = campo_str(p, "uuid")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&op.entidade_uuid);
+    let alvo = campo_str_ou(p, "alvo", "");
+    let alvo_uuid = campo_str(p, "alvo_uuid")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ErroTraducao::Invalido("versoes sem alvo_uuid".into()))?;
+    let alvo_id = versao_alvo_para_local(conn, &alvo, alvo_uuid)?;
+    let conteudo = campo_str_ou(p, "conteudo", "");
+    let autor = campo_str_ou(p, "autor", &op.autor.handle);
+    let autor_json = serializar_autor_payload(p, &op.autor)?;
+    let conflito = campo_bool_i64(p, "conflito", false);
+    let conflito_origem = campo_str_opt(p, "conflito_origem");
+    let criado_em = campo_str_ou(p, "criado_em", &db::agora());
+
+    let existente: Option<(i64, String)> = conn
+        .query_row("SELECT id, hlc FROM versoes WHERE uuid = ?1", [uuid], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+
+    if let Some((id, hlc_local)) = existente {
+        if comparar_lww(&op.hlc, &op.device_id, &hlc_local, device_de_hlc(&hlc_local))
+            != Ordering::Greater
+        {
+            return Ok(DesfechoUnico::IgnoradaAntigaOuTombstone);
+        }
+        conn.execute(
+            "UPDATE versoes SET alvo = ?1, alvo_id = ?2, conteudo = ?3, autor = ?4, \
+             autor_json = ?5, conflito = ?6, conflito_origem = ?7, criado_em = ?8, hlc = ?9 \
+             WHERE id = ?10",
+            params![
+                alvo,
+                alvo_id,
+                conteudo,
+                autor,
+                autor_json,
+                conflito,
+                conflito_origem,
+                criado_em,
+                op.hlc,
+                id,
+            ],
+        )?;
+    } else {
+        conn.execute(
+            "INSERT INTO versoes (uuid, alvo, alvo_id, conteudo, autor, autor_json, conflito, conflito_origem, criado_em, hlc) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                uuid,
+                alvo,
+                alvo_id,
+                conteudo,
+                autor,
+                autor_json,
+                conflito,
+                conflito_origem,
+                criado_em,
+                op.hlc,
+            ],
+        )?;
+    }
+
+    Ok(DesfechoUnico::Aplicada {
+        conflito_salvo: false,
+        ramo_conflito_uuid: None,
+    })
+}
+
+// 9. consultas
+fn aplicar_upsert_consultas(conn: &Connection, op: &SyncOp) -> ResTrad<DesfechoUnico> {
+    let p = &op.payload;
+    let uuid = campo_str(p, "uuid")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&op.entidade_uuid);
+    let nome_raw = campo_str_ou(p, "nome", "");
+    let sql = campo_str_ou(p, "sql", "");
+    let criado_em = campo_str_ou(p, "criado_em", &db::agora());
+    let atualizado_em = campo_str_ou(p, "atualizado_em", &criado_em);
+    let apagado_em = campo_str_opt(p, "apagado_em");
+
+    let existente: Option<(i64, String)> = conn
+        .query_row("SELECT id, hlc FROM consultas WHERE uuid = ?1", [uuid], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+
+    if let Some((id, hlc_local)) = existente {
+        if comparar_lww(&op.hlc, &op.device_id, &hlc_local, device_de_hlc(&hlc_local))
+            != Ordering::Greater
+        {
+            return Ok(DesfechoUnico::IgnoradaAntigaOuTombstone);
+        }
+        let nome = resolver_colisao_nome(
+            conn,
+            "consultas",
+            false,
+            uuid,
+            &nome_raw,
+            &op.hlc,
+            &op.device_id,
+        )?;
+        conn.execute(
+            "UPDATE consultas SET nome = ?1, sql = ?2, criado_em = ?3, atualizado_em = ?4, \
+             hlc = ?5, apagado_em = ?6 WHERE id = ?7",
+            params![nome, sql, criado_em, atualizado_em, op.hlc, apagado_em, id],
+        )?;
+    } else {
+        let nome = resolver_colisao_nome(
+            conn,
+            "consultas",
+            false,
+            uuid,
+            &nome_raw,
+            &op.hlc,
+            &op.device_id,
+        )?;
+        conn.execute(
+            "INSERT INTO consultas (uuid, nome, sql, criado_em, atualizado_em, hlc, apagado_em) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![uuid, nome, sql, criado_em, atualizado_em, op.hlc, apagado_em],
+        )?;
+    }
+
+    Ok(DesfechoUnico::Aplicada {
+        conflito_salvo: false,
+        ramo_conflito_uuid: None,
+    })
+}
+
+// 10. conversas (NUNCA sobrescreve sessao, sessao_agente, cwd, yolo locais!)
+fn aplicar_upsert_conversas(conn: &Connection, op: &SyncOp) -> ResTrad<DesfechoUnico> {
+    let p = &op.payload;
+    let uuid = campo_str(p, "uuid")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&op.entidade_uuid);
+    let item_id = match campo_str(p, "item_uuid").filter(|s| !s.is_empty()) {
+        Some(iu) => Some(exigir_id_de_uuid(conn, "itens", iu)?),
+        None => None,
+    };
+    let pai_id = match campo_str(p, "pai_uuid").filter(|s| !s.is_empty()) {
+        Some(pu) => Some(exigir_id_de_uuid(conn, "conversas", pu)?),
+        None => None,
+    };
+    let titulo = campo_str_ou(p, "titulo", "");
+    let titulo_manual = campo_bool_i64(p, "titulo_manual", false);
+    let agente = campo_str_ou(p, "agente", "claude");
+    let estado_local = conversa_estado_para_local(
+        conn,
+        &p.get("estado").cloned().unwrap_or_else(|| json!({})),
+    )?;
+    let criada_em = campo_str_ou(p, "criada_em", &db::agora());
+    let atualizada_em = campo_str_ou(p, "atualizada_em", &criada_em);
+    let arquivada = campo_bool_i64(p, "arquivada", false);
+    let apagado_em = campo_str_opt(p, "apagado_em");
+    let autor_json = serializar_autor_payload(p, &op.autor)?;
+    let mand_dev = campo_str_ou(p, "mandatario_device_id", &op.device_id);
+    let mand_gen = campo_i64_ou(p, "mandatario_geracao", 0);
+    let mand_turno_ativo = campo_str_ou(p, "mandatario_turno_ativo", "ocioso");
+    let mand_turno_id = campo_str_opt(p, "mandatario_turno_id");
+    let ultimo_os = campo_str_ou(p, "ultimo_os", "");
+
+    let existente = conn
+        .query_row(
+            "SELECT id, hlc, mandatario_geracao FROM conversas WHERE uuid = ?1",
+            [uuid],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+        )
+        .optional()?;
+
+    if let Some((id, hlc_local, gen_local)) = existente {
+        let remoto_vence_hlc =
+            comparar_lww(&op.hlc, &op.device_id, &hlc_local, device_de_hlc(&hlc_local))
+                == Ordering::Greater;
+        let remoto_vence_bastao = mand_gen
+            .cmp(&gen_local)
+            .then_with(|| comparar_lww(&op.hlc, &op.device_id, &hlc_local, device_de_hlc(&hlc_local)))
+            == Ordering::Greater;
+
+        if !remoto_vence_hlc && !remoto_vence_bastao {
+            return Ok(DesfechoUnico::IgnoradaAntigaOuTombstone);
+        }
+
+        if remoto_vence_hlc {
+            // Preserva sessao, sessao_agente, cwd e yolo locais intactos!
+            if remoto_vence_bastao {
+                conn.execute(
+                    "UPDATE conversas SET item_id = ?1, pai_id = ?2, titulo = ?3, titulo_manual = ?4, \
+                     agente = ?5, estado = ?6, criada_em = ?7, atualizada_em = ?8, arquivada = ?9, \
+                     hlc = ?10, apagado_em = ?11, autor_json = ?12, mandatario_device_id = ?13, \
+                     mandatario_geracao = ?14, mandatario_turno_ativo = ?15, mandatario_turno_id = ?16, \
+                     ultimo_os = ?17 WHERE id = ?18",
+                    params![
+                        item_id,
+                        pai_id,
+                        titulo,
+                        titulo_manual,
+                        agente,
+                        estado_local.to_string(),
+                        criada_em,
+                        atualizada_em,
+                        arquivada,
+                        op.hlc,
+                        apagado_em,
+                        autor_json,
+                        mand_dev,
+                        mand_gen,
+                        mand_turno_ativo,
+                        mand_turno_id,
+                        ultimo_os,
+                        id,
+                    ],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE conversas SET item_id = ?1, pai_id = ?2, titulo = ?3, titulo_manual = ?4, \
+                     agente = ?5, estado = ?6, criada_em = ?7, atualizada_em = ?8, arquivada = ?9, \
+                     hlc = ?10, apagado_em = ?11, autor_json = ?12 WHERE id = ?13",
+                    params![
+                        item_id,
+                        pai_id,
+                        titulo,
+                        titulo_manual,
+                        agente,
+                        estado_local.to_string(),
+                        criada_em,
+                        atualizada_em,
+                        arquivada,
+                        op.hlc,
+                        apagado_em,
+                        autor_json,
+                        id,
+                    ],
+                )?;
+            }
+        } else {
+            // Apenas o Bastão remoto venceu (geração maior)
+            conn.execute(
+                "UPDATE conversas SET mandatario_device_id = ?1, mandatario_geracao = ?2, \
+                 mandatario_turno_ativo = ?3, mandatario_turno_id = ?4, ultimo_os = ?5 WHERE id = ?6",
+                params![
+                    mand_dev,
+                    mand_gen,
+                    mand_turno_ativo,
+                    mand_turno_id,
+                    ultimo_os,
+                    id,
+                ],
+            )?;
+        }
+    } else {
+        // Nova conversa remota nasce SEMPRE com defaults seguros locais:
+        // sessao = NULL, sessao_agente = NULL, cwd = NULL, yolo = 0
+        conn.execute(
+            "INSERT INTO conversas \
+             (uuid, item_id, pai_id, titulo, titulo_manual, agente, sessao, sessao_agente, cwd, yolo, \
+              estado, criada_em, atualizada_em, arquivada, hlc, apagado_em, autor_json, \
+              mandatario_device_id, mandatario_geracao, mandatario_turno_ativo, mandatario_turno_id, ultimo_os) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, 0, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            params![
+                uuid,
+                item_id,
+                pai_id,
+                titulo,
+                titulo_manual,
+                agente,
+                estado_local.to_string(),
+                criada_em,
+                atualizada_em,
+                arquivada,
+                op.hlc,
+                apagado_em,
+                autor_json,
+                mand_dev,
+                mand_gen,
+                mand_turno_ativo,
+                mand_turno_id,
+                ultimo_os,
+            ],
+        )?;
+    }
+
+    Ok(DesfechoUnico::Aplicada {
+        conflito_salvo: false,
+        ramo_conflito_uuid: None,
+    })
+}
+
+// 11. conversa_eventos (com resolução determinística de split-brain via ramo)
+fn garantir_ramo_conflito(
+    conn: &Connection,
+    conversa_id: i64,
+    conversa_uuid: &str,
+    gen_perdedora: i64,
+    dev_perdedor: &str,
+    hlc_perdedor: &str,
+    autor_perdedor_json: &str,
+) -> Res<(i64, String)> {
+    let ramo_uuid = uuid_ramo_conflito(conversa_uuid, gen_perdedora, dev_perdedor);
+    if let Some(id_existente) = id_de_uuid(conn, "conversas", &ramo_uuid)? {
+        return Ok((id_existente, ramo_uuid));
+    }
+
+    let (item_id, pai_id, titulo_orig, agente, criada_em): (
+        Option<i64>,
+        Option<i64>,
+        String,
+        String,
+        String,
+    ) = conn.query_row(
+        "SELECT item_id, pai_id, titulo, agente, criada_em FROM conversas WHERE id = ?1",
+        [conversa_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+
+    let titulo_base = if titulo_orig.trim().is_empty() {
+        "Conversa"
+    } else {
+        titulo_orig.trim()
+    };
+    let titulo_ramo = format!("{titulo_base} (conflito offline — {dev_perdedor})");
+    let estado_ramo = json!({
+        "conflito_offline_de": conversa_uuid,
+        "mandatario_geracao": gen_perdedora,
+        "dispositivo": dev_perdedor,
+    })
+    .to_string();
+
+    conn.execute(
+        "INSERT INTO conversas \
+         (uuid, item_id, pai_id, titulo, titulo_manual, agente, sessao, sessao_agente, cwd, yolo, \
+          estado, criada_em, atualizada_em, arquivada, hlc, apagado_em, autor_json, \
+          mandatario_device_id, mandatario_geracao, mandatario_turno_ativo, mandatario_turno_id, ultimo_os) \
+         VALUES (?1, ?2, ?3, ?4, 1, ?5, NULL, NULL, NULL, 0, ?6, ?7, ?7, 0, ?8, NULL, ?9, ?10, ?11, 'ocioso', NULL, '')",
+        params![
+            ramo_uuid,
+            item_id,
+            pai_id,
+            titulo_ramo,
+            agente,
+            estado_ramo,
+            criada_em,
+            hlc_perdedor,
+            autor_perdedor_json,
+            dev_perdedor,
+            gen_perdedora,
+        ],
+    )?;
+
+    Ok((conn.last_insert_rowid(), ramo_uuid))
+}
+
+fn seq_livre_no_ramo(conn: &Connection, ramo_id: i64, seq_preferido: i64) -> Res<i64> {
+    let ocupado: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM conversa_eventos WHERE conversa_id = ?1 AND seq = ?2)",
+        params![ramo_id, seq_preferido],
+        |r| r.get(0),
+    )?;
+    if !ocupado {
+        return Ok(seq_preferido);
+    }
+    let max_seq: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(seq), 0) FROM conversa_eventos WHERE conversa_id = ?1",
+        [ramo_id],
+        |r| r.get(0),
+    )?;
+    Ok(max_seq + 1)
+}
+
+fn aplicar_upsert_conversa_eventos(
+    conn: &Connection,
+    op: &SyncOp,
+    bancada_dir: Option<&Path>,
+) -> ResTrad<DesfechoUnico> {
+    let p = &op.payload;
+    let evento_uuid = campo_str(p, "evento_uuid")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&op.entidade_uuid);
+    let conversa_uuid = campo_str(p, "conversa_uuid")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ErroTraducao::Invalido("conversa_eventos sem conversa_uuid".into()))?;
+    let conversa_id = exigir_id_de_uuid(conn, "conversas", conversa_uuid)?;
+    let seq = p
+        .get("seq")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| ErroTraducao::Invalido("conversa_eventos sem seq".into()))?;
+    let tipo = campo_str_ou(p, "tipo", "");
+    let dados_raw = p.get("dados").cloned().unwrap_or_else(|| json!({}));
+    let dados_local = evento_dados_para_local(conn, &tipo, &dados_raw, bancada_dir)?;
+    let hora = campo_str_ou(p, "hora", &db::agora());
+    let mand_gen = campo_i64_ou(p, "mandatario_geracao", 0);
+    let revisao = campo_i64_ou(p, "revisao", 1);
+    let apagado_em = campo_str_opt(p, "apagado_em");
+    let autor_json = serializar_autor_payload(p, &op.autor)?;
+
+    // 1. Verifica se o mesmo evento_uuid já existe (na principal ou já movido para um ramo)
+    let mesmo_uuid: Option<(i64, i64, i64, String)> = conn
+        .query_row(
+            "SELECT conversa_id, seq, revisao, hlc FROM conversa_eventos WHERE evento_uuid = ?1",
+            [evento_uuid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+
+    if let Some((_cid_atual, _seq_atual, rev_atual, hlc_atual)) = mesmo_uuid {
+        let cmp = revisao.cmp(&rev_atual).then_with(|| {
+            comparar_lww(&op.hlc, &op.device_id, &hlc_atual, device_de_hlc(&hlc_atual))
+        });
+        if cmp != Ordering::Greater {
+            return Ok(DesfechoUnico::IgnoradaAntigaOuTombstone);
+        }
+        conn.execute(
+            "UPDATE conversa_eventos \
+             SET tipo = ?1, dados = ?2, hora = ?3, mandatario_geracao = ?4, \
+                 revisao = ?5, hlc = ?6, apagado_em = ?7, autor_json = ?8 \
+             WHERE evento_uuid = ?9",
+            params![
+                tipo,
+                dados_local.to_string(),
+                hora,
+                mand_gen,
+                revisao,
+                op.hlc,
+                apagado_em,
+                autor_json,
+                evento_uuid,
+            ],
+        )?;
+        return Ok(DesfechoUnico::Aplicada {
+            conflito_salvo: false,
+            ramo_conflito_uuid: None,
+        });
+    }
+
+    // 2. Verifica se (conversa_id, seq) já está ocupado por OUTRO evento_uuid (split-brain offline!)
+    let ocupante: Option<(String, i64, String, String)> = conn
+        .query_row(
+            "SELECT COALESCE(evento_uuid, ''), mandatario_geracao, hlc, autor_json \
+             FROM conversa_eventos WHERE conversa_id = ?1 AND seq = ?2",
+            params![conversa_id, seq],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+
+    let Some((ex_uuid, ex_gen, ex_hlc, ex_autor_json)) = ocupante else {
+        // Slot (conversa_id, seq) livre: insere normalmente
+        conn.execute(
+            "INSERT INTO conversa_eventos \
+             (conversa_id, seq, tipo, dados, hora, evento_uuid, mandatario_geracao, revisao, hlc, apagado_em, autor_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+             ON CONFLICT(evento_uuid) WHERE evento_uuid IS NOT NULL DO UPDATE SET \
+                 tipo = excluded.tipo, \
+                 dados = excluded.dados, \
+                 hora = excluded.hora, \
+                 mandatario_geracao = excluded.mandatario_geracao, \
+                 revisao = excluded.revisao, \
+                 hlc = excluded.hlc, \
+                 apagado_em = excluded.apagado_em, \
+                 autor_json = excluded.autor_json",
+            params![
+                conversa_id,
+                seq,
+                tipo,
+                dados_local.to_string(),
+                hora,
+                evento_uuid,
+                mand_gen,
+                revisao,
+                op.hlc,
+                apagado_em,
+                autor_json,
+            ],
+        )?;
+        return Ok(DesfechoUnico::Aplicada {
+            conflito_salvo: false,
+            ramo_conflito_uuid: None,
+        });
+    };
+
+    // Split-brain detectado: desempata Bastão por (mandatario_geracao DESC, HLC DESC, device_id DESC)
+    let cmp_bastao = mand_gen
+        .cmp(&ex_gen)
+        .then_with(|| comparar_lww(&op.hlc, &op.device_id, &ex_hlc, device_de_hlc(&ex_hlc)))
+        .then_with(|| evento_uuid.cmp(&ex_uuid));
+
+    if cmp_bastao == Ordering::Greater {
+        // Evento remoto vence: move o evento local perdedor para o ramo determinístico
+        let dev_perdedor = device_de_hlc_ou(&ex_hlc, "local");
+        let (ramo_id, ramo_uuid) = garantir_ramo_conflito(
+            conn,
+            conversa_id,
+            conversa_uuid,
+            ex_gen,
+            dev_perdedor,
+            &ex_hlc,
+            &ex_autor_json,
+        )?;
+        let seq_ramo = seq_livre_no_ramo(conn, ramo_id, seq)?;
+        conn.execute(
+            "UPDATE conversa_eventos SET conversa_id = ?1, seq = ?2 \
+             WHERE conversa_id = ?3 AND seq = ?4",
+            params![ramo_id, seq_ramo, conversa_id, seq],
+        )?;
+        // Insere o evento remoto vencedor na conversa principal
+        conn.execute(
+            "INSERT INTO conversa_eventos \
+             (conversa_id, seq, tipo, dados, hora, evento_uuid, mandatario_geracao, revisao, hlc, apagado_em, autor_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+             ON CONFLICT(evento_uuid) WHERE evento_uuid IS NOT NULL DO UPDATE SET \
+                 tipo = excluded.tipo, \
+                 dados = excluded.dados, \
+                 hora = excluded.hora, \
+                 mandatario_geracao = excluded.mandatario_geracao, \
+                 revisao = excluded.revisao, \
+                 hlc = excluded.hlc, \
+                 apagado_em = excluded.apagado_em, \
+                 autor_json = excluded.autor_json",
+            params![
+                conversa_id,
+                seq,
+                tipo,
+                dados_local.to_string(),
+                hora,
+                evento_uuid,
+                mand_gen,
+                revisao,
+                op.hlc,
+                apagado_em,
+                autor_json,
+            ],
+        )?;
+        Ok(DesfechoUnico::Aplicada {
+            conflito_salvo: false,
+            ramo_conflito_uuid: Some(ramo_uuid),
+        })
+    } else {
+        // Evento local vence: insere o evento remoto perdedor no ramo determinístico
+        let dev_perdedor = if op.device_id.trim().is_empty() {
+            device_de_hlc_ou(&op.hlc, "remoto")
+        } else {
+            &op.device_id
+        };
+        let (ramo_id, ramo_uuid) = garantir_ramo_conflito(
+            conn,
+            conversa_id,
+            conversa_uuid,
+            mand_gen,
+            dev_perdedor,
+            &op.hlc,
+            &autor_json,
+        )?;
+        let seq_ramo = seq_livre_no_ramo(conn, ramo_id, seq)?;
+        conn.execute(
+            "INSERT INTO conversa_eventos \
+             (conversa_id, seq, tipo, dados, hora, evento_uuid, mandatario_geracao, revisao, hlc, apagado_em, autor_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+             ON CONFLICT(evento_uuid) WHERE evento_uuid IS NOT NULL DO UPDATE SET \
+                 tipo = excluded.tipo, \
+                 dados = excluded.dados, \
+                 hora = excluded.hora, \
+                 mandatario_geracao = excluded.mandatario_geracao, \
+                 revisao = excluded.revisao, \
+                 hlc = excluded.hlc, \
+                 apagado_em = excluded.apagado_em, \
+                 autor_json = excluded.autor_json",
+            params![
+                ramo_id,
+                seq_ramo,
+                tipo,
+                dados_local.to_string(),
+                hora,
+                evento_uuid,
+                mand_gen,
+                revisao,
+                op.hlc,
+                apagado_em,
+                autor_json,
+            ],
+        )?;
+        Ok(DesfechoUnico::Aplicada {
+            conflito_salvo: false,
+            ramo_conflito_uuid: Some(ramo_uuid),
+        })
+    }
+}
+
+// 11b. conversa.cortar (§6.2)
+fn aplicar_cortar(conn: &Connection, op: &SyncOp) -> ResTrad<DesfechoUnico> {
+    let p = &op.payload;
+    let conversa_uuid = campo_str(p, "conversa_uuid")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&op.entidade_uuid);
+    if conversa_uuid.trim().is_empty() {
+        return Err(ErroTraducao::Invalido(
+            "operação cortar sem conversa_uuid".into(),
+        ));
+    }
+
+    let conversa_id = exigir_id_de_uuid(conn, "conversas", conversa_uuid)?;
+    let desde_seq = p
+        .get("desde_seq")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| ErroTraducao::Invalido("operação cortar sem desde_seq".into()))?;
+    let corte_gen = campo_i64_ou(p, "mandatario_geracao", 0);
+
+    conn.execute(
+        "DELETE FROM conversa_eventos \
+         WHERE conversa_id = ?1 \
+           AND seq >= ?2 \
+           AND (mandatario_geracao <= ?3 OR hlc <= ?4)",
+        params![conversa_id, desde_seq, corte_gen, op.hlc],
+    )?;
+
+    Ok(DesfechoUnico::Aplicada {
+        conflito_salvo: false,
+        ramo_conflito_uuid: None,
+    })
+}
+
+// 12. conversa_tarefas (NUNCA usa caminho absoluto externo em pasta!)
+fn aplicar_upsert_conversa_tarefas(
+    conn: &Connection,
+    op: &SyncOp,
+    bancada_dir: Option<&Path>,
+) -> ResTrad<DesfechoUnico> {
+    let p = &op.payload;
+    let uuid = campo_str(p, "uuid")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&op.entidade_uuid);
+    let pai_uuid = campo_str(p, "pai_uuid")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ErroTraducao::Invalido("conversa_tarefas sem pai_uuid".into()))?;
+    let conversa_uuid = campo_str(p, "conversa_uuid")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ErroTraducao::Invalido("conversa_tarefas sem conversa_uuid".into()))?;
+    let pai_id = exigir_id_de_uuid(conn, "conversas", pai_uuid)?;
+    let conversa_id = exigir_id_de_uuid(conn, "conversas", conversa_uuid)?;
+
+    let evento = campo_i64_ou(p, "evento", 0);
+    let titulo = campo_str_ou(p, "titulo", "");
+    let titulos = p.get("titulos").cloned().unwrap_or_else(|| json!([]));
+    let pedido = campo_str_ou(p, "pedido", "");
+    let agente = campo_str_ou(p, "agente", "claude");
+    let modelo = campo_str_ou(p, "modelo", "");
+    let esforco = campo_str_ou(p, "esforco", "");
+    let esforco_aplicado = campo_str_ou(p, "esforco_aplicado", "");
+    let esforco_erro = campo_str_ou(p, "esforco_erro", "");
+    let motivo = campo_str_ou(p, "motivo", "");
+
+    // Regra dura anti-RCE: só resolve pasta_rel se começar com @bancada/ (ou @bancada);
+    // caminhos externos absolutos jamais entram em `pasta`.
+    let pasta_rel_raw = campo_str_ou(p, "pasta_rel", "");
+    let pasta_rel_trim = pasta_rel_raw.trim();
+    let (pasta_local, pasta_rel_segura) = if pasta_rel_trim == "@bancada"
+        || pasta_rel_trim.starts_with("@bancada/")
+        || pasta_rel_trim.starts_with("@bancada\\")
+    {
+        let resolvido = relativo_para_local(pasta_rel_trim, bancada_dir)?;
+        let norm_rel = if pasta_rel_trim == "@bancada" {
+            "@bancada".to_string()
+        } else {
+            pasta_rel_trim.replace('\\', "/")
+        };
+        (resolvido, norm_rel)
+    } else {
+        (String::new(), String::new())
+    };
+
+    let escreve = campo_bool_i64(p, "escreve", true);
+    let estado = campo_str_ou(p, "estado", "fila");
+    let vez = campo_i64_ou(p, "vez", 1);
+    let agora = campo_str_ou(p, "agora", "");
+    let mudou = campo_i64_ou(p, "mudou", 0);
+    let espera: Option<String> = match p.get("espera") {
+        Some(Value::Null) | None => None,
+        Some(v) => Some(v.to_string()),
+    };
+    let resultado = campo_str_opt(p, "resultado");
+    let criada_em = campo_str_ou(p, "criada_em", &db::agora());
+    let comecou_em = campo_str_opt(p, "comecou_em");
+    let terminou_em = campo_str_opt(p, "terminou_em");
+    let apagado_em = campo_str_opt(p, "apagado_em");
+    let executor_device_id = campo_str_ou(p, "executor_device_id", &op.device_id);
+
+    let existente: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT id, hlc FROM conversa_tarefas WHERE uuid = ?1",
+            [uuid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    if let Some((id, hlc_local)) = existente {
+        if comparar_lww(&op.hlc, &op.device_id, &hlc_local, device_de_hlc(&hlc_local))
+            != Ordering::Greater
+        {
+            return Ok(DesfechoUnico::IgnoradaAntigaOuTombstone);
+        }
+        conn.execute(
+            "UPDATE conversa_tarefas SET pai_id = ?1, conversa_id = ?2, evento = ?3, titulo = ?4, \
+             titulos = ?5, pedido = ?6, agente = ?7, modelo = ?8, esforco = ?9, esforco_aplicado = ?10, \
+             esforco_erro = ?11, motivo = ?12, pasta = ?13, pasta_rel = ?14, escreve = ?15, estado = ?16, \
+             vez = ?17, agora = ?18, mudou = ?19, espera = ?20, resultado = ?21, criada_em = ?22, \
+             comecou_em = ?23, terminou_em = ?24, hlc = ?25, apagado_em = ?26, executor_device_id = ?27 \
+             WHERE id = ?28",
+            params![
+                pai_id,
+                conversa_id,
+                evento,
+                titulo,
+                titulos.to_string(),
+                pedido,
+                agente,
+                modelo,
+                esforco,
+                esforco_aplicado,
+                esforco_erro,
+                motivo,
+                pasta_local,
+                pasta_rel_segura,
+                escreve,
+                estado,
+                vez,
+                agora,
+                mudou,
+                espera,
+                resultado,
+                criada_em,
+                comecou_em,
+                terminou_em,
+                op.hlc,
+                apagado_em,
+                executor_device_id,
+                id,
+            ],
+        )?;
+    } else {
+        conn.execute(
+            "INSERT INTO conversa_tarefas \
+             (uuid, pai_id, conversa_id, evento, titulo, titulos, pedido, agente, modelo, esforco, \
+              esforco_aplicado, esforco_erro, motivo, pasta, pasta_rel, escreve, estado, vez, agora, \
+              mudou, espera, resultado, criada_em, comecou_em, terminou_em, hlc, apagado_em, executor_device_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
+            params![
+                uuid,
+                pai_id,
+                conversa_id,
+                evento,
+                titulo,
+                titulos.to_string(),
+                pedido,
+                agente,
+                modelo,
+                esforco,
+                esforco_aplicado,
+                esforco_erro,
+                motivo,
+                pasta_local,
+                pasta_rel_segura,
+                escreve,
+                estado,
+                vez,
+                agora,
+                mudou,
+                espera,
+                resultado,
+                criada_em,
+                comecou_em,
+                terminou_em,
+                op.hlc,
+                apagado_em,
+                executor_device_id,
+            ],
+        )?;
+    }
+
+    Ok(DesfechoUnico::Aplicada {
+        conflito_salvo: false,
+        ramo_conflito_uuid: None,
+    })
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+    use crate::db::abrir_em_memoria_com_device;
+    use crate::sync::identidade::{Hlc, TETO_DERIVA_FUTURA_MS};
+    use crate::sync::log::podar_tombstones;
+
+    const BASE_MS: u64 = 1_750_000_000_000;
+
+    fn hlc(wall_ms: u64, logical: u16, dev: &str) -> String {
+        Hlc {
+            wall_ms,
+            logical,
+            device_id: dev.to_string(),
+        }
+        .to_string()
+    }
+
+    fn op_remota(
+        op_id: &str,
+        dev: &str,
+        hlc_str: &str,
+        tabela: &str,
+        entidade_uuid: &str,
+        tipo_op: &str,
+        hlc_anterior: Option<&str>,
+        payload: Value,
+    ) -> SyncOp {
+        let d = DeviceLocal::para_teste(dev, "linux");
+        let autor = Autor::humano_local(&d);
+        SyncOp {
+            seq: 0,
+            op_id: op_id.to_string(),
+            device_id: dev.to_string(),
+            hlc: hlc_str.to_string(),
+            tabela: tabela.to_string(),
+            entidade_uuid: entidade_uuid.to_string(),
+            objeto_tag: vec![],
+            tipo_op: tipo_op.to_string(),
+            contexto_causal: json!({
+                "hlc_anterior": hlc_anterior,
+                "device_anterior": hlc_anterior.map(device_de_hlc),
+            }),
+            payload,
+            autor,
+            assinatura: None,
+            origem: "remoto".to_string(),
+            criado_em: "2026-06-01T10:00:00Z".to_string(),
+        }
+    }
+
+    fn nova_replica(dev_id: &str) -> (Connection, DeviceLocal) {
+        let dev = DeviceLocal::para_teste(dev_id, "linux");
+        let conn = abrir_em_memoria_com_device(&dev).unwrap();
+        (conn, dev)
+    }
+
+    #[test]
+    fn idempotencia_e_rejeicao_deriva_futura_hlc() {
+        let (conn, dev) = nova_replica("dev-local");
+        let h_ok = hlc(BASE_MS, 1, "dev-remoto");
+        let op = op_remota(
+            "op-1",
+            "dev-remoto",
+            &h_ok,
+            "tipos",
+            "uuid-tipo-novo",
+            "upsert",
+            None,
+            json!({
+                "uuid": "uuid-tipo-novo",
+                "nome": "Epico",
+                "icone": "🚀",
+                "cor": "blue",
+                "ordem": 9,
+                "criado_em": "2026-06-01T10:00:00Z"
+            }),
+        );
+
+        let r1 = aplicar_op_remota(&conn, &op, &dev, BASE_MS, None).unwrap();
+        assert_eq!(
+            r1,
+            ResultadoAplicacao::Aplicada {
+                conflito_salvo: false,
+                ramo_conflito_uuid: None,
+                drenadas_inbox: 0,
+            }
+        );
+
+        // Segunda aplicação do mesmo op_id deve ser ignorada como duplicata
+        let r2 = aplicar_op_remota(&conn, &op, &dev, BASE_MS, None).unwrap();
+        assert_eq!(r2, ResultadoAplicacao::IgnoradaDuplicata);
+
+        // HLC > +5 min no futuro deve ser rejeitado com erro
+        let h_futuro = hlc(BASE_MS + TETO_DERIVA_FUTURA_MS + 1, 0, "dev-maluco");
+        let op_fut = op_remota(
+            "op-futuro",
+            "dev-maluco",
+            &h_futuro,
+            "tipos",
+            "uuid-tipo-fut",
+            "upsert",
+            None,
+            json!({ "uuid": "uuid-tipo-fut", "nome": "Futuro" }),
+        );
+        let err = aplicar_op_remota(&conn, &op_fut, &dev, BASE_MS, None).unwrap_err();
+        assert!(matches!(err, Erro::Invalido(_)), "esperado Erro::Invalido, veio {err:?}");
+    }
+
+    #[test]
+    fn caixa_de_entrada_causal_nota_antes_do_item_e_evento_antes_da_conversa() {
+        let (conn, dev) = nova_replica("dev-local");
+
+        // 1. Nota chega antes do item (e versão chega antes da nota!)
+        let op_versao = op_remota(
+            "op-ver-1",
+            "dev-a",
+            &hlc(BASE_MS + 3, 0, "dev-a"),
+            "versoes",
+            "uuid-ver-1",
+            "upsert",
+            None,
+            json!({
+                "uuid": "uuid-ver-1",
+                "alvo": "nota",
+                "alvo_uuid": "uuid-nota-1",
+                "conteudo": "rascunho",
+                "autor": "Paulo",
+                "criado_em": "2026-06-01T10:00:00Z"
+            }),
+        );
+        let r_ver = aplicar_op_remota(&conn, &op_versao, &dev, BASE_MS + 10, None).unwrap();
+        assert_eq!(
+            r_ver,
+            ResultadoAplicacao::EnfileiradaInbox {
+                dep_tabela: "notas".into(),
+                dep_uuid: "uuid-nota-1".into(),
+            }
+        );
+
+        let op_nota = op_remota(
+            "op-nota-1",
+            "dev-a",
+            &hlc(BASE_MS + 2, 0, "dev-a"),
+            "notas",
+            "uuid-nota-1",
+            "upsert",
+            None,
+            json!({
+                "uuid": "uuid-nota-1",
+                "item_uuid": "uuid-item-1",
+                "texto": "Nota citando #deadbee",
+                "autor": "Paulo",
+                "criado_em": "2026-06-01T10:00:00Z"
+            }),
+        );
+        let r_nota = aplicar_op_remota(&conn, &op_nota, &dev, BASE_MS + 10, None).unwrap();
+        assert_eq!(
+            r_nota,
+            ResultadoAplicacao::EnfileiradaInbox {
+                dep_tabela: "itens".into(),
+                dep_uuid: "uuid-item-1".into(),
+            }
+        );
+
+        // Chega o item pai: deve drenar a nota E transitivamente a versão!
+        let op_item = op_remota(
+            "op-item-1",
+            "dev-a",
+            &hlc(BASE_MS + 1, 0, "dev-a"),
+            "itens",
+            "uuid-item-1",
+            "upsert",
+            None,
+            json!({
+                "uuid": "uuid-item-1",
+                "codigo": "abc1234",
+                "titulo": "Doc Pai",
+                "corpo": "Corpo",
+                "props": {},
+                "props_hlc": {},
+                "criado_em": "2026-06-01T10:00:00Z",
+                "atualizado_em": "2026-06-01T10:00:00Z"
+            }),
+        );
+        let r_item = aplicar_op_remota(&conn, &op_item, &dev, BASE_MS + 10, None).unwrap();
+        assert_eq!(
+            r_item,
+            ResultadoAplicacao::Aplicada {
+                conflito_salvo: false,
+                ramo_conflito_uuid: None,
+                drenadas_inbox: 2,
+            }
+        );
+
+        let nota_existe: bool = conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM notas WHERE uuid = 'uuid-nota-1')", [], |r| r.get(0))
+            .unwrap();
+        let ver_existe: bool = conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM versoes WHERE uuid = 'uuid-ver-1')", [], |r| r.get(0))
+            .unwrap();
+        assert!(nota_existe && ver_existe);
+
+        // Verifica que menção da nota drenada foi indexada no item
+        let tem_mencao: bool = conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM mencoes WHERE codigo = 'deadbee')", [], |r| r.get(0))
+            .unwrap();
+        assert!(tem_mencao);
+
+        // 2. Evento chega antes da conversa
+        let op_ev = op_remota(
+            "op-ev-1",
+            "dev-a",
+            &hlc(BASE_MS + 5, 0, "dev-a"),
+            "conversa_eventos",
+            "uuid-ev-1",
+            "upsert",
+            None,
+            json!({
+                "evento_uuid": "uuid-ev-1",
+                "conversa_uuid": "uuid-conv-1",
+                "seq": 1,
+                "tipo": "usuario",
+                "dados": { "texto": "oi" },
+                "hora": "2026-06-01T10:00:00Z",
+                "mandatario_geracao": 1,
+                "revisao": 1
+            }),
+        );
+        let r_ev = aplicar_op_remota(&conn, &op_ev, &dev, BASE_MS + 10, None).unwrap();
+        assert_eq!(
+            r_ev,
+            ResultadoAplicacao::EnfileiradaInbox {
+                dep_tabela: "conversas".into(),
+                dep_uuid: "uuid-conv-1".into(),
+            }
+        );
+
+        let op_conv = op_remota(
+            "op-conv-1",
+            "dev-a",
+            &hlc(BASE_MS + 4, 0, "dev-a"),
+            "conversas",
+            "uuid-conv-1",
+            "upsert",
+            None,
+            json!({
+                "uuid": "uuid-conv-1",
+                "item_uuid": "uuid-item-1",
+                "titulo": "Conversa 1",
+                "agente": "claude",
+                "estado": {},
+                "criada_em": "2026-06-01T10:00:00Z",
+                "atualizada_em": "2026-06-01T10:00:00Z",
+                "mandatario_device_id": "dev-a",
+                "mandatario_geracao": 1,
+                "ultimo_os": "linux"
+            }),
+        );
+        let r_conv = aplicar_op_remota(&conn, &op_conv, &dev, BASE_MS + 10, None).unwrap();
+        assert_eq!(
+            r_conv,
+            ResultadoAplicacao::Aplicada {
+                conflito_salvo: false,
+                ramo_conflito_uuid: None,
+                drenadas_inbox: 1,
+            }
+        );
+
+        let inbox_restante: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sync_inbox", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(inbox_restante, 0);
+    }
+
+    #[test]
+    fn merge_concorrente_props_hlc_converge_nas_duas_ordens() {
+        let aplicar_sequencia = |ordem_ab: bool| -> (Value, Value) {
+            let (conn, dev) = nova_replica("dev-c");
+
+            // Cria 2 propriedades compartilhadas com UUIDs fixos
+            let op_p1 = op_remota(
+                "op-p1",
+                "dev-a",
+                &hlc(BASE_MS, 1, "dev-a"),
+                "propriedades",
+                "uuid-prop-status",
+                "upsert",
+                None,
+                json!({ "uuid": "uuid-prop-status", "nome": "EstadoSync", "especie": "status" }),
+            );
+            let op_p2 = op_remota(
+                "op-p2",
+                "dev-a",
+                &hlc(BASE_MS, 2, "dev-a"),
+                "propriedades",
+                "uuid-prop-prio",
+                "upsert",
+                None,
+                json!({ "uuid": "uuid-prop-prio", "nome": "PrioSync", "especie": "selecao" }),
+            );
+            aplicar_op_remota(&conn, &op_p1, &dev, BASE_MS + 100, None).unwrap();
+            aplicar_op_remota(&conn, &op_p2, &dev, BASE_MS + 100, None).unwrap();
+
+            let h0 = hlc(BASE_MS + 1, 0, "dev-a");
+            let op_base = op_remota(
+                "op-base",
+                "dev-a",
+                &h0,
+                "itens",
+                "uuid-doc-1",
+                "upsert",
+                None,
+                json!({
+                    "uuid": "uuid-doc-1",
+                    "codigo": "111aaaa",
+                    "titulo": "Doc",
+                    "corpo": "Base",
+                    "props": { "uuid-prop-status": "A fazer", "uuid-prop-prio": "Média" },
+                    "props_hlc": { "uuid-prop-status": h0, "uuid-prop-prio": h0 },
+                    "criado_em": "2026-06-01T10:00:00Z",
+                    "atualizado_em": "2026-06-01T10:00:00Z"
+                }),
+            );
+            aplicar_op_remota(&conn, &op_base, &dev, BASE_MS + 100, None).unwrap();
+
+            // Edição concorrente de A (muda status em T=10) e B (muda prioridade em T=8)
+            let h_a = hlc(BASE_MS + 10, 0, "dev-a");
+            let op_a = op_remota(
+                "op-a",
+                "dev-a",
+                &h_a,
+                "itens",
+                "uuid-doc-1",
+                "upsert",
+                Some(&h0),
+                json!({
+                    "uuid": "uuid-doc-1",
+                    "codigo": "111aaaa",
+                    "titulo": "Doc",
+                    "corpo": "Base",
+                    "props": { "uuid-prop-status": "Feita", "uuid-prop-prio": "Média" },
+                    "props_hlc": { "uuid-prop-status": h_a, "uuid-prop-prio": h0 },
+                    "criado_em": "2026-06-01T10:00:00Z",
+                    "atualizado_em": "2026-06-01T10:00:10Z"
+                }),
+            );
+            let h_b = hlc(BASE_MS + 8, 0, "dev-b");
+            let op_b = op_remota(
+                "op-b",
+                "dev-b",
+                &h_b,
+                "itens",
+                "uuid-doc-1",
+                "upsert",
+                Some(&h0),
+                json!({
+                    "uuid": "uuid-doc-1",
+                    "codigo": "111aaaa",
+                    "titulo": "Doc",
+                    "corpo": "Base",
+                    "props": { "uuid-prop-status": "A fazer", "uuid-prop-prio": "Alta" },
+                    "props_hlc": { "uuid-prop-status": h0, "uuid-prop-prio": h_b },
+                    "criado_em": "2026-06-01T10:00:00Z",
+                    "atualizado_em": "2026-06-01T10:00:08Z"
+                }),
+            );
+
+            if ordem_ab {
+                aplicar_op_remota(&conn, &op_a, &dev, BASE_MS + 100, None).unwrap();
+                aplicar_op_remota(&conn, &op_b, &dev, BASE_MS + 100, None).unwrap();
+            } else {
+                aplicar_op_remota(&conn, &op_b, &dev, BASE_MS + 100, None).unwrap();
+                aplicar_op_remota(&conn, &op_a, &dev, BASE_MS + 100, None).unwrap();
+            }
+
+            let p1_id = id_de_uuid(&conn, "propriedades", "uuid-prop-status").unwrap().unwrap();
+            let p2_id = id_de_uuid(&conn, "propriedades", "uuid-prop-prio").unwrap().unwrap();
+            let (props_s, phlc_s): (String, String) = conn
+                .query_row(
+                    "SELECT props, props_hlc FROM itens WHERE uuid = 'uuid-doc-1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            let props: Value = serde_json::from_str(&props_s).unwrap();
+            let phlc: Value = serde_json::from_str(&phlc_s).unwrap();
+            assert_eq!(props[p1_id.to_string()], json!("Feita"));
+            assert_eq!(props[p2_id.to_string()], json!("Alta"));
+            (props, phlc)
+        };
+
+        let ab = aplicar_sequencia(true);
+        let ba = aplicar_sequencia(false);
+        assert_eq!(ab, ba, "merge de props_hlc deve convergir nas duas ordens");
+    }
+
+    #[test]
+    fn conflito_real_em_corpo_e_nota_gera_versao_deterministica_e_linear_nao_gera_falso_conflito() {
+        let rodar_conflito = |ordem_ab: bool| -> (String, String, String, String) {
+            let (conn, dev) = nova_replica("dev-c");
+            let h0 = hlc(BASE_MS + 1, 0, "dev-a");
+
+            // Item base + Nota base
+            let op_item0 = op_remota(
+                "item-0",
+                "dev-a",
+                &h0,
+                "itens",
+                "uuid-it-c",
+                "upsert",
+                None,
+                json!({ "uuid": "uuid-it-c", "codigo": "c0nf101", "titulo": "T", "corpo": "Base", "props": {}, "props_hlc": {} }),
+            );
+            let op_nota0 = op_remota(
+                "nota-0",
+                "dev-a",
+                &hlc(BASE_MS + 1, 1, "dev-a"),
+                "notas",
+                "uuid-nt-c",
+                "upsert",
+                None,
+                json!({ "uuid": "uuid-nt-c", "item_uuid": "uuid-it-c", "texto": "Nota base", "autor": "Paulo" }),
+            );
+            aplicar_op_remota(&conn, &op_item0, &dev, BASE_MS + 100, None).unwrap();
+            aplicar_op_remota(&conn, &op_nota0, &dev, BASE_MS + 100, None).unwrap();
+
+            let h_a = hlc(BASE_MS + 10, 0, "dev-a");
+            let h_b = hlc(BASE_MS + 20, 0, "dev-b"); // B vence
+            let op_item_a = op_remota(
+                "item-a",
+                "dev-a",
+                &h_a,
+                "itens",
+                "uuid-it-c",
+                "upsert",
+                Some(&h0),
+                json!({ "uuid": "uuid-it-c", "codigo": "c0nf101", "titulo": "T", "corpo": "Versao A", "props": {}, "props_hlc": {} }),
+            );
+            let op_item_b = op_remota(
+                "item-b",
+                "dev-b",
+                &h_b,
+                "itens",
+                "uuid-it-c",
+                "upsert",
+                Some(&h0),
+                json!({ "uuid": "uuid-it-c", "codigo": "c0nf101", "titulo": "T", "corpo": "Versao B", "props": {}, "props_hlc": {} }),
+            );
+
+            let h_n0 = hlc(BASE_MS + 1, 1, "dev-a");
+            let h_na = hlc(BASE_MS + 11, 0, "dev-a");
+            let h_nb = hlc(BASE_MS + 21, 0, "dev-b");
+            let op_nota_a = op_remota(
+                "nota-a",
+                "dev-a",
+                &h_na,
+                "notas",
+                "uuid-nt-c",
+                "upsert",
+                Some(&h_n0),
+                json!({ "uuid": "uuid-nt-c", "item_uuid": "uuid-it-c", "texto": "Nota A", "autor": "Paulo" }),
+            );
+            let op_nota_b = op_remota(
+                "nota-b",
+                "dev-b",
+                &h_nb,
+                "notas",
+                "uuid-nt-c",
+                "upsert",
+                Some(&h_n0),
+                json!({ "uuid": "uuid-nt-c", "item_uuid": "uuid-it-c", "texto": "Nota B", "autor": "Paulo" }),
+            );
+
+            let (r_i2, r_n2) = if ordem_ab {
+                aplicar_op_remota(&conn, &op_item_a, &dev, BASE_MS + 100, None).unwrap();
+                let ri = aplicar_op_remota(&conn, &op_item_b, &dev, BASE_MS + 100, None).unwrap();
+                aplicar_op_remota(&conn, &op_nota_a, &dev, BASE_MS + 100, None).unwrap();
+                let rn = aplicar_op_remota(&conn, &op_nota_b, &dev, BASE_MS + 100, None).unwrap();
+                (ri, rn)
+            } else {
+                aplicar_op_remota(&conn, &op_item_b, &dev, BASE_MS + 100, None).unwrap();
+                let ri = aplicar_op_remota(&conn, &op_item_a, &dev, BASE_MS + 100, None).unwrap();
+                aplicar_op_remota(&conn, &op_nota_b, &dev, BASE_MS + 100, None).unwrap();
+                let rn = aplicar_op_remota(&conn, &op_nota_a, &dev, BASE_MS + 100, None).unwrap();
+                (ri, rn)
+            };
+
+            assert!(matches!(r_i2, ResultadoAplicacao::Aplicada { conflito_salvo: true, .. }));
+            assert!(matches!(r_n2, ResultadoAplicacao::Aplicada { conflito_salvo: true, .. }));
+
+            let corpo: String = conn
+                .query_row("SELECT corpo FROM itens WHERE uuid = 'uuid-it-c'", [], |r| r.get(0))
+                .unwrap();
+            let (ver_i_uuid, ver_i_txt, ver_i_orig): (String, String, String) = conn
+                .query_row(
+                    "SELECT uuid, conteudo, conflito_origem FROM versoes WHERE alvo = 'item' AND conflito = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(corpo, "Versao B");
+            assert_eq!(ver_i_txt, "Versao A");
+            assert_eq!(ver_i_orig, "dev-a");
+
+            let texto_n: String = conn
+                .query_row("SELECT texto FROM notas WHERE uuid = 'uuid-nt-c'", [], |r| r.get(0))
+                .unwrap();
+            let (ver_n_uuid, ver_n_txt): (String, String) = conn
+                .query_row(
+                    "SELECT uuid, conteudo FROM versoes WHERE alvo = 'nota' AND conflito = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(texto_n, "Nota B");
+            assert_eq!(ver_n_txt, "Nota A");
+
+            (corpo, ver_i_uuid, texto_n, ver_n_uuid)
+        };
+
+        let ab = rodar_conflito(true);
+        let ba = rodar_conflito(false);
+        assert_eq!(ab, ba, "versões de conflito devem ter o mesmo uuid determinístico nas duas ordens");
+
+        // Entrega fora de ordem de cadeia linear (v2 chega antes de v1, e v3 chega depois) NÃO gera conflito!
+        let (conn, dev) = nova_replica("dev-lin");
+        let h1 = hlc(BASE_MS + 1, 0, "dev-a");
+        let h2 = hlc(BASE_MS + 2, 0, "dev-b");
+        let h3 = hlc(BASE_MS + 3, 0, "dev-a");
+
+        let op_v1 = op_remota(
+            "lin-1",
+            "dev-a",
+            &h1,
+            "itens",
+            "uuid-lin",
+            "upsert",
+            None,
+            json!({ "uuid": "uuid-lin", "codigo": "1112223", "titulo": "L", "corpo": "v1", "props": {}, "props_hlc": {} }),
+        );
+        let op_v2 = op_remota(
+            "lin-2",
+            "dev-b",
+            &h2,
+            "itens",
+            "uuid-lin",
+            "upsert",
+            Some(&h1),
+            json!({ "uuid": "uuid-lin", "codigo": "1112223", "titulo": "L", "corpo": "v2", "props": {}, "props_hlc": {} }),
+        );
+        let op_v3 = op_remota(
+            "lin-3",
+            "dev-a",
+            &h3,
+            "itens",
+            "uuid-lin",
+            "upsert",
+            Some(&h2),
+            json!({ "uuid": "uuid-lin", "codigo": "1112223", "titulo": "L", "corpo": "v3", "props": {}, "props_hlc": {} }),
+        );
+
+        // v2 chega primeiro, depois v1 (fora de ordem!), depois v3
+        let r2 = aplicar_op_remota(&conn, &op_v2, &dev, BASE_MS + 50, None).unwrap();
+        assert_eq!(r2, ResultadoAplicacao::Aplicada { conflito_salvo: false, ramo_conflito_uuid: None, drenadas_inbox: 0 });
+        let r1 = aplicar_op_remota(&conn, &op_v1, &dev, BASE_MS + 50, None).unwrap();
+        assert_eq!(r1, ResultadoAplicacao::IgnoradaAntigaOuTombstone);
+        let r3 = aplicar_op_remota(&conn, &op_v3, &dev, BASE_MS + 50, None).unwrap();
+        assert_eq!(r3, ResultadoAplicacao::Aplicada { conflito_salvo: false, ramo_conflito_uuid: None, drenadas_inbox: 0 });
+
+        let qtd_conflitos: i64 = conn
+            .query_row("SELECT COUNT(*) FROM versoes WHERE conflito = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(qtd_conflitos, 0, "cadeia linear fora de ordem não deve gerar falso conflito");
+    }
+
+    #[test]
+    fn colisoes_unique_convergem_deterministicamente_nas_duas_ordens() {
+        let rodar = |ordem_ab: bool| -> (
+            (String, String),
+            (String, String),
+            (String, String),
+            (String, String),
+            (bool, bool),
+        ) {
+            let (conn, dev) = nova_replica("dev-u");
+            let h_a = hlc(BASE_MS + 10, 0, "dev-a");
+            let h_b = hlc(BASE_MS + 20, 0, "dev-b"); // B vence em todas
+
+            let op_tipo_a = op_remota("ta", "dev-a", &h_a, "tipos", "uuid-ta", "upsert", None, json!({ "uuid": "uuid-ta", "nome": "Projeto" }));
+            let op_tipo_b = op_remota("tb", "dev-b", &h_b, "tipos", "uuid-tb", "upsert", None, json!({ "uuid": "uuid-tb", "nome": "projeto" }));
+
+            let op_prop_a = op_remota("pa", "dev-a", &h_a, "propriedades", "uuid-pa", "upsert", None, json!({ "uuid": "uuid-pa", "nome": "Cliente", "especie": "texto" }));
+            let op_prop_b = op_remota("pb", "dev-b", &h_b, "propriedades", "uuid-pb", "upsert", None, json!({ "uuid": "uuid-pb", "nome": "CLIENTE", "especie": "texto" }));
+
+            let op_cons_a = op_remota("ca", "dev-a", &h_a, "consultas", "uuid-ca", "upsert", None, json!({ "uuid": "uuid-ca", "nome": "Relatorio", "sql": "SELECT 1" }));
+            let op_cons_b = op_remota("cb", "dev-b", &h_b, "consultas", "uuid-cb", "upsert", None, json!({ "uuid": "uuid-cb", "nome": "Relatorio", "sql": "SELECT 2" }));
+
+            let op_item_a = op_remota("ia", "dev-a", &h_a, "itens", "uuid-ia", "upsert", None, json!({ "uuid": "uuid-ia", "codigo": "dead123", "titulo": "A", "corpo": "", "props": {}, "props_hlc": {} }));
+            let op_item_b = op_remota("ib", "dev-b", &h_b, "itens", "uuid-ib", "upsert", None, json!({ "uuid": "uuid-ib", "codigo": "dead123", "titulo": "B", "corpo": "", "props": {}, "props_hlc": {} }));
+
+            let op_mod_a = op_remota("ma", "dev-a", &h_a, "modelos", "uuid-ma", "upsert", None, json!({ "uuid": "uuid-ma", "tipo_uuid": "uuid-tb", "nome": "M1", "padrao": true, "props": {} }));
+            let op_mod_b = op_remota("mb", "dev-b", &h_b, "modelos", "uuid-mb", "upsert", None, json!({ "uuid": "uuid-mb", "tipo_uuid": "uuid-tb", "nome": "M2", "padrao": true, "props": {} }));
+
+            let pares = [
+                (op_tipo_a, op_tipo_b),
+                (op_prop_a, op_prop_b),
+                (op_cons_a, op_cons_b),
+                (op_item_a, op_item_b),
+                (op_mod_a, op_mod_b),
+            ];
+            for (a, b) in pares {
+                if ordem_ab {
+                    aplicar_op_remota(&conn, &a, &dev, BASE_MS + 100, None).unwrap();
+                    aplicar_op_remota(&conn, &b, &dev, BASE_MS + 100, None).unwrap();
+                } else {
+                    aplicar_op_remota(&conn, &b, &dev, BASE_MS + 100, None).unwrap();
+                    aplicar_op_remota(&conn, &a, &dev, BASE_MS + 100, None).unwrap();
+                }
+            }
+
+            let ta: String = conn.query_row("SELECT nome FROM tipos WHERE uuid = 'uuid-ta'", [], |r| r.get(0)).unwrap();
+            let tb: String = conn.query_row("SELECT nome FROM tipos WHERE uuid = 'uuid-tb'", [], |r| r.get(0)).unwrap();
+            let pa: String = conn.query_row("SELECT nome FROM propriedades WHERE uuid = 'uuid-pa'", [], |r| r.get(0)).unwrap();
+            let pb: String = conn.query_row("SELECT nome FROM propriedades WHERE uuid = 'uuid-pb'", [], |r| r.get(0)).unwrap();
+            let ca: String = conn.query_row("SELECT nome FROM consultas WHERE uuid = 'uuid-ca'", [], |r| r.get(0)).unwrap();
+            let cb: String = conn.query_row("SELECT nome FROM consultas WHERE uuid = 'uuid-cb'", [], |r| r.get(0)).unwrap();
+            let ia: String = conn.query_row("SELECT codigo FROM itens WHERE uuid = 'uuid-ia'", [], |r| r.get(0)).unwrap();
+            let ib: String = conn.query_row("SELECT codigo FROM itens WHERE uuid = 'uuid-ib'", [], |r| r.get(0)).unwrap();
+            let ma: bool = conn.query_row("SELECT padrao != 0 FROM modelos WHERE uuid = 'uuid-ma'", [], |r| r.get(0)).unwrap();
+            let mb: bool = conn.query_row("SELECT padrao != 0 FROM modelos WHERE uuid = 'uuid-mb'", [], |r| r.get(0)).unwrap();
+
+            assert_eq!(tb, "projeto");
+            assert_eq!(ta, "Projeto (2)");
+            assert_eq!(pb, "CLIENTE");
+            assert_eq!(pa, "Cliente (2)");
+            assert_eq!(cb, "Relatorio");
+            assert_eq!(ca, "Relatorio (2)");
+            assert_eq!(ib, "dead123");
+            assert_ne!(ia, "dead123");
+            assert_eq!(ia.len(), 7);
+            assert!(!ma && mb);
+
+            ((ta, tb), (pa, pb), (ca, cb), (ia, ib), (ma, mb))
+        };
+
+        assert_eq!(rodar(true), rodar(false), "todas as colisões UNIQUE devem convergir nas duas ordens");
+    }
+
+    #[test]
+    fn anti_ressurreicao_tombstone_e_poda_cutoff() {
+        let (conn, dev) = nova_replica("dev-anti");
+
+        // 1. Tombstone vence upsert antigo e remove linha existente
+        let h1 = hlc(BASE_MS + 1, 0, "dev-a");
+        let h2 = hlc(BASE_MS + 2, 0, "dev-b");
+        let op_ins = op_remota(
+            "anti-1",
+            "dev-a",
+            &h1,
+            "itens",
+            "uuid-morto",
+            "upsert",
+            None,
+            json!({ "uuid": "uuid-morto", "codigo": "999aaaa", "titulo": "Vivo", "corpo": "", "props": {}, "props_hlc": {} }),
+        );
+        aplicar_op_remota(&conn, &op_ins, &dev, BASE_MS + 100, None).unwrap();
+
+        let op_tomb = op_remota(
+            "anti-2",
+            "dev-b",
+            &h2,
+            "itens",
+            "uuid-morto",
+            "tombstone",
+            Some(&h1),
+            json!({ "apagado_em": "2026-06-01T10:05:00Z", "epoca": 1 }),
+        );
+        let rt = aplicar_op_remota(&conn, &op_tomb, &dev, BASE_MS + 100, None).unwrap();
+        assert!(matches!(rt, ResultadoAplicacao::Aplicada { .. }));
+        assert!(id_de_uuid(&conn, "itens", "uuid-morto").unwrap().is_none());
+
+        // Chega outro upsert antigo (HLC < tombstone): nunca ressuscita!
+        let op_zumbi = op_remota(
+            "anti-3",
+            "dev-a",
+            &hlc(BASE_MS + 1, 5, "dev-a"),
+            "itens",
+            "uuid-morto",
+            "upsert",
+            None,
+            json!({ "uuid": "uuid-morto", "codigo": "999aaaa", "titulo": "Zumbi", "corpo": "", "props": {}, "props_hlc": {} }),
+        );
+        let rz = aplicar_op_remota(&conn, &op_zumbi, &dev, BASE_MS + 100, None).unwrap();
+        assert_eq!(rz, ResultadoAplicacao::IgnoradaAntigaOuTombstone);
+        assert!(id_de_uuid(&conn, "itens", "uuid-morto").unwrap().is_none());
+
+        // 2. Poda de tombstones + cutoff: mesmo sem linha em sync_tombstones, upsert <= cutoff nunca recria!
+        let cutoff = hlc(BASE_MS + 50, 0, "dev-anti");
+        podar_tombstones(&conn, &cutoff).unwrap();
+        let qtd_tombs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sync_tombstones", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(qtd_tombs, 0);
+
+        let op_pos_poda = op_remota(
+            "anti-4",
+            "dev-a",
+            &hlc(BASE_MS + 40, 0, "dev-a"),
+            "itens",
+            "uuid-antigo-podado",
+            "upsert",
+            None,
+            json!({ "uuid": "uuid-antigo-podado", "codigo": "888bbbb", "titulo": "Fantasma", "corpo": "", "props": {}, "props_hlc": {} }),
+        );
+        let rp = aplicar_op_remota(&conn, &op_pos_poda, &dev, BASE_MS + 100, None).unwrap();
+        assert_eq!(rp, ResultadoAplicacao::IgnoradaAntigaOuTombstone);
+        assert!(id_de_uuid(&conn, "itens", "uuid-antigo-podado").unwrap().is_none());
+    }
+
+    #[test]
+    fn split_brain_conversa_eventos_e_conversa_cortar() {
+        let rodar_split = |ordem_ab: bool| -> (String, String, String, String) {
+            let (conn, dev) = nova_replica("dev-sb");
+            let op_conv = op_remota(
+                "sb-conv",
+                "dev-a",
+                &hlc(BASE_MS + 1, 0, "dev-a"),
+                "conversas",
+                "uuid-conv-sb",
+                "upsert",
+                None,
+                json!({
+                    "uuid": "uuid-conv-sb",
+                    "titulo": "Discussao Arquitetura",
+                    "agente": "claude",
+                    "estado": {},
+                    "mandatario_device_id": "dev-a",
+                    "mandatario_geracao": 1
+                }),
+            );
+            aplicar_op_remota(&conn, &op_conv, &dev, BASE_MS + 100, None).unwrap();
+
+            // Dois eventos diferentes no mesmo (conversa, seq=1): gen=2 (dev-a) vs gen=3 (dev-b, vence!)
+            let op_ea = op_remota(
+                "sb-ea",
+                "dev-a",
+                &hlc(BASE_MS + 10, 0, "dev-a"),
+                "conversa_eventos",
+                "uuid-ev-a",
+                "upsert",
+                None,
+                json!({
+                    "evento_uuid": "uuid-ev-a",
+                    "conversa_uuid": "uuid-conv-sb",
+                    "seq": 1,
+                    "tipo": "usuario",
+                    "dados": { "texto": "Caminho A" },
+                    "hora": "2026-06-01T10:01:00Z",
+                    "mandatario_geracao": 2,
+                    "revisao": 1
+                }),
+            );
+            let op_eb = op_remota(
+                "sb-eb",
+                "dev-b",
+                &hlc(BASE_MS + 11, 0, "dev-b"),
+                "conversa_eventos",
+                "uuid-ev-b",
+                "upsert",
+                None,
+                json!({
+                    "evento_uuid": "uuid-ev-b",
+                    "conversa_uuid": "uuid-conv-sb",
+                    "seq": 1,
+                    "tipo": "usuario",
+                    "dados": { "texto": "Caminho B" },
+                    "hora": "2026-06-01T10:02:00Z",
+                    "mandatario_geracao": 3,
+                    "revisao": 1
+                }),
+            );
+
+            let res2 = if ordem_ab {
+                aplicar_op_remota(&conn, &op_ea, &dev, BASE_MS + 100, None).unwrap();
+                aplicar_op_remota(&conn, &op_eb, &dev, BASE_MS + 100, None).unwrap()
+            } else {
+                aplicar_op_remota(&conn, &op_eb, &dev, BASE_MS + 100, None).unwrap();
+                aplicar_op_remota(&conn, &op_ea, &dev, BASE_MS + 100, None).unwrap()
+            };
+
+            let ramo_uuid = match res2 {
+                ResultadoAplicacao::Aplicada { ramo_conflito_uuid: Some(u), .. } => u,
+                outro => panic!("esperava ramo_conflito_uuid, veio {outro:?}"),
+            };
+
+            let conv_id = id_de_uuid(&conn, "conversas", "uuid-conv-sb").unwrap().unwrap();
+            let ramo_id = id_de_uuid(&conn, "conversas", &ramo_uuid).unwrap().unwrap();
+            let principal_ev: String = conn
+                .query_row(
+                    "SELECT evento_uuid FROM conversa_eventos WHERE conversa_id = ?1 AND seq = 1",
+                    [conv_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let ramo_ev: String = conn
+                .query_row(
+                    "SELECT evento_uuid FROM conversa_eventos WHERE conversa_id = ?1 AND seq = 1",
+                    [ramo_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let ramo_titulo: String = conn
+                .query_row("SELECT titulo FROM conversas WHERE id = ?1", [ramo_id], |r| r.get(0))
+                .unwrap();
+
+            assert_eq!(principal_ev, "uuid-ev-b");
+            assert_eq!(ramo_ev, "uuid-ev-a");
+            assert_eq!(ramo_titulo, "Discussao Arquitetura (conflito offline — dev-a)");
+            (ramo_uuid, ramo_titulo, principal_ev, ramo_ev)
+        };
+
+        assert_eq!(rodar_split(true), rodar_split(false));
+
+        // Testa conversa.cortar (incluindo enfileiramento quando conversa ainda não existe)
+        let (conn, dev) = nova_replica("dev-cut");
+        let op_cortar = op_remota(
+            "cut-1",
+            "dev-a",
+            &hlc(BASE_MS + 20, 0, "dev-a"),
+            "conversa_eventos",
+            "uuid-conv-cut",
+            "cortar",
+            None,
+            json!({
+                "conversa_uuid": "uuid-conv-cut",
+                "desde_seq": 2,
+                "mandatario_geracao": 2
+            }),
+        );
+        // Chega antes da conversa: vai para sync_inbox!
+        let rc_inbox = aplicar_op_remota(&conn, &op_cortar, &dev, BASE_MS + 100, None).unwrap();
+        assert_eq!(
+            rc_inbox,
+            ResultadoAplicacao::EnfileiradaInbox {
+                dep_tabela: "conversas".into(),
+                dep_uuid: "uuid-conv-cut".into(),
+            }
+        );
+
+        // Cria a conversa, drena cortar, insere eventos e testa um novo cortar com eventos presentes
+        let op_conv = op_remota(
+            "cut-conv",
+            "dev-a",
+            &hlc(BASE_MS + 1, 0, "dev-a"),
+            "conversas",
+            "uuid-conv-cut",
+            "upsert",
+            None,
+            json!({ "uuid": "uuid-conv-cut", "titulo": "Corte", "agente": "claude", "estado": {} }),
+        );
+        let r_conv = aplicar_op_remota(&conn, &op_conv, &dev, BASE_MS + 100, None).unwrap();
+        assert!(matches!(r_conv, ResultadoAplicacao::Aplicada { drenadas_inbox: 1, .. }));
+
+        for (seq, geracao, ts) in [(1, 2, BASE_MS + 2), (2, 2, BASE_MS + 3), (3, 5, BASE_MS + 40)] {
+            let op_e = op_remota(
+                &format!("ev-{seq}"),
+                "dev-a",
+                &hlc(ts, 0, "dev-a"),
+                "conversa_eventos",
+                &format!("uuid-ev-cut-{seq}"),
+                "upsert",
+                None,
+                json!({
+                    "evento_uuid": format!("uuid-ev-cut-{seq}"),
+                    "conversa_uuid": "uuid-conv-cut",
+                    "seq": seq,
+                    "tipo": "usuario",
+                    "dados": { "texto": format!("msg {seq}") },
+                    "mandatario_geracao": geracao,
+                    "revisao": 1
+                }),
+            );
+            aplicar_op_remota(&conn, &op_e, &dev, BASE_MS + 100, None).unwrap();
+        }
+
+        // Corta a partir de seq 2 com gen=2 e hlc=BASE_MS+25: remove seq 2 (gen 2 <= 2), mantém seq 1 (<2) e seq 3 (gen 5 > 2 e hlc > cut)
+        let op_cortar_2 = op_remota(
+            "cut-2",
+            "dev-a",
+            &hlc(BASE_MS + 25, 0, "dev-a"),
+            "conversa_eventos",
+            "uuid-conv-cut",
+            "cortar",
+            None,
+            json!({
+                "conversa_uuid": "uuid-conv-cut",
+                "desde_seq": 2,
+                "mandatario_geracao": 2
+            }),
+        );
+        aplicar_op_remota(&conn, &op_cortar_2, &dev, BASE_MS + 100, None).unwrap();
+
+        let cid = id_de_uuid(&conn, "conversas", "uuid-conv-cut").unwrap().unwrap();
+        let seqs: Vec<i64> = conn
+            .prepare("SELECT seq FROM conversa_eventos WHERE conversa_id = ?1 ORDER BY seq")
+            .unwrap()
+            .query_map([cid], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(seqs, vec![1, 3]);
+    }
+
+    #[test]
+    fn conversas_preserva_campos_locais_tarefas_bloqueia_pasta_externa_e_fts5_nao_duplica() {
+        let (conn, dev) = nova_replica("dev-seg");
+        let bancada = Path::new("/tmp/bancada-teste-seg");
+
+        // 1. Conversa existente com campos estritamente locais preenchidos
+        conn.execute(
+            "INSERT INTO conversas \
+             (uuid, titulo, agente, sessao, sessao_agente, cwd, yolo, estado, criada_em, atualizada_em, hlc, autor_json, mandatario_device_id, mandatario_geracao) \
+             VALUES ('uuid-conv-loc', 'Original', 'claude', 'sess-secreta', 'ag-secreto', '/home/paulo/privado', 1, '{}', '2026-01-01', '2026-01-01', ?1, '{}', 'dev-seg', 1)",
+            [hlc(BASE_MS + 1, 0, "dev-seg")],
+        )
+        .unwrap();
+
+        // Upsert remoto tentando atualizar conversa (mesmo incluindo campos locais maliciosos no payload)
+        let op_conv_upd = op_remota(
+            "conv-upd",
+            "dev-remoto",
+            &hlc(BASE_MS + 10, 0, "dev-remoto"),
+            "conversas",
+            "uuid-conv-loc",
+            "upsert",
+            None,
+            json!({
+                "uuid": "uuid-conv-loc",
+                "titulo": "Titulo Remoto",
+                "agente": "codex",
+                "sessao": "HACKED",
+                "sessao_agente": "HACKED",
+                "cwd": "/etc/passwd",
+                "yolo": true,
+                "estado": {},
+                "mandatario_device_id": "dev-remoto",
+                "mandatario_geracao": 2
+            }),
+        );
+        aplicar_op_remota(&conn, &op_conv_upd, &dev, BASE_MS + 100, Some(bancada)).unwrap();
+
+        let (titulo, sessao, sessao_ag, cwd, yolo): (String, Option<String>, Option<String>, Option<String>, i64) = conn
+            .query_row(
+                "SELECT titulo, sessao, sessao_agente, cwd, yolo FROM conversas WHERE uuid = 'uuid-conv-loc'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(titulo, "Titulo Remoto");
+        assert_eq!(sessao.as_deref(), Some("sess-secreta"));
+        assert_eq!(sessao_ag.as_deref(), Some("ag-secreto"));
+        assert_eq!(cwd.as_deref(), Some("/home/paulo/privado"));
+        assert_eq!(yolo, 1);
+
+        // Nova conversa remota nasce com sessao/sessao_agente/cwd = NULL e yolo = 0
+        let op_conv_nova = op_remota(
+            "conv-nova",
+            "dev-remoto",
+            &hlc(BASE_MS + 11, 0, "dev-remoto"),
+            "conversas",
+            "uuid-conv-nova",
+            "upsert",
+            None,
+            json!({
+                "uuid": "uuid-conv-nova",
+                "titulo": "Nova Remota",
+                "agente": "claude",
+                "sessao": "nao-pode",
+                "cwd": "/root",
+                "yolo": true,
+                "estado": {}
+            }),
+        );
+        aplicar_op_remota(&conn, &op_conv_nova, &dev, BASE_MS + 100, Some(bancada)).unwrap();
+        let (s2, sa2, cwd2, yolo2): (Option<String>, Option<String>, Option<String>, i64) = conn
+            .query_row(
+                "SELECT sessao, sessao_agente, cwd, yolo FROM conversas WHERE uuid = 'uuid-conv-nova'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert!(s2.is_none() && sa2.is_none() && cwd2.is_none() && yolo2 == 0);
+
+        // 2. Tarefas: caminho externo absoluto vira ""; @bancada/... resolve sob bancada_dir
+        let op_t_ext = op_remota(
+            "t-ext",
+            "dev-remoto",
+            &hlc(BASE_MS + 12, 0, "dev-remoto"),
+            "conversa_tarefas",
+            "uuid-t-ext",
+            "upsert",
+            None,
+            json!({
+                "uuid": "uuid-t-ext",
+                "pai_uuid": "uuid-conv-loc",
+                "conversa_uuid": "uuid-conv-nova",
+                "titulo": "T Ext",
+                "pedido": "ok",
+                "agente": "codex",
+                "modelo": "o3",
+                "pasta": "/etc/shadow",
+                "pasta_rel": "/etc/shadow"
+            }),
+        );
+        aplicar_op_remota(&conn, &op_t_ext, &dev, BASE_MS + 100, Some(bancada)).unwrap();
+        let (p_ext, pr_ext): (String, String) = conn
+            .query_row("SELECT pasta, pasta_rel FROM conversa_tarefas WHERE uuid = 'uuid-t-ext'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(p_ext, "");
+        assert_eq!(pr_ext, "");
+
+        let op_t_int = op_remota(
+            "t-int",
+            "dev-remoto",
+            &hlc(BASE_MS + 13, 0, "dev-remoto"),
+            "conversa_tarefas",
+            "uuid-t-int",
+            "upsert",
+            None,
+            json!({
+                "uuid": "uuid-t-int",
+                "pai_uuid": "uuid-conv-loc",
+                "conversa_uuid": "uuid-conv-nova",
+                "titulo": "T Int",
+                "pedido": "ok",
+                "agente": "codex",
+                "modelo": "o3",
+                "pasta_rel": "@bancada/itens/abc1234"
+            }),
+        );
+        aplicar_op_remota(&conn, &op_t_int, &dev, BASE_MS + 100, Some(bancada)).unwrap();
+        let p_int: String = conn
+            .query_row("SELECT pasta FROM conversa_tarefas WHERE uuid = 'uuid-t-int'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(p_int, bancada.join("itens/abc1234").to_string_lossy().as_ref());
+
+        // 3. FTS5 e menções em itens e notas: atualizações múltiplas não duplicam entradas em busca nem mencoes
+        let h1 = hlc(BASE_MS + 14, 0, "dev-remoto");
+        let h2 = hlc(BASE_MS + 15, 0, "dev-remoto");
+        let op_i1 = op_remota(
+            "fts-1",
+            "dev-remoto",
+            &h1,
+            "itens",
+            "uuid-fts",
+            "upsert",
+            None,
+            json!({ "uuid": "uuid-fts", "codigo": "aa11bb2", "titulo": "Alfa", "corpo": "Cita #1234567", "props": {}, "props_hlc": {} }),
+        );
+        let op_i2 = op_remota(
+            "fts-2",
+            "dev-remoto",
+            &h2,
+            "itens",
+            "uuid-fts",
+            "upsert",
+            Some(&h1),
+            json!({ "uuid": "uuid-fts", "codigo": "aa11bb2", "titulo": "Beta", "corpo": "Cita #abcdef0", "props": {}, "props_hlc": {} }),
+        );
+        aplicar_op_remota(&conn, &op_i1, &dev, BASE_MS + 100, None).unwrap();
+        aplicar_op_remota(&conn, &op_i2, &dev, BASE_MS + 100, None).unwrap();
+
+        let item_id = id_de_uuid(&conn, "itens", "uuid-fts").unwrap().unwrap();
+        let fts_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM busca WHERE origem = 'i' AND ref = ?1", [item_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fts_count, 1, "FTS5 não pode duplicar entradas após update");
+        let fts_match_beta: i64 = conn
+            .query_row("SELECT COUNT(*) FROM busca WHERE busca MATCH 'Beta' AND ref = ?1", [item_id], |r| r.get(0))
+            .unwrap();
+        let fts_match_alfa: i64 = conn
+            .query_row("SELECT COUNT(*) FROM busca WHERE busca MATCH 'Alfa' AND ref = ?1", [item_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fts_match_beta, 1);
+        assert_eq!(fts_match_alfa, 0);
+
+        let mencoes: Vec<String> = conn
+            .prepare("SELECT codigo FROM mencoes WHERE item_id = ?1")
+            .unwrap()
+            .query_map([item_id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(mencoes, vec!["abcdef0".to_string()]);
+    }
+
+    #[test]
+    fn funciona_dentro_de_transacao_externa_e_cobre_todas_as_12_tabelas() {
+        let (mut conn, dev) = nova_replica("dev-12");
+
+        // Abre transação externa para provar que SavepointGuard funciona aninhado
+        let tx = conn.transaction().unwrap();
+        let bancada = Path::new("/tmp/bancada-12-ap");
+
+        let ops = vec![
+            op_remota("o1", "dev-r", &hlc(BASE_MS + 1, 0, "dev-r"), "tipos", "u-tipo", "upsert", None, json!({ "uuid": "u-tipo", "nome": "Tipo12" })),
+            op_remota("o2", "dev-r", &hlc(BASE_MS + 2, 0, "dev-r"), "propriedades", "u-prop", "upsert", None, json!({ "uuid": "u-prop", "nome": "Prop12", "especie": "texto", "opcoes": [], "config": {} })),
+            op_remota("o3", "dev-r", &hlc(BASE_MS + 3, 0, "dev-r"), "tipo_propriedades", "u-tipo:u-prop", "upsert", None, json!({ "tipo_uuid": "u-tipo", "propriedade_uuid": "u-prop", "ordem": 1, "opcoes": null })),
+            op_remota("o4", "dev-r", &hlc(BASE_MS + 4, 0, "dev-r"), "modelos", "u-mod", "upsert", None, json!({ "uuid": "u-mod", "tipo_uuid": "u-tipo", "nome": "Mod12", "padrao": true, "props": { "u-prop": "v" } })),
+            op_remota("o5", "dev-r", &hlc(BASE_MS + 5, 0, "dev-r"), "itens", "u-item", "upsert", None, json!({ "uuid": "u-item", "codigo": "121212a", "titulo": "Item12", "tipo_uuid": "u-tipo", "corpo": "ok", "props": { "u-prop": "val" }, "props_hlc": { "u-prop": hlc(BASE_MS + 5, 0, "dev-r") } })),
+            op_remota("o6", "dev-r", &hlc(BASE_MS + 6, 0, "dev-r"), "notas", "u-nota", "upsert", None, json!({ "uuid": "u-nota", "item_uuid": "u-item", "texto": "Nota12", "autor": "Paulo" })),
+            op_remota("o7", "dev-r", &hlc(BASE_MS + 7, 0, "dev-r"), "visoes", "u-visao", "upsert", None, json!({ "uuid": "u-visao", "nome": "Visao12", "layout": "tabela", "filtro": { "tipos": ["u-tipo"] }, "config": { "colunas": ["u-prop"] } })),
+            op_remota("o8", "dev-r", &hlc(BASE_MS + 8, 0, "dev-r"), "versoes", "u-ver", "upsert", None, json!({ "uuid": "u-ver", "alvo": "item", "alvo_uuid": "u-item", "conteudo": "v0", "autor": "Paulo" })),
+            op_remota("o9", "dev-r", &hlc(BASE_MS + 9, 0, "dev-r"), "consultas", "u-cons", "upsert", None, json!({ "uuid": "u-cons", "nome": "Cons12", "sql": "SELECT 1" })),
+            op_remota("o10", "dev-r", &hlc(BASE_MS + 10, 0, "dev-r"), "conversas", "u-conv", "upsert", None, json!({ "uuid": "u-conv", "item_uuid": "u-item", "titulo": "Conv12", "agente": "claude", "estado": {} })),
+            op_remota("o11", "dev-r", &hlc(BASE_MS + 11, 0, "dev-r"), "conversa_eventos", "u-ev", "upsert", None, json!({ "evento_uuid": "u-ev", "conversa_uuid": "u-conv", "seq": 1, "tipo": "usuario", "dados": { "texto": "oi" } })),
+            op_remota("o12", "dev-r", &hlc(BASE_MS + 12, 0, "dev-r"), "conversa_tarefas", "u-tar", "upsert", None, json!({ "uuid": "u-tar", "pai_uuid": "u-conv", "conversa_uuid": "u-conv", "titulo": "Tar12", "pedido": "p", "agente": "codex", "modelo": "o3", "pasta_rel": "@bancada/itens/121212a" })),
+        ];
+
+        for op in &ops {
+            let r = aplicar_op_remota(&tx, op, &dev, BASE_MS + 100, Some(bancada)).unwrap();
+            assert!(matches!(r, ResultadoAplicacao::Aplicada { .. }), "falha em {}: {r:?}", op.tabela);
+        }
+        tx.commit().unwrap();
+
+        assert!(id_de_uuid(&conn, "tipos", "u-tipo").unwrap().is_some());
+        assert!(id_de_uuid(&conn, "propriedades", "u-prop").unwrap().is_some());
+        assert!(id_de_uuid(&conn, "modelos", "u-mod").unwrap().is_some());
+        assert!(id_de_uuid(&conn, "itens", "u-item").unwrap().is_some());
+        assert!(id_de_uuid(&conn, "notas", "u-nota").unwrap().is_some());
+        assert!(id_de_uuid(&conn, "visoes", "u-visao").unwrap().is_some());
+        assert!(id_de_uuid(&conn, "versoes", "u-ver").unwrap().is_some());
+        assert!(id_de_uuid(&conn, "consultas", "u-cons").unwrap().is_some());
+        assert!(id_de_uuid(&conn, "conversas", "u-conv").unwrap().is_some());
+        assert!(id_de_uuid(&conn, "conversa_tarefas", "u-tar").unwrap().is_some());
+    }
+
+    #[test]
+    fn colisao_codigo_atualiza_relacao_e_ligacoes_e_remocao_concorrente_props_hlc() {
+        let (conn, dev) = nova_replica("dev-rel");
+
+        // Cria propriedade de relação
+        let op_pr = op_remota(
+            "rel-p",
+            "dev-a",
+            &hlc(BASE_MS + 1, 0, "dev-a"),
+            "propriedades",
+            "uuid-prop-rel",
+            "upsert",
+            None,
+            json!({ "uuid": "uuid-prop-rel", "nome": "BloqueiaSync", "especie": "relacao", "config": {} }),
+        );
+        aplicar_op_remota(&conn, &op_pr, &dev, BASE_MS + 100, None).unwrap();
+
+        // Item A (antigo, vai perder a colisão de código) e Item X que aponta para A via relação
+        let op_a = op_remota(
+            "rel-ia",
+            "dev-a",
+            &hlc(BASE_MS + 2, 0, "dev-a"),
+            "itens",
+            "uuid-item-a",
+            "upsert",
+            None,
+            json!({ "uuid": "uuid-item-a", "codigo": "cafe123", "titulo": "A", "corpo": "", "props": {}, "props_hlc": {} }),
+        );
+        let op_x = op_remota(
+            "rel-ix",
+            "dev-a",
+            &hlc(BASE_MS + 3, 0, "dev-a"),
+            "itens",
+            "uuid-item-x",
+            "upsert",
+            None,
+            json!({
+                "uuid": "uuid-item-x",
+                "codigo": "beef456",
+                "titulo": "X",
+                "corpo": "",
+                "props": { "uuid-prop-rel": ["cafe123"] },
+                "props_hlc": { "uuid-prop-rel": hlc(BASE_MS + 3, 0, "dev-a") }
+            }),
+        );
+        aplicar_op_remota(&conn, &op_a, &dev, BASE_MS + 100, None).unwrap();
+        aplicar_op_remota(&conn, &op_x, &dev, BASE_MS + 100, None).unwrap();
+
+        // Chega Item B com mesmo código "cafe123" e HLC maior (vence!)
+        let op_b = op_remota(
+            "rel-ib",
+            "dev-b",
+            &hlc(BASE_MS + 10, 0, "dev-b"),
+            "itens",
+            "uuid-item-b",
+            "upsert",
+            None,
+            json!({ "uuid": "uuid-item-b", "codigo": "cafe123", "titulo": "B", "corpo": "", "props": {}, "props_hlc": {} }),
+        );
+        aplicar_op_remota(&conn, &op_b, &dev, BASE_MS + 100, None).unwrap();
+
+        let novo_cod_a: String = conn
+            .query_row("SELECT codigo FROM itens WHERE uuid = 'uuid-item-a'", [], |r| r.get(0))
+            .unwrap();
+        let cod_b: String = conn
+            .query_row("SELECT codigo FROM itens WHERE uuid = 'uuid-item-b'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cod_b, "cafe123");
+        assert_ne!(novo_cod_a, "cafe123");
+
+        // Item X deve ter atualizado sua relação e tabela ligacoes para o novo código de A
+        let ix_id = id_de_uuid(&conn, "itens", "uuid-item-x").unwrap().unwrap();
+        let alvos_lig: Vec<String> = conn
+            .prepare("SELECT alvo FROM ligacoes WHERE item_id = ?1")
+            .unwrap()
+            .query_map([ix_id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(alvos_lig, vec![novo_cod_a]);
+
+        // Remoção concorrente em props_hlc: remover prop vence valor antigo nas duas ordens
+        let h_rem = hlc(BASE_MS + 20, 0, "dev-b");
+        let op_x_rem = op_remota(
+            "rel-ix-rem",
+            "dev-b",
+            &h_rem,
+            "itens",
+            "uuid-item-x",
+            "upsert",
+            Some(&hlc(BASE_MS + 3, 0, "dev-a")),
+            json!({
+                "uuid": "uuid-item-x",
+                "codigo": "beef456",
+                "titulo": "X",
+                "corpo": "",
+                "props": {},
+                "props_hlc": { "uuid-prop-rel": h_rem }
+            }),
+        );
+        aplicar_op_remota(&conn, &op_x_rem, &dev, BASE_MS + 100, None).unwrap();
+        let props_pos_rem: String = conn
+            .query_row("SELECT props FROM itens WHERE uuid = 'uuid-item-x'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&props_pos_rem).unwrap(), json!({}));
+    }
+
+    #[test]
+    fn tombstone_antigo_nao_apaga_linha_local_mais_nova_e_revisao_evento_e_fts5_notas() {
+        let (conn, dev) = nova_replica("dev-edge");
+
+        // 1. Linha local mais nova vence tombstone antigo
+        let op_ins = op_remota(
+            "ed-1",
+            "dev-a",
+            &hlc(BASE_MS + 20, 0, "dev-a"),
+            "itens",
+            "uuid-vivo",
+            "upsert",
+            None,
+            json!({ "uuid": "uuid-vivo", "codigo": "aa22bb3", "titulo": "Vivo", "corpo": "Texto", "props": {}, "props_hlc": {} }),
+        );
+        aplicar_op_remota(&conn, &op_ins, &dev, BASE_MS + 100, None).unwrap();
+
+        let op_tomb_antigo = op_remota(
+            "ed-2",
+            "dev-b",
+            &hlc(BASE_MS + 10, 0, "dev-b"),
+            "itens",
+            "uuid-vivo",
+            "tombstone",
+            None,
+            json!({ "apagado_em": "2026-06-01T09:00:00Z", "epoca": 1 }),
+        );
+        let rt = aplicar_op_remota(&conn, &op_tomb_antigo, &dev, BASE_MS + 100, None).unwrap();
+        assert_eq!(rt, ResultadoAplicacao::IgnoradaAntigaOuTombstone);
+        assert!(id_de_uuid(&conn, "itens", "uuid-vivo").unwrap().is_some());
+
+        // 2. Notas: múltiplas atualizações mantêm 1 entrada FTS5 e reindexam menções
+        let h_n1 = hlc(BASE_MS + 21, 0, "dev-a");
+        let h_n2 = hlc(BASE_MS + 22, 0, "dev-a");
+        let op_n1 = op_remota(
+            "ed-n1",
+            "dev-a",
+            &h_n1,
+            "notas",
+            "uuid-n-fts",
+            "upsert",
+            None,
+            json!({ "uuid": "uuid-n-fts", "item_uuid": "uuid-vivo", "texto": "Primeira #1111111", "autor": "Paulo" }),
+        );
+        let op_n2 = op_remota(
+            "ed-n2",
+            "dev-a",
+            &h_n2,
+            "notas",
+            "uuid-n-fts",
+            "upsert",
+            Some(&h_n1),
+            json!({ "uuid": "uuid-n-fts", "item_uuid": "uuid-vivo", "texto": "Segunda #2222222", "autor": "Paulo" }),
+        );
+        aplicar_op_remota(&conn, &op_n1, &dev, BASE_MS + 100, None).unwrap();
+        aplicar_op_remota(&conn, &op_n2, &dev, BASE_MS + 100, None).unwrap();
+
+        let nota_id = id_de_uuid(&conn, "notas", "uuid-n-fts").unwrap().unwrap();
+        let item_id = id_de_uuid(&conn, "itens", "uuid-vivo").unwrap().unwrap();
+        let fts_n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM busca WHERE origem = 'n' AND ref = ?1", [nota_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fts_n, 1);
+        let mencoes: Vec<String> = conn
+            .prepare("SELECT codigo FROM mencoes WHERE item_id = ?1")
+            .unwrap()
+            .query_map([item_id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(mencoes, vec!["2222222".to_string()]);
+
+        // 3. conversa_eventos: atualização do mesmo evento_uuid por revisao maior vs menor
+        let op_c = op_remota(
+            "ed-c",
+            "dev-a",
+            &hlc(BASE_MS + 1, 0, "dev-a"),
+            "conversas",
+            "uuid-c-rev",
+            "upsert",
+            None,
+            json!({ "uuid": "uuid-c-rev", "titulo": "Rev", "agente": "claude", "estado": {} }),
+        );
+        aplicar_op_remota(&conn, &op_c, &dev, BASE_MS + 100, None).unwrap();
+
+        let op_e1 = op_remota(
+            "ed-e1",
+            "dev-a",
+            &hlc(BASE_MS + 2, 0, "dev-a"),
+            "conversa_eventos",
+            "uuid-ev-rev",
+            "upsert",
+            None,
+            json!({ "evento_uuid": "uuid-ev-rev", "conversa_uuid": "uuid-c-rev", "seq": 1, "tipo": "agente", "dados": { "texto": "v1" }, "revisao": 1 }),
+        );
+        let op_e2 = op_remota(
+            "ed-e2",
+            "dev-a",
+            &hlc(BASE_MS + 3, 0, "dev-a"),
+            "conversa_eventos",
+            "uuid-ev-rev",
+            "upsert",
+            None,
+            json!({ "evento_uuid": "uuid-ev-rev", "conversa_uuid": "uuid-c-rev", "seq": 1, "tipo": "agente", "dados": { "texto": "v2" }, "revisao": 2 }),
+        );
+        let op_e_old = op_remota(
+            "ed-e-old",
+            "dev-a",
+            &hlc(BASE_MS + 2, 5, "dev-a"),
+            "conversa_eventos",
+            "uuid-ev-rev",
+            "upsert",
+            None,
+            json!({ "evento_uuid": "uuid-ev-rev", "conversa_uuid": "uuid-c-rev", "seq": 1, "tipo": "agente", "dados": { "texto": "velho" }, "revisao": 1 }),
+        );
+        aplicar_op_remota(&conn, &op_e1, &dev, BASE_MS + 100, None).unwrap();
+        let r_e2 = aplicar_op_remota(&conn, &op_e2, &dev, BASE_MS + 100, None).unwrap();
+        assert_eq!(r_e2, ResultadoAplicacao::Aplicada { conflito_salvo: false, ramo_conflito_uuid: None, drenadas_inbox: 0 });
+        let r_old = aplicar_op_remota(&conn, &op_e_old, &dev, BASE_MS + 100, None).unwrap();
+        assert_eq!(r_old, ResultadoAplicacao::IgnoradaAntigaOuTombstone);
+
+        let dados_ev: String = conn
+            .query_row("SELECT dados FROM conversa_eventos WHERE evento_uuid = 'uuid-ev-rev'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&dados_ev).unwrap()["texto"], json!("v2"));
+    }
+}

@@ -38,6 +38,13 @@ pub fn agora() -> String {
 }
 
 pub fn abrir(caminho: &Path) -> Res<Connection> {
+    let device = crate::sync::identidade::DeviceLocal::carregar_ou_criar()?;
+    abrir_com_device(caminho, &device)
+}
+
+/// Abre e migra um banco local usando um `DeviceLocal` explícito (útil para testes e simulador).
+pub fn abrir_com_device(caminho: impl AsRef<Path>, device: &crate::sync::DeviceLocal) -> Res<Connection> {
+    let caminho = caminho.as_ref();
     if let Some(dir) = caminho.parent() {
         std::fs::create_dir_all(dir).map_err(|e| Erro::Invalido(format!("não criei {dir:?}: {e}")))?;
     }
@@ -45,12 +52,20 @@ pub fn abrir(caminho: &Path) -> Res<Connection> {
     conn.profile(Some(crate::telemetria::consulta_sqlite));
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
     let antes: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    migrar(&conn)?;
+    migrar_com_contexto(&conn, caminho.parent(), device)?;
     limpar_marca_historico(&conn)?;
     // bancada nasce limpa: as sementes das migrations antigas (Task, Dívida, Hoje...) saem de bancada ainda sem itens
     if antes < 12 && conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM itens)", [], |r| r.get::<_, bool>(0))? {
         limpar_sementes(&conn)?;
     }
+    Ok(conn)
+}
+
+/// Abre um banco SQLite em memória já migrado com um `DeviceLocal` explícito (nunca toca no disco).
+pub fn abrir_em_memoria_com_device(device: &crate::sync::DeviceLocal) -> Res<Connection> {
+    let conn = Connection::open_in_memory()?;
+    conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+    migrar_com_contexto(&conn, None, device)?;
     Ok(conn)
 }
 
@@ -431,6 +446,146 @@ const MIGRACOES: &[&str] = &[
     r#"
     ALTER TABLE conversa_tarefas ADD COLUMN esforco_aplicado TEXT NOT NULL DEFAULT '';
     ALTER TABLE conversa_tarefas ADD COLUMN esforco_erro TEXT NOT NULL DEFAULT '';
+    "#,
+    // 22 — fundação da sincronização P2P (v0.5.0): UUIDs, HLC, autoria estruturada, Bastão e tabelas sync_*
+    r#"
+    ALTER TABLE tipos ADD COLUMN uuid TEXT;
+    ALTER TABLE tipos ADD COLUMN hlc TEXT NOT NULL DEFAULT '';
+    ALTER TABLE tipos ADD COLUMN apagado_em TEXT;
+    CREATE UNIQUE INDEX tipos_uuid ON tipos (uuid) WHERE uuid IS NOT NULL;
+
+    ALTER TABLE propriedades ADD COLUMN uuid TEXT;
+    ALTER TABLE propriedades ADD COLUMN hlc TEXT NOT NULL DEFAULT '';
+    ALTER TABLE propriedades ADD COLUMN apagado_em TEXT;
+    CREATE UNIQUE INDEX propriedades_uuid ON propriedades (uuid) WHERE uuid IS NOT NULL;
+
+    ALTER TABLE tipo_propriedades ADD COLUMN hlc TEXT NOT NULL DEFAULT '';
+    ALTER TABLE tipo_propriedades ADD COLUMN apagado_em TEXT;
+
+    ALTER TABLE modelos ADD COLUMN uuid TEXT;
+    ALTER TABLE modelos ADD COLUMN hlc TEXT NOT NULL DEFAULT '';
+    ALTER TABLE modelos ADD COLUMN apagado_em TEXT;
+    CREATE UNIQUE INDEX modelos_uuid ON modelos (uuid) WHERE uuid IS NOT NULL;
+
+    ALTER TABLE itens ADD COLUMN uuid TEXT;
+    ALTER TABLE itens ADD COLUMN hlc TEXT NOT NULL DEFAULT '';
+    ALTER TABLE itens ADD COLUMN props_hlc TEXT NOT NULL DEFAULT '{}';
+    ALTER TABLE itens ADD COLUMN autor_json TEXT NOT NULL DEFAULT '{}';
+    CREATE UNIQUE INDEX itens_uuid ON itens (uuid) WHERE uuid IS NOT NULL;
+
+    ALTER TABLE notas ADD COLUMN uuid TEXT;
+    ALTER TABLE notas ADD COLUMN hlc TEXT NOT NULL DEFAULT '';
+    ALTER TABLE notas ADD COLUMN autor_json TEXT NOT NULL DEFAULT '{}';
+    CREATE UNIQUE INDEX notas_uuid ON notas (uuid) WHERE uuid IS NOT NULL;
+
+    ALTER TABLE visoes ADD COLUMN uuid TEXT;
+    ALTER TABLE visoes ADD COLUMN hlc TEXT NOT NULL DEFAULT '';
+    ALTER TABLE visoes ADD COLUMN apagado_em TEXT;
+    CREATE UNIQUE INDEX visoes_uuid ON visoes (uuid) WHERE uuid IS NOT NULL;
+
+    ALTER TABLE versoes ADD COLUMN uuid TEXT;
+    ALTER TABLE versoes ADD COLUMN hlc TEXT NOT NULL DEFAULT '';
+    ALTER TABLE versoes ADD COLUMN autor_json TEXT NOT NULL DEFAULT '{}';
+    ALTER TABLE versoes ADD COLUMN conflito INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE versoes ADD COLUMN conflito_origem TEXT;
+    CREATE UNIQUE INDEX versoes_uuid ON versoes (uuid) WHERE uuid IS NOT NULL;
+
+    ALTER TABLE consultas ADD COLUMN uuid TEXT;
+    ALTER TABLE consultas ADD COLUMN hlc TEXT NOT NULL DEFAULT '';
+    ALTER TABLE consultas ADD COLUMN apagado_em TEXT;
+    CREATE UNIQUE INDEX consultas_uuid ON consultas (uuid) WHERE uuid IS NOT NULL;
+
+    ALTER TABLE conversas ADD COLUMN uuid TEXT;
+    ALTER TABLE conversas ADD COLUMN hlc TEXT NOT NULL DEFAULT '';
+    ALTER TABLE conversas ADD COLUMN apagado_em TEXT;
+    ALTER TABLE conversas ADD COLUMN autor_json TEXT NOT NULL DEFAULT '{}';
+    ALTER TABLE conversas ADD COLUMN mandatario_device_id TEXT NOT NULL DEFAULT '';
+    ALTER TABLE conversas ADD COLUMN mandatario_geracao INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE conversas ADD COLUMN mandatario_turno_ativo TEXT NOT NULL DEFAULT 'ocioso';
+    ALTER TABLE conversas ADD COLUMN mandatario_turno_id TEXT;
+    ALTER TABLE conversas ADD COLUMN ultimo_os TEXT NOT NULL DEFAULT '';
+    CREATE UNIQUE INDEX conversas_uuid ON conversas (uuid) WHERE uuid IS NOT NULL;
+
+    ALTER TABLE conversa_eventos ADD COLUMN evento_uuid TEXT;
+    ALTER TABLE conversa_eventos ADD COLUMN mandatario_geracao INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE conversa_eventos ADD COLUMN revisao INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE conversa_eventos ADD COLUMN hlc TEXT NOT NULL DEFAULT '';
+    ALTER TABLE conversa_eventos ADD COLUMN apagado_em TEXT;
+    ALTER TABLE conversa_eventos ADD COLUMN autor_json TEXT NOT NULL DEFAULT '{}';
+    CREATE UNIQUE INDEX conversa_eventos_uuid ON conversa_eventos (evento_uuid) WHERE evento_uuid IS NOT NULL;
+
+    ALTER TABLE conversa_tarefas ADD COLUMN uuid TEXT;
+    ALTER TABLE conversa_tarefas ADD COLUMN hlc TEXT NOT NULL DEFAULT '';
+    ALTER TABLE conversa_tarefas ADD COLUMN apagado_em TEXT;
+    ALTER TABLE conversa_tarefas ADD COLUMN executor_device_id TEXT NOT NULL DEFAULT '';
+    ALTER TABLE conversa_tarefas ADD COLUMN pasta_rel TEXT NOT NULL DEFAULT '';
+    CREATE UNIQUE INDEX conversa_tarefas_uuid ON conversa_tarefas (uuid) WHERE uuid IS NOT NULL;
+
+    CREATE TABLE sync_meta (
+        chave TEXT PRIMARY KEY,
+        valor TEXT NOT NULL
+    );
+
+    CREATE TABLE sync_ops (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        op_id TEXT NOT NULL UNIQUE,
+        device_id TEXT NOT NULL,
+        hlc TEXT NOT NULL,
+        tabela TEXT NOT NULL,
+        entidade_uuid TEXT NOT NULL,
+        objeto_tag BLOB NOT NULL,
+        tipo_op TEXT NOT NULL,
+        contexto_causal TEXT NOT NULL DEFAULT '{}',
+        payload TEXT NOT NULL,
+        autor_json TEXT NOT NULL,
+        assinatura BLOB,
+        origem TEXT NOT NULL DEFAULT 'local',
+        criado_em TEXT NOT NULL
+    );
+    CREATE INDEX sync_ops_entidade ON sync_ops (tabela, entidade_uuid);
+    CREATE INDEX sync_ops_tag ON sync_ops (objeto_tag);
+    CREATE INDEX sync_ops_hlc ON sync_ops (hlc);
+
+    CREATE TABLE sync_inbox (
+        op_id TEXT PRIMARY KEY,
+        dep_tabela TEXT NOT NULL,
+        dep_uuid TEXT NOT NULL,
+        hlc TEXT NOT NULL,
+        op_json TEXT NOT NULL,
+        recebido_em TEXT NOT NULL
+    );
+    CREATE INDEX sync_inbox_dep ON sync_inbox (dep_tabela, dep_uuid);
+
+    CREATE TABLE sync_tombstones (
+        tabela TEXT NOT NULL,
+        entidade_uuid TEXT NOT NULL,
+        hlc TEXT NOT NULL,
+        device_id TEXT NOT NULL,
+        apagado_em TEXT NOT NULL,
+        epoca INTEGER NOT NULL DEFAULT 1,
+        PRIMARY KEY (tabela, entidade_uuid)
+    );
+    CREATE INDEX sync_tombstones_epoca ON sync_tombstones (epoca, hlc);
+
+    CREATE TABLE sync_watermarks (
+        peer_device_id TEXT PRIMARY KEY,
+        ultimo_seq_enviado INTEGER NOT NULL DEFAULT 0,
+        ultimo_hlc_recebido TEXT NOT NULL DEFAULT '',
+        atualizado_em TEXT NOT NULL
+    );
+
+    CREATE TABLE sync_arquivos (
+        arquivo_uuid TEXT PRIMARY KEY,
+        caminho_relativo TEXT NOT NULL UNIQUE,
+        tamanho_bytes INTEGER NOT NULL,
+        sha256_total TEXT NOT NULL,
+        chunks_json TEXT NOT NULL DEFAULT '[]',
+        executavel INTEGER NOT NULL DEFAULT 0,
+        hlc TEXT NOT NULL,
+        apagado_em TEXT,
+        ultimo_sha256_sincronizado TEXT,
+        estado_local TEXT NOT NULL DEFAULT 'local'
+    );
     "#,
 ];
 
@@ -875,13 +1030,23 @@ pub fn id_por_numero(conn: &Connection, n: i64) -> Res<i64> {
 /// Banco em memória já migrado (para os testes dos outros módulos).
 #[cfg(test)]
 pub fn abrir_em_memoria() -> Connection {
-    let c = Connection::open_in_memory().unwrap();
-    migrar(&c).unwrap();
-    c
+    let dev = crate::sync::DeviceLocal::para_teste("teste-memoria", crate::sync::identidade::os_normalizado());
+    abrir_em_memoria_com_device(&dev).unwrap()
 }
 
+#[cfg(test)]
 pub(crate) fn migrar(conn: &Connection) -> Res<()> {
+    let dev = crate::sync::DeviceLocal::para_teste("teste-migrar", crate::sync::identidade::os_normalizado());
+    migrar_com_contexto(conn, None, &dev)
+}
+
+pub(crate) fn migrar_com_contexto(
+    conn: &Connection,
+    bancada_dir: Option<&Path>,
+    device: &crate::sync::DeviceLocal,
+) -> Res<()> {
     let versao: usize = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize;
+    let mut rodou_22 = false;
     for (i, sql) in MIGRACOES.iter().enumerate().skip(versao) {
         let tx = conn.unchecked_transaction()?;
         tx.execute_batch(sql)?;
@@ -893,6 +1058,31 @@ pub(crate) fn migrar(conn: &Connection) -> Res<()> {
                 indexar_mencoes(&tx, id)?;
             }
         }
+        if i + 1 == 22 {
+            rodou_22 = true;
+        }
+        tx.commit()?;
+    }
+    let falta_bancada_id: bool = conn
+        .query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM sync_meta WHERE chave = 'bancada_id')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(true);
+    if rodou_22 || falta_bancada_id {
+        crate::sync::migracao::backfill_fundacao(conn, bancada_dir, device)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn migrar_ate_versao_para_teste(conn: &Connection, ate: usize) -> Res<()> {
+    let versao: usize = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize;
+    for (i, sql) in MIGRACOES.iter().enumerate().take(ate).skip(versao) {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(sql)?;
+        tx.execute_batch(&format!("PRAGMA user_version = {}", i + 1))?;
         tx.commit()?;
     }
     Ok(())

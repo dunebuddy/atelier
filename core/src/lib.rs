@@ -25,6 +25,7 @@ pub mod mcp_agentes;
 pub mod pastas;
 pub mod queda;
 pub mod sistema;
+pub mod sync;
 pub mod telemetria;
 pub mod temas;
 pub mod terminal;

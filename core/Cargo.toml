@@ -34,6 +34,8 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "
 # ditado na placa de vídeo (voz.rs): o transcribe.cpp, também carregado na hora; o pacote baixado é conferido (sha256)
 libloading = "0.9"
 sha2 = "0.10"
+uuid = { version = "1", features = ["v4", "serde"] }
+blake3 = "1"
 
 [dev-dependencies]
 # os testes do chat (tests/chat.rs) ligam no WebSocket como a tela faz; a mesma versão que o axum já usa

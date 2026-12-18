@@ -158,7 +158,7 @@ const RODADAS_DA_SENHA: u32 = 256_000;
 fn abrir_com_senha(arquivo: &Path, senha: &str) -> Res<Connection> {
     let conn = Connection::open(arquivo)?;
     conn.execute_batch(&format!(
-        "PRAGMA cipher = 'chacha20'; PRAGMA kdf_iter = {RODADAS_DA_SENHA}; PRAGMA key = '{}';",
+        "PRAGMA cipher = 'chacha20'; PRAGMA kdf_iter = {RODADAS_DA_SENHA}; PRAGMA key = '{}'; PRAGMA busy_timeout = 10000;",
         senha.replace('\'', "''")
     ))?;
     Ok(conn)
@@ -207,7 +207,7 @@ fn abrir_com(bancada: &str, k: &[u8]) -> Res<Connection> {
     let conn = Connection::open(Path::new(bancada).join(ARQUIVO))?;
     // a cifra antes da chave, e a chave antes de qualquer leitura
     conn.execute_batch(&format!("PRAGMA cipher = 'chacha20'; PRAGMA kdf_iter = 1; PRAGMA hexkey = '{}';", hex(&k)))?;
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+    conn.execute_batch("PRAGMA busy_timeout = 10000;")?;
     // chave errada: a primeira leitura falha com "file is not a database"
     conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
         .map_err(|_| erro("não consegui abrir o cofre com a chave desta máquina (o cofre veio de outro computador ou usuário?)"))?;

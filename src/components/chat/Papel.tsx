@@ -13,7 +13,7 @@ export function Papel({ agente, salvo }: { agente: Agente; salvo: () => void }) 
   const igual = useChat((e) => e.agentes.some((a) => a.id !== agente.id && a.conversa != null && a.bancada.caminho === agente.bancada.caminho && a.papel?.toLowerCase() === limpo.toLowerCase()));
   return (
     <form className="ch-papel" onSubmit={(e) => { e.preventDefault(); if (mudou && !igual) apiChat.papel(agente.conversa!, limpo).then(salvo, falhou); }}>
-      <label htmlFor="ch-papel">Papel no chat</label>
+      <label htmlFor="ch-papel">Papel no Swarm</label>
       <div>
         <input id="ch-papel" className="campo" value={papel} onChange={(e) => setPapel(e.target.value)} list="ch-papeis" placeholder="Sem papel" maxLength={24} />
         <button className="btn primario" disabled={!mudou || igual}>Salvar</button>

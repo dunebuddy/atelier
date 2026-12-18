@@ -1,6 +1,6 @@
 // Perguntas em passo a passo (#100): uma por vez, bolinhas no alto, resumo no fim. Nada sai antes do Enviar.
 // Com uma pergunta só não há passo a passo: a escolha única responde no clique.
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Check, ChevronLeft, ChevronRight, CircleHelp, Send, X } from "lucide-react";
 import { registrarEnvioDitado } from "../../../ditadoAlvo";
 import { Opcao, type DadosOpcao } from "./Opcao";
@@ -34,19 +34,25 @@ interface Resposta { marcadas: string[]; escrito: string }
 const textoDe = (p: DadosPergunta, r: Resposta) =>
   [...r.marcadas.map((v) => p.opcoes?.find((o) => o.valor === v)?.titulo ?? v), p.entrada === "password" && r.escrito ? "••••••" : r.escrito.trim()].filter(Boolean).join(", ");
 
-export function Perguntas({ quem, perguntas, mensagem, respondidas, recusada, aoEnviar, aoRecusar }: {
+export function Perguntas({ quem, perguntas, mensagem, respondidas, observacoes: observacoesRespondidas, comObservacoes, recusada, aoEnviar, aoRecusar }: {
   quem: string; perguntas: DadosPergunta[];
   /** o recado de quem pergunta, acima delas */
   mensagem?: string;
   /** já respondido: o texto de cada resposta, na ordem das perguntas */
   respondidas?: string[];
+  /** já respondido: texto livre de "Outras observações", quando houver */
+  observacoes?: string;
+  /** exibe a caixa opcional "Outras observações" no resumo (apenas quando o chamador aceita esse texto) */
+  comObservacoes?: boolean;
   /** fechado sem resposta: o que o cabeçalho diz */
   recusada?: string;
-  aoEnviar: (dadas: Dada[]) => void; aoRecusar?: () => void;
+  aoEnviar: (dadas: Dada[], observacoes?: string) => void; aoRecusar?: () => void;
 }) {
   const [passo, setPasso] = useState(0);
   const [mudadas, setMudadas] = useState<Record<string, Resposta>>({});
-  const [enviado, setEnviado] = useState<{ textos?: string[]; recusada?: string } | null>(null);
+  const [observacoes, setObservacoes] = useState("");
+  const [enviado, setEnviado] = useState<{ textos?: string[]; observacoes?: string; recusada?: string } | null>(null);
+  const obsId = useId();
   const espera = useRef<number | undefined>(undefined);
   const caixa = useRef<HTMLDivElement>(null);
   const enviarBtn = useRef<HTMLButtonElement>(null);
@@ -79,8 +85,9 @@ export function Perguntas({ quem, perguntas, mensagem, respondidas, recusada, ao
 
   const enviar = (em = mudadas) => {
     const dadas = perguntas.map((p) => ({ ...resposta(p, em), texto: textoDe(p, resposta(p, em)) }));
-    setEnviado({ textos: dadas.map((d) => d.texto) });
-    aoEnviar(dadas);
+    const obs = !uma && comObservacoes ? observacoes.trim() : "";
+    setEnviado({ textos: dadas.map((d) => d.texto), observacoes: obs || undefined });
+    aoEnviar(dadas, obs || undefined);
   };
   const escolher = (p: DadosPergunta, v: string) => {
     const r = resposta(p);
@@ -125,12 +132,19 @@ export function Perguntas({ quem, perguntas, mensagem, respondidas, recusada, ao
 
   const fechada = recusada ?? enviado?.recusada;
   const textos = respondidas ?? enviado?.textos;
+  const obsFinal = (observacoesRespondidas ?? enviado?.observacoes)?.trim();
   if (fechada || textos) {
     return (
       <div className="nc-cartao nc-perguntas">
         <div className="nc-perg-cab">{fechada ? <><X size={14} /> <b>{fechada}</b></> : <><Check size={14} className="nc-ok" /> <b>Respondido</b></>}</div>
         <dl className="nc-resumo travado">
           {perguntas.map((p, i) => <div key={p.id}><dt>{p.pergunta}</dt>{!fechada && <dd>{textos?.[i] || <i>sem resposta</i>}</dd>}</div>)}
+          {!fechada && obsFinal && (
+            <div>
+              <dt>Outras observações</dt>
+              <dd className="nc-resumo-obs">{obsFinal}</dd>
+            </div>
+          )}
         </dl>
       </div>
     );
@@ -216,6 +230,26 @@ export function Perguntas({ quem, perguntas, mensagem, respondidas, recusada, ao
                 </div>
               ))}
             </dl>
+            {comObservacoes && (
+              <div className="nc-observacoes">
+                <label htmlFor={obsId}>Outras observações</label>
+                <textarea
+                  id={obsId}
+                  className="nc-campo"
+                  rows={2}
+                  value={observacoes}
+                  placeholder="Outras observações (opcional) — Ctrl+Enter envia"
+                  onChange={(e) => setObservacoes(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing) {
+                      if (faltam.length > 0) return;
+                      e.preventDefault();
+                      enviar();
+                    }
+                  }}
+                />
+              </div>
+            )}
           </section>
         )}
       </div>

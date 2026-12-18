@@ -49,7 +49,7 @@ function descreverRota(r: Rota): string {
     case "pastas": return `árvore da pasta ${r.raiz}`;
     case "site": return `site ${r.url}`;
     case "conversa": return `conversa ${r.id}`;
-    case "chat": return "chat dos agentes";
+    case "chat": return "Swarm";
     default: return r.v;
   }
 }

@@ -31,15 +31,20 @@ export function Pergunta({ e, i, mandar }: {
   const varias = s.perguntas?.length ? s.perguntas : null;
   const perguntas = (varias ?? [s]).map(dePergunta);
   const r = e.resposta;
+  const rObj = r != null && typeof r === "object" && !Array.isArray(r) ? (r as { respostas?: unknown; observacoes?: unknown }) : null;
   const respondidas = r == null ? undefined
-    : varias ? (Array.isArray(r) ? r.map(String) : [String(r)])
+    : varias ? (Array.isArray(r) ? r.map(String) : Array.isArray(rObj?.respostas) ? rObj.respostas.map(String) : [String(r)])
     : [Array.isArray(r) ? r.join(", ") : String(r)];
-  const responder = (dadas: Dada[]) => {
+  const observacoesRespondidas = typeof rObj?.observacoes === "string" && rObj.observacoes.trim() ? rObj.observacoes : undefined;
+  const responder = (dadas: Dada[], observacoes?: string) => {
     const [d] = dadas;
-    const valor = varias ? dadas.map((x) => x.texto) : s.multipla && s.opcoes?.length ? [...d.marcadas, ...(d.escrito.trim() ? [d.escrito.trim()] : [])] : d.texto;
+    const obs = observacoes?.trim();
+    const valor = varias
+      ? (obs ? { respostas: dadas.map((x) => x.texto), observacoes: obs } : dadas.map((x) => x.texto))
+      : s.multipla && s.opcoes?.length ? [...d.marcadas, ...(d.escrito.trim() ? [d.escrito.trim()] : [])] : d.texto;
     mandar({ op: "responder", evento: i, valor });
   };
-  return <div className="cv-componente"><Perguntas quem={nomeAgente(e.agente)} perguntas={perguntas} respondidas={respondidas} aoEnviar={responder} /></div>;
+  return <div className="cv-componente"><Perguntas quem={nomeAgente(e.agente)} perguntas={perguntas} respondidas={respondidas} observacoes={observacoesRespondidas} comObservacoes aoEnviar={responder} /></div>;
 }
 
 // ---------- as perguntas nativas ----------

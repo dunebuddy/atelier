@@ -15,6 +15,7 @@ import type { SecaoConfig } from "./components/Configuracoes";
 import { abrirTerminal, rotaTerminal, definirInfoWorkspace, definirPastaDoWorkspace, EscolherAgente } from "./components/Terminal";
 import { ComandoAgente, descreverTela, PedidoTela } from "./components/Comando";
 import { ConversasFechadas } from "./components/conversa/ConversaFechada";
+import { notificarAbaConversaFechada } from "./components/conversa/daConversa";
 import { AvisoAtualizacao } from "./components/Atualizacao";
 import { CapturaGlobal } from "./components/Captura";
 import { DitadoGlobal } from "./components/Ditado";
@@ -73,7 +74,7 @@ function rotuloSimples(r: Rota): string {
     case "pastas": return r.titulo ?? "pastas";
     case "site": return r.titulo ?? r.url;
     case "conversa": return "Conversa";
-    case "chat": return "Chat";
+    case "chat": return "Swarm";
     case "dados": return r.titulo;
     default: return r.v;
   }
@@ -548,7 +549,20 @@ export default function App() {
         setWs((w) => (w ? W.abrir(w, d.item ? W.chaveItem(d.item.id) : W.GERAL, d.item ? { titulo: d.item.titulo || "Sem título" } : undefined) : w));
         return;
       case "fechar_workspace":
-        setWs((w) => (w ? W.fechar(w, d.item ? W.chaveItem(d.item.id) : w.ativo) : w));
+        setWs((w) => {
+          if (!w) return w;
+          const k = d.item ? W.chaveItem(d.item.id) : w.ativo;
+          const prox = W.fechar(w, k);
+          if (prox !== w && w.estados[k]) {
+            for (const m of w.estados[k].metades) {
+              for (const j of m.janelas) {
+                const r = P.rotaDe(j);
+                if (r.v === "conversa") notificarAbaConversaFechada(j.id, r.id);
+              }
+            }
+          }
+          return prox;
+        });
         return;
       case "visao_geral": setVerWs(true); return;
       case "renomear_workspace":
@@ -904,7 +918,19 @@ export default function App() {
           <SeletorWorkspace
             ws={ws}
             trocar={(k) => setWs((w) => (w ? W.abrir(w, k) : w))}
-            fechar={(k) => setWs((w) => (w ? W.fechar(w, k) : w))}
+            fechar={(k) => setWs((w) => {
+              if (!w) return w;
+              const prox = W.fechar(w, k);
+              if (prox !== w && w.estados[k]) {
+                for (const m of w.estados[k].metades) {
+                  for (const j of m.janelas) {
+                    const r = P.rotaDe(j);
+                    if (r.v === "conversa") notificarAbaConversaFechada(j.id, r.id);
+                  }
+                }
+              }
+              return prox;
+            })}
             esquecer={(k) => setWs((w) => (w ? W.esquecer(w, k) : w))}
             renomear={(k, n) => setWs((w) => (w ? W.renomear(w, k, n) : w))}
             arquivar={arquivarWs}
@@ -984,7 +1010,19 @@ export default function App() {
           ws={ws}
           aoEscolher={(k) => { setWs((w) => (w ? W.abrir(w, k) : w)); setVerWs(false); }}
           aoFechar={() => setVerWs(false)}
-          fecharWs={(k) => setWs((w) => (w ? W.fechar(w, k) : w))}
+          fecharWs={(k) => setWs((w) => {
+            if (!w) return w;
+            const prox = W.fechar(w, k);
+            if (prox !== w && w.estados[k]) {
+              for (const m of w.estados[k].metades) {
+                for (const j of m.janelas) {
+                  const r = P.rotaDe(j);
+                  if (r.v === "conversa") notificarAbaConversaFechada(j.id, r.id);
+                }
+              }
+            }
+            return prox;
+          })}
           renomear={(k, n) => setWs((w) => (w ? W.renomear(w, k, n) : w))}
           arquivar={arquivarWs}
           desarquivar={(k) => setWs((w) => (w ? W.desarquivar(w, k) : w))}

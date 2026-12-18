@@ -7,11 +7,11 @@ import { createContext, Fragment, lazy, memo, Suspense, useCallback, useContext,
 import {
   Hand, Archive, Columns2, ExternalLink, ArrowDown, ArrowDownToLine, ArrowRight, Folder, FolderOpen, Hash, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, Clock, Copy, Download, FileDiff, FileText, GitBranch,
   Globe, Hammer, History, Hourglass, Image as IconeImagem, ListChecks, Loader2, Maximize2, MessageSquare, MessageSquarePlus, MessagesSquare, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
-  PanelRight, PanelRightDashed, Paperclip, AtSign, Slash, Package, Power, Puzzle, Plug, Pencil, RotateCw, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Undo2, Wrench,
+  PanelRight, PanelRightDashed, Paperclip, AtSign, Slash, Package, Power, Puzzle, Plug, Pencil, Reply, RotateCw, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Undo2, Wrench,
   X, Zap, Waypoints } from "lucide-react";
 import { BASE, urlDaMiniatura, urlDoArquivo } from "../../api";
 import { Popover, usePopover } from "../Popover";
-import { verImagem } from "../VerImagem";
+import { verImagem, type ImagemVista } from "../VerImagem";
 import { McpLogin, type EvMcpLogin } from "./McpLogin";
 import { Formulario, Pergunta } from "./Formulario";
 import { Copiar } from "./componentes/Copiar";
@@ -41,7 +41,7 @@ import { GrupoRecolhido } from "./GrupoRecolhido";
 import { Indicador, Pendente, PendenciasDaConversa, resumoDe, usePendencias, type Pendencia } from "./Pendencias";
 import { marcarPendencias } from "../../agentes";
 import { SeletorModelo, SeletorOpcao, type EstadoOpcoes, type OpcaoModo } from "./Seletores";
-import { CartaoChamado, type Chamado, Publicada } from "../chat/CartaoChamado";
+import { CartaoChamado, type Chamado, Publicada, SemMensagem, calado } from "../chat/CartaoChamado";
 import { CartaoAjuda } from "../chat/CartaoAjuda";
 import { irAoCanal, useAgenteDaConversa } from "../chat/estado";
 import { Ficha } from "../chat/Ficha";
@@ -49,6 +49,10 @@ import { Papel } from "../chat/Papel";
 import { TextoDoChat } from "../chat/TextoDoChat";
 import "./conversa.css";
 import { menuDe } from "../../menuContexto";
+import {
+  guardarReferencias, juntarReferencia, lerReferenciasGuardadas, OrigemMensagemContext, primeiraLinha,
+  ReferenciaContext, rotuloAutorReferencia, selecaoDentroDe, tituloReferencia, type Referencia,
+} from "./referencias";
 
 // o desenhista do `mostrar`: só carrega quando aparece um
 const Programa = lazy(() => import("./componentes/Programa"));
@@ -72,6 +76,8 @@ export interface Ev {
   /** a mensagem foi empurrada (Ctrl+Enter, "enviar agora") e interrompeu o agente: quantas da fila ela junta */
   empurrada?: number;
   anexos?: { nome?: string; tipo?: string; caminho?: string; tamanho?: number; linhas?: number }[];
+  /** referências citadas pelo usuário ao responder mensagens, trechos ou imagens (#81) */
+  referencias?: Referencia[];
   // ferramenta
   id?: string; titulo?: string; kind?: string; status?: string; nome?: string; entrada?: string; saida?: string;
   /** o texto era maior do que o que o evento guarda: o núcleo tem o inteiro */
@@ -140,7 +146,7 @@ interface InfoConversa { id: number; item_id: number | null; titulo: string; age
 interface Meta { conversa: InfoConversa; estado: Estado; trabalhando: boolean; iniciando: boolean; fila: NaFila[]; sugestao?: string | null; equipe?: Trabalho[]; pendencias?: Pendencia[] }
 const SEM_PENDENCIAS: Pendencia[] = [];
 /** Uma mensagem que espera a vez. `oculto`: é do atelier, não de quem escreve. */
-interface NaFila { id: number; texto: string; anexos?: Anexo[]; oculto?: boolean; /** relatos da equipe: não aparecem na fila */ retorno?: unknown }
+interface NaFila { id: number; texto: string; anexos?: Anexo[]; referencias?: Referencia[]; oculto?: boolean; /** relatos da equipe: não aparecem na fila */ retorno?: unknown }
 /** O que a conversa avisa fora do fio: o fim de um turno, ou a mensagem que saiu da fila para edição. */
 interface AvisoWs { op: string; motivo?: string; /** o turno era de um chamado do chat */ chamado?: boolean; quem?: string; mensagem?: NaFila }
 
@@ -191,6 +197,8 @@ export const apiConversa = {
   mudar: (id: number, d: Partial<{ titulo: string; arquivada: boolean; yolo: boolean; item_id: number | null }>) => req("PATCH", `/conversas/${id}`, d),
   /** tira o agente da memória agora, mesmo trabalhando (a conversa fica) */
   encerrar: (id: number) => req("POST", `/conversas/${id}/encerrar`),
+  /** avisa o núcleo que o usuário fechou explicitamente a aba desta conversa */
+  abaFechada: (id: number) => fetch(`${BASE}/conversas/${id}/aba-fechada`, { method: "POST", keepalive: true }).catch(() => {}),
   apagar: (id: number) => req("DELETE", `/conversas/${id}`),
   /** para uma tarefa da equipe, ou responde o pedido de permissão dela */
   mudancas: (id: number, tarefa: number) => req<MudancaDaTarefa[]>("GET", `/conversas/${id}/tarefas/${tarefa}`),
@@ -484,7 +492,7 @@ function Mais({ meta, renomear, sair, mandar }: { meta: Meta; renomear: () => vo
       {aberto && (
         <div className="cv-pop">
           {item(Pencil, "Renomear", renomear)}
-          {noChat && item(MessagesSquare, "Papel no chat", () => setPapel(true), noChat.papel ?? "sem papel")}
+          {noChat && item(MessagesSquare, "Papel no Swarm", () => setPapel(true), noChat.papel ?? "sem papel")}
           {item(Zap, c.yolo ? "Desligar o YOLO" : "Ligar o YOLO", () => apiConversa.mudar(c.id, { yolo: !c.yolo }).catch(falhou),
             c.yolo ? "o agente passa a pedir licença antes de agir" : "o agente roda tudo sem pedir licença")}
           {item(RotateCw, "Reiniciar sessão", () => reiniciarSessao(mandar, meta.trabalhando), "abre o agente de novo; a conversa continua")}
@@ -509,32 +517,51 @@ const Pedido = createContext<{ evento: number; vez: number } | null>(null);
 /** Abre o que uma tarefa da equipe mudou num arquivo. */
 const VerArquivo = createContext<(tarefa: number, arquivo: string) => void>(() => {});
 
-/** Todas as imagens da conversa, na ordem (o visualizador passa por elas com ← →). */
-const ImagensDaConversa = createContext<string[]>([]);
+interface MetaImagem { caminho: string; evento?: number; autor?: string; hora?: string; nome?: string }
 
-function imagensDe(eventos: Ev[]) {
-  const l: string[] = [];
-  for (const e of eventos) {
-    if (e?.tipo === "imagem" && e.caminho) l.push(e.caminho);
-    for (const c of e?.imagens ?? []) l.push(c);
-  }
-  return [...new Set(l)];
+/** Todas as imagens da conversa, na ordem (o visualizador passa por elas com ← →). */
+const ImagensDaConversa = createContext<MetaImagem[]>([]);
+
+function imagensDe(eventos: Ev[]): MetaImagem[] {
+  const vistas = new Set<string>();
+  const l: MetaImagem[] = [];
+  const por = (caminho: string, evento: number, autor?: string, hora?: string) => {
+    if (vistas.has(caminho)) return;
+    vistas.add(caminho);
+    l.push({ caminho, evento, autor, hora });
+  };
+  eventos.forEach((e, i) => {
+    if (e?.tipo === "imagem" && e.caminho) por(e.caminho, i, e.agente, e.hora);
+    for (const c of e?.imagens ?? []) por(c, i, e.agente, e.hora);
+  });
+  return l;
 }
 
 type AnexoDito = NonNullable<Ev["anexos"]>[number];
 const ehImagem = (a: AnexoDito) => a.tipo === "imagem" || /\.(png|jpe?g|gif|webp|svg|bmp|avif)$/i.test(a.caminho ?? "");
 /** Abre um anexo: a imagem no visualizador (← → passam pelas outras de `juntos`), o resto numa aba. */
-function abrirAnexo(a: AnexoDito, juntos: AnexoDito[]) {
+function abrirAnexo(a: AnexoDito, juntos: (AnexoDito & { i?: number; hora?: string })[], responder?: (r: Referencia) => void, evento?: number, hora?: string) {
   if (!a.caminho) return;
-  if (ehImagem(a)) abrirImagem(a.caminho, [...new Set(juntos.filter((x) => x.caminho && ehImagem(x)).map((x) => x.caminho!))]);
-  else abrirArquivo(a.caminho);
+  if (ehImagem(a)) {
+    const vistas = new Set<string>();
+    const lista: MetaImagem[] = [];
+    for (const x of juntos) {
+      if (!x.caminho || !ehImagem(x) || vistas.has(x.caminho)) continue;
+      vistas.add(x.caminho);
+      lista.push({ caminho: x.caminho, nome: x.nome, evento: x.i ?? evento, autor: "usuario", hora: x.hora ?? hora });
+    }
+    abrirImagem(a.caminho, lista.length ? lista : [{ caminho: a.caminho, nome: a.nome, evento, autor: "usuario", hora }], responder);
+  } else abrirArquivo(a.caminho);
 }
 /** A figurinha de uma imagem, do tamanho de um ícone. Com o mouse em cima do que está em volta (o botão), a prévia abre
- *  junto do ponteiro. */
+ *  junto do ponteiro. Se o arquivo não existir mais no disco, cai para um ícone sem quebrar. */
 function Figurinha({ mini, previa }: { mini: string; previa: string }) {
   const eu = useRef<HTMLImageElement>(null);
   const [onde, setOnde] = useState<{ x: number; y: number } | null>(null);
+  const [erro, setErro] = useState(false);
+  useEffect(() => { setErro(false); }, [mini]);
   useEffect(() => {
+    if (erro) return;
     const alvo = eu.current?.parentElement;
     if (!alvo) return;
     const mexeu = (e: PointerEvent) => setOnde({ x: e.clientX, y: e.clientY });
@@ -542,12 +569,13 @@ function Figurinha({ mini, previa }: { mini: string; previa: string }) {
     alvo.addEventListener("pointermove", mexeu);
     for (const n of ["pointerleave", "pointerdown"]) alvo.addEventListener(n, saiu);
     return () => { alvo.removeEventListener("pointermove", mexeu); for (const n of ["pointerleave", "pointerdown"]) alvo.removeEventListener(n, saiu); };
-  }, []);
+  }, [erro]);
+  if (erro) return <IconeImagem size={12} className="cv-figurinha-fallback" />;
   // abre para o lado em que há mais espaço, sem ficar debaixo do ponteiro
   const direita = onde && onde.x > window.innerWidth / 2, baixo = onde && onde.y > window.innerHeight / 2;
   return (
     <>
-      <img ref={eu} className="cv-figurinha" src={mini} alt="" loading="lazy" decoding="async" />
+      <img ref={eu} className="cv-figurinha" src={mini} alt="" loading="lazy" decoding="async" onError={() => { setErro(true); setOnde(null); }} />
       {onde && createPortal(
         <img className="cv-previa" src={previa} alt="" style={{
           ...(direita ? { right: window.innerWidth - onde.x + 14 } : { left: onde.x + 14 }),
@@ -564,31 +592,101 @@ function resumoAnexo(a: { tamanho?: number; linhas?: number }) {
 }
 
 /** O que o Paulo mandou com uma mensagem: figurinha (ou ícone) e nome; clicar abre. */
-function AnexoDaMensagem({ a, juntos }: { a: AnexoDito; juntos: AnexoDito[] }) {
+function AnexoDaMensagem({ a, juntos, evento, hora: horaEv }: { a: AnexoDito; juntos: AnexoDito[]; evento?: number; hora?: string }) {
+  const refAcoes = useContext(ReferenciaContext);
   const meta = resumoAnexo(a);
   if (!a.caminho) {
     return <span className="cv-chip" title={a.tipo === "imagem" ? "Colada antes de o atelier guardar uma cópia: não há o que abrir" : undefined}><Paperclip size={11} /> {a.nome}</span>;
   }
-  return <button className="cv-chip cv-chip-abre" onClick={() => abrirAnexo(a, juntos)} title={ehImagem(a) ? undefined : `Abrir ${a.caminho}`}>
-    {ehImagem(a) ? <Figurinha mini={urlDaMiniatura(a.caminho, 120)} previa={urlDaMiniatura(a.caminho, 720)} /> : <FileText size={12} />}
-    <span>{a.nome ?? nomeDoArquivo(a.caminho)}</span>
+  const img = ehImagem(a);
+  const nome = a.nome ?? nomeDoArquivo(a.caminho);
+  const responderImagem = () => refAcoes?.adicionar({ tipo: "imagem", evento, autor: "usuario", hora: horaEv, caminho: a.caminho, nome });
+  if (img && refAcoes) {
+    return (
+      <span
+        className="cv-chip cv-chip-abre cv-chip-img"
+        data-ref-imagem={a.caminho}
+        onContextMenu={menuDe(() => [
+          { rotulo: "Responder a isto", icone: <Reply size={14} />, ao: responderImagem },
+          { rotulo: "Abrir imagem", icone: <Maximize2 size={14} />, ao: () => abrirAnexo(a, juntos, refAcoes.adicionar, evento, horaEv) },
+        ])}
+      >
+        <button className="cv-chip-ver" onClick={() => abrirAnexo(a, juntos, refAcoes.adicionar, evento, horaEv)}>
+          <Figurinha mini={urlDaMiniatura(a.caminho, 120)} previa={urlDaMiniatura(a.caminho, 720)} />
+          <span>{nome}</span>
+          {meta && <span className="cv-chip-meta">{meta}</span>}
+        </button>
+        <button className="cv-chip-resp" title="Responder a isto" onMouseDown={(e) => e.preventDefault()} onClick={(e) => { e.stopPropagation(); responderImagem(); }}>
+          <Reply size={11} />
+        </button>
+      </span>
+    );
+  }
+  return <button className="cv-chip cv-chip-abre" onClick={() => abrirAnexo(a, juntos, refAcoes?.adicionar, evento, horaEv)} title={img ? undefined : `Abrir ${a.caminho}`}>
+    {img ? <Figurinha mini={urlDaMiniatura(a.caminho, 120)} previa={urlDaMiniatura(a.caminho, 720)} /> : <FileText size={12} />}
+    <span>{nome}</span>
     {meta && <span className="cv-chip-meta">{meta}</span>}
   </button>;
 }
 
-const abrirImagem = (c: string, l: string[]) => verImagem(l.map((x) => ({ src: urlDoArquivo(x), nome: nomeDoArquivo(x) })), l.indexOf(c));
+const abrirImagem = (c: string, l: (string | MetaImagem)[], adicionarRef?: (r: Referencia) => void) => {
+  const itens: ImagemVista[] = l.map((x) => {
+    const m: MetaImagem = typeof x === "string" ? { caminho: x } : x;
+    const nome = m.nome ?? nomeDoArquivo(m.caminho);
+    return {
+      src: urlDoArquivo(m.caminho),
+      nome,
+      responder: adicionarRef ? () => adicionarRef({ tipo: "imagem", evento: m.evento, autor: m.autor, hora: m.hora, caminho: m.caminho, nome }) : undefined,
+    };
+  });
+  const idx = l.findIndex((x) => (typeof x === "string" ? x : x.caminho) === c);
+  verImagem(itens, idx >= 0 ? idx : 0);
+};
 
-/** Miniaturas: clicar abre grande no visualizador do atelier. */
-function Miniaturas({ lista }: { lista: string[] }) {
+/** Miniaturas: clicar abre grande no visualizador do atelier; hover ou botão direito permitem "Responder a isto". */
+function Miniaturas({ lista, evento, autor, hora: horaEv }: { lista: string[]; evento?: number; autor?: string; hora?: string }) {
   const todas = useContext(ImagensDaConversa);
+  const refAcoes = useContext(ReferenciaContext);
   if (!lista.length) return null;
-  const abrir = (c: string) => abrirImagem(c, todas.includes(c) ? todas : lista);
+  const metaDe = (c: string): MetaImagem => todas.find((x) => x.caminho === c) ?? { caminho: c, evento, autor, hora: horaEv };
+  const abrir = (c: string) => abrirImagem(c, todas.some((x) => x.caminho === c) ? todas : lista.map(metaDe), refAcoes?.adicionar);
+  const responder = (c: string) => {
+    const m = metaDe(c);
+    refAcoes?.adicionar({
+      tipo: "imagem",
+      evento: evento ?? m.evento,
+      autor: autor ?? m.autor,
+      hora: horaEv ?? m.hora,
+      caminho: c,
+      nome: m.nome ?? nomeDoArquivo(c),
+    });
+  };
   return (
     <div className="cv-imagens">
       {lista.map((c) => (
-        <button key={c} className="cv-miniatura" onClick={() => abrir(c)} title="Abrir a imagem">
-          <img src={urlDaMiniatura(c, 360)} alt="" loading="lazy" decoding="async" />
-        </button>
+        <div key={c} className="cv-miniatura-wrap" data-ref-imagem={c}>
+          <button
+            className="cv-miniatura"
+            onClick={() => abrir(c)}
+            title="Abrir a imagem"
+            onContextMenu={menuDe(() => [
+              refAcoes && { rotulo: "Responder a isto", icone: <Reply size={14} />, ao: () => responder(c) },
+            ])}
+          >
+            <img src={urlDaMiniatura(c, 360)} alt="" loading="lazy" decoding="async" />
+          </button>
+          {refAcoes && (
+            <button
+              type="button"
+              className="cv-miniatura-resp"
+              title="Responder a isto"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={(e) => { e.stopPropagation(); responder(c); }}
+            >
+              <Reply size={12} /> <span>Responder</span>
+            </button>
+          )}
+        </div>
       ))}
     </div>
   );
@@ -597,7 +695,8 @@ function Miniaturas({ lista }: { lista: string[] }) {
 const GRADE = { largura: 72, altura: 58, vao: 6, folga: 3 };
 /** Todas as imagens da conversa, na lateral. Lista virtual: só as fileiras à vista (e umas de folga) existem na tela; as
  *  outras entram ao rolar. Quem rola é o corpo da seção (`.cvs-corpo`). */
-function GradeDeImagens({ lista }: { lista: string[] }) {
+function GradeDeImagens({ lista }: { lista: MetaImagem[] }) {
+  const refAcoes = useContext(ReferenciaContext);
   const caixa = useRef<HTMLDivElement>(null);
   const [v, setV] = useState({ colunas: 3, de: 0, ate: 8 });
   const passo = GRADE.altura + GRADE.vao;
@@ -622,13 +721,34 @@ function GradeDeImagens({ lista }: { lista: string[] }) {
   const fileiras = Math.ceil(lista.length / v.colunas);
   // a lista pode ter encolhido desde a última medida
   const de = Math.min(v.de, Math.max(0, fileiras - 1));
+  const responder = (m: MetaImagem) => refAcoes?.adicionar({ tipo: "imagem", evento: m.evento, autor: m.autor, hora: m.hora, caminho: m.caminho, nome: m.nome ?? nomeDoArquivo(m.caminho) });
   return (
     <div ref={caixa} className="cv-grade" style={{ height: fileiras * passo - GRADE.vao }}>
       <div className="cv-grade-vista" style={{ top: de * passo, gridTemplateColumns: `repeat(${v.colunas}, minmax(0, 1fr))`, gridAutoRows: GRADE.altura, gap: GRADE.vao }}>
-        {lista.slice(de * v.colunas, v.ate * v.colunas).map((c) => (
-          <button key={c} className="cv-miniatura" onClick={() => abrirImagem(c, [...lista].reverse())} title="Abrir a imagem">
-            <img src={urlDaMiniatura(c, 120)} alt="" decoding="async" />
-          </button>
+        {lista.slice(de * v.colunas, v.ate * v.colunas).map((m) => (
+          <div key={m.caminho} className="cv-miniatura-wrap">
+            <button
+              className="cv-miniatura"
+              onClick={() => abrirImagem(m.caminho, [...lista].reverse(), refAcoes?.adicionar)}
+              title="Abrir a imagem"
+              onContextMenu={menuDe(() => [
+                refAcoes && { rotulo: "Responder a isto", icone: <Reply size={14} />, ao: () => responder(m) },
+              ])}
+            >
+              <img src={urlDaMiniatura(m.caminho, 120)} alt="" decoding="async" />
+            </button>
+            {refAcoes && (
+              <button
+                type="button"
+                className="cv-miniatura-resp compacto"
+                title="Responder a isto"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={(e) => { e.stopPropagation(); responder(m); }}
+              >
+                <Reply size={11} />
+              </button>
+            )}
+          </div>
         ))}
       </div>
     </div>
@@ -1014,7 +1134,64 @@ function agrupar(eventos: Ev[], inicial: string, pais: Set<string>): Grupo[] {
   return grupos;
 }
 
+/** Etiquetas de referência dentro do balão de uma mensagem enviada: clicar leva ao original no chat;
+ *  se o original sumiu, continua mostrando a cópia preservada (ou abre a imagem) sem quebrar. */
+function ReferenciasNoBalao({ lista }: { lista: Referencia[] }) {
+  const refAcoes = useContext(ReferenciaContext);
+  const [aberta, setAberta] = useState<number | null>(null);
+  if (!lista.length) return null;
+  const clicar = (r: Referencia, k: number) => {
+    if (refAcoes?.irPara(r)) {
+      setAberta(null);
+      return;
+    }
+    if (r.tipo === "imagem" && r.caminho) {
+      const src = /^https?:|^data:|^blob:/.test(r.caminho) ? r.caminho : urlDoArquivo(r.caminho);
+      verImagem([{ src, nome: r.nome ?? nomeDoArquivo(r.caminho), responder: refAcoes ? () => refAcoes.adicionar(r) : undefined }], 0);
+      return;
+    }
+    setAberta((a) => (a === k ? null : k));
+  };
+  const imgUrl = (c: string) => (/^https?:|^data:|^blob:/.test(c) ? { mini: c, previa: c } : { mini: urlDaMiniatura(c, 120), previa: urlDaMiniatura(c, 720) });
+  return (
+    <div className="cv-refs-balao">
+      {lista.map((r, k) => {
+        const quem = rotuloAutorReferencia(r.autor);
+        const rotulo = r.tipo === "imagem"
+          ? (r.nome ?? (r.caminho ? nomeDoArquivo(r.caminho) : "Imagem"))
+          : (primeiraLinha(r.texto, 68) || r.nome || "Mensagem");
+        const u = r.tipo === "imagem" && r.caminho ? imgUrl(r.caminho) : null;
+        return (
+          <Fragment key={k}>
+            <button
+              type="button"
+              className={`cv-ref-chip cv-ref-msg${aberta === k ? " aberta" : ""}`}
+              title={tituloReferencia(r)}
+              onClick={() => clicar(r, k)}
+            >
+              {u ? <Figurinha mini={u.mini} previa={u.previa} /> : r.tipo === "imagem" ? <IconeImagem size={12} /> : <Reply size={11} className="cv-ref-ic" />}
+              {quem && <span className="cv-ref-autor">{quem}</span>}
+              <span className="cv-ref-texto">{rotulo}</span>
+            </button>
+            {aberta === k && r.texto && (
+              <div className="cv-ref-copia">
+                <div className="cv-ref-copia-cab">
+                  <span>{quem ? `${quem}${r.hora ? ` · ${hora(r.hora)}` : ""}` : hora(r.hora)}</span>
+                  <span className="cv-fraco">original não está mais na conversa</span>
+                </div>
+                <div className="cv-ref-copia-texto">{r.texto}</div>
+              </div>
+            )}
+          </Fragment>
+        );
+      })}
+    </div>
+  );
+}
+
 function MsgUsuario({ e, i, reusar, mandar, eventos }: { e: Ev; i: number; reusar: (t: string) => void; mandar: (d: Record<string, unknown>) => void; eventos: Ev[] }) {
+  const refAcoes = useContext(ReferenciaContext);
+  const raiz = useRef<HTMLDivElement>(null);
   const [editando, setEditando] = useState<string | null>(null);
   const caixa = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
@@ -1048,31 +1225,69 @@ function MsgUsuario({ e, i, reusar, mandar, eventos }: { e: Ev; i: number; reusa
     );
   }
   const temTexto = !!e.texto?.trim();
+  const temRefs = !!e.referencias?.length;
+  const temBalao = temTexto || temRefs;
   const aHora = <time className="cv-hora" dateTime={e.hora}>{hora(e.hora)}</time>;
   const anexos = !!e.anexos?.length && (
     <div className="cv-anexos cv-anexos-msg">
-      {e.anexos.map((a, k) => <AnexoDaMensagem key={k} a={a} juntos={e.anexos!} />)}
-      {!temTexto && aHora}
+      {e.anexos.map((a, k) => <AnexoDaMensagem key={k} a={a} juntos={e.anexos!} evento={i} hora={e.hora} />)}
+      {!temBalao && aHora}
     </div>
   );
   const copiarDita = () => navigator.clipboard.writeText(e.texto ?? "").then(() => avisar("Copiado."));
+  const responderInteira = () => {
+    if (!refAcoes) return;
+    if (temTexto) {
+      refAcoes.adicionar({ tipo: "mensagem", evento: i, autor: "usuario", hora: e.hora, texto: e.texto });
+      return;
+    }
+    const primeiraImg = e.anexos?.find((a) => a.caminho && ehImagem(a));
+    if (primeiraImg?.caminho) {
+      refAcoes.adicionar({ tipo: "imagem", evento: i, autor: "usuario", hora: e.hora, caminho: primeiraImg.caminho, nome: primeiraImg.nome ?? nomeDoArquivo(primeiraImg.caminho) });
+    }
+  };
+  const responderTrecho = (trecho: string) => {
+    refAcoes?.adicionar({ tipo: "trecho", evento: i, autor: "usuario", hora: e.hora, texto: trecho });
+    window.getSelection()?.removeAllRanges();
+  };
+  const responderHover = () => {
+    const sel = selecaoDentroDe(raiz.current);
+    if (sel) responderTrecho(sel);
+    else responderInteira();
+  };
+  const podeResponder = !!refAcoes && (temTexto || !!e.anexos?.some((a) => a.caminho && ehImagem(a)));
   return (
-    <div className="cv-msg cv-usuario" onContextMenu={menuDe(() => [
-      { rotulo: "Editar e reenviar", icone: <Pencil size={14} />, ao: () => setEditando(e.texto ?? "") },
-      { rotulo: "Copiar para a caixa de escrever", icone: <ArrowDownToLine size={14} />, ao: () => reusar(e.texto ?? "") },
-      { rotulo: "Copiar a mensagem", icone: <Copy size={14} />, ao: copiarDita },
-    ])}>
+    <div
+      ref={raiz}
+      className="cv-msg cv-usuario"
+      data-ref-evento={i}
+      data-ref-autor="usuario"
+      data-ref-hora={e.hora ?? ""}
+      onContextMenu={menuDe(() => {
+        const sel = selecaoDentroDe(raiz.current);
+        return [
+          refAcoes && !!sel && { rotulo: "Responder ao trecho selecionado", icone: <Reply size={14} />, ao: () => responderTrecho(sel) },
+          podeResponder && { rotulo: sel ? "Responder à mensagem inteira" : "Responder a isto", icone: <Reply size={14} />, ao: responderInteira },
+          { rotulo: "Editar e reenviar", icone: <Pencil size={14} />, ao: () => setEditando(e.texto ?? "") },
+          { rotulo: "Copiar para a caixa de escrever", icone: <ArrowDownToLine size={14} />, ao: () => reusar(e.texto ?? "") },
+          { rotulo: "Copiar a mensagem", icone: <Copy size={14} />, ao: copiarDita },
+        ];
+      })}
+    >
       <div className="cv-linha-balao">
         <div className="cv-acoes-msg">
+          {podeResponder && <button title="Responder a isto" onMouseDown={(ev) => ev.preventDefault()} onClick={responderHover}><Reply size={12} /></button>}
           <button title="Editar aqui e reenviar (o que veio depois sai)" onClick={() => setEditando(e.texto ?? "")}><Pencil size={12} /></button>
           <button title="Copiar para a caixa de escrever" onClick={() => reusar(e.texto ?? "")}><ArrowDownToLine size={12} /></button>
           <button title="Copiar" onClick={copiarDita}><Copy size={12} /></button>
         </div>
-        {temTexto ? <div className="cv-balao">
+        {temBalao ? <div className="cv-balao">
           {!!e.empurrada && <span className="cv-empurrada"><Zap size={11} /> {e.empurrada > 1 ? `Empurrada · ${e.empurrada} mensagens juntas` : "Empurrada"}</span>}
-          {e.texto}<span className="cv-hora-vao" aria-hidden />{aHora}</div> : anexos}
+          {temRefs && <ReferenciasNoBalao lista={e.referencias!} />}
+          {temTexto ? <>{e.texto}<span className="cv-hora-vao" aria-hidden /></> : <span className="cv-hora-vao" aria-hidden />}
+          {aHora}</div> : anexos}
       </div>
-      {temTexto && anexos}
+      {temBalao && anexos}
     </div>
   );
 }
@@ -1080,6 +1295,7 @@ function MsgUsuario({ e, i, reusar, mandar, eventos }: { e: Ev; i: number; reusa
 /** As mensagens. `memo`: trocar de aba ou escrever na caixa não redesenha a conversa inteira, só o que chega nela. */
 const Fio = memo(FioSolto);
 function FioSolto({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta; mandar: (d: Record<string, unknown>) => void; reusar: (t: string) => void }) {
+  const refAcoes = useContext(ReferenciaContext);
   const cwd = meta.conversa.cwd;
   const inicial = eventos.find((e) => e?.agente)?.agente ?? meta.conversa.agente;
   // subagentes: os passos de dentro saem do fio e vão para o cartão do subagente que os lançou
@@ -1129,7 +1345,8 @@ function FioSolto({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta
         else seq.forEach(({ e, i }) => partes.push(<ItemFerramenta key={i} e={e} i={i} cwd={cwd} />));
         // as imagens que essas ferramentas trouxeram ficam à vista (mesmo com os passos recolhidos)
         const imgs = [...new Set(seq.flatMap(({ e }) => e.imagens ?? []))];
-        if (imgs.length) partes.push(<Miniaturas key={`m${seq[0].i}`} lista={imgs} />);
+        const primeiraComImg = seq.find(({ e }) => e.imagens?.length);
+        if (imgs.length) partes.push(<Miniaturas key={`m${seq[0].i}`} lista={imgs} evento={primeiraComImg?.i ?? seq[0].i} autor={primeiraComImg?.e.agente ?? seq[0].e.agente} hora={primeiraComImg?.e.hora ?? seq[0].e.hora} />);
         k = f;
         continue;
       }
@@ -1194,14 +1411,30 @@ function FioSolto({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta
             </div>
           );
         }
-        const dito = g.itens.filter(({ e }) => e.tipo === "texto" && e.texto?.trim()).map(({ e }) => e.texto!.trim()).join("\n\n");
+        const textosBloco = g.itens.filter(({ e }) => e.tipo === "texto" && e.texto?.trim() && !(chamado && calado(e.texto)));
+        const dito = textosBloco.map(({ e }) => e.texto!.trim()).join("\n\n");
+        const primeiroTexto = textosBloco[0];
+        const responderBloco = (blocoEl?: Element | null) => {
+          if (!refAcoes || !dito) return;
+          const sel = blocoEl ? selecaoDentroDe(blocoEl) : "";
+          if (sel) {
+            refAcoes.adicionar({ tipo: "trecho", evento: primeiroTexto?.i ?? g.itens[0].i, autor: g.agente, hora: primeiroTexto?.e.hora ?? g.hora, texto: sel });
+            window.getSelection()?.removeAllRanges();
+          } else {
+            refAcoes.adicionar({ tipo: "mensagem", evento: primeiroTexto?.i ?? g.itens[0].i, autor: g.agente, hora: primeiroTexto?.e.hora ?? g.hora, texto: dito });
+          }
+        };
         // o botão direito na resposta: o que o alto e o rodapé dela já oferecem
         const acoesDoBloco = () => {
           const ate = prox && prox.t === "solto" ? prox.i : eventos.length;
           let u = -1;
           for (let x = g.itens[0].i; x >= 0; x--) if (abreTurno(eventos[x])) { u = x; break; }
           const voltam = fimDoTurno ? arquivosDoTurno(eventos, u + 1, ate, true) : [];
+          const blocoEl = document.querySelector(`[data-ref-bloco="${g.itens[0].i}"]`);
+          const sel = selecaoDentroDe(blocoEl);
           return [
+            refAcoes && !!sel && { rotulo: "Responder ao trecho selecionado", icone: <Reply size={14} />, ao: () => { refAcoes.adicionar({ tipo: "trecho", evento: primeiroTexto?.i ?? g.itens[0].i, autor: g.agente, hora: primeiroTexto?.e.hora ?? g.hora, texto: sel }); window.getSelection()?.removeAllRanges(); } },
+            refAcoes && !!dito && { rotulo: sel ? "Responder à resposta inteira" : "Responder a isto", icone: <Reply size={14} />, ao: () => refAcoes.adicionar({ tipo: "mensagem", evento: primeiroTexto?.i ?? g.itens[0].i, autor: g.agente, hora: primeiroTexto?.e.hora ?? g.hora, texto: dito }) },
             !!dito && { rotulo: "Copiar a resposta inteira", icone: <Copy size={14} />, ao: () => navigator.clipboard.writeText(dito).then(() => avisar("Copiado.")) },
             voltam.length > 0 && { rotulo: "Desfazer o que mudou nos arquivos", icone: <Undo2 size={14} />, ao: () => pedirDesfazer(mandar, voltam, u >= 0 ? { evento: u } : {}) },
             fimDoTurno && ate < eventos.length && { rotulo: "Voltar até aqui", icone: <History size={14} />, ao: () => voltarAte(mandar, eventos, ate - 1) },
@@ -1211,9 +1444,24 @@ function FioSolto({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta
         return (
           <Fragment key={`b${g.itens[0].i}`}>
           {separador}
-          <div className={`cv-bloco ag-${g.agente}`} onContextMenu={menuDe(acoesDoBloco)}>
+          <div className={`cv-bloco ag-${g.agente}`} data-ref-bloco={g.itens[0].i} onContextMenu={menuDe(acoesDoBloco)}>
             <div className="cv-autor"><Selo agente={g.agente} /> <b>{nomeDo(g.agente)}</b>
-              {dito && <Copiar className="cv-copiar-tudo" titulo="Copiar a resposta inteira" texto={() => dito} />}
+              {dito && (
+                <div className="cv-autor-acoes">
+                  {refAcoes && (
+                    <button
+                      type="button"
+                      className="cv-resp-bloco"
+                      title="Responder a isto"
+                      onMouseDown={(ev) => ev.preventDefault()}
+                      onClick={(ev) => responderBloco(ev.currentTarget.closest(".cv-bloco"))}
+                    >
+                      <Reply size={13} /> <span>Responder</span>
+                    </button>
+                  )}
+                  <Copiar className="cv-copiar-tudo" titulo="Copiar a resposta inteira" texto={() => dito} />
+                </div>
+              )}
             </div>
             {conteudo(g.itens, k === grupos.length - 1, !!chamado)}
             {fimDoTurno && chamado?.resposta && <Publicada canal={chamado.destino ?? chamado.canal} mensagem={chamado.resposta} />}
@@ -1274,10 +1522,50 @@ function TextoDoChamado({ texto }: { texto: string }) {
   </>;
 }
 
+function TextoAgente({ e, i, doChat }: { e: Ev; i: number; doChat: boolean }) {
+  const refAcoes = useContext(ReferenciaContext);
+  const caixa = useRef<HTMLDivElement>(null);
+  const texto = e.texto ?? "";
+  const autor = e.agente ?? "";
+  const origem = useMemo(() => ({ evento: i, autor, hora: e.hora }), [i, autor, e.hora]);
+  const responderTrecho = (trecho: string) => {
+    refAcoes?.adicionar({ tipo: "trecho", evento: i, autor, hora: e.hora, texto: trecho });
+    window.getSelection()?.removeAllRanges();
+  };
+  const responderInteira = () => {
+    if (!texto.trim()) return;
+    refAcoes?.adicionar({ tipo: "mensagem", evento: i, autor, hora: e.hora, texto });
+  };
+  return (
+    <OrigemMensagemContext.Provider value={origem}>
+      <div
+        ref={caixa}
+        className="cv-msg cv-agente-msg"
+        data-ref-evento={i}
+        data-ref-autor={autor}
+        data-ref-hora={e.hora ?? ""}
+        onContextMenu={menuDe(() => {
+          const sel = selecaoDentroDe(caixa.current);
+          return [
+            refAcoes && !!sel && { rotulo: "Responder ao trecho selecionado", icone: <Reply size={14} />, ao: () => responderTrecho(sel) },
+            refAcoes && !!texto.trim() && { rotulo: sel ? "Responder à mensagem inteira" : "Responder a isto", icone: <Reply size={14} />, ao: responderInteira },
+            !!texto.trim() && { rotulo: "Copiar a mensagem", icone: <Copy size={14} />, ao: () => navigator.clipboard.writeText(texto).then(() => avisar("Copiado.")) },
+          ];
+        })}
+      >
+        {doChat ? <TextoDoChamado texto={texto} /> : <Markdown texto={texto} />}
+      </div>
+    </OrigemMensagemContext.Provider>
+  );
+}
+
 function EventoDoBloco({ e, i, mandar, yolo, doChat, conversa }: { e: Ev; i: number; mandar: (d: Record<string, unknown>) => void; yolo: boolean; doChat: boolean; conversa: number }) {
   switch (e.tipo) {
-    case "texto": return <div className="cv-msg cv-agente-msg">{doChat ? <TextoDoChamado texto={e.texto ?? ""} /> : <Markdown texto={e.texto ?? ""} />}</div>;
-    case "imagem": return e.caminho ? <Miniaturas lista={[e.caminho]} /> : null;
+    case "texto":
+      // um chamado encerrado com `[nada a dizer]`: nada foi para o canal, e o texto cru não é uma resposta
+      if (doChat && calado(e.texto)) return <SemMensagem />;
+      return <TextoAgente e={e} i={i} doChat={doChat} />;
+    case "imagem": return e.caminho ? <div data-ref-evento={i} data-ref-autor={e.agente ?? ""} data-ref-hora={e.hora ?? ""}><Miniaturas lista={[e.caminho]} evento={i} autor={e.agente} hora={e.hora} /></div> : null;
     case "formulario": return <Pendente evento={i} ignorada={!!e.ignorada && e.resposta == null}><Formulario e={e} i={i} mandar={mandar} /></Pendente>;
     case "mcp_login": return <Pendente evento={i} ignorada={!!e.ignorada}><McpLogin e={e as EvMcpLogin} i={i} mandar={mandar} reiniciar={() => reiniciarSessao(mandar, false)} /></Pendente>;
     case "pensamento": return <Pensamento e={e} />;
@@ -1291,17 +1579,25 @@ function EventoDoBloco({ e, i, mandar, yolo, doChat, conversa }: { e: Ev; i: num
 
 const VEZ: Record<Tarefa["estado"], number> = { fazendo: 0, pendente: 1, feito: 2, cancelado: 2 };
 
+function itensValidos(itens: unknown): Tarefa[] {
+  if (!Array.isArray(itens)) return [];
+  return itens.filter(
+    (t): t is Tarefa =>
+      Boolean(t && typeof t === "object" && typeof (t as Tarefa).texto === "string" && (t as Tarefa).texto.trim().length > 0),
+  );
+}
+
 /** Em andamento no topo, depois as que faltam e as concluídas no fim; dentro de cada grupo vale a ordem do agente.
  *  Quando uma muda de lugar, ela desliza até lá. */
 function ListaDeTarefas({ plano, esperas = [] }: { plano: NonNullable<Estado["plano"]>; esperas?: Espera[] }) {
   const lista = useRef<HTMLOListElement>(null);
   const lugares = useRef(new Map<string, number>());
   const vezes = new Map<string, number>();
-  const itens = plano.itens.map((t) => {
+  const itens = itensValidos(plano.itens).map((t) => {
     const n = (vezes.get(t.texto) ?? 0) + 1;
     vezes.set(t.texto, n);
     return { t, k: `${n}|${t.texto}` }; // o mesmo texto pode vir duas vezes
-  }).sort((a, b) => VEZ[a.t.estado] - VEZ[b.t.estado]);
+  }).sort((a, b) => (VEZ[a.t.estado] ?? 1) - (VEZ[b.t.estado] ?? 1));
   const ordem = itens.map((x) => x.k).join("\n");
   useLayoutEffect(() => {
     const parado = matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -1354,18 +1650,22 @@ function ListaDeTarefas({ plano, esperas = [] }: { plano: NonNullable<Estado["pl
 /** As listas que já terminaram, recolhidas embaixo da atual: a mais recente primeiro. */
 function TarefasAntes({ lista, equipe, irAo }: { lista: NonNullable<Estado["tarefas_antes"]>; equipe: Trabalho[]; irAo: (evento: number) => void }) {
   const [quais, setQuais] = useState<string[]>([]);
+  const lotes = lista
+    .map((l) => ({ ...l, itens: itensValidos(l?.itens) }))
+    .filter((l) => l.itens.length > 0);
+  if (!lotes.length) return null;
   const comQuem = (l: NonNullable<Estado["plano"]>): NonNullable<Estado["plano"]> => ({
     ...l,
-    itens: l.itens.map((t) => {
+    itens: itensValidos(l.itens).map((t) => {
       if (t.quem) return t;
       const q = trabalhoDaTarefa(equipe, t.texto);
       return q ? { ...t, quem: { agente: q.agente, modelo: q.modelo } } : t;
     }),
   });
   return (
-    <GrupoRecolhido titulo="Listas anteriores" n={lista.length}>
-      {[...lista].reverse().map((l, i) => {
-        const id = l.desde ?? String(lista.length - i), abriu = quais.includes(id);
+    <GrupoRecolhido titulo="Listas anteriores" n={lotes.length}>
+      {[...lotes].reverse().map((l, i) => {
+        const id = l.desde ?? String(lotes.length - i), abriu = quais.includes(id);
         const feitas = l.itens.filter((t) => t.estado === "feito").length;
         return (
           <div key={id} className={`cv-antes-lista${abriu ? " aberta" : ""}`}>
@@ -1478,12 +1778,17 @@ const MODOS: OpcaoModo[] = [
   { valor: "planejar", nome: "Planejar", nota: "Planeja e espera o seu ok", icone: <ListChecks size={13} />, cor: "purple" },
   { valor: "orquestrar", nome: "Orquestrar", nota: "Divide entre modelos e confere", icone: <Waypoints size={13} />, cor: "green" },
 ];
-function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
-  meta: Meta; ouvintes: Set<(d: AvisoWs) => void>; mandar: (d: Record<string, unknown>, calado?: boolean) => void; rascunho: string; setRascunho: (t: string) => void;
+function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, referencias, setReferencias, irParaReferencia, caixa }: {
+  meta: Meta; ouvintes: Set<(d: AvisoWs) => void>; mandar: (d: Record<string, unknown>, calado?: boolean) => void;
+  rascunho: string; setRascunho: (t: string) => void;
+  referencias: Referencia[]; setReferencias: (f: Referencia[] | ((l: Referencia[]) => Referencia[])) => void;
+  irParaReferencia: (r: Referencia) => boolean;
   caixa: React.RefObject<HTMLTextAreaElement | null>;
 }) {
   const [anexos, setAnexos] = useState<Anexo[]>([]);
   const [sel, setSel] = useState(0);
+  const refsAtuais = useRef(referencias);
+  refsAtuais.current = referencias;
   const agente = meta.conversa.agente;
   // ditando: a caixa mostra o texto que vai saindo e fica só de leitura até o fim
   const ditado = useCampoDitado(caixa, rascunho, setRascunho, (t) => guardarRascunho(meta.conversa.id, t));
@@ -1551,7 +1856,7 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
   // editar uma da fila: o núcleo tira ela de lá e devolve para cá; `daFila` guarda o lugar dela até mandar de novo
   const daFila = useRef<number | null>(null);
   const eu = useRef(Math.random().toString(36).slice(2));
-  const vazio = !rascunho && !anexos.length && !ditado.ditando;
+  const vazio = !rascunho && !anexos.length && !referencias.length && !ditado.ditando;
   const editarDaFila = (id: number) => { if (vazio) mandar({ op: "tirar_da_fila", id, editar: eu.current }); };
   const receber = useRef<(m: NaFila) => void>(() => {});
   receber.current = (m) => {
@@ -1561,6 +1866,9 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
     setRascunho(t);
     // o arquivo citado com @ volta a depender da citação: tirou do texto, não vai
     setAnexos((a) => [...(m.anexos ?? []).map((x) => (x.tipo === "arquivo" && m.texto.includes(`@${x.nome}`) ? { ...x, mencao: `@${x.nome}` } : x)), ...a]);
+    if (m.referencias?.length) {
+      setReferencias((l) => m.referencias!.reduce((acc, r) => juntarReferencia(acc, r).lista, l));
+    }
     requestAnimationFrame(() => { const c = caixa.current; c?.focus(); c?.setSelectionRange(m.texto.length, m.texto.length); setCursor(m.texto.length); setSemMencao(true); });
   };
   useEffect(() => {
@@ -1570,22 +1878,30 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
   }, [ouvintes]);
   const enviar = (texto = rascunho) => {
     const t = texto.trim();
-    if (!t && !anexos.length) return;
+    const refs = refsAtuais.current;
+    if (!t && !anexos.length && !refs.length) return;
     // comando do atelier: não vai para o agente (a não ser que ele tenha um com o mesmo nome)
     const cmd = /^\/(\S+)\s*([\s\S]*)$/.exec(t);
     const nome = cmd?.[1].toLowerCase() ?? "";
     if (cmd && COMANDOS_ATELIER.some((c) => c.nome === nome || (c.apelidos.includes(nome) && !doAgente.some((d) => d.nome.toLowerCase() === nome)))) {
-      if (anexos.length) { falhou(new Error("Os anexos não vão para a conversa nova: abra com /nova e anexe lá.")); return; }
+      if (anexos.length || refs.length) { falhou(new Error("Os anexos e referências não vão para a conversa nova: abra com /nova e escreva lá.")); return; }
       setRascunho("");
       void novaConversa(meta.conversa.item_id ?? null, agente, false, cmd[2].trim());
       return;
     }
     // o arquivo citado com @ que saiu do texto não vai
     const vao = anexos.filter((a) => !a.mencao || t.includes(a.mencao)).map(({ mencao: _m, ...a }) => a);
-    mandar({ op: "enviar", texto: t, anexos: vao, ...(daFila.current != null ? { da_fila: daFila.current } : {}) });
+    mandar({
+      op: "enviar",
+      texto: t,
+      anexos: vao,
+      ...(refs.length ? { referencias: refs } : {}),
+      ...(daFila.current != null ? { da_fila: daFila.current } : {}),
+    });
     daFila.current = null;
     setRascunho("");
     setAnexos([]);
+    if (refs.length) setReferencias([]);
   };
   const anexarTextoGrande = (texto: string) => {
     if (new Blob([texto]).size > TAMANHO_MAXIMO_COLADO) {
@@ -1675,6 +1991,44 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
               <OrigemComando origem={c.origem} agente={agente} /> <b>/{c.nome}</b> <span>{c.descricao}</span>
             </button>
           ))}
+        </div>
+      )}
+      {referencias.length > 0 && (
+        <div className="cv-refs-comp">
+          {referencias.map((r, k) => {
+            const quem = rotuloAutorReferencia(r.autor);
+            const rotulo = r.tipo === "imagem"
+              ? (r.nome ?? (r.caminho ? nomeDoArquivo(r.caminho) : "Imagem"))
+              : (primeiraLinha(r.texto, 68) || r.nome || "Mensagem");
+            const imgSrc = r.tipo === "imagem" && r.caminho
+              ? (/^https?:|^data:|^blob:/.test(r.caminho) ? { mini: r.caminho, previa: r.caminho } : { mini: urlDaMiniatura(r.caminho, 120), previa: urlDaMiniatura(r.caminho, 720) })
+              : null;
+            return (
+              <span key={k} className="cv-chip cv-ref-chip" title={tituloReferencia(r)}>
+                <button
+                  type="button"
+                  className="cv-chip-ver"
+                  onClick={() => {
+                    if (!irParaReferencia(r) && r.tipo === "imagem" && r.caminho) {
+                      const src = /^https?:|^data:|^blob:/.test(r.caminho) ? r.caminho : urlDoArquivo(r.caminho);
+                      verImagem([{ src, nome: rotulo }], 0);
+                    }
+                  }}
+                >
+                  {imgSrc ? <Figurinha mini={imgSrc.mini} previa={imgSrc.previa} /> : r.tipo === "imagem" ? <IconeImagem size={12} /> : <Reply size={11} className="cv-ref-ic" />}
+                  {quem && <span className="cv-ref-autor">{quem}</span>}
+                  <span className="cv-ref-texto">{rotulo}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReferencias((l) => l.filter((_, x) => x !== k))}
+                  title="Remover referência"
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            );
+          })}
         </div>
       )}
       {anexos.length > 0 && (
@@ -1769,7 +2123,7 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, caixa }: {
             return true;
           }}
         />
-        <button className="cv-enviar" onClick={() => { if (!ditado.enviarDitando()) enviar(); }} disabled={!ditado.ditando && !rascunho.trim() && !anexos.length} title={ocupado ? "Pôr na fila (Enter)" : "Enviar (Enter)"}><ArrowRight size={16} style={{ transform: "rotate(-90deg)" }} /></button>
+        <button className="cv-enviar" onClick={() => { if (!ditado.enviarDitando()) enviar(); }} disabled={!ditado.ditando && !rascunho.trim() && !anexos.length && !referencias.length} title={ocupado ? "Pôr na fila (Enter)" : "Enviar (Enter)"}><ArrowRight size={16} style={{ transform: "rotate(-90deg)" }} /></button>
       </div>
     </div>
     </>
@@ -1801,7 +2155,9 @@ function Fila({ meta, mandar, editar, podeEditar }: { meta: Meta; mandar: (d: Re
           { rotulo: "Enviar agora", ao: () => mandar({ op: "enviar_agora", id: m.id }) },
           { rotulo: "Tirar da fila", icone: <X size={14} />, ao: () => mandar({ op: "tirar_da_fila", id: m.id }) },
         ])}>
-          <History size={12} /> <span className="texto">{m.texto}</span>
+          <History size={12} />
+          {!!m.referencias?.length && <span className="cv-fila-ref" title={`${m.referencias.length} ${m.referencias.length === 1 ? "referência" : "referências"}`}><Reply size={11} /> {m.referencias.length}</span>}
+          <span className="texto">{m.texto || (m.referencias?.[0] ? (primeiraLinha(m.referencias[0].texto) || m.referencias[0].nome || "Referência") : "")}</span>
           {!m.oculto && <button disabled={!podeEditar} onClick={() => editar(m.id)} title={podeEditar ? "Voltar para a caixa e editar (↑ com a caixa vazia traz a última)" : "Para editar esta, esvazie a caixa de texto antes"}><Pencil size={12} /></button>}
           <button onClick={() => mandar({ op: "enviar_agora", id: m.id })} title={`Para o que o agente está fazendo e manda esta agora${k === 0 ? " (Ctrl+Enter)" : ""}`}>enviar agora</button>
           <button onClick={() => mandar({ op: "tirar_da_fila", id: m.id })} title="Tirar da fila"><X size={12} /></button>
@@ -2131,6 +2487,77 @@ function Lista({ meta, ir, abrirEmNovaAba, abrirAoLado, esconder, largura, arras
   );
 }
 
+/** Pílula flutuante discreta que aparece ao selecionar um trecho de texto numa mensagem do chat. */
+function BotaoSelecao({ rolagem, aoResponder }: { rolagem: React.RefObject<HTMLDivElement | null>; aoResponder: (r: Referencia) => void }) {
+  const [alvo, setAlvo] = useState<{ x: number; y: number; ref: Referencia } | null>(null);
+  useEffect(() => {
+    const el = rolagem.current;
+    if (!el) return;
+    const atualizar = () => {
+      const s = window.getSelection();
+      if (!s || s.isCollapsed || s.rangeCount === 0) { setAlvo(null); return; }
+      const texto = s.toString().trim();
+      if (!texto) { setAlvo(null); return; }
+      const range = s.getRangeAt(0);
+      const anc = range.commonAncestorContainer;
+      const nodeEl = anc.nodeType === Node.ELEMENT_NODE ? (anc as Element) : anc.parentElement;
+      if (!nodeEl || !el.contains(nodeEl) || nodeEl.closest("input, textarea, .cv-refs-balao")) { setAlvo(null); return; }
+      const msgEl = nodeEl.closest<HTMLElement>("[data-ref-evento]");
+      if (!msgEl || !el.contains(msgEl)) { setAlvo(null); return; }
+      const rect = range.getBoundingClientRect();
+      if (!rect.width && !rect.height) { setAlvo(null); return; }
+      const evNum = Number(msgEl.dataset.refEvento);
+      const x = Math.min(window.innerWidth - 96, Math.max(96, rect.left + rect.width / 2));
+      const y = Math.max(44, rect.top - 8);
+      setAlvo({
+        x,
+        y,
+        ref: {
+          tipo: "trecho",
+          evento: Number.isFinite(evNum) ? evNum : undefined,
+          autor: msgEl.dataset.refAutor || undefined,
+          hora: msgEl.dataset.refHora || undefined,
+          texto,
+        },
+      });
+    };
+    const limpar = () => setAlvo(null);
+    const aoMudar = () => {
+      const s = window.getSelection();
+      if (!s || s.isCollapsed || !s.toString().trim()) setAlvo(null);
+    };
+    el.addEventListener("mouseup", atualizar);
+    el.addEventListener("keyup", atualizar);
+    el.addEventListener("scroll", limpar, { passive: true });
+    el.addEventListener("contextmenu", limpar);
+    document.addEventListener("selectionchange", aoMudar);
+    return () => {
+      el.removeEventListener("mouseup", atualizar);
+      el.removeEventListener("keyup", atualizar);
+      el.removeEventListener("scroll", limpar);
+      el.removeEventListener("contextmenu", limpar);
+      document.removeEventListener("selectionchange", aoMudar);
+    };
+  }, [rolagem]);
+  if (!alvo) return null;
+  return createPortal(
+    <button
+      type="button"
+      className="cv-pilula-ref"
+      style={{ left: alvo.x, top: alvo.y }}
+      onMouseDown={(e) => e.preventDefault()}
+      onClick={() => {
+        aoResponder(alvo.ref);
+        window.getSelection()?.removeAllRanges();
+        setAlvo(null);
+      }}
+    >
+      <Reply size={13} /> Responder a isto
+    </button>,
+    document.body,
+  );
+}
+
 // ---------- a tela ----------
 
 export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLado, rotular, fechar, conversasEmCache, atividadesEmCache, aoMudarAtividade, aoEncerrarSessao, aoRemoverDoCache }: {
@@ -2182,7 +2609,19 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
   const [pedido, setPedido] = useState<{ evento: number; vez: number } | null>(null);
   const [rascunho, setRascunhoEstado] = useState(() => localStorage.getItem(`atelier.conversa.rascunho.${id}`) ?? "");
   const setRascunho = (t: string) => { setRascunhoEstado(t); guardarRascunho(id, t); };
+  const [referencias, setReferenciasEstado] = useState<Referencia[]>(() => lerReferenciasGuardadas(id));
+  const setReferencias = useCallback((f: Referencia[] | ((l: Referencia[]) => Referencia[])) => {
+    setReferenciasEstado((antes) => {
+      const prox = typeof f === "function" ? f(antes) : f;
+      guardarReferencias(id, prox);
+      return prox;
+    });
+  }, [id]);
   const caixa = useRef<HTMLTextAreaElement>(null);
+  const adicionarReferencia = useCallback((ref: Referencia) => {
+    setReferencias((antes) => juntarReferencia(antes, ref).lista);
+    requestAnimationFrame(() => caixa.current?.focus({ preventScroll: true }));
+  }, [setReferencias]);
   const reusar = useCallback((t: string) => { setRascunhoEstado(t); guardarRascunho(id, t); caixa.current?.focus(); }, [id]);
   const rolagem = useRef<HTMLDivElement>(null);
   // no fim da conversa: ela segue o que chega. O ref vale na hora, entre um desenho e outro
@@ -2367,6 +2806,34 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
   const ciclo = useMemo(() => cicloDe(meta?.estado.plano, eventos, meta?.fila ?? []), [meta?.estado.plano, meta?.fila, eventos]);
   const subsRodando = subs.filter(({ e }) => e.sub!.estado === "rodando").length;
   const irAo = (i: number) => { gesticulou(); mexeuEm.current = performance.now(); setPedido((p) => ({ evento: i, vez: (p?.vez ?? 0) + 1 })); };
+  const irParaReferencia = useCallback((r: Referencia): boolean => {
+    const raiz = rolagem.current;
+    if (!raiz) return false;
+    let alvo: HTMLElement | null = null;
+    if (r.tipo === "imagem" && r.caminho) {
+      const esc = CSS.escape(r.caminho);
+      if (r.evento != null) {
+        alvo = raiz.querySelector<HTMLElement>(`[data-ref-evento="${r.evento}"] [data-ref-imagem="${esc}"]`);
+      }
+      if (!alvo) {
+        alvo = raiz.querySelector<HTMLElement>(`[data-ref-imagem="${esc}"]`);
+      }
+    }
+    if (!alvo && r.evento != null) {
+      alvo = raiz.querySelector<HTMLElement>(`[data-ref-evento="${r.evento}"]`);
+    }
+    if (!alvo) return false;
+    gesticulou();
+    mexeuEm.current = performance.now();
+    setColado(false);
+    alvo.scrollIntoView({ behavior: "smooth", block: "center" });
+    alvo.classList.remove("cv-ref-destaque");
+    void alvo.offsetWidth;
+    alvo.classList.add("cv-ref-destaque");
+    window.setTimeout(() => alvo?.classList.remove("cv-ref-destaque"), 1800);
+    return true;
+  }, [setColado]);
+  const acoesReferencia = useMemo(() => ({ adicionar: adicionarReferencia, irPara: irParaReferencia }), [adicionarReferencia, irParaReferencia]);
   const imagens = useMemo(() => imagensDe(eventos), [eventos]);
   // o que espera por você: o indicador do cabeçalho leva de uma a outra
   const [fechadas, setFechadas] = useGuardada("lateral.fechadas");
@@ -2449,7 +2916,8 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
     const motivo = daVez ? `aguardando ${daVez.tarefa}` : espera ? `aguardando ${espera.o_que}` : "aguardando você";
     return { ...item, sit: { como: "aguardando", motivo } };
   };
-  const plano = meta.estado.plano?.itens.length ? { ...meta.estado.plano, itens: meta.estado.plano.itens.map(situar) } : null;
+  const itensPlano = itensValidos(meta.estado.plano?.itens);
+  const plano = meta.estado.plano && itensPlano.length ? { ...meta.estado.plano, itens: itensPlano.map(situar) } : null;
   // os itens em que o orquestrador trabalha neste turno (os da equipe contam pela tarefa)
   const comOrquestrador = plano?.itens.filter((t) => t.sit?.como === "trabalhando" && !equipe.some((e) => ativa(e) && correspondeAoTrabalho(e, t.texto))).length ?? 0;
   const [esperasAgora, esperasAntes] = separar(esperas, ciclo.espera);
@@ -2521,9 +2989,10 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
   });
   const [enviadosAgora, enviadosAntes] = separar(enviados, (a) => a.i >= ciclo.inicio);
   const linhaDoEnviado = (a: (typeof enviados)[number], k: number) => (
-    <button key={`${a.i}-${k}`} className="cv-arq cv-enviado" title={ehImagem(a) ? undefined : `Abrir ${a.caminho}`} onClick={() => abrirAnexo(a, [...enviados].reverse())}
+    <button key={`${a.i}-${k}`} className="cv-arq cv-enviado" title={ehImagem(a) ? undefined : `Abrir ${a.caminho}`} onClick={() => abrirAnexo(a, [...enviados].reverse(), adicionarReferencia, a.i, a.hora)}
       onContextMenu={menuDe(() => [
-        { rotulo: "Abrir", ao: () => abrirAnexo(a, [...enviados].reverse()) },
+        ehImagem(a) && !!a.caminho && { rotulo: "Responder a isto", icone: <Reply size={14} />, ao: () => adicionarReferencia({ tipo: "imagem", evento: a.i, autor: "usuario", hora: a.hora, caminho: a.caminho, nome: a.nome ?? nomeDoArquivo(a.caminho!) }) },
+        { rotulo: "Abrir", ao: () => abrirAnexo(a, [...enviados].reverse(), adicionarReferencia, a.i, a.hora) },
         { rotulo: "Ver a mensagem no chat", icone: <MessageSquare size={14} />, ao: () => irAo(a.i) },
       ])}>
       {ehImagem(a) ? <Figurinha mini={urlDaMiniatura(a.caminho!, 120)} previa={urlDaMiniatura(a.caminho!, 720)} /> : <FileText size={14} />}
@@ -2540,8 +3009,9 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
     </>,
   });
   // a imagem que voltou a aparecer no ciclo atual é dele
-  const imagensAgora = ciclo.temLista ? imagensDe(eventos.slice(ciclo.inicio)) : imagens;
-  const imagensAntes = imagens.filter((x) => !imagensAgora.includes(x));
+  const caminhosAgora = new Set((ciclo.temLista ? imagensDe(eventos.slice(ciclo.inicio)) : imagens).map((m) => m.caminho));
+  const imagensAgora = ciclo.temLista ? imagens.filter((m) => caminhosAgora.has(m.caminho)) : imagens;
+  const imagensAntes = imagens.filter((m) => !caminhosAgora.has(m.caminho));
   if (imagens.length) secoes.push({
     id: "imagens", icone: <IconeImagem size={14} />, titulo: "Imagens", resumo: imagensAgora.length || undefined,
     // a mais recente primeiro
@@ -2606,6 +3076,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
 
   return (
     <IdDaConversa.Provider value={c.id}>
+    <ReferenciaContext.Provider value={acoesReferencia}>
     <PendenciasDaConversa.Provider value={pendencias}>
     <div className={`cv-tela${largo ? " largo" : ""}${listaAberta && !listaCabe ? " por-cima" : ""}`} ref={janela}>
       {listaAberta && !listaCabe && <div className="cv-veu" onClick={() => setListaPorCima(false)} />}
@@ -2700,7 +3171,8 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
                 <button className="cv-botao" onClick={() => mandar({ op: "executar_plano" })}><Check size={13} /> Executar o plano</button>
               </div>
             )}
-            <Compositor meta={meta} mandar={mandar} ouvintes={ouvintes} rascunho={rascunho} setRascunho={setRascunho} caixa={caixa} />
+            <Compositor meta={meta} mandar={mandar} ouvintes={ouvintes} rascunho={rascunho} setRascunho={setRascunho} referencias={referencias} setReferencias={setReferencias} irParaReferencia={irParaReferencia} caixa={caixa} />
+            <BotaoSelecao rolagem={rolagem} aoResponder={adicionarReferencia} />
           </div>
         </section>
         {vendo && <VerMudanca vendo={vendo} lista={daEquipe} cwd={c.cwd} fechar={fecharMudanca} />}
@@ -2713,6 +3185,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
       </div>
     </div>
     </PendenciasDaConversa.Provider>
+    </ReferenciaContext.Provider>
     </IdDaConversa.Provider>
   );
 }

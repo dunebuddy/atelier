@@ -204,6 +204,45 @@ fn quem_chama_para_responder_devolve_no_canal() {
 }
 
 #[test]
+fn citar_quem_chamou_da_conversa_nao_o_tira_do_retorno() {
+    let (a, b) = (Conversa::nova(), Conversa::nova());
+    let aba = a.aba();
+    let _b = sempre(&b, &format!("Oi @{}! Tudo certo por aqui", a.endereco));
+    // o Paulo fala na conversa de a, não num canal: a chamado sem lugar para devolver além da própria conversa
+    aba.manda(json!({ "op": "enviar", "texto": format!("Qual o status? {{{{falar {} | o status | qual o status?}}}} {{{{diz vou perguntar}}}} {{{{sempre Resumo: tudo certo.}}}}", b.endereco) }));
+    let p = a.espera_prompt("fica nesta conversa, para o Paulo: conte a ele o resultado");
+    assert!(p.contains("> Oi @") && p.contains("Tudo certo por aqui"), "{p}");
+    assert!(!p.contains("vai para o canal") && !p.contains("[nada a dizer]"), "{p}");
+    a.espera_situacao("parado");
+    folga();
+    // a acordou uma vez só; b teve o prompt do sempre e o chamado, e não foi chamado de volta
+    assert_eq!((a.recebeu("prompt").len(), b.recebeu("prompt").len()), (2, 2));
+    let d = direta("o status");
+    assert!(d.tem("Tudo certo por aqui").is_some());
+    assert!(d.tem("Resumo: tudo certo.").is_none(), "o resumo fica na conversa do Paulo, não no canal");
+    assert_eq!(d.ver()["total"], 2);
+    assert_eq!((&d.ver()["trabalhando"], &d.ver()["na_fila"]), (&json!([]), &json!([])));
+}
+
+#[test]
+fn citar_um_terceiro_na_resposta_continua_chamando_no_canal() {
+    let (a, b, c) = (Conversa::nova(), Conversa::nova(), Conversa::nova());
+    let aba = a.aba();
+    let _abas = [sempre(&b, &format!("Oi @{}! Tudo certo por aqui. @{} olhe isto", a.endereco, c.endereco)), sempre(&c, "visto")];
+    let k = Canal::novo(&[&a, &b, &c]);
+    aba.manda(json!({ "op": "enviar", "texto": format!("Qual o status? {{{{falar {} | | @{} qual o status?}}}} {{{{diz vou perguntar}}}} {{{{sempre Resumo: tudo certo.}}}}", k.0, b.endereco) }));
+    let p = a.espera_prompt("fica nesta conversa, para o Paulo: conte a ele o resultado");
+    assert!(!p.contains("vai para o canal") && !p.contains("[nada a dizer]"), "{p}");
+    // c, citado por b, é chamado no canal como sempre foi
+    let pc = c.espera_prompt("olhe isto");
+    assert!(pc.contains("vai para o canal"), "{pc}");
+    // b e c seguem se citando: o Paulo para a troca
+    k.faz(json!({ "acao": "parar" }));
+    folga();
+    assert!(k.tem("Resumo: tudo certo.").is_none(), "o resumo de a fica na conversa do Paulo");
+}
+
+#[test]
 fn texto_de_agente_nao_vira_fala_do_paulo() {
     let (a, b) = (Conversa::nova(), Conversa::nova());
     // nem pelo título, que vai no cabeçalho

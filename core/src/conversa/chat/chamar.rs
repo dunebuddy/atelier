@@ -161,7 +161,7 @@ fn por_no_canal(c: &Connection, bancada: &str, canal: i64, enderecos: &[String])
 /// O papel da conversa no chat; vazio, tira.
 pub fn papel(bancada: &str, l: &conversas::Linha, papel: &str) -> Res<()> {
     if l.pai_id.is_some() {
-        return Err(Erro::Invalido("uma tarefa do orquestrador não tem papel no chat".into()));
+        return Err(Erro::Invalido("uma tarefa do orquestrador não tem papel no Swarm".into()));
     }
     let conn = conexao(bancada)?;
     let fora = |n: i64| conversas::ler(&conn, n).map_or(true, |l| l.arquivada);
@@ -601,7 +601,7 @@ impl Ator {
     /// `chat` e `falar`: o agente desta conversa fala com os outros.
     pub(in super::super) fn no_chat(&mut self, nome: &str, a: &Value) -> Result<Value, String> {
         if self.filha() {
-            return Err("uma tarefa do orquestrador não participa do chat: devolva no relato o que precisa".into());
+            return Err("uma tarefa do orquestrador não participa do Swarm: devolva no relato o que precisa".into());
         }
         let linha = self.q(|q| q.linha.clone());
         let r = match nome {
@@ -817,9 +817,14 @@ fn citados_no_chute(bancada: &str, agente: i64, canal: i64, texto: &str, ouviu: 
 }
 
 /// Quem a resposta cita e está no canal é chamado por ela. O resto é só menção: a resposta já foi dita, e não há a quem recusar.
+/// Quem chamou a partir da própria conversa (`devolve` vazio) e espera esta resposta também fica de fora: ele acorda com ela,
+/// em `respostas`, para contar o resultado ao Paulo; um chamado de canal o faria escrever só `[nada a dizer]`.
 /// Devolve os chamados e os que, citados no chute, não foram.
 fn citados_na_resposta(c: &Connection, e: &texto::Entrega, canal: i64, mensagem: i64, texto: &str, chute: &[i64], licenca: Licenca) -> Res<(Vec<Agente>, Vec<Agente>)> {
     let eu = banco::agente(c, e.agente)?;
+    let respondidos = e.chamados.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let esperam: Vec<i64> = c.prepare(&format!("SELECT DISTINCT m.autor FROM chamados h JOIN mensagens m ON m.id = h.mensagem WHERE h.id IN ({respondidos}) AND h.devolve IS NULL AND m.autor IS NOT NULL"))?
+        .query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
     let membros = banco::membros(c, canal)?;
     let (mut l, mut em_duvida): (Vec<Agente>, Vec<Agente>) = Default::default();
     for (endereco, _) in banco::enderecos(texto) {
@@ -827,6 +832,9 @@ fn citados_na_resposta(c: &Connection, e: &texto::Entrega, canal: i64, mensagem:
             continue;
         }
         let Ok(a) = chamavel(c, &eu.bancada, endereco) else { continue };
+        if esperam.contains(&a.id) {
+            continue;
+        }
         if chute.contains(&a.id) {
             em_duvida.push(a);
         } else {

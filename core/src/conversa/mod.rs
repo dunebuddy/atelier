@@ -22,6 +22,7 @@ mod mcp_login;
 mod mudou;
 pub mod orquestra;
 mod pendencias;
+pub mod referencias;
 mod reiniciar;
 
 use crate::api::Banco;
@@ -33,10 +34,10 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use banco::Linha;
+use banco::{estado_do_plano, normalizar_itens_plano, sanitizar_estado_plano, Linha};
 use erros::Quando;
 use futures_util::{SinkExt, StreamExt};
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -86,7 +87,15 @@ fn sugestao_de(u: &Value) -> Option<String> {
 fn juntar_fila(fila: &[Value]) -> Value {
     let textos: Vec<&str> = fila.iter().filter_map(|m| m["texto"].as_str()).map(str::trim).filter(|t| !t.is_empty()).collect();
     let anexos: Vec<Value> = fila.iter().flat_map(|m| m["anexos"].as_array().cloned().unwrap_or_default()).collect();
-    json!({ "id": 0, "texto": textos.join("\n\n"), "anexos": anexos, "oculto": fila.iter().all(|m| m["oculto"] == true), "juntas": fila.len() })
+    let mut refs = Vec::new();
+    for m in fila {
+        referencias::juntar(&mut refs, referencias::do_evento(m));
+    }
+    let mut v = json!({ "id": 0, "texto": textos.join("\n\n"), "anexos": anexos, "oculto": fila.iter().all(|m| m["oculto"] == true), "juntas": fila.len() });
+    if !refs.is_empty() {
+        v["referencias"] = serde_json::to_value(&refs).unwrap_or(json!([]));
+    }
+    v
 }
 
 /// A primeira da fila. Relatos da equipe seguidos vão juntos: o orquestrador confere tudo de uma vez.
@@ -121,8 +130,10 @@ fn entrar_na_fila(fila: &mut Vec<Value>, proximo_id: &mut u64, passou: u64, mut 
 
 impl Quadro {
     fn resumo(&self) -> Value {
+        let mut estado = self.linha.estado.clone();
+        sanitizar_estado_plano(&mut estado);
         json!({
-            "conversa": self.linha.json(), "estado": self.linha.estado, "trabalhando": self.trabalhando,
+            "conversa": self.linha.json(), "estado": estado, "trabalhando": self.trabalhando,
             "iniciando": self.iniciando, "fila": self.fila, "sugestao": self.sugestao, "equipe": self.equipe, "pendencias": self.pendencias,
         })
     }
@@ -201,7 +212,7 @@ fn obter(bancada: &str, id: i64) -> Result<Arc<Viva>, Erro> {
     if let Some(v) = vivas.get(&(chave(bancada), id)) {
         return Ok(v.clone());
     }
-    let conn = db::abrir(&crate::bancada::banco_da(bancada))?;
+    let conn = conexao(bancada)?;
     let linha = banco::ler(&conn, id)?;
     let eventos = banco::eventos(&conn, id)?;
     let nota = orquestra::recuperar(&conn, id, |c| vivas.contains_key(&(chave(bancada), c)));
@@ -224,7 +235,7 @@ pub enum Cmd {
     /// `da_fila`: a mensagem saiu da fila para edição, com este id, e volta para o lugar dela
     /// `retorno`: não é mensagem do Paulo na conversa: é o relato de tarefas que terminaram (o que o cartão no fio mostra)
     /// ou um chamado do chat (o evento dele)
-    Enviar { texto: String, anexos: Vec<Value>, oculto: bool, da_fila: Option<u64>, retorno: Option<Value> },
+    Enviar { texto: String, anexos: Vec<Value>, referencias: Vec<referencias::Referencia>, oculto: bool, da_fila: Option<u64>, retorno: Option<Value> },
     /// uma tarefa da equipe mudou; `nota`: o que o orquestrador fica sabendo na próxima mensagem
     Equipe { nota: Option<String>, aviso: Option<(String, &'static str)> },
     Parar,
@@ -268,6 +279,8 @@ pub enum Cmd {
     Empurrar { tudo: bool },
     /// a aba fechou e o Paulo não quer esperar: para tudo e tira o agente da memória
     Encerrar,
+    /// a tela avisou que o usuário fechou explicitamente a aba da conversa
+    AbaFechada,
     Mudou,
     Chat(chat::Pedido),
     Ferramenta { nome: String, args: Value, resp: oneshot::Sender<Result<Value, String>> },
@@ -287,6 +300,8 @@ struct Ator {
     agente_vivo: String,
     /// a permissão com que o agente foi aberto: ela vale ao abrir, então mudou, reabre
     yolo_vivo: bool,
+    /// o agente aceita blocos `image` no `session/prompt` (anunciado em `promptCapabilities.image`; padrão true)
+    aceita_imagem: bool,
     turno: Option<oneshot::Receiver<Resposta>>,
     /// o agente já começou a falar fora de um turno (um subagente em segundo plano que acabou, por exemplo): o
     /// primeiro evento disso abre um bloco novo na tela (`novo_bloco`); volta a false quando um turno começa
@@ -309,6 +324,10 @@ struct Ator {
     ultimo_sinal: Instant,
     /// desde quando nenhuma tela está com a conversa aberta (as abas dos outros workspaces contam como abertas)
     sem_tela: Option<Instant>,
+    /// a conversa já teve ao menos uma tela conectada desde que subiu na memória
+    teve_tela: bool,
+    /// a tela avisou explicitamente que o usuário fechou a aba (evita encerrar/avisar em quedas involuntárias de WS ou ErrorBoundary)
+    aba_fechada: bool,
     /// desde quando nada depende deste ator: depois de `PARADA`, a conversa sai da memória
     sem_uso: Option<Instant>,
     /// algo não foi para o banco: o que está na memória é a única cópia, e a conversa fica
@@ -433,7 +452,7 @@ fn lote_de_tarefas(anterior: &Value, novas: Vec<Value>) -> (Vec<Value>, Vec<Valu
     let mut antes = anterior["antes"].as_array().cloned().unwrap_or_default();
     let vistas = anterior["itens"].as_array().cloned().unwrap_or_default();
     if vistas.iter().all(acabou) && !novas.iter().all(acabou) {
-        antes.extend(vistas.iter().map(|x| x["texto"].clone()));
+        antes.extend(vistas.iter().filter_map(|x| x["texto"].as_str().map(|s| json!(s))));
     }
     let mut sairam = vec![];
     let itens = novas.into_iter().filter(|x| {
@@ -485,15 +504,6 @@ fn guardar_lote(estado: &mut Value, lote: &Value) {
     }
 }
 
-fn estado_do_plano(s: &str) -> &'static str {
-    match s {
-        "in_progress" | "fazendo" => "fazendo",
-        "completed" | "feito" => "feito",
-        "cancelled" | "cancelado" => "cancelado",
-        _ => "pendente",
-    }
-}
-
 impl Ator {
     fn novo(viva: Arc<Viva>, conn: Connection, bancada: String, id: i64, nota: Option<String>) -> Ator {
         let (agente, pai, n) = {
@@ -501,10 +511,10 @@ impl Ator {
             (q.linha.agente.clone(), q.linha.pai_id, q.eventos.iter().filter(|e| e["tipo"] == "componente" || e["tipo"] == "pergunta").count())
         };
         let mut a = Ator {
-            viva, conn, bancada, id, cliente: None, entrada: None, sessao_viva: None, agente_vivo: agente, yolo_vivo: false, turno: None, fora_do_turno: false, quebrar_bloco: false,
+            viva, conn, bancada, id, cliente: None, entrada: None, sessao_viva: None, agente_vivo: agente, yolo_vivo: false, aceita_imagem: true, turno: None, fora_do_turno: false, quebrar_bloco: false,
             precisa_historico: false, carregando: false, corrente: None, ferramentas: HashMap::new(), nota, planejar_aplicado: None, formularios: HashMap::new(),
             compactacoes: HashMap::new(), permissoes: HashMap::new(), sujos: BTreeSet::new(), linha_suja: false,
-            ultimo_sinal: Instant::now(), enviado_em: None, respondeu: false, partida_fria: false, sem_tela: None, sem_uso: None, falhou_ao_gravar: false, avisado: None, empurrada: None, segundo_plano: vec![], proximo_componente: n as u64 + 1,
+            ultimo_sinal: Instant::now(), enviado_em: None, respondeu: false, partida_fria: false, sem_tela: None, teve_tela: false, aba_fechada: false, sem_uso: None, falhou_ao_gravar: false, avisado: None, empurrada: None, segundo_plano: vec![], proximo_componente: n as u64 + 1,
             orquestrar_aplicado: false, pai, entregar: None, contou: String::new(), contou_em: Instant::now(), vigia: Default::default(), chat: Default::default(),
             mcp_logins: HashMap::new(), mcp_sem_login: BTreeSet::new(), mudo: None, mcp_fim: None,
         };
@@ -625,19 +635,32 @@ impl Ator {
     /// Fechou a aba, o agente sai da memória: logo, se está parado; quando acabar, se está trabalhando (e a tela
     /// pergunta se é para esperar). Ele volta de onde parou na próxima mensagem.
     fn ver_se_fechou(&mut self) {
+        self.avaliar_fechamento(self.cliente.is_some());
+    }
+
+    fn avaliar_fechamento(&mut self, tem_cliente: bool) {
         // a tarefa nunca teve tela: sai quando entrega
         if self.filha() {
             return;
         }
         if self.viva.saida.receiver_count() > 0 {
+            self.teve_tela = true;
             self.sem_tela = None;
+            self.aba_fechada = false;
             if self.avisado.take().is_some() {
                 self.avisar_fechada("aberta");
             }
             return;
         }
+        // desconexão involuntária (queda de render/ErrorBoundary, reconexão de WS, troca de workspace):
+        // se a conversa já teve tela e ela não avisou fechamento explícito, não avisa nem encerra o agente;
+        // se nunca teve tela (acordou headless por um chamado), segue o ciclo normal e sai após FOLGA
+        if self.teve_tela && !self.aba_fechada {
+            self.sem_tela = None;
+            return;
+        }
         let desde = self.sem_tela.get_or_insert_with(Instant::now).elapsed();
-        if self.cliente.is_none() {
+        if !tem_cliente {
             return;
         }
         match self.ocupado() {
@@ -699,6 +722,7 @@ impl Ator {
             }
         }
         self.avisado = None;
+        self.aba_fechada = false;
         self.meta();
         self.gravar();
     }
@@ -1067,24 +1091,32 @@ impl Ator {
                 self.linha_suja.then(|| q.linha.clone()),
             )
         });
-        let tx = self.conn.unchecked_transaction();
-        for (i, e) in &eventos {
-            if let Err(e) = banco::gravar_evento(&self.conn, self.id, *i, e) {
+        let tx = match self.conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+            Ok(tx) => tx,
+            Err(e) => {
                 self.falhou_ao_gravar = true;
                 eprintln!("atelier: conversa {}: {e}", self.id);
+                return;
+            }
+        };
+        for (i, e) in &eventos {
+            if let Err(e) = banco::gravar_evento(&tx, self.id, *i, e) {
+                self.falhou_ao_gravar = true;
+                eprintln!("atelier: conversa {}: {e}", self.id);
+                return;
             }
         }
         if let Some(l) = linha {
-            if let Err(e) = banco::gravar(&self.conn, &l) {
+            if let Err(e) = banco::gravar(&tx, &l) {
                 self.falhou_ao_gravar = true;
                 eprintln!("atelier: conversa {}: {e}", self.id);
+                return;
             }
         }
-        if let Ok(tx) = tx {
-            if let Err(e) = tx.commit() {
-                self.falhou_ao_gravar = true;
-                eprintln!("atelier: conversa {}: {e}", self.id);
-            }
+        if let Err(e) = tx.commit() {
+            self.falhou_ao_gravar = true;
+            eprintln!("atelier: conversa {}: {e}", self.id);
+            return;
         }
         self.sujos.clear();
         self.linha_suja = false;
@@ -1173,7 +1205,7 @@ impl Ator {
                     mensagem. Depois que `perguntar` retornar, encerre o turno sem escrever mais texto abaixo do cartão.\n\
                     \x20 - `conversas`, `ler_conversa`, `buscar_conversas`: as outras conversas da árvore deste workspace (documento pai, \
                     filhos, irmãos). Consulte quando o Paulo citar algo que foi conversado antes.\n\
-                    \x20 - Chat (`chat`, `falar`): os outros agentes do atelier, cada um com o próprio trabalho. O endereço é bancada/número.\n\
+                    \x20 - Swarm (`chat`, `falar`): os outros agentes do atelier, cada um com o próprio trabalho. O endereço é bancada/número.\n\
                     \x20   - Chame outro só quando o Paulo pedir. Ele não vê esta conversa: diga o contexto, a pergunta e o que precisa de volta. \
                     Depois encerre o turno; a resposta chega sozinha.\n\
                     \x20   - Um só serve: chame. Mais de um pode ser: pergunte ao Paulo qual, dizendo a bancada e o título de cada um.\n\
@@ -1378,6 +1410,7 @@ impl Ator {
         self.sessao_viva = Some(sid);
         self.agente_vivo = agente;
         self.yolo_vivo = yolo;
+        self.aceita_imagem = caps["promptCapabilities"]["image"].as_bool().unwrap_or(true);
         self.planejar_aplicado = Some(false);
         self.orquestrar_aplicado = self.q(|q| q.linha.estado["orquestrar"] == true);
         self.mcp_procurar_sem_login();
@@ -1388,12 +1421,12 @@ impl Ator {
 
     async fn comando(&mut self, c: Cmd) {
         match c {
-            Cmd::Enviar { texto, anexos, oculto, da_fila, retorno } => {
+            Cmd::Enviar { texto, anexos, referencias, oculto, da_fila, retorno } => {
                 let anexos = self.guardar_colados(anexos);
                 if da_fila.is_some() && self.q(|q| q.trabalhando || q.iniciando) {
-                    self.por_na_fila(texto, anexos, oculto, da_fila, None);
+                    self.por_na_fila(texto, anexos, referencias, oculto, da_fila, None);
                 } else {
-                    self.enviar(texto, anexos, oculto, retorno).await;
+                    self.enviar_com_referencias(texto, anexos, referencias, oculto, retorno).await;
                 }
             }
             Cmd::Equipe { nota, aviso } => {
@@ -1417,6 +1450,7 @@ impl Ator {
             Cmd::Reiniciar => self.reiniciar().await,
             Cmd::Renomeada { de, para } => self.renomear_item(&de, &para),
             Cmd::Encerrar => self.encerrar_ja().await,
+            Cmd::AbaFechada => { self.aba_fechada = true; }
             Cmd::Trocar { agente } => self.trocar(agente).await,
             Cmd::Compactar => {
                 if self.q(|q| q.trabalhando) {
@@ -1469,12 +1503,15 @@ impl Ator {
                 self.gravar();
             }
             Cmd::Editar { evento, texto, desfazer } => {
-                let anexos = self.q(|q| q.eventos.get(evento).map(|e| e["anexos"].clone()));
+                let (anexos, refs) = self.q(|q| (
+                    q.eventos.get(evento).map(|e| e["anexos"].clone()),
+                    q.eventos.get(evento).map(referencias::do_evento).unwrap_or_default(),
+                ));
                 if self.q(|q| q.eventos.get(evento).is_some_and(|e| e["tipo"] == "usuario")) && !texto.trim().is_empty() {
                     self.cortar(evento, desfazer).await;
                     // os anexos de arquivo (caminho) seguem; imagem colada não fica guardada
                     let anexos: Vec<Value> = anexos.and_then(|a| a.as_array().cloned()).unwrap_or_default().into_iter().filter(|a| a["caminho"].is_string()).collect();
-                    self.enviar(texto, anexos, false, None).await;
+                    self.enviar_com_referencias(texto, anexos, refs, false, None).await;
                 }
             }
             Cmd::Formulario { evento, acao, conteudo } => {
@@ -1587,21 +1624,29 @@ impl Ator {
         if let Some(m) = proxima {
             self.q(|q| q.fila_passou = q.fila_passou.max(m["id"].as_u64().unwrap_or(0)));
             let anexos = m["anexos"].as_array().cloned().unwrap_or_default();
+            let refs = referencias::do_evento(&m);
             let oculto = m["oculto"].as_bool().unwrap_or(false);
             self.empurrada = (m["empurrada"] == true).then(|| m["juntas"].as_u64().unwrap_or(1));
-            Box::pin(self.enviar(m["texto"].as_str().unwrap_or("").to_string(), anexos, oculto, m.get("retorno").filter(|r| !r.is_null()).cloned())).await;
+            Box::pin(self.enviar_com_referencias(m["texto"].as_str().unwrap_or("").to_string(), anexos, refs, oculto, m.get("retorno").filter(|r| !r.is_null()).cloned())).await;
         }
     }
 
-    fn por_na_fila(&mut self, texto: String, anexos: Vec<Value>, oculto: bool, era: Option<u64>, retorno: Option<Value>) {
-        let m = json!({ "texto": texto, "anexos": anexos, "oculto": oculto, "retorno": retorno });
+    fn por_na_fila(&mut self, texto: String, anexos: Vec<Value>, referencias: Vec<referencias::Referencia>, oculto: bool, era: Option<u64>, retorno: Option<Value>) {
+        let mut m = json!({ "texto": texto, "anexos": anexos, "oculto": oculto, "retorno": retorno });
+        if !referencias.is_empty() {
+            m["referencias"] = serde_json::to_value(&referencias).unwrap_or(json!([]));
+        }
         self.q(|q| entrar_na_fila(&mut q.fila, &mut q.proximo_id, q.fila_passou, m, era));
         self.meta();
     }
 
     async fn enviar(&mut self, texto: String, anexos: Vec<Value>, oculto: bool, retorno: Option<Value>) {
+        self.enviar_com_referencias(texto, anexos, vec![], oculto, retorno).await;
+    }
+
+    async fn enviar_com_referencias(&mut self, texto: String, anexos: Vec<Value>, referencias: Vec<referencias::Referencia>, oculto: bool, retorno: Option<Value>) {
         if self.q(|q| q.trabalhando || q.iniciando) {
-            self.por_na_fila(texto, anexos, oculto, None, retorno);
+            self.por_na_fila(texto, anexos, referencias, oculto, None, retorno);
             return;
         }
         self.mcp_turno_acabou();
@@ -1631,6 +1676,9 @@ impl Ator {
                 .collect();
             self.corrente = None;
             let mut ev = json!({ "tipo": "usuario", "texto": texto, "anexos": nomes });
+            if !referencias.is_empty() {
+                ev["referencias"] = serde_json::to_value(&referencias).unwrap_or(json!([]));
+            }
             if let Some(n) = self.empurrada.take() {
                 ev["empurrada"] = json!(n);
             }
@@ -1639,7 +1687,10 @@ impl Ator {
             }
             self.novo_evento(ev);
             if self.q(|q| q.linha.titulo.is_empty()) {
-                let t: String = texto.lines().next().unwrap_or("").chars().take(60).collect();
+                let fonte = texto.lines().next().filter(|l| !l.trim().is_empty())
+                    .or_else(|| referencias.first().and_then(|r| r.texto.as_deref().and_then(|s| s.lines().next()).or(r.nome.as_deref())))
+                    .unwrap_or("");
+                let t: String = fonte.chars().take(60).collect();
                 self.mudar_linha(|l| l.titulo = t);
             }
         }
@@ -1672,11 +1723,14 @@ impl Ator {
             self.orquestrar_aplicado = orquestrar;
             self.somar_nota(if orquestrar { format!("[atelier] {}", orquestra::instrucoes()) } else { orquestra::SAIU.into() });
         }
-        let mut corpo = texto.clone();
+        let ja_enviados: HashSet<String> = anexos.iter().filter_map(|a| a["caminho"].as_str().map(String::from)).collect();
+        let (blocos_ref, imagens_anexadas) = referencias::blocos_de_imagens(&referencias, self.aceita_imagem, &ja_enviados);
+        let mensagem = referencias::formatar_prompt(&texto, &referencias, &imagens_anexadas);
+        let mut corpo = mensagem.clone();
         // compactar uma sessão vazia não diz nada ao agente: a história espera a próxima mensagem
         let compactar = oculto && texto == "/compact";
         // o `/mcp ...` só é comando se for a mensagem inteira: sem história nem nota na frente
-        let cru = anexos.is_empty() && (texto == "/mcp" || texto.starts_with("/mcp "));
+        let cru = anexos.is_empty() && referencias.is_empty() && (texto == "/mcp" || texto.starts_with("/mcp "));
         if cru && oculto {
             self.mcp_reconnect_saiu();
         }
@@ -1689,13 +1743,14 @@ impl Ator {
                 Some(d) if d != agente => format!("começou com outro agente ({}) e agora continua com você", agentes::nome(&d)),
                 _ => "foi retomada numa sessão nova".to_string(),
             };
-            corpo = com_historia(&origem, &historia, &texto, retorno.as_ref().is_some_and(|r| r["de"] != "paulo"));
+            corpo = com_historia(&origem, &historia, &mensagem, retorno.as_ref().is_some_and(|r| r["de"] != "paulo"));
             self.precisa_historico = false;
         }
         if let Some(n) = self.nota.take_if(|_| !cru) {
             corpo = format!("{n}\n\n{corpo}");
         }
         let mut blocos = vec![json!({ "type": "text", "text": corpo })];
+        blocos.extend(blocos_ref);
         for a in &anexos {
             match a["tipo"].as_str() {
                 Some("imagem") if a["base64"].is_string() => {
@@ -2082,9 +2137,7 @@ impl Ator {
                 }
             }
             "plan" => {
-                let itens: Vec<Value> = u["entries"].as_array().into_iter().flatten()
-                    .map(|x| json!({ "texto": x["content"], "estado": estado_do_plano(x["status"].as_str().unwrap_or("")) }))
-                    .collect();
+                let itens = u["entries"].as_array().map(|a| normalizar_itens_plano(a)).unwrap_or_default();
                 self.plano(itens, &agente);
             }
             "plan_update" => {
@@ -2093,9 +2146,7 @@ impl Ator {
                     let md = p["content"].as_str().unwrap_or("").to_string();
                     self.mudar_estado("plano_md", json!({ "agente": agente, "texto": md }));
                 } else {
-                    let itens: Vec<Value> = p["entries"].as_array().into_iter().flatten()
-                        .map(|x| json!({ "texto": x["content"], "estado": estado_do_plano(x["status"].as_str().unwrap_or("")) }))
-                        .collect();
+                    let itens = p["entries"].as_array().map(|a| normalizar_itens_plano(a)).unwrap_or_default();
                     self.plano(itens, &agente);
                 }
             }
@@ -2172,6 +2223,7 @@ impl Ator {
     }
 
     fn plano(&mut self, itens: Vec<Value>, agente: &str) {
+        let itens = normalizar_itens_plano(&itens);
         let (anterior, pedido) = self.q(|q| (q.linha.estado["plano"].clone(), q.eventos.iter().rposition(|e| e["tipo"] == "usuario")));
         let (antes, itens) = lote_de_tarefas(&anterior, itens);
         let trocou = trocou_de_lote(&anterior, &itens);
@@ -2205,12 +2257,7 @@ impl Ator {
                 let acao = a["acao"].as_str().unwrap_or("ler");
                 match acao {
                     "definir" => {
-                        let itens: Vec<Value> = a["itens"].as_array().ok_or("informe itens (lista de textos)")?.iter()
-                            .map(|x| match x {
-                                Value::String(s) => json!({ "texto": s, "estado": "pendente" }),
-                                o => json!({ "texto": o["texto"], "estado": estado_do_plano(o["estado"].as_str().unwrap_or("")) }),
-                            })
-                            .collect();
+                        let itens = normalizar_itens_plano(a["itens"].as_array().ok_or("informe itens (lista de textos)")?);
                         self.plano(itens, &agente);
                     }
                     "marcar" => {
@@ -2299,16 +2346,28 @@ fn resposta_ao_agente(spec: &Value, valor: &Value) -> String {
         Value::Array(l) => l.iter().map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())).collect::<Vec<_>>().join(", "),
         outro => outro.to_string(),
     };
-    let Some(perguntas) = spec["perguntas"].as_array() else {
-        return format!("Resposta à pergunta \"{}\": {}", spec["pergunta"].as_str().unwrap_or(""), texto(valor));
+    let (respostas, observacoes) = match valor {
+        Value::Object(m) => (
+            m.get("respostas").unwrap_or(&Value::Null),
+            m.get("observacoes").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()),
+        ),
+        _ => (valor, None),
     };
-    let linhas = perguntas.iter().enumerate().map(|(i, p)| {
-        let p = p["pergunta"].as_str().unwrap_or("").trim();
-        let r = Some(texto(&valor[i])).filter(|r| !r.is_empty() && !valor[i].is_null()).unwrap_or_else(|| "(sem resposta)".into());
-        let dois_pontos = if p.ends_with(['?', ':']) { "" } else { ":" };
-        format!("- {p}{dois_pontos} {r}")
-    });
-    format!("Respostas às perguntas:\n{}", linhas.collect::<Vec<_>>().join("\n"))
+    let corpo = if let Some(perguntas) = spec["perguntas"].as_array() {
+        let linhas = perguntas.iter().enumerate().map(|(i, p)| {
+            let p = p["pergunta"].as_str().unwrap_or("").trim();
+            let r = Some(texto(&respostas[i])).filter(|r| !r.is_empty() && !respostas[i].is_null()).unwrap_or_else(|| "(sem resposta)".into());
+            let dois_pontos = if p.ends_with(['?', ':']) { "" } else { ":" };
+            format!("- {p}{dois_pontos} {r}")
+        });
+        format!("Respostas às perguntas:\n{}", linhas.collect::<Vec<_>>().join("\n"))
+    } else {
+        format!("Resposta à pergunta \"{}\": {}", spec["pergunta"].as_str().unwrap_or(""), texto(respostas))
+    };
+    match observacoes {
+        Some(obs) => format!("{corpo}\n\nOutras observações: {obs}"),
+        None => corpo,
+    }
 }
 
 /// O que o evento guarda da entrada e do resultado; o resto vai para um arquivo (`guardar_inteiros`).
@@ -2531,7 +2590,17 @@ pub fn transcricao(eventos: &[Value]) -> String {
         let ag = |e: &Value| agentes::nome(e["agente"].as_str().unwrap_or(""));
         match e["tipo"].as_str().unwrap_or("") {
             "usuario" => {
-                s.push_str(&format!("\n### {}\n{}\n", if e["orquestrador"] == true { "Orquestrador" } else { "Paulo" }, e["texto"].as_str().unwrap_or("")));
+                let refs = referencias::do_evento(e);
+                s.push_str(&format!("\n### {}\n", if e["orquestrador"] == true { "Orquestrador" } else { "Paulo" }));
+                if !refs.is_empty() {
+                    s.push_str(&referencias::formatar_para_transcricao(&refs));
+                    s.push('\n');
+                }
+                let txt = e["texto"].as_str().unwrap_or("");
+                if !txt.is_empty() || refs.is_empty() {
+                    s.push_str(txt);
+                    s.push('\n');
+                }
                 for a in e["anexos"].as_array().into_iter().flatten() {
                     s.push_str(&format!("(anexo: {})\n", a["caminho"].as_str().or(a["nome"].as_str()).unwrap_or("")));
                 }
@@ -2540,7 +2609,7 @@ pub fn transcricao(eventos: &[Value]) -> String {
                 let v = |k: &str| t[k].as_str().unwrap_or("").to_string();
                 s.push_str(&format!("\n(tarefa {} \"{}\", com o {}: {})\n{}\n", t["id"], v("tarefa"), v("modelo"), v("estado"), v("texto")));
             },
-            "chamado" => s.push_str(&format!("\n### Canal \"{}\" do chat, {}\n{}\n", e["nome"].as_str().unwrap_or(""), if e["de"] == "paulo" { "Paulo" } else { e["de"].as_str().unwrap_or("") }, e["texto"].as_str().unwrap_or(""))),
+            "chamado" => s.push_str(&format!("\n### Canal \"{}\" do Swarm, {}\n{}\n", e["nome"].as_str().unwrap_or(""), if e["de"] == "paulo" { "Paulo" } else { e["de"].as_str().unwrap_or("") }, e["texto"].as_str().unwrap_or(""))),
             "texto" => s.push_str(&format!("\n### {}\n{}\n", ag(e), e["texto"].as_str().unwrap_or(""))),
             "mcp_login" if e["estado"] == "conectado" => s.push_str(&format!("\n(o Paulo entrou no servidor MCP {})\n", e["servidor"].as_str().unwrap_or(""))),
             "formulario" => {
@@ -2604,7 +2673,7 @@ async fn bloqueando<T: Send + 'static>(f: impl FnOnce() -> Result<T, Erro> + Sen
 }
 
 fn conexao(bancada: &str) -> Result<Connection, Erro> {
-    db::abrir(&crate::bancada::banco_da(bancada))
+    db::abrir_conexao(&crate::bancada::banco_da(bancada))
 }
 
 /// `GET /api/conversas?item=&arvore=1&arquivadas=1`
@@ -2831,6 +2900,15 @@ pub async fn encerrar(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     Ok(Json(json!({ "ok": true })))
 }
 
+/// `POST /api/conversas/{id}/aba-fechada`: a tela avisa que o usuário fechou explicitamente a aba da conversa.
+pub async fn aba_fechada(State(b): State<Banco>, Path(id): Path<i64>) -> R {
+    let banc = bancada_de(&b)?;
+    if let Some(v) = viva_se_houver(&banc.caminho, id) {
+        let _ = v.cmd.send(Cmd::AbaFechada);
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
 /// `GET /api/conversas/{id}/markdown`
 /// `GET /api/conversas/{id}/mencoes?q=`: o que dá para citar com `@` na caixa de escrever: arquivos da pasta da
 /// conversa (pelo caminho) e documentos do atelier (pelo título ou código).
@@ -2905,7 +2983,19 @@ pub async fn ramo(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Val
             "texto": format!("Nova conversa a partir de “{titulo}”: tudo até ali veio junto; a original continua como estava.") }))?;
         for e in eventos.iter().take(ate + 1) {
             seq += 1;
-            banco::gravar_evento(&c, n, seq, e)?;
+            if e.get("referencias").and_then(|r| r.as_array()).is_some() {
+                let mut copia = e.clone();
+                if let Some(arr) = copia.get_mut("referencias").and_then(|r| r.as_array_mut()) {
+                    for r in arr {
+                        if let Some(ev_idx) = r.get("evento").and_then(|x| x.as_u64()) {
+                            r["evento"] = json!(ev_idx + 1);
+                        }
+                    }
+                }
+                banco::gravar_evento(&c, n, seq, &copia)?;
+            } else {
+                banco::gravar_evento(&c, n, seq, e)?;
+            }
         }
         if !l.yolo {
             let mut nl = banco::ler(&c, n)?;
@@ -3202,6 +3292,7 @@ async fn ligar(socket: WebSocket, viva: Arc<Viva>) {
             "enviar" => Cmd::Enviar {
                 texto: d["texto"].as_str().unwrap_or("").to_string(),
                 anexos: d["anexos"].as_array().cloned().unwrap_or_default(),
+                referencias: referencias::extrair(&d["referencias"]),
                 oculto: false,
                 da_fila: d["da_fila"].as_u64(),
                 retorno: None,
@@ -3234,6 +3325,7 @@ async fn ligar(socket: WebSocket, viva: Arc<Viva>) {
             "empurrar" => Cmd::Empurrar { tudo: d["tudo"] == true },
             "digitando" => Cmd::Chat(chat::Pedido::Digitando(d["sim"] == true)),
             "enviar_agora" => Cmd::EnviarAgora { id: d["id"].as_u64().unwrap_or(0) },
+            "aba_fechada" => Cmd::AbaFechada,
             _ => continue,
         };
         if viva.cmd.send(c).is_err() {
@@ -3262,6 +3354,14 @@ mod testes_perguntas {
         assert_eq!(s["perguntas"].as_array().unwrap().len(), 3);
         assert_eq!(s["perguntas"][2]["opcional"], true);
         assert_eq!(resposta_ao_agente(&s, &json!(["Sim", "hoje", ""])), "Respostas às perguntas:\n- Sigo? Sim\n- Quando: hoje\n- Obs.: (sem resposta)");
+        assert_eq!(
+            resposta_ao_agente(&s, &json!({ "respostas": ["Sim", "hoje", ""], "observacoes": "Preferir horário da manhã" })),
+            "Respostas às perguntas:\n- Sigo? Sim\n- Quando: hoje\n- Obs.: (sem resposta)\n\nOutras observações: Preferir horário da manhã"
+        );
+        assert_eq!(
+            resposta_ao_agente(&s, &json!({ "respostas": ["Sim", "hoje", ""], "observacoes": "   " })),
+            "Respostas às perguntas:\n- Sigo? Sim\n- Quando: hoje\n- Obs.: (sem resposta)"
+        );
     }
 }
 
@@ -3297,6 +3397,20 @@ mod testes_fila {
             json!({ "id": 5, "texto": "dois\n", "anexos": [], "oculto": false }),
         ]);
         assert_eq!(m, json!({ "id": 0, "texto": "um\n\ndois", "anexos": [{ "nome": "a" }, { "nome": "b" }], "oculto": false, "juntas": 3 }));
+    }
+
+    #[test]
+    fn fila_junta_referencias_sem_duplicar() {
+        let r1 = json!({ "tipo": "trecho", "evento": 1, "autor": "claude", "texto": "abc" });
+        let r2 = json!({ "tipo": "imagem", "evento": 2, "autor": "claude", "caminho": "/tmp/x.png", "nome": "x.png" });
+        let m = juntar_fila(&[
+            json!({ "id": 3, "texto": "um", "anexos": [], "referencias": [r1, r2], "oculto": false }),
+            json!({ "id": 4, "texto": "dois", "anexos": [], "referencias": [r1], "oculto": false }),
+        ]);
+        let refs = m["referencias"].as_array().unwrap();
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0]["texto"], "abc");
+        assert_eq!(refs[1]["caminho"], "/tmp/x.png");
     }
 
     #[test]
@@ -3396,6 +3510,37 @@ mod testes_historia {
     }
 
     #[test]
+    fn troca_de_agente_leva_referencias_no_historico_e_na_nova_mensagem() {
+        let eventos = vec![
+            serde_json::json!({ "tipo": "texto", "agente": "claude", "hora": "2026-12-18T09:00:00-03:00", "texto": "Versão 1" }),
+            serde_json::json!({
+                "tipo": "usuario",
+                "hora": "2026-12-18T09:05:00-03:00",
+                "texto": "Revise este ponto",
+                "anexos": [],
+                "referencias": [{ "tipo": "trecho", "evento": 0, "autor": "claude", "hora": "2026-12-18T09:00:00-03:00", "texto": "Versão 1" }]
+            }),
+            serde_json::json!({ "tipo": "troca", "de": "claude", "para": "codex" }),
+        ];
+        let historia = super::transcricao(&eventos);
+        let nova_ref = vec![super::referencias::Referencia {
+            tipo: "mensagem".into(),
+            evento: Some(0),
+            autor: Some("claude".into()),
+            hora: Some("2026-12-18T09:00:00-03:00".into()),
+            texto: Some("Versão 1".into()),
+            caminho: None,
+            nome: None,
+        }];
+        let nova_msg = super::referencias::formatar_prompt("Agora continue", &nova_ref, &std::collections::HashSet::new());
+        let corpo = super::com_historia("começou com outro agente (Claude Code) e agora continua com você", &historia, &nova_msg, false);
+        assert!(corpo.contains("[Em referência a]"));
+        assert!(corpo.contains("[Referências citadas pelo Paulo]"));
+        assert!(corpo.contains("Mensagem de Claude Code (18/12/2026 09:00):\n> Versão 1"));
+        assert!(corpo.ends_with("\n\nAgora continue"));
+    }
+
+    #[test]
     fn comando_de_uma_ferramenta() {
         let c = |v| super::comando_de(&v);
         assert_eq!(c(serde_json::json!({ "command": "npm test", "description": "Testa" })).as_deref(), Some("npm test"));
@@ -3458,5 +3603,371 @@ mod testes_subagentes {
         let mut w = novo();
         mesclar_ferramenta(&mut w, &json!({ "toolCallId": "w1", "title": "wait", "status": "in_progress", "rawInput": { "senderThreadId": "x", "status": "inProgress" } }));
         assert_eq!(w["oculta"], true);
+    }
+}
+
+#[cfg(test)]
+mod testes_concorrencia {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    fn pasta_teste(nome: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("atelier-136-{nome}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn ator_para(bancada: &str, id: i64, conn: Connection) -> Ator {
+        let linha = banco::ler(&conn, id).unwrap();
+        let eventos = banco::eventos(&conn, id).unwrap();
+        let pendencias = pendencias::calcular(&eventos, |_, _| false, &[], &linha.estado["equipe_ignorada"]);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let viva = Arc::new(Viva {
+            cmd: tx,
+            saida: broadcast::channel(1024).0,
+            quadro: Mutex::new(Quadro {
+                linha,
+                eventos,
+                trabalhando: false,
+                iniciando: false,
+                fila: vec![],
+                proximo_id: 1,
+                fila_passou: 0,
+                sugestao: None,
+                equipe: vec![],
+                pendencias,
+            }),
+        });
+        Ator::novo(viva, conn, bancada.to_string(), id, None)
+    }
+
+    #[test]
+    fn concorrencia_gravacao_e_leitura_sem_database_is_locked() {
+        let dir = pasta_teste("estresse");
+        let bancada = dir.to_string_lossy().to_string();
+        let conn = db::abrir(&crate::bancada::banco_da(&bancada)).unwrap();
+
+        let n_escritores = 6usize;
+        let n_leitores = 4usize;
+        let voltas_escrita = 40usize;
+        let voltas_leitura = 60usize;
+
+        let mut ids = Vec::with_capacity(n_escritores);
+        for i in 0..n_escritores {
+            let id = banco::criar(&conn, None, "claude", Some(&bancada), &format!("papo-{i}"), &json!({})).unwrap();
+            ids.push(id);
+        }
+        drop(conn);
+
+        let barreira = Arc::new(Barrier::new(n_escritores + n_leitores));
+        let mut handles = Vec::new();
+
+        for (idx, &id) in ids.iter().enumerate() {
+            let b = bancada.clone();
+            let bar = barreira.clone();
+            handles.push(std::thread::spawn(move || {
+                let conn = conexao(&b).expect("abrir conexão do ator");
+                let mut ator = ator_para(&b, id, conn);
+                bar.wait();
+                for passo in 0..voltas_escrita {
+                    ator.novo_evento(json!({ "tipo": "texto", "texto": format!("msg-{idx}-{passo}") }));
+                    ator.q(|q| q.linha.titulo = format!("papo-{idx}-v{passo}"));
+                    ator.linha_suja = true;
+                    ator.gravar();
+                    assert!(!ator.falhou_ao_gravar, "ator {idx} falhou ao gravar no passo {passo}");
+
+                    // intercala transações BEGIN IMMEDIATE de orquestra (como despachar)
+                    if passo % 5 == 0 {
+                        let mut c_orq = conexao(&b).expect("abrir conexão da orquestra");
+                        let tx = c_orq.transaction_with_behavior(TransactionBehavior::Immediate).expect("BEGIN IMMEDIATE da orquestra");
+                        let filha = banco::criar(&tx, None, "claude", Some(&b), &format!("t-{idx}-{passo}"), &json!({})).expect("criar filha");
+                        tx.execute("UPDATE conversas SET pai_id = ? WHERE id = ?", rusqlite::params![id, filha]).expect("vincular filha");
+                        tx.execute(
+                            "INSERT INTO conversa_tarefas (pai_id, conversa_id, evento, titulo, pedido, agente, modelo, esforco, motivo, pasta, escreve, criada_em) \
+                             VALUES (?, ?, ?, ?, ?, 'claude', 'sonnet', '', '', ?, 1, ?)",
+                            rusqlite::params![id, filha, passo as i64, format!("t-{idx}-{passo}"), "pedido", &b, db::agora()],
+                        ).expect("inserir tarefa");
+                        tx.commit().expect("commit da orquestra");
+                    }
+                }
+            }));
+        }
+
+        for r in 0..n_leitores {
+            let b = bancada.clone();
+            let bar = barreira.clone();
+            let ids_leitura = ids.clone();
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                for passo in 0..voltas_leitura {
+                    let c = conexao(&b).expect("conversa::conexao sob contenção não deve retornar database is locked");
+                    let lista = banco::listar(&c, None, false, false).expect("listar sob contenção");
+                    assert!(lista.len() >= n_escritores);
+                    let alvo = ids_leitura[(r + passo) % ids_leitura.len()];
+                    let _ = banco::ler(&c, alvo).expect("ler conversa sob contenção");
+                    let _ = banco::eventos(&c, alvo).expect("ler eventos sob contenção");
+                    if passo % 10 == 0 {
+                        let _ = banco::criar(&c, None, "claude", Some(&b), &format!("novo-{r}-{passo}"), &json!({}))
+                            .expect("abrir novo papo sob contenção");
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("thread sem pânico");
+        }
+
+        let check = conexao(&bancada).unwrap();
+        for (idx, &id) in ids.iter().enumerate() {
+            let evs = banco::eventos(&check, id).unwrap();
+            assert_eq!(evs.len(), voltas_escrita, "ator {idx} deve ter todos os eventos persistidos");
+            let linha = banco::ler(&check, id).unwrap();
+            assert_eq!(linha.titulo, format!("papo-{idx}-v{}", voltas_escrita - 1));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ator_gravar_aborta_limpo_se_begin_immediate_falhar() {
+        let dir = pasta_teste("begin-falha");
+        let bancada = dir.to_string_lossy().to_string();
+        let caminho = crate::bancada::banco_da(&bancada);
+        let conn = db::abrir(&caminho).unwrap();
+        let id = banco::criar(&conn, None, "claude", Some(&bancada), "titulo-inicial", &json!({})).unwrap();
+        drop(conn);
+
+        let conn_ator = conexao(&bancada).unwrap();
+        conn_ator.execute_batch("PRAGMA busy_timeout = 50;").unwrap();
+        let mut ator = ator_para(&bancada, id, conn_ator);
+
+        // outra conexão segura uma transação de escrita além do busy_timeout do ator
+        let bloqueadora = db::abrir_conexao(&caminho).unwrap();
+        bloqueadora.execute_batch("BEGIN IMMEDIATE; UPDATE conversas SET titulo = 'lock' WHERE id = -1;").unwrap();
+
+        ator.novo_evento(json!({ "tipo": "texto", "texto": "nao-deve-vazar" }));
+        ator.q(|q| q.linha.titulo = "nao-deve-gravar".into());
+        ator.linha_suja = true;
+        ator.gravar();
+
+        assert!(ator.falhou_ao_gravar, "deve sinalizar falha quando BEGIN IMMEDIATE falha");
+        assert!(!ator.sujos.is_empty(), "não deve descartar eventos sujos quando a transação aborta");
+        assert!(ator.linha_suja, "não deve limpar linha_suja quando a transação aborta");
+
+        bloqueadora.execute_batch("ROLLBACK;").unwrap();
+        drop(bloqueadora);
+
+        // confere que nada vazou fora de transação para o banco
+        let ver = conexao(&bancada).unwrap();
+        assert!(banco::eventos(&ver, id).unwrap().is_empty(), "nenhum evento pode ser gravado fora de transação");
+        assert_eq!(banco::ler(&ver, id).unwrap().titulo, "titulo-inicial");
+
+        // sem o lock, nova tentativa grava tudo normalmente
+        ator.conn.execute_batch("PRAGMA busy_timeout = 10000;").unwrap();
+        ator.gravar();
+        assert!(ator.sujos.is_empty());
+        assert!(!ator.linha_suja);
+        assert_eq!(banco::eventos(&ver, id).unwrap().len(), 1);
+        assert_eq!(banco::ler(&ver, id).unwrap().titulo, "nao-deve-gravar");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn abrir_conexao_funciona_com_lock_de_escrita_ativo_e_sem_abrir_previo() {
+        let dir = pasta_teste("abrir-conexao");
+        let bancada = dir.to_string_lossy().to_string();
+        let caminho = crate::bancada::banco_da(&bancada);
+
+        // primeiro acesso via conexao() sem db::abrir prévio deve inicializar o banco
+        let c1 = conexao(&bancada).unwrap();
+        let modo: String = c1.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        let timeout: i64 = c1.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        let fk: i64 = c1.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+        assert_eq!(modo.to_lowercase(), "wal");
+        assert_eq!(timeout, 10_000);
+        assert_eq!(fk, 1);
+
+        // com uma transação BEGIN IMMEDIATE ativa, abrir_conexao não pode bloquear/falhar tentando mudar journal_mode
+        c1.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let c2 = db::abrir_conexao(&caminho).unwrap();
+        let timeout2: i64 = c2.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        let fk2: i64 = c2.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+        assert_eq!(timeout2, 10_000);
+        assert_eq!(fk2, 1);
+        let _ = banco::listar(&c2, None, false, false).unwrap();
+
+        c1.execute_batch("ROLLBACK;").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod testes_issue_135 {
+    use super::*;
+
+    fn ator_de_teste(estado_inicial: Value) -> (Ator, i64) {
+        let conn = db::abrir_em_memoria();
+        let id = banco::criar(&conn, None, "claude", None, "Teste 135", &estado_inicial).unwrap();
+        let linha = banco::ler(&conn, id).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let viva = Arc::new(Viva {
+            cmd: tx,
+            saida: broadcast::channel(64).0,
+            quadro: Mutex::new(Quadro {
+                linha,
+                eventos: vec![],
+                trabalhando: false,
+                iniciando: false,
+                fila: vec![],
+                proximo_id: 1,
+                fila_passou: 0,
+                sugestao: None,
+                equipe: vec![],
+                pendencias: vec![],
+            }),
+        });
+        let ator = Ator::novo(viva, conn, "/tmp/bancada-teste-135".into(), id, None);
+        (ator, id)
+    }
+
+    #[test]
+    fn mcp_plano_descarta_malformados_e_aceita_fallbacks() {
+        let (mut ator, _id) = ator_de_teste(json!({}));
+        let res = ator.ferramenta("plano", &json!({
+            "acao": "definir",
+            "itens": [
+                "Passo 1",
+                "   ",
+                "",
+                { "estado": "fazendo" },
+                { "texto": null, "estado": "pendente" },
+                { "texto": "   ", "estado": "feito" },
+                { "titulo": "Corrigir bug", "estado": "fazendo" },
+                { "title": "Write tests", "status": "completed" },
+                123,
+                null
+            ]
+        }));
+        assert!(res.is_ok());
+        let itens = ator.q(|q| q.linha.estado["plano"]["itens"].as_array().cloned().unwrap_or_default());
+        assert_eq!(itens.len(), 3);
+        assert_eq!(itens[0], json!({ "texto": "Passo 1", "estado": "pendente" }));
+        assert_eq!(itens[1], json!({ "texto": "Corrigir bug", "estado": "fazendo" }));
+        assert_eq!(itens[2], json!({ "texto": "Write tests", "estado": "feito" }));
+        assert!(itens.iter().all(|x| x["texto"].is_string()));
+    }
+
+    #[test]
+    fn acp_plan_e_plan_update_com_content_nulo_ou_ausente() {
+        let (mut ator, _id) = ator_de_teste(json!({}));
+        ator.atualizacao(&json!({
+            "sessionUpdate": "plan",
+            "entries": [
+                { "status": "in_progress" },
+                { "content": null, "status": "pending" },
+                { "content": "   ", "status": "completed" },
+                { "content": "Analisar código", "status": "in_progress" }
+            ]
+        }));
+        let itens = ator.q(|q| q.linha.estado["plano"]["itens"].as_array().cloned().unwrap_or_default());
+        assert_eq!(itens, vec![json!({ "texto": "Analisar código", "estado": "fazendo" })]);
+
+        ator.atualizacao(&json!({
+            "sessionUpdate": "plan_update",
+            "plan": {
+                "entries": [
+                    { "content": null, "status": "in_progress" },
+                    { "title": "Aplicar correção", "status": "completed" }
+                ]
+            }
+        }));
+        let itens = ator.q(|q| q.linha.estado["plano"]["itens"].as_array().cloned().unwrap_or_default());
+        assert_eq!(itens, vec![json!({ "texto": "Aplicar correção", "estado": "feito" })]);
+    }
+
+    #[test]
+    fn recupera_estado_legado_com_texto_null_no_banco_e_no_resumo() {
+        let conn = db::abrir_em_memoria();
+        let legado = json!({
+            "plano": {
+                "agente": "claude",
+                "itens": [
+                    { "texto": null, "estado": "fazendo" },
+                    { "texto": "Item válido", "estado": "pendente" },
+                    { "estado": "feito" }
+                ],
+                "antes": [null, "", "Anterior válido"]
+            },
+            "tarefas_antes": [
+                { "agente": "claude", "itens": [{ "texto": null, "estado": "feito" }] },
+                { "agente": "claude", "itens": [{ "texto": null, "estado": "feito" }, { "texto": "Feito antes", "estado": "feito" }] }
+            ]
+        });
+        let id = banco::criar(&conn, None, "claude", None, "Legado", &legado).unwrap();
+        let linha = banco::ler(&conn, id).unwrap();
+        assert_eq!(linha.estado["plano"]["itens"], json!([{ "texto": "Item válido", "estado": "pendente" }]));
+        assert_eq!(linha.estado["plano"]["antes"], json!(["Anterior válido"]));
+        assert_eq!(linha.estado["tarefas_antes"].as_array().unwrap().len(), 1);
+        assert_eq!(linha.estado["tarefas_antes"][0]["itens"], json!([{ "texto": "Feito antes", "estado": "feito" }]));
+
+        // se todos os itens do plano legado eram nulos, o plano é removido
+        let so_nulos = json!({ "plano": { "agente": "claude", "itens": [{ "texto": null, "estado": "fazendo" }] } });
+        let id2 = banco::criar(&conn, None, "claude", None, "Só nulos", &so_nulos).unwrap();
+        let linha2 = banco::ler(&conn, id2).unwrap();
+        assert!(linha2.estado.get("plano").is_none());
+
+        // mesmo se o Quadro em memória tiver estado corrompido, resumo() sanitiza ao enviar
+        let (ator, _) = ator_de_teste(json!({}));
+        ator.q(|q| q.linha.estado = so_nulos);
+        let resumo = ator.q(|q| q.resumo());
+        assert!(resumo["estado"].get("plano").is_none());
+    }
+
+    #[test]
+    fn ver_se_fechou_ignora_desconexao_involuntaria_e_avisa_em_fechamento_explicito() {
+        let (mut ator, _id) = ator_de_teste(json!({}));
+        ator.q(|q| q.trabalhando = true);
+
+        // 1) conversa teve tela e desconectou involuntariamente (ErrorBoundary / reconexão WS): teve_tela = true, aba_fechada = false
+        let sub = ator.viva.saida.subscribe();
+        ator.avaliar_fechamento(true);
+        assert!(ator.teve_tela);
+        drop(sub);
+        assert_eq!(ator.viva.saida.receiver_count(), 0);
+
+        ator.sem_tela = Some(Instant::now() - Duration::from_secs(5));
+        ator.avaliar_fechamento(true);
+        assert_eq!(ator.avisado, None, "desconexão involuntária não deve disparar aviso");
+        assert!(ator.sem_tela.is_none());
+
+        // 2) fechamento explícito da aba: aba_fechada = true
+        ator.aba_fechada = true;
+        ator.sem_tela = Some(Instant::now() - Duration::from_secs(5));
+        ator.avaliar_fechamento(true);
+        assert_eq!(ator.avisado, Some("trabalhando"), "fechamento explícito deve disparar aviso");
+
+        // tela reconecta (ou outra aba continua aberta): limpa estado de fechada e aviso
+        let _sub = ator.viva.saida.subscribe();
+        ator.avaliar_fechamento(true);
+        assert!(!ator.aba_fechada);
+        assert_eq!(ator.avisado, None);
+        assert!(ator.sem_tela.is_none());
+
+        // 3) conversa acordada sem nunca ter tido tela (ex.: chamado do Chat/Swarm) e parada: inicia sem_tela e encerra após FOLGA
+        let (mut headless, _id2) = ator_de_teste(json!({}));
+        assert!(!headless.teve_tela);
+        assert!(!headless.aba_fechada);
+        headless.sessao_viva = Some("sessao-teste".into());
+        headless.avaliar_fechamento(true);
+        assert!(headless.sem_tela.is_some(), "conversa headless deve iniciar sem_tela");
+        assert!(headless.sessao_viva.is_some(), "antes de FOLGA ainda não encerra");
+
+        headless.sem_tela = Some(Instant::now() - FOLGA - Duration::from_secs(1));
+        headless.ultimo_sinal = Instant::now() - FOLGA - Duration::from_secs(1);
+        headless.avaliar_fechamento(true);
+        assert!(headless.sessao_viva.is_none(), "após FOLGA deve encerrar o agente");
     }
 }

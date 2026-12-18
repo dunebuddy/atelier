@@ -9,7 +9,7 @@ use crate::api::Banco;
 use crate::bancada::Orquestrador;
 use crate::db::{self, Erro, Res};
 use axum::{extract::{Path, State}, Json};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path as Caminho, PathBuf};
@@ -316,7 +316,7 @@ fn andar(bancada: &str) {
         let Some(t) = fila.iter().find(|t| t.id == id) else { continue };
         let _ = conn.execute("UPDATE conversa_tarefas SET estado = 'rodando', agora = 'Começando', comecou_em = ? WHERE id = ?", params![db::agora(), id]);
         match obter(bancada, t.conversa_id) {
-            Ok(v) => { let _ = v.cmd.send(Cmd::Enviar { texto: t.pedido.clone(), anexos: vec![], oculto: false, da_fila: None, retorno: None }); }
+            Ok(v) => { let _ = v.cmd.send(Cmd::Enviar { texto: t.pedido.clone(), anexos: vec![], referencias: vec![], oculto: false, da_fila: None, retorno: None }); }
             Err(e) => eprintln!("atelier: tarefa {id}: {}", e.to_string()),
         }
         avisar_pai(bancada, t.pai_id, None);
@@ -386,7 +386,7 @@ pub async fn ferramenta(bancada: &str, id: i64, nome: &str, a: &Value) -> Option
 fn despachar(bancada: &str, pai: &banco::Linha, a: &Value) -> Result<Value, String> {
     let texto = |k: &str| a[k].as_str().map(str::trim).filter(|s| !s.is_empty());
     let pedido = texto("pedido").ok_or("informe `pedido`: tudo o que o outro modelo precisa saber (ele não vê esta conversa)")?;
-    let conn = conexao(bancada).map_err(|e| e.to_string())?;
+    let mut conn = conexao(bancada).map_err(|e| e.to_string())?;
     let erro = |e: rusqlite::Error| e.to_string();
 
     // de novo a mesma: continua a conversa dela, com o mesmo modelo
@@ -421,7 +421,7 @@ fn despachar(bancada: &str, pai: &banco::Linha, a: &Value) -> Result<Value, Stri
         if rodando {
             if let Some(v) = viva_se_houver(bancada, conversa_id) {
                 let _ = v.cmd.send(Cmd::Parar);
-                let _ = v.cmd.send(Cmd::Enviar { texto: pedido.into(), anexos: vec![], oculto: false, da_fila: None, retorno: None });
+                let _ = v.cmd.send(Cmd::Enviar { texto: pedido.into(), anexos: vec![], referencias: vec![], oculto: false, da_fila: None, retorno: None });
             }
         }
         avisar_pai(bancada, pai.id, None);
@@ -461,7 +461,7 @@ fn despachar(bancada: &str, pai: &banco::Linha, a: &Value) -> Result<Value, Stri
 
     let esforco = texto("esforco").unwrap_or("");
     let estado = json!({ "fixo": { "modelo": modelo, "esforco": esforco } });
-    let tx = conn.unchecked_transaction().map_err(erro)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(erro)?;
     let filha = banco::criar(&tx, pai.item_id, agente, Some(&pasta), titulo, &estado).map_err(|e| e.to_string())?;
     tx.execute("UPDATE conversas SET pai_id = ?, titulo_manual = 1, yolo = ? WHERE id = ?", params![pai.id, pai.yolo as i64, filha]).map_err(erro)?;
     let evento: i64 = tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM conversa_eventos WHERE conversa_id = ?", [pai.id], |r| r.get(0)).map_err(erro)?;
@@ -1099,7 +1099,7 @@ fn entregar(bancada: &str, conn: &Connection, pai: i64, filha: i64, estado: &str
     }]);
     let v: Arc<super::Viva> = obter(bancada, pai)?;
     let _ = v.cmd.send(Cmd::Equipe { nota: None, aviso: None });
-    let _ = v.cmd.send(Cmd::Enviar { texto: m, anexos: vec![], oculto: false, da_fila: None, retorno: Some(retorno) });
+    let _ = v.cmd.send(Cmd::Enviar { texto: m, anexos: vec![], referencias: vec![], oculto: false, da_fila: None, retorno: Some(retorno) });
     Ok(())
 }
 

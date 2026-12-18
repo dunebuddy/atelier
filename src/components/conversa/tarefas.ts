@@ -1,7 +1,7 @@
 import type { Trabalho } from "./Trabalhos";
 
-const limpa = (s: string) =>
-  s
+const limpa = (s: unknown) =>
+  (typeof s === "string" ? s : "")
     .trim()
     .toLowerCase()
     .normalize("NFD")
@@ -12,7 +12,7 @@ const limpa = (s: string) =>
 
 /** Reduz gerúndio em português (-ando/-endo/-indo/-ondo) ao infinitivo (-ar/-er/-ir/-or),
  *  cobrindo a forma em andamento (`activeForm`) que agentes como o Claude Code enviam enquanto executam um item. */
-function canonPt(s: string): string {
+function canonPt(s: unknown): string {
   return limpa(s).replace(/\b([a-z]+?)(ando|endo|indo|ondo)\b/g, (_, rad: string, term: string) => {
     const vogal = term === "ando" ? "ar" : term === "endo" ? "er" : term === "indo" ? "ir" : "or";
     return `${rad}${vogal}`;
@@ -30,7 +30,8 @@ function basesIngles(palavra: string): string[] {
 
 /** Verdadeiro se dois títulos representam a mesma tarefa (mesmo texto, pontuação/numeração leve,
  *  ou variação infinitivo ↔ gerúndio). */
-export function mesmaTarefa(a: string, b: string): boolean {
+export function mesmaTarefa(a: unknown, b: unknown): boolean {
+  if (typeof a !== "string" || typeof b !== "string") return false;
   const ca = canonPt(a);
   const cb = canonPt(b);
   if (!ca || !cb) return false;
@@ -44,13 +45,15 @@ export function mesmaTarefa(a: string, b: string): boolean {
   return ba.some((x) => bb.includes(x));
 }
 
-export function correspondeAoTrabalho(t: Trabalho, texto: string): boolean {
-  return mesmaTarefa(t.tarefa, texto) || !!t.anteriores?.some((a) => mesmaTarefa(a, texto));
+export function correspondeAoTrabalho(t: Trabalho, texto: unknown): boolean {
+  if (typeof texto !== "string" || !texto.trim()) return false;
+  return mesmaTarefa(t?.tarefa, texto) || !!t?.anteriores?.some((a) => mesmaTarefa(a, texto));
 }
 
-export function trabalhoDaTarefa(equipe: Trabalho[], texto: string): Trabalho | undefined {
+export function trabalhoDaTarefa(equipe: Trabalho[], texto: unknown): Trabalho | undefined {
+  if (typeof texto !== "string" || !texto.trim()) return undefined;
   return (
-    equipe.findLast((t) => mesmaTarefa(t.tarefa, texto)) ??
-    equipe.findLast((t) => t.anteriores?.some((a) => mesmaTarefa(a, texto)))
+    equipe.findLast((t) => mesmaTarefa(t?.tarefa, texto)) ??
+    equipe.findLast((t) => t?.anteriores?.some((a) => mesmaTarefa(a, texto)))
   );
 }

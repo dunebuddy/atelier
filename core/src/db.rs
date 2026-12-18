@@ -3,10 +3,12 @@
 //! Tipos e propriedades são dados (como no Notion). O item guarda os valores das propriedades num JSON
 //! `{ "<id da propriedade>": valor }`; trocar o tipo do item não apaga valor nenhum.
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug)]
 pub enum Erro {
@@ -37,13 +39,27 @@ pub fn agora() -> String {
     chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string()
 }
 
+static ABERTOS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+fn abertos() -> &'static Mutex<HashSet<PathBuf>> {
+    ABERTOS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn chave_banco(caminho: &Path) -> PathBuf {
+    std::fs::canonicalize(caminho).unwrap_or_else(|_| caminho.to_path_buf())
+}
+
+fn tx_escrita(conn: &Connection) -> rusqlite::Result<Transaction<'_>> {
+    Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+}
+
 pub fn abrir(caminho: &Path) -> Res<Connection> {
     if let Some(dir) = caminho.parent() {
         std::fs::create_dir_all(dir).map_err(|e| Erro::Invalido(format!("não criei {dir:?}: {e}")))?;
     }
     let mut conn = Connection::open(caminho)?;
     conn.profile(Some(crate::telemetria::consulta_sqlite));
-    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
+    conn.execute_batch("PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
     let antes: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     migrar(&conn)?;
     limpar_marca_historico(&conn)?;
@@ -51,6 +67,19 @@ pub fn abrir(caminho: &Path) -> Res<Connection> {
     if antes < 12 && conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM itens)", [], |r| r.get::<_, bool>(0))? {
         limpar_sementes(&conn)?;
     }
+    abertos().lock().unwrap_or_else(|e| e.into_inner()).insert(chave_banco(caminho));
+    Ok(conn)
+}
+
+/// Abre uma nova conexão com um banco já inicializado (sem reexecutar `journal_mode=WAL`, migrações nem
+/// `limpar_marca_historico`). Se o arquivo ainda não foi inicializado neste processo, delega para `abrir`.
+pub fn abrir_conexao(caminho: &Path) -> Res<Connection> {
+    if !caminho.exists() || !abertos().lock().unwrap_or_else(|e| e.into_inner()).contains(&chave_banco(caminho)) {
+        return abrir(caminho);
+    }
+    let mut conn = Connection::open(caminho)?;
+    conn.profile(Some(crate::telemetria::consulta_sqlite));
+    conn.execute_batch("PRAGMA busy_timeout=10000; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
     Ok(conn)
 }
 
@@ -752,7 +781,7 @@ pub fn limpar_sementes(conn: &Connection) -> Res<()> {
     if itens > 0 {
         return Err(Erro::Invalido("a bancada já tem documentos; os tipos não foram tirados".into()));
     }
-    let tx = conn.unchecked_transaction()?;
+    let tx = tx_escrita(conn)?;
     tx.execute("DELETE FROM visoes WHERE fixa = 0", [])?;
     tx.execute("DELETE FROM tipos", [])?;
     tx.execute("DELETE FROM propriedades WHERE especie <> 'status'", [])?;
@@ -883,7 +912,7 @@ pub fn abrir_em_memoria() -> Connection {
 pub(crate) fn migrar(conn: &Connection) -> Res<()> {
     let versao: usize = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize;
     for (i, sql) in MIGRACOES.iter().enumerate().skip(versao) {
-        let tx = conn.unchecked_transaction()?;
+        let tx = tx_escrita(conn)?;
         tx.execute_batch(sql)?;
         tx.execute_batch(&format!("PRAGMA user_version = {}", i + 1))?;
         if i + 1 == 15 {
@@ -1024,7 +1053,7 @@ pub fn limpar_marca_historico(conn: &Connection) -> Res<usize> {
 
 /// Os documentos com a opção `de` passam a ter `para` (que já existe), e `de` sai da lista.
 fn fundir_opcao(conn: &Connection, tipo_id: Option<i64>, prop_id: i64, de: &str, para: &str) -> Res<()> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = tx_escrita(conn)?;
     let chave = prop_id.to_string();
     // o nome certo de `para` (a caixa pode ser outra)
     let linhas: Vec<(i64, Option<i64>, String)> = tx
@@ -1403,7 +1432,7 @@ pub fn mudar_opcao(conn: &Connection, tipo_id: Option<i64>, prop_id: i64, nome: 
             }
         }
     }
-    let tx = conn.unchecked_transaction()?;
+    let tx = tx_escrita(conn)?;
     let txt = lista.to_string();
     if no_tipo {
         tx.execute("UPDATE tipo_propriedades SET opcoes = ? WHERE tipo_id = ? AND propriedade_id = ?", params![txt, tipo_id, prop_id])?;
@@ -1466,7 +1495,7 @@ pub fn itens_com_valor(conn: &Connection, prop_id: i64) -> Res<i64> {
 
 pub fn apagar_propriedade(conn: &Connection, id: i64) -> Res<()> {
     existe(conn, "propriedades", id)?;
-    let tx = conn.unchecked_transaction()?;
+    let tx = tx_escrita(conn)?;
     tx.execute("DELETE FROM propriedades WHERE id = ?", [id])?;
     tx.execute(&format!("UPDATE itens SET props = json_remove(props, '$.\"{id}\"')"), [])?;
     tx.commit()?;
@@ -2162,7 +2191,7 @@ pub fn atualizar_item(conn: &Connection, id: i64, dados: &Value) -> Res<()> {
             return Ok(());
         }
     }
-    let tx = conn.unchecked_transaction()?;
+    let tx = tx_escrita(conn)?;
     let mut eventos: Vec<String> = vec![];
     let mut editou_texto = false;
 
@@ -2303,7 +2332,7 @@ pub fn apagar_de_vez(conn: &Connection, id: i64) -> Res<()> {
     if !na_lixeira {
         return Err(Erro::Invalido("só apaga de vez o que já está na lixeira".into()));
     }
-    let tx = conn.unchecked_transaction()?;
+    let tx = tx_escrita(conn)?;
     tx.execute("DELETE FROM versoes WHERE (alvo = 'item' AND alvo_id = ?1) OR (alvo = 'nota' AND alvo_id IN (SELECT id FROM notas WHERE item_id = ?1))", [id])?;
     tx.execute("DELETE FROM itens WHERE id = ?", [id])?;
     tx.commit()?;
@@ -2312,7 +2341,7 @@ pub fn apagar_de_vez(conn: &Connection, id: i64) -> Res<()> {
 
 /// Esvazia a lixeira: itens e notas apagados somem de vez. Devolve quantos itens e notas saíram.
 pub fn esvaziar_lixeira(conn: &Connection) -> Res<(usize, usize)> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = tx_escrita(conn)?;
     tx.execute("DELETE FROM versoes WHERE alvo = 'item' AND alvo_id IN (SELECT id FROM itens WHERE apagado_em IS NOT NULL)", [])?;
     tx.execute("DELETE FROM versoes WHERE alvo = 'nota' AND alvo_id IN (SELECT id FROM notas WHERE apagado_em IS NOT NULL OR item_id IN (SELECT id FROM itens WHERE apagado_em IS NOT NULL))", [])?;
     let notas = tx.execute("DELETE FROM notas WHERE apagado_em IS NOT NULL", [])?;
@@ -2324,7 +2353,7 @@ pub fn esvaziar_lixeira(conn: &Connection) -> Res<(usize, usize)> {
 /// Apaga de vez o que está na lixeira há mais de `dias` dias (itens e notas).
 pub fn esvaziar_lixeira_antiga(conn: &Connection, dias: u32) -> Res<(usize, usize)> {
     let corte = (chrono::Local::now() - chrono::Duration::days(dias as i64)).format("%Y-%m-%dT%H:%M:%S%:z").to_string();
-    let tx = conn.unchecked_transaction()?;
+    let tx = tx_escrita(conn)?;
     tx.execute("DELETE FROM versoes WHERE alvo = 'item' AND alvo_id IN (SELECT id FROM itens WHERE apagado_em < ?)", [&corte])?;
     tx.execute("DELETE FROM versoes WHERE alvo = 'nota' AND alvo_id IN (SELECT id FROM notas WHERE apagado_em < ?1 OR item_id IN (SELECT id FROM itens WHERE apagado_em < ?1))", [&corte])?;
     let notas = tx.execute("DELETE FROM notas WHERE apagado_em < ?", [&corte])?;

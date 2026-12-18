@@ -232,6 +232,7 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/conversas/{id}", patch(crate::conversa::mudar).delete(crate::conversa::apagar))
         .route("/api/conversas/{id}/markdown", get(crate::conversa::markdown))
         .route("/api/conversas/{id}/encerrar", post(crate::conversa::encerrar))
+        .route("/api/conversas/{id}/aba-fechada", post(crate::conversa::aba_fechada))
         .route("/api/conversas/{id}/ramo", post(crate::conversa::ramo))
         .route("/api/conversas/{id}/mencoes", get(crate::conversa::mencoes))
         .route("/api/conversas/{id}/ferramenta", post(crate::conversa::ferramenta))
@@ -1220,7 +1221,7 @@ async fn tela(State(b): State<Banco>, Json(d): Json<Value>) -> R {
                 None => banc()?.caminho,
             };
             let p = std::path::Path::new(&pasta);
-            // app = claude|codex|deepseek: abre o agente com janela própria na pasta, em vez do Explorer
+            // app = claude|codex|deepseek|cursor|goose|opencode: abre o agente com janela própria na pasta, em vez do Explorer
             if let Some(app) = txt("app") {
                 let foi = crate::apps::abrir(&app, p).map_err(Erro::Invalido)?;
                 return Ok(Json(json!({ "ok": true, "pasta": pasta, "app": app, "pasta_foi_junto": foi })));

@@ -19,7 +19,7 @@ export function ListaCanais({ canais, atual, abrir, novo }: { canais: Canal[]; a
   const diretas = canais.filter((c) => grupo(c) === 1), encerrados = canais.filter((c) => grupo(c) === 2);
   return (
     <nav className="cv-lista ch-lista" aria-label="Canais">
-      <div className="cv-lista-cab"><b>Chat</b><button className="cv-icone" title="Novo canal" aria-label="Novo canal" onClick={novo}><Plus size={16} /></button></div>
+      <div className="cv-lista-cab"><b>Swarm</b><button className="cv-icone" title="Novo canal" aria-label="Novo canal" onClick={novo}><Plus size={16} /></button></div>
       <Grupo nome="Canais">{canais.filter((c) => grupo(c) === 0).map(item)}</Grupo>
       {diretas.length > 0 && <Grupo nome="Entre dois agentes">{diretas.map(item)}</Grupo>}
       {encerrados.length > 0 && <Grupo nome="Encerrados">{encerrados.map(item)}</Grupo>}

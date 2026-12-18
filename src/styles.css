@@ -1565,6 +1565,8 @@ body.arrastando-visao, body.arrastando-visao * { user-select: none; cursor: grab
 .ver-imagem-seta.esq { left: 12px; } .ver-imagem-seta.dir { right: 12px; }
 .ver-imagem-barra { position: absolute; left: 0; right: 0; bottom: 0; height: 46px; display: flex; align-items: center; gap: 4px; padding: 0 14px; background: rgba(0,0,0,.45); font-size: 13px; }
 .ver-imagem-barra button { width: 32px; height: 32px; }
+.ver-imagem-barra .ver-imagem-responder { width: auto; height: 30px; padding: 0 11px; margin-right: 6px; display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 550; background: rgba(255,255,255,.12); color: #fff; border: 1px solid rgba(255,255,255,.18); }
+.ver-imagem-barra .ver-imagem-responder:hover { background: var(--acento); border-color: var(--acento); color: var(--acento-texto); }
 .ver-imagem-barra .ver-imagem-pct { width: auto; padding: 0 8px; font-variant-numeric: tabular-nums; font-size: 12.5px; }
 .ver-imagem-nome { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 45%; }
 .ver-imagem-info { color: #a8a8b0; margin-left: 10px; font-variant-numeric: tabular-nums; }

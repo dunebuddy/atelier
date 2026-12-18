@@ -2,11 +2,17 @@
 // amplia em volta do ponteiro, arrastar move, duplo clique alterna encaixar ↔ 100%; Esc, clique fora ou × fecham;
 // ← → passam pelas outras imagens do mesmo lugar. Quem quiser abrir chama `verImagem` (ou o evento "atelier:ver-imagem").
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, ExternalLink, FolderOpen, Maximize, Minus, Plus, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, ExternalLink, FolderOpen, Maximize, Minus, Plus, Reply, X } from "lucide-react";
 import { api } from "../api";
+import { menuDe } from "../menuContexto";
 import { falhou } from "../ui";
 
-export interface ImagemVista { src: string; nome?: string }
+export interface ImagemVista {
+  src: string;
+  nome?: string;
+  /** ação "Responder a isto" quando aberta de uma conversa */
+  responder?: () => void;
+}
 
 /** Abre o visualizador com `lista` (a `i`-ésima à vista). */
 export function verImagem(lista: ImagemVista[], i = 0) {
@@ -112,7 +118,14 @@ export function VisualizadorDeImagem() {
   const pct = Math.round(vista.s * 100);
 
   return (
-    <div className="ver-imagem" role="dialog" aria-label="Imagem">
+    <div
+      className="ver-imagem"
+      role="dialog"
+      aria-label="Imagem"
+      onContextMenu={menuDe(() => [
+        atual.responder && { rotulo: "Responder a isto", icone: <Reply size={14} />, ao: () => { atual.responder!(); fechar(); } },
+      ])}
+    >
       <div
         className="ver-imagem-palco"
         ref={palco}
@@ -166,6 +179,15 @@ export function VisualizadorDeImagem() {
         {nat && <span className="ver-imagem-info">{nat.w} × {nat.h}</span>}
         {lista.length > 1 && <span className="ver-imagem-info">{i + 1} de {lista.length}</span>}
         <span className="espaco" />
+        {atual.responder && (
+          <button
+            className="ver-imagem-responder"
+            title="Responder a isto na conversa"
+            onClick={() => { atual.responder!(); fechar(); }}
+          >
+            <Reply size={14} /> <span>Responder a isto</span>
+          </button>
+        )}
         <button title="Diminuir (−)" onClick={() => zoom(0.8)}><Minus size={15} /></button>
         <button className="ver-imagem-pct" title="Tamanho real (1)" onClick={() => setVista({ s: 1, x: 0, y: 0 })}>{pct}%</button>
         <button title="Aumentar (+)" onClick={() => zoom(1.25)}><Plus size={15} /></button>

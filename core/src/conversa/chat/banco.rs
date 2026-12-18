@@ -2,7 +2,7 @@
 
 use super::super::banco::Linha;
 use crate::db::{self, Erro, Res};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -77,25 +77,25 @@ pub fn com<T>(f: impl FnOnce(&Connection) -> Res<T>) -> Res<T> {
     if g.is_none() {
         *g = Some(abrir(&crate::bancada::pasta_atelier().join("chat.db"))?);
     }
-    let c = g.as_ref().expect("acabou de abrir");
-    let tx = c.unchecked_transaction()?;
-    let r = f(c)?;
+    let c = g.as_mut().expect("acabou de abrir");
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let r = f(&tx)?;
     tx.commit()?;
     Ok(r)
 }
 
 pub fn abrir(caminho: &Path) -> Res<Connection> {
-    let c = Connection::open(caminho)?;
-    c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
+    let mut c = Connection::open(caminho)?;
+    c.execute_batch("PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
     let versao: usize = c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize;
     for (i, sql) in MIGRACOES.iter().enumerate().skip(versao) {
-        let tx = c.unchecked_transaction()?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(sql)?;
         tx.execute_batch(&format!("PRAGMA user_version = {}", i + 1))?;
         tx.commit()?;
     }
-    let tx = c.unchecked_transaction()?;
-    recomecar(&c)?;
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    recomecar(&tx)?;
     tx.commit()?;
     Ok(c)
 }
@@ -303,7 +303,7 @@ pub fn soltar(c: &Connection, a: &Agente) -> Res<Vec<i64>> {
 pub fn definir_papel(c: &Connection, a: &Agente, papel: &str, fora: impl Fn(i64) -> bool) -> Res<()> {
     let papel = &super::texto::uma_linha(papel);
     if papel.eq_ignore_ascii_case("todos") {
-        return Err(Erro::Invalido("\"todos\" chama todo mundo no chat. Escolha outro nome.".into()));
+        return Err(Erro::Invalido("\"todos\" chama todo mundo no Swarm. Escolha outro nome.".into()));
     }
     if !papel.is_empty() {
         for outro in agentes(c, "WHERE a.bancada = ? AND a.papel = ? AND a.id <> ?", params![a.bancada, papel, a.id])? {

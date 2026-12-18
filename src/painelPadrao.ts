@@ -218,7 +218,7 @@ export function nomeDaPeca(a: Peca, programas?: { id: string; nome: string }[]):
 }
 
 const ROTULO_ROTA: Record<string, string> = {
-  inicio: "Início", chat: "Chat", cofre: "Cofre", lixeira: "Lixeira", desempenho: "Desempenho", site: "Site", consulta: "Consulta", lista: "Lista", sql: "Consulta SQL", tipo: "Tipo",
+  inicio: "Início", chat: "Swarm", cofre: "Cofre", lixeira: "Lixeira", desempenho: "Desempenho", site: "Site", consulta: "Consulta", lista: "Lista", sql: "Consulta SQL", tipo: "Tipo",
 };
 
 export function iconeDaPeca(a: Peca): string {

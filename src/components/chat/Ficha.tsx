@@ -19,7 +19,7 @@ export function Ficha({ id, ancora, fechar, tirar }: { id: string; ancora: HTMLE
           <div><b>{agente.titulo}</b><span>{nomeDo(agente.agente)}{agente.conversa != null && ` #${agente.conversa}`} · <Bancada de={id} /></span></div>
         </div>
         <SituacaoDoAgente situacao={agente.situacao} />
-        {agente.conversa != null && (daqui ? <Papel agente={agente} salvo={fechar} /> : agente.papel && <span>Papel no chat: <b>{agente.papel}</b></span>)}
+        {agente.conversa != null && (daqui ? <Papel agente={agente} salvo={fechar} /> : agente.papel && <span>Papel no Swarm: <b>{agente.papel}</b></span>)}
       </div>
       {(agente.conversa != null || tirar) && <div className="menu-sep" />}
       {agente.conversa != null && <button className="menu-item" onClick={() => { fechar(); falarDireto(agente); }}><MessageSquare size={14} /> Falar direto, na conversa dele</button>}

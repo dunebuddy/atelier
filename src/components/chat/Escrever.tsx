@@ -113,7 +113,7 @@ export function Escrever({ canal, membros }: { canal: Canal; membros: Agente[] }
     if (!el) return;
     return registrarEnvioDitado(el, {
       enviar: (t) => mandarRef.current(t),
-      destino: () => `Chat: ${canal.nome}`,
+      destino: () => `Swarm: ${canal.nome}`,
     });
   }, [canal.nome]);
 

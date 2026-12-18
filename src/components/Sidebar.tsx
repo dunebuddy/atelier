@@ -226,8 +226,8 @@ export function Sidebar({
         {icone("visoes", "Visões", <Layers />)}
         {icone("consultas", "Consultas", <Search />)}
         <span className="sb-vao" />
-        <button className={`sb-botao${rota.v === "chat" ? " aberto" : ""}`} aria-label="Chat" onClick={() => mostrar({ v: "chat" })}
-          title={doChat === "espera" ? "Chat: alguém espera a sua resposta" : doChat === "novo" ? "Chat: há mensagens novas" : "Chat dos agentes"}>
+        <button className={`sb-botao${rota.v === "chat" ? " aberto" : ""}`} aria-label="Swarm" onClick={() => mostrar({ v: "chat" })}
+          title={doChat === "espera" ? "Swarm: alguém espera a sua resposta" : doChat === "novo" ? "Swarm: há mensagens novas" : "Swarm"}>
           <MessagesSquare />{doChat && <i className={`sb-sinal ${doChat}`} />}
         </button>
         <button className={`sb-botao${rota.v === "cofre" ? " aberto" : ""}`} title="Cofre de segredos da bancada (criptografado)" aria-label="Cofre" onClick={() => ir({ v: "cofre" })}><Lock /></button>

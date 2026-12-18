@@ -78,7 +78,7 @@ export function Chat({ visivel }: { visivel: boolean }) {
   const verAgente = useRef((id: string, ancora: HTMLElement) => setFicha({ id, ancora })).current;
   const mexer = (d: Parameters<typeof apiChat.mexer>[1]) => { apiChat.mexer(canal.id, d).catch(falhou); };
 
-  if (!canal) return <div className="cv-tela ch-tela" ref={tela}><p className="ch-vazio">{ligacao === "caiu" ? "Sem ligação com o atelier. Tentando de novo…" : "Abrindo o chat…"}</p></div>;
+  if (!canal) return <div className="cv-tela ch-tela" ref={tela}><p className="ch-vazio">{ligacao === "caiu" ? "Sem ligação com o atelier. Tentando de novo…" : "Abrindo o Swarm…"}</p></div>;
 
   const lista = <ListaCanais canais={canais} atual={canal.id} abrir={abrir} novo={() => setDialogo("novo")} />;
   const painel = (porCima: boolean) => (

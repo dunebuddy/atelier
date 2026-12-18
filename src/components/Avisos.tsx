@@ -4,7 +4,7 @@ import { Bell, Bot, CircleAlert, Info, Sparkles, Trash2, X } from "lucide-react"
 import type { LucideIcon } from "lucide-react";
 import type { CSSProperties } from "react";
 import { BASE } from "../api";
-import { abrir, falhou } from "../ui";
+import { falhou, mostrar } from "../ui";
 import { Popover, usePopover } from "./Popover";
 import {
   apagarNotificacao, Assunto, ASSUNTOS, assuntosEscondidos, configuracao, esconderAssuntos, limparNotificacoes, marcarLida, marcarTodasLidas, mudarConfiguracao, Notificacao,
@@ -161,7 +161,7 @@ export function PilhaDeAvisos() {
 
   const agir = (n: Notificacao) => {
     marcarLida(n.id);
-    if (n.rota) abrir(n.rota);
+    if (n.rota) mostrar(n.rota);
     if (n.canal) irAoCanal(n.canal.id, n.canal.mensagem);
     if (n.agente != null) irAoAgente(n.agente);
     if (n.pedidos) window.dispatchEvent(new Event("atelier:pedidos"));
@@ -285,7 +285,7 @@ export function Sino() {
             {lista.map((n) => {
               const temDestino = !!(n.rota || n.canal || n.agente != null || n.pedidos);
               const ir = () => {
-                if (n.rota) abrir(n.rota);
+                if (n.rota) mostrar(n.rota);
                 if (n.canal) irAoCanal(n.canal.id, n.canal.mensagem);
                 if (n.agente != null) irAoAgente(n.agente);
                 if (n.pedidos) window.dispatchEvent(new Event("atelier:pedidos"));

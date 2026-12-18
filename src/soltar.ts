@@ -2,6 +2,7 @@
 // não chega). Do explorador do atelier é arraste por ponteiro: o do HTML não funciona no WebView2 com o do Tauri ligado.
 import { useEffect, useRef } from "react";
 import type { Colado } from "./colar";
+import { zoomDoBody } from "./menuFlutuante";
 import { avisar, falhou } from "./ui";
 
 /** Onde o evento de arrastar da janela está, em px da página. O GTK já entrega assim; o Windows, em px da tela. */
@@ -27,7 +28,7 @@ async function ler(caminhos: string[]): Promise<Colado> {
   return r;
 }
 
-interface Arraste { fase: "sobre" | "fora" | "solta"; caminho: string }
+export interface Arraste { fase: "sobre" | "fora" | "solta"; caminho: string; clientX?: number; clientY?: number }
 const EVENTO = "atelier-arraste";
 
 /** Recebe arquivos soltos em qualquer ponto de `area` (quem contém `dentro`); enquanto passam por cima, ela ganha
@@ -80,8 +81,13 @@ export function arrastarArquivo(caminho: string, nome: string) {
     const el = ev.currentTarget, x0 = ev.clientX, y0 = ev.clientY, pid = ev.pointerId;
     let fantasma: HTMLElement | null = null;
     let sobre: Element | null = null;
-    const mandar = (a: Element | null, fase: Arraste["fase"]) => a?.dispatchEvent(new CustomEvent<Arraste>(EVENTO, { detail: { fase, caminho } }));
+    let ultimoX = x0;
+    let ultimoY = y0;
+    const mandar = (a: Element | null, fase: Arraste["fase"], clientX: number, clientY: number) =>
+      a?.dispatchEvent(new CustomEvent<Arraste>(EVENTO, { detail: { fase, caminho, clientX, clientY } }));
     const mover = (e: PointerEvent) => {
+      ultimoX = e.clientX;
+      ultimoY = e.clientY;
       if (!fantasma) {
         if (Math.hypot(e.clientX - x0, e.clientY - y0) < 6) return;
         try { el.setPointerCapture(pid); } catch { /* ponteiro já solto */ }
@@ -90,11 +96,12 @@ export function arrastarArquivo(caminho: string, nome: string) {
         fantasma.textContent = nome;
         document.body.style.userSelect = "none";
       }
-      fantasma.style.transform = `translate(${e.clientX + 12}px, ${e.clientY + 8}px)`;
-      const a = document.elementFromPoint(e.clientX, e.clientY)?.closest(".cv-chat") ?? null;
-      if (a !== sobre) mandar(sobre, "fora");
+      const z = zoomDoBody();
+      fantasma.style.transform = `translate(${e.clientX / z + 12}px, ${e.clientY / z + 8}px)`;
+      const a = document.elementFromPoint(e.clientX, e.clientY)?.closest(".cv-chat, .mapa-tela") ?? null;
+      if (a !== sobre) mandar(sobre, "fora", ultimoX, ultimoY);
       sobre = a;
-      mandar(sobre, "sobre");
+      mandar(sobre, "sobre", ultimoX, ultimoY);
     };
     const fim = (e: Event) => {
       window.removeEventListener("pointermove", mover);
@@ -102,9 +109,13 @@ export function arrastarArquivo(caminho: string, nome: string) {
       window.removeEventListener("pointercancel", fim);
       window.removeEventListener("keydown", tecla, true);
       if (!fantasma) return;
+      if (e instanceof PointerEvent) {
+        ultimoX = e.clientX;
+        ultimoY = e.clientY;
+      }
       fantasma.remove();
       document.body.style.userSelect = "";
-      mandar(sobre, e.type === "pointerup" ? "solta" : "fora");
+      mandar(sobre, e.type === "pointerup" ? "solta" : "fora", ultimoX, ultimoY);
       // o clique que o navegador dá ao soltar não abre o arquivo
       const engolir = (c: Event) => c.stopPropagation();
       window.addEventListener("click", engolir, true);

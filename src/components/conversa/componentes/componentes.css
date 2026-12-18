@@ -60,9 +60,29 @@ textarea.nc-campo { resize: vertical; line-height: 1.5; }
 .nc-texto blockquote { border-left: 3px solid var(--borda-forte); padding-left: 12px; margin-left: 0; color: var(--texto-2); }
 .nc-texto hr { border: 0; border-top: 1px solid var(--borda); margin: 16px 0; }
 .nc-codigo { border: 1px solid var(--borda); border-radius: 10px; background: var(--codigo); overflow: hidden; }
-.nc-codigo-cab { display: flex; align-items: center; min-height: 26px; padding: 3px 34px 3px 12px; font-size: 11.5px; color: var(--texto-3); border-bottom: 1px solid var(--borda); }
+.nc-codigo:focus { outline: none; }
+.nc-codigo-cab { display: flex; align-items: center; gap: 8px; min-height: 28px; padding: 2px 6px 2px 12px; font-size: 11.5px; color: var(--texto-3); border-bottom: 1px solid var(--borda); }
+.nc-codigo-cab > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nc-codigo-acoes { display: flex; align-items: center; gap: 2px; margin-left: auto; flex-shrink: 0; }
+/* os botões só aparecem com o mouse em cima ou o foco dentro; os modos ligados ficam sempre à vista */
+.nc-codigo-acoes > .btn-icone { opacity: 0; pointer-events: none; transition: opacity .12s; }
+.nc-codigo:hover .nc-codigo-acoes > .btn-icone, .nc-codigo:has(:focus-visible) .nc-codigo-acoes > .btn-icone, .nc-codigo-modal .nc-codigo-acoes > .btn-icone { opacity: 1; pointer-events: auto; }
+.nc-codigo-acoes > .btn-icone.ativo { opacity: 1; pointer-events: auto; background: var(--acento-suave); color: var(--acento); }
+@media (hover: none) { .nc-codigo:focus-within .nc-codigo-acoes > .btn-icone { opacity: 1; pointer-events: auto; } }
+@media (prefers-reduced-motion: reduce) { .nc-codigo-acoes > .btn-icone { transition: none; } }
 .nc-codigo pre { margin: 0; padding: 10px 14px; overflow-x: auto; font: 12.5px/1.55 var(--mono); white-space: pre; }
+.nc-codigo.quebra pre { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; overflow-x: hidden; }
 .nc-codigo pre code { font: inherit; }
+.nc-linha { display: flex; align-items: flex-start; min-height: 1.55em; }
+.nc-linha-num { flex: none; box-sizing: content-box; padding-right: 12px; text-align: right; color: var(--texto-3); opacity: .7; user-select: none; -webkit-user-select: none; }
+.nc-linha-txt { flex: 1 1 auto; min-width: 0; }
+.nc-codigo:not(.quebra) .nc-linha-txt { flex: 0 0 auto; }
+.nc-codigo:not(.quebra) .nc-linha { min-width: max-content; }
+.nc-codigo-fundo { position: fixed; inset: 0; z-index: 1200; display: grid; place-items: center; padding: 4vh 4vw; background: rgba(8, 10, 14, .55); }
+.nc-codigo-modal { display: flex; flex-direction: column; width: min(1400px, 100%); max-height: 100%; background: var(--codigo); border: 1px solid var(--borda-forte); box-shadow: var(--sombra); }
+.nc-codigo-modal > .nc-codigo-cab { background: var(--bg-elev); flex: none; }
+.nc-codigo-modal > pre { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 14px 18px; font-size: 13px; }
+.nc-codigo-modal.quebra > pre { overflow-x: hidden; overflow-y: auto; }
 .nc-codigo .hljs-comment, .nc-codigo .hljs-quote { color: var(--texto-3); font-style: italic; }
 .nc-codigo .hljs-keyword, .nc-codigo .hljs-selector-tag, .nc-codigo .hljs-literal { color: var(--t-purple); }
 .nc-codigo .hljs-string, .nc-codigo .hljs-addition, .nc-codigo .hljs-regexp { color: var(--t-green); }

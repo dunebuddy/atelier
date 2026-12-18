@@ -181,7 +181,7 @@ disser que comentou/respondeu lá: `comentarios` ler, ajuste o arquivo, `comenta
 curta, e abra o arquivo de novo. MANUAL: `como_funciona` com um assunto (tela, arquivos, sites, pastas, checklist, cofre, \
 comentarios...) traz o detalhe; consulte antes de improvisar. \
 QUANDO NÃO DER: se o usuário pedir algo que estas ferramentas não fazem, NÃO improvise por fora (arquivos, comandos, \
-banco): chame `nao_consigo` com o pedido e o que faltou, e diga a ele que ficou anotado. Antes, confira se a tela já faz (ver e copiar segredo no Cofre, por exemplo, já existe): `nao_consigo` é para o que falta mesmo. CHECKLIST: roteiro de execução com muitos passos (sessão, implantação, migração) não vira um monte de documentos nem um app HTML: é um arquivo <nome>.checklist.json na pasta do documento, que o atelier mostra como checklist e onde grava o progresso; leia o formato com `checklist` acao \"formato\" antes de criar. LINKS: para o usuário abrir um documento com um clique (de fora do atelier, numa mensagem), escreva atelier://doc/<código> (também atelier://visao/<nome> e atelier://bancada/<nome>; arquivo da pasta de um documento: atelier://doc/<código>/<caminho>). SEGREDOS: senha, secret, token ou chave que o usuário passar NUNCA fica em texto (documento, nota, checklist, arquivo): guarde no cofre com `segredo` acao \"guardar\" (ligado ao documento) e cite pelo nome; num checklist, o valor fica `cofre:<id>`. Para usar um valor, `segredo` acao \"ler\" (o usuário permite na tela); use só no comando, sem repetir na conversa. `segredos` lista sem os valores. BANCADA: você trabalha na bancada em que nasceu (a do terminal do atelier, ou a da pasta onde está); trocar_bancada só pede, o usuário aceita na tela.";
+banco): chame `nao_consigo` com o pedido e o que faltou, e diga a ele que ficou anotado. Antes, confira se a tela já faz (ver e copiar segredo no Cofre, por exemplo, já existe): `nao_consigo` é para o que falta mesmo. CHECKLIST: roteiro de execução com muitos passos (sessão, implantação, migração) não vira um monte de documentos nem um app HTML: é um arquivo <nome>.checklist.json na pasta do documento, que o atelier mostra como checklist e onde grava o progresso; leia o formato com `checklist` acao \"formato\" antes de criar. MAPA: quadro livre de nós e setas (personagens e cenas, módulos, fluxos, ideias ligadas) é um arquivo <nome>.map.json na pasta do documento, que o atelier mostra como mapa; leia o formato com `mapa` acao \"formato\" e mude SEMPRE por ações pontuais (adicionar_no, editar_seta...), nunca reescrevendo o arquivo, porque o usuário também mexe nele na tela. LINKS: para o usuário abrir um documento com um clique (de fora do atelier, numa mensagem), escreva atelier://doc/<código> (também atelier://visao/<nome> e atelier://bancada/<nome>; arquivo da pasta de um documento: atelier://doc/<código>/<caminho>). SEGREDOS: senha, secret, token ou chave que o usuário passar NUNCA fica em texto (documento, nota, checklist, arquivo): guarde no cofre com `segredo` acao \"guardar\" (ligado ao documento) e cite pelo nome; num checklist, o valor fica `cofre:<id>`. Para usar um valor, `segredo` acao \"ler\" (o usuário permite na tela); use só no comando, sem repetir na conversa. `segredos` lista sem os valores. BANCADA: você trabalha na bancada em que nasceu (a do terminal do atelier, ou a da pasta onde está); trocar_bancada só pede, o usuário aceita na tela.";
 
 fn ferramentas() -> Value {
     #[allow(non_snake_case)]
@@ -406,6 +406,25 @@ fn ferramentas() -> Value {
             }, "required": ["acao"] }
         },
         {
+            "name": "mapa",
+            "description": "Mapa do atelier: arquivo <nome>.map.json na pasta do documento, um quadro livre de nós (texto, grupo, arquivo, documento, link, forma/shape) ligados por setas, que a tela mostra e que o usuário também edita. Use quando a relação entre as coisas importa. NUNCA reescreva o arquivo de memória: use as ações abaixo, que leem o disco na hora, mudam só o pedido e gravam com segurança. Ações: formato (o formato do arquivo, com exemplo: LEIA ANTES de criar um) · ler (com id = código do documento: o resumo dos mapas da pasta dele; com arquivo: o mapa inteiro, nodes e edges com os ids, mais as contagens) · criar (arquivo, titulo, nos, setas, sobrescrever) · adicionar_no (arquivo, no; sem x/y ele acha um lugar livre) · editar_no (arquivo, no_id, no = só os campos a mudar; null limpa um opcional) · remover_no (arquivo, no_id; as setas ligadas saem junto) · adicionar_seta (arquivo, seta) · editar_seta (arquivo, seta_id, seta) · remover_seta (arquivo, seta_id) · aplicar (arquivo, operacoes: LOTE atômico de ações, lido e gravado uma vez só, tudo-ou-nada; use sempre que for adicionar ou alterar vários nós e setas, com id explícito nos nós novos para as setas do mesmo lote os referenciarem) · importar_canvas (arquivo = .canvas do Obsidian, destino opcional) · exportar_canvas (arquivo = .map.json, destino opcional, sobrescrever; gera JSON Canvas puro e recusa um .canvas já existente sem sobrescrever: true). Nó shape (rect, rounded, ellipse, diamond, plain; fill soft, solid, none) = caixas de diagrama/fluxo editáveis, com text, group e setas. SVG, ícone ou imagem no mapa: crie o .svg/.png/.jpg/.webp na pasta do documento (ex.: insumos/diagrama.svg) e use adicionar_no com type file e file = caminho relativo (a tela mostra ao vivo). Depois, mostre com `tela` abrir arquivo.",
+            "inputSchema": { "type": "object", "properties": {
+                "acao": { "type": "string", "enum": ["formato", "ler", "criar", "adicionar_no", "editar_no", "remover_no", "adicionar_seta", "editar_seta", "remover_seta", "aplicar", "importar_canvas", "exportar_canvas"] },
+                "id": ID,
+                "arquivo": { "type": "string", "description": "caminho absoluto do .map.json (importar_canvas: do .canvas)" },
+                "titulo": { "type": "string", "description": "criar: título do mapa (opcional)" },
+                "no": { "type": "object", "description": "adicionar_no: o nó (type text|group|file|doc|link|shape, id opcional, x, y, width, height, color, e text / label / file / subpath / doc / url / shape / fill conforme o tipo). editar_no: só os campos a mudar" },
+                "seta": { "type": "object", "description": "adicionar_seta: a seta (fromNode e toNode obrigatórios; id, fromSide, toSide, fromEnd, toEnd, color, label, style, width, curve opcionais). editar_seta: só os campos a mudar" },
+                "nos": { "type": "array", "items": { "type": "object" }, "description": "criar: os nós iniciais (mesmo formato de `no`)" },
+                "setas": { "type": "array", "items": { "type": "object" }, "description": "criar: as setas iniciais (mesmo formato de `seta`; os nós têm de estar em `nos`)" },
+                "no_id": { "type": "string", "description": "editar_no, remover_no: o id do nó" },
+                "seta_id": { "type": "string", "description": "editar_seta, remover_seta: o id da seta" },
+                "destino": { "type": "string", "description": "importar_canvas: o .map.json de saída; exportar_canvas: o .canvas de saída (padrão: mesmo nome, na mesma pasta)" },
+                "operacoes": { "type": "array", "items": { "type": "object" }, "description": "aplicar: lista de operações atômicas ({ acao, no, no_id, seta, seta_id }) executadas numa única gravação" },
+                "sobrescrever": { "type": "boolean", "description": "criar: troca o arquivo se já existir; exportar_canvas: substitui o .canvas existente (padrão false)" }
+            }, "required": ["acao"] }
+        },
+        {
             "name": "comentarios",
             "description": "Comentários do usuário num arquivo (markdown, texto, HTML), feitos selecionando um trecho no atelier, como numa revisão. Quando ele disser que comentou: ler, ajustar o arquivo, resolver cada um com uma resposta curta e abrir o arquivo de novo com `tela`. Ações: ler (arquivo; ou pasta / id do documento = todos os arquivos com comentário aberto ali dentro; `todos`: true traz também os resolvidos) · resolver (arquivo, id do comentário, resposta: o que você fez) · responder (arquivo, id, resposta: responde sem resolver, ex.: uma dúvida de volta) · reabrir (arquivo, id).",
             "inputSchema": { "type": "object", "properties": {
@@ -419,7 +438,7 @@ fn ferramentas() -> Value {
         },
         {
             "name": "como_funciona",
-            "description": "Manual do atelier para o agente: como fazer cada coisa direito. Assuntos: tela, arquivos, sites, pastas, checklist, cofre, comentarios, relacoes, workspace. Sem assunto, a lista. Consulte antes de improvisar.",
+            "description": "Manual do atelier para o agente: como fazer cada coisa direito. Assuntos: tela, arquivos, sites, pastas, checklist, mapa, cofre, comentarios, relacoes, workspace. Sem assunto, a lista. Consulte antes de improvisar.",
             "inputSchema": { "type": "object", "properties": {
                 "assunto": { "type": "string" }
             } }
@@ -1232,6 +1251,11 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 if !cks.is_empty() {
                     v["checklists"] = json!(cks);
                 }
+                // os mapas da pasta (*.map.json), resumidos
+                let mapas: Vec<Value> = atelier_core::mapa::achar(&base).iter().map(|p| atelier_core::mapa::resumo(p, Some(&base))).collect();
+                if !mapas.is_empty() {
+                    v["mapas"] = json!(mapas);
+                }
             }
             Ok(v)
         }
@@ -1628,6 +1652,53 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 outra => Err(format!("ação desconhecida: {outra:?} (formato, ler, marcar ou valor)")),
             }
         }
+        "mapa" => {
+            use atelier_core::mapa as mp;
+            use std::path::{Path, PathBuf};
+            let arquivo = || s(a, "arquivo").map(Path::new).ok_or("informe o arquivo");
+            let objeto = |campo: &str| a.get(campo).filter(|v| v.is_object()).cloned().ok_or_else(|| format!("informe `{campo}` (objeto)"));
+            let lista = |campo: &str| -> Result<Option<Vec<Value>>, String> {
+                match a.get(campo) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::Array(l)) => Ok(Some(l.clone())),
+                    Some(_) => Err(format!("`{campo}` precisa ser uma lista")),
+                }
+            };
+            match s(a, "acao").unwrap_or("") {
+                "formato" => Ok(json!({ "formato": mp::FORMATO })),
+                "ler" => {
+                    // com arquivo: o mapa inteiro (nós e setas, com os ids para editar), junto das contagens
+                    if let Some(arq) = s(a, "arquivo") {
+                        let p = Path::new(arq);
+                        let doc = mp::ler(p)?;
+                        let mut r = mp::resumo(p, p.parent());
+                        r["nodes"] = doc["nodes"].clone();
+                        r["edges"] = doc["edges"].clone();
+                        return Ok(r);
+                    }
+                    let id = id_de(&conn, a)?;
+                    let it = db::ler_item(&conn, id).map_err(e)?;
+                    let Some(pasta) = it.pasta.filter(|p| !p.is_empty()) else {
+                        return Ok(json!({ "mapas": [], "obs": "o documento não tem pasta" }));
+                    };
+                    let base = PathBuf::from(&pasta);
+                    Ok(json!({ "pasta": pasta, "mapas": mp::achar(&base).iter().map(|p| mp::resumo(p, Some(&base))).collect::<Vec<_>>() }))
+                }
+                "criar" => mp::criar(arquivo()?, s(a, "titulo"), lista("nos")?, lista("setas")?, a.get("sobrescrever").and_then(|v| v.as_bool()).unwrap_or(false)),
+                "adicionar_no" => mp::adicionar_no(arquivo()?, objeto("no")?),
+                "editar_no" => mp::editar_no(arquivo()?, s(a, "no_id").ok_or("informe no_id")?, objeto("no")?),
+                "remover_no" => mp::remover_no(arquivo()?, s(a, "no_id").ok_or("informe no_id")?),
+                "adicionar_seta" => mp::adicionar_seta(arquivo()?, objeto("seta")?),
+                "editar_seta" => mp::editar_seta(arquivo()?, s(a, "seta_id").ok_or("informe seta_id")?, objeto("seta")?),
+                "remover_seta" => mp::remover_seta(arquivo()?, s(a, "seta_id").ok_or("informe seta_id")?),
+                "importar_canvas" => mp::importar_canvas(arquivo()?, s(a, "destino").map(Path::new)),
+                "aplicar" => mp::aplicar(arquivo()?, lista("operacoes")?.ok_or("informe `operacoes` (lista)")?),
+                "exportar_canvas" => mp::exportar_canvas(arquivo()?, s(a, "destino").map(Path::new), a.get("sobrescrever").and_then(|v| v.as_bool()).unwrap_or(false)),
+                outra => Err(format!(
+                    "ação desconhecida: {outra:?} (formato, ler, criar, adicionar_no, editar_no, remover_no, adicionar_seta, editar_seta, remover_seta, aplicar, importar_canvas ou exportar_canvas)"
+                )),
+            }
+        }
         "buscar_aposentados" => {
             let texto = s(a, "texto").unwrap_or("");
             let limite = a.get("limite").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
@@ -1720,6 +1791,18 @@ e anota na linha do tempo."),
         ("checklist", "Roteiro de execução com muitos passos é um arquivo <nome>.checklist.json na pasta do documento (a tela \
 mostra como checklist e grava o progresso). Leia o formato com `checklist` acao \"formato\" antes de criar. Parâmetros têm \
 nome único; `{{chave}}` é trocado no texto e no título do passo; valor secreto vai para o cofre e fica `cofre:<id>`."),
+        ("mapa", "Quadro livre de nós e setas (personagens e cenas, módulos, fluxos, ideias ligadas) é um arquivo <nome>.map.json \
+na pasta do documento; a tela mostra como mapa e o usuário também edita nela. Leia o formato com `mapa` acao \"formato\" antes \
+de criar. Mude SEMPRE por ações pontuais (adicionar_no, editar_no, remover_no, adicionar_seta...), que leem o arquivo na hora e \
+gravam só o pedido: reescrever o JSON inteiro apaga o que o usuário moveu na tela. Para adicionar ou alterar VÁRIOS nós e setas \
+de uma vez, use `aplicar` (operacoes = lista de { acao, no, no_id, seta, seta_id }): uma leitura, uma gravação atômica, \
+tudo-ou-nada (erro `operação N: ...` e nada gravado); dê `id` aos nós novos para as setas do lote os usarem. \
+Importa e exporta `.canvas` do Obsidian (a exportação recusa um `.canvas` existente sem `sobrescrever: true`). \
+Nó `shape` (rect, rounded, ellipse, diamond, plain + fill soft, solid, none) serve para diagramas de caixas e fluxos que o \
+usuário edita, com `text`, `group` e `edges`. ILUSTRAÇÃO, DIAGRAMA SVG OU IMAGEM no mapa: crie o arquivo `.svg` (ou \
+`.png`/`.jpg`/`.webp`) na pasta do documento (ex.: `insumos/diagrama.svg`) e chame `mapa` acao \"adicionar_no\" com `type: \"file\"` \
+e `file` = o caminho relativo: a tela mostra o SVG/imagem limpo e ao vivo no quadro. \
+Mostre com `tela` abrir arquivo."),
         ("cofre", "Senha, token ou chave NUNCA ficam em texto (documento, nota, checklist, arquivo): `segredo` acao \"guardar\" \
 (ligado ao documento) e cite pelo nome. Para usar: `segredo` acao \"ler\" (o usuário permite na tela); use só no comando, \
 sem repetir na conversa. `segredos` lista sem os valores. Ver e copiar segredo o usuário já faz no Cofre."),

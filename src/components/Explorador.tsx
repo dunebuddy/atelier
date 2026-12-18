@@ -4,12 +4,12 @@ import type { PDFDocumentProxy } from "pdfjs-dist";
 import { Copy, Link2 } from "lucide-react";
 import { copiarCaminho, copiarLink, linkDoArquivo } from "../links";
 import {
-  ArrowLeft, ArrowUp, Braces, ChevronDown, ChevronRight, Code2, Eye, File, FileSpreadsheet, FileText, Film, Folder, FolderOpen, Image, Music, Pencil,
-  ListChecks, RefreshCw, Save, Table, Workflow,
+  ArrowLeft, ArrowUp, Braces, ChevronDown, ChevronRight, Code2, Eye, File, FileSpreadsheet, FileText, Film, Folder, FolderOpen, Image, Music, Network, Pencil,
+  ListChecks, Plus, RefreshCw, Save, Table, Workflow,
 } from "lucide-react";
 import { api, BASE, Entrada, urlDoArquivo } from "../api";
 import { abrir, avisar, falhou } from "../ui";
-import { confirmar } from "../dialogo";
+import { confirmar, pedirTexto } from "../dialogo";
 import { useAoReaparecer, useVisivel } from "../visivel";
 import { dataHora } from "../visao";
 import { MenuPasta } from "./MenuPasta";
@@ -21,6 +21,8 @@ import { acharTrecho, CONTEXTO, grifar, limparGrifos, posicao, textosDe } from "
 import { verImagem } from "./VerImagem";
 import { ChecklistTela } from "./Checklist";
 import { ehChecklist } from "../checklist";
+import { converterCanvasParaMapa, ehCanvas, ehMapa, escreverMapa, mapaVazio } from "../mapa";
+import "./mapa/mapa.css";
 import "../documentos.css";
 import { useFonteEmojis } from "../fontes/embutida";
 import { arrastarArquivo } from "../soltar";
@@ -31,6 +33,8 @@ import { comBom, decodificar, separador as quebraDe } from "../markdown/texto";
 
 // o CodeMirror só é baixado quando se edita um .md
 const EditorMarkdown = lazy(() => import("./EditorMarkdown").then((m) => ({ default: m.EditorMarkdown })));
+// o motor de mapas só baixa quando um .map.json abre
+const MapaTela = lazy(() => import("./mapa/MapaTela").then((m) => ({ default: m.MapaTela })));
 
 import { formatoDoArquivo } from "../dados/detectar";
 
@@ -53,6 +57,7 @@ const nomeDe = (c: string) => c.split(/[\\/]/).filter(Boolean).pop() ?? c;
 function Icone({ especie, nome }: { especie: string; nome?: string }) {
   const P = { size: 15, strokeWidth: 1.7 };
   if (nome && ehChecklist(nome)) return <ListChecks {...P} />;
+  if (nome && (ehMapa(nome) || ehCanvas(nome))) return <Network {...P} />;
   switch (especie) {
     case "pasta": return <Folder {...P} />;
     case "pdf": case "markdown": case "documento": return <FileText {...P} />;
@@ -186,43 +191,100 @@ export function Explorador({ raiz, arquivo, titulo }: { raiz: string; arquivo?: 
   }, [estado.dir, estado.arquivo]);
 
   // Backspace (ou Alt+←) volta: fecha o arquivo aberto, ou sobe uma pasta (sem passar da raiz). Num campo de texto
-  // (a prévia edita arquivo) o Backspace é apagar.
+  // (a prévia edita arquivo) ou dentro do mapa o Backspace é apagar.
   const tecla = (e: React.KeyboardEvent) => {
     const voltar = (e.key === "Backspace" && !e.ctrlKey && !e.altKey) || (e.altKey && e.key === "ArrowLeft");
     if (!voltar) return;
+    if (e.key === "Backspace" && estado.arquivo && ehMapa(estado.arquivo) && !comoTexto) return;
     const alvo = e.target as HTMLElement;
-    if (alvo.closest("input, textarea, select, [contenteditable='true'], .cm-editor")) return;
+    if (alvo.closest("input, textarea, select, [contenteditable='true'], .cm-editor, .mapa-tela")) return;
     if (estado.arquivo) { e.preventDefault(); setEstado({ ...estado, arquivo: null }); }
     else if (estado.dir !== estado.raiz && estado.dir.startsWith(estado.raiz)) { e.preventDefault(); setEstado({ ...estado, dir: pai(estado.dir) }); }
   };
 
+  const criarMapaNovo = async () => {
+    const nome = await pedirTexto("Nome do mapa novo:", "", { titulo: "Novo mapa", confirmar: "Criar" });
+    if (!nome?.trim()) return;
+    const base = nome.trim().replace(/\.map\.json$/i, "").replace(/[\\/:"*?<>|]+/g, "-").trim();
+    if (!base) return;
+    const novoCaminho = `${estado.dir}${sep}${base}.map.json`;
+    const conteudo = escreverMapa(mapaVazio(base));
+    try {
+      await api.criarArquivo(novoCaminho, conteudo, false);
+      reler();
+      setEstado({ ...estado, arquivo: novoCaminho });
+    } catch (e) {
+      if (String(e).toLowerCase().includes("já existe")) {
+        const ok = await confirmar(`O arquivo "${base}.map.json" já existe nesta pasta. Deseja substituí-lo por um mapa vazio?`, {
+          titulo: "Arquivo já existe",
+          confirmar: "Substituir",
+          cancelar: "Cancelar",
+          perigo: true,
+        });
+        if (!ok) return;
+        try {
+          await api.criarArquivo(novoCaminho, conteudo, true);
+          reler();
+          setEstado({ ...estado, arquivo: novoCaminho });
+        } catch (e2) {
+          falhou(e2);
+        }
+        return;
+      }
+      falhou(e);
+    }
+  };
+
+  const ehMapaVisual = !!(estado.arquivo && ehMapa(estado.arquivo) && !comoTexto);
+
   return (
     <div className="explorador" tabIndex={-1} onKeyDown={tecla}>
-      <div className="ex-cabeca">
-        <FolderOpen size={15} />
-        <div className="ex-trilha rolavel" ref={trilha}>
-          <button onClick={() => setEstado({ ...estado, dir: estado.raiz, arquivo: null })} title={estado.raiz}>{estado.titulo ?? nomeDe(estado.raiz)}</button>
-          {relativo.map((p, i) => (
-            <span key={i}>
-              <span className="sep">/</span>
-              <button onClick={() => setEstado({ ...estado, dir: estado.raiz + sep + relativo.slice(0, i + 1).join(sep), arquivo: null })}>{p}</button>
-            </span>
-          ))}
-          {estado.arquivo && (<><span className="sep">/</span>
-            <strong className="ex-copiavel" title={`Clique para copiar o caminho (${estado.arquivo})`} onClick={() => copiarCaminho(estado.arquivo!)}>{nomeDe(estado.arquivo)}</strong></>)}
+      {!ehMapaVisual && (
+        <div className="ex-cabeca">
+          <FolderOpen size={15} />
+          <div className="ex-trilha rolavel" ref={trilha}>
+            <button onClick={() => setEstado({ ...estado, dir: estado.raiz, arquivo: null })} title={estado.raiz}>{estado.titulo ?? nomeDe(estado.raiz)}</button>
+            {relativo.map((p, i) => (
+              <span key={i}>
+                <span className="sep">/</span>
+                <button onClick={() => setEstado({ ...estado, dir: estado.raiz + sep + relativo.slice(0, i + 1).join(sep), arquivo: null })}>{p}</button>
+              </span>
+            ))}
+            {estado.arquivo && (<><span className="sep">/</span>
+              <strong className="ex-copiavel" title={`Clique para copiar o caminho (${estado.arquivo})`} onClick={() => copiarCaminho(estado.arquivo!)}>{nomeDe(estado.arquivo)}</strong></>)}
+          </div>
+          {!estado.arquivo && (
+            <button className="btn" title="Criar um mapa visual (.map.json) nesta pasta" onClick={criarMapaNovo}>
+              <Plus size={13} /> Mapa
+            </button>
+          )}
+          {/* o caminho de verdade no disco: do arquivo aberto, ou da pasta em que você está */}
+          <button className="btn-icone" title={`Copiar o caminho ${estado.arquivo ? "do arquivo" : "da pasta"} (${estado.arquivo ?? estado.dir})`}
+            onClick={() => copiarCaminho(estado.arquivo ?? estado.dir)}><Copy size={14} /></button>
+          <MenuPasta pasta={estado.dir} classe="btn-icone"><FolderOpen size={14} /></MenuPasta>
         </div>
-        {/* o caminho de verdade no disco: do arquivo aberto, ou da pasta em que você está */}
-        <button className="btn-icone" title={`Copiar o caminho ${estado.arquivo ? "do arquivo" : "da pasta"} (${estado.arquivo ?? estado.dir})`}
-          onClick={() => copiarCaminho(estado.arquivo ?? estado.dir)}><Copy size={14} /></button>
-        <MenuPasta pasta={estado.dir} classe="btn-icone"><FolderOpen size={14} /></MenuPasta>
-      </div>
+      )}
 
       {estado.arquivo && ehChecklist(estado.arquivo) && !comoTexto ? (
         <ChecklistTela key={estado.arquivo} caminho={estado.arquivo} raiz={estado.raiz}
           aoVoltar={() => setEstado({ ...estado, arquivo: null })} aoVerTexto={() => setComoTexto(true)} />
+      ) : estado.arquivo && ehMapa(estado.arquivo) && !comoTexto ? (
+        <Suspense fallback={<div className="vazio-grande">Abrindo o mapa…</div>}>
+          <MapaTela key={estado.arquivo} caminho={estado.arquivo} raiz={estado.raiz}
+            aoVoltar={() => setEstado({ ...estado, arquivo: null })} aoVerTexto={() => setComoTexto(true)} />
+        </Suspense>
+      ) : estado.arquivo && ehCanvas(estado.arquivo) && !comoTexto ? (
+        <TelaCanvas
+          key={estado.arquivo}
+          caminho={estado.arquivo}
+          aoVoltar={() => setEstado({ ...estado, arquivo: null })}
+          aoVerTexto={() => setComoTexto(true)}
+          aoConverter={(novoCaminho) => { reler(); setEstado({ ...estado, arquivo: novoCaminho }); }}
+        />
       ) : estado.arquivo ? (
         <Previa key={estado.arquivo} caminho={estado.arquivo} aoVoltar={() => setEstado({ ...estado, arquivo: null })}
-          aoVerChecklist={ehChecklist(estado.arquivo) ? () => setComoTexto(false) : undefined} />
+          aoVerChecklist={ehChecklist(estado.arquivo) ? () => setComoTexto(false) : undefined}
+          aoVerMapa={ehMapa(estado.arquivo) ? () => setComoTexto(false) : undefined} />
       ) : (
         <div className="ex-lista">
           {estado.dir !== estado.raiz && (
@@ -252,7 +314,90 @@ export function Explorador({ raiz, arquivo, titulo }: { raiz: string; arquivo?: 
   );
 }
 
-function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVoltar: () => void; aoVerChecklist?: () => void }) {
+function TelaCanvas({ caminho, aoVoltar, aoVerTexto, aoConverter }: {
+  caminho: string;
+  aoVoltar: () => void;
+  aoVerTexto: () => void;
+  aoConverter: (novoCaminho: string) => void;
+}) {
+  const [convertendo, setConvertendo] = useState(false);
+  const [destinoExiste, setDestinoExiste] = useState(false);
+  const nome = nomeDe(caminho);
+  const tituloPadrao = nome.replace(/\.canvas$/i, "");
+  const destino = caminho.replace(/\.canvas$/i, ".map.json");
+
+  useEffect(() => {
+    let vivo = true;
+    api.infoArquivo(destino)
+      .then(() => { if (vivo) setDestinoExiste(true); })
+      .catch(() => { if (vivo) setDestinoExiste(false); });
+    return () => { vivo = false; };
+  }, [destino]);
+
+  const converter = async () => {
+    setConvertendo(true);
+    try {
+      const resp = await fetch(urlDoArquivo(caminho), { cache: "no-store" });
+      if (!resp.ok) throw new Error(`Não consegui ler ${nome}.`);
+      const texto = await resp.text();
+      const { mapa } = converterCanvasParaMapa(texto, tituloPadrao);
+      const conteudo = escreverMapa(mapa);
+      try {
+        await api.criarArquivo(destino, conteudo, false);
+      } catch (e) {
+        if (!String(e).toLowerCase().includes("já existe")) throw e;
+        setDestinoExiste(true);
+        const ok = await confirmar(`O arquivo "${nomeDe(destino)}" já existe nesta pasta. Deseja substituí-lo com a nova conversão?`, {
+          titulo: "Arquivo já existe",
+          confirmar: "Substituir",
+          cancelar: "Cancelar",
+          perigo: true,
+        });
+        if (!ok) return;
+        await api.criarArquivo(destino, conteudo, true);
+      }
+      avisar(`Convertido para ${nomeDe(destino)}`);
+      aoConverter(destino);
+    } catch (e) {
+      falhou(e);
+    } finally {
+      setConvertendo(false);
+    }
+  };
+
+  return (
+    <div className="ex-previa">
+      <div className="ex-barra">
+        <button className="btn" onClick={aoVoltar}><ArrowLeft size={14} /> Pasta</button>
+        <span style={{ flex: 1 }} />
+        <button className="btn-icone" title="Ver o JSON" onClick={aoVerTexto}><Braces size={14} /></button>
+      </div>
+      <div className="ex-conteudo" style={{ padding: 24 }}>
+        <div className="mp-canvas-cartao">
+          <Network size={28} style={{ color: "var(--acento)" }} />
+          <h3>Arquivo JSON Canvas ({nome})</h3>
+          <p>
+            O formato nativo de mapas do atelier é <code>.map.json</code>. Converta para criar{" "}
+            <strong>{nomeDe(destino)}</strong> nesta mesma pasta sem apagar o <code>.canvas</code> original.
+          </p>
+          <div className="mp-canvas-acoes">
+            {destinoExiste && (
+              <button className="btn primario" onClick={() => aoConverter(destino)}>
+                <Network size={14} /> Abrir {nomeDe(destino)} existente
+              </button>
+            )}
+            <button className={destinoExiste ? "btn" : "btn primario"} disabled={convertendo} onClick={converter}>
+              <Network size={14} /> {convertendo ? "Convertendo…" : "Converter para .map.json e abrir"}
+            </button>
+            <button className="btn" onClick={aoVerTexto}><Braces size={14} /> Ver JSON</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Previa({ caminho, aoVoltar, aoVerChecklist, aoVerMapa }: { caminho: string; aoVoltar: () => void; aoVerChecklist?: () => void; aoVerMapa?: () => void }) {
   const [info, setInfo] = useState<{ especie: string; tamanho: number; modificado: string | null; ver?: string | null } | null>(null);
   const [texto, setTexto] = useState<string | null>(null);
   const [editado, setEditado] = useState<string | null>(null);
@@ -540,6 +685,7 @@ function Previa({ caminho, aoVoltar, aoVerChecklist }: { caminho: string; aoVolt
             onClick={() => copiarLink(linkDoArquivo(caminho)!)}><Link2 size={14} /></button>
         )}
         {aoVerChecklist && <button className="btn" onClick={aoVerChecklist}><ListChecks size={14} /> Ver como checklist</button>}
+        {aoVerMapa && <button className="btn" onClick={aoVerMapa}><Network size={14} /> Ver como mapa</button>}
         {comentavel && (
           <BotaoComentarios abertos={coments.abertos} total={coments.comentarios.length} aberto={verMargem}
             alternar={() => { if (noVisor) setCorrido(true); setMargem(!verMargem); }} />

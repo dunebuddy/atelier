@@ -487,6 +487,10 @@ export function fechar(e: EstadoPainel, id: string): EstadoPainel {
     const ativa = m.ativa === id ? janelas[Math.min(i, janelas.length - 1)]?.id ?? null : m.ativa;
     return { ...m, janelas, ativa };
   });
+  // se havia mais de um painel e este ficou vazio, fecha o painel junto automaticamente
+  if (depois.metades.length > 1 && depois.metades[mi]?.janelas.length === 0) {
+    return fecharGrupo(depois, mi);
+  }
   // fechar a expandida passa o expandido para a que fica com o foco
   return seguirFoco(depois);
 }

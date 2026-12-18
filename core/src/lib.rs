@@ -21,6 +21,7 @@ pub mod hooks;
 pub mod miniatura;
 pub mod integracoes;
 pub mod manutencao;
+pub mod mapa;
 pub mod mcp_agentes;
 pub mod pastas;
 pub mod queda;

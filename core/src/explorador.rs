@@ -60,7 +60,7 @@ pub fn espécie(nome: &str) -> &'static str {
         "mp3" | "wav" | "ogg" | "m4a" | "flac" => "audio",
         "xlsx" | "xlsm" | "xls" | "ods" => "planilha",
         "docx" | "doc" | "odt" | "rtf" => "documento",
-        "txt" | "log" | "csv" | "tsv" | "json" | "jsonl" | "ndjson" | "har" | "yaml" | "yml" | "toml" | "xml" | "ini" | "cfg" | "conf" | "env"
+        "txt" | "log" | "csv" | "tsv" | "json" | "jsonl" | "ndjson" | "canvas" | "har" | "yaml" | "yml" | "toml" | "xml" | "ini" | "cfg" | "conf" | "env"
         | "sql" | "py" | "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "css" | "scss" | "sh" | "bash" | "ps1" | "psm1"
         | "bat" | "cmd" | "go" | "java" | "kt" | "cs" | "c" | "h" | "cpp" | "hpp" | "rb" | "php" | "lua" | "r" | "tf" | "hcl"
         | "dockerfile" | "gitignore" | "properties" | "gradle" | "vue" | "svelte" => "texto",
@@ -373,13 +373,47 @@ async fn servir(p: PathBuf, tipo: String) -> Response {
     }
 }
 
-/// `PUT /api/arquivo { caminho, conteudo, modificado? }` — grava um arquivo de texto que já existe na bancada.
+/// Garante que um caminho de arquivo novo (ou existente) pertence à bancada aberta: a pasta pai precisa existir e estar
+/// dentro da bancada, o nome não pode ter `..` nem separador, e se o arquivo já existir (mesmo como symlink) ele também
+/// precisa resolver dentro da bancada.
+fn dentro_para_criar(raiz: &Path, caminho: &Path) -> Result<PathBuf, Erro> {
+    if caminho.exists() || caminho.symlink_metadata().is_ok() {
+        return dentro(raiz, caminho);
+    }
+    let pai = caminho.parent().filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| Erro::Invalido("informe a pasta do arquivo".into()))?;
+    let nome = caminho.file_name().filter(|n| !n.is_empty()).ok_or_else(|| Erro::Invalido("informe o nome do arquivo".into()))?;
+    let mut comps = Path::new(nome).components();
+    if !matches!((comps.next(), comps.next()), (Some(std::path::Component::Normal(_)), None)) {
+        return Err(Erro::Invalido("nome de arquivo inválido".into()));
+    }
+    let pai_real = dentro(raiz, pai)?;
+    if !pai_real.is_dir() {
+        return Err(Erro::Invalido("a pasta de destino não existe".into()));
+    }
+    Ok(pai_real.join(nome))
+}
+
+/// `PUT /api/arquivo { caminho, conteudo, modificado?, criar?, sobrescrever? }` — grava um arquivo de texto na bancada.
+/// Sem `criar: true`, só edita arquivo que já existe. Com `criar: true` e `sobrescrever: false`, recusa se já existir.
 /// Se `modificado` vier e o arquivo tiver mudado depois disso (o agente mexeu), recusa para não atropelar.
 pub async fn salvar(State(b): State<Banco>, Json(d): Json<Value>) -> Result<Json<Value>, Erro> {
     let raiz = raiz(&b)?;
-    let p = dentro(&raiz, Path::new(d.get("caminho").and_then(|v| v.as_str()).unwrap_or("")))?;
-    if !p.is_file() {
+    let criar = d.get("criar").and_then(|v| v.as_bool()).unwrap_or(false);
+    let sobrescrever = d.get("sobrescrever").and_then(|v| v.as_bool()).unwrap_or(true);
+    let alvo = Path::new(d.get("caminho").and_then(|v| v.as_str()).unwrap_or(""));
+    let p = if criar { dentro_para_criar(&raiz, alvo)? } else { dentro(&raiz, alvo)? };
+    let existe = p.exists() || p.symlink_metadata().is_ok();
+    if p.is_dir() {
+        return Err(Erro::Invalido("o caminho aponta para uma pasta".into()));
+    }
+    if existe && !p.is_file() {
+        return Err(Erro::Invalido("o destino não é um arquivo regular".into()));
+    }
+    if !criar && !existe {
         return Err(Erro::Invalido("só edita arquivo que já existe".into()));
+    }
+    if criar && !sobrescrever && existe {
+        return Err(Erro::Invalido("o arquivo já existe".into()));
     }
     // só texto: arquivo sem extensão (Dockerfile, LEIAME) também vale
     let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -393,6 +427,26 @@ pub async fn salvar(State(b): State<Banco>, Json(d): Json<Value>) -> Result<Json
             return Err(Erro::Invalido("o arquivo mudou enquanto você editava (talvez o agente). Recarregue antes de salvar.".into()));
         }
     }
+    let permissoes = std::fs::metadata(&p).ok().map(|m| m.permissions());
+    let nome = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let mut b_rand = [0u8; 4];
+    let _ = getrandom::getrandom(&mut b_rand);
+    let suf: String = b_rand.iter().map(|x| format!("{x:02x}")).collect();
+    let temp = p.with_file_name(format!(".{nome}.{suf}.tmp"));
+    let gravou_temp = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, conteudo.as_bytes()));
+    if gravou_temp.is_ok() {
+        if let Some(perm) = permissoes {
+            let _ = std::fs::set_permissions(&temp, perm);
+        }
+        if std::fs::rename(&temp, &p).is_ok() {
+            return Ok(Json(json!({ "ok": true, "modificado": modificado(&p) })));
+        }
+    }
+    let _ = std::fs::remove_file(&temp);
     std::fs::write(&p, conteudo).map_err(|e| Erro::Invalido(format!("não gravei: {e}")))?;
     Ok(Json(json!({ "ok": true, "modificado": modificado(&p) })))
 }
@@ -604,6 +658,21 @@ mod testes {
         assert_eq!(espécie("planilha.XLSX"), "planilha");
         assert_eq!(espécie("relatorio.docx"), "documento");
         assert_eq!(espécie("dados.csv"), "texto");
+        assert_eq!(espécie("historia.canvas"), "texto");
         assert_eq!(espécie("pacote.zip"), "outro");
+    }
+
+    #[test]
+    fn criar_nao_sai_da_bancada() {
+        let base = std::env::temp_dir().join(format!("atelier-expl-criar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("bancada").join("itens")).unwrap();
+        let raiz = base.join("bancada");
+        let novo = dentro_para_criar(&raiz, &raiz.join("itens").join("novo.map.json"));
+        assert!(novo.is_ok());
+        assert!(dentro_para_criar(&raiz, &base.join("fora.map.json")).is_err());
+        assert!(dentro_para_criar(&raiz, &raiz.join("itens").join("..").join("..").join("fora.map.json")).is_err());
+        assert!(dentro_para_criar(&raiz, &raiz.join("nao-existe").join("x.map.json")).is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

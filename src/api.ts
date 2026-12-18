@@ -343,6 +343,9 @@ export const api = {
     req<{ caminho: string; nome: string; especie: string; tamanho: number; modificado: string | null; ver?: string | null }>("GET", `/arquivo/info?caminho=${encodeURIComponent(caminho)}`),
   salvarArquivo: (caminho: string, conteudo: string, modificado: string | null) =>
     req<{ ok: boolean; modificado: string | null }>("PUT", "/arquivo", { caminho, conteudo, modificado }),
+  /** Cria (ou opcionalmente sobrescreve) um arquivo de texto na bancada (ex.: novo `.map.json` ou exportação `.canvas`). */
+  criarArquivo: (caminho: string, conteudo: string, sobrescrever = false) =>
+    req<{ ok: boolean; modificado: string | null }>("PUT", "/arquivo", { caminho, conteudo, modificado: null, criar: true, sobrescrever }),
   colarArquivo: (id: number, nome: string, base64: string) => req<{ caminho: string }>("POST", `/itens/${id}/colar`, { nome, base64 }),
   salvarRelatorio: (nome: string, conteudo: string) => req<{ caminho: string }>("POST", "/relatorios", { nome, conteudo }),
 

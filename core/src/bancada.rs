@@ -137,6 +137,54 @@ pub struct Preferencias {
     pub agentes: std::collections::BTreeMap<String, UsoAgente>,
     #[serde(default)]
     pub graficos: Graficos,
+    /// Rede Pessoal (Configurações → Rede): nasce sempre desligada (zero porta/socket)
+    #[serde(default)]
+    pub rede: ConfigRede,
+}
+
+/// Configuração da Rede Pessoal do Atelier (`[preferencias.rede]`).
+/// Nasce sempre `"desligada"`: zero porta TCP, zero socket UDP e zero tarefa de rede.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ConfigRede {
+    /// `"desligada" | "ativa" | "pausada"`
+    #[serde(default = "rede_desligada")]
+    pub estado: String,
+    /// porta TCP/UDP usada quando a rede está ativa (padrão 7478)
+    #[serde(default = "porta_rede_padrao")]
+    pub porta: u16,
+    /// interfaces explícitas de escuta (vazio = nenhuma escuta cega em 0.0.0.0)
+    #[serde(default)]
+    pub interfaces: Vec<String>,
+    /// acelerador oportunista por UDP multicast cego na LAN (só ativo quando `estado == "ativa"`)
+    #[serde(default = "verdadeiro")]
+    pub descoberta_lan: bool,
+    /// kill-switch local que bloqueia imediatamente qualquer controle remoto (§6.3)
+    #[serde(default)]
+    pub controle_remoto_bloqueado: bool,
+    /// endereços manuais ou aprendidos indexados por `device_id`
+    #[serde(default)]
+    pub enderecos_pares: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+fn rede_desligada() -> String {
+    "desligada".into()
+}
+
+fn porta_rede_padrao() -> u16 {
+    7478
+}
+
+impl Default for ConfigRede {
+    fn default() -> Self {
+        ConfigRede {
+            estado: rede_desligada(),
+            porta: porta_rede_padrao(),
+            interfaces: Vec::new(),
+            descoberta_lan: true,
+            controle_remoto_bloqueado: false,
+            enderecos_pares: std::collections::BTreeMap::new(),
+        }
+    }
 }
 
 /// As cores dos gráficos da conversa (Configurações → Aparência): os ids de `graficos/esquemas.ts`; vazio = o padrão.
@@ -300,6 +348,7 @@ impl Default for Preferencias {
             atalhos: Default::default(),
             agentes: Default::default(),
             graficos: Default::default(),
+            rede: ConfigRede::default(),
         }
     }
 }
@@ -409,13 +458,38 @@ pub fn carregar_estrito() -> Res<Config> {
 }
 
 pub fn salvar(cfg: &Config) -> Res<()> {
-    let arq = arquivo_config();
-    if let Some(d) = arq.parent() {
-        std::fs::create_dir_all(d).map_err(|e| Erro::Invalido(format!("não criei {d:?}: {e}")))?;
-    }
+    salvar_em(&arquivo_config(), cfg)
+}
+
+/// Grava `cfg` no caminho informado de forma atômica (arquivo temporário no mesmo diretório + `rename`).
+pub fn salvar_em(arq: &Path, cfg: &Config) -> Res<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ_TMP: AtomicU64 = AtomicU64::new(0);
+
+    let dir = arq.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| Erro::Invalido(format!("não criei {dir:?}: {e}")))?;
     let texto = toml::to_string_pretty(cfg).map_err(|e| Erro::Invalido(e.to_string()))?;
     let texto = format!("# Configuração do atelier. Dá para editar à mão e recarregar nas Configurações.\n\n{texto}");
-    std::fs::write(&arq, texto).map_err(|e| Erro::Invalido(format!("não gravei {arq:?}: {e}")))
+
+    let nome = arq.file_name().and_then(|n| n.to_str()).unwrap_or("config.toml");
+    let seq = SEQ_TMP.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{nome}.{}.{seq}.tmp", std::process::id()));
+
+    let res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(texto.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, arq)?;
+        Ok(())
+    })();
+
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Erro::Invalido(format!("não gravei {arq:?}: {e}")));
+    }
+    Ok(())
 }
 
 /// Windows não diferencia maiúsculas em caminho; Linux diferencia.
@@ -563,6 +637,70 @@ mod testes {
         let err = carregar_de(&arq).unwrap_err().to_string();
         assert!(err.contains("config.toml"), "erro esperado mencionando config.toml, veio: {err}");
         assert_eq!(std::fs::read_to_string(&arq).unwrap(), quebrado);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_rede_padrao_desligada_e_retrocompativel() {
+        let padrao = Config::default();
+        assert_eq!(padrao.preferencias.rede.estado, "desligada");
+        assert_eq!(padrao.preferencias.rede.porta, 7478);
+        assert!(padrao.preferencias.rede.interfaces.is_empty());
+        assert!(padrao.preferencias.rede.descoberta_lan);
+        assert!(!padrao.preferencias.rede.controle_remoto_bloqueado);
+        assert!(padrao.preferencias.rede.enderecos_pares.is_empty());
+
+        // config antigo sem [preferencias.rede] carrega intacto e com rede desligada
+        let antigo = "[preferencias]\ntema = \"escuro\"\nidioma = \"pt-BR\"\nzoom = 105\n";
+        let carregado: Config = toml::from_str(antigo).unwrap();
+        assert_eq!(carregado.preferencias.tema, "escuro");
+        assert_eq!(carregado.preferencias.zoom, 105);
+        assert_eq!(carregado.preferencias.rede, ConfigRede::default());
+
+        // round-trip completo com ConfigRede preenchido
+        let mut cfg = Config::default();
+        cfg.preferencias.rede.estado = "pausada".into();
+        cfg.preferencias.rede.porta = 8478;
+        cfg.preferencias.rede.interfaces = vec!["192.168.1.10".into(), "100.64.0.2".into()];
+        cfg.preferencias.rede.descoberta_lan = false;
+        cfg.preferencias.rede.controle_remoto_bloqueado = true;
+        cfg.preferencias.rede.enderecos_pares.insert(
+            "dev-pc-b".into(),
+            vec!["192.168.1.20:7478".into(), "100.64.0.3:7478".into()],
+        );
+        let serializado = toml::to_string_pretty(&cfg).unwrap();
+        let volta: Config = toml::from_str(&serializado).unwrap();
+        assert_eq!(volta.preferencias.rede, cfg.preferencias.rede);
+    }
+
+    #[test]
+    fn salvar_em_grava_atomicamente_sem_deixar_temporario() {
+        let dir = std::env::temp_dir().join(format!("atelier-cfg-atomico-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let arq = dir.join("sub").join("config.toml");
+
+        let mut cfg = Config::default();
+        cfg.preferencias.tema = "claro".into();
+        cfg.preferencias.rede.estado = "desligada".into();
+        salvar_em(&arq, &cfg).unwrap();
+
+        let lido = carregar_de(&arq).unwrap();
+        assert_eq!(lido.preferencias.tema, "claro");
+        assert_eq!(lido.preferencias.rede.estado, "desligada");
+
+        // sobrescreve atomicamente e não deixa arquivos .tmp
+        cfg.preferencias.tema = "escuro".into();
+        salvar_em(&arq, &cfg).unwrap();
+        let lido2 = carregar_de(&arq).unwrap();
+        assert_eq!(lido2.preferencias.tema, "escuro");
+
+        let tmps: Vec<_> = std::fs::read_dir(arq.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(tmps.is_empty(), "não deve sobrar arquivo temporário: {tmps:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

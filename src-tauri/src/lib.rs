@@ -356,6 +356,83 @@ async fn abrir_janela_solta(app: tauri::AppHandle, rota: String, titulo: String,
     Ok(())
 }
 
+/// Hash FNV-1a 64-bit estável (determinístico entre execuções e plataformas, sem dependência externa).
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Valida endereço externo para a janela nativa de site: aceita apenas `http://` e `https://` com host válido.
+fn validar_url_site(url: &str) -> Result<tauri::Url, String> {
+    let limpa = url.trim();
+    let parsed = tauri::Url::parse(limpa).map_err(|_| format!("endereço inválido: {limpa}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!("só aceito endereços http:// ou https:// (recebi {}://)", parsed.scheme()));
+    }
+    if parsed.host_str().is_none() {
+        return Err(format!("endereço sem domínio: {limpa}"));
+    }
+    Ok(parsed)
+}
+
+/// Rótulo determinístico fora das capabilities de IPC (`site-*` não está em `capabilities/default.json`).
+fn rotulo_do_site(url: &tauri::Url) -> String {
+    format!("site-{:016x}", fnv1a_64(url.as_str().as_bytes()))
+}
+
+/// Navegações permitidas na janela isolada de site: bloqueia redirecionamentos para `file://`, `tauri://`,
+/// `atelier://` e outros esquemas perigosos.
+fn navegacao_site_permitida(destino: &tauri::Url) -> bool {
+    matches!(destino.scheme(), "http" | "https" | "about" | "blob" | "data")
+}
+
+/// Título limpo para a janela nativa do site: usa o título informado ou cai para o host da URL.
+fn titulo_janela_site(url: &tauri::Url, titulo: Option<&str>) -> String {
+    let base = titulo
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .or_else(|| url.host_str())
+        .unwrap_or("site");
+    format!("{base} · atelier")
+}
+
+/// Abre um site externo numa janela nativa separada e isolada controlada pelo atelier.
+/// - `async` (obrigatório: criar janela em comando síncrono trava o WebView2 no Windows).
+/// - Rótulo `site-*`: fora de `capabilities/default.json` (sem acesso a nenhum comando/IPC do atelier).
+/// - Não passa por `preparar_janela` (sem auto-grant de microfone/permissões, sem menu customizado e sem atalhos do app).
+/// - Usa pasta de dados própria (`navegador-sites`) para manter login/cookies persistentes e separados do app.
+#[tauri::command]
+async fn abrir_janela_site(app: tauri::AppHandle, url: String, titulo: Option<String>) -> Result<(), String> {
+    let destino = validar_url_site(&url)?;
+    let rotulo = rotulo_do_site(&destino);
+    if let Some(w) = app.get_webview_window(&rotulo) {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        return Ok(());
+    }
+    let titulo_janela = titulo_janela_site(&destino, titulo.as_deref());
+    let mut builder = tauri::WebviewWindowBuilder::new(&app, &rotulo, tauri::WebviewUrl::External(destino))
+        .title(titulo_janela)
+        .inner_size(1180.0, 800.0)
+        .min_inner_size(480.0, 360.0)
+        .decorations(true)
+        .on_navigation(navegacao_site_permitida);
+    if let Ok(base) = app.path().app_local_data_dir() {
+        let pasta = base.join("navegador-sites");
+        if std::fs::create_dir_all(&pasta).is_ok() {
+            builder = builder.data_directory(pasta);
+        }
+    }
+    let w = builder.build().map_err(|e| e.to_string())?;
+    let _ = w.set_focus();
+    Ok(())
+}
+
 /// Um link `atelier://...`: `doc/<código>` abre o documento na janela da bancada dele (abrindo a janela se for de
 /// outra); `visao/<nome>` e o resto vão para a janela principal, que sabe abrir.
 fn tratar_link(app: &tauri::AppHandle, url: &str) {
@@ -579,7 +656,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![abrir_janela_solta, abrir_janela_bancada, link_inicial, seguir_link, reiniciar_app, arquivos_copiados, imagem_solta, repor_ponteiro, colar_na_tela, token_rede_janela, teclas::atalhos_da_janela])
+        .invoke_handler(tauri::generate_handler![abrir_janela_solta, abrir_janela_bancada, abrir_janela_site, link_inicial, seguir_link, reiniciar_app, arquivos_copiados, imagem_solta, repor_ponteiro, colar_na_tela, token_rede_janela, teclas::atalhos_da_janela])
         .on_window_event(|janela, ev| match ev {
             // "fechar vai para a bandeja" (Configurações → Geral): o × só esconde; sair é pelo menu da bandeja.
             // As janelas de outras bancadas fecham de verdade.
@@ -606,4 +683,81 @@ pub fn run() {
                 atelier_core::telemetria::despejar();
             }
         });
+}
+
+#[cfg(test)]
+mod testes_site {
+    use super::*;
+
+    #[test]
+    fn valida_url_apenas_http_e_https() {
+        assert!(validar_url_site("https://exemplo.com/caminho?a=1").is_ok());
+        assert!(validar_url_site("  http://localhost:3000/app  ").is_ok());
+        assert!(validar_url_site("HTTPS://EXEMPLO.COM").is_ok());
+
+        for ruim in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<h1>oi</h1>",
+            "atelier://doc/a3f9c21",
+            "tauri://localhost",
+            "ftp://exemplo.com/arquivo",
+            "about:blank",
+            "",
+            "nao-e-url",
+            "https://",
+        ] {
+            assert!(validar_url_site(ruim).is_err(), "deveria rejeitar {ruim}");
+        }
+    }
+
+    #[test]
+    fn rotulo_deterministico_com_prefixo_site() {
+        let u1 = validar_url_site("https://exemplo.com/docs").unwrap();
+        let u2 = validar_url_site("HTTPS://EXEMPLO.COM/docs").unwrap();
+        let u3 = validar_url_site("https://exemplo.com/outro").unwrap();
+
+        let r1 = rotulo_do_site(&u1);
+        let r2 = rotulo_do_site(&u2);
+        let r3 = rotulo_do_site(&u3);
+
+        assert!(r1.starts_with("site-"));
+        assert_eq!(r1.len(), "site-".len() + 16);
+        assert!(r1["site-".len()..].chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(r1, r2);
+        assert_ne!(r1, r3);
+    }
+
+    #[test]
+    fn regra_de_navegacao_bloqueia_esquemas_internos_e_perigosos() {
+        for permitida in [
+            "https://exemplo.com/login",
+            "http://127.0.0.1:8080/",
+            "about:blank",
+            "blob:https://exemplo.com/1234",
+            "data:image/png;base64,AAAA",
+        ] {
+            let u = tauri::Url::parse(permitida).unwrap();
+            assert!(navegacao_site_permitida(&u), "deveria permitir {permitida}");
+        }
+
+        for bloqueada in [
+            "file:///etc/passwd",
+            "tauri://localhost/index.html",
+            "atelier://doc/a3f9c21",
+            "javascript:alert(1)",
+            "ftp://exemplo.com/x",
+        ] {
+            let u = tauri::Url::parse(bloqueada).unwrap();
+            assert!(!navegacao_site_permitida(&u), "deveria bloquear {bloqueada}");
+        }
+    }
+
+    #[test]
+    fn titulo_usa_informado_ou_cai_para_host() {
+        let u = validar_url_site("https://mail.google.com/mail/u/0/").unwrap();
+        assert_eq!(titulo_janela_site(&u, Some("Gmail")), "Gmail · atelier");
+        assert_eq!(titulo_janela_site(&u, Some("   ")), "mail.google.com · atelier");
+        assert_eq!(titulo_janela_site(&u, None), "mail.google.com · atelier");
+    }
 }

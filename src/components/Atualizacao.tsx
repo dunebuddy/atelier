@@ -60,7 +60,7 @@ export function AvisoAtualizacao({ prefs }: { prefs: Preferencias | null }) {
       setAchada(a);
       // vai para o sininho; o cartão só aparece se as notificações de atualização estão ligadas
       const c = configuracao();
-      if (a) notificar({ msg: `Tem versão nova do atelier: ${a.versao}. Para instalar: Configurações → Sobre.`, nivel: "info", assunto: "atualizacao" }, true);
+      if (a) notificar({ msg: `Tem versão nova do atelier: ${a.versao}. Para instalar: Configurações → Atualizações.`, nivel: "info", assunto: "atualizacao" }, true);
       setFechado(!!a && !manual && (c.soGuardar || !c.assuntos.atualizacao));
       if (!a && manual) avisar("Você já está na versão mais nova.");
     } catch (e) {

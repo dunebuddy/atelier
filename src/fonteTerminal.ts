@@ -1,11 +1,15 @@
 import { guardar, ler } from "./ui";
 
 // Fonte do terminal (Configurações → Terminal). Fica no navegador desta máquina: fonte instalada é coisa da máquina.
-// Os ícones dos prompts (oh-my-posh, starship...) vêm das Nerd Fonts: elas entram depois da escolhida, só para os
-// caracteres que a escolhida não tem; o resto do texto continua na escolhida.
+// Os ícones dos prompts (oh-my-posh, starship...) vêm das Nerd Fonts: a "Atelier Nerd Symbols" vai junto com o app
+// (src/fontes/nerd.css) e entra logo depois da escolhida, só para os caracteres que a escolhida não tem; o resto do
+// texto continua na escolhida. As Nerd Fonts instaladas na máquina ficam na fila como reserva.
 
 /** A Cascadia Code vai junto com o app (styles.css), com este nome: o terminal padrão é igual em qualquer computador. */
 const EMBUTIDA = "Cascadia Code Variable";
+
+/** Os ícones Nerd Font do app (src/fontes/nerd.css): Powerline, git, pastas, linguagens... em qualquer máquina. */
+const NERD = "Atelier Nerd Symbols";
 
 /** Os emojis do app (src/fontes): as famílias embutidas já os trazem; esta completa as teclas (1️⃣). */
 const EMOJI = "Atelier Emoji";
@@ -42,9 +46,9 @@ export function guardarFonteTerminal(f: FonteTerminal) {
   window.dispatchEvent(new Event("atelier:fonte-terminal"));
 }
 
-/** A pilha de fontes para o xterm: a escolhida, as Nerd Fonts para os ícones e as de sempre. */
+/** A pilha de fontes para o xterm: a escolhida, a Nerd Font embutida para os ícones, as instaladas e as de sempre. */
 export function pilhaDeFontes(familia: string): string {
-  const lista = [familia === FONTE_PADRAO.familia ? EMBUTIDA : familia, ...SIMBOLOS, EMBUTIDA, EMOJI];
+  const lista = [familia === FONTE_PADRAO.familia ? EMBUTIDA : familia, NERD, ...SIMBOLOS, EMBUTIDA, EMOJI];
   return [...new Set(lista)].map(aspas).join(", ") + ", monospace";
 }
 
@@ -62,9 +66,9 @@ export function instalada(familia: string): boolean {
   });
 }
 
-/** Espera a fonte embutida (letras, negrito, as linhas das caixas e os emojis): o terminal mede a largura da coluna com ela. */
+/** Espera a fonte embutida (letras, negrito, as linhas das caixas, os ícones Nerd Font e os emojis): o terminal mede a largura da coluna com ela. */
 export function fonteEmbutidaPronta(): Promise<unknown> {
   const f = document.fonts;
   if (!f) return Promise.resolve();
-  return Promise.all([f.load(`13px "${EMBUTIDA}"`, "aã─█"), f.load(`700 13px "${EMBUTIDA}"`, "a"), f.load(`13px "${EMBUTIDA}"`, "🚀"), f.load(`13px "${EMOJI}"`, "1"), f.ready]).catch(() => {});
+  return Promise.all([f.load(`13px "${EMBUTIDA}"`, "aã─█"), f.load(`700 13px "${EMBUTIDA}"`, "a"), f.load(`13px "${EMBUTIDA}"`, "🚀"), f.load(`13px "${EMOJI}"`, "1"), f.load(`13px "${NERD}"`, "\ue0b0\uf07c\ue725"), f.ready]).catch(() => {});
 }

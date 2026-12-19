@@ -605,6 +605,9 @@ export const api = {
       }),
   instalarIntegracao: (id: string) => req("POST", `/integracoes/${id}`),
   removerIntegracao: (id: string) => req("DELETE", `/integracoes/${id}`),
+  hooks: () => req<HookAgente[]>("GET", "/hooks"),
+  instalarHook: (id: string) => req<{ arquivo: string }>("POST", `/hooks/${id}`),
+  removerHook: (id: string) => req<{ arquivo: string }>("DELETE", `/hooks/${id}`),
 
   // Rede Pessoal (feature `rede` no núcleo; 404 = núcleo sem feature `rede`; outros erros lançam exceção)
   redeEstado: async (): Promise<EstadoRedeUi | null> => {
@@ -847,6 +850,15 @@ export interface Integracoes {
   servidor: string;
   servidor_existe: boolean;
   agentes: Agente[];
+}
+
+export interface HookAgente {
+  id: string;
+  nome: string;
+  instalado: boolean;
+  arquivo: string;
+  eventos: string;
+  aviso?: string;
 }
 
 export interface Bancada {
@@ -1273,12 +1285,26 @@ export interface ResultadoAposentar {
   aviso?: string | null;
 }
 
+/** Estamos rodando dentro do aplicativo desktop (Tauri) ou num navegador comum? */
+export function ehApp(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
 /** Abre um endereço no navegador do sistema: pelo núcleo (no AppImage do Linux o plugin do Tauri não abria nada); o
  *  que o núcleo não abre (outro esquema) vai pelo plugin, e no navegador de teste numa aba nova. */
 export function abrirNoNavegador(url: string) {
   api.abrirUrl(url)
     .catch(() => import("@tauri-apps/plugin-opener").then((o) => o.openUrl(url)))
     .catch(() => window.open(url, "_blank"));
+}
+
+/** Abre um site externo numa janela nativa isolada controlada pelo atelier (apenas no app Tauri).
+ *  Devolve `true` se abriu no app, `false` quando fora do Tauri (modo navegador). */
+export async function abrirSiteEmJanela(url: string, titulo?: string): Promise<boolean> {
+  if (!ehApp()) return false;
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("abrir_janela_site", { url, titulo: titulo ?? null });
+  return true;
 }
 
 /** Os servidores MCP de cada agente e o login neles (core/src/mcp_agentes). O atelier não vê token nenhum. */

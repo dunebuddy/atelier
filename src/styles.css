@@ -6,6 +6,7 @@
 @import "@fontsource-variable/cascadia-code";
 /* os emojis: desenhos do Lucide dentro das três famílias (scripts/emojis) */
 @import "./fontes/emojis.css";
+@import "./fontes/nerd.css";
 
 :root,
 [data-tema="claro"] {
@@ -618,20 +619,25 @@ input[type="number"]::-webkit-inner-spin-button, input[type="number"]::-webkit-o
 .seletor:focus-visible, .seletor.aberto { border-color: var(--acento); box-shadow: 0 0 0 3px var(--acento-suave); }
 .seletor-valor { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .seletor-valor.vazio { color: var(--texto-3); }
+.seletor-esq { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.seletor-dir { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; flex-shrink: 0; }
 .seletor-seta { flex-shrink: 0; color: var(--texto-3); }
 .seletor.aberto .seletor-seta { color: var(--acento); }
 .seletor-lista {
   position: fixed; z-index: 1150; box-sizing: border-box; max-width: calc(100vw - 16px); overflow-y: auto; padding: 4px; font-size: 13px;
   background: var(--bg-elev); border: 1px solid var(--borda-forte); border-radius: 10px; box-shadow: var(--sombra); animation: surgir 0.1s ease-out;
 }
-.seletor-opcao { display: flex; align-items: center; gap: 10px; padding: 5px 8px; border-radius: 7px; color: var(--texto); cursor: pointer; user-select: none; }
+.seletor-opcao { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 7px; color: var(--texto); cursor: pointer; user-select: none; }
 .seletor-opcao.ativa { background: var(--hover); }
-.seletor-opcao.marcada { color: var(--acento); font-weight: 600; }
+.seletor-opcao.marcada { background: var(--acento-suave); box-shadow: inset 3px 0 0 var(--acento); color: var(--texto); font-weight: 600; }
+.seletor-opcao.marcada.ativa { background: color-mix(in srgb, var(--acento-suave) 80%, var(--hover)); }
 .seletor-opcao.desligada { color: var(--texto-3); cursor: default; }
 .seletor-texto { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.seletor-marca { flex-shrink: 0; }
 .seletor-grupo { padding: 6px 8px 3px; font-size: 10.5px; font-weight: 650; color: var(--texto-3); text-transform: uppercase; letter-spacing: 0.07em; user-select: none; }
-.seletor-grupo:not(:first-child) { margin-top: 3px; border-top: 1px solid var(--borda); }
+.seletor-opcao + .seletor-grupo { margin-top: 3px; border-top: 1px solid var(--borda); }
+.seletor-busca { position: sticky; top: -4px; z-index: 1; display: flex; align-items: center; gap: 6px; padding: 6px 8px; margin: -4px -4px 4px; background: var(--bg-elev); border-bottom: 1px solid var(--borda); color: var(--texto-3); }
+.seletor-busca input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--texto); font-size: 12.5px; padding: 0; }
+.seletor-vazio { padding: 8px 10px; font-size: 12.5px; color: var(--texto-3); text-align: center; }
 
 /* confirmar / pedirTexto (src/dialogo.ts, DialogoConfirmar.tsx): fica acima de tudo, até das Configurações e da imagem em tela cheia */
 .modal-fundo.dialogo-fundo { z-index: 1200; }
@@ -1784,16 +1790,19 @@ input::-ms-reveal, input::-ms-clear { display: none; }
 .site-url { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--texto-3); }
 .site-moldura { flex: 1; min-height: 0; width: 100%; border: 0; background: #fff; }
 .site-bloqueado { flex: 1; min-height: 0; display: grid; place-items: center; padding: 24px; overflow: auto; }
-.site-bloqueado-cartao { display: flex; flex-direction: column; align-items: center; gap: 10px; max-width: 380px; padding: 28px 28px 22px; text-align: center; background: var(--bg-elev); border: 1px solid var(--borda); border-radius: 14px; }
+.site-bloqueado-cartao { display: flex; flex-direction: column; align-items: center; gap: 10px; max-width: 460px; padding: 28px 28px 22px; text-align: center; background: var(--bg-elev); border: 1px solid var(--borda); border-radius: 14px; }
 .site-bloqueado-icone { width: 48px; height: 48px; display: grid; place-items: center; border-radius: 50%; background: var(--acento-suave); color: var(--acento); }
 .site-bloqueado-cartao h3 { margin: 4px 0 0; font-size: 16px; }
 .site-bloqueado-dominio { font-size: 12.5px; font-weight: 600; color: var(--texto-2); }
 .site-bloqueado-cartao p { margin: 0; font-size: 13px; line-height: 1.45; color: var(--texto-2); }
 .site-bloqueado-cartao p.site-bloqueado-motivo { font-size: 11.5px; color: var(--texto-3); }
-.site-bloqueado-cartao .btn.primario { margin-top: 8px; padding: 8px 18px; }
+.site-bloqueado-acoes { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; margin-top: 8px; }
+.site-bloqueado-acoes .btn { padding: 8px 16px; border: 1px solid var(--borda); }
+.site-bloqueado-acoes .btn.primario { border-color: transparent; }
 .site-bloqueado-forcar { font-size: 12px; color: var(--texto-3); }
 .site-bloqueado-forcar:hover { color: var(--texto); text-decoration: underline; }
 .site-dica { flex-shrink: 0; padding: 3px 8px; font-size: 11px; color: var(--texto-3); border-top: 1px solid var(--borda); }
+.site-dica svg { vertical-align: -1.5px; }
 
 /* ---------- comentários num arquivo (Comentarios.tsx): a margem à direita do conteúdo ---------- */
 .ex-corpo { flex: 1; min-height: 0; display: flex; container-type: inline-size; }

@@ -40,3 +40,7 @@
 @media (prefers-reduced-motion: reduce) { .nc-passo.atual { animation: none; } .nc-bolinha i { transition: none; } }
 .nc-recado { margin: -2px 0 0; font-size: 13px; color: var(--texto-2); white-space: pre-wrap; }
 input.nc-outra, input.nc-campo { height: auto; }
+.nc-discutir { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--texto-2); padding: 6px 10px; min-height: 30px; border: 1px solid var(--borda); border-radius: 8px; text-align: left; }
+.nc-discutir:hover { background: var(--hover); color: var(--texto); border-color: var(--borda-forte); }
+.nc-discutir svg { flex: none; }
+.nc-discutir.ativo { background: var(--acento-suave); border-color: var(--acento); color: var(--acento); }

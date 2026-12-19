@@ -551,6 +551,10 @@ function SeletorAgente({ agente, agentes, aoAbrir, trocar }: {
     setAberto(proximo);
     if (proximo) aoAbrir();
   };
+  const visiveis = agentes
+    ? IDS.filter((id) => id === agente || agentes.find((x) => x.id === id)?.pronto === true)
+    : [agente];
+  const temPronto = !!agentes?.some((x) => x.pronto === true);
   return (
     <div className="cv-agente-caixa" ref={ref}>
       <button className="cv-agente" onClick={alternar}>
@@ -559,20 +563,41 @@ function SeletorAgente({ agente, agentes, aoAbrir, trocar }: {
       {aberto && (
         <div className="cv-pop cv-agente-pop">
           <div className="cv-pop-titulo">Continuar com</div>
-          {IDS.map((id) => {
+          {visiveis.map((id) => {
             const s = agentes?.find((x) => x.id === id);
-            const selo = seloSituacaoAgente(s);
+            const atualNaoPronto = id === agente && s != null && !s.pronto;
             return (
-              <button key={id} className={`cv-pop-item${id === agente ? " atual" : ""}`} title={s?.falta ?? "Pronto"} onClick={() => { trocar(id); setAberto(false); }}>
+              <button
+                key={id}
+                className={`cv-pop-item${id === agente ? " atual" : ""}`}
+                title={atualNaoPronto ? (s.falta ?? "Não configurado") : "Pronto"}
+                onClick={() => { trocar(id); setAberto(false); }}
+              >
                 <Selo agente={id} tamanho={20} />
                 <span className="cv-pop-texto">
                   <b>{AGENTES[id].nome}</b>
-                  {selo && <span className={`cv-ag-selo ${selo.classe}`}>{selo.texto}</span>}
+                  {atualNaoPronto && <span className="cv-ag-selo falta">não configurado</span>}
                 </span>
                 {id === agente && <Check size={14} />}
               </button>
             );
           })}
+          {agentes === null && <div className="cv-pop-nota">Verificando agentes…</div>}
+          {agentes !== null && !temPronto && (
+            <div className="cv-pop-nota">Nenhum agente pronto nesta máquina.</div>
+          )}
+          <div className="cv-pop-sep" />
+          <button
+            type="button"
+            className="cv-pop-item"
+            onClick={() => {
+              setAberto(false);
+              window.dispatchEvent(new CustomEvent("atelier:config", { detail: "agentes" }));
+            }}
+          >
+            <Plug size={15} />
+            <span className="cv-pop-texto"><span>Configurar agentes…</span></span>
+          </button>
         </div>
       )}
     </div>
@@ -1600,6 +1625,10 @@ function FioSolto({ eventos, meta, mandar, reusar, ehRemota }: { eventos: Ev[]; 
         continue;
       }
       const { e, i } = itens[k];
+      if (e.tipo === "texto" && tevePerguntaAntes(itens, k) && tampaoAposPergunta(e.texto)) {
+        k++;
+        continue;
+      }
       partes.push(<EventoDoBloco key={i} e={e} i={i} mandar={mandar} yolo={meta.conversa.yolo} doChat={doChat} conversa={meta.conversa.id} ehRemota={ehRemota} />);
       k++;
     }
@@ -1628,7 +1657,37 @@ function FioSolto({ eventos, meta, mandar, reusar, ehRemota }: { eventos: Ev[]; 
         const parado = g.parado && (
           <span className="cv-parado"><Square size={9} fill="currentColor" /> {prox?.t === "solto" && prox.e.empurrada ? "Parado por outra mensagem" : "Parado"}</span>
         );
-        let rodape: React.ReactNode = (parado || horaDoFim) && <div className="cv-turno-rodape">{parado}{horaDoFim}</div>;
+        const textosBloco = g.itens.filter(({ e }, idx) =>
+          e.tipo === "texto"
+          && e.texto?.trim()
+          && !(chamado && calado(e.texto))
+          && !(tevePerguntaAntes(g.itens, idx) && tampaoAposPergunta(e.texto)),
+        );
+        const dito = textosBloco.map(({ e }) => e.texto!.trim()).join("\n\n");
+        const primeiroTexto = textosBloco[0];
+        const responderBloco = (blocoEl?: Element | null) => {
+          if (!refAcoes || !dito) return;
+          const sel = blocoEl ? selecaoDentroDe(blocoEl) : "";
+          if (sel) {
+            refAcoes.adicionar({ tipo: "trecho", evento: primeiroTexto?.i ?? g.itens[0].i, autor: g.agente, hora: primeiroTexto?.e.hora ?? g.hora, texto: sel });
+            window.getSelection()?.removeAllRanges();
+          } else {
+            refAcoes.adicionar({ tipo: "mensagem", evento: primeiroTexto?.i ?? g.itens[0].i, autor: g.agente, hora: primeiroTexto?.e.hora ?? g.hora, texto: dito });
+          }
+        };
+        const botaoResponder = dito && refAcoes && (
+          <button
+            type="button"
+            title="Responder a isto"
+            onMouseDown={(ev) => ev.preventDefault()}
+            onClick={(ev) => responderBloco(ev.currentTarget.closest(".cv-bloco"))}
+          >
+            <Reply size={12} /> Responder
+          </button>
+        );
+        let rodape: React.ReactNode = (parado || horaDoFim || botaoResponder) && (
+          <div className="cv-turno-rodape">{parado}{botaoResponder && <span className="cv-turno-acoes">{botaoResponder}</span>}{horaDoFim}</div>
+        );
         if (fimDoTurno) {
           let u = -1;
           for (let x = g.itens[0].i; x >= 0; x--) if (abreTurno(eventos[x])) { u = x; break; }
@@ -1647,6 +1706,7 @@ function FioSolto({ eventos, meta, mandar, reusar, ehRemota }: { eventos: Ev[]; 
                 </>
               )}
               <span className="cv-turno-acoes">
+                {botaoResponder}
                 {!ultimo && (
                   <button onClick={() => voltarAte(mandar, eventos, ate - 1)} title="A conversa volta a este ponto: o que veio depois sai, e a próxima mensagem segue daqui">
                     <History size={12} /> Voltar até aqui
@@ -1660,19 +1720,6 @@ function FioSolto({ eventos, meta, mandar, reusar, ehRemota }: { eventos: Ev[]; 
             </div>
           );
         }
-        const textosBloco = g.itens.filter(({ e }) => e.tipo === "texto" && e.texto?.trim() && !(chamado && calado(e.texto)));
-        const dito = textosBloco.map(({ e }) => e.texto!.trim()).join("\n\n");
-        const primeiroTexto = textosBloco[0];
-        const responderBloco = (blocoEl?: Element | null) => {
-          if (!refAcoes || !dito) return;
-          const sel = blocoEl ? selecaoDentroDe(blocoEl) : "";
-          if (sel) {
-            refAcoes.adicionar({ tipo: "trecho", evento: primeiroTexto?.i ?? g.itens[0].i, autor: g.agente, hora: primeiroTexto?.e.hora ?? g.hora, texto: sel });
-            window.getSelection()?.removeAllRanges();
-          } else {
-            refAcoes.adicionar({ tipo: "mensagem", evento: primeiroTexto?.i ?? g.itens[0].i, autor: g.agente, hora: primeiroTexto?.e.hora ?? g.hora, texto: dito });
-          }
-        };
         // o botão direito na resposta: o que o alto e o rodapé dela já oferecem
         const acoesDoBloco = () => {
           const ate = prox && prox.t === "solto" ? prox.i : eventos.length;
@@ -1697,17 +1744,6 @@ function FioSolto({ eventos, meta, mandar, reusar, ehRemota }: { eventos: Ev[]; 
             <div className="cv-autor"><Selo agente={g.agente} /> <b>{nomeDo(g.agente)}</b>
               {dito && (
                 <div className="cv-autor-acoes">
-                  {refAcoes && (
-                    <button
-                      type="button"
-                      className="cv-resp-bloco"
-                      title="Responder a isto"
-                      onMouseDown={(ev) => ev.preventDefault()}
-                      onClick={(ev) => responderBloco(ev.currentTarget.closest(".cv-bloco"))}
-                    >
-                      <Reply size={13} /> <span>Responder</span>
-                    </button>
-                  )}
                   <Copiar className="cv-copiar-tudo" titulo="Copiar a resposta inteira" texto={() => dito} />
                 </div>
               )}
@@ -1808,6 +1844,23 @@ function TextoAgente({ e, i, doChat }: { e: Ev; i: number; doChat: boolean }) {
   );
 }
 
+/** Texto-tampão que alguns modelos (ex.: Antigravity/Gemini) devolvem logo após `perguntar` quando a API recusa turno sem texto. */
+function tampaoAposPergunta(texto?: string): boolean {
+  const t = (texto ?? "").trim().toLowerCase();
+  return !t || t === "blank" || t === "." || t === "…" || t === "..." || t === "-" || t === "—" || calado(texto);
+}
+
+/** True se o evento anterior significativo no mesmo bloco foi um cartão de pergunta ou formulário. */
+function tevePerguntaAntes(itens: { e: Ev; i: number }[], idx: number): boolean {
+  for (let j = idx - 1; j >= 0; j--) {
+    const tipo = itens[j].e.tipo;
+    if (tipo === "pergunta" || tipo === "formulario") return true;
+    if (tipo === "pensamento") continue;
+    return false;
+  }
+  return false;
+}
+
 function EventoDoBloco({ e, i, mandar, yolo, doChat, conversa, ehRemota }: { e: Ev; i: number; mandar: (d: Record<string, unknown>) => void; yolo: boolean; doChat: boolean; conversa: number; ehRemota: boolean }) {
   switch (e.tipo) {
     case "texto":
@@ -1864,8 +1917,12 @@ function ListaDeTarefas({ plano, esperas = [] }: { plano: NonNullable<Estado["pl
   for (let i = itens.length - 1; i >= 0; i--) {
     if (itens[i].t.estado === "fazendo" && !itens[i].t.quem) { idxOrq = i; break; }
   }
+  // tudo que está ativo (esperas sem `fim`) aparece no topo; esperas encerradas ficam com as concluídas no fim
+  const esperasAtivas = esperas.filter((e) => !e.fim);
+  const esperasFim = esperas.filter((e) => Boolean(e.fim));
   return (
     <>
+      {idxOrq < 0 && esperasAtivas.length > 0 && <Esperas lista={esperasAtivas} solo />}
       <ol className="cv-tarefas" ref={lista}>
         {itens.map(({ t, k }, i) => (
           <Fragment key={k}>
@@ -1883,15 +1940,15 @@ function ListaDeTarefas({ plano, esperas = [] }: { plano: NonNullable<Estado["pl
                 {t.estado === "feito" ? <Check size={12} strokeWidth={2.5} /> : t.estado === "cancelado" ? <X size={12} /> : t.sit?.como === "trabalhando" ? <Trabalhando /> : t.estado === "fazendo" ? <Clock size={12} /> : <Circle size={11} />}
               </span>
             </li>
-            {i === idxOrq && esperas.length > 0 && (
+            {i === idxOrq && esperasAtivas.length > 0 && (
               <li key="__esperas" data-k="__esperas" className="cv-tarefas-esperas">
-                <Esperas lista={esperas} />
+                <Esperas lista={esperasAtivas} />
               </li>
             )}
           </Fragment>
         ))}
       </ol>
-      {idxOrq < 0 && esperas.length > 0 && <Esperas lista={esperas} solo />}
+      {esperasFim.length > 0 && <Esperas lista={esperasFim} solo />}
     </>
   );
 }
@@ -2560,30 +2617,46 @@ function NovaConversa({ item, ir }: { item: number | null; ir: (id: number) => v
   const pop = usePopover();
   const [agentes, setAgentes] = useState<SituacaoAgente[] | null>(null);
   useEffect(() => {
-    if (pop.ancora) apiConversa.agentes().then(setAgentes).catch(() => {});
+    if (pop.ancora) apiConversa.agentes().then(setAgentes).catch(() => setAgentes([]));
   }, [pop.ancora]);
+  const prontos = agentes
+    ? IDS.filter((id) => agentes.find((x) => x.id === id)?.pronto === true)
+    : [];
   return (
     <>
       <button className="cv-icone" title="Nova conversa" onClick={pop.abrir}><MessageSquarePlus size={15} /></button>
       {pop.ancora && (
         <Popover ancora={pop.ancora} aoFechar={pop.fechar} largura={265}>
           <div className="cv-pop-titulo">Nova conversa com</div>
-          {IDS.map((id) => {
-            const s = agentes?.find((x) => x.id === id);
-            const selo = seloSituacaoAgente(s);
-            return (
-              <button key={id} className="cv-pop-item" title={s?.falta ?? "Pronto"} onClick={async () => {
+          {agentes === null ? (
+            <div className="cv-pop-nota">Verificando agentes…</div>
+          ) : prontos.length > 0 ? (
+            prontos.map((id) => (
+              <button key={id} className="cv-pop-item" onClick={async () => {
                 pop.fechar();
                 try { const { id: n } = await apiConversa.criar(item, id); ir(n); } catch (e) { falhou(e); }
               }}>
                 <Selo agente={id} tamanho={20} />
                 <span className="cv-pop-texto">
                   <b>{AGENTES[id].nome}</b>
-                  {selo && <span className={`cv-ag-selo ${selo.classe}`}>{selo.texto}</span>}
                 </span>
               </button>
-            );
-          })}
+            ))
+          ) : (
+            <div className="cv-pop-nota">Nenhum agente pronto nesta máquina.</div>
+          )}
+          <div className="cv-pop-sep" />
+          <button
+            type="button"
+            className="cv-pop-item"
+            onClick={() => {
+              pop.fechar();
+              window.dispatchEvent(new CustomEvent("atelier:config", { detail: "agentes" }));
+            }}
+          >
+            <Plug size={15} />
+            <span className="cv-pop-texto"><span>Configurar agentes…</span></span>
+          </button>
         </Popover>
       )}
     </>

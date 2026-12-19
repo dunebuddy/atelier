@@ -1,18 +1,28 @@
-// Índice de busca das Configurações (app e bancada), com normalização de acentos e sinônimos em português.
-import type { SecaoConfig } from "./components/Configuracoes";
+// Índice de busca unificada das Configurações (app + bancada ativa),
+// com normalização de acentos, sinônimos em português, trilha de seção e escopo.
+import type { AbaAgentes, EscopoSecao, SecaoCanonica } from "./components/config/mapaConfig";
 
-export type EscopoConfig = "app" | "bancada";
+export type EscopoConfig = "todos" | "app" | "bancada";
+
+export interface OpcoesBuscaConfig {
+  /** Quando false, esconde itens exclusivos da bancada (ex.: quando não há bancada aberta). Padrão: true. */
+  incluirBancada?: boolean;
+}
 
 export interface ItemBuscaConfig {
   id: string;
-  secao: SecaoConfig;
+  secao: SecaoCanonica;
+  /** Aba interna opcional (ex.: em Agentes & MCPs). */
+  aba?: AbaAgentes;
+  /** Trilha exibida no resultado (ex.: "Espaço de trabalho" ou "Agentes & MCPs › Servidores MCP"). */
   secaoNome: string;
+  grupoNome: string;
+  escopo: EscopoSecao;
   titulo: string;
   descricao: string;
   palavras: string[];
-  /** Texto do título/rótulo na seção de destino para rolar e destacar ao clicar. */
+  /** Texto ou data-alvo do bloco na seção de destino para rolar e destacar ao clicar. */
   alvo?: string;
-  escopo: EscopoConfig;
 }
 
 export interface ResultadoBuscaConfig extends ItemBuscaConfig {
@@ -30,58 +40,314 @@ export function normalizarTexto(s: string): string {
 }
 
 export const INDICE_CONFIG: ItemBuscaConfig[] = [
+  // ---------- INTERFACE & TRABALHO ----------
   // Aparência
-  {
-    id: "aparencia-zoom",
-    secao: "aparencia",
-    secaoNome: "Aparência",
-    titulo: "Tamanho da letra",
-    descricao: "Zoom da interface inteira (85% a 140%) e atalhos Ctrl + / Ctrl − / Ctrl 0.",
-    palavras: ["fonte", "letra", "tipografia", "zoom", "escala", "texto", "grande", "pequeno", "tamanho"],
-    alvo: "Tamanho da letra",
-    escopo: "app",
-  },
   {
     id: "aparencia-tema",
     secao: "aparencia",
     secaoNome: "Aparência",
-    titulo: "Tema claro e escuro",
-    descricao: "Escolhe o tema de fábrica ou um arquivo .toml da pasta de temas.",
-    palavras: ["tema", "escuro", "claro", "dark", "light", "cor", "cores", "aparencia", "paleta", "toml", "pasta de temas"],
+    grupoNome: "Interface & trabalho",
+    escopo: "pessoal",
+    titulo: "Tema claro, escuro e pasta de temas (.toml)",
+    descricao: "Escolhe o tema de fábrica ou um arquivo .toml da pasta de temas (como Nord).",
+    palavras: ["tema", "escuro", "claro", "dark", "light", "nord", "cor", "cores", "aparencia", "paleta", "toml", "pasta de temas"],
     alvo: "De fábrica",
-    escopo: "app",
+  },
+  {
+    id: "aparencia-zoom",
+    secao: "aparencia",
+    secaoNome: "Aparência",
+    grupoNome: "Interface & trabalho",
+    escopo: "pessoal",
+    titulo: "Tamanho da letra",
+    descricao: "Zoom da interface inteira (85% a 140%) e atalhos Ctrl + / Ctrl − / Ctrl 0.",
+    palavras: ["fonte", "letra", "tipografia", "zoom", "escala", "texto", "grande", "pequeno", "tamanho"],
+    alvo: "Tamanho da letra",
   },
   {
     id: "aparencia-graficos",
     secao: "aparencia",
     secaoNome: "Aparência",
+    grupoNome: "Interface & trabalho",
+    escopo: "pessoal",
     titulo: "Cores dos gráficos",
     descricao: "Esquemas de cor para categorias e escalas contínuas nos gráficos.",
     palavras: ["cor", "cores", "grafico", "graficos", "paleta", "esquema", "escala", "categorias", "mapa de calor"],
     alvo: "Cores dos gráficos",
-    escopo: "app",
   },
 
-  // Geral
+  // Espaço de trabalho
   {
-    id: "geral-bandeja",
-    secao: "geral",
-    secaoNome: "Geral",
-    titulo: "Janela, bandeja e início com o sistema",
-    descricao: "Fechar ou minimizar para a bandeja e abrir o atelier ao iniciar o sistema.",
-    palavras: ["janela", "bandeja", "tray", "fechar", "minimizar", "iniciar", "sistema", "windows", "escondido", "arranque", "startup"],
-    alvo: "Janela e sistema",
-    escopo: "app",
+    id: "espaco-painel-padrao",
+    secao: "espaco",
+    secaoNome: "Espaço de trabalho › Painel padrão",
+    grupoNome: "Interface & trabalho",
+    escopo: "pessoal",
+    titulo: "Painel padrão de workspaces",
+    descricao: "Define quais painéis, abas e modos (Abas, Tile, Fita) abrem num workspace novo.",
+    palavras: ["espaco", "trabalho", "painel", "layout", "arranjo", "abas", "tile", "fita", "workspace", "dividir", "coluna", "linha", "padrao"],
+    alvo: "Painel padrão",
   },
   {
-    id: "geral-idioma",
-    secao: "geral",
-    secaoNome: "Geral",
+    id: "espaco-editor-auto-salvar",
+    secao: "espaco",
+    secaoNome: "Espaço de trabalho › Editor de arquivos",
+    grupoNome: "Interface & trabalho",
+    escopo: "pessoal",
+    titulo: "Salvar automaticamente no editor",
+    descricao: "Salvar arquivos do editor manualmente (Ctrl+S), após pausa em ms ou ao sair do foco.",
+    palavras: ["espaco", "editor", "arquivo", "arquivos", "salvar", "auto salvar", "autosave", "automaticamente", "atraso", "pausa", "tempo", "foco", "markdown", "codigo"],
+    alvo: "Editor de arquivos",
+  },
+  {
+    id: "espaco-automacao-backup",
+    secao: "espaco",
+    secaoNome: "Espaço de trabalho › Automação",
+    grupoNome: "Interface & trabalho",
+    escopo: "pessoal",
+    titulo: "Backup automático da bancada",
+    descricao: "Intervalo em horas, quantas cópias guardar e backup manual agora.",
+    palavras: ["espaco", "automacao", "backup", "copia", "seguranca", "banco", "tempo", "horas", "intervalo", "pasta"],
+    alvo: "Backup automático da bancada",
+  },
+  {
+    id: "espaco-automacao-captura",
+    secao: "espaco",
+    secaoNome: "Espaço de trabalho › Automação",
+    grupoNome: "Interface & trabalho",
+    escopo: "pessoal",
+    titulo: "Captura global",
+    descricao: "Atalho do sistema para abrir a caixa de captura rápida de qualquer programa.",
+    palavras: ["espaco", "automacao", "captura", "global", "atalho", "tecla", "bandeja", "rapida"],
+    alvo: "Captura global",
+  },
+  {
+    id: "espaco-automacao-lixeira",
+    secao: "espaco",
+    secaoNome: "Espaço de trabalho › Automação",
+    grupoNome: "Interface & trabalho",
+    escopo: "pessoal",
+    titulo: "Esvaziar a lixeira sozinha",
+    descricao: "Apaga automaticamente itens na lixeira após um número de dias.",
+    palavras: ["espaco", "automacao", "lixeira", "apagar", "limpar", "dias", "tempo"],
+    alvo: "Esvaziar a lixeira sozinha",
+  },
+  {
+    id: "espaco-automacao-arquivar",
+    secao: "espaco",
+    secaoNome: "Espaço de trabalho › Automação",
+    grupoNome: "Interface & trabalho",
+    escopo: "pessoal",
+    titulo: "Arquivar workspaces parados",
+    descricao: "Move workspaces fechados e sem uso há vários dias para a lista de arquivados.",
+    palavras: ["espaco", "automacao", "arquivar", "auto arquivar", "workspace", "workspaces", "parados", "dias", "limpar"],
+    alvo: "Arquivar workspaces parados",
+  },
+
+  // Atalhos
+  {
+    id: "atalhos-teclado",
+    secao: "atalhos",
+    secaoNome: "Atalhos",
+    grupoNome: "Interface & trabalho",
+    escopo: "pessoal",
+    titulo: "Atalhos de teclado",
+    descricao: "Personaliza todas as combinações de teclas e atalhos em dois tempos do atelier.",
+    palavras: ["atalho", "atalhos", "tecla", "teclas", "teclado", "hotkey", "shortcut", "combinacao", "ctrl", "alt", "f9"],
+    alvo: "Atalhos",
+  },
+
+  // Notificações
+  {
+    id: "notificacoes-tela",
+    secao: "notificacoes",
+    secaoNome: "Notificações",
+    grupoNome: "Interface & trabalho",
+    escopo: "pessoal",
+    titulo: "Posição e tempo das notificações",
+    descricao: "Onde os avisos aparecem, por quanto tempo ficam na tela (segundos) e modo silencioso no sininho.",
+    palavras: ["notificacao", "notificacoes", "aviso", "avisos", "tempo", "segundos", "duracao", "posicao", "canto", "sininho", "toast", "alerta", "som", "silencioso"],
+    alvo: "Tempo na tela",
+  },
+  {
+    id: "notificacoes-assuntos",
+    secao: "notificacoes",
+    secaoNome: "Notificações",
+    grupoNome: "Interface & trabalho",
+    escopo: "pessoal",
+    titulo: "Assuntos que aparecem na tela",
+    descricao: "Filtra notificações do app, dos agentes e de versão nova.",
+    palavras: ["notificacao", "notificacoes", "aviso", "assuntos", "agente", "erro", "erros", "atualizacao", "sininho"],
+    alvo: "Assuntos que aparecem na tela",
+  },
+
+  // ---------- AGENTES & IA ----------
+  // Agentes & MCPs
+  {
+    id: "agentes-cli",
+    secao: "agentes",
+    aba: "clis",
+    secaoNome: "Agentes & MCPs › Agentes",
+    grupoNome: "Agentes & IA",
+    escopo: "maquina",
+    titulo: "Agentes CLI, servidor MCP e Conversa",
+    descricao: "Instala o MCP do atelier, hooks de status e adaptador de conversa em cada agente (Claude, Codex, Gemini, OpenCode…) e liga Terminal, Executor, Prompt e Comando.",
+    palavras: ["mcp", "integracao", "integracoes", "agente", "agentes", "cli", "claude", "codex", "gemini", "opencode", "copilot", "executor", "prompt", "comando", "instalar", "detectar", "adaptador", "acp"],
+    alvo: "Agentes",
+  },
+  {
+    id: "agentes-hooks",
+    secao: "agentes",
+    aba: "clis",
+    secaoNome: "Agentes & MCPs › Agentes",
+    grupoNome: "Agentes & IA",
+    escopo: "maquina",
+    titulo: "Hook de status dos agentes",
+    descricao: "Hooks para o agente avisar quando começou, está esperando você ou terminou.",
+    palavras: ["hook", "hooks", "integracao", "integracoes", "status", "agente", "esperando", "terminou", "notificacao", "aviso", "carinha"],
+    alvo: "Agentes",
+  },
+  {
+    id: "agentes-mcps-login",
+    secao: "agentes",
+    aba: "mcps",
+    secaoNome: "Agentes & MCPs › Servidores MCP externos",
+    grupoNome: "Agentes & IA",
+    escopo: "maquina",
+    titulo: "Servidores MCP externos e login (OAuth / token)",
+    descricao: "Lista os servidores MCP de terceiros configurados em cada agente e faz autenticação pelo navegador ou terminal.",
+    palavras: ["mcp", "mcps", "externos", "token", "oauth", "login", "entrar", "autenticacao", "auth", "servidor", "servidores", "credencial", "venceu"],
+    alvo: "Servidores MCP externos",
+  },
+
+  // Conversa
+  {
+    id: "conversa-agente",
+    secao: "conversa",
+    secaoNome: "Conversa",
+    grupoNome: "Agentes & IA",
+    escopo: "pessoal",
+    titulo: "Agente padrão da conversa",
+    descricao: "Escolhe qual agente inicia conversas novas.",
+    palavras: ["conversa", "chat", "agente", "modelo", "padrao", "claude", "codex", "gemini", "opencode", "antigravity"],
+    alvo: "Agente padrão",
+  },
+  {
+    id: "conversa-caixa",
+    secao: "conversa",
+    secaoNome: "Conversa",
+    grupoNome: "Agentes & IA",
+    escopo: "pessoal",
+    titulo: "Caixa de mensagem",
+    descricao: "Quantas linhas a caixa de mensagem cresce antes de rolar.",
+    palavras: ["conversa", "chat", "caixa", "mensagem", "linhas", "altura", "digitar"],
+    alvo: "Caixa de mensagem",
+  },
+
+  // Orquestrador
+  {
+    id: "orquestrador-modelos",
+    secao: "orquestrador",
+    secaoNome: "Orquestrador",
+    grupoNome: "Agentes & IA",
+    escopo: "pessoal",
+    titulo: "Modelos do orquestrador",
+    descricao: "Escolhe quais modelos o orquestrador pode acionar, cotas e quando usar cada um.",
+    palavras: ["orquestrador", "modelo", "modelos", "agente", "agentes", "subagente", "escolher", "delegar", "custo", "gasto", "cota", "cotas", "mix"],
+    alvo: "Orquestrador pode escolher",
+  },
+  {
+    id: "orquestrador-juntas",
+    secao: "orquestrador",
+    secaoNome: "Orquestrador",
+    grupoNome: "Agentes & IA",
+    escopo: "pessoal",
+    titulo: "Tarefas ao mesmo tempo",
+    descricao: "Limite de tarefas que o orquestrador roda juntas em paralelo.",
+    palavras: ["orquestrador", "juntas", "paralelo", "concorrencia", "simultaneo", "tarefas", "limite", "mesmo tempo"],
+    alvo: "Tarefas ao mesmo tempo",
+  },
+  {
+    id: "orquestrador-nova",
+    secao: "orquestrador",
+    secaoNome: "Orquestrador",
+    grupoNome: "Agentes & IA",
+    escopo: "pessoal",
+    titulo: "Conversa nova com orquestrador",
+    descricao: "Define se toda conversa nova já nasce com o orquestrador ligado.",
+    palavras: ["orquestrador", "conversa nova", "ligado", "padrao", "chat"],
+    alvo: "Conversa nova",
+  },
+
+  // Ditado (Voz)
+  {
+    id: "ditado-modelos",
+    secao: "ditado",
+    secaoNome: "Ditado (Voz)",
+    grupoNome: "Agentes & IA",
+    escopo: "maquina",
+    titulo: "Ditado por voz e modelos",
+    descricao: "Baixar e escolher o modelo local de transcrição de voz (atalho F9).",
+    palavras: ["ditado", "microfone", "voz", "f9", "falar", "audio", "som", "transcricao", "transcrever", "whisper", "parakeet", "cohere", "modelo", "gravar"],
+    alvo: "Ditado",
+  },
+  {
+    id: "ditado-gpu",
+    secao: "ditado",
+    secaoNome: "Ditado (Voz)",
+    grupoNome: "Agentes & IA",
+    escopo: "maquina",
+    titulo: "Onde o modelo de ditado roda",
+    descricao: "Usar placa de vídeo (GPU) ou forçar execução no processador (CPU).",
+    palavras: ["ditado", "voz", "gpu", "cpu", "processador", "placa de video", "cuda", "vulkan", "hardware", "microfone"],
+    alvo: "Onde o modelo roda",
+  },
+  {
+    id: "ditado-memoria",
+    secao: "ditado",
+    secaoNome: "Ditado (Voz)",
+    grupoNome: "Agentes & IA",
+    escopo: "maquina",
+    titulo: "Tempo para descarregar da memória",
+    descricao: "Quanto tempo sem uso até tirar o modelo de ditado da memória RAM.",
+    palavras: ["ditado", "voz", "memoria", "ram", "descarregar", "tempo", "minutos", "ocioso", "microfone"],
+    alvo: "Memória",
+  },
+
+  // ---------- ESTA MÁQUINA ----------
+  // Sistema
+  {
+    id: "sistema-bandeja",
+    secao: "sistema",
+    secaoNome: "Sistema",
+    grupoNome: "Esta máquina",
+    escopo: "maquina",
+    titulo: "Janela, bandeja e início com o sistema",
+    descricao: "Fechar ou minimizar para a bandeja e abrir o atelier ao iniciar o sistema.",
+    palavras: ["sistema", "geral", "janela", "bandeja", "tray", "fechar", "minimizar", "iniciar", "windows", "escondido", "arranque", "startup"],
+    alvo: "Janela e sistema",
+  },
+  {
+    id: "sistema-idioma",
+    secao: "sistema",
+    secaoNome: "Sistema",
+    grupoNome: "Esta máquina",
+    escopo: "maquina",
     titulo: "Idioma",
     descricao: "Idioma da interface (Português do Brasil).",
-    palavras: ["idioma", "lingua", "portugues", "pt-br", "traducao"],
+    palavras: ["sistema", "geral", "idioma", "lingua", "portugues", "pt-br", "traducao"],
     alvo: "Idioma",
-    escopo: "app",
+  },
+  {
+    id: "sistema-config-toml",
+    secao: "sistema",
+    secaoNome: "Sistema",
+    grupoNome: "Esta máquina",
+    escopo: "maquina",
+    titulo: "Arquivo config.toml e recarregar",
+    descricao: "Ver caminho do config.toml, abrir para edição e recarregar preferências do disco.",
+    palavras: ["sistema", "arquivo", "config", "config.toml", "toml", "recarregar", "disco", "editar", "caminho", "preferencias"],
+    alvo: "config.toml",
   },
 
   // Bancadas
@@ -89,11 +355,12 @@ export const INDICE_CONFIG: ItemBuscaConfig[] = [
     id: "bancadas-gerenciar",
     secao: "bancadas",
     secaoNome: "Bancadas",
-    titulo: "Bancadas e pastas",
-    descricao: "Abrir, renomear, criar ou remover bancadas e ver o caminho do config.toml.",
-    palavras: ["bancada", "bancadas", "pasta", "diretorio", "banco", "atelier.db", "config.toml", "configuracao", "trocar", "nova bancada"],
+    grupoNome: "Esta máquina",
+    escopo: "maquina",
+    titulo: "Bancadas e pastas locais",
+    descricao: "Criar nova bancada, abrir, renomear ou remover bancadas locais.",
+    palavras: ["bancada", "bancadas", "pasta", "diretorio", "banco", "atelier.db", "trocar", "nova bancada"],
     alvo: "Bancadas",
-    escopo: "app",
   },
 
   // Rede Pessoal
@@ -101,6 +368,8 @@ export const INDICE_CONFIG: ItemBuscaConfig[] = [
     id: "rede-pessoal",
     secao: "rede",
     secaoNome: "Rede",
+    grupoNome: "Esta máquina",
+    escopo: "maquina",
     titulo: "Rede Pessoal e sincronização P2P",
     descricao: "Cria uma Rede Pessoal, entra em uma rede existente ou pausa/retoma a sincronização (Modo offline).",
     palavras: [
@@ -109,22 +378,24 @@ export const INDICE_CONFIG: ItemBuscaConfig[] = [
       "chave de recuperacao", "nick", "conflito",
     ],
     alvo: "Rede Pessoal",
-    escopo: "app",
   },
   {
     id: "rede-pareamento",
     secao: "rede",
     secaoNome: "Rede",
+    grupoNome: "Esta máquina",
+    escopo: "maquina",
     titulo: "Parear aparelho (QR Code e código curto PAKE)",
     descricao: "Abre janela temporária de pareamento com QR Code, código curto PAKE e conferência SAS de 6 dígitos.",
     palavras: ["rede", "parear", "pareamento", "qr", "qr code", "qrcode", "codigo curto", "pake", "sas", "entrar em rede", "novo aparelho"],
     alvo: "Rede Pessoal",
-    escopo: "app",
   },
   {
     id: "rede-transporte",
     secao: "rede",
     secaoNome: "Rede",
+    grupoNome: "Esta máquina",
+    escopo: "maquina",
     titulo: "Interfaces, porta TCP, descoberta na LAN e controle remoto",
     descricao: "Escolhe interfaces privadas (LAN / Tailscale), porta TCP, descoberta UDP cega e bloqueio de controle remoto.",
     palavras: [
@@ -132,149 +403,17 @@ export const INDICE_CONFIG: ItemBuscaConfig[] = [
       "descoberta", "controle remoto", "bloquear controle remoto", "kill-switch", "transporte",
     ],
     alvo: "Interfaces privadas e porta TCP",
-    escopo: "app",
   },
   {
     id: "rede-dispositivos",
     secao: "rede",
     secaoNome: "Rede",
+    grupoNome: "Esta máquina",
+    escopo: "maquina",
     titulo: "Dispositivos da rede e revogação",
     descricao: "Lista aparelhos pareados, rota (LAN/Tailscale), validade da vigência e revogação com rotação de chaves.",
     palavras: ["rede", "dispositivos", "dispositivo", "aparelho", "aparelhos", "par", "pares", "revogar", "revogacao", "vigencia", "segredos", "cofre"],
     alvo: "Dispositivos da rede",
-    escopo: "app",
-  },
-
-  // Integrações
-  {
-    id: "integracoes-mcp",
-    secao: "integracoes",
-    secaoNome: "Integrações",
-    titulo: "Servidor MCP e agentes CLI",
-    descricao: "Instala o servidor MCP do atelier nos agentes (Claude, Codex, Gemini, OpenCode...) e liga Terminal, Executor, Prompt e Comando.",
-    palavras: ["mcp", "integracao", "integracoes", "agente", "agentes", "cli", "claude", "codex", "gemini", "opencode", "copilot", "executor", "prompt", "comando", "instalar", "detectar"],
-    alvo: "Integrações",
-    escopo: "app",
-  },
-  {
-    id: "integracoes-hooks",
-    secao: "integracoes",
-    secaoNome: "Integrações",
-    titulo: "Status dos agentes (hooks)",
-    descricao: "Hooks para o agente avisar quando começou, está esperando você ou terminou.",
-    palavras: ["hook", "hooks", "status", "agente", "esperando", "terminou", "notificacao", "aviso", "carinha"],
-    alvo: "Status dos agentes (hooks)",
-    escopo: "app",
-  },
-
-  // MCPs dos agentes
-  {
-    id: "mcps-login",
-    secao: "mcps",
-    secaoNome: "MCPs dos agentes",
-    titulo: "Servidores MCP e login (OAuth / token)",
-    descricao: "Lista os servidores MCP configurados em cada agente e faz autenticação pelo navegador ou terminal.",
-    palavras: ["mcp", "mcps", "token", "oauth", "login", "entrar", "autenticacao", "auth", "servidor", "servidores", "credencial", "venceu"],
-    alvo: "MCPs dos agentes",
-    escopo: "app",
-  },
-
-  // Conversa
-  {
-    id: "conversa-agente",
-    secao: "conversa",
-    secaoNome: "Conversa",
-    titulo: "Agente padrão da conversa",
-    descricao: "Qual agente inicia conversas novas e download/atualização do adaptador ACP.",
-    palavras: ["conversa", "chat", "agente", "modelo", "padrao", "claude", "codex", "gemini", "opencode", "antigravity", "adaptador", "acp"],
-    alvo: "Agente padrão",
-    escopo: "app",
-  },
-  {
-    id: "conversa-caixa",
-    secao: "conversa",
-    secaoNome: "Conversa",
-    titulo: "Caixa de mensagem",
-    descricao: "Quantas linhas a caixa de mensagem cresce antes de rolar.",
-    palavras: ["conversa", "chat", "caixa", "mensagem", "linhas", "altura", "digitar"],
-    alvo: "Caixa de mensagem",
-    escopo: "app",
-  },
-
-  // Orquestrador
-  {
-    id: "orquestrador-modelos",
-    secao: "orquestrador",
-    secaoNome: "Orquestrador",
-    titulo: "Modelos do orquestrador",
-    descricao: "Escolhe quais modelos o orquestrador pode acionar e quando usar cada um.",
-    palavras: ["orquestrador", "modelo", "modelos", "agente", "agentes", "subagente", "escolher", "delegar", "custo", "gasto"],
-    alvo: "Orquestrador pode escolher",
-    escopo: "app",
-  },
-  {
-    id: "orquestrador-juntas",
-    secao: "orquestrador",
-    secaoNome: "Orquestrador",
-    titulo: "Tarefas ao mesmo tempo",
-    descricao: "Limite de tarefas que o orquestrador roda juntas em paralelo.",
-    palavras: ["orquestrador", "juntas", "paralelo", "concorrencia", "simultaneo", "tarefas", "limite", "mesmo tempo"],
-    alvo: "Tarefas ao mesmo tempo",
-    escopo: "app",
-  },
-  {
-    id: "orquestrador-nova",
-    secao: "orquestrador",
-    secaoNome: "Orquestrador",
-    titulo: "Conversa nova com orquestrador",
-    descricao: "Define se toda conversa nova já nasce com o orquestrador ligado.",
-    palavras: ["orquestrador", "conversa nova", "ligado", "padrao", "chat"],
-    alvo: "Conversa nova",
-    escopo: "app",
-  },
-
-  // Ditado
-  {
-    id: "ditado-modelos",
-    secao: "ditado",
-    secaoNome: "Ditado",
-    titulo: "Ditado por voz e modelos",
-    descricao: "Baixar e escolher o modelo local de transcrição de voz (atalho F9).",
-    palavras: ["ditado", "microfone", "voz", "f9", "falar", "audio", "som", "transcricao", "transcrever", "whisper", "parakeet", "cohere", "modelo", "gravar"],
-    alvo: "Ditado",
-    escopo: "app",
-  },
-  {
-    id: "ditado-gpu",
-    secao: "ditado",
-    secaoNome: "Ditado",
-    titulo: "Onde o modelo de ditado roda",
-    descricao: "Usar placa de vídeo (GPU) ou forçar execução no processador (CPU).",
-    palavras: ["ditado", "gpu", "cpu", "processador", "placa de video", "cuda", "hardware", "microfone"],
-    alvo: "Onde o modelo roda",
-    escopo: "app",
-  },
-  {
-    id: "ditado-memoria",
-    secao: "ditado",
-    secaoNome: "Ditado",
-    titulo: "Tempo para descarregar da memória",
-    descricao: "Quanto tempo sem uso até tirar o modelo de ditado da memória RAM.",
-    palavras: ["ditado", "memoria", "ram", "descarregar", "tempo", "minutos", "ocioso", "microfone"],
-    alvo: "Memória",
-    escopo: "app",
-  },
-
-  // Editor de arquivos
-  {
-    id: "editor-auto-salvar",
-    secao: "editor",
-    secaoNome: "Editor de arquivos",
-    titulo: "Salvar automaticamente",
-    descricao: "Salvar arquivos do editor manualmente (Ctrl+S), após pausa em ms ou ao sair do foco.",
-    palavras: ["editor", "arquivo", "arquivos", "salvar", "auto salvar", "autosave", "automaticamente", "atraso", "pausa", "tempo", "foco", "markdown", "codigo"],
-    alvo: "Salvar automaticamente",
-    escopo: "app",
   },
 
   // Terminal
@@ -282,109 +421,23 @@ export const INDICE_CONFIG: ItemBuscaConfig[] = [
     id: "terminal-fonte",
     secao: "terminal",
     secaoNome: "Terminal",
+    grupoNome: "Esta máquina",
+    escopo: "maquina",
     titulo: "Fonte e tamanho da letra do terminal",
-    descricao: "Família de fonte, suporte a Nerd Font e tamanho da letra nos terminais.",
-    palavras: ["terminal", "fonte", "letra", "tipografia", "nerd font", "monoespacada", "cascadia", "tamanho", "shell", "console"],
+    descricao: "Família de fonte, suporte a Nerd Font, prévia e tamanho da letra nos terminais.",
+    palavras: ["terminal", "fonte", "letra", "tipografia", "nerd font", "monoespacada", "cascadia", "tamanho", "shell", "console", "previa"],
     alvo: "Fonte",
-    escopo: "app",
   },
   {
     id: "terminal-links",
     secao: "terminal",
     secaoNome: "Terminal",
+    grupoNome: "Esta máquina",
+    escopo: "maquina",
     titulo: "Links do terminal",
     descricao: "Perguntar antes de abrir um link do terminal (Ctrl+clique) no navegador.",
     palavras: ["terminal", "link", "links", "url", "navegador", "ctrl clique", "perguntar"],
     alvo: "Links",
-    escopo: "app",
-  },
-
-  // Painel padrão
-  {
-    id: "painel-padrao",
-    secao: "painel",
-    secaoNome: "Painel padrão",
-    titulo: "Painel padrão de workspaces",
-    descricao: "Define quais painéis, abas e modos (Abas, Tile, Fita) abrem num workspace novo.",
-    palavras: ["painel", "layout", "arranjo", "abas", "tile", "fita", "workspace", "dividir", "coluna", "linha", "padrao"],
-    alvo: "Painel padrão",
-    escopo: "app",
-  },
-
-  // Atalhos
-  {
-    id: "atalhos-teclado",
-    secao: "atalhos",
-    secaoNome: "Atalhos",
-    titulo: "Atalhos de teclado",
-    descricao: "Personaliza todas as combinações de teclas do atelier.",
-    palavras: ["atalho", "atalhos", "tecla", "teclas", "teclado", "hotkey", "shortcut", "combinacao", "ctrl", "alt", "f9"],
-    alvo: "Atalhos",
-    escopo: "app",
-  },
-
-  // Notificações
-  {
-    id: "notificacoes-tela",
-    secao: "notificacoes",
-    secaoNome: "Notificações",
-    titulo: "Posição e tempo das notificações",
-    descricao: "Onde os avisos aparecem, por quanto tempo ficam na tela (segundos) e modo silencioso no sininho.",
-    palavras: ["notificacao", "notificacoes", "aviso", "avisos", "tempo", "segundos", "duracao", "posicao", "canto", "sininho", "toast", "alerta", "som", "silencioso"],
-    alvo: "Tempo na tela",
-    escopo: "app",
-  },
-  {
-    id: "notificacoes-assuntos",
-    secao: "notificacoes",
-    secaoNome: "Notificações",
-    titulo: "Assuntos que aparecem na tela",
-    descricao: "Filtra notificações do app, dos agentes e de versão nova.",
-    palavras: ["notificacao", "notificacoes", "aviso", "assuntos", "agente", "erro", "erros", "atualizacao", "sininho"],
-    alvo: "Assuntos que aparecem na tela",
-    escopo: "app",
-  },
-
-  // Automação
-  {
-    id: "automacao-backup",
-    secao: "automacao",
-    secaoNome: "Automação",
-    titulo: "Backup automático da bancada",
-    descricao: "Intervalo em horas, quantas cópias guardar e backup manual agora.",
-    palavras: ["automacao", "backup", "copia", "seguranca", "banco", "tempo", "horas", "intervalo", "pasta"],
-    alvo: "Backup automático da bancada",
-    escopo: "app",
-  },
-  {
-    id: "automacao-captura",
-    secao: "automacao",
-    secaoNome: "Automação",
-    titulo: "Captura global",
-    descricao: "Atalho do sistema para abrir a caixa de captura rápida de qualquer programa.",
-    palavras: ["automacao", "captura", "global", "atalho", "tecla", "bandeja", "rapida"],
-    alvo: "Captura global",
-    escopo: "app",
-  },
-  {
-    id: "automacao-lixeira",
-    secao: "automacao",
-    secaoNome: "Automação",
-    titulo: "Esvaziar a lixeira sozinha",
-    descricao: "Apaga automaticamente itens na lixeira após um número de dias.",
-    palavras: ["automacao", "lixeira", "apagar", "limpar", "dias", "tempo"],
-    alvo: "Esvaziar a lixeira sozinha",
-    escopo: "app",
-  },
-  {
-    id: "automacao-atualizacao",
-    secao: "automacao",
-    secaoNome: "Automação",
-    titulo: "Atualização do atelier",
-    descricao: "Avisar ao abrir quando houver versão nova disponível.",
-    palavras: ["automacao", "atualizacao", "versao", "update", "avisar", "nova versao"],
-    alvo: "Atualização",
-    escopo: "app",
   },
 
   // Desempenho
@@ -392,11 +445,25 @@ export const INDICE_CONFIG: ItemBuscaConfig[] = [
     id: "desempenho-telemetria",
     secao: "desempenho",
     secaoNome: "Desempenho",
+    grupoNome: "Esta máquina",
+    escopo: "maquina",
     titulo: "Telemetria e desempenho local",
     descricao: "Liga/desliga a medição local de tempo, memória e processador e define retenção em dias e MB.",
-    palavras: ["desempenho", "telemetria", "performance", "memoria", "ram", "cpu", "processador", "tempo", "latencia", "dias", "mb", "medir"],
+    palavras: ["desempenho", "telemetria", "performance", "memoria", "ram", "cpu", "processador", "tempo", "latencia", "dias", "mb", "medir", "diagnostico"],
     alvo: "Desempenho",
-    escopo: "app",
+  },
+
+  // Atualizações
+  {
+    id: "atualizacoes-verificar",
+    secao: "atualizacoes",
+    secaoNome: "Atualizações",
+    grupoNome: "Esta máquina",
+    escopo: "maquina",
+    titulo: "Atualizações do atelier e aviso de versão nova",
+    descricao: "Avisar quando houver versão nova, verificar agora e acompanhar o histórico de versões recentes.",
+    palavras: ["atualizacao", "atualizacoes", "versao", "update", "avisar", "nova versao", "releases", "changelog", "novidades", "historico", "verificar"],
+    alvo: "Atualização",
   },
 
   // Sobre
@@ -404,50 +471,67 @@ export const INDICE_CONFIG: ItemBuscaConfig[] = [
     id: "sobre-versao",
     secao: "sobre",
     secaoNome: "Sobre",
-    titulo: "Sobre o atelier e versão",
-    descricao: "Versão instalada, procurar atualização agora e links das releases no GitHub.",
-    palavras: ["sobre", "versao", "atualizacao", "github", "releases", "changelog", "novidades"],
+    grupoNome: "Esta máquina",
+    escopo: "maquina",
+    titulo: "Sobre o atelier",
+    descricao: "Nome do app, versão instalada, descrição, repositório no GitHub e licença.",
+    palavras: ["sobre", "versao", "github", "codigo", "licenca", "repositorio"],
     alvo: "Sobre o atelier",
-    escopo: "app",
   },
 
-  // Escopo da bancada
+  // ---------- ESTA BANCADA ----------
   {
     id: "bancada-nome-pasta",
     secao: "bancada",
-    secaoNome: "Bancada",
+    secaoNome: "Esta bancada › Geral da bancada",
+    grupoNome: "Esta bancada",
+    escopo: "bancada",
     titulo: "Nome, pasta e workspace da bancada",
     descricao: "Renomeia a bancada aberta, abre a pasta no disco ou abre o workspace da bancada.",
-    palavras: ["bancada", "nome", "pasta", "diretorio", "workspace", "renomear"],
+    palavras: ["bancada", "esta bancada", "geral da bancada", "nome", "pasta", "diretorio", "workspace", "renomear"],
     alvo: "Bancada",
-    escopo: "bancada",
   },
   {
     id: "bancada-tipos",
     secao: "tipos",
-    secaoNome: "Tipos e modelos",
+    secaoNome: "Esta bancada › Tipos e modelos",
+    grupoNome: "Esta bancada",
+    escopo: "bancada",
     titulo: "Tipos de documento e modelos",
     descricao: "Configura tipos, propriedades, status e templates dos documentos da bancada.",
-    palavras: ["tipo", "tipos", "modelo", "modelos", "template", "propriedade", "propriedades", "documento", "esquema"],
+    palavras: ["tipo", "tipos", "modelo", "modelos", "template", "propriedade", "propriedades", "documento", "esquema", "esta bancada"],
     alvo: "Tipos e modelos",
-    escopo: "bancada",
   },
 ];
 
+function permiteItem(item: ItemBuscaConfig, filtro: EscopoConfig | OpcoesBuscaConfig): boolean {
+  if (typeof filtro === "string") {
+    if (filtro === "todos") return true;
+    if (filtro === "bancada") return item.escopo === "bancada";
+    return item.escopo !== "bancada";
+  }
+  const incluirBancada = filtro.incluirBancada ?? true;
+  return incluirBancada || item.escopo !== "bancada";
+}
+
 /**
  * Busca itens de configuração ignorando acentos e maiúsculas.
- * Todos os termos digitados precisam casar em pelo menos um campo (título, seção, palavras-chave ou descrição).
+ * Todos os termos digitados precisam casar em pelo menos um campo (título, seção, grupo, palavras-chave ou descrição).
  */
-export function buscarConfig(consulta: string, escopo: EscopoConfig = "app"): ResultadoBuscaConfig[] {
+export function buscarConfig(
+  consulta: string,
+  filtro: EscopoConfig | OpcoesBuscaConfig = "todos",
+): ResultadoBuscaConfig[] {
   const q = normalizarTexto(consulta);
   if (!q) return [];
   const termos = q.split(" ").filter(Boolean);
 
   const resultados: ResultadoBuscaConfig[] = [];
   for (const item of INDICE_CONFIG) {
-    if (item.escopo !== escopo) continue;
+    if (!permiteItem(item, filtro)) continue;
     const titulo = normalizarTexto(item.titulo);
     const secao = normalizarTexto(item.secaoNome);
+    const grupo = normalizarTexto(item.grupoNome);
     const desc = normalizarTexto(item.descricao);
     const palavras = item.palavras.map(normalizarTexto);
 
@@ -463,6 +547,8 @@ export function buscarConfig(consulta: string, escopo: EscopoConfig = "app"): Re
       if (secao === termo) pTermo = Math.max(pTermo, 85);
       else if (secao.startsWith(termo)) pTermo = Math.max(pTermo, 65);
       else if (secao.includes(termo)) pTermo = Math.max(pTermo, 50);
+
+      if (grupo.includes(termo)) pTermo = Math.max(pTermo, 45);
 
       for (const kw of palavras) {
         if (kw === termo) pTermo = Math.max(pTermo, 80);

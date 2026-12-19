@@ -20,7 +20,7 @@ const dePergunta = (s: Simples, i: number): DadosPergunta => {
   return {
     id: String(i), pergunta: s.pergunta, detalhe: s.detalhe ?? undefined, opcional: !!s.opcional,
     tipo: !opcoes.length ? "texto" : s.multipla ? "multipla" : "unica",
-    opcoes: opcoes.map((o) => ({ valor: o, titulo: o })), livre: !!s.livre && opcoes.length > 0,
+    opcoes: opcoes.map((o) => ({ valor: o, titulo: o })), livre: opcoes.length > 0,
   };
 };
 
@@ -44,7 +44,7 @@ export function Pergunta({ e, i, mandar }: {
       : s.multipla && s.opcoes?.length ? [...d.marcadas, ...(d.escrito.trim() ? [d.escrito.trim()] : [])] : d.texto;
     mandar({ op: "responder", evento: i, valor });
   };
-  return <div className="cv-componente"><Perguntas quem={nomeAgente(e.agente)} perguntas={perguntas} respondidas={respondidas} observacoes={observacoesRespondidas} comObservacoes aoEnviar={responder} /></div>;
+  return <div className="cv-componente"><Perguntas quem={nomeAgente(e.agente)} perguntas={perguntas} respondidas={respondidas} observacoes={observacoesRespondidas} comObservacoes comDiscutir aoEnviar={responder} /></div>;
 }
 
 // ---------- as perguntas nativas ----------

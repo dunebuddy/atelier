@@ -671,21 +671,25 @@
 .cv-pend-ind button.confirmando { background: var(--t-red); color: var(--bg); }
 .cv-pend-ind .cv-pend-conta { min-width: 34px; padding: 0 8px 0 6px; }
 .cv-pend-selo { align-self: flex-start; min-width: 13px; margin: 2px 0 0 -4px; padding: 0 3px; border-radius: 99px; background: var(--t-orange); color: var(--bg); font-size: 9.5px; font-weight: 700; line-height: 13px; font-variant-numeric: tabular-nums; }
-.cv-pend-pe { display: flex; justify-content: flex-end; margin-top: 2px; color: var(--texto-3); }
-.cv-pend-pe > * { position: relative; display: flex; padding: 3px 6px; border-radius: 6px; }
-.cv-pend-pe button:hover { background: var(--hover); color: var(--texto); }
 /* o balão: no mouse e no foco do teclado. No cabeçalho ele se apoia no grupo, para não sair da conversa */
-.cv-pend-ind [data-dica]::after, .cv-pend-pe [data-dica]::after, .cv-lista-espera::after {
+.cv-pend-ind [data-dica]::after, .cv-lista-espera::after {
   content: attr(data-dica); position: absolute; right: 0; z-index: 30; width: max-content; max-width: 240px; padding: 4px 8px;
   border: 1px solid var(--borda); border-radius: 7px; background: var(--bg-elev); box-shadow: var(--sombra-folha); color: var(--texto);
   font-size: 11.5px; font-weight: 500; line-height: 1.4; text-align: left; white-space: normal; pointer-events: none; opacity: 0; visibility: hidden;
 }
 .cv-pend-ind [data-dica]::after { top: calc(100% + 6px); }
-.cv-pend-pe [data-dica]::after, .cv-lista-espera::after { bottom: calc(100% + 4px); }
-.cv-pend-ind [data-dica]:hover::after, .cv-pend-pe [data-dica]:hover::after { opacity: 1; visibility: visible; transition: opacity .1s .25s, visibility 0s .25s; }
-.cv-pend-ind [data-dica]:focus-visible::after, .cv-pend-pe [data-dica]:focus-visible::after, .cv-lista-item:focus-visible .cv-lista-espera::after { opacity: 1; visibility: visible; }
-.cv-pend.ignorada > :not(.cv-pend-pe) { opacity: .55; }
-.cv-pend.ignorada:hover > :not(.cv-pend-pe), .cv-pend.ignorada:focus-within > :not(.cv-pend-pe) { opacity: 1; }
+.cv-lista-espera::after { bottom: calc(100% + 4px); }
+.cv-pend-ind [data-dica]:hover::after { opacity: 1; visibility: visible; transition: opacity .1s .25s, visibility 0s .25s; }
+.cv-pend-ind [data-dica]:focus-visible::after, .cv-lista-item:focus-visible .cv-lista-espera::after { opacity: 1; visibility: visible; }
+.cv-pend { position: relative; }
+.cv-pend-ignorar, .cv-pend-ignorada { position: absolute; top: 8px; right: 8px; z-index: 6; display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border: 1px solid var(--borda); border-radius: 7px; background: var(--bg-elev); box-shadow: var(--sombra-folha); color: var(--texto-2); font-size: 11.5px; line-height: 1.4; white-space: nowrap; }
+.cv-pend-ignorar { opacity: 0; pointer-events: none; transition: opacity .15s, background .15s, color .15s, border-color .15s; }
+.cv-pend:hover .cv-pend-ignorar, .cv-pend-ignorar:focus-visible { opacity: 1; pointer-events: auto; }
+.cv-pend-ignorar:hover { background: var(--hover); color: var(--texto); border-color: var(--borda-forte); }
+.cv-pend-ignorada { color: var(--texto-3); }
+@media (hover: none) { .cv-pend-ignorar { opacity: 1; pointer-events: auto; } }
+.cv-pend.ignorada > :not(.cv-pend-ignorada) { opacity: .55; }
+.cv-pend.ignorada:hover > :not(.cv-pend-ignorada), .cv-pend.ignorada:focus-within > :not(.cv-pend-ignorada) { opacity: 1; }
 .cv-pend.cv-pend-destaque > :first-child { animation: cv-pend-destaque 2s ease-out; }
 @keyframes cv-pend-destaque { 0%, 50% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--t-orange) 70%, transparent); } 100% { box-shadow: 0 0 0 3px transparent; } }
 .cv-lista-espera { position: relative; display: inline-flex; align-items: center; gap: 3px; flex: none; font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--t-orange); }
@@ -695,8 +699,6 @@
 .cv-bloco:hover .cv-autor-acoes, .cv-autor-acoes:focus-within { opacity: 1; }
 @media (hover: none) { .cv-autor-acoes { opacity: 1; } }
 .cv-autor-acoes .cv-copiar-tudo { margin-left: 0; opacity: 1; }
-.cv-resp-bloco { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 6px; font-size: 12px; color: var(--texto-3); }
-.cv-resp-bloco:hover { background: var(--hover); color: var(--texto); }
 
 .cv-miniatura-wrap { position: relative; display: inline-flex; }
 .cv-grade .cv-miniatura-wrap { display: block; width: 100%; height: 100%; }

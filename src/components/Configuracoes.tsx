@@ -523,11 +523,7 @@ export function Configuracoes({
                 {secao === "terminal" && <SecaoTerminal />}
 
                 {secao === "desempenho" && prefs && (
-                  <BlocoConfig alvo="Desempenho">
-                    <div className="cfg-embutido">
-                      <SecaoDesempenho prefs={prefs} mudar={mudarPrefs} aoFechar={aoFechar} />
-                    </div>
-                  </BlocoConfig>
+                  <SecaoDesempenho prefs={prefs} mudar={mudarPrefs} aoFechar={aoFechar} />
                 )}
 
                 {secao === "atualizacoes" && (

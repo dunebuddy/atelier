@@ -32,7 +32,7 @@ export function resumoDe(
 
 export const PendenciasDaConversa = createContext<{ lista: Pendencia[]; ignorar: (p: Pendencia) => void }>({ lista: [], ignorar: () => {} });
 
-/** Em volta do cartão que pede resposta: o alvo do indicador, o "Ignorar" e a marca de ignorada. O invólucro é sempre
+/** Em volta do cartão que pede resposta: o alvo do indicador, o "Ignorar" (no canto superior direito do cartão, ao passar o mouse) e a marca de ignorada. O invólucro é sempre
  *  o mesmo, para o cartão não remontar (e perder o que você já digitou) quando a situação muda. */
 export function Pendente({ evento, tarefa, ignorada, children }: { evento: number; tarefa?: number; ignorada?: boolean; children: ReactNode }) {
   const { lista, ignorar } = useContext(PendenciasDaConversa);
@@ -41,8 +41,8 @@ export function Pendente({ evento, tarefa, ignorada, children }: { evento: numbe
   return (
     <div className={`cv-pend${fora ? " ignorada" : ""}`} data-pend={chaveDe(evento, tarefa)}>
       {children}
-      {fora ? <div className="cv-pend-pe"><span tabIndex={0} role="img" {...dica("Ignorada: não conta como pendência")}><EyeOff size={13} /></span></div>
-        : p && <div className="cv-pend-pe"><button onClick={() => ignorar(p)} {...dica("Ignorar esta")}><EyeOff size={13} /></button></div>}
+      {fora ? <span className="cv-pend-ignorada" tabIndex={0} title="Ignorada: não conta como pendência"><EyeOff size={12} /> <span>Ignorada</span></span>
+        : p && <button type="button" className="cv-pend-ignorar" title="Ignorar pendência" onClick={() => ignorar(p)}><EyeOff size={12} /> <span>Ignorar</span></button>}
     </div>
   );
 }

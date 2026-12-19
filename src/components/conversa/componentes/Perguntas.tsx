@@ -1,7 +1,7 @@
 // Perguntas em passo a passo (#100): uma por vez, bolinhas no alto, resumo no fim. Nada sai antes do Enviar.
 // Com uma pergunta só não há passo a passo: a escolha única responde no clique.
 import { useEffect, useId, useRef, useState } from "react";
-import { Check, ChevronLeft, ChevronRight, CircleHelp, Send, X } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, CircleHelp, MessageCircle, Send, X } from "lucide-react";
 import { registrarEnvioDitado } from "../../../ditadoAlvo";
 import { Opcao, type DadosOpcao } from "./Opcao";
 
@@ -31,10 +31,12 @@ export interface Dada {
 
 interface Resposta { marcadas: string[]; escrito: string }
 
+const FRASE_DISCUTIR = "Quero discutir um pouco mais sobre isso antes de decidir.";
+
 const textoDe = (p: DadosPergunta, r: Resposta) =>
   [...r.marcadas.map((v) => p.opcoes?.find((o) => o.valor === v)?.titulo ?? v), p.entrada === "password" && r.escrito ? "••••••" : r.escrito.trim()].filter(Boolean).join(", ");
 
-export function Perguntas({ quem, perguntas, mensagem, respondidas, observacoes: observacoesRespondidas, comObservacoes, recusada, aoEnviar, aoRecusar }: {
+export function Perguntas({ quem, perguntas, mensagem, respondidas, observacoes: observacoesRespondidas, comObservacoes, comDiscutir, recusada, aoEnviar, aoRecusar }: {
   quem: string; perguntas: DadosPergunta[];
   /** o recado de quem pergunta, acima delas */
   mensagem?: string;
@@ -44,6 +46,8 @@ export function Perguntas({ quem, perguntas, mensagem, respondidas, observacoes:
   observacoes?: string;
   /** exibe a caixa opcional "Outras observações" no resumo (apenas quando o chamador aceita esse texto) */
   comObservacoes?: boolean;
+  /** mostra "Quero discutir um pouco mais sobre isso": numa pergunta só encerra o cartão; em várias marca a pergunta e avança (só onde o chamador aceita texto livre) */
+  comDiscutir?: boolean;
   /** fechado sem resposta: o que o cabeçalho diz */
   recusada?: string;
   aoEnviar: (dadas: Dada[], observacoes?: string) => void; aoRecusar?: () => void;
@@ -88,6 +92,21 @@ export function Perguntas({ quem, perguntas, mensagem, respondidas, observacoes:
     const obs = !uma && comObservacoes ? observacoes.trim() : "";
     setEnviado({ textos: dadas.map((d) => d.texto), observacoes: obs || undefined });
     aoEnviar(dadas, obs || undefined);
+  };
+  // quer conversar antes de decidir. Numa pergunta só, encerra o cartão já; em várias, marca só esta e passa à próxima
+  // (as demais seguem normais e o Enviar leva tudo junto).
+  const discutir = () => {
+    window.clearTimeout(espera.current);
+    if (uma) {
+      const d = { marcadas: [], escrito: FRASE_DISCUTIR, texto: FRASE_DISCUTIR };
+      setEnviado({ textos: [d.texto] });
+      aoEnviar([d]);
+      return;
+    }
+    const p = perguntas[passo];
+    if (!p) return;
+    setMudadas((x) => ({ ...x, [p.id]: { marcadas: [], escrito: FRASE_DISCUTIR } }));
+    espera.current = window.setTimeout(() => ir(passo + 1), 220);
   };
   const escolher = (p: DadosPergunta, v: string) => {
     const r = resposta(p);
@@ -155,7 +174,9 @@ export function Perguntas({ quem, perguntas, mensagem, respondidas, observacoes:
   // escreveu em vez de clicar: o botão aparece
   const comBotao = uma && (!soClique || (!primeira.observacao && !!resposta(primeira).escrito.trim()));
   const podeResponder = uma && (respondida(primeira) || !!primeira.opcional);
-  const temPe = !uma || comBotao || !!aoRecusar;
+  const podeDiscutir = !resumo && !!comDiscutir && !!perguntas[passo]?.opcoes?.length;
+  const discutindo = podeDiscutir && resposta(perguntas[passo]).escrito === FRASE_DISCUTIR && resposta(perguntas[passo]).marcadas.length === 0;
+  const temPe = !uma || comBotao || !!aoRecusar || podeDiscutir;
   // nada obrigatório falta e ele já passou pelo resumo (ou respondeu tudo) e voltou para ajustar: um atalho
   // de volta. Na última pergunta o "Próxima" já leva ao resumo.
   const atalho = !uma && passo < total - 1 && faltam.length === 0 && (viuResumo.current || perguntas.every(respondida));
@@ -257,6 +278,7 @@ export function Perguntas({ quem, perguntas, mensagem, respondidas, observacoes:
       {temPe && <div className="nc-perg-pe">
         {!uma && <button type="button" className="btn" disabled={passo === 0} onClick={() => ir(passo - 1)}><ChevronLeft size={14} /> Anterior</button>}
         {aoRecusar && <button type="button" className="nc-recusar" onClick={() => { setEnviado({ recusada: "Você não quis responder" }); aoRecusar(); }}>Não responder</button>}
+        {podeDiscutir && <button type="button" className={`nc-discutir${discutindo ? " ativo" : ""}`} aria-pressed={discutindo} onClick={discutir}><MessageCircle size={13} /> Quero discutir um pouco mais sobre isso</button>}
         <span className="nc-vao" />
         {atalho && <button type="button" className="btn nc-ir-resumo" onClick={() => ir(total)}>Ir ao resumo</button>}
         {resumo && faltam.length > 0 && <span className="nc-fraco">Falta a {faltam.map(({ i }) => i + 1).join(", ")}</span>}

@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
@@ -113,6 +113,13 @@ const TIMEOUT_CONEXAO_PAREAMENTO: Duration = Duration::from_secs(10);
 const TTL_CACHE_DIAGNOSTICO_DESLIGADA: Duration = Duration::from_secs(30);
 const INTERVALO_RENOVACAO_PADRAO: Duration = Duration::from_secs(30 * 60);
 const DEBOUNCE_SYNC_PUSH: Duration = Duration::from_millis(60);
+const LIMITE_ENDERECOS_POR_PAR: usize = 8;
+const COOLDOWN_DESCOBERTA_UDP: Duration = Duration::from_secs(10);
+const TIMEOUT_DISCAR_DESCOBERTA_UDP: Duration = Duration::from_secs(4);
+const TIMEOUT_DISCAR_RECONEXAO_ADDR: Duration = Duration::from_secs(3);
+const ATRASO_INICIAL_RECONEXAO: Duration = Duration::from_millis(250);
+const INTERVALO_LOOP_RECONEXAO: Duration = Duration::from_secs(5);
+const JANELA_ANTI_PING_PONG: Duration = Duration::from_secs(5);
 
 // ---------- DTOs públicos para API HTTP e UI ----------
 
@@ -649,6 +656,9 @@ struct ConexaoAtiva {
     canal: CanalTransporte,
     papel: PapelDispositivo,
     rota: String,
+    peer_addr: SocketAddr,
+    eh_cliente: bool,
+    conectado_em: Instant,
     somente_renovacao: bool,
     tx_enviar: mpsc::Sender<Vec<u8>>,
     derrubar_tx: watch::Sender<bool>,
@@ -680,6 +690,7 @@ struct EntradaPersistida {
     identidade: IdentidadeRede,
     device_id: String,
     proprio_pub: [u8; 32],
+    servidor_pub: Option<[u8; 32]>,
     estado_conf: EstadoConfianca,
     enderecos_pares: Vec<String>,
     conflitos: Vec<ConflitoBancada>,
@@ -695,6 +706,7 @@ const JANELA_GRACA_OFFLINE_PADRAO: Duration = Duration::from_secs(15);
 type MapaAssinaturasRpc = Arc<Mutex<HashMap<([u8; 32], String, String), (u64, AbortHandle)>>>;
 
 struct RuntimeAtivo {
+    gerente_weak: Weak<RedeGerente>,
     cert: CertificadoAnonimo,
     enderecos_ouvintes: Vec<SocketAddr>,
     identidade_ativa: Arc<RwLock<IdentidadeTransporte>>,
@@ -702,6 +714,7 @@ struct RuntimeAtivo {
     tarefas_ouvintes: Vec<JoinHandle<()>>,
     descoberta: Option<ServicoDescoberta>,
     tarefa_descoberta: Option<JoinHandle<()>>,
+    tarefa_reconexao: Option<JoinHandle<()>>,
     tarefa_renovacao: Option<JoinHandle<()>>,
     tarefa_sync_push: Option<JoinHandle<()>>,
     tarefa_carga_bombeamento: Option<JoinHandle<()>>,
@@ -711,6 +724,13 @@ struct RuntimeAtivo {
 
 impl Drop for RuntimeAtivo {
     fn drop(&mut self) {
+        let _ = self.parar_ouvintes_tx.send(true);
+        if let Some(h) = self.tarefa_descoberta.take() {
+            h.abort();
+        }
+        if let Some(h) = self.tarefa_reconexao.take() {
+            h.abort();
+        }
         self.watcher.take();
         let mut mapa = self
             .assinaturas_rpc
@@ -763,6 +783,9 @@ pub struct RedeGerente {
     ouvintes_lock: tokio::sync::Mutex<()>,
     runtime: tokio::sync::Mutex<Option<RuntimeAtivo>>,
     enderecos_cache: RwLock<Vec<SocketAddr>>,
+    proprio_pub_cache: RwLock<Option<[u8; 32]>>,
+    reconexao_reset_notify: Arc<Notify>,
+    reconexao_automatica: bool,
     conexoes: Mutex<HashMap<[u8; 32], Vec<ConexaoAtiva>>>,
     prox_conn_id: AtomicU64,
     ultimo_contato_par: Mutex<HashMap<[u8; 32], Instant>>,
@@ -848,6 +871,9 @@ impl RedeGerente {
             ouvintes_lock: tokio::sync::Mutex::new(()),
             runtime: tokio::sync::Mutex::new(None),
             enderecos_cache: RwLock::new(Vec::new()),
+            proprio_pub_cache: RwLock::new(None),
+            reconexao_reset_notify: Arc::new(Notify::new()),
+            reconexao_automatica: true,
             conexoes: Mutex::new(HashMap::new()),
             prox_conn_id: AtomicU64::new(1),
             ultimo_contato_par: Mutex::new(HashMap::new()),
@@ -924,6 +950,12 @@ impl RedeGerente {
     /// Habilita ou desabilita o watcher automático de arquivos (para testes).
     pub fn com_watcher_habilitado_teste(mut self, habilitado: bool) -> Self {
         self.watcher_habilitado = habilitado;
+        self
+    }
+
+    /// Habilita ou desabilita o discador automático de reconexão P2P (exclusivo para testes de partição).
+    pub fn com_reconexao_automatica_teste(mut self, habilitada: bool) -> Self {
+        self.reconexao_automatica = habilitada;
         self
     }
 
@@ -1819,9 +1851,32 @@ impl RedeGerente {
                 .collect()
         };
 
+        let enderecos_pares_cfg: BTreeMap<String, Vec<String>> = {
+            let (cfg_arc, _) = self.estado_cfg_atual();
+            let mut mapa = cfg_arc
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .preferencias
+                .rede
+                .enderecos_pares
+                .clone();
+            if !Arc::ptr_eq(&self.cfg, &cfg_arc) {
+                let cfg_self = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+                for (dev_id, lista) in &cfg_self.preferencias.rede.enderecos_pares {
+                    let ent = mapa.entry(dev_id.clone()).or_default();
+                    for e in lista {
+                        if !ent.contains(e) && ent.len() < LIMITE_ENDERECOS_POR_PAR {
+                            ent.push(e.clone());
+                        }
+                    }
+                }
+            }
+            mapa
+        };
+
         let agora = agora_unix_secs();
         let mut dispositivos = Vec::with_capacity(registros.len());
-        for reg in registros {
+        for mut reg in registros {
             let pk = reg.device_pub;
             let reg_at = atestados.get(&pk);
             let vigencia_emitido_em = reg_at.map(|a| a.emitido_em);
@@ -1835,6 +1890,21 @@ impl RedeGerente {
             };
             let rota = online_map.get(&pk).cloned();
             let online = rota.is_some();
+
+            if let Some(lista_cfg) = enderecos_pares_cfg.get(&reg.device_id) {
+                let mut mesclados: Vec<String> = Vec::new();
+                for e in lista_cfg {
+                    if !mesclados.contains(e) && mesclados.len() < LIMITE_ENDERECOS_POR_PAR {
+                        mesclados.push(e.clone());
+                    }
+                }
+                for e in &reg.enderecos {
+                    if !mesclados.contains(e) && mesclados.len() < LIMITE_ENDERECOS_POR_PAR {
+                        mesclados.push(e.clone());
+                    }
+                }
+                reg.enderecos = mesclados;
+            }
 
             dispositivos.push(DispositivoUi {
                 registro: reg,
@@ -3044,6 +3114,22 @@ impl RedeGerente {
         let mut atestado = boas_vindas.atestado.ok_or_else(|| {
             ErroRede::VigenciaInvalida("pacote de boas-vindas sem atestado de vigência".into())
         })?;
+        let servidor_pub = atestado
+            .assinaturas
+            .first()
+            .map(|a| a.assinante_pub)
+            .filter(|pk| *pk != proprio_pub)
+            .or_else(|| {
+                extra
+                    .log_eventos
+                    .iter()
+                    .rev()
+                    .find(|ev| {
+                        ev.tipo == TipoEventoLog::Delegar && ev.alvo_pub == Some(proprio_pub)
+                    })
+                    .map(|ev| ev.ator_pub)
+                    .filter(|pk| *pk != proprio_pub)
+            });
         let signing = SigningKey::from_bytes(&anel.device_ed25519_priv);
         assinar_atestado(&mut atestado, &signing);
 
@@ -3121,6 +3207,7 @@ impl RedeGerente {
             identidade: extra.identidade,
             device_id: dev.device_id.clone(),
             proprio_pub,
+            servidor_pub,
             estado_conf,
             enderecos_pares: boas_vindas.enderecos_pares,
             conflitos,
@@ -3139,33 +3226,77 @@ impl RedeGerente {
         ouvintes_pre: Vec<TcpListener>,
     ) -> ResultadoEntradaConcluida {
         let mut avisos: Vec<String> = Vec::new();
-        {
-            let mut cfg = self.cfg.write().unwrap_or_else(|e| e.into_inner());
-            cfg.preferencias.rede.estado = "ativa".into();
-            cfg.preferencias.rede.interfaces = interfaces_finais;
-            cfg.preferencias.rede.porta = porta_efetiva_bind;
+        let proprios_pre: Vec<SocketAddr> = ouvintes_pre
+            .iter()
+            .filter_map(|l| l.local_addr().ok())
+            .collect();
 
-            let mut enderecos_srv: Vec<String> = persistida.enderecos_pares;
-            if let Some(a) = addr_servidor {
-                let s = a.to_string();
-                if !enderecos_srv.contains(&s) {
-                    enderecos_srv.push(s);
+        let mut enderecos_srv_brutos: Vec<String> = persistida.enderecos_pares;
+        if let Some(a) = addr_servidor {
+            let s = a.to_string();
+            if !enderecos_srv_brutos.contains(&s) {
+                enderecos_srv_brutos.push(s);
+            }
+        }
+        let enderecos_srv: Vec<String> = filtrar_e_deduplicar_enderecos_par(
+            &enderecos_srv_brutos,
+            &proprios_pre,
+            self.permitir_loopback_teste,
+        );
+
+        let alvo_device_ids: Vec<String> = if enderecos_srv.is_empty() {
+            Vec::new()
+        } else if let Some(srv_pub) = persistida.servidor_pub
+            && let Some(reg_srv) = persistida.estado_conf.dispositivos.get(&srv_pub)
+            && srv_pub != persistida.proprio_pub
+            && reg_srv.status == EstadoDispositivo::Ativo
+        {
+            vec![reg_srv.device_id.clone()]
+        } else {
+            persistida
+                .estado_conf
+                .dispositivos
+                .iter()
+                .filter(|(pk, reg)| {
+                    **pk != persistida.proprio_pub && reg.status == EstadoDispositivo::Ativo
+                })
+                .map(|(_, reg)| reg.device_id.clone())
+                .collect()
+        };
+
+        let aplicar_cfg = |cfg: &mut Config| {
+            cfg.preferencias.rede.estado = "ativa".into();
+            cfg.preferencias.rede.interfaces = interfaces_finais.clone();
+            cfg.preferencias.rede.porta = porta_efetiva_bind;
+            for dev_id in &alvo_device_ids {
+                let lista = cfg
+                    .preferencias
+                    .rede
+                    .enderecos_pares
+                    .entry(dev_id.clone())
+                    .or_default();
+                mesclar_enderecos_deduplicados(lista, &enderecos_srv);
+            }
+        };
+
+        {
+            let (cfg_arc, caminho_cfg) = self.estado_cfg_atual();
+            let mesmo_arc = Arc::ptr_eq(&self.cfg, &cfg_arc);
+            {
+                let mut cfg = self.cfg.write().unwrap_or_else(|e| e.into_inner());
+                aplicar_cfg(&mut cfg);
+                if mesmo_arc
+                    && let Err(e) = bancada::salvar_em(&caminho_cfg, &cfg)
+                {
+                    avisos.push(format!("falha ao salvar config.toml: {e}"));
                 }
             }
-            if !enderecos_srv.is_empty() {
-                for (pk, reg) in &persistida.estado_conf.dispositivos {
-                    if *pk != persistida.proprio_pub && reg.status == EstadoDispositivo::Ativo {
-                        cfg.preferencias
-                            .rede
-                            .enderecos_pares
-                            .entry(reg.device_id.clone())
-                            .or_default()
-                            .extend(enderecos_srv.iter().cloned());
-                    }
+            if !mesmo_arc {
+                let mut cfg_est = cfg_arc.write().unwrap_or_else(|e| e.into_inner());
+                aplicar_cfg(&mut cfg_est);
+                if let Err(e) = bancada::salvar_em(&caminho_cfg, &cfg_est) {
+                    avisos.push(format!("falha ao salvar config.toml: {e}"));
                 }
-            }
-            if let Err(e) = bancada::salvar_em(&self.caminho_config(), &cfg) {
-                avisos.push(format!("falha ao salvar config.toml: {e}"));
             }
         }
 
@@ -4242,6 +4373,8 @@ impl RedeGerente {
                         k_rede,
                         &ativo.enderecos_ouvintes,
                         Arc::clone(&self.filtro_descoberta),
+                        ativo.gerente_weak.clone(),
+                        ativo.parar_ouvintes_tx.subscribe(),
                     );
                     ativo.descoberta = desc;
                     ativo.tarefa_descoberta = h_desc;
@@ -4541,6 +4674,8 @@ impl RedeGerente {
                     k_rede.clone(),
                     &enderecos_ouvintes,
                     Arc::clone(&self.filtro_descoberta),
+                    Arc::downgrade(self),
+                    parar_tx.subscribe(),
                 )
             } else {
                 (None, None)
@@ -4579,8 +4714,19 @@ impl RedeGerente {
 
         *self.enderecos_cache.write().unwrap_or_else(|e| e.into_inner()) =
             enderecos_ouvintes.clone();
+        *self
+            .proprio_pub_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(identidade.device_pub());
+
+        let tarefa_reconexao = if self.reconexao_automatica {
+            Some(self.iniciar_tarefa_reconexao(parar_tx.subscribe()))
+        } else {
+            None
+        };
 
         *self.runtime.lock().await = Some(RuntimeAtivo {
+            gerente_weak: Arc::downgrade(self),
             cert,
             enderecos_ouvintes,
             identidade_ativa,
@@ -4588,6 +4734,7 @@ impl RedeGerente {
             tarefas_ouvintes,
             descoberta,
             tarefa_descoberta,
+            tarefa_reconexao,
             tarefa_renovacao,
             tarefa_sync_push,
             tarefa_carga_bombeamento,
@@ -4644,6 +4791,10 @@ impl RedeGerente {
 
         let rt_opt = self.runtime.lock().await.take();
         *self.enderecos_cache.write().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+        *self
+            .proprio_pub_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
 
         if let Some(mut rt) = rt_opt {
             let _ = rt.parar_ouvintes_tx.send(true);
@@ -4659,6 +4810,10 @@ impl RedeGerente {
             if let Some(h_desc) = rt.tarefa_descoberta.take() {
                 h_desc.abort();
                 let _ = h_desc.await;
+            }
+            if let Some(h_reconn) = rt.tarefa_reconexao.take() {
+                h_reconn.abort();
+                let _ = h_reconn.await;
             }
             if let Some(h_renov) = rt.tarefa_renovacao.take() {
                 h_renov.abort();
@@ -4887,6 +5042,8 @@ impl RedeGerente {
 
         // Atualiza contato/visto_em e persiste o atestado recém-validado do par no catálogo
         // (exceto no lado servidor de sessão restrita `somente_renovacao`, onde o atestado está vencido).
+        // Só registra `peer_addr` em `dispositivos.enderecos` quando `eh_cliente == true` (endereço de
+        // escuta real do par); no lado servidor `peer_addr` tem porta efêmera de origem do cliente.
         if (!somente_renovacao || eh_cliente)
             && let Ok(mut cat) = CatalogoDono::abrir(&self.caminho_catalogo())
         {
@@ -4897,9 +5054,12 @@ impl RedeGerente {
                 .flatten()
                 .map(|r| r.enderecos)
                 .unwrap_or_default();
-            let s_addr = peer_addr.to_string();
-            if !ends.contains(&s_addr) {
-                ends.push(s_addr);
+            if eh_cliente {
+                let s_addr = peer_addr.to_string();
+                if !ends.contains(&s_addr) {
+                    ends.insert(0, s_addr);
+                    ends.truncate(LIMITE_ENDERECOS_POR_PAR);
+                }
             }
             let _ = cat.atualizar_contato_dispositivo(&par_pub, &ends, &crate::db::agora());
         }
@@ -5365,38 +5525,113 @@ impl RedeGerente {
             }
         });
 
+        // Anti-ping-pong em conexões `Urgente` simultâneas (`A -> B` e `B -> A` ao mesmo tempo):
+        // se já existe conexão `Urgente` saudável muito recente (< 5s) na direção oposta,
+        // aplica desempate determinístico por chave pública (`proprio_pub < par_pub` mantém sua
+        // saída e descarta entrante duplicada; `proprio_pub > par_pub` aceita entrante e encerra
+        // saída duplicada). Conexões mais antigas ou falhando continuam sendo substituídas.
+        let proprio_pub_opt = *self
+            .proprio_pub_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+
         // Substitui eventual conexão anterior do mesmo `(canal, somente_renovacao)` para `par_pub`:
         // retira a antiga do mapa antes de sinalizar `derrubar_tx`, garantindo que `find()` sempre
         // roteie para a conexão nova e que o encerramento da antiga seja no-op (`removida == false`).
-        let (era_primeira_conn_par, substituiu_mesmo_canal) = {
+        let (era_primeira_conn_par, substituiu_mesmo_canal, descartada_por_desempate) = {
             let mut mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
             let entrada = mapa.entry(par_pub).or_default();
-            let primeira = entrada.is_empty();
-            let mut antigas_derrubar = Vec::new();
-            let mut i = 0;
-            while i < entrada.len() {
-                if entrada[i].canal == canal && entrada[i].somente_renovacao == somente_renovacao {
-                    antigas_derrubar.push(entrada.swap_remove(i));
+            if canal == CanalTransporte::Urgente
+                && !somente_renovacao
+                && let Some(proprio_pub) = proprio_pub_opt
+                && proprio_pub != par_pub
+                && entrada.iter().any(|c| {
+                    c.canal == CanalTransporte::Urgente
+                        && !c.somente_renovacao
+                        && c.eh_cliente != eh_cliente
+                        && c.conectado_em.elapsed() < JANELA_ANTI_PING_PONG
+                        && !c.tx_enviar.is_closed()
+                })
+            {
+                let preferir_saida = proprio_pub < par_pub;
+                if eh_cliente != preferir_saida {
+                    let _ = derrubar_tx.send(true);
+                    handle.abort();
+                    (false, false, true)
                 } else {
-                    i += 1;
+                    let primeira = entrada.is_empty();
+                    let mut antigas_derrubar = Vec::new();
+                    let mut i = 0;
+                    while i < entrada.len() {
+                        if entrada[i].canal == canal
+                            && entrada[i].somente_renovacao == somente_renovacao
+                        {
+                            antigas_derrubar.push(entrada.swap_remove(i));
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    let substituiu = !antigas_derrubar.is_empty();
+                    entrada.push(ConexaoAtiva {
+                        id: conn_id,
+                        canal,
+                        papel: par_papel,
+                        rota: rota.clone(),
+                        peer_addr,
+                        eh_cliente,
+                        conectado_em: Instant::now(),
+                        somente_renovacao,
+                        tx_enviar: tx_out,
+                        derrubar_tx,
+                        handle,
+                    });
+                    for antiga in antigas_derrubar {
+                        let _ = antiga.derrubar_tx.send(true);
+                    }
+                    (primeira, substituiu, false)
                 }
+            } else {
+                let primeira = entrada.is_empty();
+                let mut antigas_derrubar = Vec::new();
+                let mut i = 0;
+                while i < entrada.len() {
+                    if entrada[i].canal == canal
+                        && entrada[i].somente_renovacao == somente_renovacao
+                    {
+                        antigas_derrubar.push(entrada.swap_remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                let substituiu = !antigas_derrubar.is_empty();
+                entrada.push(ConexaoAtiva {
+                    id: conn_id,
+                    canal,
+                    papel: par_papel,
+                    rota: rota.clone(),
+                    peer_addr,
+                    eh_cliente,
+                    conectado_em: Instant::now(),
+                    somente_renovacao,
+                    tx_enviar: tx_out,
+                    derrubar_tx,
+                    handle,
+                });
+                for antiga in antigas_derrubar {
+                    let _ = antiga.derrubar_tx.send(true);
+                }
+                (primeira, substituiu, false)
             }
-            let substituiu = !antigas_derrubar.is_empty();
-            entrada.push(ConexaoAtiva {
-                id: conn_id,
-                canal,
-                papel: par_papel,
-                rota: rota.clone(),
-                somente_renovacao,
-                tx_enviar: tx_out,
-                derrubar_tx,
-                handle,
-            });
-            for antiga in antigas_derrubar {
-                let _ = antiga.derrubar_tx.send(true);
-            }
-            (primeira, substituiu)
         };
+        if descartada_por_desempate {
+            if eh_cliente && canal == CanalTransporte::Urgente && !somente_renovacao {
+                self.enderecos_escuta_par
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(par_pub, peer_addr);
+            }
+            return;
+        }
         if substituiu_mesmo_canal && !somente_renovacao {
             if canal == CanalTransporte::Urgente {
                 self.cancelar_assinaturas_rpc_do_par(&par_pub);
@@ -7002,7 +7237,7 @@ impl RedeGerente {
         }
 
         let autorizadas = bancadas_autorizadas_para_par(&cat, &estado, reg_par)?;
-        let (payload, seq_max_log) = montar_payload_catalogo_sync(
+        let (mut payload, seq_max_log) = montar_payload_catalogo_sync(
             &cat,
             ultimo_seq_log,
             hash_cabeca,
@@ -7010,6 +7245,8 @@ impl RedeGerente {
             &reg_par.x25519_pub,
             &autorizadas,
         )?;
+        // Anuncia exclusivamente os endereços de escuta deste nó (jamais terceiros).
+        payload.meus_enderecos = self.coletar_meus_enderecos_anunciaveis();
         let (v_envio, k_cat) = escolher_chave_catalogo_envio(&anel, versao_catalogo)?;
         let sk = SigningKey::from_bytes(&anel.device_ed25519_priv);
         let selado = selar_catalogo_sync(&payload, &k_cat, v_envio, seq_max_log, &sk)?;
@@ -7090,6 +7327,24 @@ impl RedeGerente {
         };
         if anel_pre_atualizado {
             res.anel_atualizado = true;
+        }
+
+        // Aprende os endereços de escuta anunciados pelo próprio `Par` ativo remetente
+        // (validados contra IPs públicos/próprios, deduplicados com teto de 8 e persistidos se mudaram).
+        if !payload.meus_enderecos.is_empty()
+            && !res.dispositivos_derrubar.contains(&par_pub)
+            && let Ok(estado_pos) = cat.reconstruir_estado_atual()
+            && let Some(reg_rem) = estado_pos.dispositivos.get(&par_pub)
+            && reg_rem.papel == PapelDispositivo::Par
+            && reg_rem.status == EstadoDispositivo::Ativo
+            && !estado_pos.revogados.contains(&par_pub)
+        {
+            self.aprender_enderecos_par(
+                &reg_rem.device_id,
+                &par_pub,
+                &payload.meus_enderecos,
+                Some(&mut cat),
+            );
         }
 
         // A1: Se vencemos um `RebaseDisjunto`, reenviamos nossa cadeia vencedora ao par para que
@@ -13415,6 +13670,8 @@ fn iniciar_descoberta_se_elegivel(
     k_rede: ChaveSimetrica,
     enderecos_ouvintes: &[SocketAddr],
     filtro: Arc<Mutex<FiltroAntiReplay>>,
+    gerente: Weak<RedeGerente>,
+    mut parar_rx: watch::Receiver<bool>,
 ) -> (Option<ServicoDescoberta>, Option<JoinHandle<()>>) {
     let mut ipv4_privadas: Vec<Ipv4Addr> = Vec::new();
     let mut porta_tcp = 0u16;
@@ -13438,8 +13695,86 @@ fn iniciar_descoberta_se_elegivel(
     match ServicoDescoberta::iniciar_com_filtro(cfg, filtro) {
         Ok((serv, mut rx)) => {
             let h = tokio::spawn(async move {
-                while rx.recv().await.is_some() {
-                    // Fatia 3 usará descobertas oportunistas para disparar reconexão P1 automática.
+                let mut cooldowns: HashMap<SocketAddr, Instant> = HashMap::new();
+                loop {
+                    let par = tokio::select! {
+                        _ = parar_rx.changed() => {
+                            if *parar_rx.borrow() {
+                                break;
+                            }
+                            continue;
+                        }
+                        rec = rx.recv() => match rec {
+                            Some(p) => p,
+                            None => break,
+                        }
+                    };
+                    let Some(g) = gerente.upgrade() else {
+                        break;
+                    };
+                    if !g.reconexao_automatica {
+                        continue;
+                    }
+                    let proprios = g.enderecos_ouvintes();
+                    if prioridade_endereco_candidato(
+                        par.endereco_tcp,
+                        &proprios,
+                        g.permitir_loopback_teste,
+                    )
+                    .is_none()
+                    {
+                        continue;
+                    }
+
+                    // Anúncio UDP válido de outro nó na rede: limpa backoff do discador periódico.
+                    g.reconexao_reset_notify.notify_one();
+
+                    let agora = Instant::now();
+                    if cooldowns.len() > 256 {
+                        cooldowns.retain(|_, inst| agora.duration_since(*inst) < COOLDOWN_DESCOBERTA_UDP);
+                    }
+                    if cooldowns
+                        .get(&par.endereco_tcp)
+                        .is_some_and(|inst| agora.duration_since(*inst) < COOLDOWN_DESCOBERTA_UDP)
+                    {
+                        continue;
+                    }
+                    if g.tem_conexao_urgente_para_addr(par.endereco_tcp) {
+                        continue;
+                    }
+                    let g_chk = Arc::clone(&g);
+                    let todos_online = tokio::task::spawn_blocking(move || {
+                        g_chk.todos_pares_ativos_online()
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if todos_online {
+                        continue;
+                    }
+
+                    cooldowns.insert(par.endereco_tcp, agora);
+                    let g_dial = Arc::clone(&g);
+                    let addr = par.endereco_tcp;
+                    let mut parar_dial = parar_rx.clone();
+                    tokio::spawn(async move {
+                        let res = tokio::select! {
+                            _ = parar_dial.changed() => return,
+                            r = tokio::time::timeout(
+                                TIMEOUT_DISCAR_DESCOBERTA_UDP,
+                                g_dial.conectar_e_registrar_par(addr, CanalTransporte::Urgente),
+                            ) => r,
+                        };
+                        if let Ok(Ok(info)) = res {
+                            let g_ap = Arc::clone(&g_dial);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                g_ap.aprender_enderecos_par_por_pub(
+                                    &info.par_pub,
+                                    &[addr.to_string()],
+                                );
+                            })
+                            .await;
+                        }
+                    });
                 }
             });
             (Some(serv), Some(h))
@@ -13447,6 +13782,500 @@ fn iniciar_descoberta_se_elegivel(
         Err(e) => {
             eprintln!("atelier: descoberta UDP cega não iniciou (TCP segue ativo): {e}");
             (None, None)
+        }
+    }
+}
+
+/// Prioridade de discagem para um endereço candidato:
+/// `0` = LAN IPv4, `1` = Tailscale/CGNAT IPv4 (`100.64.0.0/10`), `2` = IPv6 LAN (`fc00::/7`),
+/// `3` = IPv6 Tailscale (`fd7a:115c:a1e0::/48`), `4` = loopback (somente em modo teste).
+/// Retorna `None` para IPs públicos, inválidos, `fe80::`, porta 0 ou endereços do próprio nó.
+fn prioridade_endereco_candidato(
+    addr: SocketAddr,
+    proprios_ouvintes: &[SocketAddr],
+    permitir_loopback: bool,
+) -> Option<u8> {
+    if addr.port() == 0 {
+        return None;
+    }
+    let ip = addr.ip();
+    if ip.is_unspecified() || ip.is_multicast() {
+        return None;
+    }
+    if proprios_ouvintes.contains(&addr) {
+        return None;
+    }
+    match ip {
+        IpAddr::V4(_) => match classificar_ip_privado(ip) {
+            Some("lan") => Some(0),
+            Some("cgnat") | Some("tailscale") => Some(1),
+            _ if permitir_loopback && ip.is_loopback() => Some(4),
+            _ => None,
+        },
+        IpAddr::V6(_) => match classificar_ip_privado(ip) {
+            Some("lan") => Some(2),
+            Some("tailscale") => Some(3),
+            _ if permitir_loopback && ip.is_loopback() => Some(4),
+            _ => None,
+        },
+    }
+}
+
+fn filtrar_e_deduplicar_enderecos_par(
+    brutos: &[String],
+    proprios_ouvintes: &[SocketAddr],
+    permitir_loopback: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in brutos {
+        let Ok(addr) = s.trim().parse::<SocketAddr>() else {
+            continue;
+        };
+        if prioridade_endereco_candidato(addr, proprios_ouvintes, permitir_loopback).is_none() {
+            continue;
+        }
+        let canon = addr.to_string();
+        if !out.contains(&canon) {
+            out.push(canon);
+            if out.len() >= LIMITE_ENDERECOS_POR_PAR {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Mescla `novos` (já validados e deduplicados) em `destino` sem duplicatas, mantendo os recém-aprendidos
+/// na frente e respeitando o teto [`LIMITE_ENDERECOS_POR_PAR`]. Retorna `true` se `destino` mudou.
+fn mesclar_enderecos_deduplicados(destino: &mut Vec<String>, novos: &[String]) -> bool {
+    let mut limpos: Vec<String> = Vec::with_capacity(LIMITE_ENDERECOS_POR_PAR);
+    let mut tem_inedito = false;
+    for s in novos {
+        if !destino.contains(s) {
+            tem_inedito = true;
+            if !limpos.contains(s) && limpos.len() < LIMITE_ENDERECOS_POR_PAR {
+                limpos.push(s.clone());
+            }
+        }
+    }
+    // Também limpa eventuais duplicatas pré-existentes em `destino`.
+    for s in destino.iter() {
+        if !limpos.contains(s) && limpos.len() < LIMITE_ENDERECOS_POR_PAR {
+            limpos.push(s.clone());
+        }
+    }
+    if !tem_inedito && limpos == *destino {
+        return false;
+    }
+    *destino = limpos;
+    true
+}
+
+fn ordenar_enderecos_candidatos(
+    brutos: &[String],
+    proprios_ouvintes: &[SocketAddr],
+    permitir_loopback: bool,
+) -> Vec<SocketAddr> {
+    let mut vistos: Vec<(u8, SocketAddr)> = Vec::new();
+    for s in brutos {
+        let Ok(addr) = s.trim().parse::<SocketAddr>() else {
+            continue;
+        };
+        let Some(prio) =
+            prioridade_endereco_candidato(addr, proprios_ouvintes, permitir_loopback)
+        else {
+            continue;
+        };
+        if !vistos.iter().any(|(_, a)| *a == addr) {
+            vistos.push((prio, addr));
+        }
+    }
+    vistos.sort_by_key(|(prio, _)| *prio);
+    vistos.into_iter().map(|(_, a)| a).collect()
+}
+
+impl RedeGerente {
+    fn coletar_meus_enderecos_anunciaveis(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for addr in self.enderecos_ouvintes() {
+            if addr.port() == 0 {
+                continue;
+            }
+            let ip = addr.ip();
+            if ip.is_unspecified() || ip.is_multicast() {
+                continue;
+            }
+            let permitido = classificar_ip_privado(ip).is_some()
+                || (self.permitir_loopback_teste && ip.is_loopback());
+            if !permitido {
+                continue;
+            }
+            let s = addr.to_string();
+            if !out.contains(&s) {
+                out.push(s);
+                if out.len() >= LIMITE_ENDERECOS_POR_PAR {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    fn tem_conexao_urgente_para_addr(&self, addr: SocketAddr) -> bool {
+        let mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
+        mapa.values().any(|lista| {
+            lista
+                .iter()
+                .any(|c| c.canal == CanalTransporte::Urgente && c.peer_addr == addr)
+        })
+    }
+
+    fn tem_conexao_urgente_para_par(&self, par_pub: &[u8; 32]) -> bool {
+        let mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
+        mapa.get(par_pub)
+            .is_some_and(|lista| lista.iter().any(|c| c.canal == CanalTransporte::Urgente))
+    }
+
+    fn todos_pares_ativos_online(&self) -> bool {
+        let Ok(cat) = CatalogoDono::abrir(&self.caminho_catalogo()) else {
+            return false;
+        };
+        let Ok(estado) = cat.reconstruir_estado_atual() else {
+            return false;
+        };
+        let proprio_pub = *self
+            .proprio_pub_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
+        for (pk, reg) in &estado.dispositivos {
+            if proprio_pub == Some(*pk) {
+                continue;
+            }
+            if reg.status != EstadoDispositivo::Ativo || estado.revogados.contains(pk) {
+                continue;
+            }
+            let online = mapa.get(pk).is_some_and(|lista| {
+                lista
+                    .iter()
+                    .any(|c| c.canal == CanalTransporte::Urgente && !c.somente_renovacao)
+            });
+            if !online {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn aprender_enderecos_par_por_pub(&self, par_pub: &[u8; 32], novos: &[String]) -> bool {
+        let Ok(mut cat) = CatalogoDono::abrir(&self.caminho_catalogo()) else {
+            return false;
+        };
+        let Ok(Some(reg)) = cat.obter_dispositivo(par_pub) else {
+            return false;
+        };
+        if reg.status != EstadoDispositivo::Ativo {
+            return false;
+        }
+        self.aprender_enderecos_par(&reg.device_id, par_pub, novos, Some(&mut cat))
+    }
+
+    fn aprender_enderecos_par(
+        &self,
+        device_id: &str,
+        par_pub: &[u8; 32],
+        novos: &[String],
+        cat_opt: Option<&mut CatalogoDono>,
+    ) -> bool {
+        let proprios = self.enderecos_ouvintes();
+        let validos =
+            filtrar_e_deduplicar_enderecos_par(novos, &proprios, self.permitir_loopback_teste);
+        if validos.is_empty() {
+            return false;
+        }
+
+        // Atualiza `enderecos_escuta_par` se ainda não houver um endereço registrado para carga.
+        let candidatos_ord =
+            ordenar_enderecos_candidatos(&validos, &proprios, self.permitir_loopback_teste);
+        if let Some(&melhor) = candidatos_ord.first() {
+            self.enderecos_escuta_par
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(*par_pub)
+                .or_insert(melhor);
+        }
+
+        let mut mudou = false;
+        let (cfg_arc, caminho_cfg) = self.estado_cfg_atual();
+        let mesmo_arc = Arc::ptr_eq(&self.cfg, &cfg_arc);
+        {
+            let mut cfg = self.cfg.write().unwrap_or_else(|e| e.into_inner());
+            let lista = cfg
+                .preferencias
+                .rede
+                .enderecos_pares
+                .entry(device_id.to_string())
+                .or_default();
+            if mesclar_enderecos_deduplicados(lista, &validos) {
+                mudou = true;
+            }
+            if mudou && mesmo_arc {
+                if let Err(e) = bancada::salvar_em(&caminho_cfg, &cfg) {
+                    eprintln!("atelier: falha ao persistir enderecos_pares em config.toml: {e}");
+                }
+            }
+        }
+        if !mesmo_arc {
+            let mut cfg_est = cfg_arc.write().unwrap_or_else(|e| e.into_inner());
+            let lista = cfg_est
+                .preferencias
+                .rede
+                .enderecos_pares
+                .entry(device_id.to_string())
+                .or_default();
+            if mesclar_enderecos_deduplicados(lista, &validos) {
+                mudou = true;
+            }
+            if mudou {
+                if let Err(e) = bancada::salvar_em(&caminho_cfg, &cfg_est) {
+                    eprintln!("atelier: falha ao persistir enderecos_pares em config.toml: {e}");
+                }
+            }
+        }
+
+        if let Some(cat) = cat_opt
+            && let Ok(Some(reg)) = cat.obter_dispositivo(par_pub)
+        {
+            let mut ends_cat = reg.enderecos;
+            if mesclar_enderecos_deduplicados(&mut ends_cat, &validos) {
+                let _ = cat.atualizar_contato_dispositivo(par_pub, &ends_cat, &crate::db::agora());
+            }
+        }
+
+        mudou
+    }
+
+    fn iniciar_tarefa_reconexao(
+        self: &Arc<Self>,
+        mut parar_rx: watch::Receiver<bool>,
+    ) -> JoinHandle<()> {
+        let gerente = Arc::clone(self);
+        let reset_notify = Arc::clone(&self.reconexao_reset_notify);
+        tokio::spawn(async move {
+            let mut backoff_por_par: HashMap<[u8; 32], (u32, Instant)> = HashMap::new();
+
+            // Primeira rodada rápida (~250ms) logo após subir ouvintes.
+            tokio::select! {
+                _ = parar_rx.changed() => {
+                    if *parar_rx.borrow() {
+                        return;
+                    }
+                }
+                _ = tokio::time::sleep(ATRASO_INICIAL_RECONEXAO) => {}
+                _ = reset_notify.notified() => {}
+            }
+
+            loop {
+                if *parar_rx.borrow() {
+                    break;
+                }
+                gerente
+                    .executar_rodada_reconexao(&mut parar_rx, &mut backoff_por_par)
+                    .await;
+                if *parar_rx.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    _ = parar_rx.changed() => {
+                        if *parar_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = reset_notify.notified() => {
+                        backoff_por_par.clear();
+                    }
+                    _ = tokio::time::sleep(INTERVALO_LOOP_RECONEXAO) => {}
+                }
+            }
+        })
+    }
+
+    fn coletar_alvos_reconexao_sync(&self) -> Vec<([u8; 32], Vec<SocketAddr>)> {
+        let Ok(cat) = CatalogoDono::abrir(&self.caminho_catalogo()) else {
+            return Vec::new();
+        };
+        let Ok(estado) = cat.reconstruir_estado_atual() else {
+            return Vec::new();
+        };
+        let registros_cat = cat.listar_dispositivos().unwrap_or_default();
+        let enderecos_cat: HashMap<[u8; 32], Vec<String>> = registros_cat
+            .into_iter()
+            .map(|r| (r.device_pub, r.enderecos))
+            .collect();
+
+        let proprio_pub = *self
+            .proprio_pub_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let proprios_ouvintes = self.enderecos_ouvintes();
+
+        let enderecos_pares_cfg: BTreeMap<String, Vec<String>> = {
+            let (cfg_arc, _) = self.estado_cfg_atual();
+            let mut mapa = cfg_arc
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .preferencias
+                .rede
+                .enderecos_pares
+                .clone();
+            if !Arc::ptr_eq(&self.cfg, &cfg_arc) {
+                let cfg_self = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+                for (dev_id, lista) in &cfg_self.preferencias.rede.enderecos_pares {
+                    let ent = mapa.entry(dev_id.clone()).or_default();
+                    for e in lista {
+                        if !ent.contains(e) {
+                            ent.push(e.clone());
+                        }
+                    }
+                }
+            }
+            mapa
+        };
+
+        let ja_conectados_urgente: HashSet<[u8; 32]> = {
+            let mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
+            mapa.iter()
+                .filter_map(|(&pk, lista)| {
+                    lista
+                        .iter()
+                        .any(|c| c.canal == CanalTransporte::Urgente)
+                        .then_some(pk)
+                })
+                .collect()
+        };
+
+        let mut alvos = Vec::new();
+        for (pk, reg) in &estado.dispositivos {
+            if proprio_pub == Some(*pk) {
+                continue;
+            }
+            if reg.status != EstadoDispositivo::Ativo || estado.revogados.contains(pk) {
+                continue;
+            }
+            if ja_conectados_urgente.contains(pk) {
+                continue;
+            }
+
+            let mut brutos = Vec::new();
+            if let Some(lista) = enderecos_pares_cfg.get(&reg.device_id) {
+                brutos.extend(lista.iter().cloned());
+            }
+            if let Some(lista) = enderecos_cat.get(pk) {
+                brutos.extend(lista.iter().cloned());
+            }
+            let candidatos = ordenar_enderecos_candidatos(
+                &brutos,
+                &proprios_ouvintes,
+                self.permitir_loopback_teste,
+            );
+            if !candidatos.is_empty() {
+                alvos.push((*pk, candidatos));
+            }
+        }
+        alvos
+    }
+
+    async fn executar_rodada_reconexao(
+        self: &Arc<Self>,
+        parar_rx: &mut watch::Receiver<bool>,
+        backoff_por_par: &mut HashMap<[u8; 32], (u32, Instant)>,
+    ) {
+        // Limpa backoff de pares que já ficaram online (via entrada ou descoberta UDP).
+        {
+            let mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
+            backoff_por_par.retain(|pk, _| {
+                !mapa
+                    .get(pk)
+                    .is_some_and(|l| l.iter().any(|c| c.canal == CanalTransporte::Urgente))
+            });
+        }
+
+        let g_col = Arc::clone(self);
+        let Ok(alvos) =
+            tokio::task::spawn_blocking(move || g_col.coletar_alvos_reconexao_sync()).await
+        else {
+            return;
+        };
+
+        for (par_pub, candidatos) in alvos {
+            if *parar_rx.borrow() {
+                return;
+            }
+            let agora = Instant::now();
+            if backoff_por_par
+                .get(&par_pub)
+                .is_some_and(|(_, prox)| agora < *prox)
+            {
+                continue;
+            }
+            if self.tem_conexao_urgente_para_par(&par_pub) {
+                backoff_por_par.remove(&par_pub);
+                continue;
+            }
+
+            let mut conectou = false;
+            for addr in candidatos {
+                if *parar_rx.borrow() {
+                    return;
+                }
+                if self.tem_conexao_urgente_para_par(&par_pub) {
+                    conectou = true;
+                    break;
+                }
+                let tentativa = tokio::select! {
+                    _ = parar_rx.changed() => {
+                        if *parar_rx.borrow() {
+                            return;
+                        }
+                        continue;
+                    }
+                    r = tokio::time::timeout(
+                        TIMEOUT_DISCAR_RECONEXAO_ADDR,
+                        self.conectar_e_registrar_par(addr, CanalTransporte::Urgente),
+                    ) => r,
+                };
+                if let Ok(Ok(info)) = tentativa {
+                    backoff_por_par.remove(&info.par_pub);
+                    let g_ap = Arc::clone(self);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        g_ap.aprender_enderecos_par_por_pub(&info.par_pub, &[addr.to_string()]);
+                    })
+                    .await;
+                    if info.par_pub == par_pub {
+                        conectou = true;
+                        break;
+                    }
+                }
+            }
+
+            if conectou || self.tem_conexao_urgente_para_par(&par_pub) {
+                backoff_por_par.remove(&par_pub);
+            } else {
+                let falhas = backoff_por_par
+                    .get(&par_pub)
+                    .map(|(n, _)| n.saturating_add(1))
+                    .unwrap_or(1);
+                let espera_secs = match falhas {
+                    0 | 1 => 5,
+                    2 => 10,
+                    3 => 20,
+                    _ => 30,
+                };
+                backoff_por_par.insert(
+                    par_pub,
+                    (falhas, Instant::now() + Duration::from_secs(espera_secs)),
+                );
+            }
         }
     }
 }
@@ -14896,5 +15725,70 @@ mod testes {
 
         no_b.pausar_rede().await.unwrap();
         no_a.pausar_rede().await.unwrap();
+    }
+
+    #[test]
+    fn ordenar_candidatos_prioriza_lan_depois_tailscale_depois_ipv6_e_descarta_publicos_e_proprios() {
+        let proprio: SocketAddr = "192.168.1.10:7478".parse().unwrap();
+        let entradas = vec![
+            "8.8.8.8:7478".to_string(),
+            "0.0.0.0:7478".to_string(),
+            "192.168.1.10:7478".to_string(), // próprio nó -> descartado
+            "192.168.1.25:0".to_string(),    // porta 0 -> descartado
+            "[fe80::1]:7478".to_string(),    // link-local IPv6 -> descartado
+            "[2001:4860:4860::8888]:7478".to_string(), // IPv6 público -> descartado
+            "127.0.0.1:7478".to_string(),    // loopback -> descartado em produção
+            "[fd7a:115c:a1e0::2]:7478".to_string(),
+            "[fd12:3456::1]:7478".to_string(),
+            "100.80.1.2:7478".to_string(),
+            "192.168.1.25:7478".to_string(),
+            "100.80.1.2:7478".to_string(),   // duplicado
+        ];
+
+        let ord_prod = ordenar_enderecos_candidatos(&entradas, &[proprio], false);
+        assert_eq!(
+            ord_prod,
+            vec![
+                "192.168.1.25:7478".parse::<SocketAddr>().unwrap(),
+                "100.80.1.2:7478".parse::<SocketAddr>().unwrap(),
+                "[fd12:3456::1]:7478".parse::<SocketAddr>().unwrap(),
+                "[fd7a:115c:a1e0::2]:7478".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+
+        let ord_teste = ordenar_enderecos_candidatos(&entradas, &[proprio], true);
+        assert_eq!(ord_teste.len(), 5);
+        assert_eq!(
+            ord_teste[4],
+            "127.0.0.1:7478".parse::<SocketAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn mesclar_enderecos_deduplica_respeita_teto_e_evita_escrita_redundante() {
+        let mut lista = vec![
+            "192.168.1.25:7478".to_string(),
+            "100.80.1.2:7478".to_string(),
+        ];
+        // Reanunciar os mesmos endereços não marca mudança.
+        assert!(!mesclar_enderecos_deduplicados(
+            &mut lista,
+            &["192.168.1.25:7478".to_string(), "100.80.1.2:7478".to_string()]
+        ));
+
+        // Novo endereço entra na frente sem duplicar.
+        assert!(mesclar_enderecos_deduplicados(
+            &mut lista,
+            &["10.0.0.5:7478".to_string(), "192.168.1.25:7478".to_string()]
+        ));
+        assert_eq!(
+            lista,
+            vec!["10.0.0.5:7478", "192.168.1.25:7478", "100.80.1.2:7478"]
+        );
+
+        // Respeita o teto de 8 endereços.
+        let muitos: Vec<String> = (1..=12).map(|i| format!("10.0.0.{i}:7478")).collect();
+        assert!(mesclar_enderecos_deduplicados(&mut lista, &muitos));
+        assert_eq!(lista.len(), LIMITE_ENDERECOS_POR_PAR);
     }
 }

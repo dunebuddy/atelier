@@ -96,6 +96,8 @@ pub struct PayloadCatalogoSync {
     pub bancadas: Vec<BancadaCatalogoSync>,
     #[serde(default)]
     pub preferencias: Vec<PreferenciaGlobalSync>,
+    #[serde(default)]
+    pub meus_enderecos: Vec<String>,
 }
 
 /// Envelope cifrado e assinado de `PayloadCatalogoSync` pronto para envio em `CatalogoSyncResposta`.
@@ -2111,6 +2113,7 @@ mod testes {
                 metadados_json: "{}".into(),
             }],
             preferencias: vec![],
+            meus_enderecos: vec![],
         };
 
         let selado = selar_catalogo_sync(

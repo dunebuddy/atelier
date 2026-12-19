@@ -73,6 +73,14 @@ struct NoTeste {
 
 impl NoTeste {
     fn novo(nome: &str, bancadas: Vec<Bancada>) -> Self {
+        Self::novo_com_autoconexao(nome, bancadas, true)
+    }
+
+    fn novo_sem_autoconexao(nome: &str, bancadas: Vec<Bancada>) -> Self {
+        Self::novo_com_autoconexao(nome, bancadas, false)
+    }
+
+    fn novo_com_autoconexao(nome: &str, bancadas: Vec<Bancada>, reconexao_auto: bool) -> Self {
         let tmp = PastaTemp::nova(nome);
         let chaveiro = Arc::new(ChaveiroMemoria::novo());
         let mut cfg = Config::default();
@@ -91,7 +99,8 @@ impl NoTeste {
                 tx_tela,
             )
             .com_tela_texto(tx_tela_texto.clone())
-            .com_loopback_teste(true),
+            .com_loopback_teste(true)
+            .com_reconexao_automatica_teste(reconexao_auto),
         );
         Self {
             tmp,
@@ -1851,6 +1860,23 @@ async fn e2e_5_seguranca_fraude_assinatura_hlc_futuro_e_isolamento_companion() {
         }
     };
 
+    // Encerra a sessão ativa A <-> B antes de abrir a conexão crua `A -> B` para injetar fraudes
+    // (evita descarte legítimo pelo anti-ping-pong de conexões simultâneas em direções opostas).
+    no_a.gerente.pausar_rede().await.unwrap();
+    aguardar_ate(
+        Duration::from_secs(5),
+        || {
+            no_b.gerente
+                .estado_atual()
+                .unwrap()
+                .dispositivos
+                .iter()
+                .all(|d| !d.online)
+        },
+        "B detectar queda de A antes de abrir conn_ataque",
+    )
+    .await;
+
     // Abre conexão mTLS autenticada direta A -> B para enviar lotes fraudulentos e ler ErroControle
     let mut conn_ataque = no_a
         .gerente
@@ -1946,6 +1972,7 @@ async fn e2e_5_seguranca_fraude_assinatura_hlc_futuro_e_isolamento_companion() {
         "esperava erro de HLC futuro rejeitado, veio: {msg_err_hlc}"
     );
     drop(conn_ataque);
+    no_a.gerente.retomar_rede().await.unwrap();
 
     // Comprova ZERO mutação no banco de B após ambas as tentativas de fraude!
     {
@@ -2376,7 +2403,8 @@ async fn e2e_r1_a1_rebase_disjunto_bancadas_concorrentes_offline_e_m8_bancada_lo
     }
 
     // M8: B já nasce com uma bancada local pré-existente "PrivadaB" antes de entrar na rede!
-    let no_b = NoTeste::novo("r1-a1-b", Vec::new());
+    // Desabilita o discador automático em B para simular partição real após `retomar_rede()`.
+    let no_b = NoTeste::novo_sem_autoconexao("r1-a1-b", Vec::new());
     let (banc_b_privada, _) = criar_bancada_com_item(
         no_b.tmp.path(),
         "PrivadaB",
@@ -2979,7 +3007,8 @@ async fn e2e_f4_a1_rebase_disjunto_pos_revogacao_rotaciona_chave_nova_sem_envelo
         cfg.ativa = Some(banc_a_princ.caminho.clone());
     }
 
-    let no_b = NoTeste::novo("f4-a1-b", Vec::new());
+    // Desabilita o discador automático em B para simular partição real após `retomar_rede()`.
+    let no_b = NoTeste::novo_sem_autoconexao("f4-a1-b", Vec::new());
     let no_c = NoTeste::novo("f4-a1-c", Vec::new());
 
     let criado_a = no_a

@@ -215,6 +215,7 @@ pub fn montar_payload_catalogo_sync(
         envelopes,
         bancadas,
         preferencias,
+        meus_enderecos: Vec::new(),
     };
 
     Ok((payload, seq_max_log))

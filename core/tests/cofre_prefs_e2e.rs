@@ -103,6 +103,14 @@ struct NoTeste {
 
 impl NoTeste {
     fn novo(nome: &str, os: Option<&str>) -> Self {
+        Self::novo_com_autoconexao(nome, os, true)
+    }
+
+    fn novo_sem_autoconexao(nome: &str, os: Option<&str>) -> Self {
+        Self::novo_com_autoconexao(nome, os, false)
+    }
+
+    fn novo_com_autoconexao(nome: &str, os: Option<&str>, reconexao_auto: bool) -> Self {
         let tmp = PastaTemp::nova(nome);
         if let Some(os_str) = os {
             let dev_id = format!("dev-{nome}-{}", Uuid::new_v4().simple());
@@ -121,7 +129,8 @@ impl NoTeste {
             )
             .com_tela_texto(tx_tela_texto.clone())
             .com_loopback_teste(true)
-            .com_watcher_habilitado_teste(false),
+            .com_watcher_habilitado_teste(false)
+            .com_reconexao_automatica_teste(reconexao_auto),
         );
         gerente.configurar_estado_cfg(cfg.clone(), tmp.path().join("config.toml"));
         Self {
@@ -1175,7 +1184,9 @@ async fn e2e_3_cofre_rotacao_k_cofre_sync_pos_revogacao_e_relay_multi_hop() {
         bancada::salvar_em(&no_a.tmp.path().join("config.toml"), &cfg).unwrap();
     }
     let no_b = NoTeste::novo("e2e3-b", Some("linux"));
-    let no_c = NoTeste::novo("e2e3-c", Some("windows"));
+    // Desabilita discador automático em C para preservar topologia estrita A <-> B <-> C
+    // (C pareia em A mas não deve abrir conexão direta para A).
+    let no_c = NoTeste::novo_sem_autoconexao("e2e3-c", Some("windows"));
 
     let criada = no_a
         .gerente

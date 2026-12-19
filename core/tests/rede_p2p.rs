@@ -111,6 +111,25 @@ fn novo_gerente(
     (g, rx)
 }
 
+fn novo_gerente_sem_autoconexao(
+    pasta: &Path,
+    chaveiro: Arc<dyn CofreChavesRede>,
+    cfg: Config,
+) -> (Arc<RedeGerente>, broadcast::Receiver<Value>) {
+    let (tx, rx) = broadcast::channel(64);
+    let g = Arc::new(
+        RedeGerente::novo(
+            pasta.to_path_buf(),
+            chaveiro,
+            Arc::new(RwLock::new(cfg)),
+            tx,
+        )
+        .com_loopback_teste(true)
+        .com_reconexao_automatica_teste(false),
+    );
+    (g, rx)
+}
+
 #[derive(Debug)]
 struct EventoAprovacaoServidor {
     sessao_id: String,
@@ -457,7 +476,7 @@ async fn c3_a_c7_fluxo_completo_pake_qr_conflitos_mtls_offline_carencia_a2_e_rev
     qr_adulterado.fp_sha256 = "00".repeat(32);
 
     let ch_c = Arc::new(ChaveiroMemoria::novo());
-    let (no_c, _rx_c) = novo_gerente(tmp_c.path(), ch_c.clone(), Config::default());
+    let (no_c, _rx_c) = novo_gerente_sem_autoconexao(tmp_c.path(), ch_c.clone(), Config::default());
 
     let err_mitm = no_c
         .entrar_na_rede(ReqEntrarRede {
@@ -489,7 +508,8 @@ async fn c3_a_c7_fluxo_completo_pake_qr_conflitos_mtls_offline_carencia_a2_e_rev
 
     // Pareia um Companion SEM bancadas autorizadas -> não recebe K_bancada nem K_cofre_sync!
     let ch_comp = Arc::new(ChaveiroMemoria::novo());
-    let (no_comp, _rx_comp) = novo_gerente(tmp_comp.path(), ch_comp.clone(), Config::default());
+    let (no_comp, _rx_comp) =
+        novo_gerente_sem_autoconexao(tmp_comp.path(), ch_comp.clone(), Config::default());
     let res_comp = parear_por_qr_com_aprovacao(
         &no_a,
         &mut rx_a,
@@ -823,8 +843,9 @@ async fn a5_renovacao_autorrenovavel_com_testemunha_e_excecao_companion_vs_par_v
     let ch_b = Arc::new(ChaveiroMemoria::novo());
     let ch_comp = Arc::new(ChaveiroMemoria::novo());
     let (no_a, mut rx_a) = novo_gerente(tmp_a.path(), ch_a.clone(), Config::default());
-    let (no_b, _rx_b) = novo_gerente(tmp_b.path(), ch_b.clone(), Config::default());
-    let (no_comp, _rx_comp) = novo_gerente(tmp_comp.path(), ch_comp.clone(), Config::default());
+    let (no_b, _rx_b) = novo_gerente_sem_autoconexao(tmp_b.path(), ch_b.clone(), Config::default());
+    let (no_comp, _rx_comp) =
+        novo_gerente_sem_autoconexao(tmp_comp.path(), ch_comp.clone(), Config::default());
 
     let criado_a = no_a
         .criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
@@ -1026,8 +1047,9 @@ async fn b1_renovacao_vigencia_pela_rede_real_e_modo_somente_renovacao() {
     let ch_b = Arc::new(ChaveiroMemoria::novo());
     let ch_comp = Arc::new(ChaveiroMemoria::novo());
     let (no_a, mut rx_a) = novo_gerente(tmp_a.path(), ch_a.clone(), Config::default());
-    let (no_b, _rx_b) = novo_gerente(tmp_b.path(), ch_b.clone(), Config::default());
-    let (no_comp, _rx_comp) = novo_gerente(tmp_comp.path(), ch_comp.clone(), Config::default());
+    let (no_b, _rx_b) = novo_gerente_sem_autoconexao(tmp_b.path(), ch_b.clone(), Config::default());
+    let (no_comp, _rx_comp) =
+        novo_gerente_sem_autoconexao(tmp_comp.path(), ch_comp.clone(), Config::default());
 
     let criado_a = no_a
         .criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
@@ -2119,7 +2141,8 @@ async fn f3e4_catalogo_nova_bancada_ao_vivo_e_rejeicao_p1_em_somente_renovacao()
             Arc::new(RwLock::new(Config::default())),
             tx_c,
         )
-        .com_loopback_teste(true),
+        .com_loopback_teste(true)
+        .com_reconexao_automatica_teste(false),
     );
 
     let criado_a = no_a
@@ -2612,4 +2635,262 @@ async fn fatia4_passo4_assumir_online_offline_par_offline_cross_os_e_handoff() {
     assert_eq!(res_off.nova_geracao, 1);
 
     no_b.pausar_rede().await.unwrap();
+}
+
+/// Hotfix v0.5.1 (E2E): Discador automático P2P pós-pareamento + aprendizado bidirecional de
+/// endereços + persistência do atestado no servidor + reconexão automática após pausa/retomada,
+/// **sem nenhuma chamada manual a `conectar_e_registrar_par`**.
+#[tokio::test]
+async fn e2e_autoconexao_pos_pareamento_e_reconexao_automatica() {
+    let tmp_a = PastaTemp::nova("autoconn-weltall");
+    let tmp_b = PastaTemp::nova("autoconn-stier");
+    tmp_a.garantir();
+    tmp_b.garantir();
+
+    let banc_a = criar_bancada_local(tmp_a.path(), "Principal", "principal");
+    let mut cfg_a = Config::default();
+    cfg_a.bancadas.push(banc_a.clone());
+    cfg_a.ativa = Some(banc_a.caminho.clone());
+    let cfg_a_arc = Arc::new(RwLock::new(cfg_a));
+    let cfg_b_arc = Arc::new(RwLock::new(Config::default()));
+
+    let (tx_a, mut rx_a) = broadcast::channel(128);
+    let (tx_b, _rx_b) = broadcast::channel(128);
+
+    let no_a = Arc::new(
+        RedeGerente::novo(
+            tmp_a.path().to_path_buf(),
+            Arc::new(ChaveiroMemoria::novo()),
+            cfg_a_arc.clone(),
+            tx_a,
+        )
+        .com_loopback_teste(true),
+    );
+    no_a.configurar_estado_cfg(cfg_a_arc.clone(), tmp_a.path().join("config.toml"));
+
+    let no_b = Arc::new(
+        RedeGerente::novo(
+            tmp_b.path().to_path_buf(),
+            Arc::new(ChaveiroMemoria::novo()),
+            cfg_b_arc.clone(),
+            tx_b,
+        )
+        .com_loopback_teste(true),
+    );
+    no_b.configurar_estado_cfg(cfg_b_arc.clone(), tmp_b.path().join("config.toml"));
+
+    // 1. Cria rede em A (`weltall`) e pareia B (`stier`) via PAKE + SAS + aprovação humana.
+    let criado_a = no_a
+        .criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+        .await
+        .unwrap();
+    let addr_a = no_a.enderecos_ouvintes()[0];
+
+    let dados_pake = no_a
+        .iniciar_pareamento(PapelDispositivo::Par, Vec::new())
+        .await
+        .unwrap();
+
+    let res_entrar_b = no_b
+        .entrar_na_rede(ReqEntrarRede {
+            codigo_curto: Some(dados_pake.codigo_curto.clone()),
+            endereco: Some(addr_a.to_string()),
+            papel: Some(PapelDispositivo::Par),
+            nome_dispositivo: Some("stier".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let (sid_b, sas_b) = match res_entrar_b {
+        ResultadoEntrarRede::AguardandoSas {
+            sessao_id,
+            sas,
+            papel,
+        } => {
+            assert_eq!(papel, PapelDispositivo::Par);
+            (sessao_id, sas)
+        }
+        outro => panic!("esperava AguardandoSas no PAKE, veio {outro:?}"),
+    };
+
+    let pedido_a = esperar_evento_aprovacao_servidor(&mut rx_a).await;
+    assert_eq!(pedido_a.metodo, "pake");
+    assert_eq!(pedido_a.sas.as_deref(), Some(sas_b.as_str()));
+    assert_eq!(pedido_a.candidato_nome, "stier");
+
+    no_a.confirmar_sas(&pedido_a.sessao_id, true).unwrap();
+    no_b.confirmar_sas(&sid_b, true).unwrap();
+    let concluido_b = no_b.aguardar_entrada_concluida(&sid_b).await.unwrap();
+    let addr_b_inicial = no_b.enderecos_ouvintes()[0];
+
+    // 2. SEM chamar `conectar_e_registrar_par` manualmente, aguarda auto-conexão bidirecional,
+    // vigência válida de B no estado de A, endereços aprendidos nos dois lados e bancada conciliada!
+    aguardar_ate(
+        Duration::from_secs(8),
+        || {
+            let Ok(st_a) = no_a.estado_atual() else {
+                return false;
+            };
+            let Ok(st_b) = no_b.estado_atual() else {
+                return false;
+            };
+            let b_em_a = st_a
+                .dispositivos
+                .iter()
+                .find(|d| d.registro.device_id == concluido_b.device_id);
+            let a_em_b = st_b
+                .dispositivos
+                .iter()
+                .find(|d| d.registro.device_id == criado_a.device_id);
+
+            let ok_a = b_em_a.is_some_and(|d| {
+                d.online
+                    && d.vigencia_valida
+                    && d.vigencia_emitido_em.is_some()
+                    && d.vigencia_expira_em.is_some()
+                    && d.registro.enderecos.contains(&addr_b_inicial.to_string())
+            });
+            let ok_b = a_em_b.is_some_and(|d| {
+                d.online
+                    && d.vigencia_valida
+                    && d.registro.enderecos.contains(&addr_a.to_string())
+            });
+            let bancada_b_ok = !cfg_b_arc.read().unwrap().bancadas.is_empty();
+            ok_a && ok_b && bancada_b_ok
+        },
+        "A e B conectarem automaticamente pós-pareamento com vigência válida e endereços aprendidos nos dois lados",
+    )
+    .await;
+
+    // Confirma que `config.toml` persistiu `enderecos_pares` sem duplicatas nos dois lados.
+    {
+        let cfg_a_lido = bancada::carregar_de(&tmp_a.path().join("config.toml")).unwrap();
+        let cfg_b_lido = bancada::carregar_de(&tmp_b.path().join("config.toml")).unwrap();
+        let ends_b_em_a = cfg_a_lido
+            .preferencias
+            .rede
+            .enderecos_pares
+            .get(&concluido_b.device_id)
+            .expect("weltall deve ter persistido endereço de escuta de stier");
+        let ends_a_em_b = cfg_b_lido
+            .preferencias
+            .rede
+            .enderecos_pares
+            .get(&criado_a.device_id)
+            .expect("stier deve ter persistido endereço de escuta de weltall");
+        assert!(ends_b_em_a.contains(&addr_b_inicial.to_string()));
+        assert!(ends_a_em_b.contains(&addr_a.to_string()));
+        let uniq_a: std::collections::HashSet<&String> = ends_b_em_a.iter().collect();
+        let uniq_b: std::collections::HashSet<&String> = ends_a_em_b.iter().collect();
+        assert_eq!(uniq_a.len(), ends_b_em_a.len(), "sem duplicatas em enderecos_pares de A");
+        assert_eq!(uniq_b.len(), ends_a_em_b.len(), "sem duplicatas em enderecos_pares de B");
+    }
+
+    // Cria documento em A e confirma sincronização automática para B (sem conectar manualmente!).
+    let dev_a = DeviceLocal::carregar_ou_criar_em(tmp_a.path()).unwrap();
+    let dev_b = DeviceLocal::carregar_ou_criar_em(tmp_b.path()).unwrap();
+    let caminho_b = cfg_b_arc.read().unwrap().bancadas[0].caminho.clone();
+    {
+        let conn_a =
+            atelier_core::db::abrir_com_device(&bancada::banco_da(&banc_a.caminho), &dev_a)
+                .unwrap();
+        atelier_core::db::criar_item(
+            &conn_a,
+            &serde_json::json!({
+                "titulo": "Documento Auto-Conexao Pos-Pareamento",
+                "corpo": "Sincronizado sem conectar_e_registrar_par manual"
+            }),
+        )
+        .unwrap();
+    }
+    no_a.notificar_bancada_suja(&banc_a.caminho);
+
+    aguardar_ate(
+        Duration::from_secs(8),
+        || {
+            let Ok(conn_b) =
+                atelier_core::db::abrir_com_device(&bancada::banco_da(&caminho_b), &dev_b)
+            else {
+                return false;
+            };
+            atelier_core::db::listar_itens(&conn_b, &atelier_core::db::Filtro::default())
+                .unwrap_or_default()
+                .iter()
+                .any(|i| i.titulo == "Documento Auto-Conexao Pos-Pareamento")
+        },
+        "documento criado em A sincronizar automaticamente para B",
+    )
+    .await;
+
+    // 3. Pausa B, cria novo documento em A enquanto B está offline, retoma B (SEM conectar
+    // manualmente!) e confirma reconexão automática + entrega do novo documento!
+    no_b.pausar_rede().await.unwrap();
+    aguardar_ate(
+        Duration::from_secs(5),
+        || {
+            no_a.estado_atual()
+                .unwrap()
+                .dispositivos
+                .iter()
+                .find(|d| d.registro.device_id == concluido_b.device_id)
+                .is_some_and(|d| !d.online)
+        },
+        "A detectar stier offline após pausar_rede",
+    )
+    .await;
+
+    {
+        let conn_a =
+            atelier_core::db::abrir_com_device(&bancada::banco_da(&banc_a.caminho), &dev_a)
+                .unwrap();
+        atelier_core::db::criar_item(
+            &conn_a,
+            &serde_json::json!({
+                "titulo": "Documento Pos-Retomada Automatica",
+                "corpo": "Sincronizado automaticamente após retomar_rede em stier"
+            }),
+        )
+        .unwrap();
+    }
+    no_a.notificar_bancada_suja(&banc_a.caminho);
+
+    no_b.retomar_rede().await.unwrap();
+
+    aguardar_ate(
+        Duration::from_secs(8),
+        || {
+            let Ok(st_a) = no_a.estado_atual() else {
+                return false;
+            };
+            let Ok(st_b) = no_b.estado_atual() else {
+                return false;
+            };
+            let online_a = st_a
+                .dispositivos
+                .iter()
+                .find(|d| d.registro.device_id == concluido_b.device_id)
+                .is_some_and(|d| d.online && d.vigencia_valida);
+            let online_b = st_b
+                .dispositivos
+                .iter()
+                .find(|d| d.registro.device_id == criado_a.device_id)
+                .is_some_and(|d| d.online);
+            let Ok(conn_b) =
+                atelier_core::db::abrir_com_device(&bancada::banco_da(&caminho_b), &dev_b)
+            else {
+                return false;
+            };
+            let doc_chegou =
+                atelier_core::db::listar_itens(&conn_b, &atelier_core::db::Filtro::default())
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|i| i.titulo == "Documento Pos-Retomada Automatica");
+            online_a && online_b && doc_chegou
+        },
+        "B reconectar automaticamente em A após retomar_rede e sincronizar o novo documento",
+    )
+    .await;
+
+    no_b.pausar_rede().await.unwrap();
+    no_a.pausar_rede().await.unwrap();
 }

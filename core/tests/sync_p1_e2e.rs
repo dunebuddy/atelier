@@ -45,6 +45,7 @@ impl PastaTemp {
     fn nova(nome: &str) -> Self {
         let p = std::env::temp_dir().join(format!("atelier-f3e6-{nome}-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&p).unwrap();
+        atelier_core::cofre::registrar_pasta_isolada(&p);
         Self(p)
     }
 
@@ -55,6 +56,7 @@ impl PastaTemp {
 
 impl Drop for PastaTemp {
     fn drop(&mut self) {
+        atelier_core::cofre::desregistrar_pasta_isolada(&self.0);
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }

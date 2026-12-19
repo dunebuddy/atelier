@@ -3,9 +3,9 @@
 // grava nada do workspace da janela principal. A barra de título é a do atelier: devolver (a aba volta para a janela
 // de onde saiu), "sempre por cima", minimizar, maximizar e fechar.
 // No app, é uma janela do Tauri (`abrir_janela_solta`); no navegador de teste, uma janela do navegador.
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Copy, Minus, Pin, PinOff, Square, Undo2, X } from "lucide-react";
-import { api, Esquema, TemaArquivo, Visao } from "../api";
+import { api, BASE, Esquema, Preferencias, TemaArquivo, Visao } from "../api";
 import { falhou, ler, guardar, Rota } from "../ui";
 import * as P from "../painel";
 import { aplicarTema, definirGraficos } from "../tema";
@@ -14,7 +14,8 @@ import { PilhaDeAvisos } from "./Avisos";
 import { DialogoConfirmar } from "./DialogoConfirmar";
 import { DitadoGlobal } from "./Ditado";
 import { JanelaSegredo, PedidoDoAgente } from "./Cofre";
-import { BANCADA_DA_JANELA } from "../janela";
+import type { PedidoTela } from "./Comando";
+import { BANCADA_DA_JANELA, bancadaNaQuery } from "../janela";
 
 const params = new URLSearchParams(location.search);
 
@@ -92,6 +93,8 @@ export function JanelaSolta({ rota }: { rota: Rota }) {
   const [estado, setEstado] = useState(() => P.inicial(rota));
   const [porCima, setPorCima] = useState(false);
   const [temas, setTemas] = useState<TemaArquivo[]>([]);
+  const temasRef = useRef(temas);
+  temasRef.current = temas;
 
   const carregarEsquema = useCallback(async () => { setEsquema(await api.esquema()); }, []);
   const carregarVisoes = useCallback(async () => { setVisoes(await api.visoes()); }, []);
@@ -102,12 +105,45 @@ export function JanelaSolta({ rota }: { rota: Rota }) {
     api.preferencias().then((p) => aplicarTema(p.tema, temas)).catch(() => aplicarTema(ler("tema", "escuro"), []));
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { api.preferencias().then((p) => aplicarTema(p.tema, temas)).catch(() => {}); }, [temas]);
-  // as cores dos gráficos, que se trocam na janela principal
+  // as cores dos gráficos, que se trocam na janela principal ou via sync de preferências globais
   useEffect(() => {
-    const ler = () => api.preferencias().then((p) => definirGraficos(p.graficos)).catch(() => {});
-    ler();
-    window.addEventListener("focus", ler);
-    return () => window.removeEventListener("focus", ler);
+    const lerPrefs = () => api.preferencias().then((p) => definirGraficos(p.graficos)).catch(() => {});
+    const aplicar = (p: Preferencias) => {
+      aplicarTema(p.tema, temasRef.current);
+      definirGraficos(p.graficos);
+    };
+    const aoPrefs = (e: Event) => {
+      const p = (e as CustomEvent<Preferencias>).detail;
+      if (p) aplicar(p);
+    };
+    lerPrefs();
+    window.addEventListener("focus", lerPrefs);
+    window.addEventListener("atelier:preferencias", aoPrefs);
+
+    let ws: WebSocket | null = null;
+    let parar = false;
+    let espera = 0;
+    const ligar = () => {
+      ws = new WebSocket(BASE.replace(/^http/, "ws") + "/tela/eventos" + (bancadaNaQuery() ? `?${bancadaNaQuery()}` : ""));
+      ws.onmessage = (m) => {
+        try {
+          const d = JSON.parse(String(m.data)) as PedidoTela;
+          if (d.acao === "preferencias" && d.preferencias) {
+            window.dispatchEvent(new CustomEvent("atelier:preferencias", { detail: d.preferencias }));
+          }
+        } catch { /* ignora frame malformado */ }
+      };
+      ws.onopen = () => { espera = 0; };
+      ws.onclose = () => { if (!parar) window.setTimeout(ligar, Math.min(10000, (espera = espera * 2 || 500))); };
+    };
+    ligar();
+
+    return () => {
+      parar = true;
+      ws?.close();
+      window.removeEventListener("focus", lerPrefs);
+      window.removeEventListener("atelier:preferencias", aoPrefs);
+    };
   }, []);
 
   // o título acompanha a aba; o tamanho fica lembrado para a próxima janelinha

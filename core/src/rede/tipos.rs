@@ -347,6 +347,72 @@ pub(crate) mod serde_bytes_b64 {
     }
 }
 
+/// Tipo de sinal de atenção autenticado propagável para Companion/notificações (v0.5.1/v0.6.0).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TipoSinalAtencao {
+    PerguntaAgente,
+    PedidoPermissao,
+    PedidoAjudaChat,
+    TarefaConcluida,
+    ConflitoSalvo,
+    SegurancaRede,
+}
+
+/// Evento estruturado de sinal de atenção da Rede Pessoal (contrato v0.5.1/v0.6.0).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct EventoSinalAtencao {
+    pub tipo: TipoSinalAtencao,
+    pub bancada_id: Option<String>,
+    pub entidade_uuid: Option<String>,
+    pub resumo: String,
+    pub criado_em: String,
+}
+
+/// Candidato a fonte de sincronização para ordenação determinística (`Par > Librarian`, LAN > RTT > pub).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FonteSync {
+    pub device_pub: [u8; 32],
+    pub papel: PapelDispositivo,
+    pub rota_lan: bool,
+    pub rtt_ms: u32,
+}
+
+/// Ordena fontes candidatas de sincronização com prioridade estrita `Par > Librarian`:
+///
+/// - Descarta [`PapelDispositivo::Companion`] (nunca atua como fonte de sync);
+/// - Coloca todos os [`PapelDispositivo::Par`] estritamente antes de qualquer [`PapelDispositivo::Librarian`];
+/// - Dentro do mesmo papel, ordena por `(!rota_lan, rtt_ms, device_pub)` (LAN primeiro, menor RTT,
+///   desempate determinístico por `device_pub`).
+pub fn ordenar_fontes_sync(candidatos: &[FonteSync]) -> Vec<FonteSync> {
+    let mut out: Vec<FonteSync> = candidatos
+        .iter()
+        .copied()
+        .filter(|c| c.papel != PapelDispositivo::Companion)
+        .collect();
+    out.sort_by_key(|c| {
+        let prioridade_papel: u8 = match c.papel {
+            PapelDispositivo::Par => 0,
+            PapelDispositivo::Librarian => 1,
+            PapelDispositivo::Companion => 2,
+        };
+        (prioridade_papel, !c.rota_lan, c.rtt_ms, c.device_pub)
+    });
+    out
+}
+
+/// Ordena fontes candidatas de sincronização **do Cofre**: aceita estritamente [`PapelDispositivo::Par`]
+/// (jamais `Companion` nem `Librarian`), ordenando por `(!rota_lan, rtt_ms, device_pub)`.
+pub fn ordenar_fontes_sync_cofre(candidatos: &[FonteSync]) -> Vec<FonteSync> {
+    let mut out: Vec<FonteSync> = candidatos
+        .iter()
+        .copied()
+        .filter(|c| c.papel == PapelDispositivo::Par)
+        .collect();
+    out.sort_by_key(|c| (!c.rota_lan, c.rtt_ms, c.device_pub));
+    out
+}
+
 /// Tipo de canal selecionado no 1º byte após a autenticação mTLS.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -491,5 +557,138 @@ mod testes {
         assert!(!json.contains("[170,170"), "ciphertext não deve ser array numérico JSON");
         let parsed: EnvelopeChave = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, env);
+    }
+
+    #[test]
+    fn sinal_atencao_serializa_em_snake_case() {
+        let ev = EventoSinalAtencao {
+            tipo: TipoSinalAtencao::PedidoPermissao,
+            bancada_id: Some("banc-1".into()),
+            entidade_uuid: Some("ent-1".into()),
+            resumo: "Permissão solicitada".into(),
+            criado_em: "2026-12-19T12:00:00Z".into(),
+        };
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v["tipo"], serde_json::json!("pedido_permissao"));
+        let de: EventoSinalAtencao = serde_json::from_value(v).unwrap();
+        assert_eq!(de, ev);
+
+        for (variante, esperado) in [
+            (TipoSinalAtencao::PerguntaAgente, "pergunta_agente"),
+            (TipoSinalAtencao::PedidoPermissao, "pedido_permissao"),
+            (TipoSinalAtencao::PedidoAjudaChat, "pedido_ajuda_chat"),
+            (TipoSinalAtencao::TarefaConcluida, "tarefa_concluida"),
+            (TipoSinalAtencao::ConflitoSalvo, "conflito_salvo"),
+            (TipoSinalAtencao::SegurancaRede, "seguranca_rede"),
+        ] {
+            assert_eq!(serde_json::to_value(variante).unwrap(), serde_json::json!(esperado));
+        }
+    }
+
+    #[test]
+    fn ordenar_fontes_sync_prioriza_par_antes_de_librarian_e_descarta_companion() {
+        let comp = FonteSync {
+            device_pub: [0x01; 32],
+            papel: PapelDispositivo::Companion,
+            rota_lan: true,
+            rtt_ms: 1,
+        };
+        let lib_lan_rapido = FonteSync {
+            device_pub: [0x02; 32],
+            papel: PapelDispositivo::Librarian,
+            rota_lan: true,
+            rtt_ms: 1,
+        };
+        let lib_wan = FonteSync {
+            device_pub: [0x03; 32],
+            papel: PapelDispositivo::Librarian,
+            rota_lan: false,
+            rtt_ms: 15,
+        };
+        let par_wan_lento = FonteSync {
+            device_pub: [0x09; 32],
+            papel: PapelDispositivo::Par,
+            rota_lan: false,
+            rtt_ms: 80,
+        };
+        let par_lan_b = FonteSync {
+            device_pub: [0x05; 32],
+            papel: PapelDispositivo::Par,
+            rota_lan: true,
+            rtt_ms: 5,
+        };
+        let par_lan_a = FonteSync {
+            device_pub: [0x04; 32],
+            papel: PapelDispositivo::Par,
+            rota_lan: true,
+            rtt_ms: 5,
+        };
+        let par_lan_mais_rapido = FonteSync {
+            device_pub: [0x08; 32],
+            papel: PapelDispositivo::Par,
+            rota_lan: true,
+            rtt_ms: 2,
+        };
+
+        let candidatos = vec![
+            comp,
+            lib_wan,
+            par_wan_lento,
+            lib_lan_rapido,
+            par_lan_b,
+            par_lan_a,
+            par_lan_mais_rapido,
+        ];
+
+        let ord = ordenar_fontes_sync(&candidatos);
+        assert_eq!(
+            ord,
+            vec![
+                par_lan_mais_rapido,
+                par_lan_a,
+                par_lan_b,
+                par_wan_lento,
+                lib_lan_rapido,
+                lib_wan,
+            ]
+        );
+        assert!(ord.iter().all(|f| f.papel != PapelDispositivo::Companion));
+    }
+
+    #[test]
+    fn ordenar_fontes_sync_cofre_aceita_estritamente_par() {
+        let comp = FonteSync {
+            device_pub: [0x01; 32],
+            papel: PapelDispositivo::Companion,
+            rota_lan: true,
+            rtt_ms: 1,
+        };
+        let lib = FonteSync {
+            device_pub: [0x02; 32],
+            papel: PapelDispositivo::Librarian,
+            rota_lan: true,
+            rtt_ms: 1,
+        };
+        let par_wan = FonteSync {
+            device_pub: [0x03; 32],
+            papel: PapelDispositivo::Par,
+            rota_lan: false,
+            rtt_ms: 10,
+        };
+        let par_lan_b = FonteSync {
+            device_pub: [0x05; 32],
+            papel: PapelDispositivo::Par,
+            rota_lan: true,
+            rtt_ms: 4,
+        };
+        let par_lan_a = FonteSync {
+            device_pub: [0x04; 32],
+            papel: PapelDispositivo::Par,
+            rota_lan: true,
+            rtt_ms: 4,
+        };
+
+        let ord = ordenar_fontes_sync_cofre(&[comp, lib, par_wan, par_lan_b, par_lan_a]);
+        assert_eq!(ord, vec![par_lan_a, par_lan_b, par_wan]);
     }
 }

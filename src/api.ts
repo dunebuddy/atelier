@@ -436,10 +436,16 @@ export const api = {
     if (f.q) p.set("q", f.q);
     return req<Segredo[]>("GET", `/cofre${p.size ? `?${p}` : ""}`);
   },
-  cofreCriar: (d: { nome: string; descricao?: string; chave?: string; valor: string; documento?: string | null }) => req<{ id: number }>("POST", "/cofre", d),
-  cofreMudar: (id: number, d: Partial<{ nome: string; descricao: string; chave: string; valor: string; documento: string | null }>) => req("PATCH", `/cofre/${id}`, d),
-  cofreApagar: (id: number) => req("DELETE", `/cofre/${id}`),
-  cofreValor: (id: number) => req<{ valor: string }>("GET", `/cofre/${id}/valor`),
+  cofreCriar: (d: { nome: string; descricao?: string; chave?: string; valor: string; documento?: string | null }) => req<{ id: number; uuid: string }>("POST", "/cofre", d),
+  cofreMudar: (id: number | string, d: Partial<{ nome: string; descricao: string; chave: string; valor: string; documento: string | null }>) => req("PATCH", `/cofre/${encodeURIComponent(String(id))}`, d),
+  cofreApagar: (id: number | string) => req("DELETE", `/cofre/${encodeURIComponent(String(id))}`),
+  cofreValor: (id: number | string) => req<{ valor: string }>("GET", `/cofre/${encodeURIComponent(String(id))}/valor`),
+  pedirSegredo: (ref: number | string, agente = "Agente", motivo = "") =>
+    req<{ id: number; uuid: string; nome: string; chave: string; valor: string }>(
+      "POST",
+      "/cofre/pedir",
+      typeof ref === "number" ? { id: ref, agente, motivo } : { referencia: ref, agente, motivo },
+    ),
   cofreExportarChave: (senha: string, destino?: string | null) => req<{ caminho: string }>("POST", "/cofre/chave/exportar", { senha, destino }),
   cofreImportarChave: (senha: string, origem: string) => req("POST", "/cofre/chave/importar", { senha, origem }),
   cofreResponder: (pedido: number, permitir: boolean, minutos: number) => req("POST", "/cofre/resposta", { pedido, permitir, minutos }),
@@ -1253,6 +1259,7 @@ export function corAleatoria(): Cor {
 /** Um segredo do cofre da bancada, sem o valor. */
 export interface Segredo {
   id: number;
+  uuid: string;
   nome: string;
   descricao: string;
   chave: string;

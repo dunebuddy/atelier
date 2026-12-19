@@ -18,6 +18,7 @@ use crate::sync::identidade::validar_hlc_remoto;
 use crate::sync::log::SyncOp;
 
 use super::VERSAO_FORMATO;
+use super::catalogo::PreferenciaGlobalSync;
 use super::cripto::{
     ChaveSimetrica, calcular_objeto_tag, cifrar_objeto, decifrar_objeto, desserializar_cabecalho,
 };
@@ -93,6 +94,8 @@ pub struct PayloadCatalogoSync {
     pub envelopes: Vec<EnvelopeChave>,
     #[serde(default)]
     pub bancadas: Vec<BancadaCatalogoSync>,
+    #[serde(default)]
+    pub preferencias: Vec<PreferenciaGlobalSync>,
 }
 
 /// Envelope cifrado e assinado de `PayloadCatalogoSync` pronto para envio em `CatalogoSyncResposta`.
@@ -175,6 +178,41 @@ pub enum MensagemP1 {
         conflitos_salvos: u32,
     },
     FronteiraP1(FronteiraP1),
+    CofreWatermarksPedido {
+        bancada_id: String,
+        meu_max_seq_local: i64,
+        meu_ultimo_hlc: String,
+        poda_epoca: i64,
+        poda_cutoff_hlc: String,
+        #[serde(default)]
+        encarnacao_id: String,
+    },
+    CofreWatermarksResposta {
+        bancada_id: String,
+        seq_alvo_congelado: i64,
+        ultimo_seq_que_tenho_de_ti: i64,
+        poda_epoca: i64,
+        poda_cutoff_hlc: String,
+        precisa_rebase: bool,
+        #[serde(default)]
+        cofre_ausente: bool,
+        #[serde(default)]
+        encarnacao_id: String,
+    },
+    CofreOpsLote {
+        bancada_id: String,
+        chave_versao: u32,
+        seq_inicio: i64,
+        seq_fim: i64,
+        mais_disponiveis: bool,
+        ops: Vec<OpCifradaP1>,
+    },
+    CofreAck {
+        bancada_id: String,
+        ate_seq: i64,
+        ultimo_hlc: String,
+        aplicadas: u32,
+    },
 }
 
 impl From<CatalogoSyncSelado> for MensagemP1 {
@@ -401,6 +439,27 @@ pub fn bytes_para_assinar_op(
     Ok(buf)
 }
 
+/// Indica se uma [`SyncOp`] deve marcar `sinal_atencao = true` no cabeçalho AEAD autenticado
+/// (contrato v0.5.1/v0.6.0 para notificações / Companion).
+pub fn op_requer_sinal_atencao(op: &SyncOp) -> bool {
+    match op.tabela.as_str() {
+        "conversa_eventos" => matches!(
+            op.payload.get("tipo").and_then(|v| v.as_str()),
+            Some("pergunta" | "permissao" | "erro" | "ajuda")
+        ),
+        "conversa_tarefas" => {
+            op.payload.get("estado").and_then(|v| v.as_str()) == Some("feita")
+        }
+        "versoes" => {
+            op.payload
+                .get("conflito")
+                .and_then(|v| v.as_bool())
+                == Some(true)
+        }
+        _ => false,
+    }
+}
+
 fn cifrar_envelope_op_p1(
     bancada_id: &str,
     op: &SyncOp,
@@ -439,7 +498,7 @@ fn cifrar_envelope_op_p1(
         chave_versao,
         key_id: k_bancada.key_id(),
         compressao: escolher_compressao(plaintext.len()),
-        sinal_atencao: false,
+        sinal_atencao: op_requer_sinal_atencao(op),
         objeto_tag,
     };
     let aad = AadObjeto {
@@ -2051,6 +2110,7 @@ mod testes {
                 atualizado_em: AGORA_MS,
                 metadados_json: "{}".into(),
             }],
+            preferencias: vec![],
         };
 
         let selado = selar_catalogo_sync(
@@ -2280,7 +2340,7 @@ mod testes {
                     seq_inicio: 1,
                     seq_fim: 1,
                     mais_disponiveis: false,
-                    ops: vec![op],
+                    ops: vec![op.clone()],
                 }),
             ),
             (
@@ -2304,6 +2364,50 @@ mod testes {
                     sem_lacunas: true,
                     em_dia: true,
                 }),
+            ),
+            (
+                "cofre_watermarks_pedido",
+                MensagemP1::CofreWatermarksPedido {
+                    bancada_id: "b1".into(),
+                    meu_max_seq_local: 4,
+                    meu_ultimo_hlc: "0000019780000000-0000-dev-a".into(),
+                    poda_epoca: 0,
+                    poda_cutoff_hlc: "".into(),
+                    encarnacao_id: "enc-cofre-a".into(),
+                },
+            ),
+            (
+                "cofre_watermarks_resposta",
+                MensagemP1::CofreWatermarksResposta {
+                    bancada_id: "b1".into(),
+                    seq_alvo_congelado: 6,
+                    ultimo_seq_que_tenho_de_ti: 4,
+                    poda_epoca: 0,
+                    poda_cutoff_hlc: "".into(),
+                    precisa_rebase: false,
+                    cofre_ausente: false,
+                    encarnacao_id: "enc-cofre-b".into(),
+                },
+            ),
+            (
+                "cofre_ops_lote",
+                MensagemP1::CofreOpsLote {
+                    bancada_id: "b1".into(),
+                    chave_versao: 1,
+                    seq_inicio: 1,
+                    seq_fim: 1,
+                    mais_disponiveis: false,
+                    ops: vec![op],
+                },
+            ),
+            (
+                "cofre_ack",
+                MensagemP1::CofreAck {
+                    bancada_id: "b1".into(),
+                    ate_seq: 6,
+                    ultimo_hlc: "0000019780000000-0002-dev-a".into(),
+                    aplicadas: 2,
+                },
             ),
         ];
 
@@ -2679,5 +2783,75 @@ mod testes {
             AGORA_MS,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn op_sinal_atencao_no_cabecalho_aead_e_rejeicao_se_adulterado() {
+        let cen = montar_cenario_rede();
+        let k_bancada = ChaveSimetrica::de_bytes([0x41; 32]);
+        let dev_a_pub = cen.dev_a.verifying_key().to_bytes();
+
+        let casos: &[(&str, serde_json::Value, bool)] = &[
+            ("conversa_eventos", json!({"tipo": "pergunta", "texto": "Qual porta?"}), true),
+            ("conversa_eventos", json!({"tipo": "permissao", "ferramenta": "bash"}), true),
+            ("conversa_eventos", json!({"tipo": "erro", "mensagem": "falhou"}), true),
+            ("conversa_eventos", json!({"tipo": "ajuda", "mensagem": "preciso de ajuda"}), true),
+            ("conversa_eventos", json!({"tipo": "texto", "texto": "oi"}), false),
+            ("conversa_tarefas", json!({"estado": "feita", "titulo": "Deploy"}), true),
+            ("conversa_tarefas", json!({"estado": "rodando", "titulo": "Build"}), false),
+            ("versoes", json!({"conflito": true, "corpo": "a"}), true),
+            ("versoes", json!({"conflito": false, "corpo": "a"}), false),
+            ("pendencias", json!({"texto": "tabela inexistente"}), false),
+            ("itens", json!({"titulo": "Doc comum"}), false),
+        ];
+
+        for (idx, (tabela, payload, esperado)) in casos.iter().enumerate() {
+            let mut op = op_exemplo((idx + 1) as i64, "dev-a", AGORA_MS as u64, "corpo");
+            op.op_id = format!("op-sinal-{idx}");
+            op.tabela = (*tabela).to_string();
+            op.payload = payload.clone();
+
+            assert_eq!(
+                op_requer_sinal_atencao(&op),
+                *esperado,
+                "tabela={tabela} payload={payload}"
+            );
+
+            let selada = selar_op_p1("banc-1", &op, &k_bancada, 1, &cen.dev_a).unwrap();
+            let cab = desserializar_cabecalho(&selada.envelope_cifrado).unwrap();
+            assert_eq!(cab.sinal_atencao, *esperado);
+            assert_eq!(selada.envelope_cifrado[14], u8::from(*esperado));
+
+            // Relay preserva `sinal_atencao` no cabeçalho AEAD autenticado.
+            let relay = selar_op_p1_retransmitida(
+                "banc-1",
+                &op,
+                op.seq + 100,
+                dev_a_pub,
+                selada.assinatura_ed25519.clone(),
+                &k_bancada,
+                1,
+            )
+            .unwrap();
+            let cab_relay = desserializar_cabecalho(&relay.envelope_cifrado).unwrap();
+            assert_eq!(cab_relay.sinal_atencao, *esperado);
+
+            // Adulterar o byte 14 (`sinal_atencao`) DEVE ser rejeitado pela validação AEAD!
+            let mut adulterada = selada.clone();
+            adulterada.envelope_cifrado[14] ^= 0x01;
+            let err = abrir_e_validar_op_p1(
+                "banc-1",
+                &adulterada,
+                |v| (v == 1).then_some(&k_bancada),
+                &cen.estado,
+                DONO_ID,
+                AGORA_MS,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ErroRede::Cripto(_)),
+                "adulteração do byte 14 (sinal_atencao) deve falhar na tag AEAD, veio: {err:?}"
+            );
+        }
     }
 }

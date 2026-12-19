@@ -664,6 +664,7 @@ pub fn finalizar_arquivo_staging_com_modo_e_supressao(
                             &novo_rel_perdedor,
                             &perdedor.sha256_total,
                         );
+                        sup.registrar_escrita(bancada_id, disco_atual_rel, &arq.sha256_total);
                     }
                     if let Some(pai) = dest_perdedor_logico.parent() {
                         fs::create_dir_all(caminho_longo_disco(pai)).map_err(|e| {

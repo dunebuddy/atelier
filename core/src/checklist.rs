@@ -51,7 +51,7 @@ Regras:
   aparecem agrupados por esse passo. Nome repetido aparece em alerta para o Paulo renomear.
 - `{{chave}}` é trocado no `corpo`, nos comentários e no `titulo` do passo.
 - SEGREDO não fica no checklist: senha, secret ou token vai para o cofre (`segredo` acao "guardar", ligado ao
-  documento) e o valor no checklist fica `cofre:<id>`. Na tela, `{{chave}}` de segredo aparece 🔒 •••••• (o clique
+  documento) e o valor no checklist fica `cofre:<uuid>` (portável entre máquinas; `cofre:<id>` legado continua aceito). Na tela, `{{chave}}` de segredo aparece 🔒 •••••• (o clique
   copia o valor, vindo do cofre) e o parâmetro mostra "Abrir no Cofre", onde o Paulo vê, copia e troca. Ele já tem
   tudo isso na tela: não diga que não dá para ver ou copiar.
 - Para mudar um valor depois de criado, use `checklist` ação "valor" (arquivo, chave, valor): grava e registra no

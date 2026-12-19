@@ -716,6 +716,14 @@ export default function App() {
       case "barra_lateral": mudarBarra(!d.mostrar); return;
       case "tema": if (d.tema) setTema(d.tema); return;
       case "zoom": if (d.zoom) mudarPrefs({ zoom: d.zoom }); return;
+      case "preferencias":
+        if (d.preferencias) {
+          setPrefs(d.preferencias);
+          setTemaEstado(d.preferencias.tema);
+          definirGraficos(d.preferencias.graficos);
+          window.dispatchEvent(new CustomEvent("atelier:preferencias", { detail: d.preferencias }));
+        }
+        return;
       case "configuracoes": setConfig((d.secao as SecaoConfig) ?? "aparencia"); return;
       case "busca": window.dispatchEvent(new CustomEvent("atelier:busca", { detail: d.texto ?? "" })); return;
       case "bancada": return;
@@ -870,8 +878,10 @@ export default function App() {
         }).catch(falhou);
       }
       else if (tipo === "cofre") {
-        const id = Number(valor);
-        if (Number.isInteger(id) && id > 0) abrirAoLado({ v: "cofre", segredo: id });
+        const refSeg = valor.trim().replace(/^cofre:/i, "");
+        const idNum = Number(refSeg);
+        if (/^\d+$/.test(refSeg) && Number.isInteger(idNum) && idNum > 0) abrirAoLado({ v: "cofre", segredo: idNum });
+        else if (refSeg) abrirAoLado({ v: "cofre", segredo: refSeg });
         else avisar(`Link de segredo inválido: ${url}`);
       }
       else if (tipo === "visao") {

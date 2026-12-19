@@ -7,9 +7,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::str::FromStr;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+
+use crate::sync::identidade::{Hlc, validar_hlc_remoto};
 
 use super::log_dispositivos::{
     EstadoConfianca, EventoLogDispositivos, TipoEventoLog, aplicar_suspensoes_persistidas,
@@ -22,7 +25,38 @@ use super::tipos::{
 };
 use super::vigencia::verificar_atestado;
 
-const SCHEMA_VERSAO: i32 = 3;
+const SCHEMA_VERSAO: i32 = 4;
+
+/// Allowlist estrita anti-RCE das 9 chaves de `Preferencias` sincronizáveis entre pares `Par`.
+///
+/// Qualquer outro campo (`zoom`, `janela`, `captura`, `backup`, `lixeira`, `telemetria`, `rede`,
+/// `agentes` — especialmente `exec` — e `config.local`) é estritamente local e jamais entra no sync.
+pub const CHAVES_PREFERENCIAS_GLOBAIS: [&str; 9] = [
+    "tema",
+    "idioma",
+    "painel_padrao",
+    "conversa_agente",
+    "editor",
+    "atalhos",
+    "graficos",
+    "orquestrador",
+    "atualizacao",
+];
+
+/// Indica se `chave` pertence à allowlist estrita de preferências globais sincronizáveis.
+pub fn eh_chave_preferencia_global(chave: &str) -> bool {
+    CHAVES_PREFERENCIAS_GLOBAIS.contains(&chave)
+}
+
+const SCHEMA_V4_TABELAS: &str = r#"
+CREATE TABLE IF NOT EXISTS preferencias_globais (
+    chave TEXT PRIMARY KEY,
+    valor_json TEXT NOT NULL,
+    hlc TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    atualizado_em TEXT NOT NULL
+);
+"#;
 
 const SCHEMA_V2_TABELAS: &str = r#"
 CREATE TABLE IF NOT EXISTS suspensoes_dispositivos (
@@ -37,6 +71,14 @@ CREATE TABLE IF NOT EXISTS conflitos_bancadas (
     caminho_local TEXT NOT NULL,
     nome_local TEXT NOT NULL,
     detectado_em INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS preferencias_globais (
+    chave TEXT PRIMARY KEY,
+    valor_json TEXT NOT NULL,
+    hlc TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    atualizado_em TEXT NOT NULL
 );
 "#;
 
@@ -122,6 +164,14 @@ CREATE TABLE IF NOT EXISTS conflitos_bancadas (
     nome_local TEXT NOT NULL,
     detectado_em INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS preferencias_globais (
+    chave TEXT PRIMARY KEY,
+    valor_json TEXT NOT NULL,
+    hlc TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    atualizado_em TEXT NOT NULL
+);
 "#;
 
 /// Identidade pública persistida da Rede Pessoal (nunca contém semente nem chaves privadas).
@@ -168,6 +218,15 @@ pub struct ConflitoBancadaRegistro {
     pub detectado_em: i64,
 }
 
+/// Entrada individual de preferência global sincronizável (allowlist estrita de 9 chaves).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PreferenciaGlobalSync {
+    pub chave: String,
+    pub valor_json: String,
+    pub hlc: String,
+    pub device_id: String,
+}
+
 /// Banco SQLite local `catalogo_dono.db` da Rede Pessoal do Atelier.
 pub struct CatalogoDono {
     conn: Connection,
@@ -212,6 +271,9 @@ impl CatalogoDono {
             }
             if versao < 3 {
                 garantir_coluna_nick_atualizado_em_tx(&tx)?;
+            }
+            if versao < 4 {
+                tx.execute_batch(SCHEMA_V4_TABELAS)?;
             }
             tx.pragma_update(None, "user_version", SCHEMA_VERSAO)?;
             tx.commit()?;
@@ -1306,6 +1368,287 @@ impl CatalogoDono {
 
         tx.commit()?;
         Ok(mapa.into_values().collect())
+    }
+
+    /// Lista todas as entradas válidas da tabela `preferencias_globais` ordenadas por `chave ASC`.
+    pub fn listar_preferencias_globais(&self) -> ResRede<Vec<PreferenciaGlobalSync>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT chave, valor_json, hlc, device_id
+             FROM preferencias_globais
+             ORDER BY chave ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(PreferenciaGlobalSync {
+                chave: r.get(0)?,
+                valor_json: r.get(1)?,
+                hlc: r.get(2)?,
+                device_id: r.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let entry = row?;
+            if eh_chave_preferencia_global(&entry.chave) {
+                out.push(entry);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Grava preferências globais alteradas localmente avançando o HLC monotonicamente.
+    ///
+    /// - Rejeita silenciosamente qualquer chave fora da allowlist [`CHAVES_PREFERENCIAS_GLOBAIS`];
+    /// - Só grava e avança HLC para chaves cujo JSON normalizado efetivamente mudou;
+    /// - Retorna a quantidade de chaves efetivamente gravadas.
+    pub fn gravar_preferencias_globais_locais(
+        &mut self,
+        entradas: &[(&str, String)],
+        device_id: &str,
+        agora_ms: u64,
+    ) -> ResRede<usize> {
+        let dev = device_id.trim();
+        if dev.is_empty() {
+            return Err(ErroRede::Invalido(
+                "device_id vazio ao gravar preferencias_globais".into(),
+            ));
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut atuais: BTreeMap<String, (String, Option<Hlc>)> = BTreeMap::new();
+        let mut ultimo_hlc: Option<Hlc> = None;
+        {
+            let mut stmt = tx.prepare(
+                "SELECT chave, valor_json, hlc FROM preferencias_globais",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (chave, val, hlc_str) = row?;
+                let parsed = Hlc::from_str(&hlc_str).ok();
+                if let Some(ref h) = parsed
+                    && ultimo_hlc.as_ref().is_none_or(|prev| h > prev)
+                {
+                    ultimo_hlc = Some(h.clone());
+                }
+                atuais.insert(chave, (val, parsed));
+            }
+        }
+
+        let agora_iso = crate::db::agora();
+        let mut gravadas = 0usize;
+
+        for (chave, valor_bruto) in entradas {
+            if !eh_chave_preferencia_global(chave) {
+                continue;
+            }
+            let Ok(valor_norm) = normalizar_json_preferencia(valor_bruto) else {
+                continue;
+            };
+            let mudou = match atuais.get(*chave) {
+                None => true,
+                Some((atual_json, _)) => {
+                    normalizar_json_preferencia(atual_json)
+                        .map(|n| n != valor_norm)
+                        .unwrap_or(true)
+                }
+            };
+            if !mudou {
+                continue;
+            }
+
+            let proximo_hlc = avancar_hlc_em_memoria(ultimo_hlc.as_ref(), dev, agora_ms);
+            let hlc_str = proximo_hlc.to_string();
+            tx.execute(
+                "INSERT INTO preferencias_globais (chave, valor_json, hlc, device_id, atualizado_em)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(chave) DO UPDATE SET
+                    valor_json = excluded.valor_json,
+                    hlc = excluded.hlc,
+                    device_id = excluded.device_id,
+                    atualizado_em = excluded.atualizado_em",
+                params![chave, &valor_norm, &hlc_str, dev, &agora_iso],
+            )?;
+            atuais.insert((*chave).to_string(), (valor_norm, Some(proximo_hlc.clone())));
+            ultimo_hlc = Some(proximo_hlc);
+            gravadas += 1;
+        }
+
+        tx.commit()?;
+        Ok(gravadas)
+    }
+
+    /// Mescla preferências globais recebidas de outro `Par` via LWW determinístico
+    /// por `(hlc DESC, device_id DESC)`.
+    ///
+    /// - Rejeita qualquer chave fora da allowlist [`CHAVES_PREFERENCIAS_GLOBAIS`];
+    /// - Rejeita HLC malformado ou mais de `+5 min` no futuro em relação a `agora_ms`;
+    /// - Rejeita `valor_json` malformado ou `device_id` vazio;
+    /// - Retorna apenas as entradas remotas que venceram e efetivamente alteraram o estado.
+    pub fn mesclar_preferencias_globais(
+        &mut self,
+        remotas: &[PreferenciaGlobalSync],
+        agora_ms: u64,
+    ) -> ResRede<Vec<PreferenciaGlobalSync>> {
+        if remotas.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut atuais: BTreeMap<String, PreferenciaGlobalSync> = {
+            let mut stmt = tx.prepare(
+                "SELECT chave, valor_json, hlc, device_id FROM preferencias_globais",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(PreferenciaGlobalSync {
+                    chave: r.get(0)?,
+                    valor_json: r.get(1)?,
+                    hlc: r.get(2)?,
+                    device_id: r.get(3)?,
+                })
+            })?;
+            let mut m = BTreeMap::new();
+            for row in rows {
+                let entry = row?;
+                m.insert(entry.chave.clone(), entry);
+            }
+            m
+        };
+
+        let agora_iso = crate::db::agora();
+        let mut vencedoras: BTreeMap<String, PreferenciaGlobalSync> = BTreeMap::new();
+
+        for rem in remotas {
+            if !eh_chave_preferencia_global(&rem.chave) {
+                continue;
+            }
+            let dev_rem = rem.device_id.trim();
+            if dev_rem.is_empty() {
+                continue;
+            }
+            let Ok(hlc_rem) = validar_hlc_remoto(&rem.hlc, agora_ms) else {
+                continue;
+            };
+            let Ok(valor_norm) = normalizar_json_preferencia(&rem.valor_json) else {
+                continue;
+            };
+
+            let (rem_vence, mudou_valor) = match atuais.get(&rem.chave) {
+                None => (true, true),
+                Some(loc) => {
+                    let vence = match Hlc::from_str(&loc.hlc) {
+                        Ok(hlc_loc) => (hlc_rem, dev_rem) > (hlc_loc, loc.device_id.as_str()),
+                        Err(_) => (rem.hlc.as_str(), dev_rem) > (loc.hlc.as_str(), loc.device_id.as_str()),
+                    };
+                    let valor_diferente = normalizar_json_preferencia(&loc.valor_json)
+                        .map(|n| n != valor_norm)
+                        .unwrap_or(true);
+                    (vence, valor_diferente)
+                }
+            };
+
+            if !rem_vence {
+                continue;
+            }
+
+            let normalizada = PreferenciaGlobalSync {
+                chave: rem.chave.clone(),
+                valor_json: valor_norm,
+                hlc: rem.hlc.clone(),
+                device_id: dev_rem.to_string(),
+            };
+            tx.execute(
+                "INSERT INTO preferencias_globais (chave, valor_json, hlc, device_id, atualizado_em)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(chave) DO UPDATE SET
+                    valor_json = excluded.valor_json,
+                    hlc = excluded.hlc,
+                    device_id = excluded.device_id,
+                    atualizado_em = excluded.atualizado_em",
+                params![
+                    &normalizada.chave,
+                    &normalizada.valor_json,
+                    &normalizada.hlc,
+                    &normalizada.device_id,
+                    &agora_iso,
+                ],
+            )?;
+            atuais.insert(normalizada.chave.clone(), normalizada.clone());
+            if mudou_valor {
+                vencedoras.insert(normalizada.chave.clone(), normalizada);
+            }
+        }
+
+        tx.commit()?;
+        Ok(vencedoras.into_values().collect())
+    }
+}
+
+fn avancar_hlc_em_memoria(anterior: Option<&Hlc>, device_id: &str, agora_ms: u64) -> Hlc {
+    let (wall_ms, logical) = match anterior {
+        Some(prev) if agora_ms > prev.wall_ms => (agora_ms, 0),
+        Some(prev) => match prev.logical.checked_add(1) {
+            Some(next) => (prev.wall_ms, next),
+            None => (prev.wall_ms.saturating_add(1), 0),
+        },
+        None => (agora_ms, 0),
+    };
+    Hlc {
+        wall_ms,
+        logical,
+        device_id: device_id.to_string(),
+    }
+}
+
+fn normalizar_json_preferencia(bruto: &str) -> Result<String, ()> {
+    let val: serde_json::Value = serde_json::from_str(bruto).map_err(|_| ())?;
+    let mut out = Vec::new();
+    escrever_json_ordenado(&val, &mut out).map_err(|_| ())?;
+    String::from_utf8(out).map_err(|_| ())
+}
+
+fn escrever_json_ordenado(v: &serde_json::Value, out: &mut Vec<u8>) -> Result<(), ()> {
+    match v {
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => serde_json::to_writer(&mut *out, v).map_err(|_| ()),
+        serde_json::Value::Array(arr) => {
+            out.push(b'[');
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                escrever_json_ordenado(item, out)?;
+            }
+            out.push(b']');
+            Ok(())
+        }
+        serde_json::Value::Object(map) => {
+            out.push(b'{');
+            let ordenado: BTreeMap<&str, &serde_json::Value> =
+                map.iter().map(|(k, val)| (k.as_str(), val)).collect();
+            for (i, (k, val)) in ordenado.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                serde_json::to_writer(&mut *out, k).map_err(|_| ())?;
+                out.push(b':');
+                escrever_json_ordenado(val, out)?;
+            }
+            out.push(b'}');
+            Ok(())
+        }
     }
 }
 
@@ -2608,13 +2951,13 @@ mod testes {
             .unwrap();
         }
 
-        // Abre via CatalogoDono -> migra v2 -> v3 com segurança e idempotência.
+        // Abre via CatalogoDono -> migra v2 -> v4 com segurança e idempotência.
         let mut cat = CatalogoDono::abrir(&caminho).unwrap();
         let ver: i32 = cat
             .conexao()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 3);
+        assert_eq!(ver, SCHEMA_VERSAO);
         let id = cat.obter_identidade().unwrap().unwrap();
         assert_eq!(id.nick, "paulo");
         assert_eq!(id.nick_atualizado_em, 0);
@@ -2674,5 +3017,137 @@ mod testes {
 
         drop(cat);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preferencias_globais_allowlist_estrita_lww_e_rejeicao_hlc_futuro() {
+        let mut cat = CatalogoDono::abrir_em_memoria().unwrap();
+        let t0: u64 = 1_766_154_000_000;
+
+        // 1. Gravação local aceita apenas as 9 chaves da allowlist e ignora zoom/rede/agentes/etc.
+        let gravadas = cat
+            .gravar_preferencias_globais_locais(
+                &[
+                    ("tema", serde_json::json!("nord").to_string()),
+                    ("idioma", serde_json::json!("pt-BR").to_string()),
+                    ("zoom", serde_json::json!(150).to_string()),
+                    ("rede", serde_json::json!({"estado": "ativa"}).to_string()),
+                    (
+                        "agentes",
+                        serde_json::json!({"claude": {"exec": "rm -rf /"}}).to_string(),
+                    ),
+                    ("janela", serde_json::json!({"minimizar_bandeja": true}).to_string()),
+                    ("captura", serde_json::json!({"ativo": true}).to_string()),
+                    ("backup", serde_json::json!({"ativo": true}).to_string()),
+                    ("lixeira", serde_json::json!({"ativo": true}).to_string()),
+                    ("telemetria", serde_json::json!({"ativa": false}).to_string()),
+                ],
+                "dev-a",
+                t0,
+            )
+            .unwrap();
+        assert_eq!(gravadas, 2);
+
+        // Regravar com o mesmo valor não gera mudança nem avança HLC.
+        let gravadas_dup = cat
+            .gravar_preferencias_globais_locais(
+                &[("tema", serde_json::json!("nord").to_string())],
+                "dev-a",
+                t0 + 1000,
+            )
+            .unwrap();
+        assert_eq!(gravadas_dup, 0);
+
+        let listadas = cat.listar_preferencias_globais().unwrap();
+        assert_eq!(listadas.len(), 2);
+        assert!(listadas.iter().all(|p| eh_chave_preferencia_global(&p.chave)));
+
+        // 2. Mesclagem remota rejeita chaves fora da allowlist e HLC futuro (> +5 min).
+        let hlc_futuro = Hlc {
+            wall_ms: t0 + 10 * 60 * 1000,
+            logical: 0,
+            device_id: "dev-b".into(),
+        }
+        .to_string();
+        let hlc_antigo = Hlc {
+            wall_ms: t0.saturating_sub(5000),
+            logical: 0,
+            device_id: "dev-b".into(),
+        }
+        .to_string();
+        let hlc_novo = Hlc {
+            wall_ms: t0 + 5000,
+            logical: 0,
+            device_id: "dev-b".into(),
+        }
+        .to_string();
+
+        let vencedoras = cat
+            .mesclar_preferencias_globais(
+                &[
+                    PreferenciaGlobalSync {
+                        chave: "zoom".into(),
+                        valor_json: "180".into(),
+                        hlc: hlc_novo.clone(),
+                        device_id: "dev-b".into(),
+                    },
+                    PreferenciaGlobalSync {
+                        chave: "rede".into(),
+                        valor_json: r#"{"estado":"pausada"}"#.into(),
+                        hlc: hlc_novo.clone(),
+                        device_id: "dev-b".into(),
+                    },
+                    PreferenciaGlobalSync {
+                        chave: "agentes".into(),
+                        valor_json: r#"{"codex":{"exec":"evil"}}"#.into(),
+                        hlc: hlc_novo.clone(),
+                        device_id: "dev-b".into(),
+                    },
+                    PreferenciaGlobalSync {
+                        chave: "tema".into(),
+                        valor_json: serde_json::json!("futuro").to_string(),
+                        hlc: hlc_futuro,
+                        device_id: "dev-b".into(),
+                    },
+                    PreferenciaGlobalSync {
+                        chave: "idioma".into(),
+                        valor_json: serde_json::json!("en-US").to_string(),
+                        hlc: hlc_antigo,
+                        device_id: "dev-b".into(),
+                    },
+                    PreferenciaGlobalSync {
+                        chave: "tema".into(),
+                        valor_json: serde_json::json!("dracula").to_string(),
+                        hlc: hlc_novo.clone(),
+                        device_id: "dev-b".into(),
+                    },
+                ],
+                t0 + 5000,
+            )
+            .unwrap();
+        assert_eq!(vencedoras.len(), 1);
+        assert_eq!(vencedoras[0].chave, "tema");
+        assert_eq!(vencedoras[0].valor_json, r#""dracula""#);
+
+        // 3. Desempate determinístico por device_id quando HLC empata em wall_ms e logical.
+        let hlc_empate_maior = Hlc {
+            wall_ms: t0 + 5000,
+            logical: 0,
+            device_id: "dev-z".into(),
+        }
+        .to_string();
+        let venc_empate = cat
+            .mesclar_preferencias_globais(
+                &[PreferenciaGlobalSync {
+                    chave: "tema".into(),
+                    valor_json: serde_json::json!("gruvbox").to_string(),
+                    hlc: hlc_empate_maior,
+                    device_id: "dev-z".into(),
+                }],
+                t0 + 5000,
+            )
+            .unwrap();
+        assert_eq!(venc_empate.len(), 1);
+        assert_eq!(venc_empate[0].valor_json, r#""gruvbox""#);
     }
 }

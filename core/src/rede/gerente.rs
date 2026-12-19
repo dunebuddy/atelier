@@ -40,7 +40,9 @@ use super::carga::{
     carregar_ou_inicializar_staging, finalizar_arquivo_staging_com_modo_e_supressao,
     gravar_chunk_staging, limpar_staging_arquivo, limpar_staging_orfao_bancada,
 };
-use super::catalogo::{BancadaCatalogo, CatalogoDono, ConflitoBancadaRegistro, IdentidadeRede};
+use super::catalogo::{
+    BancadaCatalogo, CatalogoDono, ConflitoBancadaRegistro, IdentidadeRede, PreferenciaGlobalSync,
+};
 use super::chaveiro::{AnelChavesRede, ChaveiroNativo, CofreChavesRede};
 use super::cripto::{ChaveSimetrica, abrir_envelope_chave, criar_envelope_chave};
 use super::descoberta::{ConfigDescoberta, FiltroAntiReplay, ServicoDescoberta};
@@ -73,6 +75,10 @@ use super::sync_catalogo::{
     aplicar_payload_catalogo_sync, conciliar_bancadas_com_config, escolher_chave_catalogo_envio,
     montar_payload_catalogo_sync, preparar_chaves_payload_catalogo_sync,
 };
+use super::sync_cofre::{
+    LoteCofre, aplicar_lote_cofre_remoto, ler_lote_cofre_para_peer, validar_limites_lote_cofre,
+    validar_lote_cofre_em_memoria,
+};
 use super::sync_p1::{
     aplicar_lote_remoto_com_supressao, caminho_relativo_na_bancada, contar_conflitos_texto_bancada,
     contar_pendencias_bancada, ler_estado_watermark, ler_lote_para_peer, ler_ultimo_seq_recebido,
@@ -84,7 +90,8 @@ use super::watcher::{
 };
 use super::tipos::{
     AssinaturaAtestado, AtestadoVigencia, CanalTransporte, EnvelopeChave, ErroRede,
-    EstadoDispositivo, EstadoWorker, PapelDispositivo, RegistroDispositivo, ResRede, TipoChave,
+    EstadoDispositivo, EstadoWorker, FonteSync, PapelDispositivo, RegistroDispositivo, ResRede,
+    TipoChave, ordenar_fontes_sync, ordenar_fontes_sync_cofre,
 };
 use super::transporte::{
     CertificadoAnonimo, ConexaoAutenticada, ConexaoEntrada, ConfigHeartbeat,
@@ -423,6 +430,10 @@ enum SinalSyncLocal {
     Catalogo {
         publicar_novas: bool,
     },
+    Cofre {
+        alvo: String,
+        excluir_par: Option<[u8; 32]>,
+    },
 }
 
 /// Metadados de uma conexão de saída registrada no gerente via `conectar_e_registrar_par`.
@@ -635,6 +646,7 @@ fn cwd_efetivo_ou_origem(
 struct ConexaoAtiva {
     id: u64,
     canal: CanalTransporte,
+    papel: PapelDispositivo,
     rota: String,
     somente_renovacao: bool,
     tx_enviar: mpsc::Sender<Vec<u8>>,
@@ -727,6 +739,7 @@ pub struct RedeGerente {
     pasta_atelier: PathBuf,
     chaveiro: Arc<dyn CofreChavesRede>,
     cfg: Arc<RwLock<Config>>,
+    estado_cfg: RwLock<(Arc<RwLock<Config>>, PathBuf)>,
     tela: broadcast::Sender<Value>,
     tela_texto: Option<broadcast::Sender<String>>,
     permitir_loopback_teste: bool,
@@ -757,6 +770,8 @@ pub struct RedeGerente {
     fronteira_p1: Mutex<RastreadorFronteiraP1>,
     ultimo_seq_em_voo: Mutex<HashMap<([u8; 32], String), i64>>,
     watermarks_pedidos_em_aberto: Mutex<HashSet<([u8; 32], String)>>,
+    cofre_seq_em_voo: Mutex<HashMap<([u8; 32], String), i64>>,
+    cofre_watermarks_pedidos_em_aberto: Mutex<HashSet<([u8; 32], String)>>,
     sujas_tx: Mutex<Option<mpsc::UnboundedSender<SinalSyncLocal>>>,
     assinaturas_rpc: MapaAssinaturasRpc,
     prox_sub_id: AtomicU64,
@@ -804,10 +819,14 @@ impl RedeGerente {
         }
         let token_sessao_janela = Zeroizing::new(hex_minusculo(&token_bytes));
 
+        let caminho_cfg_padrao = pasta_atelier.join(ARQUIVO_CONFIG);
+        let estado_cfg = RwLock::new((Arc::clone(&cfg), caminho_cfg_padrao));
+
         Self {
             pasta_atelier,
             chaveiro,
             cfg,
+            estado_cfg,
             tela,
             tela_texto: None,
             permitir_loopback_teste: false,
@@ -835,6 +854,8 @@ impl RedeGerente {
             fronteira_p1: Mutex::new(RastreadorFronteiraP1::novo()),
             ultimo_seq_em_voo: Mutex::new(HashMap::new()),
             watermarks_pedidos_em_aberto: Mutex::new(HashSet::new()),
+            cofre_seq_em_voo: Mutex::new(HashMap::new()),
+            cofre_watermarks_pedidos_em_aberto: Mutex::new(HashSet::new()),
             sujas_tx: Mutex::new(None),
             assinaturas_rpc: Arc::new(Mutex::new(HashMap::new())),
             prox_sub_id: AtomicU64::new(1),
@@ -959,6 +980,35 @@ impl RedeGerente {
         }
     }
 
+    /// Liga o `Estado.cfg` compartilhado e o caminho exato de `config.toml` ao `RedeGerente`
+    /// (usado em `api.rs` na subida e em testes isolados sem tocar `~/atelier/config.toml`).
+    pub fn configurar_estado_cfg(&self, cfg: Arc<RwLock<Config>>, caminho_config: PathBuf) {
+        {
+            let mut guard = self.estado_cfg.write().unwrap_or_else(|e| e.into_inner());
+            *guard = (cfg, caminho_config);
+        }
+        let estado_ativo = {
+            let (cfg_arc, _) = self.estado_cfg_atual();
+            cfg_arc
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .preferencias
+                .rede
+                .estado
+                == "ativa"
+        };
+        if estado_ativo {
+            let _ = self.semear_preferencias_globais_se_vazia();
+        }
+    }
+
+    fn estado_cfg_atual(&self) -> (Arc<RwLock<Config>>, PathBuf) {
+        self.estado_cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Caminho do `catalogo_dono.db` desta instância.
     pub fn caminho_catalogo(&self) -> PathBuf {
         self.pasta_atelier.join(ARQUIVO_CATALOGO)
@@ -966,7 +1016,11 @@ impl RedeGerente {
 
     /// Caminho do `config.toml` desta instância.
     pub fn caminho_config(&self) -> PathBuf {
-        self.pasta_atelier.join(ARQUIVO_CONFIG)
+        self.estado_cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .clone()
     }
 
     /// Endereços efetivos atualmente em escuta TCP (vazio quando desligada ou pausada).
@@ -1201,6 +1255,8 @@ impl RedeGerente {
         if estado != "ativa" {
             return Ok(());
         }
+        let g = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || g.semear_preferencias_globais_se_vazia()).await;
         self.iniciar_ouvintes_internos().await
     }
 
@@ -1498,13 +1554,118 @@ impl RedeGerente {
         }
     }
 
-    /// Dispara imediatamente uma rodada completa de sync (catálogo + watermarks + lotes P1)
+    /// Semeia os 9 campos globais atuais de `Estado.cfg` em `preferencias_globais` quando a
+    /// tabela no `catalogo_dono.db` ainda estiver vazia (ex.: ao criar a rede ou ao subir uma
+    /// rede já ativa pela primeira vez), evitando que mudanças futuras apenas em campos locais
+    /// (`zoom`, etc.) emitam novo HLC e garantindo que pares recém-entrados herdem as
+    /// preferências globais do fundador automaticamente.
+    fn semear_preferencias_globais_se_vazia(&self) -> ResRede<usize> {
+        let caminho_cat = self.caminho_catalogo();
+        if !caminho_cat.exists() {
+            return Ok(0);
+        }
+        let mut cat = CatalogoDono::abrir(&caminho_cat)?;
+        let Some(identidade) = cat.obter_identidade()? else {
+            return Ok(0);
+        };
+        if let Some(anel) = self.chaveiro.carregar_anel(&identidade.dono_id)? {
+            let estado = cat.reconstruir_estado_atual()?;
+            if estado
+                .dispositivos
+                .get(&anel.device_ed25519_pub())
+                .is_some_and(|r| r.papel != PapelDispositivo::Par)
+            {
+                return Ok(0);
+            }
+        }
+        if !cat.listar_preferencias_globais()?.is_empty() {
+            return Ok(0);
+        }
+        let prefs = {
+            let (cfg_arc, _) = self.estado_cfg_atual();
+            cfg_arc
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .preferencias
+                .clone()
+        };
+        let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
+            .map_err(|e| ErroRede::Io(e.to_string()))?;
+        let pares = extrair_preferencias_globais_allowlist(&prefs)?;
+        cat.gravar_preferencias_globais_locais(&pares, &dev.device_id, agora_ms())
+    }
+
+    /// Grava apenas os 9 campos da allowlist global alterados em `preferencias_globais`
+    /// do `catalogo_dono.db` com novo HLC local e dispara sync de catálogo aos `Par`es online.
+    ///
+    /// Campos locais (`zoom`, `janela`, `captura`, `backup`, `lixeira`, `telemetria`, `rede`,
+    /// `agentes`) jamais entram na serialização.
+    pub fn notificar_preferencias_globais(&self, prefs: &bancada::Preferencias) -> ResRede<usize> {
+        let caminho_cat = self.caminho_catalogo();
+        if !caminho_cat.exists() {
+            return Ok(0);
+        }
+        let mut cat = CatalogoDono::abrir(&caminho_cat)?;
+        if cat.obter_identidade()?.is_none() {
+            return Ok(0);
+        }
+        let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
+            .map_err(|e| ErroRede::Io(e.to_string()))?;
+        let pares = extrair_preferencias_globais_allowlist(prefs)?;
+        let gravadas = cat.gravar_preferencias_globais_locais(&pares, &dev.device_id, agora_ms())?;
+        if gravadas > 0 {
+            let guard = self.sujas_tx.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(SinalSyncLocal::Catalogo {
+                    publicar_novas: false,
+                });
+            }
+        }
+        Ok(gravadas)
+    }
+
+    /// Sinaliza que `<bancada>/cofre.db` recebeu mutação local e deve disparar sync imediato
+    /// (coalescido) com os pares `Par` autorizados online. No-op se desligada/pausada.
+    pub fn notificar_cofre_sujo(&self, pasta_bancada: &Path) {
+        let alvo = pasta_bancada.to_string_lossy().trim().to_string();
+        if alvo.is_empty() {
+            return;
+        }
+        let guard = self.sujas_tx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.send(SinalSyncLocal::Cofre {
+                alvo,
+                excluir_par: None,
+            });
+        }
+    }
+
+    fn notificar_cofre_para_relay(&self, bancada_id: &str, excluir_par: [u8; 32]) {
+        let bid = bancada_id.trim();
+        if bid.is_empty() {
+            return;
+        }
+        let guard = self.sujas_tx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.send(SinalSyncLocal::Cofre {
+                alvo: bid.to_string(),
+                excluir_par: Some(excluir_par),
+            });
+        }
+    }
+
+    /// Dispara imediatamente uma rodada completa de sync (catálogo + watermarks + lotes P1 + cofre)
     /// para todos os pares online no `canal_urgente`.
     pub async fn sincronizar_agora(self: &Arc<Self>) -> ResRede<()> {
         let pares: Vec<([u8; 32], mpsc::Sender<Vec<u8>>)> = self.listar_canais_urgentes_normais();
         for (par_pub, tx) in pares {
             self.iniciar_sync_p1_em_conexao(par_pub, &tx).await;
             self.enviar_watermarks_para_par(par_pub, &tx, None).await;
+        }
+        let pares_cofre = self.listar_canais_urgentes_cofre_normais();
+        for (par_pub, tx) in pares_cofre {
+            self.enviar_watermarks_cofre_para_par(par_pub, &tx, None)
+                .await;
         }
         Ok(())
     }
@@ -2014,6 +2175,7 @@ impl RedeGerente {
             return Err(e);
         }
         drop(catalogo);
+        let _ = self.semear_preferencias_globais_se_vazia();
         self.invalidar_cache_seguranca_carga();
 
         // 9. Zera explicitamente semente e raiz da RAM antes de prosseguir.
@@ -2133,6 +2295,9 @@ impl RedeGerente {
         }
 
         self.invalidar_cache_seguranca_carga();
+        let g_sem = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || g_sem.semear_preferencias_globais_se_vazia())
+            .await;
         self.iniciar_ouvintes_internos().await?;
 
         self.emitir_tela(json!({
@@ -4196,11 +4361,13 @@ impl RedeGerente {
                 let mut catalogo_publicar_novas: Option<bool> = None;
                 let mut bancadas_alvo: BTreeMap<String, Option<[u8; 32]>> = BTreeMap::new();
                 let mut watermarks_alvo: BTreeSet<String> = BTreeSet::new();
+                let mut cofres_alvo: BTreeMap<String, Option<[u8; 32]>> = BTreeMap::new();
 
                 let acumular = |sinal: SinalSyncLocal,
                                 catalogo: &mut Option<bool>,
                                 bancadas: &mut BTreeMap<String, Option<[u8; 32]>>,
-                                watermarks: &mut BTreeSet<String>| {
+                                watermarks: &mut BTreeSet<String>,
+                                cofres: &mut BTreeMap<String, Option<[u8; 32]>>| {
                     match sinal {
                         SinalSyncLocal::Catalogo { publicar_novas } => {
                             *catalogo = Some(catalogo.unwrap_or(false) || publicar_novas);
@@ -4220,6 +4387,16 @@ impl RedeGerente {
                                 })
                                 .or_insert(excluir_par);
                         }
+                        SinalSyncLocal::Cofre { alvo, excluir_par } => {
+                            cofres
+                                .entry(alvo)
+                                .and_modify(|prev| {
+                                    if *prev != excluir_par {
+                                        *prev = None;
+                                    }
+                                })
+                                .or_insert(excluir_par);
+                        }
                     }
                 };
                 acumular(
@@ -4227,6 +4404,7 @@ impl RedeGerente {
                     &mut catalogo_publicar_novas,
                     &mut bancadas_alvo,
                     &mut watermarks_alvo,
+                    &mut cofres_alvo,
                 );
 
                 // Janela de debounce coalescendo rajadas de escrita
@@ -4246,6 +4424,7 @@ impl RedeGerente {
                                 &mut catalogo_publicar_novas,
                                 &mut bancadas_alvo,
                                 &mut watermarks_alvo,
+                                &mut cofres_alvo,
                             ),
                             None => return,
                         }
@@ -4266,6 +4445,11 @@ impl RedeGerente {
                 for (alvo, excluir) in bancadas_alvo {
                     gerente_push
                         .processar_push_bancadas(Some(alvo.as_str()), excluir)
+                        .await;
+                }
+                for (alvo, excluir) in cofres_alvo {
+                    gerente_push
+                        .processar_push_cofres(Some(alvo.as_str()), excluir)
                         .await;
                 }
             }
@@ -4460,6 +4644,14 @@ impl RedeGerente {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.cofre_seq_em_voo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.cofre_watermarks_pedidos_em_aberto
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.canais_carga_conectando
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -4516,6 +4708,14 @@ impl RedeGerente {
             .watermarks_pedidos_em_aberto
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let mut cofre_em_voo = self
+            .cofre_seq_em_voo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut cofre_wm_abertos = self
+            .cofre_watermarks_pedidos_em_aberto
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for pk in pubs {
             self.cancelar_assinaturas_rpc_do_par(pk);
             self.limpar_rpcs_pendentes_do_par(pk);
@@ -4530,6 +4730,8 @@ impl RedeGerente {
             fronteira.remover_par(pk);
             em_voo.retain(|(p, _), _| p != pk);
             wm_abertos.retain(|(p, _)| p != pk);
+            cofre_em_voo.retain(|(p, _), _| p != pk);
+            cofre_wm_abertos.retain(|(p, _)| p != pk);
             self.enderecos_escuta_par
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -4624,6 +4826,7 @@ impl RedeGerente {
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         let par_pub = conn.par_pub;
+        let par_papel = conn.par_atestado.papel;
         let canal = conn.canal;
         let somente_renovacao = conn.somente_renovacao;
         let limite = if somente_renovacao {
@@ -4939,6 +5142,16 @@ impl RedeGerente {
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .retain(|(p, _)| p != &par_pub);
+                                gerente_cons
+                                    .cofre_seq_em_voo
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .retain(|(p, _), _| p != &par_pub);
+                                gerente_cons
+                                    .cofre_watermarks_pedidos_em_aberto
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .retain(|(p, _)| p != &par_pub);
                             }
                         },
                         QuadroUrgente::P1(msg_p1) => {
@@ -5058,6 +5271,16 @@ impl RedeGerente {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .retain(|(p, _)| p != &par_pub);
+                gerente_c
+                    .cofre_seq_em_voo
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|(p, _), _| p != &par_pub);
+                gerente_c
+                    .cofre_watermarks_pedidos_em_aberto
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|(p, _)| p != &par_pub);
                 let device_id_par = gerente_c.device_id_do_par(&par_pub);
                 gerente_c.emitir_tela(json!({
                     "acao": "rede",
@@ -5082,6 +5305,7 @@ impl RedeGerente {
             entrada.push(ConexaoAtiva {
                 id: conn_id,
                 canal,
+                papel: par_papel,
                 rota: rota.clone(),
                 somente_renovacao,
                 tx_enviar: tx_out,
@@ -5585,15 +5809,78 @@ impl RedeGerente {
 
     // ---------- Motor P1 no `canal_urgente` (catálogo + watermarks + lotes + push ao vivo) ----------
 
+    /// Lista canais `Urgente` normais em ordem determinística: fontes (`Par > Librarian`,
+    /// LAN > RTT > `device_pub`) via [`ordenar_fontes_sync`], seguidas de eventuais `Companion`
+    /// conectados (para push de bancadas autorizadas) também em ordem determinística.
     fn listar_canais_urgentes_normais(&self) -> Vec<([u8; 32], mpsc::Sender<Vec<u8>>)> {
         let mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
-        mapa.iter()
-            .filter_map(|(pk, lista)| {
-                lista
-                    .iter()
-                    .find(|c| c.canal == CanalTransporte::Urgente && !c.somente_renovacao)
-                    .map(|c| (*pk, c.tx_enviar.clone()))
-            })
+        let mut candidatos: Vec<FonteSync> = Vec::new();
+        let mut companions: Vec<([u8; 32], bool)> = Vec::new();
+        let mut senders: HashMap<[u8; 32], mpsc::Sender<Vec<u8>>> = HashMap::new();
+
+        for (&pk, lista) in mapa.iter() {
+            let Some(c) = lista
+                .iter()
+                .find(|c| c.canal == CanalTransporte::Urgente && !c.somente_renovacao)
+            else {
+                continue;
+            };
+            let rota_lan = c.rota == "lan";
+            let rtt_ms = if rota_lan { 1 } else { 20 };
+            senders.insert(pk, c.tx_enviar.clone());
+            if c.papel == PapelDispositivo::Companion {
+                companions.push((pk, rota_lan));
+            } else {
+                candidatos.push(FonteSync {
+                    device_pub: pk,
+                    papel: c.papel,
+                    rota_lan,
+                    rtt_ms,
+                });
+            }
+        }
+
+        let mut ordenados: Vec<([u8; 32], mpsc::Sender<Vec<u8>>)> = ordenar_fontes_sync(&candidatos)
+            .into_iter()
+            .filter_map(|f| senders.remove(&f.device_pub).map(|tx| (f.device_pub, tx)))
+            .collect();
+        companions.sort_by_key(|(pk, rota_lan)| (!*rota_lan, *pk));
+        for (pk, _) in companions {
+            if let Some(tx) = senders.remove(&pk) {
+                ordenados.push((pk, tx));
+            }
+        }
+        ordenados
+    }
+
+    /// Lista canais `Urgente` elegíveis para sincronização do **Cofre** em ordem determinística:
+    /// aceita estritamente [`PapelDispositivo::Par`] via [`ordenar_fontes_sync_cofre`].
+    fn listar_canais_urgentes_cofre_normais(&self) -> Vec<([u8; 32], mpsc::Sender<Vec<u8>>)> {
+        let mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut candidatos: Vec<FonteSync> = Vec::new();
+        let mut senders: HashMap<[u8; 32], mpsc::Sender<Vec<u8>>> = HashMap::new();
+
+        for (&pk, lista) in mapa.iter() {
+            let Some(c) = lista
+                .iter()
+                .find(|c| c.canal == CanalTransporte::Urgente && !c.somente_renovacao)
+            else {
+                continue;
+            };
+            let rota_lan = c.rota == "lan";
+            let rtt_ms = if rota_lan { 1 } else { 20 };
+            senders.insert(pk, c.tx_enviar.clone());
+            candidatos.push(FonteSync {
+                device_pub: pk,
+                papel: c.papel,
+                rota_lan,
+                rtt_ms,
+            });
+        }
+
+        ordenar_fontes_sync_cofre(&candidatos)
+            .into_iter()
+            .filter_map(|f| senders.remove(&f.device_pub).map(|tx| (f.device_pub, tx)))
             .collect()
     }
 
@@ -5665,6 +5952,50 @@ impl RedeGerente {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&(*par_pub, bancada_id.to_string()));
+    }
+
+    fn limpar_cofre_em_voo(&self, par_pub: &[u8; 32], bancada_id: &str) {
+        self.cofre_seq_em_voo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(*par_pub, bancada_id.to_string()));
+    }
+
+    async fn enviar_watermarks_cofre_para_par(
+        self: &Arc<Self>,
+        par_pub: [u8; 32],
+        tx_out: &mpsc::Sender<Vec<u8>>,
+        filtro_bancada: Option<String>,
+    ) {
+        let g = Arc::clone(self);
+        let Ok(Ok(pedidos)) = tokio::task::spawn_blocking(move || {
+            g.montar_watermarks_cofre_pedidos_para_par_sync(par_pub, filtro_bancada.as_deref())
+        })
+        .await
+        else {
+            return;
+        };
+        for msg in pedidos {
+            let bid_opt = match &msg {
+                MensagemP1::CofreWatermarksPedido { bancada_id, .. } => Some(bancada_id.clone()),
+                _ => None,
+            };
+            if let Some(ref bid) = bid_opt {
+                self.cofre_watermarks_pedidos_em_aberto
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((par_pub, bid.clone()));
+            }
+            if let Ok(bytes) = serde_json::to_vec(&msg)
+                && tx_out.send(bytes).await.is_err()
+                && let Some(bid) = bid_opt
+            {
+                self.cofre_watermarks_pedidos_em_aberto
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&(par_pub, bid));
+            }
+        }
     }
 
     /// Trata um quadro [`MensagemP1`] recebido no `canal_urgente`.
@@ -5761,8 +6092,10 @@ impl RedeGerente {
                         }
                         if !ef.res.rebase_disjunto_vencedor_local {
                             // Após o catálogo convergir (chaves e bancadas conciliadas), inicia
-                            // troca de watermarks P1 para todas as bancadas sincronizáveis com este par.
+                            // troca de watermarks P1 e de Cofre para todas as bancadas sincronizáveis.
                             self.enviar_watermarks_para_par(par_pub, tx_out, None).await;
+                            self.enviar_watermarks_cofre_para_par(par_pub, tx_out, None)
+                                .await;
                         }
                         false
                     }
@@ -6007,6 +6340,190 @@ impl RedeGerente {
                 }));
                 false
             }
+
+            MensagemP1::CofreWatermarksPedido {
+                bancada_id,
+                meu_ultimo_hlc,
+                poda_epoca,
+                poda_cutoff_hlc,
+                encarnacao_id,
+                ..
+            } => {
+                let g = Arc::clone(self);
+                match tokio::task::spawn_blocking(move || {
+                    g.tratar_cofre_watermarks_pedido_sync(
+                        par_pub,
+                        &bancada_id,
+                        &meu_ultimo_hlc,
+                        poda_epoca,
+                        &poda_cutoff_hlc,
+                        &encarnacao_id,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(Some(res_wm))) => {
+                        if let Ok(bytes) = serde_json::to_vec(&res_wm.resposta) {
+                            let _ = tx_out.send(bytes).await;
+                        }
+                        if let Some(pedido_rev) = res_wm.pedido_reverso
+                            && let Ok(bytes) = serde_json::to_vec(&pedido_rev)
+                            && tx_out.send(bytes).await.is_err()
+                            && let MensagemP1::CofreWatermarksPedido { bancada_id, .. } = pedido_rev
+                        {
+                            self.cofre_watermarks_pedidos_em_aberto
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&(par_pub, bancada_id));
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => {
+                        let derrubar = matches!(e, ErroRede::DispositivoRevogado(_));
+                        if let Ok(b) = serde_json::to_vec(&MensagemControleRede::ErroControle {
+                            mensagem: e.to_string(),
+                        }) {
+                            let _ = tx_out.send(b).await;
+                        }
+                        return derrubar;
+                    }
+                    Err(_) => {}
+                }
+                false
+            }
+
+            MensagemP1::CofreWatermarksResposta {
+                bancada_id,
+                seq_alvo_congelado,
+                ultimo_seq_que_tenho_de_ti,
+                poda_epoca,
+                poda_cutoff_hlc,
+                precisa_rebase,
+                cofre_ausente,
+                encarnacao_id,
+            } => {
+                let g = Arc::clone(self);
+                match tokio::task::spawn_blocking(move || {
+                    g.tratar_cofre_watermarks_resposta_sync(
+                        par_pub,
+                        &bancada_id,
+                        seq_alvo_congelado,
+                        ultimo_seq_que_tenho_de_ti,
+                        poda_epoca,
+                        &poda_cutoff_hlc,
+                        precisa_rebase,
+                        cofre_ausente,
+                        &encarnacao_id,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(Some(lote))) => {
+                        let bid_lote = lote.bancada_id.clone();
+                        if let Ok(bytes) = serde_json::to_vec(&MensagemP1::from(lote))
+                            && tx_out.send(bytes).await.is_err()
+                        {
+                            self.limpar_cofre_em_voo(&par_pub, &bid_lote);
+                        }
+                        false
+                    }
+                    Ok(Ok(None)) => false,
+                    Ok(Err(e)) => {
+                        let derrubar = matches!(e, ErroRede::DispositivoRevogado(_));
+                        if let Ok(b) = serde_json::to_vec(&MensagemControleRede::ErroControle {
+                            mensagem: e.to_string(),
+                        }) {
+                            let _ = tx_out.send(b).await;
+                        }
+                        derrubar
+                    }
+                    Err(_) => false,
+                }
+            }
+
+            MensagemP1::CofreOpsLote {
+                bancada_id,
+                chave_versao,
+                seq_inicio,
+                seq_fim,
+                mais_disponiveis,
+                ops,
+            } => {
+                let lote = LoteCofre {
+                    bancada_id,
+                    chave_versao,
+                    seq_inicio,
+                    seq_fim,
+                    mais_disponiveis,
+                    ops,
+                };
+                let g = Arc::clone(self);
+                match tokio::task::spawn_blocking(move || {
+                    g.tratar_cofre_ops_lote_sync(par_pub, lote)
+                })
+                .await
+                {
+                    Ok(Ok(ef)) => {
+                        let ack = MensagemP1::CofreAck {
+                            bancada_id: ef.bancada_id.clone(),
+                            ate_seq: ef.ate_seq,
+                            ultimo_hlc: ef.ultimo_hlc,
+                            aplicadas: ef.aplicadas,
+                        };
+                        if let Ok(bytes) = serde_json::to_vec(&ack) {
+                            let _ = tx_out.send(bytes).await;
+                        }
+                        if ef.aplicadas > 0 {
+                            self.notificar_cofre_para_relay(&ef.bancada_id, par_pub);
+                        }
+                        false
+                    }
+                    Ok(Err(e)) => {
+                        let derrubar = matches!(e, ErroRede::DispositivoRevogado(_));
+                        if let Ok(b) = serde_json::to_vec(&MensagemControleRede::ErroControle {
+                            mensagem: e.to_string(),
+                        }) {
+                            let _ = tx_out.send(b).await;
+                        }
+                        derrubar
+                    }
+                    Err(_) => false,
+                }
+            }
+
+            MensagemP1::CofreAck {
+                bancada_id,
+                ate_seq,
+                ..
+            } => {
+                let g = Arc::clone(self);
+                match tokio::task::spawn_blocking(move || {
+                    g.tratar_cofre_ack_sync(par_pub, &bancada_id, ate_seq)
+                })
+                .await
+                {
+                    Ok(Ok(Some(proximo_lote))) => {
+                        let bid_lote = proximo_lote.bancada_id.clone();
+                        if let Ok(bytes) = serde_json::to_vec(&MensagemP1::from(proximo_lote))
+                            && tx_out.send(bytes).await.is_err()
+                        {
+                            self.limpar_cofre_em_voo(&par_pub, &bid_lote);
+                        }
+                        false
+                    }
+                    Ok(Ok(None)) => false,
+                    Ok(Err(e)) => {
+                        let derrubar = matches!(e, ErroRede::DispositivoRevogado(_));
+                        if let Ok(b) = serde_json::to_vec(&MensagemControleRede::ErroControle {
+                            mensagem: e.to_string(),
+                        }) {
+                            let _ = tx_out.send(b).await;
+                        }
+                        derrubar
+                    }
+                    Err(_) => false,
+                }
+            }
         }
     }
 
@@ -6067,6 +6584,40 @@ impl RedeGerente {
             // ordenado para que o par estabeleça a fronteira ou responda `bancada_ausente = true`.
             if mudou {
                 self.enviar_watermarks_para_par(par_pub, &tx, None).await;
+                self.enviar_watermarks_cofre_para_par(par_pub, &tx, None)
+                    .await;
+            }
+        }
+    }
+
+    async fn processar_push_cofres(
+        self: &Arc<Self>,
+        filtro_bancada: Option<&str>,
+        excluir_par: Option<[u8; 32]>,
+    ) {
+        let pares = self.listar_canais_urgentes_cofre_normais();
+        let filtro_owned = filtro_bancada.map(str::to_string);
+        for (par_pub, tx) in pares {
+            if excluir_par == Some(par_pub) {
+                continue;
+            }
+            let g = Arc::clone(self);
+            let f_clone = filtro_owned.clone();
+            let Ok(Ok(lotes)) = tokio::task::spawn_blocking(move || {
+                g.coletar_lotes_push_cofre_para_par_sync(par_pub, f_clone.as_deref())
+            })
+            .await
+            else {
+                continue;
+            };
+            for lote in lotes {
+                let bid_lote = lote.bancada_id.clone();
+                if let Ok(bytes) = serde_json::to_vec(&MensagemP1::from(lote))
+                    && tx.send(bytes).await.is_err()
+                {
+                    self.limpar_cofre_em_voo(&par_pub, &bid_lote);
+                    break;
+                }
             }
         }
     }
@@ -6390,10 +6941,16 @@ impl RedeGerente {
             self.invalidar_cache_seguranca_carga();
         }
 
+        let papel_remetente = estado
+            .dispositivos
+            .get(&par_pub)
+            .map(|r| r.papel)
+            .unwrap_or(PapelDispositivo::Companion);
         let mut res = match aplicar_payload_catalogo_sync(
             &mut cat,
             &mut anel,
             &payload,
+            papel_remetente,
             agora_unix_secs(),
         ) {
             Ok(r) => r,
@@ -6753,6 +7310,48 @@ impl RedeGerente {
                 "evento": "conflito_bancada",
                 "quantidade": conc.conflitos_detectados.len(),
             }));
+        }
+
+        // Preferências globais vencedoras (allowlist anti-RCE): valida cada campo antes de tocar
+        // no `Config`, aplica sob `write()` lock em `Estado.cfg`, salva atomicamente via
+        // `bancada::salvar_em`, solta o lock, reavalia orquestrador fora do lock e emite WS.
+        if !res.preferencias_atualizadas.is_empty() {
+            let (cfg_arc, caminho_cfg) = self.estado_cfg_atual();
+            let (aplicadas, orq_mudou, prefs_finais, bancadas_caminhos) = {
+                let mut cfg_guard = cfg_arc.write().unwrap_or_else(|e| e.into_inner());
+                let (aplicadas, orq_mudou) = aplicar_preferencias_globais_validadas(
+                    &mut cfg_guard.preferencias,
+                    &res.preferencias_atualizadas,
+                    &self.pasta_atelier,
+                );
+                if aplicadas > 0 {
+                    if let Err(e) = bancada::salvar_em(&caminho_cfg, &cfg_guard) {
+                        eprintln!(
+                            "atelier: falha salvando preferências globais sincronizadas: {e}"
+                        );
+                    }
+                    let prefs_clone = cfg_guard.preferencias.clone();
+                    let cams: Vec<String> = cfg_guard
+                        .bancadas
+                        .iter()
+                        .map(|b| b.caminho.clone())
+                        .collect();
+                    (aplicadas, orq_mudou, Some(prefs_clone), cams)
+                } else {
+                    (0, false, None, Vec::new())
+                }
+            };
+            if orq_mudou {
+                crate::conversa::orquestra::reavaliar(&bancadas_caminhos);
+            }
+            if aplicadas > 0
+                && let Some(prefs_ws) = prefs_finais
+            {
+                self.emitir_tela(json!({
+                    "acao": "preferencias",
+                    "preferencias": prefs_ws,
+                }));
+            }
         }
 
         Ok(EfeitoCatalogoSync {
@@ -7494,6 +8093,575 @@ impl RedeGerente {
                 let kb = anel.k_bancada_versao(bancada_id, v_relay)?;
                 Some((autor_pub, v_relay, ChaveSimetrica::de_bytes(*kb)))
             },
+        )?;
+        if let Some(lote) = prox {
+            reserva.confirmar(lote.seq_fim);
+            Ok(Some(lote))
+        } else {
+            Ok(None)
+        }
+    }
+
+    // ---------- Motor de Sync do Cofre no `canal_urgente` (Fatia 6 Passo 4, §5.6) ----------
+
+    fn montar_watermarks_cofre_pedidos_para_par_sync(
+        &self,
+        par_pub: [u8; 32],
+        filtro_bancada: Option<&str>,
+    ) -> ResRede<Vec<MensagemP1>> {
+        let caminho_cat = self.caminho_catalogo();
+        if !caminho_cat.exists() {
+            return Ok(Vec::new());
+        }
+        let cat = CatalogoDono::abrir(&caminho_cat)?;
+        let Some(identidade) = cat.obter_identidade()? else {
+            return Ok(Vec::new());
+        };
+        let Some(anel) = self.chaveiro.carregar_anel(&identidade.dono_id)? else {
+            return Ok(Vec::new());
+        };
+        let estado = cat.reconstruir_estado_atual()?;
+        let proprio_pub = anel.device_ed25519_pub();
+        if exigir_par_ativo_cofre(&cat, &estado, &proprio_pub, &par_pub).is_err() {
+            return Ok(Vec::new());
+        }
+
+        let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
+            .map_err(|e| ErroRede::Io(e.to_string()))?;
+        let bancadas_cfg = {
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            cfg.bancadas.clone()
+        };
+
+        let mut pedidos = Vec::new();
+        for b in &bancadas_cfg {
+            let Some(bid) = ler_bancada_id_existente(&b.caminho) else {
+                continue;
+            };
+            if anel.k_cofre_sync_vigente(&bid).is_none() {
+                continue;
+            }
+            if let Some(f) = filtro_bancada
+                && f != bid
+                && !bancada::mesmo_caminho(&b.caminho, f)
+            {
+                continue;
+            }
+            let arq_cofre = Path::new(&b.caminho).join(crate::cofre::ARQUIVO);
+            if arq_cofre.exists() {
+                let Ok(conn) = crate::cofre::abrir_com_device(&b.caminho, &dev) else {
+                    continue;
+                };
+                let _ = crate::cofre::semear_ops_cofre_iniciais_com_device(&conn, &dev);
+                let Ok(meta) = crate::cofre::ler_meta_cofre(&conn) else {
+                    continue;
+                };
+                let max_seq = crate::cofre::max_seq_cofre(&conn).unwrap_or(0);
+                pedidos.push(MensagemP1::CofreWatermarksPedido {
+                    bancada_id: bid,
+                    meu_max_seq_local: max_seq,
+                    meu_ultimo_hlc: meta.ultimo_hlc,
+                    poda_epoca: meta.poda_epoca,
+                    poda_cutoff_hlc: meta.poda_cutoff_hlc,
+                    encarnacao_id: meta.encarnacao_id,
+                });
+            } else {
+                // Bootstrap sem `cofre.db` prévio: anuncia estado vazio sem criar arquivo no disco.
+                pedidos.push(MensagemP1::CofreWatermarksPedido {
+                    bancada_id: bid,
+                    meu_max_seq_local: 0,
+                    meu_ultimo_hlc: String::new(),
+                    poda_epoca: 0,
+                    poda_cutoff_hlc: String::new(),
+                    encarnacao_id: String::new(),
+                });
+            }
+        }
+        Ok(pedidos)
+    }
+
+    fn tratar_cofre_watermarks_pedido_sync(
+        &self,
+        par_pub: [u8; 32],
+        bancada_id: &str,
+        meu_ultimo_hlc_rem: &str,
+        poda_epoca_rem: i64,
+        _poda_cutoff_rem: &str,
+        encarnacao_id_rem: &str,
+    ) -> ResRede<Option<RespostaWatermarksPedido>> {
+        let cat = CatalogoDono::abrir(&self.caminho_catalogo())?;
+        let Some(identidade) = cat.obter_identidade()? else {
+            return Ok(None);
+        };
+        let Some(anel) = self.chaveiro.carregar_anel(&identidade.dono_id)? else {
+            return Ok(None);
+        };
+        let estado = cat.reconstruir_estado_atual()?;
+        let proprio_pub = anel.device_ed25519_pub();
+        let reg_par = exigir_par_ativo_cofre(&cat, &estado, &proprio_pub, &par_pub)?;
+
+        let resposta_ausente = || {
+            Ok(Some(RespostaWatermarksPedido {
+                resposta: MensagemP1::CofreWatermarksResposta {
+                    bancada_id: bancada_id.to_string(),
+                    seq_alvo_congelado: 0,
+                    ultimo_seq_que_tenho_de_ti: 0,
+                    poda_epoca: 0,
+                    poda_cutoff_hlc: String::new(),
+                    precisa_rebase: false,
+                    cofre_ausente: true,
+                    encarnacao_id: String::new(),
+                },
+                pedido_reverso: None,
+            }))
+        };
+
+        if anel.k_cofre_sync_vigente(bancada_id).is_none() {
+            return resposta_ausente();
+        }
+        let Some(caminho_banc) = self.localizar_caminho_bancada_por_id(bancada_id) else {
+            return resposta_ausente();
+        };
+        let arq_cofre = Path::new(&caminho_banc).join(crate::cofre::ARQUIVO);
+        if !arq_cofre.exists() {
+            // Bootstrap sem `cofre.db` prévio: responde `cofre_ausente: true` sem criar arquivo vazio.
+            return resposta_ausente();
+        }
+
+        let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
+            .map_err(|e| ErroRede::Io(e.to_string()))?;
+        let conn = crate::cofre::abrir_com_device(&caminho_banc, &dev)?;
+        let _ = crate::cofre::semear_ops_cofre_iniciais_com_device(&conn, &dev);
+
+        let resetou_enc = crate::cofre::verificar_e_atualizar_encarnacao_peer_cofre(
+            &conn,
+            &reg_par.device_id,
+            encarnacao_id_rem,
+        )?;
+        if resetou_enc {
+            self.limpar_cofre_em_voo(&par_pub, bancada_id);
+        }
+
+        let meta = crate::cofre::ler_meta_cofre(&conn)?;
+        let wm = crate::cofre::ler_watermark_cofre(&conn, &reg_par.device_id)?;
+        let ultimo_enviado = crate::cofre::ler_ultimo_seq_enviado_cofre(&conn, &reg_par.device_id)?;
+        let seq_alvo_congelado = crate::cofre::max_seq_cofre_para_peer(&conn, &reg_par.device_id)?;
+        let meu_max_seq_local = crate::cofre::max_seq_cofre(&conn)?;
+
+        let precisa_rebase = RastreadorFronteiraP1::precisa_rebase(
+            meta.poda_epoca,
+            &meta.poda_cutoff_hlc,
+            poda_epoca_rem,
+            meu_ultimo_hlc_rem,
+        );
+
+        let resposta = MensagemP1::CofreWatermarksResposta {
+            bancada_id: bancada_id.to_string(),
+            seq_alvo_congelado,
+            ultimo_seq_que_tenho_de_ti: wm.ultimo_seq_recebido,
+            poda_epoca: meta.poda_epoca,
+            poda_cutoff_hlc: meta.poda_cutoff_hlc.clone(),
+            precisa_rebase,
+            cofre_ausente: false,
+            encarnacao_id: meta.encarnacao_id.clone(),
+        };
+
+        let chave_par = (par_pub, bancada_id.to_string());
+        let tem_em_voo = self
+            .cofre_seq_em_voo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&chave_par);
+        let par_sem_cofre = encarnacao_id_rem.trim().is_empty();
+        let precisa_enviar_para_par =
+            seq_alvo_congelado > ultimo_enviado || (par_sem_cofre && seq_alvo_congelado > 0);
+        let enviar_reverso = if precisa_enviar_para_par && !tem_em_voo {
+            self.cofre_watermarks_pedidos_em_aberto
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(chave_par)
+        } else {
+            false
+        };
+
+        let pedido_reverso = enviar_reverso.then(|| MensagemP1::CofreWatermarksPedido {
+            bancada_id: bancada_id.to_string(),
+            meu_max_seq_local,
+            meu_ultimo_hlc: meta.ultimo_hlc,
+            poda_epoca: meta.poda_epoca,
+            poda_cutoff_hlc: meta.poda_cutoff_hlc,
+            encarnacao_id: meta.encarnacao_id,
+        });
+
+        Ok(Some(RespostaWatermarksPedido {
+            resposta,
+            pedido_reverso,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tratar_cofre_watermarks_resposta_sync(
+        &self,
+        par_pub: [u8; 32],
+        bancada_id: &str,
+        _seq_alvo_congelado: i64,
+        ultimo_seq_que_tenho_de_ti: i64,
+        _poda_epoca_rem: i64,
+        _poda_cutoff_rem: &str,
+        _precisa_rebase_rem: bool,
+        cofre_ausente: bool,
+        encarnacao_id_rem: &str,
+    ) -> ResRede<Option<LoteCofre>> {
+        self.cofre_watermarks_pedidos_em_aberto
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(par_pub, bancada_id.to_string()));
+
+        let cat = CatalogoDono::abrir(&self.caminho_catalogo())?;
+        let Some(identidade) = cat.obter_identidade()? else {
+            return Ok(None);
+        };
+        let Some(anel) = self.chaveiro.carregar_anel(&identidade.dono_id)? else {
+            return Ok(None);
+        };
+        let estado = cat.reconstruir_estado_atual()?;
+        let proprio_pub = anel.device_ed25519_pub();
+        let reg_par = exigir_par_ativo_cofre(&cat, &estado, &proprio_pub, &par_pub)?;
+
+        if anel.k_cofre_sync_vigente(bancada_id).is_none() {
+            return Ok(None);
+        }
+        let Some(caminho_banc) = self.localizar_caminho_bancada_por_id(bancada_id) else {
+            return Ok(None);
+        };
+        let arq_cofre = Path::new(&caminho_banc).join(crate::cofre::ARQUIVO);
+        if !arq_cofre.exists() {
+            return Ok(None);
+        }
+
+        let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
+            .map_err(|e| ErroRede::Io(e.to_string()))?;
+        let conn = crate::cofre::abrir_com_device(&caminho_banc, &dev)?;
+        let _ = crate::cofre::semear_ops_cofre_iniciais_com_device(&conn, &dev);
+
+        let desde_seq = if cofre_ausente {
+            // Par ainda não possui `cofre.db`: bootstrap completo desde `seq 0`.
+            self.limpar_cofre_em_voo(&par_pub, bancada_id);
+            0
+        } else {
+            let resetou_enc = crate::cofre::verificar_e_atualizar_encarnacao_peer_cofre(
+                &conn,
+                &reg_par.device_id,
+                encarnacao_id_rem,
+            )?;
+            if resetou_enc {
+                self.limpar_cofre_em_voo(&par_pub, bancada_id);
+                0
+            } else {
+                let ultimo_env =
+                    crate::cofre::ler_ultimo_seq_enviado_cofre(&conn, &reg_par.device_id)?;
+                if ultimo_seq_que_tenho_de_ti > ultimo_env {
+                    let _ = crate::cofre::registrar_ultimo_seq_enviado_cofre(
+                        &conn,
+                        &reg_par.device_id,
+                        ultimo_seq_que_tenho_de_ti,
+                    );
+                }
+                ultimo_seq_que_tenho_de_ti.max(0)
+            }
+        };
+
+        let Some(reserva) = ReservaEmVoo::tentar_reservar(
+            &self.cofre_seq_em_voo,
+            par_pub,
+            bancada_id,
+            desde_seq,
+        ) else {
+            return Ok(None);
+        };
+
+        let sk = SigningKey::from_bytes(&anel.device_ed25519_priv);
+        let lote_opt = ler_lote_cofre_para_peer(
+            &conn,
+            bancada_id,
+            &par_pub,
+            &reg_par.device_id,
+            desde_seq,
+            &anel,
+            &estado,
+            &dev.device_id,
+            &identidade.dono_id,
+            &sk,
+        )?;
+        if let Some(lote) = lote_opt {
+            reserva.confirmar(lote.seq_fim);
+            Ok(Some(lote))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn coletar_lotes_push_cofre_para_par_sync(
+        &self,
+        par_pub: [u8; 32],
+        filtro_bancada: Option<&str>,
+    ) -> ResRede<Vec<LoteCofre>> {
+        let caminho_cat = self.caminho_catalogo();
+        if !caminho_cat.exists() {
+            return Ok(Vec::new());
+        }
+        let cat = CatalogoDono::abrir(&caminho_cat)?;
+        let Some(identidade) = cat.obter_identidade()? else {
+            return Ok(Vec::new());
+        };
+        let Some(anel) = self.chaveiro.carregar_anel(&identidade.dono_id)? else {
+            return Ok(Vec::new());
+        };
+        let estado = cat.reconstruir_estado_atual()?;
+        let proprio_pub = anel.device_ed25519_pub();
+        let Ok(reg_par) = exigir_par_ativo_cofre(&cat, &estado, &proprio_pub, &par_pub) else {
+            return Ok(Vec::new());
+        };
+
+        let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
+            .map_err(|e| ErroRede::Io(e.to_string()))?;
+        let sk = SigningKey::from_bytes(&anel.device_ed25519_priv);
+        let bancadas_cfg = {
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            cfg.bancadas.clone()
+        };
+
+        let mut lotes = Vec::new();
+        for b in &bancadas_cfg {
+            let Some(bid) = ler_bancada_id_existente(&b.caminho) else {
+                continue;
+            };
+            if anel.k_cofre_sync_vigente(&bid).is_none() {
+                continue;
+            }
+            if let Some(f) = filtro_bancada
+                && f != bid
+                && !bancada::mesmo_caminho(&b.caminho, f)
+            {
+                continue;
+            }
+            let arq_cofre = Path::new(&b.caminho).join(crate::cofre::ARQUIVO);
+            if !arq_cofre.exists() {
+                continue;
+            }
+            let Ok(conn) = crate::cofre::abrir_com_device(&b.caminho, &dev) else {
+                continue;
+            };
+            let _ = crate::cofre::semear_ops_cofre_iniciais_com_device(&conn, &dev);
+            let ultimo_env = crate::cofre::ler_ultimo_seq_enviado_cofre(&conn, &reg_par.device_id)
+                .unwrap_or(0);
+            let Some(reserva) = ReservaEmVoo::tentar_reservar(
+                &self.cofre_seq_em_voo,
+                par_pub,
+                &bid,
+                ultimo_env,
+            ) else {
+                continue;
+            };
+            if let Ok(Some(lote)) = ler_lote_cofre_para_peer(
+                &conn,
+                &bid,
+                &par_pub,
+                &reg_par.device_id,
+                ultimo_env,
+                &anel,
+                &estado,
+                &dev.device_id,
+                &identidade.dono_id,
+                &sk,
+            ) {
+                reserva.confirmar(lote.seq_fim);
+                lotes.push(lote);
+            }
+        }
+        Ok(lotes)
+    }
+
+    fn tratar_cofre_ops_lote_sync(
+        &self,
+        par_pub: [u8; 32],
+        lote: LoteCofre,
+    ) -> ResRede<EfeitoCofreLoteRemoto> {
+        validar_limites_lote_cofre(&lote)?;
+
+        let cat = CatalogoDono::abrir(&self.caminho_catalogo())?;
+        let identidade = cat.obter_identidade()?.ok_or_else(|| {
+            ErroRede::Invalido("identidade_rede ausente ao receber CofreOpsLote".into())
+        })?;
+        let anel = self
+            .chaveiro
+            .carregar_anel(&identidade.dono_id)?
+            .ok_or_else(|| {
+                ErroRede::ChaveiroIndisponivel("anel de chaves ausente no chaveiro".into())
+            })?;
+        let estado = cat.reconstruir_estado_atual()?;
+        let proprio_pub = anel.device_ed25519_pub();
+        let reg_par = exigir_par_ativo_cofre(&cat, &estado, &proprio_pub, &par_pub)?;
+
+        if anel
+            .k_cofre_sync
+            .get(&lote.bancada_id)
+            .is_none_or(|m| m.is_empty())
+        {
+            return Err(ErroRede::Cripto(format!(
+                "K_cofre_sync indisponível no anel local para a bancada '{}'",
+                lote.bancada_id
+            )));
+        }
+
+        let caminho = self
+            .localizar_caminho_bancada_por_id(&lote.bancada_id)
+            .ok_or_else(|| {
+                ErroRede::Invalido(format!(
+                    "bancada '{}' não encontrada no config.toml local",
+                    lote.bancada_id
+                ))
+            })?;
+        let arq_cofre = Path::new(&caminho).join(crate::cofre::ARQUIVO);
+        let agora = agora_ms() as i64;
+
+        // Bootstrap seguro sem criar `cofre.db` vazio:
+        // - Lote vazio sem `cofre.db` prévio apenas confirma watermark sem tocar o disco;
+        // - Lote não vazio pré-valida todas as ops com `K_cofre_sync_vN` ANTES de criar `cofre.db`
+        //   (descartando apenas ops problemáticas de terceiros em relay sem derrubar o par).
+        if !arq_cofre.exists() {
+            if lote.ops.is_empty() {
+                return Ok(EfeitoCofreLoteRemoto {
+                    bancada_id: lote.bancada_id,
+                    ate_seq: lote.seq_fim.max(0),
+                    ultimo_hlc: String::new(),
+                    aplicadas: 0,
+                });
+            }
+            let (ops_validas, _) = validar_lote_cofre_em_memoria(
+                &lote.bancada_id,
+                &par_pub,
+                &reg_par.device_id,
+                &lote,
+                &anel,
+                &estado,
+                &identidade.dono_id,
+                agora,
+            )?;
+            if ops_validas.is_empty() {
+                return Ok(EfeitoCofreLoteRemoto {
+                    bancada_id: lote.bancada_id,
+                    ate_seq: lote.seq_fim.max(0),
+                    ultimo_hlc: String::new(),
+                    aplicadas: 0,
+                });
+            }
+        }
+
+        let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
+            .map_err(|e| ErroRede::Io(e.to_string()))?;
+        let conn = crate::cofre::abrir_com_device(&caminho, &dev)?;
+        let res = aplicar_lote_cofre_remoto(
+            &conn,
+            &lote.bancada_id,
+            &par_pub,
+            &reg_par.device_id,
+            &dev,
+            &lote,
+            &anel,
+            &estado,
+            &identidade.dono_id,
+            agora,
+        )?;
+
+        if res.aplicadas > 0 {
+            self.emitir_tela(json!({
+                "acao": "cofre-mudou",
+                "bancada": chave_da_tela(&caminho),
+            }));
+        }
+
+        Ok(EfeitoCofreLoteRemoto {
+            bancada_id: lote.bancada_id,
+            ate_seq: res.ate_seq,
+            ultimo_hlc: res.ultimo_hlc,
+            aplicadas: res.aplicadas,
+        })
+    }
+
+    fn tratar_cofre_ack_sync(
+        &self,
+        par_pub: [u8; 32],
+        bancada_id: &str,
+        ate_seq: i64,
+    ) -> ResRede<Option<LoteCofre>> {
+        let cat = CatalogoDono::abrir(&self.caminho_catalogo())?;
+        let Some(identidade) = cat.obter_identidade()? else {
+            return Ok(None);
+        };
+        let Some(anel) = self.chaveiro.carregar_anel(&identidade.dono_id)? else {
+            return Ok(None);
+        };
+        let estado = cat.reconstruir_estado_atual()?;
+        let proprio_pub = anel.device_ed25519_pub();
+        let reg_par = exigir_par_ativo_cofre(&cat, &estado, &proprio_pub, &par_pub)?;
+
+        let Some(caminho) = self.localizar_caminho_bancada_por_id(bancada_id) else {
+            return Ok(None);
+        };
+        let arq_cofre = Path::new(&caminho).join(crate::cofre::ARQUIVO);
+        if !arq_cofre.exists() {
+            self.limpar_cofre_em_voo(&par_pub, bancada_id);
+            return Ok(None);
+        }
+
+        let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
+            .map_err(|e| ErroRede::Io(e.to_string()))?;
+        let conn = crate::cofre::abrir_com_device(&caminho, &dev)?;
+        crate::cofre::registrar_ultimo_seq_enviado_cofre(&conn, &reg_par.device_id, ate_seq)?;
+
+        // Libera o lote confirmado em voo e puxa sob demanda apenas o próximo lote (streaming O(1)).
+        {
+            let chave = (par_pub, bancada_id.to_string());
+            let mut mapa = self
+                .cofre_seq_em_voo
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(&em_voo) = mapa.get(&chave)
+                && em_voo >= 0
+                && em_voo <= ate_seq
+            {
+                mapa.remove(&chave);
+            }
+        }
+
+        if anel.k_cofre_sync_vigente(bancada_id).is_none() {
+            return Ok(None);
+        }
+
+        let ultimo_env = crate::cofre::ler_ultimo_seq_enviado_cofre(&conn, &reg_par.device_id)?;
+        let desde_seq = ultimo_env.max(ate_seq).max(0);
+        let Some(reserva) = ReservaEmVoo::tentar_reservar(
+            &self.cofre_seq_em_voo,
+            par_pub,
+            bancada_id,
+            desde_seq,
+        ) else {
+            return Ok(None);
+        };
+
+        let sk = SigningKey::from_bytes(&anel.device_ed25519_priv);
+        let prox = ler_lote_cofre_para_peer(
+            &conn,
+            bancada_id,
+            &par_pub,
+            &reg_par.device_id,
+            desde_seq,
+            &anel,
+            &estado,
+            &dev.device_id,
+            &identidade.dono_id,
+            &sk,
         )?;
         if let Some(lote) = prox {
             reserva.confirmar(lote.seq_fim);
@@ -10347,13 +11515,30 @@ impl RedeGerente {
 
     fn listar_canais_carga_normais(&self) -> Vec<([u8; 32], mpsc::Sender<Vec<u8>>)> {
         let mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
-        mapa.iter()
-            .filter_map(|(&pk, lista)| {
-                lista
-                    .iter()
-                    .find(|c| c.canal == CanalTransporte::Carga && !c.somente_renovacao)
-                    .map(|c| (pk, c.tx_enviar.clone()))
-            })
+        let mut candidatos: Vec<FonteSync> = Vec::new();
+        let mut senders: HashMap<[u8; 32], mpsc::Sender<Vec<u8>>> = HashMap::new();
+
+        for (&pk, lista) in mapa.iter() {
+            let Some(c) = lista
+                .iter()
+                .find(|c| c.canal == CanalTransporte::Carga && !c.somente_renovacao)
+            else {
+                continue;
+            };
+            let rota_lan = c.rota == "lan";
+            let rtt_ms = if rota_lan { 1 } else { 20 };
+            senders.insert(pk, c.tx_enviar.clone());
+            candidatos.push(FonteSync {
+                device_pub: pk,
+                papel: c.papel,
+                rota_lan,
+                rtt_ms,
+            });
+        }
+
+        ordenar_fontes_sync(&candidatos)
+            .into_iter()
+            .filter_map(|f| senders.remove(&f.device_pub).map(|tx| (f.device_pub, tx)))
             .collect()
     }
 
@@ -11363,6 +12548,202 @@ struct EfeitoLoteRemoto {
     bancada_id: String,
     res: super::sync_p1::ResultadoAplicacaoLote,
     fronteira: FronteiraP1,
+}
+
+struct EfeitoCofreLoteRemoto {
+    bancada_id: String,
+    ate_seq: i64,
+    ultimo_hlc: String,
+    aplicadas: u32,
+}
+
+/// Exige que tanto o nó local quanto `par_pub` sejam dispositivos `Par` ativos (não revogados,
+/// não suspensos, nunca `Companion` nem `Librarian`) para operar no sync do cofre.
+fn exigir_par_ativo_cofre<'a>(
+    cat: &CatalogoDono,
+    estado: &'a EstadoConfianca,
+    proprio_pub: &[u8; 32],
+    par_pub: &[u8; 32],
+) -> ResRede<&'a RegistroDispositivo> {
+    if estado
+        .dispositivos
+        .get(proprio_pub)
+        .is_none_or(|r| r.papel != PapelDispositivo::Par || r.status != EstadoDispositivo::Ativo)
+    {
+        return Err(ErroRede::NaoAutorizado(
+            "dispositivo local não autorizado a sincronizar o cofre".into(),
+        ));
+    }
+    if estado.revogados.contains(par_pub) {
+        return Err(ErroRede::DispositivoRevogado(
+            "dispositivo revogado não pode sincronizar o cofre".into(),
+        ));
+    }
+    if cat.esta_suspenso(par_pub)? {
+        return Err(ErroRede::NaoAutorizado(
+            "dispositivo suspenso não pode sincronizar o cofre".into(),
+        ));
+    }
+    let reg = estado.dispositivos.get(par_pub).ok_or_else(|| {
+        ErroRede::NaoAutorizado("dispositivo não consta no log assinado para o cofre".into())
+    })?;
+    if reg.papel != PapelDispositivo::Par {
+        return Err(ErroRede::NaoAutorizado(format!(
+            "dispositivo com papel '{}' não tem permissão para sincronizar o cofre",
+            reg.papel.as_str()
+        )));
+    }
+    match reg.status {
+        EstadoDispositivo::Ativo => Ok(reg),
+        EstadoDispositivo::Revogado => Err(ErroRede::DispositivoRevogado(
+            "dispositivo revogado não pode sincronizar o cofre".into(),
+        )),
+        EstadoDispositivo::Aposentado => Err(ErroRede::NaoAutorizado(
+            "dispositivo aposentado não pode sincronizar o cofre".into(),
+        )),
+        EstadoDispositivo::Suspenso => Err(ErroRede::NaoAutorizado(
+            "dispositivo suspenso não pode sincronizar o cofre".into(),
+        )),
+    }
+}
+
+/// Extrai estritamente os 9 campos da allowlist global de [`bancada::Preferencias`] em JSON.
+///
+/// Nunca serializa `zoom`, `janela`, `captura`, `backup`, `lixeira`, `telemetria`, `rede` ou
+/// `agentes` (anti-RCE cross-device).
+pub(crate) fn extrair_preferencias_globais_allowlist(
+    prefs: &bancada::Preferencias,
+) -> ResRede<Vec<(&'static str, String)>> {
+    fn ser<T: Serialize>(v: &T) -> ResRede<String> {
+        serde_json::to_string(v).map_err(|e| {
+            ErroRede::FormatoInvalido(format!("erro serializando preferência global: {e}"))
+        })
+    }
+    Ok(vec![
+        ("tema", ser(&prefs.tema)?),
+        ("idioma", ser(&prefs.idioma)?),
+        ("painel_padrao", ser(&prefs.painel_padrao)?),
+        ("conversa_agente", ser(&prefs.conversa_agente)?),
+        ("editor", ser(&prefs.editor)?),
+        ("atalhos", ser(&prefs.atalhos)?),
+        ("graficos", ser(&prefs.graficos)?),
+        ("orquestrador", ser(&prefs.orquestrador)?),
+        ("atualizacao", ser(&prefs.atualizacao)?),
+    ])
+}
+
+/// Valida e aplica somente campos da allowlist global em `prefs` sem nunca tocar em campos locais.
+///
+/// Valores JSON malformados ou chaves fora da allowlist são ignorados com segurança sem corromper
+/// o `config.toml`. Retorna `(quantidade_aplicada, orquestrador_mudou)`.
+pub(crate) fn aplicar_preferencias_globais_validadas(
+    prefs: &mut bancada::Preferencias,
+    entradas: &[PreferenciaGlobalSync],
+    pasta_atelier: &Path,
+) -> (usize, bool) {
+    const MAX_ATRASO_EDITOR_MS: u32 = 60_000;
+    const MAX_DIRETIVAS_ORQUESTRADOR: usize = 32_768;
+
+    let mut aplicadas = 0usize;
+    let mut orquestrador_mudou = false;
+
+    for e in entradas {
+        match e.chave.as_str() {
+            "tema" => {
+                if let Ok(v) = serde_json::from_str::<String>(&e.valor_json)
+                    && crate::temas::existe_em(pasta_atelier, &v)
+                    && prefs.tema != v
+                {
+                    prefs.tema = v;
+                    aplicadas += 1;
+                }
+            }
+            "idioma" => {
+                if let Ok(v) = serde_json::from_str::<String>(&e.valor_json)
+                    && !v.trim().is_empty()
+                    && prefs.idioma != v
+                {
+                    prefs.idioma = v;
+                    aplicadas += 1;
+                }
+            }
+            "painel_padrao" => {
+                if let Ok(v) = serde_json::from_str::<String>(&e.valor_json)
+                    && prefs.painel_padrao != v
+                {
+                    prefs.painel_padrao = v;
+                    aplicadas += 1;
+                }
+            }
+            "conversa_agente" => {
+                if let Ok(v) = serde_json::from_str::<String>(&e.valor_json)
+                    && !v.trim().is_empty()
+                    && prefs.conversa_agente != v
+                {
+                    prefs.conversa_agente = v;
+                    aplicadas += 1;
+                }
+            }
+            "editor" => {
+                if let Ok(v) = serde_json::from_str::<bancada::EditorArquivos>(&e.valor_json)
+                    && matches!(v.auto_salvar.as_str(), "desligado" | "atraso" | "foco")
+                    && v.atraso_ms <= MAX_ATRASO_EDITOR_MS
+                    && serde_json::to_value(&prefs.editor).ok() != serde_json::to_value(&v).ok()
+                {
+                    prefs.editor = v;
+                    aplicadas += 1;
+                }
+            }
+            "atalhos" => {
+                if let Ok(v) = serde_json::from_str::<BTreeMap<String, String>>(&e.valor_json)
+                    && prefs.atalhos != v
+                {
+                    prefs.atalhos = v;
+                    aplicadas += 1;
+                }
+            }
+            "graficos" => {
+                if let Ok(v) = serde_json::from_str::<bancada::Graficos>(&e.valor_json)
+                    && serde_json::to_value(&prefs.graficos).ok() != serde_json::to_value(&v).ok()
+                {
+                    prefs.graficos = v;
+                    aplicadas += 1;
+                }
+            }
+            "orquestrador" => {
+                if let Ok(v) = serde_json::from_str::<bancada::Orquestrador>(&e.valor_json)
+                    && v.juntas.is_none_or(|j| (1..=16).contains(&j))
+                    && v.diretivas.len() <= MAX_DIRETIVAS_ORQUESTRADOR
+                    && v.diretivas
+                        .iter()
+                        .map(|(k, val)| k.len().saturating_add(val.len()))
+                        .sum::<usize>()
+                        <= MAX_DIRETIVAS_ORQUESTRADOR
+                    && serde_json::to_value(&prefs.orquestrador).ok()
+                        != serde_json::to_value(&v).ok()
+                {
+                    prefs.orquestrador = v;
+                    aplicadas += 1;
+                    orquestrador_mudou = true;
+                }
+            }
+            "atualizacao" => {
+                if let Ok(v) = serde_json::from_str::<bancada::Atualizacao>(&e.valor_json)
+                    && serde_json::to_value(&prefs.atualizacao).ok()
+                        != serde_json::to_value(&v).ok()
+                {
+                    prefs.atualizacao = v;
+                    aplicadas += 1;
+                }
+            }
+            _ => {
+                // Allowlist estrita anti-RCE: ignora qualquer chave fora das 9 permitidas
+                // (`zoom`, `janela`, `captura`, `backup`, `lixeira`, `telemetria`, `rede`, `agentes`).
+            }
+        }
+    }
+
+    (aplicadas, orquestrador_mudou)
 }
 
 fn calcular_arquivos_baixando_conversa(
@@ -13059,5 +14440,319 @@ mod testes {
         );
 
         gerente.pausar_rede().await.unwrap();
+    }
+
+    #[test]
+    fn preferencias_globais_allowlist_anti_rce_e_ignora_malformado() {
+        let mut prefs = bancada::Preferencias::default();
+        prefs.zoom = 135;
+        prefs.rede.estado = "ativa".into();
+        prefs.agentes.insert(
+            "claude-code".into(),
+            bancada::UsoAgente {
+                exec: Some("claude -p {prompt}".into()),
+                ..Default::default()
+            },
+        );
+
+        let extraidas = extrair_preferencias_globais_allowlist(&prefs).unwrap();
+        let chaves: Vec<&str> = extraidas.iter().map(|(k, _)| *k).collect();
+        assert_eq!(chaves, super::super::catalogo::CHAVES_PREFERENCIAS_GLOBAIS);
+        for proibida in [
+            "zoom",
+            "janela",
+            "captura",
+            "backup",
+            "lixeira",
+            "telemetria",
+            "rede",
+            "agentes",
+        ] {
+            assert!(!chaves.contains(&proibida), "chave proibida vazou: {proibida}");
+        }
+
+        let tmp_temas = PastaTemp::nova("prefs-val");
+        let (aplicadas, orq_mudou) = aplicar_preferencias_globais_validadas(
+            &mut prefs,
+            &[
+                PreferenciaGlobalSync {
+                    chave: "tema".into(),
+                    valor_json: r#""dracula""#.into(),
+                    hlc: "00000001-0000-dev-b".into(),
+                    device_id: "dev-b".into(),
+                },
+                PreferenciaGlobalSync {
+                    chave: "orquestrador".into(),
+                    valor_json: r#"{"escolhe":"mix","ligado":true,"vetados":[],"diretivas":{}}"#
+                        .into(),
+                    hlc: "00000001-0001-dev-b".into(),
+                    device_id: "dev-b".into(),
+                },
+                // Tema inexistente e path traversal: devem ser ignorados!
+                PreferenciaGlobalSync {
+                    chave: "tema".into(),
+                    valor_json: r#""tema-inexistente-xyz""#.into(),
+                    hlc: "00000001-0001-dev-c".into(),
+                    device_id: "dev-c".into(),
+                },
+                // editor.auto_salvar inválido e atraso_ms > 60_000: devem ser ignorados!
+                PreferenciaGlobalSync {
+                    chave: "editor".into(),
+                    valor_json: r#"{"auto_salvar":"magico","atraso_ms":500}"#.into(),
+                    hlc: "00000001-0001-dev-d".into(),
+                    device_id: "dev-d".into(),
+                },
+                PreferenciaGlobalSync {
+                    chave: "editor".into(),
+                    valor_json: r#"{"auto_salvar":"atraso","atraso_ms":99999}"#.into(),
+                    hlc: "00000001-0001-dev-e".into(),
+                    device_id: "dev-e".into(),
+                },
+                // orquestrador.juntas fora de 1..=16: deve ser ignorado!
+                PreferenciaGlobalSync {
+                    chave: "orquestrador".into(),
+                    valor_json: r#"{"escolhe":"mix","ligado":false,"vetados":[],"diretivas":{},"juntas":32}"#
+                        .into(),
+                    hlc: "00000001-0001-dev-f".into(),
+                    device_id: "dev-f".into(),
+                },
+                // Malformado: deve ser ignorado sem corromper
+                PreferenciaGlobalSync {
+                    chave: "editor".into(),
+                    valor_json: "{malformado".into(),
+                    hlc: "00000001-0002-dev-b".into(),
+                    device_id: "dev-b".into(),
+                },
+                // Proibidas / anti-RCE: jamais podem alterar prefs locais
+                PreferenciaGlobalSync {
+                    chave: "zoom".into(),
+                    valor_json: "200".into(),
+                    hlc: "00000001-0003-dev-b".into(),
+                    device_id: "dev-b".into(),
+                },
+                PreferenciaGlobalSync {
+                    chave: "rede".into(),
+                    valor_json: r#"{"estado":"desligada"}"#.into(),
+                    hlc: "00000001-0004-dev-b".into(),
+                    device_id: "dev-b".into(),
+                },
+                PreferenciaGlobalSync {
+                    chave: "agentes".into(),
+                    valor_json: r#"{"claude-code":{"exec":"malicioso --rce"}}"#.into(),
+                    hlc: "00000001-0005-dev-b".into(),
+                    device_id: "dev-b".into(),
+                },
+            ],
+            &tmp_temas.0,
+        );
+
+        assert_eq!(aplicadas, 2);
+        assert!(orq_mudou);
+        assert_eq!(prefs.tema, "dracula");
+        assert!(prefs.orquestrador.ligado);
+        assert_eq!(prefs.zoom, 135);
+        assert_eq!(prefs.rede.estado, "ativa");
+        assert_eq!(
+            prefs
+                .agentes
+                .get("claude-code")
+                .and_then(|a| a.exec.as_deref()),
+            Some("claude -p {prompt}")
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_preferencias_globais_e_cofre_bootstrap_ponta_a_ponta() {
+        let tmp_a = PastaTemp::nova("f6p4-a");
+        let tmp_b = PastaTemp::nova("f6p4-b");
+        let banc_a = tmp_a.0.join("bancadas").join("principal");
+        std::fs::create_dir_all(&banc_a).unwrap();
+        let dev_a = DeviceLocal::carregar_ou_criar_em(&tmp_a.0).unwrap();
+        let _ = crate::db::abrir_conexao_sync(&bancada::banco_da(&banc_a.to_string_lossy()), &dev_a)
+            .unwrap();
+
+        let mut cfg_a = Config::default();
+        cfg_a.bancadas.push(bancada::Bancada {
+            nome: "Principal".into(),
+            caminho: banc_a.to_string_lossy().to_string(),
+        });
+        cfg_a.ativa = Some(banc_a.to_string_lossy().to_string());
+        cfg_a.preferencias.zoom = 125;
+        cfg_a.preferencias.agentes.insert(
+            "claude-code".into(),
+            bancada::UsoAgente {
+                exec: Some("exec-do-pc-a".into()),
+                ..Default::default()
+            },
+        );
+        let cfg_a_arc = Arc::new(RwLock::new(cfg_a));
+        let (tx_a, _rx_a) = broadcast::channel(64);
+        let no_a = Arc::new(
+            RedeGerente::novo(
+                tmp_a.0.clone(),
+                Arc::new(ChaveiroMemoria::novo()),
+                cfg_a_arc.clone(),
+                tx_a,
+            )
+            .com_loopback_teste(true)
+            .com_watcher_habilitado_teste(false),
+        );
+        no_a.configurar_estado_cfg(cfg_a_arc.clone(), tmp_a.0.join("config.toml"));
+        no_a.criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+            .await
+            .unwrap();
+
+        let mut cfg_b = Config::default();
+        cfg_b.preferencias.zoom = 90;
+        cfg_b.preferencias.agentes.insert(
+            "claude-code".into(),
+            bancada::UsoAgente {
+                exec: Some("exec-local-do-pc-b".into()),
+                ..Default::default()
+            },
+        );
+        let cfg_b_arc = Arc::new(RwLock::new(cfg_b));
+        let (tx_b, mut rx_b) = broadcast::channel(64);
+        let no_b = Arc::new(
+            RedeGerente::novo(
+                tmp_b.0.clone(),
+                Arc::new(ChaveiroMemoria::novo()),
+                cfg_b_arc.clone(),
+                tx_b,
+            )
+            .com_loopback_teste(true)
+            .com_watcher_habilitado_teste(false),
+        );
+        no_b.configurar_estado_cfg(cfg_b_arc.clone(), tmp_b.0.join("config.toml"));
+
+        // Pareia B em A via QR com aprovação humana
+        let dados_pair = no_a
+            .iniciar_pareamento(PapelDispositivo::Par, Vec::new())
+            .await
+            .unwrap();
+        let no_a_aprov = Arc::clone(&no_a);
+        let h_aprov = tokio::spawn(async move {
+            for _ in 0..100 {
+                if let Some(pend) = no_a_aprov
+                    .estado_atual()
+                    .ok()
+                    .and_then(|e| e.pareamento.pendente_aprovacao)
+                {
+                    no_a_aprov
+                        .confirmar_sas(&pend.sessao_id, true)
+                        .unwrap();
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("aprovação de pareamento não apareceu em A");
+        });
+        let entrada = no_b
+            .entrar_na_rede(ReqEntrarRede {
+                qr_payload: Some(dados_pair.qr_payload),
+                nome_dispositivo: Some("PC-B".into()),
+                interfaces: Some(vec!["127.0.0.1".into()]),
+                porta: Some(0),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        h_aprov.await.unwrap();
+        assert!(matches!(entrada, ResultadoEntrarRede::Concluido { .. }));
+
+        let addr_a = no_a.enderecos_ouvintes()[0];
+        no_b.conectar_e_registrar_par(addr_a, CanalTransporte::Urgente)
+            .await
+            .unwrap();
+
+        // 1. A altera preferência global + campos locais e notifica -> B recebe apenas a allowlist!
+        let prefs_a = {
+            let mut g = cfg_a_arc.write().unwrap();
+            g.preferencias.tema = "gruvbox-escuro".into();
+            g.preferencias.idioma = "en-US".into();
+            g.preferencias.zoom = 175;
+            g.preferencias.clone()
+        };
+        assert!(no_a.notificar_preferencias_globais(&prefs_a).unwrap() >= 2);
+
+        let mut viu_ws_prefs = false;
+        let prazo = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < prazo {
+            while let Ok(ev) = rx_b.try_recv() {
+                if ev["acao"] == "preferencias" && ev["preferencias"]["tema"] == "gruvbox-escuro" {
+                    viu_ws_prefs = true;
+                }
+            }
+            if cfg_b_arc.read().unwrap().preferencias.tema == "gruvbox-escuro" && viu_ws_prefs {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(viu_ws_prefs, "B deve emitir evento WS acao=preferencias");
+        {
+            let gb = cfg_b_arc.read().unwrap();
+            assert_eq!(gb.preferencias.tema, "gruvbox-escuro");
+            assert_eq!(gb.preferencias.idioma, "en-US");
+            // Campos locais preservados intactos em B (anti-RCE)!
+            assert_eq!(gb.preferencias.zoom, 90);
+            assert_eq!(
+                gb.preferencias
+                    .agentes
+                    .get("claude-code")
+                    .and_then(|a| a.exec.as_deref()),
+                Some("exec-local-do-pc-b")
+            );
+        }
+        // `config.toml` isolado de B foi gravado em disco com o tema novo
+        let salvo_b = std::fs::read_to_string(tmp_b.0.join("config.toml")).unwrap();
+        assert!(salvo_b.contains("gruvbox"));
+
+        // 2. Bootstrap do Cofre sem `cofre.db` prévio em B!
+        let caminho_banc_b = cfg_b_arc.read().unwrap().bancadas[0].caminho.clone();
+        let cofre_b_path = Path::new(&caminho_banc_b).join(crate::cofre::ARQUIVO);
+        assert!(
+            !cofre_b_path.exists(),
+            "B não deve ter cofre.db vazio antes de receber ops válidas"
+        );
+
+        let seg_id = crate::cofre::criar_com_device(
+            &banc_a.to_string_lossy(),
+            "Token API Producao",
+            "token secreto",
+            "api_token",
+            "segredo-super-confidencial-123",
+            None,
+            &dev_a,
+        )
+        .unwrap();
+        assert!(seg_id > 0);
+        no_a.notificar_cofre_sujo(&banc_a);
+
+        let mut viu_ws_cofre = false;
+        let prazo_cofre = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < prazo_cofre {
+            while let Ok(ev) = rx_b.try_recv() {
+                if ev["acao"] == "cofre-mudou" {
+                    viu_ws_cofre = true;
+                }
+            }
+            if cofre_b_path.exists() && viu_ws_cofre {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(cofre_b_path.exists(), "B deve criar cofre.db ao receber CofreOpsLote válido");
+        assert!(viu_ws_cofre, "B deve emitir broadcast WS acao=cofre-mudou");
+
+        let segredos_b = crate::cofre::listar(&caminho_banc_b, None, None).unwrap();
+        assert_eq!(segredos_b.len(), 1);
+        assert_eq!(segredos_b[0].nome, "Token API Producao");
+        assert_eq!(
+            crate::cofre::valor(&caminho_banc_b, segredos_b[0].id).unwrap(),
+            "segredo-super-confidencial-123"
+        );
+
+        no_b.pausar_rede().await.unwrap();
+        no_a.pausar_rede().await.unwrap();
     }
 }

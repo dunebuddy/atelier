@@ -42,9 +42,9 @@ function copiarAberto(texto: string) {
 const seNaoSeleciona = (f: () => void) => () => { if (!window.getSelection()?.toString()) f(); };
 
 /** Copia o valor e limpa a área de transferência depois de 30 s. */
-export async function copiarSegredo(id: number, nome: string) {
+export async function copiarSegredo(ref: number | string, nome: string) {
   try {
-    const { valor } = await api.cofreValor(id);
+    const { valor } = await api.cofreValor(ref);
     await copiarSecreto(valor, nome);
   } catch (e) {
     falhou(e);
@@ -168,7 +168,7 @@ function LinhaSegredo({ s, aoMudar, foco }: { s: Segredo; aoMudar: () => void; f
   );
 }
 
-interface PedidoForm { inicial?: Segredo; documento?: string; aoCriar?: (id: number, nome: string) => void;
+interface PedidoForm { inicial?: Segredo; documento?: string; aoCriar?: (id: number, nome: string, uuid?: string) => void;
   /** o valor já preenchido (o trecho selecionado no texto que vai para o cofre) */
   valorInicial?: string }
 
@@ -248,8 +248,8 @@ function FormSegredo({ inicial, documento, esquema, wsItem, aoFechar, aoCriar, v
         await api.cofreMudar(inicial.id, { nome, descricao, chave, documento: doc || null, ...(mudouValor ? { valor } : {}) });
       } else {
         if (!valor) return avisar("O segredo precisa de um valor.");
-        const { id } = await api.cofreCriar({ nome, descricao, chave, valor, documento: doc || null });
-        aoCriar?.(id, nome);
+        const { id, uuid } = await api.cofreCriar({ nome, descricao, chave, valor, documento: doc || null });
+        aoCriar?.(id, nome, uuid);
       }
       aoFechar();
     } catch (e) {
@@ -350,7 +350,7 @@ function useWorkspaceDoCofre() {
   return w;
 }
 
-export function TelaCofre({ foco }: { foco?: number }) {
+export function TelaCofre({ foco }: { foco?: number | string }) {
   const [lista, setLista] = useState<Segredo[] | null>(null);
   const [q, setQ] = useState("");
   const [chave, setChave] = useState(false);
@@ -393,7 +393,14 @@ export function TelaCofre({ foco }: { foco?: number }) {
         ? <div className="vazio-grande">Nenhum segredo na família de “{ws.titulo}”. <button className="btn" onClick={() => setFamilia(false)}>Ver todos</button></div>
         : <div className="vazio-grande">Nenhum segredo ainda. Senha, secret ou token que você receber vem para cá, não para o texto.</div>)}
       <div className="cofre-lista">
-        {vis.map((s) => <LinhaSegredo key={s.id} s={s} aoMudar={carregar} foco={s.id === foco} />)}
+        {vis.map((s) => (
+          <LinhaSegredo
+            key={s.id}
+            s={s}
+            aoMudar={carregar}
+            foco={foco != null && (s.uuid === foco || String(s.id) === String(foco))}
+          />
+        ))}
       </div>
     </div>
   );
@@ -478,8 +485,8 @@ function ChaveDoCofre({ aoMudar, aoFechar }: { aoMudar: () => void; aoFechar: ()
 function ItemDaFicha({ s }: { s: Segredo }) {
   return (
     <button className="cofre-ficha-item" title="Abrir no Cofre (ver, copiar, editar)"
-      onContextMenu={menuDe(() => itensDeAbrir({ v: "cofre", segredo: s.id }))}
-      onClick={(e) => abrir({ v: "cofre", segredo: s.id }, e.ctrlKey || e.metaKey)}>
+      onContextMenu={menuDe(() => itensDeAbrir({ v: "cofre", segredo: s.uuid || s.id }))}
+      onClick={(e) => abrir({ v: "cofre", segredo: s.uuid || s.id }, e.ctrlKey || e.metaKey)}>
       <KeyRound size={14} className="cofre-icone" />
       <span className="cofre-info">
         <span className="cofre-nome">{s.nome}</span>

@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::bancada::{self, Config};
 use crate::sync::identidade::DeviceLocal;
 
-use super::catalogo::{CatalogoDono, ConflitoBancadaRegistro};
+use super::catalogo::{CatalogoDono, ConflitoBancadaRegistro, PreferenciaGlobalSync};
 use super::chaveiro::AnelChavesRede;
 use super::cripto::{ChaveSimetrica, abrir_envelope_chave};
 use super::log_dispositivos::{
@@ -58,6 +58,8 @@ pub struct ResultadoSyncCatalogo {
     /// `Revogar`/`ArbitrarRaiz` ou em cascata), exigindo rotação CSPRNG das chaves locais
     /// ao reassinar `eventos_reaplicar_locais`.
     pub revogados_no_ramo_vencedor: BTreeSet<[u8; 32]>,
+    /// Preferências globais da allowlist que venceram o LWW e alteraram o estado local.
+    pub preferencias_atualizadas: Vec<PreferenciaGlobalSync>,
 }
 
 /// Metadados de uma bancada criada localmente durante a conciliação com `config.toml`.
@@ -195,6 +197,12 @@ pub fn montar_payload_catalogo_sync(
         })
         .collect();
 
+    let preferencias: Vec<PreferenciaGlobalSync> = if papel_destinatario == PapelDispositivo::Par {
+        catalogo.listar_preferencias_globais()?
+    } else {
+        Vec::new()
+    };
+
     let payload = PayloadCatalogoSync {
         dono_id: identidade.dono_id,
         raiz_pub: identidade.raiz_pub,
@@ -206,6 +214,7 @@ pub fn montar_payload_catalogo_sync(
         atestados,
         envelopes,
         bancadas,
+        preferencias,
     };
 
     Ok((payload, seq_max_log))
@@ -298,11 +307,10 @@ pub fn preparar_chaves_payload_catalogo_sync(
         if env.destinatario_pub != proprio_x25519 {
             continue;
         }
-        if env.tipo_chave == TipoChave::CofreSync
-            && papel_local.is_some_and(|p| p != PapelDispositivo::Par)
-        {
+        if env.tipo_chave == TipoChave::CofreSync && papel_local != Some(PapelDispositivo::Par) {
             return Err(ErroRede::NaoAutorizado(
-                "envelope CofreSync rejeitado para dispositivo que não é 'par'".into(),
+                "envelope CofreSync rejeitado: dispositivo local não está autorizado como 'par'"
+                    .into(),
             ));
         }
         let chave = abrir_envelope_chave(&anel.device_x25519_priv, env)?;
@@ -328,6 +336,7 @@ pub fn aplicar_payload_catalogo_sync(
     catalogo: &mut CatalogoDono,
     anel: &mut AnelChavesRede,
     payload: &PayloadCatalogoSync,
+    papel_remetente: PapelDispositivo,
     agora_unix: i64,
 ) -> ResRede<ResultadoSyncCatalogo> {
     let identidade = catalogo.obter_identidade()?.ok_or_else(|| {
@@ -520,11 +529,10 @@ pub fn aplicar_payload_catalogo_sync(
         if env.destinatario_pub != proprio_x25519 {
             continue;
         }
-        if env.tipo_chave == TipoChave::CofreSync
-            && papel_local.is_some_and(|p| p != PapelDispositivo::Par)
-        {
+        if env.tipo_chave == TipoChave::CofreSync && papel_local != Some(PapelDispositivo::Par) {
             return Err(ErroRede::NaoAutorizado(
-                "envelope CofreSync rejeitado para dispositivo que não é 'par'".into(),
+                "envelope CofreSync rejeitado: dispositivo local não está autorizado como 'par'"
+                    .into(),
             ));
         }
         let chave = abrir_envelope_chave(&anel.device_x25519_priv, env)?;
@@ -563,6 +571,16 @@ pub fn aplicar_payload_catalogo_sync(
             Some(ant) if ant.nome != b.nome => res.bancadas_renomeadas.push(b),
             Some(_) => {}
         }
+    }
+
+    // 7. Preferências globais (allowlist anti-RCE): aceitas SOMENTE de remetente `Par`.
+    if papel_remetente == PapelDispositivo::Par
+        && !payload.preferencias.is_empty()
+        && papel_local != Some(PapelDispositivo::Librarian)
+    {
+        let agora_ms = (agora_unix.max(0) as u64).saturating_mul(1000);
+        res.preferencias_atualizadas =
+            catalogo.mesclar_preferencias_globais(&payload.preferencias, agora_ms)?;
     }
 
     Ok(res)
@@ -1204,8 +1222,14 @@ mod testes {
         )
         .unwrap();
 
-        let res =
-            aplicar_payload_catalogo_sync(&mut cat_b, &mut anel_b, &payload_dec, T0 + 300).unwrap();
+        let res = aplicar_payload_catalogo_sync(
+            &mut cat_b,
+            &mut anel_b,
+            &payload_dec,
+            PapelDispositivo::Par,
+            T0 + 300,
+        )
+        .unwrap();
         assert!(res.log_avancou);
         assert!(!res.fork_detectado);
         assert!(res.dispositivos_derrubar.is_empty());
@@ -1481,8 +1505,14 @@ mod testes {
         )
         .unwrap();
 
-        let res =
-            aplicar_payload_catalogo_sync(&mut cat_b, &mut anel_b, &aberto, T0 + 150).unwrap();
+        let res = aplicar_payload_catalogo_sync(
+            &mut cat_b,
+            &mut anel_b,
+            &aberto,
+            PapelDispositivo::Par,
+            T0 + 150,
+        )
+        .unwrap();
         assert!(res.log_avancou);
         assert!(res.anel_atualizado);
         assert_eq!(res.envelopes_abertos, 3);
@@ -1691,6 +1721,7 @@ mod testes {
             &mut cat_comp,
             &mut anel_comp,
             &payload_adulterado,
+            PapelDispositivo::Par,
             T0 + 10,
         )
         .unwrap_err();
@@ -1981,5 +2012,187 @@ mod testes {
                 .all(|e| e.escopo_id != "bancada:b-2"),
             "Companion NUNCA pode receber bancada não autorizada"
         );
+    }
+
+    #[test]
+    fn preferencias_globais_sincronizam_somente_entre_pares() {
+        const T0: i64 = 1_766_154_000;
+        let raiz = SigningKey::from_bytes(&[101u8; 32]);
+        let raiz_pub = raiz.verifying_key().to_bytes();
+        let r_pub = [0x66; 32];
+
+        let mut anel_a = AnelChavesRede::gerar_novo_dispositivo().unwrap();
+        let a_sk = SigningKey::from_bytes(&anel_a.device_ed25519_priv);
+        let a_pub = anel_a.device_ed25519_pub();
+        let a_x = anel_a.device_x25519_pub();
+
+        let mut anel_b = AnelChavesRede::gerar_novo_dispositivo().unwrap();
+        let b_sk = SigningKey::from_bytes(&anel_b.device_ed25519_priv);
+        let b_pub = anel_b.device_ed25519_pub();
+        let b_x = anel_b.device_x25519_pub();
+
+        let anel_comp = AnelChavesRede::gerar_novo_dispositivo().unwrap();
+        let comp_x = anel_comp.device_x25519_pub();
+
+        let k_cat = [0x71; 32];
+        anel_a.k_catalogo.insert(1, k_cat);
+        anel_b.k_catalogo.insert(1, k_cat);
+
+        let e1 = EventoLogDispositivos::criar_delegar(
+            1,
+            [0u8; 32],
+            a_pub,
+            &PayloadDelegar {
+                device_id: "dev-a".into(),
+                x25519_pub: a_x,
+                nome: "PC-A".into(),
+                papel: PapelDispositivo::Par,
+                capacidades: vec!["admin".into(), "sync".into()],
+                os: "linux".into(),
+                agentes_disponiveis: vec![],
+                aceita_worker: false,
+                max_slots: 0,
+                estado_worker: EstadoWorker::Desligado,
+                envelopes_hashes: vec![],
+                chaves_versao: BTreeMap::from([("catalogo_dono".into(), 1)]),
+            },
+            "2026-12-19T10:00:00Z",
+            &raiz,
+        )
+        .unwrap();
+        let e2 = EventoLogDispositivos::criar_delegar(
+            2,
+            e1.hash,
+            b_pub,
+            &PayloadDelegar {
+                device_id: "dev-b".into(),
+                x25519_pub: b_x,
+                nome: "PC-B".into(),
+                papel: PapelDispositivo::Par,
+                capacidades: vec!["sync".into()],
+                os: "linux".into(),
+                agentes_disponiveis: vec![],
+                aceita_worker: false,
+                max_slots: 0,
+                estado_worker: EstadoWorker::Desligado,
+                envelopes_hashes: vec![],
+                chaves_versao: BTreeMap::new(),
+            },
+            "2026-12-19T10:01:00Z",
+            &a_sk,
+        )
+        .unwrap();
+
+        let id = IdentidadeRede {
+            dono_id: "dono-prefs".into(),
+            raiz_pub,
+            r_pub,
+            nick: "paulo".into(),
+            tag: "abcd".into(),
+            criado_em: "2026-12-19T10:00:00Z".into(),
+            nick_atualizado_em: T0,
+        };
+        let at_a = criar_atestado_inicial(
+            "dono-prefs",
+            PapelDispositivo::Par,
+            vec!["admin".into(), "sync".into()],
+            CabecaLog { seq: 1, hash: e1.hash },
+            T0,
+            &a_sk,
+            &raiz,
+        )
+        .unwrap();
+        let at_b = criar_atestado_inicial(
+            "dono-prefs",
+            PapelDispositivo::Par,
+            vec!["sync".into()],
+            CabecaLog { seq: 2, hash: e2.hash },
+            T0,
+            &b_sk,
+            &a_sk,
+        )
+        .unwrap();
+
+        let mut cat_a = CatalogoDono::abrir_em_memoria().unwrap();
+        cat_a
+            .inicializar_rede_atomica(&id, &e1, &at_a, &[], &[], T0)
+            .unwrap();
+        cat_a.anexar_evento_log(&e2, T0 + 1).unwrap();
+        cat_a
+            .gravar_preferencias_globais_locais(
+                &[
+                    ("tema", serde_json::json!("gruvbox").to_string()),
+                    ("idioma", serde_json::json!("pt-BR").to_string()),
+                    ("zoom", serde_json::json!(140).to_string()),
+                    ("agentes", serde_json::json!({"claude": {"exec": "bad"}}).to_string()),
+                ],
+                "dev-a",
+                (T0 as u64) * 1000,
+            )
+            .unwrap();
+
+        // 1. Companion e Librarian NÃO recebem preferências globais.
+        let (p_comp, _) = montar_payload_catalogo_sync(
+            &cat_a,
+            2,
+            Some(e2.hash),
+            PapelDispositivo::Companion,
+            &comp_x,
+            &[],
+        )
+        .unwrap();
+        assert!(p_comp.preferencias.is_empty());
+
+        let (p_lib, _) = montar_payload_catalogo_sync(
+            &cat_a,
+            2,
+            Some(e2.hash),
+            PapelDispositivo::Librarian,
+            &comp_x,
+            &[],
+        )
+        .unwrap();
+        assert!(p_lib.preferencias.is_empty());
+
+        // 2. Par recebe apenas as chaves da allowlist.
+        let (p_par, _) = montar_payload_catalogo_sync(
+            &cat_a,
+            2,
+            Some(e2.hash),
+            PapelDispositivo::Par,
+            &b_x,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(p_par.preferencias.len(), 2);
+
+        // 3. Recepção de remetente Companion/Librarian ignora `preferencias`.
+        let mut cat_b = CatalogoDono::abrir_em_memoria().unwrap();
+        cat_b
+            .entrar_rede_atomica(&id, &[e1, e2], &at_b, &[at_a], &[], &[], &[], T0)
+            .unwrap();
+
+        let res_comp = aplicar_payload_catalogo_sync(
+            &mut cat_b,
+            &mut anel_b,
+            &p_par,
+            PapelDispositivo::Companion,
+            T0 + 10,
+        )
+        .unwrap();
+        assert!(res_comp.preferencias_atualizadas.is_empty());
+        assert!(cat_b.listar_preferencias_globais().unwrap().is_empty());
+
+        // 4. Recepção de remetente Par aplica e retorna as preferências vencedoras.
+        let res_par = aplicar_payload_catalogo_sync(
+            &mut cat_b,
+            &mut anel_b,
+            &p_par,
+            PapelDispositivo::Par,
+            T0 + 10,
+        )
+        .unwrap();
+        assert_eq!(res_par.preferencias_atualizadas.len(), 2);
+        assert_eq!(cat_b.listar_preferencias_globais().unwrap().len(), 2);
     }
 }

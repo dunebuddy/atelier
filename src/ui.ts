@@ -7,7 +7,7 @@ export type Rota =
   /** quanto demora cada etapa do app e quanta memória e processador ele usa */
   | { v: "desempenho" }
   /** o cofre de segredos da bancada */
-  | { v: "cofre"; segredo?: number }
+  | { v: "cofre"; segredo?: number | string }
   | { v: "visao"; id: number }
   /** visão avulsa, não salva: o filtro vem junto (ex.: "Filhos de X", aberta do "Apontado por" de um item) */
   | { v: "consulta"; titulo: string; icone?: string; filtro: FiltroVisao; layout?: Layout; config?: Visao["config"] }

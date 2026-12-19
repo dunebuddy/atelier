@@ -61,15 +61,16 @@ export interface TrocaDeValor { quando: string; chave: string; de: string; para:
 
 /** Muda o valor de um campo e registra a troca no histórico (vazio apaga o valor; o mesmo valor não registra). */
 /** O valor virou segredo: no histórico, os valores antigos dessa chave viram •••• (o texto do segredo sai do
- *  arquivo inteiro), e a troca registra só "→ cofre". */
-export function valorParaOCofre(d: Checklist, chave: string, id: number, por = "Paulo") {
+ *  arquivo inteiro), e a troca registra só "→ cofre:<uuid>". */
+export function valorParaOCofre(d: Checklist, chave: string, ref: string | number, por = "Paulo") {
+  const refLimpa = String(ref).trim().replace(/^cofre:/i, "");
   for (const h of d.historico ?? []) {
     if (h.chave !== chave) continue;
     if (h.de && idNoCofre(h.de) == null) h.de = "••••";
     if (h.para && idNoCofre(h.para) == null) h.para = "••••";
   }
-  (d.valores ??= {})[chave] = `cofre:${id}`;
-  (d.historico ??= []).push({ quando: new Date().toISOString(), chave, de: "••••", para: `cofre:${id}`, por });
+  (d.valores ??= {})[chave] = `cofre:${refLimpa}`;
+  (d.historico ??= []).push({ quando: new Date().toISOString(), chave, de: "••••", para: `cofre:${refLimpa}`, por });
 }
 
 export function trocarValor(d: Checklist, chave: string, para: string, por = "Paulo") {
@@ -294,10 +295,10 @@ export function dependeDe(doc: Checklist, para: string, de: string): boolean {
 }
 
 /** Troca {{chave}} pelo valor coletado; sem valor, fica ‹chave› (à vista, e sem virar tag no markdown). */
-/** Valor que mora no cofre de segredos: no arquivo fica só `cofre:<id>` (a referência), nunca o valor. */
-export const idNoCofre = (v: string | undefined): number | null => {
-  const m = v?.match(/^cofre:(\d+)$/);
-  return m ? Number(m[1]) : null;
+/** Valor que mora no cofre de segredos: no arquivo fica só `cofre:<uuid>` (portável) ou `cofre:<id>` (legado), nunca o valor. */
+export const idNoCofre = (v: string | undefined): string | null => {
+  const m = v?.trim().match(/^cofre:([^\s]+)$/i);
+  return m ? m[1] : null;
 };
 
 /** Troca {{chave}} pelo valor (segredo do cofre aparece como ••••••, nunca o valor). */

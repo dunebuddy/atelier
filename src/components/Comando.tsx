@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Mic, RotateCcw, Sparkles, Square, X } from "lucide-react";
-import { AgenteCli, api, Bancadas, Visao } from "../api";
+import { AgenteCli, api, Bancadas, Preferencias, Visao } from "../api";
 import { bate, combinacao } from "../atalhos";
 import * as P from "../painel";
 import { janelaAtiva, rotaDe } from "../painel";
@@ -28,6 +28,7 @@ export interface PedidoTela {
   tema?: string;
   zoom?: number;
   secao?: string;
+  preferencias?: Preferencias;
   /** a bancada a que o pedido se destina (cada janela só faz os da sua) */
   bancada?: string;
   /** pedir_bancada: para onde o agente quer trocar */

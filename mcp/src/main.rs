@@ -181,7 +181,7 @@ disser que comentou/respondeu lá: `comentarios` ler, ajuste o arquivo, `comenta
 curta, e abra o arquivo de novo. MANUAL: `como_funciona` com um assunto (tela, arquivos, sites, pastas, checklist, cofre, \
 comentarios...) traz o detalhe; consulte antes de improvisar. \
 QUANDO NÃO DER: se o usuário pedir algo que estas ferramentas não fazem, NÃO improvise por fora (arquivos, comandos, \
-banco): chame `nao_consigo` com o pedido e o que faltou, e diga a ele que ficou anotado. Antes, confira se a tela já faz (ver e copiar segredo no Cofre, por exemplo, já existe): `nao_consigo` é para o que falta mesmo. CHECKLIST: roteiro de execução com muitos passos (sessão, implantação, migração) não vira um monte de documentos nem um app HTML: é um arquivo <nome>.checklist.json na pasta do documento, que o atelier mostra como checklist e onde grava o progresso; leia o formato com `checklist` acao \"formato\" antes de criar. MAPA: quadro livre de nós e setas (personagens e cenas, módulos, fluxos, ideias ligadas) é um arquivo <nome>.map.json na pasta do documento, que o atelier mostra como mapa; leia o formato com `mapa` acao \"formato\" e mude SEMPRE por ações pontuais (adicionar_no, editar_seta...), nunca reescrevendo o arquivo, porque o usuário também mexe nele na tela. LINKS: para o usuário abrir um documento com um clique (de fora do atelier, numa mensagem), escreva atelier://doc/<código> (também atelier://visao/<nome> e atelier://bancada/<nome>; arquivo da pasta de um documento: atelier://doc/<código>/<caminho>). SEGREDOS: senha, secret, token ou chave que o usuário passar NUNCA fica em texto (documento, nota, checklist, arquivo): guarde no cofre com `segredo` acao \"guardar\" (ligado ao documento) e cite pelo nome; num checklist, o valor fica `cofre:<id>`. Para usar um valor, `segredo` acao \"ler\" (o usuário permite na tela); use só no comando, sem repetir na conversa. `segredos` lista sem os valores. BANCADA: você trabalha na bancada em que nasceu (a do terminal do atelier, ou a da pasta onde está); trocar_bancada só pede, o usuário aceita na tela.";
+banco): chame `nao_consigo` com o pedido e o que faltou, e diga a ele que ficou anotado. Antes, confira se a tela já faz (ver e copiar segredo no Cofre, por exemplo, já existe): `nao_consigo` é para o que falta mesmo. CHECKLIST: roteiro de execução com muitos passos (sessão, implantação, migração) não vira um monte de documentos nem um app HTML: é um arquivo <nome>.checklist.json na pasta do documento, que o atelier mostra como checklist e onde grava o progresso; leia o formato com `checklist` acao \"formato\" antes de criar. MAPA: quadro livre de nós e setas (personagens e cenas, módulos, fluxos, ideias ligadas) é um arquivo <nome>.map.json na pasta do documento, que o atelier mostra como mapa; leia o formato com `mapa` acao \"formato\" e mude SEMPRE por ações pontuais (adicionar_no, editar_seta...), nunca reescrevendo o arquivo, porque o usuário também mexe nele na tela. LINKS: para o usuário abrir um documento com um clique (de fora do atelier, numa mensagem), escreva atelier://doc/<código> (também atelier://visao/<nome> e atelier://bancada/<nome>; arquivo da pasta de um documento: atelier://doc/<código>/<caminho>). SEGREDOS: senha, secret, token ou chave que o usuário passar NUNCA fica em texto (documento, nota, checklist, arquivo): guarde no cofre com `segredo` acao \"guardar\" (ligado ao documento) e cite pelo nome; num checklist, o valor fica `cofre:<uuid>` (portável entre máquinas; `cofre:<id>` legado continua aceito). Para usar um valor, `segredo` acao \"ler\" (aceita uuid, `cofre:<uuid>`, id, nome ou chave; o usuário permite na tela); use só no comando, sem repetir na conversa. `segredos` lista sem os valores (com `uuid` e `id`). BANCADA: você trabalha na bancada em que nasceu (a do terminal do atelier, ou a da pasta onde está); trocar_bancada só pede, o usuário aceita na tela.";
 
 fn ferramentas() -> Value {
     #[allow(non_snake_case)]
@@ -458,7 +458,7 @@ fn ferramentas() -> Value {
         },
         {
             "name": "segredos",
-            "description": "Cofre de segredos da bancada (criptografado): lista os segredos SEM o valor (id, nome, descrição, chave, documento). Filtros: documento (código: só os dele; com descendentes: true, também os dos filhos, netos...) e busca (no nome, descrição ou chave). Para usar o valor, `segredo` ação ler.",
+            "description": "Cofre de segredos da bancada (criptografado): lista os segredos SEM o valor (id, uuid, nome, descrição, chave, documento). Filtros: documento (código: só os dele; com descendentes: true, também os dos filhos, netos...) e busca (no nome, descrição ou chave). Para usar o valor, `segredo` ação ler.",
             "inputSchema": { "type": "object", "properties": {
                 "documento": { "type": "string", "description": "código do documento" },
                 "descendentes": { "type": "boolean", "description": "com documento: inclui os segredos dos descendentes (Pai → Filhos)" },
@@ -467,10 +467,11 @@ fn ferramentas() -> Value {
         },
         {
             "name": "segredo",
-            "description": "Um segredo do cofre. ler (segredo = id, nome ou chave; motivo): pede o VALOR ao Paulo, que permite na tela (por alguns minutos ou só desta vez); ESPERA a resposta (até 2 min). Use o valor só no comando que precisa dele, sem repetir na conversa nem gravar em arquivo. guardar (nome, descricao, chave, valor, documento): põe um segredo novo no cofre (ex.: o Paulo colou uma senha e pediu para guardar); depois NÃO deixe o valor em texto em nenhum documento: cite o segredo pelo nome.",
+            "description": "Um segredo do cofre. ler (segredo = uuid, cofre:<uuid>, id legado, nome ou chave; motivo): pede o VALOR ao Paulo, que permite na tela (por alguns minutos ou só desta vez); ESPERA a resposta (até 2 min). Use o valor só no comando que precisa dele, sem repetir na conversa nem gravar em arquivo. guardar (nome, descricao, chave, valor, documento): põe um segredo novo no cofre (devolve id, uuid e referencia `cofre:<uuid>` portável entre máquinas); depois NÃO deixe o valor em texto em nenhum documento: cite o segredo pelo nome.",
             "inputSchema": { "type": "object", "properties": {
                 "acao": { "type": "string", "enum": ["ler", "guardar"] },
-                "segredo": { "type": "string", "description": "ler: id, nome ou chave" },
+                "segredo": { "type": "string", "description": "ler: uuid, cofre:<uuid>, id legado, nome ou chave" },
+                "uuid": { "type": "string", "description": "ler: uuid do segredo (alternativa portável a segredo/id)" },
                 "motivo": { "type": "string", "description": "ler: para que você precisa (aparece para o Paulo ao pedir)" },
                 "nome": { "type": "string", "description": "guardar: nome descritivo (ex.: Secret do app da API, DEV)" },
                 "descricao": { "type": "string" },
@@ -995,9 +996,18 @@ pub(crate) fn post_api_esperando(caminho: &str, corpo: &Value, segundos: u64) ->
     serde_json::from_str(corpo.trim()).map_err(|_| format!("resposta inesperada do app: {}", resp.lines().next().unwrap_or("")))
 }
 
+/// Avisa o app em melhor esforço que o MCP gravou em `atelier.db` ou `cofre.db`,
+/// acordando o sync P1 / cofre ao vivo conforme `escopo` (`"bancada" | "cofre" | "todos"`).
+fn notificar_sync_mcp_escopo(escopo: &str) {
+    let _ = post_api(
+        "/api/sync/notificar",
+        &json!({ "origem": "mcp", "escopo": escopo }),
+    );
+}
+
 /// Avisa o app em melhor esforço que o MCP gravou em `atelier.db`, acordando o sync P1 ao vivo.
 fn notificar_sync_mcp() {
-    let _ = post_api("/api/sync/notificar", &json!({ "origem": "mcp" }));
+    notificar_sync_mcp_escopo("bancada");
 }
 
 /// POST na API local devolvendo `(status_http, json)`.
@@ -1278,11 +1288,18 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
             return Ok(json!({ "ok": true, "bancada": { "nome": nova.nome, "caminho": nova.caminho }, "aberta": abrir }));
         }
         "segredo" if s(a, "acao") == Some("ler") => {
-            let alvo = s(a, "segredo").ok_or("informe o segredo (id, nome ou chave)")?;
+            let alvo = s(a, "uuid")
+                .or_else(|| s(a, "referencia"))
+                .or_else(|| s(a, "segredo"))
+                .ok_or("informe o segredo (uuid, cofre:<uuid>, id, nome ou chave)")?;
             let mut corpo = json!({ "agente": autor, "motivo": s(a, "motivo").unwrap_or("") });
-            match alvo.trim().parse::<i64>() {
-                Ok(id) => corpo["id"] = json!(id),
-                Err(_) => corpo["segredo"] = json!(alvo),
+            let t = alvo.trim();
+            if let Ok(id) = t.parse::<i64>() {
+                corpo["id"] = json!(id);
+            } else if t.len() >= 6 && t[..6].eq_ignore_ascii_case("cofre:") {
+                corpo["referencia"] = json!(t);
+            } else {
+                corpo["segredo"] = json!(t);
             }
             let r = post_api_esperando("/api/cofre/pedir", &corpo, 150)?;
             if let Some(erro) = r.get("erro").and_then(|v| v.as_str()) {
@@ -1330,15 +1347,14 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 db::id_por_codigo(&conn, c).map_err(e)?;
             }
             let id = atelier_core::cofre::criar(&banc.caminho, nome_s, s(a, "descricao").unwrap_or(""), s(a, "chave").unwrap_or(""), valor, doc.as_deref()).map_err(e)?;
+            let seg = atelier_core::cofre::ler(&banc.caminho, id).map_err(e)?;
             if let Some(c) = &doc {
                 let item = db::id_por_codigo(&conn, c).map_err(e)?;
-                db::anotar(&conn, item, &format!("🔒 Segredo guardado no cofre: «{nome_s}»"), autor).map_err(e)?;
+                db::anotar(&conn, item, "🔒 Segredo guardado no cofre.", autor).map_err(e)?;
             }
             let _ = post_api("/api/tela", &json!({ "acao": "recarregar" }));
-            if doc.is_some() {
-                notificar_sync_mcp();
-            }
-            return Ok(json!({ "ok": true, "id": id, "diga_ao_usuario": format!("o segredo «{nome_s}» está no cofre; cite-o pelo nome, sem o valor") }));
+            notificar_sync_mcp_escopo(if doc.is_some() { "todos" } else { "cofre" });
+            return Ok(json!({ "ok": true, "id": seg.id, "uuid": seg.uuid, "referencia": format!("cofre:{}", seg.uuid), "diga_ao_usuario": format!("o segredo «{nome_s}» está no cofre; cite-o pelo nome, sem o valor") }));
         }
         _ => {}
     }
@@ -2078,7 +2094,7 @@ Downloads) entra com `trazer_arquivos` (id, caminhos absolutos, destino insumos|
 e anota na linha do tempo."),
         ("checklist", "Roteiro de execução com muitos passos é um arquivo <nome>.checklist.json na pasta do documento (a tela \
 mostra como checklist e grava o progresso). Leia o formato com `checklist` acao \"formato\" antes de criar. Parâmetros têm \
-nome único; `{{chave}}` é trocado no texto e no título do passo; valor secreto vai para o cofre e fica `cofre:<id>`."),
+nome único; `{{chave}}` é trocado no texto e no título do passo; valor secreto vai para o cofre e fica `cofre:<uuid>` (portável entre máquinas; `cofre:<id>` legado continua aceito)."),
         ("mapa", "Quadro livre de nós e setas (personagens e cenas, módulos, fluxos, ideias ligadas) é um arquivo <nome>.map.json \
 na pasta do documento; a tela mostra como mapa e o usuário também edita nela. Leia o formato com `mapa` acao \"formato\" antes \
 de criar. Mude SEMPRE por ações pontuais (adicionar_no, editar_no, remover_no, adicionar_seta...), que leem o arquivo na hora e \

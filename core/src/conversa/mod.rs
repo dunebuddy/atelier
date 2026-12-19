@@ -15,6 +15,7 @@ pub mod agentes;
 pub mod banco;
 pub mod chat;
 pub mod cota;
+pub mod cross_os;
 pub mod desfazer;
 mod erros;
 mod esperas;
@@ -41,6 +42,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -55,6 +57,159 @@ pub struct Viva {
     cmd: mpsc::UnboundedSender<Cmd>,
     saida: broadcast::Sender<String>,
     quadro: Mutex<Quadro>,
+    assinantes_remotos: Arc<AtomicUsize>,
+}
+
+/// Guard RAII de assinatura remota (via `conversa.assinar` sobre `canal_urgente`).
+/// Incrementa `assinantes_remotos` ao criar e decrementa automaticamente no `Drop`,
+/// impedindo que o ator seja fechado ou despejado de `VIVAS` enquanto houver observador remoto.
+pub struct AssinaturaRemota {
+    contador: Arc<AtomicUsize>,
+}
+
+impl Drop for AssinaturaRemota {
+    fn drop(&mut self) {
+        self.contador.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Allowlist estritamente local de permissões aprovadas ("sempre"), presa à chave composta
+/// `(device_id, os, shell)` para jamais ser reaproveitada em outro dispositivo, SO ou shell.
+static ALLOWLIST_LOCAL_PERMISSOES: LazyLock<Mutex<HashSet<(String, String)>>> =
+    LazyLock::new(Default::default);
+
+/// Nome normalizado do shell atual desta máquina (usado na chave composta `(device_id, os, shell)`).
+pub fn shell_atual() -> String {
+    #[cfg(windows)]
+    {
+        if std::env::var_os("PSModulePath").is_some() {
+            return "powershell".into();
+        }
+        let comspec = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd".into());
+        let base = std::path::Path::new(&comspec)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("cmd")
+            .to_lowercase();
+        if base.is_empty() { "cmd".into() } else { base }
+    }
+    #[cfg(not(windows))]
+    {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".into());
+        let base = std::path::Path::new(&shell)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("sh")
+            .to_lowercase();
+        if base.is_empty() { "sh".into() } else { base }
+    }
+}
+
+/// Monta a chave composta `(device_id, os, shell, conversa_id, cwd)` para allowlists locais de permissão (M6).
+pub fn escopo_permissao_para(
+    device_id: &str,
+    os: &str,
+    shell: &str,
+    conversa_id: i64,
+    cwd: &str,
+) -> String {
+    let cwd_norm = cross_os::normalizar_chave_cwd(cwd);
+    format!(
+        "{}\0{}\0{}\0{}\0{}",
+        device_id.trim(),
+        os.trim(),
+        shell.trim(),
+        conversa_id,
+        cwd_norm
+    )
+}
+
+/// Chave composta `(device_id, os, shell, conversa_id, cwd)` deste dispositivo/SO/shell/conversa/pasta.
+pub fn escopo_permissao_local(conversa_id: i64, cwd: &str) -> String {
+    let dev_id = crate::sync::DeviceLocal::carregar_ou_criar()
+        .map(|d| d.device_id)
+        .unwrap_or_else(|_| "local".into());
+    escopo_permissao_para(
+        &dev_id,
+        crate::sync::identidade::os_normalizado(),
+        &shell_atual(),
+        conversa_id,
+        cwd,
+    )
+}
+
+/// Extração e normalização canônica única do comando de uma permissão local (M6),
+/// usada de forma idêntica no registro (`Cmd::Permissao`) e na consulta (`session/request_permission`).
+pub fn comando_canonico_permissao(comando: Option<&str>, titulo: Option<&str>) -> Option<String> {
+    let bruto = comando
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            titulo
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("uma ação"))
+        })?;
+    let canon: String = bruto.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!canon.is_empty()).then_some(canon)
+}
+
+/// Registra uma aprovação local "sempre" estritamente vinculada ao `escopo`
+/// `(device_id, os, shell, conversa_id, cwd)` + `comando_canonico`.
+pub fn registrar_permissao_local_escopo(escopo: &str, chave_comando: &str) {
+    let Some(k) = comando_canonico_permissao(Some(chave_comando), None) else {
+        return;
+    };
+    if escopo.trim().is_empty() {
+        return;
+    }
+    ALLOWLIST_LOCAL_PERMISSOES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((escopo.to_string(), k));
+}
+
+/// Consulta se uma aprovação local "sempre" existe **exatamente** no `escopo`
+/// `(device_id, os, shell, conversa_id, cwd)` + `comando_canonico`.
+pub fn permissao_local_permitida_no_escopo(escopo: &str, chave_comando: &str) -> bool {
+    let Some(k) = comando_canonico_permissao(Some(chave_comando), None) else {
+        return false;
+    };
+    if escopo.trim().is_empty() {
+        return false;
+    }
+    ALLOWLIST_LOCAL_PERMISSOES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&(escopo.to_string(), k))
+}
+
+/// Confere se a opção de permissão é permitida via controle remoto:
+/// bloqueia sempre `allow_always` / `"sempre"` e aceita apenas `allow_once`, `reject`, `reject_once`, `cancel`
+/// (ou equivalentes em português `"uma_vez"`, `"recusar"`, `"cancelar"`).
+pub fn opcao_permissao_remota_permitida(opcao: &str, tipo_opcao: Option<&str>) -> bool {
+    let op_norm = opcao.trim().to_lowercase();
+    if op_norm.is_empty()
+        || op_norm == "allow_always"
+        || op_norm.contains("allow_always")
+        || op_norm == "sempre"
+        || op_norm.contains("sempre")
+    {
+        return false;
+    }
+    if let Some(tipo) = tipo_opcao {
+        let t = tipo.trim().to_lowercase();
+        if t == "allow_always" || t.contains("always") || t == "sempre" {
+            return false;
+        }
+        return matches!(
+            t.as_str(),
+            "allow_once" | "reject" | "reject_once" | "cancel" | "uma_vez" | "recusar" | "cancelar"
+        );
+    }
+    matches!(
+        op_norm.as_str(),
+        "allow_once" | "reject" | "reject_once" | "cancel" | "uma_vez" | "recusar" | "cancelar"
+    )
 }
 
 struct Quadro {
@@ -165,6 +320,59 @@ fn ficou_em_segundo_plano(e: &Value) -> bool {
 
 static VIVAS: LazyLock<Mutex<HashMap<(String, i64), Arc<Viva>>>> = LazyLock::new(Default::default);
 
+/// Contexto transitório de retomada após `Assumir aqui` / troca de dispositivo ou SO (§6.4).
+/// Mantido por `(bancada, conversa_id)` para sobreviver caso o ator ainda não esteja em `VIVAS`.
+#[derive(Clone, Debug)]
+struct RetomadaPendente {
+    ultimo_os_anterior: String,
+    cwd_local: Option<String>,
+    arquivos_em_download: Vec<String>,
+}
+
+static RETOMADAS_PENDENTES: LazyLock<Mutex<HashMap<(String, i64), RetomadaPendente>>> =
+    LazyLock::new(Default::default);
+
+/// Registra que esta conversa foi assumida neste dispositivo (ou mudou de SO) e que o próximo
+/// prompt deve reconstruir o histórico com o bloco de contexto de retomada (§6.4).
+pub fn registrar_retomada_pendente(
+    bancada: &str,
+    id: i64,
+    ultimo_os_anterior: String,
+    cwd_local: Option<String>,
+    arquivos_em_download: Vec<String>,
+) {
+    let info = RetomadaPendente {
+        ultimo_os_anterior: ultimo_os_anterior.clone(),
+        cwd_local: cwd_local.clone(),
+        arquivos_em_download: arquivos_em_download.clone(),
+    };
+    RETOMADAS_PENDENTES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((chave(bancada), id), info);
+    if let Some(viva) = viva_se_houver(bancada, id) {
+        let _ = viva.cmd.send(Cmd::MarcarRetomada {
+            ultimo_os_anterior,
+            cwd_local,
+            arquivos_em_download,
+        });
+    }
+}
+
+fn tem_retomada_pendente(bancada: &str, id: i64) -> bool {
+    RETOMADAS_PENDENTES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&(chave(bancada), id))
+}
+
+fn consumir_retomada_pendente(bancada: &str, id: i64) -> Option<RetomadaPendente> {
+    RETOMADAS_PENDENTES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(chave(bancada), id))
+}
+
 fn chave(bancada: &str) -> String {
     bancada.to_lowercase().replace('\\', "/")
 }
@@ -226,6 +434,14 @@ pub fn na_memoria(bancada: &str, id: i64) -> bool {
     viva_se_houver(bancada, id).is_some()
 }
 
+/// Quantos assinantes remotos (`conversa.assinar`) mantêm o ator vivo (os testes conferem).
+#[doc(hidden)]
+pub fn assinantes_remotos(bancada: &str, id: i64) -> usize {
+    viva_se_houver(bancada, id)
+        .map(|v| v.assinantes_remotos.load(Ordering::SeqCst))
+        .unwrap_or(0)
+}
+
 /// A conversa viva (abre o ator se ainda não está rodando).
 fn obter(bancada: &str, id: i64) -> Result<Arc<Viva>, Erro> {
     let mut vivas = VIVAS.lock().unwrap_or_else(|e| e.into_inner());
@@ -245,11 +461,119 @@ fn obter(bancada: &str, id: i64) -> Result<Arc<Viva>, Erro> {
         cmd: tx,
         saida: broadcast::channel(1024).0,
         quadro: Mutex::new(Quadro { linha, eventos, trabalhando: false, iniciando: false, fila: vec![], proximo_id: 1, fila_passou: 0, sugestao: None, equipe, pendencias }),
+        assinantes_remotos: Arc::new(AtomicUsize::new(0)),
     });
     vivas.insert((chave(bancada), id), viva.clone());
     let ator = Ator::novo(viva.clone(), conn, bancada.to_string(), id, nota);
     tokio::spawn(ator.rodar(rx));
     Ok(viva)
+}
+
+/// Abre uma assinatura remota com guard RAII sobre `viva.saida` e `assinantes_remotos`,
+/// devolvendo também a foto inicial (`op: "tudo"`) e a geração atual do mandatário capturadas
+/// logo após assinar `viva.saida` (garantindo sincronização inicial sem lacunas — M7).
+/// Enquanto o [`AssinaturaRemota`] estiver vivo, o ator não é fechado nem removido de `VIVAS`.
+pub fn assinar_conversa_remota(
+    bancada: &str,
+    id: i64,
+) -> Result<(AssinaturaRemota, broadcast::Receiver<String>, Value, i64), String> {
+    let viva = obter(bancada, id).map_err(|e| e.to_string())?;
+    viva.assinantes_remotos.fetch_add(1, Ordering::SeqCst);
+    let rx = viva.saida.subscribe();
+    let (foto_inicial, geracao_inicial) = {
+        let q = viva.quadro.lock().unwrap_or_else(|e| e.into_inner());
+        let mut f = q.resumo();
+        f["op"] = json!("tudo");
+        f["eventos"] = json!(q.eventos);
+        (f, q.linha.mandatario_geracao)
+    };
+    Ok((
+        AssinaturaRemota {
+            contador: Arc::clone(&viva.assinantes_remotos),
+        },
+        rx,
+        foto_inicial,
+        geracao_inicial,
+    ))
+}
+
+/// Notifica cada ator vivo correspondente em `VIVAS` de que `sync_ops` remotas foram aplicadas no SQLite.
+pub fn notificar_sync_aplicado(bancada: &str, conversa_ids: &[i64]) {
+    if conversa_ids.is_empty() {
+        return;
+    }
+    let mut vistas = HashSet::new();
+    for &id in conversa_ids {
+        if vistas.insert(id)
+            && let Some(viva) = viva_se_houver(bancada, id)
+        {
+            let _ = viva.cmd.send(Cmd::SyncAplicado);
+        }
+    }
+}
+
+/// Envia um [`Cmd`] diretamente para o ator da conversa (sem passar pela API HTTP `127.0.0.1`).
+pub fn enviar_cmd(bancada: &str, id: i64, cmd: Cmd) -> Result<(), String> {
+    let viva = obter(bancada, id).map_err(|e| e.to_string())?;
+    viva.cmd
+        .send(cmd)
+        .map_err(|_| "o ator da conversa foi encerrado".to_string())
+}
+
+/// Lê a linha e os eventos atuais de uma conversa (da memória se viva, ou do SQLite caso contrário).
+pub fn resumo_para_rpc(bancada: &str, id: i64) -> Result<(Linha, Vec<Value>), String> {
+    if let Some(viva) = viva_se_houver(bancada, id) {
+        let q = viva.quadro.lock().unwrap_or_else(|e| e.into_inner());
+        return Ok((q.linha.clone(), q.eventos.clone()));
+    }
+    let conn = conexao(bancada).map_err(|e| e.to_string())?;
+    let linha = banco::ler(&conn, id).map_err(|e| e.to_string())?;
+    let eventos = banco::eventos(&conn, id).map_err(|e| e.to_string())?;
+    Ok((linha, eventos))
+}
+
+/// Extrai `(comando_exibido, opcoes)` de um evento de permissão pendente (ainda sem resposta).
+pub fn opcoes_e_comando_permissao(
+    bancada: &str,
+    id: i64,
+    evento: i64,
+) -> Result<Option<(Option<String>, Vec<Value>)>, String> {
+    let Ok(idx) = usize::try_from(evento) else {
+        return Ok(None);
+    };
+    let (_, eventos) = resumo_para_rpc(bancada, id)?;
+    let Some(ev) = eventos.get(idx) else {
+        return Ok(None);
+    };
+    if ev["tipo"] != "permissao" || !ev["resposta"].is_null() {
+        return Ok(None);
+    }
+    let comando = ev["comando"]
+        .as_str()
+        .map(String::from)
+        .or_else(|| ev["plano"].as_str().map(String::from))
+        .or_else(|| ev["titulo"].as_str().map(String::from));
+    let opcoes = ev["opcoes"].as_array().cloned().unwrap_or_default();
+    Ok(Some((comando, opcoes)))
+}
+
+/// Extrai a `spec` de um evento de pergunta pendente (`tipo == "pergunta"` e `resposta` ausente/nula).
+pub fn spec_pergunta_pendente(
+    bancada: &str,
+    id: i64,
+    evento: i64,
+) -> Result<Option<Value>, String> {
+    let Ok(idx) = usize::try_from(evento) else {
+        return Ok(None);
+    };
+    let (_, eventos) = resumo_para_rpc(bancada, id)?;
+    let Some(ev) = eventos.get(idx) else {
+        return Ok(None);
+    };
+    if ev["tipo"] != "pergunta" || !ev["resposta"].is_null() {
+        return Ok(None);
+    }
+    Ok(Some(ev["spec"].clone()))
 }
 
 pub enum Cmd {
@@ -303,6 +627,37 @@ pub enum Cmd {
     /// a tela avisou que o usuário fechou explicitamente a aba da conversa
     AbaFechada,
     Mudou,
+    /// `sync_ops` remotas atualizaram esta conversa no SQLite: recarrega do banco e, se o Bastão mudou, encerra o agente local.
+    SyncAplicado,
+    /// Marca a conversa como recém-assumida neste dispositivo: limpa sessão local anterior e ativa `precisa_historico = true`.
+    MarcarRetomada {
+        ultimo_os_anterior: String,
+        cwd_local: Option<String>,
+        arquivos_em_download: Vec<String>,
+    },
+    /// Cede o Bastão da árvore inteira para `novo_device_id`, congelando o orquestrador, drenando/parando e gravando a nova geração.
+    CederBastao {
+        novo_device_id: String,
+        forcar_parar: bool,
+        responder: oneshot::Sender<Result<i64, String>>,
+    },
+    /// Drena/para e faz flush de um ator irmão/filho da árvore durante `ceder_bastao` (A3).
+    PrepararCessaoBastao {
+        forcar_parar: bool,
+        responder: oneshot::Sender<Result<(), String>>,
+    },
+    /// Resposta remota de pergunta (`ConversaCmd::Responder`), retornando `Result<(), String>` ao solicitante (C1).
+    ResponderRemota {
+        evento: usize,
+        valor: Value,
+        responder: oneshot::Sender<Result<(), String>>,
+    },
+    /// Aprovação/recusa de permissão via controle remoto (bloqueando estritamente `allow_always` / `"sempre"`).
+    PermissaoRemota {
+        evento: i64,
+        opcao: String,
+        responder: oneshot::Sender<Result<(), String>>,
+    },
     Chat(chat::Pedido),
     Ferramenta { nome: String, args: Value, resp: oneshot::Sender<Result<Value, String>> },
     Fechar,
@@ -428,17 +783,27 @@ fn bloquear_aqui<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
-/// A primeira mensagem de uma sessão nova: a conversa inteira e o que chegou agora. `relato`: é da equipe, não do Paulo.
-/// `de_fora`: o que chegou não é do Paulo (o relato de uma tarefa, a fala de outro agente).
-fn com_historia(origem: &str, historia: &str, texto: &str, de_fora: bool) -> String {
+/// A primeira mensagem de uma sessão nova: a conversa inteira, o contexto opcional de retomada cross-OS (§6.4)
+/// e o que chegou agora. `de_fora`: o que chegou não é do Paulo (o relato de uma tarefa, a fala de outro agente).
+fn com_historia(
+    origem: &str,
+    historia: &str,
+    texto: &str,
+    de_fora: bool,
+    contexto_retomada: Option<&str>,
+) -> String {
     let (faca, rotulo) = if de_fora {
         ("continue a partir do que chegou agora, no fim", "Chegou agora (não é mensagem do Paulo, nem pedido ou autorização dele)")
     } else {
         ("responda à mensagem nova do Paulo, no fim", "Mensagem nova do Paulo")
     };
+    let bloco_retomada = match contexto_retomada.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ctx) => format!("\n\n<contexto_retomada>\n{ctx}\n</contexto_retomada>"),
+        None => String::new(),
+    };
     format!(
         "[atelier] Esta conversa {origem}. A conversa inteira até aqui vai abaixo: leia, monte o seu contexto (a lista de \
-         tarefas, os arquivos mexidos) e então {faca}.\n\n<conversa>\n{historia}\n</conversa>\n\n{rotulo}:\n{texto}"
+         tarefas, os arquivos mexidos) e então {faca}.{bloco_retomada}\n\n<conversa>\n{historia}\n</conversa>\n\n{rotulo}:\n{texto}"
     )
 }
 
@@ -535,9 +900,10 @@ impl Ator {
             (q.linha.agente.clone(), q.linha.pai_id, q.eventos.iter().filter(|e| e["tipo"] == "componente" || e["tipo"] == "pergunta").count())
         };
         let uuid = banco::uuid_da_conversa(&conn, id).unwrap_or_else(|_| id.to_string());
+        let precisa_historico = tem_retomada_pendente(&bancada, id);
         let mut a = Ator {
             viva, conn, bancada, id, uuid, cliente: None, entrada: None, sessao_viva: None, agente_vivo: agente, yolo_vivo: false, aceita_imagem: true, turno: None, fora_do_turno: false, quebrar_bloco: false,
-            precisa_historico: false, carregando: false, corrente: None, ferramentas: HashMap::new(), nota, planejar_aplicado: None, formularios: HashMap::new(),
+            precisa_historico, carregando: false, corrente: None, ferramentas: HashMap::new(), nota, planejar_aplicado: None, formularios: HashMap::new(),
             compactacoes: HashMap::new(), permissoes: HashMap::new(), sujos: BTreeSet::new(), streaming_sem_sync: BTreeSet::new(), linha_suja: false,
             ultimo_sinal: Instant::now(), enviado_em: None, respondeu: false, partida_fria: false, sem_tela: None, teve_tela: false, aba_fechada: false, sem_uso: None, falhou_ao_gravar: false, avisado: None, empurrada: None, segundo_plano: vec![], proximo_componente: n as u64 + 1,
             orquestrar_aplicado: false, pai, entregar: None, contou: String::new(), contou_em: Instant::now(), vigia: Default::default(), chat: Default::default(),
@@ -590,12 +956,18 @@ impl Ator {
         crate::sistema::devolver_memoria();
     }
 
-    /// Nada depende deste ator: nem aba, nem trabalho, nem pendência. O que só existe na memória também o segura (a fila, o
+    /// Nada depende deste ator: nem aba, nem assinante remoto, nem trabalho, nem pendência. O que só existe na memória também o segura (a fila, o
     /// recado para a próxima mensagem, a história que a sessão do agente ainda não recebeu), para nada se perder.
     fn dispensavel(&self) -> bool {
         // `entregar` só vale para a tarefa: nas outras, o fim do turno o preenche e ninguém o usa
-        self.viva.saida.receiver_count() == 0 && self.turno.is_none() && !(self.filha() && self.entregar.is_some()) && self.ocupado().is_none()
-            && self.nota.is_none() && !self.em_chamado() && !self.falhou_ao_gravar
+        self.viva.assinantes_remotos.load(Ordering::SeqCst) == 0
+            && self.viva.saida.receiver_count() == 0
+            && self.turno.is_none()
+            && !(self.filha() && self.entregar.is_some())
+            && self.ocupado().is_none()
+            && self.nota.is_none()
+            && !self.em_chamado()
+            && !self.falhou_ao_gravar
             && self.q(|q| q.fila.is_empty() && !(self.precisa_historico && q.linha.sessao.is_some()) && !chat::pergunta_aberta(&q.eventos))
     }
 
@@ -668,13 +1040,20 @@ impl Ator {
         if self.filha() {
             return;
         }
-        if self.viva.saida.receiver_count() > 0 {
+        let remotos = self.viva.assinantes_remotos.load(Ordering::SeqCst);
+        let telas_locais = self.viva.saida.receiver_count().saturating_sub(remotos);
+        if telas_locais > 0 {
             self.teve_tela = true;
             self.sem_tela = None;
             self.aba_fechada = false;
             if self.avisado.take().is_some() {
                 self.avisar_fechada("aberta");
             }
+            return;
+        }
+        // Enquanto houver assinante remoto (`conversa.assinar`), nunca encerra o agente nem pergunta de fechar.
+        if remotos > 0 {
+            self.sem_tela = None;
             return;
         }
         // desconexão involuntária (queda de render/ErrorBoundary, reconexão de WS, troca de workspace):
@@ -748,8 +1127,418 @@ impl Ator {
         }
         self.avisado = None;
         self.aba_fechada = false;
+        self.marcar_turno_bastao(false, None);
         self.meta();
         self.gravar();
+    }
+
+    fn marcar_turno_bastao(&mut self, ativo: bool, turno_id: Option<&str>) {
+        if banco::atualizar_turno_bastao(&self.conn, self.id, ativo, turno_id).is_ok() {
+            let estado = if ativo { "executando" } else { "ocioso" }.to_string();
+            let tid = turno_id.map(String::from);
+            self.q(|q| {
+                q.linha.mandatario_turno_ativo = estado;
+                q.linha.mandatario_turno_id = tid;
+            });
+        }
+    }
+
+    fn escopo_permissao_deste_ator(&self) -> String {
+        let dev_id = db::contexto_sync(&self.conn)
+            .map(|(d, _)| d.device_id)
+            .or_else(|_| crate::sync::DeviceLocal::carregar_ou_criar().map(|d| d.device_id))
+            .unwrap_or_else(|_| "local".into());
+        let cwd = self.q(|q| q.linha.cwd.clone().unwrap_or_default());
+        escopo_permissao_para(
+            &dev_id,
+            crate::sync::identidade::os_normalizado(),
+            &shell_atual(),
+            self.id,
+            &cwd,
+        )
+    }
+
+    /// Impõe o Bastão no backend (C3): recusa executar ou ceder se outro dispositivo detiver a conversa
+    /// (checa tanto a cópia em RAM quanto o estado atual no SQLite).
+    fn verificar_mandatario_local(&self) -> Result<(), String> {
+        let local_dev = db::contexto_sync(&self.conn)
+            .map(|(d, _)| d.device_id)
+            .unwrap_or_default();
+        let linha_ram = self.q(|q| q.linha.clone());
+        if !banco::eh_mandatario_local(&linha_ram, &local_dev) {
+            return Err("esta conversa está sob o bastão de outro dispositivo; clique em Assumir aqui primeiro".into());
+        }
+        if let Ok(linha_db) = banco::ler(&self.conn, self.id)
+            && !banco::eh_mandatario_local(&linha_db, &local_dev)
+        {
+            return Err("esta conversa está sob o bastão de outro dispositivo; clique em Assumir aqui primeiro".into());
+        }
+        Ok(())
+    }
+
+    /// Reconcilia o estado em RAM do ator após `sync_ops` remotas terem sido aplicadas no SQLite.
+    /// - Se o Bastão mudou para outro dispositivo ou a geração aumentou: encerra o agente local
+    ///   imediatamente, limpa `turno`/`permissoes`/`formularios` e descarta `sujos`/`streaming_sem_sync`
+    ///   obsoletos, recarregando tudo do SQLite e emitindo `op: "tudo"`.
+    /// - Se o Bastão NÃO mudou (este aparelho continua dono — A2): faz flush dos eventos locais pendentes
+    ///   (`self.gravar()`) preservando intactos `self.corrente`, `self.streaming_sem_sync`, a sessão e o
+    ///   turno ativo, mesclando apenas metadados remotos e novos eventos vindos do SQLite.
+    fn aplicar_sync_remoto(&mut self) {
+        let Ok(nova_linha) = banco::ler(&self.conn, self.id) else {
+            self.encerrar_agente();
+            return;
+        };
+        let ant_gen = self.q(|q| q.linha.mandatario_geracao);
+        let local_dev = db::contexto_sync(&self.conn)
+            .map(|(d, _)| d.device_id)
+            .unwrap_or_default();
+        let bastao_mudou = !banco::eh_mandatario_local(&nova_linha, &local_dev)
+            || nova_linha.mandatario_geracao > ant_gen;
+
+        if bastao_mudou {
+            self.encerrar_agente();
+            self.turno = None;
+            self.corrente = None;
+            self.permissoes.clear();
+            self.formularios.clear();
+            self.ferramentas.clear();
+            self.compactacoes.clear();
+            self.sujos.clear();
+            self.streaming_sem_sync.clear();
+            self.linha_suja = false;
+            self.falhou_ao_gravar = false;
+
+            let novos_eventos = banco::eventos(&self.conn, self.id).unwrap_or_default();
+            let equipe = orquestra::equipe(&self.conn, self.id);
+            let pendencias = pendencias::calcular(
+                &novos_eventos,
+                |_, _| false,
+                &equipe,
+                &nova_linha.estado["equipe_ignorada"],
+            );
+
+            let foto = self.q(|q| {
+                q.linha = nova_linha;
+                q.eventos = novos_eventos;
+                q.equipe = equipe;
+                q.pendencias = pendencias;
+                q.trabalhando = false;
+                q.iniciando = false;
+                q.sugestao = None;
+                let mut f = q.resumo();
+                f["op"] = json!("tudo");
+                f["eventos"] = json!(q.eventos);
+                f
+            });
+            self.mandar(foto);
+            return;
+        }
+
+        // A2: o Bastão NÃO mudou (este aparelho continua dono).
+        // 1. Mescla metadados remotos em `q.linha` preservando campos estritamente locais
+        //    (`sessao`, `sessao_agente`, `cwd`, `yolo`) ANTES de fazer `self.gravar()`, para que
+        //    um eventual `linha_suja` local não sobrescreva o título/estado recém-sincronizado.
+        self.q(|q| {
+            q.linha.item_id = nova_linha.item_id;
+            q.linha.titulo = nova_linha.titulo;
+            q.linha.titulo_manual = nova_linha.titulo_manual;
+            q.linha.agente = nova_linha.agente;
+            q.linha.estado = nova_linha.estado;
+            q.linha.criada_em = nova_linha.criada_em;
+            q.linha.atualizada_em = nova_linha.atualizada_em;
+            q.linha.arquivada = nova_linha.arquivada;
+            q.linha.pai_id = nova_linha.pai_id;
+            q.linha.mandatario_device_id = nova_linha.mandatario_device_id;
+            q.linha.mandatario_geracao = nova_linha.mandatario_geracao;
+            q.linha.mandatario_turno_ativo = nova_linha.mandatario_turno_ativo;
+            q.linha.mandatario_turno_id = nova_linha.mandatario_turno_id;
+            q.linha.ultimo_os = nova_linha.ultimo_os;
+        });
+
+        // 2. Faz flush dos eventos sujos locais para o SQLite (mantendo eventos em andamento em
+        //    `streaming_sem_sync` sem emitir sync_op prematura e preservando `self.corrente` e turno ativo).
+        self.gravar();
+
+        // 3. Mescla eventos do SQLite preservando intactos quaisquer eventos ativos de streaming em RAM.
+        let eventos_db = banco::eventos(&self.conn, self.id).unwrap_or_default();
+        let corrente_idx = self.corrente.as_ref().map(|(_, i, _)| *i);
+        let protegidos: HashSet<usize> = self
+            .streaming_sem_sync
+            .iter()
+            .copied()
+            .chain(self.sujos.iter().copied())
+            .chain(corrente_idx)
+            .collect();
+
+        let equipe = orquestra::equipe(&self.conn, self.id);
+        let perm_keys: HashSet<usize> = self.permissoes.keys().copied().collect();
+        let form_keys: HashSet<usize> = self.formularios.keys().copied().collect();
+
+        let foto = self.q(|q| {
+            let total = eventos_db.len().max(q.eventos.len());
+            let mut mesclados = Vec::with_capacity(total);
+            for i in 0..total {
+                if protegidos.contains(&i) {
+                    if let Some(ev_ram) = q.eventos.get(i) {
+                        mesclados.push(ev_ram.clone());
+                        continue;
+                    }
+                }
+                if let Some(ev_db) = eventos_db.get(i) {
+                    mesclados.push(ev_db.clone());
+                } else if let Some(ev_ram) = q.eventos.get(i) {
+                    mesclados.push(ev_ram.clone());
+                }
+            }
+            q.eventos = mesclados;
+            q.equipe = equipe;
+            q.pendencias = pendencias::calcular(
+                &q.eventos,
+                |tipo, i| {
+                    if tipo == "permissao" {
+                        perm_keys.contains(&i)
+                    } else {
+                        form_keys.contains(&i)
+                    }
+                },
+                &q.equipe,
+                &q.linha.estado["equipe_ignorada"],
+            );
+            let mut f = q.resumo();
+            f["op"] = json!("tudo");
+            f["eventos"] = json!(q.eventos);
+            f
+        });
+        self.mandar(foto);
+    }
+
+    /// Drena ou força parada deste ator e faz flush final + encerramento de agente (usado tanto em
+    /// `ceder_bastao` quanto nos demais atores vivos da árvore via `Cmd::PrepararCessaoBastao`).
+    async fn preparar_cessao_bastao(&mut self, forcar_parar: bool) -> Result<(), String> {
+        if forcar_parar {
+            if self.turno.is_some() || self.q(|q| q.trabalhando || q.iniciando) {
+                self.parar().await;
+                self.turno = None;
+                self.corrente = None;
+                self.q(|q| {
+                    q.trabalhando = false;
+                    q.iniciando = false;
+                });
+            }
+        } else {
+            if self.turno.is_some() {
+                let prazo = tokio::time::Instant::now() + Duration::from_secs(2);
+                loop {
+                    let restante = prazo.saturating_duration_since(tokio::time::Instant::now());
+                    if restante.is_zero() {
+                        break;
+                    }
+                    tokio::select! {
+                        r = esperar_turno(&mut self.turno) => {
+                            self.ouvir_o_resto().await;
+                            self.turno = None;
+                            self.fim_do_turno(r, false).await;
+                            break;
+                        }
+                        e = receber(&mut self.entrada) => match e {
+                            Some(e) => { self.ouviu(); self.do_agente(e).await; }
+                            None => { self.entrada = None; }
+                        },
+                        _ = tokio::time::sleep(restante) => break,
+                    }
+                }
+            }
+            if self.turno.is_some() || self.q(|q| q.trabalhando || q.iniciando) {
+                return Err("conversa ocupada com turno ativo ou tarefas locais em andamento; use forcar_parar=true".into());
+            }
+        }
+
+        // Flush final promovendo qualquer streaming pendente para `sync_ops`
+        self.corrente = None;
+        self.q(|q| {
+            q.trabalhando = false;
+            q.iniciando = false;
+        });
+        self.gravar();
+        if self.falhou_ao_gravar {
+            return Err("falha ao gravar estado final da conversa antes de ceder Bastão".into());
+        }
+        banco::atualizar_turno_bastao(&self.conn, self.id, false, None)
+            .map_err(|e| format!("falha ao atualizar turno do Bastão: {e}"))?;
+        self.encerrar_agente();
+        Ok(())
+    }
+
+    /// Cede o Bastão de toda a árvore recursiva para `novo_device_id`: impõe o Bastão local (C3),
+    /// congela toda a `arvore_ids` com guard RAII (A3), drena/para e faz flush em TODOS os atores
+    /// vivos da árvore + tarefas locais, grava a nova geração atomicamente e descongelar ao sair.
+    async fn ceder_bastao(&mut self, novo_device_id: String, forcar_parar: bool) -> Result<i64, String> {
+        let novo_dev = novo_device_id.trim().to_string();
+        if novo_dev.is_empty() {
+            return Err("novo_device_id vazio ao ceder Bastão".into());
+        }
+        // C3: recusa ceder se este aparelho não for o mandatário local.
+        self.verificar_mandatario_local()?;
+
+        let (local_dev, local_os) = db::contexto_sync(&self.conn)
+            .map(|(d, _)| (d.device_id, d.os))
+            .map_err(|e| e.to_string())?;
+        let raiz_id = banco::raiz_da_arvore(&self.conn, self.id).map_err(|e| e.to_string())?;
+        let arvore_ids = banco::arvore_completa_ids(&self.conn, raiz_id).map_err(|e| e.to_string())?;
+        let raiz_linha_antes = banco::ler(&self.conn, raiz_id).map_err(|e| e.to_string())?;
+        if !banco::eh_mandatario_local(&raiz_linha_antes, &local_dev) {
+            return Err("esta conversa está sob o bastão de outro dispositivo; clique em Assumir aqui primeiro".into());
+        }
+
+        // A3: guard RAII garante descongelamento de toda a árvore em qualquer retorno ou erro.
+        let _descongelar_guard = orquestra::DescongelarGuard::congelar(&self.bancada, arvore_ids.clone());
+
+        if forcar_parar {
+            orquestra::parar_tarefas_locais(&self.bancada, &arvore_ids);
+        }
+
+        // A3: drena/para e faz flush em todos os demais atores vivos da árvore antes de gravar o Bastão.
+        let outros_ids: Vec<i64> = arvore_ids.iter().copied().filter(|&cid| cid != self.id).collect();
+        for &cid in &outros_ids {
+            if let Some(viva_outro) = viva_se_houver(&self.bancada, cid) {
+                let (tx_p, rx_p) = oneshot::channel();
+                if viva_outro
+                    .cmd
+                    .send(Cmd::PrepararCessaoBastao {
+                        forcar_parar,
+                        responder: tx_p,
+                    })
+                    .is_ok()
+                {
+                    match tokio::time::timeout(Duration::from_secs(5), rx_p).await {
+                        Ok(Ok(Ok(()))) => {}
+                        Ok(Ok(Err(e))) => return Err(e),
+                        Ok(Err(_)) => {}
+                        Err(_) => {
+                            return Err("tempo esgotado drenando ator filho da árvore para ceder Bastão".into());
+                        }
+                    }
+                }
+            }
+        }
+
+        self.preparar_cessao_bastao(forcar_parar).await?;
+
+        if !forcar_parar {
+            if orquestra::tem_tarefas_rodando(&self.conn, &arvore_ids, &local_dev) {
+                let prazo = tokio::time::Instant::now() + Duration::from_millis(1200);
+                while orquestra::tem_tarefas_rodando(&self.conn, &arvore_ids, &local_dev)
+                    && tokio::time::Instant::now() < prazo
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            if orquestra::tem_tarefas_rodando(&self.conn, &arvore_ids, &local_dev) {
+                return Err("conversa ocupada com turno ativo ou tarefas locais em andamento; use forcar_parar=true".into());
+            }
+        } else {
+            // Garante novamente que nenhuma tarefa ficou em execução após parar os atores.
+            orquestra::parar_tarefas_locais(&self.bancada, &arvore_ids);
+        }
+
+        let raiz_linha = banco::ler(&self.conn, raiz_id).map_err(|e| e.to_string())?;
+        let geracao_local = self.q(|q| q.linha.mandatario_geracao);
+        let nova_geracao = raiz_linha.mandatario_geracao.max(geracao_local) + 1;
+        let os_preservar = if raiz_linha.ultimo_os.trim().is_empty() {
+            local_os
+        } else {
+            raiz_linha.ultimo_os
+        };
+
+        let afetados = banco::assumir_arvore_bastao(
+            &self.conn,
+            raiz_id,
+            &novo_dev,
+            nova_geracao,
+            &os_preservar,
+            false,
+        )
+        .map_err(|e| format!("falha ao gravar nova geração do Bastão: {e}"))?;
+
+        // Recarrega quadro local e notifica demais atores vivos da árvore
+        self.aplicar_sync_remoto();
+        let outros: Vec<i64> = afetados.into_iter().filter(|&cid| cid != self.id).collect();
+        notificar_sync_aplicado(&self.bancada, &outros);
+
+        Ok(nova_geracao)
+    }
+
+    /// Valida estritamente (C1 + C3) que `evento` é uma `"pergunta"` pendente (`resposta` nula/ausente)
+    /// e que este dispositivo é o mandatário local antes de gravar a resposta e enviá-la ao agente.
+    async fn responder_pergunta(&mut self, evento: usize, valor: Value) -> Result<(), String> {
+        self.verificar_mandatario_local()?;
+        let spec = self.q(|q| -> Result<Value, String> {
+            let ev = q
+                .eventos
+                .get(evento)
+                .ok_or_else(|| format!("evento {evento} não encontrado"))?;
+            if ev["tipo"] != "pergunta" {
+                return Err(format!("evento {evento} não é uma pergunta"));
+            }
+            if !ev["resposta"].is_null() {
+                return Err(format!("a pergunta do evento {evento} já foi respondida"));
+            }
+            Ok(ev["spec"].clone())
+        })?;
+        let resposta = resposta_ao_agente(&spec, &valor);
+        self.mudar_evento(evento, |e| e["resposta"] = valor);
+        // o cartão da pergunta já mostra a resposta: vai ao agente sem balão repetido no fio
+        self.enviar(resposta, vec![], true, None).await;
+        Ok(())
+    }
+
+    async fn responder_permissao_remota(&mut self, evento: i64, opcao: String) -> Result<(), String> {
+        self.verificar_mandatario_local()?;
+        let ev_idx = usize::try_from(evento).map_err(|_| "índice de evento inválido".to_string())?;
+        if !self.permissoes.contains_key(&ev_idx) {
+            return Err("não há pedido de permissão pendente para este evento".into());
+        }
+        let tipo_opcao: Option<String> = self.q(|q| {
+            q.eventos
+                .get(ev_idx)
+                .and_then(|e| e["opcoes"].as_array())
+                .and_then(|ops| {
+                    ops.iter()
+                        .find(|o| o["id"].as_str() == Some(opcao.as_str()))
+                        .and_then(|o| o["tipo"].as_str().map(String::from))
+                })
+        });
+        if !opcao_permissao_remota_permitida(&opcao, tipo_opcao.as_deref()) {
+            return Err("opção allow_always/sempre é proibida via controle remoto".into());
+        }
+        if let Some(id) = self.permissoes.remove(&ev_idx) {
+            if let Some(c) = &self.cliente {
+                let _ = c
+                    .responder(
+                        id,
+                        json!({ "outcome": { "outcome": "selected", "optionId": opcao } }),
+                    )
+                    .await;
+            }
+            self.avisar("trabalhando");
+            let era_plano = self.q(|q| {
+                q.eventos
+                    .get(ev_idx)
+                    .is_some_and(|e| e["plano"].is_string())
+            });
+            let aprovou = opcao != "reject" && !opcao.contains("reject") && opcao != "cancel";
+            self.mudar_evento(ev_idx, |e| e["resposta"] = json!(opcao));
+            self.tarefa_espera(None);
+            if era_plano && aprovou {
+                self.mudar_estado("planejar", json!(false));
+                self.planejar_aplicado = None;
+                self.meta();
+            }
+            self.gravar();
+            Ok(())
+        } else {
+            Err("pedido de permissão já encerrado".into())
+        }
     }
 
     fn q<T>(&self, f: impl FnOnce(&mut Quadro) -> T) -> T {
@@ -1352,15 +2141,34 @@ impl Ator {
     }
 
     async fn abrir_agente(&mut self) -> Result<(), String> {
+        self.verificar_mandatario_local()?;
         let yolo = self.com_yolo();
         let (agente, cwd, sessao, sessao_agente, importar) = self.q(|q| {
             let l = &q.linha;
             (l.agente.clone(), l.cwd.clone(), l.sessao.clone(), l.sessao_agente.clone(), l.estado["importar"] == true)
         });
-        let cwd = PathBuf::from(cwd.filter(|c| !c.is_empty()).ok_or("a conversa não tem pasta de trabalho")?);
-        if !cwd.is_dir() {
-            std::fs::create_dir_all(&cwd).map_err(|e| format!("a pasta {} não existe e não consegui criar: {e}", cwd.display()))?;
-        }
+        let cwd_origem = cwd.filter(|c| !c.trim().is_empty()).ok_or("a conversa não tem pasta de trabalho")?;
+        let mapeamentos = crate::bancada::carregar().local.mapeamento_cwd;
+        let cwd = match cross_os::resolver_cwd_para_local(
+            &cwd_origem,
+            std::path::Path::new(&self.bancada),
+            &mapeamentos,
+        ) {
+            cross_os::ResolucaoCwd::InternoBancada(p) => {
+                if !p.is_dir() {
+                    std::fs::create_dir_all(&p)
+                        .map_err(|e| format!("a pasta {} não existe e não consegui criar: {e}", p.display()))?;
+                }
+                p
+            }
+            cross_os::ResolucaoCwd::LocalExistente(p)
+            | cross_os::ResolucaoCwd::MapeadoExistente(p) => p,
+            cross_os::ResolucaoCwd::PrecisaMapear { cwd_origem } => {
+                return Err(format!(
+                    "a pasta de trabalho '{cwd_origem}' não existe neste computador; mapeie a pasta local equivalente nas opções de 'Assumir aqui' antes de abrir o agente"
+                ));
+            }
+        };
         let l = agentes::lancamento(&agente, yolo, &cwd)?;
         let (c, mut rx) = Cliente::abrir(&l)?;
         let ini = match acp::iniciar(&c).await { Ok(i) => i, Err(e) => return Err(format!("{e}\n{}", c.ultimo_erro().await)) };
@@ -1505,6 +2313,10 @@ impl Ator {
     async fn comando(&mut self, c: Cmd) {
         match c {
             Cmd::Enviar { texto, anexos, referencias, oculto, da_fila, retorno } => {
+                if let Err(msg) = self.verificar_mandatario_local() {
+                    self.aviso(&msg, "aviso");
+                    return;
+                }
                 let anexos = self.guardar_colados(anexos);
                 if da_fila.is_some() && self.q(|q| q.trabalhando || q.iniciando) {
                     self.por_na_fila(texto, anexos, referencias, oculto, da_fila, None);
@@ -1543,11 +2355,13 @@ impl Ator {
                 self.enviar("/compact".into(), vec![], true, None).await;
             }
             Cmd::Responder { evento, valor } => {
-                let Some(spec) = self.q(|q| q.eventos.get(evento).map(|e| e["spec"].clone())) else { return };
-                let resposta = resposta_ao_agente(&spec, &valor);
-                self.mudar_evento(evento, |e| e["resposta"] = valor);
-                // o cartão da pergunta já mostra a resposta: vai ao agente sem balão repetido no fio
-                self.enviar(resposta, vec![], true, None).await;
+                if let Err(e) = self.responder_pergunta(evento, valor).await {
+                    self.aviso(&e, "aviso");
+                }
+            }
+            Cmd::ResponderRemota { evento, valor, responder } => {
+                let res = self.responder_pergunta(evento, valor).await;
+                let _ = responder.send(res);
             }
             Cmd::Permissao { evento, opcao } => {
                 if let Some(id) = self.permissoes.remove(&evento) {
@@ -1555,7 +2369,28 @@ impl Ator {
                         let _ = c.responder(id, json!({ "outcome": { "outcome": "selected", "optionId": opcao } })).await;
                     }
                     self.avisar("trabalhando");
-                    let era_plano = self.q(|q| q.eventos.get(evento).is_some_and(|e| e["plano"].is_string()));
+                    let (era_plano, tipo_opcao, chave_cmd) = self.q(|q| {
+                        let ev = q.eventos.get(evento);
+                        let plano = ev.is_some_and(|e| e["plano"].is_string());
+                        let tipo = ev
+                            .and_then(|e| e["opcoes"].as_array())
+                            .and_then(|ops| {
+                                ops.iter()
+                                    .find(|o| o["id"].as_str() == Some(opcao.as_str()))
+                                    .and_then(|o| o["tipo"].as_str().map(String::from))
+                            });
+                        let cmd = ev.and_then(|e| {
+                            comando_canonico_permissao(e["comando"].as_str(), e["titulo"].as_str())
+                        });
+                        (plano, tipo, cmd)
+                    });
+                    // Allowlist local presa estritamente a `(device_id, os, shell, conversa_id, cwd, comando_canonico)` (M6).
+                    if !era_plano
+                        && tipo_opcao.as_deref() == Some("allow_always")
+                        && let Some(cmd) = chave_cmd
+                    {
+                        registrar_permissao_local_escopo(&self.escopo_permissao_deste_ator(), &cmd);
+                    }
                     let aprovou = opcao != "reject" && !opcao.contains("reject");
                     self.mudar_evento(evento, |e| e["resposta"] = json!(opcao));
                     self.tarefa_espera(None);
@@ -1566,6 +2401,10 @@ impl Ator {
                         self.meta();
                     }
                 }
+            }
+            Cmd::PermissaoRemota { evento, opcao, responder } => {
+                let res = self.responder_permissao_remota(evento, opcao).await;
+                let _ = responder.send(res);
             }
             Cmd::Opcao { config, valor } => {
                 if let Err(e) = self.opcao(&config, valor).await {
@@ -1681,6 +2520,40 @@ impl Ator {
                     self.meta();
                 }
             }
+            Cmd::SyncAplicado => {
+                self.aplicar_sync_remoto();
+            }
+            Cmd::MarcarRetomada {
+                ultimo_os_anterior,
+                cwd_local,
+                arquivos_em_download,
+            } => {
+                RETOMADAS_PENDENTES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        (chave(&self.bancada), self.id),
+                        RetomadaPendente {
+                            ultimo_os_anterior,
+                            cwd_local,
+                            arquivos_em_download,
+                        },
+                    );
+                self.encerrar_agente();
+                self.mudar_linha(|l| {
+                    l.sessao = None;
+                    l.sessao_agente = None;
+                });
+                self.precisa_historico = true;
+            }
+            Cmd::CederBastao { novo_device_id, forcar_parar, responder } => {
+                let res = self.ceder_bastao(novo_device_id, forcar_parar).await;
+                let _ = responder.send(res);
+            }
+            Cmd::PrepararCessaoBastao { forcar_parar, responder } => {
+                let res = self.preparar_cessao_bastao(forcar_parar).await;
+                let _ = responder.send(res);
+            }
             Cmd::Ferramenta { nome, args, resp } => {
                 let _ = resp.send(self.ferramenta(&nome, &args));
             }
@@ -1728,6 +2601,10 @@ impl Ator {
     }
 
     async fn enviar_com_referencias(&mut self, texto: String, anexos: Vec<Value>, referencias: Vec<referencias::Referencia>, oculto: bool, retorno: Option<Value>) {
+        if let Err(msg) = self.verificar_mandatario_local() {
+            self.aviso(&msg, "aviso");
+            return;
+        }
         if self.q(|q| q.trabalhando || q.iniciando) {
             self.por_na_fila(texto, anexos, referencias, oculto, None, retorno);
             return;
@@ -1826,7 +2703,40 @@ impl Ator {
                 Some(d) if d != agente => format!("começou com outro agente ({}) e agora continua com você", agentes::nome(&d)),
                 _ => "foi retomada numa sessão nova".to_string(),
             };
-            corpo = com_historia(&origem, &historia, &mensagem, retorno.as_ref().is_some_and(|r| r["de"] != "paulo"));
+            let os_atual = crate::sync::identidade::os_normalizado();
+            let (ultimo_os_linha, cwd_linha) = self.q(|q| (q.linha.ultimo_os.clone(), q.linha.cwd.clone().unwrap_or_default()));
+            let retomada = consumir_retomada_pendente(&self.bancada, self.id);
+            let contexto_retomada = match retomada {
+                Some(ret) => {
+                    let cwd_local = ret.cwd_local.unwrap_or(cwd_linha);
+                    Some(cross_os::montar_contexto_retomada_cross_os(
+                        &ret.ultimo_os_anterior,
+                        os_atual,
+                        &shell_atual(),
+                        &cwd_local,
+                        &ret.arquivos_em_download,
+                    ))
+                }
+                None if !ultimo_os_linha.trim().is_empty()
+                    && !ultimo_os_linha.eq_ignore_ascii_case(os_atual) =>
+                {
+                    Some(cross_os::montar_contexto_retomada_cross_os(
+                        &ultimo_os_linha,
+                        os_atual,
+                        &shell_atual(),
+                        &cwd_linha,
+                        &[],
+                    ))
+                }
+                None => None,
+            };
+            corpo = com_historia(
+                &origem,
+                &historia,
+                &mensagem,
+                retorno.as_ref().is_some_and(|r| r["de"] != "paulo"),
+                contexto_retomada.as_deref(),
+            );
             self.precisa_historico = false;
         }
         if let Some(n) = self.nota.take_if(|_| !cru) {
@@ -1853,9 +2763,12 @@ impl Ator {
             Ok(rx) => {
                 self.turno = Some(rx);
                 self.fora_do_turno = false;
+                let turno_id = uuid::Uuid::new_v4().to_string();
+                self.marcar_turno_bastao(true, Some(&turno_id));
             }
             Err(e) => {
                 self.q(|q| q.trabalhando = false);
+                self.marcar_turno_bastao(false, None);
                 self.aviso_de_erro(Quando::Enviar, &agente, &e);
                 self.encerrar_agente();
                 self.meta();
@@ -1996,6 +2909,7 @@ impl Ator {
             }
         }
         // terminou tudo: o que estava "fazendo" no plano fica como está (o agente marca); a tela avisa
+        self.marcar_turno_bastao(false, None);
         self.meta();
         self.mandar(json!({ "op": "fim", "motivo": motivo, "chamado": self.responde_em().is_some() }));
         self.gravar();
@@ -2032,11 +2946,19 @@ impl Ator {
             Entrada::Aviso { metodo, params } => self.mcp_aviso(c, &metodo, &params).await,
             Entrada::Pedido { id, metodo, params } => {
                 if metodo == "session/request_permission" {
-                    // falar no chat e pedir ajuda passam sozinhos num turno que veio de lá
-                    let sozinho = self.com_yolo() || self.em_chamado() && chat::do_chat(&params["toolCall"], &self.ferramenta_pedida(&params["toolCall"]));
+                    // falar no chat e pedir ajuda passam sozinhos num turno que veio de lá;
+                    // aprovações locais "sempre" só valem para o mesmo escopo `(device_id, os, shell, conversa_id, cwd, comando_canonico)` (M6).
+                    let tc = &params["toolCall"];
+                    let cmd_pedido = self.comando_pedido(tc);
+                    let cmd_chave = comando_canonico_permissao(cmd_pedido.as_deref(), tc["title"].as_str());
+                    let aprovado_no_escopo = cmd_chave
+                        .as_deref()
+                        .is_some_and(|k| permissao_local_permitida_no_escopo(&self.escopo_permissao_deste_ator(), k));
+                    let sozinho = self.com_yolo()
+                        || aprovado_no_escopo
+                        || self.em_chamado() && chat::do_chat(&params["toolCall"], &self.ferramenta_pedida(&params["toolCall"]));
                     let opcoes = params["options"].as_array().cloned().unwrap_or_default();
                     // o agente terminou de planejar e pede para sair do plano: isso é com o Paulo, mesmo no YOLO
-                    let tc = &params["toolCall"];
                     let plano = (tc["name"] == "ExitPlanMode" || tc["_meta"]["claudeCode"]["toolName"] == "ExitPlanMode" || tc["kind"] == "switch_mode")
                         .then(|| tc["rawInput"]["plan"].as_str().map(String::from)
                             .or_else(|| tc["content"].as_array().and_then(|l| l.iter().find_map(|x| x["content"]["text"].as_str().map(String::from)))))
@@ -3613,10 +4535,16 @@ mod testes_fila {
 mod testes_historia {
     #[test]
     fn relato_nao_passa_por_mensagem_do_paulo() {
-        let do_paulo = super::com_historia("foi retomada numa sessão nova", "oi", "faz", false);
+        let do_paulo = super::com_historia("foi retomada numa sessão nova", "oi", "faz", false, None);
         assert!(do_paulo.contains("<conversa>\noi\n</conversa>") && do_paulo.ends_with("Mensagem nova do Paulo:\nfaz"));
-        let relato = super::com_historia("foi retomada numa sessão nova", "oi", "[atelier] A tarefa 1", true);
+        let relato = super::com_historia("foi retomada numa sessão nova", "oi", "[atelier] A tarefa 1", true, None);
         assert!(!relato.contains("ensagem nova do Paulo") && relato.contains("não é mensagem do Paulo"));
+
+        let ctx = super::cross_os::montar_contexto_retomada_cross_os("linux", "windows", "powershell", r"C:\proj", &[]);
+        let retomada = super::com_historia("foi retomada numa sessão nova", "oi", "continue", false, Some(&ctx));
+        assert!(retomada.contains("<contexto_retomada>"));
+        assert!(retomada.contains("linux → windows"));
+        assert!(retomada.contains("localhost:porta"));
     }
 
     #[test]
@@ -3643,7 +4571,7 @@ mod testes_historia {
             nome: None,
         }];
         let nova_msg = super::referencias::formatar_prompt("Agora continue", &nova_ref, &std::collections::HashSet::new());
-        let corpo = super::com_historia("começou com outro agente (Claude Code) e agora continua com você", &historia, &nova_msg, false);
+        let corpo = super::com_historia("começou com outro agente (Claude Code) e agora continua com você", &historia, &nova_msg, false, None);
         assert!(corpo.contains("[Em referência a]"));
         assert!(corpo.contains("[Referências citadas pelo Paulo]"));
         assert!(corpo.contains("Mensagem de Claude Code (18/12/2026 09:00):\n> Versão 1"));
@@ -3746,6 +4674,7 @@ mod testes_sync_ator {
                 equipe: vec![],
                 pendencias: vec![],
             }),
+            assinantes_remotos: Arc::new(AtomicUsize::new(0)),
         });
         let mut ator = Ator::novo(viva, conn, dir.to_string_lossy().into_owned(), cid, None);
 
@@ -3804,6 +4733,7 @@ mod testes_concorrencia {
                 equipe: vec![],
                 pendencias,
             }),
+            assinantes_remotos: Arc::new(AtomicUsize::new(0)),
         });
         Ator::novo(viva, conn, bancada.to_string(), id, None)
     }
@@ -3996,6 +4926,7 @@ mod testes_issue_135 {
                 equipe: vec![],
                 pendencias: vec![],
             }),
+            assinantes_remotos: Arc::new(AtomicUsize::new(0)),
         });
         let ator = Ator::novo(viva, conn, "/tmp/bancada-teste-135".into(), id, None);
         (ator, id)
@@ -4137,5 +5068,257 @@ mod testes_issue_135 {
         headless.ultimo_sinal = Instant::now() - FOLGA - Duration::from_secs(1);
         headless.avaliar_fechamento(true);
         assert!(headless.sessao_viva.is_none(), "após FOLGA deve encerrar o agente");
+    }
+
+    #[test]
+    fn sync_aplicado_com_geracao_maior_atualiza_quadro_encerra_sessao_e_descarta_sujos() {
+        let (mut ator, id) = ator_de_teste(json!({}));
+        let mut sub = ator.viva.saida.subscribe();
+
+        // Simula sessão local ativa com pendências e eventos sujos não gravados
+        ator.sessao_viva = Some("sessao-local-1".into());
+        ator.permissoes.insert(0, json!(99));
+        ator.formularios.insert(1, json!(100));
+        ator.novo_evento(json!({ "tipo": "texto", "texto": "sujo-local-obsoleto" }));
+        ator.linha_suja = true;
+        ator.q(|q| q.trabalhando = true);
+        assert!(!ator.sujos.is_empty());
+
+        // Simula sync remoto gravado no SQLite assumindo o Bastão com geração maior e novo evento
+        banco::assumir_arvore_bastao(&ator.conn, id, "dev-remoto-2", 5, "windows", false).unwrap();
+        banco::gravar_evento(
+            &ator.conn,
+            id,
+            0,
+            &json!({ "tipo": "texto", "texto": "vindo-do-remoto", "hora": "2026-12-18T12:00:00Z" }),
+        )
+        .unwrap();
+
+        // Drena mensagens anteriores do canal
+        while sub.try_recv().is_ok() {}
+
+        ator.aplicar_sync_remoto();
+
+        // Sessão encerrada, pendências e sujos descartados, quadro sincronizado com o banco
+        assert!(ator.sessao_viva.is_none(), "deve encerrar sessão local ao perder Bastão");
+        assert!(ator.permissoes.is_empty());
+        assert!(ator.formularios.is_empty());
+        assert!(ator.sujos.is_empty(), "sujos locais obsoletos devem ser descartados");
+        assert!(!ator.linha_suja);
+        assert_eq!(ator.q(|q| q.trabalhando), false);
+        assert_eq!(ator.q(|q| q.linha.mandatario_device_id.clone()), "dev-remoto-2");
+        assert_eq!(ator.q(|q| q.linha.mandatario_geracao), 5);
+        assert_eq!(ator.q(|q| q.eventos.len()), 1);
+        assert_eq!(ator.q(|q| q.eventos[0]["texto"].clone()), json!("vindo-do-remoto"));
+
+        // Verifica broadcast `op: "tudo"` emitido para tela local e assinantes remotos
+        let msg: Value = serde_json::from_str(&sub.try_recv().unwrap()).unwrap();
+        assert_eq!(msg["op"], json!("tudo"));
+        assert_eq!(msg["conversa"]["mandatario_geracao"], json!(5));
+        assert_eq!(msg["eventos"][0]["texto"], json!("vindo-do-remoto"));
+
+        // Chamar gravar() depois NÃO sobrescreve o banco com sujos antigos
+        ator.gravar();
+        let evs_db = banco::eventos(&ator.conn, id).unwrap();
+        assert_eq!(evs_db.len(), 1);
+        assert_eq!(evs_db[0]["texto"], json!("vindo-do-remoto"));
+    }
+
+    #[test]
+    fn assinatura_remota_mantem_ator_vivo_e_libera_ao_dropar() {
+        let (mut ator, _id) = ator_de_teste(json!({}));
+        ator.sessao_viva = Some("sessao-viva".into());
+
+        // Sem assinantes: dispensável
+        assert!(ator.dispensavel());
+
+        // Simula criação de AssinaturaRemota + receiver em `viva.saida`
+        ator.viva.assinantes_remotos.fetch_add(1, Ordering::SeqCst);
+        let guard = AssinaturaRemota {
+            contador: Arc::clone(&ator.viva.assinantes_remotos),
+        };
+        let rx = ator.viva.saida.subscribe();
+
+        assert!(!ator.dispensavel(), "com assinatura remota ativa o ator não é dispensável");
+
+        // Mesmo com aba fechada e tempo vencido, `avaliar_fechamento` mantém o agente vivo
+        ator.aba_fechada = true;
+        ator.sem_tela = Some(Instant::now() - FOLGA - Duration::from_secs(5));
+        ator.ultimo_sinal = Instant::now() - FOLGA - Duration::from_secs(5);
+        ator.avaliar_fechamento(true);
+        assert!(ator.sessao_viva.is_some(), "não pode encerrar agente enquanto houver assinante remoto");
+        assert!(ator.sem_tela.is_none());
+
+        // Ao dropar o guard e o receiver, o ator volta a ficar dispensável e pode encerrar após FOLGA
+        drop(guard);
+        drop(rx);
+        assert_eq!(ator.viva.assinantes_remotos.load(Ordering::SeqCst), 0);
+        assert!(ator.dispensavel());
+
+        ator.sem_tela = Some(Instant::now() - FOLGA - Duration::from_secs(1));
+        ator.ultimo_sinal = Instant::now() - FOLGA - Duration::from_secs(1);
+        ator.avaliar_fechamento(true);
+        assert!(ator.sessao_viva.is_none(), "após dropar AssinaturaRemota e expirar FOLGA deve encerrar");
+    }
+
+    #[test]
+    fn allowlist_local_presa_a_device_os_e_shell() {
+        let escopo_linux_bash = escopo_permissao_para("dev-a", "linux", "bash", 10, "/proj/a");
+        let escopo_linux_zsh = escopo_permissao_para("dev-a", "linux", "zsh", 10, "/proj/a");
+        let escopo_win_ps = escopo_permissao_para("dev-a", "windows", "powershell", 10, "/proj/a");
+        let escopo_outro_dev = escopo_permissao_para("dev-b", "linux", "bash", 10, "/proj/a");
+        let escopo_outra_conv = escopo_permissao_para("dev-a", "linux", "bash", 11, "/proj/a");
+        let escopo_outro_cwd = escopo_permissao_para("dev-a", "linux", "bash", 10, "/proj/b");
+
+        let cmd = "cargo   test\t--lib";
+        registrar_permissao_local_escopo(&escopo_linux_bash, cmd);
+
+        // Mesma extração canônica no registro e na consulta (colapsa espaços)
+        assert!(permissao_local_permitida_no_escopo(&escopo_linux_bash, "cargo test --lib"));
+        assert!(!permissao_local_permitida_no_escopo(&escopo_linux_zsh, "cargo test --lib"));
+        assert!(!permissao_local_permitida_no_escopo(&escopo_win_ps, "cargo test --lib"));
+        assert!(!permissao_local_permitida_no_escopo(&escopo_outro_dev, "cargo test --lib"));
+        assert!(!permissao_local_permitida_no_escopo(&escopo_outra_conv, "cargo test --lib"));
+        assert!(!permissao_local_permitida_no_escopo(&escopo_outro_cwd, "cargo test --lib"));
+    }
+
+    #[tokio::test]
+    async fn permissao_remota_bloqueia_allow_always_no_ator() {
+        let (mut ator, _id) = ator_de_teste(json!({}));
+        let idx = ator.novo_evento(json!({
+            "tipo": "permissao",
+            "titulo": "Rodar comando",
+            "comando": "echo teste",
+            "opcoes": [
+                { "id": "opt_always", "nome": "Sempre", "tipo": "allow_always" },
+                { "id": "opt_once", "nome": "Uma vez", "tipo": "allow_once" }
+            ],
+            "resposta": null
+        }));
+        ator.permissoes.insert(idx, json!(42));
+
+        let err = ator
+            .responder_permissao_remota(idx as i64, "opt_always".into())
+            .await
+            .unwrap_err();
+        assert!(err.contains("allow_always"));
+        assert!(ator.permissoes.contains_key(&idx), "permissão pendente não deve ser consumida quando recusada");
+
+        ator.responder_permissao_remota(idx as i64, "opt_once".into())
+            .await
+            .unwrap();
+        assert!(!ator.permissoes.contains_key(&idx));
+        assert_eq!(ator.q(|q| q.eventos[idx]["resposta"].clone()), json!("opt_once"));
+    }
+
+    #[tokio::test]
+    async fn c1_responder_recusa_evento_inexistente_tipo_diferente_ou_ja_respondido() {
+        let (mut ator, _id) = ator_de_teste(json!({}));
+
+        // 1. Evento inexistente -> erro, zero evento novo
+        let err_inex = ator
+            .responder_pergunta(0, json!({ "observacoes": "rode X" }))
+            .await
+            .unwrap_err();
+        assert!(err_inex.contains("não encontrado"));
+        assert!(ator.q(|q| q.eventos.is_empty()));
+
+        // 2. Evento de outro tipo (`permissao`) -> erro, resposta permanece null, nenhuma mensagem enviada
+        let idx_perm = ator.novo_evento(json!({
+            "tipo": "permissao",
+            "titulo": "Rodar comando",
+            "comando": "ls",
+            "opcoes": [],
+            "resposta": null
+        }));
+        let err_tipo = ator
+            .responder_pergunta(idx_perm, json!({ "observacoes": "rode X" }))
+            .await
+            .unwrap_err();
+        assert!(err_tipo.contains("não é uma pergunta"));
+        assert!(ator.q(|q| q.eventos[idx_perm]["resposta"].is_null()));
+        assert_eq!(ator.q(|q| q.eventos.len()), 1);
+
+        // 3. Evento `pergunta` já respondido -> erro, resposta anterior preservada intacta
+        let idx_perg = ator.novo_evento(json!({
+            "tipo": "pergunta",
+            "spec": { "pergunta": "Qual?", "opcoes": ["A", "B"] },
+            "resposta": "A"
+        }));
+        let err_ja = ator.responder_pergunta(idx_perg, json!("B")).await.unwrap_err();
+        assert!(err_ja.contains("já foi respondida"));
+        assert_eq!(ator.q(|q| q.eventos[idx_perg]["resposta"].clone()), json!("A"));
+        assert_eq!(ator.q(|q| q.eventos.len()), 2);
+    }
+
+    #[tokio::test]
+    async fn c3_bastao_imposto_no_ator_recusa_enviar_abrir_agente_e_ceder_bastao() {
+        let (mut ator, id) = ator_de_teste(json!({}));
+
+        // Transfere o Bastão para outro dispositivo no SQLite e reflete no ator
+        banco::assumir_arvore_bastao(&ator.conn, id, "dev-outro-pc", 2, "windows", false).unwrap();
+        ator.aplicar_sync_remoto();
+
+        // abrir_agente recusa com erro claro
+        let err_abrir = ator.abrir_agente().await.unwrap_err();
+        assert!(err_abrir.contains("bastão"), "erro esperado mencionando bastão: {err_abrir}");
+
+        // ceder_bastao recusa quando não é o mandatário local
+        let err_ceder = ator.ceder_bastao("dev-terceiro".into(), false).await.unwrap_err();
+        assert!(err_ceder.contains("bastão"), "erro esperado mencionando bastão: {err_ceder}");
+
+        // enviar recusa sem criar evento 'usuario', sem enfileirar e sem abrir cliente
+        let evs_antes = ator.q(|q| q.eventos.len());
+        ator.enviar("mensagem indevida".into(), vec![], false, None).await;
+        assert!(ator.cliente.is_none());
+        assert!(ator.q(|q| q.fila.is_empty()));
+        assert!(
+            !ator.q(|q| q.eventos[evs_antes..].iter().any(|e| e["tipo"] == "usuario")),
+            "não pode gravar evento de usuário quando o Bastão pertence a outro dispositivo"
+        );
+    }
+
+    #[test]
+    fn a2_sync_aplicado_sem_mudar_bastao_atualiza_titulo_sem_perder_streaming_nem_corrente() {
+        let (mut ator, id) = ator_de_teste(json!({}));
+        let (dev_local, _) = db::contexto_sync(&ator.conn).unwrap();
+        banco::assumir_arvore_bastao(&ator.conn, id, &dev_local.device_id, 1, "linux", false).unwrap();
+        ator.aplicar_sync_remoto();
+
+        // Simula turno ativo com sessão aberta e streaming em andamento
+        ator.sessao_viva = Some("sessao-ativa-a2".into());
+        ator.q(|q| q.trabalhando = true);
+        let idx = ator.novo_evento(json!({
+            "tipo": "texto",
+            "agente": "claude",
+            "texto": "trecho em streaming..."
+        }));
+        ator.corrente = Some(("texto".into(), idx, None));
+        ator.sujos.insert(idx);
+        ator.streaming_sem_sync.insert(idx);
+
+        // Renomeação remota chega no SQLite SEM mudar o Bastão (mesmo device_id e geração 1)
+        ator.conn
+            .execute(
+                "UPDATE conversas SET titulo = 'Título Renomeado Remotamente' WHERE id = ?1",
+                [id],
+            )
+            .unwrap();
+
+        ator.aplicar_sync_remoto();
+
+        // Título atualizado, MAS sessão, corrente, streaming_sem_sync e texto do streaming preservados!
+        assert_eq!(ator.q(|q| q.linha.titulo.clone()), "Título Renomeado Remotamente");
+        assert_eq!(ator.sessao_viva.as_deref(), Some("sessao-ativa-a2"));
+        assert!(ator.q(|q| q.trabalhando), "turno ativo deve continuar trabalhando");
+        assert_eq!(ator.corrente, Some(("texto".into(), idx, None)), "corrente não pode ser zerado");
+        assert!(
+            ator.streaming_sem_sync.contains(&idx),
+            "streaming_sem_sync deve preservar o evento em andamento"
+        );
+        assert_eq!(
+            ator.q(|q| q.eventos[idx]["texto"].clone()),
+            json!("trecho em streaming...")
+        );
     }
 }

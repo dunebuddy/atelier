@@ -4,6 +4,7 @@
 //! `db::abrir_com_device` dentro de `tokio::task::spawn_blocking`), jamais cruzando `.await`
 //! para manter acesso WAL sem lock contention.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use ed25519_dalek::SigningKey;
@@ -52,6 +53,7 @@ pub struct ResultadoAplicacaoLote {
     pub enfileiradas_inbox: u32,
     pub conflitos_salvos: u32,
     pub inbox_pendentes: u64,
+    pub conversa_ids_afetados: Vec<i64>,
 }
 
 fn parse_json(texto: &str, padrao: Value) -> Value {
@@ -287,9 +289,11 @@ fn ler_ops_para_peer_janela(
 /// - Operações locais (`op.device_id == local_device_id`) são assinadas com `local_signing` via
 ///   [`selar_op_p1`] (persistindo `sync_ops.assinatura` se ainda estiver `NULL`);
 /// - Operações retransmitidas de outros nós usam a assinatura Ed25519 original preservada em
-///   `sync_ops.assinatura` + `resolver_device_pub(&op.device_id)` via [`selar_op_p1_retransmitida`].
-///   Se o autor original estiver revogado/indisponível ou a assinatura estiver ausente/inválida,
-///   a operação é pulada com segurança sem interromper o lote.
+///   `sync_ops.assinatura` + `resolver_relay(&op.device_id)` (que devolve `(autor_pub, versao_relay, k_relay)`)
+///   via [`selar_op_p1_retransmitida`]. Para autores `Revogado`/`Aposentado`, `resolver_relay`
+///   fornece a chave histórica `versao_corte` do anel para selar o envelope sem depender de HLC.
+///   Se o autor original não for elegível ou a chave/assinatura estiver indisponível, a operação
+///   é pulada com segurança sem interromper o lote.
 #[allow(clippy::too_many_arguments)]
 pub fn ler_lote_para_peer<F>(
     conn: &Connection,
@@ -301,10 +305,10 @@ pub fn ler_lote_para_peer<F>(
     local_device_id: &str,
     dono_id: &str,
     local_signing: &SigningKey,
-    resolver_device_pub: F,
+    resolver_relay: F,
 ) -> ResRede<Option<SyncOpsLote>>
 where
-    F: Fn(&str, &str) -> Option<[u8; 32]>,
+    F: Fn(&str) -> Option<([u8; 32], u32, ChaveSimetrica)>,
 {
     let mut cursor = desde_seq.max(0);
     let mut cifradas: Vec<OpCifradaP1> = Vec::new();
@@ -358,27 +362,29 @@ where
             } else {
                 match (
                     op.assinatura.as_ref().filter(|s| s.len() == 64),
-                    resolver_device_pub(&op.device_id, &op.hlc),
+                    resolver_relay(&op.device_id),
                 ) {
-                    (Some(sig), Some(autor_pub)) => match selar_op_p1_retransmitida(
-                        bancada_id,
-                        &op,
-                        op.seq,
-                        autor_pub,
-                        sig.clone(),
-                        k_bancada,
-                        chave_versao,
-                    ) {
-                        Ok(s) => Some(s),
-                        Err(e) => {
-                            ops_puladas = ops_puladas.saturating_add(1);
-                            eprintln!(
-                                "[atelier-sync] aviso: pulando SyncOp retransmitida '{}' (seq={}) na bancada '{}': {e}",
-                                op.op_id, op.seq, bancada_id
-                            );
-                            None
+                    (Some(sig), Some((autor_pub, versao_relay, k_relay))) => {
+                        match selar_op_p1_retransmitida(
+                            bancada_id,
+                            &op,
+                            op.seq,
+                            autor_pub,
+                            sig.clone(),
+                            &k_relay,
+                            versao_relay,
+                        ) {
+                            Ok(s) => Some(s),
+                            Err(e) => {
+                                ops_puladas = ops_puladas.saturating_add(1);
+                                eprintln!(
+                                    "[atelier-sync] aviso: pulando SyncOp retransmitida '{}' (seq={}) na bancada '{}': {e}",
+                                    op.op_id, op.seq, bancada_id
+                                );
+                                None
+                            }
                         }
-                    },
+                    }
                     _ => None,
                 }
             };
@@ -548,6 +554,7 @@ where
     let mut enfileiradas_inbox: u32 = 0;
     let mut conflitos_diretos: u32 = 0;
     let mut seqs_aplicados: Vec<i64> = Vec::with_capacity(ops_validadas.len());
+    let mut conversa_ids_afetados = BTreeSet::<i64>::new();
     let mut ate_seq: i64 = lote.seq_fim.max(0);
     let mut ultimo_hlc = String::new();
 
@@ -561,11 +568,21 @@ where
         let res_ap = aplicar_op_remota(&tx, op, local_device, agora_ms_u64, bancada_dir)
             .map_err(|e| ErroRede::Invalido(format!("falha aplicando SyncOp '{}': {e}", op.op_id)))?;
         match res_ap {
-            ResultadoAplicacao::Aplicada { conflito_salvo, .. } => {
+            ResultadoAplicacao::Aplicada {
+                conflito_salvo,
+                ramo_conflito_uuid,
+                ..
+            } => {
                 aplicadas = aplicadas.saturating_add(1);
                 if conflito_salvo {
                     conflitos_diretos = conflitos_diretos.saturating_add(1);
                 }
+                coletar_conversas_afetadas_por_op(
+                    &tx,
+                    op,
+                    ramo_conflito_uuid.as_deref(),
+                    &mut conversa_ids_afetados,
+                );
             }
             ResultadoAplicacao::EnfileiradaInbox { .. } => {
                 enfileiradas_inbox = enfileiradas_inbox.saturating_add(1);
@@ -609,7 +626,67 @@ where
         enfileiradas_inbox,
         conflitos_salvos,
         inbox_pendentes: inbox_pendentes.max(0) as u64,
+        conversa_ids_afetados: conversa_ids_afetados.into_iter().collect(),
     })
+}
+
+fn coletar_conversas_afetadas_por_op(
+    conn: &Connection,
+    op: &SyncOp,
+    ramo_conflito_uuid: Option<&str>,
+    out: &mut BTreeSet<i64>,
+) {
+    fn inserir_por_uuid(conn: &Connection, u: &str, out: &mut BTreeSet<i64>) {
+        if let Ok(Some(id)) = crate::conversa::banco::conversa_id_por_uuid(conn, u) {
+            out.insert(id);
+        }
+    }
+    match op.tabela.as_str() {
+        "conversas" => {
+            inserir_por_uuid(conn, &op.entidade_uuid, out);
+            if let Some(pai_u) = op.payload.get("pai_uuid").and_then(Value::as_str) {
+                inserir_por_uuid(conn, pai_u, out);
+            }
+        }
+        "conversa_eventos" => {
+            if let Some(cu) = op.payload.get("conversa_uuid").and_then(Value::as_str) {
+                inserir_por_uuid(conn, cu, out);
+            } else if let Ok(Some(cid)) = conn
+                .query_row(
+                    "SELECT conversa_id FROM conversa_eventos WHERE evento_uuid = ?1",
+                    [&op.entidade_uuid],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+            {
+                out.insert(cid);
+            }
+        }
+        "conversa_tarefas" => {
+            if let Ok(Some((pai_id, conv_id))) = conn
+                .query_row(
+                    "SELECT pai_id, conversa_id FROM conversa_tarefas WHERE uuid = ?1",
+                    [&op.entidade_uuid],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .optional()
+            {
+                out.insert(pai_id);
+                out.insert(conv_id);
+            } else {
+                if let Some(pu) = op.payload.get("pai_uuid").and_then(Value::as_str) {
+                    inserir_por_uuid(conn, pu, out);
+                }
+                if let Some(cu) = op.payload.get("conversa_uuid").and_then(Value::as_str) {
+                    inserir_por_uuid(conn, cu, out);
+                }
+            }
+        }
+        _ => {}
+    }
+    if let Some(ru) = ramo_conflito_uuid {
+        inserir_por_uuid(conn, ru, out);
+    }
 }
 
 /// Avança monotonicamente `sync_watermarks.ultimo_seq_enviado = MAX(ultimo_seq_enviado, ate_seq)`
@@ -1045,7 +1122,7 @@ mod testes {
             &dev_a.device_id,
             dono_id,
             &sk_a,
-            |d, _| pubs.get(d).copied(),
+            |d| pubs.get(d).map(|&p| (p, 1, k1.clone())),
         )
         .unwrap()
         .expect("deve haver lote de A para B");
@@ -1100,7 +1177,7 @@ mod testes {
             &dev_b.device_id,
             dono_id,
             &sk_b,
-            |d, _| pubs.get(d).copied(),
+            |d| pubs.get(d).map(|&p| (p, 1, k1.clone())),
         )
         .unwrap()
         .expect("lote de B para A");
@@ -1119,7 +1196,7 @@ mod testes {
             &dev_b.device_id,
             dono_id,
             &sk_b,
-            |d, _| pubs.get(d).copied(),
+            |d| pubs.get(d).map(|&p| (p, 1, k1.clone())),
         )
         .unwrap()
         .expect("lote de B para C");
@@ -1181,7 +1258,7 @@ mod testes {
             &dev_a.device_id,
             dono_id,
             &sk_a,
-            |d, _| pubs.get(d).copied(),
+            |d| pubs.get(d).map(|&p| (p, 1, k1.clone())),
         )
         .unwrap()
         .unwrap();
@@ -1291,7 +1368,7 @@ mod testes {
             &dev_rev.device_id,
             dono_id,
             &sk_rev,
-            |_, _| None,
+            |_| None,
         )
         .unwrap()
         .unwrap();
@@ -1324,7 +1401,7 @@ mod testes {
             &dev_b.device_id,
             dono_id,
             &sk_b,
-            |dev_id, _| {
+            |dev_id| {
                 estado_depois
                     .dispositivos
                     .values()
@@ -1332,7 +1409,7 @@ mod testes {
                         r.device_id == dev_id
                             && r.status == crate::rede::tipos::EstadoDispositivo::Ativo
                     })
-                    .map(|r| r.device_pub)
+                    .map(|r| (r.device_pub, 1, k1.clone()))
             },
         )
         .unwrap()
@@ -1376,7 +1453,7 @@ mod testes {
             &dev_a.device_id,
             dono_id,
             &sk_a,
-            |d, _| pubs.get(d).copied(),
+            |d| pubs.get(d).map(|&p| (p, 1, k1.clone())),
         )
         .unwrap()
         .unwrap();
@@ -1393,7 +1470,7 @@ mod testes {
             &dev_a.device_id,
             dono_id,
             &sk_a,
-            |d, _| pubs.get(d).copied(),
+            |d| pubs.get(d).map(|&p| (p, 1, k1.clone())),
         )
         .unwrap()
         .unwrap();
@@ -1451,7 +1528,7 @@ mod testes {
             &dev_a.device_id,
             dono_id,
             &sk_a,
-            |d, _| pubs.get(d).copied(),
+            |d| pubs.get(d).map(|&p| (p, 1, k1.clone())),
         )
         .unwrap()
         .unwrap();
@@ -1485,7 +1562,7 @@ mod testes {
                 &dev_a.device_id,
                 dono_id,
                 &sk_a,
-                |d, _| pubs.get(d).copied(),
+                |d| pubs.get(d).map(|&p| (p, 1, k1.clone())),
             )
             .unwrap()
             .is_none()
@@ -1515,7 +1592,7 @@ mod testes {
             &dev_a.device_id,
             dono_id,
             &sk_a,
-            |d, _| pubs.get(d).copied(),
+            |d| pubs.get(d).map(|&p| (p, 1, k1.clone())),
         )
         .unwrap()
         .expect("deve reenviar todas as ops desde seq 1 após troca de encarnacao_id");
@@ -1541,7 +1618,8 @@ mod testes {
 
     #[test]
     fn m1_repasse_pre_revogacao_aceito_pos_revogacao_rejeitado_e_sem_trava_de_seq() {
-        use crate::rede::protocolo_p1::{RastreadorFronteiraP1, autor_op_permitido_para_relay};
+        use crate::rede::cripto::desserializar_cabecalho;
+        use crate::rede::protocolo_p1::{RastreadorFronteiraP1, resolver_autor_para_relay};
         use crate::sync::identidade::Hlc;
 
         let raiz = signing(0x01);
@@ -1550,11 +1628,18 @@ mod testes {
         let sk_c = signing(0x33);
         let sk_r = signing(0x44);
 
+        let bid = "bancada-m1";
+        let escopo_m1 = format!("bancada:{bid}");
+        let mut p_a = payload_del("dev-a", "A", true);
+        p_a.chaves_versao.insert("rede".into(), 1);
+        p_a.chaves_versao.insert("catalogo_dono".into(), 1);
+        p_a.chaves_versao.insert(escopo_m1.clone(), 1);
+
         let e1 = EventoLogDispositivos::criar_delegar(
             1,
             [0u8; 32],
             sk_a.verifying_key().to_bytes(),
-            &payload_del("dev-a", "A", true),
+            &p_a,
             "2026-12-18T10:00:00Z",
             &raiz,
         )
@@ -1593,11 +1678,15 @@ mod testes {
         .unwrap();
 
         let agora_s = (agora_ms() / 1000) as i64;
-        // R cria item X AGORA (antes de ser revogado em `agora_s + 10`)!
+        // R cria item X AGORA (sob v1, antes de ser revogado)!
         let dono_id = "dono-paulo-m1";
-        let bid = "bancada-m1";
         let k1 = ChaveSimetrica::de_bytes([0x55; 32]);
         let k2 = ChaveSimetrica::de_bytes([0x66; 32]);
+        let obter_k = |v: u32| match v {
+            1 => Some(&k1),
+            2 => Some(&k2),
+            _ => None,
+        };
 
         let dev_a = DeviceLocal::para_teste("dev-a", "linux");
         let dev_b = DeviceLocal::para_teste("dev-b", "linux");
@@ -1620,7 +1709,7 @@ mod testes {
             &dev_r.device_id,
             dono_id,
             &sk_r,
-            |_, _| None,
+            |_| None,
         )
         .unwrap()
         .unwrap();
@@ -1631,19 +1720,19 @@ mod testes {
             "dev-r",
             &dev_b,
             &lote_rb,
-            |_| Some(&k1),
+            obter_k,
             &estado_antes,
             dono_id,
             agora_ms() as i64,
         )
         .unwrap();
 
-        // R é revogado em `rev_ts = agora_s + 10` (depois de criar X).
+        // R é revogado em `rev_ts = agora_s + 10` com rotação v1 -> v2 (versao_corte de R = 1).
         let rev_ts = agora_s + 10;
         let mut nv = BTreeMap::new();
         nv.insert("rede".into(), 2);
         nv.insert("catalogo_dono".into(), 2);
-        nv.insert(format!("bancada:{bid}"), 2);
+        nv.insert(escopo_m1.clone(), 2);
         let e5 = EventoLogDispositivos::criar_revogar(
             5,
             e4.hash,
@@ -1658,8 +1747,18 @@ mod testes {
         .unwrap();
         let estado_depois =
             reconstruir_estado(&raiz.verifying_key().to_bytes(), &[e1, e2, e3, e4, e5]).unwrap();
+        assert_eq!(
+            estado_depois.versao_corte_para(&sk_r.verifying_key().to_bytes(), &escopo_m1),
+            1
+        );
 
-        // A adiciona uma nota no item X (primeiro A recebe X de B, cria nota e envia para B).
+        let resolver_relay = |d: &str| {
+            let (pub_a, v_r) = resolver_autor_para_relay(&estado_depois, d, &escopo_m1, 2)?;
+            let k = obter_k(v_r)?.clone();
+            Some((pub_a, v_r, k))
+        };
+
+        // A recebe X de B (retransmitido por B sob v1 histórica mesmo já estando em v2!), cria nota em v2 e envia para B.
         let lote_ba = ler_lote_para_peer(
             &conn_b,
             bid,
@@ -1670,10 +1769,16 @@ mod testes {
             &dev_b.device_id,
             dono_id,
             &sk_b,
-            |d, h| autor_op_permitido_para_relay(&estado_depois, d, h),
+            resolver_relay,
         )
         .unwrap()
         .unwrap();
+        assert!(
+            lote_ba.ops.iter().all(|o| {
+                desserializar_cabecalho(&o.envelope_cifrado).unwrap().chave_versao == 1
+            }),
+            "op histórica de R deve ser selada sob a chave de corte v1 (nunca v2)"
+        );
         aplicar_lote_remoto(
             &conn_a,
             None,
@@ -1681,7 +1786,7 @@ mod testes {
             "dev-b",
             &dev_a,
             &lote_ba,
-            |v| (v == 2).then_some(&k2),
+            obter_k,
             &estado_depois,
             dono_id,
             (rev_ts * 1000 + 20_000) as i64,
@@ -1700,7 +1805,7 @@ mod testes {
             &dev_a.device_id,
             dono_id,
             &sk_a,
-            |d, h| autor_op_permitido_para_relay(&estado_depois, d, h),
+            resolver_relay,
         )
         .unwrap()
         .unwrap();
@@ -1711,14 +1816,14 @@ mod testes {
             "dev-a",
             &dev_b,
             &lote_ab,
-            |v| (v == 2).then_some(&k2),
+            obter_k,
             &estado_depois,
             dono_id,
             (rev_ts * 1000 + 20_000) as i64,
         )
         .unwrap();
 
-        // C reconecta a B após a revogação de R -> recebe X (assinado por R pré-revogação) + nota de A sem travar sync_inbox!
+        // C reconecta a B após a revogação de R (ambos já em v2!) -> recebe X (selado em v1) + nota de A (selada em v2) sem travar sync_inbox!
         let lote_bc = ler_lote_para_peer(
             &conn_b,
             bid,
@@ -1729,10 +1834,20 @@ mod testes {
             &dev_b.device_id,
             dono_id,
             &sk_b,
-            |d, h| autor_op_permitido_para_relay(&estado_depois, d, h),
+            resolver_relay,
         )
         .unwrap()
         .unwrap();
+        let pub_r = sk_r.verifying_key().to_bytes();
+        let pub_a = sk_a.verifying_key().to_bytes();
+        for op_c in &lote_bc.ops {
+            let v_cab = desserializar_cabecalho(&op_c.envelope_cifrado).unwrap().chave_versao;
+            if op_c.device_pub == pub_r {
+                assert_eq!(v_cab, 1, "relay de R revogado deve usar chave histórica v1");
+            } else if op_c.device_pub == pub_a {
+                assert_eq!(v_cab, 2, "relay de A ativo deve usar chave vigente v2");
+            }
+        }
         let res_c = aplicar_lote_remoto(
             &conn_c,
             None,
@@ -1740,7 +1855,7 @@ mod testes {
             "dev-b",
             &dev_c,
             &lote_bc,
-            |v| (v == 2).then_some(&k2),
+            obter_k,
             &estado_depois,
             dono_id,
             (rev_ts * 1000 + 20_000) as i64,
@@ -1758,9 +1873,9 @@ mod testes {
             .collect();
         assert!(notas_c.iter().any(|n| n.contains("Nota nova de A")));
 
-        // Op forjada por R com HLC posterior a `revogado_em` é REJEITADA!
-        let hlc_pos = Hlc {
-            wall_ms: ((rev_ts + 5) as u64) * 1000,
+        // Op forjada por R com HLC RETROATIVO (<= rev_ts) porém em chave_versao v2 pós-revogação é REJEITADA!
+        let hlc_retro = Hlc {
+            wall_ms: ((rev_ts - 60) as u64) * 1000,
             logical: 0,
             device_id: "dev-r".into(),
         }
@@ -1769,13 +1884,13 @@ mod testes {
             seq: 99,
             op_id: "op-forjada-pos-rev".into(),
             device_id: "dev-r".into(),
-            hlc: hlc_pos,
+            hlc: hlc_retro,
             tabela: "itens".into(),
             entidade_uuid: "uuid-forjado".into(),
             objeto_tag: Vec::new(),
             tipo_op: "upsert".into(),
             contexto_causal: json!({}),
-            payload: json!({ "titulo": "Forjado apos revogacao" }),
+            payload: json!({ "titulo": "Forjado com HLC retroativo em v2" }),
             autor: Autor {
                 tipo: "humano".into(),
                 id: dono_id.into(),
@@ -1804,7 +1919,7 @@ mod testes {
                 "dev-r",
                 &dev_c,
                 &lote_forjado,
-                |v| (v == 2).then_some(&k2),
+                obter_k,
                 &estado_depois,
                 dono_id,
                 (rev_ts * 1000 + 20_000) as i64,
@@ -1835,7 +1950,7 @@ mod testes {
             &dev_b.device_id,
             dono_id,
             &sk_b,
-            |d, h| autor_op_permitido_para_relay(&estado_depois, d, h),
+            resolver_relay,
         )
         .unwrap()
         .expect("deve emitir lote de avanço de seq_fim quando ops finais são puladas");
@@ -1852,7 +1967,7 @@ mod testes {
             "dev-b",
             &dev_c,
             &lote_skip,
-            |v| (v == 2).then_some(&k2),
+            obter_k,
             &estado_depois,
             dono_id,
             (rev_ts * 1000 + 20_000) as i64,
@@ -1915,7 +2030,7 @@ mod testes {
             &dev_a.device_id,
             dono_id,
             &sk_a,
-            |d, _| pubs.get(d).copied(),
+            |d| pubs.get(d).map(|&p| (p, 1, k1.clone())),
         )
         .unwrap()
         .expect("lote com op grande ~2 MiB deve ser produzido");
@@ -1964,7 +2079,7 @@ mod testes {
             &dev_a.device_id,
             dono_id,
             &sk_a,
-            |d, _| pubs.get(d).copied(),
+            |d| pubs.get(d).map(|&p| (p, 1, k1.clone())),
         )
         .unwrap()
         {
@@ -2020,7 +2135,7 @@ mod testes {
             &dev_a.device_id,
             dono_id,
             &sk_a,
-            |d, _| pubs.get(d).copied(),
+            |d| pubs.get(d).map(|&p| (p, 1, k1.clone())),
         )
         .unwrap()
         .expect("ler_lote_para_peer não pode falhar nem travar diante de op >4MiB");
@@ -2087,7 +2202,7 @@ mod testes {
             &dev_a.device_id,
             dono_id,
             &sk_a,
-            |d, _| pubs.get(d).copied(),
+            |d| pubs.get(d).map(|&p| (p, 1, k1.clone())),
         )
         .unwrap()
         .expect("op gigante final deve gerar lote de avanço de seq_fim");

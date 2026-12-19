@@ -320,6 +320,11 @@ impl MaterialRaiz {
         signing.sign(msg).to_bytes()
     }
 
+    /// Constrói temporariamente a `SigningKey` Ed25519 da raiz em RAM (zerada no `Drop`).
+    pub(crate) fn chave_assinatura_raiz(&self) -> SigningKey {
+        SigningKey::from_bytes(&self.raiz_ed25519_seed)
+    }
+
     /// Abre um [`EnvelopeChave`] endereçado a `R_pub` usando `R_priv` em RAM (fluxo de restore).
     pub fn abrir_envelope_recuperacao(&self, env: &EnvelopeChave) -> ResRede<ChaveSimetrica> {
         abrir_envelope_chave(&self.r_priv, env)

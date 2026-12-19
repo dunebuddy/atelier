@@ -353,6 +353,18 @@ impl Default for Preferencias {
     }
 }
 
+/// Configurações estritamente locais desta máquina (`[local]` no `config.toml`).
+/// Nunca sincronizam com outros dispositivos.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+pub struct ConfigLocal {
+    #[serde(default)]
+    pub mapeamento_cwd: std::collections::BTreeMap<String, String>,
+    /// UUIDs de conversas nas quais o dono habilitou explicitamente interação remota pelo Companion
+    /// (envio de mensagens / aprovação de permissões). Estritamente local e nunca sincronizado.
+    #[serde(default)]
+    pub conversas_companion_permitidas: std::collections::BTreeSet<String>,
+}
+
 // a ordem dos campos importa para o TOML: valores simples antes das tabelas
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
 pub struct Config {
@@ -360,6 +372,8 @@ pub struct Config {
     pub ativa: Option<String>,
     #[serde(default)]
     pub preferencias: Preferencias,
+    #[serde(default)]
+    pub local: ConfigLocal,
     #[serde(default)]
     pub bancadas: Vec<Bancada>,
 }
@@ -703,6 +717,47 @@ mod testes {
         assert!(tmps.is_empty(), "não deve sobrar arquivo temporário: {tmps:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_local_mapeamento_cwd_retrocompativel_e_round_trip() {
+        // config.toml antigo sem seção [local] continua carregando sem erro
+        let antigo = "ativa = \"/home/paulo/atelier/bancadas/principal\"\n\n[preferencias]\ntema = \"nord\"\nidioma = \"pt-BR\"\n";
+        let carregado: Config = toml::from_str(antigo).unwrap();
+        assert_eq!(carregado.local, ConfigLocal::default());
+        assert!(carregado.local.mapeamento_cwd.is_empty());
+
+        // round-trip completo de [local.mapeamento_cwd] com caminhos Linux e Windows
+        let mut cfg = Config::default();
+        cfg.ativa = Some("/home/paulo/atelier/bancadas/trabalho".into());
+        cfg.local.mapeamento_cwd.insert(
+            "C:/Users/paulo/projetos/atelier".into(),
+            "/home/paulo/projects/atelier".into(),
+        );
+        cfg.local.mapeamento_cwd.insert(
+            "/home/paulo/outro".into(),
+            "D:\\work\\outro".into(),
+        );
+        cfg.local
+            .conversas_companion_permitidas
+            .insert("conv-uuid-123".into());
+        cfg.bancadas.push(Bancada {
+            nome: "Trabalho".into(),
+            caminho: "/home/paulo/atelier/bancadas/trabalho".into(),
+        });
+
+        let serializado = toml::to_string_pretty(&cfg).unwrap();
+        let volta: Config = toml::from_str(&serializado).unwrap();
+        assert_eq!(volta.local, cfg.local);
+        assert!(volta.local.conversas_companion_permitidas.contains("conv-uuid-123"));
+        assert_eq!(
+            volta.local.mapeamento_cwd.get("C:/Users/paulo/projetos/atelier").map(String::as_str),
+            Some("/home/paulo/projects/atelier")
+        );
+        assert_eq!(
+            volta.local.mapeamento_cwd.get("/home/paulo/outro").map(String::as_str),
+            Some("D:\\work\\outro")
+        );
     }
 }
 

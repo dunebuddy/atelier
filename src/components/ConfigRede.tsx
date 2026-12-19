@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   FolderGit2,
   KeyRound,
@@ -206,10 +208,17 @@ export function SecaoRede({
   const [alternandoEstado, setAlternandoEstado] = useState(false);
   const [salvandoToggle, setSalvandoToggle] = useState<string | null>(null);
 
-  // Conflitos de bancada e revogação
+  // Conflitos de bancada, revogação, reautorização (> 180d) e arbitragem de fork
   const [resolvendoConflito, setResolvendoConflito] = useState<string | null>(null);
   const [revogandoId, setRevogandoId] = useState<string | null>(null);
   const [posRevogacao, setPosRevogacao] = useState<{ nome: string; resultado: ResultadoRevogarDispositivo } | null>(null);
+  const [sementeReaut, setSementeReaut] = useState("");
+  const [reautorizando, setReautorizando] = useState(false);
+  const [mostrarArbitragem, setMostrarArbitragem] = useState(false);
+  const [sementeArbitrar, setSementeArbitrar] = useState("");
+  const [revogarArbitrarPubHex, setRevogarArbitrarPubHex] = useState("");
+  const [justificativaArbitrar, setJustificativaArbitrar] = useState("");
+  const [arbitrando, setArbitrando] = useState(false);
 
   const carregar = useCallback(async (silencioso = false) => {
     if (!silencioso) {
@@ -354,6 +363,55 @@ export function SecaoRede({
     if (!dispositivoLocal) return false;
     return dispositivoLocal.status === "ativo" && dispositivoLocal.capacidades.includes("admin");
   }, [dispositivoLocal]);
+
+  const localVigenciaVencida = Boolean(
+    estado &&
+      estado.estado !== "desligada" &&
+      dispositivoLocal &&
+      dispositivoLocal.status === "ativo" &&
+      dispositivoLocal.vigencia_valida === false,
+  );
+  const diasVigenciaLocal = dispositivoLocal?.papel === "companion" ? 90 : 180;
+
+  const temConflitoOuSuspensao = useMemo(() => {
+    if (!estado?.sinal_atencao) return false;
+    if (estado.dispositivos.some((d) => d.status === "suspenso")) return true;
+    const m = (estado.motivo_atencao ?? "").toLowerCase();
+    return m.includes("fork") || m.includes("suspens") || m.includes("conflito");
+  }, [estado]);
+
+  const fecharArbitragem = useCallback(() => {
+    setMostrarArbitragem(false);
+    setSementeArbitrar("");
+    setRevogarArbitrarPubHex("");
+    setJustificativaArbitrar("");
+  }, []);
+
+  useEffect(() => {
+    if (!temConflitoOuSuspensao && mostrarArbitragem) {
+      fecharArbitragem();
+    }
+  }, [temConflitoOuSuspensao, mostrarArbitragem, fecharArbitragem]);
+
+  useEffect(() => {
+    if (!localVigenciaVencida) {
+      setSementeReaut("");
+    }
+  }, [localVigenciaVencida]);
+
+  useEffect(() => {
+    return () => {
+      setSementeArbitrar("");
+      setSementeReaut("");
+    };
+  }, []);
+
+  const candidatosArbitragem = useMemo(() => {
+    if (!estado) return [];
+    return estado.dispositivos.filter(
+      (d) => d.device_id !== estado.device_id && (d.status === "suspenso" || d.status === "ativo"),
+    );
+  }, [estado]);
 
   const dispositivosOrdenados = useMemo(() => {
     if (!estado) return [];
@@ -643,6 +701,48 @@ export function SecaoRede({
     }
   };
 
+  const reautorizarAparelho = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const codigo = sementeReaut.trim();
+    if (!codigo) return;
+    setSementeReaut("");
+    setReautorizando(true);
+    try {
+      const res = await api.redeReautorizarComSemente(codigo);
+      avisar(`Aparelho reautorizado com sucesso (vigência válida até ${formatarDataUnix(res.expira_em)}).`);
+      await carregar(true);
+    } catch (err) {
+      falhou(err);
+    } finally {
+      setReautorizando(false);
+    }
+  };
+
+  const arbitrarFork = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const codigo = sementeArbitrar.trim();
+    const just = justificativaArbitrar.trim() || "Arbitragem de conflito com Chave de Recuperação";
+    if (!codigo) return;
+    setSementeArbitrar("");
+    setArbitrando(true);
+    try {
+      await api.redeArbitrarFork({
+        codigo_semente: codigo,
+        dispositivo_revogado_pub_hex: revogarArbitrarPubHex || null,
+        justificativa: just,
+      });
+      setMostrarArbitragem(false);
+      setRevogarArbitrarPubHex("");
+      setJustificativaArbitrar("");
+      avisar("Conflito no log arbitrado com sucesso.");
+      await carregar(true);
+    } catch (err) {
+      falhou(err);
+    } finally {
+      setArbitrando(false);
+    }
+  };
+
   const revogarDispositivo = async (d: DispositivoRedeUi) => {
     const ok = await confirmar(
       `Revogar o aparelho “${d.nome}” (${rotuloPapel(d.papel)}${d.os ? ` · ${rotuloOs(d.os)}` : ""})?\n\n` +
@@ -752,7 +852,7 @@ export function SecaoRede({
         </div>
       )}
 
-      {/* Sinal de atenção de segurança (ex.: tentativa de acesso de dispositivo revogado ou conflito crítico) */}
+      {/* Sinal de atenção de segurança (ex.: tentativa de acesso de dispositivo revogado ou conflito/suspensão no log) */}
       {estado.sinal_atencao && (
         <div className="rede-alerta erro" role="alert">
           <ShieldAlert size={18} />
@@ -762,6 +862,123 @@ export function SecaoRede({
               {estado.motivo_atencao ??
                 "Foi detectada uma tentativa de acesso rejeitada ou condição de segurança que requer verificação."}
             </p>
+            {temConflitoOuSuspensao && (
+              <div className="rede-recuperacao-inline">
+                <button
+                  type="button"
+                  className="btn"
+                  aria-expanded={mostrarArbitragem}
+                  onClick={() => {
+                    if (mostrarArbitragem) fecharArbitragem();
+                    else setMostrarArbitragem(true);
+                  }}
+                >
+                  {mostrarArbitragem ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                  <KeyRound size={14} /> Resolver com Chave de Recuperação
+                </button>
+                {mostrarArbitragem && (
+                  <form className="rede-inline-form" onSubmit={arbitrarFork}>
+                    <label className="rede-campo">
+                      <span>Chave de Recuperação (offline)</span>
+                      <input
+                        type="password"
+                        className="campo mono"
+                        autoComplete="off"
+                        spellCheck={false}
+                        placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"
+                        value={sementeArbitrar}
+                        disabled={arbitrando}
+                        onChange={(e) => setSementeArbitrar(e.target.value)}
+                      />
+                    </label>
+                    {candidatosArbitragem.length > 0 && (
+                      <label className="rede-campo">
+                        <span>Revogar dispositivo em conflito (opcional)</span>
+                        <select
+                          className="campo"
+                          value={revogarArbitrarPubHex}
+                          disabled={arbitrando}
+                          onChange={(e) => setRevogarArbitrarPubHex(e.target.value)}
+                        >
+                          <option value="">Nenhum (apenas liberar suspensos)</option>
+                          {candidatosArbitragem.map((d) => (
+                            <option key={d.device_pub_hex} value={d.device_pub_hex}>
+                              {d.nome} ({rotuloPapel(d.papel)} · {infoStatusDispositivo(d.status).rotulo})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+                    <label className="rede-campo">
+                      <span>Justificativa</span>
+                      <input
+                        type="text"
+                        className="campo"
+                        placeholder="Ex.: Arbitragem de fork após uso offline prolongado"
+                        value={justificativaArbitrar}
+                        disabled={arbitrando}
+                        onChange={(e) => setJustificativaArbitrar(e.target.value)}
+                      />
+                    </label>
+                    <div className="rede-acoes">
+                      <button
+                        type="submit"
+                        className="btn primario"
+                        disabled={arbitrando || !sementeArbitrar.trim()}
+                      >
+                        <KeyRound size={14} /> {arbitrando ? "Arbitrando…" : "Arbitrar conflito"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={arbitrando}
+                        onClick={fecharArbitragem}
+                      >
+                        Cancelar
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Alerta de vigência vencida (> 90d companion / > 180d demais papéis — cenário "12 meses no Alasca") */}
+      {localVigenciaVencida && (
+        <div className="rede-alerta aviso" role="alert">
+          <KeyRound size={18} />
+          <div className="rede-alerta-corpo">
+            <strong>Vigência deste aparelho expirada</strong>
+            <p>
+              O atestado de vigência deste aparelho venceu (&gt; {diasVigenciaLocal} dias offline). Seus dados locais continuam
+              intactos; digite sua Chave de Recuperação para reautorizar este aparelho agora.
+            </p>
+            <form className="rede-inline-form" onSubmit={reautorizarAparelho}>
+              <label className="rede-campo">
+                <span>Chave de Recuperação</span>
+                <input
+                  type="password"
+                  className="campo mono"
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"
+                  value={sementeReaut}
+                  disabled={reautorizando}
+                  onChange={(e) => setSementeReaut(e.target.value)}
+                />
+              </label>
+              <div className="rede-acoes">
+                <button
+                  type="submit"
+                  className="btn primario"
+                  disabled={reautorizando || !sementeReaut.trim()}
+                >
+                  <KeyRound size={14} /> {reautorizando ? "Reautorizando…" : "Reautorizar aparelho"}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

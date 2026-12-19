@@ -2285,7 +2285,329 @@ async fn f3e4_catalogo_nova_bancada_ao_vivo_e_rejeicao_p1_em_somente_renovacao()
         assert!(prox.is_err(), "conexão SomenteRenovacao deve cair após quadro P1 proibido");
     }
 
+    // (3) Sessão `SomenteRenovacao` também DEVE rejeitar qualquer `QuadroUrgente::Rpc` e derrubar a conexão!
+    let mut conn_restrita_rpc = no_comp
+        .conectar_par(addr_a, CanalTransporte::Urgente)
+        .await
+        .unwrap();
+    assert!(conn_restrita_rpc.somente_renovacao);
+
+    let quadro_rpc_proibido = serde_json::to_vec(&atelier_core::rede::rpc::MensagemRpc::ConversaAssinar {
+        bancada_id: "qualquer".into(),
+        conversa_uuid: "conv-1".into(),
+    })
+    .unwrap();
+    conn_restrita_rpc
+        .enviar_quadro(&QuadroTransporte::Dados(quadro_rpc_proibido))
+        .await
+        .unwrap();
+
+    let resp_rpc = tokio::time::timeout(Duration::from_secs(3), conn_restrita_rpc.receber_quadro())
+        .await
+        .unwrap();
+    if let Ok(QuadroTransporte::Dados(bytes)) = resp_rpc {
+        let msg: MensagemControleRede = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            matches!(msg, MensagemControleRede::ErroControle { .. }),
+            "SomenteRenovacao deve responder ErroControle ao receber QuadroUrgente::Rpc, veio: {msg:?}"
+        );
+        let prox = tokio::time::timeout(Duration::from_secs(3), conn_restrita_rpc.receber_quadro())
+            .await
+            .unwrap();
+        assert!(
+            prox.is_err(),
+            "conexão SomenteRenovacao deve cair após receber QuadroUrgente::Rpc"
+        );
+    }
+
     no_a.pausar_rede().await.unwrap();
     no_b.pausar_rede().await.unwrap();
     no_comp.pausar_rede().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fatia4_passo4_assumir_online_offline_par_offline_cross_os_e_handoff() {
+    let dir_a = PastaTemp::nova("f4p4-a");
+    let dir_b = PastaTemp::nova("f4p4-b");
+    dir_a.garantir();
+    dir_b.garantir();
+
+    let banc_a = criar_bancada_local(dir_a.path(), "Principal", "principal");
+    let mut cfg_a = Config::default();
+    cfg_a.ativa = Some(banc_a.caminho.clone());
+    cfg_a.bancadas.push(banc_a.clone());
+
+    let ch_a: Arc<dyn CofreChavesRede> = Arc::new(ChaveiroMemoria::novo());
+    let ch_b: Arc<dyn CofreChavesRede> = Arc::new(ChaveiroMemoria::novo());
+
+    let (no_a, mut rx_a) = novo_gerente(dir_a.path(), ch_a, cfg_a);
+    let (no_b, mut rx_b) = novo_gerente(dir_b.path(), ch_b, Config::default());
+
+    let criado_a = no_a
+        .criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+        .await
+        .unwrap();
+    let addr_a = no_a.enderecos_ouvintes()[0];
+
+    let _ = parear_por_qr_com_aprovacao(
+        &no_a,
+        &mut rx_a,
+        &no_b,
+        PapelDispositivo::Par,
+        Vec::new(),
+        "PC B",
+    )
+    .await;
+
+    // Conecta B -> A e aguarda conciliação inicial da bancada em B
+    no_b.conectar_e_registrar_par(addr_a, CanalTransporte::Urgente)
+        .await
+        .unwrap();
+
+    let banc_b_caminho = {
+        let prazo = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let estado_b = no_b.estado_atual().unwrap();
+            let cat_b = CatalogoDono::abrir(&no_b.caminho_catalogo()).unwrap();
+            let bancs_cat = cat_b.listar_bancadas().unwrap();
+            if !bancs_cat.is_empty() && estado_b.p1_em_dia {
+                let bid = &bancs_cat[0].bancada_id;
+                let cfg_b_lido = bancada::carregar_de(&no_b.caminho_config()).unwrap();
+                if let Some(b_loc) = cfg_b_lido.bancadas.first() {
+                    let _ = bid;
+                    break b_loc.caminho.clone();
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < prazo,
+                "bancada de A não foi conciliada em B a tempo"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+
+    // Cria 2 conversas em A (com cwd estilo Windows inexistente no Linux e ultimo_os = "windows")
+    let dev_a = DeviceLocal::carregar_ou_criar_em(dir_a.path()).unwrap();
+    let (item_a_id, conv1_a_id, conv1_uuid, conv2_uuid) = {
+        let conn_a =
+            atelier_core::db::abrir_conexao_sync(&bancada::banco_da(&banc_a.caminho), &dev_a)
+                .unwrap();
+        let item_id: i64 = conn_a
+            .query_row("SELECT id FROM itens LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let c1 = atelier_core::conversa::banco::criar(
+            &conn_a,
+            Some(item_id),
+            "claude",
+            Some(r"C:\Users\paulo\proj-remoto"),
+            "Conversa online",
+            &serde_json::json!({}),
+        )
+        .unwrap();
+        let c2 = atelier_core::conversa::banco::criar(
+            &conn_a,
+            Some(item_id),
+            "claude",
+            Some("@bancada/itens"),
+            "Conversa offline",
+            &serde_json::json!({}),
+        )
+        .unwrap();
+        // Simula que conv1 veio do Windows para testar avisos cross-OS
+        atelier_core::conversa::banco::assumir_arvore_bastao(
+            &conn_a,
+            c1,
+            &dev_a.device_id,
+            1,
+            "windows",
+            false,
+        )
+        .unwrap();
+        let u1 = atelier_core::conversa::banco::uuid_da_conversa(&conn_a, c1).unwrap();
+        let u2 = atelier_core::conversa::banco::uuid_da_conversa(&conn_a, c2).unwrap();
+        (item_id, c1, u1, u2)
+    };
+    no_a.notificar_bancada_suja(&banc_a.caminho);
+
+    // Aguarda ambas as conversas chegarem em B via P1
+    let dev_b = DeviceLocal::carregar_ou_criar_em(dir_b.path()).unwrap();
+    let (conv1_b_id, conv2_b_id) = {
+        let prazo = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let conn_b = atelier_core::db::abrir_conexao_sync(
+                &bancada::banco_da(&banc_b_caminho),
+                &dev_b,
+            )
+            .unwrap();
+            let id1 = atelier_core::conversa::banco::conversa_id_por_uuid(&conn_b, &conv1_uuid)
+                .unwrap();
+            let id2 = atelier_core::conversa::banco::conversa_id_por_uuid(&conn_b, &conv2_uuid)
+                .unwrap();
+            if let (Some(i1), Some(i2)) = (id1, id2) {
+                break (i1, i2);
+            }
+            assert!(
+                tokio::time::Instant::now() < prazo,
+                "conversas de A não replicaram para B a tempo"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    };
+
+    // Garante que conv1 em B herda o cwd externo Windows (cwd não sincroniza; simulamos o cenário de projeto externo)
+    {
+        let conn_b =
+            atelier_core::db::abrir_conexao_sync(&bancada::banco_da(&banc_b_caminho), &dev_b)
+                .unwrap();
+        conn_b
+            .execute(
+                "UPDATE conversas SET cwd = ?1 WHERE id = ?2",
+                rusqlite::params![r"C:\Users\paulo\proj-remoto", conv1_b_id],
+            )
+            .unwrap();
+    }
+
+    // 1. Cliente RPC: assinar, comando remoto `Parar` com oneshot e desassinar
+    no_b.assinar_conversa_remota(&banc_b_caminho, conv1_b_id)
+        .await
+        .unwrap();
+    let cmd_resp = no_b
+        .enviar_cmd_conversa_remota(
+            &banc_b_caminho,
+            conv1_b_id,
+            atelier_core::rede::rpc::AcaoConversaRemota::Parar,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(cmd_resp.ok, "comando remoto Parar deveria suceder: {cmd_resp:?}");
+    no_b.desassinar_conversa_remota(&banc_b_caminho, conv1_b_id)
+        .await
+        .unwrap();
+
+    // 2. Pré-checagem em B acusa `precisa_mapear_cwd = true` e bloqueia Assumir sem mapeamento
+    let pre = no_b
+        .pre_checar_assumir_com_override(&banc_b_caminho, conv1_b_id, Some(true))
+        .unwrap();
+    assert!(!pre.pronto);
+    assert!(pre.cli_ok);
+    assert!(pre.precisa_mapear_cwd);
+    assert!(pre.mandatario_online);
+    assert_eq!(pre.mandatario_device_id, criado_a.device_id);
+    assert_eq!(pre.ultimo_os, "windows");
+
+    let err_sem_mapa = no_b
+        .assumir_conversa_aqui_com_override(&banc_b_caminho, conv1_b_id, None, true, Some(true))
+        .await
+        .unwrap_err();
+    assert!(matches!(err_sem_mapa, ErroRede::Invalido(_)));
+
+    // 3. Assumir online com pasta local mapeada (contendo `.claude/settings.json` Windows para testar aviso cross-OS)
+    let pasta_local_b = dir_b.path().join("proj-local-linux");
+    std::fs::create_dir_all(pasta_local_b.join(".claude")).unwrap();
+    std::fs::write(
+        pasta_local_b.join(".claude").join("settings.json"),
+        r#"{"hooks":{"PreToolUse":[{"command":"powershell -File C:\\hooks\\check.ps1"}]}}"#,
+    )
+    .unwrap();
+
+    let res_on = no_b
+        .assumir_conversa_aqui_com_override(
+            &banc_b_caminho,
+            conv1_b_id,
+            Some(pasta_local_b.to_string_lossy().to_string()),
+            true,
+            Some(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_on.modo, "online");
+    assert_eq!(res_on.nova_geracao, 2);
+    assert_eq!(
+        res_on.cwd_local.as_deref(),
+        Some(pasta_local_b.to_string_lossy().as_ref())
+    );
+    assert!(
+        res_on
+            .avisos_cross_os
+            .iter()
+            .any(|a| a.contains(".claude/settings.json")),
+        "esperava aviso de .claude/settings.json: {:?}",
+        res_on.avisos_cross_os
+    );
+    // Confirma persistência do mapeamento em `[local.mapeamento_cwd]` no config.toml de B
+    let cfg_b_salvo = bancada::carregar_de(&no_b.caminho_config()).unwrap();
+    assert_eq!(
+        cfg_b_salvo
+            .local
+            .mapeamento_cwd
+            .get("C:/Users/paulo/proj-remoto")
+            .map(String::as_str),
+        Some(pasta_local_b.to_string_lossy().as_ref())
+    );
+
+    // 4. Handoff de tela: A envia handoff -> B recebe evento WS `handoff`, `estado_atual().ultimo_handoff` e resolve para IDs locais
+    let enviado_ho = no_a
+        .enviar_handoff(&banc_a.caminho, Some(item_a_id), Some(conv1_a_id))
+        .await
+        .unwrap();
+    assert_eq!(enviado_ho.conversa_uuid.as_deref(), Some(conv1_uuid.as_str()));
+
+    let prazo_ho = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut viu_handoff_ev = false;
+    while tokio::time::Instant::now() < prazo_ho {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(100), rx_b.recv()).await
+            && ev["acao"] == "rede"
+            && ev["evento"] == "handoff"
+            && ev["conversa_uuid"] == conv1_uuid
+        {
+            viu_handoff_ev = true;
+            break;
+        }
+    }
+    assert!(viu_handoff_ev, "B deveria receber evento WS 'handoff'");
+
+    let estado_b_ho = no_b.estado_atual().unwrap();
+    let ultimo_ho = estado_b_ho
+        .ultimo_handoff
+        .expect("estado_atual().ultimo_handoff deveria estar preenchido em B");
+    assert_eq!(ultimo_ho.conversa_uuid.as_deref(), Some(conv1_uuid.as_str()));
+
+    let resolvido = no_b
+        .resolver_handoff(
+            &ultimo_ho.bancada_id,
+            ultimo_ho.item_uuid.as_deref(),
+            ultimo_ho.conversa_uuid.as_deref(),
+        )
+        .unwrap();
+    assert_eq!(resolvido.bancada_caminho, banc_b_caminho);
+    assert!(resolvido.item_id.is_some());
+    assert_eq!(resolvido.conversa_id, Some(conv1_b_id));
+
+    // 5. Desconexão de A dispara evento `par_offline` em B e destrava Assumir offline em conv2
+    no_a.pausar_rede().await.unwrap();
+
+    let prazo_off = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut viu_par_offline = false;
+    while tokio::time::Instant::now() < prazo_off {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(100), rx_b.recv()).await
+            && ev["acao"] == "rede"
+            && ev["evento"] == "par_offline"
+            && ev["device_id"] == criado_a.device_id
+        {
+            viu_par_offline = true;
+            break;
+        }
+    }
+    assert!(viu_par_offline, "B deveria receber evento WS 'par_offline' com device_id de A");
+
+    // Valida que `conv2` começa em geração 0 e, ao assumir offline, sobe para 1
+    let res_off = no_b
+        .assumir_conversa_aqui_com_override(&banc_b_caminho, conv2_b_id, None, false, Some(true))
+        .await
+        .unwrap();
+    assert_eq!(res_off.modo, "offline");
+    assert_eq!(res_off.nova_geracao, 1);
+
+    no_b.pausar_rede().await.unwrap();
 }

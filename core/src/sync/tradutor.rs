@@ -1335,7 +1335,7 @@ pub fn versao_alvo_para_local(conn: &Connection, alvo: &str, alvo_uuid: &str) ->
 // ---------- conversas.estado ----------
 
 /// Traduz `conversas.estado` para formato de rede:
-/// - remove a chave transitória `"importar"`;
+/// - remove as chaves transitórias/locais `"importar"` e `"companion_permitido"`;
 /// - traduz `equipe_ignorada` (`"<tarefa_id>:<seq>"` → `"<tarefa_uuid>:<seq>"`).
 pub fn conversa_estado_para_uuid(conn: &Connection, estado: &Value) -> ResTrad<Value> {
     let Some(obj) = estado.as_object() else {
@@ -1343,6 +1343,7 @@ pub fn conversa_estado_para_uuid(conn: &Connection, estado: &Value) -> ResTrad<V
     };
     let mut out = obj.clone();
     out.remove("importar");
+    out.remove("companion_permitido");
 
     if let Some(arr) = obj.get("equipe_ignorada").and_then(Value::as_array) {
         let mut traduzidas = Vec::with_capacity(arr.len());
@@ -1365,7 +1366,8 @@ pub fn conversa_estado_para_uuid(conn: &Connection, estado: &Value) -> ResTrad<V
     Ok(Value::Object(out))
 }
 
-/// Traduz `conversas.estado` recebido da rede para IDs locais (`equipe_ignorada`).
+/// Traduz `conversas.estado` recebido da rede para IDs locais (`equipe_ignorada`),
+/// descartando chaves estritamente locais como `"companion_permitido"`.
 /// Nunca bloqueia a conversa pai em `sync_inbox` esperando `conversa_tarefas` (evita ciclo
 /// pai ↔ tarefa e entradas órfãs de tarefas apagadas): tarefas ausentes são descartadas.
 pub fn conversa_estado_para_local(conn: &Connection, estado: &Value) -> ResTrad<Value> {
@@ -1373,6 +1375,7 @@ pub fn conversa_estado_para_local(conn: &Connection, estado: &Value) -> ResTrad<
         return Ok(estado.clone());
     };
     let mut out = obj.clone();
+    out.remove("companion_permitido");
 
     if let Some(arr) = obj.get("equipe_ignorada").and_then(Value::as_array) {
         let mut traduzidas = Vec::with_capacity(arr.len());
@@ -2060,5 +2063,23 @@ mod testes {
         let loc_externo =
             evento_dados_para_local(&conn, "usuario", &payload_externo, Some(bancada)).unwrap();
         assert_eq!(loc_externo["referencias"][0]["caminho"], json!(""));
+    }
+
+    #[test]
+    fn conversa_estado_remove_companion_permitido_na_ida_e_na_volta() {
+        let conn = crate::db::abrir_em_memoria();
+        let estado = json!({
+            "companion_permitido": true,
+            "importar": true,
+            "orquestrar": true
+        });
+        let rede = conversa_estado_para_uuid(&conn, &estado).unwrap();
+        assert!(rede.get("companion_permitido").is_none());
+        assert!(rede.get("importar").is_none());
+        assert_eq!(rede["orquestrar"], json!(true));
+
+        let local = conversa_estado_para_local(&conn, &estado).unwrap();
+        assert!(local.get("companion_permitido").is_none());
+        assert_eq!(local["orquestrar"], json!(true));
     }
 }

@@ -14,7 +14,7 @@ use crate::sync::tradutor::caminho_para_relativo;
 use axum::{extract::{Path, State}, Json};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path as Caminho, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use uuid::Uuid;
@@ -386,6 +386,120 @@ pub fn recuperar(conn: &Connection, pai: i64, viva: impl Fn(i64) -> bool) -> Opt
 // ---------- a fila ----------
 
 static FILA: Mutex<()> = Mutex::new(());
+static CONGELADOS: LazyLock<Mutex<HashSet<(String, i64)>>> = LazyLock::new(Default::default);
+
+/// Guard RAII que congela todos os nós de `arvore_ids` ao construir e garante o descongelamento
+/// no `Drop`, evitando vazamento de congelamento em qualquer caminho de erro ou retorno antecipado.
+pub struct DescongelarGuard {
+    bancada: String,
+    arvore_ids: Vec<i64>,
+}
+
+impl DescongelarGuard {
+    pub fn congelar(bancada: &str, arvore_ids: Vec<i64>) -> Self {
+        congelar_arvore(bancada, &arvore_ids);
+        Self {
+            bancada: bancada.to_string(),
+            arvore_ids,
+        }
+    }
+}
+
+impl Drop for DescongelarGuard {
+    fn drop(&mut self) {
+        descongelar_arvore(&self.bancada, &self.arvore_ids);
+    }
+}
+
+/// Congela o escalonador do Orquestrador para todos os nós de `arvore_ids` (raiz, filhas, netas e
+/// eventuais sub-orquestradores): enquanto congelada, `andar()` e `despachar()` não iniciam novas tarefas.
+pub fn congelar_arvore(bancada: &str, arvore_ids: &[i64]) {
+    let k = super::chave(bancada);
+    let mut g = CONGELADOS.lock().unwrap_or_else(|e| e.into_inner());
+    for &cid in arvore_ids {
+        g.insert((k.clone(), cid));
+    }
+}
+
+/// Libera o congelamento do escalonador para todos os nós de `arvore_ids`.
+pub fn descongelar_arvore(bancada: &str, arvore_ids: &[i64]) {
+    let k = super::chave(bancada);
+    let mut g = CONGELADOS.lock().unwrap_or_else(|e| e.into_inner());
+    for &cid in arvore_ids {
+        g.remove(&(k.clone(), cid));
+    }
+}
+
+/// Indica se o nó `conversa_id` da árvore está congelado (ex.: transferência de Bastão em curso).
+pub fn arvore_congelada(bancada: &str, conversa_id: i64) -> bool {
+    CONGELADOS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&(super::chave(bancada), conversa_id))
+}
+
+/// Verifica se há tarefas filhas de qualquer nó em `arvore_ids` atualmente rodando ou aguardando
+/// permissão sob custódia deste dispositivo (`local_device_id`).
+pub fn tem_tarefas_rodando(conn: &Connection, arvore_ids: &[i64], local_device_id: &str) -> bool {
+    for &cid in arvore_ids {
+        let existe = conn
+            .query_row(
+                "SELECT EXISTS ( \
+                     SELECT 1 FROM conversa_tarefas \
+                     WHERE pai_id = ?1 \
+                       AND estado IN ('rodando', 'esperando') \
+                       AND (executor_device_id = '' OR executor_device_id = ?2) \
+                 )",
+                params![cid, local_device_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if existe {
+            return true;
+        }
+    }
+    false
+}
+
+/// Interrompe e encerra as tarefas em execução sob custódia deste dispositivo para toda a `arvore_ids`
+/// (incluindo sub-orquestradores em filhas), preservando tarefas em `fila` para migração do Bastão.
+pub fn parar_tarefas_locais(bancada: &str, arvore_ids: &[i64]) {
+    let Ok(conn) = conexao(bancada) else { return };
+    let Ok((device, bancada_dir)) = db::contexto_sync(&conn) else { return };
+    let mut mudou = false;
+    let mut pais_notificar = HashSet::new();
+    for &cid in arvore_ids {
+        let l = tarefas_locais(
+            &conn,
+            "pai_id = ?1 AND estado IN ('rodando', 'esperando')",
+            cid,
+            &device.device_id,
+        )
+        .unwrap_or_default();
+        for t in l {
+            let Ok(sp) = banco::SavepointGuard::iniciar(&conn) else { continue };
+            let hlc_ant = ler_hlc_tarefa(&conn, t.id);
+            let ok = conn
+                .execute(
+                    "UPDATE conversa_tarefas SET estado = 'interrompida', agora = '', espera = NULL, terminou_em = ?1 WHERE id = ?2",
+                    params![db::agora(), t.id],
+                )
+                .is_ok()
+                && emitir_upsert_tarefa(&conn, t.id, hlc_ant.as_deref(), &device, bancada_dir.as_deref()).is_ok();
+            if ok && sp.commit().is_ok() {
+                mudou = true;
+                pais_notificar.insert(cid);
+                fechar(bancada, t.conversa_id);
+            }
+        }
+    }
+    if mudou {
+        super::avisar_sync(bancada);
+        for pid in pais_notificar {
+            avisar_pai(bancada, pid, None);
+        }
+    }
+}
 
 /// Uma pasta dentro da outra (ou a mesma).
 fn mesma_pasta(a: &str, b: &str) -> bool {
@@ -409,17 +523,18 @@ fn podem_comecar<'a>(rodando: &[&'a Tarefa], fila: &[&'a Tarefa], juntas: usize)
     l
 }
 
-/// Começa o que pode começar (somente tarefas sob custódia deste dispositivo).
+/// Começa o que pode começar (somente tarefas sob custódia deste dispositivo e de árvores não congeladas).
 fn andar(bancada: &str) {
     let _g = FILA.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(conn) = conexao(bancada) else { return };
     let Ok((device, bancada_dir)) = db::contexto_sync(&conn) else { return };
     let viva = |id| viva_se_houver(bancada, id).is_some();
     // sem a conversa de cima viva, é resto de uma queda (`recuperar` cuida); ignora tarefas de outro device_id
+    // e árvores congeladas (transferência de Bastão em andamento)
     let todas: Vec<Tarefa> = tarefas_locais(&conn, &format!("id > ?1 AND {ATIVAS}"), 0, &device.device_id)
         .unwrap_or_default()
         .into_iter()
-        .filter(|t| viva(t.pai_id))
+        .filter(|t| viva(t.pai_id) && !arvore_congelada(bancada, t.pai_id))
         .collect();
     let (fila, rodando): (Vec<&Tarefa>, Vec<&Tarefa>) = todas.iter().partition(|t| t.estado == "fila");
     let rodando: Vec<&Tarefa> = rodando.into_iter().filter(|t| viva(t.conversa_id)).collect();
@@ -508,6 +623,9 @@ pub async fn ferramenta(bancada: &str, id: i64, nome: &str, a: &Value) -> Option
 }
 
 fn despachar(bancada: &str, pai: &banco::Linha, a: &Value) -> Result<Value, String> {
+    if arvore_congelada(bancada, pai.id) {
+        return Err("a árvore desta conversa está congelada para transferência do Bastão; não é possível iniciar novas tarefas agora".into());
+    }
     let texto = |k: &str| a[k].as_str().map(str::trim).filter(|s| !s.is_empty());
     let pedido = texto("pedido").ok_or("informe `pedido`: tudo o que o outro modelo precisa saber (ele não vê esta conversa)")?;
     let mut conn = conexao(bancada).map_err(|e| e.to_string())?;
@@ -1617,5 +1735,89 @@ mod testes {
         assert_eq!(l[1]["atual"].as_str(), Some("linha 1\nlinha 2b\nlinha 3\n"));
         assert!(l[2]["atual"].is_null(), "arquivo ausente não falha");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn congelar_arvore_impede_despachar_e_andar_de_iniciar_novas_tarefas() {
+        let dir = std::env::temp_dir().join(format!("atelier-orq-congela-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bancada = dir.to_string_lossy().to_string();
+        let dev = crate::sync::DeviceLocal::para_teste("dev-orq-congela", "linux");
+        let conn = db::abrir_com_device(&crate::bancada::banco_da(&bancada), &dev).unwrap();
+
+        let pai_id = banco::criar(&conn, None, "claude", Some(&bancada), "Orq", &json!({ "orquestrar": true })).unwrap();
+        let filha_id = banco::criar(&conn, None, "claude", Some(&bancada), "F1", &json!({})).unwrap();
+        conn.execute("UPDATE conversas SET pai_id = ?1 WHERE id = ?2", params![pai_id, filha_id]).unwrap();
+        conn.execute(
+            "INSERT INTO conversa_tarefas (id, pai_id, conversa_id, titulo, pedido, agente, modelo, pasta, estado, criada_em, uuid, executor_device_id) \
+             VALUES (1, ?1, ?2, 't1', 'faca', 'claude', 'claude-sonnet-5-5', ?3, 'fila', '', 'uuid-t-congela', ?4)",
+            params![pai_id, filha_id, &bancada, &dev.device_id],
+        )
+        .unwrap();
+
+        let pai_linha = banco::ler(&conn, pai_id).unwrap();
+
+        let arvore = banco::arvore_completa_ids(&conn, pai_id).unwrap();
+        assert_eq!(arvore, vec![pai_id, filha_id]);
+
+        assert!(!arvore_congelada(&bancada, pai_id));
+        assert!(!arvore_congelada(&bancada, filha_id));
+        let guard = DescongelarGuard::congelar(&bancada, arvore.clone());
+        assert!(arvore_congelada(&bancada, pai_id));
+        assert!(arvore_congelada(&bancada, filha_id));
+
+        // despachar() recusa imediatamente enquanto congelada
+        let err = despachar(&bancada, &pai_linha, &json!({ "pedido": "novo", "titulo": "T2", "modelo": "claude-sonnet-5-5" }))
+            .unwrap_err();
+        assert!(err.contains("congelada"), "erro esperado mencionando congelada: {err}");
+
+        // andar() não promove a tarefa da fila enquanto congelada (mesmo que o pai esteja em VIVAS)
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let viva_pai = Arc::new(super::super::Viva {
+            cmd: tx,
+            saida: tokio::sync::broadcast::channel(16).0,
+            quadro: Mutex::new(super::super::Quadro {
+                linha: pai_linha,
+                eventos: vec![],
+                trabalhando: false,
+                iniciando: false,
+                fila: vec![],
+                proximo_id: 1,
+                fila_passou: 0,
+                sugestao: None,
+                equipe: vec![],
+                pendencias: vec![],
+            }),
+            assinantes_remotos: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
+        VIVAS.lock().unwrap().insert((super::super::chave(&bancada), pai_id), viva_pai);
+
+        andar(&bancada);
+        let estado: String = conn
+            .query_row("SELECT estado FROM conversa_tarefas WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(estado, "fila", "andar() não pode iniciar tarefa de árvore congelada");
+
+        // tem_tarefas_rodando e parar_tarefas_locais respeitam executor_device_id
+        conn.execute(
+            "UPDATE conversa_tarefas SET estado = 'rodando' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        assert!(tem_tarefas_rodando(&conn, &arvore, &dev.device_id));
+        assert!(!tem_tarefas_rodando(&conn, &arvore, "outro-device"));
+
+        parar_tarefas_locais(&bancada, &arvore);
+        let estado_apos: String = conn
+            .query_row("SELECT estado FROM conversa_tarefas WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(estado_apos, "interrompida");
+        assert!(!tem_tarefas_rodando(&conn, &arvore, &dev.device_id));
+
+        drop(guard);
+        assert!(!arvore_congelada(&bancada, pai_id));
+        assert!(!arvore_congelada(&bancada, filha_id));
+        VIVAS.lock().unwrap().remove(&(super::super::chave(&bancada), pai_id));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

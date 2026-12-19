@@ -844,7 +844,7 @@ mod testes {
         let conn = abrir_com_device(&db_path, &dev).unwrap();
 
         let versao: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(versao, 22);
+        assert_eq!(versao, 23);
 
         // sync_meta preenchido
         let bancada_id: String = conn
@@ -1117,7 +1117,7 @@ mod testes {
                 b.wait();
                 let conn = abrir_com_device(&p, &dev).unwrap();
                 let versao: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-                assert_eq!(versao, 22);
+                assert_eq!(versao, 23);
                 let item_uuid: String = conn
                     .query_row("SELECT uuid FROM itens WHERE id = 1", [], |r| r.get(0))
                     .unwrap();

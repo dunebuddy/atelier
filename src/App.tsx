@@ -8,7 +8,7 @@ import { notificar } from "./notificacoes";
 import { anotar } from "./telemetria";
 import { atender, deveAvisar, EstadoAgente, filaDeEspera, marcarAgente, sessaoEmFoco, verSessoes } from "./agentes";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, BASE, Bancadas, Esquema, Preferencias, ResultadoCriarRede, TemaArquivo, Visao } from "./api";
+import { api, BASE, Bancadas, Esquema, HandoffTelaInfo, Preferencias, ResultadoCriarRede, TemaArquivo, Visao } from "./api";
 import { aplicarTema, definirGraficos } from "./tema";
 import { BarraTitulo } from "./components/BarraTitulo";
 import type { SecaoConfig } from "./components/Configuracoes";
@@ -451,6 +451,52 @@ export default function App() {
       falhou(e);
     }
   };
+  const handoffPendenteRef = useRef<{ item_id: number | null; conversa_id: number | null } | null>(null);
+  useEffect(() => {
+    if (!ws || !esquema || !visoes || !handoffPendenteRef.current) return;
+    const alvo = handoffPendenteRef.current;
+    handoffPendenteRef.current = null;
+    if (alvo.conversa_id != null) {
+      mostrar({ v: "conversa", id: alvo.conversa_id });
+    } else if (alvo.item_id != null) {
+      mostrar({ v: "item", id: alvo.item_id });
+    }
+  }, [ws, esquema, visoes]);
+
+  const abrirHandoffRecebido = useCallback(async (info: Pick<HandoffTelaInfo, "bancada_id" | "item_uuid" | "conversa_uuid">) => {
+    try {
+      const res = await api.redeResolverHandoff({
+        bancada_id: info.bancada_id,
+        item_uuid: info.item_uuid ?? null,
+        conversa_uuid: info.conversa_uuid ?? null,
+      });
+      const atual = bancadasRef.current?.ativa?.caminho;
+      const precisaTrocar = Boolean(res.bancada_caminho && (!atual || !mesmaBancada(atual, res.bancada_caminho)));
+      if (precisaTrocar) {
+        handoffPendenteRef.current = { item_id: res.item_id, conversa_id: res.conversa_id };
+        await trocarBancadaJa(res.bancada_caminho);
+        return;
+      }
+      if (res.conversa_id != null) {
+        mostrar({ v: "conversa", id: res.conversa_id });
+      } else if (res.item_id != null) {
+        mostrar({ v: "item", id: res.item_id });
+      } else {
+        avisar(`Bancada “${res.bancada_nome}” já está aberta.`);
+      }
+    } catch (e) {
+      falhou(e);
+    }
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    const f = (e: Event) => {
+      const info = (e as CustomEvent<HandoffTelaInfo>).detail;
+      if (info?.bancada_id) void abrirHandoffRecebido(info);
+    };
+    window.addEventListener("atelier:abrir-handoff", f);
+    return () => window.removeEventListener("atelier:abrir-handoff", f);
+  }, [abrirHandoffRecebido]);
   // toda troca pergunta antes, seja o Paulo clicando, seja o agente pedindo
   const [pedidoTroca, setPedidoTroca] = useState<{ caminho: string; nome: string; doAgente: boolean } | null>(null);
   // cold storage: arquivar à mão o workspace de um documento aposenta a pasta dele (ver Aposentar.tsx); o arquivar
@@ -635,11 +681,28 @@ export default function App() {
         window.dispatchEvent(new CustomEvent("atelier:cofre", { detail: d }));
         return;
       case "conversa_fechada": window.dispatchEvent(new CustomEvent("atelier:conversa-fechada", { detail: d })); return;
-      // rede pessoal: repassa para ConfigRede e IndicadorRede, recarrega bancadas e avisa conflito/atenção
+      // rede pessoal: repassa para ConfigRede, Conversa e IndicadorRede, recarrega bancadas e avisa conflito/atenção/handoff
       case "rede":
         window.dispatchEvent(new CustomEvent("atelier:rede", { detail: d }));
         if (d.evento === "bancadas_mudaram") {
           carregarBancadas();
+        }
+        if (d.evento === "handoff" && d.bancada_id) {
+          const infoHandoff = {
+            bancada_id: d.bancada_id,
+            item_uuid: d.item_uuid ?? null,
+            conversa_uuid: d.conversa_uuid ?? null,
+          };
+          notificar({
+            msg: `Continuar de ${d.device_nome ?? "outro aparelho"}`,
+            nivel: "info",
+            assunto: "app",
+            de: "Handoff",
+            acao: {
+              rotulo: "Abrir aqui",
+              fazer: () => abrirHandoffRecebido(infoHandoff),
+            },
+          });
         }
         if (d.evento === "conflito_salvo") {
           const n = d.conflitos_salvos ?? 1;

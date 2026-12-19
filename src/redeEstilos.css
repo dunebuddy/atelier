@@ -803,3 +803,61 @@
   padding-top: 4px;
   border-top: 1px solid var(--borda);
 }
+
+/* Card discreto de Handoff no popover da barra de status */
+.bs-rede-handoff {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 8px 6px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--b-blue);
+  background: var(--c-blue);
+  color: var(--texto);
+}
+
+.bs-rede-handoff-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.bs-rede-handoff-info strong {
+  font-size: 12px;
+  color: var(--t-blue);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bs-rede-handoff-info span {
+  font-size: 11px;
+  color: var(--texto-2);
+}
+
+/* Formulários inline de Chave de Recuperação (reautorização > 180d e arbitragem de fork) */
+.rede-recuperacao-inline {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.rede-inline-form {
+  width: 100%;
+  max-width: 520px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--borda-forte);
+  background: var(--bg-elev);
+  color: var(--texto);
+  margin-top: 4px;
+}

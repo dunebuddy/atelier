@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   Archive, ArchiveRestore, ChevronDown, ChevronRight, Cpu, GalleryHorizontalEnd, HardDrive, LayoutDashboard, LayoutPanelLeft, MemoryStick, PanelTop, Pencil, Power, RefreshCw, Search, Trash2, X,
 } from "lucide-react";
-import { rotaDe } from "../painel";
+import { janelaAtiva, rotaDe } from "../painel";
 import type * as P from "../painel";
 import { api, BASE } from "../api";
 import { agentesDe as agentesDoPainel, casaBusca, GERAL, InfoWorkspace, itemDa, porUso, sessoesDe, workspaceDaSessao, Workspaces } from "../workspaces";
@@ -418,6 +418,18 @@ export function BarraStatus({ ws, irAoAgente }: { ws: Workspaces; irAoAgente: (s
     const t = window.setInterval(() => { if (!document.hidden) medir(); }, 3000);
     return () => { vivo = false; window.clearInterval(t); };
   }, []);
+  const painelAtivo = ws.estados[ws.ativo];
+  const janAtiva = painelAtivo ? janelaAtiva(painelAtivo) : undefined;
+  const rotaAtiva = janAtiva ? rotaDe(janAtiva) : undefined;
+  const itemWs = itemDa(ws.ativo);
+  const handoffAlvo =
+    rotaAtiva?.v === "conversa"
+      ? { conversa_id: rotaAtiva.id, ...(itemWs != null ? { item_id: itemWs } : {}) }
+      : rotaAtiva?.v === "item"
+        ? { item_id: rotaAtiva.id }
+        : itemWs != null
+          ? { item_id: itemWs }
+          : {};
   const botaoWs = (
     <button className="bs-ws" title="Workspaces: ver todos (Ctrl+Shift+O)" onClick={() => window.dispatchEvent(new Event("atelier:ver-workspaces"))}>
       <LayoutPanelLeft size={13} />
@@ -429,7 +441,7 @@ export function BarraStatus({ ws, irAoAgente }: { ws: Workspaces; irAoAgente: (s
         {botaoWs}
         <FilaAgentes ws={ws} irAoAgente={irAoAgente} />
         <span style={{ flex: 1, minWidth: 8 }} />
-        <IndicadorRede />
+        <IndicadorRede handoffAlvo={handoffAlvo} />
       </footer>
     );
   }
@@ -453,7 +465,7 @@ export function BarraStatus({ ws, irAoAgente }: { ws: Workspaces; irAoAgente: (s
       {botaoWs}
       <FilaAgentes ws={ws} irAoAgente={irAoAgente} />
       <span style={{ flex: 1, minWidth: 8 }} />
-      <IndicadorRede />
+      <IndicadorRede handoffAlvo={handoffAlvo} />
       <IndicadorDitado interfaceRam={m.interface} />
       <IndicadorDisco ativo={ws.ativo} />
       <button className="bs-medida" onClick={pop.abrir}

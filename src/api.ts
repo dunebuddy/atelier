@@ -508,6 +508,35 @@ export const api = {
     reqRedeMutante<ResultadoResolverConflito>("POST", "/rede/bancadas/resolver-conflito", d),
   redeRevogarDispositivo: (id: string, motivo?: string) =>
     reqRedeMutante<ResultadoRevogarDispositivo>("POST", `/rede/dispositivos/${encodeURIComponent(id)}/revogar`, motivo !== undefined ? { motivo } : {}),
+  redePreChecarAssumir: (conversaId: number) =>
+    reqRedeMutante<PreChecagemAssumirUi>("POST", `/rede/conversas/${conversaId}/pre-checar-assumir`),
+  redeAssumirConversa: (conversaId: number, dados?: { cwd_local?: string; forcar_parar?: boolean; forcar_offline?: boolean }) =>
+    reqRedeMutante<ResultadoAssumir>("POST", `/rede/conversas/${conversaId}/assumir`, dados ?? {}),
+  redeCompanionOptIn: (conversaId: number, permitido: boolean) =>
+    reqRedeMutante<{ ok: boolean; conversa_uuid: string; permitido: boolean }>(
+      "POST",
+      `/rede/conversas/${conversaId}/companion-optin`,
+      { permitido },
+    ),
+  redeCmdRemotoConversa: (conversaId: number, acao: AcaoConversaRemota, requestUuid?: string) =>
+    reqRedeMutante<ConversaCmdResp>("POST", `/rede/conversas/${conversaId}/cmd-remoto`, {
+      acao,
+      ...(requestUuid ? { request_uuid: requestUuid } : {}),
+    }),
+  redeAssinarConversa: (conversaId: number) =>
+    reqRedeMutante<{ ok: boolean }>("POST", `/rede/conversas/${conversaId}/assinar`),
+  redeDesassinarConversa: (conversaId: number) =>
+    reqRedeMutante<{ ok: boolean }>("POST", `/rede/conversas/${conversaId}/desassinar`),
+  redeEnviarHandoff: (dados: { item_id?: number; conversa_id?: number }) =>
+    reqRedeMutante<HandoffTelaInfo>("POST", "/rede/handoff", dados),
+  redeResolverHandoff: (dados: { bancada_id: string; item_uuid?: string | null; conversa_uuid?: string | null }) =>
+    reqRedeMutante<HandoffResolvidoUi>("POST", "/rede/handoff/resolver", dados),
+  redeReautorizarComSemente: (codigoSemente: string) =>
+    reqRedeMutante<{ ok: boolean; emitido_em: number; expira_em: number }>("POST", "/rede/reautorizar-com-semente", {
+      codigo_semente: codigoSemente,
+    }),
+  redeArbitrarFork: (dados: { codigo_semente: string; dispositivo_revogado_pub_hex?: string | null; justificativa: string }) =>
+    reqRedeMutante<{ ok: boolean }>("POST", "/rede/arbitrar-fork", dados),
 };
 
 export type Layout = "tabela" | "lista" | "kanban" | "linha";
@@ -813,6 +842,78 @@ export interface ConflitoBancadaUi {
   tem_cofre: boolean;
 }
 
+export interface ConversaMetaBastao {
+  uuid?: string;
+  mandatario_device_id?: string;
+  mandatario_geracao?: number;
+  mandatario_turno_ativo?: string;
+  mandatario_turno_id?: string | null;
+  ultimo_os?: string;
+}
+
+export interface ArquivosBaixandoUi {
+  qtd: number;
+  bytes: number;
+}
+
+export interface PreChecagemAssumirUi {
+  pronto: boolean;
+  motivo_bloqueio: string | null;
+  cli_ok: boolean;
+  mcps_faltando: string[];
+  precisa_mapear_cwd: boolean;
+  cwd_origem: string | null;
+  cwd_resolvido: string | null;
+  avisos_cross_os: string[];
+  p1_em_dia: boolean;
+  mandatario_device_id: string;
+  mandatario_nome: string | null;
+  mandatario_online: boolean;
+  mandatario_geracao: number;
+  ultimo_os: string;
+  os_atual: string;
+  arquivos_baixando: ArquivosBaixandoUi;
+}
+
+export interface ResultadoAssumir {
+  modo: "online" | "offline" | "local" | string;
+  nova_geracao: number;
+  avisos_cross_os: string[];
+  cwd_local: string | null;
+  aviso?: string | null;
+}
+
+export type AcaoConversaRemota =
+  | { acao: "responder"; evento: number; valor: unknown }
+  | { acao: "parar" }
+  | { acao: "enviar"; texto: string; anexos_uuids?: string[]; referencias?: unknown[] }
+  | { acao: "permissao"; evento: number; opcao: string; sha256_comando: string; expira_em: number }
+  | { acao: "trocar"; agente: string };
+
+export interface ConversaCmdResp {
+  request_uuid: string;
+  ok: boolean;
+  erro?: string | null;
+  codigo?: string | null;
+  duplicata: boolean;
+}
+
+export interface HandoffTelaInfo {
+  bancada_id: string;
+  item_uuid?: string | null;
+  conversa_uuid?: string | null;
+  device_id: string;
+  device_nome: string;
+  atualizado_em: string;
+}
+
+export interface HandoffResolvidoUi {
+  bancada_caminho: string;
+  bancada_nome: string;
+  item_id: number | null;
+  conversa_id: number | null;
+}
+
 export interface EstadoRedeUi {
   estado: EstadoRede;
   chaveiro_ok: boolean;
@@ -835,6 +936,7 @@ export interface EstadoRedeUi {
   conflitos_bancada: ConflitoBancadaUi[];
   p1_em_dia: boolean;
   conflitos_texto: number;
+  ultimo_handoff?: HandoffTelaInfo | null;
 }
 
 export type RotaInterfaceRede = "lan" | "tailscale" | "cgnat";
@@ -956,6 +1058,13 @@ export interface EventoRedeTela {
   p1_em_dia?: boolean;
   conflitos_salvos?: number;
   aplicadas?: number;
+  item_uuid?: string | null;
+  conversa_uuid?: string | null;
+  device_nome?: string;
+  atualizado_em?: string;
+  mandatario_geracao?: number;
+  dados?: Record<string, unknown>;
+  emitido_em?: number;
 }
 
 // ---------- ajudantes do esquema ----------

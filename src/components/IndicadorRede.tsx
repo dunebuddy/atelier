@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, Pause, Play, Settings } from "lucide-react";
-import { api, type ConflitoTexto, type EstadoRedeUi } from "../api";
+import { AlertTriangle, ExternalLink, Pause, Play, Send, Settings } from "lucide-react";
+import { api, type ConflitoTexto, type EstadoRedeUi, type HandoffTelaInfo } from "../api";
 import { avisar, falhou, mostrar } from "../ui";
 import { dataHora } from "../visao";
 import { Popover, usePopover } from "./Popover";
@@ -20,10 +20,11 @@ function rotuloPendencias(n: number): string {
 }
 
 /** Indicador discreto da Rede Pessoal na barra de status. Oculto por completo quando a rede está desligada ou indisponível. */
-export function IndicadorRede() {
+export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: number; conversa_id?: number } } = {}) {
   const [estado, setEstado] = useState<EstadoRedeUi | null>(null);
   const [conflitos, setConflitos] = useState<ConflitoTexto[] | null>(null);
   const [alternando, setAlternando] = useState(false);
+  const [enviandoHandoff, setEnviandoHandoff] = useState(false);
   const pop = usePopover();
 
   const carregar = useCallback(() => {
@@ -74,6 +75,13 @@ export function IndicadorRede() {
     (d) => d.device_id !== estado.device_id && d.status === "ativo",
   );
   const paresOnline = outrosAtivos.filter((d) => d.online);
+  const temOutroParOnline = !estado.estado || estado.estado === "ativa"
+    ? paresOnline.some((d) => d.papel === "par")
+    : false;
+  const handoffDisponivel: HandoffTelaInfo | null =
+    estado.ultimo_handoff && estado.ultimo_handoff.device_id !== estado.device_id
+      ? estado.ultimo_handoff
+      : null;
 
   const pausada = estado.estado === "pausada";
   const atencao = estado.sinal_atencao;
@@ -151,6 +159,24 @@ export function IndicadorRede() {
     mostrar({ v: "item", id: itemId });
   };
 
+  const abrirHandoff = (info: HandoffTelaInfo) => {
+    pop.fechar();
+    window.dispatchEvent(new CustomEvent("atelier:abrir-handoff", { detail: info }));
+  };
+
+  const enviarHandoffAtual = async () => {
+    setEnviandoHandoff(true);
+    try {
+      await api.redeEnviarHandoff(handoffAlvo ?? {});
+      avisar("Tela atual enviada para outro PC (Handoff).");
+      pop.fechar();
+    } catch (e) {
+      falhou(e);
+    } finally {
+      setEnviandoHandoff(false);
+    }
+  };
+
   const handle = estado.nick ? `@${estado.nick}${estado.tag ? `#${estado.tag}` : ""}` : "Rede Pessoal";
 
   return (
@@ -183,6 +209,22 @@ export function IndicadorRede() {
             <div className="bs-rede-atencao" role="alert">
               <AlertTriangle size={14} />
               <span>{estado.motivo_atencao ?? "Condição de segurança detectada. Verifique Configurações → Rede."}</span>
+            </div>
+          )}
+
+          {handoffDisponivel && (
+            <div className="bs-rede-handoff">
+              <div className="bs-rede-handoff-info">
+                <strong>Continuar de {handoffDisponivel.device_nome}</strong>
+                <span>{dataHora(handoffDisponivel.atualizado_em)}</span>
+              </div>
+              <button
+                type="button"
+                className="btn primario"
+                onClick={() => abrirHandoff(handoffDisponivel)}
+              >
+                <ExternalLink size={12} /> Abrir aqui
+              </button>
             </div>
           )}
 
@@ -287,6 +329,16 @@ export function IndicadorRede() {
           )}
 
           <div className="bs-rede-acoes">
+            {!pausada && temOutroParOnline && (
+              <button
+                type="button"
+                className="menu-item"
+                disabled={enviandoHandoff}
+                onClick={enviarHandoffAtual}
+              >
+                <Send size={14} /> {enviandoHandoff ? "Enviando tela…" : "Enviar tela atual (Handoff)"}
+              </button>
+            )}
             <button
               type="button"
               className="menu-item"

@@ -473,6 +473,8 @@ fn versao_do_executavel(bin: &Path) -> Option<String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        let (k, v) = super::cross_os::env_hardening_windows();
+        c.env(k, v);
         c.creation_flags(0x0800_0000);
     }
     let s = c.output().ok()?;
@@ -685,6 +687,8 @@ fn rodar(c: &mut std::process::Command, o_que: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        let (k, v) = super::cross_os::env_hardening_windows();
+        c.env(k, v);
         c.creation_flags(0x0800_0000);
     }
     let s = c.output().map_err(|e| format!("{o_que}: {e}"))?;

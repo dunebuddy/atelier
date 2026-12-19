@@ -25,7 +25,8 @@ use super::catalogo::{CatalogoDono, ConflitoBancadaRegistro};
 use super::chaveiro::AnelChavesRede;
 use super::cripto::{ChaveSimetrica, abrir_envelope_chave};
 use super::log_dispositivos::{
-    EventoLogDispositivos, ResultadoMescla, mesclar_cadeias, reconstruir_estado,
+    EventoLogDispositivos, PayloadArbitrarRaiz, ResultadoMescla, TipoEventoLog, mesclar_cadeias,
+    reconstruir_estado,
 };
 use super::protocolo_p1::{BancadaCatalogoSync, PayloadCatalogoSync};
 use super::tipos::{
@@ -53,6 +54,10 @@ pub struct ResultadoSyncCatalogo {
     /// A1: O nó local venceu um `RebaseDisjunto` contra o ramo remoto; deve reenviar
     /// sua cadeia vencedora ao par para que ele faça o rebase e convirja.
     pub rebase_disjunto_vencedor_local: bool,
+    /// A1: Dispositivos revogados no ramo vencedor de um `RebaseDisjunto` (diretamente por
+    /// `Revogar`/`ArbitrarRaiz` ou em cascata), exigindo rotação CSPRNG das chaves locais
+    /// ao reassinar `eventos_reaplicar_locais`.
+    pub revogados_no_ramo_vencedor: BTreeSet<[u8; 32]>,
 }
 
 /// Metadados de uma bancada criada localmente durante a conciliação com `config.toml`.
@@ -378,6 +383,38 @@ pub fn aplicar_payload_catalogo_sync(
                     res.rebase_disjunto_vencedor_local = true;
                     return Ok(res);
                 }
+                let prefixo_comum = eventos_locais
+                    .iter()
+                    .zip(cadeia_vencedora.iter())
+                    .take_while(|(a, b)| a.seq == b.seq && a.hash == b.hash)
+                    .count();
+                let mut revogados_vencedor = BTreeSet::new();
+                for ev in &cadeia_vencedora[prefixo_comum..] {
+                    match ev.tipo {
+                        TipoEventoLog::Revogar => {
+                            if let Some(alvo) = ev.alvo_pub {
+                                revogados_vencedor.insert(alvo);
+                            }
+                        }
+                        TipoEventoLog::ArbitrarRaiz => {
+                            if let Ok(p) = serde_json::from_str::<PayloadArbitrarRaiz>(&ev.payload_json)
+                            {
+                                revogados_vencedor.extend(p.revogar_dispositivos);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Ok(estado_vencedor) =
+                    reconstruir_estado(&identidade.raiz_pub, &cadeia_vencedora)
+                {
+                    for pub_rev in &estado_vencedor.revogados {
+                        if !estado_antes.revogados.contains(pub_rev) {
+                            revogados_vencedor.insert(*pub_rev);
+                        }
+                    }
+                }
+                res.revogados_no_ramo_vencedor = revogados_vencedor;
                 catalogo.reaplicar_log_completo(&cadeia_vencedora, &[], agora_unix)?;
                 res.log_avancou = true;
                 res.eventos_reaplicar_locais = eventos_reaplicar_locais;
@@ -1775,5 +1812,174 @@ mod testes {
         let id_atual = cat.obter_identidade().unwrap().unwrap();
         assert_eq!(id_atual.nick, "paulo-sync");
         assert_eq!(id_atual.nick_atualizado_em, T0 + 100);
+    }
+
+    #[test]
+    fn montar_payload_catalogo_sync_inclui_todas_versoes_historicas_de_k_bancada_para_companion() {
+        let raiz = signing(70);
+        let raiz_pub = raiz.verifying_key().to_bytes();
+        let r_pub = [0x77; 32];
+
+        let anel_a = anel_com_seed(71, 81);
+        let anel_comp = anel_com_seed(72, 82);
+        let a_sign = SigningKey::from_bytes(&anel_a.device_ed25519_priv);
+        let a_pub = anel_a.device_ed25519_pub();
+        let comp_pub = anel_comp.device_ed25519_pub();
+        let comp_x = anel_comp.device_x25519_pub();
+
+        let env_rede =
+            criar_envelope_chave("rede", 2, TipoChave::Rede, &comp_x, &[0x11; 32]).unwrap();
+        let env_cat =
+            criar_envelope_chave("catalogo_dono", 2, TipoChave::Catalogo, &comp_x, &[0x12; 32])
+                .unwrap();
+        let env_b1_v1 =
+            criar_envelope_chave("bancada:b-1", 1, TipoChave::Bancada, &comp_x, &[0x21; 32])
+                .unwrap();
+        let env_b1_v2 =
+            criar_envelope_chave("bancada:b-1", 2, TipoChave::Bancada, &comp_x, &[0x22; 32])
+                .unwrap();
+        let env_b2_v2 =
+            criar_envelope_chave("bancada:b-2", 2, TipoChave::Bancada, &comp_x, &[0x32; 32])
+                .unwrap();
+        let env_cofre_v2 =
+            criar_envelope_chave("cofre:b-1", 2, TipoChave::CofreSync, &comp_x, &[0x42; 32])
+                .unwrap();
+
+        let e1 = EventoLogDispositivos::criar_delegar(
+            1,
+            [0u8; 32],
+            a_pub,
+            &payload_delegar(
+                "dev-a",
+                anel_a.device_x25519_pub(),
+                "PC A",
+                PapelDispositivo::Par,
+                &["admin"],
+                vec![],
+                BTreeMap::new(),
+            ),
+            "2026-12-18T10:00:00Z",
+            &raiz,
+        )
+        .unwrap();
+        let e2 = EventoLogDispositivos::criar_delegar(
+            2,
+            e1.hash,
+            comp_pub,
+            &payload_delegar(
+                "dev-comp",
+                comp_x,
+                "Celular",
+                PapelDispositivo::Companion,
+                &["assinar"],
+                vec![
+                    env_rede.hash_blake3,
+                    env_cat.hash_blake3,
+                    env_b1_v1.hash_blake3,
+                    env_b1_v2.hash_blake3,
+                    env_b2_v2.hash_blake3,
+                    env_cofre_v2.hash_blake3,
+                ],
+                BTreeMap::new(),
+            ),
+            "2026-12-18T10:01:00Z",
+            &a_sign,
+        )
+        .unwrap();
+
+        let id = IdentidadeRede {
+            dono_id: "dono-hist-comp".into(),
+            raiz_pub,
+            r_pub,
+            nick: "paulo".into(),
+            tag: "2222".into(),
+            criado_em: "2026-12-18T10:00:00Z".into(),
+            nick_atualizado_em: T0,
+        };
+        let at_a = criar_atestado_inicial(
+            "dono-hist-comp",
+            PapelDispositivo::Par,
+            vec!["admin".into()],
+            CabecaLog {
+                seq: 1,
+                hash: e1.hash,
+            },
+            T0,
+            &a_sign,
+            &raiz,
+        )
+        .unwrap();
+
+        let mut cat_a = CatalogoDono::abrir_em_memoria().unwrap();
+        cat_a
+            .inicializar_rede_atomica(&id, &e1, &at_a, &[], &[], T0)
+            .unwrap();
+        cat_a
+            .anexar_evento_com_envelopes_e_bancadas(
+                &e2,
+                &[
+                    env_rede,
+                    env_cat,
+                    env_b1_v1,
+                    env_b1_v2,
+                    env_b2_v2,
+                    env_cofre_v2,
+                ],
+                &[
+                    BancadaCatalogo {
+                        bancada_id: "b-1".into(),
+                        nome: "Autorizada".into(),
+                        chave_versao_vigente: 2,
+                        chave_versao_cofre: 2,
+                        metadados_json: "{}".into(),
+                        atualizado_em: T0.to_string(),
+                    },
+                    BancadaCatalogo {
+                        bancada_id: "b-2".into(),
+                        nome: "Restrita".into(),
+                        chave_versao_vigente: 2,
+                        chave_versao_cofre: 2,
+                        metadados_json: "{}".into(),
+                        atualizado_em: T0.to_string(),
+                    },
+                ],
+                T0,
+            )
+            .unwrap();
+
+        let (payload_comp, _) = montar_payload_catalogo_sync(
+            &cat_a,
+            2,
+            Some(e2.hash),
+            PapelDispositivo::Companion,
+            &comp_x,
+            &["b-1".into()],
+        )
+        .unwrap();
+
+        let versoes_b1: Vec<u32> = payload_comp
+            .envelopes
+            .iter()
+            .filter(|e| e.tipo_chave == TipoChave::Bancada && e.escopo_id == "bancada:b-1")
+            .map(|e| e.chave_versao)
+            .collect();
+        assert!(
+            versoes_b1.contains(&1) && versoes_b1.contains(&2),
+            "Companion deve receber TODAS as versões históricas (v1 e v2) da bancada autorizada: {versoes_b1:?}"
+        );
+        assert!(
+            payload_comp
+                .envelopes
+                .iter()
+                .all(|e| e.tipo_chave != TipoChave::CofreSync),
+            "Companion NUNCA pode receber CofreSync"
+        );
+        assert!(
+            payload_comp
+                .envelopes
+                .iter()
+                .all(|e| e.escopo_id != "bancada:b-2"),
+            "Companion NUNCA pode receber bancada não autorizada"
+        );
     }
 }

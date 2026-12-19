@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
-use crate::sync::identidade::{Hlc, validar_hlc_remoto};
+use crate::sync::identidade::validar_hlc_remoto;
 use crate::sync::log::SyncOp;
 
 use super::VERSAO_FORMATO;
@@ -24,7 +24,7 @@ use super::cripto::{
 use super::log_dispositivos::{EstadoConfianca, EventoLogDispositivos};
 use super::tipos::{
     AadObjeto, AtestadoVigencia, CabecalhoObjeto, Compressao, EnvelopeChave, ErroRede,
-    EstadoDispositivo, RegistroDispositivo, ResRede, serde_bytes_b64,
+    EstadoDispositivo, PapelDispositivo, RegistroDispositivo, ResRede, serde_bytes_b64,
 };
 
 /// Quantidade máxima de operações `SyncOp` permitida em um único `SyncOpsLote`.
@@ -542,14 +542,23 @@ where
     let agora_ms_u64 = u64::try_from(agora_ms)
         .map_err(|_| ErroRede::Invalido(format!("agora_ms inválido (negativo): {agora_ms}")))?;
 
-    // 1. Dispositivo emissor precisa constar no log e estar Ativo, Aposentado,
-    //    ou Revogado com `revogado_em` registrado (ops históricas pré-revogação serão
-    //    conferidas contra `hlc_wall_secs <= revogado_em` após decifrar).
-    let (registro, limite_revogacao_secs) =
-        exigir_dispositivo_autor_op(estado_confianca, &op_cifrada.device_pub, "SyncOp P1")?;
-
-    // 2. Ler cabeçalho, localizar versão da chave e decifrar com AAD esperado.
+    // 1. Ler cabeçalho para obter `chave_versao` antes de decifrar e validar autorização
+    //    pelo log assinado (M1 — ZERO HLC na decisão de segurança):
+    //    - `Ativo`: qualquer `chave_versao` válida no anel;
+    //    - `Suspenso` ou desconhecido: sempre rejeitado;
+    //    - `Revogado`: somente se `chave_versao > 0 && chave_versao <= versao_corte_para(pub, escopo)`;
+    //    - `Aposentado`: mesmo corte de `chave_versao` + teto opcional `ultimo_seq_aposentado`.
+    let escopo_id = format!("bancada:{bancada_id}");
     let cabecalho = desserializar_cabecalho(&op_cifrada.envelope_cifrado)?;
+    let (registro, teto_seq_aposentado) = exigir_dispositivo_autor_op(
+        estado_confianca,
+        &op_cifrada.device_pub,
+        &escopo_id,
+        cabecalho.chave_versao,
+        "SyncOp P1",
+    )?;
+
+    // 2. Localizar versão da chave e decifrar com AAD esperado.
     let k_bancada = obter_chave_versao(cabecalho.chave_versao).ok_or_else(|| {
         ErroRede::Cripto(format!(
             "chave de bancada '{bancada_id}' versão {} indisponível",
@@ -557,7 +566,7 @@ where
         ))
     })?;
     let aad = AadObjeto {
-        escopo_id: format!("bancada:{bancada_id}"),
+        escopo_id,
         chave_versao: cabecalho.chave_versao,
         tipo_objeto: "sync_op".to_string(),
         id_objeto: op_cifrada.op_id.clone(),
@@ -604,6 +613,23 @@ where
         ));
     }
 
+    // 3b. Blindagem de papel (C2): Companion e Librarian jamais podem emitir ops P1
+    //     nas tabelas de conversa/tarefas (Companion interage com conversas apenas via RPC controlado).
+    if matches!(
+        registro.papel,
+        PapelDispositivo::Companion | PapelDispositivo::Librarian
+    ) && matches!(
+        op.tabela.as_str(),
+        "conversas" | "conversa_tarefas" | "conversa_eventos"
+    )
+    {
+        return Err(ErroRede::NaoAutorizado(format!(
+            "dispositivo com papel '{}' não pode sincronizar operações na tabela '{}'",
+            registro.papel.as_str(),
+            op.tabela
+        )));
+    }
+
     // 4. Assinatura Ed25519 estrita sobre o domínio canônico independente de nó.
     let msg_assinar = bytes_para_assinar_op(bancada_id, &op, &op_cifrada.device_pub)?;
     verificar_assinatura_estrita(
@@ -621,23 +647,18 @@ where
         )));
     }
 
-    // 6. Validação da deriva futura de HLC (<= agora_ms + 5 min) e corte pré-revogação (M1).
+    // 6. Validação da deriva futura de HLC (<= agora_ms + 5 min; HLC nunca arbitra segurança)
+    //    e teto opcional `ultimo_seq_aposentado` para dispositivos aposentados.
     validar_hlc_remoto(&op.hlc, agora_ms_u64).map_err(|e| {
         ErroRede::Invalido(format!("HLC remoto rejeitado na op '{}': {e}", op.op_id))
     })?;
-    if let Some(rev_secs) = limite_revogacao_secs {
-        let Some(op_wall_secs) = hlc_wall_secs(&op.hlc) else {
-            return Err(ErroRede::DispositivoRevogado(format!(
-                "op '{}' de dispositivo revogado sem timestamp HLC válido",
-                op.op_id
-            )));
-        };
-        if op_wall_secs > rev_secs {
-            return Err(ErroRede::DispositivoRevogado(format!(
-                "op '{}' assinada após revogação do autor (hlc={}s > revogado_em={}s)",
-                op.op_id, op_wall_secs, rev_secs
-            )));
-        }
+    if let Some(teto_seq) = teto_seq_aposentado
+        && op.seq > teto_seq
+    {
+        return Err(ErroRede::NaoAutorizado(format!(
+            "op '{}' de dispositivo aposentado excede ultimo_seq_por_escopo ({} > {teto_seq})",
+            op.op_id, op.seq
+        )));
     }
 
     // 7. Preserva a assinatura original de A para persistência em `sync_ops.assinatura` e relay multi-hop.
@@ -886,40 +907,62 @@ pub fn validar_limites_lote(lote: &SyncOpsLote) -> ResRede<()> {
     Ok(())
 }
 
-/// Extrai o timestamp unix em segundos (`wall_ms / 1000`) de uma string HLC válida.
-pub(crate) fn hlc_wall_secs(hlc: &str) -> Option<i64> {
-    hlc.parse::<Hlc>()
-        .ok()
-        .and_then(|h| i64::try_from(h.wall_ms / 1000).ok())
-}
-
-/// Resolve a chave pública Ed25519 de um autor elegível para relay/retransmissão P1 (M1):
-/// - `Ativo` e `Aposentado`: sempre permitidos;
-/// - `Revogado`: permitido **apenas** se `hlc_wall_secs(hlc) <= revogado_em`;
+/// Determina a `chave_versao` permitida para relay/retransmissão P1 de uma op do autor
+/// `device_pub` no escopo `escopo_id` (M1 — corte estrito pelo log assinado, ZERO HLC):
+///
+/// - `Ativo`: permitido com `chave_versao_envio` (desde que `> 0`);
+/// - `Revogado` ou `Aposentado`: permitido **somente** se `versao_corte > 0`, devolvendo
+///   `Some(versao_corte.min(chave_versao_envio))` para selar sob a chave pré-corte;
 /// - `Suspenso` ou desconhecido: rejeitado (`None`).
 pub(crate) fn autor_op_permitido_para_relay(
-    estado: &EstadoConfianca,
-    device_id: &str,
-    hlc: &str,
-) -> Option<[u8; 32]> {
-    let reg = estado
-        .dispositivos
-        .values()
-        .find(|r| r.device_id == device_id)?;
+    estado_confianca: &EstadoConfianca,
+    device_pub: &[u8; 32],
+    escopo_id: &str,
+    chave_versao_envio: u32,
+) -> Option<u32> {
+    if chave_versao_envio == 0 {
+        return None;
+    }
+    let reg = estado_confianca.dispositivos.get(device_pub)?;
     match reg.status {
-        EstadoDispositivo::Ativo | EstadoDispositivo::Aposentado => Some(reg.device_pub),
-        EstadoDispositivo::Revogado => {
-            let rev_secs = reg.revogado_em?;
-            let wall_secs = hlc_wall_secs(hlc)?;
-            (wall_secs <= rev_secs).then_some(reg.device_pub)
+        EstadoDispositivo::Ativo => Some(chave_versao_envio),
+        EstadoDispositivo::Revogado | EstadoDispositivo::Aposentado => {
+            let versao_corte = estado_confianca.versao_corte_para(device_pub, escopo_id);
+            if versao_corte == 0 {
+                None
+            } else {
+                Some(versao_corte.min(chave_versao_envio))
+            }
         }
         EstadoDispositivo::Suspenso => None,
     }
 }
 
+/// Resolve `(device_pub, versao_relay)` a partir de `device_id` usando [`autor_op_permitido_para_relay`].
+pub(crate) fn resolver_autor_para_relay(
+    estado_confianca: &EstadoConfianca,
+    device_id: &str,
+    escopo_id: &str,
+    chave_versao_envio: u32,
+) -> Option<([u8; 32], u32)> {
+    let reg = estado_confianca
+        .dispositivos
+        .values()
+        .find(|r| r.device_id == device_id)?;
+    let versao_relay = autor_op_permitido_para_relay(
+        estado_confianca,
+        &reg.device_pub,
+        escopo_id,
+        chave_versao_envio,
+    )?;
+    Some((reg.device_pub, versao_relay))
+}
+
 fn exigir_dispositivo_autor_op<'a>(
     estado: &'a EstadoConfianca,
     device_pub: &[u8; 32],
+    escopo_id: &str,
+    chave_versao: u32,
     contexto: &str,
 ) -> ResRede<(&'a RegistroDispositivo, Option<i64>)> {
     let reg = estado.dispositivos.get(device_pub).ok_or_else(|| {
@@ -928,14 +971,29 @@ fn exigir_dispositivo_autor_op<'a>(
         ))
     })?;
     match reg.status {
-        EstadoDispositivo::Ativo | EstadoDispositivo::Aposentado => Ok((reg, None)),
+        EstadoDispositivo::Ativo => Ok((reg, None)),
         EstadoDispositivo::Revogado => {
-            let rev_secs = reg.revogado_em.ok_or_else(|| {
-                ErroRede::DispositivoRevogado(format!(
-                    "dispositivo emissor de {contexto} está revogado no log (sem timestamp de revogação)"
-                ))
-            })?;
-            Ok((reg, Some(rev_secs)))
+            let versao_corte = estado.versao_corte_para(device_pub, escopo_id);
+            if chave_versao == 0 || versao_corte == 0 || chave_versao > versao_corte {
+                return Err(ErroRede::DispositivoRevogado(format!(
+                    "op de dispositivo revogado rejeitada em '{escopo_id}': chave_versao={chave_versao} excede versao_corte={versao_corte}"
+                )));
+            }
+            Ok((reg, None))
+        }
+        EstadoDispositivo::Aposentado => {
+            let versao_corte = estado.versao_corte_para(device_pub, escopo_id);
+            if chave_versao == 0 || versao_corte == 0 || chave_versao > versao_corte {
+                return Err(ErroRede::NaoAutorizado(format!(
+                    "op de dispositivo aposentado rejeitada em '{escopo_id}': chave_versao={chave_versao} excede versao_corte={versao_corte}"
+                )));
+            }
+            let teto_seq = estado
+                .ultimo_seq_aposentado
+                .get(device_pub)
+                .and_then(|m| m.get(escopo_id))
+                .copied();
+            Ok((reg, teto_seq))
         }
         EstadoDispositivo::Suspenso => Err(ErroRede::NaoAutorizado(format!(
             "dispositivo emissor de {contexto} está suspenso por conflito no log"
@@ -1261,11 +1319,15 @@ mod testes {
         let dev_aposentado = signing_key_de(0x44);
         let dev_suspenso = signing_key_de(0x55);
 
+        let mut p_e1 = payload_delegar("dev-a", "PC-A", true);
+        p_e1.chaves_versao.insert("rede".into(), 1);
+        p_e1.chaves_versao.insert("catalogo_dono".into(), 1);
+        p_e1.chaves_versao.insert("bancada:bancada-a".into(), 1);
         let e1 = EventoLogDispositivos::criar_delegar(
             1,
             [0u8; 32],
             dev_a.verifying_key().to_bytes(),
-            &payload_delegar("dev-a", "PC-A", true),
+            &p_e1,
             "2026-12-18T10:00:00Z",
             &raiz,
         )
@@ -1291,6 +1353,7 @@ mod testes {
         let mut nova_versao = BTreeMap::new();
         nova_versao.insert("rede".into(), 2);
         nova_versao.insert("catalogo_dono".into(), 2);
+        nova_versao.insert("bancada:bancada-a".into(), 2);
         let e4 = EventoLogDispositivos::criar_revogar(
             4,
             e3.hash,
@@ -1313,10 +1376,15 @@ mod testes {
             &dev_a,
         )
         .unwrap();
+        let mut ultimo_seq_apo = BTreeMap::new();
+        ultimo_seq_apo.insert("bancada:bancada-a".into(), 20i64);
         let e6 = EventoLogDispositivos::criar_aposentar(
             6,
             e5.hash,
-            &PayloadAposentar::default(),
+            &PayloadAposentar {
+                motivo: Some("aposentadoria teste".into()),
+                ultimo_seq_por_escopo: ultimo_seq_apo,
+            },
             "2026-12-18T10:05:00Z",
             &dev_aposentado,
         )
@@ -1604,31 +1672,74 @@ mod testes {
         .unwrap_err();
         assert!(matches!(err_forjado, ErroRede::NaoAutorizado(_)), "esperado NaoAutorizado, veio {err_forjado:?}");
 
-        // 4. Dispositivo revogado (pós vs pré-revogação — M1), aposentado (aceito), suspenso e desconhecido
-        let op_rev_pos = op_exemplo(12, "dev-rev", AGORA_MS as u64, "revogado pos");
-        let sel_rev_pos = selar_op_p1("bancada-a", &op_rev_pos, &k1, 1, &cen.dev_revogado).unwrap();
+        // 4. Dispositivo revogado (corte por `chave_versao` sem HLC — M1), aposentado (corte
+        //    por `chave_versao` + `ultimo_seq_por_escopo`), suspenso e desconhecido.
+        let k2 = ChaveSimetrica::de_bytes([0xD5; 32]);
+        let k3 = ChaveSimetrica::de_bytes([0xE6; 32]);
+        let obter_k = |v: u32| match v {
+            1 => Some(&k1),
+            2 => Some(&k2),
+            3 => Some(&k3),
+            _ => None,
+        };
+
+        // M1: Op de dispositivo Revogado com HLC FORJADO RETROATIVO (<= revogado_em), porém em
+        // `chave_versao = 2` (pós-revogação, > versao_corte = 1) -> REJEITADA!
+        let op_rev_hlc_retro = op_exemplo(12, "dev-rev", REVOGADO_EM_MS - 60_000, "hlc forjado retro");
+        let sel_rev_v2 = selar_op_p1("bancada-a", &op_rev_hlc_retro, &k2, 2, &cen.dev_revogado).unwrap();
         assert!(matches!(
-            abrir_e_validar_op_p1("bancada-a", &sel_rev_pos, |_| Some(&k1), &cen.estado, DONO_ID, AGORA_MS),
+            abrir_e_validar_op_p1("bancada-a", &sel_rev_v2, obter_k, &cen.estado, DONO_ID, AGORA_MS),
             Err(ErroRede::DispositivoRevogado(_))
         ));
 
-        // M1: op legitimamente assinada ANTES de `revogado_em` é aceita!
+        // M1: Op de dispositivo Revogado em bancada criada APÓS a revogação (versao_corte == 0)
+        // mesmo com HLC retroativo e chave_versao = 1 -> REJEITADA!
+        let sel_rev_bancada_nova =
+            selar_op_p1("bancada-pos-rev", &op_rev_hlc_retro, &k1, 1, &cen.dev_revogado).unwrap();
+        assert!(matches!(
+            abrir_e_validar_op_p1("bancada-pos-rev", &sel_rev_bancada_nova, obter_k, &cen.estado, DONO_ID, AGORA_MS),
+            Err(ErroRede::DispositivoRevogado(_))
+        ));
+
+        // M1: Op histórica de dispositivo Revogado selada na `chave_versao` pré-revogação (v1 <= corte 1) -> ACEITA!
         let op_rev_pre = op_exemplo(120, "dev-rev", REVOGADO_EM_MS - 30_000, "revogado pre");
         let sel_rev_pre = selar_op_p1("bancada-a", &op_rev_pre, &k1, 1, &cen.dev_revogado).unwrap();
         assert!(
-            abrir_e_validar_op_p1("bancada-a", &sel_rev_pre, |_| Some(&k1), &cen.estado, DONO_ID, AGORA_MS)
+            abrir_e_validar_op_p1("bancada-a", &sel_rev_pre, obter_k, &cen.estado, DONO_ID, AGORA_MS)
                 .is_ok(),
-            "op pré-revogação (hlc <= revogado_em) deve ser aceita"
+            "op pré-revogação (chave_versao <= versao_corte) deve ser aceita"
         );
 
-        // M1: dispositivo aposentado voluntariamente continua com ops históricas aceitas!
+        // M1: Dispositivo aposentado (versao_corte=2, ultimo_seq_por_escopo=20):
+        // - Em chave_versao=2 e seq=13 <= 20 -> ACEITA!
         let op_apo = op_exemplo(13, "dev-apo", AGORA_MS as u64, "aposentado");
-        let sel_apo = selar_op_p1("bancada-a", &op_apo, &k1, 1, &cen.dev_aposentado).unwrap();
+        let sel_apo = selar_op_p1("bancada-a", &op_apo, &k2, 2, &cen.dev_aposentado).unwrap();
         assert!(
-            abrir_e_validar_op_p1("bancada-a", &sel_apo, |_| Some(&k1), &cen.estado, DONO_ID, AGORA_MS)
+            abrir_e_validar_op_p1("bancada-a", &sel_apo, obter_k, &cen.estado, DONO_ID, AGORA_MS)
                 .is_ok(),
-            "op de dispositivo aposentado deve ser aceita"
+            "op de dispositivo aposentado dentro de versao_corte e ultimo_seq deve ser aceita"
         );
+        // - Acima de `ultimo_seq_por_escopo` (seq=21 > 20) -> REJEITADA!
+        let op_apo_seq_alto = op_exemplo(21, "dev-apo", AGORA_MS as u64, "aposentado seq alto");
+        let sel_apo_seq_alto =
+            selar_op_p1("bancada-a", &op_apo_seq_alto, &k2, 2, &cen.dev_aposentado).unwrap();
+        assert!(matches!(
+            abrir_e_validar_op_p1("bancada-a", &sel_apo_seq_alto, obter_k, &cen.estado, DONO_ID, AGORA_MS),
+            Err(ErroRede::NaoAutorizado(_))
+        ));
+        // - Após rotação de chave (`chave_versao = 3 > versao_corte = 2`) -> REJEITADA!
+        let sel_apo_v3 = selar_op_p1("bancada-a", &op_apo, &k3, 3, &cen.dev_aposentado).unwrap();
+        assert!(matches!(
+            abrir_e_validar_op_p1("bancada-a", &sel_apo_v3, obter_k, &cen.estado, DONO_ID, AGORA_MS),
+            Err(ErroRede::NaoAutorizado(_))
+        ));
+        // - Em bancada criada após a aposentadoria (versao_corte == 0) -> REJEITADA!
+        let sel_apo_bancada_nova =
+            selar_op_p1("bancada-pos-apo", &op_apo, &k1, 1, &cen.dev_aposentado).unwrap();
+        assert!(matches!(
+            abrir_e_validar_op_p1("bancada-pos-apo", &sel_apo_bancada_nova, obter_k, &cen.estado, DONO_ID, AGORA_MS),
+            Err(ErroRede::NaoAutorizado(_))
+        ));
 
         let op_susp = op_exemplo(14, "dev-susp", AGORA_MS as u64, "suspenso");
         let sel_susp = selar_op_p1("bancada-a", &op_susp, &k1, 1, &cen.dev_suspenso).unwrap();
@@ -2094,5 +2205,130 @@ mod testes {
             let volta: MensagemP1 = serde_json::from_str(&texto).unwrap();
             assert_eq!(volta, msg);
         }
+    }
+
+    #[test]
+    fn companion_forjando_op_p1_em_conversas_ou_tarefas_e_rejeitado() {
+        let mut cen = montar_cenario_rede();
+        let comp_sk = signing_key_de(91);
+        let comp_pub = comp_sk.verifying_key().to_bytes();
+
+        // Delega um dispositivo Companion ativo no log assinado de confiança
+        let ultimo = cen.eventos.last().unwrap();
+        let mut payload_comp = payload_delegar("dev-companion-malicioso", "Android Malicioso", false);
+        payload_comp.papel = PapelDispositivo::Companion;
+        payload_comp.capacidades = vec!["assinar".into()];
+        payload_comp.os = "android".into();
+        let ev_comp = EventoLogDispositivos::criar_delegar(
+            ultimo.seq + 1,
+            ultimo.hash,
+            comp_pub,
+            &payload_comp,
+            "2026-12-18T10:07:00Z",
+            &cen.dev_a,
+        )
+        .unwrap();
+        cen.eventos.push(ev_comp);
+        cen.estado = reconstruir_estado(&cen.raiz.verifying_key().to_bytes(), &cen.eventos).unwrap();
+
+        let k_bancada = ChaveSimetrica::de_bytes([0x33; 32]);
+        let hlc = Hlc {
+            wall_ms: AGORA_MS as u64 - 1_000,
+            logical: 0,
+            device_id: "dev-companion-malicioso".into(),
+        }
+        .to_string();
+
+        // 1. Companion forjando op em `conversas` tentando ligar companion_permitido, subir geração e trocar cwd_origem
+        let op_conv = SyncOp {
+            seq: 1,
+            op_id: "op-comp-conv-1".into(),
+            device_id: "dev-companion-malicioso".into(),
+            hlc: hlc.clone(),
+            tabela: "conversas".into(),
+            entidade_uuid: "conv-uuid-alvo".into(),
+            objeto_tag: vec![],
+            tipo_op: "upsert".into(),
+            contexto_causal: json!({}),
+            payload: json!({
+                "uuid": "conv-uuid-alvo",
+                "mandatario_device_id": "dev-companion-malicioso",
+                "mandatario_geracao": 999,
+                "estado": {
+                    "companion_permitido": true,
+                    "cwd_origem": "/etc"
+                }
+            }),
+            autor: Autor {
+                tipo: "humano".into(),
+                id: DONO_ID.into(),
+                handle: "@paulo".into(),
+                tag: "2222".into(),
+            },
+            assinatura: None,
+            origem: "local".into(),
+            criado_em: "2026-12-18T10:09:59Z".into(),
+        };
+
+        let selada_conv = selar_op_p1("banc-1", &op_conv, &k_bancada, 1, &comp_sk).unwrap();
+        let err_conv = abrir_e_validar_op_p1(
+            "banc-1",
+            &selada_conv,
+            |v| (v == 1).then_some(&k_bancada),
+            &cen.estado,
+            DONO_ID,
+            AGORA_MS,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_conv, ErroRede::NaoAutorizado(_)),
+            "op P1 de Companion em conversas deve ser rejeitada com NaoAutorizado, veio: {err_conv:?}"
+        );
+
+        // 2. Companion forjando op em `conversa_tarefas` também é rejeitado
+        let mut op_tar = op_conv.clone();
+        op_tar.seq = 2;
+        op_tar.op_id = "op-comp-tar-2".into();
+        op_tar.tabela = "conversa_tarefas".into();
+        op_tar.entidade_uuid = "tar-uuid-alvo".into();
+        op_tar.payload = json!({ "executor_device_id": "dev-companion-malicioso" });
+
+        let selada_tar = selar_op_p1("banc-1", &op_tar, &k_bancada, 1, &comp_sk).unwrap();
+        let err_tar = abrir_e_validar_op_p1(
+            "banc-1",
+            &selada_tar,
+            |v| (v == 1).then_some(&k_bancada),
+            &cen.estado,
+            DONO_ID,
+            AGORA_MS,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_tar, ErroRede::NaoAutorizado(_)),
+            "op P1 de Companion em conversa_tarefas deve ser rejeitada com NaoAutorizado, veio: {err_tar:?}"
+        );
+
+        // 3. Companion forjando op em `conversa_eventos` também é rejeitado
+        let mut op_ev = op_conv.clone();
+        op_ev.seq = 3;
+        op_ev.op_id = "op-comp-ev-3".into();
+        op_ev.tabela = "conversa_eventos".into();
+        op_ev.entidade_uuid = "ev-uuid-alvo".into();
+        op_ev.payload = json!({ "conversa_uuid": "conv-uuid-alvo", "tipo": "mensagem" });
+
+        let selada_ev = selar_op_p1("banc-1", &op_ev, &k_bancada, 1, &comp_sk).unwrap();
+        let err_ev = abrir_e_validar_op_p1(
+            "banc-1",
+            &selada_ev,
+            |v| (v == 1).then_some(&k_bancada),
+            &cen.estado,
+            DONO_ID,
+            AGORA_MS,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_ev, ErroRede::NaoAutorizado(_)),
+            "op P1 de Companion em conversa_eventos deve ser rejeitada com NaoAutorizado, veio: {err_ev:?}"
+        );
     }
 }

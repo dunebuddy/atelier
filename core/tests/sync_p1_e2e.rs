@@ -2895,8 +2895,8 @@ async fn e2e_r1_m1_repasse_pre_revogacao_para_par_offline_sem_travar_inbox() {
             .and_then(|d| d.revogado_em)
             .expect("R deve ter revogado_em preenchido no estado de C");
 
-        let hlc_pos = Hlc {
-            wall_ms: ((rev_ts + 5) as u64) * 1000,
+        let hlc_retro = Hlc {
+            wall_ms: ((rev_ts - 60) as u64) * 1000,
             logical: 0,
             device_id: dev_id_r.clone(),
         }
@@ -2905,13 +2905,13 @@ async fn e2e_r1_m1_repasse_pre_revogacao_para_par_offline_sem_travar_inbox() {
             seq: 999,
             op_id: format!("op-forjada-{}", Uuid::new_v4()),
             device_id: dev_id_r.clone(),
-            hlc: hlc_pos,
+            hlc: hlc_retro,
             tabela: "itens".into(),
             entidade_uuid: Uuid::new_v4().to_string(),
             objeto_tag: Vec::new(),
             tipo_op: "upsert".into(),
             contexto_causal: json!({}),
-            payload: json!({ "titulo": "Forjada pos revogacao" }),
+            payload: json!({ "titulo": "Forjada com HLC retroativo em v2" }),
             autor: Autor {
                 tipo: "humano".into(),
                 id: id_c.dono_id.clone(),
@@ -2947,7 +2947,7 @@ async fn e2e_r1_m1_repasse_pre_revogacao_para_par_offline_sem_travar_inbox() {
         .unwrap_err();
         assert!(
             matches!(err, atelier_core::rede::tipos::ErroRede::DispositivoRevogado(_)),
-            "op forjada por R após revogado_em deve ser rejeitada com DispositivoRevogado, veio {err:?}"
+            "op forjada por R com HLC retroativo sob v2 pós-revogação deve ser rejeitada com DispositivoRevogado, veio {err:?}"
         );
     }
 
@@ -2955,4 +2955,416 @@ async fn e2e_r1_m1_repasse_pre_revogacao_para_par_offline_sem_travar_inbox() {
     no_b.gerente.pausar_rede().await.unwrap();
     no_c.gerente.pausar_rede().await.unwrap();
     no_r.gerente.pausar_rede().await.unwrap();
+}
+
+/// Fatia 4 Passo 2 — A1:
+/// `RebaseDisjunto` onde o ramo vencedor (A) revogou o par C enquanto o ramo perdedor (B offline)
+/// criou nova bancada Y selando v1 também para C -> ao reconectar e rebasear, B gera uma NOVA
+/// chave CSPRNG (`versao + 1 = 2`) diferente da original, grava no chaveiro antes do catálogo e
+/// emite ZERO envelopes para C!
+#[tokio::test]
+async fn e2e_f4_a1_rebase_disjunto_pos_revogacao_rotaciona_chave_nova_sem_envelope_para_revogado() {
+    let mut no_a = NoTeste::novo("f4-a1-a", Vec::new());
+    let (banc_a_princ, _) = criar_bancada_com_item(
+        no_a.tmp.path(),
+        "Principal",
+        "principal",
+        "Base A1 Pos-Rev",
+    );
+    {
+        let mut cfg = no_a.cfg.write().unwrap();
+        cfg.bancadas.push(banc_a_princ.clone());
+        cfg.ativa = Some(banc_a_princ.caminho.clone());
+    }
+
+    let no_b = NoTeste::novo("f4-a1-b", Vec::new());
+    let no_c = NoTeste::novo("f4-a1-c", Vec::new());
+
+    let criado_a = no_a
+        .gerente
+        .criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+        .await
+        .unwrap();
+    let dono_id = criado_a.dono_id.clone();
+
+    let _ = parear_por_qr_com_aprovacao(&mut no_a, &no_b, PapelDispositivo::Par, Vec::new(), "PC B")
+        .await;
+    let res_c =
+        parear_por_qr_com_aprovacao(&mut no_a, &no_c, PapelDispositivo::Par, Vec::new(), "PC C")
+            .await;
+    let dev_id_c = match res_c {
+        ResultadoEntrarRede::Concluido { device_id, .. } => device_id,
+        outro => panic!("esperava Concluido para C, veio {outro:?}"),
+    };
+
+    for no in [&no_b, &no_c] {
+        no.gerente
+            .conectar_e_registrar_par(no_a.addr(), CanalTransporte::Urgente)
+            .await
+            .unwrap();
+    }
+
+    aguardar_ate(
+        Duration::from_secs(8),
+        || {
+            no_b.caminho_bancada("Principal").is_some()
+                && no_c.caminho_bancada("Principal").is_some()
+                && no_a.gerente.estado_atual().unwrap().p1_em_dia
+                && no_b.gerente.estado_atual().unwrap().p1_em_dia
+                && no_c.gerente.estado_atual().unwrap().p1_em_dia
+        },
+        "convergência inicial de A, B e C em Principal",
+    )
+    .await;
+
+    let x25519_pub_c = {
+        let cat_a = CatalogoDono::abrir(&no_a.tmp.path().join("catalogo_dono.db")).unwrap();
+        cat_a
+            .reconstruir_estado_atual()
+            .unwrap()
+            .dispositivos
+            .values()
+            .find(|d| d.device_id == dev_id_c)
+            .expect("C deve estar no catálogo de A")
+            .x25519_pub
+    };
+
+    // Isola B e C da rede (partição) antes de divergir no mesmo `seq`.
+    no_c.gerente.pausar_rede().await.unwrap();
+    no_b.gerente.pausar_rede().await.unwrap();
+    let dev_b_id = no_b.device().device_id;
+    aguardar_ate(
+        Duration::from_secs(5),
+        || {
+            no_a.gerente
+                .estado_atual()
+                .unwrap()
+                .dispositivos
+                .iter()
+                .find(|d| d.registro.device_id == dev_b_id)
+                .is_some_and(|d| !d.online)
+        },
+        "A detectar desconexão de B",
+    )
+    .await;
+
+    // Retoma B localmente SEM conectar em A para publicar bancada Y offline.
+    no_b.gerente.retomar_rede().await.unwrap();
+
+    // Ramo vencedor (A): A revoga C!
+    no_a.gerente
+        .revogar_dispositivo(&dev_id_c, Some("teste A1 rebase pos-revogacao".into()))
+        .await
+        .unwrap();
+
+    // Ramo perdedor (B offline): B ainda vê C ativo e cria bancada Y selando v1 inclusive para C!
+    let (banc_y_b, bid_y) = criar_bancada_com_item(
+        no_b.tmp.path(),
+        "BancadaY",
+        "bancada-y",
+        "Documento Secreto Y",
+    );
+    {
+        let mut cfg = no_b.cfg.write().unwrap();
+        cfg.bancadas.push(banc_y_b.clone());
+    }
+    no_b.gerente.notificar_bancada_criada_na_rede(&banc_y_b.caminho);
+
+    aguardar_ate(
+        Duration::from_secs(5),
+        || {
+            let cat_b = CatalogoDono::abrir(&no_b.tmp.path().join("catalogo_dono.db")).unwrap();
+            cat_b
+                .listar_bancadas()
+                .unwrap()
+                .iter()
+                .any(|b| b.bancada_id == bid_y)
+        },
+        "B publicar BancadaY offline antes da reconexão",
+    )
+    .await;
+
+    // Captura a chave v1 original de BancadaY em B e confirma que C recebeu envelope v1 no ramo perdedor!
+    let escopo_y = format!("bancada:{bid_y}");
+    let escopo_cofre_y = format!("cofre:{bid_y}");
+    let chave_y_v1_original = {
+        let anel_b = no_b.chaveiro.carregar_anel(&dono_id).unwrap().unwrap();
+        *anel_b
+            .k_bancada_versao(&bid_y, 1)
+            .expect("B deve possuir k_bancada v1 de BancadaY antes do rebase")
+    };
+    {
+        let cat_b = CatalogoDono::abrir(&no_b.tmp.path().join("catalogo_dono.db")).unwrap();
+        let envs_v1 = cat_b.listar_envelopes(None, Some(&escopo_y), Some(1)).unwrap();
+        assert!(
+            envs_v1.iter().any(|e| e.destinatario_pub == x25519_pub_c),
+            "no ramo perdedor (antes do rebase), B deve ter selado envelope v1 de BancadaY para C"
+        );
+    }
+
+    // B reconecta em A -> `RebaseDisjunto` dispara rotação CSPRNG v1 -> v2 para BancadaY sem C!
+    no_b.gerente
+        .conectar_e_registrar_par(no_a.addr(), CanalTransporte::Urgente)
+        .await
+        .unwrap();
+
+    aguardar_ate(
+        Duration::from_secs(10),
+        || {
+            let Some(cam_a_y) = no_a.caminho_bancada("BancadaY") else {
+                return false;
+            };
+            let ca_y = no_a.abrir_banco(&cam_a_y);
+            let doc_em_a = db::listar_itens(&ca_y, &Filtro::default())
+                .unwrap()
+                .iter()
+                .any(|i| i.titulo == "Documento Secreto Y");
+            let ea = no_a.gerente.estado_atual().unwrap();
+            let eb = no_b.gerente.estado_atual().unwrap();
+            doc_em_a && ea.p1_em_dia && eb.p1_em_dia
+        },
+        "A e B convergirem após RebaseDisjunto pós-revogação com BancadaY sincronizada",
+    )
+    .await;
+
+    // 1. Sem sinal de atenção nem fork em A ou B.
+    assert!(!no_a.gerente.estado_atual().unwrap().sinal_atencao);
+    assert!(!no_b.gerente.estado_atual().unwrap().sinal_atencao);
+
+    // 2. B e A possuem nova chave CSPRNG em `versao = 2` diferente da v1 original (e v1 preservada em B).
+    let anel_b_final = no_b.chaveiro.carregar_anel(&dono_id).unwrap().unwrap();
+    let anel_a_final = no_a.chaveiro.carregar_anel(&dono_id).unwrap().unwrap();
+    let chave_y_v2_b = *anel_b_final
+        .k_bancada_versao(&bid_y, 2)
+        .expect("B deve possuir nova chave v2 de BancadaY após rebase pós-revogação");
+    let chave_y_v2_a = *anel_a_final
+        .k_bancada_versao(&bid_y, 2)
+        .expect("A deve ter aberto a nova chave v2 de BancadaY");
+    assert_eq!(chave_y_v2_b, chave_y_v2_a, "A e B devem convergir para a mesma chave CSPRNG v2");
+    assert_ne!(
+        chave_y_v2_b, chave_y_v1_original,
+        "A1: nova chave v2 no rebase pós-revogação DEVE ser diferente da chave v1 original exposta a C"
+    );
+    assert_eq!(
+        anel_b_final.k_bancada_versao(&bid_y, 1),
+        Some(&chave_y_v1_original),
+        "versão v1 anterior deve permanecer no histórico do anel de B para leitura"
+    );
+
+    // 3. No log convergido, `chave_versao_vigente["bancada:<bid_y>"] == 2` e ZERO envelopes v2 para C!
+    let cat_b = CatalogoDono::abrir(&no_b.tmp.path().join("catalogo_dono.db")).unwrap();
+    let estado_b = cat_b.reconstruir_estado_atual().unwrap();
+    assert_eq!(estado_b.chave_versao_vigente.get(&escopo_y), Some(&2));
+    assert_eq!(estado_b.chave_versao_vigente.get(&escopo_cofre_y), Some(&2));
+
+    let envs_y_v2 = cat_b.listar_envelopes(None, Some(&escopo_y), Some(2)).unwrap();
+    assert!(!envs_y_v2.is_empty(), "devem existir envelopes v2 de BancadaY para sobreviventes + R_pub");
+    assert!(
+        envs_y_v2.iter().all(|e| e.destinatario_pub != x25519_pub_c),
+        "A1: ZERO envelopes v2 de BancadaY podem ser destinados ao dispositivo revogado C!"
+    );
+    let envs_cofre_v2 = cat_b
+        .listar_envelopes(None, Some(&escopo_cofre_y), Some(2))
+        .unwrap();
+    assert!(!envs_cofre_v2.is_empty());
+    assert!(
+        envs_cofre_v2.iter().all(|e| e.destinatario_pub != x25519_pub_c),
+        "A1: ZERO envelopes v2 de cofre:BancadaY podem ser destinados ao dispositivo revogado C!"
+    );
+
+    no_a.gerente.pausar_rede().await.unwrap();
+    no_b.gerente.pausar_rede().await.unwrap();
+}
+
+/// Fatia 4 Rodada 2 — A4:
+/// A + R + Companion (autorizado apenas para Bancada X, existindo também Bancada Y restrita):
+/// - R cria item histórico em Bancada X (v1);
+/// - A revoga R (rotacionando K_rede, K_catalogo e K_bancada de v1 -> v2);
+/// - A cria novo item em Bancada X (v2);
+/// - Tanto Companion1 (pareado antes da revogação e offline durante ela) quanto Companion2
+///   (pareado DEPOIS da revogação recebendo todas as versões históricas v1 e v2 de Bancada X)
+///   sincronizam o item histórico de R (v1) E o novo item de A (v2) sem travar `sync_inbox`,
+///   sem jamais receber `K_cofre_sync` nem Bancada Y!
+#[tokio::test]
+async fn e2e_f4r2_a4_companion_sync_pos_revogacao_v1_e_v2_sem_travar() {
+    let mut no_a = NoTeste::novo("f4r2-a4-a", Vec::new());
+    let (banc_a_x, bid_x) = criar_bancada_com_item(
+        no_a.tmp.path(),
+        "BancadaX",
+        "bancada-x",
+        "Item Base Bancada X",
+    );
+    let (banc_a_y, bid_y) = criar_bancada_com_item(
+        no_a.tmp.path(),
+        "BancadaY",
+        "bancada-y",
+        "Segredo Bancada Y",
+    );
+    {
+        let mut cfg = no_a.cfg.write().unwrap();
+        cfg.bancadas.push(banc_a_x.clone());
+        cfg.bancadas.push(banc_a_y.clone());
+        cfg.ativa = Some(banc_a_x.caminho.clone());
+    }
+
+    let no_r = NoTeste::novo("f4r2-a4-r", Vec::new());
+    let no_comp1 = NoTeste::novo("f4r2-a4-c1", Vec::new());
+    let no_comp2 = NoTeste::novo("f4r2-a4-c2", Vec::new());
+
+    let criado_a = no_a
+        .gerente
+        .criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+        .await
+        .unwrap();
+    let dono_id = criado_a.dono_id.clone();
+
+    let res_r =
+        parear_por_qr_com_aprovacao(&mut no_a, &no_r, PapelDispositivo::Par, Vec::new(), "PC R")
+            .await;
+    let dev_id_r = match res_r {
+        ResultadoEntrarRede::Concluido { device_id, .. } => device_id,
+        outro => panic!("esperava Concluido para R, veio {outro:?}"),
+    };
+
+    // Pareia Companion1 ANTES da revogação, autorizado APENAS para Bancada X!
+    let _ = parear_por_qr_com_aprovacao(
+        &mut no_a,
+        &no_comp1,
+        PapelDispositivo::Companion,
+        vec![bid_x.clone()],
+        "Companion 1 Pre-Rev",
+    )
+    .await;
+
+    // R conecta em A e sincroniza BancadaX
+    no_r.gerente
+        .conectar_e_registrar_par(no_a.addr(), CanalTransporte::Urgente)
+        .await
+        .unwrap();
+    aguardar_ate(
+        Duration::from_secs(8),
+        || no_r.caminho_bancada("BancadaX").is_some() && no_r.gerente.estado_atual().unwrap().p1_em_dia,
+        "R sincronizar BancadaX",
+    )
+    .await;
+
+    // R cria item histórico em BancadaX (selado sob K_bancada v1) e replica para A!
+    let caminho_r_x = no_r.caminho_bancada("BancadaX").unwrap();
+    {
+        let conn_r = no_r.abrir_banco(&caminho_r_x);
+        db::criar_item(&conn_r, &json!({ "titulo": "Item Historico de R v1" })).unwrap();
+    }
+    no_r.gerente.notificar_bancada_suja(&caminho_r_x);
+
+    aguardar_ate(
+        Duration::from_secs(8),
+        || {
+            let ca = no_a.abrir_banco(&banc_a_x.caminho);
+            db::listar_itens(&ca, &Filtro::default())
+                .unwrap()
+                .iter()
+                .any(|i| i.titulo == "Item Historico de R v1")
+        },
+        "A receber item histórico de R antes da revogação",
+    )
+    .await;
+
+    // A revoga R -> rotaciona K_rede, K_catalogo e K_bancada de v1 -> v2!
+    let rev = no_a
+        .gerente
+        .revogar_dispositivo(&dev_id_r, Some("teste A4 revogacao com companion".into()))
+        .await
+        .unwrap();
+    assert_eq!(rev.novas_versoes.get(&format!("bancada:{bid_x}")), Some(&2));
+
+    // A cria novo item em BancadaX após revogar R (selado sob K_bancada v2)!
+    {
+        let ca = no_a.abrir_banco(&banc_a_x.caminho);
+        db::criar_item(&ca, &json!({ "titulo": "Item Novo de A v2" })).unwrap();
+    }
+    no_a.gerente.notificar_bancada_suja(&banc_a_x.caminho);
+
+    // === 1. Companion1 (pareado em v1, offline durante revogação) conecta a A ===
+    no_comp1
+        .gerente
+        .conectar_e_registrar_par(no_a.addr(), CanalTransporte::Urgente)
+        .await
+        .unwrap();
+
+    aguardar_ate(
+        Duration::from_secs(10),
+        || {
+            let Some(cam_c1) = no_comp1.caminho_bancada("BancadaX") else {
+                return false;
+            };
+            let cc1 = no_comp1.abrir_banco(&cam_c1);
+            let itens = db::listar_itens(&cc1, &Filtro::default()).unwrap();
+            let tem_v1 = itens.iter().any(|i| i.titulo == "Item Historico de R v1");
+            let tem_v2 = itens.iter().any(|i| i.titulo == "Item Novo de A v2");
+            let inbox: i64 = cc1
+                .query_row("SELECT COUNT(*) FROM sync_inbox", [], |r| r.get(0))
+                .unwrap();
+            tem_v1 && tem_v2 && inbox == 0
+        },
+        "Companion1 (pré-revogação) atualizar para v2 e sincronizar item histórico de R (v1) + item de A (v2)",
+    )
+    .await;
+
+    let anel_c1 = no_comp1.chaveiro.carregar_anel(&dono_id).unwrap().unwrap();
+    assert!(anel_c1.k_cofre_sync.is_empty(), "Companion1 NUNCA pode receber K_cofre_sync");
+    assert!(!anel_c1.k_bancada.contains_key(&bid_y), "Companion1 NUNCA pode receber BancadaY");
+    assert!(anel_c1.k_bancada_versao(&bid_x, 1).is_some());
+    assert!(anel_c1.k_bancada_versao(&bid_x, 2).is_some());
+
+    // === 2. Companion2 (pareado DEPOIS da revogação!) recebe v1 + v2 no pareamento e sincroniza ambos! ===
+    let _ = parear_por_qr_com_aprovacao(
+        &mut no_a,
+        &no_comp2,
+        PapelDispositivo::Companion,
+        vec![bid_x.clone()],
+        "Companion 2 Pos-Rev",
+    )
+    .await;
+
+    let anel_c2 = no_comp2.chaveiro.carregar_anel(&dono_id).unwrap().unwrap();
+    assert!(anel_c2.k_cofre_sync.is_empty(), "Companion2 NUNCA pode receber K_cofre_sync");
+    assert!(!anel_c2.k_bancada.contains_key(&bid_y), "Companion2 NUNCA pode receber BancadaY");
+    assert!(
+        anel_c2.k_bancada_versao(&bid_x, 1).is_some(),
+        "A4: Companion2 pareado pós-revogação deve receber K_bancada histórica v1"
+    );
+    assert!(
+        anel_c2.k_bancada_versao(&bid_x, 2).is_some(),
+        "A4: Companion2 pareado pós-revogação deve receber K_bancada vigente v2"
+    );
+
+    no_comp2
+        .gerente
+        .conectar_e_registrar_par(no_a.addr(), CanalTransporte::Urgente)
+        .await
+        .unwrap();
+
+    aguardar_ate(
+        Duration::from_secs(10),
+        || {
+            let Some(cam_c2) = no_comp2.caminho_bancada("BancadaX") else {
+                return false;
+            };
+            let cc2 = no_comp2.abrir_banco(&cam_c2);
+            let itens = db::listar_itens(&cc2, &Filtro::default()).unwrap();
+            let tem_v1 = itens.iter().any(|i| i.titulo == "Item Historico de R v1");
+            let tem_v2 = itens.iter().any(|i| i.titulo == "Item Novo de A v2");
+            let inbox: i64 = cc2
+                .query_row("SELECT COUNT(*) FROM sync_inbox", [], |r| r.get(0))
+                .unwrap();
+            tem_v1 && tem_v2 && inbox == 0
+        },
+        "Companion2 (pós-revogação) sincronizar item histórico de R (v1) + item de A (v2) sem travar",
+    )
+    .await;
+
+    no_a.gerente.pausar_rede().await.unwrap();
+    no_r.gerente.pausar_rede().await.unwrap();
+    no_comp1.gerente.pausar_rede().await.unwrap();
+    no_comp2.gerente.pausar_rede().await.unwrap();
 }

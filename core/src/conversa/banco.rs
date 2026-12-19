@@ -63,14 +63,23 @@ fn device_de_hlc_opt(hlc: &str) -> Option<&str> {
     (!d.is_empty()).then_some(d)
 }
 
-/// Remove a chave transitória `"importar"` de `conversas.estado` para comparar apenas o estado sincronizável.
+/// Remove as chaves transitórias/locais `"importar"` e `"companion_permitido"` de `conversas.estado`
+/// para comparar apenas o estado sincronizável.
 fn estado_sincronizavel(v: &Value) -> Value {
     let Some(obj) = v.as_object() else {
         return v.clone();
     };
     let mut limpo = obj.clone();
     limpo.remove("importar");
+    limpo.remove("companion_permitido");
     Value::Object(limpo)
+}
+
+/// Retorna `true` somente se a conversa está sob custódia deste dispositivo
+/// (`mandatario_device_id` vazio ou igual a `local_device_id`).
+pub fn eh_mandatario_local(linha: &Linha, local_device_id: &str) -> bool {
+    let m = linha.mandatario_device_id.trim();
+    m.is_empty() || m == local_device_id.trim()
 }
 
 /// Devolve o `uuid` persistido da conversa `id` (gerando e salvando um se ainda estiver vazio).
@@ -92,6 +101,7 @@ pub fn uuid_da_conversa(conn: &Connection, id: i64) -> Res<String> {
 #[derive(Clone, Debug)]
 pub struct Linha {
     pub id: i64,
+    pub uuid: String,
     pub item_id: Option<i64>,
     pub titulo: String,
     pub titulo_manual: bool,
@@ -106,19 +116,29 @@ pub struct Linha {
     pub arquivada: bool,
     /// a conversa que passou este trabalho (orquestra.rs); com ele, fica fora da lista e da busca
     pub pai_id: Option<i64>,
+    pub mandatario_device_id: String,
+    pub mandatario_geracao: i64,
+    pub mandatario_turno_ativo: String,
+    pub mandatario_turno_id: Option<String>,
+    pub ultimo_os: String,
 }
 
 impl Linha {
     pub fn json(&self) -> Value {
         json!({
-            "id": self.id, "item_id": self.item_id, "titulo": self.titulo, "agente": self.agente, "cwd": self.cwd,
+            "id": self.id, "uuid": self.uuid, "item_id": self.item_id, "titulo": self.titulo, "agente": self.agente, "cwd": self.cwd,
             "yolo": self.yolo, "criada_em": self.criada_em, "atualizada_em": self.atualizada_em, "arquivada": self.arquivada,
             "importada": self.estado.get("importada"),
+            "mandatario_device_id": self.mandatario_device_id,
+            "mandatario_geracao": self.mandatario_geracao,
+            "mandatario_turno_ativo": self.mandatario_turno_ativo,
+            "mandatario_turno_id": self.mandatario_turno_id,
+            "ultimo_os": self.ultimo_os,
         })
     }
 }
 
-const COLUNAS: &str = "id, item_id, titulo, titulo_manual, agente, sessao, sessao_agente, cwd, yolo, estado, criada_em, atualizada_em, arquivada, pai_id";
+const COLUNAS: &str = "id, item_id, titulo, titulo_manual, agente, sessao, sessao_agente, cwd, yolo, estado, criada_em, atualizada_em, arquivada, pai_id, uuid, mandatario_device_id, mandatario_geracao, mandatario_turno_ativo, mandatario_turno_id, ultimo_os";
 
 fn da_linha(r: &rusqlite::Row) -> rusqlite::Result<Linha> {
     let mut estado = serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or(json!({}));
@@ -138,6 +158,15 @@ fn da_linha(r: &rusqlite::Row) -> rusqlite::Result<Linha> {
         atualizada_em: r.get(11)?,
         arquivada: r.get::<_, i64>(12)? != 0,
         pai_id: r.get(13)?,
+        uuid: r.get::<_, Option<String>>(14)?.unwrap_or_default(),
+        mandatario_device_id: r.get::<_, Option<String>>(15)?.unwrap_or_default(),
+        mandatario_geracao: r.get::<_, Option<i64>>(16)?.unwrap_or(0),
+        mandatario_turno_ativo: r
+            .get::<_, Option<String>>(17)?
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "ocioso".into()),
+        mandatario_turno_id: r.get(18)?,
+        ultimo_os: r.get::<_, Option<String>>(19)?.unwrap_or_default(),
     })
 }
 
@@ -239,6 +268,58 @@ pub fn criar(conn: &Connection, item_id: Option<i64>, agente: &str, cwd: Option<
         .map_err(|e| Erro::Invalido(format!("erro ao serializar autor: {e}")))?;
     let uuid = Uuid::new_v4().to_string();
     let agora = db::agora();
+    // Guarda a pista somente-leitura `estado["cwd_origem"]` (sem jamais expor a coluna local
+    // executável `conversas.cwd` no sync):
+    // - para pasta externa à bancada: grava `cwd_raw` para o fluxo explícito de mapeamento cross-OS;
+    // - para subpasta interna `<bancada>/<rel>`: grava `@bancada/<rel>` (M5) para que o outro PC
+    //   abra o agente na subpasta correta do item/workspace em vez da raiz da bancada;
+    // - para a raiz exata da bancada (`@bancada` ou `bancada_dir`): omite (padrão já é a raiz).
+    let mut estado_gravar = estado.clone();
+    if let Some(cwd_raw) = cwd.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(obj) = estado_gravar.as_object_mut()
+        && !obj.contains_key("cwd_origem")
+    {
+        match bancada_dir.as_deref() {
+            Some(dir) => match super::cross_os::resolver_cwd_para_local(
+                cwd_raw,
+                dir,
+                &std::collections::BTreeMap::new(),
+            ) {
+                super::cross_os::ResolucaoCwd::InternoBancada(p_interno) => {
+                    if let Ok(rel) = p_interno.strip_prefix(dir) {
+                        let rel_norm: Vec<String> = rel
+                            .components()
+                            .filter_map(|c| match c {
+                                std::path::Component::Normal(s) => s.to_str().map(String::from),
+                                _ => None,
+                            })
+                            .collect();
+                        if !rel_norm.is_empty() {
+                            obj.insert(
+                                "cwd_origem".into(),
+                                json!(format!("@bancada/{}", rel_norm.join("/"))),
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    obj.insert("cwd_origem".into(), json!(cwd_raw));
+                }
+            },
+            None => {
+                if cwd_raw == "@bancada" {
+                    // raiz exata
+                } else if cwd_raw.starts_with("@bancada/") || cwd_raw.starts_with("@bancada\\") {
+                    let norm = crate::sync::tradutor::caminho_para_relativo(cwd_raw, None);
+                    if norm.starts_with("@bancada/") {
+                        obj.insert("cwd_origem".into(), json!(norm));
+                    }
+                } else {
+                    obj.insert("cwd_origem".into(), json!(cwd_raw));
+                }
+            }
+        }
+    }
     let sp = SavepointGuard::iniciar(conn)?;
     garantir_uuid_item(conn, item_id)?;
     conn.execute(
@@ -250,7 +331,7 @@ pub fn criar(conn: &Connection, item_id: Option<i64>, agente: &str, cwd: Option<
             titulo,
             agente,
             cwd,
-            estado.to_string(),
+            estado_gravar.to_string(),
             agora,
             agora,
             uuid,
@@ -286,83 +367,85 @@ pub fn gravar(conn: &Connection, l: &Linha) -> Res<()> {
     let autor = Autor::humano_local(&device);
     let sp = SavepointGuard::iniciar(conn)?;
     garantir_uuid_item(conn, l.item_id)?;
-    let anterior: Option<(
-        Option<i64>,
-        String,
-        i64,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        i64,
-        String,
-        String,
-        i64,
-        String,
-    )> = conn
+    struct LinhaAnterior {
+        item_id: Option<i64>,
+        titulo: String,
+        titulo_manual: bool,
+        agente: String,
+        sessao: Option<String>,
+        sessao_agente: Option<String>,
+        cwd: Option<String>,
+        yolo: bool,
+        estado_str: String,
+        atualizada_em: String,
+        arquivada: bool,
+        hlc: String,
+    }
+    let anterior: Option<LinhaAnterior> = conn
         .query_row(
             "SELECT item_id, titulo, titulo_manual, agente, sessao, sessao_agente, cwd, yolo, \
                     estado, atualizada_em, arquivada, hlc \
              FROM conversas WHERE id = ?1",
             [l.id],
             |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
-                    r.get(9)?,
-                    r.get(10)?,
-                    r.get(11)?,
-                ))
+                Ok(LinhaAnterior {
+                    item_id: r.get(0)?,
+                    titulo: r.get(1)?,
+                    titulo_manual: r.get::<_, i64>(2)? != 0,
+                    agente: r.get(3)?,
+                    sessao: r.get(4)?,
+                    sessao_agente: r.get(5)?,
+                    cwd: r.get(6)?,
+                    yolo: r.get::<_, i64>(7)? != 0,
+                    estado_str: r.get(8)?,
+                    atualizada_em: r.get(9)?,
+                    arquivada: r.get::<_, i64>(10)? != 0,
+                    hlc: r.get(11)?,
+                })
             },
         )
         .optional()?;
+    // A1: `banco::gravar()` NUNCA sobrescreve `mandatario_device_id`, `mandatario_geracao`,
+    // `mandatario_turno_ativo`, `mandatario_turno_id` nem `ultimo_os` — somente
+    // `assumir_arvore_bastao()` e `atualizar_turno_bastao()` (com guards de geração/mandatário)
+    // podem alterar esses campos.
     conn.execute(
-        "UPDATE conversas SET item_id = ?, titulo = ?, titulo_manual = ?, agente = ?, sessao = ?, sessao_agente = ?, cwd = ?, yolo = ?, \
-         estado = ?, atualizada_em = ?, arquivada = ? WHERE id = ?",
+        "UPDATE conversas SET item_id = ?1, titulo = ?2, titulo_manual = ?3, agente = ?4, sessao = ?5, sessao_agente = ?6, cwd = ?7, yolo = ?8, \
+         estado = ?9, atualizada_em = ?10, arquivada = ?11 WHERE id = ?12",
         params![
-            l.item_id, l.titulo, l.titulo_manual as i64, l.agente, l.sessao, l.sessao_agente, l.cwd, l.yolo as i64,
-            l.estado.to_string(), l.atualizada_em, l.arquivada as i64, l.id
+            l.item_id,
+            l.titulo,
+            l.titulo_manual as i64,
+            l.agente,
+            l.sessao,
+            l.sessao_agente,
+            l.cwd,
+            l.yolo as i64,
+            l.estado.to_string(),
+            l.atualizada_em,
+            l.arquivada as i64,
+            l.id,
         ],
     )?;
 
     // M5: não emite sync_ops quando mudaram apenas campos estritamente locais (sessao, sessao_agente, cwd, yolo)
     // ou quando nenhum campo sincronizável mudou.
     let (deve_emitir_sync, hlc_anterior) = match anterior {
-        Some((
-            item_ant,
-            tit_ant,
-            tit_man_ant,
-            ag_ant,
-            ses_ant,
-            ses_ag_ant,
-            cwd_ant,
-            yolo_ant,
-            est_ant_str,
-            atu_ant,
-            arq_ant,
-            hlc_ant,
-        )) => {
-            let est_ant: Value = serde_json::from_str(&est_ant_str).unwrap_or_else(|_| json!({}));
-            let mudou_conteudo = item_ant != l.item_id
-                || tit_ant != l.titulo
-                || (tit_man_ant != 0) != l.titulo_manual
-                || ag_ant != l.agente
+        Some(ant) => {
+            let est_ant: Value = serde_json::from_str(&ant.estado_str).unwrap_or_else(|_| json!({}));
+            let mudou_conteudo = ant.item_id != l.item_id
+                || ant.titulo != l.titulo
+                || ant.titulo_manual != l.titulo_manual
+                || ant.agente != l.agente
                 || estado_sincronizavel(&est_ant) != estado_sincronizavel(&l.estado)
-                || (arq_ant != 0) != l.arquivada;
-            let mudou_local = ses_ant != l.sessao
-                || ses_ag_ant != l.sessao_agente
-                || cwd_ant != l.cwd
-                || (yolo_ant != 0) != l.yolo;
-            let mudou_atu = atu_ant != l.atualizada_em;
+                || ant.arquivada != l.arquivada;
+            let mudou_local = ant.sessao != l.sessao
+                || ant.sessao_agente != l.sessao_agente
+                || ant.cwd != l.cwd
+                || ant.yolo != l.yolo;
+            let mudou_atu = ant.atualizada_em != l.atualizada_em;
             let emitir = mudou_conteudo || (!mudou_local && mudou_atu);
-            (emitir, Some(hlc_ant))
+            (emitir, Some(ant.hlc))
         }
         None => (false, None),
     };
@@ -385,6 +468,238 @@ pub fn gravar(conn: &Connection, l: &Linha) -> Res<()> {
     if deve_emitir_sync {
         super::avisar_sync_opt(bancada_dir.as_deref());
     }
+    Ok(())
+}
+
+/// Resolve o `id` local de uma conversa a partir do seu `uuid` sincronizável.
+pub fn conversa_id_por_uuid(conn: &Connection, uuid: &str) -> Res<Option<i64>> {
+    let u = uuid.trim();
+    if u.is_empty() {
+        return Ok(None);
+    }
+    conn.query_row("SELECT id FROM conversas WHERE uuid = ?1", [u], |r| r.get(0))
+        .optional()
+        .map_err(Erro::from)
+}
+
+/// Sobe `pai_id` até a conversa raiz da árvore (com proteção contra ciclos).
+pub fn raiz_da_arvore(conn: &Connection, id: i64) -> Res<i64> {
+    let mut atual = id;
+    let mut vistos = std::collections::HashSet::new();
+    loop {
+        if !vistos.insert(atual) {
+            return Ok(atual);
+        }
+        let pai: Option<Option<i64>> = conn
+            .query_row("SELECT pai_id FROM conversas WHERE id = ?1", [atual], |r| r.get(0))
+            .optional()?;
+        match pai {
+            None => return Err(Erro::NaoEncontrado(format!("conversa {atual}"))),
+            Some(Some(p)) if p != atual => atual = p,
+            Some(_) => return Ok(atual),
+        }
+    }
+}
+
+/// Retorna todos os IDs da árvore de `id` (raiz na posição 0, seguida de filhas, netas e qualquer
+/// nível de sub-orquestradores) via CTE recursiva (`WITH RECURSIVE`), com proteção contra ciclos.
+pub fn arvore_completa_ids(conn: &Connection, id: i64) -> Res<Vec<i64>> {
+    let raiz_id = raiz_da_arvore(conn, id)?;
+    let mut st = conn.prepare(
+        "WITH RECURSIVE arvore(id, profundidade) AS ( \
+             SELECT ?1, 0 \
+             UNION \
+             SELECT c.id, a.profundidade + 1 \
+             FROM conversas c \
+             JOIN arvore a ON c.pai_id = a.id \
+             WHERE a.profundidade < 100 \
+         ) \
+         SELECT id FROM arvore GROUP BY id ORDER BY MIN(profundidade) ASC, id ASC",
+    )?;
+    let ids: Vec<i64> = st
+        .query_map([raiz_id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(ids)
+}
+
+/// Transfere o Bastão atomicamente para toda a árvore de `id` (raiz + todas as descendentes via
+/// [`arvore_completa_ids`]) e migra as `conversa_tarefas` pendentes (`estado IN ('fila', 'interrompida')`)
+/// para `novo_device_id`, emitindo `sync_ops` para cada linha alterada na mesma transação.
+///
+/// Quando `modo_offline == true`, também marca tarefas ainda presas em `'rodando'`/`'esperando'`
+/// do executor antigo como `'interrompida'` sob `novo_device_id` (emitindo `sync_ops`), evitando
+/// tarefas órfãs eternamente em `'rodando'`.
+///
+/// Retorna os `conversa_ids` da árvore (com a raiz na posição 0).
+pub fn assumir_arvore_bastao(
+    conn: &Connection,
+    id: i64,
+    novo_device_id: &str,
+    nova_geracao: i64,
+    os_atual: &str,
+    modo_offline: bool,
+) -> Res<Vec<i64>> {
+    let (device, bancada_dir) = db::contexto_sync(conn)?;
+    let autor = Autor::humano_local(&device);
+    let agora = db::agora();
+    let sp = SavepointGuard::iniciar(conn)?;
+
+    let arvore = arvore_completa_ids(conn, id)?;
+    let mut emitiu = false;
+
+    for &cid in &arvore {
+        let hlc_anterior: Option<String> = conn
+            .query_row("SELECT hlc FROM conversas WHERE id = ?1", [cid], |r| r.get(0))
+            .optional()?;
+        let alteradas = conn.execute(
+            "UPDATE conversas \
+             SET mandatario_device_id = ?1, mandatario_geracao = ?2, \
+                 mandatario_turno_ativo = 'ocioso', mandatario_turno_id = NULL, \
+                 ultimo_os = ?3, atualizada_em = ?4 \
+             WHERE id = ?5 AND mandatario_geracao <= ?2",
+            params![novo_device_id, nova_geracao, os_atual, agora, cid],
+        )?;
+        if alteradas > 0 {
+            let hlc_ant = hlc_anterior.as_deref().filter(|s| !s.trim().is_empty());
+            let dev_ant = hlc_ant.and_then(device_de_hlc_opt);
+            sync_log::registrar_upsert(
+                conn,
+                "conversas",
+                ChaveLocal::Id(cid),
+                hlc_ant,
+                dev_ant,
+                &device,
+                &autor,
+                bancada_dir.as_deref(),
+            )?;
+            emitiu = true;
+        }
+    }
+
+    for &cid in &arvore {
+        let tarefas_pendentes: Vec<(i64, String)> = conn
+            .prepare(
+                "SELECT id, hlc FROM conversa_tarefas \
+                 WHERE pai_id = ?1 AND estado IN ('fila', 'interrompida') \
+                 ORDER BY id",
+            )?
+            .query_map([cid], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (tid, hlc_t) in tarefas_pendentes {
+            conn.execute(
+                "UPDATE conversa_tarefas SET executor_device_id = ?1 WHERE id = ?2",
+                params![novo_device_id, tid],
+            )?;
+            let hlc_ant = (!hlc_t.trim().is_empty()).then_some(hlc_t.as_str());
+            let dev_ant = hlc_ant.and_then(device_de_hlc_opt);
+            sync_log::registrar_upsert(
+                conn,
+                "conversa_tarefas",
+                ChaveLocal::Id(tid),
+                hlc_ant,
+                dev_ant,
+                &device,
+                &autor,
+                bancada_dir.as_deref(),
+            )?;
+            emitiu = true;
+        }
+
+        if modo_offline {
+            let tarefas_orfas: Vec<(i64, String)> = conn
+                .prepare(
+                    "SELECT id, hlc FROM conversa_tarefas \
+                     WHERE pai_id = ?1 \
+                       AND estado IN ('rodando', 'esperando') \
+                       AND executor_device_id != ?2 \
+                     ORDER BY id",
+                )?
+                .query_map(params![cid, novo_device_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            for (tid, hlc_t) in tarefas_orfas {
+                conn.execute(
+                    "UPDATE conversa_tarefas \
+                     SET estado = 'interrompida', agora = '', espera = NULL, terminou_em = ?1, executor_device_id = ?2 \
+                     WHERE id = ?3",
+                    params![agora, novo_device_id, tid],
+                )?;
+                let hlc_ant = (!hlc_t.trim().is_empty()).then_some(hlc_t.as_str());
+                let dev_ant = hlc_ant.and_then(device_de_hlc_opt);
+                sync_log::registrar_upsert(
+                    conn,
+                    "conversa_tarefas",
+                    ChaveLocal::Id(tid),
+                    hlc_ant,
+                    dev_ant,
+                    &device,
+                    &autor,
+                    bancada_dir.as_deref(),
+                )?;
+                emitiu = true;
+            }
+        }
+    }
+
+    sp.commit()?;
+    if emitiu {
+        super::avisar_sync_opt(bancada_dir.as_deref());
+    }
+    Ok(arvore)
+}
+
+/// Atualiza `mandatario_turno_ativo` (`"executando"` / `"ocioso"`) e `mandatario_turno_id`
+/// no início e no fim de cada turno, emitindo `sync_ops` quando houver mudança efetiva.
+///
+/// A1: protegido por guard `WHERE id = ? AND (mandatario_device_id = '' OR mandatario_device_id = ?)`
+/// para jamais sobrescrever o estado de turno após outro dispositivo assumir o Bastão.
+pub fn atualizar_turno_bastao(
+    conn: &Connection,
+    id: i64,
+    ativo: bool,
+    turno_id: Option<&str>,
+) -> Res<()> {
+    let (device, bancada_dir) = db::contexto_sync(conn)?;
+    let autor = Autor::humano_local(&device);
+    let novo_estado = if ativo { "executando" } else { "ocioso" };
+    let sp = SavepointGuard::iniciar(conn)?;
+    let atual: Option<(String, Option<String>, String)> = conn
+        .query_row(
+            "SELECT mandatario_turno_ativo, mandatario_turno_id, hlc FROM conversas WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((est_ant, tid_ant, hlc_ant)) = atual else {
+        sp.commit()?;
+        return Err(Erro::NaoEncontrado(format!("conversa {id}")));
+    };
+    if est_ant == novo_estado && tid_ant.as_deref() == turno_id {
+        sp.commit()?;
+        return Ok(());
+    }
+    let alteradas = conn.execute(
+        "UPDATE conversas SET mandatario_turno_ativo = ?1, mandatario_turno_id = ?2, atualizada_em = ?3 \
+         WHERE id = ?4 AND (mandatario_device_id = '' OR mandatario_device_id = ?5)",
+        params![novo_estado, turno_id, db::agora(), id, device.device_id],
+    )?;
+    if alteradas == 0 {
+        sp.commit()?;
+        return Ok(());
+    }
+    let hlc_prev = (!hlc_ant.trim().is_empty()).then_some(hlc_ant.as_str());
+    let dev_prev = hlc_prev.and_then(device_de_hlc_opt);
+    sync_log::registrar_upsert(
+        conn,
+        "conversas",
+        ChaveLocal::Id(id),
+        hlc_prev,
+        dev_prev,
+        &device,
+        &autor,
+        bancada_dir.as_deref(),
+    )?;
+    sp.commit()?;
+    super::avisar_sync_opt(bancada_dir.as_deref());
     Ok(())
 }
 
@@ -933,10 +1248,10 @@ pub fn listar(conn: &Connection, item: Option<i64>, arvore: bool, arquivadas: bo
         .query_map([], |r| {
             let l = da_linha(r)?;
             let mut j = l.json();
-            j["documento"] = json!({ "id": l.item_id, "codigo": r.get::<_, Option<String>>(14)?, "titulo": r.get::<_, Option<String>>(15)? });
-            j["mensagens"] = json!(r.get::<_, i64>(16)?);
+            j["documento"] = json!({ "id": l.item_id, "codigo": r.get::<_, Option<String>>(20)?, "titulo": r.get::<_, Option<String>>(21)? });
+            j["mensagens"] = json!(r.get::<_, i64>(22)?);
             // fora da memória só as perguntas esperam; a conversa viva conta o resto (mod.rs, `listar`)
-            j["pendencias"] = json!(r.get::<_, i64>(17)?);
+            j["pendencias"] = json!(r.get::<_, i64>(23)?);
             Ok(j)
         })?
         .filter_map(|x| x.ok())
@@ -1079,5 +1394,198 @@ mod testes_sync {
         let ops = sync_log::ler_ops_desde(&c, 0, 100).unwrap();
         assert!(ops.iter().any(|o| o.tipo_op == "tombstone" && o.tabela == "conversa_eventos" && o.entidade_uuid == ev_uuid));
         assert!(ops.iter().any(|o| o.tipo_op == "tombstone" && o.tabela == "conversas" && o.entidade_uuid == conv_uuid));
+    }
+
+    #[test]
+    fn assumir_arvore_bastao_migra_pai_filhas_e_tarefas_em_fila_emitindo_sync_ops() {
+        let c = banco_mem();
+        let pai = criar(&c, None, "claude", None, "Pai", &json!({})).unwrap();
+        let f1 = criar(&c, None, "claude", None, "Filha 1", &json!({})).unwrap();
+        let f2 = criar(&c, None, "claude", None, "Filha 2", &json!({})).unwrap();
+        c.execute("UPDATE conversas SET pai_id = ?1 WHERE id IN (?2, ?3)", params![pai, f1, f2])
+            .unwrap();
+
+        c.execute(
+            "INSERT INTO conversa_tarefas (id, pai_id, conversa_id, titulo, pedido, agente, modelo, pasta, estado, criada_em, uuid, executor_device_id) \
+             VALUES (10, ?1, ?2, 't-fila', 'p', 'claude', 'm', '/x', 'fila', '', 'uuid-tar-10', 'dev-antigo')",
+            params![pai, f1],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO conversa_tarefas (id, pai_id, conversa_id, titulo, pedido, agente, modelo, pasta, estado, criada_em, uuid, executor_device_id) \
+             VALUES (11, ?1, ?2, 't-int', 'p', 'claude', 'm', '/x', 'interrompida', '', 'uuid-tar-11', 'dev-antigo')",
+            params![pai, f2],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO conversa_tarefas (id, pai_id, conversa_id, titulo, pedido, agente, modelo, pasta, estado, criada_em, uuid, executor_device_id) \
+             VALUES (12, ?1, ?2, 't-pronta', 'p', 'claude', 'm', '/x', 'pronta', '', 'uuid-tar-12', 'dev-antigo')",
+            params![pai, f2],
+        )
+        .unwrap();
+
+        // Subir da filha encontra a raiz
+        assert_eq!(raiz_da_arvore(&c, f2).unwrap(), pai);
+
+        let (dev_local, _) = db::contexto_sync(&c).unwrap();
+        let ops_antes = sync_log::ler_ops_desde(&c, 0, 200).unwrap().len();
+        let afetados = assumir_arvore_bastao(&c, f1, &dev_local.device_id, 4, "windows", false).unwrap();
+        assert_eq!(afetados, vec![pai, f1, f2]);
+
+        for cid in [pai, f1, f2] {
+            let l = ler(&c, cid).unwrap();
+            assert_eq!(l.mandatario_device_id, dev_local.device_id);
+            assert_eq!(l.mandatario_geracao, 4);
+            assert_eq!(l.mandatario_turno_ativo, "ocioso");
+            assert_eq!(l.mandatario_turno_id, None);
+            assert_eq!(l.ultimo_os, "windows");
+            assert_eq!(conversa_id_por_uuid(&c, &l.uuid).unwrap(), Some(cid));
+        }
+
+        let exec_10: String = c.query_row("SELECT executor_device_id FROM conversa_tarefas WHERE id = 10", [], |r| r.get(0)).unwrap();
+        let exec_11: String = c.query_row("SELECT executor_device_id FROM conversa_tarefas WHERE id = 11", [], |r| r.get(0)).unwrap();
+        let exec_12: String = c.query_row("SELECT executor_device_id FROM conversa_tarefas WHERE id = 12", [], |r| r.get(0)).unwrap();
+        assert_eq!(exec_10, dev_local.device_id);
+        assert_eq!(exec_11, dev_local.device_id);
+        assert_eq!(exec_12, "dev-antigo", "tarefa já pronta não deve ter executor migrado");
+
+        let novas_ops = &sync_log::ler_ops_desde(&c, 0, 200).unwrap()[ops_antes..];
+        let conv_ops = novas_ops.iter().filter(|o| o.tabela == "conversas" && o.tipo_op == "upsert").count();
+        let tar_ops = novas_ops.iter().filter(|o| o.tabela == "conversa_tarefas" && o.tipo_op == "upsert").count();
+        assert_eq!(conv_ops, 3, "deve emitir sync_ops para pai + 2 filhas");
+        assert_eq!(tar_ops, 2, "deve emitir sync_ops para tarefas em fila e interrompida");
+
+        // atualizar_turno_bastao alterna executando <-> ocioso emitindo sync_ops apenas quando muda
+        let ops_turno_antes = sync_log::ler_ops_desde(&c, 0, 200).unwrap().len();
+        atualizar_turno_bastao(&c, pai, true, Some("turno-1")).unwrap();
+        let l_exec = ler(&c, pai).unwrap();
+        assert_eq!(l_exec.mandatario_turno_ativo, "executando");
+        assert_eq!(l_exec.mandatario_turno_id.as_deref(), Some("turno-1"));
+        assert_eq!(sync_log::ler_ops_desde(&c, 0, 200).unwrap().len(), ops_turno_antes + 1);
+
+        // Repetir mesmo estado é no-op em sync_ops
+        atualizar_turno_bastao(&c, pai, true, Some("turno-1")).unwrap();
+        assert_eq!(sync_log::ler_ops_desde(&c, 0, 200).unwrap().len(), ops_turno_antes + 1);
+
+        atualizar_turno_bastao(&c, pai, false, None).unwrap();
+        let l_fim = ler(&c, pai).unwrap();
+        assert_eq!(l_fim.mandatario_turno_ativo, "ocioso");
+        assert_eq!(l_fim.mandatario_turno_id, None);
+        assert_eq!(sync_log::ler_ops_desde(&c, 0, 200).unwrap().len(), ops_turno_antes + 2);
+
+        // A1: quando outro dispositivo assume o bastão (geração maior), atualizar_turno_bastao local não sobrescreve
+        assumir_arvore_bastao(&c, pai, "dev-remoto", 5, "linux", false).unwrap();
+        let ops_apos_remoto = sync_log::ler_ops_desde(&c, 0, 200).unwrap().len();
+        atualizar_turno_bastao(&c, pai, true, Some("turno-stale")).unwrap();
+        let l_apos = ler(&c, pai).unwrap();
+        assert_eq!(l_apos.mandatario_device_id, "dev-remoto");
+        assert_eq!(l_apos.mandatario_geracao, 5);
+        assert_eq!(l_apos.mandatario_turno_ativo, "ocioso");
+        assert_eq!(sync_log::ler_ops_desde(&c, 0, 200).unwrap().len(), ops_apos_remoto);
+    }
+
+    #[test]
+    fn gravar_nunca_sobrescreve_campos_do_bastao() {
+        let c = banco_mem();
+        let id = criar(&c, None, "claude", None, "Inicial", &json!({})).unwrap();
+        assumir_arvore_bastao(&c, id, "dev-a", 1, "linux", false).unwrap();
+
+        // Snapshot velho em RAM (geração 1, dev-a)
+        let mut linha_velha = ler(&c, id).unwrap();
+        assert_eq!(linha_velha.mandatario_device_id, "dev-a");
+        assert_eq!(linha_velha.mandatario_geracao, 1);
+
+        // P1 sobe para dev-b, geração 2, windows no SQLite
+        assumir_arvore_bastao(&c, id, "dev-b", 2, "windows", false).unwrap();
+
+        // banco::gravar() com a Linha velha em RAM altera apenas o título, preservando o bastão de B intacto!
+        linha_velha.titulo = "Titulo atualizado".into();
+        gravar(&c, &linha_velha).unwrap();
+
+        let apos = ler(&c, id).unwrap();
+        assert_eq!(apos.titulo, "Titulo atualizado");
+        assert_eq!(apos.mandatario_device_id, "dev-b");
+        assert_eq!(apos.mandatario_geracao, 2);
+        assert_eq!(apos.ultimo_os, "windows");
+    }
+
+    #[test]
+    fn arvore_recursiva_com_neta_e_assuncao_offline_interrompe_tarefas_rodando() {
+        let c = banco_mem();
+        let raiz = criar(&c, None, "claude", None, "Raiz", &json!({})).unwrap();
+        let filha = criar(&c, None, "claude", None, "Filha", &json!({})).unwrap();
+        let neta = criar(&c, None, "claude", None, "Neta", &json!({})).unwrap();
+        c.execute("UPDATE conversas SET pai_id = ?1 WHERE id = ?2", params![raiz, filha]).unwrap();
+        c.execute("UPDATE conversas SET pai_id = ?1 WHERE id = ?2", params![filha, neta]).unwrap();
+
+        // CTE recursiva a partir de qualquer nó retorna toda a árvore [raiz, filha, neta]
+        assert_eq!(arvore_completa_ids(&c, neta).unwrap(), vec![raiz, filha, neta]);
+
+        // Tarefa rodando na raiz e sub-tarefa rodando na filha (sub-orquestrador) sob dev-antigo
+        c.execute(
+            "INSERT INTO conversa_tarefas (id, pai_id, conversa_id, titulo, pedido, agente, modelo, pasta, estado, criada_em, uuid, executor_device_id) \
+             VALUES (20, ?1, ?2, 't-rodando-raiz', 'p', 'claude', 'm', '/x', 'rodando', '', 'uuid-tar-20', 'dev-antigo')",
+            params![raiz, filha],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO conversa_tarefas (id, pai_id, conversa_id, titulo, pedido, agente, modelo, pasta, estado, criada_em, uuid, executor_device_id) \
+             VALUES (21, ?1, ?2, 't-rodando-filha', 'p', 'claude', 'm', '/x', 'rodando', '', 'uuid-tar-21', 'dev-antigo')",
+            params![filha, neta],
+        )
+        .unwrap();
+
+        let ops_antes = sync_log::ler_ops_desde(&c, 0, 200).unwrap().len();
+        let afetados = assumir_arvore_bastao(&c, neta, "dev-offline-novo", 3, "linux", true).unwrap();
+        assert_eq!(afetados, vec![raiz, filha, neta]);
+
+        for cid in [raiz, filha, neta] {
+            let l = ler(&c, cid).unwrap();
+            assert_eq!(l.mandatario_device_id, "dev-offline-novo");
+            assert_eq!(l.mandatario_geracao, 3);
+        }
+
+        // No modo offline, tarefas ainda em 'rodando' do executor antigo viram 'interrompida' sob o novo executor
+        for tid in [20, 21] {
+            let (est, exec): (String, String) = c
+                .query_row(
+                    "SELECT estado, executor_device_id FROM conversa_tarefas WHERE id = ?1",
+                    [tid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(est, "interrompida", "tarefa {tid} não pode ficar presa em rodando no modo offline");
+            assert_eq!(exec, "dev-offline-novo");
+        }
+
+        let novas_ops = &sync_log::ler_ops_desde(&c, 0, 200).unwrap()[ops_antes..];
+        let tar_ops = novas_ops.iter().filter(|o| o.tabela == "conversa_tarefas").count();
+        assert_eq!(tar_ops, 2, "tarefas interrompidas no modo offline devem emitir sync_ops");
+    }
+
+    #[test]
+    fn criar_grava_cwd_origem_normalizado_para_subpasta_interna_da_bancada() {
+        let dir = std::env::temp_dir().join(format!("atelier-m5-cwd-{}", Uuid::new_v4()));
+        let sub = dir.join("itens").join("projeto-x");
+        std::fs::create_dir_all(&sub).unwrap();
+        let dev = DeviceLocal::para_teste("dev-m5", "linux");
+        let conn = db::abrir_com_device(&crate::bancada::banco_da(&dir.to_string_lossy()), &dev).unwrap();
+
+        // 1. Subpasta interna -> grava estado["cwd_origem"] = "@bancada/itens/projeto-x"
+        let id_sub = criar(&conn, None, "claude", Some(&sub.to_string_lossy()), "Sub", &json!({})).unwrap();
+        let l_sub = ler(&conn, id_sub).unwrap();
+        assert_eq!(l_sub.estado["cwd_origem"], json!("@bancada/itens/projeto-x"));
+
+        // 2. Raiz exata da bancada -> omite cwd_origem
+        let id_raiz = criar(&conn, None, "claude", Some(&dir.to_string_lossy()), "Raiz", &json!({})).unwrap();
+        let l_raiz = ler(&conn, id_raiz).unwrap();
+        assert!(l_raiz.estado.get("cwd_origem").is_none());
+
+        // 3. Pasta externa -> grava o caminho externo bruto
+        let id_ext = criar(&conn, None, "claude", Some("/opt/externo/repo"), "Ext", &json!({})).unwrap();
+        let l_ext = ler(&conn, id_ext).unwrap();
+        assert_eq!(l_ext.estado["cwd_origem"], json!("/opt/externo/repo"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -43,6 +43,15 @@ export interface PedidoTela {
   motivo?: string;
   p1_em_dia?: boolean;
   conflitos_salvos?: number;
+  bancada_id?: string;
+  item_uuid?: string | null;
+  conversa_uuid?: string | null;
+  device_id?: string;
+  device_nome?: string;
+  atualizado_em?: string;
+  conversa_uuid_alvo?: string;
+  mandatario_geracao?: number;
+  dados?: Record<string, unknown>;
 }
 
 

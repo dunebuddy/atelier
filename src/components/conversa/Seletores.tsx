@@ -125,21 +125,36 @@ export interface OpcaoModo { valor: string; nome: string; nota: string; icone: R
 
 /** Um botão que mostra a opção atual: clicar abre a lista, a roda do mouse passa de uma para outra (para nas pontas).
  *  Um modo novo é só mais um item em `opcoes`. */
-export function SeletorOpcao({ titulo, opcoes, atual, mudar, aoFechar }: { titulo: string; opcoes: OpcaoModo[]; atual: string; mudar: (v: string) => void; aoFechar: () => void }) {
+export function SeletorOpcao({
+  titulo, opcoes, atual, mudar, aoFechar, desabilitado = false, motivoDesabilitado,
+}: {
+  titulo: string; opcoes: OpcaoModo[]; atual: string; mudar: (v: string) => void; aoFechar: () => void;
+  desabilitado?: boolean; motivoDesabilitado?: string;
+}) {
   const { aberto, setAberto, caixa } = useAberto(aoFechar);
   const i = Math.max(0, opcoes.findIndex((x) => x.valor === atual));
   const o = opcoes[i];
-  const andar = (d: number) => { const n = opcoes[i + d]; if (n) mudar(n.valor); };
+  const andar = (d: number) => {
+    if (desabilitado) return;
+    const n = opcoes[i + d];
+    if (n) mudar(n.valor);
+  };
   useRoda(caixa, andar);
   return (
     <div className="cvo" ref={caixa} onKeyDown={(e) => {
-      if (aberto && (e.key === "ArrowDown" || e.key === "ArrowUp")) { e.preventDefault(); andar(e.key === "ArrowDown" ? 1 : -1); }
+      if (!desabilitado && aberto && (e.key === "ArrowDown" || e.key === "ArrowUp")) { e.preventDefault(); andar(e.key === "ArrowDown" ? 1 : -1); }
     }}>
-      <button className={`cv-modo ${o.cor}`} onClick={() => setAberto(!aberto)} aria-haspopup="listbox" aria-expanded={aberto}
-        title={`${titulo}: ${o.nome}. ${o.nota} (clique para ver as opções ou gire a roda do mouse)`}>
+      <button
+        className={`cv-modo ${o.cor}`}
+        disabled={desabilitado}
+        onClick={() => !desabilitado && setAberto(!aberto)}
+        aria-haspopup="listbox"
+        aria-expanded={!desabilitado && aberto}
+        title={desabilitado ? (motivoDesabilitado ?? `${titulo}: indisponível agora`) : `${titulo}: ${o.nome}. ${o.nota} (clique para ver as opções ou gire a roda do mouse)`}
+      >
         {o.icone}<span className="cvo-nome">{o.nome}</span><ChevronDown size={11} className="cvo-seta" />
       </button>
-      {aberto && (
+      {!desabilitado && aberto && (
         <div className="cvo-lista" role="listbox" aria-label={titulo}>
           <div className="cvm-rotulo">{titulo}</div>
           {opcoes.map((x) => (

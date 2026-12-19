@@ -79,6 +79,8 @@ pub struct PayloadDelegar {
 pub struct PayloadAposentar {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motivo: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ultimo_seq_por_escopo: BTreeMap<String, i64>,
 }
 
 /// Payload estruturado de um evento `Revogar`.
@@ -319,6 +321,12 @@ pub struct EstadoConfianca {
     pub raiz_pub: [u8; 32],
     pub cabeca_log: CabecaLog,
     pub chave_versao_vigente: BTreeMap<String, u32>,
+    /// Snapshot de `chave_versao_vigente` no instante do corte de cada dispositivo `Revogado`
+    /// (antes da rotação do evento `Revogar`/`ArbitrarRaiz`, propagado também em cascata) ou
+    /// `Aposentado` (no instante do evento `Aposentar`).
+    pub chave_versao_corte: BTreeMap<[u8; 32], BTreeMap<String, u32>>,
+    /// Teto opcional de `seq` por escopo declarado voluntariamente no evento `Aposentar`.
+    pub ultimo_seq_aposentado: BTreeMap<[u8; 32], BTreeMap<String, i64>>,
     pub hashes_envelopes_vigentes: BTreeSet<[u8; 32]>,
     pub dispositivos: BTreeMap<[u8; 32], RegistroDispositivo>,
     pub revogados: BTreeSet<[u8; 32]>,
@@ -345,6 +353,8 @@ impl EstadoConfianca {
                 hash: [0u8; 32],
             },
             chave_versao_vigente: BTreeMap::new(),
+            chave_versao_corte: BTreeMap::new(),
+            ultimo_seq_aposentado: BTreeMap::new(),
             hashes_envelopes_vigentes: BTreeSet::new(),
             dispositivos: BTreeMap::new(),
             revogados: BTreeSet::new(),
@@ -355,6 +365,17 @@ impl EstadoConfianca {
             sinal_atencao: false,
             motivo_atencao: None,
         }
+    }
+
+    /// Retorna a versão máxima de chave (`chave_versao`) permitida para operações históricas
+    /// de um dispositivo `Revogado` ou `Aposentado` no escopo `escopo_id`.
+    /// Retorna `0` se o escopo não existia no momento do corte (ou se não há corte registrado).
+    pub fn versao_corte_para(&self, device_pub: &[u8; 32], escopo_id: &str) -> u32 {
+        self.chave_versao_corte
+            .get(device_pub)
+            .and_then(|versoes| versoes.get(escopo_id))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Informa se `device_pub` é um `par` ativo com capacidade `"admin"`.
@@ -920,12 +941,13 @@ fn aplicar_evento(
                 )));
             }
             // Valida formato JSON do payload mesmo quando vazio `{}`.
-            let _: PayloadAposentar = serde_json::from_str(&evento.payload_json).map_err(|e| {
-                ErroRede::FormatoInvalido(format!(
-                    "payload Aposentar inválido no seq={}: {e}",
-                    evento.seq
-                ))
-            })?;
+            let payload: PayloadAposentar =
+                serde_json::from_str(&evento.payload_json).map_err(|e| {
+                    ErroRede::FormatoInvalido(format!(
+                        "payload Aposentar inválido no seq={}: {e}",
+                        evento.seq
+                    ))
+                })?;
 
             let reg = estado
                 .dispositivos
@@ -943,6 +965,15 @@ fn aplicar_evento(
                 )));
             }
             reg.status = EstadoDispositivo::Aposentado;
+            estado
+                .chave_versao_corte
+                .entry(evento.ator_pub)
+                .or_insert_with(|| estado.chave_versao_vigente.clone());
+            if !payload.ultimo_seq_por_escopo.is_empty() {
+                estado
+                    .ultimo_seq_aposentado
+                    .insert(evento.ator_pub, payload.ultimo_seq_por_escopo);
+            }
         }
 
         TipoEventoLog::Revogar => {
@@ -996,6 +1027,9 @@ fn aplicar_evento(
                 )));
             }
 
+            // Snapshot das versões vigentes ANTES da rotação do evento `Revogar`.
+            let corte_versoes = estado.chave_versao_vigente.clone();
+
             let ts_rev = parsear_criado_em_unix(&evento.criado_em);
             if let Some(reg) = estado.dispositivos.get_mut(&alvo_pub) {
                 reg.status = EstadoDispositivo::Revogado;
@@ -1004,6 +1038,10 @@ fn aplicar_evento(
                 }
             }
             estado.revogados.insert(alvo_pub);
+            estado
+                .chave_versao_corte
+                .entry(alvo_pub)
+                .or_insert_with(|| corte_versoes.clone());
 
             if eh_raiz {
                 // Revogação assinada pela raiz habilita modo solo (se restar apenas 1 admin).
@@ -1014,7 +1052,13 @@ fn aplicar_evento(
             }
 
             // Invalidação em cascata de todas as delegações assinadas pelo alvo sem reendosso vivo.
-            let _ = estado.aplicar_cascata_revogacao(!eh_raiz, ts_rev);
+            let revogados_cascata = estado.aplicar_cascata_revogacao(!eh_raiz, ts_rev);
+            for dev_cascata in revogados_cascata {
+                estado
+                    .chave_versao_corte
+                    .entry(dev_cascata)
+                    .or_insert_with(|| corte_versoes.clone());
+            }
 
             aplicar_versoes_e_envelopes(
                 estado,
@@ -1067,6 +1111,9 @@ fn aplicar_evento(
                     ))
                 })?;
 
+            // Snapshot das versões vigentes ANTES da rotação do evento `ArbitrarRaiz`.
+            let corte_versoes = estado.chave_versao_vigente.clone();
+
             let ts_rev = parsear_criado_em_unix(&evento.criado_em);
             for alvo_pub in &payload.revogar_dispositivos {
                 if *alvo_pub == estado.raiz_pub {
@@ -1081,6 +1128,10 @@ fn aplicar_evento(
                     }
                 }
                 estado.revogados.insert(*alvo_pub);
+                estado
+                    .chave_versao_corte
+                    .entry(*alvo_pub)
+                    .or_insert_with(|| corte_versoes.clone());
                 estado.admins_revogados_por_admin.remove(alvo_pub);
             }
 
@@ -1097,7 +1148,13 @@ fn aplicar_evento(
                 }
             }
 
-            let _ = estado.aplicar_cascata_revogacao(false, ts_rev);
+            let revogados_cascata = estado.aplicar_cascata_revogacao(false, ts_rev);
+            for dev_cascata in revogados_cascata {
+                estado
+                    .chave_versao_corte
+                    .entry(dev_cascata)
+                    .or_insert_with(|| corte_versoes.clone());
+            }
 
             estado.ultimo_arbitrar_seq = Some(evento.seq);
             estado.sinal_atencao = false;
@@ -1912,6 +1969,7 @@ mod testes {
             e2_b.hash,
             &PayloadAposentar {
                 motivo: Some("troquei de notebook".into()),
+                ..PayloadAposentar::default()
             },
             "2026-12-18T10:02:00Z",
             &par_b,

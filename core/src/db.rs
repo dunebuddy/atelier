@@ -950,6 +950,19 @@ const MIGRACOES: &[&str] = &[
         estado_local TEXT NOT NULL DEFAULT 'local'
     );
     "#,
+    // 23 — tabela estritamente local de idempotência de RPC remoto de conversas (nunca sincronizada em sync_ops)
+    r#"
+    CREATE TABLE IF NOT EXISTS conversa_rpc_requests (
+        request_uuid TEXT PRIMARY KEY,
+        conversa_uuid TEXT NOT NULL,
+        geracao INTEGER NOT NULL,
+        solicitante_device_id TEXT NOT NULL,
+        acao TEXT NOT NULL,
+        status TEXT NOT NULL,
+        resposta_json TEXT,
+        criado_em TEXT NOT NULL
+    );
+    "#,
 ];
 
 // ---------- relações ----------
@@ -1482,6 +1495,116 @@ pub(crate) fn migrar_ate_versao_para_teste(conn: &Connection, ate: usize) -> Res
         tx.execute_batch(&format!("PRAGMA user_version = {}", i + 1))?;
         tx.commit()?;
     }
+    Ok(())
+}
+
+// ---------- idempotência local de RPC remoto (conversa_rpc_requests) ----------
+
+/// Resultado da tentativa de reserva idempotente de um `request_uuid` em `conversa_rpc_requests`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReservaRpcRequest {
+    Reservado,
+    Existente {
+        status: String,
+        resposta_json: Option<String>,
+    },
+    /// O `request_uuid` já existe, porém pertence a outra conversa ou outra ação.
+    Conflito,
+}
+
+/// Reserva atomicamente (`BEGIN IMMEDIATE` / `SAVEPOINT` + `INSERT OR IGNORE`) um `request_uuid`
+/// na tabela estritamente local `conversa_rpc_requests` (nunca sincronizada em `sync_ops`).
+///
+/// - Limpa oportunisticamente registros concluídos com mais de 24 horas;
+/// - Se `request_uuid` já existir com `conversa_uuid` ou `acao` divergentes, devolve `Conflito`;
+/// - Se estiver preso em `'pendente'` há mais de 60 segundos (crash anterior), permite reassumir
+///   e reexecutar atomicamente.
+pub fn reservar_rpc_request(
+    conn: &Connection,
+    request_uuid: &str,
+    conversa_uuid: &str,
+    geracao: i64,
+    solicitante_device_id: &str,
+    acao: &str,
+) -> Res<ReservaRpcRequest> {
+    let req = request_uuid.trim();
+    if req.is_empty() {
+        return Err(Erro::Invalido("request_uuid vazio".into()));
+    }
+    let tx = TxGuard::iniciar(conn)?;
+
+    // Limpeza oportunista de registros concluídos/finalizados com mais de 24 horas.
+    let _ = conn.execute(
+        "DELETE FROM conversa_rpc_requests \
+         WHERE status != 'pendente' AND datetime(criado_em) < datetime('now', '-24 hours')",
+        [],
+    );
+
+    let agora_str = agora();
+    let inserido = conn.execute(
+        "INSERT OR IGNORE INTO conversa_rpc_requests \
+         (request_uuid, conversa_uuid, geracao, solicitante_device_id, acao, status, resposta_json, criado_em) \
+         VALUES (?1, ?2, ?3, ?4, ?5, 'pendente', NULL, ?6)",
+        params![req, conversa_uuid, geracao, solicitante_device_id, acao, agora_str],
+    )?;
+    if inserido > 0 {
+        tx.commit()?;
+        return Ok(ReservaRpcRequest::Reservado);
+    }
+    let (conv_orig, acao_orig, status, resposta_json, criado_em): (
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+    ) = conn.query_row(
+        "SELECT conversa_uuid, acao, status, resposta_json, criado_em \
+         FROM conversa_rpc_requests WHERE request_uuid = ?1",
+        [req],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+
+    if conv_orig != conversa_uuid || acao_orig != acao {
+        tx.commit()?;
+        return Ok(ReservaRpcRequest::Conflito);
+    }
+
+    if status == "pendente"
+        && let Ok(dt_criado) = chrono::DateTime::parse_from_rfc3339(&criado_em)
+        && chrono::Utc::now().timestamp().saturating_sub(dt_criado.timestamp()) > 60
+    {
+        conn.execute(
+            "UPDATE conversa_rpc_requests \
+             SET geracao = ?1, solicitante_device_id = ?2, status = 'pendente', \
+                 resposta_json = NULL, criado_em = ?3 \
+             WHERE request_uuid = ?4",
+            params![geracao, solicitante_device_id, agora_str, req],
+        )?;
+        tx.commit()?;
+        return Ok(ReservaRpcRequest::Reservado);
+    }
+
+    tx.commit()?;
+    Ok(ReservaRpcRequest::Existente {
+        status,
+        resposta_json,
+    })
+}
+
+/// Finaliza o registro local de `request_uuid` em `conversa_rpc_requests` com o status e o JSON de resposta.
+pub fn concluir_rpc_request(
+    conn: &Connection,
+    request_uuid: &str,
+    ok: bool,
+    resposta_json: Option<&str>,
+) -> Res<()> {
+    let tx = TxGuard::iniciar(conn)?;
+    let status = if ok { "concluido" } else { "erro" };
+    conn.execute(
+        "UPDATE conversa_rpc_requests SET status = ?1, resposta_json = ?2 WHERE request_uuid = ?3",
+        params![status, resposta_json, request_uuid],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 

@@ -14,6 +14,7 @@ pub mod gerente;
 pub mod log_dispositivos;
 pub mod pareamento;
 pub mod protocolo_p1;
+pub mod rpc;
 pub mod semente;
 pub mod sync_catalogo;
 pub mod sync_p1;

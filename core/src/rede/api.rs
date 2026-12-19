@@ -21,8 +21,10 @@ use crate::api::Estado;
 
 use super::PORTA_PADRAO;
 use super::gerente::{
-    AtualizarConfigRede, ReqEntrarRede, ResultadoCriarRede, listar_interfaces_elegiveis,
+    AtualizarConfigRede, HandoffResolvidoUi, PreChecagemAssumirUi, ReqEntrarRede,
+    ResultadoAssumir, ResultadoCriarRede, listar_interfaces_elegiveis,
 };
+use super::rpc::{AcaoConversaRemota, ConversaCmdResp, HandoffTelaInfo};
 use super::tipos::{ErroRede, PapelDispositivo};
 use super::transporte::{decodificar_hex, igual_tempo_constante};
 
@@ -129,6 +131,30 @@ pub fn rotas(estado: Arc<Estado>) -> Router<Arc<Estado>> {
             post(revogar_dispositivo),
         )
         .route("/api/rede/arbitrar-fork", post(arbitrar_fork))
+        .route(
+            "/api/rede/reautorizar-com-semente",
+            post(reautorizar_com_semente),
+        )
+        .route(
+            "/api/rede/conversas/{id}/pre-checar-assumir",
+            post(pre_checar_assumir),
+        )
+        .route("/api/rede/conversas/{id}/assumir", post(assumir_conversa))
+        .route(
+            "/api/rede/conversas/{id}/cmd-remoto",
+            post(cmd_remoto_conversa),
+        )
+        .route("/api/rede/conversas/{id}/assinar", post(assinar_conversa))
+        .route(
+            "/api/rede/conversas/{id}/desassinar",
+            post(desassinar_conversa),
+        )
+        .route(
+            "/api/rede/conversas/{id}/companion-optin",
+            post(definir_companion_optin),
+        )
+        .route("/api/rede/handoff", post(enviar_handoff))
+        .route("/api/rede/handoff/resolver", post(resolver_handoff))
         .route_layer(middleware::from_fn_with_state(estado, exigir_token_janela));
 
     leitura.merge(mutantes)
@@ -181,6 +207,57 @@ struct ReqArbitrarFork {
     #[serde(default)]
     dispositivo_revogado_pub_hex: Option<String>,
     justificativa: String,
+}
+
+#[derive(Deserialize)]
+struct ReqReautorizarComSemente {
+    codigo_semente: String,
+}
+
+#[derive(Deserialize, Default)]
+struct ReqAssumirConversa {
+    #[serde(default)]
+    cwd_local: Option<String>,
+    #[serde(default)]
+    forcar_parar: bool,
+    #[serde(default)]
+    forcar_offline: bool,
+}
+
+#[derive(Deserialize)]
+struct ReqCmdRemoto {
+    acao: AcaoConversaRemota,
+    #[serde(default)]
+    request_uuid: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ReqCompanionOptin {
+    permitido: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct ReqEnviarHandoff {
+    #[serde(default)]
+    item_id: Option<i64>,
+    #[serde(default)]
+    conversa_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct ReqResolverHandoff {
+    bancada_id: String,
+    #[serde(default)]
+    item_uuid: Option<String>,
+    #[serde(default)]
+    conversa_uuid: Option<String>,
+}
+
+fn bancada_ativa_ou_erro(estado: &Estado) -> Result<String, ErroApiRede> {
+    estado
+        .bancada_ativa()
+        .map(|b| b.caminho)
+        .ok_or_else(|| ErroApiRede(ErroRede::Invalido("nenhuma bancada ativa".into())))
 }
 
 async fn obter_estado(State(estado): State<Arc<Estado>>) -> ResApi<Value> {
@@ -326,6 +403,148 @@ async fn arbitrar_fork(
     res?;
 
     Ok(Json(json!({ "ok": true })))
+}
+
+async fn reautorizar_com_semente(
+    State(estado): State<Arc<Estado>>,
+    Json(mut req): Json<ReqReautorizarComSemente>,
+) -> ResApi<Value> {
+    use zeroize::Zeroize;
+
+    let res = estado
+        .rede
+        .reautorizar_com_semente(&req.codigo_semente)
+        .await;
+    req.codigo_semente.zeroize();
+    let atestado = res?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "emitido_em": atestado.emitido_em,
+        "expira_em": atestado.expira_em,
+    })))
+}
+
+async fn pre_checar_assumir(
+    State(estado): State<Arc<Estado>>,
+    Path(id): Path<i64>,
+) -> ResApi<PreChecagemAssumirUi> {
+    let bancada = bancada_ativa_ou_erro(&estado)?;
+    let rede = Arc::clone(&estado.rede);
+    let res = tokio::task::spawn_blocking(move || rede.pre_checar_assumir(&bancada, id))
+        .await
+        .map_err(|e| ErroRede::Io(format!("falha na pré-checagem de Assumir aqui: {e}")))??;
+    Ok(Json(res))
+}
+
+async fn assumir_conversa(
+    State(estado): State<Arc<Estado>>,
+    Path(id): Path<i64>,
+    body: Bytes,
+) -> ResApi<ResultadoAssumir> {
+    let bancada = bancada_ativa_ou_erro(&estado)?;
+    let req: ReqAssumirConversa = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        ReqAssumirConversa::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| ErroRede::FormatoInvalido(format!("corpo JSON inválido: {e}")))?
+    };
+    let res = estado
+        .rede
+        .assumir_conversa_aqui(
+            &bancada,
+            id,
+            req.cwd_local,
+            req.forcar_parar,
+            req.forcar_offline,
+        )
+        .await?;
+    Ok(Json(res))
+}
+
+async fn cmd_remoto_conversa(
+    State(estado): State<Arc<Estado>>,
+    Path(id): Path<i64>,
+    Json(req): Json<ReqCmdRemoto>,
+) -> ResApi<ConversaCmdResp> {
+    let bancada = bancada_ativa_ou_erro(&estado)?;
+    let res = estado
+        .rede
+        .enviar_cmd_conversa_remota(&bancada, id, req.acao, req.request_uuid)
+        .await?;
+    Ok(Json(res))
+}
+
+async fn assinar_conversa(
+    State(estado): State<Arc<Estado>>,
+    Path(id): Path<i64>,
+) -> ResApi<Value> {
+    let bancada = bancada_ativa_ou_erro(&estado)?;
+    estado.rede.assinar_conversa_remota(&bancada, id).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn desassinar_conversa(
+    State(estado): State<Arc<Estado>>,
+    Path(id): Path<i64>,
+) -> ResApi<Value> {
+    let bancada = bancada_ativa_ou_erro(&estado)?;
+    estado.rede.desassinar_conversa_remota(&bancada, id).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn definir_companion_optin(
+    State(estado): State<Arc<Estado>>,
+    Path(id): Path<i64>,
+    Json(req): Json<ReqCompanionOptin>,
+) -> ResApi<Value> {
+    let bancada = bancada_ativa_ou_erro(&estado)?;
+    let rede = Arc::clone(&estado.rede);
+    let (conversa_uuid, permitido) = tokio::task::spawn_blocking(move || {
+        rede.definir_companion_optin(&bancada, id, req.permitido)
+    })
+    .await
+    .map_err(|e| ErroRede::Io(format!("falha ao atualizar companion-optin: {e}")))??;
+    Ok(Json(json!({
+        "ok": true,
+        "conversa_uuid": conversa_uuid,
+        "permitido": permitido,
+    })))
+}
+
+async fn enviar_handoff(
+    State(estado): State<Arc<Estado>>,
+    body: Bytes,
+) -> ResApi<HandoffTelaInfo> {
+    let bancada = bancada_ativa_ou_erro(&estado)?;
+    let req: ReqEnviarHandoff = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        ReqEnviarHandoff::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| ErroRede::FormatoInvalido(format!("corpo JSON inválido: {e}")))?
+    };
+    let info = estado
+        .rede
+        .enviar_handoff(&bancada, req.item_id, req.conversa_id)
+        .await?;
+    Ok(Json(info))
+}
+
+async fn resolver_handoff(
+    State(estado): State<Arc<Estado>>,
+    Json(req): Json<ReqResolverHandoff>,
+) -> ResApi<HandoffResolvidoUi> {
+    let rede = Arc::clone(&estado.rede);
+    let res = tokio::task::spawn_blocking(move || {
+        rede.resolver_handoff(
+            &req.bancada_id,
+            req.item_uuid.as_deref(),
+            req.conversa_uuid.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| ErroRede::Io(format!("falha ao resolver handoff: {e}")))??;
+    Ok(Json(res))
 }
 
 #[cfg(test)]

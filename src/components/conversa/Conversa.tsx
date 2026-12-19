@@ -5,11 +5,14 @@
 import { createPortal } from "react-dom";
 import { createContext, Fragment, lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  Hand, Archive, Columns2, ExternalLink, ArrowDown, ArrowDownToLine, ArrowRight, Folder, FolderOpen, Hash, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, Clock, Copy, Download, FileDiff, FileText, GitBranch,
-  Globe, Hammer, History, Hourglass, Image as IconeImagem, KeyRound, ListChecks, Loader2, Maximize2, MessageSquare, MessageSquarePlus, MessagesSquare, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
-  PanelRight, PanelRightDashed, Paperclip, AtSign, Slash, Package, Power, Puzzle, Plug, Pencil, Reply, RotateCw, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Undo2, Wrench,
+  AlertTriangle, Hand, Archive, Columns2, ExternalLink, ArrowDown, ArrowDownToLine, ArrowRight, Folder, FolderOpen, Hash, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, Clock, Copy, Download, FileDiff, FileText, GitBranch,
+  Globe, Hammer, History, Hourglass, Image as IconeImagem, KeyRound, Laptop, ListChecks, Loader2, Lock, Maximize2, MessageSquare, MessageSquarePlus, MessagesSquare, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
+  PanelRight, PanelRightDashed, Paperclip, AtSign, Slash, Package, Power, Puzzle, Plug, Pencil, Reply, RotateCw, Search, Send, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Undo2, Wrench,
   X, Zap, Waypoints } from "lucide-react";
-import { BASE, urlDaMiniatura, urlDoArquivo } from "../../api";
+import {
+  api, BASE, urlDaMiniatura, urlDoArquivo,
+  type AcaoConversaRemota, type ConversaMetaBastao, type EstadoRedeUi, type EventoRedeTela, type PreChecagemAssumirUi,
+} from "../../api";
 import { Popover, usePopover } from "../Popover";
 import { verImagem, type ImagemVista } from "../VerImagem";
 import { McpLogin, type EvMcpLogin } from "./McpLogin";
@@ -143,8 +146,45 @@ interface Estado extends EstadoOpcoes {
   /** o que o orquestrador aguarda de fora */
   esperas?: Espera[];
 }
-interface InfoConversa { id: number; item_id: number | null; titulo: string; agente: AgenteId; cwd: string | null; yolo: boolean; arquivada: boolean }
+interface InfoConversa extends ConversaMetaBastao { id: number; item_id: number | null; titulo: string; agente: AgenteId; cwd: string | null; yolo: boolean; arquivada: boolean }
 interface Meta { conversa: InfoConversa; estado: Estado; trabalhando: boolean; iniciando: boolean; fila: NaFila[]; sugestao?: string | null; equipe?: Trabalho[]; pendencias?: Pendencia[] }
+
+const MOTIVO_SO_LOCAL = "Disponível apenas localmente — clique em Assumir aqui primeiro";
+const MOTIVO_ALLOW_ALWAYS_REMOTO = "Permitir sempre é bloqueado via controle remoto — clique em Assumir aqui primeiro";
+
+function gerarRequestUuid(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
+  });
+}
+
+async function sha256Hex(texto: string): Promise<string> {
+  try {
+    if (typeof crypto !== "undefined" && crypto.subtle) {
+      const data = new TextEncoder().encode(texto);
+      const buf = await crypto.subtle.digest("SHA-256", data);
+      return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    }
+  } catch { /* fallback abaixo */ }
+  return "";
+}
+
+function ehOpcaoAllowAlways(o: { id: string; tipo: string }): boolean {
+  return o.tipo === "allow_always" || /\b(always|sempre|bypass)\b/i.test(o.id);
+}
+
+function rotuloOsCurto(os: string): string {
+  const s = os.trim().toLowerCase();
+  if (s === "linux") return "Linux";
+  if (s === "windows") return "Windows";
+  if (s === "macos") return "macOS";
+  if (s === "android") return "Android";
+  return os;
+}
 const SEM_PENDENCIAS: Pendencia[] = [];
 /** Uma mensagem que espera a vez. `oculto`: é do atelier, não de quem escreve. */
 interface NaFila { id: number; texto: string; anexos?: Anexo[]; referencias?: Referencia[]; oculto?: boolean; /** relatos da equipe: não aparecem na fila */ retorno?: unknown }
@@ -312,6 +352,7 @@ function useConversa(id: number) {
   const ws = useRef<WebSocket | null>(null);
   const ouvintes = useRef(new Set<(d: AvisoWs) => void>());
   const naAba = useContext(VisivelContext);
+  const eventosLenRef = useRef(0);
   const aVista = useRef(naAba);
   aVista.current = naAba;
   useEffect(() => {
@@ -328,8 +369,25 @@ function useConversa(id: number) {
       s.onmessage = (m) => {
         const d = JSON.parse(m.data);
         switch (d.op) {
-          case "tudo": setEventos(d.eventos); setMeta(d); medir(`eventos=${d.eventos.length}`); break;
-          case "ev": setEventos((l) => { const n = l.slice(); n[d.i] = d.ev; return n; }); break;
+          case "tudo":
+            eventosLenRef.current = Array.isArray(d.eventos) ? d.eventos.length : 0;
+            setEventos(d.eventos);
+            setMeta(d);
+            medir(`eventos=${d.eventos.length}`);
+            break;
+          case "ev":
+            if (typeof d.i === "number" && (d.i < 0 || d.i > eventosLenRef.current)) {
+              s.close();
+              break;
+            }
+            setEventos((l) => {
+              if (typeof d.i !== "number" || d.i < 0 || d.i > l.length) return l;
+              const n = l.slice();
+              n[d.i] = d.ev;
+              eventosLenRef.current = n.length;
+              return n;
+            });
+            break;
           case "meta": setMeta(d); break;
           case "equipe": setMeta((m) => (m ? { ...m, equipe: d.equipe } : m)); break;
           case "pendencias": setMeta((m) => (m ? { ...m, pendencias: d.pendencias } : m)); break;
@@ -348,11 +406,82 @@ function useConversa(id: number) {
     ligar();
     return () => { vivo = false; clearTimeout(timer); ws.current?.close(); };
   }, [id]);
+  const recarregarWs = useCallback(() => {
+    if (ws.current && ws.current.readyState === WebSocket.OPEN) {
+      ws.current.close();
+    }
+  }, []);
   const mandar = useCallback((d: Record<string, unknown>, calado = false) => {
     if (ws.current?.readyState === WebSocket.OPEN) ws.current.send(JSON.stringify(d));
     else if (!calado) avisar("A conversa está reconectando; tente de novo em um instante.");
   }, []);
-  return { meta, eventos, conectado, apagada, mandar, ouvintes: ouvintes.current };
+  const aplicarStreamingRemoto = useCallback((d: Record<string, unknown>, aoPrecisarRecarregar?: () => void) => {
+    const op = typeof d.op === "string" ? d.op : "";
+    const mesclarMeta = (prev: Meta | null): Meta | null => {
+      if (!prev) return prev;
+      const convRem = (d.conversa ?? {}) as Partial<InfoConversa>;
+      return {
+        ...prev,
+        conversa: {
+          ...prev.conversa,
+          agente: (convRem.agente ?? prev.conversa.agente) as AgenteId,
+          titulo: convRem.titulo ?? prev.conversa.titulo,
+          mandatario_geracao: convRem.mandatario_geracao ?? prev.conversa.mandatario_geracao,
+          mandatario_turno_ativo: convRem.mandatario_turno_ativo ?? prev.conversa.mandatario_turno_ativo,
+          mandatario_turno_id: convRem.mandatario_turno_id !== undefined ? convRem.mandatario_turno_id : prev.conversa.mandatario_turno_id,
+        },
+        estado: (d.estado as Estado | undefined) ?? prev.estado,
+        trabalhando: typeof d.trabalhando === "boolean" ? d.trabalhando : prev.trabalhando,
+        iniciando: typeof d.iniciando === "boolean" ? d.iniciando : prev.iniciando,
+        fila: Array.isArray(d.fila) ? (d.fila as NaFila[]) : prev.fila,
+        sugestao: d.sugestao !== undefined ? (d.sugestao as string | null) : prev.sugestao,
+        equipe: Array.isArray(d.equipe) ? (d.equipe as Trabalho[]) : prev.equipe,
+        pendencias: Array.isArray(d.pendencias) ? (d.pendencias as Pendencia[]) : prev.pendencias,
+      };
+    };
+    switch (op) {
+      case "tudo":
+        if (Array.isArray(d.eventos)) {
+          eventosLenRef.current = d.eventos.length;
+          setEventos(d.eventos as Ev[]);
+        }
+        setMeta(mesclarMeta);
+        break;
+      case "ev": {
+        const ev = d.ev as (Ev & { seq?: number }) | undefined;
+        const idx = typeof d.i === "number" ? d.i : typeof ev?.seq === "number" ? ev.seq : -1;
+        if (ev) {
+          // M7: nunca indexa além do tamanho atual (evita buracos `undefined`); recarrega o quadro!
+          if (idx < 0 || idx > eventosLenRef.current) {
+            aoPrecisarRecarregar?.();
+            break;
+          }
+          setEventos((l) => {
+            if (idx < 0 || idx > l.length) return l;
+            const n = l.slice();
+            n[idx] = ev;
+            eventosLenRef.current = n.length;
+            return n;
+          });
+        }
+        break;
+      }
+      case "atrasou":
+        // M7: recarrega foto completa do mandatário/quadro ao detectar atraso no stream remoto
+        aoPrecisarRecarregar?.();
+        break;
+      case "meta":
+        setMeta(mesclarMeta);
+        break;
+      case "equipe":
+        if (Array.isArray(d.equipe)) setMeta((m) => (m ? { ...m, equipe: d.equipe as Trabalho[] } : m));
+        break;
+      case "pendencias":
+        if (Array.isArray(d.pendencias)) setMeta((m) => (m ? { ...m, pendencias: d.pendencias as Pendencia[] } : m));
+        break;
+    }
+  }, []);
+  return { meta, eventos, conectado, apagada, mandar, recarregarWs, aplicarStreamingRemoto, ouvintes: ouvintes.current };
 }
 
 // ---------- peças ----------
@@ -556,7 +685,7 @@ function AvisoDoFio({ e, mandar, ocupado, cwd }: { e: Ev; mandar: (d: Record<str
   );
 }
 
-function Mais({ meta, renomear, sair, mandar }: { meta: Meta; renomear: () => void; sair: () => void; mandar: (d: Record<string, unknown>) => void }) {
+function Mais({ meta, renomear, sair, mandar, ehRemota }: { meta: Meta; renomear: () => void; sair: () => void; mandar: (d: Record<string, unknown>) => void; ehRemota: boolean }) {
   const [aberto, setAberto] = useState(false);
   const ref = useFora(aberto, useCallback(() => setAberto(false), []));
   const c = meta.conversa;
@@ -569,8 +698,8 @@ function Mais({ meta, renomear, sair, mandar }: { meta: Meta; renomear: () => vo
       avisar("Conversa copiada em markdown.");
     } catch (e) { falhou(e); }
   };
-  const item = (Icone: typeof Copy, texto: string, f: () => void, nota?: string) => (
-    <button className="cv-pop-item" onClick={() => { setAberto(false); f(); }}>
+  const item = (Icone: typeof Copy, texto: string, f: () => void, nota?: string, desabilitado = false, titulo?: string) => (
+    <button className="cv-pop-item" disabled={desabilitado} title={titulo} onClick={() => { if (desabilitado) return; setAberto(false); f(); }}>
       <Icone size={15} /><span className="cv-pop-texto"><b>{texto}</b>{nota && <span>{nota}</span>}</span>
     </button>
   );
@@ -581,11 +710,31 @@ function Mais({ meta, renomear, sair, mandar }: { meta: Meta; renomear: () => vo
         <div className="cv-pop">
           {item(Pencil, "Renomear", renomear)}
           {noChat && item(MessagesSquare, "Papel no Swarm", () => setPapel(true), noChat.papel ?? "sem papel")}
-          {item(Zap, c.yolo ? "Desligar o YOLO" : "Ligar o YOLO", () => apiConversa.mudar(c.id, { yolo: !c.yolo }).catch(falhou),
-            c.yolo ? "o agente passa a pedir licença antes de agir" : "o agente roda tudo sem pedir licença")}
-          {item(RotateCw, "Reiniciar sessão", () => reiniciarSessao(mandar, meta.trabalhando), "abre o agente de novo; a conversa continua")}
+          {item(
+            Zap,
+            c.yolo ? "Desligar o YOLO" : "Ligar o YOLO",
+            () => apiConversa.mudar(c.id, { yolo: !c.yolo }).catch(falhou),
+            ehRemota ? MOTIVO_SO_LOCAL : c.yolo ? "o agente passa a pedir licença antes de agir" : "o agente roda tudo sem pedir licença",
+            ehRemota,
+            ehRemota ? MOTIVO_SO_LOCAL : undefined,
+          )}
+          {item(
+            RotateCw,
+            "Reiniciar sessão",
+            () => reiniciarSessao(mandar, meta.trabalhando),
+            ehRemota ? MOTIVO_SO_LOCAL : "abre o agente de novo; a conversa continua",
+            ehRemota,
+            ehRemota ? MOTIVO_SO_LOCAL : undefined,
+          )}
           {item(Copy, "Copiar em markdown", exportar)}
-          {c.cwd && item(SquareTerminal, "Terminal na pasta", () => window.dispatchEvent(new CustomEvent("atelier:terminal", { detail: { cwd: c.cwd } })))}
+          {c.cwd && item(
+            SquareTerminal,
+            "Terminal na pasta",
+            () => window.dispatchEvent(new CustomEvent("atelier:terminal", { detail: { cwd: c.cwd } })),
+            ehRemota ? MOTIVO_SO_LOCAL : undefined,
+            ehRemota,
+            ehRemota ? MOTIVO_SO_LOCAL : undefined,
+          )}
           <div className="cv-pop-sep" />
           {item(Archive, c.arquivada ? "Desarquivar" : "Arquivar", () => apiConversa.mudar(c.id, { arquivada: !c.arquivada }).catch(falhou))}
           {item(Trash2, "Apagar a conversa", async () => {
@@ -1133,12 +1282,16 @@ function Pensamento({ e }: { e: Ev }) {
   );
 }
 
-function Permissao({ e, i, mandar, yolo }: { e: Ev; i: number; mandar: (d: Record<string, unknown>) => void; yolo: boolean }) {
+function Permissao({ e, i, mandar, yolo, ehRemota }: { e: Ev; i: number; mandar: (d: Record<string, unknown>) => void; yolo: boolean; ehRemota: boolean }) {
   if (e.plano != null) {
     const ops = e.opcoes ?? [];
     const recusa = ops.find((o) => o.tipo.startsWith("reject"));
-    // aprovar: no YOLO, a opção que segue sem pedir licença; sem ele, a que pede
-    const aprova = (yolo ? ops.find((o) => /bypass/i.test(o.id)) ?? ops.find((o) => o.tipo === "allow_always") : ops.find((o) => o.tipo === "allow_once")) ?? ops.find((o) => o.tipo.startsWith("allow"));
+    // aprovar: no YOLO (somente local), a opção que segue sem pedir licença; no remoto, nunca allow_always/bypass!
+    const aprova = (ehRemota
+      ? ops.find((o) => o.tipo === "allow_once") ?? ops.find((o) => o.tipo.startsWith("allow") && !ehOpcaoAllowAlways(o))
+      : yolo
+        ? ops.find((o) => /bypass/i.test(o.id)) ?? ops.find((o) => o.tipo === "allow_always")
+        : ops.find((o) => o.tipo === "allow_once")) ?? ops.find((o) => o.tipo.startsWith("allow") && (!ehRemota || !ehOpcaoAllowAlways(o)));
     const respondida = e.resposta != null;
     const aprovado = respondida && e.resposta !== recusa?.id;
     return (
@@ -1162,12 +1315,20 @@ function Permissao({ e, i, mandar, yolo }: { e: Ev; i: number; mandar: (d: Recor
       <div className="cv-cartao-titulo"><ShieldCheck size={14} /> {nomeDo(e.agente)} quer: {e.titulo}</div>
       {e.comando && <pre className="cv-saida">{e.comando}</pre>}
       <div className="cv-permissao-botoes">
-        {(e.opcoes ?? []).map((o) => (
-          <button key={o.id} className={`cv-opcao${e.resposta === o.id ? " escolhida" : ""}`} disabled={e.resposta != null}
-            onClick={() => mandar({ op: "permissao", evento: i, opcao: o.id })}>
-            <span><b>{o.nome}</b></span>
-          </button>
-        ))}
+        {(e.opcoes ?? []).map((o) => {
+          const bloqueadaRemoto = ehRemota && ehOpcaoAllowAlways(o);
+          return (
+            <button
+              key={o.id}
+              className={`cv-opcao${e.resposta === o.id ? " escolhida" : ""}${bloqueadaRemoto ? " bloqueada-remoto" : ""}`}
+              disabled={e.resposta != null || bloqueadaRemoto}
+              title={bloqueadaRemoto ? MOTIVO_ALLOW_ALWAYS_REMOTO : undefined}
+              onClick={() => !bloqueadaRemoto && mandar({ op: "permissao", evento: i, opcao: o.id })}
+            >
+              <span><b>{bloqueadaRemoto && <Lock size={11} style={{ marginRight: 4, verticalAlign: -1 }} />}{o.nome}</b></span>
+            </button>
+          );
+        })}
       </div>
     </div>
   );
@@ -1382,7 +1543,7 @@ function MsgUsuario({ e, i, reusar, mandar, eventos }: { e: Ev; i: number; reusa
 
 /** As mensagens. `memo`: trocar de aba ou escrever na caixa não redesenha a conversa inteira, só o que chega nela. */
 const Fio = memo(FioSolto);
-function FioSolto({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta; mandar: (d: Record<string, unknown>) => void; reusar: (t: string) => void }) {
+function FioSolto({ eventos, meta, mandar, reusar, ehRemota }: { eventos: Ev[]; meta: Meta; mandar: (d: Record<string, unknown>) => void; reusar: (t: string) => void; ehRemota: boolean }) {
   const refAcoes = useContext(ReferenciaContext);
   const cwd = meta.conversa.cwd;
   const inicial = eventos.find((e) => e?.agente)?.agente ?? meta.conversa.agente;
@@ -1439,7 +1600,7 @@ function FioSolto({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta
         continue;
       }
       const { e, i } = itens[k];
-      partes.push(<EventoDoBloco key={i} e={e} i={i} mandar={mandar} yolo={meta.conversa.yolo} doChat={doChat} conversa={meta.conversa.id} />);
+      partes.push(<EventoDoBloco key={i} e={e} i={i} mandar={mandar} yolo={meta.conversa.yolo} doChat={doChat} conversa={meta.conversa.id} ehRemota={ehRemota} />);
       k++;
     }
     return partes;
@@ -1647,7 +1808,7 @@ function TextoAgente({ e, i, doChat }: { e: Ev; i: number; doChat: boolean }) {
   );
 }
 
-function EventoDoBloco({ e, i, mandar, yolo, doChat, conversa }: { e: Ev; i: number; mandar: (d: Record<string, unknown>) => void; yolo: boolean; doChat: boolean; conversa: number }) {
+function EventoDoBloco({ e, i, mandar, yolo, doChat, conversa, ehRemota }: { e: Ev; i: number; mandar: (d: Record<string, unknown>) => void; yolo: boolean; doChat: boolean; conversa: number; ehRemota: boolean }) {
   switch (e.tipo) {
     case "texto":
       // um chamado encerrado com `[nada a dizer]`: nada foi para o canal, e o texto cru não é uma resposta
@@ -1659,7 +1820,7 @@ function EventoDoBloco({ e, i, mandar, yolo, doChat, conversa }: { e: Ev; i: num
     case "pensamento": return <Pensamento e={e} />;
     case "componente": return <Componente e={e} i={i} mandar={mandar} />;
     case "pergunta": return <Pendente evento={i} ignorada={!!e.ignorada && e.resposta == null}>{e.canal != null ? <AjudaNoCanal e={e} conversa={conversa} /> : <Pergunta e={e} i={i} mandar={mandar} />}</Pendente>;
-    case "permissao": return <Pendente evento={i} ignorada={!!e.ignorada && e.resposta == null}><Permissao e={e} i={i} mandar={mandar} yolo={yolo} /></Pendente>;
+    case "permissao": return <Pendente evento={i} ignorada={!!e.ignorada && e.resposta == null}><Permissao e={e} i={i} mandar={mandar} yolo={yolo} ehRemota={ehRemota} /></Pendente>;
     case "aviso": return <AvisoDoFio e={e} mandar={mandar} ocupado={false} />;
     default: return null;
   }
@@ -1866,12 +2027,14 @@ const MODOS: OpcaoModo[] = [
   { valor: "planejar", nome: "Planejar", nota: "Planeja e espera o seu ok", icone: <ListChecks size={13} />, cor: "purple" },
   { valor: "orquestrar", nome: "Orquestrar", nota: "Divide entre modelos e confere", icone: <Waypoints size={13} />, cor: "green" },
 ];
-function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, referencias, setReferencias, irParaReferencia, caixa }: {
+function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, referencias, setReferencias, irParaReferencia, caixa, ehRemota, mandatarioOnline }: {
   meta: Meta; ouvintes: Set<(d: AvisoWs) => void>; mandar: (d: Record<string, unknown>, calado?: boolean) => void;
   rascunho: string; setRascunho: (t: string) => void;
   referencias: Referencia[]; setReferencias: (f: Referencia[] | ((l: Referencia[]) => Referencia[])) => void;
   irParaReferencia: (r: Referencia) => boolean;
   caixa: React.RefObject<HTMLTextAreaElement | null>;
+  ehRemota: boolean;
+  mandatarioOnline: boolean;
 }) {
   const [anexos, setAnexos] = useState<Anexo[]>([]);
   const [sel, setSel] = useState(0);
@@ -2172,7 +2335,7 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, referencias
       />
       {sugerida && <button className="cv-aceitar" tabIndex={-1} title="Usar a sugestão do agente (Tab ou →)" onMouseDown={(e) => { e.preventDefault(); aceitar(); }}>Tab</button>}
       <div className="cv-comp-barra">
-        <button className="cv-icone" title="Anexar arquivo (ou cole uma imagem na caixa)" onClick={anexar}><Paperclip size={16} /></button>
+        <button className="cv-icone" disabled={ehRemota} title={ehRemota ? MOTIVO_SO_LOCAL : "Anexar arquivo (ou cole uma imagem na caixa)"} onClick={anexar}><Paperclip size={16} /></button>
         <button className="cv-icone" title="Citar um arquivo da pasta ou um documento (ou digite @)" onClick={() => {
           const el = caixa.current;
           const pos = el?.selectionStart ?? rascunho.length;
@@ -2188,13 +2351,32 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, referencias
           setSel(0);
           requestAnimationFrame(() => { caixa.current?.focus(); caixa.current?.setSelectionRange(1, 1); });
         }}><Slash size={16} /></button>
-        <SeletorOpcao titulo="Permissão" opcoes={PERMISSOES} atual={meta.conversa.yolo ? "yolo" : "pede"} aoFechar={focar}
-          mudar={(v) => apiConversa.mudar(meta.conversa.id, { yolo: v === "yolo" }).catch(falhou)} />
-        <SeletorOpcao titulo="Modo" opcoes={MODOS} atual={meta.estado.orquestrar ? "orquestrar" : meta.estado.planejar ? "planejar" : "fazer"} aoFechar={focar}
-          mudar={(modo) => mandar({ op: "modo", modo })} />
+        <SeletorOpcao
+          titulo="Permissão"
+          opcoes={PERMISSOES}
+          atual={meta.conversa.yolo ? "yolo" : "pede"}
+          aoFechar={focar}
+          desabilitado={ehRemota}
+          motivoDesabilitado={MOTIVO_SO_LOCAL}
+          mudar={(v) => {
+            if (ehRemota) return;
+            apiConversa.mudar(meta.conversa.id, { yolo: v === "yolo" }).catch(falhou);
+          }}
+        />
+        <SeletorOpcao
+          titulo="Modo"
+          opcoes={MODOS}
+          atual={meta.estado.orquestrar ? "orquestrar" : meta.estado.planejar ? "planejar" : "fazer"}
+          aoFechar={focar}
+          desabilitado={ehRemota}
+          motivoDesabilitado={MOTIVO_SO_LOCAL}
+          mudar={(modo) => mandar({ op: "modo", modo })}
+        />
         <span style={{ flex: 1 }} />
-        <SeletorModelo key={`${meta.conversa.id}-${agente}`} agente={agente} estado={meta.estado} aoFechar={focar}
-          opcao={(config, valor) => mandar({ op: "opcao", config, valor })} />
+        {!ehRemota && (
+          <SeletorModelo key={`${meta.conversa.id}-${agente}`} agente={agente} estado={meta.estado} aoFechar={focar}
+            opcao={(config, valor) => mandar({ op: "opcao", config, valor })} />
+        )}
         <BotaoDitado
           campo={ditado.campo}
           visitado={ditado.visitado}
@@ -2211,7 +2393,14 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, referencias
             return true;
           }}
         />
-        <button className="cv-enviar" onClick={() => { if (!ditado.enviarDitando()) enviar(); }} disabled={!ditado.ditando && !rascunho.trim() && !anexos.length && !referencias.length} title={ocupado ? "Pôr na fila (Enter)" : "Enviar (Enter)"}><ArrowRight size={16} style={{ transform: "rotate(-90deg)" }} /></button>
+        <button
+          className="cv-enviar"
+          onClick={() => { if (!ditado.enviarDitando()) enviar(); }}
+          disabled={(ehRemota && !mandatarioOnline) || (!ditado.ditando && !rascunho.trim() && !anexos.length && !referencias.length)}
+          title={ehRemota && !mandatarioOnline ? "Computador dono offline — clique em Assumir aqui" : ocupado ? "Pôr na fila (Enter)" : "Enviar (Enter)"}
+        >
+          <ArrowRight size={16} style={{ transform: "rotate(-90deg)" }} />
+        </button>
       </div>
     </div>
     </>
@@ -2658,6 +2847,159 @@ function BotaoSelecao({ rolagem, aoResponder }: { rolagem: React.RefObject<HTMLD
   );
 }
 
+/** Faixa compacta de Bastão remoto / Assumir aqui (sem modal), logo abaixo do cabeçalho da conversa. */
+function FaixaBastaoRemoto({
+  pre,
+  carregandoPre,
+  assumindo,
+  fallbackNome,
+  fallbackOnline,
+  turnoOcupado,
+  cwdMapeado,
+  setCwdMapeado,
+  onEscolherPasta,
+  onAssumir,
+}: {
+  pre: PreChecagemAssumirUi | null;
+  carregandoPre: boolean;
+  assumindo: boolean;
+  fallbackNome: string;
+  fallbackOnline: boolean;
+  turnoOcupado: boolean;
+  cwdMapeado: string;
+  setCwdMapeado: (v: string) => void;
+  onEscolherPasta: () => void;
+  onAssumir: (cwdLocal?: string, opcoes?: { forcar_parar?: boolean; forcar_offline?: boolean }) => void;
+}) {
+  const nome = pre?.mandatario_nome?.trim() || fallbackNome;
+  const online = pre ? pre.mandatario_online : fallbackOnline;
+  const trocaOs = Boolean(pre?.ultimo_os && pre?.os_atual && pre.ultimo_os !== pre.os_atual);
+  const baixando = pre && pre.arquivos_baixando.qtd > 0 ? pre.arquivos_baixando : null;
+  const bloqueadoSemCwd = Boolean(
+    pre && (!pre.cli_ok || pre.mcps_faltando.length > 0 || (pre.motivo_bloqueio && !pre.precisa_mapear_cwd)),
+  );
+  const precisaMapear = Boolean(pre?.precisa_mapear_cwd);
+  const bloqueadoBotao = assumindo || carregandoPre || bloqueadoSemCwd;
+  const mostrarForcarParar = Boolean(online && turnoOcupado && !bloqueadoSemCwd);
+
+  return (
+    <div className={`cv-bastao${online ? "" : " offline"}${bloqueadoSemCwd ? " bloqueado" : ""}`} role="region" aria-label="Conversa em outro computador">
+      <div className="cv-bastao-topo">
+        <span className={`cv-bastao-ponto${online ? " online" : ""}`} aria-hidden="true" />
+        <Laptop size={13} />
+        <span className="cv-bastao-status">
+          {online ? <>Rodando em <b>{nome}</b></> : <>Em <b>{nome}</b> (offline)</>}
+        </span>
+        {trocaOs && pre && (
+          <span className="cv-bastao-tag" title={`Troca de sistema operacional ao assumir: ${rotuloOsCurto(pre.ultimo_os)} → ${rotuloOsCurto(pre.os_atual)}`}>
+            {rotuloOsCurto(pre.ultimo_os)} ↔ {rotuloOsCurto(pre.os_atual)}
+          </span>
+        )}
+        {baixando && (
+          <span
+            className="cv-bastao-tag baixar"
+            title={`${baixando.qtd} arquivo(s) do workspace ainda baixando (${formatarTamanho(baixando.bytes)})`}
+          >
+            ! {baixando.qtd} · {formatarTamanho(baixando.bytes)} ↓
+          </span>
+        )}
+        <span style={{ flex: 1 }} />
+        {!precisaMapear && mostrarForcarParar && (
+          <button
+            type="button"
+            className="cv-aviso-botao"
+            disabled={bloqueadoBotao}
+            title="Interrompe o turno em execução no outro computador e assume a conversa aqui"
+            onClick={() => onAssumir(undefined, { forcar_parar: true })}
+          >
+            {assumindo ? <><Loader2 size={12} className="cv-gira" /> Assumindo…</> : "Forçar parada e assumir"}
+          </button>
+        )}
+        {!precisaMapear && (
+          <button
+            type="button"
+            className="cv-botao cv-bastao-btn"
+            disabled={bloqueadoBotao}
+            title={pre?.motivo_bloqueio ?? (online ? "Assumir o controle desta conversa neste computador" : "Assumir esta conversa localmente (modo offline)")}
+            onClick={() => onAssumir()}
+          >
+            {assumindo ? <><Loader2 size={12} className="cv-gira" /> Assumindo…</> : "Assumir aqui"}
+          </button>
+        )}
+      </div>
+
+      {precisaMapear && pre && (
+        <form
+          className="cv-bastao-cwd"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (cwdMapeado.trim() && !assumindo && pre.cli_ok && pre.mcps_faltando.length === 0) {
+              onAssumir(cwdMapeado.trim());
+            }
+          }}
+        >
+          <span className="cv-bastao-cwd-label" title={pre.cwd_origem ?? undefined}>
+            Pasta de origem <code>{pre.cwd_origem}</code> não existe aqui — mapeie uma vez:
+          </span>
+          <div className="cv-bastao-cwd-linha">
+            <input
+              type="text"
+              className="cv-bastao-cwd-input"
+              placeholder="Caminho da pasta local equivalente…"
+              value={cwdMapeado}
+              disabled={assumindo}
+              onChange={(e) => setCwdMapeado(e.target.value)}
+            />
+            <button
+              type="button"
+              className="cv-aviso-botao"
+              disabled={assumindo}
+              onClick={onEscolherPasta}
+              title="Selecionar pasta neste computador"
+            >
+              <FolderOpen size={12} /> Escolher pasta…
+            </button>
+            {mostrarForcarParar && (
+              <button
+                type="button"
+                className="cv-aviso-botao"
+                disabled={assumindo || !cwdMapeado.trim() || !pre.cli_ok || pre.mcps_faltando.length > 0}
+                title="Mapeia a pasta, interrompe o turno em execução no outro computador e assume aqui"
+                onClick={() => onAssumir(cwdMapeado.trim(), { forcar_parar: true })}
+              >
+                Forçar parada e assumir
+              </button>
+            )}
+            <button
+              type="submit"
+              className="cv-botao cv-bastao-btn"
+              disabled={assumindo || !cwdMapeado.trim() || !pre.cli_ok || pre.mcps_faltando.length > 0}
+            >
+              {assumindo ? <><Loader2 size={12} className="cv-gira" /> Assumindo…</> : "Mapear e assumir"}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {bloqueadoSemCwd && pre && (
+        <div className="cv-bastao-alerta erro" role="alert">
+          <AlertTriangle size={13} />
+          <span>
+            {pre.motivo_bloqueio ?? (!pre.cli_ok ? "CLI do agente não está pronto nesta máquina." : `MCPs faltando: ${pre.mcps_faltando.join(", ")}`)}
+          </span>
+        </div>
+      )}
+
+      {pre && pre.avisos_cross_os.length > 0 && (
+        <div className="cv-bastao-alerta aviso" title={pre.avisos_cross_os.join("\n")}>
+          <AlertTriangle size={12} />
+          <span>{pre.avisos_cross_os.join(" · ")}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ---------- a tela ----------
 
 export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLado, rotular, fechar, conversasEmCache, atividadesEmCache, aoMudarAtividade, aoEncerrarSessao, aoRemoverDoCache }: {
@@ -2674,7 +3016,291 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
   aoEncerrarSessao?: (id: number) => void;
   aoRemoverDoCache?: (id: number) => void;
 }) {
-  const { meta, eventos, conectado, apagada, mandar, ouvintes } = useConversa(id);
+  const { meta, eventos, conectado, apagada, mandar: mandarWs, recarregarWs, aplicarStreamingRemoto, ouvintes } = useConversa(id);
+  const eventosRef = useRef(eventos);
+  eventosRef.current = eventos;
+
+  // Rede Pessoal: Bastão remoto, pré-checagem, streaming efêmero e Handoff
+  const [redeEstado, setRedeEstado] = useState<EstadoRedeUi | null>(null);
+  const [preChecagem, setPreChecagem] = useState<PreChecagemAssumirUi | null>(null);
+  const [carregandoPre, setCarregandoPre] = useState(false);
+  const [assumindo, setAssumindo] = useState(false);
+  const [cwdMapeado, setCwdMapeado] = useState("");
+  const [enviandoHandoff, setEnviandoHandoff] = useState(false);
+  const [turnoOcupadoErro, setTurnoOcupadoErro] = useState(false);
+  const [avisoAssumir, setAvisoAssumir] = useState<string | null>(null);
+  const ultRecargaRemotaRef = useRef(0);
+
+  useEffect(() => {
+    setTurnoOcupadoErro(false);
+    setAvisoAssumir(null);
+  }, [id]);
+
+  const carregarRedeEstado = useCallback(() => {
+    api.redeEstado().then((r) => setRedeEstado(r)).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    carregarRedeEstado();
+  }, [carregarRedeEstado]);
+
+  const mandatarioId = meta?.conversa.mandatario_device_id ?? "";
+  const conversaUuid = meta?.conversa.uuid ?? "";
+  const ehRemota = Boolean(
+    redeEstado &&
+      redeEstado.estado !== "desligada" &&
+      redeEstado.device_id &&
+      mandatarioId &&
+      mandatarioId !== redeEstado.device_id,
+  );
+  const dispMandatario = useMemo(
+    () => (mandatarioId && redeEstado ? redeEstado.dispositivos.find((d) => d.device_id === mandatarioId) ?? null : null),
+    [mandatarioId, redeEstado],
+  );
+  const mandatarioOnline = preChecagem ? preChecagem.mandatario_online : Boolean(dispMandatario?.online);
+  const temOutroParOnline = Boolean(
+    redeEstado &&
+      redeEstado.estado === "ativa" &&
+      redeEstado.dispositivos.some(
+        (d) => d.device_id !== redeEstado.device_id && d.status === "ativo" && d.papel === "par" && d.online,
+      ),
+  );
+
+  const executarPreChecagem = useCallback(() => {
+    setCarregandoPre(true);
+    api
+      .redePreChecarAssumir(id)
+      .then((res) => {
+        setPreChecagem(res);
+      })
+      .catch(() => {
+        // Silencioso se a conversa já foi assumida ou rede indisponível
+      })
+      .finally(() => setCarregandoPre(false));
+  }, [id]);
+
+  useEffect(() => {
+    if (!ehRemota) {
+      setPreChecagem(null);
+      setCwdMapeado("");
+      return;
+    }
+    executarPreChecagem();
+  }, [ehRemota, id, mandatarioId, meta?.conversa.mandatario_geracao, meta?.conversa.cwd, meta?.conversa.agente, executarPreChecagem]);
+
+  // Assina streaming ao vivo efêmero enquanto a conversa remota está com mandatário online
+  const assinarAtivo = ehRemota && redeEstado?.estado === "ativa" && mandatarioOnline;
+  useEffect(() => {
+    if (!assinarAtivo) return;
+    let vivo = true;
+    api.redeAssinarConversa(id).catch(() => {});
+    return () => {
+      if (vivo) {
+        vivo = false;
+        api.redeDesassinarConversa(id).catch(() => {});
+      }
+    };
+  }, [assinarAtivo, id]);
+
+  const recarregarQuadroRemoto = useCallback(() => {
+    const agora = Date.now();
+    if (agora - ultRecargaRemotaRef.current < 400) return;
+    ultRecargaRemotaRef.current = agora;
+    api.redeAssinarConversa(id).catch(() => {
+      recarregarWs();
+    });
+  }, [id, recarregarWs]);
+
+  // Escuta eventos WebSocket da rede (`conversa_streaming`, `par_offline`, mudanças de pares/estado)
+  useEffect(() => {
+    const aoRede = (e: Event) => {
+      const ev = (e as CustomEvent<EventoRedeTela>).detail;
+      if (!ev || ev.acao !== "rede") return;
+
+      if (ev.evento === "conversa_streaming") {
+        if (ehRemota && conversaUuid && ev.conversa_uuid === conversaUuid && ev.dados) {
+          aplicarStreamingRemoto(ev.dados, recarregarQuadroRemoto);
+        }
+        return;
+      }
+
+      if (ev.evento === "par_offline") {
+        carregarRedeEstado();
+        if (ehRemota) executarPreChecagem();
+        return;
+      }
+
+      if (
+        ev.evento === "estado_mudou" ||
+        ev.evento === "par_conectado" ||
+        ev.evento === "par_desconectado" ||
+        ev.evento === "config_mudou" ||
+        ev.evento === "p1_em_dia"
+      ) {
+        carregarRedeEstado();
+        if (ehRemota) executarPreChecagem();
+      }
+    };
+    window.addEventListener("atelier:rede", aoRede);
+    return () => window.removeEventListener("atelier:rede", aoRede);
+  }, [ehRemota, conversaUuid, aplicarStreamingRemoto, recarregarQuadroRemoto, carregarRedeEstado, executarPreChecagem]);
+
+  // Despacho unificado: local vai para WS; remoto vai para `POST /api/rede/conversas/{id}/cmd-remoto`
+  const mandar = useCallback(
+    (d: Record<string, unknown>, calado = false) => {
+      if (!ehRemota) {
+        mandarWs(d, calado);
+        return;
+      }
+      const op = String(d.op ?? "");
+      if (op === "digitando") return;
+      if (!mandatarioOnline || redeEstado?.estado !== "ativa") {
+        if (!calado) avisar("O computador dono desta conversa está offline — clique em Assumir aqui para continuar localmente.");
+        return;
+      }
+
+      const despacharRemoto = async (acao: AcaoConversaRemota) => {
+        try {
+          const resp = await api.redeCmdRemotoConversa(id, acao, gerarRequestUuid());
+          if (!resp.ok) {
+            falhou(new Error(resp.erro ?? resp.codigo ?? "Comando remoto recusado pelo outro computador."));
+          }
+        } catch (err) {
+          falhou(err);
+        }
+      };
+
+      if (op === "enviar") {
+        const anexosEnv = Array.isArray(d.anexos) ? d.anexos : [];
+        if (anexosEnv.length > 0) {
+          avisar("Anexos locais não são enviados no controle remoto; assumindo a conversa ou enviando só o texto.");
+        }
+        void despacharRemoto({
+          acao: "enviar",
+          texto: String(d.texto ?? ""),
+          anexos_uuids: [],
+          referencias: Array.isArray(d.referencias) ? d.referencias : [],
+        });
+        return;
+      }
+      if (op === "parar") {
+        void despacharRemoto({ acao: "parar" });
+        return;
+      }
+      if (op === "responder") {
+        void despacharRemoto({
+          acao: "responder",
+          evento: Number(d.evento),
+          valor: d.valor,
+        });
+        return;
+      }
+      if (op === "permissao") {
+        const evIdx = Number(d.evento);
+        const opcaoId = String(d.opcao ?? "");
+        const evAlvo = eventosRef.current[evIdx];
+        const opObj = evAlvo?.opcoes?.find((o) => o.id === opcaoId);
+        if (opObj && ehOpcaoAllowAlways(opObj)) {
+          avisar(MOTIVO_ALLOW_ALWAYS_REMOTO);
+          return;
+        }
+        void (async () => {
+          const hash = await sha256Hex(evAlvo?.comando ?? "");
+          const expira = Math.floor(Date.now() / 1000) + 300;
+          await despacharRemoto({
+            acao: "permissao",
+            evento: evIdx,
+            opcao: opcaoId,
+            sha256_comando: hash,
+            expira_em: expira,
+          });
+        })();
+        return;
+      }
+      if (op === "trocar") {
+        void despacharRemoto({ acao: "trocar", agente: String(d.agente ?? "") });
+        return;
+      }
+
+      if (!calado) avisar(MOTIVO_SO_LOCAL);
+    },
+    [ehRemota, mandarWs, mandatarioOnline, redeEstado?.estado, id],
+  );
+
+  const escolherPastaLocal = useCallback(async () => {
+    try {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      const r = await open({ directory: true, multiple: false, title: "Escolher pasta local equivalente" });
+      if (typeof r === "string" && r.trim()) {
+        setCwdMapeado(r.trim());
+      }
+    } catch (e) {
+      falhou(e);
+    }
+  }, []);
+
+  const assumirAqui = useCallback(
+    async (cwdLocal?: string, opcoes?: { forcar_parar?: boolean; forcar_offline?: boolean }) => {
+      setAssumindo(true);
+      try {
+        const dados: { cwd_local?: string; forcar_parar?: boolean; forcar_offline?: boolean } = {};
+        if (cwdLocal) dados.cwd_local = cwdLocal;
+        if (opcoes?.forcar_parar) dados.forcar_parar = true;
+        if (opcoes?.forcar_offline) dados.forcar_offline = true;
+        const res = await api.redeAssumirConversa(id, dados);
+        setPreChecagem(null);
+        setCwdMapeado("");
+        setTurnoOcupadoErro(false);
+        setAvisoAssumir(res.aviso ?? null);
+        avisar(
+          res.modo === "offline"
+            ? "Conversa assumida neste computador (modo offline)."
+            : "Conversa assumida neste computador.",
+        );
+        if (res.avisos_cross_os.length > 0) {
+          notificar({
+            msg: res.avisos_cross_os.join(" · "),
+            nivel: "aviso",
+            assunto: "app",
+            de: "Troca de SO",
+          });
+        }
+        carregarRedeEstado();
+      } catch (e) {
+        const msg = e instanceof Error ? e.message.toLowerCase() : String(e).toLowerCase();
+        if (
+          msg.includes("executando") ||
+          msg.includes("turno") ||
+          msg.includes("ocupad") ||
+          msg.includes("forcar_parar") ||
+          msg.includes("forçar parada")
+        ) {
+          setTurnoOcupadoErro(true);
+        }
+        falhou(e);
+        executarPreChecagem();
+      } finally {
+        setAssumindo(false);
+      }
+    },
+    [id, carregarRedeEstado, executarPreChecagem],
+  );
+
+  const enviarHandoffConversa = useCallback(async () => {
+    setEnviandoHandoff(true);
+    try {
+      await api.redeEnviarHandoff({
+        item_id: meta?.conversa.item_id ?? undefined,
+        conversa_id: id,
+      });
+      avisar("Conversa enviada para outro PC (Handoff).");
+    } catch (e) {
+      falhou(e);
+    } finally {
+      setEnviandoHandoff(false);
+    }
+  }, [id, meta?.conversa.item_id]);
+
   useEffect(() => {
     const t = conectado ? primeiras.get(id) : undefined;
     if (t === undefined) return;
@@ -3270,17 +3896,65 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
               <span className="cv-fraco">
                 {!conectado && <span className="cv-desligado">reconectando… </span>}
                 {meta.estado.importada && <>importada do {nomeDo(meta.estado.importada.agente)} · </>}
-                <Folder size={11} /> <span className="cv-pasta" title={c.cwd ? `O agente trabalha nesta pasta:\n${c.cwd}` : undefined}>{c.cwd ? c.cwd.replace(/^\/home\/[^/]+|^[A-Za-z]:\\Users\\[^\\]+/, "~") : "sem pasta"}</span>
+                <Folder size={11} />{" "}
+                <span
+                  className={`cv-pasta${ehRemota ? " remota" : ""}`}
+                  title={ehRemota ? MOTIVO_SO_LOCAL : c.cwd ? `O agente trabalha nesta pasta:\n${c.cwd}` : undefined}
+                >
+                  {c.cwd ? c.cwd.replace(/^\/home\/[^/]+|^[A-Za-z]:\\Users\\[^\\]+/, "~") : "sem pasta"}
+                </span>
                 <span className="cv-mcp" title="O agente desta conversa recebe as ferramentas do atelier (documentos, notas, visões, tela)"><Plug size={11} /> MCP do atelier</span>
               </span>
             </div>
             <span style={{ flex: 1 }} />
             <Indicador nav={nav} resumir={resumir} ignorar={ignorar} ignorarTodas={ignorarTodas} />
+            {temOutroParOnline && (
+              <button
+                type="button"
+                className="cv-icone"
+                disabled={enviandoHandoff}
+                title="Enviar para outro PC (Handoff)"
+                aria-label="Enviar para outro PC"
+                onClick={enviarHandoffConversa}
+              >
+                <Send size={15} />
+              </button>
+            )}
             <SeletorAgente agente={c.agente} agentes={agentes} aoAbrir={recarregarAgentes} trocar={(a) => mandar({ op: "trocar", agente: a })} />
             <SeletorModo modo={modo} setModo={setModo} expandido={largo} />
             <Contexto uso={meta.estado.uso} trabalhando={meta.trabalhando} compactar={() => mandar({ op: "compactar" })} />
-            <Mais meta={meta} renomear={() => setRenomeando(true)} sair={fechar} mandar={mandar} />
+            <Mais meta={meta} renomear={() => setRenomeando(true)} sair={fechar} mandar={mandar} ehRemota={ehRemota} />
           </header>
+          {ehRemota && (
+            <FaixaBastaoRemoto
+              pre={preChecagem}
+              carregandoPre={carregandoPre}
+              assumindo={assumindo}
+              fallbackNome={dispMandatario?.nome ?? mandatarioId.slice(0, 8)}
+              fallbackOnline={Boolean(dispMandatario?.online)}
+              turnoOcupado={c.mandatario_turno_ativo === "executando" || turnoOcupadoErro}
+              cwdMapeado={cwdMapeado}
+              setCwdMapeado={setCwdMapeado}
+              onEscolherPasta={escolherPastaLocal}
+              onAssumir={assumirAqui}
+            />
+          )}
+          {avisoAssumir && (
+            <div className="cv-bastao" role="status">
+              <div className="cv-bastao-alerta aviso">
+                <AlertTriangle size={12} />
+                <span style={{ flex: 1 }}>{avisoAssumir}</span>
+                <button
+                  type="button"
+                  className="cv-aviso-botao"
+                  onClick={() => setAvisoAssumir(null)}
+                  title="Dispensar aviso"
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            </div>
+          )}
           <div className="cv-rolagem" ref={rolagem} onScroll={aoRolar} onWheel={gesticulou} onTouchMove={gesticulou} onPointerDown={() => { gesticulou(); gesto.current.segurando = true; }}
             onClickCapture={() => { mexeuEm.current = performance.now(); }}>
             <div className="cv-fio">
@@ -3294,7 +3968,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
               <Pedido.Provider value={pedido}>
                 <ImagensDaConversa.Provider value={imagens}>
                   <VerArquivo.Provider value={verArquivo}>
-                    <Fio eventos={eventos} meta={meta} mandar={mandar} reusar={reusar} />
+                    <Fio eventos={eventos} meta={meta} mandar={mandar} reusar={reusar} ehRemota={ehRemota} />
                   </VerArquivo.Provider>
                 </ImagensDaConversa.Provider>
               </Pedido.Provider>
@@ -3308,7 +3982,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
                 </button>
               </div>
             )}
-            {situacao && (!situacao.pronto || situacao.acao === "login") && (
+            {!ehRemota && situacao && (!situacao.pronto || situacao.acao === "login") && (
               <div className={`cv-falta${erroAgente ? " erro" : ""}`}>
                 <div className="cv-falta-linha">
                   {preparando ? <Loader2 size={14} className="cv-gira" /> : situacao.acao === "login" ? <KeyRound size={14} /> : <Wrench size={14} />}
@@ -3353,7 +4027,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
                 <button className="cv-botao" onClick={() => mandar({ op: "executar_plano" })}><Check size={13} /> Executar o plano</button>
               </div>
             )}
-            <Compositor meta={meta} mandar={mandar} ouvintes={ouvintes} rascunho={rascunho} setRascunho={setRascunho} referencias={referencias} setReferencias={setReferencias} irParaReferencia={irParaReferencia} caixa={caixa} />
+            <Compositor meta={meta} mandar={mandar} ouvintes={ouvintes} rascunho={rascunho} setRascunho={setRascunho} referencias={referencias} setReferencias={setReferencias} irParaReferencia={irParaReferencia} caixa={caixa} ehRemota={ehRemota} mandatarioOnline={mandatarioOnline} />
             <BotaoSelecao rolagem={rolagem} aoResponder={adicionarReferencia} />
           </div>
         </section>

@@ -1,16 +1,17 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity, AlertTriangle, Bell, Download, FileCode, FolderCog, Info, Keyboard, LayoutPanelLeft,
-  MessageSquare, Mic, Monitor, Package, Palette, Plug, RefreshCw, Search, Shapes,
+  MessageSquare, Mic, Monitor, Network, Package, Palette, Plug, RefreshCw, Search, Shapes,
   SquareTerminal, Workflow, X,
 } from "lucide-react";
-import { api, type Bancada, type Esquema, type Preferencias, type TemaArquivo } from "../api";
+import { api, type Bancada, type Esquema, type Preferencias, type ResultadoCriarRede, type TemaArquivo } from "../api";
 import { buscarConfig, normalizarTexto, type ResultadoBuscaConfig } from "../buscaConfig";
 import { avisar, falhou, type Tema } from "../ui";
 import { abrirArquivo } from "./conversa/Markdown";
 import { SecaoDesempenho } from "./desempenho/Config";
 import { SecaoNotificacoes } from "./Avisos";
 import { SecaoAtalhos } from "./ConfigAtalhos";
+import { SecaoRede } from "./ConfigRede";
 import { SecaoDitado } from "./Ditado";
 import { SecaoConversa } from "./conversa/Config";
 import { SecaoOrquestrador } from "./conversa/Orquestrador";
@@ -40,6 +41,7 @@ const ICONES: Record<IconeSecao, React.ReactNode> = {
   Mic: <Mic size={15} />,
   Monitor: <Monitor size={15} />,
   Package: <Package size={15} />,
+  Network: <Network size={15} />,
   SquareTerminal: <SquareTerminal size={15} />,
   Activity: <Activity size={15} />,
   Download: <Download size={15} />,
@@ -64,6 +66,8 @@ export function Configuracoes({
   bancada,
   configCaminho,
   recarregarConfig,
+  recuperacaoPendente = null,
+  setRecuperacaoPendente,
 }: {
   inicial?: SecaoConfig;
   /** a bancada aberta (para as configurações dela) */
@@ -81,6 +85,8 @@ export function Configuracoes({
   setTema: (t: Tema) => void;
   aoFechar: () => void;
   aoTrocarBancada: () => void;
+  recuperacaoPendente?: ResultadoCriarRede | null;
+  setRecuperacaoPendente?: (r: ResultadoCriarRede | null) => void;
 }) {
   const destinoInicial = useMemo(() => resolverInicial(inicial, bancada != null), [inicial, bancada]);
   const [secao, setSecao] = useState<SecaoCanonica>(destinoInicial.secao);
@@ -95,6 +101,7 @@ export function Configuracoes({
   const [caminhoLocal, setCaminhoLocal] = useState<string | null>(configCaminho ?? null);
   const [recarregando, setRecarregando] = useState(false);
   const [erroToml, setErroToml] = useState<string | null>(null);
+  const [avisoFecharRecuperacao, setAvisoFecharRecuperacao] = useState(false);
 
   const buscaRef = useRef<HTMLInputElement>(null);
   const corpoRef = useRef<HTMLElement>(null);
@@ -102,6 +109,21 @@ export function Configuracoes({
     typeof document !== "undefined" && document.activeElement instanceof HTMLElement ? document.activeElement : null,
   );
   const primeiraMontagemRef = useRef(true);
+
+  useEffect(() => {
+    if (!recuperacaoPendente) setAvisoFecharRecuperacao(false);
+  }, [recuperacaoPendente]);
+
+  const tentarFechar = useCallback(() => {
+    if (recuperacaoPendente) {
+      setAvisoFecharRecuperacao(true);
+      setBusca("");
+      setSecao("rede");
+      avisar("Guarde sua Chave de Recuperação antes de fechar: marque a confirmação e clique em Concluir.");
+      return;
+    }
+    aoFechar();
+  }, [recuperacaoPendente, aoFechar]);
 
   // devolve o foco onde o usuário estava ao fechar o modal
   useEffect(() => {
@@ -156,7 +178,8 @@ export function Configuracoes({
           setBusca("");
           buscaRef.current?.focus();
         } else {
-          aoFechar();
+          e.preventDefault();
+          tentarFechar();
         }
         return;
       }
@@ -175,7 +198,7 @@ export function Configuracoes({
     };
     window.addEventListener("keydown", aoTecla);
     return () => window.removeEventListener("keydown", aoTecla);
-  }, [aoFechar, busca]);
+  }, [tentarFechar, busca]);
 
   const irParaSecao = (id: SecaoCanonica, opts?: { aba?: AbaAgentes; alvo?: string }) => {
     setBusca("");
@@ -245,7 +268,7 @@ export function Configuracoes({
       }
     }
     abrirArquivo(arq);
-    aoFechar();
+    tentarFechar();
   };
 
   const recarregarDoArquivo = async () => {
@@ -270,7 +293,7 @@ export function Configuracoes({
   const gruposVisiveis = GRUPOS_CONFIG.filter((g) => !g.soComBancada || bancada != null);
 
   return (
-    <div className="modal-fundo" onMouseDown={(e) => e.target === e.currentTarget && aoFechar()}>
+    <div className="modal-fundo" onMouseDown={(e) => e.target === e.currentTarget && tentarFechar()}>
       <div className="modal config-modal" role="dialog" aria-modal="true" aria-label="Configurações">
         <nav className="config-nav" aria-label="Seções de configuração">
           <div className="cfg-nav-lista">
@@ -368,14 +391,26 @@ export function Configuracoes({
             <button
               type="button"
               className="btn-icone"
-              onClick={aoFechar}
-              title="Fechar (Esc)"
+              onClick={tentarFechar}
+              title={recuperacaoPendente ? "Confirme a guarda da Chave de Recuperação antes de fechar" : "Fechar (Esc)"}
               aria-label="Fechar"
             >
               <X size={17} />
             </button>
           </header>
 
+          {avisoFecharRecuperacao && recuperacaoPendente && (
+            <div className="config-erro-toml" role="alert">
+              <AlertTriangle size={16} />
+              <div className="config-erro-toml-texto">
+                <strong>Chave de Recuperação pendente de confirmação</strong>
+                <span>Marque &ldquo;Guardei esta chave fora deste computador&rdquo; e clique em Concluir antes de fechar as Configurações.</span>
+              </div>
+              <button type="button" className="btn-icone" title="Fechar aviso" onClick={() => setAvisoFecharRecuperacao(false)}>
+                <X size={14} />
+              </button>
+            </div>
+          )}
           {erroToml && (
             <div className="config-erro-toml" role="alert">
               <AlertTriangle size={16} />
@@ -493,7 +528,7 @@ export function Configuracoes({
                   <SecaoAgentes
                     aba={abaAgentes}
                     aoMudarAba={setAbaAgentes}
-                    aoFechar={aoFechar}
+                    aoFechar={tentarFechar}
                   />
                 )}
 
@@ -520,10 +555,19 @@ export function Configuracoes({
                   <SecaoBancadas aoTrocar={aoTrocarBancada} />
                 )}
 
+                {secao === "rede" && (
+                  <div className="cfg-embutido" data-alvo="Rede Pessoal">
+                    <SecaoRede
+                      recuperacaoPendente={recuperacaoPendente}
+                      setRecuperacaoPendente={setRecuperacaoPendente}
+                    />
+                  </div>
+                )}
+
                 {secao === "terminal" && <SecaoTerminal />}
 
                 {secao === "desempenho" && prefs && (
-                  <SecaoDesempenho prefs={prefs} mudar={mudarPrefs} aoFechar={aoFechar} />
+                  <SecaoDesempenho prefs={prefs} mudar={mudarPrefs} aoFechar={tentarFechar} />
                 )}
 
                 {secao === "atualizacoes" && (
@@ -535,7 +579,7 @@ export function Configuracoes({
                 {secao === "bancada" && bancada && (
                   <SecaoEstaBancada
                     bancada={bancada}
-                    aoFechar={aoFechar}
+                    aoFechar={tentarFechar}
                     aoIrBancadas={() => irParaSecao("bancadas")}
                   />
                 )}

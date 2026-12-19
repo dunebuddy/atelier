@@ -1,0 +1,1692 @@
+//! Protocolo RPC unificado anti-RCE trafegado sobre `canal_urgente` mTLS (v0.5.0, §6.3).
+//!
+//! - Allowlist explícita de ações remotas (nunca faz proxy para `127.0.0.1`; `yolo`, `cwd`,
+//!   `segredo ler` e `allow_always` não existem na allowlist ou são explicitamente rejeitados).
+//! - Motor de política puro e testável ([`validar_politica_rpc`]), decidindo sempre pelo papel
+//!   autenticado da sessão mTLS (nunca pelo payload).
+//! - Verificação estrita Ed25519 (`verify_strict`) sobre `(request_uuid, conversa_uuid, evento,
+//!   opcao, sha256_comando, expira_em)` para aprovações de permissão oriundas de `Companion`.
+//! - Validação estrita de leitura de anexos (`ConversaAnexoReq`): somente arquivo regular
+//!   `<= 2 MiB` dentro de `<bancada>/conversas/<conversa_uuid>/`, sem `..`, symlinks nem `cofre.db`.
+
+use std::path::{Component, Path, PathBuf};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+pub use crate::db::{ReservaRpcRequest, concluir_rpc_request, reservar_rpc_request};
+use crate::conversa::opcao_permissao_remota_permitida;
+
+use super::tipos::{PapelDispositivo, serde_bytes_b64};
+
+/// Limite máximo de tamanho de arquivo entregue por `ConversaAnexoReq` (2 MiB).
+pub const MAX_BYTES_ANEXO_RPC: u64 = 2 * 1024 * 1024;
+
+/// Teto máximo de validade (em segundos) de uma aprovação de permissão emitida por `Companion` (5 minutos).
+pub const MAX_TTL_PERMISSAO_COMPANION_SEGS: i64 = 300;
+
+const DOMINIO_ASSINATURA_PERMISSAO: &[u8] = b"atelier-rpc-permissao-v1\0";
+
+// ---------- Mensagens do protocolo RPC ----------
+
+/// Assinatura Ed25519 obrigatória em aprovações de permissão enviadas por `Companion`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AssinaturaPermissaoRemota {
+    #[serde(with = "serde_bytes_b64")]
+    pub assinatura_ed25519: Vec<u8>,
+}
+
+/// Ações remotas aceitas em [`MensagemRpc::ConversaCmd`].
+///
+/// Allowlist estrita anti-RCE: `yolo`, `cwd`, `segredo ler` e `allow_always` não existem aqui
+/// ou são bloqueados explicitamente na política e no ator.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "acao", rename_all = "snake_case")]
+pub enum AcaoConversaRemota {
+    Responder {
+        evento: i64,
+        valor: Value,
+    },
+    Parar,
+    Enviar {
+        texto: String,
+        #[serde(default)]
+        anexos_uuids: Vec<String>,
+        #[serde(default)]
+        referencias: Vec<Value>,
+    },
+    Permissao {
+        evento: i64,
+        opcao: String,
+        sha256_comando: String,
+        expira_em: i64,
+    },
+    Trocar {
+        agente: String,
+    },
+}
+
+impl AcaoConversaRemota {
+    pub fn nome_acao(&self) -> &'static str {
+        match self {
+            AcaoConversaRemota::Responder { .. } => "responder",
+            AcaoConversaRemota::Parar => "parar",
+            AcaoConversaRemota::Enviar { .. } => "enviar",
+            AcaoConversaRemota::Permissao { .. } => "permissao",
+            AcaoConversaRemota::Trocar { .. } => "trocar",
+        }
+    }
+}
+
+/// Quadros JSON do protocolo RPC unificado trafegados sobre `canal_urgente`.
+///
+/// Todas as tags `tipo` são completamente disjuntas de `MensagemControleRede` e `MensagemP1`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "tipo", rename_all = "snake_case")]
+pub enum MensagemRpc {
+    ConversaAssinar {
+        bancada_id: String,
+        conversa_uuid: String,
+    },
+    ConversaDesassinar {
+        bancada_id: String,
+        conversa_uuid: String,
+    },
+    ConversaStreaming {
+        bancada_id: String,
+        conversa_uuid: String,
+        mandatario_geracao: i64,
+        evento: Value,
+    },
+    ConversaCmd {
+        request_uuid: String,
+        bancada_id: String,
+        conversa_uuid: String,
+        geracao_esperada: i64,
+        acao: AcaoConversaRemota,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assinatura_permissao: Option<AssinaturaPermissaoRemota>,
+    },
+    ConversaCmdResp {
+        request_uuid: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codigo: Option<String>,
+        #[serde(default)]
+        duplicata: bool,
+    },
+    ConversaAnexoReq {
+        request_uuid: String,
+        bancada_id: String,
+        conversa_uuid: String,
+        caminho_relativo: String,
+    },
+    ConversaAnexoResp {
+        request_uuid: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dados_b64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
+    },
+    ConversaBastaoPedir {
+        request_uuid: String,
+        bancada_id: String,
+        conversa_uuid: String,
+        #[serde(default)]
+        forcar_parar: bool,
+    },
+    ConversaBastaoCeder {
+        request_uuid: String,
+        bancada_id: String,
+        conversa_uuid: String,
+        ok: bool,
+        nova_geracao: i64,
+        ultimo_seq_p1: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        motivo: Option<String>,
+    },
+    HandoffTela {
+        bancada_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_uuid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversa_uuid: Option<String>,
+        device_id: String,
+        device_nome: String,
+        atualizado_em: String,
+    },
+}
+
+/// Último estado de Handoff de tela recebido da rede (sem geometria, apenas UUIDs).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct HandoffTelaInfo {
+    pub bancada_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversa_uuid: Option<String>,
+    pub device_id: String,
+    pub device_nome: String,
+    pub atualizado_em: String,
+}
+
+/// Resposta de comando remoto (`MensagemRpc::ConversaCmdResp`) entregue ao solicitante.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ConversaCmdResp {
+    pub request_uuid: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erro: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codigo: Option<String>,
+    #[serde(default)]
+    pub duplicata: bool,
+}
+
+/// Resposta de cessão de Bastão (`MensagemRpc::ConversaBastaoCeder`) entregue ao solicitante.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ConversaBastaoCeder {
+    pub request_uuid: String,
+    pub bancada_id: String,
+    pub conversa_uuid: String,
+    pub ok: bool,
+    pub nova_geracao: i64,
+    pub ultimo_seq_p1: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motivo: Option<String>,
+}
+
+/// Resposta de leitura pontual de anexo (`MensagemRpc::ConversaAnexoResp`) entregue ao solicitante.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ConversaAnexoResp {
+    pub request_uuid: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dados_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erro: Option<String>,
+}
+
+// ---------- Assinatura Ed25519 estrita de permissão remota ----------
+
+fn escrever_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u32).to_be_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+/// SHA-256 hex minúsculo do comando exibido no pedido de permissão.
+pub fn sha256_comando_hex(comando: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(comando.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Representação binária canônica coberta pela assinatura Ed25519 de uma aprovação remota de permissão.
+pub fn bytes_para_assinar_permissao(
+    request_uuid: &str,
+    conversa_uuid: &str,
+    evento: i64,
+    opcao: &str,
+    sha256_comando: &str,
+    expira_em: i64,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(
+        DOMINIO_ASSINATURA_PERMISSAO.len()
+            + 32
+            + request_uuid.len()
+            + conversa_uuid.len()
+            + opcao.len()
+            + sha256_comando.len(),
+    );
+    buf.extend_from_slice(DOMINIO_ASSINATURA_PERMISSAO);
+    escrever_str(&mut buf, request_uuid);
+    escrever_str(&mut buf, conversa_uuid);
+    buf.extend_from_slice(&evento.to_be_bytes());
+    escrever_str(&mut buf, opcao);
+    escrever_str(&mut buf, &sha256_comando.to_ascii_lowercase());
+    buf.extend_from_slice(&expira_em.to_be_bytes());
+    buf
+}
+
+/// Assina uma aprovação remota de permissão com a chave Ed25519 do dispositivo solicitante.
+pub fn assinar_permissao_remota(
+    chave: &SigningKey,
+    request_uuid: &str,
+    conversa_uuid: &str,
+    evento: i64,
+    opcao: &str,
+    sha256_comando: &str,
+    expira_em: i64,
+) -> AssinaturaPermissaoRemota {
+    let msg = bytes_para_assinar_permissao(
+        request_uuid,
+        conversa_uuid,
+        evento,
+        opcao,
+        sha256_comando,
+        expira_em,
+    );
+    let sig = chave.sign(&msg);
+    AssinaturaPermissaoRemota {
+        assinatura_ed25519: sig.to_bytes().to_vec(),
+    }
+}
+
+/// Verifica estritamente (`verify_strict`) a assinatura Ed25519 de uma aprovação remota de permissão.
+pub fn verificar_assinatura_permissao_remota(
+    par_pub_tls: &[u8; 32],
+    request_uuid: &str,
+    conversa_uuid: &str,
+    evento: i64,
+    opcao: &str,
+    sha256_comando: &str,
+    expira_em: i64,
+    assinatura: &AssinaturaPermissaoRemota,
+) -> Result<(), &'static str> {
+    if assinatura.assinatura_ed25519.len() != 64 {
+        return Err("assinatura Ed25519 com tamanho inválido");
+    }
+    let vk = VerifyingKey::from_bytes(par_pub_tls)
+        .map_err(|_| "chave pública Ed25519 do par inválida")?;
+    let sig = Signature::from_slice(&assinatura.assinatura_ed25519)
+        .map_err(|_| "bytes de assinatura Ed25519 inválidos")?;
+    let msg = bytes_para_assinar_permissao(
+        request_uuid,
+        conversa_uuid,
+        evento,
+        opcao,
+        sha256_comando,
+        expira_em,
+    );
+    vk.verify_strict(&msg, &sig)
+        .map_err(|_| "assinatura Ed25519 da permissão remota inválida")
+}
+
+// ---------- Motor de política anti-RCE puro e testável ----------
+
+/// Contexto autenticado (nunca confia no payload) para avaliação de política anti-RCE.
+#[derive(Clone, Debug)]
+pub struct ContextoPoliticaRpc<'a> {
+    /// Papel autenticado pela sessão mTLS + `catalogo_dono.db`.
+    pub papel_autenticado: PapelDispositivo,
+    /// Chave pública Ed25519 autenticada do par na conexão mTLS.
+    pub par_pub_tls: [u8; 32],
+    /// Kill-switch local (`preferencias.rede.controle_remoto_bloqueado`).
+    pub controle_remoto_bloqueado: bool,
+    /// Bancadas autorizadas para este par (relevante sobretudo para `Companion`).
+    pub bancadas_autorizadas: &'a [String],
+    /// Flag de opt-in estritamente local (`cfg.local.conversas_companion_permitidas`) na conversa alvo.
+    pub companion_permitido: bool,
+    /// Timestamp Unix atual (em segundos).
+    pub agora_unix: i64,
+    /// SHA-256 hex do comando real pendente no evento de permissão (quando aplicável).
+    pub sha256_comando_real: Option<&'a str>,
+    /// Tipo (`kind`) real da opção selecionada no evento de permissão (ex.: `"allow_once"`, `"allow_always"`).
+    pub tipo_opcao_permissao: Option<&'a str>,
+    /// `spec` da pergunta pendente (`tipo == "pergunta"` e `resposta == null`) no evento alvo (para `Responder`).
+    pub spec_pergunta_pendente: Option<&'a Value>,
+}
+
+/// Operação RPC submetida à avaliação de política anti-RCE.
+#[derive(Clone, Debug)]
+pub enum OperacaoPoliticaRpc<'a> {
+    Assinar {
+        bancada_id: &'a str,
+    },
+    Desassinar {
+        bancada_id: &'a str,
+    },
+    Cmd {
+        request_uuid: &'a str,
+        bancada_id: &'a str,
+        conversa_uuid: &'a str,
+        acao: &'a AcaoConversaRemota,
+        assinatura_permissao: Option<&'a AssinaturaPermissaoRemota>,
+    },
+    Anexo {
+        bancada_id: &'a str,
+    },
+    BastaoPedir {
+        bancada_id: &'a str,
+    },
+    HandoffTela {
+        bancada_id: &'a str,
+    },
+}
+
+/// Motivo estruturado de recusa pela política anti-RCE.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NegacaoPoliticaRpc {
+    pub codigo: &'static str,
+    pub motivo: String,
+}
+
+impl NegacaoPoliticaRpc {
+    fn nova(codigo: &'static str, motivo: impl Into<String>) -> Self {
+        Self {
+            codigo,
+            motivo: motivo.into(),
+        }
+    }
+}
+
+fn extrair_opcoes_literais_pergunta(p: &Value) -> Vec<&str> {
+    let Some(arr) = p.get("opcoes").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            item.as_str().or_else(|| {
+                ["rotulo", "valor", "texto", "label"]
+                    .into_iter()
+                    .find_map(|k| item.get(k).and_then(Value::as_str))
+            })
+        })
+        .collect()
+}
+
+fn validar_uma_pergunta_opcoes_literais(p: &Value, resp: &Value) -> Result<(), &'static str> {
+    let opcional = p.get("opcional").and_then(Value::as_bool).unwrap_or(false);
+    let vazia = resp.is_null() || resp.as_str().is_some_and(|s| s.trim().is_empty());
+    let opcoes = extrair_opcoes_literais_pergunta(p);
+
+    if opcoes.is_empty() {
+        if opcional && vazia {
+            return Ok(());
+        }
+        return Err("responder pergunta de texto livre pelo companion exige opt-in explícito");
+    }
+
+    if opcional && vazia {
+        return Ok(());
+    }
+
+    match resp {
+        Value::String(s) => {
+            if opcoes.iter().any(|o| *o == s.as_str()) {
+                Ok(())
+            } else {
+                Err("resposta fora das opções literais da pergunta exige opt-in explícito")
+            }
+        }
+        Value::Array(arr) => {
+            let multipla = p.get("multipla").and_then(Value::as_bool).unwrap_or(false);
+            if !multipla {
+                return Err("lista de respostas só é aceita em pergunta de múltipla escolha");
+            }
+            if arr.is_empty() {
+                return if opcional {
+                    Ok(())
+                } else {
+                    Err("selecione ao menos uma opção literal da pergunta")
+                };
+            }
+            for elem in arr {
+                let Some(s) = elem.as_str() else {
+                    return Err("opção de resposta inválida para pergunta de múltipla escolha");
+                };
+                if !opcoes.iter().any(|o| *o == s) {
+                    return Err("resposta fora das opções literais da pergunta exige opt-in explícito");
+                }
+            }
+            Ok(())
+        }
+        _ => Err("formato de resposta fora das opções literais da pergunta"),
+    }
+}
+
+/// Valida que a resposta a uma pergunta pendente contém **exclusivamente** escolhas literais
+/// pré-definidas na `spec` (jamais `observacoes` livres ou texto arbitrário).
+pub fn validar_resposta_somente_opcoes_spec(
+    spec: &Value,
+    valor: &Value,
+) -> Result<(), &'static str> {
+    let respostas = match valor {
+        Value::Object(m) => {
+            for chave in m.keys() {
+                if chave != "respostas" && chave != "observacoes" {
+                    return Err("campo desconhecido na resposta da pergunta");
+                }
+            }
+            if let Some(obs) = m.get("observacoes")
+                && !obs.is_null()
+            {
+                let obs_vazia = obs.as_str().is_some_and(|s| s.trim().is_empty());
+                if !obs_vazia {
+                    return Err("observações livres na resposta exigem opt-in explícito do companion");
+                }
+            }
+            m.get("respostas").unwrap_or(&Value::Null)
+        }
+        outro => outro,
+    };
+
+    if let Some(perguntas) = spec.get("perguntas").and_then(Value::as_array)
+        && !perguntas.is_empty()
+    {
+        let Some(arr) = respostas.as_array() else {
+            return Err("respostas para múltiplas perguntas devem vir em lista");
+        };
+        if arr.len() != perguntas.len() {
+            return Err("quantidade de respostas diverge da quantidade de perguntas");
+        }
+        for (p, r) in perguntas.iter().zip(arr.iter()) {
+            validar_uma_pergunta_opcoes_literais(p, r)?;
+        }
+        return Ok(());
+    }
+
+    validar_uma_pergunta_opcoes_literais(spec, respostas)
+}
+
+fn validar_caminho_relativo_bancada_rpc(caminho: &str) -> Result<(), &'static str> {
+    let Some(resto) = caminho
+        .strip_prefix("@bancada/")
+        .or_else(|| caminho.strip_prefix("@bancada\\"))
+    else {
+        return Err("caminho de referência fora de @bancada/");
+    };
+    if resto.is_empty()
+        || resto.contains('\0')
+        || resto.contains(':')
+        || resto.starts_with('/')
+        || resto.starts_with('\\')
+    {
+        return Err("caminho @bancada/ inválido em referência remota");
+    }
+    if resto.to_ascii_lowercase().contains("cofre.db") {
+        return Err("referência a cofre.db é estritamente proibida");
+    }
+    for seg in resto.split(['/', '\\']) {
+        if seg == ".." {
+            return Err("path traversal ('..') proibido em referência @bancada/");
+        }
+    }
+    Ok(())
+}
+
+/// Valida os caminhos presentes em `referencias` de [`AcaoConversaRemota::Enviar`] (M4 — anti-LFI):
+/// - `Companion`: aceita apenas URLs `http(s)://` ou caminhos `@bancada/...` sem traversal/`cofre.db`/`:`;
+///   qualquer caminho absoluto ou relativo fora de `@bancada/` é rejeitado.
+/// - `Par`: bloqueia path traversal (`..`), byte nulo, `cofre.db` e `:` em caminhos `@bancada/...`.
+pub fn validar_referencias_enviar_rpc(
+    papel: PapelDispositivo,
+    referencias: &[Value],
+) -> Result<(), NegacaoPoliticaRpc> {
+    for item in referencias {
+        let Some(caminho_raw) = item.get("caminho").and_then(Value::as_str) else {
+            continue;
+        };
+        let c = caminho_raw.trim();
+        if c.is_empty() {
+            continue;
+        }
+        if c.starts_with("http://") || c.starts_with("https://") {
+            continue;
+        }
+        if c.contains('\0')
+            || c.to_ascii_lowercase().starts_with("file:")
+            || c.to_ascii_lowercase().contains("cofre.db")
+            || crate::conversa::cross_os::contem_path_traversal(c)
+        {
+            return Err(NegacaoPoliticaRpc::nova(
+                "referencia_caminho_proibido",
+                "caminho de referência inválido ou com path traversal proibido",
+            ));
+        }
+
+        let eh_bancada = c == "@bancada" || c.starts_with("@bancada/") || c.starts_with("@bancada\\");
+        if eh_bancada {
+            if c == "@bancada" {
+                return Err(NegacaoPoliticaRpc::nova(
+                    "referencia_caminho_proibido",
+                    "referência deve apontar para um arquivo dentro de @bancada/",
+                ));
+            }
+            validar_caminho_relativo_bancada_rpc(c)
+                .map_err(|m| NegacaoPoliticaRpc::nova("referencia_caminho_proibido", m))?;
+        } else if papel == PapelDispositivo::Companion {
+            return Err(NegacaoPoliticaRpc::nova(
+                "referencia_caminho_proibido",
+                "companion só pode referenciar caminhos dentro de @bancada/",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Avalia estritamente a política anti-RCE para uma operação RPC recebida no `canal_urgente`.
+pub fn validar_politica_rpc(
+    ctx: &ContextoPoliticaRpc<'_>,
+    op: OperacaoPoliticaRpc<'_>,
+) -> Result<(), NegacaoPoliticaRpc> {
+    // 1. Librarian é estritamente Zero-Knowledge/armazenamento: jamais executa RPC de conversa.
+    if ctx.papel_autenticado == PapelDispositivo::Librarian {
+        return Err(NegacaoPoliticaRpc::nova(
+            "papel_nao_autorizado",
+            "dispositivo librarian não tem permissão para RPC de controle remoto",
+        ));
+    }
+
+    // 2. Kill-switch local bloqueia todos os RPCs mutantes/controle remoto (permite apenas Desassinar e HandoffTela passivo).
+    let bloqueavel_por_kill_switch = matches!(
+        op,
+        OperacaoPoliticaRpc::Cmd { .. }
+            | OperacaoPoliticaRpc::BastaoPedir { .. }
+            | OperacaoPoliticaRpc::Assinar { .. }
+            | OperacaoPoliticaRpc::Anexo { .. }
+    );
+    if ctx.controle_remoto_bloqueado && bloqueavel_por_kill_switch {
+        return Err(NegacaoPoliticaRpc::nova(
+            "controle_remoto_bloqueado",
+            "controle remoto bloqueado localmente nas configurações de rede",
+        ));
+    }
+
+    let bancada_id = match op {
+        OperacaoPoliticaRpc::Assinar { bancada_id }
+        | OperacaoPoliticaRpc::Desassinar { bancada_id }
+        | OperacaoPoliticaRpc::Cmd { bancada_id, .. }
+        | OperacaoPoliticaRpc::Anexo { bancada_id }
+        | OperacaoPoliticaRpc::BastaoPedir { bancada_id }
+        | OperacaoPoliticaRpc::HandoffTela { bancada_id } => bancada_id,
+    };
+
+    // 3. Regras específicas de Companion: escopo de bancadas autorizadas, sem Bastão, sem Trocar,
+    //    opt-in explícito para Enviar/Permissao e assinatura Ed25519 + hash + validade em Permissao.
+    if ctx.papel_autenticado == PapelDispositivo::Companion {
+        if !ctx.bancadas_autorizadas.iter().any(|b| b == bancada_id) {
+            return Err(NegacaoPoliticaRpc::nova(
+                "bancada_nao_autorizada",
+                format!("companion não está autorizado para a bancada '{bancada_id}'"),
+            ));
+        }
+
+        match op {
+            OperacaoPoliticaRpc::BastaoPedir { .. } => {
+                return Err(NegacaoPoliticaRpc::nova(
+                    "papel_nao_autorizado",
+                    "companion não pode assumir ou pedir o Bastão",
+                ));
+            }
+            OperacaoPoliticaRpc::Cmd {
+                request_uuid,
+                conversa_uuid,
+                acao,
+                assinatura_permissao,
+                ..
+            } => match acao {
+                AcaoConversaRemota::Trocar { .. } => {
+                    return Err(NegacaoPoliticaRpc::nova(
+                        "acao_nao_autorizada",
+                        "companion não tem permissão para trocar o agente da conversa",
+                    ));
+                }
+                AcaoConversaRemota::Parar => {}
+                AcaoConversaRemota::Responder { valor, .. } => {
+                    let Some(spec) = ctx.spec_pergunta_pendente else {
+                        return Err(NegacaoPoliticaRpc::nova(
+                            "pergunta_invalida",
+                            "não há pergunta pendente neste evento para responder",
+                        ));
+                    };
+                    if !ctx.companion_permitido {
+                        validar_resposta_somente_opcoes_spec(spec, valor)
+                            .map_err(|m| NegacaoPoliticaRpc::nova("companion_sem_opt_in", m))?;
+                    }
+                }
+                AcaoConversaRemota::Enviar { referencias, .. } => {
+                    if !ctx.companion_permitido {
+                        return Err(NegacaoPoliticaRpc::nova(
+                            "companion_sem_opt_in",
+                            "esta conversa não habilitou envio remoto pelo companion",
+                        ));
+                    }
+                    validar_referencias_enviar_rpc(PapelDispositivo::Companion, referencias)?;
+                }
+                AcaoConversaRemota::Permissao {
+                    evento,
+                    opcao,
+                    sha256_comando,
+                    expira_em,
+                } => {
+                    if !ctx.companion_permitido {
+                        return Err(NegacaoPoliticaRpc::nova(
+                            "companion_sem_opt_in",
+                            "esta conversa não habilitou aprovação de permissão pelo companion",
+                        ));
+                    }
+                    if !opcao_permissao_remota_permitida(opcao, ctx.tipo_opcao_permissao) {
+                        return Err(NegacaoPoliticaRpc::nova(
+                            "allow_always_proibido",
+                            "opção allow_always/sempre é estritamente proibida via controle remoto",
+                        ));
+                    }
+                    if *expira_em <= ctx.agora_unix {
+                        return Err(NegacaoPoliticaRpc::nova(
+                            "permissao_expirada",
+                            "aprovação remota de permissão expirou",
+                        ));
+                    }
+                    if *expira_em > ctx.agora_unix.saturating_add(MAX_TTL_PERMISSAO_COMPANION_SEGS)
+                    {
+                        return Err(NegacaoPoliticaRpc::nova(
+                            "permissao_expiracao_excessiva",
+                            "validade da aprovação remota de permissão excede o teto máximo de 5 minutos",
+                        ));
+                    }
+                    let Some(hash_real) = ctx.sha256_comando_real else {
+                        return Err(NegacaoPoliticaRpc::nova(
+                            "sha256_comando_divergente",
+                            "comando pendente indisponível para conferência de SHA-256",
+                        ));
+                    };
+                    if sha256_comando.len() != 64
+                        || !sha256_comando.eq_ignore_ascii_case(hash_real)
+                    {
+                        return Err(NegacaoPoliticaRpc::nova(
+                            "sha256_comando_divergente",
+                            "SHA-256 do comando não confere com o pedido de permissão pendente",
+                        ));
+                    }
+                    let Some(sig) = assinatura_permissao else {
+                        return Err(NegacaoPoliticaRpc::nova(
+                            "assinatura_permissao_invalida",
+                            "aprovação de permissão pelo companion exige assinatura Ed25519",
+                        ));
+                    };
+                    verificar_assinatura_permissao_remota(
+                        &ctx.par_pub_tls,
+                        request_uuid,
+                        conversa_uuid,
+                        *evento,
+                        opcao,
+                        sha256_comando,
+                        *expira_em,
+                        sig,
+                    )
+                    .map_err(|m| NegacaoPoliticaRpc::nova("assinatura_permissao_invalida", m))?;
+                }
+            },
+            OperacaoPoliticaRpc::Assinar { .. }
+            | OperacaoPoliticaRpc::Desassinar { .. }
+            | OperacaoPoliticaRpc::Anexo { .. }
+            | OperacaoPoliticaRpc::HandoffTela { .. } => {}
+        }
+        return Ok(());
+    }
+
+    // 4. Regras para `Par`: `allow_always` / `"sempre"` continua proibido para qualquer papel remoto
+    //    e referências `@bancada/` em `Enviar` não podem conter path traversal (`..`).
+    if let OperacaoPoliticaRpc::Cmd { acao, .. } = op {
+        match acao {
+            AcaoConversaRemota::Permissao { opcao, .. }
+                if !opcao_permissao_remota_permitida(opcao, ctx.tipo_opcao_permissao) =>
+            {
+                return Err(NegacaoPoliticaRpc::nova(
+                    "allow_always_proibido",
+                    "opção allow_always/sempre é estritamente proibida via controle remoto",
+                ));
+            }
+            AcaoConversaRemota::Enviar { referencias, .. } => {
+                validar_referencias_enviar_rpc(PapelDispositivo::Par, referencias)?;
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+// ---------- Validação estrita de leitura de anexo ----------
+
+fn validar_segmento_uuid(seg: &str) -> Result<(), String> {
+    let s = seg.trim();
+    if s.is_empty()
+        || s == "."
+        || s == ".."
+        || s.contains('/')
+        || s.contains('\\')
+        || s.contains(':')
+        || s.contains('\0')
+    {
+        return Err("conversa_uuid inválido".into());
+    }
+    Ok(())
+}
+
+/// Valida e resolve o caminho seguro de um anexo solicitado por `ConversaAnexoReq`.
+///
+/// Regras duras:
+/// - `caminho_relativo` deve ser relativo, sem `..`, sem `.`, sem `:`, sem `\0` e sem referenciar `cofre.db`;
+/// - nenhum componente do diretório base `<bancada>/conversas/<conversa_uuid>` até o arquivo final
+///   pode ser symlink;
+/// - o alvo deve existir, ser arquivo regular dentro de `<bancada>/conversas/<conversa_uuid>` e ter
+///   tamanho `<= MAX_BYTES_ANEXO_RPC` (2 MiB).
+pub fn validar_caminho_anexo_conversa(
+    bancada_dir: &Path,
+    conversa_uuid: &str,
+    caminho_relativo: &str,
+) -> Result<(PathBuf, String), String> {
+    validar_segmento_uuid(conversa_uuid)?;
+
+    let rel_str = caminho_relativo.trim();
+    if rel_str.is_empty()
+        || rel_str.contains('\0')
+        || rel_str.contains(':')
+        || rel_str.starts_with('/')
+        || rel_str.starts_with('\\')
+    {
+        return Err("caminho relativo de anexo inválido".into());
+    }
+    if rel_str.to_ascii_lowercase().contains("cofre.db") {
+        return Err("acesso a cofre.db é estritamente proibido".into());
+    }
+
+    let rel_norm = rel_str.replace('\\', "/");
+    let mut componentes: Vec<&str> = Vec::new();
+    for comp in Path::new(&rel_norm).components() {
+        match comp {
+            Component::Normal(os) => {
+                let s = os
+                    .to_str()
+                    .ok_or_else(|| "componente de caminho não-UTF-8".to_string())?;
+                if s.is_empty() || s == "." || s == ".." || s.eq_ignore_ascii_case("cofre.db") {
+                    return Err("componente de caminho proibido".into());
+                }
+                componentes.push(s);
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) | Component::CurDir => {
+                return Err("path traversal ou caminho absoluto proibido".into());
+            }
+        }
+    }
+    if componentes.is_empty() {
+        return Err("caminho relativo de anexo vazio".into());
+    }
+
+    let conversas_dir = bancada_dir.join("conversas");
+    let meta_convs = std::fs::symlink_metadata(&conversas_dir)
+        .map_err(|_| "pasta de conversas não encontrada".to_string())?;
+    if meta_convs.file_type().is_symlink() || !meta_convs.is_dir() {
+        return Err("pasta de conversas inválida".into());
+    }
+
+    let base = conversas_dir.join(conversa_uuid.trim());
+    let meta_base = std::fs::symlink_metadata(&base)
+        .map_err(|_| "pasta da conversa não encontrada".to_string())?;
+    if meta_base.file_type().is_symlink() || !meta_base.is_dir() {
+        return Err("pasta da conversa inválida ou symlink".into());
+    }
+
+    // Caminha componente por componente recusando qualquer symlink intermediário ou final.
+    let mut atual = base.clone();
+    for (idx, seg) in componentes.iter().enumerate() {
+        atual.push(seg);
+        let meta = std::fs::symlink_metadata(&atual)
+            .map_err(|_| "anexo não encontrado".to_string())?;
+        if meta.file_type().is_symlink() {
+            return Err("symlinks são estritamente proibidos em anexos remotos".into());
+        }
+        let eh_ultimo = idx + 1 == componentes.len();
+        if eh_ultimo {
+            if !meta.file_type().is_file() {
+                return Err("o alvo solicitado não é um arquivo regular".into());
+            }
+            if meta.len() > MAX_BYTES_ANEXO_RPC {
+                return Err(format!(
+                    "anexo excede o limite máximo de {} bytes",
+                    MAX_BYTES_ANEXO_RPC
+                ));
+            }
+        } else if !meta.file_type().is_dir() {
+            return Err("componente intermediário não é diretório".into());
+        }
+    }
+
+    let base_canon = base
+        .canonicalize()
+        .map_err(|e| format!("falha ao resolver pasta da conversa: {e}"))?;
+    let alvo_canon = atual
+        .canonicalize()
+        .map_err(|e| format!("falha ao resolver caminho do anexo: {e}"))?;
+    if !alvo_canon.starts_with(&base_canon) || alvo_canon == base_canon {
+        return Err("anexo escapa da pasta autorizada da conversa".into());
+    }
+
+    let mime = mime_guess::from_path(&alvo_canon)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_string();
+
+    Ok((alvo_canon, mime))
+}
+
+/// Valida e lê um anexo de conversa devolvendo `(mime, dados_b64)`.
+pub fn ler_anexo_conversa_seguro(
+    bancada_dir: &Path,
+    conversa_uuid: &str,
+    caminho_relativo: &str,
+) -> Result<(String, String), String> {
+    let (caminho, mime) = validar_caminho_anexo_conversa(bancada_dir, conversa_uuid, caminho_relativo)?;
+    let bytes = std::fs::read(&caminho).map_err(|e| format!("falha ao ler anexo: {e}"))?;
+    if bytes.len() as u64 > MAX_BYTES_ANEXO_RPC {
+        return Err(format!(
+            "anexo excede o limite máximo de {} bytes",
+            MAX_BYTES_ANEXO_RPC
+        ));
+    }
+    Ok((mime, BASE64_STD.encode(&bytes)))
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+    use crate::db;
+    use crate::sync::DeviceLocal;
+    use serde_json::json;
+
+    fn chave_teste(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn ctx_base<'a>(
+        papel: PapelDispositivo,
+        pub_key: [u8; 32],
+        bancadas: &'a [String],
+    ) -> ContextoPoliticaRpc<'a> {
+        ContextoPoliticaRpc {
+            papel_autenticado: papel,
+            par_pub_tls: pub_key,
+            controle_remoto_bloqueado: false,
+            bancadas_autorizadas: bancadas,
+            companion_permitido: false,
+            agora_unix: 1_700_000_000,
+            sha256_comando_real: None,
+            tipo_opcao_permissao: None,
+            spec_pergunta_pendente: None,
+        }
+    }
+
+    #[test]
+    fn idempotencia_request_uuid_retorna_resposta_cacheada_sem_reexecutar() {
+        let dev = DeviceLocal::para_teste("dev-rpc-idem", "linux");
+        let conn = db::abrir_em_memoria_com_device(&dev).unwrap();
+
+        let r1 = reservar_rpc_request(&conn, "req-1", "conv-u1", 3, "dev-b", "parar").unwrap();
+        assert_eq!(r1, ReservaRpcRequest::Reservado);
+
+        let resp_json = serde_json::to_string(&MensagemRpc::ConversaCmdResp {
+            request_uuid: "req-1".into(),
+            ok: true,
+            erro: None,
+            codigo: None,
+            duplicata: false,
+        })
+        .unwrap();
+        concluir_rpc_request(&conn, "req-1", true, Some(&resp_json)).unwrap();
+
+        // Segunda tentativa com o mesmo request_uuid devolve o registro existente cacheado
+        let r2 = reservar_rpc_request(&conn, "req-1", "conv-u1", 3, "dev-b", "parar").unwrap();
+        assert_eq!(
+            r2,
+            ReservaRpcRequest::Existente {
+                status: "concluido".into(),
+                resposta_json: Some(resp_json),
+            }
+        );
+
+        // Confirma que a tabela é estritamente local e gerou zero entradas em sync_ops
+        let ops: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sync_ops WHERE tabela = 'conversa_rpc_requests'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ops, 0);
+    }
+
+    #[test]
+    fn kill_switch_bloqueia_todos_os_rpcs_mutantes() {
+        let sk = chave_teste(11);
+        let pub_k = sk.verifying_key().to_bytes();
+        let bancs = vec!["banc-1".to_string()];
+        let mut ctx = ctx_base(PapelDispositivo::Par, pub_k, &bancs);
+        ctx.controle_remoto_bloqueado = true;
+
+        let cmd_enviar = AcaoConversaRemota::Enviar {
+            texto: "oi".into(),
+            anexos_uuids: vec![],
+            referencias: vec![],
+        };
+        let neg_cmd = validar_politica_rpc(
+            &ctx,
+            OperacaoPoliticaRpc::Cmd {
+                request_uuid: "r1",
+                bancada_id: "banc-1",
+                conversa_uuid: "c1",
+                acao: &cmd_enviar,
+                assinatura_permissao: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(neg_cmd.codigo, "controle_remoto_bloqueado");
+
+        let neg_bastao = validar_politica_rpc(
+            &ctx,
+            OperacaoPoliticaRpc::BastaoPedir {
+                bancada_id: "banc-1",
+            },
+        )
+        .unwrap_err();
+        assert_eq!(neg_bastao.codigo, "controle_remoto_bloqueado");
+
+        let neg_assinar = validar_politica_rpc(
+            &ctx,
+            OperacaoPoliticaRpc::Assinar {
+                bancada_id: "banc-1",
+            },
+        )
+        .unwrap_err();
+        assert_eq!(neg_assinar.codigo, "controle_remoto_bloqueado");
+
+        let neg_anexo = validar_politica_rpc(
+            &ctx,
+            OperacaoPoliticaRpc::Anexo {
+                bancada_id: "banc-1",
+            },
+        )
+        .unwrap_err();
+        assert_eq!(neg_anexo.codigo, "controle_remoto_bloqueado");
+    }
+
+    #[test]
+    fn librarian_bloqueado_em_todos_os_rpcs() {
+        let sk = chave_teste(22);
+        let pub_k = sk.verifying_key().to_bytes();
+        let bancs = vec!["banc-1".to_string()];
+        let ctx = ctx_base(PapelDispositivo::Librarian, pub_k, &bancs);
+
+        assert_eq!(
+            validar_politica_rpc(&ctx, OperacaoPoliticaRpc::Assinar { bancada_id: "banc-1" })
+                .unwrap_err()
+                .codigo,
+            "papel_nao_autorizado"
+        );
+        assert_eq!(
+            validar_politica_rpc(
+                &ctx,
+                OperacaoPoliticaRpc::Cmd {
+                    request_uuid: "r1",
+                    bancada_id: "banc-1",
+                    conversa_uuid: "c1",
+                    acao: &AcaoConversaRemota::Parar,
+                    assinatura_permissao: None,
+                },
+            )
+            .unwrap_err()
+            .codigo,
+            "papel_nao_autorizado"
+        );
+        assert_eq!(
+            validar_politica_rpc(&ctx, OperacaoPoliticaRpc::BastaoPedir { bancada_id: "banc-1" })
+                .unwrap_err()
+                .codigo,
+            "papel_nao_autorizado"
+        );
+        assert_eq!(
+            validar_politica_rpc(&ctx, OperacaoPoliticaRpc::Anexo { bancada_id: "banc-1" })
+                .unwrap_err()
+                .codigo,
+            "papel_nao_autorizado"
+        );
+        assert_eq!(
+            validar_politica_rpc(&ctx, OperacaoPoliticaRpc::HandoffTela { bancada_id: "banc-1" })
+                .unwrap_err()
+                .codigo,
+            "papel_nao_autorizado"
+        );
+    }
+
+    #[test]
+    fn companion_restricoes_e_assinatura_estrita() {
+        let sk = chave_teste(33);
+        let pub_k = sk.verifying_key().to_bytes();
+        let sk_outro = chave_teste(44);
+        let bancs = vec!["banc-ok".to_string()];
+        let mut ctx = ctx_base(PapelDispositivo::Companion, pub_k, &bancs);
+
+        // Bancada não autorizada
+        assert_eq!(
+            validar_politica_rpc(
+                &ctx,
+                OperacaoPoliticaRpc::Assinar {
+                    bancada_id: "banc-proibida",
+                },
+            )
+            .unwrap_err()
+            .codigo,
+            "bancada_nao_autorizada"
+        );
+
+        // Bastão proibido para Companion
+        assert_eq!(
+            validar_politica_rpc(&ctx, OperacaoPoliticaRpc::BastaoPedir { bancada_id: "banc-ok" })
+                .unwrap_err()
+                .codigo,
+            "papel_nao_autorizado"
+        );
+
+        // Trocar agente proibido para Companion
+        assert_eq!(
+            validar_politica_rpc(
+                &ctx,
+                OperacaoPoliticaRpc::Cmd {
+                    request_uuid: "r-trocar",
+                    bancada_id: "banc-ok",
+                    conversa_uuid: "c1",
+                    acao: &AcaoConversaRemota::Trocar {
+                        agente: "codex".into(),
+                    },
+                    assinatura_permissao: None,
+                },
+            )
+            .unwrap_err()
+            .codigo,
+            "acao_nao_autorizada"
+        );
+
+        // Responder e Parar funcionam sem opt-in
+        assert!(validar_politica_rpc(
+            &ctx,
+            OperacaoPoliticaRpc::Cmd {
+                request_uuid: "r-parar",
+                bancada_id: "banc-ok",
+                conversa_uuid: "c1",
+                acao: &AcaoConversaRemota::Parar,
+                assinatura_permissao: None,
+            },
+        )
+        .is_ok());
+
+        // Enviar sem opt-in -> bloqueado
+        let enviar = AcaoConversaRemota::Enviar {
+            texto: "olá".into(),
+            anexos_uuids: vec![],
+            referencias: vec![],
+        };
+        assert_eq!(
+            validar_politica_rpc(
+                &ctx,
+                OperacaoPoliticaRpc::Cmd {
+                    request_uuid: "r-env",
+                    bancada_id: "banc-ok",
+                    conversa_uuid: "c1",
+                    acao: &enviar,
+                    assinatura_permissao: None,
+                },
+            )
+            .unwrap_err()
+            .codigo,
+            "companion_sem_opt_in"
+        );
+
+        // Com opt-in -> Enviar liberado
+        ctx.companion_permitido = true;
+        assert!(validar_politica_rpc(
+            &ctx,
+            OperacaoPoliticaRpc::Cmd {
+                request_uuid: "r-env2",
+                bancada_id: "banc-ok",
+                conversa_uuid: "c1",
+                acao: &enviar,
+                assinatura_permissao: None,
+            },
+        )
+        .is_ok());
+
+        let cmd_real = "cargo test --quiet";
+        let hash_real = sha256_comando_hex(cmd_real);
+        let expira_ok = ctx.agora_unix + 120;
+        ctx.sha256_comando_real = Some(&hash_real);
+        ctx.tipo_opcao_permissao = Some("allow_once");
+
+        // Permissao com allow_always -> bloqueado
+        let acao_always = AcaoConversaRemota::Permissao {
+            evento: 5,
+            opcao: "allow_always".into(),
+            sha256_comando: hash_real.clone(),
+            expira_em: expira_ok,
+        };
+        let sig_always = assinar_permissao_remota(&sk, "r-p1", "c1", 5, "allow_always", &hash_real, expira_ok);
+        ctx.tipo_opcao_permissao = Some("allow_always");
+        assert_eq!(
+            validar_politica_rpc(
+                &ctx,
+                OperacaoPoliticaRpc::Cmd {
+                    request_uuid: "r-p1",
+                    bancada_id: "banc-ok",
+                    conversa_uuid: "c1",
+                    acao: &acao_always,
+                    assinatura_permissao: Some(&sig_always),
+                },
+            )
+            .unwrap_err()
+            .codigo,
+            "allow_always_proibido"
+        );
+
+        ctx.tipo_opcao_permissao = Some("allow_once");
+
+        // Permissao expirada -> bloqueada
+        let expira_velho = ctx.agora_unix - 1;
+        let acao_exp = AcaoConversaRemota::Permissao {
+            evento: 5,
+            opcao: "opt-1".into(),
+            sha256_comando: hash_real.clone(),
+            expira_em: expira_velho,
+        };
+        let sig_exp = assinar_permissao_remota(&sk, "r-p2", "c1", 5, "opt-1", &hash_real, expira_velho);
+        assert_eq!(
+            validar_politica_rpc(
+                &ctx,
+                OperacaoPoliticaRpc::Cmd {
+                    request_uuid: "r-p2",
+                    bancada_id: "banc-ok",
+                    conversa_uuid: "c1",
+                    acao: &acao_exp,
+                    assinatura_permissao: Some(&sig_exp),
+                },
+            )
+            .unwrap_err()
+            .codigo,
+            "permissao_expirada"
+        );
+
+        // Permissao com hash divergente -> bloqueada
+        let hash_errado = sha256_comando_hex("rm -rf /");
+        let acao_hash = AcaoConversaRemota::Permissao {
+            evento: 5,
+            opcao: "opt-1".into(),
+            sha256_comando: hash_errado.clone(),
+            expira_em: expira_ok,
+        };
+        let sig_hash = assinar_permissao_remota(&sk, "r-p3", "c1", 5, "opt-1", &hash_errado, expira_ok);
+        assert_eq!(
+            validar_politica_rpc(
+                &ctx,
+                OperacaoPoliticaRpc::Cmd {
+                    request_uuid: "r-p3",
+                    bancada_id: "banc-ok",
+                    conversa_uuid: "c1",
+                    acao: &acao_hash,
+                    assinatura_permissao: Some(&sig_hash),
+                },
+            )
+            .unwrap_err()
+            .codigo,
+            "sha256_comando_divergente"
+        );
+
+        // Permissao com assinatura de outra chave -> bloqueada
+        let acao_ok = AcaoConversaRemota::Permissao {
+            evento: 5,
+            opcao: "opt-1".into(),
+            sha256_comando: hash_real.clone(),
+            expira_em: expira_ok,
+        };
+        let sig_falsa = assinar_permissao_remota(&sk_outro, "r-p4", "c1", 5, "opt-1", &hash_real, expira_ok);
+        assert_eq!(
+            validar_politica_rpc(
+                &ctx,
+                OperacaoPoliticaRpc::Cmd {
+                    request_uuid: "r-p4",
+                    bancada_id: "banc-ok",
+                    conversa_uuid: "c1",
+                    acao: &acao_ok,
+                    assinatura_permissao: Some(&sig_falsa),
+                },
+            )
+            .unwrap_err()
+            .codigo,
+            "assinatura_permissao_invalida"
+        );
+
+        // Permissao válida (opt-in + allow_once + hash real + não expirada + assinatura Ed25519 válida) -> OK!
+        let sig_valida = assinar_permissao_remota(&sk, "r-p5", "c1", 5, "opt-1", &hash_real, expira_ok);
+        assert!(validar_politica_rpc(
+            &ctx,
+            OperacaoPoliticaRpc::Cmd {
+                request_uuid: "r-p5",
+                bancada_id: "banc-ok",
+                conversa_uuid: "c1",
+                acao: &acao_ok,
+                assinatura_permissao: Some(&sig_valida),
+            },
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn par_bloqueado_em_allow_always_e_anexo_bloqueia_traversal_cofre_e_symlink() {
+        let sk = chave_teste(55);
+        let pub_k = sk.verifying_key().to_bytes();
+        let bancs = vec!["banc-1".to_string()];
+        let mut ctx = ctx_base(PapelDispositivo::Par, pub_k, &bancs);
+        ctx.tipo_opcao_permissao = Some("allow_always");
+
+        let acao = AcaoConversaRemota::Permissao {
+            evento: 2,
+            opcao: "allow_always".into(),
+            sha256_comando: sha256_comando_hex("ls"),
+            expira_em: ctx.agora_unix + 60,
+        };
+        assert_eq!(
+            validar_politica_rpc(
+                &ctx,
+                OperacaoPoliticaRpc::Cmd {
+                    request_uuid: "r-par-always",
+                    bancada_id: "banc-1",
+                    conversa_uuid: "c1",
+                    acao: &acao,
+                    assinatura_permissao: None,
+                },
+            )
+            .unwrap_err()
+            .codigo,
+            "allow_always_proibido"
+        );
+
+        // Testes de anexo seguro em pasta temporária
+        let dir = std::env::temp_dir().join(format!("atelier-rpc-anexo-{}", uuid::Uuid::new_v4()));
+        let conv_dir = dir.join("conversas").join("conv-uuid-1").join("anexos");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        std::fs::write(dir.join("cofre.db"), b"segredo").unwrap();
+        std::fs::write(conv_dir.join("ok.txt"), b"conteudo valido").unwrap();
+        std::fs::write(conv_dir.join("grande.bin"), vec![0u8; (MAX_BYTES_ANEXO_RPC as usize) + 1]).unwrap();
+
+        // Arquivo válido funciona
+        let (mime, b64) = ler_anexo_conversa_seguro(&dir, "conv-uuid-1", "anexos/ok.txt").unwrap();
+        assert!(mime.contains("text/plain"));
+        assert_eq!(BASE64_STD.decode(b64).unwrap(), b"conteudo valido");
+
+        // Path traversal para ../cofre.db e ../../cofre.db bloqueados
+        assert!(validar_caminho_anexo_conversa(&dir, "conv-uuid-1", "../../cofre.db").is_err());
+        assert!(validar_caminho_anexo_conversa(&dir, "conv-uuid-1", "../cofre.db").is_err());
+        assert!(validar_caminho_anexo_conversa(&dir, "conv-uuid-1", "cofre.db").is_err());
+        assert!(validar_caminho_anexo_conversa(&dir, "conv-uuid-1", "/etc/passwd").is_err());
+        assert!(validar_caminho_anexo_conversa(&dir, "conv-uuid-1", "anexos/grande.bin").is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_arq = conv_dir.join("link.txt");
+            symlink(dir.join("cofre.db"), &link_arq).unwrap();
+            assert!(
+                validar_caminho_anexo_conversa(&dir, "conv-uuid-1", "anexos/link.txt").is_err(),
+                "symlink para arquivo externo deve ser bloqueado"
+            );
+            let link_dir = dir.join("conversas").join("conv-uuid-1").join("atalho");
+            symlink(&dir, &link_dir).unwrap();
+            assert!(
+                validar_caminho_anexo_conversa(&dir, "conv-uuid-1", "atalho/cofre.db").is_err(),
+                "symlink intermediário deve ser bloqueado"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serializacao_rpc_usa_base64_e_quadro_urgente_disjunto() {
+        let sk = chave_teste(77);
+        let sig = assinar_permissao_remota(&sk, "r1", "c1", 1, "allow_once", &sha256_comando_hex("echo hi"), 2000);
+        let msg = MensagemRpc::ConversaCmd {
+            request_uuid: "r1".into(),
+            bancada_id: "b1".into(),
+            conversa_uuid: "c1".into(),
+            geracao_esperada: 1,
+            acao: AcaoConversaRemota::Permissao {
+                evento: 1,
+                opcao: "allow_once".into(),
+                sha256_comando: sha256_comando_hex("echo hi"),
+                expira_em: 2000,
+            },
+            assinatura_permissao: Some(sig.clone()),
+        };
+        let v: Value = serde_json::to_value(&msg).unwrap();
+        assert_eq!(v["tipo"], json!("conversa_cmd"));
+        assert!(
+            v["assinatura_permissao"]["assinatura_ed25519"].is_string(),
+            "assinatura Ed25519 deve serializar em Base64 string"
+        );
+        let back: MensagemRpc = serde_json::from_value(v).unwrap();
+        assert_eq!(back, msg);
+    }
+
+    #[test]
+    fn companion_responder_sem_optin_bloqueia_texto_livre_e_observacoes_mas_aceita_opcoes_literais() {
+        let sk = chave_teste(88);
+        let pub_k = sk.verifying_key().to_bytes();
+        let bancs = vec!["banc-ok".to_string()];
+        let mut ctx = ctx_base(PapelDispositivo::Companion, pub_k, &bancs);
+
+        let spec_opcoes = json!({
+            "pergunta": "Qual ambiente?",
+            "opcoes": ["Dev", "Prod"],
+            "multipla": false,
+            "livre": true
+        });
+
+        // 1. Sem pergunta pendente (ex.: evento de permissão ou inexistente) -> `pergunta_invalida`
+        let err_sem_spec = validar_politica_rpc(
+            &ctx,
+            OperacaoPoliticaRpc::Cmd {
+                request_uuid: "r-resp-0",
+                bancada_id: "banc-ok",
+                conversa_uuid: "c1",
+                acao: &AcaoConversaRemota::Responder {
+                    evento: 0,
+                    valor: json!({ "observacoes": "rode X" }),
+                },
+                assinatura_permissao: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_sem_spec.codigo, "pergunta_invalida");
+
+        // 2. Com pergunta pendente mas sem opt-in: `observacoes` livres bloqueadas
+        ctx.spec_pergunta_pendente = Some(&spec_opcoes);
+        let err_obs = validar_politica_rpc(
+            &ctx,
+            OperacaoPoliticaRpc::Cmd {
+                request_uuid: "r-resp-1",
+                bancada_id: "banc-ok",
+                conversa_uuid: "c1",
+                acao: &AcaoConversaRemota::Responder {
+                    evento: 0,
+                    valor: json!({ "respostas": "Dev", "observacoes": "rode rm -rf /" }),
+                },
+                assinatura_permissao: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_obs.codigo, "companion_sem_opt_in");
+
+        // 3. Sem opt-in: valor fora das opções literais bloqueado
+        let err_fora = validar_politica_rpc(
+            &ctx,
+            OperacaoPoliticaRpc::Cmd {
+                request_uuid: "r-resp-2",
+                bancada_id: "banc-ok",
+                conversa_uuid: "c1",
+                acao: &AcaoConversaRemota::Responder {
+                    evento: 0,
+                    valor: json!("Execute comando arbitrario"),
+                },
+                assinatura_permissao: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_fora.codigo, "companion_sem_opt_in");
+
+        // 4. Sem opt-in: escolha literal exata das opções da spec é aceita!
+        assert!(validar_politica_rpc(
+            &ctx,
+            OperacaoPoliticaRpc::Cmd {
+                request_uuid: "r-resp-3",
+                bancada_id: "banc-ok",
+                conversa_uuid: "c1",
+                acao: &AcaoConversaRemota::Responder {
+                    evento: 0,
+                    valor: json!("Dev"),
+                },
+                assinatura_permissao: None,
+            },
+        )
+        .is_ok());
+
+        // 5. Com opt-in: observacoes livres passam na política (o Ator ainda exige tipo==pergunta && resposta==null)
+        ctx.companion_permitido = true;
+        assert!(validar_politica_rpc(
+            &ctx,
+            OperacaoPoliticaRpc::Cmd {
+                request_uuid: "r-resp-4",
+                bancada_id: "banc-ok",
+                conversa_uuid: "c1",
+                acao: &AcaoConversaRemota::Responder {
+                    evento: 0,
+                    valor: json!({ "respostas": "Prod", "observacoes": "pode seguir" }),
+                },
+                assinatura_permissao: None,
+            },
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn enviar_bloqueia_lfi_em_referencias_de_companion_e_traversal_de_par() {
+        let sk = chave_teste(99);
+        let pub_k = sk.verifying_key().to_bytes();
+        let bancs = vec!["banc-ok".to_string()];
+
+        // Companion COM opt-in tentando LFI via caminho absoluto / Windows / traversal
+        let mut ctx_comp = ctx_base(PapelDispositivo::Companion, pub_k, &bancs);
+        ctx_comp.companion_permitido = true;
+
+        for ruim in [
+            "/etc/passwd",
+            r"C:\Users\paulo\.ssh\id_ed25519",
+            "@bancada/../../etc/passwd",
+            "@bancada/cofre.db",
+            "file:///etc/passwd",
+            "relativo/fora.png",
+        ] {
+            let acao = AcaoConversaRemota::Enviar {
+                texto: "veja".into(),
+                anexos_uuids: vec![],
+                referencias: vec![json!({ "tipo": "imagem", "caminho": ruim })],
+            };
+            let err = validar_politica_rpc(
+                &ctx_comp,
+                OperacaoPoliticaRpc::Cmd {
+                    request_uuid: "r-lfi",
+                    bancada_id: "banc-ok",
+                    conversa_uuid: "c1",
+                    acao: &acao,
+                    assinatura_permissao: None,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.codigo, "referencia_caminho_proibido", "caminho '{ruim}' deve ser bloqueado");
+        }
+
+        // Companion com caminho legítimo dentro de @bancada/ ou URL https -> permitido
+        let acao_ok = AcaoConversaRemota::Enviar {
+            texto: "veja".into(),
+            anexos_uuids: vec![],
+            referencias: vec![
+                json!({ "tipo": "imagem", "caminho": "@bancada/conversas/c1/foto.png" }),
+                json!({ "tipo": "imagem", "caminho": "https://exemplo.com/img.png" }),
+            ],
+        };
+        assert!(validar_politica_rpc(
+            &ctx_comp,
+            OperacaoPoliticaRpc::Cmd {
+                request_uuid: "r-lfi-ok",
+                bancada_id: "banc-ok",
+                conversa_uuid: "c1",
+                acao: &acao_ok,
+                assinatura_permissao: None,
+            },
+        )
+        .is_ok());
+
+        // Par com path traversal em @bancada/.. -> bloqueado
+        let ctx_par = ctx_base(PapelDispositivo::Par, pub_k, &bancs);
+        let acao_par_trav = AcaoConversaRemota::Enviar {
+            texto: "veja".into(),
+            anexos_uuids: vec![],
+            referencias: vec![json!({ "tipo": "imagem", "caminho": "@bancada/../segredo.png" })],
+        };
+        assert_eq!(
+            validar_politica_rpc(
+                &ctx_par,
+                OperacaoPoliticaRpc::Cmd {
+                    request_uuid: "r-par-trav",
+                    bancada_id: "banc-ok",
+                    conversa_uuid: "c1",
+                    acao: &acao_par_trav,
+                    assinatura_permissao: None,
+                },
+            )
+            .unwrap_err()
+            .codigo,
+            "referencia_caminho_proibido"
+        );
+    }
+
+    #[test]
+    fn companion_permissao_rejeita_expiracao_acima_de_5_minutos_e_aceita_no_teto() {
+        let sk = chave_teste(91);
+        let pub_k = sk.verifying_key().to_bytes();
+        let bancs = vec!["banc-ok".to_string()];
+        let hash_real = sha256_comando_hex("cargo check");
+        let mut ctx = ctx_base(PapelDispositivo::Companion, pub_k, &bancs);
+        ctx.companion_permitido = true;
+        ctx.sha256_comando_real = Some(&hash_real);
+        ctx.tipo_opcao_permissao = Some("allow_once");
+
+        // 301s no futuro -> rejeitado
+        let exp_excessivo = ctx.agora_unix + MAX_TTL_PERMISSAO_COMPANION_SEGS + 1;
+        let acao_exc = AcaoConversaRemota::Permissao {
+            evento: 3,
+            opcao: "opt-1".into(),
+            sha256_comando: hash_real.clone(),
+            expira_em: exp_excessivo,
+        };
+        let sig_exc =
+            assinar_permissao_remota(&sk, "r-ttl-exc", "c1", 3, "opt-1", &hash_real, exp_excessivo);
+        assert_eq!(
+            validar_politica_rpc(
+                &ctx,
+                OperacaoPoliticaRpc::Cmd {
+                    request_uuid: "r-ttl-exc",
+                    bancada_id: "banc-ok",
+                    conversa_uuid: "c1",
+                    acao: &acao_exc,
+                    assinatura_permissao: Some(&sig_exc),
+                },
+            )
+            .unwrap_err()
+            .codigo,
+            "permissao_expiracao_excessiva"
+        );
+
+        // Exatamente 300s no futuro -> aceito
+        let exp_teto = ctx.agora_unix + MAX_TTL_PERMISSAO_COMPANION_SEGS;
+        let acao_ok = AcaoConversaRemota::Permissao {
+            evento: 3,
+            opcao: "opt-1".into(),
+            sha256_comando: hash_real.clone(),
+            expira_em: exp_teto,
+        };
+        let sig_ok =
+            assinar_permissao_remota(&sk, "r-ttl-ok", "c1", 3, "opt-1", &hash_real, exp_teto);
+        assert!(validar_politica_rpc(
+            &ctx,
+            OperacaoPoliticaRpc::Cmd {
+                request_uuid: "r-ttl-ok",
+                bancada_id: "banc-ok",
+                conversa_uuid: "c1",
+                acao: &acao_ok,
+                assinatura_permissao: Some(&sig_ok),
+            },
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn conversa_rpc_requests_detecta_conflito_reassume_pendente_antigo_e_limpa_24h() {
+        let dev = DeviceLocal::para_teste("dev-rpc-hard", "linux");
+        let conn = db::abrir_em_memoria_com_device(&dev).unwrap();
+
+        // 1. Conflito de request_uuid para outra conversa ou outra ação
+        assert_eq!(
+            reservar_rpc_request(&conn, "req-conf", "conv-1", 1, "dev-b", "parar").unwrap(),
+            ReservaRpcRequest::Reservado
+        );
+        concluir_rpc_request(&conn, "req-conf", true, Some(r#"{"ok":true}"#)).unwrap();
+
+        assert_eq!(
+            reservar_rpc_request(&conn, "req-conf", "conv-2", 1, "dev-b", "parar").unwrap(),
+            ReservaRpcRequest::Conflito
+        );
+        assert_eq!(
+            reservar_rpc_request(&conn, "req-conf", "conv-1", 1, "dev-b", "enviar").unwrap(),
+            ReservaRpcRequest::Conflito
+        );
+
+        // 2. Registro preso em 'pendente' há > 60s permite reassumir e reexecutar
+        assert_eq!(
+            reservar_rpc_request(&conn, "req-stale", "conv-1", 1, "dev-b", "parar").unwrap(),
+            ReservaRpcRequest::Reservado
+        );
+        // Enquanto recente (<= 60s), devolve Existente { status: "pendente" }
+        assert!(matches!(
+            reservar_rpc_request(&conn, "req-stale", "conv-1", 1, "dev-b", "parar").unwrap(),
+            ReservaRpcRequest::Existente { ref status, .. } if status == "pendente"
+        ));
+        let velho_2min = (chrono::Utc::now() - chrono::Duration::seconds(120)).to_rfc3339();
+        conn.execute(
+            "UPDATE conversa_rpc_requests SET criado_em = ?1 WHERE request_uuid = 'req-stale'",
+            [&velho_2min],
+        )
+        .unwrap();
+        assert_eq!(
+            reservar_rpc_request(&conn, "req-stale", "conv-1", 2, "dev-b", "parar").unwrap(),
+            ReservaRpcRequest::Reservado
+        );
+
+        // 3. Limpeza oportunista de registros concluídos com mais de 24h
+        let velho_25h = (chrono::Utc::now() - chrono::Duration::hours(25)).to_rfc3339();
+        conn.execute(
+            "UPDATE conversa_rpc_requests SET criado_em = ?1 WHERE request_uuid = 'req-conf'",
+            [&velho_25h],
+        )
+        .unwrap();
+        assert_eq!(
+            reservar_rpc_request(&conn, "req-gatilho", "conv-1", 2, "dev-b", "parar").unwrap(),
+            ReservaRpcRequest::Reservado
+        );
+        let existe_antigo: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM conversa_rpc_requests WHERE request_uuid = 'req-conf'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            existe_antigo, 0,
+            "registro concluído há mais de 24h deve ser removido oportunisticamente"
+        );
+    }
+}

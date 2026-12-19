@@ -152,6 +152,11 @@ async fn sessao(socket: WebSocket, num: Option<u64>, banc: Option<String>, agent
         _ => sh,
     };
     let mut cmd = CommandBuilder::new(&sh);
+    #[cfg(windows)]
+    {
+        let (k, v) = crate::conversa::cross_os::env_hardening_windows();
+        cmd.env(k, v);
+    }
     // rodando de um AppImage: o shell não herda as bibliotecas e caminhos da imagem (ver sistema::ajustes_de_ambiente)
     for (k, v) in crate::sistema::ajustes_de_ambiente() {
         match v {
@@ -160,16 +165,21 @@ async fn sessao(socket: WebSocket, num: Option<u64>, banc: Option<String>, agent
         }
     }
     let nome_sh = std::path::Path::new(&sh).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let utf8_ps = crate::conversa::cross_os::comando_utf8_powershell();
     if let Some((a, args)) = &agente {
         let linha = linha_do_agente(&a.to_string_lossy(), args, windows);
         if windows {
-            cmd.args(["-NoLogo", "-NoExit", "-Command", &format!("& {linha}")]);
+            cmd.args(["-NoLogo", "-NoExit", "-Command", &format!("{utf8_ps}; & {linha}")]);
         } else {
             // roda o agente e, quando ele sair, fica no shell
             cmd.args(["-lc", &format!("{linha}; exec {sh}")]);
         }
     } else if nome_sh == "pwsh" || nome_sh == "powershell" {
-        cmd.arg("-NoLogo");
+        if windows {
+            cmd.args(["-NoLogo", "-NoExit", "-Command", utf8_ps]);
+        } else {
+            cmd.arg("-NoLogo");
+        }
     } else if nome_sh == "bash" && windows {
         cmd.args(["--login", "-i"]);
     } else if !windows && escolhido.is_none() {

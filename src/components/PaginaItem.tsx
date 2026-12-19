@@ -2,7 +2,8 @@ import { Estrela } from "./Estrela";
 import { novoSegredo, SegredosDoDocumento } from "./Cofre";
 import { copiarLink, linkDoc } from "../links";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { Link2, Bot, Check, ChevronDown, ChevronRight, Copy, FileDown, KeyRound, LayoutDashboard, PanelRight, FolderOpen, FolderPlus, History, Layers, Pencil, RotateCcw, Send, Trash2, X } from "lucide-react";
+import { AlertTriangle, Link2, Bot, Check, ChevronDown, ChevronRight, Copy, FileDown, KeyRound, LayoutDashboard, PanelRight, FolderOpen, FolderPlus, History, Layers, Pencil, RotateCcw, Send, Trash2, X } from "lucide-react";
+import "../redeEstilos.css";
 import { abrirWorkspace } from "./Workspaces";
 import { api, Esquema, Item, Nota, Propriedade, propsDoTipo, Valor } from "../api";
 import { avisar, falhou, guardar, ler, lerBase64, Rota } from "../ui";
@@ -364,6 +365,25 @@ export function PaginaItem({
             <button className="btn" onClick={() => setHistorico({ alvo: "item", id: item.id, atual: item.corpo ?? "" })} title="Versões anteriores do texto">
               <History size={14} /> Histórico
             </button>
+            {(item.conflitos_count ?? 0) > 0 && (
+              <button
+                type="button"
+                className="btn btn-conflito"
+                title="Há edição concorrente salva no histórico de versões. Clique para revisar."
+                onClick={() => {
+                  const notasConf = (item.notas ?? []).filter((n) => n.tem_conflito);
+                  if ((item.conflitos_corpo ?? 0) > 0 || notasConf.length === 0) {
+                    setHistorico({ alvo: "item", id: item.id, atual: item.corpo ?? "" });
+                  } else {
+                    const n = notasConf[0];
+                    setHistorico({ alvo: "nota", id: n.id, atual: n.texto });
+                  }
+                }}
+              >
+                <AlertTriangle size={14} />
+                {(item.conflitos_count ?? 0) > 1 ? `Conflito salvo (${item.conflitos_count})` : "Conflito salvo"}
+              </button>
+            )}
             <button className="btn" onClick={duplicar} title="Cria uma cópia com o mesmo tipo, propriedades e texto">
               <Copy size={14} /> Duplicar
             </button>
@@ -636,7 +656,7 @@ function NotaLinha({ nota, ir, aoMudar, aoHistorico }: { nota: Nota; ir: (r: Rot
   return (
     <div className="nota" onContextMenu={editando ? undefined : menuDe(() => [
       { rotulo: "Editar", icone: <Pencil size={14} />, ao: editar },
-      !!nota.editado_em && { rotulo: "Ver versões anteriores", icone: <History size={14} />, ao: aoHistorico },
+      (!!nota.editado_em || !!nota.tem_conflito) && { rotulo: "Ver versões anteriores", icone: <History size={14} />, ao: aoHistorico },
       { rotulo: "Mover para a lixeira", icone: <Trash2 size={14} />, perigo: true, confirmar: "Clique de novo: vai para a lixeira", ao: paraLixeira },
     ])}>
       <span className={`nota-ponto${agente ? " claude" : ""}`} />
@@ -646,6 +666,16 @@ function NotaLinha({ nota, ir, aoMudar, aoHistorico }: { nota: Nota; ir: (r: Rot
           <span className="quando" title={nota.criado_em}>{dataHora(nota.criado_em)}</span>
           {nota.editado_em && (
             <button className="quando editada" title="Ver versões anteriores" onClick={aoHistorico}>· editada {dataHora(nota.editado_em)}</button>
+          )}
+          {nota.tem_conflito && (
+            <button
+              type="button"
+              className="nota-conflito-selo"
+              title="Há uma versão em conflito salva para esta nota. Clique para revisar."
+              onClick={aoHistorico}
+            >
+              ⚠ Conflito
+            </button>
           )}
           {!editando && (
             <span className="nota-acoes">

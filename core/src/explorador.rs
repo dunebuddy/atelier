@@ -12,8 +12,9 @@ use axum::{
     Json,
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 
 /// Garante que `caminho` está dentro de `raiz` (os dois canônicos). Devolve o caminho canônico. As exceções são o
 /// arquivo de pedidos ao atelier (`~/atelier/pedidos-ao-atelier.md`) e o `config.toml` (`~/atelier/config.toml`),
@@ -27,6 +28,104 @@ pub fn dentro(raiz: &Path, caminho: &Path) -> Result<PathBuf, Erro> {
         return Err(Erro::Invalido("fora da bancada: o explorador só mostra arquivos da bancada aberta".into()));
     }
     Ok(sem_prefixo(c))
+}
+
+/// Garante que `caminho` (existente ou virtual no manifesto) permanece dentro de `raiz`:
+/// canonicaliza `raiz` e o maior ancestral existente em disco, validando que não existem
+/// segmentos `..`, bytes `\0` nem symlinks no trecho existente (rejeitando escapar de `raiz`).
+pub fn dentro_virtual(raiz: &Path, caminho: &Path) -> Result<PathBuf, Erro> {
+    let raiz_canon = raiz
+        .canonicalize()
+        .map_err(|e| Erro::Invalido(format!("bancada inacessível: {e}")))?;
+    let raiz_limpo = sem_prefixo(raiz_canon.clone());
+
+    if caminho.to_string_lossy().as_bytes().contains(&0) {
+        return Err(Erro::Invalido("caminho contém byte nulo".into()));
+    }
+    if caminho
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(Erro::Invalido(
+            "fora da bancada: '..' não é permitido no caminho".into(),
+        ));
+    }
+
+    let alvo = if caminho.is_absolute() {
+        caminho.to_path_buf()
+    } else {
+        raiz_limpo.join(caminho)
+    };
+
+    // Encontra o maior ancestral existente em disco e coleta os segmentos virtuais restantes.
+    let mut atual = alvo.clone();
+    let mut resto: Vec<OsString> = Vec::new();
+    while std::fs::symlink_metadata(&atual).is_err() {
+        let Some(nome) = atual.file_name() else {
+            return Err(Erro::Invalido(
+                "fora da bancada: o explorador só mostra arquivos da bancada aberta".into(),
+            ));
+        };
+        let Some(pai) = atual.parent() else {
+            return Err(Erro::Invalido(
+                "fora da bancada: o explorador só mostra arquivos da bancada aberta".into(),
+            ));
+        };
+        let nome_s = nome.to_string_lossy();
+        if nome_s.as_bytes().contains(&0) || nome_s == ".." {
+            return Err(Erro::Invalido("segmento de caminho inválido".into()));
+        }
+        if nome_s != "." {
+            resto.push(nome.to_os_string());
+        }
+        atual = pai.to_path_buf();
+    }
+    resto.reverse();
+
+    // O ancestral existente não pode ser symlink nem conter symlinks intermediários dentro da bancada.
+    let meta = std::fs::symlink_metadata(&atual)
+        .map_err(|e| Erro::Invalido(format!("caminho inacessível: {e}")))?;
+    if meta.file_type().is_symlink() {
+        return Err(Erro::Invalido("symlink não permitido no explorador".into()));
+    }
+    if let Ok(rel_exist) = atual
+        .strip_prefix(raiz)
+        .or_else(|_| atual.strip_prefix(&raiz_limpo))
+        .or_else(|_| atual.strip_prefix(&raiz_canon))
+    {
+        let mut cursor = raiz_canon.clone();
+        for comp in rel_exist.components() {
+            if let Component::Normal(seg) = comp {
+                cursor.push(seg);
+                let m = std::fs::symlink_metadata(&cursor)
+                    .map_err(|e| Erro::Invalido(format!("caminho inacessível: {e}")))?;
+                if m.file_type().is_symlink() {
+                    return Err(Erro::Invalido("symlink não permitido no explorador".into()));
+                }
+            }
+        }
+    }
+
+    let atual_canon = atual
+        .canonicalize()
+        .map_err(|e| Erro::Invalido(format!("caminho inacessível: {e}")))?;
+    let atual_limpo = sem_prefixo(atual_canon);
+    if !atual_limpo.starts_with(&raiz_limpo) {
+        return Err(Erro::Invalido(
+            "fora da bancada: o explorador só mostra arquivos da bancada aberta".into(),
+        ));
+    }
+
+    let mut final_path = atual_limpo;
+    for seg in resto {
+        final_path.push(seg);
+    }
+    if !final_path.starts_with(&raiz_limpo) {
+        return Err(Erro::Invalido(
+            "fora da bancada: o explorador só mostra arquivos da bancada aberta".into(),
+        ));
+    }
+    Ok(final_path)
 }
 
 /// No Windows, `canonicalize` devolve `\\?\C:\...`; a tela compara com o caminho comum (a trilha do explorador, a
@@ -68,65 +167,544 @@ pub fn espécie(nome: &str) -> &'static str {
     }
 }
 
-/// `GET /api/explorar?caminho=<pasta>` → entradas (pastas primeiro).
-pub async fn explorar(State(b): State<Banco>, Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>, Erro> {
-    let raiz = raiz(&b)?;
-    let dir = dentro(&raiz, &caminho_de(&q)?)?;
-    if !dir.is_dir() {
+fn eh_oculto_no_explorador(nome: &str) -> bool {
+    if nome.ends_with(crate::comentarios::SUFIXO) {
+        return true;
+    }
+    let low = nome.to_ascii_lowercase();
+    low == crate::sync::arquivos::PASTA_VERSOES_CONFLITO
+        || low == crate::sync::arquivos::PASTA_STAGING_LOCAL
+        || low.ends_with(".tmp")
+        || low.ends_with(".part")
+        || low.ends_with(".parcial")
+}
+
+fn calcular_progresso_pct(arq: &crate::sync::arquivos::SyncArquivo) -> u8 {
+    if arq.chunks.is_empty() {
+        return if arq.tamanho_bytes == 0 { 100 } else { 0 };
+    }
+    let pct = (arq.staging_baixados as u64).saturating_mul(100) / (arq.chunks.len() as u64);
+    pct.min(100) as u8
+}
+
+fn calcular_progresso_pct_resumo(arq: &crate::sync::arquivos::ResumoArquivoExplorador) -> u8 {
+    let total = arq.total_chunks_efetivo();
+    if total == 0 {
+        return if arq.tamanho_bytes == 0 { 100 } else { 0 };
+    }
+    let pct = (arq.staging_baixados as u64).saturating_mul(100) / (total as u64);
+    pct.min(100) as u8
+}
+
+/// Lista o conteúdo de uma pasta da bancada (por caminho absoluto dentro de `raiz` ou subcaminho
+/// relativo), filtrando arquivos temporários/internos e mesclando entradas virtuais do manifesto
+/// `sync_arquivos` quando `conn` é `Some`.
+pub fn explorar_com_manifesto(
+    raiz: &Path,
+    sub: &str,
+    conn: Option<&rusqlite::Connection>,
+) -> Result<Value, Erro> {
+    let raiz_canon = sem_prefixo(
+        raiz.canonicalize()
+            .map_err(|e| Erro::Invalido(format!("bancada inacessível: {e}")))?,
+    );
+    let sub_trim = sub.trim();
+    let alvo = if sub_trim.is_empty() {
+        raiz_canon.clone()
+    } else if Path::new(sub_trim).is_absolute() {
+        PathBuf::from(sub_trim)
+    } else {
+        raiz_canon.join(sub_trim.replace('/', std::path::MAIN_SEPARATOR_STR))
+    };
+
+    let dir = dentro_virtual(raiz, &alvo)?;
+    let existe_disco = dir.exists();
+    if existe_disco && !dir.is_dir() {
         return Err(Erro::Invalido("não é uma pasta".into()));
     }
-    let mut lista: Vec<Value> = std::fs::read_dir(&dir)
-        .map_err(|e| Erro::Invalido(e.to_string()))?
-        .filter_map(|e| e.ok())
-        // os comentários de um arquivo (`x.md.comentarios.json`) aparecem no próprio arquivo, não na lista
-        .filter(|e| !e.file_name().to_string_lossy().ends_with(crate::comentarios::SUFIXO))
-        .map(|e| {
-            let meta = e.metadata().ok();
+
+    let prefixo_rel = dir
+        .strip_prefix(&raiz_canon)
+        .map(|rel| {
+            rel.components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .unwrap_or_default();
+
+    let mut lista: Vec<Value> = Vec::new();
+    let mut pastas_vistas: HashSet<String> = HashSet::new();
+    let mut arquivos_disco: HashMap<String, usize> = HashMap::new();
+
+    if existe_disco {
+        for e in std::fs::read_dir(&dir)
+            .map_err(|e| Erro::Invalido(e.to_string()))?
+            .filter_map(|e| e.ok())
+        {
             let nome = e.file_name().to_string_lossy().into_owned();
+            if eh_oculto_no_explorador(&nome) {
+                continue;
+            }
+            let meta = e.metadata().ok();
             let pasta = meta.as_ref().is_some_and(|m| m.is_dir());
-            json!({
+            if pasta {
+                pastas_vistas.insert(nome.clone());
+            } else {
+                arquivos_disco.insert(nome.clone(), lista.len());
+            }
+            lista.push(json!({
                 "nome": nome,
                 "caminho": e.path(),
                 "pasta": pasta,
                 "tamanho": meta.as_ref().map(|m| m.len()).unwrap_or(0),
                 "modificado": meta.and_then(|m| m.modified().ok()).map(|t| chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%dT%H:%M:%S%:z").to_string()),
                 "especie": if pasta { "pasta" } else { espécie(&nome) },
-            })
-        })
-        .collect();
+                "remoto": false,
+                "baixando": false,
+            }));
+        }
+    }
+
+    if let Some(c) = conn {
+        let ativos = crate::sync::arquivos::listar_ativos_resumo_sob_prefixo(c, &prefixo_rel)?;
+        if !existe_disco && ativos.is_empty() {
+            return Err(Erro::NaoEncontrado(format!("{}", alvo.display())));
+        }
+        let pref_barra = if prefixo_rel.is_empty() {
+            String::new()
+        } else {
+            format!("{prefixo_rel}/")
+        };
+
+        for arq in &ativos {
+            // M1: usa o caminho efetivo em disco (`caminho_local_efetivo` quando houve renomeação
+            // por colisão de caixa) para casar com a entrada do disco sem duplicar item virtual.
+            let cam_efetivo = arq.caminho_disco_rel();
+            let resto = if pref_barra.is_empty() {
+                cam_efetivo
+            } else {
+                match cam_efetivo.strip_prefix(&pref_barra) {
+                    Some(r) => r,
+                    None => continue,
+                }
+            };
+            if resto.is_empty() {
+                continue;
+            }
+            if let Some((subpasta, _)) = resto.split_once('/') {
+                if !eh_oculto_no_explorador(subpasta) && !pastas_vistas.contains(subpasta) {
+                    pastas_vistas.insert(subpasta.to_string());
+                    lista.push(json!({
+                        "nome": subpasta,
+                        "caminho": dir.join(subpasta),
+                        "pasta": true,
+                        "tamanho": 0,
+                        "modificado": Value::Null,
+                        "especie": "pasta",
+                        "remoto": true,
+                        "baixando": false,
+                    }));
+                }
+            } else {
+                let nome = resto;
+                if eh_oculto_no_explorador(nome) {
+                    continue;
+                }
+                let baixando = arq.estado_local == "baixando";
+                let progresso_pct = baixando.then(|| calcular_progresso_pct_resumo(arq));
+                if let Some(&idx) = arquivos_disco.get(nome) {
+                    lista[idx]["arquivo_uuid"] = json!(arq.arquivo_uuid);
+                    lista[idx]["baixando"] = json!(baixando);
+                    lista[idx]["remoto"] = json!(arq.estado_local == "remoto");
+                    if let Some(pct) = progresso_pct {
+                        lista[idx]["progresso_pct"] = json!(pct);
+                    }
+                } else {
+                    lista.push(json!({
+                        "nome": nome,
+                        "caminho": dir.join(nome),
+                        "pasta": false,
+                        "tamanho": arq.tamanho_bytes,
+                        "modificado": arq.modificado_em,
+                        "especie": espécie(nome),
+                        "remoto": true,
+                        "baixando": baixando,
+                        "progresso_pct": progresso_pct,
+                        "arquivo_uuid": arq.arquivo_uuid,
+                    }));
+                }
+            }
+        }
+    } else if !existe_disco {
+        return Err(Erro::NaoEncontrado(format!("{}", alvo.display())));
+    }
+
     lista.sort_by(|a, b| {
         b["pasta"].as_bool().cmp(&a["pasta"].as_bool()).then_with(|| {
-            a["nome"].as_str().unwrap_or("").to_lowercase().cmp(&b["nome"].as_str().unwrap_or("").to_lowercase())
+            a["nome"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .cmp(&b["nome"].as_str().unwrap_or("").to_lowercase())
         })
     });
-    let pai = dir.parent().filter(|p| p.starts_with(sem_prefixo(raiz.canonicalize().unwrap_or_default()))).map(Path::to_path_buf);
-    Ok(Json(json!({ "caminho": dir, "pai": pai, "raiz_bancada": raiz, "entradas": lista })))
+    let pai = dir
+        .parent()
+        .filter(|p| p.starts_with(&raiz_canon))
+        .map(Path::to_path_buf);
+    Ok(json!({ "caminho": dir, "pai": pai, "raiz_bancada": raiz, "entradas": lista }))
 }
 
-/// `GET /api/arquivo?caminho=<arquivo>` → o conteúdo, com o tipo certo. HTML (e SVG) vêm com CSP `sandbox`:
-/// se o arquivo tiver script, ele roda isolado, sem acesso ao atelier.
-pub async fn arquivo(State(b): State<Banco>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let r = (|| -> Result<(PathBuf, String), Erro> {
-        let raiz = raiz(&b)?;
-        let p = dentro(&raiz, &caminho_de(&q)?)?;
-        if !p.is_file() {
-            return Err(Erro::Invalido("não é um arquivo".into()));
+/// Wrapper de retrocompatibilidade sem manifesto (`explorar_com_manifesto(raiz, sub, None)`).
+pub fn explorar(raiz: &Path, sub: &str) -> Result<Value, Erro> {
+    explorar_com_manifesto(raiz, sub, None)
+}
+
+/// Tamanho máximo (5 MiB) para espera síncrona de hidratação P0 em rotas HTTP/MCP.
+/// Acima deste limite, responde imediatamente `202 Accepted` sem segurar o socket nem `miniatura::VAGAS`.
+pub const LIMITE_ESPERA_LAZY_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Tempo máximo (5 segundos) de espera síncrona para hidratação P0 de arquivos `<= 5 MiB`.
+pub const TIMEOUT_ESPERA_LAZY_SEGS: u64 = 5;
+
+/// Resultado da verificação/hidratação on-demand de um arquivo da bancada (§7.2).
+pub enum ResultadoLazy {
+    /// Arquivo existe em disco (já local ou hidratado dentro da janela de espera).
+    Local(PathBuf),
+    /// Arquivo existe no manifesto `sync_arquivos`, mas ainda está remoto/baixando (`202 Accepted`).
+    Aceito202(Value),
+}
+
+/// Constrói uma resposta HTTP `202 Accepted` com payload JSON padronizado de Lazy Load.
+pub fn resposta_202(payload: Value) -> Response {
+    (StatusCode::ACCEPTED, Json(payload)).into_response()
+}
+
+fn montar_payload_202(
+    status: &str,
+    bancada_id: &str,
+    arq: &crate::sync::arquivos::SyncArquivo,
+    bytes_baixados: u64,
+    progresso_pct: u8,
+    par_online: bool,
+) -> Value {
+    json!({
+        "status": status,
+        "bancada_id": bancada_id,
+        "arquivo_uuid": arq.arquivo_uuid,
+        "caminho_relativo": arq.caminho_relativo,
+        "tamanho_bytes": arq.tamanho_bytes,
+        "bytes_baixados": bytes_baixados,
+        "progresso_pct": progresso_pct,
+        "par_online": par_online,
+    })
+}
+
+fn bytes_baixados_do_manifesto(arq: &crate::sync::arquivos::SyncArquivo) -> u64 {
+    arq.chunks
+        .iter()
+        .take(arq.staging_baixados as usize)
+        .map(|c| c.tamanho as u64)
+        .sum::<u64>()
+        .min(arq.tamanho_bytes)
+}
+
+fn resolver_caminho_disco_pos_hidratacao(
+    b: &Banco,
+    raiz: &Path,
+    caminho_rel: &str,
+    arquivo_uuid: &str,
+) -> Option<PathBuf> {
+    // M1: consulta primeiro `caminho_local_efetivo` salvo no banco para este `arquivo_uuid`.
+    let efetivo_db = b
+        .consultar_bancada(raiz, |c| {
+            Ok(crate::sync::arquivos::buscar_por_uuid(c, arquivo_uuid)?
+                .and_then(|a| a.caminho_local_efetivo))
+        })
+        .ok()
+        .flatten();
+    if let Some(ref ef) = efetivo_db {
+        let p_ef = raiz.join(ef.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if let Ok(p) = dentro(raiz, &p_ef)
+            && p.is_file()
+        {
+            return Some(p);
         }
-        let tipo = mime_guess::from_path(&p).first_or_octet_stream().essence_str().to_string();
-        Ok((p, tipo))
-    })();
-    match r {
-        Ok((p, tipo)) => servir(p, tipo).await,
+    }
+    let direto = raiz.join(caminho_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    if let Ok(p) = dentro(raiz, &direto)
+        && p.is_file()
+    {
+        return Some(p);
+    }
+    let efetivo_rel = b
+        .consultar_bancada(raiz, |c| {
+            let res = crate::sync::arquivos::resolver_caminho_colisao_caixa_no_banco(
+                c,
+                arquivo_uuid,
+                caminho_rel,
+                crate::sync::arquivos::fs_case_insensitive_padrao(),
+            )?;
+            Ok((res != caminho_rel).then_some(res))
+        })
+        .ok()
+        .flatten()?;
+    let efetivo = raiz.join(efetivo_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    dentro(raiz, &efetivo).ok().filter(|p| p.is_file())
+}
+
+/// Garante hidratação on-demand (Lazy Load não-bloqueante) para um `caminho_rel` já validado
+/// dentro de `raiz`:
+/// - Se já existe em disco → `Ok(ResultadoLazy::Local(p))` (`200 OK`);
+/// - Se ausente em disco e ausente em `sync_arquivos` → `Err(Erro::NaoEncontrado)` (`404`);
+/// - Se presente em `sync_arquivos` (`apagado_em IS NULL`):
+///   - Com `feature = "rede"` e rede ativa: enfileira em P0; se `tamanho_bytes <= 5 MiB && par_online`,
+///     aguarda até `min(esperar_ms_override.unwrap_or(5000), 5000)` ms; se concluiu → `Local(p)`,
+///     senão → `Aceito202(...)` com `status = "baixando" | "par_offline"`;
+///   - Sem `rede` ou com rede inativa → `Aceito202(...)` com `status = "rede_inativa"`, `par_online: false`.
+pub async fn hidratar_relativo_lazy(
+    b: &Banco,
+    raiz: &Path,
+    caminho_rel: &str,
+    esperar_ms_override: Option<u64>,
+) -> Result<ResultadoLazy, Erro> {
+    crate::sync::arquivos::validar_caminho_relativo_arquivo(caminho_rel)
+        .map_err(Erro::Invalido)?;
+    if !crate::sync::arquivos::caminho_no_escopo_manifesto(caminho_rel) {
+        return Err(Erro::Invalido(format!(
+            "caminho fora do escopo do manifesto: '{caminho_rel}'"
+        )));
+    }
+    let alvo = raiz.join(caminho_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let alvo_virt = dentro_virtual(raiz, &alvo)?;
+
+    if std::fs::symlink_metadata(&alvo_virt)
+        .ok()
+        .is_some_and(|m| m.is_file() && !m.file_type().is_symlink())
+    {
+        return Ok(ResultadoLazy::Local(dentro(raiz, &alvo_virt)?));
+    }
+
+    let (arq_opt, bancada_id_db) = b.consultar_bancada(raiz, |c| {
+        let arq = crate::sync::arquivos::buscar_ativo_por_caminho(c, caminho_rel)?;
+        let bid: String = rusqlite::OptionalExtension::optional(c.query_row(
+            "SELECT valor FROM sync_meta WHERE chave = 'bancada_id'",
+            [],
+            |r| r.get::<_, String>(0),
+        ))?
+        .unwrap_or_default();
+        Ok((arq, bid))
+    })?;
+
+    let Some(arq) = arq_opt else {
+        return Err(Erro::NaoEncontrado(caminho_rel.to_string()));
+    };
+
+    // Caso o arquivo tenha sofrido rename determinístico por colisão de caixa, ele já pode estar em disco.
+    if arq.estado_local == "local"
+        && let Some(p) = resolver_caminho_disco_pos_hidratacao(b, raiz, &arq.caminho_relativo, &arq.arquivo_uuid)
+    {
+        return Ok(ResultadoLazy::Local(p));
+    }
+
+    let bytes_baixados_db = bytes_baixados_do_manifesto(&arq);
+    let progresso_pct_db = calcular_progresso_pct(&arq);
+
+    #[cfg(feature = "rede")]
+    {
+        if !b.rede.esta_ativa() {
+            return Ok(ResultadoLazy::Aceito202(montar_payload_202(
+                "rede_inativa",
+                &bancada_id_db,
+                &arq,
+                bytes_baixados_db,
+                progresso_pct_db,
+                false,
+            )));
+        }
+
+        let rede_enq = b.rede.clone();
+        let chave_banc = raiz.to_string_lossy().into_owned();
+        let rel_enq = arq.caminho_relativo.clone();
+        let est = tokio::task::spawn_blocking(move || {
+            rede_enq.enfileirar_hidratacao_p0(&chave_banc, &rel_enq)
+        })
+        .await
+        .map_err(|e| Erro::Invalido(format!("erro interno ao enfileirar hidratação: {e}")))?
+        .map_err(|e| Erro::Invalido(e.to_string()))?;
+
+        match est {
+            crate::rede::gerente::EstadoHidratacao::JaLocal => {
+                if let Some(p) = resolver_caminho_disco_pos_hidratacao(
+                    b,
+                    raiz,
+                    &arq.caminho_relativo,
+                    &arq.arquivo_uuid,
+                ) {
+                    return Ok(ResultadoLazy::Local(p));
+                }
+                return Err(Erro::NaoEncontrado(caminho_rel.to_string()));
+            }
+            crate::rede::gerente::EstadoHidratacao::NaoEncontrado => {
+                return Err(Erro::NaoEncontrado(caminho_rel.to_string()));
+            }
+            crate::rede::gerente::EstadoHidratacao::EmAndamento {
+                bancada_id,
+                arquivo_uuid,
+                tamanho_bytes,
+                bytes_baixados,
+                progresso_pct,
+                par_online,
+            } => {
+                let limite_ms = TIMEOUT_ESPERA_LAZY_SEGS * 1000;
+                let esperar_ms = esperar_ms_override.unwrap_or(limite_ms).min(limite_ms);
+
+                if tamanho_bytes <= LIMITE_ESPERA_LAZY_BYTES && par_online && esperar_ms > 0 {
+                    let hidratou = b
+                        .rede
+                        .aguardar_hidratacao_p0(
+                            &bancada_id,
+                            &arquivo_uuid,
+                            std::time::Duration::from_millis(esperar_ms),
+                        )
+                        .await
+                        .unwrap_or(false);
+                    if hidratou
+                        && let Some(p) = resolver_caminho_disco_pos_hidratacao(
+                            b,
+                            raiz,
+                            &arq.caminho_relativo,
+                            &arquivo_uuid,
+                        )
+                    {
+                        return Ok(ResultadoLazy::Local(p));
+                    }
+                    let (bb_atual, pct_atual, online_atual) =
+                        b.rede.progresso_hidratacao(&bancada_id, &arquivo_uuid);
+                    let status = if online_atual {
+                        "baixando"
+                    } else {
+                        "par_offline"
+                    };
+                    return Ok(ResultadoLazy::Aceito202(montar_payload_202(
+                        status,
+                        &bancada_id,
+                        &arq,
+                        bb_atual.max(bytes_baixados),
+                        pct_atual.max(progresso_pct),
+                        online_atual,
+                    )));
+                }
+
+                let status = if par_online { "baixando" } else { "par_offline" };
+                return Ok(ResultadoLazy::Aceito202(montar_payload_202(
+                    status,
+                    &bancada_id,
+                    &arq,
+                    bytes_baixados,
+                    progresso_pct,
+                    par_online,
+                )));
+            }
+        }
+    }
+
+    #[cfg(not(feature = "rede"))]
+    {
+        let _ = esperar_ms_override;
+        Ok(ResultadoLazy::Aceito202(montar_payload_202(
+            "rede_inativa",
+            &bancada_id_db,
+            &arq,
+            bytes_baixados_db,
+            progresso_pct_db,
+            false,
+        )))
+    }
+}
+
+/// Variante de [`hidratar_relativo_lazy`] que aceita um caminho absoluto (ou relativo a `raiz`),
+/// preservando as exceções locais (`pedidos-ao-atelier.md`, `config.toml`) quando o arquivo já existe em disco.
+pub async fn hidratar_caminho_lazy(
+    b: &Banco,
+    raiz: &Path,
+    alvo: &Path,
+    esperar_ms_override: Option<u64>,
+) -> Result<ResultadoLazy, Erro> {
+    if std::fs::symlink_metadata(alvo).is_ok() {
+        return Ok(ResultadoLazy::Local(dentro(raiz, alvo)?));
+    }
+
+    let raiz_canon = sem_prefixo(
+        raiz.canonicalize()
+            .map_err(|e| Erro::Invalido(format!("bancada inacessível: {e}")))?,
+    );
+    let virt = dentro_virtual(raiz, alvo)?;
+    let caminho_rel = virt
+        .strip_prefix(&raiz_canon)
+        .map(|rel| {
+            rel.components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .unwrap_or_default();
+
+    if caminho_rel.is_empty()
+        || crate::sync::arquivos::validar_caminho_relativo_arquivo(&caminho_rel).is_err()
+        || !crate::sync::arquivos::caminho_no_escopo_manifesto(&caminho_rel)
+    {
+        return Err(Erro::NaoEncontrado(format!("{}", alvo.display())));
+    }
+
+    hidratar_relativo_lazy(b, raiz, &caminho_rel, esperar_ms_override).await
+}
+
+/// `GET /api/arquivo?caminho=<arquivo>` → o conteúdo, com o tipo certo (ou `202 Accepted` se remoto/baixando).
+/// HTML (e SVG) vêm com CSP `sandbox`: se o arquivo tiver script, ele roda isolado, sem acesso ao atelier.
+pub async fn arquivo(State(b): State<Banco>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let (raiz, alvo) = match raiz(&b).and_then(|r| Ok((r, caminho_de(&q)?))) {
+        Ok(x) => x,
+        Err(e) => return e.into_response(),
+    };
+    match hidratar_caminho_lazy(&b, &raiz, &alvo, None).await {
+        Ok(ResultadoLazy::Local(p)) => {
+            if !p.is_file() {
+                return Erro::Invalido("não é um arquivo".into()).into_response();
+            }
+            let tipo = mime_guess::from_path(&p).first_or_octet_stream().essence_str().to_string();
+            servir(p, tipo).await
+        }
+        Ok(ResultadoLazy::Aceito202(payload)) => resposta_202(payload),
         Err(e) => e.into_response(),
     }
 }
 
 /// `GET /api/arquivo/miniatura?caminho=<imagem>&lado=<px>` → a imagem pequena (miniatura.rs); a que não dá para reduzir
-/// (SVG, AVIF) vai como é.
+/// (SVG, AVIF) vai como é. Consulta/hidrata o manifesto **antes** de adquirir vaga em `miniatura::VAGAS`.
 pub async fn miniatura(State(b): State<Banco>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let p = match raiz(&b).and_then(|r| dentro(&r, &caminho_de(&q)?)) {
-        Ok(p) if p.is_file() && espécie(&p.to_string_lossy()) == "imagem" => p,
-        Ok(_) => return Erro::Invalido("não é uma imagem".into()).into_response(),
+    let (raiz, alvo) = match raiz(&b).and_then(|r| Ok((r, caminho_de(&q)?))) {
+        Ok(x) => x,
+        Err(e) => return e.into_response(),
+    };
+    if espécie(&alvo.to_string_lossy()) != "imagem" {
+        // Preserva validação de path traversal antes de acusar tipo inválido.
+        if let Err(e) = dentro_virtual(&raiz, &alvo) {
+            return e.into_response();
+        }
+        return Erro::Invalido("não é uma imagem".into()).into_response();
+    }
+    let p = match hidratar_caminho_lazy(&b, &raiz, &alvo, None).await {
+        Ok(ResultadoLazy::Local(p)) if p.is_file() && espécie(&p.to_string_lossy()) == "imagem" => p,
+        Ok(ResultadoLazy::Local(_)) => return Erro::Invalido("não é uma imagem".into()).into_response(),
+        Ok(ResultadoLazy::Aceito202(payload)) => return resposta_202(payload),
         Err(e) => return e.into_response(),
     };
     match reduzida(&p, q.get("lado")).await {
@@ -485,25 +1063,39 @@ fn url_ver(raiz: &Path, p: &Path) -> Option<String> {
     Some(format!("/api/ver/{}/{}", hex(&r.to_string_lossy()), partes.join("/")))
 }
 
-/// `GET /api/ver/<bancada em hex>/<caminho relativo>`: o arquivo pelo caminho. Só de uma bancada conhecida e só de
-/// dentro dela. HTML com `?comentar=1` ganha o script de comentar (selecionar um trecho e comentar).
-pub async fn ver(axum::extract::Path((banc, resto)): axum::extract::Path<(String, String)>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let r = (|| -> Result<(PathBuf, String), Erro> {
+/// `GET /api/ver/<bancada em hex>/<caminho relativo>`: o arquivo pelo caminho (com Lazy Load não-bloqueante).
+/// Só de uma bancada conhecida e só de dentro dela. HTML com `?comentar=1` ganha o script de comentar.
+pub async fn ver(
+    State(b): State<Banco>,
+    axum::extract::Path((banc, resto)): axum::extract::Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let raiz = match (|| -> Result<PathBuf, Erro> {
         let caminho = de_hex(&banc).ok_or(Erro::Invalido("bancada inválida".into()))?;
-        let cfg = crate::bancada::carregar();
-        let b = cfg.bancadas.iter().find(|x| crate::bancada::mesmo_caminho(&x.caminho, &caminho)).ok_or(Erro::NaoEncontrado("bancada".into()))?;
-        let raiz = PathBuf::from(&b.caminho);
-        let p = dentro(&raiz, &raiz.join(resto.replace('/', std::path::MAIN_SEPARATOR_STR)))?;
-        if !p.is_file() {
-            return Err(Erro::NaoEncontrado(resto.clone()));
+        if let Some(bc) = b.encontrar_bancada(&caminho) {
+            return Ok(PathBuf::from(bc.caminho));
         }
-        let tipo = mime_guess::from_path(&p).first_or_octet_stream().essence_str().to_string();
-        Ok((p, tipo))
-    })();
-    let (p, tipo) = match r {
-        Ok(x) => x,
+        let cfg = crate::bancada::carregar();
+        let bc = cfg
+            .bancadas
+            .iter()
+            .find(|x| crate::bancada::mesmo_caminho(&x.caminho, &caminho))
+            .ok_or(Erro::NaoEncontrado("bancada".into()))?;
+        Ok(PathBuf::from(&bc.caminho))
+    })() {
+        Ok(r) => r,
         Err(e) => return e.into_response(),
     };
+    let alvo = raiz.join(resto.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let p = match hidratar_caminho_lazy(&b, &raiz, &alvo, None).await {
+        Ok(ResultadoLazy::Local(p)) => p,
+        Ok(ResultadoLazy::Aceito202(payload)) => return resposta_202(payload),
+        Err(e) => return e.into_response(),
+    };
+    if !p.is_file() {
+        return Erro::NaoEncontrado(resto).into_response();
+    }
+    let tipo = mime_guess::from_path(&p).first_or_octet_stream().essence_str().to_string();
     if tipo == "text/html" && q.get("comentar").is_some_and(|v| v == "1") {
         let Ok(mut html) = std::fs::read_to_string(&p) else { return servir(p, tipo).await };
         // embutido (não por endereço): carregar de outro lugar pode ser barrado
@@ -562,17 +1154,25 @@ pub async fn mexer_comentarios(State(b): State<Banco>, Json(d): Json<Value>) -> 
     Ok(Json(v))
 }
 
-/// `GET /api/arquivo/info?caminho=` → espécie, tamanho e hora de modificação (com milissegundos, para editar com segurança).
-pub async fn info(State(b): State<Banco>, Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>, Erro> {
-    let raiz = raiz(&b)?;
-    let p = dentro(&raiz, &caminho_de(&q)?)?;
+/// `GET /api/arquivo/info?caminho=` → espécie, tamanho e hora de modificação (ou `202 Accepted` se remoto/baixando).
+pub async fn info(State(b): State<Banco>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let (raiz, alvo) = match raiz(&b).and_then(|r| Ok((r, caminho_de(&q)?))) {
+        Ok(x) => x,
+        Err(e) => return e.into_response(),
+    };
+    let p = match hidratar_caminho_lazy(&b, &raiz, &alvo, None).await {
+        Ok(ResultadoLazy::Local(p)) => p,
+        Ok(ResultadoLazy::Aceito202(payload)) => return resposta_202(payload),
+        Err(e) => return e.into_response(),
+    };
     let nome = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    Ok(Json(json!({
+    Json(json!({
         "caminho": p, "nome": nome, "especie": espécie(&nome),
         "tamanho": std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0), "modificado": modificado(&p),
         // pelo caminho: o HTML acha CSS, imagens e scripts relativos
         "ver": url_ver(&raiz, &p),
-    })))
+    }))
+    .into_response()
 }
 
 #[cfg(test)]
@@ -673,6 +1273,130 @@ mod testes {
         assert!(dentro_para_criar(&raiz, &base.join("fora.map.json")).is_err());
         assert!(dentro_para_criar(&raiz, &raiz.join("itens").join("..").join("..").join("fora.map.json")).is_err());
         assert!(dentro_para_criar(&raiz, &raiz.join("nao-existe").join("x.map.json")).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dentro_virtual_valida_ancestral_traversal_nulo_e_symlink() {
+        let base = std::env::temp_dir().join(format!("atelier-expl-virt-{}", uuid::Uuid::new_v4()));
+        let raiz = base.join("bancada");
+        std::fs::create_dir_all(raiz.join("itens")).unwrap();
+        std::fs::write(base.join("fora.txt"), b"x").unwrap();
+
+        let ok = dentro_virtual(&raiz, &raiz.join("itens/proj-remoto/sub")).unwrap();
+        assert!(ok.ends_with(Path::new("itens/proj-remoto/sub")));
+
+        assert!(dentro_virtual(&raiz, &raiz.join("itens/../..").join("fora.txt")).is_err());
+        assert!(dentro_virtual(&raiz, &base.join("fora.txt")).is_err());
+        assert!(dentro_virtual(&raiz, Path::new("itens/com\0nulo")).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&base, raiz.join("itens/link-fora")).unwrap();
+            assert!(dentro_virtual(&raiz, &raiz.join("itens/link-fora/sub")).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn explorar_filtra_temporarios_e_mescla_manifesto_virtual() {
+        let base = std::env::temp_dir().join(format!("atelier-expl-man-{}", uuid::Uuid::new_v4()));
+        let raiz = base.join("bancada");
+        std::fs::create_dir_all(raiz.join("itens/proj/pasta-local")).unwrap();
+        std::fs::create_dir_all(raiz.join(".atelier-versoes")).unwrap();
+        std::fs::create_dir_all(raiz.join(".atelier-staging")).unwrap();
+        std::fs::write(raiz.join("itens/proj/local.md"), b"oi").unwrap();
+        std::fs::write(raiz.join("itens/proj/atualizando.md"), b"velho").unwrap();
+        std::fs::write(raiz.join("itens/proj/rascunho.tmp"), b"x").unwrap();
+        std::fs::write(raiz.join("itens/proj/dl.part"), b"x").unwrap();
+        std::fs::write(raiz.join("itens/proj/zip.parcial"), b"x").unwrap();
+
+        let conn = crate::db::abrir_em_memoria();
+        let sha = "a".repeat(64);
+        let b3 = "b".repeat(64);
+        let chunks = format!(
+            "[{{\"indice\":0,\"blake3\":\"{b3}\",\"tamanho\":10}},{{\"indice\":1,\"blake3\":\"{b3}\",\"tamanho\":10}}]"
+        );
+        conn.execute(
+            "INSERT INTO sync_arquivos (arquivo_uuid, caminho_relativo, tamanho_bytes, sha256_total, chunks_json, executavel, hlc, device_id, modificado_em, estado_local, staging_baixados) \
+             VALUES \
+               ('u-loc', 'itens/proj/local.md', 2, ?1, ?2, 0, 'h1', 'd1', '2026-06-01T00:00:00Z', 'local', 0), \
+               ('u-upd', 'itens/proj/atualizando.md', 20, ?1, ?2, 0, 'h2', 'd1', '2026-06-01T00:00:00Z', 'baixando', 1), \
+               ('u-rem', 'itens/proj/remoto.pdf', 1234, ?1, ?2, 0, 'h3', 'd1', '2026-06-01T00:00:00Z', 'remoto', 0), \
+               ('u-sub', 'itens/proj/sub-virtual/deep.txt', 20, ?1, ?2, 0, 'h4', 'd1', '2026-06-01T00:00:00Z', 'baixando', 1), \
+               ('u-dup', 'itens/proj/pasta-local/extra.txt', 20, ?1, ?2, 0, 'h5', 'd1', '2026-06-01T00:00:00Z', 'remoto', 0)",
+            rusqlite::params![sha, chunks],
+        )
+        .unwrap();
+
+        // Raiz filtra .atelier-versoes e .atelier-staging
+        let res_raiz = explorar(&raiz, "").unwrap();
+        let nomes_raiz: Vec<&str> = res_raiz["entradas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["nome"].as_str())
+            .collect();
+        assert!(!nomes_raiz.contains(&".atelier-versoes"));
+        assert!(!nomes_raiz.contains(&".atelier-staging"));
+
+        // Merge em itens/proj
+        let res = explorar_com_manifesto(&raiz, "itens/proj", Some(&conn)).unwrap();
+        let entradas = res["entradas"].as_array().unwrap();
+        let por_nome = |n: &str| entradas.iter().find(|e| e["nome"] == n);
+
+        assert!(por_nome("rascunho.tmp").is_none());
+        assert!(por_nome("dl.part").is_none());
+        assert!(por_nome("zip.parcial").is_none());
+
+        // pasta-local não duplica
+        assert_eq!(
+            entradas.iter().filter(|e| e["nome"] == "pasta-local").count(),
+            1
+        );
+        // sub-virtual sintetizada
+        let sv = por_nome("sub-virtual").expect("subpasta virtual");
+        assert_eq!(sv["pasta"], true);
+        assert_eq!(sv["remoto"], true);
+        assert_eq!(sv["baixando"], false);
+
+        // local.md local
+        let loc = por_nome("local.md").unwrap();
+        assert_eq!(loc["remoto"], false);
+        assert_eq!(loc["baixando"], false);
+        assert_eq!(loc["arquivo_uuid"], "u-loc");
+
+        // atualizando.md em disco mas baixando nova versão
+        let upd = por_nome("atualizando.md").unwrap();
+        assert_eq!(upd["remoto"], false);
+        assert_eq!(upd["baixando"], true);
+        assert_eq!(upd["progresso_pct"], 50);
+
+        // remoto.pdf só no manifesto
+        let rem = por_nome("remoto.pdf").unwrap();
+        assert_eq!(rem["remoto"], true);
+        assert_eq!(rem["baixando"], false);
+        assert_eq!(rem["tamanho"], 1234);
+        assert_eq!(rem["arquivo_uuid"], "u-rem");
+
+        // Pasta que NÃO existe no disco mas existe no manifesto lista entradas virtuais (sem 404)
+        let res_virt =
+            explorar_com_manifesto(&raiz, "itens/proj/sub-virtual", Some(&conn)).unwrap();
+        let ents_virt = res_virt["entradas"].as_array().unwrap();
+        assert_eq!(ents_virt.len(), 1);
+        assert_eq!(ents_virt[0]["nome"], "deep.txt");
+        assert_eq!(ents_virt[0]["remoto"], true);
+        assert_eq!(ents_virt[0]["baixando"], true);
+        assert_eq!(ents_virt[0]["progresso_pct"], 50);
+
+        // Pasta que não existe nem no disco nem no manifesto retorna 404
+        assert!(matches!(
+            explorar_com_manifesto(&raiz, "itens/inexistente", Some(&conn)),
+            Err(Erro::NaoEncontrado(_))
+        ));
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -807,3 +807,148 @@
   .cv-ref-destaque:not(.cv-usuario),
   .cv-usuario.cv-ref-destaque .cv-balao { animation: none; box-shadow: 0 0 0 2px var(--acento); }
 }
+
+/* ---------- Bastão remoto / Assumir aqui (Fatia 4) ---------- */
+.cv-bastao {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--borda);
+  background: var(--bg-fundo);
+  font-size: 12.5px;
+  color: var(--texto);
+  flex-shrink: 0;
+}
+.cv-bastao.offline {
+  background: var(--c-yellow);
+  border-bottom-color: var(--b-yellow);
+}
+.cv-bastao.bloqueado {
+  border-bottom-color: var(--b-red);
+}
+.cv-bastao-topo {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.cv-bastao-ponto {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--texto-3);
+  flex-shrink: 0;
+}
+.cv-bastao-ponto.online {
+  background: var(--t-green);
+}
+.cv-bastao-status {
+  color: var(--texto-2);
+}
+.cv-bastao-status b {
+  color: var(--texto);
+  font-weight: 600;
+}
+.cv-bastao-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--borda);
+  background: var(--bg-elev);
+  color: var(--texto-2);
+  font-size: 11px;
+  font-weight: 500;
+}
+.cv-bastao-tag.baixar {
+  border-color: var(--b-blue);
+  background: var(--c-blue);
+  color: var(--t-blue);
+  font-variant-numeric: tabular-nums;
+}
+.cv-bastao-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.cv-bastao-cwd {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 4px;
+  border-top: 1px solid var(--borda);
+}
+.cv-bastao-cwd-label {
+  font-size: 11.5px;
+  color: var(--texto-2);
+}
+.cv-bastao-cwd-label code {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--codigo);
+  color: var(--texto);
+  word-break: break-all;
+}
+.cv-bastao-cwd-linha {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.cv-bastao-cwd-input {
+  flex: 1;
+  min-width: 180px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--borda-forte);
+  background: var(--bg-elev);
+  color: var(--texto);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.cv-bastao-cwd-input:focus {
+  outline: none;
+  border-color: var(--acento);
+}
+.cv-bastao-alerta {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.cv-bastao-alerta > svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+.cv-bastao-alerta.erro {
+  background: var(--c-red);
+  border: 1px solid var(--b-red);
+  color: var(--t-red);
+}
+.cv-bastao-alerta.aviso {
+  background: var(--c-yellow);
+  border: 1px solid var(--b-yellow);
+  color: var(--t-yellow);
+}
+.cv-pasta.remota {
+  opacity: 0.7;
+  text-decoration: underline dotted;
+}
+.cv-opcao.bloqueada-remoto {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+.cv-modo:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+.cv-pop-item:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}

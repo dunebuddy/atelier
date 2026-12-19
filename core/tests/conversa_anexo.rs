@@ -37,12 +37,28 @@ fn salvar_anexo_texto_grande_e_abrir_como_texto() {
 
     let (st, a1) = post_texto(&format!("/api/conversas/{id}/anexo?ext=har"), &har);
     assert_eq!(st, 200, "resposta: {a1}");
-    assert_eq!(a1["nome"], "colado-1.har");
+    let nome1 = a1["nome"].as_str().unwrap();
+    let hex1 = nome1
+        .strip_prefix("anexo-")
+        .and_then(|s| s.strip_suffix(".har"))
+        .unwrap_or("");
+    assert_eq!(hex1.len(), 16, "esperava anexo-<16hex>.har, veio {nome1}");
+    assert!(hex1.chars().all(|c| c.is_ascii_hexdigit()), "hex inválido em {nome1}");
     assert_eq!(a1["tamanho"], har.len() as u64);
     assert_eq!(a1["linhas"], 457);
     let caminho1 = a1["caminho"].as_str().unwrap();
-    assert!(caminho1.contains(&format!("conversas/{id}/anexos/colado-1.har")) || caminho1.contains(&format!("conversas\\{id}\\anexos\\colado-1.har")));
+    let norm1 = caminho1.replace('\\', "/");
+    let (_, pos_conv) = norm1.split_once("/conversas/").expect("caminho deve conter /conversas/");
+    let conv_seg = pos_conv.split('/').next().unwrap();
+    assert_eq!(conv_seg.len(), 36, "pasta da conversa deve usar UUID, veio {conv_seg}");
+    assert!(norm1.ends_with(&format!("/conversas/{conv_seg}/anexos/{nome1}")));
     assert_eq!(std::fs::read_to_string(caminho1).unwrap(), har);
+
+    // Determinismo BLAKE3: o mesmo conteúdo devolve exatamente o mesmo nome e caminho
+    let (st_dup, a1_dup) = post_texto(&format!("/api/conversas/{id}/anexo?ext=har"), &har);
+    assert_eq!(st_dup, 200);
+    assert_eq!(a1_dup["nome"], a1["nome"]);
+    assert_eq!(a1_dup["caminho"], a1["caminho"]);
 
     // Explorador reconhece .har como texto (para o VisorDados abrir estruturado)
     let enc = caminho1.replace('/', "%2F").replace(' ', "%20");
@@ -50,18 +66,29 @@ fn salvar_anexo_texto_grande_e_abrir_como_texto() {
     assert_eq!(info["especie"], "texto");
     assert_eq!(info["tamanho"], har.len() as u64);
 
-    // 2. Segundo colado (500 linhas de texto): numera sequencialmente colado-2.txt sem sobrescrever
+    // 2. Segundo colado (500 linhas de texto): gera novo hash BLAKE3 sem sobrescrever o anterior
     let texto_500: String = (1..=500).map(|i| format!("linha {i}\n")).collect();
     let (st2, a2) = post_texto(&format!("/api/conversas/{id}/anexo?ext=txt"), &texto_500);
     assert_eq!(st2, 200, "resposta: {a2}");
-    assert_eq!(a2["nome"], "colado-2.txt");
+    let nome2 = a2["nome"].as_str().unwrap();
+    let hex2 = nome2
+        .strip_prefix("anexo-")
+        .and_then(|s| s.strip_suffix(".txt"))
+        .unwrap_or("");
+    assert_eq!(hex2.len(), 16, "esperava anexo-<16hex>.txt, veio {nome2}");
+    assert_ne!(nome1, nome2);
     assert_eq!(a2["tamanho"], texto_500.len() as u64);
     assert_eq!(a2["linhas"], 500);
 
     // 3. Extensão inválida cai em .txt
     let (st3, a3) = post_texto(&format!("/api/conversas/{id}/anexo?ext=../../etc"), "abc");
     assert_eq!(st3, 200, "resposta: {a3}");
-    assert_eq!(a3["nome"], "colado-3.txt");
+    let nome3 = a3["nome"].as_str().unwrap();
+    let hex3 = nome3
+        .strip_prefix("anexo-")
+        .and_then(|s| s.strip_suffix(".txt"))
+        .unwrap_or("");
+    assert_eq!(hex3.len(), 16, "esperava anexo-<16hex>.txt, veio {nome3}");
     assert_eq!(a3["linhas"], 1);
 
     // 4. Conversa inexistente devolve 404

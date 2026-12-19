@@ -88,8 +88,27 @@ fn tabela_texto(v: Option<&toml::Value>) -> Value {
     Value::Object(m)
 }
 
+pub fn existe_em(pasta_atelier_base: &std::path::Path, id: &str) -> bool {
+    if id.is_empty()
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains("..")
+        || id.contains('\0')
+    {
+        return false;
+    }
+    if DE_FABRICA.contains(&id) {
+        return true;
+    }
+    let dir = pasta_atelier_base.join("temas");
+    if dir.join(format!("{id}.toml")).exists() {
+        return true;
+    }
+    SEMENTES.iter().any(|(s, _)| *s == id) && !dir.join(format!("{id}.toml.off")).exists()
+}
+
 pub fn existe(id: &str) -> bool {
-    DE_FABRICA.contains(&id) || pasta().join(format!("{id}.toml")).exists()
+    existe_em(&pasta_atelier(), id)
 }
 
 #[cfg(test)]

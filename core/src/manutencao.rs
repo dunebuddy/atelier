@@ -84,7 +84,11 @@ mod testes {
         let base = std::env::temp_dir().join(format!("atelier-backup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
-        let conn = db::abrir(&base.join("atelier.db")).unwrap();
+        let dev = crate::sync::DeviceLocal::para_teste(
+            "teste-manutencao",
+            crate::sync::identidade::os_normalizado(),
+        );
+        let conn = db::abrir_com_device(&base.join("atelier.db"), &dev).unwrap();
         db::criar_item(&conn, &json!({"titulo": "guardado"})).unwrap();
         for _ in 0..3 {
             fazer_backup(&conn, &base, 2).unwrap();

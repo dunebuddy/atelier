@@ -176,12 +176,28 @@ export interface Nota {
   autor: string;
   criado_em: string;
   editado_em?: string | null;
+  tem_conflito?: boolean;
 }
 
 export interface Versao {
   id: number;
   conteudo: string;
   autor: string;
+  criado_em: string;
+  conflito?: boolean;
+  conflito_origem?: string | null;
+}
+
+export interface ConflitoTexto {
+  id: number;
+  alvo: "item" | "nota";
+  alvo_id: number;
+  item_id: number;
+  item_codigo: string;
+  item_titulo: string;
+  conteudo: string;
+  autor: string;
+  conflito_origem: string | null;
   criado_em: string;
 }
 
@@ -197,6 +213,10 @@ export interface Item {
   atualizado_em: string;
   /** a estrela: campo fixo de todo documento */
   favorito?: boolean;
+  /** total de versões de conflito pendentes no documento e nas suas notas ativas */
+  conflitos_count?: number;
+  /** total de versões de conflito pendentes apenas no corpo do documento */
+  conflitos_corpo?: number;
   corpo?: string;
   notas?: Nota[];
   /** na lixeira desde quando */
@@ -219,6 +239,75 @@ export interface Entrada {
   modificado: string | null;
   /** pasta · pdf · markdown · html · imagem · video · audio · texto · outro */
   especie: string;
+  /** true quando o item existe apenas no manifesto da Rede Pessoal (ainda não baixado) */
+  remoto?: boolean;
+  /** true quando o arquivo está sendo baixado pela fila de carga */
+  baixando?: boolean;
+  /** 0..=100 quando baixando == true */
+  progresso_pct?: number | null;
+  /** UUID do arquivo no manifesto sync_arquivos */
+  arquivo_uuid?: string;
+}
+
+export interface InfoArquivo {
+  caminho: string;
+  nome: string;
+  especie: string;
+  tamanho: number;
+  modificado: string | null;
+  ver?: string | null;
+}
+
+export interface RespostaHidratacao202 {
+  status: "baixando" | "par_offline" | "rede_inativa";
+  bancada_id: string;
+  arquivo_uuid: string;
+  caminho_relativo: string;
+  tamanho_bytes: number;
+  bytes_baixados: number;
+  progresso_pct: number;
+  par_online: boolean;
+}
+
+export type ResultadoInfoArquivo =
+  | ({ local: true } & InfoArquivo)
+  | { local: false; hidratacao: RespostaHidratacao202 };
+
+export type ResultadoSyncHidratar =
+  | { local: true; caminho: string; caminho_relativo: string }
+  | { local: false; hidratacao: RespostaHidratacao202 };
+
+export type ResultadoRestaurarPasta =
+  | { local: true; restaurada: boolean; arquivos?: number }
+  | { local: false; hidratacao: RespostaHidratacao202 };
+
+export interface TransferenciaAtivaUi {
+  bancada_id: string;
+  bancada: string;
+  arquivo_uuid: string;
+  caminho_relativo: string;
+  prioridade: "p0" | "p2";
+  bytes_baixados: number;
+  tamanho_bytes: number;
+  progresso_pct: number;
+  direcao: "down" | "up";
+}
+
+/** Formatação legível de bytes (B, KB, MB, GB) para a UI de rede e downloads. */
+export function formatarBytes(bytes: number): string {
+  const b = Math.max(0, Number.isFinite(bytes) ? bytes : 0);
+  if (b < 1024) return `${Math.round(b)} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(b >= 100 * 1024 ? 0 : 1)} KB`;
+  if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(b >= 100 * 1024 * 1024 ? 0 : 1)} MB`;
+  return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+/** Formatação legível de taxa de transferência (B/s, KB/s, MB/s). */
+export function formatarTaxa(bps: number): string {
+  const b = Math.max(0, Number.isFinite(bps) ? bps : 0);
+  if (b < 1024) return `${Math.round(b)} B/s`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(b >= 100 * 1024 ? 0 : 1)} KB/s`;
+  return `${(b / (1024 * 1024)).toFixed(1)} MB/s`;
 }
 
 export interface Arquivo {
@@ -239,6 +328,44 @@ export interface Resumo {
   favorito?: boolean;
   /** as propriedades, para mostrar o status ao lado */
   props?: Props;
+}
+
+let tokenRedeCache: string | null = null;
+let tokenRedePromessa: Promise<string | null> | null = null;
+
+/** Obtém e mantém somente em RAM o token de sessão da janela (IPC Tauri `token_rede_janela`). */
+async function obterTokenRedeJanela(): Promise<string | null> {
+  if (tokenRedeCache) return tokenRedeCache;
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return null;
+  if (!tokenRedePromessa) {
+    tokenRedePromessa = import("@tauri-apps/api/core")
+      .then(({ invoke }) => invoke<string>("token_rede_janela"))
+      .then((tok) => {
+        tokenRedeCache = tok;
+        return tok;
+      })
+      .catch((err) => {
+        tokenRedePromessa = null;
+        throw err;
+      });
+  }
+  return tokenRedePromessa;
+}
+
+async function reqRedeMutante<T>(metodo: string, caminho: string, corpo?: unknown, signal?: AbortSignal): Promise<T> {
+  const token = await obterTokenRedeJanela();
+  const headers: Record<string, string> = {};
+  if (corpo !== undefined) headers["Content-Type"] = "application/json";
+  if (token) headers["x-atelier-rede-token"] = token;
+  const r = await fetch(BASE + caminho, {
+    method: metodo,
+    signal,
+    headers,
+    body: corpo !== undefined ? JSON.stringify(corpo) : undefined,
+  });
+  const dados = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(dados.erro ?? `erro ${r.status}`);
+  return dados as T;
 }
 
 async function req<T>(metodo: string, caminho: string, corpo?: unknown, signal?: AbortSignal): Promise<T> {
@@ -291,6 +418,8 @@ export const api = {
   versoesNota: (id: number) => req<Versao[]>("GET", `/notas/${id}/versoes`),
   versoesItem: (id: number) => req<Versao[]>("GET", `/itens/${id}/versoes`),
   restaurarVersao: (id: number) => req("POST", `/versoes/${id}/restaurar`),
+  conflitosTexto: () => req<ConflitoTexto[]>("GET", "/conflitos"),
+  dispensarConflito: (id: number) => req<{ ok: boolean }>("POST", `/versoes/${id}/dispensar`),
   restaurarItem: (id: number) => req("POST", `/itens/${id}/restaurar`),
   /** liga (ou desliga) o item `de` ao `para` numa propriedade de relação */
   ligar: (de: number, prop: number, para: number | string, desligar = false) => req("POST", `/itens/${de}/ligar`, { prop, para, desligar }),
@@ -307,10 +436,16 @@ export const api = {
     if (f.q) p.set("q", f.q);
     return req<Segredo[]>("GET", `/cofre${p.size ? `?${p}` : ""}`);
   },
-  cofreCriar: (d: { nome: string; descricao?: string; chave?: string; valor: string; documento?: string | null }) => req<{ id: number }>("POST", "/cofre", d),
-  cofreMudar: (id: number, d: Partial<{ nome: string; descricao: string; chave: string; valor: string; documento: string | null }>) => req("PATCH", `/cofre/${id}`, d),
-  cofreApagar: (id: number) => req("DELETE", `/cofre/${id}`),
-  cofreValor: (id: number) => req<{ valor: string }>("GET", `/cofre/${id}/valor`),
+  cofreCriar: (d: { nome: string; descricao?: string; chave?: string; valor: string; documento?: string | null }) => req<{ id: number; uuid: string }>("POST", "/cofre", d),
+  cofreMudar: (id: number | string, d: Partial<{ nome: string; descricao: string; chave: string; valor: string; documento: string | null }>) => req("PATCH", `/cofre/${encodeURIComponent(String(id))}`, d),
+  cofreApagar: (id: number | string) => req("DELETE", `/cofre/${encodeURIComponent(String(id))}`),
+  cofreValor: (id: number | string) => req<{ valor: string }>("GET", `/cofre/${encodeURIComponent(String(id))}/valor`),
+  pedirSegredo: (ref: number | string, agente = "Agente", motivo = "") =>
+    req<{ id: number; uuid: string; nome: string; chave: string; valor: string }>(
+      "POST",
+      "/cofre/pedir",
+      typeof ref === "number" ? { id: ref, agente, motivo } : { referencia: ref, agente, motivo },
+    ),
   cofreExportarChave: (senha: string, destino?: string | null) => req<{ caminho: string }>("POST", "/cofre/chave/exportar", { senha, destino }),
   cofreImportarChave: (senha: string, origem: string) => req("POST", "/cofre/chave/importar", { senha, origem }),
   cofreResponder: (pedido: number, permitir: boolean, minutos: number) => req("POST", "/cofre/resposta", { pedido, permitir, minutos }),
@@ -329,8 +464,20 @@ export const api = {
   analisarAposentar: (id: number) => req<AnaliseAposentar>("GET", `/itens/${id}/aposentar`),
   /** Compacta a pasta em <bancada>/aposentados/ e tira de itens/; `remover` vai para a Lixeira. */
   aposentar: (id: number, remover: string[]) => req<ResultadoAposentar>("POST", `/itens/${id}/aposentar`, { remover }),
-  /** Descompacta a pasta aposentada de volta (ao reabrir o workspace). */
-  restaurarPasta: (id: number) => req<{ restaurada: boolean; arquivos?: number }>("POST", `/itens/${id}/restaurar-pasta`),
+  /** Descompacta a pasta aposentada de volta (ao reabrir o workspace), reconhecendo 202 quando o .zip está remoto. */
+  restaurarPasta: async (id: number): Promise<ResultadoRestaurarPasta> => {
+    const r = await fetch(BASE + `/itens/${id}/restaurar-pasta`, { method: "POST" });
+    const dados = await r.json().catch(() => ({}));
+    if (r.status === 202) {
+      return { local: false, hidratacao: dados as RespostaHidratacao202 };
+    }
+    if (!r.ok) throw new Error(dados.erro ?? `erro ${r.status}`);
+    return {
+      local: true,
+      restaurada: Boolean(dados.restaurada),
+      arquivos: typeof dados.arquivos === "number" ? dados.arquivos : undefined,
+    };
+  },
   arquivos: (id: number) => req<Arquivo[]>("GET", `/itens/${id}/arquivos`),
   trazerArquivos: (id: number, caminhos: string[], destino = "insumos") =>
     req<{ copiados: string[]; pasta: string }>("POST", `/itens/${id}/arquivos`, { caminhos, destino }),
@@ -338,9 +485,55 @@ export const api = {
   abrirUrl: (url: string) => req("POST", "/abrir-url", { url }),
   verificarSite: (url: string, signal?: AbortSignal) =>
     req<{ bloqueado: boolean; motivo: string | null; url_final: string | null }>("GET", `/site/verificar?url=${encodeURIComponent(url)}`, undefined, signal),
-  explorar: (caminho: string) => req<{ caminho: string; pai: string | null; entradas: Entrada[] }>("GET", `/explorar?caminho=${encodeURIComponent(caminho)}`),
-  infoArquivo: (caminho: string) =>
-    req<{ caminho: string; nome: string; especie: string; tamanho: number; modificado: string | null; ver?: string | null }>("GET", `/arquivo/info?caminho=${encodeURIComponent(caminho)}`),
+  explorar: (caminho: string) =>
+    req<{ caminho: string; pai: string | null; raiz_bancada?: string; entradas: Entrada[] }>(
+      "GET",
+      `/explorar?caminho=${encodeURIComponent(caminho)}`,
+    ),
+  infoArquivoStatus: async (caminho: string): Promise<ResultadoInfoArquivo> => {
+    const r = await fetch(BASE + `/arquivo/info?caminho=${encodeURIComponent(caminho)}`);
+    const dados = await r.json().catch(() => ({}));
+    if (r.status === 202) {
+      return { local: false, hidratacao: dados as RespostaHidratacao202 };
+    }
+    if (!r.ok) throw new Error(dados.erro ?? `erro ${r.status}`);
+    return { local: true, ...(dados as InfoArquivo) };
+  },
+  infoArquivo: async (caminho: string): Promise<InfoArquivo> => {
+    const res = await api.infoArquivoStatus(caminho);
+    if (!res.local) {
+      throw new Error(
+        res.hidratacao.status === "baixando"
+          ? "Este arquivo ainda está sendo baixado da Rede Pessoal."
+          : "Este arquivo está em outro computador da sua Rede Pessoal.",
+      );
+    }
+    return res;
+  },
+  syncHidratar: async (
+    caminho_relativo: string,
+    bancada?: string,
+    esperar_ms?: number,
+  ): Promise<ResultadoSyncHidratar> => {
+    const corpo: { caminho_relativo: string; bancada?: string; esperar_ms?: number } = { caminho_relativo };
+    if (bancada) corpo.bancada = bancada;
+    if (esperar_ms !== undefined) corpo.esperar_ms = esperar_ms;
+    const r = await fetch(BASE + "/sync/hidratar", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(corpo),
+    });
+    const dados = await r.json().catch(() => ({}));
+    if (r.status === 202) {
+      return { local: false, hidratacao: dados as RespostaHidratacao202 };
+    }
+    if (!r.ok) throw new Error(dados.erro ?? `erro ${r.status}`);
+    return {
+      local: true,
+      caminho: String(dados.caminho ?? ""),
+      caminho_relativo: String(dados.caminho_relativo ?? caminho_relativo),
+    };
+  },
   salvarArquivo: (caminho: string, conteudo: string, modificado: string | null) =>
     req<{ ok: boolean; modificado: string | null }>("PUT", "/arquivo", { caminho, conteudo, modificado }),
   /** Cria (ou opcionalmente sobrescreve) um arquivo de texto na bancada (ex.: novo `.map.json` ou exportação `.canvas`). */
@@ -421,6 +614,65 @@ export const api = {
   hooks: () => req<HookAgente[]>("GET", "/hooks"),
   instalarHook: (id: string) => req<{ arquivo: string }>("POST", `/hooks/${id}`),
   removerHook: (id: string) => req<{ arquivo: string }>("DELETE", `/hooks/${id}`),
+
+  // Rede Pessoal (feature `rede` no núcleo; 404 = núcleo sem feature `rede`; outros erros lançam exceção)
+  redeEstado: async (): Promise<EstadoRedeUi | null> => {
+    const r = await fetch(BASE + "/rede/estado");
+    if (r.status === 404) return null;
+    const dados = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(dados.erro ?? `erro ${r.status}`);
+    return dados as EstadoRedeUi;
+  },
+  redeInterfaces: async (): Promise<InterfaceRedeUi[] | null> => {
+    const r = await fetch(BASE + "/rede/interfaces");
+    if (r.status === 404) return null;
+    const dados = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(dados.erro ?? `erro ${r.status}`);
+    return (dados.interfaces ?? []) as InterfaceRedeUi[];
+  },
+  redeAtualizarConfig: (d: AtualizarConfigRedeReq) => reqRedeMutante<ConfigRede>("PATCH", "/rede/config", d),
+  redeCriar: (d: { nick: string; interfaces?: string[]; porta?: number }) => reqRedeMutante<ResultadoCriarRede>("POST", "/rede/criar", d),
+  redePausar: () => reqRedeMutante<{ ok: boolean; estado: EstadoRede }>("POST", "/rede/pausar"),
+  redeRetomar: () => reqRedeMutante<{ ok: boolean; estado: EstadoRede }>("POST", "/rede/retomar"),
+  redePareamentoIniciar: (d?: ReqIniciarPareamento) =>
+    reqRedeMutante<ResultadoIniciarPareamento>("POST", "/rede/pareamento/iniciar", d ?? {}),
+  redePareamentoConfirmarSas: (sessao_id: string, aceito: boolean) =>
+    reqRedeMutante<ResultadoConfirmarSas>("POST", "/rede/pareamento/confirmar-sas", { sessao_id, aceito }),
+  redePareamentoCancelar: () => reqRedeMutante<{ ok: boolean }>("POST", "/rede/pareamento/cancelar"),
+  redeEntrar: (d: ReqEntrarRede) => reqRedeMutante<ResultadoEntrarRede>("POST", "/rede/entrar", d),
+  redeResolverConflitoBancada: (d: { bancada_id: string; nome_rede?: string; escolha: EscolhaConflitoBancada }) =>
+    reqRedeMutante<ResultadoResolverConflito>("POST", "/rede/bancadas/resolver-conflito", d),
+  redeRevogarDispositivo: (id: string, motivo?: string) =>
+    reqRedeMutante<ResultadoRevogarDispositivo>("POST", `/rede/dispositivos/${encodeURIComponent(id)}/revogar`, motivo !== undefined ? { motivo } : {}),
+  redePreChecarAssumir: (conversaId: number) =>
+    reqRedeMutante<PreChecagemAssumirUi>("POST", `/rede/conversas/${conversaId}/pre-checar-assumir`),
+  redeAssumirConversa: (conversaId: number, dados?: { cwd_local?: string; forcar_parar?: boolean; forcar_offline?: boolean }) =>
+    reqRedeMutante<ResultadoAssumir>("POST", `/rede/conversas/${conversaId}/assumir`, dados ?? {}),
+  redeCompanionOptIn: (conversaId: number, permitido: boolean) =>
+    reqRedeMutante<{ ok: boolean; conversa_uuid: string; permitido: boolean }>(
+      "POST",
+      `/rede/conversas/${conversaId}/companion-optin`,
+      { permitido },
+    ),
+  redeCmdRemotoConversa: (conversaId: number, acao: AcaoConversaRemota, requestUuid?: string) =>
+    reqRedeMutante<ConversaCmdResp>("POST", `/rede/conversas/${conversaId}/cmd-remoto`, {
+      acao,
+      ...(requestUuid ? { request_uuid: requestUuid } : {}),
+    }),
+  redeAssinarConversa: (conversaId: number) =>
+    reqRedeMutante<{ ok: boolean }>("POST", `/rede/conversas/${conversaId}/assinar`),
+  redeDesassinarConversa: (conversaId: number) =>
+    reqRedeMutante<{ ok: boolean }>("POST", `/rede/conversas/${conversaId}/desassinar`),
+  redeEnviarHandoff: (dados: { item_id?: number; conversa_id?: number }) =>
+    reqRedeMutante<HandoffTelaInfo>("POST", "/rede/handoff", dados),
+  redeResolverHandoff: (dados: { bancada_id: string; item_uuid?: string | null; conversa_uuid?: string | null }) =>
+    reqRedeMutante<HandoffResolvidoUi>("POST", "/rede/handoff/resolver", dados),
+  redeReautorizarComSemente: (codigoSemente: string) =>
+    reqRedeMutante<{ ok: boolean; emitido_em: number; expira_em: number }>("POST", "/rede/reautorizar-com-semente", {
+      codigo_semente: codigoSemente,
+    }),
+  redeArbitrarFork: (dados: { codigo_semente: string; dispositivo_revogado_pub_hex?: string | null; justificativa: string }) =>
+    reqRedeMutante<{ ok: boolean }>("POST", "/rede/arbitrar-fork", dados),
 };
 
 export type Layout = "tabela" | "lista" | "kanban" | "linha";
@@ -658,6 +910,321 @@ export interface Preferencias {
   orquestrador: { escolhe: string; ligado: boolean; liberados?: string[]; vetados: string[]; diretivas: Record<string, string>; juntas?: number };
   /** por id da integração: Terminal, Executor e Prompt (tudo desligado até ligar) */
   agentes: Record<string, UsoAgente>;
+  /** Rede Pessoal (Configurações → Rede): nasce sempre desligada */
+  rede?: ConfigRede;
+}
+
+// ---------- Rede Pessoal (core/src/rede/api.rs e gerente.rs) ----------
+
+export type EstadoRede = "desligada" | "ativa" | "pausada";
+export type PapelDispositivo = "par" | "librarian" | "companion";
+export type EstadoDispositivo = "ativo" | "revogado" | "aposentado" | "suspenso";
+export type EstadoWorker = "desligado" | "disponivel" | "drenando" | "pausado";
+export type EscolhaConflitoBancada = "pasta_separada" | "arquivar_local";
+
+export interface ConfigRede {
+  estado: EstadoRede;
+  porta: number;
+  interfaces: string[];
+  descoberta_lan: boolean;
+  controle_remoto_bloqueado: boolean;
+  enderecos_pares?: Record<string, string[]>;
+}
+
+export interface DispositivoRedeUi {
+  device_id: string;
+  device_pub: number[];
+  x25519_pub: number[];
+  nome: string;
+  papel: PapelDispositivo;
+  capacidades: string[];
+  status: EstadoDispositivo;
+  delegado_por?: string | null;
+  enderecos: string[];
+  visto_em?: string | null;
+  os: string;
+  agentes_disponiveis: string[];
+  aceita_worker: boolean;
+  max_slots: number;
+  estado_worker: EstadoWorker;
+  device_pub_hex: string;
+  vigencia_emitido_em: number | null;
+  vigencia_expira_em: number | null;
+  vigencia_valida: boolean;
+  online: boolean;
+  rota: string | null;
+}
+
+export interface PendenteAprovacaoUi {
+  sessao_id: string;
+  metodo: "pake" | "qr" | string;
+  sas: string | null;
+  candidato_nome: string;
+  candidato_os: string;
+  papel: PapelDispositivo;
+}
+
+export interface SasClientePendenteUi {
+  sessao_id: string;
+  sas: string;
+  papel: PapelDispositivo;
+}
+
+export interface PareamentoEstadoUi {
+  ativa: boolean;
+  expira_em: number | null;
+  tentativas_restantes: number;
+  papel_autorizado: PapelDispositivo | null;
+  pendente_aprovacao: PendenteAprovacaoUi | null;
+  sas_cliente_pendente: SasClientePendenteUi | null;
+}
+
+export interface ConflitoBancadaUi {
+  bancada_id: string;
+  nome_rede: string;
+  nome_local: string;
+  caminho_local: string;
+  tem_cofre: boolean;
+}
+
+export interface ConversaMetaBastao {
+  uuid?: string;
+  mandatario_device_id?: string;
+  mandatario_geracao?: number;
+  mandatario_turno_ativo?: string;
+  mandatario_turno_id?: string | null;
+  ultimo_os?: string;
+}
+
+export interface ArquivosBaixandoUi {
+  qtd: number;
+  bytes: number;
+}
+
+export interface PreChecagemAssumirUi {
+  pronto: boolean;
+  motivo_bloqueio: string | null;
+  cli_ok: boolean;
+  mcps_faltando: string[];
+  precisa_mapear_cwd: boolean;
+  cwd_origem: string | null;
+  cwd_resolvido: string | null;
+  avisos_cross_os: string[];
+  p1_em_dia: boolean;
+  mandatario_device_id: string;
+  mandatario_nome: string | null;
+  mandatario_online: boolean;
+  mandatario_geracao: number;
+  ultimo_os: string;
+  os_atual: string;
+  arquivos_baixando: ArquivosBaixandoUi;
+}
+
+export interface ResultadoAssumir {
+  modo: "online" | "offline" | "local" | string;
+  nova_geracao: number;
+  avisos_cross_os: string[];
+  cwd_local: string | null;
+  aviso?: string | null;
+}
+
+export type AcaoConversaRemota =
+  | { acao: "responder"; evento: number; valor: unknown }
+  | { acao: "parar" }
+  | { acao: "enviar"; texto: string; anexos_uuids?: string[]; referencias?: unknown[] }
+  | { acao: "permissao"; evento: number; opcao: string; sha256_comando: string; expira_em: number }
+  | { acao: "trocar"; agente: string };
+
+export interface ConversaCmdResp {
+  request_uuid: string;
+  ok: boolean;
+  erro?: string | null;
+  codigo?: string | null;
+  duplicata: boolean;
+}
+
+export interface HandoffTelaInfo {
+  bancada_id: string;
+  item_uuid?: string | null;
+  conversa_uuid?: string | null;
+  device_id: string;
+  device_nome: string;
+  atualizado_em: string;
+}
+
+export interface HandoffResolvidoUi {
+  bancada_caminho: string;
+  bancada_nome: string;
+  item_id: number | null;
+  conversa_id: number | null;
+}
+
+export interface EstadoRedeUi {
+  estado: EstadoRede;
+  chaveiro_ok: boolean;
+  chaveiro_erro: string | null;
+  dono_id: string | null;
+  nick: string | null;
+  tag: string | null;
+  device_id: string | null;
+  device_nome: string | null;
+  os: string;
+  porta: number;
+  interfaces: string[];
+  descoberta_lan: boolean;
+  controle_remoto_bloqueado: boolean;
+  sinal_atencao: boolean;
+  motivo_atencao: string | null;
+  dispositivos: DispositivoRedeUi[];
+  pareamento: PareamentoEstadoUi;
+  pendencias_sync: number;
+  conflitos_bancada: ConflitoBancadaUi[];
+  p1_em_dia: boolean;
+  conflitos_texto: number;
+  conflitos_arquivo: number;
+  p0_pendentes: number;
+  p2_pendentes: number;
+  bytes_pendentes_p0: number;
+  bytes_pendentes_p2: number;
+  taxa_down_bps: number;
+  taxa_up_bps: number;
+  transferencias_ativas: TransferenciaAtivaUi[];
+  ultimo_handoff?: HandoffTelaInfo | null;
+}
+
+export type RotaInterfaceRede = "lan" | "tailscale" | "cgnat";
+
+export interface InterfaceRedeUi {
+  nome: string;
+  ip: string;
+  rota: RotaInterfaceRede;
+  padrao_selecionada: boolean;
+}
+
+export type InterfaceRede = InterfaceRedeUi;
+
+export interface AtualizarConfigRedeReq {
+  porta?: number;
+  interfaces?: string[];
+  descoberta_lan?: boolean;
+  controle_remoto_bloqueado?: boolean;
+}
+
+export interface ResultadoCriarRede {
+  codigo_recuperacao: string;
+  dono_id: string;
+  nick: string;
+  tag: string;
+  device_id: string;
+  porta: number;
+  interfaces: string[];
+  aviso: string | null;
+}
+
+export interface ReqIniciarPareamento {
+  papel_autorizado?: PapelDispositivo;
+  bancadas_autorizadas?: string[];
+}
+
+export interface ResultadoIniciarPareamento {
+  codigo_curto: string;
+  qr_payload: string;
+  qr_svg: string;
+  fingerprint_sha256: string;
+  enderecos: string[];
+  expira_em: number;
+  tentativas_restantes: number;
+  papel_autorizado: PapelDispositivo;
+  bancadas_autorizadas: string[];
+}
+
+export interface ResultadoConfirmarSas {
+  sessao_id: string;
+  aceito: boolean;
+  lado: string;
+}
+
+export interface ReqEntrarRede {
+  qr_payload?: string;
+  endereco?: string;
+  codigo_curto?: string;
+  papel?: PapelDispositivo;
+  nome_dispositivo?: string;
+  interfaces?: string[];
+  porta?: number;
+}
+
+export type ResultadoEntrarRede =
+  | { status: "aguardando_sas"; sessao_id: string; sas: string; papel: PapelDispositivo }
+  | { status: "concluido"; dono_id: string; nick: string; tag: string; device_id: string; conflitos_bancada: ConflitoBancadaUi[]; aviso?: string | null };
+
+export interface ResultadoResolverConflito {
+  bancada_id: string;
+  escolha: EscolhaConflitoBancada | string;
+  nome_bancada: string;
+  caminho_rede: string;
+  caminho_arquivado: string | null;
+}
+
+export interface SegredosParaTrocarUi {
+  bancada: string;
+  bancada_id: string | null;
+  nomes: string[];
+}
+
+export interface ResultadoRevogarDispositivo {
+  device_id: string;
+  device_pub_hex: string;
+  revogados_em_cascata: string[];
+  novas_versoes: Record<string, number>;
+  segredos_para_trocar: SegredosParaTrocarUi[];
+}
+
+export interface EventoRedeTela {
+  acao: "rede";
+  evento: string;
+  estado?: EstadoRede;
+  dono_id?: string;
+  nick?: string;
+  tag?: string;
+  device_id?: string;
+  device_pub_hex?: string;
+  nome?: string;
+  os?: string;
+  papel?: PapelDispositivo;
+  rota?: string;
+  lado?: string;
+  metodo?: "pake" | "qr" | string;
+  sessao_id?: string;
+  sas?: string | null;
+  candidato_nome?: string | null;
+  candidato_os?: string | null;
+  expira_em?: number;
+  tentativas_restantes?: number;
+  erro?: string;
+  motivo?: string;
+  bancada_id?: string;
+  escolha?: string;
+  conflitos_bancada?: ConflitoBancadaUi[];
+  revogados_em_cascata?: string[];
+  controle_remoto_bloqueado?: boolean;
+  p1_em_dia?: boolean;
+  conflitos_salvos?: number;
+  aplicadas?: number;
+  item_uuid?: string | null;
+  conversa_uuid?: string | null;
+  device_nome?: string;
+  atualizado_em?: string;
+  mandatario_geracao?: number;
+  dados?: Record<string, unknown>;
+  emitido_em?: number;
+  arquivo_uuid?: string;
+  caminho_relativo?: string;
+  caminho_backup?: string | null;
+  bytes_baixados?: number;
+  tamanho_bytes?: number;
+  progresso_pct?: number;
+  direcao?: "down" | "up";
 }
 
 // ---------- ajudantes do esquema ----------
@@ -692,6 +1259,7 @@ export function corAleatoria(): Cor {
 /** Um segredo do cofre da bancada, sem o valor. */
 export interface Segredo {
   id: number;
+  uuid: string;
   nome: string;
   descricao: string;
   chave: string;

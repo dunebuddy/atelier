@@ -190,7 +190,8 @@ function Markdown({ texto, md, pasta, raiz, refs }: { texto: string; md: Marked 
         const seg = t.closest<HTMLElement>("[data-segredo]");
         if (seg) {
           e.preventDefault();
-          copiarSegredo(Number(seg.getAttribute("data-segredo")), refs?.campos[seg.getAttribute("data-ref-nome") ?? ""] ?? "segredo");
+          const refSeg = seg.getAttribute("data-segredo");
+          if (refSeg) copiarSegredo(refSeg, refs?.campos[seg.getAttribute("data-ref-nome") ?? ""] ?? "segredo");
           return;
         }
         const ref = refs && t.closest<HTMLElement>("[data-ref]");
@@ -1091,11 +1092,11 @@ function EntradaValor({ ctx, k, placeholder }: { ctx: Ctx; k: string; placeholde
     const valor = doc.valores?.[k] ?? "";
     if (!valor.trim()) return avisar("Escreva o valor primeiro; depois o cadeado guarda no cofre.");
     try {
-      const { id } = await api.cofreCriar({
+      const { id, uuid } = await api.cofreCriar({
         nome: `${rotulo}${doc.titulo ? ` · ${doc.titulo}` : ""}`, chave: k, valor,
         descricao: `Do checklist ${nomeDe(caminho)}`, documento: donoDaPasta(caminho)?.codigo ?? null,
       });
-      mudar(`Segredo · ${rotulo}`, (d) => valorParaOCofre(d, k, id));
+      mudar(`Segredo · ${rotulo}`, (d) => valorParaOCofre(d, k, uuid || id));
       avisar(`“${rotulo}” foi para o cofre. No checklist fica só a referência.`);
     } catch (e) {
       falhou(e);

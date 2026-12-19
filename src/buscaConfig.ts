@@ -363,6 +363,59 @@ export const INDICE_CONFIG: ItemBuscaConfig[] = [
     alvo: "Bancadas",
   },
 
+  // Rede Pessoal
+  {
+    id: "rede-pessoal",
+    secao: "rede",
+    secaoNome: "Rede",
+    grupoNome: "Esta máquina",
+    escopo: "maquina",
+    titulo: "Rede Pessoal e sincronização P2P",
+    descricao: "Cria uma Rede Pessoal, entra em uma rede existente ou pausa/retoma a sincronização (Modo offline).",
+    palavras: [
+      "rede", "rede pessoal", "sincronizacao", "sincronizacao p2p", "p2p", "sync",
+      "criar rede", "entrar em rede", "modo offline", "offline", "pausar rede", "retomar rede",
+      "chave de recuperacao", "nick", "conflito",
+    ],
+    alvo: "Rede Pessoal",
+  },
+  {
+    id: "rede-pareamento",
+    secao: "rede",
+    secaoNome: "Rede",
+    grupoNome: "Esta máquina",
+    escopo: "maquina",
+    titulo: "Parear aparelho (QR Code e código curto PAKE)",
+    descricao: "Abre janela temporária de pareamento com QR Code, código curto PAKE e conferência SAS de 6 dígitos.",
+    palavras: ["rede", "parear", "pareamento", "qr", "qr code", "qrcode", "codigo curto", "pake", "sas", "entrar em rede", "novo aparelho"],
+    alvo: "Rede Pessoal",
+  },
+  {
+    id: "rede-transporte",
+    secao: "rede",
+    secaoNome: "Rede",
+    grupoNome: "Esta máquina",
+    escopo: "maquina",
+    titulo: "Interfaces, porta TCP, descoberta na LAN e controle remoto",
+    descricao: "Escolhe interfaces privadas (LAN / Tailscale), porta TCP, descoberta UDP cega e bloqueio de controle remoto.",
+    palavras: [
+      "rede", "interfaces", "interface", "lan", "tailscale", "porta", "tcp", "udp",
+      "descoberta", "controle remoto", "bloquear controle remoto", "kill-switch", "transporte",
+    ],
+    alvo: "Interfaces privadas e porta TCP",
+  },
+  {
+    id: "rede-dispositivos",
+    secao: "rede",
+    secaoNome: "Rede",
+    grupoNome: "Esta máquina",
+    escopo: "maquina",
+    titulo: "Dispositivos da rede e revogação",
+    descricao: "Lista aparelhos pareados, rota (LAN/Tailscale), validade da vigência e revogação com rotação de chaves.",
+    palavras: ["rede", "dispositivos", "dispositivo", "aparelho", "aparelhos", "par", "pares", "revogar", "revogacao", "vigencia", "segredos", "cofre"],
+    alvo: "Dispositivos da rede",
+  },
+
   // Terminal
   {
     id: "terminal-fonte",

@@ -181,7 +181,7 @@ disser que comentou/respondeu lá: `comentarios` ler, ajuste o arquivo, `comenta
 curta, e abra o arquivo de novo. MANUAL: `como_funciona` com um assunto (tela, arquivos, sites, pastas, checklist, cofre, \
 comentarios...) traz o detalhe; consulte antes de improvisar. \
 QUANDO NÃO DER: se o usuário pedir algo que estas ferramentas não fazem, NÃO improvise por fora (arquivos, comandos, \
-banco): chame `nao_consigo` com o pedido e o que faltou, e diga a ele que ficou anotado. Antes, confira se a tela já faz (ver e copiar segredo no Cofre, por exemplo, já existe): `nao_consigo` é para o que falta mesmo. CHECKLIST: roteiro de execução com muitos passos (sessão, implantação, migração) não vira um monte de documentos nem um app HTML: é um arquivo <nome>.checklist.json na pasta do documento, que o atelier mostra como checklist e onde grava o progresso; leia o formato com `checklist` acao \"formato\" antes de criar. MAPA: quadro livre de nós e setas (personagens e cenas, módulos, fluxos, ideias ligadas) é um arquivo <nome>.map.json na pasta do documento, que o atelier mostra como mapa; leia o formato com `mapa` acao \"formato\" e mude SEMPRE por ações pontuais (adicionar_no, editar_seta...), nunca reescrevendo o arquivo, porque o usuário também mexe nele na tela. LINKS: para o usuário abrir um documento com um clique (de fora do atelier, numa mensagem), escreva atelier://doc/<código> (também atelier://visao/<nome> e atelier://bancada/<nome>; arquivo da pasta de um documento: atelier://doc/<código>/<caminho>). SEGREDOS: senha, secret, token ou chave que o usuário passar NUNCA fica em texto (documento, nota, checklist, arquivo): guarde no cofre com `segredo` acao \"guardar\" (ligado ao documento) e cite pelo nome; num checklist, o valor fica `cofre:<id>`. Para usar um valor, `segredo` acao \"ler\" (o usuário permite na tela); use só no comando, sem repetir na conversa. `segredos` lista sem os valores. BANCADA: você trabalha na bancada em que nasceu (a do terminal do atelier, ou a da pasta onde está); trocar_bancada só pede, o usuário aceita na tela.";
+banco): chame `nao_consigo` com o pedido e o que faltou, e diga a ele que ficou anotado. Antes, confira se a tela já faz (ver e copiar segredo no Cofre, por exemplo, já existe): `nao_consigo` é para o que falta mesmo. CHECKLIST: roteiro de execução com muitos passos (sessão, implantação, migração) não vira um monte de documentos nem um app HTML: é um arquivo <nome>.checklist.json na pasta do documento, que o atelier mostra como checklist e onde grava o progresso; leia o formato com `checklist` acao \"formato\" antes de criar. MAPA: quadro livre de nós e setas (personagens e cenas, módulos, fluxos, ideias ligadas) é um arquivo <nome>.map.json na pasta do documento, que o atelier mostra como mapa; leia o formato com `mapa` acao \"formato\" e mude SEMPRE por ações pontuais (adicionar_no, editar_seta...), nunca reescrevendo o arquivo, porque o usuário também mexe nele na tela. LINKS: para o usuário abrir um documento com um clique (de fora do atelier, numa mensagem), escreva atelier://doc/<código> (também atelier://visao/<nome> e atelier://bancada/<nome>; arquivo da pasta de um documento: atelier://doc/<código>/<caminho>). SEGREDOS: senha, secret, token ou chave que o usuário passar NUNCA fica em texto (documento, nota, checklist, arquivo): guarde no cofre com `segredo` acao \"guardar\" (ligado ao documento) e cite pelo nome; num checklist, o valor fica `cofre:<uuid>` (portável entre máquinas; `cofre:<id>` legado continua aceito). Para usar um valor, `segredo` acao \"ler\" (aceita uuid, `cofre:<uuid>`, id, nome ou chave; o usuário permite na tela); use só no comando, sem repetir na conversa. `segredos` lista sem os valores (com `uuid` e `id`). BANCADA: você trabalha na bancada em que nasceu (a do terminal do atelier, ou a da pasta onde está); trocar_bancada só pede, o usuário aceita na tela.";
 
 fn ferramentas() -> Value {
     #[allow(non_snake_case)]
@@ -458,7 +458,7 @@ fn ferramentas() -> Value {
         },
         {
             "name": "segredos",
-            "description": "Cofre de segredos da bancada (criptografado): lista os segredos SEM o valor (id, nome, descrição, chave, documento). Filtros: documento (código: só os dele; com descendentes: true, também os dos filhos, netos...) e busca (no nome, descrição ou chave). Para usar o valor, `segredo` ação ler.",
+            "description": "Cofre de segredos da bancada (criptografado): lista os segredos SEM o valor (id, uuid, nome, descrição, chave, documento). Filtros: documento (código: só os dele; com descendentes: true, também os dos filhos, netos...) e busca (no nome, descrição ou chave). Para usar o valor, `segredo` ação ler.",
             "inputSchema": { "type": "object", "properties": {
                 "documento": { "type": "string", "description": "código do documento" },
                 "descendentes": { "type": "boolean", "description": "com documento: inclui os segredos dos descendentes (Pai → Filhos)" },
@@ -467,10 +467,11 @@ fn ferramentas() -> Value {
         },
         {
             "name": "segredo",
-            "description": "Um segredo do cofre. ler (segredo = id, nome ou chave; motivo): pede o VALOR ao Paulo, que permite na tela (por alguns minutos ou só desta vez); ESPERA a resposta (até 2 min). Use o valor só no comando que precisa dele, sem repetir na conversa nem gravar em arquivo. guardar (nome, descricao, chave, valor, documento): põe um segredo novo no cofre (ex.: o Paulo colou uma senha e pediu para guardar); depois NÃO deixe o valor em texto em nenhum documento: cite o segredo pelo nome.",
+            "description": "Um segredo do cofre. ler (segredo = uuid, cofre:<uuid>, id legado, nome ou chave; motivo): pede o VALOR ao Paulo, que permite na tela (por alguns minutos ou só desta vez); ESPERA a resposta (até 2 min). Use o valor só no comando que precisa dele, sem repetir na conversa nem gravar em arquivo. guardar (nome, descricao, chave, valor, documento): põe um segredo novo no cofre (devolve id, uuid e referencia `cofre:<uuid>` portável entre máquinas); depois NÃO deixe o valor em texto em nenhum documento: cite o segredo pelo nome.",
             "inputSchema": { "type": "object", "properties": {
                 "acao": { "type": "string", "enum": ["ler", "guardar"] },
-                "segredo": { "type": "string", "description": "ler: id, nome ou chave" },
+                "segredo": { "type": "string", "description": "ler: uuid, cofre:<uuid>, id legado, nome ou chave" },
+                "uuid": { "type": "string", "description": "ler: uuid do segredo (alternativa portável a segredo/id)" },
                 "motivo": { "type": "string", "description": "ler: para que você precisa (aparece para o Paulo ao pedir)" },
                 "nome": { "type": "string", "description": "guardar: nome descritivo (ex.: Secret do app da API, DEV)" },
                 "descricao": { "type": "string" },
@@ -995,6 +996,212 @@ pub(crate) fn post_api_esperando(caminho: &str, corpo: &Value, segundos: u64) ->
     serde_json::from_str(corpo.trim()).map_err(|_| format!("resposta inesperada do app: {}", resp.lines().next().unwrap_or("")))
 }
 
+/// Avisa o app em melhor esforço que o MCP gravou em `atelier.db` ou `cofre.db`,
+/// acordando o sync P1 / cofre ao vivo conforme `escopo` (`"bancada" | "cofre" | "todos"`).
+fn notificar_sync_mcp_escopo(escopo: &str) {
+    let _ = post_api(
+        "/api/sync/notificar",
+        &json!({ "origem": "mcp", "escopo": escopo }),
+    );
+}
+
+/// Avisa o app em melhor esforço que o MCP gravou em `atelier.db`, acordando o sync P1 ao vivo.
+fn notificar_sync_mcp() {
+    notificar_sync_mcp_escopo("bancada");
+}
+
+/// POST na API local devolvendo `(status_http, json)`.
+fn post_api_com_status(
+    caminho: &str,
+    bancada_caminho: Option<&str>,
+    corpo: &Value,
+    segundos: u64,
+) -> Result<(u16, Value), String> {
+    use std::io::Read;
+    use std::net::TcpStream;
+    let mut s = TcpStream::connect(("127.0.0.1", atelier_core::api::porta()))
+        .map_err(|_| "o app atelier não está aberto".to_string())?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(segundos))).ok();
+    let b = corpo.to_string();
+    let cab_banc = bancada_caminho
+        .map(|c| format!("x-atelier-bancada: {}\r\n", atelier_core::api::codificar_bancada(c)))
+        .or_else(|| {
+            bancada_do_agente(&bancada::carregar())
+                .map(|x| format!("x-atelier-bancada: {}\r\n", atelier_core::api::codificar_bancada(&x.caminho)))
+        })
+        .unwrap_or_default();
+    let req = format!(
+        "POST {caminho} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{cab_banc}Connection: close\r\n\r\n{b}",
+        b.len(),
+    );
+    s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).map_err(|e| e.to_string())?;
+    let (cab, body) = resp.split_once("\r\n\r\n").unwrap_or((resp.as_str(), ""));
+    let status = cab
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|n| n.parse::<u16>().ok())
+        .ok_or_else(|| format!("resposta inesperada do app: {}", cab.lines().next().unwrap_or("")))?;
+    let v = serde_json::from_str(body.trim())
+        .map_err(|_| format!("resposta inesperada do app (HTTP {status})"))?;
+    Ok((status, v))
+}
+
+fn formatar_tamanho_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn extrair_caminho_relativo_bancada(
+    pasta_bancada: &std::path::Path,
+    alvo: &std::path::Path,
+) -> Option<String> {
+    let base = pasta_bancada
+        .canonicalize()
+        .unwrap_or_else(|_| pasta_bancada.to_path_buf());
+    let alvo_norm = if alvo.is_absolute() {
+        alvo.to_path_buf()
+    } else {
+        base.join(alvo)
+    };
+    let rel = alvo_norm
+        .strip_prefix(&base)
+        .or_else(|_| alvo_norm.strip_prefix(pasta_bancada))
+        .ok()?;
+    let partes: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if partes.is_empty() {
+        None
+    } else {
+        Some(partes.join("/"))
+    }
+}
+
+/// Garante que um arquivo da bancada esteja disponível localmente antes de ser lido pelo `atelier-mcp`.
+/// - Se já existe em disco, retorna imediatamente sem chamada HTTP;
+/// - Se ausente em disco mas presente em `sync_arquivos` (`apagado_em IS NULL`), chama
+///   `POST http://127.0.0.1:<porta>/api/sync/hidratar`;
+/// - Em `200 OK`, retorna o caminho local pronto; em `202 Accepted` (ou app fechado), devolve
+///   erro amigável informando status, tamanho e progresso da Rede Pessoal.
+fn garantir_arquivo_local(
+    pasta_bancada: &std::path::Path,
+    chave_bancada: &str,
+    conn: &Connection,
+    caminho_rel_ou_abs: &str,
+) -> Result<std::path::PathBuf, String> {
+    garantir_arquivo_local_com_espera(
+        pasta_bancada,
+        chave_bancada,
+        conn,
+        caminho_rel_ou_abs,
+        atelier_core::explorador::TIMEOUT_ESPERA_LAZY_SEGS * 1000,
+    )
+}
+
+/// Variante de [`garantir_arquivo_local`] com orçamento explícito de espera em milissegundos
+/// (usada em `ler_documento` para limitar o tempo acumulado de hidratação best-effort a no máximo 5s).
+fn garantir_arquivo_local_com_espera(
+    pasta_bancada: &std::path::Path,
+    chave_bancada: &str,
+    conn: &Connection,
+    caminho_rel_ou_abs: &str,
+    esperar_ms: u64,
+) -> Result<std::path::PathBuf, String> {
+    let entrada = std::path::Path::new(caminho_rel_ou_abs);
+    let abs = if entrada.is_absolute() {
+        entrada.to_path_buf()
+    } else {
+        pasta_bancada.join(caminho_rel_ou_abs.replace('/', std::path::MAIN_SEPARATOR_STR))
+    };
+
+    // Fast-path: já está no disco, zero HTTP.
+    if abs.is_file() {
+        return Ok(abs);
+    }
+
+    let Some(rel) = extrair_caminho_relativo_bancada(pasta_bancada, &abs) else {
+        return Ok(abs);
+    };
+    if atelier_core::sync::arquivos::validar_caminho_relativo_arquivo(&rel).is_err()
+        || !atelier_core::sync::arquivos::caminho_no_escopo_manifesto(&rel)
+    {
+        return Ok(abs);
+    }
+
+    let arq_opt = atelier_core::sync::arquivos::buscar_ativo_por_caminho(conn, &rel)
+        .map_err(|e| e.to_string())?;
+    let Some(arq) = arq_opt else {
+        return Ok(abs);
+    };
+
+    let limite_ms = atelier_core::explorador::TIMEOUT_ESPERA_LAZY_SEGS * 1000;
+    let esperar_efetivo = esperar_ms.min(limite_ms);
+    let timeout_http_s = (esperar_efetivo.div_ceil(1000) + 2).clamp(2, 10);
+    let payload = json!({
+        "bancada": chave_bancada,
+        "caminho_relativo": arq.caminho_relativo,
+        "esperar_ms": esperar_efetivo,
+    });
+    match post_api_com_status("/api/sync/hidratar", Some(chave_bancada), &payload, timeout_http_s) {
+        Ok((200, resp)) => {
+            let final_path = resp
+                .get("caminho")
+                .and_then(|v| v.as_str())
+                .map(std::path::PathBuf::from)
+                .unwrap_or(abs);
+            Ok(final_path)
+        }
+        Ok((202, resp)) => {
+            let status = resp.get("status").and_then(|v| v.as_str()).unwrap_or("baixando");
+            let tam = resp
+                .get("tamanho_bytes")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(arq.tamanho_bytes);
+            let pct = resp.get("progresso_pct").and_then(|v| v.as_u64()).unwrap_or(0);
+            let tam_fmt = formatar_tamanho_bytes(tam);
+            let msg = match status {
+                "par_offline" => format!(
+                    "o arquivo '{}' está remoto na Rede Pessoal ({tam_fmt}), mas nenhum par está online no momento",
+                    arq.caminho_relativo
+                ),
+                "rede_inativa" => format!(
+                    "o arquivo '{}' está remoto na Rede Pessoal ({tam_fmt}), mas a Rede Pessoal está desligada ou pausada no app",
+                    arq.caminho_relativo
+                ),
+                _ => format!(
+                    "o arquivo '{}' está sendo baixado da Rede Pessoal ({tam_fmt} — {pct}% concluído); tente novamente em instantes",
+                    arq.caminho_relativo
+                ),
+            };
+            Err(msg)
+        }
+        Ok((_, resp)) => {
+            let err = resp
+                .get("erro")
+                .and_then(|v| v.as_str())
+                .unwrap_or("não foi possível hidratar o arquivo remoto");
+            Err(err.to_string())
+        }
+        Err(_) => Err(format!(
+            "o arquivo '{}' está remoto na Rede Pessoal ({}) e o app atelier não está aberto para baixá-lo",
+            arq.caminho_relativo,
+            formatar_tamanho_bytes(arq.tamanho_bytes)
+        )),
+    }
+}
+
 fn chrono_hoje() -> String {
     db::agora()[..10].to_string()
 }
@@ -1081,11 +1288,18 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
             return Ok(json!({ "ok": true, "bancada": { "nome": nova.nome, "caminho": nova.caminho }, "aberta": abrir }));
         }
         "segredo" if s(a, "acao") == Some("ler") => {
-            let alvo = s(a, "segredo").ok_or("informe o segredo (id, nome ou chave)")?;
+            let alvo = s(a, "uuid")
+                .or_else(|| s(a, "referencia"))
+                .or_else(|| s(a, "segredo"))
+                .ok_or("informe o segredo (uuid, cofre:<uuid>, id, nome ou chave)")?;
             let mut corpo = json!({ "agente": autor, "motivo": s(a, "motivo").unwrap_or("") });
-            match alvo.trim().parse::<i64>() {
-                Ok(id) => corpo["id"] = json!(id),
-                Err(_) => corpo["segredo"] = json!(alvo),
+            let t = alvo.trim();
+            if let Ok(id) = t.parse::<i64>() {
+                corpo["id"] = json!(id);
+            } else if t.len() >= 6 && t[..6].eq_ignore_ascii_case("cofre:") {
+                corpo["referencia"] = json!(t);
+            } else {
+                corpo["segredo"] = json!(t);
             }
             let r = post_api_esperando("/api/cofre/pedir", &corpo, 150)?;
             if let Some(erro) = r.get("erro").and_then(|v| v.as_str()) {
@@ -1133,12 +1347,14 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 db::id_por_codigo(&conn, c).map_err(e)?;
             }
             let id = atelier_core::cofre::criar(&banc.caminho, nome_s, s(a, "descricao").unwrap_or(""), s(a, "chave").unwrap_or(""), valor, doc.as_deref()).map_err(e)?;
+            let seg = atelier_core::cofre::ler(&banc.caminho, id).map_err(e)?;
             if let Some(c) = &doc {
                 let item = db::id_por_codigo(&conn, c).map_err(e)?;
-                db::anotar(&conn, item, &format!("🔒 Segredo guardado no cofre: «{nome_s}»"), autor).map_err(e)?;
+                db::anotar(&conn, item, "🔒 Segredo guardado no cofre.", autor).map_err(e)?;
             }
             let _ = post_api("/api/tela", &json!({ "acao": "recarregar" }));
-            return Ok(json!({ "ok": true, "id": id, "diga_ao_usuario": format!("o segredo «{nome_s}» está no cofre; cite-o pelo nome, sem o valor") }));
+            notificar_sync_mcp_escopo(if doc.is_some() { "todos" } else { "cofre" });
+            return Ok(json!({ "ok": true, "id": seg.id, "uuid": seg.uuid, "referencia": format!("cofre:{}", seg.uuid), "diga_ao_usuario": format!("o segredo «{nome_s}» está no cofre; cite-o pelo nome, sem o valor") }));
         }
         _ => {}
     }
@@ -1247,6 +1463,44 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
             // os checklists da pasta (*.checklist.json), resumidos: progresso e o que já pode andar
             if let Some(pasta) = it.pasta.as_deref().filter(|p| !p.is_empty()) {
                 let base = std::path::PathBuf::from(pasta);
+                let pasta_bancada = std::path::Path::new(&banc.caminho);
+                let mut arquivos_remotos: Vec<Value> = Vec::new();
+                if let Some(pref) = extrair_caminho_relativo_bancada(pasta_bancada, &base)
+                    && let Ok(ativos) = atelier_core::sync::arquivos::listar_ativos_sob_prefixo(&conn, &pref)
+                {
+                    let inicio_hidratacao = std::time::Instant::now();
+                    let orcamento_total = std::time::Duration::from_secs(
+                        atelier_core::explorador::TIMEOUT_ESPERA_LAZY_SEGS,
+                    );
+                    for arq in ativos {
+                        let abs_arq = pasta_bancada.join(arq.caminho_relativo.replace('/', std::path::MAIN_SEPARATOR_STR));
+                        if abs_arq.is_file() {
+                            continue;
+                        }
+                        let eh_estruturado = arq.caminho_relativo.ends_with(".checklist.json")
+                            || arq.caminho_relativo.ends_with(".map.json");
+                        let restante = orcamento_total.saturating_sub(inicio_hidratacao.elapsed());
+                        if eh_estruturado
+                            && arq.tamanho_bytes <= atelier_core::explorador::LIMITE_ESPERA_LAZY_BYTES
+                            && !restante.is_zero()
+                            && garantir_arquivo_local_com_espera(
+                                pasta_bancada,
+                                &banc.caminho,
+                                &conn,
+                                &arq.caminho_relativo,
+                                restante.as_millis().min(u64::MAX as u128) as u64,
+                            )
+                            .is_ok()
+                        {
+                            continue;
+                        }
+                        arquivos_remotos.push(json!({
+                            "caminho_relativo": arq.caminho_relativo,
+                            "tamanho_bytes": arq.tamanho_bytes,
+                            "estado_local": arq.estado_local,
+                        }));
+                    }
+                }
                 let cks: Vec<Value> = atelier_core::checklist::achar(&base).iter().map(|p| atelier_core::checklist::resumo(p, Some(&base))).collect();
                 if !cks.is_empty() {
                     v["checklists"] = json!(cks);
@@ -1255,6 +1509,9 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 let mapas: Vec<Value> = atelier_core::mapa::achar(&base).iter().map(|p| atelier_core::mapa::resumo(p, Some(&base))).collect();
                 if !mapas.is_empty() {
                     v["mapas"] = json!(mapas);
+                }
+                if !arquivos_remotos.is_empty() {
+                    v["arquivos_remotos"] = json!(arquivos_remotos);
                 }
             }
             Ok(v)
@@ -1289,6 +1546,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
             if a.get("criar_pasta").and_then(|v| v.as_bool()).unwrap_or(false) {
                 atelier_core::pastas::criar(&conn, std::path::Path::new(&banc.caminho), &banc.nome, id, autor).map_err(e)?;
             }
+            notificar_sync_mcp();
             Ok(mapa.humano(&db::ler_item(&conn, id).map_err(e)?))
         }
         "atualizar_documento" => {
@@ -1315,6 +1573,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 dados["props"] = mapa.props_por_id(&conn, tipo_id, p, a.get("criar_opcoes").and_then(|v| v.as_bool()).unwrap_or(false))?;
             }
             db::atualizar_item(&conn, id, &dados).map_err(e)?;
+            notificar_sync_mcp();
             Ok(mapa.humano(&db::ler_item(&conn, id).map_err(e)?))
         }
         "editar_trecho" => {
@@ -1327,6 +1586,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 None => uma(a).into_iter().collect(),
             };
             let nota = db::editar_trecho(&conn, id, &trocas, autor).map_err(e)?;
+            notificar_sync_mcp();
             Ok(json!({ "ok": true, "trocas": trocas.len(), "linha_do_tempo": nota }))
         }
         "em_lote" => {
@@ -1354,6 +1614,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
             if let Some(nome) = s(a, "salvar_como").filter(|n| !n.trim().is_empty()) {
                 let id = atelier_core::consultas::por_nome(&conn, nome).map_err(e)?.map(|x| x.0);
                 atelier_core::consultas::salvar(&conn, id, nome, &sql).map_err(e)?;
+                notificar_sync_mcp();
                 r["salva_como"] = json!(nome);
             }
             Ok(r)
@@ -1364,6 +1625,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
             let t = s(a, "texto").filter(|t| !t.trim().is_empty()).ok_or("nota vazia")?;
             db::ler_item(&conn, id).map_err(e)?;
             db::anotar(&conn, id, t.trim(), autor).map_err(e)?;
+            notificar_sync_mcp();
             Ok(json!({ "ok": true, "item": id, "autor": autor }))
         }
         "relacionar" => {
@@ -1372,6 +1634,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
             let pid = mapa.prop(s(a, "propriedade").unwrap_or(""))?["id"].as_i64().unwrap_or(0);
             let remover = a.get("remover").and_then(|v| v.as_bool()).unwrap_or(false);
             db::ligar(&conn, id, pid, para, remover, autor).map_err(e)?;
+            notificar_sync_mcp();
             Ok(mapa.humano(&db::ler_item(&conn, id).map_err(e)?))
         }
         "linha_do_tempo" => {
@@ -1435,6 +1698,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
         "criar_pasta" => {
             let id = id_de(&conn, a)?;
             let p = atelier_core::pastas::criar(&conn, std::path::Path::new(&banc.caminho), &banc.nome, id, autor).map_err(e)?;
+            notificar_sync_mcp();
             Ok(json!({ "pasta": p }))
         }
         "trazer_arquivos" => {
@@ -1448,14 +1712,22 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
             if origens.is_empty() {
                 return Err("informe os caminhos (absolutos) dos arquivos".into());
             }
-            let pasta = atelier_core::pastas::criar(&conn, std::path::Path::new(&banc.caminho), &banc.nome, id, autor).map_err(e)?;
-            let nomes = atelier_core::pastas::copiar_para(std::path::Path::new(&pasta), &destino, &origens).map_err(e)?;
+            let pasta_bancada = std::path::Path::new(&banc.caminho);
+            let mut origens_prontas = Vec::with_capacity(origens.len());
+            for orig in &origens {
+                let resolvido = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, orig)?;
+                origens_prontas.push(resolvido.to_string_lossy().into_owned());
+            }
+            let pasta = atelier_core::pastas::criar(&conn, pasta_bancada, &banc.nome, id, autor).map_err(e)?;
+            let nomes = atelier_core::pastas::copiar_para(std::path::Path::new(&pasta), &destino, &origens_prontas).map_err(e)?;
             db::anotar(&conn, id, &format!("Arquivos em {destino}/: {}", nomes.join(", ")), autor).map_err(e)?;
             let _ = post_api("/api/tela", &json!({ "acao": "recarregar" }));
+            notificar_sync_mcp();
             Ok(json!({ "ok": true, "pasta": pasta, "destino": destino, "copiados": nomes }))
         }
         "criar_tipo" => {
             let id = db::criar_tipo(&conn, &json!({ "nome": s(a, "nome"), "icone": s(a, "icone") })).map_err(e)?;
+            notificar_sync_mcp();
             Ok(json!({ "ok": true, "id": id, "nome": s(a, "nome") }))
         }
         "criar_propriedade" => {
@@ -1488,6 +1760,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 db::tipo_por_propriedade(&conn, mapa.tipo_id(t)?, pid, &json!({})).map_err(e)?;
                 em.push(t.to_string());
             }
+            notificar_sync_mcp();
             Ok(json!({ "ok": true, "id": pid, "nos_tipos": em }))
         }
         "mudar_propriedade" => {
@@ -1509,6 +1782,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 d["config"] = Value::Object(cfg);
             }
             db::atualizar_propriedade(&conn, pid, &d).map_err(e)?;
+            notificar_sync_mcp();
             Ok(json!({ "ok": true }))
         }
         "apagar_propriedade" => {
@@ -1519,6 +1793,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                     "aviso": format!("{n} documentos têm valor nela e vão perdê-lo. Confirme com o usuário e chame de novo com confirmado: true.") }));
             }
             db::apagar_propriedade(&conn, pid).map_err(e)?;
+            notificar_sync_mcp();
             Ok(json!({ "apagado": true, "itens_que_perderam_valor": n }))
         }
         "mudar_tipo" => {
@@ -1531,6 +1806,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 d["icone"] = json!(i);
             }
             db::atualizar_tipo(&conn, tid, &d).map_err(e)?;
+            notificar_sync_mcp();
             Ok(json!({ "ok": true }))
         }
         "apagar_tipo" => {
@@ -1541,6 +1817,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                     "aviso": format!("{n} documentos são deste tipo e vão ficar sem tipo. Confirme com o usuário e chame de novo com confirmado: true.") }));
             }
             db::apagar_tipo(&conn, tid).map_err(e)?;
+            notificar_sync_mcp();
             Ok(json!({ "apagado": true, "itens_sem_tipo_agora": n }))
         }
         "mudar_opcao" => {
@@ -1553,6 +1830,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 }
             }
             db::mudar_opcao(&conn, tid, pid, s(a, "opcao").unwrap_or(""), &d).map_err(e)?;
+            notificar_sync_mcp();
             Ok(json!({ "ok": true }))
         }
         "ligar_propriedade" => {
@@ -1563,6 +1841,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
             } else {
                 db::tipo_por_propriedade(&conn, tid, pid, &json!({})).map_err(e)?;
             }
+            notificar_sync_mcp();
             Ok(json!({ "ok": true }))
         }
         "visoes" => {
@@ -1583,12 +1862,15 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
         "comentarios" => {
             use atelier_core::comentarios as cm;
             use std::path::Path;
+            let pasta_bancada = Path::new(&banc.caminho);
             let n = |a: &Value| a.get("id").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).ok_or("informe o id do comentário (número)".to_string());
             match s(a, "acao").unwrap_or("") {
                 "ler" => {
                     if let Some(arq) = s(a, "arquivo") {
-                        let p = Path::new(arq);
-                        return Ok(if a.get("todos").and_then(|v| v.as_bool()) == Some(true) { cm::ler(p) } else { cm::abertos(p) });
+                        let p = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, arq)?;
+                        let sidecar = format!("{}{}", p.display(), cm::SUFIXO);
+                        let _ = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, &sidecar);
+                        return Ok(if a.get("todos").and_then(|v| v.as_bool()) == Some(true) { cm::ler(&p) } else { cm::abertos(&p) });
                     }
                     let pasta = match s(a, "pasta") {
                         Some(p) => p.to_string(),
@@ -1601,17 +1883,26 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 }
                 "resolver" => {
                     let arq = s(a, "arquivo").ok_or("informe o arquivo")?;
-                    cm::resolver(Path::new(arq), n(a)?, s(a, "resposta").unwrap_or(""), autor)?;
+                    let p = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, arq)?;
+                    let sidecar = format!("{}{}", p.display(), cm::SUFIXO);
+                    let _ = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, &sidecar);
+                    cm::resolver(&p, n(a)?, s(a, "resposta").unwrap_or(""), autor)?;
                     Ok(json!({ "ok": true, "lembrete": "abra o arquivo de novo com `tela` abrir para o usuário ver" }))
                 }
                 "responder" => {
                     let arq = s(a, "arquivo").ok_or("informe o arquivo")?;
-                    cm::responder(Path::new(arq), n(a)?, s(a, "resposta").unwrap_or(""), autor)?;
+                    let p = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, arq)?;
+                    let sidecar = format!("{}{}", p.display(), cm::SUFIXO);
+                    let _ = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, &sidecar);
+                    cm::responder(&p, n(a)?, s(a, "resposta").unwrap_or(""), autor)?;
                     Ok(json!({ "ok": true }))
                 }
                 "reabrir" => {
                     let arq = s(a, "arquivo").ok_or("informe o arquivo")?;
-                    cm::reabrir(Path::new(arq), n(a)?)?;
+                    let p = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, arq)?;
+                    let sidecar = format!("{}{}", p.display(), cm::SUFIXO);
+                    let _ = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, &sidecar);
+                    cm::reabrir(&p, n(a)?)?;
                     Ok(json!({ "ok": true }))
                 }
                 outra => Err(format!("ação desconhecida: {outra:?} (ler, resolver, responder ou reabrir)")),
@@ -1621,12 +1912,13 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
         "checklist" => {
             use atelier_core::checklist as ck;
             use std::path::{Path, PathBuf};
+            let pasta_bancada = Path::new(&banc.caminho);
             match s(a, "acao").unwrap_or("") {
                 "formato" => Ok(json!({ "formato": ck::FORMATO })),
                 "ler" => {
                     if let Some(arq) = s(a, "arquivo") {
-                        let p = Path::new(arq);
-                        return Ok(ck::resumo(p, p.parent()));
+                        let p = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, arq)?;
+                        return Ok(ck::resumo(&p, p.parent()));
                     }
                     let id = id_de(&conn, a)?;
                     let it = db::ler_item(&conn, id).map_err(e)?;
@@ -1638,16 +1930,18 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 }
                 "marcar" => {
                     let arq = s(a, "arquivo").ok_or("informe o arquivo")?;
+                    let p = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, arq)?;
                     let passo = s(a, "passo").ok_or("informe o passo (id)")?;
                     let feito = a.get("feito").and_then(|v| v.as_bool()).unwrap_or(true);
                     let pulado = a.get("pulado").and_then(|v| v.as_bool()).unwrap_or(false);
-                    ck::marcar(Path::new(arq), passo, feito, pulado, s(a, "obs"), autor)
+                    ck::marcar(&p, passo, feito, pulado, s(a, "obs"), autor)
                 }
                 "valor" => {
                     let arq = s(a, "arquivo").ok_or("informe o arquivo")?;
+                    let p = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, arq)?;
                     let chave = s(a, "chave").ok_or("informe a chave")?;
                     let valor = s(a, "valor").ok_or("informe o valor")?;
-                    ck::valor(Path::new(arq), chave, valor, autor)
+                    ck::valor(&p, chave, valor, autor)
                 }
                 outra => Err(format!("ação desconhecida: {outra:?} (formato, ler, marcar ou valor)")),
             }
@@ -1655,7 +1949,12 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
         "mapa" => {
             use atelier_core::mapa as mp;
             use std::path::{Path, PathBuf};
-            let arquivo = || s(a, "arquivo").map(Path::new).ok_or("informe o arquivo");
+            let pasta_bancada = Path::new(&banc.caminho);
+            let arquivo = || s(a, "arquivo").map(Path::new).ok_or_else(|| "informe o arquivo".to_string());
+            let arquivo_local = || -> Result<PathBuf, String> {
+                let arq = s(a, "arquivo").ok_or_else(|| "informe o arquivo".to_string())?;
+                garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, arq)
+            };
             let objeto = |campo: &str| a.get(campo).filter(|v| v.is_object()).cloned().ok_or_else(|| format!("informe `{campo}` (objeto)"));
             let lista = |campo: &str| -> Result<Option<Vec<Value>>, String> {
                 match a.get(campo) {
@@ -1668,10 +1967,10 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 "formato" => Ok(json!({ "formato": mp::FORMATO })),
                 "ler" => {
                     // com arquivo: o mapa inteiro (nós e setas, com os ids para editar), junto das contagens
-                    if let Some(arq) = s(a, "arquivo") {
-                        let p = Path::new(arq);
-                        let doc = mp::ler(p)?;
-                        let mut r = mp::resumo(p, p.parent());
+                    if s(a, "arquivo").is_some() {
+                        let p = arquivo_local()?;
+                        let doc = mp::ler(&p)?;
+                        let mut r = mp::resumo(&p, p.parent());
                         r["nodes"] = doc["nodes"].clone();
                         r["edges"] = doc["edges"].clone();
                         return Ok(r);
@@ -1685,15 +1984,15 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                     Ok(json!({ "pasta": pasta, "mapas": mp::achar(&base).iter().map(|p| mp::resumo(p, Some(&base))).collect::<Vec<_>>() }))
                 }
                 "criar" => mp::criar(arquivo()?, s(a, "titulo"), lista("nos")?, lista("setas")?, a.get("sobrescrever").and_then(|v| v.as_bool()).unwrap_or(false)),
-                "adicionar_no" => mp::adicionar_no(arquivo()?, objeto("no")?),
-                "editar_no" => mp::editar_no(arquivo()?, s(a, "no_id").ok_or("informe no_id")?, objeto("no")?),
-                "remover_no" => mp::remover_no(arquivo()?, s(a, "no_id").ok_or("informe no_id")?),
-                "adicionar_seta" => mp::adicionar_seta(arquivo()?, objeto("seta")?),
-                "editar_seta" => mp::editar_seta(arquivo()?, s(a, "seta_id").ok_or("informe seta_id")?, objeto("seta")?),
-                "remover_seta" => mp::remover_seta(arquivo()?, s(a, "seta_id").ok_or("informe seta_id")?),
-                "importar_canvas" => mp::importar_canvas(arquivo()?, s(a, "destino").map(Path::new)),
-                "aplicar" => mp::aplicar(arquivo()?, lista("operacoes")?.ok_or("informe `operacoes` (lista)")?),
-                "exportar_canvas" => mp::exportar_canvas(arquivo()?, s(a, "destino").map(Path::new), a.get("sobrescrever").and_then(|v| v.as_bool()).unwrap_or(false)),
+                "adicionar_no" => mp::adicionar_no(&arquivo_local()?, objeto("no")?),
+                "editar_no" => mp::editar_no(&arquivo_local()?, s(a, "no_id").ok_or("informe no_id")?, objeto("no")?),
+                "remover_no" => mp::remover_no(&arquivo_local()?, s(a, "no_id").ok_or("informe no_id")?),
+                "adicionar_seta" => mp::adicionar_seta(&arquivo_local()?, objeto("seta")?),
+                "editar_seta" => mp::editar_seta(&arquivo_local()?, s(a, "seta_id").ok_or("informe seta_id")?, objeto("seta")?),
+                "remover_seta" => mp::remover_seta(&arquivo_local()?, s(a, "seta_id").ok_or("informe seta_id")?),
+                "importar_canvas" => mp::importar_canvas(&arquivo_local()?, s(a, "destino").map(Path::new)),
+                "aplicar" => mp::aplicar(&arquivo_local()?, lista("operacoes")?.ok_or("informe `operacoes` (lista)")?),
+                "exportar_canvas" => mp::exportar_canvas(&arquivo_local()?, s(a, "destino").map(Path::new), a.get("sobrescrever").and_then(|v| v.as_bool()).unwrap_or(false)),
                 outra => Err(format!(
                     "ação desconhecida: {outra:?} (formato, ler, criar, adicionar_no, editar_no, remover_no, adicionar_seta, editar_seta, remover_seta, aplicar, importar_canvas ou exportar_canvas)"
                 )),
@@ -1724,6 +2023,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
             d["nome"] = json!(s(a, "nome").unwrap_or("Nova visão"));
             let id = db::criar_visao(&conn, &d).map_err(e)?;
             let _ = post_api("/api/tela", &json!({ "acao": "recarregar" }));
+            notificar_sync_mcp();
             Ok(json!({ "ok": true, "id": id }))
         }
         "atualizar_visao" => {
@@ -1736,24 +2036,28 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
             }
             db::atualizar_visao(&conn, id, &d).map_err(e)?;
             let _ = post_api("/api/tela", &json!({ "acao": "recarregar" }));
+            notificar_sync_mcp();
             Ok(json!({ "ok": true }))
         }
         "apagar_visao" => {
             let id = visao_por_nome(&conn, s(a, "nome").unwrap_or(""))?;
             db::apagar_visao(&conn, id).map_err(e)?;
             let _ = post_api("/api/tela", &json!({ "acao": "recarregar" }));
+            notificar_sync_mcp();
             Ok(json!({ "ok": true }))
         }
         "apagar_documento" => {
             let id = id_de(&conn, a)?;
             db::apagar_item(&conn, id, autor).map_err(e)?;
             let _ = post_api("/api/tela", &json!({ "acao": "recarregar" }));
+            notificar_sync_mcp();
             Ok(json!({ "ok": true, "na_lixeira": true }))
         }
         "restaurar_documento" => {
             let id = id_de(&conn, a)?;
             db::restaurar_item(&conn, id, autor).map_err(e)?;
             let _ = post_api("/api/tela", &json!({ "acao": "recarregar" }));
+            notificar_sync_mcp();
             Ok(mapa.humano(&db::ler_item(&conn, id).map_err(e)?))
         }
         outro => Err(format!("ferramenta desconhecida: {outro}. Se o usuário precisa disso, registre com nao_consigo.")),
@@ -1790,7 +2094,7 @@ Downloads) entra com `trazer_arquivos` (id, caminhos absolutos, destino insumos|
 e anota na linha do tempo."),
         ("checklist", "Roteiro de execução com muitos passos é um arquivo <nome>.checklist.json na pasta do documento (a tela \
 mostra como checklist e grava o progresso). Leia o formato com `checklist` acao \"formato\" antes de criar. Parâmetros têm \
-nome único; `{{chave}}` é trocado no texto e no título do passo; valor secreto vai para o cofre e fica `cofre:<id>`."),
+nome único; `{{chave}}` é trocado no texto e no título do passo; valor secreto vai para o cofre e fica `cofre:<uuid>` (portável entre máquinas; `cofre:<id>` legado continua aceito)."),
         ("mapa", "Quadro livre de nós e setas (personagens e cenas, módulos, fluxos, ideias ligadas) é um arquivo <nome>.map.json \
 na pasta do documento; a tela mostra como mapa e o usuário também edita nela. Leia o formato com `mapa` acao \"formato\" antes \
 de criar. Mude SEMPRE por ações pontuais (adicionar_no, editar_no, remover_no, adicionar_seta...), que leem o arquivo na hora e \

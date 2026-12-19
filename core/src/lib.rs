@@ -25,8 +25,11 @@ pub mod mapa;
 pub mod mcp_agentes;
 pub mod pastas;
 pub mod queda;
+#[cfg(feature = "rede")]
+pub mod rede;
 pub mod sistema;
 pub mod site;
+pub mod sync;
 pub mod telemetria;
 pub mod temas;
 pub mod terminal;

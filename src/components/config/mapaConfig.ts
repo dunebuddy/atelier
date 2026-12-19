@@ -12,6 +12,7 @@ export type SecaoCanonica =
   | "ditado"
   | "sistema"
   | "bancadas"
+  | "rede"
   | "terminal"
   | "desempenho"
   | "atualizacoes"
@@ -44,6 +45,7 @@ export type IconeSecao =
   | "Mic"
   | "Monitor"
   | "Package"
+  | "Network"
   | "SquareTerminal"
   | "Activity"
   | "Download"
@@ -169,6 +171,15 @@ export const GRUPOS_CONFIG: GrupoConfig[] = [
         subtitulo: "Crie novas pastas ou gerencie e troque as bancadas locais desta máquina.",
         icone: "Package",
         escopo: "maquina",
+      },
+      {
+        id: "rede",
+        rotulo: "Rede",
+        titulo: "Rede Pessoal",
+        subtitulo: "Sincronização P2P criptografada ponta a ponta entre seus computadores em rede privada (LAN ou Tailscale).",
+        icone: "Network",
+        escopo: "maquina",
+        larga: true,
       },
       {
         id: "terminal",

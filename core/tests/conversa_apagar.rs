@@ -48,7 +48,10 @@ fn popular_pasta_da_conversa(c: &Conversa, pasta_trabalho: &std::path::Path) -> 
     let imagem = PathBuf::from(anexos[0]["caminho"].as_str().unwrap());
     let anexo = PathBuf::from(anexos[1]["caminho"].as_str().unwrap());
     let saida = PathBuf::from(ev_ferr["ev"]["saida_arquivo"].as_str().unwrap());
-    let pasta_conversa = bancada_ativa().join("conversas").join(c.id.to_string());
+    let pasta_conversa = imagem.parent().unwrap().to_path_buf();
+    let chave_pasta = pasta_conversa.file_name().unwrap().to_string_lossy();
+    assert_eq!(chave_pasta.len(), 36, "pasta da conversa deve usar UUID, veio {chave_pasta}");
+    assert_eq!(pasta_conversa.parent().unwrap(), bancada_ativa().join("conversas"));
 
     assert!(pasta_conversa.is_dir(), "pasta da conversa deveria existir: {}", pasta_conversa.display());
     assert!(imagem.is_file(), "imagem deveria existir: {}", imagem.display());
@@ -77,7 +80,8 @@ fn apagar_conversa_preserva_arquivo_referenciado_em_documento() {
     let (pasta_conversa, imagem, anexo, saida) = popular_pasta_da_conversa(&c, &pasta_trabalho);
 
     let nome_imagem = imagem.file_name().unwrap().to_string_lossy().into_owned();
-    let corpo_doc = format!("Veja a captura:\n\n![captura](conversas/{}/{nome_imagem})\n", c.id);
+    let chave_pasta = pasta_conversa.file_name().unwrap().to_string_lossy().into_owned();
+    let corpo_doc = format!("Veja a captura:\n\n![captura](conversas/{chave_pasta}/{nome_imagem})\n");
     pedir("POST", "/api/itens", json!({ "titulo": "Doc com imagem", "tipo": "nota", "corpo": corpo_doc }));
 
     pedir("DELETE", &format!("/api/conversas/{}", c.id), Value::Null);
@@ -102,11 +106,12 @@ fn apagar_conversa_preserva_referencias_url_md_e_outra_conversa_e_aceita_sem_pas
 
     let nome_imagem = imagem.file_name().unwrap().to_string_lossy().into_owned();
     let nome_anexo = anexo.file_name().unwrap().to_string_lossy().into_owned();
+    let chave_pasta = pasta_conversa.file_name().unwrap().to_string_lossy().into_owned();
 
     // Outra conversa referencia a imagem via URL /api/arquivo com percent-encoding
     let outra = Conversa::nova();
     let mut aba_outra = outra.aba();
-    let url_encoded = format!("/api/arquivo?caminho=%2Fbancada%2Fconversas%2F{}%2F{nome_imagem}", c.id);
+    let url_encoded = format!("/api/arquivo?caminho=%2Fbancada%2Fconversas%2F{chave_pasta}%2F{nome_imagem}");
     aba_outra.manda(json!({ "op": "enviar", "texto": format!("Confira {url_encoded}") }));
     let _ = aba_outra.espera("mensagem gravada na outra conversa", |m| m["op"] == "fim");
 
@@ -114,7 +119,7 @@ fn apagar_conversa_preserva_referencias_url_md_e_outra_conversa_e_aceita_sem_pas
     let nome_anexo_encoded = nome_anexo.replace(' ', "%20");
     std::fs::write(
         pasta_trabalho.join("referencia.md"),
-        format!("[anexo](/api/arquivo?caminho=conversas/{}/anexos/{nome_anexo_encoded})", c.id),
+        format!("[anexo](/api/arquivo?caminho=conversas/{chave_pasta}/anexos/{nome_anexo_encoded})"),
     )
     .unwrap();
 

@@ -8,7 +8,7 @@ import { notificar } from "./notificacoes";
 import { anotar } from "./telemetria";
 import { atender, deveAvisar, EstadoAgente, filaDeEspera, marcarAgente, sessaoEmFoco, verSessoes } from "./agentes";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, BASE, Bancadas, Esquema, Preferencias, TemaArquivo, Visao } from "./api";
+import { api, BASE, Bancadas, Esquema, EventoRedeTela, formatarBytes, HandoffTelaInfo, Preferencias, ResultadoCriarRede, TemaArquivo, Visao } from "./api";
 import { aplicarTema, definirGraficos } from "./tema";
 import { BarraTitulo } from "./components/BarraTitulo";
 import type { SecaoConfig } from "./components/Configuracoes";
@@ -100,6 +100,18 @@ export default function App() {
   useTrocaDeWorkspace(palco, ws);
   const [bancadas, setBancadas] = useState<Bancadas | null>(null);
   const [config, setConfig] = useState<null | SecaoConfig>(null);
+  // Chave de Recuperação da Rede Pessoal (somente RAM — nunca localStorage/sessionStorage)
+  const [recuperacaoPendente, setRecuperacaoPendente] = useState<ResultadoCriarRede | null>(null);
+  // Previne recarregar/fechar a janela perdendo a Chave de Recuperação antes de o usuário confirmar
+  useEffect(() => {
+    if (!recuperacaoPendente) return;
+    const evitarFechar = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", evitarFechar);
+    return () => window.removeEventListener("beforeunload", evitarFechar);
+  }, [recuperacaoPendente]);
   const [temas, setTemas] = useState<TemaArquivo[]>([]);
   const [prefs, setPrefs] = useState<Preferencias | null>(null);
   const [configCaminho, setConfigCaminho] = useState<string | null>(null);
@@ -459,6 +471,52 @@ export default function App() {
       falhou(e);
     }
   };
+  const handoffPendenteRef = useRef<{ item_id: number | null; conversa_id: number | null } | null>(null);
+  useEffect(() => {
+    if (!ws || !esquema || !visoes || !handoffPendenteRef.current) return;
+    const alvo = handoffPendenteRef.current;
+    handoffPendenteRef.current = null;
+    if (alvo.conversa_id != null) {
+      mostrar({ v: "conversa", id: alvo.conversa_id });
+    } else if (alvo.item_id != null) {
+      mostrar({ v: "item", id: alvo.item_id });
+    }
+  }, [ws, esquema, visoes]);
+
+  const abrirHandoffRecebido = useCallback(async (info: Pick<HandoffTelaInfo, "bancada_id" | "item_uuid" | "conversa_uuid">) => {
+    try {
+      const res = await api.redeResolverHandoff({
+        bancada_id: info.bancada_id,
+        item_uuid: info.item_uuid ?? null,
+        conversa_uuid: info.conversa_uuid ?? null,
+      });
+      const atual = bancadasRef.current?.ativa?.caminho;
+      const precisaTrocar = Boolean(res.bancada_caminho && (!atual || !mesmaBancada(atual, res.bancada_caminho)));
+      if (precisaTrocar) {
+        handoffPendenteRef.current = { item_id: res.item_id, conversa_id: res.conversa_id };
+        await trocarBancadaJa(res.bancada_caminho);
+        return;
+      }
+      if (res.conversa_id != null) {
+        mostrar({ v: "conversa", id: res.conversa_id });
+      } else if (res.item_id != null) {
+        mostrar({ v: "item", id: res.item_id });
+      } else {
+        avisar(`Bancada “${res.bancada_nome}” já está aberta.`);
+      }
+    } catch (e) {
+      falhou(e);
+    }
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    const f = (e: Event) => {
+      const info = (e as CustomEvent<HandoffTelaInfo>).detail;
+      if (info?.bancada_id) void abrirHandoffRecebido(info);
+    };
+    window.addEventListener("atelier:abrir-handoff", f);
+    return () => window.removeEventListener("atelier:abrir-handoff", f);
+  }, [abrirHandoffRecebido]);
   // toda troca pergunta antes, seja o Paulo clicando, seja o agente pedindo
   const [pedidoTroca, setPedidoTroca] = useState<{ caminho: string; nome: string; doAgente: boolean } | null>(null);
   // cold storage: arquivar à mão o workspace de um documento aposenta a pasta dele (ver Aposentar.tsx); o arquivar
@@ -470,18 +528,69 @@ export default function App() {
   };
   // reabrir (ou desarquivar) um workspace arquivado descompacta a pasta de volta, venha de onde vier o pedido
   const arquivadosAntes = useRef<Set<string>>(new Set());
+  const restauracoesPendentes = useRef<Map<string, { itemId: number; titulo: string; caminhoRelativo: string }>>(new Map());
+  const solicitarRestaurarPasta = useCallback((id: number, titulo: string) => {
+    api.restaurarPasta(id)
+      .then((r) => {
+        if (r.local) {
+          if (r.restaurada) {
+            avisar(`Pasta de “${titulo}” de volta do cold storage (${r.arquivos} arquivos).`);
+          }
+          return;
+        }
+        const h = r.hidratacao;
+        if (h.status === "baixando") {
+          restauracoesPendentes.current.set(h.arquivo_uuid, {
+            itemId: id,
+            titulo,
+            caminhoRelativo: h.caminho_relativo,
+          });
+          const detalheTam = h.tamanho_bytes > 0 ? ` (${h.progresso_pct}% · ${formatarBytes(h.tamanho_bytes)})` : "";
+          notificar({
+            msg: `Baixando pasta compactada de “${titulo}” da Rede Pessoal${detalheTam}. Ela será restaurada automaticamente ao concluir.`,
+            nivel: "info",
+            assunto: "app",
+          });
+        } else {
+          notificar({
+            msg: `A pasta compactada de “${titulo}” está em outro computador da Rede Pessoal. Conecte o par ou ative a rede para restaurar.`,
+            nivel: "aviso",
+            assunto: "app",
+            acao: {
+              rotulo: "Tentar novamente",
+              fazer: () => solicitarRestaurarPasta(id, titulo),
+            },
+          });
+        }
+      })
+      .catch(falhou);
+  }, []);
+  useEffect(() => {
+    const aoRede = (ev: Event) => {
+      const d = (ev as CustomEvent<EventoRedeTela>).detail;
+      if (d?.evento !== "arquivo_pronto" || restauracoesPendentes.current.size === 0) return;
+      for (const [uuid, pend] of restauracoesPendentes.current.entries()) {
+        const bateUuid = !!d.arquivo_uuid && d.arquivo_uuid === uuid;
+        const bateCaminho = !!d.caminho_relativo && d.caminho_relativo === pend.caminhoRelativo;
+        if (bateUuid || bateCaminho) {
+          restauracoesPendentes.current.delete(uuid);
+          solicitarRestaurarPasta(pend.itemId, pend.titulo);
+        }
+      }
+    };
+    window.addEventListener("atelier:rede", aoRede);
+    return () => window.removeEventListener("atelier:rede", aoRede);
+  }, [solicitarRestaurarPasta]);
   useEffect(() => {
     if (!ws) return;
     const agora = new Set(Object.keys(ws.info).filter((k) => ws.info[k]?.arquivado));
     for (const k of arquivadosAntes.current) {
       const id = W.itemDa(k);
       if (agora.has(k) || id == null || !ws.estados[k]) continue;
-      api.restaurarPasta(id)
-        .then((r) => r.restaurada && avisar(`Pasta de “${ws.info[k]?.titulo ?? k}” de volta do cold storage (${r.arquivos} arquivos).`))
-        .catch(falhou);
+      solicitarRestaurarPasta(id, ws.info[k]?.titulo ?? k);
     }
     arquivadosAntes.current = agora;
-  }, [ws?.info]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [ws?.info, solicitarRestaurarPasta]); // eslint-disable-line react-hooks/exhaustive-deps
   const trocarBancada = (caminho: string) => {
     const b = bancadas?.bancadas.find((x) => mesmaBancada(x.caminho, caminho));
     setPedidoTroca({ caminho, nome: b?.nome ?? caminho, doAgente: false });
@@ -627,6 +736,14 @@ export default function App() {
       case "barra_lateral": mudarBarra(!d.mostrar); return;
       case "tema": if (d.tema) setTema(d.tema); return;
       case "zoom": if (d.zoom) mudarPrefs({ zoom: d.zoom }); return;
+      case "preferencias":
+        if (d.preferencias) {
+          setPrefs(d.preferencias);
+          setTemaEstado(d.preferencias.tema);
+          definirGraficos(d.preferencias.graficos);
+          window.dispatchEvent(new CustomEvent("atelier:preferencias", { detail: d.preferencias }));
+        }
+        return;
       case "configuracoes": setConfig((d.secao as SecaoConfig) ?? "aparencia"); return;
       case "busca": window.dispatchEvent(new CustomEvent("atelier:busca", { detail: d.texto ?? "" })); return;
       case "bancada": return;
@@ -643,6 +760,61 @@ export default function App() {
         window.dispatchEvent(new CustomEvent("atelier:cofre", { detail: d }));
         return;
       case "conversa_fechada": window.dispatchEvent(new CustomEvent("atelier:conversa-fechada", { detail: d })); return;
+      // rede pessoal: repassa para ConfigRede, Conversa e IndicadorRede, recarrega bancadas e avisa conflito/atenção/handoff
+      case "rede":
+        window.dispatchEvent(new CustomEvent("atelier:rede", { detail: d }));
+        if (d.evento === "bancadas_mudaram") {
+          carregarBancadas();
+        }
+        if (d.evento === "handoff" && d.bancada_id) {
+          const infoHandoff = {
+            bancada_id: d.bancada_id,
+            item_uuid: d.item_uuid ?? null,
+            conversa_uuid: d.conversa_uuid ?? null,
+          };
+          notificar({
+            msg: `Continuar de ${d.device_nome ?? "outro aparelho"}`,
+            nivel: "info",
+            assunto: "app",
+            de: "Handoff",
+            acao: {
+              rotulo: "Abrir aqui",
+              fazer: () => abrirHandoffRecebido(infoHandoff),
+            },
+          });
+        }
+        if (d.evento === "conflito_salvo") {
+          if (d.caminho_backup) {
+            notificar({
+              msg: `Conflito salvo em ${d.caminho_backup}`,
+              nivel: "aviso",
+              assunto: "app",
+            });
+          } else if (d.caminho_relativo) {
+            notificar({
+              msg: `Conflito de arquivo preservado em .atelier-versoes/: ${d.caminho_relativo}`,
+              nivel: "aviso",
+              assunto: "app",
+            });
+          } else {
+            const n = d.conflitos_salvos ?? 1;
+            notificar({
+              msg: n > 1
+                ? `${n} conflitos de edição concorrente foram salvos em Versões.`
+                : "Conflito de edição concorrente salvo em Versões.",
+              nivel: "aviso",
+              assunto: "app",
+            });
+          }
+        }
+        if (d.evento === "sinal_atencao") {
+          notificar({
+            msg: `Atenção na Rede Pessoal: tentativa de acesso rejeitada (${d.motivo ?? "dispositivo revogado"}).`,
+            nivel: "aviso",
+            assunto: "app",
+          });
+        }
+        return;
       // o hook de um agente avisou: acende o workspace e, se terminou ou espera você, avisa
       case "agente": {
         if (d.sessao == null || !d.estado) return;
@@ -726,8 +898,10 @@ export default function App() {
         }).catch(falhou);
       }
       else if (tipo === "cofre") {
-        const id = Number(valor);
-        if (Number.isInteger(id) && id > 0) abrirAoLado({ v: "cofre", segredo: id });
+        const refSeg = valor.trim().replace(/^cofre:/i, "");
+        const idNum = Number(refSeg);
+        if (/^\d+$/.test(refSeg) && Number.isInteger(idNum) && idNum > 0) abrirAoLado({ v: "cofre", segredo: idNum });
+        else if (refSeg) abrirAoLado({ v: "cofre", segredo: refSeg });
         else avisar(`Link de segredo inválido: ${url}`);
       }
       else if (tipo === "visao") {
@@ -1016,6 +1190,8 @@ export default function App() {
             configCaminho={configCaminho}
             recarregarConfig={recarregarConfig}
             bancada={bancadas?.ativa ?? null}
+            recuperacaoPendente={recuperacaoPendente}
+            setRecuperacaoPendente={setRecuperacaoPendente}
           />
         </Suspense>
       )}

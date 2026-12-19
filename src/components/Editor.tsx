@@ -686,12 +686,12 @@ export function guardarNoCofre(editor: Ed, documento?: string) {
   import("./Cofre").then(({ novoSegredo }) => novoSegredo({
     documento,
     valorInicial: valor,
-    aoCriar: (id, nome) => {
+    aoCriar: (id, nome, uuid) => {
       // o texto pode ter mudado enquanto a janelinha estava aberta: só troca se o trecho ainda está lá
       const t = editor.state.doc.textBetween(from, Math.min(to, editor.state.doc.content.size), "\n").trim();
       if (t !== valor) return;
       editor.chain().focus().insertContentAt({ from, to }, [
-        { type: "text", text: `🔒 ${nome}`, marks: [{ type: "link", attrs: { href: `atelier://cofre/${id}` } }] },
+        { type: "text", text: `🔒 ${nome}`, marks: [{ type: "link", attrs: { href: `atelier://cofre/${uuid || id}` } }] },
       ]).run();
     },
   }));

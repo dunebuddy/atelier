@@ -60,13 +60,16 @@ pub struct Estado {
     conn: Mutex<Connection>,
     /// conexões das outras bancadas abertas em outras janelas (ou presas a agentes), abertas quando pedidas
     outras: Mutex<std::collections::HashMap<String, Arc<Mutex<Connection>>>>,
-    cfg: Mutex<Config>,
+    cfg: Arc<std::sync::RwLock<Config>>,
     /// pedidos para a tela (vindos do MCP e do Comando): veja ACOES_TELA
     tela: tokio::sync::broadcast::Sender<String>,
     /// o que cada janela está mostrando, em texto (ela manda a cada mudança), por bancada
     tela_estado: Mutex<std::collections::HashMap<String, String>>,
     /// cofre: os pedidos de valor do agente esperando a resposta na tela, e as permissões por tempo
     cofre: Cofre,
+    /// Rede Pessoal P2P (v0.5.0): nasce desligada, zero socket até ativação explícita
+    #[cfg(feature = "rede")]
+    pub rede: Arc<crate::rede::gerente::RedeGerente>,
 }
 
 /// Pedidos do agente ao cofre: cada um espera a pessoa responder na tela ("Permitir por 5 min", "Só desta vez",
@@ -93,21 +96,137 @@ impl Estado {
         }
         let tela = tokio::sync::broadcast::channel(64).0;
         crate::conversa::avisar_tela_por(tela.clone());
+        let cfg = Arc::new(std::sync::RwLock::new(cfg));
+        #[cfg(feature = "rede")]
+        let rede = {
+            let (tela_rede_tx, _) = tokio::sync::broadcast::channel(64);
+            let r = Arc::new(
+                crate::rede::gerente::RedeGerente::nativo(
+                    bancada::pasta_atelier(),
+                    cfg.clone(),
+                    tela_rede_tx,
+                )
+                .com_tela_texto(tela.clone()),
+            );
+            r.configurar_estado_cfg(cfg.clone(), bancada::arquivo_config());
+            let r_cb = r.clone();
+            crate::conversa::avisar_sync_por(Arc::new(move |caminho: &str| {
+                r_cb.notificar_bancada_suja(caminho);
+            }));
+            r
+        };
         Ok(Arc::new(Estado {
-            conn: Mutex::new(conn), outras: Mutex::new(Default::default()), cfg: Mutex::new(cfg),
-            tela, tela_estado: Mutex::new(Default::default()),
+            conn: Mutex::new(conn),
+            outras: Mutex::new(Default::default()),
+            cfg,
+            tela,
+            tela_estado: Mutex::new(Default::default()),
             cofre: Cofre::default(),
+            #[cfg(feature = "rede")]
+            rede,
         }))
+    }
+
+    /// Constrói um `Estado` com banco, `Config`, canal de tela e `RedeGerente` injetados
+    /// (útil para testes de integração isolados em `tempdir`, sem tocar em `ATELIER_HOME`).
+    #[cfg(feature = "rede")]
+    pub fn com_rede_para_teste(
+        conn: Connection,
+        cfg: Arc<std::sync::RwLock<Config>>,
+        tela: tokio::sync::broadcast::Sender<String>,
+        rede: Arc<crate::rede::gerente::RedeGerente>,
+    ) -> Banco {
+        Arc::new(Estado {
+            conn: Mutex::new(conn),
+            outras: Mutex::new(Default::default()),
+            cfg,
+            tela,
+            tela_estado: Mutex::new(Default::default()),
+            cofre: Cofre::default(),
+            rede,
+        })
     }
 
     /// A bancada deste pedido: a da janela (ou do agente) que pediu; sem ela, a ativa.
     pub fn bancada_ativa(&self) -> Option<Bancada> {
-        let cfg = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
         let pedida = BANCADA_DO_PEDIDO.try_with(|b| b.clone()).ok().flatten();
         match pedida {
             Some(c) => cfg.bancadas.iter().find(|b| bancada::mesmo_caminho(&b.caminho, &c)).cloned(),
             None => cfg.ativa().cloned(),
         }
+    }
+
+    /// Procura uma bancada configurada pelo caminho (case/separador tolerante) ou por `bancada_id`.
+    pub(crate) fn encontrar_bancada(&self, chave: &str) -> Option<Bancada> {
+        let chave = chave.trim();
+        if chave.is_empty() {
+            return None;
+        }
+        let lista = {
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            cfg.bancadas.clone()
+        };
+        if let Some(b) = lista
+            .iter()
+            .find(|x| bancada::mesmo_caminho(&x.caminho, chave))
+        {
+            return Some(b.clone());
+        }
+        for b in lista {
+            let bid = self
+                .consultar_bancada(std::path::Path::new(&b.caminho), |c| {
+                    Ok(c.query_row(
+                        "SELECT valor FROM sync_meta WHERE chave = 'bancada_id'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?)
+                })
+                .ok()
+                .flatten();
+            if bid.as_deref() == Some(chave) {
+                return Some(b);
+            }
+        }
+        None
+    }
+
+    /// Executa `f` na conexão SQLite associada a `caminho_bancada` (reutilizando `self.conn`
+    /// quando coincidir com a bancada ativa ou o cache `self.outras`).
+    pub(crate) fn consultar_bancada<T>(
+        &self,
+        caminho_bancada: &std::path::Path,
+        f: impl FnOnce(&Connection) -> db::Res<T>,
+    ) -> db::Res<T> {
+        let cam_str = caminho_bancada.to_string_lossy();
+        let ativa = self
+            .cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .ativa()
+            .map(|x| x.caminho.clone());
+        if ativa
+            .as_deref()
+            .is_some_and(|a| bancada::mesmo_caminho(a, &cam_str))
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            return f(&conn);
+        }
+        let chave = cam_str.to_lowercase();
+        let conn = {
+            let mut outras = self.outras.lock().unwrap_or_else(|e| e.into_inner());
+            match outras.get(&chave) {
+                Some(c) => c.clone(),
+                None => {
+                    let c = Arc::new(Mutex::new(db::abrir(&bancada::banco_da(&cam_str))?));
+                    outras.insert(chave, c.clone());
+                    c
+                }
+            }
+        };
+        let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+        f(&conn)
     }
 
     /// O caminho que marca os eventos e o estado da tela deste pedido.
@@ -132,7 +251,7 @@ type R = Result<Json<Value>, Erro>;
 /// Roda `f` na conexão da bancada deste pedido (a ativa, ou a da janela/agente que pediu).
 fn com<T>(b: &Banco, f: impl FnOnce(&Connection) -> db::Res<T>) -> db::Res<T> {
     let pedida = BANCADA_DO_PEDIDO.try_with(|x| x.clone()).ok().flatten();
-    let ativa = b.cfg.lock().unwrap_or_else(|e| e.into_inner()).ativa().map(|x| x.caminho.clone());
+    let ativa = b.cfg.read().unwrap_or_else(|e| e.into_inner()).ativa().map(|x| x.caminho.clone());
     match pedida {
         Some(c) if !ativa.as_deref().is_some_and(|a| bancada::mesmo_caminho(a, &c)) => {
             let alvo = b.bancada_ativa().ok_or_else(|| Erro::NaoEncontrado(format!("bancada {c}")))?;
@@ -177,10 +296,14 @@ pub fn rotas(banco: Banco) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(origens)
         .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::PUT, Method::DELETE])
-        // a janela de outra bancada manda qual é a dela
-        .allow_headers([axum::http::header::CONTENT_TYPE, axum::http::HeaderName::from_static("x-atelier-bancada")]);
+        // a janela de outra bancada manda qual é a dela; rotas mutantes de rede exigem o token de sessão da janela
+        .allow_headers([
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderName::from_static("x-atelier-bancada"),
+            axum::http::HeaderName::from_static("x-atelier-rede-token"),
+        ]);
 
-    Router::new()
+    let app = Router::new()
         .route("/api/saude", get(|| async { Json(json!({ "ok": true, "app": "atelier", "versao": env!("CARGO_PKG_VERSION") })) }))
         .route("/api/esquema", get(esquema))
         .route("/api/tipos", post(criar_tipo))
@@ -205,7 +328,7 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/abrir-arquivo", post(abrir_arquivo))
         .route("/api/abrir-url", post(abrir_url))
         .route("/api/site/verificar", get(verificar_site))
-        .route("/api/explorar", get(crate::explorador::explorar))
+        .route("/api/explorar", get(explorar_pasta))
         .route("/api/arquivo", get(crate::explorador::arquivo).put(crate::explorador::salvar))
         .route("/api/arquivo/miniatura", get(crate::explorador::miniatura))
         .route("/api/arquivo/info", get(crate::explorador::info))
@@ -269,7 +392,9 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/itens/{id}/tamanho", get(tamanho_item))
         .route("/api/bancadas/tamanho", get(tamanho_bancada).delete(esquecer_tamanhos))
         .route("/api/resumos", get(resumos))
+        .route("/api/conflitos", get(listar_conflitos))
         .route("/api/versoes/{id}/restaurar", post(restaurar_versao))
+        .route("/api/versoes/{id}/dispensar", post(dispensar_conflito))
         .route("/api/lixeira", get(lixeira).delete(esvaziar_lixeira))
         .route("/api/lixeira/itens/{id}", axum::routing::delete(apagar_de_vez))
         .route("/api/abrir-pasta", post(abrir_pasta))
@@ -290,6 +415,8 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/integracoes", get(|| async { Json(crate::integracoes::listar()) }))
         .route("/api/agentes", get(agentes))
         .route("/api/tela", post(tela))
+        .route("/api/sync/notificar", post(sync_notificar))
+        .route("/api/sync/hidratar", post(sync_hidratar))
         .route("/api/cofre", get(cofre_listar).post(cofre_criar))
         .route("/api/cofre/pedir", post(cofre_pedir))
         .route("/api/cofre/resposta", post(cofre_resposta))
@@ -314,7 +441,12 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/telemetria", get(crate::telemetria::geral))
         .route("/api/telemetria/etapa", get(crate::telemetria::etapa))
         .route("/api/telemetria/caso", get(crate::telemetria::caso))
-        .route("/api/telemetria/eventos", post(crate::telemetria::eventos))
+        .route("/api/telemetria/eventos", post(crate::telemetria::eventos));
+
+    #[cfg(feature = "rede")]
+    let app = app.merge(crate::rede::api::rotas(banco.clone()));
+
+    app
         .layer(axum::middleware::from_fn(crate::telemetria::medir_rota))
         .layer(cors)
         .layer(axum::middleware::from_fn(escolher_bancada))
@@ -420,6 +552,15 @@ async fn vigiar_banco(b: Banco) {
 pub async fn servir(banco: Banco) {
     tokio::spawn(manutencao(banco.clone()));
     tokio::spawn(vigiar_banco(banco.clone()));
+    #[cfg(feature = "rede")]
+    {
+        let rede = banco.rede.clone();
+        tokio::spawn(async move {
+            if let Err(e) = rede.inicializar_se_ativa().await {
+                eprintln!("atelier: rede pessoal não iniciou: {e}");
+            }
+        });
+    }
     let endereco = format!("127.0.0.1:{}", porta());
     match tokio::net::TcpListener::bind(&endereco).await {
         Ok(l) => {
@@ -459,11 +600,214 @@ async fn tamanho_bancada(State(b): State<Banco>) -> R {
     Ok(Json(json!({ "bytes": n })))
 }
 
+fn notificar_sync_bancada(b: &Banco) {
+    #[cfg(feature = "rede")]
+    if let Some(banc) = b.bancada_ativa() {
+        b.rede.notificar_bancada_suja(&banc.caminho);
+    }
+    #[cfg(not(feature = "rede"))]
+    let _ = b;
+}
+
+fn notificar_sync_caminho(b: &Banco, caminho: &str) {
+    #[cfg(feature = "rede")]
+    b.rede.notificar_bancada_suja(caminho);
+    #[cfg(not(feature = "rede"))]
+    let _ = (b, caminho);
+}
+
+fn notificar_sync_nova_bancada(b: &Banco, caminho: &str, banco_novo: bool) {
+    #[cfg(feature = "rede")]
+    {
+        if banco_novo {
+            b.rede.notificar_bancada_criada_na_rede(caminho);
+        } else {
+            b.rede.marcar_bancada_local_existente(caminho);
+        }
+    }
+    #[cfg(not(feature = "rede"))]
+    let _ = (b, caminho, banco_novo);
+}
+
+fn notificar_sync_renomeacao_bancada(b: &Banco) {
+    #[cfg(feature = "rede")]
+    b.rede.notificar_renomeacao_bancada();
+    #[cfg(not(feature = "rede"))]
+    let _ = b;
+}
+
+/// Dispara em background (sem bloquear a resposta HTTP) a priorização P0 de todos os arquivos
+/// remotos/baixando sob `prefixo_rel` (`itens/<pasta>` ou `conversas/<uuid>`).
+pub(crate) fn priorizar_pasta_p0_em_background(b: &Banco, bancada_caminho: &str, prefixo_rel: &str) {
+    #[cfg(feature = "rede")]
+    {
+        let pref = prefixo_rel.trim().replace('\\', "/");
+        let pref = pref.trim_matches('/').to_string();
+        if pref.is_empty() || !b.rede.esta_ativa() {
+            return;
+        }
+        let rede = b.rede.clone();
+        let banc = bancada_caminho.to_string();
+        tokio::task::spawn_blocking(move || {
+            let _ = rede.enfileirar_pasta_p0(&banc, &pref);
+        });
+    }
+    #[cfg(not(feature = "rede"))]
+    let _ = (b, bancada_caminho, prefixo_rel);
+}
+
+fn prefixo_relativo_na_bancada(raiz: &std::path::Path, pasta: &std::path::Path) -> Option<String> {
+    let raiz_c = raiz.canonicalize().unwrap_or_else(|_| raiz.to_path_buf());
+    let pasta_c = if pasta.exists() {
+        pasta.canonicalize().unwrap_or_else(|_| pasta.to_path_buf())
+    } else {
+        pasta.to_path_buf()
+    };
+    let rel = pasta_c
+        .strip_prefix(&raiz_c)
+        .or_else(|_| pasta.strip_prefix(raiz))
+        .ok()?;
+    let partes: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if partes.is_empty() {
+        None
+    } else {
+        Some(partes.join("/"))
+    }
+}
+
+/// Acorda o motor de sync P1 / Cofre após gravação externa em `atelier.db` ou `cofre.db` (ex.: `atelier-mcp`).
+/// Protegida pela `guarda` global de loopback e validação contra `cfg.bancadas`.
+async fn sync_notificar(State(b): State<Banco>, body: Option<Json<Value>>) -> R {
+    let pedido = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    let caminho_explicito = pedido
+        .get("bancada")
+        .or_else(|| pedido.get("caminho"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let escopo = pedido
+        .get("escopo")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("bancada");
+    if !matches!(escopo, "bancada" | "cofre" | "todos") {
+        return Err(Erro::Invalido(format!("escopo inválido: {escopo}")));
+    }
+
+    let alvo = match caminho_explicito {
+        Some(c) => {
+            let cfg = b.cfg.read().unwrap_or_else(|e| e.into_inner());
+            cfg.bancadas
+                .iter()
+                .find(|x| bancada::mesmo_caminho(&x.caminho, c))
+                .cloned()
+                .ok_or_else(|| Erro::NaoEncontrado(format!("bancada {c}")))?
+        }
+        None => b
+            .bancada_ativa()
+            .ok_or_else(|| Erro::NaoEncontrado("bancada".into()))?,
+    };
+
+    let notifica_bancada = matches!(escopo, "bancada" | "todos");
+    let notifica_cofre = matches!(escopo, "cofre" | "todos");
+
+    if notifica_cofre {
+        avisar_cofre(&b);
+    }
+
+    #[cfg(feature = "rede")]
+    {
+        if notifica_bancada {
+            b.rede.notificar_bancada_suja(&alvo.caminho);
+        }
+        if notifica_cofre {
+            b.rede
+                .notificar_cofre_sujo(std::path::Path::new(&alvo.caminho));
+        }
+        Ok(Json(json!({ "ok": true, "ativo": true })))
+    }
+    #[cfg(not(feature = "rede"))]
+    {
+        let _ = (alvo, notifica_bancada);
+        Ok(Json(json!({ "ok": true, "ativo": false })))
+    }
+}
+
+/// `POST /api/sync/hidratar { bancada?: String, caminho_relativo: String, esperar_ms?: u64 }`:
+/// hidratação P0 sob demanda para a UI e para o binário leve `atelier-mcp` (loopback-only, sem exigir
+/// `x-atelier-rede-token`, compilando com e sem `feature = "rede"`).
+async fn sync_hidratar(State(b): State<Banco>, Json(d): Json<Value>) -> Response {
+    let bancada_chave = d
+        .get("bancada")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let alvo = match bancada_chave {
+        Some(c) => match b.encontrar_bancada(c) {
+            Some(bc) => bc,
+            None => return Erro::NaoEncontrado(format!("bancada {c}")).into_response(),
+        },
+        None => match b.bancada_ativa() {
+            Some(bc) => bc,
+            None => return Erro::NaoEncontrado("bancada".into()).into_response(),
+        },
+    };
+
+    let caminho_rel = match d
+        .get("caminho_relativo")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(c) => c,
+        None => return Erro::Invalido("informe caminho_relativo".into()).into_response(),
+    };
+
+    if let Err(msg) = crate::sync::arquivos::validar_caminho_relativo_arquivo(caminho_rel) {
+        return Erro::Invalido(msg).into_response();
+    }
+    if !crate::sync::arquivos::caminho_no_escopo_manifesto(caminho_rel) {
+        return Erro::Invalido(format!(
+            "caminho fora do escopo do manifesto: '{caminho_rel}'"
+        ))
+        .into_response();
+    }
+
+    let esperar_ms = d
+        .get("esperar_ms")
+        .and_then(|v| v.as_u64())
+        .map(|ms| ms.min(crate::explorador::TIMEOUT_ESPERA_LAZY_SEGS * 1000));
+
+    let raiz = std::path::PathBuf::from(&alvo.caminho);
+    match crate::explorador::hidratar_relativo_lazy(&b, &raiz, caminho_rel, esperar_ms).await {
+        Ok(crate::explorador::ResultadoLazy::Local(caminho_abs)) => Json(json!({
+            "status": "local",
+            "caminho": caminho_abs,
+            "caminho_relativo": caminho_rel,
+        }))
+        .into_response(),
+        Ok(crate::explorador::ResultadoLazy::Aceito202(payload)) => {
+            crate::explorador::resposta_202(payload)
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
 /// Renomear (os itens acompanham), mudar cor ou histórico, ou apagar uma opção: `{ tipo_id?, opcao, nome?, cor?,
 /// historico?, apagar? }`.
 async fn mudar_opcao(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
     let opcao = d.get("opcao").and_then(|v| v.as_str()).unwrap_or("").to_string();
     com(&b, |c| db::mudar_opcao(c, d.get("tipo_id").and_then(|v| v.as_i64()), id, &opcao, &d))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -473,56 +817,67 @@ async fn esquema(State(b): State<Banco>) -> R {
 
 async fn criar_tipo(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let id = com(&b, |c| db::criar_tipo(c, &d))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "id": id })))
 }
 
 async fn atualizar_tipo(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
     com(&b, |c| db::atualizar_tipo(c, id, &d))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn apagar_tipo(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::apagar_tipo(c, id))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn tipo_poe_prop(State(b): State<Banco>, Path((id, pid)): Path<(i64, i64)>, Json(d): Json<Value>) -> R {
     com(&b, |c| db::tipo_por_propriedade(c, id, pid, &d))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn tipo_tira_prop(State(b): State<Banco>, Path((id, pid)): Path<(i64, i64)>) -> R {
     com(&b, |c| db::tipo_tira_propriedade(c, id, pid))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn criar_prop(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let id = com(&b, |c| db::criar_propriedade(c, &d))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "id": id })))
 }
 
 async fn atualizar_prop(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
     com(&b, |c| db::atualizar_propriedade(c, id, &d))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn apagar_prop(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::apagar_propriedade(c, id))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn criar_modelo(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let id = com(&b, |c| db::criar_modelo(c, &d))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "id": id })))
 }
 
 async fn atualizar_modelo(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
     com(&b, |c| db::atualizar_modelo(c, id, &d))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn apagar_modelo(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::apagar_modelo(c, id))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -591,16 +946,19 @@ async fn visoes(State(b): State<Banco>) -> R {
 
 async fn criar_visao(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let id = com(&b, |c| db::criar_visao(c, &d))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "id": id })))
 }
 
 async fn atualizar_visao(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
     com(&b, |c| db::atualizar_visao(c, id, &d))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn apagar_visao(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::apagar_visao(c, id))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -609,11 +967,23 @@ async fn criar_item(State(b): State<Banco>, Json(d): Json<Value>) -> R {
         let id = db::criar_item(c, &d)?;
         db::ler_item(c, id)
     })?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!(item)))
 }
 
 async fn ler_item(State(b): State<Banco>, Path(id): Path<i64>) -> R {
-    Ok(Json(json!(com(&b, |c| db::ler_item(c, id))?)))
+    let item = com(&b, |c| db::ler_item(c, id))?;
+    if let Some(pasta) = item.pasta.as_deref().filter(|p| !p.trim().is_empty())
+        && let Some(banc) = b.bancada_ativa()
+        && let Some(pref) = prefixo_relativo_na_bancada(
+            std::path::Path::new(&banc.caminho),
+            std::path::Path::new(pasta),
+        )
+        && pref.starts_with("itens/")
+    {
+        priorizar_pasta_p0_em_background(&b, &banc.caminho, &pref);
+    }
+    Ok(Json(json!(item)))
 }
 
 async fn atualizar_item(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
@@ -621,11 +991,13 @@ async fn atualizar_item(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Js
         db::atualizar_item(c, id, &d)?;
         db::ler_item(c, id)
     })?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!(item)))
 }
 
 async fn apagar_item(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::apagar_item(c, id, "Paulo"))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -636,12 +1008,14 @@ async fn anotar(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value
     }
     let autor = d.get("autor").and_then(|v| v.as_str()).unwrap_or("Paulo").to_string();
     let nid = com(&b, |c| db::anotar(c, id, &texto, &autor))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "id": nid })))
 }
 
 async fn editar_nota(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
     let texto = d.get("texto").and_then(|v| v.as_str()).unwrap_or("").to_string();
     com(&b, |c| db::editar_nota(c, id, &texto, "Paulo"))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -658,6 +1032,7 @@ async fn ligar(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>
         let autor = d.get("autor").and_then(|v| v.as_str()).unwrap_or("Paulo");
         db::ligar(c, id, prop, para, d.get("desligar").and_then(|v| v.as_bool()).unwrap_or(false), autor)
     })?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -681,6 +1056,7 @@ async fn resumos(State(b): State<Banco>, Query(q): Query<Vec<(String, String)>>)
 
 async fn restaurar_nota(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::restaurar_nota(c, id))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -692,13 +1068,38 @@ async fn versoes_item(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     Ok(Json(json!(com(&b, |c| db::versoes(c, "item", id))?)))
 }
 
+async fn listar_conflitos(State(b): State<Banco>) -> R {
+    Ok(Json(json!(com(&b, db::listar_conflitos_texto)?)))
+}
+
+async fn dispensar_conflito(State(b): State<Banco>, Path(id): Path<i64>) -> R {
+    com(&b, |c| db::dispensar_conflito_versao(c, id))?;
+    notificar_sync_bancada(&b);
+    let _ = b.tela.send(json!({ "acao": "mudou", "bancada": b.chave_da_tela() }).to_string());
+    let _ = b.tela.send(json!({ "acao": "rede", "evento": "sync_p1" }).to_string());
+    Ok(Json(json!({ "ok": true })))
+}
+
 async fn restaurar_versao(State(b): State<Banco>, Path(id): Path<i64>) -> R {
-    com(&b, |c| db::restaurar_versao(c, id, "Paulo"))?;
+    let era_conflito = com(&b, |c| {
+        let era: bool = c
+            .query_row("SELECT conflito != 0 FROM versoes WHERE id = ?", [id], |r| r.get(0))
+            .optional()?
+            .unwrap_or(false);
+        db::restaurar_versao(c, id, "Paulo")?;
+        Ok(era)
+    })?;
+    notificar_sync_bancada(&b);
+    if era_conflito {
+        let _ = b.tela.send(json!({ "acao": "mudou", "bancada": b.chave_da_tela() }).to_string());
+        let _ = b.tela.send(json!({ "acao": "rede", "evento": "sync_p1" }).to_string());
+    }
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn restaurar_item(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::restaurar_item(c, id, "Paulo"))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -708,16 +1109,19 @@ async fn lixeira(State(b): State<Banco>) -> R {
 
 async fn esvaziar_lixeira(State(b): State<Banco>) -> R {
     let (itens, notas) = com(&b, db::esvaziar_lixeira)?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "itens": itens, "notas": notas })))
 }
 
 async fn apagar_de_vez(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::apagar_de_vez(c, id))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn apagar_nota(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::apagar_nota(c, id))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -745,6 +1149,7 @@ async fn trazer_arquivos(State(b): State<Banco>, Path(id): Path<i64>, Json(d): J
         db::anotar(c, id, &format!("Arquivos em {destino}/: {}", nomes.join(", ")), "Paulo")?;
         Ok((nomes, pasta))
     })?;
+    notificar_sync_caminho(&b, &banc.caminho);
     Ok(Json(json!({ "copiados": nomes, "pasta": pasta })))
 }
 
@@ -765,6 +1170,7 @@ async fn colar_arquivo(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Jso
         db::anotar(c, id, &format!("Arquivos em insumos/: {}", alvo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), "Paulo")?;
         Ok(alvo)
     })?;
+    notificar_sync_caminho(&b, &banc.caminho);
     Ok(Json(json!({ "caminho": caminho })))
 }
 
@@ -814,11 +1220,13 @@ async fn salvar_consulta(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let nome = d.get("nome").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let sql = d.get("sql").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let id = com(&b, |c| crate::consultas::salvar(c, id, &nome, &sql))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "id": id })))
 }
 
 async fn apagar_consulta(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| crate::consultas::apagar(c, id))?;
+    notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -890,6 +1298,7 @@ async fn verificar_site(Query(q): Query<std::collections::HashMap<String, String
 async fn criar_pasta(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     let banc = b.bancada_ativa().ok_or(Erro::Invalido("nenhuma bancada aberta".into()))?;
     let caminho = com(&b, |c| crate::pastas::criar(c, std::path::Path::new(&banc.caminho), &banc.nome, id, "Paulo"))?;
+    notificar_sync_caminho(&b, &banc.caminho);
     Ok(Json(json!({ "pasta": caminho })))
 }
 
@@ -905,14 +1314,50 @@ async fn aposentar(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Va
     let banc = b.bancada_ativa().ok_or(Erro::Invalido("nenhuma bancada aberta".into()))?;
     let remover: Vec<String> = d.get("remover").and_then(|v| v.as_array()).map(|l| l.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     let r = com(&b, |c| crate::aposentar::aposentar(c, std::path::Path::new(&banc.caminho), id, &remover, "Paulo"))?;
+    notificar_sync_caminho(&b, &banc.caminho);
     Ok(Json(r))
 }
 
-/// Descompacta a pasta de volta (ao reabrir o workspace).
-async fn restaurar_pasta(State(b): State<Banco>, Path(id): Path<i64>) -> R {
-    let banc = b.bancada_ativa().ok_or(Erro::Invalido("nenhuma bancada aberta".into()))?;
-    let r = com(&b, |c| crate::aposentar::restaurar(c, std::path::Path::new(&banc.caminho), id, "Paulo"))?;
-    Ok(Json(r))
+/// Descompacta a pasta de volta (ao reabrir o workspace), hidratando `aposentados/<nome>.zip`
+/// via Lazy Load P0 quando ainda estiver apenas remoto/baixando em `sync_arquivos`.
+async fn restaurar_pasta(State(b): State<Banco>, Path(id): Path<i64>) -> Response {
+    let banc = match b.bancada_ativa() {
+        Some(bc) => bc,
+        None => return Erro::Invalido("nenhuma bancada aberta".into()).into_response(),
+    };
+    let raiz = std::path::PathBuf::from(&banc.caminho);
+
+    let zip_info = match com(&b, |c| crate::aposentar::zip_relativo_do_item(c, &raiz, id)) {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    if let Some((zip_abs, zip_rel)) = zip_info
+        && !zip_abs.is_file()
+    {
+        let no_manifesto = com(&b, |c| {
+            crate::sync::arquivos::buscar_ativo_por_caminho(c, &zip_rel)
+        })
+        .ok()
+        .flatten()
+        .is_some();
+        if no_manifesto {
+            match crate::explorador::hidratar_relativo_lazy(&b, &raiz, &zip_rel, None).await {
+                Ok(crate::explorador::ResultadoLazy::Local(_)) => {}
+                Ok(crate::explorador::ResultadoLazy::Aceito202(payload)) => {
+                    return crate::explorador::resposta_202(payload);
+                }
+                Err(e) => return e.into_response(),
+            }
+        }
+    }
+
+    match com(&b, |c| crate::aposentar::restaurar(c, &raiz, id, "Paulo")) {
+        Ok(r) => {
+            notificar_sync_caminho(&b, &banc.caminho);
+            Json(r).into_response()
+        }
+        Err(e) => e.into_response(),
+    }
 }
 
 /// Procura texto no conteúdo aposentado (nome e dentro dos arquivos de texto), sem descompactar.
@@ -923,6 +1368,28 @@ async fn buscar_aposentados(State(b): State<Banco>, Query(q): Query<std::collect
     let r = tokio::task::spawn_blocking(move || crate::aposentar::buscar(std::path::Path::new(&banc.caminho), &texto, limite))
         .await
         .map_err(|e| Erro::Invalido(e.to_string()))??;
+    Ok(Json(r))
+}
+
+/// `GET /api/explorar?caminho=<pasta>` → entradas da pasta mescladas com o manifesto `sync_arquivos`.
+async fn explorar_pasta(
+    State(b): State<Banco>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> R {
+    let raiz = crate::explorador::raiz(&b)?;
+    let caminho = q
+        .get("caminho")
+        .filter(|c| !c.trim().is_empty())
+        .cloned()
+        .ok_or_else(|| Erro::Invalido("informe o caminho".into()))?;
+    let r = com(&b, |c| crate::explorador::explorar_com_manifesto(&raiz, &caminho, Some(c)))?;
+    if let Some(dir_resolvido) = r.get("caminho").and_then(|v| v.as_str())
+        && let Some(pref) =
+            prefixo_relativo_na_bancada(&raiz, std::path::Path::new(dir_resolvido))
+        && (pref.starts_with("itens/") || pref.starts_with("conversas/"))
+    {
+        priorizar_pasta_p0_em_background(&b, &raiz.to_string_lossy(), &pref);
+    }
     Ok(Json(r))
 }
 
@@ -1006,8 +1473,8 @@ fn abrir_com(com: &str, p: &std::path::Path) -> std::io::Result<()> {
 
 // ---------- bancadas ----------
 
-fn cfg_de(b: &Banco) -> std::sync::MutexGuard<'_, Config> {
-    b.cfg.lock().unwrap_or_else(|e| e.into_inner())
+fn cfg_de(b: &Banco) -> std::sync::RwLockWriteGuard<'_, Config> {
+    b.cfg.write().unwrap_or_else(|e| e.into_inner())
 }
 
 fn caminho_de(d: &Value) -> db::Res<String> {
@@ -1435,15 +1902,25 @@ async fn cofre_listar(State(b): State<Banco>, Query(q): Query<std::collections::
 
 async fn cofre_criar(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let banc = pasta_da_bancada(&b)?;
+    let banc_sync = banc.clone();
     let t = |k: &str| d.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     let (nome, descricao, chave, valor) = (t("nome"), t("descricao"), t("chave"), t("valor"));
     let doc = Some(t("documento")).filter(|x| !x.trim().is_empty());
     let autor = d.get("autor").and_then(|v| v.as_str()).unwrap_or("Paulo").to_string();
     let (n2, doc2) = (nome.clone(), doc.clone());
-    let id = tokio::task::spawn_blocking(move || crate::cofre::criar(&banc, &n2, &descricao, &chave, &valor, doc2.as_deref())).await.map_err(falhou_tarefa)??;
-    anotar_no_documento(&b, doc.as_deref(), &format!("🔒 Segredo guardado no cofre: «{nome}»"), &autor);
+    let seg = tokio::task::spawn_blocking(move || {
+        let id = crate::cofre::criar(&banc, &n2, &descricao, &chave, &valor, doc2.as_deref())?;
+        crate::cofre::ler(&banc, id)
+    })
+    .await
+    .map_err(falhou_tarefa)??;
+    anotar_no_documento(&b, doc.as_deref(), "🔒 Segredo guardado no cofre.", &autor);
     avisar_cofre(&b);
-    Ok(Json(json!({ "ok": true, "id": id })))
+    #[cfg(feature = "rede")]
+    b.rede.notificar_cofre_sujo(std::path::Path::new(&banc_sync));
+    #[cfg(not(feature = "rede"))]
+    let _ = banc_sync;
+    Ok(Json(json!({ "ok": true, "id": seg.id, "uuid": seg.uuid })))
 }
 
 /// Exporta a chave do cofre num arquivo protegido por senha (para abrir esta bancada noutro computador). Só pela tela.
@@ -1474,44 +1951,54 @@ async fn cofre_importar_chave(State(b): State<Banco>, headers: axum::http::Heade
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn cofre_ler(State(b): State<Banco>, Path(id): Path<i64>) -> R {
+async fn cofre_ler(State(b): State<Banco>, Path(referencia): Path<String>) -> R {
     let banc = pasta_da_bancada(&b)?;
-    let s = tokio::task::spawn_blocking(move || crate::cofre::ler(&banc, id)).await.map_err(falhou_tarefa)??;
+    let s = tokio::task::spawn_blocking(move || crate::cofre::ler_ref(&banc, &referencia)).await.map_err(falhou_tarefa)??;
     Ok(Json(json!(s)))
 }
 
-async fn cofre_valor(State(b): State<Banco>, headers: axum::http::HeaderMap, Path(id): Path<i64>) -> R {
+async fn cofre_valor(State(b): State<Banco>, headers: axum::http::HeaderMap, Path(referencia): Path<String>) -> R {
     so_da_tela(&headers)?;
     let banc = pasta_da_bancada(&b)?;
-    let v = tokio::task::spawn_blocking(move || crate::cofre::valor(&banc, id)).await.map_err(falhou_tarefa)??;
+    let v = tokio::task::spawn_blocking(move || crate::cofre::valor_ref(&banc, &referencia)).await.map_err(falhou_tarefa)??;
     Ok(Json(json!({ "valor": v })))
 }
 
-async fn cofre_mudar(State(b): State<Banco>, headers: axum::http::HeaderMap, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
+async fn cofre_mudar(State(b): State<Banco>, headers: axum::http::HeaderMap, Path(referencia): Path<String>, Json(d): Json<Value>) -> R {
     // trocar o valor é só pela tela
     let trocou_valor = d.get("valor").is_some();
     if trocou_valor {
         so_da_tela(&headers)?;
     }
     let banc = pasta_da_bancada(&b)?;
-    let (b2, d2) = (banc.clone(), d.clone());
-    tokio::task::spawn_blocking(move || crate::cofre::atualizar(&b2, id, &d2)).await.map_err(falhou_tarefa)??;
+    let banc_sync = banc.clone();
+    let (b2, ref2, d2) = (banc.clone(), referencia.clone(), d.clone());
+    tokio::task::spawn_blocking(move || crate::cofre::atualizar_ref(&b2, &ref2, &d2)).await.map_err(falhou_tarefa)??;
     if trocou_valor {
-        let s = tokio::task::spawn_blocking(move || crate::cofre::ler(&banc, id)).await.map_err(falhou_tarefa)??;
-        anotar_no_documento(&b, s.documento.as_deref(), &format!("🔒 Valor do segredo «{}» trocado", s.nome), "Paulo");
+        let s = tokio::task::spawn_blocking(move || crate::cofre::ler_ref(&banc, &referencia)).await.map_err(falhou_tarefa)??;
+        anotar_no_documento(&b, s.documento.as_deref(), "🔒 Segredo atualizado no cofre.", "Paulo");
     }
     avisar_cofre(&b);
+    #[cfg(feature = "rede")]
+    b.rede.notificar_cofre_sujo(std::path::Path::new(&banc_sync));
+    #[cfg(not(feature = "rede"))]
+    let _ = banc_sync;
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn cofre_apagar(State(b): State<Banco>, headers: axum::http::HeaderMap, Path(id): Path<i64>) -> R {
+async fn cofre_apagar(State(b): State<Banco>, headers: axum::http::HeaderMap, Path(referencia): Path<String>) -> R {
     so_da_tela(&headers)?;
     let banc = pasta_da_bancada(&b)?;
-    let b2 = banc.clone();
-    let s = tokio::task::spawn_blocking(move || crate::cofre::ler(&b2, id)).await.map_err(falhou_tarefa)??;
-    tokio::task::spawn_blocking(move || crate::cofre::apagar(&banc, id)).await.map_err(falhou_tarefa)??;
-    anotar_no_documento(&b, s.documento.as_deref(), &format!("🔒 Segredo «{}» apagado do cofre", s.nome), "Paulo");
+    let banc_sync = banc.clone();
+    let (b2, ref2) = (banc.clone(), referencia.clone());
+    let s = tokio::task::spawn_blocking(move || crate::cofre::ler_ref(&b2, &ref2)).await.map_err(falhou_tarefa)??;
+    tokio::task::spawn_blocking(move || crate::cofre::apagar_ref(&banc, &referencia)).await.map_err(falhou_tarefa)??;
+    anotar_no_documento(&b, s.documento.as_deref(), "🔒 Segredo removido do cofre.", "Paulo");
     avisar_cofre(&b);
+    #[cfg(feature = "rede")]
+    b.rede.notificar_cofre_sujo(std::path::Path::new(&banc_sync));
+    #[cfg(not(feature = "rede"))]
+    let _ = banc_sync;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1520,17 +2007,27 @@ fn conta_bancada(c: &str) -> String {
 }
 
 /// O agente pede o valor: se ainda vale uma permissão por tempo para aquele segredo, sai na hora; senão a tela
-/// pergunta e este pedido espera a resposta (até 2 minutos). Toda leitura vai para a linha do tempo do documento.
+/// pergunta e este pedido espera a resposta (até 2 minutos). Toda leitura vai para a linha do tempo do documento
+/// com texto neutro (jamais grava nome ou valor do segredo em `atelier.db`).
 async fn cofre_pedir(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let banc = pasta_da_bancada(&b)?;
     let alvo = d.get("segredo").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let ref_explicita: Option<String> = d
+        .get("uuid")
+        .and_then(|v| v.as_str())
+        .or_else(|| d.get("referencia").and_then(|v| v.as_str()))
+        .or_else(|| d.get("id").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     let id_num = d.get("id").and_then(|v| v.as_i64());
     let agente = d.get("agente").and_then(|v| v.as_str()).unwrap_or("Agente").to_string();
     let motivo = d.get("motivo").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let b2 = banc.clone();
-    let s = tokio::task::spawn_blocking(move || match id_num {
-        Some(i) => crate::cofre::ler(&b2, i),
-        None => crate::cofre::achar(&b2, &alvo),
+    let s = tokio::task::spawn_blocking(move || match (ref_explicita, id_num) {
+        (Some(r), _) => crate::cofre::ler_ref(&b2, &r),
+        (None, Some(i)) => crate::cofre::ler(&b2, i),
+        (None, None) => crate::cofre::achar(&b2, &alvo),
     })
     .await
     .map_err(falhou_tarefa)??;
@@ -1542,7 +2039,7 @@ async fn cofre_pedir(State(b): State<Banco>, Json(d): Json<Value>) -> R {
         b.cofre.esperando.lock().unwrap_or_else(|e| e.into_inner()).insert(n, tx);
         let ev = json!({
             "acao": "cofre-pedido", "pedido": n, "agente": agente, "motivo": motivo, "bancada": b.chave_da_tela(),
-            "segredo": { "id": s.id, "nome": s.nome, "descricao": s.descricao, "chave": s.chave, "documento": s.documento },
+            "segredo": { "id": s.id, "uuid": s.uuid, "nome": s.nome, "descricao": s.descricao, "chave": s.chave, "documento": s.documento },
         });
         if b.tela.send(ev.to_string()).unwrap_or(0) == 0 {
             b.cofre.esperando.lock().unwrap_or_else(|e| e.into_inner()).remove(&n);
@@ -1558,8 +2055,8 @@ async fn cofre_pedir(State(b): State<Banco>, Json(d): Json<Value>) -> R {
             }
         };
         if !permitiu {
-            anotar_no_documento(&b, s.documento.as_deref(), &format!("🔒 {agente} pediu o segredo «{}»: negado", s.nome), "Paulo");
-            return Err(Erro::Invalido(format!("o Paulo negou o acesso ao segredo «{}»", s.nome)));
+            anotar_no_documento(&b, s.documento.as_deref(), &format!("🔒 Acesso de {agente} ao cofre negado."), "Paulo");
+            return Err(Erro::Invalido("o Paulo negou o acesso ao segredo do cofre".into()));
         }
         if minutos > 0 {
             let ate = std::time::Instant::now() + std::time::Duration::from_secs(minutos * 60);
@@ -1568,8 +2065,8 @@ async fn cofre_pedir(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     }
     let (b3, id) = (banc.clone(), s.id);
     let valor = tokio::task::spawn_blocking(move || crate::cofre::valor(&b3, id)).await.map_err(falhou_tarefa)??;
-    anotar_no_documento(&b, s.documento.as_deref(), &format!("🔒 {agente} leu o segredo «{}»", s.nome), &agente);
-    Ok(Json(json!({ "id": s.id, "nome": s.nome, "chave": s.chave, "valor": valor })))
+    anotar_no_documento(&b, s.documento.as_deref(), "🔒 Segredo consultado no cofre.", &agente);
+    Ok(Json(json!({ "id": s.id, "uuid": s.uuid, "nome": s.nome, "chave": s.chave, "valor": valor })))
 }
 
 /// A tela responde a um pedido do agente: permitir (por `minutos`; 0 = só desta vez) ou negar.
@@ -1770,6 +2267,10 @@ async fn recarregar_preferencias(State(b): State<Banco>) -> R {
     if orq_mudou {
         tokio::task::spawn_blocking(move || crate::conversa::orquestra::reavaliar(&bancadas));
     }
+    #[cfg(feature = "rede")]
+    if let Err(e) = b.rede.notificar_preferencias_globais(&preferencias) {
+        eprintln!("atelier: sync de preferências globais: {e}");
+    }
     Ok(Json(json!({ "preferencias": preferencias, "caminho": bancada::arquivo_config() })))
 }
 
@@ -1809,19 +2310,28 @@ fn gravar_preferencias(b: &Banco, d: &Value) -> db::Res<bancada::Preferencias> {
     if (j.iniciar_com_sistema, j.iniciar_escondido) != (antes.iniciar_com_sistema, antes.iniciar_escondido) {
         crate::arvore::iniciar_com_sistema(j.iniciar_com_sistema, j.iniciar_escondido).map_err(Erro::Invalido)?;
     }
+    #[cfg(feature = "rede")]
+    bancada::salvar_em(&b.rede.caminho_config(), &cfg)?;
+    #[cfg(not(feature = "rede"))]
     bancada::salvar(&cfg)?;
     if d.get("orquestrador").is_some() {
         let bancadas: Vec<String> = cfg.bancadas.iter().map(|x| x.caminho.clone()).collect();
         tokio::task::spawn_blocking(move || crate::conversa::orquestra::reavaliar(&bancadas));
     }
-    Ok(cfg.preferencias.clone())
+    let prefs = cfg.preferencias.clone();
+    drop(cfg);
+    #[cfg(feature = "rede")]
+    if let Err(e) = b.rede.notificar_preferencias_globais(&prefs) {
+        eprintln!("atelier: sync de preferências globais: {e}");
+    }
+    Ok(prefs)
 }
 
 /// Cria uma bancada nova ou acrescenta uma pasta que já é bancada. `"ativar": true` já abre.
 async fn criar_bancada(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let caminho = caminho_de(&d)?;
     let nome = d.get("nome").and_then(|v| v.as_str()).unwrap_or("");
-    let nova = {
+    let (nova, banco_novo) = {
         let mut cfg = cfg_de(&b);
         let nova = cfg.acrescentar(nome, &caminho)?;
         let banco_novo = !bancada::banco_da(&nova.caminho).exists();
@@ -1830,12 +2340,19 @@ async fn criar_bancada(State(b): State<Banco>, Json(d): Json<Value>) -> R {
         if banco_novo {
             documento_da_bancada(&conn, &nova)?;
         }
+        #[cfg(feature = "rede")]
+        bancada::salvar_em(&b.rede.caminho_config(), &cfg)?;
+        #[cfg(not(feature = "rede"))]
         bancada::salvar(&cfg)?;
         crate::conversa::chat::bancadas_mudaram();
-        nova
+        (nova, banco_novo)
     };
     if d.get("ativar").and_then(|v| v.as_bool()).unwrap_or(false) {
         ativar(&b, &nova.caminho)?;
+    }
+    notificar_sync_nova_bancada(&b, &nova.caminho, banco_novo);
+    if banco_novo {
+        notificar_sync_caminho(&b, &nova.caminho);
     }
     Ok(Json(json!(nova)))
 }
@@ -1865,6 +2382,9 @@ fn ativar(b: &Banco, caminho: &str) -> db::Res<Bancada> {
     let nova = db::abrir(&bancada::banco_da(&alvo.caminho))?;
     *b.conn.lock().unwrap_or_else(|e| e.into_inner()) = nova;
     cfg.ativa = Some(alvo.caminho.clone());
+    #[cfg(feature = "rede")]
+    bancada::salvar_em(&b.rede.caminho_config(), &cfg)?;
+    #[cfg(not(feature = "rede"))]
     bancada::salvar(&cfg)?;
     Ok(alvo)
 }
@@ -1879,14 +2399,21 @@ async fn ativar_bancada(State(b): State<Banco>, Json(d): Json<Value>) -> R {
 async fn renomear_bancada(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let mut cfg = cfg_de(&b);
     cfg.renomear(&caminho_de(&d)?, d.get("nome").and_then(|v| v.as_str()).unwrap_or(""))?;
+    #[cfg(feature = "rede")]
+    bancada::salvar_em(&b.rede.caminho_config(), &cfg)?;
+    #[cfg(not(feature = "rede"))]
     bancada::salvar(&cfg)?;
     crate::conversa::chat::bancadas_mudaram();
+    notificar_sync_renomeacao_bancada(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn remover_bancada(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let mut cfg = cfg_de(&b);
     cfg.remover(&caminho_de(&d)?)?;
+    #[cfg(feature = "rede")]
+    bancada::salvar_em(&b.rede.caminho_config(), &cfg)?;
+    #[cfg(not(feature = "rede"))]
     bancada::salvar(&cfg)?;
     crate::conversa::chat::bancadas_mudaram();
     Ok(Json(json!({ "ok": true })))
@@ -1900,7 +2427,11 @@ mod testes_bancada_nova {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let b = crate::bancada::Bancada { nome: "ponty".into(), caminho: dir.to_string_lossy().to_string() };
-        let conn = crate::db::abrir(&crate::bancada::banco_da(&b.caminho)).unwrap();
+        let dev = crate::sync::DeviceLocal::para_teste(
+            "teste-api-bancada",
+            crate::sync::identidade::os_normalizado(),
+        );
+        let conn = crate::db::abrir_com_device(&crate::bancada::banco_da(&b.caminho), &dev).unwrap();
         let id = super::documento_da_bancada(&conn, &b).unwrap();
         let it = crate::db::ler_item(&conn, id).unwrap();
         assert_eq!(it.titulo, "ponty");
@@ -1909,6 +2440,328 @@ mod testes_bancada_nova {
         let pasta = std::path::PathBuf::from(it.pasta.expect("nasce com pasta"));
         assert!(pasta.join("insumos").is_dir() && pasta.join("CLAUDE.md").is_file());
         drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sync_notificar_valida_bancada_e_responde_ativo_conforme_feature() {
+        let dir = std::env::temp_dir().join(format!("atelier-sync-notif-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let caminho = dir.to_string_lossy().to_string();
+        let dev = crate::sync::DeviceLocal::para_teste("teste-sync-notif", crate::sync::identidade::os_normalizado());
+        let conn = crate::db::abrir_com_device(&crate::bancada::banco_da(&caminho), &dev).unwrap();
+        let mut cfg = crate::bancada::Config::default();
+        cfg.bancadas.push(crate::bancada::Bancada { nome: "Principal".into(), caminho: caminho.clone() });
+        cfg.ativa = Some(caminho.clone());
+        let cfg = std::sync::Arc::new(std::sync::RwLock::new(cfg));
+        let tela = tokio::sync::broadcast::channel(16).0;
+        #[cfg(feature = "rede")]
+        let rede = {
+            let (tx_rede, _) = tokio::sync::broadcast::channel(16);
+            std::sync::Arc::new(crate::rede::gerente::RedeGerente::novo(
+                dir.clone(),
+                std::sync::Arc::new(crate::rede::chaveiro::ChaveiroMemoria::novo()),
+                cfg.clone(),
+                tx_rede,
+            ))
+        };
+        let banco = std::sync::Arc::new(super::Estado {
+            conn: std::sync::Mutex::new(conn),
+            outras: std::sync::Mutex::new(Default::default()),
+            cfg,
+            tela,
+            tela_estado: std::sync::Mutex::new(Default::default()),
+            cofre: super::Cofre::default(),
+            #[cfg(feature = "rede")]
+            rede,
+        });
+
+        let ok = super::sync_notificar(
+            axum::extract::State(banco.clone()),
+            Some(axum::Json(serde_json::json!({ "origem": "mcp" }))),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(ok["ok"], serde_json::json!(true));
+        assert_eq!(ok["ativo"], serde_json::json!(cfg!(feature = "rede")));
+
+        let mut rx_tela = banco.tela.subscribe();
+        let ok_cofre = super::sync_notificar(
+            axum::extract::State(banco.clone()),
+            Some(axum::Json(serde_json::json!({ "origem": "mcp", "escopo": "cofre" }))),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(ok_cofre["ok"], serde_json::json!(true));
+        assert_eq!(ok_cofre["ativo"], serde_json::json!(cfg!(feature = "rede")));
+        let msg_ws: serde_json::Value = serde_json::from_str(&rx_tela.try_recv().unwrap()).unwrap();
+        assert_eq!(msg_ws["acao"], serde_json::json!("cofre-mudou"));
+
+        let ok_todos = super::sync_notificar(
+            axum::extract::State(banco.clone()),
+            Some(axum::Json(serde_json::json!({ "origem": "mcp", "escopo": "todos" }))),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(ok_todos["ok"], serde_json::json!(true));
+        assert_eq!(ok_todos["ativo"], serde_json::json!(cfg!(feature = "rede")));
+
+        let err_escopo = super::sync_notificar(
+            axum::extract::State(banco.clone()),
+            Some(axum::Json(serde_json::json!({ "escopo": "desconhecido" }))),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_escopo, crate::db::Erro::Invalido(_)));
+
+        let err = super::sync_notificar(
+            axum::extract::State(banco),
+            Some(axum::Json(serde_json::json!({ "bancada": "/caminho/inexistente" }))),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, crate::db::Erro::NaoEncontrado(_)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn ler_resposta_json(resp: axum::response::Response) -> (axum::http::StatusCode, serde_json::Value) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, v)
+    }
+
+    #[tokio::test]
+    async fn lazy_load_rotas_202_miniatura_vagas_restaurar_pasta_e_sync_hidratar() {
+        let dir = std::env::temp_dir().join(format!("atelier-lazy-rotas-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("itens/proj")).unwrap();
+        let caminho = dir.to_string_lossy().to_string();
+        let dev = crate::sync::DeviceLocal::para_teste(
+            "teste-lazy-rotas",
+            crate::sync::identidade::os_normalizado(),
+        );
+        let conn = crate::db::abrir_com_device(&crate::bancada::banco_da(&caminho), &dev).unwrap();
+
+        // Arquivo local presente em disco
+        let local_path = dir.join("itens/proj/local.md");
+        std::fs::write(&local_path, b"conteudo local ok").unwrap();
+
+        // Documento com pasta aposentada cujo `.zip` está apenas no manifesto (`6 MiB`)
+        let item_id = crate::db::criar_item(&conn, &serde_json::json!({ "titulo": "Projeto Remoto" })).unwrap();
+        let pasta_item = crate::pastas::criar(&conn, &dir, "Principal", item_id, "Paulo").unwrap();
+        let zip_abs = crate::aposentar::zip_de(&dir, std::path::Path::new(&pasta_item));
+        let zip_nome = zip_abs.file_name().unwrap().to_string_lossy().to_string();
+        let zip_rel = format!("aposentados/{zip_nome}");
+        // Remove a pasta para simular workspace aposentado
+        std::fs::remove_dir_all(&pasta_item).unwrap();
+
+        let sha_big = "a".repeat(64);
+        let b3 = "b".repeat(64);
+        let tam_big: i64 = (crate::explorador::LIMITE_ESPERA_LAZY_BYTES + 1024 * 1024) as i64;
+        let chunks_json = format!(
+            "[{{\"indice\":0,\"blake3\":\"{b3}\",\"tamanho\":524288}},{{\"indice\":1,\"blake3\":\"{b3}\",\"tamanho\":524288}}]"
+        );
+
+        // Insere imagem grande remota (> 5 MiB) e `.zip` aposentado remoto (> 5 MiB) em `sync_arquivos`
+        conn.execute(
+            "INSERT INTO sync_arquivos \
+             (arquivo_uuid, caminho_relativo, tamanho_bytes, sha256_total, chunks_json, executavel, \
+              hlc, device_id, modificado_em, apagado_em, estado_local, staging_baixados) \
+             VALUES \
+               ('uuid-img-big', 'itens/proj/grande.png', ?1, ?2, ?3, 0, 'h1', 'dev-rem', NULL, NULL, 'baixando', 1), \
+               ('uuid-zip-big', ?4, ?1, ?2, ?3, 0, 'h2', 'dev-rem', NULL, NULL, 'remoto', 0)",
+            rusqlite::params![tam_big, sha_big, chunks_json, zip_rel],
+        )
+        .unwrap();
+
+        let mut cfg = crate::bancada::Config::default();
+        cfg.bancadas.push(crate::bancada::Bancada {
+            nome: "Principal".into(),
+            caminho: caminho.clone(),
+        });
+        cfg.ativa = Some(caminho.clone());
+        let cfg = std::sync::Arc::new(std::sync::RwLock::new(cfg));
+        let tela = tokio::sync::broadcast::channel(16).0;
+        #[cfg(feature = "rede")]
+        let rede = {
+            let (tx_rede, _) = tokio::sync::broadcast::channel(16);
+            std::sync::Arc::new(crate::rede::gerente::RedeGerente::novo(
+                dir.clone(),
+                std::sync::Arc::new(crate::rede::chaveiro::ChaveiroMemoria::novo()),
+                cfg.clone(),
+                tx_rede,
+            ))
+        };
+        let banco = std::sync::Arc::new(super::Estado {
+            conn: std::sync::Mutex::new(conn),
+            outras: std::sync::Mutex::new(Default::default()),
+            cfg,
+            tela,
+            tela_estado: std::sync::Mutex::new(Default::default()),
+            cofre: super::Cofre::default(),
+            #[cfg(feature = "rede")]
+            rede,
+        });
+
+        let caminho_grande_abs = dir.join("itens/proj/grande.png").to_string_lossy().to_string();
+        let validar_payload_202 = |v: &serde_json::Value, uuid_esp: &str, rel_esp: &str| {
+            assert_eq!(v["status"], "rede_inativa", "{v}");
+            assert_eq!(v["arquivo_uuid"], uuid_esp, "{v}");
+            assert_eq!(v["caminho_relativo"], rel_esp, "{v}");
+            assert_eq!(v["tamanho_bytes"], tam_big as u64, "{v}");
+            assert_eq!(v["par_online"], false, "{v}");
+            assert!(v.get("bancada_id").and_then(|x| x.as_str()).is_some(), "{v}");
+            assert!(v.get("bytes_baixados").and_then(|x| x.as_u64()).is_some(), "{v}");
+            assert!(v.get("progresso_pct").and_then(|x| x.as_u64()).is_some(), "{v}");
+        };
+
+        // 1. GET /api/arquivo → 200 OK para local, 202 Accepted para remoto
+        let q_loc = std::collections::HashMap::from([("caminho".into(), local_path.to_string_lossy().to_string())]);
+        let resp_loc = crate::explorador::arquivo(
+            axum::extract::State(banco.clone()),
+            axum::extract::Query(q_loc),
+        )
+        .await;
+        assert_eq!(resp_loc.status(), axum::http::StatusCode::OK);
+
+        let q_big = std::collections::HashMap::from([("caminho".into(), caminho_grande_abs.clone())]);
+        let (st, body) = ler_resposta_json(
+            crate::explorador::arquivo(
+                axum::extract::State(banco.clone()),
+                axum::extract::Query(q_big.clone()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, axum::http::StatusCode::ACCEPTED);
+        validar_payload_202(&body, "uuid-img-big", "itens/proj/grande.png");
+
+        // 2. GET /api/arquivo/info → 202 Accepted para remoto
+        let (st, body) = ler_resposta_json(
+            crate::explorador::info(
+                axum::extract::State(banco.clone()),
+                axum::extract::Query(q_big.clone()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, axum::http::StatusCode::ACCEPTED);
+        validar_payload_202(&body, "uuid-img-big", "itens/proj/grande.png");
+
+        // 3. GET /api/ver/{banc_hex}/{*resto} → 202 Accepted para remoto
+        let banc_hex: String = caminho.bytes().map(|b| format!("{b:02x}")).collect();
+        let (st, body) = ler_resposta_json(
+            crate::explorador::ver(
+                axum::extract::State(banco.clone()),
+                axum::extract::Path((banc_hex, "itens/proj/grande.png".into())),
+                axum::extract::Query(std::collections::HashMap::new()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, axum::http::StatusCode::ACCEPTED);
+        validar_payload_202(&body, "uuid-img-big", "itens/proj/grande.png");
+
+        // 4. GET /api/arquivo/miniatura NÃO pode adquirir `miniatura::VAGAS` ao devolver 202 Accepted!
+        // Ocupamos TODAS as 2 vagas de `miniatura::VAGAS` antes da chamada: se o handler tentasse
+        // adquirir a vaga antes de checar o manifesto, daria timeout!
+        {
+            let _v1 = crate::miniatura::VAGAS.acquire().await.unwrap();
+            let _v2 = crate::miniatura::VAGAS.acquire().await.unwrap();
+            assert_eq!(crate::miniatura::VAGAS.available_permits(), 0);
+
+            let resp_mini = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                crate::explorador::miniatura(
+                    axum::extract::State(banco.clone()),
+                    axum::extract::Query(q_big),
+                ),
+            )
+            .await
+            .expect("miniatura não pode bloquear esperando miniatura::VAGAS para arquivo remoto");
+            let (st, body) = ler_resposta_json(resp_mini).await;
+            assert_eq!(st, axum::http::StatusCode::ACCEPTED);
+            validar_payload_202(&body, "uuid-img-big", "itens/proj/grande.png");
+            assert_eq!(crate::miniatura::VAGAS.available_permits(), 0);
+        }
+        assert_eq!(crate::miniatura::VAGAS.available_permits(), 2);
+
+        // 5. POST /api/itens/{id}/restaurar-pasta → 202 Accepted quando .zip está remoto
+        let (st, body) = ler_resposta_json(
+            super::restaurar_pasta(
+                axum::extract::State(banco.clone()),
+                axum::extract::Path(item_id),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, axum::http::StatusCode::ACCEPTED);
+        validar_payload_202(&body, "uuid-zip-big", &zip_rel);
+
+        // 6. POST /api/sync/hidratar: validações (400 traversal / escopo, 404 ausente, 200 local, 202 remoto)
+        let (st, _) = ler_resposta_json(
+            super::sync_hidratar(
+                axum::extract::State(banco.clone()),
+                axum::Json(serde_json::json!({ "caminho_relativo": "itens/../segredo.txt" })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, axum::http::StatusCode::BAD_REQUEST);
+
+        let (st, _) = ler_resposta_json(
+            super::sync_hidratar(
+                axum::extract::State(banco.clone()),
+                axum::Json(serde_json::json!({ "caminho_relativo": "atelier.db" })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, axum::http::StatusCode::BAD_REQUEST);
+
+        let (st, _) = ler_resposta_json(
+            super::sync_hidratar(
+                axum::extract::State(banco.clone()),
+                axum::Json(serde_json::json!({ "caminho_relativo": "itens/proj/nao-existe.md" })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, axum::http::StatusCode::NOT_FOUND);
+
+        let (st, body) = ler_resposta_json(
+            super::sync_hidratar(
+                axum::extract::State(banco.clone()),
+                axum::Json(serde_json::json!({ "caminho_relativo": "itens/proj/local.md" })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, axum::http::StatusCode::OK);
+        assert_eq!(body["status"], "local");
+        assert_eq!(body["caminho_relativo"], "itens/proj/local.md");
+
+        let (st, body) = ler_resposta_json(
+            super::sync_hidratar(
+                axum::extract::State(banco.clone()),
+                axum::Json(serde_json::json!({
+                    "bancada": caminho,
+                    "caminho_relativo": "itens/proj/grande.png",
+                    "esperar_ms": 1000
+                })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, axum::http::StatusCode::ACCEPTED);
+        validar_payload_202(&body, "uuid-img-big", "itens/proj/grande.png");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

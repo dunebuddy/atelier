@@ -58,7 +58,11 @@ impl Cliente {
             c.env(k, v);
         }
         #[cfg(windows)]
-        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        {
+            let (k, v) = super::cross_os::env_hardening_windows();
+            c.env(k, v);
+            c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
         let mut filho = c.spawn().map_err(|e| format!("não consegui abrir {}: {e}", l.programa.display()))?;
         let stdin = filho.stdin.take().ok_or("sem stdin")?;
         let stdout = filho.stdout.take().ok_or("sem stdout")?;

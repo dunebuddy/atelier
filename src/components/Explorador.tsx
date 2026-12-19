@@ -4,10 +4,21 @@ import type { PDFDocumentProxy } from "pdfjs-dist";
 import { Copy, Link2 } from "lucide-react";
 import { copiarCaminho, copiarLink, linkDoArquivo } from "../links";
 import {
-  ArrowLeft, ArrowUp, Braces, ChevronDown, ChevronRight, Code2, Eye, File, FileSpreadsheet, FileText, Film, Folder, FolderOpen, Image, Music, Network, Pencil,
+  ArrowLeft, ArrowUp, Braces, ChevronDown, ChevronRight, CloudOff, Code2, Download, Eye, File, FileSpreadsheet, FileText, Film, Folder, FolderOpen, Image, LayoutGrid, List, Music, Network, Pencil,
   ListChecks, Plus, RefreshCw, Save, Table, Workflow,
 } from "lucide-react";
-import { api, BASE, Entrada, urlDoArquivo } from "../api";
+import {
+  api,
+  BASE,
+  Entrada,
+  type EventoRedeTela,
+  formatarBytes,
+  type InfoArquivo,
+  type RespostaHidratacao202,
+  urlDaMiniatura,
+  urlDoArquivo,
+} from "../api";
+import "../redeEstilos.css";
 import { abrir, avisar, falhou } from "../ui";
 import { confirmar, pedirTexto } from "../dialogo";
 import { useAoReaparecer, useVisivel } from "../visivel";
@@ -54,8 +65,429 @@ const separador = (c: string) => (c.includes("\\") ? "\\" : "/");
 const pai = (c: string) => c.slice(0, Math.max(c.lastIndexOf("\\"), c.lastIndexOf("/")));
 const nomeDe = (c: string) => c.split(/[\\/]/).filter(Boolean).pop() ?? c;
 
-function Icone({ especie, nome }: { especie: string; nome?: string }) {
-  const P = { size: 15, strokeWidth: 1.7 };
+function normalizarBarras(c: string): string {
+  return c.replaceAll("\\", "/");
+}
+
+function caminhoRelativoNaBancada(raizBancada: string | null, caminhoAbs: string): string | null {
+  if (!raizBancada) return null;
+  const r = normalizarBarras(raizBancada).replace(/\/+$/, "");
+  const c = normalizarBarras(caminhoAbs);
+  if (c.length <= r.length + 1) return null;
+  if (c.toLowerCase().startsWith(`${r.toLowerCase()}/`)) {
+    return c.slice(r.length + 1);
+  }
+  return null;
+}
+
+function entradaCombinaEvento(e: Entrada, d: EventoRedeTela): boolean {
+  if (d.arquivo_uuid && e.arquivo_uuid && e.arquivo_uuid === d.arquivo_uuid) return true;
+  if (!e.pasta && d.caminho_relativo) {
+    const norm = normalizarBarras(e.caminho).toLowerCase();
+    const rel = normalizarBarras(d.caminho_relativo).toLowerCase();
+    if (norm.endsWith(`/${rel}`)) return true;
+  }
+  return false;
+}
+
+function eventoSobPastaAberta(
+  d: EventoRedeTela,
+  pastaAtual: string | null | undefined,
+  raizBancada: string | null | undefined,
+): boolean {
+  if (!d.caminho_relativo || !pastaAtual) return false;
+  const relArq = normalizarBarras(d.caminho_relativo).replace(/^\/+/, "").toLowerCase();
+  const dirRel = caminhoRelativoNaBancada(raizBancada ?? null, pastaAtual);
+  if (dirRel !== null) {
+    const pref = dirRel.replace(/^\/+|\/+$/g, "").toLowerCase();
+    return pref === "" || relArq.startsWith(`${pref}/`);
+  }
+  // Fallback quando `raizBancada` ainda não foi populada: compara pela pasta pai do arquivo
+  const dirNorm = normalizarBarras(pastaAtual).replace(/\/+$/, "").toLowerCase();
+  const idxBarra = relArq.lastIndexOf("/");
+  if (idxBarra <= 0) return false;
+  const paiArq = relArq.slice(0, idxBarra);
+  return dirNorm === paiArq || dirNorm.endsWith(`/${paiArq}`);
+}
+
+/** Ouve eventos `atelier:rede` (`arquivo_progresso` e `arquivo_pronto`) para atualizar progresso inline e recarregar a pasta com debounce (~350ms) e teto máximo de throttle (~1200ms). */
+function useEventosCargaEntradas(
+  entradas: Entrada[] | null,
+  setEntradas: React.Dispatch<React.SetStateAction<Entrada[]>> | React.Dispatch<React.SetStateAction<Entrada[] | null>>,
+  recarregar: () => void,
+  pastaAtual: string | null | undefined,
+  raizBancada?: string | null,
+  aoPronto?: (d: EventoRedeTela) => void,
+) {
+  const entradasRef = useRef<Entrada[] | null>(entradas);
+  entradasRef.current = entradas;
+  const pastaRef = useRef(pastaAtual);
+  pastaRef.current = pastaAtual;
+  const raizRef = useRef(raizBancada);
+  raizRef.current = raizBancada;
+
+  useEffect(() => {
+    const DEBOUNCE_PRONTO_MS = 350;
+    const TETO_THROTTLE_PRONTO_MS = 1200;
+    let timerRecarga: number | null = null;
+    let primeiroProntoEm: number | null = null;
+    let ultimoEventoPronto: EventoRedeTela | null = null;
+
+    const dispararRecarga = () => {
+      if (timerRecarga != null) {
+        window.clearTimeout(timerRecarga);
+        timerRecarga = null;
+      }
+      primeiroProntoEm = null;
+      recarregar();
+      if (ultimoEventoPronto) {
+        aoPronto?.(ultimoEventoPronto);
+        ultimoEventoPronto = null;
+      }
+    };
+
+    const aoEvento = (ev: Event) => {
+      const d = (ev as CustomEvent<EventoRedeTela>).detail;
+      if (!d) return;
+      const lista = entradasRef.current;
+
+      if (d.evento === "arquivo_progresso" && d.arquivo_uuid) {
+        if (!lista || lista.length === 0) return;
+        const pct = Math.max(0, Math.min(100, Math.round(d.progresso_pct ?? 0)));
+        const temAlvo = lista.some((e) => entradaCombinaEvento(e, d));
+        if (!temAlvo) return;
+        (setEntradas as React.Dispatch<React.SetStateAction<Entrada[] | null>>)((prev) => {
+          if (!prev) return prev;
+          return prev.map((e) =>
+            entradaCombinaEvento(e, d)
+              ? {
+                  ...e,
+                  baixando: true,
+                  progresso_pct: pct,
+                  arquivo_uuid: e.arquivo_uuid ?? d.arquivo_uuid,
+                }
+              : e,
+          );
+        });
+        return;
+      }
+
+      if (d.evento === "arquivo_pronto") {
+        const nasEntradas = Boolean(lista?.some((e) => entradaCombinaEvento(e, d)));
+        const naPasta = eventoSobPastaAberta(d, pastaRef.current, raizRef.current);
+        if (nasEntradas || naPasta) {
+          const agora = Date.now();
+          ultimoEventoPronto = d;
+          if (primeiroProntoEm == null) {
+            primeiroProntoEm = agora;
+          }
+          const restanteTeto = Math.max(0, TETO_THROTTLE_PRONTO_MS - (agora - primeiroProntoEm));
+          if (restanteTeto === 0) {
+            dispararRecarga();
+          } else {
+            if (timerRecarga != null) {
+              window.clearTimeout(timerRecarga);
+            }
+            timerRecarga = window.setTimeout(
+              dispararRecarga,
+              Math.min(DEBOUNCE_PRONTO_MS, restanteTeto),
+            );
+          }
+        }
+      }
+    };
+    window.addEventListener("atelier:rede", aoEvento);
+    return () => {
+      window.removeEventListener("atelier:rede", aoEvento);
+      if (timerRecarga != null) {
+        window.clearTimeout(timerRecarga);
+        timerRecarga = null;
+      }
+      primeiroProntoEm = null;
+      ultimoEventoPronto = null;
+    };
+  }, [setEntradas, recarregar, aoPronto]);
+}
+
+function BadgeRemoto({ entrada }: { entrada: Entrada }) {
+  if (entrada.baixando) {
+    const pct = Math.max(0, Math.min(100, Math.round(entrada.progresso_pct ?? 0)));
+    return (
+      <span
+        className="ex-remoto-badge baixando"
+        title={`Baixando da Rede Pessoal (${pct}%)`}
+      >
+        <span>↓ {pct}%</span>
+        <span className="ex-remoto-mini-barra" aria-hidden="true">
+          <span style={{ width: `${pct}%` }} />
+        </span>
+      </span>
+    );
+  }
+  if (entrada.remoto) {
+    return (
+      <span
+        className="ex-remoto-badge"
+        title="Na Rede Pessoal — baixa sob demanda ao abrir"
+      >
+        ↓
+      </span>
+    );
+  }
+  return null;
+}
+
+function MiniaturaEntrada({ entrada, chaveRecarga }: { entrada: Entrada; chaveRecarga: number }) {
+  const [falhouImg, setFalhouImg] = useState(false);
+
+  useEffect(() => {
+    setFalhouImg(false);
+  }, [entrada.caminho, entrada.remoto, entrada.baixando, chaveRecarga]);
+
+  if (entrada.especie === "imagem") {
+    const remotoOuBaixando = Boolean(entrada.remoto || entrada.baixando);
+    if (remotoOuBaixando || falhouImg) {
+      const pct = Math.max(0, Math.min(100, Math.round(entrada.progresso_pct ?? 0)));
+      return (
+        <div
+          className={`ex-grade-placeholder${entrada.baixando ? " baixando" : remotoOuBaixando ? " remoto" : ""}`}
+          title={
+            entrada.baixando
+              ? `Baixando imagem da Rede Pessoal (${pct}%)`
+              : "Na Rede Pessoal — baixa sob demanda ao abrir"
+          }
+        >
+          <Image size={24} strokeWidth={1.5} />
+          <span className="ex-grade-placeholder-rotulo">
+            {entrada.baixando ? `↓ ${pct}%` : "↓"}
+          </span>
+          {entrada.baixando && (
+            <div className="ex-grade-barra" aria-hidden="true">
+              <div style={{ width: `${pct}%` }} />
+            </div>
+          )}
+        </div>
+      );
+    }
+    return (
+      <div className="ex-grade-thumb">
+        <img
+          src={`${urlDaMiniatura(entrada.caminho, 240)}&v=${chaveRecarga}`}
+          alt={entrada.nome}
+          loading="lazy"
+          decoding="async"
+          onError={() => setFalhouImg(true)}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div className={`ex-grade-placeholder icone${entrada.remoto ? " remoto" : ""}`}>
+      <Icone especie={entrada.especie} nome={entrada.nome} tamanho={26} />
+      {entrada.baixando && (
+        <div className="ex-grade-barra" aria-hidden="true">
+          <div style={{ width: `${Math.max(0, Math.min(100, Math.round(entrada.progresso_pct ?? 0)))}%` }} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PainelHidratacao({
+  caminho,
+  hidratacao,
+  tentando,
+  aoVoltar,
+  aoTentarNovamente,
+}: {
+  caminho: string;
+  hidratacao: RespostaHidratacao202;
+  tentando?: boolean;
+  aoVoltar: () => void;
+  aoTentarNovamente: () => void;
+}) {
+  const nome = nomeDe(caminho);
+  const baixando = hidratacao.status === "baixando";
+  const pct = Math.max(0, Math.min(100, Math.round(hidratacao.progresso_pct ?? 0)));
+  const baixados = hidratacao.bytes_baixados ?? 0;
+  const total = hidratacao.tamanho_bytes ?? 0;
+
+  return (
+    <div className="ex-previa">
+      <div className="ex-barra">
+        <button className="btn" onClick={aoVoltar}><ArrowLeft size={14} /> Pasta</button>
+        {total > 0 && <span className="ex-meta">{formatarBytes(total)}</span>}
+        <span style={{ flex: 1 }} />
+        <button className="btn-icone" title="Tentar novamente" disabled={tentando} onClick={aoTentarNovamente}>
+          <RefreshCw size={14} />
+        </button>
+      </div>
+      <div className="ex-conteudo ex-hidratacao-wrap">
+        <div className={`ex-hidratacao-cartao${baixando ? " baixando" : " offline"}`}>
+          <div className="ex-hidratacao-icone">
+            {baixando ? <Download size={26} /> : <CloudOff size={26} />}
+          </div>
+          <h3 className="ex-hidratacao-nome" title={caminho}>{nome}</h3>
+          {baixando ? (
+            <>
+              <p className="ex-hidratacao-desc">Baixando arquivo da sua Rede Pessoal…</p>
+              <div className="ex-hidratacao-barra" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+                <div className="ex-hidratacao-barra-preench" style={{ width: `${pct}%` }} />
+              </div>
+              <div className="ex-hidratacao-meta">
+                <strong>{pct}%</strong>
+                {total > 0 && (
+                  <span>
+                    {formatarBytes(baixados)} / {formatarBytes(total)}
+                  </span>
+                )}
+              </div>
+              <p className="ex-hidratacao-dica">A prévia abrirá automaticamente assim que o download concluir.</p>
+            </>
+          ) : (
+            <>
+              <p className="ex-hidratacao-desc">
+                Este arquivo está em outro computador da sua Rede Pessoal. Conecte o par ou ative a rede para baixar.
+              </p>
+              {total > 0 && (
+                <div className="ex-hidratacao-meta">
+                  <span>Tamanho: {formatarBytes(total)}</span>
+                </div>
+              )}
+              <div className="ex-hidratacao-acoes">
+                <button type="button" className="btn primario" disabled={tentando} onClick={aoTentarNovamente}>
+                  <RefreshCw size={14} /> {tentando ? "Verificando…" : "Tentar novamente"}
+                </button>
+                <button type="button" className="btn" onClick={aoVoltar}>
+                  Voltar para a pasta
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Garante hidratação P0 antes de montar telas especializadas (Checklist, Mapa, Canvas) quando o arquivo ainda é remoto. */
+function PortaoHidratacao({
+  caminho,
+  raizBancada,
+  entradaInicial,
+  aoVoltar,
+  children,
+}: {
+  caminho: string;
+  raizBancada: string | null;
+  entradaInicial?: Entrada | null;
+  aoVoltar: () => void;
+  children: React.ReactNode;
+}) {
+  const [pronto, setPronto] = useState(() => !(entradaInicial?.remoto || entradaInicial?.baixando));
+  const [hidratacao, setHidratacao] = useState<RespostaHidratacao202 | null>(null);
+  const [tentando, setTentando] = useState(false);
+
+  const verificar = useCallback(async () => {
+    setTentando(true);
+    try {
+      const rel = caminhoRelativoNaBancada(raizBancada, caminho);
+      if (rel) {
+        const resH = await api.syncHidratar(rel, undefined, 250);
+        if (!resH.local) {
+          setHidratacao(resH.hidratacao);
+          setPronto(false);
+          return;
+        }
+        setHidratacao(null);
+        setPronto(true);
+        return;
+      }
+      const res = await api.infoArquivoStatus(caminho);
+      if (!res.local) {
+        setHidratacao(res.hidratacao);
+        setPronto(false);
+        return;
+      }
+      setHidratacao(null);
+      setPronto(true);
+    } catch {
+      // Se não for problema de 202, deixa a tela especializada tratar normalmente
+      setHidratacao(null);
+      setPronto(true);
+    } finally {
+      setTentando(false);
+    }
+  }, [caminho, raizBancada]);
+
+  useEffect(() => {
+    if (!pronto) {
+      void verificar();
+      return;
+    }
+    // Mesmo sem entradaInicial (ex.: aberto direto por link), confere rapidamente se não está 202
+    if (!entradaInicial) {
+      let vivo = true;
+      api.infoArquivoStatus(caminho).then((res) => {
+        if (!vivo) return;
+        if (!res.local) {
+          setHidratacao(res.hidratacao);
+          setPronto(false);
+        }
+      }).catch(() => {});
+      return () => { vivo = false; };
+    }
+  }, [caminho, entradaInicial, pronto, verificar]);
+
+  useEffect(() => {
+    if (!hidratacao) return;
+    const aoRede = (ev: Event) => {
+      const d = (ev as CustomEvent<EventoRedeTela>).detail;
+      if (!d) return;
+      const bateUuid = !!d.arquivo_uuid && d.arquivo_uuid === hidratacao.arquivo_uuid;
+      const bateCaminho = !!d.caminho_relativo && d.caminho_relativo === hidratacao.caminho_relativo;
+      if (!bateUuid && !bateCaminho) return;
+
+      if (d.evento === "arquivo_progresso") {
+        setHidratacao((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: "baixando",
+                par_online: true,
+                bytes_baixados: d.bytes_baixados ?? prev.bytes_baixados,
+                tamanho_bytes: d.tamanho_bytes ?? prev.tamanho_bytes,
+                progresso_pct: Math.max(0, Math.min(100, Math.round(d.progresso_pct ?? prev.progresso_pct))),
+              }
+            : prev,
+        );
+      } else if (d.evento === "arquivo_pronto") {
+        setHidratacao(null);
+        setPronto(true);
+      }
+    };
+    window.addEventListener("atelier:rede", aoRede);
+    return () => window.removeEventListener("atelier:rede", aoRede);
+  }, [hidratacao]);
+
+  if (hidratacao) {
+    return (
+      <PainelHidratacao
+        caminho={caminho}
+        hidratacao={hidratacao}
+        tentando={tentando}
+        aoVoltar={aoVoltar}
+        aoTentarNovamente={() => void verificar()}
+      />
+    );
+  }
+  if (!pronto) return <div className="vazio-grande">Abrindo…</div>;
+  return <>{children}</>;
+}
+
+function Icone({ especie, nome, tamanho: size = 15 }: { especie: string; nome?: string; tamanho?: number }) {
+  const P = { size, strokeWidth: 1.7 };
   if (nome && ehChecklist(nome)) return <ListChecks {...P} />;
   if (nome && (ehMapa(nome) || ehCanvas(nome))) return <Network {...P} />;
   switch (especie) {
@@ -107,17 +539,21 @@ export function RamoPasta({ raiz, dir, nivel, recarga, titulo, abertasAntes, esc
   raiz: string; dir: string; nivel: number; recarga: number; titulo?: string; abertasAntes?: string[]; esconder?: string[]; vazio?: React.ReactNode;
 }) {
   const [entradas, setEntradas] = useState<Entrada[] | null>(null);
+  const [raizBancada, setRaizBancada] = useState<string | null>(null);
   const [abertas, setAbertas] = useState<Set<string>>(new Set());
   const primeira = useRef(true);
-  useEffect(() => {
+  const carregarRamo = useCallback(() => {
     api.explorar(dir).then((r) => {
       const l = r.entradas.filter((e) => !esconder?.includes(e.nome));
       setEntradas(l);
+      if (r.raiz_bancada) setRaizBancada(r.raiz_bancada);
       // na primeira leitura, as pastas pedidas já abrem (pelo nome: o caminho volta normalizado do servidor)
       if (primeira.current && abertasAntes?.length) setAbertas(new Set(l.filter((e) => e.pasta && abertasAntes.includes(e.nome)).map((e) => e.caminho)));
       primeira.current = false;
     }).catch(() => setEntradas([]));
-  }, [dir, recarga]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [dir]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { carregarRamo(); }, [carregarRamo, recarga]);
+  useEventosCargaEntradas(entradas, setEntradas, carregarRamo, dir, raizBancada);
   if (!entradas) return null;
   if (!entradas.length && nivel === 0) return <>{vazio ?? <div className="vazio-grande">Pasta vazia.</div>}</>;
   const alternar = (c: string) => setAbertas((s) => { const n = new Set(s); if (n.has(c)) n.delete(c); else n.add(c); return n; });
@@ -126,16 +562,17 @@ export function RamoPasta({ raiz, dir, nivel, recarga, titulo, abertasAntes, esc
       {entradas.map((e) => (
         <div key={e.caminho}>
           <button
-            className="ex-entrada"
+            className={`ex-entrada${e.remoto ? " remoto" : ""}${e.baixando ? " baixando" : ""}`}
             style={{ paddingLeft: 8 + nivel * 16 }}
             onPointerDown={e.pasta ? undefined : arrastarArquivo(e.caminho, e.nome)}
             onClick={() => (e.pasta ? alternar(e.caminho) : abrirExplorador(raiz, e.caminho, titulo ?? nomeDe(raiz)))}
             onContextMenu={menuDe(() => itensDoArquivo(e.caminho, e.pasta, () => (e.pasta ? alternar(e.caminho) : abrirExplorador(raiz, e.caminho, titulo ?? nomeDe(raiz)))))}
-            title={`${e.caminho}${e.modificado ? `\nmodificado ${dataHora(e.modificado)}` : ""}`}
+            title={`${e.caminho}${e.modificado ? `\nmodificado ${dataHora(e.modificado)}` : ""}${e.remoto ? "\nNa Rede Pessoal — baixa sob demanda ao abrir" : ""}`}
           >
             {e.pasta ? (abertas.has(e.caminho) ? <ChevronDown size={13} /> : <ChevronRight size={13} />) : <span style={{ width: 13 }} />}
             <Icone especie={e.especie} nome={e.nome} />
             <span className="ex-nome">{e.nome}</span>
+            <BadgeRemoto entrada={e} />
             {!e.pasta && <span className="ex-meta">{tamanho(e.tamanho)}</span>}
           </button>
           {e.pasta && abertas.has(e.caminho) && <RamoPasta raiz={raiz} dir={e.caminho} nivel={nivel + 1} recarga={recarga} titulo={titulo} />}
@@ -157,6 +594,9 @@ export function Explorador({ raiz, arquivo, titulo }: { raiz: string; arquivo?: 
     () => ({ raiz, titulo, dir: arquivo ? pai(arquivo) : raiz, arquivo: arquivo ?? null }),
   );
   const [entradas, setEntradas] = useState<Entrada[]>([]);
+  const [raizBancada, setRaizBancada] = useState<string | null>(null);
+  const [modoLista, setModoLista] = useState<"lista" | "grade">("lista");
+  const [chaveMiniatura, setChaveMiniatura] = useState(0);
   // checklist aberto como texto (o JSON cru), em vez da tela de checklist
   const [comoTexto, setComoTexto] = useState(false);
   useEffect(() => setComoTexto(false), [estado.arquivo]);
@@ -164,15 +604,27 @@ export function Explorador({ raiz, arquivo, titulo }: { raiz: string; arquivo?: 
   const dir = estado?.dir;
   useEffect(() => {
     if (!dir) return;
-    api.explorar(dir).then((r) => setEntradas(r.entradas)).catch((e) => { setEntradas([]); falhou(e); });
+    api.explorar(dir).then((r) => {
+      setEntradas(r.entradas);
+      if (r.raiz_bancada) setRaizBancada(r.raiz_bancada);
+    }).catch((e) => { setEntradas([]); falhou(e); });
   }, [dir]);
 
   // o agente pode criar arquivos enquanto você olha: relê a pasta de tempos em tempos, em silêncio (o erro já
   // apareceu no carregamento). Com um arquivo aberto a lista nem aparece (a prévia vigia o arquivo dela).
   const listando = useVisivel() && !estado.arquivo;
   const reler = useCallback(() => {
-    if (dir) api.explorar(dir).then((r) => setEntradas(r.entradas)).catch(() => setEntradas([]));
+    if (dir) {
+      api.explorar(dir).then((r) => {
+        setEntradas(r.entradas);
+        if (r.raiz_bancada) setRaizBancada(r.raiz_bancada);
+      }).catch(() => setEntradas([]));
+    }
   }, [dir]);
+  const aoArquivoPronto = useCallback(() => {
+    setChaveMiniatura((k) => k + 1);
+  }, []);
+  useEventosCargaEntradas(entradas, setEntradas, reler, dir, raizBancada, aoArquivoPronto);
   useEffect(() => {
     if (!listando) return;
     const t = window.setInterval(reler, 5000);
@@ -180,6 +632,10 @@ export function Explorador({ raiz, arquivo, titulo }: { raiz: string; arquivo?: 
   }, [listando, reler]);
   // voltou para a lista (fechou o arquivo, a janela reapareceu): relê na hora
   useAoReaparecer(listando, reler);
+
+  const entradaDoArquivo = estado.arquivo
+    ? entradas.find((e) => e.caminho === estado.arquivo) ?? null
+    : null;
 
   const sep = separador(estado.raiz);
   const relativo = estado.dir.startsWith(estado.raiz) ? estado.dir.slice(estado.raiz.length).split(/[\\/]/).filter(Boolean) : [];
@@ -254,9 +710,29 @@ export function Explorador({ raiz, arquivo, titulo }: { raiz: string; arquivo?: 
               <strong className="ex-copiavel" title={`Clique para copiar o caminho (${estado.arquivo})`} onClick={() => copiarCaminho(estado.arquivo!)}>{nomeDe(estado.arquivo)}</strong></>)}
           </div>
           {!estado.arquivo && (
-            <button className="btn" title="Criar um mapa visual (.map.json) nesta pasta" onClick={criarMapaNovo}>
-              <Plus size={13} /> Mapa
-            </button>
+            <>
+              <div className="ex-modo-grupo" role="group" aria-label="Modo de exibição">
+                <button
+                  type="button"
+                  className={`btn-icone${modoLista === "lista" ? " ativo" : ""}`}
+                  title="Visualização em lista"
+                  onClick={() => setModoLista("lista")}
+                >
+                  <List size={14} />
+                </button>
+                <button
+                  type="button"
+                  className={`btn-icone${modoLista === "grade" ? " ativo" : ""}`}
+                  title="Visualização em grade (com miniaturas)"
+                  onClick={() => setModoLista("grade")}
+                >
+                  <LayoutGrid size={14} />
+                </button>
+              </div>
+              <button className="btn" title="Criar um mapa visual (.map.json) nesta pasta" onClick={criarMapaNovo}>
+                <Plus size={13} /> Mapa
+              </button>
+            </>
           )}
           {/* o caminho de verdade no disco: do arquivo aberto, ou da pasta em que você está */}
           <button className="btn-icone" title={`Copiar o caminho ${estado.arquivo ? "do arquivo" : "da pasta"} (${estado.arquivo ?? estado.dir})`}
@@ -266,25 +742,84 @@ export function Explorador({ raiz, arquivo, titulo }: { raiz: string; arquivo?: 
       )}
 
       {estado.arquivo && ehChecklist(estado.arquivo) && !comoTexto ? (
-        <ChecklistTela key={estado.arquivo} caminho={estado.arquivo} raiz={estado.raiz}
-          aoVoltar={() => setEstado({ ...estado, arquivo: null })} aoVerTexto={() => setComoTexto(true)} />
-      ) : estado.arquivo && ehMapa(estado.arquivo) && !comoTexto ? (
-        <Suspense fallback={<div className="vazio-grande">Abrindo o mapa…</div>}>
-          <MapaTela key={estado.arquivo} caminho={estado.arquivo} raiz={estado.raiz}
+        <PortaoHidratacao
+          key={`p:${estado.arquivo}`}
+          caminho={estado.arquivo}
+          raizBancada={raizBancada}
+          entradaInicial={entradaDoArquivo}
+          aoVoltar={() => setEstado({ ...estado, arquivo: null })}
+        >
+          <ChecklistTela key={estado.arquivo} caminho={estado.arquivo} raiz={estado.raiz}
             aoVoltar={() => setEstado({ ...estado, arquivo: null })} aoVerTexto={() => setComoTexto(true)} />
-        </Suspense>
+        </PortaoHidratacao>
+      ) : estado.arquivo && ehMapa(estado.arquivo) && !comoTexto ? (
+        <PortaoHidratacao
+          key={`p:${estado.arquivo}`}
+          caminho={estado.arquivo}
+          raizBancada={raizBancada}
+          entradaInicial={entradaDoArquivo}
+          aoVoltar={() => setEstado({ ...estado, arquivo: null })}
+        >
+          <Suspense fallback={<div className="vazio-grande">Abrindo o mapa…</div>}>
+            <MapaTela key={estado.arquivo} caminho={estado.arquivo} raiz={estado.raiz}
+              aoVoltar={() => setEstado({ ...estado, arquivo: null })} aoVerTexto={() => setComoTexto(true)} />
+          </Suspense>
+        </PortaoHidratacao>
       ) : estado.arquivo && ehCanvas(estado.arquivo) && !comoTexto ? (
-        <TelaCanvas
+        <PortaoHidratacao
+          key={`p:${estado.arquivo}`}
+          caminho={estado.arquivo}
+          raizBancada={raizBancada}
+          entradaInicial={entradaDoArquivo}
+          aoVoltar={() => setEstado({ ...estado, arquivo: null })}
+        >
+          <TelaCanvas
+            key={estado.arquivo}
+            caminho={estado.arquivo}
+            aoVoltar={() => setEstado({ ...estado, arquivo: null })}
+            aoVerTexto={() => setComoTexto(true)}
+            aoConverter={(novoCaminho) => { reler(); setEstado({ ...estado, arquivo: novoCaminho }); }}
+          />
+        </PortaoHidratacao>
+      ) : estado.arquivo ? (
+        <Previa
           key={estado.arquivo}
           caminho={estado.arquivo}
+          raizBancada={raizBancada}
+          entradaInicial={entradaDoArquivo}
           aoVoltar={() => setEstado({ ...estado, arquivo: null })}
-          aoVerTexto={() => setComoTexto(true)}
-          aoConverter={(novoCaminho) => { reler(); setEstado({ ...estado, arquivo: novoCaminho }); }}
-        />
-      ) : estado.arquivo ? (
-        <Previa key={estado.arquivo} caminho={estado.arquivo} aoVoltar={() => setEstado({ ...estado, arquivo: null })}
           aoVerChecklist={ehChecklist(estado.arquivo) ? () => setComoTexto(false) : undefined}
-          aoVerMapa={ehMapa(estado.arquivo) ? () => setComoTexto(false) : undefined} />
+          aoVerMapa={ehMapa(estado.arquivo) ? () => setComoTexto(false) : undefined}
+        />
+      ) : modoLista === "grade" ? (
+        <div className="ex-lista ex-grade">
+          {estado.dir !== estado.raiz && (
+            <button className="ex-grade-item" onClick={() => setEstado({ ...estado, dir: pai(estado.dir) })}>
+              <div className="ex-grade-placeholder icone"><ArrowUp size={24} /></div>
+              <div className="ex-grade-rodape"><span className="ex-nome">..</span></div>
+            </button>
+          )}
+          {entradas.map((e) => (
+            <button
+              key={e.caminho}
+              className={`ex-grade-item${e.remoto ? " remoto" : ""}${e.baixando ? " baixando" : ""}`}
+              onPointerDown={e.pasta ? undefined : arrastarArquivo(e.caminho, e.nome)}
+              onClick={() => setEstado({ ...estado, ...(e.pasta ? { dir: e.caminho, arquivo: null } : { arquivo: e.caminho }) })}
+              onContextMenu={menuDe(() => itensDoArquivo(e.caminho, e.pasta, () => setEstado({ ...estado, ...(e.pasta ? { dir: e.caminho, arquivo: null } : { arquivo: e.caminho }) })))}
+              title={`${e.caminho}${e.modificado ? `\nmodificado ${dataHora(e.modificado)}` : ""}${e.remoto ? "\nNa Rede Pessoal — baixa sob demanda ao abrir" : ""}`}
+            >
+              <MiniaturaEntrada entrada={e} chaveRecarga={chaveMiniatura} />
+              <div className="ex-grade-rodape">
+                <span className="ex-nome">{e.nome}</span>
+                <div className="ex-grade-meta">
+                  <BadgeRemoto entrada={e} />
+                  {!e.pasta && <span className="ex-meta">{tamanho(e.tamanho)}</span>}
+                </div>
+              </div>
+            </button>
+          ))}
+          {entradas.length === 0 && <div className="vazio-grande ex-grade-vazio">Pasta vazia. Arraste arquivos para a página do documento.</div>}
+        </div>
       ) : (
         <div className="ex-lista">
           {estado.dir !== estado.raiz && (
@@ -295,14 +830,15 @@ export function Explorador({ raiz, arquivo, titulo }: { raiz: string; arquivo?: 
           {entradas.map((e) => (
             <button
               key={e.caminho}
-              className="ex-entrada"
+              className={`ex-entrada${e.remoto ? " remoto" : ""}${e.baixando ? " baixando" : ""}`}
               onPointerDown={e.pasta ? undefined : arrastarArquivo(e.caminho, e.nome)}
               onClick={() => setEstado({ ...estado, ...(e.pasta ? { dir: e.caminho, arquivo: null } : { arquivo: e.caminho }) })}
               onContextMenu={menuDe(() => itensDoArquivo(e.caminho, e.pasta, () => setEstado({ ...estado, ...(e.pasta ? { dir: e.caminho, arquivo: null } : { arquivo: e.caminho }) })))}
-              title={`${e.caminho}${e.modificado ? `\nmodificado ${dataHora(e.modificado)}` : ""}`}
+              title={`${e.caminho}${e.modificado ? `\nmodificado ${dataHora(e.modificado)}` : ""}${e.remoto ? "\nNa Rede Pessoal — baixa sob demanda ao abrir" : ""}`}
             >
               <Icone especie={e.especie} nome={e.nome} />
               <span className="ex-nome">{e.nome}</span>
+              <BadgeRemoto entrada={e} />
               {!e.pasta && <span className="ex-meta">{tamanho(e.tamanho)}</span>}
               {e.modificado && <span className="ex-meta">{dataHora(e.modificado)}</span>}
             </button>
@@ -397,8 +933,25 @@ function TelaCanvas({ caminho, aoVoltar, aoVerTexto, aoConverter }: {
   );
 }
 
-function Previa({ caminho, aoVoltar, aoVerChecklist, aoVerMapa }: { caminho: string; aoVoltar: () => void; aoVerChecklist?: () => void; aoVerMapa?: () => void }) {
-  const [info, setInfo] = useState<{ especie: string; tamanho: number; modificado: string | null; ver?: string | null } | null>(null);
+function Previa({
+  caminho,
+  raizBancada,
+  entradaInicial,
+  aoVoltar,
+  aoVerChecklist,
+  aoVerMapa,
+}: {
+  caminho: string;
+  raizBancada?: string | null;
+  entradaInicial?: Entrada | null;
+  aoVoltar: () => void;
+  aoVerChecklist?: () => void;
+  aoVerMapa?: () => void;
+}) {
+  const [info, setInfo] = useState<Pick<InfoArquivo, "especie" | "tamanho" | "modificado" | "ver"> | null>(null);
+  const [hidratacao, setHidratacao] = useState<RespostaHidratacao202 | null>(null);
+  const [tentandoHidratar, setTentandoHidratar] = useState(false);
+  const remotoInicialRef = useRef(Boolean(entradaInicial?.remoto || entradaInicial?.baixando));
   const [texto, setTexto] = useState<string | null>(null);
   const [editado, setEditado] = useState<string | null>(null);
   const [editando, setEditando] = useState(false);
@@ -447,12 +1000,44 @@ function Previa({ caminho, aoVoltar, aoVerChecklist, aoVerMapa }: { caminho: str
   const carregar = useCallback(async () => {
     const n = ++leitura.current;
     const antes = modRef.current;
-    const i = await api.infoArquivo(caminho);
+
+    if (remotoInicialRef.current) {
+      remotoInicialRef.current = false;
+      const rel = caminhoRelativoNaBancada(raizBancada ?? null, caminho);
+      if (rel) {
+        const resH = await api.syncHidratar(rel, undefined, 250);
+        if (n !== leitura.current) return;
+        if (!resH.local) {
+          setHidratacao(resH.hidratacao);
+          setInfo(null);
+          return;
+        }
+      }
+    }
+
+    const resInfo = await api.infoArquivoStatus(caminho);
+    if (n !== leitura.current) return;
+    if (!resInfo.local) {
+      setHidratacao(resInfo.hidratacao);
+      setInfo(null);
+      return;
+    }
+    setHidratacao(null);
+    const i = resInfo;
     const ler = ["texto", "markdown", "html", "diagrama"].includes(i.especie);
     const grande = ler && i.tamanho > (formatoDoArquivo(caminho) || i.especie === "texto" ? DADOS_MAXIMO : TEXTO_MAXIMO);
     let novo: string | null = null;
     if (ler && !grande) {
       const r = await fetch(urlDoArquivo(caminho), { cache: "no-store" });
+      if (r.status === 202) {
+        const payload = (await r.json().catch(() => null)) as RespostaHidratacao202 | null;
+        if (n !== leitura.current) return;
+        if (payload) {
+          setHidratacao(payload);
+          setInfo(null);
+          return;
+        }
+      }
       if (!r.ok) throw new Error(`Não consegui ler ${nomeDe(caminho)}.`);
       const lido = decodificar(await r.arrayBuffer());
       if (n !== leitura.current) return; // já há uma leitura mais nova
@@ -493,9 +1078,60 @@ function Previa({ caminho, aoVoltar, aoVerChecklist, aoVerMapa }: { caminho: str
     if (novo != null) { mudarTexto(novo); mudarEditado(null); }
     setVersao((v) => v + 1);
     setMudouFora(false);
-  }, [caminho, temPendencia, mudarTexto, mudarEditado, mudarUtf8]);
+  }, [caminho, raizBancada, temPendencia, mudarTexto, mudarEditado, mudarUtf8]);
+
+  const tentarHidratarNovamente = useCallback(async () => {
+    setTentandoHidratar(true);
+    try {
+      if (hidratacao?.caminho_relativo) {
+        const resH = await api.syncHidratar(hidratacao.caminho_relativo, undefined, 300);
+        if (!resH.local) {
+          setHidratacao(resH.hidratacao);
+          return;
+        }
+      }
+      await carregar();
+    } catch (e) {
+      falhou(e);
+    } finally {
+      setTentandoHidratar(false);
+    }
+  }, [hidratacao?.caminho_relativo, carregar]);
 
   useEffect(() => { carregar().catch(falhou); }, [carregar]);
+
+  // Enquanto aguarda hidratação (202), acompanha progresso ao vivo e abre a prévia assim que `arquivo_pronto` chegar
+  useEffect(() => {
+    if (!hidratacao) return;
+    const aoRede = (ev: Event) => {
+      const d = (ev as CustomEvent<EventoRedeTela>).detail;
+      if (!d) return;
+      const bateUuid = !!d.arquivo_uuid && d.arquivo_uuid === hidratacao.arquivo_uuid;
+      const bateCaminho = !!d.caminho_relativo && d.caminho_relativo === hidratacao.caminho_relativo;
+      if (!bateUuid && !bateCaminho) return;
+
+      if (d.evento === "arquivo_progresso") {
+        setHidratacao((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: "baixando",
+                par_online: true,
+                bytes_baixados: d.bytes_baixados ?? prev.bytes_baixados,
+                tamanho_bytes: d.tamanho_bytes ?? prev.tamanho_bytes,
+                progresso_pct: Math.max(0, Math.min(100, Math.round(d.progresso_pct ?? prev.progresso_pct))),
+              }
+            : prev,
+        );
+      } else if (d.evento === "arquivo_pronto") {
+        setHidratacao(null);
+        carregar().catch(falhou);
+      }
+    };
+    window.addEventListener("atelier:rede", aoRede);
+    return () => window.removeEventListener("atelier:rede", aoRede);
+  }, [hidratacao, carregar]);
+
   // o agente pediu para abrir este arquivo, que já está aberto: relê
   useEffect(() => {
     const f = (e: Event) => {
@@ -509,10 +1145,15 @@ function Previa({ caminho, aoVoltar, aoVerChecklist, aoVerMapa }: { caminho: str
   // mudou fora (o agente editou)? recarrega sozinho, a não ser que você esteja com edição pendente
   const pendente = editado != null && editado !== texto;
   const verificar = useCallback(async () => {
-    if (gravando.current > 0) return;
+    if (gravando.current > 0 || hidratacao != null) return;
     try {
       const antes = modRef.current;
-      const i = await api.infoArquivo(caminho);
+      const res = await api.infoArquivoStatus(caminho);
+      if (!res.local) {
+        setHidratacao(res.hidratacao);
+        return;
+      }
+      const i = res;
       // a data que mudou pode ser a da nossa própria gravação
       if (gravando.current > 0 || modRef.current !== antes) return;
       if (i.modificado !== modRef.current) {
@@ -520,14 +1161,14 @@ function Previa({ caminho, aoVoltar, aoVerChecklist, aoVerMapa }: { caminho: str
         else carregar().catch(falhou);
       }
     } catch { /* arquivo sumiu */ }
-  }, [caminho, pendente, carregar]);
+  }, [caminho, hidratacao, pendente, carregar]);
   // escondida, não vigia; ao reaparecer confere na hora
   useEffect(() => {
-    if (!visivel) return;
+    if (!visivel || hidratacao != null) return;
     const t = window.setInterval(verificar, 2500);
     return () => window.clearInterval(t);
-  }, [visivel, verificar]);
-  useAoReaparecer(visivel, verificar);
+  }, [visivel, hidratacao, verificar]);
+  useAoReaparecer(visivel && hidratacao == null, verificar);
 
   // o marked só é baixado quando aparece um Markdown
   const [md, setMd] = useState<typeof import("marked") | null>(null);
@@ -658,6 +1299,17 @@ function Previa({ caminho, aoVoltar, aoVerChecklist, aoVerMapa }: { caminho: str
     moldura.current?.contentWindow?.postMessage({ atelier: "ir", id }, "*");
   };
 
+  if (hidratacao) {
+    return (
+      <PainelHidratacao
+        caminho={caminho}
+        hidratacao={hidratacao}
+        tentando={tentandoHidratar}
+        aoVoltar={aoVoltar}
+        aoTentarNovamente={() => void tentarHidratarNovamente()}
+      />
+    );
+  }
   if (!info) return <div className="vazio-grande">Abrindo…</div>;
   // CSV/TSV abre como tabela; "Editar" volta para o texto. Texto abre para ler (e comentar); "Editar" edita.
   const mostrarEditor = ehTexto && editando && !comoTabela;

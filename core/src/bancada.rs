@@ -164,6 +164,15 @@ pub struct ConfigRede {
     /// endereços manuais ou aprendidos indexados por `device_id`
     #[serde(default)]
     pub enderecos_pares: std::collections::BTreeMap<String, Vec<String>>,
+    /// Selective Sync local: lista explícita de `bancada_id`s habilitadas nesta máquina.
+    /// `None` = modo legado/compatibilidade (sincroniza todas do catálogo, exceto `bancadas_ocultas`).
+    /// Estritamente local — nunca sincronizado via preferências globais.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bancadas_sincronizadas: Option<Vec<String>>,
+    /// Bancadas marcadas como privadas/ocultas nesta máquina: nunca são publicadas nem sincronizadas.
+    /// Estritamente local — nunca sincronizado via preferências globais.
+    #[serde(default)]
+    pub bancadas_ocultas: Vec<String>,
 }
 
 fn rede_desligada() -> String {
@@ -183,6 +192,8 @@ impl Default for ConfigRede {
             descoberta_lan: true,
             controle_remoto_bloqueado: false,
             enderecos_pares: std::collections::BTreeMap::new(),
+            bancadas_sincronizadas: None,
+            bancadas_ocultas: Vec::new(),
         }
     }
 }
@@ -664,6 +675,8 @@ mod testes {
         assert!(padrao.preferencias.rede.descoberta_lan);
         assert!(!padrao.preferencias.rede.controle_remoto_bloqueado);
         assert!(padrao.preferencias.rede.enderecos_pares.is_empty());
+        assert!(padrao.preferencias.rede.bancadas_sincronizadas.is_none());
+        assert!(padrao.preferencias.rede.bancadas_ocultas.is_empty());
 
         // config antigo sem [preferencias.rede] carrega intacto e com rede desligada
         let antigo = "[preferencias]\ntema = \"escuro\"\nidioma = \"pt-BR\"\nzoom = 105\n";
@@ -672,7 +685,7 @@ mod testes {
         assert_eq!(carregado.preferencias.zoom, 105);
         assert_eq!(carregado.preferencias.rede, ConfigRede::default());
 
-        // round-trip completo com ConfigRede preenchido
+        // round-trip completo com ConfigRede preenchido (incluindo Selective Sync)
         let mut cfg = Config::default();
         cfg.preferencias.rede.estado = "pausada".into();
         cfg.preferencias.rede.porta = 8478;
@@ -683,6 +696,8 @@ mod testes {
             "dev-pc-b".into(),
             vec!["192.168.1.20:7478".into(), "100.64.0.3:7478".into()],
         );
+        cfg.preferencias.rede.bancadas_sincronizadas = Some(vec!["banc-a".into(), "banc-b".into()]);
+        cfg.preferencias.rede.bancadas_ocultas = vec!["banc-privada".into()];
         let serializado = toml::to_string_pretty(&cfg).unwrap();
         let volta: Config = toml::from_str(&serializado).unwrap();
         assert_eq!(volta.preferencias.rede, cfg.preferencias.rede);

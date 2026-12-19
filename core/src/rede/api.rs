@@ -21,8 +21,8 @@ use crate::api::Estado;
 
 use super::PORTA_PADRAO;
 use super::gerente::{
-    AtualizarConfigRede, HandoffResolvidoUi, PreChecagemAssumirUi, ReqEntrarRede,
-    ResultadoAssumir, ResultadoCriarRede, listar_interfaces_elegiveis,
+    AtualizarConfigRede, BancadaRedeUi, EstadoRedeUi, HandoffResolvidoUi, PreChecagemAssumirUi,
+    ReqEntrarRede, ResultadoAssumir, ResultadoCriarRede, listar_interfaces_elegiveis,
 };
 use super::rpc::{AcaoConversaRemota, ConversaCmdResp, HandoffTelaInfo};
 use super::tipos::{ErroRede, PapelDispositivo};
@@ -126,6 +126,12 @@ pub fn rotas(estado: Arc<Estado>) -> Router<Arc<Estado>> {
             "/api/rede/bancadas/resolver-conflito",
             post(resolver_conflito_bancada),
         )
+        .route("/api/rede/bancadas/publicar", post(publicar_bancada_local))
+        .route(
+            "/api/rede/bancadas/sincronizacao",
+            post(alterar_sincronizacao_bancada),
+        )
+        .route("/api/rede/bancadas/ocultar", post(ocultar_bancada_local))
         .route(
             "/api/rede/dispositivos/{id}/revogar",
             post(revogar_dispositivo),
@@ -167,6 +173,8 @@ struct ReqCriarRede {
     interfaces: Vec<String>,
     #[serde(default = "porta_padrao")]
     porta: u16,
+    #[serde(default)]
+    bancadas_iniciais: Option<Vec<String>>,
 }
 
 fn porta_padrao() -> u16 {
@@ -193,6 +201,25 @@ struct ReqResolverConflito {
     #[serde(default)]
     nome_rede: String,
     escolha: String,
+}
+
+#[derive(Deserialize)]
+struct ReqPublicarBancada {
+    caminho: String,
+}
+
+#[derive(Deserialize)]
+struct ReqSincronizacaoBancada {
+    bancada_id: String,
+    sincronizar: bool,
+    #[serde(default)]
+    remover_local: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct ReqOcultarBancada {
+    bancada_id: String,
+    oculta: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -289,7 +316,7 @@ async fn criar_rede(
 ) -> ResApi<ResultadoCriarRede> {
     let res = estado
         .rede
-        .criar_rede_pessoal(req.nick, req.interfaces, req.porta)
+        .criar_rede_pessoal_com_bancadas(req.nick, req.interfaces, req.porta, req.bancadas_iniciais)
         .await?;
     Ok(Json(res))
 }
@@ -354,6 +381,50 @@ async fn resolver_conflito_bancada(
     .await
     .map_err(|e| ErroRede::Io(format!("falha ao resolver conflito de bancada: {e}")))??;
     Ok(Json(json!(res)))
+}
+
+async fn publicar_bancada_local(
+    State(estado): State<Arc<Estado>>,
+    Json(req): Json<ReqPublicarBancada>,
+) -> ResApi<BancadaRedeUi> {
+    let rede = Arc::clone(&estado.rede);
+    let res = tokio::task::spawn_blocking(move || rede.publicar_bancada_local(&req.caminho))
+        .await
+        .map_err(|e| ErroRede::Io(format!("falha ao publicar bancada local: {e}")))??;
+    Ok(Json(res))
+}
+
+async fn alterar_sincronizacao_bancada(
+    State(estado): State<Arc<Estado>>,
+    Json(req): Json<ReqSincronizacaoBancada>,
+) -> ResApi<EstadoRedeUi> {
+    let remover_local = req.remover_local.unwrap_or(false);
+    if !req.sincronizar
+        && remover_local
+        && let Some((cam, nova_ativa)) = estado.rede.alvo_remocao_local(&req.bancada_id)
+    {
+        estado.liberar_conexoes_bancada(&cam, nova_ativa.as_deref());
+    }
+    let rede = Arc::clone(&estado.rede);
+    let res = tokio::task::spawn_blocking(move || {
+        rede.alterar_sincronizacao_bancada(&req.bancada_id, req.sincronizar, remover_local)
+    })
+    .await
+    .map_err(|e| ErroRede::Io(format!("falha ao alterar sincronização da bancada: {e}")))??;
+    Ok(Json(res))
+}
+
+async fn ocultar_bancada_local(
+    State(estado): State<Arc<Estado>>,
+    Json(req): Json<ReqOcultarBancada>,
+) -> ResApi<EstadoRedeUi> {
+    let rede = Arc::clone(&estado.rede);
+    let res = tokio::task::spawn_blocking(move || {
+        rede.definir_bancada_oculta(&req.bancada_id, req.oculta)
+    })
+    .await
+    .map_err(|e| ErroRede::Io(format!("falha ao ocultar/exibir bancada local: {e}")))??;
+    Ok(Json(res))
 }
 
 async fn revogar_dispositivo(

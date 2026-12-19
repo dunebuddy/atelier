@@ -98,6 +98,10 @@ pub struct PayloadCatalogoSync {
     pub preferencias: Vec<PreferenciaGlobalSync>,
     #[serde(default)]
     pub meus_enderecos: Vec<String>,
+    /// `bancada_id`s que este nó (`PapelDispositivo::Par`) possui localmente e sincroniza ativamente
+    /// (nunca incluindo bancadas ocultas/privadas). Retrocompatível via `#[serde(default)]`.
+    #[serde(default)]
+    pub minhas_bancadas_ativas: Vec<String>,
 }
 
 /// Envelope cifrado e assinado de `PayloadCatalogoSync` pronto para envio em `CatalogoSyncResposta`.
@@ -1414,6 +1418,12 @@ impl RastreadorFronteiraP1 {
         self.ausentes_no_par.retain(|(_, pub_key)| pub_key != par_pub);
     }
 
+    /// Remove todos os pares rastreados para `bancada_id` (ex.: Selective Sync desabilitou a bancada).
+    pub fn remover_bancada(&mut self, bancada_id: &str) {
+        self.estados.retain(|(bid, _), _| bid != bancada_id);
+        self.ausentes_no_par.retain(|(bid, _)| bid != bancada_id);
+    }
+
     /// Regra de rebase após poda (§5.2): um nó que retorna com watermark mais antigo que a época
     /// de poda remota deve executar rebase limpo antes de aplicar deltas incrementais.
     pub fn precisa_rebase(
@@ -2114,6 +2124,7 @@ mod testes {
             }],
             preferencias: vec![],
             meus_enderecos: vec![],
+            minhas_bancadas_ativas: vec![],
         };
 
         let selado = selar_catalogo_sync(

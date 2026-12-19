@@ -455,6 +455,17 @@ pub fn limpar_staging_arquivo(pasta_atelier: &Path, bancada_id: &str, arquivo_uu
     }
 }
 
+/// Remove toda a pasta de staging de uma bancada (`<pasta_atelier>/staging/<bancada_id>`),
+/// validando estritamente `bancada_id` para impedir traversal.
+pub fn limpar_staging_bancada(pasta_atelier: &Path, bancada_id: &str) {
+    if validar_segmento_staging(bancada_id, "bancada_id").is_ok() {
+        let dir_banc = pasta_atelier.join("staging").join(bancada_id);
+        if dir_banc.exists() {
+            let _ = fs::remove_dir_all(caminho_longo_disco(&dir_banc));
+        }
+    }
+}
+
 /// Resultado da finalização atômica de um arquivo baixado no staging.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResultadoFinalizacaoStaging {
@@ -1438,6 +1449,31 @@ impl FilaCarga {
         Some(t.sha256_total)
     }
 
+    /// Cancela todas as tarefas P0/P2, pedidos em voo, finalizações e uploads ativos de uma `bancada_id`
+    /// (usado pelo Selective Sync ao desativar ou ocultar uma bancada nesta máquina).
+    pub fn cancelar_bancada(&mut self, bancada_id: &str) -> usize {
+        let chaves: Vec<ChaveTarefaCarga> = self
+            .tarefas
+            .keys()
+            .filter(|(bid, _)| bid == bancada_id)
+            .cloned()
+            .collect();
+        let removidas = chaves.len();
+        for chave in chaves {
+            self.em_finalizacao.remove(&chave);
+            if let Some(t) = self.tarefas.remove(&chave) {
+                for c in t.chunks_em_voo.values() {
+                    self.pedidos_em_voo.remove(&c.pedido_id);
+                }
+            }
+        }
+        self.pedidos_em_voo
+            .retain(|_, ((bid, _), _, _)| bid != bancada_id);
+        self.em_finalizacao.retain(|(bid, _)| bid != bancada_id);
+        self.uploads_ativos.retain(|(bid, _), _| bid != bancada_id);
+        removidas
+    }
+
     /// Contabiliza bytes enviados de um chunk em `taxa_up_bps` e registra upload ativo recente.
     #[allow(clippy::too_many_arguments)]
     pub fn registrar_upload(
@@ -2344,5 +2380,30 @@ mod testes {
         // 5. MapaSupressaoEco registrou remoção do antigo caminho e escrita do novo do perdedor
         assert!(sup.deve_suprimir("b-m1", "itens/p/nota.md", None));
         assert!(sup.deve_suprimir("b-m1", "itens/p/nota.bbbbbbbb.md", Some(&p_arq.sha256_total)));
+    }
+
+    #[test]
+    fn fila_carga_cancelar_bancada_remove_apenas_alvo() {
+        let tmp = PastaTemp::nova("fila-cancelar-bancada");
+        let mut fila = FilaCarga::nova();
+        let a1 = sync_arq_de_bytes("uuid-a1", "itens/p/a1.md", b"conteudo a1", false);
+        let b1 = sync_arq_de_bytes("uuid-b1", "itens/p/b1.md", b"conteudo b1", false);
+
+        assert!(fila.enfileirar_p2(&tmp.0, "banc-A", "A", &a1).unwrap());
+        assert!(fila.enfileirar_p2(&tmp.0, "banc-B", "B", &b1).unwrap());
+        let par = [7u8; 32];
+        let mut aut = HashSet::new();
+        aut.insert("banc-A".to_string());
+        aut.insert("banc-B".to_string());
+        let _ = fila.proximo_chunk_a_pedir(par, &aut).unwrap();
+        fila.registrar_upload("banc-A", "A", "uuid-a1", "itens/p/a1.md", 11, 11);
+        fila.registrar_upload("banc-B", "B", "uuid-b1", "itens/p/b1.md", 11, 11);
+
+        let removidas = fila.cancelar_bancada("banc-A");
+        assert_eq!(removidas, 1);
+        assert!(!fila.contem("banc-A", "uuid-a1"));
+        assert!(fila.contem("banc-B", "uuid-b1"));
+        let snap = fila.snapshot_ui();
+        assert!(snap.transferencias_ativas.iter().all(|t| t.bancada_id != "banc-A"));
     }
 }

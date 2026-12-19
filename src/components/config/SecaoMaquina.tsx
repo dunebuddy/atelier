@@ -1,7 +1,33 @@
 // Configurações → Esta máquina: Sistema, Bancadas, Terminal e Sobre.
-import { useEffect, useState } from "react";
-import { Copy, ExternalLink, FileCode, FolderOpen, FolderPlus, Pencil, Plus, RefreshCw, X } from "lucide-react";
-import { abrirNoNavegador, api, type Bancada, type Bancadas, type Preferencias } from "../../api";
+import { useCallback, useEffect, useState } from "react";
+import {
+  AlertTriangle,
+  Cloud,
+  CloudDownload,
+  CloudUpload,
+  Copy,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  FileCode,
+  FolderOpen,
+  FolderPlus,
+  Pause,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Trash2,
+  X,
+} from "lucide-react";
+import {
+  abrirNoNavegador,
+  api,
+  type Bancada,
+  type BancadaRedeUi,
+  type Bancadas,
+  type EstadoRedeUi,
+  type Preferencias,
+} from "../../api";
 import { avisar, falhou } from "../../ui";
 import { FONTE_PADRAO, guardarFonteTerminal, instalada, lerFonteTerminal, pilhaDeFontes, SUGESTOES } from "../../fonteTerminal";
 import { mudarPerguntarLink, perguntarLink } from "../../linkTerminal";
@@ -9,6 +35,7 @@ import { SecaoGeral } from "../Automacao";
 import { Marca } from "../Marca";
 import { Seletor } from "../Seletor";
 import { BlocoConfig, LinhaConfig } from "./Estrutura";
+import "../../redeEstilos.css";
 
 /** Pede uma pasta ao sistema (no app). No navegador de teste não há diálogo: devolve null. */
 async function escolherPasta(inicial?: string): Promise<string | null> {
@@ -23,6 +50,30 @@ async function escolherPasta(inicial?: string): Promise<string | null> {
 
 function slug(s: string) {
   return s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+}
+
+function normalizarCaminho(c: string): string {
+  return c.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+function encontrarBancadaRede(b: Bancada, lista: BancadaRedeUi[]): BancadaRedeUi | null {
+  const alvo = normalizarCaminho(b.caminho);
+  const porCaminho = lista.find((r) => r.caminho_local && normalizarCaminho(r.caminho_local) === alvo);
+  if (porCaminho) return porCaminho;
+  const nomeNorm = b.nome.trim().toLowerCase();
+  return (
+    lista.find((r) => r.presente_local && r.nome.trim().toLowerCase() === nomeNorm)
+    ?? lista.find((r) => r.nome.trim().toLowerCase() === nomeNorm)
+    ?? null
+  );
+}
+
+const TOOLTIP_INVISIVEL =
+  "Para a rede, é como se esta máquina não tivesse esta bancada — outros PCs continuam sincronizando entre si normalmente.";
+
+function notificarBancadasMudaram() {
+  window.dispatchEvent(new Event("atelier:bancadas"));
+  window.dispatchEvent(new Event("atelier:dados"));
 }
 
 export function SecaoSistema({
@@ -100,23 +151,57 @@ export function SecaoSistema({
 
 export function SecaoBancadas({
   aoTrocar,
+  aoIrRede,
 }: {
   aoTrocar: () => void;
+  aoIrRede?: () => void;
 }) {
   const [dados, setDados] = useState<Bancadas | null>(null);
+  const [estadoRede, setEstadoRede] = useState<EstadoRedeUi | null>(null);
   const [criando, setCriando] = useState(false);
   const [renomeando, setRenomeando] = useState<string | null>(null);
   const [nome, setNome] = useState("");
   const [local, setLocal] = useState("");
   const [localMexido, setLocalMexido] = useState(false);
+  const [ocupadoRede, setOcupadoRede] = useState<string | null>(null);
+  const [confirmandoLimpar, setConfirmandoLimpar] = useState<string | null>(null);
 
-  const carregar = () => api.bancadas().then(setDados).catch(falhou);
-  useEffect(() => { carregar(); }, []);
+  const carregar = useCallback(() => {
+    api.bancadas().then(setDados).catch(falhou);
+  }, []);
+
+  const carregarRede = useCallback(() => {
+    api
+      .redeEstado()
+      .then((est) => setEstadoRede(est))
+      .catch(() => setEstadoRede(null));
+  }, []);
+
+  useEffect(() => {
+    carregar();
+    carregarRede();
+  }, [carregar, carregarRede]);
+
+  useEffect(() => {
+    const aoRede = () => {
+      carregarRede();
+      api.bancadas().then(setDados).catch(() => {});
+    };
+    window.addEventListener("atelier:rede", aoRede);
+    return () => window.removeEventListener("atelier:rede", aoRede);
+  }, [carregarRede]);
 
   if (!dados) return null;
   const sep = dados.separador;
   const localSugerido = nome.trim() ? `${dados.sugestao}${sep}${slug(nome) || "bancada"}` : "";
   const localFinal = localMexido ? local : localSugerido;
+
+  const redeAtivaOuPausada =
+    estadoRede !== null && (estadoRede.estado === "ativa" || estadoRede.estado === "pausada");
+  const bancadasRede = estadoRede?.bancadas_rede ?? [];
+  const disponiveisNaRede = redeAtivaOuPausada
+    ? bancadasRede.filter((b) => b.na_rede && !b.presente_local)
+    : [];
 
   const ativar = async (b: Bancada) => {
     try {
@@ -146,6 +231,88 @@ export function SecaoBancadas({
     } catch (e) {
       falhou(e);
     }
+  };
+
+  const publicarBancada = async (b: Bancada, chave: string) => {
+    setOcupadoRede(chave);
+    try {
+      await api.redePublicarBancada(b.caminho);
+      carregarRede();
+      avisar(`Bancada “${b.nome}” publicada na Rede Pessoal.`);
+    } catch (e) {
+      falhou(e);
+    } finally {
+      setOcupadoRede(null);
+    }
+  };
+
+  const alterarVisibilidade = async (info: BancadaRedeUi, oculta: boolean) => {
+    setOcupadoRede(info.bancada_id);
+    try {
+      const novoEstado = await api.redeOcultarBancada(info.bancada_id, oculta);
+      setEstadoRede(novoEstado);
+      setConfirmandoLimpar((atual) => (atual === info.bancada_id ? null : atual));
+      avisar(
+        oculta
+          ? `Bancada “${info.nome}” marcada como invisível neste PC.`
+          : `Bancada “${info.nome}” voltou a ficar visível neste PC.`,
+      );
+    } catch (e) {
+      falhou(e);
+    } finally {
+      setOcupadoRede(null);
+    }
+  };
+
+  const alterarSync = async (
+    info: BancadaRedeUi,
+    sincronizar: boolean,
+    removerLocal = false,
+  ) => {
+    setOcupadoRede(info.bancada_id);
+    try {
+      const novoEstado = await api.redeAlterarSincronizacaoBancada(
+        info.bancada_id,
+        sincronizar,
+        removerLocal,
+      );
+      setEstadoRede(novoEstado);
+      setConfirmandoLimpar(null);
+      carregar();
+      notificarBancadasMudaram();
+      if (sincronizar) {
+        const atualizada = (novoEstado.bancadas_rede ?? []).find((x) => x.bancada_id === info.bancada_id);
+        if (atualizada?.tem_conflito) {
+          avisar(`Conflito detectado ao sincronizar “${info.nome}”. Resolva em Configurações → Rede.`);
+        } else {
+          avisar(`Bancada “${info.nome}” sincronizando neste computador.`);
+        }
+      } else if (removerLocal) {
+        avisar(`Sincronização interrompida e arquivos locais de “${info.nome}” removidos deste PC.`);
+      } else {
+        avisar(`Sincronização de “${info.nome}” pausada neste PC (arquivos locais mantidos).`);
+      }
+    } catch (e) {
+      falhou(e);
+    } finally {
+      setOcupadoRede(null);
+    }
+  };
+
+  const renderBadgeRede = (info: BancadaRedeUi) => {
+    if (info.tem_conflito) {
+      return <span className="tag cor-yellow">Conflito pendente</span>;
+    }
+    if (info.oculta_local) {
+      return <span className="tag cor-gray">Invisível neste PC</span>;
+    }
+    if (info.na_rede && info.sincronizando) {
+      return <span className="tag cor-green">Sincronizando</span>;
+    }
+    if (info.na_rede && !info.sincronizando) {
+      return <span className="tag cor-yellow">Pausada neste PC</span>;
+    }
+    return <span className="tag cor-gray">Só neste PC</span>;
   };
 
   return (
@@ -227,55 +394,300 @@ export function SecaoBancadas({
         <div className="bancadas-lista">
           {dados.bancadas.map((b) => {
             const ativa = dados.ativa?.caminho === b.caminho;
+            const infoRede = redeAtivaOuPausada ? encontrarBancadaRede(b, bancadasRede) : null;
+            const chaveOcupado = infoRede?.bancada_id ?? b.caminho;
+            const ocupado = ocupadoRede === chaveOcupado || ocupadoRede === b.caminho;
+            const mostrandoConfirmLimpar = infoRede !== null && confirmandoLimpar === infoRede.bancada_id;
+            const outrosDispositivos = infoRede
+              ? infoRede.em_dispositivos.filter(
+                  (d) =>
+                    !estadoRede?.device_nome
+                    || d.trim().toLowerCase() !== estadoRede.device_nome.trim().toLowerCase(),
+                )
+              : [];
+            const semCopiaConfirmada = infoRede !== null && infoRede.outros_pares_com_bancada === 0;
+
             return (
-              <div key={b.caminho} className={`bancada-linha${ativa ? " ativa" : ""}`}>
-                <div className="bancada-icone">{b.nome.slice(0, 1).toUpperCase()}</div>
-                <div className="bancada-info">
-                  {renomeando === b.caminho ? (
-                    <input
-                      className="campo"
-                      autoFocus
-                      defaultValue={b.nome}
-                      onBlur={async (e) => {
-                        setRenomeando(null);
-                        if (e.target.value.trim() && e.target.value !== b.nome) {
-                          await api.renomearBancada(b.caminho, e.target.value).catch(falhou);
+              <div key={b.caminho} className={`bancada-card${ativa ? " ativa" : ""}`}>
+                <div className="bancada-linha">
+                  <div className="bancada-icone">{b.nome.slice(0, 1).toUpperCase()}</div>
+                  <div className="bancada-info">
+                    {renomeando === b.caminho ? (
+                      <input
+                        className="campo"
+                        autoFocus
+                        defaultValue={b.nome}
+                        onBlur={async (e) => {
+                          setRenomeando(null);
+                          if (e.target.value.trim() && e.target.value !== b.nome) {
+                            await api.renomearBancada(b.caminho, e.target.value).catch(falhou);
+                            carregar();
+                            carregarRede();
+                            notificarBancadasMudaram();
+                          }
+                        }}
+                        onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
+                      />
+                    ) : (
+                      <div className="bancada-nome">
+                        {b.nome} {ativa && <span className="selo">aberta</span>}
+                      </div>
+                    )}
+                    <div className="bancada-caminho">{b.caminho}</div>
+                  </div>
+                  <button type="button" className="btn-icone" title="Renomear" onClick={() => setRenomeando(b.caminho)}>
+                    <Pencil size={14} />
+                  </button>
+                  <button type="button" className="btn-icone" title="Abrir a pasta" onClick={() => api.abrirPasta(b.caminho).catch(falhou)}>
+                    <FolderOpen size={14} />
+                  </button>
+                  {!ativa && (
+                    <>
+                      <button type="button" className="btn" onClick={() => ativar(b)}>Abrir</button>
+                      <button
+                        type="button"
+                        className="btn-icone"
+                        title="Tirar da lista (não apaga nada do disco)"
+                        onClick={async () => {
+                          await api.removerBancada(b.caminho).catch(falhou);
                           carregar();
-                        }
-                      }}
-                      onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
-                    />
-                  ) : (
-                    <div className="bancada-nome">
-                      {b.nome} {ativa && <span className="selo">aberta</span>}
-                    </div>
+                          carregarRede();
+                          notificarBancadasMudaram();
+                        }}
+                      >
+                        <X size={14} />
+                      </button>
+                    </>
                   )}
-                  <div className="bancada-caminho">{b.caminho}</div>
                 </div>
-                <button type="button" className="btn-icone" title="Renomear" onClick={() => setRenomeando(b.caminho)}>
-                  <Pencil size={14} />
-                </button>
-                <button type="button" className="btn-icone" title="Abrir a pasta" onClick={() => api.abrirPasta(b.caminho).catch(falhou)}>
-                  <FolderOpen size={14} />
-                </button>
-                {!ativa && (
-                  <>
-                    <button type="button" className="btn" onClick={() => ativar(b)}>Abrir</button>
-                    <button
-                      type="button"
-                      className="btn-icone"
-                      title="Tirar da lista (não apaga nada do disco)"
-                      onClick={async () => { await api.removerBancada(b.caminho).catch(falhou); carregar(); }}
-                    >
-                      <X size={14} />
-                    </button>
-                  </>
+
+                {infoRede && (
+                  <div className="bancada-rede-barra">
+                    <div className="rede-sync-status">
+                      {renderBadgeRede(infoRede)}
+                      {infoRede.na_rede && infoRede.sincronizando && !infoRede.oculta_local && infoRede.em_dispositivos.length > 0 && (
+                        <span className="rede-sync-dispositivos">
+                          Em: {infoRede.em_dispositivos.join(", ")}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="rede-sync-acoes">
+                      {infoRede.oculta_local ? (
+                        <button
+                          type="button"
+                          className="btn rede-btn-compacto"
+                          disabled={ocupado}
+                          title="Volta a exibir esta bancada para a Rede Pessoal neste computador."
+                          onClick={() => alterarVisibilidade(infoRede, false)}
+                        >
+                          <Eye size={13} /> Tornar visível
+                        </button>
+                      ) : !infoRede.na_rede ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn rede-btn-compacto"
+                            disabled={ocupado}
+                            onClick={() => publicarBancada(b, chaveOcupado)}
+                          >
+                            <CloudUpload size={13} /> Publicar na rede
+                          </button>
+                          <button
+                            type="button"
+                            className="btn rede-btn-discreto"
+                            disabled={ocupado}
+                            title={TOOLTIP_INVISIVEL}
+                            onClick={() => alterarVisibilidade(infoRede, true)}
+                          >
+                            <EyeOff size={13} /> Tornar invisível
+                          </button>
+                        </>
+                      ) : infoRede.sincronizando ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn rede-btn-compacto"
+                            disabled={ocupado}
+                            title="Para de sincronizar neste computador mantendo os arquivos locais (nunca apaga nos outros PCs)."
+                            onClick={() => alterarSync(infoRede, false, false)}
+                          >
+                            <Pause size={13} /> Parar sync
+                          </button>
+                          <button
+                            type="button"
+                            className="btn rede-btn-discreto"
+                            disabled={ocupado}
+                            title={TOOLTIP_INVISIVEL}
+                            onClick={() => alterarVisibilidade(infoRede, true)}
+                          >
+                            <EyeOff size={13} /> Tornar invisível
+                          </button>
+                          <button
+                            type="button"
+                            className="btn rede-btn-compacto perigo"
+                            disabled={ocupado}
+                            onClick={() =>
+                              setConfirmandoLimpar((atual) =>
+                                atual === infoRede.bancada_id ? null : infoRede.bancada_id,
+                              )
+                            }
+                          >
+                            <Trash2 size={13} /> Limpar deste PC
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          {infoRede.tem_conflito && aoIrRede ? (
+                            <button
+                              type="button"
+                              className="btn rede-btn-compacto"
+                              disabled={ocupado}
+                              onClick={aoIrRede}
+                            >
+                              <AlertTriangle size={13} /> Resolver conflito
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn rede-btn-compacto"
+                              disabled={ocupado}
+                              onClick={() => alterarSync(infoRede, true, false)}
+                            >
+                              <Cloud size={13} /> Sincronizar aqui
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn rede-btn-discreto"
+                            disabled={ocupado}
+                            title={TOOLTIP_INVISIVEL}
+                            onClick={() => alterarVisibilidade(infoRede, true)}
+                          >
+                            <EyeOff size={13} /> Tornar invisível
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {infoRede && mostrandoConfirmLimpar && (
+                  <div
+                    className={`bancada-limpar-confirm${semCopiaConfirmada ? " perigo" : ""}`}
+                    role="alertdialog"
+                    aria-label={`Confirmar limpeza local de ${b.nome}`}
+                  >
+                    <div className="bancada-limpar-texto">
+                      <AlertTriangle size={16} />
+                      {semCopiaConfirmada ? (
+                        <p>
+                          Atenção: nenhum outro computador confirmou cópia sincronizada desta bancada. Limpar os
+                          arquivos deste computador pode causar perda de dados se você não tiver backup.
+                        </p>
+                      ) : (
+                        <p>
+                          Esta bancada continua salva em:{" "}
+                          <strong>
+                            {outrosDispositivos.length > 0
+                              ? outrosDispositivos.join(", ")
+                              : `${infoRede.outros_pares_com_bancada} outro(s) computador(es)`}
+                          </strong>
+                          . Parar de sincronizar e apagar apenas os arquivos locais deste computador?
+                        </p>
+                      )}
+                    </div>
+                    <div className="rede-acoes">
+                      <button
+                        type="button"
+                        className="btn perigo rede-btn-compacto"
+                        disabled={ocupado}
+                        onClick={() => alterarSync(infoRede, false, true)}
+                      >
+                        <Trash2 size={13} /> {ocupado ? "Limpando…" : "Confirmar limpeza deste PC"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn rede-btn-compacto"
+                        disabled={ocupado}
+                        onClick={() => setConfirmandoLimpar(null)}
+                      >
+                        Cancelar
+                      </button>
+                    </div>
+                  </div>
                 )}
               </div>
             );
           })}
         </div>
       </BlocoConfig>
+
+      {disponiveisNaRede.length > 0 && (
+        <BlocoConfig
+          titulo="Disponíveis na sua rede (em outros computadores)"
+          descricao="Bancadas que existem na sua Rede Pessoal, mas ainda não estão neste computador. Escolha quais deseja trazer para cá."
+          alvo="Disponíveis na rede"
+        >
+          <div className="bancadas-lista">
+            {disponiveisNaRede.map((b) => {
+              const ocupado = ocupadoRede === b.bancada_id;
+              return (
+                <div key={b.bancada_id} className="bancada-linha">
+                  <div className="rede-disponivel-icone" aria-hidden="true">
+                    <Cloud size={15} />
+                  </div>
+                  <div className="bancada-info">
+                    <div className="bancada-nome">
+                      {b.nome}
+                      {b.tem_conflito && <span className="tag cor-yellow">Conflito pendente</span>}
+                      {b.oculta_local && <span className="tag cor-gray">Invisível neste PC</span>}
+                    </div>
+                    <div className="bancada-caminho">
+                      {b.em_dispositivos.length > 0
+                        ? `Em: ${b.em_dispositivos.join(", ")}`
+                        : "Na Rede Pessoal"}
+                    </div>
+                  </div>
+                  <div className="rede-sync-acoes">
+                    {b.oculta_local ? (
+                      <button
+                        type="button"
+                        className="btn rede-btn-compacto"
+                        disabled={ocupado}
+                        title="Volta a exibir esta bancada para a Rede Pessoal neste computador."
+                        onClick={() => alterarVisibilidade(b, false)}
+                      >
+                        <Eye size={13} /> Tornar visível
+                      </button>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className="btn primario rede-btn-compacto"
+                          disabled={ocupado}
+                          onClick={() => alterarSync(b, true, false)}
+                        >
+                          <CloudDownload size={13} /> {ocupado ? "Sincronizando…" : "Sincronizar neste PC"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn rede-btn-discreto"
+                          disabled={ocupado}
+                          title={TOOLTIP_INVISIVEL}
+                          onClick={() => alterarVisibilidade(b, true)}
+                        >
+                          <EyeOff size={13} /> Tornar invisível
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </BlocoConfig>
+      )}
     </>
   );
 }

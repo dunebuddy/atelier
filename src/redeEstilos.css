@@ -1304,3 +1304,242 @@
   flex-wrap: wrap;
   margin-top: 6px;
 }
+
+/* ---------- Selective Sync por máquina (Gerenciar bancadas e ConfigRede) ---------- */
+
+.bancada-card {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--borda);
+  border-radius: 12px;
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.bancada-card.ativa {
+  border-color: var(--acento);
+  background: var(--acento-suave);
+}
+
+.bancada-card .bancada-linha {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.bancada-rede-barra {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-top: 1px solid var(--borda);
+  background: var(--bg-fundo);
+}
+
+.bancada-card.ativa .bancada-rede-barra {
+  border-top-color: color-mix(in srgb, var(--acento) 25%, var(--borda));
+}
+
+.rede-sync-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.rede-sync-dispositivos {
+  font-size: 12px;
+  color: var(--texto-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rede-sync-acoes {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.btn.rede-btn-compacto {
+  padding: 4px 9px;
+  font-size: 12px;
+  gap: 5px;
+}
+
+.btn.rede-btn-discreto {
+  padding: 4px 8px;
+  font-size: 12px;
+  gap: 5px;
+  background: transparent;
+  border-color: transparent;
+  color: var(--texto-2);
+}
+
+.btn.rede-btn-discreto:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--borda);
+  color: var(--texto);
+}
+
+.bancada-limpar-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 11px 12px;
+  border-top: 1px solid var(--borda-forte);
+  background: var(--bg-elev);
+  color: var(--texto);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.bancada-limpar-confirm.perigo {
+  border-top-color: var(--b-red);
+  background: var(--c-red);
+  color: var(--t-red);
+}
+
+.bancada-limpar-texto {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.bancada-limpar-texto > svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.bancada-limpar-texto p {
+  margin: 0;
+}
+
+.bancada-limpar-confirm.perigo .bancada-limpar-texto p {
+  color: var(--t-red);
+  font-weight: 500;
+}
+
+.rede-disponivel-icone {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  background: var(--c-blue);
+  color: var(--t-blue);
+  border: 1px solid var(--b-blue);
+}
+
+/* Onboarding opt-in (Criar Rede Pessoal) */
+.rede-optin-cab {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rede-optin-atalhos {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rede-optin-lista {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rede-optin-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--borda);
+  border-radius: 9px;
+  background: var(--bg-elev);
+  cursor: pointer;
+}
+
+.rede-optin-item:hover {
+  border-color: var(--borda-forte);
+}
+
+.rede-optin-item.marcada {
+  border-color: var(--acento);
+  background: var(--acento-suave);
+}
+
+.rede-optin-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rede-optin-nome {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--texto);
+}
+
+.rede-optin-caminho {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--texto-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Bloco compacto "Bancadas nesta máquina" em ConfigRede */
+.rede-resumo-contagem {
+  font-size: 12.5px;
+  color: var(--texto-2);
+  margin: 0 0 10px;
+}
+
+.rede-resumo-lista {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rede-resumo-linha {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border: 1px solid var(--borda);
+  border-radius: 10px;
+  background: var(--bg-elev);
+}
+
+.rede-resumo-info {
+  flex: 1;
+  min-width: 180px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.rede-resumo-topo {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.rede-resumo-topo strong {
+  font-size: 13px;
+  color: var(--texto);
+}

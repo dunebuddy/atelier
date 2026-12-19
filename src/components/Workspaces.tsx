@@ -465,8 +465,8 @@ export function BarraStatus({ ws, irAoAgente }: { ws: Workspaces; irAoAgente: (s
       {botaoWs}
       <FilaAgentes ws={ws} irAoAgente={irAoAgente} />
       <span style={{ flex: 1, minWidth: 8 }} />
-      <IndicadorRede handoffAlvo={handoffAlvo} />
       <IndicadorDitado interfaceRam={m.interface} />
+      <IndicadorRede handoffAlvo={handoffAlvo} />
       <IndicadorDisco ativo={ws.ativo} />
       <button className="bs-medida" onClick={pop.abrir}
         title={`Memória da máquina (${mb(m.ram_maquina)}):\n· atelier: ${mb(m.ram)}\n· outros programas e o sistema: ${mb(outros)}\n· livre: ${mb(livre)}\nCPU do atelier ${m.cpu.toFixed(0)}% (clique para ver por workspace)`}>

@@ -631,7 +631,7 @@ export const api = {
     return (dados.interfaces ?? []) as InterfaceRedeUi[];
   },
   redeAtualizarConfig: (d: AtualizarConfigRedeReq) => reqRedeMutante<ConfigRede>("PATCH", "/rede/config", d),
-  redeCriar: (d: { nick: string; interfaces?: string[]; porta?: number }) => reqRedeMutante<ResultadoCriarRede>("POST", "/rede/criar", d),
+  redeCriar: (d: ReqCriarRede) => reqRedeMutante<ResultadoCriarRede>("POST", "/rede/criar", d),
   redePausar: () => reqRedeMutante<{ ok: boolean; estado: EstadoRede }>("POST", "/rede/pausar"),
   redeRetomar: () => reqRedeMutante<{ ok: boolean; estado: EstadoRede }>("POST", "/rede/retomar"),
   redePareamentoIniciar: (d?: ReqIniciarPareamento) =>
@@ -642,6 +642,16 @@ export const api = {
   redeEntrar: (d: ReqEntrarRede) => reqRedeMutante<ResultadoEntrarRede>("POST", "/rede/entrar", d),
   redeResolverConflitoBancada: (d: { bancada_id: string; nome_rede?: string; escolha: EscolhaConflitoBancada }) =>
     reqRedeMutante<ResultadoResolverConflito>("POST", "/rede/bancadas/resolver-conflito", d),
+  redePublicarBancada: (caminho: string) =>
+    reqRedeMutante<BancadaRedeUi>("POST", "/rede/bancadas/publicar", { caminho }),
+  redeAlterarSincronizacaoBancada: (bancada_id: string, sincronizar: boolean, remover_local?: boolean) =>
+    reqRedeMutante<EstadoRedeUi>(
+      "POST",
+      "/rede/bancadas/sincronizacao",
+      remover_local !== undefined ? { bancada_id, sincronizar, remover_local } : { bancada_id, sincronizar },
+    ),
+  redeOcultarBancada: (bancada_id: string, oculta: boolean) =>
+    reqRedeMutante<EstadoRedeUi>("POST", "/rede/bancadas/ocultar", { bancada_id, oculta }),
   redeRevogarDispositivo: (id: string, motivo?: string) =>
     reqRedeMutante<ResultadoRevogarDispositivo>("POST", `/rede/dispositivos/${encodeURIComponent(id)}/revogar`, motivo !== undefined ? { motivo } : {}),
   redePreChecarAssumir: (conversaId: number) =>
@@ -1059,6 +1069,20 @@ export interface HandoffResolvidoUi {
   conversa_id: number | null;
 }
 
+export interface BancadaRedeUi {
+  bancada_id: string;
+  nome: string;
+  na_rede: boolean;
+  presente_local: boolean;
+  caminho_local: string | null;
+  sincronizando: boolean;
+  tem_conflito: boolean;
+  oculta_local: boolean;
+  outros_pares_ativos: number;
+  outros_pares_com_bancada: number;
+  em_dispositivos: string[];
+}
+
 export interface EstadoRedeUi {
   estado: EstadoRede;
   chaveiro_ok: boolean;
@@ -1089,6 +1113,7 @@ export interface EstadoRedeUi {
   taxa_down_bps: number;
   taxa_up_bps: number;
   transferencias_ativas: TransferenciaAtivaUi[];
+  bancadas_rede: BancadaRedeUi[];
   ultimo_handoff?: HandoffTelaInfo | null;
 }
 
@@ -1108,6 +1133,13 @@ export interface AtualizarConfigRedeReq {
   interfaces?: string[];
   descoberta_lan?: boolean;
   controle_remoto_bloqueado?: boolean;
+}
+
+export interface ReqCriarRede {
+  nick: string;
+  interfaces?: string[];
+  porta?: number;
+  bancadas_iniciais?: string[];
 }
 
 export interface ResultadoCriarRede {
@@ -1152,6 +1184,7 @@ export interface ReqEntrarRede {
   nome_dispositivo?: string;
   interfaces?: string[];
   porta?: number;
+  modo_seletivo?: boolean;
 }
 
 export type ResultadoEntrarRede =

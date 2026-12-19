@@ -147,6 +147,21 @@ impl Estado {
         })
     }
 
+    /// Libera conexões SQLite abertas para `caminho` antes de uma remoção local via Selective Sync
+    /// (remove de `outras` e, se for a ativa em `conn`, troca `conn` para `nova_ativa`).
+    #[cfg(feature = "rede")]
+    pub fn liberar_conexoes_bancada(&self, caminho: &str, nova_ativa: Option<&str>) {
+        {
+            let mut outras = self.outras.lock().unwrap_or_else(|e| e.into_inner());
+            outras.retain(|k, _| !bancada::mesmo_caminho(k, caminho));
+        }
+        if let Some(prox) = nova_ativa
+            && let Ok(nova_conn) = db::abrir(&bancada::banco_da(prox))
+        {
+            *self.conn.lock().unwrap_or_else(|e| e.into_inner()) = nova_conn;
+        }
+    }
+
     /// A bancada deste pedido: a da janela (ou do agente) que pediu; sem ela, a ativa.
     pub fn bancada_ativa(&self) -> Option<Bancada> {
         let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
@@ -2409,12 +2424,23 @@ async fn renomear_bancada(State(b): State<Banco>, Json(d): Json<Value>) -> R {
 }
 
 async fn remover_bancada(State(b): State<Banco>, Json(d): Json<Value>) -> R {
-    let mut cfg = cfg_de(&b);
-    cfg.remover(&caminho_de(&d)?)?;
+    let caminho = caminho_de(&d)?;
+    {
+        let mut cfg = cfg_de(&b);
+        cfg.remover(&caminho)?;
+        #[cfg(feature = "rede")]
+        bancada::salvar_em(&b.rede.caminho_config(), &cfg)?;
+        #[cfg(not(feature = "rede"))]
+        bancada::salvar(&cfg)?;
+    }
     #[cfg(feature = "rede")]
-    bancada::salvar_em(&b.rede.caminho_config(), &cfg)?;
-    #[cfg(not(feature = "rede"))]
-    bancada::salvar(&cfg)?;
+    {
+        b.outras
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k, _| !bancada::mesmo_caminho(k, &caminho));
+        b.rede.desativar_bancada_se_ativa(&caminho);
+    }
     crate::conversa::chat::bancadas_mudaram();
     Ok(Json(json!({ "ok": true })))
 }

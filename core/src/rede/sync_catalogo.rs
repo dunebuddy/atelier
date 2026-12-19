@@ -216,6 +216,7 @@ pub fn montar_payload_catalogo_sync(
         bancadas,
         preferencias,
         meus_enderecos: Vec::new(),
+        minhas_bancadas_ativas: Vec::new(),
     };
 
     Ok((payload, seq_max_log))
@@ -619,6 +620,21 @@ pub fn conciliar_bancadas_com_config(
         let bid = b.bancada_id.trim();
         let nome_remoto = b.nome.trim();
         if bid.is_empty() || nome_remoto.is_empty() {
+            continue;
+        }
+        // Selective Sync por máquina: ignora bancadas ocultas ou desabilitadas nesta máquina!
+        if cfg
+            .preferencias
+            .rede
+            .bancadas_ocultas
+            .iter()
+            .any(|o| o == bid)
+        {
+            continue;
+        }
+        if let Some(ref sincronizadas) = cfg.preferencias.rede.bancadas_sincronizadas
+            && !sincronizadas.iter().any(|id| id == bid)
+        {
             continue;
         }
 

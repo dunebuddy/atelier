@@ -401,7 +401,11 @@ export default function App() {
   // bancadas: o "mudou" do banco não mexe nelas; relê ao voltar para a janela (focus de verdade)
   useEffect(() => {
     window.addEventListener("focus", carregarBancadas);
-    return () => window.removeEventListener("focus", carregarBancadas);
+    window.addEventListener("atelier:bancadas", carregarBancadas);
+    return () => {
+      window.removeEventListener("focus", carregarBancadas);
+      window.removeEventListener("atelier:bancadas", carregarBancadas);
+    };
   }, [carregarBancadas]);
   const carregarTemas = useCallback(() => api.temas().then((r) => setTemas((p) => mesmoConteudo(p, r.temas))).catch(() => {}), []);
   useEffect(() => {
@@ -763,7 +767,7 @@ export default function App() {
       // rede pessoal: repassa para ConfigRede, Conversa e IndicadorRede, recarrega bancadas e avisa conflito/atenção/handoff
       case "rede":
         window.dispatchEvent(new CustomEvent("atelier:rede", { detail: d }));
-        if (d.evento === "bancadas_mudaram") {
+        if (d.evento === "bancadas_mudaram" || d.evento === "estado_mudou") {
           carregarBancadas();
         }
         if (d.evento === "handoff" && d.bancada_id) {

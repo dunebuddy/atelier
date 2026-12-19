@@ -552,7 +552,10 @@ export function Configuracoes({
                 )}
 
                 {secao === "bancadas" && (
-                  <SecaoBancadas aoTrocar={aoTrocarBancada} />
+                  <SecaoBancadas
+                    aoTrocar={aoTrocarBancada}
+                    aoIrRede={() => irParaSecao("rede")}
+                  />
                 )}
 
                 {secao === "rede" && (
@@ -560,6 +563,7 @@ export function Configuracoes({
                     <SecaoRede
                       recuperacaoPendente={recuperacaoPendente}
                       setRecuperacaoPendente={setRecuperacaoPendente}
+                      aoIrBancadas={() => irParaSecao("bancadas")}
                     />
                   </div>
                 )}

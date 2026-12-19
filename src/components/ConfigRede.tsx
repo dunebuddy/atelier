@@ -4,12 +4,18 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Cloud,
+  CloudDownload,
+  CloudUpload,
   Copy,
+  Eye,
+  EyeOff,
   FolderGit2,
   KeyRound,
   Laptop,
   Link2,
   Network,
+  Package,
   Pause,
   Play,
   QrCode,
@@ -26,6 +32,7 @@ import {
 import {
   api,
   type Bancada,
+  type BancadaRedeUi,
   type ConflitoBancadaUi,
   type DispositivoRedeUi,
   type EscolhaConflitoBancada,
@@ -149,12 +156,22 @@ const OPCOES_PAPEL_PAREAMENTO: { id: PapelDispositivo; nome: string; descricao: 
   },
 ];
 
+const TOOLTIP_INVISIVEL =
+  "Para a rede, é como se esta máquina não tivesse esta bancada — outros PCs continuam sincronizando entre si normalmente.";
+
+function notificarBancadasMudaram() {
+  window.dispatchEvent(new Event("atelier:bancadas"));
+  window.dispatchEvent(new Event("atelier:dados"));
+}
+
 export function SecaoRede({
   recuperacaoPendente,
   setRecuperacaoPendente,
+  aoIrBancadas,
 }: {
   recuperacaoPendente?: ResultadoCriarRede | null;
   setRecuperacaoPendente?: (r: ResultadoCriarRede | null) => void;
+  aoIrBancadas?: () => void;
 }) {
   const [carregando, setCarregando] = useState(true);
   const [indisponivel, setIndisponivel] = useState(false);
@@ -176,7 +193,9 @@ export function SecaoRede({
   const [portaCriar, setPortaCriar] = useState("7478");
   const [ifacesCriar, setIfacesCriar] = useState<string[]>([]);
   const [ifacesCriarTocadas, setIfacesCriarTocadas] = useState(false);
+  const [bancadasIniciaisCriar, setBancadasIniciaisCriar] = useState<string[]>([]);
   const [criando, setCriando] = useState(false);
+  const [ocupadoBancadaId, setOcupadoBancadaId] = useState<string | null>(null);
 
   // Fluxo Entrar em Rede Existente
   const [modoEntrar, setModoEntrar] = useState<"qr" | "pake">("qr");
@@ -473,11 +492,13 @@ export function SecaoRede({
         nick: nickLimpo,
         porta,
         interfaces: ifacesCriar,
+        bancadas_iniciais: bancadasIniciaisCriar,
       });
       setChaveRecuperacao(res);
       setGuardouChave(false);
       setCopiouChave(false);
       setNick("");
+      setBancadasIniciaisCriar([]);
       avisar(`Rede Pessoal @${res.nick}#${res.tag} criada.`);
       await carregar(true);
     } catch (err) {
@@ -505,6 +526,7 @@ export function SecaoRede({
               nome_dispositivo: nome,
               interfaces: ifacesEntrar,
               porta,
+              modo_seletivo: true,
             })
           : await api.redeEntrar({
               endereco: enderecoPake.trim(),
@@ -512,6 +534,7 @@ export function SecaoRede({
               nome_dispositivo: nome,
               interfaces: ifacesEntrar,
               porta,
+              modo_seletivo: true,
             });
 
       if (res.status === "aguardando_sas") {
@@ -769,6 +792,55 @@ export function SecaoRede({
     }
   };
 
+  const publicarBancadaResumo = async (b: BancadaRedeUi) => {
+    if (!b.caminho_local) return;
+    setOcupadoBancadaId(b.bancada_id);
+    try {
+      await api.redePublicarBancada(b.caminho_local);
+      await carregar(true);
+      avisar(`Bancada “${b.nome}” publicada na Rede Pessoal.`);
+    } catch (err) {
+      falhou(err);
+    } finally {
+      setOcupadoBancadaId(null);
+    }
+  };
+
+  const alterarSyncResumo = async (b: BancadaRedeUi, sincronizar: boolean) => {
+    setOcupadoBancadaId(b.bancada_id);
+    try {
+      const novo = await api.redeAlterarSincronizacaoBancada(b.bancada_id, sincronizar, false);
+      setEstado(novo);
+      notificarBancadasMudaram();
+      avisar(
+        sincronizar
+          ? `Bancada “${b.nome}” sincronizando neste computador.`
+          : `Sincronização de “${b.nome}” pausada neste PC (arquivos locais mantidos).`,
+      );
+    } catch (err) {
+      falhou(err);
+    } finally {
+      setOcupadoBancadaId(null);
+    }
+  };
+
+  const alterarVisibilidadeResumo = async (b: BancadaRedeUi, oculta: boolean) => {
+    setOcupadoBancadaId(b.bancada_id);
+    try {
+      const novo = await api.redeOcultarBancada(b.bancada_id, oculta);
+      setEstado(novo);
+      avisar(
+        oculta
+          ? `Bancada “${b.nome}” marcada como invisível neste PC.`
+          : `Bancada “${b.nome}” voltou a ficar visível neste PC.`,
+      );
+    } catch (err) {
+      falhou(err);
+    } finally {
+      setOcupadoBancadaId(null);
+    }
+  };
+
   if (carregando) {
     return (
       <>
@@ -827,6 +899,35 @@ export function SecaoRede({
   const portaCriarValida = validarPorta(portaCriar) !== null;
   const portaEntrarValida = validarPorta(portaEntrar) !== null;
   const portaCfgValida = validarPorta(portaCfg) !== null;
+
+  const bancadasRede = estado.bancadas_rede ?? [];
+  const bancadasLocaisCriar: { chave: string; nome: string; caminho: string | null }[] =
+    bancadasRede.some((b) => b.presente_local)
+      ? bancadasRede
+          .filter((b) => b.presente_local)
+          .map((b) => ({
+            chave: b.caminho_local ?? b.bancada_id,
+            nome: b.nome,
+            caminho: b.caminho_local,
+          }))
+      : bancadasLocais.map((b) => ({
+          chave: b.caminho,
+          nome: b.nome,
+          caminho: b.caminho,
+        }));
+
+  const qtdSincronizandoAqui = bancadasRede.filter((b) => b.na_rede && b.presente_local && b.sincronizando).length;
+  const qtdDisponiveisOutros = bancadasRede.filter((b) => b.na_rede && !b.presente_local).length;
+  const qtdLocaisFora = bancadasRede.filter((b) => !b.na_rede && b.presente_local).length;
+
+  const renderBadgeBancadaResumo = (b: BancadaRedeUi) => {
+    if (b.tem_conflito) return <span className="tag cor-yellow">Conflito pendente</span>;
+    if (b.oculta_local) return <span className="tag cor-gray">Invisível neste PC</span>;
+    if (b.na_rede && !b.presente_local) return <span className="tag cor-blue">Em outro PC</span>;
+    if (b.na_rede && b.sincronizando) return <span className="tag cor-green">Sincronizando</span>;
+    if (b.na_rede && !b.sincronizando) return <span className="tag cor-yellow">Pausada neste PC</span>;
+    return <span className="tag cor-gray">Só neste PC</span>;
+  };
 
   return (
     <>
@@ -1303,6 +1404,60 @@ export function SecaoRede({
                   )}
                 </div>
 
+                {bancadasLocaisCriar.length > 0 && (
+                  <div className="rede-campo">
+                    <div className="rede-optin-cab">
+                      <span>Bancadas para publicar na rede agora ({bancadasIniciaisCriar.length} de {bancadasLocaisCriar.length})</span>
+                      <div className="rede-optin-atalhos">
+                        <button
+                          type="button"
+                          className="btn rede-btn-discreto"
+                          disabled={!estado.chaveiro_ok || criando}
+                          onClick={() => setBancadasIniciaisCriar(bancadasLocaisCriar.map((b) => b.chave))}
+                        >
+                          Marcar todas
+                        </button>
+                        <button
+                          type="button"
+                          className="btn rede-btn-discreto"
+                          disabled={!estado.chaveiro_ok || criando || bancadasIniciaisCriar.length === 0}
+                          onClick={() => setBancadasIniciaisCriar([])}
+                        >
+                          Nenhuma
+                        </button>
+                      </div>
+                    </div>
+                    <p className="dica" style={{ margin: "0 0 4px" }}>
+                      Por padrão, todas as bancadas ficam só neste PC (fora da rede). Marque apenas as que quiser
+                      publicar na rede agora.
+                    </p>
+                    <div className="rede-optin-lista">
+                      {bancadasLocaisCriar.map((b) => {
+                        const marcada = bancadasIniciaisCriar.includes(b.chave);
+                        return (
+                          <label
+                            key={b.chave}
+                            className={`rede-optin-item${marcada ? " marcada" : ""}`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={marcada}
+                              disabled={!estado.chaveiro_ok || criando}
+                              onChange={() =>
+                                alternarLista(b.chave, bancadasIniciaisCriar, setBancadasIniciaisCriar)
+                              }
+                            />
+                            <div className="rede-optin-info">
+                              <span className="rede-optin-nome">{b.nome}</span>
+                              {b.caminho && <span className="rede-optin-caminho">{b.caminho}</span>}
+                            </div>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 <div className="rede-acoes">
                   <button
                     type="submit"
@@ -1324,6 +1479,16 @@ export function SecaoRede({
                 No computador que já está na Rede Pessoal, abra <b>Configurações → Rede → Parear novo aparelho</b> e escolha
                 um dos métodos abaixo:
               </p>
+
+              <div className="rede-alerta info">
+                <ShieldCheck size={16} />
+                <div className="rede-alerta-corpo">
+                  <p>
+                    Ao entrar, nenhuma bancada será baixada automaticamente — depois escolha em <b>Bancadas</b>{" "}
+                    exatamente quais quer sincronizar neste computador.
+                  </p>
+                </div>
+              </div>
 
               {erroPareamento && (
                 <div className="rede-alerta erro" role="alert">
@@ -1789,6 +1954,152 @@ export function SecaoRede({
               )}
             </div>
           )}
+
+          {/* Resumo compacto de Selective Sync por máquina */}
+          <div className="auto-bloco">
+            <div className="auto-cabeca">
+              <Package size={16} />
+              <strong>Bancadas nesta máquina</strong>
+              {aoIrBancadas && (
+                <button
+                  type="button"
+                  className="btn rede-btn-compacto"
+                  style={{ marginLeft: "auto" }}
+                  onClick={aoIrBancadas}
+                >
+                  Gerenciar em Bancadas
+                </button>
+              )}
+            </div>
+            <p className="rede-resumo-contagem">
+              {qtdSincronizandoAqui} sincronizando aqui · {qtdDisponiveisOutros} disponíveis em outros PCs ·{" "}
+              {qtdLocaisFora} locais
+            </p>
+            {bancadasRede.length > 0 ? (
+              <div className="rede-resumo-lista">
+                {bancadasRede.map((b) => {
+                  const ocupado = ocupadoBancadaId === b.bancada_id;
+                  return (
+                    <div key={b.bancada_id} className="rede-resumo-linha">
+                      <div className="rede-resumo-info">
+                        <div className="rede-resumo-topo">
+                          <strong>{b.nome}</strong>
+                          {renderBadgeBancadaResumo(b)}
+                        </div>
+                        {b.na_rede && (
+                          <span className="rede-sync-dispositivos">
+                            {b.em_dispositivos.length > 0
+                              ? `Em: ${b.em_dispositivos.join(", ")}`
+                              : "Na Rede Pessoal"}
+                          </span>
+                        )}
+                      </div>
+                      <div className="rede-sync-acoes">
+                        {b.oculta_local ? (
+                          <button
+                            type="button"
+                            className="btn rede-btn-compacto"
+                            disabled={ocupado}
+                            title="Volta a exibir esta bancada para a Rede Pessoal neste computador."
+                            onClick={() => alterarVisibilidadeResumo(b, false)}
+                          >
+                            <Eye size={13} /> Tornar visível
+                          </button>
+                        ) : !b.na_rede && b.presente_local && b.caminho_local ? (
+                          <>
+                            <button
+                              type="button"
+                              className="btn rede-btn-compacto"
+                              disabled={ocupado}
+                              onClick={() => publicarBancadaResumo(b)}
+                            >
+                              <CloudUpload size={13} /> Publicar na rede
+                            </button>
+                            <button
+                              type="button"
+                              className="btn rede-btn-discreto"
+                              disabled={ocupado}
+                              title={TOOLTIP_INVISIVEL}
+                              onClick={() => alterarVisibilidadeResumo(b, true)}
+                            >
+                              <EyeOff size={13} /> Tornar invisível
+                            </button>
+                          </>
+                        ) : b.na_rede && !b.presente_local ? (
+                          <>
+                            <button
+                              type="button"
+                              className="btn primario rede-btn-compacto"
+                              disabled={ocupado}
+                              onClick={() => alterarSyncResumo(b, true)}
+                            >
+                              <CloudDownload size={13} /> Sincronizar neste PC
+                            </button>
+                            <button
+                              type="button"
+                              className="btn rede-btn-discreto"
+                              disabled={ocupado}
+                              title={TOOLTIP_INVISIVEL}
+                              onClick={() => alterarVisibilidadeResumo(b, true)}
+                            >
+                              <EyeOff size={13} /> Tornar invisível
+                            </button>
+                          </>
+                        ) : b.na_rede && b.sincronizando ? (
+                          <>
+                            <button
+                              type="button"
+                              className="btn rede-btn-compacto"
+                              disabled={ocupado}
+                              title="Para de sincronizar neste computador mantendo os arquivos locais (nunca apaga nos outros PCs)."
+                              onClick={() => alterarSyncResumo(b, false)}
+                            >
+                              <Pause size={13} /> Parar sync
+                            </button>
+                            <button
+                              type="button"
+                              className="btn rede-btn-discreto"
+                              disabled={ocupado}
+                              title={TOOLTIP_INVISIVEL}
+                              onClick={() => alterarVisibilidadeResumo(b, true)}
+                            >
+                              <EyeOff size={13} /> Tornar invisível
+                            </button>
+                          </>
+                        ) : b.na_rede && !b.sincronizando ? (
+                          <>
+                            {!b.tem_conflito && (
+                              <button
+                                type="button"
+                                className="btn rede-btn-compacto"
+                                disabled={ocupado}
+                                onClick={() => alterarSyncResumo(b, true)}
+                              >
+                                <Cloud size={13} /> Sincronizar aqui
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="btn rede-btn-discreto"
+                              disabled={ocupado}
+                              title={TOOLTIP_INVISIVEL}
+                              onClick={() => alterarVisibilidadeResumo(b, true)}
+                            >
+                              <EyeOff size={13} /> Tornar invisível
+                            </button>
+                          </>
+                        ) : null}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="dica" style={{ marginBottom: 0 }}>
+                Nenhuma bancada encontrada neste computador ou na Rede Pessoal.
+              </p>
+            )}
+          </div>
 
           {/* Configurações de transporte e segurança */}
           <h4>Transporte e segurança</h4>

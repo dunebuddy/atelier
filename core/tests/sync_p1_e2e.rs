@@ -3399,3 +3399,876 @@ async fn e2e_f4r2_a4_companion_sync_pos_revogacao_v1_e_v2_sem_travar() {
     no_comp1.gerente.pausar_rede().await.unwrap();
     no_comp2.gerente.pausar_rede().await.unwrap();
 }
+
+// ---------- Helpers Selective Sync (Passo 3) ----------
+
+fn definir_nome_device(pasta_atelier: &Path, nome: &str) {
+    let mut dev = DeviceLocal::carregar_ou_criar_em(pasta_atelier).unwrap();
+    dev.nome = nome.to_string();
+    let conteudo = toml::to_string_pretty(&dev).unwrap();
+    std::fs::write(pasta_atelier.join("device.toml"), conteudo).unwrap();
+}
+
+async fn parear_por_qr_com_opcoes(
+    servidor: &mut NoTeste,
+    cliente: &NoTeste,
+    papel: PapelDispositivo,
+    bancadas_autorizadas: Vec<String>,
+    nome_dispositivo: &str,
+    modo_seletivo: Option<bool>,
+) -> ResultadoEntrarRede {
+    let dados_qr = servidor
+        .gerente
+        .iniciar_pareamento(papel, bancadas_autorizadas)
+        .await
+        .unwrap();
+    let cli_g = Arc::clone(&cliente.gerente);
+    let nome = nome_dispositivo.to_string();
+    let qr_payload = dados_qr.qr_payload.clone();
+    let h = tokio::spawn(async move {
+        cli_g
+            .entrar_na_rede(ReqEntrarRede {
+                qr_payload: Some(qr_payload),
+                papel: Some(papel),
+                nome_dispositivo: Some(nome),
+                interfaces: Some(vec!["127.0.0.1".into()]),
+                porta: Some(0),
+                modo_seletivo,
+                ..Default::default()
+            })
+            .await
+    });
+
+    let pedido = esperar_aprovacao_servidor(&mut servidor.rx_tela).await;
+    assert_eq!(pedido.metodo, "qr");
+    assert_eq!(pedido.candidato_nome, nome_dispositivo);
+    assert_eq!(pedido.papel, papel.as_str());
+    servidor
+        .gerente
+        .confirmar_sas(&pedido.sessao_id, true)
+        .unwrap();
+
+    h.await.unwrap().unwrap()
+}
+
+// ---------- Selective Sync E2E — Cenário 1 ----------
+
+#[tokio::test]
+async fn e2e_selective_sync_opt_in_publicar_mdb_e_limpar_local_sem_apagar_rede() {
+    let mut no_a = NoTeste::novo("selsync1-a", Vec::new());
+    definir_nome_device(no_a.tmp.path(), "weltall");
+
+    let (banc_atelier_a, bid_atelier) = criar_bancada_com_item(
+        no_a.tmp.path(),
+        "atelier",
+        "atelier",
+        "Doc Base Atelier A",
+    );
+    let (banc_mitra_a, bid_mitra) = criar_bancada_com_item(
+        no_a.tmp.path(),
+        "mitra",
+        "mitra",
+        "Doc Base Mitra A",
+    );
+    {
+        let mut cfg = no_a.cfg.write().unwrap();
+        cfg.bancadas.push(banc_atelier_a.clone());
+        cfg.bancadas.push(banc_mitra_a.clone());
+        cfg.ativa = Some(banc_atelier_a.caminho.clone());
+    }
+
+    // A ("weltall") cria rede em modo 100% opt-in (`bancadas_iniciais: Some(vec![])`)
+    no_a.gerente
+        .criar_rede_pessoal_com_bancadas(
+            "paulo".into(),
+            vec!["127.0.0.1".into()],
+            0,
+            Some(Vec::new()),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        no_a.cfg
+            .read()
+            .unwrap()
+            .preferencias
+            .rede
+            .bancadas_sincronizadas,
+        Some(Vec::new()),
+        "A deve iniciar com bancadas_sincronizadas = Some([]) em modo opt-in total"
+    );
+    {
+        let st_a0 = no_a.gerente.estado_atual().unwrap();
+        assert!(
+            st_a0
+                .bancadas_rede
+                .iter()
+                .all(|b| !b.na_rede && !b.sincronizando),
+            "nenhuma bancada deve estar publicada inicialmente em A: {:?}",
+            st_a0.bancadas_rede
+        );
+    }
+
+    // A publica explicitamente `atelier` e `mitra` e cria documentos em ambas
+    let pub_atelier = no_a
+        .gerente
+        .publicar_bancada_local(&banc_atelier_a.caminho)
+        .unwrap();
+    assert!(pub_atelier.na_rede && pub_atelier.presente_local && pub_atelier.sincronizando);
+
+    let pub_mitra = no_a
+        .gerente
+        .publicar_bancada_local(&banc_mitra_a.caminho)
+        .unwrap();
+    assert!(pub_mitra.na_rede && pub_mitra.presente_local && pub_mitra.sincronizando);
+
+    {
+        let conn_at = no_a.abrir_banco(&banc_atelier_a.caminho);
+        db::criar_item(
+            &conn_at,
+            &json!({ "titulo": "Doc Publicado Atelier A", "corpo": "Conteudo atelier" }),
+        )
+        .unwrap();
+    }
+    no_a.gerente.notificar_bancada_suja(&bid_atelier);
+
+    {
+        let conn_mi = no_a.abrir_banco(&banc_mitra_a.caminho);
+        db::criar_item(
+            &conn_mi,
+            &json!({ "titulo": "Doc Publicado Mitra A", "corpo": "Conteudo mitra" }),
+        )
+        .unwrap();
+    }
+    no_a.gerente.notificar_bancada_suja(&bid_mitra);
+
+    // B ("stier") já possui uma bancada local `MDB` com documento próprio e auto-conexão ativa
+    let no_b = NoTeste::novo("selsync1-b", Vec::new());
+    definir_nome_device(no_b.tmp.path(), "stier");
+
+    let (banc_mdb_b, bid_mdb) = criar_bancada_com_item(
+        no_b.tmp.path(),
+        "MDB",
+        "mdb",
+        "Doc Exclusivo MDB B",
+    );
+    {
+        let mut cfg = no_b.cfg.write().unwrap();
+        cfg.bancadas.push(banc_mdb_b.clone());
+        cfg.ativa = Some(banc_mdb_b.caminho.clone());
+    }
+
+    // B entra na rede com `modo_seletivo: Some(true)` (e auto-conexão ativa!)
+    let entrou_b = parear_por_qr_com_opcoes(
+        &mut no_a,
+        &no_b,
+        PapelDispositivo::Par,
+        Vec::new(),
+        "stier",
+        Some(true),
+    )
+    .await;
+    assert!(matches!(entrou_b, ResultadoEntrarRede::Concluido { .. }));
+    assert_eq!(
+        no_b.cfg
+            .read()
+            .unwrap()
+            .preferencias
+            .rede
+            .bancadas_sincronizadas,
+        Some(Vec::new()),
+        "B deve manter bancadas_sincronizadas = Some([]) ao entrar em modo seletivo"
+    );
+
+    // 1. Aguarda auto-conexão B <-> A e troca de presença (`minhas_bancadas_ativas`)
+    aguardar_ate(
+        Duration::from_secs(12),
+        || {
+            let st_b = no_b.gerente.estado_atual().unwrap();
+            let a_online = st_b
+                .dispositivos
+                .iter()
+                .any(|d| d.registro.nome == "weltall" && d.online);
+            let at = st_b
+                .bancadas_rede
+                .iter()
+                .find(|b| b.bancada_id == bid_atelier);
+            let mi = st_b
+                .bancadas_rede
+                .iter()
+                .find(|b| b.bancada_id == bid_mitra);
+            a_online
+                && at.is_some_and(|b| b.em_dispositivos.iter().any(|n| n == "weltall"))
+                && mi.is_some_and(|b| b.em_dispositivos.iter().any(|n| n == "weltall"))
+                && st_b.p1_em_dia
+        },
+        "B conectar automaticamente em A e receber catálogo + presença de atelier e mitra",
+    )
+    .await;
+
+    // B NÃO criou pastas nem baixou `atelier` ou `mitra` automaticamente
+    assert_eq!(
+        no_b.cfg
+            .read()
+            .unwrap()
+            .preferencias
+            .rede
+            .bancadas_sincronizadas,
+        Some(Vec::new())
+    );
+    assert!(
+        no_b.caminho_bancada("atelier").is_none(),
+        "B não deve criar pasta local para atelier em modo seletivo"
+    );
+    assert!(
+        no_b.caminho_bancada("mitra").is_none(),
+        "B não deve criar pasta local para mitra em modo seletivo"
+    );
+    assert!(
+        !no_b.tmp.path().join("bancadas/atelier").exists(),
+        "pasta atelier não pode existir em disco em B"
+    );
+    assert!(
+        !no_b.tmp.path().join("bancadas/mitra").exists(),
+        "pasta mitra não pode existir em disco em B"
+    );
+
+    // 2. Valida `estado_atual()` em B para `atelier`, `mitra` e `MDB`
+    {
+        let st_b = no_b.gerente.estado_atual().unwrap();
+        let b_at = st_b
+            .bancadas_rede
+            .iter()
+            .find(|b| b.bancada_id == bid_atelier)
+            .expect("atelier deve aparecer em bancadas_rede de B");
+        assert!(b_at.na_rede);
+        assert!(!b_at.presente_local);
+        assert!(!b_at.sincronizando);
+        assert!(b_at.em_dispositivos.iter().any(|n| n == "weltall"));
+        assert!(!b_at.em_dispositivos.iter().any(|n| n == "stier"));
+
+        let b_mi = st_b
+            .bancadas_rede
+            .iter()
+            .find(|b| b.bancada_id == bid_mitra)
+            .expect("mitra deve aparecer em bancadas_rede de B");
+        assert!(b_mi.na_rede);
+        assert!(!b_mi.presente_local);
+        assert!(!b_mi.sincronizando);
+        assert!(b_mi.em_dispositivos.iter().any(|n| n == "weltall"));
+        assert!(!b_mi.em_dispositivos.iter().any(|n| n == "stier"));
+
+        let b_mdb = st_b
+            .bancadas_rede
+            .iter()
+            .find(|b| b.bancada_id == bid_mdb)
+            .expect("MDB deve aparecer em bancadas_rede de B");
+        assert!(!b_mdb.na_rede);
+        assert!(b_mdb.presente_local);
+        assert!(!b_mdb.sincronizando);
+    }
+
+    // 3. B ativa `atelier` e `mitra` -> baixam e sincronizam documentos em B; `em_dispositivos` contém A e B
+    no_b.gerente
+        .alterar_sincronizacao_bancada(&bid_atelier, true, false)
+        .unwrap();
+    no_b.gerente
+        .alterar_sincronizacao_bancada(&bid_mitra, true, false)
+        .unwrap();
+
+    let caminho_atelier_b = no_b
+        .caminho_bancada("atelier")
+        .expect("pasta atelier deveria ter sido criada em B");
+    let caminho_mitra_b = no_b
+        .caminho_bancada("mitra")
+        .expect("pasta mitra deveria ter sido criada em B");
+
+    aguardar_ate(
+        Duration::from_secs(10),
+        || {
+            let conn_at_b = no_b.abrir_banco(&caminho_atelier_b);
+            let conn_mi_b = no_b.abrir_banco(&caminho_mitra_b);
+            let tem_at = db::listar_itens(&conn_at_b, &Filtro::default())
+                .unwrap()
+                .iter()
+                .any(|i| i.titulo == "Doc Publicado Atelier A");
+            let tem_mi = db::listar_itens(&conn_mi_b, &Filtro::default())
+                .unwrap()
+                .iter()
+                .any(|i| i.titulo == "Doc Publicado Mitra A");
+
+            let st_b = no_b.gerente.estado_atual().unwrap();
+            let st_a = no_a.gerente.estado_atual().unwrap();
+            let ambos_em = |st: &atelier_core::rede::gerente::EstadoRedeUi, bid: &str| {
+                st.bancadas_rede.iter().find(|b| b.bancada_id == bid).is_some_and(|b| {
+                    b.em_dispositivos.iter().any(|n| n == "weltall")
+                        && b.em_dispositivos.iter().any(|n| n == "stier")
+                })
+            };
+
+            tem_at
+                && tem_mi
+                && ambos_em(&st_b, &bid_atelier)
+                && ambos_em(&st_b, &bid_mitra)
+                && ambos_em(&st_a, &bid_atelier)
+                && ambos_em(&st_a, &bid_mitra)
+                && st_a.p1_em_dia
+                && st_b.p1_em_dia
+        },
+        "atelier e mitra sincronizarem documentos em B e listarem weltall e stier em em_dispositivos",
+    )
+    .await;
+
+    // 4. B publica `MDB` -> A enxerga `MDB` sem criar pasta até A pedir -> A ativa `MDB` -> doc sincroniza
+    let pub_mdb = no_b
+        .gerente
+        .publicar_bancada_local(&banc_mdb_b.caminho)
+        .unwrap();
+    assert!(pub_mdb.na_rede && pub_mdb.presente_local && pub_mdb.sincronizando);
+
+    aguardar_ate(
+        Duration::from_secs(10),
+        || {
+            let st_a = no_a.gerente.estado_atual().unwrap();
+            st_a.bancadas_rede
+                .iter()
+                .find(|b| b.bancada_id == bid_mdb)
+                .is_some_and(|b| {
+                    b.na_rede
+                        && !b.presente_local
+                        && !b.sincronizando
+                        && b.em_dispositivos.iter().any(|n| n == "stier")
+                        && !b.em_dispositivos.iter().any(|n| n == "weltall")
+                })
+        },
+        "A enxergar MDB publicada por B sem baixar automaticamente",
+    )
+    .await;
+    assert!(
+        no_a.caminho_bancada("MDB").is_none(),
+        "A não deve criar pasta local de MDB antes de ativar"
+    );
+    assert!(
+        !no_a.tmp.path().join("bancadas/mdb").exists(),
+        "pasta mdb não pode existir em disco no A antes de ativar"
+    );
+
+    no_a.gerente
+        .alterar_sincronizacao_bancada(&bid_mdb, true, false)
+        .unwrap();
+    let caminho_mdb_a = no_a
+        .caminho_bancada("MDB")
+        .expect("pasta MDB deveria ter sido criada em A ao ativar");
+
+    aguardar_ate(
+        Duration::from_secs(10),
+        || {
+            let conn_mdb_a = no_a.abrir_banco(&caminho_mdb_a);
+            let tem_mdb = db::listar_itens(&conn_mdb_a, &Filtro::default())
+                .unwrap()
+                .iter()
+                .any(|i| i.titulo == "Doc Exclusivo MDB B");
+            let st_a = no_a.gerente.estado_atual().unwrap();
+            let st_b = no_b.gerente.estado_atual().unwrap();
+            tem_mdb && st_a.p1_em_dia && st_b.p1_em_dia
+        },
+        "documento de MDB sincronizar em A após ativação",
+    )
+    .await;
+
+    // 5. B para e limpa `mitra` localmente (`remover_local = true`):
+    //    pasta removida do disco e de config.toml de B; A 100% intacta (zero tombstone!);
+    //    novo ciclo de CatalogoSync + edição em `mitra` no A NÃO recriam `mitra` em B.
+    let pasta_mitra_b = PathBuf::from(&caminho_mitra_b);
+    assert!(pasta_mitra_b.exists());
+
+    no_b.gerente
+        .alterar_sincronizacao_bancada(&bid_mitra, false, true)
+        .unwrap();
+
+    assert!(
+        !pasta_mitra_b.exists(),
+        "pasta local de mitra deve ser removida do disco em B"
+    );
+    assert!(
+        no_b.caminho_bancada("mitra").is_none(),
+        "mitra deve sair da config em memória de B"
+    );
+    let cfg_disco_b = bancada::carregar_de(&no_b.tmp.path().join("config.toml")).unwrap();
+    assert!(
+        !cfg_disco_b
+            .bancadas
+            .iter()
+            .any(|b| b.nome == "mitra" || bancada::mesmo_caminho(&b.caminho, &caminho_mitra_b)),
+        "mitra deve sair de config.toml em disco de B"
+    );
+
+    // Em A, `mitra` continua 100% intacta no catálogo e com seus documentos locais (zero tombstone)
+    {
+        let cat_a = CatalogoDono::abrir(&no_a.gerente.caminho_catalogo()).unwrap();
+        assert!(
+            cat_a
+                .listar_bancadas()
+                .unwrap()
+                .iter()
+                .any(|b| b.bancada_id == bid_mitra),
+            "mitra deve permanecer no catálogo da rede em A (zero tombstone)"
+        );
+        let conn_mi_a = no_a.abrir_banco(&banc_mitra_a.caminho);
+        let titulos_a: Vec<String> = db::listar_itens(&conn_mi_a, &Filtro::default())
+            .unwrap()
+            .into_iter()
+            .map(|i| i.titulo)
+            .collect();
+        assert!(titulos_a.iter().any(|t| t == "Doc Base Mitra A"));
+        assert!(titulos_a.iter().any(|t| t == "Doc Publicado Mitra A"));
+    }
+
+    // Novo ciclo de CatalogoSync + nova edição em `mitra` no A
+    {
+        let conn_mi_a = no_a.abrir_banco(&banc_mitra_a.caminho);
+        db::criar_item(
+            &conn_mi_a,
+            &json!({ "titulo": "Doc Mitra Pos-Limpeza A", "corpo": "Apenas em A" }),
+        )
+        .unwrap();
+    }
+    no_a.gerente.notificar_bancada_suja(&bid_mitra);
+    no_a.gerente.sincronizar_agora().await.unwrap();
+    no_b.gerente.sincronizar_agora().await.unwrap();
+
+    aguardar_ate(
+        Duration::from_secs(10),
+        || {
+            let st_a = no_a.gerente.estado_atual().unwrap();
+            let st_b = no_b.gerente.estado_atual().unwrap();
+            let mi_a_sem_b = st_a
+                .bancadas_rede
+                .iter()
+                .find(|b| b.bancada_id == bid_mitra)
+                .is_some_and(|b| {
+                    b.em_dispositivos.iter().any(|n| n == "weltall")
+                        && !b.em_dispositivos.iter().any(|n| n == "stier")
+                });
+            let mi_b_ok = st_b
+                .bancadas_rede
+                .iter()
+                .find(|b| b.bancada_id == bid_mitra)
+                .is_some_and(|b| {
+                    b.na_rede
+                        && !b.presente_local
+                        && !b.sincronizando
+                        && b.em_dispositivos.iter().any(|n| n == "weltall")
+                        && !b.em_dispositivos.iter().any(|n| n == "stier")
+                });
+            mi_a_sem_b && mi_b_ok && st_a.p1_em_dia && st_b.p1_em_dia
+        },
+        "após limpar mitra em B + CatalogoSync + edição em A, presença convergir sem stier e p1_em_dia=true",
+    )
+    .await;
+
+    // Aguarda um breve intervalo extra para garantir que nada assíncrono recrie `mitra` em B
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        !pasta_mitra_b.exists() && no_b.caminho_bancada("mitra").is_none(),
+        "B não pode recriar mitra após novo CatalogoSync e nova edição em A"
+    );
+    {
+        let conn_mi_a = no_a.abrir_banco(&banc_mitra_a.caminho);
+        let titulos_a: Vec<String> = db::listar_itens(&conn_mi_a, &Filtro::default())
+            .unwrap()
+            .into_iter()
+            .map(|i| i.titulo)
+            .collect();
+        assert!(titulos_a.iter().any(|t| t == "Doc Base Mitra A"));
+        assert!(titulos_a.iter().any(|t| t == "Doc Publicado Mitra A"));
+        assert!(titulos_a.iter().any(|t| t == "Doc Mitra Pos-Limpeza A"));
+    }
+
+    // 6. Criar nova bancada local em A enquanto `bancadas_sincronizadas.is_some()` nasce local/fora da rede
+    assert!(
+        no_a.cfg
+            .read()
+            .unwrap()
+            .preferencias
+            .rede
+            .bancadas_sincronizadas
+            .is_some()
+    );
+    let (banc_nova_a, bid_nova_a) = criar_bancada_com_item(
+        no_a.tmp.path(),
+        "NovaLocalA",
+        "nova-local-a",
+        "Doc Privado NovaLocalA",
+    );
+    {
+        no_a.cfg.write().unwrap().bancadas.push(banc_nova_a.clone());
+    }
+    no_a.gerente
+        .notificar_bancada_criada_na_rede(&banc_nova_a.caminho);
+    no_a.gerente.sincronizar_agora().await.unwrap();
+    no_b.gerente.sincronizar_agora().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    {
+        let st_a = no_a.gerente.estado_atual().unwrap();
+        let nova_a = st_a
+            .bancadas_rede
+            .iter()
+            .find(|b| b.bancada_id == bid_nova_a)
+            .expect("NovaLocalA deve aparecer em bancadas_rede de A");
+        assert!(!nova_a.na_rede, "nova bancada em modo seletivo nasce fora da rede");
+        assert!(nova_a.presente_local);
+        assert!(!nova_a.sincronizando);
+
+        let st_b = no_b.gerente.estado_atual().unwrap();
+        assert!(
+            !st_b.bancadas_rede.iter().any(|b| b.bancada_id == bid_nova_a),
+            "nova bancada local de A não pode subir para B até ser publicada explicitamente"
+        );
+    }
+
+    // Publicando explicitamente `NovaLocalA` em A, ela sobe para a rede e passa a ser visível em B (ainda sem baixar)
+    let pub_nova = no_a
+        .gerente
+        .publicar_bancada_local(&banc_nova_a.caminho)
+        .unwrap();
+    assert!(pub_nova.na_rede && pub_nova.sincronizando);
+
+    aguardar_ate(
+        Duration::from_secs(10),
+        || {
+            let st_b = no_b.gerente.estado_atual().unwrap();
+            st_b.bancadas_rede
+                .iter()
+                .find(|b| b.bancada_id == bid_nova_a)
+                .is_some_and(|b| {
+                    b.na_rede
+                        && !b.presente_local
+                        && !b.sincronizando
+                        && b.em_dispositivos.iter().any(|n| n == "weltall")
+                })
+        },
+        "NovaLocalA aparecer em B após publicação explícita em A",
+    )
+    .await;
+
+    no_b.gerente.pausar_rede().await.unwrap();
+    no_a.gerente.pausar_rede().await.unwrap();
+}
+
+// ---------- Selective Sync E2E — Cenário 2 ----------
+
+#[tokio::test]
+async fn e2e_selective_sync_bancada_invisivel_em_3_nos_nao_afeta_outros_pares() {
+    let mut no_a = NoTeste::novo("selsync2-a", Vec::new());
+    definir_nome_device(no_a.tmp.path(), "NoA");
+    let (banc_projx_a, bid_projx) = criar_bancada_com_item(
+        no_a.tmp.path(),
+        "ProjetoX",
+        "projetox",
+        "Doc Inicial ProjetoX",
+    );
+    {
+        let mut cfg = no_a.cfg.write().unwrap();
+        cfg.bancadas.push(banc_projx_a.clone());
+        cfg.ativa = Some(banc_projx_a.caminho.clone());
+    }
+
+    let no_b = NoTeste::novo("selsync2-b", Vec::new());
+    definir_nome_device(no_b.tmp.path(), "NoB");
+    let no_c = NoTeste::novo("selsync2-c", Vec::new());
+    definir_nome_device(no_c.tmp.path(), "NoC");
+
+    no_a.gerente
+        .criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+        .await
+        .unwrap();
+
+    // Pareia B e C em A como `Par`es (todos os 3 sincronizando `ProjetoX`)
+    let _ = parear_por_qr_com_opcoes(
+        &mut no_a,
+        &no_b,
+        PapelDispositivo::Par,
+        Vec::new(),
+        "NoB",
+        None,
+    )
+    .await;
+    let _ = parear_por_qr_com_opcoes(
+        &mut no_a,
+        &no_c,
+        PapelDispositivo::Par,
+        Vec::new(),
+        "NoC",
+        None,
+    )
+    .await;
+
+    // Malha completa entre os 3 pares: B <-> A, C <-> A e B <-> C
+    no_b.gerente
+        .conectar_e_registrar_par(no_a.addr(), CanalTransporte::Urgente)
+        .await
+        .unwrap();
+    no_c.gerente
+        .conectar_e_registrar_par(no_a.addr(), CanalTransporte::Urgente)
+        .await
+        .unwrap();
+    aguardar_ate(
+        Duration::from_secs(10),
+        || {
+            no_b.gerente
+                .estado_atual()
+                .map(|s| s.dispositivos.len() >= 3)
+                .unwrap_or(false)
+        },
+        "B receber delegação de C no log assinado via A",
+    )
+    .await;
+    no_b.gerente
+        .conectar_e_registrar_par(no_c.addr(), CanalTransporte::Urgente)
+        .await
+        .unwrap();
+
+    aguardar_ate(
+        Duration::from_secs(10),
+        || {
+            no_b.caminho_bancada("ProjetoX").is_some() && no_c.caminho_bancada("ProjetoX").is_some()
+        },
+        "ProjetoX conciliada localmente em B e C",
+    )
+    .await;
+    let caminho_projx_b = no_b.caminho_bancada("ProjetoX").unwrap();
+    let caminho_projx_c = no_c.caminho_bancada("ProjetoX").unwrap();
+
+    aguardar_ate(
+        Duration::from_secs(10),
+        || {
+            let conn_b = no_b.abrir_banco(&caminho_projx_b);
+            let conn_c = no_c.abrir_banco(&caminho_projx_c);
+            let tem_b = db::listar_itens(&conn_b, &Filtro::default())
+                .unwrap()
+                .iter()
+                .any(|i| i.titulo == "Doc Inicial ProjetoX");
+            let tem_c = db::listar_itens(&conn_c, &Filtro::default())
+                .unwrap()
+                .iter()
+                .any(|i| i.titulo == "Doc Inicial ProjetoX");
+
+            let st_a = no_a.gerente.estado_atual().unwrap();
+            let st_b = no_b.gerente.estado_atual().unwrap();
+            let st_c = no_c.gerente.estado_atual().unwrap();
+            let tem_todos = |st: &atelier_core::rede::gerente::EstadoRedeUi| {
+                st.bancadas_rede
+                    .iter()
+                    .find(|b| b.bancada_id == bid_projx)
+                    .is_some_and(|b| {
+                        b.em_dispositivos.iter().any(|n| n == "NoA")
+                            && b.em_dispositivos.iter().any(|n| n == "NoB")
+                            && b.em_dispositivos.iter().any(|n| n == "NoC")
+                    })
+            };
+
+            tem_b
+                && tem_c
+                && tem_todos(&st_a)
+                && tem_todos(&st_b)
+                && tem_todos(&st_c)
+                && st_a.p1_em_dia
+                && st_b.p1_em_dia
+                && st_c.p1_em_dia
+        },
+        "todos os 3 nós convergidos com ProjetoX e listando NoA, NoB e NoC em em_dispositivos",
+    )
+    .await;
+
+    // A marca `ProjetoX` como Invisível (`definir_bancada_oculta(projeto_x_id, true)`)
+    let st_a_apos_ocultar = no_a
+        .gerente
+        .definir_bancada_oculta(&bid_projx, true)
+        .unwrap();
+    {
+        let px_a = st_a_apos_ocultar
+            .bancadas_rede
+            .iter()
+            .find(|b| b.bancada_id == bid_projx)
+            .expect("ProjetoX deve continuar listada em bancadas_rede de A");
+        assert!(px_a.oculta_local, "ProjetoX deve ficar oculta_local=true em A");
+        assert!(!px_a.sincronizando, "ProjetoX deve ficar sincronizando=false em A");
+        assert!(px_a.presente_local, "arquivos locais de ProjetoX devem permanecer em A");
+        assert!(
+            Path::new(&banc_projx_a.caminho).exists(),
+            "pasta local de ProjetoX em A deve permanecer intacta"
+        );
+    }
+
+    // Em B e C, `em_dispositivos` de `ProjetoX` deixa de listar A
+    aguardar_ate(
+        Duration::from_secs(10),
+        || {
+            let st_b = no_b.gerente.estado_atual().unwrap();
+            let st_c = no_c.gerente.estado_atual().unwrap();
+            let sem_a = |st: &atelier_core::rede::gerente::EstadoRedeUi| {
+                st.bancadas_rede
+                    .iter()
+                    .find(|b| b.bancada_id == bid_projx)
+                    .is_some_and(|b| {
+                        !b.em_dispositivos.iter().any(|n| n == "NoA")
+                            && b.em_dispositivos.iter().any(|n| n == "NoB")
+                            && b.em_dispositivos.iter().any(|n| n == "NoC")
+                    })
+            };
+            sem_a(&st_b) && sem_a(&st_c)
+        },
+        "B e C deixarem de listar NoA em em_dispositivos de ProjetoX",
+    )
+    .await;
+
+    // Edição local feita em A NÃO propaga para B nem C
+    {
+        let conn_a = no_a.abrir_banco(&banc_projx_a.caminho);
+        db::criar_item(
+            &conn_a,
+            &json!({ "titulo": "Doc Secreto Local A", "corpo": "Nunca sai de A" }),
+        )
+        .unwrap();
+    }
+    no_a.gerente.notificar_bancada_suja(&bid_projx);
+    no_a.gerente.sincronizar_agora().await.unwrap();
+
+    // Edições feitas em B e C sincronizam normalmente entre B <-> C, mas NÃO chegam em A
+    {
+        let conn_b = no_b.abrir_banco(&caminho_projx_b);
+        db::criar_item(
+            &conn_b,
+            &json!({ "titulo": "Doc Editado em B", "corpo": "B para C" }),
+        )
+        .unwrap();
+    }
+    no_b.gerente.notificar_bancada_suja(&bid_projx);
+
+    {
+        let conn_c = no_c.abrir_banco(&caminho_projx_c);
+        db::criar_item(
+            &conn_c,
+            &json!({ "titulo": "Doc Editado em C", "corpo": "C para B" }),
+        )
+        .unwrap();
+    }
+    no_c.gerente.notificar_bancada_suja(&bid_projx);
+
+    aguardar_ate(
+        Duration::from_secs(10),
+        || {
+            let conn_b = no_b.abrir_banco(&caminho_projx_b);
+            let conn_c = no_c.abrir_banco(&caminho_projx_c);
+            let titulos_b: Vec<String> = db::listar_itens(&conn_b, &Filtro::default())
+                .unwrap()
+                .into_iter()
+                .map(|i| i.titulo)
+                .collect();
+            let titulos_c: Vec<String> = db::listar_itens(&conn_c, &Filtro::default())
+                .unwrap()
+                .into_iter()
+                .map(|i| i.titulo)
+                .collect();
+            let st_b = no_b.gerente.estado_atual().unwrap();
+            let st_c = no_c.gerente.estado_atual().unwrap();
+
+            titulos_b.iter().any(|t| t == "Doc Editado em B")
+                && titulos_b.iter().any(|t| t == "Doc Editado em C")
+                && titulos_c.iter().any(|t| t == "Doc Editado em B")
+                && titulos_c.iter().any(|t| t == "Doc Editado em C")
+                && st_b.p1_em_dia
+                && st_c.p1_em_dia
+        },
+        "B <-> C continuarem sincronizando novas edições em ProjetoX com p1_em_dia=true",
+    )
+    .await;
+
+    // Aguarda um pouco e força sincronização explícita para garantir isolamento total de A
+    no_a.gerente.sincronizar_agora().await.unwrap();
+    no_b.gerente.sincronizar_agora().await.unwrap();
+    no_c.gerente.sincronizar_agora().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // Valida isolamento final em A, B e C
+    {
+        let conn_a = no_a.abrir_banco(&banc_projx_a.caminho);
+        let titulos_a: Vec<String> = db::listar_itens(&conn_a, &Filtro::default())
+            .unwrap()
+            .into_iter()
+            .map(|i| i.titulo)
+            .collect();
+        assert!(
+            titulos_a.iter().any(|t| t == "Doc Inicial ProjetoX"),
+            "A deve preservar documento original de ProjetoX"
+        );
+        assert!(
+            titulos_a.iter().any(|t| t == "Doc Secreto Local A"),
+            "A deve preservar sua edição local em ProjetoX"
+        );
+        assert!(
+            !titulos_a.iter().any(|t| t == "Doc Editado em B"),
+            "edição de B não pode chegar em A com ProjetoX oculta"
+        );
+        assert!(
+            !titulos_a.iter().any(|t| t == "Doc Editado em C"),
+            "edição de C não pode chegar em A com ProjetoX oculta"
+        );
+
+        let conn_b = no_b.abrir_banco(&caminho_projx_b);
+        let titulos_b: Vec<String> = db::listar_itens(&conn_b, &Filtro::default())
+            .unwrap()
+            .into_iter()
+            .map(|i| i.titulo)
+            .collect();
+        assert!(
+            !titulos_b.iter().any(|t| t == "Doc Secreto Local A"),
+            "edição local de A não pode propagar para B"
+        );
+
+        let conn_c = no_c.abrir_banco(&caminho_projx_c);
+        let titulos_c: Vec<String> = db::listar_itens(&conn_c, &Filtro::default())
+            .unwrap()
+            .into_iter()
+            .map(|i| i.titulo)
+            .collect();
+        assert!(
+            !titulos_c.iter().any(|t| t == "Doc Secreto Local A"),
+            "edição local de A não pode propagar para C"
+        );
+
+        let st_a = no_a.gerente.estado_atual().unwrap();
+        let px_a = st_a
+            .bancadas_rede
+            .iter()
+            .find(|b| b.bancada_id == bid_projx)
+            .unwrap();
+        assert!(px_a.oculta_local && !px_a.sincronizando && px_a.presente_local);
+
+        let st_b = no_b.gerente.estado_atual().unwrap();
+        let st_c = no_c.gerente.estado_atual().unwrap();
+        assert!(st_b.p1_em_dia);
+        assert!(st_c.p1_em_dia);
+        for (rotulo, st) in [("B", &st_b), ("C", &st_c)] {
+            let px = st
+                .bancadas_rede
+                .iter()
+                .find(|b| b.bancada_id == bid_projx)
+                .unwrap();
+            assert!(
+                !px.em_dispositivos.iter().any(|n| n == "NoA"),
+                "em {rotulo}, em_dispositivos não deve listar NoA: {:?}",
+                px.em_dispositivos
+            );
+            assert!(px.em_dispositivos.iter().any(|n| n == "NoB"));
+            assert!(px.em_dispositivos.iter().any(|n| n == "NoC"));
+        }
+    }
+
+    no_c.gerente.pausar_rede().await.unwrap();
+    no_b.gerente.pausar_rede().await.unwrap();
+    no_a.gerente.pausar_rede().await.unwrap();
+}

@@ -673,6 +673,7 @@ pub fn etapa(pasta: &Path, f: &Filtro, etapa: &str, grao: &str) -> Res<Value> {
 }
 
 /// O que mais acontecia enquanto um caso rodava (de 1 s antes a 1 s depois), e a memória e a CPU daquela hora.
+/// `inicio` é o `quando` gravado por `Evento::duracao`, que já desconta a duração do horário de término.
 pub fn caso(pasta: &Path, inicio: i64, duracao_ms: f64) -> Res<Value> {
     let fim = inicio.saturating_add(duracao_ms as i64);
     let rec_de = inicio.saturating_sub(60_000);
@@ -764,4 +765,42 @@ pub fn caso(pasta: &Path, inicio: i64, duracao_ms: f64) -> Res<Value> {
         "junto": junto.into_iter().map(CasoItem::em_json).collect::<Vec<_>>(),
         "recursos": rec_map,
     }))
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+    use crate::telemetria::Evento;
+
+    #[test]
+    fn caso_busca_atividade_simultanea_e_recursos_perto_do_termino() {
+        let pasta = std::env::temp_dir().join(format!("atelier-teste-janela-caso-{}", std::process::id()));
+        std::fs::create_dir(&pasta).unwrap();
+        let fim = 1_800_000_000_000;
+        let principal = Evento::duracao(fim, "caso", 5000.0, None);
+        let inicio = principal.quando;
+        let eventos = vec![
+            principal,
+            Evento::duracao(fim - 3000, "durante", 200.0, None),
+            Evento::duracao(fim + 3200, "depois", 200.0, None),
+            Evento::duracao(fim + 4000, "atravessa", 12000.0, None),
+            Evento::valor(inicio, "recurso.memoria", 100.0),
+            Evento::valor(fim, "recurso.memoria", 200.0),
+            Evento::valor(fim + 5000, "recurso.memoria", 300.0),
+            Evento::valor(fim, "recurso.cpu", 25.0),
+        ];
+
+        let resultado = arquivos::gravar(&pasta, "0.4.8", "maquina-a", eventos)
+            .map_err(|(_, erro)| erro)
+            .and_then(|()| caso(&pasta, inicio, 5000.0));
+        std::fs::remove_dir_all(&pasta).unwrap();
+
+        let volta = resultado.unwrap();
+        assert_eq!(inicio, fim - 5000);
+        let etapas: Vec<_> = volta["junto"].as_array().unwrap().iter()
+            .map(|evento| evento["etapa"].as_str().unwrap())
+            .collect();
+        assert_eq!(etapas, ["atravessa", "caso", "durante"]);
+        assert_eq!(volta["recursos"], json!({ "memoria": 200.0, "cpu": 25.0 }));
+    }
 }

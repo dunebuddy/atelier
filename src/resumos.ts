@@ -2,6 +2,7 @@
 // cada item ligado sem carregar item por item.
 import { useEffect, useState } from "react";
 import { api, Resumo } from "./api";
+import { ouvirDados } from "./dados";
 
 const cache = new Map<string, Resumo | null>();
 const ouvintes = new Set<() => void>();
@@ -19,8 +20,9 @@ function buscar() {
     .catch(() => lista.forEach((c) => cache.delete(c)));
 }
 
-// o título de um item pode mudar: ao voltar para a janela, esquece o que sabia
-window.addEventListener("focus", () => {
+// o título de um item pode mudar: ao voltar para a janela ou quando o banco muda, esquece o que sabia. Com o agente
+// gravando (um "mudou" por segundo) isso é no máximo a cada ~1,5 s e nunca com a janela escondida.
+ouvirDados(() => {
   cache.clear();
   ouvintes.forEach((f) => f());
 });

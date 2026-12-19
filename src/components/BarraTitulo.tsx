@@ -109,11 +109,10 @@ export function BarraTitulo({
         </nav>
       </div>
 
-      <button ref={ancoraNovo} className="bt-busca" onClick={() => setBuscando(true)}>
-        <Search size={14} /> <span>Buscar ou ir para…</span> <kbd>{combinacao("busca").replace(/\+/g, " ")}</kbd>
-      </button>
-
       <div className="bt-dir" data-tauri-drag-region>
+        <button ref={ancoraNovo} className="bt-busca" onClick={() => setBuscando(true)}>
+          <Search size={14} /> <span>Buscar ou ir para…</span> <kbd>{combinacao("busca").replace(/\+/g, " ")}</kbd>
+        </button>
         {aoApagarItem && (
           <button
             className={`bt-btn${apagando ? " perigo" : ""}`}

@@ -254,7 +254,7 @@ async function reqStreamAgente(caminho: string, aoProgresso?: (msg: string) => v
 }
 
 export const apiConversa = {
-  listar: (item: number | null, arvore = true) => req<Resumo[]>("GET", `/conversas?${item != null ? `item=${item}&` : ""}arvore=${arvore ? 1 : 0}`),
+  listar: (item: number | null, arvore = true, arquivadas = false) => req<Resumo[]>("GET", `/conversas?${item != null ? `item=${item}&` : ""}arvore=${arvore ? 1 : 0}${arquivadas ? "&arquivadas=1" : ""}`),
   criar: (item_id: number | null, agente: string) => req<{ id: number }>("POST", "/conversas", { item_id, agente }),
   mudar: (id: number, d: Partial<{ titulo: string; arquivada: boolean; yolo: boolean; item_id: number | null }>) => req("PATCH", `/conversas/${id}`, d),
   /** tira o agente da memória agora, mesmo trabalhando (a conversa fica) */
@@ -304,16 +304,104 @@ export async function novaConversa(item: number | null, agente: string, nova = t
 
 // ---------- ligação ao vivo ----------
 
-function useConversa(id: number) {
+/** Intervalo mínimo entre flushes de streaming (`ev`) com a conversa visível (~15 fps de texto). */
+const FLUSH_STREAM_VISIVEL_MS = 64;
+/** Intervalo de flush de streaming (`ev`) com a conversa oculta ou o app minimizado. */
+const FLUSH_STREAM_OCULTO_MS = 1000;
+
+/** Eventos que precisam aparecer na hora, sem esperar o próximo lote de streaming. */
+function eventoCritico(ev: Ev | undefined): boolean {
+  if (!ev) return false;
+  switch (ev.tipo) {
+    case "usuario":
+    case "pergunta":
+    case "permissao":
+    case "formulario":
+    case "mcp_login":
+    case "aviso":
+    case "troca":
+    case "chamado":
+      return true;
+    default:
+      return false;
+  }
+}
+
+function useConversa(id: number, visivel: boolean) {
   const [meta, setMeta] = useState<Meta | null>(null);
   const [eventos, setEventos] = useState<Ev[]>([]);
   const [conectado, setConectado] = useState(false);
   const [apagada, setApagada] = useState(false);
   const ws = useRef<WebSocket | null>(null);
   const ouvintes = useRef(new Set<(d: AvisoWs) => void>());
-  const naAba = useContext(VisivelContext);
-  const aVista = useRef(naAba);
-  aVista.current = naAba;
+  const aVista = useRef(visivel);
+  aVista.current = visivel;
+
+  // Coalescing de mensagens `ev`: acumula por índice e aplica em lote (64 ms + rAF visível; 1000 ms oculta).
+  const pendentesRef = useRef<Map<number, Ev>>(new Map());
+  const timerFlushRef = useRef<number | null>(null);
+  const rafFlushRef = useRef<number | null>(null);
+  const ultimoFlushRef = useRef(0);
+
+  const cancelarFlush = useCallback(() => {
+    if (timerFlushRef.current != null) {
+      clearTimeout(timerFlushRef.current);
+      timerFlushRef.current = null;
+    }
+    if (rafFlushRef.current != null) {
+      cancelAnimationFrame(rafFlushRef.current);
+      rafFlushRef.current = null;
+    }
+  }, []);
+
+  const flushEventos = useCallback(() => {
+    cancelarFlush();
+    const lote = pendentesRef.current;
+    if (lote.size === 0) return;
+    pendentesRef.current = new Map();
+    ultimoFlushRef.current = performance.now();
+    setEventos((l) => {
+      const n = l.slice();
+      lote.forEach((ev, idx) => { n[idx] = ev; });
+      return n;
+    });
+  }, [cancelarFlush]);
+
+  const agendarFlush = useCallback(() => {
+    if (timerFlushRef.current != null || rafFlushRef.current != null) return;
+    if (!aVista.current || document.hidden) {
+      timerFlushRef.current = window.setTimeout(() => {
+        timerFlushRef.current = null;
+        flushEventos();
+      }, FLUSH_STREAM_OCULTO_MS);
+      return;
+    }
+    const falta = Math.max(0, FLUSH_STREAM_VISIVEL_MS - (performance.now() - ultimoFlushRef.current));
+    if (falta === 0) {
+      rafFlushRef.current = requestAnimationFrame(() => {
+        rafFlushRef.current = null;
+        flushEventos();
+      });
+    } else {
+      timerFlushRef.current = window.setTimeout(() => {
+        timerFlushRef.current = null;
+        if (aVista.current && !document.hidden) {
+          rafFlushRef.current = requestAnimationFrame(() => {
+            rafFlushRef.current = null;
+            flushEventos();
+          });
+        } else {
+          flushEventos();
+        }
+      }, falta);
+    }
+  }, [flushEventos]);
+
+  // Ao voltar a ficar visível (troca de aba/workspace ou volta do app), drena na hora o que acumulou oculto.
+  useEffect(() => {
+    if (visivel && pendentesRef.current.size > 0) flushEventos();
+  }, [visivel, flushEventos]);
+
   useEffect(() => {
     let vivo = true;
     let espera = 500;
@@ -328,15 +416,50 @@ function useConversa(id: number) {
       s.onmessage = (m) => {
         const d = JSON.parse(m.data);
         switch (d.op) {
-          case "tudo": setEventos(d.eventos); setMeta(d); medir(`eventos=${d.eventos.length}`); break;
-          case "ev": setEventos((l) => { const n = l.slice(); n[d.i] = d.ev; return n; }); break;
-          case "meta": setMeta(d); break;
-          case "equipe": setMeta((m) => (m ? { ...m, equipe: d.equipe } : m)); break;
-          case "pendencias": setMeta((m) => (m ? { ...m, pendencias: d.pendencias } : m)); break;
-          case "atrasou": s.close(); break;
-          case "apagada": setApagada(true); vivo = false; s.close(); break;
+          case "tudo":
+            cancelarFlush();
+            pendentesRef.current.clear();
+            ultimoFlushRef.current = performance.now();
+            setEventos(d.eventos);
+            setMeta(d);
+            medir(`eventos=${d.eventos.length}`);
+            break;
+          case "ev":
+            pendentesRef.current.set(d.i, d.ev);
+            if (eventoCritico(d.ev)) flushEventos();
+            else agendarFlush();
+            break;
+          case "meta":
+            if (!d.trabalhando && pendentesRef.current.size > 0) flushEventos();
+            setMeta(d);
+            break;
+          case "equipe":
+            setMeta((m) => (m ? { ...m, equipe: d.equipe } : m));
+            break;
+          case "pendencias":
+            if (pendentesRef.current.size > 0) flushEventos();
+            setMeta((m) => (m ? { ...m, pendencias: d.pendencias } : m));
+            break;
+          case "erro":
+            flushEventos();
+            break;
+          case "atrasou":
+            cancelarFlush();
+            pendentesRef.current.clear();
+            s.close();
+            break;
+          case "apagada":
+            cancelarFlush();
+            pendentesRef.current.clear();
+            setApagada(true);
+            vivo = false;
+            s.close();
+            break;
         }
-        if (d.op === "fim" || d.op === "editar_da_fila") ouvintes.current.forEach((f) => f(d));
+        if (d.op === "fim" || d.op === "editar_da_fila") {
+          flushEventos();
+          ouvintes.current.forEach((f) => f(d));
+        }
       };
       s.onclose = () => {
         setConectado(false);
@@ -346,8 +469,14 @@ function useConversa(id: number) {
       };
     };
     ligar();
-    return () => { vivo = false; clearTimeout(timer); ws.current?.close(); };
-  }, [id]);
+    return () => {
+      vivo = false;
+      clearTimeout(timer);
+      cancelarFlush();
+      pendentesRef.current.clear();
+      ws.current?.close();
+    };
+  }, [id, cancelarFlush, flushEventos, agendarFlush]);
   const mandar = useCallback((d: Record<string, unknown>, calado = false) => {
     if (ws.current?.readyState === WebSocket.OPEN) ws.current.send(JSON.stringify(d));
     else if (!calado) avisar("A conversa está reconectando; tente de novo em um instante.");
@@ -896,7 +1025,7 @@ function iconeDa(e: Ev) {
   return ({ read: FileText, edit: Pencil, delete: Trash2, move: ArrowRight, search: Search, execute: SquareTerminal, think: Brain, fetch: Globe } as Record<string, typeof Wrench>)[e.kind ?? ""] ?? Wrench;
 }
 
-function ItemFerramenta({ e, i, cwd }: { e: Ev; i: number; cwd: string | null }) {
+const ItemFerramenta = memo(function ItemFerramenta({ e, i, cwd }: { e: Ev; i: number; cwd: string | null }) {
   const pedido = useContext(Pedido);
   const [aberto, setAberto] = useState(false);
   const [destacado, setDestacado] = useState(false);
@@ -944,7 +1073,7 @@ function ItemFerramenta({ e, i, cwd }: { e: Ev; i: number; cwd: string | null })
       {aberto && !diffs.length && trecho("saida")}
     </div>
   );
-}
+});
 
 /** Os arquivos que o agente mudou nos eventos [desde, ate) e que ainda não foram desfeitos. `volta`: só os que dá para
  *  desfazer (o que mudou por comando não dá: pode ter mudança sua no meio). */
@@ -1066,8 +1195,20 @@ async function ramoAte(id: number, i: number) {
   }
 }
 
+function listaItensIgual(a: { e: Ev; i: number }[], b: { e: Ev; i: number }[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let k = 0; k < a.length; k++) {
+    if (a[k].i !== b[k].i || a[k].e !== b[k].e) return false;
+  }
+  return true;
+}
+
+const SEM_FILHOS: { e: Ev; i: number }[] = [];
+const SEM_STRINGS: string[] = [];
+
 /** Muitas ferramentas seguidas viram "N passos" recolhidos (abre se a lista de arquivos pedir um diff de dentro). */
-function Passos({ itens, cwd, ativo }: { itens: { e: Ev; i: number }[]; cwd: string | null; ativo: boolean }) {
+const Passos = memo(function Passos({ itens, cwd, ativo }: { itens: { e: Ev; i: number }[]; cwd: string | null; ativo: boolean }) {
   const pedido = useContext(Pedido);
   const [aberto, setAberto] = useState(false);
   const dentro = pedido != null && itens.some((x) => x.i === pedido.evento);
@@ -1086,13 +1227,13 @@ function Passos({ itens, cwd, ativo }: { itens: { e: Ev; i: number }[]; cwd: str
       <ChevronRight size={13} /> {itens.length} passos <span className="cv-fraco">· {tituloCurto(ultimo.titulo || "", cwd)}</span>
     </button>
   );
-}
+}, (prev, next) => prev.cwd === next.cwd && prev.ativo === next.ativo && listaItensIgual(prev.itens, next.itens));
 
 const tempo = (ms?: number) => (ms == null ? "" : ms < 60_000 ? `${Math.max(1, Math.round(ms / 1000))} s` : `${Math.floor(ms / 60_000)} min ${Math.round((ms % 60_000) / 1000)} s`);
 const ESTADO_SUB: Record<Sub["estado"], string> = { rodando: "trabalhando", feito: "terminou", erro: "falhou", parado: "parado" };
 
 /** Um subagente: o que pediram a ele, os passos dele (quando o agente conta) e o resultado. */
-function Subagente({ e, i, filhos, cwd }: { e: Ev; i: number; filhos: { e: Ev; i: number }[]; cwd: string | null }) {
+const Subagente = memo(function Subagente({ e, i, filhos, cwd }: { e: Ev; i: number; filhos: { e: Ev; i: number }[]; cwd: string | null }) {
   const s = e.sub!;
   const pedido = useContext(Pedido);
   const [aberto, setAberto] = useState(false);
@@ -1145,7 +1286,7 @@ function Subagente({ e, i, filhos, cwd }: { e: Ev; i: number; filhos: { e: Ev; i
       )}
     </div>
   );
-}
+}, (prev, next) => prev.e === next.e && prev.i === next.i && prev.cwd === next.cwd && listaItensIgual(prev.filhos, next.filhos));
 
 function Pensamento({ e }: { e: Ev }) {
   const [aberto, setAberto] = useState(false);
@@ -1302,7 +1443,7 @@ function ReferenciasNoBalao({ lista }: { lista: Referencia[] }) {
   );
 }
 
-function MsgUsuario({ e, i, reusar, mandar, eventos }: { e: Ev; i: number; reusar: (t: string) => void; mandar: (d: Record<string, unknown>) => void; eventos: Ev[] }) {
+function MsgUsuario({ e, i, reusar, mandar, eventosRef }: { e: Ev; i: number; reusar: (t: string) => void; mandar: (d: Record<string, unknown>) => void; eventosRef: React.RefObject<Ev[]> }) {
   const refAcoes = useContext(ReferenciaContext);
   const raiz = useRef<HTMLDivElement>(null);
   const [editando, setEditando] = useState<string | null>(null);
@@ -1315,6 +1456,7 @@ function MsgUsuario({ e, i, reusar, mandar, eventos }: { e: Ev; i: number; reusa
   const reenviar = async () => {
     const t = editando?.trim();
     if (!t) return;
+    const eventos = eventosRef.current;
     const depois = eventos.length > i + 1;
     if (depois && !(await confirmar("Reenviar a mensagem editada?\n\nO que veio depois dela sai da conversa, e o agente responde à versão nova.", { confirmar: "Reenviar", perigo: true }))) return;
     const desfazer = depois ? await desfazerDepois(eventos, i + 1) : false;
@@ -1405,20 +1547,240 @@ function MsgUsuario({ e, i, reusar, mandar, eventos }: { e: Ev; i: number; reusa
   );
 }
 
+function stringsIguais(a: string[], b: string[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let k = 0; k < a.length; k++) if (a[k] !== b[k]) return false;
+  return true;
+}
+
+function mapasFilhosIguais(a: Map<string, { e: Ev; i: number }[]> | null, b: Map<string, { e: Ev; i: number }[]> | null): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.size !== b.size) return false;
+  for (const [k, v] of a) {
+    const o = b.get(k);
+    if (!o || !listaItensIgual(v, o)) return false;
+  }
+  return true;
+}
+
+interface BlocoAgenteProps {
+  agente: string;
+  horaInicio?: string;
+  parado?: boolean;
+  paradoPorEmpurrada: boolean;
+  itens: { e: Ev; i: number }[];
+  filhosSub: Map<string, { e: Ev; i: number }[]> | null;
+  cwd: string | null;
+  yolo: boolean;
+  conversaId: number;
+  ultimoBloco: boolean;
+  ocupadoNoBloco: boolean;
+  fimDoTurno: boolean;
+  mostrarHora: boolean;
+  ehUltimoNoFio: boolean;
+  turnoInicio: number;
+  ate: number;
+  mudados: string[];
+  voltam: string[];
+  doChat: boolean;
+  chamadoResposta?: number;
+  chamadoCanal?: number;
+  trab: React.ReactNode;
+  mandar: (d: Record<string, unknown>) => void;
+  eventosRef: React.RefObject<Ev[]>;
+}
+
+const BlocoAgente = memo(function BlocoAgente({
+  agente, horaInicio, parado: foiParado, paradoPorEmpurrada, itens, filhosSub, cwd, yolo, conversaId,
+  ultimoBloco, ocupadoNoBloco, fimDoTurno, mostrarHora, ehUltimoNoFio, turnoInicio, ate, mudados, voltam,
+  doChat, chamadoResposta, chamadoCanal, trab, mandar, eventosRef,
+}: BlocoAgenteProps) {
+  const refAcoes = useContext(ReferenciaContext);
+  // ferramentas seguidas: 3 ou mais viram "N passos"
+  const partes: React.ReactNode[] = [];
+  let k = 0;
+  while (k < itens.length) {
+    if (itens[k].e.sub) {
+      let f = k;
+      while (f < itens.length && itens[f].e.sub) f++;
+      const seq = itens.slice(k, f);
+      partes.push(
+        <div key={`s${seq[0].i}`} className="cv-subagentes">
+          {seq.length > 1 && <div className="cv-subagentes-cab"><Bot size={13} /> {seq.length} agentes em paralelo</div>}
+          {seq.map(({ e, i }) => <Subagente key={i} e={e} i={i} filhos={filhosSub?.get(e.id ?? "") ?? SEM_FILHOS} cwd={cwd} />)}
+        </div>,
+      );
+      k = f;
+      continue;
+    }
+    if (itens[k].e.tipo === "ferramenta") {
+      let f = k;
+      while (f < itens.length && itens[f].e.tipo === "ferramenta" && !itens[f].e.sub) f++;
+      const seq = itens.slice(k, f);
+      const ativo = ultimoBloco && f === itens.length && ocupadoNoBloco;
+      if (seq.length >= 3 && !ativo) partes.push(<Passos key={`p${seq[0].i}`} itens={seq} cwd={cwd} ativo={false} />);
+      else seq.forEach(({ e, i }) => partes.push(<ItemFerramenta key={i} e={e} i={i} cwd={cwd} />));
+      // as imagens que essas ferramentas trouxeram ficam à vista (mesmo com os passos recolhidos)
+      const imgs = [...new Set(seq.flatMap(({ e }) => e.imagens ?? []))];
+      const primeiraComImg = seq.find(({ e }) => e.imagens?.length);
+      if (imgs.length) partes.push(<Miniaturas key={`m${seq[0].i}`} lista={imgs} evento={primeiraComImg?.i ?? seq[0].i} autor={primeiraComImg?.e.agente ?? seq[0].e.agente} hora={primeiraComImg?.e.hora ?? seq[0].e.hora} />);
+      k = f;
+      continue;
+    }
+    const { e, i } = itens[k];
+    if (e.tipo === "texto" && tevePerguntaAntes(itens, k) && tampaoAposPergunta(e.texto)) {
+      k++;
+      continue;
+    }
+    partes.push(<EventoDoBloco key={i} e={e} i={i} mandar={mandar} yolo={yolo} doChat={doChat} conversa={conversaId} />);
+    k++;
+  }
+
+  // a hora em que o bloco acabou, no canto direito embaixo (enquanto ele trabalha, ainda não há)
+  const ultimoEv = itens[itens.length - 1].e;
+  const acabou = ultimoEv.acabou ?? ultimoEv.hora;
+  const horaDoFim = mostrarHora && <time className="cv-hora" dateTime={acabou} title={`Começou às ${hora(horaInicio)}`}>{hora(acabou)}</time>;
+  const parado = foiParado && (
+    <span className="cv-parado"><Square size={9} fill="currentColor" /> {paradoPorEmpurrada ? "Parado por outra mensagem" : "Parado"}</span>
+  );
+  const textosBloco = itens.filter(({ e }, idx) =>
+    e.tipo === "texto"
+    && e.texto?.trim()
+    && !(doChat && calado(e.texto))
+    && !(tevePerguntaAntes(itens, idx) && tampaoAposPergunta(e.texto)),
+  );
+  const dito = textosBloco.map(({ e }) => e.texto!.trim()).join("\n\n");
+  const primeiroTexto = textosBloco[0];
+  const responderBloco = (blocoEl?: Element | null) => {
+    if (!refAcoes || !dito) return;
+    const sel = blocoEl ? selecaoDentroDe(blocoEl) : "";
+    if (sel) {
+      refAcoes.adicionar({ tipo: "trecho", evento: primeiroTexto?.i ?? itens[0].i, autor: agente, hora: primeiroTexto?.e.hora ?? horaInicio, texto: sel });
+      window.getSelection()?.removeAllRanges();
+    } else {
+      refAcoes.adicionar({ tipo: "mensagem", evento: primeiroTexto?.i ?? itens[0].i, autor: agente, hora: primeiroTexto?.e.hora ?? horaInicio, texto: dito });
+    }
+  };
+  const botaoResponder = dito && refAcoes && (
+    <button
+      type="button"
+      title="Responder a isto"
+      onMouseDown={(ev) => ev.preventDefault()}
+      onClick={(ev) => responderBloco(ev.currentTarget.closest(".cv-bloco"))}
+    >
+      <Reply size={12} /> Responder
+    </button>
+  );
+  let rodape: React.ReactNode = (parado || horaDoFim || botaoResponder) && (
+    <div className="cv-turno-rodape">{parado}{botaoResponder && <span className="cv-turno-acoes">{botaoResponder}</span>}{horaDoFim}</div>
+  );
+  if (fimDoTurno) {
+    rodape = (
+      <div className="cv-turno-rodape">
+        {parado}
+        {mudados.length > 0 && (
+          <>
+            <Pencil size={12} /> {mudados.length === 1 ? `mudou ${nomeDoArquivo(mudados[0])}` : `mudou ${mudados.length} arquivos`}
+            {voltam.length > 0 && <button onClick={() => pedirDesfazer(mandar, voltam, turnoInicio >= 0 ? { evento: turnoInicio } : {})} title={voltam.length < mudados.length ? `Voltam a ser como eram antes deste turno: ${voltam.map(nomeDoArquivo).join(", ")}. Os outros mudaram por comando de terminal, e esses o atelier não desfaz` : "Os arquivos voltam a ser como eram antes deste turno"}>
+              <Undo2 size={12} /> Desfazer
+            </button>}
+          </>
+        )}
+        <span className="cv-turno-acoes">
+          {botaoResponder}
+          {!ehUltimoNoFio && (
+            <button onClick={() => voltarAte(mandar, eventosRef.current, ate - 1)} title="A conversa volta a este ponto: o que veio depois sai, e a próxima mensagem segue daqui">
+              <History size={12} /> Voltar até aqui
+            </button>
+          )}
+          <button onClick={() => ramoAte(conversaId, ate - 1)} title="Abre outra conversa com tudo até aqui; esta fica como está">
+            <GitBranch size={12} /> Nova conversa daqui
+          </button>
+        </span>
+        {horaDoFim}
+      </div>
+    );
+  }
+  // o botão direito na resposta: o que o alto e o rodapé dela já oferecem
+  const acoesDoBloco = () => {
+    const blocoEl = document.querySelector(`[data-ref-bloco="${itens[0].i}"]`);
+    const sel = selecaoDentroDe(blocoEl);
+    return [
+      refAcoes && !!sel && { rotulo: "Responder ao trecho selecionado", icone: <Reply size={14} />, ao: () => { refAcoes.adicionar({ tipo: "trecho", evento: primeiroTexto?.i ?? itens[0].i, autor: agente, hora: primeiroTexto?.e.hora ?? horaInicio, texto: sel }); window.getSelection()?.removeAllRanges(); } },
+      refAcoes && !!dito && { rotulo: sel ? "Responder à resposta inteira" : "Responder a isto", icone: <Reply size={14} />, ao: () => refAcoes.adicionar({ tipo: "mensagem", evento: primeiroTexto?.i ?? itens[0].i, autor: agente, hora: primeiroTexto?.e.hora ?? horaInicio, texto: dito }) },
+      !!dito && { rotulo: "Copiar a resposta inteira", icone: <Copy size={14} />, ao: () => navigator.clipboard.writeText(dito).then(() => avisar("Copiado.")) },
+      fimDoTurno && voltam.length > 0 && { rotulo: "Desfazer o que mudou nos arquivos", icone: <Undo2 size={14} />, ao: () => pedirDesfazer(mandar, voltam, turnoInicio >= 0 ? { evento: turnoInicio } : {}) },
+      fimDoTurno && !ehUltimoNoFio && { rotulo: "Voltar até aqui", icone: <History size={14} />, ao: () => voltarAte(mandar, eventosRef.current, ate - 1) },
+      fimDoTurno && { rotulo: "Nova conversa daqui", icone: <GitBranch size={14} />, ao: () => ramoAte(conversaId, ate - 1) },
+    ];
+  };
+  return (
+    <div className={`cv-bloco ag-${agente}`} data-ref-bloco={itens[0].i} onContextMenu={menuDe(acoesDoBloco)}>
+      <div className="cv-autor"><Selo agente={agente} /> <b>{nomeDo(agente)}</b>
+        {dito && (
+          <div className="cv-autor-acoes">
+            <Copiar className="cv-copiar-tudo" titulo="Copiar a resposta inteira" texto={() => dito} />
+          </div>
+        )}
+      </div>
+      {partes}
+      {fimDoTurno && chamadoResposta && chamadoCanal != null && <Publicada canal={chamadoCanal} mensagem={chamadoResposta} />}
+      {trab}
+      {rodape}
+    </div>
+  );
+}, (prev, next) =>
+  prev.agente === next.agente
+  && prev.horaInicio === next.horaInicio
+  && prev.parado === next.parado
+  && prev.paradoPorEmpurrada === next.paradoPorEmpurrada
+  && prev.cwd === next.cwd
+  && prev.yolo === next.yolo
+  && prev.conversaId === next.conversaId
+  && prev.ultimoBloco === next.ultimoBloco
+  && prev.ocupadoNoBloco === next.ocupadoNoBloco
+  && prev.fimDoTurno === next.fimDoTurno
+  && prev.mostrarHora === next.mostrarHora
+  && prev.ehUltimoNoFio === next.ehUltimoNoFio
+  && prev.turnoInicio === next.turnoInicio
+  && prev.ate === next.ate
+  && prev.doChat === next.doChat
+  && prev.chamadoResposta === next.chamadoResposta
+  && prev.chamadoCanal === next.chamadoCanal
+  && prev.trab === next.trab
+  && prev.mandar === next.mandar
+  && prev.eventosRef === next.eventosRef
+  && listaItensIgual(prev.itens, next.itens)
+  && stringsIguais(prev.mudados, next.mudados)
+  && stringsIguais(prev.voltam, next.voltam)
+  && mapasFilhosIguais(prev.filhosSub, next.filhosSub),
+);
+
 /** As mensagens. `memo`: trocar de aba ou escrever na caixa não redesenha a conversa inteira, só o que chega nela. */
 const Fio = memo(FioSolto);
 function FioSolto({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta; mandar: (d: Record<string, unknown>) => void; reusar: (t: string) => void }) {
-  const refAcoes = useContext(ReferenciaContext);
+  const eventosRef = useRef(eventos);
+  eventosRef.current = eventos;
   const cwd = meta.conversa.cwd;
-  const inicial = eventos.find((e) => e?.agente)?.agente ?? meta.conversa.agente;
+  const inicial = useMemo(() => eventos.find((e) => e?.agente)?.agente ?? meta.conversa.agente, [eventos, meta.conversa.agente]);
   // subagentes: os passos de dentro saem do fio e vão para o cartão do subagente que os lançou
   const filhos = useMemo(() => {
     const m = new Map<string, { e: Ev; i: number }[]>();
-    eventos.forEach((e, i) => { if (e?.pai && !e.oculta) m.set(e.pai, [...(m.get(e.pai) ?? []), { e, i }]); });
+    eventos.forEach((e, i) => {
+      if (!e?.pai || e.oculta) return;
+      let l = m.get(e.pai);
+      if (!l) { l = []; m.set(e.pai, l); }
+      l.push({ e, i });
+    });
     return m;
   }, [eventos]);
-  const pais = useMemo(() => new Set(eventos.filter((e) => e?.sub && e.id).map((e) => e.id!)), [eventos]);
-  const grupos = agrupar(eventos, inicial, pais);
+  const pais = useMemo(() => {
+    const s = new Set<string>();
+    for (const e of eventos) if (e?.sub && e.id) s.add(e.id);
+    return s;
+  }, [eventos]);
+  const grupos = useMemo(() => agrupar(eventos, inicial, pais), [eventos, inicial, pais]);
   const fim = grupos[grupos.length - 1];
   const ocupado = meta.trabalhando || meta.iniciando;
   const naEquipe = meta.equipe?.filter(ativa).length ?? 0;
@@ -1430,49 +1792,6 @@ function FioSolto({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta
       <button className="cv-parar" onClick={() => mandar({ op: "parar" })} title="Parar (Esc)"><Square size={10} fill="currentColor" /> Parar</button>
     </div>
   );
-  const conteudo = (itens: { e: Ev; i: number }[], ultimoBloco: boolean, doChat: boolean) => {
-    // ferramentas seguidas: 3 ou mais viram "N passos"
-    const partes: React.ReactNode[] = [];
-    let k = 0;
-    while (k < itens.length) {
-      if (itens[k].e.sub) {
-        // subagentes seguidos (os lançados juntos) ficam num grupo
-        let f = k;
-        while (f < itens.length && itens[f].e.sub) f++;
-        const seq = itens.slice(k, f);
-        partes.push(
-          <div key={`s${seq[0].i}`} className="cv-subagentes">
-            {seq.length > 1 && <div className="cv-subagentes-cab"><Bot size={13} /> {seq.length} agentes em paralelo</div>}
-            {seq.map(({ e, i }) => <Subagente key={i} e={e} i={i} filhos={filhos.get(e.id ?? "") ?? []} cwd={cwd} />)}
-          </div>,
-        );
-        k = f;
-        continue;
-      }
-      if (itens[k].e.tipo === "ferramenta") {
-        let f = k;
-        while (f < itens.length && itens[f].e.tipo === "ferramenta" && !itens[f].e.sub) f++;
-        const seq = itens.slice(k, f);
-        const ativo = ultimoBloco && f === itens.length && ocupado;
-        if (seq.length >= 3 && !ativo) partes.push(<Passos key={`p${seq[0].i}`} itens={seq} cwd={cwd} ativo={false} />);
-        else seq.forEach(({ e, i }) => partes.push(<ItemFerramenta key={i} e={e} i={i} cwd={cwd} />));
-        // as imagens que essas ferramentas trouxeram ficam à vista (mesmo com os passos recolhidos)
-        const imgs = [...new Set(seq.flatMap(({ e }) => e.imagens ?? []))];
-        const primeiraComImg = seq.find(({ e }) => e.imagens?.length);
-        if (imgs.length) partes.push(<Miniaturas key={`m${seq[0].i}`} lista={imgs} evento={primeiraComImg?.i ?? seq[0].i} autor={primeiraComImg?.e.agente ?? seq[0].e.agente} hora={primeiraComImg?.e.hora ?? seq[0].e.hora} />);
-        k = f;
-        continue;
-      }
-      const { e, i } = itens[k];
-      if (e.tipo === "texto" && tevePerguntaAntes(itens, k) && tampaoAposPergunta(e.texto)) {
-        k++;
-        continue;
-      }
-      partes.push(<EventoDoBloco key={i} e={e} i={i} mandar={mandar} yolo={meta.conversa.yolo} doChat={doChat} conversa={meta.conversa.id} />);
-      k++;
-    }
-    return partes;
-  };
   let dia = "";
   /** o chamado do chat que o turno atende */
   let chamado: Chamado | null = null;
@@ -1485,113 +1804,67 @@ function FioSolto({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta
         const mudouDia = !isNaN(inicio.getTime()) && inicio.toDateString() !== dia;
         if (mudouDia) dia = inicio.toDateString();
         const separador = mudouDia && <div className="cv-dia"><span>{nomeDoDia(inicio)}</span></div>;
-        if (g.t === "solto") return <Fragment key={g.i}>{separador}<EventoSolto e={g.e} i={g.i} reusar={reusar} mandar={mandar} eventos={eventos} ocupado={meta.trabalhando} /></Fragment>;
+        if (g.t === "solto") {
+          return (
+            <Fragment key={g.i}>
+              {separador}
+              <EventoSolto e={g.e} i={g.i} reusar={reusar} mandar={mandar} eventosRef={eventosRef} ocupado={g.e.tipo === "aviso" ? meta.trabalhando : false} />
+            </Fragment>
+          );
+        }
+        const ultimoBloco = k === grupos.length - 1;
         // fim do turno (o próximo é uma mensagem sua, ou é o último e o agente parou): o que ele mudou, e desfazer
         const prox = grupos[k + 1];
         const fimDoTurno = prox ? prox.t === "solto" && abreTurno(prox.e) : !ocupado;
-        // a hora em que o bloco acabou, no canto direito embaixo (enquanto ele trabalha, ainda não há)
-        const ultimoEv = g.itens[g.itens.length - 1].e;
-        const acabou = ultimoEv.acabou ?? ultimoEv.hora;
-        const horaDoFim = (prox || !ocupado) && <time className="cv-hora" dateTime={acabou} title={`Começou às ${hora(g.hora)}`}>{hora(acabou)}</time>;
-        const parado = g.parado && (
-          <span className="cv-parado"><Square size={9} fill="currentColor" /> {prox?.t === "solto" && prox.e.empurrada ? "Parado por outra mensagem" : "Parado"}</span>
-        );
-        const textosBloco = g.itens.filter(({ e }, idx) =>
-          e.tipo === "texto"
-          && e.texto?.trim()
-          && !(chamado && calado(e.texto))
-          && !(tevePerguntaAntes(g.itens, idx) && tampaoAposPergunta(e.texto)),
-        );
-        const dito = textosBloco.map(({ e }) => e.texto!.trim()).join("\n\n");
-        const primeiroTexto = textosBloco[0];
-        const responderBloco = (blocoEl?: Element | null) => {
-          if (!refAcoes || !dito) return;
-          const sel = blocoEl ? selecaoDentroDe(blocoEl) : "";
-          if (sel) {
-            refAcoes.adicionar({ tipo: "trecho", evento: primeiroTexto?.i ?? g.itens[0].i, autor: g.agente, hora: primeiroTexto?.e.hora ?? g.hora, texto: sel });
-            window.getSelection()?.removeAllRanges();
-          } else {
-            refAcoes.adicionar({ tipo: "mensagem", evento: primeiroTexto?.i ?? g.itens[0].i, autor: g.agente, hora: primeiroTexto?.e.hora ?? g.hora, texto: dito });
-          }
-        };
-        const botaoResponder = dito && refAcoes && (
-          <button
-            type="button"
-            title="Responder a isto"
-            onMouseDown={(ev) => ev.preventDefault()}
-            onClick={(ev) => responderBloco(ev.currentTarget.closest(".cv-bloco"))}
-          >
-            <Reply size={12} /> Responder
-          </button>
-        );
-        let rodape: React.ReactNode = (parado || horaDoFim || botaoResponder) && (
-          <div className="cv-turno-rodape">{parado}{botaoResponder && <span className="cv-turno-acoes">{botaoResponder}</span>}{horaDoFim}</div>
-        );
+        const ate = prox && prox.t === "solto" ? prox.i : eventos.length;
+        const ehUltimoNoFio = ate >= eventos.length;
+        let turnoInicio = -1;
+        let mudados = SEM_STRINGS;
+        let voltam = SEM_STRINGS;
         if (fimDoTurno) {
-          let u = -1;
-          for (let x = g.itens[0].i; x >= 0; x--) if (abreTurno(eventos[x])) { u = x; break; }
-          const ate = prox && prox.t === "solto" ? prox.i : eventos.length;
-          const mudados = arquivosDoTurno(eventos, u + 1, ate), voltam = arquivosDoTurno(eventos, u + 1, ate, true);
-          const ultimo = ate >= eventos.length;
-          rodape = (
-            <div className="cv-turno-rodape">
-              {parado}
-              {mudados.length > 0 && (
-                <>
-                  <Pencil size={12} /> {mudados.length === 1 ? `mudou ${nomeDoArquivo(mudados[0])}` : `mudou ${mudados.length} arquivos`}
-                  {voltam.length > 0 && <button onClick={() => pedirDesfazer(mandar, voltam, u >= 0 ? { evento: u } : {})} title={voltam.length < mudados.length ? `Voltam a ser como eram antes deste turno: ${voltam.map(nomeDoArquivo).join(", ")}. Os outros mudaram por comando de terminal, e esses o atelier não desfaz` : "Os arquivos voltam a ser como eram antes deste turno"}>
-                    <Undo2 size={12} /> Desfazer
-                  </button>}
-                </>
-              )}
-              <span className="cv-turno-acoes">
-                {botaoResponder}
-                {!ultimo && (
-                  <button onClick={() => voltarAte(mandar, eventos, ate - 1)} title="A conversa volta a este ponto: o que veio depois sai, e a próxima mensagem segue daqui">
-                    <History size={12} /> Voltar até aqui
-                  </button>
-                )}
-                <button onClick={() => ramoAte(meta.conversa.id, ate - 1)} title="Abre outra conversa com tudo até aqui; esta fica como está">
-                  <GitBranch size={12} /> Nova conversa daqui
-                </button>
-              </span>
-              {horaDoFim}
-            </div>
-          );
+          for (let x = g.itens[0].i; x >= 0; x--) if (abreTurno(eventos[x])) { turnoInicio = x; break; }
+          mudados = arquivosDoTurno(eventos, turnoInicio + 1, ate);
+          voltam = arquivosDoTurno(eventos, turnoInicio + 1, ate, true);
         }
-        // o botão direito na resposta: o que o alto e o rodapé dela já oferecem
-        const acoesDoBloco = () => {
-          const ate = prox && prox.t === "solto" ? prox.i : eventos.length;
-          let u = -1;
-          for (let x = g.itens[0].i; x >= 0; x--) if (abreTurno(eventos[x])) { u = x; break; }
-          const voltam = fimDoTurno ? arquivosDoTurno(eventos, u + 1, ate, true) : [];
-          const blocoEl = document.querySelector(`[data-ref-bloco="${g.itens[0].i}"]`);
-          const sel = selecaoDentroDe(blocoEl);
-          return [
-            refAcoes && !!sel && { rotulo: "Responder ao trecho selecionado", icone: <Reply size={14} />, ao: () => { refAcoes.adicionar({ tipo: "trecho", evento: primeiroTexto?.i ?? g.itens[0].i, autor: g.agente, hora: primeiroTexto?.e.hora ?? g.hora, texto: sel }); window.getSelection()?.removeAllRanges(); } },
-            refAcoes && !!dito && { rotulo: sel ? "Responder à resposta inteira" : "Responder a isto", icone: <Reply size={14} />, ao: () => refAcoes.adicionar({ tipo: "mensagem", evento: primeiroTexto?.i ?? g.itens[0].i, autor: g.agente, hora: primeiroTexto?.e.hora ?? g.hora, texto: dito }) },
-            !!dito && { rotulo: "Copiar a resposta inteira", icone: <Copy size={14} />, ao: () => navigator.clipboard.writeText(dito).then(() => avisar("Copiado.")) },
-            voltam.length > 0 && { rotulo: "Desfazer o que mudou nos arquivos", icone: <Undo2 size={14} />, ao: () => pedirDesfazer(mandar, voltam, u >= 0 ? { evento: u } : {}) },
-            fimDoTurno && ate < eventos.length && { rotulo: "Voltar até aqui", icone: <History size={14} />, ao: () => voltarAte(mandar, eventos, ate - 1) },
-            fimDoTurno && { rotulo: "Nova conversa daqui", icone: <GitBranch size={14} />, ao: () => ramoAte(meta.conversa.id, ate - 1) },
-          ];
-        };
+        let filhosSub: Map<string, { e: Ev; i: number }[]> | null = null;
+        for (const item of g.itens) {
+          if (item.e.sub && item.e.id) {
+            const lista = filhos.get(item.e.id);
+            if (lista) {
+              if (!filhosSub) filhosSub = new Map();
+              filhosSub.set(item.e.id, lista);
+            }
+          }
+        }
         return (
           <Fragment key={`b${g.itens[0].i}`}>
-          {separador}
-          <div className={`cv-bloco ag-${g.agente}`} data-ref-bloco={g.itens[0].i} onContextMenu={menuDe(acoesDoBloco)}>
-            <div className="cv-autor"><Selo agente={g.agente} /> <b>{nomeDo(g.agente)}</b>
-              {dito && (
-                <div className="cv-autor-acoes">
-                  <Copiar className="cv-copiar-tudo" titulo="Copiar a resposta inteira" texto={() => dito} />
-                </div>
-              )}
-            </div>
-            {conteudo(g.itens, k === grupos.length - 1, !!chamado)}
-            {fimDoTurno && chamado?.resposta && <Publicada canal={chamado.destino ?? chamado.canal} mensagem={chamado.resposta} />}
-            {k === grupos.length - 1 && continua && trab}
-            {rodape}
-          </div>
+            {separador}
+            <BlocoAgente
+              agente={g.agente}
+              horaInicio={g.hora}
+              parado={g.parado}
+              paradoPorEmpurrada={prox?.t === "solto" && !!prox.e.empurrada}
+              itens={g.itens}
+              filhosSub={filhosSub}
+              cwd={cwd}
+              yolo={meta.conversa.yolo}
+              conversaId={meta.conversa.id}
+              ultimoBloco={ultimoBloco}
+              ocupadoNoBloco={ultimoBloco ? ocupado : false}
+              fimDoTurno={fimDoTurno}
+              mostrarHora={Boolean(prox) || !ocupado}
+              ehUltimoNoFio={ehUltimoNoFio}
+              turnoInicio={turnoInicio}
+              ate={ate}
+              mudados={mudados}
+              voltam={voltam}
+              doChat={!!chamado}
+              chamadoResposta={chamado?.resposta}
+              chamadoCanal={chamado ? (chamado.destino ?? chamado.canal) : undefined}
+              trab={ultimoBloco && continua ? trab : null}
+              mandar={mandar}
+              eventosRef={eventosRef}
+            />
           </Fragment>
         );
       })}
@@ -1608,8 +1881,8 @@ function FioSolto({ eventos, meta, mandar, reusar }: { eventos: Ev[]; meta: Meta
   );
 }
 
-function EventoSolto({ e, i, reusar, mandar, eventos, ocupado }: { e: Ev; i: number; reusar: (t: string) => void; mandar: (d: Record<string, unknown>) => void; eventos: Ev[]; ocupado: boolean }) {
-  if (e.tipo === "usuario") return <MsgUsuario e={e} i={i} reusar={reusar} mandar={mandar} eventos={eventos} />;
+const EventoSolto = memo(function EventoSolto({ e, i, reusar, mandar, eventosRef, ocupado }: { e: Ev; i: number; reusar: (t: string) => void; mandar: (d: Record<string, unknown>) => void; eventosRef: React.RefObject<Ev[]>; ocupado: boolean }) {
+  if (e.tipo === "usuario") return <MsgUsuario e={e} i={i} reusar={reusar} mandar={mandar} eventosRef={eventosRef} />;
   if (e.tipo === "retorno") return <VerArquivo.Consumer>{(ver) => <Retorno verArquivo={ver} tarefas={e.tarefas ?? []} texto={(t) => <Markdown texto={t} />} hora={<time className="cv-hora" dateTime={e.hora}>{hora(e.hora)}</time>} />}</VerArquivo.Consumer>;
   if (e.tipo === "chamado") return <CartaoChamado c={chamadoDe(e)!} />;
   if (e.tipo === "troca") {
@@ -1622,7 +1895,7 @@ function EventoSolto({ e, i, reusar, mandar, eventos, ocupado }: { e: Ev; i: num
     );
   }
   return <AvisoDoFio e={e} mandar={mandar} ocupado={ocupado} />;
-}
+});
 
 /** O agente pediu ajuda num canal do chat: a resposta é lá. */
 function AjudaNoCanal({ e, conversa }: { e: Ev; conversa: number }) {
@@ -1700,7 +1973,7 @@ function tevePerguntaAntes(itens: { e: Ev; i: number }[], idx: number): boolean 
   return false;
 }
 
-function EventoDoBloco({ e, i, mandar, yolo, doChat, conversa }: { e: Ev; i: number; mandar: (d: Record<string, unknown>) => void; yolo: boolean; doChat: boolean; conversa: number }) {
+const EventoDoBloco = memo(function EventoDoBloco({ e, i, mandar, yolo, doChat, conversa }: { e: Ev; i: number; mandar: (d: Record<string, unknown>) => void; yolo: boolean; doChat: boolean; conversa: number }) {
   switch (e.tipo) {
     case "texto":
       // um chamado encerrado com `[nada a dizer]`: nada foi para o canal, e o texto cru não é uma resposta
@@ -1716,7 +1989,7 @@ function EventoDoBloco({ e, i, mandar, yolo, doChat, conversa }: { e: Ev; i: num
     case "aviso": return <AvisoDoFio e={e} mandar={mandar} ocupado={false} />;
     default: return null;
   }
-}
+});
 
 const VEZ: Record<Tarefa["estado"], number> = { fazendo: 0, pendente: 1, feito: 2, cancelado: 2 };
 
@@ -2519,7 +2792,23 @@ function Lista({ meta, ir, abrirEmNovaAba, abrirAoLado, esconder, largura, arras
     if (act && act.pendencias != null) return act.pendencias;
     return c.pendencias ?? 0;
   };
-  const sessaoViva = (c: Resumo) => c.id === meta.conversa.id || Boolean(conversasEmCache?.has(c.id)) || trabalhandoDe(c);
+  const [encerradasLocal, setEncerradasLocal] = useState<Set<number>>(() => new Set());
+  // se a conversa atual voltar a trabalhar/iniciar, deixa de estar marcada como desligada
+  useEffect(() => {
+    if (meta.trabalhando || meta.iniciando) {
+      setEncerradasLocal((s) => {
+        if (!s.has(meta.conversa.id)) return s;
+        const n = new Set(s);
+        n.delete(meta.conversa.id);
+        return n;
+      });
+    }
+  }, [meta.conversa.id, meta.trabalhando, meta.iniciando]);
+  const sessaoViva = (c: Resumo) => {
+    if (trabalhandoDe(c)) return true;
+    if (encerradasLocal.has(c.id)) return false;
+    return c.id === meta.conversa.id || Boolean(conversasEmCache?.has(c.id));
+  };
   const [lista, setLista] = useState<Resumo[]>([]);
   const [busca, setBusca] = useState("");
   const [importar, setImportar] = useState(false);
@@ -2528,7 +2817,7 @@ function Lista({ meta, ir, abrirEmNovaAba, abrirAoLado, esconder, largura, arras
   useEffect(() => {
     if (!naTela) return;
     let vivo = true;
-    const ler = () => apiConversa.listar(item).then((l) => vivo && setLista(l)).catch(() => {});
+    const ler = () => apiConversa.listar(item, true, true).then((l) => vivo && setLista(l)).catch(() => {});
     ler();
     const t = setInterval(ler, 5000);
     return () => { vivo = false; clearInterval(t); };
@@ -2541,6 +2830,7 @@ function Lista({ meta, ir, abrirEmNovaAba, abrirAoLado, esconder, largura, arras
     try {
       await apiConversa.encerrar(c.id);
       if (c.id !== meta.conversa.id) aoEncerrarSessao?.(c.id);
+      setEncerradasLocal((s) => { const n = new Set(s); n.add(c.id); return n; });
       setLista((l) => l.map((x) => (x.id === c.id ? { ...x, trabalhando: false } : x)));
       avisar("Sessão encerrada; o histórico continua aqui.");
     } catch (e) {
@@ -2548,12 +2838,19 @@ function Lista({ meta, ir, abrirEmNovaAba, abrirAoLado, esconder, largura, arras
     }
   };
   const filtradas = lista.filter((c) => (!busca || c.titulo.toLowerCase().includes(busca.toLowerCase())) && (arquivadas || !c.arquivada || c.id === meta.conversa.id));
+  const nArquivadas = lista.filter((c) => c.arquivada && (!busca || c.titulo.toLowerCase().includes(busca.toLowerCase()))).length;
   // este workspace primeiro; depois um grupo por documento da árvore
   const grupos = new Map<string, Resumo[]>();
   for (const c of filtradas) {
     const k = c.item_id === item ? "Este workspace" : c.documento.titulo ? `${c.documento.titulo}` : "Sem documento";
     grupos.set(k, [...(grupos.get(k) ?? []), c]);
   }
+  // ativas (sessão ligada, as trabalhando primeiro) no topo; as desligadas abaixo; a ordem de atualização se mantém em cada parte
+  const ordenarGrupo = (cs: Resumo[]) => [
+    ...cs.filter((c) => sessaoViva(c) && trabalhandoDe(c)),
+    ...cs.filter((c) => sessaoViva(c) && !trabalhandoDe(c)),
+    ...cs.filter((c) => !sessaoViva(c)),
+  ];
   const ordem = [...grupos.keys()].sort((a, b) => (a === "Este workspace" ? -1 : b === "Este workspace" ? 1 : a.localeCompare(b)));
   // os grupos recolhidos pelo título; buscando, tudo aparece
   const [recolhidos, setRecolhidos] = useGuardada("lista.recolhidos");
@@ -2575,20 +2872,31 @@ function Lista({ meta, ir, abrirEmNovaAba, abrirAoLado, esconder, largura, arras
             onClick={() => setRecolhidos(recolhido(g) ? recolhidos.filter((x) => x !== chaveDe(g)) : [...recolhidos, chaveDe(g)])}>
             <ChevronDown size={12} className="cvs-seta" /><span className="nome">{g}</span>{recolhido(g) && grupos.get(g)!.length}
           </button>
-          {!recolhido(g) && grupos.get(g)!.map((c) => {
+          {!recolhido(g) && ordenarGrupo(grupos.get(g)!).map((c, i, todas) => {
+            const primeiraDesligada = !sessaoViva(c) && i > 0 && sessaoViva(todas[i - 1]);
+            const sep = primeiraDesligada && (
+              <div className="cv-lista-sep"><span>Desligadas</span><em>{todas.filter((x) => !sessaoViva(x)).length}</em></div>
+            );
             if (c.id === editando) return (
-              <div key={c.id} className="cv-lista-item editando">
-                <Selo agente={c.agente} tamanho={18} />
-                <CampoTitulo id={c.id} titulo={c.titulo} fechar={() => setEditando(null)} aoMudar={(t) => setLista((l) => l.map((x) => (x.id === c.id ? { ...x, titulo: t } : x)))} />
-              </div>
+              <Fragment key={c.id}>
+                {sep}
+                <div className="cv-lista-item editando">
+                  <span className="cv-lista-selo">
+                    <Selo agente={c.agente} tamanho={18} />
+                    {c.arquivada && <span className="cv-arq-badge" title="Conversa arquivada" aria-label="Conversa arquivada"><Archive size={8} /></span>}
+                  </span>
+                  <CampoTitulo id={c.id} titulo={c.titulo} fechar={() => setEditando(null)} aoMudar={(t) => setLista((l) => l.map((x) => (x.id === c.id ? { ...x, titulo: t } : x)))} />
+                </div>
+              </Fragment>
             );
             const trabalhando = trabalhandoDe(c);
             const viva = sessaoViva(c);
             const nEsperam = esperam(c);
             return (
+              <Fragment key={c.id}>
+              {sep}
               <button
-                key={c.id}
-                className={`cv-lista-item${c.id === meta.conversa.id ? " ativo" : ""}${c.arquivada ? " arquivada" : ""}`}
+                className={`cv-lista-item${c.id === meta.conversa.id ? " ativo" : ""}${c.arquivada ? " arquivada" : ""}${viva ? "" : " desligada"}`}
                 onMouseDown={(e) => { if (e.button === 1) e.preventDefault(); }}
                 onClick={(e) => {
                   if ((e.ctrlKey || e.metaKey) && e.altKey) {
@@ -2633,7 +2941,11 @@ function Lista({ meta, ir, abrirEmNovaAba, abrirAoLado, esconder, largura, arras
                   } },
                 ])}
               >
-                <Selo agente={c.agente} tamanho={18} />
+                <span className="cv-lista-selo">
+                  <Selo agente={c.agente} tamanho={18} />
+                  {c.arquivada && <span className="cv-arq-badge" title="Conversa arquivada" aria-label="Conversa arquivada"><Archive size={8} /></span>}
+                </span>
+                {viva && !trabalhando && !nEsperam && <i className="cv-viva-ponto" title="Sessão ligada" />}
                 <span className="titulo">{c.titulo || "Conversa nova"}</span>
                 <span role="button" className="cv-renomear" title="Mudar o título" onClick={(e) => { e.stopPropagation(); setEditando(c.id); }}><Pencil size={12} /></span>
                 {viva && (
@@ -2650,11 +2962,12 @@ function Lista({ meta, ir, abrirEmNovaAba, abrirAoLado, esconder, largura, arras
                 {nEsperam > 0 && <span className="cv-lista-espera" role="img" title={`${nEsperam} esperando você`} aria-label={`${nEsperam} esperando você`} data-dica={`${nEsperam} esperando você`}><Hand size={11} />{nEsperam}</span>}
                 {trabalhando ? <Pontinhos /> : !nEsperam && <span className="quando">{quando(c.atualizada_em).replace(/^hoje /, "")}</span>}
               </button>
+              </Fragment>
             );
           })}
         </div>
       ))}
-      <button className="cv-lista-rodape" onClick={() => setArquivadas(!arquivadas)}><Archive size={12} /> {arquivadas ? "Esconder as arquivadas" : "Mostrar as arquivadas"}</button>
+      <button className="cv-lista-rodape" onClick={() => setArquivadas(!arquivadas)}><Archive size={12} /><span>{arquivadas ? "Esconder as arquivadas" : "Mostrar as arquivadas"}</span><em>{nArquivadas}</em></button>
       {importar && <Importar item={item} fechar={() => setImportar(false)} ir={ir} />}
     </aside>
   );
@@ -2747,7 +3060,10 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
   aoEncerrarSessao?: (id: number) => void;
   aoRemoverDoCache?: (id: number) => void;
 }) {
-  const { meta, eventos, conectado, apagada, mandar, ouvintes } = useConversa(id);
+  const estaVisivel = useVisivel() && visivel;
+  const estaVisivelRef = useRef(estaVisivel);
+  estaVisivelRef.current = estaVisivel;
+  const { meta, eventos, conectado, apagada, mandar, ouvintes } = useConversa(id, estaVisivel);
   useEffect(() => {
     const t = conectado ? primeiras.get(id) : undefined;
     if (t === undefined) return;
@@ -2873,11 +3189,11 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
   useLayoutEffect(() => {
     const r = rolagem.current;
     if (!r) return;
-    let escondida = r.clientHeight === 0;
+    let escondida = r.clientHeight === 0 || !estaVisivelRef.current;
     let altura = r.clientHeight;
     largura.current = r.clientWidth;
     const ro = new ResizeObserver(() => {
-      if (r.clientHeight === 0) { escondida = true; return; }
+      if (!estaVisivelRef.current || document.hidden || r.clientHeight === 0) { escondida = true; return; }
       const voltou = escondida;
       escondida = false;
       const outraLargura = r.clientWidth !== largura.current;
@@ -2901,11 +3217,37 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
     if (r.firstElementChild) ro.observe(r.firstElementChild);
     return () => ro.disconnect();
   }, [meta == null, setColado]);
+  // ao voltar a ficar visível com a rolagem fora do fundo, ajusta caso a largura tenha mudado enquanto estava oculta
+  useLayoutEffect(() => {
+    if (!estaVisivel) return;
+    const r = rolagem.current;
+    if (!r || !r.clientHeight) return;
+    if (!coladoRef.current && r.clientWidth !== largura.current) {
+      largura.current = r.clientWidth;
+      voltarAoTrecho(r);
+    }
+  }, [estaVisivel]);
   // o que cresce por causa de uma mensagem não conta como um detalhe que você abriu
   useLayoutEffect(() => { mexeuEm.current = 0; }, [eventos]);
+  const rafScrollRef = useRef<number | null>(null);
   useEffect(() => {
-    if (colado) rolagem.current?.scrollTo({ top: rolagem.current.scrollHeight });
-  }, [eventos, meta?.trabalhando, colado]);
+    if (!estaVisivel || document.hidden || !coladoRef.current) return;
+    if (rafScrollRef.current != null) cancelAnimationFrame(rafScrollRef.current);
+    rafScrollRef.current = requestAnimationFrame(() => {
+      rafScrollRef.current = null;
+      if (!estaVisivelRef.current || document.hidden || !coladoRef.current) return;
+      const r = rolagem.current;
+      if (!r) return;
+      r.scrollTo({ top: r.scrollHeight });
+      ultimoTopo.current = r.scrollTop;
+    });
+    return () => {
+      if (rafScrollRef.current != null) {
+        cancelAnimationFrame(rafScrollRef.current);
+        rafScrollRef.current = null;
+      }
+    };
+  }, [eventos, meta?.trabalhando, colado, estaVisivel]);
   useEffect(() => { if (colado) setNovidade(false); }, [colado]);
   useEffect(() => { if (!coladoRef.current) setNovidade(true); }, [eventos]);
   const descer = useCallback(() => {
@@ -3060,6 +3402,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
     });
   }, [aoMudarAtividade, id, trabalhandoAgora, iniciandoAgora, equipeAtivaAgora, pendenciasAtivas]);
   const enviados = useMemo(() => eventos.flatMap((e, i) => (e?.tipo === "usuario" ? e.anexos ?? [] : []).filter((a) => a.caminho).map((a) => ({ ...a, i, hora: e.hora }))).reverse(), [eventos]);
+  const cacheArquivosRef = useRef<Map<string, { edicoes: Mudanca[]; consolidado: DiffConsolidado }>>(new Map());
   const arquivos = useMemo(() => {
     const m = new Map<string, { evento: number; edicoes: Mudanca[]; volta: boolean }>();
     eventos.forEach((e, i) => {
@@ -3076,10 +3419,17 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
         }
       }
     });
-    return [...m].map(([caminho, v]) => {
-      const consolidado = consolidarEdicoes(v.edicoes);
+    const prev = cacheArquivosRef.current;
+    const prox = new Map<string, { edicoes: Mudanca[]; consolidado: DiffConsolidado }>();
+    const res = [...m].map(([caminho, v]) => {
+      const hit = prev.get(caminho);
+      const mesmo = hit != null && hit.edicoes.length === v.edicoes.length && hit.edicoes.every((x, idx) => x === v.edicoes[idx]);
+      const consolidado = mesmo ? hit.consolidado : consolidarEdicoes(v.edicoes);
+      prox.set(caminho, { edicoes: v.edicoes, consolidado });
       return { caminho, evento: v.evento, consolidado, mais: consolidado.mais, menos: consolidado.menos, volta: v.volta };
     });
+    cacheArquivosRef.current = prox;
+    return res;
   }, [eventos]);
   const daEquipe = useArquivosDaEquipe(id, meta?.equipe);
   const [vendo, setVendo] = useState<{ tarefa: number; arquivo: string; consolidado?: DiffConsolidado } | null>(null);

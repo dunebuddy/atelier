@@ -37,12 +37,18 @@ import type { Lugar } from "./components/JanelaSolta";
 
 type Devolvida = { rota: Rota; de?: Lugar | null };
 import * as W from "./workspaces";
+
 import { mudarBarra } from "./deslizarBarra";
 import { useTrocaDeWorkspace } from "./trocaDeWorkspace";
 import { bate, definirAtalhos, doPainel } from "./atalhos";
 import { ouvirTeclasDaJanela } from "./teclasDaJanela";
 import { definirAgentePadrao } from "./components/conversa/agentes";
 import { BarraStatus, diasAutoArquivar, SeletorWorkspace, VisaoGeralWorkspaces } from "./components/Workspaces";
+
+/** Devolve `prev` quando `novo` tem o mesmo conteúdo: o setState não refaz o App (nem os efeitos que dependem dele). */
+function mesmoConteudo<T>(prev: T, novo: T): T {
+  return prev === novo || JSON.stringify(prev) === JSON.stringify(novo) ? prev : novo;
+}
 
 // só carrega quando abre (é grande e quase nunca está na tela)
 const Configuracoes = lazy(() => import("./components/Configuracoes").then((m) => ({ default: m.Configuracoes })));
@@ -161,6 +167,13 @@ export default function App() {
       const novo = typeof f === "function" ? f(atual) : f;
       return novo === atual ? w : { ...w, estados: { ...w.estados, [k]: novo } };
     }), []);
+  // um `mudar` estável por workspace: função nova a cada render anulava o memo(Conteudo) e refazia até os escondidos
+  const mudarPorChave = useRef(new Map<string, ReturnType<typeof mudarDe>>());
+  const mudarEstavel = useCallback((k: string) => {
+    let f = mudarPorChave.current.get(k);
+    if (!f) { f = mudarDe(k); mudarPorChave.current.set(k, f); }
+    return f;
+  }, [mudarDe]);
   const setPainel = useMemo(() => mudarDe(), [mudarDe]);
   const setPainelAtivo = setPainel;
   const ativa = janelaAtiva(painel);
@@ -312,7 +325,8 @@ export default function App() {
 
   const carregarEsquema = useCallback(async () => {
     try {
-      setEsquema(await api.esquema());
+      const e = await api.esquema();
+      setEsquema((p) => mesmoConteudo(p, e));
       setOffline(false);
     } catch {
       setOffline(true);
@@ -320,7 +334,8 @@ export default function App() {
   }, []);
   const carregarVisoes = useCallback(async () => {
     try {
-      setVisoes(await api.visoes());
+      const v = await api.visoes();
+      setVisoes((p) => mesmoConteudo(p, v));
     } catch (e) {
       falhou(e);
     }
@@ -335,7 +350,7 @@ export default function App() {
       const minha = b.bancadas.find((x) => mesmaBancada(x.caminho, decodificarBancada(BANCADA_DA_JANELA!)));
       if (minha) b = { ...b, ativa: minha };
     }
-    setBancadas(b);
+    setBancadas((p) => mesmoConteudo(p, b));
   }).catch(() => {}), []);
 
   useEffect(() => {
@@ -371,7 +386,12 @@ export default function App() {
   }, [configCaminho, recarregarConfig]);
 
   // temas em arquivo: relê ao voltar para a janela (quem editou o .toml vê na hora)
-  const carregarTemas = useCallback(() => api.temas().then((r) => setTemas(r.temas)).catch(() => {}), []);
+  // bancadas: o "mudou" do banco não mexe nelas; relê ao voltar para a janela (focus de verdade)
+  useEffect(() => {
+    window.addEventListener("focus", carregarBancadas);
+    return () => window.removeEventListener("focus", carregarBancadas);
+  }, [carregarBancadas]);
+  const carregarTemas = useCallback(() => api.temas().then((r) => setTemas((p) => mesmoConteudo(p, r.temas))).catch(() => {}), []);
   useEffect(() => {
     carregarTemas();
     window.addEventListener("focus", carregarTemas);
@@ -507,9 +527,9 @@ export default function App() {
   const recarregarTudo = () => {
     window.clearTimeout(tRecarga.current);
     tRecarga.current = window.setTimeout(() => {
-      aoMudarEsquema();
-      carregarBancadas();
-      window.dispatchEvent(new Event("focus"));
+      // temas (arquivos em disco) e bancadas têm o seu fluxo: o "focus" falso acordava tudo, 1×/s durante o streaming.
+      // Quem lê dados da bancada ouve `atelier:dados`.
+      aoMudarEsquema().finally(() => window.dispatchEvent(new Event("atelier:dados")));
     }, 300);
   };
   // uma aba devolvida por uma janela destacada: volta para o workspace e o painel de onde saiu (e para perto da aba
@@ -846,31 +866,8 @@ export default function App() {
     return () => { window.removeEventListener("keydown", f); window.removeEventListener("mouseup", mouse); };
   }, [setPainel]);
 
-  if (offline) {
-    return (
-      <div className="offline">
-        <h2>Não achei a API do atelier</h2>
-        <p>Ela sobe junto com o app, em 127.0.0.1:7477. Se outra cópia do atelier estiver aberta, feche e abra de novo.</p>
-        <button className="btn primario" onClick={aoMudarEsquema}>Tentar de novo</button>
-      </div>
-    );
-  }
-  if (!esquema || !visoes || !ws) return null;
-
-  // a trilha da barra de título: bancada › tipo (do item) › o que está aberto na janela com o foco
-  const visaoDoTipo = (tid: number) => visoes.find((v) => v.filtro?.tipos?.length === 1 && v.filtro.tipos[0] === tid);
-  const trilha: { rotulo: string; rota?: Rota }[] = [{ rotulo: bancadas?.ativa?.nome ?? "atelier", rota: { v: "inicio" } }];
-  const tipoDoItem = rota.v === "item" ? esquema.tipos.find((t) => t.id === ativa?.tipo_id) : undefined;
-  if (tipoDoItem) {
-    const vt = visaoDoTipo(tipoDoItem.id);
-    trilha.push({ rotulo: `${tipoDoItem.icone} ${tipoDoItem.nome}`, rota: vt ? { v: "visao", id: vt.id } : { v: "lista", tipo: tipoDoItem.id } });
-  }
-  if (ativa?.titulo) trilha.push({ rotulo: rota.v === "item" || !ativa.icone ? ativa.titulo : `${ativa.icone} ${ativa.titulo}` });
-
-  // título da janela (e da barra de tarefas) acompanha onde você está, sem o emoji
-  document.title = `${trilha[trilha.length - 1].rotulo.replace(/^\p{Extended_Pictographic}\S*\s+/u, "")} · atelier`;
-
-  const ctx: Contexto = {
+  // estável enquanto esquema e visões não mudam de verdade: ctx novo a cada render anulava o memo(Conteudo)
+  const ctx = useMemo<Contexto | null>(() => esquema && visoes ? {
     esquema,
     visoes,
     criarVisao: async (d) => {
@@ -891,7 +888,32 @@ export default function App() {
       }
     },
     aoMudarEsquema,
-  };
+  } : null, [esquema, visoes, carregarVisoes, aoMudarEsquema]);
+
+  if (offline) {
+    return (
+      <div className="offline">
+        <h2>Não achei a API do atelier</h2>
+        <p>Ela sobe junto com o app, em 127.0.0.1:7477. Se outra cópia do atelier estiver aberta, feche e abra de novo.</p>
+        <button className="btn primario" onClick={aoMudarEsquema}>Tentar de novo</button>
+      </div>
+    );
+  }
+  if (!esquema || !visoes || !ws || !ctx) return null;
+
+  // a trilha da barra de título: bancada › tipo (do item) › o que está aberto na janela com o foco
+  const visaoDoTipo = (tid: number) => visoes.find((v) => v.filtro?.tipos?.length === 1 && v.filtro.tipos[0] === tid);
+  const trilha: { rotulo: string; rota?: Rota }[] = [{ rotulo: bancadas?.ativa?.nome ?? "atelier", rota: { v: "inicio" } }];
+  const tipoDoItem = rota.v === "item" ? esquema.tipos.find((t) => t.id === ativa?.tipo_id) : undefined;
+  if (tipoDoItem) {
+    const vt = visaoDoTipo(tipoDoItem.id);
+    trilha.push({ rotulo: `${tipoDoItem.icone} ${tipoDoItem.nome}`, rota: vt ? { v: "visao", id: vt.id } : { v: "lista", tipo: tipoDoItem.id } });
+  }
+  if (ativa?.titulo) trilha.push({ rotulo: rota.v === "item" || !ativa.icone ? ativa.titulo : `${ativa.icone} ${ativa.titulo}` });
+
+  // título da janela (e da barra de tarefas) acompanha onde você está, sem o emoji
+  document.title = `${trilha[trilha.length - 1].rotulo.replace(/^\p{Extended_Pictographic}\S*\s+/u, "")} · atelier`;
+
 
   const nav: Navegacao = {
     podeVoltar: !!ativa && ativa.pos > 0,
@@ -971,7 +993,7 @@ export default function App() {
           {/* os workspaces abertos ficam montados por trás: trocar não mata terminal nem agente */}
           {ws.abertos.filter((k) => ws.estados[k]).map((k) => (
             <div key={k} data-ws={k} className="workspace" style={{ display: k === ws.ativo ? undefined : "none" }}>
-              <PainelTrabalho estado={ws.estados[k]} mudar={mudarDe(k)} ctx={ctx} ativo={k === ws.ativo} workspace={k} />
+              <PainelTrabalho estado={ws.estados[k]} mudar={mudarEstavel(k)} ctx={ctx} ativo={k === ws.ativo} workspace={k} />
             </div>
           ))}
         </main>

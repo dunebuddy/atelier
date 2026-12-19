@@ -7,6 +7,7 @@ import { abrirWorkspace } from "./Workspaces";
 import { api, Esquema, Item, Nota, Propriedade, propsDoTipo, Valor } from "../api";
 import { avisar, falhou, guardar, ler, lerBase64, Rota } from "../ui";
 import { useAoReaparecer, useVisivel } from "../visivel";
+import { ouvirDados } from "../dados";
 import { dataHora } from "../visao";
 import { cronometro } from "../telemetria";
 import { Historico } from "./Historico";
@@ -64,11 +65,11 @@ export function PaginaItem({
     carregar();
   }, [carregar]);
 
-  // relê ao voltar para o app e ao reaparecer (aba, workspace); escondida, fica quieta
+  // relê ao voltar para o app, quando o banco muda (`atelier:dados`) e ao reaparecer (aba, workspace); escondida, fica quieta
   useEffect(() => {
     if (!visivel) return;
-    window.addEventListener("focus", carregar);
-    return () => window.removeEventListener("focus", carregar);
+    const o = ouvirDados(carregar, 1000);
+    return o.parar;
   }, [visivel, carregar]);
   // num vai-e-volta rápido o texto digitado pode ainda não ter sido gravado (o editor espera meio segundo): não relê
   useAoReaparecer(visivel, (ms) => { if (ms > 1000) carregar(); });

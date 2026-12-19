@@ -8,6 +8,9 @@ export const DE_FABRICA = ["claro", "escuro", "nord"] as const;
 
 const CORES_ETIQUETA = ["gray", "brown", "orange", "yellow", "green", "blue", "purple", "pink", "red"];
 let aplicadas: string[] = [];
+// assinatura do último tema posto no documento: pedir o mesmo tema de novo (a lista de temas relida a cada
+// "mudou" do banco devolve um array novo, mas igual) não pode refazer o estilo do :root inteiro
+let ultimo: { chave: string; base: string } | null = null;
 
 // as cores dos gráficos (Configurações → Aparência); "" = o padrão do atelier
 let graficos = { categorias: "", escala: "" };
@@ -26,17 +29,22 @@ export function definirGraficos(g?: { categorias: string; escala: string }) {
 
 export function aplicarTema(id: string, temas: TemaArquivo[]) {
   const raiz = document.documentElement;
+  const t = temas.find((x) => x.id === id && !x.erro);
+  const base = t ? (t.base === "claro" ? "claro" : "escuro") : (DE_FABRICA as readonly string[]).includes(id) ? id : "nord";
+  const chave = JSON.stringify([id, base, t ? [t.cores ?? {}, t.etiquetas ?? {}] : null]);
+  // nada mudou (e ninguém mexeu no atributo por fora): não toca no DOM
+  if (ultimo?.chave === chave && raiz.dataset.tema === ultimo.base) return;
+  ultimo = { chave, base };
   for (const v of aplicadas) raiz.style.removeProperty(v);
   aplicadas = [];
 
-  const t = temas.find((x) => x.id === id && !x.erro);
   if (!t) {
-    raiz.dataset.tema = (DE_FABRICA as readonly string[]).includes(id) ? id : "nord";
+    raiz.dataset.tema = base;
     pintarGraficos();
     return;
   }
   // a base dá os controles do sistema e tudo o que o arquivo não disser
-  raiz.dataset.tema = t.base === "claro" ? "claro" : "escuro";
+  raiz.dataset.tema = base;
   const por = (nome: string, valor: string) => {
     raiz.style.setProperty(`--${nome}`, valor);
     aplicadas.push(`--${nome}`);

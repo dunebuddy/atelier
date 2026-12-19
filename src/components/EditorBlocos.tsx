@@ -16,6 +16,7 @@ import { api, Esquema, Item, Propriedade, urlDoArquivo } from "../api";
 import { abrir } from "../ui";
 import { desenharMermaid } from "../mermaid";
 import { Seletor } from "./Seletor";
+import { ouvirDados } from "../dados";
 
 // célula com um parágrafo só: assim a tabela sempre volta como tabela de markdown (com lista ou várias linhas dentro,
 // o `tiptap-markdown` gravaria HTML, que o editor não lê de volta)
@@ -264,8 +265,8 @@ function ListaNoTexto({ texto, codigo, aoClicar, aberto }: { texto: string; codi
   useEffect(() => {
     (esquemaCache ??= api.esquema()).then(setEsquema).catch(() => { esquemaCache = null; });
     const f = () => setRecarga((n) => n + 1);
-    window.addEventListener("focus", f);
-    return () => window.removeEventListener("focus", f);
+    const o = ouvirDados(f);
+    return o.parar;
   }, []);
   useEffect(() => {
     if (!codigo) return;

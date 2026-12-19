@@ -49,6 +49,7 @@ fn preparar_janela(janela: &tauri::WebviewWindow) {
     {
         microfone_linux(janela);
         menu_linux(janela);
+        memoria_linux(janela);
     }
     #[cfg(target_os = "macos")]
     let _ = janela;
@@ -104,6 +105,23 @@ fn microfone_linux(janela: &tauri::WebviewWindow) {
             }
             false
         });
+    });
+}
+
+/// Higiene de memória no Linux: o wry liga o cache de páginas (voltar/avançar) e deixa o contexto no modelo de cache de
+/// navegador, que guarda muito no WebKitWebProcess/NetworkProcess; para uma SPA local isso só ocupa RAM. Desliga o
+/// cache de páginas e usa o modelo de visualizador de documento. Sem limite de pressão de memória (nada que mate o
+/// processo da tela). Sites (`site-*`) não passam por aqui e seguem com o cache normal.
+#[cfg(target_os = "linux")]
+fn memoria_linux(janela: &tauri::WebviewWindow) {
+    let _ = janela.with_webview(|w| {
+        use webkit2gtk::{CacheModel, SettingsExt, WebContextExt, WebViewExt};
+        if let Some(s) = w.inner().settings() {
+            s.set_enable_page_cache(false);
+        }
+        if let Some(ctx) = w.inner().context() {
+            ctx.set_cache_model(CacheModel::DocumentViewer);
+        }
     });
 }
 

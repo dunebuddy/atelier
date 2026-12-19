@@ -8,6 +8,7 @@ import { falhou, guardar, ler, mostrar, Rota } from "../ui";
 import { useSinal } from "./chat/estado";
 import { datasDo } from "../visao";
 import { visivelNaVisao } from "./Visao";
+import { ouvirDados, type OuvinteDeDados } from "../dados";
 import { Popover, usePopover } from "./Popover";
 import { ArvoreVisao } from "./Arvore";
 import { copiarLink, linkVisao } from "../links";
@@ -64,23 +65,43 @@ export function Sidebar({
     window.addEventListener("mouseup", soltar);
   };
 
-  // contagem ao lado de cada visão (menos a linha do tempo); relê a cada 30 s e ao voltar para a janela
+  // contagem ao lado de cada visão (menos a linha do tempo); relê a cada 30 s, ao voltar para a janela e quando o
+  // banco muda (`atelier:dados`, no máximo a cada ~1,5 s, nunca escondida e sem empilhar rodadas). A dependência é a
+  // assinatura das visões, não o objeto: `esquema` e `visoes` chegam em sequência e não podem disparar 2–3 rodadas.
+  const esquemaRef = useRef(esquema);
+  esquemaRef.current = esquema;
+  const visoesRef = useRef(visoes);
+  visoesRef.current = visoes;
+  const assinaturaVisoes = visoes.map((v) => `${v.id}:${v.layout ?? ""}:${JSON.stringify(v.filtro ?? {})}`).join("|");
+  const contador = useRef<OuvinteDeDados | null>(null);
   useEffect(() => {
-    const contar = () => {
-      for (const v of visoes) {
-        if (v.layout === "linha") continue;
-        const datas = v.filtro?.periodo ? datasDo(v.filtro.periodo) : null;
-        api.itensDaVisao(v.filtro ?? {}, datas)
-          .then((l) => setContagens((c) => ({ ...c, [v.id]: l.filter((i) => visivelNaVisao(esquema, v.filtro ?? {}, i)).length })))
-          .catch(() => {});
+    const contar = () => Promise.all(visoesRef.current.map(async (v) => {
+      if (v.layout === "linha") return null;
+      const datas = v.filtro?.periodo ? datasDo(v.filtro.periodo) : null;
+      try {
+        const l = await api.itensDaVisao(v.filtro ?? {}, datas);
+        return [v.id, l.filter((i) => visivelNaVisao(esquemaRef.current, v.filtro ?? {}, i)).length] as const;
+      } catch {
+        return null;
       }
-    };
-    contar();
+    })).then((rs) => setContagens((c) => {
+      let n = c;
+      for (const r of rs) if (r && n[r[0]] !== r[1]) n = { ...n, [r[0]]: r[1] };
+      return n;
+    }));
+    const o = ouvirDados(contar);
+    contador.current = o;
+    o.pedir(true);
     // escondido (minimizado, na bandeja) não conta; ao voltar, o focus conta de novo
-    const t = window.setInterval(() => { if (!document.hidden) contar(); }, 30000);
-    window.addEventListener("focus", contar);
-    return () => { window.clearInterval(t); window.removeEventListener("focus", contar); };
-  }, [visoes, esquema]);
+    const t = window.setInterval(() => { if (!document.hidden) o.pedir(false); }, 30000);
+    return () => { window.clearInterval(t); o.parar(); contador.current = null; };
+  }, [assinaturaVisoes]);
+  // o esquema mudou (propriedade, opção...): conta de novo, mas sem furar o intervalo mínimo
+  const primeiroEsquema = useRef(true);
+  useEffect(() => {
+    if (primeiroEsquema.current) { primeiroEsquema.current = false; return; }
+    contador.current?.pedir(false);
+  }, [esquema]);
 
   // arrastar uma visão para cima de outra: fica antes dela e no mesmo grupo
   const soltar = async (id: number, alvo: Visao | null, grupo: string | null) => {
@@ -193,20 +214,22 @@ export function Sidebar({
   const [consultas, setConsultas] = useState<{ id: number; nome: string; sql: string }[]>([]);
   useEffect(() => {
     const carregar = () => api.consultas().then(setConsultas).catch(() => setConsultas([]));
-    carregar();
-    window.addEventListener("atelier:consultas", carregar);
-    window.addEventListener("focus", carregar);
-    return () => { window.removeEventListener("atelier:consultas", carregar); window.removeEventListener("focus", carregar); };
+    const o = ouvirDados(carregar);
+    const agora = () => o.pedir(true);
+    o.pedir(true);
+    window.addEventListener("atelier:consultas", agora);
+    return () => { window.removeEventListener("atelier:consultas", agora); o.parar(); };
   }, [bancadas?.ativa?.caminho]);
 
   // favoritos: os documentos com estrela, um por um
   const [favoritos, setFavoritos] = useState<Item[]>([]);
   useEffect(() => {
     const carregar = () => api.itensDaVisao({ favoritos: true }, null).then(setFavoritos).catch(() => setFavoritos([]));
-    carregar();
-    window.addEventListener("atelier:favoritos", carregar);
-    window.addEventListener("focus", carregar);
-    return () => { window.removeEventListener("atelier:favoritos", carregar); window.removeEventListener("focus", carregar); };
+    const o = ouvirDados(carregar);
+    const agora = () => o.pedir(true);
+    o.pedir(true);
+    window.addEventListener("atelier:favoritos", agora);
+    return () => { window.removeEventListener("atelier:favoritos", agora); o.parar(); };
   }, [bancadas?.ativa?.caminho]);
 
   // a coluna de ícones: clicar na parte que já está aberta recolhe a barra

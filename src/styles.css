@@ -171,7 +171,7 @@ kbd {
 .bt-esq, .bt-dir { display: flex; align-items: center; gap: 2px; min-width: 0; }
 .bt-esq { flex: 1; }
 /* à direita, como na barra do app do Claude: só ícones, discretos, do mesmo tamanho; depois os da janela */
-.bt-dir { flex: 1; justify-content: flex-end; gap: 2px; align-self: stretch; }
+.bt-dir { flex: none; justify-content: flex-end; gap: 2px; align-self: stretch; }
 .bt-dir > .bt-btn { min-width: 32px; height: 32px; padding: 0 8px; border-radius: 8px; color: var(--texto-3); }
 .marca { flex-shrink: 0; margin-right: 8px; }
 .bt-btn {
@@ -194,7 +194,7 @@ kbd {
 .trilha .sep { color: var(--texto-3); margin: 0 1px; }
 
 .bt-busca {
-  width: min(380px, 32vw); height: 30px; display: flex; align-items: center; gap: 8px; padding: 0 8px 0 11px;
+  width: clamp(190px, 20vw, 280px); height: 30px; display: flex; margin-right: 6px; align-items: center; gap: 8px; padding: 0 8px 0 11px;
   border-radius: 9px; background: var(--hover); color: var(--texto-3); font-size: 13px; flex-shrink: 1;
   border: 1px solid transparent;
 }
@@ -288,7 +288,7 @@ body.redimensionando-v, body.redimensionando-v * { cursor: ns-resize !important;
 /* trocando de workspace: o que sai desliza por cima do lugar dele; o recorte deixa passar a borda de 1 px dos painéis */
 .principal.trocando { clip-path: inset(-1px); }
 .workspace.saindo { position: absolute; inset: 0; pointer-events: none; }
-.seletor-ws { gap: 6px; max-width: 240px; border: 1px solid var(--borda); }
+.seletor-ws { gap: 6px; max-width: min(480px, 38vw); min-width: 120px; flex-shrink: 1; border: 1px solid var(--borda); }
 .seletor-ws .ws-nome { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
 .ws-conta { font-size: 10.5px; background: var(--acento-suave); color: var(--acento); border-radius: 999px; padding: 0 6px; }
 .ws-linha { cursor: pointer; }

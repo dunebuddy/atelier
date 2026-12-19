@@ -16,7 +16,6 @@
 .cv-aba { position: relative; width: 100%; height: 100%; overflow: hidden; }
 .cv-aba-camada { position: absolute; inset: 0; }
 .cv-aba-camada.guardada { clip-path: inset(100%); z-index: -1; pointer-events: none; }
-.cv-aba-camada.guardada :is(.cv-gira, .pontos i, .cv-onda i) { animation-play-state: paused; }
 .cv-tela { height: 100%; min-height: 0; display: flex; background: var(--bg); color: var(--texto); font-size: 14px; overflow: hidden; }
 :where(.cv-tela) button { font: inherit; color: inherit; background: none; border: none; cursor: pointer; }
 :where(.cv-tela) button:disabled { cursor: default; }
@@ -335,8 +334,25 @@
 .cv-botao:disabled { opacity: .55; }
 
 .cv-lista-item.arquivada { opacity: .6; }
-.cv-lista-rodape { margin-top: auto; display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--texto-3); padding: 8px; }
-.cv-lista-rodape:hover { color: var(--texto-2); }
+/* sessão desligada (unloaded): esmaecida, volta a ler bem ao pairar, focar ou abrir */
+.cv-lista-item.desligada { opacity: .56; }
+.cv-lista-item.desligada .cv-selo { filter: saturate(.55); }
+.cv-lista-item.desligada:hover, .cv-lista-item.desligada:focus-visible, .cv-lista-item.desligada.ativo { opacity: .92; }
+.cv-lista-item.desligada:hover .cv-selo, .cv-lista-item.desligada:focus-visible .cv-selo, .cv-lista-item.desligada.ativo .cv-selo { filter: none; }
+.cv-lista-item.desligada.arquivada { opacity: .5; }
+.cv-lista-item.desligada.arquivada:hover, .cv-lista-item.desligada.arquivada:focus-visible, .cv-lista-item.desligada.arquivada.ativo { opacity: .86; }
+.cv-lista-item.desligada.arquivada .cv-arq-badge { filter: none; }
+.cv-lista-selo { position: relative; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.cv-arq-badge { position: absolute; right: -3px; bottom: -3px; width: 12px; height: 12px; border-radius: 50%; background: var(--bg-elev); border: 1px solid var(--borda-forte, var(--borda)); color: var(--texto-2); display: inline-flex; align-items: center; justify-content: center; pointer-events: none; box-shadow: 0 1px 2px rgba(0, 0, 0, .25); }
+.cv-viva-ponto { flex-shrink: 0; width: 6px; height: 6px; border-radius: 50%; background: var(--t-green); margin: 0 -2px 0 0; }
+.cv-lista-sep { display: flex; align-items: center; gap: 6px; padding: 6px 8px 2px; font-size: 10.5px; color: var(--texto-3); text-transform: uppercase; letter-spacing: .04em; }
+.cv-lista-sep::after { content: ""; flex: 1; height: 1px; background: var(--borda); order: 1; }
+.cv-lista-sep em { font-style: normal; order: 2; }
+.cv-lista-rodape { margin-top: auto; width: 100%; text-align: left; display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--texto-3); padding: 8px; }
+.cv-lista-rodape::after { content: ""; flex: 1; height: 1px; background: var(--borda); order: 1; }
+.cv-lista-rodape em { font-style: normal; order: 2; font-variant-numeric: tabular-nums; }
+.cv-lista-rodape:hover { color: var(--texto); }
+.cv-lista-rodape:hover::after { background: var(--borda-forte, var(--borda)); }
 .cv-lista-rotulo { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .cv-modal-fundo { position: fixed; inset: 0; z-index: 50; background: rgba(0,0,0,.35); display: grid; place-items: center; }
@@ -640,6 +656,20 @@
 @media (prefers-reduced-motion: reduce) {
   .cv-respira { animation: none; }
   .cv-luz, .cv-tarefas .fazendo .texto, .orq-trab.rodando .orq-trab-texto b, .cv-sub-lado.rodando .nome { animation: none; background: none; -webkit-text-fill-color: currentColor; }
+}
+/* fora de vista (aba/workspace escondido ou conversa em cache): pausa animações contínuas para não gastar WebKit */
+:is(.janela.guardada, .cv-aba-camada.guardada) :is(
+  .cv-gira,
+  .pontos i,
+  .cv-onda i,
+  .cv-pontinhos i,
+  .cv-respira,
+  .cv-luz,
+  .cv-tarefas .fazendo .texto,
+  .orq-trab.rodando .orq-trab-texto b,
+  .cv-sub-lado.rodando .nome
+) {
+  animation-play-state: paused;
 }
 
 /* janela estreita: a lista de conversas abre por cima do chat, sem espremer */

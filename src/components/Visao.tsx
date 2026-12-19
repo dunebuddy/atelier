@@ -15,6 +15,7 @@ import { LinhaDoTempo } from "./LinhaDoTempo";
 import { Popover, usePopover } from "./Popover";
 import { Etiqueta, IconeEspecie } from "./Valor";
 import { useAoReaparecer, useVisivel } from "../visivel";
+import { ouvirDados } from "../dados";
 import { cronometro } from "../telemetria";
 
 // só carrega quando o Paulo pede para exportar
@@ -170,12 +171,12 @@ export function VisaoTela({
     return () => window.removeEventListener("atelier:filtrar", f);
   }, [visivel]);
 
-  // o agente pode mudar as coisas por fora: relê ao voltar para a janela e a cada 15 s (escondida, só ao reaparecer)
+  // o agente pode mudar as coisas por fora: relê ao voltar para a janela, quando o banco muda (`atelier:dados`) e a cada 15 s (escondida, só ao reaparecer)
   useEffect(() => {
     if (!visivel) return;
-    window.addEventListener("focus", carregar);
+    const o = ouvirDados(carregar, 1000);
     const t = window.setInterval(carregar, 15000);
-    return () => { window.removeEventListener("focus", carregar); window.clearInterval(t); };
+    return () => { o.parar(); window.clearInterval(t); };
   }, [visivel, carregar]);
   useAoReaparecer(visivel, carregar);
 

@@ -861,3 +861,446 @@
   color: var(--texto);
   margin-top: 4px;
 }
+
+/* ---------- Transferências e Filas (Kazaa/Torrent) no popover da barra de status ---------- */
+.bs-rede-conflito-arquivo {
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--b-yellow);
+  background: var(--c-yellow);
+  color: var(--t-yellow);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.bs-rede-conflito-arquivo code {
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.bs-rede-conflito-backups {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 4px;
+}
+
+.bs-rede-conflito-backup-item {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  opacity: 0.92;
+}
+
+.bs-rede-carga {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bs-rede-sec-cab {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--texto-2);
+}
+
+.bs-rede-taxas {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--texto-2);
+}
+
+.bs-rede-filas {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.bs-rede-ok {
+  color: var(--t-green);
+  font-weight: 500;
+}
+
+.bs-rede-sync {
+  color: var(--t-blue);
+  font-weight: 500;
+}
+
+.bs-rede-transfers {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--borda);
+  max-height: 190px;
+  overflow-y: auto;
+}
+
+.bs-rede-transfer {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bs-rede-transfer-topo {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--texto);
+  min-width: 0;
+}
+
+.bs-rede-prio {
+  font-size: 10px;
+  padding: 0 5px;
+  line-height: 1.5;
+  flex-shrink: 0;
+}
+
+.bs-rede-transfer-seta {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--texto-3);
+  flex-shrink: 0;
+}
+
+.bs-rede-transfer-nome {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bs-rede-transfer-pct {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--texto-2);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.bs-rede-barra {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--borda);
+  overflow: hidden;
+}
+
+.bs-rede-barra-preench {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--t-blue);
+  transition: width 180ms ease-out;
+}
+
+.bs-rede-barra-preench.up {
+  background: var(--t-green);
+}
+
+/* ---------- Explorador de Arquivos: itens remotos, progresso inline, grade e painel 202 ---------- */
+.ex-modo-grupo {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--borda);
+  background: var(--bg-fundo);
+}
+
+.ex-modo-grupo .btn-icone {
+  padding: 3px 5px;
+}
+
+.ex-modo-grupo .btn-icone.ativo {
+  background: var(--hover);
+  color: var(--texto);
+}
+
+.ex-entrada.remoto {
+  color: var(--texto-3);
+}
+
+.ex-entrada.remoto .ex-nome {
+  color: var(--texto-2);
+}
+
+.ex-entrada.baixando .ex-nome {
+  color: var(--texto);
+}
+
+.ex-remoto-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--borda-forte);
+  background: var(--bg-fundo);
+  color: var(--texto-3);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+  flex-shrink: 0;
+}
+
+.ex-remoto-badge.baixando {
+  border-color: var(--b-blue);
+  background: var(--c-blue);
+  color: var(--t-blue);
+}
+
+.ex-remoto-mini-barra {
+  display: inline-block;
+  width: 28px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--borda);
+  overflow: hidden;
+}
+
+.ex-remoto-mini-barra > span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--t-blue);
+  transition: width 180ms ease-out;
+}
+
+/* Modo grade do Explorador (miniaturas locais e placeholders remotos) */
+.ex-grade {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));
+  align-content: start;
+  gap: 8px;
+  padding: 10px;
+}
+
+.ex-grade-vazio {
+  grid-column: 1 / -1;
+}
+
+.ex-grade-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--borda);
+  background: var(--bg-elev);
+  text-align: left;
+  color: var(--texto-2);
+  overflow: hidden;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.ex-grade-item:hover {
+  border-color: var(--borda-forte);
+  background: var(--hover);
+  color: var(--texto);
+}
+
+.ex-grade-item.remoto {
+  border-style: dashed;
+}
+
+.ex-grade-item.baixando {
+  border-color: var(--b-blue);
+}
+
+.ex-grade-thumb,
+.ex-grade-placeholder {
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  border-radius: 7px;
+  background: var(--bg-fundo);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  position: relative;
+}
+
+.ex-grade-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.ex-grade-placeholder {
+  color: var(--texto-3);
+}
+
+.ex-grade-placeholder.baixando {
+  background: var(--c-blue);
+  color: var(--t-blue);
+}
+
+.ex-grade-placeholder-rotulo {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.ex-grade-barra {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--borda);
+  overflow: hidden;
+}
+
+.ex-grade-barra > div {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--t-blue);
+  transition: width 180ms ease-out;
+}
+
+.ex-grade-rodape {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 0 2px;
+}
+
+.ex-grade-rodape .ex-nome {
+  font-size: 12.5px;
+}
+
+.ex-grade-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 18px;
+}
+
+/* Painel não-bloqueante de hidratação (202 Accepted) na Prévia */
+.ex-hidratacao-wrap {
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--bg-fundo);
+}
+
+.ex-hidratacao-cartao {
+  width: 100%;
+  max-width: 420px;
+  padding: 22px 24px;
+  border-radius: 14px;
+  border: 1px solid var(--borda-forte);
+  background: var(--bg-elev);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+}
+
+.ex-hidratacao-cartao.baixando {
+  border-color: var(--b-blue);
+}
+
+.ex-hidratacao-icone {
+  width: 48px;
+  height: 48px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  background: var(--bg-fundo);
+  color: var(--texto-2);
+}
+
+.ex-hidratacao-cartao.baixando .ex-hidratacao-icone {
+  background: var(--c-blue);
+  color: var(--t-blue);
+}
+
+.ex-hidratacao-nome {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--texto);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ex-hidratacao-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--texto-2);
+}
+
+.ex-hidratacao-barra {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--borda);
+  overflow: hidden;
+  margin-top: 2px;
+}
+
+.ex-hidratacao-barra-preench {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--t-blue);
+  transition: width 180ms ease-out;
+}
+
+.ex-hidratacao-meta {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  font-family: var(--mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--texto-2);
+}
+
+.ex-hidratacao-meta strong {
+  color: var(--texto);
+}
+
+.ex-hidratacao-dica {
+  margin: 0;
+  font-size: 12px;
+  color: var(--texto-3);
+}
+
+.ex-hidratacao-acoes {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}

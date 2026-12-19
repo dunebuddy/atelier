@@ -1,6 +1,15 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, ExternalLink, Pause, Play, Send, Settings } from "lucide-react";
-import { api, type ConflitoTexto, type EstadoRedeUi, type HandoffTelaInfo } from "../api";
+import {
+  api,
+  formatarBytes,
+  formatarTaxa,
+  type ConflitoTexto,
+  type EstadoRedeUi,
+  type EventoRedeTela,
+  type HandoffTelaInfo,
+  type TransferenciaAtivaUi,
+} from "../api";
 import { avisar, falhou, mostrar } from "../ui";
 import { dataHora } from "../visao";
 import { Popover, usePopover } from "./Popover";
@@ -19,12 +28,23 @@ function rotuloPendencias(n: number): string {
   return `${n} ${n === 1 ? "pendência" : "pendências"}`;
 }
 
+function rotuloArquivos(n: number): string {
+  return `${n} ${n === 1 ? "arquivo" : "arquivos"}`;
+}
+
+function nomeCurtoCaminho(caminhoRel: string): string {
+  const partes = caminhoRel.split(/[\\/]/).filter(Boolean);
+  return partes.pop() ?? caminhoRel;
+}
+
 /** Indicador discreto da Rede Pessoal na barra de status. Oculto por completo quando a rede está desligada ou indisponível. */
 export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: number; conversa_id?: number } } = {}) {
   const [estado, setEstado] = useState<EstadoRedeUi | null>(null);
   const [conflitos, setConflitos] = useState<ConflitoTexto[] | null>(null);
+  const [backupsConflito, setBackupsConflito] = useState<string[]>([]);
   const [alternando, setAlternando] = useState(false);
   const [enviandoHandoff, setEnviandoHandoff] = useState(false);
+  const timerRefreshRef = useRef<number | null>(null);
   const pop = usePopover();
 
   const carregar = useCallback(() => {
@@ -36,6 +56,14 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
       });
   }, []);
 
+  const agendarRefreshLeve = useCallback(() => {
+    if (timerRefreshRef.current != null) return;
+    timerRefreshRef.current = window.setTimeout(() => {
+      timerRefreshRef.current = null;
+      carregar();
+    }, 2000);
+  }, [carregar]);
+
   const carregarConflitos = useCallback(() => {
     api
       .conflitosTexto()
@@ -45,7 +73,67 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
 
   useEffect(() => {
     carregar();
-    const aoEvento = () => carregar();
+    const aoEvento = (ev: Event) => {
+      const d = (ev as CustomEvent<EventoRedeTela>).detail;
+      if (d?.evento === "arquivo_progresso" && d.arquivo_uuid) {
+        const direcao: "down" | "up" = d.direcao === "up" ? "up" : "down";
+        const pct = Math.max(0, Math.min(100, Math.round(d.progresso_pct ?? 0)));
+        const baixados = d.bytes_baixados ?? 0;
+        const tam = d.tamanho_bytes ?? 0;
+        setEstado((prev) => {
+          if (!prev) return prev;
+          const lista = prev.transferencias_ativas ?? [];
+          const idx = lista.findIndex(
+            (t) =>
+              t.arquivo_uuid === d.arquivo_uuid &&
+              t.direcao === direcao &&
+              (!d.bancada_id || t.bancada_id === d.bancada_id),
+          );
+          let prox: TransferenciaAtivaUi[];
+          if (idx >= 0) {
+            prox = lista.map((t, i) =>
+              i === idx
+                ? {
+                    ...t,
+                    bytes_baixados: baixados,
+                    tamanho_bytes: tam || t.tamanho_bytes,
+                    progresso_pct: pct,
+                  }
+                : t,
+            );
+          } else {
+            prox = [
+              ...lista,
+              {
+                bancada_id: d.bancada_id ?? "",
+                bancada: "",
+                arquivo_uuid: d.arquivo_uuid!,
+                caminho_relativo: d.caminho_relativo ?? d.arquivo_uuid!,
+                prioridade: "p0",
+                bytes_baixados: baixados,
+                tamanho_bytes: tam,
+                progresso_pct: pct,
+                direcao,
+              },
+            ];
+          }
+          return { ...prev, transferencias_ativas: prox };
+        });
+        agendarRefreshLeve();
+        return;
+      }
+
+      if (d?.evento === "conflito_salvo" && d.caminho_backup) {
+        const bk = d.caminho_backup;
+        setBackupsConflito((prev) => [bk, ...prev.filter((c) => c !== bk)].slice(0, 10));
+      }
+
+      if (timerRefreshRef.current != null) {
+        window.clearTimeout(timerRefreshRef.current);
+        timerRefreshRef.current = null;
+      }
+      carregar();
+    };
     const aoFoco = () => {
       if (!document.hidden) carregar();
     };
@@ -54,19 +142,25 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
     return () => {
       window.removeEventListener("atelier:rede", aoEvento);
       window.removeEventListener("focus", aoFoco);
+      if (timerRefreshRef.current != null) {
+        window.clearTimeout(timerRefreshRef.current);
+        timerRefreshRef.current = null;
+      }
     };
-  }, [carregar]);
+  }, [carregar, agendarRefreshLeve]);
 
   const conflitosTextoCount = estado?.conflitos_texto ?? 0;
+  const conflitosArquivoCount = estado?.conflitos_arquivo ?? 0;
 
   useEffect(() => {
     if (!pop.ancora) return;
+    carregar();
     if (conflitosTextoCount > 0) {
       carregarConflitos();
     } else {
       setConflitos([]);
     }
-  }, [pop.ancora, conflitosTextoCount, carregarConflitos]);
+  }, [pop.ancora, conflitosTextoCount, carregar, carregarConflitos]);
 
   // 100% opt-in: zero poluição visual quando desligada ou sem feature `rede`
   if (!estado || estado.estado === "desligada") return null;
@@ -85,17 +179,27 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
 
   const pausada = estado.estado === "pausada";
   const atencao = estado.sinal_atencao;
-  const temConflito = conflitosTextoCount > 0;
+  const totalConflitos = conflitosTextoCount + conflitosArquivoCount;
+  const temConflito = totalConflitos > 0;
   const emDia = estado.p1_em_dia;
 
-  // Prioridade visual (§7.5)
+  const p0Pendentes = estado.p0_pendentes ?? 0;
+  const p2Pendentes = estado.p2_pendentes ?? 0;
+  const bytesP0 = estado.bytes_pendentes_p0 ?? 0;
+  const bytesP2 = estado.bytes_pendentes_p2 ?? 0;
+  const taxaDown = estado.taxa_down_bps ?? 0;
+  const taxaUp = estado.taxa_up_bps ?? 0;
+  const transferencias = estado.transferencias_ativas ?? [];
+  const temAtividadeCarga = taxaDown > 0 || taxaUp > 0 || p0Pendentes > 0 || p2Pendentes > 0 || transferencias.length > 0;
+
+  // Prioridade visual (§7.5 + estilo Kazaa/Torrent na barra de status)
   let textoBotao: string;
   let classeEstado: string;
   if (atencao) {
     textoBotao = "⚠ Atenção";
     classeEstado = "atencao";
   } else if (temConflito) {
-    textoBotao = conflitosTextoCount > 1 ? `⚠ Conflito salvo (${conflitosTextoCount})` : "⚠ Conflito salvo";
+    textoBotao = totalConflitos > 1 ? `⚠ Conflito salvo (${totalConflitos})` : "⚠ Conflito salvo";
     classeEstado = "conflito";
   } else if (pausada) {
     textoBotao =
@@ -103,6 +207,22 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
         ? `⏸ Rede pausada · ${rotuloPendencias(estado.pendencias_sync)}`
         : "⏸ Rede pausada";
     classeEstado = "pausada";
+  } else if (taxaDown > 0 || p0Pendentes > 0) {
+    const soP2 = emDia && p0Pendentes === 0 && p2Pendentes > 0;
+    if (soP2) {
+      textoBotao = `✓ P1 · ↓ ${taxaDown > 0 ? formatarTaxa(taxaDown) : formatarBytes(bytesP2)}`;
+    } else if (taxaDown > 0) {
+      textoBotao = `↓ ${formatarTaxa(taxaDown)}`;
+    } else {
+      textoBotao = `↓ ${bytesP0 > 0 ? formatarBytes(bytesP0) : `${p0Pendentes} P0`}`;
+    }
+    classeEstado = "sincronizando";
+  } else if (emDia && p2Pendentes > 0) {
+    textoBotao = `✓ P1 · ↓ ${bytesP2 > 0 ? formatarBytes(bytesP2) : rotuloArquivos(p2Pendentes)}`;
+    classeEstado = "sincronizando";
+  } else if (taxaUp > 0) {
+    textoBotao = `↑ ${formatarTaxa(taxaUp)}`;
+    classeEstado = "sincronizando";
   } else if (outrosAtivos.length === 0) {
     textoBotao = "✓ Rede ativa";
     classeEstado = "ativa";
@@ -120,16 +240,20 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
   const seloCabecalho = atencao
     ? { classe: "cor-red", texto: "atenção" }
     : temConflito
-      ? { classe: "cor-yellow", texto: conflitosTextoCount > 1 ? `${conflitosTextoCount} conflitos` : "conflito" }
+      ? { classe: "cor-yellow", texto: totalConflitos > 1 ? `${totalConflitos} conflitos` : "conflito" }
       : pausada
         ? { classe: "cor-yellow", texto: "pausada" }
-        : outrosAtivos.length === 0
-          ? { classe: "cor-green", texto: "ativa" }
-          : paresOnline.length > 0 && emDia
-            ? { classe: "cor-green", texto: "sincronizado" }
-            : paresOnline.length > 0
-              ? { classe: "cor-blue", texto: "sincronizando" }
-              : { classe: "cor-gray", texto: "offline" };
+        : taxaDown > 0 || p0Pendentes > 0 || p2Pendentes > 0
+          ? { classe: "cor-blue", texto: "transferindo" }
+          : taxaUp > 0
+            ? { classe: "cor-blue", texto: "enviando" }
+            : outrosAtivos.length === 0
+              ? { classe: "cor-green", texto: "ativa" }
+              : paresOnline.length > 0 && emDia
+                ? { classe: "cor-green", texto: "sincronizado" }
+                : paresOnline.length > 0
+                  ? { classe: "cor-blue", texto: "sincronizando" }
+                  : { classe: "cor-gray", texto: "offline" };
 
   const alternarPausa = async () => {
     setAlternando(true);
@@ -189,15 +313,15 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
           atencao
             ? `Atenção na Rede Pessoal (${handle}): ${estado.motivo_atencao ?? "verifique as configurações de rede"}`
             : temConflito
-              ? `Rede Pessoal (${handle}): ${conflitosTextoCount} ${conflitosTextoCount === 1 ? "conflito de edição salvo" : "conflitos de edição salvos"} em Versões. Clique para revisar.`
-              : `Rede Pessoal (${handle}): ${textoBotao}. Clique para ver pares ou pausar a rede.`
+              ? `Rede Pessoal (${handle}): ${totalConflitos} ${totalConflitos === 1 ? "conflito salvo" : "conflitos salvos"}. Clique para revisar.`
+              : `Rede Pessoal (${handle}): ${textoBotao}. Clique para ver transferências, filas, pares ou pausar a rede.`
         }
       >
         <span>{textoBotao}</span>
       </button>
 
       {pop.ancora && (
-        <Popover ancora={pop.ancora} aoFechar={pop.fechar} largura={320}>
+        <Popover ancora={pop.ancora} aoFechar={pop.fechar} largura={348}>
           <div className="bs-rede-cab">
             <div className="menu-rotulo" style={{ padding: 0 }}>
               Rede Pessoal · {handle}
@@ -232,61 +356,160 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
             <div className="bs-rede-conflitos">
               <div className="bs-rede-conflitos-titulo">
                 <span>⚠ Conflitos salvos</span>
-                <span className="selo cor-yellow">{conflitosTextoCount}</span>
+                <span className="selo cor-yellow">{totalConflitos}</span>
               </div>
-              {conflitos === null ? (
-                <div className="bs-linha">
-                  <span className="vazio">Carregando conflitos…</span>
-                </div>
-              ) : conflitos.length > 0 ? (
-                <>
-                  {conflitos.map((c) => (
-                    <button
-                      key={c.id}
-                      type="button"
-                      className="bs-rede-conflito-item"
-                      onClick={() => abrirDocumentoConflito(c.item_id)}
-                      title={`Abrir #${c.item_codigo} ${c.item_titulo || "Sem título"} para revisar o conflito`}
-                    >
-                      <span className="bs-rede-conflito-topo">
-                        <span className="id-item">#{c.item_codigo}</span>
-                        <span className="bs-rede-conflito-titulo">{c.item_titulo || "Sem título"}</span>
-                      </span>
-                      <span className="bs-rede-conflito-meta">
-                        <span>{c.alvo === "nota" ? "Nota" : "Texto"}</span>
-                        <span>·</span>
-                        <span>{dataHora(c.criado_em)}</span>
-                        {c.conflito_origem && (
-                          <>
-                            <span>·</span>
-                            <span>{c.conflito_origem}</span>
-                          </>
-                        )}
-                      </span>
-                    </button>
-                  ))}
-                  {conflitosTextoCount > conflitos.length && (
-                    <div className="bs-linha">
-                      <span className="vazio">
-                        E mais {conflitosTextoCount - conflitos.length}{" "}
-                        {conflitosTextoCount - conflitos.length === 1
-                          ? "conflito salvo"
-                          : "conflitos salvos"}{" "}
-                        em outra(s) bancada(s)
-                      </span>
+              {conflitosTextoCount > 0 && (
+                conflitos === null ? (
+                  <div className="bs-linha">
+                    <span className="vazio">Carregando conflitos…</span>
+                  </div>
+                ) : conflitos.length > 0 ? (
+                  <>
+                    {conflitos.map((c) => (
+                      <button
+                        key={c.id}
+                        type="button"
+                        className="bs-rede-conflito-item"
+                        onClick={() => abrirDocumentoConflito(c.item_id)}
+                        title={`Abrir #${c.item_codigo} ${c.item_titulo || "Sem título"} para revisar o conflito`}
+                      >
+                        <span className="bs-rede-conflito-topo">
+                          <span className="id-item">#{c.item_codigo}</span>
+                          <span className="bs-rede-conflito-titulo">{c.item_titulo || "Sem título"}</span>
+                        </span>
+                        <span className="bs-rede-conflito-meta">
+                          <span>{c.alvo === "nota" ? "Nota" : "Texto"}</span>
+                          <span>·</span>
+                          <span>{dataHora(c.criado_em)}</span>
+                          {c.conflito_origem && (
+                            <>
+                              <span>·</span>
+                              <span>{c.conflito_origem}</span>
+                            </>
+                          )}
+                        </span>
+                      </button>
+                    ))}
+                    {conflitosTextoCount > conflitos.length && (
+                      <div className="bs-linha">
+                        <span className="vazio">
+                          E mais {conflitosTextoCount - conflitos.length}{" "}
+                          {conflitosTextoCount - conflitos.length === 1
+                            ? "conflito salvo"
+                            : "conflitos salvos"}{" "}
+                          em outra(s) bancada(s)
+                        </span>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="bs-linha">
+                    <span className="vazio">
+                      Há {conflitosTextoCount}{" "}
+                      {conflitosTextoCount === 1 ? "conflito salvo" : "conflitos salvos"} em outra(s) bancada(s)
+                    </span>
+                  </div>
+                )
+              )}
+              {(conflitosArquivoCount > 0 || backupsConflito.length > 0) && (
+                <div className="bs-rede-conflito-arquivo">
+                  <span>
+                    {conflitosArquivoCount <= 1
+                      ? "1 conflito de arquivo preservado"
+                      : `${conflitosArquivoCount} conflitos de arquivo preservados`}{" "}
+                    em <code>.atelier-versoes/</code>
+                  </span>
+                  {backupsConflito.length > 0 && (
+                    <div className="bs-rede-conflito-backups">
+                      {backupsConflito.map((bk) => (
+                        <div key={bk} className="bs-rede-conflito-backup-item" title={bk}>
+                          <code>{bk}</code>
+                        </div>
+                      ))}
                     </div>
                   )}
-                </>
-              ) : (
-                <div className="bs-linha">
-                  <span className="vazio">
-                    Há {conflitosTextoCount}{" "}
-                    {conflitosTextoCount === 1 ? "conflito salvo" : "conflitos salvos"} em outra(s) bancada(s)
-                  </span>
                 </div>
               )}
             </div>
           )}
+
+          {/* Transferências e Filas (P1, P0, P2, taxas e progresso por arquivo) */}
+          <div className="bs-grupo bs-rede-carga">
+            <div className="bs-rede-sec-cab">
+              <span>Transferências e Filas</span>
+              <span className="bs-rede-taxas">
+                <span title="Velocidade de download">↓ {formatarTaxa(taxaDown)}</span>
+                <span>·</span>
+                <span title="Velocidade de upload">↑ {formatarTaxa(taxaUp)}</span>
+              </span>
+            </div>
+
+            <div className="bs-rede-filas">
+              <div className="bs-linha">
+                <span>P1 (dados e notas)</span>
+                <span className={emDia ? "bs-rede-ok" : "bs-rede-sync"}>
+                  {emDia
+                    ? "Em dia"
+                    : estado.pendencias_sync > 0
+                      ? rotuloPendencias(estado.pendencias_sync)
+                      : "Sincronizando"}
+                </span>
+              </div>
+              <div className="bs-linha">
+                <span>Fila P0 (sob demanda)</span>
+                <span>
+                  {p0Pendentes > 0
+                    ? `${rotuloArquivos(p0Pendentes)} · ${formatarBytes(bytesP0)}`
+                    : "Vazia"}
+                </span>
+              </div>
+              <div className="bs-linha">
+                <span>Fila P2 (em segundo plano)</span>
+                <span>
+                  {p2Pendentes > 0
+                    ? `${rotuloArquivos(p2Pendentes)} · ${formatarBytes(bytesP2)}`
+                    : "Vazia"}
+                </span>
+              </div>
+            </div>
+
+            {transferencias.length > 0 ? (
+              <div className="bs-rede-transfers">
+                {transferencias.map((t) => {
+                  const pct = Math.max(0, Math.min(100, Math.round(t.progresso_pct)));
+                  const nome = nomeCurtoCaminho(t.caminho_relativo);
+                  const seta = t.direcao === "up" ? "↑" : "↓";
+                  const prio = t.prioridade === "p0" ? "P0" : "P2";
+                  return (
+                    <div
+                      key={`${t.bancada_id}:${t.arquivo_uuid}:${t.direcao}`}
+                      className="bs-rede-transfer"
+                      title={`${t.bancada ? `[${t.bancada}] ` : ""}${t.caminho_relativo} — ${formatarBytes(t.bytes_baixados)} / ${formatarBytes(t.tamanho_bytes)}`}
+                    >
+                      <div className="bs-rede-transfer-topo">
+                        <span className={`selo bs-rede-prio ${t.prioridade === "p0" ? "cor-blue" : "cor-gray"}`}>
+                          {prio}
+                        </span>
+                        <span className="bs-rede-transfer-seta">{seta}</span>
+                        <span className="bs-rede-transfer-nome">{nome}</span>
+                        <span className="bs-rede-transfer-pct">{pct}%</span>
+                      </div>
+                      <div className="bs-rede-barra" aria-hidden="true">
+                        <div
+                          className={`bs-rede-barra-preench${t.direcao === "up" ? " up" : ""}`}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : !temAtividadeCarga ? (
+              <div className="bs-linha">
+                <span className="vazio">Nenhuma transferência ativa.</span>
+              </div>
+            ) : null}
+          </div>
 
           <div className="bs-grupo">
             {outrosAtivos.length > 0 ? (
@@ -311,20 +534,12 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
             )}
           </div>
 
-          {(estado.pendencias_sync > 0 || estado.conflitos_bancada.length > 0) && (
+          {estado.conflitos_bancada.length > 0 && (
             <div className="bs-grupo">
-              {estado.pendencias_sync > 0 && (
-                <div className="bs-linha">
-                  <span>Pendências locais</span>
-                  <span>{estado.pendencias_sync}</span>
-                </div>
-              )}
-              {estado.conflitos_bancada.length > 0 && (
-                <div className="bs-linha forte">
-                  <span>Conflitos de bancada</span>
-                  <span className="selo cor-yellow">{estado.conflitos_bancada.length}</span>
-                </div>
-              )}
+              <div className="bs-linha forte">
+                <span>Conflitos de bancada</span>
+                <span className="selo cor-yellow">{estado.conflitos_bancada.length}</span>
+              </div>
             </div>
           )}
 

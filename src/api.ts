@@ -239,6 +239,75 @@ export interface Entrada {
   modificado: string | null;
   /** pasta · pdf · markdown · html · imagem · video · audio · texto · outro */
   especie: string;
+  /** true quando o item existe apenas no manifesto da Rede Pessoal (ainda não baixado) */
+  remoto?: boolean;
+  /** true quando o arquivo está sendo baixado pela fila de carga */
+  baixando?: boolean;
+  /** 0..=100 quando baixando == true */
+  progresso_pct?: number | null;
+  /** UUID do arquivo no manifesto sync_arquivos */
+  arquivo_uuid?: string;
+}
+
+export interface InfoArquivo {
+  caminho: string;
+  nome: string;
+  especie: string;
+  tamanho: number;
+  modificado: string | null;
+  ver?: string | null;
+}
+
+export interface RespostaHidratacao202 {
+  status: "baixando" | "par_offline" | "rede_inativa";
+  bancada_id: string;
+  arquivo_uuid: string;
+  caminho_relativo: string;
+  tamanho_bytes: number;
+  bytes_baixados: number;
+  progresso_pct: number;
+  par_online: boolean;
+}
+
+export type ResultadoInfoArquivo =
+  | ({ local: true } & InfoArquivo)
+  | { local: false; hidratacao: RespostaHidratacao202 };
+
+export type ResultadoSyncHidratar =
+  | { local: true; caminho: string; caminho_relativo: string }
+  | { local: false; hidratacao: RespostaHidratacao202 };
+
+export type ResultadoRestaurarPasta =
+  | { local: true; restaurada: boolean; arquivos?: number }
+  | { local: false; hidratacao: RespostaHidratacao202 };
+
+export interface TransferenciaAtivaUi {
+  bancada_id: string;
+  bancada: string;
+  arquivo_uuid: string;
+  caminho_relativo: string;
+  prioridade: "p0" | "p2";
+  bytes_baixados: number;
+  tamanho_bytes: number;
+  progresso_pct: number;
+  direcao: "down" | "up";
+}
+
+/** Formatação legível de bytes (B, KB, MB, GB) para a UI de rede e downloads. */
+export function formatarBytes(bytes: number): string {
+  const b = Math.max(0, Number.isFinite(bytes) ? bytes : 0);
+  if (b < 1024) return `${Math.round(b)} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(b >= 100 * 1024 ? 0 : 1)} KB`;
+  if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(b >= 100 * 1024 * 1024 ? 0 : 1)} MB`;
+  return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+/** Formatação legível de taxa de transferência (B/s, KB/s, MB/s). */
+export function formatarTaxa(bps: number): string {
+  const b = Math.max(0, Number.isFinite(bps) ? bps : 0);
+  if (b < 1024) return `${Math.round(b)} B/s`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(b >= 100 * 1024 ? 0 : 1)} KB/s`;
+  return `${(b / (1024 * 1024)).toFixed(1)} MB/s`;
 }
 
 export interface Arquivo {
@@ -389,8 +458,20 @@ export const api = {
   analisarAposentar: (id: number) => req<AnaliseAposentar>("GET", `/itens/${id}/aposentar`),
   /** Compacta a pasta em <bancada>/aposentados/ e tira de itens/; `remover` vai para a Lixeira. */
   aposentar: (id: number, remover: string[]) => req<ResultadoAposentar>("POST", `/itens/${id}/aposentar`, { remover }),
-  /** Descompacta a pasta aposentada de volta (ao reabrir o workspace). */
-  restaurarPasta: (id: number) => req<{ restaurada: boolean; arquivos?: number }>("POST", `/itens/${id}/restaurar-pasta`),
+  /** Descompacta a pasta aposentada de volta (ao reabrir o workspace), reconhecendo 202 quando o .zip está remoto. */
+  restaurarPasta: async (id: number): Promise<ResultadoRestaurarPasta> => {
+    const r = await fetch(BASE + `/itens/${id}/restaurar-pasta`, { method: "POST" });
+    const dados = await r.json().catch(() => ({}));
+    if (r.status === 202) {
+      return { local: false, hidratacao: dados as RespostaHidratacao202 };
+    }
+    if (!r.ok) throw new Error(dados.erro ?? `erro ${r.status}`);
+    return {
+      local: true,
+      restaurada: Boolean(dados.restaurada),
+      arquivos: typeof dados.arquivos === "number" ? dados.arquivos : undefined,
+    };
+  },
   arquivos: (id: number) => req<Arquivo[]>("GET", `/itens/${id}/arquivos`),
   trazerArquivos: (id: number, caminhos: string[], destino = "insumos") =>
     req<{ copiados: string[]; pasta: string }>("POST", `/itens/${id}/arquivos`, { caminhos, destino }),
@@ -398,9 +479,55 @@ export const api = {
   abrirUrl: (url: string) => req("POST", "/abrir-url", { url }),
   verificarSite: (url: string, signal?: AbortSignal) =>
     req<{ bloqueado: boolean; motivo: string | null; url_final: string | null }>("GET", `/site/verificar?url=${encodeURIComponent(url)}`, undefined, signal),
-  explorar: (caminho: string) => req<{ caminho: string; pai: string | null; entradas: Entrada[] }>("GET", `/explorar?caminho=${encodeURIComponent(caminho)}`),
-  infoArquivo: (caminho: string) =>
-    req<{ caminho: string; nome: string; especie: string; tamanho: number; modificado: string | null; ver?: string | null }>("GET", `/arquivo/info?caminho=${encodeURIComponent(caminho)}`),
+  explorar: (caminho: string) =>
+    req<{ caminho: string; pai: string | null; raiz_bancada?: string; entradas: Entrada[] }>(
+      "GET",
+      `/explorar?caminho=${encodeURIComponent(caminho)}`,
+    ),
+  infoArquivoStatus: async (caminho: string): Promise<ResultadoInfoArquivo> => {
+    const r = await fetch(BASE + `/arquivo/info?caminho=${encodeURIComponent(caminho)}`);
+    const dados = await r.json().catch(() => ({}));
+    if (r.status === 202) {
+      return { local: false, hidratacao: dados as RespostaHidratacao202 };
+    }
+    if (!r.ok) throw new Error(dados.erro ?? `erro ${r.status}`);
+    return { local: true, ...(dados as InfoArquivo) };
+  },
+  infoArquivo: async (caminho: string): Promise<InfoArquivo> => {
+    const res = await api.infoArquivoStatus(caminho);
+    if (!res.local) {
+      throw new Error(
+        res.hidratacao.status === "baixando"
+          ? "Este arquivo ainda está sendo baixado da Rede Pessoal."
+          : "Este arquivo está em outro computador da sua Rede Pessoal.",
+      );
+    }
+    return res;
+  },
+  syncHidratar: async (
+    caminho_relativo: string,
+    bancada?: string,
+    esperar_ms?: number,
+  ): Promise<ResultadoSyncHidratar> => {
+    const corpo: { caminho_relativo: string; bancada?: string; esperar_ms?: number } = { caminho_relativo };
+    if (bancada) corpo.bancada = bancada;
+    if (esperar_ms !== undefined) corpo.esperar_ms = esperar_ms;
+    const r = await fetch(BASE + "/sync/hidratar", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(corpo),
+    });
+    const dados = await r.json().catch(() => ({}));
+    if (r.status === 202) {
+      return { local: false, hidratacao: dados as RespostaHidratacao202 };
+    }
+    if (!r.ok) throw new Error(dados.erro ?? `erro ${r.status}`);
+    return {
+      local: true,
+      caminho: String(dados.caminho ?? ""),
+      caminho_relativo: String(dados.caminho_relativo ?? caminho_relativo),
+    };
+  },
   salvarArquivo: (caminho: string, conteudo: string, modificado: string | null) =>
     req<{ ok: boolean; modificado: string | null }>("PUT", "/arquivo", { caminho, conteudo, modificado }),
   /** Cria (ou opcionalmente sobrescreve) um arquivo de texto na bancada (ex.: novo `.map.json` ou exportação `.canvas`). */
@@ -936,6 +1063,14 @@ export interface EstadoRedeUi {
   conflitos_bancada: ConflitoBancadaUi[];
   p1_em_dia: boolean;
   conflitos_texto: number;
+  conflitos_arquivo: number;
+  p0_pendentes: number;
+  p2_pendentes: number;
+  bytes_pendentes_p0: number;
+  bytes_pendentes_p2: number;
+  taxa_down_bps: number;
+  taxa_up_bps: number;
+  transferencias_ativas: TransferenciaAtivaUi[];
   ultimo_handoff?: HandoffTelaInfo | null;
 }
 
@@ -1065,6 +1200,13 @@ export interface EventoRedeTela {
   mandatario_geracao?: number;
   dados?: Record<string, unknown>;
   emitido_em?: number;
+  arquivo_uuid?: string;
+  caminho_relativo?: string;
+  caminho_backup?: string | null;
+  bytes_baixados?: number;
+  tamanho_bytes?: number;
+  progresso_pct?: number;
+  direcao?: "down" | "up";
 }
 
 // ---------- ajudantes do esquema ----------

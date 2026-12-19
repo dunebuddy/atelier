@@ -6,6 +6,7 @@
 //! `src-tauri`, desabilitada no binário leve `atelier-mcp`).
 
 pub mod api;
+pub mod carga;
 pub mod catalogo;
 pub mod chaveiro;
 pub mod cripto;
@@ -13,6 +14,7 @@ pub mod descoberta;
 pub mod gerente;
 pub mod log_dispositivos;
 pub mod pareamento;
+pub mod protocolo_carga;
 pub mod protocolo_p1;
 pub mod rpc;
 pub mod semente;
@@ -21,6 +23,7 @@ pub mod sync_p1;
 pub mod tipos;
 pub mod transporte;
 pub mod vigencia;
+pub mod watcher;
 
 pub use tipos::*;
 

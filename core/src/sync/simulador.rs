@@ -876,7 +876,7 @@ impl Replica {
         agora_ms: u64,
     ) -> Res<SyncOp> {
         self.sincronizar_relogio(agora_ms)?;
-        let hlc_ant: Option<String> = match (tabela, chave) {
+        let hlc_ant: Option<String> = match (tabela, &chave) {
             ("tipo_propriedades", ChaveLocal::Par(tid, pid)) => {
                 let h = self
                     .conn
@@ -904,6 +904,21 @@ impl Replica {
                 self.conn.execute(
                     "DELETE FROM conversa_eventos WHERE conversa_id = ?1 AND seq = ?2",
                     params![cid, seq],
+                )?;
+                h
+            }
+            ("sync_arquivos", ChaveLocal::Uuid(uuid)) => {
+                let h = self
+                    .conn
+                    .query_row(
+                        "SELECT hlc FROM sync_arquivos WHERE arquivo_uuid = ?1",
+                        [uuid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                self.conn.execute(
+                    "UPDATE sync_arquivos SET apagado_em = ?1 WHERE arquivo_uuid = ?2",
+                    params![db::agora(), uuid],
                 )?;
                 h
             }

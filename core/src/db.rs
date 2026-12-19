@@ -963,6 +963,48 @@ const MIGRACOES: &[&str] = &[
         criado_em TEXT NOT NULL
     );
     "#,
+    // 24 — recria sync_arquivos com índice único parcial em caminhos ativos, device_id, modificado_em,
+    // staging_baixados, caminho_local_efetivo e conflito_local_pendente
+    r#"
+    CREATE TABLE sync_arquivos_v24 (
+        arquivo_uuid TEXT PRIMARY KEY,
+        caminho_relativo TEXT NOT NULL,
+        tamanho_bytes INTEGER NOT NULL,
+        sha256_total TEXT NOT NULL,
+        chunks_json TEXT NOT NULL,
+        executavel INTEGER NOT NULL DEFAULT 0,
+        hlc TEXT NOT NULL,
+        device_id TEXT NOT NULL DEFAULT '',
+        modificado_em TEXT,
+        apagado_em TEXT,
+        ultimo_sha256_sincronizado TEXT,
+        estado_local TEXT NOT NULL DEFAULT 'remoto',
+        staging_baixados INTEGER NOT NULL DEFAULT 0,
+        caminho_local_efetivo TEXT,
+        conflito_local_pendente INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO sync_arquivos_v24 (
+        arquivo_uuid, caminho_relativo, tamanho_bytes, sha256_total, chunks_json,
+        executavel, hlc, device_id, modificado_em, apagado_em,
+        ultimo_sha256_sincronizado, estado_local, staging_baixados,
+        caminho_local_efetivo, conflito_local_pendente
+    )
+    SELECT
+        arquivo_uuid, caminho_relativo, tamanho_bytes, sha256_total, chunks_json,
+        executavel, hlc, '', NULL, apagado_em,
+        ultimo_sha256_sincronizado,
+        CASE WHEN estado_local IN ('local', 'remoto', 'baixando') THEN estado_local ELSE 'remoto' END,
+        0,
+        NULL,
+        0
+    FROM sync_arquivos;
+    DROP TABLE sync_arquivos;
+    ALTER TABLE sync_arquivos_v24 RENAME TO sync_arquivos;
+    CREATE UNIQUE INDEX sync_arquivos_caminho_ativo ON sync_arquivos (caminho_relativo) WHERE apagado_em IS NULL;
+    CREATE INDEX sync_arquivos_estado ON sync_arquivos (estado_local);
+    CREATE INDEX sync_arquivos_prefixo ON sync_arquivos (caminho_relativo);
+    CREATE INDEX sync_arquivos_caminho_local ON sync_arquivos (caminho_local_efetivo) WHERE caminho_local_efetivo IS NOT NULL;
+    "#,
 ];
 
 // ---------- relações ----------

@@ -844,7 +844,7 @@ mod testes {
         let conn = abrir_com_device(&db_path, &dev).unwrap();
 
         let versao: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(versao, 23);
+        assert_eq!(versao, 24);
 
         // sync_meta preenchido
         let bancada_id: String = conn
@@ -1117,7 +1117,7 @@ mod testes {
                 b.wait();
                 let conn = abrir_com_device(&p, &dev).unwrap();
                 let versao: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-                assert_eq!(versao, 23);
+                assert_eq!(versao, 24);
                 let item_uuid: String = conn
                     .query_row("SELECT uuid FROM itens WHERE id = 1", [], |r| r.get(0))
                     .unwrap();
@@ -1134,6 +1134,67 @@ mod testes {
         }
         assert!(!res[0].0.is_empty() && !res[0].1.is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migracao_v23_para_v24_preserva_linhas_e_cria_indice_parcial() {
+        let dir = std::env::temp_dir().join(format!("atelier-mig24-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("atelier.db");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+            migrar_ate_versao_para_teste(&conn, 23).unwrap();
+            let sha = "a".repeat(64);
+            conn.execute(
+                "INSERT INTO sync_arquivos \
+                 (arquivo_uuid, caminho_relativo, tamanho_bytes, sha256_total, chunks_json, executavel, hlc, apagado_em, ultimo_sha256_sincronizado, estado_local) \
+                 VALUES ('u-old-apagado', 'itens/p/a.md', 5, ?1, '[]', 0, 'h1', '2026-01-01T00:00:00Z', ?1, 'local'), \
+                        ('u-ativo', 'itens/p/b.md', 10, ?1, '[]', 1, 'h2', NULL, ?1, 'local')",
+                [sha],
+            )
+            .unwrap();
+        }
+
+        let dev = DeviceLocal::para_teste("dev-mig24", "linux");
+        let conn = abrir_com_device(&db_path, &dev).unwrap();
+        let versao: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(versao, 24);
+
+        // Linhas preservadas com novas colunas inicializadas
+        let (dev_id, mod_em, staging): (String, Option<String>, i64) = conn
+            .query_row(
+                "SELECT device_id, modificado_em, staging_baixados FROM sync_arquivos WHERE arquivo_uuid = 'u-ativo'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(dev_id, "");
+        assert!(mod_em.is_none());
+        assert_eq!(staging, 0);
+
+        // Índice único parcial permite recriar `itens/p/a.md` porque o anterior tem `apagado_em IS NOT NULL`
+        let sha2 = "b".repeat(64);
+        conn.execute(
+            "INSERT INTO sync_arquivos \
+             (arquivo_uuid, caminho_relativo, tamanho_bytes, sha256_total, chunks_json, executavel, hlc, device_id, apagado_em, estado_local, staging_baixados) \
+             VALUES ('u-novo-ativo', 'itens/p/a.md', 7, ?1, '[]', 0, 'h3', 'dev-mig24', NULL, 'remoto', 0)",
+            [&sha2],
+        )
+        .unwrap();
+
+        // Mas continua proibindo dois ativos no mesmo caminho
+        let dup = conn.execute(
+            "INSERT INTO sync_arquivos \
+             (arquivo_uuid, caminho_relativo, tamanho_bytes, sha256_total, chunks_json, executavel, hlc, device_id, apagado_em, estado_local, staging_baixados) \
+             VALUES ('u-dup', 'itens/p/a.md', 7, ?1, '[]', 0, 'h4', 'dev-mig24', NULL, 'remoto', 0)",
+            [&sha2],
+        );
+        assert!(dup.is_err(), "índice parcial deve impedir dois ativos no mesmo caminho");
+
+        drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

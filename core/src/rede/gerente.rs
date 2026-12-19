@@ -25,15 +25,21 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio_rustls::client::TlsStream as ClientTlsStream;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::bancada::{self, Config, ConfigRede};
+use crate::sync::arquivos as sync_arquivos;
 use crate::sync::identidade::{DeviceLocal, agora_ms, os_normalizado};
 
+use super::carga::{
+    FilaCarga, ItemFilaCarga, PrioridadeCarga, TIMEOUT_CHUNK_EM_VOO, TransferenciaAtivaUi,
+    carregar_ou_inicializar_staging, finalizar_arquivo_staging_com_modo_e_supressao,
+    gravar_chunk_staging, limpar_staging_arquivo, limpar_staging_orfao_bancada,
+};
 use super::catalogo::{BancadaCatalogo, CatalogoDono, ConflitoBancadaRegistro, IdentidadeRede};
 use super::chaveiro::{AnelChavesRede, ChaveiroNativo, CofreChavesRede};
 use super::cripto::{ChaveSimetrica, abrir_envelope_chave, criar_envelope_chave};
@@ -48,6 +54,9 @@ use super::pareamento::{
     PedidoAprovacaoPareamento, SolicitacaoDelegacao, atender_pareamento_servidor,
     normalizar_codigo_curto, parear_cliente_por_codigo_com_confirmacao,
     parear_cliente_por_qr_com_confirmacao,
+};
+use super::protocolo_carga::{
+    MensagemCarga, abrir_e_validar_chunk_carga, ler_chunk_local_para_envio,
 };
 use super::protocolo_p1::{
     CatalogoSyncSelado, FronteiraP1, MensagemP1, RastreadorFronteiraP1, SyncOpsLote,
@@ -65,9 +74,13 @@ use super::sync_catalogo::{
     montar_payload_catalogo_sync, preparar_chaves_payload_catalogo_sync,
 };
 use super::sync_p1::{
-    aplicar_lote_remoto, contar_conflitos_texto_bancada, contar_pendencias_bancada,
-    ler_estado_watermark, ler_lote_para_peer, ler_ultimo_seq_recebido, max_seq_para_peer,
-    registrar_ack_enviado, semear_sync_ops_iniciais, verificar_e_atualizar_encarnacao_peer,
+    aplicar_lote_remoto_com_supressao, caminho_relativo_na_bancada, contar_conflitos_texto_bancada,
+    contar_pendencias_bancada, ler_estado_watermark, ler_lote_para_peer, ler_ultimo_seq_recebido,
+    max_seq_para_peer, registrar_ack_enviado, semear_sync_ops_iniciais,
+    verificar_e_atualizar_encarnacao_peer,
+};
+use super::watcher::{
+    BancadaVigiada, ControleWatcher, DEBOUNCE_WATCHER_PADRAO, MapaSupressaoEco, WatcherBancadas,
 };
 use super::tipos::{
     AssinaturaAtestado, AtestadoVigencia, CanalTransporte, EnvelopeChave, ErroRede,
@@ -125,6 +138,38 @@ pub struct EstadoRedeUi {
     pub conflitos_texto: u64,
     #[serde(default)]
     pub ultimo_handoff: Option<HandoffTelaInfo>,
+    #[serde(default)]
+    pub p0_pendentes: u64,
+    #[serde(default)]
+    pub p2_pendentes: u64,
+    #[serde(default)]
+    pub bytes_pendentes_p0: u64,
+    #[serde(default)]
+    pub bytes_pendentes_p2: u64,
+    #[serde(default)]
+    pub taxa_down_bps: u64,
+    #[serde(default)]
+    pub taxa_up_bps: u64,
+    #[serde(default)]
+    pub conflitos_arquivo: u64,
+    #[serde(default)]
+    pub transferencias_ativas: Vec<TransferenciaAtivaUi>,
+}
+
+/// Estado imediato de um pedido de hidratação P0 sob demanda (contrato para rotas HTTP/MCP do Passo 4).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "estado", rename_all = "snake_case")]
+pub enum EstadoHidratacao {
+    JaLocal,
+    EmAndamento {
+        bancada_id: String,
+        arquivo_uuid: String,
+        tamanho_bytes: u64,
+        bytes_baixados: u64,
+        progresso_pct: u8,
+        par_online: bool,
+    },
+    NaoEncontrado,
 }
 
 /// Resumo discreto de arquivos do workspace ainda em download (gancho da Fatia 5).
@@ -646,11 +691,14 @@ struct RuntimeAtivo {
     tarefa_descoberta: Option<JoinHandle<()>>,
     tarefa_renovacao: Option<JoinHandle<()>>,
     tarefa_sync_push: Option<JoinHandle<()>>,
+    tarefa_carga_bombeamento: Option<JoinHandle<()>>,
+    watcher: Option<WatcherBancadas>,
     assinaturas_rpc: MapaAssinaturasRpc,
 }
 
 impl Drop for RuntimeAtivo {
     fn drop(&mut self) {
+        self.watcher.take();
         let mut mapa = self
             .assinaturas_rpc
             .lock()
@@ -659,6 +707,17 @@ impl Drop for RuntimeAtivo {
             h.abort();
         }
     }
+}
+
+/// Snapshot em RAM de chaves, confiança, suspensões e autorização por par para o `canal_carga` (M6).
+/// Evita abrir `catalogo_dono.db`, reconstruir o log e consultar o chaveiro do SO a cada chunk de 512 KiB;
+/// invalidado imediatamente em toda mutação de catálogo, chaves, delegação, revogação, rotação ou suspensão.
+struct CacheSegurancaCarga {
+    estado_confianca: EstadoConfianca,
+    anel: AnelChavesRede,
+    suspensos: HashSet<[u8; 32]>,
+    bancadas_autorizadas: HashMap<[u8; 32], HashSet<String>>,
+    versoes_bancada: HashMap<String, u32>,
 }
 
 /// Gerenciador principal da Rede Pessoal do Atelier.
@@ -705,6 +764,21 @@ pub struct RedeGerente {
     bastoes_pendentes: Mutex<HashMap<String, ([u8; 32], oneshot::Sender<ConversaBastaoCeder>)>>,
     anexos_pendentes: Mutex<HashMap<String, ([u8; 32], oneshot::Sender<ConversaAnexoResp>)>>,
     ultimo_handoff_recebido: Mutex<Option<(Instant, HandoffTelaInfo)>>,
+
+    fila_carga: Mutex<FilaCarga>,
+    carga_acordar: Arc<Notify>,
+    hidratacao_notify: Arc<Notify>,
+    enderecos_escuta_par: Mutex<HashMap<[u8; 32], SocketAddr>>,
+    canais_carga_conectando: Mutex<HashSet<[u8; 32]>>,
+    ultimo_ws_progresso_arquivo: Mutex<HashMap<(String, String, &'static str), Instant>>,
+    ultimo_ws_mudou_carga: Mutex<HashMap<String, Instant>>,
+    cache_seguranca_carga: RwLock<Option<Arc<CacheSegurancaCarga>>>,
+    geracao_cache_seguranca: AtomicU64,
+
+    supressao_eco: Arc<MapaSupressaoEco>,
+    watcher_debounce: Duration,
+    watcher_habilitado: bool,
+    watcher_controle: Mutex<Option<ControleWatcher>>,
 
     filtro_descoberta: Arc<Mutex<FiltroAntiReplay>>,
     cache_diagnostico_chaveiro: Mutex<Option<(Instant, bool, Option<String>)>>,
@@ -768,6 +842,19 @@ impl RedeGerente {
             bastoes_pendentes: Mutex::new(HashMap::new()),
             anexos_pendentes: Mutex::new(HashMap::new()),
             ultimo_handoff_recebido: Mutex::new(None),
+            fila_carga: Mutex::new(FilaCarga::nova()),
+            carga_acordar: Arc::new(Notify::new()),
+            hidratacao_notify: Arc::new(Notify::new()),
+            enderecos_escuta_par: Mutex::new(HashMap::new()),
+            canais_carga_conectando: Mutex::new(HashSet::new()),
+            ultimo_ws_progresso_arquivo: Mutex::new(HashMap::new()),
+            ultimo_ws_mudou_carga: Mutex::new(HashMap::new()),
+            cache_seguranca_carga: RwLock::new(None),
+            geracao_cache_seguranca: AtomicU64::new(0),
+            supressao_eco: Arc::new(MapaSupressaoEco::default()),
+            watcher_debounce: DEBOUNCE_WATCHER_PADRAO,
+            watcher_habilitado: true,
+            watcher_controle: Mutex::new(None),
             filtro_descoberta: Arc::new(Mutex::new(FiltroAntiReplay::default())),
             cache_diagnostico_chaveiro: Mutex::new(None),
         }
@@ -804,6 +891,72 @@ impl RedeGerente {
     pub fn com_intervalo_renovacao_teste(mut self, intervalo: Duration) -> Self {
         self.intervalo_renovacao = intervalo;
         self
+    }
+
+    /// Configura o tempo de debounce do watcher de arquivos (para testes).
+    pub fn com_watcher_debounce_teste(mut self, debounce: Duration) -> Self {
+        self.watcher_debounce = debounce;
+        self
+    }
+
+    /// Habilita ou desabilita o watcher automático de arquivos (para testes).
+    pub fn com_watcher_habilitado_teste(mut self, habilitado: bool) -> Self {
+        self.watcher_habilitado = habilitado;
+        self
+    }
+
+    /// Acesso ao mapa de supressão de eco (usado em diagnóstico e testes).
+    pub fn supressao_eco(&self) -> &Arc<MapaSupressaoEco> {
+        &self.supressao_eco
+    }
+
+    /// Indica se a Rede Pessoal está no estado `"ativa"`.
+    pub fn esta_ativa(&self) -> bool {
+        let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+        cfg.preferencias.rede.estado == "ativa"
+    }
+
+    /// Consulta `(bytes_baixados, progresso_pct, par_online)` atuais de um arquivo na fila de carga.
+    pub fn progresso_hidratacao(&self, bancada_id: &str, arquivo_uuid: &str) -> (u64, u8, bool) {
+        let (bytes_baixados, progresso_pct) = self
+            .fila_carga
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .progresso_tarefa(bancada_id, arquivo_uuid)
+            .map(|(b, _, p)| (b, p))
+            .unwrap_or((0, 0));
+        (bytes_baixados, progresso_pct, self.tem_par_online_para_carga())
+    }
+
+    fn listar_bancadas_para_watcher(&self) -> Vec<BancadaVigiada> {
+        let bancadas_cfg = {
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            cfg.bancadas.clone()
+        };
+        bancadas_cfg
+            .into_iter()
+            .filter_map(|b| {
+                if eh_bancada_somente_local(&b.caminho) {
+                    return None;
+                }
+                let bid = ler_bancada_id_existente(&b.caminho)?;
+                Some(BancadaVigiada {
+                    bancada_id: bid,
+                    pasta: PathBuf::from(b.caminho),
+                })
+            })
+            .collect()
+    }
+
+    fn sincronizar_bancadas_watcher(&self) {
+        let ctrl = self
+            .watcher_controle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(c) = ctrl {
+            c.atualizar_bancadas(self.listar_bancadas_para_watcher());
+        }
     }
 
     /// Caminho do `catalogo_dono.db` desta instância.
@@ -873,16 +1026,122 @@ impl RedeGerente {
         anel: AnelChavesRede,
     ) -> ResRede<()> {
         let ch = Arc::clone(&self.chaveiro);
-        tokio::task::spawn_blocking(move || ch.guardar_anel(&dono_id, &anel))
+        let res = tokio::task::spawn_blocking(move || ch.guardar_anel(&dono_id, &anel))
             .await
-            .map_err(|e| ErroRede::Io(format!("falha ao gravar anel no chaveiro: {e}")))?
+            .map_err(|e| ErroRede::Io(format!("falha ao gravar anel no chaveiro: {e}")))?;
+        self.invalidar_cache_seguranca_carga();
+        res
     }
 
     async fn chaveiro_apagar_anel_async(&self, dono_id: String) -> ResRede<()> {
         let ch = Arc::clone(&self.chaveiro);
-        tokio::task::spawn_blocking(move || ch.apagar_anel(&dono_id))
+        let res = tokio::task::spawn_blocking(move || ch.apagar_anel(&dono_id))
             .await
-            .map_err(|e| ErroRede::Io(format!("falha ao apagar anel no chaveiro: {e}")))?
+            .map_err(|e| ErroRede::Io(format!("falha ao apagar anel no chaveiro: {e}")))?;
+        self.invalidar_cache_seguranca_carga();
+        res
+    }
+
+    /// M6: Invalida imediatamente o snapshot em RAM de chaves/confiança/suspensões do `canal_carga`,
+    /// avançando o contador de geração sob o lock de escrita para impedir que uma montagem concorrente
+    /// em andamento grave um snapshot obsoleto por cima da invalidação.
+    fn invalidar_cache_seguranca_carga(&self) {
+        let mut guard = self
+            .cache_seguranca_carga
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        self.geracao_cache_seguranca.fetch_add(1, Ordering::SeqCst);
+        *guard = None;
+    }
+
+    /// M6: Retorna o snapshot em RAM de segurança da carga, populando-o sob demanda a partir de
+    /// `catalogo_dono.db` + chaveiro somente em cache miss (zero flood no chaveiro por chunk).
+    fn obter_cache_seguranca_carga(&self) -> ResRede<Arc<CacheSegurancaCarga>> {
+        self.obter_cache_seguranca_carga_com_gancho(|| {})
+    }
+
+    /// Implementação interna com gancho após montagem fora do lock (no-op em produção;
+    /// permite testar deterministicamente a corrida de geração em testes unitários).
+    fn obter_cache_seguranca_carga_com_gancho(
+        &self,
+        mut apos_leitura: impl FnMut(),
+    ) -> ResRede<Arc<CacheSegurancaCarga>> {
+        if let Some(arc) = self
+            .cache_seguranca_carga
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            return Ok(Arc::clone(arc));
+        }
+
+        let mut ultimo_snap = None;
+        for _ in 0..4 {
+            let geracao_inicio = self.geracao_cache_seguranca.load(Ordering::SeqCst);
+
+            let cat = CatalogoDono::abrir(&self.caminho_catalogo())?;
+            let identidade = cat.obter_identidade()?.ok_or_else(|| {
+                ErroRede::NaoAutorizado("identidade de rede ausente no catálogo local".into())
+            })?;
+            let estado_confianca = cat.reconstruir_estado_atual()?;
+            let anel = self
+                .chaveiro
+                .carregar_anel(&identidade.dono_id)?
+                .ok_or_else(|| {
+                    ErroRede::ChaveiroIndisponivel("anel de chaves ausente no chaveiro".into())
+                })?;
+            let suspensos: HashSet<[u8; 32]> = cat
+                .listar_suspensoes()?
+                .into_iter()
+                .map(|(pk, _, _)| pk)
+                .collect();
+
+            let mut bancadas_autorizadas = HashMap::new();
+            for (&pk, reg) in &estado_confianca.dispositivos {
+                if reg.status == EstadoDispositivo::Ativo
+                    && !suspensos.contains(&pk)
+                    && !estado_confianca.revogados.contains(&pk)
+                    && let Ok(lista) = bancadas_autorizadas_para_par(&cat, &estado_confianca, reg)
+                {
+                    let conjunto: HashSet<String> = lista.into_iter().collect();
+                    if !conjunto.is_empty() {
+                        bancadas_autorizadas.insert(pk, conjunto);
+                    }
+                }
+            }
+
+            let mut versoes_bancada = HashMap::new();
+            for (bid, mapa_v) in &anel.k_bancada {
+                if let Some((&v, _)) = mapa_v.iter().next_back() {
+                    versoes_bancada.insert(bid.clone(), v);
+                }
+            }
+
+            let snap = Arc::new(CacheSegurancaCarga {
+                estado_confianca,
+                anel,
+                suspensos,
+                bancadas_autorizadas,
+                versoes_bancada,
+            });
+            apos_leitura();
+
+            let mut guard = self
+                .cache_seguranca_carga
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.geracao_cache_seguranca.load(Ordering::SeqCst) == geracao_inicio {
+                *guard = Some(Arc::clone(&snap));
+                return Ok(snap);
+            }
+            // Houve invalidação durante a montagem: descarta o snapshot velho do cache e tenta
+            // recarregar imediatamente o estado mais recente.
+            drop(guard);
+            ultimo_snap = Some(snap);
+        }
+
+        // Sob rajada contínua de invalidações, devolve o último snapshot lido sem poluir o cache.
+        Ok(ultimo_snap.expect("loop de montagem sempre executa ao menos uma iteração"))
     }
 
     async fn identidade_transporte_async(&self) -> ResRede<IdentidadeTransporte> {
@@ -1216,6 +1475,7 @@ impl RedeGerente {
         if let Ok(dev) = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier) {
             let _ = marcar_bancada_somente_local(caminho, &dev, false);
         }
+        self.sincronizar_bancadas_watcher();
         self.notificar_catalogo_mudou();
     }
 
@@ -1282,6 +1542,11 @@ impl RedeGerente {
         let (pendencias_sync, conflitos_texto, inbox_total) =
             self.calcular_metricas_bancadas(&bancadas_cfg, device_id.as_deref());
         let p1_em_dia = self.calcular_p1_em_dia(&cfg_rede.estado, &bancadas_cfg, inbox_total);
+        let snap_carga = self
+            .fila_carga
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot_ui();
 
         Ok(EstadoRedeUi {
             estado: cfg_rede.estado,
@@ -1306,6 +1571,14 @@ impl RedeGerente {
             p1_em_dia,
             conflitos_texto,
             ultimo_handoff: self.ultimo_handoff_recebido(),
+            p0_pendentes: snap_carga.p0_pendentes,
+            p2_pendentes: snap_carga.p2_pendentes,
+            bytes_pendentes_p0: snap_carga.bytes_pendentes_p0,
+            bytes_pendentes_p2: snap_carga.bytes_pendentes_p2,
+            taxa_down_bps: snap_carga.taxa_down_bps,
+            taxa_up_bps: snap_carga.taxa_up_bps,
+            conflitos_arquivo: snap_carga.conflitos_arquivo,
+            transferencias_ativas: snap_carga.transferencias_ativas,
         })
     }
 
@@ -1741,6 +2014,7 @@ impl RedeGerente {
             return Err(e);
         }
         drop(catalogo);
+        self.invalidar_cache_seguranca_carga();
 
         // 9. Zera explicitamente semente e raiz da RAM antes de prosseguir.
         drop(raiz);
@@ -1822,6 +2096,7 @@ impl RedeGerente {
             .unwrap_or_default();
         self.revogar_delegacoes_sem_ack(pendentes_ack).await;
         self.parar_ouvintes_e_conexoes().await;
+        self.invalidar_cache_seguranca_carga();
 
         {
             let mut cfg = self.cfg.write().unwrap_or_else(|e| e.into_inner());
@@ -1857,6 +2132,7 @@ impl RedeGerente {
                 .map_err(|e| ErroRede::Io(e.to_string()))?;
         }
 
+        self.invalidar_cache_seguranca_carga();
         self.iniciar_ouvintes_internos().await?;
 
         self.emitir_tela(json!({
@@ -2646,6 +2922,7 @@ impl RedeGerente {
             return Err(e);
         }
         drop(cat);
+        self.invalidar_cache_seguranca_carga();
 
         Ok(EntradaPersistida {
             identidade: extra.identidade,
@@ -2855,7 +3132,8 @@ impl RedeGerente {
 
         cat.remover_conflito_bancada(bancada_id)?;
 
-        // Dispara troca de watermarks P1 para a bancada recém-conciliada nos pares online.
+        // Atualiza o watcher ativo e dispara troca de watermarks P1 para a bancada recém-conciliada.
+        self.sincronizar_bancadas_watcher();
         self.notificar_watermarks_bancada(bancada_id);
 
         self.emitir_tela(json!({
@@ -3103,6 +3381,7 @@ impl RedeGerente {
                 .await;
             return Err(e);
         }
+        self.invalidar_cache_seguranca_carga();
 
         // Derruba imediatamente conexões ativas do dispositivo revogado e de eventuais revogados em cascata.
         let mut pubs_derrubar = vec![alvo_reg.device_pub];
@@ -3292,6 +3571,7 @@ impl RedeGerente {
                     }
 
                     cat.reaplicar_log(eventos, agora_secs)?;
+                    self.invalidar_cache_seguranca_carga();
                     self.emitir_tela(json!({
                         "acao": "rede",
                         "evento": "log_sincronizado",
@@ -3305,6 +3585,7 @@ impl RedeGerente {
             } => {
                 if !eventos_reaplicar_locais.is_empty() {
                     cat.reaplicar_log(cadeia_vencedora, agora_secs)?;
+                    self.invalidar_cache_seguranca_carga();
                     self.emitir_tela(json!({
                         "acao": "rede",
                         "evento": "log_sincronizado",
@@ -3324,6 +3605,7 @@ impl RedeGerente {
                     cat.registrar_suspensao(dev_pub, motivo, agora_secs)?;
                     pubs_derrubar.push(*dev_pub);
                 }
+                self.invalidar_cache_seguranca_carga();
                 self.derrubar_conexoes_de(&pubs_derrubar);
 
                 let suspensos_hex: Vec<String> =
@@ -3412,6 +3694,7 @@ impl RedeGerente {
         cat.anexar_evento_log(&evento, agora_secs)?;
         cat.limpar_suspensoes_por_arbitragem()?;
         drop(cat);
+        self.invalidar_cache_seguranca_carga();
 
         if !revogar_dispositivos.is_empty() {
             self.derrubar_conexoes_de(&revogar_dispositivos);
@@ -3525,6 +3808,7 @@ impl RedeGerente {
             cat.salvar_atestado_verificado(&novo, agora_secs)?;
             novo
         };
+        self.invalidar_cache_seguranca_carga();
 
         // Se a rede estiver ativa, recarrega a identidade de transporte em RAM sem reiniciar o app.
         if let Ok(nova_id) = self.identidade_transporte_async().await {
@@ -3987,6 +4271,43 @@ impl RedeGerente {
             }
         }));
 
+        // Tarefa de bombeamento da fila P0/P2 no `canal_carga` (acorda por Notify e expira em voo a cada 5s).
+        // Encerrada imediatamente em `parar_ouvintes_e_conexoes_sem_lock` (`pausar_rede`).
+        let mut parar_carga_rx = parar_tx.subscribe();
+        let gerente_carga = Arc::clone(self);
+        let acordar_carga = Arc::clone(&self.carga_acordar);
+        let tarefa_carga_bombeamento = Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(5));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Reconcilia arquivos P2 pendentes ao subir/retomar a rede.
+            let g_init = Arc::clone(&gerente_carga);
+            let _ = tokio::task::spawn_blocking(move || g_init.enfileirar_p2_pendentes_todas_bancadas()).await;
+            gerente_carga.bombear_fila_carga().await;
+
+            loop {
+                tokio::select! {
+                    _ = parar_carga_rx.changed() => {
+                        if *parar_carga_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = acordar_carga.notified() => {
+                        gerente_carga.bombear_fila_carga().await;
+                    }
+                    _ = ticker.tick() => {
+                        let exp = gerente_carga
+                            .fila_carga
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .expirar_chunks_em_voo(TIMEOUT_CHUNK_EM_VOO);
+                        if exp > 0 || gerente_carga.fila_carga.lock().unwrap_or_else(|e| e.into_inner()).tem_pendentes() {
+                            gerente_carga.bombear_fila_carga().await;
+                        }
+                    }
+                }
+            }
+        }));
+
         let (descoberta, tarefa_descoberta) = if descoberta_lan {
             if let Ok((_, k_rede)) = identidade.k_rede_atual() {
                 iniciar_descoberta_se_elegivel(
@@ -3999,6 +4320,34 @@ impl RedeGerente {
             }
         } else {
             (None, None)
+        };
+
+        let watcher = if self.watcher_habilitado {
+            let bancadas_w = self.listar_bancadas_para_watcher();
+            let g_w = Arc::clone(self);
+            match WatcherBancadas::iniciar(
+                self.pasta_atelier.clone(),
+                bancadas_w,
+                Arc::clone(&self.supressao_eco),
+                self.watcher_debounce,
+                Arc::new(move |bid: &str| {
+                    g_w.notificar_bancada_suja(bid);
+                }),
+            ) {
+                Ok(w) => {
+                    *self
+                        .watcher_controle
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(w.controle());
+                    Some(w)
+                }
+                Err(e) => {
+                    eprintln!("atelier: watcher de arquivos não iniciou: {e}");
+                    None
+                }
+            }
+        } else {
+            None
         };
 
         *self.enderecos_cache.write().unwrap_or_else(|e| e.into_inner()) =
@@ -4014,6 +4363,8 @@ impl RedeGerente {
             tarefa_descoberta,
             tarefa_renovacao,
             tarefa_sync_push,
+            tarefa_carga_bombeamento,
+            watcher,
             assinaturas_rpc: Arc::clone(&self.assinaturas_rpc),
         });
 
@@ -4109,11 +4460,28 @@ impl RedeGerente {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.canais_carga_conectando
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        {
+            let mut fila = self.fila_carga.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = fila.expirar_chunks_em_voo(Duration::ZERO);
+        }
+        self.hidratacao_notify.notify_waiters();
+
+        *self
+            .watcher_controle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
 
         let rt_opt = self.runtime.lock().await.take();
         *self.enderecos_cache.write().unwrap_or_else(|e| e.into_inner()) = Vec::new();
 
         if let Some(mut rt) = rt_opt {
+            if let Some(w) = rt.watcher.take() {
+                w.parar().await;
+            }
             let _ = rt.parar_ouvintes_tx.send(true);
             for h in rt.tarefas_ouvintes.drain(..) {
                 let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
@@ -4132,6 +4500,10 @@ impl RedeGerente {
             if let Some(h_push) = rt.tarefa_sync_push.take() {
                 h_push.abort();
                 let _ = h_push.await;
+            }
+            if let Some(h_carga) = rt.tarefa_carga_bombeamento.take() {
+                h_carga.abort();
+                let _ = h_carga.await;
             }
         }
     }
@@ -4158,6 +4530,18 @@ impl RedeGerente {
             fronteira.remover_par(pk);
             em_voo.retain(|(p, _), _| p != pk);
             wm_abertos.retain(|(p, _)| p != pk);
+            self.enderecos_escuta_par
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(pk);
+            self.canais_carga_conectando
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(pk);
+            self.fila_carga
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .liberar_em_voo_do_par(pk);
             if let Some(lista) = mapa.remove(pk) {
                 for c in lista {
                     let _ = c.derrubar_tx.send(true);
@@ -4319,7 +4703,85 @@ impl RedeGerente {
                 let prox_rpc_id = AtomicU64::new(1);
 
                 if canal != CanalTransporte::Urgente {
-                    while rx_in.recv().await.is_some() {}
+                    if somente_renovacao {
+                        let _ = derrubar_tx_cons.send(true);
+                        return;
+                    }
+                    // Ao conectar `canal_carga`, reconcilia P2 pendentes e dispara bombeamento.
+                    let g_rec = Arc::clone(&gerente_cons);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        g_rec.enfileirar_p2_pendentes_todas_bancadas()
+                    })
+                    .await;
+                    gerente_cons.carga_acordar.notify_one();
+
+                    while let Some(frame) = rx_in.recv().await {
+                        gerente_cons
+                            .ultimo_contato_par
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(par_pub, Instant::now());
+                        let msg_carga: MensagemCarga = match serde_json::from_slice(&frame) {
+                            Ok(m) => m,
+                            Err(_) => continue,
+                        };
+                        match msg_carga {
+                            MensagemCarga::ChunkPedido { .. } => {
+                                let g_srv = Arc::clone(&gerente_cons);
+                                match tokio::task::spawn_blocking(move || {
+                                    g_srv.tratar_chunk_pedido_sync(par_pub, msg_carga)
+                                })
+                                .await
+                                {
+                                    Ok(Ok((resp, upload_info))) => {
+                                        if let Some((bid, bnome, auuid, cam, bytes_c, tam_total)) =
+                                            upload_info
+                                        {
+                                            gerente_cons
+                                                .fila_carga
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .registrar_upload(
+                                                    &bid, &bnome, &auuid, &cam, bytes_c, tam_total,
+                                                );
+                                            gerente_cons.emitir_progresso_arquivo_throttled(
+                                                &bid,
+                                                &auuid,
+                                                &cam,
+                                                bytes_c,
+                                                tam_total,
+                                                if tam_total == 0 {
+                                                    100
+                                                } else {
+                                                    ((bytes_c.saturating_mul(100)) / tam_total)
+                                                        .min(100)
+                                                        as u8
+                                                },
+                                                "up",
+                                            );
+                                        }
+                                        if let Ok(bytes) = serde_json::to_vec(&resp) {
+                                            let _ = tx_out_cons.send(bytes).await;
+                                        }
+                                    }
+                                    Ok(Err(
+                                        ErroRede::DispositivoRevogado(_)
+                                        | ErroRede::ConflitoLog(_),
+                                    )) => {
+                                        let _ = derrubar_tx_cons.send(true);
+                                        break;
+                                    }
+                                    Ok(Err(_)) | Err(_) => {}
+                                }
+                            }
+                            MensagemCarga::ChunkResposta { .. } => {
+                                gerente_cons
+                                    .tratar_chunk_resposta(par_pub, msg_carga)
+                                    .await;
+                                gerente_cons.carga_acordar.notify_one();
+                            }
+                        }
+                    }
                     return;
                 }
 
@@ -4537,6 +4999,18 @@ impl RedeGerente {
             }
             consumidor.abort();
 
+            // Se desconectou o canal `Carga`, recoloca imediatamente na fila os chunks em voo desse par.
+            if canal == CanalTransporte::Carga {
+                let liberados = gerente_c
+                    .fila_carga
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .liberar_em_voo_do_par(&par_pub);
+                if liberados > 0 {
+                    gerente_c.carga_acordar.notify_one();
+                }
+            }
+
             // Remove exclusivamente a entrada com o mesmo `conn_id` monotônico.
             let (ficou_offline, perdeu_urgente) = {
                 let mut mapa = gerente_c.conexoes.lock().unwrap_or_else(|e| e.into_inner());
@@ -4601,9 +5075,11 @@ impl RedeGerente {
             }
         });
 
-        {
+        let era_primeira_conn_par = {
             let mut mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
-            mapa.entry(par_pub).or_default().push(ConexaoAtiva {
+            let entrada = mapa.entry(par_pub).or_default();
+            let primeira = entrada.is_empty();
+            entrada.push(ConexaoAtiva {
                 id: conn_id,
                 canal,
                 rota: rota.clone(),
@@ -4612,8 +5088,17 @@ impl RedeGerente {
                 derrubar_tx,
                 handle,
             });
-        }
+            primeira
+        };
         if canal == CanalTransporte::Urgente && !somente_renovacao {
+            if eh_cliente {
+                self.enderecos_escuta_par
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(par_pub, peer_addr);
+                // Abre o canal `Carga` em background para habilitar transferência bidirecional de chunks.
+                self.disparar_abertura_canal_carga_se_necessario(par_pub, peer_addr);
+            }
             self.ultimo_contato_par
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -4625,7 +5110,7 @@ impl RedeGerente {
         }
         let _ = pronto_tx.send(());
 
-        if !somente_renovacao {
+        if !somente_renovacao && (canal == CanalTransporte::Urgente || era_primeira_conn_par) {
             self.emitir_tela(json!({
                 "acao": "rede",
                 "evento": "par_conectado",
@@ -4988,6 +5473,7 @@ impl RedeGerente {
                 &[],
                 agora_secs,
             )?;
+            self.invalidar_cache_seguranca_carga();
             self.delegacoes_aguardando_ack
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -5773,9 +6259,13 @@ impl RedeGerente {
                 let _ = self.chaveiro.guardar_anel(&identidade.dono_id, &anel_anterior);
                 return Err(e);
             }
+            self.invalidar_cache_seguranca_carga();
             mudou = true;
         }
 
+        if mudou {
+            self.invalidar_cache_seguranca_carga();
+        }
         Ok(mudou)
     }
 
@@ -5882,11 +6372,22 @@ impl RedeGerente {
             &identidade.r_pub,
         )?;
 
+        // Guard RAII (M6): garante invalidação do cache de segurança na saída da função mesmo em
+        // retornos antecipados (`rebase_disjunto_vencedor_local`) ou erros `?` após tocar anel/catálogo.
+        struct GuardInvalidarCache<'a>(&'a RedeGerente);
+        impl Drop for GuardInvalidarCache<'_> {
+            fn drop(&mut self) {
+                self.0.invalidar_cache_seguranca_carga();
+            }
+        }
+        let _guard_invalidar_cache = GuardInvalidarCache(self);
+
         // Menor #6: valida hashes dos envelopes contra o log em memória e grava o anel no chaveiro
         // ANTES de comitar o catálogo no SQLite (com rollback do chaveiro se o catálogo falhar).
         let anel_pre_atualizado = preparar_chaves_payload_catalogo_sync(&cat, &mut anel, &payload)?;
         if anel_pre_atualizado {
             self.chaveiro.guardar_anel(&identidade.dono_id, &anel)?;
+            self.invalidar_cache_seguranca_carga();
         }
 
         let mut res = match aplicar_payload_catalogo_sync(
@@ -5899,6 +6400,7 @@ impl RedeGerente {
             Err(e) => {
                 if anel_pre_atualizado {
                     let _ = self.chaveiro.guardar_anel(&identidade.dono_id, &anel_anterior);
+                    self.invalidar_cache_seguranca_carga();
                 }
                 return Err(e);
             }
@@ -6167,6 +6669,7 @@ impl RedeGerente {
                 // A1: Persiste o anel com a nova chave CSPRNG no chaveiro ANTES de anexar ao catálogo!
                 if anel_rebase_mudou {
                     self.chaveiro.guardar_anel(&identidade.dono_id, &anel)?;
+                    self.invalidar_cache_seguranca_carga();
                     res.anel_atualizado = true;
                     anel_ja_persistido = true;
                 }
@@ -6198,6 +6701,7 @@ impl RedeGerente {
                 ) {
                     if anel_rebase_mudou {
                         let _ = self.chaveiro.guardar_anel(&identidade.dono_id, &anel_antes_rebase);
+                        self.invalidar_cache_seguranca_carga();
                     }
                     return Err(e);
                 }
@@ -6209,12 +6713,14 @@ impl RedeGerente {
         let nova_k_rede = if res.anel_atualizado {
             if !anel_ja_persistido {
                 self.chaveiro.guardar_anel(&identidade.dono_id, &anel)?;
+                self.invalidar_cache_seguranca_carga();
             }
             anel.k_rede_vigente()
                 .map(|(_, k)| ChaveSimetrica::de_bytes(*k))
         } else {
             None
         };
+        self.invalidar_cache_seguranca_carga();
 
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
             .map_err(|e| ErroRede::Io(e.to_string()))?;
@@ -6230,6 +6736,9 @@ impl RedeGerente {
             )?
         };
         if !conc.bancadas_criadas.is_empty() || !conc.bancadas_renomeadas.is_empty() {
+            if !conc.bancadas_criadas.is_empty() {
+                self.sincronizar_bancadas_watcher();
+            }
             self.emitir_tela(json!({
                 "acao": "rede",
                 "evento": "bancadas_mudaram",
@@ -6778,7 +7287,7 @@ impl RedeGerente {
             .map_err(|e| ErroRede::Io(e.to_string()))?;
         let conn = crate::db::abrir_conexao_sync(&bancada::banco_da(&caminho), &dev)?;
 
-        let res = aplicar_lote_remoto(
+        let res = aplicar_lote_remoto_com_supressao(
             &conn,
             Some(Path::new(&caminho)),
             &lote.bancada_id,
@@ -6789,7 +7298,69 @@ impl RedeGerente {
             &estado,
             &identidade.dono_id,
             agora_ms() as i64,
+            Some(self.supressao_eco.as_ref()),
         )?;
+
+        // Pós-aplicação P1 de `sync_arquivos`: contabiliza conflitos de arquivo, prepara
+        // staging FORA de `fila_carga.lock()` (M5) e só segura o lock para operações rápidas em RAM.
+        if res.arquivos_conflito_salvos > 0 {
+            self.fila_carga
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .incrementar_conflitos_arquivo(res.arquivos_conflito_salvos as u64);
+        }
+        let mut enfileirou_carga = false;
+        if !res.arquivos_removidos.is_empty() || !res.arquivos_remotos_novos.is_empty() {
+            let nome_bancada = self
+                .nome_bancada_por_id(&lote.bancada_id)
+                .unwrap_or_else(|| lote.bancada_id.clone());
+
+            // 1. Leitura SQLite e leitura/GC de staging (`meta.json`) FORA de `fila_carga.lock()` (M5).
+            let mut preparados_p2 = Vec::new();
+            for uuid_novo in &res.arquivos_remotos_novos {
+                if let Ok(Some(arq)) = sync_arquivos::buscar_por_uuid(&conn, uuid_novo)
+                    && arq.apagado_em.is_none()
+                    && arq.estado_local != "local"
+                    && !sync_arquivos::eh_arquivo_aposentado_zip(&arq.caminho_relativo)
+                    && let Ok(meta) =
+                        carregar_ou_inicializar_staging(&self.pasta_atelier, &lote.bancada_id, &arq)
+                {
+                    preparados_p2.push((arq, meta));
+                }
+            }
+
+            // 2. Mutações estritamente em RAM sob `fila_carga.lock()`.
+            {
+                let mut fila = self.fila_carga.lock().unwrap_or_else(|e| e.into_inner());
+                for uuid_rem in &res.arquivos_removidos {
+                    let _ = fila.remover_tarefa(&lote.bancada_id, uuid_rem);
+                }
+                for (arq, meta) in preparados_p2 {
+                    if fila.enfileirar_com_meta(
+                        &lote.bancada_id,
+                        &nome_bancada,
+                        &arq,
+                        PrioridadeCarga::P2,
+                        meta,
+                    ) {
+                        enfileirou_carga = true;
+                    }
+                }
+                if enfileirou_carga {
+                    fila.limpar_pares_sem_arquivo_bancada(&lote.bancada_id);
+                }
+            }
+
+            // 3. Remoção de diretórios de staging (`remove_dir_all`) FORA de `fila_carga.lock()` (M5).
+            for uuid_rem in &res.arquivos_removidos {
+                // M2: limpa exclusivamente o staging deste `arquivo_uuid`, sem afetar outros
+                // arquivos que compartilhem o mesmo `sha256_total`.
+                limpar_staging_arquivo(&self.pasta_atelier, &lote.bancada_id, uuid_rem);
+            }
+        }
+        if enfileirou_carga {
+            self.carga_acordar.notify_one();
+        }
 
         // Notifica atores vivos em `VIVAS` cujas conversas foram tocadas por este lote
         if !res.conversa_ids_afetados.is_empty() {
@@ -6804,12 +7375,27 @@ impl RedeGerente {
                 "bancada": chave_da_tela(&caminho),
             }));
         }
-        if res.conflitos_salvos > 0 {
+        // M9: Emite `caminho_backup` real para cada conflito de arquivo preservado pós-commit
+        // (rename/tombstone vs. edição local em `.atelier-versoes/`).
+        for (arquivo_uuid, caminho_rel, caminho_backup) in &res.backups_conflito_salvos {
             self.emitir_tela(json!({
                 "acao": "rede",
                 "evento": "conflito_salvo",
                 "bancada_id": lote.bancada_id,
-                "conflitos_salvos": res.conflitos_salvos,
+                "arquivo_uuid": arquivo_uuid,
+                "caminho_relativo": caminho_rel,
+                "caminho_backup": caminho_backup,
+            }));
+        }
+        let conflitos_texto_lote = res
+            .conflitos_salvos
+            .saturating_sub(res.backups_conflito_salvos.len() as u32);
+        if conflitos_texto_lote > 0 {
+            self.emitir_tela(json!({
+                "acao": "rede",
+                "evento": "conflito_salvo",
+                "bancada_id": lote.bancada_id,
+                "conflitos_salvos": conflitos_texto_lote,
             }));
         }
 
@@ -8377,6 +8963,11 @@ impl RedeGerente {
         let par_pub = ctx.mandatario_pub.filter(|_| ctx.mandatario_online).ok_or_else(|| {
             ErroRede::Transporte("o dispositivo mandatário desta conversa está offline".into())
         })?;
+        // Prioriza em P0 eventuais anexos remotos da conversa aberta fora da thread async (M5).
+        let g_p0 = Arc::clone(self);
+        let bid_p0 = ctx.bancada_id.clone();
+        let pref_p0 = format!("conversas/{}", ctx.conversa_uuid);
+        let _ = tokio::task::spawn_blocking(move || g_p0.enfileirar_pasta_p0(&bid_p0, &pref_p0)).await;
         self.enviar_rpc_para_par(
             &par_pub,
             &MensagemRpc::ConversaAssinar {
@@ -8638,6 +9229,8 @@ impl RedeGerente {
         };
 
         let pronto = motivo_bloqueio.is_none();
+        let arquivos_baixando =
+            calcular_arquivos_baixando_conversa(bancada_caminho, &ctx.conversa_uuid);
 
         Ok(PreChecagemAssumirUi {
             pronto,
@@ -8655,7 +9248,7 @@ impl RedeGerente {
             mandatario_geracao: ctx.mandatario_geracao,
             ultimo_os,
             os_atual,
-            arquivos_baixando: ArquivosBaixandoUi { qtd: 0, bytes: 0 },
+            arquivos_baixando,
         })
     }
 
@@ -8782,6 +9375,20 @@ impl RedeGerente {
         let ultimo_os_anterior = pre.ultimo_os.clone();
         let cwd_final_efetivo = cwd_local_informado.clone().or_else(|| pre.cwd_resolvido.clone());
 
+        // Prioriza imediatamente em P0 os arquivos/anexos remotos da conversa sendo assumida
+        // fora do worker async (M5).
+        let g_p0 = Arc::clone(self);
+        let bid_p0 = ctx_ini.bancada_id.clone();
+        let cam_p0 = bancada_caminho.to_string();
+        let cuuid_p0 = ctx_ini.conversa_uuid.clone();
+        let arquivos_em_download_conv = tokio::task::spawn_blocking(move || {
+            let prefixo_conv_p0 = format!("conversas/{cuuid_p0}");
+            let _ = g_p0.enfileirar_pasta_p0(&bid_p0, &prefixo_conv_p0);
+            listar_arquivos_em_download_conversa(&cam_p0, &cuuid_p0)
+        })
+        .await
+        .unwrap_or_default();
+
         // A5: Finalização idempotente quando já é local (ex.: retomando após falha parcial pós-cessão
         // onde `conversas.cwd` ainda ficou `NULL`/vazio, ou quando `cwd_local` foi explicitamente informado).
         if ctx_ini.eh_local {
@@ -8853,7 +9460,7 @@ impl RedeGerente {
                         cid,
                         ultimo_os_anterior.clone(),
                         cwd_final_efetivo.clone(),
-                        Vec::new(),
+                        arquivos_em_download_conv.clone(),
                     );
                 }
                 crate::conversa::notificar_sync_aplicado(bancada_caminho, &afetados);
@@ -8999,7 +9606,7 @@ impl RedeGerente {
                     cid,
                     ult_os_ap.clone(),
                     cwd_final_efetivo.clone(),
-                    Vec::new(),
+                    arquivos_em_download_conv.clone(),
                 );
             }
             crate::conversa::notificar_sync_aplicado(bancada_caminho, &afetados);
@@ -9111,7 +9718,7 @@ impl RedeGerente {
                 cid,
                 ult_os_off.clone(),
                 cwd_final_efetivo.clone(),
-                Vec::new(),
+                arquivos_em_download_conv.clone(),
             );
         }
         crate::conversa::notificar_sync_aplicado(bancada_caminho, &afetados);
@@ -9336,6 +9943,1142 @@ impl RedeGerente {
             }
         }
         None
+    }
+
+    fn nome_bancada_por_id(&self, bancada_id: &str) -> Option<String> {
+        let bancadas_cfg = {
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            cfg.bancadas.clone()
+        };
+        for b in bancadas_cfg {
+            if ler_bancada_id_existente(&b.caminho).as_deref() == Some(bancada_id) {
+                return Some(b.nome);
+            }
+        }
+        None
+    }
+
+    /// Resolve `bancada_chave_ou_id` (aceita `bancada_id` UUID, caminho local ou nome no `config.toml`)
+    /// para `(bancada_id, caminho_local, nome)`.
+    fn resolver_bancada_por_chave_ou_id(
+        &self,
+        bancada_chave_ou_id: &str,
+    ) -> Option<(String, String, String)> {
+        let alvo = bancada_chave_ou_id.trim();
+        if alvo.is_empty() {
+            return None;
+        }
+        let alvo_norm = alvo.to_lowercase().replace('\\', "/");
+        let bancadas_cfg = {
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            cfg.bancadas.clone()
+        };
+        for b in bancadas_cfg {
+            let bid = ler_bancada_id_existente(&b.caminho).unwrap_or_default();
+            let cam_norm = b.caminho.to_lowercase().replace('\\', "/");
+            if (!bid.is_empty() && bid == alvo)
+                || cam_norm == alvo_norm
+                || b.nome.eq_ignore_ascii_case(alvo)
+            {
+                if !bid.is_empty() {
+                    return Some((bid, b.caminho, b.nome));
+                }
+            }
+        }
+        None
+    }
+
+    // ---------- Subsistema de Carga (P0/P2, Staging, Hidratação sob demanda — Fatia 5, §7) ----------
+
+    /// Reconcilia e enfileira em P2 todos os arquivos `remoto`/`baixando` de uma bancada
+    /// (exceto `aposentados/*.zip`), reaproveitando eventual staging persistido e coletando
+    /// diretórios de staging órfãos fora de `fila_carga.lock()` (M5).
+    pub fn enfileirar_p2_pendentes_bancada(&self, bancada_id: &str) -> ResRede<usize> {
+        let Some((bid, caminho, nome)) = self.resolver_bancada_por_chave_ou_id(bancada_id) else {
+            return Ok(0);
+        };
+        let arq_db = bancada::banco_da(&caminho);
+        if !arq_db.exists() {
+            return Ok(0);
+        }
+        let conn = Connection::open_with_flags(
+            &arq_db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| ErroRede::Banco(e.to_string()))?;
+        let ativos = sync_arquivos::listar_ativos_sob_prefixo(&conn, "")?;
+
+        // Coleta de lixo de staging órfão para esta bancada: remove versões `<sha256_antigo>`,
+        // UUIDs já locais ou apagados no banco, e staging desconhecido com mais de 24h
+        // (preserva staging recente cujo manifesto P1 ainda está chegando na reconexão).
+        let pendentes_uuid_sha: HashMap<String, String> = ativos
+            .iter()
+            .filter(|a| a.estado_local != "local")
+            .map(|a| (a.arquivo_uuid.clone(), a.sha256_total.to_ascii_lowercase()))
+            .collect();
+        let mut concluidos_ou_apagados: HashSet<String> = ativos
+            .iter()
+            .filter(|a| a.estado_local == "local")
+            .map(|a| a.arquivo_uuid.clone())
+            .collect();
+        if let Ok(mut st_apag) =
+            conn.prepare("SELECT arquivo_uuid FROM sync_arquivos WHERE apagado_em IS NOT NULL")
+            && let Ok(rows) = st_apag.query_map([], |r| r.get::<_, String>(0))
+        {
+            for u in rows.flatten() {
+                concluidos_ou_apagados.insert(u);
+            }
+        }
+        limpar_staging_orfao_bancada(
+            &self.pasta_atelier,
+            &bid,
+            &pendentes_uuid_sha,
+            &concluidos_ou_apagados,
+            24 * 3600,
+        );
+
+        // M5: Leitura de `meta.json` e limpeza de versões obsoletas acontecem FORA de `fila_carga.lock()`.
+        let mut preparados = Vec::new();
+        let mut total = 0usize;
+        for a in ativos {
+            if a.estado_local == "local"
+                || sync_arquivos::eh_arquivo_aposentado_zip(&a.caminho_relativo)
+            {
+                continue;
+            }
+            let promovido = self
+                .fila_carga
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .promover_se_mesma_versao(&bid, &nome, &a, PrioridadeCarga::P2);
+            if promovido {
+                total += 1;
+                continue;
+            }
+            let meta = carregar_ou_inicializar_staging(&self.pasta_atelier, &bid, &a)?;
+            preparados.push((a, meta));
+        }
+
+        if !preparados.is_empty() {
+            let mut fila = self.fila_carga.lock().unwrap_or_else(|e| e.into_inner());
+            for (a, meta) in preparados {
+                if fila.enfileirar_com_meta(&bid, &nome, &a, PrioridadeCarga::P2, meta) {
+                    total += 1;
+                }
+            }
+        }
+        if total > 0 {
+            self.carga_acordar.notify_one();
+        }
+        Ok(total)
+    }
+
+    /// Reconcilia arquivos P2 pendentes em todas as bancadas sincronizáveis locais.
+    fn enfileirar_p2_pendentes_todas_bancadas(&self) -> usize {
+        let bancadas_cfg = {
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            cfg.bancadas.clone()
+        };
+        let mut total = 0usize;
+        for b in bancadas_cfg {
+            if let Some(bid) = ler_bancada_id_existente(&b.caminho)
+                && let Ok(n) = self.enfileirar_p2_pendentes_bancada(&bid)
+            {
+                total += n;
+            }
+        }
+        total
+    }
+
+    /// Enfileira (ou promove de P2 para P0 sem perder staging) um arquivo para hidratação imediata
+    /// (§7.1–7.2). Aceita inclusive `aposentados/*.zip`.
+    pub fn enfileirar_hidratacao_p0(
+        &self,
+        bancada_chave_ou_id: &str,
+        caminho_relativo: &str,
+    ) -> ResRede<EstadoHidratacao> {
+        let Some((bancada_id, caminho_bancada, nome_bancada)) =
+            self.resolver_bancada_por_chave_ou_id(bancada_chave_ou_id)
+        else {
+            return Ok(EstadoHidratacao::NaoEncontrado);
+        };
+        let rel_norm = caminho_relativo
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_string();
+        sync_arquivos::validar_caminho_relativo_arquivo(&rel_norm).map_err(ErroRede::Invalido)?;
+
+        let arq_db = bancada::banco_da(&caminho_bancada);
+        if !arq_db.exists() {
+            return Ok(EstadoHidratacao::NaoEncontrado);
+        }
+        let conn = Connection::open_with_flags(
+            &arq_db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| ErroRede::Banco(e.to_string()))?;
+
+        let Some(arq) = sync_arquivos::buscar_ativo_por_caminho(&conn, &rel_norm)? else {
+            return Ok(EstadoHidratacao::NaoEncontrado);
+        };
+
+        if arq.estado_local == "local" {
+            let em_disco = sync_arquivos::caminho_longo_disco(
+                &Path::new(&caminho_bancada)
+                    .join(arq.caminho_disco_rel().replace('/', std::path::MAIN_SEPARATOR_STR)),
+            );
+            if std::fs::symlink_metadata(&em_disco)
+                .ok()
+                .is_some_and(|m| m.is_file() && !m.file_type().is_symlink())
+            {
+                return Ok(EstadoHidratacao::JaLocal);
+            }
+        }
+
+        // M5: Fast-path em RAM sob o lock; se precisar ler/inicializar staging, faz FORA do lock!
+        let promovido_prog = {
+            let mut fila = self.fila_carga.lock().unwrap_or_else(|e| e.into_inner());
+            if fila.promover_se_mesma_versao(&bancada_id, &nome_bancada, &arq, PrioridadeCarga::P0)
+            {
+                Some(
+                    fila.progresso_tarefa(&bancada_id, &arq.arquivo_uuid)
+                        .map(|(b, _, p)| (b, p))
+                        .unwrap_or((0, 0)),
+                )
+            } else {
+                None
+            }
+        };
+        let (bytes_baixados, progresso_pct) = match promovido_prog {
+            Some(prog) => prog,
+            None => {
+                let meta =
+                    carregar_ou_inicializar_staging(&self.pasta_atelier, &bancada_id, &arq)?;
+                let mut fila = self.fila_carga.lock().unwrap_or_else(|e| e.into_inner());
+                fila.enfileirar_com_meta(
+                    &bancada_id,
+                    &nome_bancada,
+                    &arq,
+                    PrioridadeCarga::P0,
+                    meta,
+                );
+                fila.progresso_tarefa(&bancada_id, &arq.arquivo_uuid)
+                    .map(|(b, _, p)| (b, p))
+                    .unwrap_or((0, 0))
+            }
+        };
+        self.carga_acordar.notify_one();
+
+        let par_online = self.tem_par_online_para_carga();
+        Ok(EstadoHidratacao::EmAndamento {
+            bancada_id,
+            arquivo_uuid: arq.arquivo_uuid,
+            tamanho_bytes: arq.tamanho_bytes,
+            bytes_baixados,
+            progresso_pct,
+            par_online,
+        })
+    }
+
+    /// Aguarda até `timeout` pela conclusão da hidratação P0 de `(bancada_id, arquivo_uuid)`,
+    /// acordando imediatamente via [`Notify`] assim que o arquivo for finalizado em disco.
+    pub async fn aguardar_hidratacao_p0(
+        &self,
+        bancada_id: &str,
+        arquivo_uuid: &str,
+        timeout: Duration,
+    ) -> ResRede<bool> {
+        let Some((bid, caminho_bancada, _)) = self.resolver_bancada_por_chave_ou_id(bancada_id)
+        else {
+            return Ok(false);
+        };
+        let deadline = Instant::now() + timeout;
+        self.carga_acordar.notify_one();
+
+        loop {
+            // Registra o `notified()` ANTES de consultar o banco para eliminar qualquer lost wakeup.
+            let notified = self.hidratacao_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let cam_check = caminho_bancada.clone();
+            let uuid_check = arquivo_uuid.to_string();
+            let estado = tokio::task::spawn_blocking(move || -> ResRede<Option<String>> {
+                let arq_db = bancada::banco_da(&cam_check);
+                if !arq_db.exists() {
+                    return Ok(None);
+                }
+                let conn = Connection::open_with_flags(
+                    &arq_db,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .map_err(|e| ErroRede::Banco(e.to_string()))?;
+                let Some(arq) = sync_arquivos::buscar_por_uuid(&conn, &uuid_check)? else {
+                    return Ok(None);
+                };
+                if arq.apagado_em.is_some() {
+                    return Ok(None);
+                }
+                Ok(Some(arq.estado_local))
+            })
+            .await
+            .map_err(|e| ErroRede::Io(format!("falha ao verificar estado de hidratação: {e}")))??;
+
+            match estado.as_deref() {
+                Some("local") => return Ok(true),
+                None => return Ok(false),
+                Some(_) => {}
+            }
+
+            // Garante que uma tarefa já presente em `fila_carga` continue sendo bombeada.
+            let na_fila = self
+                .fila_carga
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contem(&bid, arquivo_uuid);
+            if na_fila {
+                self.carga_acordar.notify_one();
+            }
+
+            let agora = Instant::now();
+            if agora >= deadline {
+                return Ok(false);
+            }
+            let restante = deadline.saturating_duration_since(agora);
+            if tokio::time::timeout(restante, notified).await.is_err() {
+                // Última checagem pós-timeout
+                let cam_fim = caminho_bancada.clone();
+                let uuid_fim = arquivo_uuid.to_string();
+                let pronto = tokio::task::spawn_blocking(move || {
+                    let conn = Connection::open_with_flags(
+                        bancada::banco_da(&cam_fim),
+                        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                    )
+                    .ok()?;
+                    let arq = sync_arquivos::buscar_por_uuid(&conn, &uuid_fim).ok()??;
+                    Some(arq.apagado_em.is_none() && arq.estado_local == "local")
+                })
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(false);
+                return Ok(pronto);
+            }
+        }
+    }
+
+    /// Promove em **P0** todos os arquivos remotos/baixando sob `prefixo_rel` dentro de uma bancada
+    /// (útil para workspace aberto, conversa aberta e `Assumir aqui`).
+    pub fn enfileirar_pasta_p0(
+        &self,
+        bancada_chave_ou_id: &str,
+        prefixo_rel: &str,
+    ) -> ResRede<usize> {
+        let Some((bancada_id, caminho_bancada, nome_bancada)) =
+            self.resolver_bancada_por_chave_ou_id(bancada_chave_ou_id)
+        else {
+            return Ok(0);
+        };
+        let arq_db = bancada::banco_da(&caminho_bancada);
+        if !arq_db.exists() {
+            return Ok(0);
+        }
+        let conn = Connection::open_with_flags(
+            &arq_db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| ErroRede::Banco(e.to_string()))?;
+
+        let pref_limpo = prefixo_rel.replace('\\', "/");
+        let pref_limpo = pref_limpo.trim_matches('/');
+        let incluir_aposentados = pref_limpo.eq_ignore_ascii_case("aposentados")
+            || pref_limpo.to_ascii_lowercase().starts_with("aposentados/");
+
+        let ativos = sync_arquivos::listar_ativos_sob_prefixo(&conn, pref_limpo)?;
+        let mut total = 0usize;
+        let mut preparados = Vec::new();
+        // M5: Prepara staging (`meta.json`) FORA de `fila_carga.lock()`.
+        for a in ativos {
+            if a.estado_local == "local" {
+                continue;
+            }
+            if !incluir_aposentados && sync_arquivos::eh_arquivo_aposentado_zip(&a.caminho_relativo)
+            {
+                continue;
+            }
+            let promovido = self
+                .fila_carga
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .promover_se_mesma_versao(&bancada_id, &nome_bancada, &a, PrioridadeCarga::P0);
+            if promovido {
+                total += 1;
+                continue;
+            }
+            let meta = carregar_ou_inicializar_staging(&self.pasta_atelier, &bancada_id, &a)?;
+            preparados.push((a, meta));
+        }
+        if !preparados.is_empty() {
+            let mut fila = self.fila_carga.lock().unwrap_or_else(|e| e.into_inner());
+            for (a, meta) in preparados {
+                if fila.enfileirar_com_meta(
+                    &bancada_id,
+                    &nome_bancada,
+                    &a,
+                    PrioridadeCarga::P0,
+                    meta,
+                ) {
+                    total += 1;
+                }
+            }
+        }
+        if total > 0 {
+            self.carga_acordar.notify_one();
+        }
+        Ok(total)
+    }
+
+    fn tem_par_online_para_carga(&self) -> bool {
+        let mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
+        mapa.values()
+            .any(|lista| lista.iter().any(|c| !c.somente_renovacao))
+    }
+
+    fn listar_canais_carga_normais(&self) -> Vec<([u8; 32], mpsc::Sender<Vec<u8>>)> {
+        let mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
+        mapa.iter()
+            .filter_map(|(&pk, lista)| {
+                lista
+                    .iter()
+                    .find(|c| c.canal == CanalTransporte::Carga && !c.somente_renovacao)
+                    .map(|c| (pk, c.tx_enviar.clone()))
+            })
+            .collect()
+    }
+
+    fn disparar_abertura_canal_carga_se_necessario(
+        self: &Arc<Self>,
+        par_pub: [u8; 32],
+        endereco: SocketAddr,
+    ) {
+        let rede_ativa = {
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            cfg.preferencias.rede.estado == "ativa"
+        };
+        if !rede_ativa {
+            return;
+        }
+        let ja_tem_carga = {
+            let mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
+            mapa.get(&par_pub).is_some_and(|lista| {
+                lista
+                    .iter()
+                    .any(|c| c.canal == CanalTransporte::Carga && !c.somente_renovacao)
+            })
+        };
+        if ja_tem_carga {
+            return;
+        }
+        {
+            let mut conectando = self
+                .canais_carga_conectando
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !conectando.insert(par_pub) {
+                return;
+            }
+        }
+
+        let hs_id = self.prox_hs_id.fetch_add(1, Ordering::Relaxed);
+        let g = Arc::clone(self);
+        let g_limpar = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            if let Ok(conn) = g.conectar_par(endereco, CanalTransporte::Carga).await {
+                if !conn.somente_renovacao {
+                    let ainda_ativa = {
+                        let cfg = g.cfg.read().unwrap_or_else(|e| e.into_inner());
+                        cfg.preferencias.rede.estado == "ativa"
+                    };
+                    if ainda_ativa {
+                        Arc::clone(&g).registrar_e_servir_conexao_stream(conn, endereco, true);
+                    }
+                }
+            }
+            g_limpar
+                .canais_carga_conectando
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&par_pub);
+            g_limpar
+                .tarefas_handshake
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&hs_id);
+        });
+        self.tarefas_handshake
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(hs_id, handle.abort_handle());
+    }
+
+    fn garantir_canais_carga_para_pares_online(self: &Arc<Self>) {
+        let pares_sem_carga: Vec<[u8; 32]> = {
+            let mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
+            mapa.iter()
+                .filter_map(|(&pk, lista)| {
+                    let tem_urgente = lista
+                        .iter()
+                        .any(|c| c.canal == CanalTransporte::Urgente && !c.somente_renovacao);
+                    let tem_carga = lista
+                        .iter()
+                        .any(|c| c.canal == CanalTransporte::Carga && !c.somente_renovacao);
+                    (tem_urgente && !tem_carga).then_some(pk)
+                })
+                .collect()
+        };
+        if pares_sem_carga.is_empty() {
+            return;
+        }
+        let enderecos_mem = self
+            .enderecos_escuta_par
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for pk in pares_sem_carga {
+            if let Some(&addr) = enderecos_mem.get(&pk) {
+                self.disparar_abertura_canal_carga_se_necessario(pk, addr);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emitir_progresso_arquivo_throttled(
+        &self,
+        bancada_id: &str,
+        arquivo_uuid: &str,
+        caminho_relativo: &str,
+        bytes_baixados: u64,
+        tamanho_bytes: u64,
+        progresso_pct: u8,
+        direcao: &'static str,
+    ) {
+        let chave = (bancada_id.to_string(), arquivo_uuid.to_string(), direcao);
+        let agora = Instant::now();
+        let deve_emitir = {
+            let mut mapa = self
+                .ultimo_ws_progresso_arquivo
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match mapa.get(&chave) {
+                Some(&prev) if agora.saturating_duration_since(prev) < Duration::from_millis(250) => {
+                    false
+                }
+                _ => {
+                    mapa.insert(chave, agora);
+                    true
+                }
+            }
+        };
+        if deve_emitir {
+            self.emitir_tela(json!({
+                "acao": "rede",
+                "evento": "arquivo_progresso",
+                "bancada_id": bancada_id,
+                "arquivo_uuid": arquivo_uuid,
+                "caminho_relativo": caminho_relativo,
+                "bytes_baixados": bytes_baixados,
+                "tamanho_bytes": tamanho_bytes,
+                "progresso_pct": progresso_pct,
+                "direcao": direcao,
+            }));
+        }
+    }
+
+    /// Atende `MensagemCarga::ChunkPedido` no lado servidor validando par ativo/autorizado para a bancada.
+    #[allow(clippy::type_complexity)]
+    fn tratar_chunk_pedido_sync(
+        &self,
+        par_pub: [u8; 32],
+        pedido: MensagemCarga,
+    ) -> ResRede<(
+        MensagemCarga,
+        Option<(String, String, String, String, u64, u64)>,
+    )> {
+        let MensagemCarga::ChunkPedido {
+            pedido_id,
+            ref bancada_id,
+            ref arquivo_uuid,
+            ref caminho_relativo,
+            ref sha256_total,
+            indice_chunk,
+            chave_versao,
+        } = pedido
+        else {
+            return Err(ErroRede::FormatoInvalido(
+                "esperado ChunkPedido em tratar_chunk_pedido_sync".into(),
+            ));
+        };
+
+        // M6: Consulta snapshot em RAM (zero abertura de `catalogo_dono.db`, zero flood no
+        // chaveiro do SO a cada chunk de 512 KiB; invalidado imediatamente em toda mutação).
+        let cache = self.obter_cache_seguranca_carga()?;
+        if cache.suspensos.contains(&par_pub) {
+            return Err(ErroRede::ConflitoLog(
+                "dispositivo suspenso não pode requisitar chunks".into(),
+            ));
+        }
+        if cache.estado_confianca.revogados.contains(&par_pub) {
+            return Err(ErroRede::DispositivoRevogado(
+                "dispositivo está revogado no log".into(),
+            ));
+        }
+        let autorizado_bancada = cache
+            .bancadas_autorizadas
+            .get(&par_pub)
+            .is_some_and(|set| set.contains(bancada_id));
+        if !autorizado_bancada {
+            return Ok((
+                MensagemCarga::ChunkResposta {
+                    pedido_id,
+                    bancada_id: bancada_id.clone(),
+                    arquivo_uuid: arquivo_uuid.clone(),
+                    sha256_total: sha256_total.clone(),
+                    indice_chunk,
+                    total_chunks: 0,
+                    tamanho_original: 0,
+                    hash_chunk_blake3: [0u8; 32],
+                    dados_cifrados: Vec::new(),
+                    erro: Some("nao_autorizado".into()),
+                },
+                None,
+            ));
+        }
+
+        let chave_resolvida = if chave_versao > 0 {
+            cache
+                .anel
+                .k_bancada_versao(bancada_id, chave_versao)
+                .map(|k| (chave_versao, ChaveSimetrica::de_bytes(*k)))
+                .or_else(|| {
+                    cache
+                        .anel
+                        .k_bancada
+                        .get(bancada_id)
+                        .and_then(|m| m.iter().next_back())
+                        .map(|(&v, &k)| (v, ChaveSimetrica::de_bytes(k)))
+                })
+        } else {
+            cache
+                .anel
+                .k_bancada
+                .get(bancada_id)
+                .and_then(|m| m.iter().next_back())
+                .map(|(&v, &k)| (v, ChaveSimetrica::de_bytes(k)))
+        };
+
+        let Some((versao_efetiva, k_bancada)) = chave_resolvida else {
+            return Ok((
+                MensagemCarga::ChunkResposta {
+                    pedido_id,
+                    bancada_id: bancada_id.clone(),
+                    arquivo_uuid: arquivo_uuid.clone(),
+                    sha256_total: sha256_total.clone(),
+                    indice_chunk,
+                    total_chunks: 0,
+                    tamanho_original: 0,
+                    hash_chunk_blake3: [0u8; 32],
+                    dados_cifrados: Vec::new(),
+                    erro: Some("chave_indisponivel".into()),
+                },
+                None,
+            ));
+        };
+
+        let Some((_, caminho_bancada, nome_bancada)) =
+            self.resolver_bancada_por_chave_ou_id(bancada_id)
+        else {
+            return Ok((
+                MensagemCarga::ChunkResposta {
+                    pedido_id,
+                    bancada_id: bancada_id.clone(),
+                    arquivo_uuid: arquivo_uuid.clone(),
+                    sha256_total: sha256_total.clone(),
+                    indice_chunk,
+                    total_chunks: 0,
+                    tamanho_original: 0,
+                    hash_chunk_blake3: [0u8; 32],
+                    dados_cifrados: Vec::new(),
+                    erro: Some("bancada_ausente".into()),
+                },
+                None,
+            ));
+        };
+
+        let arq_db = bancada::banco_da(&caminho_bancada);
+        let conn = Connection::open_with_flags(
+            &arq_db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| ErroRede::Banco(e.to_string()))?;
+
+        let tamanho_total_arq = sync_arquivos::buscar_por_uuid(&conn, arquivo_uuid)?
+            .map(|a| a.tamanho_bytes)
+            .unwrap_or(0);
+
+        let pedido_efetivo = MensagemCarga::ChunkPedido {
+            pedido_id,
+            bancada_id: bancada_id.clone(),
+            arquivo_uuid: arquivo_uuid.clone(),
+            caminho_relativo: caminho_relativo.clone(),
+            sha256_total: sha256_total.clone(),
+            indice_chunk,
+            chave_versao: versao_efetiva,
+        };
+
+        let resp = ler_chunk_local_para_envio(
+            Path::new(&caminho_bancada),
+            &conn,
+            &pedido_efetivo,
+            &k_bancada,
+        )?;
+
+        let upload_info = match &resp {
+            MensagemCarga::ChunkResposta {
+                tamanho_original,
+                erro: None,
+                ..
+            } => Some((
+                bancada_id.clone(),
+                nome_bancada,
+                arquivo_uuid.clone(),
+                caminho_relativo.clone(),
+                *tamanho_original as u64,
+                tamanho_total_arq,
+            )),
+            _ => None,
+        };
+
+        Ok((resp, upload_info))
+    }
+
+    async fn tratar_chunk_resposta(self: &Arc<Self>, par_pub: [u8; 32], resp: MensagemCarga) {
+        let MensagemCarga::ChunkResposta {
+            pedido_id,
+            bancada_id,
+            arquivo_uuid,
+            sha256_total,
+            indice_chunk,
+            tamanho_original,
+            hash_chunk_blake3,
+            dados_cifrados,
+            erro,
+            ..
+        } = resp
+        else {
+            return;
+        };
+
+        let pedido_info = {
+            let fila = self.fila_carga.lock().unwrap_or_else(|e| e.into_inner());
+            fila.consultar_pedido_em_voo(&par_pub, pedido_id)
+        };
+        let Some(info) = pedido_info else {
+            return;
+        };
+
+        if let Some(err_str) = erro {
+            // Só marca o par como `sem_arquivo` para erros definitivos; em erros transitórios
+            // (ex.: chave ainda sincronizando, I/O momentâneo) libera para retentativa sem travar P0.
+            let marcar_par = matches!(
+                err_str.as_str(),
+                "nao_encontrado"
+                    | "manifesto_desatualizado"
+                    | "arquivo_ignorado"
+                    | "arquivo_nao_local"
+                    | "nao_autorizado"
+                    | "bancada_ausente"
+                    | "caminho_invalido"
+                    | "indice_chunk_invalido"
+            )
+            .then_some(par_pub);
+            self.fila_carga
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .liberar_pedido_em_voo(pedido_id, marcar_par);
+            if err_str == "manifesto_desatualizado" {
+                self.notificar_watermarks_bancada(&info.bancada_id);
+            }
+            return;
+        }
+
+        if bancada_id != info.bancada_id
+            || arquivo_uuid != info.arquivo_uuid
+            || !sha256_total.eq_ignore_ascii_case(&info.sha256_total)
+            || indice_chunk != info.indice_chunk
+        {
+            self.fila_carga
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .liberar_pedido_em_voo(pedido_id, None);
+            return;
+        }
+
+        let g_dec = Arc::clone(self);
+        let info_c = info.clone();
+        let res_grav = tokio::task::spawn_blocking(move || -> ResRede<(u32, bool, usize)> {
+            // M6: Usa o anel em cache em RAM (sem abrir catálogo nem consultar o chaveiro do SO por chunk).
+            let cache = g_dec.obter_cache_seguranca_carga()?;
+            let k_versoes: BTreeMap<u32, ChaveSimetrica> = cache
+                .anel
+                .k_bancada
+                .get(&info_c.bancada_id)
+                .map(|m| {
+                    m.iter()
+                        .map(|(&v, &k)| (v, ChaveSimetrica::de_bytes(k)))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let dados = abrir_e_validar_chunk_carga(
+                &info_c.bancada_id,
+                &info_c.arquivo_uuid,
+                info_c.indice_chunk,
+                tamanho_original,
+                &hash_chunk_blake3,
+                &dados_cifrados,
+                |v| k_versoes.get(&v),
+                &info_c.blake3_esperado,
+            )?;
+
+            let (ok_count, completo) = gravar_chunk_staging(
+                &g_dec.pasta_atelier,
+                &info_c.bancada_id,
+                &info_c.arquivo_uuid,
+                &info_c.caminho_relativo,
+                &info_c.sha256_total,
+                info_c.tamanho_bytes,
+                info_c.total_chunks,
+                info_c.indice_chunk,
+                &dados,
+            )?;
+
+            if let Some(caminho_bancada) =
+                g_dec.localizar_caminho_bancada_por_id(&info_c.bancada_id)
+            {
+                let dev = DeviceLocal::carregar_ou_criar_em(&g_dec.pasta_atelier)
+                    .map_err(|e| ErroRede::Io(e.to_string()))?;
+                let conn =
+                    crate::db::abrir_conexao_sync(&bancada::banco_da(&caminho_bancada), &dev)?;
+                sync_arquivos::atualizar_estado_local(
+                    &conn,
+                    &info_c.arquivo_uuid,
+                    "baixando",
+                    ok_count,
+                    None,
+                )?;
+            }
+
+            Ok((ok_count, completo, dados.len()))
+        })
+        .await;
+
+        let Ok(Ok((_ok_count, completo_staging, bytes_chunk))) = res_grav else {
+            // Erro de decifragem ou I/O transitório: recoloca o chunk na fila sem marcar
+            // o par como `sem_arquivo`, evitando travar P0 quando há apenas 1 par online!
+            self.fila_carga
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .liberar_pedido_em_voo(pedido_id, None);
+            return;
+        };
+
+        let status_fila = self
+            .fila_carga
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .marcar_chunk_concluido(pedido_id, bytes_chunk as u64);
+
+        let (bytes_baixados, tamanho_bytes, progresso_pct, completo_fila) = match status_fila {
+            Some((_, b, t, p, c)) => (b, t, p, c),
+            None => (0, info.tamanho_bytes, 0, completo_staging),
+        };
+
+        if completo_staging || completo_fila {
+            // A1: Reserva exclusiva sob o mutex da fila — impede dupla finalização concorrente
+            // entre `ChunkResposta` e o ticker de bombeamento (ou dois pares simultâneos).
+            let reservado = self
+                .fila_carga
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reservar_finalizacao(&info.bancada_id, &info.arquivo_uuid);
+            if let Some(item) = reservado {
+                self.finalizar_staging_e_notificar(item).await;
+            }
+        } else {
+            self.emitir_progresso_arquivo_throttled(
+                &info.bancada_id,
+                &info.arquivo_uuid,
+                &info.caminho_relativo,
+                bytes_baixados,
+                tamanho_bytes,
+                progresso_pct,
+                "down",
+            );
+        }
+    }
+
+    async fn finalizar_staging_e_notificar(self: &Arc<Self>, item: ItemFilaCarga) {
+        let g = Arc::clone(self);
+        let bid = item.bancada_id.clone();
+        let auuid = item.arquivo_uuid.clone();
+        let res = tokio::task::spawn_blocking(move || -> ResRede<(String, super::carga::ResultadoFinalizacaoStaging)> {
+            let caminho_bancada = g.localizar_caminho_bancada_por_id(&bid).ok_or_else(|| {
+                ErroRede::Invalido(format!("bancada '{bid}' ausente ao finalizar staging"))
+            })?;
+            let dev = DeviceLocal::carregar_ou_criar_em(&g.pasta_atelier)
+                .map_err(|e| ErroRede::Io(e.to_string()))?;
+            let conn = crate::db::abrir_conexao_sync(&bancada::banco_da(&caminho_bancada), &dev)?;
+            // Registra supressão de eco de escrita ANTES de mover do staging para o destino final no disco
+            // (sem `registrar_remocao`, para não engolir uma remoção real do usuário nos próximos 3s),
+            // resolvendo eventual colisão de caixa via consulta SQL direta O(k) (M6).
+            if let Ok(Some(arq_pre)) = sync_arquivos::buscar_por_uuid(&conn, &auuid) {
+                g.supressao_eco
+                    .registrar_escrita(&bid, &arq_pre.caminho_relativo, &arq_pre.sha256_total);
+                if let Ok(cam_final) = sync_arquivos::resolver_caminho_colisao_caixa_no_banco(
+                    &conn,
+                    &auuid,
+                    &arq_pre.caminho_relativo,
+                    sync_arquivos::fs_case_insensitive_padrao(),
+                ) && cam_final != arq_pre.caminho_relativo
+                {
+                    g.supressao_eco
+                        .registrar_escrita(&bid, &cam_final, &arq_pre.sha256_total);
+                }
+            }
+            let fin = finalizar_arquivo_staging_com_modo_e_supressao(
+                &g.pasta_atelier,
+                Path::new(&caminho_bancada),
+                &conn,
+                &bid,
+                &auuid,
+                &dev.device_id,
+                sync_arquivos::fs_case_insensitive_padrao(),
+                Some(g.supressao_eco.as_ref()),
+            )?;
+            Ok((caminho_bancada, fin))
+        })
+        .await;
+
+        match res {
+            Ok(Ok((caminho_bancada, fin))) => {
+                {
+                    let mut fila = self.fila_carga.lock().unwrap_or_else(|e| e.into_inner());
+                    fila.concluir_finalizacao(
+                        &item.bancada_id,
+                        &item.arquivo_uuid,
+                        &item.sha256_total,
+                    );
+                    if fin.conflito_salvo {
+                        fila.incrementar_conflitos_arquivo(1);
+                    }
+                }
+                self.ultimo_ws_progresso_arquivo
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&(item.bancada_id.clone(), item.arquivo_uuid.clone(), "down"));
+                self.hidratacao_notify.notify_waiters();
+
+                if fin.conflito_salvo {
+                    // M9: Inclui o caminho relativo real do backup criado em `.atelier-versoes/`.
+                    let caminho_backup = fin
+                        .backup_versao
+                        .as_deref()
+                        .and_then(|p| caminho_relativo_na_bancada(Path::new(&caminho_bancada), p));
+                    self.emitir_tela(json!({
+                        "acao": "rede",
+                        "evento": "conflito_salvo",
+                        "bancada_id": item.bancada_id,
+                        "arquivo_uuid": item.arquivo_uuid,
+                        "caminho_relativo": fin.caminho_final_rel,
+                        "caminho_backup": caminho_backup,
+                    }));
+                }
+                self.emitir_tela(json!({
+                    "acao": "rede",
+                    "evento": "arquivo_pronto",
+                    "bancada_id": item.bancada_id,
+                    "arquivo_uuid": item.arquivo_uuid,
+                    "caminho_relativo": fin.caminho_final_rel,
+                    "tamanho_bytes": fin.tamanho_bytes,
+                }));
+                // Evita tempestade de `mudou` a cada arquivo P2: emite imediatamente apenas para
+                // arquivos estruturados (checklists/mapas/comentários) ou com throttle de 2s por bancada.
+                let eh_estruturado = fin.caminho_final_rel.ends_with(".checklist.json")
+                    || fin.caminho_final_rel.ends_with(".map.json")
+                    || fin.caminho_final_rel.ends_with(".comentarios.json");
+                let deve_emitir_mudou = eh_estruturado || {
+                    let agora = Instant::now();
+                    let mut mapa = self
+                        .ultimo_ws_mudou_carga
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    match mapa.get(&item.bancada_id) {
+                        Some(&prev) if agora.saturating_duration_since(prev) < Duration::from_secs(2) => {
+                            false
+                        }
+                        _ => {
+                            mapa.insert(item.bancada_id.clone(), agora);
+                            true
+                        }
+                    }
+                };
+                if deve_emitir_mudou {
+                    self.emitir_tela(json!({
+                        "acao": "mudou",
+                        "bancada": chave_da_tela(&caminho_bancada),
+                    }));
+                }
+            }
+            Ok(Err(e)) => {
+                let permanente = matches!(
+                    e,
+                    ErroRede::Cripto(_)
+                        | ErroRede::Invalido(_)
+                        | ErroRede::NaoAutorizado(_)
+                        | ErroRede::FormatoInvalido(_)
+                );
+                {
+                    let mut fila = self.fila_carga.lock().unwrap_or_else(|e| e.into_inner());
+                    if permanente {
+                        fila.concluir_finalizacao(
+                            &item.bancada_id,
+                            &item.arquivo_uuid,
+                            &item.sha256_total,
+                        );
+                    } else {
+                        fila.cancelar_reserva_finalizacao(&item.bancada_id, &item.arquivo_uuid);
+                    }
+                }
+                self.hidratacao_notify.notify_waiters();
+            }
+            Err(_) => {
+                self.fila_carga
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .cancelar_reserva_finalizacao(&item.bancada_id, &item.arquivo_uuid);
+                self.hidratacao_notify.notify_waiters();
+            }
+        }
+    }
+
+    /// Bombeia a `FilaCarga` (P0 antes de P2, "menores primeiro"): finaliza itens já completos
+    /// (ex.: arquivos de 0 bytes ou retomadas 100% no staging) com reserva exclusiva (A1) e
+    /// despacha `ChunkPedido` nos canais `CanalTransporte::Carga` ativos em modo **fail-closed**
+    /// por bancadas autorizadas (M7), respeitando a janela em voo por par.
+    async fn bombear_fila_carga(self: &Arc<Self>) {
+        // 1. A1: Reserva exclusivamente e finaliza itens com todos os chunks prontos.
+        let prontos = self
+            .fila_carga
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .listar_prontas_para_finalizar();
+        for item in prontos {
+            self.finalizar_staging_e_notificar(item).await;
+        }
+
+        let tem_pendentes = self
+            .fila_carga
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tem_pendentes();
+        if !tem_pendentes {
+            return;
+        }
+
+        // 2. Garante abertura de canais Carga para pares online que ainda só têm Urgente.
+        self.garantir_canais_carga_para_pares_online();
+
+        let canais_carga = self.listar_canais_carga_normais();
+        if canais_carga.is_empty() {
+            return;
+        }
+
+        // 3. M6 + M7: Obtém snapshot em RAM de versões de K_bancada e bancadas autorizadas por par
+        //    (zero abertura de catálogo/chaveiro quando quente; popula em `spawn_blocking` em cache miss).
+        let cache = {
+            let em_ram = self
+                .cache_seguranca_carga
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            match em_ram {
+                Some(arc) => arc,
+                None => {
+                    let g_ctx = Arc::clone(self);
+                    match tokio::task::spawn_blocking(move || g_ctx.obter_cache_seguranca_carga())
+                        .await
+                    {
+                        Ok(Ok(arc)) => arc,
+                        _ => return,
+                    }
+                }
+            }
+        };
+
+        // 4. M7: Fail-closed — pula qualquer par sem conjunto explícito e não-vazio de bancadas autorizadas!
+        for (par_pub, tx) in canais_carga {
+            if cache.suspensos.contains(&par_pub)
+                || cache.estado_confianca.revogados.contains(&par_pub)
+            {
+                continue;
+            }
+            let Some(aut) = cache
+                .bancadas_autorizadas
+                .get(&par_pub)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            loop {
+                let prox = self
+                    .fila_carga
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .proximo_chunk_a_pedir(par_pub, aut);
+                let Some(sel) = prox else {
+                    break;
+                };
+                let chave_versao = cache
+                    .versoes_bancada
+                    .get(&sel.bancada_id)
+                    .copied()
+                    .unwrap_or(1);
+                let msg = MensagemCarga::ChunkPedido {
+                    pedido_id: sel.pedido_id,
+                    bancada_id: sel.bancada_id,
+                    arquivo_uuid: sel.arquivo_uuid,
+                    caminho_relativo: sel.caminho_relativo,
+                    sha256_total: sel.sha256_total,
+                    indice_chunk: sel.indice_chunk,
+                    chave_versao,
+                };
+                let Ok(bytes) = serde_json::to_vec(&msg) else {
+                    self.fila_carga
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .liberar_pedido_em_voo(sel.pedido_id, None);
+                    break;
+                };
+                if tx.send(bytes).await.is_err() {
+                    self.fila_carga
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .liberar_pedido_em_voo(sel.pedido_id, None);
+                    break;
+                }
+            }
+        }
     }
 
     fn calcular_metricas_bancadas(
@@ -9620,6 +11363,63 @@ struct EfeitoLoteRemoto {
     bancada_id: String,
     res: super::sync_p1::ResultadoAplicacaoLote,
     fronteira: FronteiraP1,
+}
+
+fn calcular_arquivos_baixando_conversa(
+    bancada_caminho: &str,
+    conversa_uuid: &str,
+) -> ArquivosBaixandoUi {
+    let u = conversa_uuid.trim();
+    if u.is_empty() {
+        return ArquivosBaixandoUi::default();
+    }
+    let arq_db = bancada::banco_da(bancada_caminho);
+    if !arq_db.exists() {
+        return ArquivosBaixandoUi::default();
+    }
+    let Ok(conn) = Connection::open_with_flags(
+        &arq_db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return ArquivosBaixandoUi::default();
+    };
+    let prefixo = format!("conversas/{u}");
+    let Ok(ativos) = sync_arquivos::listar_ativos_sob_prefixo(&conn, &prefixo) else {
+        return ArquivosBaixandoUi::default();
+    };
+    let mut qtd = 0u64;
+    let mut bytes = 0u64;
+    for a in ativos {
+        if a.estado_local == "local" {
+            continue;
+        }
+        qtd = qtd.saturating_add(1);
+        let baixados_est: u64 = a
+            .chunks
+            .iter()
+            .take(a.staging_baixados as usize)
+            .map(|c| c.tamanho as u64)
+            .sum();
+        bytes = bytes.saturating_add(a.tamanho_bytes.saturating_sub(baixados_est));
+    }
+    ArquivosBaixandoUi { qtd, bytes }
+}
+
+fn listar_arquivos_em_download_conversa(
+    bancada_caminho: &str,
+    conversa_uuid: &str,
+) -> Vec<String> {
+    let arq_db = bancada::banco_da(bancada_caminho);
+    if !arq_db.exists() {
+        return Vec::new();
+    }
+    let Ok(conn) = Connection::open_with_flags(
+        &arq_db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return Vec::new();
+    };
+    crate::conversa::arquivos_em_download_da_conversa(&conn, conversa_uuid)
 }
 
 fn chave_da_tela(caminho: &str) -> String {
@@ -10683,5 +12483,581 @@ mod testes {
         }
 
         no.pausar_rede().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fatia5_passo3_canal_carga_p2_p0_aposentados_e_pre_checar_assumir() {
+        let tmp_a = PastaTemp::nova("f5p3-a");
+        let tmp_b = PastaTemp::nova("f5p3-b");
+
+        // Cria uma bancada em A antes de criar a rede
+        let pasta_banc_a = tmp_a.0.join("bancadas/trabalho");
+        std::fs::create_dir_all(pasta_banc_a.join("itens")).unwrap();
+        let dev_a = DeviceLocal::carregar_ou_criar_em(&tmp_a.0).unwrap();
+        {
+            let conn_a = crate::db::abrir_com_device(
+                &bancada::banco_da(&pasta_banc_a.to_string_lossy()),
+                &dev_a,
+            )
+            .unwrap();
+            drop(conn_a);
+        }
+
+        let mut cfg_a = Config::default();
+        cfg_a.bancadas.push(bancada::Bancada {
+            nome: "Trabalho".into(),
+            caminho: pasta_banc_a.to_string_lossy().to_string(),
+        });
+
+        let chaveiro_a = Arc::new(ChaveiroMemoria::novo());
+        let (tx_a, mut rx_a) = broadcast::channel(128);
+        let no_a = Arc::new(
+            RedeGerente::novo(
+                tmp_a.0.clone(),
+                chaveiro_a,
+                Arc::new(RwLock::new(cfg_a)),
+                tx_a,
+            )
+            .com_loopback_teste(true),
+        );
+        no_a.criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+            .await
+            .unwrap();
+        let addr_a = no_a.enderecos_ouvintes()[0];
+
+        // Pareia B via QR
+        let dados_qr = no_a
+            .iniciar_pareamento(PapelDispositivo::Par, Vec::new())
+            .await
+            .unwrap();
+
+        let chaveiro_b = Arc::new(ChaveiroMemoria::novo());
+        let (tx_b, _rx_b) = broadcast::channel(128);
+        let no_b = Arc::new(
+            RedeGerente::novo(
+                tmp_b.0.clone(),
+                chaveiro_b,
+                Arc::new(RwLock::new(Config::default())),
+                tx_b,
+            )
+            .com_loopback_teste(true),
+        );
+
+        let no_a_aprov = Arc::clone(&no_a);
+        let h_aprov = tokio::spawn(async move {
+            loop {
+                if let Ok(ev) = rx_a.recv().await
+                    && ev["evento"] == "pareamento_sas"
+                {
+                    let sid = ev["sessao_id"].as_str().unwrap().to_string();
+                    no_a_aprov.confirmar_sas(&sid, true).unwrap();
+                    break;
+                }
+            }
+        });
+
+        let entrou = no_b
+            .entrar_na_rede(ReqEntrarRede {
+                qr_payload: Some(dados_qr.qr_payload),
+                endereco: Some(addr_a.to_string()),
+                interfaces: Some(vec!["127.0.0.1".into()]),
+                porta: Some(0),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        h_aprov.await.unwrap();
+        assert!(matches!(entrou, ResultadoEntrarRede::Concluido { .. }));
+
+        // Descobre `bancada_id` em A
+        let bancada_id = ler_bancada_id_existente(&pasta_banc_a.to_string_lossy()).unwrap();
+
+        // Cria arquivos em A: multichunk (> 512 KiB) com CRLF + aposentados/*.zip
+        let mut dados_big = vec![b'R'; crate::rede::protocolo_carga::TAMANHO_CHUNK_CARGA];
+        dados_big.extend_from_slice(b"linha1\r\nlinha2\r\n");
+        let dados_zip = b"PK\x03\x04conteudo-aposentado-zip-teste";
+
+        let path_big_a = pasta_banc_a.join("itens/proj/grande.txt");
+        let path_zip_a = pasta_banc_a.join("aposentados/proj-antigo.zip");
+        std::fs::create_dir_all(path_big_a.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(path_zip_a.parent().unwrap()).unwrap();
+        std::fs::write(&path_big_a, &dados_big).unwrap();
+        std::fs::write(&path_zip_a, dados_zip).unwrap();
+
+        let (uuid_big, uuid_zip) = {
+            let conn_a =
+                crate::db::abrir_conexao_sync(&bancada::banco_da(&pasta_banc_a.to_string_lossy()), &dev_a)
+                    .unwrap();
+            let a1 = sync_arquivos::registrar_arquivo_local(&conn_a, &pasta_banc_a, "itens/proj/grande.txt").unwrap();
+            let a2 = sync_arquivos::registrar_arquivo_local(&conn_a, &pasta_banc_a, "aposentados/proj-antigo.zip").unwrap();
+            (a1.arquivo_uuid, a2.arquivo_uuid)
+        };
+
+        // Conecta B -> A (Urgente abre Carga automaticamente em background)
+        no_b.conectar_e_registrar_par(addr_a, CanalTransporte::Urgente)
+            .await
+            .unwrap();
+
+        // Aguarda conciliação da bancada em B
+        let prazo_conc = Instant::now() + Duration::from_secs(5);
+        let pasta_banc_b = loop {
+            if let Some(cam) = no_b.localizar_caminho_bancada_por_id(&bancada_id) {
+                break PathBuf::from(cam);
+            }
+            assert!(Instant::now() < prazo_conc, "bancada conciliada em B");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+
+        // Aguarda chegada do manifesto P1 de `grande.txt` e `proj-antigo.zip` em B
+        let prazo_p1 = Instant::now() + Duration::from_secs(5);
+        loop {
+            let conn_b = Connection::open_with_flags(
+                bancada::banco_da(&pasta_banc_b.to_string_lossy()),
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .unwrap();
+            let tem_big = sync_arquivos::buscar_por_uuid(&conn_b, &uuid_big)
+                .unwrap()
+                .is_some();
+            let tem_zip = sync_arquivos::buscar_por_uuid(&conn_b, &uuid_zip)
+                .unwrap()
+                .is_some();
+            if tem_big && tem_zip {
+                break;
+            }
+            assert!(
+                Instant::now() < prazo_p1,
+                "manifesto P1 de sync_arquivos não chegou em B dentro de 5s"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // 1. `itens/proj/grande.txt` deve baixar automaticamente em P2 e bater byte a byte (incluindo CRLF)
+        let ok_big = no_b
+            .aguardar_hidratacao_p0(&bancada_id, &uuid_big, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert!(ok_big, "grande.txt deveria ser baixado automaticamente via P2");
+        assert_eq!(
+            std::fs::read(pasta_banc_b.join("itens/proj/grande.txt")).unwrap(),
+            dados_big
+        );
+
+        // 2. `aposentados/proj-antigo.zip` NÃO pode ter sido baixado automaticamente em P2
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !pasta_banc_b.join("aposentados/proj-antigo.zip").exists(),
+            "aposentados/*.zip jamais deve baixar em P2"
+        );
+
+        // 3. Hidratação P0 explícita sob demanda baixa `aposentados/proj-antigo.zip`
+        let hid_zip = no_b
+            .enfileirar_hidratacao_p0(&bancada_id, "aposentados/proj-antigo.zip")
+            .unwrap();
+        assert!(matches!(
+            hid_zip,
+            EstadoHidratacao::EmAndamento { ref arquivo_uuid, par_online: true, .. }
+            if arquivo_uuid == &uuid_zip
+        ));
+        let ok_zip = no_b
+            .aguardar_hidratacao_p0(&bancada_id, &uuid_zip, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert!(ok_zip, "aposentados/*.zip deveria hidratar sob demanda em P0");
+        assert_eq!(
+            std::fs::read(pasta_banc_b.join("aposentados/proj-antigo.zip")).unwrap(),
+            dados_zip
+        );
+        // Chamada subsequente devolve JaLocal
+        assert_eq!(
+            no_b.enfileirar_hidratacao_p0(&bancada_id, "aposentados/proj-antigo.zip")
+                .unwrap(),
+            EstadoHidratacao::JaLocal
+        );
+
+        // 4. Valida `EstadoRedeUi` reportando métricas reais de taxa down/up
+        let est_b = no_b.estado_atual().unwrap();
+        let est_a = no_a.estado_atual().unwrap();
+        assert!(est_b.taxa_down_bps > 0, "taxa_down_bps em B deve ser > 0");
+        assert!(est_a.taxa_up_bps > 0, "taxa_up_bps em A deve ser > 0");
+        assert_eq!(est_b.p0_pendentes, 0);
+        assert_eq!(est_b.p2_pendentes, 0);
+
+        // 5. Valida gancho `PreChecagemAssumirUi.arquivos_baixando` com arquivo remoto na conversa
+        let dev_b = DeviceLocal::carregar_ou_criar_em(&tmp_b.0).unwrap();
+        let conv_id = {
+            let conn_b =
+                crate::db::abrir_conexao_sync(&bancada::banco_da(&pasta_banc_b.to_string_lossy()), &dev_b)
+                    .unwrap();
+            let cid = crate::conversa::banco::criar(
+                &conn_b,
+                None,
+                "claude",
+                None,
+                "Teste Carga",
+                &json!({}),
+            )
+            .unwrap();
+            let linha = crate::conversa::banco::ler(&conn_b, cid).unwrap();
+            let rel_anexo = format!("conversas/{}/anexos/doc.pdf", linha.uuid);
+            let sha = "c".repeat(64);
+            let chunks = format!(
+                "[{{\"indice\":0,\"blake3\":\"{}\",\"tamanho\":4096}}]",
+                "d".repeat(64)
+            );
+            conn_b
+                .execute(
+                    "INSERT INTO sync_arquivos \
+                     (arquivo_uuid, caminho_relativo, tamanho_bytes, sha256_total, chunks_json, executavel, \
+                      hlc, device_id, apagado_em, estado_local, staging_baixados) \
+                     VALUES ('u-conv-rem-1', ?1, 4096, ?2, ?3, 0, 'h9', 'dev-rem', NULL, 'remoto', 0)",
+                    rusqlite::params![rel_anexo, sha, chunks],
+                )
+                .unwrap();
+            cid
+        };
+        let pre = no_b
+            .pre_checar_assumir_com_override(&pasta_banc_b.to_string_lossy(), conv_id, Some(true))
+            .unwrap();
+        assert_eq!(pre.arquivos_baixando.qtd, 1);
+        assert_eq!(pre.arquivos_baixando.bytes, 4096);
+
+        no_b.pausar_rede().await.unwrap();
+        no_a.pausar_rede().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn watcher_e_lazy_load_e2e_sem_eco_e_pausar_limpo() {
+        let tmp_a = PastaTemp::nova("watcher-e2e-a");
+        let tmp_b = PastaTemp::nova("watcher-e2e-b");
+
+        let pasta_banc_a = tmp_a.0.join("bancadas/principal");
+        std::fs::create_dir_all(pasta_banc_a.join("itens/proj")).unwrap();
+        std::fs::create_dir_all(pasta_banc_a.join("aposentados")).unwrap();
+        let dev_a = DeviceLocal::carregar_ou_criar_em(&tmp_a.0).unwrap();
+        let _conn_a_ini = crate::db::abrir_conexao_sync(
+            &bancada::banco_da(&pasta_banc_a.to_string_lossy()),
+            &dev_a,
+        )
+        .unwrap();
+
+        let mut cfg_a = Config::default();
+        cfg_a.bancadas.push(bancada::Bancada {
+            nome: "Principal".into(),
+            caminho: pasta_banc_a.to_string_lossy().to_string(),
+        });
+
+        let (tx_a, mut rx_a) = broadcast::channel(128);
+        let no_a = Arc::new(
+            RedeGerente::novo(
+                tmp_a.0.clone(),
+                Arc::new(ChaveiroMemoria::novo()),
+                Arc::new(RwLock::new(cfg_a)),
+                tx_a,
+            )
+            .com_loopback_teste(true)
+            .com_watcher_debounce_teste(Duration::from_millis(80)),
+        );
+        no_a.criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+            .await
+            .unwrap();
+        let addr_a = no_a.enderecos_ouvintes()[0];
+
+        let dados_qr = no_a
+            .iniciar_pareamento(PapelDispositivo::Par, Vec::new())
+            .await
+            .unwrap();
+
+        let cfg_b_arc = Arc::new(RwLock::new(Config::default()));
+        let (tx_b, _rx_b) = broadcast::channel(128);
+        let no_b = Arc::new(
+            RedeGerente::novo(
+                tmp_b.0.clone(),
+                Arc::new(ChaveiroMemoria::novo()),
+                cfg_b_arc.clone(),
+                tx_b,
+            )
+            .com_loopback_teste(true)
+            .com_watcher_debounce_teste(Duration::from_millis(80)),
+        );
+
+        let no_a_aprov = Arc::clone(&no_a);
+        let h_aprov = tokio::spawn(async move {
+            loop {
+                if let Ok(ev) = rx_a.recv().await
+                    && ev["evento"] == "pareamento_sas"
+                {
+                    let sid = ev["sessao_id"].as_str().unwrap().to_string();
+                    no_a_aprov.confirmar_sas(&sid, true).unwrap();
+                    break;
+                }
+            }
+        });
+
+        let entrou = no_b
+            .entrar_na_rede(ReqEntrarRede {
+                qr_payload: Some(dados_qr.qr_payload),
+                endereco: Some(addr_a.to_string()),
+                interfaces: Some(vec!["127.0.0.1".into()]),
+                porta: Some(0),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        h_aprov.await.unwrap();
+        assert!(matches!(entrou, ResultadoEntrarRede::Concluido { .. }));
+
+        let bancada_id = ler_bancada_id_existente(&pasta_banc_a.to_string_lossy()).unwrap();
+        no_b.conectar_e_registrar_par(addr_a, CanalTransporte::Urgente)
+            .await
+            .unwrap();
+
+        // Aguarda conciliação da bancada em B
+        let prazo_conc = Instant::now() + Duration::from_secs(5);
+        let pasta_banc_b = loop {
+            if let Some(cam) = no_b.localizar_caminho_bancada_por_id(&bancada_id) {
+                break PathBuf::from(cam);
+            }
+            assert!(Instant::now() < prazo_conc, "bancada conciliada em B");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+
+        // 1. Grava arquivo direto no disco em A (SEM chamar registrar_arquivo_local!):
+        //    o watcher de A detecta, registra em sync_arquivos, replica P1 e B baixa via P2.
+        let conteudo_auto = b"criado direto no disco e detectado pelo watcher NonRecursive";
+        std::fs::write(pasta_banc_a.join("itens/proj/auto_watcher.md"), conteudo_auto).unwrap();
+
+        let prazo_dl = Instant::now() + Duration::from_secs(8);
+        loop {
+            let alvo_b = pasta_banc_b.join("itens/proj/auto_watcher.md");
+            if alvo_b.is_file() && std::fs::read(&alvo_b).ok().as_deref() == Some(conteudo_auto) {
+                break;
+            }
+            assert!(
+                Instant::now() < prazo_dl,
+                "arquivo criado em A via watcher não chegou/hidratou em B em 8s"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Aguarda mais do que o debounce em B para provar que a supressão de eco evitou sync_ops duplicados!
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let ops_locais_eco_b: i64 = {
+            let conn_b = Connection::open_with_flags(
+                bancada::banco_da(&pasta_banc_b.to_string_lossy()),
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .unwrap();
+            conn_b
+                .query_row(
+                    "SELECT COUNT(*) FROM sync_ops WHERE tabela = 'sync_arquivos' AND origem = 'local'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            ops_locais_eco_b, 0,
+            "supressão de eco falhou: watcher em B emitiu {ops_locais_eco_b} sync_ops locais duplicados"
+        );
+
+        // 2. Cria um `aposentados/pequeno.zip` em A (<= 5 MiB, não baixa em P2) e testa hidratação
+        //    síncrona (<= 5 MiB / 5s → Local) via `explorador::hidratar_relativo_lazy` em B!
+        let dados_zip_peq = b"PK\x03\x04zip-pequeno-hidratado-por-p0";
+        std::fs::write(pasta_banc_a.join("aposentados/pequeno.zip"), dados_zip_peq).unwrap();
+
+        let prazo_zip_p1 = Instant::now() + Duration::from_secs(6);
+        loop {
+            let conn_b = Connection::open_with_flags(
+                bancada::banco_da(&pasta_banc_b.to_string_lossy()),
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .unwrap();
+            if sync_arquivos::buscar_ativo_por_caminho(&conn_b, "aposentados/pequeno.zip")
+                .unwrap()
+                .is_some()
+            {
+                break;
+            }
+            assert!(Instant::now() < prazo_zip_p1, "manifesto P1 do zip pequeno não chegou em B");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(!pasta_banc_b.join("aposentados/pequeno.zip").exists());
+
+        // Monta Banco de teste para B apontando para a bancada conciliada
+        {
+            let mut cfg_b = cfg_b_arc.write().unwrap();
+            cfg_b.ativa = Some(pasta_banc_b.to_string_lossy().to_string());
+        }
+        let dev_b = DeviceLocal::carregar_ou_criar_em(&tmp_b.0).unwrap();
+        let conn_b_api = crate::db::abrir_conexao_sync(
+            &bancada::banco_da(&pasta_banc_b.to_string_lossy()),
+            &dev_b,
+        )
+        .unwrap();
+        let (tela_b, _) = broadcast::channel(16);
+        let banco_b = crate::api::Estado::com_rede_para_teste(
+            conn_b_api,
+            cfg_b_arc.clone(),
+            tela_b,
+            Arc::clone(&no_b),
+        );
+
+        let res_peq = crate::explorador::hidratar_relativo_lazy(
+            &banco_b,
+            &pasta_banc_b,
+            "aposentados/pequeno.zip",
+            Some(5000),
+        )
+        .await
+        .unwrap();
+        match res_peq {
+            crate::explorador::ResultadoLazy::Local(p) => {
+                assert_eq!(std::fs::read(&p).unwrap(), dados_zip_peq);
+            }
+            crate::explorador::ResultadoLazy::Aceito202(v) => {
+                panic!("zip pequeno (<= 5 MiB) com par online deveria hidratar sincronamente em 200 OK, retornou 202: {v}");
+            }
+        }
+
+        // 3. Arquivo grande (> 5 MiB) no manifesto em B deve retornar 202 Accepted IMEDIATAMENTE
+        //    com `status = "baixando"`, `par_online = true` (sem esperar 5s!).
+        let sha_big = "e".repeat(64);
+        let b3_big = "f".repeat(64);
+        let tam_big = (crate::explorador::LIMITE_ESPERA_LAZY_BYTES + 2 * 1024 * 1024) as i64;
+        {
+            let conn_b = crate::db::abrir_conexao_sync(
+                &bancada::banco_da(&pasta_banc_b.to_string_lossy()),
+                &dev_b,
+            )
+            .unwrap();
+            conn_b
+                .execute(
+                    "INSERT INTO sync_arquivos \
+                     (arquivo_uuid, caminho_relativo, tamanho_bytes, sha256_total, chunks_json, executavel, \
+                      hlc, device_id, apagado_em, estado_local, staging_baixados) \
+                     VALUES ('uuid-big-online', 'aposentados/enorme.zip', ?1, ?2, ?3, 0, 'h99', 'dev-a', NULL, 'remoto', 0)",
+                    rusqlite::params![
+                        tam_big,
+                        sha_big,
+                        format!("[{{\"indice\":0,\"blake3\":\"{b3_big}\",\"tamanho\":524288}}]"),
+                    ],
+                )
+                .unwrap();
+        }
+        let t0 = Instant::now();
+        let res_big = crate::explorador::hidratar_relativo_lazy(
+            &banco_b,
+            &pasta_banc_b,
+            "aposentados/enorme.zip",
+            Some(5000),
+        )
+        .await
+        .unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "arquivo > 5 MiB não pode bloquear esperando 5s"
+        );
+        match res_big {
+            crate::explorador::ResultadoLazy::Aceito202(v) => {
+                assert_eq!(v["status"], "baixando", "{v}");
+                assert_eq!(v["par_online"], true, "{v}");
+                assert_eq!(v["arquivo_uuid"], "uuid-big-online", "{v}");
+                assert_eq!(v["tamanho_bytes"], tam_big as u64, "{v}");
+            }
+            crate::explorador::ResultadoLazy::Local(_) => {
+                panic!("arquivo > 5 MiB ausente deveria retornar 202 Accepted");
+            }
+        }
+
+        // 4. Encerramento limpo em pausar_rede (sem vazar threads) e estado `rede_inativa`
+        no_b.pausar_rede().await.unwrap();
+        no_a.pausar_rede().await.unwrap();
+
+        let res_inativa = crate::explorador::hidratar_relativo_lazy(
+            &banco_b,
+            &pasta_banc_b,
+            "aposentados/enorme.zip",
+            Some(5000),
+        )
+        .await
+        .unwrap();
+        match res_inativa {
+            crate::explorador::ResultadoLazy::Aceito202(v) => {
+                assert_eq!(v["status"], "rede_inativa", "{v}");
+                assert_eq!(v["par_online"], false, "{v}");
+            }
+            crate::explorador::ResultadoLazy::Local(_) => {
+                panic!("com rede pausada deveria retornar 202 rede_inativa");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn m6_corrida_geracao_cache_seguranca_impede_gravar_snapshot_velho() {
+        let tmp = PastaTemp::nova("m6-cache-geracao");
+        let chaveiro = Arc::new(ChaveiroMemoria::novo());
+        let (tx, _rx) = broadcast::channel(32);
+        let gerente = Arc::new(
+            RedeGerente::novo(
+                tmp.0.clone(),
+                chaveiro,
+                Arc::new(RwLock::new(Config::default())),
+                tx,
+            )
+            .com_loopback_teste(true)
+            .com_watcher_habilitado_teste(false),
+        );
+        gerente
+            .criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+            .await
+            .unwrap();
+
+        let par_suspenso = [0xABu8; 32];
+
+        // 1. Garante cache frio antes da corrida
+        gerente.invalidar_cache_seguranca_carga();
+        assert!(gerente.cache_seguranca_carga.read().unwrap().is_none());
+
+        // 2. Simula uma suspensão + invalidação ocorrendo EXATAMENTE durante a montagem
+        //    do snapshot fora do lock (após ler catálogo velho, antes de tentar gravar no cache).
+        let mut disparou = false;
+        let snap = gerente
+            .obter_cache_seguranca_carga_com_gancho(|| {
+                if !disparou {
+                    disparou = true;
+                    let cat = CatalogoDono::abrir(&gerente.caminho_catalogo()).unwrap();
+                    cat.registrar_suspensao(&par_suspenso, "corrida-m6", agora_unix_secs())
+                        .unwrap();
+                    gerente.invalidar_cache_seguranca_carga();
+                }
+            })
+            .unwrap();
+        assert!(disparou);
+        // O snapshot velho foi descartado e o reload imediato já reflete a suspensão!
+        assert!(
+            snap.suspensos.contains(&par_suspenso),
+            "M6: snapshot devolvido após corrida de geração deve refletir o par recém-suspenso"
+        );
+        // E o cache gravado contém o snapshot atualizado (nunca o snapshot velho!)
+        let snap_cache = gerente.obter_cache_seguranca_carga().unwrap();
+        assert!(
+            snap_cache.suspensos.contains(&par_suspenso),
+            "M6: cache gravado não pode conter snapshot anterior à invalidação"
+        );
+
+        // 3. Sob invalidações contínuas em todas as tentativas, NUNCA grava snapshot obsoleto no cache!
+        gerente.invalidar_cache_seguranca_carga();
+        let _ = gerente
+            .obter_cache_seguranca_carga_com_gancho(|| {
+                gerente.invalidar_cache_seguranca_carga();
+            })
+            .unwrap();
+        assert!(
+            gerente.cache_seguranca_carga.read().unwrap().is_none(),
+            "M6: quando geração muda em todas as tentativas, o cache deve permanecer vazio"
+        );
+
+        gerente.pausar_rede().await.unwrap();
     }
 }

@@ -10,6 +10,7 @@
 //! Regra dura: proibido `INSERT OR REPLACE` em qualquer tabela.
 
 use crate::db::{self, Erro, Res};
+use crate::sync::arquivos::AcaoDiscoArquivoPendente;
 use crate::sync::identidade::{
     Autor, DeviceLocal, Hlc, comparar_lww, device_de_hlc, mesclar_hlc_remoto, validar_hlc_remoto,
 };
@@ -201,7 +202,51 @@ fn tabela_valida(tabela: &str) -> bool {
             | "conversas"
             | "conversa_eventos"
             | "conversa_tarefas"
+            | "sync_arquivos"
     )
+}
+
+/// Prefixo padronizado em `Erro::Invalido` quando uma operação viola a política de autorização
+/// por papel no aplicador (ex.: `Companion` fora de `itens/` em `sync_arquivos`, A2).
+pub const PREFIXO_NAO_AUTORIZADO: &str = "nao_autorizado: ";
+
+/// Opções de política e controle de efeitos colaterais ao aplicar uma operação remota (`SyncOp`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpcoesAplicacao {
+    /// Quando `true` (autor com papel `Companion`), `sync_arquivos` fica estritamente restrito
+    /// a caminhos sob `itens/` (tanto caminho novo quanto caminho pré-existente no banco, A2).
+    pub restringir_arquivos_somente_itens: bool,
+    /// Quando `true`, efeitos de disco de `sync_arquivos` (`SHA-256`, `rename`, `remove_file`,
+    /// `.atelier-versoes/`) NÃO rodam dentro da transação SQLite — são acumulados em
+    /// `acoes_disco` para execução pós-`COMMIT` (M3).
+    pub adiar_efeitos_disco_arquivos: bool,
+}
+
+fn caminho_estritamente_sob_itens(caminho: &str) -> bool {
+    let low = caminho.to_ascii_lowercase();
+    low.starts_with("itens/") && caminho.len() > "itens/".len() && !caminho.contains('\\')
+}
+
+fn op_descende_de_local(op: &SyncOp, local_hlc: &str, local_dev: &str) -> bool {
+    if local_hlc.trim().is_empty() {
+        return false;
+    }
+    let hlc_ant = op
+        .contexto_causal
+        .get("hlc_anterior")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let dev_ant = op
+        .contexto_causal
+        .get("device_anterior")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    match (hlc_ant, dev_ant) {
+        (Some(h), Some(d)) => {
+            h == local_hlc && (d == local_dev || d == device_de_hlc_ou(local_hlc, local_dev))
+        }
+        _ => false,
+    }
 }
 
 // ---------- ponto de entrada principal ----------
@@ -219,6 +264,28 @@ pub fn aplicar_op_remota(
     agora_ms: u64,
     bancada_dir: Option<&Path>,
 ) -> Res<ResultadoAplicacao> {
+    aplicar_op_remota_com_opcoes(
+        conn,
+        op,
+        local_device,
+        agora_ms,
+        bancada_dir,
+        &OpcoesAplicacao::default(),
+        None,
+    )
+}
+
+/// Variante completa de [`aplicar_op_remota`] com [`OpcoesAplicacao`] (política de autorização
+/// por papel A2 e adiamento de efeitos de disco de `sync_arquivos` para pós-`COMMIT` M3).
+pub fn aplicar_op_remota_com_opcoes(
+    conn: &Connection,
+    op: &SyncOp,
+    local_device: &DeviceLocal,
+    agora_ms: u64,
+    bancada_dir: Option<&Path>,
+    opcoes: &OpcoesAplicacao,
+    acoes_disco: Option<&mut Vec<AcaoDiscoArquivoPendente>>,
+) -> Res<ResultadoAplicacao> {
     if op.op_id.trim().is_empty() {
         return Err(Erro::Invalido("op_id vazio em SyncOp remota".into()));
     }
@@ -233,7 +300,16 @@ pub fn aplicar_op_remota(
 
     // 3. Execução atômica via SAVEPOINT (funciona com ou sem transação externa aberta)
     let sp = SavepointGuard::iniciar(conn)?;
-    let res = aplicar_op_interna(conn, op, local_device, agora_ms, bancada_dir, true)?;
+    let res = aplicar_op_interna(
+        conn,
+        op,
+        local_device,
+        agora_ms,
+        bancada_dir,
+        true,
+        opcoes,
+        acoes_disco,
+    )?;
     sp.commit()?;
     Ok(res)
 }
@@ -491,7 +567,16 @@ pub fn drenar_inbox(
             }
 
             // Reaplica sem drenar recursivamente dentro da subchamada; enfileiramos os novos pais aqui.
-            match aplicar_op_interna(conn, &pend_op, local_device, agora_ms, bancada_dir, false) {
+            match aplicar_op_interna(
+                conn,
+                &pend_op,
+                local_device,
+                agora_ms,
+                bancada_dir,
+                false,
+                &OpcoesAplicacao::default(),
+                None,
+            ) {
                 Ok(ResultadoAplicacao::Aplicada {
                     ramo_conflito_uuid, ..
                 }) => {
@@ -534,6 +619,7 @@ enum DesfechoUnico {
     IgnoradaAntigaOuTombstone,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn aplicar_op_interna(
     conn: &Connection,
     op: &SyncOp,
@@ -541,6 +627,8 @@ fn aplicar_op_interna(
     agora_ms: u64,
     bancada_dir: Option<&Path>,
     deve_drenar: bool,
+    opcoes: &OpcoesAplicacao,
+    acoes_disco: Option<&mut Vec<AcaoDiscoArquivoPendente>>,
 ) -> Res<ResultadoAplicacao> {
     if op_ja_registrada(conn, &op.op_id)? {
         return Ok(ResultadoAplicacao::IgnoradaDuplicata);
@@ -558,7 +646,7 @@ fn aplicar_op_interna(
                     op.tabela
                 )))
             } else {
-                aplicar_upsert(conn, op, bancada_dir)
+                aplicar_upsert(conn, op, bancada_dir, opcoes, acoes_disco)
             }
         }
         "tombstone" => {
@@ -568,7 +656,8 @@ fn aplicar_op_interna(
                     op.tabela
                 )))
             } else {
-                aplicar_tombstone(conn, op).map_err(ErroTraducao::from)
+                aplicar_tombstone(conn, op, bancada_dir, opcoes, acoes_disco)
+                    .map_err(ErroTraducao::from)
             }
         }
         "cortar" => aplicar_cortar(conn, op),
@@ -667,6 +756,11 @@ fn entidade_existe_localmente(conn: &Connection, tabela: &str, entidade_uuid: &s
             [entidade_uuid],
             |r| r.get(0),
         )?),
+        "sync_arquivos" => Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sync_arquivos WHERE arquivo_uuid = ?1)",
+            [entidade_uuid],
+            |r| r.get(0),
+        )?),
         "tipos" | "propriedades" | "modelos" | "itens" | "notas" | "visoes" | "versoes"
         | "consultas" | "conversas" | "conversa_tarefas" => {
             Ok(id_de_uuid(conn, tabela_estatica(tabela)?, entidade_uuid)?.is_some())
@@ -689,6 +783,7 @@ fn tabela_estatica(tabela: &str) -> Res<&'static str> {
         "conversas" => Ok("conversas"),
         "conversa_eventos" => Ok("conversa_eventos"),
         "conversa_tarefas" => Ok("conversa_tarefas"),
+        "sync_arquivos" => Ok("sync_arquivos"),
         _ => Err(Erro::Invalido(format!("tabela desconhecida: {tabela}"))),
     }
 }
@@ -723,10 +818,43 @@ fn bloqueado_por_anti_ressurreicao(conn: &Connection, op: &SyncOp) -> Res<bool> 
     Ok(false)
 }
 
-fn aplicar_tombstone(conn: &Connection, op: &SyncOp) -> Res<DesfechoUnico> {
+fn aplicar_tombstone(
+    conn: &Connection,
+    op: &SyncOp,
+    bancada_dir: Option<&Path>,
+    opcoes: &OpcoesAplicacao,
+    acoes_disco: Option<&mut Vec<AcaoDiscoArquivoPendente>>,
+) -> Res<DesfechoUnico> {
+    // A2: Autorização real de `Companion` em tombstone de `sync_arquivos` ANTES de gravar
+    // qualquer entrada em `sync_tombstones`!
+    if op.tabela == "sync_arquivos" && opcoes.restringir_arquivos_somente_itens {
+        let caminho_existente: Option<String> = conn
+            .query_row(
+                "SELECT caminho_relativo FROM sync_arquivos WHERE arquivo_uuid = ?1",
+                [&op.entidade_uuid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match caminho_existente {
+            Some(cam) => {
+                if !caminho_estritamente_sob_itens(&cam) {
+                    return Err(Erro::Invalido(format!(
+                        "{PREFIXO_NAO_AUTORIZADO}companion não pode apagar arquivo de sync_arquivos fora de 'itens/': '{cam}'"
+                    )));
+                }
+            }
+            None => {
+                // Sem linha local provando pertencimento a `itens/`, nunca envenena `sync_tombstones`
+                // nem trava o lote de outros dispositivos.
+                return Ok(DesfechoUnico::IgnoradaAntigaOuTombstone);
+            }
+        }
+    }
+
     let (epoca_local, _) = ler_poda_info(conn)?;
     let epoca = campo_i64_ou(&op.payload, "epoca", epoca_local);
     let apagado_em = campo_str_ou(&op.payload, "apagado_em", &db::agora());
+    let mut conflito_salvo = false;
 
     // Verifica tombstone já existente
     let tomb_atual: Option<(String, String)> = conn
@@ -911,6 +1039,106 @@ fn aplicar_tombstone(conn: &Connection, op: &SyncOp) -> Res<DesfechoUnico> {
             }
         }
 
+        "sync_arquivos" => {
+            type LinhaTombArquivo = (
+                String,
+                Option<String>,
+                String,
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                String,
+                bool,
+            );
+            let row: Option<LinhaTombArquivo> = conn
+                .query_row(
+                    "SELECT caminho_relativo, caminho_local_efetivo, sha256_total, hlc, device_id, \
+                            apagado_em, ultimo_sha256_sincronizado, estado_local, conflito_local_pendente \
+                     FROM sync_arquivos WHERE arquivo_uuid = ?1",
+                    [&op.entidade_uuid],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get::<_, i64>(8)? != 0,
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some((
+                caminho_rel,
+                caminho_local_efetivo,
+                sha_l,
+                hlc_l,
+                dev_l,
+                apagado_ant,
+                ult_sync_l,
+                est_l,
+                conflito_pend_ant,
+            )) = row
+            {
+                if comparar_lww(
+                    &hlc_l,
+                    device_de_hlc_ou(&hlc_l, &dev_l),
+                    &op.hlc,
+                    &op.device_id,
+                ) == Ordering::Greater
+                {
+                    return Ok(DesfechoUnico::IgnoradaAntigaOuTombstone);
+                }
+
+                // C1: Detecção causal — se havia versão local ativa e o tombstone não descende dela,
+                // força preservação do arquivo em disco em `.atelier-versoes/`.
+                let ativo_local = apagado_ant.is_none() && est_l == "local";
+                let descende = !ativo_local || op_descende_de_local(op, &hlc_l, &dev_l);
+                let conflito_causal = (ativo_local && !descende) || conflito_pend_ant;
+                let ultimo_sync_para_disco = if ativo_local && descende {
+                    Some(sha_l.clone())
+                } else {
+                    ult_sync_l
+                };
+
+                conn.execute(
+                    "UPDATE sync_arquivos \
+                     SET apagado_em = ?1, hlc = ?2, device_id = ?3, estado_local = 'remoto', \
+                         staging_baixados = 0, conflito_local_pendente = 0 \
+                     WHERE arquivo_uuid = ?4",
+                    params![apagado_em, op.hlc, op.device_id, op.entidade_uuid],
+                )?;
+
+                let acao = AcaoDiscoArquivoPendente {
+                    arquivo_uuid: op.entidade_uuid.clone(),
+                    caminho_relativo: caminho_rel.clone(),
+                    caminho_anterior: Some(caminho_rel),
+                    caminho_local_anterior: caminho_local_efetivo,
+                    sha256_total: sha_l,
+                    ultimo_sha256_sincronizado: ultimo_sync_para_disco,
+                    foi_apagado: true,
+                    conflito_causal,
+                    device_id_op: op.device_id.clone(),
+                };
+                if opcoes.adiar_efeitos_disco_arquivos {
+                    if let Some(lista) = acoes_disco {
+                        lista.push(acao);
+                    }
+                } else if let Some(dir) = bancada_dir {
+                    let backup = crate::sync::arquivos::executar_acao_disco_arquivo_pos_commit(
+                        conn, dir, &acao,
+                    )?;
+                    if backup.is_some() {
+                        conflito_salvo = true;
+                    }
+                }
+            }
+        }
+
         outra => return Err(Erro::Invalido(format!("tabela inválida em tombstone: {outra}"))),
     }
 
@@ -921,7 +1149,7 @@ fn aplicar_tombstone(conn: &Connection, op: &SyncOp) -> Res<DesfechoUnico> {
         Ok(DesfechoUnico::IgnoradaAntigaOuTombstone)
     } else {
         Ok(DesfechoUnico::Aplicada {
-            conflito_salvo: false,
+            conflito_salvo,
             ramo_conflito_uuid: None,
         })
     }
@@ -1929,7 +2157,33 @@ fn aplicar_upsert(
     conn: &Connection,
     op: &SyncOp,
     bancada_dir: Option<&Path>,
+    opcoes: &OpcoesAplicacao,
+    acoes_disco: Option<&mut Vec<AcaoDiscoArquivoPendente>>,
 ) -> ResTrad<DesfechoUnico> {
+    // A2: Valida política de `Companion` em `sync_arquivos` antes de qualquer outra checagem.
+    if op.tabela == "sync_arquivos" && opcoes.restringir_arquivos_somente_itens {
+        let caminho_novo = campo_str(&op.payload, "caminho_relativo").unwrap_or("");
+        if !caminho_estritamente_sob_itens(caminho_novo) {
+            return Err(ErroTraducao::Invalido(format!(
+                "{PREFIXO_NAO_AUTORIZADO}companion só pode sincronizar 'sync_arquivos' sob 'itens/': '{caminho_novo}'"
+            )));
+        }
+        let caminho_existente: Option<String> = conn
+            .query_row(
+                "SELECT caminho_relativo FROM sync_arquivos WHERE arquivo_uuid = ?1",
+                [&op.entidade_uuid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(cam_ant) = caminho_existente
+            && !caminho_estritamente_sob_itens(&cam_ant)
+        {
+            return Err(ErroTraducao::Invalido(format!(
+                "{PREFIXO_NAO_AUTORIZADO}companion não pode alterar arquivo pré-existente fora de 'itens/': '{cam_ant}'"
+            )));
+        }
+    }
+
     if bloqueado_por_anti_ressurreicao(conn, op)? {
         return Ok(DesfechoUnico::IgnoradaAntigaOuTombstone);
     }
@@ -1947,6 +2201,7 @@ fn aplicar_upsert(
         "conversas" => aplicar_upsert_conversas(conn, op),
         "conversa_eventos" => aplicar_upsert_conversa_eventos(conn, op, bancada_dir),
         "conversa_tarefas" => aplicar_upsert_conversa_tarefas(conn, op, bancada_dir),
+        "sync_arquivos" => aplicar_upsert_sync_arquivos(conn, op, bancada_dir, opcoes, acoes_disco),
         outra => Err(ErroTraducao::Invalido(format!(
             "tabela não suportada: {outra}"
         ))),
@@ -3498,6 +3753,316 @@ fn aplicar_upsert_conversa_tarefas(
 
     Ok(DesfechoUnico::Aplicada {
         conflito_salvo: false,
+        ramo_conflito_uuid: None,
+    })
+}
+
+// 13. sync_arquivos (manifesto de arquivos P1)
+fn aplicar_upsert_sync_arquivos(
+    conn: &Connection,
+    op: &SyncOp,
+    bancada_dir: Option<&Path>,
+    opcoes: &OpcoesAplicacao,
+    acoes_disco: Option<&mut Vec<AcaoDiscoArquivoPendente>>,
+) -> ResTrad<DesfechoUnico> {
+    use crate::sync::arquivos::{
+        self, ChunkInfo, caminho_no_escopo_manifesto, comparar_vencedor_arquivo,
+        eh_excluido_embutido, validar_caminho_relativo_arquivo, validar_chunks_e_hashes,
+    };
+
+    let p = &op.payload;
+    let uuid = campo_str(p, "arquivo_uuid")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&op.entidade_uuid);
+    if uuid.trim().is_empty() {
+        return Err(ErroTraducao::Invalido("sync_arquivos sem arquivo_uuid".into()));
+    }
+    if uuid != op.entidade_uuid {
+        return Err(ErroTraducao::Invalido(format!(
+            "sync_arquivos arquivo_uuid ('{uuid}') diverge de entidade_uuid ('{}')",
+            op.entidade_uuid
+        )));
+    }
+
+    let caminho_rel = campo_str(p, "caminho_relativo")
+        .ok_or_else(|| ErroTraducao::Invalido("sync_arquivos sem caminho_relativo".into()))?;
+    validar_caminho_relativo_arquivo(caminho_rel).map_err(ErroTraducao::Invalido)?;
+    if !caminho_no_escopo_manifesto(caminho_rel) {
+        return Err(ErroTraducao::Invalido(format!(
+            "sync_arquivos caminho fora do escopo permitido: '{caminho_rel}'"
+        )));
+    }
+    if eh_excluido_embutido(caminho_rel) {
+        return Err(ErroTraducao::Invalido(format!(
+            "sync_arquivos caminho bloqueado por exclusão obrigatória: '{caminho_rel}'"
+        )));
+    }
+    if opcoes.restringir_arquivos_somente_itens && !caminho_estritamente_sob_itens(caminho_rel) {
+        return Err(ErroTraducao::Invalido(format!(
+            "{PREFIXO_NAO_AUTORIZADO}companion só pode sincronizar 'sync_arquivos' sob 'itens/': '{caminho_rel}'"
+        )));
+    }
+
+    let tamanho_i64 = p
+        .get("tamanho_bytes")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| ErroTraducao::Invalido("sync_arquivos sem tamanho_bytes válido".into()))?;
+    if tamanho_i64 < 0 {
+        return Err(ErroTraducao::Invalido(format!(
+            "sync_arquivos tamanho_bytes negativo: {tamanho_i64}"
+        )));
+    }
+    let tamanho_bytes = tamanho_i64 as u64;
+
+    let sha256_total = campo_str(p, "sha256_total")
+        .ok_or_else(|| ErroTraducao::Invalido("sync_arquivos sem sha256_total".into()))?;
+    let chunks_val = p
+        .get("chunks")
+        .ok_or_else(|| ErroTraducao::Invalido("sync_arquivos sem chunks".into()))?;
+    let chunks: Vec<ChunkInfo> = serde_json::from_value(chunks_val.clone()).map_err(|e| {
+        ErroTraducao::Invalido(format!("sync_arquivos chunks malformado: {e}"))
+    })?;
+    validar_chunks_e_hashes(tamanho_bytes, sha256_total, &chunks)
+        .map_err(ErroTraducao::Invalido)?;
+
+    let chunks_json = serde_json::to_string(&chunks)
+        .map_err(|e| ErroTraducao::Invalido(format!("erro serializando chunks: {e}")))?;
+    let executavel = campo_bool_i64(p, "executavel", false);
+    let modificado_em = campo_str_opt(p, "modificado_em");
+    let apagado_em = campo_str_opt(p, "apagado_em");
+    let device_id_op = campo_str(p, "device_id")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&op.device_id);
+
+    // 1. Checa registro existente para este arquivo_uuid (LWW + A2 + C1)
+    type LinhaExistente = (
+        String,
+        Option<String>,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        bool,
+    );
+    let existente: Option<LinhaExistente> = conn
+        .query_row(
+            "SELECT caminho_relativo, caminho_local_efetivo, sha256_total, hlc, device_id, \
+                    apagado_em, ultimo_sha256_sincronizado, estado_local, conflito_local_pendente \
+             FROM sync_arquivos WHERE arquivo_uuid = ?1",
+            [uuid],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get::<_, i64>(8)? != 0,
+                ))
+            },
+        )
+        .optional()?;
+
+    if let Some((ref cam_ant, _, _, ref hlc_l, ref dev_l, _, _, _, _)) = existente {
+        if opcoes.restringir_arquivos_somente_itens && !caminho_estritamente_sob_itens(cam_ant) {
+            return Err(ErroTraducao::Invalido(format!(
+                "{PREFIXO_NAO_AUTORIZADO}companion não pode alterar arquivo pré-existente fora de 'itens/': '{cam_ant}'"
+            )));
+        }
+        if comparar_lww(
+            hlc_l,
+            device_de_hlc_ou(hlc_l, dev_l),
+            &op.hlc,
+            &op.device_id,
+        ) != Ordering::Less
+        {
+            return Ok(DesfechoUnico::IgnoradaAntigaOuTombstone);
+        }
+    }
+
+    // 2. Trata conflito determinístico no índice único parcial `sync_arquivos_caminho_ativo`
+    let mut conflito_caminho_local_rebaixado = false;
+    if apagado_em.is_none() {
+        let conflitante: Option<(String, String, String, String, String)> = conn
+            .query_row(
+                "SELECT arquivo_uuid, hlc, device_id, estado_local, sha256_total FROM sync_arquivos \
+                 WHERE caminho_relativo = ?1 AND apagado_em IS NULL AND arquivo_uuid != ?2",
+                params![caminho_rel, uuid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        if let Some((outro_uuid, outro_hlc, outro_dev, outro_estado, outro_sha)) = conflitante {
+            let cmp = comparar_vencedor_arquivo(
+                &op.hlc,
+                &op.device_id,
+                uuid,
+                &outro_hlc,
+                device_de_hlc_ou(&outro_hlc, &outro_dev),
+                &outro_uuid,
+            );
+            if cmp == Ordering::Greater {
+                if outro_estado == "local" && !outro_sha.eq_ignore_ascii_case(sha256_total) {
+                    conflito_caminho_local_rebaixado = true;
+                }
+                let ts_rebaixado = iso_de_hlc(&op.hlc);
+                conn.execute(
+                    "UPDATE sync_arquivos \
+                     SET apagado_em = COALESCE(apagado_em, ?1), estado_local = 'remoto', \
+                         staging_baixados = 0, conflito_local_pendente = 0 \
+                     WHERE arquivo_uuid = ?2",
+                    params![ts_rebaixado, outro_uuid],
+                )?;
+            } else {
+                return Ok(DesfechoUnico::IgnoradaAntigaOuTombstone);
+            }
+        }
+    }
+
+    // 3. C1: Detecta concorrência causal, preserva `ultimo_sha256_sincronizado` e define
+    //    `estado_local`, `caminho_local_efetivo` e `conflito_local_pendente`.
+    let (
+        caminho_anterior,
+        caminho_local_anterior,
+        ultimo_sync_novo,
+        novo_estado_local,
+        novo_caminho_local_efetivo,
+        conflito_causal,
+        novo_conflito_local_pendente,
+    ) = match existente {
+        Some((
+            cam_ant,
+            cam_local_ant,
+            sha_ant,
+            hlc_l,
+            dev_l,
+            apag_ant,
+            ult_sync,
+            est_ant,
+            conflito_pend_ant,
+        )) => {
+            let ativo_local = apag_ant.is_none() && est_ant == "local";
+            let descende = !ativo_local || op_descende_de_local(op, &hlc_l, &dev_l);
+            let mesmo_sha = sha_ant.eq_ignore_ascii_case(sha256_total);
+            let mesmo_caminho = cam_ant == caminho_rel;
+            let mesmo_local = apagado_em.is_none() && ativo_local && mesmo_caminho && mesmo_sha;
+
+            let conflito_c = (ativo_local
+                && !descende
+                && (!mesmo_sha || apagado_em.is_some()))
+                || conflito_caminho_local_rebaixado;
+
+            // Se a op remota descende explicitamente da versão local ativa, a base sincronizada
+            // segura para sobrescrita/deleção limpa é `sha_ant` (evita falso positivo quando o
+            // arquivo original foi criado localmente e editado sequencialmente por outro par).
+            let ult_sync_final = if ativo_local && descende {
+                Some(sha_ant)
+            } else {
+                ult_sync
+            };
+
+            let estado = if mesmo_local { "local" } else { "remoto" };
+            let cam_loc_novo = if mesmo_caminho {
+                cam_local_ant.clone()
+            } else {
+                None
+            };
+            let conflito_pend_final = if apagado_em.is_some() || mesmo_local {
+                false
+            } else {
+                conflito_c || conflito_pend_ant
+            };
+
+            (
+                Some(cam_ant),
+                cam_local_ant,
+                ult_sync_final,
+                estado,
+                cam_loc_novo,
+                conflito_c || conflito_pend_ant,
+                conflito_pend_final,
+            )
+        }
+        None => (
+            None,
+            None,
+            None,
+            "remoto",
+            None,
+            conflito_caminho_local_rebaixado,
+            conflito_caminho_local_rebaixado && apagado_em.is_none(),
+        ),
+    };
+
+    conn.execute(
+        "INSERT INTO sync_arquivos \
+         (arquivo_uuid, caminho_relativo, tamanho_bytes, sha256_total, chunks_json, executavel, \
+          hlc, device_id, modificado_em, apagado_em, ultimo_sha256_sincronizado, estado_local, \
+          staging_baixados, caminho_local_efetivo, conflito_local_pendente) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, ?13, ?14) \
+         ON CONFLICT(arquivo_uuid) DO UPDATE SET \
+             caminho_relativo = excluded.caminho_relativo, \
+             tamanho_bytes = excluded.tamanho_bytes, \
+             sha256_total = excluded.sha256_total, \
+             chunks_json = excluded.chunks_json, \
+             executavel = excluded.executavel, \
+             hlc = excluded.hlc, \
+             device_id = excluded.device_id, \
+             modificado_em = excluded.modificado_em, \
+             apagado_em = excluded.apagado_em, \
+             ultimo_sha256_sincronizado = excluded.ultimo_sha256_sincronizado, \
+             estado_local = excluded.estado_local, \
+             staging_baixados = 0, \
+             caminho_local_efetivo = excluded.caminho_local_efetivo, \
+             conflito_local_pendente = excluded.conflito_local_pendente",
+        params![
+            uuid,
+            caminho_rel,
+            tamanho_i64,
+            sha256_total,
+            chunks_json,
+            executavel,
+            op.hlc,
+            device_id_op,
+            modificado_em,
+            apagado_em,
+            ultimo_sync_novo,
+            novo_estado_local,
+            novo_caminho_local_efetivo,
+            i64::from(novo_conflito_local_pendente),
+        ],
+    )?;
+
+    let mut conflito_salvo = false;
+    let acao = AcaoDiscoArquivoPendente {
+        arquivo_uuid: uuid.to_string(),
+        caminho_relativo: caminho_rel.to_string(),
+        caminho_anterior,
+        caminho_local_anterior,
+        sha256_total: sha256_total.to_string(),
+        ultimo_sha256_sincronizado: ultimo_sync_novo,
+        foi_apagado: apagado_em.is_some(),
+        conflito_causal,
+        device_id_op: op.device_id.clone(),
+    };
+
+    if opcoes.adiar_efeitos_disco_arquivos {
+        if let Some(lista) = acoes_disco {
+            lista.push(acao);
+        }
+    } else if let Some(dir) = bancada_dir {
+        let backup = arquivos::executar_acao_disco_arquivo_pos_commit(conn, dir, &acao)?;
+        if backup.is_some() {
+            conflito_salvo = true;
+        }
+    }
+
+    Ok(DesfechoUnico::Aplicada {
+        conflito_salvo,
         ramo_conflito_uuid: None,
     })
 }
@@ -5344,5 +5909,206 @@ mod testes {
         );
         assert!(id_de_uuid(&conn, "itens", "uuid-item-pai").unwrap().is_some());
         assert!(id_de_uuid(&conn, "notas", "uuid-nota-sp").unwrap().is_some());
+    }
+
+    #[test]
+    fn sync_arquivos_upsert_validacao_conflito_unique_tombstone_e_dedup() {
+        use crate::sync::arquivos::{self, PASTA_VERSOES_CONFLITO};
+
+        let (conn, dev) = nova_replica("dev-arq-ap");
+        let dir = std::env::temp_dir().join(format!("atelier-ap-arq-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("itens/p")).unwrap();
+
+        let conteudo_v1 = b"conteudo versao 1";
+        let sha_v1 = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(conteudo_v1);
+            h.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        let b3_v1 = blake3::hash(conteudo_v1).to_hex().to_string();
+
+        // 1. Rejeita traversal, excluído embutido e chunks inconsistentes
+        let op_trav = op_remota(
+            "arq-trav",
+            "dev-rem",
+            &hlc(BASE_MS + 1, 0, "dev-rem"),
+            "sync_arquivos",
+            "u-bad-1",
+            "upsert",
+            None,
+            json!({
+                "arquivo_uuid": "u-bad-1",
+                "caminho_relativo": "itens/../segredo.txt",
+                "tamanho_bytes": conteudo_v1.len(),
+                "sha256_total": sha_v1,
+                "chunks": [{"indice": 0, "blake3": b3_v1, "tamanho": conteudo_v1.len()}],
+                "executavel": false
+            }),
+        );
+        assert!(aplicar_op_remota(&conn, &op_trav, &dev, BASE_MS + 100, Some(&dir)).is_err());
+
+        let op_git = op_remota(
+            "arq-git",
+            "dev-rem",
+            &hlc(BASE_MS + 2, 0, "dev-rem"),
+            "sync_arquivos",
+            "u-bad-2",
+            "upsert",
+            None,
+            json!({
+                "arquivo_uuid": "u-bad-2",
+                "caminho_relativo": "itens/p/.git/config",
+                "tamanho_bytes": conteudo_v1.len(),
+                "sha256_total": sha_v1,
+                "chunks": [{"indice": 0, "blake3": b3_v1, "tamanho": conteudo_v1.len()}],
+                "executavel": false
+            }),
+        );
+        assert!(aplicar_op_remota(&conn, &op_git, &dev, BASE_MS + 100, Some(&dir)).is_err());
+
+        let op_chunk_bad = op_remota(
+            "arq-chunk-bad",
+            "dev-rem",
+            &hlc(BASE_MS + 3, 0, "dev-rem"),
+            "sync_arquivos",
+            "u-bad-3",
+            "upsert",
+            None,
+            json!({
+                "arquivo_uuid": "u-bad-3",
+                "caminho_relativo": "itens/p/a.md",
+                "tamanho_bytes": 999,
+                "sha256_total": sha_v1,
+                "chunks": [{"indice": 0, "blake3": b3_v1, "tamanho": conteudo_v1.len()}],
+                "executavel": false
+            }),
+        );
+        assert!(aplicar_op_remota(&conn, &op_chunk_bad, &dev, BASE_MS + 100, Some(&dir)).is_err());
+
+        // 2. Dedup: arquivo já existe no disco com mesmo SHA-256 → vira 'local'
+        std::fs::write(dir.join("itens/p/nota.md"), conteudo_v1).unwrap();
+        let op_v1 = op_remota(
+            "arq-v1",
+            "dev-rem",
+            &hlc(BASE_MS + 10, 0, "dev-rem"),
+            "sync_arquivos",
+            "u-arq-1",
+            "upsert",
+            None,
+            json!({
+                "arquivo_uuid": "u-arq-1",
+                "caminho_relativo": "itens/p/nota.md",
+                "tamanho_bytes": conteudo_v1.len(),
+                "sha256_total": sha_v1,
+                "chunks": [{"indice": 0, "blake3": b3_v1, "tamanho": conteudo_v1.len()}],
+                "executavel": false,
+                "modificado_em": "2026-06-01T10:00:00Z",
+                "device_id": "dev-rem"
+            }),
+        );
+        let r1 = aplicar_op_remota(&conn, &op_v1, &dev, BASE_MS + 100, Some(&dir)).unwrap();
+        assert!(matches!(r1, ResultadoAplicacao::Aplicada { conflito_salvo: false, .. }));
+        let reg1 = arquivos::buscar_por_uuid(&conn, "u-arq-1").unwrap().unwrap();
+        assert_eq!(reg1.estado_local, "local");
+        assert_eq!(reg1.ultimo_sha256_sincronizado.as_deref(), Some(sha_v1.as_str()));
+
+        // 3. Conflito no índice único parcial com outro arquivo_uuid no mesmo caminho:
+        //    perdedor é ignorado sem erro UNIQUE; vencedor rebaixa o antigo
+        let op_perdedor = op_remota(
+            "arq-perd",
+            "dev-old",
+            &hlc(BASE_MS + 5, 0, "dev-old"),
+            "sync_arquivos",
+            "u-arq-old",
+            "upsert",
+            None,
+            json!({
+                "arquivo_uuid": "u-arq-old",
+                "caminho_relativo": "itens/p/nota.md",
+                "tamanho_bytes": conteudo_v1.len(),
+                "sha256_total": sha_v1,
+                "chunks": [{"indice": 0, "blake3": b3_v1, "tamanho": conteudo_v1.len()}],
+                "executavel": false,
+                "device_id": "dev-old"
+            }),
+        );
+        assert_eq!(
+            aplicar_op_remota(&conn, &op_perdedor, &dev, BASE_MS + 100, Some(&dir)).unwrap(),
+            ResultadoAplicacao::IgnoradaAntigaOuTombstone
+        );
+
+        let op_vencedor = op_remota(
+            "arq-venc",
+            "dev-new",
+            &hlc(BASE_MS + 20, 0, "dev-new"),
+            "sync_arquivos",
+            "u-arq-2",
+            "upsert",
+            None,
+            json!({
+                "arquivo_uuid": "u-arq-2",
+                "caminho_relativo": "itens/p/nota.md",
+                "tamanho_bytes": conteudo_v1.len(),
+                "sha256_total": sha_v1,
+                "chunks": [{"indice": 0, "blake3": b3_v1, "tamanho": conteudo_v1.len()}],
+                "executavel": true,
+                "device_id": "dev-new"
+            }),
+        );
+        assert!(matches!(
+            aplicar_op_remota(&conn, &op_vencedor, &dev, BASE_MS + 100, Some(&dir)).unwrap(),
+            ResultadoAplicacao::Aplicada { .. }
+        ));
+        assert!(arquivos::buscar_por_uuid(&conn, "u-arq-1").unwrap().unwrap().apagado_em.is_some());
+        assert_eq!(
+            arquivos::buscar_ativo_por_caminho(&conn, "itens/p/nota.md")
+                .unwrap()
+                .unwrap()
+                .arquivo_uuid,
+            "u-arq-2"
+        );
+
+        // 4. DELETE vs. EDIT: edita o arquivo localmente e recebe tombstone remoto → preserva em .atelier-versoes
+        std::fs::write(dir.join("itens/p/nota.md"), b"edicao local preciosa").unwrap();
+        let op_tomb = op_remota(
+            "arq-tomb-2",
+            "dev-new",
+            &hlc(BASE_MS + 30, 0, "dev-new"),
+            "sync_arquivos",
+            "u-arq-2",
+            "tombstone",
+            None,
+            json!({ "apagado_em": "2026-06-01T12:00:00Z", "epoca": 1 }),
+        );
+        let rt = aplicar_op_remota(&conn, &op_tomb, &dev, BASE_MS + 100, Some(&dir)).unwrap();
+        assert!(matches!(rt, ResultadoAplicacao::Aplicada { conflito_salvo: true, .. }));
+        assert!(!dir.join("itens/p/nota.md").exists());
+        assert!(dir.join(PASTA_VERSOES_CONFLITO).join("itens/p").exists());
+
+        // Anti-ressurreição: upsert antigo para u-arq-2 é bloqueado
+        let op_ress = op_remota(
+            "arq-ress",
+            "dev-new",
+            &hlc(BASE_MS + 25, 0, "dev-new"),
+            "sync_arquivos",
+            "u-arq-2",
+            "upsert",
+            None,
+            json!({
+                "arquivo_uuid": "u-arq-2",
+                "caminho_relativo": "itens/p/nota.md",
+                "tamanho_bytes": conteudo_v1.len(),
+                "sha256_total": sha_v1,
+                "chunks": [{"indice": 0, "blake3": b3_v1, "tamanho": conteudo_v1.len()}],
+                "executavel": false
+            }),
+        );
+        assert_eq!(
+            aplicar_op_remota(&conn, &op_ress, &dev, BASE_MS + 100, Some(&dir)).unwrap(),
+            ResultadoAplicacao::IgnoradaAntigaOuTombstone
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

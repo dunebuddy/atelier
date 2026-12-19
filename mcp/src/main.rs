@@ -1000,6 +1000,198 @@ fn notificar_sync_mcp() {
     let _ = post_api("/api/sync/notificar", &json!({ "origem": "mcp" }));
 }
 
+/// POST na API local devolvendo `(status_http, json)`.
+fn post_api_com_status(
+    caminho: &str,
+    bancada_caminho: Option<&str>,
+    corpo: &Value,
+    segundos: u64,
+) -> Result<(u16, Value), String> {
+    use std::io::Read;
+    use std::net::TcpStream;
+    let mut s = TcpStream::connect(("127.0.0.1", atelier_core::api::porta()))
+        .map_err(|_| "o app atelier não está aberto".to_string())?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(segundos))).ok();
+    let b = corpo.to_string();
+    let cab_banc = bancada_caminho
+        .map(|c| format!("x-atelier-bancada: {}\r\n", atelier_core::api::codificar_bancada(c)))
+        .or_else(|| {
+            bancada_do_agente(&bancada::carregar())
+                .map(|x| format!("x-atelier-bancada: {}\r\n", atelier_core::api::codificar_bancada(&x.caminho)))
+        })
+        .unwrap_or_default();
+    let req = format!(
+        "POST {caminho} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{cab_banc}Connection: close\r\n\r\n{b}",
+        b.len(),
+    );
+    s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).map_err(|e| e.to_string())?;
+    let (cab, body) = resp.split_once("\r\n\r\n").unwrap_or((resp.as_str(), ""));
+    let status = cab
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|n| n.parse::<u16>().ok())
+        .ok_or_else(|| format!("resposta inesperada do app: {}", cab.lines().next().unwrap_or("")))?;
+    let v = serde_json::from_str(body.trim())
+        .map_err(|_| format!("resposta inesperada do app (HTTP {status})"))?;
+    Ok((status, v))
+}
+
+fn formatar_tamanho_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn extrair_caminho_relativo_bancada(
+    pasta_bancada: &std::path::Path,
+    alvo: &std::path::Path,
+) -> Option<String> {
+    let base = pasta_bancada
+        .canonicalize()
+        .unwrap_or_else(|_| pasta_bancada.to_path_buf());
+    let alvo_norm = if alvo.is_absolute() {
+        alvo.to_path_buf()
+    } else {
+        base.join(alvo)
+    };
+    let rel = alvo_norm
+        .strip_prefix(&base)
+        .or_else(|_| alvo_norm.strip_prefix(pasta_bancada))
+        .ok()?;
+    let partes: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if partes.is_empty() {
+        None
+    } else {
+        Some(partes.join("/"))
+    }
+}
+
+/// Garante que um arquivo da bancada esteja disponível localmente antes de ser lido pelo `atelier-mcp`.
+/// - Se já existe em disco, retorna imediatamente sem chamada HTTP;
+/// - Se ausente em disco mas presente em `sync_arquivos` (`apagado_em IS NULL`), chama
+///   `POST http://127.0.0.1:<porta>/api/sync/hidratar`;
+/// - Em `200 OK`, retorna o caminho local pronto; em `202 Accepted` (ou app fechado), devolve
+///   erro amigável informando status, tamanho e progresso da Rede Pessoal.
+fn garantir_arquivo_local(
+    pasta_bancada: &std::path::Path,
+    chave_bancada: &str,
+    conn: &Connection,
+    caminho_rel_ou_abs: &str,
+) -> Result<std::path::PathBuf, String> {
+    garantir_arquivo_local_com_espera(
+        pasta_bancada,
+        chave_bancada,
+        conn,
+        caminho_rel_ou_abs,
+        atelier_core::explorador::TIMEOUT_ESPERA_LAZY_SEGS * 1000,
+    )
+}
+
+/// Variante de [`garantir_arquivo_local`] com orçamento explícito de espera em milissegundos
+/// (usada em `ler_documento` para limitar o tempo acumulado de hidratação best-effort a no máximo 5s).
+fn garantir_arquivo_local_com_espera(
+    pasta_bancada: &std::path::Path,
+    chave_bancada: &str,
+    conn: &Connection,
+    caminho_rel_ou_abs: &str,
+    esperar_ms: u64,
+) -> Result<std::path::PathBuf, String> {
+    let entrada = std::path::Path::new(caminho_rel_ou_abs);
+    let abs = if entrada.is_absolute() {
+        entrada.to_path_buf()
+    } else {
+        pasta_bancada.join(caminho_rel_ou_abs.replace('/', std::path::MAIN_SEPARATOR_STR))
+    };
+
+    // Fast-path: já está no disco, zero HTTP.
+    if abs.is_file() {
+        return Ok(abs);
+    }
+
+    let Some(rel) = extrair_caminho_relativo_bancada(pasta_bancada, &abs) else {
+        return Ok(abs);
+    };
+    if atelier_core::sync::arquivos::validar_caminho_relativo_arquivo(&rel).is_err()
+        || !atelier_core::sync::arquivos::caminho_no_escopo_manifesto(&rel)
+    {
+        return Ok(abs);
+    }
+
+    let arq_opt = atelier_core::sync::arquivos::buscar_ativo_por_caminho(conn, &rel)
+        .map_err(|e| e.to_string())?;
+    let Some(arq) = arq_opt else {
+        return Ok(abs);
+    };
+
+    let limite_ms = atelier_core::explorador::TIMEOUT_ESPERA_LAZY_SEGS * 1000;
+    let esperar_efetivo = esperar_ms.min(limite_ms);
+    let timeout_http_s = (esperar_efetivo.div_ceil(1000) + 2).clamp(2, 10);
+    let payload = json!({
+        "bancada": chave_bancada,
+        "caminho_relativo": arq.caminho_relativo,
+        "esperar_ms": esperar_efetivo,
+    });
+    match post_api_com_status("/api/sync/hidratar", Some(chave_bancada), &payload, timeout_http_s) {
+        Ok((200, resp)) => {
+            let final_path = resp
+                .get("caminho")
+                .and_then(|v| v.as_str())
+                .map(std::path::PathBuf::from)
+                .unwrap_or(abs);
+            Ok(final_path)
+        }
+        Ok((202, resp)) => {
+            let status = resp.get("status").and_then(|v| v.as_str()).unwrap_or("baixando");
+            let tam = resp
+                .get("tamanho_bytes")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(arq.tamanho_bytes);
+            let pct = resp.get("progresso_pct").and_then(|v| v.as_u64()).unwrap_or(0);
+            let tam_fmt = formatar_tamanho_bytes(tam);
+            let msg = match status {
+                "par_offline" => format!(
+                    "o arquivo '{}' está remoto na Rede Pessoal ({tam_fmt}), mas nenhum par está online no momento",
+                    arq.caminho_relativo
+                ),
+                "rede_inativa" => format!(
+                    "o arquivo '{}' está remoto na Rede Pessoal ({tam_fmt}), mas a Rede Pessoal está desligada ou pausada no app",
+                    arq.caminho_relativo
+                ),
+                _ => format!(
+                    "o arquivo '{}' está sendo baixado da Rede Pessoal ({tam_fmt} — {pct}% concluído); tente novamente em instantes",
+                    arq.caminho_relativo
+                ),
+            };
+            Err(msg)
+        }
+        Ok((_, resp)) => {
+            let err = resp
+                .get("erro")
+                .and_then(|v| v.as_str())
+                .unwrap_or("não foi possível hidratar o arquivo remoto");
+            Err(err.to_string())
+        }
+        Err(_) => Err(format!(
+            "o arquivo '{}' está remoto na Rede Pessoal ({}) e o app atelier não está aberto para baixá-lo",
+            arq.caminho_relativo,
+            formatar_tamanho_bytes(arq.tamanho_bytes)
+        )),
+    }
+}
+
 fn chrono_hoje() -> String {
     db::agora()[..10].to_string()
 }
@@ -1255,6 +1447,44 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
             // os checklists da pasta (*.checklist.json), resumidos: progresso e o que já pode andar
             if let Some(pasta) = it.pasta.as_deref().filter(|p| !p.is_empty()) {
                 let base = std::path::PathBuf::from(pasta);
+                let pasta_bancada = std::path::Path::new(&banc.caminho);
+                let mut arquivos_remotos: Vec<Value> = Vec::new();
+                if let Some(pref) = extrair_caminho_relativo_bancada(pasta_bancada, &base)
+                    && let Ok(ativos) = atelier_core::sync::arquivos::listar_ativos_sob_prefixo(&conn, &pref)
+                {
+                    let inicio_hidratacao = std::time::Instant::now();
+                    let orcamento_total = std::time::Duration::from_secs(
+                        atelier_core::explorador::TIMEOUT_ESPERA_LAZY_SEGS,
+                    );
+                    for arq in ativos {
+                        let abs_arq = pasta_bancada.join(arq.caminho_relativo.replace('/', std::path::MAIN_SEPARATOR_STR));
+                        if abs_arq.is_file() {
+                            continue;
+                        }
+                        let eh_estruturado = arq.caminho_relativo.ends_with(".checklist.json")
+                            || arq.caminho_relativo.ends_with(".map.json");
+                        let restante = orcamento_total.saturating_sub(inicio_hidratacao.elapsed());
+                        if eh_estruturado
+                            && arq.tamanho_bytes <= atelier_core::explorador::LIMITE_ESPERA_LAZY_BYTES
+                            && !restante.is_zero()
+                            && garantir_arquivo_local_com_espera(
+                                pasta_bancada,
+                                &banc.caminho,
+                                &conn,
+                                &arq.caminho_relativo,
+                                restante.as_millis().min(u64::MAX as u128) as u64,
+                            )
+                            .is_ok()
+                        {
+                            continue;
+                        }
+                        arquivos_remotos.push(json!({
+                            "caminho_relativo": arq.caminho_relativo,
+                            "tamanho_bytes": arq.tamanho_bytes,
+                            "estado_local": arq.estado_local,
+                        }));
+                    }
+                }
                 let cks: Vec<Value> = atelier_core::checklist::achar(&base).iter().map(|p| atelier_core::checklist::resumo(p, Some(&base))).collect();
                 if !cks.is_empty() {
                     v["checklists"] = json!(cks);
@@ -1263,6 +1493,9 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 let mapas: Vec<Value> = atelier_core::mapa::achar(&base).iter().map(|p| atelier_core::mapa::resumo(p, Some(&base))).collect();
                 if !mapas.is_empty() {
                     v["mapas"] = json!(mapas);
+                }
+                if !arquivos_remotos.is_empty() {
+                    v["arquivos_remotos"] = json!(arquivos_remotos);
                 }
             }
             Ok(v)
@@ -1463,8 +1696,14 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
             if origens.is_empty() {
                 return Err("informe os caminhos (absolutos) dos arquivos".into());
             }
-            let pasta = atelier_core::pastas::criar(&conn, std::path::Path::new(&banc.caminho), &banc.nome, id, autor).map_err(e)?;
-            let nomes = atelier_core::pastas::copiar_para(std::path::Path::new(&pasta), &destino, &origens).map_err(e)?;
+            let pasta_bancada = std::path::Path::new(&banc.caminho);
+            let mut origens_prontas = Vec::with_capacity(origens.len());
+            for orig in &origens {
+                let resolvido = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, orig)?;
+                origens_prontas.push(resolvido.to_string_lossy().into_owned());
+            }
+            let pasta = atelier_core::pastas::criar(&conn, pasta_bancada, &banc.nome, id, autor).map_err(e)?;
+            let nomes = atelier_core::pastas::copiar_para(std::path::Path::new(&pasta), &destino, &origens_prontas).map_err(e)?;
             db::anotar(&conn, id, &format!("Arquivos em {destino}/: {}", nomes.join(", ")), autor).map_err(e)?;
             let _ = post_api("/api/tela", &json!({ "acao": "recarregar" }));
             notificar_sync_mcp();
@@ -1607,12 +1846,15 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
         "comentarios" => {
             use atelier_core::comentarios as cm;
             use std::path::Path;
+            let pasta_bancada = Path::new(&banc.caminho);
             let n = |a: &Value| a.get("id").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).ok_or("informe o id do comentário (número)".to_string());
             match s(a, "acao").unwrap_or("") {
                 "ler" => {
                     if let Some(arq) = s(a, "arquivo") {
-                        let p = Path::new(arq);
-                        return Ok(if a.get("todos").and_then(|v| v.as_bool()) == Some(true) { cm::ler(p) } else { cm::abertos(p) });
+                        let p = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, arq)?;
+                        let sidecar = format!("{}{}", p.display(), cm::SUFIXO);
+                        let _ = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, &sidecar);
+                        return Ok(if a.get("todos").and_then(|v| v.as_bool()) == Some(true) { cm::ler(&p) } else { cm::abertos(&p) });
                     }
                     let pasta = match s(a, "pasta") {
                         Some(p) => p.to_string(),
@@ -1625,17 +1867,26 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 }
                 "resolver" => {
                     let arq = s(a, "arquivo").ok_or("informe o arquivo")?;
-                    cm::resolver(Path::new(arq), n(a)?, s(a, "resposta").unwrap_or(""), autor)?;
+                    let p = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, arq)?;
+                    let sidecar = format!("{}{}", p.display(), cm::SUFIXO);
+                    let _ = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, &sidecar);
+                    cm::resolver(&p, n(a)?, s(a, "resposta").unwrap_or(""), autor)?;
                     Ok(json!({ "ok": true, "lembrete": "abra o arquivo de novo com `tela` abrir para o usuário ver" }))
                 }
                 "responder" => {
                     let arq = s(a, "arquivo").ok_or("informe o arquivo")?;
-                    cm::responder(Path::new(arq), n(a)?, s(a, "resposta").unwrap_or(""), autor)?;
+                    let p = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, arq)?;
+                    let sidecar = format!("{}{}", p.display(), cm::SUFIXO);
+                    let _ = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, &sidecar);
+                    cm::responder(&p, n(a)?, s(a, "resposta").unwrap_or(""), autor)?;
                     Ok(json!({ "ok": true }))
                 }
                 "reabrir" => {
                     let arq = s(a, "arquivo").ok_or("informe o arquivo")?;
-                    cm::reabrir(Path::new(arq), n(a)?)?;
+                    let p = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, arq)?;
+                    let sidecar = format!("{}{}", p.display(), cm::SUFIXO);
+                    let _ = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, &sidecar);
+                    cm::reabrir(&p, n(a)?)?;
                     Ok(json!({ "ok": true }))
                 }
                 outra => Err(format!("ação desconhecida: {outra:?} (ler, resolver, responder ou reabrir)")),
@@ -1645,12 +1896,13 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
         "checklist" => {
             use atelier_core::checklist as ck;
             use std::path::{Path, PathBuf};
+            let pasta_bancada = Path::new(&banc.caminho);
             match s(a, "acao").unwrap_or("") {
                 "formato" => Ok(json!({ "formato": ck::FORMATO })),
                 "ler" => {
                     if let Some(arq) = s(a, "arquivo") {
-                        let p = Path::new(arq);
-                        return Ok(ck::resumo(p, p.parent()));
+                        let p = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, arq)?;
+                        return Ok(ck::resumo(&p, p.parent()));
                     }
                     let id = id_de(&conn, a)?;
                     let it = db::ler_item(&conn, id).map_err(e)?;
@@ -1662,16 +1914,18 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 }
                 "marcar" => {
                     let arq = s(a, "arquivo").ok_or("informe o arquivo")?;
+                    let p = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, arq)?;
                     let passo = s(a, "passo").ok_or("informe o passo (id)")?;
                     let feito = a.get("feito").and_then(|v| v.as_bool()).unwrap_or(true);
                     let pulado = a.get("pulado").and_then(|v| v.as_bool()).unwrap_or(false);
-                    ck::marcar(Path::new(arq), passo, feito, pulado, s(a, "obs"), autor)
+                    ck::marcar(&p, passo, feito, pulado, s(a, "obs"), autor)
                 }
                 "valor" => {
                     let arq = s(a, "arquivo").ok_or("informe o arquivo")?;
+                    let p = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, arq)?;
                     let chave = s(a, "chave").ok_or("informe a chave")?;
                     let valor = s(a, "valor").ok_or("informe o valor")?;
-                    ck::valor(Path::new(arq), chave, valor, autor)
+                    ck::valor(&p, chave, valor, autor)
                 }
                 outra => Err(format!("ação desconhecida: {outra:?} (formato, ler, marcar ou valor)")),
             }
@@ -1679,7 +1933,12 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
         "mapa" => {
             use atelier_core::mapa as mp;
             use std::path::{Path, PathBuf};
-            let arquivo = || s(a, "arquivo").map(Path::new).ok_or("informe o arquivo");
+            let pasta_bancada = Path::new(&banc.caminho);
+            let arquivo = || s(a, "arquivo").map(Path::new).ok_or_else(|| "informe o arquivo".to_string());
+            let arquivo_local = || -> Result<PathBuf, String> {
+                let arq = s(a, "arquivo").ok_or_else(|| "informe o arquivo".to_string())?;
+                garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, arq)
+            };
             let objeto = |campo: &str| a.get(campo).filter(|v| v.is_object()).cloned().ok_or_else(|| format!("informe `{campo}` (objeto)"));
             let lista = |campo: &str| -> Result<Option<Vec<Value>>, String> {
                 match a.get(campo) {
@@ -1692,10 +1951,10 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 "formato" => Ok(json!({ "formato": mp::FORMATO })),
                 "ler" => {
                     // com arquivo: o mapa inteiro (nós e setas, com os ids para editar), junto das contagens
-                    if let Some(arq) = s(a, "arquivo") {
-                        let p = Path::new(arq);
-                        let doc = mp::ler(p)?;
-                        let mut r = mp::resumo(p, p.parent());
+                    if s(a, "arquivo").is_some() {
+                        let p = arquivo_local()?;
+                        let doc = mp::ler(&p)?;
+                        let mut r = mp::resumo(&p, p.parent());
                         r["nodes"] = doc["nodes"].clone();
                         r["edges"] = doc["edges"].clone();
                         return Ok(r);
@@ -1709,15 +1968,15 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                     Ok(json!({ "pasta": pasta, "mapas": mp::achar(&base).iter().map(|p| mp::resumo(p, Some(&base))).collect::<Vec<_>>() }))
                 }
                 "criar" => mp::criar(arquivo()?, s(a, "titulo"), lista("nos")?, lista("setas")?, a.get("sobrescrever").and_then(|v| v.as_bool()).unwrap_or(false)),
-                "adicionar_no" => mp::adicionar_no(arquivo()?, objeto("no")?),
-                "editar_no" => mp::editar_no(arquivo()?, s(a, "no_id").ok_or("informe no_id")?, objeto("no")?),
-                "remover_no" => mp::remover_no(arquivo()?, s(a, "no_id").ok_or("informe no_id")?),
-                "adicionar_seta" => mp::adicionar_seta(arquivo()?, objeto("seta")?),
-                "editar_seta" => mp::editar_seta(arquivo()?, s(a, "seta_id").ok_or("informe seta_id")?, objeto("seta")?),
-                "remover_seta" => mp::remover_seta(arquivo()?, s(a, "seta_id").ok_or("informe seta_id")?),
-                "importar_canvas" => mp::importar_canvas(arquivo()?, s(a, "destino").map(Path::new)),
-                "aplicar" => mp::aplicar(arquivo()?, lista("operacoes")?.ok_or("informe `operacoes` (lista)")?),
-                "exportar_canvas" => mp::exportar_canvas(arquivo()?, s(a, "destino").map(Path::new), a.get("sobrescrever").and_then(|v| v.as_bool()).unwrap_or(false)),
+                "adicionar_no" => mp::adicionar_no(&arquivo_local()?, objeto("no")?),
+                "editar_no" => mp::editar_no(&arquivo_local()?, s(a, "no_id").ok_or("informe no_id")?, objeto("no")?),
+                "remover_no" => mp::remover_no(&arquivo_local()?, s(a, "no_id").ok_or("informe no_id")?),
+                "adicionar_seta" => mp::adicionar_seta(&arquivo_local()?, objeto("seta")?),
+                "editar_seta" => mp::editar_seta(&arquivo_local()?, s(a, "seta_id").ok_or("informe seta_id")?, objeto("seta")?),
+                "remover_seta" => mp::remover_seta(&arquivo_local()?, s(a, "seta_id").ok_or("informe seta_id")?),
+                "importar_canvas" => mp::importar_canvas(&arquivo_local()?, s(a, "destino").map(Path::new)),
+                "aplicar" => mp::aplicar(&arquivo_local()?, lista("operacoes")?.ok_or("informe `operacoes` (lista)")?),
+                "exportar_canvas" => mp::exportar_canvas(&arquivo_local()?, s(a, "destino").map(Path::new), a.get("sobrescrever").and_then(|v| v.as_bool()).unwrap_or(false)),
                 outra => Err(format!(
                     "ação desconhecida: {outra:?} (formato, ler, criar, adicionar_no, editar_no, remover_no, adicionar_seta, editar_seta, remover_seta, aplicar, importar_canvas ou exportar_canvas)"
                 )),

@@ -11,8 +11,11 @@ use ed25519_dalek::SigningKey;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 
-use crate::db;
-use crate::sync::aplicador::{ResultadoAplicacao, aplicar_op_remota};
+use crate::db::{self, Erro};
+use crate::sync::aplicador::{
+    OpcoesAplicacao, PREFIXO_NAO_AUTORIZADO, ResultadoAplicacao, aplicar_op_remota_com_opcoes,
+};
+use crate::sync::arquivos::AcaoDiscoArquivoPendente;
 use crate::sync::identidade::{Autor, DeviceLocal};
 use crate::sync::log::{ChaveLocal, SyncOp, ler_poda_info, registrar_upsert};
 
@@ -20,10 +23,11 @@ use super::cripto::ChaveSimetrica;
 use super::log_dispositivos::EstadoConfianca;
 use super::protocolo_p1::{
     MAX_BYTES_LOTE_CIFRADO, MAX_BYTES_OP_UNICA_CIFRADA, MAX_OPS_POR_LOTE, OpCifradaP1, SyncOpsLote,
-    abrir_e_validar_op_p1, particionar_lote_ops, selar_op_p1, selar_op_p1_retransmitida,
+    OpP1Validada, abrir_e_validar_op_p1_detalhada, particionar_lote_ops, selar_op_p1,
+    selar_op_p1_retransmitida,
     validar_limites_lote,
 };
-use super::tipos::{ErroRede, ResRede};
+use super::tipos::{ErroRede, PapelDispositivo, ResRede};
 
 const PREFIXO_META_RX_SEQ: &str = "wm_rx_seq:";
 const PREFIXO_META_PEER_ENCARNACAO: &str = "wm_peer_encarnacao:";
@@ -54,6 +58,40 @@ pub struct ResultadoAplicacaoLote {
     pub conflitos_salvos: u32,
     pub inbox_pendentes: u64,
     pub conversa_ids_afetados: Vec<i64>,
+    /// UUIDs de arquivos em `sync_arquivos` inseridos/atualizados que ainda precisam de download P2.
+    pub arquivos_remotos_novos: Vec<String>,
+    /// UUIDs de arquivos em `sync_arquivos` removidos via tombstone (para cancelar eventual download).
+    pub arquivos_removidos: Vec<String>,
+    /// Quantidade de conflitos de arquivo preservados em `.atelier-versoes/` ao aplicar este lote.
+    pub arquivos_conflito_salvos: u32,
+    /// Caminhos de backup preservados em `.atelier-versoes/` durante a reconciliação pós-commit:
+    /// `(arquivo_uuid, caminho_relativo_original, caminho_backup_relativo)` (M9).
+    pub backups_conflito_salvos: Vec<(String, String, String)>,
+}
+
+/// Converte um caminho absoluto dentro de `pasta_bancada` para caminho relativo POSIX (M9).
+pub(crate) fn caminho_relativo_na_bancada(pasta_bancada: &Path, alvo: &Path) -> Option<String> {
+    let base_canon = std::fs::canonicalize(pasta_bancada).ok();
+    let rel = alvo
+        .strip_prefix(pasta_bancada)
+        .ok()
+        .or_else(|| {
+            base_canon
+                .as_deref()
+                .and_then(|b| alvo.strip_prefix(b).ok())
+        })?;
+    let partes: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if partes.is_empty() {
+        None
+    } else {
+        Some(partes.join("/"))
+    }
 }
 
 fn parse_json(texto: &str, padrao: Value) -> Value {
@@ -520,6 +558,41 @@ pub fn aplicar_lote_remoto<'a, F>(
 where
     F: Fn(u32) -> Option<&'a ChaveSimetrica>,
 {
+    aplicar_lote_remoto_com_supressao(
+        conn,
+        bancada_dir,
+        bancada_id,
+        peer_device_id,
+        local_device,
+        lote,
+        obter_chave_versao,
+        estado_confianca,
+        dono_id_esperado,
+        agora_ms,
+        None,
+    )
+}
+
+/// Variante de [`aplicar_lote_remoto`] que registra previamente no [`super::watcher::MapaSupressaoEco`]
+/// quaisquer caminhos de `sync_arquivos` que possam ser removidos, renomeados ou movidos no disco
+/// durante a reconciliação remota, evitando ecos duplicados no watcher.
+#[allow(clippy::too_many_arguments)]
+pub fn aplicar_lote_remoto_com_supressao<'a, F>(
+    conn: &Connection,
+    bancada_dir: Option<&Path>,
+    bancada_id: &str,
+    peer_device_id: &str,
+    local_device: &DeviceLocal,
+    lote: &SyncOpsLote,
+    obter_chave_versao: F,
+    estado_confianca: &EstadoConfianca,
+    dono_id_esperado: &str,
+    agora_ms: i64,
+    supressao_eco: Option<&super::watcher::MapaSupressaoEco>,
+) -> ResRede<ResultadoAplicacaoLote>
+where
+    F: Fn(u32) -> Option<&'a ChaveSimetrica>,
+{
     // 1. Limites anti-DoS antes de decifrar qualquer envelope.
     validar_limites_lote(lote)?;
     if lote.bancada_id != bancada_id {
@@ -532,41 +605,104 @@ where
         .map_err(|_| ErroRede::Invalido(format!("agora_ms inválido (negativo): {agora_ms}")))?;
 
     // 2. Validação criptográfica e semântica de TODAS as ops antes de tocar no SQLite.
-    let mut ops_validadas: Vec<(i64, SyncOp)> = Vec::with_capacity(lote.ops.len());
+    //    - Fraude criptográfica / assinatura inválida / par revogado ou suspenso aborta o lote inteiro (`Err`).
+    //    - A2: Op isolada com assinatura Ed25519 válida de dispositivo `Ativo` proibida apenas por
+    //      política de papel (`Companion`/`Librarian`) é descartada sem travar as demais ops nem o `SyncAck`.
+    let mut ops_validadas: Vec<(i64, SyncOp, bool)> = Vec::with_capacity(lote.ops.len());
+    let mut max_seq_descartada_papel: i64 = 0;
     for op_cifrada in &lote.ops {
-        let op = abrir_e_validar_op_p1(
+        match abrir_e_validar_op_p1_detalhada(
             bancada_id,
             op_cifrada,
             &obter_chave_versao,
             estado_confianca,
             dono_id_esperado,
             agora_ms,
-        )?;
-        ops_validadas.push((op_cifrada.seq, op));
+        )? {
+            OpP1Validada::Permitida { op, papel } => {
+                ops_validadas.push((
+                    op_cifrada.seq,
+                    op,
+                    papel == PapelDispositivo::Companion,
+                ));
+            }
+            OpP1Validada::ProibidaPorPapel {
+                op_id,
+                seq,
+                papel,
+                motivo,
+                dispositivo_ativo,
+            } => {
+                if !dispositivo_ativo {
+                    return Err(ErroRede::NaoAutorizado(motivo));
+                }
+                if seq > max_seq_descartada_papel {
+                    max_seq_descartada_papel = seq;
+                }
+                eprintln!(
+                    "[atelier-sync] aviso: descartando SyncOp isolada '{op_id}' (seq={seq}) proibida pela política do papel '{}' na bancada '{bancada_id}': {motivo}",
+                    papel.as_str()
+                );
+            }
+        }
     }
 
-    // 3. M7: Abre UMA ÚNICA transação `BEGIN IMMEDIATE ... COMMIT` envolvendo todas as ops
-    //    do lote (cada `aplicar_op_remota` usa `SAVEPOINT` aninhado) + `sync_watermarks` + `wm_rx_seq`.
+    // 3. M7 / M3: Abre UMA ÚNICA transação `BEGIN IMMEDIATE ... COMMIT` envolvendo todas as ops
+    //    do lote + `sync_watermarks` + `wm_rx_seq`, **sem** nenhum I/O de disco de `sync_arquivos`
+    //    (`SHA-256`, `rename`, `remove_file`, `.atelier-versoes/`) sob o lock de escrita SQLite!
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
 
     let conflitos_antes = contar_conflitos_texto_bancada(&tx)?;
     let mut aplicadas: u32 = 0;
     let mut enfileiradas_inbox: u32 = 0;
     let mut conflitos_diretos: u32 = 0;
+    let mut arquivos_conflito_salvos: u32 = 0;
     let mut seqs_aplicados: Vec<i64> = Vec::with_capacity(ops_validadas.len());
     let mut conversa_ids_afetados = BTreeSet::<i64>::new();
-    let mut ate_seq: i64 = lote.seq_fim.max(0);
+    let mut arquivos_remotos_novos = BTreeSet::<String>::new();
+    let mut arquivos_removidos = BTreeSet::<String>::new();
+    let mut acoes_disco_pendentes: Vec<AcaoDiscoArquivoPendente> = Vec::new();
+    let mut ate_seq: i64 = lote.seq_fim.max(max_seq_descartada_papel).max(0);
     let mut ultimo_hlc = String::new();
 
-    for (seq_remoto, op) in &ops_validadas {
-        if op.hlc.as_str() > ultimo_hlc.as_str() {
-            ultimo_hlc = op.hlc.clone();
-        }
+    for (seq_remoto, op, eh_companion) in &ops_validadas {
         if *seq_remoto > ate_seq {
             ate_seq = *seq_remoto;
         }
-        let res_ap = aplicar_op_remota(&tx, op, local_device, agora_ms_u64, bancada_dir)
-            .map_err(|e| ErroRede::Invalido(format!("falha aplicando SyncOp '{}': {e}", op.op_id)))?;
+        let opcoes = OpcoesAplicacao {
+            restringir_arquivos_somente_itens: *eh_companion,
+            adiar_efeitos_disco_arquivos: true,
+        };
+        let res_ap = match aplicar_op_remota_com_opcoes(
+            &tx,
+            op,
+            local_device,
+            agora_ms_u64,
+            bancada_dir,
+            &opcoes,
+            Some(&mut acoes_disco_pendentes),
+        ) {
+            Ok(r) => r,
+            Err(Erro::Invalido(msg)) if msg.starts_with(PREFIXO_NAO_AUTORIZADO) => {
+                // A2: Op isolada proibida pela política de papel no aplicador (o SavepointGuard
+                // interno já reverteu a op sem gravar em `sync_ops`/`sync_tombstones`); descarta
+                // apenas esta op para manter o restante do lote e não travar o stream P1.
+                eprintln!(
+                    "[atelier-sync] aviso: descartando SyncOp isolada '{}' (seq={}) rejeitada por política de papel no aplicador na bancada '{bancada_id}': {msg}",
+                    op.op_id, seq_remoto
+                );
+                continue;
+            }
+            Err(outro) => {
+                return Err(ErroRede::Invalido(format!(
+                    "falha aplicando SyncOp '{}': {outro}",
+                    op.op_id
+                )));
+            }
+        };
+        if op.hlc.as_str() > ultimo_hlc.as_str() {
+            ultimo_hlc = op.hlc.clone();
+        }
         match res_ap {
             ResultadoAplicacao::Aplicada {
                 conflito_salvo,
@@ -576,6 +712,18 @@ where
                 aplicadas = aplicadas.saturating_add(1);
                 if conflito_salvo {
                     conflitos_diretos = conflitos_diretos.saturating_add(1);
+                    if op.tabela == "sync_arquivos" {
+                        arquivos_conflito_salvos = arquivos_conflito_salvos.saturating_add(1);
+                    }
+                }
+                if op.tabela == "sync_arquivos" {
+                    if op.tipo_op == "tombstone" {
+                        arquivos_remotos_novos.remove(&op.entidade_uuid);
+                        arquivos_removidos.insert(op.entidade_uuid.clone());
+                    } else if op.tipo_op == "upsert" {
+                        arquivos_removidos.remove(&op.entidade_uuid);
+                        arquivos_remotos_novos.insert(op.entidade_uuid.clone());
+                    }
                 }
                 coletar_conversas_afetadas_por_op(
                     &tx,
@@ -595,7 +743,7 @@ where
 
     let conflitos_depois = contar_conflitos_texto_bancada(&tx)?;
     let conflitos_delta = conflitos_depois.saturating_sub(conflitos_antes) as u32;
-    let conflitos_salvos = conflitos_diretos.max(conflitos_delta);
+    let mut conflitos_salvos = conflitos_diretos.max(conflitos_delta);
 
     // 4. Atualiza `sync_watermarks` (`ultimo_hlc_recebido`, `atualizado_em`) e `wm_rx_seq:<peer>`.
     let agora_iso = db::agora();
@@ -618,6 +766,72 @@ where
 
     tx.commit()?;
 
+    // 5. M3: Somente APÓS o `COMMIT` (sem segurar `BEGIN IMMEDIATE`), executa os efeitos de disco
+    //    de `sync_arquivos` (`SHA-256`, `rename`, `remove_file`, `.atelier-versoes/`), registrando
+    //    previamente `MapaSupressaoEco` com precisão (apenas `registrar_remocao` em `caminho_anterior`
+    //    de rename ou no caminho de tombstone — nunca no caminho novo de um upsert comum).
+    let mut backups_conflito_salvos: Vec<(String, String, String)> = Vec::new();
+    if let Some(dir) = bancada_dir {
+        for acao in &acoes_disco_pendentes {
+            if let Some(sup) = supressao_eco {
+                let houve_rename = acao
+                    .caminho_anterior
+                    .as_deref()
+                    .is_some_and(|ant| ant != acao.caminho_relativo);
+                if acao.foi_apagado {
+                    if let Some(ant_loc) = acao.caminho_local_anterior.as_deref() {
+                        sup.registrar_remocao(bancada_id, ant_loc);
+                    }
+                    if let Some(ant) = acao.caminho_anterior.as_deref() {
+                        sup.registrar_remocao(bancada_id, ant);
+                    }
+                    sup.registrar_remocao(bancada_id, &acao.caminho_relativo);
+                } else {
+                    if houve_rename {
+                        if let Some(ant_loc) = acao.caminho_local_anterior.as_deref() {
+                            sup.registrar_remocao(bancada_id, ant_loc);
+                        }
+                        if let Some(ant) = acao.caminho_anterior.as_deref() {
+                            sup.registrar_remocao(bancada_id, ant);
+                        }
+                    }
+                    sup.registrar_escrita(bancada_id, &acao.caminho_relativo, &acao.sha256_total);
+                }
+            }
+            match crate::sync::arquivos::executar_acao_disco_arquivo_pos_commit(conn, dir, acao) {
+                Ok(Some(backup)) => {
+                    arquivos_conflito_salvos = arquivos_conflito_salvos.saturating_add(1);
+                    conflitos_salvos = conflitos_salvos.saturating_add(1);
+                    if let Some(bk_rel) = caminho_relativo_na_bancada(dir, &backup) {
+                        backups_conflito_salvos.push((
+                            acao.arquivo_uuid.clone(),
+                            acao.caminho_relativo.clone(),
+                            bk_rel,
+                        ));
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!(
+                        "[atelier-sync] aviso: reconciliação de disco pós-commit falhou para '{}' ('{}'): {e}",
+                        acao.arquivo_uuid, acao.caminho_relativo
+                    );
+                }
+            }
+        }
+    }
+
+    // 6. Filtra apenas UUIDs efetivamente ativos e ainda não-locais após o dedup pós-commit.
+    let mut arquivos_pendentes_final = Vec::new();
+    for uuid in arquivos_remotos_novos {
+        if let Ok(Some(arq)) = crate::sync::arquivos::buscar_por_uuid(conn, &uuid)
+            && arq.apagado_em.is_none()
+            && arq.estado_local != "local"
+        {
+            arquivos_pendentes_final.push(uuid);
+        }
+    }
+
     Ok(ResultadoAplicacaoLote {
         ate_seq,
         seqs_aplicados,
@@ -627,6 +841,10 @@ where
         conflitos_salvos,
         inbox_pendentes: inbox_pendentes.max(0) as u64,
         conversa_ids_afetados: conversa_ids_afetados.into_iter().collect(),
+        arquivos_remotos_novos: arquivos_pendentes_final,
+        arquivos_removidos: arquivos_removidos.into_iter().collect(),
+        arquivos_conflito_salvos,
+        backups_conflito_salvos,
     })
 }
 
@@ -926,6 +1144,61 @@ fn semear_conversa_eventos(
     Ok(geradas)
 }
 
+fn semear_sync_arquivos(
+    conn: &Connection,
+    dev: &DeviceLocal,
+    autor: &Autor,
+    bancada_dir: Option<&Path>,
+) -> ResRede<usize> {
+    let mut geradas = 0usize;
+    let mut ultimo_uuid = String::new();
+    loop {
+        let (n, novo_uuid) = executar_tx_imediata(conn, |tx| {
+            let uuids: Vec<String> = tx
+                .prepare(
+                    "SELECT a.arquivo_uuid
+                     FROM sync_arquivos a
+                     WHERE a.apagado_em IS NULL
+                       AND a.arquivo_uuid > ?1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM sync_ops o
+                           WHERE o.tabela = 'sync_arquivos'
+                             AND o.entidade_uuid = a.arquivo_uuid
+                             AND o.tipo_op = 'upsert'
+                       )
+                     ORDER BY a.arquivo_uuid ASC
+                     LIMIT ?2",
+                )?
+                .query_map(params![&ultimo_uuid, LOTE_SEMENTE_SYNC], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            let mut uu = ultimo_uuid.clone();
+            let mut cont = 0usize;
+            for uuid in uuids {
+                registrar_upsert(
+                    tx,
+                    "sync_arquivos",
+                    ChaveLocal::Uuid(uuid.clone()),
+                    None,
+                    None,
+                    dev,
+                    autor,
+                    bancada_dir,
+                )
+                .map_err(|e| ErroRede::Invalido(format!("bootstrap sync_arquivos ({uuid}): {e}")))?;
+                uu = uuid;
+                cont += 1;
+            }
+            Ok((cont, uu))
+        })?;
+        geradas += n;
+        ultimo_uuid = novo_uuid;
+        if (n as i64) < LOTE_SEMENTE_SYNC {
+            break;
+        }
+    }
+    Ok(geradas)
+}
+
 /// Garante uma única vez (`sync_meta.sync_bootstrap_feito = '1'`) que todas as entidades pré-existentes
 /// na bancada (ex.: propriedades/tipos/visões da migration ou dados criados antes da v0.5.0) que ainda
 /// não possuem `upsert` em `sync_ops` sejam registradas em ordem topológica para replicação completa.
@@ -972,6 +1245,9 @@ pub fn semear_sync_ops_iniciais(
 
     // 5. `conversa_tarefas`
     geradas += semear_tabela_por_id(conn, "conversa_tarefas", "", dev, &autor, bancada_dir)?;
+
+    // 6. `sync_arquivos` (manifesto de arquivos P1 ativos)
+    geradas += semear_sync_arquivos(conn, dev, &autor, bancada_dir)?;
 
     // Só marca como concluído após TODAS as tabelas terminarem com sucesso!
     executar_tx_imediata(conn, |tx| {

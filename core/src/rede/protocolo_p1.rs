@@ -512,9 +512,93 @@ pub fn selar_op_p1_retransmitida(
 ///    `AadObjeto` esperado e limite `LIMITE_DESCOMPRESSAO_OP`.
 /// 3. Valida consistência de `op_id`, `seq > 0`, `op.device_id == registro.device_id` e `objeto_tag`.
 /// 4. Verifica assinatura `Ed25519` com `verify_strict` sobre `bytes_para_assinar_op(...)`.
+/// Resultado detalhado de [`abrir_e_validar_op_p1_detalhada`], distinguindo ops plenamente
+/// autorizadas de ops **criptograficamente autênticas** (assinatura Ed25519, AAD, `objeto_tag`,
+/// `dono_id` e HLC já validados) mas proibidas exclusivamente por política de papel (A2).
+#[derive(Clone, Debug)]
+pub(crate) enum OpP1Validada {
+    Permitida {
+        op: SyncOp,
+        papel: PapelDispositivo,
+    },
+    ProibidaPorPapel {
+        op_id: String,
+        seq: i64,
+        papel: PapelDispositivo,
+        motivo: String,
+        dispositivo_ativo: bool,
+    },
+}
+
+fn validar_politica_papel_op_p1(papel: PapelDispositivo, op: &SyncOp) -> Result<(), String> {
+    // Blindagem de papel (C2 / A2):
+    // - `Librarian` é estritamente zero-knowledge e jamais pode emitir ops P1 de domínio;
+    // - `Companion` nunca pode emitir ops nas tabelas de conversa/tarefas e, em `sync_arquivos`,
+    //   só pode operar estritamente sob `itens/` (bloqueando `conversas/` e `aposentados/`).
+    match papel {
+        PapelDispositivo::Par => Ok(()),
+        PapelDispositivo::Librarian => Err(format!(
+            "dispositivo com papel 'librarian' não pode emitir operações P1 na tabela '{}'",
+            op.tabela
+        )),
+        PapelDispositivo::Companion => {
+            if matches!(
+                op.tabela.as_str(),
+                "conversas" | "conversa_tarefas" | "conversa_eventos"
+            ) {
+                return Err(format!(
+                    "dispositivo com papel 'companion' não pode sincronizar operações na tabela '{}'",
+                    op.tabela
+                ));
+            }
+            if op.tabela == "sync_arquivos" {
+                let eh_sob_itens = |cam: &str| {
+                    let low = cam.to_ascii_lowercase();
+                    low.starts_with("itens/")
+                        && cam.len() > "itens/".len()
+                        && !cam.contains('\\')
+                };
+                match op.tipo_op.as_str() {
+                    "upsert" => {
+                        let caminho_rel = op
+                            .payload
+                            .get("caminho_relativo")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if !eh_sob_itens(caminho_rel) {
+                            return Err(format!(
+                                "dispositivo com papel 'companion' só pode sincronizar 'sync_arquivos' sob 'itens/' (recebido '{caminho_rel}')"
+                            ));
+                        }
+                    }
+                    "tombstone" => {
+                        if let Some(caminho_rel) = op
+                            .payload
+                            .get("caminho_relativo")
+                            .and_then(|v| v.as_str())
+                            && !eh_sob_itens(caminho_rel)
+                        {
+                            return Err(format!(
+                                "tombstone de 'companion' em 'sync_arquivos' não pode apontar para fora de 'itens/' (recebido '{caminho_rel}')"
+                            ));
+                        }
+                    }
+                    outro => {
+                        return Err(format!(
+                            "tipo_op '{outro}' não autorizado para 'companion' em 'sync_arquivos'"
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 /// 5. Quando `op.autor.tipo == "humano"`, exige `op.autor.id == dono_id_esperado`.
 /// 6. Valida deriva de HLC remoto (`<= agora_ms + 5 min`).
-/// 7. Popula `op.assinatura = Some(op_cifrada.assinatura_ed25519)` para persistência e relay multi-hop.
+/// 7. Aplica política de papel (`Companion`/`Librarian`) após toda a verificação criptográfica.
+/// 8. Popula `op.assinatura = Some(op_cifrada.assinatura_ed25519)` para persistência e relay multi-hop.
 pub fn abrir_e_validar_op_p1<'a, F>(
     bancada_id: &str,
     op_cifrada: &OpCifradaP1,
@@ -523,6 +607,33 @@ pub fn abrir_e_validar_op_p1<'a, F>(
     dono_id_esperado: &str,
     agora_ms: i64,
 ) -> ResRede<SyncOp>
+where
+    F: Fn(u32) -> Option<&'a ChaveSimetrica>,
+{
+    match abrir_e_validar_op_p1_detalhada(
+        bancada_id,
+        op_cifrada,
+        obter_chave_versao,
+        estado_confianca,
+        dono_id_esperado,
+        agora_ms,
+    )? {
+        OpP1Validada::Permitida { op, .. } => Ok(op),
+        OpP1Validada::ProibidaPorPapel { motivo, .. } => Err(ErroRede::NaoAutorizado(motivo)),
+    }
+}
+
+/// Variante interna usada pelo receptor de lotes P1 (`sync_p1`) para distinguir fraude/erro
+/// criptográfico (`Err`, que aborta o lote inteiro) de uma op isolada autêntica mas proibida
+/// por política de papel de dispositivo ativo (`Ok(OpP1Validada::ProibidaPorPapel)`).
+pub(crate) fn abrir_e_validar_op_p1_detalhada<'a, F>(
+    bancada_id: &str,
+    op_cifrada: &OpCifradaP1,
+    obter_chave_versao: F,
+    estado_confianca: &EstadoConfianca,
+    dono_id_esperado: &str,
+    agora_ms: i64,
+) -> ResRede<OpP1Validada>
 where
     F: Fn(u32) -> Option<&'a ChaveSimetrica>,
 {
@@ -613,24 +724,8 @@ where
         ));
     }
 
-    // 3b. Blindagem de papel (C2): Companion e Librarian jamais podem emitir ops P1
-    //     nas tabelas de conversa/tarefas (Companion interage com conversas apenas via RPC controlado).
-    if matches!(
-        registro.papel,
-        PapelDispositivo::Companion | PapelDispositivo::Librarian
-    ) && matches!(
-        op.tabela.as_str(),
-        "conversas" | "conversa_tarefas" | "conversa_eventos"
-    )
-    {
-        return Err(ErroRede::NaoAutorizado(format!(
-            "dispositivo com papel '{}' não pode sincronizar operações na tabela '{}'",
-            registro.papel.as_str(),
-            op.tabela
-        )));
-    }
-
-    // 4. Assinatura Ed25519 estrita sobre o domínio canônico independente de nó.
+    // 4. Assinatura Ed25519 estrita sobre o domínio canônico independente de nó
+    //    (SEMPRE validada ANTES da política de papel para jamais mascarar fraude/forja como A2!).
     let msg_assinar = bytes_para_assinar_op(bancada_id, &op, &op_cifrada.device_pub)?;
     verificar_assinatura_estrita(
         &op_cifrada.device_pub,
@@ -661,10 +756,24 @@ where
         )));
     }
 
-    // 7. Preserva a assinatura original de A para persistência em `sync_ops.assinatura` e relay multi-hop.
+    // 7. Blindagem de papel (C2 / A2): somente após todas as provas criptográficas e de identidade.
+    if let Err(motivo) = validar_politica_papel_op_p1(registro.papel, &op) {
+        return Ok(OpP1Validada::ProibidaPorPapel {
+            op_id: op.op_id,
+            seq: op.seq,
+            papel: registro.papel,
+            motivo,
+            dispositivo_ativo: registro.status == EstadoDispositivo::Ativo,
+        });
+    }
+
+    // 8. Preserva a assinatura original de A para persistência em `sync_ops.assinatura` e relay multi-hop.
     op.assinatura = Some(op_cifrada.assinatura_ed25519.clone());
 
-    Ok(op)
+    Ok(OpP1Validada::Permitida {
+        op,
+        papel: registro.papel,
+    })
 }
 
 // ---------- Cifra e assinatura de PayloadCatalogoSync ----------
@@ -2330,5 +2439,245 @@ mod testes {
             matches!(err_ev, ErroRede::NaoAutorizado(_)),
             "op P1 de Companion em conversa_eventos deve ser rejeitada com NaoAutorizado, veio: {err_ev:?}"
         );
+    }
+
+    #[test]
+    fn blindagem_papel_sync_arquivos_librarian_e_companion() {
+        let mut cen = montar_cenario_rede();
+        let lib_sk = signing_key_de(92);
+        let lib_pub = lib_sk.verifying_key().to_bytes();
+        let comp_sk = signing_key_de(93);
+        let comp_pub = comp_sk.verifying_key().to_bytes();
+
+        // Delega Librarian e Companion ativos no log assinado
+        let ultimo = cen.eventos.last().unwrap().clone();
+        let mut p_lib = payload_delegar("dev-librarian-1", "Librarian NAS", false);
+        p_lib.papel = PapelDispositivo::Librarian;
+        p_lib.capacidades = vec![];
+        p_lib.os = "linux".into();
+        let ev_lib = EventoLogDispositivos::criar_delegar(
+            ultimo.seq + 1,
+            ultimo.hash,
+            lib_pub,
+            &p_lib,
+            "2026-12-18T10:07:00Z",
+            &cen.dev_a,
+        )
+        .unwrap();
+        let mut p_comp = payload_delegar("dev-companion-2", "Android Companion", false);
+        p_comp.papel = PapelDispositivo::Companion;
+        p_comp.capacidades = vec!["assinar".into()];
+        p_comp.os = "android".into();
+        let ev_comp = EventoLogDispositivos::criar_delegar(
+            ev_lib.seq + 1,
+            ev_lib.hash,
+            comp_pub,
+            &p_comp,
+            "2026-12-18T10:07:01Z",
+            &cen.dev_a,
+        )
+        .unwrap();
+        cen.eventos.push(ev_lib);
+        cen.eventos.push(ev_comp);
+        cen.estado = reconstruir_estado(&cen.raiz.verifying_key().to_bytes(), &cen.eventos).unwrap();
+
+        let k_bancada = ChaveSimetrica::de_bytes([0x44; 32]);
+        let autor = Autor {
+            tipo: "humano".into(),
+            id: DONO_ID.into(),
+            handle: "@paulo".into(),
+            tag: "2222".into(),
+        };
+
+        // 1. Librarian tentando emitir op em sync_arquivos (mesmo em itens/) → NaoAutorizado
+        let op_lib = SyncOp {
+            seq: 1,
+            op_id: "op-lib-arq-1".into(),
+            device_id: "dev-librarian-1".into(),
+            hlc: Hlc {
+                wall_ms: AGORA_MS as u64 - 1_000,
+                logical: 0,
+                device_id: "dev-librarian-1".into(),
+            }
+            .to_string(),
+            tabela: "sync_arquivos".into(),
+            entidade_uuid: "arq-uuid-1".into(),
+            objeto_tag: vec![],
+            tipo_op: "upsert".into(),
+            contexto_causal: json!({}),
+            payload: json!({
+                "arquivo_uuid": "arq-uuid-1",
+                "caminho_relativo": "itens/p/doc.md",
+                "tamanho_bytes": 0,
+                "sha256_total": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "chunks": [],
+                "executavel": false
+            }),
+            autor: autor.clone(),
+            assinatura: None,
+            origem: "local".into(),
+            criado_em: "2026-12-18T10:09:59Z".into(),
+        };
+        let sel_lib = selar_op_p1("banc-1", &op_lib, &k_bancada, 1, &lib_sk).unwrap();
+        let err_lib = abrir_e_validar_op_p1(
+            "banc-1",
+            &sel_lib,
+            |v| (v == 1).then_some(&k_bancada),
+            &cen.estado,
+            DONO_ID,
+            AGORA_MS,
+        )
+        .unwrap_err();
+        assert!(matches!(err_lib, ErroRede::NaoAutorizado(_)), "{err_lib:?}");
+
+        // 2. Companion tentando emitir op em sync_arquivos sob `conversas/` → NaoAutorizado
+        let op_comp_conv = SyncOp {
+            seq: 1,
+            op_id: "op-comp-arq-conv".into(),
+            device_id: "dev-companion-2".into(),
+            hlc: Hlc {
+                wall_ms: AGORA_MS as u64 - 900,
+                logical: 0,
+                device_id: "dev-companion-2".into(),
+            }
+            .to_string(),
+            tabela: "sync_arquivos".into(),
+            entidade_uuid: "arq-uuid-2".into(),
+            objeto_tag: vec![],
+            tipo_op: "upsert".into(),
+            contexto_causal: json!({}),
+            payload: json!({
+                "arquivo_uuid": "arq-uuid-2",
+                "caminho_relativo": "conversas/conv-1/anexos/injetado.txt",
+                "tamanho_bytes": 0,
+                "sha256_total": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "chunks": [],
+                "executavel": false
+            }),
+            autor: autor.clone(),
+            assinatura: None,
+            origem: "local".into(),
+            criado_em: "2026-12-18T10:09:59Z".into(),
+        };
+        let sel_comp_conv = selar_op_p1("banc-1", &op_comp_conv, &k_bancada, 1, &comp_sk).unwrap();
+        let err_comp_conv = abrir_e_validar_op_p1(
+            "banc-1",
+            &sel_comp_conv,
+            |v| (v == 1).then_some(&k_bancada),
+            &cen.estado,
+            DONO_ID,
+            AGORA_MS,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_comp_conv, ErroRede::NaoAutorizado(_)),
+            "{err_comp_conv:?}"
+        );
+
+        // 2b. Companion com upsert fora de `itens/` (conversas, CONVERSAS, aposentados, itens/ vazio) → NaoAutorizado
+        for cam_proibido in [
+            "CONVERSAS/conv-1/anexos/injetado.txt",
+            "Conversas\\conv-1\\anexos\\injetado.txt",
+            "CONVERSAS",
+            "aposentados/proj.zip",
+            "APOSENTADOS/proj.zip",
+            "itens/",
+        ] {
+            let mut op_upper = op_comp_conv.clone();
+            op_upper.op_id = format!("op-comp-upper-{cam_proibido}");
+            op_upper.payload["caminho_relativo"] = json!(cam_proibido);
+            let sel_upper = selar_op_p1("banc-1", &op_upper, &k_bancada, 1, &comp_sk).unwrap();
+            let err_upper = abrir_e_validar_op_p1(
+                "banc-1",
+                &sel_upper,
+                |v| (v == 1).then_some(&k_bancada),
+                &cen.estado,
+                DONO_ID,
+                AGORA_MS,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err_upper, ErroRede::NaoAutorizado(_)),
+                "caminho '{cam_proibido}' deveria ser rejeitado com NaoAutorizado, veio: {err_upper:?}"
+            );
+        }
+
+        // 2c. Companion emitindo tombstone em sync_arquivos com caminho_relativo explícito fora de `itens/` → NaoAutorizado
+        for (nome_caso, payload_tomb) in [
+            (
+                "caminho_conversas",
+                json!({ "apagado_em": "2026-12-18T10:10:00Z", "caminho_relativo": "conversas/conv-1/a.txt" }),
+            ),
+            (
+                "caminho_aposentados",
+                json!({ "apagado_em": "2026-12-18T10:10:00Z", "caminho_relativo": "aposentados/x.zip" }),
+            ),
+            (
+                "caminho_itens_vazio",
+                json!({ "apagado_em": "2026-12-18T10:10:00Z", "caminho_relativo": "itens/" }),
+            ),
+        ] {
+            let mut op_tomb = op_comp_conv.clone();
+            op_tomb.seq = 3;
+            op_tomb.op_id = format!("op-comp-tomb-{nome_caso}");
+            op_tomb.tipo_op = "tombstone".into();
+            op_tomb.payload = payload_tomb;
+            let sel_tomb = selar_op_p1("banc-1", &op_tomb, &k_bancada, 1, &comp_sk).unwrap();
+            let err_tomb = abrir_e_validar_op_p1(
+                "banc-1",
+                &sel_tomb,
+                |v| (v == 1).then_some(&k_bancada),
+                &cen.estado,
+                DONO_ID,
+                AGORA_MS,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err_tomb, ErroRede::NaoAutorizado(_)),
+                "tombstone '{nome_caso}' de Companion deveria ser rejeitado com NaoAutorizado, veio: {err_tomb:?}"
+            );
+        }
+
+        // 2d. A2: Companion emitindo tombstone real (SEM caminho_relativo, como `registrar_tombstone` produz)
+        //     passa na camada de protocolo P1 para ser validado contra o banco local no aplicador!
+        let mut op_tomb_real = op_comp_conv.clone();
+        op_tomb_real.seq = 4;
+        op_tomb_real.op_id = "op-comp-tomb-real-sem-caminho".into();
+        op_tomb_real.tipo_op = "tombstone".into();
+        op_tomb_real.payload = json!({
+            "apagado_em": "2026-12-18T10:10:00Z",
+            "epoca": 1
+        });
+        let sel_tomb_real = selar_op_p1("banc-1", &op_tomb_real, &k_bancada, 1, &comp_sk).unwrap();
+        assert!(
+            abrir_e_validar_op_p1(
+                "banc-1",
+                &sel_tomb_real,
+                |v| (v == 1).then_some(&k_bancada),
+                &cen.estado,
+                DONO_ID,
+                AGORA_MS,
+            )
+            .is_ok(),
+            "tombstone legítimo de Companion sem caminho_relativo deve passar para validação no aplicador"
+        );
+
+        // 3. Companion emitindo op em sync_arquivos fora de `conversas/` (ex.: `itens/`) é aceito na camada de papel
+        let mut op_comp_item = op_comp_conv.clone();
+        op_comp_item.seq = 2;
+        op_comp_item.op_id = "op-comp-arq-item".into();
+        op_comp_item.entidade_uuid = "arq-uuid-3".into();
+        op_comp_item.payload["arquivo_uuid"] = json!("arq-uuid-3");
+        op_comp_item.payload["caminho_relativo"] = json!("itens/p/foto.png");
+        let sel_comp_item = selar_op_p1("banc-1", &op_comp_item, &k_bancada, 1, &comp_sk).unwrap();
+        assert!(abrir_e_validar_op_p1(
+            "banc-1",
+            &sel_comp_item,
+            |v| (v == 1).then_some(&k_bancada),
+            &cen.estado,
+            DONO_ID,
+            AGORA_MS,
+        )
+        .is_ok());
     }
 }

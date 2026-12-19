@@ -359,6 +359,22 @@ pub fn registrar_retomada_pendente(
     }
 }
 
+/// Lista os caminhos relativos de arquivos ainda não-locais (`remoto`/`baixando`) sob
+/// `conversas/<conversa_uuid>/` no manifesto `sync_arquivos` para o contexto de retomada (§6.4).
+pub fn arquivos_em_download_da_conversa(conn: &Connection, conversa_uuid: &str) -> Vec<String> {
+    let u = conversa_uuid.trim();
+    if u.is_empty() {
+        return Vec::new();
+    }
+    let prefixo = format!("conversas/{u}");
+    crate::sync::arquivos::listar_ativos_sob_prefixo(conn, &prefixo)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| a.estado_local != "local")
+        .map(|a| a.caminho_relativo)
+        .collect()
+}
+
 fn tem_retomada_pendente(bancada: &str, id: i64) -> bool {
     RETOMADAS_PENDENTES
         .lock()
@@ -2706,15 +2722,22 @@ impl Ator {
             let os_atual = crate::sync::identidade::os_normalizado();
             let (ultimo_os_linha, cwd_linha) = self.q(|q| (q.linha.ultimo_os.clone(), q.linha.cwd.clone().unwrap_or_default()));
             let retomada = consumir_retomada_pendente(&self.bancada, self.id);
+            let arquivos_pendentes_db = arquivos_em_download_da_conversa(&self.conn, &self.uuid);
             let contexto_retomada = match retomada {
                 Some(ret) => {
                     let cwd_local = ret.cwd_local.unwrap_or(cwd_linha);
+                    let mut pendentes = ret.arquivos_em_download;
+                    for cam in arquivos_pendentes_db {
+                        if !pendentes.contains(&cam) {
+                            pendentes.push(cam);
+                        }
+                    }
                     Some(cross_os::montar_contexto_retomada_cross_os(
                         &ret.ultimo_os_anterior,
                         os_atual,
                         &shell_atual(),
                         &cwd_local,
-                        &ret.arquivos_em_download,
+                        &pendentes,
                     ))
                 }
                 None if !ultimo_os_linha.trim().is_empty()
@@ -2725,7 +2748,7 @@ impl Ator {
                         os_atual,
                         &shell_atual(),
                         &cwd_linha,
-                        &[],
+                        &arquivos_pendentes_db,
                     ))
                 }
                 None => None,
@@ -3793,26 +3816,34 @@ pub async fn apagar(State(b): State<Banco>, Path(id): Path<i64>) -> R {
 /// chamada de ferramenta. `evento` é a posição na conversa; `ferramenta`, o id dela (a posição muda ao voltar atrás).
 pub async fn texto(State(b): State<Banco>, Path(id): Path<i64>, Query(q): Query<HashMap<String, String>>) -> Result<String, Erro> {
     let banc = bancada_de(&b)?.caminho;
+    let banc_p0 = banc.clone();
     let campo = match q.get("campo").map(String::as_str) {
         Some(c @ ("entrada" | "saida")) => c.to_string(),
         _ => return Err(Erro::Invalido("informe campo=entrada ou saida".into())),
     };
     let ferramenta = q.get("ferramenta").cloned().unwrap_or_default();
     let evento = q.get("evento").and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
-    bloqueando(move || {
-        let eventos = orquestra::eventos_da_tarefa(&banc, &conexao(&banc)?, id);
+    let (res, conv_uuid) = bloqueando(move || {
+        let c = conexao(&banc)?;
+        let uuid = banco::uuid_da_conversa(&c, id).ok();
+        let eventos = orquestra::eventos_da_tarefa(&banc, &c, id);
         let serve = |e: &&Value| e["tipo"] == "ferramenta" && e["id"] == ferramenta.as_str();
         let e = eventos.get(evento).filter(serve).or_else(|| eventos.iter().rev().find(serve))
             .ok_or(Erro::NaoEncontrado("essa chamada de ferramenta".into()))?;
-        match e[format!("{campo}_arquivo")].as_str() {
+        let txt = match e[format!("{campo}_arquivo")].as_str() {
             Some(p) => {
                 let p = crate::explorador::dentro(&PathBuf::from(&banc).join("conversas"), std::path::Path::new(p))?;
-                std::fs::read_to_string(p).map_err(|x| Erro::Invalido(format!("não li o texto guardado: {x}")))
+                std::fs::read_to_string(p).map_err(|x| Erro::Invalido(format!("não li o texto guardado: {x}")))?
             }
-            None => Ok(e[campo.as_str()].as_str().unwrap_or("").to_string()),
-        }
+            None => e[campo.as_str()].as_str().unwrap_or("").to_string(),
+        };
+        Ok((txt, uuid))
     })
-    .await
+    .await?;
+    if let Some(uuid) = conv_uuid {
+        crate::api::priorizar_pasta_p0_em_background(&b, &banc_p0, &format!("conversas/{uuid}"));
+    }
+    Ok(res)
 }
 
 /// `POST /api/conversas/{id}/anexo?ext=txt`: grava um texto colado grande em
@@ -3999,11 +4030,16 @@ pub async fn ramo(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Val
 
 pub async fn markdown(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     let banc = bancada_de(&b)?;
-    let (l, ev) = bloqueando(move || {
+    let banc_p0 = banc.caminho.clone();
+    let (l, ev, conv_uuid) = bloqueando(move || {
         let c = conexao(&banc.caminho)?;
-        Ok((banco::ler(&c, id)?, banco::eventos(&c, id)?))
+        let uuid = banco::uuid_da_conversa(&c, id).ok();
+        Ok((banco::ler(&c, id)?, banco::eventos(&c, id)?, uuid))
     })
     .await?;
+    if let Some(uuid) = conv_uuid {
+        crate::api::priorizar_pasta_p0_em_background(&b, &banc_p0, &format!("conversas/{uuid}"));
+    }
     Ok(Json(json!({ "titulo": l.titulo, "markdown": format!("# {}\n{}", if l.titulo.is_empty() { "Conversa" } else { &l.titulo }, transcricao(&ev)) })))
 }
 
@@ -4281,6 +4317,21 @@ pub async fn ws(State(b): State<Banco>, Path(id): Path<i64>, headers: HeaderMap,
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
+    {
+        let b_p0 = b.clone();
+        let cam_p0 = banc.caminho.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Ok(c) = conexao(&cam_p0)
+                && let Ok(uuid) = banco::uuid_da_conversa(&c, id)
+            {
+                crate::api::priorizar_pasta_p0_em_background(
+                    &b_p0,
+                    &cam_p0,
+                    &format!("conversas/{uuid}"),
+                );
+            }
+        });
+    }
     // um anexo colado vai inteiro num quadro só (o padrão do quadro é 16 MB)
     ws.max_message_size(64 << 20).max_frame_size(64 << 20).on_upgrade(move |s| ligar(s, viva))
 }
@@ -4545,6 +4596,40 @@ mod testes_historia {
         assert!(retomada.contains("<contexto_retomada>"));
         assert!(retomada.contains("linux → windows"));
         assert!(retomada.contains("localhost:porta"));
+    }
+
+    #[test]
+    fn arquivos_em_download_da_conversa_le_sync_arquivos_remotos_e_baixando() {
+        let conn = crate::db::abrir_em_memoria();
+        let sha = "a".repeat(64);
+        let chunks = format!(
+            "[{{\"indice\":0,\"blake3\":\"{}\",\"tamanho\":10}}]",
+            "b".repeat(64)
+        );
+        conn.execute(
+            "INSERT INTO sync_arquivos \
+             (arquivo_uuid, caminho_relativo, tamanho_bytes, sha256_total, chunks_json, executavel, \
+              hlc, device_id, apagado_em, estado_local, staging_baixados) \
+             VALUES \
+               ('u-1', 'conversas/conv-uuid-1/anexos/a.png', 10, ?1, ?2, 0, 'h1', 'd1', NULL, 'remoto', 0), \
+               ('u-2', 'conversas/conv-uuid-1/anexos/b.pdf', 10, ?1, ?2, 0, 'h2', 'd1', NULL, 'baixando', 0), \
+               ('u-3', 'conversas/conv-uuid-1/anexos/c.txt', 10, ?1, ?2, 0, 'h3', 'd1', NULL, 'local', 1), \
+               ('u-4', 'conversas/conv-uuid-1/anexos/apag.txt', 10, ?1, ?2, 0, 'h4', 'd1', '2026-12-19T00:00:00Z', 'remoto', 0), \
+               ('u-5', 'conversas/conv-uuid-2/anexos/outra.txt', 10, ?1, ?2, 0, 'h5', 'd1', NULL, 'remoto', 0), \
+               ('u-6', 'itens/proj/doc.md', 10, ?1, ?2, 0, 'h6', 'd1', NULL, 'remoto', 0)",
+            rusqlite::params![sha, chunks],
+        )
+        .unwrap();
+
+        let pendentes = super::arquivos_em_download_da_conversa(&conn, "conv-uuid-1");
+        assert_eq!(
+            pendentes,
+            vec![
+                "conversas/conv-uuid-1/anexos/a.png".to_string(),
+                "conversas/conv-uuid-1/anexos/b.pdf".to_string(),
+            ]
+        );
+        assert!(super::arquivos_em_download_da_conversa(&conn, "").is_empty());
     }
 
     #[test]

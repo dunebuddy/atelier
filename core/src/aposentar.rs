@@ -41,6 +41,28 @@ pub fn zip_de(bancada: &Path, pasta: &Path) -> PathBuf {
     bancada.join(PASTA).join(format!("{nome}.zip"))
 }
 
+/// Retorna `(caminho_abs_zip, caminho_rel_zip)` se o documento tem pasta dentro da bancada.
+pub fn zip_relativo_do_item(conn: &Connection, bancada: &Path, id: i64) -> Res<Option<(PathBuf, String)>> {
+    let Some(pasta) = pasta_do_item(conn, bancada, id)? else {
+        return Ok(None);
+    };
+    let zip = zip_de(bancada, &pasta);
+    let nome = zip
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if nome.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((zip, format!("{PASTA}/{nome}"))))
+}
+
+fn eh_pasta_interna_sync(nome: &std::ffi::OsStr) -> bool {
+    let low = nome.to_string_lossy().to_ascii_lowercase();
+    low == crate::sync::arquivos::PASTA_VERSOES_CONFLITO
+        || low == crate::sync::arquivos::PASTA_STAGING_LOCAL
+}
+
 /// Todos os arquivos (sem seguir atalhos/links), com o caminho relativo em `/`.
 fn arquivos(raiz: &Path) -> Vec<(PathBuf, String, u64)> {
     let mut out = vec![];
@@ -50,6 +72,9 @@ fn arquivos(raiz: &Path) -> Vec<(PathBuf, String, u64)> {
         for e in entradas.flatten() {
             let Ok(tipo) = e.file_type() else { continue };
             if tipo.is_symlink() {
+                continue;
+            }
+            if eh_pasta_interna_sync(&e.file_name()) {
                 continue;
             }
             let p = e.path();
@@ -77,6 +102,9 @@ fn subpastas(raiz: &Path) -> Vec<String> {
     while let Some(d) = pilha.pop() {
         let Ok(entradas) = std::fs::read_dir(&d) else { continue };
         for e in entradas.flatten() {
+            if eh_pasta_interna_sync(&e.file_name()) {
+                continue;
+            }
             if e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) {
                 let p = e.path();
                 out.push(p.strip_prefix(raiz).unwrap_or(&p).to_string_lossy().replace('\\', "/"));
@@ -374,6 +402,34 @@ mod testes {
         if r.is_err() {
             assert!(pasta.is_dir());
             assert!(!zip_de(b, &pasta).exists());
+        }
+    }
+
+    #[test]
+    fn ignora_atelier_versoes_e_staging_na_analise_e_no_zip() {
+        let (c, t, id, pasta) = banco_com_pasta();
+        let b = t.0.as_path();
+        std::fs::create_dir_all(pasta.join(".atelier-versoes")).unwrap();
+        std::fs::create_dir_all(pasta.join(".atelier-staging")).unwrap();
+        std::fs::write(pasta.join(".atelier-versoes/grande.bin"), vec![1u8; (GRANDE + 10) as usize]).unwrap();
+        std::fs::write(pasta.join(".atelier-staging/parcial.bin"), vec![2u8; (GRANDE + 10) as usize]).unwrap();
+        std::fs::write(pasta.join("artefatos/normal.md"), "ok").unwrap();
+        let esperados = arquivos(&pasta).len();
+        assert!(esperados >= 1);
+
+        let a = analisar(&c, b, id).unwrap();
+        assert_eq!(a["grandes"].as_array().unwrap().len(), 0, "{a}");
+        assert_eq!(a["arquivos"], esperados, "{a}");
+
+        let r = aposentar(&c, b, id, &[], "Paulo").unwrap();
+        assert_eq!(r["aposentada"], true, "{r}");
+        assert_eq!(r["arquivos"], esperados, "{r}");
+
+        let z = zip::ZipArchive::new(File::open(zip_de(b, &pasta)).unwrap()).unwrap();
+        for i in 0..z.len() {
+            let nome = z.name_for_index(i).unwrap_or("");
+            assert!(!nome.contains(".atelier-versoes"), "vazou {nome}");
+            assert!(!nome.contains(".atelier-staging"), "vazou {nome}");
         }
     }
 }

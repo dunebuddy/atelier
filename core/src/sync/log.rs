@@ -15,14 +15,16 @@ use serde_json::{Map, Value, json};
 use std::path::Path;
 use uuid::Uuid;
 
-/// Identificador local de uma linha em uma das 12 tabelas de domínio.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Identificador local de uma linha em uma das 13 tabelas sincronizáveis.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChaveLocal {
     /// Tabelas com chave primária `id INTEGER`.
     Id(i64),
     /// Tabelas com chave primária composta: `tipo_propriedades(tipo_id, propriedade_id)`
     /// ou `conversa_eventos(conversa_id, seq)`.
     Par(i64, i64),
+    /// Tabelas com chave primária textual UUID (`sync_arquivos.arquivo_uuid`).
+    Uuid(String),
 }
 
 impl From<i64> for ChaveLocal {
@@ -37,21 +39,45 @@ impl From<(i64, i64)> for ChaveLocal {
     }
 }
 
+impl From<String> for ChaveLocal {
+    fn from(uuid: String) -> Self {
+        ChaveLocal::Uuid(uuid)
+    }
+}
+
+impl From<&str> for ChaveLocal {
+    fn from(uuid: &str) -> Self {
+        ChaveLocal::Uuid(uuid.to_string())
+    }
+}
+
 impl ChaveLocal {
-    fn exigir_id(self, tabela: &str) -> ResTrad<i64> {
+    fn exigir_id(&self, tabela: &str) -> ResTrad<i64> {
         match self {
-            ChaveLocal::Id(id) => Ok(id),
-            ChaveLocal::Par(..) => Err(ErroTraducao::Invalido(format!(
+            ChaveLocal::Id(id) => Ok(*id),
+            ChaveLocal::Par(..) | ChaveLocal::Uuid(_) => Err(ErroTraducao::Invalido(format!(
                 "tabela {tabela} exige ChaveLocal::Id"
             ))),
         }
     }
 
-    fn exigir_par(self, tabela: &str) -> ResTrad<(i64, i64)> {
+    fn exigir_par(&self, tabela: &str) -> ResTrad<(i64, i64)> {
         match self {
-            ChaveLocal::Par(a, b) => Ok((a, b)),
-            ChaveLocal::Id(_) => Err(ErroTraducao::Invalido(format!(
+            ChaveLocal::Par(a, b) => Ok((*a, *b)),
+            ChaveLocal::Id(_) | ChaveLocal::Uuid(_) => Err(ErroTraducao::Invalido(format!(
                 "tabela {tabela} exige ChaveLocal::Par"
+            ))),
+        }
+    }
+
+    fn exigir_uuid(&self, tabela: &str) -> ResTrad<&str> {
+        match self {
+            ChaveLocal::Uuid(u) if !u.trim().is_empty() => Ok(u.as_str()),
+            ChaveLocal::Uuid(_) => Err(ErroTraducao::Invalido(format!(
+                "tabela {tabela} exige ChaveLocal::Uuid não vazio"
+            ))),
+            ChaveLocal::Id(_) | ChaveLocal::Par(..) => Err(ErroTraducao::Invalido(format!(
+                "tabela {tabela} exige ChaveLocal::Uuid"
             ))),
         }
     }
@@ -842,6 +868,51 @@ pub fn serializar_entidade(
             Ok((uuid, payload))
         }
 
+        "sync_arquivos" => {
+            let uuid = chave_local.exigir_uuid(tabela)?;
+            // Colunas estritamente locais (`ultimo_sha256_sincronizado`, `estado_local`, `staging_baixados`)
+            // NUNCA são selecionadas nem exportadas no payload P1.
+            let row = conn
+                .query_row(
+                    "SELECT arquivo_uuid, caminho_relativo, tamanho_bytes, sha256_total, \
+                            chunks_json, executavel, modificado_em, hlc, device_id, apagado_em \
+                     FROM sync_arquivos WHERE arquivo_uuid = ?1",
+                    [uuid],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, i64>(5)? != 0,
+                            r.get::<_, Option<String>>(6)?,
+                            r.get::<_, String>(7)?,
+                            r.get::<_, String>(8)?,
+                            r.get::<_, Option<String>>(9)?,
+                        ))
+                    },
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    ErroTraducao::Banco(Erro::NaoEncontrado(format!("sync_arquivos uuid={uuid}")))
+                })?;
+            let chunks = parse_json(&row.4, json!([]));
+            let payload = json!({
+                "arquivo_uuid": row.0,
+                "caminho_relativo": row.1,
+                "tamanho_bytes": row.2,
+                "sha256_total": row.3,
+                "chunks": chunks,
+                "executavel": row.5,
+                "modificado_em": row.6,
+                "hlc": row.7,
+                "device_id": row.8,
+                "apagado_em": row.9,
+            });
+            Ok((row.0, payload))
+        }
+
         outra => Err(ErroTraducao::Invalido(format!(
             "tabela não suportada na serialização Row-State: {outra}"
         ))),
@@ -890,8 +961,9 @@ pub fn atualizar_props_hlc_diff(
 fn garantir_metadados_linha(
     conn: &Connection,
     tabela: &str,
-    chave_local: ChaveLocal,
+    chave_local: &ChaveLocal,
     novo_hlc: &str,
+    device_id: &str,
     autor_str: &str,
 ) -> Res<()> {
     let tem_autor_json = matches!(
@@ -917,6 +989,13 @@ fn garantir_metadados_linha(
                      autor_json = CASE WHEN autor_json = '' OR autor_json = '{}' THEN ?3 ELSE autor_json END \
                  WHERE conversa_id = ?4 AND seq = ?5",
                 params![novo_hlc, novo_uuid, autor_str, cid, seq],
+            )?;
+        }
+        "sync_arquivos" => {
+            let uuid = chave_local.exigir_uuid(tabela).map_err(Erro::from)?;
+            conn.execute(
+                "UPDATE sync_arquivos SET hlc = ?1, device_id = ?2 WHERE arquivo_uuid = ?3",
+                params![novo_hlc, device_id, uuid],
             )?;
         }
         "tipos" | "propriedades" | "modelos" | "itens" | "notas" | "visoes" | "versoes"
@@ -1024,7 +1103,7 @@ pub fn registrar_upsert(
     let autor_str = serde_json::to_string(autor)
         .map_err(|e| Erro::Invalido(format!("erro ao serializar autor: {e}")))?;
 
-    garantir_metadados_linha(conn, tabela, chave_local, &hlc, &autor_str)?;
+    garantir_metadados_linha(conn, tabela, &chave_local, &hlc, &device.device_id, &autor_str)?;
 
     let (entidade_uuid, payload) =
         serializar_entidade(conn, tabela, chave_local, bancada_dir).map_err(Erro::from)?;
@@ -1438,11 +1517,13 @@ mod testes {
              INSERT INTO conversa_eventos (conversa_id, seq, tipo, dados, hora)
                VALUES (10, 1, 'usuario', '{\"texto\":\"oi\"}', '2026-01-01');
              INSERT INTO conversa_tarefas (id, pai_id, conversa_id, titulo, pedido, agente, modelo, pasta, criada_em)
-               VALUES (10, 10, 10, 'Tar 10', 'ped', 'codex', 'o3', '/tmp/bancada-12/itens/1234567', '2026-01-01');",
+               VALUES (10, 10, 10, 'Tar 10', 'ped', 'codex', 'o3', '/tmp/bancada-12/itens/1234567', '2026-01-01');
+             INSERT INTO sync_arquivos (arquivo_uuid, caminho_relativo, tamanho_bytes, sha256_total, chunks_json, executavel, hlc, device_id, modificado_em, ultimo_sha256_sincronizado, estado_local, staging_baixados)
+               VALUES ('uuid-arq-10', 'itens/1234567/leia.md', 4, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '[{\"indice\":0,\"blake3\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tamanho\":4}]', 1, '', 'dev-log-1', '2026-01-01T00:00:00Z', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'local', 1);",
         )
         .unwrap();
 
-        let casos: &[(&str, ChaveLocal)] = &[
+        let casos: Vec<(&str, ChaveLocal)> = vec![
             ("tipos", 1.into()),
             ("propriedades", 1.into()),
             ("tipo_propriedades", (1, 1).into()),
@@ -1455,14 +1536,24 @@ mod testes {
             ("conversas", 10.into()),
             ("conversa_eventos", (10, 1).into()),
             ("conversa_tarefas", 10.into()),
+            ("sync_arquivos", ChaveLocal::Uuid("uuid-arq-10".into())),
         ];
 
-        for &(tabela, chave) in casos {
+        for (tabela, chave) in casos {
             let op = registrar_upsert(&conn, tabela, chave, None, None, &dev, &autor, Some(bancada))
                 .unwrap_or_else(|e| panic!("falha ao serializar/registrar {tabela}: {e}"));
             assert_eq!(op.tabela, tabela);
             assert!(!op.entidade_uuid.is_empty());
             assert!(op.payload.is_object());
+            if tabela == "sync_arquivos" {
+                assert_eq!(op.payload["arquivo_uuid"], json!("uuid-arq-10"));
+                assert_eq!(op.payload["caminho_relativo"], json!("itens/1234567/leia.md"));
+                assert_eq!(op.payload["executavel"], json!(true));
+                assert!(op.payload["chunks"].is_array());
+                assert!(op.payload.get("ultimo_sha256_sincronizado").is_none());
+                assert!(op.payload.get("estado_local").is_none());
+                assert!(op.payload.get("staging_baixados").is_none());
+            }
         }
     }
 }

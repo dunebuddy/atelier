@@ -52,6 +52,13 @@ export interface PedidoTela {
   conversa_uuid_alvo?: string;
   mandatario_geracao?: number;
   dados?: Record<string, unknown>;
+  arquivo_uuid?: string;
+  caminho_relativo?: string;
+  caminho_backup?: string | null;
+  bytes_baixados?: number;
+  tamanho_bytes?: number;
+  progresso_pct?: number;
+  direcao?: "down" | "up";
 }
 
 

@@ -8,7 +8,7 @@ import { notificar } from "./notificacoes";
 import { anotar } from "./telemetria";
 import { atender, deveAvisar, EstadoAgente, filaDeEspera, marcarAgente, sessaoEmFoco, verSessoes } from "./agentes";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, BASE, Bancadas, Esquema, HandoffTelaInfo, Preferencias, ResultadoCriarRede, TemaArquivo, Visao } from "./api";
+import { api, BASE, Bancadas, Esquema, EventoRedeTela, formatarBytes, HandoffTelaInfo, Preferencias, ResultadoCriarRede, TemaArquivo, Visao } from "./api";
 import { aplicarTema, definirGraficos } from "./tema";
 import { BarraTitulo } from "./components/BarraTitulo";
 import type { SecaoConfig } from "./components/Configuracoes";
@@ -508,18 +508,69 @@ export default function App() {
   };
   // reabrir (ou desarquivar) um workspace arquivado descompacta a pasta de volta, venha de onde vier o pedido
   const arquivadosAntes = useRef<Set<string>>(new Set());
+  const restauracoesPendentes = useRef<Map<string, { itemId: number; titulo: string; caminhoRelativo: string }>>(new Map());
+  const solicitarRestaurarPasta = useCallback((id: number, titulo: string) => {
+    api.restaurarPasta(id)
+      .then((r) => {
+        if (r.local) {
+          if (r.restaurada) {
+            avisar(`Pasta de “${titulo}” de volta do cold storage (${r.arquivos} arquivos).`);
+          }
+          return;
+        }
+        const h = r.hidratacao;
+        if (h.status === "baixando") {
+          restauracoesPendentes.current.set(h.arquivo_uuid, {
+            itemId: id,
+            titulo,
+            caminhoRelativo: h.caminho_relativo,
+          });
+          const detalheTam = h.tamanho_bytes > 0 ? ` (${h.progresso_pct}% · ${formatarBytes(h.tamanho_bytes)})` : "";
+          notificar({
+            msg: `Baixando pasta compactada de “${titulo}” da Rede Pessoal${detalheTam}. Ela será restaurada automaticamente ao concluir.`,
+            nivel: "info",
+            assunto: "app",
+          });
+        } else {
+          notificar({
+            msg: `A pasta compactada de “${titulo}” está em outro computador da Rede Pessoal. Conecte o par ou ative a rede para restaurar.`,
+            nivel: "aviso",
+            assunto: "app",
+            acao: {
+              rotulo: "Tentar novamente",
+              fazer: () => solicitarRestaurarPasta(id, titulo),
+            },
+          });
+        }
+      })
+      .catch(falhou);
+  }, []);
+  useEffect(() => {
+    const aoRede = (ev: Event) => {
+      const d = (ev as CustomEvent<EventoRedeTela>).detail;
+      if (d?.evento !== "arquivo_pronto" || restauracoesPendentes.current.size === 0) return;
+      for (const [uuid, pend] of restauracoesPendentes.current.entries()) {
+        const bateUuid = !!d.arquivo_uuid && d.arquivo_uuid === uuid;
+        const bateCaminho = !!d.caminho_relativo && d.caminho_relativo === pend.caminhoRelativo;
+        if (bateUuid || bateCaminho) {
+          restauracoesPendentes.current.delete(uuid);
+          solicitarRestaurarPasta(pend.itemId, pend.titulo);
+        }
+      }
+    };
+    window.addEventListener("atelier:rede", aoRede);
+    return () => window.removeEventListener("atelier:rede", aoRede);
+  }, [solicitarRestaurarPasta]);
   useEffect(() => {
     if (!ws) return;
     const agora = new Set(Object.keys(ws.info).filter((k) => ws.info[k]?.arquivado));
     for (const k of arquivadosAntes.current) {
       const id = W.itemDa(k);
       if (agora.has(k) || id == null || !ws.estados[k]) continue;
-      api.restaurarPasta(id)
-        .then((r) => r.restaurada && avisar(`Pasta de “${ws.info[k]?.titulo ?? k}” de volta do cold storage (${r.arquivos} arquivos).`))
-        .catch(falhou);
+      solicitarRestaurarPasta(id, ws.info[k]?.titulo ?? k);
     }
     arquivadosAntes.current = agora;
-  }, [ws?.info]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [ws?.info, solicitarRestaurarPasta]); // eslint-disable-line react-hooks/exhaustive-deps
   const trocarBancada = (caminho: string) => {
     const b = bancadas?.bancadas.find((x) => mesmaBancada(x.caminho, caminho));
     setPedidoTroca({ caminho, nome: b?.nome ?? caminho, doAgente: false });
@@ -705,14 +756,28 @@ export default function App() {
           });
         }
         if (d.evento === "conflito_salvo") {
-          const n = d.conflitos_salvos ?? 1;
-          notificar({
-            msg: n > 1
-              ? `${n} conflitos de edição concorrente foram salvos em Versões.`
-              : "Conflito de edição concorrente salvo em Versões.",
-            nivel: "aviso",
-            assunto: "app",
-          });
+          if (d.caminho_backup) {
+            notificar({
+              msg: `Conflito salvo em ${d.caminho_backup}`,
+              nivel: "aviso",
+              assunto: "app",
+            });
+          } else if (d.caminho_relativo) {
+            notificar({
+              msg: `Conflito de arquivo preservado em .atelier-versoes/: ${d.caminho_relativo}`,
+              nivel: "aviso",
+              assunto: "app",
+            });
+          } else {
+            const n = d.conflitos_salvos ?? 1;
+            notificar({
+              msg: n > 1
+                ? `${n} conflitos de edição concorrente foram salvos em Versões.`
+                : "Conflito de edição concorrente salvo em Versões.",
+              nivel: "aviso",
+              assunto: "app",
+            });
+          }
         }
         if (d.evento === "sinal_atencao") {
           notificar({

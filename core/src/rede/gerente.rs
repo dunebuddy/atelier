@@ -429,6 +429,7 @@ enum SinalSyncLocal {
     WatermarksBancada(String),
     Catalogo {
         publicar_novas: bool,
+        excluir_par: Option<[u8; 32]>,
     },
     Cofre {
         alvo: String,
@@ -1522,6 +1523,7 @@ impl RedeGerente {
         if let Some(tx) = guard.as_ref() {
             let _ = tx.send(SinalSyncLocal::Catalogo {
                 publicar_novas: true,
+                excluir_par: None,
             });
         }
     }
@@ -1538,10 +1540,15 @@ impl RedeGerente {
     /// M8: Sinaliza apenas atualização/renomeação de bancadas já presentes no catálogo,
     /// sem publicar bancadas locais fora do catálogo.
     pub fn notificar_renomeacao_bancada(&self) {
+        self.notificar_catalogo_broadcast(None);
+    }
+
+    fn notificar_catalogo_broadcast(&self, excluir_par: Option<[u8; 32]>) {
         let guard = self.sujas_tx.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tx) = guard.as_ref() {
             let _ = tx.send(SinalSyncLocal::Catalogo {
                 publicar_novas: false,
+                excluir_par,
             });
         }
     }
@@ -1618,6 +1625,7 @@ impl RedeGerente {
             if let Some(tx) = guard.as_ref() {
                 let _ = tx.send(SinalSyncLocal::Catalogo {
                     publicar_novas: false,
+                    excluir_par: None,
                 });
             }
         }
@@ -1690,8 +1698,20 @@ impl RedeGerente {
             .map(|d| d.os.clone())
             .unwrap_or_else(|| os_normalizado().to_string());
 
+        // Abre `catalogo_dono.db` e reconstrói `EstadoConfianca` uma única vez para evitar
+        // 3 aberturas SQLite + 3 reconstruções redundantes em cada consulta de `estado_atual`.
+        let caminho_cat = self.caminho_catalogo();
+        let cat_opt = if caminho_cat.exists() {
+            Some(CatalogoDono::abrir(&caminho_cat)?)
+        } else {
+            None
+        };
+        let estado_conf_opt = cat_opt
+            .as_ref()
+            .and_then(|c| c.reconstruir_estado_atual().ok());
+
         let (dono_id, nick, tag, dispositivos, sinal_atencao, motivo_atencao, conflitos_bancada) =
-            self.ler_resumo_catalogo()?;
+            self.ler_resumo_catalogo(cat_opt.as_ref(), estado_conf_opt.as_ref())?;
 
         let porta = self
             .enderecos_ouvintes()
@@ -1700,9 +1720,19 @@ impl RedeGerente {
             .unwrap_or(cfg_rede.porta);
 
         let pareamento = self.snapshot_pareamento();
-        let (pendencias_sync, conflitos_texto, inbox_total) =
-            self.calcular_metricas_bancadas(&bancadas_cfg, device_id.as_deref());
-        let p1_em_dia = self.calcular_p1_em_dia(&cfg_rede.estado, &bancadas_cfg, inbox_total);
+        let (pendencias_sync, conflitos_texto, inbox_total) = self.calcular_metricas_bancadas(
+            &bancadas_cfg,
+            device_id.as_deref(),
+            cat_opt.as_ref(),
+            estado_conf_opt.as_ref(),
+        );
+        let p1_em_dia = self.calcular_p1_em_dia(
+            &cfg_rede.estado,
+            &bancadas_cfg,
+            inbox_total,
+            cat_opt.as_ref(),
+            estado_conf_opt.as_ref(),
+        );
         let snap_carga = self
             .fila_carga
             .lock()
@@ -1746,6 +1776,8 @@ impl RedeGerente {
     #[allow(clippy::type_complexity)]
     fn ler_resumo_catalogo(
         &self,
+        cat_opt: Option<&CatalogoDono>,
+        estado_conf: Option<&EstadoConfianca>,
     ) -> ResRede<(
         Option<String>,
         Option<String>,
@@ -1755,17 +1787,13 @@ impl RedeGerente {
         Option<String>,
         Vec<ConflitoBancada>,
     )> {
-        let caminho = self.caminho_catalogo();
-        if !caminho.exists() {
+        let Some(cat) = cat_opt else {
             return Ok((None, None, None, Vec::new(), false, None, Vec::new()));
-        }
-
-        let cat = CatalogoDono::abrir(&caminho)?;
+        };
         let Some(id) = cat.obter_identidade()? else {
             return Ok((None, None, None, Vec::new(), false, None, Vec::new()));
         };
 
-        let estado_conf = cat.reconstruir_estado_atual().ok();
         let registros = cat.listar_dispositivos()?;
         let atestados_lista = cat.listar_atestados()?;
         let atestados: HashMap<[u8; 32], _> = atestados_lista
@@ -4358,19 +4386,32 @@ impl RedeGerente {
                     }
                 };
 
-                let mut catalogo_publicar_novas: Option<bool> = None;
+                let mut catalogo_alvo: Option<(bool, Option<[u8; 32]>)> = None;
                 let mut bancadas_alvo: BTreeMap<String, Option<[u8; 32]>> = BTreeMap::new();
                 let mut watermarks_alvo: BTreeSet<String> = BTreeSet::new();
                 let mut cofres_alvo: BTreeMap<String, Option<[u8; 32]>> = BTreeMap::new();
 
                 let acumular = |sinal: SinalSyncLocal,
-                                catalogo: &mut Option<bool>,
+                                catalogo: &mut Option<(bool, Option<[u8; 32]>)>,
                                 bancadas: &mut BTreeMap<String, Option<[u8; 32]>>,
                                 watermarks: &mut BTreeSet<String>,
                                 cofres: &mut BTreeMap<String, Option<[u8; 32]>>| {
                     match sinal {
-                        SinalSyncLocal::Catalogo { publicar_novas } => {
-                            *catalogo = Some(catalogo.unwrap_or(false) || publicar_novas);
+                        SinalSyncLocal::Catalogo {
+                            publicar_novas,
+                            excluir_par,
+                        } => {
+                            *catalogo = Some(match *catalogo {
+                                Some((prev_pub, prev_exc)) => (
+                                    prev_pub || publicar_novas,
+                                    if prev_exc == excluir_par {
+                                        prev_exc
+                                    } else {
+                                        None
+                                    },
+                                ),
+                                None => (publicar_novas, excluir_par),
+                            });
                         }
                         SinalSyncLocal::WatermarksBancada(bid) => {
                             watermarks.insert(bid);
@@ -4401,7 +4442,7 @@ impl RedeGerente {
                 };
                 acumular(
                     primeiro,
-                    &mut catalogo_publicar_novas,
+                    &mut catalogo_alvo,
                     &mut bancadas_alvo,
                     &mut watermarks_alvo,
                     &mut cofres_alvo,
@@ -4421,7 +4462,7 @@ impl RedeGerente {
                         sinal = sujas_rx.recv() => match sinal {
                             Some(s) => acumular(
                                 s,
-                                &mut catalogo_publicar_novas,
+                                &mut catalogo_alvo,
                                 &mut bancadas_alvo,
                                 &mut watermarks_alvo,
                                 &mut cofres_alvo,
@@ -4431,8 +4472,10 @@ impl RedeGerente {
                     }
                 }
 
-                if let Some(publicar_novas) = catalogo_publicar_novas {
-                    gerente_push.processar_push_catalogo(publicar_novas).await;
+                if let Some((publicar_novas, excluir_par)) = catalogo_alvo {
+                    gerente_push
+                        .processar_push_catalogo(publicar_novas, excluir_par)
+                        .await;
                 }
                 for bid in watermarks_alvo {
                     let pares = gerente_push.listar_canais_urgentes_normais();
@@ -4592,7 +4635,46 @@ impl RedeGerente {
     }
 
     async fn parar_ouvintes_e_conexoes_sem_lock(&self) {
-        // 1. Aborta imediatamente quaisquer handshakes em andamento no loop de accept (§2.3).
+        // 1. Encerra listeners TCP e tarefas de fundo ANTES de drenar handshakes e conexões,
+        // garantindo que nenhum novo `accept()` registre conexão após `conexoes.drain()`.
+        *self
+            .watcher_controle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+
+        let rt_opt = self.runtime.lock().await.take();
+        *self.enderecos_cache.write().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+
+        if let Some(mut rt) = rt_opt {
+            let _ = rt.parar_ouvintes_tx.send(true);
+            for h in rt.tarefas_ouvintes.drain(..) {
+                let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+            }
+            if let Some(w) = rt.watcher.take() {
+                w.parar().await;
+            }
+            if let Some(desc) = rt.descoberta.take() {
+                desc.parar().await;
+            }
+            if let Some(h_desc) = rt.tarefa_descoberta.take() {
+                h_desc.abort();
+                let _ = h_desc.await;
+            }
+            if let Some(h_renov) = rt.tarefa_renovacao.take() {
+                h_renov.abort();
+                let _ = h_renov.await;
+            }
+            if let Some(h_push) = rt.tarefa_sync_push.take() {
+                h_push.abort();
+                let _ = h_push.await;
+            }
+            if let Some(h_carga) = rt.tarefa_carga_bombeamento.take() {
+                h_carga.abort();
+                let _ = h_carga.await;
+            }
+        }
+
+        // 2. Aborta imediatamente quaisquer handshakes em andamento no loop de accept (§2.3).
         {
             let mut hs = self
                 .tarefas_handshake
@@ -4603,7 +4685,7 @@ impl RedeGerente {
             }
         }
 
-        // 2. Derruba todas as conexões ativas (o guard RAII em executar_loop_heartbeat aborta leitor/escritor).
+        // 3. Derruba todas as conexões ativas (o guard RAII em executar_loop_heartbeat aborta leitor/escritor).
         let handles_conns: Vec<JoinHandle<()>> = {
             let mut mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
             let mut hs = Vec::new();
@@ -4620,7 +4702,7 @@ impl RedeGerente {
             let _ = h.await;
         }
 
-        // 3. Para listeners TCP, descoberta UDP, renovação periódica, assinaturas RPC e push P1.
+        // 4. Limpa assinaturas RPC, estados em voo, fronteira P1 e chunks em voo.
         self.cancelar_todas_assinaturas_rpc();
         self.limpar_todos_rpcs_pendentes();
         self.ultimo_contato_par
@@ -4661,43 +4743,6 @@ impl RedeGerente {
             let _ = fila.expirar_chunks_em_voo(Duration::ZERO);
         }
         self.hidratacao_notify.notify_waiters();
-
-        *self
-            .watcher_controle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-
-        let rt_opt = self.runtime.lock().await.take();
-        *self.enderecos_cache.write().unwrap_or_else(|e| e.into_inner()) = Vec::new();
-
-        if let Some(mut rt) = rt_opt {
-            if let Some(w) = rt.watcher.take() {
-                w.parar().await;
-            }
-            let _ = rt.parar_ouvintes_tx.send(true);
-            for h in rt.tarefas_ouvintes.drain(..) {
-                let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
-            }
-            if let Some(desc) = rt.descoberta.take() {
-                desc.parar().await;
-            }
-            if let Some(h_desc) = rt.tarefa_descoberta.take() {
-                h_desc.abort();
-                let _ = h_desc.await;
-            }
-            if let Some(h_renov) = rt.tarefa_renovacao.take() {
-                h_renov.abort();
-                let _ = h_renov.await;
-            }
-            if let Some(h_push) = rt.tarefa_sync_push.take() {
-                h_push.abort();
-                let _ = h_push.await;
-            }
-            if let Some(h_carga) = rt.tarefa_carga_bombeamento.take() {
-                h_carga.abort();
-                let _ = h_carga.await;
-            }
-        }
     }
 
     fn derrubar_conexoes_de(&self, pubs: &[[u8; 32]]) {
@@ -5212,8 +5257,49 @@ impl RedeGerente {
             }
             consumidor.abort();
 
-            // Se desconectou o canal `Carga`, recoloca imediatamente na fila os chunks em voo desse par.
-            if canal == CanalTransporte::Carga {
+            // Remove exclusivamente a entrada com o mesmo `conn_id` monotônico.
+            // Se este `conn_id` já foi removido (ex.: substituído por reconexão mais nova,
+            // `derrubar_conexoes_de` ou `parar_ouvintes_e_conexoes`), NÃO executa cleanup
+            // de `par_pub` para jamais interferir na conexão substituta!
+            let (removida, ficou_offline, perdeu_urgente, perdeu_carga) = {
+                let mut mapa = gerente_c.conexoes.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(lista) = mapa.get_mut(&par_pub) {
+                    let antes = lista.len();
+                    lista.retain(|c| c.id != conn_id);
+                    if lista.len() == antes {
+                        (false, false, false, false)
+                    } else {
+                        let tem_urgente = lista
+                            .iter()
+                            .any(|c| c.canal == CanalTransporte::Urgente && !c.somente_renovacao);
+                        let tem_carga = lista
+                            .iter()
+                            .any(|c| c.canal == CanalTransporte::Carga && !c.somente_renovacao);
+                        if lista.is_empty() {
+                            mapa.remove(&par_pub);
+                            (
+                                true,
+                                true,
+                                canal == CanalTransporte::Urgente,
+                                canal == CanalTransporte::Carga,
+                            )
+                        } else {
+                            (
+                                true,
+                                false,
+                                canal == CanalTransporte::Urgente && !tem_urgente,
+                                canal == CanalTransporte::Carga && !tem_carga,
+                            )
+                        }
+                    }
+                } else {
+                    (false, false, false, false)
+                }
+            };
+
+            // Se desconectou o único canal `Carga` ativo do par, recoloca imediatamente na fila
+            // os chunks em voo desse par.
+            if removida && perdeu_carga && !somente_renovacao {
                 let liberados = gerente_c
                     .fila_carga
                     .lock()
@@ -5224,26 +5310,7 @@ impl RedeGerente {
                 }
             }
 
-            // Remove exclusivamente a entrada com o mesmo `conn_id` monotônico.
-            let (ficou_offline, perdeu_urgente) = {
-                let mut mapa = gerente_c.conexoes.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(lista) = mapa.get_mut(&par_pub) {
-                    lista.retain(|c| c.id != conn_id);
-                    let tem_urgente = lista
-                        .iter()
-                        .any(|c| c.canal == CanalTransporte::Urgente && !c.somente_renovacao);
-                    if lista.is_empty() {
-                        mapa.remove(&par_pub);
-                        (true, canal == CanalTransporte::Urgente)
-                    } else {
-                        (false, canal == CanalTransporte::Urgente && !tem_urgente)
-                    }
-                } else {
-                    (false, canal == CanalTransporte::Urgente)
-                }
-            };
-
-            if (ficou_offline || perdeu_urgente) && !somente_renovacao {
+            if removida && (ficou_offline || perdeu_urgente) && !somente_renovacao {
                 gerente_c.cancelar_assinaturas_rpc_do_par(&par_pub);
                 gerente_c.limpar_rpcs_pendentes_do_par(&par_pub);
                 gerente_c
@@ -5298,10 +5365,23 @@ impl RedeGerente {
             }
         });
 
-        let era_primeira_conn_par = {
+        // Substitui eventual conexão anterior do mesmo `(canal, somente_renovacao)` para `par_pub`:
+        // retira a antiga do mapa antes de sinalizar `derrubar_tx`, garantindo que `find()` sempre
+        // roteie para a conexão nova e que o encerramento da antiga seja no-op (`removida == false`).
+        let (era_primeira_conn_par, substituiu_mesmo_canal) = {
             let mut mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
             let entrada = mapa.entry(par_pub).or_default();
             let primeira = entrada.is_empty();
+            let mut antigas_derrubar = Vec::new();
+            let mut i = 0;
+            while i < entrada.len() {
+                if entrada[i].canal == canal && entrada[i].somente_renovacao == somente_renovacao {
+                    antigas_derrubar.push(entrada.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            let substituiu = !antigas_derrubar.is_empty();
             entrada.push(ConexaoAtiva {
                 id: conn_id,
                 canal,
@@ -5312,8 +5392,46 @@ impl RedeGerente {
                 derrubar_tx,
                 handle,
             });
-            primeira
+            for antiga in antigas_derrubar {
+                let _ = antiga.derrubar_tx.send(true);
+            }
+            (primeira, substituiu)
         };
+        if substituiu_mesmo_canal && !somente_renovacao {
+            if canal == CanalTransporte::Urgente {
+                self.cancelar_assinaturas_rpc_do_par(&par_pub);
+                self.limpar_rpcs_pendentes_do_par(&par_pub);
+                self.fronteira_p1
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remover_par(&par_pub);
+                self.ultimo_seq_em_voo
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|(p, _), _| p != &par_pub);
+                self.watermarks_pedidos_em_aberto
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|(p, _)| p != &par_pub);
+                self.cofre_seq_em_voo
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|(p, _), _| p != &par_pub);
+                self.cofre_watermarks_pedidos_em_aberto
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|(p, _)| p != &par_pub);
+            } else if canal == CanalTransporte::Carga {
+                let liberados = self
+                    .fila_carga
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .liberar_em_voo_do_par(&par_pub);
+                if liberados > 0 {
+                    self.carga_acordar.notify_one();
+                }
+            }
+        }
         if canal == CanalTransporte::Urgente && !somente_renovacao {
             if eh_cliente {
                 self.enderecos_escuta_par
@@ -6088,7 +6206,8 @@ impl RedeGerente {
                             }
                         }
                         if ef.precisa_broadcast_catalogo {
-                            self.notificar_renomeacao_bancada();
+                            let excluir = ef.precisa_push_catalogo_volta.then_some(par_pub);
+                            self.notificar_catalogo_broadcast(excluir);
                         }
                         if !ef.res.rebase_disjunto_vencedor_local {
                             // Após o catálogo convergir (chaves e bancadas conciliadas), inicia
@@ -6559,7 +6678,11 @@ impl RedeGerente {
         }
     }
 
-    async fn processar_push_catalogo(self: &Arc<Self>, publicar_novas: bool) {
+    async fn processar_push_catalogo(
+        self: &Arc<Self>,
+        publicar_novas: bool,
+        excluir_par: Option<[u8; 32]>,
+    ) {
         let g_sync = Arc::clone(self);
         let mudou = tokio::task::spawn_blocking(move || {
             g_sync.sincronizar_bancadas_locais_no_catalogo_sync(publicar_novas)
@@ -6571,6 +6694,9 @@ impl RedeGerente {
 
         let pares = self.listar_canais_urgentes_normais();
         for (par_pub, tx) in pares {
+            if excluir_par == Some(par_pub) && !mudou {
+                continue;
+            }
             let g = Arc::clone(self);
             if let Ok(Ok(Some(resp))) = tokio::task::spawn_blocking(move || {
                 g.montar_push_catalogo_para_par_sync(par_pub)
@@ -12270,15 +12396,13 @@ impl RedeGerente {
         &self,
         bancadas: &[bancada::Bancada],
         proprio_device_id: Option<&str>,
+        cat_opt: Option<&CatalogoDono>,
+        estado_opt: Option<&EstadoConfianca>,
     ) -> (u64, u64, u64) {
         let mut peers_por_bancada: HashMap<String, Vec<String>> = HashMap::new();
         let mut peers_par: Vec<String> = Vec::new();
         let mut bancadas_no_catalogo: BTreeSet<String> = BTreeSet::new();
-        let caminho_cat = self.caminho_catalogo();
-        if caminho_cat.exists()
-            && let Ok(cat) = CatalogoDono::abrir(&caminho_cat)
-            && let Ok(estado) = cat.reconstruir_estado_atual()
-        {
+        if let (Some(cat), Some(estado)) = (cat_opt, estado_opt) {
             if let Ok(bs) = cat.obter_ou_listar_bancadas_sync() {
                 bancadas_no_catalogo.extend(bs.into_iter().map(|b| b.bancada_id));
             }
@@ -12294,7 +12418,7 @@ impl RedeGerente {
                         peers_par.push(reg.device_id.clone());
                     }
                     PapelDispositivo::Companion => {
-                        if let Ok(aut) = bancadas_autorizadas_para_par(&cat, &estado, reg) {
+                        if let Ok(aut) = bancadas_autorizadas_para_par(cat, estado, reg) {
                             for bid in aut {
                                 peers_por_bancada
                                     .entry(bid)
@@ -12363,6 +12487,8 @@ impl RedeGerente {
         estado_rede: &str,
         bancadas: &[bancada::Bancada],
         inbox_total: u64,
+        cat_opt: Option<&CatalogoDono>,
+        estado_opt: Option<&EstadoConfianca>,
     ) -> bool {
         if inbox_total > 0 {
             return false;
@@ -12392,11 +12518,7 @@ impl RedeGerente {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
 
-        let caminho_cat = self.caminho_catalogo();
-        let Ok(cat) = CatalogoDono::abrir(&caminho_cat) else {
-            return true;
-        };
-        let Ok(estado) = cat.reconstruir_estado_atual() else {
+        let (Some(cat), Some(estado)) = (cat_opt, estado_opt) else {
             return true;
         };
         let bancadas_locais: HashMap<String, String> = bancadas
@@ -12411,7 +12533,7 @@ impl RedeGerente {
             if reg.status != EstadoDispositivo::Ativo || reg.papel == PapelDispositivo::Librarian {
                 continue;
             }
-            let Ok(autorizadas) = bancadas_autorizadas_para_par(&cat, &estado, reg) else {
+            let Ok(autorizadas) = bancadas_autorizadas_para_par(cat, estado, reg) else {
                 continue;
             };
             for bid in autorizadas {
@@ -12448,8 +12570,28 @@ impl RedeGerente {
             (cfg.preferencias.rede.estado.clone(), cfg.bancadas.clone())
         };
         let dev_id = ler_device_existente(&self.pasta_atelier).map(|d| d.device_id);
-        let (_, _, inbox) = self.calcular_metricas_bancadas(&bancadas_cfg, dev_id.as_deref());
-        self.calcular_p1_em_dia(&estado_rede, &bancadas_cfg, inbox)
+        let caminho_cat = self.caminho_catalogo();
+        let cat_opt = if caminho_cat.exists() {
+            CatalogoDono::abrir(&caminho_cat).ok()
+        } else {
+            None
+        };
+        let estado_opt = cat_opt
+            .as_ref()
+            .and_then(|c| c.reconstruir_estado_atual().ok());
+        let (_, _, inbox) = self.calcular_metricas_bancadas(
+            &bancadas_cfg,
+            dev_id.as_deref(),
+            cat_opt.as_ref(),
+            estado_opt.as_ref(),
+        );
+        self.calcular_p1_em_dia(
+            &estado_rede,
+            &bancadas_cfg,
+            inbox,
+            cat_opt.as_ref(),
+            estado_opt.as_ref(),
+        )
     }
 
     async fn p1_em_dia_atual_async(self: &Arc<Self>) -> bool {

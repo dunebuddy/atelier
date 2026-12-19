@@ -6,7 +6,8 @@
 //! renovação silenciosa após 7 dias com testemunha diferente, regra estrita de modo solo
 //! e anulação imediata quando o dispositivo ou qualquer testemunha é revogado/suspenso.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::{Mutex, OnceLock};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
@@ -449,6 +450,23 @@ fn eh_testemunha_valida(
     estado.pode_ser_testemunha_para(assinante_pub, papel_alvo)
 }
 
+const CAPACIDADE_CACHE_ASSINATURAS_ATESTADO: usize = 512;
+
+struct CacheAssinaturasAtestado {
+    validas: HashSet<[u8; 32]>,
+    ordem: VecDeque<[u8; 32]>,
+}
+
+fn cache_assinaturas_atestado() -> &'static Mutex<CacheAssinaturasAtestado> {
+    static CACHE: OnceLock<Mutex<CacheAssinaturasAtestado>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(CacheAssinaturasAtestado {
+            validas: HashSet::new(),
+            ordem: VecDeque::new(),
+        })
+    })
+}
+
 fn verificar_assinatura_bytes(
     pub_bytes: &[u8; 32],
     sig_slice: &[u8],
@@ -460,13 +478,47 @@ fn verificar_assinatura_bytes(
             sig_slice.len()
         ))
     })?;
+
+    let chave_cache = {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"atelier-atestado-ed25519-cache-v1\0");
+        hasher.update(pub_bytes);
+        hasher.update(&sig_arr);
+        hasher.update(blake3::hash(mensagem).as_bytes());
+        *hasher.finalize().as_bytes()
+    };
+    {
+        let cache = cache_assinaturas_atestado()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.validas.contains(&chave_cache) {
+            return Ok(());
+        }
+    }
+
     let vk = VerifyingKey::from_bytes(pub_bytes).map_err(|e| {
         ErroRede::AssinaturaInvalida(format!("chave pública Ed25519 inválida no atestado: {e}"))
     })?;
     let sig = Signature::from_bytes(&sig_arr);
     vk.verify_strict(mensagem, &sig).map_err(|e| {
         ErroRede::AssinaturaInvalida(format!("assinatura Ed25519 inválida no atestado: {e}"))
-    })
+    })?;
+
+    {
+        let mut cache = cache_assinaturas_atestado()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.validas.insert(chave_cache) {
+            if cache.ordem.len() >= CAPACIDADE_CACHE_ASSINATURAS_ATESTADO
+                && let Some(antiga) = cache.ordem.pop_front()
+            {
+                cache.validas.remove(&antiga);
+            }
+            cache.ordem.push_back(chave_cache);
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

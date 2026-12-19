@@ -4,6 +4,7 @@
 //! desta cadeia linear encadeada por `BLAKE3` (`hash_anterior`) e assinada em `Ed25519`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::{Mutex, OnceLock};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -685,9 +686,105 @@ pub fn verificar_evento_assinatura(evento: &EventoLogDispositivos) -> ResRede<()
     Ok(())
 }
 
+const CAPACIDADE_CACHE_ESTADO_CONFIANCA: usize = 128;
+
+struct CacheEstadoConfianca {
+    entradas: HashMap<[u8; 32], EstadoConfianca>,
+    ordem: VecDeque<[u8; 32]>,
+}
+
+fn cache_estado_confianca() -> &'static Mutex<CacheEstadoConfianca> {
+    static CACHE: OnceLock<Mutex<CacheEstadoConfianca>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(CacheEstadoConfianca {
+            entradas: HashMap::new(),
+            ordem: VecDeque::new(),
+        })
+    })
+}
+
+fn chave_cache_reconstruir_estado(
+    raiz_pub: &[u8; 32],
+    eventos: &[EventoLogDispositivos],
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"atelier-log-estado-cache-v1\0");
+    hasher.update(raiz_pub);
+    hasher.update(&(eventos.len() as u64).to_be_bytes());
+    for ev in eventos {
+        hasher.update(&ev.seq.to_be_bytes());
+        hasher.update(&ev.hash_anterior);
+        hasher.update(&ev.hash);
+        let tipo = ev.tipo.as_str().as_bytes();
+        hasher.update(&(tipo.len() as u32).to_be_bytes());
+        hasher.update(tipo);
+        hasher.update(&ev.ator_pub);
+        match &ev.alvo_pub {
+            Some(pub_alvo) => {
+                hasher.update(&[1]);
+                hasher.update(pub_alvo);
+            }
+            None => {
+                hasher.update(&[0]);
+            }
+        }
+        let payload = ev.payload_json.as_bytes();
+        hasher.update(&(payload.len() as u64).to_be_bytes());
+        hasher.update(payload);
+        hasher.update(&(ev.assinatura.len() as u32).to_be_bytes());
+        hasher.update(&ev.assinatura);
+        let criado = ev.criado_em.as_bytes();
+        hasher.update(&(criado.len() as u32).to_be_bytes());
+        hasher.update(criado);
+    }
+    *hasher.finalize().as_bytes()
+}
+
 /// Reconstrói e valida deterministicamente o `EstadoConfianca` a partir de uma sequência
 /// completa de eventos encadeados (`seq = 1..N`).
+///
+/// Usa cache criptográfico em RAM indexado por BLAKE3 sobre `raiz_pub` e todos os campos
+/// (incluindo assinaturas Ed25519) de cada evento; somente cadeias 100% válidas entram no
+/// cache, evitando re-verificar assinaturas idênticas repetidamente em caminhos quentes.
 pub fn reconstruir_estado(
+    raiz_pub: &[u8; 32],
+    eventos: &[EventoLogDispositivos],
+) -> ResRede<EstadoConfianca> {
+    if eventos.is_empty() {
+        return Ok(EstadoConfianca::vazio(*raiz_pub));
+    }
+
+    let chave = chave_cache_reconstruir_estado(raiz_pub, eventos);
+    {
+        let cache = cache_estado_confianca()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cache.entradas.get(&chave) {
+            return Ok(hit.clone());
+        }
+    }
+
+    let estado = reconstruir_estado_sem_cache(raiz_pub, eventos)?;
+
+    {
+        let mut cache = cache_estado_confianca()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !cache.entradas.contains_key(&chave) {
+            if cache.ordem.len() >= CAPACIDADE_CACHE_ESTADO_CONFIANCA
+                && let Some(antiga) = cache.ordem.pop_front()
+            {
+                cache.entradas.remove(&antiga);
+            }
+            cache.ordem.push_back(chave);
+            cache.entradas.insert(chave, estado.clone());
+        }
+    }
+
+    Ok(estado)
+}
+
+fn reconstruir_estado_sem_cache(
     raiz_pub: &[u8; 32],
     eventos: &[EventoLogDispositivos],
 ) -> ResRede<EstadoConfianca> {

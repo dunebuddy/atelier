@@ -406,14 +406,78 @@ fn o_chamado_de_outro_computador_na_fila_leva_o_teto() {
     let c = Conversa::nova();
     c.mudar(json!({ "yolo": true }));
     let k = Canal::novo(&[&c]);
-    let (mensagem, _) = mensagem_do_paulo(&k, "veio de longe");
+    let (mensagem, mensagem_uuid) = mensagem_do_paulo(&k, "veio de longe");
     let (nascida, bancada, conversa) = nascida_e_bancada(&c.endereco);
     let agente = id_do_agente(&c.endereco);
-    // como o diário o deixa: de outro computador, o teto é o que veio, e `yolo` no diário não vale
+    let proxima_agora = || banco::com(|b| proxima(b, &bancada, conversa, &nascida, None, false, false)).unwrap();
+    let autorizado = || chat(|b| b.query_row("SELECT autorizado_rpc FROM chamados WHERE mensagem = ?", [mensagem], |r| r.get::<_, i64>(0)).unwrap());
+    // como o diário (P1) o deixa: de outro computador, com `yolo` no que veio e sem ter passado pelo RPC `chat.chamar`
     chat(|b| b.execute("INSERT INTO chamados (mensagem, agente, estado, executor_device_id, origem_remota, licenca_teto, licenca) VALUES (?, ?, 'fila', ?, 1, 'yolo', 'yolo')", params![mensagem, agente, local()]).unwrap());
-    let e = banco::com(|b| proxima(b, &bancada, conversa, &nascida, None, false, false)).unwrap().expect("é daqui");
+    assert!(proxima_agora().is_none(), "só o diário o trouxe: sem o RPC ele não sai da fila");
+    assert_eq!((estado_do_chamado(mensagem, &c.endereco).as_str(), autorizado()), ("fila", 0), "e não foi tocado");
+
+    // o RPC o autoriza, mas o controle remoto está bloqueado: continua na fila, sem virar `lendo`
+    rede(EstadoRedeChatSnapshot { controle_remoto_bloqueado: true, ..Default::default() });
+    executar_chamado_remoto_autorizado(&uuid_do_canal(&k), &mensagem_uuid, &uuid::Uuid::new_v4().to_string(), &uuid_do_agente(&c.endereco), LicencaRemota::Planeja, &local(), 1).unwrap();
+    folga();
+    assert_eq!(autorizado(), 1, "só o RPC liga isto");
+    assert!(proxima_agora().is_none(), "bloqueado, ele espera");
+    assert_eq!(estado_do_chamado(mensagem, &c.endereco), "fila");
+
+    // desbloqueado, sai da fila com o teto do RPC, nunca `yolo`
+    rede(EstadoRedeChatSnapshot::default());
+    let e = proxima_agora().expect("autorizado e desbloqueado");
+    assert!(e.remota);
+    assert_eq!(e.licenca, Some(Licenca::Planeja));
+    assert_eq!(estado_do_chamado(mensagem, &c.endereco), "lendo");
+
+    // o teto que sobra num chamado já autorizado, se vier `yolo` ou vazio, vale `pede`
+    let (outra, _) = mensagem_do_paulo(&k, "veio de longe, de novo");
+    chat(|b| b.execute("INSERT INTO chamados (mensagem, agente, estado, executor_device_id, origem_remota, autorizado_rpc, licenca_teto, licenca) VALUES (?, ?, 'fila', ?, 1, 1, 'yolo', 'yolo')", params![outra, agente, local()]).unwrap());
+    let e = proxima_agora().expect("é daqui");
     assert!(e.remota);
     assert_eq!(e.licenca, Some(Licenca::Pede), "o `yolo` que o diário trouxe virou `pede`");
+}
+
+#[test]
+fn o_rpc_confere_a_conversa_daqui_de_verdade() {
+    let _c = cenario();
+    let c = Conversa::nova();
+    let k = Canal::novo(&[&c]);
+    let (m, mensagem) = mensagem_do_paulo(&k, "de longe {{diz oi}}");
+    let pedir_de_longe = || executar_chamado_remoto_autorizado(&uuid_do_canal(&k), &mensagem, &uuid::Uuid::new_v4().to_string(), &uuid_do_agente(&c.endereco), LicencaRemota::Pede, &local(), 1);
+    // o diário diz que a conversa é outra: `agentes.conversa_uuid` pode ter vindo de um par
+    chat(|b| b.execute("UPDATE agentes SET conversa_uuid = 'conversa-forjada' WHERE endereco = ?", [&c.endereco]).unwrap());
+    assert!(pedir_de_longe().is_err(), "a conversa da bancada daqui não é essa");
+    // recusado, nada fica gravado
+    let total: i64 = chat(|b| b.query_row("SELECT COUNT(*) FROM chamados WHERE mensagem = ?", [m], |r| r.get(0)).unwrap());
+    assert_eq!(total, 0, "nada foi gravado pelo pedido recusado");
+}
+
+#[test]
+fn o_diretorio_nao_leva_a_bancada_privada() {
+    let _c = cenario();
+    let ops_de = |tabela: &str, uuid: &str| -> usize {
+        chat(|c| sync::listar_ops_canal_desde(c, sync::ESCOPO_DIRETORIO, 0, 100_000).unwrap().iter().filter(|o| o.tabela == tabela && o.entidade_uuid == uuid).count())
+    };
+    let c = Conversa::nova();
+    let _k = Canal::novo(&[&c]);
+    let (uuid, bancada_id) = (uuid_do_agente(&c.endereco), texto_de("SELECT bancada_id FROM agentes WHERE endereco = ?", &c.endereco));
+    let mexer = || banco::com(|b| {
+        b.execute("UPDATE agentes SET nome = ? WHERE uuid = ?", params![format!("Nome {}", uuid::Uuid::new_v4()), uuid])?;
+        b.execute("UPDATE bancadas SET curto = ? WHERE bancada_id = ?", params![format!("curto-{}", uuid::Uuid::new_v4()), bancada_id])?;
+        Ok(())
+    }).unwrap();
+    // pública: o que muda sai pelo diretório
+    rede(EstadoRedeChatSnapshot { rede_ativa: true, ..Default::default() });
+    let (agentes, bancadas) = (ops_de("agentes", &uuid), ops_de("bancadas", &bancada_id));
+    mexer();
+    assert!(ops_de("agentes", &uuid) > agentes && ops_de("bancadas", &bancada_id) > bancadas, "a pública sai");
+    // privada: nada dela vai para o diretório, nem o nome da bancada nem as conversas
+    rede(EstadoRedeChatSnapshot { rede_ativa: true, bancadas_privadas: HashSet::from([bancada_id.clone()]), ..Default::default() });
+    let (agentes, bancadas) = (ops_de("agentes", &uuid), ops_de("bancadas", &bancada_id));
+    mexer();
+    assert_eq!((ops_de("agentes", &uuid), ops_de("bancadas", &bancada_id)), (agentes, bancadas), "a privada fica");
 }
 
 #[test]

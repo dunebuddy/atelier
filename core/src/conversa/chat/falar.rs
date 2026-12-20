@@ -205,7 +205,7 @@ struct Alvo {
 
 /// `falar { onde, texto, chamar, assunto }`. `em_chamado`: o turno começou pelo chat; `volta`: o canal em que ele responde;
 /// `ouviu`: o que disseram a ele há pouco.
-pub fn falar(bancada: &str, eu: &Linha, em_chamado: bool, volta: Option<i64>, licenca: Licenca, ouviu: &Ouviu, a: &Value) -> Res<String> {
+pub fn falar(bancada: &str, eu: &Linha, em_chamado: bool, volta: Option<i64>, licenca: Licenca, remota: bool, ouviu: &Ouviu, a: &Value) -> Res<String> {
     let texto = a["texto"].as_str().unwrap_or("").trim();
     if texto.is_empty() {
         return invalido("informe `texto`");
@@ -272,7 +272,7 @@ pub fn falar(bancada: &str, eu: &Linha, em_chamado: bool, volta: Option<i64>, li
         let m = banco::dizer(c, canal, "fala", Some(mim.id), texto)?;
         for a in &alvo.chamados {
             banco::entrar(c, canal, a.id)?;
-            chamar::chamado_de_agente(c, m, a.id, volta, licenca)?;
+            chamar::chamado_de_agente(c, m, a.id, volta, licenca, remota.then(|| chamar::LicencaRemota::do_teto(Some(licenca))))?;
         }
         Ok((canal, m, k, !banco::ajudas(c, canal)?.is_empty()))
     })?;

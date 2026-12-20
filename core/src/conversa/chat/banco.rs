@@ -105,6 +105,7 @@ const MIGRACOES: &[&str] = &[
     ALTER TABLE chamados ADD COLUMN tentativa INTEGER NOT NULL DEFAULT 1;
     ALTER TABLE chamados ADD COLUMN licenca_teto TEXT NOT NULL DEFAULT '';
     ALTER TABLE chamados ADD COLUMN origem_remota INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE chamados ADD COLUMN autorizado_rpc INTEGER NOT NULL DEFAULT 0;    -- estritamente local: nunca vai no diário. Só o RPC `chat.chamar` liga num chamado de outro computador
     ALTER TABLE chamados ADD COLUMN lida_hlc TEXT NOT NULL DEFAULT '';
     ALTER TABLE chamados ADD COLUMN hlc TEXT NOT NULL DEFAULT '';
     CREATE UNIQUE INDEX agentes_uuid ON agentes(uuid) WHERE uuid <> '';
@@ -148,6 +149,7 @@ const MIGRACOES: &[&str] = &[
       criado_em TEXT NOT NULL, decidido_em TEXT, decidido_por TEXT, hlc TEXT NOT NULL
     );
     CREATE INDEX chat_quarentena_canal_estado ON chat_quarentena(canal_uuid, estado);
+    UPDATE chamados SET autorizado_rpc = 1 WHERE origem_remota = 0;               -- o que já havia nasceu aqui
     "#,
 ];
 
@@ -257,12 +259,15 @@ pub fn recomecar_para_device(c: &Connection, local_device_id: &str) -> Res<()> {
          WHERE estado = 'esperando' AND (executor_device_id = ?1 OR executor_device_id = '')
          AND mensagem IN (SELECT m.id FROM mensagens m WHERE NOT {espera})"
     ), [local_device_id])?;
-    // Quem chamou lê as respostas ao voltar. Uma fala humana remota também tem autor legado NULL.
+    // Quem chamou lê as respostas ao voltar. Uma fala humana remota também tem autor legado NULL. Quem tem a conversa aqui só
+    // conta se o Bastão dela é daqui de fato: o `device_id` do agente vem do diário e pode já ser de antes de ele passar a outro.
+    let longe = bastao_em_outro(c, local_device_id)?;
     c.execute(&format!(
         "UPDATE chamados AS alvo SET lida_em = ?2 WHERE lida_em IS NULL
          AND EXISTS (SELECT 1 FROM mensagens m LEFT JOIN agentes a ON a.id = m.autor
                      WHERE m.id = alvo.mensagem AND (
-                        (m.autor IS NOT NULL AND (a.device_id = ?1 OR a.device_id = '' AND alvo.executor_device_id IN (?1, '')))
+                        (m.autor IS NOT NULL AND m.autor NOT IN ({longe})
+                            AND (a.device_id = ?1 OR a.device_id = '' AND alvo.executor_device_id IN (?1, '')))
                         OR (m.autor IS NULL AND alvo.executor_device_id IN (?1, '')
                             AND (m.autor_json = '' OR json_extract(m.autor_json, '$.id') = ?1))))
          AND mensagem NOT IN (
@@ -270,6 +275,17 @@ pub fn recomecar_para_device(c: &Connection, local_device_id: &str) -> Res<()> {
              WHERE h.estado IN ('fila', 'esperando') OR {espera})"
     ), params![local_device_id, db::agora()])?;
     Ok(())
+}
+
+/// Os agentes (ids, separados por vírgula; `-1` se não houver) cuja conversa está aqui mas cujo Bastão é de outro computador.
+fn bastao_em_outro(c: &Connection, local: &str) -> Res<String> {
+    let aqui: Vec<(i64, String, i64)> = c.prepare("SELECT id, bancada, conversa FROM agentes WHERE conversa IS NOT NULL")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
+    let mut ids: Vec<String> = aqui.into_iter()
+        .filter(|(_, bancada, conversa)| super::chamar::dono_do_bastao(bancada, *conversa).is_some_and(|(dono, _)| !super::chamar::bastao_e_daqui(&dono, local)))
+        .map(|(id, ..)| id.to_string()).collect();
+    ids.push("-1".into());
+    Ok(ids.join(","))
 }
 
 // ---------- agentes ----------
@@ -366,21 +382,34 @@ pub fn e_endereco(s: &str) -> bool {
     !s.is_empty() && tamanho_do_endereco(s) == s.len()
 }
 
-/// `casa/12` ou `casa/12-2` (a segunda conversa que teve aquele número), no começo de `s`.
+/// `casa/12`, `casa/12-2` (a segunda conversa que teve aquele número), `casa/12-a1b2` (o sufixo canônico de uma colisão de sync)
+/// ou `casa/12-2-a1b2` (as duas coisas), no começo de `s`.
 fn tamanho_do_endereco(s: &str) -> usize {
     let enquanto = |s: &str, f: fn(char) -> bool| s.find(|x| !f(x)).unwrap_or(s.len());
     let digitos = |s: &str| enquanto(s, |x| x.is_ascii_digit());
+    let hexa = |s: &str| enquanto(s, |x| x.is_ascii_digit() || ('a'..='f').contains(&x));
     let curto = enquanto(s, |x| x.is_ascii_lowercase() || x.is_ascii_digit() || x == '-');
     let Some(resto) = s[curto..].strip_prefix('/').filter(|_| curto > 0) else { return 0 };
     let n = digitos(resto);
     if n == 0 {
         return 0;
     }
-    let vez = resto[n..].strip_prefix('-').map(|s| {
-        let hex = enquanto(s, |x| x.is_ascii_digit() || ('a'..='f').contains(&x));
-        if hex == 4 { hex } else { digitos(s) }
-    }).filter(|v| *v > 0).map_or(0, |v| v + 1);
-    curto + 1 + n + vez
+    let base = curto + 1 + n;
+    let Some(depois) = resto[n..].strip_prefix('-') else { return base };
+    let (d, h) = (digitos(depois), hexa(depois));
+    // quatro hexadecimais que não são só dígitos: o sufixo canônico, e acaba aí
+    if h == 4 && d != h {
+        return base + 1 + h;
+    }
+    if d == 0 {
+        return base;
+    }
+    let base = base + 1 + d;
+    // a vez e o sufixo canônico juntos: `-2-a1b2`, e o próximo caractere não pode continuar a palavra
+    match depois[d..].strip_prefix('-') {
+        Some(s) if hexa(s) == 4 && !s[4..].starts_with(|x: char| x.is_ascii_alphanumeric()) => base + 1 + 4,
+        _ => base,
+    }
 }
 
 pub(super) fn do_agente(r: &rusqlite::Row) -> rusqlite::Result<Agente> {
@@ -468,8 +497,14 @@ fn conhecer_com_uuid(c: &Connection, bancada: &str, conversa: i64, nascida: &str
     let (bancada_id, conversa_uuid) = sync::identidade_conversa(c, bancada, conversa, nascida, conversa_uuid)?;
     let uuid = if conversa_uuid.is_empty() { sync::uuid_novo() } else { sync::agente_uuid_deterministico(&conversa_uuid) };
     if let Some(a) = agentes(c, "WHERE a.uuid = ?", [&uuid])?.pop() {
-        c.execute("UPDATE agentes SET bancada = ?, conversa = ?, nascida = ?, nome = ?, agente = ? WHERE id = ?",
-            params![bancada, conversa, nascida, nome, agente, a.id])?;
+        // apagada em outro computador (lápide): a conversa daqui não volta a ser a dele, e o apagado não ressuscita
+        let apagado: bool = c.query_row("SELECT apagado_hlc <> '' FROM agentes WHERE id = ?", [a.id], |r| r.get(0))?;
+        if apagado {
+            c.execute("UPDATE agentes SET nome = ?, agente = ? WHERE id = ?", params![nome, agente, a.id])?;
+        } else {
+            c.execute("UPDATE agentes SET bancada = ?, conversa = ?, nascida = ?, nome = ?, agente = ? WHERE id = ?",
+                params![bancada, conversa, nascida, nome, agente, a.id])?;
+        }
         return self::agente(c, a.id);
     }
     let endereco = livre(c, "SELECT 1 FROM agentes WHERE endereco = ?1 UNION ALL SELECT 1 FROM chat_apelidos_locais WHERE endereco = ?1 UNION ALL SELECT 1 FROM agentes WHERE conflito_endereco = 1 AND substr(endereco, 1, length(endereco)-5) = ?1", |n| if n == 1 { format!("{curto}/{conversa}") } else { format!("{curto}/{conversa}-{n}") })?;
@@ -592,6 +627,12 @@ pub fn membros(c: &Connection, canal: i64) -> Res<Vec<Agente>> {
     agentes(c, "JOIN membros m ON m.agente = a.id WHERE m.canal = ? AND m.saiu_em IS NULL ORDER BY m.rowid", [canal])
 }
 
+/// Todos os que já estiveram no canal, inclusive os que saíram ou cuja conversa foi apagada: quem viu o que se disse ali não deixa de
+/// ter visto. É daqui que sai o que decide se um canal é privado.
+pub fn membros_historicos(c: &Connection, canal: i64) -> Res<Vec<Agente>> {
+    agentes(c, "JOIN membros m ON m.agente = a.id WHERE m.canal = ? ORDER BY m.rowid", [canal])
+}
+
 pub fn entrar(c: &Connection, canal: i64, agente: i64) -> Res<()> {
     c.execute("INSERT INTO membros (canal, agente) VALUES (?, ?) ON CONFLICT DO UPDATE SET saiu_em = NULL", params![canal, agente])?;
     passou(c, agente)
@@ -642,13 +683,16 @@ pub fn da_para_repetir(c: &Connection, aviso: i64) -> Res<bool> {
     ), [aviso], |r| r.get(0))?)
 }
 
-/// Devolve à fila o que o app interrompeu deste agente no canal. Quem o chamou volta a esperar a resposta.
-pub fn repetir(c: &Connection, canal: i64, agente: i64) -> Res<()> {
+/// Devolve à fila o que o app interrompeu deste agente no canal. Quem o chamou volta a esperar a resposta. Devolve os chamados
+/// reabertos: `(chamado, mensagem)`.
+pub fn repetir(c: &Connection, canal: i64, agente: i64) -> Res<Vec<(i64, i64)>> {
+    let reabertos = c.prepare("SELECT id, mensagem FROM chamados WHERE agente = ? AND estado = 'interrompido' AND mensagem IN (SELECT id FROM mensagens WHERE canal = ?)")?
+        .query_map([agente, canal], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
     c.execute(
         "UPDATE chamados SET estado = 'fila', tentativa = tentativa + 1, comecou_em = NULL, terminou_em = NULL, lida_em = NULL, resposta = NULL WHERE agente = ? AND estado = 'interrompido' AND mensagem IN (SELECT id FROM mensagens WHERE canal = ?)",
         [agente, canal],
     )?;
-    Ok(())
+    Ok(reabertos)
 }
 
 /// Desiste dos chamados que ainda não acabaram e conta no canal. `onde` filtra sobre `h` (chamados) e `m` (mensagens).
@@ -854,6 +898,21 @@ mod testes {
         assert_eq!(l("um ` solto\n@casa/5 e `@casa/6"), ["casa/5", "casa/6"]);
         assert_eq!(l("``` sem fim @casa/7"), [] as [&str; 0]);
         assert_eq!(l("@Gerente @casa/ @/3 @types/node @casa/8-"), ["casa/8"]);
+        // a vez e o sufixo canônico de uma colisão de sync, juntos ou separados
+        assert_eq!(l("@casa/12-2-a1b2, @casa/12-a1b2 e @casa/12-12ab."), ["casa/12-2-a1b2", "casa/12-a1b2", "casa/12-12ab"]);
+        assert_eq!(l("@casa/12-2-a1b2x @casa/12-2-a1 @casa/12-1234"), ["casa/12-2", "casa/12-2", "casa/12-1234"]);
+        assert!(e_endereco("casa/12-2-a1b2") && !e_endereco("casa/12-2-a1b2x"));
+    }
+
+    #[test]
+    fn a_conversa_apagada_em_outro_computador_nao_ressuscita_ao_ser_registrada() {
+        let c = abrir(Path::new(":memory:")).unwrap();
+        let a = registrar(&c, "/x/casa", &linha(12, "Reforma")).unwrap();
+        // a lápide veio do diário: a conversa foi apagada lá
+        c.execute("UPDATE agentes SET conversa = NULL, apagado_hlc = '99' WHERE id = ?", [a.id]).unwrap();
+        let de_novo = registrar(&c, "/x/casa", &linha(12, "Reforma nova")).unwrap();
+        assert_eq!((de_novo.id, de_novo.conversa), (a.id, None), "o registro segue apagado");
+        assert_eq!(de_novo.nome, "Reforma nova");
     }
 
     #[test]

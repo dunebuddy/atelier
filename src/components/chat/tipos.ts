@@ -68,8 +68,9 @@ export interface Canal {
 export interface Mensagem { id: number; tipo: "fala" | "aviso" | "ajuda"; autor: string; hora: string; texto: string; para: string[]; /** no pedido de ajuda */ opcoes?: string[]; /** no aviso de que o app fechou antes da resposta: dá para chamar de novo */ de_novo?: boolean;
   uuid?: string; autor_info?: AutorInfo | null; citacoes?: CitacaoResolvida[] }
 
-/** Conectado: a conversa tem aba aberta, ou está trabalhando, ou esperando o Paulo. */
-export const remoto = (a: Agente) => a.situacao === "remota" || a.executor_online === true;
+/** Roda em outro computador que está no ar. Uma remota cujo computador não responde não conta: ela só aparece, sem estar conectada. */
+export const remoto = (a: Agente) => a.executor_online === true;
+/** Conectado: a conversa tem aba aberta, ou está trabalhando, ou esperando o Paulo; ou roda em outro computador que está no ar. */
 export const conectado = (a: Agente) => a.situacao === "parado" || a.situacao === "trabalhando" || a.situacao === "esperando" || remoto(a);
 /** Fechada também pode: acorda, responde e sai. */
 export const chamavel = (a: Agente) => conectado(a) || a.situacao === "fechada";

@@ -208,6 +208,14 @@ export function encontrarCanalPorUuidOuId(canais: Canal[], canalUuid?: string | 
   return (canalUuid ? canais.find((c) => c.uuid === canalUuid) : undefined) ?? (canalId !== undefined ? canais.find((c) => c.id === canalId) : undefined);
 }
 
+/** O número que uma mensagem tem nesta máquina, pelo uuid (que vale entre máquinas). Sem uuid, ou se ela não está entre as lidas, o `padrao`. */
+export async function numeroDaMensagem(canal: number, uuid: string | undefined, padrao: number) {
+  if (!uuid) return padrao;
+  const achar = () => estado.mensagens[canal]?.find((m) => m.uuid === uuid)?.id;
+  if (achar() === undefined && !estado.mensagens[canal]) await lerMensagens(canal).catch(() => undefined);
+  return achar() ?? padrao;
+}
+
 /** Leva à tela do chat, neste canal. */
 export function irAoCanal(canal: number, mensagem?: number) {
   mudar({ ir: { canal, mensagem } });

@@ -782,3 +782,133 @@ fn lote_invalido_reverte_tanto_as_linhas_quanto_o_diario() {
     assert_eq!(max_seq_canal(&b.c, CANAL_GERAL_UUID).unwrap(), seq);
     assert_eq!(b.receber(&fala).aplicadas, 1);
 }
+
+/// Um chamado de `a` para o agente `agente`, feito na mensagem do geral, já com as ops de `a` entregues a `b`.
+fn chamado_entre(a: &Replica, b: &Replica, agente: i64, licenca: Option<&str>, teto: &str) -> ChatSyncOp {
+    banco::transacao_local(&a.c, |c| {
+        let m = banco::dizer(c, 1, "fala", None, "Responda")?;
+        c.execute(
+            "INSERT INTO chamados(mensagem,agente,licenca,licenca_teto) VALUES (?,?,?,?)",
+            params![m, agente, licenca, teto],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    b.receber_todas(a.ops(ESCOPO_DIRETORIO).into_iter().chain(a.ops(CANAL_GERAL_UUID)));
+    a.ops(CANAL_GERAL_UUID).into_iter().rfind(|op| op.tabela == "chamados").unwrap()
+}
+
+#[test]
+fn o_diario_nunca_da_yolo_nem_autoriza_chamado_de_outro_par() {
+    let [a, b] = ["dev-A", "dev-B"].map(Replica::nova);
+    let (agente, _) = a.agente("/x/casa", 12, "");
+    let op = chamado_entre(&a, &b, agente, Some("yolo"), "");
+    let linha = |c: &Connection| -> (i64, i64, Option<String>, String) {
+        c.query_row("SELECT origem_remota, autorizado_rpc, licenca, licenca_teto FROM chamados", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap()
+    };
+    // veio de outro par: de origem remota, sem RPC, e o `yolo` e o teto vazio viram `pede`
+    assert_eq!(linha(&b.c), (1, 0, Some("pede".into()), "pede".into()));
+    // quem repassa o diário escrevendo o próprio device no lugar do de quem fez não muda isso
+    let [c_, d] = ["dev-C", "dev-D"].map(Replica::nova);
+    let (agente2, _) = c_.agente("/x/casa", 12, "");
+    let op2 = chamado_entre(&c_, &d, agente2, None, "");
+    assert_eq!(linha(&d.c), (1, 0, None, "pede".into()), "sem licença vinda do par, o teto é `pede`");
+    let forjada = ChatSyncOp { op_id: "forjada".into(), device_id: "dev-D".into(), ..op2 };
+    aplicar_op_remota(&d.c, "dev-D", "dev-C", &forjada).unwrap();
+    assert_eq!(linha(&d.c).0, 1);
+    // `planeja` continua `planeja`
+    let planeja = alterar(&op, "planeja", "99", json!({"licenca":"planeja","licenca_teto":"planeja","estado_hlc":"99"}));
+    b.receber(&planeja);
+    assert_eq!(linha(&b.c), (1, 0, Some("planeja".into()), "planeja".into()));
+    // o diário não carrega `autorizado_rpc`, nem de ida
+    assert!(!op.payload_json.contains("autorizado"));
+}
+
+#[test]
+fn op_remota_nao_mexe_na_licenca_de_chamado_que_nasceu_aqui() {
+    let [a, b] = ["dev-A", "dev-B"].map(Replica::nova);
+    let (agente, _) = a.agente("/x/casa", 12, "");
+    let op = chamado_entre(&a, &b, agente, Some("pede"), "");
+    // `b` tem o chamado dele, do Paulo ou de um agente daqui: nasceu aqui e roda aqui
+    b.c.execute("UPDATE chamados SET origem_remota = 0, autorizado_rpc = 1, licenca = 'yolo', licenca_teto = '', executor_device_id = 'dev-B'", []).unwrap();
+    let mexida = alterar(&op, "mexe", "99", json!({"estado":"lendo","licenca":"planeja","licenca_teto":"planeja","estado_hlc":"99"}));
+    b.receber(&mexida);
+    let (estado, licenca, teto, autorizado): (String, String, String, i64) =
+        b.c.query_row("SELECT estado, licenca, licenca_teto, autorizado_rpc FROM chamados", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
+    assert_eq!((estado.as_str(), licenca.as_str(), teto.as_str(), autorizado), ("lendo", "yolo", "", 1), "o estado anda; a licença e a autorização, não");
+    // o que roda lá fora e só volta com o estado dele continua sendo do Paulo: não vira de origem remota
+    b.c.execute("UPDATE chamados SET estado = 'fila', origem_remota = 0, autorizado_rpc = 0, executor_device_id = 'dev-A', licenca_teto = 'pede'", []).unwrap();
+    let estado_dele = alterar(&op, "dele", "9a", json!({"estado":"respondido","estado_hlc":"9a","licenca":"yolo"}));
+    b.receber(&estado_dele);
+    let (estado, origem, teto): (String, i64, String) =
+        b.c.query_row("SELECT estado, origem_remota, licenca_teto FROM chamados", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    assert_eq!((estado.as_str(), origem, teto.as_str()), ("respondido", 0, "pede"));
+}
+
+#[test]
+fn apagar_canal_e_mensagem_vale_mesmo_com_relogio_atrasado() {
+    let [a, b] = ["dev-A", "dev-B"].map(Replica::nova);
+    let canal = banco::transacao_local(&a.c, |c| {
+        c.execute("INSERT INTO canais(especie, nome, criado_em) VALUES ('canal', 'x', 'ontem')", [])?;
+        let k = c.last_insert_rowid();
+        banco::dizer(c, k, "fala", None, "oi")?;
+        Ok(k)
+    })
+    .unwrap();
+    let uuid_canal = escopo(&a.c, canal);
+    b.receber_todas(a.ops(ESCOPO_DIRETORIO));
+    b.receber_todas(a.ops(&uuid_canal));
+    let ops = a.ops(&uuid_canal);
+    let do_canal = ops.iter().find(|o| o.tabela == "canais").unwrap();
+    let da_mensagem = ops.iter().find(|o| o.tabela == "mensagens").unwrap();
+    // a lápide chega com o relógio atrás do que `b` já tem
+    b.receber(&alterar(do_canal, "lapide", "00", json!({"apagado_em":"hoje"})));
+    b.receber(&alterar(da_mensagem, "lapide", "00", json!({"apagado_em":"hoje"})));
+    assert_eq!(escalar::<String>(&b.c, "SELECT apagado_em FROM canais WHERE uuid <> ''  AND especie = 'canal'"), "hoje");
+    assert_eq!(escalar::<String>(&b.c, "SELECT apagado_em FROM mensagens WHERE texto = 'oi'"), "hoje");
+    // e o resto não volta atrás por causa dela
+    assert_eq!(escalar::<String>(&b.c, "SELECT texto FROM mensagens WHERE apagado_em = 'hoje'"), "oi");
+    assert_eq!(escalar::<String>(&b.c, "SELECT nome FROM canais WHERE especie = 'canal'"), "x");
+    assert_ne!(escalar::<String>(&b.c, "SELECT hlc FROM mensagens WHERE texto = 'oi'"), "00");
+    // a lápide não some por uma op mais nova que não a conheça
+    b.receber(&alterar(da_mensagem, "nova", "zz", json!({"texto":"oi!"})));
+    assert_eq!(escalar::<String>(&b.c, "SELECT apagado_em FROM mensagens WHERE texto = 'oi!'"), "hoje");
+}
+
+#[test]
+fn migra_pasta_de_bancada_clonada_sem_abortar() {
+    let pasta = PastaTeste::nova();
+    let caminho = pasta.0.join("chat.db");
+    let casas = ["casa", "casa2"].map(|n| {
+        let b = pasta.0.join(n);
+        std::fs::create_dir(&b).unwrap();
+        // a pasta foi copiada: a identidade da bancada e a da conversa são as mesmas nas duas
+        Connection::open(b.join("atelier.db")).unwrap().execute_batch(
+            "CREATE TABLE sync_meta (chave TEXT, valor TEXT);
+             INSERT INTO sync_meta VALUES ('bancada_id','bancada-clonada');
+             CREATE TABLE conversas (id INTEGER, uuid TEXT, criada_em TEXT);
+             INSERT INTO conversas VALUES (12, 'conversa-clonada', 'ontem');",
+        ).unwrap();
+        b
+    });
+    let c = Connection::open(&caminho).unwrap();
+    let v1 = include_str!("../src/conversa/chat/banco.rs").split_once("const MIGRACOES").unwrap().1.split_once("r#\"").unwrap().1.split_once("\"#,").unwrap().0;
+    c.execute_batch(v1).unwrap();
+    for (n, b) in casas.iter().enumerate() {
+        c.execute("INSERT INTO bancadas VALUES (?, ?)", params![b.to_str().unwrap(), format!("casa{n}")]).unwrap();
+        c.execute(
+            "INSERT INTO agentes(endereco, bancada, conversa, nascida, passou, nome) VALUES (?, ?, 12, 'ontem', 1, 'Revisão')",
+            params![format!("casa{n}/12"), b.to_str().unwrap()],
+        ).unwrap();
+    }
+    c.execute_batch("PRAGMA user_version = 1;").unwrap();
+    drop(c);
+    let c = banco::abrir_com_device(&caminho, &DeviceLocal::para_teste("dev-A", "linux")).unwrap();
+    assert_eq!(escalar::<i64>(&c, "PRAGMA user_version"), 2);
+    assert_eq!(escalar::<i64>(&c, "SELECT COUNT(DISTINCT uuid) FROM agentes WHERE uuid <> ''"), 2, "cada registro com o seu uuid");
+    assert_eq!(
+        escalar::<i64>(&c, &format!("SELECT COUNT(*) FROM agentes WHERE uuid = '{}'", agente_uuid_deterministico("conversa-clonada"))),
+        1,
+        "um deles fica com o determinístico"
+    );
+}

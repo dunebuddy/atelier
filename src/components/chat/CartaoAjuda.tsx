@@ -4,10 +4,11 @@ import { falhou } from "../../ui";
 import { hora } from "../conversa/hora";
 import { Quem } from "./Quem";
 import { TextoDoChat } from "./TextoDoChat";
+import type { CitacaoResolvida } from "./tipos";
 
 /** Um agente parou a troca e pede ajuda ao Paulo. A resposta é uma mensagem no canal: escrita embaixo ou numa das opções. */
-export function CartaoAjuda({ mensagem, autor, quando, texto, opcoes, aberta, foco = false, resposta, verAgente, responder, abrir }: {
-  mensagem: number; autor?: string; quando?: string; texto: string; opcoes: string[];
+export function CartaoAjuda({ mensagem, autor, quando, texto, citacoes, opcoes, aberta, foco = false, resposta, verAgente, responder, abrir }: {
+  mensagem: number; autor?: string; quando?: string; texto: string; citacoes?: CitacaoResolvida[]; opcoes: string[];
   /** falso: já respondida, ou o canal foi encerrado. Fica no histórico, sem botões */
   aberta: boolean; foco?: boolean;
   /** na conversa do agente: o que o Paulo respondeu no canal */
@@ -21,7 +22,7 @@ export function CartaoAjuda({ mensagem, autor, quando, texto, opcoes, aberta, fo
   return (
     <section className={`ch-cartao ch-ajuda${aberta ? " aberta" : ""}${foco ? " ch-foco" : ""}`} data-msg={mensagem} aria-label="Pedido de ajuda">
       <header><Hand size={16} /> {autor && <Quem id={autor} selo={false} />} <span>{aberta ? "pede a sua ajuda" : "pediu a sua ajuda"}</span><time className="cv-hora" dateTime={quando}>{hora(quando)}</time></header>
-      <TextoDoChat texto={texto} verAgente={verAgente} />
+      <TextoDoChat texto={texto} citacoes={citacoes} verAgente={verAgente} />
       {aberta && responder && opcoes.length > 0 && (
         <div className="ch-opcoes">
           {opcoes.map((o, k) => (

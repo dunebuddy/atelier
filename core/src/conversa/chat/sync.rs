@@ -1,5 +1,6 @@
 //! Diário e aplicação passiva das operações do chat. As referências no fio são UUIDs.
 use super::banco::{self, Agente};
+use super::chamar::LicencaRemota;
 use crate::db::{self, Erro, Res};
 use crate::sync::DeviceLocal;
 use crate::sync::identidade::{Hlc, agora_ms, tag_de_id};
@@ -384,10 +385,17 @@ pub(super) fn preencher_identidades(c: &Connection) -> Res<()> {
             params![a.bancada, uuid_novo()],
         )?;
         let (bancada_id, conversa_uuid) = identidade_conversa(c, &a.bancada, a.conversa.unwrap_or(0), &a.nascida, "")?;
+        // uma pasta de bancada clonada repete a conversa: o uuid determinístico já é de outro registro, e a migração segue com um novo
         let uuid = if conversa_uuid.is_empty() {
             uuid_novo()
         } else {
-            agente_uuid_deterministico(&conversa_uuid)
+            let deterministico = agente_uuid_deterministico(&conversa_uuid);
+            let usado = c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM agentes WHERE uuid = ? AND id <> ?)",
+                params![deterministico, id],
+                |r| r.get::<_, bool>(0),
+            )?;
+            if usado { uuid_novo() } else { deterministico }
         };
         let autor = json(&autor_agente(&uuid, &a.endereco))?;
         c.execute("UPDATE agentes SET uuid = ?, bancada_id = ?, conversa_uuid = ?, device_id = ?, autor_json = ? WHERE id = ?",
@@ -539,6 +547,8 @@ pub(super) fn emitir_pendentes(c: &Connection) -> Res<Vec<String>> {
     )?;
     sem_captura(c, |c| {
         let mut escopos = BTreeSet::new();
+        // o diretório sai da máquina: o que é de bancada privada (e só ela sabe que existe) fica de fora
+        let snap = super::chamar::estado_rede();
         for &(tabela, sql) in SNAPSHOTS {
             let pendentes = c
                 .prepare("SELECT linha, campos FROM chat_pendentes WHERE tabela = ? ORDER BY linha")?
@@ -555,6 +565,19 @@ pub(super) fn emitir_pendentes(c: &Connection) -> Res<Vec<String>> {
                 else {
                     continue;
                 };
+                if canal_uuid == ESCOPO_DIRETORIO && snap.rede_ativa {
+                    let origem = match tabela {
+                        "bancadas" => Some("SELECT caminho, bancada_id FROM bancadas WHERE rowid = ?"),
+                        "agentes" => Some("SELECT bancada, bancada_id FROM agentes WHERE id = ?"),
+                        _ => None,
+                    };
+                    if let Some(origem) = origem {
+                        let (caminho, bancada_id): (String, String) = c.query_row(origem, [linha], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                        if super::chamar::bancada_privada_por(&snap, &caminho, &bancada_id) {
+                            continue;
+                        }
+                    }
+                }
                 escopos.insert(canal_uuid.clone());
                 let autor = match tabela {
                     "mensagens" | "agentes" => {
@@ -941,7 +964,7 @@ fn aplicar(
     if !p.is_object() {
         return Err(Erro::Invalido("Payload do chat precisa ser um objeto".into()));
     }
-    match materializar(c, local, op, &p, escopo)? {
+    match materializar(c, local, peer, op, &p, escopo)? {
         Aplicacao::Aguarda(uuid) => {
             c.execute(
                 "INSERT INTO chat_sync_inbox VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -1056,7 +1079,7 @@ macro_rules! referencia {
     }};
 }
 
-fn materializar(c: &Connection, local: &str, op: &ChatSyncOp, p: &Value, escopo: &str) -> Res<Aplicacao> {
+fn materializar(c: &Connection, local: &str, peer: &str, op: &ChatSyncOp, p: &Value, escopo: &str) -> Res<Aplicacao> {
     match (op.tabela.as_str(), escopo) {
         ("bancadas", ESCOPO_DIRETORIO) => aplicar_bancada(c, op, p),
         // Aceita também o anúncio de agente junto ao canal.
@@ -1070,7 +1093,7 @@ fn materializar(c: &Connection, local: &str, op: &ChatSyncOp, p: &Value, escopo:
             match op.tabela.as_str() {
                 "mensagens" => aplicar_mensagem(c, op, p, canal),
                 "membros" => aplicar_membro(c, op, p, canal),
-                _ => aplicar_chamado(c, local, op, p, canal),
+                _ => aplicar_chamado(c, local, peer, op, p, canal),
             }
         }
         _ => Err(Erro::Invalido(
@@ -1379,7 +1402,7 @@ fn aplicar_canal(c: &Connection, op: &ChatSyncOp, p: &Value) -> Res<Aplicacao> {
             parado = IIF(excluded.hlc > canais.hlc, excluded.parado, canais.parado),
             hlc = MAX(canais.hlc, excluded.hlc),
             apagado_em = COALESCE(MAX(canais.apagado_em, excluded.apagado_em), canais.apagado_em, excluded.apagado_em)
-         WHERE excluded.hlc > canais.hlc
+         WHERE excluded.hlc > canais.hlc OR (canais.apagado_em IS NULL AND excluded.apagado_em IS NOT NULL)
          ", params![op.entidade_uuid, especie, texto(p, "nome"), texto(p, "assunto"), texto(p, "criado_em"),
             criado, criado_por_json, op.hlc, encerrado, encerrado_por_json, encerrado_em, encerrado_hlc,
             p["conclusao"].as_str(), flag(p, "parado"), p["apagado_em"].as_str()],
@@ -1423,11 +1446,17 @@ fn aplicar_mensagem(c: &Connection, op: &ChatSyncOp, p: &Value, canal: i64) -> R
         "INSERT INTO mensagens(uuid, canal, especie, autor, autor_json, texto, criada_em, citacoes_json, opcoes, resposta, hlc, apagado_em)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(uuid) WHERE uuid <> '' DO UPDATE SET
-            especie = excluded.especie, autor = excluded.autor, autor_json = excluded.autor_json,
-            texto = excluded.texto, criada_em = excluded.criada_em, citacoes_json = excluded.citacoes_json,
-            opcoes = excluded.opcoes, resposta = excluded.resposta, hlc = excluded.hlc,
+            especie = IIF(excluded.hlc > mensagens.hlc, excluded.especie, mensagens.especie),
+            autor = IIF(excluded.hlc > mensagens.hlc, excluded.autor, mensagens.autor),
+            autor_json = IIF(excluded.hlc > mensagens.hlc, excluded.autor_json, mensagens.autor_json),
+            texto = IIF(excluded.hlc > mensagens.hlc, excluded.texto, mensagens.texto),
+            criada_em = IIF(excluded.hlc > mensagens.hlc, excluded.criada_em, mensagens.criada_em),
+            citacoes_json = IIF(excluded.hlc > mensagens.hlc, excluded.citacoes_json, mensagens.citacoes_json),
+            opcoes = IIF(excluded.hlc > mensagens.hlc, excluded.opcoes, mensagens.opcoes),
+            resposta = IIF(excluded.hlc > mensagens.hlc, excluded.resposta, mensagens.resposta),
+            hlc = MAX(mensagens.hlc, excluded.hlc),
             apagado_em = COALESCE(excluded.apagado_em, mensagens.apagado_em)
-         WHERE excluded.hlc > mensagens.hlc",
+         WHERE excluded.hlc > mensagens.hlc OR (mensagens.apagado_em IS NULL AND excluded.apagado_em IS NOT NULL)",
         params![op.entidade_uuid, canal, especie, autor, autor_json, texto(p, "texto"), texto(p, "criada_em"),
             json(&citacoes)?, p["opcoes"].as_str(), resposta, op.hlc, p["apagado_em"].as_str()],
     )? > 0;
@@ -1488,7 +1517,7 @@ fn rank(estado: &str) -> Res<(u8, bool)> {
     })
 }
 
-fn aplicar_chamado(c: &Connection, local: &str, op: &ChatSyncOp, p: &Value, canal: i64) -> Res<Aplicacao> {
+fn aplicar_chamado(c: &Connection, local: &str, peer: &str, op: &ChatSyncOp, p: &Value, canal: i64) -> Res<Aplicacao> {
     let m = obrigatorio(p, "mensagem_uuid")?;
     let a = obrigatorio(p, "agente_uuid")?;
     let Some(mensagem) = mensagem_no_canal(c, canal, m)? else {
@@ -1540,10 +1569,22 @@ fn aplicar_chamado(c: &Connection, local: &str, op: &ChatSyncOp, p: &Value, cana
         .as_str()
         .filter(|d| !d.is_empty())
         .unwrap_or(&op.device_id);
+    // Tudo o que vem de outro par é de origem remota, seja o que for que `op.device_id` diga: quem repassa um diário pode escrever
+    // nele o que quiser. A licença nunca passa de `pede`, e sem ela o teto também é `pede`.
+    let remoto = peer != local || op.device_id != local;
+    let (licenca, licenca_teto) = if remoto {
+        let licenca = p["licenca"].as_str().map(|l| if l == "planeja" { "planeja" } else { "pede" });
+        let teto = LicencaRemota::parse(texto(p, "licenca_teto")).map_or("pede", LicencaRemota::as_str);
+        (licenca, teto)
+    } else {
+        (p["licenca"].as_str(), texto(p, "licenca_teto"))
+    };
+    // `autorizado_rpc` é só daqui: o diário não o traz nem o leva, e quem o liga é o RPC `chat.chamar`.
+    // Um chamado que nasceu aqui (`origem_remota = 0`) não perde licença nem teto por uma op de outro par.
     Ok(Aplicacao::linhas(c.execute(
         "INSERT INTO chamados(uuid, mensagem, agente, estado, tentativa, executor_device_id, executor_geracao,
-             devolve, licenca, licenca_teto, resposta, comecou_em, terminou_em, lida_em, lida_hlc, hlc, origem_remota)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             devolve, licenca, licenca_teto, resposta, comecou_em, terminou_em, lida_em, lida_hlc, hlc, origem_remota, autorizado_rpc)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 0)
          ON CONFLICT(mensagem, agente) DO UPDATE SET
              uuid = excluded.uuid,
              estado = IIF(?18, excluded.estado, chamados.estado),
@@ -1551,8 +1592,9 @@ fn aplicar_chamado(c: &Connection, local: &str, op: &ChatSyncOp, p: &Value, cana
              executor_device_id = IIF(?18, excluded.executor_device_id, chamados.executor_device_id),
              executor_geracao = IIF(?18, excluded.executor_geracao, chamados.executor_geracao),
              devolve = IIF(?18, excluded.devolve, chamados.devolve),
-             licenca = IIF(?18, excluded.licenca, chamados.licenca),
-             licenca_teto = IIF(?18, excluded.licenca_teto, chamados.licenca_teto),
+             licenca = IIF(?18 AND (chamados.origem_remota = 1 OR NOT ?17), excluded.licenca, chamados.licenca),
+             licenca_teto = IIF(?18 AND (chamados.origem_remota = 1 OR NOT ?17), excluded.licenca_teto, chamados.licenca_teto),
+             origem_remota = IIF(chamados.origem_remota = 1 OR (?17 AND chamados.executor_device_id IN (?20, '')), 1, 0),
              resposta = IIF(?18, excluded.resposta, chamados.resposta),
              comecou_em = IIF(?18, excluded.comecou_em, chamados.comecou_em),
              terminou_em = IIF(?18, excluded.terminou_em, chamados.terminou_em),
@@ -1569,17 +1611,18 @@ fn aplicar_chamado(c: &Connection, local: &str, op: &ChatSyncOp, p: &Value, cana
             executor,
             p["executor_geracao"].as_i64().unwrap_or(0),
             devolve,
-            p["licenca"].as_str(),
-            texto(p, "licenca_teto"),
+            licenca,
+            licenca_teto,
             resposta,
             p["comecou_em"].as_str(),
             p["terminou_em"].as_str(),
             p["lida_em"].as_str(),
             lida_hlc,
             estado_hlc,
-            op.device_id != local,
+            remoto,
             ganha,
-            leitura
+            leitura,
+            local
         ],
     )?))
 }

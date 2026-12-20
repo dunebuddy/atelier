@@ -103,6 +103,8 @@ struct Chamado {
     /// chamado por um agente (ou de outro computador): não é a fala do Paulo
     de_agente: bool,
     remota: bool,
+    /// o RPC `chat.chamar` autorizou este chamado a rodar aqui; só importa para o que veio de outro computador
+    autorizado_rpc: bool,
     /// o computador que o executa; vazio: este
     executor: String,
     resposta: Option<i64>,
@@ -110,14 +112,14 @@ struct Chamado {
 }
 
 fn chamados(c: &Connection, onde: &str, agente: i64) -> Res<Vec<Chamado>> {
-    Ok(c.prepare(&format!("SELECT h.id, h.mensagem, m.canal, h.agente, h.estado, h.devolve, h.licenca, h.resposta, h.terminou_em, h.executor_device_id, h.licenca_teto, h.origem_remota FROM chamados h JOIN mensagens m ON m.id = h.mensagem WHERE {onde} ORDER BY h.id"))?
+    Ok(c.prepare(&format!("SELECT h.id, h.mensagem, m.canal, h.agente, h.estado, h.devolve, h.licenca, h.resposta, h.terminou_em, h.executor_device_id, h.licenca_teto, h.origem_remota, h.autorizado_rpc FROM chamados h JOIN mensagens m ON m.id = h.mensagem WHERE {onde} ORDER BY h.id"))?
         .query_map([agente], |r| {
             let (dele, remota): (Option<Licenca>, bool) = (r.get::<_, Option<String>>(6)?.map(|l| Licenca::de(&l)), r.get::<_, i64>(11)? != 0);
             // o que veio de outro computador leva o teto: ele nunca é mais que `pede`, e o que vier vazio ou estranho também é
             let teto = licenca_do_chamado(&r.get::<_, String>(10)?, remota);
             Ok(Chamado {
                 id: r.get(0)?, mensagem: r.get(1)?, canal: r.get(2)?, agente: r.get(3)?, estado: r.get(4)?, devolve: r.get(5)?,
-                licenca: [dele, teto].into_iter().flatten().min(), de_agente: dele.is_some() || remota, remota, executor: r.get(9)?,
+                licenca: [dele, teto].into_iter().flatten().min(), de_agente: dele.is_some() || remota, remota, autorizado_rpc: r.get::<_, i64>(12)? != 0, executor: r.get(9)?,
                 resposta: r.get(7)?, terminou_em: r.get(8)?,
             })
         })?.collect::<Result<_, _>>()?)
@@ -163,10 +165,22 @@ fn respostas(c: &Connection, eu: &Agente, preso: &impl Fn(i64, i64) -> Res<bool>
 /// O próximo chamado da fila, com os outros do mesmo canal.
 fn da_fila(c: &Connection, eu: &Agente, local: &str, so_yolo: bool, preso: &impl Fn(i64, i64) -> Res<bool>) -> Res<Option<Motivo>> {
     let mut achado: Option<Motivo> = None;
+    // lido uma vez, e só se houver chamado de outro computador: o controle remoto pode ter sido bloqueado depois que ele chegou
+    let mut bloqueado: Option<bool> = None;
     for h in chamados(c, "h.agente = ? AND h.estado = 'fila'", eu.id)? {
         // o que outro computador executa não é daqui: não se rouba, e fica como está
         if !h.executor.is_empty() && h.executor != local {
             continue;
+        }
+        if h.remota {
+            // o diário (P1) só traz o chamado: quem manda rodar é o RPC `chat.chamar`, que conferiu quem pediu
+            if !h.autorizado_rpc {
+                continue;
+            }
+            // e com o controle remoto bloqueado ele espera na fila, sem virar `lendo`
+            if *bloqueado.get_or_insert_with(|| chamar::estado_rede().controle_remoto_bloqueado) {
+                continue;
+            }
         }
         if preso(h.canal, if h.de_agente { i64::MAX } else { h.mensagem })? || so_yolo && h.licenca.is_some_and(|l| l != Licenca::Yolo) {
             continue;

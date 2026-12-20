@@ -68,15 +68,7 @@ fn calcular_checksum(entropia: &[u8; TAMANHO_ENTROPIA]) -> [u8; TAMANHO_CHECKSUM
     chk
 }
 
-/// Formata uma chave pública Ed25519 de 32 bytes como `dono_id` canônico (hex minúsculo de 64 chars).
-pub fn dono_id_de_pub(dono_pub: &[u8; 32]) -> String {
-    let mut out = String::with_capacity(64);
-    for b in dono_pub {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
+pub use super::dono_id_de_pub;
 
 /// Deriva a tag visual de 4 caracteres de `BLAKE3(dono_pub)` sem `0/o/1/l/i` (§3.3).
 ///

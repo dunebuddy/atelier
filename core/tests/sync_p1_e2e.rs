@@ -2083,19 +2083,19 @@ async fn e2e_5_seguranca_fraude_assinatura_hlc_futuro_e_isolamento_companion() {
         .await
         .unwrap();
 
-    // Companion recebe "Doc X Autorizado" da Bancada X
-    aguardar_ate(
-        Duration::from_secs(6),
-        || {
-            let conn_cx = no_comp.abrir_banco(&caminho_comp_x);
-            db::listar_itens(&conn_cx, &Filtro::default())
+    // Companion v0.6.0: mesmo na bancada X autorizada, o servidor NÃO empurra nem aceita P1 de dados
+    // (o app lê por RPCs explícitos). "Doc X Autorizado" NÃO chega ao Companion.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    {
+        let conn_cx = no_comp.abrir_banco(&caminho_comp_x);
+        assert!(
+            !db::listar_itens(&conn_cx, &Filtro::default())
                 .unwrap()
                 .iter()
-                .any(|i| i.titulo == "Doc X Autorizado")
-        },
-        "Companion receber conteúdo da bancada X autorizada",
-    )
-    .await;
+                .any(|i| i.titulo == "Doc X Autorizado"),
+            "Companion não pode receber itens da bancada por P1"
+        );
+    }
 
     // 3. Companion tenta pedir watermarks da Bancada Y não autorizada -> A rejeita explicitamente!
     let mut conn_comp_y = no_comp
@@ -3337,24 +3337,17 @@ async fn e2e_f4r2_a4_companion_sync_pos_revogacao_v1_e_v2_sem_travar() {
         .await
         .unwrap();
 
-    aguardar_ate(
-        Duration::from_secs(10),
-        || {
-            let Some(cam_c1) = no_comp1.caminho_bancada("BancadaX") else {
-                return false;
-            };
-            let cc1 = no_comp1.abrir_banco(&cam_c1);
-            let itens = db::listar_itens(&cc1, &Filtro::default()).unwrap();
-            let tem_v1 = itens.iter().any(|i| i.titulo == "Item Historico de R v1");
-            let tem_v2 = itens.iter().any(|i| i.titulo == "Item Novo de A v2");
-            let inbox: i64 = cc1
-                .query_row("SELECT COUNT(*) FROM sync_inbox", [], |r| r.get(0))
-                .unwrap();
-            tem_v1 && tem_v2 && inbox == 0
-        },
-        "Companion1 (pré-revogação) atualizar para v2 e sincronizar item histórico de R (v1) + item de A (v2)",
-    )
-    .await;
+    // Companion v0.6.0: o P1 de dados é bloqueado no servidor; Companion1 mantém as chaves (v1+v2) mas NÃO
+    // recebe os itens (nem o histórico de R, nem o novo de A). O que chega é só catálogo/vigência.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    if let Some(cam) = no_comp1.caminho_bancada("BancadaX") {
+        let c = no_comp1.abrir_banco(&cam);
+        let itens = db::listar_itens(&c, &Filtro::default()).unwrap();
+        assert!(
+            !itens.iter().any(|i| i.titulo == "Item Historico de R v1" || i.titulo == "Item Novo de A v2"),
+            "Companion1 não pode receber itens da bancada por P1"
+        );
+    }
 
     let anel_c1 = no_comp1.chaveiro.carregar_anel(&dono_id).unwrap().unwrap();
     assert!(anel_c1.k_cofre_sync.is_empty(), "Companion1 NUNCA pode receber K_cofre_sync");
@@ -3390,24 +3383,17 @@ async fn e2e_f4r2_a4_companion_sync_pos_revogacao_v1_e_v2_sem_travar() {
         .await
         .unwrap();
 
-    aguardar_ate(
-        Duration::from_secs(10),
-        || {
-            let Some(cam_c2) = no_comp2.caminho_bancada("BancadaX") else {
-                return false;
-            };
-            let cc2 = no_comp2.abrir_banco(&cam_c2);
-            let itens = db::listar_itens(&cc2, &Filtro::default()).unwrap();
-            let tem_v1 = itens.iter().any(|i| i.titulo == "Item Historico de R v1");
-            let tem_v2 = itens.iter().any(|i| i.titulo == "Item Novo de A v2");
-            let inbox: i64 = cc2
-                .query_row("SELECT COUNT(*) FROM sync_inbox", [], |r| r.get(0))
-                .unwrap();
-            tem_v1 && tem_v2 && inbox == 0
-        },
-        "Companion2 (pós-revogação) sincronizar item histórico de R (v1) + item de A (v2) sem travar",
-    )
-    .await;
+    // Companion v0.6.0: o P1 de dados é bloqueado no servidor; Companion2 mantém as chaves (v1+v2) mas NÃO
+    // recebe os itens (nem o histórico de R, nem o novo de A). O que chega é só catálogo/vigência.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    if let Some(cam) = no_comp2.caminho_bancada("BancadaX") {
+        let c = no_comp2.abrir_banco(&cam);
+        let itens = db::listar_itens(&c, &Filtro::default()).unwrap();
+        assert!(
+            !itens.iter().any(|i| i.titulo == "Item Historico de R v1" || i.titulo == "Item Novo de A v2"),
+            "Companion2 não pode receber itens da bancada por P1"
+        );
+    }
 
     no_a.gerente.pausar_rede().await.unwrap();
     no_r.gerente.pausar_rede().await.unwrap();

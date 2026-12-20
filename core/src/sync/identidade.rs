@@ -192,6 +192,19 @@ impl Autor {
         }
     }
 
+    /// Autor humano vindo de um Companion remoto (nunca finge ser o dispositivo local).
+    pub fn humano_companion_remoto(device_id: &str, nome: &str) -> Self {
+        let id_limpo = device_id.trim();
+        let id = format!("companion:{id_limpo}");
+        let handle = format!("@companion-{}", sanitizar_handle(nome, "remoto"));
+        Self {
+            tipo: "humano".to_string(),
+            tag: tag_de_id(id_limpo),
+            handle,
+            id,
+        }
+    }
+
     /// Converte um campo legado (`Option<&str>`) em `Autor` estruturado, sem nunca deixar vazio ou nulo.
     pub fn de_legado(autor_texto: Option<&str>, device: &DeviceLocal) -> Self {
         let bruto = match autor_texto.map(str::trim) {

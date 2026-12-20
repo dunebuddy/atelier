@@ -3310,44 +3310,44 @@ async fn e2e_10_a2_companion_tombstone_legitimo_e_rejeicao_maliciosa_sem_envenen
     };
     no_a.gerente.notificar_bancada_suja(&bancada_id);
 
-    aguardar_ate(
-        Duration::from_secs(10),
-        || {
-            let conn_c = no_c.abrir_banco(&caminho_c);
-            arquivos::buscar_por_uuid(&conn_c, &arq_item.arquivo_uuid)
-                .unwrap()
-                .is_some()
-                && std::fs::read(pasta_c.join(rel_item)).ok().as_deref()
-                    == Some(b"conteudo permitido ao companion")
-        },
-        "Companion C receber e baixar itens/comp/permitido.md",
-    )
-    .await;
+    // Companion v0.6.0: o servidor NÃO empurra P1 de dados nem serve `chunk_pedido` genérico ao Companion;
+    // o arquivo permitido NÃO chega ao Companion C (o app só lê por RPCs/P0 restrito).
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    {
+        let conn_c = no_c.abrir_banco(&caminho_c);
+        assert!(
+            arquivos::buscar_por_uuid(&conn_c, &arq_item.arquivo_uuid).unwrap().is_none(),
+            "Companion não recebe o registro do arquivo por P1"
+        );
+        assert!(
+            !pasta_c.join(rel_item).exists(),
+            "Companion não baixa arquivos por carga genérica"
+        );
+    }
 
-    // 2. Tombstone LEGÍTIMO gerado pelo `registrar_remocao_local` (`registrar_tombstone` real)
-    //    do Companion C em `itens/comp/permitido.md` → propagado e aplicado ponta-a-ponta em A!
+    // 2. Um tombstone local do Companion C (feito sobre arquivo que ele mesmo tinha) NÃO é aceito em A:
+    //    A recusa todo P1 de dados vindo do Companion, então o arquivo segue ativo e sem tombstone em A.
+    std::fs::create_dir_all(pasta_c.join("itens/comp")).unwrap();
+    std::fs::write(pasta_c.join(rel_item), b"conteudo local do companion").unwrap();
+    {
+        let conn_c = no_c.abrir_banco(&caminho_c);
+        arquivos::registrar_arquivo_local(&conn_c, &pasta_c, rel_item).unwrap();
+    }
     std::fs::remove_file(pasta_c.join(rel_item)).unwrap();
     {
         let conn_c = no_c.abrir_banco(&caminho_c);
-        let rem_uuid = arquivos::registrar_remocao_local(&conn_c, rel_item)
+        arquivos::registrar_remocao_local(&conn_c, rel_item)
             .unwrap()
-            .expect("deveria emitir tombstone real para itens/comp/permitido.md");
-        assert_eq!(rem_uuid, arq_item.arquivo_uuid);
+            .expect("deveria emitir tombstone real localmente no Companion");
     }
     no_c.gerente.notificar_bancada_suja(&bancada_id);
-
-    aguardar_ate(
-        Duration::from_secs(10),
-        || {
-            let conn_a = no_a.abrir_banco(&banc_a.caminho);
-            let apagado_db = arquivos::buscar_por_uuid(&conn_a, &arq_item.arquivo_uuid)
-                .unwrap()
-                .is_some_and(|a| a.apagado_em.is_some());
-            apagado_db && !pasta_a.join(rel_item).exists()
-        },
-        "tombstone legítimo do Companion C em itens/ aplicado ponta-a-ponta em A",
-    )
-    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    {
+        let conn_a = no_a.abrir_banco(&banc_a.caminho);
+        let row = arquivos::buscar_por_uuid(&conn_a, &arq_item.arquivo_uuid).unwrap().unwrap();
+        assert!(row.apagado_em.is_none(), "tombstone do Companion não pode apagar o arquivo em A");
+        assert!(pasta_a.join(rel_item).is_file());
+    }
 
     // 3. Tombstones e upserts MALICIOSOS assinados pelo Companion C mirando `conversas/` e `aposentados/`
     //    DEVEM ser rejeitados com `ErroRede::NaoAutorizado` sem envenenar `sync_tombstones`!

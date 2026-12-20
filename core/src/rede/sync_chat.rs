@@ -496,7 +496,9 @@ pub fn op_chat_requer_sinal_atencao(op: &ChatSyncOp) -> bool {
 /// autoria da op e do payload (`autor_json`, `criado_por_json`, `encerrado_por_json`), só dos que são deste aparelho.
 fn normalizar_autoria_para_dono(op: &mut ChatSyncOp, local_device_id: &str, dono_id: &str) {
     let trocar = |a: &mut Autor| -> bool {
-        if a.tipo.trim().eq_ignore_ascii_case("humano") && a.id == local_device_id {
+        if a.tipo.trim().eq_ignore_ascii_case("humano")
+            && (a.id == local_device_id || a.id.starts_with("companion:"))
+        {
             a.id = dono_id.to_string();
             true
         } else {
@@ -1594,6 +1596,7 @@ pub fn executar_chat_chamar(amb: &AmbienteRpcChat<'_>, ped: &PedidoChatChamar<'_
         sha256_comando_real: None,
         tipo_opcao_permissao: None,
         spec_pergunta_pendente: None,
+        chave_p256_pinada: None,
     };
     if let Err(neg) = validar_politica_rpc(&ctx_pol, OperacaoPoliticaRpc::ChatChamar { bancada_id: ped.bancada_id }) {
         return nega(neg.codigo, neg.motivo);

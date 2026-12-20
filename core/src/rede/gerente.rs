@@ -45,6 +45,7 @@ use super::catalogo::{
     BancadaCatalogo, CatalogoDono, ConflitoBancadaRegistro, IdentidadeRede, PreferenciaGlobalSync,
 };
 use super::chaveiro::{AnelChavesRede, ChaveiroNativo, CofreChavesRede};
+use super::companion_rpc::{self, EstadoCompanion};
 use super::cripto::{ChaveSimetrica, abrir_envelope_chave, criar_envelope_chave};
 use super::descoberta::{ConfigDescoberta, FiltroAntiReplay, ServicoDescoberta};
 use super::log_dispositivos::{
@@ -800,9 +801,9 @@ struct CacheSegurancaCarga {
 ///
 /// Nasce 100% passivo (zero socket TCP/UDP, zero task em background, zero arquivo criado).
 pub struct RedeGerente {
-    pasta_atelier: PathBuf,
+    pub(super) pasta_atelier: PathBuf,
     chaveiro: Arc<dyn CofreChavesRede>,
-    cfg: Arc<RwLock<Config>>,
+    pub(super) cfg: Arc<RwLock<Config>>,
     estado_cfg: RwLock<(Arc<RwLock<Config>>, PathBuf)>,
     tela: broadcast::Sender<Value>,
     tela_texto: Option<broadcast::Sender<String>>,
@@ -847,11 +848,13 @@ pub struct RedeGerente {
     /// (pares v0.5.3 nunca entram). Limpo na desconexão do par.
     pares_com_sync_chat: Mutex<HashSet<[u8; 32]>>,
     /// Estado de runtime do sync de chat (`sync_chat.rs`). Lock curto: nunca ao entrar no banco do chat.
-    sync_chat: Mutex<EstadoSyncChatRuntime>,
+    pub(super) sync_chat: Mutex<EstadoSyncChatRuntime>,
     /// Serializa a criação de `K_canal_v1` local (evita duas `v = 1` do mesmo canal no mesmo nó).
     barreira_canais: Mutex<()>,
     sujas_tx: Mutex<Option<mpsc::UnboundedSender<SinalSyncLocal>>>,
     assinaturas_rpc: MapaAssinaturasRpc,
+    /// Estado dos RPCs do Companion (entradas opacas, transferências, sinais de atenção, chaves P-256).
+    pub(super) companion: EstadoCompanion,
     prox_sub_id: AtomicU64,
     rpcs_cmd_pendentes: Mutex<HashMap<String, ([u8; 32], oneshot::Sender<ConversaCmdResp>)>>,
     bastoes_pendentes: Mutex<HashMap<String, ([u8; 32], oneshot::Sender<ConversaBastaoCeder>)>>,
@@ -901,6 +904,7 @@ impl RedeGerente {
 
         let caminho_cfg_padrao = pasta_atelier.join(ARQUIVO_CONFIG);
         let estado_cfg = RwLock::new((Arc::clone(&cfg), caminho_cfg_padrao));
+        let companion = EstadoCompanion::novo(&pasta_atelier);
 
         Self {
             pasta_atelier,
@@ -947,6 +951,7 @@ impl RedeGerente {
             barreira_canais: Mutex::new(()),
             sujas_tx: Mutex::new(None),
             assinaturas_rpc: Arc::new(Mutex::new(HashMap::new())),
+            companion,
             prox_sub_id: AtomicU64::new(1),
             rpcs_cmd_pendentes: Mutex::new(HashMap::new()),
             bastoes_pendentes: Mutex::new(HashMap::new()),
@@ -1118,7 +1123,7 @@ impl RedeGerente {
         }
     }
 
-    fn estado_cfg_atual(&self) -> (Arc<RwLock<Config>>, PathBuf) {
+    pub(super) fn estado_cfg_atual(&self) -> (Arc<RwLock<Config>>, PathBuf) {
         self.estado_cfg
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -1126,6 +1131,54 @@ impl RedeGerente {
     }
 
     /// Caminho do `catalogo_dono.db` desta instância.
+    /// Rota da conexão `Urgente` ativa com o par (usada pelo `companion_hello`).
+    pub(super) fn rota_conexao_urgente(&self, par_pub: &[u8; 32]) -> Option<String> {
+        let conns = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
+        conns
+            .get(par_pub)
+            .and_then(|l| l.iter().find(|c| !c.somente_renovacao).map(|c| c.rota.clone()))
+    }
+
+    /// Pares com papel `Companion` que têm alguma conexão ativa (kill-switch derruba o que eles têm aberto).
+    pub(super) fn pares_companion_conectados(&self) -> Vec<[u8; 32]> {
+        let conns = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
+        conns
+            .iter()
+            .filter(|(_, l)| l.iter().any(|c| c.papel == PapelDispositivo::Companion))
+            .map(|(pk, _)| *pk)
+            .collect()
+    }
+
+    /// `true` se o par tem conexão ativa com papel `Companion`.
+    pub(super) fn par_eh_companion_conectado(&self, par_pub: &[u8; 32]) -> bool {
+        {
+            let conns = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(l) = conns.get(par_pub)
+                && !l.is_empty()
+            {
+                return l.iter().any(|c| c.papel == PapelDispositivo::Companion);
+            }
+        }
+        // sem conexão registrada (quadro vindo antes do registro): confere o papel no catálogo; em dúvida, fecha.
+        match self.carregar_contexto_par_rpc_sync(par_pub) {
+            Ok((reg, _, _)) => reg.papel == PapelDispositivo::Companion,
+            Err(_) => false,
+        }
+    }
+
+    /// Vigência (`expira_em`) do atestado ativo do par, `0` se não houver.
+    pub(super) fn vigencia_do_par(&self, par_pub: &[u8; 32]) -> i64 {
+        CatalogoDono::abrir(&self.caminho_catalogo())
+            .ok()
+            .and_then(|c| c.listar_atestados().ok())
+            .and_then(|l| {
+                l.into_iter()
+                    .find(|a| &a.device_pub == par_pub && a.anulado_em.is_none())
+                    .map(|a| a.atestado.expira_em)
+            })
+            .unwrap_or(0)
+    }
+
     pub fn caminho_catalogo(&self) -> PathBuf {
         self.pasta_atelier.join(ARQUIVO_CATALOGO)
     }
@@ -1147,7 +1200,8 @@ impl RedeGerente {
             .clone()
     }
 
-    fn emitir_tela(&self, ev: Value) {
+    pub(super) fn emitir_tela(&self, ev: Value) {
+        self.companion.registrar_sinal_rede(&ev);
         let _ = self.tela.send(ev.clone());
         if let Some(tx) = &self.tela_texto {
             let _ = tx.send(ev.to_string());
@@ -1286,7 +1340,9 @@ impl RedeGerente {
 
             let mut bancadas_autorizadas = HashMap::new();
             for (&pk, reg) in &estado_confianca.dispositivos {
+                // Companion v0.6.0: fora do conjunto da carga (`chunk_pedido` genérico bloqueado nos dois sentidos).
                 if reg.status == EstadoDispositivo::Ativo
+                    && reg.papel != PapelDispositivo::Companion
                     && !suspensos.contains(&pk)
                     && !estado_confianca.revogados.contains(&pk)
                     && let Ok(lista) = bancadas_autorizadas_para_par(&cat, &estado_confianca, reg)
@@ -1669,7 +1725,7 @@ impl RedeGerente {
         None
     }
 
-    fn cancelar_assinaturas_rpc_do_par(&self, par_pub: &[u8; 32]) {
+    pub(super) fn cancelar_assinaturas_rpc_do_par(&self, par_pub: &[u8; 32]) {
         let mut mapa = self
             .assinaturas_rpc
             .lock()
@@ -3039,6 +3095,11 @@ impl RedeGerente {
             let ativa = cfg.preferencias.rede.estado == "ativa";
             (cfg.preferencias.rede.clone(), ativa && mudou_transporte)
         };
+
+        // Kill-switch ligado: derruba na hora as assinaturas e transferências do Companion ANTES de reiniciar ouvintes.
+        if req.controle_remoto_bloqueado == Some(true) {
+            self.encerrar_sessoes_companion();
+        }
 
         if precisa_reiniciar {
             self.iniciar_ouvintes_internos().await?;
@@ -8183,6 +8244,20 @@ impl RedeGerente {
         msg: MensagemP1,
         tx_out: &mpsc::Sender<Vec<u8>>,
     ) -> bool {
+        // Companion v0.6.0: só o catálogo restrito passa; todo P1 de dados (bancada, cofre, chat) é recusado.
+        if self.par_eh_companion_conectado(&par_pub)
+            && !matches!(
+                msg,
+                MensagemP1::CatalogoSyncPedido { .. } | MensagemP1::CatalogoSyncResposta(_)
+            )
+        {
+            if let Ok(b) = serde_json::to_vec(&MensagemControleRede::ErroControle {
+                mensagem: "dispositivo companion não está autorizado ao protocolo P1 de dados".into(),
+            }) {
+                let _ = tx_out.send(b).await;
+            }
+            return false;
+        }
         match msg {
             MensagemP1::CatalogoSyncPedido {
                 ultimo_seq_log,
@@ -10490,7 +10565,12 @@ impl RedeGerente {
         let Some(reg_par) = estado.dispositivos.get(&par_pub) else {
             return Ok(Vec::new());
         };
-        if reg_par.status != EstadoDispositivo::Ativo || reg_par.papel == PapelDispositivo::Librarian
+        // Companion v0.6.0: nunca sincroniza bancadas inteiras por P1 (só RPCs explícitos e P0 restrito).
+        if reg_par.status != EstadoDispositivo::Ativo
+            || matches!(
+                reg_par.papel,
+                PapelDispositivo::Librarian | PapelDispositivo::Companion
+            )
         {
             return Ok(Vec::new());
         }
@@ -10874,7 +10954,12 @@ impl RedeGerente {
         let Some(reg_par) = estado.dispositivos.get(&par_pub) else {
             return Ok(Vec::new());
         };
-        if reg_par.status != EstadoDispositivo::Ativo || reg_par.papel == PapelDispositivo::Librarian
+        // Companion v0.6.0: nunca sincroniza bancadas inteiras por P1 (só RPCs explícitos e P0 restrito).
+        if reg_par.status != EstadoDispositivo::Ativo
+            || matches!(
+                reg_par.papel,
+                PapelDispositivo::Librarian | PapelDispositivo::Companion
+            )
         {
             return Ok(Vec::new());
         }
@@ -11860,7 +11945,7 @@ impl RedeGerente {
 
     // ---------- Protocolo RPC unificado anti-RCE (Fatia 4, §6.3) ----------
 
-    fn carregar_contexto_par_rpc_sync(
+    pub(super) fn carregar_contexto_par_rpc_sync(
         &self,
         par_pub: &[u8; 32],
     ) -> ResRede<(RegistroDispositivo, Vec<String>, bool)> {
@@ -11989,6 +12074,7 @@ impl RedeGerente {
                         sha256_comando_real: None,
                         tipo_opcao_permissao: None,
                         spec_pergunta_pendente: None,
+                        chave_p256_pinada: None,
                     };
                     validar_politica_rpc(&ctx, OperacaoPoliticaRpc::Assinar { bancada_id: &bid })
                         .map_err(|n| format!("{}: {}", n.codigo, n.motivo))?;
@@ -12146,6 +12232,7 @@ impl RedeGerente {
                 geracao_esperada,
                 acao,
                 assinatura_permissao,
+                assinatura_permissao_v2,
             } => {
                 enum DecisaoCmdRpc {
                     ResponderImediato(MensagemRpc),
@@ -12162,6 +12249,7 @@ impl RedeGerente {
                 let cu = conversa_uuid.clone();
                 let acao_val = acao.clone();
                 let sig_val = assinatura_permissao.clone();
+                let sig_v2_val = assinatura_permissao_v2.clone();
 
                 let decisao = tokio::task::spawn_blocking(move || -> DecisaoCmdRpc {
                     let resp_erro = |codigo: &str, erro: String| {
@@ -12258,6 +12346,18 @@ impl RedeGerente {
                         _ => (None, None, None),
                     };
 
+                    let chave_pinada_opt = if reg.papel == PapelDispositivo::Companion
+                        && matches!(acao_val, AcaoConversaRemota::Permissao { .. })
+                    {
+                        match g.companion.chave_p256_pinada(&par_pub) {
+                            Ok(k) => k,
+                            Err(e) => {
+                                return resp_erro("assinatura_permissao_invalida", e.texto());
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let ctx = ContextoPoliticaRpc {
                         papel_autenticado: reg.papel,
                         par_pub_tls: par_pub,
@@ -12268,6 +12368,7 @@ impl RedeGerente {
                         sha256_comando_real: sha256_real_opt.as_deref(),
                         tipo_opcao_permissao: tipo_opcao_opt.as_deref(),
                         spec_pergunta_pendente: spec_pergunta_opt.as_ref(),
+                        chave_p256_pinada: chave_pinada_opt.as_deref(),
                     };
                     if let Err(neg) = validar_politica_rpc(
                         &ctx,
@@ -12277,6 +12378,7 @@ impl RedeGerente {
                             conversa_uuid: &cu,
                             acao: &acao_val,
                             assinatura_permissao: sig_val.as_ref(),
+                            assinatura_permissao_v2: sig_v2_val.as_ref(),
                         },
                     ) {
                         return resp_erro(neg.codigo, neg.motivo);
@@ -12301,11 +12403,49 @@ impl RedeGerente {
                         &reg.device_id,
                         acao_val.nome_acao(),
                     ) {
-                        Ok(ReservaRpcRequest::Reservado) => DecisaoCmdRpc::Despachar {
-                            caminho,
-                            conversa_id: conv_id,
-                            papel: reg.papel,
-                        },
+                        Ok(ReservaRpcRequest::Reservado) => {
+                            // G2: fixa a chave P-256 EXCLUSIVAMENTE em Permissao de Companion,
+                            // DEPOIS de verificar_assinatura_permissao_v2 (em validar_politica_rpc)
+                            // e DEPOIS de reservar_rpc_request retornar Reservado.
+                            if reg.papel == PapelDispositivo::Companion
+                                && matches!(acao_val, AcaoConversaRemota::Permissao { .. })
+                                && let Some(v2) = sig_v2_val.as_ref()
+                            {
+                                let res_pin = companion_rpc::chave_efetiva_permissao_v2(
+                                    chave_pinada_opt.as_deref(),
+                                    v2,
+                                )
+                                .map_err(|m| ("assinatura_permissao_invalida", m.to_string()))
+                                .and_then(|ponto| {
+                                    g.companion
+                                        .fixar_chave_p256(&par_pub, &ponto)
+                                        .map(|_| ())
+                                        .map_err(|e| ("erro_interno", e.texto()))
+                                });
+                                if let Err((cod, erro)) = res_pin {
+                                    let resp = MensagemRpc::ConversaCmdResp {
+                                        request_uuid: req_u.clone(),
+                                        ok: false,
+                                        erro: Some(erro),
+                                        codigo: Some(cod.into()),
+                                        duplicata: false,
+                                    };
+                                    let resp_json = serde_json::to_string(&resp).ok();
+                                    let _ = concluir_rpc_request(
+                                        &conn,
+                                        &req_u,
+                                        false,
+                                        resp_json.as_deref(),
+                                    );
+                                    return DecisaoCmdRpc::ResponderImediato(resp);
+                                }
+                            }
+                            DecisaoCmdRpc::Despachar {
+                                caminho,
+                                conversa_id: conv_id,
+                                papel: reg.papel,
+                            }
+                        }
                         Ok(ReservaRpcRequest::Existente {
                             status,
                             resposta_json,
@@ -12667,6 +12807,7 @@ impl RedeGerente {
                         sha256_comando_real: None,
                         tipo_opcao_permissao: None,
                         spec_pergunta_pendente: None,
+                        chave_p256_pinada: None,
                     };
                     if let Err(neg) = validar_politica_rpc(
                         &ctx,
@@ -12750,6 +12891,7 @@ impl RedeGerente {
                             sha256_comando_real: None,
                             tipo_opcao_permissao: None,
                             spec_pergunta_pendente: None,
+                            chave_p256_pinada: None,
                         };
                         validar_politica_rpc(
                             &ctx,
@@ -12909,6 +13051,7 @@ impl RedeGerente {
                         sha256_comando_real: None,
                         tipo_opcao_permissao: None,
                         spec_pergunta_pendente: None,
+                        chave_p256_pinada: None,
                     };
                     if validar_politica_rpc(&ctx, OperacaoPoliticaRpc::HandoffTela { bancada_id: &bid })
                         .is_ok()
@@ -13146,6 +13289,30 @@ impl RedeGerente {
                     "motivo": motivo,
                 }));
             }
+            // Companion Android v0.6.0: quadros tratados em `companion_rpc.rs`; respostas/eventos recebidos são ignorados.
+            m @ (MensagemRpc::CompanionHello { .. }
+            | MensagemRpc::ConversaListarReq { .. }
+            | MensagemRpc::ConversaExplorarReq { .. }
+            | MensagemRpc::ConversaArquivoAbrirReq { .. }
+            | MensagemRpc::ConversaArquivoChunkPedido { .. }
+            | MensagemRpc::ConversaPlanoReq { .. }
+            | MensagemRpc::SwarmCanaisListarReq { .. }
+            | MensagemRpc::SwarmCanalLerReq { .. }
+            | MensagemRpc::SwarmCanalResponderReq { .. }
+            | MensagemRpc::SinalAtencaoAssinar { .. }
+            | MensagemRpc::SinalAtencaoAck { .. }) => {
+                self.tratar_rpc_companion(par_pub, m, tx_out).await;
+            }
+            MensagemRpc::CompanionHelloResp { .. }
+            | MensagemRpc::ConversaListarResp { .. }
+            | MensagemRpc::ConversaExplorarResp { .. }
+            | MensagemRpc::ConversaArquivoAbrirResp { .. }
+            | MensagemRpc::ConversaArquivoChunkResp { .. }
+            | MensagemRpc::ConversaPlanoResp { .. }
+            | MensagemRpc::SwarmCanaisListarResp { .. }
+            | MensagemRpc::SwarmCanalLerResp { .. }
+            | MensagemRpc::SwarmCanalResponderResp { .. }
+            | MensagemRpc::SinalAtencao { .. } => {}
         }
     }
 
@@ -13295,7 +13462,12 @@ impl RedeGerente {
             let Some(reg) = estado.dispositivos.get(&par_pub) else {
                 continue;
             };
-            if reg.status != EstadoDispositivo::Ativo || reg.papel == PapelDispositivo::Librarian {
+            if reg.status != EstadoDispositivo::Ativo
+                || matches!(
+                    reg.papel,
+                    PapelDispositivo::Librarian | PapelDispositivo::Companion
+                )
+            {
                 continue;
             }
             let Ok(autorizadas) = bancadas_autorizadas_para_par(&cat, &estado, reg) else {
@@ -13491,6 +13663,7 @@ impl RedeGerente {
                     geracao_esperada: ctx.mandatario_geracao,
                     acao,
                     assinatura_permissao: None,
+                    assinatura_permissao_v2: None,
                 },
             )
             .await;
@@ -14384,7 +14557,7 @@ impl RedeGerente {
         })
     }
 
-    fn localizar_caminho_bancada_por_id(&self, bancada_id: &str) -> Option<String> {
+    pub(super) fn localizar_caminho_bancada_por_id(&self, bancada_id: &str) -> Option<String> {
         let bancadas_cfg = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
             cfg.bancadas.clone()
@@ -15789,7 +15962,12 @@ impl RedeGerente {
             let Some(reg) = estado.dispositivos.get(&par_pub) else {
                 continue;
             };
-            if reg.status != EstadoDispositivo::Ativo || reg.papel == PapelDispositivo::Librarian {
+            if reg.status != EstadoDispositivo::Ativo
+                || matches!(
+                    reg.papel,
+                    PapelDispositivo::Librarian | PapelDispositivo::Companion
+                )
+            {
                 continue;
             }
             let Ok(autorizadas) = bancadas_autorizadas_para_par(cat, estado, reg) else {
@@ -16255,7 +16433,7 @@ fn bancadas_autorizadas_para_par(
 }
 
 fn exigir_par_autorizado_bancada<'a>(
-    cat: &CatalogoDono,
+    _cat: &CatalogoDono,
     estado: &'a EstadoConfianca,
     par_pub: &[u8; 32],
     bancada_id: &str,
@@ -16275,16 +16453,10 @@ fn exigir_par_autorizado_bancada<'a>(
     }
     match reg.papel {
         PapelDispositivo::Par => Ok(reg),
-        PapelDispositivo::Companion => {
-            let autorizadas = bancadas_autorizadas_para_par(cat, estado, reg)?;
-            if autorizadas.iter().any(|b| b == bancada_id) {
-                Ok(reg)
-            } else {
-                Err(ErroRede::NaoAutorizado(format!(
-                    "dispositivo companion não está autorizado para a bancada '{bancada_id}'"
-                )))
-            }
-        }
+        // Companion v0.6.0: o protocolo P1 de dados de bancada é só entre Pares (o app usa RPCs explícitos).
+        PapelDispositivo::Companion => Err(ErroRede::NaoAutorizado(format!(
+            "dispositivo companion não está autorizado ao protocolo P1 da bancada '{bancada_id}'"
+        ))),
         PapelDispositivo::Librarian => Err(ErroRede::NaoAutorizado(
             "dispositivo librarian não tem acesso ao protocolo P1 de bancadas".into(),
         )),
@@ -16368,7 +16540,7 @@ fn pasta_tem_cofre(caminho_local: &str) -> bool {
     Path::new(caminho_local).join(crate::cofre::ARQUIVO).exists()
 }
 
-fn agora_unix_secs() -> i64 {
+pub(super) fn agora_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -16465,7 +16637,7 @@ fn validar_caminho_remocao_local(pasta_atelier: &Path, caminho: &str) -> ResRede
     Ok(())
 }
 
-fn eh_bancada_somente_local(caminho_bancada: &str) -> bool {
+pub(super) fn eh_bancada_somente_local(caminho_bancada: &str) -> bool {
     let arq = bancada::banco_da(caminho_bancada);
     if !arq.exists() {
         return false;
@@ -16507,7 +16679,7 @@ fn marcar_bancada_somente_local(
     Ok(())
 }
 
-fn ler_bancada_id_existente(caminho_bancada: &str) -> Option<String> {
+pub(super) fn ler_bancada_id_existente(caminho_bancada: &str) -> Option<String> {
     let arq = bancada::banco_da(caminho_bancada);
     if !arq.exists() {
         return None;

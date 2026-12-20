@@ -639,10 +639,33 @@ pub fn entrar(c: &Connection, canal: i64, agente: i64) -> Res<()> {
 }
 
 pub fn dizer(c: &Connection, canal: i64, especie: &str, autor: Option<i64>, texto: &str) -> Res<i64> {
-    dizer_com_uuid(c, canal, especie, autor, texto, &sync::uuid_novo())
+    dizer_com_uuid_e_autor(c, canal, especie, autor, texto, &sync::uuid_novo(), None)
+}
+
+pub fn dizer_com_autor_json(
+    c: &Connection,
+    canal: i64,
+    especie: &str,
+    autor: Option<i64>,
+    texto: &str,
+    autor_json: &str,
+) -> Res<i64> {
+    dizer_com_uuid_e_autor(c, canal, especie, autor, texto, &sync::uuid_novo(), Some(autor_json))
 }
 
 fn dizer_com_uuid(c: &Connection, canal: i64, especie: &str, autor: Option<i64>, texto: &str, uuid: &str) -> Res<i64> {
+    dizer_com_uuid_e_autor(c, canal, especie, autor, texto, uuid, None)
+}
+
+fn dizer_com_uuid_e_autor(
+    c: &Connection,
+    canal: i64,
+    especie: &str,
+    autor: Option<i64>,
+    texto: &str,
+    uuid: &str,
+    autor_json_override: Option<&str>,
+) -> Res<i64> {
     if let Some(id) = c.query_row("SELECT id FROM mensagens WHERE uuid = ?", [uuid], |r| r.get(0)).optional()? {
         return Ok(id);
     }
@@ -656,7 +679,10 @@ fn dizer_com_uuid(c: &Connection, canal: i64, especie: &str, autor: Option<i64>,
     if let Some(autor) = autor {
         passou(c, autor)?;
     }
-    let autor_json = sync::autor_da_mensagem(c, autor)?;
+    let autor_json = match autor_json_override {
+        Some(j) => j.to_string(),
+        None => sync::autor_da_mensagem(c, autor)?,
+    };
     c.execute("INSERT INTO mensagens (canal, especie, autor, texto, criada_em, uuid, autor_json, citacoes_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         params![canal, especie, autor, texto, db::agora(), uuid, autor_json, sync::json(&citacoes)?])?;
     Ok(c.last_insert_rowid())

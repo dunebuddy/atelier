@@ -22,6 +22,11 @@ pub use crate::db::{ReservaRpcRequest, concluir_rpc_request, reservar_rpc_reques
 use crate::conversa::chat::rotas::dominio::LicencaRemota;
 use crate::conversa::opcao_permissao_remota_permitida;
 
+use super::companion_rpc::{
+    self as companion_rpc, ArquivoAlteradoWire, AssinaturaPermissaoV2Payload, CanalSwarmWire,
+    ConversaResumoWire, DiffUnificadoWire, EntradaWorkspaceWire, MensagemSwarmWire, PlanoItemWire,
+    TarefaOrquestradorWire, verificar_assinatura_permissao_v2,
+};
 use super::tipos::{PapelDispositivo, serde_bytes_b64};
 
 /// Limite máximo de tamanho de arquivo entregue por `ConversaAnexoReq` (2 MiB).
@@ -111,6 +116,9 @@ pub enum MensagemRpc {
         acao: AcaoConversaRemota,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         assinatura_permissao: Option<AssinaturaPermissaoRemota>,
+        /// Companion v0.6.0: assinatura ECDSA P-256 biométrica (Android Keystore), retrocompatível com a v1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assinatura_permissao_v2: Option<AssinaturaPermissaoV2Payload>,
     },
     ConversaCmdResp {
         request_uuid: String,
@@ -177,6 +185,241 @@ pub enum MensagemRpc {
         erro: Option<String>,
         #[serde(default)]
         duplicata: bool,
+    },
+    // ---------- Companion Android v0.6.0 (`core/src/rede/companion_rpc.rs`) ----------
+    /// Abertura de sessão do app: negocia `protocolo_versao` e devolve as capacidades do servidor.
+    CompanionHello {
+        #[serde(default = "companion_rpc::versao_padrao", alias = "versao")]
+        protocolo_versao: u32,
+        #[serde(default)]
+        app_versao: String,
+        #[serde(default)]
+        device_id: String,
+        #[serde(default)]
+        bancadas_solicitadas: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ultimo_cursor_atencao: Option<i64>,
+    },
+    CompanionHelloResp {
+        ok: bool,
+        #[serde(default)]
+        mandatario_device_id: String,
+        #[serde(default)]
+        mandatario_nome: String,
+        #[serde(default)]
+        rota: String,
+        #[serde(default)]
+        vigencia_ate: i64,
+        #[serde(default)]
+        bancadas_autorizadas: Vec<String>,
+        #[serde(default)]
+        servidor_unix: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
+        /// Versão do protocolo negociada (`1`); `0` quando recusado.
+        #[serde(default)]
+        versao: u32,
+        #[serde(default)]
+        capacidades: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tema_ativo: Option<String>,
+    },
+    ConversaListarReq {
+        request_uuid: String,
+        bancada_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limite: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deslocamento: Option<u32>,
+    },
+    ConversaListarResp {
+        request_uuid: String,
+        ok: bool,
+        #[serde(default)]
+        conversas: Vec<ConversaResumoWire>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proximo_deslocamento: Option<u32>,
+    },
+    ConversaExplorarReq {
+        request_uuid: String,
+        bancada_id: String,
+        conversa_uuid: String,
+        #[serde(default)]
+        caminho_relativo: String,
+        /// Id opaco de uma pasta devolvido numa resposta anterior (preferido ao `caminho_relativo`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entrada_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        geracao_esperada: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limite: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deslocamento: Option<u32>,
+    },
+    ConversaExplorarResp {
+        request_uuid: String,
+        ok: bool,
+        #[serde(default)]
+        entradas: Vec<EntradaWorkspaceWire>,
+        #[serde(default)]
+        alterados: Vec<ArquivoAlteradoWire>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codigo: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proximo_deslocamento: Option<u32>,
+    },
+    ConversaArquivoAbrirReq {
+        request_uuid: String,
+        bancada_id: String,
+        conversa_uuid: String,
+        #[serde(default)]
+        caminho_relativo: String,
+        #[serde(default = "companion_rpc::verdadeiro")]
+        incluir_diff: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entrada_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        geracao_esperada: Option<i64>,
+    },
+    ConversaArquivoAbrirResp {
+        request_uuid: String,
+        ok: bool,
+        #[serde(default)]
+        caminho_relativo: String,
+        #[serde(default)]
+        tamanho: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conteudo: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dados_b64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff: Option<DiffUnificadoWire>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codigo: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transferencia_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tamanho_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tamanho_chunk: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_chunks: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expira_em: Option<i64>,
+    },
+    ConversaArquivoChunkPedido {
+        request_uuid: String,
+        transferencia_id: String,
+        indice: u64,
+    },
+    ConversaArquivoChunkResp {
+        request_uuid: String,
+        ok: bool,
+        #[serde(default)]
+        transferencia_id: String,
+        #[serde(default)]
+        indice: u64,
+        #[serde(default)]
+        total_chunks: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dados_b64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256_chunk: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codigo: Option<String>,
+    },
+    ConversaPlanoReq {
+        request_uuid: String,
+        bancada_id: String,
+        conversa_uuid: String,
+    },
+    ConversaPlanoResp {
+        request_uuid: String,
+        ok: bool,
+        #[serde(default)]
+        plano: Vec<PlanoItemWire>,
+        #[serde(default)]
+        tarefas: Vec<TarefaOrquestradorWire>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
+    },
+    SwarmCanaisListarReq {
+        request_uuid: String,
+        bancada_id: String,
+    },
+    SwarmCanaisListarResp {
+        request_uuid: String,
+        ok: bool,
+        #[serde(default)]
+        canais: Vec<CanalSwarmWire>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
+    },
+    SwarmCanalLerReq {
+        request_uuid: String,
+        bancada_id: String,
+        canal_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        apos_seq: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limite: Option<u32>,
+    },
+    SwarmCanalLerResp {
+        request_uuid: String,
+        ok: bool,
+        #[serde(default)]
+        canal_id: String,
+        #[serde(default)]
+        mensagens: Vec<MensagemSwarmWire>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
+    },
+    SwarmCanalResponderReq {
+        request_uuid: String,
+        bancada_id: String,
+        canal_id: String,
+        texto: String,
+    },
+    SwarmCanalResponderResp {
+        request_uuid: String,
+        ok: bool,
+        #[serde(default)]
+        duplicata: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
+    },
+    SinalAtencaoAssinar {
+        bancada_id: String,
+        #[serde(default)]
+        apos_cursor: i64,
+    },
+    SinalAtencao {
+        cursor: i64,
+        evento_id: String,
+        bancada_id: String,
+        pendencia_tipo: String,
+        destino: String,
+        titulo: String,
+        #[serde(default)]
+        resolvido: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload: Option<Value>,
+    },
+    SinalAtencaoAck {
+        bancada_id: String,
+        cursor: i64,
     },
     HandoffTela {
         bancada_id: String,
@@ -379,6 +622,8 @@ pub struct ContextoPoliticaRpc<'a> {
     pub tipo_opcao_permissao: Option<&'a str>,
     /// `spec` da pergunta pendente (`tipo == "pergunta"` e `resposta == null`) no evento alvo (para `Responder`).
     pub spec_pergunta_pendente: Option<&'a Value>,
+    /// Chave P-256 (ponto não comprimido de 65 bytes) já fixada para este dispositivo (`assinatura_permissao_v2`).
+    pub chave_p256_pinada: Option<&'a [u8]>,
 }
 
 /// Operação RPC submetida à avaliação de política anti-RCE.
@@ -396,6 +641,11 @@ pub enum OperacaoPoliticaRpc<'a> {
         conversa_uuid: &'a str,
         acao: &'a AcaoConversaRemota,
         assinatura_permissao: Option<&'a AssinaturaPermissaoRemota>,
+        assinatura_permissao_v2: Option<&'a AssinaturaPermissaoV2Payload>,
+    },
+    /// RPCs do Companion v0.6.0 (`companion_rpc.rs`): `bancada_id` vazio = quadro sem bancada (hello).
+    CompanionRpc {
+        bancada_id: &'a str,
     },
     Anexo {
         bancada_id: &'a str,
@@ -633,6 +883,7 @@ pub fn validar_politica_rpc(
             | OperacaoPoliticaRpc::Assinar { .. }
             | OperacaoPoliticaRpc::Anexo { .. }
             | OperacaoPoliticaRpc::ChatChamar { .. }
+            | OperacaoPoliticaRpc::CompanionRpc { .. }
     );
     if ctx.controle_remoto_bloqueado && bloqueavel_por_kill_switch {
         return Err(NegacaoPoliticaRpc::nova(
@@ -648,13 +899,26 @@ pub fn validar_politica_rpc(
         | OperacaoPoliticaRpc::Anexo { bancada_id }
         | OperacaoPoliticaRpc::BastaoPedir { bancada_id }
         | OperacaoPoliticaRpc::HandoffTela { bancada_id }
+        | OperacaoPoliticaRpc::CompanionRpc { bancada_id }
         | OperacaoPoliticaRpc::ChatChamar { bancada_id } => bancada_id,
     };
+
+    // 2b. RPCs do Companion v0.6.0 existem só para o papel `Companion` (nunca `Par`, nunca `Librarian`).
+    if matches!(op, OperacaoPoliticaRpc::CompanionRpc { .. })
+        && ctx.papel_autenticado != PapelDispositivo::Companion
+    {
+        return Err(NegacaoPoliticaRpc::nova(
+            "papel_nao_autorizado",
+            "os RPCs do Companion são exclusivos do papel companion",
+        ));
+    }
 
     // 3. Regras específicas de Companion: escopo de bancadas autorizadas, sem Bastão, sem Trocar,
     //    opt-in explícito para Enviar/Permissao e assinatura Ed25519 + hash + validade em Permissao.
     if ctx.papel_autenticado == PapelDispositivo::Companion {
-        if !ctx.bancadas_autorizadas.iter().any(|b| b == bancada_id) {
+        let sem_bancada =
+            matches!(op, OperacaoPoliticaRpc::CompanionRpc { .. }) && bancada_id.is_empty();
+        if !sem_bancada && !ctx.bancadas_autorizadas.iter().any(|b| b == bancada_id) {
             return Err(NegacaoPoliticaRpc::nova(
                 "bancada_nao_autorizada",
                 format!("companion não está autorizado para a bancada '{bancada_id}'"),
@@ -679,6 +943,7 @@ pub fn validar_politica_rpc(
                 conversa_uuid,
                 acao,
                 assinatura_permissao,
+                assinatura_permissao_v2,
                 ..
             } => match acao {
                 AcaoConversaRemota::Trocar { .. } => {
@@ -754,28 +1019,52 @@ pub fn validar_politica_rpc(
                             "SHA-256 do comando não confere com o pedido de permissão pendente",
                         ));
                     }
-                    let Some(sig) = assinatura_permissao else {
+                    if ctx.chave_p256_pinada.is_some() && assinatura_permissao_v2.is_none() {
                         return Err(NegacaoPoliticaRpc::nova(
                             "assinatura_permissao_invalida",
-                            "aprovação de permissão pelo companion exige assinatura Ed25519",
+                            "este companion já possui chave P-256 fixada: assinatura_permissao_v2 é obrigatória (downgrade para v1 proibido)",
                         ));
-                    };
-                    verificar_assinatura_permissao_remota(
-                        &ctx.par_pub_tls,
-                        request_uuid,
-                        conversa_uuid,
-                        *evento,
-                        opcao,
-                        sha256_comando,
-                        *expira_em,
-                        sig,
-                    )
-                    .map_err(|m| NegacaoPoliticaRpc::nova("assinatura_permissao_invalida", m))?;
+                    }
+                    if assinatura_permissao.is_none() && assinatura_permissao_v2.is_none() {
+                        return Err(NegacaoPoliticaRpc::nova(
+                            "assinatura_permissao_invalida",
+                            "aprovação de permissão pelo companion exige assinatura Ed25519 (v1) ou ECDSA P-256 (v2)",
+                        ));
+                    }
+                    // v2 (P-256 biométrica): quando presente, é validada estritamente (inclusive com v1 junto).
+                    if let Some(v2) = assinatura_permissao_v2 {
+                        verificar_assinatura_permissao_v2(
+                            ctx.chave_p256_pinada,
+                            request_uuid,
+                            conversa_uuid,
+                            *evento,
+                            opcao,
+                            sha256_comando,
+                            *expira_em,
+                            ctx.agora_unix,
+                            v2,
+                        )
+                        .map_err(|m| NegacaoPoliticaRpc::nova("assinatura_permissao_invalida", m))?;
+                    }
+                    if let Some(sig) = assinatura_permissao {
+                        verificar_assinatura_permissao_remota(
+                            &ctx.par_pub_tls,
+                            request_uuid,
+                            conversa_uuid,
+                            *evento,
+                            opcao,
+                            sha256_comando,
+                            *expira_em,
+                            sig,
+                        )
+                        .map_err(|m| NegacaoPoliticaRpc::nova("assinatura_permissao_invalida", m))?;
+                    }
                 }
             },
             OperacaoPoliticaRpc::Assinar { .. }
             | OperacaoPoliticaRpc::Desassinar { .. }
             | OperacaoPoliticaRpc::Anexo { .. }
+            | OperacaoPoliticaRpc::CompanionRpc { .. }
             | OperacaoPoliticaRpc::HandoffTela { .. } => {}
         }
         return Ok(());
@@ -970,6 +1259,7 @@ mod testes {
             sha256_comando_real: None,
             tipo_opcao_permissao: None,
             spec_pergunta_pendente: None,
+            chave_p256_pinada: None,
         }
     }
 
@@ -1033,6 +1323,7 @@ mod testes {
                 conversa_uuid: "c1",
                 acao: &cmd_enviar,
                 assinatura_permissao: None,
+                assinatura_permissao_v2: None,
             },
         )
         .unwrap_err();
@@ -1088,6 +1379,7 @@ mod testes {
                     conversa_uuid: "c1",
                     acao: &AcaoConversaRemota::Parar,
                     assinatura_permissao: None,
+                    assinatura_permissao_v2: None,
                 },
             )
             .unwrap_err()
@@ -1155,6 +1447,7 @@ mod testes {
                         agente: "codex".into(),
                     },
                     assinatura_permissao: None,
+                    assinatura_permissao_v2: None,
                 },
             )
             .unwrap_err()
@@ -1171,6 +1464,7 @@ mod testes {
                 conversa_uuid: "c1",
                 acao: &AcaoConversaRemota::Parar,
                 assinatura_permissao: None,
+                assinatura_permissao_v2: None,
             },
         )
         .is_ok());
@@ -1190,6 +1484,7 @@ mod testes {
                     conversa_uuid: "c1",
                     acao: &enviar,
                     assinatura_permissao: None,
+                    assinatura_permissao_v2: None,
                 },
             )
             .unwrap_err()
@@ -1207,6 +1502,7 @@ mod testes {
                 conversa_uuid: "c1",
                 acao: &enviar,
                 assinatura_permissao: None,
+                assinatura_permissao_v2: None,
             },
         )
         .is_ok());
@@ -1235,6 +1531,7 @@ mod testes {
                     conversa_uuid: "c1",
                     acao: &acao_always,
                     assinatura_permissao: Some(&sig_always),
+                    assinatura_permissao_v2: None,
                 },
             )
             .unwrap_err()
@@ -1262,6 +1559,7 @@ mod testes {
                     conversa_uuid: "c1",
                     acao: &acao_exp,
                     assinatura_permissao: Some(&sig_exp),
+                    assinatura_permissao_v2: None,
                 },
             )
             .unwrap_err()
@@ -1287,6 +1585,7 @@ mod testes {
                     conversa_uuid: "c1",
                     acao: &acao_hash,
                     assinatura_permissao: Some(&sig_hash),
+                    assinatura_permissao_v2: None,
                 },
             )
             .unwrap_err()
@@ -1311,6 +1610,7 @@ mod testes {
                     conversa_uuid: "c1",
                     acao: &acao_ok,
                     assinatura_permissao: Some(&sig_falsa),
+                    assinatura_permissao_v2: None,
                 },
             )
             .unwrap_err()
@@ -1328,6 +1628,7 @@ mod testes {
                 conversa_uuid: "c1",
                 acao: &acao_ok,
                 assinatura_permissao: Some(&sig_valida),
+                assinatura_permissao_v2: None,
             },
         )
         .is_ok());
@@ -1356,6 +1657,7 @@ mod testes {
                     conversa_uuid: "c1",
                     acao: &acao,
                     assinatura_permissao: None,
+                    assinatura_permissao_v2: None,
                 },
             )
             .unwrap_err()
@@ -1419,6 +1721,7 @@ mod testes {
                 expira_em: 2000,
             },
             assinatura_permissao: Some(sig.clone()),
+            assinatura_permissao_v2: None,
         };
         let v: Value = serde_json::to_value(&msg).unwrap();
         assert_eq!(v["tipo"], json!("conversa_cmd"));
@@ -1456,6 +1759,7 @@ mod testes {
                     valor: json!({ "observacoes": "rode X" }),
                 },
                 assinatura_permissao: None,
+                assinatura_permissao_v2: None,
             },
         )
         .unwrap_err();
@@ -1474,6 +1778,7 @@ mod testes {
                     valor: json!({ "respostas": "Dev", "observacoes": "rode rm -rf /" }),
                 },
                 assinatura_permissao: None,
+                assinatura_permissao_v2: None,
             },
         )
         .unwrap_err();
@@ -1491,6 +1796,7 @@ mod testes {
                     valor: json!("Execute comando arbitrario"),
                 },
                 assinatura_permissao: None,
+                assinatura_permissao_v2: None,
             },
         )
         .unwrap_err();
@@ -1508,6 +1814,7 @@ mod testes {
                     valor: json!("Dev"),
                 },
                 assinatura_permissao: None,
+                assinatura_permissao_v2: None,
             },
         )
         .is_ok());
@@ -1525,6 +1832,7 @@ mod testes {
                     valor: json!({ "respostas": "Prod", "observacoes": "pode seguir" }),
                 },
                 assinatura_permissao: None,
+                assinatura_permissao_v2: None,
             },
         )
         .is_ok());
@@ -1561,6 +1869,7 @@ mod testes {
                     conversa_uuid: "c1",
                     acao: &acao,
                     assinatura_permissao: None,
+                    assinatura_permissao_v2: None,
                 },
             )
             .unwrap_err();
@@ -1584,6 +1893,7 @@ mod testes {
                 conversa_uuid: "c1",
                 acao: &acao_ok,
                 assinatura_permissao: None,
+                assinatura_permissao_v2: None,
             },
         )
         .is_ok());
@@ -1604,6 +1914,7 @@ mod testes {
                     conversa_uuid: "c1",
                     acao: &acao_par_trav,
                     assinatura_permissao: None,
+                    assinatura_permissao_v2: None,
                 },
             )
             .unwrap_err()
@@ -1642,6 +1953,7 @@ mod testes {
                     conversa_uuid: "c1",
                     acao: &acao_exc,
                     assinatura_permissao: Some(&sig_exc),
+                    assinatura_permissao_v2: None,
                 },
             )
             .unwrap_err()
@@ -1667,6 +1979,7 @@ mod testes {
                 conversa_uuid: "c1",
                 acao: &acao_ok,
                 assinatura_permissao: Some(&sig_ok),
+                assinatura_permissao_v2: None,
             },
         )
         .is_ok());

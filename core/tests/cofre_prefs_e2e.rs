@@ -948,25 +948,24 @@ async fn e2e_2_cofre_recusa_estrita_para_companion_e_librarian() {
     };
     assert!(no_a.gerente.notificar_preferencias_globais(&prefs_a).unwrap() >= 2);
 
-    // Também grava um item comum em A para comprovar que o canal P1 A <-> C está ativo e entregou.
+    // Também grava um item comum em A. Companion v0.6.0: o P1 de dados de bancada é bloqueado no servidor
+    // (o app usa RPCs explícitos), então o item comum NÃO chega ao Companion C.
     {
         let conn_a = no_a.abrir_banco(&banc_a.caminho);
         db::criar_item(&conn_a, &json!({ "titulo": "Ping P1 Companion" })).unwrap();
     }
     no_a.gerente.notificar_bancada_suja(&banc_a.caminho);
-    aguardar_ate(
-        Duration::from_secs(8),
-        || {
-            let conn_c = no_c.abrir_banco(&caminho_c);
-            db::listar_itens(&conn_c, &db::Filtro::default())
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    {
+        let conn_c = no_c.abrir_banco(&caminho_c);
+        assert!(
+            !db::listar_itens(&conn_c, &db::Filtro::default())
                 .unwrap()
                 .iter()
-                .any(|i| i.titulo == "Ping P1 Companion")
-        },
-        "item P1 comum sincronizar normalmente com Companion C",
-    )
-    .await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
+                .any(|i| i.titulo == "Ping P1 Companion"),
+            "Companion não sincroniza itens da bancada por P1"
+        );
+    }
 
     // 1. Nem C nem L possuem `K_cofre_sync` ou envelope `TipoChave::CofreSync`.
     let anel_c = no_c.chaveiro.carregar_anel(&dono_id).unwrap().unwrap();

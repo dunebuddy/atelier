@@ -1,0 +1,2133 @@
+//! E2E do Companion Android v0.6.0: RPCs de Desktop (hello, listar, explorar, abrir arquivo + chunks P0, plano, Swarm,
+//! sinal de atenção), travas de servidor (P1 de dados e `chunk_pedido` genérico bloqueados para o papel `Companion`,
+//! kill-switch derrubando streams e transferências) e o verificador ECDSA P-256 `assinatura_permissao_v2`.
+//!
+//! Rede real mTLS em loopback (`127.0.0.1:0`), pastas temporárias isoladas e `ChaveiroMemoria`. O `chat.db` global do
+//! processo mora em um `ATELIER_HOME` temporário (nunca `~/atelier`). O Companion fala por uma conexão mTLS crua
+//! (`conectar_par`) mandando e lendo os mesmos quadros JSON que o app Kotlin (`QuadrosRpc.kt`) manda e lê.
+#![cfg(feature = "rede")]
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use atelier_core::bancada::{self, Bancada, Config};
+use atelier_core::cofre;
+use atelier_core::conversa::chat::banco as chat_banco;
+use atelier_core::conversa::banco as conv_banco;
+use atelier_core::db;
+use atelier_core::rede::chaveiro::{ChaveiroMemoria, CofreChavesRede};
+use atelier_core::rede::companion_rpc::{
+    AssinaturaPermissaoV2Payload, CAPACIDADES_SERVIDOR, bytes_para_assinar_permissao_v2, extrair_ponto_p256,
+    verificar_assinatura_permissao_v2,
+};
+use atelier_core::rede::gerente::{
+    AtualizarConfigRede, RedeGerente, ReqEntrarRede, ResultadoEntrarRede,
+};
+use atelier_core::rede::protocolo_p1::MensagemP1;
+use atelier_core::rede::rpc::{
+    AcaoConversaRemota, MensagemRpc, assinar_permissao_remota, sha256_comando_hex,
+};
+use atelier_core::rede::tipos::{CanalTransporte, PapelDispositivo};
+use atelier_core::rede::transporte::{ConexaoAutenticada, QuadroTransporte};
+use atelier_core::sync::identidade::DeviceLocal;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use ed25519_dalek::SigningKey;
+use ring::rand::SystemRandom;
+use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::net::TcpStream;
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+// ---------- infraestrutura isolada ----------
+
+/// `ATELIER_HOME` do processo (o `chat.db` global mora aqui). Criado uma vez, antes de qualquer teste tocar o chat.
+fn home_global() -> &'static Path {
+    static HOME: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
+        let p = std::env::temp_dir().join(format!("atelier-companion-rpc-e2e-home-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&p).unwrap();
+        cofre::registrar_pasta_isolada(&p);
+        // SAFETY: roda uma vez, antes de qualquer teste ler `ATELIER_HOME`.
+        unsafe { std::env::set_var("ATELIER_HOME", &p) };
+        p
+    });
+    HOME.as_path()
+}
+
+struct PastaTemp(PathBuf);
+
+impl PastaTemp {
+    fn nova(nome: &str) -> Self {
+        let _ = home_global();
+        let p = std::env::temp_dir().join(format!("atelier-comp-rpc-{nome}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&p).unwrap();
+        cofre::registrar_pasta_isolada(&p);
+        Self(p)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PastaTemp {
+    fn drop(&mut self) {
+        cofre::desregistrar_pasta_isolada(&self.0);
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct NoTeste {
+    tmp: PastaTemp,
+    chaveiro: Arc<ChaveiroMemoria>,
+    cfg: Arc<RwLock<Config>>,
+    gerente: Arc<RedeGerente>,
+    rx_tela: broadcast::Receiver<Value>,
+}
+
+impl NoTeste {
+    fn novo(nome: &str) -> Self {
+        let tmp = PastaTemp::nova(nome);
+        let chaveiro = Arc::new(ChaveiroMemoria::novo());
+        let cfg = Arc::new(RwLock::new(Config::default()));
+        let (tx_tela, rx_tela) = broadcast::channel(1024);
+        let gerente = Arc::new(
+            RedeGerente::novo(tmp.path().to_path_buf(), chaveiro.clone(), cfg.clone(), tx_tela)
+                .com_loopback_teste(true)
+                // a conexão é sempre a que o teste abre: sem rediscagem automática (trocaria a conexão crua do Companion)
+                .com_reconexao_automatica_teste(false)
+                .com_watcher_habilitado_teste(false),
+        );
+        Self { tmp, chaveiro, cfg, gerente, rx_tela }
+    }
+
+    fn device(&self) -> DeviceLocal {
+        DeviceLocal::carregar_ou_criar_em(self.tmp.path()).unwrap()
+    }
+
+    fn pub_ed25519(&self, dono_id: &str) -> [u8; 32] {
+        self.chaveiro.carregar_anel(dono_id).unwrap().unwrap().device_ed25519_pub()
+    }
+
+    fn signing_key(&self, dono_id: &str) -> SigningKey {
+        let anel = self.chaveiro.carregar_anel(dono_id).unwrap().unwrap();
+        SigningKey::from_bytes(&anel.device_ed25519_priv)
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.gerente.enderecos_ouvintes()[0]
+    }
+
+    fn abrir_banco(&self, caminho_bancada: &str) -> Connection {
+        db::abrir_com_device(&bancada::banco_da(caminho_bancada), &self.device()).unwrap()
+    }
+}
+
+fn agora_unix() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
+}
+
+fn criar_bancada_com_item(pasta_atelier: &Path, nome: &str, slug: &str) -> (Bancada, String) {
+    let dir = pasta_atelier.join("bancadas").join(slug);
+    std::fs::create_dir_all(dir.join("itens")).unwrap();
+    let caminho = dir.to_string_lossy().to_string();
+    let dev = DeviceLocal::carregar_ou_criar_em(pasta_atelier).unwrap();
+    let conn = db::abrir_com_device(&bancada::banco_da(&caminho), &dev).unwrap();
+    let tipo_id = db::criar_tipo(&conn, &json!({ "nome": "Nota", "icone": "📝" })).unwrap();
+    db::criar_item(&conn, &json!({ "titulo": format!("Base {nome}"), "tipo_id": tipo_id })).unwrap();
+    let bancada_id: String = conn
+        .query_row("SELECT valor FROM sync_meta WHERE chave = 'bancada_id'", [], |r| r.get(0))
+        .unwrap();
+    (Bancada { nome: nome.to_string(), caminho }, bancada_id)
+}
+
+async fn esperar_evento_tela<F: FnMut(&Value) -> bool>(
+    rx: &mut broadcast::Receiver<Value>,
+    prazo: Duration,
+    mut pred: F,
+    descricao: &str,
+) -> Value {
+    tokio::time::timeout(prazo, async {
+        loop {
+            match rx.recv().await {
+                Ok(ev) if pred(&ev) => return ev,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(e) => panic!("canal tela fechou aguardando '{descricao}': {e}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timeout ({prazo:?}) aguardando evento de tela: {descricao}"))
+}
+
+async fn parear_companion(servidor: &mut NoTeste, cliente: &NoTeste, bancadas: Vec<String>, nome: &str) {
+    let dados_qr = servidor
+        .gerente
+        .iniciar_pareamento(PapelDispositivo::Companion, bancadas)
+        .await
+        .unwrap();
+    let cli_g = Arc::clone(&cliente.gerente);
+    let nome = nome.to_string();
+    let qr_payload = dados_qr.qr_payload.clone();
+    let h = tokio::spawn(async move {
+        cli_g
+            .entrar_na_rede(ReqEntrarRede {
+                qr_payload: Some(qr_payload),
+                papel: Some(PapelDispositivo::Companion),
+                nome_dispositivo: Some(nome),
+                ..Default::default()
+            })
+            .await
+    });
+    let ev = esperar_evento_tela(
+        &mut servidor.rx_tela,
+        Duration::from_secs(10),
+        |ev| {
+            ev["acao"] == "rede" && ev["evento"] == "pareamento_sas" && ev["lado"] == "servidor"
+        },
+        "pedido de aprovação de pareamento",
+    )
+    .await;
+    servidor.gerente.confirmar_sas(ev["sessao_id"].as_str().unwrap(), true).unwrap();
+    let res = h.await.unwrap().unwrap();
+    assert!(matches!(res, ResultadoEntrarRede::Concluido { .. }));
+}
+
+// ---------- cliente cru do Companion (mesmos quadros JSON do app) ----------
+
+type Conn = ConexaoAutenticada<tokio_rustls::client::TlsStream<TcpStream>>;
+
+struct Cli {
+    conn: Conn,
+}
+
+impl Cli {
+    async fn abrir(no: &NoTeste, addr: SocketAddr, canal: CanalTransporte) -> Self {
+        Self { conn: no.gerente.conectar_par(addr, canal).await.unwrap() }
+    }
+
+    async fn enviar(&mut self, v: &Value) {
+        eprintln!("[Cli] -> {} {}", v["tipo"], v["caminho_relativo"]);
+        self.conn
+            .enviar_quadro(&QuadroTransporte::Dados(serde_json::to_vec(v).unwrap()))
+            .await
+            .unwrap();
+    }
+
+    /// Próximo quadro JSON recebido, ou `None` se nada chegar até `prazo`.
+    async fn proximo(&mut self, prazo: Duration) -> Option<Value> {
+        tokio::time::timeout(prazo, async {
+            loop {
+                match self.conn.receber_quadro().await {
+                    Ok(QuadroTransporte::Dados(b)) => {
+                        if let Ok(v) = serde_json::from_slice::<Value>(&b) {
+                            return Some(v);
+                        }
+                    }
+                    Ok(_) => continue,
+                    Err(e) => {
+                        eprintln!("[Cli] conexão encerrada: {e}");
+                        return None;
+                    }
+                }
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    async fn esperar<F: FnMut(&Value) -> bool>(&mut self, prazo: Duration, mut pred: F, desc: &str) -> Value {
+        let fim = Instant::now() + prazo;
+        loop {
+            let resto = fim.saturating_duration_since(Instant::now());
+            match self.proximo(resto.max(Duration::from_millis(1))).await {
+                Some(v) if pred(&v) => return v,
+                Some(_) => continue,
+                None => panic!("timeout ({prazo:?}) aguardando quadro: {desc}"),
+            }
+        }
+    }
+
+    /// Envia `req` e devolve a resposta `tipo_resp` com o mesmo `request_uuid`.
+    async fn chamar(&mut self, req: Value, tipo_resp: &str) -> Value {
+        let ru = req["request_uuid"].clone();
+        self.enviar(&req).await;
+        let t = tipo_resp.to_string();
+        self.esperar(
+            Duration::from_secs(10),
+            |v| v["tipo"] == t.as_str() && (v.get("request_uuid").is_none() || v["request_uuid"] == ru),
+            tipo_resp,
+        )
+        .await
+    }
+
+    /// Junta tudo o que casar com `pred` durante `dur`.
+    async fn coletar<F: FnMut(&Value) -> bool>(&mut self, dur: Duration, mut pred: F) -> Vec<Value> {
+        let fim = Instant::now() + dur;
+        let mut saida = Vec::new();
+        loop {
+            let resto = fim.saturating_duration_since(Instant::now());
+            if resto.is_zero() {
+                return saida;
+            }
+            match self.proximo(resto).await {
+                Some(v) if pred(&v) => saida.push(v),
+                Some(_) => {}
+                None => return saida,
+            }
+        }
+    }
+}
+
+async fn aguardar_ate_assinantes(bancada: &str, conversa: i64, esperado: usize) {
+    let inicio = Instant::now();
+    while atelier_core::conversa::assinantes_remotos(bancada, conversa) != esperado {
+        assert!(inicio.elapsed() < Duration::from_secs(5), "assinantes remotos não chegaram a {esperado}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+fn req_id() -> String {
+    Uuid::new_v4().to_string()
+}
+
+// ---------- cenário ----------
+
+struct Cenario {
+    no_a: NoTeste,
+    no_c: NoTeste,
+    banc: Bancada,
+    bid: String,
+    banc_oculta: Bancada,
+    bid_oculta: String,
+    banc_privada: Bancada,
+    bid_privada: String,
+    dono_id: String,
+    pub_a: [u8; 32],
+    dev_a: DeviceLocal,
+    cli: Option<Cli>,
+}
+
+/// A (Desktop) com 3 bancadas e um Companion pareado com as três; depois a `Oculta` entra em `bancadas_ocultas` e a
+/// `Privada` vira "somente local". `raw`: abre a conexão mTLS crua do Companion (senão, só o gerente registrado).
+async fn montar(prefixo: &str, raw: bool) -> Cenario {
+    let mut no_a = NoTeste::novo(&format!("{prefixo}-a"));
+    let (banc, bid) = criar_bancada_com_item(no_a.tmp.path(), "Principal", "principal");
+    let (banc_oculta, bid_oculta) = criar_bancada_com_item(no_a.tmp.path(), "Oculta", "oculta");
+    let (banc_privada, bid_privada) = criar_bancada_com_item(no_a.tmp.path(), "Privada", "privada");
+    {
+        let mut cfg = no_a.cfg.write().unwrap();
+        cfg.bancadas.push(banc.clone());
+        cfg.bancadas.push(banc_oculta.clone());
+        cfg.bancadas.push(banc_privada.clone());
+        cfg.ativa = Some(banc.caminho.clone());
+    }
+    let no_c = NoTeste::novo(&format!("{prefixo}-c"));
+    let criada = no_a
+        .gerente
+        .criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+        .await
+        .unwrap();
+    parear_companion(
+        &mut no_a,
+        &no_c,
+        vec![bid.clone(), bid_oculta.clone(), bid_privada.clone()],
+        "Android Companion",
+    )
+    .await;
+
+    // depois do pareamento: uma bancada some da rede e outra vira privada
+    no_a.cfg.write().unwrap().preferencias.rede.bancadas_ocultas = vec![bid_oculta.clone()];
+    no_a.abrir_banco(&banc_privada.caminho)
+        .execute(
+            "INSERT INTO sync_meta (chave, valor) VALUES ('rede_somente_local', '1')
+             ON CONFLICT(chave) DO UPDATE SET valor = '1'",
+            [],
+        )
+        .unwrap();
+
+    let dono_id = criada.dono_id.clone();
+    let pub_a = no_a.pub_ed25519(&dono_id);
+    let dev_a = no_a.device();
+    let cli = if raw {
+        Some(Cli::abrir(&no_c, no_a.addr(), CanalTransporte::Urgente).await)
+    } else {
+        no_c.gerente
+            .conectar_e_registrar_par(no_a.addr(), CanalTransporte::Urgente)
+            .await
+            .unwrap();
+        None
+    };
+    Cenario { no_a, no_c, banc, bid, banc_oculta, bid_oculta, banc_privada, bid_privada, dono_id, pub_a, dev_a, cli }
+}
+
+impl Cenario {
+    fn cli(&mut self) -> &mut Cli {
+        self.cli.as_mut().expect("cenário sem conexão crua")
+    }
+
+    /// Conversa sob mandato de A (Bastão local, geração 1) com `eventos`. Devolve `(id, uuid)`.
+    fn conversa(&self, banc: &Bancada, titulo: &str, eventos: &[Value]) -> (i64, String) {
+        self.conversa_de(banc, titulo, &self.dev_a.device_id, eventos)
+    }
+
+    fn conversa_de(&self, banc: &Bancada, titulo: &str, mandatario: &str, eventos: &[Value]) -> (i64, String) {
+        let conn = self.no_a.abrir_banco(&banc.caminho);
+        let cid = conv_banco::criar(&conn, None, "claude", Some(&banc.caminho), titulo, &json!({})).unwrap();
+        conv_banco::assumir_arvore_bastao(&conn, cid, mandatario, 1, &self.dev_a.os, false).unwrap();
+        for (i, ev) in eventos.iter().enumerate() {
+            conv_banco::gravar_evento(&conn, cid, i, ev).unwrap();
+        }
+        let uuid = conv_banco::uuid_da_conversa(&conn, cid).unwrap();
+        (cid, uuid)
+    }
+
+    async fn encerrar(self) {
+        self.no_a.gerente.pausar_rede().await.unwrap();
+        self.no_c.gerente.pausar_rede().await.unwrap();
+    }
+}
+
+fn pergunta(titulo: &str) -> Value {
+    json!({ "tipo": "pergunta", "titulo": titulo, "resposta": null, "hora": db::agora() })
+}
+
+fn sha256_hex(dados: &[u8]) -> String {
+    Sha256::digest(dados).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// ---------- P-256 real (ring) ----------
+
+const PREFIXO_SPKI_P256: [u8; 26] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48,
+    0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+];
+
+fn nova_chave_p256() -> (EcdsaKeyPair, Vec<u8>) {
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let mut spki = PREFIXO_SPKI_P256.to_vec();
+    spki.extend_from_slice(kp.public_key().as_ref());
+    (kp, spki)
+}
+
+/// Reimplementação independente do `AssinaturaPermissaoV2.bytesCanonicos` do app (Kotlin).
+fn bytes_canonicos_kotlin(
+    request_uuid: &str,
+    conversa_uuid: &str,
+    permissao_id: i64,
+    opcao: &str,
+    sha256_comando: &str,
+    expira_em: i64,
+) -> Vec<u8> {
+    fn texto(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u32).to_be_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+    let mut b = b"atelier-permissao-v2\0".to_vec();
+    texto(&mut b, request_uuid);
+    texto(&mut b, conversa_uuid);
+    b.extend_from_slice(&permissao_id.to_be_bytes());
+    texto(&mut b, opcao);
+    texto(&mut b, &sha256_comando.to_lowercase());
+    b.extend_from_slice(&expira_em.to_be_bytes());
+    b
+}
+
+fn assinar_v2(
+    kp: &EcdsaKeyPair,
+    spki: Option<&[u8]>,
+    request_uuid: &str,
+    conversa_uuid: &str,
+    permissao_id: i64,
+    opcao: &str,
+    sha: &str,
+    expira_em: i64,
+) -> AssinaturaPermissaoV2Payload {
+    let msg = bytes_canonicos_kotlin(request_uuid, conversa_uuid, permissao_id, opcao, sha, expira_em);
+    let sig = kp.sign(&SystemRandom::new(), &msg).unwrap();
+    AssinaturaPermissaoV2Payload {
+        algoritmo: "ecdsa_p256_sha256".into(),
+        assinatura_der_b64: sig.as_ref().to_vec(),
+        chave_pub_spki_b64: spki.map(<[u8]>::to_vec),
+    }
+}
+
+// ============================================================================================================
+// 1. hello negocia; P1 de bancada/cofre/chat e `chunk_pedido` genérico bloqueados para o Companion
+// ============================================================================================================
+
+#[tokio::test]
+async fn e2e_1_hello_negocia_e_p1_de_dados_e_chunk_generico_bloqueados() {
+    let mut c = montar("e1", true).await;
+    c.no_a.cfg.write().unwrap().preferencias.tema = "gruvbox-escuro".into();
+    let bid = c.bid.clone();
+    let dev_id = c.dev_a.device_id.clone();
+
+    let r = c
+        .cli()
+        .chamar(
+            json!({ "tipo": "companion_hello", "request_uuid": req_id(), "protocolo_versao": 1,
+                    "app_versao": "0.6.0", "device_id": "dev-android", "bancadas_solicitadas": [bid] }),
+            "companion_hello_resp",
+        )
+        .await;
+    // o hello do app não leva `request_uuid` no contrato Kotlin; a resposta também não precisa dele
+    assert_eq!(r["ok"], json!(true), "{r}");
+    assert_eq!(r["versao"], json!(1));
+    assert_eq!(r["tema_ativo"], json!("gruvbox-escuro"));
+    assert_eq!(r["mandatario_device_id"], json!(dev_id));
+    let caps: Vec<&str> = r["capacidades"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert_eq!(caps, CAPACIDADES_SERVIDOR.to_vec());
+    assert_eq!(
+        caps,
+        ["conversa_listar", "conversa_explorar", "conversa_arquivo_p0", "conversa_plano", "swarm_leitura", "sinal_atencao", "permissao_p256_v2"]
+    );
+    let aut: Vec<&str> = r["bancadas_autorizadas"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert!(aut.contains(&c.bid.as_str()), "bancada visível deve constar: {aut:?}");
+    assert!(!aut.contains(&c.bid_oculta.as_str()), "bancada oculta não pode constar");
+    assert!(!aut.contains(&c.bid_privada.as_str()), "bancada privada não pode constar");
+    assert!(r["servidor_unix"].as_i64().unwrap() > 1_600_000_000);
+
+    // versão de protocolo desconhecida é recusada
+    let r = c
+        .cli()
+        .chamar(
+            json!({ "tipo": "companion_hello", "request_uuid": req_id(), "protocolo_versao": 99,
+                    "app_versao": "9", "device_id": "x", "bancadas_solicitadas": [] }),
+            "companion_hello_resp",
+        )
+        .await;
+    assert_eq!(r["ok"], json!(false));
+    assert!(r["erro"].as_str().unwrap().contains("protocolo_versao"), "{r}");
+
+    // P1 de dados, nos dois sentidos de quadro: cada um recebe `ErroControle` e nada é aplicado/servido
+    let quadros_p1 = vec![
+        serde_json::to_value(MensagemP1::WatermarksPedido {
+            bancada_id: bid.clone(),
+            meu_max_seq_local: 0,
+            meu_ultimo_hlc: String::new(),
+            poda_epoca: 1,
+            poda_cutoff_hlc: String::new(),
+            encarnacao_id: String::new(),
+        })
+        .unwrap(),
+        json!({ "tipo": "watermarks_resposta", "bancada_id": bid, "seq_alvo_congelado": 0,
+                "ultimo_seq_que_tenho_de_ti": 0, "poda_epoca": 1, "poda_cutoff_hlc": "", "precisa_rebase": false }),
+        json!({ "tipo": "sync_ops_lote", "bancada_id": bid, "chave_versao": 1, "seq_inicio": 1, "seq_fim": 1,
+                "mais_disponiveis": false, "ops": [] }),
+        json!({ "tipo": "cofre_watermarks_pedido", "bancada_id": bid, "meu_max_seq_local": 0,
+                "meu_ultimo_hlc": "", "poda_epoca": 1, "poda_cutoff_hlc": "" }),
+        json!({ "tipo": "cofre_ops_lote", "bancada_id": bid, "chave_versao": 1, "seq_inicio": 1, "seq_fim": 1,
+                "mais_disponiveis": false, "ops": [] }),
+        json!({ "tipo": "chat_watermarks_pedido", "canal_uuid": Uuid::new_v4().to_string(),
+                "meu_max_seq_local": 0, "meu_ultimo_hlc": "", "poda_epoca": 1, "poda_cutoff_hlc": "" }),
+        json!({ "tipo": "chat_ops_lote", "canal_uuid": Uuid::new_v4().to_string(), "chave_versao": 1,
+                "seq_inicio": 1, "seq_fim": 1, "mais_disponiveis": false, "ops": [] }),
+    ];
+    for q in quadros_p1 {
+        let tipo = q["tipo"].as_str().unwrap().to_string();
+        c.cli().enviar(&q).await;
+        let erro = c
+            .cli()
+            .esperar(
+                Duration::from_secs(5),
+                |v| v["tipo"] == "erro_controle",
+                &format!("ErroControle para {tipo}"),
+            )
+            .await;
+        assert!(
+            erro["mensagem"].as_str().unwrap().to_lowercase().contains("não está autorizado"),
+            "{tipo}: {erro}"
+        );
+    }
+
+    // `chunk_pedido` genérico no canal_carga: negado (`nao_autorizado`), sem um byte de dado
+    let mut carga = Cli::abrir(&c.no_c, c.no_a.addr(), CanalTransporte::Carga).await;
+    carga
+        .enviar(&json!({ "tipo": "chunk_pedido", "pedido_id": 7, "bancada_id": c.bid, "arquivo_uuid": Uuid::new_v4().to_string(),
+                         "caminho_relativo": "itens/x.md", "sha256_total": "00".repeat(32), "indice_chunk": 0, "chave_versao": 1 }))
+        .await;
+    let resp = carga.esperar(Duration::from_secs(5), |v| v["tipo"] == "chunk_resposta", "ChunkResposta negada").await;
+    assert_eq!(resp["erro"], json!("nao_autorizado"), "{resp}");
+    assert_eq!(resp["total_chunks"], json!(0));
+    assert!(resp["dados_cifrados"].as_str().is_none_or(str::is_empty));
+
+    // o que o Companion NÃO ganhou: nenhum item da bancada chegou a ele
+    assert!(c.no_c.cfg.read().unwrap().bancadas.is_empty() || c.no_c.cfg.read().unwrap().bancadas.iter().all(|b| {
+        let conn = c.no_c.abrir_banco(&b.caminho);
+        db::listar_itens(&conn, &db::Filtro::default()).unwrap().is_empty()
+    }));
+    c.encerrar().await;
+}
+
+// ============================================================================================================
+// 2. listar: prioriza pendências, nunca vaza bancada oculta/privada nem conversa de outro mandatário
+// ============================================================================================================
+
+#[tokio::test]
+async fn e2e_2_listar_prioriza_pendencias_e_nao_vaza_oculta_privada() {
+    let mut c = montar("e2", true).await;
+    let (id_x, uuid_x) = c.conversa(&c.banc.clone(), "Com pendência", &[pergunta("Qual cor?")]);
+    let (_, uuid_y) = c.conversa(&c.banc.clone(), "Sem pendência", &[]);
+    let (_, uuid_z) = c.conversa_de(&c.banc.clone(), "De outro PC", "outro-pc", &[pergunta("não é meu")]);
+    let (_, uuid_oculta) = c.conversa(&c.banc_oculta.clone(), "Conversa da oculta", &[pergunta("segredo?")]);
+    let (_, uuid_priv) = c.conversa(&c.banc_privada.clone(), "Conversa da privada", &[]);
+
+    let bid = c.bid.clone();
+    let r = c
+        .cli()
+        .chamar(json!({ "tipo": "conversa_listar_req", "request_uuid": req_id(), "bancada_id": bid }), "conversa_listar_resp")
+        .await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    let lista = r["conversas"].as_array().unwrap();
+    let uuids: Vec<&str> = lista.iter().map(|x| x["conversa_uuid"].as_str().unwrap()).collect();
+    assert_eq!(uuids.first().copied(), Some(uuid_x.as_str()), "a com pendência vem primeiro: {uuids:?}");
+    assert!(uuids.contains(&uuid_y.as_str()));
+    for proibida in [&uuid_z, &uuid_oculta, &uuid_priv] {
+        assert!(!uuids.contains(&proibida.as_str()), "vazou {proibida}");
+    }
+    assert_eq!(lista[0]["pendencias"], json!(1));
+    assert_eq!(lista[0]["mandatario_device_id"], json!(c.dev_a.device_id));
+    assert_eq!(lista[0]["mandatario_geracao"], json!(1));
+    assert_eq!(lista[0]["capacidades"]["enviar"], json!(false), "sem opt-in local o Companion não envia");
+    assert_eq!(lista[0]["capacidades"]["permissao"], json!(false));
+    assert_eq!(lista[0]["tem_workspace"], json!(false));
+
+    // opt-in local por conversa liga `enviar`/`permissao`
+    c.no_a.gerente.definir_companion_optin(&c.banc.caminho, id_x, true).unwrap();
+    let bid = c.bid.clone();
+    let r = c
+        .cli()
+        .chamar(json!({ "tipo": "conversa_listar_req", "request_uuid": req_id(), "bancada_id": bid }), "conversa_listar_resp")
+        .await;
+    assert_eq!(r["conversas"][0]["capacidades"]["enviar"], json!(true));
+
+    // paginação (limite 1 → próximo deslocamento; a segunda página fecha)
+    let bid = c.bid.clone();
+    let p1 = c
+        .cli()
+        .chamar(json!({ "tipo": "conversa_listar_req", "request_uuid": req_id(), "bancada_id": bid, "limite": 1 }), "conversa_listar_resp")
+        .await;
+    assert_eq!(p1["conversas"].as_array().unwrap().len(), 1);
+    assert_eq!(p1["proximo_deslocamento"], json!(1));
+    let bid = c.bid.clone();
+    let p2 = c
+        .cli()
+        .chamar(json!({ "tipo": "conversa_listar_req", "request_uuid": req_id(), "bancada_id": bid, "limite": 1, "deslocamento": 1 }), "conversa_listar_resp")
+        .await;
+    assert_eq!(p2["conversas"][0]["conversa_uuid"], json!(uuid_y));
+    assert!(p2["proximo_deslocamento"].is_null());
+    // limite acima do teto é aparado (100) e não quebra
+    let bid = c.bid.clone();
+    let p3 = c
+        .cli()
+        .chamar(json!({ "tipo": "conversa_listar_req", "request_uuid": req_id(), "bancada_id": bid, "limite": 100000 }), "conversa_listar_resp")
+        .await;
+    assert_eq!(p3["ok"], json!(true));
+
+    // bancada oculta, privada e desconhecida: recusadas, sem listar nada
+    for alvo in [c.bid_oculta.clone(), c.bid_privada.clone(), "bancada-que-nao-existe".to_string()] {
+        let r = c
+            .cli()
+            .chamar(json!({ "tipo": "conversa_listar_req", "request_uuid": req_id(), "bancada_id": alvo }), "conversa_listar_resp")
+            .await;
+        assert_eq!(r["ok"], json!(false), "{alvo}: {r}");
+        assert!(r["conversas"].as_array().is_none_or(Vec::is_empty));
+        assert!(r["erro"].as_str().is_some_and(|e| !e.is_empty()));
+    }
+    c.encerrar().await;
+}
+
+// ============================================================================================================
+// 3. explorar: `entrada_id` opaco, recusa de cofre.db, .atelier-versoes, symlink e traversal
+// ============================================================================================================
+
+/// Monta o workspace `conversas/<uuid>/` da conversa com arquivos legítimos e todas as armadilhas.
+fn montar_workspace(banc: &Bancada, uuid: &str) -> PathBuf {
+    let ws = Path::new(&banc.caminho).join("conversas").join(uuid);
+    std::fs::create_dir_all(ws.join("sub")).unwrap();
+    std::fs::write(ws.join("nota.txt"), b"conteudo autorizado do anexo").unwrap();
+    std::fs::write(ws.join("sub").join("dentro.md"), b"# dentro\n").unwrap();
+    // armadilhas que nunca podem aparecer nem abrir
+    std::fs::write(ws.join("cofre.db"), b"SQLite format 3\0SEGREDO-DO-COFRE").unwrap();
+    std::fs::write(ws.join("cofre.db-wal"), b"wal").unwrap();
+    for pasta in [".atelier-versoes", ".atelier-quarentena", ".git", "node_modules", "target"] {
+        std::fs::create_dir_all(ws.join(pasta)).unwrap();
+        std::fs::write(ws.join(pasta).join("x"), b"proibido").unwrap();
+    }
+    ws
+}
+
+#[tokio::test]
+async fn e2e_3_explorar_com_entrada_id_e_recusas_de_seguranca() {
+    let mut c = montar("e3", true).await;
+    let (_, uuid) = c.conversa(&c.banc.clone(), "Com workspace", &[]);
+    let (_, uuid_sem) = c.conversa(&c.banc.clone(), "Sem workspace", &[]);
+    let ws = montar_workspace(&c.banc, &uuid);
+
+    let fora = c.no_a.tmp.path().join("fora-da-bancada");
+    std::fs::create_dir_all(&fora).unwrap();
+    std::fs::write(fora.join("segredo.txt"), b"fora").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&fora, ws.join("link")).unwrap();
+        std::os::unix::fs::symlink(fora.join("segredo.txt"), ws.join("link_arq")).unwrap();
+    }
+
+    let bid = c.bid.clone();
+    let explorar = async |c: &mut Cenario, conv: &str, caminho: &str, entrada: Option<&str>| -> Value {
+        let mut req = json!({ "tipo": "conversa_explorar_req", "request_uuid": req_id(), "bancada_id": bid,
+                              "conversa_uuid": conv, "caminho_relativo": caminho });
+        if let Some(e) = entrada {
+            req["entrada_id"] = json!(e);
+        }
+        c.cli().chamar(req, "conversa_explorar_resp").await
+    };
+
+    // raiz: só o legítimo, com `entrada_id` opaco; nada de cofre/.atelier-*/.git/node_modules/target/links
+    let r = explorar(&mut c, &uuid, "", None).await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    let nomes: Vec<&str> = r["entradas"].as_array().unwrap().iter().map(|e| e["caminho"].as_str().unwrap()).collect();
+    assert_eq!(nomes, vec!["sub", "nota.txt"], "pastas primeiro, só o permitido: {nomes:?}");
+    let sub = &r["entradas"][0];
+    assert_eq!(sub["pasta"], json!(true));
+    let eid_sub = sub["entrada_id"].as_str().unwrap().to_string();
+    assert!(eid_sub.len() >= 16 && !eid_sub.contains("sub"), "o id é opaco: {eid_sub}");
+    assert_eq!(r["entradas"][1]["tamanho"], json!("28 B"));
+
+    // descer por `entrada_id` (sem repetir caminho)
+    let r = explorar(&mut c, &uuid, "", Some(&eid_sub)).await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    assert_eq!(r["entradas"][0]["caminho"], json!("sub/dentro.md"));
+    // `entrada_id` preso à conversa: outra conversa recusa
+    let r = explorar(&mut c, &uuid_sem, "", Some(&eid_sub)).await;
+    assert_eq!(r["ok"], json!(false), "{r}");
+    // `entrada_id` inventado
+    let r = explorar(&mut c, &uuid, "", Some("00000000000000000000000000000000")).await;
+    assert_eq!(r["ok"], json!(false));
+
+    // conversa sem pasta de trabalho: erro tipado
+    let r = explorar(&mut c, &uuid_sem, "", None).await;
+    assert_eq!(r["ok"], json!(false));
+    assert_eq!(r["codigo"], json!("workspace_indisponivel"), "{r}");
+
+    // caminhos proibidos: todos recusados
+    let proibidos = [
+        ".", "..", "../cofre.db", "sub/../../cofre.db", "cofre.db", "cofre.db-wal", ".atelier-versoes",
+        ".atelier-versoes/x", ".atelier-quarentena", ".git", ".git/x", "node_modules", "target", "link",
+        "link/segredo.txt", "link_arq", "/etc/passwd", "C:\\Windows", "C:/Windows", "\\\\srv\\share\\x",
+        "nota.txt:ads", "sub/..\\..\\cofre.db",
+    ];
+    for p in proibidos {
+        let r = explorar(&mut c, &uuid, p, None).await;
+        assert_eq!(r["ok"], json!(false), "explorar '{p}' deveria falhar: {r}");
+        assert!(r["entradas"].as_array().is_none_or(Vec::is_empty), "'{p}' vazou entradas");
+    }
+    c.encerrar().await;
+}
+
+// ============================================================================================================
+// 4. abrir arquivo + chunks P0: sha256, dono da sessão, kill-switch e revalidação a cada chunk
+// ============================================================================================================
+
+fn pedir_chunk(tid: &str, i: u64) -> Value {
+    json!({ "tipo": "conversa_arquivo_chunk_pedido", "request_uuid": req_id(), "transferencia_id": tid, "indice": i })
+}
+
+#[tokio::test]
+async fn e2e_4_abrir_arquivo_chunks_sha256_dono_e_kill_switch() {
+    let mut c = montar("e4", true).await;
+    let (_, uuid) = c.conversa(&c.banc.clone(), "Arquivos", &[]);
+    let ws = montar_workspace(&c.banc, &uuid);
+    // 1,3 MB pseudoaleatórios (3 chunks de 512 KiB) e um binário pequeno
+    let mut grande = Vec::with_capacity(1_300_000);
+    let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
+    while grande.len() < 1_300_000 {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        grande.push((s >> 24) as u8);
+    }
+    std::fs::write(ws.join("grande.bin"), &grande).unwrap();
+    std::fs::write(ws.join("pequeno.bin"), [0u8, 159, 146, 150, 255]).unwrap();
+
+    let bid = c.bid.clone();
+    let abrir = |caminho: &str| {
+        json!({ "tipo": "conversa_arquivo_abrir_req", "request_uuid": req_id(), "bancada_id": bid,
+                "conversa_uuid": uuid, "caminho_relativo": caminho, "incluir_diff": true })
+    };
+
+    // texto pequeno: conteúdo inline (contrato do app) + transferência P0
+    let r = c.cli().chamar(abrir("nota.txt"), "conversa_arquivo_abrir_resp").await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    assert_eq!(r["conteudo"], json!("conteudo autorizado do anexo"));
+    assert_eq!(r["caminho_relativo"], json!("nota.txt"));
+    assert_eq!(r["tamanho"], json!("28 B"));
+    assert!(r["transferencia_id"].as_str().is_some());
+    // binário pequeno: `dados_b64`
+    let r = c.cli().chamar(abrir("pequeno.bin"), "conversa_arquivo_abrir_resp").await;
+    assert_eq!(B64.decode(r["dados_b64"].as_str().unwrap()).unwrap(), vec![0u8, 159, 146, 150, 255]);
+    assert!(r["conteudo"].is_null());
+
+    // grande: sem inline; baixa por chunks e confere o SHA-256 total e o de cada chunk
+    let r = c.cli().chamar(abrir("grande.bin"), "conversa_arquivo_abrir_resp").await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    assert!(r["conteudo"].is_null() && r["dados_b64"].is_null(), "grande demais para inline");
+    let tid = r["transferencia_id"].as_str().unwrap().to_string();
+    assert_eq!(r["tamanho_bytes"], json!(1_300_000));
+    assert_eq!(r["tamanho_chunk"], json!(512 * 1024));
+    assert_eq!(r["total_chunks"], json!(3));
+    assert!(r["expira_em"].as_i64().unwrap() > agora_unix());
+    let sha_anunciado = r["sha256"].as_str().unwrap().to_string();
+    assert_eq!(sha_anunciado, sha256_hex(&grande));
+    let mut montado = Vec::new();
+    for i in 0..3u64 {
+        let ch = c.cli().chamar(pedir_chunk(&tid, i), "conversa_arquivo_chunk_resp").await;
+        assert_eq!(ch["ok"], json!(true), "{ch}");
+        assert_eq!(ch["indice"], json!(i));
+        assert_eq!(ch["total_chunks"], json!(3));
+        let dados = B64.decode(ch["dados_b64"].as_str().unwrap()).unwrap();
+        assert_eq!(ch["sha256_chunk"], json!(sha256_hex(&dados)));
+        montado.extend_from_slice(&dados);
+    }
+    assert_eq!(montado.len(), 1_300_000);
+    assert_eq!(sha256_hex(&montado), sha_anunciado, "SHA-256 do arquivo remontado");
+    assert_eq!(montado, grande);
+    // índice fora do arquivo
+    let ch = c.cli().chamar(pedir_chunk(&tid, 3), "conversa_arquivo_chunk_resp").await;
+    assert_eq!(ch["ok"], json!(false));
+    // `transferencia_id` desconhecido
+    let ch = c.cli().chamar(pedir_chunk("inexistente", 0), "conversa_arquivo_chunk_resp").await;
+    assert_eq!(ch["ok"], json!(false));
+    assert!(ch["dados_b64"].is_null());
+
+    // caminhos proibidos nunca abrem (nem devolvem conteúdo)
+    for p in ["cofre.db", "../cofre.db", ".atelier-versoes/x", ".git/x", "target/x", "/etc/passwd", "sub", ""] {
+        let r = c.cli().chamar(abrir(p), "conversa_arquivo_abrir_resp").await;
+        assert_eq!(r["ok"], json!(false), "abrir '{p}' deveria falhar: {r}");
+        assert!(r["conteudo"].is_null() && r["dados_b64"].is_null() && r["transferencia_id"].is_null(), "'{p}' vazou");
+    }
+    // `.git` e cofre não vazam nem pelo conteúdo da resposta de erro
+    assert!(!serde_json::to_string(&c.cli().chamar(abrir("cofre.db"), "conversa_arquivo_abrir_resp").await)
+        .unwrap()
+        .contains("SEGREDO-DO-COFRE"));
+
+    // arquivo que muda durante a transferência: revalidado a cada chunk
+    std::fs::write(ws.join("muda.bin"), vec![7u8; 700_000]).unwrap();
+    let r = c.cli().chamar(abrir("muda.bin"), "conversa_arquivo_abrir_resp").await;
+    let tid_muda = r["transferencia_id"].as_str().unwrap().to_string();
+    let ok0 = c.cli().chamar(pedir_chunk(&tid_muda, 0), "conversa_arquivo_chunk_resp").await;
+    assert_eq!(ok0["ok"], json!(true));
+    std::fs::write(ws.join("muda.bin"), vec![9u8; 700_001]).unwrap();
+    let ruim = c.cli().chamar(pedir_chunk(&tid_muda, 1), "conversa_arquivo_chunk_resp").await;
+    assert_eq!(ruim["ok"], json!(false), "{ruim}");
+
+    // OUTRO dispositivo não usa o `transferencia_id` do primeiro
+    let r = c.cli().chamar(abrir("grande.bin"), "conversa_arquivo_abrir_resp").await;
+    let tid2 = r["transferencia_id"].as_str().unwrap().to_string();
+    let mut c2 = NoTeste::novo("e4-c2");
+    parear_companion(&mut c.no_a, &c2, vec![c.bid.clone()], "Segundo Android").await;
+    let mut cli2 = Cli::abrir(&c2, c.no_a.addr(), CanalTransporte::Urgente).await;
+    let ch = cli2.chamar(pedir_chunk(&tid2, 0), "conversa_arquivo_chunk_resp").await;
+    assert_eq!(ch["ok"], json!(false), "outro dispositivo não pode ler a transferência: {ch}");
+    assert!(ch["dados_b64"].is_null());
+    drop(cli2);
+    // parear/conectar outro dispositivo muda o catálogo e a conexão do primeiro é trocada: reabre a dele
+    c.cli = Some(Cli::abrir(&c.no_c, c.no_a.addr(), CanalTransporte::Urgente).await);
+    let _ = &mut c2;
+
+    // KILL-SWITCH: derruba a transferência em andamento e nega novos RPCs/aberturas
+    let ok = c.cli().chamar(pedir_chunk(&tid2, 0), "conversa_arquivo_chunk_resp").await;
+    assert_eq!(ok["ok"], json!(true), "antes do kill-switch o dono lê: {ok}");
+    c.no_a
+        .gerente
+        .atualizar_config(AtualizarConfigRede { controle_remoto_bloqueado: Some(true), ..Default::default() })
+        .await
+        .unwrap();
+    let ch = c.cli().chamar(pedir_chunk(&tid2, 1), "conversa_arquivo_chunk_resp").await;
+    assert_eq!(ch["ok"], json!(false), "kill-switch derruba a transferência: {ch}");
+    assert!(ch["dados_b64"].is_null());
+    let r = c.cli().chamar(abrir("nota.txt"), "conversa_arquivo_abrir_resp").await;
+    assert_eq!(r["ok"], json!(false), "kill-switch nega novas aberturas: {r}");
+    assert!(r["conteudo"].is_null());
+    let bid = c.bid.clone();
+    let r = c
+        .cli()
+        .chamar(json!({ "tipo": "conversa_listar_req", "request_uuid": req_id(), "bancada_id": bid }), "conversa_listar_resp")
+        .await;
+    assert_eq!(r["ok"], json!(false));
+    let r = c
+        .cli()
+        .chamar(json!({ "tipo": "companion_hello", "request_uuid": req_id(), "protocolo_versao": 1, "app_versao": "0.6.0",
+                        "device_id": "d", "bancadas_solicitadas": [] }), "companion_hello_resp")
+        .await;
+    assert_eq!(r["ok"], json!(false));
+
+    // desligado o kill-switch, volta ao normal (e a transferência derrubada continua derrubada)
+    c.no_a
+        .gerente
+        .atualizar_config(AtualizarConfigRede { controle_remoto_bloqueado: Some(false), ..Default::default() })
+        .await
+        .unwrap();
+    let ch = c.cli().chamar(pedir_chunk(&tid2, 1), "conversa_arquivo_chunk_resp").await;
+    assert_eq!(ch["ok"], json!(false), "a transferência derrubada não ressuscita: {ch}");
+    let r = c.cli().chamar(abrir("nota.txt"), "conversa_arquivo_abrir_resp").await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    c.encerrar().await;
+}
+
+// ============================================================================================================
+// 5. plano e Swarm (listar/ler/responder) sem `privado_local`
+// ============================================================================================================
+
+#[tokio::test]
+async fn e2e_5_plano_e_swarm_sem_canal_privado() {
+    let mut c = montar("e5", true).await;
+    let (cid, uuid) = c.conversa(&c.banc.clone(), "Com plano", &[]);
+    {
+        let conn = c.no_a.abrir_banco(&c.banc.caminho);
+        let mut linha = conv_banco::ler(&conn, cid).unwrap();
+        linha.estado["plano"] = json!({ "itens": [
+            { "texto": "Ler o código", "estado": "completed" },
+            { "texto": "Escrever o teste", "estado": "in_progress" },
+            { "texto": "Publicar", "estado": "pending" },
+        ]});
+        conv_banco::gravar(&conn, &linha).unwrap();
+        conn.execute(
+            "INSERT INTO conversa_tarefas (pai_id, conversa_id, titulo, pedido, agente, modelo, pasta, estado, criada_em)
+             VALUES (?1, ?1, 'Revisar diff', 'revise', 'codex', 'm', '/tmp', 'esperando', '2026-01-01')",
+            [cid],
+        )
+        .unwrap();
+    }
+    let bid = c.bid.clone();
+    let r = c
+        .cli()
+        .chamar(json!({ "tipo": "conversa_plano_req", "request_uuid": req_id(), "bancada_id": bid, "conversa_uuid": uuid }), "conversa_plano_resp")
+        .await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    let plano = r["plano"].as_array().unwrap();
+    assert_eq!(plano.len(), 3);
+    assert_eq!((plano[0]["concluido"].clone(), plano[0]["atual"].clone()), (json!(true), json!(false)));
+    assert_eq!((plano[1]["concluido"].clone(), plano[1]["atual"].clone()), (json!(false), json!(true)));
+    assert_eq!(plano[2]["titulo"], json!("Publicar"));
+    assert_eq!(r["tarefas"][0]["titulo"], json!("Revisar diff"));
+    assert_eq!(r["tarefas"][0]["responsavel"], json!("codex"));
+    assert_eq!(r["tarefas"][0]["espera_externa"], json!(true));
+    // conversa de outro PC / inexistente
+    let (_, uuid_z) = c.conversa_de(&c.banc.clone(), "Alheia", "outro-pc", &[]);
+    for u in [uuid_z.as_str(), "nao-existe"] {
+        let bid = c.bid.clone();
+        let r = c
+            .cli()
+            .chamar(json!({ "tipo": "conversa_plano_req", "request_uuid": req_id(), "bancada_id": bid, "conversa_uuid": u }), "conversa_plano_resp")
+            .await;
+        assert_eq!(r["ok"], json!(false), "{u}: {r}");
+        assert!(r["plano"].as_array().is_none_or(Vec::is_empty));
+    }
+
+    // ---- Swarm: chat.db global (ATELIER_HOME temporário) ----
+    let (cid_p, _) = c.conversa(&c.banc.clone(), "Agente da Principal", &[]);
+    let (cid_q, _) = c.conversa(&c.banc_privada.clone(), "Agente da Privada", &[]);
+    // A conversa do agente precisa estar fora do modo YOLO para aceitar resposta remota do Companion (G1).
+    {
+        let conn_p = c.no_a.abrir_banco(&c.banc.caminho);
+        let mut lp = conv_banco::ler(&conn_p, cid_p).unwrap();
+        lp.yolo = false;
+        conv_banco::gravar(&conn_p, &lp).unwrap();
+    }
+    let (ag_p, ag_q) = {
+        let conn_p = c.no_a.abrir_banco(&c.banc.caminho);
+        let conn_q = c.no_a.abrir_banco(&c.banc_privada.caminho);
+        let lp = conv_banco::ler(&conn_p, cid_p).unwrap();
+        let lq = conv_banco::ler(&conn_q, cid_q).unwrap();
+        chat_banco::com(|ch| {
+            let p = chat_banco::registrar(ch, &c.banc.caminho, &lp)?;
+            let q = chat_banco::registrar(ch, &c.banc_privada.caminho, &lq)?;
+            Ok((p, q))
+        })
+        .unwrap()
+    };
+    let (canal_pub, canal_priv, canal_misto, msg_ajuda) = chat_banco::com(|ch| {
+        let mk = |nome: &str| -> atelier_core::db::Res<i64> {
+            ch.execute("INSERT INTO canais (especie, nome, criado_em) VALUES ('canal', ?1, '2026-01-01')", [nome])?;
+            Ok(ch.last_insert_rowid())
+        };
+        let pub_ = mk("Revisão")?;
+        chat_banco::entrar(ch, pub_, ag_p.id)?;
+        chat_banco::dizer(ch, pub_, "fala", Some(ag_p.id), "Começando a revisão")?;
+        let ajuda = chat_banco::dizer(ch, pub_, "ajuda", Some(ag_p.id), "Posso apagar a pasta build?")?;
+        let priv_ = mk("Segredo")?;
+        chat_banco::entrar(ch, priv_, ag_q.id)?;
+        chat_banco::dizer(ch, priv_, "ajuda", Some(ag_q.id), "ajuda privada")?;
+        let misto = mk("Misto")?;
+        chat_banco::entrar(ch, misto, ag_p.id)?;
+        chat_banco::entrar(ch, misto, ag_q.id)?;
+        chat_banco::dizer(ch, misto, "fala", Some(ag_q.id), "texto do agente privado no canal misto")?;
+        Ok((pub_, priv_, misto, ajuda))
+    })
+    .unwrap();
+    let uuid_canal = |id: i64| -> String {
+        chat_banco::com(|ch| Ok(ch.query_row("SELECT uuid FROM canais WHERE id = ?1", [id], |r| r.get::<_, String>(0))?)).unwrap()
+    };
+    let (u_pub, u_priv, u_misto) = (uuid_canal(canal_pub), uuid_canal(canal_priv), uuid_canal(canal_misto));
+    assert!(!u_pub.is_empty());
+
+    let bid = c.bid.clone();
+    let r = c
+        .cli()
+        .chamar(json!({ "tipo": "swarm_canais_listar_req", "request_uuid": req_id(), "bancada_id": bid }), "swarm_canais_listar_resp")
+        .await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    let ids: Vec<&str> = r["canais"].as_array().unwrap().iter().map(|k| k["id"].as_str().unwrap()).collect();
+    assert!(ids.contains(&u_pub.as_str()), "canal público visível: {ids:?}");
+    assert!(!ids.contains(&u_priv.as_str()), "canal só de bancada privada nunca aparece");
+    assert!(!ids.contains(&u_misto.as_str()), "canal com membro de bancada privada nunca aparece");
+    let nomes: Vec<&str> = r["canais"].as_array().unwrap().iter().map(|k| k["nome"].as_str().unwrap()).collect();
+    assert!(nomes.contains(&"Revisão") && !nomes.contains(&"Segredo") && !nomes.contains(&"Misto"), "{nomes:?}");
+
+    // ler: o canal público; o privado/misto/inexistente são recusados e não vazam texto
+    let bid = c.bid.clone();
+    let r = c
+        .cli()
+        .chamar(json!({ "tipo": "swarm_canal_ler_req", "request_uuid": req_id(), "bancada_id": bid, "canal_id": u_pub }), "swarm_canal_ler_resp")
+        .await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    let msgs = r["mensagens"].as_array().unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[1]["ajuda"], json!(true));
+    assert_eq!(msgs[1]["texto"], json!("Posso apagar a pasta build?"));
+    let seq0 = msgs[0]["seq"].as_i64().unwrap();
+    let bid = c.bid.clone();
+    let r = c
+        .cli()
+        .chamar(json!({ "tipo": "swarm_canal_ler_req", "request_uuid": req_id(), "bancada_id": bid, "canal_id": u_pub, "apos_seq": seq0 }), "swarm_canal_ler_resp")
+        .await;
+    assert_eq!(r["mensagens"].as_array().unwrap().len(), 1, "apos_seq pagina");
+    for proibido in [u_priv.clone(), u_misto.clone(), "canal-inexistente".to_string()] {
+        let bid = c.bid.clone();
+        let r = c
+            .cli()
+            .chamar(json!({ "tipo": "swarm_canal_ler_req", "request_uuid": req_id(), "bancada_id": bid, "canal_id": proibido }), "swarm_canal_ler_resp")
+            .await;
+        assert_eq!(r["ok"], json!(false), "{proibido}: {r}");
+        assert!(r["mensagens"].as_array().is_none_or(Vec::is_empty));
+        assert!(!r.to_string().contains("texto do agente privado") && !r.to_string().contains("ajuda privada"));
+    }
+
+    // responder: exige opt-in explícito na conversa do agente que pediu ajuda (G1), respeita canal visível e é idempotente por `request_uuid`
+    let bid = c.bid.clone();
+    let r_sem_optin = c
+        .cli()
+        .chamar(json!({ "tipo": "swarm_canal_responder_req", "request_uuid": req_id(), "bancada_id": bid, "canal_id": u_pub, "texto": "sem opt-in" }), "swarm_canal_responder_resp")
+        .await;
+    assert_eq!(r_sem_optin["ok"], json!(false), "sem opt-in deve recusar: {r_sem_optin}");
+    c.no_a.gerente.definir_companion_optin(&c.banc.caminho, cid_p, true).unwrap();
+
+    let bid = c.bid.clone();
+    let r = c
+        .cli()
+        .chamar(json!({ "tipo": "swarm_canal_responder_req", "request_uuid": req_id(), "bancada_id": bid, "canal_id": u_priv, "texto": "sim" }), "swarm_canal_responder_resp")
+        .await;
+    assert_eq!(r["ok"], json!(false), "{r}");
+    let ru = req_id();
+    let bid = c.bid.clone();
+    let req = json!({ "tipo": "swarm_canal_responder_req", "request_uuid": ru, "bancada_id": bid, "canal_id": u_pub, "texto": "Pode, mas só a build/" });
+    let r1 = c.cli().chamar(req.clone(), "swarm_canal_responder_resp").await;
+    assert_eq!(r1["ok"], json!(true), "{r1}");
+    assert_eq!(r1["duplicata"], json!(false));
+    let r2 = c.cli().chamar(req, "swarm_canal_responder_resp").await;
+    assert_eq!(r2["ok"], json!(true));
+    assert_eq!(r2["duplicata"], json!(true), "mesma request_uuid não responde de novo");
+    let resposta_do_paulo: i64 = chat_banco::com(|ch| {
+        Ok(ch.query_row(
+            "SELECT COUNT(*) FROM mensagens WHERE canal = ?1 AND autor IS NULL AND texto = 'Pode, mas só a build/'",
+            [canal_pub],
+            |r| r.get(0),
+        )?)
+    })
+    .unwrap();
+    assert_eq!(resposta_do_paulo, 1, "uma única resposta gravada");
+    let ajuda_resolvida: Option<i64> = chat_banco::com(|ch| {
+        Ok(ch.query_row("SELECT resposta FROM mensagens WHERE id = ?1", [msg_ajuda], |r| r.get(0))?)
+    })
+    .unwrap();
+    assert!(ajuda_resolvida.is_some(), "o pedido de ajuda foi respondido");
+    // sem pedido aberto: recusa
+    let bid = c.bid.clone();
+    let r = c
+        .cli()
+        .chamar(json!({ "tipo": "swarm_canal_responder_req", "request_uuid": req_id(), "bancada_id": bid, "canal_id": u_pub, "texto": "outra" }), "swarm_canal_responder_resp")
+        .await;
+    assert_eq!(r["ok"], json!(false));
+
+    // kill-switch também nega o Swarm
+    c.no_a
+        .gerente
+        .atualizar_config(AtualizarConfigRede { controle_remoto_bloqueado: Some(true), ..Default::default() })
+        .await
+        .unwrap();
+    let bid = c.bid.clone();
+    let r = c
+        .cli()
+        .chamar(json!({ "tipo": "swarm_canais_listar_req", "request_uuid": req_id(), "bancada_id": bid }), "swarm_canais_listar_resp")
+        .await;
+    assert_eq!(r["ok"], json!(false));
+    c.encerrar().await;
+}
+
+// ============================================================================================================
+// 6. sinal de atenção: assinar → snapshot → evento ao vivo → ack (cursor monotônico, sem duplicar)
+// ============================================================================================================
+
+#[tokio::test]
+async fn e2e_6_atencao_snapshot_ao_vivo_ack_e_kill_switch() {
+    let mut c = montar("e6", true).await;
+    let (cid, uuid) = c.conversa(&c.banc.clone(), "Pergunta aberta", &[pergunta("Primeira?")]);
+    let bid = c.bid.clone();
+
+    c.cli().enviar(&json!({ "tipo": "sinal_atencao_assinar", "bancada_id": bid, "apos_cursor": 0 })).await;
+    let s1 = c
+        .cli()
+        .esperar(Duration::from_secs(8), |v| v["tipo"] == "sinal_atencao" && v["pendencia_tipo"] == "pergunta", "snapshot da pergunta")
+        .await;
+    assert_eq!(s1["bancada_id"], json!(c.bid));
+    assert_eq!(s1["resolvido"], json!(false));
+    assert_eq!(s1["titulo"], json!("Primeira?"));
+    assert!(s1["destino"].as_str().unwrap() == uuid, "destino aponta a conversa: {s1}");
+    let cursor1 = s1["cursor"].as_i64().unwrap();
+    assert!(cursor1 >= 1);
+
+    // ao vivo: uma segunda pergunta aparece no banco → novo sinal com cursor maior
+    {
+        let conn = c.no_a.abrir_banco(&c.banc.caminho);
+        conv_banco::gravar_evento(&conn, cid, 1, &pergunta("Segunda?")).unwrap();
+    }
+    let s2 = c
+        .cli()
+        .esperar(Duration::from_secs(8), |v| v["tipo"] == "sinal_atencao" && v["titulo"] == "Segunda?", "evento ao vivo")
+        .await;
+    let cursor2 = s2["cursor"].as_i64().unwrap();
+    assert!(cursor2 > cursor1);
+    assert_ne!(s2["evento_id"], s1["evento_id"]);
+
+    // sem duplicar: nos próximos instantes nenhum cursor repetido/regredido chega
+    let extras = c.cli().coletar(Duration::from_millis(2200), |v| v["tipo"] == "sinal_atencao").await;
+    for e in &extras {
+        assert!(e["cursor"].as_i64().unwrap() > cursor2, "cursor repetido ou regredido: {e}");
+    }
+
+    // resolver a primeira pergunta publica `resolvido: true`
+    {
+        let conn = c.no_a.abrir_banco(&c.banc.caminho);
+        let mut ev = pergunta("Primeira?");
+        ev["resposta"] = json!({ "valor": "azul" });
+        conv_banco::gravar_evento(&conn, cid, 0, &ev).unwrap();
+    }
+    let sr = c
+        .cli()
+        .esperar(Duration::from_secs(8), |v| v["tipo"] == "sinal_atencao" && v["resolvido"] == true, "resolvido")
+        .await;
+    assert_eq!(sr["evento_id"], s1["evento_id"]);
+    let cursor3 = sr["cursor"].as_i64().unwrap();
+    assert!(cursor3 > cursor2);
+
+    // ack avança o cursor: uma nova assinatura (mesmo dispositivo) com `apos_cursor: 0` não repete o que já foi confirmado
+    let bid = c.bid.clone();
+    c.cli().enviar(&json!({ "tipo": "sinal_atencao_ack", "bancada_id": bid, "cursor": cursor3 })).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut cli2 = Cli::abrir(&c.no_c, c.no_a.addr(), CanalTransporte::Urgente).await;
+    let bid = c.bid.clone();
+    cli2.enviar(&json!({ "tipo": "sinal_atencao_assinar", "bancada_id": bid, "apos_cursor": 0 })).await;
+    let repetidos = cli2.coletar(Duration::from_millis(2000), |v| v["tipo"] == "sinal_atencao").await;
+    assert!(
+        repetidos.iter().all(|v| v["cursor"].as_i64().unwrap() > cursor3),
+        "ack deveria evitar o replay: {repetidos:?}"
+    );
+    // sem ack, o replay mostra o que ficou pendente (a segunda pergunta ainda está aberta)
+    let bid = c.bid.clone();
+    cli2.enviar(&json!({ "tipo": "sinal_atencao_assinar", "bancada_id": bid, "apos_cursor": cursor1 - 1 })).await;
+    let replay = cli2.coletar(Duration::from_millis(1500), |v| v["tipo"] == "sinal_atencao").await;
+    assert!(replay.iter().all(|v| v["cursor"].as_i64().unwrap() > cursor3), "o ack manda mais que o apos_cursor: {replay:?}");
+    // a conexão nova substitui a antiga (mesmo dispositivo): daqui em diante é ela
+    c.cli = Some(cli2);
+
+    // assinatura de conversa (`conversa_assinar`) também está ativa antes do kill-switch
+    let bid = c.bid.clone();
+    c.cli().enviar(&json!({ "tipo": "conversa_assinar", "bancada_id": bid, "conversa_uuid": uuid })).await;
+    c.cli()
+        .esperar(Duration::from_secs(8), |v| v["tipo"] == "conversa_streaming", "foto inicial do streaming")
+        .await;
+    assert_eq!(atelier_core::conversa::assinantes_remotos(&c.banc.caminho, cid), 1);
+
+    // KILL-SWITCH: derruba a assinatura ativa; novos eventos não chegam mais
+    c.no_a
+        .gerente
+        .atualizar_config(AtualizarConfigRede { controle_remoto_bloqueado: Some(true), ..Default::default() })
+        .await
+        .unwrap();
+    {
+        let conn = c.no_a.abrir_banco(&c.banc.caminho);
+        conv_banco::gravar_evento(&conn, cid, 2, &pergunta("Terceira?")).unwrap();
+    }
+    let depois = c.cli().coletar(Duration::from_millis(2500), |v| v["tipo"] == "sinal_atencao").await;
+    assert!(depois.is_empty(), "assinatura derrubada pelo kill-switch não entrega mais: {depois:?}");
+    // a assinatura de conversa também caiu (o ator não tem mais assinante remoto)
+    aguardar_ate_assinantes(&c.banc.caminho, cid, 0).await;
+    // a conexão segue de pé (só os RPCs são negados): prova de que o silêncio acima não foi uma queda
+    let r = c
+        .cli()
+        .chamar(json!({ "tipo": "companion_hello", "request_uuid": req_id(), "protocolo_versao": 1, "app_versao": "0.6.0",
+                        "device_id": "d", "bancadas_solicitadas": [] }), "companion_hello_resp")
+        .await;
+    assert_eq!(r["ok"], json!(false));
+    // e assinar de novo com o kill-switch ligado é negado
+    let bid = c.bid.clone();
+    c.cli().enviar(&json!({ "tipo": "sinal_atencao_assinar", "bancada_id": bid, "apos_cursor": 0 })).await;
+    let depois = c.cli().coletar(Duration::from_millis(1800), |v| v["tipo"] == "sinal_atencao").await;
+    assert!(depois.is_empty());
+    c.encerrar().await;
+}
+
+// ============================================================================================================
+// 7. ECDSA P-256 `assinatura_permissao_v2` com chave real (ring), SPKI DER
+// ============================================================================================================
+
+#[test]
+fn e2e_7_p256_real_aprova_e_rejeita_mudanca_de_um_byte() {
+    let (kp, spki) = nova_chave_p256();
+    assert_eq!(spki.len(), 91);
+    assert_eq!(extrair_ponto_p256(&spki).unwrap()[..], kp.public_key().as_ref()[..]);
+    let agora = agora_unix();
+    let (req, conv, pid, opcao) = ("0b0c6e4a-1111-4222-8333-444455556666", "conv-uuid-123", 4i64, "opt_once");
+    let sha = sha256_comando_hex("rm -rf /tmp/x");
+    let exp = agora + 120;
+    // os bytes coincidem com a implementação independente do app
+    assert_eq!(
+        bytes_para_assinar_permissao_v2(req, conv, pid, opcao, &sha, exp),
+        bytes_canonicos_kotlin(req, conv, pid, opcao, &sha, exp)
+    );
+    let sig = assinar_v2(&kp, Some(&spki), req, conv, pid, opcao, &sha, exp);
+
+    // aprova: com a chave do quadro (primeiro uso) e com a chave já fixada (SPKI e ponto cru)
+    verificar_assinatura_permissao_v2(None, req, conv, pid, opcao, &sha, exp, agora, &sig).unwrap();
+    let sem_chave = AssinaturaPermissaoV2Payload { chave_pub_spki_b64: None, ..sig.clone() };
+    verificar_assinatura_permissao_v2(Some(&spki), req, conv, pid, opcao, &sha, exp, agora, &sem_chave).unwrap();
+    verificar_assinatura_permissao_v2(Some(kp.public_key().as_ref()), req, conv, pid, opcao, &sha, exp, agora, &sem_chave).unwrap();
+    // `sha256_comando` em maiúsculas é o mesmo comando (o app assina em minúsculas)
+    verificar_assinatura_permissao_v2(None, req, conv, pid, opcao, &sha.to_uppercase(), exp, agora, &sig).unwrap();
+
+    // 1 byte diferente em qualquer campo assinado: rejeitada
+    let mut sha_ruim = sha.clone().into_bytes();
+    sha_ruim[10] = if sha_ruim[10] == b'a' { b'b' } else { b'a' };
+    let sha_ruim = String::from_utf8(sha_ruim).unwrap();
+    let mut req_ruim = req.to_string();
+    req_ruim.replace_range(0..1, "1");
+    let casos: Vec<(&str, Result<(), &str>)> = vec![
+        ("opcao", verificar_assinatura_permissao_v2(None, req, conv, pid, "opt_onca", &sha, exp, agora, &sig)),
+        ("sha256_comando", verificar_assinatura_permissao_v2(None, req, conv, pid, opcao, &sha_ruim, exp, agora, &sig)),
+        ("expira_em", verificar_assinatura_permissao_v2(None, req, conv, pid, opcao, &sha, exp + 1, agora, &sig)),
+        ("request_uuid", verificar_assinatura_permissao_v2(None, &req_ruim, conv, pid, opcao, &sha, exp, agora, &sig)),
+        ("conversa_uuid", verificar_assinatura_permissao_v2(None, req, "conv-uuid-124", pid, opcao, &sha, exp, agora, &sig)),
+        ("permissao_id", verificar_assinatura_permissao_v2(None, req, conv, pid + 1, opcao, &sha, exp, agora, &sig)),
+    ];
+    for (campo, r) in casos {
+        assert!(r.is_err(), "mudar 1 byte de `{campo}` deveria invalidar a assinatura");
+    }
+    // 1 byte da própria assinatura
+    let mut sig_ruim = sig.clone();
+    let n = sig_ruim.assinatura_der_b64.len();
+    sig_ruim.assinatura_der_b64[n - 1] ^= 0x01;
+    assert!(verificar_assinatura_permissao_v2(None, req, conv, pid, opcao, &sha, exp, agora, &sig_ruim).is_err());
+    // chave diferente da fixada: recusada (a chave do quadro nunca substitui a fixada)
+    let (_, spki_outro) = nova_chave_p256();
+    assert!(verificar_assinatura_permissao_v2(Some(&spki_outro), req, conv, pid, opcao, &sha, exp, agora, &sig).is_err());
+    // janela: expirada e acima de 300 s
+    assert!(verificar_assinatura_permissao_v2(None, req, conv, pid, opcao, &sha, exp, exp + 1, &sig).is_err());
+    let longa = assinar_v2(&kp, Some(&spki), req, conv, pid, opcao, &sha, agora + 301);
+    assert!(verificar_assinatura_permissao_v2(None, req, conv, pid, opcao, &sha, agora + 301, agora, &longa).is_err());
+    let no_limite = assinar_v2(&kp, Some(&spki), req, conv, pid, opcao, &sha, agora + 300);
+    verificar_assinatura_permissao_v2(None, req, conv, pid, opcao, &sha, agora + 300, agora, &no_limite).unwrap();
+    // sha256 mal formado e algoritmo desconhecido
+    assert!(verificar_assinatura_permissao_v2(None, req, conv, pid, opcao, "abc", exp, agora, &sig).is_err());
+    let algo = AssinaturaPermissaoV2Payload { algoritmo: "ed25519".into(), ..sig.clone() };
+    assert!(verificar_assinatura_permissao_v2(None, req, conv, pid, opcao, &sha, exp, agora, &algo).is_err());
+    // SPKI estrito: OID trocado (secp384r1), tamanho errado e ponto comprimido
+    let mut spki_oid = spki.clone();
+    spki_oid[23] = 0x22;
+    assert!(extrair_ponto_p256(&spki_oid).is_err());
+    assert!(extrair_ponto_p256(&spki[..90]).is_err());
+    let mut comprimido = kp.public_key().as_ref().to_vec();
+    comprimido[0] = 0x02;
+    assert!(extrair_ponto_p256(&comprimido).is_err());
+}
+
+/// O mesmo verificador pela rede: `ConversaCmd` com `assinatura_permissao_v2` real passa pelo portão da assinatura;
+/// qualquer byte diferente é `assinatura_permissao_invalida`; a chave fica fixada no primeiro uso.
+#[tokio::test]
+async fn e2e_7b_p256_pela_rede_conversa_cmd() {
+    let mut c = montar("e7b", false).await;
+    let comando = "rm -rf /tmp/simulado-p256";
+    let sha = sha256_comando_hex(comando);
+    let (cid, uuid) = c.conversa(
+        &c.banc.clone(),
+        "Permissão",
+        &[json!({ "tipo": "permissao", "titulo": "Executar", "comando": comando,
+                  "opcoes": [{ "id": "opt_once", "nome": "Uma vez", "tipo": "allow_once" }],
+                  "resposta": null, "hora": db::agora() })],
+    );
+    c.no_a.gerente.definir_companion_optin(&c.banc.caminho, cid, true).unwrap();
+    let (kp, spki) = nova_chave_p256();
+    let pub_a = c.pub_a;
+    let bid = c.bid.clone();
+
+    let enviar = async |c: &mut Cenario, req: &str, opcao: &str, sha: &str, exp: i64, sig: AssinaturaPermissaoV2Payload| -> Value {
+        let _ = c.no_c.rx_tela.resubscribe();
+        c.no_c
+            .gerente
+            .enviar_rpc_para_par(
+                &pub_a,
+                &MensagemRpc::ConversaCmd {
+                    request_uuid: req.to_string(),
+                    bancada_id: bid.clone(),
+                    conversa_uuid: uuid.clone(),
+                    geracao_esperada: 1,
+                    acao: AcaoConversaRemota::Permissao {
+                        evento: 0,
+                        opcao: opcao.to_string(),
+                        sha256_comando: sha.to_string(),
+                        expira_em: exp,
+                    },
+                    assinatura_permissao: None,
+                    assinatura_permissao_v2: Some(sig),
+                },
+            )
+            .await
+            .unwrap();
+        let r = req.to_string();
+        esperar_evento_tela(
+            &mut c.no_c.rx_tela,
+            Duration::from_secs(8),
+            |ev| ev["evento"] == "conversa_cmd_resp" && ev["request_uuid"] == r.as_str(),
+            "conversa_cmd_resp",
+        )
+        .await
+    };
+
+    let exp = agora_unix() + 120;
+    // assinatura válida (com a chave SPKI no quadro: 1º uso): passa pelo portão (qualquer outro resultado, não a assinatura)
+    let r_ok = req_id();
+    let sig = assinar_v2(&kp, Some(&spki), &r_ok, &uuid, 0, "opt_once", &sha, exp);
+    let ev = enviar(&mut c, &r_ok, "opt_once", &sha, exp, sig.clone()).await;
+    assert_ne!(ev["codigo"], json!("assinatura_permissao_invalida"), "assinatura válida foi rejeitada: {ev}");
+
+    // 1 byte diferente: `opcao`, `expira_em`, `request_uuid`
+    let ev = enviar(&mut c, &r_ok, "opt_onca", &sha, exp, sig.clone()).await;
+    assert_eq!(ev["ok"], json!(false));
+    let r2 = req_id();
+    let ev = enviar(&mut c, &r2, "opt_once", &sha, exp + 1, sig.clone()).await;
+    assert_eq!(ev["codigo"], json!("assinatura_permissao_invalida"), "{ev}");
+    let r3 = req_id();
+    let ev = enviar(&mut c, &r3, "opt_once", &sha, exp, sig.clone()).await; // assinou outro request_uuid
+    assert_eq!(ev["codigo"], json!("assinatura_permissao_invalida"), "{ev}");
+
+    // outra chave P-256 (atacante) com o mesmo conteúdo: a chave fixada no 1º uso manda
+    let (kp_atacante, spki_atacante) = nova_chave_p256();
+    let r4 = req_id();
+    let sig_atq = assinar_v2(&kp_atacante, Some(&spki_atacante), &r4, &uuid, 0, "opt_once", &sha, exp);
+    let ev = enviar(&mut c, &r4, "opt_once", &sha, exp, sig_atq).await;
+    assert_eq!(ev["codigo"], json!("assinatura_permissao_invalida"), "chave fixada não é trocada pelo quadro: {ev}");
+    // sem chave no quadro, a fixada verifica
+    let r5 = req_id();
+    let sig_sem = assinar_v2(&kp, None, &r5, &uuid, 0, "opt_once", &sha, exp);
+    let ev = enviar(&mut c, &r5, "opt_once", &sha, exp, sig_sem).await;
+    assert_ne!(ev["codigo"], json!("assinatura_permissao_invalida"), "{ev}");
+    // algoritmo desconhecido
+    let r6 = req_id();
+    let mut sig_alg = assinar_v2(&kp, None, &r6, &uuid, 0, "opt_once", &sha, exp);
+    sig_alg.algoritmo = "rsa".into();
+    let ev = enviar(&mut c, &r6, "opt_once", &sha, exp, sig_alg).await;
+    assert_eq!(ev["codigo"], json!("assinatura_permissao_invalida"), "{ev}");
+    c.encerrar().await;
+}
+
+// ============================================================================================================
+// 8. cross-check com fixtures JSON literais do `QuadrosRpc.kt`
+// ============================================================================================================
+
+fn lido(json_literal: &str) -> MensagemRpc {
+    serde_json::from_str::<MensagemRpc>(json_literal).unwrap_or_else(|e| panic!("{e}: {json_literal}"))
+}
+
+#[test]
+fn e2e_8_fixtures_literais_do_quadros_rpc_kotlin() {
+    // --- o que o app ESCREVE: o servidor tem de ler ---
+    match lido(r#"{"tipo":"companion_hello","protocolo_versao":1,"app_versao":"0.6.0","device_id":"dev-android","bancadas_solicitadas":["b1","b2"],"ultimo_cursor_atencao":7}"#) {
+        MensagemRpc::CompanionHello { protocolo_versao, app_versao, device_id, bancadas_solicitadas, ultimo_cursor_atencao } => {
+            assert_eq!((protocolo_versao, app_versao.as_str(), device_id.as_str()), (1, "0.6.0", "dev-android"));
+            assert_eq!(bancadas_solicitadas, vec!["b1", "b2"]);
+            assert_eq!(ultimo_cursor_atencao, Some(7));
+        }
+        o => panic!("{o:?}"),
+    }
+    assert!(matches!(
+        lido(r#"{"tipo":"conversa_listar_req","request_uuid":"r1","bancada_id":"b1"}"#),
+        MensagemRpc::ConversaListarReq { limite: None, deslocamento: None, .. }
+    ));
+    match lido(r#"{"tipo":"conversa_explorar_req","request_uuid":"r2","bancada_id":"b1","conversa_uuid":"c1","caminho_relativo":"src/lib"}"#) {
+        MensagemRpc::ConversaExplorarReq { caminho_relativo, entrada_id, .. } => {
+            assert_eq!(caminho_relativo, "src/lib");
+            assert!(entrada_id.is_none());
+        }
+        o => panic!("{o:?}"),
+    }
+    match lido(r#"{"tipo":"conversa_arquivo_abrir_req","request_uuid":"r3","bancada_id":"b1","conversa_uuid":"c1","caminho_relativo":"a.rs","incluir_diff":false}"#) {
+        MensagemRpc::ConversaArquivoAbrirReq { incluir_diff, caminho_relativo, .. } => {
+            assert!(!incluir_diff);
+            assert_eq!(caminho_relativo, "a.rs");
+        }
+        o => panic!("{o:?}"),
+    }
+    // `incluir_diff` ausente = true (o app só omite o padrão)
+    assert!(matches!(
+        lido(r#"{"tipo":"conversa_arquivo_abrir_req","request_uuid":"r3","bancada_id":"b1","conversa_uuid":"c1","caminho_relativo":"a.rs"}"#),
+        MensagemRpc::ConversaArquivoAbrirReq { incluir_diff: true, .. }
+    ));
+    assert!(matches!(
+        lido(r#"{"tipo":"conversa_plano_req","request_uuid":"r4","bancada_id":"b1","conversa_uuid":"c1"}"#),
+        MensagemRpc::ConversaPlanoReq { .. }
+    ));
+    assert!(matches!(
+        lido(r#"{"tipo":"swarm_canais_listar_req","request_uuid":"r5","bancada_id":"b1"}"#),
+        MensagemRpc::SwarmCanaisListarReq { .. }
+    ));
+    match lido(r#"{"tipo":"swarm_canal_ler_req","request_uuid":"r6","bancada_id":"b1","canal_id":"k1","apos_seq":41}"#) {
+        MensagemRpc::SwarmCanalLerReq { apos_seq, canal_id, .. } => assert_eq!((apos_seq, canal_id.as_str()), (Some(41), "k1")),
+        o => panic!("{o:?}"),
+    }
+    match lido(r#"{"tipo":"swarm_canal_responder_req","request_uuid":"r7","bancada_id":"b1","canal_id":"k1","texto":"pode"}"#) {
+        MensagemRpc::SwarmCanalResponderReq { texto, .. } => assert_eq!(texto, "pode"),
+        o => panic!("{o:?}"),
+    }
+    match lido(r#"{"tipo":"sinal_atencao_assinar","bancada_id":"b1","apos_cursor":12}"#) {
+        MensagemRpc::SinalAtencaoAssinar { apos_cursor, .. } => assert_eq!(apos_cursor, 12),
+        o => panic!("{o:?}"),
+    }
+    assert!(matches!(
+        lido(r#"{"tipo":"sinal_atencao_ack","bancada_id":"b1","cursor":12}"#),
+        MensagemRpc::SinalAtencaoAck { cursor: 12, .. }
+    ));
+    // `conversa_cmd` com a assinatura v2 (base64 padrão; algoritmo e chave opcionais)
+    let spki = B64.encode(vec![0x30u8; 91]);
+    let der = B64.encode([0x30u8, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01]);
+    let cmd = format!(
+        r#"{{"tipo":"conversa_cmd","request_uuid":"r8","bancada_id":"b1","conversa_uuid":"c1","geracao_esperada":3,"acao":{{"acao":"permissao","evento":2,"opcao":"opt_once","sha256_comando":"{}","expira_em":1900000000}},"assinatura_permissao_v2":{{"algoritmo":"ecdsa_p256_sha256","assinatura_der_b64":"{der}","chave_pub_spki_b64":"{spki}"}}}}"#,
+        "ab".repeat(32)
+    );
+    match lido(&cmd) {
+        MensagemRpc::ConversaCmd { assinatura_permissao, assinatura_permissao_v2: Some(v2), acao, .. } => {
+            assert!(assinatura_permissao.is_none());
+            assert_eq!(v2.algoritmo, "ecdsa_p256_sha256");
+            assert_eq!(v2.assinatura_der_b64, vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01]);
+            assert_eq!(v2.chave_pub_spki_b64.as_deref(), Some(&vec![0x30u8; 91][..]));
+            assert!(matches!(acao, AcaoConversaRemota::Permissao { evento: 2, .. }));
+        }
+        o => panic!("{o:?}"),
+    }
+    // sem `algoritmo`/chave: padrões do app
+    let cmd_min = format!(
+        r#"{{"tipo":"conversa_cmd","request_uuid":"r9","bancada_id":"b1","conversa_uuid":"c1","geracao_esperada":1,"acao":{{"acao":"parar"}},"assinatura_permissao_v2":{{"assinatura_der_b64":"{der}"}}}}"#
+    );
+    match lido(&cmd_min) {
+        MensagemRpc::ConversaCmd { assinatura_permissao_v2: Some(v2), .. } => {
+            assert_eq!(v2.algoritmo, "ecdsa_p256_sha256");
+            assert!(v2.chave_pub_spki_b64.is_none());
+        }
+        o => panic!("{o:?}"),
+    }
+    // `conversa_cmd` antigo (v0.5.x, sem v2) continua lendo e reescreve sem o campo novo
+    let antigo = lido(r#"{"tipo":"conversa_cmd","request_uuid":"r10","bancada_id":"b1","conversa_uuid":"c1","geracao_esperada":1,"acao":{"acao":"parar"}}"#);
+    assert!(!serde_json::to_string(&antigo).unwrap().contains("assinatura_permissao_v2"));
+
+    // --- o que o servidor ESCREVE: o app tem de ler (campos exigidos pelo `QuadrosRpc.kt`) ---
+    let hello_resp = serde_json::to_value(MensagemRpc::CompanionHelloResp {
+        ok: true,
+        mandatario_device_id: "d1".into(),
+        mandatario_nome: "PC".into(),
+        rota: "lan".into(),
+        vigencia_ate: 1_900_000_000,
+        bancadas_autorizadas: vec!["b1".into()],
+        servidor_unix: 1_800_000_000,
+        erro: None,
+        versao: 1,
+        capacidades: CAPACIDADES_SERVIDOR.iter().map(|s| s.to_string()).collect(),
+        tema_ativo: None,
+    })
+    .unwrap();
+    assert_eq!(hello_resp["tipo"], json!("companion_hello_resp"));
+    assert!(hello_resp.get("tema_ativo").is_none());
+    assert!(matches!(
+        serde_json::from_value::<MensagemRpc>(hello_resp.clone()).unwrap(),
+        MensagemRpc::CompanionHelloResp { tema_ativo: None, .. }
+    ));
+    for k in ["ok", "mandatario_device_id", "mandatario_nome", "rota", "vigencia_ate", "bancadas_autorizadas", "servidor_unix"] {
+        assert!(!hello_resp[k].is_null(), "faltou {k}");
+    }
+    assert!(hello_resp.get("erro").is_none(), "`erro` ausente quando não há (o app usa optStringOrNull)");
+
+    let resumo = lido(r#"{"tipo":"conversa_listar_resp","request_uuid":"r1","ok":true,"conversas":[{"conversa_uuid":"c1","titulo":"T","mandatario_device_id":"d1","mandatario_geracao":2,"capacidades":{"assinar":true,"responder":true,"parar":true,"enviar":false,"permissao":false},"em_andamento":true,"tem_workspace":true,"tem_plano":false}]}"#);
+    let v = serde_json::to_value(&resumo).unwrap();
+    let c0 = &v["conversas"][0];
+    for k in ["conversa_uuid", "titulo", "mandatario_device_id", "mandatario_geracao", "em_andamento", "tem_workspace", "tem_plano"] {
+        assert!(!c0[k].is_null(), "faltou {k}");
+    }
+    for k in ["assinar", "responder", "parar", "enviar", "permissao"] {
+        assert!(c0["capacidades"][k].is_boolean(), "capacidades.{k} deve ser booleano");
+    }
+
+    let sinal = serde_json::to_value(MensagemRpc::SinalAtencao {
+        cursor: 9,
+        evento_id: "permissao:b1:c1:0".into(),
+        bancada_id: "b1".into(),
+        pendencia_tipo: "permissao".into(),
+        destino: "c1".into(),
+        titulo: "Executar comando".into(),
+        resolvido: false,
+        payload: Some(json!({ "evento": 0 })),
+    })
+    .unwrap();
+    for k in ["cursor", "evento_id", "bancada_id", "pendencia_tipo", "destino", "titulo", "resolvido"] {
+        assert!(!sinal[k].is_null(), "faltou {k}");
+    }
+    assert!(["permissao", "pergunta", "ajuda"].contains(&sinal["pendencia_tipo"].as_str().unwrap()));
+
+    // respostas literais do app (leitura): as que o desktop devolve seguem o mesmo formato
+    assert!(matches!(
+        lido(r#"{"tipo":"conversa_explorar_resp","request_uuid":"r2","ok":true,"entradas":[{"caminho":"src","pasta":true,"tamanho":""},{"caminho":"a.rs","pasta":false,"tamanho":"1,2 KB","mime":"text/x-rust"}],"alterados":[{"caminho":"a.rs","adicoes":3,"remocoes":1,"horario":"10:30"}]}"#),
+        MensagemRpc::ConversaExplorarResp { ok: true, .. }
+    ));
+    assert!(matches!(
+        lido(r#"{"tipo":"conversa_arquivo_abrir_resp","request_uuid":"r3","ok":true,"caminho_relativo":"a.rs","tamanho":"1 KB","mime":"text/plain","conteudo":"fn main(){}","diff":{"caminho":"a.rs","trechos":[{"inicio_antigo":1,"inicio_novo":1,"linhas":["-a","+b"]}]}}"#),
+        MensagemRpc::ConversaArquivoAbrirResp { ok: true, .. }
+    ));
+    assert!(matches!(
+        lido(r#"{"tipo":"conversa_plano_resp","request_uuid":"r4","ok":true,"plano":[{"titulo":"x","concluido":true,"atual":false}],"tarefas":[{"titulo":"t","responsavel":"codex","espera_externa":false,"concluida":true}]}"#),
+        MensagemRpc::ConversaPlanoResp { ok: true, .. }
+    ));
+    assert!(matches!(
+        lido(r#"{"tipo":"swarm_canais_listar_resp","request_uuid":"r5","ok":true,"canais":[{"id":"k1","nome":"geral","direta":false,"novas":2,"trabalhando":1}]}"#),
+        MensagemRpc::SwarmCanaisListarResp { ok: true, .. }
+    ));
+    assert!(matches!(
+        lido(r#"{"tipo":"swarm_canal_ler_resp","request_uuid":"r6","ok":true,"canal_id":"k1","mensagens":[{"canal":"k1","autor":"@a","papel":"revisor","endereco":"casa/1","texto":"oi","ajuda":true,"seq":3}]}"#),
+        MensagemRpc::SwarmCanalLerResp { ok: true, .. }
+    ));
+    assert!(matches!(
+        lido(r#"{"tipo":"swarm_canal_responder_resp","request_uuid":"r7","ok":true,"duplicata":false}"#),
+        MensagemRpc::SwarmCanalResponderResp { ok: true, duplicata: false, .. }
+    ));
+    assert!(matches!(
+        lido(r#"{"tipo":"sinal_atencao","cursor":4,"evento_id":"e1","bancada_id":"b1","pendencia_tipo":"ajuda","destino":"k1","titulo":"Ajuda","resolvido":true,"payload":{"x":1}}"#),
+        MensagemRpc::SinalAtencao { cursor: 4, resolvido: true, .. }
+    ));
+}
+
+// ============================================================================================================
+// 9. G1 — swarm_canal_responder exige opt-in, recusa YOLO e grava chamado remoto com licenca_teto="pede"
+// ============================================================================================================
+
+#[tokio::test]
+async fn e2e_9_g1_swarm_responder_exige_optin_recusa_yolo_e_grava_chamado_remoto_pede() {
+    let mut c = montar("e9", true).await;
+    let (cid_normal, _) = c.conversa(&c.banc.clone(), "Agente Normal", &[]);
+    let (cid_yolo, _) = c.conversa(&c.banc.clone(), "Agente YOLO", &[]);
+    // `cid_normal` com `yolo = false` e `cid_yolo` com `yolo = true`
+    {
+        let conn = c.no_a.abrir_banco(&c.banc.caminho);
+        let mut ln = conv_banco::ler(&conn, cid_normal).unwrap();
+        ln.yolo = false;
+        conv_banco::gravar(&conn, &ln).unwrap();
+        let mut ly = conv_banco::ler(&conn, cid_yolo).unwrap();
+        ly.yolo = true;
+        conv_banco::gravar(&conn, &ly).unwrap();
+    }
+    let (ag_normal, ag_yolo) = {
+        let conn = c.no_a.abrir_banco(&c.banc.caminho);
+        let ln = conv_banco::ler(&conn, cid_normal).unwrap();
+        let ly = conv_banco::ler(&conn, cid_yolo).unwrap();
+        chat_banco::com(|ch| {
+            let n = chat_banco::registrar(ch, &c.banc.caminho, &ln)?;
+            let y = chat_banco::registrar(ch, &c.banc.caminho, &ly)?;
+            Ok((n, y))
+        })
+        .unwrap()
+    };
+    let (canal_normal, canal_yolo) = chat_banco::com(|ch| {
+        ch.execute("INSERT INTO canais (especie, nome, criado_em) VALUES ('canal', 'G1 Normal', '2026-01-01')", [])?;
+        let kn = ch.last_insert_rowid();
+        chat_banco::entrar(ch, kn, ag_normal.id)?;
+        chat_banco::dizer(ch, kn, "ajuda", Some(ag_normal.id), "Preciso de decisão normal")?;
+
+        ch.execute("INSERT INTO canais (especie, nome, criado_em) VALUES ('canal', 'G1 YOLO', '2026-01-01')", [])?;
+        let ky = ch.last_insert_rowid();
+        chat_banco::entrar(ch, ky, ag_yolo.id)?;
+        chat_banco::dizer(ch, ky, "ajuda", Some(ag_yolo.id), "Preciso de decisão em YOLO")?;
+
+        Ok((kn, ky))
+    })
+    .unwrap();
+    let (u_normal, u_yolo): (String, String) = chat_banco::com(|ch| {
+        let un: String = ch.query_row("SELECT uuid FROM canais WHERE id = ?1", [canal_normal], |r| r.get(0))?;
+        let uy: String = ch.query_row("SELECT uuid FROM canais WHERE id = ?1", [canal_yolo], |r| r.get(0))?;
+        Ok((un, uy))
+    })
+    .unwrap();
+    assert!(!u_normal.is_empty() && !u_yolo.is_empty());
+
+    // 1. Sem opt-in: recusado (nenhuma mensagem ou chamado gravado)
+    let bid = c.bid.clone();
+    let r = c
+        .cli()
+        .chamar(
+            json!({ "tipo": "swarm_canal_responder_req", "request_uuid": req_id(), "bancada_id": bid, "canal_id": u_normal, "texto": "segue" }),
+            "swarm_canal_responder_resp",
+        )
+        .await;
+    assert_eq!(r["ok"], json!(false), "sem opt-in deve recusar: {r}");
+    assert!(r["erro"].as_str().unwrap_or("").contains("companion_sem_opt_in"), "{r}");
+
+    // 2. Mesmo COM opt-in, agente com `yolo = true` é explicitamente recusado!
+    c.no_a.gerente.definir_companion_optin(&c.banc.caminho, cid_yolo, true).unwrap();
+    let bid = c.bid.clone();
+    let r = c
+        .cli()
+        .chamar(
+            json!({ "tipo": "swarm_canal_responder_req", "request_uuid": req_id(), "bancada_id": bid, "canal_id": u_yolo, "texto": "segue yolo" }),
+            "swarm_canal_responder_resp",
+        )
+        .await;
+    assert_eq!(r["ok"], json!(false), "agente em YOLO deve ser recusado: {r}");
+    assert!(r["erro"].as_str().unwrap_or("").contains("yolo_proibido"), "{r}");
+    let chamados_yolo: i64 = chat_banco::com(|ch| {
+        Ok(ch.query_row(
+            "SELECT COUNT(*) FROM chamados h JOIN mensagens m ON m.id = h.mensagem WHERE m.canal = ?1",
+            [canal_yolo],
+            |r| r.get(0),
+        )?)
+    })
+    .unwrap();
+    assert_eq!(chamados_yolo, 0, "nenhum chamado pode ter sido gravado para agente YOLO");
+
+    // 3. Com opt-in e sem YOLO: aceita, grava autoria remota estruturada e chamado com origem_remota=1, autorizado_rpc=1, licenca="pede", licenca_teto="pede"
+    c.no_a.gerente.definir_companion_optin(&c.banc.caminho, cid_normal, true).unwrap();
+    let bid = c.bid.clone();
+    let r = c
+        .cli()
+        .chamar(
+            json!({ "tipo": "swarm_canal_responder_req", "request_uuid": req_id(), "bancada_id": bid, "canal_id": u_normal, "texto": "aprovado com cautela" }),
+            "swarm_canal_responder_resp",
+        )
+        .await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    let (autor_json, origem_remota, autorizado_rpc, licenca, licenca_teto): (String, i64, i64, Option<String>, String) = chat_banco::com(|ch| {
+        Ok(ch.query_row(
+            "SELECT m.autor_json, h.origem_remota, h.autorizado_rpc, h.licenca, h.licenca_teto
+             FROM chamados h JOIN mensagens m ON m.id = h.mensagem
+             WHERE m.canal = ?1 AND m.texto = 'aprovado com cautela'",
+            [canal_normal],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?)
+    })
+    .unwrap();
+    let autor_val: Value = serde_json::from_str(&autor_json).unwrap();
+    assert_eq!(autor_val["tipo"], json!("humano"));
+    assert!(
+        autor_val["id"].as_str().unwrap_or("").starts_with("companion:"),
+        "autor_json não pode fingir ser ação local irrestrita: {autor_json}"
+    );
+    assert!(
+        autor_val["handle"].as_str().unwrap_or("").starts_with("@companion-"),
+        "handle deve identificar origem companion: {autor_json}"
+    );
+    assert_eq!(origem_remota, 1, "origem_remota deve ser 1");
+    assert_eq!(autorizado_rpc, 1, "autorizado_rpc deve ser 1");
+    assert_eq!(licenca.as_deref(), Some("pede"), "licenca jamais pode ser None ou yolo");
+    assert_eq!(licenca_teto, "pede", "licenca_teto deve ser 'pede'");
+
+    c.encerrar().await;
+}
+
+// ============================================================================================================
+// 10. G2 — TOFU P-256 só fixa em Permissao válida + reservada; bloqueia downgrade para v1 após fixada
+// ============================================================================================================
+
+#[tokio::test]
+async fn e2e_10_g2_tofu_p256_so_em_permissao_e_bloqueia_downgrade_v1() {
+    let mut c = montar("e10", false).await;
+    let comando = "echo g2-seguro";
+    let sha = sha256_comando_hex(comando);
+    let (cid, uuid) = c.conversa(
+        &c.banc.clone(),
+        "Permissão G2",
+        &[json!({ "tipo": "permissao", "titulo": "Executar G2", "comando": comando,
+                  "opcoes": [{ "id": "opt_once", "nome": "Uma vez", "tipo": "allow_once" }],
+                  "resposta": null, "hora": db::agora() })],
+    );
+    c.no_a.gerente.definir_companion_optin(&c.banc.caminho, cid, true).unwrap();
+    let (kp_lixo, spki_lixo) = nova_chave_p256();
+    let (kp_real, spki_real) = nova_chave_p256();
+    let comp_sk = c.no_c.signing_key(&c.dono_id);
+    let pub_a = c.pub_a;
+    let bid = c.bid.clone();
+
+    let enviar_cmd = async |c: &mut Cenario,
+                            req: &str,
+                            geracao: i64,
+                            acao: AcaoConversaRemota,
+                            sig_v1: Option<atelier_core::rede::rpc::AssinaturaPermissaoRemota>,
+                            sig_v2: Option<AssinaturaPermissaoV2Payload>| -> Value {
+        let _ = c.no_c.rx_tela.resubscribe();
+        c.no_c
+            .gerente
+            .enviar_rpc_para_par(
+                &pub_a,
+                &MensagemRpc::ConversaCmd {
+                    request_uuid: req.to_string(),
+                    bancada_id: bid.clone(),
+                    conversa_uuid: uuid.clone(),
+                    geracao_esperada: geracao,
+                    acao,
+                    assinatura_permissao: sig_v1,
+                    assinatura_permissao_v2: sig_v2,
+                },
+            )
+            .await
+            .unwrap();
+        let r = req.to_string();
+        esperar_evento_tela(
+            &mut c.no_c.rx_tela,
+            Duration::from_secs(8),
+            |ev| ev["evento"] == "conversa_cmd_resp" && ev["request_uuid"] == r.as_str(),
+            "conversa_cmd_resp",
+        )
+        .await
+    };
+
+    // 1. `Parar` carregando `assinatura_permissao_v2` lixo com `spki_lixo` NÃO pode fixar chave P-256!
+    let sig_lixo = AssinaturaPermissaoV2Payload {
+        algoritmo: "ecdsa_p256_sha256".into(),
+        assinatura_der_b64: vec![0xde, 0xad, 0xbe, 0xef],
+        chave_pub_spki_b64: Some(spki_lixo.clone()),
+    };
+    let _ = enviar_cmd(&mut c, &req_id(), 1, AcaoConversaRemota::Parar, None, Some(sig_lixo)).await;
+    assert!(
+        !c.no_a.tmp.path().join("companion_p256.json").exists(),
+        "Parar com assinatura_permissao_v2 lixo JAMAIS pode fixar chave P-256"
+    );
+
+    // 2. `Permissao` com assinatura v2 válida mas geração errada (99 != 1) também NÃO pode fixar (antes de reservar_rpc_request)!
+    let exp = agora_unix() + 120;
+    let r_gen_ruim = req_id();
+    let sig_gen_ruim = assinar_v2(&kp_lixo, Some(&spki_lixo), &r_gen_ruim, &uuid, 0, "opt_once", &sha, exp);
+    let ev = enviar_cmd(
+        &mut c,
+        &r_gen_ruim,
+        99,
+        AcaoConversaRemota::Permissao {
+            evento: 0,
+            opcao: "opt_once".into(),
+            sha256_comando: sha.clone(),
+            expira_em: exp,
+        },
+        None,
+        Some(sig_gen_ruim),
+    )
+    .await;
+    assert_eq!(ev["codigo"], json!("geracao_divergente"), "{ev}");
+    assert!(
+        !c.no_a.tmp.path().join("companion_p256.json").exists(),
+        "Permissao recusada por geracao_divergente NÃO pode fixar chave P-256"
+    );
+
+    // 3. `Permissao` válida com `kp_real` + geração 1: fixa `kp_real`!
+    let r_ok = req_id();
+    let sig_real = assinar_v2(&kp_real, Some(&spki_real), &r_ok, &uuid, 0, "opt_once", &sha, exp);
+    let ev = enviar_cmd(
+        &mut c,
+        &r_ok,
+        1,
+        AcaoConversaRemota::Permissao {
+            evento: 0,
+            opcao: "opt_once".into(),
+            sha256_comando: sha.clone(),
+            expira_em: exp,
+        },
+        None,
+        Some(sig_real),
+    )
+    .await;
+    assert_ne!(ev["codigo"], json!("assinatura_permissao_invalida"), "{ev}");
+    assert!(
+        c.no_a.tmp.path().join("companion_p256.json").exists(),
+        "Permissao válida e reservada deve fixar a chave P-256"
+    );
+
+    // 4. ANTI-DOWNGRADE: após chave P-256 fixada, tentativa de `Permissao` só com v1 Ed25519 válida é RECUSADA!
+    let r_downgrade = req_id();
+    let sig_v1 = assinar_permissao_remota(&comp_sk, &r_downgrade, &uuid, 0, "opt_once", &sha, exp);
+    let ev_down = enviar_cmd(
+        &mut c,
+        &r_downgrade,
+        1,
+        AcaoConversaRemota::Permissao {
+            evento: 0,
+            opcao: "opt_once".into(),
+            sha256_comando: sha.clone(),
+            expira_em: exp,
+        },
+        Some(sig_v1),
+        None,
+    )
+    .await;
+    assert_eq!(ev_down["ok"], json!(false), "downgrade para v1 deve ser recusado: {ev_down}");
+    assert_eq!(
+        ev_down["codigo"],
+        json!("assinatura_permissao_invalida"),
+        "downgrade para v1 deve falhar com assinatura_permissao_invalida: {ev_down}"
+    );
+    assert!(
+        ev_down["erro"].as_str().unwrap_or("").contains("downgrade")
+            || ev_down["erro"].as_str().unwrap_or("").contains("assinatura_permissao_v2"),
+        "{ev_down}"
+    );
+
+    c.encerrar().await;
+}
+
+// ============================================================================================================
+// 11. M1/M3/M4 — Raiz de workspace proibida (.atelier-versoes, conversas, itens), hardlink e 8.3 recusados
+// ============================================================================================================
+
+#[tokio::test]
+async fn e2e_11_m1_m3_m4_workspace_raiz_proibida_hardlink_e_83_recusados() {
+    let mut c = montar("e11", true).await;
+    let banc_dir = PathBuf::from(&c.banc.caminho);
+    std::fs::create_dir_all(banc_dir.join(".atelier-versoes")).unwrap();
+    std::fs::write(banc_dir.join(".atelier-versoes").join("snap.txt"), b"versao secreta").unwrap();
+    std::fs::create_dir_all(banc_dir.join("conversas")).unwrap();
+    std::fs::create_dir_all(banc_dir.join("itens").join("doc-valido")).unwrap();
+    std::fs::write(banc_dir.join("itens").join("doc-valido").join("ok.txt"), b"ok doc").unwrap();
+
+    // Helper: cria item com `pasta` apontando para um caminho específico e vincula a uma conversa sob mandato de A
+    let criar_conv_com_pasta_item = |c: &Cenario, pasta: &Path, titulo: &str| -> String {
+        let conn = c.no_a.abrir_banco(&c.banc.caminho);
+        let tipo_id: i64 = conn.query_row("SELECT id FROM tipos LIMIT 1", [], |r| r.get(0)).unwrap();
+        let item_id = db::criar_item(&conn, &json!({ "titulo": titulo, "tipo_id": tipo_id })).unwrap();
+        conn.execute(
+            "UPDATE itens SET pasta = ?1 WHERE id = ?2",
+            rusqlite::params![pasta.to_string_lossy().as_ref(), item_id],
+        )
+        .unwrap();
+        let cid = conv_banco::criar(&conn, Some(item_id), "claude", Some(&c.banc.caminho), titulo, &json!({})).unwrap();
+        conv_banco::assumir_arvore_bastao(&conn, cid, &c.dev_a.device_id, 1, &c.dev_a.os, false).unwrap();
+        conv_banco::uuid_da_conversa(&conn, cid).unwrap()
+    };
+
+    // M1: raízes proibidas (.atelier-versoes, conversas raiz, itens raiz, .git) são recusadas!
+    std::fs::create_dir_all(banc_dir.join(".git")).unwrap();
+    for (nome, pasta_ruim) in [
+        ("versoes", banc_dir.join(".atelier-versoes")),
+        ("conversas_raiz", banc_dir.join("conversas")),
+        ("itens_raiz", banc_dir.join("itens")),
+        ("git", banc_dir.join(".git")),
+    ] {
+        let cu = criar_conv_com_pasta_item(&c, &pasta_ruim, nome);
+        let bid = c.bid.clone();
+        let r = c
+            .cli()
+            .chamar(
+                json!({ "tipo": "conversa_explorar_req", "request_uuid": req_id(), "bancada_id": bid,
+                        "conversa_uuid": cu, "caminho_relativo": "" }),
+                "conversa_explorar_resp",
+            )
+            .await;
+        assert_eq!(r["ok"], json!(false), "M1 raiz '{nome}' deveria ser recusada: {r}");
+        assert_eq!(r["codigo"], json!("workspace_indisponivel"), "M1 '{nome}': {r}");
+    }
+
+    // M1: pasta legítima sob `<bancada>/itens/doc-valido` É aceita!
+    let cu_ok = criar_conv_com_pasta_item(&c, &banc_dir.join("itens").join("doc-valido"), "doc-ok");
+    let bid = c.bid.clone();
+    let r_ok = c
+        .cli()
+        .chamar(
+            json!({ "tipo": "conversa_explorar_req", "request_uuid": req_id(), "bancada_id": bid,
+                    "conversa_uuid": cu_ok, "caminho_relativo": "" }),
+            "conversa_explorar_resp",
+        )
+        .await;
+    assert_eq!(r_ok["ok"], json!(true), "pasta sob itens/ deve funcionar: {r_ok}");
+
+    // M3: hardlink dentro do workspace é recusado em abrir_arquivo e omitido em explorar!
+    let (_, uuid_ws) = c.conversa(&c.banc.clone(), "Workspace Hardlink", &[]);
+    let ws = montar_workspace(&c.banc, &uuid_ws);
+    let alvo_fora = c.no_a.tmp.path().join("segredo_hardlink.txt");
+    std::fs::write(&alvo_fora, b"SEGREDO-VIA-HARDLINK").unwrap();
+    let hardlink_no_ws = ws.join("hardlink.txt");
+    std::fs::hard_link(&alvo_fora, &hardlink_no_ws).unwrap();
+
+    #[cfg(unix)]
+    {
+        let bid = c.bid.clone();
+        let r_exp = c
+            .cli()
+            .chamar(
+                json!({ "tipo": "conversa_explorar_req", "request_uuid": req_id(), "bancada_id": bid,
+                        "conversa_uuid": uuid_ws, "caminho_relativo": "" }),
+                "conversa_explorar_resp",
+            )
+            .await;
+        assert_eq!(r_exp["ok"], json!(true), "{r_exp}");
+        let nomes: Vec<&str> = r_exp["entradas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["caminho"].as_str().unwrap())
+            .collect();
+        assert!(!nomes.contains(&"hardlink.txt"), "hardlink não deve aparecer em explorar: {nomes:?}");
+
+        let bid = c.bid.clone();
+        let r_hl = c
+            .cli()
+            .chamar(
+                json!({ "tipo": "conversa_arquivo_abrir_req", "request_uuid": req_id(), "bancada_id": bid,
+                        "conversa_uuid": uuid_ws, "caminho_relativo": "hardlink.txt", "incluir_diff": false }),
+                "conversa_arquivo_abrir_resp",
+            )
+            .await;
+        assert_eq!(r_hl["ok"], json!(false), "M3 hardlink deve ser recusado: {r_hl}");
+        assert_eq!(r_hl["codigo"], json!("caminho_proibido"), "{r_hl}");
+        assert!(!r_hl.to_string().contains("SEGREDO-VIA-HARDLINK"));
+    }
+
+    // M4: nomes curtos 8.3 (`COFRE~1.DB`, `ATELIE~1`) são recusados
+    for curto in ["COFRE~1.DB", "ATELIE~1/x", "GIT~1"] {
+        let bid = c.bid.clone();
+        let r_83 = c
+            .cli()
+            .chamar(
+                json!({ "tipo": "conversa_arquivo_abrir_req", "request_uuid": req_id(), "bancada_id": bid,
+                        "conversa_uuid": uuid_ws, "caminho_relativo": curto, "incluir_diff": false }),
+                "conversa_arquivo_abrir_resp",
+            )
+            .await;
+        assert_eq!(r_83["ok"], json!(false), "M4 nome 8.3 '{curto}' deve ser recusado: {r_83}");
+    }
+
+    c.encerrar().await;
+}
+
+// ============================================================================================================
+// 12. M5/M6/N3 — Isolamento por assinante em ajuda mista, kill-switch sem corrida e companion_p256.json corrompido
+// ============================================================================================================
+
+#[tokio::test]
+async fn e2e_12_m5_m6_n3_isolamento_ajuda_kill_switch_e_pins_corrompido() {
+    let mut no_a = NoTeste::novo("e12-a");
+    let (banc1, bid1) = criar_bancada_com_item(no_a.tmp.path(), "B1", "b1");
+    let (banc2, bid2) = criar_bancada_com_item(no_a.tmp.path(), "B2", "b2");
+    {
+        let mut cfg = no_a.cfg.write().unwrap();
+        cfg.bancadas.push(banc1.clone());
+        cfg.bancadas.push(banc2.clone());
+        cfg.ativa = Some(banc1.caminho.clone());
+    }
+    let criada = no_a
+        .gerente
+        .criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+        .await
+        .unwrap();
+    let dono_id = criada.dono_id.clone();
+    let pub_a = no_a.pub_ed25519(&dono_id);
+    let dev_a = no_a.device();
+
+    // Companion C1 autorizado APENAS para B1; Companion C2 autorizado para B1 e B2!
+    let no_c1 = NoTeste::novo("e12-c1");
+    let no_c2 = NoTeste::novo("e12-c2");
+    parear_companion(&mut no_a, &no_c1, vec![bid1.clone()], "Companion B1").await;
+    parear_companion(&mut no_a, &no_c2, vec![bid1.clone(), bid2.clone()], "Companion B1+B2").await;
+
+    // Cria conversa em B1 e em B2, e um canal Swarm que MISTURA B1 + B2 com ajuda pedida pelo agente de B1!
+    let criar_conv = |banc: &Bancada, titulo: &str, eventos: &[Value]| -> (i64, String) {
+        let conn = no_a.abrir_banco(&banc.caminho);
+        let cid = conv_banco::criar(&conn, None, "claude", Some(&banc.caminho), titulo, &json!({})).unwrap();
+        conv_banco::assumir_arvore_bastao(&conn, cid, &dev_a.device_id, 1, &dev_a.os, false).unwrap();
+        for (i, ev) in eventos.iter().enumerate() {
+            conv_banco::gravar_evento(&conn, cid, i, ev).unwrap();
+        }
+        let u = conv_banco::uuid_da_conversa(&conn, cid).unwrap();
+        (cid, u)
+    };
+    let (cid1, _) = criar_conv(&banc1, "Agente B1", &[]);
+    let (cid2, _) = criar_conv(&banc2, "Agente B2", &[]);
+    let (ag1, ag2) = {
+        let conn1 = no_a.abrir_banco(&banc1.caminho);
+        let conn2 = no_a.abrir_banco(&banc2.caminho);
+        let l1 = conv_banco::ler(&conn1, cid1).unwrap();
+        let l2 = conv_banco::ler(&conn2, cid2).unwrap();
+        chat_banco::com(|ch| {
+            let a1 = chat_banco::registrar(ch, &banc1.caminho, &l1)?;
+            let a2 = chat_banco::registrar(ch, &banc2.caminho, &l2)?;
+            // Garante bancada_id populado
+            ch.execute("UPDATE agentes SET bancada_id = ?1 WHERE id = ?2", rusqlite::params![bid1, a1.id])?;
+            ch.execute("UPDATE agentes SET bancada_id = ?1 WHERE id = ?2", rusqlite::params![bid2, a2.id])?;
+            Ok((a1, a2))
+        })
+        .unwrap()
+    };
+    let canal_misto_id: i64 = chat_banco::com(|ch| {
+        ch.execute("INSERT INTO canais (especie, nome, criado_em) VALUES ('canal', 'Misto B1+B2', '2026-01-01')", [])?;
+        let k = ch.last_insert_rowid();
+        chat_banco::entrar(ch, k, ag1.id)?;
+        chat_banco::entrar(ch, k, ag2.id)?;
+        chat_banco::dizer(ch, k, "ajuda", Some(ag1.id), "Ajuda do canal misto B1+B2")?;
+        Ok(k)
+    })
+    .unwrap();
+    let u_canal_misto: String = chat_banco::com(|ch| {
+        Ok(ch.query_row("SELECT uuid FROM canais WHERE id = ?1", [canal_misto_id], |r| r.get(0))?)
+    })
+    .unwrap();
+    assert!(!u_canal_misto.is_empty());
+
+    // Ambos C1 e C2 assinam atenção de B1!
+    let mut cli1 = Cli::abrir(&no_c1, no_a.addr(), CanalTransporte::Urgente).await;
+    let mut cli2 = Cli::abrir(&no_c2, no_a.addr(), CanalTransporte::Urgente).await;
+    cli1.enviar(&json!({ "tipo": "sinal_atencao_assinar", "bancada_id": bid1, "apos_cursor": 0 })).await;
+    cli2.enviar(&json!({ "tipo": "sinal_atencao_assinar", "bancada_id": bid1, "apos_cursor": 0 })).await;
+
+    // M5: C2 (autorizado para B1+B2) RECEBE a ajuda do canal misto; C1 (só B1) JAMAIS recebe!
+    let s_c2 = cli2
+        .esperar(
+            Duration::from_secs(8),
+            |v| v["tipo"] == "sinal_atencao" && v["pendencia_tipo"] == "ajuda" && v["destino"] == u_canal_misto.as_str(),
+            "C2 deve receber ajuda do canal misto B1+B2",
+        )
+        .await;
+    assert_eq!(s_c2["bancada_id"], json!(bid1));
+    let sinais_c1 = cli1
+        .coletar(Duration::from_millis(1600), |v| {
+            v["tipo"] == "sinal_atencao" && v["destino"] == u_canal_misto.as_str()
+        })
+        .await;
+    assert!(
+        sinais_c1.is_empty(),
+        "M5: C1 autorizado só para B1 jamais pode receber ajuda de canal que mistura B2: {sinais_c1:?}"
+    );
+
+    // M6: Kill-switch derruba assinaturas sem corrida — mesmo disparando assinar + kill-switch concorrentemente!
+    let g_ks = Arc::clone(&no_a.gerente);
+    let ks_task = tokio::spawn(async move {
+        g_ks.atualizar_config(AtualizarConfigRede {
+            controle_remoto_bloqueado: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    });
+    cli1.enviar(&json!({ "tipo": "sinal_atencao_assinar", "bancada_id": bid1, "apos_cursor": 0 })).await;
+    ks_task.await.unwrap();
+    // Cria uma pergunta nova em B1 após o kill-switch: NENHUM sinal pode chegar a C1 nem C2!
+    let _ = criar_conv(&banc1, "Pergunta pós kill-switch", &[pergunta("Não deve vazar!")]);
+    let pos_c1 = cli1.coletar(Duration::from_millis(1800), |v| v["tipo"] == "sinal_atencao").await;
+    let pos_c2 = cli2.coletar(Duration::from_millis(1800), |v| v["tipo"] == "sinal_atencao").await;
+    assert!(pos_c1.is_empty(), "M6 C1 não pode receber sinal após kill-switch: {pos_c1:?}");
+    assert!(pos_c2.is_empty(), "M6 C2 não pode receber sinal após kill-switch: {pos_c2:?}");
+
+    // Desliga kill-switch para testar N3 (`companion_p256.json` corrompido falha fechado!)
+    no_a.gerente
+        .atualizar_config(AtualizarConfigRede {
+            controle_remoto_bloqueado: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let comando = "echo n3-corrompido";
+    let sha = sha256_comando_hex(comando);
+    let (cid_p, uuid_p) = criar_conv(
+        &banc1,
+        "Permissão N3",
+        &[json!({ "tipo": "permissao", "titulo": "Executar N3", "comando": comando,
+                  "opcoes": [{ "id": "opt_once", "nome": "Uma vez", "tipo": "allow_once" }],
+                  "resposta": null, "hora": db::agora() })],
+    );
+    no_a.gerente.definir_companion_optin(&banc1.caminho, cid_p, true).unwrap();
+
+    // Corrompe `companion_p256.json` em disco: qualquer tentativa de Permissao (v2 ou v1) deve FALHAR FECHADO!
+    std::fs::write(no_a.tmp.path().join("companion_p256.json"), b"{json corrompido!!!").unwrap();
+    let (kp, spki) = nova_chave_p256();
+    let exp = agora_unix() + 120;
+    let r_corromp = req_id();
+    let sig_v2 = assinar_v2(&kp, Some(&spki), &r_corromp, &uuid_p, 0, "opt_once", &sha, exp);
+    let resp_v2 = cli1
+        .chamar(
+            serde_json::to_value(MensagemRpc::ConversaCmd {
+                request_uuid: r_corromp,
+                bancada_id: bid1.clone(),
+                conversa_uuid: uuid_p.clone(),
+                geracao_esperada: 1,
+                acao: AcaoConversaRemota::Permissao {
+                    evento: 0,
+                    opcao: "opt_once".into(),
+                    sha256_comando: sha.clone(),
+                    expira_em: exp,
+                },
+                assinatura_permissao: None,
+                assinatura_permissao_v2: Some(sig_v2),
+            })
+            .unwrap(),
+            "conversa_cmd_resp",
+        )
+        .await;
+    assert_eq!(resp_v2["ok"], json!(false), "N3 pins corrompido deve falhar fechado (v2): {resp_v2}");
+    assert_eq!(resp_v2["codigo"], json!("assinatura_permissao_invalida"), "{resp_v2}");
+
+    let r_corromp_v1 = req_id();
+    let c1_sk = no_c1.signing_key(&dono_id);
+    let sig_v1 = assinar_permissao_remota(&c1_sk, &r_corromp_v1, &uuid_p, 0, "opt_once", &sha, exp);
+    let resp_v1 = cli1
+        .chamar(
+            serde_json::to_value(MensagemRpc::ConversaCmd {
+                request_uuid: r_corromp_v1,
+                bancada_id: bid1.clone(),
+                conversa_uuid: uuid_p.clone(),
+                geracao_esperada: 1,
+                acao: AcaoConversaRemota::Permissao {
+                    evento: 0,
+                    opcao: "opt_once".into(),
+                    sha256_comando: sha.clone(),
+                    expira_em: exp,
+                },
+                assinatura_permissao: Some(sig_v1),
+                assinatura_permissao_v2: None,
+            })
+            .unwrap(),
+            "conversa_cmd_resp",
+        )
+        .await;
+    assert_eq!(resp_v1["ok"], json!(false), "N3 pins corrompido deve falhar fechado (v1): {resp_v1}");
+    assert_eq!(resp_v1["codigo"], json!("assinatura_permissao_invalida"), "{resp_v1}");
+
+    let _ = pub_a;
+    no_a.gerente.pausar_rede().await.unwrap();
+    no_c1.gerente.pausar_rede().await.unwrap();
+    no_c2.gerente.pausar_rede().await.unwrap();
+}

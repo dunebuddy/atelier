@@ -9,6 +9,12 @@ opt-level = 3
 panic = "abort"
 strip = true
 
+# Dependências otimizadas também em dev/test; só o código do próprio atelier fica em debug.
+# Criptografia (Ed25519, ChaCha, BLAKE3) e SQLite em -O0 faziam um rebase de catálogo no teste
+# de sync custar ~4× mais CPU, e no CI (4 testes por vez em 4 vCPUs) isso estourava os prazos.
+[profile.dev.package."*"]
+opt-level = 2
+
 # o cofre de segredos é um SQLite criptografado (SQLite3 Multiple Ciphers); veja vendor/README.md
 [patch.crates-io]
 libsqlite3-sys = { path = "vendor/libsqlite3-sys" }

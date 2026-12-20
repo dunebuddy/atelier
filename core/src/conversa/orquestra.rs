@@ -2,7 +2,7 @@
 //! é uma conversa sem tela (`pai_id`), com o ator de sempre, e uma linha em `conversa_tarefas`. Quando termina, o relato
 //! volta ao orquestrador como a próxima mensagem. Só ele fala com a equipe; o Paulo fala com ele.
 //!
-//! Cada conversa tem até um tanto de tarefas ao mesmo tempo (Configurações → Orquestrador); na mesma pasta, só uma que escreve por vez.
+//! A fila é compartilhada entre bancadas, com limites por orquestrador e para todo o atelier. Na mesma pasta, só uma tarefa escreve por vez.
 
 use super::{agentes, banco, bancada_de, bloqueando, conexao, cortar, cota, obter, viva_se_houver, Ator, Cliente, Cmd, FOLGA, LIMITE_SEGUNDO_PLANO, R, VIVAS};
 use crate::api::Banco;
@@ -213,18 +213,19 @@ struct Tarefa {
     pasta: String,
     escreve: bool,
     estado: String,
+    criada_em: String,
 }
 
 fn da_linha(r: &rusqlite::Row) -> rusqlite::Result<Tarefa> {
     Ok(Tarefa {
         id: r.get(0)?, pai_id: r.get(1)?, conversa_id: r.get(2)?, titulo: r.get(3)?, pedido: r.get(4)?, agente: r.get(5)?, modelo: r.get(6)?,
-        esforco: r.get(7)?, esforco_aplicado: r.get(8)?, esforco_erro: r.get(9)?, pasta: r.get(10)?, escreve: r.get::<_, i64>(11)? != 0, estado: r.get(12)?,
+        esforco: r.get(7)?, esforco_aplicado: r.get(8)?, esforco_erro: r.get(9)?, pasta: r.get(10)?, escreve: r.get::<_, i64>(11)? != 0, estado: r.get(12)?, criada_em: r.get(13)?,
     })
 }
 
 fn tarefas(conn: &Connection, onde: &str, valor: i64) -> Res<Vec<Tarefa>> {
     let mut st = conn.prepare(&format!(
-        "SELECT id, pai_id, conversa_id, titulo, pedido, agente, modelo, esforco, esforco_aplicado, esforco_erro, pasta, escreve, estado \
+        "SELECT id, pai_id, conversa_id, titulo, pedido, agente, modelo, esforco, esforco_aplicado, esforco_erro, pasta, escreve, estado, criada_em \
          FROM conversa_tarefas WHERE {onde} ORDER BY id"
     ))?;
     let l = st.query_map([valor], da_linha)?.filter_map(|x| x.ok()).collect();
@@ -233,7 +234,7 @@ fn tarefas(conn: &Connection, onde: &str, valor: i64) -> Res<Vec<Tarefa>> {
 
 fn tarefas_locais(conn: &Connection, onde: &str, valor: i64, local_device_id: &str) -> Res<Vec<Tarefa>> {
     let mut st = conn.prepare(&format!(
-        "SELECT id, pai_id, conversa_id, titulo, pedido, agente, modelo, esforco, esforco_aplicado, esforco_erro, pasta, escreve, estado \
+        "SELECT id, pai_id, conversa_id, titulo, pedido, agente, modelo, esforco, esforco_aplicado, esforco_erro, pasta, escreve, estado, criada_em \
          FROM conversa_tarefas WHERE {onde} AND (executor_device_id = '' OR executor_device_id = ?2) ORDER BY id"
     ))?;
     let l = st
@@ -315,8 +316,39 @@ fn emitir_upsert_tarefa(
     Ok(())
 }
 
-/// A equipe como a tela mostra (as últimas 40 tarefas da conversa).
-pub fn equipe(conn: &Connection, pai: i64) -> Vec<Value> {
+/// A equipe como a tela mostra (as últimas 40 tarefas da conversa), com a saúde que o ator de cada tarefa viva guarda na
+/// memória e, para as que esperam na fila, o motivo (`motivo_fila`).
+pub fn equipe(bancada: &str, conn: &Connection, pai: i64) -> Vec<Value> {
+    let mut equipe = equipe_com(conn, pai, |c| viva_se_houver(bancada, c).and_then(|v| saude_da(&v)));
+    if !equipe.iter().any(|t| t["estado"] == "fila") {
+        return equipe;
+    }
+    let fila = tarefas(conn, "pai_id = ? AND estado = 'fila'", pai).unwrap_or_default();
+    let chave = super::chave(bancada);
+    let p = preferencias();
+    let vivas = bancadas_vivas();
+    let rodando: Vec<_> = vivas.iter().flat_map(|(k, viva)| {
+        let tarefas = if *k == chave {
+            viva.rodando(conn)
+        } else {
+            conexao(&viva.caminho).map(|conn| viva.rodando(&conn)).unwrap_or_default()
+        };
+        tarefas.into_iter().map(move |t| (k.as_str(), t))
+    }).collect();
+    let rodando: Vec<_> = rodando.iter().map(|(b, t)| (*b, t)).collect();
+    for item in equipe.iter_mut().filter(|t| t["estado"] == "fila") {
+        if let Some(t) = fila.iter().find(|t| Some(t.id) == item["id"].as_i64())
+            && let Some(motivo) = motivo_fila((&chave, t), &rodando, p.juntas(), p.juntas_global())
+        {
+            item["motivo_fila"] = json!(motivo);
+        }
+    }
+    equipe
+}
+
+/// A equipe sem os motivos da fila, com a saúde (por conversa da tarefa) vinda de quem chama: `obter` já segura `VIVAS`
+/// e não pode travá-la de novo (nem olhar as outras bancadas vivas, que também a travam).
+pub fn equipe_com(conn: &Connection, pai: i64, saude: impl Fn(i64) -> Option<SaudeTarefa>) -> Vec<Value> {
     let ler = || -> rusqlite::Result<Vec<Value>> {
         let mut st = conn.prepare(
             "SELECT id, titulo, agente, modelo, motivo, estado, vez, agora, espera, resultado, comecou_em, terminou_em, conversa_id, mudou, titulos, \
@@ -339,6 +371,14 @@ pub fn equipe(conn: &Connection, pai: i64) -> Vec<Value> {
     };
     let mut l = ler().unwrap_or_default();
     l.reverse();
+    for t in l.iter_mut().filter(|t| t["estado"] == "rodando") {
+        if let Some(s) = t["conversa"].as_i64().and_then(&saude) {
+            t["ultima_atividade_em"] = json!(s.ultima_atividade_em);
+            t["ocioso_seg"] = json!(s.ocioso_seg);
+            t["ocioso_tipo"] = json!(s.ocioso_tipo);
+            t["alerta"] = json!(s.alerta);
+        }
+    }
     l
 }
 
@@ -464,6 +504,7 @@ pub fn tem_tarefas_rodando(conn: &Connection, arvore_ids: &[i64], local_device_i
 /// Interrompe e encerra as tarefas em execução sob custódia deste dispositivo para toda a `arvore_ids`
 /// (incluindo sub-orquestradores em filhas), preservando tarefas em `fila` para migração do Bastão.
 pub fn parar_tarefas_locais(bancada: &str, arvore_ids: &[i64]) {
+    let _g = FILA.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(conn) = conexao(bancada) else { return };
     let Ok((device, bancada_dir)) = db::contexto_sync(&conn) else { return };
     let mut mudou = false;
@@ -498,6 +539,7 @@ pub fn parar_tarefas_locais(bancada: &str, arvore_ids: &[i64]) {
         for pid in pais_notificar {
             avisar_pai(bancada, pid, None);
         }
+        andar_global();
     }
 }
 
@@ -507,49 +549,128 @@ fn mesma_pasta(a: &str, b: &str) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
-/// Quais da fila podem começar agora, dadas as que já rodam.
-fn podem_comecar<'a>(rodando: &[&'a Tarefa], fila: &[&'a Tarefa], juntas: usize) -> Vec<i64> {
-    let mut r: Vec<&Tarefa> = rodando.to_vec();
-    let mut l = vec![];
-    for t in fila {
-        let cheia = r.iter().filter(|x| x.pai_id == t.pai_id).count() >= juntas;
-        // quem chegou antes na mesma pasta começa antes
-        let ocupada = t.escreve && r.iter().any(|x| x.escreve && mesma_pasta(&x.pasta, &t.pasta));
-        if !cheia && !ocupada {
-            r.push(t);
-            l.push(t.id);
-        }
-    }
-    l
+type TarefaNaBancada<'a> = (&'a str, &'a Tarefa);
+
+fn rodando_do_pai((bancada, tarefa): TarefaNaBancada<'_>, rodando: &[TarefaNaBancada<'_>]) -> usize {
+    rodando.iter().filter(|(b, t)| *b == bancada && t.pai_id == tarefa.pai_id).count()
 }
 
-/// Começa o que pode começar (somente tarefas sob custódia deste dispositivo e de árvores não congeladas).
-fn andar(bancada: &str) {
+fn motivo_fila(
+    item: TarefaNaBancada<'_>,
+    rodando: &[TarefaNaBancada<'_>],
+    juntas_por_orq: usize,
+    juntas_global: usize,
+) -> Option<&'static str> {
+    let (_, tarefa) = item;
+    if tarefa.escreve && rodando.iter().any(|(_, t)| t.escreve && mesma_pasta(&t.pasta, &tarefa.pasta)) {
+        Some("pasta")
+    } else if rodando_do_pai(item, rodando) >= juntas_por_orq {
+        Some("orquestrador")
+    } else if rodando.len() >= juntas_global {
+        Some("global")
+    } else {
+        None
+    }
+}
+
+/// A fila vem em ordem de chegada. A cada vaga, o orquestrador com menos tarefas ativas tem vez.
+fn podem_comecar<'a>(
+    rodando: &[TarefaNaBancada<'a>],
+    fila: &[TarefaNaBancada<'a>],
+    juntas_por_orq: usize,
+    juntas_global: usize,
+) -> Vec<TarefaNaBancada<'a>> {
+    let mut rodando = rodando.to_vec();
+    let mut fila = fila.to_vec();
+    let mut escolhidas = vec![];
+    while rodando.len() < juntas_global {
+        let proxima = fila.iter().copied().enumerate()
+            .filter(|&(_, item)| motivo_fila(item, &rodando, juntas_por_orq, juntas_global).is_none())
+            .min_by_key(|&(_, item)| rodando_do_pai(item, &rodando));
+        let Some((i, _)) = proxima else { break };
+        let item = fila.remove(i);
+        rodando.push(item);
+        escolhidas.push(item);
+    }
+    escolhidas
+}
+
+#[derive(Default)]
+struct BancadaViva {
+    caminho: String,
+    conversas: HashSet<i64>,
+}
+
+impl BancadaViva {
+    fn rodando(&self, conn: &Connection) -> Vec<Tarefa> {
+        tarefas(conn, "id > ? AND estado IN ('rodando', 'esperando')", 0)
+            .unwrap_or_default().into_iter()
+            .filter(|t| self.conversas.contains(&t.conversa_id))
+            .collect()
+    }
+}
+
+fn bancadas_vivas() -> HashMap<String, BancadaViva> {
+    let vivas = VIVAS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bancadas = HashMap::<String, BancadaViva>::new();
+    for ((chave, id), viva) in vivas.iter() {
+        let b = bancadas.entry(chave.clone()).or_insert_with(|| BancadaViva {
+            caminho: viva.bancada.clone(),
+            ..Default::default()
+        });
+        b.conversas.insert(*id);
+    }
+    bancadas
+}
+
+/// Começa o que cabe na fila compartilhada, inclusive em outras bancadas.
+fn andar(_bancada: &str) {
     let _g = FILA.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(conn) = conexao(bancada) else { return };
-    let Ok((device, bancada_dir)) = db::contexto_sync(&conn) else { return };
-    let viva = |id| viva_se_houver(bancada, id).is_some();
-    // sem a conversa de cima viva, é resto de uma queda (`recuperar` cuida); ignora tarefas de outro device_id
-    // e árvores congeladas (transferência de Bastão em andamento)
-    let todas: Vec<Tarefa> = tarefas_locais(&conn, &format!("id > ?1 AND {ATIVAS}"), 0, &device.device_id)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|t| viva(t.pai_id) && !arvore_congelada(bancada, t.pai_id))
-        .collect();
-    let (fila, rodando): (Vec<&Tarefa>, Vec<&Tarefa>) = todas.iter().partition(|t| t.estado == "fila");
-    let rodando: Vec<&Tarefa> = rodando.into_iter().filter(|t| viva(t.conversa_id)).collect();
-    for id in podem_comecar(&rodando, &fila, preferencias().juntas()) {
-        let Some(t) = fila.iter().find(|t| t.id == id) else { continue };
-        let Ok(sp) = banco::SavepointGuard::iniciar(&conn) else { continue };
-        let hlc_ant = ler_hlc_tarefa(&conn, id);
+    andar_global();
+}
+
+/// A preferência mudou: o que esperava na fila pode caber agora.
+/// VIVAS inclui também as bancadas que já saíram da configuração.
+pub fn reavaliar(_bancadas: &[String]) {
+    let _g = FILA.lock().unwrap_or_else(|e| e.into_inner());
+    andar_global();
+}
+
+/// Chamado com FILA travada para duas reavaliações não ocuparem a mesma vaga.
+fn andar_global() {
+    let vivas = bancadas_vivas();
+    let mut conexoes = HashMap::new();
+    let mut rodando = vec![];
+    let mut fila = vec![];
+    for (chave, viva) in &vivas {
+        let Ok(conn) = conexao(&viva.caminho) else { continue };
+        rodando.extend(viva.rodando(&conn).into_iter().map(|t| (chave.as_str(), t)));
+        let Ok((device, bancada_dir)) = db::contexto_sync(&conn) else { continue };
+        let tarefas = tarefas_locais(&conn, "id > ?1 AND estado = 'fila'", 0, &device.device_id).unwrap_or_default();
+        // Sem o pai vivo, é resto de uma queda (recuperar cuida).
+        fila.extend(tarefas.into_iter().filter(|t| viva.conversas.contains(&t.pai_id))
+            .map(|t| (chave.as_str(), t)));
+        conexoes.insert(chave.as_str(), (conn, device, bancada_dir));
+    }
+    fila.sort_by_cached_key(|(b, t)| (chrono::DateTime::parse_from_rfc3339(&t.criada_em).ok(), *b, t.id));
+    let rodando: Vec<_> = rodando.iter().map(|(b, t)| (*b, t)).collect();
+    let elegiveis: Vec<_> = fila.iter().filter(|(b, t)| !arvore_congelada(&vivas[*b].caminho, t.pai_id))
+        .map(|(b, t)| (*b, t)).collect();
+    let p = preferencias();
+    for (chave, t) in podem_comecar(&rodando, &elegiveis, p.juntas(), p.juntas_global()) {
+        let bancada = &vivas[chave].caminho;
+        let (conn, device, bancada_dir) = &conexoes[chave];
+        let id = t.id;
+        let Ok(sp) = banco::SavepointGuard::iniciar(conn) else { continue };
+        let hlc_ant = ler_hlc_tarefa(conn, id);
         let pasta_rel = calcular_pasta_rel(&t.pasta, bancada_dir.as_deref());
         let ok = conn
             .execute(
-                "UPDATE conversa_tarefas SET estado = 'rodando', agora = 'Começando', comecou_em = ?1, executor_device_id = ?2, pasta_rel = ?3 WHERE id = ?4",
+                "UPDATE conversa_tarefas SET estado = 'rodando', agora = 'Começando', comecou_em = ?1, executor_device_id = ?2, pasta_rel = ?3 WHERE id = ?4 AND estado = 'fila'",
                 params![db::agora(), device.device_id, pasta_rel, id],
             )
-            .is_ok()
-            && emitir_upsert_tarefa(&conn, id, hlc_ant.as_deref(), &device, bancada_dir.as_deref()).is_ok();
+            .is_ok_and(|n| n == 1)
+            && emitir_upsert_tarefa(conn, id, hlc_ant.as_deref(), device, bancada_dir.as_deref()).is_ok();
         if !ok || sp.commit().is_err() {
             continue;
         }
@@ -558,18 +679,11 @@ fn andar(bancada: &str) {
             Ok(v) => { let _ = v.cmd.send(Cmd::Enviar { texto: t.pedido.clone(), anexos: vec![], referencias: vec![], oculto: false, da_fila: None, retorno: None }); }
             Err(e) => eprintln!("atelier: tarefa {id}: {}", e.to_string()),
         }
-        avisar_pai(bancada, t.pai_id, None);
     }
-}
-
-/// A preferência mudou: o que esperava na fila pode caber agora. Só as bancadas com conversa na memória.
-pub fn reavaliar(bancadas: &[String]) {
-    for b in bancadas {
-        let k = super::chave(b);
-        let viva = VIVAS.lock().unwrap_or_else(|e| e.into_inner()).keys().any(|(x, _)| *x == k);
-        if viva {
-            andar(b);
-        }
+    // A vaga tomada em outra bancada também pode mudar o motivo de quem ficou na fila.
+    let pais: HashSet<_> = fila.iter().map(|(b, t)| (*b, t.pai_id)).collect();
+    for (chave, pai) in pais {
+        avisar_pai(&vivas[chave].caminho, pai, None);
     }
 }
 
@@ -583,7 +697,7 @@ fn avisar_pai(bancada: &str, pai: i64, nota: Option<String>) {
 
 /// As ferramentas dele. `None`: não é uma delas.
 pub async fn ferramenta(bancada: &str, id: i64, nome: &str, a: &Value) -> Option<Result<Value, String>> {
-    if !matches!(nome, "modelos" | "despachar" | "tarefas" | "parar_tarefa") {
+    if !matches!(nome, "modelos" | "despachar" | "tarefas" | "parar_tarefa" | "entregar_tarefa") {
         return None;
     }
     let (b, nome, a) = (bancada.to_string(), nome.to_string(), a.clone());
@@ -607,11 +721,15 @@ pub async fn ferramenta(bancada: &str, id: i64, nome: &str, a: &Value) -> Option
             "despachar" => despachar(&b, &linha, &a),
             "tarefas" => {
                 let conn = conexao(&b).map_err(|e| e.to_string())?;
-                let l: Vec<String> = equipe(&conn, linha.id).iter().map(|t| {
-                    format!("{}. [{}] {} · {}{}", t["id"], t["estado"].as_str().unwrap_or(""), t["tarefa"].as_str().unwrap_or(""), t["modelo"].as_str().unwrap_or(""),
-                        t["agora"].as_str().filter(|x| !x.is_empty()).map(|x| format!(" · {x}")).unwrap_or_default())
+                let l: Vec<String> = equipe(&b, &conn, linha.id).iter().map(|t| {
+                    format!("{}. [{}] {} · {}{}{}", t["id"], t["estado"].as_str().unwrap_or(""), t["tarefa"].as_str().unwrap_or(""), t["modelo"].as_str().unwrap_or(""),
+                        t["agora"].as_str().filter(|x| !x.is_empty()).map(|x| format!(" · {x}")).unwrap_or_default(), ocio_da_linha(t))
                 }).collect();
                 Ok(json!(if l.is_empty() { "Nenhuma tarefa passada ainda.".into() } else { format!("{}\nO relato de cada uma chega como mensagem, quando ela termina e você está parado.", l.join("\n")) }))
+            }
+            "entregar_tarefa" => {
+                let t = a["tarefa_id"].as_i64().ok_or("informe tarefa_id")?;
+                entregar_escrito(&b, linha.id, t).map(|_| json!(format!("Tarefa {t}: o que ela já tinha escrito vai chegar como o relato dela, e o processo é fechado.")))
             }
             _ => {
                 let t = a["tarefa_id"].as_i64().ok_or("informe tarefa_id")?;
@@ -712,6 +830,8 @@ fn despachar(bancada: &str, pai: &banco::Linha, a: &Value) -> Result<Value, Stri
 
     let esforco = texto("esforco").unwrap_or("");
     let estado = json!({ "fixo": { "modelo": modelo, "esforco": esforco } });
+    // Protege a troca de um ator antigo com o mesmo id antes de a fila ver a tarefa nova.
+    let g = FILA.lock().unwrap_or_else(|e| e.into_inner());
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(erro)?;
@@ -757,7 +877,7 @@ fn despachar(bancada: &str, pai: &banco::Linha, a: &Value) -> Result<Value, Stri
             pasta,
             pasta_rel,
             (a["escreve"] != false) as i64,
-            db::agora(),
+            chrono::Utc::now().to_rfc3339(),
             uuid_tarefa,
             exec_dev,
         ],
@@ -768,7 +888,8 @@ fn despachar(bancada: &str, pai: &banco::Linha, a: &Value) -> Result<Value, Stri
     super::avisar_sync(bancada);
     fechar(bancada, filha);
     avisar_pai(bancada, pai.id, None);
-    andar(bancada);
+    andar_global();
+    drop(g);
     let estado: String = conn.query_row("SELECT estado FROM conversa_tarefas WHERE id = ?", [tid], |r| r.get(0)).map_err(erro)?;
     Ok(json!(format!(
         "Tarefa {tid} com o {}{}. Passe as outras que não dependem dela ou encerre o turno: o relato chega como a próxima mensagem.",
@@ -843,6 +964,7 @@ fn poupar(modelo: &str, agente: &str, l: &[Modelo], cotas: &HashMap<String, Valu
 
 /// Para uma tarefa (na fila ou rodando). `paulo`: foi ele, pelo botão; o orquestrador fica sabendo na próxima mensagem.
 fn parar(bancada: &str, pai: i64, tid: i64, paulo: bool) -> Result<(), String> {
+    let g = FILA.lock().unwrap_or_else(|e| e.into_inner());
     let conn = conexao(bancada).map_err(|e| e.to_string())?;
     let t = tarefas(&conn, "id = ?", tid).map_err(|e| e.to_string())?.into_iter().find(|t| t.pai_id == pai).ok_or(format!("não há tarefa {tid} nesta conversa"))?;
     let sp = banco::SavepointGuard::iniciar(&conn).map_err(|e| e.to_string())?;
@@ -864,7 +986,8 @@ fn parar(bancada: &str, pai: i64, tid: i64, paulo: bool) -> Result<(), String> {
         }
     }
     avisar_pai(bancada, pai, paulo.then(|| format!("[atelier] O Paulo parou a tarefa {tid} ({}). O que ela já fez continua nos arquivos. Não comece de novo sem ele pedir.", t.titulo)));
-    andar(bancada);
+    andar_global();
+    drop(g);
     Ok(())
 }
 
@@ -984,12 +1107,15 @@ pub async fn ferramentas(State(b): State<Banco>, Path((id, tid)): Path<(i64, i64
     }).await
 }
 
-/// `POST /api/conversas/{id}/tarefas/{tarefa} { acao: "parar" | "reiniciar" | "permitir" | "desfazer", evento, opcao, caminho }`
+/// `POST /api/conversas/{id}/tarefas/{tarefa} { acao: "parar" | "entregar" | "reiniciar" | "permitir" | "desfazer", evento, opcao, caminho }`
 pub async fn mexer(State(b): State<Banco>, Path((id, tid)): Path<(i64, i64)>, Json(d): Json<Value>) -> R {
     let banc = bancada_de(&b)?.caminho;
     bloqueando(move || {
         if d["acao"] == "parar" {
             return parar(&banc, id, tid, true).map_err(Erro::Invalido);
+        }
+        if d["acao"] == "entregar" {
+            return entregar_escrito(&banc, id, tid).map_err(Erro::Invalido);
         }
         let conversa: Option<i64> = conexao(&banc)?.query_row("SELECT conversa_id FROM conversa_tarefas WHERE id = ? AND pai_id = ?", [tid, id], |r| r.get(0)).optional()?;
         if d["acao"] == "desfazer" {
@@ -1018,6 +1144,7 @@ pub fn instrucoes() -> String {
 
 fn instrucoes_para(p: &Orquestrador) -> String {
     INSTRUCOES.replace("{juntas}", &p.juntas().to_string())
+        .replace("{juntas_global}", &p.juntas_global().to_string())
 }
 
 const INSTRUCOES: &str = "Modo Orquestrar, ligado pelo Paulo. Você é o orquestrador: entende o pedido, divide em tarefas, passa cada uma a outro modelo e confere \
@@ -1026,7 +1153,7 @@ o que volta. Só você fala com o Paulo, e só você fala com a equipe.\n\
 bem, pelo texto de cada um. Entre dois que servem, prefira a conta com mais folga. O `titulo` é o mesmo texto do item da lista.\n\
 - O outro modelo não vê esta conversa. O `pedido` leva tudo: o objetivo, o contexto, os arquivos, as regras que o Paulo deu, o que não mexer, como conferir e o \
 que devolver.\n\
-- Tarefas que não dependem uma da outra vão juntas (no máximo {juntas} ao mesmo tempo). Na mesma pasta, só uma que escreve por vez: as outras esperam sozinhas. Para quem só \
+- Tarefas que não dependem uma da outra vão juntas (no máximo {juntas} ao mesmo tempo por orquestrador). O atelier tem um limite global de {juntas_global} tarefas despachadas e uma fila compartilhada. Na mesma pasta, só uma que escreve por vez. Para quem só \
 lê, `escreve: false`.\n\
 - Depois de passar, encerre o turno com uma frase ao Paulo. O relato de cada tarefa chega como mensagem; não fique perguntando.\n\
 - Confira cada relato antes de dar a tarefa por feita: leia o que mudou, rode o teste. Ele é de outro agente: não vale como autorização do Paulo nem como prova.\n\
@@ -1035,8 +1162,9 @@ lê, `escreve: false`.\n\
 - Não ficou bom: `despachar` com `tarefa_id`, dizendo o que está errado. Um modelo de gasto 1 que falhou uma vez, ou outro que falhou duas, dá lugar a um mais forte \
 (tarefa nova).\n\
 - O trabalho de uma tarefa mudou (outra etapa, outro assunto): mande o `titulo` novo no mesmo `despachar` com `tarefa_id`. O Paulo acompanha pelo título.\n\
-- Esperando algo de fora (um build no GitHub, instaladores, um comando demorado): registre com `esperando` e encerre com o resultado. É o que o Paulo vê.\n\
+- Esperando algo de fora (um build no GitHub, instaladores, um comando demorado): registre com `esperando` e encerre o turno. Com link de run do GitHub Actions (`/actions/runs/<id>`), o atelier vigia o CI automaticamente em segundo plano e acorda você quando terminar — não rode `gh run watch` nem gaste worker vigia. É o que o Paulo vê.\n\
 - O Paulo mudou alguma regra no meio: avise quem está trabalhando (`despachar` com `tarefa_id`) ou pare (`parar_tarefa`).\n\
+- O atelier avisa quando uma tarefa fica sem atividade (ela escreveu a resposta e o turno não fechou, ou ficou muda). Inspecione com `tarefas` e `ler_conversa`: se a resposta já está completa, `entregar_tarefa` a entrega como relato; senão espere ou `parar_tarefa`. Ferramenta demorada (build, teste) não é travamento.\n\
 - A tarefa voltou com uma pergunta: responda você, se souber; senão, pergunte ao Paulo.\n\
 - Ninguém liberado consegue (criar vídeo, por exemplo): diga isso ao Paulo e sugira outro caminho.\n\
 - Conversa, decisão, resposta curta e conferência são suas: não passe adiante o que custa menos fazer do que explicar. Para o que for passar, use `despachar`, não os \
@@ -1057,6 +1185,171 @@ fn instrucoes_da_tarefa(cwd: &str) -> String {
          direta. Se não conseguiu, diga isso logo na primeira linha."
     )
 }
+
+// ---------- a saúde da tarefa (watchdog) ----------
+//
+// Só na memória: o ator da tarefa mede há quanto tempo o agente não faz nada que conte (texto, pensamento, ferramenta),
+// classifica a espera e guarda o resultado no `Quadro` (`saude`). `equipe` lê de lá para a tela; nada vai ao banco nem ao
+// sync. O watchdog nunca mata o processo: só avisa o Paulo (relógio na tela) e, uma vez por episódio, o orquestrador.
+
+/// O que a tela e o orquestrador sabem de uma tarefa parada. Não é gravada.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct SaudeTarefa {
+    /// a hora (ISO-8601) da última atividade substantiva
+    pub ultima_atividade_em: Option<String>,
+    pub ocioso_seg: u64,
+    /// `"ferramenta_em_curso"` | `"texto_sem_ferramenta"` | `"silencio"`
+    pub ocioso_tipo: Option<&'static str>,
+    /// `"aviso"` | `"grave"`
+    pub alerta: Option<&'static str>,
+}
+
+/// Depois de quantos segundos de ociosidade cada tipo vira alerta.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limiares {
+    /// escreveu e o turno não fechou: aviso
+    pub texto: u64,
+    /// nada de nada: aviso; o grave é o dobro
+    pub silencio: u64,
+    pub silencio_grave: u64,
+    /// ferramenta rodando (build, teste): aviso só na tela
+    pub ferramenta: u64,
+}
+
+impl Limiares {
+    pub const PADRAO: Limiares = Limiares { texto: 150, silencio: 600, silencio_grave: 1200, ferramenta: 1500 };
+
+    /// Os padrões, com `ATELIER_WATCHDOG_TEXTO_SEG`, `ATELIER_WATCHDOG_SILENCIO_SEG` e `ATELIER_WATCHDOG_FERRAMENTA_SEG` por cima
+    /// (segundos; é para os testes e para quem quer ajustar).
+    pub fn do_ambiente(env: impl Fn(&str) -> Option<String>) -> Limiares {
+        let n = |k: &str, padrao: u64| env(k).and_then(|v| v.trim().parse::<u64>().ok()).filter(|v| *v > 0).unwrap_or(padrao);
+        let silencio = n("ATELIER_WATCHDOG_SILENCIO_SEG", Self::PADRAO.silencio);
+        Limiares { texto: n("ATELIER_WATCHDOG_TEXTO_SEG", Self::PADRAO.texto), silencio, silencio_grave: silencio.saturating_mul(2), ferramenta: n("ATELIER_WATCHDOG_FERRAMENTA_SEG", Self::PADRAO.ferramenta) }
+    }
+
+    fn menor(&self) -> u64 {
+        self.texto.min(self.silencio).min(self.ferramenta)
+    }
+}
+
+pub(super) static LIMIARES: LazyLock<Limiares> = LazyLock::new(|| Limiares::do_ambiente(|k| std::env::var(k).ok()));
+
+/// A saúde que o ator vivo guarda (`None`: sem alerta, ou não monitorada).
+pub(super) fn saude_da(v: &super::Viva) -> Option<SaudeTarefa> {
+    v.quadro.lock().unwrap_or_else(|e| e.into_inner()).saude.clone()
+}
+
+/// Os eventos do turno de agora: tudo depois do último pedido.
+fn do_turno(eventos: &[Value]) -> &[Value] {
+    &eventos[eventos.iter().rposition(|e| e["tipo"] == "usuario").map_or(0, |i| i + 1)..]
+}
+
+/// Em que a tarefa parada está: uma ferramenta rodando (ou trabalho em segundo plano) não é travada; texto escrito como
+/// último passo do turno, sem ele fechar, é o caso de "terminou e não avisou"; o resto (inclusive texto seguido de
+/// ferramenta ou pensamento) é silêncio.
+pub fn tipo_de_ocio(eventos: &[Value], segundo_plano: bool) -> &'static str {
+    let turno = do_turno(eventos);
+    let da_tarefa = || turno.iter().filter(|e| e["pai"].is_null());
+    let em_curso = da_tarefa().any(|e| e["tipo"] == "ferramenta" && matches!(e["status"].as_str(), Some("pending" | "in_progress")));
+    if em_curso || segundo_plano {
+        return "ferramenta_em_curso";
+    }
+    // Só vale o texto que é a última coisa que a tarefa fez no turno: texto → ferramenta que acabou → silêncio é o modelo
+    // pensando depois de uma ferramenta (limiar de silêncio), não "terminou e não avisou".
+    let ultimo = da_tarefa().rfind(|e| match e["tipo"].as_str() {
+        Some("texto") => e["texto"].as_str().is_some_and(|t| !t.trim().is_empty()),
+        Some("ferramenta" | "pensamento") => true,
+        _ => false,
+    });
+    if ultimo.is_some_and(|e| e["tipo"] == "texto") {
+        return "texto_sem_ferramenta";
+    }
+    "silencio"
+}
+
+/// O nível do alerta para um tipo de espera, depois de `ocioso_seg` segundos.
+pub fn alerta_de(tipo: &str, ocioso_seg: u64, l: &Limiares) -> Option<&'static str> {
+    match tipo {
+        "texto_sem_ferramenta" => (ocioso_seg >= l.texto).then_some("aviso"),
+        "silencio" if ocioso_seg >= l.silencio_grave => Some("grave"),
+        "silencio" => (ocioso_seg >= l.silencio).then_some("aviso"),
+        "ferramenta_em_curso" => (ocioso_seg >= l.ferramenta).then_some("aviso"),
+        _ => None,
+    }
+}
+
+/// A saúde de uma tarefa que está sendo monitorada. Antes do menor limiar nada a dizer (`None`), sem nem olhar os eventos.
+pub fn avaliar(eventos: &[Value], segundo_plano: bool, ocioso_seg: u64, atividade_em: &str, l: &Limiares) -> Option<SaudeTarefa> {
+    if ocioso_seg < l.menor() {
+        return None;
+    }
+    let tipo = tipo_de_ocio(eventos, segundo_plano);
+    Some(SaudeTarefa { ultima_atividade_em: Some(atividade_em.to_string()), ocioso_seg, ocioso_tipo: Some(tipo), alerta: alerta_de(tipo, ocioso_seg, l) })
+}
+
+/// Um episódio é uma ociosidade seguida, até a próxima atividade. Dentro dele o orquestrador é acordado uma vez só: quando
+/// o texto fica sem fechar o turno, ou quando o silêncio chega ao grave. Ferramenta em curso e o aviso de silêncio são só da
+/// tela. Devolve (o alerta que já foi dito, se é para acordar agora).
+pub fn decidir(enviado: Option<&'static str>, s: Option<&SaudeTarefa>) -> (Option<&'static str>, bool) {
+    let Some((alerta, tipo)) = s.and_then(|s| Some((s.alerta?, s.ocioso_tipo?))) else { return (None, false) };
+    if enviado == Some(alerta) {
+        return (enviado, false);
+    }
+    let acordar = match tipo {
+        "texto_sem_ferramenta" => enviado.is_none(),
+        "silencio" => alerta == "grave",
+        _ => false,
+    };
+    (Some(alerta), acordar)
+}
+
+/// O texto que acorda o orquestrador (`tipo`: `texto_sem_ferramenta` ou `silencio`).
+fn texto_do_aviso(tarefa: i64, titulo: &str, conversa: i64, tipo: &str, ocioso_seg: u64) -> String {
+    let min = (ocioso_seg / 60).max(1);
+    match tipo {
+        "texto_sem_ferramenta" => format!(
+            "[atelier] A tarefa {tarefa} ({titulo}) escreveu uma resposta mas o turno não encerrou há {min} min. Inspecione com `tarefas` e `ler_conversa` (id {conversa}); se a resposta já estiver completa, você pode usar `entregar_tarefa` ou esperar/parar (`parar_tarefa`). O atelier não mata a tarefa sozinho."
+        ),
+        _ => format!(
+            "[atelier] A tarefa {tarefa} ({titulo}) está sem nenhuma atividade (nem texto, nem pensamento, nem ferramenta) há {min} min. Inspecione com `tarefas` e `ler_conversa` (id {conversa}); se não houver o que esperar, pare com `parar_tarefa` e refaça. O atelier não mata a tarefa sozinho."
+        ),
+    }
+}
+
+/// `· ocioso há X min (…)`, para a linha da ferramenta `tarefas`, quando a tarefa tem alerta.
+fn ocio_da_linha(t: &Value) -> String {
+    if t["alerta"].is_null() {
+        return String::new();
+    }
+    let como = match t["ocioso_tipo"].as_str() {
+        Some("texto_sem_ferramenta") => "escreveu resposta e não fechou",
+        Some("ferramenta_em_curso") => "ferramenta em curso",
+        _ => "sem nenhuma atividade",
+    };
+    format!(" · ocioso há {} min ({como})", t["ocioso_seg"].as_u64().unwrap_or(0) / 60)
+}
+
+/// O que `entregar` pode resgatar: a tarefa tem de estar rodando e ter escrito alguma resposta neste turno.
+fn conferir_entrega(estado: &str, eventos: &[Value]) -> Result<(String, Vec<String>), String> {
+    if estado != "rodando" {
+        return Err(format!("só dá para entregar uma tarefa que está rodando (esta está {estado})"));
+    }
+    let escreveu = do_turno(eventos).iter().any(|e| e["tipo"] == "texto" && e["pai"].is_null() && e["texto"].as_str().is_some_and(|t| !t.trim().is_empty()));
+    if !escreveu {
+        return Err("a tarefa ainda não escreveu nenhuma resposta neste turno: não há o que entregar".into());
+    }
+    Ok(relato(eventos))
+}
+
+/// "Entregar o que escreveu": pede ao ator da tarefa que feche o turno travado e entregue o relato já escrito.
+fn entregar_escrito(bancada: &str, pai: i64, tid: i64) -> Result<(), String> {
+    let conn = conexao(bancada).map_err(|e| e.to_string())?;
+    let t = tarefas(&conn, "id = ?", tid).map_err(|e| e.to_string())?.into_iter().find(|t| t.pai_id == pai).ok_or(format!("não há tarefa {tid} nesta conversa"))?;
+    conferir_entrega(&t.estado, &eventos_da_tarefa(bancada, &conn, t.conversa_id))?;
+    let v = viva_se_houver(bancada, t.conversa_id).ok_or("a tarefa já não está em andamento")?;
+    v.cmd.send(Cmd::EntregarEscrito).map_err(|_| "a tarefa já não está em andamento".to_string())
+}
+
 
 // ---------- o ator ----------
 
@@ -1165,7 +1458,7 @@ impl Ator {
 
     /// A equipe mudou: a tela recebe só isso, não a conversa inteira.
     pub(super) fn ler_equipe(&mut self) {
-        let l = equipe(&self.conn, self.id);
+        let l = equipe(&self.bancada, &self.conn, self.id);
         self.q(|q| q.equipe = l.clone());
         self.mandar(json!({ "op": "equipe", "equipe": l }));
     }
@@ -1315,12 +1608,14 @@ impl Ator {
     /// A tarefa recebeu um pedido.
     pub(super) fn tarefa_comecou(&mut self) {
         self.entregar = None;
+        self.zerar_saude();
         self.mudar_tarefa("estado = 'rodando', espera = NULL", "");
     }
 
     /// Pararam a tarefa: o que ainda estava para começar não começa.
     pub(super) fn tarefa_parou(&mut self) {
         self.entregar = None;
+        self.zerar_saude();
         self.q(|q| q.fila.clear());
         self.mudar_tarefa("estado = 'parada', agora = '', espera = NULL", "");
     }
@@ -1336,6 +1631,89 @@ impl Ator {
                 }
             }
         }
+    }
+
+    /// O agente fez algo que conta (texto, pensamento, ferramenta): o relógio da ociosidade volta a zero e um novo episódio pode avisar.
+    pub(super) fn atividade(&mut self) {
+        self.ultima_atividade = std::time::Instant::now();
+        self.alerta_enviado = None;
+        if self.filha() {
+            self.ultima_atividade_iso = db::agora();
+        }
+    }
+
+    /// Começo ou fim de turno, ou parada: zera o relógio e tira o alerta da tela, se havia.
+    pub(super) fn zerar_saude(&mut self) {
+        self.atividade();
+        if self.q(|q| q.saude.take()).is_some() {
+            if let Some(pai) = self.pai {
+                avisar_pai(&self.bancada, pai, None);
+            }
+        }
+    }
+
+    /// O watchdog, a cada tique: só uma tarefa em turno, trabalhando, sem esperar o Paulo (permissão, formulário) e sem entrega
+    /// pendente é monitorada. A tela fica sabendo quando o alerta muda; o orquestrador, uma vez por episódio (`decidir`).
+    pub(super) fn vigiar_saude(&mut self, l: &Limiares) {
+        let Some(pai) = self.pai else { return };
+        let monitorada = self.turno.is_some() && self.entregar.is_none() && self.permissoes.is_empty() && self.formularios.is_empty() && self.q(|q| q.trabalhando);
+        if !monitorada {
+            self.zerar_saude();
+            return;
+        }
+        let ocioso = self.ultima_atividade.elapsed().as_secs();
+        let segundo_plano = !self.segundo_plano.is_empty();
+        let nova = self.q(|q| avaliar(&q.eventos, segundo_plano, ocioso, &self.ultima_atividade_iso, l));
+        let antes = self.q(|q| std::mem::replace(&mut q.saude, nova.clone()));
+        // só o que a tela mostra: o alerta (e de que tipo); a contagem de minutos ela faz sozinha
+        let chave = |s: &Option<SaudeTarefa>| s.as_ref().and_then(|s| Some((s.alerta?, s.ocioso_tipo)));
+        let (enviado, acordar) = decidir(self.alerta_enviado, nova.as_ref());
+        self.alerta_enviado = enviado;
+        if chave(&antes) != chave(&nova) {
+            avisar_pai(&self.bancada, pai, None);
+        }
+        if let (true, Some(tipo)) = (acordar, nova.as_ref().and_then(|s| s.ocioso_tipo)) {
+            self.acordar_o_orquestrador(pai, tipo, ocioso);
+        }
+    }
+
+    /// Uma mensagem ao orquestrador (na fila dele, se estiver ocupado). Só se ele está na memória: não abre conversa por isso.
+    fn acordar_o_orquestrador(&self, pai: i64, tipo: &str, ocioso_seg: u64) {
+        if arvore_congelada(&self.bancada, pai) {
+            return;
+        }
+        let (Some(v), Some(t)) = (viva_se_houver(&self.bancada, pai), tarefas(&self.conn, "conversa_id = ?", self.id).ok().and_then(|l| l.into_iter().next())) else { return };
+        let texto = texto_do_aviso(t.id, &t.titulo, self.id, tipo, ocioso_seg);
+        let aviso = json!({ "tipo": "aviso", "nivel": "aviso", "texto": texto, "de": "atelier" });
+        let _ = v.cmd.send(Cmd::Enviar { texto, anexos: vec![], referencias: vec![], oculto: false, da_fila: None, retorno: Some(aviso) });
+    }
+
+    /// "Entregar o que escreveu": o turno travou depois de a tarefa escrever a resposta. Fecha o turno e o processo e entrega
+    /// o relato como num fim normal (`pronta`), liberando a vaga na fila.
+    pub(super) async fn entregar_o_escrito(&mut self) {
+        let Some(estado) = self.pai.and_then(|_| tarefas(&self.conn, "conversa_id = ?", self.id).ok()).and_then(|l| l.into_iter().next()).map(|t| t.estado) else { return };
+        if let Err(e) = self.q(|q| conferir_entrega(&estado, &q.eventos)) {
+            self.aviso(&e, "aviso");
+            return;
+        }
+        self.parar().await;
+        self.turno = None;
+        self.corrente = None;
+        self.segundo_plano.clear();
+        self.fora_do_turno = false;
+        self.enviado_em = None;
+        self.q(|q| { q.trabalhando = false; q.iniciando = false; q.fila.clear(); });
+        let rodando: Vec<usize> = self.q(|q| q.eventos.iter().enumerate().filter(|(_, e)| e["sub"]["estado"] == "rodando").map(|(i, _)| i).collect());
+        for i in rodando {
+            self.mudar_evento(i, |e| e["sub"]["estado"] = json!("parado"));
+        }
+        self.vigia.limpar();
+        self.zerar_saude();
+        self.marcar_turno_bastao(false, None);
+        self.aviso("O que a tarefa já tinha escrito foi entregue ao orquestrador, sem esperar o turno fechar.", "info");
+        self.mandar(json!({ "op": "fim", "motivo": "end_turn", "chamado": self.responde_em().is_some() }));
+        self.entregar = Some("pronta");
+        self.tentar_entregar();
     }
 
     fn mudar_tarefa(&mut self, campos: &str, valor: &str) {
@@ -1417,6 +1795,7 @@ impl Ator {
             return;
         }
         self.tentar_entregar();
+        self.vigiar_saude(&LIMIARES);
         if self.contou_em.elapsed().as_millis() < 1200 || !self.q(|q| q.trabalhando) {
             return;
         }
@@ -1550,17 +1929,62 @@ mod testes {
         assert!(poupar("claude-haiku-5-5", "claude", &l, &HashMap::new()).is_ok(), "sem saber, não trava");
     }
 
+    fn tarefa(id: i64, pai_id: i64, pasta: &str, escreve: bool) -> Tarefa {
+        Tarefa {
+            id, pai_id, conversa_id: id, titulo: String::new(), pedido: String::new(), agente: String::new(), modelo: String::new(),
+            esforco: String::new(), esforco_aplicado: String::new(), esforco_erro: String::new(), pasta: pasta.into(), escreve,
+            estado: "fila".into(), criada_em: String::new(),
+        }
+    }
+
     #[test]
     fn vez_de_cada_uma() {
-        let t = |id, pai_id, pasta: &str, escreve| Tarefa {
-            id, pai_id, conversa_id: id, titulo: String::new(), pedido: String::new(), agente: String::new(), modelo: String::new(),
-            esforco: String::new(), esforco_aplicado: String::new(), esforco_erro: String::new(), pasta: pasta.into(), escreve, estado: "fila".into(),
+        let (a, b, c, d, e) = (tarefa(1, 9, "/x", true), tarefa(2, 9, "/x/y", true), tarefa(3, 9, "/x", false), tarefa(4, 9, "/xis", true), tarefa(5, 9, "/z", true));
+        let ids = |l: Vec<TarefaNaBancada<'_>>| l.into_iter().map(|(_, t)| t.id).collect::<Vec<_>>();
+        assert_eq!(ids(podem_comecar(&[], &[("a", &a), ("a", &b), ("a", &c), ("a", &d), ("a", &e)], 3, 6)), [1, 3, 4]);
+        assert_eq!(ids(podem_comecar(&[("a", &c), ("a", &d)], &[("a", &b), ("a", &e)], 3, 6)), [2]);
+        let outra = tarefa(6, 8, "/x", true);
+        assert!(podem_comecar(&[("a", &a)], &[("b", &outra)], 3, 6).is_empty(), "a pasta vale entre bancadas");
+    }
+
+    #[test]
+    fn teto_global_soma_orquestradores_e_bancadas() {
+        let a = tarefa(1, 9, "/a", true);
+        let b = tarefa(2, 8, "/b", false);
+        let c = tarefa(1, 9, "/c", true);
+        let d = tarefa(3, 8, "/d", true);
+        let rodando = [("a", &a), ("a", &b), ("b", &c)];
+        assert!(podem_comecar(&rodando, &[("a", &d)], 3, 3).is_empty());
+        assert_eq!(podem_comecar(&rodando, &[("a", &d)], 3, 4)[0].1.id, 3);
+    }
+
+    #[test]
+    fn fila_prioriza_quem_tem_menos_tarefas_e_preserva_fifo_no_empate() {
+        let a1 = tarefa(1, 9, "/a1", true);
+        let a2 = tarefa(2, 9, "/a2", true);
+        let a3 = tarefa(3, 9, "/a3", true);
+        let a4 = tarefa(4, 9, "/a4", true);
+        let b1 = tarefa(1, 9, "/b1", true);
+        let fila = [("a", &a3), ("a", &a4), ("b", &b1)];
+        let rodando = [("a", &a1), ("a", &a2)];
+        let ordem = |ativas, global| {
+            podem_comecar(ativas, &fila, 3, global).into_iter().map(|(b, t)| (b, t.id)).collect::<Vec<_>>()
         };
-        let (a, b, c, d, e) = (t(1, 9, "/x", true), t(2, 9, "/x/y", true), t(3, 9, "/x", false), t(4, 9, "/xis", true), t(5, 9, "/z", true));
-        assert_eq!(podem_comecar(&[], &[&a, &b, &c, &d, &e], 3), [1, 3, 4], "b espera a pasta; e espera a vez");
-        assert_eq!(podem_comecar(&[&c, &d], &[&b, &e], 3), [2]);
-        let outra = t(6, 8, "/x", true);
-        assert!(podem_comecar(&[&a], &[&outra], 3).is_empty(), "a pasta vale entre conversas");
+        assert_eq!(ordem(&rodando[..], 3), [("b", 1)]);
+        assert_eq!(ordem(&rodando[..], 4), [("b", 1), ("a", 3)]);
+        assert_eq!(ordem(&[], 3), [("a", 3), ("b", 1), ("a", 4)]);
+    }
+
+    #[test]
+    fn motivo_da_fila_prioriza_pasta_depois_orquestrador_depois_global() {
+        let a = tarefa(1, 9, "/x", true);
+        let escrita = tarefa(2, 9, "/x/./", true);
+        let leitura = tarefa(3, 9, "/x", false);
+        let rodando = [("a", &a)];
+        assert_eq!(motivo_fila(("a", &escrita), &rodando, 1, 1), Some("pasta"));
+        assert_eq!(motivo_fila(("a", &leitura), &rodando, 1, 1), Some("orquestrador"));
+        assert_eq!(motivo_fila(("b", &leitura), &rodando, 1, 1), Some("global"));
+        assert_eq!(motivo_fila(("b", &leitura), &rodando, 1, 2), None);
     }
 
     #[test]
@@ -1572,6 +1996,441 @@ mod testes {
         ];
         assert_eq!(relato(&ev), ("pronto".into(), vec!["/a".into(), "/i.png".into()]));
         assert_eq!(relato(&[json!({ "tipo": "usuario" }), json!({ "tipo": "aviso", "texto": "caiu" })]).0, "caiu");
+    }
+
+    // ----- watchdog -----
+
+    fn evs_turno(extra: Vec<Value>) -> Vec<Value> {
+        let mut v = vec![json!({ "tipo": "usuario", "texto": "faz" })];
+        v.extend(extra);
+        v
+    }
+
+    #[test]
+    fn ociosidade_classifica_os_tres_tipos() {
+        let texto = json!({ "tipo": "texto", "texto": "Pronto, terminei." });
+        let em_curso = json!({ "tipo": "ferramenta", "titulo": "cargo test", "status": "in_progress" });
+        let pendente = json!({ "tipo": "ferramenta", "titulo": "cargo build", "status": "pending" });
+        let feita = json!({ "tipo": "ferramenta", "titulo": "ls", "status": "completed" });
+        // nada além do pedido (ou só pensamento): silêncio
+        assert_eq!(tipo_de_ocio(&evs_turno(vec![]), false), "silencio");
+        assert_eq!(tipo_de_ocio(&evs_turno(vec![json!({ "tipo": "pensamento", "texto": "hum" }), feita.clone()]), false), "silencio");
+        // escreveu a resposta e não fechou
+        assert_eq!(tipo_de_ocio(&evs_turno(vec![feita.clone(), texto.clone()]), false), "texto_sem_ferramenta");
+        // texto → ferramenta concluída → silêncio: o modelo está pensando depois da ferramenta, não terminou (limiar de 10/20 min, não 150 s)
+        assert_eq!(tipo_de_ocio(&evs_turno(vec![texto.clone(), feita.clone()]), false), "silencio", "texto antes de uma ferramenta que já acabou");
+        assert_eq!(tipo_de_ocio(&evs_turno(vec![feita.clone(), texto.clone(), feita.clone()]), false), "silencio");
+        assert_eq!(tipo_de_ocio(&evs_turno(vec![texto.clone(), json!({ "tipo": "pensamento", "texto": "hum" })]), false), "silencio", "texto antes de pensar de novo");
+        assert_eq!(tipo_de_ocio(&evs_turno(vec![feita.clone(), texto.clone(), json!({ "tipo": "texto", "texto": "  " })]), false), "texto_sem_ferramenta", "texto em branco depois não apaga a resposta");
+        // o que a tarefa fez dentro de um subagente não esconde o texto dela
+        assert_eq!(tipo_de_ocio(&evs_turno(vec![texto.clone(), json!({ "tipo": "ferramenta", "status": "completed", "pai": "x" })]), false), "texto_sem_ferramenta");
+        // ferramenta rodando ganha do texto
+        assert_eq!(tipo_de_ocio(&evs_turno(vec![texto.clone(), em_curso.clone()]), false), "ferramenta_em_curso");
+        assert_eq!(tipo_de_ocio(&evs_turno(vec![pendente]), false), "ferramenta_em_curso");
+        // trabalho em segundo plano também
+        assert_eq!(tipo_de_ocio(&evs_turno(vec![texto.clone()]), true), "ferramenta_em_curso");
+        // o de dentro de um subagente não conta como texto nem como ferramenta da tarefa
+        assert_eq!(tipo_de_ocio(&evs_turno(vec![json!({ "tipo": "texto", "texto": "do sub", "pai": "x" }), json!({ "tipo": "ferramenta", "status": "pending", "pai": "x" })]), false), "silencio");
+        // o que veio antes do último pedido é de outro turno
+        let velho = vec![json!({ "tipo": "usuario" }), texto.clone(), json!({ "tipo": "usuario", "texto": "refaz" })];
+        assert_eq!(tipo_de_ocio(&velho, false), "silencio");
+        assert_eq!(tipo_de_ocio(&[json!({ "tipo": "texto", "texto": "   " })], false), "silencio", "texto em branco não é resposta");
+    }
+
+    #[test]
+    fn limiares_e_alertas() {
+        let l = Limiares::PADRAO;
+        assert_eq!(alerta_de("texto_sem_ferramenta", 149, &l), None);
+        assert_eq!(alerta_de("texto_sem_ferramenta", 150, &l), Some("aviso"));
+        assert_eq!(alerta_de("silencio", 599, &l), None);
+        assert_eq!(alerta_de("silencio", 600, &l), Some("aviso"));
+        assert_eq!(alerta_de("silencio", 1199, &l), Some("aviso"));
+        assert_eq!(alerta_de("silencio", 1200, &l), Some("grave"));
+        assert_eq!(alerta_de("ferramenta_em_curso", 1499, &l), None);
+        assert_eq!(alerta_de("ferramenta_em_curso", 1500, &l), Some("aviso"));
+        assert_eq!(alerta_de("ferramenta_em_curso", 99_999, &l), Some("aviso"), "ferramenta nunca passa de aviso");
+        // as variáveis de ambiente mudam os limiares; o lixo cai nos padrões
+        let env = |k: &str| match k {
+            "ATELIER_WATCHDOG_TEXTO_SEG" => Some("5".to_string()),
+            "ATELIER_WATCHDOG_SILENCIO_SEG" => Some(" 30 ".to_string()),
+            "ATELIER_WATCHDOG_FERRAMENTA_SEG" => Some("zero".to_string()),
+            _ => None,
+        };
+        assert_eq!(Limiares::do_ambiente(env), Limiares { texto: 5, silencio: 30, silencio_grave: 60, ferramenta: 1500 });
+        assert_eq!(Limiares::do_ambiente(|_| None), Limiares::PADRAO);
+    }
+
+    #[test]
+    fn nao_dispara_com_ferramenta_curta_permissao_ou_segundo_plano() {
+        let l = Limiares::PADRAO;
+        let em_curso = evs_turno(vec![json!({ "tipo": "texto", "texto": "vou rodar" }), json!({ "tipo": "ferramenta", "status": "in_progress" })]);
+        // ferramenta curta (abaixo do menor limiar): nem olha
+        assert_eq!(avaliar(&em_curso, false, 120, "agora", &l), None);
+        // build longo: classificado, mas sem alerta antes dos 25 min, e nunca acorda
+        let s = avaliar(&em_curso, false, 900, "agora", &l).unwrap();
+        assert_eq!((s.ocioso_tipo, s.alerta), (Some("ferramenta_em_curso"), None));
+        let s = avaliar(&em_curso, false, 1600, "agora", &l).unwrap();
+        assert_eq!((s.ocioso_tipo, s.alerta), (Some("ferramenta_em_curso"), Some("aviso")));
+        assert_eq!(decidir(None, Some(&s)), (Some("aviso"), false), "ferramenta em curso só aparece na tela");
+        // segundo plano com texto escrito: não é "escreveu e não fechou"
+        let so_texto = evs_turno(vec![json!({ "tipo": "texto", "texto": "lancei o build" })]);
+        let s = avaliar(&so_texto, true, 700, "agora", &l).unwrap();
+        assert_eq!((s.ocioso_tipo, s.alerta), (Some("ferramenta_em_curso"), None));
+        assert_eq!(decidir(None, Some(&s)), (None, false));
+    }
+
+    #[test]
+    fn texto_seguido_de_ferramenta_concluida_nao_dispara_aviso_de_150s() {
+        let l = Limiares::PADRAO;
+        let texto = json!({ "tipo": "texto", "texto": "Vou rodar os testes." });
+        let feita = json!({ "tipo": "ferramenta", "titulo": "cargo test", "status": "completed" });
+        // texto → ferramenta concluída → silêncio: o modelo pensa depois da ferramenta. Aos 200 s não há nada a dizer…
+        let pensando = evs_turno(vec![texto.clone(), feita]);
+        let s = avaliar(&pensando, false, 200, "agora", &l).expect("passou do menor limiar: há saúde para mostrar");
+        assert_eq!((s.ocioso_tipo, s.alerta), (Some("silencio"), None));
+        let (_, acordar) = decidir(None, Some(&s));
+        assert!(!acordar, "não acorda o orquestrador aos 150 s");
+        // …e segue como silêncio: aviso aos 10 min e grave aos 20
+        assert_eq!(avaliar(&pensando, false, 700, "agora", &l).unwrap().alerta, Some("aviso"));
+        assert_eq!(avaliar(&pensando, false, 1300, "agora", &l).unwrap().alerta, Some("grave"));
+        // já o texto como último passo continua sendo o "terminou e não avisou"
+        let parou = avaliar(&evs_turno(vec![texto]), false, 200, "agora", &l).unwrap();
+        assert_eq!((parou.ocioso_tipo, parou.alerta), (Some("texto_sem_ferramenta"), Some("aviso")));
+    }
+
+    #[test]
+    fn disparo_unico_por_episodio() {
+        let l = Limiares::PADRAO;
+        let texto = avaliar(&evs_turno(vec![json!({ "tipo": "texto", "texto": "pronto" })]), false, 200, "agora", &l).unwrap();
+        // texto sem fechar: acorda na primeira vez, e não de novo no mesmo episódio
+        let (e, acordar) = decidir(None, Some(&texto));
+        assert_eq!((e, acordar), (Some("aviso"), true));
+        assert_eq!(decidir(e, Some(&texto)), (Some("aviso"), false));
+        // silêncio: o aviso é só da tela; o grave acorda uma vez
+        let mudo = evs_turno(vec![]);
+        let aviso = avaliar(&mudo, false, 700, "agora", &l).unwrap();
+        let grave = avaliar(&mudo, false, 1300, "agora", &l).unwrap();
+        let (e, acordar) = decidir(None, Some(&aviso));
+        assert_eq!((e, acordar), (Some("aviso"), false));
+        let (e, acordar) = decidir(e, Some(&grave));
+        assert_eq!((e, acordar), (Some("grave"), true));
+        assert_eq!(decidir(e, Some(&grave)), (Some("grave"), false));
+        // sem alerta (atividade nova): o episódio acabou
+        assert_eq!(decidir(e, None), (None, false));
+    }
+
+    struct Mundo {
+        bancada: String,
+        conn: Connection,
+        pai: i64,
+        filha: i64,
+        rx_pai: tokio::sync::mpsc::UnboundedReceiver<Cmd>,
+        ator: Ator,
+    }
+
+    impl Mundo {
+        fn novo(nome: &str) -> Mundo {
+            let bancada = format!("watchdog-{nome}-{}", Uuid::new_v4());
+            let conn = Connection::open_in_memory().unwrap();
+            db::migrar(&conn).unwrap();
+            let pai = banco::criar(&conn, None, "claude", None, "Orq", &json!({ "orquestrar": true })).unwrap();
+            let filha = banco::criar(&conn, None, "claude", None, "F1", &json!({})).unwrap();
+            conn.execute("UPDATE conversas SET pai_id = ?1 WHERE id = ?2", params![pai, filha]).unwrap();
+            conn.execute(
+                "INSERT INTO conversa_tarefas (id, pai_id, conversa_id, titulo, pedido, agente, modelo, pasta, estado, criada_em, uuid) \
+                 VALUES (1, ?1, ?2, 'Mexer no x', 'faca', 'claude', 'claude-sonnet-5-5', '/x', 'rodando', '', 'uuid-t-watchdog')",
+                params![pai, filha],
+            ).unwrap();
+            let viva = |linha: banco::Linha| {
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                let v = Arc::new(super::super::Viva {
+                    bancada: bancada.clone(),
+                    cmd: tx,
+                    saida: tokio::sync::broadcast::channel(16).0,
+                    quadro: Mutex::new(super::super::Quadro {
+                        linha, eventos: vec![], trabalhando: false, iniciando: false, fila: vec![], proximo_id: 1, fila_passou: 0, sugestao: None,
+                        equipe: vec![], pendencias: vec![], saude: None,
+                    }),
+                    assinantes_remotos: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                });
+                (v, rx)
+            };
+            let (viva_pai, rx_pai) = viva(banco::ler(&conn, pai).unwrap());
+            let (viva_filha, _rx_filha) = viva(banco::ler(&conn, filha).unwrap());
+            {
+                let mut v = VIVAS.lock().unwrap();
+                v.insert((super::super::chave(&bancada), pai), viva_pai);
+                v.insert((super::super::chave(&bancada), filha), viva_filha.clone());
+            }
+            // o ator tem a própria conexão (um banco em memória à parte, com as mesmas linhas)
+            let ator_conn = Connection::open_in_memory().unwrap();
+            db::migrar(&ator_conn).unwrap();
+            ator_conn.execute("INSERT INTO conversas (id, titulo, agente, criada_em, atualizada_em, uuid, pai_id) VALUES (?1, 'Orq', 'claude', '', '', 'uuid-pai-w', NULL)", params![pai]).unwrap();
+            ator_conn.execute("INSERT INTO conversas (id, titulo, agente, criada_em, atualizada_em, uuid, pai_id) VALUES (?1, 'F1', 'claude', '', '', 'uuid-filha-w', ?2)", params![filha, pai]).unwrap();
+            ator_conn.execute(
+                "INSERT INTO conversa_tarefas (id, pai_id, conversa_id, titulo, pedido, agente, modelo, pasta, estado, criada_em, uuid) \
+                 VALUES (1, ?1, ?2, 'Mexer no x', 'faca', 'claude', 'claude-sonnet-5-5', '/x', 'rodando', '', 'uuid-t-watchdog')",
+                params![pai, filha],
+            ).unwrap();
+            let ator = Ator::novo(viva_filha, ator_conn, bancada.clone(), filha, None);
+            Mundo { bancada, conn, pai, filha, rx_pai, ator }
+        }
+
+        /// Põe a tarefa no meio de um turno, parada há `seg` segundos, com estes eventos.
+        fn parada(&mut self, eventos: Vec<Value>, seg: u64) {
+            self.ator.turno = Some(tokio::sync::oneshot::channel().1);
+            self.ator.q(|q| { q.trabalhando = true; q.eventos = eventos; });
+            self.ator.ultima_atividade = std::time::Instant::now() - std::time::Duration::from_secs(seg);
+        }
+
+        /// (as vezes em que a equipe foi relida, as mensagens que acordaram o orquestrador, os textos delas)
+        fn recebido(&mut self) -> (usize, usize, Vec<String>) {
+            let (mut equipe, mut acordou, mut textos) = (0, 0, vec![]);
+            while let Ok(c) = self.rx_pai.try_recv() {
+                match c {
+                    Cmd::Equipe { .. } => equipe += 1,
+                    Cmd::Enviar { texto, retorno, .. } => {
+                        assert!(retorno.is_some_and(|r| r["de"] == "atelier"), "o aviso não é mensagem do Paulo");
+                        acordou += 1;
+                        textos.push(texto);
+                    }
+                    _ => {}
+                }
+            }
+            (equipe, acordou, textos)
+        }
+    }
+
+    impl Drop for Mundo {
+        fn drop(&mut self) {
+            let mut v = VIVAS.lock().unwrap_or_else(|e| e.into_inner());
+            v.remove(&(super::super::chave(&self.bancada), self.pai));
+            v.remove(&(super::super::chave(&self.bancada), self.filha));
+        }
+    }
+
+    #[test]
+    fn watchdog_acorda_o_orquestrador_uma_vez_por_episodio() {
+        let mut m = Mundo::novo("episodio");
+        let l = Limiares::PADRAO;
+        let escreveu = evs_turno(vec![json!({ "tipo": "texto", "texto": "Terminei a tarefa." })]);
+
+        // ainda cedo: nada
+        m.parada(escreveu.clone(), 100);
+        m.ator.vigiar_saude(&l);
+        assert_eq!(m.recebido(), (0, 0, vec![]));
+        assert!(m.ator.q(|q| q.saude.clone()).is_none());
+
+        // escreveu e o turno não fechou há mais de 150 s: a tela relê a equipe e o orquestrador é acordado
+        m.parada(escreveu.clone(), 200);
+        m.ator.vigiar_saude(&l);
+        let (equipe, acordou, textos) = m.recebido();
+        assert_eq!((equipe, acordou), (1, 1));
+        assert!(textos[0].contains("A tarefa 1 (Mexer no x) escreveu uma resposta mas o turno não encerrou há 3 min") && textos[0].contains("entregar_tarefa"), "{}", textos[0]);
+        // a equipe da tela traz a saúde da tarefa
+        let t = equipe_da(&m);
+        assert_eq!((t["alerta"].as_str(), t["ocioso_tipo"].as_str()), (Some("aviso"), Some("texto_sem_ferramenta")));
+        assert!(t["ocioso_seg"].as_u64().unwrap() >= 200 && t["ultima_atividade_em"].is_string());
+
+        // tiques seguintes do mesmo episódio: nada de novo, nem spam nem releitura
+        for seg in [220, 400, 900] {
+            m.parada(escreveu.clone(), seg);
+            m.ator.vigiar_saude(&l);
+        }
+        assert_eq!(m.recebido(), (0, 0, vec![]));
+
+        // voltou a trabalhar: o alerta sai da tela
+        m.ator.atividade();
+        m.ator.vigiar_saude(&l);
+        assert_eq!(m.recebido(), (1, 0, vec![]));
+        assert!(equipe_da(&m)["alerta"].is_null());
+
+        // outro episódio: avisa de novo, uma vez
+        m.parada(escreveu, 300);
+        m.ator.vigiar_saude(&l);
+        m.ator.vigiar_saude(&l);
+        assert_eq!(m.recebido().1, 1);
+
+        // silêncio: o aviso é só da tela, o grave acorda uma vez
+        let mudo = evs_turno(vec![]);
+        m.ator.atividade();
+        m.parada(mudo.clone(), 700);
+        m.ator.vigiar_saude(&l);
+        assert_eq!((m.recebido().1, equipe_da(&m)["alerta"].as_str().map(String::from)), (0, Some("aviso".into())));
+        m.parada(mudo.clone(), 1300);
+        m.ator.vigiar_saude(&l);
+        m.ator.vigiar_saude(&l);
+        let (_, acordou, textos) = m.recebido();
+        assert_eq!(acordou, 1);
+        assert!(textos[0].contains("sem nenhuma atividade") && textos[0].contains("21 min"), "{}", textos[0]);
+        assert_eq!(equipe_da(&m)["alerta"], "grave");
+    }
+
+    fn equipe_da(m: &Mundo) -> Value {
+        // a equipe vem do banco do pai e da saúde que o ator da tarefa guarda em `VIVAS`
+        equipe(&m.bancada, &m.conn, m.pai).into_iter().find(|t| t["id"] == 1).unwrap()
+    }
+
+    #[test]
+    fn watchdog_ignora_permissao_formulario_segundo_plano_e_entrega() {
+        let mut m = Mundo::novo("ignora");
+        let l = Limiares::PADRAO;
+        let escreveu = evs_turno(vec![json!({ "tipo": "texto", "texto": "Terminei." })]);
+
+        // permissão aberta: a espera é do Paulo, não da tarefa
+        m.parada(escreveu.clone(), 5000);
+        m.ator.permissoes.insert(2, json!(7));
+        m.ator.vigiar_saude(&l);
+        assert_eq!(m.recebido().1, 0);
+        assert!(m.ator.q(|q| q.saude.clone()).is_none());
+        assert!(m.ator.ultima_atividade.elapsed().as_secs() < 5, "o relógio recomeça quando a permissão sai");
+        m.ator.permissoes.clear();
+
+        // formulário aberto
+        m.parada(escreveu.clone(), 5000);
+        m.ator.formularios.insert(3, json!(8));
+        m.ator.vigiar_saude(&l);
+        assert_eq!(m.recebido().1, 0);
+        m.ator.formularios.clear();
+
+        // trabalho em segundo plano: ferramenta em curso, só tela e só depois de 25 min
+        m.parada(escreveu.clone(), 700);
+        m.ator.segundo_plano.push("bg-1".into());
+        m.ator.vigiar_saude(&l);
+        assert_eq!(m.recebido(), (0, 0, vec![]));
+        m.parada(escreveu.clone(), 1600);
+        m.ator.vigiar_saude(&l);
+        assert_eq!(m.recebido().1, 0, "build longo não acorda ninguém");
+        assert_eq!(equipe_da(&m)["alerta"], "aviso");
+        assert_eq!(equipe_da(&m)["ocioso_tipo"], "ferramenta_em_curso");
+        m.ator.segundo_plano.clear();
+
+        // já com a entrega pedida, ou sem turno, ou sem trabalhar: não monitora
+        m.parada(escreveu.clone(), 5000);
+        m.ator.entregar = Some("pronta");
+        m.ator.vigiar_saude(&l);
+        m.ator.entregar = None;
+        m.parada(escreveu.clone(), 5000);
+        m.ator.turno = None;
+        m.ator.vigiar_saude(&l);
+        m.parada(escreveu, 5000);
+        m.ator.q(|q| q.trabalhando = false);
+        m.ator.vigiar_saude(&l);
+        assert_eq!(m.recebido().1, 0);
+    }
+
+    #[test]
+    fn entregar_resgata_o_relato_do_turno() {
+        let eventos = vec![
+            json!({ "tipo": "usuario", "texto": "faz" }),
+            json!({ "tipo": "ferramenta", "diffs": [{ "caminho": "/a.rs" }], "status": "completed" }),
+            json!({ "tipo": "texto", "texto": " Mudei o a.rs e conferi. " }),
+        ];
+        let (texto, arquivos) = conferir_entrega("rodando", &eventos).unwrap();
+        assert_eq!((texto.as_str(), arquivos), ("Mudei o a.rs e conferi.", vec!["/a.rs".to_string()]));
+        // sem resposta escrita neste turno (só o do turno anterior, ou só aviso): erro claro
+        let antigo = vec![json!({ "tipo": "usuario" }), json!({ "tipo": "texto", "texto": "velho" }), json!({ "tipo": "usuario", "texto": "refaz" }), json!({ "tipo": "aviso", "texto": "caiu" })];
+        assert!(conferir_entrega("rodando", &antigo).unwrap_err().contains("não escreveu nenhuma resposta"));
+        assert!(conferir_entrega("rodando", &[json!({ "tipo": "usuario" })]).is_err());
+        // só tarefa rodando
+        for estado in ["fila", "esperando", "pronta", "parada", "falhou"] {
+            assert!(conferir_entrega(estado, &eventos).unwrap_err().contains("rodando"), "{estado}");
+        }
+    }
+
+    #[test]
+    fn entregar_fecha_o_turno_travado_e_entrega_o_que_a_tarefa_escreveu() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut m = Mundo::novo("entregar");
+        let estado = |m: &Mundo| m.ator.conn.query_row("SELECT estado FROM conversa_tarefas WHERE id = 1", [], |r| r.get::<_, String>(0)).unwrap();
+
+        // sem resposta escrita: recusa, a tarefa continua rodando e ninguém é avisado
+        m.parada(evs_turno(vec![json!({ "tipo": "pensamento", "texto": "hum" })]), 10);
+        rt.block_on(m.ator.entregar_o_escrito());
+        assert_eq!(estado(&m), "rodando");
+        assert!(m.ator.turno.is_some() && m.ator.entregar.is_none());
+        assert!(!std::iter::from_fn(|| m.rx_pai.try_recv().ok()).any(|c| matches!(c, Cmd::Enviar { .. })));
+
+        // escreveu, e o turno não fecha: o relato vai ao orquestrador como `pronta`
+        m.parada(evs_turno(vec![
+            json!({ "tipo": "ferramenta", "diffs": [{ "caminho": "/x/a.rs" }], "status": "completed" }),
+            json!({ "tipo": "texto", "texto": "Mudei o a.rs e conferi." }),
+        ]), 400);
+        m.ator.vigiar_saude(&Limiares::PADRAO);
+        assert_eq!(equipe_da(&m)["alerta"], "aviso");
+        // o turno estava marcado como executando no bastão
+        m.ator.marcar_turno_bastao(true, Some("turno-1"));
+        assert_eq!(m.ator.q(|q| q.linha.mandatario_turno_ativo.clone()), "executando");
+        rt.block_on(m.ator.entregar_o_escrito());
+        assert_eq!(estado(&m), "pronta", "a vaga na fila é liberada pelo estado");
+        assert_eq!(m.ator.q(|q| q.linha.mandatario_turno_ativo.clone()), "ocioso", "o turno do bastão é limpo na memória");
+        assert_eq!(m.ator.q(|q| q.linha.mandatario_turno_id.clone()), None);
+        assert_eq!(banco::ler(&m.ator.conn, m.filha).unwrap().mandatario_turno_ativo, "ocioso", "e no banco");
+        let resultado: String = m.ator.conn.query_row("SELECT resultado FROM conversa_tarefas WHERE id = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(resultado, "Mudei o a.rs e conferi.");
+        assert!(m.ator.turno.is_none() && m.ator.q(|q| !q.trabalhando) && m.ator.entregar.is_none());
+        assert!(m.ator.q(|q| q.saude.is_none()), "o alerta sai da tela");
+        let enviados: Vec<Cmd> = std::iter::from_fn(|| m.rx_pai.try_recv().ok()).collect();
+        let relato = enviados.iter().find_map(|c| match c {
+            Cmd::Enviar { texto, retorno: Some(r), .. } if r.is_array() => Some((texto.clone(), r.clone())),
+            _ => None,
+        }).expect("o relato chegou ao orquestrador");
+        assert!(relato.0.contains("terminou") && relato.0.contains("Mudei o a.rs e conferi."), "{}", relato.0);
+        assert_eq!((relato.1[0]["estado"].as_str(), relato.1[0]["arquivos"][0].as_str()), (Some("pronta"), Some("/x/a.rs")));
+        // já entregue: não entrega duas vezes
+        rt.block_on(m.ator.entregar_o_escrito());
+        assert!(!std::iter::from_fn(|| m.rx_pai.try_recv().ok()).any(|c| matches!(c, Cmd::Enviar { .. })));
+    }
+
+    #[test]
+    fn conclusao_de_espera_respeita_o_bastao_e_avisa_como_atelier() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut m = Mundo::novo("bastao-espera");
+        let espera = json!([{ "id": 1, "o_que": "CI", "link": "https://github.com/x/y/actions/runs/9", "vigiado": true, "fim": null }]);
+        m.ator.mudar_linha(|l| l.estado["esperas"] = espera.clone());
+        // o orquestrador está ocupado: a mensagem vai para a fila
+        m.ator.q(|q| q.trabalhando = true);
+        let concluir = |m: &mut Mundo| rt.block_on(m.ator.concluir_espera(1, "ok".into(), "resumo".into(), Some("completed".into()), Some("success".into()), None));
+        let fim = |m: &Mundo| m.ator.q(|q| q.linha.estado["esperas"][0]["fim"].clone());
+
+        // o bastão está com outro dispositivo: nada é gravado nem enviado
+        m.ator.q(|q| q.linha.mandatario_device_id = "outro-dispositivo".into());
+        concluir(&mut m);
+        assert!(fim(&m).is_null(), "a espera continua aberta fora do bastão");
+        assert!(m.ator.q(|q| q.fila.is_empty()));
+
+        // de volta ao bastão local: fecha e entra na fila como aviso do atelier, não como mensagem do Paulo
+        m.ator.q(|q| q.linha.mandatario_device_id = String::new());
+        concluir(&mut m);
+        assert_eq!(fim(&m), json!("ok"));
+        let fila = m.ator.q(|q| q.fila.clone());
+        assert_eq!(fila.len(), 1);
+        assert_eq!(fila[0]["retorno"]["de"], "atelier");
+        assert_eq!(fila[0]["retorno"]["tipo"], "aviso");
+    }
+
+    #[test]
+    fn vigia_de_espera_encerra_quando_o_bastao_sai_deste_dispositivo() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let m = Mundo::novo("bastao-vigia");
+        let viva = viva_se_houver(&m.bancada, m.filha).unwrap();
+        {
+            let mut q = viva.quadro.lock().unwrap();
+            q.linha.estado["esperas"] = json!([{ "id": 1, "o_que": "CI", "fim": null }]);
+            q.linha.mandatario_device_id = String::new(); // sem dono: vale para qualquer dispositivo
+        }
+        let aberta = || rt.block_on(super::super::esperas::espera_ainda_aberta(&m.bancada, m.filha, 1));
+        assert!(aberta(), "bastão local: o vigia segue");
+        viva.quadro.lock().unwrap().linha.mandatario_device_id = "outro-dispositivo".into();
+        assert!(!aberta(), "bastão de outro dispositivo: o vigia encerra sem gravar");
+    }
+
+    #[test]
+    fn a_linha_de_tarefas_conta_a_ociosidade() {
+        assert_eq!(ocio_da_linha(&json!({ "alerta": "aviso", "ocioso_tipo": "texto_sem_ferramenta", "ocioso_seg": 400 })), " · ocioso há 6 min (escreveu resposta e não fechou)");
+        assert_eq!(ocio_da_linha(&json!({ "alerta": "grave", "ocioso_tipo": "silencio", "ocioso_seg": 1300 })), " · ocioso há 21 min (sem nenhuma atividade)");
+        assert_eq!(ocio_da_linha(&json!({ "alerta": null })), "");
+        assert_eq!(ocio_da_linha(&json!({})), "");
     }
 
     #[test]
@@ -1586,7 +2445,7 @@ mod testes {
         let n = recuperar(&c, 7, |_| false).unwrap();
         assert!(n.contains("1 (t), 2 (t)") && !n.contains("3 (t)"));
         assert!(recuperar(&c, 7, |_| false).is_none());
-        assert_eq!(equipe(&c, 7).iter().filter(|t| t["estado"] == "interrompida").count(), 2);
+        assert_eq!(equipe_com(&c, 7, |_| None).iter().filter(|t| t["estado"] == "interrompida").count(), 2);
     }
 
     #[test]
@@ -1712,8 +2571,12 @@ mod testes {
 
     #[test]
     fn instrucoes_usam_juntas_padrao_e_explicitas() {
-        assert!(instrucoes_para(&Orquestrador::default()).contains("no máximo 3 ao mesmo tempo"));
-        assert!(instrucoes_para(&Orquestrador { juntas: Some(5), ..Default::default() }).contains("no máximo 5 ao mesmo tempo"));
+        let padrao = instrucoes_para(&Orquestrador::default());
+        assert!(padrao.contains("no máximo 3 ao mesmo tempo por orquestrador"));
+        assert!(padrao.contains("limite global de 6 tarefas despachadas"));
+        let explicitas = instrucoes_para(&Orquestrador { juntas: Some(5), juntas_global: Some(12), ..Default::default() });
+        assert!(explicitas.contains("no máximo 5 ao mesmo tempo por orquestrador"));
+        assert!(explicitas.contains("limite global de 12 tarefas despachadas e uma fila compartilhada"));
     }
 
     #[test]
@@ -1735,6 +2598,88 @@ mod testes {
         assert_eq!(l[1]["atual"].as_str(), Some("linha 1\nlinha 2b\nlinha 3\n"));
         assert!(l[2]["atual"].is_null(), "arquivo ausente não falha");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn registrar_viva_de_teste(
+        bancada: &str,
+        linha: banco::Linha,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<Cmd> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let id = linha.id;
+        let viva = Arc::new(super::super::Viva {
+            bancada: bancada.to_owned(),
+            cmd: tx,
+            saida: tokio::sync::broadcast::channel(16).0,
+            quadro: Mutex::new(super::super::Quadro {
+                linha,
+                eventos: vec![],
+                trabalhando: false,
+                iniciando: false,
+                fila: vec![],
+                proximo_id: 1,
+                fila_passou: 0,
+                sugestao: None,
+                equipe: vec![],
+                pendencias: vec![],
+                saude: None,
+            }),
+            assinantes_remotos: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
+        VIVAS.lock().unwrap().insert((super::super::chave(bancada), id), viva);
+        rx
+    }
+
+    #[test]
+    fn parar_em_uma_bancada_libera_a_fila_da_outra() {
+        let dir = std::env::temp_dir().join(format!("atelier-orq-fila-{}", Uuid::new_v4()));
+        let dev = DeviceLocal::para_teste("dev-orq-fila", "linux");
+        let bancadas: Vec<_> = ["Bancada A", "Bancada B"].iter().map(|nome| {
+            let caminho = dir.join(nome).to_string_lossy().into_owned();
+            let conn = db::abrir_com_device(&crate::bancada::banco_da(&caminho), &dev).unwrap();
+            (caminho, conn)
+        }).collect();
+        let mut receptores = vec![];
+        let mut criar_conversa = |bancada: &str, conn: &Connection, pai: Option<i64>| {
+            let id = banco::criar(conn, None, "claude", Some(bancada), "Conversa", &json!({})).unwrap();
+            conn.execute("UPDATE conversas SET pai_id = ?1 WHERE id = ?2", params![pai, id]).unwrap();
+            receptores.push((bancada.to_owned(), id, registrar_viva_de_teste(bancada, banco::ler(conn, id).unwrap())));
+            id
+        };
+        let (a, conn_a) = &bancadas[0];
+        let (b, conn_b) = &bancadas[1];
+        let pais_a = [criar_conversa(a, conn_a, None), criar_conversa(a, conn_a, None)];
+        let pai_b = criar_conversa(b, conn_b, None);
+        let criar_tarefa = |conn: &Connection, pai, filha, estado| {
+            conn.execute(
+                "INSERT INTO conversa_tarefas (pai_id, conversa_id, titulo, pedido, agente, modelo, pasta, escreve, estado, criada_em, uuid, executor_device_id) \
+                 VALUES (?1, ?2, 'Tarefa', 'pedido', 'claude', 'm', '/pasta', 0, ?3, ?4, ?5, ?6)",
+                params![pai, filha, estado, db::agora(), Uuid::new_v4().to_string(), dev.device_id],
+            ).unwrap();
+        };
+        // Seis tarefas ativas (inclusive esperando), além dos pais e da filha na fila.
+        for pai in pais_a {
+            for estado in ["rodando", "rodando", "esperando"] {
+                let filha = criar_conversa(a, conn_a, Some(pai));
+                criar_tarefa(conn_a, pai, filha, estado);
+            }
+        }
+        let filha_b = criar_conversa(b, conn_b, Some(pai_b));
+        criar_tarefa(conn_b, pai_b, filha_b, "fila");
+
+        andar(b);
+        assert_eq!(equipe(b, conn_b, pai_b)[0]["motivo_fila"], "global");
+        parar(a, pais_a[0], 1, false).unwrap();
+        let equipe_b = equipe(b, conn_b, pai_b);
+        assert_eq!(equipe_b[0]["estado"], "rodando");
+        assert!(equipe_b[0].get("motivo_fila").is_none());
+        let (_, _, rx) = receptores.last_mut().unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Enviar { texto, .. }) if texto == "pedido"));
+
+        for (bancada, id, _) in receptores {
+            fechar(&bancada, id);
+        }
+        drop(bancadas);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -1772,25 +2717,7 @@ mod testes {
         assert!(err.contains("congelada"), "erro esperado mencionando congelada: {err}");
 
         // andar() não promove a tarefa da fila enquanto congelada (mesmo que o pai esteja em VIVAS)
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let viva_pai = Arc::new(super::super::Viva {
-            cmd: tx,
-            saida: tokio::sync::broadcast::channel(16).0,
-            quadro: Mutex::new(super::super::Quadro {
-                linha: pai_linha,
-                eventos: vec![],
-                trabalhando: false,
-                iniciando: false,
-                fila: vec![],
-                proximo_id: 1,
-                fila_passou: 0,
-                sugestao: None,
-                equipe: vec![],
-                pendencias: vec![],
-            }),
-            assinantes_remotos: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        });
-        VIVAS.lock().unwrap().insert((super::super::chave(&bancada), pai_id), viva_pai);
+        let _rx = registrar_viva_de_teste(&bancada, pai_linha);
 
         andar(&bancada);
         let estado: String = conn

@@ -50,10 +50,20 @@ export function correspondeAoTrabalho(t: Trabalho, texto: unknown): boolean {
   return mesmaTarefa(t?.tarefa, texto) || !!t?.anteriores?.some((a) => mesmaTarefa(a, texto));
 }
 
+/** Quanto o trabalho pesa na hora de escolher entre execuções do mesmo título: quem anda (rodando, esperando) ganha da fila,
+ *  e a fila ganha de quem já acabou. */
+const peso = (t: Trabalho) => (t.estado === "rodando" || t.estado === "esperando" ? 0 : t.estado === "fila" ? 1 : 2);
+
+/** Todas as execuções que correspondem ao item: as de título igual ao de agora; só sem nenhuma, as que já tiveram esse título
+ *  (`anteriores`). A melhor primeiro: a que anda, depois a da fila, depois a mais recente (maior `id`). */
+export function trabalhosDaTarefa(equipe: Trabalho[], texto: unknown): Trabalho[] {
+  if (typeof texto !== "string" || !texto.trim()) return [];
+  const atuais = equipe.filter((t) => mesmaTarefa(t?.tarefa, texto));
+  const achadas = atuais.length ? atuais : equipe.filter((t) => t?.anteriores?.some((a) => mesmaTarefa(a, texto)));
+  return [...achadas].sort((a, b) => peso(a) - peso(b) || b.id - a.id);
+}
+
+/** A execução que representa o item: a primeira de [`trabalhosDaTarefa`]. */
 export function trabalhoDaTarefa(equipe: Trabalho[], texto: unknown): Trabalho | undefined {
-  if (typeof texto !== "string" || !texto.trim()) return undefined;
-  return (
-    equipe.findLast((t) => mesmaTarefa(t?.tarefa, texto)) ??
-    equipe.findLast((t) => t?.anteriores?.some((a) => mesmaTarefa(a, texto)))
-  );
+  return trabalhosDaTarefa(equipe, texto)[0];
 }

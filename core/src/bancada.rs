@@ -251,11 +251,25 @@ pub struct Orquestrador {
     /// quantas tarefas de cada conversa rodam ao mesmo tempo, de 1 a 10; None: 3
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub juntas: Option<u32>,
+    /// quantas tarefas despachadas rodam em todo o atelier, de 1 a 20; None: 6
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub juntas_global: Option<u32>,
+    /// protege o orquestrador bloqueando comandos demorados (builds, testes, watch, sleep longo); None: true
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guarda_comandos: Option<bool>,
 }
 
 impl Orquestrador {
     pub fn juntas(&self) -> usize {
         self.juntas.unwrap_or(3).clamp(1, 10) as usize
+    }
+
+    pub fn juntas_global(&self) -> usize {
+        self.juntas_global.unwrap_or(6).clamp(1, 20) as usize
+    }
+
+    pub fn guarda_comandos(&self) -> bool {
+        self.guarda_comandos.unwrap_or(true)
     }
 }
 
@@ -636,6 +650,54 @@ mod testes {
         assert_eq!(Orquestrador { juntas: Some(5), ..Default::default() }.juntas(), 5);
         assert_eq!(Orquestrador { juntas: Some(0), ..Default::default() }.juntas(), 1);
         assert_eq!(Orquestrador { juntas: Some(25), ..Default::default() }.juntas(), 10);
+    }
+
+    #[test]
+    fn orquestrador_juntas_global_padrao_e_limites() {
+        assert_eq!(Orquestrador::default().juntas_global(), 6);
+        for (valor, limite) in [(0, 1), (1, 1), (8, 8), (20, 20), (25, 20)] {
+            let p = Orquestrador { juntas_global: Some(valor), ..Default::default() };
+            assert_eq!(p.juntas_global(), limite);
+        }
+    }
+
+    #[test]
+    fn orquestrador_le_preferencias_sem_limite_global() {
+        let json: Orquestrador = serde_json::from_str(r#"{"juntas":4}"#).unwrap();
+        let toml: Orquestrador = toml::from_str("juntas = 4").unwrap();
+        for p in [json, toml] {
+            assert_eq!(p.juntas(), 4);
+            assert_eq!(p.juntas_global, None);
+            assert_eq!(p.juntas_global(), 6);
+        }
+    }
+
+    #[test]
+    fn orquestrador_guarda_comandos_padrao_e_retrocompatibilidade() {
+        assert!(Orquestrador::default().guarda_comandos());
+        assert!(Orquestrador { guarda_comandos: Some(true), ..Default::default() }.guarda_comandos());
+        assert!(!Orquestrador { guarda_comandos: Some(false), ..Default::default() }.guarda_comandos());
+
+        // config antigo sem `guarda_comandos` carrega com padrão `true`
+        let antigo = "[preferencias.orquestrador]\nescolhe = \"mix\"\nligado = true\njuntas = 4\n";
+        let carregado: Config = toml::from_str(antigo).unwrap();
+        assert_eq!(carregado.preferencias.orquestrador.guarda_comandos, None);
+        assert!(carregado.preferencias.orquestrador.guarda_comandos());
+
+        // round-trip preservando `false`
+        let mut cfg = Config::default();
+        cfg.preferencias.orquestrador.guarda_comandos = Some(false);
+        let texto = toml::to_string_pretty(&cfg).unwrap();
+        let volta: Config = toml::from_str(&texto).unwrap();
+        assert_eq!(volta.preferencias.orquestrador.guarda_comandos, Some(false));
+        assert!(!volta.preferencias.orquestrador.guarda_comandos());
+
+        // round-trip preservando `true`
+        cfg.preferencias.orquestrador.guarda_comandos = Some(true);
+        let texto_true = toml::to_string_pretty(&cfg).unwrap();
+        let volta_true: Config = toml::from_str(&texto_true).unwrap();
+        assert_eq!(volta_true.preferencias.orquestrador.guarda_comandos, Some(true));
+        assert!(volta_true.preferencias.orquestrador.guarda_comandos());
     }
 
     #[test]

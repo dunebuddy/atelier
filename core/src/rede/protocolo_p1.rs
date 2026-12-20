@@ -77,6 +77,17 @@ pub struct BancadaCatalogoSync {
     pub metadados_json: String,
 }
 
+/// Entrada de canal de chat (`K_canal_vN`) dentro de `PayloadCatalogoSync`.
+///
+/// `chave_versao_vigente` é sempre derivada da autoridade do log assinado de dispositivos
+/// (`EstadoConfianca::chave_versao_vigente["canal:<uuid>"]`), nunca de `atualizado_em` isolado.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct CanalCatalogoSync {
+    pub canal_uuid: String,
+    pub chave_versao_vigente: u32,
+    pub atualizado_em: i64,
+}
+
 /// Estado sincronizável do catálogo global do dono (`catalogo_dono`, §5.1).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PayloadCatalogoSync {
@@ -102,6 +113,14 @@ pub struct PayloadCatalogoSync {
     /// (nunca incluindo bancadas ocultas/privadas). Retrocompatível via `#[serde(default)]`.
     #[serde(default)]
     pub minhas_bancadas_ativas: Vec<String>,
+    /// `true` quando o emissor (v0.5.4+) entende as mensagens `MensagemP1::Chat*`.
+    /// Pares v0.5.3 não enviam o campo e são lidos como `false` (`#[serde(default)]`).
+    #[serde(default)]
+    pub suporta_sync_chat: bool,
+    /// Canais de chat com `K_canal` vigente no log assinado. Enviado **exclusivamente** a
+    /// destinatários `PapelDispositivo::Par` (vazio para `Companion`/`Librarian`).
+    #[serde(default)]
+    pub canais: Vec<CanalCatalogoSync>,
 }
 
 /// Envelope cifrado e assinado de `PayloadCatalogoSync` pronto para envio em `CatalogoSyncResposta`.
@@ -218,6 +237,44 @@ pub enum MensagemP1 {
         ate_seq: i64,
         ultimo_hlc: String,
         aplicadas: u32,
+    },
+    /// Sync de chat por canal (`K_canal_vN`). Só deve ser enviado a pares que anunciaram
+    /// `suporta_sync_chat = true` no `PayloadCatalogoSync` (pares v0.5.3 não conhecem a tag).
+    ChatWatermarksPedido {
+        canal_uuid: String,
+        meu_max_seq_local: i64,
+        meu_ultimo_hlc: String,
+        poda_epoca: i64,
+        poda_cutoff_hlc: String,
+        #[serde(default)]
+        encarnacao_id: String,
+    },
+    ChatWatermarksResposta {
+        canal_uuid: String,
+        seq_alvo_congelado: i64,
+        ultimo_seq_que_tenho_de_ti: i64,
+        poda_epoca: i64,
+        poda_cutoff_hlc: String,
+        precisa_rebase: bool,
+        #[serde(default)]
+        canal_ausente: bool,
+        #[serde(default)]
+        encarnacao_id: String,
+    },
+    ChatOpsLote {
+        canal_uuid: String,
+        chave_versao: u32,
+        seq_inicio: i64,
+        seq_fim: i64,
+        mais_disponiveis: bool,
+        ops: Vec<OpCifradaP1>,
+    },
+    ChatAck {
+        canal_uuid: String,
+        ate_seq: i64,
+        ultimo_hlc: String,
+        aplicadas: u32,
+        enfileiradas_inbox: u32,
     },
 }
 
@@ -2125,6 +2182,8 @@ mod testes {
             preferencias: vec![],
             meus_enderecos: vec![],
             minhas_bancadas_ativas: vec![],
+            suporta_sync_chat: false,
+            canais: vec![],
         };
 
         let selado = selar_catalogo_sync(

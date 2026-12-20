@@ -15,10 +15,11 @@ use serde::{Deserialize, Serialize};
 use crate::sync::identidade::{Hlc, validar_hlc_remoto};
 
 use super::log_dispositivos::{
-    EstadoConfianca, EventoLogDispositivos, TipoEventoLog, aplicar_suspensoes_persistidas,
+    EstadoConfianca, EventoLogDispositivos, PREFIXO_ESCOPO_CANAL, TipoEventoLog,
+    aplicar_suspensoes_persistidas,
     reconstruir_estado, validar_autor_nao_suspenso,
 };
-use super::protocolo_p1::BancadaCatalogoSync;
+use super::protocolo_p1::{BancadaCatalogoSync, CanalCatalogoSync};
 use super::tipos::{
     AtestadoVigencia, EnvelopeChave, ErroRede, EstadoDispositivo, EstadoWorker, PapelDispositivo,
     RegistroDispositivo, ResRede, TipoChave,
@@ -79,6 +80,17 @@ CREATE TABLE IF NOT EXISTS preferencias_globais (
     hlc TEXT NOT NULL,
     device_id TEXT NOT NULL,
     atualizado_em TEXT NOT NULL
+);
+"#;
+
+/// Tabela de canais de chat (`K_canal_vN`). Criada sempre via `CREATE TABLE IF NOT EXISTS`, sem
+/// subir `user_version`: bancos v0.5.3 continuam abrindo (inclusive após downgrade) e ganham a
+/// tabela vazia na primeira abertura pela v0.5.4.
+const SCHEMA_CANAIS: &str = r#"
+CREATE TABLE IF NOT EXISTS catalogo_canais (
+    canal_uuid TEXT PRIMARY KEY,
+    chave_versao_vigente INTEGER NOT NULL DEFAULT 1,
+    atualizado_em INTEGER NOT NULL DEFAULT 0
 );
 "#;
 
@@ -282,6 +294,7 @@ impl CatalogoDono {
                 "catalogo_dono.db está na versão {versao}, mais nova que a suportada ({SCHEMA_VERSAO})"
             )));
         }
+        conn.execute_batch(SCHEMA_CANAIS)?;
 
         Ok(Self { conn })
     }
@@ -1368,6 +1381,99 @@ impl CatalogoDono {
 
         tx.commit()?;
         Ok(mapa.into_values().collect())
+    }
+
+    /// Salva (upsert) um canal em `catalogo_canais`. A versão nunca regride (`MAX(local, nova)`) e
+    /// deve vir da autoridade do log assinado (`chave_versao_vigente["canal:<uuid>"]`).
+    pub fn salvar_canal_catalogo(&mut self, canal: &CanalCatalogoSync) -> ResRede<()> {
+        let uuid = canal.canal_uuid.trim();
+        if uuid.is_empty() {
+            return Err(ErroRede::Invalido("canal_uuid vazio em catalogo_canais".into()));
+        }
+        if canal.chave_versao_vigente == 0 {
+            return Err(ErroRede::FormatoInvalido(format!(
+                "chave_versao_vigente inválida (0) para o canal '{uuid}'"
+            )));
+        }
+        self.conn.execute(
+            "INSERT INTO catalogo_canais (canal_uuid, chave_versao_vigente, atualizado_em)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(canal_uuid) DO UPDATE SET
+                chave_versao_vigente = MAX(catalogo_canais.chave_versao_vigente, excluded.chave_versao_vigente),
+                atualizado_em = MAX(catalogo_canais.atualizado_em, excluded.atualizado_em)",
+            params![uuid, canal.chave_versao_vigente, canal.atualizado_em],
+        )?;
+        Ok(())
+    }
+
+    /// Obtém um canal de `catalogo_canais` pelo `canal_uuid`.
+    pub fn obter_canal_catalogo(&self, canal_uuid: &str) -> ResRede<Option<CanalCatalogoSync>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT canal_uuid, chave_versao_vigente, atualizado_em
+                 FROM catalogo_canais WHERE canal_uuid = ?1",
+                [canal_uuid],
+                |r| {
+                    Ok(CanalCatalogoSync {
+                        canal_uuid: r.get(0)?,
+                        chave_versao_vigente: r.get(1)?,
+                        atualizado_em: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Lista todos os canais de `catalogo_canais` ordenados por `canal_uuid ASC`.
+    pub fn listar_canais_catalogo(&self) -> ResRede<Vec<CanalCatalogoSync>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT canal_uuid, chave_versao_vigente, atualizado_em
+             FROM catalogo_canais ORDER BY canal_uuid ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(CanalCatalogoSync {
+                canal_uuid: r.get(0)?,
+                chave_versao_vigente: r.get(1)?,
+                atualizado_em: r.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Alinha `catalogo_canais` à autoridade do log assinado: todo escopo `"canal:<uuid>"` de
+    /// `estado.chave_versao_vigente` ganha (ou avança) sua linha com a versão do log.
+    /// Retorna quantas linhas foram criadas ou avançadas.
+    pub fn sincronizar_canais_com_estado(
+        &mut self,
+        estado: &EstadoConfianca,
+        atualizado_em: i64,
+    ) -> ResRede<usize> {
+        let mut mudou = 0usize;
+        for (escopo, &versao) in &estado.chave_versao_vigente {
+            let Some(uuid) = escopo.strip_prefix(PREFIXO_ESCOPO_CANAL) else {
+                continue;
+            };
+            if uuid.is_empty() || versao == 0 {
+                continue;
+            }
+            let atual = self.obter_canal_catalogo(uuid)?;
+            if atual.as_ref().is_some_and(|c| c.chave_versao_vigente >= versao) {
+                continue;
+            }
+            self.salvar_canal_catalogo(&CanalCatalogoSync {
+                canal_uuid: uuid.to_string(),
+                chave_versao_vigente: versao,
+                atualizado_em,
+            })?;
+            mudou += 1;
+        }
+        Ok(mudou)
     }
 
     /// Lista todas as entradas válidas da tabela `preferencias_globais` ordenadas por `chave ASC`.
@@ -3149,5 +3255,54 @@ mod testes {
             .unwrap();
         assert_eq!(venc_empate.len(), 1);
         assert_eq!(venc_empate[0].valor_json, r#""gruvbox""#);
+    }
+
+    #[test]
+    fn catalogo_canais_criada_em_banco_existente_sem_subir_versao_e_crud_monotonico() {
+        let dir = std::env::temp_dir().join(format!(
+            "atelier-catalogo-canais-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let caminho = dir.join("catalogo_dono.db");
+        // Banco v0.5.3 (schema v4) sem a tabela nova.
+        {
+            let cat = CatalogoDono::abrir(&caminho).unwrap();
+            cat.conexao()
+                .execute_batch("DROP TABLE catalogo_canais;")
+                .unwrap();
+        }
+        let mut cat = CatalogoDono::abrir(&caminho).unwrap();
+        let ver: i32 = cat
+            .conexao()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSAO, "user_version intacto: downgrade para v0.5.3 segue abrindo");
+        assert!(cat.listar_canais_catalogo().unwrap().is_empty());
+
+        let c = |v: u32, t: i64| CanalCatalogoSync {
+            canal_uuid: "geral".into(),
+            chave_versao_vigente: v,
+            atualizado_em: t,
+        };
+        cat.salvar_canal_catalogo(&c(2, 10)).unwrap();
+        cat.salvar_canal_catalogo(&c(1, 5)).unwrap();
+        assert_eq!(cat.obter_canal_catalogo("geral").unwrap(), Some(c(2, 10)));
+        assert!(cat.salvar_canal_catalogo(&c(0, 1)).is_err());
+        assert!(cat.obter_canal_catalogo("inexistente").unwrap().is_none());
+
+        let mut estado = EstadoConfianca::vazio([1; 32]);
+        estado.chave_versao_vigente.insert("canal:geral".into(), 3);
+        estado.chave_versao_vigente.insert("canal:diretorio".into(), 1);
+        estado.chave_versao_vigente.insert("bancada:x".into(), 9);
+        assert_eq!(cat.sincronizar_canais_com_estado(&estado, 20).unwrap(), 2);
+        assert_eq!(cat.sincronizar_canais_com_estado(&estado, 30).unwrap(), 0);
+        let lista = cat.listar_canais_catalogo().unwrap();
+        assert_eq!(
+            lista.iter().map(|c| (c.canal_uuid.as_str(), c.chave_versao_vigente)).collect::<Vec<_>>(),
+            vec![("diretorio", 1), ("geral", 3)]
+        );
+        drop(cat);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

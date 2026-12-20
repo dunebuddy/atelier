@@ -14,6 +14,9 @@ use super::tipos::{
     RegistroDispositivo, ResRede,
 };
 
+/// Prefixo dos escopos de chave de canal de chat (`"canal:<uuid>"`).
+pub const PREFIXO_ESCOPO_CANAL: &str = "canal:";
+
 /// Tipos de eventos suportados no log append-only de dispositivos.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -1124,6 +1127,27 @@ fn aplicar_evento(
                 )));
             }
 
+            // CRÍTICO 6: autor ciente de canais (o payload rotaciona ao menos um `canal:*`) que
+            // revoga um `Par` precisa rotacionar TODOS os canais vigentes. Autores v0.5.3 (que não
+            // conhecem canais) são aceitos por retrocompatibilidade; a lacuna é reparada depois
+            // pelo admin líder via `Rotacionar` (ver `escopos_canal_sem_envelope_vigente`).
+            if eh_alvo_par
+                && payload
+                    .nova_chave_versao
+                    .keys()
+                    .any(|e| e.starts_with(PREFIXO_ESCOPO_CANAL))
+            {
+                let pendentes =
+                    escopos_canal_sem_rotacao(&estado.chave_versao_vigente, &payload.nova_chave_versao);
+                if !pendentes.is_empty() {
+                    return Err(ErroRede::Invalido(format!(
+                        "revogação de 'par' sem rotação de todos os canais vigentes (seq={}): {}",
+                        evento.seq,
+                        pendentes.join(", ")
+                    )));
+                }
+            }
+
             // Snapshot das versões vigentes ANTES da rotação do evento `Revogar`.
             let corte_versoes = estado.chave_versao_vigente.clone();
 
@@ -1506,10 +1530,25 @@ pub fn mesclar_cadeias(
     // A1: Rebase automático de `Rotacionar` com escopos estritamente disjuntos (ex.: criação
     // concorrente de bancadas `nova_bancada:*` offline por dois admins). Jamais rebasa em caso
     // de equivocação do mesmo autor, conflito de escopo ou revogação do autor no outro ramo.
-    let local_pode_rebase =
-        pode_rebasear_ramo(ramo_local, ramo_remoto, &estado_remoto, raiz_pub, &atores_remoto);
-    let remoto_pode_rebase =
-        pode_rebasear_ramo(ramo_remoto, ramo_local, &estado_local, raiz_pub, &atores_local);
+    // CRÍTICO 1.1: versões vigentes no ponto de divergência, para reconhecer a criação inicial
+    // concorrente (`v = 1`) do mesmo `canal:*` nos dois ramos (ex.: upgrade v0.5.3 → v0.5.4).
+    let versoes_prefixo = reconstruir_estado(raiz_pub, &local[..prefixo_comum])?.chave_versao_vigente;
+    let local_pode_rebase = pode_rebasear_ramo(
+        ramo_local,
+        ramo_remoto,
+        &estado_remoto,
+        raiz_pub,
+        &atores_remoto,
+        &versoes_prefixo,
+    );
+    let remoto_pode_rebase = pode_rebasear_ramo(
+        ramo_remoto,
+        ramo_local,
+        &estado_local,
+        raiz_pub,
+        &atores_local,
+        &versoes_prefixo,
+    );
 
     if local_pode_rebase || remoto_pode_rebase {
         let local_vence = if local_pode_rebase && !remoto_pode_rebase {
@@ -1645,24 +1684,40 @@ pub(crate) fn parsear_criado_em_unix(criado_em: &str) -> Option<i64> {
         .map(|dt| dt.timestamp())
 }
 
-fn extrair_escopos_evento(ev: &EventoLogDispositivos) -> BTreeSet<String> {
+fn extrair_versoes_evento(ev: &EventoLogDispositivos) -> BTreeMap<String, u32> {
     match ev.tipo {
         TipoEventoLog::Rotacionar => serde_json::from_str::<PayloadRotacionar>(&ev.payload_json)
-            .map(|p| p.nova_chave_versao.into_keys().collect())
+            .map(|p| p.nova_chave_versao)
             .unwrap_or_default(),
         TipoEventoLog::Revogar => serde_json::from_str::<PayloadRevogar>(&ev.payload_json)
-            .map(|p| p.nova_chave_versao.into_keys().collect())
+            .map(|p| p.nova_chave_versao)
             .unwrap_or_default(),
         TipoEventoLog::Delegar => serde_json::from_str::<PayloadDelegar>(&ev.payload_json)
-            .map(|p| p.chaves_versao.into_keys().collect())
+            .map(|p| p.chaves_versao)
             .unwrap_or_default(),
         TipoEventoLog::ArbitrarRaiz => {
             serde_json::from_str::<PayloadArbitrarRaiz>(&ev.payload_json)
-                .map(|p| p.nova_chave_versao.into_keys().collect())
+                .map(|p| p.nova_chave_versao)
                 .unwrap_or_default()
         }
-        TipoEventoLog::Aposentar => BTreeSet::new(),
+        TipoEventoLog::Aposentar => BTreeMap::new(),
     }
+}
+
+/// Informa se `escopo` é a criação inicial (`v = 1`) de um canal ainda inexistente no ponto de
+/// divergência, criada nos dois ramos (CRÍTICO 1.1): fusão segura, o ramo perdedor adota a
+/// `K_canal_v1` vencedora no rebase.
+fn eh_criacao_inicial_canal_concorrente(
+    escopo: &str,
+    versao_candidato: u32,
+    versao_outro: u32,
+    versoes_prefixo: &BTreeMap<String, u32>,
+) -> bool {
+    escopo.starts_with(PREFIXO_ESCOPO_CANAL)
+        && escopo.len() > PREFIXO_ESCOPO_CANAL.len()
+        && versao_candidato == 1
+        && versao_outro == 1
+        && !versoes_prefixo.contains_key(escopo)
 }
 
 fn pode_rebasear_ramo(
@@ -1671,12 +1726,13 @@ fn pode_rebasear_ramo(
     estado_outro: &EstadoConfianca,
     raiz_pub: &[u8; 32],
     atores_outro: &BTreeSet<[u8; 32]>,
+    versoes_prefixo: &BTreeMap<String, u32>,
 ) -> bool {
     if ramo_candidato.is_empty() {
         return false;
     }
 
-    let mut escopos_candidato: BTreeSet<String> = BTreeSet::new();
+    let mut versoes_candidato: BTreeMap<String, u32> = BTreeMap::new();
     for ev in ramo_candidato {
         if ev.tipo != TipoEventoLog::Rotacionar {
             return false;
@@ -1699,15 +1755,61 @@ fn pode_rebasear_ramo(
         {
             return false;
         }
-        escopos_candidato.extend(payload.nova_chave_versao.into_keys());
+        for (escopo, versao) in payload.nova_chave_versao {
+            let v = versoes_candidato.entry(escopo).or_insert(0);
+            *v = (*v).max(versao);
+        }
     }
 
-    let mut escopos_outro: BTreeSet<String> = BTreeSet::new();
+    let mut versoes_outro: BTreeMap<String, u32> = BTreeMap::new();
     for ev in ramo_outro {
-        escopos_outro.extend(extrair_escopos_evento(ev));
+        for (escopo, versao) in extrair_versoes_evento(ev) {
+            let v = versoes_outro.entry(escopo).or_insert(0);
+            *v = (*v).max(versao);
+        }
     }
 
-    escopos_candidato.is_disjoint(&escopos_outro)
+    // Escopos estritamente disjuntos, exceto a criação inicial concorrente `v = 1` do mesmo
+    // `canal:*` (CRÍTICO 1.1): nesse caso o rebase é seguro em vez de suspender os dois PCs.
+    versoes_candidato.iter().all(|(escopo, &v_cand)| {
+        match versoes_outro.get(escopo) {
+            None => true,
+            Some(&v_outro) => {
+                eh_criacao_inicial_canal_concorrente(escopo, v_cand, v_outro, versoes_prefixo)
+            }
+        }
+    })
+}
+
+/// Escopos `"canal:*"` vigentes em `versoes_vigentes` que `novas_versoes` NÃO rotaciona para uma
+/// versão estritamente maior (CRÍTICO 6: revogar um `Par` exige rotacionar todos os canais).
+pub fn escopos_canal_sem_rotacao(
+    versoes_vigentes: &BTreeMap<String, u32>,
+    novas_versoes: &BTreeMap<String, u32>,
+) -> Vec<String> {
+    versoes_vigentes
+        .iter()
+        .filter(|(escopo, _)| escopo.starts_with(PREFIXO_ESCOPO_CANAL))
+        .filter(|(escopo, atual)| novas_versoes.get(*escopo).is_none_or(|nova| nova <= *atual))
+        .map(|(escopo, _)| escopo.clone())
+        .collect()
+}
+
+/// Exige que `novas_versoes` (payload de uma revogação de `Par`) rotacione todos os canais
+/// vigentes em `estado_antes` para uma versão estritamente maior (CRÍTICO 6).
+pub fn validar_cobertura_rotacao_canais(
+    estado_antes: &EstadoConfianca,
+    novas_versoes: &BTreeMap<String, u32>,
+) -> ResRede<()> {
+    let pendentes = escopos_canal_sem_rotacao(&estado_antes.chave_versao_vigente, novas_versoes);
+    if pendentes.is_empty() {
+        Ok(())
+    } else {
+        Err(ErroRede::Invalido(format!(
+            "revogação de 'par' sem rotação de todos os canais vigentes: {}",
+            pendentes.join(", ")
+        )))
+    }
 }
 
 pub(crate) fn hex_chave(chave: &[u8; 32]) -> String {

@@ -48,9 +48,10 @@ use super::chaveiro::{AnelChavesRede, ChaveiroNativo, CofreChavesRede};
 use super::cripto::{ChaveSimetrica, abrir_envelope_chave, criar_envelope_chave};
 use super::descoberta::{ConfigDescoberta, FiltroAntiReplay, ServicoDescoberta};
 use super::log_dispositivos::{
-    EstadoConfianca, EventoLogDispositivos, PayloadArbitrarRaiz, PayloadDelegar, PayloadRevogar,
-    PayloadRotacionar, ResultadoMescla, TipoEventoLog, mesclar_cadeias, reconstruir_estado,
-    validar_autor_nao_suspenso, validar_vigencia_autor_evento,
+    EstadoConfianca, EventoLogDispositivos, PREFIXO_ESCOPO_CANAL, PayloadArbitrarRaiz,
+    PayloadDelegar, PayloadRevogar, PayloadRotacionar, ResultadoMescla, TipoEventoLog,
+    mesclar_cadeias, reconstruir_estado, validar_autor_nao_suspenso,
+    validar_cobertura_rotacao_canais, validar_vigencia_autor_evento,
 };
 use super::pareamento::{
     AprovacaoServidor, ConfirmacaoSas, JanelaPareamento, PacoteBoasVindas, PayloadQrPareamento,
@@ -74,7 +75,7 @@ use super::rpc::{
 use super::semente::{CodigoRecuperacao, SementeOffline, dono_id_de_pub};
 use super::sync_catalogo::{
     aplicar_payload_catalogo_sync, conciliar_bancadas_com_config, escolher_chave_catalogo_envio,
-    montar_payload_catalogo_sync, preparar_chaves_payload_catalogo_sync,
+    montar_payload_catalogo_sync, preparar_chaves_payload_catalogo_sync, validar_envelope_canal,
 };
 use super::sync_cofre::{
     LoteCofre, aplicar_lote_cofre_remoto, ler_lote_cofre_para_peer, validar_limites_lote_cofre,
@@ -107,6 +108,13 @@ use super::vigencia::{
     precisa_renovar, verificar_atestado, verificar_atestado_com_testemunhas,
 };
 use super::{PAREAMENTO_TTL_SEGS, PORTA_PADRAO};
+
+/// UUID fixo do canal `geral` (escopo `"canal:00000000-0000-4000-8000-000000000001"`).
+pub const CANAL_GERAL_UUID: &str = "00000000-0000-4000-8000-000000000001";
+/// Identificador do canal do diretório do dono (escopo `"canal:diretorio"`).
+pub const CANAL_DIRETORIO_ID: &str = "diretorio";
+/// Canais semeados automaticamente na gênese (e no upgrade v0.5.3 → v0.5.4).
+const CANAIS_PADRAO: [&str; 2] = [CANAL_GERAL_UUID, CANAL_DIRETORIO_ID];
 
 const ARQUIVO_CATALOGO: &str = "catalogo_dono.db";
 const ARQUIVO_CONFIG: &str = "config.toml";
@@ -829,6 +837,11 @@ pub struct RedeGerente {
     cofre_seq_em_voo: Mutex<HashMap<([u8; 32], String), i64>>,
     cofre_watermarks_pedidos_em_aberto: Mutex<HashSet<([u8; 32], String)>>,
     bancadas_por_par: Mutex<HashMap<[u8; 32], Vec<String>>>,
+    /// ALTO 1.3: pares que anunciaram `suporta_sync_chat = true` no último `CatalogoSync`
+    /// (pares v0.5.3 nunca entram). Limpo na desconexão do par.
+    pares_com_sync_chat: Mutex<HashSet<[u8; 32]>>,
+    /// Serializa a criação de `K_canal_v1` local (evita duas `v = 1` do mesmo canal no mesmo nó).
+    barreira_canais: Mutex<()>,
     sujas_tx: Mutex<Option<mpsc::UnboundedSender<SinalSyncLocal>>>,
     assinaturas_rpc: MapaAssinaturasRpc,
     prox_sub_id: AtomicU64,
@@ -919,6 +932,8 @@ impl RedeGerente {
             cofre_seq_em_voo: Mutex::new(HashMap::new()),
             cofre_watermarks_pedidos_em_aberto: Mutex::new(HashSet::new()),
             bancadas_por_par: Mutex::new(HashMap::new()),
+            pares_com_sync_chat: Mutex::new(HashSet::new()),
+            barreira_canais: Mutex::new(()),
             sujas_tx: Mutex::new(None),
             assinaturas_rpc: Arc::new(Mutex::new(HashMap::new())),
             prox_sub_id: AtomicU64::new(1),
@@ -1357,7 +1372,50 @@ impl RedeGerente {
         }
         let g = Arc::clone(self);
         let _ = tokio::task::spawn_blocking(move || g.semear_preferencias_globais_se_vazia()).await;
-        self.iniciar_ouvintes_internos().await
+        self.iniciar_ouvintes_internos().await?;
+        // Upgrade v0.5.3 → v0.5.4: só o admin líder determinístico semeia `geral`/`diretorio`
+        // no arranque; os demais esperam o 1º `CatalogoSync` convergir.
+        let g = Arc::clone(self);
+        if let Ok(Err(e)) =
+            tokio::task::spawn_blocking(move || g.semear_canais_padrao(true, true)).await
+        {
+            eprintln!("[atelier-rede] aviso: falha semeando canais padrão no arranque: {e}");
+        }
+        Ok(())
+    }
+
+    /// ALTO 1.3: `true` se o par anunciou `suporta_sync_chat` no último `CatalogoSync` recebido
+    /// nesta conexão (pares v0.5.3 ficam `false`; a marca some quando o par desconecta).
+    pub fn par_suporta_sync_chat(&self, par_pub: &[u8; 32]) -> bool {
+        self.pares_com_sync_chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(par_pub)
+    }
+
+    /// Processa um `CatalogoSyncResposta` de `par_pub` fora do laço de transporte (integração e
+    /// testes), com exatamente o mesmo caminho do canal urgente. Devolve `true` quando este nó
+    /// venceu um `RebaseDisjunto` (`rebase_disjunto_vencedor_local`).
+    #[doc(hidden)]
+    pub fn processar_catalogo_sync_resposta(
+        &self,
+        par_pub: [u8; 32],
+        selado: CatalogoSyncSelado,
+    ) -> ResRede<bool> {
+        self.tratar_catalogo_sync_resposta_sync(par_pub, selado)
+            .map(|ef| ef.res.rebase_disjunto_vencedor_local)
+    }
+
+    fn registrar_suporte_sync_chat(&self, par_pub: [u8; 32], suporta: bool) {
+        let mut set = self
+            .pares_com_sync_chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if suporta {
+            set.insert(par_pub);
+        } else {
+            set.remove(&par_pub);
+        }
     }
 
     /// `true` quando listeners/descoberta da Rede Pessoal estão realmente de pé.
@@ -2501,6 +2559,26 @@ impl RedeGerente {
             )?);
         }
 
+        // `K_canal_v1` dos canais padrão (`geral` e `diretorio`) já nascem no log assinado da gênese.
+        for cid in CANAIS_PADRAO {
+            let k_canal = ChaveSimetrica::gerar_aleatoria()?;
+            anel.k_canal
+                .entry(cid.to_string())
+                .or_default()
+                .insert(1, *k_canal.as_bytes());
+            let escopo = format!("{PREFIXO_ESCOPO_CANAL}{cid}");
+            chaves_versao.insert(escopo.clone(), 1);
+            for dest in [&r_pub, &device_x25519_pub] {
+                envelopes.push(criar_envelope_chave(
+                    &escopo,
+                    1,
+                    TipoChave::Canal,
+                    dest,
+                    k_canal.as_bytes(),
+                )?);
+            }
+        }
+
         let (bancadas_cfg, ocultas_cfg, agentes_disponiveis) = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
             (
@@ -2680,7 +2758,7 @@ impl RedeGerente {
                 return Err(e);
             }
         };
-        if let Err(e) = catalogo.inicializar_rede_atomica(
+        match catalogo.inicializar_rede_atomica(
             &IdentidadeRede {
                 dono_id: dono_id.clone(),
                 raiz_pub,
@@ -2696,9 +2774,15 @@ impl RedeGerente {
             &bancadas_cat,
             agora_secs,
         ) {
-            drop(catalogo);
-            let _ = self.chaveiro_apagar_anel_async(dono_id.clone()).await;
-            return Err(e);
+            Ok(estado_genese) => {
+                // `catalogo_canais` é projeção do log (autoridade); falha aqui é reparada no 1º sync.
+                let _ = catalogo.sincronizar_canais_com_estado(&estado_genese, agora_secs);
+            }
+            Err(e) => {
+                drop(catalogo);
+                let _ = self.chaveiro_apagar_anel_async(dono_id.clone()).await;
+                return Err(e);
+            }
         }
         drop(catalogo);
         let _ = self.semear_preferencias_globais_se_vazia();
@@ -3575,6 +3659,21 @@ impl RedeGerente {
                     env.escopo_id, env.chave_versao
                 )));
             }
+            if env.tipo_chave == TipoChave::Canal
+                || env.escopo_id.starts_with(PREFIXO_ESCOPO_CANAL)
+            {
+                let sou_par = estado_conf
+                    .dispositivos
+                    .get(&proprio_pub)
+                    .is_some_and(|r| r.papel == PapelDispositivo::Par);
+                if !sou_par {
+                    return Err(ErroRede::NaoAutorizado(
+                        "envelope Canal rejeitado: dispositivo local não está autorizado como 'par'"
+                            .into(),
+                    ));
+                }
+                validar_envelope_canal(env, &estado_conf, &extra.identidade.r_pub)?;
+            }
             let chave = abrir_envelope_chave(&anel.device_x25519_priv, env)?;
             inserir_chave_no_anel(&mut anel, env, *chave.as_bytes())?;
         }
@@ -3665,7 +3764,7 @@ impl RedeGerente {
                 return Err(e);
             }
         };
-        if let Err(e) = cat.entrar_rede_atomica(
+        match cat.entrar_rede_atomica(
             &extra.identidade,
             &extra.log_eventos,
             &atestado,
@@ -3675,9 +3774,20 @@ impl RedeGerente {
             &conflitos_reg,
             agora_secs,
         ) {
-            drop(cat);
-            let _ = self.chaveiro_apagar_anel_async(dono_id).await;
-            return Err(e);
+            Ok(estado_entrada) => {
+                if estado_entrada
+                    .dispositivos
+                    .get(&proprio_pub)
+                    .is_some_and(|r| r.papel == PapelDispositivo::Par)
+                {
+                    let _ = cat.sincronizar_canais_com_estado(&estado_entrada, agora_secs);
+                }
+            }
+            Err(e) => {
+                drop(cat);
+                let _ = self.chaveiro_apagar_anel_async(dono_id).await;
+                return Err(e);
+            }
         }
         drop(cat);
         self.invalidar_cache_seguranca_carga();
@@ -4070,6 +4180,319 @@ impl RedeGerente {
             None
         };
         Some((alvo.caminho.clone(), nova_ativa))
+    }
+
+    /// Garante a chave de canal `K_canal` do canal `canal_uuid` (escopo `"canal:<uuid>"`),
+    /// devolvendo a versão vigente no log assinado.
+    ///
+    /// - Já existe no anel **e** no log assinado: devolve a versão vigente do log.
+    /// - Consta no log mas a chave ainda não chegou ao anel: erro (aguarde o `CatalogoSync`), nunca
+    ///   cria uma `v = 1` paralela por cima de uma versão já autorizada.
+    /// - Ausente: exige rede `ativa`/`pausada` e este nó `Par` admin ativo; gera `K_canal_v1`
+    ///   (CSPRNG 256 bits), sela HPKE para `R_pub` + todos os `Par` ativos, anexa `Rotacionar`
+    ///   assinado com `chave_versao` e hashes dos envelopes, grava chaveiro ANTES do catálogo e
+    ///   atualiza `catalogo_canais`. Devolve `1`.
+    pub fn garantir_chave_canal(&self, canal_uuid: &str) -> ResRede<u32> {
+        self.garantir_chave_canal_interno(canal_uuid, true)
+            .map(|(versao, _)| versao)
+    }
+
+    /// Como [`Self::garantir_chave_canal`], devolvendo também se uma `K_canal_v1` foi criada agora.
+    fn garantir_chave_canal_interno(
+        &self,
+        canal_uuid: &str,
+        notificar: bool,
+    ) -> ResRede<(u32, bool)> {
+        let id = validar_id_canal(canal_uuid)?;
+        let _barreira = self
+            .barreira_canais
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let estado_rede = {
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            cfg.preferencias.rede.estado.clone()
+        };
+        if estado_rede != "ativa" && estado_rede != "pausada" {
+            return Err(ErroRede::Invalido(
+                "ative ou crie a Rede Pessoal antes de criar chaves de canal".into(),
+            ));
+        }
+        let caminho_cat = self.caminho_catalogo();
+        if !caminho_cat.exists() {
+            return Err(ErroRede::Invalido(
+                "Rede Pessoal não inicializada neste dispositivo".into(),
+            ));
+        }
+        let mut cat = CatalogoDono::abrir(&caminho_cat)?;
+        let identidade = cat.obter_identidade()?.ok_or_else(|| {
+            ErroRede::Invalido("Rede Pessoal não inicializada neste dispositivo".into())
+        })?;
+        let mut anel = self
+            .chaveiro
+            .carregar_anel(&identidade.dono_id)?
+            .ok_or_else(|| {
+                ErroRede::ChaveiroIndisponivel("anel de chaves ausente no chaveiro".into())
+            })?;
+        let estado_atual = cat.reconstruir_estado_atual()?;
+        let escopo = format!("{PREFIXO_ESCOPO_CANAL}{id}");
+        let agora_secs = agora_unix_secs();
+
+        if let Some(&v_log) = estado_atual.chave_versao_vigente.get(&escopo) {
+            let v_anel = anel.k_canal_vigente(id).map(|(v, _)| v).unwrap_or(0);
+            if v_anel >= v_log {
+                let _ = cat.sincronizar_canais_com_estado(&estado_atual, agora_secs);
+                return Ok((v_log, false));
+            }
+            return Err(ErroRede::ChaveiroIndisponivel(format!(
+                "K_canal v{v_log} do canal '{id}' consta no log assinado, mas ainda não chegou a este dispositivo; aguarde a sincronização do catálogo"
+            )));
+        }
+
+        let proprio_pub = anel.device_ed25519_pub();
+        if !estado_atual.eh_admin_ativo(&proprio_pub) {
+            return Err(ErroRede::NaoAutorizado(
+                "apenas um dispositivo Par administrador ativo pode criar chaves de canal".into(),
+            ));
+        }
+
+        let anel_anterior = anel.clone();
+        // Uma `v1` local sem rastro no log (ex.: tentativa anterior revertida) é reaproveitada;
+        // nunca circulou, pois só o log autoriza envelopes.
+        let k_v1: [u8; 32] = match anel.k_canal_versao(id, 1) {
+            Some(k) => *k,
+            None => {
+                let nova = ChaveSimetrica::gerar_aleatoria()?;
+                let bytes = *nova.as_bytes();
+                anel.k_canal
+                    .entry(id.to_string())
+                    .or_default()
+                    .insert(1, bytes);
+                bytes
+            }
+        };
+
+        let pares_ativos: Vec<RegistroDispositivo> = estado_atual
+            .dispositivos
+            .values()
+            .filter(|r| r.status == EstadoDispositivo::Ativo)
+            .cloned()
+            .collect();
+        let mut envelopes = Vec::new();
+        selar_para_destinatarios(
+            &mut envelopes,
+            &escopo,
+            1,
+            TipoChave::Canal,
+            &k_v1,
+            &identidade.r_pub,
+            &pares_ativos,
+            |r| r.papel == PapelDispositivo::Par,
+        )?;
+
+        let mut nova_chave_versao = BTreeMap::new();
+        nova_chave_versao.insert(escopo.clone(), 1);
+        let payload_rot = PayloadRotacionar {
+            motivo: Some(format!("criar_canal:{id}")),
+            nova_chave_versao,
+            envelopes_hashes: envelopes.iter().map(|e| e.hash_blake3).collect(),
+            envelopes_removidos: Vec::new(),
+            substituir_envelopes: false,
+        };
+        let sk = SigningKey::from_bytes(&anel.device_ed25519_priv);
+        let ev = EventoLogDispositivos::criar_rotacionar(
+            estado_atual.cabeca_log.seq + 1,
+            estado_atual.cabeca_log.hash,
+            &payload_rot,
+            crate::db::agora(),
+            &sk,
+        )?;
+
+        // Ordem obrigatória (C2): chaveiro ANTES do catálogo, com rollback do chaveiro.
+        self.chaveiro.guardar_anel(&identidade.dono_id, &anel)?;
+        let estado_novo =
+            match cat.anexar_evento_com_envelopes_e_bancadas(&ev, &envelopes, &[], agora_secs) {
+                Ok(st) => st,
+                Err(e) => {
+                    let _ = self.chaveiro.guardar_anel(&identidade.dono_id, &anel_anterior);
+                    return Err(e);
+                }
+            };
+        let _ = cat.sincronizar_canais_com_estado(&estado_novo, agora_secs);
+        drop(cat);
+        self.invalidar_cache_seguranca_carga();
+        if notificar {
+            self.notificar_catalogo_broadcast(None);
+        }
+        self.emitir_tela(json!({
+            "acao": "rede",
+            "evento": "canal_chave_criada",
+            "canal_uuid": id,
+            "chave_versao": 1,
+        }));
+        Ok((1, true))
+    }
+
+    /// Semeia `K_canal_v1` de `geral` e `diretorio` ausentes no log assinado (upgrade v0.5.3).
+    ///
+    /// Com `somente_lider = true` (arranque) só age se este nó for o admin líder determinístico
+    /// (menor `seq` de `Delegar` entre os admins ativos); com `false` (após o `CatalogoSync`
+    /// convergir) qualquer `Par` admin ativo semeia o que ainda faltar — a criação concorrente de
+    /// `v = 1` é fundida sem suspensão (CRÍTICO 1.1). Devolve `true` se criou alguma chave.
+    fn semear_canais_padrao(&self, somente_lider: bool, notificar: bool) -> ResRede<bool> {
+        let estado_rede = {
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            cfg.preferencias.rede.estado.clone()
+        };
+        if estado_rede != "ativa" && estado_rede != "pausada" {
+            return Ok(false);
+        }
+        let caminho_cat = self.caminho_catalogo();
+        if !caminho_cat.exists() {
+            return Ok(false);
+        }
+        let ausentes: Vec<&str> = {
+            let cat = CatalogoDono::abrir(&caminho_cat)?;
+            let Some(identidade) = cat.obter_identidade()? else {
+                return Ok(false);
+            };
+            let Some(anel) = self.chaveiro.carregar_anel(&identidade.dono_id)? else {
+                return Ok(false);
+            };
+            let estado = cat.reconstruir_estado_atual()?;
+            let proprio_pub = anel.device_ed25519_pub();
+            if !estado.eh_admin_ativo(&proprio_pub) {
+                return Ok(false);
+            }
+            if somente_lider {
+                let eventos = cat.listar_log_dispositivos()?;
+                if admin_lider_deterministico(&eventos, &estado) != Some(proprio_pub) {
+                    return Ok(false);
+                }
+            }
+            CANAIS_PADRAO
+                .into_iter()
+                .filter(|cid| {
+                    !estado
+                        .chave_versao_vigente
+                        .contains_key(&format!("{PREFIXO_ESCOPO_CANAL}{cid}"))
+                })
+                .collect()
+        };
+        let mut criou = false;
+        for cid in ausentes {
+            match self.garantir_chave_canal_interno(cid, notificar) {
+                Ok((_, true)) => criou = true,
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("[atelier-rede] aviso: falha semeando K_canal de '{cid}': {e}");
+                }
+            }
+        }
+        Ok(criou)
+    }
+
+    /// Reparo pós-revogação de par v0.5.3: uma revogação legada (`substituir_envelopes: true` sem
+    /// conhecer canais) zera os envelopes vigentes de `canal:*` sem rotacionar a chave, que o
+    /// revogado conhecia. O admin líder detecta canais do anel sem envelope vigente no log e os
+    /// rotaciona (`v + 1`, CSPRNG), re-selando também as versões históricas para `R_pub` + `Par`
+    /// ativos num único `Rotacionar`. Só o líder age, para não criar duas `v + 1` concorrentes.
+    fn reparar_canais_sem_envelope(&self, notificar: bool) -> ResRede<bool> {
+        let _barreira = self
+            .barreira_canais
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let caminho_cat = self.caminho_catalogo();
+        if !caminho_cat.exists() {
+            return Ok(false);
+        }
+        let mut cat = CatalogoDono::abrir(&caminho_cat)?;
+        let Some(identidade) = cat.obter_identidade()? else {
+            return Ok(false);
+        };
+        let Some(mut anel) = self.chaveiro.carregar_anel(&identidade.dono_id)? else {
+            return Ok(false);
+        };
+        let estado = cat.reconstruir_estado_atual()?;
+        let proprio_pub = anel.device_ed25519_pub();
+        if !estado.eh_admin_ativo(&proprio_pub) {
+            return Ok(false);
+        }
+        let eventos = cat.listar_log_dispositivos()?;
+        if admin_lider_deterministico(&eventos, &estado) != Some(proprio_pub) {
+            return Ok(false);
+        }
+        let orfaos = canais_sem_envelope_vigente(&cat, &estado, &anel)?;
+        if orfaos.is_empty() {
+            return Ok(false);
+        }
+
+        let anel_anterior = anel.clone();
+        let pares_ativos: Vec<RegistroDispositivo> = estado
+            .dispositivos
+            .values()
+            .filter(|r| r.status == EstadoDispositivo::Ativo)
+            .cloned()
+            .collect();
+        let mut novas_versoes: BTreeMap<String, u32> = BTreeMap::new();
+        let mut envelopes: Vec<EnvelopeChave> = Vec::new();
+        for cid in &orfaos {
+            let escopo = format!("{PREFIXO_ESCOPO_CANAL}{cid}");
+            let v_novo = prox_versao_escopo(&estado, anel.k_canal.get(cid), &escopo)?;
+            let nova = ChaveSimetrica::gerar_aleatoria()?;
+            anel.k_canal
+                .entry(cid.clone())
+                .or_default()
+                .insert(v_novo, *nova.as_bytes());
+            novas_versoes.insert(escopo.clone(), v_novo);
+            if let Some(mapa) = anel.k_canal.get(cid) {
+                for (&v_hist, k_hist) in mapa {
+                    selar_para_destinatarios(
+                        &mut envelopes,
+                        &escopo,
+                        v_hist,
+                        TipoChave::Canal,
+                        k_hist,
+                        &identidade.r_pub,
+                        &pares_ativos,
+                        |r| r.papel == PapelDispositivo::Par,
+                    )?;
+                }
+            }
+        }
+
+        let payload_rot = PayloadRotacionar {
+            motivo: Some("reparar_canais_pos_revogacao_legada".into()),
+            nova_chave_versao: novas_versoes,
+            envelopes_hashes: envelopes.iter().map(|e| e.hash_blake3).collect(),
+            envelopes_removidos: Vec::new(),
+            substituir_envelopes: false,
+        };
+        let sk = SigningKey::from_bytes(&anel.device_ed25519_priv);
+        let ev = EventoLogDispositivos::criar_rotacionar(
+            estado.cabeca_log.seq + 1,
+            estado.cabeca_log.hash,
+            &payload_rot,
+            crate::db::agora(),
+            &sk,
+        )?;
+        let agora_secs = agora_unix_secs();
+        self.chaveiro.guardar_anel(&identidade.dono_id, &anel)?;
+        let estado_novo =
+            match cat.anexar_evento_com_envelopes_e_bancadas(&ev, &envelopes, &[], agora_secs) {
+                Ok(st) => st,
+                Err(e) => {
+                    let _ = self.chaveiro.guardar_anel(&identidade.dono_id, &anel_anterior);
+                    return Err(e);
+                }
+            };
+        let _ = cat.sincronizar_canais_com_estado(&estado_novo, agora_secs);
+        drop(cat);
+        self.invalidar_cache_seguranca_carga();
+        if notificar {
+            self.notificar_catalogo_broadcast(None);
+        }
+        Ok(true)
     }
 
     /// Publica explicitamente uma bancada local na Rede Pessoal (`POST /api/rede/bancadas/publicar`).
@@ -4663,14 +5086,15 @@ impl RedeGerente {
         device_id_ou_pub: &str,
         motivo: Option<String>,
     ) -> ResRede<ResultadoRevogacao> {
-        let (identidade, eventos_atuais, mut bancadas_cat) = {
+        let (identidade, eventos_atuais, mut bancadas_cat, canais_cat) = {
             let cat = CatalogoDono::abrir(&self.caminho_catalogo())?;
             let identidade = cat.obter_identidade()?.ok_or_else(|| {
                 ErroRede::Invalido("Rede Pessoal não inicializada neste dispositivo".into())
             })?;
             let eventos_atuais = cat.listar_log_dispositivos()?;
             let bancadas_cat = cat.listar_bancadas()?;
-            (identidade, eventos_atuais, bancadas_cat)
+            let canais_cat = cat.listar_canais_catalogo()?;
+            (identidade, eventos_atuais, bancadas_cat, canais_cat)
         };
         let mut anel = self
             .chaveiro_carregar_anel_async(identidade.dono_id.clone())
@@ -4851,6 +5275,48 @@ impl RedeGerente {
             }
         }
 
+        // K_canal (CRÍTICO 6): enumera TODOS os canais (log assinado ∪ `catalogo_canais` ∪ anel),
+        // rotaciona cada um para `v_atual + 1` (CSPRNG) e re-sela a nova versão E as históricas
+        // para `R_pub` + `Par`es sobreviventes (o revogado não recebe a nova versão).
+        let mut ids_canal: BTreeSet<String> = estado_antes
+            .chave_versao_vigente
+            .keys()
+            .filter_map(|e| e.strip_prefix(PREFIXO_ESCOPO_CANAL))
+            .map(ToString::to_string)
+            .collect();
+        ids_canal.extend(canais_cat.iter().map(|c| c.canal_uuid.clone()));
+        ids_canal.extend(anel.k_canal.keys().cloned());
+        for cid in &ids_canal {
+            if validar_id_canal(cid).is_err() {
+                continue;
+            }
+            let escopo_k = format!("{PREFIXO_ESCOPO_CANAL}{cid}");
+            let v_k = prox_versao_escopo(&estado_antes, anel.k_canal.get(cid), &escopo_k)?;
+            let nova_kk = ChaveSimetrica::gerar_aleatoria()?;
+            anel.k_canal
+                .entry(cid.clone())
+                .or_default()
+                .insert(v_k, *nova_kk.as_bytes());
+            novas_versoes.insert(escopo_k.clone(), v_k);
+            if let Some(mapa_hist) = anel.k_canal.get(cid) {
+                for (&v_hist, k_hist) in mapa_hist {
+                    selar_para_destinatarios(
+                        &mut novos_envelopes,
+                        &escopo_k,
+                        v_hist,
+                        TipoChave::Canal,
+                        k_hist,
+                        &identidade.r_pub,
+                        &sobreviventes,
+                        |r| r.papel == PapelDispositivo::Par,
+                    )?;
+                }
+            }
+        }
+        if alvo_reg.papel == PapelDispositivo::Par {
+            validar_cobertura_rotacao_canais(&estado_antes, &novas_versoes)?;
+        }
+
         let hashes_novos: Vec<[u8; 32]> = novos_envelopes.iter().map(|e| e.hash_blake3).collect();
         let payload_rev = PayloadRevogar {
             motivo,
@@ -4875,12 +5341,13 @@ impl RedeGerente {
         let agora_secs = agora_unix_secs();
         let res_cat = (|| -> ResRede<()> {
             let mut cat = CatalogoDono::abrir(&self.caminho_catalogo())?;
-            cat.anexar_evento_com_envelopes_e_bancadas(
+            let estado_rev = cat.anexar_evento_com_envelopes_e_bancadas(
                 &evento_rev,
                 &novos_envelopes,
                 &bancadas_cat,
                 agora_secs,
             )?;
+            let _ = cat.sincronizar_canais_com_estado(&estado_rev, agora_secs);
             Ok(())
         })();
         if let Err(e) = res_cat {
@@ -6065,6 +6532,10 @@ impl RedeGerente {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.pares_com_sync_chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         *self.sujas_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.fronteira_p1
             .lock()
@@ -6124,6 +6595,10 @@ impl RedeGerente {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(*pk);
+            self.pares_com_sync_chat
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(pk);
             fronteira.remover_par(pk);
             em_voo.retain(|(p, _), _| p != pk);
             wm_abertos.retain(|(p, _)| p != pk);
@@ -6681,6 +7156,11 @@ impl RedeGerente {
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(par_pub);
                 gerente_c
+                    .pares_com_sync_chat
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&par_pub);
+                gerente_c
                     .fronteira_p1
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -7172,6 +7652,32 @@ impl RedeGerente {
             }
             PapelDispositivo::Librarian => {
                 // Librarian é zero-knowledge: recebe apenas K_rede.
+            }
+        }
+
+        // `K_canal` (chat) vai APENAS para `par`: todas as versões vigentes e históricas de cada
+        // canal autorizado pelo log, com `chaves_versao` igual à vigente do log (um `Delegar` de
+        // não-gênese nunca pode avançar versão).
+        if solicitacao.papel == PapelDispositivo::Par {
+            for (cid, mapa_v) in &anel.k_canal {
+                let escopo = format!("{PREFIXO_ESCOPO_CANAL}{cid}");
+                let Some(&v_vigente) = estado_atual.chave_versao_vigente.get(&escopo) else {
+                    continue;
+                };
+                let mut selou = false;
+                for (&v, k) in mapa_v.range(..=v_vigente) {
+                    envelopes_novos.push(criar_envelope_chave(
+                        &escopo,
+                        v,
+                        TipoChave::Canal,
+                        &solicitacao.x25519_pub,
+                        k,
+                    )?);
+                    selou = true;
+                }
+                if selou {
+                    chaves_versao.insert(escopo, v_vigente);
+                }
             }
         }
 
@@ -8095,7 +8601,44 @@ impl RedeGerente {
                     Err(_) => false,
                 }
             }
+
+            // Sync de chat por canal (`K_canal_vN`): o motor `sync_chat.rs` entra na Onda 2.
+            // Até lá, os quadros são aceitos e descartados sem derrubar a conexão.
+            MensagemP1::ChatWatermarksPedido { canal_uuid, .. } => {
+                let _ = self.tratar_chat_p1_pendente(par_pub, "chat_watermarks_pedido", &canal_uuid);
+                false
+            }
+            MensagemP1::ChatWatermarksResposta { canal_uuid, .. } => {
+                let _ =
+                    self.tratar_chat_p1_pendente(par_pub, "chat_watermarks_resposta", &canal_uuid);
+                false
+            }
+            MensagemP1::ChatOpsLote { canal_uuid, .. } => {
+                let _ = self.tratar_chat_p1_pendente(par_pub, "chat_ops_lote", &canal_uuid);
+                false
+            }
+            MensagemP1::ChatAck { canal_uuid, .. } => {
+                let _ = self.tratar_chat_p1_pendente(par_pub, "chat_ack", &canal_uuid);
+                false
+            }
         }
+    }
+
+    /// Ponto de encaixe da Onda 2 (`sync_chat.rs`) para `MensagemP1::Chat*`: hoje só registra
+    /// (em build de depuração) e devolve `Ok(())`.
+    fn tratar_chat_p1_pendente(
+        &self,
+        par_pub: [u8; 32],
+        tipo: &str,
+        canal_uuid: &str,
+    ) -> ResRede<()> {
+        if cfg!(debug_assertions) {
+            eprintln!(
+                "[atelier-rede] debug: {tipo} do par {} para o canal '{canal_uuid}' ignorado (sync de chat ainda não habilitado)",
+                &hex_minusculo(&par_pub)[..8]
+            );
+        }
+        Ok(())
     }
 
     async fn processar_push_bancadas(
@@ -8525,6 +9068,16 @@ impl RedeGerente {
             &identidade.r_pub,
         )?;
 
+        // ALTO 1.3: registra o suporte a sync de chat ANTES de qualquer retorno antecipado
+        // (inclusive `rebase_disjunto_vencedor_local`). Pares v0.5.3 chegam com `false`.
+        let remetente_eh_par_ativo = estado.dispositivos.get(&par_pub).is_some_and(|r| {
+            r.papel == PapelDispositivo::Par && r.status == EstadoDispositivo::Ativo
+        });
+        self.registrar_suporte_sync_chat(
+            par_pub,
+            payload.suporta_sync_chat && remetente_eh_par_ativo,
+        );
+
         // Guard RAII (M6): garante invalidação do cache de segurança na saída da função mesmo em
         // retornos antecipados (`rebase_disjunto_vencedor_local`) ou erros `?` após tocar anel/catálogo.
         struct GuardInvalidarCache<'a>(&'a RedeGerente);
@@ -8683,6 +9236,19 @@ impl RedeGerente {
 
                 let mut envelopes_novos: Vec<EnvelopeChave> = Vec::new();
                 for (escopo, &versao) in &payload_rot.nova_chave_versao {
+                    // CRÍTICO 1.1: criação inicial concorrente de `K_canal_v1` — o ramo vencedor
+                    // já tem `v1` deste canal; descartamos a nossa e adotamos a vencedora (nunca
+                    // reemitimos `v1` por cima). Versões `> 1` nunca chegam aqui: o
+                    // `mesclar_cadeias` só aceita rebase com interseção de `canal:*` em `v = 1`.
+                    if escopo.starts_with(PREFIXO_ESCOPO_CANAL)
+                        && versao == 1
+                        && estado_atual.chave_versao_vigente.contains_key(escopo)
+                    {
+                        if adotar_k_canal_v1_vencedora(&cat, &mut anel, &estado_atual, escopo)? {
+                            anel_rebase_mudou = true;
+                        }
+                        continue;
+                    }
                     let revogado_teve_envelope = !x25519_revogados.is_empty()
                         && cat
                             .listar_envelopes(None, Some(escopo), Some(versao))
@@ -8708,6 +9274,11 @@ impl RedeGerente {
                         } else if let Some(bid) = escopo.strip_prefix("cofre:") {
                             anel.k_cofre_sync
                                 .get(bid)
+                                .and_then(|m| m.keys().next_back().copied())
+                                .unwrap_or(0)
+                        } else if let Some(cid) = escopo.strip_prefix(PREFIXO_ESCOPO_CANAL) {
+                            anel.k_canal
+                                .get(cid)
                                 .and_then(|m| m.keys().next_back().copied())
                                 .unwrap_or(0)
                         } else if escopo == "rede" {
@@ -8811,6 +9382,32 @@ impl RedeGerente {
                                 |r| r.papel == PapelDispositivo::Par,
                             )?;
                         }
+                    } else if let Some(cid) = escopo.strip_prefix(PREFIXO_ESCOPO_CANAL) {
+                        let chave_bytes = if rotacionar_nova_chave {
+                            let nova_k = ChaveSimetrica::gerar_aleatoria()?;
+                            let bytes = *nova_k.as_bytes();
+                            anel.k_canal
+                                .entry(cid.to_string())
+                                .or_default()
+                                .insert(versao_final, bytes);
+                            anel_rebase_mudou = true;
+                            Some(bytes)
+                        } else {
+                            anel.k_canal.get(cid).and_then(|m| m.get(&versao)).copied()
+                        };
+                        if let Some(k) = chave_bytes {
+                            novas_versoes_rebase.insert(escopo.clone(), versao_final);
+                            selar_para_destinatarios(
+                                &mut envelopes_novos,
+                                escopo,
+                                versao_final,
+                                TipoChave::Canal,
+                                &k,
+                                &identidade.r_pub,
+                                &sobreviventes,
+                                |r| r.papel == PapelDispositivo::Par,
+                            )?;
+                        }
                     } else if escopo == "rede" {
                         let chave_bytes = if rotacionar_nova_chave {
                             let nova_k = ChaveSimetrica::gerar_aleatoria()?;
@@ -8875,6 +9472,11 @@ impl RedeGerente {
                     anel_ja_persistido = true;
                 }
 
+                // Nada a reassinar (ex.: o evento só criava `K_canal_v1` já adotada do vencedor).
+                if novas_versoes_rebase.is_empty() {
+                    continue;
+                }
+
                 let novo_payload = PayloadRotacionar {
                     motivo: payload_rot.motivo,
                     nova_chave_versao: novas_versoes_rebase,
@@ -8894,17 +9496,24 @@ impl RedeGerente {
                 } else {
                     &[]
                 };
-                if let Err(e) = cat.anexar_evento_com_envelopes_e_bancadas(
+                match cat.anexar_evento_com_envelopes_e_bancadas(
                     &ev_reassinado,
                     &envelopes_novos,
                     bancadas_salvar,
                     agora_unix_secs(),
                 ) {
-                    if anel_rebase_mudou {
-                        let _ = self.chaveiro.guardar_anel(&identidade.dono_id, &anel_antes_rebase);
-                        self.invalidar_cache_seguranca_carga();
+                    Ok(estado_reassinado) => {
+                        let _ = cat
+                            .sincronizar_canais_com_estado(&estado_reassinado, agora_unix_secs());
                     }
-                    return Err(e);
+                    Err(e) => {
+                        if anel_rebase_mudou {
+                            let _ =
+                                self.chaveiro.guardar_anel(&identidade.dono_id, &anel_antes_rebase);
+                            self.invalidar_cache_seguranca_carga();
+                        }
+                        return Err(e);
+                    }
                 }
                 precisa_push_catalogo_volta = true;
                 precisa_broadcast_catalogo = true;
@@ -9017,6 +9626,28 @@ impl RedeGerente {
                     "acao": "preferencias",
                     "preferencias": prefs_ws,
                 }));
+            }
+        }
+
+        // K_canal após o catálogo convergir: (1) reparo de canais cujos envelopes uma revogação
+        // de par v0.5.3 zerou; (2) semeadura de `geral`/`diretorio` ainda ausentes (upgrade).
+        if !res.fork_detectado {
+            drop(cat);
+            match self.reparar_canais_sem_envelope(false) {
+                Ok(true) => {
+                    precisa_push_catalogo_volta = true;
+                    precisa_broadcast_catalogo = true;
+                }
+                Ok(false) => {}
+                Err(e) => eprintln!("[atelier-rede] aviso: falha reparando K_canal: {e}"),
+            }
+            match self.semear_canais_padrao(false, false) {
+                Ok(true) => {
+                    precisa_push_catalogo_volta = true;
+                    precisa_broadcast_catalogo = true;
+                }
+                Ok(false) => {}
+                Err(e) => eprintln!("[atelier-rede] aviso: falha semeando K_canal: {e}"),
             }
         }
 
@@ -15133,6 +15764,107 @@ fn localizar_dispositivo<'a>(
     Err(ErroRede::Invalido(format!(
         "dispositivo '{alvo}' não encontrado no catálogo da rede"
     )))
+}
+
+/// Valida o identificador de canal (`<uuid>` ou `diretorio`): não vazio, até 128 caracteres,
+/// apenas ASCII alfanumérico, `-` e `_` (nada de `:` para não forjar outro escopo).
+fn validar_id_canal(canal_uuid: &str) -> ResRede<&str> {
+    let id = canal_uuid.trim();
+    let id = id.strip_prefix(PREFIXO_ESCOPO_CANAL).unwrap_or(id);
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(ErroRede::Invalido(format!(
+            "identificador de canal inválido: '{canal_uuid}'"
+        )));
+    }
+    Ok(id)
+}
+
+/// Admin líder determinístico: o `Par` admin ativo com o menor `seq` de `Delegar` no log.
+fn admin_lider_deterministico(
+    eventos: &[EventoLogDispositivos],
+    estado: &EstadoConfianca,
+) -> Option<[u8; 32]> {
+    eventos
+        .iter()
+        .filter(|e| e.tipo == TipoEventoLog::Delegar)
+        .filter_map(|e| e.alvo_pub)
+        .find(|p| estado.eh_admin_ativo(p))
+}
+
+/// Canais cuja versão vigente no log este nó conhece (chave no anel) mas que não têm nenhum
+/// envelope vigente (sintoma de revogação por par v0.5.3 com `substituir_envelopes: true`).
+/// Sem a chave vigente no anel nada é afirmado (o envelope pode só não ter chegado ainda).
+fn canais_sem_envelope_vigente(
+    cat: &CatalogoDono,
+    estado: &EstadoConfianca,
+    anel: &AnelChavesRede,
+) -> ResRede<Vec<String>> {
+    let mut orfaos = Vec::new();
+    for (escopo, &versao) in &estado.chave_versao_vigente {
+        let Some(cid) = escopo.strip_prefix(PREFIXO_ESCOPO_CANAL) else {
+            continue;
+        };
+        if anel.k_canal_versao(cid, versao).is_none() {
+            continue;
+        }
+        let tem_vigente = cat
+            .listar_envelopes(None, Some(escopo), Some(versao))?
+            .iter()
+            .any(|e| estado.hashes_envelopes_vigentes.contains(&e.hash_blake3));
+        if !tem_vigente {
+            orfaos.push(cid.to_string());
+        }
+    }
+    Ok(orfaos)
+}
+
+/// CRÍTICO 1.1: o ramo local perdeu a criação concorrente de `K_canal_v1` de `escopo`; descarta a
+/// `v1` local e adota a vencedora (envelope vigente para este dispositivo), ou apenas descarta se
+/// o vencedor ainda não selou para nós. Devolve `true` se o anel mudou.
+fn adotar_k_canal_v1_vencedora(
+    cat: &CatalogoDono,
+    anel: &mut AnelChavesRede,
+    estado_vencedor: &EstadoConfianca,
+    escopo: &str,
+) -> ResRede<bool> {
+    let Some(cid) = escopo.strip_prefix(PREFIXO_ESCOPO_CANAL) else {
+        return Ok(false);
+    };
+    let proprio_x25519 = anel.device_x25519_pub();
+    let vencedora = cat
+        .listar_envelopes(Some(&proprio_x25519), Some(escopo), Some(1))?
+        .into_iter()
+        .find(|e| {
+            e.tipo_chave == TipoChave::Canal
+                && estado_vencedor.hashes_envelopes_vigentes.contains(&e.hash_blake3)
+        });
+    match vencedora {
+        Some(env) => {
+            let chave = abrir_envelope_chave(&anel.device_x25519_priv, &env)?;
+            let bytes = *chave.as_bytes();
+            let anterior = anel
+                .k_canal
+                .entry(cid.to_string())
+                .or_default()
+                .insert(1, bytes);
+            Ok(anterior != Some(bytes))
+        }
+        None => {
+            let mut mudou = false;
+            if let Some(mapa) = anel.k_canal.get_mut(cid) {
+                mudou = mapa.remove(&1).is_some();
+                if mapa.is_empty() {
+                    anel.k_canal.remove(cid);
+                }
+            }
+            Ok(mudou)
+        }
+    }
 }
 
 fn prox_versao(

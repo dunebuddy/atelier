@@ -4024,6 +4024,26 @@ fn aplicar_upsert_sync_arquivos(
         ),
     };
 
+    // 3b. Quarentena de terceiros (Fatia 4A): a procedência vem SEMPRE da autoria autenticada da op
+    //     (`op.autor`), nunca de campo do payload (que um par malicioso poderia forjar vazio).
+    //     Só nome/bit são avaliáveis aqui; a inspeção de conteúdo acontece na finalização do download.
+    let origem_op = crate::sync::quarentena::origem_dono_de_autor(&op.autor);
+    let dono_local = crate::sync::quarentena::ler_dono_local(conn)?;
+    let terceiro = crate::sync::quarentena::eh_de_terceiro(
+        origem_op.as_deref(),
+        dono_local.as_deref(),
+    );
+    let novo_estado_local = if apagado_em.is_none()
+        && terceiro
+        && novo_estado_local != "local"
+        && crate::sync::quarentena::classificar_arquivo_terceiro(caminho_rel, executavel != 0, None)
+            .is_some()
+    {
+        arquivos::ESTADO_QUARENTENA
+    } else {
+        novo_estado_local
+    };
+
     conn.execute(
         "INSERT INTO sync_arquivos \
          (arquivo_uuid, caminho_relativo, tamanho_bytes, sha256_total, chunks_json, executavel, \
@@ -4062,6 +4082,15 @@ fn aplicar_upsert_sync_arquivos(
             i64::from(novo_conflito_local_pendente),
         ],
     )?;
+
+    // Procedência persistida em `sync_meta` (sem migração): origem de outro dono fica registrada para a
+    // finalização do download; versão do próprio dono (ou op sem autoria humana) limpa a marca.
+    if apagado_em.is_none() {
+        let a_registrar = origem_op
+            .as_deref()
+            .filter(|o| dono_local.as_deref().is_none_or(|l| l.trim() != o.trim()));
+        crate::sync::quarentena::registrar_origem_arquivo(conn, uuid, a_registrar)?;
+    }
 
     let mut conflito_salvo = false;
     let acao = AcaoDiscoArquivoPendente {

@@ -394,6 +394,8 @@ fn sync_arq_de_bytes(
         staging_baixados: 0,
         caminho_local_efetivo: None,
         conflito_local_pendente: false,
+        origem_dono_id: None,
+        em_quarentena: false,
     }
 }
 

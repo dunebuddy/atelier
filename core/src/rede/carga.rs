@@ -474,6 +474,9 @@ pub struct ResultadoFinalizacaoStaging {
     pub backup_versao: Option<PathBuf>,
     pub tamanho_bytes: u64,
     pub total_chunks: u32,
+    /// `true` quando o arquivo (de terceiro, executável/script) foi retido em quarentena em vez de
+    /// ser movido para a bancada (Fatia 4A): `caminho_final_rel` não existe em disco.
+    pub em_quarentena: bool,
 }
 
 /// Finaliza atomicamente um arquivo concluído no staging para o disco da bancada (§7.3),
@@ -598,6 +601,44 @@ pub fn finalizar_arquivo_staging_com_modo_e_supressao(
                 "SHA-256 de dados.part ({sha_part}) diverge de sha256_total ({}); staging descartado",
                 arq.sha256_total
             )));
+        }
+    }
+
+    // 1b. Quarentena de executáveis/scripts de terceiros (Fatia 4A): decidida com o SHA-256 já validado,
+    //     ANTES de tocar na bancada (colisão de caixa, backup, `rename`) e antes de qualquer
+    //     `set_permissions`/`+x`. Arquivos do próprio dono (ou sem origem conhecida) seguem o fluxo normal.
+    let dono_local = crate::sync::quarentena::ler_dono_local(conn)?;
+    if crate::sync::quarentena::eh_de_terceiro(arq.origem_dono_id.as_deref(), dono_local.as_deref()) {
+        let cabecalho = if arq.tamanho_bytes == 0 {
+            Vec::new()
+        } else {
+            crate::sync::quarentena::ler_cabecalho(&part_logico, 16)
+                .map_err(|e| ErroRede::Io(format!("falha ao ler cabeçalho do staging: {e}")))?
+        };
+        if let Some(motivo) = crate::sync::quarentena::classificar_arquivo_terceiro(
+            &arq.caminho_relativo,
+            arq.executavel,
+            Some(&cabecalho),
+        ) {
+            let raiz = crate::sync::quarentena::raiz_quarentena_padrao(pasta_atelier);
+            crate::sync::quarentena::reter_em_quarentena(
+                &raiz,
+                arquivo_uuid,
+                &part_logico,
+                &arq.sha256_total,
+            )
+            .map_err(|e| ErroRede::Io(format!("falha ao reter em quarentena ({motivo}): {e}")))?;
+            let total_chunks = arq.chunks.len() as u32;
+            arquivos::marcar_quarentena(conn, arquivo_uuid, total_chunks)?;
+            limpar_staging_versao(pasta_atelier, bancada_id, arquivo_uuid, &arq.sha256_total);
+            return Ok(ResultadoFinalizacaoStaging {
+                caminho_final_rel: arq.caminho_relativo.clone(),
+                conflito_salvo: false,
+                backup_versao: None,
+                tamanho_bytes: arq.tamanho_bytes,
+                total_chunks,
+                em_quarentena: true,
+            });
         }
     }
 
@@ -836,6 +877,7 @@ pub fn finalizar_arquivo_staging_com_modo_e_supressao(
         backup_versao,
         tamanho_bytes: arq.tamanho_bytes,
         total_chunks,
+        em_quarentena: false,
     })
 }
 
@@ -1666,7 +1708,9 @@ mod testes {
             estado_local: "remoto".into(),
             staging_baixados: 0,
             caminho_local_efetivo: None,
-            conflito_local_pendente: false,
+        conflito_local_pendente: false,
+        origem_dono_id: None,
+        em_quarentena: false,
         }
     }
 

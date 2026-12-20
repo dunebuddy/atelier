@@ -24,6 +24,9 @@ pub const TAMANHO_CHUNK_PADRAO: usize = 512 * 1024;
 /// Pasta estritamente local para preservação de edições locais em conflito (`MOVE/DELETE/OVERWRITE vs. EDIT`).
 pub const PASTA_VERSOES_CONFLITO: &str = ".atelier-versoes";
 
+/// `estado_local` de arquivo de terceiro retido na quarentena (bytes fora da bancada; ver `sync::quarentena`).
+pub const ESTADO_QUARENTENA: &str = "quarentena";
+
 /// Pasta estritamente local de staging para montagem atômica de downloads P0/P2.
 pub const PASTA_STAGING_LOCAL: &str = ".atelier-staging";
 
@@ -59,6 +62,14 @@ pub struct SyncArquivo {
     /// `.atelier-versoes/` antes de ser sobrescrito na finalização do staging (estritamente local).
     #[serde(default)]
     pub conflito_local_pendente: bool,
+    /// `dono_id` de quem originou a versão atual do arquivo (derivado da autoria autenticada da op;
+    /// estritamente local, persistido em `sync_meta`). `None` = legado/próprio dono.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origem_dono_id: Option<String>,
+    /// `true` quando o arquivo está retido na quarentena (`estado_local = 'quarentena'`);
+    /// derivado do estado, nunca exportado como autoridade pela rede.
+    #[serde(default)]
+    pub em_quarentena: bool,
 }
 
 impl SyncArquivo {
@@ -991,6 +1002,7 @@ fn mapear_linha_sync_arquivo(r: &rusqlite::Row<'_>) -> rusqlite::Result<SyncArqu
     let chunks: Vec<ChunkInfo> = serde_json::from_str(&chunks_json).unwrap_or_default();
     let tamanho_raw: i64 = r.get(2)?;
     let staging_raw: i64 = r.get(12)?;
+    let estado_local: String = r.get(11)?;
     Ok(SyncArquivo {
         arquivo_uuid: r.get(0)?,
         caminho_relativo: r.get(1)?,
@@ -1003,10 +1015,12 @@ fn mapear_linha_sync_arquivo(r: &rusqlite::Row<'_>) -> rusqlite::Result<SyncArqu
         modificado_em: r.get(8)?,
         apagado_em: r.get(9)?,
         ultimo_sha256_sincronizado: r.get(10)?,
-        estado_local: r.get(11)?,
+        estado_local: estado_local.clone(),
         staging_baixados: staging_raw.max(0) as u32,
         caminho_local_efetivo: r.get(13)?,
         conflito_local_pendente: r.get::<_, i64>(14)? != 0,
+        origem_dono_id: r.get(15)?,
+        em_quarentena: estado_local == ESTADO_QUARENTENA,
     })
 }
 
@@ -1014,7 +1028,9 @@ const SQL_SELECT_SYNC_ARQUIVO: &str = "\
     SELECT arquivo_uuid, caminho_relativo, tamanho_bytes, sha256_total, chunks_json, \
            executavel, hlc, device_id, modificado_em, apagado_em, \
            ultimo_sha256_sincronizado, estado_local, staging_baixados, \
-           caminho_local_efetivo, conflito_local_pendente \
+           caminho_local_efetivo, conflito_local_pendente, \
+           (SELECT m.valor FROM sync_meta m \
+             WHERE m.chave = 'quarentena_origem:' || sync_arquivos.arquivo_uuid) \
     FROM sync_arquivos";
 
 /// Busca uma entrada de `sync_arquivos` pelo `arquivo_uuid` (incluindo apagadas).
@@ -1252,7 +1268,7 @@ pub fn atualizar_estado_local(
     staging_baixados: u32,
     ultimo_sha256_sincronizado: Option<&str>,
 ) -> Res<()> {
-    if !matches!(estado_local, "local" | "remoto" | "baixando") {
+    if !matches!(estado_local, "local" | "remoto" | "baixando" | ESTADO_QUARENTENA) {
         return Err(Erro::Invalido(format!(
             "estado_local inválido para sync_arquivos: '{estado_local}'"
         )));
@@ -1275,6 +1291,18 @@ pub fn atualizar_estado_local(
             )?;
         }
     }
+    Ok(())
+}
+
+/// Marca o arquivo como retido na quarentena (`estado_local = 'quarentena'`): os bytes ficam fora da
+/// bancada (ver `sync::quarentena`), não são servidos a outros pares nem lidos como "removidos" pelo watcher.
+pub fn marcar_quarentena(conn: &Connection, arquivo_uuid: &str, staging_baixados: u32) -> Res<()> {
+    conn.execute(
+        "UPDATE sync_arquivos \
+         SET estado_local = ?1, staging_baixados = ?2 \
+         WHERE arquivo_uuid = ?3",
+        params![ESTADO_QUARENTENA, staging_baixados as i64, arquivo_uuid],
+    )?;
     Ok(())
 }
 
@@ -1590,7 +1618,24 @@ pub fn executar_acao_disco_arquivo_pos_commit(
                     .as_deref()
                     .is_some_and(|u| u.eq_ignore_ascii_case(&sha_ant));
 
-            if limpo_para_mover {
+            // Quarentena (Fatia 4A): arquivo retido, ou de terceiro cujo novo nome/extensão/bit seria
+            // suspeito, nunca é movido/promovido para o destino — e portanto nunca ganha `+x`.
+            let bloqueia_por_quarentena = buscar_por_uuid(conn, &acao.arquivo_uuid)?
+                .is_some_and(|arq| {
+                    let dono_local = crate::sync::quarentena::ler_dono_local(conn).ok().flatten();
+                    arq.em_quarentena
+                        || crate::sync::quarentena::motivo_de_retencao(
+                            arq.origem_dono_id.as_deref(),
+                            dono_local.as_deref(),
+                            &acao.caminho_relativo,
+                            arq.executavel,
+                            None,
+                        )
+                        .is_some()
+                });
+            if bloqueia_por_quarentena {
+                marcar_quarentena(conn, &acao.arquivo_uuid, 0)?;
+            } else if limpo_para_mover {
                 let p_novo_seguro =
                     resolver_caminho_seguro_na_bancada(pasta_bancada, &acao.caminho_relativo)?;
                 let p_novo_longo = caminho_longo_disco(&p_novo_seguro);
@@ -1877,6 +1922,8 @@ mod testes {
             staging_baixados: 0,
             caminho_local_efetivo: None,
             conflito_local_pendente: false,
+            origem_dono_id: None,
+            em_quarentena: false,
         };
         let b = SyncArquivo {
             arquivo_uuid: "bbbbbbbb-2222-4222-8222-222222222222".into(),

@@ -1,0 +1,34 @@
+# Lido pelo BuildKit junto de librarian/Dockerfile (contexto = raiz do repositório).
+# Fora da imagem: tela, node, artefatos de build, dados e segredos locais.
+.git
+.github
+.githooks
+.agents
+.claude
+target
+**/target
+node_modules
+dist
+docs
+scripts
+src
+public
+index.html
+bun.lock
+package.json
+tsconfig*.json
+vite.config.ts
+install.sh
+modelos-ditado.json
+*.md
+!vendor/**/*.md
+**/*.db
+**/*.db-wal
+**/*.db-shm
+dados
+itens
+conversas
+exports
+anexos
+*.chave-atelier
+.env*

@@ -313,6 +313,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "atelier-librarian"
+version = "0.6.0"
+dependencies = [
+ "atelier-core",
+ "base64 0.22.1",
+ "blake3",
+ "ed25519-dalek",
+ "getrandom 0.2.17",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "toml 0.8.2",
+ "x25519-dalek",
+ "zeroize",
+ "zip 2.6.1",
+]
+
+[[package]]
 name = "atelier-mcp"
 version = "0.5.4"
 dependencies = [

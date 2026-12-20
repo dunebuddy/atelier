@@ -70,7 +70,7 @@ export function Chat({ visivel }: { visivel: boolean }) {
   const daBancada = useMemo(() => agentes.filter((a) => a.conversa != null && a.bancada.caminho === bancada), [agentes, bancada]);
   // no geral estão todos os da bancada, e quem já foi chamado lá
   const membros = useMemo(() => (!canal ? [] : canal.especie === "geral"
-    ? agentes.filter((a) => a.conversa != null && (a.bancada.caminho === bancada || canal.membros.includes(a.id)))
+    ? agentes.filter((a) => (a.conversa != null && a.bancada.caminho === bancada) || ((a.conversa != null || a.situacao === "remota") && canal.membros.includes(a.id)))
     : agentes.filter((a) => canal.membros.includes(a.id))), [agentes, bancada, canal]);
 
   const cabeLista = largura >= 640, cabeMembros = largura >= 980;

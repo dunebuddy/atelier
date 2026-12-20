@@ -36,7 +36,7 @@ export function Membros({ canal, membros, verAgente, convidar, fechar }: {
   const nomes = useNomes();
   // por nome: com a ordem de uso, a lista trocava de lugar a cada resposta
   const aqui = (geral ? membros.filter(conectado) : [...membros]).sort((a, b) => nomes.nome(a.id).localeCompare(nomes.nome(b.id)));
-  const fechadas = geral ? membros.filter((a) => a.situacao === "fechada" && !remoto(a)) : [];
+  const fechadas = geral ? membros.filter((a) => (a.situacao === "fechada" || a.situacao === "remota") && !remoto(a)) : [];
   const [quantas, setQuantas] = useState(0);
   return (
     <aside className="cv-lateral ch-membros" aria-label="Quem está aqui">

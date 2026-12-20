@@ -1,6 +1,6 @@
 // Como cada agente é mostrado e chamado, sem dúvida de quem é: o nome (papel, ou título da conversa) com a bancada do lado
 // e, se ainda assim dois ficarem iguais, o número da conversa. O que se guarda e o que vai ao núcleo é sempre o endereço.
-import type { Agente } from "./tipos";
+import type { Agente, CitacaoResolvida } from "./tipos";
 
 const simples = (s: string) => s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
 
@@ -20,23 +20,32 @@ function cauda(c: string, outros: string[]) {
 
 export class Nomes {
   private de = new Map<string, Nome>();
+  /** o agente de hoje de cada uuid: o endereço pode mudar de dono, o uuid não */
+  private uuids = new Map<string, string>();
   constructor(agentes: Agente[], readonly marca: string) {
     const bancadas = new Map(agentes.map((a) => [a.bancada.caminho, a.bancada.nome]));
     const pastas = new Map([...bancadas].map(([c, nome]) => {
       const iguais = [...bancadas].filter(([o, n]) => o !== c && simples(n) === simples(nome)).map(([o]) => o);
       return [c, iguais.length ? cauda(c, iguais) : ""];
     }));
-    const vivos = agentes.filter((a) => a.conversa != null);
+    // a remota (de uma bancada que não está aqui) também é chamada e citada pelo nome
+    const vivos = agentes.filter((a) => a.conversa != null || a.situacao === "remota");
     const nomes = new Map(vivos.map((a) => [a, (a.papel ?? a.titulo).normalize("NFC")]));
     const chave = (a: Agente) => `${a.bancada.caminho}\n${simples(nomes.get(a)!)}`;
     // duas vezes: alguém pode se chamar como o número deixaria outro ("Reforma #12")
     for (let vez = 0; vez < 2; vez++) {
       const quantos = new Map<string, number>();
       for (const a of vivos) quantos.set(chave(a), (quantos.get(chave(a)) ?? 0) + 1);
-      for (const a of vivos.filter((a) => quantos.get(chave(a))! > 1)) nomes.set(a, `${nomes.get(a)} #${a.conversa}`);
+      for (const a of vivos.filter((a) => quantos.get(chave(a))! > 1)) nomes.set(a, `${nomes.get(a)} #${numero(a)}`);
     }
+    for (const a of agentes) if (a.uuid) this.uuids.set(a.uuid, a.id);
     for (const a of agentes) this.de.set(a.id, { nome: nomes.get(a) ?? `${a.titulo} (apagada)`, bancada: a.bancada.nome, pasta: pastas.get(a.bancada.caminho)!, caminho: a.bancada.caminho });
   }
+  /** O agente que um endereço citado numa mensagem quer dizer hoje: pelo uuid que o núcleo gravou, e só depois pelo endereço. */
+  resolver = (endereco: string, citacoes?: CitacaoResolvida[]) => {
+    const uuid = citacoes?.find((c) => c.endereco === endereco)?.agente_uuid;
+    return (uuid && this.uuids.get(uuid)) || endereco;
+  };
   ver = (id: string): Nome => this.de.get(id) ?? { nome: id, bancada: "", pasta: "", caminho: "" };
   nome = (id: string) => this.ver(id).nome;
   bancada = (id: string) => { const n = this.ver(id); return n.pasta ? `${n.bancada} · ${n.pasta}` : n.bancada; };
@@ -47,30 +56,42 @@ export class Nomes {
 let ultimo: Nomes | null = null;
 /** Os nomes só mudam de objeto quando algum muda: a situação de um agente não redesenha as mensagens. */
 export function nomear(agentes: Agente[]): Nomes {
-  const marca = agentes.map((a) => [a.id, a.papel, a.titulo, a.bancada.nome, a.bancada.caminho].join("\t")).sort().join("\n");
+  const marca = agentes.map((a) => [a.id, a.uuid, a.conversa, a.situacao === "remota", a.papel, a.titulo, a.bancada.nome, a.bancada.caminho].join("\t")).sort().join("\n");
   return ultimo?.marca === marca ? ultimo : (ultimo = new Nomes(agentes, marca));
 }
 
 // ---------- mostrar ----------
 
-/** Um endereço citado (`casa/12`; `casa/12-2` é a segunda conversa que teve aquele número), fora de trecho de código. */
-const CITADO = /(```[\s\S]*?(?:```|$)|`[^`\n]*`)|@([a-z0-9-]+\/\d+(?:-(?:\d+|[0-9a-f]{4}))?)/g;
+/**
+ * Um endereço citado: `casa/12`; `casa/12-2` é a segunda conversa que teve aquele número; `casa/12-a1b2` leva o sufixo de uma
+ * colisão de sync; `casa/12-2-a1b2` os dois. O mesmo que `tamanho_do_endereco`, no núcleo.
+ */
+export const ENDERECO = "[a-z0-9-]+\\/\\d+(?:-(?:(?=\\d*[a-f])[0-9a-f]{4}(?![0-9a-f])|\\d+(?:-[0-9a-f]{4}(?![0-9A-Za-z]))?))?";
+/** Fora de trecho de código. */
+const CITADO = new RegExp(`(\`\`\`[\\s\\S]*?(?:\`\`\`|$)|\`[^\`\\n]*\`)|@(${ENDERECO})`, "g");
 
 const existe = (nomes: Nomes, id?: string) => !!id && nomes.nome(id) !== id;
 
+/** O número da conversa no endereço, para quem não tem conversa aqui (remota): `casa/12` → 12. */
+export const numero = (a: Agente) => a.conversa ?? a.id.split("/")[1];
+
 /** Para o markdown: cada endereço vira um link que abre a ficha do agente. `curto`: sem a bancada. */
-export function comLinks(texto: string, nomes: Nomes, curto: boolean) {
-  return texto.replace(CITADO, (tudo, _codigo, id?: string) => (existe(nomes, id)
-    ? `[@${`${nomes.nome(id!)}${curto ? "" : ` · ${nomes.bancada(id!)}`}`.replace(/[\\[\]*_`~<>|]/g, "\\$&")}](atelier://agente/${id})` : tudo));
+export function comLinks(texto: string, nomes: Nomes, curto: boolean, citacoes?: CitacaoResolvida[]) {
+  return texto.replace(CITADO, (tudo, _codigo, endereco?: string) => {
+    const id = endereco && nomes.resolver(endereco, citacoes);
+    return existe(nomes, id)
+    ? `[@${`${nomes.nome(id!)}${curto ? "" : ` · ${nomes.bancada(id!)}`}`.replace(/[\\[\]*_`~<>|]/g, "\\$&")}](atelier://agente/${id})` : tudo;
+  });
 }
 
 /** Uma frase curta em pedaços: texto, ou o endereço de um agente. */
-export function pedacos(texto: string, nomes: Nomes): { texto?: string; id?: string }[] {
+export function pedacos(texto: string, nomes: Nomes, citacoes?: CitacaoResolvida[]): { texto?: string; id?: string }[] {
   const l: { texto?: string; id?: string }[] = [];
   let de = 0;
   for (const m of texto.matchAll(CITADO)) {
-    if (!existe(nomes, m[2])) continue;
-    l.push({ texto: texto.slice(de, m.index) }, { id: m[2] });
+    const id = m[2] && nomes.resolver(m[2], citacoes);
+    if (!existe(nomes, id)) continue;
+    l.push({ texto: texto.slice(de, m.index) }, { id });
     de = m.index + m[0].length;
   }
   return [...l, { texto: texto.slice(de) }];
@@ -101,7 +122,7 @@ export function ler(texto: string, escolhidos: Record<string, string>, daqui: Ag
   const bate = (resto: string, nome: string) => simples(resto.slice(0, nome.length)) === simples(nome) && !/^[\p{L}\p{N}_/]/u.test(resto.slice(nome.length));
   /** os agentes com o nome mais comprido que está escrito ali, na bancada que vier entre parênteses */
   const servem = (l: Agente[], resto: string) => {
-    const formas = l.flatMap((a) => [a.papel, a.titulo, nomes.nome(a.id), nomes.rotulo(a.id), a.id].filter((f) => !!f).map((f) => ({ a, f: f!.normalize("NFC") }))).filter(({ f }) => bate(resto, f));
+    const formas = l.flatMap((a) => [a.papel, a.titulo, nomes.nome(a.id), nomes.rotulo(a.id), a.id, a.apelido_local].filter((f) => !!f).map((f) => ({ a, f: f!.normalize("NFC") }))).filter(({ f }) => bate(resto, f));
     const maior = Math.max(0, ...formas.map(({ f }) => f.length));
     const bancada = /^ \(([^)\n]+)\)/.exec(resto.slice(maior));
     const diz = bancada && todos.some((a) => bate(bancada[1], a.bancada.nome));
@@ -141,5 +162,5 @@ export function ler(texto: string, escolhidos: Record<string, string>, daqui: Ag
 /** O texto que entra na caixa quando um agente é escolhido. Nunca igual ao de outro escolhido antes. */
 export function rotuloPara(a: Agente, nomes: Nomes, escolhidos: Record<string, string>) {
   const r = nomes.rotulo(a.id);
-  return (escolhidos[r] ?? a.id) === a.id ? r : `${nomes.nome(a.id)} #${a.conversa} (${nomes.bancada(a.id)})`;
+  return (escolhidos[r] ?? a.id) === a.id ? r : `${nomes.nome(a.id)} #${numero(a)} (${nomes.bancada(a.id)})`;
 }

@@ -59,10 +59,7 @@ pub const CAPACIDADES_SERVIDOR: [&str; 7] = [
     "permissao_p256_v2",
 ];
 
-/// Tamanho do chunk de uma transferência de arquivo do Companion (512 KiB).
-pub const TAMANHO_CHUNK_COMPANION: u64 = 512 * 1024;
-/// Teto de um arquivo servido ao Companion (64 MiB).
-pub const MAX_BYTES_ARQUIVO_COMPANION: u64 = 64 * 1024 * 1024;
+pub use super::{MAX_BYTES_ARQUIVO_COMPANION, TAMANHO_CHUNK_COMPANION};
 /// Até este tamanho o `conversa_arquivo_abrir_resp` já leva o conteúdo (`conteudo`/`dados_b64`).
 pub const LIMITE_INLINE_BYTES: u64 = 64 * 1024;
 /// Validade de uma sessão de transferência.
@@ -2024,6 +2021,11 @@ impl RedeGerente {
         let visiveis = self.bancadas_visiveis(&bancs);
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier).map_err(erro_interno)?;
         let vigencia_ate = self.vigencia_do_par(&par_pub);
+        let (cfg, _) = self.estado_cfg_atual();
+        let tema_ativo = cfg.read().ok().and_then(|cfg| {
+            let tema = cfg.preferencias.tema.trim();
+            (!tema.is_empty()).then(|| tema.to_owned())
+        });
         Ok(MensagemRpc::CompanionHelloResp {
             ok: true,
             mandatario_device_id: dev.device_id,
@@ -2035,6 +2037,7 @@ impl RedeGerente {
             erro: None,
             versao: VERSAO_PROTOCOLO_COMPANION,
             capacidades: CAPACIDADES_SERVIDOR.iter().map(|c| c.to_string()).collect(),
+            tema_ativo,
         })
     }
 
@@ -2589,6 +2592,7 @@ impl RedeGerente {
                         erro: Some(e.texto()),
                         versao: 0,
                         capacidades: Vec::new(),
+                        tema_ativo: None,
                     }
                 })
             }

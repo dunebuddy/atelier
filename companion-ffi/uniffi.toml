@@ -1,0 +1,5 @@
+[bindings.kotlin]
+package_name = "br.com.atelier.companion.ffi"
+cdylib_name = "atelier_companion_ffi"
+# Usa o cleaner do JNA em todas as APIs Android suportadas pelo Companion.
+disable_java_cleaner = true

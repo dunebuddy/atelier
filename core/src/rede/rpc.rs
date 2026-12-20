@@ -221,6 +221,8 @@ pub enum MensagemRpc {
         versao: u32,
         #[serde(default)]
         capacidades: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tema_ativo: Option<String>,
     },
     ConversaListarReq {
         request_uuid: String,

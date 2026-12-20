@@ -578,27 +578,19 @@ impl EstadoConfianca {
         }
 
         let mut revogados_cascata = Vec::new();
-        let chaves: Vec<[u8; 32]> = self.dispositivos.keys().copied().collect();
-        for dev_pub in chaves {
-            if self.revogados.contains(&dev_pub) {
-                continue;
-            }
-            let status_atual = self.dispositivos[&dev_pub].status;
-            if status_atual == EstadoDispositivo::Aposentado
-                || status_atual == EstadoDispositivo::Suspenso
+        for (&dev_pub, reg) in &mut self.dispositivos {
+            if self.revogados.contains(&dev_pub)
+                || matches!(reg.status, EstadoDispositivo::Aposentado | EstadoDispositivo::Suspenso)
             {
                 continue;
             }
             if !alcancaveis.contains(&dev_pub) {
-                let eh_admin = {
-                    let reg = self.dispositivos.get_mut(&dev_pub).unwrap();
-                    reg.status = EstadoDispositivo::Revogado;
-                    if reg.revogado_em.is_none() {
-                        reg.revogado_em = revogado_em;
-                    }
-                    reg.papel == PapelDispositivo::Par
-                        && reg.capacidades.iter().any(|c| c == "admin")
-                };
+                reg.status = EstadoDispositivo::Revogado;
+                if reg.revogado_em.is_none() {
+                    reg.revogado_em = revogado_em;
+                }
+                let eh_admin = reg.papel == PapelDispositivo::Par
+                    && reg.capacidades.iter().any(|c| c == "admin");
                 self.revogados.insert(dev_pub);
                 if causado_por_admin && eh_admin {
                     self.admins_revogados_por_admin.insert(dev_pub);
@@ -607,17 +599,14 @@ impl EstadoConfianca {
             } else if let Some(pais) = self.endossantes.get(&dev_pub) {
                 // Se o `delegado_por` original foi revogado mas há outro endossante vivo,
                 // atualiza o metadado informativo `delegado_por` para um endossante vivo.
-                if let Some(vivo) = pais.iter().find(|p| alcancaveis.contains(*p))
-                    && let Some(reg) = self.dispositivos.get_mut(&dev_pub)
-                {
-                    let hex_vivo = hex_chave(vivo);
+                if let Some(vivo) = pais.iter().find(|p| alcancaveis.contains(*p)) {
                     let precisa_trocar = reg
                         .delegado_por
                         .as_deref()
                         .and_then(parse_hex_chave)
                         .is_none_or(|orig| !alcancaveis.contains(&orig));
                     if precisa_trocar {
-                        reg.delegado_por = Some(hex_vivo);
+                        reg.delegado_por = Some(hex_chave(vivo));
                     }
                 }
             }
@@ -1671,7 +1660,7 @@ pub fn mesclar_cadeias(
     })
 }
 
-pub(crate) fn parsear_criado_em_unix(criado_em: &str) -> Option<i64> {
+pub fn parsear_criado_em_unix(criado_em: &str) -> Option<i64> {
     let limpo = criado_em.trim();
     if limpo.is_empty() {
         return None;
@@ -1812,7 +1801,7 @@ pub fn validar_cobertura_rotacao_canais(
     }
 }
 
-pub(crate) fn hex_chave(chave: &[u8; 32]) -> String {
+pub fn hex_chave(chave: &[u8; 32]) -> String {
     let mut s = String::with_capacity(64);
     for b in chave {
         use std::fmt::Write as _;

@@ -1,0 +1,38 @@
+[package]
+name = "atelier-rede-protocolo"
+version = "0.6.0"
+edition = "2024"
+
+[features]
+# Conversão de erros usada pelo catálogo desktop. Ausente no transporte Android.
+sqlite = ["dep:rusqlite"]
+# BLAKE3 sem código nativo adicional no Android.
+blake3-puro = ["blake3/pure"]
+
+[dependencies]
+base64 = "0.22"
+blake3 = "1"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["rand_core", "zeroize"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+getrandom = "0.2"
+hkdf = "0.12"
+hmac = "0.12"
+if-addrs = "0.13"
+qrcode = { version = "0.14", default-features = false }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "crypto"] }
+rusqlite = { version = "0.32", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+spake2 = "0.4"
+tokio = { version = "1", features = ["rt", "macros", "net", "sync", "time", "io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread"] }

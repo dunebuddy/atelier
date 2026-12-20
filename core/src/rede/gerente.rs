@@ -1123,7 +1123,7 @@ impl RedeGerente {
         }
     }
 
-    fn estado_cfg_atual(&self) -> (Arc<RwLock<Config>>, PathBuf) {
+    pub(super) fn estado_cfg_atual(&self) -> (Arc<RwLock<Config>>, PathBuf) {
         self.estado_cfg
             .read()
             .unwrap_or_else(|e| e.into_inner())

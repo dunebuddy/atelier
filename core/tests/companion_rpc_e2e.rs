@@ -467,6 +467,7 @@ fn assinar_v2(
 #[tokio::test]
 async fn e2e_1_hello_negocia_e_p1_de_dados_e_chunk_generico_bloqueados() {
     let mut c = montar("e1", true).await;
+    c.no_a.cfg.write().unwrap().preferencias.tema = "gruvbox-escuro".into();
     let bid = c.bid.clone();
     let dev_id = c.dev_a.device_id.clone();
 
@@ -481,6 +482,7 @@ async fn e2e_1_hello_negocia_e_p1_de_dados_e_chunk_generico_bloqueados() {
     // o hello do app não leva `request_uuid` no contrato Kotlin; a resposta também não precisa dele
     assert_eq!(r["ok"], json!(true), "{r}");
     assert_eq!(r["versao"], json!(1));
+    assert_eq!(r["tema_ativo"], json!("gruvbox-escuro"));
     assert_eq!(r["mandatario_device_id"], json!(dev_id));
     let caps: Vec<&str> = r["capacidades"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     assert_eq!(caps, CAPACIDADES_SERVIDOR.to_vec());
@@ -1467,9 +1469,15 @@ fn e2e_8_fixtures_literais_do_quadros_rpc_kotlin() {
         erro: None,
         versao: 1,
         capacidades: CAPACIDADES_SERVIDOR.iter().map(|s| s.to_string()).collect(),
+        tema_ativo: None,
     })
     .unwrap();
     assert_eq!(hello_resp["tipo"], json!("companion_hello_resp"));
+    assert!(hello_resp.get("tema_ativo").is_none());
+    assert!(matches!(
+        serde_json::from_value::<MensagemRpc>(hello_resp.clone()).unwrap(),
+        MensagemRpc::CompanionHelloResp { tema_ativo: None, .. }
+    ));
     for k in ["ok", "mandatario_device_id", "mandatario_nome", "rota", "vigencia_ate", "bancadas_autorizadas", "servidor_unix"] {
         assert!(!hello_resp[k].is_null(), "faltou {k}");
     }

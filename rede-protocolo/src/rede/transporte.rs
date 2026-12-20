@@ -1441,7 +1441,7 @@ pub async fn executar_loop_heartbeat<S: AsyncRead + AsyncWrite + Send + 'static>
     resultado
 }
 
-pub(crate) fn igual_tempo_constante(a: &[u8], b: &[u8]) -> bool {
+pub fn igual_tempo_constante(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -1452,7 +1452,7 @@ pub(crate) fn igual_tempo_constante(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-pub(crate) fn hex_minusculo(bytes: &[u8]) -> String {
+pub fn hex_minusculo(bytes: &[u8]) -> String {
     const TAB: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -1462,7 +1462,7 @@ pub(crate) fn hex_minusculo(bytes: &[u8]) -> String {
     out
 }
 
-pub(crate) fn decodificar_hex(s: &str) -> ResRede<Vec<u8>> {
+pub fn decodificar_hex(s: &str) -> ResRede<Vec<u8>> {
     if !s.len().is_multiple_of(2) {
         return Err(ErroRede::FormatoInvalido(
             "string hexadecimal com comprimento ímpar".into(),

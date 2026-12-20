@@ -566,7 +566,7 @@ pub fn criar_envelope_chave(
         destinatario_pub: *destinatario_pub,
         ciphertext,
         hash_blake3,
-        criado_em: crate::db::agora(),
+        criado_em: chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
     })
 }
 
@@ -611,7 +611,7 @@ pub fn abrir_envelope_chave(
     Ok(ChaveSimetrica::de_bytes(chave))
 }
 
-pub(crate) fn comparar_tempo_constante(a: &[u8], b: &[u8]) -> bool {
+pub fn comparar_tempo_constante(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

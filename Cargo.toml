@@ -1,5 +1,5 @@
 [workspace]
-members = ["src-tauri", "core", "mcp"]
+members = ["src-tauri", "core", "mcp", "rede-protocolo", "companion-ffi"]
 resolver = "3"
 
 [profile.release]

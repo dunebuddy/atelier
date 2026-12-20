@@ -52,24 +52,13 @@ impl fmt::Display for ErroRede {
 
 impl std::error::Error for ErroRede {}
 
-impl From<ErroRede> for crate::db::Erro {
-    fn from(e: ErroRede) -> Self {
-        crate::db::Erro::Invalido(e.to_string())
-    }
-}
-
-impl From<crate::db::Erro> for ErroRede {
-    fn from(e: crate::db::Erro) -> Self {
-        ErroRede::Banco(e.to_string())
-    }
-}
-
 impl From<std::io::Error> for ErroRede {
     fn from(e: std::io::Error) -> Self {
         ErroRede::Io(e.to_string())
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl From<rusqlite::Error> for ErroRede {
     fn from(e: rusqlite::Error) -> Self {
         ErroRede::Banco(e.to_string())
@@ -297,7 +286,7 @@ pub struct EnvelopeChave {
 
 /// Serialização JSON compacta em Base64 padrão para blobs `Vec<u8>` (evita inchaço de arrays JSON `[12, 234, ...]`),
 /// aceitando na desserialização tanto string Base64 quanto array legado de inteiros.
-pub(crate) mod serde_bytes_b64 {
+pub mod serde_bytes_b64 {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     use serde::de::{self, SeqAccess, Visitor};
@@ -534,12 +523,6 @@ mod testes {
         assert!(!reg.aceita_worker);
         assert_eq!(reg.max_slots, 0);
         assert_eq!(reg.estado_worker, EstadoWorker::Desligado);
-    }
-
-    #[test]
-    fn erro_rede_converte_para_db_erro() {
-        let e: crate::db::Erro = ErroRede::VigenciaInvalida("expirado".into()).into();
-        assert!(e.to_string().contains("expirado"));
     }
 
     #[test]

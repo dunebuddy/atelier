@@ -1,6 +1,6 @@
 //! O que o agente lê quando é chamado: quem falou vem do núcleo, nunca do texto.
 
-use super::{banco::{self, Agente, Canal, MUITAS}, chamar::{Licenca, CALADO}};
+use super::{banco::{self, Agente, Canal, MUITAS}, chamar::{self, licenca_do_chamado, Licenca, CALADO}, sync};
 use crate::db::{self, Res};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -36,6 +36,8 @@ pub struct Entrega {
     pub respostas: Vec<i64>,
     /// o que quem o chamou podia fazer. None: foi o Paulo
     pub licenca: Option<Licenca>,
+    /// veio de outro computador: tem teto de licença, nunca YOLO, e não reaproveita aprovação automática
+    pub remota: bool,
     pub texto: String,
     /// o cartão que aparece na conversa dele
     pub evento: Value,
@@ -80,6 +82,7 @@ struct Motivo {
     canal: i64,
     destino: Option<i64>,
     licenca: Option<Licenca>,
+    remota: bool,
     /// os chamados e as mensagens deles, ou das respostas que houve
     chamados: Vec<i64>,
     mensagens: Vec<i64>,
@@ -95,17 +98,29 @@ struct Chamado {
     agente: i64,
     estado: String,
     devolve: Option<i64>,
+    /// a que vale no turno: a de quem chamou e, vindo de outro computador, o teto gravado (a menor)
     licenca: Option<Licenca>,
+    /// chamado por um agente (ou de outro computador): não é a fala do Paulo
+    de_agente: bool,
+    remota: bool,
+    /// o computador que o executa; vazio: este
+    executor: String,
     resposta: Option<i64>,
     terminou_em: Option<String>,
 }
 
 fn chamados(c: &Connection, onde: &str, agente: i64) -> Res<Vec<Chamado>> {
-    Ok(c.prepare(&format!("SELECT h.id, h.mensagem, m.canal, h.agente, h.estado, h.devolve, h.licenca, h.resposta, h.terminou_em FROM chamados h JOIN mensagens m ON m.id = h.mensagem WHERE {onde} ORDER BY h.id"))?
-        .query_map([agente], |r| Ok(Chamado {
-            id: r.get(0)?, mensagem: r.get(1)?, canal: r.get(2)?, agente: r.get(3)?, estado: r.get(4)?, devolve: r.get(5)?,
-            licenca: r.get::<_, Option<String>>(6)?.map(|l| Licenca::de(&l)), resposta: r.get(7)?, terminou_em: r.get(8)?,
-        }))?.collect::<Result<_, _>>()?)
+    Ok(c.prepare(&format!("SELECT h.id, h.mensagem, m.canal, h.agente, h.estado, h.devolve, h.licenca, h.resposta, h.terminou_em, h.executor_device_id, h.licenca_teto, h.origem_remota FROM chamados h JOIN mensagens m ON m.id = h.mensagem WHERE {onde} ORDER BY h.id"))?
+        .query_map([agente], |r| {
+            let (dele, remota): (Option<Licenca>, bool) = (r.get::<_, Option<String>>(6)?.map(|l| Licenca::de(&l)), r.get::<_, i64>(11)? != 0);
+            // o que veio de outro computador leva o teto: ele nunca é mais que `pede`, e o que vier vazio ou estranho também é
+            let teto = licenca_do_chamado(&r.get::<_, String>(10)?, remota);
+            Ok(Chamado {
+                id: r.get(0)?, mensagem: r.get(1)?, canal: r.get(2)?, agente: r.get(3)?, estado: r.get(4)?, devolve: r.get(5)?,
+                licenca: [dele, teto].into_iter().flatten().min(), de_agente: dele.is_some() || remota, remota, executor: r.get(9)?,
+                resposta: r.get(7)?, terminou_em: r.get(8)?,
+            })
+        })?.collect::<Result<_, _>>()?)
 }
 
 /// As respostas que chegaram ao que este agente perguntou: uma vez só, quando todos os chamados da mensagem acabaram, ou
@@ -123,7 +138,7 @@ fn respostas(c: &Connection, eu: &Agente, preso: &impl Fn(i64, i64) -> Res<bool>
         if !na_hora || !grupo.iter().any(|h| acabou(&h)) || preso(canal, i64::MAX)? || destino.is_some_and(|d| preso(d, i64::MAX).unwrap_or(true)) {
             continue;
         }
-        let m = achado.get_or_insert_with(|| Motivo { canal, destino, licenca: grupo[0].licenca, chamados: vec![], mensagens: vec![], sem_resposta: vec![], chegou: true });
+        let m = achado.get_or_insert_with(|| Motivo { canal, destino, licenca: grupo[0].licenca, remota: false, chamados: vec![], mensagens: vec![], sem_resposta: vec![], chegou: true });
         if (m.canal, m.destino) != (canal, destino) {
             continue;
         }
@@ -146,16 +161,21 @@ fn respostas(c: &Connection, eu: &Agente, preso: &impl Fn(i64, i64) -> Res<bool>
 }
 
 /// O próximo chamado da fila, com os outros do mesmo canal.
-fn da_fila(c: &Connection, eu: &Agente, so_yolo: bool, preso: &impl Fn(i64, i64) -> Res<bool>) -> Res<Option<Motivo>> {
+fn da_fila(c: &Connection, eu: &Agente, local: &str, so_yolo: bool, preso: &impl Fn(i64, i64) -> Res<bool>) -> Res<Option<Motivo>> {
     let mut achado: Option<Motivo> = None;
     for h in chamados(c, "h.agente = ? AND h.estado = 'fila'", eu.id)? {
-        if preso(h.canal, if h.licenca.is_none() { h.mensagem } else { i64::MAX })? || so_yolo && h.licenca.is_some_and(|l| l != Licenca::Yolo) {
+        // o que outro computador executa não é daqui: não se rouba, e fica como está
+        if !h.executor.is_empty() && h.executor != local {
             continue;
         }
-        let m = achado.get_or_insert_with(|| Motivo { canal: h.canal, destino: Some(h.canal), licenca: h.licenca, chamados: vec![], mensagens: vec![], sem_resposta: vec![], chegou: false });
+        if preso(h.canal, if h.de_agente { i64::MAX } else { h.mensagem })? || so_yolo && h.licenca.is_some_and(|l| l != Licenca::Yolo) {
+            continue;
+        }
+        let m = achado.get_or_insert_with(|| Motivo { canal: h.canal, destino: Some(h.canal), licenca: h.licenca, remota: h.remota, chamados: vec![], mensagens: vec![], sem_resposta: vec![], chegou: false });
         if m.canal == h.canal {
             // com o Paulo entre quem chamou, vale mesmo assim a menor: o turno atende a todos
             m.licenca = [m.licenca, h.licenca].into_iter().flatten().min();
+            m.remota |= h.remota;
             m.chamados.push(h.id);
             m.mensagens.push(h.mensagem);
         }
@@ -167,11 +187,16 @@ fn da_fila(c: &Connection, eu: &Agente, so_yolo: bool, preso: &impl Fn(i64, i64)
 /// coisa. `so_yolo`: o que pede menos permissão espera.
 pub fn proxima(c: &Connection, bancada: &str, conversa: i64, nascida: &str, sessao: Option<&str>, pergunta: bool, so_yolo: bool) -> Res<Option<Entrega>> {
     let Some(eu) = banco::da_conversa(c, bancada, conversa)?.filter(|a| a.nascida == nascida) else { return Ok(None) };
+    // sob o Bastão de outro computador, esta conversa não lê nem tira nada da fila: nada vira `lendo`, e nada falha por isso
+    let local = sync::device_local(c)?.device_id;
+    if chamar::dono_do_bastao(bancada, conversa).is_some_and(|(dono, _)| !chamar::bastao_e_daqui(&dono, &local)) {
+        return Ok(None);
+    }
     // um canal que espera o Paulo segura todos, menos quem ele chamou depois do pedido de ajuda
     let preso = |canal: i64, mensagem: i64| -> Res<bool> { Ok(banco::ajudas(c, canal)?.first().is_some_and(|a| mensagem == i64::MAX || mensagem < a.0)) };
     let m = match respostas(c, &eu, &preso)?.filter(|m| !so_yolo || m.licenca.is_none_or(|l| l == Licenca::Yolo)) {
         Some(m) => m,
-        None => match da_fila(c, &eu, so_yolo, &preso)? { Some(m) => m, None => return Ok(None) },
+        None => match da_fila(c, &eu, &local, so_yolo, &preso)? { Some(m) => m, None => return Ok(None) },
     };
     let em = |l: &[i64]| l.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
     if m.chegou {
@@ -195,7 +220,7 @@ pub fn proxima(c: &Connection, bancada: &str, conversa: i64, nascida: &str, sess
     // o que o Paulo respondeu a um pedido de ajuda meu
     let ajuda: Option<String> = c.prepare(&format!("SELECT texto FROM mensagens WHERE especie = 'ajuda' AND autor = {} AND resposta IN ({}) ORDER BY id DESC LIMIT 1", eu.id, em(&m.mensagens)))?
         .query_map([], |r| r.get(0))?.next().transpose()?;
-    let de_agente = m.chegou || m.licenca.is_some();
+    let de_agente = m.chegou || m.licenca.is_some() || m.remota;
     let lembrete = (de_agente && k.vezes / MUITAS > k.vezes_lembradas / MUITAS).then_some(k.vezes / MUITAS * MUITAS);
     if lembrete.is_some() {
         c.execute("UPDATE canais SET vezes_lembradas = vezes WHERE id = ?", [canal])?;
@@ -223,10 +248,13 @@ pub fn proxima(c: &Connection, bancada: &str, conversa: i64, nascida: &str, sess
     let nomes: Vec<Value> = nomes.iter().map(|a| json!({ "id": a.endereco, "nome": a.rotulo(), "bancada": banco::nome_da_bancada(&a.bancada) })).collect();
     let dito = ditas.iter().map(|f| f.texto.as_str()).collect::<Vec<_>>().join("\n\n");
     let mensagem = match m.mensagens.first() { Some(x) => *x, None => ate };
+    // o cartão leva os uuids: o número só vale nesta máquina, e o "Abrir o canal" tem de achar o canal em qualquer uma
+    let uuid_de = |tabela: &str, id: i64| c.query_row(&format!("SELECT uuid FROM {tabela} WHERE id = ?"), [id], |r| r.get::<_, String>(0)).unwrap_or_default();
+    let (canal_uuid, mensagem_uuid) = (uuid_de("canais", canal), uuid_de("mensagens", mensagem));
     Ok(Some(Entrega {
-        canal, destino: m.destino, agente: eu.id, licenca: m.licenca, texto,
+        canal, destino: m.destino, agente: eu.id, licenca: m.licenca, remota: m.remota, texto,
         evento: json!({
-            "tipo": "chamado", "canal": canal, "nome": k.titulo(), "de": quem, "mensagem": mensagem, "chegou": m.chegou, "destino": m.destino,
+            "tipo": "chamado", "canal": canal, "canal_uuid": canal_uuid, "mensagem_uuid": mensagem_uuid, "nome": k.titulo(), "de": quem, "mensagem": mensagem, "chegou": m.chegou, "destino": m.destino,
             "texto": if dito.is_empty() { sem_resposta.trim() } else { &dito }, "citados": nomes,
         }),
         visto: ate,

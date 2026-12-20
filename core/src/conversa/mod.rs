@@ -1212,6 +1212,7 @@ impl Ator {
             || nova_linha.mandatario_geracao > ant_gen;
 
         if bastao_mudou {
+            chat::rotas::dominio::assumiu_bastao_arvore(&self.bancada, &[self.id], &nova_linha.mandatario_device_id, nova_linha.mandatario_geracao.max(0) as u64, false);
             self.encerrar_agente();
             self.turno = None;
             self.corrente = None;
@@ -1476,6 +1477,8 @@ impl Ator {
         )
         .map_err(|e| format!("falha ao gravar nova geração do Bastão: {e}"))?;
 
+        // os chamados do chat que esperavam na fila vão com o Bastão
+        chat::rotas::dominio::assumiu_bastao_arvore(&self.bancada, &afetados, &novo_dev, nova_geracao.max(0) as u64, false);
         // Recarrega quadro local e notifica demais atores vivos da árvore
         self.aplicar_sync_remoto();
         let outros: Vec<i64> = afetados.into_iter().filter(|&cid| cid != self.id).collect();
@@ -2691,6 +2694,18 @@ impl Ator {
         if self.planejar_aplicado != Some(quer) {
             match self.aplicar_planejar(quer).await {
                 Ok(()) => self.planejar_aplicado = Some(quer),
+                Err(e) if self.exige_planeja() => {
+                    // o chamado de outro computador só roda planejando: sem o modo, nada é executado
+                    self.enviado_em = None;
+                    self.q(|q| q.trabalhando = false);
+                    self.aviso(&format!("Chamado de outro computador abortado: não consegui ligar o modo Planejar ({e})"), "aviso");
+                    self.meta();
+                    self.mandar(json!({ "op": "fim", "motivo": "erro" }));
+                    self.gravar();
+                    self.entregar = Some("falhou");
+                    self.tentar_entregar();
+                    return;
+                }
                 Err(e) => { self.aviso(&format!("Não consegui {} o modo Planejar: {e}", if quer { "ligar" } else { "desligar" }), "aviso"); }
             }
         }
@@ -2974,7 +2989,8 @@ impl Ator {
                     let tc = &params["toolCall"];
                     let cmd_pedido = self.comando_pedido(tc);
                     let cmd_chave = comando_canonico_permissao(cmd_pedido.as_deref(), tc["title"].as_str());
-                    let aprovado_no_escopo = cmd_chave
+                    // um turno chamado de outro computador não reaproveita o "sempre permitir" daqui
+                    let aprovado_no_escopo = !self.turno_remoto() && cmd_chave
                         .as_deref()
                         .is_some_and(|k| permissao_local_permitida_no_escopo(&self.escopo_permissao_deste_ator(), k));
                     let sozinho = self.com_yolo()

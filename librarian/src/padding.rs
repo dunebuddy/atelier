@@ -42,6 +42,20 @@ pub fn tamanho_da_faixa(tamanho_real: usize) -> usize {
     precisa.div_ceil(PASSO_FAIXA_GRANDE).saturating_mul(PASSO_FAIXA_GRANDE)
 }
 
+/// Variante `u64` de [`tamanho_da_faixa`] (segura para arquivos grandes como `aposentados/*.zip`
+/// mesmo em arquiteturas de 32 bits).
+pub fn tamanho_da_faixa_u64(tamanho_real: u64) -> u64 {
+    let precisa = tamanho_real.saturating_add(PREFIXO as u64);
+    for faixa in FAIXAS {
+        let f = faixa as u64;
+        if precisa <= f {
+            return f;
+        }
+    }
+    let passo = PASSO_FAIXA_GRANDE as u64;
+    precisa.div_ceil(passo).saturating_mul(passo)
+}
+
 /// Aplica o padding determinístico: o resultado tem sempre o tamanho de uma faixa.
 pub fn aplicar_padding_faixa(dados: &[u8]) -> Vec<u8> {
     let total = tamanho_da_faixa(dados.len());
@@ -60,11 +74,18 @@ pub fn remover_padding_faixa(blob: &[u8]) -> ResRede<Vec<u8>> {
             blob.len()
         )));
     }
+    let cab = blob
+        .get(..PREFIXO)
+        .ok_or_else(|| ErroRede::FormatoInvalido("blob com padding menor que o prefixo".into()))?;
     let mut prefixo = [0u8; PREFIXO];
-    prefixo.copy_from_slice(&blob[..PREFIXO]);
+    prefixo.copy_from_slice(cab);
     let real = usize::try_from(u64::from_le_bytes(prefixo))
         .map_err(|_| ErroRede::FormatoInvalido("comprimento real do blob não cabe em usize".into()))?;
-    if real > blob.len() - PREFIXO {
+    let disponivel = blob
+        .len()
+        .checked_sub(PREFIXO)
+        .ok_or_else(|| ErroRede::FormatoInvalido("blob com padding inválido".into()))?;
+    if real > disponivel {
         return Err(ErroRede::FormatoInvalido(
             "comprimento real maior que o blob com padding".into(),
         ));
@@ -74,12 +95,21 @@ pub fn remover_padding_faixa(blob: &[u8]) -> ResRede<Vec<u8>> {
             "tamanho do blob não corresponde a uma faixa válida".into(),
         ));
     }
-    if blob[PREFIXO + real..].iter().any(|&b| b != 0) {
+    let fim = PREFIXO
+        .checked_add(real)
+        .ok_or_else(|| ErroRede::FormatoInvalido("overflow no comprimento do blob com padding".into()))?;
+    let cauda = blob
+        .get(fim..)
+        .ok_or_else(|| ErroRede::FormatoInvalido("faixa de padding fora dos limites".into()))?;
+    if cauda.iter().any(|&b| b != 0) {
         return Err(ErroRede::FormatoInvalido(
             "bytes de padding não são zero (blob adulterado)".into(),
         ));
     }
-    Ok(blob[PREFIXO..PREFIXO + real].to_vec())
+    let conteudo = blob
+        .get(PREFIXO..fim)
+        .ok_or_else(|| ErroRede::FormatoInvalido("conteúdo fora dos limites".into()))?;
+    Ok(conteudo.to_vec())
 }
 
 #[cfg(test)]

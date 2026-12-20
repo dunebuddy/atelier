@@ -11,6 +11,7 @@
 //! | `ATELIER_LIBRARIAN_SLOTS` | `16` | slots de E/S concorrentes (escalonador) |
 //! | `ATELIER_LIBRARIAN_NOME` | `librarian` | nome mostrado ao parear |
 //! | `ATELIER_LIBRARIAN_DONOS` | — | lista (vírgula) de `dono_id`s; liga o modo multiusuário |
+//! | `ATELIER_LIBRARIAN_COTA_BYTES` | `107374182400` (100 GiB) | cota máxima em bytes por dono |
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -27,6 +28,8 @@ pub const PORTA_PADRAO_LIBRARIAN: u16 = 7479;
 pub const SLOTS_PADRAO: usize = 16;
 /// Teto de slots aceito.
 pub const SLOTS_MAXIMO: usize = 1024;
+/// Cota padrão por dono (100 GiB).
+pub const COTA_PADRAO_BYTES_POR_DONO: u64 = 100 * 1024 * 1024 * 1024;
 
 /// Um `dono_id` permitido (modo multiusuário) e a porta do seu endpoint mTLS.
 ///
@@ -46,6 +49,8 @@ pub struct ConfigLibrarian {
     pub bind: IpAddr,
     pub nome: String,
     pub total_slots: usize,
+    /// Cota máxima de armazenamento (em bytes) por namespace de dono.
+    pub cota_bytes_por_dono: u64,
     /// `true` quando há lista explícita de donos (ACL + isolamento por namespace).
     pub multiusuario: bool,
     /// Donos permitidos com suas portas (vazio no modo de um dono só, pinado no pareamento).
@@ -60,6 +65,7 @@ struct ArquivoToml {
     bind: Option<String>,
     nome: Option<String>,
     total_slots: Option<usize>,
+    cota_bytes_por_dono: Option<u64>,
     multiusuario: Option<MultiusuarioToml>,
 }
 
@@ -151,6 +157,14 @@ impl ConfigLibrarian {
             None => arquivo.total_slots.unwrap_or(SLOTS_PADRAO),
         };
 
+        let cota_bytes_por_dono = match ambiente("ATELIER_LIBRARIAN_COTA_BYTES") {
+            Some(v) => v
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| ErroRede::Invalido(format!("ATELIER_LIBRARIAN_COTA_BYTES inválido: '{v}'")))?,
+            None => arquivo.cota_bytes_por_dono.unwrap_or(COTA_PADRAO_BYTES_POR_DONO),
+        };
+
         let mut pedidos: Vec<(String, Option<u16>)> = Vec::new();
         if let Some(env_donos) = ambiente("ATELIER_LIBRARIAN_DONOS").filter(|v| !v.trim().is_empty()) {
             for id in env_donos.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -184,6 +198,7 @@ impl ConfigLibrarian {
             bind,
             nome,
             total_slots,
+            cota_bytes_por_dono,
             multiusuario,
             donos,
         };
@@ -201,6 +216,9 @@ impl ConfigLibrarian {
                 "total de slots deve ficar entre 2 e {SLOTS_MAXIMO} (veio {})",
                 self.total_slots
             )));
+        }
+        if self.cota_bytes_por_dono == 0 {
+            return Err(ErroRede::Invalido("cota_bytes_por_dono deve ser maior que zero".into()));
         }
         if self.nome.trim().is_empty() || self.nome.len() > 64 || self.nome.chars().any(char::is_control) {
             return Err(ErroRede::Invalido("nome do Librarian inválido (1 a 64 caracteres, sem controle)".into()));

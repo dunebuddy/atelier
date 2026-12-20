@@ -10,17 +10,32 @@
 //! `donos/<dono_id>/membro.json` (`0o600`).
 
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use atelier_core::rede::cripto::{ChaveSimetrica, abrir_envelope_chave};
+use atelier_core::rede::log_dispositivos::{EventoLogDispositivos, reconstruir_estado};
 use atelier_core::rede::pareamento::{PacoteBoasVindas, SolicitacaoDelegacao};
 use atelier_core::rede::transporte::IdentidadeTransporte;
-use atelier_core::rede::{AtestadoVigencia, ErroRede, PapelDispositivo, ResRede, TipoChave};
+use atelier_core::rede::{
+    AtestadoVigencia, EnvelopeChave, ErroRede, EstadoDispositivo, PapelDispositivo, ResRede, TipoChave,
+};
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
-use crate::config::{preparar_diretorio_privado, validar_dono_id};
+use crate::armazenamento::{ArmazenamentoLibrarian, escrever_atomico};
+use crate::config::{preparar_diretorio_privado, raiz_pub_de_dono_id, validar_dono_id};
+
+/// Duração máxima da carência da `K_rede` anterior após rotação (5 minutos).
+pub const CARENCIA_K_REDE_SEGS: i64 = 300;
+
+fn agora_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -39,23 +54,9 @@ fn de_hex_32(texto: &str) -> ResRede<[u8; 32]> {
     Ok(out)
 }
 
-/// Grava um arquivo privado (`0o600`) de forma atômica.
+/// Grava um arquivo privado (`0o600`) de forma atômica (nome aleatório + `O_EXCL` + `fsync`).
 pub(crate) fn gravar_privado(destino: &Path, conteudo: &[u8]) -> ResRede<()> {
-    use std::io::Write;
-    let tmp = destino.with_extension("tmp");
-    let mut opcoes = std::fs::OpenOptions::new();
-    opcoes.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opcoes.mode(0o600);
-    }
-    let mut f = opcoes.open(&tmp)?;
-    f.write_all(conteudo)?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, destino)?;
-    Ok(())
+    escrever_atomico(destino, conteudo)
 }
 
 /// Lê um arquivo privado; no POSIX, corrige permissão frouxa para `0o600` (ou recusa).
@@ -158,12 +159,34 @@ impl IdentidadeLibrarian {
         }
     }
 
-    /// Valida o pacote de boas-vindas do pareamento e devolve a participação na rede.
+    /// Abre um envelope de `TipoChave::Rede` (`escopo_id == "rede"`) endereçado à chave X25519
+    /// deste Librarian. Recusa qualquer outro tipo de chave (Zero-Knowledge).
+    pub fn abrir_envelope_k_rede(&self, env: &EnvelopeChave) -> ResRede<ChaveSimetrica> {
+        if env.tipo_chave != TipoChave::Rede || env.escopo_id != "rede" {
+            return Err(ErroRede::NaoAutorizado(format!(
+                "envelope de {:?} ('{}') recusado: o Librarian só pode abrir K_rede (Zero-Knowledge)",
+                env.tipo_chave, env.escopo_id
+            )));
+        }
+        if env.destinatario_pub != self.x25519_pub() {
+            return Err(ErroRede::Pareamento("envelope destinado a outro dispositivo".into()));
+        }
+        abrir_envelope_chave(&self.x25519_priv, env)
+    }
+
+    /// Valida o pacote de boas-vindas do pareamento, extrai e valida `log_eventos` de
+    /// `payload_extra` (se presente), semeia o `ArmazenamentoLibrarian` (quando informado) e
+    /// devolve a participação na rede com `piso_seq_log` registrado.
     ///
-    /// Recusa pacote sem atestado, com papel/`device_pub` trocados, com capacidade `admin` ou
-    /// com **qualquer** envelope que não seja `K_rede`.
-    pub fn aceitar_boas_vindas(&self, pacote: &PacoteBoasVindas) -> ResRede<Membro> {
+    /// Recusa pacote sem atestado, com papel/`device_pub` trocados, com capacidade `admin`,
+    /// com log inválido/rollback ou com **qualquer** envelope que não seja `K_rede`.
+    pub fn aceitar_boas_vindas(
+        &self,
+        pacote: &PacoteBoasVindas,
+        armazenamento: Option<&ArmazenamentoLibrarian>,
+    ) -> ResRede<Membro> {
         validar_dono_id(&pacote.dono_id)?;
+        let raiz_pub = raiz_pub_de_dono_id(&pacote.dono_id)?;
         let atestado = pacote
             .atestado
             .clone()
@@ -180,39 +203,99 @@ impl IdentidadeLibrarian {
         if atestado.capacidades.iter().any(|c| c == "admin") {
             return Err(ErroRede::NaoAutorizado("Librarian não pode ter capacidade admin".into()));
         }
-        let meu_pub = self.x25519_pub();
         let mut k_rede = Vec::new();
         for env in &pacote.envelopes {
-            if env.tipo_chave != TipoChave::Rede {
-                return Err(ErroRede::NaoAutorizado(format!(
-                    "pacote traz envelope de {:?} ('{}'): o Librarian só pode receber K_rede (Zero-Knowledge)",
-                    env.tipo_chave, env.escopo_id
-                )));
-            }
-            if env.destinatario_pub != meu_pub {
-                return Err(ErroRede::Pareamento("envelope destinado a outro dispositivo".into()));
-            }
-            let chave = abrir_envelope_chave(&self.x25519_priv, env)?;
+            let chave = self.abrir_envelope_k_rede(env)?;
             k_rede.push((env.chave_versao, *chave.as_bytes()));
         }
         if k_rede.is_empty() {
             return Err(ErroRede::Pareamento("pacote sem K_rede".into()));
         }
+
+        let piso_seq_log = atestado.cabeca_log.seq.max(0);
+        let log_eventos = extrair_log_eventos_extra(&pacote.payload_extra)?;
+        if !log_eventos.is_empty() {
+            let estado = reconstruir_estado(&raiz_pub, &log_eventos)?;
+            if estado.cabeca_log.seq < piso_seq_log {
+                return Err(ErroRede::ConflitoLog(format!(
+                    "log_eventos nas boas-vindas com cabeça {} abaixo do piso {}",
+                    estado.cabeca_log.seq, piso_seq_log
+                )));
+            }
+            if atestado.cabeca_log.seq > 0
+                && estado.historico_hashes.get(&atestado.cabeca_log.seq) != Some(&atestado.cabeca_log.hash)
+            {
+                return Err(ErroRede::ConflitoLog(
+                    "cabeça do atestado diverge do histórico de log_eventos nas boas-vindas".into(),
+                ));
+            }
+            let meu_pub = self.device_pub();
+            if estado.revogados.contains(&meu_pub) {
+                return Err(ErroRede::DispositivoRevogado(
+                    "este Librarian já consta como revogado no log de boas-vindas".into(),
+                ));
+            }
+            if let Some(reg) = estado.dispositivos.get(&meu_pub)
+                && (reg.papel != PapelDispositivo::Librarian || reg.status != EstadoDispositivo::Ativo)
+            {
+                return Err(ErroRede::NaoAutorizado(
+                    "registro do Librarian no log de boas-vindas não é ativo/Librarian".into(),
+                ));
+            }
+        }
+
+        if let Some(arm) = armazenamento {
+            let store = arm.dono(&pacote.dono_id)?;
+            store.definir_piso_seq_log(piso_seq_log)?;
+            if !log_eventos.is_empty() {
+                store.anexar_eventos_log(&log_eventos)?;
+            }
+        }
+
         Ok(Membro {
             dono_id: pacote.dono_id.clone(),
             atestado,
             k_rede: k_rede
                 .into_iter()
-                .map(|(versao, k)| ChaveRedeArquivada { versao, chave_hex: hex(&k) })
+                .map(|(versao, k)| ChaveRedeArquivada {
+                    versao,
+                    chave_hex: hex(&k),
+                    carencia_ate: None,
+                })
                 .collect(),
+            piso_seq_log,
         })
     }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PayloadExtraLog {
+    Objeto {
+        #[serde(default)]
+        log_eventos: Vec<EventoLogDispositivos>,
+    },
+    Lista(Vec<EventoLogDispositivos>),
+}
+
+fn extrair_log_eventos_extra(payload_extra: &[u8]) -> ResRede<Vec<EventoLogDispositivos>> {
+    if payload_extra.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parsed: PayloadExtraLog = serde_json::from_slice(payload_extra)
+        .map_err(|e| ErroRede::FormatoInvalido(format!("payload_extra inválido nas boas-vindas: {e}")))?;
+    Ok(match parsed {
+        PayloadExtraLog::Objeto { log_eventos } => log_eventos,
+        PayloadExtraLog::Lista(ev) => ev,
+    })
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 struct ChaveRedeArquivada {
     versao: u32,
     chave_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    carencia_ate: Option<i64>,
 }
 
 /// Participação do Librarian na rede de um dono.
@@ -221,6 +304,8 @@ pub struct Membro {
     pub dono_id: String,
     pub atestado: AtestadoVigencia,
     k_rede: Vec<ChaveRedeArquivada>,
+    #[serde(default)]
+    pub piso_seq_log: i64,
 }
 
 impl std::fmt::Debug for Membro {
@@ -277,11 +362,77 @@ impl Membro {
         ids
     }
 
-    /// Identidade pronta para o transporte mTLS (anel de `K_rede` + chave de assinatura + atestado).
+    /// Piso mínimo de `seq` do log conhecido no pareamento (anti-rollback).
+    pub fn piso_seq_log(&self) -> i64 {
+        self.piso_seq_log.max(self.atestado.cabeca_log.seq).max(0)
+    }
+
+    /// Maior versão de `K_rede` instalada neste membro.
+    pub fn versao_k_rede_atual(&self) -> u32 {
+        self.k_rede.iter().map(|k| k.versao).max().unwrap_or(0)
+    }
+
+    /// Rotaciona `K_rede` para uma versão estritamente superior.
+    ///
+    /// Se `carencia_anterior_ate` for `Some(ts)`, mantém apenas a versão vigente anterior até `ts`
+    /// (carência curta para conexões em trânsito); caso contrário, substitui imediatamente.
+    /// Retorna `Ok(true)` se houve atualização ou `Ok(false)` se `nova_versao <= atual`.
+    pub fn rotacionar_k_rede(
+        &mut self,
+        nova_versao: u32,
+        nova_chave: [u8; 32],
+        carencia_anterior_ate: Option<i64>,
+    ) -> ResRede<bool> {
+        let atual = self.versao_k_rede_atual();
+        if nova_versao <= atual {
+            return Ok(false);
+        }
+        let anterior = if let Some(ate) = carencia_anterior_ate {
+            self.k_rede
+                .iter()
+                .max_by_key(|k| k.versao)
+                .cloned()
+                .map(|mut prev| {
+                    prev.carencia_ate = Some(ate);
+                    prev
+                })
+        } else {
+            None
+        };
+        self.k_rede.clear();
+        if let Some(prev) = anterior {
+            self.k_rede.push(prev);
+        }
+        self.k_rede.push(ChaveRedeArquivada {
+            versao: nova_versao,
+            chave_hex: hex(&nova_chave),
+            carencia_ate: None,
+        });
+        Ok(true)
+    }
+
+    /// Identidade pronta para o transporte mTLS (anel de `K_rede` vigente + chave de assinatura + atestado).
     pub fn para_transporte(&self, identidade: &IdentidadeLibrarian) -> ResRede<IdentidadeTransporte> {
+        self.para_transporte_em(identidade, agora_unix())
+    }
+
+    /// Variante de [`Membro::para_transporte`] com relógio explícito (filtra chaves fora da carência).
+    pub fn para_transporte_em(
+        &self,
+        identidade: &IdentidadeLibrarian,
+        agora_secs: i64,
+    ) -> ResRede<IdentidadeTransporte> {
         let mut anel = Vec::new();
         for k in &self.k_rede {
+            if k.carencia_ate.is_some_and(|ate| agora_secs > ate) {
+                continue;
+            }
             anel.push((k.versao, ChaveSimetrica::de_bytes(de_hex_32(&k.chave_hex)?)));
+        }
+        if anel.is_empty()
+            && let Some(ultima) = self.k_rede.iter().max_by_key(|k| k.versao)
+        {
+            anel.push((ultima.versao, ChaveSimetrica::de_bytes(de_hex_32(&ultima.chave_hex)?)));
         }
         Ok(IdentidadeTransporte {
             k_rede_vigentes: anel,
@@ -341,8 +492,9 @@ mod testes {
     #[test]
     fn aceita_so_k_rede_e_recusa_qualquer_outra_chave() {
         let lib = IdentidadeLibrarian::efemera("nas").unwrap();
-        let ok = lib.aceitar_boas_vindas(&pacote_para(&lib, TipoChave::Rede, "rede")).unwrap();
+        let ok = lib.aceitar_boas_vindas(&pacote_para(&lib, TipoChave::Rede, "rede"), None).unwrap();
         assert_eq!(ok.dono_id, "ab".repeat(32));
+        assert_eq!(ok.piso_seq_log(), 2);
 
         for (tipo, escopo) in [
             (TipoChave::Bancada, "bancada:b1"),
@@ -350,7 +502,7 @@ mod testes {
             (TipoChave::Catalogo, "catalogo_dono"),
             (TipoChave::Canal, "canal:c1"),
         ] {
-            let erro = lib.aceitar_boas_vindas(&pacote_para(&lib, tipo, escopo)).unwrap_err();
+            let erro = lib.aceitar_boas_vindas(&pacote_para(&lib, tipo, escopo), None).unwrap_err();
             assert!(matches!(erro, ErroRede::NaoAutorizado(_)), "{tipo:?}: {erro}");
         }
     }
@@ -360,7 +512,7 @@ mod testes {
         let dir = tempfile::tempdir().unwrap();
         crate::config::preparar_diretorio_privado(dir.path()).unwrap();
         let lib = IdentidadeLibrarian::efemera("nas").unwrap();
-        let membro = lib.aceitar_boas_vindas(&pacote_para(&lib, TipoChave::Rede, "rede")).unwrap();
+        let membro = lib.aceitar_boas_vindas(&pacote_para(&lib, TipoChave::Rede, "rede"), None).unwrap();
         membro.salvar(dir.path()).unwrap();
         let de_volta = Membro::carregar(dir.path(), &membro.dono_id).unwrap().unwrap();
         assert_eq!(de_volta, membro);

@@ -5,13 +5,13 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use atelier_core::rede::{ErroRede, ResRede};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use crate::armazenamento::ArmazenamentoLibrarian;
+use crate::armazenamento::{ArmazenamentoLibrarian, TTL_PARCIAL_SEGS};
 use crate::config::ConfigLibrarian;
 use crate::escalonador::EscalonadorIo;
 use crate::identidade::{IdentidadeLibrarian, Membro, gravar_privado};
@@ -21,6 +21,7 @@ use crate::servidor::{ListenerAtivo, ServidorLibrarian};
 /// Arquivo de pulso dentro do volume.
 pub const ARQUIVO_PULSO: &str = ".pulso";
 const INTERVALO_DESCOBERTA: Duration = Duration::from_secs(5);
+const INTERVALO_LIMPEZA_PARCIAIS: Duration = Duration::from_secs(600);
 const PULSO_MAXIMO_SEGS: i64 = 60;
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -88,19 +89,49 @@ pub async fn executar(config: ConfigLibrarian) -> ResRede<()> {
 #[cfg(unix)]
 async fn aguardar_sinal() {
     use tokio::signal::unix::{SignalKind, signal};
-    let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else {
-        std::future::pending::<()>().await;
-        return;
-    };
-    tokio::select! {
-        _ = term.recv() => {}
-        _ = int.recv() => {}
+    let term = signal(SignalKind::terminate());
+    let int = signal(SignalKind::interrupt());
+    match (term, int) {
+        (Ok(mut t), Ok(mut i)) => {
+            tokio::select! {
+                _ = t.recv() => {}
+                _ = i.recv() => {}
+            }
+        }
+        (Ok(mut t), Err(e)) => {
+            registrar(
+                "erro",
+                &format!("falha ao registrar SIGINT ({e}); seguindo com SIGTERM e ctrl_c"),
+            );
+            tokio::select! {
+                _ = t.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+        }
+        (Err(e), Ok(mut i)) => {
+            registrar(
+                "erro",
+                &format!("falha ao registrar SIGTERM ({e}); seguindo com SIGINT"),
+            );
+            let _ = i.recv().await;
+        }
+        (Err(e1), Err(e2)) => {
+            registrar(
+                "erro",
+                &format!("falha ao registrar SIGTERM ({e1}) e SIGINT ({e2}); tentando ctrl_c"),
+            );
+            if let Err(e3) = tokio::signal::ctrl_c().await {
+                registrar("erro", &format!("falha ao aguardar ctrl_c ({e3}); encerrando daemon"));
+            }
+        }
     }
 }
 
 #[cfg(not(unix))]
 async fn aguardar_sinal() {
-    let _ = tokio::signal::ctrl_c().await;
+    if let Err(e) = tokio::signal::ctrl_c().await {
+        registrar("erro", &format!("falha ao aguardar ctrl_c ({e}); encerrando daemon"));
+    }
 }
 
 /// Núcleo do daemon (testável): roda até `desligar` virar `true`.
@@ -111,7 +142,11 @@ pub async fn executar_ate(config: ConfigLibrarian, mut desligar: watch::Receiver
     let permitidos = config
         .multiusuario
         .then(|| config.donos.iter().map(|d| d.id.clone()).collect());
-    let armazenamento = Arc::new(ArmazenamentoLibrarian::abrir(&config.dados, permitidos)?);
+    let armazenamento = Arc::new(ArmazenamentoLibrarian::abrir_com_cota(
+        &config.dados,
+        permitidos,
+        config.cota_bytes_por_dono,
+    )?);
     let escalonador = EscalonadorIo::novo(config.total_slots);
     registrar(
         "info",
@@ -127,7 +162,15 @@ pub async fn executar_ate(config: ConfigLibrarian, mut desligar: watch::Receiver
 
     let mut ativos: HashMap<String, ListenerAtivo> = HashMap::new();
     let mut avisou_espera = false;
+    let mut ultima_limpeza = Instant::now();
     loop {
+        if ultima_limpeza.elapsed() >= INTERVALO_LIMPEZA_PARCIAIS {
+            let removidos = armazenamento.limpar_parciais_expirados_todos(Duration::from_secs(TTL_PARCIAL_SEGS));
+            if removidos > 0 {
+                registrar("info", &format!("limpeza periódica removeu {removidos} upload(s) .parcial expirado(s)"));
+            }
+            ultima_limpeza = Instant::now();
+        }
         // Listener que morreu sai do mapa e é reaberto na próxima volta.
         ativos.retain(|dono, l| {
             let vivo = !l.terminou();

@@ -29,9 +29,27 @@ revogar/rotacionar a rede).
 
 **Compactação sem decifrar:** por `(escopo_id, objeto_tag)` o Librarian mantém só a versão de maior
 `(hlc, device_pub)` (LWW). Um tombstone mais novo bloqueia ressurreição. O `hlc` e a marca de tombstone vêm em
-claro no cabeçalho de ingestão, assinado pelo remetente; o corpo continua opaco. Antes de gravar, o corpo
-recebe *padding* em faixas (256 B, 512 B, 1 KiB … 64 KiB, depois múltiplos de 64 KiB) para esconder o tamanho
-real.
+claro no cabeçalho de ingestão, assinado pelo remetente; o corpo continua opaco.
+
+**Padding de storage vs. padding criptográfico no AEAD:** o *padding* em faixas aplicado pelo Librarian
+(256 B, 512 B, 1 KiB … 64 KiB, depois múltiplos de 64 KiB) é exclusivamente uma proteção de **camada de
+storage** em repouso no volume (para ocultar o tamanho exato dos blobs no disco do NAS). Ele não protege o
+tamanho de pacotes em trânsito nem substitui o padding dentro do envelope autenticado: o **padding
+criptográfico definitivo entra dentro do AEAD do cliente desktop** na integração v0.6.0.
+
+**Metadados estruturais em `indice.db`:** embora o conteúdo dos documentos, segredos, chunks e anexos fique
+sempre cifrado, o banco SQLite `donos/<dono_id>/indice.db` armazena metadados estruturais em claro estritamente
+necessários para compactação LWW, deduplicação por namespace, controle de acesso e verificação de integridade:
+
+- `objetos_compactados`: `escopo_id`, `objeto_tag` (`BLAKE3_keyed` opaco), `op_id` opaco, `seq`, `hlc`,
+  `eh_tombstone`, `chave_versao`, `key_id`, `compressao`, `hash_envelope`, `device_pub`, `remetente_pub`,
+  assinaturas Ed25519 e `recebido_em`;
+- `envelopes_opacos`: `escopo_id`, `chave_versao`, `tipo_chave`, `destinatario_pub`, `hash_blake3` e `criado_em`;
+- `chunks_cifrados`: `chunk_hash` (derivado por `K_dedup`), `tamanho` (em bytes do ciphertext), `blake3_ciphertext`
+  e `recebido_em`;
+- `aposentados_cifrados`: `id`, `tamanho`, `hash_blake3` e `recebido_em`;
+- `log_dispositivos` e `escopos`: eventos assinados da cadeia de dispositivos, `max_seq` por escopo e contadores
+  de controle em `meta` (incluindo `piso_seq_log`).
 
 ## Subir (Docker)
 
@@ -64,6 +82,8 @@ sessões e faz `wal_checkpoint(TRUNCATE)`: o volume nunca fica com `-wal`/`-shm`
 | `ATELIER_LIBRARIAN_SLOTS` | `16` | slots de E/S concorrentes (2..1024) |
 | `ATELIER_LIBRARIAN_NOME` | `librarian` | nome mostrado ao parear |
 | `ATELIER_LIBRARIAN_DONOS` | — | `dono_id`s separados por vírgula; liga o multiusuário |
+| `ATELIER_LIBRARIAN_COTA_BYTES` | `107374182400` (100 GiB) | cota máxima em bytes por dono (`cota_bytes_por_dono` no TOML) |
+| `ATELIER_LIBRARIAN_LAN_IP` | `127.0.0.1` | IP do host publicado pelo `docker-compose.yml` (defina o IP LAN/Tailscale) |
 
 `librarian.toml` (opcional):
 

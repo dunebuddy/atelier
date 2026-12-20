@@ -14,16 +14,26 @@ use atelier_core::rede::{AtestadoVigencia, ErroRede, PapelDispositivo, ResRede};
 use ed25519_dalek::SigningKey;
 
 /// Assina a renovação `pedido` (já assinado pelo próprio alvo) e devolve o atestado com duas
-/// assinaturas (alvo + Librarian). `agora_secs` é o relógio do Librarian (unix, segundos).
+/// assinaturas (alvo + Librarian). `solicitante_pub` é a chave do dispositivo autenticado na
+/// sessão (uma sessão só pode testemunhar o próprio dispositivo). `agora_secs` é o relógio do
+/// Librarian (unix, segundos).
 pub fn testemunhar_renovacao(
     estado: &EstadoConfianca,
     dono_id: &str,
     atestado_proprio: &AtestadoVigencia,
     chave_librarian: &SigningKey,
+    solicitante_pub: &[u8; 32],
     pedido: &AtestadoVigencia,
     agora_secs: i64,
 ) -> ResRede<AtestadoVigencia> {
     let librarian_pub = chave_librarian.verifying_key().to_bytes();
+
+    // 0. A sessão só pode pedir testemunha para o próprio dispositivo conectado.
+    if pedido.device_pub != *solicitante_pub {
+        return Err(ErroRede::NaoAutorizado(
+            "sessão só pode testemunhar o próprio dispositivo conectado".into(),
+        ));
+    }
 
     // 1. Nunca a si mesmo.
     if pedido.device_pub == librarian_pub {

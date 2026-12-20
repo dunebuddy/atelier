@@ -11,6 +11,7 @@ use atelier_core::rede::pareamento::{
     parear_cliente_por_qr_com_confirmacao,
 };
 use atelier_core::rede::{ErroRede, ResRede};
+use atelier_librarian::armazenamento::ArmazenamentoLibrarian;
 use atelier_librarian::config::ConfigLibrarian;
 use atelier_librarian::daemon;
 use atelier_librarian::identidade::{IdentidadeLibrarian, Membro};
@@ -26,7 +27,7 @@ USO:
   atelier-librarian saude                         healthcheck (exit 0 = saudável)
   atelier-librarian versao
 
-VARIÁVEIS: ATELIER_LIBRARIAN_DADOS, _PORTA, _BIND, _CONFIG, _SLOTS, _NOME, _DONOS
+VARIÁVEIS: ATELIER_LIBRARIAN_DADOS, _PORTA, _BIND, _CONFIG, _SLOTS, _NOME, _DONOS, _COTA_BYTES
 ";
 
 fn valor_de<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -38,7 +39,7 @@ fn main() -> ExitCode {
     let comando = args.first().map(String::as_str).unwrap_or("servir");
     let resultado = match comando {
         "servir" => servir(),
-        "parear" => parear(&args[1..]),
+        "parear" => parear(args.get(1..).unwrap_or(&[])),
         "identidade" => identidade(),
         "saude" => saude(),
         "versao" | "--version" | "-V" => {
@@ -117,8 +118,14 @@ fn parear(args: &[String]) -> ResRede<()> {
                     "este Librarian já serve outro dono (ative ATELIER_LIBRARIAN_DONOS para multiusuário)".into(),
                 ));
             }
-            let membro = identidade.aceitar_boas_vindas(&pacote)?;
+            let permitidos = cfg
+                .multiusuario
+                .then(|| cfg.donos.iter().map(|d| d.id.clone()).collect());
+            let armazenamento =
+                ArmazenamentoLibrarian::abrir_com_cota(&cfg.dados, permitidos, cfg.cota_bytes_por_dono)?;
+            let membro = identidade.aceitar_boas_vindas(&pacote, Some(&armazenamento))?;
             membro.salvar(&cfg.dados)?;
+            armazenamento.fechar();
             Ok(membro)
         }
     };

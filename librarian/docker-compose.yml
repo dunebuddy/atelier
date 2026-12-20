@@ -21,9 +21,11 @@ services:
     stop_signal: SIGTERM
 
     ports:
-      # Um dono: uma porta (padrão 7479). Multiusuário: uma porta por dono; publique cada uma
-      # (por exemplo "7479-7489:7479-7489"). O pareamento usa a porta do Par, não esta.
-      - "7479:7479/tcp"
+      # Por padrão publica apenas em 127.0.0.1 para não expor 0.0.0.0 cegamente.
+      # Defina ATELIER_LIBRARIAN_LAN_IP com o IP privado (LAN/Tailscale) do NAS.
+      # Multiusuário: uma porta por dono; publique cada uma no mesmo IP privado.
+      # O pareamento usa a porta do Par, não esta.
+      - "${ATELIER_LIBRARIAN_LAN_IP:-127.0.0.1}:7479:7479/tcp"
     # Na LAN com mDNS/descoberta automática prefira `network_mode: host` (e remova `ports`).
 
     volumes:

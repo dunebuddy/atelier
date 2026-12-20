@@ -28,6 +28,10 @@ use crate::protocolo::{
 };
 
 const PAGINA: u32 = 200;
+/// Teto defensivo de páginas por laço de paginação (evita laço infinito contra servidor malicioso).
+const MAX_PAGINAS: usize = 10_000;
+/// Teto defensivo de fatias por aposentado (8 GiB / 1 MiB + folga).
+const MAX_FATIAS_APOSENTADO: usize = 16_384;
 
 /// Validador do lado cliente: confere o atestado do Librarian contra o estado de confiança
 /// que o próprio `par` já conhece (log assinado).
@@ -181,13 +185,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessaoLibrarian<S> {
         }
     }
 
-    /// Baixa o log inteiro (paginado).
+    /// Baixa o log inteiro (paginado), exigindo progresso estrito e teto de páginas.
     pub async fn baixar_log(&mut self) -> ResRede<Vec<EventoLogDispositivos>> {
         let mut todos = Vec::new();
+        let mut paginas = 0usize;
+        let mut apos = 0i64;
         loop {
-            let apos = todos.last().map(|e: &EventoLogDispositivos| e.seq).unwrap_or(0);
+            paginas += 1;
+            if paginas > MAX_PAGINAS {
+                return Err(ErroRede::FormatoInvalido("teto de páginas excedido ao baixar log".into()));
+            }
             match self.requisitar(&Mensagem::LogPagina { apos_seq: apos, limite: PAGINA }).await? {
                 Mensagem::LogPaginaResposta { eventos, mais } => {
+                    let ultimo_seq = eventos.last().map(|e| e.seq);
+                    if let Some(seq) = ultimo_seq {
+                        if seq <= apos {
+                            return Err(ErroRede::FormatoInvalido(
+                                "servidor não avançou paginação do log".into(),
+                            ));
+                        }
+                        apos = seq;
+                    } else if mais {
+                        return Err(ErroRede::FormatoInvalido(
+                            "página vazia do log com indicador mais=true".into(),
+                        ));
+                    }
                     todos.extend(eventos);
                     if !mais {
                         return Ok(todos);
@@ -209,18 +231,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessaoLibrarian<S> {
         let eventos_log = self.baixar_log().await?;
 
         let mut envelopes = Vec::new();
-        let mut apos_id = 0;
+        let mut apos_id = 0i64;
+        let mut paginas = 0usize;
         loop {
+            paginas += 1;
+            if paginas > MAX_PAGINAS {
+                return Err(ErroRede::FormatoInvalido("teto de páginas excedido em EnvelopesPagina".into()));
+            }
             match self
                 .requisitar(&Mensagem::EnvelopesPagina { destinatario_pub: Some(r_pub), apos_id, limite: PAGINA })
                 .await?
             {
                 Mensagem::EnvelopesPaginaResposta { envelopes: lote, proximo_id, mais } => {
                     envelopes.extend(lote);
-                    apos_id = proximo_id;
                     if !mais {
                         break;
                     }
+                    if proximo_id <= apos_id {
+                        return Err(ErroRede::FormatoInvalido(
+                            "servidor não avançou paginação de envelopes".into(),
+                        ));
+                    }
+                    apos_id = proximo_id;
                 }
                 _ => return Err(ErroRede::FormatoInvalido("resposta inesperada a EnvelopesPagina".into())),
             }
@@ -228,19 +260,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessaoLibrarian<S> {
 
         let mut objetos: BTreeMap<String, Vec<ObjetoServido>> = BTreeMap::new();
         for escopo in &escopos {
-            let mut apos_id = 0;
+            let mut apos_id = 0i64;
+            let mut paginas = 0usize;
             let destino = objetos.entry(escopo.escopo_id.clone()).or_default();
             loop {
+                paginas += 1;
+                if paginas > MAX_PAGINAS {
+                    return Err(ErroRede::FormatoInvalido("teto de páginas excedido em ObjetosPagina".into()));
+                }
                 match self
                     .requisitar(&Mensagem::ObjetosPagina { escopo_id: escopo.escopo_id.clone(), apos_id, limite: PAGINA })
                     .await?
                 {
                     Mensagem::ObjetosPaginaResposta { objetos: lote, proximo_id, mais } => {
                         destino.extend(lote);
-                        apos_id = proximo_id;
                         if !mais {
                             break;
                         }
+                        if proximo_id <= apos_id {
+                            return Err(ErroRede::FormatoInvalido(
+                                "servidor não avançou paginação de objetos".into(),
+                            ));
+                        }
+                        apos_id = proximo_id;
                     }
                     _ => return Err(ErroRede::FormatoInvalido("resposta inesperada a ObjetosPagina".into())),
                 }
@@ -248,8 +290,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessaoLibrarian<S> {
         }
 
         let mut chunks = Vec::new();
-        let mut apos_id = 0;
+        let mut apos_id = 0i64;
+        let mut paginas = 0usize;
         loop {
+            paginas += 1;
+            if paginas > MAX_PAGINAS {
+                return Err(ErroRede::FormatoInvalido("teto de páginas excedido em ChunksPagina".into()));
+            }
             let (hashes, proximo_id, mais) = match self.requisitar(&Mensagem::ChunksPagina { apos_id, limite: PAGINA }).await? {
                 Mensagem::ChunksPaginaResposta { hashes, proximo_id, mais } => (hashes, proximo_id, mais),
                 _ => return Err(ErroRede::FormatoInvalido("resposta inesperada a ChunksPagina".into())),
@@ -260,16 +307,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessaoLibrarian<S> {
                     _ => return Err(ErroRede::FormatoInvalido("chunk listado mas ausente".into())),
                 }
             }
-            apos_id = proximo_id;
             if !mais {
                 break;
             }
+            if proximo_id <= apos_id {
+                return Err(ErroRede::FormatoInvalido(
+                    "servidor não avançou paginação de chunks".into(),
+                ));
+            }
+            apos_id = proximo_id;
         }
 
         let mut baixados = Vec::new();
         for info in aposentados {
             let mut dados = Vec::new();
+            let mut fatias = 0usize;
             loop {
+                fatias += 1;
+                if fatias > MAX_FATIAS_APOSENTADO {
+                    return Err(ErroRede::FormatoInvalido(format!(
+                        "teto de fatias excedido ao baixar aposentado '{}'",
+                        info.id
+                    )));
+                }
                 match self
                     .requisitar(&Mensagem::AposentadoLer {
                         id: info.id.clone(),
@@ -279,6 +339,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessaoLibrarian<S> {
                     .await?
                 {
                     Mensagem::AposentadoLeitura { dados: parte, fim, .. } => {
+                        if !fim && parte.is_empty() {
+                            return Err(ErroRede::FormatoInvalido(format!(
+                                "servidor não avançou leitura do aposentado '{}'",
+                                info.id
+                            )));
+                        }
+                        if (dados.len() as u64).saturating_add(parte.len() as u64) > info.tamanho {
+                            return Err(ErroRede::FormatoInvalido(format!(
+                                "aposentado '{}' excedeu o tamanho anunciado",
+                                info.id
+                            )));
+                        }
                         dados.extend(parte);
                         if fim {
                             break;
@@ -376,5 +448,76 @@ pub async fn conectar_restore(endereco: SocketAddr, raiz: &MaterialRaiz) -> ResR
         servidor,
         exporter,
     })
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+    use atelier_core::rede::transporte::ler_json;
+
+    #[tokio::test]
+    async fn paginacao_recusa_servidor_sem_progresso_estrito() {
+        let (cli, mut srv) = tokio::io::duplex(64 * 1024);
+        let servidor = tokio::spawn(async move {
+            let _req: Mensagem = ler_json(&mut srv, LIMITE_FRAME).await.unwrap();
+            let resp = Mensagem::LogPaginaResposta {
+                eventos: vec![],
+                mais: true,
+            };
+            escrever_json(&mut srv, &resp, LIMITE_FRAME).await.unwrap();
+        });
+        let mut sessao = SessaoLibrarian::nova(cli);
+        let err = sessao.baixar_log().await.unwrap_err();
+        assert!(matches!(err, ErroRede::FormatoInvalido(_)), "erro inesperado: {err:?}");
+        servidor.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn baixar_tudo_recusa_proximo_id_estagnado() {
+        let (cli, mut srv) = tokio::io::duplex(64 * 1024);
+        let servidor = tokio::spawn(async move {
+            let _req: Mensagem = ler_json(&mut srv, LIMITE_FRAME).await.unwrap();
+            escrever_json(
+                &mut srv,
+                &Mensagem::RestoreResposta {
+                    dono_id: "aa".repeat(32),
+                    cabeca_log: CabecaLog { seq: 0, hash: [0; 32] },
+                    envelopes_r_pub: 0,
+                    escopos: vec![],
+                    chunks_total: 0,
+                    aposentados: vec![],
+                },
+                LIMITE_FRAME,
+            )
+            .await
+            .unwrap();
+            // Log vazio
+            let _req: Mensagem = ler_json(&mut srv, LIMITE_FRAME).await.unwrap();
+            escrever_json(
+                &mut srv,
+                &Mensagem::LogPaginaResposta { eventos: vec![], mais: false },
+                LIMITE_FRAME,
+            )
+            .await
+            .unwrap();
+            // Envelopes com proximo_id estagnado e mais=true
+            let _req: Mensagem = ler_json(&mut srv, LIMITE_FRAME).await.unwrap();
+            escrever_json(
+                &mut srv,
+                &Mensagem::EnvelopesPaginaResposta {
+                    envelopes: vec![],
+                    proximo_id: 0,
+                    mais: true,
+                },
+                LIMITE_FRAME,
+            )
+            .await
+            .unwrap();
+        });
+        let mut sessao = SessaoLibrarian::nova(cli);
+        let err = sessao.baixar_tudo([1u8; 32]).await.unwrap_err();
+        assert!(matches!(err, ErroRede::FormatoInvalido(_)), "erro inesperado: {err:?}");
+        servidor.await.unwrap();
+    }
 }
 

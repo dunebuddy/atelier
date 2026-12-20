@@ -12,13 +12,14 @@ use atelier_core::rede::cripto::{
     derivar_chave_dedup,
 };
 use atelier_core::rede::log_dispositivos::{
-    EstadoConfianca, EventoLogDispositivos, PayloadDelegar, PayloadRevogar, TipoEventoLog, reconstruir_estado,
+    EstadoConfianca, EventoLogDispositivos, PayloadDelegar, PayloadRevogar, PayloadRotacionar, TipoEventoLog,
+    reconstruir_estado,
 };
 use atelier_core::rede::pareamento::PacoteBoasVindas;
 use atelier_core::rede::semente::{MaterialRaiz, SementeOffline};
-use atelier_core::rede::transporte::IdentidadeTransporte;
+use atelier_core::rede::transporte::{IdentidadeTransporte, LIMITE_FRAME_CONTROLE};
 use atelier_core::rede::vigencia::{
-    criar_atestado_inicial, criar_atestado_renovacao, verificar_atestado_com_testemunhas,
+    assinar_atestado, criar_atestado_inicial, criar_atestado_renovacao, verificar_atestado_com_testemunhas,
 };
 use atelier_core::rede::{
     AadObjeto, AssinaturaAtestado, AtestadoVigencia, CabecaLog, CabecalhoObjeto, Compressao, EnvelopeChave, ErroRede,
@@ -32,7 +33,9 @@ use atelier_librarian::escalonador::EscalonadorIo;
 use atelier_librarian::identidade::{IdentidadeLibrarian, Membro};
 use atelier_librarian::padding::{FAIXAS, tamanho_da_faixa};
 use atelier_librarian::protocolo::{CabecalhoIngestao, Mensagem, ObjetoIngestao};
-use atelier_librarian::servidor::{ListenerAtivo, ServidorLibrarian};
+use atelier_librarian::servidor::{
+    ListenerAtivo, MAX_PRE_AUTH_POR_IP, MAX_SESSOES_POR_DISPOSITIVO, ServidorLibrarian,
+};
 use atelier_librarian::testemunha::testemunhar_renovacao;
 use ed25519_dalek::{Signer, SigningKey};
 use tokio::sync::watch;
@@ -239,13 +242,16 @@ impl Rede {
         let env = criar_envelope_chave("rede", 1, TipoChave::Rede, &self.lib.x25519_pub(), self.k_rede.as_bytes())
             .unwrap();
         self.lib
-            .aceitar_boas_vindas(&PacoteBoasVindas {
-                dono_id: self.dono_id.clone(),
-                atestado: Some(self.atestado_lib.clone()),
-                envelopes: vec![env],
-                enderecos_pares: vec![],
-                payload_extra: vec![],
-            })
+            .aceitar_boas_vindas(
+                &PacoteBoasVindas {
+                    dono_id: self.dono_id.clone(),
+                    atestado: Some(self.atestado_lib.clone()),
+                    envelopes: vec![env],
+                    enderecos_pares: vec![],
+                    payload_extra: vec![],
+                },
+                None,
+            )
             .unwrap()
     }
 
@@ -799,7 +805,15 @@ fn testemunha_renova_par_e_companion_e_recusa_si_mesmo_librarian_e_revogado() {
     let mut ativos = std::collections::HashMap::new();
     ativos.insert(lib_pub, atestado_lib.clone());
     let testemunhar = |pedido: &AtestadoVigencia, agora_t: i64| {
-        testemunhar_renovacao(&estado, dono, &atestado_lib, r.rede.lib.chave_assinatura(), pedido, agora_t)
+        testemunhar_renovacao(
+            &estado,
+            dono,
+            &atestado_lib,
+            r.rede.lib.chave_assinatura(),
+            &pedido.device_pub,
+            pedido,
+            agora_t,
+        )
     };
 
     // (a) Par válido (A) — renovação após 8 dias.
@@ -1323,4 +1337,493 @@ fn varredura_de_zero_knowledge_detecta_vazamento_de_verdade() {
         exigir_zero_knowledge(dir.path(), &[SEGREDO_DO_COFRE.as_bytes()], &[]);
     });
     assert!(r.is_err(), "a varredura precisa acusar plaintext no disco");
+}
+
+// ------------------------------------------------------------------------------------------
+// Hardening de Segurança (Auditoria Opus 5.5): G1, M2/M3, M4, M5, Menor 1 & Menor 2
+// ------------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn g1_log_anexar_com_seq_invalido_nao_entra_em_panic() {
+    let rede = montar_rede();
+    let dir = tempfile::tempdir().unwrap();
+    let arm = ArmazenamentoLibrarian::abrir(dir.path(), None).unwrap();
+    let dono = arm.dono(&rede.dono_id).unwrap();
+
+    let mut casos = Vec::new();
+    for seq_ruim in [0i64, -1, i64::MIN] {
+        let mut ev = rede.eventos[0].clone();
+        ev.seq = seq_ruim;
+        casos.push((seq_ruim, ev));
+    }
+
+    // 1. Com log vazio (direto no armazenamento): erro limpo, zero panic.
+    for (seq_ruim, ev) in &casos {
+        let err = dono.anexar_eventos_log(std::slice::from_ref(ev)).unwrap_err();
+        assert!(
+            matches!(err, ErroRede::FormatoInvalido(_)),
+            "log vazio seq={seq_ruim}: erro inesperado {err:?}"
+        );
+    }
+
+    // 2. Com log preenchido (direto no armazenamento): erro limpo, zero panic.
+    dono.anexar_eventos_log(&rede.eventos).unwrap();
+    for (seq_ruim, ev) in &casos {
+        let err = dono.anexar_eventos_log(std::slice::from_ref(ev)).unwrap_err();
+        assert!(
+            matches!(err, ErroRede::FormatoInvalido(_)),
+            "log preenchido seq={seq_ruim}: erro inesperado {err:?}"
+        );
+    }
+
+    // 3. Pela rede (mTLS + LogAnexar): servidor continua vivo e respondendo normalmente.
+    let dir_srv = tempfile::tempdir().unwrap();
+    let srv = subir_servidor(&rede, dir_srv.path()).await;
+    let validador = rede.validador_cliente();
+    let mut sessao = conectar_rede(srv.addr, &rede.identidade_a(), &validador).await.unwrap();
+    for (seq_ruim, ev) in &casos {
+        let err = sessao.anexar_log(vec![ev.clone()]).await.unwrap_err();
+        assert!(
+            matches!(err, ErroRede::FormatoInvalido(_)),
+            "rede log vazio seq={seq_ruim}: {err:?}"
+        );
+    }
+    sessao.anexar_log(rede.eventos.clone()).await.unwrap();
+    for (seq_ruim, ev) in &casos {
+        let err = sessao.anexar_log(vec![ev.clone()]).await.unwrap_err();
+        assert!(
+            matches!(err, ErroRede::FormatoInvalido(_)),
+            "rede log preenchido seq={seq_ruim}: {err:?}"
+        );
+    }
+    sessao.ping().await.unwrap();
+    srv.encerrar().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m2_m3_companion_barrado_antes_do_escalonador_frame_64k_e_limite_pre_auth_por_ip() {
+    let r = rede_com_dispositivos();
+    let dir = tempfile::tempdir().unwrap();
+    let armazenamento = Arc::new(ArmazenamentoLibrarian::abrir(dir.path(), None).unwrap());
+    let escalonador = EscalonadorIo::novo(10);
+    let servidor = ServidorLibrarian::novo(
+        Arc::clone(&armazenamento),
+        Arc::clone(&escalonador),
+        Arc::clone(&r.rede.lib),
+    );
+    let (tx, rx) = watch::channel(false);
+    let membro = r.rede.membro_do_librarian();
+    membro.salvar(dir.path()).unwrap();
+    let listener = servidor
+        .iniciar_locatario(membro, "127.0.0.1:0".parse().unwrap(), rx)
+        .await
+        .unwrap();
+    let addr = listener.endereco;
+
+    // Semeia o log completo (com Companion).
+    let dono = armazenamento.dono(&r.rede.dono_id).unwrap();
+    dono.anexar_eventos_log(&r.eventos).unwrap();
+
+    // Conecta Companion.
+    let atestado_c = criar_atestado_inicial(
+        &r.rede.dono_id,
+        PapelDispositivo::Companion,
+        vec!["assinar".into(), "responder".into()],
+        CabecaLog { seq: 2, hash: r.rede.eventos[1].hash },
+        agora_secs(),
+        &r.companion,
+        &r.rede.par_a,
+    )
+    .unwrap();
+    let id_c = IdentidadeTransporte {
+        k_rede_vigentes: vec![(1, ChaveSimetrica::de_bytes(*r.rede.k_rede.as_bytes()))],
+        chave_privada: r.companion.clone(),
+        atestado: atestado_c,
+    };
+    let val_c = ValidadorPorEstado {
+        estado: Arc::new(reconstruir_estado(&r.rede.raiz.dono_pub(), &r.eventos).unwrap()),
+        dono_id: r.rede.dono_id.clone(),
+    };
+    let mut sessao_c = conectar_rede(addr, &id_c, &val_c).await.unwrap();
+
+    // 1. Companion tentando enviar ObjetoPut é barrado ANTES do EscalonadorIo (ingestoes_total permanece 0).
+    let antes_ing = escalonador.metricas().ingestoes_total;
+    let antes_srv = escalonador.metricas().servicos_total;
+    let obj_pequeno = selar_objeto(
+        &r.companion,
+        &r.rede.k_bancada,
+        1,
+        &r.rede.escopo_bancada(),
+        "itens",
+        "u-comp",
+        1,
+        agora_ms() - 1000,
+        false,
+        b"x",
+        Compressao::Nenhuma,
+    );
+    let err = sessao_c.enviar_objetos(vec![obj_pequeno]).await.unwrap_err();
+    assert!(matches!(err, ErroRede::NaoAutorizado(_)), "esperado NaoAutorizado: {err:?}");
+    assert_eq!(
+        escalonador.metricas().ingestoes_total,
+        antes_ing,
+        "Companion não pode ocupar nem contabilizar slot de Ingestão no EscalonadorIo"
+    );
+    assert_eq!(
+        escalonador.metricas().servicos_total,
+        antes_srv,
+        "Companion não pode ocupar slot de Servir em operação proibida"
+    );
+
+    // 2. Frame acima de 64 KiB (LIMITE_FRAME_CONTROLE) vindo de Companion é recusado (sessão cortada).
+    let obj_grande = selar_objeto(
+        &r.companion,
+        &r.rede.k_bancada,
+        1,
+        &r.rede.escopo_bancada(),
+        "itens",
+        "u-comp-grande",
+        1,
+        agora_ms() - 1000,
+        false,
+        &vec![0x42u8; LIMITE_FRAME_CONTROLE + 4096],
+        Compressao::Nenhuma,
+    );
+    let err_frame = sessao_c.enviar_objetos(vec![obj_grande]).await.unwrap_err();
+    assert!(
+        matches!(err_frame, ErroRede::Transporte(_)),
+        "servidor deve cortar conexão de Companion com frame > 64 KiB sem alocar: {err_frame:?}"
+    );
+
+    // 3. Limite de sessões simultâneas por device_pub (máx. 4) e sessão autenticada imune à saturação pré-auth.
+    let val_a = ValidadorPorEstado {
+        estado: Arc::new(reconstruir_estado(&r.rede.raiz.dono_pub(), &r.eventos).unwrap()),
+        dono_id: r.rede.dono_id.clone(),
+    };
+    let mut sessoes_a = Vec::new();
+    for _ in 0..MAX_SESSOES_POR_DISPOSITIVO {
+        let mut s = conectar_rede(addr, &r.rede.identidade_a(), &val_a).await.unwrap();
+        s.ping().await.unwrap();
+        sessoes_a.push(s);
+    }
+    // A 5ª sessão simultânea do mesmo device_pub é recusada (fecha após autenticar).
+    if let Ok(mut extra) = conectar_rede(addr, &r.rede.identidade_a(), &val_a).await {
+        assert!(
+            extra.ping().await.is_err(),
+            "5ª sessão simultânea do mesmo device_pub deve ser encerrada"
+        );
+    }
+
+    // 4. Limite pré-auth por IP (8): 8 conexões TCP paradas em pré-auth do mesmo IP (127.0.0.1)
+    // saturam a cota pré-auth desse IP -> a 9ª conexão em pré-auth é descartada imediatamente,
+    // enquanto a sessão já autenticada continua funcionando perfeitamente!
+    let mut pre_auth_lentas = Vec::new();
+    for _ in 0..MAX_PRE_AUTH_POR_IP {
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        pre_auth_lentas.push(tcp);
+    }
+    // Aguarda o accept loop registrar as 8 conexões em pré-auth.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    // A 9ª conexão do mesmo IP (enquanto as 8 estão em pré-auth) deve falhar rápido no handshake!
+    let tentativa_9 = tokio::time::timeout(
+        Duration::from_millis(500),
+        conectar_rede(addr, &id_c, &val_c),
+    )
+    .await;
+    assert!(
+        matches!(tentativa_9, Ok(Err(_))),
+        "9ª conexão em pré-auth do mesmo IP deve ser recusada imediatamente (ok={})",
+        matches!(tentativa_9, Ok(Ok(_)))
+    );
+    // Sessão já autenticada continua viva e respondendo sem sofrer impacto da rajada pré-auth!
+    sessoes_a[0].ping().await.unwrap();
+
+    drop(pre_auth_lentas);
+    drop(sessoes_a);
+    let _ = tx.send(true);
+    tokio::time::timeout(Duration::from_secs(15), listener.aguardar()).await.unwrap();
+    armazenamento.fechar();
+}
+
+#[test]
+fn m4_device_pub_invalido_recusado_e_chunk_conflitante_recusado() {
+    let r = rede_com_dispositivos();
+    let dir = tempfile::tempdir().unwrap();
+    let arm = ArmazenamentoLibrarian::abrir(dir.path(), None).unwrap();
+    let dono = arm.dono(&r.rede.dono_id).unwrap();
+    dono.anexar_eventos_log(&r.eventos).unwrap();
+
+    let base = agora_ms() - 10_000;
+    let montar_com_device_pub = |dev_pub: [u8; 32], uuid: &str| {
+        let mut obj = selar_objeto(
+            &r.rede.par_a,
+            &r.rede.k_bancada,
+            1,
+            &r.rede.escopo_bancada(),
+            "itens",
+            uuid,
+            1,
+            base,
+            false,
+            b"{\"dado\":1}",
+            Compressao::Nenhuma,
+        );
+        // Par A (remetente ativo) tenta retransmitir alegando outro `device_pub`, e assina o cabeçalho.
+        obj.device_pub = dev_pub;
+        obj.assinatura_cabecalho = r.rede.par_a.sign(&obj.bytes_para_assinar()).to_bytes().to_vec();
+        obj
+    };
+
+    // 1. device_pub desconhecido -> recusado.
+    let desconhecido = montar_com_device_pub(chave(0x7F).verifying_key().to_bytes(), "u-desc");
+    assert!(matches!(dono.ingerir_objeto(&desconhecido), Err(ErroRede::NaoAutorizado(_))));
+
+    // 2. device_pub revogado -> recusado.
+    let revogado = montar_com_device_pub(r.revogado.verifying_key().to_bytes(), "u-rev");
+    assert!(matches!(dono.ingerir_objeto(&revogado), Err(ErroRede::NaoAutorizado(_))));
+
+    // 3. device_pub não-Par (Companion ativo) -> recusado.
+    let companion = montar_com_device_pub(r.companion.verifying_key().to_bytes(), "u-comp");
+    assert!(matches!(dono.ingerir_objeto(&companion), Err(ErroRede::NaoAutorizado(_))));
+
+    // 4. device_pub Par ativo (par_b) retransmitido por Par A -> aceito!
+    let par_b_ok = montar_com_device_pub(r.par_b.verifying_key().to_bytes(), "u-par-b");
+    assert_eq!(dono.ingerir_objeto(&par_b_ok).unwrap(), ResultadoIngestao::Gravado);
+
+    // 5. ChunkPut com bytes diferentes para o mesmo chunk_hash -> recusado com ErroRede::Cripto!
+    let k_dedup = derivar_chave_dedup(r.rede.k_bancada.as_bytes());
+    let plano1 = vec![0x11u8; 4096];
+    let plano2 = vec![0x22u8; 4096];
+    let chunk_hash = *blake3::keyed_hash(&k_dedup, &plano1).as_bytes();
+    let cab = CabecalhoObjeto {
+        versao_formato: VERSAO_FORMATO,
+        chave_versao: 1,
+        key_id: r.rede.k_bancada.key_id(),
+        compressao: Compressao::Nenhuma,
+        sinal_atencao: false,
+        objeto_tag: chunk_hash,
+    };
+    let aad = AadObjeto {
+        escopo_id: r.rede.escopo_bancada(),
+        chave_versao: 1,
+        tipo_objeto: "chunk".into(),
+        id_objeto: hex(&chunk_hash),
+    };
+    let blob1 = cifrar_objeto(r.rede.k_bancada.as_bytes(), &cab, &aad, &plano1).unwrap();
+    let blob2 = cifrar_objeto(r.rede.k_bancada.as_bytes(), &cab, &aad, &plano2).unwrap();
+    assert_ne!(blob1, blob2);
+
+    assert!(dono.guardar_chunk(&chunk_hash, &blob1).unwrap(), "primeiro chunk é novo");
+    assert!(!dono.guardar_chunk(&chunk_hash, &blob1).unwrap(), "mesmo ciphertext é dedup legítimo");
+    let err_conflito = dono.guardar_chunk(&chunk_hash, &blob2).unwrap_err();
+    assert!(
+        matches!(err_conflito, ErroRede::Cripto(_)),
+        "chunk_hash com ciphertext diferente deve falhar: {err_conflito:?}"
+    );
+    // Conteúdo original permanece intacto.
+    assert_eq!(dono.ler_chunk(&chunk_hash).unwrap().unwrap(), blob1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m5_seed_do_log_no_pareamento_piso_rollback_e_rotacao_k_rede() {
+    let rede = montar_rede();
+
+    // 1. Pareamento com `log_eventos` em `payload_extra` semeia o log imediatamente!
+    let dir_seed = tempfile::tempdir().unwrap();
+    let arm_seed = ArmazenamentoLibrarian::abrir(dir_seed.path(), None).unwrap();
+    let env_k1 = criar_envelope_chave("rede", 1, TipoChave::Rede, &rede.lib.x25519_pub(), rede.k_rede.as_bytes())
+        .unwrap();
+    let payload_extra = serde_json::to_vec(&serde_json::json!({
+        "log_eventos": rede.eventos,
+    }))
+    .unwrap();
+    let membro_semeado = rede
+        .lib
+        .aceitar_boas_vindas(
+            &PacoteBoasVindas {
+                dono_id: rede.dono_id.clone(),
+                atestado: Some(rede.atestado_lib.clone()),
+                envelopes: vec![env_k1],
+                enderecos_pares: vec![],
+                payload_extra,
+            },
+            Some(&arm_seed),
+        )
+        .unwrap();
+    membro_semeado.salvar(dir_seed.path()).unwrap();
+    let dono_semeado = arm_seed.dono(&rede.dono_id).unwrap();
+    assert_eq!(
+        dono_semeado.cabeca_log().unwrap().seq,
+        2,
+        "log precisa estar semeado imediatamente após aceitar_boas_vindas"
+    );
+    assert_eq!(dono_semeado.piso_seq_log().unwrap(), 2);
+
+    // 2. Piso anti-rollback: com log vazio mas piso_seq_log=2, plantar log truncado (seq=1) é recusado!
+    let dir_piso = tempfile::tempdir().unwrap();
+    let arm_piso = ArmazenamentoLibrarian::abrir(dir_piso.path(), None).unwrap();
+    let dono_piso = arm_piso.dono(&rede.dono_id).unwrap();
+    dono_piso.definir_piso_seq_log(2).unwrap();
+    let err_rollback = dono_piso.anexar_eventos_log(&rede.eventos[..1]).unwrap_err();
+    assert!(
+        matches!(err_rollback, ErroRede::ConflitoLog(_)),
+        "rollback abaixo do piso deve ser recusado: {err_rollback:?}"
+    );
+    assert_eq!(dono_piso.cabeca_log().unwrap().seq, 0);
+    // Log completo alcançando o piso (>= 2) é aceito.
+    dono_piso.anexar_eventos_log(&rede.eventos).unwrap();
+    assert_eq!(dono_piso.cabeca_log().unwrap().seq, 2);
+
+    // 3. Rotação de K_rede via EnvelopePut (TipoChave::Rede endereçado ao Librarian, com hash no log assinado):
+    //    atualiza membro.json em disco e passa a aceitar novas conexões mTLS com K_rede v2!
+    let srv_esc = EscalonadorIo::novo(10);
+    let servidor = ServidorLibrarian::novo(Arc::clone(&Arc::new(arm_seed)), srv_esc, Arc::clone(&rede.lib));
+    let (tx, rx) = watch::channel(false);
+    let listener = servidor
+        .iniciar_locatario(membro_semeado, "127.0.0.1:0".parse().unwrap(), rx)
+        .await
+        .unwrap();
+    let addr = listener.endereco;
+
+    let mut sessao_a = conectar_rede(addr, &rede.identidade_a(), &rede.validador_cliente())
+        .await
+        .unwrap();
+    // Par A gera K_rede v2 e publica evento Rotacionar no log assinado com hash do envelope do Librarian.
+    let k_rede_v2 = ChaveSimetrica::gerar_aleatoria().unwrap();
+    let env_v2 = criar_envelope_chave(
+        "rede",
+        2,
+        TipoChave::Rede,
+        &rede.lib.x25519_pub(),
+        k_rede_v2.as_bytes(),
+    )
+    .unwrap();
+    let mut nova_versao = BTreeMap::new();
+    nova_versao.insert("rede".to_string(), 2u32);
+    let ev_rot = EventoLogDispositivos::criar_rotacionar(
+        3,
+        rede.eventos[1].hash,
+        &PayloadRotacionar {
+            motivo: Some("rotação periódica de K_rede".into()),
+            nova_chave_versao: nova_versao,
+            envelopes_hashes: vec![env_v2.hash_blake3],
+            envelopes_removidos: vec![],
+            substituir_envelopes: false,
+        },
+        atelier_core::db::agora(),
+        &rede.par_a,
+    )
+    .unwrap();
+    let (novos_log, _, cabeca3) = sessao_a.anexar_log(vec![ev_rot.clone()]).await.unwrap();
+    assert_eq!((novos_log, cabeca3.seq), (1, 3));
+
+    // Entrega o envelope v2 de K_rede ao Librarian.
+    let (novos_env, _) = sessao_a.enviar_envelopes(vec![env_v2]).await.unwrap();
+    assert_eq!(novos_env, 1);
+
+    // Verifica que `membro.json` em disco foi atualizado com a versão 2 e contém a nova K_rede.
+    let membro_disco = Membro::carregar(dir_seed.path(), &rede.dono_id).unwrap().unwrap();
+    assert_eq!(membro_disco.versao_k_rede_atual(), 2);
+    let membro_json = std::fs::read_to_string(Membro::caminho(dir_seed.path(), &rede.dono_id)).unwrap();
+    assert!(membro_json.contains(&hex(k_rede_v2.as_bytes())));
+
+    // Nova conexão mTLS usando SOMENTE K_rede v2 funciona imediatamente (sem reiniciar o servidor!).
+    let mut eventos3 = rede.eventos.clone();
+    eventos3.push(ev_rot);
+    let val3 = ValidadorPorEstado {
+        estado: Arc::new(reconstruir_estado(&rede.raiz.dono_pub(), &eventos3).unwrap()),
+        dono_id: rede.dono_id.clone(),
+    };
+    let id_a_v2 = IdentidadeTransporte {
+        k_rede_vigentes: vec![(2, ChaveSimetrica::de_bytes(*k_rede_v2.as_bytes()))],
+        chave_privada: rede.par_a.clone(),
+        atestado: rede.atestado_a.clone(),
+    };
+    let mut sessao_v2 = conectar_rede(addr, &id_a_v2, &val3)
+        .await
+        .expect("Librarian deve aceitar K_rede v2 imediatamente após rotação");
+    sessao_v2.ping().await.unwrap();
+
+    drop(sessao_v2);
+    drop(sessao_a);
+    let _ = tx.send(true);
+    tokio::time::timeout(Duration::from_secs(15), listener.aguardar()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn menor_1_e_2_testemunha_outro_device_recusada_e_sessao_expirada_recusada() {
+    let r = rede_com_dispositivos();
+    let dir = tempfile::tempdir().unwrap();
+    let srv = subir_servidor(&r.rede, dir.path()).await;
+    let dono = srv.armazenamento.dono(&r.rede.dono_id).unwrap();
+    dono.anexar_eventos_log(&r.eventos).unwrap();
+
+    let estado_full = Arc::new(reconstruir_estado(&r.rede.raiz.dono_pub(), &r.eventos).unwrap());
+    let validador = ValidadorPorEstado {
+        estado: Arc::clone(&estado_full),
+        dono_id: r.rede.dono_id.clone(),
+    };
+
+    // 1. Menor 2: Par A tenta pedir TestemunhaPedido em nome do Companion (`device_pub != par_pub`).
+    //    Mesmo o pedido estando validamente autoassinado pelo Companion, o servidor DEVE recusar!
+    let mut sessao_a = conectar_rede(srv.addr, &r.rede.identidade_a(), &validador).await.unwrap();
+    let cab = CabecaLog { seq: 2, hash: r.rede.eventos[1].hash };
+    let pedido_do_companion = criar_atestado_renovacao(
+        &r.rede.dono_id,
+        PapelDispositivo::Companion,
+        vec!["assinar".into()],
+        cab,
+        agora_secs(),
+        &r.companion,
+    )
+    .unwrap();
+    let err_outro = sessao_a.pedir_testemunha(pedido_do_companion).await.unwrap_err();
+    assert!(
+        matches!(err_outro, ErroRede::NaoAutorizado(_)),
+        "Par A não pode pedir testemunha para device_pub de outro dispositivo: {err_outro:?}"
+    );
+
+    // 2. Menor 1: Sessão viva cujo atestado expira durante a conexão passa a ser recusada!
+    let agora = agora_secs();
+    let mut atestado_curto = AtestadoVigencia {
+        device_pub: r.rede.par_a.verifying_key().to_bytes(),
+        dono_id: r.rede.dono_id.clone(),
+        papel: PapelDispositivo::Par,
+        capacidades: vec!["admin".into()],
+        emitido_em: agora - 5,
+        expira_em: agora + 2,
+        cabeca_log: cab,
+        assinaturas: vec![],
+    };
+    assinar_atestado(&mut atestado_curto, &r.rede.par_a);
+    atestado_curto.assinaturas.push(AssinaturaAtestado {
+        assinante_pub: r.rede.raiz.dono_pub(),
+        assinatura: r.rede.raiz.assinar_com_raiz(&atestado_curto.bytes_para_assinar()).to_vec(),
+    });
+    let id_curto = IdentidadeTransporte {
+        k_rede_vigentes: vec![(1, ChaveSimetrica::de_bytes(*r.rede.k_rede.as_bytes()))],
+        chave_privada: r.rede.par_a.clone(),
+        atestado: atestado_curto,
+    };
+    let mut sessao_curta = conectar_rede(srv.addr, &id_curto, &validador)
+        .await
+        .expect("conecta enquanto atestado curto ainda é válido");
+    sessao_curta.ping().await.expect("funciona antes de expirar");
+
+    // Espera o atestado expirar mantendo a mesma sessão TCP/TLS viva.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let err_expirada = sessao_curta.requisitar(&Mensagem::EscoposLista).await.unwrap_err();
+    assert!(
+        matches!(err_expirada, ErroRede::VigenciaInvalida(_)),
+        "sessão viva expirada deve retornar VigenciaInvalida: {err_expirada:?}"
+    );
+    let err_ping_exp = sessao_curta.ping().await.unwrap_err();
+    assert!(
+        matches!(err_ping_exp, ErroRede::VigenciaInvalida(_)),
+        "até Ping deve ser recusado em sessão expirada: {err_ping_exp:?}"
+    );
+
+    drop(sessao_curta);
+    drop(sessao_a);
+    srv.encerrar().await;
 }

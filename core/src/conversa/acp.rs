@@ -54,6 +54,8 @@ impl Cliente {
             .kill_on_drop(true);
         // rodando de um AppImage: o agente não herda as bibliotecas da imagem
         crate::sistema::ambiente_limpo_tokio(&mut c);
+        // garante que uma conversa raiz nunca herde ATELIER_FILHA de um processo pai
+        c.env_remove("ATELIER_FILHA");
         for (k, v) in &l.env {
             c.env(k, v);
         }

@@ -10,7 +10,7 @@ import { apiConversa, type SituacaoAgente } from "./Conversa";
 import { CAPACIDADES, FAZ, PROVEDORES, type CapacidadeId, type ModeloOrq, type ProvedorId, type ProvedorOrq } from "./modelosOrquestrador";
 import "./orquestrador.css";
 
-type PrefsOrq = { escolhe: string; liberados: string[]; vetados: string[]; diretivas: Record<string, string>; ligado: boolean; juntas?: number };
+type PrefsOrq = { escolhe: string; liberados: string[]; vetados: string[]; diretivas: Record<string, string>; ligado: boolean; juntas?: number; juntas_global?: number; guarda_comandos?: boolean };
 const chaveDe = (p: ProvedorId, m: string) => `${p}/${m}`;
 /** os que vêm marcados de fábrica no Mix & match */
 const DE_FABRICA = PROVEDORES.flatMap((p) => p.modelos.filter((m) => !m.desligado).map((m) => chaveDe(p.id, m.id)));
@@ -121,9 +121,9 @@ export function SecaoOrquestrador({ prefs, mudar: mudarPrefs }: { prefs: Prefere
         </div>
 
         <LinhaConfig
-          rotulo="Tarefas ao mesmo tempo"
+          rotulo="Tarefas por orquestrador"
           descricao="De 1 a 10 por conversa. As outras aguardam na fila."
-          alvo="Tarefas ao mesmo tempo"
+          alvo="Tarefas por orquestrador"
         >
           <input
             className="campo"
@@ -132,7 +132,7 @@ export function SecaoOrquestrador({ prefs, mudar: mudarPrefs }: { prefs: Prefere
             max={10}
             step={1}
             style={{ width: 76 }}
-            aria-label="Tarefas ao mesmo tempo"
+            aria-label="Tarefas por orquestrador"
             key={p.juntas ?? 3}
             defaultValue={p.juntas ?? 3}
             onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
@@ -142,6 +142,39 @@ export function SecaoOrquestrador({ prefs, mudar: mudarPrefs }: { prefs: Prefere
               if (n !== (p.juntas ?? 3)) mudar({ juntas: n });
             }}
           />
+        </LinhaConfig>
+
+        <LinhaConfig
+          rotulo="Limite global no atelier"
+          descricao="Máximo de tarefas despachadas rodando juntas em todo o atelier. As excedentes aguardam em fila compartilhada."
+          alvo="Limite global no atelier"
+        >
+          <input
+            className="campo"
+            type="number"
+            min={1}
+            max={20}
+            step={1}
+            style={{ width: 76 }}
+            aria-label="Limite global no atelier"
+            key={p.juntas_global ?? 6}
+            defaultValue={p.juntas_global ?? 6}
+            onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+            onBlur={(e) => {
+              const valor = e.currentTarget.valueAsNumber;
+              const n = Number.isNaN(valor) ? 6 : Math.min(20, Math.max(1, Math.round(valor)));
+              e.target.value = String(n);
+              if (n !== (p.juntas_global ?? 6)) mudar({ juntas_global: n });
+            }}
+          />
+        </LinhaConfig>
+
+        <LinhaConfig
+          rotulo="Proteger orquestrador contra comandos demorados"
+          descricao="Bloqueia apenas comandos que travam o turno por minutos (builds, testes longos, gh run watch, sleep longo), deixando git e leituras rápidas livres."
+          alvo="Proteger orquestrador contra comandos demorados"
+        >
+          <Interruptor ligado={p.guarda_comandos ?? true} aoMudar={(v) => mudar({ guarda_comandos: v })} />
         </LinhaConfig>
 
         <LinhaConfig

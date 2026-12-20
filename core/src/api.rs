@@ -176,6 +176,16 @@ impl Estado {
         }
     }
 
+    /// Preferência `orquestrador.guarda_comandos()` em memória (ultraleve, sem I/O).
+    pub fn guarda_comandos_orquestrador(&self) -> bool {
+        self.cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .preferencias
+            .orquestrador
+            .guarda_comandos()
+    }
+
     /// Procura uma bancada configurada pelo caminho (case/separador tolerante) ou por `bancada_id`.
     pub(crate) fn encontrar_bancada(&self, chave: &str) -> Option<Bancada> {
         let chave = chave.trim();
@@ -382,6 +392,7 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/conversas/{id}/aba-fechada", post(crate::conversa::aba_fechada))
         .route("/api/conversas/{id}/ramo", post(crate::conversa::ramo))
         .route("/api/conversas/{id}/mencoes", get(crate::conversa::mencoes))
+        .route("/api/conversas/{id}/orquestrando", get(crate::conversa::orquestrando))
         .route("/api/conversas/{id}/ferramenta", post(crate::conversa::ferramenta))
         .route("/api/conversas/{id}/ws", get(crate::conversa::ws))
         .route("/api/chat", get(crate::conversa::chat::rotas::ler))
@@ -2352,7 +2363,7 @@ fn gravar_preferencias(b: &Banco, d: &Value) -> db::Res<bancada::Preferencias> {
     if let Some(i) = d.get("idioma").and_then(|v| v.as_str()) {
         cfg.preferencias.idioma = i.into();
     }
-    // zoom, backup, captura, lixeira: mescla só o que veio
+    // Mescla apenas os campos enviados, inclusive os dois limites independentes de orquestrador.
     let mut atual = serde_json::to_value(&cfg.preferencias).map_err(|e| Erro::Invalido(e.to_string()))?;
     for chave in ["zoom", "painel_padrao", "conversa_agente", "backup", "captura", "lixeira", "editor", "agentes", "atualizacao", "atalhos", "janela", "orquestrador", "telemetria", "graficos"] {
         match (d.get(chave), atual.get_mut(chave)) {

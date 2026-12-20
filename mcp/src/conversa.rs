@@ -12,7 +12,7 @@ const MANUAL: &str = include_str!("componentes.md");
 const INSTRUCOES: &str = "Ferramentas da conversa do atelier em que você está (o chat que o Paulo vê). `plano`: a lista de \
 tarefas ao lado do chat. `mostrar`: desenha componentes ricos no chat (gráficos, tabelas, formulários, cartões) a partir de \
 um programa OpenUI Lang; use para números, comparações, passo a passo e formulários, sem esperar o pedido; leia `como_mostrar` uma vez antes do primeiro uso. `perguntar`: pergunta com opções (várias de uma vez em `perguntas`); o chat desenha na ordem em que chega, então escreva o contexto antes de chamar (nunca depois) e encerre o turno ao retornar; a resposta \
-chega como a próxima mensagem. `conversas`, `ler_conversa`, `buscar_conversas`: as outras conversas da árvore do workspace. `modelos`, `despachar`, `tarefas`, `parar_tarefa`: só no modo Orquestrar, para passar \
+chega como a próxima mensagem. `conversas`, `ler_conversa`, `buscar_conversas`: as outras conversas da árvore do workspace. `modelos`, `despachar`, `tarefas`, `parar_tarefa`, `entregar_tarefa`: só no modo Orquestrar, para passar \
 tarefas a outros modelos; `esperando`, também só nele, mostra ao Paulo o que você aguarda de fora. `chat`, `falar`: o Swarm — os outros agentes do atelier, cada um na conversa dele.";
 
 fn ferramentas() -> Value {
@@ -134,7 +134,7 @@ fn ferramentas() -> Value {
         },
         {
             "name": "esperando",
-            "description": "Só no modo Orquestrar: mostra ao Paulo, no card Orquestração, o que você está esperando de fora (um build no GitHub, os instaladores de uma versão, um comando demorado em segundo plano). Para registrar: `o_que` (e `link`, `tipico_min` se souber); volta um id. Quando souber o resultado: `id` e `fim`. Não vigia nada: quem confere é você. Sem o fim, vira \"sem notícia\" em 2 h (no dobro do tempo típico, se for mais) e sai.",
+            "description": "Só no modo Orquestrar: mostra ao Paulo, no card Orquestração, o que você está esperando de fora (um build no GitHub, os instaladores de uma versão, um comando demorado em segundo plano). Para registrar: `o_que` (e `link`, `tipico_min` se souber); volta um id. Links de runs do GitHub Actions (`https://github.com/<owner>/<repo>/actions/runs/<id>`) são vigiados automaticamente pelo atelier em segundo plano: a tela mostra o progresso ao vivo e o orquestrador é acordado sozinho quando o run terminar (não rode `gh run watch` nem crie worker vigia). Para outros links, a espera segue manual: quando souber o resultado, encerre com `id` e `fim`. Sem o fim, vira \"sem notícia\" em 2 h (no dobro do tempo típico, se for mais) e sai.",
             "inputSchema": { "type": "object", "properties": {
                 "conversa": conversa,
                 "o_que": { "type": "string", "description": "registrar: o que se espera, numa frase curta" },
@@ -146,8 +146,13 @@ fn ferramentas() -> Value {
         },
         {
             "name": "tarefas",
-            "description": "Só no modo Orquestrar: em que pé está cada tarefa que você passou. O relato chega sozinho: não fique consultando.",
+            "description": "Só no modo Orquestrar: em que pé está cada tarefa que você passou, com \"ocioso há X min\" (e o motivo) quando uma ficou sem atividade. O relato chega sozinho: não fique consultando.",
             "inputSchema": { "type": "object", "properties": { "conversa": conversa } }
+        },
+        {
+            "name": "entregar_tarefa",
+            "description": "Só no modo Orquestrar: uma tarefa escreveu a resposta e o turno dela não fechou (o `tarefas` mostra \"ocioso há X min\"). Depois de conferir com `ler_conversa` que a resposta está completa, entrega o que ela já escreveu como o relato dela, fecha o processo travado e libera a vaga na fila. Só vale para tarefa rodando que já escreveu alguma resposta neste turno.",
+            "inputSchema": { "type": "object", "properties": { "conversa": conversa, "tarefa_id": { "type": "integer" } }, "required": ["tarefa_id"] }
         },
         {
             "name": "parar_tarefa",

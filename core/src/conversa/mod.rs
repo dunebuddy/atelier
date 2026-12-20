@@ -54,6 +54,7 @@ type R = Result<Json<Value>, Erro>;
 /// Uma conversa viva (com ator rodando). A tela lê o quadro direto (foto ao conectar) e recebe as mudanças pela
 /// `saida`; os pedidos vão ao ator pelo `cmd`.
 pub struct Viva {
+    bancada: String,
     cmd: mpsc::UnboundedSender<Cmd>,
     saida: broadcast::Sender<String>,
     quadro: Mutex<Quadro>,
@@ -228,6 +229,8 @@ struct Quadro {
     equipe: Vec<Value>,
     /// o que espera o Paulo (pendencias.rs)
     pendencias: Vec<Value>,
+    /// só da tarefa: a saúde do turno (watchdog, orquestra.rs). Fica na memória; não vai ao banco nem ao sync
+    saude: Option<orquestra::SaudeTarefa>,
 }
 
 /// O texto da primeira sugestão de um `prompt_suggestions_update` (ACP, ainda instável).
@@ -469,14 +472,16 @@ fn obter(bancada: &str, id: i64) -> Result<Arc<Viva>, Erro> {
     let linha = banco::ler(&conn, id)?;
     let eventos = banco::eventos(&conn, id)?;
     let nota = orquestra::recuperar(&conn, id, |c| vivas.contains_key(&(chave(bancada), c)));
-    let equipe = orquestra::equipe(&conn, id);
+    // `VIVAS` está presa aqui: a saúde sai de `vivas`, sem travar de novo. Os motivos da fila (outras bancadas vivas) vêm no `rodar`.
+    let equipe = orquestra::equipe_com(&conn, id, |c| vivas.get(&(chave(bancada), c)).and_then(|v| orquestra::saude_da(v)));
     // ao carregar ninguém espera resposta de formulário nem de permissão: só as perguntas continuam
     let pendencias = pendencias::calcular(&eventos, |_, _| false, &equipe, &linha.estado["equipe_ignorada"]);
     let (tx, rx) = mpsc::unbounded_channel();
     let viva = Arc::new(Viva {
+        bancada: bancada.to_string(),
         cmd: tx,
         saida: broadcast::channel(1024).0,
-        quadro: Mutex::new(Quadro { linha, eventos, trabalhando: false, iniciando: false, fila: vec![], proximo_id: 1, fila_passou: 0, sugestao: None, equipe, pendencias }),
+        quadro: Mutex::new(Quadro { linha, eventos, trabalhando: false, iniciando: false, fila: vec![], proximo_id: 1, fila_passou: 0, sugestao: None, equipe, pendencias, saude: None }),
         assinantes_remotos: Arc::new(AtomicUsize::new(0)),
     });
     vivas.insert((chave(bancada), id), viva.clone());
@@ -674,8 +679,26 @@ pub enum Cmd {
         opcao: String,
         responder: oneshot::Sender<Result<(), String>>,
     },
+    /// tarefa: entrega ao orquestrador o que ela já escreveu neste turno e fecha o processo (orquestra.rs)
+    EntregarEscrito,
     Chat(chat::Pedido),
     Ferramenta { nome: String, args: Value, resp: oneshot::Sender<Result<Value, String>> },
+    /// Progresso ao vivo do vigia de uma espera (esperas.rs)
+    EsperaAtualizada {
+        id: u64,
+        vigiado: Option<bool>,
+        status_externo: Option<String>,
+        detalhe: Option<String>,
+    },
+    /// Conclusão detectada pelo vigia de uma espera (esperas.rs)
+    EsperaConcluida {
+        id: u64,
+        fim: String,
+        resumo: String,
+        status_externo: Option<String>,
+        conclusao: Option<String>,
+        detalhe: Option<String>,
+    },
     Fechar,
 }
 
@@ -763,6 +786,11 @@ struct Ator {
     /// o último "o que faz agora" que a tarefa contou, e quando
     contou: String,
     contou_em: Instant,
+    /// watchdog: a última vez que o agente fez algo que conta (texto, pensamento, ferramenta), e a hora dela
+    ultima_atividade: Instant,
+    ultima_atividade_iso: String,
+    /// watchdog: o último alerta que já foi dito ao orquestrador neste episódio de ociosidade
+    alerta_enviado: Option<&'static str>,
     /// o que os comandos do agente mudam nos arquivos
     vigia: mudou::Vigia,
     chat: chat::NoAtor,
@@ -922,15 +950,20 @@ impl Ator {
             precisa_historico, carregando: false, corrente: None, ferramentas: HashMap::new(), nota, planejar_aplicado: None, formularios: HashMap::new(),
             compactacoes: HashMap::new(), permissoes: HashMap::new(), sujos: BTreeSet::new(), streaming_sem_sync: BTreeSet::new(), linha_suja: false,
             ultimo_sinal: Instant::now(), enviado_em: None, respondeu: false, partida_fria: false, sem_tela: None, teve_tela: false, aba_fechada: false, sem_uso: None, falhou_ao_gravar: false, avisado: None, empurrada: None, segundo_plano: vec![], proximo_componente: n as u64 + 1,
-            orquestrar_aplicado: false, pai, entregar: None, contou: String::new(), contou_em: Instant::now(), vigia: Default::default(), chat: Default::default(),
+            orquestrar_aplicado: false, pai, entregar: None, contou: String::new(), contou_em: Instant::now(), ultima_atividade: Instant::now(), ultima_atividade_iso: db::agora(), alerta_enviado: None, vigia: Default::default(), chat: Default::default(),
             mcp_logins: HashMap::new(), mcp_sem_login: BTreeSet::new(), mudo: None, mcp_fim: None,
         };
         a.mcp_retomar();
+        a.retomar_esperas_vigiadas();
         a
     }
 
     async fn rodar(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
         let mut relogio = tokio::time::interval(Duration::from_millis(400));
+        // A foto inicial foi lida com `VIVAS` presa (sem motivos da fila nem saúde de fora). Agora que ela está livre, completa.
+        if self.q(|q| q.equipe.iter().any(|t| matches!(t["estado"].as_str(), Some("fila" | "rodando")))) {
+            self.ler_equipe();
+        }
         // a conversa importada carrega o histórico do agente logo ao abrir
         let importar = self.q(|q| q.linha.estado["importar"] == true);
         if importar {
@@ -1212,7 +1245,17 @@ impl Ator {
             || nova_linha.mandatario_geracao > ant_gen;
 
         if bastao_mudou {
-            chat::rotas::dominio::assumiu_bastao_arvore(&self.bancada, &[self.id], &nova_linha.mandatario_device_id, nova_linha.mandatario_geracao.max(0) as u64, false);
+            chat::rotas::dominio::assumiu_bastao_arvore(
+                &self.bancada,
+                &[self.id],
+                &nova_linha.mandatario_device_id,
+                nova_linha.mandatario_geracao.max(0) as u64,
+                false,
+            );
+            // O vigia de CI só escreve onde este dispositivo é o mandatário: com o bastão fora, ele para.
+            if !banco::eh_mandatario_local(&nova_linha, &local_dev) {
+                esperas::cancelar_vigias_da_conversa(&self.bancada, self.id);
+            }
             self.encerrar_agente();
             self.turno = None;
             self.corrente = None;
@@ -1226,7 +1269,7 @@ impl Ator {
             self.falhou_ao_gravar = false;
 
             let novos_eventos = banco::eventos(&self.conn, self.id).unwrap_or_default();
-            let equipe = orquestra::equipe(&self.conn, self.id);
+            let equipe = orquestra::equipe(&self.bancada, &self.conn, self.id);
             let pendencias = pendencias::calcular(
                 &novos_eventos,
                 |_, _| false,
@@ -1287,7 +1330,7 @@ impl Ator {
             .chain(corrente_idx)
             .collect();
 
-        let equipe = orquestra::equipe(&self.conn, self.id);
+        let equipe = orquestra::equipe(&self.bancada, &self.conn, self.id);
         let perm_keys: HashSet<usize> = self.permissoes.keys().copied().collect();
         let form_keys: HashSet<usize> = self.formularios.keys().copied().collect();
 
@@ -1409,6 +1452,7 @@ impl Ator {
 
         // A3: guard RAII garante descongelamento de toda a árvore em qualquer retorno ou erro.
         let _descongelar_guard = orquestra::DescongelarGuard::congelar(&self.bancada, arvore_ids.clone());
+        esperas::cancelar_vigias_da_arvore(&self.bancada, &arvore_ids);
 
         if forcar_parar {
             orquestra::parar_tarefas_locais(&self.bancada, &arvore_ids);
@@ -2188,7 +2232,13 @@ impl Ator {
                 ));
             }
         };
-        let l = agentes::lancamento(&agente, yolo, &cwd)?;
+        let mut l = agentes::lancamento(&agente, yolo, &cwd)?;
+        l.env.push(("ATELIER_CONVERSA".into(), self.id.to_string()));
+        l.env.push(("ATELIER_PORTA".into(), crate::api::porta().to_string()));
+        l.env.push(("ATELIER_BANCADA".into(), self.bancada.clone()));
+        if self.pai.is_some() {
+            l.env.push(("ATELIER_FILHA".into(), "1".into()));
+        }
         let (c, mut rx) = Cliente::abrir(&l)?;
         let ini = match acp::iniciar(&c).await { Ok(i) => i, Err(e) => return Err(format!("{e}\n{}", c.ultimo_erro().await)) };
         let caps = ini["agentCapabilities"].clone();
@@ -2358,6 +2408,7 @@ impl Ator {
                 }
             }
             Cmd::Parar => self.parar().await,
+            Cmd::EntregarEscrito => self.entregar_o_escrito().await,
             Cmd::McpLogin { evento, acao } => self.mcp_acao(evento, &acao).await,
             Cmd::McpConferido { evento, estado } => self.mcp_conferido(evento, estado).await,
             Cmd::McpSemLogin { nomes } => self.mcp_faltam(nomes),
@@ -2575,6 +2626,12 @@ impl Ator {
             }
             Cmd::Ferramenta { nome, args, resp } => {
                 let _ = resp.send(self.ferramenta(&nome, &args));
+            }
+            Cmd::EsperaAtualizada { id, vigiado, status_externo, detalhe } => {
+                self.atualizar_espera(id, vigiado, status_externo, detalhe);
+            }
+            Cmd::EsperaConcluida { id, fim, resumo, status_externo, conclusao, detalhe } => {
+                self.concluir_espera(id, fim, resumo, status_externo, conclusao, detalhe).await;
             }
             Cmd::Chat(p) => self.pedido_do_chat(p).await,
             Cmd::Fechar => {}
@@ -2907,6 +2964,7 @@ impl Ator {
         }
         self.corrente = None;
         self.q(|q| q.trabalhando = false);
+        self.zerar_saude();
         let motivo = match r {
             Ok(v) => {
                 let m = v["stopReason"].as_str().unwrap_or("end_turn").to_string();
@@ -2980,7 +3038,12 @@ impl Ator {
 
     async fn tratar_entrada(&mut self, c: &Arc<Cliente>, e: Entrada) {
         match e {
-            Entrada::Aviso { metodo, params } if metodo == "session/update" => self.atualizacao(&params["update"]),
+            Entrada::Aviso { metodo, params } if metodo == "session/update" => {
+                if !self.carregando && matches!(params["update"]["sessionUpdate"].as_str(), Some("agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update")) {
+                    self.atividade();
+                }
+                self.atualizacao(&params["update"])
+            }
             Entrada::Aviso { metodo, params } => self.mcp_aviso(c, &metodo, &params).await,
             Entrada::Pedido { id, metodo, params } => {
                 if metodo == "session/request_permission" {
@@ -3816,6 +3879,7 @@ pub async fn mudar(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Va
 
 pub async fn apagar(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     let banc = bancada_de(&b)?;
+    esperas::cancelar_vigias_da_conversa(&banc.caminho, id);
     let caminho = banc.caminho.clone();
     bloqueando(move || { orquestra::dispensar(&caminho, &conexao(&caminho)?, id); Ok(()) }).await?;
     if let Some(v) = VIVAS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(chave(&banc.caminho), id)) {
@@ -4249,6 +4313,31 @@ pub async fn importar(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     .await?;
     obter(&banc.caminho, id)?;
     Ok(Json(json!({ "id": id })))
+}
+
+/// `GET /api/conversas/{id}/orquestrando`: consulta ultraleve usada pelo hook `pre-tool`.
+pub async fn orquestrando(State(b): State<Banco>, Path(id): Path<i64>) -> R {
+    let guarda = b.guarda_comandos_orquestrador();
+    let Ok(banc) = bancada_de(&b) else {
+        return Ok(Json(json!({ "orquestrando": false, "guarda": guarda })));
+    };
+    if let Some(viva) = viva_se_houver(&banc.caminho, id) {
+        let orq = {
+            let q = viva.quadro.lock().unwrap_or_else(|e| e.into_inner());
+            q.linha.pai_id.is_none() && q.linha.estado["orquestrar"] == true
+        };
+        return Ok(Json(json!({ "orquestrando": orq, "guarda": guarda })));
+    }
+    let caminho = banc.caminho.clone();
+    let orq = bloqueando(move || {
+        let conn = conexao(&caminho)?;
+        Ok(banco::ler(&conn, id)
+            .map(|l| l.pai_id.is_none() && l.estado["orquestrar"] == true)
+            .unwrap_or(false))
+    })
+    .await
+    .unwrap_or(false);
+    Ok(Json(json!({ "orquestrando": orq, "guarda": guarda })))
 }
 
 /// `POST /api/conversas/{id}/ferramenta { nome, args }`: as ferramentas do MCP `atelier-conversa`.
@@ -4761,6 +4850,7 @@ mod testes_sync_ator {
         let linha = banco::ler(&conn, cid).unwrap();
         let (tx, _rx) = mpsc::unbounded_channel();
         let viva = Arc::new(Viva {
+            bancada: dir.to_string_lossy().into_owned(),
             cmd: tx,
             saida: broadcast::channel(16).0,
             quadro: Mutex::new(Quadro {
@@ -4774,6 +4864,7 @@ mod testes_sync_ator {
                 sugestao: None,
                 equipe: vec![],
                 pendencias: vec![],
+                saude: None,
             }),
             assinantes_remotos: Arc::new(AtomicUsize::new(0)),
         });
@@ -4820,6 +4911,7 @@ mod testes_concorrencia {
         let pendencias = pendencias::calcular(&eventos, |_, _| false, &[], &linha.estado["equipe_ignorada"]);
         let (tx, _rx) = mpsc::unbounded_channel();
         let viva = Arc::new(Viva {
+            bancada: bancada.to_string(),
             cmd: tx,
             saida: broadcast::channel(1024).0,
             quadro: Mutex::new(Quadro {
@@ -4833,6 +4925,7 @@ mod testes_concorrencia {
                 sugestao: None,
                 equipe: vec![],
                 pendencias,
+                saude: None,
             }),
             assinantes_remotos: Arc::new(AtomicUsize::new(0)),
         });
@@ -5013,6 +5106,7 @@ mod testes_issue_135 {
         let linha = banco::ler(&conn, id).unwrap();
         let (tx, _rx) = mpsc::unbounded_channel();
         let viva = Arc::new(Viva {
+            bancada: String::new(),
             cmd: tx,
             saida: broadcast::channel(64).0,
             quadro: Mutex::new(Quadro {
@@ -5026,6 +5120,7 @@ mod testes_issue_135 {
                 sugestao: None,
                 equipe: vec![],
                 pendencias: vec![],
+                saude: None,
             }),
             assinantes_remotos: Arc::new(AtomicUsize::new(0)),
         });

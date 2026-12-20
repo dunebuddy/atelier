@@ -15,6 +15,7 @@ use std::io::{BufRead, Write};
 const VERSAO_PROTOCOLO: &str = "2025-06-18";
 
 mod conversa;
+mod guarda;
 
 /// `atelier-mcp hook <trabalhando|esperando|terminou>`: o hook dos agentes (instalado em Integrações). Só age dentro
 /// de um terminal do atelier (`ATELIER_SESSAO`); avisa a API e sai sempre com sucesso, rápido, para nunca travar o
@@ -53,6 +54,10 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("hook") {
         let evento = args.get(2).map(String::as_str).unwrap_or("");
+        if evento == "pre-tool" {
+            guarda::executar_hook(args.get(3).map(String::as_str));
+            return;
+        }
         // Antigravity: manda o JSON do evento pela entrada e espera JSON de volta (o Stop exige `decision`; qualquer
         // valor que não seja "continue" deixa o agente parar)
         let antigravity = args.get(3).map(String::as_str) == Some("antigravity");

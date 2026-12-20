@@ -1594,6 +1594,7 @@ pub fn executar_chat_chamar(amb: &AmbienteRpcChat<'_>, ped: &PedidoChatChamar<'_
         sha256_comando_real: None,
         tipo_opcao_permissao: None,
         spec_pergunta_pendente: None,
+        chave_p256_pinada: None,
     };
     if let Err(neg) = validar_politica_rpc(&ctx_pol, OperacaoPoliticaRpc::ChatChamar { bancada_id: ped.bancada_id }) {
         return nega(neg.codigo, neg.motivo);

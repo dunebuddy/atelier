@@ -1156,6 +1156,7 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
                     geracao_esperada: 1,
                     acao,
                     assinatura_permissao,
+                    assinatura_permissao_v2: None,
                 },
             )
             .await
@@ -1291,6 +1292,7 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
                     geracao_esperada: 0,
                     acao: AcaoConversaRemota::Parar,
                     assinatura_permissao: None,
+                    assinatura_permissao_v2: None,
                 },
             )
             .await
@@ -1348,6 +1350,7 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
                     geracao_esperada: 1,
                     acao: AcaoConversaRemota::Parar,
                     assinatura_permissao: None,
+                    assinatura_permissao_v2: None,
                 },
             )
             .await
@@ -1423,6 +1426,7 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
                         expira_em: exp_valido,
                     },
                     assinatura_permissao: Some(sig),
+                    assinatura_permissao_v2: None,
                 },
             )
             .await
@@ -1471,6 +1475,7 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
                         expira_em: exp_passado,
                     },
                     assinatura_permissao: Some(sig),
+                    assinatura_permissao_v2: None,
                 },
             )
             .await
@@ -1519,6 +1524,7 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
                         expira_em: exp_valido,
                     },
                     assinatura_permissao: Some(sig_invalida),
+                    assinatura_permissao_v2: None,
                 },
             )
             .await

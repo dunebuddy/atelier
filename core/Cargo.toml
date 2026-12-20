@@ -23,6 +23,7 @@ rede = [
     "dep:qrcode",
     "dep:flate2",
     "dep:notify",
+    "dep:ring",
 ]
 
 [dependencies]
@@ -76,6 +77,8 @@ if-addrs = { version = "0.13", optional = true }
 qrcode = { version = "0.14", default-features = false, optional = true }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
 notify = { version = "8", optional = true }
+# verificador ECDSA P-256 da `assinatura_permissao_v2` do Companion (já no Cargo.lock via rustls/rcgen: zero crate nova)
+ring = { version = "0.17", optional = true }
 
 [dev-dependencies]
 # os testes do chat (tests/chat.rs) ligam no WebSocket como a tela faz; a mesma versão que o axum já usa

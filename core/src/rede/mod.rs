@@ -9,6 +9,7 @@ pub mod api;
 pub mod carga;
 pub mod catalogo;
 pub mod chaveiro;
+pub mod companion_rpc;
 pub mod cripto;
 pub mod descoberta;
 pub mod gerente;

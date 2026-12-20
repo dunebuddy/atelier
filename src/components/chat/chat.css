@@ -180,3 +180,15 @@
 .ch-calado { align-self: flex-start; margin-left: 29px; font-size: 12px; font-style: italic; color: var(--texto-3); }
 
 :is(.ch-tela, .ch-dialogo, .ch-ficha) button:focus-visible, .ch-tela .cv-rolagem:focus-visible { outline: 2px solid var(--acento); outline-offset: -2px; }
+
+/* agentes de outro computador, ficha e desambiguação */
+.ch-estado.offline { opacity: .75; font-style: italic; }
+.ch-remoto { font-size: 12px; color: var(--texto-3); }
+.ch-remoto.aviso { color: var(--t-orange); }
+.ch-ficha > .ch-remoto { line-height: 1.35; }
+.ch-autor-humano { align-self: flex-end; font-size: 12px; font-weight: 600; color: var(--texto-2); }
+.ch-desambiguar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; padding: 0 4px 6px; font-size: 12.5px; color: var(--t-orange); }
+.ch-desambiguar > span { display: inline-flex; align-items: center; gap: 5px; }
+.ch-desambiguar > button { padding: 1px 8px; border-radius: 99px; background: var(--hover); color: var(--texto); }
+.ch-desambiguar > button:hover { background: var(--borda); }
+.ch-desambiguar > .ch-fecha { margin-left: auto; background: none; color: var(--texto-3); }

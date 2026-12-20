@@ -54,7 +54,7 @@ export function nomear(agentes: Agente[]): Nomes {
 // ---------- mostrar ----------
 
 /** Um endereço citado (`casa/12`; `casa/12-2` é a segunda conversa que teve aquele número), fora de trecho de código. */
-const CITADO = /(```[\s\S]*?(?:```|$)|`[^`\n]*`)|@([a-z0-9-]+\/\d+(?:-\d+)?)/g;
+const CITADO = /(```[\s\S]*?(?:```|$)|`[^`\n]*`)|@([a-z0-9-]+\/\d+(?:-(?:\d+|[0-9a-f]{4}))?)/g;
 
 const existe = (nomes: Nomes, id?: string) => !!id && nomes.nome(id) !== id;
 

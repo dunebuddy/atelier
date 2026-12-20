@@ -1,0 +1,112 @@
+package br.com.atelier.companion.ui.screens
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import br.com.atelier.companion.Sessao
+import br.com.atelier.companion.model.*
+import br.com.atelier.companion.theme.*
+import br.com.atelier.companion.ui.components.*
+
+@Composable
+fun ArquivosTab(
+    sessao: Sessao,
+    conversa: ConversaResumo,
+    visivel: Boolean,
+    abrir: (String) -> Unit,
+    chat: () -> Unit,
+) {
+    if (!conversa.temWorkspace) {
+        Text(
+            "Ainda não há arquivos nesta conversa.",
+            Modifier.padding(margem),
+            color = cores.textSecondary,
+        )
+        return
+    }
+    val repo = sessao.repo
+    var pasta by rememberSaveable { mutableStateOf("") }
+    val alterados by repo.alterados.collectAsState()
+    val carga by repo.transferencia.collectAsState()
+    val raiz = pasta.isEmpty()
+    val entradas by
+        produceState(emptyList<EntradaWorkspace>(), pasta) { value = repo.listarPasta(pasta) }
+    BackHandler(visivel && !raiz) { pasta = pasta.substringBeforeLast('/', "") }
+    key(pasta) {
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = margem, vertical = 8.dp),
+        ) {
+            if (raiz) {
+                item { Secao("Alterados nesta conversa") }
+                items(alterados) { a ->
+                    Linha(
+                        Icons.Outlined.Code,
+                        a.caminho.substringAfterLast('/'),
+                        "${a.caminho.substringBeforeLast('/')}  ·  ${a.horario}",
+                        true,
+                        { ContagemDiff(a) },
+                    ) {
+                        abrir(a.caminho)
+                    }
+                }
+                item { HorizontalDivider(Modifier.padding(top = 10.dp)) }
+            } else
+                item {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton({ pasta = pasta.substringBeforeLast('/', "") }) {
+                            Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Pasta anterior")
+                        }
+                        TextButton({ pasta = "" }) { Text("Raiz") }
+                        Text("/  $pasta", style = tipos.labelMedium)
+                    }
+                }
+            if (entradas.any { it.pasta }) item { Secao("Pastas") }
+            items(entradas.filter { it.pasta }) { dir ->
+                Linha(
+                    Icons.Outlined.FolderOpen,
+                    dir.caminho.substringAfterLast('/').replaceFirstChar { it.uppercase() },
+                    fim = { Icon(Icons.Outlined.ChevronRight, null, tint = cores.textSecondary) },
+                ) {
+                    pasta = dir.caminho
+                }
+            }
+            item { Secao(if (raiz) "Outros arquivos" else "Arquivos") }
+            items(entradas.filterNot { it.pasta }) { arq ->
+                val grande = arq.caminho.endsWith(".pdf")
+                Linha(
+                    when {
+                        grande -> Icons.Outlined.Download
+                        arq.imagem != null -> Icons.Outlined.Image
+                        else -> Icons.Outlined.Description
+                    },
+                    arq.caminho.substringAfterLast('/'),
+                    fim = {
+                        Text(arq.tamanho, style = tipos.labelMedium, color = cores.textSecondary)
+                    },
+                ) {
+                    if (grande) sessao.executar { baixar(arq.caminho) } else abrir(arq.caminho)
+                }
+            }
+            carga?.let { transferencia ->
+                item {
+                    TransferProgress(
+                        transferencia,
+                        { sessao.executar { cancelarTransferencia() } },
+                        chat,
+                    )
+                }
+            }
+        }
+    }
+}

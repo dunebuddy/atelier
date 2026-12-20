@@ -2,6 +2,7 @@
 // pasta é a raiz da bancada (o agente aberto ali coordena tudo). Terminal aberto num workspace nasce na pasta dele. Um workspace é o estado do painel de
 // trabalho (metades, janelas, terminais). Fica guardado por bancada: ao reabrir o app, as janelas voltam (os
 // terminais voltam parados). Os workspaces abertos nesta sessão ficam vivos por trás quando se troca de um para outro.
+import { EntradaWorkspaceSync, WorkspaceRemoto } from "./api";
 import * as P from "./painel";
 import { EstadoPainel } from "./painel";
 import { guardar, ler, Rota } from "./ui";
@@ -83,6 +84,97 @@ export function salvar(bancada: string, w: Workspaces) {
   const info = Object.fromEntries(Object.entries(w.info).filter(([k]) => ficam.has(k))
     .map(([k, i]) => [k, w.abertos.includes(k) ? { ...i, usado: agora } : i]));
   guardar(chaveGuardada(bancada), { ativo: w.ativo, estados, info });
+}
+
+/** Extrai o resumo sincronizável dos workspaces locais para backfill/sync em `atelier.db`. */
+export function extrairParaSync(w: Workspaces): EntradaWorkspaceSync[] {
+  const chaves = new Set([...Object.keys(w.estados), ...Object.keys(w.info)]);
+  const out: EntradaWorkspaceSync[] = [];
+  for (const chave of chaves) {
+    if (chave !== GERAL && itemDa(chave) == null) continue;
+    const i = w.info[chave];
+    const nomeLimpo = i?.nome?.trim();
+    const nome = nomeLimpo && !(chave === GERAL && nomeLimpo === "Bancada") ? nomeLimpo : null;
+    const usado_em = typeof i?.usado === "number" && Number.isFinite(i.usado) ? Math.trunc(i.usado) : 0;
+    const arquivado_em =
+      chave === GERAL
+        ? null
+        : typeof i?.arquivado === "number" && Number.isFinite(i.arquivado)
+          ? Math.trunc(i.arquivado)
+          : null;
+    out.push({ chave, nome, usado_em, arquivado_em });
+  }
+  return out;
+}
+
+/** Mescla a lista vinda de `atelier.db` no estado local de workspaces sem interromper os abertos.
+ *  Retorna a mesma referência `w` quando nada mudou (evita re-renders e gravações redundantes no localStorage). */
+export function mesclarRemotos(w: Workspaces, remotos: WorkspaceRemoto[], podarAusentes: boolean): Workspaces {
+  let estados: Record<string, EstadoPainel> | null = null;
+  let info: Record<string, InfoWorkspace> | null = null;
+  const chavesRemotas = new Set<string>();
+
+  for (const r of remotos) {
+    chavesRemotas.add(r.chave);
+    if (!w.estados[r.chave]) {
+      const id = r.item_id ?? itemDa(r.chave);
+      if (!estados) estados = { ...w.estados };
+      estados[r.chave] = { ...P.inicial(id != null ? { v: "item", id } : { v: "inicio" }), novo: true };
+    }
+
+    const atual = w.info[r.chave];
+    const nomeRemoto = r.nome?.trim() || undefined;
+    const nomeFinal = r.chave === GERAL && nomeRemoto === "Bancada" ? undefined : nomeRemoto;
+    const docFinal = r.doc_titulo ?? atual?.doc;
+    const iconeFinal = r.doc_icone ?? atual?.icone;
+    const tituloFinal = nomeFinal || docFinal || (r.chave === GERAL ? "Bancada" : atual?.titulo ?? r.chave);
+    const usadoMax = Math.max(atual?.usado ?? 0, r.usado_em ?? 0);
+    const usadoFinal = usadoMax > 0 ? usadoMax : undefined;
+    const arquivadoFinal =
+      r.chave === GERAL
+        ? undefined
+        : desligado(w, r.chave)
+          ? (r.arquivado_em ?? undefined)
+          : atual?.arquivado;
+
+    const mudouInfo =
+      !atual ||
+      atual.titulo !== tituloFinal ||
+      atual.nome !== nomeFinal ||
+      atual.doc !== docFinal ||
+      atual.icone !== iconeFinal ||
+      atual.usado !== usadoFinal ||
+      atual.arquivado !== arquivadoFinal;
+
+    if (mudouInfo) {
+      if (!info) info = { ...w.info };
+      const prox: InfoWorkspace = { titulo: tituloFinal };
+      if (nomeFinal !== undefined) prox.nome = nomeFinal;
+      if (docFinal !== undefined) prox.doc = docFinal;
+      if (iconeFinal !== undefined) prox.icone = iconeFinal;
+      if (usadoFinal !== undefined) prox.usado = usadoFinal;
+      if (arquivadoFinal !== undefined) prox.arquivado = arquivadoFinal;
+      info[r.chave] = prox;
+    }
+  }
+
+  if (podarAusentes) {
+    const todasChaves = new Set([...Object.keys(estados ?? w.estados), ...Object.keys(info ?? w.info)]);
+    for (const k of todasChaves) {
+      if (k === GERAL || chavesRemotas.has(k) || !desligado(w, k)) continue;
+      if (!estados) estados = { ...w.estados };
+      if (!info) info = { ...w.info };
+      delete estados[k];
+      delete info[k];
+    }
+  }
+
+  if (!estados && !info) return w;
+  return {
+    ...w,
+    estados: estados ?? w.estados,
+    info: info ?? w.info,
+  };
 }
 
 /** Vai para o workspace (criando o do item, se ainda não existe: começa com o próprio item aberto). */

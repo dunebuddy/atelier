@@ -3453,6 +3453,66 @@ async fn parear_por_qr_com_opcoes(
 
 // ---------- Selective Sync E2E — Cenário 1 ----------
 
+/// Regressão: "Limpar deste PC" de bancada NÃO ativa não pode emitir `{"acao":"bancada"}`
+/// (o frontend recarregaria o workspace à toa e a janela ficava vazia); de bancada ativa, deve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_selective_sync_limpar_local_so_emite_bancada_quando_ativa_troca() {
+    let mut no = NoTeste::novo("selsync-limpar-ativa", Vec::new());
+    let (banc_a, bid_a) = criar_bancada_com_item(no.tmp.path(), "ativa-a", "ativa-a", "Doc A");
+    let (banc_m, bid_m) = criar_bancada_com_item(no.tmp.path(), "outra-m", "outra-m", "Doc M");
+    let (banc_x, _bid_x) = criar_bancada_com_item(no.tmp.path(), "extra-x", "extra-x", "Doc X");
+    {
+        let mut cfg = no.cfg.write().unwrap();
+        cfg.bancadas.push(banc_a.clone());
+        cfg.bancadas.push(banc_m.clone());
+        cfg.bancadas.push(banc_x.clone());
+        cfg.ativa = Some(banc_a.caminho.clone());
+    }
+    no.gerente
+        .criar_rede_pessoal_com_bancadas("paulo".into(), vec!["127.0.0.1".into()], 0, Some(Vec::new()))
+        .await
+        .unwrap();
+
+    let eh_bancada = |v: &Value| v.get("acao").and_then(|a| a.as_str()) == Some("bancada");
+    let eh_rede = |v: &Value, ev: &str| {
+        v.get("acao").and_then(|a| a.as_str()) == Some("rede")
+            && v.get("evento").and_then(|a| a.as_str()) == Some(ev)
+    };
+
+    // 1. limpa bancada NÃO ativa: ativa permanece, sem `acao: bancada`
+    let _ = drenar_eventos_json(&mut no.rx_tela);
+    no.gerente
+        .alterar_sincronizacao_bancada(&bid_m, false, true)
+        .unwrap();
+    let evs = drenar_eventos_json(&mut no.rx_tela);
+    assert!(
+        !evs.iter().any(eh_bancada),
+        "limpar bancada não ativa não pode emitir acao=bancada: {evs:?}"
+    );
+    assert!(evs.iter().any(|v| eh_rede(v, "estado_mudou")), "{evs:?}");
+    assert!(evs.iter().any(|v| eh_rede(v, "bancadas_mudaram")), "{evs:?}");
+    {
+        let cfg = no.cfg.read().unwrap();
+        assert!(bancada::mesmo_caminho(cfg.ativa.as_deref().unwrap(), &banc_a.caminho));
+        assert_eq!(cfg.bancadas.len(), 2);
+    }
+
+    // 2. limpa a bancada ATIVA (há outra cadastrada): ativa troca e `acao: bancada` é emitido
+    no.gerente
+        .alterar_sincronizacao_bancada(&bid_a, false, true)
+        .unwrap();
+    let evs = drenar_eventos_json(&mut no.rx_tela);
+    assert!(
+        evs.iter().any(eh_bancada),
+        "limpar bancada ativa deve emitir acao=bancada: {evs:?}"
+    );
+    {
+        let cfg = no.cfg.read().unwrap();
+        assert_eq!(cfg.bancadas.len(), 1);
+        assert!(bancada::mesmo_caminho(cfg.ativa.as_deref().unwrap(), &banc_x.caminho));
+    }
+}
+
 #[tokio::test]
 async fn e2e_selective_sync_opt_in_publicar_mdb_e_limpar_local_sem_apagar_rede() {
     let mut no_a = NoTeste::novo("selsync1-a", Vec::new());
@@ -4269,6 +4329,231 @@ async fn e2e_selective_sync_bancada_invisivel_em_3_nos_nao_afeta_outros_pares() 
     }
 
     no_c.gerente.pausar_rede().await.unwrap();
+    no_b.gerente.pausar_rede().await.unwrap();
+    no_a.gerente.pausar_rede().await.unwrap();
+}
+
+#[tokio::test]
+async fn e2e_workspaces_sync_p1_backfill_renomear_arquivar_e_esquecer() {
+    use atelier_core::db::EntradaWorkspaceLocal;
+
+    let mut no_a = NoTeste::novo("stier", Vec::new());
+    let (banc_a, _) = criar_bancada_com_item(
+        no_a.tmp.path(),
+        "Principal",
+        "principal",
+        "Item Base Workspaces",
+    );
+    {
+        let mut cfg = no_a.cfg.write().unwrap();
+        cfg.bancadas.push(banc_a.clone());
+        cfg.ativa = Some(banc_a.caminho.clone());
+    }
+    let no_b = NoTeste::novo("weltall", Vec::new());
+
+    no_a.gerente
+        .criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+        .await
+        .unwrap();
+
+    let _entrada_b = parear_por_pake_com_aprovacao(
+        &mut no_a,
+        &no_b,
+        PapelDispositivo::Par,
+        Vec::new(),
+        "weltall",
+    )
+    .await;
+
+    no_b.gerente
+        .conectar_e_registrar_par(no_a.addr(), CanalTransporte::Urgente)
+        .await
+        .unwrap();
+
+    aguardar_ate(
+        Duration::from_secs(6),
+        || no_b.caminho_bancada("Principal").is_some(),
+        "bancada Principal conciliada em weltall",
+    )
+    .await;
+    let caminho_b = no_b.caminho_bancada("Principal").unwrap();
+
+    aguardar_ate(
+        Duration::from_secs(6),
+        || {
+            let st_a = no_a.gerente.estado_atual().unwrap();
+            let st_b = no_b.gerente.estado_atual().unwrap();
+            st_a.p1_em_dia && st_b.p1_em_dia && st_a.pendencias_sync == 0
+        },
+        "convergência inicial P1 entre stier e weltall",
+    )
+    .await;
+
+    // 1. Nó A (stier) cria itens e workspaces: "geral" renomeado, um ativo renomeado, um arquivado e um para esquecer
+    let (id_ativo_a, id_arq_a, id_esq_a) = {
+        let conn_a = no_a.abrir_banco(&banc_a.caminho);
+        let id_ativo = db::criar_item(
+            &conn_a,
+            &json!({ "titulo": "Frente Rede", "tipo_id": 1, "modelo_id": null }),
+        )
+        .unwrap();
+        let id_arq = db::criar_item(
+            &conn_a,
+            &json!({ "titulo": "Projeto Antigo", "tipo_id": 1, "modelo_id": null }),
+        )
+        .unwrap();
+        let id_esq = db::criar_item(
+            &conn_a,
+            &json!({ "titulo": "Rascunho Temporario", "tipo_id": 1, "modelo_id": null }),
+        )
+        .unwrap();
+
+        assert!(db::upsert_workspace(
+            &conn_a,
+            &EntradaWorkspaceLocal {
+                chave: "geral".into(),
+                nome: Some("Quartel General".into()),
+                usado_em: 5000,
+                arquivado_em: None,
+            }
+        )
+        .unwrap());
+        assert!(db::upsert_workspace(
+            &conn_a,
+            &EntradaWorkspaceLocal {
+                chave: format!("item:{id_ativo}"),
+                nome: Some("Sync P1".into()),
+                usado_em: 4000,
+                arquivado_em: None,
+            }
+        )
+        .unwrap());
+        assert!(db::upsert_workspace(
+            &conn_a,
+            &EntradaWorkspaceLocal {
+                chave: format!("item:{id_arq}"),
+                nome: None,
+                usado_em: 3000,
+                arquivado_em: Some(3500),
+            }
+        )
+        .unwrap());
+        assert!(db::upsert_workspace(
+            &conn_a,
+            &EntradaWorkspaceLocal {
+                chave: format!("item:{id_esq}"),
+                nome: Some("Temporario".into()),
+                usado_em: 2000,
+                arquivado_em: None,
+            }
+        )
+        .unwrap());
+
+        (id_ativo, id_arq, id_esq)
+    };
+
+    no_a.gerente.notificar_bancada_suja(&banc_a.caminho);
+
+    aguardar_ate(
+        Duration::from_secs(6),
+        || {
+            let conn_b = no_b.abrir_banco(&caminho_b);
+            let ws = db::listar_workspaces(&conn_b).unwrap();
+            let st_a = no_a.gerente.estado_atual().unwrap();
+            let st_b = no_b.gerente.estado_atual().unwrap();
+            ws.len() == 4 && st_a.p1_em_dia && st_b.p1_em_dia
+        },
+        "4 workspaces sincronizados de stier para weltall",
+    )
+    .await;
+
+    // 2. Nó B (weltall) simula 1ª abertura com localStorage limpo (só "geral") via sincronizar_workspaces_lote
+    let id_esq_b = {
+        let conn_b = no_b.abrir_banco(&caminho_b);
+        let (lista_b, ops_emitidas) = db::sincronizar_workspaces_lote(
+            &conn_b,
+            &[EntradaWorkspaceLocal {
+                chave: "geral".into(),
+                nome: None,
+                usado_em: 0,
+                arquivado_em: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(ops_emitidas, 0, "localStorage virgem não pode sobrescrever 'geral' nem emitir op");
+        assert_eq!(lista_b.len(), 4);
+
+        let w_geral = lista_b.iter().find(|w| w.chave == "geral").unwrap();
+        assert_eq!(w_geral.nome.as_deref(), Some("Quartel General"));
+        assert_eq!(w_geral.usado_em, 5000);
+
+        let w_ativo = lista_b
+            .iter()
+            .find(|w| w.doc_titulo.as_deref() == Some("Frente Rede"))
+            .unwrap();
+        assert!(w_ativo.item_id.is_some());
+        assert_eq!(w_ativo.chave, format!("item:{}", w_ativo.item_id.unwrap()));
+        assert_eq!(w_ativo.nome.as_deref(), Some("Sync P1"));
+        assert!(w_ativo.arquivado_em.is_none());
+
+        let w_arq = lista_b
+            .iter()
+            .find(|w| w.doc_titulo.as_deref() == Some("Projeto Antigo"))
+            .unwrap();
+        assert!(w_arq.item_id.is_some());
+        assert!(w_arq.nome.is_none());
+        assert_eq!(w_arq.arquivado_em, Some(3500));
+
+        let w_esq = lista_b
+            .iter()
+            .find(|w| w.doc_titulo.as_deref() == Some("Rascunho Temporario"))
+            .unwrap();
+        assert_eq!(w_esq.nome.as_deref(), Some("Temporario"));
+        w_esq.item_id.unwrap()
+    };
+
+    // 3. Nó A (stier) esquece o workspace temporário -> propaga tombstone para B -> some de listar_workspaces
+    {
+        let conn_a = no_a.abrir_banco(&banc_a.caminho);
+        assert!(db::esquecer_workspace(&conn_a, &format!("item:{id_esq_a}")).unwrap());
+        let _ = (id_ativo_a, id_arq_a);
+    }
+    no_a.gerente.notificar_bancada_suja(&banc_a.caminho);
+
+    aguardar_ate(
+        Duration::from_secs(6),
+        || {
+            let conn_b = no_b.abrir_banco(&caminho_b);
+            let ws = db::listar_workspaces(&conn_b).unwrap();
+            let st_a = no_a.gerente.estado_atual().unwrap();
+            let st_b = no_b.gerente.estado_atual().unwrap();
+            ws.len() == 3
+                && ws.iter().all(|w| w.item_id != Some(id_esq_b))
+                && st_a.p1_em_dia
+                && st_b.p1_em_dia
+        },
+        "tombstone de workspace esquecido propagado para weltall",
+    )
+    .await;
+
+    // 4. Backfill posterior em B tentando reenviar o workspace esquecido NÃO o ressuscita
+    {
+        let conn_b = no_b.abrir_banco(&caminho_b);
+        let (lista_pos, ops_emitidas) = db::sincronizar_workspaces_lote(
+            &conn_b,
+            &[EntradaWorkspaceLocal {
+                chave: format!("item:{id_esq_b}"),
+                nome: Some("Temporario".into()),
+                usado_em: 99999,
+                arquivado_em: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(ops_emitidas, 0);
+        assert_eq!(lista_pos.len(), 3);
+        assert!(lista_pos.iter().all(|w| w.item_id != Some(id_esq_b)));
+    }
+
     no_b.gerente.pausar_rede().await.unwrap();
     no_a.gerente.pausar_rede().await.unwrap();
 }

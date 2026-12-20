@@ -39,7 +39,7 @@ export interface PedidoTela {
   sessao?: number;
   estado?: string;
   agente?: string;
-  /** rede: eventos da Rede Pessoal (acao === "rede") */
+  /** rede: eventos do Warp (acao === "rede") */
   evento?: string;
   motivo?: string;
   p1_em_dia?: boolean;

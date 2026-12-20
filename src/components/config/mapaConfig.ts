@@ -174,9 +174,9 @@ export const GRUPOS_CONFIG: GrupoConfig[] = [
       },
       {
         id: "rede",
-        rotulo: "Rede",
-        titulo: "Rede Pessoal",
-        subtitulo: "Sincronização P2P criptografada ponta a ponta entre seus computadores em rede privada (LAN ou Tailscale).",
+        rotulo: "Warp",
+        titulo: "Warp",
+        subtitulo: "Sincronização P2P direta e cifrada entre seus dispositivos.",
         icone: "Network",
         escopo: "maquina",
         larga: true,

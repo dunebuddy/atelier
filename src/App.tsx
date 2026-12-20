@@ -100,7 +100,7 @@ export default function App() {
   useTrocaDeWorkspace(palco, ws);
   const [bancadas, setBancadas] = useState<Bancadas | null>(null);
   const [config, setConfig] = useState<null | SecaoConfig>(null);
-  // Chave de Recuperação da Rede Pessoal (somente RAM — nunca localStorage/sessionStorage)
+  // Chave de Recuperação do Warp (somente RAM — nunca localStorage/sessionStorage)
   const [recuperacaoPendente, setRecuperacaoPendente] = useState<ResultadoCriarRede | null>(null);
   // Previne recarregar/fechar a janela perdendo a Chave de Recuperação antes de o usuário confirmar
   useEffect(() => {
@@ -191,9 +191,103 @@ export default function App() {
   const ativa = janelaAtiva(painel);
   const rota: Rota = ativa ? rotaDe(ativa) : { v: "inicio" };
   const bancadaAtual = bancadas?.ativa?.caminho ?? null;
+  const bancadaSeqRef = useRef(0);
+  /** seq da bancada cujo backfill de workspaces já terminou com sucesso: até lá, a poda de fechados é proibida */
+  const backfillWsOkSeqRef = useRef(0);
+  const ultimoSyncUsadoRef = useRef<Map<string, number>>(new Map());
+  // reabrir (ou desarquivar) um workspace arquivado descompacta a pasta de volta, venha de onde vier o pedido
+  const arquivadosAntes = useRef<Set<string>>(new Set());
+
+  const persistirWorkspace = useCallback((chave: string, prox: W.Workspaces, imediato: boolean) => {
+    if (chave !== W.GERAL && W.itemDa(chave) == null) return;
+    const agora = Date.now();
+    if (!imediato) {
+      const ult = ultimoSyncUsadoRef.current.get(chave) ?? 0;
+      if (agora - ult < 60_000) return;
+    }
+    ultimoSyncUsadoRef.current.set(chave, agora);
+    const i = prox.info[chave];
+    const nomeLimpo = i?.nome?.trim();
+    const nome = nomeLimpo && !(chave === W.GERAL && nomeLimpo === "Bancada") ? nomeLimpo : null;
+    const usado_em = typeof i?.usado === "number" && Number.isFinite(i.usado) ? Math.trunc(i.usado) : agora;
+    const arquivado_em =
+      chave === W.GERAL
+        ? null
+        : typeof i?.arquivado === "number" && Number.isFinite(i.arquivado)
+          ? Math.trunc(i.arquivado)
+          : null;
+    api.salvarWorkspace({ chave, nome, usado_em, arquivado_em }).catch(() => {});
+  }, []);
+
+  const abrirWs = useCallback((chave: string, info?: W.InfoWorkspace) => {
+    const w0 = wsRef.current;
+    if (!w0) return;
+    const eraNovoOuArq = !w0.estados[chave] || !!w0.info[chave]?.arquivado;
+    const prox = W.abrir(w0, chave, info);
+    setWs((w) => (w ? W.abrir(w, chave, info) : w));
+    if (prox !== w0) persistirWorkspace(chave, prox, eraNovoOuArq);
+  }, [persistirWorkspace]);
+
+  const renomearWs = useCallback((chave: string, nome: string) => {
+    const w0 = wsRef.current;
+    if (!w0) return;
+    const prox = W.renomear(w0, chave, nome);
+    setWs((w) => (w ? W.renomear(w, chave, nome) : w));
+    if (prox !== w0) persistirWorkspace(chave, prox, true);
+  }, [persistirWorkspace]);
+
+  const arquivarAgora = useCallback((chave: string) => {
+    const w0 = wsRef.current;
+    if (!w0) return;
+    const prox = W.arquivar(w0, chave);
+    setWs((w) => (w ? W.arquivar(w, chave) : w));
+    if (prox !== w0) persistirWorkspace(chave, prox, true);
+  }, [persistirWorkspace]);
+
+  const desarquivarWs = useCallback((chave: string) => {
+    const w0 = wsRef.current;
+    if (!w0) return;
+    const prox = W.desarquivar(w0, chave);
+    setWs((w) => (w ? W.desarquivar(w, chave) : w));
+    if (prox !== w0) persistirWorkspace(chave, prox, true);
+  }, [persistirWorkspace]);
+
+  const esquecerWs = useCallback((chave: string) => {
+    const w0 = wsRef.current;
+    if (!w0) return;
+    const prox = W.esquecer(w0, chave);
+    setWs((w) => (w ? W.esquecer(w, chave) : w));
+    if (prox !== w0) {
+      ultimoSyncUsadoRef.current.delete(chave);
+      api.esquecerWorkspace(chave).catch(() => {});
+    }
+  }, []);
+
+  const carregarESincronizarWs = useCallback((caminho: string) => {
+    ultimoSyncUsadoRef.current.clear();
+    const seq = ++bancadaSeqRef.current;
+    const inicial = W.carregar(caminho);
+    arquivadosAntes.current = new Set(Object.keys(inicial.info).filter((k) => inicial.info[k]?.arquivado));
+    setWs(inicial);
+    api.sincronizarWorkspaces(W.extrairParaSync(inicial))
+      .then((remotos) => {
+        if (bancadaSeqRef.current !== seq) return;
+        backfillWsOkSeqRef.current = seq;
+        setWs((w) => {
+          if (!w) return w;
+          const prox = W.mesclarRemotos(w, remotos, true);
+          if (prox !== w) {
+            arquivadosAntes.current = new Set(Object.keys(prox.info).filter((k) => prox.info[k]?.arquivado));
+          }
+          return prox;
+        });
+      })
+      .catch(() => {});
+  }, []);
+
   useEffect(() => {
-    if (bancadaAtual) setWs(W.carregar(bancadaAtual));
-  }, [bancadaAtual]);
+    if (bancadaAtual) carregarESincronizarWs(bancadaAtual);
+  }, [bancadaAtual, carregarESincronizarWs]);
   // arquivar sozinho os workspaces parados (ao abrir a bancada, ao mudar a configuração e de hora em hora)
   useEffect(() => {
     if (!bancadaAtual) return;
@@ -201,8 +295,10 @@ export default function App() {
       const dias = diasAutoArquivar();
       const w = wsRef.current;
       const r = w ? W.autoArquivar(w, dias) : null;
-      if (!r?.arquivados.length) return;
+      if (!w || !r?.arquivados.length) return;
+      const chavesArq = Object.keys(r.w.info).filter((k) => r.w.info[k]?.arquivado && !w.info[k]?.arquivado);
       setWs((x) => (x ? W.autoArquivar(x, dias).w : x));
+      for (const k of chavesArq) persistirWorkspace(k, r.w, true);
       const um = r.arquivados.length === 1;
       notificar({
         msg: `${um ? "arquivei o workspace" : "arquivei os workspaces"} ${r.arquivados.map((t) => `“${t}”`).join(", ")}, parado${um ? "" : "s"} há mais de ${dias} dias. ${um ? "Está" : "Estão"} em “Arquivados”, na lista de workspaces.`,
@@ -213,13 +309,18 @@ export default function App() {
     const t = window.setInterval(rodar, 3_600_000);
     window.addEventListener("atelier:auto-arquivar", rodar);
     return () => { window.clearTimeout(t0); window.clearInterval(t); window.removeEventListener("atelier:auto-arquivar", rodar); };
-  }, [bancadaAtual]);
+  }, [bancadaAtual, persistirWorkspace]);
   // ir até um agente (a pílula da barra de status, a notificação): o workspace dele, o foco no terminal, sai da fila
   const irAoAgente = useCallback((sessao: number) => {
     setVerWs(false);
+    const w0 = wsRef.current;
+    const k = w0 ? W.workspaceDaSessao(w0, sessao) : undefined;
+    const eraNovoOuArq = !!k && !!w0 && (!w0.estados[k] || !!w0.info[k]?.arquivado);
+    const prox = w0 ? W.irAoAgente(w0, sessao) : null;
     setWs((w) => (w ? W.irAoAgente(w, sessao) : w));
+    if (k && w0 && prox && prox !== w0) persistirWorkspace(k, prox, eraNovoOuArq);
     atender([sessao]);
-  }, []);
+  }, [persistirWorkspace]);
   useEffect(() => {
     const f = (e: Event) => irAoAgente((e as CustomEvent<number>).detail);
     window.addEventListener("atelier:ir-agente", f);
@@ -314,7 +415,7 @@ export default function App() {
   useEffect(() => {
     const f = (e: Event) => {
       const d = (e as CustomEvent<{ id: number; titulo: string; icone?: string } | null>).detail;
-      setWs((w) => (w ? W.abrir(w, d ? W.chaveItem(d.id) : W.GERAL, d ? { titulo: d.titulo || "Sem título", icone: d.icone } : undefined) : w));
+      abrirWs(d ? W.chaveItem(d.id) : W.GERAL, d ? { titulo: d.titulo || "Sem título", icone: d.icone } : undefined);
     };
     window.addEventListener("atelier:workspace", f);
     // um documento foi lido (aberto, recarregado): o workspace dele acompanha o título
@@ -324,7 +425,7 @@ export default function App() {
     };
     window.addEventListener("atelier:documento-lido", lido);
     return () => { window.removeEventListener("atelier:workspace", f); window.removeEventListener("atelier:documento-lido", lido); };
-  }, []);
+  }, [abrirWs]);
 
   // itens abertos por último (aparecem na busca rápida vazia)
   useEffect(() => {
@@ -357,13 +458,14 @@ export default function App() {
     await Promise.all([carregarEsquema(), carregarVisoes()]);
   }, [carregarEsquema, carregarVisoes]);
 
-  const carregarBancadas = useCallback(() => api.bancadas().then((b) => {
+  const carregarBancadas = useCallback((): Promise<Bancadas | null> => api.bancadas().then((b) => {
     if (BANCADA_DA_JANELA) {
       const minha = b.bancadas.find((x) => mesmaBancada(x.caminho, decodificarBancada(BANCADA_DA_JANELA!)));
       if (minha) b = { ...b, ativa: minha };
     }
     setBancadas((p) => mesmoConteudo(p, b));
-  }).catch(() => {}), []);
+    return b;
+  }).catch(() => null), []);
 
   useEffect(() => {
     aoMudarEsquema();
@@ -459,9 +561,14 @@ export default function App() {
     setWs(null);
     setEsquema(null);
     setVisoes(null);
-    await Promise.all([aoMudarEsquema(), carregarBancadas()]);
-  }, [aoMudarEsquema, carregarBancadas]);
+    const [, b] = await Promise.all([aoMudarEsquema(), carregarBancadas()]);
+    // se a ativa não mudou, o efeito de `bancadaAtual` não dispara: sem isto `ws` ficaria
+    // em null e a janela inteira renderizaria vazia
+    const caminho = b?.ativa?.caminho;
+    if (caminho && !wsRef.current) carregarESincronizarWs(caminho);
+  }, [aoMudarEsquema, carregarBancadas, carregarESincronizarWs]);
 
+  const ultimaTrocaLocalRef = useRef<{ caminho: string; em: number } | null>(null);
   const trocarBancadaJa = async (caminho: string) => {
     try {
       // janela de outra bancada: troca só esta janela (a principal e a ativa ficam como estão)
@@ -469,8 +576,12 @@ export default function App() {
         location.search = `?bancada=${encodeURIComponent(codificarBancada(caminho))}`;
         return;
       }
+      // o servidor também avisa a tela ({"acao":"bancada"}); marca a troca local para o aviso não repetir o trabalho
+      ultimaTrocaLocalRef.current = { caminho, em: Date.now() };
       await api.ativarBancada(caminho);
+      ultimaTrocaLocalRef.current = { caminho, em: Date.now() };
       await aposTrocarBancada();
+      ultimaTrocaLocalRef.current = { caminho, em: Date.now() };
     } catch (e) {
       falhou(e);
     }
@@ -527,11 +638,9 @@ export default function App() {
   // sozinho dos parados só tira da lista (não tem ninguém para responder a checagem dos arquivos grandes)
   const [aposentando, setAposentando] = useState<string | null>(null);
   const arquivarWs = (k: string) => {
-    if (!ws || !W.desligado(ws, k) || W.itemDa(k) == null) { setWs((w) => (w ? W.arquivar(w, k) : w)); return; }
+    if (!ws || !W.desligado(ws, k) || W.itemDa(k) == null) { arquivarAgora(k); return; }
     setAposentando(k);
   };
-  // reabrir (ou desarquivar) um workspace arquivado descompacta a pasta de volta, venha de onde vier o pedido
-  const arquivadosAntes = useRef<Set<string>>(new Set());
   const restauracoesPendentes = useRef<Map<string, { itemId: number; titulo: string; caminhoRelativo: string }>>(new Map());
   const solicitarRestaurarPasta = useCallback((id: number, titulo: string) => {
     api.restaurarPasta(id)
@@ -551,13 +660,13 @@ export default function App() {
           });
           const detalheTam = h.tamanho_bytes > 0 ? ` (${h.progresso_pct}% · ${formatarBytes(h.tamanho_bytes)})` : "";
           notificar({
-            msg: `Baixando pasta compactada de “${titulo}” da Rede Pessoal${detalheTam}. Ela será restaurada automaticamente ao concluir.`,
+            msg: `Baixando pasta compactada de “${titulo}” do Warp${detalheTam}. Ela será restaurada automaticamente ao concluir.`,
             nivel: "info",
             assunto: "app",
           });
         } else {
           notificar({
-            msg: `A pasta compactada de “${titulo}” está em outro computador da Rede Pessoal. Conecte o par ou ative a rede para restaurar.`,
+            msg: `A pasta compactada de “${titulo}” está em outro computador do Warp. Conecte o par ou ative a rede para restaurar.`,
             nivel: "aviso",
             assunto: "app",
             acao: {
@@ -642,6 +751,21 @@ export default function App() {
     tRecarga.current = window.setTimeout(() => {
       // temas (arquivos em disco) e bancadas têm o seu fluxo: o "focus" falso acordava tudo, 1×/s durante o streaming.
       // Quem lê dados da bancada ouve `atelier:dados`.
+      const seq = bancadaSeqRef.current;
+      api.workspaces()
+        .then((remotos) => {
+          if (bancadaSeqRef.current !== seq) return;
+          const podePodar = backfillWsOkSeqRef.current === seq;
+          setWs((w) => {
+            if (!w) return w;
+            const prox = W.mesclarRemotos(w, remotos, podePodar);
+            if (prox !== w) {
+              arquivadosAntes.current = new Set(Object.keys(prox.info).filter((k) => prox.info[k]?.arquivado));
+            }
+            return prox;
+          });
+        })
+        .catch(() => {});
       aoMudarEsquema().finally(() => window.dispatchEvent(new Event("atelier:dados")));
     }, 300);
   };
@@ -650,7 +774,7 @@ export default function App() {
   const receberDevolvida = (d: Devolvida) => {
     const lugar = d.de;
     const k = lugar?.ws && wsRef.current?.estados[lugar.ws] ? lugar.ws : undefined;
-    if (k) setWs((w) => (w && w.ativo !== k ? W.abrir(w, k) : w));
+    if (k && wsRef.current?.ativo !== k) abrirWs(k);
     mudarDe(k)((s) => P.devolverNa(s, d.rota, lugar?.mi ?? s.foco, lugar?.antes));
   };
 
@@ -680,7 +804,7 @@ export default function App() {
         return;
       }
       case "workspace":
-        setWs((w) => (w ? W.abrir(w, d.item ? W.chaveItem(d.item.id) : W.GERAL, d.item ? { titulo: d.item.titulo || "Sem título" } : undefined) : w));
+        abrirWs(d.item ? W.chaveItem(d.item.id) : W.GERAL, d.item ? { titulo: d.item.titulo || "Sem título" } : undefined);
         return;
       case "fechar_workspace":
         setWs((w) => {
@@ -700,7 +824,7 @@ export default function App() {
         return;
       case "visao_geral": setVerWs(true); return;
       case "renomear_workspace":
-        setWs((w) => (w ? W.renomear(w, d.item ? W.chaveItem(d.item.id) : W.GERAL, d.nome ?? "") : w));
+        renomearWs(d.item ? W.chaveItem(d.item.id) : W.GERAL, d.nome ?? "");
         return;
       // com um painel só, dividir cria outro à direita; com os outros escondidos (Ctrl+\\), mostra de novo
       case "dividir": case "mostrar_direita": setPainel((s) => (s.metades.length < 2 || P.haEscondidos(s) ? P.dividir(s) : s)); return;
@@ -813,7 +937,7 @@ export default function App() {
         }
         if (d.evento === "sinal_atencao") {
           notificar({
-            msg: `Atenção na Rede Pessoal: tentativa de acesso rejeitada (${d.motivo ?? "dispositivo revogado"}).`,
+            msg: `Atenção no Warp: tentativa de acesso rejeitada (${d.motivo ?? "dispositivo revogado"}).`,
             nivel: "aviso",
             assunto: "app",
           });
@@ -855,14 +979,24 @@ export default function App() {
   // os pedidos vão em fila: o que vem logo depois de uma troca de bancada espera ela terminar (o agente costuma
   // trocar e já mandar abrir alguma coisa)
   const fila = useRef(Promise.resolve());
+  const mudouPendenteRef = useRef(false);
   const enfileirar = (d: PedidoTela) => {
     if (d.bancada) {
       const minha = BANCADA_DA_JANELA ? decodificarBancada(BANCADA_DA_JANELA) : bancadasRef.current?.ativa?.caminho;
       if (minha && !mesmaBancada(minha, d.bancada)) return;
     }
     if (d.acao === "bancada" && BANCADA_DA_JANELA) return;
+    // rajada de "mudou" (sync aplicando lotes): um só pendente basta, senão o "bancada" fica atrás de dezenas de recargas
+    if (d.acao === "mudou") {
+      if (mudouPendenteRef.current) return;
+      mudouPendenteRef.current = true;
+    }
     fila.current = fila.current.then(async () => {
+      if (d.acao === "mudou") mudouPendenteRef.current = false;
       if (d.acao === "bancada") {
+        // troca iniciada por esta janela (trocarBancadaJa) já roda aposTrocarBancada: não duplica
+        const ult = ultimaTrocaLocalRef.current;
+        if (ult && Date.now() - ult.em < 1500 && (!d.caminho || mesmaBancada(d.caminho, ult.caminho))) return;
         await aposTrocarBancadaRef.current();
         await new Promise((r) => window.setTimeout(r, 300));
       } else pedidoRef.current(d);
@@ -1118,7 +1252,7 @@ export default function App() {
         workspace={
           <SeletorWorkspace
             ws={ws}
-            trocar={(k) => setWs((w) => (w ? W.abrir(w, k) : w))}
+            trocar={abrirWs}
             fechar={(k) => setWs((w) => {
               if (!w) return w;
               const prox = W.fechar(w, k);
@@ -1132,10 +1266,10 @@ export default function App() {
               }
               return prox;
             })}
-            esquecer={(k) => setWs((w) => (w ? W.esquecer(w, k) : w))}
-            renomear={(k, n) => setWs((w) => (w ? W.renomear(w, k, n) : w))}
+            esquecer={esquecerWs}
+            renomear={renomearWs}
             arquivar={arquivarWs}
-            desarquivar={(k) => setWs((w) => (w ? W.desarquivar(w, k) : w))}
+            desarquivar={desarquivarWs}
           />
         }
         aoApagarItem={
@@ -1211,7 +1345,7 @@ export default function App() {
       {verWs && (
         <VisaoGeralWorkspaces
           ws={ws}
-          aoEscolher={(k) => { setWs((w) => (w ? W.abrir(w, k) : w)); setVerWs(false); }}
+          aoEscolher={(k) => { abrirWs(k); setVerWs(false); }}
           aoFechar={() => setVerWs(false)}
           fecharWs={(k) => setWs((w) => {
             if (!w) return w;
@@ -1226,10 +1360,10 @@ export default function App() {
             }
             return prox;
           })}
-          renomear={(k, n) => setWs((w) => (w ? W.renomear(w, k, n) : w))}
+          renomear={renomearWs}
           arquivar={arquivarWs}
-          desarquivar={(k) => setWs((w) => (w ? W.desarquivar(w, k) : w))}
-          esquecer={(k) => setWs((w) => (w ? W.esquecer(w, k) : w))}
+          desarquivar={desarquivarWs}
+          esquecer={esquecerWs}
         />
       )}
       <PilhaDeAvisos />
@@ -1242,7 +1376,7 @@ export default function App() {
         <AposentarWorkspace
           id={W.itemDa(aposentando)!}
           titulo={ws?.info[aposentando]?.titulo ?? aposentando}
-          aoArquivar={() => { const k = aposentando; setWs((w) => (w ? W.arquivar(w, k) : w)); }}
+          aoArquivar={() => { const k = aposentando; arquivarAgora(k); }}
           aoFechar={() => setAposentando(null)}
         />
       )}

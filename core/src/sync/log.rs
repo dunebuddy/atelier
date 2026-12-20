@@ -913,6 +913,41 @@ pub fn serializar_entidade(
             Ok((row.0, payload))
         }
 
+        "workspaces" => {
+            let uuid = chave_local.exigir_uuid(tabela)?;
+            let row = conn
+                .query_row(
+                    "SELECT uuid, chave, nome, usado_em, arquivado_em, hlc, apagado_em \
+                     FROM workspaces WHERE uuid = ?1",
+                    [uuid],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, Option<i64>>(4)?,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, Option<String>>(6)?,
+                        ))
+                    },
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    ErroTraducao::Banco(Erro::NaoEncontrado(format!("workspaces uuid={uuid}")))
+                })?;
+            let payload = json!({
+                "uuid": row.0,
+                "chave": row.1,
+                "nome": row.2,
+                "usado_em": row.3,
+                "arquivado_em": row.4,
+                "hlc": row.5,
+                "apagado_em": row.6,
+            });
+            Ok((row.0, payload))
+        }
+
         outra => Err(ErroTraducao::Invalido(format!(
             "tabela não suportada na serialização Row-State: {outra}"
         ))),
@@ -996,6 +1031,13 @@ fn garantir_metadados_linha(
             conn.execute(
                 "UPDATE sync_arquivos SET hlc = ?1, device_id = ?2 WHERE arquivo_uuid = ?3",
                 params![novo_hlc, device_id, uuid],
+            )?;
+        }
+        "workspaces" => {
+            let uuid = chave_local.exigir_uuid(tabela).map_err(Erro::from)?;
+            conn.execute(
+                "UPDATE workspaces SET hlc = ?1 WHERE uuid = ?2",
+                params![novo_hlc, uuid],
             )?;
         }
         "tipos" | "propriedades" | "modelos" | "itens" | "notas" | "visoes" | "versoes"
@@ -1519,7 +1561,9 @@ mod testes {
              INSERT INTO conversa_tarefas (id, pai_id, conversa_id, titulo, pedido, agente, modelo, pasta, criada_em)
                VALUES (10, 10, 10, 'Tar 10', 'ped', 'codex', 'o3', '/tmp/bancada-12/itens/1234567', '2026-01-01');
              INSERT INTO sync_arquivos (arquivo_uuid, caminho_relativo, tamanho_bytes, sha256_total, chunks_json, executavel, hlc, device_id, modificado_em, ultimo_sha256_sincronizado, estado_local, staging_baixados)
-               VALUES ('uuid-arq-10', 'itens/1234567/leia.md', 4, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '[{\"indice\":0,\"blake3\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tamanho\":4}]', 1, '', 'dev-log-1', '2026-01-01T00:00:00Z', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'local', 1);",
+               VALUES ('uuid-arq-10', 'itens/1234567/leia.md', 4, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '[{\"indice\":0,\"blake3\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tamanho\":4}]', 1, '', 'dev-log-1', '2026-01-01T00:00:00Z', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'local', 1);
+             INSERT INTO workspaces (uuid, chave, nome, usado_em, arquivado_em, hlc)
+               VALUES ('uuid-ws-10', 'geral', 'Principal', 1700000000000, NULL, '');",
         )
         .unwrap();
 
@@ -1537,6 +1581,7 @@ mod testes {
             ("conversa_eventos", (10, 1).into()),
             ("conversa_tarefas", 10.into()),
             ("sync_arquivos", ChaveLocal::Uuid("uuid-arq-10".into())),
+            ("workspaces", ChaveLocal::Uuid("uuid-ws-10".into())),
         ];
 
         for (tabela, chave) in casos {

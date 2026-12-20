@@ -157,7 +157,7 @@ const OPCOES_PAPEL_PAREAMENTO: { id: PapelDispositivo; nome: string; descricao: 
 ];
 
 const TOOLTIP_INVISIVEL =
-  "Para a rede, é como se esta máquina não tivesse esta bancada — outros PCs continuam sincronizando entre si normalmente.";
+  "Para o Warp, é como se esta máquina não tivesse esta bancada — outros PCs continuam sincronizando entre si normalmente.";
 
 function notificarBancadasMudaram() {
   window.dispatchEvent(new Event("atelier:bancadas"));
@@ -197,7 +197,7 @@ export function SecaoRede({
   const [criando, setCriando] = useState(false);
   const [ocupadoBancadaId, setOcupadoBancadaId] = useState<string | null>(null);
 
-  // Fluxo Entrar em Rede Existente
+  // Fluxo Entrar no Warp
   const [modoEntrar, setModoEntrar] = useState<"qr" | "pake">("qr");
   const [qrPayload, setQrPayload] = useState("");
   const [enderecoPake, setEnderecoPake] = useState("");
@@ -329,8 +329,8 @@ export function SecaoRede({
         if (ev.lado === "servidor") {
           avisar(`Aparelho pareado com sucesso: ${ev.nome ?? ev.device_id ?? "novo dispositivo"}.`);
         } else {
-          const handle = ev.nick ? `@${ev.nick}${ev.tag ? `#${ev.tag}` : ""}` : "Rede Pessoal";
-          avisar(`Conectado à Rede Pessoal (${handle}).`);
+          const handle = ev.nick ? `@${ev.nick}${ev.tag ? `#${ev.tag}` : ""}` : "Warp";
+          avisar(`Conectado ao Warp (${handle}).`);
         }
       } else if (ev.evento === "pareamento_erro") {
         setAprovacaoLocal(null);
@@ -478,7 +478,7 @@ export function SecaoRede({
     e.preventDefault();
     const nickLimpo = nick.trim().replace(/^@+/, "");
     if (!nickLimpo) {
-      falhou(new Error("Informe um apelido (@nick) para a sua Rede Pessoal."));
+      falhou(new Error("Informe um apelido (@nick) para o seu Warp."));
       return;
     }
     const porta = validarPorta(portaCriar);
@@ -499,7 +499,7 @@ export function SecaoRede({
       setCopiouChave(false);
       setNick("");
       setBancadasIniciaisCriar([]);
-      avisar(`Rede Pessoal @${res.nick}#${res.tag} criada.`);
+      avisar(`Warp @${res.nick}#${res.tag} criado.`);
       await carregar(true);
     } catch (err) {
       falhou(err);
@@ -546,7 +546,7 @@ export function SecaoRede({
       } else {
         setQrPayload("");
         setCodigoCurto("");
-        avisar(`Conectado à Rede Pessoal @${res.nick}#${res.tag}.`);
+        avisar(`Conectado ao Warp @${res.nick}#${res.tag}.`);
       }
       await carregar(true);
     } catch (err) {
@@ -565,15 +565,28 @@ export function SecaoRede({
         setPareamentoSessao(null);
         setAprovacaoLocal(null);
         setConfigurandoPareamento(false);
-        avisar("Rede Pessoal pausada (Modo offline).");
+        avisar("Warp pausado (Modo offline).");
       } else {
         await api.redeRetomar();
-        avisar("Rede Pessoal retomada.");
+        avisar("Warp retomado.");
       }
       await carregar(true);
     } catch (err) {
       falhou(err);
     } finally {
+      setAlternandoEstado(false);
+    }
+  };
+
+  const iniciarMotorAgora = async () => {
+    setAlternandoEstado(true);
+    try {
+      await api.redeRetomar();
+      avisar("Warp iniciado.");
+    } catch (err) {
+      falhou(err);
+    } finally {
+      await carregar(true);
       setAlternandoEstado(false);
     }
   };
@@ -771,7 +784,7 @@ export function SecaoRede({
       `Revogar o aparelho “${d.nome}” (${rotuloPapel(d.papel)}${d.os ? ` · ${rotuloOs(d.os)}` : ""})?\n\n` +
         "Esta ação derruba imediatamente as conexões dele, anula atestados de vigência, invalida em cascata aparelhos delegados só por ele e rotaciona todas as chaves operacionais da rede.",
       {
-        titulo: "Revogar dispositivo da Rede Pessoal",
+        titulo: "Revogar dispositivo do Warp",
         confirmar: "Revogar dispositivo",
         cancelar: "Cancelar",
         perigo: true,
@@ -798,7 +811,7 @@ export function SecaoRede({
     try {
       await api.redePublicarBancada(b.caminho_local);
       await carregar(true);
-      avisar(`Bancada “${b.nome}” publicada na Rede Pessoal.`);
+      avisar(`Bancada “${b.nome}” publicada no Warp.`);
     } catch (err) {
       falhou(err);
     } finally {
@@ -844,8 +857,8 @@ export function SecaoRede({
   if (carregando) {
     return (
       <>
-        <h3>Rede Pessoal</h3>
-        <p className="dica">Verificando estado da Rede Pessoal…</p>
+        <h3>Warp</h3>
+        <p className="dica">Verificando estado do Warp…</p>
       </>
     );
   }
@@ -853,13 +866,13 @@ export function SecaoRede({
   if (indisponivel) {
     return (
       <>
-        <h3>Rede Pessoal</h3>
+        <h3>Warp</h3>
         <div className="rede-alerta info">
           <Network size={16} />
           <div className="rede-alerta-corpo">
-            <strong>Rede Pessoal indisponível nesta compilação</strong>
+            <strong>Warp indisponível nesta compilação</strong>
             <p>
-              O núcleo em execução não foi compilado com o módulo de Rede Pessoal (<code>feature &quot;rede&quot;</code>).
+              O núcleo em execução não foi compilado com o módulo do Warp (<code>feature &quot;rede&quot;</code>).
               O atelier continua operando normalmente em modo local.
             </p>
           </div>
@@ -871,11 +884,11 @@ export function SecaoRede({
   if (!estado) {
     return (
       <>
-        <h3>Rede Pessoal</h3>
+        <h3>Warp</h3>
         <div className="rede-alerta erro" role="alert">
           <AlertTriangle size={18} />
           <div className="rede-alerta-corpo">
-            <strong>Não foi possível consultar a Rede Pessoal</strong>
+            <strong>Não foi possível consultar o Warp</strong>
             <p>{erroCarregar ?? "Falha de comunicação com o núcleo local do atelier."}</p>
             <div className="rede-acoes">
               <button type="button" className="btn" onClick={() => carregar()}>
@@ -931,7 +944,7 @@ export function SecaoRede({
 
   return (
     <>
-      <h3>Rede Pessoal</h3>
+      <h3>Warp</h3>
       <p className="dica">
         Sincronização P2P criptografada ponta a ponta entre seus computadores, exclusivamente em rede privada (LAN ou Tailscale).
         Sempre desligada por padrão até você ativar.
@@ -942,7 +955,7 @@ export function SecaoRede({
         <div className="rede-alerta erro" role="alert">
           <AlertTriangle size={16} />
           <div className="rede-alerta-corpo">
-            <strong>Falha ao atualizar o estado da rede</strong>
+            <strong>Falha ao atualizar o estado do Warp</strong>
             <p>{erroCarregar}</p>
             <div className="rede-acoes">
               <button type="button" className="btn" onClick={() => carregar()}>
@@ -958,7 +971,7 @@ export function SecaoRede({
         <div className="rede-alerta erro" role="alert">
           <ShieldAlert size={18} />
           <div className="rede-alerta-corpo">
-            <strong>Atenção na Rede Pessoal</strong>
+            <strong>Atenção no Warp</strong>
             <p>
               {estado.motivo_atencao ??
                 "Foi detectada uma tentativa de acesso rejeitada ou condição de segurança que requer verificação."}
@@ -1084,9 +1097,9 @@ export function SecaoRede({
         </div>
       )}
 
-      {/* Cartão de Chave de Recuperação — exibição única obrigatória após criar a Rede Pessoal */}
+      {/* Cartão de Chave de Recuperação — exibição única obrigatória após criar a Warp */}
       {chaveRecuperacao && (
-        <div className="rede-recuperacao" role="region" aria-label="Chave de Recuperação da Rede Pessoal">
+        <div className="rede-recuperacao" role="region" aria-label="Chave de Recuperação do Warp">
           <div className="rede-recuperacao-cab">
             <KeyRound size={18} />
             <strong>Guarde sua Chave de Recuperação agora (exibição única)</strong>
@@ -1095,13 +1108,13 @@ export function SecaoRede({
             <div className="rede-alerta aviso" role="alert" style={{ marginBottom: 0 }}>
               <AlertTriangle size={16} />
               <div className="rede-alerta-corpo">
-                <strong>Rede criada e chave gerada, mas a escuta de rede precisa de ajuste</strong>
+                <strong>Warp criado e chave gerada, mas a escuta de rede precisa de ajuste</strong>
                 <p>{chaveRecuperacao.aviso}</p>
               </div>
             </div>
           )}
           <p className="dica" style={{ margin: 0 }}>
-            Esta chave deriva a raiz offline da sua Rede Pessoal (<code>@{chaveRecuperacao.nick}#{chaveRecuperacao.tag}</code>).
+            Esta chave deriva a raiz offline do seu Warp (<code>@{chaveRecuperacao.nick}#{chaveRecuperacao.tag}</code>).
             Ela <strong>nunca é gravada em disco</strong> nem poderá ser exibida novamente depois que você fechar este cartão.
             Anote em papel ou guarde num cofre externo seguro.
           </p>
@@ -1255,6 +1268,23 @@ export function SecaoRede({
         </div>
       )}
 
+      {/* Rede "ativa" na config, mas o motor (listeners/descoberta) ainda não subiu */}
+      {estado.estado === "ativa" && estado.runtime_ativo === false && (
+        <div className="rede-alerta erro" role="alert">
+          <AlertTriangle size={18} />
+          <div className="rede-alerta-corpo">
+            <strong>Motor do Warp ainda não iniciou</strong>
+            {estado.erro_runtime && <p>{estado.erro_runtime}</p>}
+            <p>O atelier continua tentando iniciar automaticamente em segundo plano.</p>
+            <div className="rede-acoes">
+              <button type="button" className="btn" disabled={alternandoEstado} onClick={iniciarMotorAgora}>
+                <RefreshCw size={14} /> Tentar iniciar agora
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ==================== ESTADO DESLIGADA ==================== */}
       {estado.estado === "desligada" && (
         <>
@@ -1292,7 +1322,7 @@ export function SecaoRede({
             </div>
           )}
 
-          <div className="rede-abas" role="tablist" aria-label="Ativar Rede Pessoal">
+          <div className="rede-abas" role="tablist" aria-label="Ativar Warp">
             <button
               type="button"
               role="tab"
@@ -1300,7 +1330,7 @@ export function SecaoRede({
               className={`rede-aba${modoInicial === "criar" ? " ativa" : ""}`}
               onClick={() => setModoInicial("criar")}
             >
-              <ShieldCheck size={14} /> Criar Rede Pessoal
+              <ShieldCheck size={14} /> Criar Warp
             </button>
             <button
               type="button"
@@ -1309,7 +1339,7 @@ export function SecaoRede({
               className={`rede-aba${modoInicial === "entrar" ? " ativa" : ""}`}
               onClick={() => setModoInicial("entrar")}
             >
-              <UserPlus size={14} /> Entrar em Rede Existente
+              <UserPlus size={14} /> Entrar no Warp
             </button>
           </div>
 
@@ -1317,7 +1347,7 @@ export function SecaoRede({
             <div className="auto-bloco">
               <div className="auto-cabeca">
                 <ShieldCheck size={16} />
-                <strong>Criar Rede Pessoal</strong>
+                <strong>Criar Warp</strong>
               </div>
               <p className="dica">
                 Cria sua identidade criptográfica neste computador e exibe a Chave de Recuperação uma única vez.
@@ -1464,7 +1494,7 @@ export function SecaoRede({
                     className="btn primario"
                     disabled={!estado.chaveiro_ok || criando || !nick.trim() || !portaCriarValida}
                   >
-                    <Network size={14} /> {criando ? "Criando Rede Pessoal…" : "Criar Rede Pessoal"}
+                    <Network size={14} /> {criando ? "Criando Warp…" : "Criar Warp"}
                   </button>
                 </div>
               </form>
@@ -1473,10 +1503,10 @@ export function SecaoRede({
             <div className="auto-bloco">
               <div className="auto-cabeca">
                 <UserPlus size={16} />
-                <strong>Entrar em Rede Existente</strong>
+                <strong>Entrar no Warp</strong>
               </div>
               <p className="dica">
-                No computador que já está na Rede Pessoal, abra <b>Configurações → Rede → Parear novo aparelho</b> e escolha
+                No computador que já está no Warp, abra <b>Configurações → Warp → Parear novo aparelho</b> e escolha
                 um dos métodos abaixo:
               </p>
 
@@ -1669,10 +1699,10 @@ export function SecaoRede({
                   {estado.tag && <span className="rede-handle-tag">#{estado.tag}</span>}
                 </span>
                 {estado.estado === "ativa" ? (
-                  <span className="tag cor-green">✓ Rede ativa</span>
+                  <span className="tag cor-green">✓ Warp ativo</span>
                 ) : (
                   <span className="tag cor-yellow">
-                    ⏸ Rede pausada · {rotuloPendencias(estado.pendencias_sync)}
+                    ⏸ Warp pausado · {rotuloPendencias(estado.pendencias_sync)}
                   </span>
                 )}
               </div>
@@ -1696,11 +1726,11 @@ export function SecaoRede({
               >
                 {estado.estado === "ativa" ? (
                   <>
-                    <Pause size={14} /> Pausar rede
+                    <Pause size={14} /> Pausar Warp
                   </>
                 ) : (
                   <>
-                    <Play size={14} /> Retomar rede
+                    <Play size={14} /> Retomar Warp
                   </>
                 )}
               </button>
@@ -1990,7 +2020,7 @@ export function SecaoRede({
                           <span className="rede-sync-dispositivos">
                             {b.em_dispositivos.length > 0
                               ? `Em: ${b.em_dispositivos.join(", ")}`
-                              : "Na Rede Pessoal"}
+                              : "No Warp"}
                           </span>
                         )}
                       </div>
@@ -2000,7 +2030,7 @@ export function SecaoRede({
                             type="button"
                             className="btn rede-btn-compacto"
                             disabled={ocupado}
-                            title="Volta a exibir esta bancada para a Rede Pessoal neste computador."
+                            title="Volta a exibir esta bancada para o Warp neste computador."
                             onClick={() => alterarVisibilidadeResumo(b, false)}
                           >
                             <Eye size={13} /> Tornar visível
@@ -2013,7 +2043,7 @@ export function SecaoRede({
                               disabled={ocupado}
                               onClick={() => publicarBancadaResumo(b)}
                             >
-                              <CloudUpload size={13} /> Publicar na rede
+                              <CloudUpload size={13} /> Publicar no Warp
                             </button>
                             <button
                               type="button"
@@ -2096,7 +2126,7 @@ export function SecaoRede({
               </div>
             ) : (
               <p className="dica" style={{ marginBottom: 0 }}>
-                Nenhuma bancada encontrada neste computador ou na Rede Pessoal.
+                Nenhuma bancada encontrada neste computador ou no Warp.
               </p>
             )}
           </div>
@@ -2213,8 +2243,8 @@ export function SecaoRede({
             </p>
           </div>
 
-          {/* Dispositivos da rede */}
-          <h4>Dispositivos da rede ({dispositivosOrdenados.length})</h4>
+          {/* Dispositivos do Warp */}
+          <h4>Dispositivos do Warp ({dispositivosOrdenados.length})</h4>
           <div className="rede-dispositivos">
             {dispositivosOrdenados.map((d) => {
               const ehLocal = d.device_id === estado.device_id;
@@ -2230,6 +2260,13 @@ export function SecaoRede({
                     <div className="rede-disp-topo">
                       <strong>{d.nome}</strong>
                       {ehLocal && <span className="selo cor-blue">este aparelho</span>}
+                      {ehLocal && estado.estado === "pausada" && <span className="selo cor-yellow">pausado</span>}
+                      {ehLocal && estado.estado === "ativa" && estado.runtime_ativo === false && (
+                        <span className="selo cor-yellow">iniciando</span>
+                      )}
+                      {ehLocal && estado.estado === "ativa" && estado.runtime_ativo !== false && (
+                        <span className="selo cor-green">online (este PC)</span>
+                      )}
                       <span className="selo cor-gray">{rotuloPapel(d.papel)}</span>
                       {d.os && <span className="selo cor-gray">{rotuloOs(d.os)}</span>}
                       <span className={`selo cor-${statusInfo.cor}`}>{statusInfo.rotulo}</span>

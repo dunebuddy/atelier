@@ -43,7 +43,7 @@ const MAX_BYTES_PAGINA_INDICE: usize = 1400;
 const MAX_VERSOES_POR_ITEM_INDICE: usize = 64;
 
 /// Timeout máximo por chamada bloqueante ao serviço de segredos do SO.
-const TIMEOUT_KEYRING: Duration = Duration::from_secs(5);
+const TIMEOUT_KEYRING: Duration = Duration::from_secs(12);
 
 /// TTL curto de cache positivo para evitar sondas repetitivas em cada `GET /api/rede/estado`.
 const TTL_CACHE_DIAGNOSTICO: Duration = Duration::from_secs(60);

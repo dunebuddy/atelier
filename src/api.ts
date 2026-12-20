@@ -239,7 +239,7 @@ export interface Entrada {
   modificado: string | null;
   /** pasta · pdf · markdown · html · imagem · video · audio · texto · outro */
   especie: string;
-  /** true quando o item existe apenas no manifesto da Rede Pessoal (ainda não baixado) */
+  /** true quando o item existe apenas no manifesto do Warp (ainda não baixado) */
   remoto?: boolean;
   /** true quando o arquivo está sendo baixado pela fila de carga */
   baixando?: boolean;
@@ -330,6 +330,25 @@ export interface Resumo {
   props?: Props;
 }
 
+export interface WorkspaceRemoto {
+  uuid: string;
+  chave: string;
+  item_id: number | null;
+  item_uuid: string | null;
+  nome: string | null;
+  doc_titulo: string | null;
+  doc_icone: string | null;
+  usado_em: number;
+  arquivado_em: number | null;
+}
+
+export interface EntradaWorkspaceSync {
+  chave: string;
+  nome?: string | null;
+  usado_em: number;
+  arquivado_em?: number | null;
+}
+
 let tokenRedeCache: string | null = null;
 let tokenRedePromessa: Promise<string | null> | null = null;
 
@@ -382,6 +401,13 @@ async function req<T>(metodo: string, caminho: string, corpo?: unknown, signal?:
 
 export const api = {
   esquema: () => req<Esquema>("GET", "/esquema"),
+
+  workspaces: () => req<WorkspaceRemoto[]>("GET", "/workspaces"),
+  salvarWorkspace: (entrada: EntradaWorkspaceSync) => req<{ ok: boolean; mudou: boolean }>("PUT", "/workspaces", entrada),
+  sincronizarWorkspaces: (workspaces: EntradaWorkspaceSync[]) =>
+    req<WorkspaceRemoto[]>("POST", "/workspaces/sincronizar", { workspaces }),
+  esquecerWorkspace: (chave: string) =>
+    req<{ ok: boolean; removido: boolean }>("DELETE", `/workspaces/${encodeURIComponent(chave)}`),
 
   criarTipo: (d: { nome: string; icone?: string }) => req<{ id: number }>("POST", "/tipos", d),
   atualizarTipo: (id: number, d: Partial<Pick<Tipo, "nome" | "icone" | "cor" | "ordem">>) => req("PATCH", `/tipos/${id}`, d),
@@ -504,8 +530,8 @@ export const api = {
     if (!res.local) {
       throw new Error(
         res.hidratacao.status === "baixando"
-          ? "Este arquivo ainda está sendo baixado da Rede Pessoal."
-          : "Este arquivo está em outro computador da sua Rede Pessoal.",
+          ? "Este arquivo ainda está sendo baixado do Warp."
+          : "Este arquivo está em outro computador do seu Warp.",
       );
     }
     return res;
@@ -615,7 +641,7 @@ export const api = {
   instalarHook: (id: string) => req<{ arquivo: string }>("POST", `/hooks/${id}`),
   removerHook: (id: string) => req<{ arquivo: string }>("DELETE", `/hooks/${id}`),
 
-  // Rede Pessoal (feature `rede` no núcleo; 404 = núcleo sem feature `rede`; outros erros lançam exceção)
+  // Warp (feature `rede` no núcleo; 404 = núcleo sem feature `rede`; outros erros lançam exceção)
   redeEstado: async (): Promise<EstadoRedeUi | null> => {
     const r = await fetch(BASE + "/rede/estado");
     if (r.status === 404) return null;
@@ -920,11 +946,11 @@ export interface Preferencias {
   orquestrador: { escolhe: string; ligado: boolean; liberados?: string[]; vetados: string[]; diretivas: Record<string, string>; juntas?: number };
   /** por id da integração: Terminal, Executor e Prompt (tudo desligado até ligar) */
   agentes: Record<string, UsoAgente>;
-  /** Rede Pessoal (Configurações → Rede): nasce sempre desligada */
+  /** Warp (Configurações → Warp): nasce sempre desligada */
   rede?: ConfigRede;
 }
 
-// ---------- Rede Pessoal (core/src/rede/api.rs e gerente.rs) ----------
+// ---------- Warp (core/src/rede/api.rs e gerente.rs) ----------
 
 export type EstadoRede = "desligada" | "ativa" | "pausada";
 export type PapelDispositivo = "par" | "librarian" | "companion";
@@ -1114,6 +1140,9 @@ export interface EstadoRedeUi {
   taxa_up_bps: number;
   transferencias_ativas: TransferenciaAtivaUi[];
   bancadas_rede: BancadaRedeUi[];
+  /** `false` quando a rede está "ativa" na config mas listeners/descoberta ainda não subiram. */
+  runtime_ativo?: boolean;
+  erro_runtime?: string | null;
   ultimo_handoff?: HandoffTelaInfo | null;
 }
 

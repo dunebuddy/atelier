@@ -609,7 +609,7 @@ fn validar_politica_papel_op_p1(papel: PapelDispositivo, op: &SyncOp) -> Result<
         PapelDispositivo::Companion => {
             if matches!(
                 op.tabela.as_str(),
-                "conversas" | "conversa_tarefas" | "conversa_eventos"
+                "conversas" | "conversa_tarefas" | "conversa_eventos" | "workspaces"
             ) {
                 return Err(format!(
                     "dispositivo com papel 'companion' não pode sincronizar operações na tabela '{}'",
@@ -2556,6 +2556,73 @@ mod testes {
         assert!(
             matches!(err_ev, ErroRede::NaoAutorizado(_)),
             "op P1 de Companion em conversa_eventos deve ser rejeitada com NaoAutorizado, veio: {err_ev:?}"
+        );
+
+        // 4. Companion forjando op em `workspaces` também é rejeitado
+        let mut op_ws = op_conv.clone();
+        op_ws.seq = 4;
+        op_ws.op_id = "op-comp-ws-4".into();
+        op_ws.tabela = "workspaces".into();
+        op_ws.entidade_uuid = "ws-uuid-alvo".into();
+        op_ws.payload = json!({ "uuid": "ws-uuid-alvo", "chave": "geral", "nome": "Hack", "usado_em": 1 });
+
+        let selada_ws = selar_op_p1("banc-1", &op_ws, &k_bancada, 1, &comp_sk).unwrap();
+        let err_ws = abrir_e_validar_op_p1(
+            "banc-1",
+            &selada_ws,
+            |v| (v == 1).then_some(&k_bancada),
+            &cen.estado,
+            DONO_ID,
+            AGORA_MS,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_ws, ErroRede::NaoAutorizado(_)),
+            "op P1 de Companion em workspaces deve ser rejeitada com NaoAutorizado, veio: {err_ws:?}"
+        );
+
+        // 5. Librarian tentando emitir op em `workspaces` também é rejeitado
+        let lib_sk = signing_key_de(95);
+        let lib_pub = lib_sk.verifying_key().to_bytes();
+        let ultimo_ev = cen.eventos.last().unwrap().clone();
+        let mut payload_lib = payload_delegar("dev-librarian-ws", "Librarian WS", false);
+        payload_lib.papel = PapelDispositivo::Librarian;
+        payload_lib.capacidades = vec![];
+        let ev_lib = EventoLogDispositivos::criar_delegar(
+            ultimo_ev.seq + 1,
+            ultimo_ev.hash,
+            lib_pub,
+            &payload_lib,
+            "2026-12-18T10:08:00Z",
+            &cen.dev_a,
+        )
+        .unwrap();
+        cen.eventos.push(ev_lib);
+        cen.estado = reconstruir_estado(&cen.raiz.verifying_key().to_bytes(), &cen.eventos).unwrap();
+
+        let mut op_ws_lib = op_ws.clone();
+        op_ws_lib.seq = 5;
+        op_ws_lib.op_id = "op-lib-ws-5".into();
+        op_ws_lib.device_id = "dev-librarian-ws".into();
+        op_ws_lib.hlc = Hlc {
+            wall_ms: AGORA_MS as u64 - 900,
+            logical: 0,
+            device_id: "dev-librarian-ws".into(),
+        }
+        .to_string();
+        let selada_ws_lib = selar_op_p1("banc-1", &op_ws_lib, &k_bancada, 1, &lib_sk).unwrap();
+        let err_ws_lib = abrir_e_validar_op_p1(
+            "banc-1",
+            &selada_ws_lib,
+            |v| (v == 1).then_some(&k_bancada),
+            &cen.estado,
+            DONO_ID,
+            AGORA_MS,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_ws_lib, ErroRede::NaoAutorizado(_)),
+            "op P1 de Librarian em workspaces deve ser rejeitada com NaoAutorizado, veio: {err_ws_lib:?}"
         );
     }
 

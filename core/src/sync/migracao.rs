@@ -844,7 +844,7 @@ mod testes {
         let conn = abrir_com_device(&db_path, &dev).unwrap();
 
         let versao: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(versao, 24);
+        assert_eq!(versao, 25);
 
         // sync_meta preenchido
         let bancada_id: String = conn
@@ -1117,7 +1117,7 @@ mod testes {
                 b.wait();
                 let conn = abrir_com_device(&p, &dev).unwrap();
                 let versao: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-                assert_eq!(versao, 24);
+                assert_eq!(versao, 25);
                 let item_uuid: String = conn
                     .query_row("SELECT uuid FROM itens WHERE id = 1", [], |r| r.get(0))
                     .unwrap();
@@ -1161,7 +1161,7 @@ mod testes {
         let dev = DeviceLocal::para_teste("dev-mig24", "linux");
         let conn = abrir_com_device(&db_path, &dev).unwrap();
         let versao: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(versao, 24);
+        assert_eq!(versao, 25);
 
         // Linhas preservadas com novas colunas inicializadas
         let (dev_id, mod_em, staging): (String, Option<String>, i64) = conn

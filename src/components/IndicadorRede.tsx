@@ -37,7 +37,7 @@ function nomeCurtoCaminho(caminhoRel: string): string {
   return partes.pop() ?? caminhoRel;
 }
 
-/** Indicador discreto da Rede Pessoal na barra de status. Oculto por completo quando a rede está desligada ou indisponível. */
+/** Indicador discreto do Warp (rede pessoal) na barra de status. Oculto por completo quando o Warp está desligado ou indisponível. */
 export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: number; conversa_id?: number } } = {}) {
   const [estado, setEstado] = useState<EstadoRedeUi | null>(null);
   const [conflitos, setConflitos] = useState<ConflitoTexto[] | null>(null);
@@ -178,6 +178,7 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
       : null;
 
   const pausada = estado.estado === "pausada";
+  const motorParado = estado.estado === "ativa" && estado.runtime_ativo === false;
   const atencao = estado.sinal_atencao;
   const totalConflitos = conflitosTextoCount + conflitosArquivoCount;
   const temConflito = totalConflitos > 0;
@@ -198,14 +199,17 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
   if (atencao) {
     textoBotao = "⚠ Atenção";
     classeEstado = "atencao";
+  } else if (motorParado) {
+    textoBotao = "⚠ Warp iniciando…";
+    classeEstado = "conflito";
   } else if (temConflito) {
     textoBotao = totalConflitos > 1 ? `⚠ Conflito salvo (${totalConflitos})` : "⚠ Conflito salvo";
     classeEstado = "conflito";
   } else if (pausada) {
     textoBotao =
       estado.pendencias_sync > 0
-        ? `⏸ Rede pausada · ${rotuloPendencias(estado.pendencias_sync)}`
-        : "⏸ Rede pausada";
+        ? `⏸ Warp pausado · ${rotuloPendencias(estado.pendencias_sync)}`
+        : "⏸ Warp pausado";
     classeEstado = "pausada";
   } else if (taxaDown > 0 || p0Pendentes > 0) {
     const soP2 = emDia && p0Pendentes === 0 && p2Pendentes > 0;
@@ -224,7 +228,7 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
     textoBotao = `↑ ${formatarTaxa(taxaUp)}`;
     classeEstado = "sincronizando";
   } else if (outrosAtivos.length === 0) {
-    textoBotao = "✓ Rede ativa";
+    textoBotao = "✓ Warp ativo";
     classeEstado = "ativa";
   } else if (paresOnline.length > 0 && emDia) {
     textoBotao = "✓ Sincronizado";
@@ -233,42 +237,57 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
     textoBotao = "↻ Sincronizando…";
     classeEstado = "sincronizando";
   } else {
-    textoBotao = "○ Offline";
-    classeEstado = "offline";
+    textoBotao = "● Online · 0 pares";
+    classeEstado = "ativa";
   }
 
   const seloCabecalho = atencao
     ? { classe: "cor-red", texto: "atenção" }
-    : temConflito
+    : motorParado
+      ? { classe: "cor-yellow", texto: "iniciando" }
+      : temConflito
       ? { classe: "cor-yellow", texto: totalConflitos > 1 ? `${totalConflitos} conflitos` : "conflito" }
       : pausada
-        ? { classe: "cor-yellow", texto: "pausada" }
+        ? { classe: "cor-yellow", texto: "pausado" }
         : taxaDown > 0 || p0Pendentes > 0 || p2Pendentes > 0
           ? { classe: "cor-blue", texto: "transferindo" }
           : taxaUp > 0
             ? { classe: "cor-blue", texto: "enviando" }
             : outrosAtivos.length === 0
-              ? { classe: "cor-green", texto: "ativa" }
+              ? { classe: "cor-green", texto: "ativo" }
               : paresOnline.length > 0 && emDia
                 ? { classe: "cor-green", texto: "sincronizado" }
                 : paresOnline.length > 0
                   ? { classe: "cor-blue", texto: "sincronizando" }
-                  : { classe: "cor-gray", texto: "offline" };
+                  : { classe: "cor-green", texto: "online · 0 pares" };
 
   const alternarPausa = async () => {
     setAlternando(true);
     try {
       if (pausada) {
         await api.redeRetomar();
-        avisar("Rede Pessoal retomada.");
+        avisar("Warp retomado.");
       } else {
         await api.redePausar();
-        avisar("Rede Pessoal pausada (Modo offline).");
+        avisar("Warp pausado (Modo offline).");
       }
       carregar();
     } catch (e) {
       falhou(e);
     } finally {
+      setAlternando(false);
+    }
+  };
+
+  const iniciarMotorAgora = async () => {
+    setAlternando(true);
+    try {
+      await api.redeRetomar();
+      avisar("Warp iniciado.");
+    } catch (e) {
+      falhou(e);
+    } finally {
+      carregar();
       setAlternando(false);
     }
   };
@@ -301,7 +320,7 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
     }
   };
 
-  const handle = estado.nick ? `@${estado.nick}${estado.tag ? `#${estado.tag}` : ""}` : "Rede Pessoal";
+  const handle = estado.nick ? `@${estado.nick}${estado.tag ? `#${estado.tag}` : ""}` : "Warp";
 
   return (
     <>
@@ -311,10 +330,10 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
         onClick={pop.abrir}
         title={
           atencao
-            ? `Atenção na Rede Pessoal (${handle}): ${estado.motivo_atencao ?? "verifique as configurações de rede"}`
+            ? `Atenção no Warp (${handle}): ${estado.motivo_atencao ?? "verifique as configurações do Warp"}`
             : temConflito
-              ? `Rede Pessoal (${handle}): ${totalConflitos} ${totalConflitos === 1 ? "conflito salvo" : "conflitos salvos"}. Clique para revisar.`
-              : `Rede Pessoal (${handle}): ${textoBotao}. Clique para ver transferências, filas, pares ou pausar a rede.`
+              ? `Warp (${handle}): ${totalConflitos} ${totalConflitos === 1 ? "conflito salvo" : "conflitos salvos"}. Clique para revisar.`
+              : `Warp (${handle}): ${textoBotao}. Clique para ver transferências, filas, pares ou pausar o Warp.`
         }
       >
         <span>{textoBotao}</span>
@@ -324,7 +343,7 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
         <Popover ancora={pop.ancora} aoFechar={pop.fechar} largura={348}>
           <div className="bs-rede-cab">
             <div className="menu-rotulo" style={{ padding: 0 }}>
-              Rede Pessoal · {handle}
+              Warp · {handle}
             </div>
             <span className={`selo ${seloCabecalho.classe}`}>{seloCabecalho.texto}</span>
           </div>
@@ -332,7 +351,19 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
           {atencao && (
             <div className="bs-rede-atencao" role="alert">
               <AlertTriangle size={14} />
-              <span>{estado.motivo_atencao ?? "Condição de segurança detectada. Verifique Configurações → Rede."}</span>
+              <span>{estado.motivo_atencao ?? "Condição de segurança detectada. Verifique Configurações → Warp."}</span>
+            </div>
+          )}
+
+          {motorParado && (
+            <div className="bs-rede-atencao" role="alert">
+              <AlertTriangle size={14} />
+              <span>
+                {estado.erro_runtime ?? "Aguardando inicialização do Warp..."} O atelier continua tentando em segundo plano.
+              </span>
+              <button type="button" className="btn" disabled={alternando} onClick={iniciarMotorAgora}>
+                Tentar iniciar agora
+              </button>
             </div>
           )}
 
@@ -512,6 +543,15 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
           </div>
 
           <div className="bs-grupo">
+            {!pausada && !motorParado && (
+              <div className="bs-rede-par">
+                <span className="rede-ponto online" />
+                <span className="bs-rede-par-nome" title={estado.device_nome ?? undefined}>
+                  {estado.device_nome ? `Este PC (${estado.device_nome})` : "Este PC"}
+                </span>
+                <span className="selo cor-green">online</span>
+              </div>
+            )}
             {outrosAtivos.length > 0 ? (
               outrosAtivos.map((d) => {
                 const rota = rotuloRota(d.rota);
@@ -534,6 +574,12 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
             )}
           </div>
 
+          {!pausada && !motorParado && outrosAtivos.length > 0 && paresOnline.length === 0 && (
+            <div className="bs-linha">
+              <span className="vazio">Você está online — nenhum outro dispositivo conectado agora.</span>
+            </div>
+          )}
+
           {estado.conflitos_bancada.length > 0 && (
             <div className="bs-grupo">
               <div className="bs-linha forte">
@@ -544,7 +590,7 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
           )}
 
           <div className="bs-rede-acoes">
-            {!pausada && temOutroParOnline && (
+            {!pausada && !motorParado && temOutroParOnline && (
               <button
                 type="button"
                 className="menu-item"
@@ -562,16 +608,16 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
             >
               {pausada ? (
                 <>
-                  <Play size={14} /> Retomar rede
+                  <Play size={14} /> Retomar Warp
                 </>
               ) : (
                 <>
-                  <Pause size={14} /> Pausar rede (Modo offline)
+                  <Pause size={14} /> Pausar Warp (Modo offline)
                 </>
               )}
             </button>
             <button type="button" className="menu-item" onClick={abrirConfigRede}>
-              <Settings size={14} /> Configurações → Rede
+              <Settings size={14} /> Configurações → Warp
             </button>
           </div>
         </Popover>

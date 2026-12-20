@@ -1199,6 +1199,61 @@ fn semear_sync_arquivos(
     Ok(geradas)
 }
 
+fn semear_workspaces(
+    conn: &Connection,
+    dev: &DeviceLocal,
+    autor: &Autor,
+    bancada_dir: Option<&Path>,
+) -> ResRede<usize> {
+    let mut geradas = 0usize;
+    let mut ultimo_uuid = String::new();
+    loop {
+        let (n, novo_uuid) = executar_tx_imediata(conn, |tx| {
+            let uuids: Vec<String> = tx
+                .prepare(
+                    "SELECT w.uuid
+                     FROM workspaces w
+                     WHERE w.apagado_em IS NULL
+                       AND w.uuid > ?1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM sync_ops o
+                           WHERE o.tabela = 'workspaces'
+                             AND o.entidade_uuid = w.uuid
+                             AND o.tipo_op = 'upsert'
+                       )
+                     ORDER BY w.uuid ASC
+                     LIMIT ?2",
+                )?
+                .query_map(params![&ultimo_uuid, LOTE_SEMENTE_SYNC], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            let mut uu = ultimo_uuid.clone();
+            let mut cont = 0usize;
+            for uuid in uuids {
+                registrar_upsert(
+                    tx,
+                    "workspaces",
+                    ChaveLocal::Uuid(uuid.clone()),
+                    None,
+                    None,
+                    dev,
+                    autor,
+                    bancada_dir,
+                )
+                .map_err(|e| ErroRede::Invalido(format!("bootstrap workspaces ({uuid}): {e}")))?;
+                uu = uuid;
+                cont += 1;
+            }
+            Ok((cont, uu))
+        })?;
+        geradas += n;
+        ultimo_uuid = novo_uuid;
+        if (n as i64) < LOTE_SEMENTE_SYNC {
+            break;
+        }
+    }
+    Ok(geradas)
+}
+
 /// Garante uma única vez (`sync_meta.sync_bootstrap_feito = '1'`) que todas as entidades pré-existentes
 /// na bancada (ex.: propriedades/tipos/visões da migration ou dados criados antes da v0.5.0) que ainda
 /// não possuem `upsert` em `sync_ops` sejam registradas em ordem topológica para replicação completa.
@@ -1248,6 +1303,9 @@ pub fn semear_sync_ops_iniciais(
 
     // 6. `sync_arquivos` (manifesto de arquivos P1 ativos)
     geradas += semear_sync_arquivos(conn, dev, &autor, bancada_dir)?;
+
+    // 7. `workspaces` (lista de workspaces ativos da bancada)
+    geradas += semear_workspaces(conn, dev, &autor, bancada_dir)?;
 
     // Só marca como concluído após TODAS as tabelas terminarem com sucesso!
     executar_tx_imediata(conn, |tx| {

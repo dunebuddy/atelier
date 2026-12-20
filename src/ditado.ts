@@ -186,8 +186,19 @@ export interface Placa { nome: string; vram_mb: number; dedicada: boolean }
 /** as placas que o motor do núcleo enxerga (vazio antes de baixar um modelo dele) */
 export const placasNativas = () => apiNativo<Placa[]>("GET", "/placas");
 
-async function apiNativo<T>(metodo: string, caminho: string, corpo?: BodyInit): Promise<T> {
-  const r = await fetch(`${BASE}/ditado/nativo${caminho}`, { method: metodo, body: corpo });
+/** `ms` = 0 desliga o limite (o download do modelo é longo; ele acompanha por progresso, não por esta chamada). */
+async function apiNativo<T>(metodo: string, caminho: string, corpo?: BodyInit, ms = 30_000): Promise<T> {
+  const ctl = new AbortController();
+  const timer = ms > 0 ? window.setTimeout(() => ctl.abort(), ms) : 0;
+  let r: Response;
+  try {
+    r = await fetch(`${BASE}/ditado/nativo${caminho}`, { method: metodo, body: corpo, signal: ctl.signal });
+  } catch (e) {
+    if (ctl.signal.aborted) throw new Error(`o motor de voz não respondeu em ${Math.round(ms / 1000)} s`);
+    throw e;
+  } finally {
+    window.clearTimeout(timer);
+  }
   if (!r.ok) {
     const t = await r.text();
     let msg = t;
@@ -199,7 +210,7 @@ async function apiNativo<T>(metodo: string, caminho: string, corpo?: BodyInit): 
 const repoQ = (m: ModeloDitado) => `repo=${encodeURIComponent(m.repo)}${m.arquivo ? `&arquivo=${encodeURIComponent(m.arquivo)}` : ""}`;
 
 async function baixarNativo(m: ModeloDitado, progresso?: (fracao: number) => void) {
-  await apiNativo("POST", `/baixar?${repoQ(m)}`);
+  await apiNativo("POST", `/baixar?${repoQ(m)}`, undefined, 0);
   for (;;) {
     await new Promise((r) => setTimeout(r, 500));
     const s = await apiNativo<{ baixado: boolean; progresso: { baixando: boolean; feito: number; total: number; erro: string | null } }>("GET", `?${repoQ(m)}`);
@@ -402,7 +413,7 @@ export function ditarStreaming({ aoTexto, aoRecuperar, aoDesistir }: {
   };
   const comecar = async (recarregar: boolean) => {
     if (nativo(m)) {
-      anotarMotor(await apiNativo<MotorNativo>("POST", `/inicio?${repoQ(m)}&idioma=auto&onde=${onde}${recarregar ? "&recarregar=1" : ""}`));
+      anotarMotor(await apiNativo<MotorNativo>("POST", `/inicio?${repoQ(m)}&idioma=auto&onde=${onde}${recarregar ? "&recarregar=1" : ""}`, undefined, 45_000));
     } else {
       if (recarregar) encerrarWorker("recarregando o ditado");
       const r = await pedir<{ dispositivo: Dispositivo }>({ t: "stream_inicio", modelo: m, dispositivo: onde });

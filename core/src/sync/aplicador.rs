@@ -203,6 +203,7 @@ fn tabela_valida(tabela: &str) -> bool {
             | "conversa_eventos"
             | "conversa_tarefas"
             | "sync_arquivos"
+            | "workspaces"
     )
 }
 
@@ -761,6 +762,11 @@ fn entidade_existe_localmente(conn: &Connection, tabela: &str, entidade_uuid: &s
             [entidade_uuid],
             |r| r.get(0),
         )?),
+        "workspaces" => Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspaces WHERE uuid = ?1)",
+            [entidade_uuid],
+            |r| r.get(0),
+        )?),
         "tipos" | "propriedades" | "modelos" | "itens" | "notas" | "visoes" | "versoes"
         | "consultas" | "conversas" | "conversa_tarefas" => {
             Ok(id_de_uuid(conn, tabela_estatica(tabela)?, entidade_uuid)?.is_some())
@@ -784,6 +790,7 @@ fn tabela_estatica(tabela: &str) -> Res<&'static str> {
         "conversa_eventos" => Ok("conversa_eventos"),
         "conversa_tarefas" => Ok("conversa_tarefas"),
         "sync_arquivos" => Ok("sync_arquivos"),
+        "workspaces" => Ok("workspaces"),
         _ => Err(Erro::Invalido(format!("tabela desconhecida: {tabela}"))),
     }
 }
@@ -1136,6 +1143,24 @@ fn aplicar_tombstone(
                         conflito_salvo = true;
                     }
                 }
+            }
+        }
+
+        "workspaces" => {
+            let local_hlc: Option<String> = conn
+                .query_row(
+                    "SELECT hlc FROM workspaces WHERE uuid = ?1",
+                    [&op.entidade_uuid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(hlc_l) = local_hlc {
+                if comparar_lww(&hlc_l, device_de_hlc(&hlc_l), &op.hlc, &op.device_id)
+                    == Ordering::Greater
+                {
+                    return Ok(DesfechoUnico::IgnoradaAntigaOuTombstone);
+                }
+                conn.execute("DELETE FROM workspaces WHERE uuid = ?1", [&op.entidade_uuid])?;
             }
         }
 
@@ -2202,6 +2227,7 @@ fn aplicar_upsert(
         "conversa_eventos" => aplicar_upsert_conversa_eventos(conn, op, bancada_dir),
         "conversa_tarefas" => aplicar_upsert_conversa_tarefas(conn, op, bancada_dir),
         "sync_arquivos" => aplicar_upsert_sync_arquivos(conn, op, bancada_dir, opcoes, acoes_disco),
+        "workspaces" => aplicar_upsert_workspaces(conn, op),
         outra => Err(ErroTraducao::Invalido(format!(
             "tabela não suportada: {outra}"
         ))),
@@ -4063,6 +4089,88 @@ fn aplicar_upsert_sync_arquivos(
 
     Ok(DesfechoUnico::Aplicada {
         conflito_salvo,
+        ramo_conflito_uuid: None,
+    })
+}
+
+// 14. workspaces (lista sincronizável de workspaces da bancada)
+fn aplicar_upsert_workspaces(conn: &Connection, op: &SyncOp) -> ResTrad<DesfechoUnico> {
+    let p = &op.payload;
+    let uuid = campo_str(p, "uuid")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&op.entidade_uuid);
+    if uuid.trim().is_empty() {
+        return Err(ErroTraducao::Invalido("workspaces sem uuid".into()));
+    }
+    if uuid != op.entidade_uuid {
+        return Err(ErroTraducao::Invalido(format!(
+            "workspaces uuid ('{uuid}') diverge de entidade_uuid ('{}')",
+            op.entidade_uuid
+        )));
+    }
+    let chave = campo_str(p, "chave")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ErroTraducao::Invalido("workspaces sem chave".into()))?;
+    let nome = campo_str_opt(p, "nome")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !(chave == "geral" && s == "Bancada"));
+    let usado_em = campo_i64_ou(p, "usado_em", 0);
+    let arquivado_em = if chave == "geral" {
+        None
+    } else {
+        p.get("arquivado_em").and_then(Value::as_i64)
+    };
+    let apagado_em = campo_str_opt(p, "apagado_em");
+
+    let existente: Option<String> = conn
+        .query_row("SELECT hlc FROM workspaces WHERE uuid = ?1", [uuid], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if let Some(ref hlc_local) = existente {
+        if comparar_lww(&op.hlc, &op.device_id, hlc_local, device_de_hlc(hlc_local))
+            != Ordering::Greater
+        {
+            return Ok(DesfechoUnico::IgnoradaAntigaOuTombstone);
+        }
+    }
+
+    // Defesa contra colisão UNIQUE(chave) com outro uuid (LWW)
+    let colisao: Option<(String, String)> = conn
+        .query_row(
+            "SELECT uuid, hlc FROM workspaces WHERE chave = ?1 AND uuid != ?2",
+            params![chave, uuid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((outro_uuid, outro_hlc)) = colisao {
+        if comparar_lww(&op.hlc, &op.device_id, &outro_hlc, device_de_hlc(&outro_hlc))
+            != Ordering::Greater
+        {
+            return Ok(DesfechoUnico::IgnoradaAntigaOuTombstone);
+        }
+        conn.execute("DELETE FROM workspaces WHERE uuid = ?1", [&outro_uuid])?;
+    }
+
+    if existente.is_some() {
+        conn.execute(
+            "UPDATE workspaces \
+             SET chave = ?1, nome = ?2, usado_em = ?3, arquivado_em = ?4, hlc = ?5, apagado_em = ?6 \
+             WHERE uuid = ?7",
+            params![chave, nome, usado_em, arquivado_em, op.hlc, apagado_em, uuid],
+        )?;
+    } else {
+        conn.execute(
+            "INSERT INTO workspaces (uuid, chave, nome, usado_em, arquivado_em, hlc, apagado_em) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![uuid, chave, nome, usado_em, arquivado_em, op.hlc, apagado_em],
+        )?;
+    }
+
+    Ok(DesfechoUnico::Aplicada {
+        conflito_salvo: false,
         ramo_conflito_uuid: None,
     })
 }
@@ -6110,5 +6218,245 @@ mod testes {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspaces_roundtrip_p1_lww_e_reabertura_apos_tombstone() {
+        use crate::db::{
+            EntradaWorkspaceLocal, criar_item, criar_tipo, esquecer_workspace, listar_workspaces,
+            upsert_workspace,
+        };
+        use crate::sync::identidade::agora_ms;
+        use crate::sync::log::ler_ops_desde;
+
+        let dev_a = DeviceLocal::para_teste("dev-ws-a", "linux");
+        let dev_b = DeviceLocal::para_teste("dev-ws-b", "windows");
+        let ca = abrir_em_memoria_com_device(&dev_a).unwrap();
+        let cb = abrir_em_memoria_com_device(&dev_b).unwrap();
+        let bid = "22222222-3333-4444-8555-666666666666";
+        for conn in [&ca, &cb] {
+            conn.execute(
+                "INSERT INTO sync_meta (chave, valor) VALUES ('bancada_id', ?1) \
+                 ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor",
+                [bid],
+            )
+            .unwrap();
+        }
+
+        // Cria tipo + item em A e replica para B
+        let tipo_a = criar_tipo(&ca, &json!({ "nome": "Frente WS", "icone": "🧭" })).unwrap();
+        let id_a = criar_item(
+            &ca,
+            &json!({ "titulo": "Projeto WS", "tipo_id": tipo_a, "modelo_id": null }),
+        )
+        .unwrap();
+        let mut seq_a = 0i64;
+        let ops_item = ler_ops_desde(&ca, seq_a, 100).unwrap();
+        seq_a = ops_item.last().unwrap().seq;
+        for op in &ops_item {
+            aplicar_op_remota(&cb, op, &dev_b, agora_ms(), None).unwrap();
+        }
+        let id_b: i64 = cb
+            .query_row("SELECT id FROM itens WHERE titulo = 'Projeto WS'", [], |r| r.get(0))
+            .unwrap();
+
+        // 1. Criar, renomear, arquivar, desarquivar e propagar A -> B
+        upsert_workspace(
+            &ca,
+            &EntradaWorkspaceLocal {
+                chave: format!("item:{id_a}"),
+                nome: Some("Nome 1".into()),
+                usado_em: 1000,
+                arquivado_em: None,
+            },
+        )
+        .unwrap();
+        upsert_workspace(
+            &ca,
+            &EntradaWorkspaceLocal {
+                chave: format!("item:{id_a}"),
+                nome: Some("Nome 2".into()),
+                usado_em: 1100,
+                arquivado_em: Some(1100),
+            },
+        )
+        .unwrap();
+        let ops_ws = ler_ops_desde(&ca, seq_a, 100).unwrap();
+        seq_a = ops_ws.last().unwrap().seq;
+        for op in &ops_ws {
+            let r = aplicar_op_remota(&cb, op, &dev_b, agora_ms(), None).unwrap();
+            assert!(matches!(r, ResultadoAplicacao::Aplicada { .. }));
+        }
+        let lista_b = listar_workspaces(&cb).unwrap();
+        assert_eq!(lista_b.len(), 1);
+        assert_eq!(lista_b[0].chave, format!("item:{id_b}"));
+        assert_eq!(lista_b[0].nome.as_deref(), Some("Nome 2"));
+        assert_eq!(lista_b[0].arquivado_em, Some(1100));
+
+        // Desarquivar em A e propagar
+        upsert_workspace(
+            &ca,
+            &EntradaWorkspaceLocal {
+                chave: format!("item:{id_a}"),
+                nome: Some("Nome 2".into()),
+                usado_em: 1200,
+                arquivado_em: None,
+            },
+        )
+        .unwrap();
+        let ops_desarq = ler_ops_desde(&ca, seq_a, 100).unwrap();
+        seq_a = ops_desarq.last().unwrap().seq;
+        for op in &ops_desarq {
+            aplicar_op_remota(&cb, op, &dev_b, agora_ms(), None).unwrap();
+        }
+        assert!(listar_workspaces(&cb).unwrap()[0].arquivado_em.is_none());
+
+        // 2. LWW concorrente (incluindo colisão UNIQUE(chave) com outro uuid)
+        let ws_uuid = lista_b[0].uuid.clone();
+        let item_uuid = lista_b[0].item_uuid.clone().unwrap();
+        let op_antiga = op_remota(
+            "ws-old",
+            "dev-old",
+            &hlc(1000, 0, "dev-old"),
+            "workspaces",
+            &ws_uuid,
+            "upsert",
+            None,
+            json!({
+                "uuid": ws_uuid,
+                "chave": item_uuid,
+                "nome": "Stale",
+                "usado_em": 500,
+                "arquivado_em": null
+            }),
+        );
+        assert_eq!(
+            aplicar_op_remota(&cb, &op_antiga, &dev_b, agora_ms(), None).unwrap(),
+            ResultadoAplicacao::IgnoradaAntigaOuTombstone
+        );
+        assert_eq!(listar_workspaces(&cb).unwrap()[0].nome.as_deref(), Some("Nome 2"));
+
+        // Colisão UNIQUE(chave) com outro UUID antigo perde; novo vence
+        let op_colisao_antiga = op_remota(
+            "ws-col-old",
+            "dev-old",
+            &hlc(1000, 1, "dev-old"),
+            "workspaces",
+            "outro-uuid-antigo",
+            "upsert",
+            None,
+            json!({
+                "uuid": "outro-uuid-antigo",
+                "chave": item_uuid,
+                "nome": "Perdedor",
+                "usado_em": 100,
+                "arquivado_em": null
+            }),
+        );
+        assert_eq!(
+            aplicar_op_remota(&cb, &op_colisao_antiga, &dev_b, agora_ms(), None).unwrap(),
+            ResultadoAplicacao::IgnoradaAntigaOuTombstone
+        );
+
+        // 3. Esquecer (tombstone) propaga para B e remove da listagem
+        assert!(esquecer_workspace(&ca, &format!("item:{id_a}")).unwrap());
+        let ops_tomb = ler_ops_desde(&ca, seq_a, 100).unwrap();
+        seq_a = ops_tomb.last().unwrap().seq;
+        for op in &ops_tomb {
+            let r = aplicar_op_remota(&cb, op, &dev_b, agora_ms(), None).unwrap();
+            assert!(matches!(r, ResultadoAplicacao::Aplicada { .. }));
+        }
+        assert!(listar_workspaces(&cb).unwrap().is_empty());
+
+        // Reabertura após tombstone com HLC mais novo recria o workspace em ambos
+        upsert_workspace(
+            &ca,
+            &EntradaWorkspaceLocal {
+                chave: format!("item:{id_a}"),
+                nome: Some("Reaberto".into()),
+                usado_em: 5000,
+                arquivado_em: None,
+            },
+        )
+        .unwrap();
+        let ops_reabrir = ler_ops_desde(&ca, seq_a, 100).unwrap();
+        for op in &ops_reabrir {
+            let r = aplicar_op_remota(&cb, op, &dev_b, agora_ms(), None).unwrap();
+            assert!(matches!(r, ResultadoAplicacao::Aplicada { .. }));
+        }
+        let lista_b_final = listar_workspaces(&cb).unwrap();
+        assert_eq!(lista_b_final.len(), 1);
+        assert_eq!(lista_b_final[0].nome.as_deref(), Some("Reaberto"));
+    }
+
+    #[test]
+    fn workspaces_chegada_fora_de_ordem_antes_do_item() {
+        use crate::db::{
+            EntradaWorkspaceLocal, criar_item, criar_tipo, listar_workspaces, upsert_workspace,
+        };
+        use crate::sync::identidade::agora_ms;
+        use crate::sync::log::ler_ops_desde;
+
+        let dev_a = DeviceLocal::para_teste("dev-ooo-a", "linux");
+        let dev_b = DeviceLocal::para_teste("dev-ooo-b", "windows");
+        let ca = abrir_em_memoria_com_device(&dev_a).unwrap();
+        let cb = abrir_em_memoria_com_device(&dev_b).unwrap();
+        let bid = "33333333-4444-4555-8666-777777777777";
+        for conn in [&ca, &cb] {
+            conn.execute(
+                "INSERT INTO sync_meta (chave, valor) VALUES ('bancada_id', ?1) \
+                 ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor",
+                [bid],
+            )
+            .unwrap();
+        }
+
+        let tipo_a = criar_tipo(&ca, &json!({ "nome": "Entrega OOO", "icone": "📦" })).unwrap();
+        let id_a = criar_item(
+            &ca,
+            &json!({ "titulo": "Chega Depois", "tipo_id": tipo_a, "modelo_id": null }),
+        )
+        .unwrap();
+        let ops_item = ler_ops_desde(&ca, 0, 100).unwrap();
+        let seq_pos_item = ops_item.last().unwrap().seq;
+
+        upsert_workspace(
+            &ca,
+            &EntradaWorkspaceLocal {
+                chave: format!("item:{id_a}"),
+                nome: Some("WS Antecipado".into()),
+                usado_em: 7777,
+                arquivado_em: None,
+            },
+        )
+        .unwrap();
+        let ops_ws = ler_ops_desde(&ca, seq_pos_item, 100).unwrap();
+        assert_eq!(ops_ws.len(), 1);
+
+        // 1. Aplica a op de workspaces em B ANTES do item chegar
+        let r_ws = aplicar_op_remota(&cb, &ops_ws[0], &dev_b, agora_ms(), None).unwrap();
+        assert!(matches!(r_ws, ResultadoAplicacao::Aplicada { .. }));
+        let inbox_qtd: i64 = cb
+            .query_row("SELECT COUNT(*) FROM sync_inbox", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(inbox_qtd, 0, "op de workspaces não pode travar sync_inbox");
+
+        // Fica oculta em listar_workspaces, mas permanece gravada no banco
+        assert!(listar_workspaces(&cb).unwrap().is_empty());
+        let gravados: i64 = cb
+            .query_row("SELECT COUNT(*) FROM workspaces", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(gravados, 1);
+
+        // 2. Assim que a op do item chega, o workspace aparece automaticamente com item_id local
+        for op in &ops_item {
+            aplicar_op_remota(&cb, op, &dev_b, agora_ms(), None).unwrap();
+        }
+        let lista = listar_workspaces(&cb).unwrap();
+        assert_eq!(lista.len(), 1);
+        assert_eq!(lista[0].nome.as_deref(), Some("WS Antecipado"));
+        assert_eq!(lista[0].doc_titulo.as_deref(), Some("Chega Depois"));
+        assert_eq!(lista[0].doc_icone.as_deref(), Some("📦"));
+        assert!(lista[0].item_id.is_some());
     }
 }

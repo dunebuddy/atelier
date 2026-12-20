@@ -1,11 +1,11 @@
-// Botão de conversa na barra do painel (ao lado do terminal): clique abre uma conversa nova do workspace com o
-// agente padrão (Configurações → Conversa); a setinha escolhe entre agentes prontos ou reabre uma conversa recente.
+// Botão de conversa na barra do painel (ao lado do terminal): clique abre a conversa mais recente do workspace (ou
+// cria a primeira, com o agente padrão (Configurações → Conversa)); a setinha escolhe entre agentes prontos ou reabre uma conversa recente.
 import { useEffect, useState } from "react";
 import { ChevronDown, MessageSquare, Plug } from "lucide-react";
 import { abrir } from "../../ui";
 import { Popover, usePopover } from "../Popover";
-import { agentePadrao, AGENTES, IDS, nomeDo, Selo } from "./agentes";
-import { apiConversa, novaConversa, type SituacaoAgente } from "./Conversa";
+import { agentePadrao, AGENTES, IDS, Selo } from "./agentes";
+import { abrirConversaDoWorkspace, apiConversa, novaConversa, type SituacaoAgente } from "./Conversa";
 
 function abrirConfigAgentes() {
   window.dispatchEvent(new CustomEvent("atelier:config", { detail: "agentes" }));
@@ -28,7 +28,7 @@ export function BotaoConversa({ item }: { item: number | null }) {
 
   return (
     <span className="botao-terminal">
-      <button className="btn-icone" title={`Nova conversa com o ${nomeDo(agente)}`} onClick={() => novaConversa(item, agente)}><MessageSquare size={15} /></button>
+      <button className="btn-icone" title="Abrir conversa deste workspace (ou iniciar nova)" onClick={() => abrirConversaDoWorkspace(item, agente)}><MessageSquare size={15} /></button>
       <button className="btn-icone seta" title="Conversar com outro agente, ou reabrir uma conversa" onClick={pop.abrir}><ChevronDown size={12} /></button>
       {pop.ancora && (
         <Popover ancora={pop.ancora} aoFechar={pop.fechar} largura={265}>

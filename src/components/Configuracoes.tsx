@@ -559,7 +559,7 @@ export function Configuracoes({
                 )}
 
                 {secao === "rede" && (
-                  <div className="cfg-embutido" data-alvo="Rede Pessoal">
+                  <div className="cfg-embutido" data-alvo="Warp">
                     <SecaoRede
                       recuperacaoPendente={recuperacaoPendente}
                       setRecuperacaoPendente={setRecuperacaoPendente}

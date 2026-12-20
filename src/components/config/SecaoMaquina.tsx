@@ -69,7 +69,7 @@ function encontrarBancadaRede(b: Bancada, lista: BancadaRedeUi[]): BancadaRedeUi
 }
 
 const TOOLTIP_INVISIVEL =
-  "Para a rede, é como se esta máquina não tivesse esta bancada — outros PCs continuam sincronizando entre si normalmente.";
+  "Para o Warp, é como se esta máquina não tivesse esta bancada — outros PCs continuam sincronizando entre si normalmente.";
 
 function notificarBancadasMudaram() {
   window.dispatchEvent(new Event("atelier:bancadas"));
@@ -238,7 +238,7 @@ export function SecaoBancadas({
     try {
       await api.redePublicarBancada(b.caminho);
       carregarRede();
-      avisar(`Bancada “${b.nome}” publicada na Rede Pessoal.`);
+      avisar(`Bancada “${b.nome}” publicada no Warp.`);
     } catch (e) {
       falhou(e);
     } finally {
@@ -283,7 +283,7 @@ export function SecaoBancadas({
       if (sincronizar) {
         const atualizada = (novoEstado.bancadas_rede ?? []).find((x) => x.bancada_id === info.bancada_id);
         if (atualizada?.tem_conflito) {
-          avisar(`Conflito detectado ao sincronizar “${info.nome}”. Resolva em Configurações → Rede.`);
+          avisar(`Conflito detectado ao sincronizar “${info.nome}”. Resolva em Configurações → Warp.`);
         } else {
           avisar(`Bancada “${info.nome}” sincronizando neste computador.`);
         }
@@ -478,7 +478,7 @@ export function SecaoBancadas({
                           type="button"
                           className="btn rede-btn-compacto"
                           disabled={ocupado}
-                          title="Volta a exibir esta bancada para a Rede Pessoal neste computador."
+                          title="Volta a exibir esta bancada para o Warp neste computador."
                           onClick={() => alterarVisibilidade(infoRede, false)}
                         >
                           <Eye size={13} /> Tornar visível
@@ -491,7 +491,7 @@ export function SecaoBancadas({
                             disabled={ocupado}
                             onClick={() => publicarBancada(b, chaveOcupado)}
                           >
-                            <CloudUpload size={13} /> Publicar na rede
+                            <CloudUpload size={13} /> Publicar no Warp
                           </button>
                           <button
                             type="button"
@@ -625,9 +625,9 @@ export function SecaoBancadas({
 
       {disponiveisNaRede.length > 0 && (
         <BlocoConfig
-          titulo="Disponíveis na sua rede (em outros computadores)"
-          descricao="Bancadas que existem na sua Rede Pessoal, mas ainda não estão neste computador. Escolha quais deseja trazer para cá."
-          alvo="Disponíveis na rede"
+          titulo="Disponíveis no Warp (em outros computadores)"
+          descricao="Bancadas que existem no seu Warp, mas ainda não estão neste computador. Escolha quais deseja trazer para cá."
+          alvo="Disponíveis no Warp"
         >
           <div className="bancadas-lista">
             {disponiveisNaRede.map((b) => {
@@ -646,7 +646,7 @@ export function SecaoBancadas({
                     <div className="bancada-caminho">
                       {b.em_dispositivos.length > 0
                         ? `Em: ${b.em_dispositivos.join(", ")}`
-                        : "Na Rede Pessoal"}
+                        : "No Warp"}
                     </div>
                   </div>
                   <div className="rede-sync-acoes">
@@ -655,7 +655,7 @@ export function SecaoBancadas({
                         type="button"
                         className="btn rede-btn-compacto"
                         disabled={ocupado}
-                        title="Volta a exibir esta bancada para a Rede Pessoal neste computador."
+                        title="Volta a exibir esta bancada para o Warp neste computador."
                         onClick={() => alterarVisibilidade(b, false)}
                       >
                         <Eye size={13} /> Tornar visível

@@ -93,7 +93,12 @@ function abandonarSessao() {
   soltarModelo();
 }
 
+// cada sessão tem um número: o fim atrasado de uma transcrição antiga nunca mexe numa sessão nova
+let sessaoSeq = 0;
+const LIMITE_TRANSCRICAO_MS = 35_000;
+
 export function descartarDitado() {
+  sessaoSeq++;
   abandonarSessao();
   mudarSessao({ fase: "parado", parcial: "", recuperando: false, alvo: null, dono: null });
 }
@@ -146,15 +151,33 @@ export async function terminarDitado(mandar = false) {
   mudarSessao({ fase: "transcrevendo" });
 
   const s = streamAtivo;
+  const minha = ++sessaoSeq;
   const parou = performance.now();
+  const parcial = sessao.parcial;
   try {
     const audio = g.parar();
     let t: string;
-    if (s) {
-      t = await s.terminar();
-    } else {
-      t = audio.length < 16000 * 0.3 ? "" : await D.transcrever(audio);
+    let timer = 0;
+    const limite = new Promise<never>((_, nao) => {
+      timer = window.setTimeout(() => nao(new Error("TEMPO")), LIMITE_TRANSCRICAO_MS);
+    });
+    try {
+      t = await Promise.race([
+        s ? s.terminar() : audio.length < 16000 * 0.3 ? Promise.resolve("") : D.transcrever(audio),
+        limite,
+      ]);
+    } catch (e) {
+      if (!(e instanceof Error) || e.message !== "TEMPO") throw e;
+      if (minha !== sessaoSeq) return; // cancelada (Esc): sem toast nem texto
+      // travou: solta o que já saiu (parcial) e destrava a tela
+      s?.cancelar();
+      if (minha === sessaoSeq && alvo && (sessao.parcial || parcial).trim()) entregarTexto(alvo, sessao.parcial || parcial, false);
+      avisar("A transcrição demorou demais e foi interrompida. O que já tinha saído foi para o campo.");
+      return;
+    } finally {
+      window.clearTimeout(timer);
     }
+    if (minha !== sessaoSeq) return; // cancelada (Esc) enquanto transcrevia
     anotar("ditado.transcrever", performance.now() - parou, `motor=${s ? "ao_vivo" : "no_fim"} audio_s=${Math.round(audio.length / 16000)}`);
     const deveMandar = enviarNoFim && !!alvo?.envia;
     enviarNoFim = false;
@@ -163,18 +186,20 @@ export async function terminarDitado(mandar = false) {
       else if (audio.length >= 16000 * 0.3) avisar("Não entendi nada. Tente falar mais perto do microfone.");
     }
   } catch (e) {
-    enviarNoFim = false;
-    falhou(e);
+    if (minha === sessaoSeq) { enviarNoFim = false; falhou(e); }
   } finally {
-    streamAtivo = null;
-    soltarModelo();
-    mudarSessao({ fase: "parado", parcial: "", recuperando: false, alvo: null, dono: null });
+    if (minha === sessaoSeq) {
+      streamAtivo = null;
+      soltarModelo();
+      mudarSessao({ fase: "parado", parcial: "", recuperando: false, alvo: null, dono: null });
+    }
   }
 }
 
 export function iniciarDitadoParaAlvo(alvo: AlvoCapturado, dono: Microfone | null = null) {
   if (sessao.fase !== "parado") {
     if (sessao.fase === "gravando" || sessao.fase === "mudo") void terminarDitado(false);
+    else if (sessao.fase === "transcrevendo") descartarDitado(); // clicar no ícone girando destrava
     return;
   }
   if (!D.modeloAtual()) {
@@ -264,7 +289,7 @@ export function ouvirAtalhoDoDitado() {
   window.addEventListener("keydown", (e) => {
     // 1. Durante um ditado ativo: Esc descarta e Enter termina (envia onde há ação de enviar, só escreve nos demais)
     if (sessao.fase !== "parado") {
-      if (e.key === "Escape" && sessao.fase !== "transcrevendo") {
+      if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
         descartarDitado();
@@ -274,7 +299,7 @@ export function ouvirAtalhoDoDitado() {
         e.key === "Enter"
         && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey
         && !e.isComposing
-        && (sessao.fase === "gravando" || sessao.fase === "transcrevendo")
+        && sessao.fase === "gravando"
       ) {
         e.preventDefault();
         e.stopPropagation();
@@ -501,6 +526,7 @@ export function BotaoDitado({
   const clicar = () => {
     if (ativoAqui) {
       if (sessao.fase === "gravando" || sessao.fase === "mudo") void terminarDitado(false);
+      else if (sessao.fase === "transcrevendo") descartarDitado();
       return;
     }
     iniciar();
@@ -513,7 +539,7 @@ export function BotaoDitado({
       className={`btn-icone ditado-botao ${fase}`}
       title={
         fase === "gravando" ? `Gravando: clique ou ${combinacao("ditar")} para terminar (Esc descarta o que foi dito)`
-          : fase === "transcrevendo" ? "Transcrevendo…"
+          : fase === "transcrevendo" ? "Transcrevendo… (clique ou Esc para cancelar)"
           : fase === "abrindo" ? "Abrindo o microfone… (Esc cancela)"
           : fase === "mudo" ? "Sem som do microfone: clique para fechar"
           : titulo

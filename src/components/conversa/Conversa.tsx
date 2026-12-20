@@ -342,6 +342,18 @@ export async function novaConversa(item: number | null, agente: string, nova = t
   }
 }
 
+/** Abre a conversa mais recente do workspace; só cria uma nova se ele ainda não tem nenhuma (inclusive as
+ *  sincronizadas de outro PC). */
+export async function abrirConversaDoWorkspace(item: number | null, agente: string) {
+  try {
+    const lista = await apiConversa.listar(item, false);
+    if (lista.length > 0) { abrir({ v: "conversa", id: lista[0].id }, true); return lista[0].id; }
+    return await novaConversa(item, agente);
+  } catch (e) {
+    falhou(e);
+  }
+}
+
 // ---------- ligação ao vivo ----------
 
 /** Intervalo mínimo entre flushes de streaming (`ev`) com a conversa visível (~15 fps de texto). */
@@ -3409,7 +3421,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
   const eventosRef = useRef(eventos);
   eventosRef.current = eventos;
 
-  // Rede Pessoal: Bastão remoto, pré-checagem, streaming efêmero e Handoff
+  // Warp: Bastão remoto, pré-checagem, streaming efêmero e Handoff
   const [redeEstado, setRedeEstado] = useState<EstadoRedeUi | null>(null);
   const [preChecagem, setPreChecagem] = useState<PreChecagemAssumirUi | null>(null);
   const [carregandoPre, setCarregandoPre] = useState(false);

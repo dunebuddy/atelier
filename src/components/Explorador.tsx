@@ -215,7 +215,7 @@ function BadgeRemoto({ entrada }: { entrada: Entrada }) {
     return (
       <span
         className="ex-remoto-badge baixando"
-        title={`Baixando da Rede Pessoal (${pct}%)`}
+        title={`Baixando do Warp (${pct}%)`}
       >
         <span>↓ {pct}%</span>
         <span className="ex-remoto-mini-barra" aria-hidden="true">
@@ -228,7 +228,7 @@ function BadgeRemoto({ entrada }: { entrada: Entrada }) {
     return (
       <span
         className="ex-remoto-badge"
-        title="Na Rede Pessoal — baixa sob demanda ao abrir"
+        title="No Warp — baixa sob demanda ao abrir"
       >
         ↓
       </span>
@@ -253,8 +253,8 @@ function MiniaturaEntrada({ entrada, chaveRecarga }: { entrada: Entrada; chaveRe
           className={`ex-grade-placeholder${entrada.baixando ? " baixando" : remotoOuBaixando ? " remoto" : ""}`}
           title={
             entrada.baixando
-              ? `Baixando imagem da Rede Pessoal (${pct}%)`
-              : "Na Rede Pessoal — baixa sob demanda ao abrir"
+              ? `Baixando imagem do Warp (${pct}%)`
+              : "No Warp — baixa sob demanda ao abrir"
           }
         >
           <Image size={24} strokeWidth={1.5} />
@@ -331,7 +331,7 @@ function PainelHidratacao({
           <h3 className="ex-hidratacao-nome" title={caminho}>{nome}</h3>
           {baixando ? (
             <>
-              <p className="ex-hidratacao-desc">Baixando arquivo da sua Rede Pessoal…</p>
+              <p className="ex-hidratacao-desc">Baixando arquivo do seu Warp…</p>
               <div className="ex-hidratacao-barra" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
                 <div className="ex-hidratacao-barra-preench" style={{ width: `${pct}%` }} />
               </div>
@@ -348,7 +348,7 @@ function PainelHidratacao({
           ) : (
             <>
               <p className="ex-hidratacao-desc">
-                Este arquivo está em outro computador da sua Rede Pessoal. Conecte o par ou ative a rede para baixar.
+                Este arquivo está em outro computador do seu Warp. Conecte o par ou ative a rede para baixar.
               </p>
               {total > 0 && (
                 <div className="ex-hidratacao-meta">
@@ -567,7 +567,7 @@ export function RamoPasta({ raiz, dir, nivel, recarga, titulo, abertasAntes, esc
             onPointerDown={e.pasta ? undefined : arrastarArquivo(e.caminho, e.nome)}
             onClick={() => (e.pasta ? alternar(e.caminho) : abrirExplorador(raiz, e.caminho, titulo ?? nomeDe(raiz)))}
             onContextMenu={menuDe(() => itensDoArquivo(e.caminho, e.pasta, () => (e.pasta ? alternar(e.caminho) : abrirExplorador(raiz, e.caminho, titulo ?? nomeDe(raiz)))))}
-            title={`${e.caminho}${e.modificado ? `\nmodificado ${dataHora(e.modificado)}` : ""}${e.remoto ? "\nNa Rede Pessoal — baixa sob demanda ao abrir" : ""}`}
+            title={`${e.caminho}${e.modificado ? `\nmodificado ${dataHora(e.modificado)}` : ""}${e.remoto ? "\nNo Warp — baixa sob demanda ao abrir" : ""}`}
           >
             {e.pasta ? (abertas.has(e.caminho) ? <ChevronDown size={13} /> : <ChevronRight size={13} />) : <span style={{ width: 13 }} />}
             <Icone especie={e.especie} nome={e.nome} />
@@ -806,7 +806,7 @@ export function Explorador({ raiz, arquivo, titulo }: { raiz: string; arquivo?: 
               onPointerDown={e.pasta ? undefined : arrastarArquivo(e.caminho, e.nome)}
               onClick={() => setEstado({ ...estado, ...(e.pasta ? { dir: e.caminho, arquivo: null } : { arquivo: e.caminho }) })}
               onContextMenu={menuDe(() => itensDoArquivo(e.caminho, e.pasta, () => setEstado({ ...estado, ...(e.pasta ? { dir: e.caminho, arquivo: null } : { arquivo: e.caminho }) })))}
-              title={`${e.caminho}${e.modificado ? `\nmodificado ${dataHora(e.modificado)}` : ""}${e.remoto ? "\nNa Rede Pessoal — baixa sob demanda ao abrir" : ""}`}
+              title={`${e.caminho}${e.modificado ? `\nmodificado ${dataHora(e.modificado)}` : ""}${e.remoto ? "\nNo Warp — baixa sob demanda ao abrir" : ""}`}
             >
               <MiniaturaEntrada entrada={e} chaveRecarga={chaveMiniatura} />
               <div className="ex-grade-rodape">
@@ -834,7 +834,7 @@ export function Explorador({ raiz, arquivo, titulo }: { raiz: string; arquivo?: 
               onPointerDown={e.pasta ? undefined : arrastarArquivo(e.caminho, e.nome)}
               onClick={() => setEstado({ ...estado, ...(e.pasta ? { dir: e.caminho, arquivo: null } : { arquivo: e.caminho }) })}
               onContextMenu={menuDe(() => itensDoArquivo(e.caminho, e.pasta, () => setEstado({ ...estado, ...(e.pasta ? { dir: e.caminho, arquivo: null } : { arquivo: e.caminho }) })))}
-              title={`${e.caminho}${e.modificado ? `\nmodificado ${dataHora(e.modificado)}` : ""}${e.remoto ? "\nNa Rede Pessoal — baixa sob demanda ao abrir" : ""}`}
+              title={`${e.caminho}${e.modificado ? `\nmodificado ${dataHora(e.modificado)}` : ""}${e.remoto ? "\nNo Warp — baixa sob demanda ao abrir" : ""}`}
             >
               <Icone especie={e.especie} nome={e.nome} />
               <span className="ex-nome">{e.nome}</span>

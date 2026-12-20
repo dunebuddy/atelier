@@ -4,7 +4,7 @@
 //! `{ "<id da propriedade>": valor }`; trocar o tipo do item não apaga valor nenhum.
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1004,6 +1004,18 @@ const MIGRACOES: &[&str] = &[
     CREATE INDEX sync_arquivos_estado ON sync_arquivos (estado_local);
     CREATE INDEX sync_arquivos_prefixo ON sync_arquivos (caminho_relativo);
     CREATE INDEX sync_arquivos_caminho_local ON sync_arquivos (caminho_local_efetivo) WHERE caminho_local_efetivo IS NOT NULL;
+    "#,
+    // 25 — lista de workspaces da bancada sincronizável via P1
+    r#"
+    CREATE TABLE workspaces (
+        uuid TEXT PRIMARY KEY,
+        chave TEXT NOT NULL UNIQUE,
+        nome TEXT,
+        usado_em INTEGER NOT NULL DEFAULT 0,
+        arquivado_em INTEGER,
+        hlc TEXT NOT NULL DEFAULT '',
+        apagado_em TEXT
+    );
     "#,
 ];
 
@@ -3869,6 +3881,350 @@ pub fn anotar(conn: &Connection, item_id: i64, texto: &str, autor: &str) -> Res<
     Ok(id)
 }
 
+// ---------- workspaces sincronizáveis via P1 ----------
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceInfo {
+    pub uuid: String,
+    pub chave: String,
+    pub item_id: Option<i64>,
+    pub item_uuid: Option<String>,
+    pub nome: Option<String>,
+    pub doc_titulo: Option<String>,
+    pub doc_icone: Option<String>,
+    pub usado_em: i64,
+    pub arquivado_em: Option<i64>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct EntradaWorkspaceLocal {
+    pub chave: String,
+    #[serde(default)]
+    pub nome: Option<String>,
+    #[serde(default)]
+    pub usado_em: i64,
+    #[serde(default)]
+    pub arquivado_em: Option<i64>,
+}
+
+pub fn chave_portavel_workspace(conn: &Connection, chave_local: &str) -> Res<Option<String>> {
+    let k = chave_local.trim();
+    if k == "geral" {
+        return Ok(Some("geral".to_string()));
+    }
+    let Some(resto) = k.strip_prefix("item:") else {
+        return Ok(None);
+    };
+    let Ok(id) = resto.trim().parse::<i64>() else {
+        return Ok(None);
+    };
+    let uuid: Option<String> = conn
+        .query_row("SELECT uuid FROM itens WHERE id = ?1", [id], |r| r.get(0))
+        .optional()?
+        .flatten()
+        .map(|s: String| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Ok(uuid)
+}
+
+pub fn uuid_workspace(conn: &Connection, chave_portavel: &str) -> Res<String> {
+    let bancada_id = conn
+        .query_row(
+            "SELECT valor FROM sync_meta WHERE chave = 'bancada_id'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "bancada-local".to_string());
+    Ok(crate::sync::migracao::uuid_semente(
+        &bancada_id,
+        "workspaces",
+        chave_portavel,
+    ))
+}
+
+fn normalizar_nome_workspace(chave_portavel: &str, nome: Option<&str>) -> Option<String> {
+    let n = nome?.trim();
+    if n.is_empty() || (chave_portavel == "geral" && n == "Bancada") {
+        None
+    } else {
+        Some(n.to_string())
+    }
+}
+
+pub fn listar_workspaces(conn: &Connection) -> Res<Vec<WorkspaceInfo>> {
+    let mut st = conn.prepare(
+        "SELECT w.uuid, w.chave, w.nome, w.usado_em, w.arquivado_em, \
+                i.id AS item_id, i.titulo AS doc_titulo, t.icone AS doc_icone \
+         FROM workspaces w \
+         LEFT JOIN itens i ON w.chave != 'geral' AND i.uuid = w.chave AND i.apagado_em IS NULL \
+         LEFT JOIN tipos t ON t.id = i.tipo_id \
+         WHERE w.apagado_em IS NULL \
+         ORDER BY (w.chave = 'geral') DESC, w.usado_em DESC",
+    )?;
+    let linhas = st.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, Option<i64>>(4)?,
+            r.get::<_, Option<i64>>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, Option<String>>(7)?,
+        ))
+    })?;
+
+    let mut out = Vec::new();
+    for linha in linhas {
+        let (uuid, w_chave, nome, usado_em, arquivado_em, item_id, doc_titulo, doc_icone) = linha?;
+        if w_chave == "geral" {
+            out.push(WorkspaceInfo {
+                uuid,
+                chave: "geral".to_string(),
+                item_id: None,
+                item_uuid: None,
+                nome,
+                doc_titulo: None,
+                doc_icone: None,
+                usado_em,
+                arquivado_em: None,
+            });
+        } else if let Some(iid) = item_id {
+            out.push(WorkspaceInfo {
+                uuid,
+                chave: format!("item:{iid}"),
+                item_id: Some(iid),
+                item_uuid: Some(w_chave),
+                nome,
+                doc_titulo,
+                doc_icone,
+                usado_em,
+                arquivado_em,
+            });
+        }
+        // Se w_chave != "geral" e item_id é None, omite sem deletar (o item pode chegar depois via P1).
+    }
+    Ok(out)
+}
+
+pub fn upsert_workspace(conn: &Connection, entrada: &EntradaWorkspaceLocal) -> Res<bool> {
+    let tx = TxGuard::iniciar(conn)?;
+    let Some(chave_portavel) = chave_portavel_workspace(conn, &entrada.chave)? else {
+        tx.commit()?;
+        return Ok(false);
+    };
+    let uuid = uuid_workspace(conn, &chave_portavel)?;
+    let nome = normalizar_nome_workspace(&chave_portavel, entrada.nome.as_deref());
+    let arquivado_em = if chave_portavel == "geral" {
+        None
+    } else {
+        entrada.arquivado_em
+    };
+    let usado_em = entrada.usado_em;
+
+    let existente: Option<(Option<String>, i64, Option<i64>, String, Option<String>)> = conn
+        .query_row(
+            "SELECT nome, usado_em, arquivado_em, hlc, apagado_em FROM workspaces WHERE uuid = ?1",
+            [&uuid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+
+    let (hlc_ant, dev_ant) = if let Some((db_nome, db_usado, db_arq, db_hlc, db_apagado)) = existente {
+        if db_apagado.is_none() && db_nome == nome && db_usado == usado_em && db_arq == arquivado_em {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let h = (!db_hlc.trim().is_empty()).then_some(db_hlc);
+        let d = h.as_deref().and_then(device_de_hlc);
+        (h, d)
+    } else {
+        (None, None)
+    };
+
+    conn.execute(
+        "INSERT INTO workspaces (uuid, chave, nome, usado_em, arquivado_em, hlc, apagado_em) \
+         VALUES (?1, ?2, ?3, ?4, ?5, '', NULL) \
+         ON CONFLICT(uuid) DO UPDATE SET \
+             chave = excluded.chave, \
+             nome = excluded.nome, \
+             usado_em = excluded.usado_em, \
+             arquivado_em = excluded.arquivado_em, \
+             apagado_em = NULL",
+        params![uuid, chave_portavel, nome, usado_em, arquivado_em],
+    )?;
+
+    emitir_upsert(
+        conn,
+        "workspaces",
+        crate::sync::log::ChaveLocal::Uuid(uuid),
+        hlc_ant.as_deref(),
+        dev_ant.as_deref(),
+        None,
+    )?;
+
+    tx.commit()?;
+    Ok(true)
+}
+
+pub fn sincronizar_workspaces_lote(
+    conn: &Connection,
+    itens: &[EntradaWorkspaceLocal],
+) -> Res<(Vec<WorkspaceInfo>, usize)> {
+    let tx = TxGuard::iniciar(conn)?;
+    let mut ops_emitidas = 0usize;
+
+    for entrada in itens {
+        let Some(chave_portavel) = chave_portavel_workspace(conn, &entrada.chave)? else {
+            continue;
+        };
+        let uuid = uuid_workspace(conn, &chave_portavel)?;
+        let local_nome = normalizar_nome_workspace(&chave_portavel, entrada.nome.as_deref());
+        let local_arq = if chave_portavel == "geral" {
+            None
+        } else {
+            entrada.arquivado_em
+        };
+        let local_usado = entrada.usado_em;
+
+        let existente: Option<(Option<String>, i64, Option<i64>, String, Option<String>)> = conn
+            .query_row(
+                "SELECT nome, usado_em, arquivado_em, hlc, apagado_em FROM workspaces WHERE uuid = ?1",
+                [&uuid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+
+        // Nunca ressuscita workspace esquecido em outro PC
+        let tomb_hlc: Option<String> = conn
+            .query_row(
+                "SELECT hlc FROM sync_tombstones WHERE tabela = 'workspaces' AND entidade_uuid = ?1",
+                [&uuid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(ref thlc) = tomb_hlc {
+            let bloqueado = match &existente {
+                None => true,
+                Some((_, _, _, db_hlc, db_apagado)) => {
+                    db_apagado.is_some() || db_hlc.as_str() <= thlc.as_str()
+                }
+            };
+            if bloqueado {
+                continue;
+            }
+        }
+
+        match existente {
+            None => {
+                conn.execute(
+                    "INSERT INTO workspaces (uuid, chave, nome, usado_em, arquivado_em, hlc, apagado_em) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, '', NULL) \
+                     ON CONFLICT(uuid) DO UPDATE SET \
+                         chave = excluded.chave, \
+                         nome = excluded.nome, \
+                         usado_em = excluded.usado_em, \
+                         arquivado_em = excluded.arquivado_em, \
+                         apagado_em = NULL",
+                    params![uuid, chave_portavel, local_nome, local_usado, local_arq],
+                )?;
+                emitir_upsert(
+                    conn,
+                    "workspaces",
+                    crate::sync::log::ChaveLocal::Uuid(uuid),
+                    None,
+                    None,
+                    None,
+                )?;
+                ops_emitidas += 1;
+            }
+            Some((db_nome, db_usado, db_arq, db_hlc, db_apagado)) => {
+                if db_apagado.is_some() {
+                    continue;
+                }
+                let novo_usado = db_usado.max(local_usado);
+                let novo_nome = if db_nome.is_none() && local_nome.is_some() {
+                    local_nome
+                } else {
+                    db_nome.clone()
+                };
+                let novo_arq = if chave_portavel == "geral" {
+                    None
+                } else if db_arq.is_none() && local_arq.is_some() && local_usado >= db_usado {
+                    local_arq
+                } else {
+                    db_arq
+                };
+
+                if novo_usado == db_usado && novo_nome == db_nome && novo_arq == db_arq {
+                    continue;
+                }
+
+                let hlc_ant = (!db_hlc.trim().is_empty()).then_some(db_hlc);
+                let dev_ant = hlc_ant.as_deref().and_then(device_de_hlc);
+
+                conn.execute(
+                    "UPDATE workspaces SET nome = ?1, usado_em = ?2, arquivado_em = ?3 WHERE uuid = ?4",
+                    params![novo_nome, novo_usado, novo_arq, uuid],
+                )?;
+                emitir_upsert(
+                    conn,
+                    "workspaces",
+                    crate::sync::log::ChaveLocal::Uuid(uuid),
+                    hlc_ant.as_deref(),
+                    dev_ant.as_deref(),
+                    None,
+                )?;
+                ops_emitidas += 1;
+            }
+        }
+    }
+
+    let lista = listar_workspaces(conn)?;
+    tx.commit()?;
+    Ok((lista, ops_emitidas))
+}
+
+pub fn esquecer_workspace(conn: &Connection, chave_local: &str) -> Res<bool> {
+    let tx = TxGuard::iniciar(conn)?;
+    if chave_local.trim() == "geral" {
+        return Err(Erro::Invalido(
+            "não é possível esquecer o workspace da bancada".into(),
+        ));
+    }
+    let Some(chave_portavel) = chave_portavel_workspace(conn, chave_local)? else {
+        tx.commit()?;
+        return Ok(false);
+    };
+    let uuid = uuid_workspace(conn, &chave_portavel)?;
+    let hlc_row: Option<String> = conn
+        .query_row("SELECT hlc FROM workspaces WHERE uuid = ?1", [&uuid], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let Some(hlc_str) = hlc_row else {
+        tx.commit()?;
+        return Ok(false);
+    };
+    let hlc_ant = (!hlc_str.trim().is_empty()).then_some(hlc_str);
+    let dev_ant = hlc_ant.as_deref().and_then(device_de_hlc);
+
+    emitir_tombstone(
+        conn,
+        "workspaces",
+        &uuid,
+        hlc_ant.as_deref(),
+        dev_ant.as_deref(),
+        None,
+    )?;
+    conn.execute("DELETE FROM workspaces WHERE uuid = ?1", [&uuid])?;
+    tx.commit()?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod testes {
     use super::*;
@@ -4517,6 +4873,169 @@ mod testes {
         drop(c2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migracao_v24_para_v25_cria_workspaces_e_uuid_deterministico() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        migrar_ate_versao_para_teste(&c, 24).unwrap();
+        let v24: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v24, 24);
+        let existe_antes: bool = c
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workspaces')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!existe_antes);
+
+        migrar(&c).unwrap();
+        let v25: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v25, 25);
+        let existe_depois: bool = c
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workspaces')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(existe_depois);
+
+        // Dois bancos distintos com o mesmo bancada_id derivam o mesmo UUID determinístico
+        let dev1 = crate::sync::identidade::DeviceLocal::para_teste("dev-ws-1", "linux");
+        let dev2 = crate::sync::identidade::DeviceLocal::para_teste("dev-ws-2", "windows");
+        let c1 = abrir_em_memoria_com_device(&dev1).unwrap();
+        let c2 = abrir_em_memoria_com_device(&dev2).unwrap();
+        let bid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        for conn in [&c1, &c2] {
+            conn.execute(
+                "INSERT INTO sync_meta (chave, valor) VALUES ('bancada_id', ?1) \
+                 ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor",
+                [bid],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            uuid_workspace(&c1, "geral").unwrap(),
+            uuid_workspace(&c2, "geral").unwrap()
+        );
+        let item_uuid = "11111111-2222-4333-8444-555555555555";
+        assert_eq!(
+            uuid_workspace(&c1, item_uuid).unwrap(),
+            uuid_workspace(&c2, item_uuid).unwrap()
+        );
+        assert_ne!(
+            uuid_workspace(&c1, "geral").unwrap(),
+            uuid_workspace(&c1, item_uuid).unwrap()
+        );
+    }
+
+    #[test]
+    fn workspaces_backfill_nao_destrutivo_e_anti_ressurreicao() {
+        let dev = crate::sync::identidade::DeviceLocal::para_teste("dev-ws-bf", "linux");
+        let c = abrir_em_memoria_com_device(&dev).unwrap();
+
+        let id1 = criar_item(&c, &json!({ "titulo": "Doc Alpha", "tipo_id": 1, "modelo_id": null })).unwrap();
+        let id2 = criar_item(&c, &json!({ "titulo": "Doc Beta", "tipo_id": 1, "modelo_id": null })).unwrap();
+        let id3 = criar_item(&c, &json!({ "titulo": "Doc Esquecido", "tipo_id": 1, "modelo_id": null })).unwrap();
+
+        // Upsert normaliza "Bancada" -> None e ignora arquivado_em em "geral"
+        let e_geral = EntradaWorkspaceLocal {
+            chave: "geral".into(),
+            nome: Some("Bancada".into()),
+            usado_em: 1000,
+            arquivado_em: Some(999),
+        };
+        assert!(upsert_workspace(&c, &e_geral).unwrap());
+        // No-op não emite sync_op duplicada
+        let ops_antes: i64 = c
+            .query_row("SELECT COUNT(*) FROM sync_ops WHERE tabela = 'workspaces'", [], |r| r.get(0))
+            .unwrap();
+        assert!(!upsert_workspace(&c, &e_geral).unwrap());
+        let ops_depois: i64 = c
+            .query_row("SELECT COUNT(*) FROM sync_ops WHERE tabela = 'workspaces'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ops_antes, ops_depois);
+
+        // Cria workspaces para id1 (renomeado), id2 (remoto) e id3 (será esquecido)
+        assert!(upsert_workspace(
+            &c,
+            &EntradaWorkspaceLocal {
+                chave: format!("item:{id1}"),
+                nome: Some("Frente A".into()),
+                usado_em: 2000,
+                arquivado_em: None,
+            }
+        )
+        .unwrap());
+        assert!(upsert_workspace(
+            &c,
+            &EntradaWorkspaceLocal {
+                chave: format!("item:{id2}"),
+                nome: Some("Remoto B".into()),
+                usado_em: 3000,
+                arquivado_em: Some(2500),
+            }
+        )
+        .unwrap());
+        assert!(upsert_workspace(
+            &c,
+            &EntradaWorkspaceLocal {
+                chave: format!("item:{id3}"),
+                nome: Some("Para esquecer".into()),
+                usado_em: 1500,
+                arquivado_em: None,
+            }
+        )
+        .unwrap());
+
+        // Esquecer "geral" é recusado; esquecer inexistente retorna false sem erro
+        assert!(esquecer_workspace(&c, "geral").is_err());
+        assert!(!esquecer_workspace(&c, "item:999999").unwrap());
+        assert!(esquecer_workspace(&c, &format!("item:{id3}")).unwrap());
+        assert!(!esquecer_workspace(&c, &format!("item:{id3}")).unwrap());
+
+        // Backfill local: não tem id2 (deve ser preservado), tenta ressuscitar id3 (tombstone bloqueia),
+        // manda "geral" com usado_em menor (não emite op), manda id1 sem nome com usado_em maior (preserva nome "Frente A")
+        let (lista, ops_emitidas) = sincronizar_workspaces_lote(
+            &c,
+            &[
+                EntradaWorkspaceLocal {
+                    chave: "geral".into(),
+                    nome: None,
+                    usado_em: 500,
+                    arquivado_em: None,
+                },
+                EntradaWorkspaceLocal {
+                    chave: format!("item:{id1}"),
+                    nome: None,
+                    usado_em: 4000,
+                    arquivado_em: None,
+                },
+                EntradaWorkspaceLocal {
+                    chave: format!("item:{id3}"),
+                    nome: Some("Tentativa zumbi".into()),
+                    usado_em: 9999,
+                    arquivado_em: None,
+                },
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(ops_emitidas, 1, "apenas id1 teve usado_em maior");
+        assert_eq!(lista.len(), 3, "geral + id1 + id2 preservado; id3 não ressuscitou");
+        assert_eq!(lista[0].chave, "geral");
+        assert!(lista[0].nome.is_none());
+        assert!(lista[0].arquivado_em.is_none());
+        let w1 = lista.iter().find(|w| w.item_id == Some(id1)).unwrap();
+        assert_eq!(w1.nome.as_deref(), Some("Frente A"));
+        assert_eq!(w1.usado_em, 4000);
+        let w2 = lista.iter().find(|w| w.item_id == Some(id2)).unwrap();
+        assert_eq!(w2.nome.as_deref(), Some("Remoto B"));
+        assert_eq!(w2.arquivado_em, Some(2500));
+        assert!(lista.iter().all(|w| w.item_id != Some(id3)));
     }
 
     /// Mede (não roda no CI): 20 mil documentos, cada um filho de um de 200 pais; quanto custa ler um pai (lado de lá

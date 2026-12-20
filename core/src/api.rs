@@ -58,6 +58,8 @@ pub fn decodificar_bancada(s: &str) -> String {
 /// Estado do app: a conexão da bancada aberta e a lista de bancadas. Trocar de bancada troca a conexão.
 pub struct Estado {
     conn: Mutex<Connection>,
+    /// serializa `ativar`: `conn` e `cfg.ativa` trocam juntos. Ordem de lock: `ativar_lock` -> `cfg.write()` -> `conn`
+    ativar_lock: tokio::sync::Mutex<()>,
     /// conexões das outras bancadas abertas em outras janelas (ou presas a agentes), abertas quando pedidas
     outras: Mutex<std::collections::HashMap<String, Arc<Mutex<Connection>>>>,
     cfg: Arc<std::sync::RwLock<Config>>,
@@ -117,6 +119,7 @@ impl Estado {
         };
         Ok(Arc::new(Estado {
             conn: Mutex::new(conn),
+            ativar_lock: tokio::sync::Mutex::new(()),
             outras: Mutex::new(Default::default()),
             cfg,
             tela,
@@ -138,6 +141,7 @@ impl Estado {
     ) -> Banco {
         Arc::new(Estado {
             conn: Mutex::new(conn),
+            ativar_lock: tokio::sync::Mutex::new(()),
             outras: Mutex::new(Default::default()),
             cfg,
             tela,
@@ -333,6 +337,9 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/linha", get(linha))
         .route("/api/visoes", get(visoes).post(criar_visao))
         .route("/api/visoes/{id}", patch(atualizar_visao).delete(apagar_visao))
+        .route("/api/workspaces", get(listar_workspaces).put(salvar_workspace))
+        .route("/api/workspaces/sincronizar", post(sincronizar_workspaces))
+        .route("/api/workspaces/{chave}", axum::routing::delete(esquecer_workspace))
         .route("/api/itens/{id}", get(ler_item).patch(atualizar_item).delete(apagar_item))
         .route("/api/itens/{id}/notas", post(anotar))
         .route("/api/itens/{id}/pasta", post(criar_pasta))
@@ -571,9 +578,7 @@ pub async fn servir(banco: Banco) {
     {
         let rede = banco.rede.clone();
         tokio::spawn(async move {
-            if let Err(e) = rede.inicializar_se_ativa().await {
-                eprintln!("atelier: rede pessoal não iniciou: {e}");
-            }
+            rede.inicializar_se_ativa_com_retry().await;
         });
     }
     let endereco = format!("127.0.0.1:{}", porta());
@@ -975,6 +980,43 @@ async fn apagar_visao(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::apagar_visao(c, id))?;
     notificar_sync_bancada(&b);
     Ok(Json(json!({ "ok": true })))
+}
+
+async fn listar_workspaces(State(b): State<Banco>) -> R {
+    Ok(Json(json!(com(&b, db::listar_workspaces)?)))
+}
+
+async fn salvar_workspace(State(b): State<Banco>, Json(entrada): Json<db::EntradaWorkspaceLocal>) -> R {
+    let mudou = com(&b, |c| db::upsert_workspace(c, &entrada))?;
+    if mudou {
+        notificar_sync_bancada(&b);
+    }
+    Ok(Json(json!({ "ok": true, "mudou": mudou })))
+}
+
+async fn sincronizar_workspaces(State(b): State<Banco>, Json(d): Json<Value>) -> R {
+    let lista_val = if d.is_array() {
+        d
+    } else if let Some(arr) = d.get("workspaces").or_else(|| d.get("itens")) {
+        arr.clone()
+    } else {
+        Value::Array(Vec::new())
+    };
+    let entradas: Vec<db::EntradaWorkspaceLocal> = serde_json::from_value(lista_val)
+        .map_err(|e| Erro::Invalido(format!("workspaces inválidos: {e}")))?;
+    let (lista, ops_emitidas) = com(&b, |c| db::sincronizar_workspaces_lote(c, &entradas))?;
+    if ops_emitidas > 0 {
+        notificar_sync_bancada(&b);
+    }
+    Ok(Json(json!(lista)))
+}
+
+async fn esquecer_workspace(State(b): State<Banco>, Path(chave): Path<String>) -> R {
+    let removeu = com(&b, |c| db::esquecer_workspace(c, &chave))?;
+    if removeu {
+        notificar_sync_bancada(&b);
+    }
+    Ok(Json(json!({ "ok": true, "removido": removeu })))
 }
 
 async fn criar_item(State(b): State<Banco>, Json(d): Json<Value>) -> R {
@@ -2363,7 +2405,7 @@ async fn criar_bancada(State(b): State<Banco>, Json(d): Json<Value>) -> R {
         (nova, banco_novo)
     };
     if d.get("ativar").and_then(|v| v.as_bool()).unwrap_or(false) {
-        ativar(&b, &nova.caminho)?;
+        ativar(&b, &nova.caminho).await?;
     }
     notificar_sync_nova_bancada(&b, &nova.caminho, banco_novo);
     if banco_novo {
@@ -2386,15 +2428,24 @@ fn documento_da_bancada(conn: &Connection, b: &Bancada) -> db::Res<i64> {
     Ok(id)
 }
 
-fn ativar(b: &Banco, caminho: &str) -> db::Res<Bancada> {
+/// Troca a bancada ativa sem segurar `cfg`/`conn` enquanto o banco novo abre (PRAGMAs, migração, escrita): durante um
+/// sync pesado isso travava o executor e disputava `cfg` com o próprio sync.
+async fn ativar(b: &Banco, caminho: &str) -> db::Res<Bancada> {
+    let _guard_ativar = b.ativar_lock.lock().await;
+    let alvo = {
+        let cfg = b.cfg.read().unwrap_or_else(|e| e.into_inner());
+        cfg.bancadas
+            .iter()
+            .find(|x| bancada::mesmo_caminho(&x.caminho, caminho.trim()))
+            .cloned()
+            .ok_or(Erro::NaoEncontrado("bancada".into()))?
+    };
+    let banco = bancada::banco_da(&alvo.caminho);
+    let nova = tokio::task::spawn_blocking(move || db::abrir(&banco))
+        .await
+        .map_err(|e| Erro::Invalido(format!("abrir bancada: {e}")))??;
+    // conn e cfg.ativa trocam juntos sob cfg.write(): `com()` nunca vê a ativa antiga com a conexão nova
     let mut cfg = cfg_de(b);
-    let alvo = cfg
-        .bancadas
-        .iter()
-        .find(|x| bancada::mesmo_caminho(&x.caminho, caminho.trim()))
-        .cloned()
-        .ok_or(Erro::NaoEncontrado("bancada".into()))?;
-    let nova = db::abrir(&bancada::banco_da(&alvo.caminho))?;
     *b.conn.lock().unwrap_or_else(|e| e.into_inner()) = nova;
     cfg.ativa = Some(alvo.caminho.clone());
     #[cfg(feature = "rede")]
@@ -2405,9 +2456,9 @@ fn ativar(b: &Banco, caminho: &str) -> db::Res<Bancada> {
 }
 
 async fn ativar_bancada(State(b): State<Banco>, Json(d): Json<Value>) -> R {
-    let nova = ativar(&b, &caminho_de(&d)?)?;
+    let nova = ativar(&b, &caminho_de(&d)?).await?;
     // a tela troca junto (quem pediu pode ter sido o agente, pelo MCP)
-    let _ = b.tela.send(json!({ "acao": "bancada" }).to_string());
+    let _ = b.tela.send(json!({ "acao": "bancada", "caminho": nova.caminho }).to_string());
     Ok(Json(json!(nova)))
 }
 
@@ -2493,6 +2544,7 @@ mod testes_bancada_nova {
         };
         let banco = std::sync::Arc::new(super::Estado {
             conn: std::sync::Mutex::new(conn),
+            ativar_lock: tokio::sync::Mutex::new(()),
             outras: std::sync::Mutex::new(Default::default()),
             cfg,
             tela,
@@ -2626,6 +2678,7 @@ mod testes_bancada_nova {
         };
         let banco = std::sync::Arc::new(super::Estado {
             conn: std::sync::Mutex::new(conn),
+            ativar_lock: tokio::sync::Mutex::new(()),
             outras: std::sync::Mutex::new(Default::default()),
             cfg,
             tela,

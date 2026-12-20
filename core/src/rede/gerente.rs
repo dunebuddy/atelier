@@ -171,6 +171,12 @@ pub struct EstadoRedeUi {
     pub transferencias_ativas: Vec<TransferenciaAtivaUi>,
     #[serde(default)]
     pub bancadas_rede: Vec<BancadaRedeUi>,
+    /// `true` quando listeners/descoberta realmente subiram (diferente de `estado == "ativa"`).
+    #[serde(default)]
+    pub runtime_ativo: bool,
+    /// Último erro ao subir o runtime (chaveiro, porta, interface...), enquanto ele não sobe.
+    #[serde(default)]
+    pub erro_runtime: Option<String>,
 }
 
 /// Visão unificada de uma bancada na Rede Pessoal para o Selective Sync por máquina.
@@ -805,6 +811,9 @@ pub struct RedeGerente {
 
     ouvintes_lock: tokio::sync::Mutex<()>,
     runtime: tokio::sync::Mutex<Option<RuntimeAtivo>>,
+    /// Espelho síncrono de `runtime.is_some()` (leitura sem await em `estado_atual`).
+    runtime_ativo_flag: AtomicBool,
+    erro_inicializacao: Mutex<Option<String>>,
     enderecos_cache: RwLock<Vec<SocketAddr>>,
     proprio_pub_cache: RwLock<Option<[u8; 32]>>,
     reconexao_reset_notify: Arc<Notify>,
@@ -894,6 +903,8 @@ impl RedeGerente {
             prox_hs_id: AtomicU64::new(1),
             ouvintes_lock: tokio::sync::Mutex::new(()),
             runtime: tokio::sync::Mutex::new(None),
+            runtime_ativo_flag: AtomicBool::new(false),
+            erro_inicializacao: Mutex::new(None),
             enderecos_cache: RwLock::new(Vec::new()),
             proprio_pub_cache: RwLock::new(None),
             reconexao_reset_notify: Arc::new(Notify::new()),
@@ -1106,6 +1117,24 @@ impl RedeGerente {
         let _ = self.tela.send(ev.clone());
         if let Some(tx) = &self.tela_texto {
             let _ = tx.send(ev.to_string());
+        }
+    }
+
+    /// Caminho da bancada ativa em `cfg` (para detectar se a ativa realmente mudou).
+    fn ativa_atual(&self) -> Option<String> {
+        self.cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .ativa
+            .clone()
+    }
+
+    /// `true` se a bancada ativa mudou entre `antes` e `depois` (comparando caminhos).
+    fn ativa_mudou(antes: &Option<String>, depois: &Option<String>) -> bool {
+        match (antes, depois) {
+            (None, None) => false,
+            (Some(a), Some(b)) => !bancada::mesmo_caminho(a, b),
+            _ => true,
         }
     }
 
@@ -1329,6 +1358,90 @@ impl RedeGerente {
         let g = Arc::clone(self);
         let _ = tokio::task::spawn_blocking(move || g.semear_preferencias_globais_se_vazia()).await;
         self.iniciar_ouvintes_internos().await
+    }
+
+    /// `true` quando listeners/descoberta da Rede Pessoal estão realmente de pé.
+    pub fn runtime_esta_ativo(&self) -> bool {
+        self.runtime_ativo_flag.load(Ordering::SeqCst)
+    }
+
+    fn definir_erro_inicializacao(&self, erro: Option<String>) {
+        *self
+            .erro_inicializacao
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = erro;
+    }
+
+    fn erro_inicializacao_atual(&self) -> Option<String> {
+        self.erro_inicializacao
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Como [`Self::inicializar_se_ativa`], mas insiste em segundo plano (5s, 10s, 15s, 30s, 30s...)
+    /// enquanto a rede estiver `"ativa"` e o runtime não subir (chaveiro ainda desbloqueando,
+    /// porta liberando, interface subindo).
+    pub async fn inicializar_se_ativa_com_retry(self: &Arc<Self>) {
+        const BACKOFFS: [Duration; 4] = [
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+            Duration::from_secs(15),
+            Duration::from_secs(30),
+        ];
+        Self::inicializar_se_ativa_com_retry_com_backoff(Arc::downgrade(self), &BACKOFFS).await;
+    }
+
+    pub(crate) async fn inicializar_se_ativa_com_retry_com_backoff(
+        weak: Weak<RedeGerente>,
+        backoffs: &[Duration],
+    ) {
+        let mut tentativa = 0usize;
+        let mut ultimo_log: Option<String> = None;
+        loop {
+            let Some(rede) = weak.upgrade() else {
+                return;
+            };
+            let ativa = {
+                let cfg = rede.cfg.read().unwrap_or_else(|e| e.into_inner());
+                cfg.preferencias.rede.estado == "ativa"
+            };
+            if !ativa || rede.runtime_esta_ativo() {
+                rede.definir_erro_inicializacao(None);
+                return;
+            }
+            let espera = backoffs
+                .get(tentativa)
+                .or_else(|| backoffs.last())
+                .copied()
+                .unwrap_or(Duration::from_secs(30));
+            match rede.inicializar_se_ativa().await {
+                Ok(()) => {
+                    let havia_erro = rede.erro_inicializacao_atual().is_some() || tentativa > 0;
+                    rede.definir_erro_inicializacao(None);
+                    rede.emitir_tela(json!({ "acao": "rede", "evento": "estado_mudou" }));
+                    if havia_erro {
+                        eprintln!("atelier: rede pessoal iniciada com sucesso após nova tentativa");
+                    }
+                    return;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    rede.definir_erro_inicializacao(Some(msg.clone()));
+                    if ultimo_log.as_deref() != Some(msg.as_str()) {
+                        eprintln!(
+                            "atelier: rede pessoal não iniciou (nova tentativa em {}s): {e}",
+                            espera.as_secs()
+                        );
+                        ultimo_log = Some(msg);
+                    }
+                    rede.emitir_tela(json!({ "acao": "rede", "evento": "estado_mudou" }));
+                    drop(rede);
+                }
+            }
+            tentativa += 1;
+            tokio::time::sleep(espera).await;
+        }
     }
 
     /// Constrói um [`ValidadorCatalogo`] ligado ao `catalogo_dono.db` e ao canal de eventos desta instância.
@@ -1898,6 +2011,8 @@ impl RedeGerente {
             conflitos_arquivo: snap_carga.conflitos_arquivo,
             transferencias_ativas: snap_carga.transferencias_ativas,
             bancadas_rede,
+            runtime_ativo: self.runtime_esta_ativo(),
+            erro_runtime: self.erro_inicializacao_atual(),
         })
     }
 
@@ -2707,7 +2822,25 @@ impl RedeGerente {
     }
 
     /// Retoma a Rede Pessoal a partir do estado `"pausada"` (Modo Offline §2.3).
+    ///
+    /// Também recupera uma rede `"ativa"` cujo runtime não subiu (ex.: chaveiro ainda bloqueado
+    /// no login): tenta subir os ouvintes e, em falha, registra `erro_runtime` para a UI.
     pub async fn retomar_rede(self: &Arc<Self>) -> ResRede<()> {
+        let r = self.retomar_rede_interno().await;
+        if let Err(e) = &r {
+            let ativa = {
+                let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+                cfg.preferencias.rede.estado == "ativa"
+            };
+            if ativa && !self.runtime_esta_ativo() {
+                self.definir_erro_inicializacao(Some(e.to_string()));
+                self.emitir_tela(json!({ "acao": "rede", "evento": "estado_mudou" }));
+            }
+        }
+        r
+    }
+
+    async fn retomar_rede_interno(self: &Arc<Self>) -> ResRede<()> {
         self.chaveiro_diagnosticar_async().await?;
 
         if !self.caminho_catalogo().exists() {
@@ -4237,6 +4370,7 @@ impl RedeGerente {
             }
 
             // Concilia com o `config.toml` (cria pasta local ou registra conflito sem merge cego).
+            let ativa_antes = self.ativa_atual();
             let conc = {
                 let (cfg_arc, caminho_cfg) = self.estado_cfg_atual();
                 let mesmo_arc = Arc::ptr_eq(&self.cfg, &cfg_arc);
@@ -4288,7 +4422,18 @@ impl RedeGerente {
                 }));
             }
             if !conc.bancadas_criadas.is_empty() || !conc.bancadas_renomeadas.is_empty() {
-                self.emitir_tela(json!({ "acao": "bancada" }));
+                // Só `{"acao":"bancada"}` quando a ativa trocou de fato; senão o frontend
+                // recarregaria o workspace à toa (e a janela ficava vazia).
+                if Self::ativa_mudou(&ativa_antes, &self.ativa_atual()) {
+                    self.emitir_tela(json!({ "acao": "bancada" }));
+                } else {
+                    self.emitir_tela(json!({
+                        "acao": "rede",
+                        "evento": "bancadas_mudaram",
+                        "criadas": conc.bancadas_criadas.len(),
+                        "renomeadas": conc.bancadas_renomeadas.len(),
+                    }));
+                }
             }
             self.emitir_tela(json!({ "acao": "mudou" }));
             self.emitir_tela(json!({
@@ -4339,6 +4484,7 @@ impl RedeGerente {
 
         // 3. Se `remover_local == true` e a pasta existe localmente: remove do disco com segurança e do `config.toml`.
         let mut removeu_do_config = false;
+        let ativa_antes_remocao = self.ativa_atual();
         if let Some(ref caminho_alvo) = alvo_remover {
             let path_alvo = Path::new(caminho_alvo);
             if path_alvo.exists() {
@@ -4381,7 +4527,14 @@ impl RedeGerente {
         self.notificar_catalogo_broadcast(None);
 
         if removeu_do_config {
-            self.emitir_tela(json!({ "acao": "bancada" }));
+            if Self::ativa_mudou(&ativa_antes_remocao, &self.ativa_atual()) {
+                self.emitir_tela(json!({ "acao": "bancada" }));
+            } else {
+                self.emitir_tela(json!({
+                    "acao": "rede",
+                    "evento": "bancadas_mudaram",
+                }));
+            }
         }
         self.emitir_tela(json!({ "acao": "mudou" }));
         self.emitir_tela(json!({
@@ -5781,6 +5934,8 @@ impl RedeGerente {
             watcher,
             assinaturas_rpc: Arc::clone(&self.assinaturas_rpc),
         });
+        self.runtime_ativo_flag.store(true, Ordering::SeqCst);
+        self.definir_erro_inicializacao(None);
 
         Ok(())
     }
@@ -5830,6 +5985,8 @@ impl RedeGerente {
             .unwrap_or_else(|e| e.into_inner()) = None;
 
         let rt_opt = self.runtime.lock().await.take();
+        self.runtime_ativo_flag.store(false, Ordering::SeqCst);
+        self.definir_erro_inicializacao(None);
         *self.enderecos_cache.write().unwrap_or_else(|e| e.into_inner()) = Vec::new();
         *self
             .proprio_pub_cache
@@ -8769,6 +8926,7 @@ impl RedeGerente {
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
             .map_err(|e| ErroRede::Io(e.to_string()))?;
         let bancadas_cat = cat.obter_ou_listar_bancadas_sync()?;
+        let ativa_antes_conc = self.ativa_atual();
         let conc = {
             let (cfg_arc, caminho_cfg) = self.estado_cfg_atual();
             let mesmo_arc = Arc::ptr_eq(&self.cfg, &cfg_arc);
@@ -8808,7 +8966,9 @@ impl RedeGerente {
                 "criadas": conc.bancadas_criadas.len(),
                 "renomeadas": conc.bancadas_renomeadas.len(),
             }));
-            self.emitir_tela(json!({ "acao": "bancada" }));
+            if Self::ativa_mudou(&ativa_antes_conc, &self.ativa_atual()) {
+                self.emitir_tela(json!({ "acao": "bancada" }));
+            }
         }
         if !conc.conflitos_detectados.is_empty() {
             self.emitir_tela(json!({
@@ -17534,5 +17694,102 @@ mod testes {
 
         no_b.pausar_rede().await.unwrap();
         no_a.pausar_rede().await.unwrap();
+    }
+
+    /// Chaveiro que falha `carregar_anel` nas próximas N chamadas (simula keyring ainda bloqueado).
+    struct ChaveiroFlaky {
+        interno: ChaveiroMemoria,
+        falhas_restantes: std::sync::atomic::AtomicU32,
+    }
+    impl CofreChavesRede for ChaveiroFlaky {
+        fn diagnosticar(&self) -> ResRede<()> {
+            self.interno.diagnosticar()
+        }
+        fn guardar_anel(&self, perfil: &str, anel: &AnelChavesRede) -> ResRede<()> {
+            self.interno.guardar_anel(perfil, anel)
+        }
+        fn carregar_anel(&self, perfil: &str) -> ResRede<Option<AnelChavesRede>> {
+            let falhar = self
+                .falhas_restantes
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+            if falhar {
+                return Err(ErroRede::ChaveiroIndisponivel("keyring ainda bloqueado".into()));
+            }
+            self.interno.carregar_anel(perfil)
+        }
+        fn apagar_anel(&self, perfil: &str) -> ResRede<()> {
+            self.interno.apagar_anel(perfil)
+        }
+    }
+
+    #[tokio::test]
+    async fn inicializacao_automatica_insiste_ate_o_chaveiro_liberar_e_retomar_recupera() {
+        let tmp = PastaTemp::nova("retry-init");
+        let chaveiro = Arc::new(ChaveiroFlaky {
+            interno: ChaveiroMemoria::novo(),
+            falhas_restantes: std::sync::atomic::AtomicU32::new(0),
+        });
+        let (tx, _rx) = broadcast::channel(64);
+        let no = Arc::new(
+            RedeGerente::novo(
+                tmp.0.clone(),
+                chaveiro.clone(),
+                Arc::new(RwLock::new(Config::default())),
+                tx,
+            )
+            .com_loopback_teste(true),
+        );
+        no.criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+            .await
+            .unwrap();
+        assert!(no.runtime_esta_ativo());
+
+        // Simula reinício do app: runtime parado, mas config continua "ativa".
+        no.parar_ouvintes_e_conexoes().await;
+        assert!(!no.runtime_esta_ativo());
+        assert_eq!(no.cfg.read().unwrap().preferencias.rede.estado, "ativa");
+        chaveiro.falhas_restantes.store(2, Ordering::SeqCst);
+
+        const BACKOFFS_TESTE: &[Duration] =
+            &[Duration::from_millis(150), Duration::from_millis(150)];
+        let weak = Arc::downgrade(&no);
+        let h = tokio::spawn(RedeGerente::inicializar_se_ativa_com_retry_com_backoff(
+            weak,
+            BACKOFFS_TESTE,
+        ));
+
+        // Durante as falhas: UI vê runtime inativo + erro.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let st = no.estado_atual().unwrap();
+        assert_eq!(st.estado, "ativa");
+        assert!(!st.runtime_ativo);
+        assert!(st.erro_runtime.is_some());
+
+        // Na 3ª tentativa sobe sozinho e o loop encerra.
+        tokio::time::timeout(Duration::from_secs(10), h)
+            .await
+            .expect("loop deveria encerrar")
+            .unwrap();
+        let st = no.estado_atual().unwrap();
+        assert!(st.runtime_ativo);
+        assert!(st.erro_runtime.is_none());
+        assert!(!no.enderecos_ouvintes().is_empty());
+
+        // retomar_rede() recupera runtime que não subiu, com estado == "ativa".
+        no.parar_ouvintes_e_conexoes().await;
+        assert!(!no.runtime_esta_ativo());
+        chaveiro.falhas_restantes.store(1, Ordering::SeqCst);
+        assert!(no.retomar_rede().await.is_err());
+        let st = no.estado_atual().unwrap();
+        assert!(!st.runtime_ativo);
+        assert!(st.erro_runtime.is_some());
+        no.retomar_rede().await.unwrap();
+        let st = no.estado_atual().unwrap();
+        assert!(st.runtime_ativo);
+        assert!(st.erro_runtime.is_none());
+        assert!(!no.enderecos_ouvintes().is_empty());
+
+        no.pausar_rede().await.unwrap();
     }
 }

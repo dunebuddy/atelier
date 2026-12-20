@@ -3096,13 +3096,13 @@ impl RedeGerente {
             (cfg.preferencias.rede.clone(), ativa && mudou_transporte)
         };
 
-        if precisa_reiniciar {
-            self.iniciar_ouvintes_internos().await?;
-        }
-
-        // Kill-switch ligado: além de negar novos RPCs, derruba na hora as assinaturas e transferências do Companion.
+        // Kill-switch ligado: derruba na hora as assinaturas e transferências do Companion ANTES de reiniciar ouvintes.
         if req.controle_remoto_bloqueado == Some(true) {
             self.encerrar_sessoes_companion();
+        }
+
+        if precisa_reiniciar {
+            self.iniciar_ouvintes_internos().await?;
         }
 
         self.emitir_tela(json!({
@@ -12346,7 +12346,18 @@ impl RedeGerente {
                         _ => (None, None, None),
                     };
 
-                    let chave_pinada_opt = g.companion.chave_p256_pinada(&par_pub);
+                    let chave_pinada_opt = if reg.papel == PapelDispositivo::Companion
+                        && matches!(acao_val, AcaoConversaRemota::Permissao { .. })
+                    {
+                        match g.companion.chave_p256_pinada(&par_pub) {
+                            Ok(k) => k,
+                            Err(e) => {
+                                return resp_erro("assinatura_permissao_invalida", e.texto());
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let ctx = ContextoPoliticaRpc {
                         papel_autenticado: reg.papel,
                         par_pub_tls: par_pub,
@@ -12372,15 +12383,6 @@ impl RedeGerente {
                     ) {
                         return resp_erro(neg.codigo, neg.motivo);
                     }
-                    // primeiro uso aprovado de uma chave P-256: fixa-a para o dispositivo (nunca é trocada depois)
-                    if let Some(v2) = sig_v2_val.as_ref()
-                        && let Ok(ponto) = companion_rpc::chave_efetiva_permissao_v2(
-                            chave_pinada_opt.as_deref(),
-                            v2,
-                        )
-                    {
-                        g.companion.fixar_chave_p256(&par_pub, &ponto);
-                    }
 
                     // C3: compara sempre `geracao_esperada == linha.mandatario_geracao` (inclusive quando 0!).
                     if geracao_esperada != linha.mandatario_geracao {
@@ -12401,11 +12403,49 @@ impl RedeGerente {
                         &reg.device_id,
                         acao_val.nome_acao(),
                     ) {
-                        Ok(ReservaRpcRequest::Reservado) => DecisaoCmdRpc::Despachar {
-                            caminho,
-                            conversa_id: conv_id,
-                            papel: reg.papel,
-                        },
+                        Ok(ReservaRpcRequest::Reservado) => {
+                            // G2: fixa a chave P-256 EXCLUSIVAMENTE em Permissao de Companion,
+                            // DEPOIS de verificar_assinatura_permissao_v2 (em validar_politica_rpc)
+                            // e DEPOIS de reservar_rpc_request retornar Reservado.
+                            if reg.papel == PapelDispositivo::Companion
+                                && matches!(acao_val, AcaoConversaRemota::Permissao { .. })
+                                && let Some(v2) = sig_v2_val.as_ref()
+                            {
+                                let res_pin = companion_rpc::chave_efetiva_permissao_v2(
+                                    chave_pinada_opt.as_deref(),
+                                    v2,
+                                )
+                                .map_err(|m| ("assinatura_permissao_invalida", m.to_string()))
+                                .and_then(|ponto| {
+                                    g.companion
+                                        .fixar_chave_p256(&par_pub, &ponto)
+                                        .map(|_| ())
+                                        .map_err(|e| ("erro_interno", e.texto()))
+                                });
+                                if let Err((cod, erro)) = res_pin {
+                                    let resp = MensagemRpc::ConversaCmdResp {
+                                        request_uuid: req_u.clone(),
+                                        ok: false,
+                                        erro: Some(erro),
+                                        codigo: Some(cod.into()),
+                                        duplicata: false,
+                                    };
+                                    let resp_json = serde_json::to_string(&resp).ok();
+                                    let _ = concluir_rpc_request(
+                                        &conn,
+                                        &req_u,
+                                        false,
+                                        resp_json.as_deref(),
+                                    );
+                                    return DecisaoCmdRpc::ResponderImediato(resp);
+                                }
+                            }
+                            DecisaoCmdRpc::Despachar {
+                                caminho,
+                                conversa_id: conv_id,
+                                papel: reg.papel,
+                            }
+                        }
                         Ok(ReservaRpcRequest::Existente {
                             status,
                             resposta_json,

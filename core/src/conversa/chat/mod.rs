@@ -24,10 +24,27 @@ pub fn canal_privado_local_para_rpc(c: &rusqlite::Connection, canal: i64) -> cra
     Ok(chamar::canal_privado_local(c, &k))
 }
 
-/// Companion (RPC): responde, com `texto`, aos pedidos de ajuda abertos do `canal`, como o Paulo na tela. Sem `para`:
-/// a resposta só acorda quem pediu a ajuda, nunca chama ninguém por @, e a licença de ninguém muda (nada de `yolo`).
-pub fn responder_ajudas_para_rpc(bancada: &str, canal: i64, texto: &str) -> crate::db::Res<i64> {
-    chamar::falar(bancada, canal, texto, &[], false, None)
+/// Companion (RPC): responde, com `texto`, aos pedidos de ajuda abertos do `canal` por caminho blindado
+/// (opt-in explícito em `conversas_companion_permitidas`, bloqueio de `yolo`, autoria remota estruturada e
+/// chamado gravado com `origem_remota = 1`, `autorizado_rpc = 1`, `licenca = 'pede'` e `licenca_teto = 'pede'`).
+pub fn responder_ajuda_companion(
+    bancada: &str,
+    canal: i64,
+    texto: &str,
+    mandatario_local_device_id: &str,
+    conversas_companion_permitidas: &[String],
+    companion_device_id: &str,
+    companion_nome: &str,
+) -> crate::db::Res<i64> {
+    chamar::responder_ajuda_companion(
+        bancada,
+        canal,
+        texto,
+        mandatario_local_device_id,
+        conversas_companion_permitidas,
+        companion_device_id,
+        companion_nome,
+    )
 }
 
 /// Os endereços levam o nome da bancada, que vem da configuração: os testes não leem a do Paulo.

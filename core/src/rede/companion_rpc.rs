@@ -72,8 +72,8 @@ pub const TTL_ENTRADA_SEGS: i64 = 900;
 /// Página padrão e máxima de listagens (conversas, entradas de pasta, mensagens).
 pub const LIMITE_PAGINA_PADRAO: u32 = 100;
 pub const LIMITE_PAGINA_MAX: u32 = 100;
-/// Máximo de `entrada_id` guardados ao mesmo tempo (descarta os mais antigos).
-const MAX_ENTRADAS_OPACAS: usize = 8192;
+/// Máximo de `entrada_id` guardados ao mesmo tempo **por dispositivo** (evita um dispositivo expulsar outro).
+const MAX_ENTRADAS_OPACAS_POR_DISPOSITIVO: usize = 1024;
 /// Máximo de transferências simultâneas por dispositivo.
 const MAX_TRANSFERENCIAS_POR_DISPOSITIVO: usize = 8;
 /// Tamanho da fila de sinais de atenção em memória (descarta os mais antigos).
@@ -462,8 +462,15 @@ pub fn nome_excluido(nome: &str) -> bool {
     NOMES_EXCLUIDOS.contains(&baixo.as_str()) || baixo.starts_with("cofre.db")
 }
 
+/// Detecta nomes curtos 8.3 do Windows (ex.: `COFRE~1.DB`, `ATELIE~1`, `GIT~1`).
+fn parece_nome_curto_83(seg: &str) -> bool {
+    let base = seg.split('.').next().unwrap_or(seg);
+    base.rsplit_once('~')
+        .is_some_and(|(_, sufixo)| !sufixo.is_empty() && sufixo.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Valida e normaliza um caminho relativo ao workspace (`""` = a raiz): separador `/`, nada de `.`/`..`,
-/// caminho absoluto, `\`, UNC, drive/ADS (`:`), byte nulo, nome terminado em ponto/espaço nem nome excluído.
+/// caminho absoluto, `\`, UNC, drive/ADS (`:`), byte nulo, nome terminado em ponto/espaço, alias 8.3 nem nome excluído.
 pub fn normalizar_caminho_workspace(rel: &str) -> Result<Vec<String>, ErroCompanion> {
     let invalido = |m: &str| ErroCompanion::novo("caminho_invalido", m);
     if rel.contains('\0') || rel.contains('\\') || rel.contains(':') {
@@ -487,7 +494,7 @@ pub fn normalizar_caminho_workspace(rel: &str) -> Result<Vec<String>, ErroCompan
         if seg.ends_with('.') || seg.ends_with(' ') {
             return Err(invalido("nome terminado em ponto ou espaço proibido"));
         }
-        if nome_excluido(seg) {
+        if nome_excluido(seg) || parece_nome_curto_83(seg) {
             return Err(ErroCompanion::novo(
                 "caminho_proibido",
                 "este caminho não é exposto ao companion",
@@ -514,8 +521,78 @@ fn eh_link_ou_reparse(meta: &std::fs::Metadata) -> bool {
     false
 }
 
+/// `true` se o arquivo possui mais de um hardlink no filesystem (Unix `nlink > 1`).
+fn tem_multiplos_links(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.nlink() > 1
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Abre um arquivo sem seguir symlinks/reparse points (`O_NOFOLLOW` no Unix; `FILE_FLAG_OPEN_REPARSE_POINT` no Windows).
+fn abrir_sem_seguir_link(caminho: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    opts.open(caminho)
+}
+
+/// Confere que todos os componentes de `alvo_canon.strip_prefix(base_canon)` são nomes seguros
+/// (sem `nome_excluido`, sem ponto/espaço final, sem alias 8.3).
+fn validar_componentes_canonicos(
+    base_canon: &Path,
+    alvo_canon: &Path,
+) -> Result<Vec<String>, ErroCompanion> {
+    let Ok(rel_canon) = alvo_canon.strip_prefix(base_canon) else {
+        return Err(ErroCompanion::novo(
+            "caminho_proibido",
+            "caminho escapa da pasta de trabalho da conversa",
+        ));
+    };
+    let mut comps = Vec::new();
+    for comp in rel_canon.components() {
+        let std::path::Component::Normal(os) = comp else {
+            return Err(ErroCompanion::novo(
+                "caminho_proibido",
+                "componente canônico inválido no workspace",
+            ));
+        };
+        let Some(s) = os.to_str() else {
+            return Err(ErroCompanion::novo(
+                "caminho_proibido",
+                "nome de arquivo não-UTF-8 no workspace",
+            ));
+        };
+        if nome_excluido(s) || s.ends_with('.') || s.ends_with(' ') || parece_nome_curto_83(s) {
+            return Err(ErroCompanion::novo(
+                "caminho_proibido",
+                "este caminho não é exposto ao companion",
+            ));
+        }
+        comps.push(s.to_string());
+    }
+    Ok(comps)
+}
+
 /// Resolve `partes` (já normalizadas) sob `raiz`, componente por componente, recusando symlink/reparse point
-/// em qualquer nível e conferindo a canonicalização. Devolve o caminho absoluto e o metadado do alvo.
+/// em qualquer nível e conferindo a canonicalização + nomes excluídos/8.3 após canonicalizar.
+/// Devolve o caminho absoluto e o metadado do alvo.
 pub fn resolver_confinado(
     raiz: &Path,
     partes: &[String],
@@ -554,13 +631,115 @@ pub fn resolver_confinado(
     let alvo_canon = atual
         .canonicalize()
         .map_err(|_| ErroCompanion::novo("nao_encontrado", "caminho não encontrado"))?;
-    if !alvo_canon.starts_with(&raiz_canon) {
+    let comps_canon = validar_componentes_canonicos(&raiz_canon, &alvo_canon)?;
+    if comps_canon.len() != partes.len() {
         return Err(ErroCompanion::novo(
             "caminho_proibido",
-            "caminho escapa da pasta de trabalho da conversa",
+            "caminho canônico diverge da profundidade solicitada",
         ));
     }
+    // M4: se algum componente pedido contém `~`, só aceita se casar exatamente com o nome real canônico
+    // (recusa aliases curtos 8.3 do Windows que resolvem para outro nome).
+    for (pedido, real) in partes.iter().zip(&comps_canon) {
+        if pedido.contains('~') && !pedido.eq_ignore_ascii_case(real) {
+            return Err(ErroCompanion::novo(
+                "caminho_proibido",
+                "nome curto (8.3) proibido no workspace remoto",
+            ));
+        }
+    }
     Ok((atual, meta))
+}
+
+/// Abre um arquivo confinado sob `raiz` uma **única vez** com `O_NOFOLLOW`/`FILE_FLAG_OPEN_REPARSE_POINT`,
+/// executa `fstat` (`file.metadata()`) no próprio handle aberto, confirma arquivo regular e rejeita hardlinks (`nlink > 1`).
+pub fn abrir_arquivo_confinado(
+    raiz: &Path,
+    partes: &[String],
+) -> Result<(std::fs::File, std::fs::Metadata, PathBuf), ErroCompanion> {
+    let (abs, _) = resolver_confinado(raiz, partes)?;
+    let file = abrir_sem_seguir_link(&abs).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return ErroCompanion::novo(
+                "caminho_proibido",
+                "symlinks e pontos de reanálise são proibidos no workspace remoto",
+            );
+        }
+        let _ = e;
+        ErroCompanion::novo("nao_encontrado", "arquivo indisponível")
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|_| ErroCompanion::novo("nao_encontrado", "falha ao ler metadados do arquivo"))?;
+    if eh_link_ou_reparse(&meta) {
+        return Err(ErroCompanion::novo(
+            "caminho_proibido",
+            "symlinks e pontos de reanálise são proibidos no workspace remoto",
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(ErroCompanion::novo("nao_eh_arquivo", "o alvo não é um arquivo regular"));
+    }
+    if tem_multiplos_links(&meta) {
+        return Err(ErroCompanion::novo(
+            "caminho_proibido",
+            "hardlinks são proibidos no workspace remoto",
+        ));
+    }
+    Ok((file, meta, abs))
+}
+
+/// Lê o handle aberto uma única vez para calcular SHA-256 e (quando `tamanho_esperado <= LIMITE_INLINE_BYTES`)
+/// devolver os bytes inline, validando que o tamanho lido e o `fstat` final batem (sem TOCTOU).
+fn ler_sha256_e_inline(
+    f: &mut std::fs::File,
+    tamanho_esperado: u64,
+    modificado_esperado: Option<SystemTime>,
+) -> Result<(String, Option<Vec<u8>>), ErroCompanion> {
+    use std::io::Read;
+    let guardar_inline = tamanho_esperado <= LIMITE_INLINE_BYTES;
+    let mut inline = if guardar_inline {
+        Vec::with_capacity(tamanho_esperado as usize)
+    } else {
+        Vec::new()
+    };
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    let mut limitado = f.take(tamanho_esperado.saturating_add(1));
+    loop {
+        let n = limitado
+            .read(&mut buf)
+            .map_err(|_| ErroCompanion::novo("nao_encontrado", "arquivo ilegível"))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > tamanho_esperado {
+            return Err(ErroCompanion::novo(
+                "arquivo_alterado",
+                "o arquivo mudou durante a leitura: abra de novo",
+            ));
+        }
+        h.update(&buf[..n]);
+        if guardar_inline {
+            inline.extend_from_slice(&buf[..n]);
+        }
+    }
+    let meta_final = f
+        .metadata()
+        .map_err(|_| ErroCompanion::novo("nao_encontrado", "arquivo indisponível"))?;
+    if total != tamanho_esperado
+        || meta_final.len() != tamanho_esperado
+        || meta_final.modified().ok() != modificado_esperado
+    {
+        return Err(ErroCompanion::novo(
+            "arquivo_alterado",
+            "o arquivo mudou durante a leitura: abra de novo",
+        ));
+    }
+    Ok((hex(&h.finalize()), guardar_inline.then_some(inline)))
 }
 
 /// Tamanho legível ("12 B", "3,4 KB", "1,2 MB").
@@ -593,10 +772,17 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
-/// SHA-256 hex de um arquivo, lido em blocos (sem seguir link: o chamador já validou o caminho).
+/// SHA-256 hex de um arquivo, lido em blocos abrindo sem seguir link.
 pub fn sha256_arquivo(caminho: &Path) -> std::io::Result<String> {
     use std::io::Read;
-    let mut f = std::fs::File::open(caminho)?;
+    let mut f = abrir_sem_seguir_link(caminho)?;
+    let meta = f.metadata()?;
+    if eh_link_ou_reparse(&meta) || !meta.file_type().is_file() || tem_multiplos_links(&meta) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "arquivo proibido (link ou não regular)",
+        ));
+    }
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -610,8 +796,8 @@ pub fn sha256_arquivo(caminho: &Path) -> std::io::Result<String> {
 }
 
 /// Resolve a pasta de trabalho (workspace) de uma conversa dentro da bancada:
-/// - com documento vinculado e `pasta` válida **dentro da bancada**: a pasta do documento;
-/// - senão `<bancada>/conversas/<uuid>` (se existir como pasta real);
+/// - com documento vinculado e `pasta` válida estritamente sob `<bancada>/itens/` (sem nenhum componente excluído);
+/// - quando sem pasta de documento: `<bancada>/conversas/<conversa_uuid>` (estritamente sob `<bancada>/conversas/`, sem excluídos);
 /// - senão `workspace_indisponivel`.
 pub fn resolver_workspace(
     bancada: &Path,
@@ -631,33 +817,70 @@ pub fn resolver_workspace(
         && let Some(pasta) = item.pasta.as_deref().map(str::trim).filter(|p| !p.is_empty())
     {
         let p = PathBuf::from(pasta);
-        if let Ok(meta) = std::fs::symlink_metadata(&p)
-            && !eh_link_ou_reparse(&meta)
-            && meta.is_dir()
-            && let Ok(canon) = p.canonicalize()
-            && canon.starts_with(&bancada_canon)
-            && canon != bancada_canon
-        {
-            return Ok(canon);
+        let itens_dir = bancada.join("itens");
+        let meta_itens = std::fs::symlink_metadata(&itens_dir).map_err(|_| indisponivel())?;
+        if eh_link_ou_reparse(&meta_itens) || !meta_itens.is_dir() {
+            return Err(indisponivel());
         }
+        let itens_canon = itens_dir.canonicalize().map_err(|_| indisponivel())?;
+        if !itens_canon.starts_with(&bancada_canon) || itens_canon == bancada_canon {
+            return Err(indisponivel());
+        }
+        let meta = std::fs::symlink_metadata(&p).map_err(|_| indisponivel())?;
+        if eh_link_ou_reparse(&meta) || !meta.is_dir() {
+            return Err(indisponivel());
+        }
+        let canon = p.canonicalize().map_err(|_| indisponivel())?;
+        if !canon.starts_with(&itens_canon) || canon == itens_canon {
+            return Err(indisponivel());
+        }
+        let comps = validar_componentes_canonicos(&bancada_canon, &canon).map_err(|_| indisponivel())?;
+        if comps.len() < 2 {
+            return Err(indisponivel());
+        }
+        // Garante ausência de symlinks intermediários entre `<bancada>` e o alvo.
+        let mut cursor = bancada.to_path_buf();
+        for c in &comps {
+            cursor.push(c);
+            let m = std::fs::symlink_metadata(&cursor).map_err(|_| indisponivel())?;
+            if eh_link_ou_reparse(&m) || !m.is_dir() {
+                return Err(indisponivel());
+            }
+        }
+        return Ok(canon);
     }
     let seg = conversa_uuid.trim();
     if seg.is_empty()
         || seg == "."
         || seg == ".."
         || seg.contains(['/', '\\', ':', '\0'])
+        || seg.ends_with('.')
+        || seg.ends_with(' ')
+        || nome_excluido(seg)
+        || parece_nome_curto_83(seg)
     {
         return Err(indisponivel());
     }
     let base = bancada.join("conversas");
+    let meta_base = std::fs::symlink_metadata(&base).map_err(|_| indisponivel())?;
+    if eh_link_ou_reparse(&meta_base) || !meta_base.is_dir() {
+        return Err(indisponivel());
+    }
     let pasta = base.join(seg);
     let meta = std::fs::symlink_metadata(&pasta).map_err(|_| indisponivel())?;
     if eh_link_ou_reparse(&meta) || !meta.is_dir() {
         return Err(indisponivel());
     }
     let base_canon = base.canonicalize().map_err(|_| indisponivel())?;
+    if !base_canon.starts_with(&bancada_canon) || base_canon == bancada_canon {
+        return Err(indisponivel());
+    }
     let canon = pasta.canonicalize().map_err(|_| indisponivel())?;
     if !canon.starts_with(&base_canon) || canon == base_canon {
+        return Err(indisponivel());
+    }
+    let comps = validar_componentes_canonicos(&bancada_canon, &canon).map_err(|_| indisponivel())?;
+    if comps.len() < 2 {
         return Err(indisponivel());
     }
     Ok(canon)
@@ -717,10 +940,25 @@ struct FilaAtencao {
     acks: HashMap<([u8; 32], String), i64>,
 }
 
+/// Estado do dedupe atômico de `swarm_canal_responder` por `(device_pub, request_uuid)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReservaSwarmResponder {
+    Reservado,
+    DuplicataConcluida,
+    EmAndamento,
+}
+
+#[derive(Default)]
+struct DedupeSwarmResponder {
+    ordem: std::collections::VecDeque<([u8; 32], String)>,
+    /// `true` = concluído com sucesso; `false` = em andamento.
+    estados: HashMap<([u8; 32], String), bool>,
+}
+
 /// Estado do Companion no gerente (uma instância por [`RedeGerente`](super::gerente::RedeGerente)).
 pub struct EstadoCompanion {
     pasta_atelier: PathBuf,
-    pins_p256: Mutex<Option<BTreeMap<String, String>>>,
+    pins_p256: Mutex<()>,
     entradas: Mutex<(u64, HashMap<String, EntradaOpaca>)>,
     transferencias: Mutex<HashMap<String, Transferencia>>,
     fila: Mutex<FilaAtencao>,
@@ -729,8 +967,8 @@ pub struct EstadoCompanion {
     /// Assinaturas `sinal_atencao_assinar` ativas: (dispositivo, bancada) → tarefa de entrega.
     pub(super) assinantes_atencao: Mutex<HashMap<([u8; 32], String), (u64, tokio::task::AbortHandle)>>,
     pub(super) prox_assinante: std::sync::atomic::AtomicU64,
-    /// `request_uuid` já aplicados (dedupe de `swarm_canal_responder`), mais recentes no fim.
-    requisicoes_vistas: Mutex<std::collections::VecDeque<String>>,
+    /// `(device_pub, request_uuid)` reservados/aplicados (dedupe atômico de `swarm_canal_responder`).
+    requisicoes_vistas: Mutex<DedupeSwarmResponder>,
 }
 
 impl EstadoCompanion {
@@ -738,7 +976,7 @@ impl EstadoCompanion {
         let (atencao_tx, _) = broadcast::channel(256);
         Self {
             pasta_atelier: pasta_atelier.to_path_buf(),
-            pins_p256: Mutex::new(None),
+            pins_p256: Mutex::new(()),
             entradas: Mutex::new((0, HashMap::new())),
             transferencias: Mutex::new(HashMap::new()),
             fila: Mutex::new(FilaAtencao::default()),
@@ -746,76 +984,146 @@ impl EstadoCompanion {
             poller_ativo: AtomicBool::new(false),
             assinantes_atencao: Mutex::new(HashMap::new()),
             prox_assinante: std::sync::atomic::AtomicU64::new(1),
-            requisicoes_vistas: Mutex::new(std::collections::VecDeque::new()),
+            requisicoes_vistas: Mutex::new(DedupeSwarmResponder::default()),
         }
     }
 
-    // ----- chaves P-256 fixadas (primeiro uso) -----
+    // ----- chaves P-256 fixadas (primeiro uso, fail-closed) -----
 
     fn arquivo_pins(&self) -> PathBuf {
         self.pasta_atelier.join("companion_p256.json")
     }
 
-    fn com_pins<T>(&self, f: impl FnOnce(&mut BTreeMap<String, String>) -> T) -> T {
-        let mut g = self.pins_p256.lock().unwrap_or_else(|e| e.into_inner());
-        if g.is_none() {
-            let lidos = std::fs::read_to_string(self.arquivo_pins())
-                .ok()
-                .and_then(|t| serde_json::from_str::<BTreeMap<String, String>>(&t).ok())
-                .unwrap_or_default();
-            *g = Some(lidos);
+    /// Lê e valida `companion_p256.json`. Falha fechado em qualquer erro de leitura, JSON corrompido
+    /// ou chave malformada (nunca devolve mapa vazio reabrindo TOFU!).
+    fn ler_mapa_pins(&self) -> Result<BTreeMap<String, String>, ErroCompanion> {
+        let arq = self.arquivo_pins();
+        let texto = match std::fs::read_to_string(&arq) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(e) => {
+                return Err(ErroCompanion::novo(
+                    "pins_p256_corrompido",
+                    format!("falha ao ler companion_p256.json: {e}"),
+                ));
+            }
+        };
+        let mapa = serde_json::from_str::<BTreeMap<String, String>>(&texto).map_err(|e| {
+            ErroCompanion::novo(
+                "pins_p256_corrompido",
+                format!("companion_p256.json corrompido: {e}"),
+            )
+        })?;
+        for (k, v) in &mapa {
+            if k.len() != 64 || decodificar_hex(k).is_none() {
+                return Err(ErroCompanion::novo(
+                    "pins_p256_corrompido",
+                    "chave de dispositivo inválida em companion_p256.json",
+                ));
+            }
+            let Some(bytes) = decodificar_hex(v) else {
+                return Err(ErroCompanion::novo(
+                    "pins_p256_corrompido",
+                    "chave P-256 com hex inválido em companion_p256.json",
+                ));
+            };
+            if extrair_ponto_p256(&bytes).is_err() {
+                return Err(ErroCompanion::novo(
+                    "pins_p256_corrompido",
+                    "ponto P-256 inválido em companion_p256.json",
+                ));
+            }
         }
-        f(g.as_mut().expect("pins carregados"))
+        Ok(mapa)
     }
 
     /// Chave P-256 (ponto de 65 bytes) fixada para o dispositivo, se houver.
-    pub fn chave_p256_pinada(&self, device_pub: &[u8; 32]) -> Option<Vec<u8>> {
+    /// Falha fechado se `companion_p256.json` estiver corrompido ou ilegível.
+    pub fn chave_p256_pinada(&self, device_pub: &[u8; 32]) -> Result<Option<Vec<u8>>, ErroCompanion> {
+        let _g = self.pins_p256.lock().unwrap_or_else(|e| e.into_inner());
+        let mapa = self.ler_mapa_pins()?;
         let k = hex(device_pub);
-        self.com_pins(|m| m.get(&k).cloned())
-            .and_then(|h| decodificar_hex(&h))
+        match mapa.get(&k) {
+            Some(h) => {
+                let bytes = decodificar_hex(h).ok_or_else(|| {
+                    ErroCompanion::novo(
+                        "pins_p256_corrompido",
+                        "chave P-256 inválida em companion_p256.json",
+                    )
+                })?;
+                Ok(Some(bytes))
+            }
+            None => Ok(None),
+        }
     }
 
-    /// Fixa (se ainda não houver) a chave P-256 do dispositivo; devolve `true` se gravou agora.
-    pub fn fixar_chave_p256(&self, device_pub: &[u8; 32], ponto: &[u8; 65]) -> bool {
+    /// Fixa (se ainda não houver) a chave P-256 do dispositivo; devolve `Ok(true)` só se gravou em disco
+    /// com sucesso. Qualquer falha de leitura/corrupção ou escrita propaga erro (nunca mente `true`).
+    pub fn fixar_chave_p256(
+        &self,
+        device_pub: &[u8; 32],
+        ponto: &[u8; 65],
+    ) -> Result<bool, ErroCompanion> {
+        use std::io::Write;
+        let _g = self.pins_p256.lock().unwrap_or_else(|e| e.into_inner());
+        let mut mapa = self.ler_mapa_pins()?;
         let k = hex(device_pub);
-        let gravou = self.com_pins(|m| {
-            if m.contains_key(&k) {
-                return None;
-            }
-            m.insert(k, hex(ponto));
-            serde_json::to_string_pretty(m).ok()
-        });
-        match gravou {
-            Some(json) => {
-                let arq = self.arquivo_pins();
-                let tmp = arq.with_extension("json.tmp");
-                if std::fs::write(&tmp, json).is_ok() {
-                    let _ = std::fs::rename(&tmp, &arq);
-                }
-                true
-            }
-            None => false,
+        if mapa.contains_key(&k) {
+            return Ok(false);
         }
+        mapa.insert(k, hex(ponto));
+        let json = serde_json::to_string_pretty(&mapa).map_err(|e| {
+            ErroCompanion::novo("pins_p256_erro_escrita", format!("falha ao serializar pins P-256: {e}"))
+        })?;
+        let arq = self.arquivo_pins();
+        if let Some(pai) = arq.parent() {
+            std::fs::create_dir_all(pai).map_err(|e| {
+                ErroCompanion::novo("pins_p256_erro_escrita", format!("falha ao criar pasta de pins: {e}"))
+            })?;
+        }
+        let tmp = arq.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
+        let res_escrita = (|| -> std::io::Result<()> {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, &arq)?;
+            Ok(())
+        })();
+        if let Err(e) = res_escrita {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(ErroCompanion::novo(
+                "pins_p256_erro_escrita",
+                format!("falha ao gravar companion_p256.json: {e}"),
+            ));
+        }
+        Ok(true)
     }
 
     // ----- entradas opacas -----
 
-    /// Cria um `entrada_id` opaco preso à `sessao`.
+    /// Cria um `entrada_id` opaco preso à `sessao`, com teto **por dispositivo** (N5).
     pub fn criar_entrada(&self, sessao: &SessaoWorkspace, partes: &[String], pasta: bool) -> String {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let agora = agora_unix();
         let mut g = self.entradas.lock().unwrap_or_else(|e| e.into_inner());
         g.0 += 1;
         let seq = g.0;
-        if g.1.len() >= MAX_ENTRADAS_OPACAS {
-            g.1.retain(|_, e| e.expira_em > agora);
-            if g.1.len() >= MAX_ENTRADAS_OPACAS {
-                let mut ordem: Vec<(u64, String)> =
-                    g.1.iter().map(|(k, e)| (e.criada_seq, k.clone())).collect();
-                ordem.sort();
-                for (_, k) in ordem.into_iter().take(MAX_ENTRADAS_OPACAS / 4) {
-                    g.1.remove(&k);
-                }
+        g.1.retain(|_, e| e.expira_em > agora);
+        let mut do_dispositivo: Vec<(u64, String)> = g
+            .1
+            .iter()
+            .filter(|(_, e)| e.sessao.device_pub == sessao.device_pub)
+            .map(|(k, e)| (e.criada_seq, k.clone()))
+            .collect();
+        if do_dispositivo.len() >= MAX_ENTRADAS_OPACAS_POR_DISPOSITIVO {
+            do_dispositivo.sort_by_key(|(criada_seq, _)| *criada_seq);
+            let remover = (do_dispositivo.len() - MAX_ENTRADAS_OPACAS_POR_DISPOSITIVO) + 1;
+            for (_, k) in do_dispositivo.into_iter().take(remover) {
+                g.1.remove(&k);
             }
         }
         g.1.insert(
@@ -949,10 +1257,7 @@ impl EstadoCompanion {
         if indice >= t.total_chunks {
             return Err(ErroCompanion::novo("indice_invalido", "índice de chunk fora do arquivo"));
         }
-        let (abs, meta) = resolver_confinado(raiz, &t.partes)?;
-        if !meta.file_type().is_file() {
-            return Err(ErroCompanion::novo("arquivo_invalido", "o alvo não é mais um arquivo regular"));
-        }
+        let (mut f, meta, _abs) = abrir_arquivo_confinado(raiz, &t.partes)?;
         if meta.len() != t.tamanho || meta.modified().ok() != t.modificado {
             self.transferencias.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
             return Err(ErroCompanion::novo(
@@ -961,8 +1266,6 @@ impl EstadoCompanion {
             ));
         }
         use std::io::{Read, Seek, SeekFrom};
-        let mut f = std::fs::File::open(&abs)
-            .map_err(|_| ErroCompanion::novo("nao_encontrado", "arquivo indisponível"))?;
         let inicio = indice * TAMANHO_CHUNK_COMPANION;
         let n = (t.tamanho.saturating_sub(inicio)).min(TAMANHO_CHUNK_COMPANION) as usize;
         let mut buf = vec![0u8; n];
@@ -982,21 +1285,54 @@ impl EstadoCompanion {
     }
 
 
-    // ----- dedupe de requisições com efeito -----
+    // ----- dedupe atômico de requisições com efeito (por dispositivo + request_uuid) -----
 
-    pub fn ja_visto_request(&self, request_uuid: &str) -> bool {
-        self.requisicoes_vistas
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|r| r == request_uuid)
+    pub fn reservar_request_swarm(
+        &self,
+        device_pub: [u8; 32],
+        request_uuid: &str,
+    ) -> ReservaSwarmResponder {
+        let mut g = self.requisicoes_vistas.lock().unwrap_or_else(|e| e.into_inner());
+        let chave = (device_pub, request_uuid.to_string());
+        if let Some(&concluida) = g.estados.get(&chave) {
+            return if concluida {
+                ReservaSwarmResponder::DuplicataConcluida
+            } else {
+                ReservaSwarmResponder::EmAndamento
+            };
+        }
+        // Evicta apenas entradas concluídas antigas do mesmo dispositivo quando ultrapassa 512 por dispositivo.
+        let do_par = g.estados.keys().filter(|(p, _)| *p == device_pub).count();
+        if do_par >= 512 {
+            let mut removida = None;
+            for (idx, k) in g.ordem.iter().enumerate() {
+                if k.0 == device_pub && g.estados.get(k) == Some(&true) {
+                    removida = Some((idx, k.clone()));
+                    break;
+                }
+            }
+            if let Some((idx, k)) = removida {
+                g.ordem.remove(idx);
+                g.estados.remove(&k);
+            }
+        }
+        g.estados.insert(chave.clone(), false);
+        g.ordem.push_back(chave);
+        ReservaSwarmResponder::Reservado
     }
 
-    pub fn registrar_request(&self, request_uuid: &str) {
+    pub fn concluir_request_swarm(&self, device_pub: [u8; 32], request_uuid: &str, sucesso: bool) {
         let mut g = self.requisicoes_vistas.lock().unwrap_or_else(|e| e.into_inner());
-        g.push_back(request_uuid.to_string());
-        while g.len() > 512 {
-            g.pop_front();
+        let chave = (device_pub, request_uuid.to_string());
+        if sucesso {
+            if let Some(st) = g.estados.get_mut(&chave) {
+                *st = true;
+            }
+        } else {
+            g.estados.remove(&chave);
+            if let Some(pos) = g.ordem.iter().position(|k| k == &chave) {
+                g.ordem.remove(pos);
+            }
         }
     }
 
@@ -1103,15 +1439,15 @@ impl EstadoCompanion {
     }
 
     /// Sinais de segurança de rede (`evento == "sinal_atencao"` na tela) viram atenção para o app, para todas as
-    /// bancadas. O contrato do app só tem `permissao|pergunta|ajuda`: vão como `pergunta` com `destino:"rede"`.
+    /// bancadas. O contrato do app só tem `permissao|pergunta|ajuda`: vão como `pergunta` com `destino:"rede"`,
+    /// sem vazar detalhes ou identificadores de outros dispositivos (N2).
     pub fn registrar_sinal_rede(&self, ev: &Value) {
         if ev["evento"] != "sinal_atencao" {
             return;
         }
-        let motivo = ev["motivo"].as_str().unwrap_or("Atenção na rede do Atelier");
-        let titulo: String = motivo.chars().take(120).collect();
+        let titulo = "Atenção na rede do Atelier";
         let eid = format!("rede:{}", uuid::Uuid::new_v4().simple());
-        self.publicar_sinal("", "pergunta", "rede", &titulo, &eid, false, Some(json!({ "origem": "rede" })));
+        self.publicar_sinal("", "pergunta", "rede", titulo, &eid, false, Some(json!({ "origem": "rede" })));
     }
 
     pub fn cursor_atual(&self) -> i64 {
@@ -1256,7 +1592,7 @@ pub fn arquivos_alterados(
                 continue;
             }
             let Ok((_, meta)) = resolver_confinado(raiz, &partes) else { continue };
-            if !meta.is_file() {
+            if !meta.is_file() || tem_multiplos_links(&meta) {
                 continue;
             }
             let (add, rem) = contar_linhas_diff(d);
@@ -1555,6 +1891,8 @@ struct CtxCompanion {
     caminho: String,
     dev: DeviceLocal,
     companion_permitidas: Vec<String>,
+    par_device_id: String,
+    par_nome: String,
 }
 
 /// `(bancada_id, caminho)` das bancadas que este `Companion` enxerga: autorizada, habilitada aqui e nunca
@@ -1571,7 +1909,7 @@ impl RedeGerente {
         &self,
         par_pub: [u8; 32],
         bancada_id: &str,
-    ) -> Result<Vec<String>, ErroCompanion> {
+    ) -> Result<(super::tipos::RegistroDispositivo, Vec<String>), ErroCompanion> {
         let (reg, bancs, bloqueado) = self
             .carregar_contexto_par_rpc_sync(&par_pub)
             .map_err(|e| ErroCompanion::novo("nao_autorizado", e.to_string()))?;
@@ -1589,7 +1927,7 @@ impl RedeGerente {
         };
         validar_politica_rpc(&ctx, OperacaoPoliticaRpc::CompanionRpc { bancada_id })
             .map_err(|n| ErroCompanion::novo(n.codigo, n.motivo))?;
-        Ok(bancs)
+        Ok((reg, bancs))
     }
 
     fn bancadas_visiveis(&self, autorizadas: &[String]) -> BancadasVisiveis {
@@ -1608,7 +1946,7 @@ impl RedeGerente {
     }
 
     fn ctx_companion(&self, par_pub: [u8; 32], bancada_id: &str) -> Result<CtxCompanion, ErroCompanion> {
-        let bancs = self.politica_companion(par_pub, bancada_id)?;
+        let (reg, bancs) = self.politica_companion(par_pub, bancada_id)?;
         let visiveis = self.bancadas_visiveis(&bancs);
         let Some((_, caminho)) = visiveis.into_iter().find(|(id, _)| id == bancada_id) else {
             return Err(ErroCompanion::novo(
@@ -1631,6 +1969,8 @@ impl RedeGerente {
             caminho,
             dev,
             companion_permitidas,
+            par_device_id: reg.device_id,
+            par_nome: reg.nome,
         })
     }
 
@@ -1672,7 +2012,7 @@ impl RedeGerente {
     // ----- companion_hello -----
 
     fn hello_sync(&self, par_pub: [u8; 32], protocolo_versao: u32) -> Result<MensagemRpc, ErroCompanion> {
-        let bancs = self.politica_companion(par_pub, "")?;
+        let (_reg, bancs) = self.politica_companion(par_pub, "")?;
         if protocolo_versao != VERSAO_PROTOCOLO_COMPANION {
             return Err(ErroCompanion::novo(
                 "protocolo_versao_nao_suportada",
@@ -1846,11 +2186,18 @@ impl RedeGerente {
             .flatten()
         {
             let nome = ent.file_name().to_string_lossy().into_owned();
-            if nome_excluido(&nome) || nome.ends_with('.') || nome.ends_with(' ') {
+            if nome_excluido(&nome)
+                || parece_nome_curto_83(&nome)
+                || nome.ends_with('.')
+                || nome.ends_with(' ')
+            {
                 continue;
             }
             let Ok(m) = std::fs::symlink_metadata(ent.path()) else { continue };
             if eh_link_ou_reparse(&m) || !(m.is_dir() || m.is_file()) {
+                continue;
+            }
+            if m.is_file() && tem_multiplos_links(&m) {
                 continue;
             }
             itens.push((nome, m.is_dir(), if m.is_file() { m.len() } else { 0 }));
@@ -1919,31 +2266,27 @@ impl RedeGerente {
         if partes.is_empty() {
             return Err(ErroCompanion::novo("nao_eh_arquivo", "o caminho não é um arquivo"));
         }
-        let (abs, meta) = resolver_confinado(&raiz, &partes)?;
-        if !meta.file_type().is_file() {
-            return Err(ErroCompanion::novo("nao_eh_arquivo", "o alvo não é um arquivo regular"));
-        }
-        if meta.len() > MAX_BYTES_ARQUIVO_COMPANION {
+        let (mut file, meta, abs) = abrir_arquivo_confinado(&raiz, &partes)?;
+        let tamanho = meta.len();
+        if tamanho > MAX_BYTES_ARQUIVO_COMPANION {
             return Err(ErroCompanion::novo(
                 "arquivo_grande",
                 format!("arquivo acima do limite de {} MiB", MAX_BYTES_ARQUIVO_COMPANION / (1024 * 1024)),
             ));
         }
-        let sha = sha256_arquivo(&abs).map_err(|_| ErroCompanion::novo("nao_encontrado", "arquivo ilegível"))?;
+        let modificado = meta.modified().ok();
+        let (sha, inline_bytes) = ler_sha256_e_inline(&mut file, tamanho, modificado)?;
         let (tid, expira_em, total) = self.companion.abrir_transferencia(
             &sessao,
             &partes,
-            meta.len(),
+            tamanho,
             &sha,
-            meta.modified().ok(),
+            modificado,
         )?;
         let rel = partes.join("/");
         let mime = mime_guess::from_path(&abs).first_or_octet_stream().essence_str().to_string();
         let (mut conteudo, mut dados_b64) = (None, None);
-        if meta.len() <= LIMITE_INLINE_BYTES
-            && let Ok(bytes) = std::fs::read(&abs)
-            && bytes.len() as u64 == meta.len()
-        {
+        if let Some(bytes) = inline_bytes {
             match String::from_utf8(bytes) {
                 Ok(t) => conteudo = Some(t),
                 Err(e) => dados_b64 = Some(b64(e.as_bytes())),
@@ -1960,7 +2303,7 @@ impl RedeGerente {
             request_uuid: request_uuid.to_string(),
             ok: true,
             caminho_relativo: rel,
-            tamanho: formatar_tamanho(meta.len()),
+            tamanho: formatar_tamanho(tamanho),
             mime: Some(mime),
             conteudo,
             dados_b64,
@@ -1968,7 +2311,7 @@ impl RedeGerente {
             erro: None,
             codigo: None,
             transferencia_id: Some(tid),
-            tamanho_bytes: Some(meta.len()),
+            tamanho_bytes: Some(tamanho),
             sha256: Some(sha),
             tamanho_chunk: Some(TAMANHO_CHUNK_COMPANION),
             total_chunks: Some(total),
@@ -2168,37 +2511,65 @@ impl RedeGerente {
         if texto.is_empty() || texto.len() > 4000 {
             return Err(ErroCompanion::novo("texto_invalido", "a resposta deve ter de 1 a 4000 caracteres"));
         }
-        if self.companion.ja_visto_request(request_uuid) {
-            return Ok(MensagemRpc::SwarmCanalResponderResp {
-                request_uuid: request_uuid.to_string(),
-                ok: true,
-                duplicata: true,
-                erro: None,
-            });
+        match self.companion.reservar_request_swarm(par_pub, request_uuid) {
+            ReservaSwarmResponder::DuplicataConcluida => {
+                return Ok(MensagemRpc::SwarmCanalResponderResp {
+                    request_uuid: request_uuid.to_string(),
+                    ok: true,
+                    duplicata: true,
+                    erro: None,
+                });
+            }
+            ReservaSwarmResponder::EmAndamento => {
+                return Err(ErroCompanion::novo(
+                    "requisicao_em_andamento",
+                    "esta requisição já está em processamento",
+                ));
+            }
+            ReservaSwarmResponder::Reservado => {}
         }
-        let acesso = self.sync_chat.lock().unwrap_or_else(|e| e.into_inner()).acesso();
-        let canal = acesso
-            .com(|c| {
-                let id = canal_por_uuid(c, canal_id)?;
-                let Some(id) = id.filter(|id| canal_visivel(c, *id, &visiveis).unwrap_or(false)) else {
-                    return Ok(Err(("canal_nao_encontrado", "canal não encontrado")));
-                };
-                if crate::conversa::chat::banco::ajudas(c, id)?.is_empty() {
-                    return Ok(Err(("sem_pedido_de_ajuda", "não há pedido de ajuda aberto neste canal")));
-                }
-                Ok(Ok(id))
-            })
-            .map_err(erro_interno)?
-            .map_err(|(c, m)| ErroCompanion::novo(c, m))?;
-        crate::conversa::chat::responder_ajudas_para_rpc(&ctx.caminho, canal, texto)
+        let resultado = (|| -> Result<(), ErroCompanion> {
+            let acesso = self.sync_chat.lock().unwrap_or_else(|e| e.into_inner()).acesso();
+            let canal = acesso
+                .com(|c| {
+                    let id = canal_por_uuid(c, canal_id)?;
+                    let Some(id) = id.filter(|id| canal_visivel(c, *id, &visiveis).unwrap_or(false)) else {
+                        return Ok(Err(("canal_nao_encontrado", "canal não encontrado")));
+                    };
+                    if crate::conversa::chat::banco::ajudas(c, id)?.is_empty() {
+                        return Ok(Err(("sem_pedido_de_ajuda", "não há pedido de ajuda aberto neste canal")));
+                    }
+                    Ok(Ok(id))
+                })
+                .map_err(erro_interno)?
+                .map_err(|(c, m)| ErroCompanion::novo(c, m))?;
+            crate::conversa::chat::responder_ajuda_companion(
+                &ctx.caminho,
+                canal,
+                texto,
+                &ctx.dev.device_id,
+                &ctx.companion_permitidas,
+                &ctx.par_device_id,
+                &ctx.par_nome,
+            )
             .map_err(|e| ErroCompanion::novo("resposta_recusada", e.to_string()))?;
-        self.companion.registrar_request(request_uuid);
-        Ok(MensagemRpc::SwarmCanalResponderResp {
-            request_uuid: request_uuid.to_string(),
-            ok: true,
-            duplicata: false,
-            erro: None,
-        })
+            Ok(())
+        })();
+        match resultado {
+            Ok(()) => {
+                self.companion.concluir_request_swarm(par_pub, request_uuid, true);
+                Ok(MensagemRpc::SwarmCanalResponderResp {
+                    request_uuid: request_uuid.to_string(),
+                    ok: true,
+                    duplicata: false,
+                    erro: None,
+                })
+            }
+            Err(e) => {
+                self.companion.concluir_request_swarm(par_pub, request_uuid, false);
+                Err(e)
+            }
+        }
     }
 
     // ----- despacho -----
@@ -2403,15 +2774,17 @@ impl RedeGerente {
             .collect();
         let mut vigentes: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut escopo: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut visiveis_por_bancada: HashMap<String, BancadasVisiveis> = HashMap::new();
+        let mut visiveis_assinantes: Vec<(String, BancadasVisiveis)> = Vec::new();
         let mut vistos = std::collections::HashSet::new();
         for (par_pub, bid) in alvos {
+            // N2: valida o assinante ANTES de marcar `vistos`, para que um assinante revogado não
+            // bloqueie outro assinante legítimo na mesma bancada.
+            let Ok(ctx) = self.ctx_companion(par_pub, &bid) else { continue };
+            escopo.insert(bid.clone());
+            visiveis_assinantes.push((bid.clone(), self.bancadas_visiveis(&ctx.bancadas_autorizadas)));
             if !vistos.insert(bid.clone()) {
                 continue;
             }
-            let Ok(ctx) = self.ctx_companion(par_pub, &bid) else { continue };
-            escopo.insert(bid.clone());
-            visiveis_por_bancada.insert(bid.clone(), self.bancadas_visiveis(&ctx.bancadas_autorizadas));
             let Ok(conn) = Self::abrir_banco_leitura(&ctx) else { continue };
             let conversas = ler_conversas_para_listar(&conn, &ctx.dev.device_id, &ctx.companion_permitidas);
             for c in conversas {
@@ -2430,11 +2803,11 @@ impl RedeGerente {
                 }
             }
         }
-        // pedidos de ajuda do Swarm (um por mensagem), atribuídos à bancada de quem pediu
-        let acesso = self.sync_chat.lock().unwrap_or_else(|e| e.into_inner()).acesso();
-        let todas: Vec<(String, BancadasVisiveis)> = visiveis_por_bancada.into_iter().collect();
-        if let Some((_, visiveis)) = todas.first() {
-            let visiveis = visiveis.clone();
+        // M5: pedidos de ajuda do Swarm — descarta qualquer ajuda com `bancada_id` vazio e exige que
+        // o canal seja visível para pelo menos um assinante daquela bancada (na entrega, cada assinante
+        // ainda filtra pelo seu próprio conjunto `bancadas_visiveis` em `pode_entregar_sinal_para`).
+        if !visiveis_assinantes.is_empty() {
+            let acesso = self.sync_chat.lock().unwrap_or_else(|e| e.into_inner()).acesso();
             let ajudas = acesso.com(|c| {
                 let mut st = c.prepare(&format!(
                     "SELECT m.uuid, m.canal, m.texto, a.bancada_id FROM mensagens m JOIN agentes a ON a.id = m.autor WHERE {} AND m.apagado_em IS NULL",
@@ -2446,19 +2819,24 @@ impl RedeGerente {
                     .collect();
                 let mut saida = Vec::new();
                 for (muuid, canal, texto, bid) in l {
-                    if muuid.is_empty() || !canal_visivel(c, canal, &visiveis).unwrap_or(false) {
+                    if muuid.is_empty() || bid.is_empty() || !escopo.contains(&bid) {
+                        continue;
+                    }
+                    let algum_assinante_ve = visiveis_assinantes.iter().any(|(sub_bid, vis)| {
+                        sub_bid == &bid && canal_visivel(c, canal, vis).unwrap_or(false)
+                    });
+                    if !algum_assinante_ve {
                         continue;
                     }
                     let cuuid: String = c.query_row("SELECT uuid FROM canais WHERE id = ?1", [canal], |r| r.get(0))?;
+                    if cuuid.is_empty() {
+                        continue;
+                    }
                     saida.push((muuid, cuuid, texto, bid));
                 }
                 Ok(saida)
             });
             for (muuid, cuuid, texto, bid) in ajudas.unwrap_or_default() {
-                let bid = if bid.is_empty() { todas[0].0.clone() } else { bid };
-                if !escopo.contains(&bid) {
-                    continue;
-                }
                 let eid = format!("ajuda:{muuid}");
                 vigentes.insert(eid.clone());
                 let titulo: String = texto.chars().take(120).collect();
@@ -2484,6 +2862,39 @@ impl RedeGerente {
                 ant.payload.clone(),
             );
         }
+    }
+
+    /// Revalida autorização/kill-switch (M6) e isola pedidos de ajuda pelo conjunto `bancadas_visiveis`
+    /// do assinante `(par_pub, bid_assinado)` (M5). `Err` indica revogação ou bloqueio → encerrar assinatura.
+    fn pode_entregar_sinal_para(
+        &self,
+        par_pub: [u8; 32],
+        bid_assinado: &str,
+        item: &SinalAtencaoItem,
+    ) -> Result<bool, ErroCompanion> {
+        let ctx = self.ctx_companion(par_pub, bid_assinado)?;
+        if !(item.bancada_id == bid_assinado || item.bancada_id.is_empty()) {
+            return Ok(false);
+        }
+        if item.pendencia_tipo == "ajuda" {
+            if item.bancada_id.is_empty() {
+                return Ok(false);
+            }
+            let visiveis = self.bancadas_visiveis(&ctx.bancadas_autorizadas);
+            let acesso = self.sync_chat.lock().unwrap_or_else(|e| e.into_inner()).acesso();
+            let visivel = acesso
+                .com(|c| {
+                    let Some(cid) = canal_por_uuid(c, &item.destino)? else {
+                        return Ok(false);
+                    };
+                    canal_visivel(c, cid, &visiveis)
+                })
+                .unwrap_or(false);
+            if !visivel {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn garantir_poller_atencao(self: &Arc<Self>) {
@@ -2542,7 +2953,12 @@ impl RedeGerente {
         let tx_stream = tx_out.clone();
         let fraco = Arc::downgrade(self);
         let bid_task = bancada_id.clone();
+        let (pronto_tx, pronto_rx) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
+            // Aguarda registro em `assinantes_atencao` + rechecagem de kill-switch (M6).
+            if pronto_rx.await.is_err() {
+                return;
+            }
             let mut ultimo = apos;
             let enviar = |item: &SinalAtencaoItem| {
                 serde_json::to_vec(&MensagemRpc::SinalAtencao {
@@ -2560,16 +2976,49 @@ impl RedeGerente {
             let mut vivo = true;
             // snapshot/replay
             let Some(g) = fraco.upgrade() else { return };
+            // Revalida política antes do snapshot
+            let g_chk = Arc::clone(&g);
+            let bid_chk = bid_task.clone();
+            let permitido = tokio::task::spawn_blocking(move || g_chk.ctx_companion(par_pub, &bid_chk).is_ok())
+                .await
+                .unwrap_or(false);
+            if !permitido {
+                let mut m = g
+                    .companion
+                    .assinantes_atencao
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if m.get(&(par_pub, bid_task.clone())).is_some_and(|(id, _)| *id == sub_id) {
+                    m.remove(&(par_pub, bid_task));
+                }
+                return;
+            }
             // varredura imediata para o snapshot refletir o que está aberto agora
             let g_v = Arc::clone(&g);
             let _ = tokio::task::spawn_blocking(move || g_v.varrer_atencao_sync()).await;
             for item in g.companion.sinais_desde(&bid_task, ultimo) {
-                if let Some(b) = enviar(&item) {
-                    if tx_stream.send(b).await.is_err() {
+                let g_f = Arc::clone(&g);
+                let bid_f = bid_task.clone();
+                let item_f = item.clone();
+                match tokio::task::spawn_blocking(move || {
+                    g_f.pode_entregar_sinal_para(par_pub, &bid_f, &item_f)
+                })
+                .await
+                {
+                    Ok(Ok(true)) => {
+                        if let Some(b) = enviar(&item) {
+                            if tx_stream.send(b).await.is_err() {
+                                vivo = false;
+                                break;
+                            }
+                            ultimo = ultimo.max(item.cursor);
+                        }
+                    }
+                    Ok(Ok(false)) => continue,
+                    Ok(Err(_)) | Err(_) => {
                         vivo = false;
                         break;
                     }
-                    ultimo = ultimo.max(item.cursor);
                 }
             }
             drop(g);
@@ -2581,21 +3030,51 @@ impl RedeGerente {
                         {
                             continue;
                         }
-                        if let Some(b) = enviar(&item) {
-                            if tx_stream.send(b).await.is_err() {
-                                break;
+                        let Some(g) = fraco.upgrade() else { break };
+                        let bid_f = bid_task.clone();
+                        let item_f = item.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            g.pode_entregar_sinal_para(par_pub, &bid_f, &item_f)
+                        })
+                        .await
+                        {
+                            Ok(Ok(true)) => {
+                                if let Some(b) = enviar(&item) {
+                                    if tx_stream.send(b).await.is_err() {
+                                        break;
+                                    }
+                                    ultimo = item.cursor;
+                                }
                             }
-                            ultimo = item.cursor;
+                            Ok(Ok(false)) => continue,
+                            Ok(Err(_)) | Err(_) => break,
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         let Some(g) = fraco.upgrade() else { break };
                         for item in g.companion.sinais_desde(&bid_task, ultimo) {
-                            if let Some(b) = enviar(&item) {
-                                if tx_stream.send(b).await.is_err() {
-                                    return;
+                            let g_f = Arc::clone(&g);
+                            let bid_f = bid_task.clone();
+                            let item_f = item.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                g_f.pode_entregar_sinal_para(par_pub, &bid_f, &item_f)
+                            })
+                            .await
+                            {
+                                Ok(Ok(true)) => {
+                                    if let Some(b) = enviar(&item) {
+                                        if tx_stream.send(b).await.is_err() {
+                                            vivo = false;
+                                            break;
+                                        }
+                                        ultimo = ultimo.max(item.cursor);
+                                    }
                                 }
-                                ultimo = ultimo.max(item.cursor);
+                                Ok(Ok(false)) => continue,
+                                Ok(Err(_)) | Err(_) => {
+                                    vivo = false;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -2618,11 +3097,53 @@ impl RedeGerente {
             .assinantes_atencao
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(chave, (sub_id, task.abort_handle()));
+            .insert(chave.clone(), (sub_id, task.abort_handle()));
         if let Some((_, h)) = antiga {
             h.abort();
         }
-        self.garantir_poller_atencao();
+        // M6: re-checa kill-switch e política imediatamente APÓS inserir no mapa de sessões, fechando
+        // a janela de corrida com `encerrar_sessoes_companion`.
+        let g_re = Arc::clone(self);
+        let bid_re = bancada_id.clone();
+        let recheck = tokio::task::spawn_blocking(move || g_re.ctx_companion(par_pub, &bid_re))
+            .await;
+        match recheck {
+            Ok(Ok(_)) => {
+                let _ = pronto_tx.send(());
+                self.garantir_poller_atencao();
+            }
+            Ok(Err(e)) => {
+                {
+                    let mut m = self
+                        .companion
+                        .assinantes_atencao
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if m.get(&chave).is_some_and(|(id, _)| *id == sub_id) {
+                        m.remove(&chave);
+                    }
+                }
+                task.abort();
+                if let Ok(b) = serde_json::to_vec(&MensagemControleRede::ErroControle {
+                    mensagem: e.texto(),
+                }) {
+                    let _ = tx_out.send(b).await;
+                }
+            }
+            Err(_) => {
+                {
+                    let mut m = self
+                        .companion
+                        .assinantes_atencao
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if m.get(&chave).is_some_and(|(id, _)| *id == sub_id) {
+                        m.remove(&chave);
+                    }
+                }
+                task.abort();
+            }
+        }
     }
 
     /// Kill-switch ligado: derruba na hora as assinaturas de streaming (`conversa_assinar`/`sinal_atencao_assinar`)
@@ -2696,9 +3217,101 @@ mod testes {
             "..", "../x", "a/../b", "/etc/passwd", "a\\b", "C:/x", "a:b", "x\0y", "a//b", "a/",
             ".git/config", "node_modules/x", "Target/debug", ".atelier-versoes/x", "COFRE.DB",
             "cofre.db-wal", "a/.atelier-quarentena", "arq.", "arq ",
+            "COFRE~1.DB", "ATELIE~1/x", "GIT~1", "sub/NODE_M~1/a.js",
         ] {
             assert!(normalizar_caminho_workspace(ruim).is_err(), "deveria recusar {ruim:?}");
         }
+    }
+
+    #[test]
+    fn n3_pins_p256_corrompido_falha_fechado_e_erro_escrita_propaga() {
+        let dir = std::env::temp_dir().join(format!("atelier-n3-pins-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let est = EstadoCompanion::novo(&dir);
+        let pk = [3u8; 32];
+        // Sem arquivo ainda: Ok(None)
+        assert_eq!(est.chave_p256_pinada(&pk).unwrap(), None);
+
+        // Arquivo corrompido: falha fechado (Err, nunca Ok(None) reabrindo TOFU!)
+        let arq = dir.join("companion_p256.json");
+        std::fs::write(&arq, b"{corrompido").unwrap();
+        assert!(est.chave_p256_pinada(&pk).is_err(), "JSON corrompido deve falhar fechado");
+        let mut ponto = [0x04u8; 65];
+        ponto[1..].fill(9);
+        assert!(est.fixar_chave_p256(&pk, &ponto).is_err(), "não pode sobrescrever arquivo corrompido");
+
+        // Remove arquivo corrompido → gravação normal funciona
+        std::fs::remove_file(&arq).unwrap();
+        assert_eq!(est.fixar_chave_p256(&pk, &ponto).unwrap(), true);
+        assert_eq!(est.fixar_chave_p256(&pk, &ponto).unwrap(), false);
+        assert_eq!(est.chave_p256_pinada(&pk).unwrap().as_deref(), Some(&ponto[..]));
+
+        // Falha de gravação (pasta pai é na verdade um arquivo regular) propaga erro, nunca mente true
+        let nao_dir = dir.join("arquivo_comum");
+        std::fs::write(&nao_dir, b"x").unwrap();
+        let est_ruim = EstadoCompanion::novo(&nao_dir);
+        assert!(est_ruim.fixar_chave_p256(&pk, &ponto).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn n4_dedupe_atomico_por_dispositivo_e_request_uuid() {
+        let est = EstadoCompanion::novo(&std::env::temp_dir());
+        let d1 = [1u8; 32];
+        let d2 = [2u8; 32];
+        assert_eq!(est.reservar_request_swarm(d1, "req-1"), ReservaSwarmResponder::Reservado);
+        // Mesmo dispositivo concorrente vê EmAndamento (nunca executa duas vezes)
+        assert_eq!(est.reservar_request_swarm(d1, "req-1"), ReservaSwarmResponder::EmAndamento);
+        // Outro dispositivo com mesmo request_uuid NÃO colide!
+        assert_eq!(est.reservar_request_swarm(d2, "req-1"), ReservaSwarmResponder::Reservado);
+        // Concluir com sucesso -> duplicata
+        est.concluir_request_swarm(d1, "req-1", true);
+        assert_eq!(est.reservar_request_swarm(d1, "req-1"), ReservaSwarmResponder::DuplicataConcluida);
+        // Falha libera a reserva para retry
+        est.concluir_request_swarm(d2, "req-1", false);
+        assert_eq!(est.reservar_request_swarm(d2, "req-1"), ReservaSwarmResponder::Reservado);
+    }
+
+    #[test]
+    fn n5_teto_entradas_por_dispositivo_nao_expulsa_outro_dispositivo() {
+        let est = EstadoCompanion::novo(&std::env::temp_dir());
+        let s_bom = SessaoWorkspace {
+            device_pub: [10u8; 32],
+            bancada_id: "b1".into(),
+            conversa_uuid: "c1".into(),
+            geracao: 1,
+        };
+        let s_barulhento = SessaoWorkspace {
+            device_pub: [20u8; 32],
+            bancada_id: "b1".into(),
+            conversa_uuid: "c1".into(),
+            geracao: 1,
+        };
+        let id_bom = est.criar_entrada(&s_bom, &["nota.txt".into()], false);
+        for i in 0..(MAX_ENTRADAS_OPACAS_POR_DISPOSITIVO + 200) {
+            let _ = est.criar_entrada(&s_barulhento, &[format!("f{i}.txt")], false);
+        }
+        assert!(
+            est.resolver_entrada(&id_bom, &s_bom).is_ok(),
+            "dispositivo barulhento jamais pode expulsar entradas de outro dispositivo"
+        );
+    }
+
+    #[test]
+    fn n2_sinal_rede_nao_vaza_detalhes_de_outros_dispositivos() {
+        let est = EstadoCompanion::novo(&std::env::temp_dir());
+        est.registrar_sinal_rede(&json!({
+            "acao": "rede",
+            "evento": "sinal_atencao",
+            "device_id": "pc-secreto-123",
+            "motivo": "fork detectado no dispositivo pc-secreto-123 da bancada confidencial",
+        }));
+        let sinais = est.sinais_desde("b1", 0);
+        assert_eq!(sinais.len(), 1);
+        assert!(!sinais[0].titulo.contains("pc-secreto-123"));
+        assert!(!sinais[0].titulo.contains("confidencial"));
+        assert_eq!(sinais[0].titulo, "Atenção na rede do Atelier");
     }
 
     #[test]

@@ -1017,6 +1017,12 @@ pub fn validar_politica_rpc(
                             "SHA-256 do comando não confere com o pedido de permissão pendente",
                         ));
                     }
+                    if ctx.chave_p256_pinada.is_some() && assinatura_permissao_v2.is_none() {
+                        return Err(NegacaoPoliticaRpc::nova(
+                            "assinatura_permissao_invalida",
+                            "este companion já possui chave P-256 fixada: assinatura_permissao_v2 é obrigatória (downgrade para v1 proibido)",
+                        ));
+                    }
                     if assinatura_permissao.is_none() && assinatura_permissao_v2.is_none() {
                         return Err(NegacaoPoliticaRpc::nova(
                             "assinatura_permissao_invalida",

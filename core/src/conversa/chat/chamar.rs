@@ -560,6 +560,125 @@ pub fn falar(bancada: &str, canal: i64, texto: &str, para: &[String], todos: boo
     Ok(id)
 }
 
+/// Caminho próprio e blindado para o Companion responder a pedidos de ajuda abertos no Swarm:
+/// - exige pedido de ajuda aberto no canal;
+/// - exige opt-in explícito (`conversas_companion_permitidas`) na conversa de **cada** agente que será acordado;
+/// - recusa explicitamente se o autor da ajuda estiver com `yolo = true` na conversa local;
+/// - grava a mensagem com autoria remota estruturada (`Autor::humano_companion_remoto`) e o chamado com
+///   `origem_remota = 1`, `autorizado_rpc = 1`, `licenca = 'pede'` e `licenca_teto = 'pede'` (nunca `None`/`yolo`).
+pub fn responder_ajuda_companion(
+    bancada: &str,
+    canal: i64,
+    texto: &str,
+    mandatario_local_device_id: &str,
+    conversas_companion_permitidas: &[String],
+    companion_device_id: &str,
+    companion_nome: &str,
+) -> Res<i64> {
+    let texto = texto.trim();
+    if texto.is_empty() {
+        return Err(Erro::Invalido("mensagem vazia".into()));
+    }
+    let (id, chamados) = banco::com(|c| {
+        let k = banco::aberto(c, canal)?;
+        let ajudas = banco::ajudas(c, canal)?;
+        if ajudas.is_empty() {
+            return Err(Erro::Invalido("não há pedido de ajuda aberto neste canal".into()));
+        }
+        let chat_local = sync::device_local(c)?.device_id;
+        let mand_local = if mandatario_local_device_id.trim().is_empty() {
+            chat_local.as_str()
+        } else {
+            mandatario_local_device_id
+        };
+        let mut chamados: Vec<(Agente, i64)> = vec![];
+        let mut vistos: HashSet<i64> = HashSet::new();
+        for (_, autor) in &ajudas {
+            if !vistos.insert(*autor) {
+                continue;
+            }
+            let a_raw = banco::agente(c, *autor)?;
+            let Some(conv_id) = a_raw.conversa else {
+                return Err(Erro::Invalido(
+                    "companion não pode acordar agente sem conversa local neste dispositivo".into(),
+                ));
+            };
+            let conn_b = tela::da_pasta(&a_raw.bancada)?;
+            let linha = conversas::ler(&conn_b, conv_id).map_err(|_| {
+                Erro::Invalido(format!("A conversa de {} foi apagada.", a_raw.endereco))
+            })?;
+            if linha.criada_em != a_raw.nascida {
+                return Err(Erro::Invalido(format!("A conversa de {} foi apagada.", a_raw.endereco)));
+            }
+            if linha.arquivada {
+                return Err(Erro::Invalido(format!(
+                    "\"{}\" está arquivada. Tire do arquivo para chamar.",
+                    banco::titulo(&linha)
+                )));
+            }
+            if !conversas::eh_mandatario_local(&linha, mand_local) {
+                return Err(Erro::Invalido(
+                    "este dispositivo não detém o Bastão da conversa que pediu ajuda".into(),
+                ));
+            }
+            if let Ok(raiz_id) = conversas::raiz_da_arvore(&conn_b, conv_id)
+                && raiz_id != conv_id
+                && let Ok(raiz) = conversas::ler(&conn_b, raiz_id)
+                && !conversas::eh_mandatario_local(&raiz, mand_local)
+            {
+                return Err(Erro::Invalido(
+                    "este dispositivo não detém o Bastão da conversa que pediu ajuda".into(),
+                ));
+            }
+            let conv_uuid = if !linha.uuid.is_empty() {
+                linha.uuid.clone()
+            } else {
+                c.query_row("SELECT conversa_uuid FROM agentes WHERE id = ?", [a_raw.id], |r| r.get(0))
+                    .unwrap_or_default()
+            };
+            if conv_uuid.is_empty() || !conversas_companion_permitidas.iter().any(|u| u == &conv_uuid) {
+                return Err(Erro::Invalido(
+                    "companion_sem_opt_in: esta conversa não habilitou resposta remota pelo companion".into(),
+                ));
+            }
+            if linha.yolo {
+                return Err(Erro::Invalido(
+                    "yolo_proibido: companion não pode acordar conversa em modo YOLO".into(),
+                ));
+            }
+            let a = chamavel(c, bancada, &a_raw.endereco)?;
+            chamados.push((a, linha.mandatario_geracao));
+        }
+        chamados.sort_by_key(|(a, _)| a.id);
+        let membros = banco::membros(c, canal)?;
+        let agentes_chamados: Vec<Agente> = chamados.iter().map(|(a, _)| a.clone()).collect();
+        conferir_publicavel(c, Some(&k), &membros, &[])?;
+
+        let autor_remoto = crate::sync::identidade::Autor::humano_companion_remoto(
+            companion_device_id,
+            companion_nome,
+        );
+        let autor_json = sync::json(&autor_remoto)?;
+        let id = banco::dizer_com_autor_json(c, canal, "fala", None, texto, &autor_json)?;
+        for (ajuda, _) in &ajudas {
+            c.execute("UPDATE mensagens SET resposta = ? WHERE id = ?", [id, *ajuda])?;
+        }
+        for (a, geracao) in &chamados {
+            banco::entrar(c, canal, a.id)?;
+            c.execute(
+                "INSERT INTO chamados (mensagem, agente, devolve, licenca, executor_device_id, executor_geracao, licenca_teto, origem_remota, autorizado_rpc)
+                 VALUES (?, ?, NULL, 'pede', ?, ?, 'pede', 1, 1)",
+                params![id, a.id, chat_local, geracao],
+            )?;
+        }
+        Ok((id, agentes_chamados))
+    })?;
+    tela::disse(canal, id);
+    chamar(&chamados);
+    cutucar(&[canal], true);
+    Ok(id)
+}
+
 /// O app fechou antes da resposta, e o Paulo chama de novo. `aviso`: a mensagem do canal que conta isso.
 pub fn de_novo(bancada: &str, canal: i64, aviso: i64) -> Res<()> {
     let (a, avisos) = banco::com(|c| {

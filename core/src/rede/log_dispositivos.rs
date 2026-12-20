@@ -1130,7 +1130,7 @@ fn aplicar_evento(
             // CRÍTICO 6: autor ciente de canais (o payload rotaciona ao menos um `canal:*`) que
             // revoga um `Par` precisa rotacionar TODOS os canais vigentes. Autores v0.5.3 (que não
             // conhecem canais) são aceitos por retrocompatibilidade; a lacuna é reparada depois
-            // pelo admin líder via `Rotacionar` (ver `escopos_canal_sem_envelope_vigente`).
+            // pelo admin líder via `Rotacionar` (ver `canais_sem_envelope_vigente`).
             if eh_alvo_par
                 && payload
                     .nova_chave_versao

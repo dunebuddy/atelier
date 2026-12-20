@@ -26,9 +26,53 @@ use uuid::Uuid;
 
 /// Extensões (minúsculas, sem ponto) tratadas como executáveis/scripts perigosos.
 pub const EXTENSOES_PERIGOSAS: &[&str] = &[
-    "exe", "bat", "cmd", "ps1", "com", "scr", "lnk", "sh", "msi", "vbs", "vbe", "js", "jse", "wsf",
-    "hta", "jar", "appimage", "desktop", "command", "reg", "dll", "so", "dylib", "pif", "cpl",
-    "msc", "bash", "zsh",
+    "exe",
+    "bat",
+    "cmd",
+    "ps1",
+    "psm1",
+    "com",
+    "scr",
+    "lnk",
+    "sh",
+    "msi",
+    "msix",
+    "appx",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "hta",
+    "jar",
+    "appimage",
+    "desktop",
+    "command",
+    "reg",
+    "dll",
+    "so",
+    "dylib",
+    "pif",
+    "cpl",
+    "msc",
+    "bash",
+    "zsh",
+    "py",
+    "pl",
+    "rb",
+    "php",
+    "scpt",
+    "applescript",
+    "workflow",
+    "url",
+    "inf",
+    "chm",
+    "iso",
+    "img",
+    "vhd",
+    "vhdx",
+    "docm",
+    "xlsm",
 ];
 
 /// Pasta (dentro de `pasta_atelier`) que guarda os bytes em quarentena.
@@ -363,9 +407,100 @@ pub struct PedidoAprovacaoQuarentena {
     pub conceder_executavel: bool,
 }
 
+fn eh_cross_device_ou_sem_hardlink(e: &std::io::Error) -> bool {
+    if matches!(
+        e.kind(),
+        std::io::ErrorKind::CrossesDevices | std::io::ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(18) {
+        // EXDEV
+        return true;
+    }
+    #[cfg(windows)]
+    if e.raw_os_error() == Some(17) {
+        // ERROR_NOT_SAME_DEVICE
+        return true;
+    }
+    false
+}
+
+/// Fallback sem sobrescrever para promoção quando `hard_link` não está disponível (cross-device / FS sem hard link):
+/// cria `destino` com `create_new(true)` (`O_EXCL`), copia os bytes verificando o SHA-256 e sincroniza.
+fn promover_por_copia_exclusiva(
+    origem: &Path,
+    destino: &Path,
+    destino_relativo: &str,
+    sha256_esperado: &str,
+    conceder_executavel: bool,
+) -> Result<(), String> {
+    let mut entrada =
+        File::open(origem).map_err(|e| format!("falha ao abrir arquivo temporário: {e}"))?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(if conceder_executavel { 0o755 } else { 0o644 });
+    }
+    let mut saida = match opts.open(destino) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(format!(
+                "já existe um arquivo em '{destino_relativo}'; aprovação recusada para não sobrescrever"
+            ));
+        }
+        Err(e) => return Err(format!("falha ao criar destino na bancada: {e}")),
+    };
+    let mut sha = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let res: Result<(), String> = (|| {
+        loop {
+            let n = entrada
+                .read(&mut buf)
+                .map_err(|e| format!("falha ao ler temporário: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            sha.update(&buf[..n]);
+            saida
+                .write_all(&buf[..n])
+                .map_err(|e| format!("falha ao gravar destino na bancada: {e}"))?;
+        }
+        let sha_final = hex(&sha.finalize());
+        if !sha_final.eq_ignore_ascii_case(sha256_esperado) {
+            return Err(format!(
+                "arquivo alterado durante a promoção (SHA-256 {sha_final} != {sha256_esperado}); aprovação recusada"
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let modo = if conceder_executavel { 0o755 } else { 0o644 };
+            saida
+                .set_permissions(fs::Permissions::from_mode(modo))
+                .map_err(|e| format!("falha ao aplicar permissão: {e}"))?;
+        }
+        #[cfg(not(unix))]
+        let _ = conceder_executavel;
+        saida
+            .sync_all()
+            .map_err(|e| format!("falha ao sincronizar destino na bancada: {e}"))
+    })();
+    if let Err(e) = res {
+        drop(saida);
+        let _ = fs::remove_file(destino);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Promove o arquivo retido para `destino_relativo` dentro da bancada, só se tudo o que o usuário
 /// viu (SHA-256, origem, destino) bater com o registro local **e** com os bytes em disco.
-/// Não sobrescreve arquivo existente. Aplica `0o644` (ou `0o755` só com `conceder_executavel`).
+/// Não sobrescreve arquivo existente (promoção atômica via `hard_link` + fallback `create_new`).
+/// Aplica `0o644` (ou `0o755` só com `conceder_executavel`).
 /// A atualização do estado no `sync_arquivos` é responsabilidade de quem chama.
 pub fn aprovar_e_promover_quarentena(
     raiz_quarentena: &Path,
@@ -390,12 +525,6 @@ pub fn aprovar_e_promover_quarentena(
     let destino_logico = resolver_caminho_seguro_na_bancada(pasta_bancada, &pedido.destino_relativo)
         .map_err(|e: Erro| format!("destino inseguro na bancada: {e}"))?;
     let destino = caminho_longo_disco(&destino_logico);
-    if fs::symlink_metadata(&destino).is_ok() {
-        return Err(format!(
-            "já existe um arquivo em '{}'; aprovação recusada para não sobrescrever",
-            pedido.destino_relativo
-        ));
-    }
     let pai = destino
         .parent()
         .ok_or_else(|| "destino sem pasta pai".to_string())?
@@ -421,9 +550,34 @@ pub fn aprovar_e_promover_quarentena(
             return Err(format!("falha ao aplicar permissão: {e}"));
         }
     }
-    if let Err(e) = fs::rename(&tmp, &destino) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("falha ao promover para a bancada: {e}"));
+    // Promoção atômica sem sobrescrever (evita corrida TOCTOU de `exists()` + `rename()`):
+    // `hard_link` falha atomicamente com `AlreadyExists` se o destino já existir.
+    match fs::hard_link(&tmp, &destino) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "já existe um arquivo em '{}'; aprovação recusada para não sobrescrever",
+                pedido.destino_relativo
+            ));
+        }
+        Err(e) if eh_cross_device_ou_sem_hardlink(&e) => {
+            let r = promover_por_copia_exclusiva(
+                &tmp,
+                &destino,
+                &pedido.destino_relativo,
+                &pedido.sha256_exibido,
+                pedido.conceder_executavel,
+            );
+            let _ = fs::remove_file(&tmp);
+            r?;
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("falha ao promover para a bancada: {e}"));
+        }
     }
     let _ = fs::remove_file(&qbin);
     Ok(destino_logico)

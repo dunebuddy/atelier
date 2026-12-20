@@ -4024,13 +4024,41 @@ fn aplicar_upsert_sync_arquivos(
         ),
     };
 
-    // 3b. Quarentena de terceiros (Fatia 4A): a procedência vem SEMPRE da autoria autenticada da op
-    //     (`op.autor`), nunca de campo do payload (que um par malicioso poderia forjar vazio).
+    // 3b. Quarentena de terceiros (Fatia 4A): a procedência vem da autoria autenticada da op
+    //     (`op.autor`), nunca confiando em campo vazio do payload para limpar procedência.
+    //     Se `op.autor.tipo` não for `"humano"` (ex.: `"agente"`), mas trouxer uma identidade de
+    //     dono/autor diferente de `dono_local` ou `origem_dono_id` de terceiro (ou o arquivo já
+    //     tiver origem de terceiro registrada), não deixamos escapar como `None`.
     //     Só nome/bit são avaliáveis aqui; a inspeção de conteúdo acontece na finalização do download.
-    let origem_op = crate::sync::quarentena::origem_dono_de_autor(&op.autor);
     let dono_local = crate::sync::quarentena::ler_dono_local(conn)?;
+    let origem_op = crate::sync::quarentena::origem_dono_de_autor(&op.autor).or_else(|| {
+        let payload_terceiro = campo_str(&op.payload, "origem_dono_id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && dono_local.as_deref().is_none_or(|l| l.trim() != *s))
+            .map(str::to_string);
+        let autor_id = {
+            let id = op.autor.id.trim();
+            if !id.is_empty() {
+                Some(id.to_string())
+            } else {
+                None
+            }
+        };
+        payload_terceiro.or(autor_id)
+    });
+    let eh_humano_proprio = op.autor.tipo.trim().eq_ignore_ascii_case("humano")
+        && origem_op
+            .as_deref()
+            .is_some_and(|o| dono_local.as_deref().is_some_and(|l| l.trim() == o.trim()));
+    let origem_efetiva = if eh_humano_proprio
+        || crate::sync::quarentena::eh_de_terceiro(origem_op.as_deref(), dono_local.as_deref())
+    {
+        origem_op.clone()
+    } else {
+        crate::sync::quarentena::ler_origem_arquivo(conn, uuid)?.or(origem_op.clone())
+    };
     let terceiro = crate::sync::quarentena::eh_de_terceiro(
-        origem_op.as_deref(),
+        origem_efetiva.as_deref(),
         dono_local.as_deref(),
     );
     let novo_estado_local = if apagado_em.is_none()
@@ -4084,11 +4112,15 @@ fn aplicar_upsert_sync_arquivos(
     )?;
 
     // Procedência persistida em `sync_meta` (sem migração): origem de outro dono fica registrada para a
-    // finalização do download; versão do próprio dono (ou op sem autoria humana) limpa a marca.
+    // finalização do download; apenas uma versão humana autenticada do próprio dono limpa a marca.
     if apagado_em.is_none() {
-        let a_registrar = origem_op
-            .as_deref()
-            .filter(|o| dono_local.as_deref().is_none_or(|l| l.trim() != o.trim()));
+        let a_registrar = if eh_humano_proprio {
+            None
+        } else {
+            origem_efetiva
+                .as_deref()
+                .filter(|o| dono_local.as_deref().is_none_or(|l| l.trim() != o.trim()))
+        };
         crate::sync::quarentena::registrar_origem_arquivo(conn, uuid, a_registrar)?;
     }
 

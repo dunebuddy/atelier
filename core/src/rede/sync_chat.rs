@@ -324,6 +324,8 @@ pub struct CtxChat {
     pub signing: SigningKey,
     pub par_pub: [u8; 32],
     pub par_device_id: String,
+    /// Canais pós-revogação por nó v0.5.3 sem nenhum envelope vigente ainda: envio recusado até rotacionar.
+    pub canais_sem_envelope_vigente: HashSet<String>,
 }
 
 impl CtxChat {
@@ -334,10 +336,28 @@ impl CtxChat {
         estado: EstadoConfianca,
         local_device_id: String,
         par_pub: [u8; 32],
+        canais_sem_envelope_vigente: HashSet<String>,
     ) -> ResRede<Self> {
         let par_device_id = exigir_par_ativo(&estado, &par_pub, "par do chat")?.device_id.clone();
         let signing = SigningKey::from_bytes(&anel.device_ed25519_priv);
-        Ok(Self { dono_id, anel, estado, local_device_id, signing, par_pub, par_device_id })
+        let canais_sem_envelope_vigente = canais_sem_envelope_vigente
+            .into_iter()
+            .map(|c| id_canal(&c).to_string())
+            .collect();
+        Ok(Self {
+            dono_id,
+            anel,
+            estado,
+            local_device_id,
+            signing,
+            par_pub,
+            par_device_id,
+            canais_sem_envelope_vigente,
+        })
+    }
+
+    pub fn canal_sem_envelope_vigente(&self, canal: &str) -> bool {
+        self.canais_sem_envelope_vigente.contains(id_canal(canal))
     }
 }
 
@@ -645,6 +665,7 @@ fn autores_do_payload_validos(payload_json: &str, dono_id: &str) -> Result<(), E
 }
 
 /// Abre e confere uma op recebida. Ver a documentação do módulo para as garantias.
+#[allow(clippy::too_many_arguments)]
 pub fn abrir_e_validar_op_chat_classificado(
     canal_uuid: &str,
     remetente_pub: &[u8; 32],
@@ -652,6 +673,7 @@ pub fn abrir_e_validar_op_chat_classificado(
     anel: &AnelChavesRede,
     estado: &EstadoConfianca,
     dono_id_esperado: &str,
+    local_device_id: &str,
     agora_ms: i64,
 ) -> DecisaoOpChat {
     macro_rules! fatal {
@@ -763,6 +785,18 @@ pub fn abrir_e_validar_op_chat_classificado(
     }
 
     // 5. o autor: o próprio remetente, ou um terceiro que ele retransmite
+    // Um par remoto jamais pode emitir (nem retransmitir) uma op fingindo ser este próprio dispositivo.
+    let local_pub = anel.device_ed25519_pub();
+    let spoof_local = (!local_device_id.trim().is_empty() && op.device_id == local_device_id)
+        || estado
+            .dispositivos
+            .get(&local_pub)
+            .is_some_and(|r| r.device_id == op.device_id);
+    if spoof_local {
+        return DecisaoOpChat::Abortar(ErroRede::NaoAutorizado(
+            "op de chat remota com device_id igual ao dispositivo local foi rejeitada".into(),
+        ));
+    }
     let escopo = escopo_canal(canal_id);
     let direto = op.device_id == reg_remetente.device_id;
     let reg_autor = if direto {
@@ -806,6 +840,7 @@ pub fn abrir_e_validar_op_chat_classificado(
 }
 
 /// Como [`abrir_e_validar_op_chat_classificado`], com o descarte virando erro.
+#[allow(clippy::too_many_arguments)]
 pub fn abrir_e_validar_op_chat(
     canal_uuid: &str,
     remetente_pub: &[u8; 32],
@@ -813,6 +848,7 @@ pub fn abrir_e_validar_op_chat(
     anel: &AnelChavesRede,
     estado: &EstadoConfianca,
     dono_id_esperado: &str,
+    local_device_id: &str,
     agora_ms: i64,
 ) -> ResRede<OpChatAberta> {
     match abrir_e_validar_op_chat_classificado(
@@ -822,6 +858,7 @@ pub fn abrir_e_validar_op_chat(
         anel,
         estado,
         dono_id_esperado,
+        local_device_id,
         agora_ms,
     ) {
         DecisaoOpChat::Valida(a) => Ok(*a),
@@ -904,6 +941,11 @@ pub fn ler_lote_chat_para_peer(
     desde_seq: i64,
 ) -> ResRede<(Option<LoteChat>, i64)> {
     let canal_id = validar_id_canal(canal_uuid)?;
+    if ctx.canal_sem_envelope_vigente(canal_id) {
+        return Err(ErroRede::Cripto(format!(
+            "canal '{canal_id}' sem envelope vigente após revogação legada; envio recusado até rotação"
+        )));
+    }
     let (versao, _) = ctx
         .anel
         .k_canal_vigente(canal_id)
@@ -1168,8 +1210,13 @@ pub fn tratar_watermarks_pedido(
     }
     g.registrar_pendencias(ctx.par_pub, &canal_id, pendentes);
     let ja_em_voo = g.em_voo_de(&ctx.par_pub, &canal_id).is_some();
-    // pedimos o dele só se temos o que mandar, não há lote em voo e não há pedido nosso em aberto
-    let reverso = (alvo > wm.ultimo_seq_enviado && !ja_em_voo && g.marcar_pedido(ctx.par_pub, &canal_id)).then_some(pedido);
+    // pedimos o dele só se temos o que mandar, o canal não está aguardando rotação pós-revogação,
+    // não há lote em voo e não há pedido nosso em aberto
+    let reverso = (!ctx.canal_sem_envelope_vigente(&canal_id)
+        && alvo > wm.ultimo_seq_enviado
+        && !ja_em_voo
+        && g.marcar_pedido(ctx.par_pub, &canal_id))
+    .then_some(pedido);
     Ok(RespostaChatWatermarks {
         resposta: MensagemP1::ChatWatermarksResposta {
             canal_uuid: canal_id.clone(),
@@ -1205,7 +1252,7 @@ pub fn tratar_watermarks_resposta(
             return Ok(None);
         }
     }
-    if ctx.anel.k_canal_vigente(&canal_id).is_none() {
+    if ctx.anel.k_canal_vigente(&canal_id).is_none() || ctx.canal_sem_envelope_vigente(&canal_id) {
         return Ok(None);
     }
     let acesso = travar(rt).acesso();
@@ -1302,6 +1349,7 @@ pub fn tratar_ops_lote(
             &ctx.anel,
             &ctx.estado,
             &ctx.dono_id,
+            &ctx.local_device_id,
             agora,
         ) {
             DecisaoOpChat::Valida(a) => abertas.push(*a),
@@ -1394,6 +1442,9 @@ pub fn tratar_ack(
         })
         .map_err(erro_banco)?;
     travar(rt).liberar_em_voo(&ctx.par_pub, &canal_id);
+    if ctx.canal_sem_envelope_vigente(&canal_id) {
+        return Ok(None);
+    }
     montar_e_reservar_lote(rt, ctx, &canal_id, ate_seq.max(0))
 }
 
@@ -1426,6 +1477,9 @@ pub fn coletar_lotes_push(
                 let mut v = Vec::new();
                 let mut novos = Vec::new();
                 for canal in canais_sincronizaveis(c, &ctx.anel, filtro_canal)? {
+                    if ctx.canal_sem_envelope_vigente(&canal) {
+                        continue;
+                    }
                     let wm = chat_sync::ler_watermark_chat(c, &par_device_id, &canal)?;
                     if conhecidos.contains(&canal) {
                         v.push((canal, wm.ultimo_seq_enviado));
@@ -1603,27 +1657,85 @@ pub fn executar_chat_chamar(amb: &AmbienteRpcChat<'_>, ped: &PedidoChatChamar<'_
         );
     }
 
-    // 5. o agente é o desta conversa desta bancada (não outro, nem de bancada privada)
-    let agente_ok = chat_banco::com_sem_sync(|c| {
-        Ok(c.query_row(
-            "SELECT bancada_id = ?2 AND conversa_uuid = ?3 FROM agentes WHERE uuid = ?1",
-            [ped.agente_uuid, ped.bancada_id, ped.conversa_uuid],
-            |r| r.get::<_, bool>(0),
-        )
-        .optional()?)
+    // 5. agente, canal e mensagem já existem no chat local (e o agente pertence a esta conversa/bancada)
+    //    Conferimos ANTES de gravar a reserva durável para que `nao_encontrado` transitório
+    //    (mensagem/canal ainda chegando pelo P1) permita retry com o mesmo `request_uuid`.
+    enum PreCondicaoChat {
+        Ok,
+        AgenteDivergente,
+        NaoEncontrado(String),
+    }
+    let pre = chat_banco::com_sem_sync(|c| {
+        let agente_ok: Option<bool> = c
+            .query_row(
+                "SELECT bancada_id = ?2 AND conversa_uuid = ?3 FROM agentes WHERE uuid = ?1",
+                [ped.agente_uuid, ped.bancada_id, ped.conversa_uuid],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?;
+        match agente_ok {
+            Some(true) => {}
+            Some(false) => return Ok(PreCondicaoChat::AgenteDivergente),
+            None => return Ok(PreCondicaoChat::NaoEncontrado(format!("agente {}", ped.agente_uuid))),
+        }
+        let canal_id: Option<i64> = c
+            .query_row("SELECT id FROM canais WHERE uuid = ?1", [ped.canal_uuid], |r| r.get(0))
+            .optional()?;
+        let Some(canal_id) = canal_id else {
+            return Ok(PreCondicaoChat::NaoEncontrado(format!("canal {}", ped.canal_uuid)));
+        };
+        let msg_existe: bool = c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM mensagens WHERE canal = ?1 AND uuid = ?2)",
+            rusqlite::params![canal_id, ped.mensagem_uuid],
+            |r| r.get(0),
+        )?;
+        if !msg_existe {
+            return Ok(PreCondicaoChat::NaoEncontrado(format!("mensagem {}", ped.mensagem_uuid)));
+        }
+        Ok(PreCondicaoChat::Ok)
     });
-    match agente_ok {
-        Ok(Some(true)) => {}
-        Ok(Some(false)) => return nega("agente_divergente", "o agente não pertence a esta conversa".into()),
-        Ok(None) => return nega("nao_encontrado", format!("agente {}", ped.agente_uuid)),
+    match pre {
+        Ok(PreCondicaoChat::Ok) => {}
+        Ok(PreCondicaoChat::AgenteDivergente) => {
+            return nega("agente_divergente", "o agente não pertence a esta conversa".into());
+        }
+        Ok(PreCondicaoChat::NaoEncontrado(oque)) => return nega("nao_encontrado", oque),
         Err(e) => return nega("erro_interno", e.to_string()),
     }
 
     // 6. reserva durável + auditoria local ANTES de executar: a mesma entrega nunca roda duas vezes
     match db::reservar_rpc_request(&conn, req, ped.conversa_uuid, linha.mandatario_geracao, amb.par_device_id, ACAO_CHAT_CHAMAR) {
         Ok(db::ReservaRpcRequest::Reservado) => {}
-        Ok(db::ReservaRpcRequest::Existente { status, .. }) => {
-            return resp_chat(req, status != "erro", None, (status == "erro").then(|| "a primeira tentativa falhou".to_string()), true);
+        Ok(db::ReservaRpcRequest::Existente { status, resposta_json }) => {
+            if status == "pendente" {
+                return resp_chat(
+                    req,
+                    false,
+                    Some("em_andamento"),
+                    Some("este chamado já está em andamento".into()),
+                    true,
+                );
+            }
+            if let Some(MensagemRpc::ChatChamarResp { ok, codigo, erro, .. }) = resposta_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<MensagemRpc>(s).ok())
+            {
+                return ChatChamarResp {
+                    request_uuid: req.to_string(),
+                    ok,
+                    codigo,
+                    erro,
+                    duplicata: true,
+                };
+            }
+            let concluido = status == "concluido";
+            return resp_chat(
+                req,
+                concluido,
+                (!concluido).then_some("erro_execucao"),
+                (!concluido).then(|| "a primeira tentativa falhou".to_string()),
+                true,
+            );
         }
         Ok(db::ReservaRpcRequest::Conflito) => {
             return nega("conflito_request_uuid", "request_uuid já foi usado em outra conversa ou ação".into());
@@ -1649,7 +1761,11 @@ pub fn executar_chat_chamar(amb: &AmbienteRpcChat<'_>, ped: &PedidoChatChamar<'_
     );
     let resp = match resultado {
         Ok(_) => resp_chat(req, true, None, None, false),
-        Err(Erro::NaoEncontrado(m)) => nega("nao_encontrado", m),
+        Err(Erro::NaoEncontrado(m)) => {
+            // Transitório: libera a reserva para o retry com o mesmo `request_uuid` conseguir rodar novamente.
+            let _ = conn.execute("DELETE FROM conversa_rpc_requests WHERE request_uuid = ?1", [req]);
+            return nega("nao_encontrado", m);
+        }
         Err(e) => nega("erro_execucao", e.to_string()),
     };
     if let Ok(json) = serde_json::to_string(&MensagemRpc::ChatChamarResp {
@@ -1678,10 +1794,10 @@ pub fn montar_snapshot_estado_rede(
         rede_ativa,
         controle_remoto_bloqueado,
         bancadas_privadas,
-        // o segundo campo é o "bloqueado" daquele par: o kill-switch local fecha o controle de saída
+        // o segundo campo é o bloqueio remoto daquele par (não o kill-switch local)
         pares_online: pares_online
             .into_iter()
-            .map(|(device_id, nome)| (device_id, (nome, controle_remoto_bloqueado)))
+            .map(|(device_id, nome)| (device_id, (nome, false)))
             .collect(),
         nomes_bancadas,
     }
@@ -1805,5 +1921,24 @@ mod testes {
         assert!(rx.try_recv().is_err());
         assert!(rt.resolver_chamada(&[1u8; 32], resp));
         assert!(rx.try_recv().unwrap().ok);
+    }
+
+    #[test]
+    fn montar_snapshot_estado_rede_nao_injeta_bloqueio_local_nos_pares() {
+        let pares = HashMap::from([
+            ("dev-b".to_string(), "Notebook B".to_string()),
+            ("dev-c".to_string(), "Desktop C".to_string()),
+        ]);
+        let snap = montar_snapshot_estado_rede(
+            true,
+            true,
+            HashSet::from(["banc-priv".to_string()]),
+            pares,
+            HashMap::from([("banc-pub".to_string(), "Pública".to_string())]),
+        );
+        assert!(snap.rede_ativa);
+        assert!(snap.controle_remoto_bloqueado);
+        assert_eq!(snap.pares_online.get("dev-b"), Some(&("Notebook B".to_string(), false)));
+        assert_eq!(snap.pares_online.get("dev-c"), Some(&("Desktop C".to_string(), false)));
     }
 }

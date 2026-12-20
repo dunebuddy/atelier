@@ -968,3 +968,91 @@ async fn kcanal_5b_par_suporta_sync_chat_v053_false_v054_true_inclusive_rebase_v
 fn hex(b: &[u8; 32]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
+
+// ---------- 6. Opus M4: recusar envio em `canais_sem_envelope_vigente` após revogação v0.5.3 ----------
+
+#[tokio::test]
+async fn kcanal_6_recusa_selar_e_enviar_chat_quando_canal_sem_envelope_vigente() {
+    use atelier_core::conversa::chat::banco as chat_banco;
+    use atelier_core::rede::sync_chat::{
+        CtxChat, EstadoSyncChatRuntime, coletar_lotes_push, ler_lote_chat_para_peer,
+        tratar_ack, tratar_watermarks_resposta,
+    };
+    use atelier_core::sync::identidade::DeviceLocal;
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    let mut a = novo_no("m4-a");
+    let b = novo_no("m4-b");
+    let criado = a
+        .g
+        .criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+        .await
+        .unwrap();
+    let dono = criado.dono_id.clone();
+    let b_pub = parear(&mut a, &b, PapelDispositivo::Par, "B").await;
+
+    let dev_a = DeviceLocal::carregar_ou_criar_em(a._tmp.path()).unwrap();
+    let conn = chat_banco::abrir_com_device(Path::new(":memory:"), &dev_a).unwrap();
+    chat_banco::transacao_local(&conn, |c| {
+        chat_banco::dizer(c, 1, "fala", None, "mensagem sob canal sem envelope vigente")?;
+        Ok(())
+    })
+    .unwrap();
+
+    let ka = anel(&a, &dono);
+    let st = estado(&a);
+
+    // Canal geral marcado em `canais_sem_envelope_vigente` (estado pós-revogação legada v0.5.3 sem rotação ainda)
+    let ctx_bloqueado = CtxChat::novo(
+        dono.clone(),
+        ka.clone(),
+        st.clone(),
+        dev_a.device_id.clone(),
+        b_pub,
+        HashSet::from([CANAL_GERAL_UUID.to_string()]),
+    )
+    .unwrap();
+    let err = ler_lote_chat_para_peer(&conn, &ctx_bloqueado, CANAL_GERAL_UUID, 0).unwrap_err();
+    assert!(
+        matches!(err, ErroRede::Cripto(_)),
+        "ler_lote_chat_para_peer deve recusar selar canal sem envelope vigente: {err:?}"
+    );
+
+    let rt = Mutex::new(EstadoSyncChatRuntime::novo());
+    rt.lock().unwrap().usar_conexao_isolada(conn);
+    assert!(
+        tratar_watermarks_resposta(&rt, &ctx_bloqueado, CANAL_GERAL_UUID, 0, false, "")
+            .unwrap()
+            .is_none(),
+        "tratar_watermarks_resposta não deve emitir lote em canal sem envelope vigente"
+    );
+    assert!(
+        tratar_ack(&rt, &ctx_bloqueado, CANAL_GERAL_UUID, 0)
+            .unwrap()
+            .is_none(),
+        "tratar_ack não deve emitir lote em canal sem envelope vigente"
+    );
+    let push = coletar_lotes_push(&rt, &ctx_bloqueado, Some(CANAL_GERAL_UUID)).unwrap();
+    assert!(
+        push.lotes.is_empty() && push.pedidos.is_empty(),
+        "coletar_lotes_push não deve emitir lote nem pedido para canal sem envelope vigente"
+    );
+
+    // Depois da rotação/reparo (fora de `canais_sem_envelope_vigente`), o envio volta a fluir normalmente.
+    let ctx_liberado = CtxChat::novo(
+        dono,
+        ka,
+        st,
+        dev_a.device_id,
+        b_pub,
+        HashSet::new(),
+    )
+    .unwrap();
+    let lote = tratar_watermarks_resposta(&rt, &ctx_liberado, CANAL_GERAL_UUID, 0, false, "")
+        .unwrap();
+    assert!(lote.is_some(), "após reparo/rotação o canal volta a enviar ops normalmente");
+
+    let _ = b.g.pausar_rede().await;
+    let _ = a.g.pausar_rede().await;
+}

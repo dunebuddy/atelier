@@ -7397,6 +7397,14 @@ impl RedeGerente {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .retain(|(p, _)| p != &par_pub);
+                self.pares_com_sync_chat
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&par_pub);
+                self.sync_chat
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .limpar_par(&par_pub);
             } else if canal == CanalTransporte::Carga {
                 let liberados = self
                     .fila_carga
@@ -8731,31 +8739,32 @@ impl RedeGerente {
             // Sync de chat por canal (`K_canal_vN`): o motor vive em `sync_chat.rs`. Quadro de entrada nunca é
             // barrado por `par_suporta_sync_chat`: quem o manda já falou de chat; só o que SAI exige o anúncio.
             MensagemP1::ChatWatermarksPedido { canal_uuid, encarnacao_id, .. } => {
-                let res = self
-                    .com_ctx_chat(par_pub, move |g, ctx| {
-                        sync_chat::tratar_watermarks_pedido(&g.sync_chat, ctx, &canal_uuid, &encarnacao_id)
-                    })
-                    .await;
-                match res {
-                    Ok(Some(r)) => {
-                        if let Ok(b) = serde_json::to_vec(&r.resposta) {
-                            let _ = tx_out.send(b).await;
-                        }
-                        if let Some(rev) = r.pedido_reverso
-                            && let MensagemP1::ChatWatermarksPedido { canal_uuid, .. } = &rev
-                        {
-                            let canal = canal_uuid.clone();
-                            if let Ok(b) = serde_json::to_vec(&rev)
-                                && tx_out.send(b).await.is_err()
-                            {
-                                self.liberar_chat_pedido(&par_pub, &canal);
+                // Desacoplado da conexão: `marcar_pedido` do pedido reverso e o envio precisam ser uma unidade
+                // cancel-safe caso a conexão seja substituída no meio (mesmo padrão de `a851db2`).
+                let g = Arc::clone(self);
+                let tx = tx_out.clone();
+                tokio::spawn(async move {
+                    let res = g
+                        .com_ctx_chat(par_pub, move |g, ctx| {
+                            sync_chat::tratar_watermarks_pedido(&g.sync_chat, ctx, &canal_uuid, &encarnacao_id)
+                        })
+                        .await;
+                    match res {
+                        Ok(Some(r)) => {
+                            if let Ok(b) = serde_json::to_vec(&r.resposta) {
+                                let _ = tx.send(b).await;
                             }
+                            if let Some(rev) = r.pedido_reverso {
+                                g.enviar_chat_watermarks_pedido(par_pub, &tx, rev).await;
+                            }
+                            false
                         }
-                        false
+                        Ok(None) => false,
+                        Err(e) => g.erro_chat_p1(&tx, e).await,
                     }
-                    Ok(None) => false,
-                    Err(e) => self.erro_chat_p1(tx_out, e).await,
-                }
+                })
+                .await
+                .unwrap_or(false)
             }
             MensagemP1::ChatWatermarksResposta {
                 canal_uuid,
@@ -8764,26 +8773,34 @@ impl RedeGerente {
                 encarnacao_id,
                 ..
             } => {
-                let res = self
-                    .com_ctx_chat(par_pub, move |g, ctx| {
-                        sync_chat::tratar_watermarks_resposta(
-                            &g.sync_chat,
-                            ctx,
-                            &canal_uuid,
-                            ultimo_seq_que_tenho_de_ti,
-                            canal_ausente,
-                            &encarnacao_id,
-                        )
-                    })
-                    .await;
-                match res {
-                    Ok(Some(Some(lote))) => {
-                        self.enviar_lote_chat(&par_pub, tx_out, lote).await;
-                        false
+                // Desacoplado da conexão: reservar o "em voo" (no `spawn_blocking`) e enviar o lote
+                // precisam ser uma unidade cancel-safe (ver `enviar_lote_chat_reservado`).
+                let g = Arc::clone(self);
+                let tx = tx_out.clone();
+                tokio::spawn(async move {
+                    let res = g
+                        .com_ctx_chat(par_pub, move |g, ctx| {
+                            sync_chat::tratar_watermarks_resposta(
+                                &g.sync_chat,
+                                ctx,
+                                &canal_uuid,
+                                ultimo_seq_que_tenho_de_ti,
+                                canal_ausente,
+                                &encarnacao_id,
+                            )
+                        })
+                        .await;
+                    match res {
+                        Ok(Some(Some(lote))) => {
+                            g.enviar_lote_chat_reservado(par_pub, &tx, lote).await;
+                            false
+                        }
+                        Ok(_) => false,
+                        Err(e) => g.erro_chat_p1(&tx, e).await,
                     }
-                    Ok(_) => false,
-                    Err(e) => self.erro_chat_p1(tx_out, e).await,
-                }
+                })
+                .await
+                .unwrap_or(false)
             }
             MensagemP1::ChatOpsLote {
                 canal_uuid,
@@ -8831,17 +8848,26 @@ impl RedeGerente {
                 }
             }
             MensagemP1::ChatAck { canal_uuid, ate_seq, .. } => {
-                let res = self
-                    .com_ctx_chat(par_pub, move |g, ctx| sync_chat::tratar_ack(&g.sync_chat, ctx, &canal_uuid, ate_seq))
-                    .await;
-                match res {
-                    Ok(Some(Some(lote))) => {
-                        self.enviar_lote_chat(&par_pub, tx_out, lote).await;
-                        false
+                // Desacoplado da conexão pelo mesmo motivo de `ChatWatermarksResposta`.
+                let g = Arc::clone(self);
+                let tx = tx_out.clone();
+                tokio::spawn(async move {
+                    let res = g
+                        .com_ctx_chat(par_pub, move |g, ctx| {
+                            sync_chat::tratar_ack(&g.sync_chat, ctx, &canal_uuid, ate_seq)
+                        })
+                        .await;
+                    match res {
+                        Ok(Some(Some(lote))) => {
+                            g.enviar_lote_chat_reservado(par_pub, &tx, lote).await;
+                            false
+                        }
+                        Ok(_) => false,
+                        Err(e) => g.erro_chat_p1(&tx, e).await,
                     }
-                    Ok(_) => false,
-                    Err(e) => self.erro_chat_p1(tx_out, e).await,
-                }
+                })
+                .await
+                .unwrap_or(false)
             }
         }
     }
@@ -8863,9 +8889,21 @@ impl RedeGerente {
         };
         let estado = cat.reconstruir_estado_atual()?;
         exigir_par_ativo_cofre(&cat, &estado, &anel.device_ed25519_pub(), &par_pub)?;
+        let canais_bloqueados: HashSet<String> =
+            canais_sem_envelope_vigente(&cat, &estado, &anel)?
+                .into_iter()
+                .collect();
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
             .map_err(|e| ErroRede::Io(e.to_string()))?;
-        CtxChat::novo(identidade.dono_id, anel, estado, dev.device_id, par_pub).map(Some)
+        CtxChat::novo(
+            identidade.dono_id,
+            anel,
+            estado,
+            dev.device_id,
+            par_pub,
+            canais_bloqueados,
+        )
+        .map(Some)
     }
 
     /// Roda `f` em `spawn_blocking` com o contexto do par. O banco do chat só é tocado lá dentro, sem
@@ -8902,17 +8940,67 @@ impl RedeGerente {
         derrubar
     }
 
-    /// Manda um lote de chat; se o canal caiu, libera o em voo para o próximo envio.
-    async fn enviar_lote_chat(&self, par_pub: &[u8; 32], tx_out: &mpsc::Sender<Vec<u8>>, lote: LoteChat) {
+    /// Envia um lote de chat cujo "em voo" já foi reservado e fecha a corrida com a troca de conexão,
+    /// no molde de [`Self::enviar_lote_p1_reservado`].
+    async fn enviar_lote_chat_reservado(
+        &self,
+        par_pub: [u8; 32],
+        tx_out: &mpsc::Sender<Vec<u8>>,
+        lote: LoteChat,
+    ) -> bool {
         let canal = lote.canal_uuid.clone();
-        if let Ok(bytes) = serde_json::to_vec(&MensagemP1::from(lote))
-            && tx_out.send(bytes).await.is_err()
-        {
+        let enviado = match serde_json::to_vec(&MensagemP1::from(lote)) {
+            Ok(bytes) => tx_out.send(bytes).await.is_ok(),
+            Err(_) => false,
+        };
+        if !enviado {
             self.sync_chat
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .liberar_em_voo(par_pub, &canal);
+                .liberar_em_voo(&par_pub, &canal);
+            return false;
         }
+        if self.canal_urgente_obsoleto(&par_pub, tx_out) {
+            self.sync_chat
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .liberar_em_voo(&par_pub, &canal);
+            self.notificar_chat_sujo(Some(&canal));
+            return false;
+        }
+        true
+    }
+
+    /// Envia um `ChatWatermarksPedido` já marcado em `watermarks_em_aberto`, liberando-o se o canal
+    /// falhar ou tiver se tornado obsoleto durante o `spawn_blocking`.
+    async fn enviar_chat_watermarks_pedido(
+        &self,
+        par_pub: [u8; 32],
+        tx_out: &mpsc::Sender<Vec<u8>>,
+        msg: MensagemP1,
+    ) -> bool {
+        let canal = match &msg {
+            MensagemP1::ChatWatermarksPedido { canal_uuid, .. } => Some(canal_uuid.clone()),
+            _ => None,
+        };
+        let enviado = match serde_json::to_vec(&msg) {
+            Ok(bytes) => tx_out.send(bytes).await.is_ok(),
+            Err(_) => false,
+        };
+        if !enviado {
+            if let Some(c) = canal {
+                self.liberar_chat_pedido(&par_pub, &c);
+            }
+            return false;
+        }
+        if self.canal_urgente_obsoleto(&par_pub, tx_out) {
+            if let Some(c) = canal {
+                self.liberar_chat_pedido(&par_pub, &c);
+                self.notificar_chat_sujo(Some(&c));
+            }
+            return false;
+        }
+        true
     }
 
     /// Pede ao par (e só a par v0.5.4+) o ponto em que ele está em cada canal de chat.
@@ -8935,15 +9023,8 @@ impl RedeGerente {
             return;
         };
         for msg in pedidos {
-            let canal = match &msg {
-                MensagemP1::ChatWatermarksPedido { canal_uuid, .. } => Some(canal_uuid.clone()),
-                _ => None,
-            };
-            if let Ok(bytes) = serde_json::to_vec(&msg)
-                && tx_out.send(bytes).await.is_err()
-                && let Some(c) = canal
-            {
-                self.liberar_chat_pedido(&par_pub, &c);
+            if !self.enviar_chat_watermarks_pedido(par_pub, tx_out, msg).await && tx_out.is_closed() {
+                break;
             }
         }
     }
@@ -9016,19 +9097,14 @@ impl RedeGerente {
                 continue;
             };
             for lote in push.lotes {
-                self.enviar_lote_chat(&par_pub, &tx, lote).await;
+                if !self.enviar_lote_chat_reservado(par_pub, &tx, lote).await && tx.is_closed() {
+                    break;
+                }
             }
             // canal novo: o par ainda não provou ter a chave, então só se apresenta com o pedido de watermarks
             for msg in push.pedidos {
-                let canal = match &msg {
-                    MensagemP1::ChatWatermarksPedido { canal_uuid, .. } => Some(canal_uuid.clone()),
-                    _ => None,
-                };
-                if let Ok(bytes) = serde_json::to_vec(&msg)
-                    && tx.send(bytes).await.is_err()
-                    && let Some(c) = canal
-                {
-                    self.liberar_chat_pedido(&par_pub, &c);
+                if !self.enviar_chat_watermarks_pedido(par_pub, &tx, msg).await && tx.is_closed() {
+                    break;
                 }
             }
         }
@@ -9128,10 +9204,13 @@ impl RedeGerente {
 
     /// O que o chat precisa saber da rede agora. Chamado de qualquer thread: não toca o banco do chat.
     fn snapshot_estado_rede_chat(&self) -> crate::conversa::chat::dominio::EstadoRedeChatSnapshot {
-        let (rede_ativa, bloqueado, ocultas, bancadas_cfg, selecao) = {
+        // Rede "pausada" mantém o isolamento de bancadas privadas ativo, evitando misturar
+        // membros privados em canais sincronizados enquanto a rede está temporariamente pausada.
+        let (rede_ativa, rede_online, bloqueado, ocultas, bancadas_cfg, selecao) = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
             let r = &cfg.preferencias.rede;
             (
+                matches!(r.estado.as_str(), "ativa" | "pausada"),
                 r.estado == "ativa",
                 r.controle_remoto_bloqueado,
                 r.bancadas_ocultas.clone(),
@@ -9154,12 +9233,14 @@ impl RedeGerente {
         let mut nomes_bancadas = HashMap::new();
         let mut pares_online = HashMap::new();
         if rede_ativa {
-            let online: Vec<[u8; 32]> = {
+            let online: Vec<[u8; 32]> = if rede_online {
                 let mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
                 mapa.iter()
                     .filter(|(_, l)| l.iter().any(|c| c.canal == CanalTransporte::Urgente && !c.somente_renovacao))
                     .map(|(pk, _)| *pk)
                     .collect()
+            } else {
+                Vec::new()
             };
             let caminho_cat = self.caminho_catalogo();
             if caminho_cat.exists()
@@ -9223,11 +9304,14 @@ impl RedeGerente {
     }
 
     /// Acha o `Par` ativo `device_id` e a geração do Bastão que a conversa tem aqui.
+    /// Se a bancada não está clonada nesta máquina (Selective Sync — agente `situacao: "remota"`),
+    /// usa o `executor_geracao` gravado no chamado (0 por padrão) para permitir enviar o RPC ao `Par` executor.
     fn resolver_executor_chat_sync(
         &self,
         executor_device_id: &str,
         bancada_id: &str,
         conversa_uuid: &str,
+        chamado_uuid: &str,
     ) -> ResRede<([u8; 32], u64)> {
         let cat = CatalogoDono::abrir(&self.caminho_catalogo())?;
         let estado = cat.reconstruir_estado_atual()?;
@@ -9243,9 +9327,25 @@ impl RedeGerente {
             .ok_or_else(|| {
                 ErroRede::NaoAutorizado("o executor do chamado não é um Par ativo desta rede".into())
             })?;
-        let caminho = self.localizar_caminho_bancada_por_id(bancada_id).ok_or_else(|| {
-            ErroRede::Invalido(format!("bancada '{bancada_id}' não está sincronizada neste computador"))
-        })?;
+        let Some(caminho) = self.localizar_caminho_bancada_por_id(bancada_id) else {
+            let acesso = self
+                .sync_chat
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .acesso();
+            let geracao = acesso
+                .com(|c| {
+                    Ok(c.query_row(
+                        "SELECT executor_geracao FROM chamados WHERE uuid = ?1",
+                        [chamado_uuid],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?
+                    .unwrap_or(0))
+                })
+                .unwrap_or(0);
+            return Ok((par_pub, geracao.max(0) as u64));
+        };
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
             .map_err(|e| ErroRede::Io(e.to_string()))?;
         let conn = crate::db::abrir_conexao_sync(&bancada::banco_da(&caminho), &dev)
@@ -9270,15 +9370,17 @@ impl RedeGerente {
         pedido: crate::conversa::chat::dominio::PedidoChamadoRemoto,
     ) -> ResRede<ChatChamarResp> {
         let g = Arc::clone(self);
-        let (executor, bid, conv) = (
+        let (executor, bid, conv, chamado) = (
             pedido.executor_device_id.clone(),
             pedido.bancada_id.clone(),
             pedido.conversa_uuid.clone(),
+            pedido.chamado_uuid.clone(),
         );
-        let (par_pub, geracao) =
-            tokio::task::spawn_blocking(move || g.resolver_executor_chat_sync(&executor, &bid, &conv))
-                .await
-                .map_err(|e| ErroRede::Io(format!("falha ao resolver o executor do chamado: {e}")))??;
+        let (par_pub, geracao) = tokio::task::spawn_blocking(move || {
+            g.resolver_executor_chat_sync(&executor, &bid, &conv, &chamado)
+        })
+        .await
+        .map_err(|e| ErroRede::Io(format!("falha ao resolver o executor do chamado: {e}")))??;
         if !self.par_suporta_sync_chat(&par_pub) {
             return Err(ErroRede::Invalido(
                 "o computador do agente ainda não entende o chat entre computadores (v0.5.3)".into(),
@@ -19349,5 +19451,75 @@ mod testes {
         assert!(!no.enderecos_ouvintes().is_empty());
 
         no.pausar_rede().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn snapshot_estado_rede_chat_mantem_privacidade_quando_pausada() {
+        let tmp = PastaTemp::nova("snap-pausada");
+        let chaveiro = Arc::new(ChaveiroMemoria::novo());
+        let cfg = Arc::new(RwLock::new(Config::default()));
+        {
+            let mut c = cfg.write().unwrap();
+            c.preferencias.rede.bancadas_ocultas.push("banc-privada".into());
+            c.preferencias.rede.controle_remoto_bloqueado = true;
+        }
+        let (tx, _rx) = broadcast::channel(64);
+        let no = Arc::new(
+            RedeGerente::novo(tmp.0.clone(), chaveiro, cfg, tx).com_loopback_teste(true),
+        );
+        no.criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+            .await
+            .unwrap();
+
+        let snap_ativa = no.snapshot_estado_rede_chat();
+        assert!(snap_ativa.rede_ativa);
+        assert!(snap_ativa.controle_remoto_bloqueado);
+        assert!(snap_ativa.bancadas_privadas.contains("banc-privada"));
+
+        no.pausar_rede().await.unwrap();
+        let snap_pausada = no.snapshot_estado_rede_chat();
+        assert!(
+            snap_pausada.rede_ativa,
+            "rede pausada deve manter o isolamento de bancadas privadas ativo no chat"
+        );
+        assert!(snap_pausada.bancadas_privadas.contains("banc-privada"));
+        assert!(snap_pausada.pares_online.is_empty(), "rede pausada não lista pares online");
+    }
+
+    #[tokio::test]
+    async fn enviar_lote_chat_reservado_e_pedido_liberam_estado_quando_canal_obsoleto() {
+        let tmp = PastaTemp::nova("chat-obsoleto");
+        let chaveiro = Arc::new(ChaveiroMemoria::novo());
+        let cfg = Arc::new(RwLock::new(Config::default()));
+        let (tx_tela, _rx_tela) = broadcast::channel(64);
+        let no = Arc::new(
+            RedeGerente::novo(tmp.0.clone(), chaveiro, cfg, tx_tela).com_loopback_teste(true),
+        );
+        let par_pub = [7u8; 32];
+        let (tx_obsoleto, mut rx_obsoleto) = mpsc::channel::<Vec<u8>>(8);
+        let lote = LoteChat {
+            canal_uuid: CANAL_GERAL_UUID.to_string(),
+            chave_versao: 1,
+            seq_inicio: 1,
+            seq_fim: 3,
+            mais_disponiveis: false,
+            ops: Vec::new(),
+        };
+        // Sem conexão urgente vigente registrada com `tx_obsoleto`: o canal é obsoleto.
+        let ok_lote = no.enviar_lote_chat_reservado(par_pub, &tx_obsoleto, lote).await;
+        assert!(!ok_lote, "lote enviado em canal obsoleto deve retornar false");
+        assert!(rx_obsoleto.try_recv().is_ok());
+
+        let pedido = MensagemP1::ChatWatermarksPedido {
+            canal_uuid: CANAL_GERAL_UUID.to_string(),
+            meu_max_seq_local: 1,
+            meu_ultimo_hlc: String::new(),
+            poda_epoca: 1,
+            poda_cutoff_hlc: String::new(),
+            encarnacao_id: "enc".into(),
+        };
+        let ok_ped = no.enviar_chat_watermarks_pedido(par_pub, &tx_obsoleto, pedido).await;
+        assert!(!ok_ped, "pedido enviado em canal obsoleto deve retornar false");
+        assert!(rx_obsoleto.try_recv().is_ok());
     }
 }

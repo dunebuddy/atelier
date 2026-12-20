@@ -53,13 +53,15 @@ fn sha_hex(dados: &[u8]) -> String {
 #[test]
 fn lista_de_extensoes_perigosas_cobre_o_contrato() {
     for e in [
-        "exe", "bat", "cmd", "ps1", "com", "scr", "lnk", "sh", "msi", "vbs", "vbe", "js", "jse",
-        "wsf", "hta", "jar", "appimage", "desktop", "command", "reg", "dll", "so", "dylib", "pif",
-        "cpl", "msc", "bash", "zsh",
+        "exe", "bat", "cmd", "ps1", "psm1", "com", "scr", "lnk", "sh", "msi", "msix", "appx",
+        "vbs", "vbe", "js", "jse", "wsf", "hta", "jar", "appimage", "desktop", "command", "reg",
+        "dll", "so", "dylib", "pif", "cpl", "msc", "bash", "zsh", "py", "pl", "rb", "php",
+        "scpt", "applescript", "workflow", "url", "inf", "chm", "iso", "img", "vhd", "vhdx",
+        "docm", "xlsm",
     ] {
         assert!(EXTENSOES_PERIGOSAS.contains(&e), "faltou .{e}");
     }
-    assert_eq!(EXTENSOES_PERIGOSAS.len(), 28);
+    assert_eq!(EXTENSOES_PERIGOSAS.len(), 47);
 }
 
 #[test]
@@ -739,4 +741,136 @@ fn versao_do_proprio_dono_limpa_a_procedencia_de_terceiro() {
     );
     c.aplicar_manifesto(uuid, "itens/proj/a.md", b"v2", false, DONO_PAULO, Some((h1, "dev-remoto".into())));
     assert_eq!(arquivos::buscar_por_uuid(&c.conn, uuid).unwrap().unwrap().origem_dono_id, None);
+}
+
+#[test]
+fn aplicador_autor_nao_humano_nao_escapa_da_quarentena_nem_limpa_origem() {
+    let mut c = Cenario::novo(Some(DONO_PAULO));
+    let uuid = "c0000000-0000-4000-8000-00000000000b";
+    let dados = b"#!/usr/bin/env python3\nprint('oi')\n";
+    let chunks = vec![ChunkInfo {
+        indice: 0,
+        blake3: blake3::hash(dados).to_hex().to_string(),
+        tamanho: dados.len() as u32,
+    }];
+    c.seq += 1;
+    let hlc1 = Hlc {
+        wall_ms: agora_ms() + c.seq * 10,
+        logical: 0,
+        device_id: "dev-remoto".into(),
+    }
+    .to_string();
+    // Op com `autor.tipo = "agente"` e id diferente de `dono_local`: não escapa como `None`!
+    let op_agente = SyncOp {
+        seq: c.seq as i64,
+        op_id: format!("op-q-{}", Uuid::new_v4()),
+        device_id: "dev-remoto".into(),
+        hlc: hlc1.clone(),
+        tabela: "sync_arquivos".into(),
+        entidade_uuid: uuid.into(),
+        objeto_tag: vec![],
+        tipo_op: "upsert".into(),
+        contexto_causal: json!({}),
+        payload: json!({
+            "arquivo_uuid": uuid,
+            "caminho_relativo": "itens/proj/script.py",
+            "tamanho_bytes": dados.len(),
+            "sha256_total": sha_hex(dados),
+            "chunks": chunks,
+            "executavel": false,
+            "device_id": "dev-remoto",
+        }),
+        autor: Autor {
+            tipo: "agente".into(),
+            id: "agente-terceiro".into(),
+            handle: "@bot".into(),
+            tag: "1111".into(),
+        },
+        assinatura: None,
+        origem: "remoto".into(),
+        criado_em: db::agora(),
+    };
+    aplicar_op_remota_com_opcoes(
+        &c.conn,
+        &op_agente,
+        &c.dev,
+        agora_ms() + 60_000,
+        Some(&c.pasta_bancada),
+        &OpcoesAplicacao::default(),
+        None,
+    )
+    .unwrap();
+    let arq = arquivos::buscar_por_uuid(&c.conn, uuid).unwrap().unwrap();
+    assert_eq!(arq.estado_local, "quarentena", "extensão .py de autor agente terceiro deve ir para quarentena");
+    assert_eq!(arq.origem_dono_id.as_deref(), Some("agente-terceiro"));
+
+    // Op subsequente com `autor.tipo = "agente"` e `id = ""` não limpa a procedência de terceiro!
+    c.seq += 1;
+    let hlc2 = Hlc {
+        wall_ms: agora_ms() + c.seq * 10,
+        logical: 0,
+        device_id: "dev-remoto".into(),
+    }
+    .to_string();
+    let op_agente_vazio = SyncOp {
+        seq: c.seq as i64,
+        op_id: format!("op-q-{}", Uuid::new_v4()),
+        device_id: "dev-remoto".into(),
+        hlc: hlc2,
+        tabela: "sync_arquivos".into(),
+        entidade_uuid: uuid.into(),
+        objeto_tag: vec![],
+        tipo_op: "upsert".into(),
+        contexto_causal: json!({ "hlc_anterior": hlc1, "device_anterior": "dev-remoto" }),
+        payload: json!({
+            "arquivo_uuid": uuid,
+            "caminho_relativo": "itens/proj/script.py",
+            "tamanho_bytes": dados.len(),
+            "sha256_total": sha_hex(dados),
+            "chunks": chunks,
+            "executavel": false,
+            "device_id": "dev-remoto",
+        }),
+        autor: Autor {
+            tipo: "agente".into(),
+            id: String::new(),
+            handle: "@bot".into(),
+            tag: "1111".into(),
+        },
+        assinatura: None,
+        origem: "remoto".into(),
+        criado_em: db::agora(),
+    };
+    aplicar_op_remota_com_opcoes(
+        &c.conn,
+        &op_agente_vazio,
+        &c.dev,
+        agora_ms() + 60_000,
+        Some(&c.pasta_bancada),
+        &OpcoesAplicacao::default(),
+        None,
+    )
+    .unwrap();
+    let arq2 = arquivos::buscar_por_uuid(&c.conn, uuid).unwrap().unwrap();
+    assert_eq!(arq2.estado_local, "quarentena");
+    assert_eq!(arq2.origem_dono_id.as_deref(), Some("agente-terceiro"));
+}
+
+#[test]
+fn aprovar_promocao_atomica_nao_deixa_tmp_quando_destino_existe() {
+    let c = cenario_aprovacao();
+    std::fs::create_dir_all(c.bancada.join("itens/proj")).unwrap();
+    let alvo = c.bancada.join("itens/proj/rodar.sh");
+    std::fs::write(&alvo, b"arquivo ja existente do usuario").unwrap();
+
+    let err = aprovar(&c, &c.pedido).unwrap_err();
+    assert!(err.contains("sobrescrever"), "{err}");
+    assert_eq!(std::fs::read(&alvo).unwrap(), b"arquivo ja existente do usuario");
+    assert!(caminho_qbin(&c.raiz, &c.pedido.arquivo_uuid).exists(), "qbin preservado");
+    let extras: Vec<_> = std::fs::read_dir(c.bancada.join("itens/proj"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".atelier-quarentena-"))
+        .collect();
+    assert!(extras.is_empty(), "nenhum .tmp pode sobrar na bancada: {extras:?}");
 }

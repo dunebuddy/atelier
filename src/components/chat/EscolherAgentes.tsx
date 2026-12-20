@@ -29,7 +29,7 @@ export function EscolherAgentes({ agentes, marcados, mudar }: { agentes: Agente[
               {daqui.map((a) => (
                 <label key={a.id}>
                   <input type="checkbox" checked={marcados.includes(a.id)} onChange={(e) => mudar(e.target.checked ? [...marcados, a.id] : marcados.filter((x) => x !== a.id))} />
-                  <Selo agente={a.agente} tamanho={18} /> <b>{nomes.nome(a.id)}</b>{a.papel && <span>{a.titulo}</span>}{!conectado(a) && <SituacaoDoAgente situacao={a.situacao} />}
+                  <Selo agente={a.agente} tamanho={18} /> <b>{nomes.nome(a.id)}</b>{a.papel && <span>{a.titulo}</span>}{!conectado(a) && <SituacaoDoAgente situacao={a.situacao} executor_nome={a.executor_nome} executor_online={a.executor_online} />}
                 </label>
               ))}
             </fieldset>

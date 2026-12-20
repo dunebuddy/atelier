@@ -1,13 +1,13 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, AtSign, Users } from "lucide-react";
+import { ArrowRight, AtSign, CircleAlert, Users } from "lucide-react";
 import { falhou, guardar, ler as lerGuardado } from "../../ui";
 import { registrarEnvioDitado } from "../../ditadoAlvo";
 import { SituacaoDoAgente } from "./SituacaoDoAgente";
-import { apiChat, useChat, useNomes } from "./estado";
+import { apiChat, ErroDoChat, useChat, useNomes } from "./estado";
 import { ler, mesmoNome, procurar, rotuloPara, type Duvida } from "./nomes";
 import { Quem } from "./Quem";
 import { QuemAcorda } from "./QuemAcorda";
-import { chamavel, conectado, type Agente, type Canal } from "./tipos";
+import { chamavel, conectado, type Agente, type CandidatoEnderecoAmbiguo, type Canal } from "./tipos";
 
 const TODOS = "todos";
 type Opcao = Agente | typeof TODOS;
@@ -32,6 +32,8 @@ export function Escrever({ canal, membros }: { canal: Canal; membros: Agente[] }
   /** o @ ambíguo que a lista está perguntando */
   const [perguntando, setPerguntando] = useState<number | null>(null);
   const [indo, setIndo] = useState(false);
+  /** o núcleo recusou o envio: o endereço serve para mais de um agente, e ele diz quais */
+  const [candidatos, setCandidatos] = useState<CandidatoEnderecoAmbiguo[] | null>(null);
   /** chamar, ou não, quem responde sem ser citado; null: o de sempre */
   const [padraoSim, setPadraoSim] = useState<boolean | null>(null);
 
@@ -80,7 +82,18 @@ export function Escrever({ canal, membros }: { canal: Canal; membros: Agente[] }
   const escrever = (t: string, pos: number, mais: Record<string, string> = {}) => {
     // um nome que saiu do texto deixa de ser de quem foi escolhido
     setRascunho({ texto: t, escolhidos: Object.fromEntries(Object.entries({ ...escolhidos, ...mais }).filter(([r]) => t.includes(`@${r}`))) });
-    setCursor(pos); setSel(null); setSemLista(false); setPerguntando(null);
+    setCursor(pos); setSel(null); setSemLista(false); setPerguntando(null); setCandidatos(null);
+  };
+  /** troca `@<base>` (escrito, ou o nome escolhido na lista) pelo endereço canônico, sem mexer no resto */
+  const desambiguar = (c: CandidatoEnderecoAmbiguo) => {
+    const base = c.endereco.replace(/-[0-9a-f]+$/i, "");
+    const escapar = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const rotulos = Object.keys(escolhidos).filter((r) => escolhidos[r] === base);
+    const alvo = new RegExp(`@(?:${[...rotulos.map(escapar).sort((a, b) => b.length - a.length), escapar(base)].join("|")})(?![\\p{L}\\p{N}_/-])`, "gu");
+    const novo = texto.replace(alvo, () => `@${c.endereco}`);
+    setRascunho({ texto: novo, escolhidos: Object.fromEntries(Object.entries(escolhidos).filter(([r]) => novo.includes(`@${r}`))) });
+    setCandidatos(null);
+    por.current = cursor + (novo.length - texto.length);
   };
   const citar = (o: Opcao) => {
     const { inicio, fim } = aberta!;
@@ -103,7 +116,8 @@ export function Escrever({ canal, membros }: { canal: Canal; membros: Agente[] }
     const chamadosAgora = sugeridoAgora ? [padrao] : daqui.filter((a) => !resposta.includes(a)).filter((a) => lidoAgora.citados.includes(a.id) || (lidoAgora.todos && conectado(a)));
     setIndo(true);
     apiChat.falar(canal.id, lidoAgora.texto.trim(), chamadosAgora.map((a) => a.id), { todos: lidoAgora.todos })
-      .then(() => { setRascunho((r) => (r === rascunho || textoForcado !== undefined ? VAZIO : r)); setPadraoSim(null); }, falhou)
+      .then(() => { setRascunho((r) => (r === rascunho || textoForcado !== undefined ? VAZIO : r)); setPadraoSim(null); setCandidatos(null); },
+        (e) => (e instanceof ErroDoChat && e.candidatos.length ? setCandidatos(e.candidatos) : falhou(e)))
       .finally(() => setIndo(false));
   };
   const mandarRef = useRef(mandar);
@@ -122,6 +136,15 @@ export function Escrever({ canal, membros }: { canal: Canal; membros: Agente[] }
       <QuemAcorda resposta={resposta} chamados={chamados} todos={lido.todos} deFora={canal.especie === "canal" && lido.todos ? daqui.filter((a) => !conectado(a) && !lido.citados.includes(a.id)).length : 0} duvidas={lido.duvidas} escolher={escolher}
         sugerido={sugerido} tirarSugestao={() => { setPadraoSim(false); caixa.current?.focus(); }}
         oferta={!citou && !sugerido ? padrao : null} chamar={() => { setPadraoSim(true); caixa.current?.focus(); }} />
+      {candidatos && (
+        <div className="ch-desambiguar" role="group" aria-label="Qual agente?">
+          <span><CircleAlert size={13} /> Este endereço serve para mais de um:</span>
+          {candidatos.map((c) => (
+            <button key={c.endereco} onMouseDown={(e) => e.preventDefault()} onClick={() => desambiguar(c)} title={[c.bancada, c.papel].filter(Boolean).join(" · ") || undefined}>@{c.endereco} · {c.nome}</button>
+          ))}
+          <button className="ch-fecha" onClick={() => setCandidatos(null)} aria-label="Dispensar">×</button>
+        </div>
+      )}
       <div className="cv-compositor">
         {opcoes.length > 0 && (
           <div className="cv-sugestoes ch-nomes" role="listbox" aria-label="Quem chamar" ref={lista}>
@@ -129,7 +152,7 @@ export function Escrever({ canal, membros }: { canal: Canal; membros: Agente[] }
             {opcoes.map((o, k) => (
               <button key={o === TODOS ? o : o.id} role="option" aria-selected={k === atual} className={k === atual ? "atual" : ""} title={o === TODOS ? undefined : o.titulo} onMouseDown={(e) => { e.preventDefault(); citar(o); }}>
                 {o === TODOS ? <><Users size={16} /> <b>todos</b> <em>chama os {daqui.filter(conectado).length} conectados</em></>
-                  : <><Quem id={o.id} />{o.papel && <small>{o.titulo}</small>} <em><SituacaoDoAgente situacao={o.situacao} /></em></>}
+                  : <><Quem id={o.id} />{o.papel && <small>{o.titulo}</small>} <em><SituacaoDoAgente situacao={o.situacao} executor_nome={o.executor_nome} executor_online={o.executor_online} /></em></>}
               </button>
             ))}
           </div>

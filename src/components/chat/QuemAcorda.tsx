@@ -40,6 +40,13 @@ export function QuemAcorda({ resposta, chamados, todos, deFora, duvidas, sugerid
       ) : !resposta.length && duvidas.every((d) => !d.opcoes.length) && (
         <><BellOff size={13} /> <span>{todos ? "Ninguém conectado para chamar." : "Fica como aviso: ninguém trabalha agora."}</span></>
       )}
+      {chamados.filter((a) => a.executor_nome).map((a) => (
+        <span key={`r${a.id}`} className={`ch-remoto${a.executor_online === false || a.controle_remoto_bloqueado ? " aviso" : ""}`}>
+          {a.executor_online === false ? `${nomes.nome(a.id)} em ${a.executor_nome} (offline — não acorda agora)`
+            : a.controle_remoto_bloqueado ? `controle remoto bloqueado em ${a.executor_nome}`
+              : a.executor_online ? `${nomes.nome(a.id)} chama em ${a.executor_nome} (modo pede/planeja)` : null}
+        </span>
+      ))}
       {todos && deFora > 0 && <span>{deFora === 1 ? "1 fechado fica de fora" : `${deFora} fechados ficam de fora`}. Para acordar um, cite pelo nome.</span>}
       {oferta && <button onClick={chamar}>Chamar <Quem id={oferta.id} tamanho={14} />{oferta.situacao === "fechada" && " (fechada)"}</button>}
     </div>

@@ -1236,7 +1236,7 @@ pub fn listar(conn: &Connection, item: Option<i64>, arvore: bool, arquivadas: bo
     let mut st = conn.prepare(&format!(
         "SELECT {}, i.codigo, i.titulo, (SELECT COUNT(*) FROM conversa_eventos e WHERE e.conversa_id = c.id AND e.tipo = 'usuario'), \
          (SELECT COUNT(*) FROM conversa_eventos e WHERE e.conversa_id = c.id AND e.tipo IN ('pergunta', 'mcp_login') \
-         AND json_extract(e.dados, '$.ignorada') IS NOT 1 AND CASE e.tipo \
+         AND json_extract(e.dados, '$.ignorada') IS NOT 1 AND json_extract(e.dados, '$.dispensada') IS NOT 1 AND CASE e.tipo \
          WHEN 'pergunta' THEN json_extract(e.dados, '$.resposta') IS NULL \
          ELSE json_extract(e.dados, '$.estado') IN ({login}) AND NOT EXISTS (SELECT 1 FROM conversa_eventos d \
            WHERE d.conversa_id = c.id AND d.seq > e.seq AND d.tipo = 'mcp_login' \

@@ -12,7 +12,7 @@ const MANUAL: &str = include_str!("componentes.md");
 const INSTRUCOES: &str = "Ferramentas da conversa do atelier em que você está (o chat que o Paulo vê). `plano`: a lista de \
 tarefas ao lado do chat. `mostrar`: desenha componentes ricos no chat (gráficos, tabelas, formulários, cartões) a partir de \
 um programa OpenUI Lang; use para números, comparações, passo a passo e formulários, sem esperar o pedido; leia `como_mostrar` uma vez antes do primeiro uso. `perguntar`: pergunta com opções (várias de uma vez em `perguntas`); o chat desenha na ordem em que chega, então escreva o contexto antes de chamar (nunca depois) e encerre o turno ao retornar; a resposta \
-chega como a próxima mensagem. `conversas`, `ler_conversa`, `buscar_conversas`: as outras conversas da árvore do workspace. `modelos`, `despachar`, `tarefas`, `parar_tarefa`, `entregar_tarefa`: só no modo Orquestrar, para passar \
+chega como a próxima mensagem. `dispensar_pergunta`: recolhe uma pergunta sua ainda aberta que a mensagem do Paulo já respondeu ou tornou irrelevante (só depois de uma nova mensagem dele). `conversas`, `ler_conversa`, `buscar_conversas`: as outras conversas da árvore do workspace. `modelos`, `despachar`, `tarefas`, `parar_tarefa`, `entregar_tarefa`: só no modo Orquestrar, para passar \
 tarefas a outros modelos; `esperando`, também só nele, mostra ao Paulo o que você aguarda de fora. `chat`, `falar`: o Swarm — os outros agentes do atelier, cada um na conversa dele.";
 
 fn ferramentas() -> Value {
@@ -72,6 +72,15 @@ fn ferramentas() -> Value {
                     "opcional": { "type": "boolean", "description": "ele pode enviar sem responder esta" }
                 }, "required": ["pergunta"] } }
             } }
+        },
+        {
+            "name": "dispensar_pergunta",
+            "description": "Recolhe uma pergunta sua ainda aberta que a mensagem do Paulo já respondeu ou tornou irrelevante: ela fica no chat, recolhida e com o motivo, e deixa de contar como pendência. O atelier lista as perguntas abertas (#N) numa nota junto da mensagem dele. Só vale depois de uma nova mensagem do Paulo; se a pergunta ainda está de pé (assunto paralelo), NÃO use.",
+            "inputSchema": { "type": "object", "properties": {
+                "conversa": conversa,
+                "evento": { "type": "integer", "description": "o número (#N) do evento da pergunta, como veio na nota do atelier" },
+                "motivo": { "type": "string", "description": "curto, até ~80 caracteres: \"Respondida no chat\" ou \"Superada\" (padrão: Superada)" }
+            }, "required": ["evento"] }
         },
         {
             "name": "conversas",

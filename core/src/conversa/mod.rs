@@ -2137,7 +2137,10 @@ impl Ator {
                     cada evento na ordem exata em que ele chega: escreva o contexto de que o Paulo precisa para decidir antes da chamada de \
                     `perguntar` (no mesmo passo, antes de chamar a ferramenta — nunca depois do retorno, senão o cartão da pergunta aparece \
                     em cima da explicação); a pergunta tem de se entender sozinha. Retorna na hora; a resposta dele chega como a próxima \
-                    mensagem. Depois que `perguntar` retornar, encerre o turno sem escrever mais texto abaixo do cartão.\n\
+                    mensagem. Depois que `perguntar` retornar, encerre o turno sem escrever mais texto abaixo do cartão. \
+                    `dispensar_pergunta`: recolhe uma pergunta sua ainda aberta que a mensagem do Paulo já respondeu ou tornou \
+                    irrelevante (o atelier lista as abertas numa nota); só vale depois de uma nova mensagem dele. Se a pergunta ainda \
+                    está de pé (assunto paralelo), não mexa nela.\n\
                     \x20 - `conversas`, `ler_conversa`, `buscar_conversas`: as outras conversas da árvore deste workspace (documento pai, \
                     filhos, irmãos). Consulte quando o Paulo citar algo que foi conversado antes.\n\
                     \x20 - Swarm (`chat`, `falar`): os outros agentes do atelier, cada um com o próprio trabalho. O endereço é bancada/número.\n\
@@ -2693,6 +2696,8 @@ impl Ator {
         if self.filha() {
             self.tarefa_comecou();
         }
+        // o índice da mensagem do Paulo no fio: só dela sai a nota das perguntas abertas
+        let mut i_usuario: Option<usize> = None;
         if let Some(t) = &retorno {
             self.corrente = None;
             self.novo_evento(if t.is_array() { json!({ "tipo": "retorno", "tarefas": t }) } else { t.clone() });
@@ -2721,7 +2726,7 @@ impl Ator {
             if self.filha() {
                 ev["orquestrador"] = json!(true);
             }
-            self.novo_evento(ev);
+            i_usuario = Some(self.novo_evento(ev));
             if self.q(|q| q.linha.titulo.is_empty()) {
                 let fonte = texto.lines().next().filter(|l| !l.trim().is_empty())
                     .or_else(|| referencias.first().and_then(|r| r.texto.as_deref().and_then(|s| s.lines().next()).or(r.nome.as_deref())))
@@ -2835,6 +2840,10 @@ impl Ator {
             self.precisa_historico = false;
         }
         if let Some(n) = self.nota.take_if(|_| !cru) {
+            corpo = format!("{n}\n\n{corpo}");
+        }
+        // vai só ao agente, junto do prompt: o balão do Paulo no chat continua com o que ele escreveu
+        if let Some(n) = i_usuario.filter(|_| !cru).and_then(|i| self.q(|q| pendencias::nota_de_perguntas_abertas(&q.eventos, i))) {
             corpo = format!("{n}\n\n{corpo}");
         }
         let mut blocos = vec![json!({ "type": "text", "text": corpo })];
@@ -3414,6 +3423,7 @@ impl Ator {
                 self.mandar(json!({ "op": "fim", "motivo": "pergunta" }));
                 Ok(json!("Pergunta mostrada ao Paulo. Encerre o turno agora: a resposta dele chega como a próxima mensagem."))
             }
+            "dispensar_pergunta" => self.dispensar_pergunta(a),
             "chat" | "falar" => self.no_chat(nome, a),
             "esperando" => self.esperando(a),
             outro => Err(format!("ferramenta desconhecida: {outro}")),
@@ -4550,6 +4560,150 @@ mod testes_perguntas {
             resposta_ao_agente(&s, &json!({ "respostas": ["Sim", "hoje", ""], "observacoes": "   " })),
             "Respostas às perguntas:\n- Sigo? Sim\n- Quando: hoje\n- Obs.: (sem resposta)"
         );
+    }
+}
+
+#[cfg(test)]
+mod testes_perguntas_dispensadas {
+    use super::*;
+
+    fn pergunta(texto: &str) -> Value {
+        json!({ "tipo": "pergunta", "agente": "claude", "spec": { "pergunta": texto, "opcoes": ["Sim", "Não"] }, "resposta": null })
+    }
+    fn paulo(texto: &str) -> Value {
+        json!({ "tipo": "usuario", "texto": texto })
+    }
+
+    /// Um ator com os eventos já no quadro e no banco, sem agente por trás.
+    fn ator_com(eventos: Vec<Value>) -> (Ator, i64, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("atelier-dispensar-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        db::migrar(&conn).unwrap();
+        let cid = banco::criar(&conn, None, "claude", None, "Dispensar", &json!({})).unwrap();
+        for (i, e) in eventos.iter().enumerate() {
+            banco::gravar_evento(&conn, cid, i, e).unwrap();
+        }
+        let linha = banco::ler(&conn, cid).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let pendencias = pendencias::calcular(&eventos, |_, _| false, &[], &Value::Null);
+        let viva = Arc::new(Viva {
+            bancada: dir.to_string_lossy().into_owned(),
+            cmd: tx,
+            saida: broadcast::channel(16).0,
+            quadro: Mutex::new(Quadro {
+                linha, eventos, trabalhando: false, iniciando: false, fila: vec![], proximo_id: 1, fila_passou: 0,
+                sugestao: None, equipe: vec![], pendencias, saude: None,
+            }),
+            assinantes_remotos: Arc::new(AtomicUsize::new(0)),
+        });
+        (Ator::novo(viva, conn, dir.to_string_lossy().into_owned(), cid, None), cid, dir)
+    }
+
+    fn contagem_na_lista(ator: &Ator, cid: i64) -> i64 {
+        let l = banco::listar(&ator.conn, None, true, false).unwrap();
+        l.iter().find(|c| c["id"] == cid).unwrap()["pendencias"].as_i64().unwrap()
+    }
+
+    #[test]
+    fn dispensar_depois_de_fala_do_paulo_grava_e_sai_das_contagens() {
+        let (mut ator, cid, dir) = ator_com(vec![pergunta("Sobe a versão?"), paulo("pode subir sim"), json!({ "tipo": "texto", "texto": "ok" })]);
+        assert_eq!(contagem_na_lista(&ator, cid), 1);
+        assert_eq!(ativas_do(&ator), 1);
+
+        let r = ator.ferramenta("dispensar_pergunta", &json!({ "evento": 0, "motivo": "Respondida no chat" }));
+        assert!(r.is_ok(), "{r:?}");
+        let e = ator.q(|q| q.eventos[0].clone());
+        assert_eq!(e["dispensada"], true);
+        assert_eq!(e["dispensada_motivo"], "Respondida no chat");
+        assert_eq!(e["ignorada"], true);
+        assert!(e["resposta"].is_null(), "dispensar não responde");
+        assert_eq!(ativas_do(&ator), 0, "sai das pendências da conversa");
+        assert_eq!(contagem_na_lista(&ator, cid), 0, "sai da contagem da lista lateral, já gravada");
+        assert!(ator.q(|q| q.pendencias.is_empty()), "dispensada nem consta da lista de pendências");
+
+        // só `dispensada` (sem `ignorada`) já basta, no cálculo e no SQL
+        let so_dispensada = [json!({ "tipo": "pergunta", "resposta": null, "dispensada": true })];
+        assert!(pendencias::calcular(&so_dispensada, |_, _| false, &[], &Value::Null).is_empty());
+        banco::gravar_evento(&ator.conn, cid, 0, &so_dispensada[0]).unwrap();
+        assert_eq!(contagem_na_lista(&ator, cid), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn ativas_do(ator: &Ator) -> usize {
+        ator.q(|q| pendencias::ativas(&pendencias::calcular(&q.eventos, |_, _| false, &[], &Value::Null)))
+    }
+
+    #[test]
+    fn dispensar_sem_fala_posterior_do_paulo_e_recusado() {
+        let (mut ator, cid, dir) = ator_com(vec![paulo("antes"), pergunta("Sobe a versão?"), json!({ "tipo": "texto", "texto": "..." })]);
+        let erro = ator.ferramenta("dispensar_pergunta", &json!({ "evento": 1 })).unwrap_err();
+        assert_eq!(erro, "Só é possível dispensar uma pergunta após uma nova mensagem do Paulo.");
+        assert!(ator.q(|q| q.eventos[1]["dispensada"].is_null()));
+        assert_eq!(contagem_na_lista(&ator, cid), 1);
+        // a mensagem que o orquestrador manda a uma tarefa não é do Paulo
+        ator.q(|q| q.eventos.push(json!({ "tipo": "usuario", "texto": "x", "orquestrador": true })));
+        assert!(ator.ferramenta("dispensar_pergunta", &json!({ "evento": 1 })).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dispensar_recusa_o_que_nao_e_pergunta_aberta() {
+        let mut respondida = pergunta("Já?");
+        respondida["resposta"] = json!("Sim");
+        let mut ja = pergunta("De novo?");
+        ja["dispensada"] = json!(true);
+        let mut ignorada = pergunta("Ignorada?");
+        ignorada["ignorada"] = json!(true);
+        let (mut ator, _, dir) = ator_com(vec![
+            json!({ "tipo": "texto", "texto": "oi" }), respondida, ja, ignorada, paulo("fala"),
+        ]);
+        for (i, parte) in [(0, "não é uma pergunta"), (1, "já foi respondida"), (2, "já foi dispensada"), (3, "ignorada"), (99, "não há evento")] {
+            let e = ator.ferramenta("dispensar_pergunta", &json!({ "evento": i })).unwrap_err();
+            assert!(e.contains(parte), "evento {i}: {e}");
+        }
+        assert!(ator.ferramenta("dispensar_pergunta", &json!({})).is_err(), "`evento` é obrigatório");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn o_motivo_e_curto_e_o_padrao_e_superada() {
+        assert_eq!(motivo_de(&json!({})), "Superada");
+        assert_eq!(motivo_de(&json!({ "motivo": "   " })), "Superada");
+        assert_eq!(motivo_de(&json!({ "motivo": "x".repeat(200) })).chars().count(), 80);
+        assert_eq!(motivo_de(&json!({ "motivo": "Respondida  no\nchat" })), "Respondida no chat");
+    }
+    fn motivo_de(a: &Value) -> String {
+        let (mut ator, _, dir) = ator_com(vec![pergunta("?"), paulo("x")]);
+        ator.ferramenta("dispensar_pergunta", &json!({ "evento": 0, "motivo": a["motivo"] })).unwrap();
+        let m = ator.q(|q| q.eventos[0]["dispensada_motivo"].as_str().unwrap().to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+        m
+    }
+
+    #[test]
+    fn a_nota_das_perguntas_abertas_so_aparece_quando_ha_uma() {
+        let mut respondida = pergunta("Respondida?");
+        respondida["resposta"] = json!("Sim");
+        let mut dispensada = pergunta("Dispensada?");
+        dispensada["dispensada"] = json!(true);
+        let eventos = vec![
+            pergunta("Quer subir a versão para a 0.6.1 e já publicar?"), respondida, dispensada, paulo("outra coisa"), pergunta("Depois da mensagem"),
+        ];
+        let nota = pendencias::nota_de_perguntas_abertas(&eventos, 3).expect("a 0 está aberta");
+        assert!(nota.contains("#0 \"Quer subir a versão para a 0.6.1 e já publicar?\""), "{nota}");
+        assert!(nota.contains("dispensar_pergunta(evento: N"), "{nota}");
+        assert!(!nota.contains("#1") && !nota.contains("#2"), "respondida e dispensada ficam de fora: {nota}");
+        assert!(!nota.contains("#4"), "só as de antes da mensagem: {nota}");
+        // só as respondidas/dispensadas, ou nenhuma pergunta: sem nota
+        assert!(pendencias::nota_de_perguntas_abertas(&eventos[1..3], 3).is_none());
+        assert!(pendencias::nota_de_perguntas_abertas(&[paulo("oi")], 1).is_none());
+        // várias: todas listadas; as ignoradas pelo Paulo não
+        let mut ign = pergunta("Ignorada");
+        ign["ignorada"] = json!(true);
+        let eventos = vec![pergunta("A?"), ign, pergunta("B?"), paulo("x")];
+        let nota = pendencias::nota_de_perguntas_abertas(&eventos, 3).unwrap();
+        assert!(nota.contains("#0 \"A?\"; #2 \"B?\"") && !nota.contains("#1"), "{nota}");
     }
 }
 

@@ -26,6 +26,10 @@ pub(super) fn calcular(eventos: &[Value], aberto: impl Fn(&str, usize) -> bool, 
     let mut l: Vec<Value> = eventos.iter().enumerate()
         .filter_map(|(i, e)| {
             let tipo = e["tipo"].as_str().filter(|t| matches!(*t, "pergunta" | "formulario" | "permissao" | "mcp_login"))?;
+            // recolhida pelo agente (respondida no chat ou superada): nem aparece na lista
+            if e["dispensada"] == true {
+                return None;
+            }
             let espera = match tipo {
                 "mcp_login" => login_espera(eventos, i),
                 _ => e["resposta"].is_null() && (tipo == "pergunta" || aberto(tipo, i)),
@@ -51,7 +55,92 @@ pub(super) fn ativas(l: &[Value]) -> usize {
     l.iter().filter(|p| p["ignorada"] != true).count()
 }
 
+/// A pergunta ainda espera o Paulo: sem resposta, e nem ele (`ignorada`) nem o agente (`dispensada`) a tiraram do caminho.
+fn pergunta_aberta(e: &Value) -> bool {
+    e["tipo"] == "pergunta" && e["resposta"].is_null() && e["ignorada"] != true && e["dispensada"] != true
+}
+
+/// Uma linha com o que a pergunta diz (a primeira, se são várias), para o agente reconhecê-la.
+fn resumo_da_pergunta(e: &Value) -> String {
+    let spec = &e["spec"];
+    let texto = spec["pergunta"].as_str()
+        .or_else(|| spec["perguntas"][0]["pergunta"].as_str().or_else(|| spec["perguntas"][0].as_str()))
+        .unwrap_or("");
+    let texto = texto.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut linha: String = texto.chars().take(70).collect();
+    if texto.chars().count() > 70 {
+        linha.push('…');
+    }
+    let mais = spec["perguntas"].as_array().map_or(0, |l| l.len().saturating_sub(1));
+    if mais > 0 { format!("{linha} (+{mais})") } else { linha }
+}
+
+/// A nota discreta que vai ao agente junto da mensagem do Paulo (`i_msg` é o índice dela): as perguntas ainda abertas
+/// antes dela, e como recolher as que ela já respondeu ou tornou irrelevantes. Sem nenhuma aberta, nada.
+pub(super) fn nota_de_perguntas_abertas(eventos: &[Value], i_msg: usize) -> Option<String> {
+    let abertas: Vec<String> = eventos.iter().enumerate().take(i_msg)
+        .filter(|(_, e)| pergunta_aberta(e))
+        .map(|(i, e)| format!("#{i} \"{}\"", resumo_da_pergunta(e)))
+        .collect();
+    (!abertas.is_empty()).then(|| format!(
+        "[atelier] Pergunta(s) ainda aberta(s) antes desta mensagem: {}. Se a mensagem do Paulo já respondeu ou tornou alguma \
+         irrelevante, recolha-a com dispensar_pergunta(evento: N, motivo: \"Respondida no chat\" ou \"Superada\"). Se ainda \
+         estiver de pé (assunto paralelo), NÃO mexa nela.",
+        abertas.join("; ")
+    ))
+}
+
+/// Pode dispensar este evento? Tem de ser uma pergunta ainda aberta, e o Paulo precisa ter falado depois dela (o agente
+/// não recolhe uma pergunta sozinho, só por causa de algo que o Paulo disse).
+pub(super) fn validar_dispensa(eventos: &[Value], evento: usize) -> Result<(), String> {
+    let e = eventos.get(evento).ok_or_else(|| format!("não há evento {evento} nesta conversa."))?;
+    if e["tipo"] != "pergunta" {
+        return Err(format!("o evento {evento} não é uma pergunta."));
+    }
+    if !e["resposta"].is_null() {
+        return Err(format!("a pergunta {evento} já foi respondida."));
+    }
+    if e["dispensada"] == true {
+        return Err(format!("a pergunta {evento} já foi dispensada."));
+    }
+    if e["ignorada"] == true {
+        return Err(format!("a pergunta {evento} já foi ignorada pelo Paulo."));
+    }
+    // mensagem dele de verdade: as que o orquestrador manda a uma tarefa não valem
+    if !eventos[evento + 1..].iter().any(|d| d["tipo"] == "usuario" && d["orquestrador"] != true) {
+        return Err("Só é possível dispensar uma pergunta após uma nova mensagem do Paulo.".into());
+    }
+    Ok(())
+}
+
+/// O motivo que fica no cartão: curto, e "Superada" se não vier nenhum.
+fn motivo_da_dispensa(a: &Value) -> String {
+    let m: String = a["motivo"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
+    if m.is_empty() { "Superada".into() } else { m }
+}
+
 impl Ator {
+    /// A ferramenta `dispensar_pergunta`: o agente recolhe a pergunta que a fala do Paulo já respondeu ou superou. Fica no
+    /// chat, recolhida, e sai da contagem (como a ignorada, mas por decisão do agente).
+    pub(super) fn dispensar_pergunta(&mut self, a: &Value) -> Result<Value, String> {
+        let evento = a["evento"].as_u64().ok_or("informe `evento`: o número da pergunta (o #N que veio na nota do atelier)")? as usize;
+        self.q(|q| validar_dispensa(&q.eventos, evento))?;
+        let motivo = motivo_da_dispensa(a);
+        let m = motivo.clone();
+        // `ignorada` junto: quem só conhece a ignorada (contagem da lista, aba, sync de versão antiga) também a tira do caminho
+        self.mudar_evento(evento, |e| {
+            e["dispensada"] = json!(true);
+            e["dispensada_motivo"] = json!(m);
+            e["ignorada"] = json!(true);
+        });
+        self.ver_pendencias();
+        self.gravar();
+        if self.q(|q| ativas(&q.pendencias)) == 0 {
+            self.avisar(if self.q(|q| q.trabalhando) || self.equipe_ativa() { "trabalhando" } else { "parado" });
+        }
+        Ok(json!(format!("Pergunta {evento} recolhida ({motivo}). Siga com a mensagem do Paulo.")))
+    }
+
     /// Recalcula, e conta à tela se mudou.
     pub(super) fn ver_pendencias(&mut self) {
         let (formularios, permissoes) = (&self.formularios, &self.permissoes);

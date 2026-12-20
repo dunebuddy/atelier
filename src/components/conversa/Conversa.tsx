@@ -16,7 +16,7 @@ import {
 import { Popover, usePopover } from "../Popover";
 import { verImagem, type ImagemVista } from "../VerImagem";
 import { McpLogin, type EvMcpLogin } from "./McpLogin";
-import { Formulario, Pergunta } from "./Formulario";
+import { Formulario, Pergunta, PerguntaRecolhida } from "./Formulario";
 import { Copiar } from "./componentes/Copiar";
 import { BANCADA_DA_JANELA } from "../../janela";
 import { useVisivel, VisivelContext } from "../../visivel";
@@ -111,6 +111,9 @@ export interface Ev {
   modo?: string; mensagem?: string; esquema?: unknown; url?: string;
   /** você tirou da contagem sem responder */
   ignorada?: boolean;
+  /** a pergunta que o agente recolheu porque a mensagem do Paulo a respondeu ou a superou */
+  dispensada?: boolean;
+  dispensada_motivo?: string;
   /** pedido para sair do modo Planejar: o plano que o agente fez */
   plano?: string;
   opcoes?: { id: string; nome: string; tipo: string }[];
@@ -2158,7 +2161,7 @@ const EventoDoBloco = memo(function EventoDoBloco({ e, i, mandar, yolo, doChat, 
     case "mcp_login": return <Pendente evento={i} ignorada={!!e.ignorada}><McpLogin e={e as EvMcpLogin} i={i} mandar={mandar} reiniciar={() => reiniciarSessao(mandar, false)} /></Pendente>;
     case "pensamento": return <Pensamento e={e} />;
     case "componente": return <Componente e={e} i={i} mandar={mandar} />;
-    case "pergunta": return <Pendente evento={i} ignorada={!!e.ignorada && e.resposta == null}>{e.canal != null ? <AjudaNoCanal e={e} conversa={conversa} /> : <Pergunta e={e} i={i} mandar={mandar} />}</Pendente>;
+    case "pergunta": if (e.dispensada && e.resposta == null) return <PerguntaRecolhida e={e} />; return <Pendente evento={i} ignorada={!!e.ignorada && e.resposta == null}>{e.canal != null ? <AjudaNoCanal e={e} conversa={conversa} /> : <Pergunta e={e} i={i} mandar={mandar} />}</Pendente>;
     case "permissao": return <Pendente evento={i} ignorada={!!e.ignorada && e.resposta == null}><Permissao e={e} i={i} mandar={mandar} yolo={yolo} ehRemota={ehRemota} /></Pendente>;
     case "aviso": return <AvisoDoFio e={e} mandar={mandar} ocupado={false} />;
     default: return null;

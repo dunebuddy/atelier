@@ -4,7 +4,8 @@
 //   request_user_input do Codex, o ask_user do Antigravity) e os pedidos dos servidores MCP deles. O esquema é o do
 //   MCP: texto, número, sim/não, escolha (enum/oneOf) e escolha múltipla (array). A resposta volta como `accept`
 //   (com os valores), `decline` (recusou) ou `cancel`.
-import { Check, ExternalLink } from "lucide-react";
+import { useState } from "react";
+import { Check, ChevronRight, ExternalLink, EyeOff } from "lucide-react";
 import { abrirNoNavegador } from "../../api";
 import { AGENTES, AgenteId } from "./agentes";
 import { Perguntas, type Dada, type DadosPergunta } from "./componentes/Perguntas";
@@ -45,6 +46,37 @@ export function Pergunta({ e, i, mandar }: {
     mandar({ op: "responder", evento: i, valor });
   };
   return <div className="cv-componente"><Perguntas quem={nomeAgente(e.agente)} perguntas={perguntas} respondidas={respondidas} observacoes={observacoesRespondidas} comObservacoes comDiscutir aoEnviar={responder} /></div>;
+}
+
+/** A pergunta que o agente recolheu (`dispensada`: a fala do Paulo já a respondeu ou a superou): uma faixa de uma linha,
+ *  que abre para reler a pergunta e as opções, sem botão de responder. */
+export function PerguntaRecolhida({ e }: { e: { spec?: Record<string, unknown>; dispensada_motivo?: string } }) {
+  const [aberta, setAberta] = useState(false);
+  const s = (e.spec ?? {}) as unknown as Simples & { perguntas?: Simples[] };
+  const lista = s.perguntas?.length ? s.perguntas : [s];
+  const resumo = (lista[0]?.pergunta ?? "").replace(/\s+/g, " ").trim() + (lista.length > 1 ? ` (+${lista.length - 1})` : "");
+  const motivo = e.dispensada_motivo?.trim() || "Superada";
+  return (
+    <div className={`cv-componente cv-perg-recolhida${aberta ? " aberta" : ""}`}>
+      <button type="button" className="cv-perg-recolhida-cab" aria-expanded={aberta} onClick={() => setAberta(!aberta)} title={aberta ? "Recolher" : "Reler a pergunta"}>
+        <EyeOff size={13} className="cv-perg-recolhida-icone" aria-hidden />
+        <span className="cv-perg-recolhida-resumo">{resumo}</span>
+        <span className="cv-perg-recolhida-motivo">· {motivo}</span>
+        <ChevronRight size={13} className="cv-perg-recolhida-seta" aria-hidden />
+      </button>
+      {aberta && (
+        <div className="cv-perg-recolhida-corpo">
+          {lista.map((p, k) => (
+            <div key={k} className="cv-perg-recolhida-item">
+              <div className="cv-perg-recolhida-texto">{p.pergunta}</div>
+              {p.detalhe && <div className="cv-perg-recolhida-detalhe">{p.detalhe}</div>}
+              {!!p.opcoes?.length && <ul className="cv-perg-recolhida-opcoes">{p.opcoes.map((o) => <li key={o}>{o}</li>)}</ul>}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }
 
 // ---------- as perguntas nativas ----------

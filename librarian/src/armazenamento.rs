@@ -25,21 +25,20 @@ use atelier_core::rede::cripto::{TAMANHO_CABECALHO, desserializar_cabecalho};
 use atelier_core::rede::log_dispositivos::{EstadoConfianca, EventoLogDispositivos, reconstruir_estado};
 use atelier_core::rede::semente::verificar_assinatura_ed25519;
 use atelier_core::rede::{
-    CabecaLog, Compressao, EnvelopeChave, ErroRede, EstadoDispositivo, PapelDispositivo, ResRede, TipoChave,
+    CabecaLog, Compressao, EnvelopeChave, ErroRede, EstadoDispositivo, PapelDispositivo, ResRede,
+    TipoChave, VERSAO_FORMATO_PADDED,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::config::{
     COTA_PADRAO_BYTES_POR_DONO, preparar_diretorio_privado, raiz_pub_de_dono_id, validar_dono_id,
 };
+use crate::padding::{validar_faixa_ciphertext, validar_faixa_ciphertext_u64};
 use crate::protocolo::{
     AposentadoInfo, CabecalhoIngestao, EscopoInfo, MAX_APOSENTADO, MAX_CHUNK_CIFRADO, MAX_ENVELOPE_OBJETO,
     MAX_ITENS_PAGINA, MAX_PARTE_APOSENTADO, ORCAMENTO_PAGINA_BYTES, ObjetoIngestao, ObjetoServido,
 };
 
-pub use crate::padding::{aplicar_padding_faixa, remover_padding_faixa};
-
-const PREFIXO_ARQUIVO_PADDING: u64 = 8;
 const TOLERANCIA_HLC_FUTURO_MS: u64 = 5 * 60 * 1000;
 /// Máximo de uploads `.parcial` de aposentados simultâneos por dono.
 pub const MAX_PARCIAIS_SIMULTANEOS_POR_DONO: usize = 16;
@@ -769,9 +768,8 @@ impl ArmazenoDono {
         if env.destinatario_pub == [0u8; 32] {
             return Err(ErroRede::FormatoInvalido("destinatário do envelope é o ponto nulo".into()));
         }
-        let padded = aplicar_padding_faixa(&env.ciphertext);
-        let tam_padded = padded.len() as u64;
-        self.verificar_cota(tam_padded)?;
+        let tam_ct = env.ciphertext.len() as u64;
+        self.verificar_cota(tam_ct)?;
         let inserido = self.com_conn(|c| {
             let n = c
                 .execute(
@@ -783,7 +781,7 @@ impl ArmazenoDono {
                         env.chave_versao,
                         tipo_chave_para_texto(env.tipo_chave),
                         env.destinatario_pub.to_vec(),
-                        padded,
+                        env.ciphertext,
                         env.hash_blake3.to_vec(),
                         env.criado_em
                     ],
@@ -792,7 +790,7 @@ impl ArmazenoDono {
             Ok(n > 0)
         })?;
         if inserido {
-            self.contabilizar_acrescimo(tam_padded);
+            self.contabilizar_acrescimo(tam_ct);
         }
         Ok(inserido)
     }
@@ -833,7 +831,7 @@ impl ArmazenoDono {
             let mut ultimo = apos_id;
             let mut mais = false;
             for l in linhas {
-                let (id, escopo_id, chave_versao, tipo, dest, padded, hash, criado_em) = l.map_err(banco)?;
+                let (id, escopo_id, chave_versao, tipo, dest, ciphertext, hash, criado_em) = l.map_err(banco)?;
                 if out.len() as i64 >= lim {
                     mais = true;
                     break;
@@ -844,7 +842,7 @@ impl ArmazenoDono {
                     chave_versao,
                     tipo_chave: tipo_chave_de_texto(&tipo)?,
                     destinatario_pub: arr32(dest)?,
-                    ciphertext: remover_padding_faixa(&padded)?,
+                    ciphertext,
                     hash_blake3: arr32(hash)?,
                     criado_em,
                 });
@@ -891,8 +889,16 @@ impl ArmazenoDono {
         if *blake3::hash(&obj.envelope_cifrado).as_bytes() != c.hash_envelope {
             return Err(ErroRede::Cripto("hash_envelope não confere com o envelope cifrado".into()));
         }
-        // O cabeçalho autenticado do envelope (os 47 primeiros bytes) deve bater com o externo.
+        // O cabeçalho autenticado do envelope (os 47 primeiros bytes) deve bater com o externo
+        // e o envelope deve vir já padded dentro do AEAD pelo cliente (M1).
         let interno = desserializar_cabecalho(&obj.envelope_cifrado)?;
+        if interno.versao_formato != VERSAO_FORMATO_PADDED {
+            return Err(ErroRede::FormatoInvalido(format!(
+                "envelope cifrado precisa usar formato v{VERSAO_FORMATO_PADDED} com padding AEAD (recebido v{})",
+                interno.versao_formato
+            )));
+        }
+        validar_faixa_ciphertext(obj.envelope_cifrado.len())?;
         if interno.objeto_tag != c.objeto_tag
             || interno.chave_versao != c.chave_versao
             || interno.key_id != c.key_id
@@ -928,8 +934,7 @@ impl ArmazenoDono {
         })?;
         verificar_assinatura_ed25519(&obj.remetente_pub, &obj.bytes_para_assinar(), &sig)?;
 
-        let padded = aplicar_padding_faixa(&obj.envelope_cifrado);
-        let tam_novo = padded.len() as u64;
+        let tam_novo = obj.envelope_cifrado.len() as u64;
         let agora_txt = atelier_core::db::agora();
         let (resultado, delta_add, delta_sub) = self.com_conn(|conn| {
             let tx = conn.transaction().map_err(banco)?;
@@ -966,7 +971,7 @@ impl ArmazenoDono {
                             c.key_id.to_vec(),
                             compressao_para_texto(c.compressao),
                             c.hlc,
-                            padded,
+                            obj.envelope_cifrado,
                             c.hash_envelope.to_vec(),
                             c.assinatura_ed25519,
                             obj.device_pub.to_vec(),
@@ -1003,7 +1008,7 @@ impl ArmazenoDono {
                                 c.key_id.to_vec(),
                                 compressao_para_texto(c.compressao),
                                 c.hlc,
-                                padded,
+                                obj.envelope_cifrado,
                                 c.hash_envelope.to_vec(),
                                 c.assinatura_ed25519,
                                 obj.device_pub.to_vec(),
@@ -1078,15 +1083,15 @@ impl ArmazenoDono {
             let mut mais = false;
             let mut bytes_pagina = 0usize;
             for l in linhas {
-                let (id, tag, seq, op_id, cv, key_id, comp, hlc, padded, hash_env, assin, dev, tomb, recebido) =
+                let (id, tag, seq, op_id, cv, key_id, comp, hlc, envelope_cifrado, hash_env, assin, dev, tomb, recebido) =
                     l.map_err(banco)?;
                 if out.len() as i64 >= lim
-                    || (!out.is_empty() && bytes_pagina.saturating_add(padded.len()) > ORCAMENTO_PAGINA_BYTES)
+                    || (!out.is_empty() && bytes_pagina.saturating_add(envelope_cifrado.len()) > ORCAMENTO_PAGINA_BYTES)
                 {
                     mais = true;
                     break;
                 }
-                bytes_pagina = bytes_pagina.saturating_add(padded.len());
+                bytes_pagina = bytes_pagina.saturating_add(envelope_cifrado.len());
                 ultimo = id;
                 out.push(ObjetoServido {
                     cabecalho: CabecalhoIngestao {
@@ -1103,7 +1108,7 @@ impl ArmazenoDono {
                         assinatura_ed25519: assin,
                     },
                     device_pub: arr32(dev)?,
-                    envelope_cifrado: remover_padding_faixa(&padded)?,
+                    envelope_cifrado,
                     recebido_em: recebido,
                 });
             }
@@ -1148,7 +1153,14 @@ impl ArmazenoDono {
         if blob.len() > MAX_CHUNK_CIFRADO || blob.len() < TAMANHO_CABECALHO {
             return Err(ErroRede::FormatoInvalido("chunk cifrado com tamanho fora dos limites".into()));
         }
-        desserializar_cabecalho(blob)?;
+        let cab_chunk = desserializar_cabecalho(blob)?;
+        if cab_chunk.versao_formato != VERSAO_FORMATO_PADDED {
+            return Err(ErroRede::FormatoInvalido(format!(
+                "chunk cifrado precisa usar formato v{VERSAO_FORMATO_PADDED} com padding AEAD (recebido v{})",
+                cab_chunk.versao_formato
+            )));
+        }
+        validar_faixa_ciphertext(blob.len())?;
         {
             let mut em_curso = self.chunks_em_curso.lock().unwrap_or_else(|e| e.into_inner());
             if !em_curso.insert(*chunk_hash) {
@@ -1204,16 +1216,14 @@ impl ArmazenoDono {
             if caminho.exists() {
                 return Ok(false);
             }
-            let padded = aplicar_padding_faixa(blob);
-            self.verificar_cota(padded.len() as u64)?;
-            escrever_atomico(&caminho, &padded)?;
-            self.contabilizar_acrescimo(padded.len() as u64);
+            self.verificar_cota(blob.len() as u64)?;
+            escrever_atomico(&caminho, blob)?;
+            self.contabilizar_acrescimo(blob.len() as u64);
             return Ok(false);
         }
 
-        let padded = aplicar_padding_faixa(blob);
-        self.verificar_cota(padded.len() as u64)?;
-        escrever_atomico(&caminho, &padded)?;
+        self.verificar_cota(blob.len() as u64)?;
+        escrever_atomico(&caminho, blob)?;
         self.com_conn(|c| {
             c.execute(
                 "INSERT INTO chunks_cifrados(chunk_hash, tamanho, blake3_ciphertext, recebido_em) VALUES(?1,?2,?3,?4)",
@@ -1227,14 +1237,14 @@ impl ArmazenoDono {
             .map_err(banco)?;
             Ok(())
         })?;
-        self.contabilizar_acrescimo(padded.len() as u64);
+        self.contabilizar_acrescimo(blob.len() as u64);
         Ok(true)
     }
 
     pub fn ler_chunk(&self, chunk_hash: &[u8; 32]) -> ResRede<Option<Vec<u8>>> {
         let caminho = self.caminho_chunk(chunk_hash);
         match std::fs::read(&caminho) {
-            Ok(bytes) => Ok(Some(remover_padding_faixa(&bytes)?)),
+            Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -1326,11 +1336,7 @@ impl ArmazenoDono {
                 )));
             }
         }
-        let acrescimo_inicial = if parcial_ja_existe {
-            dados.len() as u64
-        } else {
-            PREFIXO_ARQUIVO_PADDING.saturating_add(dados.len() as u64)
-        };
+        let acrescimo_inicial = dados.len() as u64;
         self.verificar_cota(acrescimo_inicial)?;
 
         let mut opcoes = std::fs::OpenOptions::new();
@@ -1342,19 +1348,8 @@ impl ArmazenoDono {
         }
         let mut arquivo = opcoes.open(&parcial)?;
         permissao_0600(&parcial);
-        let mut tamanho_arquivo = arquivo.metadata()?.len();
-        let mut bytes_adicionados = 0u64;
-        if tamanho_arquivo < PREFIXO_ARQUIVO_PADDING {
-            arquivo.set_len(0)?;
-            arquivo.write_all(&[0u8; PREFIXO_ARQUIVO_PADDING as usize])?;
-            bytes_adicionados = bytes_adicionados.saturating_add(PREFIXO_ARQUIVO_PADDING.saturating_sub(tamanho_arquivo));
-            tamanho_arquivo = PREFIXO_ARQUIVO_PADDING;
-        }
-        let recebido = tamanho_arquivo.saturating_sub(PREFIXO_ARQUIVO_PADDING);
+        let recebido = arquivo.metadata()?.len();
         if offset != recebido {
-            if bytes_adicionados > 0 {
-                self.contabilizar_acrescimo(bytes_adicionados);
-            }
             return Err(ErroRede::Invalido(format!("offset_incorreto: recebido={recebido}")));
         }
         let total = recebido
@@ -1365,16 +1360,35 @@ impl ArmazenoDono {
         }
         arquivo.seek(SeekFrom::End(0))?;
         arquivo.write_all(dados)?;
-        bytes_adicionados = bytes_adicionados.saturating_add(dados.len() as u64);
-        self.contabilizar_acrescimo(bytes_adicionados);
+        self.contabilizar_acrescimo(dados.len() as u64);
 
         let Some(esperado) = final_hash else {
             arquivo.sync_data()?;
             return Ok(ProgressoAposentado { recebido: total, concluido: false });
         };
 
-        // Última fatia: confere o hash do conteúdo inteiro.
-        arquivo.seek(SeekFrom::Start(PREFIXO_ARQUIVO_PADDING))?;
+        // Última fatia: valida que o ciphertext já veio arredondado à faixa AEAD (M1) e confere o hash BLAKE3.
+        if let Err(e) = validar_faixa_ciphertext_u64(total) {
+            let tam_parcial = arquivo.metadata().map(|m| m.len()).unwrap_or(0);
+            drop(arquivo);
+            let _ = std::fs::remove_file(&parcial);
+            self.contabilizar_reducao(tam_parcial);
+            return Err(e);
+        }
+        arquivo.seek(SeekFrom::Start(0))?;
+        let mut cab_buf = [0u8; TAMANHO_CABECALHO];
+        if arquivo.read_exact(&mut cab_buf).is_err()
+            || desserializar_cabecalho(&cab_buf).map(|c| c.versao_formato) != Ok(VERSAO_FORMATO_PADDED)
+        {
+            let tam_parcial = arquivo.metadata().map(|m| m.len()).unwrap_or(0);
+            drop(arquivo);
+            let _ = std::fs::remove_file(&parcial);
+            self.contabilizar_reducao(tam_parcial);
+            return Err(ErroRede::FormatoInvalido(format!(
+                "aposentado cifrado precisa usar formato v{VERSAO_FORMATO_PADDED} com padding AEAD"
+            )));
+        }
+        arquivo.seek(SeekFrom::Start(0))?;
         let mut hasher = blake3::Hasher::new();
         let mut buf = vec![0u8; 256 * 1024];
         let mut restante = total;
@@ -1391,27 +1405,10 @@ impl ArmazenoDono {
             self.contabilizar_reducao(tam_parcial);
             return Err(ErroRede::Cripto("hash BLAKE3 do aposentado não confere; upload descartado".into()));
         }
-        // Prefixo com o comprimento real + zeros até o fim da faixa.
-        let faixa = crate::padding::tamanho_da_faixa_u64(total);
-        let tam_antes_faixa = PREFIXO_ARQUIVO_PADDING.saturating_add(total);
-        let padding_extra = faixa.saturating_sub(tam_antes_faixa);
-        if padding_extra > 0 {
-            if let Err(e) = self.verificar_cota(padding_extra) {
-                let tam_parcial = arquivo.metadata().map(|m| m.len()).unwrap_or(0);
-                drop(arquivo);
-                let _ = std::fs::remove_file(&parcial);
-                self.contabilizar_reducao(tam_parcial);
-                return Err(e);
-            }
-        }
-        arquivo.seek(SeekFrom::Start(0))?;
-        arquivo.write_all(&total.to_le_bytes())?;
-        arquivo.set_len(faixa)?;
         arquivo.sync_all()?;
         drop(arquivo);
         std::fs::rename(&parcial, self.caminho_aposentado(id))?;
         fsync_diretorio(&dir_aposentados)?;
-        self.contabilizar_acrescimo(padding_extra);
         self.com_conn(|c| {
             c.execute(
                 "INSERT INTO aposentados_cifrados(id, tamanho, hash_blake3, recebido_em) VALUES(?1,?2,?3,?4)",
@@ -1464,11 +1461,8 @@ impl ArmazenoDono {
         let quanto = total.saturating_sub(offset).min(max) as usize;
         let mut dados = vec![0u8; quanto];
         if quanto > 0 {
-            let pos = PREFIXO_ARQUIVO_PADDING
-                .checked_add(offset)
-                .ok_or_else(|| ErroRede::FormatoInvalido("overflow no offset de leitura do aposentado".into()))?;
             let mut f = std::fs::File::open(self.caminho_aposentado(id))?;
-            f.seek(SeekFrom::Start(pos))?;
+            f.seek(SeekFrom::Start(offset))?;
             f.read_exact(&mut dados)?;
         }
         Ok(Some((dados, total)))

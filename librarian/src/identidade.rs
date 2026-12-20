@@ -16,6 +16,7 @@ use atelier_core::rede::cripto::{ChaveSimetrica, abrir_envelope_chave};
 use atelier_core::rede::log_dispositivos::{EventoLogDispositivos, reconstruir_estado};
 use atelier_core::rede::pareamento::{PacoteBoasVindas, SolicitacaoDelegacao};
 use atelier_core::rede::transporte::IdentidadeTransporte;
+use atelier_core::rede::vigencia::assinar_atestado;
 use atelier_core::rede::{
     AtestadoVigencia, EnvelopeChave, ErroRede, EstadoDispositivo, PapelDispositivo, ResRede, TipoChave,
 };
@@ -187,7 +188,7 @@ impl IdentidadeLibrarian {
     ) -> ResRede<Membro> {
         validar_dono_id(&pacote.dono_id)?;
         let raiz_pub = raiz_pub_de_dono_id(&pacote.dono_id)?;
-        let atestado = pacote
+        let mut atestado = pacote
             .atestado
             .clone()
             .ok_or_else(|| ErroRede::Pareamento("pacote de boas-vindas sem atestado de vigência".into()))?;
@@ -203,6 +204,8 @@ impl IdentidadeLibrarian {
         if atestado.capacidades.iter().any(|c| c == "admin") {
             return Err(ErroRede::NaoAutorizado("Librarian não pode ter capacidade admin".into()));
         }
+        // Coassina o próprio atestado (idempotente: se já veio assinado pelo Librarian, mantém).
+        assinar_atestado(&mut atestado, self.chave_assinatura());
         let mut k_rede = Vec::new();
         for env in &pacote.envelopes {
             let chave = self.abrir_envelope_k_rede(env)?;

@@ -23,15 +23,13 @@ use atelier_core::rede::vigencia::{
 };
 use atelier_core::rede::{
     AadObjeto, AssinaturaAtestado, AtestadoVigencia, CabecaLog, CabecalhoObjeto, Compressao, EnvelopeChave, ErroRede,
-    EstadoWorker, PapelDispositivo, TipoChave, VERSAO_FORMATO,
+    EstadoWorker, PapelDispositivo, TipoChave, VERSAO_FORMATO_PADDED,
 };
-use atelier_librarian::armazenamento::{
-    ArmazenamentoLibrarian, ResultadoIngestao, aplicar_padding_faixa, remover_padding_faixa,
-};
+use atelier_librarian::armazenamento::{ArmazenamentoLibrarian, ResultadoIngestao};
 use atelier_librarian::cliente::{ValidadorPorEstado, conectar_rede, conectar_restore};
 use atelier_librarian::escalonador::EscalonadorIo;
 use atelier_librarian::identidade::{IdentidadeLibrarian, Membro};
-use atelier_librarian::padding::{FAIXAS, tamanho_da_faixa};
+use atelier_librarian::padding::{FAIXAS, eh_tamanho_faixa_aead, tamanho_da_faixa};
 use atelier_librarian::protocolo::{CabecalhoIngestao, Mensagem, ObjetoIngestao};
 use atelier_librarian::servidor::{
     ListenerAtivo, MAX_PRE_AUTH_POR_IP, MAX_SESSOES_POR_DISPOSITIVO, ServidorLibrarian,
@@ -302,7 +300,7 @@ fn selar_objeto(
     let id_opaco = hex(&blake3::keyed_hash(chave.as_bytes(), format!("{uuid}/{versao}").as_bytes()).as_bytes()[..12]);
     let op_id = format!("op-{id_opaco}");
     let cab = CabecalhoObjeto {
-        versao_formato: VERSAO_FORMATO,
+        versao_formato: VERSAO_FORMATO_PADDED,
         chave_versao,
         key_id: chave.key_id(),
         compressao,
@@ -456,7 +454,8 @@ fn compactacao_zero_knowledge_por_objeto_tag_com_padding_em_faixas() {
     assert_eq!(est.escopos, 3);
     assert!(est.versoes_compactadas >= 4, "compactações registradas: {est:?}");
 
-    // Padding em faixas: o que está no SQLite é do tamanho da faixa, nunca do tamanho exato.
+    // Padding em faixas (M1): o ciphertext já veio padded dentro do AEAD pelo cliente;
+    // o SQLite guarda apenas o ciphertext arredondado à faixa, sem prefixo de tamanho em claro.
     dono.fechar();
     let conn = rusqlite::Connection::open(dono.diretorio().join("indice.db")).unwrap();
     let mut st = conn.prepare("SELECT length(envelope_cifrado), hash_envelope FROM objetos_compactados").unwrap();
@@ -464,13 +463,8 @@ fn compactacao_zero_knowledge_por_objeto_tag_com_padding_em_faixas() {
     assert_eq!(linhas.len(), 3);
     for (tamanho, _) in &linhas {
         let t = *tamanho as usize;
-        assert!(FAIXAS.contains(&t) || t % (64 * 1024) == 0, "tamanho {t} não é uma faixa");
-        assert_eq!(tamanho_da_faixa(t - 8), t, "faixa mínima que comporta o conteúdo");
+        assert!(eh_tamanho_faixa_aead(t), "tamanho {t} não é uma faixa AEAD M1 ({FAIXAS:?})");
     }
-    let padded: Vec<u8> = conn
-        .query_row("SELECT envelope_cifrado FROM objetos_compactados LIMIT 1", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(aplicar_padding_faixa(&remover_padding_faixa(&padded).unwrap()), padded);
     drop(st);
     drop(conn);
 
@@ -592,7 +586,7 @@ fn isolamento_multiusuario_sem_dedup_entre_donos() {
     let plano = vec![0x5Au8; 40_000];
     let chunk_hash = *blake3::keyed_hash(&k_dedup, &plano).as_bytes();
     let cab = CabecalhoObjeto {
-        versao_formato: VERSAO_FORMATO,
+        versao_formato: VERSAO_FORMATO_PADDED,
         chave_versao: 1,
         key_id: rede1.k_bancada.key_id(),
         compressao: Compressao::Nenhuma,
@@ -1166,7 +1160,7 @@ async fn restore_do_zero_ponta_a_ponta_com_chave_de_recuperacao() {
     for i in 0..3u64 {
         let claro = pseudo_aleatorio(60_000 + (i as usize) * 7_000, 0xC0FFEE + i);
         let hash = *blake3::keyed_hash(&k_dedup, &claro).as_bytes();
-        let cab = CabecalhoObjeto { versao_formato: VERSAO_FORMATO, chave_versao: 1, key_id: rede.k_bancada.key_id(), compressao: Compressao::Nenhuma, sinal_atencao: false, objeto_tag: hash };
+        let cab = CabecalhoObjeto { versao_formato: VERSAO_FORMATO_PADDED, chave_versao: 1, key_id: rede.k_bancada.key_id(), compressao: Compressao::Nenhuma, sinal_atencao: false, objeto_tag: hash };
         let blob = cifrar_objeto(
             rede.k_bancada.as_bytes(),
             &cab,
@@ -1183,7 +1177,7 @@ async fn restore_do_zero_ponta_a_ponta_com_chave_de_recuperacao() {
         ("workspace-antigo/dump.bin", &pseudo_aleatorio(2_500_000, 7)),
     ]);
     let id_aposentado = "ap-2026-11-workspace-antigo";
-    let cab = CabecalhoObjeto { versao_formato: VERSAO_FORMATO, chave_versao: 1, key_id: rede.k_bancada.key_id(), compressao: Compressao::Nenhuma, sinal_atencao: false, objeto_tag: *blake3::hash(id_aposentado.as_bytes()).as_bytes() };
+    let cab = CabecalhoObjeto { versao_formato: VERSAO_FORMATO_PADDED, chave_versao: 1, key_id: rede.k_bancada.key_id(), compressao: Compressao::Nenhuma, sinal_atencao: false, objeto_tag: *blake3::hash(id_aposentado.as_bytes()).as_bytes() };
     let zip_cifrado = cifrar_objeto(
         rede.k_bancada.as_bytes(),
         &cab,
@@ -1192,12 +1186,14 @@ async fn restore_do_zero_ponta_a_ponta_com_chave_de_recuperacao() {
     )
     .unwrap();
     assert!(zip_cifrado.len() > 2 * 1_048_576, "arquivo de várias fatias");
+    assert_eq!(zip_cifrado.len(), tamanho_da_faixa(zip_claro.len()));
     a.enviar_aposentado(id_aposentado, &zip_cifrado).await.unwrap();
     a.enviar_aposentado(id_aposentado, &zip_cifrado).await.unwrap(); // reenvio idempotente
-    // O servidor guardou o arquivo cifrado inteiro, com padding em faixas, e só ele.
+    // M1: o servidor guardou diretamente o ciphertext já padded pelo cliente (sem prefixo em claro!).
     let guardado = std::fs::read(dir_dono.join("aposentados").join(format!("{id_aposentado}.cifrado"))).unwrap();
-    assert_eq!(guardado.len(), tamanho_da_faixa(zip_cifrado.len()));
-    assert_eq!(&guardado[8..8 + zip_cifrado.len()], &zip_cifrado[..]);
+    assert_eq!(guardado.len(), zip_cifrado.len());
+    assert!(eh_tamanho_faixa_aead(guardado.len()));
+    assert_eq!(guardado, zip_cifrado);
 
     // ---------------- Par A é destruído ----------------
     drop(a);
@@ -1596,7 +1592,7 @@ fn m4_device_pub_invalido_recusado_e_chunk_conflitante_recusado() {
     let plano2 = vec![0x22u8; 4096];
     let chunk_hash = *blake3::keyed_hash(&k_dedup, &plano1).as_bytes();
     let cab = CabecalhoObjeto {
-        versao_formato: VERSAO_FORMATO,
+        versao_formato: VERSAO_FORMATO_PADDED,
         chave_versao: 1,
         key_id: r.rede.k_bancada.key_id(),
         compressao: Compressao::Nenhuma,
@@ -1826,4 +1822,140 @@ async fn menor_1_e_2_testemunha_outro_device_recusada_e_sessao_expirada_recusada
     drop(sessao_curta);
     drop(sessao_a);
     srv.encerrar().await;
+}
+
+#[test]
+fn m1_padding_aead_oculta_tamanho_real_em_disco_e_sqlite() {
+    let rede = montar_rede();
+    let dir = tempfile::tempdir().unwrap();
+    let arm = ArmazenamentoLibrarian::abrir(dir.path(), None).unwrap();
+    let dono = arm.dono(&rede.dono_id).unwrap();
+    dono.anexar_eventos_log(&rede.eventos).unwrap();
+
+    // Dois chunks de tamanhos bem distintos na mesma faixa (100 B vs 9.000 B → faixa 16 KiB).
+    let k_dedup = derivar_chave_dedup(rede.k_bancada.as_bytes());
+    let payload_pequeno = vec![0x31u8; 100];
+    let payload_medio = vec![0x32u8; 9_000];
+    let hash_pequeno = *blake3::keyed_hash(&k_dedup, &payload_pequeno).as_bytes();
+    let hash_medio = *blake3::keyed_hash(&k_dedup, &payload_medio).as_bytes();
+
+    let selar_chunk = |hash: [u8; 32], dados: &[u8]| {
+        let cab = CabecalhoObjeto {
+            versao_formato: VERSAO_FORMATO_PADDED,
+            chave_versao: 1,
+            key_id: rede.k_bancada.key_id(),
+            compressao: Compressao::Nenhuma,
+            sinal_atencao: false,
+            objeto_tag: hash,
+        };
+        cifrar_objeto(
+            rede.k_bancada.as_bytes(),
+            &cab,
+            &AadObjeto {
+                escopo_id: rede.escopo_bancada(),
+                chave_versao: 1,
+                tipo_objeto: "chunk".into(),
+                id_objeto: hex(&hash),
+            },
+            dados,
+        )
+        .unwrap()
+    };
+
+    let ct_pequeno = selar_chunk(hash_pequeno, &payload_pequeno);
+    let ct_medio = selar_chunk(hash_medio, &payload_medio);
+    assert_eq!(ct_pequeno.len(), 16 * 1024);
+    assert_eq!(ct_medio.len(), 16 * 1024);
+
+    assert!(dono.guardar_chunk(&hash_pequeno, &ct_pequeno).unwrap());
+    assert!(dono.guardar_chunk(&hash_medio, &ct_medio).unwrap());
+
+    // Também testa dois objetos compactados na mesma faixa (100 B vs 9.000 B).
+    let base = agora_ms() - 5_000;
+    let obj_pequeno = selar_objeto(
+        &rede.par_a,
+        &rede.k_bancada,
+        1,
+        &rede.escopo_bancada(),
+        "itens",
+        "doc-pequeno",
+        1,
+        base,
+        false,
+        &payload_pequeno,
+        Compressao::Nenhuma,
+    );
+    let obj_medio = selar_objeto(
+        &rede.par_a,
+        &rede.k_bancada,
+        1,
+        &rede.escopo_bancada(),
+        "itens",
+        "doc-medio",
+        2,
+        base + 1,
+        false,
+        &payload_medio,
+        Compressao::Nenhuma,
+    );
+    assert_eq!(dono.ingerir_objeto(&obj_pequeno).unwrap(), ResultadoIngestao::Gravado);
+    assert_eq!(dono.ingerir_objeto(&obj_medio).unwrap(), ResultadoIngestao::Gravado);
+
+    // Verifica arquivos em disco: exatamente o mesmo tamanho (16 KiB) e ZERO prefixo de tamanho em claro.
+    let h_p = hex(&hash_pequeno);
+    let h_m = hex(&hash_medio);
+    let arq_p = std::fs::read(dono.diretorio().join("chunks").join(&h_p[..2]).join(&h_p)).unwrap();
+    let arq_m = std::fs::read(dono.diretorio().join("chunks").join(&h_m[..2]).join(&h_m)).unwrap();
+    assert_eq!(arq_p.len(), 16 * 1024);
+    assert_eq!(arq_m.len(), 16 * 1024);
+    assert_ne!(&arq_p[..8], &(100u64).to_le_bytes());
+    assert_ne!(&arq_m[..8], &(9_000u64).to_le_bytes());
+
+    // Verifica no SQLite do Librarian: `chunks_cifrados.tamanho` e `length(envelope_cifrado)`
+    // registram exclusivamente o tamanho da faixa (16 KiB), nunca 100 ou 9.000!
+    dono.fechar();
+    let conn = rusqlite::Connection::open(dono.diretorio().join("indice.db")).unwrap();
+    let tamanhos_chunks: Vec<i64> = conn
+        .prepare("SELECT tamanho FROM chunks_cifrados ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(tamanhos_chunks, vec![16 * 1024, 16 * 1024]);
+
+    let tamanhos_objs: Vec<i64> = conn
+        .prepare("SELECT length(envelope_cifrado) FROM objetos_compactados ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(tamanhos_objs, vec![16 * 1024, 16 * 1024]);
+
+    // Servidor recusa chunk v1 (sem padding AEAD).
+    drop(conn);
+    let dono2 = arm.dono(&rede.dono_id).unwrap();
+    let cab_v1 = CabecalhoObjeto {
+        versao_formato: atelier_core::rede::VERSAO_FORMATO,
+        chave_versao: 1,
+        key_id: rede.k_bancada.key_id(),
+        compressao: Compressao::Nenhuma,
+        sinal_atencao: false,
+        objeto_tag: hash_pequeno,
+    };
+    let ct_v1 = cifrar_objeto(
+        rede.k_bancada.as_bytes(),
+        &cab_v1,
+        &AadObjeto {
+            escopo_id: rede.escopo_bancada(),
+            chave_versao: 1,
+            tipo_objeto: "chunk".into(),
+            id_objeto: "v1".into(),
+        },
+        &payload_pequeno,
+    )
+    .unwrap();
+    let err = dono2.guardar_chunk(&[0xEE; 32], &ct_v1).unwrap_err();
+    assert!(matches!(err, ErroRede::FormatoInvalido(_)), "v1 sem padding AEAD deve ser recusado: {err:?}");
 }

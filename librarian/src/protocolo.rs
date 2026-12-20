@@ -12,11 +12,11 @@ use serde::{Deserialize, Serialize};
 /// ALPN do restore do zero (autenticado pela raiz da Chave de Recuperação, sem `K_rede`).
 pub const ALPN_RESTORE: &[u8] = b"atelier-restore/1";
 
-/// Teto de um frame do protocolo (o mesmo do transporte da rede pessoal).
-pub const LIMITE_FRAME: usize = atelier_core::rede::transporte::LIMITE_FRAME_PADRAO;
+/// Teto de um frame do protocolo (6 MiB: comporta envelopes padded de até 4 MiB em Base64).
+pub const LIMITE_FRAME: usize = 6 * 1024 * 1024;
 
-/// Maior envelope (ciphertext de uma op) aceito na ingestão.
-pub const MAX_ENVELOPE_OBJETO: usize = 2_800_000;
+/// Maior envelope (ciphertext padded de uma op) aceito na ingestão (4 MiB).
+pub const MAX_ENVELOPE_OBJETO: usize = 4 * 1024 * 1024;
 /// Maior chunk cifrado aceito.
 pub const MAX_CHUNK_CIFRADO: usize = 1_048_576;
 /// Maior fatia de `aposentado.zip` por mensagem.

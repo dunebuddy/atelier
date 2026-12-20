@@ -20,7 +20,7 @@ use crate::sync::arquivos::{
     eh_excluido_embutido, resolver_caminho_seguro_na_bancada, validar_caminho_relativo_arquivo,
 };
 
-use super::VERSAO_FORMATO;
+use super::{VERSAO_FORMATO, VERSAO_FORMATO_PADDED};
 use super::cripto::{
     self, ChaveSimetrica, calcular_objeto_tag, cifrar_objeto, comparar_tempo_constante,
     decifrar_objeto, derivar_chave_dedup, desserializar_cabecalho,
@@ -139,6 +139,130 @@ pub fn selar_chunk_carga(
 
     let dados_cifrados = cifrar_objeto(k_bancada.as_bytes(), &cabecalho, &aad, chunk_plaintext)?;
     Ok((dados_cifrados, hash_chunk_blake3))
+}
+
+/// Deriva o `chunk_hash` deduplicável por bancada para armazenamento/consulta no Librarian:
+/// `BLAKE3_keyed(K_dedup_vN, "chunk_arquivo\0" || blake3_hex_minusculo)`.
+///
+/// Derivável tanto na origem quanto no destino apenas com `(K_bancada_vN, chunk_info.blake3)`,
+/// sem expor o hash do plaintext nem permitir deduplicação cruzada entre donos.
+pub fn derivar_chunk_hash_librarian(k_bancada: &[u8; 32], blake3_plaintext_hex: &str) -> [u8; 32] {
+    let k_dedup = derivar_chave_dedup(k_bancada);
+    calcular_objeto_tag(
+        &k_dedup,
+        "chunk_arquivo",
+        &blake3_plaintext_hex.trim().to_ascii_lowercase(),
+    )
+}
+
+/// Sela um chunk de arquivo com padding AEAD determinístico em faixas (`VERSAO_FORMATO_PADDED`, M1)
+/// para armazenamento Zero-Knowledge deduplicado no Librarian.
+///
+/// Retorna `(chunk_hash, blob_padded_cifrado)`.
+pub fn selar_chunk_librarian(
+    bancada_id: &str,
+    caminho_relativo: &str,
+    chunk_plaintext: &[u8],
+    k_bancada: &ChaveSimetrica,
+    chave_versao: u32,
+) -> ResRede<([u8; 32], Vec<u8>)> {
+    validar_campo_nao_vazio(bancada_id, "bancada_id")?;
+    if chunk_plaintext.len() > TAMANHO_CHUNK_CARGA {
+        return Err(ErroRede::FormatoInvalido(format!(
+            "chunk excede o tamanho máximo permitido ({} > {TAMANHO_CHUNK_CARGA} bytes)",
+            chunk_plaintext.len()
+        )));
+    }
+    let hash_plain = *blake3::hash(chunk_plaintext).as_bytes();
+    let hash_hex = hex_minusculo(&hash_plain);
+    let chunk_hash = derivar_chunk_hash_librarian(k_bancada.as_bytes(), &hash_hex);
+
+    let cabecalho = CabecalhoObjeto {
+        versao_formato: VERSAO_FORMATO_PADDED,
+        chave_versao,
+        key_id: k_bancada.key_id(),
+        compressao: compressao_para_caminho(caminho_relativo),
+        sinal_atencao: false,
+        objeto_tag: chunk_hash,
+    };
+    let aad = AadObjeto {
+        escopo_id: format!("bancada:{bancada_id}"),
+        chave_versao,
+        tipo_objeto: "chunk_librarian".to_string(),
+        id_objeto: hex_minusculo(&chunk_hash),
+    };
+    let blob = cifrar_objeto(k_bancada.as_bytes(), &cabecalho, &aad, chunk_plaintext)?;
+    Ok((chunk_hash, blob))
+}
+
+/// Decifra e valida um chunk baixado do Librarian (`VERSAO_FORMATO_PADDED` ou retrocompatível v1),
+/// conferindo `tamanho_esperado`, `blake3_esperado_hex` do manifesto e `objeto_tag`.
+pub fn abrir_chunk_librarian<'a, F>(
+    bancada_id: &str,
+    chunk_hash: &[u8; 32],
+    tamanho_esperado: u32,
+    blake3_esperado_hex: &str,
+    blob: &[u8],
+    obter_chave_versao: F,
+) -> ResRede<Vec<u8>>
+where
+    F: Fn(u32) -> Option<&'a ChaveSimetrica>,
+{
+    validar_campo_nao_vazio(bancada_id, "bancada_id")?;
+    if (tamanho_esperado as usize) > LIMITE_DESCOMPRESSAO_CHUNK {
+        return Err(ErroRede::FormatoInvalido(format!(
+            "tamanho_esperado do chunk ({tamanho_esperado}) excede o limite ({LIMITE_DESCOMPRESSAO_CHUNK} bytes)"
+        )));
+    }
+    let esperado_bytes = decodificar_hex(blake3_esperado_hex.trim()).map_err(|e| {
+        ErroRede::FormatoInvalido(format!("hash BLAKE3 do manifesto inválido: {e}"))
+    })?;
+    if esperado_bytes.len() != 32 {
+        return Err(ErroRede::FormatoInvalido(
+            "hash BLAKE3 do manifesto deve ter 32 bytes".into(),
+        ));
+    }
+    let cab = desserializar_cabecalho(blob)?;
+    let k_bancada = obter_chave_versao(cab.chave_versao).ok_or_else(|| {
+        ErroRede::Cripto(format!(
+            "chave de bancada '{bancada_id}' versão {} indisponível para abrir chunk do Librarian",
+            cab.chave_versao
+        ))
+    })?;
+    let aad = AadObjeto {
+        escopo_id: format!("bancada:{bancada_id}"),
+        chave_versao: cab.chave_versao,
+        tipo_objeto: "chunk_librarian".to_string(),
+        id_objeto: hex_minusculo(chunk_hash),
+    };
+    let (cab_dec, dados) = decifrar_objeto(
+        k_bancada.as_bytes(),
+        &aad,
+        blob,
+        LIMITE_DESCOMPRESSAO_CHUNK,
+    )?;
+    if dados.len() != tamanho_esperado as usize {
+        return Err(ErroRede::FormatoInvalido(format!(
+            "tamanho decifrado do chunk ({}) diverge de tamanho_esperado ({tamanho_esperado})",
+            dados.len()
+        )));
+    }
+    let hash_calculado = *blake3::hash(&dados).as_bytes();
+    if !comparar_tempo_constante(&hash_calculado, &esperado_bytes) {
+        return Err(ErroRede::Cripto(
+            "hash BLAKE3 do chunk do Librarian diverge do esperado no manifesto".into(),
+        ));
+    }
+    let tag_esperada =
+        derivar_chunk_hash_librarian(k_bancada.as_bytes(), &hex_minusculo(&hash_calculado));
+    if !comparar_tempo_constante(&cab_dec.objeto_tag, &tag_esperada)
+        || !comparar_tempo_constante(chunk_hash, &tag_esperada)
+    {
+        return Err(ErroRede::Cripto(
+            "objeto_tag/chunk_hash do chunk do Librarian não confere com K_dedup".into(),
+        ));
+    }
+    Ok(dados)
 }
 
 /// Decifra e valida um chunk recebido em `MensagemCarga::ChunkResposta`:

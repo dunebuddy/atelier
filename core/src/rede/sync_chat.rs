@@ -37,7 +37,7 @@ use crate::conversa::chat::sync::{
 use crate::db::{self, Erro, Res};
 use crate::sync::identidade::{Autor, DeviceLocal, agora_ms, validar_hlc_remoto};
 
-use super::VERSAO_FORMATO;
+use super::{VERSAO_FORMATO, VERSAO_FORMATO_PADDED};
 use super::chaveiro::AnelChavesRede;
 use super::cripto::{
     calcular_objeto_tag, cifrar_objeto, decifrar_objeto, desserializar_cabecalho, key_id,
@@ -584,6 +584,71 @@ pub fn selar_op_chat(
     let hmac_id = hmac_op_id(k_canal, &op.op_id);
     let cabecalho = CabecalhoObjeto {
         versao_formato: VERSAO_FORMATO,
+        chave_versao: versao,
+        key_id: key_id(k_canal),
+        compressao: escolher_compressao(plaintext.len()),
+        sinal_atencao: op_chat_requer_sinal_atencao(&envio),
+        objeto_tag: tag,
+    };
+    let aad = AadObjeto {
+        escopo_id: escopo_canal(canal_id),
+        chave_versao: versao,
+        tipo_objeto: TIPO_OBJETO_CHAT_OP.to_string(),
+        id_objeto: hmac_id.clone(),
+    };
+    let envelope = cifrar_objeto(k_canal, &cabecalho, &aad, &plaintext)?;
+    let device_pub = signing.verifying_key().to_bytes();
+    let assinatura = signing
+        .sign(&bytes_para_assinar_op_chat(canal_id, &hmac_id, op.seq, &tag, &envelope))
+        .to_bytes()
+        .to_vec();
+    Ok((
+        versao,
+        OpCifradaP1 { op_id: hmac_id, seq: op.seq, device_pub, assinatura_ed25519: assinatura, envelope_cifrado: envelope },
+    ))
+}
+
+/// Variante de [`selar_op_chat`] com padding AEAD determinístico em faixas (`VERSAO_FORMATO_PADDED`, M1).
+pub fn selar_op_chat_padded(
+    op: &ChatSyncOp,
+    dono_id: &str,
+    local_device_id: &str,
+    anel: &AnelChavesRede,
+    signing: &SigningKey,
+) -> ResRede<(u32, OpCifradaP1)> {
+    let canal_id = validar_id_canal(&op.canal_uuid)?;
+    validar_campo(&op.op_id, "op_id")?;
+    validar_campo(&op.hlc, "hlc")?;
+    validar_campo(&op.tabela, "tabela")?;
+    validar_campo(&op.entidade_uuid, "entidade_uuid")?;
+    validar_campo(&op.device_id, "device_id")?;
+    if op.seq <= 0 {
+        return Err(ErroRede::FormatoInvalido(format!("seq da op de chat deve ser positivo, recebido {}", op.seq)));
+    }
+    let (versao, k_canal) = anel
+        .k_canal_vigente(canal_id)
+        .ok_or_else(|| ErroRede::Cripto(format!("K_canal vigente indisponível para o canal '{canal_id}'")))?;
+
+    let mut envio = op.clone();
+    normalizar_autoria_para_dono(&mut envio, local_device_id, dono_id);
+    let tag = calcular_objeto_tag(k_canal, &op.tabela, &op.entidade_uuid);
+    envio.objeto_tag = hex_minusculo(&tag);
+    envio.chave_versao = i64::from(versao);
+    envio.assinatura = None;
+
+    let plaintext = Zeroizing::new(
+        serde_json::to_vec(&envio)
+            .map_err(|_| ErroRede::FormatoInvalido("erro serializando op de chat".into()))?,
+    );
+    if plaintext.len() > LIMITE_PLAINTEXT_OP_CHAT {
+        return Err(ErroRede::FormatoInvalido(format!(
+            "op de chat ({} bytes) excede o limite de {LIMITE_PLAINTEXT_OP_CHAT} bytes",
+            plaintext.len()
+        )));
+    }
+    let hmac_id = hmac_op_id(k_canal, &op.op_id);
+    let cabecalho = CabecalhoObjeto {
+        versao_formato: VERSAO_FORMATO_PADDED,
         chave_versao: versao,
         key_id: key_id(k_canal),
         compressao: escolher_compressao(plaintext.len()),

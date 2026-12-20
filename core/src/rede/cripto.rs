@@ -21,7 +21,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::tipos::{AadObjeto, CabecalhoObjeto, Compressao, EnvelopeChave, ErroRede, ResRede, TipoChave};
-use super::VERSAO_FORMATO;
+use super::{VERSAO_FORMATO, VERSAO_FORMATO_PADDED};
 
 /// Tamanho fixo do cabeçalho binário determinístico:
 /// `versao_formato (1) + chave_versao (4) + key_id (8) + compressao (1) + sinal_atencao (1) + objeto_tag (32)`.
@@ -32,6 +32,78 @@ pub const TAMANHO_NONCE: usize = 24;
 
 /// Tamanho da tag de autenticação do `Poly1305` (128 bits).
 const TAMANHO_TAG_AEAD: usize = 16;
+
+/// Overhead fixo externo do envelope AEAD: cabeçalho (47) + nonce (24) + tag Poly1305 (16) = 87 bytes.
+pub const OVERHEAD_ENVELOPE_AEAD: usize = TAMANHO_CABECALHO + TAMANHO_NONCE + TAMANHO_TAG_AEAD;
+
+/// Prefixo de comprimento real (u64 LE) gravado **dentro** do plaintext antes da cifra AEAD (v2 / M1).
+const TAMANHO_PREFIXO_PADDING_AEAD: usize = 8;
+
+/// Faixas determinísticas de tamanho do blob cifrado v2 (em bytes):
+/// `16 KiB`, `64 KiB`, `256 KiB`, `1 MiB` e `4 MiB`; acima de `4 MiB`, múltiplos de `4 MiB`.
+pub const FAIXAS_PADDING_AEAD: [usize; 5] = [
+    16 * 1024,
+    64 * 1024,
+    256 * 1024,
+    1024 * 1024,
+    4 * 1024 * 1024,
+];
+
+/// Passo das faixas acima de `4 MiB`.
+pub const PASSO_FAIXA_GRANDE_AEAD: usize = 4 * 1024 * 1024;
+
+/// Calcula o tamanho total (em bytes) do blob cifrado v2 (`VERSAO_FORMATO_PADDED`) para
+/// um corpo interno (já comprimido quando aplicável) de `tamanho_corpo` bytes.
+///
+/// O comprimento real (`u64 LE`) vai **dentro** do plaintext antes da cifra AEAD, de modo que
+/// quem inspeciona o ciphertext no disco ou no SQLite enxerga exclusivamente o tamanho da faixa.
+pub fn tamanho_faixa_aead(tamanho_corpo: usize) -> usize {
+    let precisa = tamanho_corpo
+        .saturating_add(TAMANHO_PREFIXO_PADDING_AEAD)
+        .saturating_add(OVERHEAD_ENVELOPE_AEAD);
+    for faixa in FAIXAS_PADDING_AEAD {
+        if precisa <= faixa {
+            return faixa;
+        }
+    }
+    precisa
+        .div_ceil(PASSO_FAIXA_GRANDE_AEAD)
+        .saturating_mul(PASSO_FAIXA_GRANDE_AEAD)
+}
+
+/// Variante `u64` de [`tamanho_faixa_aead`], segura para arquivos grandes (`aposentados/*.zip`).
+pub fn tamanho_faixa_aead_u64(tamanho_corpo: u64) -> u64 {
+    let precisa = tamanho_corpo
+        .saturating_add(TAMANHO_PREFIXO_PADDING_AEAD as u64)
+        .saturating_add(OVERHEAD_ENVELOPE_AEAD as u64);
+    for faixa in FAIXAS_PADDING_AEAD {
+        let f = faixa as u64;
+        if precisa <= f {
+            return f;
+        }
+    }
+    let passo = PASSO_FAIXA_GRANDE_AEAD as u64;
+    precisa.div_ceil(passo).saturating_mul(passo)
+}
+
+/// Retorna `true` se `tamanho_blob` corresponde exatamente a uma faixa válida de padding AEAD v2.
+pub fn eh_tamanho_faixa_aead(tamanho_blob: usize) -> bool {
+    if FAIXAS_PADDING_AEAD.contains(&tamanho_blob) {
+        return true;
+    }
+    let maior = *FAIXAS_PADDING_AEAD.last().unwrap_or(&PASSO_FAIXA_GRANDE_AEAD);
+    tamanho_blob > maior && tamanho_blob.is_multiple_of(PASSO_FAIXA_GRANDE_AEAD)
+}
+
+/// Variante `u64` de [`eh_tamanho_faixa_aead`].
+pub fn eh_tamanho_faixa_aead_u64(tamanho_blob: u64) -> bool {
+    if FAIXAS_PADDING_AEAD.iter().any(|&f| f as u64 == tamanho_blob) {
+        return true;
+    }
+    let maior = *FAIXAS_PADDING_AEAD.last().unwrap_or(&PASSO_FAIXA_GRANDE_AEAD) as u64;
+    let passo = PASSO_FAIXA_GRANDE_AEAD as u64;
+    tamanho_blob > maior && tamanho_blob.is_multiple_of(passo)
+}
 
 /// Tamanho da chave pública X25519 em bytes.
 const TAMANHO_PUB_X25519: usize = 32;
@@ -104,9 +176,11 @@ pub fn calcular_objeto_tag(chave: &[u8; 32], tabela: &str, uuid: &str) -> [u8; 3
 
 /// Serializa o cabeçalho de objeto de forma determinística (47 bytes fixos, big-endian).
 pub fn serializar_cabecalho(cabecalho: &CabecalhoObjeto) -> ResRede<[u8; TAMANHO_CABECALHO]> {
-    if cabecalho.versao_formato != VERSAO_FORMATO {
+    if cabecalho.versao_formato != VERSAO_FORMATO
+        && cabecalho.versao_formato != VERSAO_FORMATO_PADDED
+    {
         return Err(ErroRede::FormatoInvalido(format!(
-            "versão de formato não suportada: {} (esperada {VERSAO_FORMATO})",
+            "versão de formato não suportada: {} (esperada {VERSAO_FORMATO} ou {VERSAO_FORMATO_PADDED})",
             cabecalho.versao_formato
         )));
     }
@@ -136,7 +210,7 @@ pub fn desserializar_cabecalho(bytes: &[u8]) -> ResRede<CabecalhoObjeto> {
         )));
     }
     let versao_formato = bytes[0];
-    if versao_formato != VERSAO_FORMATO {
+    if versao_formato != VERSAO_FORMATO && versao_formato != VERSAO_FORMATO_PADDED {
         return Err(ErroRede::FormatoInvalido(format!(
             "versão de formato desconhecida: {versao_formato}"
         )));
@@ -275,7 +349,22 @@ pub fn cifrar_objeto(
             )));
         }
     };
-    let corpo: &[u8] = comprimido.as_deref().map(Vec::as_slice).unwrap_or(plaintext);
+    let corpo_bruto: &[u8] = comprimido.as_deref().map(Vec::as_slice).unwrap_or(plaintext);
+
+    let padded: Option<Zeroizing<Vec<u8>>> = if cabecalho.versao_formato == VERSAO_FORMATO_PADDED {
+        let faixa_total = tamanho_faixa_aead(corpo_bruto.len());
+        let tam_plaintext_padded = faixa_total
+            .checked_sub(OVERHEAD_ENVELOPE_AEAD)
+            .ok_or_else(|| ErroRede::FormatoInvalido("faixa de padding AEAD inválida".into()))?;
+        let mut buf = Zeroizing::new(Vec::with_capacity(tam_plaintext_padded));
+        buf.extend_from_slice(&(corpo_bruto.len() as u64).to_le_bytes());
+        buf.extend_from_slice(corpo_bruto);
+        buf.resize(tam_plaintext_padded, 0);
+        Some(buf)
+    } else {
+        None
+    };
+    let corpo: &[u8] = padded.as_deref().map(Vec::as_slice).unwrap_or(corpo_bruto);
 
     let mut nonce = [0u8; TAMANHO_NONCE];
     getrandom::getrandom(&mut nonce)
@@ -355,17 +444,56 @@ pub fn decifrar_objeto(
             })?,
     );
 
+    let corpo_decifrado: &[u8] = if cabecalho.versao_formato == VERSAO_FORMATO_PADDED {
+        if !eh_tamanho_faixa_aead(blob.len()) {
+            return Err(ErroRede::FormatoInvalido(format!(
+                "blob v2 com tamanho {} bytes não corresponde a uma faixa de padding AEAD",
+                blob.len()
+            )));
+        }
+        if plaintext_bruto.len() < TAMANHO_PREFIXO_PADDING_AEAD {
+            return Err(ErroRede::FormatoInvalido(
+                "plaintext v2 menor que o prefixo interno de padding".into(),
+            ));
+        }
+        let mut pref = [0u8; TAMANHO_PREFIXO_PADDING_AEAD];
+        pref.copy_from_slice(&plaintext_bruto[..TAMANHO_PREFIXO_PADDING_AEAD]);
+        let real_len = usize::try_from(u64::from_le_bytes(pref)).map_err(|_| {
+            ErroRede::FormatoInvalido("comprimento real do padding AEAD não cabe em usize".into())
+        })?;
+        let disponivel = plaintext_bruto.len() - TAMANHO_PREFIXO_PADDING_AEAD;
+        if real_len > disponivel {
+            return Err(ErroRede::FormatoInvalido(
+                "comprimento real interno maior que o plaintext padded".into(),
+            ));
+        }
+        if tamanho_faixa_aead(real_len) != blob.len() {
+            return Err(ErroRede::FormatoInvalido(
+                "tamanho do blob v2 não corresponde à faixa mínima do comprimento interno".into(),
+            ));
+        }
+        let fim = TAMANHO_PREFIXO_PADDING_AEAD + real_len;
+        if plaintext_bruto[fim..].iter().any(|&b| b != 0) {
+            return Err(ErroRede::FormatoInvalido(
+                "bytes de padding AEAD não são zero (payload adulterado)".into(),
+            ));
+        }
+        &plaintext_bruto[TAMANHO_PREFIXO_PADDING_AEAD..fim]
+    } else {
+        &plaintext_bruto
+    };
+
     let saida = match cabecalho.compressao {
         Compressao::Nenhuma => {
-            if plaintext_bruto.len() > limite_descomprimido {
+            if corpo_decifrado.len() > limite_descomprimido {
                 return Err(ErroRede::FormatoInvalido(format!(
                     "payload ({} bytes) excede o limite máximo permitido ({limite_descomprimido} bytes)",
-                    plaintext_bruto.len()
+                    corpo_decifrado.len()
                 )));
             }
-            plaintext_bruto.to_vec()
+            corpo_decifrado.to_vec()
         }
-        Compressao::Deflate => descomprimir_deflate(&plaintext_bruto, limite_descomprimido)?,
+        Compressao::Deflate => descomprimir_deflate(corpo_decifrado, limite_descomprimido)?,
         Compressao::Lz4 | Compressao::Zstd => {
             return Err(ErroRede::FormatoInvalido(format!(
                 "compressão {:?} ainda não suportada nesta versão",
@@ -801,5 +929,60 @@ mod testes {
 
         // Chave pública de baixa ordem (all-zero) é rejeitada
         assert!(selar_envelope_x25519(&[0u8; 32], b"ctx", b"segredo").is_err());
+    }
+
+    #[test]
+    fn padding_aead_m1_faixas_ocultam_tamanho_e_retrocompatibilidade_v1() {
+        let k = ChaveSimetrica::gerar_aleatoria().unwrap();
+        let aad_a = aad_exemplo("bancada:m1", 1);
+        let aad_b = AadObjeto {
+            id_objeto: "op-002".into(),
+            ..aad_a.clone()
+        };
+
+        // Faixas determinísticas: 16 KiB, 64 KiB, 256 KiB, 1 MiB, 4 MiB e múltiplos de 4 MiB.
+        assert_eq!(tamanho_faixa_aead(0), 16 * 1024);
+        assert_eq!(tamanho_faixa_aead(100), 16 * 1024);
+        assert_eq!(tamanho_faixa_aead(9_000), 16 * 1024);
+        assert_eq!(tamanho_faixa_aead(20 * 1024), 64 * 1024);
+        assert_eq!(tamanho_faixa_aead(100 * 1024), 256 * 1024);
+        assert_eq!(tamanho_faixa_aead(512 * 1024), 1024 * 1024);
+        assert_eq!(tamanho_faixa_aead(2 * 1024 * 1024), 4 * 1024 * 1024);
+        assert_eq!(tamanho_faixa_aead(5 * 1024 * 1024), 8 * 1024 * 1024);
+
+        // Dois payloads distintos na mesma faixa (100 B vs 9.000 B) produzem exatamente 16 KiB cifrados.
+        let mut cab = cabecalho_exemplo(k.as_bytes(), 1, Compressao::Nenhuma);
+        cab.versao_formato = VERSAO_FORMATO_PADDED;
+
+        let p100 = vec![0x41u8; 100];
+        let p9000 = vec![0x42u8; 9_000];
+        let blob100 = cifrar_objeto(k.as_bytes(), &cab, &aad_a, &p100).unwrap();
+        let blob9000 = cifrar_objeto(k.as_bytes(), &cab, &aad_b, &p9000).unwrap();
+
+        assert_eq!(blob100.len(), 16 * 1024);
+        assert_eq!(blob9000.len(), 16 * 1024);
+        assert!(eh_tamanho_faixa_aead(blob100.len()));
+        // Nenhum prefixo de comprimento real em claro fora do AEAD.
+        assert_ne!(&blob100[..8], &(100u64).to_le_bytes());
+        assert_ne!(&blob9000[..8], &(9_000u64).to_le_bytes());
+
+        let (c1, d1) = decifrar_objeto(k.as_bytes(), &aad_a, &blob100, 32 * 1024).unwrap();
+        let (c2, d2) = decifrar_objeto(k.as_bytes(), &aad_b, &blob9000, 32 * 1024).unwrap();
+        assert_eq!(c1.versao_formato, VERSAO_FORMATO_PADDED);
+        assert_eq!(c2.versao_formato, VERSAO_FORMATO_PADDED);
+        assert_eq!(d1, p100);
+        assert_eq!(d2, p9000);
+
+        // Retrocompatibilidade: v1 (sem padding AEAD) continua abrindo normalmente.
+        let cab_v1 = cabecalho_exemplo(k.as_bytes(), 1, Compressao::Deflate);
+        let blob_v1 = cifrar_objeto(k.as_bytes(), &cab_v1, &aad_a, &p9000).unwrap();
+        assert_lt_faixa(blob_v1.len(), 16 * 1024);
+        let (c_v1, d_v1) = decifrar_objeto(k.as_bytes(), &aad_a, &blob_v1, 32 * 1024).unwrap();
+        assert_eq!(c_v1.versao_formato, VERSAO_FORMATO);
+        assert_eq!(d_v1, p9000);
+    }
+
+    fn assert_lt_faixa(a: usize, b: usize) {
+        assert!(a < b, "{a} deveria ser menor que {b}");
     }
 }

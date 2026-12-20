@@ -195,20 +195,35 @@ fn hex_minusculo(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Fator aplicado a todos os prazos de `aguardar_ate`.
+///
+/// O prazo só custa tempo quando a condição não chega: teste que converge sai na hora. Os nós ficam
+/// no mesmo runtime `current_thread` do teste e o runner de CI (4 vCPUs, 4 testes por vez) dá a cada
+/// teste cerca de ¼ de CPU. Medido com `--cpus=1 --test-threads=4`: a etapa de rebase do
+/// `e2e_r1_a1` consome ~1 s de CPU em build `debug`, o que vira vários segundos de relógio nesse
+/// regime, e o protocolo não espera nenhum relógio para convergir (é só CPU).
+const FATOR_PRAZO: u32 = 2;
+
+/// Intervalo entre avaliações da condição. A condição roda de forma síncrona na thread que também
+/// executa os dois nós (abre bancos SQLite, lê itens e o estado da rede); avaliar a cada 35 ms
+/// tomava parte da CPU de que o próprio protocolo precisa para convergir.
+const INTERVALO_POLL: Duration = Duration::from_millis(150);
+
 async fn aguardar_ate<F>(prazo: Duration, mut cond: F, descricao: &str)
 where
     F: FnMut() -> bool,
 {
     let inicio = Instant::now();
+    let limite = prazo * FATOR_PRAZO;
     loop {
         if cond() {
             return;
         }
         assert!(
-            inicio.elapsed() < prazo,
-            "timeout ({prazo:?}) aguardando condição: {descricao}"
+            inicio.elapsed() < limite,
+            "timeout ({limite:?}) aguardando condição: {descricao}"
         );
-        tokio::time::sleep(Duration::from_millis(35)).await;
+        tokio::time::sleep(INTERVALO_POLL).await;
     }
 }
 

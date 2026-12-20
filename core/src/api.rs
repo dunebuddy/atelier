@@ -712,7 +712,8 @@ fn prefixo_relativo_na_bancada(raiz: &std::path::Path, pasta: &std::path::Path) 
     }
 }
 
-/// Acorda o motor de sync P1 / Cofre após gravação externa em `atelier.db` ou `cofre.db` (ex.: `atelier-mcp`).
+/// Acorda o motor de sync P1 / Cofre / Chat após gravação externa em `atelier.db`, `cofre.db` ou `chat.db` (ex.: `atelier-mcp`).
+/// `escopo`: `bancada` (padrão), `cofre`, `chat` (aceita `canal_uuid` opcional e dispensa bancada) ou `todos`.
 /// Protegida pela `guarda` global de loopback e validação contra `cfg.bancadas`.
 async fn sync_notificar(State(b): State<Banco>, body: Option<Json<Value>>) -> R {
     let pedido = body.map(|Json(v)| v).unwrap_or(Value::Null);
@@ -729,8 +730,25 @@ async fn sync_notificar(State(b): State<Banco>, body: Option<Json<Value>>) -> R 
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("bancada");
-    if !matches!(escopo, "bancada" | "cofre" | "todos") {
+    if !matches!(escopo, "bancada" | "cofre" | "chat" | "todos") {
         return Err(Erro::Invalido(format!("escopo inválido: {escopo}")));
+    }
+
+    // o chat vive em `chat.db`, fora de qualquer bancada: não exige bancada ativa
+    let notifica_chat = matches!(escopo, "chat" | "todos");
+    if notifica_chat {
+        let canal_uuid = pedido
+            .get("canal_uuid")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        #[cfg(feature = "rede")]
+        b.rede.notificar_chat_sujo(canal_uuid);
+        #[cfg(not(feature = "rede"))]
+        let _ = canal_uuid;
+    }
+    if escopo == "chat" {
+        return Ok(Json(json!({ "ok": true, "ativo": cfg!(feature = "rede") })));
     }
 
     let alvo = match caminho_explicito {

@@ -249,8 +249,15 @@ fn bancada_privada_nao_entra_em_canal_que_sai_da_maquina() {
     assert!(s == 400 && r.contains(porque), "{s} {r}");
     let novo = Canal(pedir("POST", "/api/chat/canais", json!({ "nome": "Local", "assunto": "x", "membros": [privado.endereco] }))["id"].as_i64().unwrap());
     assert_eq!(novo.ver()["privado_local"], true, "só de privados: 100% local");
+    // o que fica nesta máquina nunca entra na lista do que o sync de chat leva aos outros computadores
+    let (u_so_privado, u_misto, u_novo) = (uuid_do_canal(&so_privado), uuid_do_canal(&misto), uuid_do_canal(&novo));
+    let sincronizaveis = chat(|c| sync::listar_canais_sincronizaveis(c).unwrap());
+    assert!(!sincronizaveis.contains(&u_so_privado) && !sincronizaveis.contains(&u_novo), "privado_local não sincroniza: {sincronizaveis:?}");
+    assert!(sincronizaveis.contains(&u_misto) && sincronizaveis.iter().any(|u| u == "diretorio"), "o público e o diretório sincronizam");
     // nada disso aparece com a rede desligada
     rede(EstadoRedeChatSnapshot::default());
+    let sincronizaveis = chat(|c| sync::listar_canais_sincronizaveis(c).unwrap());
+    assert!(sincronizaveis.contains(&u_so_privado), "sem rede ativa, nada é privado");
     assert_eq!(so_privado.ver()["privado_local"], false);
     assert_eq!(falar(&misto, &privado).0, 200);
 }

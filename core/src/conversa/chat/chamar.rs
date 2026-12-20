@@ -164,11 +164,15 @@ const PRIVADA: &str = "Esta conversa pertence a uma bancada privada/não publica
 
 /// Um canal só de agentes de bancadas privadas nunca sai da máquina: `privado_local`. Vazio, o geral e os outros não são.
 pub(super) fn canal_privado_local(c: &Connection, k: &Canal) -> bool {
-    let snap = estado_rede();
+    canal_privado_com(c, k, &estado_rede())
+}
+
+/// Como [`canal_privado_local`], com o estado da rede já lido (quem confere vários canais lê uma vez só).
+pub(super) fn canal_privado_com(c: &Connection, k: &Canal, snap: &EstadoRedeChatSnapshot) -> bool {
     if !snap.rede_ativa || k.especie == "geral" {
         return false;
     }
-    banco::membros(c, k.id).is_ok_and(|m| !m.is_empty() && m.iter().all(|a| bancada_privada(c, &snap, a)))
+    banco::membros(c, k.id).is_ok_and(|m| !m.is_empty() && m.iter().all(|a| bancada_privada(c, snap, a)))
 }
 
 /// Quem vai ser chamado ou convidado (`alvos`) pode entrar neste canal? Com a rede ativa, um agente de bancada privada só fala

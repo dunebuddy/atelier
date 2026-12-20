@@ -19,6 +19,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub use crate::db::{ReservaRpcRequest, concluir_rpc_request, reservar_rpc_request};
+use crate::conversa::chat::rotas::dominio::LicencaRemota;
 use crate::conversa::opcao_permissao_remota_permitida;
 
 use super::tipos::{PapelDispositivo, serde_bytes_b64};
@@ -154,6 +155,29 @@ pub enum MensagemRpc {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         motivo: Option<String>,
     },
+    /// `chat.chamar`: pede ao `Par` que detém o Bastão da conversa que acorde o agente do chamado.
+    /// `licenca` é um enum fechado (`planeja` | `pede`): `yolo` nem desserializa.
+    ChatChamar {
+        request_uuid: String,
+        canal_uuid: String,
+        mensagem_uuid: String,
+        chamado_uuid: String,
+        agente_uuid: String,
+        bancada_id: String,
+        conversa_uuid: String,
+        geracao_esperada: u64,
+        licenca: LicencaRemota,
+    },
+    ChatChamarResp {
+        request_uuid: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codigo: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
+        #[serde(default)]
+        duplicata: bool,
+    },
     HandoffTela {
         bancada_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -188,6 +212,19 @@ pub struct ConversaCmdResp {
     pub erro: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codigo: Option<String>,
+    #[serde(default)]
+    pub duplicata: bool,
+}
+
+/// Resposta de `chat.chamar` (`MensagemRpc::ChatChamarResp`) entregue ao solicitante.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ChatChamarResp {
+    pub request_uuid: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codigo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erro: Option<String>,
     #[serde(default)]
     pub duplicata: bool,
 }
@@ -367,6 +404,9 @@ pub enum OperacaoPoliticaRpc<'a> {
         bancada_id: &'a str,
     },
     HandoffTela {
+        bancada_id: &'a str,
+    },
+    ChatChamar {
         bancada_id: &'a str,
     },
 }
@@ -592,6 +632,7 @@ pub fn validar_politica_rpc(
             | OperacaoPoliticaRpc::BastaoPedir { .. }
             | OperacaoPoliticaRpc::Assinar { .. }
             | OperacaoPoliticaRpc::Anexo { .. }
+            | OperacaoPoliticaRpc::ChatChamar { .. }
     );
     if ctx.controle_remoto_bloqueado && bloqueavel_por_kill_switch {
         return Err(NegacaoPoliticaRpc::nova(
@@ -606,7 +647,8 @@ pub fn validar_politica_rpc(
         | OperacaoPoliticaRpc::Cmd { bancada_id, .. }
         | OperacaoPoliticaRpc::Anexo { bancada_id }
         | OperacaoPoliticaRpc::BastaoPedir { bancada_id }
-        | OperacaoPoliticaRpc::HandoffTela { bancada_id } => bancada_id,
+        | OperacaoPoliticaRpc::HandoffTela { bancada_id }
+        | OperacaoPoliticaRpc::ChatChamar { bancada_id } => bancada_id,
     };
 
     // 3. Regras específicas de Companion: escopo de bancadas autorizadas, sem Bastão, sem Trocar,
@@ -624,6 +666,12 @@ pub fn validar_politica_rpc(
                 return Err(NegacaoPoliticaRpc::nova(
                     "papel_nao_autorizado",
                     "companion não pode assumir ou pedir o Bastão",
+                ));
+            }
+            OperacaoPoliticaRpc::ChatChamar { .. } => {
+                return Err(NegacaoPoliticaRpc::nova(
+                    "papel_nao_autorizado",
+                    "companion não pode chamar agente pelo chat: só um Par do mesmo dono",
                 ));
             }
             OperacaoPoliticaRpc::Cmd {

@@ -19,6 +19,7 @@ pub mod protocolo_p1;
 pub mod rpc;
 pub mod semente;
 pub mod sync_catalogo;
+pub mod sync_chat;
 pub mod sync_cofre;
 pub mod sync_p1;
 pub mod tipos;

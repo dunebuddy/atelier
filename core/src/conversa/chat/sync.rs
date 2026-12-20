@@ -712,12 +712,31 @@ pub fn max_seq_canal(c: &Connection, canal_uuid: &str) -> Res<i64> {
     )?)
 }
 
+/// Os canais que podem sair desta máquina: com uuid, mais o diretório. Um canal `privado_local` (só de agentes de bancada
+/// privada) nunca entra: ele fica aqui.
 pub fn listar_canais_sincronizaveis(c: &Connection) -> Res<Vec<String>> {
-    Ok(
-        c.prepare("SELECT uuid FROM canais WHERE uuid <> '' UNION SELECT 'diretorio' ORDER BY 1")?
-            .query_map([], |r| r.get(0))?
-            .collect::<Result<_, _>>()?,
-    )
+    let candidatos: Vec<(i64, String)> = c
+        .prepare("SELECT id, uuid FROM canais WHERE uuid <> ''")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    // o estado da rede só é lido se há canal além do geral (que nunca é privado)
+    let snap = candidatos
+        .iter()
+        .any(|(_, u)| u != CANAL_GERAL_UUID)
+        .then(super::chamar::estado_rede);
+    let mut uuids = vec![ESCOPO_DIRETORIO.to_string()];
+    for (id, uuid) in candidatos {
+        if uuid != CANAL_GERAL_UUID
+            && let Some(snap) = &snap
+            && super::chamar::canal_privado_com(c, &super::banco::canal(c, id)?, snap)
+        {
+            continue;
+        }
+        uuids.push(uuid);
+    }
+    uuids.sort();
+    uuids.dedup();
+    Ok(uuids)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

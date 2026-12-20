@@ -67,7 +67,7 @@ use super::protocolo_p1::{
     abrir_e_validar_catalogo_sync, resolver_autor_para_relay, selar_catalogo_sync,
 };
 use super::rpc::{
-    AcaoConversaRemota, ContextoPoliticaRpc, ConversaAnexoResp, ConversaBastaoCeder,
+    AcaoConversaRemota, ChatChamarResp, ContextoPoliticaRpc, ConversaAnexoResp, ConversaBastaoCeder,
     ConversaCmdResp, HandoffTelaInfo, MensagemRpc, OperacaoPoliticaRpc, ReservaRpcRequest,
     concluir_rpc_request, ler_anexo_conversa_seguro, reservar_rpc_request, sha256_comando_hex,
     validar_politica_rpc,
@@ -77,6 +77,7 @@ use super::sync_catalogo::{
     aplicar_payload_catalogo_sync, conciliar_bancadas_com_config, escolher_chave_catalogo_envio,
     montar_payload_catalogo_sync, preparar_chaves_payload_catalogo_sync, validar_envelope_canal,
 };
+use super::sync_chat::{self, AmbienteRpcChat, CtxChat, EstadoSyncChatRuntime, LoteChat, PedidoChatChamar};
 use super::sync_cofre::{
     LoteCofre, aplicar_lote_cofre_remoto, ler_lote_cofre_para_peer, validar_limites_lote_cofre,
     validar_lote_cofre_em_memoria,
@@ -479,6 +480,11 @@ enum SinalSyncLocal {
         alvo: String,
         excluir_par: Option<[u8; 32]>,
     },
+    /// O chat tem ops novas (`None`: todos os canais).
+    Chat {
+        canal_uuid: Option<String>,
+        excluir_par: Option<[u8; 32]>,
+    },
 }
 
 /// Metadados de uma conexão de saída registrada no gerente via `conectar_e_registrar_par`.
@@ -840,6 +846,8 @@ pub struct RedeGerente {
     /// ALTO 1.3: pares que anunciaram `suporta_sync_chat = true` no último `CatalogoSync`
     /// (pares v0.5.3 nunca entram). Limpo na desconexão do par.
     pares_com_sync_chat: Mutex<HashSet<[u8; 32]>>,
+    /// Estado de runtime do sync de chat (`sync_chat.rs`). Lock curto: nunca ao entrar no banco do chat.
+    sync_chat: Mutex<EstadoSyncChatRuntime>,
     /// Serializa a criação de `K_canal_v1` local (evita duas `v = 1` do mesmo canal no mesmo nó).
     barreira_canais: Mutex<()>,
     sujas_tx: Mutex<Option<mpsc::UnboundedSender<SinalSyncLocal>>>,
@@ -863,6 +871,8 @@ pub struct RedeGerente {
     supressao_eco: Arc<MapaSupressaoEco>,
     watcher_debounce: Duration,
     watcher_habilitado: bool,
+    /// Só em testes: trata todo par como se fosse v0.5.3 (nunca anuncia `suporta_sync_chat`).
+    ignorar_suporte_sync_chat_teste: bool,
     watcher_controle: Mutex<Option<ControleWatcher>>,
 
     filtro_descoberta: Arc<Mutex<FiltroAntiReplay>>,
@@ -933,6 +943,7 @@ impl RedeGerente {
             cofre_watermarks_pedidos_em_aberto: Mutex::new(HashSet::new()),
             bancadas_por_par: Mutex::new(HashMap::new()),
             pares_com_sync_chat: Mutex::new(HashSet::new()),
+            sync_chat: Mutex::new(EstadoSyncChatRuntime::novo()),
             barreira_canais: Mutex::new(()),
             sujas_tx: Mutex::new(None),
             assinaturas_rpc: Arc::new(Mutex::new(HashMap::new())),
@@ -953,6 +964,7 @@ impl RedeGerente {
             supressao_eco: Arc::new(MapaSupressaoEco::default()),
             watcher_debounce: DEBOUNCE_WATCHER_PADRAO,
             watcher_habilitado: true,
+            ignorar_suporte_sync_chat_teste: false,
             watcher_controle: Mutex::new(None),
             filtro_descoberta: Arc::new(Mutex::new(FiltroAntiReplay::default())),
             cache_diagnostico_chaveiro: Mutex::new(None),
@@ -995,6 +1007,13 @@ impl RedeGerente {
     /// Configura o tempo de debounce do watcher de arquivos (para testes).
     pub fn com_watcher_debounce_teste(mut self, debounce: Duration) -> Self {
         self.watcher_debounce = debounce;
+        self
+    }
+
+    /// Faz este nó tratar os pares como v0.5.3, sem sync de chat (exclusivo para testes de retrocompatibilidade).
+    #[doc(hidden)]
+    pub fn com_pares_sem_sync_chat_teste(mut self, sem_suporte: bool) -> Self {
+        self.ignorar_suporte_sync_chat_teste = sem_suporte;
         self
     }
 
@@ -1962,6 +1981,11 @@ impl RedeGerente {
         for (par_pub, tx) in pares_cofre {
             self.enviar_watermarks_cofre_para_par(par_pub, &tx, None)
                 .await;
+            // o chat só vai a pares que entendem `MensagemP1::Chat*` (v0.5.4+)
+            if self.par_suporta_sync_chat(&par_pub) {
+                self.enviar_watermarks_chat_para_par(par_pub, &tx, None)
+                    .await;
+            }
         }
         Ok(())
     }
@@ -2015,6 +2039,8 @@ impl RedeGerente {
             cat_opt.as_ref(),
             estado_conf_opt.as_ref(),
         );
+        // as ops de chat que faltam chegar aos pares contam como pendência (lidas da RAM, sem tocar o chat.db)
+        let pendencias_sync = pendencias_sync.saturating_add(self.pendencias_chat());
         let p1_em_dia = self.calcular_p1_em_dia(
             &cfg_rede,
             &bancadas_cfg,
@@ -6153,6 +6179,7 @@ impl RedeGerente {
         // Encerrada imediatamente em `parar_ouvintes_e_conexoes_sem_lock` (`pausar_rede`).
         let (sujas_tx, mut sujas_rx) = mpsc::unbounded_channel::<SinalSyncLocal>();
         *self.sujas_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(sujas_tx);
+        self.registrar_integracao_chat();
         let mut parar_push_rx = parar_tx.subscribe();
         let gerente_push = Arc::clone(self);
         let tarefa_sync_push = Some(tokio::spawn(async move {
@@ -6174,12 +6201,14 @@ impl RedeGerente {
                 let mut bancadas_alvo: BTreeMap<String, Option<[u8; 32]>> = BTreeMap::new();
                 let mut watermarks_alvo: BTreeSet<String> = BTreeSet::new();
                 let mut cofres_alvo: BTreeMap<String, Option<[u8; 32]>> = BTreeMap::new();
+                let mut chats_alvo: BTreeMap<Option<String>, Option<[u8; 32]>> = BTreeMap::new();
 
                 let acumular = |sinal: SinalSyncLocal,
                                 catalogo: &mut Option<(bool, Option<[u8; 32]>)>,
                                 bancadas: &mut BTreeMap<String, Option<[u8; 32]>>,
                                 watermarks: &mut BTreeSet<String>,
-                                cofres: &mut BTreeMap<String, Option<[u8; 32]>>| {
+                                cofres: &mut BTreeMap<String, Option<[u8; 32]>>,
+                                chats: &mut BTreeMap<Option<String>, Option<[u8; 32]>>| {
                     match sinal {
                         SinalSyncLocal::Catalogo {
                             publicar_novas,
@@ -6222,6 +6251,16 @@ impl RedeGerente {
                                 })
                                 .or_insert(excluir_par);
                         }
+                        SinalSyncLocal::Chat { canal_uuid, excluir_par } => {
+                            chats
+                                .entry(canal_uuid)
+                                .and_modify(|prev| {
+                                    if *prev != excluir_par {
+                                        *prev = None;
+                                    }
+                                })
+                                .or_insert(excluir_par);
+                        }
                     }
                 };
                 acumular(
@@ -6230,6 +6269,7 @@ impl RedeGerente {
                     &mut bancadas_alvo,
                     &mut watermarks_alvo,
                     &mut cofres_alvo,
+                    &mut chats_alvo,
                 );
 
                 // Janela de debounce coalescendo rajadas de escrita
@@ -6250,6 +6290,7 @@ impl RedeGerente {
                                 &mut bancadas_alvo,
                                 &mut watermarks_alvo,
                                 &mut cofres_alvo,
+                                &mut chats_alvo,
                             ),
                             None => return,
                         }
@@ -6286,6 +6327,11 @@ impl RedeGerente {
                 for (alvo, excluir) in cofres_alvo {
                     gerente_push
                         .processar_push_cofres(Some(alvo.as_str()), excluir)
+                        .await;
+                }
+                for (canal, excluir) in chats_alvo {
+                    gerente_push
+                        .processar_push_chat(canal.as_deref(), excluir)
                         .await;
                 }
             }
@@ -6557,6 +6603,10 @@ impl RedeGerente {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.sync_chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .limpar_tudo();
         self.canais_carga_conectando
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -6604,6 +6654,10 @@ impl RedeGerente {
             wm_abertos.retain(|(p, _)| p != pk);
             cofre_em_voo.retain(|(p, _), _| p != pk);
             cofre_wm_abertos.retain(|(p, _)| p != pk);
+            self.sync_chat
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .limpar_par(pk);
             self.enderecos_escuta_par
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -7029,6 +7083,11 @@ impl RedeGerente {
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .retain(|(p, _)| p != &par_pub);
+                                gerente_cons
+                                    .sync_chat
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .limpar_par(&par_pub);
                             }
                         },
                         QuadroUrgente::P1(msg_p1) => {
@@ -7185,6 +7244,11 @@ impl RedeGerente {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .retain(|(p, _)| p != &par_pub);
+                gerente_c
+                    .sync_chat
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .limpar_par(&par_pub);
                 let device_id_par = gerente_c.device_id_do_par(&par_pub);
                 gerente_c.emitir_tela(json!({
                     "acao": "rede",
@@ -8153,6 +8217,9 @@ impl RedeGerente {
                             self.enviar_watermarks_para_par(par_pub, tx_out, None).await;
                             self.enviar_watermarks_cofre_para_par(par_pub, tx_out, None)
                                 .await;
+                            // só vai a quem anunciou `suporta_sync_chat` (a função confere)
+                            self.enviar_watermarks_chat_para_par(par_pub, tx_out, None)
+                                .await;
                         }
                         false
                     }
@@ -8602,43 +8669,620 @@ impl RedeGerente {
                 }
             }
 
-            // Sync de chat por canal (`K_canal_vN`): o motor `sync_chat.rs` entra na Onda 2.
-            // Até lá, os quadros são aceitos e descartados sem derrubar a conexão.
-            MensagemP1::ChatWatermarksPedido { canal_uuid, .. } => {
-                let _ = self.tratar_chat_p1_pendente(par_pub, "chat_watermarks_pedido", &canal_uuid);
-                false
+            // Sync de chat por canal (`K_canal_vN`): o motor vive em `sync_chat.rs`. Quadro de entrada nunca é
+            // barrado por `par_suporta_sync_chat`: quem o manda já falou de chat; só o que SAI exige o anúncio.
+            MensagemP1::ChatWatermarksPedido { canal_uuid, encarnacao_id, .. } => {
+                let res = self
+                    .com_ctx_chat(par_pub, move |g, ctx| {
+                        sync_chat::tratar_watermarks_pedido(&g.sync_chat, ctx, &canal_uuid, &encarnacao_id)
+                    })
+                    .await;
+                match res {
+                    Ok(Some(r)) => {
+                        if let Ok(b) = serde_json::to_vec(&r.resposta) {
+                            let _ = tx_out.send(b).await;
+                        }
+                        if let Some(rev) = r.pedido_reverso
+                            && let MensagemP1::ChatWatermarksPedido { canal_uuid, .. } = &rev
+                        {
+                            let canal = canal_uuid.clone();
+                            if let Ok(b) = serde_json::to_vec(&rev)
+                                && tx_out.send(b).await.is_err()
+                            {
+                                self.liberar_chat_pedido(&par_pub, &canal);
+                            }
+                        }
+                        false
+                    }
+                    Ok(None) => false,
+                    Err(e) => self.erro_chat_p1(tx_out, e).await,
+                }
             }
-            MensagemP1::ChatWatermarksResposta { canal_uuid, .. } => {
-                let _ =
-                    self.tratar_chat_p1_pendente(par_pub, "chat_watermarks_resposta", &canal_uuid);
-                false
+            MensagemP1::ChatWatermarksResposta {
+                canal_uuid,
+                ultimo_seq_que_tenho_de_ti,
+                canal_ausente,
+                encarnacao_id,
+                ..
+            } => {
+                let res = self
+                    .com_ctx_chat(par_pub, move |g, ctx| {
+                        sync_chat::tratar_watermarks_resposta(
+                            &g.sync_chat,
+                            ctx,
+                            &canal_uuid,
+                            ultimo_seq_que_tenho_de_ti,
+                            canal_ausente,
+                            &encarnacao_id,
+                        )
+                    })
+                    .await;
+                match res {
+                    Ok(Some(Some(lote))) => {
+                        self.enviar_lote_chat(&par_pub, tx_out, lote).await;
+                        false
+                    }
+                    Ok(_) => false,
+                    Err(e) => self.erro_chat_p1(tx_out, e).await,
+                }
             }
-            MensagemP1::ChatOpsLote { canal_uuid, .. } => {
-                let _ = self.tratar_chat_p1_pendente(par_pub, "chat_ops_lote", &canal_uuid);
-                false
+            MensagemP1::ChatOpsLote {
+                canal_uuid,
+                chave_versao,
+                seq_inicio,
+                seq_fim,
+                mais_disponiveis,
+                ops,
+            } => {
+                let lote = LoteChat { canal_uuid, chave_versao, seq_inicio, seq_fim, mais_disponiveis, ops };
+                let canal = lote.canal_uuid.clone();
+                let res = self
+                    .com_ctx_chat(par_pub, move |g, ctx| sync_chat::tratar_ops_lote(&g.sync_chat, ctx, &lote))
+                    .await;
+                match res {
+                    Ok(Some(ef)) => {
+                        if let Ok(b) = serde_json::to_vec(&ef.ack) {
+                            let _ = tx_out.send(b).await;
+                        }
+                        for sinal in &ef.sinais {
+                            self.emitir_tela(json!({
+                                "acao": "rede",
+                                "evento": "sinal_atencao",
+                                "tipo": "pedido_ajuda_chat",
+                                "motivo": sinal.resumo,
+                                "entidade_uuid": sinal.entidade_uuid,
+                            }));
+                        }
+                        if ef.aplicadas > 0 {
+                            // quem mais está ligado a nós (A -> B -> C) também recebe o que veio de A
+                            self.enviar_sinal_chat(Some(&canal), Some(par_pub));
+                            let p1_em_dia = self.p1_em_dia_atual_async().await;
+                            self.emitir_tela(json!({
+                                "acao": "rede",
+                                "evento": "sync_chat",
+                                "canal_uuid": canal,
+                                "aplicadas": ef.aplicadas,
+                                "p1_em_dia": p1_em_dia,
+                            }));
+                        }
+                        false
+                    }
+                    Ok(None) => false,
+                    Err(e) => self.erro_chat_p1(tx_out, e).await,
+                }
             }
-            MensagemP1::ChatAck { canal_uuid, .. } => {
-                let _ = self.tratar_chat_p1_pendente(par_pub, "chat_ack", &canal_uuid);
-                false
+            MensagemP1::ChatAck { canal_uuid, ate_seq, .. } => {
+                let res = self
+                    .com_ctx_chat(par_pub, move |g, ctx| sync_chat::tratar_ack(&g.sync_chat, ctx, &canal_uuid, ate_seq))
+                    .await;
+                match res {
+                    Ok(Some(Some(lote))) => {
+                        self.enviar_lote_chat(&par_pub, tx_out, lote).await;
+                        false
+                    }
+                    Ok(_) => false,
+                    Err(e) => self.erro_chat_p1(tx_out, e).await,
+                }
             }
         }
     }
 
-    /// Ponto de encaixe da Onda 2 (`sync_chat.rs`) para `MensagemP1::Chat*`: hoje só registra
-    /// (em build de depuração) e devolve `Ok(())`.
-    fn tratar_chat_p1_pendente(
-        &self,
-        par_pub: [u8; 32],
-        tipo: &str,
-        canal_uuid: &str,
-    ) -> ResRede<()> {
-        if cfg!(debug_assertions) {
-            eprintln!(
-                "[atelier-rede] debug: {tipo} do par {} para o canal '{canal_uuid}' ignorado (sync de chat ainda não habilitado)",
-                &hex_minusculo(&par_pub)[..8]
-            );
+    // ---------- chat: colagem com `sync_chat.rs` ----------
+
+    /// Contexto de segurança do sync de chat com `par_pub`: só `Par` ativo (nunca `Companion`/`Librarian`).
+    fn carregar_ctx_chat_sync(&self, par_pub: [u8; 32]) -> ResRede<Option<CtxChat>> {
+        let caminho_cat = self.caminho_catalogo();
+        if !caminho_cat.exists() {
+            return Ok(None);
         }
-        Ok(())
+        let cat = CatalogoDono::abrir(&caminho_cat)?;
+        let Some(identidade) = cat.obter_identidade()? else {
+            return Ok(None);
+        };
+        let Some(anel) = self.chaveiro.carregar_anel(&identidade.dono_id)? else {
+            return Ok(None);
+        };
+        let estado = cat.reconstruir_estado_atual()?;
+        exigir_par_ativo_cofre(&cat, &estado, &anel.device_ed25519_pub(), &par_pub)?;
+        let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
+            .map_err(|e| ErroRede::Io(e.to_string()))?;
+        CtxChat::novo(identidade.dono_id, anel, estado, dev.device_id, par_pub).map(Some)
+    }
+
+    /// Roda `f` em `spawn_blocking` com o contexto do par. O banco do chat só é tocado lá dentro, sem
+    /// nenhum lock do gerente seguro. `None`: a rede ainda não tem identidade/chaves.
+    async fn com_ctx_chat<T: Send + 'static>(
+        self: &Arc<Self>,
+        par_pub: [u8; 32],
+        f: impl FnOnce(&RedeGerente, &CtxChat) -> ResRede<T> + Send + 'static,
+    ) -> ResRede<Option<T>> {
+        let g = Arc::clone(self);
+        tokio::task::spawn_blocking(move || match g.carregar_ctx_chat_sync(par_pub)? {
+            Some(ctx) => f(&g, &ctx).map(Some),
+            None => Ok(None),
+        })
+        .await
+        .map_err(|e| ErroRede::Io(format!("falha na tarefa de sync de chat: {e}")))?
+    }
+
+    fn liberar_chat_pedido(&self, par_pub: &[u8; 32], canal: &str) {
+        self.sync_chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .desmarcar_pedido(par_pub, canal);
+    }
+
+    /// Responde um erro de sync de chat ao par. `true` derruba a conexão (dispositivo revogado).
+    async fn erro_chat_p1(&self, tx_out: &mpsc::Sender<Vec<u8>>, e: ErroRede) -> bool {
+        let derrubar = matches!(e, ErroRede::DispositivoRevogado(_));
+        if let Ok(b) = serde_json::to_vec(&MensagemControleRede::ErroControle {
+            mensagem: e.to_string(),
+        }) {
+            let _ = tx_out.send(b).await;
+        }
+        derrubar
+    }
+
+    /// Manda um lote de chat; se o canal caiu, libera o em voo para o próximo envio.
+    async fn enviar_lote_chat(&self, par_pub: &[u8; 32], tx_out: &mpsc::Sender<Vec<u8>>, lote: LoteChat) {
+        let canal = lote.canal_uuid.clone();
+        if let Ok(bytes) = serde_json::to_vec(&MensagemP1::from(lote))
+            && tx_out.send(bytes).await.is_err()
+        {
+            self.sync_chat
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .liberar_em_voo(par_pub, &canal);
+        }
+    }
+
+    /// Pede ao par (e só a par v0.5.4+) o ponto em que ele está em cada canal de chat.
+    async fn enviar_watermarks_chat_para_par(
+        self: &Arc<Self>,
+        par_pub: [u8; 32],
+        tx_out: &mpsc::Sender<Vec<u8>>,
+        filtro_canal: Option<String>,
+    ) {
+        // par v0.5.3 não conhece `Chat*`: nunca recebe `ChatWatermarksPedido`
+        if !self.par_suporta_sync_chat(&par_pub) {
+            return;
+        }
+        let Ok(Some(pedidos)) = self
+            .com_ctx_chat(par_pub, move |g, ctx| {
+                sync_chat::montar_pedidos_watermarks(&g.sync_chat, ctx, filtro_canal.as_deref())
+            })
+            .await
+        else {
+            return;
+        };
+        for msg in pedidos {
+            let canal = match &msg {
+                MensagemP1::ChatWatermarksPedido { canal_uuid, .. } => Some(canal_uuid.clone()),
+                _ => None,
+            };
+            if let Ok(bytes) = serde_json::to_vec(&msg)
+                && tx_out.send(bytes).await.is_err()
+                && let Some(c) = canal
+            {
+                self.liberar_chat_pedido(&par_pub, &c);
+            }
+        }
+    }
+
+    /// Garante `K_canal_v1` para os canais de chat novos (customizados e diretas) quando este nó é `Par` admin ativo.
+    /// Nunca toca `geral` nem `diretorio` (o bootstrap deles é `semear_canais_padrao`) nem canal `privado_local`
+    /// (`listar_canais_sincronizaveis` já o exclui). Criada a chave, o catálogo é anunciado aos pares.
+    async fn reconciliar_chaves_canais_chat(self: &Arc<Self>) {
+        let g = Arc::clone(self);
+        let criou = tokio::task::spawn_blocking(move || g.reconciliar_chaves_canais_chat_sync())
+            .await
+            .unwrap_or(false);
+        if criou {
+            self.notificar_catalogo_broadcast(None);
+        }
+    }
+
+    /// Versão bloqueante de [`Self::reconciliar_chaves_canais_chat`]. `true` se criou alguma chave.
+    fn reconciliar_chaves_canais_chat_sync(&self) -> bool {
+        {
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            if cfg.preferencias.rede.estado != "ativa" {
+                return false;
+            }
+        }
+        let caminho_cat = self.caminho_catalogo();
+        if !caminho_cat.exists() {
+            return false;
+        }
+        let candidatos = {
+            let Ok(cat) = CatalogoDono::abrir(&caminho_cat) else { return false };
+            let Ok(Some(identidade)) = cat.obter_identidade() else { return false };
+            let Ok(Some(anel)) = self.chaveiro.carregar_anel(&identidade.dono_id) else { return false };
+            let Ok(estado) = cat.reconstruir_estado_atual() else { return false };
+            if !estado.eh_admin_ativo(&anel.device_ed25519_pub()) {
+                return false;
+            }
+            match sync_chat::canais_sem_chave(&self.sync_chat, &anel) {
+                Ok(v) => v,
+                Err(_) => return false,
+            }
+        };
+        let mut criou = false;
+        for canal in candidatos {
+            match self.garantir_chave_canal_interno(&canal, false) {
+                Ok((_, true)) => criou = true,
+                Ok(_) => {}
+                // a chave consta no log mas ainda não chegou aqui: a próxima rodada tenta de novo
+                Err(e) => eprintln!("[atelier-rede] aviso: K_canal do canal de chat '{canal}' não criada agora: {e}"),
+            }
+        }
+        criou
+    }
+
+    /// Empurra ops novas de chat (de um canal, ou de todos) aos pares `Par` que entendem o sync de chat.
+    async fn processar_push_chat(self: &Arc<Self>, filtro_canal: Option<&str>, excluir_par: Option<[u8; 32]>) {
+        // canal novo (customizado ou direta) sem `K_canal`: o admin cria a chave e o catálogo a leva aos pares
+        self.reconciliar_chaves_canais_chat().await;
+        let pares = self.listar_canais_urgentes_cofre_normais();
+        let filtro = filtro_canal.map(str::to_string);
+        for (par_pub, tx) in pares {
+            if excluir_par == Some(par_pub) || !self.par_suporta_sync_chat(&par_pub) {
+                continue;
+            }
+            let f = filtro.clone();
+            let Ok(Some(push)) = self
+                .com_ctx_chat(par_pub, move |g, ctx| sync_chat::coletar_lotes_push(&g.sync_chat, ctx, f.as_deref()))
+                .await
+            else {
+                continue;
+            };
+            for lote in push.lotes {
+                self.enviar_lote_chat(&par_pub, &tx, lote).await;
+            }
+            // canal novo: o par ainda não provou ter a chave, então só se apresenta com o pedido de watermarks
+            for msg in push.pedidos {
+                let canal = match &msg {
+                    MensagemP1::ChatWatermarksPedido { canal_uuid, .. } => Some(canal_uuid.clone()),
+                    _ => None,
+                };
+                if let Ok(bytes) = serde_json::to_vec(&msg)
+                    && tx.send(bytes).await.is_err()
+                    && let Some(c) = canal
+                {
+                    self.liberar_chat_pedido(&par_pub, &c);
+                }
+            }
+        }
+    }
+
+    /// O chat tem ops locais novas (ou alguém avisou, como o `atelier-mcp`): empurra aos pares. Só enfileira
+    /// um sinal coalescido (canal sem limite, sem lock do banco): pode ser chamado de qualquer thread.
+    /// `None`: todos os canais.
+    pub fn notificar_chat_sujo(&self, canal_uuid: Option<&str>) {
+        self.enviar_sinal_chat(canal_uuid, None);
+    }
+
+    fn enviar_sinal_chat(&self, canal_uuid: Option<&str>, excluir_par: Option<[u8; 32]>) {
+        let canal = canal_uuid
+            .map(sync_chat::id_canal)
+            .filter(|c| !c.is_empty())
+            .map(str::to_string);
+        let guard = self.sujas_tx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.send(SinalSyncLocal::Chat { canal_uuid: canal, excluir_par });
+        }
+    }
+
+    /// Dá a este nó um `chat.db` só dele (testes com dois nós no mesmo processo). O motor passa a ler e gravar
+    /// nessa conexão, e este nó não registra os ganchos globais do chat.
+    #[doc(hidden)]
+    pub fn usar_chat_isolado_teste(&self, conexao: Connection) {
+        self.sync_chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .usar_conexao_isolada(conexao);
+    }
+
+    /// A conexão do `chat.db` isolado deste nó (`None` quando usa o global).
+    #[doc(hidden)]
+    pub fn chat_isolado_teste(&self) -> Option<std::sync::Arc<std::sync::Mutex<Connection>>> {
+        self.sync_chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .conexao_isolada()
+    }
+
+    /// Quantas ops de chat ainda faltam chegar aos pares online (mais as que esperam dependência).
+    pub fn pendencias_chat(&self) -> u64 {
+        self.sync_chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pendencias_chat()
+    }
+
+    /// Liga o chat à rede (ganchos globais do processo): o notificador de ops locais, o provedor do estado
+    /// da rede e o despachante de `chat.chamar`. Guardam só uma referência fraca ao gerente.
+    fn registrar_integracao_chat(self: &Arc<Self>) {
+        if self
+            .sync_chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .eh_isolado()
+        {
+            return;
+        }
+        let fraco = Arc::downgrade(self);
+        let f_notif = fraco.clone();
+        crate::conversa::chat::banco::registrar_notificador_sync(move |canais: Vec<String>| {
+            if let Some(g) = f_notif.upgrade() {
+                for canal in canais {
+                    g.notificar_chat_sujo(Some(&canal));
+                }
+            }
+        });
+        let f_estado = fraco.clone();
+        crate::conversa::chat::dominio::registrar_provedor_estado_rede(move || {
+            f_estado
+                .upgrade()
+                .map(|g| g.snapshot_estado_rede_chat())
+                .unwrap_or_default()
+        });
+        let handle = tokio::runtime::Handle::current();
+        crate::conversa::chat::dominio::registrar_despachante_chamado_remoto(move |pedido| {
+            let Some(g) = fraco.upgrade() else {
+                return Err(crate::db::Erro::Invalido("a Rede Pessoal está parada".into()));
+            };
+            handle.spawn(async move {
+                match g.enviar_rpc_chat_chamar(pedido).await {
+                    Ok(r) if r.ok => {}
+                    Ok(r) => eprintln!(
+                        "[atelier-rede] chat.chamar recusado: {} ({})",
+                        r.erro.unwrap_or_default(),
+                        r.codigo.unwrap_or_default()
+                    ),
+                    Err(e) => eprintln!("[atelier-rede] chat.chamar não saiu: {e}"),
+                }
+            });
+            Ok(())
+        });
+    }
+
+    /// O que o chat precisa saber da rede agora. Chamado de qualquer thread: não toca o banco do chat.
+    fn snapshot_estado_rede_chat(&self) -> crate::conversa::chat::dominio::EstadoRedeChatSnapshot {
+        let (rede_ativa, bloqueado, ocultas, bancadas_cfg, selecao) = {
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            let r = &cfg.preferencias.rede;
+            (
+                r.estado == "ativa",
+                r.controle_remoto_bloqueado,
+                r.bancadas_ocultas.clone(),
+                cfg.bancadas.clone(),
+                r.bancadas_sincronizadas.is_some(),
+            )
+        };
+        let mut privadas: HashSet<String> = ocultas.into_iter().collect();
+        if selecao {
+            // Selective Sync ligado: o que não está habilitado aqui também não sai da máquina
+            for b in &bancadas_cfg {
+                if let Some(bid) = ler_bancada_id_existente(&b.caminho)
+                    && !self.bancada_habilitada_localmente(&bid)
+                {
+                    privadas.insert(bid);
+                    privadas.insert(b.caminho.clone());
+                }
+            }
+        }
+        let mut nomes_bancadas = HashMap::new();
+        let mut pares_online = HashMap::new();
+        if rede_ativa {
+            let online: Vec<[u8; 32]> = {
+                let mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
+                mapa.iter()
+                    .filter(|(_, l)| l.iter().any(|c| c.canal == CanalTransporte::Urgente && !c.somente_renovacao))
+                    .map(|(pk, _)| *pk)
+                    .collect()
+            };
+            let caminho_cat = self.caminho_catalogo();
+            if caminho_cat.exists()
+                && let Ok(cat) = CatalogoDono::abrir(&caminho_cat)
+            {
+                for pk in online {
+                    if let Ok(Some(reg)) = cat.obter_dispositivo(&pk)
+                        && reg.papel == PapelDispositivo::Par
+                    {
+                        pares_online.insert(reg.device_id, reg.nome);
+                    }
+                }
+                if let Ok(lista) = cat.listar_bancadas() {
+                    for b in lista {
+                        nomes_bancadas.insert(b.bancada_id, b.nome);
+                    }
+                }
+            }
+        }
+        sync_chat::montar_snapshot_estado_rede(rede_ativa, bloqueado, privadas, pares_online, nomes_bancadas)
+    }
+
+    /// Decide e executa um `chat.chamar` recebido de `par_pub` (síncrono: roda em `spawn_blocking`).
+    fn tratar_chat_chamar_sync(&self, par_pub: [u8; 32], ped: &PedidoChatChamar<'_>) -> ChatChamarResp {
+        let negar = |codigo: &str, erro: String| ChatChamarResp {
+            request_uuid: ped.request_uuid.to_string(),
+            ok: false,
+            codigo: Some(codigo.into()),
+            erro: Some(erro),
+            duplicata: false,
+        };
+        let (reg, bancadas_autorizadas, bloqueado) = match self.carregar_contexto_par_rpc_sync(&par_pub) {
+            Ok(v) => v,
+            Err(e) => return negar("nao_autorizado", e.to_string()),
+        };
+        let dev = match DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier) {
+            Ok(d) => d,
+            Err(e) => return negar("erro_interno", e.to_string()),
+        };
+        let caminho = self.localizar_caminho_bancada_por_id(ped.bancada_id);
+        let privada = {
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            let ocultas = &cfg.preferencias.rede.bancadas_ocultas;
+            ocultas.iter().any(|o| o == ped.bancada_id)
+                || caminho
+                    .as_deref()
+                    .is_some_and(|c| ocultas.iter().any(|o| bancada::mesmo_caminho(o, c)))
+        };
+        let amb = AmbienteRpcChat {
+            papel: reg.papel,
+            par_pub,
+            par_device_id: &reg.device_id,
+            controle_remoto_bloqueado: bloqueado,
+            bancadas_autorizadas: &bancadas_autorizadas,
+            bancada_caminho: caminho,
+            bancada_habilitada: self.bancada_habilitada_localmente(ped.bancada_id),
+            bancada_privada: privada,
+            local: &dev,
+        };
+        sync_chat::executar_chat_chamar(&amb, ped)
+    }
+
+    /// Acha o `Par` ativo `device_id` e a geração do Bastão que a conversa tem aqui.
+    fn resolver_executor_chat_sync(
+        &self,
+        executor_device_id: &str,
+        bancada_id: &str,
+        conversa_uuid: &str,
+    ) -> ResRede<([u8; 32], u64)> {
+        let cat = CatalogoDono::abrir(&self.caminho_catalogo())?;
+        let estado = cat.reconstruir_estado_atual()?;
+        let par_pub = estado
+            .dispositivos
+            .values()
+            .find(|r| {
+                r.device_id == executor_device_id
+                    && r.papel == PapelDispositivo::Par
+                    && r.status == EstadoDispositivo::Ativo
+            })
+            .map(|r| r.device_pub)
+            .ok_or_else(|| {
+                ErroRede::NaoAutorizado("o executor do chamado não é um Par ativo desta rede".into())
+            })?;
+        let caminho = self.localizar_caminho_bancada_por_id(bancada_id).ok_or_else(|| {
+            ErroRede::Invalido(format!("bancada '{bancada_id}' não está sincronizada neste computador"))
+        })?;
+        let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
+            .map_err(|e| ErroRede::Io(e.to_string()))?;
+        let conn = crate::db::abrir_conexao_sync(&bancada::banco_da(&caminho), &dev)
+            .map_err(|e| ErroRede::Banco(e.to_string()))?;
+        let id = crate::conversa::banco::conversa_id_por_uuid(&conn, conversa_uuid)
+            .map_err(|e| ErroRede::Banco(e.to_string()))?
+            .ok_or_else(|| ErroRede::Invalido(format!("conversa '{conversa_uuid}' não encontrada")))?;
+        let geracao = crate::conversa::banco::ler(&conn, id)
+            .map_err(|e| ErroRede::Invalido(e.to_string()))?
+            .mandatario_geracao;
+        Ok((par_pub, geracao.max(0) as u64))
+    }
+
+    /// Cliente do `chat.chamar`: leva ao `Par` que detém o Bastão o pedido de acordar o agente de um chamado.
+    ///
+    /// Só sai para um `Par` online que anunciou `suporta_sync_chat` (par v0.5.3 nunca recebe `ChatChamar`).
+    /// Antes do RPC empurra as ops pendentes do canal, para a mensagem e o chamado chegarem primeiro; se o
+    /// outro lado ainda não os tem (`nao_encontrado`), repete algumas vezes com o mesmo `request_uuid`
+    /// (idempotente: nada roda duas vezes).
+    pub async fn enviar_rpc_chat_chamar(
+        self: &Arc<Self>,
+        pedido: crate::conversa::chat::dominio::PedidoChamadoRemoto,
+    ) -> ResRede<ChatChamarResp> {
+        let g = Arc::clone(self);
+        let (executor, bid, conv) = (
+            pedido.executor_device_id.clone(),
+            pedido.bancada_id.clone(),
+            pedido.conversa_uuid.clone(),
+        );
+        let (par_pub, geracao) =
+            tokio::task::spawn_blocking(move || g.resolver_executor_chat_sync(&executor, &bid, &conv))
+                .await
+                .map_err(|e| ErroRede::Io(format!("falha ao resolver o executor do chamado: {e}")))??;
+        if !self.par_suporta_sync_chat(&par_pub) {
+            return Err(ErroRede::Invalido(
+                "o computador do agente ainda não entende o chat entre computadores (v0.5.3)".into(),
+            ));
+        }
+        let request_uuid = Uuid::new_v4().to_string();
+        let msg = MensagemRpc::ChatChamar {
+            request_uuid: request_uuid.clone(),
+            canal_uuid: pedido.canal_uuid.clone(),
+            mensagem_uuid: pedido.mensagem_uuid.clone(),
+            chamado_uuid: pedido.chamado_uuid.clone(),
+            agente_uuid: pedido.agente_uuid.clone(),
+            bancada_id: pedido.bancada_id.clone(),
+            conversa_uuid: pedido.conversa_uuid.clone(),
+            geracao_esperada: geracao,
+            licenca: pedido.licenca,
+        };
+        let mut ultima: Option<ChatChamarResp> = None;
+        for tentativa in 0..4u32 {
+            if tentativa > 0 {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+            // a mensagem e o chamado vão antes, no mesmo canal ordenado
+            self.processar_push_chat(Some(&pedido.canal_uuid), None).await;
+            let (tx, rx) = oneshot::channel();
+            self.sync_chat
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .registrar_chamada(request_uuid.clone(), par_pub, tx);
+            if let Err(e) = self.enviar_rpc_para_par(&par_pub, &msg).await {
+                self.sync_chat
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .esquecer_chamada(&request_uuid);
+                return Err(e);
+            }
+            let resp = match tokio::time::timeout(Duration::from_secs(sync_chat::TIMEOUT_CHAT_CHAMAR_SEGS), rx).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(_)) => {
+                    return Err(ErroRede::Transporte(
+                        "a conexão com o computador do agente caiu antes da resposta".into(),
+                    ));
+                }
+                Err(_) => {
+                    self.sync_chat
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .esquecer_chamada(&request_uuid);
+                    return Err(ErroRede::Timeout("tempo esgotado aguardando o chat.chamar".into()));
+                }
+            };
+            if resp.ok || resp.codigo.as_deref() != Some("nao_encontrado") {
+                return Ok(resp);
+            }
+            ultima = Some(resp);
+        }
+        Ok(ultima.unwrap_or(ChatChamarResp {
+            request_uuid,
+            ok: false,
+            codigo: Some("nao_encontrado".into()),
+            erro: Some("o chamado ainda não chegou ao computador do agente".into()),
+            duplicata: false,
+        }))
     }
 
     async fn processar_push_bancadas(
@@ -9075,7 +9719,9 @@ impl RedeGerente {
         });
         self.registrar_suporte_sync_chat(
             par_pub,
-            payload.suporta_sync_chat && remetente_eh_par_ativo,
+            payload.suporta_sync_chat
+                && remetente_eh_par_ativo
+                && !self.ignorar_suporte_sync_chat_teste,
         );
 
         // Guard RAII (M6): garante invalidação do cache de segurança na saída da função mesmo em
@@ -9727,6 +10373,7 @@ impl RedeGerente {
                 continue;
             };
             garantir_semente_p1_sync(&conn, &dev, &b.caminho);
+            registrar_dono_local_na_bancada(&conn, &identidade.dono_id);
             let Ok(wm) = ler_estado_watermark(&conn, &reg_par.device_id) else {
                 continue;
             };
@@ -9805,6 +10452,7 @@ impl RedeGerente {
             .map_err(|e| ErroRede::Io(e.to_string()))?;
         let conn = crate::db::abrir_conexao_sync(&arq_banc, &dev)?;
         garantir_semente_p1_sync(&conn, &dev, &caminho_banc);
+        registrar_dono_local_na_bancada(&conn, &identidade.dono_id);
 
         // M6: Se o par recriou o atelier.db com novo `encarnacao_id`, zera watermarks, fronteira e em-voo!
         let resetou_enc =
@@ -9962,6 +10610,7 @@ impl RedeGerente {
             .map_err(|e| ErroRede::Io(e.to_string()))?;
         let conn = crate::db::abrir_conexao_sync(&bancada::banco_da(&caminho_banc), &dev)?;
         garantir_semente_p1_sync(&conn, &dev, &caminho_banc);
+        registrar_dono_local_na_bancada(&conn, &identidade.dono_id);
 
         // M6: Se o par recriou o banco com novo `encarnacao_id`, zera watermarks, fronteira e em-voo!
         let resetou_enc =
@@ -10126,6 +10775,7 @@ impl RedeGerente {
                 continue;
             };
             garantir_semente_p1_sync(&conn, &dev, &b.caminho);
+            registrar_dono_local_na_bancada(&conn, &identidade.dono_id);
             let Ok(wm) = ler_estado_watermark(&conn, &reg_par.device_id) else {
                 continue;
             };
@@ -10249,6 +10899,7 @@ impl RedeGerente {
                 if let Ok(Some(arq)) = sync_arquivos::buscar_por_uuid(&conn, uuid_novo)
                     && arq.apagado_em.is_none()
                     && arq.estado_local != "local"
+                    && arq.estado_local != sync_arquivos::ESTADO_QUARENTENA
                     && !sync_arquivos::eh_arquivo_aposentado_zip(&arq.caminho_relativo)
                     && let Ok(meta) =
                         carregar_ou_inicializar_staging(&self.pasta_atelier, &lote.bancada_id, &arq)
@@ -10399,6 +11050,7 @@ impl RedeGerente {
         };
 
         garantir_semente_p1_sync(&conn, &dev, &caminho);
+        registrar_dono_local_na_bancada(&conn, &identidade.dono_id);
         let wm = ler_estado_watermark(&conn, &reg_par.device_id)?;
         let desde_seq = wm.ultimo_seq_enviado.max(ate_seq).max(0);
         let Some(reserva) =
@@ -11103,6 +11755,7 @@ impl RedeGerente {
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
             .map_err(|e| ErroRede::Io(e.to_string()))?;
         let conn = crate::db::abrir_conexao_sync(&bancada::banco_da(caminho), &dev)?;
+        registrar_dono_local_na_bancada(&conn, &identidade.dono_id);
         let ultimo_seq_p1 = max_seq_para_peer(&conn, &reg_par.device_id)?;
 
         let Some((v_vig, k_bytes)) = anel
@@ -11746,6 +12399,84 @@ impl RedeGerente {
                 if let Ok(bytes) = serde_json::to_vec(&resposta) {
                     let _ = tx_out.send(bytes).await;
                 }
+            }
+
+            MensagemRpc::ChatChamar {
+                request_uuid,
+                canal_uuid,
+                mensagem_uuid,
+                chamado_uuid,
+                agente_uuid,
+                bancada_id,
+                conversa_uuid,
+                geracao_esperada,
+                licenca,
+            } => {
+                let g = Arc::clone(self);
+                let req_erro = request_uuid.clone();
+                let resp = tokio::task::spawn_blocking(move || {
+                    g.tratar_chat_chamar_sync(
+                        par_pub,
+                        &PedidoChatChamar {
+                            request_uuid: &request_uuid,
+                            canal_uuid: &canal_uuid,
+                            mensagem_uuid: &mensagem_uuid,
+                            chamado_uuid: &chamado_uuid,
+                            agente_uuid: &agente_uuid,
+                            bancada_id: &bancada_id,
+                            conversa_uuid: &conversa_uuid,
+                            geracao_esperada,
+                            licenca,
+                        },
+                    )
+                })
+                .await
+                .unwrap_or_else(|e| ChatChamarResp {
+                    request_uuid: req_erro,
+                    ok: false,
+                    codigo: Some("erro_interno".into()),
+                    erro: Some(format!("erro interno em ChatChamar: {e}")),
+                    duplicata: false,
+                });
+                let quadro = MensagemRpc::ChatChamarResp {
+                    request_uuid: resp.request_uuid,
+                    ok: resp.ok,
+                    codigo: resp.codigo,
+                    erro: resp.erro,
+                    duplicata: resp.duplicata,
+                };
+                if let Ok(bytes) = serde_json::to_vec(&quadro) {
+                    let _ = tx_out.send(bytes).await;
+                }
+            }
+
+            MensagemRpc::ChatChamarResp {
+                request_uuid,
+                ok,
+                codigo,
+                erro,
+                duplicata,
+            } => {
+                let resp = ChatChamarResp {
+                    request_uuid: request_uuid.clone(),
+                    ok,
+                    codigo: codigo.clone(),
+                    erro: erro.clone(),
+                    duplicata,
+                };
+                self.sync_chat
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .resolver_chamada(&par_pub, resp);
+                self.emitir_tela(json!({
+                    "acao": "rede",
+                    "evento": "chat_chamar_resp",
+                    "request_uuid": request_uuid,
+                    "ok": ok,
+                    "codigo": codigo,
+                    "erro": erro,
+                    "duplicata": duplicata,
+                }));
             }
 
             MensagemRpc::ConversaAnexoReq {
@@ -13146,6 +13877,15 @@ impl RedeGerente {
             .await
             .map_err(|e| ErroRede::Io(format!("falha ao assumir árvore localmente: {e}")))??;
 
+            // os chamados do chat que esperavam na fila vão com o Bastão (e o agente daqui acorda)
+            sync_chat::assumiu_bastao_async(
+                bancada_caminho.to_string(),
+                afetados.clone(),
+                ctx_ini.local_device_id.clone(),
+                nova_geracao,
+                false,
+            )
+            .await;
             for &cid in &afetados {
                 crate::conversa::registrar_retomada_pendente(
                     bancada_caminho,
@@ -13258,6 +13998,15 @@ impl RedeGerente {
         .await
         .map_err(|e| ErroRede::Io(format!("falha ao assumir árvore offline: {e}")))??;
 
+        // o dono anterior sumiu: o que ele lia volta para a fila, uma tentativa a mais
+        sync_chat::assumiu_bastao_async(
+            bancada_caminho.to_string(),
+            afetados.clone(),
+            ctx_ini.local_device_id.clone(),
+            nova_geracao,
+            true,
+        )
+        .await;
         for &cid in &afetados {
             crate::conversa::registrar_retomada_pendente(
                 bancada_caminho,
@@ -13590,7 +14339,9 @@ impl RedeGerente {
         let mut preparados = Vec::new();
         let mut total = 0usize;
         for a in ativos {
+            // arquivo de terceiro retido na quarentena: os bytes estão fora da bancada e não voltam a baixar
             if a.estado_local == "local"
+                || a.estado_local == sync_arquivos::ESTADO_QUARENTENA
                 || sync_arquivos::eh_arquivo_aposentado_zip(&a.caminho_relativo)
             {
                 continue;
@@ -14838,6 +15589,15 @@ impl RedeGerente {
         if cfg_rede.estado != "ativa" {
             return true;
         }
+        // chat: ops que ainda não chegaram a um par online (ou esperam dependência) tiram o `em dia`
+        if self
+            .sync_chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tem_pendencias_chat()
+        {
+            return false;
+        }
         let pares_online: Vec<[u8; 32]> = {
             let mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
             mapa.iter()
@@ -14991,6 +15751,17 @@ impl Drop for ReservaEmVoo<'_> {
                 g.remove(&self.chave);
             }
         }
+    }
+}
+
+/// A rede conhece o dono: grava o `dono_id` local no `atelier.db` da bancada, para a quarentena saber
+/// distinguir o arquivo de terceiro do nosso. Só escreve quando o valor muda.
+fn registrar_dono_local_na_bancada(conn: &Connection, dono_id: &str) {
+    if crate::sync::quarentena::ler_dono_local(conn).ok().flatten().as_deref() == Some(dono_id) {
+        return;
+    }
+    if let Err(e) = crate::sync::quarentena::registrar_dono_local(conn, dono_id) {
+        eprintln!("[atelier-sync] aviso: falha ao registrar dono local para a quarentena: {e}");
     }
 }
 

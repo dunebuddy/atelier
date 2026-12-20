@@ -2,9 +2,12 @@
 
 use super::super::{conexao, viva_se_houver, Viva};
 use super::banco::{self, Agente};
+use super::chamar::{self, estado_rede, EstadoRedeChatSnapshot};
+use super::sync;
 use crate::db::{Erro, Res};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 use tokio::sync::broadcast;
 
@@ -36,9 +39,37 @@ pub fn disse(canal: i64, id: i64) {
 pub fn agente_mudou(bancada: &str, conversa: i64) {
     mandar(|| {
         let c = da_bancada(&conexao(bancada)?, &format!("c.id = {conversa}"))?.pop().ok_or_else(|| Erro::NaoEncontrado(format!("conversa {conversa}")))?;
-        let a = banco::com(|b| c.conhecer(b, bancada))?;
-        Ok(json!({ "op": "agente", "agente": agente(&banco::nome_da_bancada(bancada), &c, &a) }))
+        let snap = estado_rede();
+        let (a, ident, local) = banco::com(|b| {
+            let a = c.conhecer(b, bancada)?;
+            let ident = identidade(b, a.id)?;
+            Ok((a, ident, sync::device_local(b)?.device_id))
+        })?;
+        Ok(json!({ "op": "agente", "agente": agente(&snap, &local, &banco::nome_da_bancada(bancada), &c, &a, &ident) }))
     });
+}
+
+/// O sync trouxe mudanças de outro computador nestes canais (uuids, ou `canal:<uuid>`; `diretorio`: os agentes): as telas abertas
+/// já mostram, sem esperar a próxima batida. Canal que ainda não existe aqui, ou o diretório, pedem tudo de novo.
+pub fn notificar_mudanca_remota(canais_afetados: &[String]) {
+    if SAIDA.receiver_count() == 0 || canais_afetados.is_empty() {
+        return;
+    }
+    let mut tudo = false;
+    for escopo in canais_afetados {
+        let uuid = escopo.strip_prefix("canal:").unwrap_or(escopo);
+        if uuid == sync::ESCOPO_DIRETORIO {
+            tudo = true;
+            continue;
+        }
+        match banco::com_sem_sync(|c| Ok(c.query_row("SELECT id FROM canais WHERE uuid = ?", [uuid], |r| r.get::<_, i64>(0)).optional()?)) {
+            Ok(Some(id)) => canal_mudou(id),
+            _ => tudo = true,
+        }
+    }
+    if tudo {
+        bancadas_mudaram();
+    }
 }
 
 /// As bancadas mudaram de nome, ou são outras: as telas pedem tudo de novo.
@@ -48,7 +79,10 @@ pub fn bancadas_mudaram() {
 
 /// A conversa foi apagada. `ficou`: quem já passou pelo chat continua na lista, sem conversa.
 pub fn agente_saiu(a: &Agente) {
-    mandar(|| Ok(json!({ "op": "saiu", "id": a.endereco, "ficou": a.passou.then(|| apagada(a, &banco::nome_da_bancada(&a.bancada))) })));
+    mandar(|| {
+        let uuid = banco::com_sem_sync(|c| Ok(identidade(c, a.id)?.uuid))?;
+        Ok(json!({ "op": "saiu", "id": a.endereco, "ficou": a.passou.then(|| apagada(a, &banco::nome_da_bancada(&a.bancada), &uuid)) }))
+    });
 }
 
 // ---------- a situação de uma conversa ----------
@@ -107,6 +141,8 @@ struct Conversa {
     titulo: String,
     arquivada: bool,
     documento: Value,
+    /// o computador que tem o Bastão da conversa; vazio: este
+    mandatario: String,
 }
 
 impl Conversa {
@@ -118,35 +154,99 @@ impl Conversa {
 /// As conversas da bancada, a mais recente primeiro. `onde`: filtro sobre `c`. As tarefas do orquestrador ficam de fora.
 fn da_bancada(conn: &Connection, onde: &str) -> Res<Vec<Conversa>> {
     let mut st = conn.prepare(&format!(
-        "SELECT c.id, c.agente, c.titulo, c.arquivada, i.id, i.codigo, i.titulo, c.criada_em FROM conversas c LEFT JOIN itens i ON i.id = c.item_id \
+        "SELECT c.id, c.agente, c.titulo, c.arquivada, i.id, i.codigo, i.titulo, c.criada_em, COALESCE(c.mandatario_device_id, '') FROM conversas c LEFT JOIN itens i ON i.id = c.item_id \
          WHERE c.pai_id IS NULL AND {onde} ORDER BY c.atualizada_em DESC"
     ))?;
     Ok(st.query_map([], |r| Ok(Conversa {
         id: r.get(0)?, nascida: r.get(7)?, agente: r.get(1)?, titulo: r.get(2)?, arquivada: r.get::<_, i64>(3)? != 0,
         documento: json!({ "id": r.get::<_, Option<i64>>(4)?, "codigo": r.get::<_, Option<String>>(5)?, "titulo": r.get::<_, Option<String>>(6)? }),
+        mandatario: r.get(8)?,
     }))?.collect::<Result<_, _>>()?)
 }
 
+/// O que só o `chat.db` sabe de um agente: quem ele é entre máquinas e como este computador o chama.
+struct Identidade {
+    uuid: String,
+    /// o computador de onde ele veio; vazio: ainda sem dono registrado (é daqui)
+    device_id: String,
+    /// a conversa dele foi apagada de verdade (e não é só uma bancada que não está aqui)
+    apagado: bool,
+    conflito: bool,
+    apelido: Option<String>,
+}
+
+fn identidade(c: &Connection, id: i64) -> Res<Identidade> {
+    let (uuid, device_id, apagado, conflito): (String, String, bool, bool) = c.query_row(
+        "SELECT uuid, device_id, apagado_hlc <> '', conflito_endereco <> 0 FROM agentes WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    let apelido = c.query_row("SELECT endereco FROM chat_apelidos_locais WHERE agente_uuid = ? ORDER BY criado_em LIMIT 1", [&uuid], |r| r.get(0)).optional()?;
+    Ok(Identidade { uuid, device_id, apagado, conflito, apelido })
+}
+
+/// O nome da bancada de um agente: o que a rede diz dela, ou o nome de agora (a daqui), ou o curto dos endereços (a que não está aqui).
+pub(super) fn nome_da_bancada_de(c: &Connection, snap: &EstadoRedeChatSnapshot, a: &Agente) -> String {
+    let id: String = c.query_row("SELECT bancada_id FROM agentes WHERE id = ?", [a.id], |r| r.get(0)).unwrap_or_default();
+    if let Some(n) = snap.nomes_bancadas.get(&id).filter(|n| !n.is_empty()) {
+        return n.clone();
+    }
+    if a.bancada.starts_with("chat-remota:") {
+        let curto = c.query_row("SELECT curto FROM bancadas WHERE caminho = ?", [&a.bancada], |r| r.get::<_, String>(0)).optional().ok().flatten();
+        return curto.unwrap_or_else(|| a.endereco.split('/').next().unwrap_or("").to_string());
+    }
+    banco::nome_da_bancada(&a.bancada)
+}
+
+/// Onde o agente roda e como chegar nele: o nome do computador, se está no ar e se deixa controlar. Daqui, nada disso.
+fn onde_roda(v: &mut Value, snap: &EstadoRedeChatSnapshot, local: &str, executor: &str) {
+    v["executor_device_id"] = json!(executor);
+    if executor.is_empty() || executor == local {
+        v["executor_nome"] = Value::Null;
+        v["executor_online"] = json!(false);
+        v["controle_remoto_bloqueado"] = json!(false);
+        return;
+    }
+    let par = snap.pares_online.get(executor);
+    v["executor_nome"] = json!(par.map_or_else(|| executor.chars().take(8).collect::<String>(), |(nome, _)| nome.clone()));
+    v["executor_online"] = json!(par.is_some());
+    v["controle_remoto_bloqueado"] = json!(par.is_some_and(|(_, bloqueado)| *bloqueado));
+}
+
 /// `bancada`: o nome dela agora.
-fn agente(bancada: &str, c: &Conversa, a: &Agente) -> Value {
+fn agente(snap: &EstadoRedeChatSnapshot, local: &str, bancada: &str, c: &Conversa, a: &Agente, ident: &Identidade) -> Value {
     let viva = viva_se_houver(&a.bancada, c.id);
     // o que a conversa aberta tem de novo chega ao banco um instante depois
     let (agente, titulo, arquivada) = match &viva {
         Some(v) => { let q = v.quadro.lock().unwrap_or_else(|e| e.into_inner()); (q.linha.agente.clone(), q.linha.titulo.clone(), q.linha.arquivada) }
         None => (c.agente.clone(), c.titulo.clone(), c.arquivada),
     };
-    json!({
+    let mut v = json!({
         "id": a.endereco, "conversa": c.id, "bancada": { "nome": bancada, "caminho": a.bancada },
         "agente": agente, "papel": Some(&a.papel).filter(|p| !p.is_empty()), "titulo": banco::titulo_ou_numero(&titulo, c.id),
         "situacao": if arquivada { "arquivada" } else { viva.map_or("fechada", |v| situacao(&v)) }, "documento": c.documento,
+        "uuid": ident.uuid, "apelido_local": ident.apelido, "conflito_endereco": ident.conflito,
+    });
+    onde_roda(&mut v, snap, local, if c.mandatario.trim().is_empty() { local } else { c.mandatario.trim() });
+    v
+}
+
+/// A conversa foi apagada de verdade.
+fn apagada(a: &Agente, bancada: &str, uuid: &str) -> Value {
+    json!({
+        "id": a.endereco, "conversa": null, "bancada": { "nome": bancada, "caminho": a.bancada },
+        "agente": a.agente, "papel": null, "titulo": a.nome, "situacao": "apagada", "documento": null, "uuid": uuid,
     })
 }
 
-fn apagada(a: &Agente, bancada: &str) -> Value {
-    json!({
+/// A conversa roda em outro computador e a bancada dela não está aqui (o Selective Sync não a trouxe): não foi apagada.
+/// Conserva o papel, o nome e o uuid, e diz onde ela roda.
+fn remota(snap: &EstadoRedeChatSnapshot, local: &str, a: &Agente, bancada: &str, ident: &Identidade) -> Value {
+    let mut v = json!({
         "id": a.endereco, "conversa": null, "bancada": { "nome": bancada, "caminho": a.bancada },
-        "agente": a.agente, "papel": null, "titulo": a.nome, "situacao": "apagada", "documento": null,
-    })
+        "agente": a.agente, "papel": Some(&a.papel).filter(|p| !p.is_empty()), "titulo": a.nome, "situacao": "remota", "documento": null,
+        "uuid": ident.uuid, "apelido_local": ident.apelido, "conflito_endereco": ident.conflito,
+    });
+    onde_roda(&mut v, snap, local, &ident.device_id);
+    v
 }
 
 /// O banco de uma bancada que pode não existir mais: abrir criaria uma vazia no lugar.
@@ -166,18 +266,33 @@ pub fn conhecer_todas(c: &Connection, bancada: &str) -> Res<()> {
 pub fn agentes(bancada: &str) -> Res<Vec<Value>> {
     let cfg = crate::bancada::carregar();
     let daqui = da_bancada(&conexao(bancada)?, "c.arquivada = 0")?;
-    let (conhecidas, outros) = banco::com(|c| {
+    let snap = estado_rede();
+    let (conhecidas, outros, idents, nomes_remotos, local) = banco::com(|c| {
         let conhecidas = daqui.iter().map(|x| x.conhecer(c, bancada)).collect::<Res<Vec<_>>>()?;
-        let outros = banco::agentes(c, "WHERE a.passou ORDER BY a.id", [])?;
-        Ok((conhecidas, outros))
+        // o papel já vem resolvido: dois agentes da mesma bancada não ficam com o mesmo
+        let outros: Vec<Agente> = banco::agentes_com_papel_resolvido(c)?.into_iter().filter(|a| a.passou).collect();
+        let mut idents = HashMap::new();
+        for a in conhecidas.iter().chain(&outros) {
+            if !idents.contains_key(&a.id) {
+                idents.insert(a.id, identidade(c, a.id)?);
+            }
+        }
+        let nomes_remotos: HashMap<i64, String> = outros.iter().filter(|a| a.conversa.is_none()).map(|a| (a.id, nome_da_bancada_de(c, &snap, a))).collect();
+        Ok((conhecidas, outros, idents, nomes_remotos, sync::device_local(c)?.device_id))
     })?;
     let nome = banco::nome_em(&cfg, bancada);
-    let mut l: Vec<Value> = daqui.iter().zip(&conhecidas).map(|(c, a)| agente(&nome, c, a)).collect();
+    let mut l: Vec<Value> = daqui.iter().zip(&conhecidas).map(|(c, a)| agente(&snap, &local, &nome, c, a, &idents[&a.id])).collect();
     let aqui: std::collections::HashSet<i64> = conhecidas.iter().map(|a| a.id).collect();
     for a in outros.iter().filter(|a| !aqui.contains(&a.id)) {
         let nome = banco::nome_em(&cfg, &a.bancada);
+        let ident = &idents[&a.id];
         let c = a.conversa.and_then(|n| da_bancada(&da_pasta(&a.bancada).ok()?, &format!("c.id = {n}")).ok()?.pop()).filter(|c| c.nascida == a.nascida);
-        l.push(c.map_or_else(|| apagada(a, &nome), |c| agente(&nome, &c, a)));
+        l.push(match c {
+            Some(c) => agente(&snap, &local, &nome, &c, a, ident),
+            // de outro computador, e não apagada: só não está aqui. Apagada de verdade, ou daqui que sumiu, é "apagada"
+            None if !ident.apagado && !ident.device_id.is_empty() && ident.device_id != local => remota(&snap, &local, a, nomes_remotos.get(&a.id).unwrap_or(&nome), ident),
+            None => apagada(a, &nome, &ident.uuid),
+        });
     }
     Ok(l)
 }
@@ -210,8 +325,10 @@ pub fn canal(c: &Connection, id: i64) -> Res<Value> {
         Some(em) => Some(json!({ "por": quem(k.encerrado_por)?, "em": em, "texto": k.conclusao })),
         None => None,
     };
+    let uuid: String = c.query_row("SELECT uuid FROM canais WHERE id = ?", [id], |r| r.get(0))?;
     let mut v = json!({
-        "id": k.id, "especie": k.especie, "nome": k.titulo(), "assunto": k.assunto, "criador": quem(k.criado_por)?, "criado_em": k.criado_em,
+        "id": k.id, "uuid": uuid, "privado_local": chamar::canal_privado_local(c, &k),
+        "especie": k.especie, "nome": k.titulo(), "assunto": k.assunto, "criador": quem(k.criado_por)?, "criado_em": k.criado_em,
         // no geral estão todos: aqui, só os que já foram chamados lá
         "membros": membros.iter().map(|a| a.endereco.clone()).collect::<Vec<_>>(),
         "trabalhando": lendo.iter().map(|a| a.endereco.clone()).collect::<Vec<_>>(),
@@ -247,15 +364,18 @@ pub fn trecho(c: &Connection, canal: i64, antes: Option<i64>, de: Option<i64>) -
 
 /// `onde`: filtro sobre `m` (mensagens).
 pub fn mensagens(c: &Connection, onde: &str) -> Res<Vec<Value>> {
-    type Linha = (i64, String, Option<i64>, String, String, Option<String>);
+    type Linha = (i64, String, Option<i64>, String, String, Option<String>, String, String, String);
     let l: Vec<Linha> = c
-        .prepare(&format!("SELECT m.id, m.especie, m.autor, m.texto, m.criada_em, m.opcoes FROM mensagens m WHERE {onde} ORDER BY m.id"))?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.collect::<Result<_, _>>()?;
-    l.into_iter().map(|(id, especie, autor, texto, hora, opcoes)| {
+        .prepare(&format!("SELECT m.id, m.especie, m.autor, m.texto, m.criada_em, m.opcoes, m.uuid, m.autor_json, m.citacoes_json FROM mensagens m WHERE {onde} ORDER BY m.id"))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)))?.collect::<Result<_, _>>()?;
+    let local = sync::device_local(c)?.device_id;
+    l.into_iter().map(|(id, especie, autor, texto, hora, opcoes, uuid, autor_json, citacoes)| {
         let para = banco::agentes(c, "JOIN chamados h ON h.agente = a.id WHERE h.mensagem = ? ORDER BY h.id", [id])?;
         let mut v = json!({
-            "id": id, "tipo": especie, "autor": match autor { Some(a) => banco::agente(c, a)?.endereco, None => "paulo".into() },
+            "id": id, "uuid": uuid, "tipo": especie, "autor": match autor { Some(a) => banco::agente(c, a)?.endereco, None => "paulo".into() },
             "hora": hora, "texto": texto, "para": para.iter().map(|a| a.endereco.clone()).collect::<Vec<_>>(),
+            "autor_info": autor_info(c, &local, &autor_json)?,
+            "citacoes": serde_json::from_str::<Value>(&citacoes).ok().filter(Value::is_array).unwrap_or_else(|| json!([])),
         });
         if especie == "ajuda" {
             v["opcoes"] = opcoes.and_then(|o| serde_json::from_str(&o).ok()).unwrap_or(json!([]));
@@ -265,6 +385,23 @@ pub fn mensagens(c: &Connection, onde: &str) -> Res<Vec<Value>> {
         }
         Ok(v)
     }).collect()
+}
+
+/// Quem disse, como o diário o guardou, e se é daqui: um humano é daqui quando o computador dele é este; um agente, quando a
+/// conversa dele roda aqui. Sem autor gravado (mensagem antiga), None.
+fn autor_info(c: &Connection, local: &str, autor_json: &str) -> Res<Value> {
+    let Ok(mut a) = serde_json::from_str::<Value>(autor_json) else { return Ok(Value::Null) };
+    if !a.is_object() {
+        return Ok(Value::Null);
+    }
+    let id = a["id"].as_str().unwrap_or("");
+    let daqui = if a["tipo"] == "agente" {
+        c.query_row("SELECT device_id FROM agentes WHERE uuid = ?", [id], |r| r.get::<_, String>(0)).optional()?.is_none_or(|d| d.is_empty() || d == local)
+    } else {
+        id == local
+    };
+    a["local"] = json!(daqui);
+    Ok(a)
 }
 
 #[cfg(test)]

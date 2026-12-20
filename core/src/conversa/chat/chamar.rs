@@ -2,10 +2,12 @@
 
 use super::falar::Ouviu;
 use super::super::{banco as conversas, conexao, cortar, obter, viva_se_houver, Ator, Cmd};
-use super::{banco::{self, Agente, Canal}, tela, texto};
+use super::{banco::{self, Agente, Canal}, sync::{self, ResolucaoEndereco}, tela, texto};
 use crate::db::{self, Erro, Res};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// O que um agente pode fazer sem pedir. Quem é chamado por outro trabalha com a menor das duas: pedir a alguém não dá a
@@ -25,6 +27,169 @@ impl Licenca {
     pub fn de(s: &str) -> Licenca {
         match s { "yolo" => Licenca::Yolo, "planeja" => Licenca::Planeja, _ => Licenca::Pede }
     }
+}
+
+/// O que um chamado que vem de outro computador pode levar: só estes dois. Nunca `yolo`: quem chama de longe não dá a ninguém
+/// uma permissão que só o dono do computador pode dar. O enum é fechado de propósito.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LicencaRemota {
+    Planeja,
+    Pede,
+}
+
+impl LicencaRemota {
+    /// Só `"planeja"` e `"pede"`, exatamente assim. `"yolo"`, vazio, outra caixa ou qualquer outro valor: None.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s { "planeja" => Some(Self::Planeja), "pede" => Some(Self::Pede), _ => None }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self { Self::Planeja => "planeja", Self::Pede => "pede" }
+    }
+
+    pub fn como_licenca(self) -> Licenca {
+        match self { Self::Planeja => Licenca::Planeja, Self::Pede => Licenca::Pede }
+    }
+
+    /// O teto de um chamado que sai daqui para outro computador: a licença de quem chamou, nunca acima de `pede`.
+    pub fn do_teto(de_quem_chamou: Option<Licenca>) -> Self {
+        if de_quem_chamou == Some(Licenca::Planeja) { Self::Planeja } else { Self::Pede }
+    }
+}
+
+/// A licença que o chamado impõe ao turno. `teto`: o que veio gravado (`licenca_teto`); `remota`: o chamado veio de outro
+/// computador. Um chamado remoto sempre tem teto: o que não for `planeja` nem `pede` (inclusive vazio ou `yolo`) vale `pede`.
+pub fn licenca_do_chamado(teto: &str, remota: bool) -> Option<Licenca> {
+    if teto.is_empty() && !remota {
+        return None;
+    }
+    Some(LicencaRemota::parse(teto).map_or(Licenca::Pede, LicencaRemota::como_licenca))
+}
+
+/// O que o turno pode fazer: o que a conversa pode ou, num chamado, a menor entre as duas. De outro computador, nunca `yolo`,
+/// mesmo que a conversa daqui seja YOLO.
+pub fn licenca_efetiva(dela: Licenca, do_chamado: Option<Licenca>, remota: bool) -> Licenca {
+    let l = do_chamado.map_or(dela, |l| l.min(dela));
+    if remota { l.min(Licenca::Pede) } else { l }
+}
+
+// ---------- a rede, vista daqui sem depender dela ----------
+
+/// O que o chat precisa saber da rede. A Onda 2A registra o provedor; sem ele (rede desligada, testes, `atelier-mcp` sem a
+/// feature `rede`) vale o padrão: rede inativa, ninguém online, nenhuma bancada privada.
+#[derive(Clone, Debug, Default)]
+pub struct EstadoRedeChatSnapshot {
+    pub rede_ativa: bool,
+    pub controle_remoto_bloqueado: bool,
+    /// `bancada_id` ou caminho
+    pub bancadas_privadas: HashSet<String>,
+    /// `device_id` -> (nome, controle remoto bloqueado)
+    pub pares_online: HashMap<String, (String, bool)>,
+    /// `bancada_id` -> nome
+    pub nomes_bancadas: HashMap<String, String>,
+}
+
+type ProvedorRede = Arc<dyn Fn() -> EstadoRedeChatSnapshot + Send + Sync>;
+static PROVEDOR_REDE: RwLock<Option<ProvedorRede>> = RwLock::new(None);
+
+pub fn registrar_provedor_estado_rede(cb: impl Fn() -> EstadoRedeChatSnapshot + Send + Sync + 'static) {
+    *PROVEDOR_REDE.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(cb));
+}
+
+/// O estado da rede agora, ou o padrão se ninguém registrou o provedor.
+pub fn estado_rede() -> EstadoRedeChatSnapshot {
+    let provedor = PROVEDOR_REDE.read().unwrap_or_else(|e| e.into_inner()).clone();
+    provedor.map(|f| f()).unwrap_or_default()
+}
+
+/// Um chamado para um agente que roda em outro computador, a caminho do RPC `chat.chamar`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PedidoChamadoRemoto {
+    pub canal_uuid: String,
+    pub mensagem_uuid: String,
+    pub chamado_uuid: String,
+    pub agente_uuid: String,
+    pub bancada_id: String,
+    pub conversa_uuid: String,
+    pub executor_device_id: String,
+    pub licenca: LicencaRemota,
+}
+
+type Despachante = Arc<dyn Fn(PedidoChamadoRemoto) -> Res<()> + Send + Sync>;
+static DESPACHANTE: RwLock<Option<Despachante>> = RwLock::new(None);
+/// Os chamados passivos (`mensagem`, `agente`) que esperam o fim da transação para ir ao RPC.
+static PARA_DESPACHAR: Mutex<Vec<(i64, i64)>> = Mutex::new(Vec::new());
+
+pub fn registrar_despachante_chamado_remoto(cb: impl Fn(PedidoChamadoRemoto) -> Res<()> + Send + Sync + 'static) {
+    *DESPACHANTE.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(cb));
+}
+
+/// O Bastão da conversa, lido da bancada sem abrir nada de novo: `(dono, geração)`. None: a bancada não está aqui, e o
+/// que roda nela roda aqui como sempre rodou.
+pub(super) fn dono_do_bastao(bancada: &str, conversa: i64) -> Option<(String, i64)> {
+    let arq = crate::bancada::banco_da(bancada);
+    if !arq.exists() {
+        return None;
+    }
+    let c = Connection::open_with_flags(&arq, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+    c.busy_timeout(Duration::from_secs(5)).ok()?;
+    c.query_row("SELECT COALESCE(mandatario_device_id, ''), COALESCE(mandatario_geracao, 0) FROM conversas WHERE id = ?", [conversa], |r| Ok((r.get(0)?, r.get(1)?))).ok()
+}
+
+/// Este computador é o dono do Bastão (vazio também é).
+pub(super) fn bastao_e_daqui(dono: &str, local: &str) -> bool {
+    dono.trim().is_empty() || dono.trim() == local.trim()
+}
+
+/// A bancada fica só nesta máquina: a rede a listou como privada, ou a configuração dela diz `rede_somente_local`.
+fn bancada_privada(c: &Connection, snap: &EstadoRedeChatSnapshot, a: &Agente) -> bool {
+    if !snap.rede_ativa {
+        return false;
+    }
+    let id: String = c.query_row("SELECT bancada_id FROM agentes WHERE id = ?", [a.id], |r| r.get(0)).unwrap_or_default();
+    (!id.is_empty() && snap.bancadas_privadas.contains(&id)) || snap.bancadas_privadas.contains(&a.bancada) || somente_local_na_bancada(&a.bancada)
+}
+
+fn somente_local_na_bancada(caminho: &str) -> bool {
+    let arq = crate::bancada::banco_da(caminho);
+    if !arq.exists() {
+        return false;
+    }
+    let Ok(c) = Connection::open_with_flags(&arq, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX) else { return false };
+    c.query_row("SELECT valor FROM sync_meta WHERE chave = 'rede_somente_local'", [], |r| r.get::<_, String>(0)).optional().ok().flatten().is_some_and(|v| v.trim() == "1")
+}
+
+const PRIVADA: &str = "Esta conversa pertence a uma bancada privada/não publicada na rede.";
+
+/// Um canal só de agentes de bancadas privadas nunca sai da máquina: `privado_local`. Vazio, o geral e os outros não são.
+pub(super) fn canal_privado_local(c: &Connection, k: &Canal) -> bool {
+    let snap = estado_rede();
+    if !snap.rede_ativa || k.especie == "geral" {
+        return false;
+    }
+    banco::membros(c, k.id).is_ok_and(|m| !m.is_empty() && m.iter().all(|a| bancada_privada(c, &snap, a)))
+}
+
+/// Quem vai ser chamado ou convidado (`alvos`) pode entrar neste canal? Com a rede ativa, um agente de bancada privada só fala
+/// num canal só de privados (que fica nesta máquina), e um de bancada pública não entra num canal assim. O geral sai da máquina.
+/// `canal`: None, o canal que vai nascer. `existentes`: quem já está nele.
+pub(super) fn conferir_publicavel(c: &Connection, canal: Option<&Canal>, existentes: &[Agente], alvos: &[Agente]) -> Res<()> {
+    let snap = estado_rede();
+    if !snap.rede_ativa || alvos.is_empty() {
+        return Ok(());
+    }
+    let geral = canal.is_some_and(|k| k.especie == "geral");
+    let privada = |a: &Agente| bancada_privada(c, &snap, a);
+    let (privados, publicos): (Vec<&Agente>, Vec<&Agente>) = alvos.iter().partition(|a| privada(a));
+    if !privados.is_empty() && (geral || !publicos.is_empty() || !existentes.iter().all(privada)) {
+        return Err(Erro::Invalido(PRIVADA.into()));
+    }
+    // um de bancada pública não entra no canal que não sai da máquina
+    if !publicos.is_empty() && !geral && !existentes.is_empty() && existentes.iter().all(privada) {
+        return Err(Erro::Invalido(PRIVADA.into()));
+    }
+    Ok(())
 }
 
 /// O que o chat pede ao ator de uma conversa.
@@ -101,13 +266,17 @@ pub const CALADO: &str = "[nada a dizer]";
 
 /// O agente deste endereço, se ainda dá para chamar: o endereço é de uma conversa só, e nunca passa a outra.
 pub fn chamavel(c: &Connection, bancada: &str, endereco: &str) -> Res<Agente> {
-    let mut a = banco::do_endereco(c, endereco)?;
+    let mut a = resolver(c, endereco)?;
     if a.is_none() {
         // uma conversa que ninguém listou ainda
         tela::conhecer_todas(c, bancada)?;
-        a = banco::do_endereco(c, endereco)?;
+        a = resolver(c, endereco)?;
     }
     let a = a.ok_or_else(|| Erro::Invalido(format!("{endereco} não existe")))?;
+    // roda em outro computador: a conversa não está aqui para conferir, e o chamado vai por lá
+    if a.conversa.is_none() && e_de_outro_computador(c, &a)? {
+        return Ok(a);
+    }
     let apagada = || Erro::Invalido(format!("A conversa de {endereco} (\"{}\") foi apagada.", a.nome));
     let l = conversas::ler(&tela::da_pasta(&a.bancada)?, a.conversa.ok_or_else(apagada)?).map_err(|e| if matches!(e, Erro::NaoEncontrado(_)) { apagada() } else { e })?;
     // a pasta da bancada é outra, e o número também voltou
@@ -118,6 +287,21 @@ pub fn chamavel(c: &Connection, bancada: &str, endereco: &str) -> Res<Agente> {
         return Err(Erro::Invalido(format!("\"{}\" está arquivada. Tire do arquivo para chamar.", banco::titulo(&l))));
     }
     banco::registrar(c, &a.bancada, &l)
+}
+
+/// O agente deste endereço. Um endereço que serve a mais de um agente de máquinas diferentes não escolhe nenhum.
+fn resolver(c: &Connection, endereco: &str) -> Res<Option<Agente>> {
+    match banco::resolver_endereco(c, endereco)? {
+        ResolucaoEndereco::Unico(a) => Ok(Some(a)),
+        ResolucaoEndereco::Ambiguo(l) => Err(Erro::Invalido(super::falar::texto_ambiguo(endereco, &l))),
+        ResolucaoEndereco::NaoEncontrado => Ok(None),
+    }
+}
+
+/// A conversa deste agente está em outro computador (e não foi apagada).
+pub(super) fn e_de_outro_computador(c: &Connection, a: &Agente) -> Res<bool> {
+    let local = sync::device_local(c)?.device_id;
+    Ok(c.query_row("SELECT apagado_hlc = '' AND device_id <> '' AND device_id <> ? FROM agentes WHERE id = ?", params![local, a.id], |r| r.get(0))?)
 }
 
 fn do_canal(c: &Connection, bancada: &str, k: &Canal, endereco: &str) -> Res<Agente> {
@@ -151,9 +335,13 @@ fn por_no_canal(c: &Connection, bancada: &str, canal: i64, enderecos: &[String])
             return Err(Erro::Invalido(format!("{e} não é desta bancada")));
         }
         if !dentro.iter().chain(&novos).any(|x| x.id == a.id) {
-            banco::entrar(c, canal, a.id)?;
             novos.push(a);
         }
+    }
+    // com a rede ativa, quem é de bancada privada só entra num canal que fica nesta máquina
+    conferir_publicavel(c, Some(&banco::canal(c, canal)?), &dentro, &novos)?;
+    for a in &novos {
+        banco::entrar(c, canal, a.id)?;
     }
     Ok(novos)
 }
@@ -274,10 +462,19 @@ fn interromper(canal: i64, quem: Vec<Agente>) {
     }
 }
 
-/// Avisa a conversa de que há o que ler; fechada, ela acorda.
+/// Avisa a conversa de que há o que ler; fechada, ela acorda. Quem roda em outro computador não acorda aqui: o chamado dele
+/// já está no banco, e vai por lá (`despachar_pendentes`).
 pub fn chamar(l: &[Agente]) {
+    despachar_pendentes();
+    if l.is_empty() {
+        return;
+    }
+    let local = banco::com_sem_sync(|c| Ok(sync::device_local(c)?.device_id)).unwrap_or_default();
     for a in l {
         let Some(n) = a.conversa else { continue };
+        if dono_do_bastao(&a.bancada, n).is_some_and(|(dono, _)| !bastao_e_daqui(&dono, &local)) {
+            continue;
+        }
         if let Ok(v) = obter(&a.bancada, n) {
             let _ = v.cmd.send(Cmd::Chat(Pedido::Chamado));
         }
@@ -333,9 +530,12 @@ pub fn falar(bancada: &str, canal: i64, texto: &str, para: &[String], todos: boo
         }
         chamados.sort_by_key(|a| a.id);
         chamados.dedup_by_key(|a| a.id);
+        let membros = banco::membros(c, canal)?;
+        let novos: Vec<Agente> = chamados.iter().filter(|a| !ajudas.iter().any(|(_, autor)| *autor == a.id)).cloned().collect();
+        conferir_publicavel(c, Some(&k), &membros, &novos)?;
         for a in &chamados {
             banco::entrar(c, canal, a.id)?;
-            c.execute("INSERT INTO chamados (mensagem, agente) VALUES (?, ?)", [id, a.id])?;
+            inserir_chamado(c, id, a.id, None, None)?;
         }
         Ok((id, chamados, !ajudas.is_empty()))
     })?;
@@ -464,12 +664,26 @@ impl Ator {
     /// O que este turno pode fazer: o que a conversa pode ou, chamada por outro agente, o que ele podia, se for menos.
     pub(in super::super) fn licenca(&self) -> Licenca {
         let dela = self.q(|q| if q.linha.estado["planejar"] == true { Licenca::Planeja } else if q.linha.yolo { Licenca::Yolo } else { Licenca::Pede });
-        self.chat.atual.as_ref().and_then(|a| a.entrega.licenca).map_or(dela, |l| l.min(dela))
+        match self.chat.atual.as_ref() {
+            Some(a) => licenca_efetiva(dela, a.entrega.licenca, a.entrega.remota),
+            None => dela,
+        }
     }
 
-    /// A permissão com que o agente tem de estar aberto. A de planejar é um modo da sessão: não conta aqui.
+    /// A permissão com que o agente tem de estar aberto. A de planejar é um modo da sessão: não conta aqui. Um chamado de outro
+    /// computador nunca abre o agente em YOLO, mesmo que esta conversa seja YOLO.
     pub(in super::super) fn com_yolo(&self) -> bool {
-        self.q(|q| q.linha.yolo) && self.chat.atual.as_ref().is_none_or(|a| a.entrega.licenca.is_none_or(|l| l == Licenca::Yolo))
+        self.q(|q| q.linha.yolo) && self.chat.atual.as_ref().is_none_or(|a| !a.entrega.remota && a.entrega.licenca.is_none_or(|l| l == Licenca::Yolo))
+    }
+
+    /// O turno de agora veio de outro computador: não vale aprovação automática de antes (YOLO, "sempre permitir").
+    pub(in super::super) fn turno_remoto(&self) -> bool {
+        self.chat.atual.as_ref().is_some_and(|a| a.entrega.remota)
+    }
+
+    /// O turno de agora é de outro computador, com o teto `planeja`: sem o modo Planejar ligado, ele não roda.
+    pub(in super::super) fn exige_planeja(&self) -> bool {
+        self.chat.atual.as_ref().is_some_and(|a| a.entrega.remota && a.entrega.licenca == Some(Licenca::Planeja))
     }
 
     pub(in super::super) async fn pedido_do_chat(&mut self, p: Pedido) {
@@ -503,6 +717,10 @@ impl Ator {
             self.chamado_acabou("cancelled");
         }
         if !self.chat.procurar || !self.permissoes.is_empty() || !self.formularios.is_empty() || self.chat.digitando.is_some_and(|t| t.elapsed() < DIGITANDO) {
+            return;
+        }
+        // o Bastão é de outro computador: o chamado espera por lá, intocado (nunca vira `lendo`, nunca `falhou`)
+        if self.verificar_mandatario_local().is_err() {
             return;
         }
         // a ajuda que o Paulo acabou de responder já não é pergunta em aberto
@@ -846,8 +1064,185 @@ fn citados_na_resposta(c: &Connection, e: &texto::Entrega, canal: i64, mensagem:
 }
 
 pub fn chamado_de_agente(c: &Connection, mensagem: i64, agente: i64, devolve: Option<i64>, licenca: Licenca) -> Res<()> {
-    c.execute("INSERT INTO chamados (mensagem, agente, devolve, licenca) VALUES (?, ?, ?, ?)", params![mensagem, agente, devolve, licenca.texto()])?;
+    inserir_chamado(c, mensagem, agente, devolve, Some(licenca))
+}
+
+/// Onde o agente roda: no computador que tem o Bastão da conversa dele (`(computador, geração)`). Sem conversa aqui, no que o
+/// diretório diz ser o dono dele. Sem nada disso, aqui.
+fn executor_do(c: &Connection, a: &Agente, local: &str) -> Res<(String, i64)> {
+    if let Some(n) = a.conversa {
+        return Ok(match dono_do_bastao(&a.bancada, n) {
+            Some((dono, geracao)) if !dono.trim().is_empty() => (dono, geracao),
+            Some((_, geracao)) => (local.into(), geracao),
+            None => (local.into(), 0),
+        });
+    }
+    let dono: String = c.query_row("SELECT device_id FROM agentes WHERE id = ?", [a.id], |r| r.get(0))?;
+    Ok((if dono.is_empty() { local.into() } else { dono }, 0))
+}
+
+/// Grava o chamado. Daqui, nasce na fila com este computador como executor. De outro computador, fica passivo (o executor o
+/// lê quando o diário chegar), com o teto de licença que ele pode ter (`pede` ou `planeja`, nunca `yolo`), sem acordar ninguém.
+/// `licenca`: o que quem chamou podia fazer; None, o Paulo.
+pub(super) fn inserir_chamado(c: &Connection, mensagem: i64, agente: i64, devolve: Option<i64>, licenca: Option<Licenca>) -> Res<()> {
+    let a = banco::agente(c, agente)?;
+    let local = sync::device_local(c)?.device_id;
+    let (executor, geracao) = executor_do(c, &a, &local)?;
+    let texto = licenca.map(Licenca::texto);
+    if executor == local {
+        c.execute(
+            "INSERT INTO chamados (mensagem, agente, devolve, licenca, executor_device_id, executor_geracao) VALUES (?, ?, ?, ?, ?, ?)",
+            params![mensagem, agente, devolve, texto, local, geracao],
+        )?;
+        return Ok(());
+    }
+    c.execute(
+        "INSERT INTO chamados (mensagem, agente, devolve, licenca, executor_device_id, executor_geracao, licenca_teto, origem_remota) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+        params![mensagem, agente, devolve, texto, executor, geracao, LicencaRemota::do_teto(licenca).as_str()],
+    )?;
+    PARA_DESPACHAR.lock().unwrap_or_else(|e| e.into_inner()).push((mensagem, agente));
     Ok(())
+}
+
+/// Manda ao RPC `chat.chamar` os chamados passivos cujo executor está online e deixa o controle remoto aberto. Sem despachante,
+/// ou com o executor fora do ar ou bloqueado, o chamado só fica no banco: o diário o leva quando o par voltar.
+fn despachar_pendentes() {
+    let fila = std::mem::take(&mut *PARA_DESPACHAR.lock().unwrap_or_else(|e| e.into_inner()));
+    if fila.is_empty() {
+        return;
+    }
+    let Some(despachante) = DESPACHANTE.read().unwrap_or_else(|e| e.into_inner()).clone() else { return };
+    let snap = estado_rede();
+    if !snap.rede_ativa {
+        return;
+    }
+    let pedidos = banco::com_sem_sync(|c| {
+        let mut l = vec![];
+        for (mensagem, agente) in &fila {
+            let linha = c.query_row(
+                "SELECT h.uuid, h.licenca_teto, h.executor_device_id, m.uuid, k.uuid, a.uuid, a.bancada_id, a.conversa_uuid
+                 FROM chamados h JOIN mensagens m ON m.id = h.mensagem JOIN canais k ON k.id = m.canal JOIN agentes a ON a.id = h.agente
+                 WHERE h.mensagem = ? AND h.agente = ? AND h.estado = 'fila' AND h.origem_remota = 0",
+                [mensagem, agente], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, String>(6)?, r.get::<_, String>(7)?)),
+            ).optional()?;
+            // a transação que o criou pode ter voltado atrás
+            let Some((chamado_uuid, teto, executor, mensagem_uuid, canal_uuid, agente_uuid, bancada_id, conversa_uuid)) = linha else { continue };
+            let Some(licenca) = LicencaRemota::parse(&teto) else { continue };
+            if chamado_uuid.is_empty() || snap.pares_online.get(&executor).is_none_or(|(_, bloqueado)| *bloqueado) {
+                continue;
+            }
+            l.push(PedidoChamadoRemoto { canal_uuid, mensagem_uuid, chamado_uuid, agente_uuid, bancada_id, conversa_uuid, executor_device_id: executor, licenca });
+        }
+        Ok(l)
+    });
+    let Ok(pedidos) = pedidos else { return };
+    for pedido in pedidos {
+        let despachante = despachante.clone();
+        // a rede pode demorar: quem chamou não espera
+        std::thread::spawn(move || {
+            if let Err(e) = despachante(pedido) {
+                eprintln!("atelier: chat, chamado remoto: {e}");
+            }
+        });
+    }
+}
+
+/// O RPC `chat.chamar`, depois de a rede ter conferido quem pediu. Grava (ou atualiza, se ainda está na fila) o chamado com
+/// `origem_remota = 1` e o teto de licença, que nunca é `yolo` (o tipo não deixa), e acorda o agente daqui. Devolve o id.
+pub fn executar_chamado_remoto_autorizado(
+    canal_uuid: &str, mensagem_uuid: &str, chamado_uuid: &str, agente_uuid: &str, licenca: LicencaRemota, local_device_id: &str, geracao_vigente: u64,
+) -> Res<i64> {
+    let (id, agente) = banco::com_sem_sync(|c| {
+        let achar = |sql: &str, uuid: &str, o_que: &str| -> Res<i64> {
+            c.query_row(sql, [uuid], |r| r.get(0)).optional()?.ok_or_else(|| Erro::NaoEncontrado(format!("{o_que} {uuid}")))
+        };
+        let canal = achar("SELECT id FROM canais WHERE uuid = ?", canal_uuid, "canal")?;
+        let mensagem = achar(&format!("SELECT id FROM mensagens WHERE canal = {canal} AND uuid = ?"), mensagem_uuid, "mensagem")?;
+        let agente = achar("SELECT id FROM agentes WHERE uuid = ?", agente_uuid, "agente")?;
+        if banco::agente(c, agente)?.conversa.is_none() {
+            return Err(Erro::Invalido(format!("o agente {agente_uuid} não roda neste computador")));
+        }
+        let atual: Option<(i64, String)> = c.query_row("SELECT id, estado FROM chamados WHERE mensagem = ? AND agente = ?", [mensagem, agente], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let id = match atual {
+            Some((id, estado)) => {
+                // o que já andou não volta para a fila por um pedido repetido
+                if estado == "fila" {
+                    c.execute(
+                        "UPDATE chamados SET origem_remota = 1, licenca_teto = ?, licenca = ?, executor_device_id = ?, executor_geracao = ? WHERE id = ?",
+                        params![licenca.as_str(), licenca.as_str(), local_device_id, geracao_vigente as i64, id],
+                    )?;
+                }
+                id
+            }
+            None => {
+                c.execute(
+                    "INSERT INTO chamados (uuid, mensagem, agente, estado, licenca, licenca_teto, origem_remota, executor_device_id, executor_geracao)
+                     VALUES (?, ?, ?, 'fila', ?, ?, 1, ?, ?)",
+                    params![chamado_uuid, mensagem, agente, licenca.as_str(), licenca.as_str(), local_device_id, geracao_vigente as i64],
+                )?;
+                c.last_insert_rowid()
+            }
+        };
+        Ok((id, banco::agente(c, agente)?))
+    })?;
+    chamar(&[agente]);
+    Ok(id)
+}
+
+/// O Bastão de uma conversa passou a outro computador (`Assumir aqui`). O que ainda esperava na fila vai com ele. `foi_offline`:
+/// o dono anterior sumiu, então o que ele estava lendo (de geração anterior) volta para a fila, uma tentativa a mais. Devolve
+/// quantos chamados mudaram; se o novo dono é este computador e há chamado para ele, o agente acorda.
+pub fn assumiu_bastao_conversa(bancada_id: &str, conversa_uuid: &str, novo_device_id: &str, nova_geracao: u64, foi_offline: bool) -> Res<usize> {
+    let (n, acordar) = banco::com(|c| {
+        let local = sync::device_local(c)?.device_id;
+        let novo = if novo_device_id.trim().is_empty() { local.clone() } else { novo_device_id.trim().to_string() };
+        let uuid = sync::agente_uuid_deterministico(conversa_uuid);
+        let Some(agente) = c.query_row(
+            "SELECT id FROM agentes WHERE uuid = ?1 OR (bancada_id = ?2 AND conversa_uuid = ?3 AND ?2 <> '' AND ?3 <> '') ORDER BY (uuid = ?1) DESC LIMIT 1",
+            params![uuid, bancada_id, conversa_uuid], |r| r.get::<_, i64>(0),
+        ).optional()? else { return Ok((0, None)) };
+        let geracao = nova_geracao as i64;
+        // de volta a este computador, o chamado que nasceu aqui deixa o teto de quem o esperava passivo lá: ele é do Paulo de novo
+        let daqui = novo == local;
+        let mut n = c.execute(
+            "UPDATE chamados SET executor_device_id = ?1, executor_geracao = ?2, licenca_teto = IIF(?4 AND origem_remota = 0, '', licenca_teto)
+             WHERE agente = ?3 AND estado = 'fila'",
+            params![novo, geracao, agente, daqui],
+        )?;
+        if foi_offline {
+            n += c.execute(
+                "UPDATE chamados SET estado = 'fila', tentativa = tentativa + 1, comecou_em = NULL, executor_device_id = ?1, executor_geracao = ?2,
+                        licenca_teto = IIF(?4 AND origem_remota = 0, '', licenca_teto)
+                 WHERE agente = ?3 AND estado = 'lendo' AND executor_geracao < ?2",
+                params![novo, geracao, agente, daqui],
+            )?;
+        }
+        let pendente = novo == local && c.query_row("SELECT EXISTS (SELECT 1 FROM chamados WHERE agente = ? AND estado = 'fila' AND (executor_device_id = ? OR executor_device_id = ''))", params![agente, local], |r| r.get::<_, bool>(0))?;
+        Ok((n, pendente.then(|| banco::agente(c, agente)).transpose()?))
+    })?;
+    if let Some(a) = acordar {
+        let canais = banco::com_sem_sync(|c| Ok(c.prepare("SELECT DISTINCT m.canal FROM chamados h JOIN mensagens m ON m.id = h.mensagem WHERE h.agente = ? AND h.estado = 'fila'")?
+            .query_map([a.id], |r| r.get(0))?.collect::<Result<Vec<i64>, _>>()?)).unwrap_or_default();
+        chamar(&[a]);
+        cutucar(&canais, true);
+    }
+    Ok(n)
+}
+
+/// O `Assumir aqui` terminou para estas conversas da bancada: o que elas têm na fila do chat vai para o novo dono.
+pub fn assumiu_bastao_arvore(bancada: &str, conversas_ids: &[i64], novo_device_id: &str, nova_geracao: u64, foi_offline: bool) {
+    let Ok(conn) = conexao(bancada) else { return };
+    let bancada_id = banco::com_sem_sync(|c| Ok(c.query_row("SELECT bancada_id FROM bancadas WHERE caminho = ?", [bancada], |r| r.get::<_, String>(0)).optional()?.unwrap_or_default())).unwrap_or_default();
+    for &id in conversas_ids {
+        let Ok(l) = conversas::ler(&conn, id) else { continue };
+        if l.uuid.is_empty() {
+            continue;
+        }
+        if let Err(e) = assumiu_bastao_conversa(&bancada_id, &l.uuid, novo_device_id, nova_geracao, foi_offline) {
+            eprintln!("atelier: chat, bastão da conversa {id}: {e}");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -54,7 +54,7 @@ data class ErroRpc(
 class RpcCompanionRepository(
     private val ponte: PonteTransporte,
     private val escopo: CoroutineScope,
-    private val bancadaId: String,
+    bancadaId: String,
     private val deviceId: String,
     private val appVersao: String = "0.1.0",
     temaInicial: Tema = Tema.ESCURO,
@@ -90,6 +90,12 @@ class RpcCompanionRepository(
 
     private val _conversaAtiva = MutableStateFlow<String?>(null)
     val conversaAtiva: StateFlow<String?> = _conversaAtiva
+
+    /**
+     * Vazio até o `companion_hello_resp`: o QR de pareamento não traz a bancada, então ela é
+     * descoberta pelas `bancadas_autorizadas` do mandatário (a primeira visível).
+     */
+    @Volatile private var bancadaId: String = bancadaId
 
     private val geracoesPorConversa = ConcurrentHashMap<String, Long>()
     private val pendenciasPorEventoId = LinkedHashMap<String, PendenciaAtencao>()
@@ -146,7 +152,7 @@ class RpcCompanionRepository(
             QuadroRpc.CompanionHello(
                 appVersao = appVersao,
                 deviceId = deviceId,
-                bancadasSolicitadas = listOf(bancadaId),
+                bancadasSolicitadas = listOfNotNull(bancadaId.ifEmpty { null }),
                 ultimoCursorAtencao = _cursorAtencao.value,
             )
         )
@@ -157,6 +163,17 @@ class RpcCompanionRepository(
                 ErroRpc("hello_falhou", respHello?.erro ?: "sem resposta ao companion_hello")
             conexao.update { it?.copy(reconectando = false) }
             return false
+        }
+
+        if (bancadaId.isEmpty()) {
+            val descoberta = respHello.bancadasAutorizadas.firstOrNull()
+            if (descoberta == null) {
+                _ultimoErroRpc.value =
+                    ErroRpc("sem_bancada", "o PC não liberou nenhuma bancada para este celular")
+                conexao.update { it?.copy(reconectando = false) }
+                return false
+            }
+            bancadaId = descoberta
         }
 
         Tema.nativoPorSlug(respHello.temaAtivo)?.let { temaDesktop.value = it }
@@ -433,13 +450,16 @@ class RpcCompanionRepository(
         val tarefa =
             escopo.launch {
                 try {
-                    val concluido =
-                        ponte.baixarCargaP0(bancadaId, caminho) { progresso ->
-                            transferencia.update { atual ->
-                                if (atual == null || atual.cancelada) atual
-                                else atual.copy(progresso = progresso.coerceIn(0f, 1f))
-                            }
+                    val aoProgredir: (Float) -> Unit = { progresso ->
+                        transferencia.update { atual ->
+                            if (atual == null || atual.cancelada) atual
+                            else atual.copy(progresso = progresso.coerceIn(0f, 1f))
                         }
+                    }
+                    val descritor = descritorP0(caminho)
+                    val concluido =
+                        if (descritor != null) ponte.baixarTransferenciaP0(caminho, descritor, aoProgredir)
+                        else ponte.baixarCargaP0(bancadaId, caminho, aoProgredir)
                     if (concluido) {
                         transferencia.update { atual ->
                             if (atual == null || atual.cancelada) atual else atual.copy(progresso = 1f)
@@ -451,6 +471,33 @@ class RpcCompanionRepository(
             }
         jobCargaP0 = tarefa
         tarefa.join()
+    }
+
+    /** Pede ao PC o descritor P0 do arquivo (`conversa_arquivo_abrir_resp`) em JSON para a ponte. */
+    private suspend fun descritorP0(caminho: String): String? {
+        val conversaId = conversaAtualParaWorkspace() ?: return null
+        val reqId = gerarUuid()
+        val resp =
+            requisitar<QuadroRpc.ConversaArquivoAbrirResp>(
+                reqId,
+                QuadroRpc.ConversaArquivoAbrirReq(
+                    reqId,
+                    bancadaId,
+                    conversaId,
+                    caminho,
+                    incluirDiff = false,
+                ),
+                mutante = false,
+            ) ?: return null
+        if (!resp.ok) return null
+        return JSONObject()
+            .put("transferencia_id", resp.transferenciaId ?: return null)
+            .put("tamanho_bytes", resp.tamanhoBytes ?: return null)
+            .put("tamanho_chunk", resp.tamanhoChunk ?: return null)
+            .put("total_chunks", resp.totalChunks ?: return null)
+            .put("sha256", resp.sha256 ?: return null)
+            .put("expira_em", resp.expiraEm ?: return null)
+            .toString()
     }
 
     override suspend fun cancelarTransferencia() {

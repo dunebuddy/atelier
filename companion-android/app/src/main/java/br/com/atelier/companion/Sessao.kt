@@ -13,6 +13,21 @@ import br.com.atelier.companion.platform.notifications.AtelierNotificacoes
 import br.com.atelier.companion.platform.notifications.DestinoPendencia
 import br.com.atelier.companion.platform.notifications.SincronizadorAlertas
 import br.com.atelier.companion.platform.notifications.TipoAlerta
+import br.com.atelier.companion.platform.network.EstadoPareamento
+import br.com.atelier.companion.platform.network.GerenciadorTransporte
+import br.com.atelier.companion.platform.network.PonteTransporteUniFfi
+import br.com.atelier.companion.platform.network.ResultadoPareamento
+import br.com.atelier.companion.platform.network.TransporteNativoUniFfi
+import br.com.atelier.companion.platform.security.ArmazemArquivos
+import br.com.atelier.companion.platform.security.CofreEstadoTransporte
+import br.com.atelier.companion.platform.security.CofreTransporteKeystore
+import br.com.atelier.companion.data.wire.RpcCompanionRepository
+import java.io.File
+import android.os.Build
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.withContext
 import br.com.atelier.companion.platform.service.AtelierConexaoService
 import br.com.atelier.companion.platform.service.CursorAlertasStore
 import br.com.atelier.companion.platform.service.PreferenciasPlataforma
@@ -20,10 +35,15 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class Sessao(private val app: Application) : AndroidViewModel(app) {
     private val preferencias = app.getSharedPreferences("aparencia", 0)
     private val plataforma = PreferenciasPlataforma(app)
-    val repo: CompanionRepository =
+
+    /** `PREVIA`: dados de demonstração, tudo offline. `REAL`: PC mandatário ao vivo (mTLS). */
+    enum class Modo { PREVIA, REAL }
+
+    private fun criarPrevia(): PreviewCompanionRepository =
         PreviewCompanionRepository(
                 // Slug novo; o legado guardava o nome do enum (ESCURO/CLARO/SISTEMA).
                 Tema.dePorSlug(plataforma.temaSlug)
@@ -33,6 +53,52 @@ class Sessao(private val app: Application) : AndroidViewModel(app) {
                 app.assets.open("despesas.png").use { it.readBytes().toList() },
             )
             .also { previa -> viewModelScope.launch { previa.observarValidade() } }
+
+    private val _repositorio = MutableStateFlow<CompanionRepository>(criarPrevia())
+
+    /** Repositório em uso; troca da prévia para o PC ao vivo (e de volta ao desparear). */
+    val repositorio: StateFlow<CompanionRepository> = _repositorio
+
+    val repo: CompanionRepository
+        get() = _repositorio.value
+
+    private val _modo = MutableStateFlow(Modo.PREVIA)
+    val modo: StateFlow<Modo> = _modo
+
+    private val cofreTransporte =
+        CofreEstadoTransporte(
+            CofreTransporteKeystore(),
+            ArmazemArquivos(File(app.filesDir, "transporte")),
+        )
+
+    private val transporte =
+        GerenciadorTransporte(
+            cofre = cofreTransporte,
+            nomeDispositivo = nomeDoAparelho(),
+            criarNativo = { TransporteNativoUniFfi() },
+            criarPonte = { nativo ->
+                PonteTransporteUniFfi(
+                    nativo,
+                    cofreTransporte,
+                    nomeDoAparelho(),
+                    salvarArquivo = ::guardarDownloadP0,
+                )
+            },
+            criarRepositorio = { ponte, deviceId ->
+                RpcCompanionRepository(
+                    ponte = ponte,
+                    escopo = viewModelScope,
+                    bancadaId = "",
+                    deviceId = deviceId,
+                    appVersao = BuildConfig.VERSION_NAME,
+                    temaInicial = repo.tema.value,
+                    temaDesktopInicial = repo.temaDesktop.value,
+                )
+            },
+        )
+
+    /** Progresso do pareamento/reconexão real e o erro a mostrar na tela de pareamento. */
+    val estadoPareamento: StateFlow<EstadoPareamento> = transporte.estado
 
     private val notificacoes = AtelierNotificacoes(app)
     private val cursor = CursorAlertasStore(app)
@@ -68,10 +134,22 @@ class Sessao(private val app: Application) : AndroidViewModel(app) {
             runCatching { AtelierConexaoService.iniciar(app) }
         }
         viewModelScope.launch {
-            repo.temaDesktop.collect { it?.let { t -> plataforma.temaDesktopSlug = t.slug } }
+            repositorio.flatMapLatest { it.temaDesktop }.collect {
+                it?.let { t -> plataforma.temaDesktopSlug = t.slug }
+            }
         }
         viewModelScope.launch {
-            repo.pendencias.collect { lista ->
+            transporte.repositorio.collect { real ->
+                if (real != null) {
+                    _repositorio.value = real
+                    _modo.value = Modo.REAL
+                }
+            }
+        }
+        // Já pareado: abre em modo real e reconecta sozinho.
+        if (transporte.temPareamentoSalvo) viewModelScope.launch { transporte.restaurar() }
+        viewModelScope.launch {
+            repositorio.flatMapLatest { it.pendencias }.collect { lista ->
                 sincronizador.sincronizar(
                     lista.map(::alertaDe),
                     avisar = _alertasAtivos.value && !emPrimeiroPlano,
@@ -79,6 +157,38 @@ class Sessao(private val app: Application) : AndroidViewModel(app) {
             }
         }
     }
+
+    /** Pareia de verdade com o PC do QR (câmera ou colado) e passa para o modo ao vivo. */
+    fun parearComQrReal(qrTexto: String) {
+        viewModelScope.launch { transporte.parear(qrTexto) }
+    }
+
+    /** Tenta de novo a conexão com o PC já pareado. */
+    fun reconectarReal() {
+        viewModelScope.launch { transporte.reconectar() }
+    }
+
+    /** Esquece o PC: apaga identidade e estado do Keystore e volta à tela de pareamento. */
+    fun desparear() {
+        viewModelScope.launch {
+            transporte.desparear()
+            _repositorio.value = criarPrevia()
+            _modo.value = Modo.PREVIA
+        }
+    }
+
+    // Downloads P0 ficam no cache privado do app, com o nome achatado (sem sair da pasta).
+    private suspend fun guardarDownloadP0(caminho: String, dados: ByteArray) {
+        withContext(Dispatchers.IO) {
+            val pasta = File(app.cacheDir, "p0").apply { mkdirs() }
+            val nome =
+                caminho.replace(Regex("[^A-Za-z0-9._-]"), "_").trimStart('.').ifEmpty { "arquivo" }
+            File(pasta, nome).writeBytes(dados)
+        }
+    }
+
+    private fun nomeDoAparelho(): String =
+        "${Build.MANUFACTURER} ${Build.MODEL}".trim().take(64).ifEmpty { "Celular Android" }
 
     override fun onCleared() {
         app.getSharedPreferences(PreferenciasPlataforma.ARQUIVO, 0)

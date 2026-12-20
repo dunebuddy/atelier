@@ -1,0 +1,102 @@
+package br.com.atelier.companion.platform.network
+
+import br.com.atelier.companion.ffi.ErroCompanionFfi
+import br.com.atelier.companion.ffi.RotaConexaoFfi
+import br.com.atelier.companion.ffi.SessaoTransporteFfi
+import br.com.atelier.companion.ffi.decodificarQrV1
+
+/** [TransporteNativo] sobre o binding UniFFI gerado (`libatelier_companion_ffi.so` via JNA). */
+class TransporteNativoUniFfi(
+    private val sessao: SessaoTransporteFfi = criarSessao(),
+) : TransporteNativo {
+    override fun decodificarQr(texto: String): QrNativo =
+        traduzir {
+            val qr = decodificarQrV1(texto)
+            QrNativo(qr.v.toInt(), qr.fpSha256, qr.token, qr.enderecos)
+        }
+
+    override fun gerarIdentidadeJson(nomeDispositivo: String): String =
+        traduzir { sessao.gerarIdentidadeJson(nomeDispositivo) }
+
+    override fun parearComQr(
+        identidadeJson: String,
+        qrTexto: String,
+        nomeDispositivo: String,
+    ): EstadoPareado =
+        traduzir {
+            val e = sessao.parearComQr(identidadeJson, qrTexto, nomeDispositivo)
+            EstadoPareado(
+                e.estadoJson,
+                e.deviceId,
+                e.mandatarioNome,
+                e.mandatarioDeviceId,
+                e.vigenciaAte,
+                e.enderecos,
+            )
+        }
+
+    override fun conectar(estadoJson: String, enderecosOverride: List<String>): InfoConexao =
+        traduzir {
+            val i = sessao.conectar(estadoJson, enderecosOverride)
+            InfoConexao(
+                i.endereco,
+                when (i.rota) {
+                    RotaConexaoFfi.LAN -> RotaConexao.LAN
+                    RotaConexaoFfi.TAILSCALE -> RotaConexao.TAILSCALE
+                    RotaConexaoFfi.OUTRA -> RotaConexao.OUTRA
+                },
+                i.deviceId,
+                i.mandatarioNome,
+                i.mandatarioDeviceId,
+                i.vigenciaAte,
+            )
+        }
+
+    override fun enviarQuadroUrgente(json: String) = traduzir { sessao.enviarQuadroUrgente(json) }
+
+    override fun receberQuadroUrgente(timeoutMs: Int): String? =
+        traduzir { sessao.receberQuadroUrgente(timeoutMs.coerceAtLeast(0).toUInt()) }
+
+    override fun baixarTransferenciaP0(descritorJson: String): ByteArray =
+        traduzir { sessao.baixarTransferenciaP0(descritorJson) }
+
+    override fun desconectar() = sessao.desconectar()
+
+    override fun estaConectado(): Boolean = sessao.estaConectado()
+
+    companion object {
+        private fun criarSessao(): SessaoTransporteFfi = traduzir { SessaoTransporteFfi.nova() }
+
+        private inline fun <T> traduzir(bloco: () -> T): T =
+            try {
+                bloco()
+            } catch (e: ErroCompanionFfi) {
+                throw ErroTransporte(codigoDe(e), e.message ?: "Falha no transporte.", e)
+            } catch (e: UnsatisfiedLinkError) {
+                // A .so não está no APK (build-nativo.sh não rodou) ou não é desta ABI.
+                throw ErroTransporte(
+                    CodigoErroTransporte.FALHA_LOCAL,
+                    "A biblioteca nativa do transporte não pôde ser carregada.",
+                    e,
+                )
+            }
+
+        private fun codigoDe(e: ErroCompanionFfi): CodigoErroTransporte =
+            when (e) {
+                is ErroCompanionFfi.FalhaLocal -> CodigoErroTransporte.FALHA_LOCAL
+                is ErroCompanionFfi.QrInvalido -> CodigoErroTransporte.QR_INVALIDO
+                is ErroCompanionFfi.EnderecoInvalido -> CodigoErroTransporte.ENDERECO_INVALIDO
+                is ErroCompanionFfi.IdentidadeInvalida -> CodigoErroTransporte.IDENTIDADE_INVALIDA
+                is ErroCompanionFfi.EstadoInvalido -> CodigoErroTransporte.ESTADO_INVALIDO
+                is ErroCompanionFfi.PareamentoRecusado -> CodigoErroTransporte.PAREAMENTO_RECUSADO
+                is ErroCompanionFfi.ConexaoIndisponivel -> CodigoErroTransporte.CONEXAO_INDISPONIVEL
+                is ErroCompanionFfi.Desconectado -> CodigoErroTransporte.DESCONECTADO
+                is ErroCompanionFfi.PrazoEsgotado -> CodigoErroTransporte.PRAZO_ESGOTADO
+                is ErroCompanionFfi.QuadroInvalido -> CodigoErroTransporte.QUADRO_INVALIDO
+                is ErroCompanionFfi.TransferenciaInvalida -> CodigoErroTransporte.TRANSFERENCIA_INVALIDA
+                is ErroCompanionFfi.TransferenciaRecusada -> CodigoErroTransporte.TRANSFERENCIA_RECUSADA
+                is ErroCompanionFfi.TransferenciaEmAndamento ->
+                    CodigoErroTransporte.TRANSFERENCIA_EM_ANDAMENTO
+            }
+    }
+}

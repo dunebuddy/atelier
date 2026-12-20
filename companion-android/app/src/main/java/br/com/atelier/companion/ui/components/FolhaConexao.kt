@@ -38,6 +38,9 @@ fun FolhaConexao(sessao: Sessao, estado: EstadoConexao, fechar: () -> Unit) {
     val pc = estado.mandatario
     val alertas by sessao.alertasAtivos.collectAsState()
     var aviso by remember { mutableStateOf<String?>(null) }
+    val modo by sessao.modo.collectAsState()
+    val aoVivo = modo == Sessao.Modo.REAL
+    var confirmarDesparear by remember { mutableStateOf(false) }
     val fonteGrande = LocalDensity.current.fontScale >= 1.5f
     // Android 13+: a permissão só é pedida quando o usuário liga os alertas ou testa.
     var depoisDaPermissao by remember { mutableStateOf<(() -> Unit)?>(null) }
@@ -60,6 +63,13 @@ fun FolhaConexao(sessao: Sessao, estado: EstadoConexao, fechar: () -> Unit) {
         Instant.ofEpochSecond(unix)
             .atZone(ZoneId.systemDefault())
             .format(DateTimeFormatter.ofPattern(formato))
+    if (confirmarDesparear) {
+        DialogoDesparear(
+            pc.nome,
+            { confirmarDesparear = false; fechar(); sessao.desparear() },
+            { confirmarDesparear = false },
+        )
+    }
     ModalBottomSheet(
         onDismissRequest = fechar,
         containerColor = cores.surfaceRaised,
@@ -72,7 +82,7 @@ fun FolhaConexao(sessao: Sessao, estado: EstadoConexao, fechar: () -> Unit) {
                 .padding(bottom = 28.dp)
         ) {
             Text("Conexão e preferências", style = tipos.headlineSmall)
-            Secao("PC mandatário · prévia")
+            Secao(if (aoVivo) "PC mandatário · ao vivo (mTLS)" else "PC mandatário · prévia")
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -91,6 +101,14 @@ fun FolhaConexao(sessao: Sessao, estado: EstadoConexao, fechar: () -> Unit) {
             )
             TextButton({ sessao.executar { reconectar() } }, enabled = !estado.reconectando) {
                 Text(if (estado.reconectando) "Reconectando…" else "Reconectar")
+            }
+            if (aoVivo) {
+                TextButton(
+                    { confirmarDesparear = true },
+                    Modifier.testTag("btn_desparear"),
+                ) {
+                    Text("Desparear este celular", color = cores.sobreErro)
+                }
             }
             HorizontalDivider()
             Secao("Alertas")
@@ -136,6 +154,30 @@ fun FolhaConexao(sessao: Sessao, estado: EstadoConexao, fechar: () -> Unit) {
             )
         }
     }
+}
+
+/** Confirmação antes de esquecer o PC: apaga identidade e chaves deste celular. */
+@Composable
+private fun DialogoDesparear(nomePc: String, confirmar: () -> Unit, cancelar: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = cancelar,
+        containerColor = cores.surfaceRaised,
+        title = { Text("Desparear este celular?", style = tipos.headlineSmall) },
+        text = {
+            Text(
+                "O celular esquece $nomePc e apaga a identidade e as chaves guardadas. " +
+                    "Para voltar, será preciso ler um novo QR no PC. " +
+                    "O PC continua listando este aparelho até você removê-lo por lá.",
+                style = tipos.bodyMedium,
+            )
+        },
+        confirmButton = {
+            TextButton(confirmar, Modifier.testTag("btn_confirmar_desparear")) {
+                Text("Desparear", color = cores.sobreErro)
+            }
+        },
+        dismissButton = { TextButton(cancelar) { Text("Cancelar") } },
+    )
 }
 
 /** Aparência: modos automáticos no topo e os 13 temas nativos em grade (1 coluna com fonte grande). */

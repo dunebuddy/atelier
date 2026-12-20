@@ -9,6 +9,7 @@ zxing = "3.5.3"
 orgJson = "20240303"
 androidxTestExtJunit = "1.2.1"
 androidxTestRunner = "1.6.2"
+jna = "5.17.0"
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
 kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
@@ -30,3 +31,4 @@ androidx-camera-lifecycle = { module = "androidx.camera:camera-lifecycle", versi
 androidx-camera-view = { module = "androidx.camera:camera-view", version.ref = "camerax" }
 zxing-core = { module = "com.google.zxing:core", version.ref = "zxing" }
 json = { module = "org.json:json", version.ref = "orgJson" }
+jna = { module = "net.java.dev.jna:jna", version.ref = "jna" }

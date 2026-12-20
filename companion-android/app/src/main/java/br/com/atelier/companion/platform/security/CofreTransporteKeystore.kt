@@ -16,8 +16,8 @@ import javax.crypto.spec.GCMParameterSpec
  * copiado em backup (`allowBackup="false"`), então o blob não sai do aparelho.
  * Formato do blob: `[versão=1][iv=12][texto cifrado + tag GCM]`.
  */
-class CofreTransporteKeystore(private val alias: String = ALIAS) {
-    fun cifrar(claro: ByteArray, associado: ByteArray = ByteArray(0)): ByteArray {
+class CofreTransporteKeystore(private val alias: String = ALIAS) : CifraTransporte {
+    override fun cifrar(claro: ByteArray, associado: ByteArray): ByteArray {
         val cifra = Cipher.getInstance(TRANSFORMACAO)
         cifra.init(Cipher.ENCRYPT_MODE, chave())
         if (associado.isNotEmpty()) cifra.updateAAD(associado)
@@ -25,7 +25,7 @@ class CofreTransporteKeystore(private val alias: String = ALIAS) {
         return byteArrayOf(VERSAO) + cifra.iv + cifrado
     }
 
-    fun decifrar(blob: ByteArray, associado: ByteArray = ByteArray(0)): ByteArray {
+    override fun decifrar(blob: ByteArray, associado: ByteArray): ByteArray {
         require(blob.size > 1 + TAMANHO_IV && blob[0] == VERSAO) { "Blob do cofre inválido" }
         val iv = blob.copyOfRange(1, 1 + TAMANHO_IV)
         val cifra = Cipher.getInstance(TRANSFORMACAO)
@@ -35,7 +35,7 @@ class CofreTransporteKeystore(private val alias: String = ALIAS) {
     }
 
     /** Remove a chave (ex.: ao desparear). Blobs antigos deixam de ser legíveis. */
-    fun apagar() {
+    override fun apagar() {
         KeyStore.getInstance(PROVEDOR).apply { load(null) }.deleteEntry(alias)
     }
 

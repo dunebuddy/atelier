@@ -380,6 +380,13 @@ sealed interface QuadroRpc {
         val dadosB64: String? = null,
         val diff: DiffUnificadoWire? = null,
         val erro: String? = null,
+        /** Descritor da transferência P0 (`canal_urgente`); ausente em servidores antigos. */
+        val transferenciaId: String? = null,
+        val tamanhoBytes: Long? = null,
+        val sha256: String? = null,
+        val tamanhoChunk: Long? = null,
+        val totalChunks: Long? = null,
+        val expiraEm: Long? = null,
     ) : QuadroRpc {
         override val tipo: String = TIPO
 
@@ -673,6 +680,12 @@ object CodecQuadrosRpc {
                     dadosB64 = obj.optStringOrNull("dados_b64"),
                     diff = obj.optJSONObject("diff")?.let(::lerDiffUnificado),
                     erro = obj.optStringOrNull("erro"),
+                    transferenciaId = obj.optStringOrNull("transferencia_id"),
+                    tamanhoBytes = obj.optLongOrNull("tamanho_bytes"),
+                    sha256 = obj.optStringOrNull("sha256"),
+                    tamanhoChunk = obj.optLongOrNull("tamanho_chunk"),
+                    totalChunks = obj.optLongOrNull("total_chunks"),
+                    expiraEm = obj.optLongOrNull("expira_em"),
                 )
             QuadroRpc.ConversaPlanoReq.TIPO ->
                 QuadroRpc.ConversaPlanoReq(
@@ -871,6 +884,12 @@ object CodecQuadrosRpc {
                 q.dadosB64?.let { obj.put("dados_b64", it) }
                 q.diff?.let { obj.put("diff", escreverDiffUnificado(it)) }
                 q.erro?.let { obj.put("erro", it) }
+                q.transferenciaId?.let { obj.put("transferencia_id", it) }
+                q.tamanhoBytes?.let { obj.put("tamanho_bytes", it) }
+                q.sha256?.let { obj.put("sha256", it) }
+                q.tamanhoChunk?.let { obj.put("tamanho_chunk", it) }
+                q.totalChunks?.let { obj.put("total_chunks", it) }
+                q.expiraEm?.let { obj.put("expira_em", it) }
             }
             is QuadroRpc.ConversaPlanoReq -> {
                 obj.put("request_uuid", q.requestUuid)

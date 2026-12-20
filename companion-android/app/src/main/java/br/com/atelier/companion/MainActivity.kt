@@ -38,9 +38,10 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         sessao = ViewModelProvider(this)[Sessao::class.java]
-        val repo = sessao.repo
         if (savedInstanceState == null) DestinoPendencia.de(intent)?.let(sessao::abrirDestino)
         setContent {
+            // A prévia e o PC ao vivo são repositórios distintos: trocar recompõe tudo.
+            val repo by sessao.repositorio.collectAsState()
             val tema by repo.tema.collectAsState()
             val temaDesktop by repo.temaDesktop.collectAsState()
             val conexao by repo.conexao.collectAsState()
@@ -58,8 +59,20 @@ class MainActivity : ComponentActivity() {
                 ) {
                     Box(Modifier.safeDrawingPadding()) {
                         val estado = conexao
-                        if (estado == null) PareamentoScreen { sessao.executar { parearDemo() } }
-                        else ConversaHostScreen(sessao, estado)
+                        key(repo) {
+                            if (estado == null) {
+                                val modo by sessao.modo.collectAsState()
+                                val situacao by sessao.estadoPareamento.collectAsState()
+                                PareamentoScreen(
+                                    entrar = { sessao.executar { parearDemo() } },
+                                    situacao = situacao,
+                                    pareadoReal = modo == Sessao.Modo.REAL,
+                                    aoParear = sessao::parearComQrReal,
+                                    aoReconectar = sessao::reconectarReal,
+                                    aoDesparear = sessao::desparear,
+                                )
+                            } else ConversaHostScreen(sessao, estado)
+                        }
                     }
                 }
             }

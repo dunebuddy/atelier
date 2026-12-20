@@ -19,6 +19,14 @@ android {
         compose = true
         buildConfig = true
     }
+    packaging {
+        // Android 15+ (páginas de 16 KiB): .so sem compressão e mapeado direto do APK.
+        jniLibs { useLegacyPackaging = false }
+    }
+    sourceSets {
+        // Binding Kotlin gerado pelo UniFFI (companion-android/scripts/build-nativo.sh).
+        getByName("main").java.srcDir("build/generated/source/uniffi/main/kotlin")
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -40,6 +48,8 @@ dependencies {
     implementation(libs.androidx.camera.lifecycle)
     implementation(libs.androidx.camera.view)
     implementation(libs.zxing.core)
+    // JNA em AAR (traz libjnidispatch.so por ABI); o binding UniFFI 0.31 exige JNA >= 5.13.
+    implementation(variantOf(libs.jna) { artifactType("aar") })
     testImplementation(libs.junit)
     testImplementation(libs.json)
     androidTestImplementation(platform(libs.androidx.compose.bom))

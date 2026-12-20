@@ -33,6 +33,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -340,6 +341,8 @@ class WireCodecTest {
         override fun quadrosRecebidos(): Flow<String> = recebidas
 
         suspend fun injetar(quadro: QuadroRpc) {
+            // O repositório assina a escuta de forma assíncrona; sem assinante o quadro se perderia.
+            recebidas.subscriptionCount.first { it > 0 }
             recebidas.emit(CodecQuadrosRpc.serializar(quadro))
         }
 

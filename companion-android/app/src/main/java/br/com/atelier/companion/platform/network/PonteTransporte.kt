@@ -28,6 +28,16 @@ fun interface PonteTransporte {
         aoProgredir: (Float) -> Unit,
     ): Boolean = false
 
+    /**
+     * Baixa um arquivo pelo descritor P0 (`conversa_arquivo_abrir_resp` em JSON), validando os
+     * hashes de cada chunk e do arquivo inteiro. `true` se o arquivo chegou íntegro.
+     */
+    suspend fun baixarTransferenciaP0(
+        caminho: String,
+        descritorJson: String,
+        aoProgredir: (Float) -> Unit,
+    ): Boolean = false
+
     /** Solicita cancelamento da transferência P0 ativa no transporte. */
     suspend fun cancelarCargaP0() {}
 }

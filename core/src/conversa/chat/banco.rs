@@ -1,10 +1,12 @@
 //! O banco do chat: um só para todas as bancadas (`~/atelier/chat.db`), porque um canal pode atravessar bancadas.
 
 use super::super::banco::Linha;
+use super::sync::{self, CitacaoResolvida, ResolucaoEndereco};
+use crate::sync::DeviceLocal;
 use crate::db::{self, Erro, Res};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Cada posição é uma versão. Nunca editar uma que já rodou: acrescentar outra.
 const MIGRACOES: &[&str] = &[
@@ -67,37 +69,174 @@ const MIGRACOES: &[&str] = &[
     CREATE INDEX chamados_agente ON chamados (agente, estado);
     INSERT INTO canais (especie, nome, assunto, criado_em) VALUES ('geral', 'geral', 'Avisos que servem para todos', datetime('now'));
     "#,
+    // 2 — identidades, estado local e diário de operações do chat.
+    r#"
+    DROP INDEX IF EXISTS agentes_papel;
+    ALTER TABLE bancadas ADD COLUMN bancada_id TEXT NOT NULL DEFAULT '';
+    ALTER TABLE bancadas ADD COLUMN curto_hlc TEXT NOT NULL DEFAULT '';
+    ALTER TABLE bancadas ADD COLUMN curto_device_id TEXT NOT NULL DEFAULT '';
+    ALTER TABLE agentes ADD COLUMN uuid TEXT NOT NULL DEFAULT '';
+    ALTER TABLE agentes ADD COLUMN bancada_id TEXT NOT NULL DEFAULT '';
+    ALTER TABLE agentes ADD COLUMN conversa_uuid TEXT NOT NULL DEFAULT '';
+    ALTER TABLE agentes ADD COLUMN device_id TEXT NOT NULL DEFAULT '';
+    ALTER TABLE agentes ADD COLUMN hlc TEXT NOT NULL DEFAULT '';
+    ALTER TABLE agentes ADD COLUMN endereco_hlc TEXT NOT NULL DEFAULT '';
+    ALTER TABLE agentes ADD COLUMN papel_hlc TEXT NOT NULL DEFAULT '';
+    ALTER TABLE agentes ADD COLUMN papel_device_id TEXT NOT NULL DEFAULT '';
+    ALTER TABLE agentes ADD COLUMN apagado_hlc TEXT NOT NULL DEFAULT '';
+    ALTER TABLE agentes ADD COLUMN autor_json TEXT NOT NULL DEFAULT '';
+    ALTER TABLE agentes ADD COLUMN conflito_endereco INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE canais ADD COLUMN uuid TEXT NOT NULL DEFAULT '';
+    ALTER TABLE canais ADD COLUMN criado_por_json TEXT NOT NULL DEFAULT '';
+    ALTER TABLE canais ADD COLUMN encerrado_por_json TEXT NOT NULL DEFAULT '';
+    ALTER TABLE canais ADD COLUMN hlc TEXT NOT NULL DEFAULT '';
+    ALTER TABLE canais ADD COLUMN encerrado_hlc TEXT NOT NULL DEFAULT '';
+    ALTER TABLE canais ADD COLUMN apagado_em TEXT;
+    ALTER TABLE membros ADD COLUMN hlc TEXT NOT NULL DEFAULT '';
+    ALTER TABLE membros ADD COLUMN visto_vetor_json TEXT NOT NULL DEFAULT '{}';
+    ALTER TABLE mensagens ADD COLUMN uuid TEXT NOT NULL DEFAULT '';
+    ALTER TABLE mensagens ADD COLUMN autor_json TEXT NOT NULL DEFAULT '';
+    ALTER TABLE mensagens ADD COLUMN citacoes_json TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE mensagens ADD COLUMN hlc TEXT NOT NULL DEFAULT '';
+    ALTER TABLE mensagens ADD COLUMN apagado_em TEXT;
+    ALTER TABLE chamados ADD COLUMN uuid TEXT NOT NULL DEFAULT '';
+    ALTER TABLE chamados ADD COLUMN executor_device_id TEXT NOT NULL DEFAULT '';
+    ALTER TABLE chamados ADD COLUMN executor_geracao INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE chamados ADD COLUMN tentativa INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE chamados ADD COLUMN licenca_teto TEXT NOT NULL DEFAULT '';
+    ALTER TABLE chamados ADD COLUMN origem_remota INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE chamados ADD COLUMN lida_hlc TEXT NOT NULL DEFAULT '';
+    ALTER TABLE chamados ADD COLUMN hlc TEXT NOT NULL DEFAULT '';
+    CREATE UNIQUE INDEX agentes_uuid ON agentes(uuid) WHERE uuid <> '';
+    CREATE UNIQUE INDEX canais_uuid ON canais(uuid) WHERE uuid <> '';
+    CREATE UNIQUE INDEX mensagens_uuid ON mensagens(uuid) WHERE uuid <> '';
+    CREATE UNIQUE INDEX chamados_uuid ON chamados(uuid) WHERE uuid <> '';
+    CREATE INDEX chamados_executor ON chamados(executor_device_id, estado);
+    CREATE INDEX bancadas_id ON bancadas(bancada_id) WHERE bancada_id <> '';
+    CREATE INDEX agentes_papel_bancada ON agentes(bancada_id, papel) WHERE papel <> '';
+    CREATE TABLE chat_meta (chave TEXT PRIMARY KEY, valor TEXT NOT NULL);
+    CREATE TABLE chat_local (chave TEXT PRIMARY KEY, valor TEXT NOT NULL);
+    CREATE TABLE chat_apelidos_locais (
+      endereco TEXT PRIMARY KEY, agente_uuid TEXT NOT NULL, criado_em TEXT NOT NULL
+    );
+    CREATE TABLE chat_sync_ops (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT, op_id TEXT NOT NULL UNIQUE, canal_uuid TEXT NOT NULL,
+      tabela TEXT NOT NULL, entidade_uuid TEXT NOT NULL, operacao TEXT NOT NULL DEFAULT 'upsert',
+      payload_json TEXT NOT NULL, objeto_tag TEXT NOT NULL DEFAULT '', hlc TEXT NOT NULL,
+      device_id TEXT NOT NULL, autor_json TEXT NOT NULL, causal_hlc TEXT, causal_device_id TEXT,
+      chave_versao INTEGER NOT NULL DEFAULT 0, assinatura BLOB, criada_em TEXT NOT NULL
+    );
+    CREATE INDEX chat_ops_canal_seq ON chat_sync_ops(canal_uuid, seq);
+    CREATE INDEX chat_ops_entidade ON chat_sync_ops(canal_uuid, tabela, entidade_uuid);
+    CREATE TABLE chat_sync_inbox (
+      op_id TEXT PRIMARY KEY, canal_uuid TEXT NOT NULL, peer_device_id TEXT NOT NULL,
+      tabela TEXT NOT NULL, entidade_uuid TEXT NOT NULL, dependencia_uuid TEXT NOT NULL,
+      op_json TEXT NOT NULL, recebida_em TEXT NOT NULL
+    );
+    CREATE INDEX chat_inbox_dependencia ON chat_sync_inbox(canal_uuid, dependencia_uuid);
+    CREATE TABLE chat_sync_watermarks (
+      peer_device_id TEXT NOT NULL, canal_uuid TEXT NOT NULL, ultimo_seq_enviado INTEGER NOT NULL DEFAULT 0,
+      ultimo_seq_recebido INTEGER NOT NULL DEFAULT 0, encarnacao_remota TEXT NOT NULL DEFAULT '',
+      atualizado_em TEXT NOT NULL, PRIMARY KEY(peer_device_id, canal_uuid)
+    );
+    CREATE TABLE chat_quarentena (
+      uuid TEXT PRIMARY KEY, canal_uuid TEXT NOT NULL, mensagem_uuid TEXT, nome_arquivo TEXT NOT NULL,
+      caminho_local TEXT NOT NULL DEFAULT '', tamanho_bytes INTEGER NOT NULL DEFAULT 0,
+      sha256 TEXT NOT NULL DEFAULT '', extensao TEXT NOT NULL, origem_dono_id TEXT NOT NULL,
+      origem_handle TEXT NOT NULL DEFAULT '', origem_tag TEXT NOT NULL DEFAULT '',
+      estado TEXT NOT NULL DEFAULT 'quarentena' CHECK(estado IN ('quarentena','aprovado','rejeitado')),
+      criado_em TEXT NOT NULL, decidido_em TEXT, decidido_por TEXT, hlc TEXT NOT NULL
+    );
+    CREATE INDEX chat_quarentena_canal_estado ON chat_quarentena(canal_uuid, estado);
+    "#,
 ];
 
 static CHAT: Mutex<Option<Connection>> = Mutex::new(None);
 
-/// Usa a conexão do chat (aberta na primeira vez). Tudo numa transação: ou entra inteiro, ou nada.
+type NotificadorSync = Arc<dyn Fn(Vec<String>) + Send + Sync>;
+static NOTIFICADOR_SYNC: Mutex<Option<NotificadorSync>> = Mutex::new(None);
+
+pub fn registrar_notificador_sync(notificador: impl Fn(Vec<String>) + Send + Sync + 'static) {
+    *NOTIFICADOR_SYNC.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(notificador));
+}
+
+/// Usa a conexão do chat numa transação e publica os escopos alterados após liberar o banco.
 pub fn com<T>(f: impl FnOnce(&Connection) -> Res<T>) -> Res<T> {
+    com_modo(true, f)
+}
+
+pub fn com_sem_sync<T>(f: impl FnOnce(&Connection) -> Res<T>) -> Res<T> {
+    com_modo(false, f)
+}
+
+fn com_modo<T>(emitir: bool, f: impl FnOnce(&Connection) -> Res<T>) -> Res<T> {
     let mut g = CHAT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sujos = Vec::new();
     if g.is_none() {
-        *g = Some(abrir(&crate::bancada::pasta_atelier().join("chat.db"))?);
+        let (c, iniciais) = abrir_banco(
+            &crate::bancada::pasta_atelier().join("chat.db"),
+            &DeviceLocal::carregar_ou_criar()?,
+        )?;
+        *g = Some(c);
+        sujos = iniciais;
     }
     let c = g.as_mut().expect("acabou de abrir");
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let r = f(&tx)?;
+    let r = if emitir { f(&tx)? } else { sync::sem_captura(&tx, f)? };
+    if emitir {
+        sujos.extend(sync::emitir_pendentes(&tx)?);
+    }
     tx.commit()?;
+    drop(g);
+    if emitir && !sujos.is_empty() {
+        sujos.sort();
+        sujos.dedup();
+        let notificador = NOTIFICADOR_SYNC.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(notificar) = notificador {
+            notificar(sujos);
+        }
+    }
     Ok(r)
 }
 
 pub fn abrir(caminho: &Path) -> Res<Connection> {
+    let device = if caminho == Path::new(":memory:") {
+        DeviceLocal::para_teste("chat-em-memoria", crate::sync::identidade::os_normalizado())
+    } else {
+        DeviceLocal::carregar_ou_criar_em(caminho.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?
+    };
+    abrir_com_device(caminho, &device)
+}
+
+pub fn abrir_com_device(caminho: &Path, device: &DeviceLocal) -> Res<Connection> {
+    Ok(abrir_banco(caminho, device)?.0)
+}
+
+fn abrir_banco(caminho: &Path, device: &DeviceLocal) -> Res<(Connection, Vec<String>)> {
     let mut c = Connection::open(caminho)?;
     c.execute_batch("PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
-    let versao: usize = c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize;
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let versao: usize = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize;
     for (i, sql) in MIGRACOES.iter().enumerate().skip(versao) {
-        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(sql)?;
         tx.execute_batch(&format!("PRAGMA user_version = {}", i + 1))?;
-        tx.commit()?;
     }
-    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    sync::configurar(&tx, device)?;
+    sync::preencher_identidades(&tx)?;
+    sync::registrar_legado(&tx)?;
     recomecar(&tx)?;
+    let sujos = sync::emitir_pendentes(&tx)?;
     tx.commit()?;
-    Ok(c)
+    Ok((c, sujos))
+}
+
+/// Transação local em uma conexão aberta explicitamente, sem o notificador global.
+pub fn transacao_local<T>(c: &Connection, f: impl FnOnce(&Connection) -> Res<T>) -> Res<T> {
+    let tx = rusqlite::Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+    let r = f(&tx)?;
+    sync::emitir_pendentes(&tx)?;
+    tx.commit()?;
+    Ok(r)
 }
 
 /// Ninguém acorda sozinho ao abrir o app: o que ficou no meio fica dito no canal. Num canal que espera o Paulo, a fila e
@@ -106,15 +245,30 @@ pub fn abrir(caminho: &Path) -> Res<Connection> {
 const FECHOU: &str = "O app fechou antes da resposta de";
 
 fn recomecar(c: &Connection) -> Res<()> {
+    recomecar_para_device(c, &sync::device_local(c)?.device_id)
+}
+
+pub fn recomecar_para_device(c: &Connection, local_device_id: &str) -> Res<()> {
     let espera = format!("m.canal IN (SELECT m.canal FROM mensagens m WHERE {AJUDA_ABERTA})");
-    fechar(c, &format!("NOT (h.estado = 'fila' AND {espera})"), "interrompido", FECHOU)?;
+    fechar_filtrado(c, &format!("(h.executor_device_id = ?1 OR h.executor_device_id = '') AND NOT (h.estado = 'fila' AND {espera})"),
+        "interrompido", FECHOU, [local_device_id])?;
     c.execute(&format!(
-        "UPDATE chamados SET estado = IIF(resposta IS NULL, 'interrompido', 'respondido') WHERE estado = 'esperando' AND mensagem IN (SELECT m.id FROM mensagens m WHERE NOT {espera})"
-    ), [])?;
-    // quem esperava respostas lê o que chegou quando for chamado de novo
+        "UPDATE chamados SET estado = IIF(resposta IS NULL, 'interrompido', 'respondido')
+         WHERE estado = 'esperando' AND (executor_device_id = ?1 OR executor_device_id = '')
+         AND mensagem IN (SELECT m.id FROM mensagens m WHERE NOT {espera})"
+    ), [local_device_id])?;
+    // Quem chamou lê as respostas ao voltar. Uma fala humana remota também tem autor legado NULL.
     c.execute(&format!(
-        "UPDATE chamados SET lida_em = ? WHERE lida_em IS NULL AND mensagem NOT IN (SELECT h.mensagem FROM chamados h JOIN mensagens m ON m.id = h.mensagem WHERE h.estado IN ('fila', 'esperando') OR {espera})"
-    ), [db::agora()])?;
+        "UPDATE chamados AS alvo SET lida_em = ?2 WHERE lida_em IS NULL
+         AND EXISTS (SELECT 1 FROM mensagens m LEFT JOIN agentes a ON a.id = m.autor
+                     WHERE m.id = alvo.mensagem AND (
+                        (m.autor IS NOT NULL AND (a.device_id = ?1 OR a.device_id = '' AND alvo.executor_device_id IN (?1, '')))
+                        OR (m.autor IS NULL AND alvo.executor_device_id IN (?1, '')
+                            AND (m.autor_json = '' OR json_extract(m.autor_json, '$.id') = ?1))))
+         AND mensagem NOT IN (
+             SELECT h.mensagem FROM chamados h JOIN mensagens m ON m.id = h.mensagem
+             WHERE h.estado IN ('fila', 'esperando') OR {espera})"
+    ), params![local_device_id, db::agora()])?;
     Ok(())
 }
 
@@ -123,7 +277,7 @@ fn recomecar(c: &Connection) -> Res<()> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Agente {
     pub id: i64,
-    /// Como os agentes se chamam: `casa/12`. Não muda quando a bancada troca de nome nem quando a conversa é apagada.
+    /// Como os agentes se chamam: `casa/12`. Em colisões de sync, o canônico ganha sufixo e o endereço anterior pode virar apelido local.
     pub endereco: String,
     pub bancada: String,
     pub conversa: Option<i64>,
@@ -165,6 +319,9 @@ fn livre(c: &Connection, usado: &str, forma: impl Fn(usize) -> String) -> Res<St
 /// O nome da bancada nos endereços: o da primeira vez, e nunca o que outra pasta já usou.
 fn curto(c: &Connection, bancada: &str) -> Res<String> {
     if let Some(s) = c.query_row("SELECT curto FROM bancadas WHERE caminho = ?", [bancada], |r| r.get(0)).optional()? {
+        return Ok(s);
+    }
+    if let Some(s) = sync::vincular_bancada(c, bancada)? {
         return Ok(s);
     }
     let s = crate::pastas::slug(&nome_da_bancada(bancada));
@@ -219,11 +376,14 @@ fn tamanho_do_endereco(s: &str) -> usize {
     if n == 0 {
         return 0;
     }
-    let vez = resto[n..].strip_prefix('-').map(digitos).filter(|v| *v > 0).map_or(0, |v| v + 1);
+    let vez = resto[n..].strip_prefix('-').map(|s| {
+        let hex = enquanto(s, |x| x.is_ascii_digit() || ('a'..='f').contains(&x));
+        if hex == 4 { hex } else { digitos(s) }
+    }).filter(|v| *v > 0).map_or(0, |v| v + 1);
     curto + 1 + n + vez
 }
 
-fn do_agente(r: &rusqlite::Row) -> rusqlite::Result<Agente> {
+pub(super) fn do_agente(r: &rusqlite::Row) -> rusqlite::Result<Agente> {
     Ok(Agente {
         id: r.get(0)?, endereco: r.get(1)?, bancada: r.get(2)?, conversa: r.get(3)?, nascida: r.get(4)?, passou: r.get(5)?,
         papel: r.get(6)?, nome: r.get(7)?, agente: r.get(8)?,
@@ -231,8 +391,23 @@ fn do_agente(r: &rusqlite::Row) -> rusqlite::Result<Agente> {
 }
 
 /// Os agentes que o chat conhece. `onde` é um filtro sobre `a`.
+const PAPEL_EFETIVO: &str = "CASE WHEN a.papel <> '' AND EXISTS (
+    SELECT 1 FROM agentes p WHERE p.papel = a.papel
+    AND (p.bancada_id = a.bancada_id AND a.bancada_id <> '' OR
+         p.bancada_id = '' AND a.bancada_id = '' AND p.bancada = a.bancada)
+    AND (p.papel_hlc, p.papel_device_id, p.uuid) > (a.papel_hlc, a.papel_device_id, a.uuid)
+) THEN '' ELSE a.papel END";
+
+pub fn papel_efetivo_do_agente(c: &Connection, agente_id: i64) -> Res<String> {
+    Ok(agente(c, agente_id)?.papel)
+}
+
+pub fn agentes_com_papel_resolvido(c: &Connection) -> Res<Vec<Agente>> {
+    agentes(c, "ORDER BY a.id", [])
+}
+
 pub fn agentes(c: &Connection, onde: &str, valores: impl rusqlite::Params) -> Res<Vec<Agente>> {
-    let mut st = c.prepare(&format!("SELECT a.id, a.endereco, a.bancada, a.conversa, a.nascida, a.passou, a.papel, a.nome, a.agente FROM agentes a {onde}"))?;
+    let mut st = c.prepare(&format!("SELECT a.id, a.endereco, a.bancada, a.conversa, a.nascida, a.passou, ({PAPEL_EFETIVO}), a.nome, a.agente FROM agentes a {onde}"))?;
     Ok(st.query_map(valores, do_agente)?.collect::<Result<_, _>>()?)
 }
 
@@ -245,7 +420,23 @@ pub fn da_conversa(c: &Connection, bancada: &str, conversa: i64) -> Res<Option<A
 }
 
 pub fn do_endereco(c: &Connection, endereco: &str) -> Res<Option<Agente>> {
-    Ok(agentes(c, "WHERE a.endereco = ?", [endereco])?.pop())
+    Ok(match resolver_endereco(c, endereco)? {
+        ResolucaoEndereco::Unico(a) => Some(a),
+        _ => None,
+    })
+}
+
+pub fn resolver_endereco(c: &Connection, endereco: &str) -> Res<ResolucaoEndereco> {
+    if let Some(a) = agentes(c, "WHERE a.endereco = ?", [endereco])?.pop() {
+        return Ok(ResolucaoEndereco::Unico(a));
+    }
+    if let Some(a) = agentes(c, "JOIN chat_apelidos_locais l ON l.agente_uuid = a.uuid WHERE l.endereco = ?", [endereco])?.pop() {
+        return Ok(ResolucaoEndereco::Unico(a));
+    }
+    let candidatos = agentes(c, "WHERE a.conflito_endereco = 1 ORDER BY a.endereco", [])?
+        .into_iter().filter(|a| a.endereco.rsplit_once('-').is_some_and(|(base, _)| base == endereco))
+        .collect::<Vec<_>>();
+    Ok(if candidatos.len() > 1 { ResolucaoEndereco::Ambiguo(candidatos) } else { ResolucaoEndereco::NaoEncontrado })
 }
 
 pub fn titulo(l: &Linha) -> String {
@@ -259,6 +450,10 @@ pub fn titulo_ou_numero(titulo: &str, conversa: i64) -> String {
 /// O registro desta conversa. Na primeira vez ela ganha o endereço, que é dela para sempre: se o número for o de uma apagada, ou
 /// se a pasta da bancada for outra com o mesmo caminho, é outra conversa (`nascida`) e ganha outro endereço.
 pub fn conhecer(c: &Connection, bancada: &str, conversa: i64, nascida: &str, nome: &str, agente: &str) -> Res<Agente> {
+    conhecer_com_uuid(c, bancada, conversa, nascida, nome, agente, "")
+}
+
+fn conhecer_com_uuid(c: &Connection, bancada: &str, conversa: i64, nascida: &str, nome: &str, agente: &str, conversa_uuid: &str) -> Res<Agente> {
     if let Some(a) = da_conversa(c, bancada, conversa)? {
         if a.nascida == nascida {
             if a.nome == nome && a.agente == agente {
@@ -270,14 +465,25 @@ pub fn conhecer(c: &Connection, bancada: &str, conversa: i64, nascida: &str, nom
         soltar(c, &a)?;
     }
     let curto = curto(c, bancada)?;
-    let endereco = livre(c, "SELECT 1 FROM agentes WHERE endereco = ?", |n| if n == 1 { format!("{curto}/{conversa}") } else { format!("{curto}/{conversa}-{n}") })?;
-    c.execute("INSERT INTO agentes (endereco, bancada, conversa, nascida, nome, agente) VALUES (?, ?, ?, ?, ?, ?)", params![endereco, bancada, conversa, nascida, nome, agente])?;
+    let (bancada_id, conversa_uuid) = sync::identidade_conversa(c, bancada, conversa, nascida, conversa_uuid)?;
+    let uuid = if conversa_uuid.is_empty() { sync::uuid_novo() } else { sync::agente_uuid_deterministico(&conversa_uuid) };
+    if let Some(a) = agentes(c, "WHERE a.uuid = ?", [&uuid])?.pop() {
+        c.execute("UPDATE agentes SET bancada = ?, conversa = ?, nascida = ?, nome = ?, agente = ? WHERE id = ?",
+            params![bancada, conversa, nascida, nome, agente, a.id])?;
+        return self::agente(c, a.id);
+    }
+    let endereco = livre(c, "SELECT 1 FROM agentes WHERE endereco = ?1 UNION ALL SELECT 1 FROM chat_apelidos_locais WHERE endereco = ?1 UNION ALL SELECT 1 FROM agentes WHERE conflito_endereco = 1 AND substr(endereco, 1, length(endereco)-5) = ?1", |n| if n == 1 { format!("{curto}/{conversa}") } else { format!("{curto}/{conversa}-{n}") })?;
+    let device = sync::device_local(c)?;
+    let autor = sync::autor_agente(&uuid, &endereco);
+    c.execute("INSERT INTO agentes (endereco, bancada, conversa, nascida, nome, agente, uuid, bancada_id, conversa_uuid, device_id, autor_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params![endereco, bancada, conversa, nascida, nome, agente, uuid, bancada_id, conversa_uuid, device.device_id, sync::json(&autor)?])?;
     Ok(da_conversa(c, bancada, conversa)?.expect("acabou de entrar"))
 }
 
 /// A conversa entra de vez no chat: quem já passou por ele continua na lista, mesmo de outra bancada ou apagado.
 pub fn registrar(c: &Connection, bancada: &str, l: &Linha) -> Res<Agente> {
-    let a = conhecer(c, bancada, l.id, &l.criada_em, &titulo(l), &l.agente)?;
+    let a = conhecer_com_uuid(c, bancada, l.id, &l.criada_em, &titulo(l), &l.agente, &l.uuid)?;
     passou(c, a.id)?;
     Ok(Agente { passou: true, ..a })
 }
@@ -306,11 +512,18 @@ pub fn definir_papel(c: &Connection, a: &Agente, papel: &str, fora: impl Fn(i64)
         return Err(Erro::Invalido("\"todos\" chama todo mundo no Swarm. Escolha outro nome.".into()));
     }
     if !papel.is_empty() {
-        for outro in agentes(c, "WHERE a.bancada = ? AND a.papel = ? AND a.id <> ?", params![a.bancada, papel, a.id])? {
-            if !outro.conversa.is_none_or(&fora) {
+        for outro in agentes(c, "WHERE a.papel = ? COLLATE NOCASE AND a.id <> ? AND
+            (a.bancada = ? OR a.bancada_id <> '' AND a.bancada_id = (SELECT bancada_id FROM agentes WHERE id = ?2))",
+            params![papel, a.id, a.bancada])? {
+            let remoto_ativo = outro.bancada.starts_with("chat-remota:") && c.query_row(
+                "SELECT apagado_hlc = '' FROM agentes WHERE id = ?", [outro.id], |r| r.get::<_, bool>(0),
+            )?;
+            if remoto_ativo || !outro.conversa.is_none_or(&fora) {
                 return Err(Erro::Invalido(format!("Já existe {} nesta bancada: a conversa \"{}\". Escolha outro nome.", outro.papel, outro.nome)));
             }
-            c.execute("UPDATE agentes SET papel = '' WHERE id = ?", [outro.id])?;
+            if outro.conversa.is_some() {
+                c.execute("UPDATE agentes SET papel = '' WHERE id = ?", [outro.id])?;
+            }
         }
     }
     c.execute("UPDATE agentes SET papel = ? WHERE id = ?", params![papel, a.id])?;
@@ -385,15 +598,38 @@ pub fn entrar(c: &Connection, canal: i64, agente: i64) -> Res<()> {
 }
 
 pub fn dizer(c: &Connection, canal: i64, especie: &str, autor: Option<i64>, texto: &str) -> Res<i64> {
+    dizer_com_uuid(c, canal, especie, autor, texto, &sync::uuid_novo())
+}
+
+fn dizer_com_uuid(c: &Connection, canal: i64, especie: &str, autor: Option<i64>, texto: &str, uuid: &str) -> Res<i64> {
+    if let Some(id) = c.query_row("SELECT id FROM mensagens WHERE uuid = ?", [uuid], |r| r.get(0)).optional()? {
+        return Ok(id);
+    }
     if especie == "fala" {
-        // quantas os agentes disseram sem o Paulo: a fala dele recomeça a conta
         c.execute(if autor.is_some() { "UPDATE canais SET vezes = vezes + 1 WHERE id = ?" } else { "UPDATE canais SET vezes = 0, vezes_vistas = 0, vezes_lembradas = 0, parado = 0 WHERE id = ?" }, [canal])?;
     }
-    for (e, _) in enderecos(texto) {
-        c.execute("UPDATE agentes SET passou = 1 WHERE endereco = ?", [e])?;
+    let citacoes = resolver_citacoes(c, texto)?;
+    for citacao in &citacoes {
+        c.execute("UPDATE agentes SET passou = 1 WHERE uuid = ? AND passou = 0", [&citacao.agente_uuid])?;
     }
-    c.execute("INSERT INTO mensagens (canal, especie, autor, texto, criada_em) VALUES (?, ?, ?, ?, ?)", params![canal, especie, autor, texto, db::agora()])?;
+    if let Some(autor) = autor {
+        passou(c, autor)?;
+    }
+    let autor_json = sync::autor_da_mensagem(c, autor)?;
+    c.execute("INSERT INTO mensagens (canal, especie, autor, texto, criada_em, uuid, autor_json, citacoes_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        params![canal, especie, autor, texto, db::agora(), uuid, autor_json, sync::json(&citacoes)?])?;
     Ok(c.last_insert_rowid())
+}
+
+pub(super) fn resolver_citacoes(c: &Connection, texto: &str) -> Res<Vec<CitacaoResolvida>> {
+    let mut citacoes = Vec::new();
+    for (endereco, _) in enderecos(texto) {
+        if let ResolucaoEndereco::Unico(a) = resolver_endereco(c, endereco)? {
+            let agente_uuid = c.query_row("SELECT uuid FROM agentes WHERE id = ?", [a.id], |r| r.get(0))?;
+            citacoes.push(CitacaoResolvida { endereco: endereco.into(), agente_uuid });
+        }
+    }
+    Ok(citacoes)
 }
 
 // ---------- chamados ----------
@@ -409,7 +645,7 @@ pub fn da_para_repetir(c: &Connection, aviso: i64) -> Res<bool> {
 /// Devolve à fila o que o app interrompeu deste agente no canal. Quem o chamou volta a esperar a resposta.
 pub fn repetir(c: &Connection, canal: i64, agente: i64) -> Res<()> {
     c.execute(
-        "UPDATE chamados SET estado = 'fila', comecou_em = NULL, terminou_em = NULL, lida_em = NULL WHERE agente = ? AND estado = 'interrompido' AND mensagem IN (SELECT id FROM mensagens WHERE canal = ?)",
+        "UPDATE chamados SET estado = 'fila', tentativa = tentativa + 1, comecou_em = NULL, terminou_em = NULL, lida_em = NULL, resposta = NULL WHERE agente = ? AND estado = 'interrompido' AND mensagem IN (SELECT id FROM mensagens WHERE canal = ?)",
         [agente, canal],
     )?;
     Ok(())
@@ -418,17 +654,25 @@ pub fn repetir(c: &Connection, canal: i64, agente: i64) -> Res<()> {
 /// Desiste dos chamados que ainda não acabaram e conta no canal. `onde` filtra sobre `h` (chamados) e `m` (mensagens).
 /// Devolve os canais em que havia algum.
 pub fn fechar(c: &Connection, onde: &str, estado: &str, porque: &str) -> Res<Vec<i64>> {
-    let l: Vec<(i64, i64, i64)> = c
-        .prepare(&format!("SELECT h.id, m.canal, h.agente FROM chamados h JOIN mensagens m ON m.id = h.mensagem WHERE h.estado IN ('fila', 'lendo') AND {onde}"))?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
+    fechar_filtrado(c, onde, estado, porque, [])
+}
+
+fn fechar_filtrado(c: &Connection, onde: &str, estado: &str, porque: &str, valores: impl rusqlite::Params) -> Res<Vec<i64>> {
+    let l = c.prepare(&format!(
+        "SELECT h.id, m.canal, h.agente, h.uuid, h.tentativa FROM chamados h JOIN mensagens m ON m.id = h.mensagem
+         WHERE h.estado IN ('fila', 'lendo') AND {onde} ORDER BY h.uuid, h.id"))?
+        .query_map(valores, |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
     let mut contados: Vec<(i64, i64)> = vec![];
-    for (id, canal, quem) in l {
-        c.execute("UPDATE chamados SET estado = ?, terminou_em = ? WHERE id = ?", params![estado, db::agora(), id])?;
+    for (id, canal, quem, uuid, tentativa) in l {
+        let uuid = if uuid.is_empty() { sync::uuid_novo() } else { uuid };
+        c.execute("UPDATE chamados SET estado = ?, terminou_em = ?, uuid = ? WHERE id = ?", params![estado, db::agora(), uuid, id])?;
         // dois chamados do mesmo canal ao mesmo agente são um aviso só
         if !contados.contains(&(canal, quem)) {
             contados.push((canal, quem));
             if !porque.is_empty() {
-                dizer(c, canal, "aviso", Some(quem), &format!("{porque} @{}", agente(c, quem)?.endereco))?;
+                dizer_com_uuid(c, canal, "aviso", Some(quem), &format!("{porque} @{}", agente(c, quem)?.endereco),
+                    &sync::aviso_uuid_deterministico(&uuid, tentativa, porque))?;
             }
         }
     }
@@ -466,11 +710,16 @@ pub fn conversam(c: &Connection, canal: i64, eu: i64, outro: i64) -> Res<bool> {
 
 /// Quem é citado nestas mensagens. `onde`: filtro sobre `m`.
 pub fn citados(c: &Connection, onde: &str) -> Res<Vec<Agente>> {
-    let textos: Vec<String> = c.prepare(&format!("SELECT m.texto FROM mensagens m WHERE {onde}"))?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
-    let mut l: Vec<Agente> = vec![];
-    for (e, _) in textos.iter().flat_map(|t| enderecos(t)) {
-        if let Some(a) = do_endereco(c, e)?.filter(|a| !l.contains(a)) {
-            l.push(a);
+    let mensagens = c.prepare(&format!("SELECT m.texto, m.citacoes_json FROM mensagens m WHERE {onde} ORDER BY m.id"))?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+    let mut l = Vec::new();
+    for (texto, gravadas) in mensagens {
+        let gravadas: Vec<CitacaoResolvida> = sync::ler_json(&gravadas)?;
+        let citacoes = if gravadas.is_empty() { resolver_citacoes(c, &texto)? } else { gravadas };
+        for citacao in citacoes {
+            if let Some(a) = agentes(c, "WHERE a.uuid = ?", [&citacao.agente_uuid])?.pop().filter(|a| !l.contains(a)) {
+                l.push(a);
+            }
         }
     }
     Ok(l)

@@ -6,10 +6,11 @@
 //!
 //! Plano: `docs/conversa/CHAT.md`.
 
-mod banco;
+pub mod banco;
 mod chamar;
 mod falar;
 pub mod rotas;
+pub mod sync;
 mod tela;
 mod texto;
 

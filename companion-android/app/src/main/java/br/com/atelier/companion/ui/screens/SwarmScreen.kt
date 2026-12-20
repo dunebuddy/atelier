@@ -9,6 +9,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import br.com.atelier.companion.Sessao
 import br.com.atelier.companion.model.*
@@ -27,7 +28,7 @@ fun SwarmScreen(sessao: Sessao, inicio: String, fechar: () -> Unit) {
     }
     BackHandler { voltar() }
     LaunchedEffect(canal?.id) { if (canal != null) sessao.repo.marcarLido(canal.id) }
-    Surface(Modifier.fillMaxSize()) {
+    Surface(Modifier.fillMaxSize().testTag("tela_swarm")) {
         Column {
             AcoesTopo(canal?.nome ?: "Swarm", ::voltar)
             if (canal == null) {

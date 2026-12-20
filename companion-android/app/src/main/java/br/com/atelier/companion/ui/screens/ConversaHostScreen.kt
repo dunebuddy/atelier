@@ -8,6 +8,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import br.com.atelier.companion.Sessao
 import br.com.atelier.companion.model.*
 import br.com.atelier.companion.platform.notifications.TipoAlerta
@@ -87,7 +88,7 @@ fun ConversaHostScreen(sessao: Sessao, estado: EstadoConexao) {
             }
         },
     ) {
-        Column {
+        Column(Modifier.testTag("tela_conversa_host")) {
             AtelierTopBar(conversa, estado, pendencias.size, { escopo.launch { gaveta.open() } }) {
                 preferencias = true
             }

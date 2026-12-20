@@ -10,6 +10,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import br.com.atelier.companion.data.CompanionRepository
 import br.com.atelier.companion.model.*
@@ -32,7 +33,10 @@ fun TarefasTab(
         Text("Nenhum plano nesta conversa.", Modifier.padding(margem), color = cores.textSecondary)
         return
     }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(margem, 24.dp)) {
+    LazyColumn(
+        Modifier.fillMaxSize().testTag("aba_conteudo_tarefas"),
+        contentPadding = PaddingValues(margem, 24.dp),
+    ) {
         item {
             Text("$feitas de ${plano.size} etapas concluídas", style = tipos.headlineSmall)
             Spacer(Modifier.height(14.dp))

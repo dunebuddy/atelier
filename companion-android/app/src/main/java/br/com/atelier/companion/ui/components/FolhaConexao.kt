@@ -11,6 +11,11 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import br.com.atelier.companion.Sessao
 import br.com.atelier.companion.model.*
@@ -26,6 +31,7 @@ fun FolhaConexao(sessao: Sessao, estado: EstadoConexao, fechar: () -> Unit) {
     val pc = estado.mandatario
     val alertas by sessao.alertasAtivos.collectAsState()
     var aviso by remember { mutableStateOf<String?>(null) }
+    val fonteGrande = LocalDensity.current.fontScale >= 1.5f
     // Android 13+: a permissão só é pedida quando o usuário liga os alertas ou testa.
     var depoisDaPermissao by remember { mutableStateOf<(() -> Unit)?>(null) }
     val pedirNotificacoes =
@@ -53,7 +59,8 @@ fun FolhaConexao(sessao: Sessao, estado: EstadoConexao, fechar: () -> Unit) {
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
     ) {
         Column(
-            Modifier.verticalScroll(rememberScrollState())
+            Modifier.testTag("folha_conexao")
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = margem)
                 .padding(bottom = 28.dp)
         ) {
@@ -95,6 +102,7 @@ fun FolhaConexao(sessao: Sessao, estado: EstadoConexao, fechar: () -> Unit) {
                         if (ligar) comPermissao { sessao.ativarAlertas() }
                         else sessao.desativarAlertas()
                     },
+                    Modifier.semantics { contentDescription = "Alertas em segundo plano" },
                     colors =
                         SwitchDefaults.colors(
                             checkedTrackColor = cores.primary,
@@ -112,20 +120,59 @@ fun FolhaConexao(sessao: Sessao, estado: EstadoConexao, fechar: () -> Unit) {
             aviso?.let { Text(it, style = tipos.labelMedium, color = cores.sobreErro) }
             HorizontalDivider()
             Secao("Aparência")
-            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                Tema.entries.forEachIndexed { i, opcao ->
-                    SegmentedButton(
-                        tema == opcao,
-                        { sessao.escolherTema(opcao) },
-                        shape = SegmentedButtonDefaults.itemShape(i, 3),
-                        colors =
-                            SegmentedButtonDefaults.colors(
-                                activeContainerColor = cores.primary,
-                                activeContentColor = cores.onPrimary,
-                            ),
-                        icon = {},
-                    ) {
-                        Text(opcao.titulo)
+            if (fonteGrande) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Tema.entries.forEach { opcao ->
+                        val ativo = tema == opcao
+                        OutlinedButton(
+                            onClick = { sessao.escolherTema(opcao) },
+                            modifier =
+                                Modifier.fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("tema_${opcao.name.lowercase()}")
+                                    .semantics { contentDescription = "Tema ${opcao.titulo}" },
+                            shape = formas.medium,
+                            colors =
+                                ButtonDefaults.outlinedButtonColors(
+                                    containerColor =
+                                        if (ativo) cores.primary else cores.surfaceInset,
+                                    contentColor =
+                                        if (ativo) cores.onPrimary else cores.textPrimary,
+                                ),
+                            border =
+                                BorderStroke(
+                                    1.dp,
+                                    if (ativo) cores.primary else cores.outlineStrong,
+                                ),
+                        ) {
+                            Text(opcao.titulo)
+                        }
+                    }
+                }
+            } else {
+                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                    Tema.entries.forEachIndexed { i, opcao ->
+                        SegmentedButton(
+                            tema == opcao,
+                            { sessao.escolherTema(opcao) },
+                            shape = SegmentedButtonDefaults.itemShape(i, 3),
+                            modifier =
+                                Modifier.testTag("tema_${opcao.name.lowercase()}").semantics {
+                                    contentDescription = "Tema ${opcao.titulo}"
+                                },
+                            colors =
+                                SegmentedButtonDefaults.colors(
+                                    activeContainerColor = cores.primary,
+                                    activeContentColor = cores.onPrimary,
+                                    activeBorderColor = cores.primary,
+                                    inactiveContainerColor = cores.surfaceInset,
+                                    inactiveContentColor = cores.textPrimary,
+                                    inactiveBorderColor = cores.outlineStrong,
+                                ),
+                            icon = {},
+                        ) {
+                            Text(opcao.titulo, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                 }
             }

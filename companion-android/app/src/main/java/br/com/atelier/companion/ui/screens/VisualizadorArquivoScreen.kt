@@ -12,6 +12,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.testTag
 import br.com.atelier.companion.data.CompanionRepository
 import br.com.atelier.companion.model.*
 import br.com.atelier.companion.theme.*
@@ -28,7 +29,7 @@ fun VisualizadorArquivoScreen(repo: CompanionRepository, caminho: String, voltar
     var quebrar by rememberSaveable { mutableStateOf(true) }
     val arquivo = dados?.first
     val diff = dados?.second
-    Surface(Modifier.fillMaxSize()) {
+    Surface(Modifier.fillMaxSize().testTag("tela_visualizador_arquivo")) {
         Column {
             AcoesTopo(caminho.substringAfterLast('/'), voltar) {
                 val temQuebra =
@@ -38,8 +39,16 @@ fun VisualizadorArquivoScreen(repo: CompanionRepository, caminho: String, voltar
                             !caminho.endsWith(".md") &&
                             !caminho.endsWith(".txt"))
                 if (temQuebra) {
-                    IconToggleButton(quebrar, { quebrar = it }) {
-                        Icon(Icons.AutoMirrored.Outlined.WrapText, "Quebrar linhas")
+                    IconToggleButton(
+                        quebrar,
+                        { quebrar = it },
+                        Modifier.testTag("btn_quebrar_linhas"),
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Outlined.WrapText,
+                            if (quebrar) "Desativar quebra de linhas"
+                            else "Ativar quebra de linhas",
+                        )
                     }
                 }
             }

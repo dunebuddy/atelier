@@ -12,6 +12,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import br.com.atelier.companion.Sessao
 import br.com.atelier.companion.model.*
@@ -44,7 +46,7 @@ fun ArquivosTab(
     BackHandler(visivel && !raiz) { pasta = pasta.substringBeforeLast('/', "") }
     key(pasta) {
         LazyColumn(
-            Modifier.fillMaxSize(),
+            Modifier.fillMaxSize().testTag("aba_conteudo_arquivos"),
             contentPadding = PaddingValues(horizontal = margem, vertical = 8.dp),
         ) {
             if (raiz) {
@@ -63,12 +65,26 @@ fun ArquivosTab(
                 item { HorizontalDivider(Modifier.padding(top = 10.dp)) }
             } else
                 item {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton({ pasta = pasta.substringBeforeLast('/', "") }) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        IconButton(
+                            { pasta = pasta.substringBeforeLast('/', "") },
+                            Modifier.testTag("btn_pasta_anterior"),
+                        ) {
                             Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Pasta anterior")
                         }
-                        TextButton({ pasta = "" }) { Text("Raiz") }
-                        Text("/  $pasta", style = tipos.labelMedium)
+                        TextButton({ pasta = "" }, Modifier.testTag("btn_pasta_raiz")) {
+                            Text("Raiz", maxLines = 1)
+                        }
+                        Text(
+                            "/  $pasta",
+                            Modifier.weight(1f),
+                            style = tipos.labelMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             if (entradas.any { it.pasta }) item { Secao("Pastas") }

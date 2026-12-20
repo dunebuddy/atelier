@@ -8,6 +8,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import br.com.atelier.companion.model.*
 import br.com.atelier.companion.theme.*
@@ -21,6 +22,7 @@ fun QuestionCard(
     var livre by rememberSaveable { mutableStateOf("") }
     Column(
         Modifier.fillMaxWidth()
+            .testTag("cartao_pergunta")
             .background(cores.surfaceRaised, formas.medium)
             .border(1.dp, cores.outlineStrong, formas.medium)
             .padding(16.dp)
@@ -33,7 +35,9 @@ fun QuestionCard(
         else if (capacidades.responder) {
             cartao.opcoes.forEach {
                 HorizontalDivider()
-                Linha(Icons.Outlined.RadioButtonUnchecked, it) { responder(it) }
+                Linha(Icons.Outlined.RadioButtonUnchecked, it, maxLinhas = Int.MAX_VALUE) {
+                    responder(it)
+                }
             }
             if (cartao.textoLivre && capacidades.enviar) {
                 Spacer(Modifier.height(10.dp))
@@ -45,7 +49,7 @@ fun QuestionCard(
                     placeholder = { Text("Outra resposta") },
                     trailingIcon = {
                         IconButton({ responder(livre) }, enabled = livre.isNotBlank()) {
-                            Icon(Icons.Outlined.ArrowUpward, "Responder")
+                            Icon(Icons.Outlined.ArrowUpward, "Enviar resposta")
                         }
                     },
                 )

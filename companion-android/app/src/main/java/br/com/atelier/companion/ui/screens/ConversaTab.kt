@@ -5,6 +5,7 @@ import androidx.compose.foundation.lazy.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import br.com.atelier.companion.Sessao
 import br.com.atelier.companion.model.*
@@ -42,9 +43,9 @@ fun ConversaTab(
             if (turno == null) acompanhar = false
         }
     }
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().testTag("aba_conteudo_conversa")) {
         LazyColumn(
-            Modifier.weight(1f).fillMaxWidth(),
+            Modifier.weight(1f).fillMaxWidth().testTag("lista_conversa"),
             state = lista,
             contentPadding = PaddingValues(margem, 24.dp),
             verticalArrangement = Arrangement.spacedBy(24.dp),

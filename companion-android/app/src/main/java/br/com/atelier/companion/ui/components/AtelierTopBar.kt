@@ -7,6 +7,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -21,12 +22,19 @@ fun AtelierTopBar(
     menu: () -> Unit,
     preferencias: () -> Unit,
 ) {
+    val descMenu =
+        when (total) {
+            0 -> "Abrir gaveta"
+            1 -> "Abrir gaveta, 1 pendência"
+            else -> "Abrir gaveta, $total pendências"
+        }
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Box(Modifier.width(68.dp)) {
-            IconButton(menu) {
+        Box(Modifier.widthIn(min = 48.dp)) {
+            IconButton(menu, Modifier.testTag("btn_abrir_gaveta")) {
                 BadgedBox(
                     badge = {
                         if (total > 0)
@@ -35,13 +43,14 @@ fun AtelierTopBar(
                             }
                     }
                 ) {
-                    Icon(Icons.Outlined.Menu, "Abrir gaveta")
+                    Icon(Icons.Outlined.Menu, descMenu)
                 }
             }
         }
         Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
                 conversa.titulo,
+                Modifier.testTag("titulo_conversa_topo"),
                 style = tipos.titleLarge,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -51,6 +60,8 @@ fun AtelierTopBar(
                 style = tipos.labelMedium,
                 color = cores.textSecondary,
                 textAlign = TextAlign.Center,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
         AgentStatusPill(estado, preferencias)

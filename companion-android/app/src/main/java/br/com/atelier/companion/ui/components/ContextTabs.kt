@@ -4,32 +4,65 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import br.com.atelier.companion.theme.*
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ContextTabs(titulos: List<String>, atual: Int, escolher: (Int) -> Unit) {
-    PrimaryTabRow(
-        selectedTabIndex = atual,
-        containerColor = cores.surface,
-        indicator = {
-            TabRowDefaults.PrimaryIndicator(
-                Modifier.tabIndicatorOffset(atual, matchContentSize = true),
-                width = androidx.compose.ui.unit.Dp.Unspecified,
-                height = 2.dp,
-                color = cores.primary,
-            )
-        },
-    ) {
+    val rolavel = LocalDensity.current.fontScale >= 1.3f
+    val abas: @Composable () -> Unit = {
         titulos.forEachIndexed { indice, titulo ->
             Tab(
                 selected = atual == indice,
                 onClick = { escolher(indice) },
+                modifier = Modifier.testTag("aba_${titulo.lowercase()}"),
                 selectedContentColor = cores.link,
                 unselectedContentColor = cores.textSecondary,
-                text = { Text(titulo, style = tipos.labelLarge) },
+                text = {
+                    Text(
+                        titulo,
+                        style = tipos.labelLarge,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
             )
         }
+    }
+    if (rolavel) {
+        PrimaryScrollableTabRow(
+            selectedTabIndex = atual,
+            containerColor = cores.surface,
+            edgePadding = 12.dp,
+            indicator = {
+                TabRowDefaults.PrimaryIndicator(
+                    Modifier.tabIndicatorOffset(atual, matchContentSize = true),
+                    width = Dp.Unspecified,
+                    height = 2.dp,
+                    color = cores.primary,
+                )
+            },
+            tabs = abas,
+        )
+    } else {
+        PrimaryTabRow(
+            selectedTabIndex = atual,
+            containerColor = cores.surface,
+            indicator = {
+                TabRowDefaults.PrimaryIndicator(
+                    Modifier.tabIndicatorOffset(atual, matchContentSize = true),
+                    width = Dp.Unspecified,
+                    height = 2.dp,
+                    color = cores.primary,
+                )
+            },
+            tabs = abas,
+        )
     }
 }

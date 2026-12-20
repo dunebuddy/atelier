@@ -12,6 +12,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import br.com.atelier.companion.BuildConfig
 import br.com.atelier.companion.model.*
@@ -41,6 +43,7 @@ fun PermissionCard(
             .format(DateTimeFormatter.ofPattern("HH:mm:ss"))
     Column(
         Modifier.fillMaxWidth()
+            .testTag("cartao_permissao")
             .background(cores.surfaceRaised, formas.medium)
             .border(1.dp, cores.sobreAtencao.copy(alpha = .5f), formas.medium)
             .padding(16.dp),
@@ -51,7 +54,12 @@ fun PermissionCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Icon(Icons.Outlined.Shield, null, Modifier.size(20.dp), tint = cores.sobreAtencao)
-            Text("Permissão de execução", style = tipos.titleMedium, color = cores.sobreAtencao)
+            Text(
+                "Permissão de execução",
+                Modifier.weight(1f),
+                style = tipos.titleMedium,
+                color = cores.sobreAtencao,
+            )
         }
         Text("Validar a consulta no Arch", style = tipos.bodyLarge)
         Text(
@@ -136,8 +144,9 @@ fun PermissionCard(
                 },
                 Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 shape = formas.medium,
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             ) {
-                Text("Autorizar com biometria")
+                Text("Autorizar com biometria", textAlign = TextAlign.Center)
             }
             aviso?.let { Text(it, style = tipos.labelMedium, color = cores.sobreErro) }
             TextButton(recusar, Modifier.fillMaxWidth()) {

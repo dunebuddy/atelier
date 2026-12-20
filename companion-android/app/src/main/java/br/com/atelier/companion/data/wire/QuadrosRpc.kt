@@ -1,0 +1,1235 @@
+package br.com.atelier.companion.data.wire
+
+import br.com.atelier.companion.model.ArquivoAlterado
+import br.com.atelier.companion.model.CanalSwarm
+import br.com.atelier.companion.model.CapacidadesConversa
+import br.com.atelier.companion.model.ConversaResumo
+import br.com.atelier.companion.model.DiffUnificado
+import br.com.atelier.companion.model.EntradaWorkspace
+import br.com.atelier.companion.model.MensagemSwarm
+import br.com.atelier.companion.model.PlanoItem
+import br.com.atelier.companion.model.TarefaOrquestrador
+import br.com.atelier.companion.model.TipoPendencia
+import br.com.atelier.companion.model.TrechoDiff
+import java.util.Base64
+import org.json.JSONArray
+import org.json.JSONException
+import org.json.JSONObject
+import org.json.JSONTokener
+
+/** Operação de entrega de `conversa_streaming` no delta v0.6.0. */
+enum class OpStreaming(val wire: String) {
+    TUDO("tudo"),
+    DELTA("delta"),
+    ATRASOU("atrasou");
+
+    companion object {
+        fun deWire(valor: String?): OpStreaming =
+            when (valor) {
+                null, "delta" -> DELTA
+                "tudo" -> TUDO
+                "atrasou" -> ATRASOU
+                else -> throw IllegalArgumentException("op de streaming desconhecida: $valor")
+            }
+    }
+}
+
+/** Assinatura Ed25519 v1 (`core/src/rede/rpc.rs::AssinaturaPermissaoRemota`). */
+data class AssinaturaPermissaoV1Wire(val assinaturaEd25519: ByteArray) {
+    override fun equals(other: Any?): Boolean =
+        this === other ||
+            (other is AssinaturaPermissaoV1Wire && assinaturaEd25519.contentEquals(other.assinaturaEd25519))
+
+    override fun hashCode(): Int = assinaturaEd25519.contentHashCode()
+}
+
+/** Assinatura ECDSA P-256 v2 emitida pelo Android Keystore biométrico (delta v0.6.0). */
+data class AssinaturaPermissaoV2Wire(
+    val assinaturaEcdsaDer: ByteArray,
+    val chavePubSpki: ByteArray? = null,
+    val algoritmo: String = ALGORITMO_PADRAO,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is AssinaturaPermissaoV2Wire) return false
+        return algoritmo == other.algoritmo &&
+            assinaturaEcdsaDer.contentEquals(other.assinaturaEcdsaDer) &&
+            (chavePubSpki == null && other.chavePubSpki == null ||
+                (chavePubSpki != null &&
+                    other.chavePubSpki != null &&
+                    chavePubSpki.contentEquals(other.chavePubSpki)))
+    }
+
+    override fun hashCode(): Int {
+        var r = assinaturaEcdsaDer.contentHashCode()
+        r = 31 * r + (chavePubSpki?.contentHashCode() ?: 0)
+        r = 31 * r + algoritmo.hashCode()
+        return r
+    }
+
+    companion object {
+        const val ALGORITMO_PADRAO = "ecdsa_p256_sha256"
+    }
+}
+
+/**
+ * Ações remotas aceitas em `conversa_cmd` (`core/src/rede/rpc.rs::AcaoConversaRemota`).
+ * Allowlist estrita: `yolo`, `cwd`, `segredo ler` e `allow_always` não existem no protocolo.
+ */
+sealed interface AcaoConversaWire {
+    val nomeAcao: String
+
+    /** [valorJson] é qualquer JSON válido (`serde_json::Value`), ex.: `"Mês anterior"` ou `{"respostas":"..."}`. */
+    data class Responder(val evento: Long, val valorJson: String) : AcaoConversaWire {
+        override val nomeAcao: String = "responder"
+    }
+
+    data object Parar : AcaoConversaWire {
+        override val nomeAcao: String = "parar"
+    }
+
+    data class Enviar(
+        val texto: String,
+        val anexosUuids: List<String> = emptyList(),
+        val referenciasJson: List<String> = emptyList(),
+    ) : AcaoConversaWire {
+        override val nomeAcao: String = "enviar"
+    }
+
+    data class Permissao(
+        val evento: Long,
+        val opcao: String,
+        val sha256Comando: String,
+        val expiraEm: Long,
+    ) : AcaoConversaWire {
+        override val nomeAcao: String = "permissao"
+    }
+}
+
+data class ConversaResumoWire(
+    val conversaUuid: String,
+    val titulo: String,
+    val mandatarioDeviceId: String,
+    val mandatarioGeracao: Long,
+    val capacidades: CapacidadesConversa,
+    val emAndamento: Boolean = false,
+    val temWorkspace: Boolean = false,
+    val temPlano: Boolean = false,
+) {
+    fun paraModelo(): ConversaResumo =
+        ConversaResumo(
+            id = conversaUuid,
+            titulo = titulo,
+            mandatarioDeviceId = mandatarioDeviceId,
+            capacidades = capacidades,
+            emAndamento = emAndamento,
+            temWorkspace = temWorkspace,
+            temPlano = temPlano,
+        )
+}
+
+data class EntradaWorkspaceWire(
+    val caminho: String,
+    val pasta: Boolean = false,
+    val tamanho: String = "",
+    val mime: String? = null,
+) {
+    fun paraModelo(): EntradaWorkspace =
+        EntradaWorkspace(caminho = caminho, pasta = pasta, tamanho = tamanho)
+}
+
+data class ArquivoAlteradoWire(
+    val caminho: String,
+    val adicoes: Int,
+    val remocoes: Int,
+    val horario: String,
+) {
+    fun paraModelo(): ArquivoAlterado = ArquivoAlterado(caminho, adicoes, remocoes, horario)
+}
+
+data class TrechoDiffWire(
+    val inicioAntigo: Int,
+    val inicioNovo: Int,
+    val linhas: List<String>,
+) {
+    fun paraModelo(): TrechoDiff = TrechoDiff(inicioAntigo, inicioNovo, linhas)
+}
+
+data class DiffUnificadoWire(val caminho: String, val trechos: List<TrechoDiffWire>) {
+    fun paraModelo(): DiffUnificado = DiffUnificado(caminho, trechos.map { it.paraModelo() })
+}
+
+data class PlanoItemWire(
+    val titulo: String,
+    val concluido: Boolean = false,
+    val atual: Boolean = false,
+) {
+    fun paraModelo(): PlanoItem = PlanoItem(titulo, concluido, atual)
+}
+
+data class TarefaOrquestradorWire(
+    val titulo: String,
+    val responsavel: String,
+    val esperaExterna: Boolean = false,
+    val concluida: Boolean = false,
+) {
+    fun paraModelo(): TarefaOrquestrador =
+        TarefaOrquestrador(titulo, responsavel, esperaExterna, concluida)
+}
+
+data class CanalSwarmWire(
+    val id: String,
+    val nome: String,
+    val direta: Boolean,
+    val novas: Int,
+    val trabalhando: Int,
+) {
+    fun paraModelo(): CanalSwarm = CanalSwarm(id, nome, direta, novas, trabalhando)
+}
+
+data class MensagemSwarmWire(
+    val canal: String,
+    val autor: String,
+    val papel: String,
+    val endereco: String,
+    val texto: String,
+    val ajuda: Boolean = false,
+    val seq: Long? = null,
+) {
+    fun paraModelo(): MensagemSwarm = MensagemSwarm(canal, autor, papel, endereco, texto, ajuda)
+}
+
+/** Quadros JSON trafegados sobre `canal_urgente` mTLS (compatível com `core/src/rede/rpc.rs` + delta v0.6.0). */
+sealed interface QuadroRpc {
+    val tipo: String
+
+    data class ConversaAssinar(
+        val bancadaId: String,
+        val conversaUuid: String,
+        val ultimoEvento: Long? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "conversa_assinar"
+        }
+    }
+
+    data class ConversaDesassinar(
+        val bancadaId: String,
+        val conversaUuid: String,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "conversa_desassinar"
+        }
+    }
+
+    data class ConversaStreaming(
+        val bancadaId: String,
+        val conversaUuid: String,
+        val mandatarioGeracao: Long,
+        val op: OpStreaming = OpStreaming.DELTA,
+        val eventoJson: String = "{}",
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "conversa_streaming"
+        }
+    }
+
+    data class ConversaCmd(
+        val requestUuid: String,
+        val bancadaId: String,
+        val conversaUuid: String,
+        val geracaoEsperada: Long,
+        val acao: AcaoConversaWire,
+        val assinaturaPermissao: AssinaturaPermissaoV1Wire? = null,
+        val assinaturaPermissaoV2: AssinaturaPermissaoV2Wire? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "conversa_cmd"
+        }
+    }
+
+    data class ConversaCmdResp(
+        val requestUuid: String,
+        val ok: Boolean,
+        val erro: String? = null,
+        val codigo: String? = null,
+        val duplicata: Boolean = false,
+        val novoMandatarioDeviceId: String? = null,
+        val novaGeracao: Long? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "conversa_cmd_resp"
+        }
+    }
+
+    data class CompanionHello(
+        val protocoloVersao: Int = 1,
+        val appVersao: String,
+        val deviceId: String,
+        val bancadasSolicitadas: List<String> = emptyList(),
+        val ultimoCursorAtencao: Long? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "companion_hello"
+        }
+    }
+
+    data class CompanionHelloResp(
+        val ok: Boolean,
+        val mandatarioDeviceId: String,
+        val mandatarioNome: String,
+        val rota: String,
+        val vigenciaAte: Long,
+        val bancadasAutorizadas: List<String> = emptyList(),
+        val servidorUnix: Long = 0L,
+        val erro: String? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "companion_hello_resp"
+        }
+    }
+
+    data class ConversaListarReq(
+        val requestUuid: String,
+        val bancadaId: String,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "conversa_listar_req"
+        }
+    }
+
+    data class ConversaListarResp(
+        val requestUuid: String,
+        val ok: Boolean,
+        val conversas: List<ConversaResumoWire> = emptyList(),
+        val erro: String? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "conversa_listar_resp"
+        }
+    }
+
+    data class ConversaExplorarReq(
+        val requestUuid: String,
+        val bancadaId: String,
+        val conversaUuid: String,
+        val caminhoRelativo: String,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "conversa_explorar_req"
+        }
+    }
+
+    data class ConversaExplorarResp(
+        val requestUuid: String,
+        val ok: Boolean,
+        val entradas: List<EntradaWorkspaceWire> = emptyList(),
+        val alterados: List<ArquivoAlteradoWire> = emptyList(),
+        val erro: String? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "conversa_explorar_resp"
+        }
+    }
+
+    data class ConversaArquivoAbrirReq(
+        val requestUuid: String,
+        val bancadaId: String,
+        val conversaUuid: String,
+        val caminhoRelativo: String,
+        val incluirDiff: Boolean = true,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "conversa_arquivo_abrir_req"
+        }
+    }
+
+    data class ConversaArquivoAbrirResp(
+        val requestUuid: String,
+        val ok: Boolean,
+        val caminhoRelativo: String,
+        val tamanho: String = "",
+        val mime: String? = null,
+        val conteudo: String? = null,
+        val dadosB64: String? = null,
+        val diff: DiffUnificadoWire? = null,
+        val erro: String? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "conversa_arquivo_abrir_resp"
+        }
+    }
+
+    data class ConversaPlanoReq(
+        val requestUuid: String,
+        val bancadaId: String,
+        val conversaUuid: String,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "conversa_plano_req"
+        }
+    }
+
+    data class ConversaPlanoResp(
+        val requestUuid: String,
+        val ok: Boolean,
+        val plano: List<PlanoItemWire> = emptyList(),
+        val tarefas: List<TarefaOrquestradorWire> = emptyList(),
+        val erro: String? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "conversa_plano_resp"
+        }
+    }
+
+    data class SwarmCanaisListarReq(
+        val requestUuid: String,
+        val bancadaId: String,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "swarm_canais_listar_req"
+        }
+    }
+
+    data class SwarmCanaisListarResp(
+        val requestUuid: String,
+        val ok: Boolean,
+        val canais: List<CanalSwarmWire> = emptyList(),
+        val erro: String? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "swarm_canais_listar_resp"
+        }
+    }
+
+    data class SwarmCanalLerReq(
+        val requestUuid: String,
+        val bancadaId: String,
+        val canalId: String,
+        val aposSeq: Long? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "swarm_canal_ler_req"
+        }
+    }
+
+    data class SwarmCanalLerResp(
+        val requestUuid: String,
+        val ok: Boolean,
+        val canalId: String,
+        val mensagens: List<MensagemSwarmWire> = emptyList(),
+        val erro: String? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "swarm_canal_ler_resp"
+        }
+    }
+
+    data class SwarmCanalResponderReq(
+        val requestUuid: String,
+        val bancadaId: String,
+        val canalId: String,
+        val texto: String,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "swarm_canal_responder_req"
+        }
+    }
+
+    data class SwarmCanalResponderResp(
+        val requestUuid: String,
+        val ok: Boolean,
+        val duplicata: Boolean = false,
+        val erro: String? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "swarm_canal_responder_resp"
+        }
+    }
+
+    data class SinalAtencaoAssinar(
+        val bancadaId: String,
+        val aposCursor: Long,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "sinal_atencao_assinar"
+        }
+    }
+
+    data class SinalAtencao(
+        val cursor: Long,
+        val eventoId: String,
+        val bancadaId: String,
+        val pendenciaTipo: TipoPendencia,
+        val destino: String,
+        val titulo: String,
+        val resolvido: Boolean = false,
+        val payloadJson: String? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "sinal_atencao"
+        }
+    }
+
+    data class SinalAtencaoAck(
+        val bancadaId: String,
+        val cursor: Long,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "sinal_atencao_ack"
+        }
+    }
+}
+
+/** Codec JSON zero-bloat (`org.json`) para todos os [QuadroRpc] do protocolo Companion. */
+object CodecQuadrosRpc {
+    private val b64Enc = Base64.getEncoder()
+    private val b64Dec = Base64.getDecoder()
+
+    fun serializar(quadro: QuadroRpc): String = paraJsonObject(quadro).toString()
+
+    fun desserializar(json: String): QuadroRpc {
+        val obj =
+            try {
+                JSONObject(json)
+            } catch (e: JSONException) {
+                throw IllegalArgumentException("quadro RPC não é um objeto JSON válido", e)
+            }
+        val tipo = obj.optStringOrNull("tipo")
+            ?: throw IllegalArgumentException("campo obrigatório 'tipo' ausente no quadro RPC")
+        return when (tipo) {
+            QuadroRpc.ConversaAssinar.TIPO ->
+                QuadroRpc.ConversaAssinar(
+                    bancadaId = obj.exigirString("bancada_id"),
+                    conversaUuid = obj.exigirString("conversa_uuid"),
+                    ultimoEvento = obj.optLongOrNull("ultimo_evento"),
+                )
+            QuadroRpc.ConversaDesassinar.TIPO ->
+                QuadroRpc.ConversaDesassinar(
+                    bancadaId = obj.exigirString("bancada_id"),
+                    conversaUuid = obj.exigirString("conversa_uuid"),
+                )
+            QuadroRpc.ConversaStreaming.TIPO -> {
+                val eventoBruto =
+                    if (!obj.has("evento") || obj.isNull("evento")) "{}"
+                    else jsonParaTexto(obj.get("evento"))
+                QuadroRpc.ConversaStreaming(
+                    bancadaId = obj.exigirString("bancada_id"),
+                    conversaUuid = obj.exigirString("conversa_uuid"),
+                    mandatarioGeracao = obj.exigirLong("mandatario_geracao"),
+                    op = OpStreaming.deWire(obj.optStringOrNull("op")),
+                    eventoJson = eventoBruto,
+                )
+            }
+            QuadroRpc.ConversaCmd.TIPO ->
+                QuadroRpc.ConversaCmd(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    bancadaId = obj.exigirString("bancada_id"),
+                    conversaUuid = obj.exigirString("conversa_uuid"),
+                    geracaoEsperada = obj.exigirLong("geracao_esperada"),
+                    acao = lerAcao(obj.exigirObject("acao")),
+                    assinaturaPermissao =
+                        obj.optJSONObject("assinatura_permissao")?.let {
+                            AssinaturaPermissaoV1Wire(
+                                b64Dec.decode(it.exigirString("assinatura_ed25519"))
+                            )
+                        },
+                    assinaturaPermissaoV2 =
+                        obj.optJSONObject("assinatura_permissao_v2")?.let {
+                            AssinaturaPermissaoV2Wire(
+                                assinaturaEcdsaDer =
+                                    b64Dec.decode(it.exigirString("assinatura_der_b64")),
+                                chavePubSpki =
+                                    it.optStringOrNull("chave_pub_spki_b64")?.let(b64Dec::decode),
+                                algoritmo =
+                                    it.optStringOrNull("algoritmo")
+                                        ?: AssinaturaPermissaoV2Wire.ALGORITMO_PADRAO,
+                            )
+                        },
+                )
+            QuadroRpc.ConversaCmdResp.TIPO ->
+                QuadroRpc.ConversaCmdResp(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    ok = obj.exigirBoolean("ok"),
+                    erro = obj.optStringOrNull("erro"),
+                    codigo = obj.optStringOrNull("codigo"),
+                    duplicata = obj.optBoolean("duplicata", false),
+                    novoMandatarioDeviceId = obj.optStringOrNull("novo_mandatario_device_id"),
+                    novaGeracao = obj.optLongOrNull("nova_geracao"),
+                )
+            QuadroRpc.CompanionHello.TIPO ->
+                QuadroRpc.CompanionHello(
+                    protocoloVersao = obj.optInt("protocolo_versao", 1),
+                    appVersao = obj.exigirString("app_versao"),
+                    deviceId = obj.exigirString("device_id"),
+                    bancadasSolicitadas = obj.optStringList("bancadas_solicitadas"),
+                    ultimoCursorAtencao = obj.optLongOrNull("ultimo_cursor_atencao"),
+                )
+            QuadroRpc.CompanionHelloResp.TIPO ->
+                QuadroRpc.CompanionHelloResp(
+                    ok = obj.exigirBoolean("ok"),
+                    mandatarioDeviceId = obj.exigirString("mandatario_device_id"),
+                    mandatarioNome = obj.exigirString("mandatario_nome"),
+                    rota = obj.exigirString("rota"),
+                    vigenciaAte = obj.exigirLong("vigencia_ate"),
+                    bancadasAutorizadas = obj.optStringList("bancadas_autorizadas"),
+                    servidorUnix = obj.optLong("servidor_unix", 0L),
+                    erro = obj.optStringOrNull("erro"),
+                )
+            QuadroRpc.ConversaListarReq.TIPO ->
+                QuadroRpc.ConversaListarReq(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    bancadaId = obj.exigirString("bancada_id"),
+                )
+            QuadroRpc.ConversaListarResp.TIPO ->
+                QuadroRpc.ConversaListarResp(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    ok = obj.exigirBoolean("ok"),
+                    conversas = obj.optObjectList("conversas", ::lerConversaResumo),
+                    erro = obj.optStringOrNull("erro"),
+                )
+            QuadroRpc.ConversaExplorarReq.TIPO ->
+                QuadroRpc.ConversaExplorarReq(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    bancadaId = obj.exigirString("bancada_id"),
+                    conversaUuid = obj.exigirString("conversa_uuid"),
+                    caminhoRelativo = obj.optString("caminho_relativo", ""),
+                )
+            QuadroRpc.ConversaExplorarResp.TIPO ->
+                QuadroRpc.ConversaExplorarResp(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    ok = obj.exigirBoolean("ok"),
+                    entradas = obj.optObjectList("entradas", ::lerEntradaWorkspace),
+                    alterados = obj.optObjectList("alterados", ::lerArquivoAlterado),
+                    erro = obj.optStringOrNull("erro"),
+                )
+            QuadroRpc.ConversaArquivoAbrirReq.TIPO ->
+                QuadroRpc.ConversaArquivoAbrirReq(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    bancadaId = obj.exigirString("bancada_id"),
+                    conversaUuid = obj.exigirString("conversa_uuid"),
+                    caminhoRelativo = obj.exigirString("caminho_relativo"),
+                    incluirDiff = obj.optBoolean("incluir_diff", true),
+                )
+            QuadroRpc.ConversaArquivoAbrirResp.TIPO ->
+                QuadroRpc.ConversaArquivoAbrirResp(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    ok = obj.exigirBoolean("ok"),
+                    caminhoRelativo = obj.exigirString("caminho_relativo"),
+                    tamanho = obj.optString("tamanho", ""),
+                    mime = obj.optStringOrNull("mime"),
+                    conteudo = obj.optStringOrNull("conteudo"),
+                    dadosB64 = obj.optStringOrNull("dados_b64"),
+                    diff = obj.optJSONObject("diff")?.let(::lerDiffUnificado),
+                    erro = obj.optStringOrNull("erro"),
+                )
+            QuadroRpc.ConversaPlanoReq.TIPO ->
+                QuadroRpc.ConversaPlanoReq(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    bancadaId = obj.exigirString("bancada_id"),
+                    conversaUuid = obj.exigirString("conversa_uuid"),
+                )
+            QuadroRpc.ConversaPlanoResp.TIPO ->
+                QuadroRpc.ConversaPlanoResp(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    ok = obj.exigirBoolean("ok"),
+                    plano = obj.optObjectList("plano", ::lerPlanoItem),
+                    tarefas = obj.optObjectList("tarefas", ::lerTarefa),
+                    erro = obj.optStringOrNull("erro"),
+                )
+            QuadroRpc.SwarmCanaisListarReq.TIPO ->
+                QuadroRpc.SwarmCanaisListarReq(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    bancadaId = obj.exigirString("bancada_id"),
+                )
+            QuadroRpc.SwarmCanaisListarResp.TIPO ->
+                QuadroRpc.SwarmCanaisListarResp(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    ok = obj.exigirBoolean("ok"),
+                    canais = obj.optObjectList("canais", ::lerCanalSwarm),
+                    erro = obj.optStringOrNull("erro"),
+                )
+            QuadroRpc.SwarmCanalLerReq.TIPO ->
+                QuadroRpc.SwarmCanalLerReq(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    bancadaId = obj.exigirString("bancada_id"),
+                    canalId = obj.exigirString("canal_id"),
+                    aposSeq = obj.optLongOrNull("apos_seq"),
+                )
+            QuadroRpc.SwarmCanalLerResp.TIPO ->
+                QuadroRpc.SwarmCanalLerResp(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    ok = obj.exigirBoolean("ok"),
+                    canalId = obj.exigirString("canal_id"),
+                    mensagens = obj.optObjectList("mensagens", ::lerMensagemSwarm),
+                    erro = obj.optStringOrNull("erro"),
+                )
+            QuadroRpc.SwarmCanalResponderReq.TIPO ->
+                QuadroRpc.SwarmCanalResponderReq(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    bancadaId = obj.exigirString("bancada_id"),
+                    canalId = obj.exigirString("canal_id"),
+                    texto = obj.exigirString("texto"),
+                )
+            QuadroRpc.SwarmCanalResponderResp.TIPO ->
+                QuadroRpc.SwarmCanalResponderResp(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    ok = obj.exigirBoolean("ok"),
+                    duplicata = obj.optBoolean("duplicata", false),
+                    erro = obj.optStringOrNull("erro"),
+                )
+            QuadroRpc.SinalAtencaoAssinar.TIPO ->
+                QuadroRpc.SinalAtencaoAssinar(
+                    bancadaId = obj.exigirString("bancada_id"),
+                    aposCursor = obj.optLong("apos_cursor", 0L),
+                )
+            QuadroRpc.SinalAtencao.TIPO -> {
+                val payload =
+                    if (!obj.has("payload") || obj.isNull("payload")) null
+                    else jsonParaTexto(obj.get("payload"))
+                QuadroRpc.SinalAtencao(
+                    cursor = obj.exigirLong("cursor"),
+                    eventoId = obj.exigirString("evento_id"),
+                    bancadaId = obj.exigirString("bancada_id"),
+                    pendenciaTipo = lerTipoPendencia(obj.exigirString("pendencia_tipo")),
+                    destino = obj.exigirString("destino"),
+                    titulo = obj.exigirString("titulo"),
+                    resolvido = obj.optBoolean("resolvido", false),
+                    payloadJson = payload,
+                )
+            }
+            QuadroRpc.SinalAtencaoAck.TIPO ->
+                QuadroRpc.SinalAtencaoAck(
+                    bancadaId = obj.exigirString("bancada_id"),
+                    cursor = obj.exigirLong("cursor"),
+                )
+            else -> throw IllegalArgumentException("tipo de quadro RPC desconhecido: $tipo")
+        }
+    }
+
+    private fun paraJsonObject(q: QuadroRpc): JSONObject {
+        val obj = JSONObject().put("tipo", q.tipo)
+        when (q) {
+            is QuadroRpc.ConversaAssinar -> {
+                obj.put("bancada_id", q.bancadaId)
+                obj.put("conversa_uuid", q.conversaUuid)
+                q.ultimoEvento?.let { obj.put("ultimo_evento", it) }
+            }
+            is QuadroRpc.ConversaDesassinar -> {
+                obj.put("bancada_id", q.bancadaId)
+                obj.put("conversa_uuid", q.conversaUuid)
+            }
+            is QuadroRpc.ConversaStreaming -> {
+                obj.put("bancada_id", q.bancadaId)
+                obj.put("conversa_uuid", q.conversaUuid)
+                obj.put("mandatario_geracao", q.mandatarioGeracao)
+                obj.put("op", q.op.wire)
+                obj.put("evento", textoParaJsonValor(q.eventoJson))
+            }
+            is QuadroRpc.ConversaCmd -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("bancada_id", q.bancadaId)
+                obj.put("conversa_uuid", q.conversaUuid)
+                obj.put("geracao_esperada", q.geracaoEsperada)
+                obj.put("acao", escreverAcao(q.acao))
+                q.assinaturaPermissao?.let { sig ->
+                    obj.put(
+                        "assinatura_permissao",
+                        JSONObject()
+                            .put("assinatura_ed25519", b64Enc.encodeToString(sig.assinaturaEd25519)),
+                    )
+                }
+                q.assinaturaPermissaoV2?.let { sig2 ->
+                    val s =
+                        JSONObject()
+                            .put("algoritmo", sig2.algoritmo)
+                            .put(
+                                "assinatura_der_b64",
+                                b64Enc.encodeToString(sig2.assinaturaEcdsaDer),
+                            )
+                    sig2.chavePubSpki?.let {
+                        s.put("chave_pub_spki_b64", b64Enc.encodeToString(it))
+                    }
+                    obj.put("assinatura_permissao_v2", s)
+                }
+            }
+            is QuadroRpc.ConversaCmdResp -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("ok", q.ok)
+                q.erro?.let { obj.put("erro", it) }
+                q.codigo?.let { obj.put("codigo", it) }
+                obj.put("duplicata", q.duplicata)
+                q.novoMandatarioDeviceId?.let { obj.put("novo_mandatario_device_id", it) }
+                q.novaGeracao?.let { obj.put("nova_geracao", it) }
+            }
+            is QuadroRpc.CompanionHello -> {
+                obj.put("protocolo_versao", q.protocoloVersao)
+                obj.put("app_versao", q.appVersao)
+                obj.put("device_id", q.deviceId)
+                obj.put("bancadas_solicitadas", JSONArray(q.bancadasSolicitadas))
+                q.ultimoCursorAtencao?.let { obj.put("ultimo_cursor_atencao", it) }
+            }
+            is QuadroRpc.CompanionHelloResp -> {
+                obj.put("ok", q.ok)
+                obj.put("mandatario_device_id", q.mandatarioDeviceId)
+                obj.put("mandatario_nome", q.mandatarioNome)
+                obj.put("rota", q.rota)
+                obj.put("vigencia_ate", q.vigenciaAte)
+                obj.put("bancadas_autorizadas", JSONArray(q.bancadasAutorizadas))
+                obj.put("servidor_unix", q.servidorUnix)
+                q.erro?.let { obj.put("erro", it) }
+            }
+            is QuadroRpc.ConversaListarReq -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("bancada_id", q.bancadaId)
+            }
+            is QuadroRpc.ConversaListarResp -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("ok", q.ok)
+                obj.put("conversas", JSONArray(q.conversas.map(::escreverConversaResumo)))
+                q.erro?.let { obj.put("erro", it) }
+            }
+            is QuadroRpc.ConversaExplorarReq -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("bancada_id", q.bancadaId)
+                obj.put("conversa_uuid", q.conversaUuid)
+                obj.put("caminho_relativo", q.caminhoRelativo)
+            }
+            is QuadroRpc.ConversaExplorarResp -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("ok", q.ok)
+                obj.put("entradas", JSONArray(q.entradas.map(::escreverEntradaWorkspace)))
+                obj.put("alterados", JSONArray(q.alterados.map(::escreverArquivoAlterado)))
+                q.erro?.let { obj.put("erro", it) }
+            }
+            is QuadroRpc.ConversaArquivoAbrirReq -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("bancada_id", q.bancadaId)
+                obj.put("conversa_uuid", q.conversaUuid)
+                obj.put("caminho_relativo", q.caminhoRelativo)
+                obj.put("incluir_diff", q.incluirDiff)
+            }
+            is QuadroRpc.ConversaArquivoAbrirResp -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("ok", q.ok)
+                obj.put("caminho_relativo", q.caminhoRelativo)
+                obj.put("tamanho", q.tamanho)
+                q.mime?.let { obj.put("mime", it) }
+                q.conteudo?.let { obj.put("conteudo", it) }
+                q.dadosB64?.let { obj.put("dados_b64", it) }
+                q.diff?.let { obj.put("diff", escreverDiffUnificado(it)) }
+                q.erro?.let { obj.put("erro", it) }
+            }
+            is QuadroRpc.ConversaPlanoReq -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("bancada_id", q.bancadaId)
+                obj.put("conversa_uuid", q.conversaUuid)
+            }
+            is QuadroRpc.ConversaPlanoResp -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("ok", q.ok)
+                obj.put("plano", JSONArray(q.plano.map(::escreverPlanoItem)))
+                obj.put("tarefas", JSONArray(q.tarefas.map(::escreverTarefa)))
+                q.erro?.let { obj.put("erro", it) }
+            }
+            is QuadroRpc.SwarmCanaisListarReq -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("bancada_id", q.bancadaId)
+            }
+            is QuadroRpc.SwarmCanaisListarResp -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("ok", q.ok)
+                obj.put("canais", JSONArray(q.canais.map(::escreverCanalSwarm)))
+                q.erro?.let { obj.put("erro", it) }
+            }
+            is QuadroRpc.SwarmCanalLerReq -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("bancada_id", q.bancadaId)
+                obj.put("canal_id", q.canalId)
+                q.aposSeq?.let { obj.put("apos_seq", it) }
+            }
+            is QuadroRpc.SwarmCanalLerResp -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("ok", q.ok)
+                obj.put("canal_id", q.canalId)
+                obj.put("mensagens", JSONArray(q.mensagens.map(::escreverMensagemSwarm)))
+                q.erro?.let { obj.put("erro", it) }
+            }
+            is QuadroRpc.SwarmCanalResponderReq -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("bancada_id", q.bancadaId)
+                obj.put("canal_id", q.canalId)
+                obj.put("texto", q.texto)
+            }
+            is QuadroRpc.SwarmCanalResponderResp -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("ok", q.ok)
+                obj.put("duplicata", q.duplicata)
+                q.erro?.let { obj.put("erro", it) }
+            }
+            is QuadroRpc.SinalAtencaoAssinar -> {
+                obj.put("bancada_id", q.bancadaId)
+                obj.put("apos_cursor", q.aposCursor)
+            }
+            is QuadroRpc.SinalAtencao -> {
+                obj.put("cursor", q.cursor)
+                obj.put("evento_id", q.eventoId)
+                obj.put("bancada_id", q.bancadaId)
+                obj.put("pendencia_tipo", escreverTipoPendencia(q.pendenciaTipo))
+                obj.put("destino", q.destino)
+                obj.put("titulo", q.titulo)
+                obj.put("resolvido", q.resolvido)
+                q.payloadJson?.let { obj.put("payload", textoParaJsonValor(it)) }
+            }
+            is QuadroRpc.SinalAtencaoAck -> {
+                obj.put("bancada_id", q.bancadaId)
+                obj.put("cursor", q.cursor)
+            }
+        }
+        return obj
+    }
+
+    private fun escreverAcao(acao: AcaoConversaWire): JSONObject =
+        when (acao) {
+            is AcaoConversaWire.Responder ->
+                JSONObject()
+                    .put("acao", "responder")
+                    .put("evento", acao.evento)
+                    .put("valor", textoParaJsonValor(acao.valorJson))
+            AcaoConversaWire.Parar -> JSONObject().put("acao", "parar")
+            is AcaoConversaWire.Enviar ->
+                JSONObject()
+                    .put("acao", "enviar")
+                    .put("texto", acao.texto)
+                    .put("anexos_uuids", JSONArray(acao.anexosUuids))
+                    .put("referencias", JSONArray(acao.referenciasJson.map(::textoParaJsonValor)))
+            is AcaoConversaWire.Permissao ->
+                JSONObject()
+                    .put("acao", "permissao")
+                    .put("evento", acao.evento)
+                    .put("opcao", acao.opcao)
+                    .put("sha256_comando", acao.sha256Comando)
+                    .put("expira_em", acao.expiraEm)
+        }
+
+    private fun lerAcao(obj: JSONObject): AcaoConversaWire =
+        when (val nome = obj.exigirString("acao")) {
+            "responder" ->
+                AcaoConversaWire.Responder(
+                    evento = obj.exigirLong("evento"),
+                    valorJson =
+                        if (!obj.has("valor") || obj.isNull("valor")) "null"
+                        else jsonParaTexto(obj.get("valor")),
+                )
+            "parar" -> AcaoConversaWire.Parar
+            "enviar" -> {
+                val refs = mutableListOf<String>()
+                obj.optJSONArray("referencias")?.let { arr ->
+                    for (i in 0 until arr.length()) refs.add(jsonParaTexto(arr.get(i)))
+                }
+                AcaoConversaWire.Enviar(
+                    texto = obj.exigirString("texto"),
+                    anexosUuids = obj.optStringList("anexos_uuids"),
+                    referenciasJson = refs,
+                )
+            }
+            "permissao" ->
+                AcaoConversaWire.Permissao(
+                    evento = obj.exigirLong("evento"),
+                    opcao = obj.exigirString("opcao"),
+                    sha256Comando = obj.exigirString("sha256_comando"),
+                    expiraEm = obj.exigirLong("expira_em"),
+                )
+            else -> throw IllegalArgumentException("ação remota desconhecida ou proibida: $nome")
+        }
+
+    private fun escreverConversaResumo(c: ConversaResumoWire): JSONObject =
+        JSONObject()
+            .put("conversa_uuid", c.conversaUuid)
+            .put("titulo", c.titulo)
+            .put("mandatario_device_id", c.mandatarioDeviceId)
+            .put("mandatario_geracao", c.mandatarioGeracao)
+            .put(
+                "capacidades",
+                JSONObject()
+                    .put("assinar", c.capacidades.assinar)
+                    .put("responder", c.capacidades.responder)
+                    .put("parar", c.capacidades.parar)
+                    .put("enviar", c.capacidades.enviar)
+                    .put("permissao", c.capacidades.permissao),
+            )
+            .put("em_andamento", c.emAndamento)
+            .put("tem_workspace", c.temWorkspace)
+            .put("tem_plano", c.temPlano)
+
+    private fun lerConversaResumo(obj: JSONObject): ConversaResumoWire {
+        val cap = obj.optJSONObject("capacidades")
+        return ConversaResumoWire(
+            conversaUuid = obj.exigirString("conversa_uuid"),
+            titulo = obj.exigirString("titulo"),
+            mandatarioDeviceId = obj.exigirString("mandatario_device_id"),
+            mandatarioGeracao = obj.optLong("mandatario_geracao", 0L),
+            capacidades =
+                CapacidadesConversa(
+                    assinar = cap?.optBoolean("assinar", true) ?: true,
+                    responder = cap?.optBoolean("responder", true) ?: true,
+                    parar = cap?.optBoolean("parar", true) ?: true,
+                    enviar = cap?.optBoolean("enviar", false) ?: false,
+                    permissao = cap?.optBoolean("permissao", false) ?: false,
+                ),
+            emAndamento = obj.optBoolean("em_andamento", false),
+            temWorkspace = obj.optBoolean("tem_workspace", false),
+            temPlano = obj.optBoolean("tem_plano", false),
+        )
+    }
+
+    private fun escreverEntradaWorkspace(e: EntradaWorkspaceWire): JSONObject =
+        JSONObject()
+            .put("caminho", e.caminho)
+            .put("pasta", e.pasta)
+            .put("tamanho", e.tamanho)
+            .apply { e.mime?.let { put("mime", it) } }
+
+    private fun lerEntradaWorkspace(obj: JSONObject): EntradaWorkspaceWire =
+        EntradaWorkspaceWire(
+            caminho = obj.exigirString("caminho"),
+            pasta = obj.optBoolean("pasta", false),
+            tamanho = obj.optString("tamanho", ""),
+            mime = obj.optStringOrNull("mime"),
+        )
+
+    private fun escreverArquivoAlterado(a: ArquivoAlteradoWire): JSONObject =
+        JSONObject()
+            .put("caminho", a.caminho)
+            .put("adicoes", a.adicoes)
+            .put("remocoes", a.remocoes)
+            .put("horario", a.horario)
+
+    private fun lerArquivoAlterado(obj: JSONObject): ArquivoAlteradoWire =
+        ArquivoAlteradoWire(
+            caminho = obj.exigirString("caminho"),
+            adicoes = obj.optInt("adicoes", 0),
+            remocoes = obj.optInt("remocoes", 0),
+            horario = obj.optString("horario", ""),
+        )
+
+    private fun escreverDiffUnificado(d: DiffUnificadoWire): JSONObject =
+        JSONObject()
+            .put("caminho", d.caminho)
+            .put(
+                "trechos",
+                JSONArray(
+                    d.trechos.map { t ->
+                        JSONObject()
+                            .put("inicio_antigo", t.inicioAntigo)
+                            .put("inicio_novo", t.inicioNovo)
+                            .put("linhas", JSONArray(t.linhas))
+                    }
+                ),
+            )
+
+    private fun lerDiffUnificado(obj: JSONObject): DiffUnificadoWire =
+        DiffUnificadoWire(
+            caminho = obj.exigirString("caminho"),
+            trechos =
+                obj.optObjectList("trechos") { t ->
+                    TrechoDiffWire(
+                        inicioAntigo = t.optInt("inicio_antigo", 1),
+                        inicioNovo = t.optInt("inicio_novo", 1),
+                        linhas = t.optStringList("linhas"),
+                    )
+                },
+        )
+
+    private fun escreverPlanoItem(p: PlanoItemWire): JSONObject =
+        JSONObject().put("titulo", p.titulo).put("concluido", p.concluido).put("atual", p.atual)
+
+    private fun lerPlanoItem(obj: JSONObject): PlanoItemWire =
+        PlanoItemWire(
+            titulo = obj.exigirString("titulo"),
+            concluido = obj.optBoolean("concluido", false),
+            atual = obj.optBoolean("atual", false),
+        )
+
+    private fun escreverTarefa(t: TarefaOrquestradorWire): JSONObject =
+        JSONObject()
+            .put("titulo", t.titulo)
+            .put("responsavel", t.responsavel)
+            .put("espera_externa", t.esperaExterna)
+            .put("concluida", t.concluida)
+
+    private fun lerTarefa(obj: JSONObject): TarefaOrquestradorWire =
+        TarefaOrquestradorWire(
+            titulo = obj.exigirString("titulo"),
+            responsavel = obj.exigirString("responsavel"),
+            esperaExterna = obj.optBoolean("espera_externa", false),
+            concluida = obj.optBoolean("concluida", false),
+        )
+
+    private fun escreverCanalSwarm(c: CanalSwarmWire): JSONObject =
+        JSONObject()
+            .put("id", c.id)
+            .put("nome", c.nome)
+            .put("direta", c.direta)
+            .put("novas", c.novas)
+            .put("trabalhando", c.trabalhando)
+
+    private fun lerCanalSwarm(obj: JSONObject): CanalSwarmWire =
+        CanalSwarmWire(
+            id = obj.exigirString("id"),
+            nome = obj.exigirString("nome"),
+            direta = obj.optBoolean("direta", false),
+            novas = obj.optInt("novas", 0),
+            trabalhando = obj.optInt("trabalhando", 0),
+        )
+
+    private fun escreverMensagemSwarm(m: MensagemSwarmWire): JSONObject =
+        JSONObject()
+            .put("canal", m.canal)
+            .put("autor", m.autor)
+            .put("papel", m.papel)
+            .put("endereco", m.endereco)
+            .put("texto", m.texto)
+            .put("ajuda", m.ajuda)
+            .apply { m.seq?.let { put("seq", it) } }
+
+    private fun lerMensagemSwarm(obj: JSONObject): MensagemSwarmWire =
+        MensagemSwarmWire(
+            canal = obj.exigirString("canal"),
+            autor = obj.exigirString("autor"),
+            papel = obj.optString("papel", ""),
+            endereco = obj.optString("endereco", ""),
+            texto = obj.exigirString("texto"),
+            ajuda = obj.optBoolean("ajuda", false),
+            seq = obj.optLongOrNull("seq"),
+        )
+
+    private fun escreverTipoPendencia(tipo: TipoPendencia): String =
+        when (tipo) {
+            TipoPendencia.PERMISSAO -> "permissao"
+            TipoPendencia.PERGUNTA -> "pergunta"
+            TipoPendencia.AJUDA -> "ajuda"
+        }
+
+    private fun lerTipoPendencia(wire: String): TipoPendencia =
+        when (wire) {
+            "permissao" -> TipoPendencia.PERMISSAO
+            "pergunta" -> TipoPendencia.PERGUNTA
+            "ajuda" -> TipoPendencia.AJUDA
+            else -> throw IllegalArgumentException("pendencia_tipo desconhecido: $wire")
+        }
+
+    private fun textoParaJsonValor(raw: String): Any {
+        val aparado = raw.trim()
+        if (aparado.isEmpty() || aparado == "null") return JSONObject.NULL
+        val tokener = JSONTokener(aparado)
+        return try {
+            val valor = tokener.nextValue()
+            // Se era uma string literal sem aspas, tratar como string comum.
+            if (valor is String && !aparado.startsWith("\"")) raw else valor
+        } catch (_: JSONException) {
+            raw
+        }
+    }
+
+    private fun jsonParaTexto(valor: Any?): String =
+        when (valor) {
+            null, JSONObject.NULL -> "null"
+            is JSONObject -> {
+                val chaves = valor.keys().asSequence().sorted().toList()
+                chaves.joinToString(prefix = "{", postfix = "}", separator = ",") { k ->
+                    "${JSONObject.quote(k)}:${jsonParaTexto(valor.get(k))}"
+                }
+            }
+            is JSONArray -> {
+                (0 until valor.length()).joinToString(prefix = "[", postfix = "]", separator = ",") {
+                    jsonParaTexto(valor.get(it))
+                }
+            }
+            is String -> JSONObject.quote(valor)
+            else -> valor.toString()
+        }
+
+    private fun JSONObject.optStringOrNull(chave: String): String? =
+        if (!has(chave) || isNull(chave)) null else getString(chave)
+
+    private fun JSONObject.optLongOrNull(chave: String): Long? =
+        if (!has(chave) || isNull(chave)) null else getLong(chave)
+
+    private fun JSONObject.exigirString(chave: String): String =
+        optStringOrNull(chave)
+            ?: throw IllegalArgumentException("campo obrigatório '$chave' ausente no quadro RPC")
+
+    private fun JSONObject.exigirLong(chave: String): Long =
+        optLongOrNull(chave)
+            ?: throw IllegalArgumentException("campo numérico obrigatório '$chave' ausente")
+
+    private fun JSONObject.exigirBoolean(chave: String): Boolean {
+        if (!has(chave) || isNull(chave)) {
+            throw IllegalArgumentException("campo booleano obrigatório '$chave' ausente")
+        }
+        return getBoolean(chave)
+    }
+
+    private fun JSONObject.exigirObject(chave: String): JSONObject =
+        optJSONObject(chave)
+            ?: throw IllegalArgumentException("objeto obrigatório '$chave' ausente no quadro RPC")
+
+    private fun JSONObject.optStringList(chave: String): List<String> {
+        val arr = optJSONArray(chave) ?: return emptyList()
+        return List(arr.length()) { arr.getString(it) }
+    }
+
+    private fun <T> JSONObject.optObjectList(chave: String, ler: (JSONObject) -> T): List<T> {
+        val arr = optJSONArray(chave) ?: return emptyList()
+        return List(arr.length()) { ler(arr.getJSONObject(it)) }
+    }
+}

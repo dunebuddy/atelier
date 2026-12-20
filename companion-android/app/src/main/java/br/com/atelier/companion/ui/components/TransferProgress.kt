@@ -9,6 +9,7 @@ import androidx.compose.ui.unit.dp
 import br.com.atelier.companion.model.*
 import br.com.atelier.companion.theme.*
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TransferProgress(carga: TransferenciaP0, cancelar: () -> Unit, chat: () -> Unit) {
     Column(
@@ -28,7 +29,10 @@ fun TransferProgress(carga: TransferenciaP0, cancelar: () -> Unit, chat: () -> U
                     "Recebendo do Arch · ${(carga.progresso * 100).toInt()}%",
                     style = tipos.labelMedium,
                 )
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                FlowRow(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
                     TextButton(cancelar) { Text("Cancelar") }
                     TextButton(chat) { Text("Continuar no chat") }
                 }

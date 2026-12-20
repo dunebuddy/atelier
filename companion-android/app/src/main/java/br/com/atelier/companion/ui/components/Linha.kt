@@ -19,6 +19,7 @@ fun Linha(
     detalhe: String? = null,
     destaque: Boolean = false,
     fim: @Composable () -> Unit = {},
+    maxLinhas: Int = 3,
     aoTocar: () -> Unit,
 ) {
     Row(
@@ -37,7 +38,12 @@ fun Linha(
             tint = if (destaque) cores.link else cores.textSecondary,
         )
         Column(Modifier.weight(1f)) {
-            Text(titulo, style = tipos.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(
+                titulo,
+                style = tipos.bodyLarge,
+                maxLines = maxLinhas,
+                overflow = TextOverflow.Ellipsis,
+            )
             if (detalhe != null)
                 Text(detalhe, style = tipos.labelMedium, color = cores.textSecondary)
         }

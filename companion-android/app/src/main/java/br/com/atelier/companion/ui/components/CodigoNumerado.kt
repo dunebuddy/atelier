@@ -20,13 +20,15 @@ fun CodigoNumerado(texto: String, quebrar: Boolean) {
             Row(Modifier.padding(vertical = 3.dp)) {
                 Text(
                     "${indice + 1}",
-                    Modifier.width(36.dp),
+                    Modifier.widthIn(min = 36.dp).padding(end = 8.dp),
                     style = tipos.labelSmall,
                     color = cores.textSecondary,
+                    maxLines = 1,
                 )
                 Text(
                     linha,
-                    if (quebrar) Modifier else Modifier.horizontalScroll(rememberScrollState()),
+                    if (quebrar) Modifier.weight(1f)
+                    else Modifier.weight(1f).horizontalScroll(rememberScrollState()),
                     style = tipos.bodySmall,
                     softWrap = quebrar,
                 )

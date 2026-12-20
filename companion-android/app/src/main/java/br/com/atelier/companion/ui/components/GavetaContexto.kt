@@ -10,6 +10,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import br.com.atelier.companion.data.CompanionRepository
 import br.com.atelier.companion.model.*
@@ -38,7 +39,7 @@ fun GavetaContexto(
                 filtradas.any { it.id == p.destino }
         }
     LazyColumn(
-        Modifier.fillMaxHeight(),
+        Modifier.fillMaxHeight().testTag("gaveta_contexto"),
         contentPadding = PaddingValues(horizontal = margem, vertical = 12.dp),
     ) {
         item {
@@ -49,13 +50,15 @@ fun GavetaContexto(
                     Modifier.weight(1f).padding(start = 8.dp),
                     style = tipos.headlineSmall,
                 )
-                IconButton(preferencias) { Icon(Icons.Outlined.Settings, "Conexão e preferências") }
+                IconButton(preferencias, Modifier.testTag("btn_gaveta_preferencias")) {
+                    Icon(Icons.Outlined.Settings, "Conexão e preferências")
+                }
             }
             Spacer(Modifier.height(12.dp))
             OutlinedTextField(
                 busca,
                 { busca = it },
-                Modifier.fillMaxWidth(),
+                Modifier.fillMaxWidth().testTag("campo_busca_gaveta"),
                 singleLine = true,
                 shape = formas.medium,
                 leadingIcon = { Icon(Icons.Outlined.Search, null) },

@@ -17,6 +17,7 @@ import androidx.core.content.ContextCompat
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import br.com.atelier.companion.BuildConfig
 import br.com.atelier.companion.model.*
@@ -94,19 +95,24 @@ fun VoiceComposer(
                 .padding(5.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton({
-                if (simular) simular = false
-                else if (ouvindo) ditado.encerrar()
-                else if (
-                    ContextCompat.checkSelfPermission(contexto, Manifest.permission.RECORD_AUDIO) ==
-                        PackageManager.PERMISSION_GRANTED
-                )
-                    ouvir()
-                else pedirMicrofone.launch(Manifest.permission.RECORD_AUDIO)
-            }) {
+            IconButton(
+                {
+                    if (simular) simular = false
+                    else if (ouvindo) ditado.encerrar()
+                    else if (
+                        ContextCompat.checkSelfPermission(
+                            contexto,
+                            Manifest.permission.RECORD_AUDIO,
+                        ) == PackageManager.PERMISSION_GRANTED
+                    )
+                        ouvir()
+                    else pedirMicrofone.launch(Manifest.permission.RECORD_AUDIO)
+                },
+                Modifier.testTag("btn_ditar"),
+            ) {
                 Icon(
                     if (ouvindo) Icons.Outlined.Stop else Icons.Outlined.MicNone,
-                    if (ouvindo) "Encerrar ditado" else "Ditar",
+                    if (ouvindo) "Encerrar ditado" else "Ditar mensagem",
                     tint = if (ouvindo) cores.link else cores.textPrimary,
                 )
             }
@@ -118,17 +124,20 @@ fun VoiceComposer(
                     color = cores.link,
                     maxLines = 3,
                 )
-                IconButton({
-                    simular = false
-                    ditado.cancelar()
-                }) {
+                IconButton(
+                    {
+                        simular = false
+                        ditado.cancelar()
+                    },
+                    Modifier.testTag("btn_cancelar_ditado"),
+                ) {
                     Icon(Icons.Outlined.Close, "Cancelar ditado", tint = cores.textSecondary)
                 }
             } else
                 BasicTextField(
                     texto,
                     { texto = it },
-                    Modifier.weight(1f).padding(vertical = 8.dp),
+                    Modifier.weight(1f).padding(vertical = 8.dp).testTag("campo_mensagem"),
                     maxLines = 5,
                     textStyle = tipos.bodyLarge.copy(color = cores.textPrimary),
                     cursorBrush = SolidColor(cores.primary),
@@ -148,12 +157,13 @@ fun VoiceComposer(
                         texto = ""
                     }
                 },
+                Modifier.testTag("btn_enviar_ou_parar"),
                 enabled =
                     if (respondendo) capacidades.parar else livre && texto.isNotBlank() && !ouvindo,
             ) {
                 Icon(
                     if (respondendo) Icons.Outlined.Stop else Icons.Outlined.ArrowUpward,
-                    if (respondendo) "Parar resposta" else "Enviar",
+                    if (respondendo) "Parar resposta" else "Enviar mensagem",
                 )
             }
         }

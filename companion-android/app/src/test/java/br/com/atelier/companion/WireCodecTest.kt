@@ -1,0 +1,682 @@
+package br.com.atelier.companion
+
+import br.com.atelier.companion.data.wire.AcaoConversaWire
+import br.com.atelier.companion.data.wire.ArquivoAlteradoWire
+import br.com.atelier.companion.data.wire.AssinaturaPermissaoV1Wire
+import br.com.atelier.companion.data.wire.AssinaturaPermissaoV2Wire
+import br.com.atelier.companion.data.wire.CanalSwarmWire
+import br.com.atelier.companion.data.wire.CodecQuadrosRpc
+import br.com.atelier.companion.data.wire.ConversaResumoWire
+import br.com.atelier.companion.data.wire.DiffUnificadoWire
+import br.com.atelier.companion.data.wire.EntradaWorkspaceWire
+import br.com.atelier.companion.data.wire.MensagemSwarmWire
+import br.com.atelier.companion.data.wire.OpStreaming
+import br.com.atelier.companion.data.wire.PlanoItemWire
+import br.com.atelier.companion.data.wire.QuadroRpc
+import br.com.atelier.companion.data.wire.RpcCompanionRepository
+import br.com.atelier.companion.data.wire.TarefaOrquestradorWire
+import br.com.atelier.companion.data.wire.TrechoDiffWire
+import br.com.atelier.companion.model.CapacidadesConversa
+import br.com.atelier.companion.model.CartaoPermissao
+import br.com.atelier.companion.model.TipoPendencia
+import br.com.atelier.companion.platform.network.PonteTransporte
+import br.com.atelier.companion.platform.network.RotaRede
+import br.com.atelier.companion.platform.security.AssinaturaPermissaoV2
+import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class WireCodecTest {
+
+    // ---------- Round-trip completo de todos os quadros ----------
+
+    @Test
+    fun `round-trip completo de todos os quadros RPC e delta v0_6_0`() {
+        val sha = AssinaturaPermissaoV2.sha256Hex("psql -f custos.sql")
+        val der = byteArrayOf(0x30, 0x44, 0x02, 0x20, 0x11, 0x22, 0x33)
+        val spki = byteArrayOf(0x30, 0x59, 0x30, 0x13, 0x06, 0x07)
+        val ed = ByteArray(64) { (it + 1).toByte() }
+
+        val quadros =
+            listOf<QuadroRpc>(
+                QuadroRpc.ConversaAssinar("banc-1", "conv-1", ultimoEvento = 12L),
+                QuadroRpc.ConversaDesassinar("banc-1", "conv-1"),
+                QuadroRpc.ConversaStreaming(
+                    "banc-1",
+                    "conv-1",
+                    mandatarioGeracao = 4L,
+                    op = OpStreaming.TUDO,
+                    eventoJson = """{"eventos":[{"evento":1,"texto":"oi"}]}""",
+                ),
+                QuadroRpc.ConversaStreaming(
+                    "banc-1",
+                    "conv-1",
+                    mandatarioGeracao = 4L,
+                    op = OpStreaming.DELTA,
+                    eventoJson = """{"evento":2,"texto":"parcial"}""",
+                ),
+                QuadroRpc.ConversaStreaming(
+                    "banc-1",
+                    "conv-1",
+                    mandatarioGeracao = 5L,
+                    op = OpStreaming.ATRASOU,
+                    eventoJson = "{}",
+                ),
+                QuadroRpc.ConversaCmd(
+                    requestUuid = "req-resp",
+                    bancadaId = "banc-1",
+                    conversaUuid = "conv-1",
+                    geracaoEsperada = 4L,
+                    acao = AcaoConversaWire.Responder(4L, """{"respostas":"Mês anterior"}"""),
+                ),
+                QuadroRpc.ConversaCmd(
+                    requestUuid = "req-parar",
+                    bancadaId = "banc-1",
+                    conversaUuid = "conv-1",
+                    geracaoEsperada = 4L,
+                    acao = AcaoConversaWire.Parar,
+                ),
+                QuadroRpc.ConversaCmd(
+                    requestUuid = "req-enviar",
+                    bancadaId = "banc-1",
+                    conversaUuid = "conv-1",
+                    geracaoEsperada = 4L,
+                    acao =
+                        AcaoConversaWire.Enviar(
+                            texto = "Resumo de novembro",
+                            anexosUuids = listOf("anexo-1"),
+                            referenciasJson = listOf("""{"caminho":"@bancada/notas.md"}"""),
+                        ),
+                ),
+                QuadroRpc.ConversaCmd(
+                    requestUuid = "req-perm-v2",
+                    bancadaId = "banc-1",
+                    conversaUuid = "conv-1",
+                    geracaoEsperada = 4L,
+                    acao = AcaoConversaWire.Permissao(3L, "allow_once", sha, 1_800_000_300L),
+                    assinaturaPermissao = AssinaturaPermissaoV1Wire(ed),
+                    assinaturaPermissaoV2 = AssinaturaPermissaoV2Wire(der, spki),
+                ),
+                QuadroRpc.ConversaCmdResp(
+                    requestUuid = "req-perm-v2",
+                    ok = false,
+                    erro = "este dispositivo não detém o bastão",
+                    codigo = "nao_eh_mandatario",
+                    duplicata = true,
+                    novoMandatarioDeviceId = "dev-casa",
+                    novaGeracao = 9L,
+                ),
+                QuadroRpc.CompanionHello(
+                    protocoloVersao = 1,
+                    appVersao = "0.6.0",
+                    deviceId = "cel-pixel7",
+                    bancadasSolicitadas = listOf("banc-1"),
+                    ultimoCursorAtencao = 42L,
+                ),
+                QuadroRpc.CompanionHelloResp(
+                    ok = true,
+                    mandatarioDeviceId = "dev-arch",
+                    mandatarioNome = "Arch",
+                    rota = "LAN",
+                    vigenciaAte = 1_900_000_000L,
+                    bancadasAutorizadas = listOf("banc-1"),
+                    servidorUnix = 1_800_000_000L,
+                ),
+                QuadroRpc.ConversaListarReq("req-list", "banc-1"),
+                QuadroRpc.ConversaListarResp(
+                    requestUuid = "req-list",
+                    ok = true,
+                    conversas =
+                        listOf(
+                            ConversaResumoWire(
+                                conversaUuid = "conv-1",
+                                titulo = "Painel de custos",
+                                mandatarioDeviceId = "dev-arch",
+                                mandatarioGeracao = 4L,
+                                capacidades = CapacidadesConversa(enviar = true, permissao = true),
+                                emAndamento = true,
+                                temWorkspace = true,
+                                temPlano = true,
+                            )
+                        ),
+                ),
+                QuadroRpc.ConversaExplorarReq("req-exp", "banc-1", "conv-1", "artefatos"),
+                QuadroRpc.ConversaExplorarResp(
+                    requestUuid = "req-exp",
+                    ok = true,
+                    entradas = listOf(EntradaWorkspaceWire("artefatos/custos.sql", false, "1 KB", "text/sql")),
+                    alterados = listOf(ArquivoAlteradoWire("artefatos/custos.sql", 18, 6, "14:32")),
+                ),
+                QuadroRpc.ConversaArquivoAbrirReq("req-arq", "banc-1", "conv-1", "artefatos/custos.sql", true),
+                QuadroRpc.ConversaArquivoAbrirResp(
+                    requestUuid = "req-arq",
+                    ok = true,
+                    caminhoRelativo = "artefatos/custos.sql",
+                    tamanho = "1 KB",
+                    mime = "text/sql",
+                    conteudo = "SELECT 1;",
+                    diff =
+                        DiffUnificadoWire(
+                            "artefatos/custos.sql",
+                            listOf(TrechoDiffWire(1, 1, listOf("-SELECT 0;", "+SELECT 1;"))),
+                        ),
+                ),
+                QuadroRpc.ConversaPlanoReq("req-plano", "banc-1", "conv-1"),
+                QuadroRpc.ConversaPlanoResp(
+                    requestUuid = "req-plano",
+                    ok = true,
+                    plano = listOf(PlanoItemWire("Validar consulta", concluido = false, atual = true)),
+                    tarefas = listOf(TarefaOrquestradorWire("Importar lote", "Ingestão", esperaExterna = true)),
+                ),
+                QuadroRpc.SwarmCanaisListarReq("req-sw-list", "banc-1"),
+                QuadroRpc.SwarmCanaisListarResp(
+                    requestUuid = "req-sw-list",
+                    ok = true,
+                    canais = listOf(CanalSwarmWire("arquitetura", "#arquitetura", false, 2, 3)),
+                ),
+                QuadroRpc.SwarmCanalLerReq("req-sw-ler", "banc-1", "arquitetura", aposSeq = 5L),
+                QuadroRpc.SwarmCanalLerResp(
+                    requestUuid = "req-sw-ler",
+                    ok = true,
+                    canalId = "arquitetura",
+                    mensagens =
+                        listOf(
+                            MensagemSwarmWire(
+                                "arquitetura",
+                                "Caio",
+                                "Dados",
+                                "@arch/04",
+                                "Consolidado ou diário?",
+                                ajuda = true,
+                                seq = 6L,
+                            )
+                        ),
+                ),
+                QuadroRpc.SwarmCanalResponderReq("req-sw-resp", "banc-1", "arquitetura", "Consolidado"),
+                QuadroRpc.SwarmCanalResponderResp("req-sw-resp", ok = true, duplicata = false),
+                QuadroRpc.SinalAtencaoAssinar("banc-1", aposCursor = 42L),
+                QuadroRpc.SinalAtencao(
+                    cursor = 43L,
+                    eventoId = "ev-perm-3",
+                    bancadaId = "banc-1",
+                    pendenciaTipo = TipoPendencia.PERMISSAO,
+                    destino = "conv-1",
+                    titulo = "Validar consulta SQL",
+                    resolvido = false,
+                    payloadJson = """{"comando":"psql -f custos.sql","evento":3}""",
+                ),
+                QuadroRpc.SinalAtencaoAck("banc-1", cursor = 43L),
+            )
+
+        for (original in quadros) {
+            val json = CodecQuadrosRpc.serializar(original)
+            val lido = CodecQuadrosRpc.desserializar(json)
+            assertEquals("Falha de round-trip para ${original.tipo}", original, lido)
+        }
+    }
+
+    // ---------- Fixtures JSON compatíveis com core/src/rede/rpc.rs ----------
+
+    @Test
+    fun `decodifica fixtures exatas emitidas pelo serde do core rust`() {
+        val b64Sig = Base64.getEncoder().encodeToString(ByteArray(64) { 7 })
+        val sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+        // Fixture exatamente como serde_json serializa MensagemRpc::ConversaCmd em core/src/rede/rpc.rs
+        val fixtureCmdRust =
+            """
+            {
+              "tipo": "conversa_cmd",
+              "request_uuid": "req-rust-1",
+              "bancada_id": "banc-principal",
+              "conversa_uuid": "conv-abc",
+              "geracao_esperada": 3,
+              "acao": {
+                "acao": "permissao",
+                "evento": 7,
+                "opcao": "allow_once",
+                "sha256_comando": "$sha",
+                "expira_em": 1700000300
+              },
+              "assinatura_permissao": {
+                "assinatura_ed25519": "$b64Sig"
+              }
+            }
+            """
+                .trimIndent()
+
+        val cmd = CodecQuadrosRpc.desserializar(fixtureCmdRust) as QuadroRpc.ConversaCmd
+        assertEquals("req-rust-1", cmd.requestUuid)
+        assertEquals(3L, cmd.geracaoEsperada)
+        val acao = cmd.acao as AcaoConversaWire.Permissao
+        assertEquals(7L, acao.evento)
+        assertEquals("allow_once", acao.opcao)
+        assertEquals(sha, acao.sha256Comando)
+        assertArrayEquals(ByteArray(64) { 7 }, cmd.assinaturaPermissao!!.assinaturaEd25519)
+
+        // Fixture v0.5.0 de conversa_streaming sem campo 'op' deve assumir DELTA
+        val fixtureStreamingV050 =
+            """
+            {
+              "tipo": "conversa_streaming",
+              "bancada_id": "banc-principal",
+              "conversa_uuid": "conv-abc",
+              "mandatario_geracao": 3,
+              "evento": {"id": 9, "texto": "ok"}
+            }
+            """
+                .trimIndent()
+        val streaming = CodecQuadrosRpc.desserializar(fixtureStreamingV050) as QuadroRpc.ConversaStreaming
+        assertEquals(OpStreaming.DELTA, streaming.op)
+        assertEquals(3L, streaming.mandatarioGeracao)
+        assertEquals(9, JSONObject(streaming.eventoJson).getInt("id"))
+
+        // Fixture de ConversaCmdResp do Rust omitindo campos opcionais
+        val fixtureRespRust = """{"tipo":"conversa_cmd_resp","request_uuid":"req-rust-1","ok":true}"""
+        val resp = CodecQuadrosRpc.desserializar(fixtureRespRust) as QuadroRpc.ConversaCmdResp
+        assertTrue(resp.ok)
+        assertFalse(resp.duplicata)
+        assertNull(resp.codigo)
+        assertNull(resp.erro)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun `rejeita acao fora da allowlist anti-RCE`() {
+        CodecQuadrosRpc.desserializar(
+            """
+            {
+              "tipo": "conversa_cmd",
+              "request_uuid": "r-bad",
+              "bancada_id": "b1",
+              "conversa_uuid": "c1",
+              "geracao_esperada": 1,
+              "acao": {"acao": "yolo"}
+            }
+            """
+                .trimIndent()
+        )
+    }
+
+    // ---------- Comportamento do RpcCompanionRepository sobre PonteTransporte fake ----------
+
+    private class PonteFake : PonteTransporte {
+        val enviadas = CopyOnWriteArrayList<QuadroRpc>()
+        val recebidas = MutableSharedFlow<String>(extraBufferCapacity = 64)
+        var reconexoes = 0
+        var cancelarP0Chamado = false
+        var liberarP0 = CompletableDeferred<Unit>()
+        var manipuladorEnvio: (suspend (QuadroRpc, PonteFake) -> Unit)? = null
+
+        override suspend fun reconectar(rota: RotaRede): Boolean {
+            reconexoes++
+            return true
+        }
+
+        override suspend fun enviarQuadro(json: String) {
+            val q = CodecQuadrosRpc.desserializar(json)
+            enviadas.add(q)
+            manipuladorEnvio?.invoke(q, this)
+        }
+
+        override fun quadrosRecebidos(): Flow<String> = recebidas
+
+        suspend fun injetar(quadro: QuadroRpc) {
+            recebidas.emit(CodecQuadrosRpc.serializar(quadro))
+        }
+
+        override suspend fun baixarCargaP0(
+            bancadaId: String,
+            caminho: String,
+            aoProgredir: (Float) -> Unit,
+        ): Boolean {
+            aoProgredir(0.35f)
+            liberarP0.await()
+            aoProgredir(1f)
+            return true
+        }
+
+        override suspend fun cancelarCargaP0() {
+            cancelarP0Chamado = true
+        }
+    }
+
+    private fun criarRepo(
+        ponte: PonteFake,
+        escopo: CoroutineScope,
+        cursorInicial: Long = 0L,
+        agora: () -> Long = { 1_800_000_000L },
+    ): RpcCompanionRepository {
+        var seq = 0
+        return RpcCompanionRepository(
+            ponte = ponte,
+            escopo = escopo,
+            bancadaId = "banc-1",
+            deviceId = "cel-01",
+            cursorInicial = cursorInicial,
+            timeoutMs = 2_000L,
+            gerarUuid = { "req-${++seq}" },
+            agora = agora,
+        )
+    }
+
+    @Test
+    fun `nao_eh_mandatario redireciona conversa e nao reenvia comando mutante`() = runBlocking {
+        val escopo = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val ponte = PonteFake()
+        ponte.manipuladorEnvio = { quadro, fake ->
+            when (quadro) {
+                is QuadroRpc.CompanionHello ->
+                    fake.injetar(
+                        QuadroRpc.CompanionHelloResp(
+                            ok = true,
+                            mandatarioDeviceId = "dev-arch",
+                            mandatarioNome = "Arch",
+                            rota = "LAN",
+                            vigenciaAte = 1_900_000_000L,
+                            bancadasAutorizadas = listOf("banc-1"),
+                        )
+                    )
+                is QuadroRpc.ConversaListarReq ->
+                    fake.injetar(
+                        QuadroRpc.ConversaListarResp(
+                            requestUuid = quadro.requestUuid,
+                            ok = true,
+                            conversas =
+                                listOf(
+                                    ConversaResumoWire(
+                                        "conv-1",
+                                        "Painel",
+                                        "dev-arch",
+                                        mandatarioGeracao = 2L,
+                                        capacidades = CapacidadesConversa(enviar = true),
+                                    )
+                                ),
+                        )
+                    )
+                is QuadroRpc.ConversaCmd ->
+                    fake.injetar(
+                        QuadroRpc.ConversaCmdResp(
+                            requestUuid = quadro.requestUuid,
+                            ok = false,
+                            codigo = "nao_eh_mandatario",
+                            erro = "bastão transferido para dev-casa",
+                            novoMandatarioDeviceId = "dev-casa",
+                            novaGeracao = 5L,
+                        )
+                    )
+                else -> {}
+            }
+        }
+        val repo = criarRepo(ponte, escopo)
+        try {
+            assertTrue(repo.conectar(RotaRede.LAN))
+            repo.enviarMensagem("conv-1", "Atualize os custos")
+
+            val erro = repo.ultimoErroRpc.value
+            assertNotNull(erro)
+            assertEquals("nao_eh_mandatario", erro!!.codigo)
+            assertTrue(erro.redirecionado)
+            assertEquals("dev-casa", repo.conversas.value.single().mandatarioDeviceId)
+            assertEquals("dev-casa", repo.conexao.value!!.mandatario.deviceId)
+
+            // Confirmou re-assinatura idempotente, e apenas UM ConversaCmd foi enviado (sem retry automático).
+            assertEquals(1, ponte.enviadas.count { it is QuadroRpc.ConversaCmd })
+            assertTrue(
+                ponte.enviadas.any {
+                    it is QuadroRpc.ConversaAssinar && it.conversaUuid == "conv-1"
+                }
+            )
+            assertNull(repo.emResposta.value)
+        } finally {
+            repo.encerrar()
+            escopo.cancel()
+        }
+    }
+
+    @Test
+    fun `duplicata e aceita como idempotente e reconexao nunca reenvia comando mutante`() =
+        runBlocking {
+            val escopo = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val ponte = PonteFake()
+            val bloquearSegundoCmd = CompletableDeferred<Unit>()
+            var cmdsRecebidos = 0
+
+            ponte.manipuladorEnvio = { quadro, fake ->
+                when (quadro) {
+                    is QuadroRpc.CompanionHello ->
+                        fake.injetar(
+                            QuadroRpc.CompanionHelloResp(
+                                ok = true,
+                                mandatarioDeviceId = "dev-arch",
+                                mandatarioNome = "Arch",
+                                rota = "LAN",
+                                vigenciaAte = 1_900_000_000L,
+                            )
+                        )
+                    is QuadroRpc.ConversaListarReq ->
+                        fake.injetar(
+                            QuadroRpc.ConversaListarResp(
+                                quadro.requestUuid,
+                                true,
+                                listOf(
+                                    ConversaResumoWire(
+                                        "conv-1",
+                                        "Painel",
+                                        "dev-arch",
+                                        3L,
+                                        CapacidadesConversa(enviar = true, permissao = true),
+                                    )
+                                ),
+                            )
+                        )
+                    is QuadroRpc.ConversaCmd -> {
+                        cmdsRecebidos++
+                        if (cmdsRecebidos == 1) {
+                            fake.injetar(
+                                QuadroRpc.ConversaCmdResp(
+                                    requestUuid = quadro.requestUuid,
+                                    ok = true,
+                                    duplicata = true,
+                                )
+                            )
+                        } else {
+                            // Simula queda de conexão antes da resposta chegar.
+                            bloquearSegundoCmd.complete(Unit)
+                        }
+                    }
+                    else -> {}
+                }
+            }
+
+            val repo = criarRepo(ponte, escopo)
+            try {
+                assertTrue(repo.conectar(RotaRede.LAN))
+                val sha = AssinaturaPermissaoV2.sha256Hex("psql -f custos.sql")
+                val cartao = CartaoPermissao(3L, "conv-1", "psql -f custos.sql", sha, 1_800_000_300L, requestUuid = "perm-dup-1")
+                repo.permissao.value = cartao
+                val sigDer = byteArrayOf(0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02)
+
+                // 1) Resposta com duplicata=true conclui normalmente e envia assinatura_permissao_v2.
+                repo.aprovarPermissao(cartao, sigDer)
+                assertEquals("allow_once", repo.permissao.value.opcao)
+                val cmdPerm = ponte.enviadas.filterIsInstance<QuadroRpc.ConversaCmd>().single()
+                assertArrayEquals(sigDer, cmdPerm.assinaturaPermissaoV2!!.assinaturaEcdsaDer)
+
+                // 2) Segundo comando fica sem resposta; ao reconectar, é cancelado e NUNCA reenviado!
+                val jobEnvio = launch { repo.enviarMensagem("conv-1", "Não pode duplicar") }
+                bloquearSegundoCmd.await()
+                val totalCmdsAntes = ponte.enviadas.count { it is QuadroRpc.ConversaCmd }
+                assertEquals(2, totalCmdsAntes)
+
+                repo.reconectar()
+                jobEnvio.join()
+
+                val totalCmdsDepois = ponte.enviadas.count { it is QuadroRpc.ConversaCmd }
+                assertEquals(
+                    "Reconexão não pode reenviar comando mutante automaticamente",
+                    totalCmdsAntes,
+                    totalCmdsDepois,
+                )
+            } finally {
+                repo.encerrar()
+                escopo.cancel()
+            }
+        }
+
+    @Test
+    fun `sinal_atencao reconcilia cursor, hidrata cartao, envia ack e remove ao resolver`() =
+        runBlocking {
+            val escopo = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val ponte = PonteFake()
+            val repo = criarRepo(ponte, escopo, cursorInicial = 10L)
+            try {
+                val sha = AssinaturaPermissaoV2.sha256Hex("psql -f custos.sql")
+                ponte.injetar(
+                    QuadroRpc.SinalAtencao(
+                        cursor = 11L,
+                        eventoId = "ev-11",
+                        bancadaId = "banc-1",
+                        pendenciaTipo = TipoPendencia.PERMISSAO,
+                        destino = "conv-1",
+                        titulo = "Validar SQL",
+                        resolvido = false,
+                        payloadJson =
+                            """{"evento":3,"comando":"psql -f custos.sql","sha256_comando":"$sha","expira_em":1800000300}""",
+                    )
+                )
+                delay(80)
+                assertEquals(11L, repo.cursorAtencao.value)
+                assertEquals(1, repo.pendencias.value.size)
+                assertEquals("Validar SQL", repo.pendencias.value.single().titulo)
+                assertEquals("psql -f custos.sql", repo.permissao.value.comando)
+                assertTrue(
+                    ponte.enviadas.any { it is QuadroRpc.SinalAtencaoAck && it.cursor == 11L }
+                )
+
+                // Replay duplicado do mesmo cursor/evento não duplica pendência nem envia outro ACK
+                val acksAntes = ponte.enviadas.count { it is QuadroRpc.SinalAtencaoAck }
+                ponte.injetar(
+                    QuadroRpc.SinalAtencao(
+                        cursor = 11L,
+                        eventoId = "ev-11",
+                        bancadaId = "banc-1",
+                        pendenciaTipo = TipoPendencia.PERMISSAO,
+                        destino = "conv-1",
+                        titulo = "Validar SQL",
+                        resolvido = false,
+                    )
+                )
+                delay(60)
+                assertEquals(1, repo.pendencias.value.size)
+                assertEquals(acksAntes, ponte.enviadas.count { it is QuadroRpc.SinalAtencaoAck })
+
+                // Resolução vinda do PC limpa a pendência e avança cursor
+                ponte.injetar(
+                    QuadroRpc.SinalAtencao(
+                        cursor = 12L,
+                        eventoId = "ev-11-fim",
+                        bancadaId = "banc-1",
+                        pendenciaTipo = TipoPendencia.PERMISSAO,
+                        destino = "conv-1",
+                        titulo = "Validar SQL",
+                        resolvido = true,
+                    )
+                )
+                delay(80)
+                assertEquals(12L, repo.cursorAtencao.value)
+                assertTrue(repo.pendencias.value.isEmpty())
+                assertTrue(
+                    ponte.enviadas.any { it is QuadroRpc.SinalAtencaoAck && it.cursor == 12L }
+                )
+            } finally {
+                repo.encerrar()
+                escopo.cancel()
+            }
+        }
+
+    @Test
+    fun `streaming atrasou dispara nova assinatura e cancelamento P0 preserva progresso`() =
+        runBlocking {
+            val escopo = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val ponte = PonteFake()
+            val repo = criarRepo(ponte, escopo)
+            try {
+                // Streaming TUDO + DELTA + ATRASOU
+                ponte.injetar(
+                    QuadroRpc.ConversaStreaming(
+                        "banc-1",
+                        "conv-1",
+                        mandatarioGeracao = 2L,
+                        op = OpStreaming.TUDO,
+                        eventoJson = """{"eventos":[{"evento":1,"texto":"Inicio","de_paulo":true}]}""",
+                    )
+                )
+                ponte.injetar(
+                    QuadroRpc.ConversaStreaming(
+                        "banc-1",
+                        "conv-1",
+                        mandatarioGeracao = 2L,
+                        op = OpStreaming.DELTA,
+                        eventoJson = """{"evento":2,"texto":"Resposta","de_paulo":false}""",
+                    )
+                )
+                ponte.injetar(
+                    QuadroRpc.ConversaStreaming(
+                        "banc-1",
+                        "conv-1",
+                        mandatarioGeracao = 3L,
+                        op = OpStreaming.ATRASOU,
+                        eventoJson = "{}",
+                    )
+                )
+                delay(100)
+                assertEquals(2, repo.eventos.value.size)
+                assertTrue(
+                    ponte.enviadas.any {
+                        it is QuadroRpc.ConversaAssinar &&
+                            it.conversaUuid == "conv-1" &&
+                            it.ultimoEvento == null
+                    }
+                )
+
+                // Segurança local: path traversal e cofre.db nunca chegam na rede
+                for (invalido in listOf("..", "../cofre.db", "/etc/passwd", "artefatos/../x", "cofre.db")) {
+                    assertTrue(repo.listarPasta(invalido).isEmpty())
+                    assertNull(repo.abrirArquivo(invalido))
+                }
+                assertTrue(ponte.enviadas.none { it is QuadroRpc.ConversaExplorarReq })
+                assertTrue(ponte.enviadas.none { it is QuadroRpc.ConversaArquivoAbrirReq })
+
+                // Cancelamento P0 preserva progresso e notifica transporte
+                val carga = launch(start = CoroutineStart.UNDISPATCHED) { repo.baixar("relatorio.pdf") }
+                delay(50)
+                repo.cancelarTransferencia()
+                carga.join()
+                val estadoCarga = repo.transferencia.value!!
+                assertTrue(estadoCarga.cancelada)
+                assertEquals(0.35f, estadoCarga.progresso, 0.001f)
+                assertTrue(ponte.cancelarP0Chamado)
+            } finally {
+                repo.encerrar()
+                escopo.cancel()
+            }
+        }
+}

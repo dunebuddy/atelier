@@ -9,6 +9,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -23,6 +24,7 @@ fun PareamentoScreen(entrar: () -> Unit) {
     var codigo by rememberSaveable { mutableStateOf("") }
     Column(
         Modifier.fillMaxSize()
+            .testTag("tela_pareamento")
             .background(cores.frame)
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 30.dp, vertical = 36.dp),
@@ -42,28 +44,36 @@ fun PareamentoScreen(entrar: () -> Unit) {
             color = cores.textSecondary,
             textAlign = TextAlign.Center,
         )
-        Spacer(Modifier.height(68.dp))
+        Spacer(Modifier.height(48.dp))
         Spacer(Modifier.weight(1f))
         Button(
             { etapa = "qr" },
             Modifier.fillMaxWidth().heightIn(min = 56.dp),
             shape = formas.medium,
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         ) {
             Icon(Icons.Outlined.QrCodeScanner, null)
             Spacer(Modifier.width(12.dp))
-            Text("Ler QR Code")
+            Text("Ler QR Code", textAlign = TextAlign.Center)
         }
         Spacer(Modifier.height(12.dp))
         OutlinedButton(
             { etapa = "manual" },
             Modifier.fillMaxWidth().heightIn(min = 54.dp),
             shape = formas.medium,
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         ) {
-            Text("Usar código manual", color = cores.textPrimary)
+            Text("Usar código manual", color = cores.textPrimary, textAlign = TextAlign.Center)
         }
         if (BuildConfig.DEBUG) {
             Spacer(Modifier.height(16.dp))
-            TextButton(entrar) { Text("Explorar prévia interativa", color = cores.textSecondary) }
+            TextButton(entrar, Modifier.testTag("btn_previa_interativa")) {
+                Text(
+                    "Explorar prévia interativa",
+                    color = cores.textSecondary,
+                    textAlign = TextAlign.Center,
+                )
+            }
         }
     }
     when (etapa) {

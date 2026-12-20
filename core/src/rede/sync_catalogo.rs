@@ -25,10 +25,10 @@ use super::catalogo::{CatalogoDono, ConflitoBancadaRegistro, PreferenciaGlobalSy
 use super::chaveiro::AnelChavesRede;
 use super::cripto::{ChaveSimetrica, abrir_envelope_chave};
 use super::log_dispositivos::{
-    EventoLogDispositivos, PayloadArbitrarRaiz, ResultadoMescla, TipoEventoLog, mesclar_cadeias,
-    reconstruir_estado,
+    EstadoConfianca, EventoLogDispositivos, PREFIXO_ESCOPO_CANAL, PayloadArbitrarRaiz,
+    ResultadoMescla, TipoEventoLog, mesclar_cadeias, reconstruir_estado,
 };
-use super::protocolo_p1::{BancadaCatalogoSync, PayloadCatalogoSync};
+use super::protocolo_p1::{BancadaCatalogoSync, CanalCatalogoSync, PayloadCatalogoSync};
 use super::tipos::{
     AtestadoVigencia, EnvelopeChave, ErroRede, EstadoDispositivo, PapelDispositivo, ResRede,
     TipoChave,
@@ -132,7 +132,9 @@ pub fn escolher_chave_catalogo_envio(
 /// - **Envelopes:** filtra estritamente para `destino_x25519_pub` e dentro dos hashes vigentes no
 ///   log assinado; **NUNCA** envia `TipoChave::CofreSync` para `Companion` ou `Librarian`, e para
 ///   `Companion` envia apenas `TipoChave::Bancada` cujo `escopo_id` esteja em `bancadas_autorizadas`;
-/// - **Bancadas:** inclui `catalogo_bancadas` (filtrando para `Companion` apenas bancadas autorizadas).
+/// - **Bancadas:** inclui `catalogo_bancadas` (filtrando para `Companion` apenas bancadas autorizadas);
+/// - **Canais (`K_canal`):** `suporta_sync_chat = true` sempre; `canais` (versão do log assinado)
+///   e envelopes `TipoChave::Canal` (validados contra o log) **somente** para `Par`.
 pub fn montar_payload_catalogo_sync(
     catalogo: &CatalogoDono,
     ultimo_seq_log: i64,
@@ -184,9 +186,38 @@ pub fn montar_payload_catalogo_sync(
             {
                 return false;
             }
-            envelope_permitido_para_papel(env, papel_destinatario, bancadas_autorizadas)
+            if !envelope_permitido_para_papel(env, papel_destinatario, bancadas_autorizadas) {
+                return false;
+            }
+            // `K_canal`: só envelopes estritamente válidos contra o log assinado.
+            !eh_envelope_de_canal(env)
+                || validar_envelope_canal(env, &estado_atual, &identidade.r_pub).is_ok()
         })
         .collect();
+
+    // Canais (`K_canal_vN`) vão EXCLUSIVAMENTE para `Par`. A versão vem sempre do log assinado;
+    // `catalogo_canais` só contribui com `atualizado_em`.
+    let canais: Vec<CanalCatalogoSync> = if papel_destinatario == PapelDispositivo::Par {
+        let linhas: BTreeMap<String, i64> = catalogo
+            .listar_canais_catalogo()?
+            .into_iter()
+            .map(|c| (c.canal_uuid, c.atualizado_em))
+            .collect();
+        estado_atual
+            .chave_versao_vigente
+            .iter()
+            .filter_map(|(escopo, &versao)| {
+                let uuid = escopo.strip_prefix(PREFIXO_ESCOPO_CANAL)?;
+                (!uuid.is_empty() && versao > 0).then(|| CanalCatalogoSync {
+                    canal_uuid: uuid.to_string(),
+                    chave_versao_vigente: versao,
+                    atualizado_em: linhas.get(uuid).copied().unwrap_or(0),
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let bancadas: Vec<BancadaCatalogoSync> = catalogo
         .obter_ou_listar_bancadas_sync()?
@@ -217,6 +248,8 @@ pub fn montar_payload_catalogo_sync(
         preferencias,
         meus_enderecos: Vec::new(),
         minhas_bancadas_ativas: Vec::new(),
+        suporta_sync_chat: true,
+        canais,
     };
 
     Ok((payload, seq_max_log))
@@ -302,6 +335,9 @@ pub fn preparar_chaves_payload_catalogo_sync(
                 env.escopo_id, env.chave_versao
             )));
         }
+        if eh_envelope_de_canal(env) {
+            validar_envelope_canal(env, &estado_futuro, &identidade.r_pub)?;
+        }
     }
 
     let mut abertos_para_nos: Vec<(&EnvelopeChave, [u8; 32])> = Vec::new();
@@ -313,6 +349,11 @@ pub fn preparar_chaves_payload_catalogo_sync(
             return Err(ErroRede::NaoAutorizado(
                 "envelope CofreSync rejeitado: dispositivo local não está autorizado como 'par'"
                     .into(),
+            ));
+        }
+        if env.tipo_chave == TipoChave::Canal && papel_local != Some(PapelDispositivo::Par) {
+            return Err(ErroRede::NaoAutorizado(
+                "envelope Canal rejeitado: dispositivo local não está autorizado como 'par'".into(),
             ));
         }
         let chave = abrir_envelope_chave(&anel.device_x25519_priv, env)?;
@@ -523,6 +564,9 @@ pub fn aplicar_payload_catalogo_sync(
                 env.escopo_id, env.chave_versao
             )));
         }
+        if eh_envelope_de_canal(env) {
+            validar_envelope_canal(env, &estado_depois, &identidade.r_pub)?;
+        }
     }
 
     // Abre primeiro em memória para não deixar o `anel` em estado parcial em caso de erro.
@@ -535,6 +579,11 @@ pub fn aplicar_payload_catalogo_sync(
             return Err(ErroRede::NaoAutorizado(
                 "envelope CofreSync rejeitado: dispositivo local não está autorizado como 'par'"
                     .into(),
+            ));
+        }
+        if env.tipo_chave == TipoChave::Canal && papel_local != Some(PapelDispositivo::Par) {
+            return Err(ErroRede::NaoAutorizado(
+                "envelope Canal rejeitado: dispositivo local não está autorizado como 'par'".into(),
             ));
         }
         let chave = abrir_envelope_chave(&anel.device_x25519_priv, env)?;
@@ -554,6 +603,24 @@ pub fn aplicar_payload_catalogo_sync(
             &payload.envelopes,
             &estado_depois.hashes_envelopes_vigentes,
         )?;
+    }
+
+    // 4b. `catalogo_canais` (somente em `Par`): a versão vigente vem do log assinado; do payload
+    //     aproveita-se apenas `atualizado_em` de canais que o log já autoriza.
+    if papel_local == Some(PapelDispositivo::Par) {
+        for c in &payload.canais {
+            let escopo = format!("{PREFIXO_ESCOPO_CANAL}{}", c.canal_uuid);
+            if let Some(&versao) = estado_depois.chave_versao_vigente.get(&escopo)
+                && !c.canal_uuid.trim().is_empty()
+            {
+                catalogo.salvar_canal_catalogo(&CanalCatalogoSync {
+                    canal_uuid: c.canal_uuid.clone(),
+                    chave_versao_vigente: versao,
+                    atualizado_em: c.atualizado_em,
+                })?;
+            }
+        }
+        catalogo.sincronizar_canais_com_estado(&estado_depois, agora_unix)?;
     }
 
     // 5. Atualiza `@nick` via LWW determinístico.
@@ -736,6 +803,63 @@ fn envelope_permitido_para_papel(
         TipoChave::CofreSync => papel == PapelDispositivo::Par,
         TipoChave::Canal => papel == PapelDispositivo::Par,
     }
+}
+
+fn eh_envelope_de_canal(env: &EnvelopeChave) -> bool {
+    env.tipo_chave == TipoChave::Canal || env.escopo_id.starts_with(PREFIXO_ESCOPO_CANAL)
+}
+
+/// Validação estrita de um envelope `K_canal` contra o log assinado: tipo `Canal` ⇔ escopo
+/// `"canal:<uuid>"`, versão entre `1` e a vigente do log, destinatário `R_pub` ou `Par`.
+pub fn validar_envelope_canal(
+    env: &EnvelopeChave,
+    estado: &EstadoConfianca,
+    r_pub: &[u8; 32],
+) -> ResRede<()> {
+    let rotulo = || format!("envelope '{}' v{}", env.escopo_id, env.chave_versao);
+    if env.tipo_chave != TipoChave::Canal {
+        return Err(ErroRede::NaoAutorizado(format!(
+            "{} rejeitado: escopo de canal exige tipo de chave 'canal'",
+            rotulo()
+        )));
+    }
+    let uuid = env
+        .escopo_id
+        .strip_prefix(PREFIXO_ESCOPO_CANAL)
+        .ok_or_else(|| {
+            ErroRede::FormatoInvalido(format!(
+                "{} rejeitado: escopo de canal deve ser 'canal:<uuid>'",
+                rotulo()
+            ))
+        })?;
+    if uuid.trim().is_empty() || uuid.contains(':') {
+        return Err(ErroRede::FormatoInvalido(format!(
+            "{} rejeitado: identificador de canal inválido",
+            rotulo()
+        )));
+    }
+    let vigente = estado
+        .chave_versao_vigente
+        .get(&env.escopo_id)
+        .copied()
+        .unwrap_or(0);
+    if env.chave_versao == 0 || env.chave_versao > vigente {
+        return Err(ErroRede::AssinaturaInvalida(format!(
+            "{} rejeitado: versão fora da autoridade do log (vigente = {vigente})",
+            rotulo()
+        )));
+    }
+    let destino_ok = env.destinatario_pub == *r_pub
+        || estado.dispositivos.values().any(|r| {
+            r.papel == PapelDispositivo::Par && r.x25519_pub == env.destinatario_pub
+        });
+    if !destino_ok {
+        return Err(ErroRede::NaoAutorizado(format!(
+            "{} rejeitado: destinatário não é R_pub nem 'par'",
+            rotulo()
+        )));
+    }
+    Ok(())
 }
 
 fn reconstruir_cadeia_remota(

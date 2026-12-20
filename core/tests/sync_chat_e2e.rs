@@ -549,24 +549,43 @@ async fn e2e_1_sync_p1_passividade_chat_chamar_notificar_e_quarentena() {
         for segredo in [texto_a_geral.as_bytes(), op.op_id.as_bytes(), b"mensagens", dev_a.device_id.as_bytes()] {
             assert!(!contem(&quadro.envelope_cifrado, segredo), "o envelope não pode vazar {:?}", String::from_utf8_lossy(segredo));
         }
-        let aberta = abrir_e_validar_op_chat(CANAL_GERAL_UUID, &pub_a, &quadro, &anel_b, &estado_b, &dono_id, agora_i64()).unwrap();
+        let aberta = abrir_e_validar_op_chat(CANAL_GERAL_UUID, &pub_a, &quadro, &anel_b, &estado_b, &dono_id, &dev_b.device_id, agora_i64()).unwrap();
         assert!(aberta.op.payload_json.contains(&texto_a_geral));
         assert!(!aberta.sinal_atencao, "uma fala comum não pede atenção");
         assert_eq!(aberta.op.autor.id, dono_id, "o autor humano vai como o dono da rede, não como o device");
         // AAD: o mesmo envelope não vale em outro canal
-        assert!(abrir_e_validar_op_chat(&canal_custom_uuid, &pub_a, &quadro, &anel_b, &estado_b, &dono_id, agora_i64()).is_err());
+        assert!(abrir_e_validar_op_chat(&canal_custom_uuid, &pub_a, &quadro, &anel_b, &estado_b, &dono_id, &dev_b.device_id, agora_i64()).is_err());
         // adulterações
         let mut ruim = quadro.clone();
         *ruim.envelope_cifrado.last_mut().unwrap() ^= 0x01;
-        assert!(abrir_e_validar_op_chat(CANAL_GERAL_UUID, &pub_a, &ruim, &anel_b, &estado_b, &dono_id, agora_i64()).is_err());
+        assert!(abrir_e_validar_op_chat(CANAL_GERAL_UUID, &pub_a, &ruim, &anel_b, &estado_b, &dono_id, &dev_b.device_id, agora_i64()).is_err());
         let mut ruim = quadro.clone();
         ruim.op_id = hmac_op_id(k_geral, "outra-op");
-        assert!(abrir_e_validar_op_chat(CANAL_GERAL_UUID, &pub_a, &ruim, &anel_b, &estado_b, &dono_id, agora_i64()).is_err());
+        assert!(abrir_e_validar_op_chat(CANAL_GERAL_UUID, &pub_a, &ruim, &anel_b, &estado_b, &dono_id, &dev_b.device_id, agora_i64()).is_err());
         let mut ruim = quadro.clone();
         ruim.assinatura_ed25519[0] ^= 0x01;
-        assert!(abrir_e_validar_op_chat(CANAL_GERAL_UUID, &pub_a, &ruim, &anel_b, &estado_b, &dono_id, agora_i64()).is_err());
+        assert!(abrir_e_validar_op_chat(CANAL_GERAL_UUID, &pub_a, &ruim, &anel_b, &estado_b, &dono_id, &dev_b.device_id, agora_i64()).is_err());
         // quem assina precisa ser o remetente do quadro
-        assert!(abrir_e_validar_op_chat(CANAL_GERAL_UUID, &pub_b, &quadro, &anel_b, &estado_b, &dono_id, agora_i64()).is_err());
+        assert!(abrir_e_validar_op_chat(CANAL_GERAL_UUID, &pub_b, &quadro, &anel_b, &estado_b, &dono_id, &dev_b.device_id, agora_i64()).is_err());
+        // Opus G2: op forjada com `op.device_id == local_device_id` assinada por outro Par é rejeitada imediatamente
+        let mut op_spoof = op.clone();
+        op_spoof.device_id = dev_b.device_id.clone();
+        let (_, quadro_spoof) = selar_op_chat(&op_spoof, &dono_id, &dev_a.device_id, &anel_a, &sk_a).unwrap();
+        let err_spoof = abrir_e_validar_op_chat(
+            CANAL_GERAL_UUID,
+            &pub_a,
+            &quadro_spoof,
+            &anel_b,
+            &estado_b,
+            &dono_id,
+            &dev_b.device_id,
+            agora_i64(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_spoof, atelier_core::rede::tipos::ErroRede::NaoAutorizado(_)),
+            "op forjada com device_id local deveria ser NaoAutorizado, veio: {err_spoof:?}"
+        );
         // o pedido de ajuda sai com o aviso de atenção autenticado
         let op_ajuda = a
             .ler(|c| chat_sync::listar_ops_canal_desde(c, &canal_custom_uuid, 0, 1000).unwrap())
@@ -575,7 +594,7 @@ async fn e2e_1_sync_p1_passividade_chat_chamar_notificar_e_quarentena() {
             .expect("op do pedido de ajuda");
         let (_, q_ajuda) = selar_op_chat(&op_ajuda, &dono_id, &dev_a.device_id, &anel_a, &sk_a).unwrap();
         let aberta_ajuda =
-            abrir_e_validar_op_chat(&canal_custom_uuid, &pub_a, &q_ajuda, &anel_b, &estado_b, &dono_id, agora_i64()).unwrap();
+            abrir_e_validar_op_chat(&canal_custom_uuid, &pub_a, &q_ajuda, &anel_b, &estado_b, &dono_id, &dev_b.device_id, agora_i64()).unwrap();
         assert!(aberta_ajuda.sinal_atencao);
     }
 
@@ -799,6 +818,118 @@ async fn e2e_1_sync_p1_passividade_chat_chamar_notificar_e_quarentena() {
     .await;
     assert_eq!((rep["ok"].clone(), rep["duplicata"].clone()), (json!(true), json!(true)), "duplicata sem reexecutar: {rep}");
     assert_eq!(contar_requests(&resp.request_uuid).0, 1, "continua uma reserva só");
+
+    // Opus M2 (1): `nao_encontrado` transitório (mensagem ainda não chegou) não grava reserva e permite retry com o mesmo request_uuid
+    let req_retry = Uuid::new_v4().to_string();
+    let msg_ainda_nao_chegou = Uuid::new_v4().to_string();
+    let r_miss = chamar_na_mao(
+        &mut a,
+        &pub_b,
+        chat_chamar(&req_retry, &canal_geral_uuid, &msg_ainda_nao_chegou, &chamado_uuid, &agente_b_uuid, &bancada_id, &conv_uuid, 1),
+        &req_retry,
+    )
+    .await;
+    assert_eq!((r_miss["ok"].clone(), r_miss["codigo"].clone()), (json!(false), json!("nao_encontrado")), "{r_miss}");
+    assert_eq!(contar_requests(&req_retry).0, 0, "nao_encontrado transitório não deve queimar a reserva");
+    // Agora o mesmo request_uuid chega com a mensagem existente e deve concluir com sucesso!
+    let r_retry_ok = chamar_na_mao(
+        &mut a,
+        &pub_b,
+        chat_chamar(&req_retry, &canal_geral_uuid, &mensagem_uuid, &chamado_uuid, &agente_b_uuid, &bancada_id, &conv_uuid, 1),
+        &req_retry,
+    )
+    .await;
+    assert_eq!((r_retry_ok["ok"].clone(), r_retry_ok["duplicata"].clone()), (json!(true), json!(false)), "{r_retry_ok}");
+    assert_eq!(contar_requests(&req_retry), (1, "chat_chamar".to_string(), "concluido".to_string()));
+
+    // Opus M2 (2): reserva já existente em estado `pendente` devolve `ok: false, codigo: "em_andamento", duplicata: true`
+    let req_pend = Uuid::new_v4().to_string();
+    {
+        let conn_b = b.abrir_banco(&caminho_b);
+        assert_eq!(
+            db::reservar_rpc_request(&conn_b, &req_pend, &conv_uuid, 1, &dev_a.device_id, atelier_core::rede::sync_chat::ACAO_CHAT_CHAMAR).unwrap(),
+            db::ReservaRpcRequest::Reservado
+        );
+    }
+    let r_pend = chamar_na_mao(
+        &mut a,
+        &pub_b,
+        chat_chamar(&req_pend, &canal_geral_uuid, &mensagem_uuid, &chamado_uuid, &agente_b_uuid, &bancada_id, &conv_uuid, 1),
+        &req_pend,
+    )
+    .await;
+    assert_eq!(
+        (r_pend["ok"].clone(), r_pend["codigo"].clone(), r_pend["duplicata"].clone()),
+        (json!(false), json!("em_andamento"), json!(true)),
+        "reserva pendente nunca pode responder ok:true: {r_pend}"
+    );
+
+    // Carbon GRAVE 3: `chat.chamar` para agente `situacao: "remota"` sem a bancada clonada no remetente A
+    {
+        let (banc_b_only, bid_b_only) = criar_bancada_com_item(b.tmp.path(), "SoNoB", "so-no-b");
+        {
+            let mut cfg_b = b.cfg.write().unwrap();
+            cfg_b.bancadas.push(banc_b_only.clone());
+            bancada::salvar_em(&b.tmp.path().join("config.toml"), &cfg_b).unwrap();
+        }
+        // Publica a bancada a partir de B, mantendo Selective Sync em A sem essa bancada local
+        b.gerente.publicar_bancada_local(&banc_b_only.caminho).unwrap();
+        let (conv_rem_id, conv_rem_uuid, criada_rem) = {
+            let conn_b = b.abrir_banco(&banc_b_only.caminho);
+            let cid = conv_banco::criar(&conn_b, None, "fantasma", Some(&banc_b_only.caminho), "Conversa remota de B", &json!({})).unwrap();
+            let cu = conv_banco::uuid_da_conversa(&conn_b, cid).unwrap();
+            let cr: String = conn_b.query_row("SELECT criada_em FROM conversas WHERE id = ?", [cid], |r| r.get(0)).unwrap();
+            (cid, cu, cr)
+        };
+        let ag_rem_uuid = b.escrever(|c| {
+            let ag = chat_banco::conhecer(c, &banc_b_only.caminho, conv_rem_id, &criada_rem, "Remoto B", "fantasma")?;
+            chat_banco::entrar(c, 1, ag.id)?;
+            Ok(c.query_row("SELECT uuid FROM agentes WHERE id = ?", [ag.id], |r| r.get::<_, String>(0))?)
+        });
+        aguardar_ate(
+            Duration::from_secs(15),
+            || a.ler(|c| c.query_row("SELECT COUNT(*) FROM agentes WHERE uuid = ?", [&ag_rem_uuid], |r| r.get::<_, i64>(0)).unwrap()) == 1,
+            "o agente remoto de B chega ao diretório de A",
+        )
+        .await;
+        // Garante que a bancada `SoNoB` NÃO está clonada em A
+        {
+            let mut cfg_a = a.cfg.write().unwrap();
+            cfg_a.bancadas.retain(|x| x.nome != "SoNoB");
+            bancada::salvar_em(&a.tmp.path().join("config.toml"), &cfg_a).unwrap();
+        }
+        let texto_rem = format!("chamando agente remoto sem bancada em A {}", Uuid::new_v4());
+        let chamado_rem_uuid = Uuid::new_v4().to_string();
+        a.escrever(|c| {
+            let ag_id: i64 = c.query_row("SELECT id FROM agentes WHERE uuid = ?", [&ag_rem_uuid], |r| r.get(0))?;
+            let m = chat_banco::dizer(c, 1, "fala", None, &texto_rem)?;
+            c.execute(
+                "INSERT INTO chamados (uuid, mensagem, agente, estado, licenca, licenca_teto, origem_remota, executor_device_id, executor_geracao)
+                 VALUES (?, ?, ?, 'fila', 'pede', 'pede', 0, ?, 0)",
+                params![chamado_rem_uuid, m, ag_id, dev_b.device_id],
+            )?;
+            Ok(())
+        });
+        let msg_rem_uuid = uuid_da_mensagem(&a, &texto_rem);
+        let resp_rem = a
+            .gerente
+            .enviar_rpc_chat_chamar(PedidoChamadoRemoto {
+                canal_uuid: canal_geral_uuid.clone(),
+                mensagem_uuid: msg_rem_uuid,
+                chamado_uuid: chamado_rem_uuid,
+                agente_uuid: ag_rem_uuid,
+                bancada_id: bid_b_only,
+                conversa_uuid: conv_rem_uuid,
+                executor_device_id: dev_b.device_id.clone(),
+                licenca: LicencaRemota::Pede,
+            })
+            .await
+            .unwrap();
+        assert!(
+            resp_rem.ok,
+            "chat.chamar para agente remoto sem bancada local em A deve funcionar usando executor_geracao do chamado: {resp_rem:?}"
+        );
+    }
 
     // kill-switch de B
     b.gerente

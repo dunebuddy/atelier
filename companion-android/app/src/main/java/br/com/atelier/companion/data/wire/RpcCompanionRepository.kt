@@ -58,6 +58,7 @@ class RpcCompanionRepository(
     private val deviceId: String,
     private val appVersao: String = "0.1.0",
     temaInicial: Tema = Tema.ESCURO,
+    temaDesktopInicial: Tema? = null,
     cursorInicial: Long = 0L,
     private val timeoutMs: Long = 15_000L,
     private val gerarUuid: () -> String = { UUID.randomUUID().toString() },
@@ -65,6 +66,7 @@ class RpcCompanionRepository(
 ) : CompanionRepository {
 
     override val tema = MutableStateFlow(temaInicial)
+    override val temaDesktop = MutableStateFlow(temaDesktopInicial)
     override val conexao = MutableStateFlow<EstadoConexao?>(null)
     override val conversas = MutableStateFlow<List<ConversaResumo>>(emptyList())
     override val eventos = MutableStateFlow<List<EventoConversa>>(emptyList())
@@ -156,6 +158,8 @@ class RpcCompanionRepository(
             conexao.update { it?.copy(reconectando = false) }
             return false
         }
+
+        Tema.nativoPorSlug(respHello.temaAtivo)?.let { temaDesktop.value = it }
 
         conexao.value =
             EstadoConexao(

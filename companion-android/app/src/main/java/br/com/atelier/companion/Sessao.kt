@@ -22,16 +22,19 @@ import kotlinx.coroutines.launch
 
 class Sessao(private val app: Application) : AndroidViewModel(app) {
     private val preferencias = app.getSharedPreferences("aparencia", 0)
+    private val plataforma = PreferenciasPlataforma(app)
     val repo: CompanionRepository =
         PreviewCompanionRepository(
-                Tema.entries.find { it.name == preferencias.getString("tema", null) }
+                // Slug novo; o legado guardava o nome do enum (ESCURO/CLARO/SISTEMA).
+                Tema.dePorSlug(plataforma.temaSlug)
+                    ?: Tema.entries.find { it.name == preferencias.getString("tema", null) }
                     ?: Tema.ESCURO,
+                Tema.nativoPorSlug(plataforma.temaDesktopSlug),
                 app.assets.open("despesas.png").use { it.readBytes().toList() },
             )
             .also { previa -> viewModelScope.launch { previa.observarValidade() } }
 
     private val notificacoes = AtelierNotificacoes(app)
-    private val plataforma = PreferenciasPlataforma(app)
     private val cursor = CursorAlertasStore(app)
 
     /** Espelha o interruptor "Alertas em segundo plano", inclusive quando a notificação para o serviço. */
@@ -65,6 +68,9 @@ class Sessao(private val app: Application) : AndroidViewModel(app) {
             runCatching { AtelierConexaoService.iniciar(app) }
         }
         viewModelScope.launch {
+            repo.temaDesktop.collect { it?.let { t -> plataforma.temaDesktopSlug = t.slug } }
+        }
+        viewModelScope.launch {
             repo.pendencias.collect { lista ->
                 sincronizador.sincronizar(
                     lista.map(::alertaDe),
@@ -85,7 +91,7 @@ class Sessao(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun escolherTema(tema: Tema) {
-        preferencias.edit().putString("tema", tema.name).apply()
+        plataforma.temaSlug = tema.slug
         executar { mudarTema(tema) }
     }
 

@@ -18,6 +18,7 @@ import br.com.atelier.companion.data.wire.TarefaOrquestradorWire
 import br.com.atelier.companion.data.wire.TrechoDiffWire
 import br.com.atelier.companion.model.CapacidadesConversa
 import br.com.atelier.companion.model.CartaoPermissao
+import br.com.atelier.companion.model.Tema
 import br.com.atelier.companion.model.TipoPendencia
 import br.com.atelier.companion.platform.network.PonteTransporte
 import br.com.atelier.companion.platform.network.RotaRede
@@ -677,6 +678,56 @@ class WireCodecTest {
             } finally {
                 repo.encerrar()
                 escopo.cancel()
+            }
+        }
+
+    @Test
+    fun `companion_hello_resp le tema_ativo e tolera ausencia, vazio e null`() {
+        fun resp(extra: String) =
+            CodecQuadrosRpc.desserializar(
+                """{"tipo":"companion_hello_resp","ok":true,"mandatario_device_id":"d","mandatario_nome":"A",
+                    "rota":"LAN","vigencia_ate":1$extra}"""
+            ) as QuadroRpc.CompanionHelloResp
+        assertEquals("nord", resp(""","tema_ativo":"nord"""").temaAtivo)
+        assertNull(resp("").temaAtivo)
+        assertNull(resp(""","tema_ativo":""""").temaAtivo)
+        assertNull(resp(""","tema_ativo":null""").temaAtivo)
+        assertEquals("tema-novo", resp(""","tema_ativo":"tema-novo"""").temaAtivo)
+
+        val ida = QuadroRpc.CompanionHelloResp(true, "d", "A", "LAN", 1L, temaAtivo = "dracula")
+        val volta = CodecQuadrosRpc.desserializar(CodecQuadrosRpc.serializar(ida))
+        assertEquals("dracula", (volta as QuadroRpc.CompanionHelloResp).temaAtivo)
+    }
+
+    @Test
+    fun `hello com tema_ativo valido atualiza temaDesktop e invalido preserva o anterior`() =
+        runBlocking {
+            for ((enviado, esperado) in
+                listOf("catppuccin-mocha" to Tema.CATPPUCCIN_MOCHA, "xyz" to null, null to null)) {
+                val escopo = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                val ponte = PonteFake()
+                ponte.manipuladorEnvio = { quadro, fake ->
+                    if (quadro is QuadroRpc.CompanionHello)
+                        fake.injetar(
+                            QuadroRpc.CompanionHelloResp(
+                                ok = true,
+                                mandatarioDeviceId = "dev-arch",
+                                mandatarioNome = "Arch",
+                                rota = "LAN",
+                                vigenciaAte = 1_900_000_000L,
+                                temaAtivo = enviado,
+                            )
+                        )
+                }
+                val repo = criarRepo(ponte, escopo)
+                try {
+                    assertNull(repo.temaDesktop.value)
+                    assertTrue(repo.conectar(RotaRede.LAN))
+                    assertEquals(esperado, repo.temaDesktop.value)
+                } finally {
+                    repo.encerrar()
+                    escopo.cancel()
+                }
             }
         }
 }

@@ -6,9 +6,10 @@ import androidx.compose.runtime.*
 import br.com.atelier.companion.model.Tema
 
 @Composable
-fun AtelierTheme(tema: Tema, conteudo: @Composable () -> Unit) {
-    val escuro = tema == Tema.ESCURO || (tema == Tema.SISTEMA && isSystemInDarkTheme())
-    val c = remember(escuro) { AtelierColors(escuro) }
+fun AtelierTheme(tema: Tema, temaDesktop: Tema? = null, conteudo: @Composable () -> Unit) {
+    val efetivo = tema.resolver(temaDesktop, isSystemInDarkTheme())
+    val escuro = efetivo.baseEscura
+    val c = remember(efetivo) { AtelierColors(PaletasAtelier.de(efetivo)) }
     val base = if (escuro) darkColorScheme() else lightColorScheme()
     val esquema =
         base.copy(

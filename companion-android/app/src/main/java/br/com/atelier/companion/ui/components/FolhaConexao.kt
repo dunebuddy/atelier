@@ -4,6 +4,9 @@ import android.Manifest
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
@@ -11,6 +14,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -28,6 +34,7 @@ import java.time.format.DateTimeFormatter
 @Composable
 fun FolhaConexao(sessao: Sessao, estado: EstadoConexao, fechar: () -> Unit) {
     val tema by sessao.repo.tema.collectAsState()
+    val temaDesktop by sessao.repo.temaDesktop.collectAsState()
     val pc = estado.mandatario
     val alertas by sessao.alertasAtivos.collectAsState()
     var aviso by remember { mutableStateOf<String?>(null) }
@@ -120,68 +127,162 @@ fun FolhaConexao(sessao: Sessao, estado: EstadoConexao, fechar: () -> Unit) {
             aviso?.let { Text(it, style = tipos.labelMedium, color = cores.sobreErro) }
             HorizontalDivider()
             Secao("Aparência")
-            if (fonteGrande) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Tema.entries.forEach { opcao ->
-                        val ativo = tema == opcao
-                        OutlinedButton(
-                            onClick = { sessao.escolherTema(opcao) },
-                            modifier =
-                                Modifier.fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .testTag("tema_${opcao.name.lowercase()}")
-                                    .semantics { contentDescription = "Tema ${opcao.titulo}" },
-                            shape = formas.medium,
-                            colors =
-                                ButtonDefaults.outlinedButtonColors(
-                                    containerColor =
-                                        if (ativo) cores.primary else cores.surfaceInset,
-                                    contentColor =
-                                        if (ativo) cores.onPrimary else cores.textPrimary,
-                                ),
-                            border =
-                                BorderStroke(
-                                    1.dp,
-                                    if (ativo) cores.primary else cores.outlineStrong,
-                                ),
-                        ) {
-                            Text(opcao.titulo)
-                        }
-                    }
-                }
-            } else {
-                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                    Tema.entries.forEachIndexed { i, opcao ->
-                        SegmentedButton(
-                            tema == opcao,
-                            { sessao.escolherTema(opcao) },
-                            shape = SegmentedButtonDefaults.itemShape(i, 3),
-                            modifier =
-                                Modifier.testTag("tema_${opcao.name.lowercase()}").semantics {
-                                    contentDescription = "Tema ${opcao.titulo}"
-                                },
-                            colors =
-                                SegmentedButtonDefaults.colors(
-                                    activeContainerColor = cores.primary,
-                                    activeContentColor = cores.onPrimary,
-                                    activeBorderColor = cores.primary,
-                                    inactiveContainerColor = cores.surfaceInset,
-                                    inactiveContentColor = cores.textPrimary,
-                                    inactiveBorderColor = cores.outlineStrong,
-                                ),
-                            icon = {},
-                        ) {
-                            Text(opcao.titulo, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                }
-            }
+            SeletorTema(tema, temaDesktop, fonteGrande) { sessao.escolherTema(it) }
             Spacer(Modifier.height(22.dp))
             Text(
                 "O PC executa as ações. Neste celular, você acompanha as conversas, responde aos agentes e abre arquivos sob demanda.",
                 style = tipos.bodyMedium,
                 color = cores.textSecondary,
             )
+        }
+    }
+}
+
+/** Aparência: modos automáticos no topo e os 13 temas nativos em grade (1 coluna com fonte grande). */
+@Composable
+private fun SeletorTema(
+    atual: Tema,
+    temaDesktop: Tema?,
+    fonteGrande: Boolean,
+    escolher: (Tema) -> Unit,
+) {
+    val colunas = if (fonteGrande) 1 else 2
+    Column(Modifier.testTag("seletor_tema"), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("Automático", style = tipos.labelLarge, color = cores.textSecondary)
+        GradeTemas(
+            listOf(Tema.DESKTOP, Tema.SISTEMA),
+            colunas,
+            atual,
+            temaDesktop,
+            escolher,
+        )
+        Text(
+            "Escuros (${Tema.escuros.size})",
+            style = tipos.labelLarge,
+            color = cores.textSecondary,
+        )
+        GradeTemas(Tema.escuros, colunas, atual, temaDesktop, escolher)
+        Text(
+            "Claros (${Tema.claros.size})",
+            style = tipos.labelLarge,
+            color = cores.textSecondary,
+        )
+        GradeTemas(Tema.claros, colunas, atual, temaDesktop, escolher)
+    }
+}
+
+@Composable
+private fun GradeTemas(
+    temas: List<Tema>,
+    colunas: Int,
+    atual: Tema,
+    temaDesktop: Tema?,
+    escolher: (Tema) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        temas.chunked(colunas).forEach { linha ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                linha.forEach { opcao ->
+                    CartaoTema(
+                        opcao,
+                        atual == opcao,
+                        temaDesktop,
+                        { escolher(opcao) },
+                        Modifier.weight(1f),
+                    )
+                }
+                repeat(colunas - linha.size) { Spacer(Modifier.weight(1f)) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CartaoTema(
+    tema: Tema,
+    ativo: Boolean,
+    temaDesktop: Tema?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    // Amostra: o próprio tema; nos automáticos, o que vale agora (PC) ou o do sistema.
+    val amostra =
+        when {
+            tema.nativo -> tema
+            tema == Tema.DESKTOP -> temaDesktop
+            else -> if (isSystemInDarkTheme()) Tema.ESCURO else Tema.CLARO
+        }
+    val legenda =
+        when (tema) {
+            Tema.DESKTOP -> temaDesktop?.let { "Tema do PC: ${it.titulo}" } ?: "Aguardando o PC"
+            Tema.SISTEMA -> "Claro ou escuro, como o celular"
+            else -> null
+        }
+    val descricao = buildString {
+        append("Tema ${tema.titulo}")
+        legenda?.let { append(". $it") }
+        if (ativo) append(". Selecionado")
+    }
+    val forma = formas.medium
+    Row(
+        modifier
+            .heightIn(min = 52.dp)
+            .clip(forma)
+            .background(if (ativo) cores.surfaceInset else cores.surfaceRaised)
+            .border(if (ativo) 2.dp else 1.dp, if (ativo) cores.primary else cores.outlineStrong, forma)
+            .selectable(ativo, onClick = onClick, role = Role.RadioButton)
+            .testTag("tema_${tema.name.lowercase()}")
+            .semantics { contentDescription = descricao }
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        AmostraCores(amostra)
+        Column(Modifier.weight(1f)) {
+            Text(
+                tema.titulo,
+                style = tipos.bodyMedium,
+                color = cores.textPrimary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            legenda?.let {
+                Text(
+                    it,
+                    style = tipos.labelMedium,
+                    color = cores.textSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (ativo) {
+            Icon(
+                Icons.Outlined.Check,
+                contentDescription = null,
+                tint = cores.primary,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}
+
+/** Mini-amostra de 3 cores: fundo, cartão e acento. Vazia (tracejada) se o tema ainda é desconhecido. */
+@Composable
+private fun AmostraCores(tema: Tema?) {
+    val forma = RoundedCornerShape(8.dp)
+    Row(
+        Modifier.size(width = 42.dp, height = 28.dp)
+            .clip(forma)
+            .border(1.dp, cores.outlineStrong, forma)
+    ) {
+        if (tema == null) {
+            Box(Modifier.weight(1f).fillMaxHeight().background(cores.surfaceInset))
+        } else {
+            val p = PaletasAtelier.de(tema)
+            listOf(p.surface, p.surfaceRaised, p.primary).forEach {
+                Box(Modifier.weight(1f).fillMaxHeight().background(Color(it)))
+            }
         }
     }
 }

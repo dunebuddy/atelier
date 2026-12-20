@@ -10,8 +10,20 @@ class PreferenciasPlataforma(contexto: Context) {
         get() = prefs.getBoolean(CHAVE_ALERTAS, false)
         set(valor) = prefs.edit().putBoolean(CHAVE_ALERTAS, valor).apply()
 
+    /** Slug do tema escolhido (`Tema.slug`); nulo se o usuário nunca escolheu. */
+    var temaSlug: String?
+        get() = prefs.getString(CHAVE_TEMA, null)
+        set(valor) = prefs.edit().putString(CHAVE_TEMA, valor).apply()
+
+    /** Último `tema_ativo` do desktop, para "Seguir desktop" valer antes de reconectar. */
+    var temaDesktopSlug: String?
+        get() = prefs.getString(CHAVE_TEMA_DESKTOP, null)
+        set(valor) = prefs.edit().putString(CHAVE_TEMA_DESKTOP, valor).apply()
+
     companion object {
         const val ARQUIVO = "plataforma"
         private const val CHAVE_ALERTAS = "alertas_segundo_plano"
+        private const val CHAVE_TEMA = "tema_slug"
+        private const val CHAVE_TEMA_DESKTOP = "tema_desktop_slug"
     }
 }

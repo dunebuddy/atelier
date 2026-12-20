@@ -295,6 +295,8 @@ sealed interface QuadroRpc {
         val bancadasAutorizadas: List<String> = emptyList(),
         val servidorUnix: Long = 0L,
         val erro: String? = null,
+        /** Slug do tema ativo no desktop; ausente em servidores antigos. */
+        val temaAtivo: String? = null,
     ) : QuadroRpc {
         override val tipo: String = TIPO
 
@@ -623,6 +625,7 @@ object CodecQuadrosRpc {
                     bancadasAutorizadas = obj.optStringList("bancadas_autorizadas"),
                     servidorUnix = obj.optLong("servidor_unix", 0L),
                     erro = obj.optStringOrNull("erro"),
+                    temaAtivo = obj.optStringOrNull("tema_ativo")?.trim()?.takeIf { it.isNotEmpty() },
                 )
             QuadroRpc.ConversaListarReq.TIPO ->
                 QuadroRpc.ConversaListarReq(
@@ -826,6 +829,7 @@ object CodecQuadrosRpc {
                 obj.put("bancadas_autorizadas", JSONArray(q.bancadasAutorizadas))
                 obj.put("servidor_unix", q.servidorUnix)
                 q.erro?.let { obj.put("erro", it) }
+                q.temaAtivo?.let { obj.put("tema_ativo", it) }
             }
             is QuadroRpc.ConversaListarReq -> {
                 obj.put("request_uuid", q.requestUuid)

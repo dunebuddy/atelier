@@ -42,8 +42,9 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) DestinoPendencia.de(intent)?.let(sessao::abrirDestino)
         setContent {
             val tema by repo.tema.collectAsState()
+            val temaDesktop by repo.temaDesktop.collectAsState()
             val conexao by repo.conexao.collectAsState()
-            AtelierTheme(tema) {
+            AtelierTheme(tema, temaDesktop) {
                 val escuro = cores.escuro
                 SideEffect {
                     WindowCompat.getInsetsController(window, window.decorView).apply {

@@ -5,6 +5,9 @@ import kotlinx.coroutines.flow.StateFlow
 
 interface CompanionRepository {
     val tema: StateFlow<Tema>
+
+    /** Tema nativo ativo no desktop (`tema_ativo`), quando conhecido; vale para [Tema.DESKTOP]. */
+    val temaDesktop: StateFlow<Tema?>
     val conexao: StateFlow<EstadoConexao?>
     val conversas: StateFlow<List<ConversaResumo>>
     val eventos: StateFlow<List<EventoConversa>>

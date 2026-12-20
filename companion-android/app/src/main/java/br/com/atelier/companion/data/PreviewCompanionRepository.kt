@@ -10,11 +10,13 @@ import kotlinx.coroutines.flow.update
 
 class PreviewCompanionRepository(
     temaInicial: Tema = Tema.ESCURO,
+    temaDesktopInicial: Tema? = null,
     imagem: List<Byte>? = null,
     private val agora: () -> Long = { System.currentTimeMillis() / 1000 },
 ) : CompanionRepository {
     private val workspace = WorkspaceDemo(imagem)
     override val tema = MutableStateFlow(temaInicial)
+    override val temaDesktop = MutableStateFlow(temaDesktopInicial)
     override val conexao = MutableStateFlow<EstadoConexao?>(null)
     override val conversas = MutableStateFlow(Cenario.conversas)
     override val eventos = MutableStateFlow(Cenario.eventos)

@@ -158,6 +158,8 @@
 .cv-espera-titulo { font-weight: 550; line-height: 18px; overflow-wrap: anywhere; color: var(--texto); }
 .cv-espera.pronta .cv-espera-titulo, .cv-espera.interrompida .cv-espera-titulo { color: var(--texto-3); font-weight: 400; }
 .cv-espera-det { font-size: 11.5px; line-height: 1.3; color: var(--texto-3); }
+.cv-espera-vigia { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; line-height: 1.3; color: var(--texto-2); }
+.cv-espera-ponto { width: 6px; height: 6px; border-radius: 999px; background: var(--t-green); flex-shrink: 0; }
 .cv-espera-link { flex-shrink: 0; color: var(--texto-3); display: grid; place-items: center; width: 18px; height: 18px; border-radius: 5px; }
 .cv-espera-link:hover { color: var(--texto); background: var(--hover); }
 .cv-espera .marca { display: grid; place-items: center; width: 16px; height: 18px; flex-shrink: 0; color: var(--texto-3); }
@@ -182,3 +184,9 @@
 .orq-chamada button:hover { background: var(--hover); color: var(--texto); }
 .orq-trab-esforco { margin-left: 5px; font-weight: 400; font-size: 11px; color: var(--texto-3); }
 .orq-trab-esforco.aviso, .orq-trab-esforco-det.aviso { color: var(--t-orange); }
+
+/* watchdog: a tarefa que roda sem dar sinal (o relógio âmbar), e o item que a equipe já rodou mais de uma vez */
+.orq-trab-alerta { flex-shrink: 0; display: grid; place-items: center; color: var(--t-orange); }
+.orq-trab-mais .orq-trab-ocio { color: var(--t-orange); }
+.orq-trab-mais .orq-trab-ocio.grave { font-weight: 600; }
+.cv-tarefas .cv-execucoes { flex-shrink: 0; font-size: 11px; color: var(--texto-3); font-variant-numeric: tabular-nums; }

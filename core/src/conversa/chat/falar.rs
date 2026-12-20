@@ -1,16 +1,45 @@
 //! As ferramentas com que um agente fala com os outros: `chat` (quem está aí) e `falar`.
 
 use super::super::banco::Linha;
-use super::{banco::{self, Agente}, chamar::{self, Licenca}, tela, texto::{apresentar, uma_linha}};
+use super::{banco::{self, Agente}, chamar::{self, Licenca}, sync::ResolucaoEndereco, tela, texto::{apresentar, uma_linha}};
 use crate::db::{self, Erro, Res};
 use rusqlite::{params, Connection};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// Quantos agentes a lista mostra, além dos conectados.
 const FECHADOS: usize = 15;
 
 fn invalido<T>(s: impl Into<String>) -> Res<T> {
     Err(Erro::Invalido(s.into()))
+}
+
+/// O que a tela lê quando um endereço serve a mais de um agente de máquinas diferentes (HTTP 409).
+fn aviso_ambiguo(endereco: &str) -> String {
+    format!("O endereço @{endereco} é ambíguo entre máquinas. Escolha qual agente chamar.")
+}
+
+/// A mesma recusa para quem lê texto, o agente: com os endereços completos de cada um.
+pub(super) fn texto_ambiguo(endereco: &str, l: &[Agente]) -> String {
+    let opcoes: Vec<String> = l.iter().map(|a| format!("{} ({})", a.endereco, uma_linha(a.rotulo()))).collect();
+    format!("{} Use o endereço completo: {}.", aviso_ambiguo(endereco), opcoes.join(", "))
+}
+
+/// O primeiro destes endereços (com ou sem @) que serve a mais de um agente: o corpo da resposta 409, no formato que a tela já
+/// lê (`erro` e `candidatos: [{ endereco, nome, bancada, papel }]`). None: nenhum é ambíguo.
+pub fn ambiguidade<'a>(enderecos: impl IntoIterator<Item = &'a str>) -> Res<Option<Value>> {
+    let snap = chamar::estado_rede();
+    banco::com_sem_sync(|c| {
+        for e in enderecos {
+            let e = e.trim().trim_start_matches('@');
+            if let ResolucaoEndereco::Ambiguo(l) = banco::resolver_endereco(c, e)? {
+                let candidatos: Vec<Value> = l.iter().map(|a| json!({
+                    "endereco": a.endereco, "nome": a.nome, "bancada": tela::nome_da_bancada_de(c, &snap, a), "papel": Some(&a.papel).filter(|p| !p.is_empty()),
+                })).collect();
+                return Ok(Some(json!({ "erro": aviso_ambiguo(e), "candidatos": candidatos })));
+            }
+        }
+        Ok(None)
+    })
 }
 
 /// Um agente numa linha, sem dúvida de quem é: o endereço, o papel, a bancada, o título e o que faz agora.
@@ -176,7 +205,7 @@ struct Alvo {
 
 /// `falar { onde, texto, chamar, assunto }`. `em_chamado`: o turno começou pelo chat; `volta`: o canal em que ele responde;
 /// `ouviu`: o que disseram a ele há pouco.
-pub fn falar(bancada: &str, eu: &Linha, em_chamado: bool, volta: Option<i64>, licenca: Licenca, ouviu: &Ouviu, a: &Value) -> Res<String> {
+pub fn falar(bancada: &str, eu: &Linha, em_chamado: bool, volta: Option<i64>, licenca: Licenca, remota: bool, ouviu: &Ouviu, a: &Value) -> Res<String> {
     let texto = a["texto"].as_str().unwrap_or("").trim();
     if texto.is_empty() {
         return invalido("informe `texto`");
@@ -233,11 +262,17 @@ pub fn falar(bancada: &str, eu: &Linha, em_chamado: bool, volta: Option<i64>, li
             }
             c.execute("UPDATE canais SET parado = 0 WHERE id = ?", [canal])?;
         }
+        // com a rede ativa, quem é de bancada privada não entra em canal que sai da máquina, nem o contrário
+        let mut quem: Vec<Agente> = alvo.chamados.iter().chain(&alvo.outro).cloned().collect();
+        quem.dedup_by_key(|a| a.id);
+        // a conversa que nasce agora só tem quem a abriu: o outro ainda é alvo
+        let existentes = if alvo.canal.is_some() { banco::membros(c, canal)? } else { vec![mim.clone()] };
+        chamar::conferir_publicavel(c, Some(&k), &existentes, &quem)?;
         banco::entrar(c, canal, mim.id)?;
         let m = banco::dizer(c, canal, "fala", Some(mim.id), texto)?;
         for a in &alvo.chamados {
             banco::entrar(c, canal, a.id)?;
-            chamar::chamado_de_agente(c, m, a.id, volta, licenca)?;
+            chamar::chamado_de_agente(c, m, a.id, volta, licenca, remota.then(|| chamar::LicencaRemota::do_teto(Some(licenca))))?;
         }
         Ok((canal, m, k, !banco::ajudas(c, canal)?.is_empty()))
     })?;

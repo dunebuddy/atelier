@@ -12,10 +12,13 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 const EVENTOS_CLAUDE: [(&str, &str); 3] = [("UserPromptSubmit", "trabalhando"), ("Notification", "esperando"), ("Stop", "terminou")];
+const MATCHER_PRE_TOOL_CLAUDE: &str = "Bash|PowerShell";
 /// Antigravity: não há evento de "esperando você"; PreInvocation (antes de cada chamada ao modelo) = trabalhando.
 /// O hook do Antigravity tem de responder JSON (o Stop exige `decision`): o `antigravity` no fim do comando faz o
 /// atelier-mcp responder. Os nossos ficam num hook com nome próprio, "atelier", no topo do hooks.json.
+/// PreToolUse no Antigravity usa estrutura agrupada (`matcher` + `hooks`) sobre `run_command`.
 const EVENTOS_ANTIGRAVITY: [(&str, &str); 2] = [("PreInvocation", "trabalhando"), ("Stop", "terminou")];
+const MATCHER_PRE_TOOL_ANTIGRAVITY: &str = "run_command";
 
 fn casa() -> PathBuf {
     PathBuf::from(std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).unwrap_or_default())
@@ -82,10 +85,18 @@ fn sem_os_nossos(grupos: &Value) -> Vec<Value> {
         .collect()
 }
 
-fn instalado_claude(v: &Value) -> bool {
-    EVENTOS_CLAUDE.iter().all(|(ev, _)| {
-        v["hooks"][ev].as_array().into_iter().flatten().any(|g| g["hooks"].as_array().into_iter().flatten().any(|h| nosso(h["command"].as_str().unwrap_or(""))))
+fn tem_nosso_agrupado(grupos: &Value, contem: Option<&str>) -> bool {
+    grupos.as_array().into_iter().flatten().any(|g| {
+        g["hooks"].as_array().into_iter().flatten().any(|h| {
+            let cmd = h["command"].as_str().unwrap_or("");
+            nosso(cmd) && contem.is_none_or(|c| cmd.contains(c))
+        })
     })
+}
+
+fn instalado_claude(v: &Value) -> bool {
+    EVENTOS_CLAUDE.iter().all(|(ev, _)| tem_nosso_agrupado(&v["hooks"][ev], None))
+        && tem_nosso_agrupado(&v["hooks"]["PreToolUse"], Some("pre-tool"))
 }
 
 fn notify_codex(s: &str) -> Option<&str> {
@@ -98,7 +109,7 @@ pub fn listar() -> Value {
     let mut v = vec![];
     if let Some(p) = arquivo("claude-code") {
         let inst = ler_json(&p).map(|j| instalado_claude(&j)).unwrap_or(false);
-        v.push(json!({ "id": "claude-code", "nome": "Claude Code", "instalado": inst, "arquivo": p, "eventos": "começou, esperando você, terminou" }));
+        v.push(json!({ "id": "claude-code", "nome": "Claude Code", "instalado": inst, "arquivo": p, "eventos": "começou, esperando você, terminou, guarda do orquestrador" }));
     }
     if let Some(p) = arquivo("codex") {
         let s = std::fs::read_to_string(&p).unwrap_or_default();
@@ -112,7 +123,7 @@ pub fn listar() -> Value {
     }
     if let Some(p) = arquivo("antigravity") {
         let inst = ler_json(&p).map(|j| instalado_antigravity(&j)).unwrap_or(false);
-        v.push(json!({ "id": "antigravity", "nome": "Google Antigravity", "instalado": inst, "arquivo": p, "eventos": "começou, terminou" }));
+        v.push(json!({ "id": "antigravity", "nome": "Google Antigravity", "instalado": inst, "arquivo": p, "eventos": "começou, terminou, guarda do orquestrador" }));
     }
     json!(v)
 }
@@ -120,7 +131,68 @@ pub fn listar() -> Value {
 fn instalado_antigravity(v: &Value) -> bool {
     EVENTOS_ANTIGRAVITY.iter().all(|(ev, _)| {
         v["atelier"][ev].as_array().into_iter().flatten().any(|h| nosso(h["command"].as_str().unwrap_or("")))
-    })
+    }) && tem_nosso_agrupado(&v["atelier"]["PreToolUse"], Some("pre-tool"))
+}
+
+fn aplicar_json_claude(v: &mut Value, instalar: bool) -> Res<()> {
+    if !v.is_object() {
+        return Err(Erro::Invalido("o arquivo de configuração do Claude Code não é um objeto JSON".into()));
+    }
+    if !v["hooks"].is_object() {
+        v["hooks"] = json!({});
+    }
+    for (ev, estado) in EVENTOS_CLAUDE {
+        let mut grupos = sem_os_nossos(&v["hooks"][ev]);
+        if instalar {
+            grupos.push(json!({ "hooks": [{ "type": "command", "command": comando(estado), "timeout": 5 }] }));
+        }
+        if grupos.is_empty() {
+            v["hooks"].as_object_mut().map(|h| h.remove(ev));
+        } else {
+            v["hooks"][ev] = json!(grupos);
+        }
+    }
+    // PreToolUse: guarda leve do orquestrador sobre Bash/PowerShell
+    let mut pre = sem_os_nossos(&v["hooks"]["PreToolUse"]);
+    if instalar {
+        pre.push(json!({
+            "matcher": MATCHER_PRE_TOOL_CLAUDE,
+            "hooks": [{ "type": "command", "command": comando("pre-tool claude"), "timeout": 5 }]
+        }));
+    }
+    if pre.is_empty() {
+        v["hooks"].as_object_mut().map(|h| h.remove("PreToolUse"));
+    } else {
+        v["hooks"]["PreToolUse"] = json!(pre);
+    }
+    if v["hooks"].as_object().is_some_and(|h| h.is_empty()) {
+        v.as_object_mut().map(|o| o.remove("hooks"));
+    }
+    Ok(())
+}
+
+fn aplicar_json_antigravity(v: &mut Value, instalar: bool) -> Res<bool> {
+    if !v.is_object() {
+        return Err(Erro::Invalido("o arquivo hooks.json do Antigravity não é um objeto JSON".into()));
+    }
+    let o = v.as_object_mut().expect("é objeto");
+    if instalar {
+        let mut h = serde_json::Map::new();
+        for (ev, estado) in EVENTOS_ANTIGRAVITY {
+            h.insert(ev.into(), json!([{ "type": "command", "command": format!("{} antigravity", comando(estado)), "timeout": 5 }]));
+        }
+        h.insert(
+            "PreToolUse".into(),
+            json!([{
+                "matcher": MATCHER_PRE_TOOL_ANTIGRAVITY,
+                "hooks": [{ "type": "command", "command": comando("pre-tool antigravity"), "timeout": 5 }]
+            }]),
+        );
+        o.insert("atelier".into(), Value::Object(h));
+        Ok(true)
+    } else {
+        Ok(o.remove("atelier").is_some())
+    }
 }
 
 /// Instala ou tira os hooks de um agente.
@@ -129,26 +201,7 @@ pub fn aplicar(id: &str, instalar: bool) -> Res<Value> {
     match id {
         "claude-code" => {
             let mut v = ler_json(&p)?;
-            if !v.is_object() {
-                return Err(Erro::Invalido(format!("{} não é um objeto JSON", p.display())));
-            }
-            if !v["hooks"].is_object() {
-                v["hooks"] = json!({});
-            }
-            for (ev, estado) in EVENTOS_CLAUDE {
-                let mut grupos = sem_os_nossos(&v["hooks"][ev]);
-                if instalar {
-                    grupos.push(json!({ "hooks": [{ "type": "command", "command": comando(estado), "timeout": 5 }] }));
-                }
-                if grupos.is_empty() {
-                    v["hooks"].as_object_mut().map(|h| h.remove(ev));
-                } else {
-                    v["hooks"][ev] = json!(grupos);
-                }
-            }
-            if v["hooks"].as_object().is_some_and(|h| h.is_empty()) {
-                v.as_object_mut().map(|o| o.remove("hooks"));
-            }
+            aplicar_json_claude(&mut v, instalar)?;
             gravar(&p, &(serde_json::to_string_pretty(&v).unwrap_or_default() + "\n"))?;
         }
         "codex" => {
@@ -179,17 +232,7 @@ pub fn aplicar(id: &str, instalar: bool) -> Res<Value> {
         }
         "antigravity" => {
             let mut v = ler_json(&p)?;
-            if !v.is_object() {
-                return Err(Erro::Invalido(format!("{} não é um objeto JSON", p.display())));
-            }
-            let o = v.as_object_mut().expect("é objeto");
-            if instalar {
-                let mut h = serde_json::Map::new();
-                for (ev, estado) in EVENTOS_ANTIGRAVITY {
-                    h.insert(ev.into(), json!([{ "type": "command", "command": format!("{} antigravity", comando(estado)), "timeout": 5 }]));
-                }
-                o.insert("atelier".into(), Value::Object(h));
-            } else if o.remove("atelier").is_none() {
+            if !aplicar_json_antigravity(&mut v, instalar)? {
                 return Ok(json!({ "ok": true, "arquivo": p }));
             }
             gravar(&p, &(serde_json::to_string_pretty(&v).unwrap_or_default() + "\n"))?;
@@ -205,17 +248,34 @@ mod testes {
 
     #[test]
     fn junta_com_os_hooks_do_usuario_e_tira_so_os_nossos() {
-        let mut v = json!({ "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "echo meu" }] }] }, "outra": 1 });
-        for (ev, estado) in EVENTOS_CLAUDE {
-            let mut g = sem_os_nossos(&v["hooks"][ev]);
-            g.push(json!({ "hooks": [{ "type": "command", "command": comando(estado) }] }));
-            v["hooks"][ev] = json!(g);
-        }
+        let mut v = json!({
+            "hooks": {
+                "Stop": [{ "hooks": [{ "type": "command", "command": "echo meu" }] }],
+                "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "echo meu-pre" }] }]
+            },
+            "outra": 1
+        });
+        assert!(!instalado_claude(&v));
+        aplicar_json_claude(&mut v, true).unwrap();
         assert!(instalado_claude(&v));
         assert_eq!(v["hooks"]["Stop"].as_array().unwrap().len(), 2);
-        let sobra = sem_os_nossos(&v["hooks"]["Stop"]);
-        assert_eq!(sobra.len(), 1);
-        assert_eq!(sobra[0]["hooks"][0]["command"], "echo meu");
+        assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
+        let nosso_pre = &v["hooks"]["PreToolUse"][1];
+        assert_eq!(nosso_pre["matcher"], "Bash|PowerShell");
+        assert!(nosso_pre["hooks"][0]["command"].as_str().unwrap().ends_with("hook pre-tool claude"));
+
+        // idempotente: instalar de novo não duplica
+        aplicar_json_claude(&mut v, true).unwrap();
+        assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
+
+        // remover tira só os nossos e preserva os do usuário
+        aplicar_json_claude(&mut v, false).unwrap();
+        assert!(!instalado_claude(&v));
+        assert_eq!(v["hooks"]["Stop"].as_array().unwrap().len(), 1);
+        assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["command"], "echo meu");
+        assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+        assert_eq!(v["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "echo meu-pre");
+        assert_eq!(v["outra"], 1);
     }
 
     #[test]
@@ -245,16 +305,32 @@ mod testes {
 
     #[test]
     fn antigravity_ganha_um_hook_com_nome_proprio() {
-        let casa = std::env::temp_dir().join(format!("atelier-agy-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&casa);
-        let p = casa.join(".gemini").join("config").join("hooks.json");
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(&p, r#"{"meu": {"Stop": [{"command": "echo oi"}]}}"#).unwrap();
-        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let mut v = json!({ "meu": { "Stop": [{ "command": "echo oi" }] } });
         assert!(!instalado_antigravity(&v));
-        v["atelier"] = json!({ "PreInvocation": [{ "command": format!("{} antigravity", comando("trabalhando")) }], "Stop": [{ "command": format!("{} antigravity", comando("terminou")) }] });
+
+        // instalar cria "atelier" com PreInvocation, PreToolUse (agrupado) e Stop
+        assert!(aplicar_json_antigravity(&mut v, true).unwrap());
         assert!(instalado_antigravity(&v));
         assert!(v["atelier"]["Stop"][0]["command"].as_str().unwrap().ends_with("hook terminou antigravity"));
-        let _ = std::fs::remove_dir_all(&casa);
+        assert_eq!(v["atelier"]["PreToolUse"][0]["matcher"], "run_command");
+        assert!(
+            v["atelier"]["PreToolUse"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .ends_with("hook pre-tool antigravity")
+        );
+        assert!(v["meu"]["Stop"].is_array(), "preserva hooks de terceiros");
+
+        // instalar de novo é idempotente
+        assert!(aplicar_json_antigravity(&mut v, true).unwrap());
+        assert_eq!(v["atelier"]["PreToolUse"].as_array().unwrap().len(), 1);
+
+        // remover apaga apenas "atelier"
+        assert!(aplicar_json_antigravity(&mut v, false).unwrap());
+        assert!(!instalado_antigravity(&v));
+        assert!(v.get("atelier").is_none());
+        assert!(v["meu"]["Stop"].is_array());
+        // remover novamente é idempotente (retorna false)
+        assert!(!aplicar_json_antigravity(&mut v, false).unwrap());
     }
 }

@@ -5,7 +5,7 @@ import { BASE } from "../../api";
 import { abrirJanelaDaBancada, bancadaNaQuery } from "../../janela";
 import { falhou, mostrar } from "../../ui";
 import { nomear, type Nomes } from "./nomes";
-import { esperaVoce, grupo, temNova, type Agente, type Canal, type Mensagem } from "./tipos";
+import { esperaVoce, grupo, temNova, type Agente, type CandidatoEnderecoAmbiguo, type Canal, type Mensagem } from "./tipos";
 
 interface Estado {
   /** "abrindo": ainda não chegou nada; "caiu": o que está na tela é de antes */
@@ -161,12 +161,33 @@ export function aliviar(canal: number) {
 
 // ---------- o que o Paulo faz ----------
 
+/** O erro do núcleo; `candidatos` vem quando um endereço citado serve para mais de um agente. */
+export class ErroDoChat extends Error {
+  constructor(mensagem: string, readonly candidatos: CandidatoEnderecoAmbiguo[] = []) { super(mensagem); }
+}
+
+const ENDERECO_COM_SUFIXO = /[a-z0-9-]+\/\d+-[0-9a-f]{3,}/gi;
+
+/** Os candidatos de uma resposta de erro: `{ candidatos: [...] }`, ou, na falta, os endereços com sufixo que o texto cita. */
+function lerCandidatos(d: unknown, texto: string): CandidatoEnderecoAmbiguo[] {
+  const l = (d as { candidatos?: unknown } | null)?.candidatos;
+  if (Array.isArray(l)) {
+    const bons = l.filter((c): c is CandidatoEnderecoAmbiguo => !!c && typeof c === "object" && typeof c.endereco === "string" && c.endereco !== "")
+      .map((c) => ({ ...c, endereco: c.endereco.replace(/^@/, ""), nome: typeof c.nome === "string" && c.nome ? c.nome : c.endereco }));
+    if (bons.length) return bons;
+  }
+  if (!/amb[ií]gu/i.test(texto)) return [];
+  return [...new Set(texto.match(ENDERECO_COM_SUFIXO) ?? [])].map((endereco) => ({ endereco, nome: endereco }));
+}
+
 async function pedir<T>(metodo: string, caminho: string, corpo?: unknown): Promise<T> {
   const r = await fetch(`${BASE}/chat${caminho}`, {
     method: metodo, headers: corpo ? { "Content-Type": "application/json" } : undefined, body: corpo ? JSON.stringify(corpo) : undefined,
   });
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(d.erro ?? `erro ${r.status}`);
+  const bruto = await r.text().catch(() => "");
+  let d: any = {};
+  try { d = JSON.parse(bruto) ?? {}; } catch { /* sem JSON: erro comum */ }
+  if (!r.ok) throw new ErroDoChat(typeof d.erro === "string" ? d.erro : `erro ${r.status}`, lerCandidatos(d, `${d.erro ?? ""} ${bruto}`));
   return d as T;
 }
 
@@ -181,6 +202,19 @@ export const apiChat = {
   mexer: (canal: number, d: Acao) => pedir("POST", `/canais/${canal}`, d),
   papel: (conversa: number, papel: string) => pedir("PATCH", `/agentes/${conversa}`, { papel }),
 };
+
+/** O canal de um chamado: pelo uuid, que vale entre máquinas; sem ele (ou se não chegou aqui), pelo número de antes. */
+export function encontrarCanalPorUuidOuId(canais: Canal[], canalUuid?: string | null, canalId?: number): Canal | undefined {
+  return (canalUuid ? canais.find((c) => c.uuid === canalUuid) : undefined) ?? (canalId !== undefined ? canais.find((c) => c.id === canalId) : undefined);
+}
+
+/** O número que uma mensagem tem nesta máquina, pelo uuid (que vale entre máquinas). Sem uuid, ou se ela não está entre as lidas, o `padrao`. */
+export async function numeroDaMensagem(canal: number, uuid: string | undefined, padrao: number) {
+  if (!uuid) return padrao;
+  const achar = () => estado.mensagens[canal]?.find((m) => m.uuid === uuid)?.id;
+  if (achar() === undefined && !estado.mensagens[canal]) await lerMensagens(canal).catch(() => undefined);
+  return achar() ?? padrao;
+}
 
 /** Leva à tela do chat, neste canal. */
 export function irAoCanal(canal: number, mensagem?: number) {

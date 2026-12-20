@@ -6,13 +6,15 @@
 //!
 //! Plano: `docs/conversa/CHAT.md`.
 
-mod banco;
+pub mod banco;
 mod chamar;
 mod falar;
 pub mod rotas;
+pub mod sync;
 mod tela;
 mod texto;
 
+pub use rotas::dominio;
 pub use chamar::{conversa_apagada, conversa_arquivada, do_chat, pendente, Licenca, NoAtor, Pedido};
 pub use tela::{agente_mudou, bancadas_mudaram, pergunta_aberta};
 

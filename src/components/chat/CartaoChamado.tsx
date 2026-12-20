@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { ChevronDown, CornerUpRight, MessagesSquare } from "lucide-react";
 import { hora } from "../conversa/hora";
-import { irAoCanal } from "./estado";
+import { encontrarCanalPorUuidOuId, irAoCanal, numeroDaMensagem, useChat } from "./estado";
+import { ENDERECO } from "./nomes";
 import { Quem } from "./Quem";
 // nesta ordem: o chat.css ajusta o que vem do conversa.css
 import "../conversa/conversa.css";
@@ -9,7 +10,7 @@ import "./chat.css";
 
 /** O que o núcleo guarda na conversa quando ela é chamada pelo chat. */
 export interface Chamado {
-  canal: number; nome: string; mensagem: number; texto: string; hora?: string;
+  canal: number; canal_uuid?: string; mensagem_uuid?: string; nome: string; mensagem: number; texto: string; hora?: string;
   /** "paulo" ou o endereço de quem chamou (em `chegou`, de quem respondeu) */
   de: string;
   /** o agente tinha perguntado, e isto é a resposta */
@@ -25,7 +26,8 @@ export interface Chamado {
 /** Dentro da conversa do agente: o turno começou por causa do chat, e não de uma mensagem do Paulo na conversa. */
 export function CartaoChamado({ c }: { c: Chamado }) {
   const [aberto, setAberto] = useState(false);
-  const texto = c.texto.replace(/@([a-z0-9-]+\/\d+(?:-\d+)?)/g, (tudo, id) => {
+  const canais = useChat((e) => e.canais);
+  const texto = c.texto.replace(new RegExp(`@(${ENDERECO})`, "g"), (tudo, id) => {
     const a = c.citados.find((x) => x.id === id);
     return a ? `@${a.nome} (${a.bancada})` : tudo;
   });
@@ -37,7 +39,11 @@ export function CartaoChamado({ c }: { c: Chamado }) {
         </button>
       </div>
       <p>{texto}</p>
-      {aberto && <button className="btn btn-pequeno" onClick={() => irAoCanal(c.canal, c.mensagem)}>Abrir o canal</button>}
+      {aberto && <button className="btn btn-pequeno" onClick={async () => {
+        const canal = encontrarCanalPorUuidOuId(canais, c.canal_uuid, c.canal)?.id ?? c.canal;
+        // o número da mensagem é de quem a escreveu: aqui vale o uuid, e o número de antes só se ele não chegou
+        irAoCanal(canal, await numeroDaMensagem(canal, c.mensagem_uuid, c.mensagem));
+      }}>Abrir o canal</button>}
     </section>
   );
 }

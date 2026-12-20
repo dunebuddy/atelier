@@ -1,7 +1,7 @@
 // A equipe do orquestrador, na barra ao lado do chat: quem está trabalhando, em quê e o que faz agora. Não é um lugar
 // para conversar: quem fala com a equipe é o orquestrador, e o Paulo fala com ele. `Retorno`: o relato de uma tarefa no fio.
 import { useContext, useEffect, useState } from "react";
-import { Check, ChevronDown, Circle, CircleHelp, Clock, ExternalLink, Hand, Hourglass, RotateCw, Square, X } from "lucide-react";
+import { Check, ChevronDown, Circle, CircleHelp, Clock, ExternalLink, Hand, Hourglass, PackageCheck, RotateCw, Square, X } from "lucide-react";
 import { abrir, falhou } from "../../ui";
 import { BASE } from "../../api";
 import { abrirChamada, IdDaConversa } from "./daConversa";
@@ -14,6 +14,7 @@ import "./orquestrador.css";
 export interface Trabalho {
   id: number; tarefa: string; agente: string; modelo: string;
   estado: "fila" | "rodando" | "esperando" | "pronta" | "falhou" | "parada" | "interrompida";
+  motivo_fila?: "global" | "orquestrador" | "pasta" | null;
   /** quantas vezes o trabalho do título de agora já foi pedido: mais de uma, é uma nova rodada */
   vez: number;
   /** por que este modelo */
@@ -31,11 +32,18 @@ export interface Trabalho {
   esforco?: string;
   esforco_aplicado?: string;
   esforco_erro?: string;
+  /** a saúde da tarefa que roda (watchdog, só na memória): a última atividade (ISO-8601), há quantos segundos, em quê ela
+   *  parou e o alerta, se já passou do limite. `alerta` vazio: nada a dizer */
+  ultima_atividade_em?: string | null;
+  ocioso_seg?: number;
+  ocioso_tipo?: "ferramenta_em_curso" | "texto_sem_ferramenta" | "silencio" | null;
+  alerta?: "aviso" | "grave" | null;
 }
 /** O que o orquestrador aguarda de fora (esperas.rs). `fim` vazio: ainda esperando. */
 export interface Espera {
   id: number; o_que: string; link?: string | null; tipico_min?: number | null;
   desde: string; fim?: "ok" | "falhou" | "sem_noticia" | null; terminou_em?: string | null;
+  vigiado?: boolean; status_externo?: string | null; conclusao?: string | null; detalhe?: string | null;
 }
 export type Relato = Pick<Trabalho, "id" | "tarefa" | "agente" | "modelo" | "estado" | "esforco" | "esforco_aplicado" | "esforco_erro"> & { texto: string; arquivos: string[] };
 
@@ -61,9 +69,51 @@ function detalheEsforco(t: Pick<Trabalho, "esforco" | "esforco_aplicado" | "esfo
 
 export const ativa = (t: Trabalho) => t.estado === "fila" || t.estado === "rodando" || t.estado === "esperando";
 const ESTADO: Record<Trabalho["estado"], string> = { fila: "Na fila", rodando: "Trabalhando", esperando: "Esperando você", pronta: "Terminou", falhou: "Não conseguiu", parada: "Parada", interrompida: "Interrompida" };
-const nomeDoEstado = (t: Trabalho) => (t.estado === "rodando" && t.vez > 1 ? `${ESTADO.rodando} · ${t.vez}ª rodada` : ESTADO[t.estado]);
+const MOTIVOS_DA_FILA = {
+  global: { nome: "limite global", detalhe: "O atelier atingiu o limite de tarefas despachadas simultâneas." },
+  orquestrador: { nome: "limite do orquestrador", detalhe: "Este orquestrador atingiu o limite de tarefas simultâneas." },
+  pasta: { nome: "mesma pasta", detalhe: "Outra tarefa está escrevendo na mesma pasta, em uma subpasta ou na pasta acima." },
+};
+const motivoDaFila = (t: Trabalho) => t.estado === "fila" && t.motivo_fila ? MOTIVOS_DA_FILA[t.motivo_fila] : undefined;
+function nomeDoEstado(t: Trabalho) {
+  const motivo = motivoDaFila(t);
+  if (motivo) return `Na fila · ${motivo.nome}`;
+  if (t.estado === "rodando" && t.vez > 1) return `${ESTADO.rodando} · ${t.vez}ª rodada`;
+  return ESTADO[t.estado];
+}
+function dicaDoEstado(t: Trabalho) {
+  const nome = nomeDoEstado(t);
+  const motivo = motivoDaFila(t);
+  return motivo ? `${nome}. ${motivo.detalhe}` : nome;
+}
 const ICONE: Record<Trabalho["estado"], React.ReactNode> = { fila: <Circle size={11} />, rodando: <Trabalhando />, esperando: <Hand size={13} />, pronta: <Check size={13} />, falhou: <X size={13} />, parada: <Square size={10} />, interrompida: <Square size={10} /> };
-const Icone = ({ t }: { t: Trabalho }) => <span className="orq-trab-ic" title={nomeDoEstado(t)}>{ICONE[t.estado]}</span>;
+const Icone = ({ t }: { t: Trabalho }) => <span className="orq-trab-ic" title={dicaDoEstado(t)}>{ICONE[t.estado]}</span>;
+
+/** A tarefa que roda passou do limite sem dar sinal (o relógio âmbar). */
+export const comAlerta = (t: Trabalho) => t.estado === "rodando" && !!t.alerta;
+
+/** Há quantos minutos ela não faz nada que conte: a hora da última atividade, e na falta dela o que o servidor mediu. */
+function minutosParada(t: Trabalho, agora = Date.now()) {
+  const desde = t.ultima_atividade_em ? Date.parse(t.ultima_atividade_em) : NaN;
+  const seg = Number.isNaN(desde) ? t.ocioso_seg ?? 0 : (agora - desde) / 1000;
+  return Math.max(1, Math.floor(seg / 60));
+}
+const tituloDoAlerta = (t: Trabalho) => `Sem atividade há ${minutosParada(t)} min`;
+function motivoDoAlerta(t: Trabalho) {
+  const min = minutosParada(t);
+  if (t.ocioso_tipo === "ferramenta_em_curso") return `Ferramenta rodando há ${min} min`;
+  if (t.ocioso_tipo === "texto_sem_ferramenta") return `Sem atividade há ${min} min · escreveu a resposta e o turno não fechou`;
+  return `Sem atividade há ${min} min · nem texto, nem pensamento, nem ferramenta`;
+}
+/** Enquanto alguma tarefa tem alerta, relê o relógio de tempos em tempos para a contagem de minutos andar. */
+function useRelogio(ligado: boolean) {
+  const [, setAgora] = useState(0);
+  useEffect(() => {
+    if (!ligado) return;
+    const t = window.setInterval(() => setAgora(Date.now()), 30_000);
+    return () => window.clearInterval(t);
+  }, [ligado]);
+}
 
 function duracao(t: Trabalho) {
   if (!t.comecou_em) return "";
@@ -91,12 +141,22 @@ export function Esperas({ lista, solo }: { lista: Espera[]; solo?: boolean }) {
       {lista.map((e) => {
         const min = Math.max(0, Math.floor(((e.fim && e.terminou_em ? new Date(e.terminou_em).getTime() : Date.now()) - new Date(e.desde).getTime()) / 60_000));
         const tempo = e.fim ? `${FIM[e.fim]} em ${min} min` : e.tipico_min ? `${min} de ~${e.tipico_min} min` : `há ${min} min`;
+        const det = e.detalhe?.trim();
+        const textoVigia = det
+          ? (det.toLowerCase().startsWith("vigiando") || det.toLowerCase().startsWith("acompanhando") ? det : `Vigiando CI · ${det}`)
+          : "Vigiando CI";
         return (
           <li key={e.id} className={`cv-espera ${e.fim ? CLASSE_DO_FIM[e.fim] : "esperando"}`}>
             <span className="quem" title="Espera do orquestrador"><Hourglass size={13} /></span>
             <span className="cv-espera-corpo">
               <span className="cv-espera-titulo" title={e.o_que}>{e.o_que}</span>
               <span className="cv-espera-det">{e.fim === "sem_noticia" ? FIM.sem_noticia : tempo} · desde {new Date(e.desde).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}</span>
+              {!e.fim && (e.vigiado || det) && (
+                <span className="cv-espera-vigia" title={det ? `Monitoramento automático: ${det}` : "Monitoramento automático do CI"}>
+                  <i className="cv-espera-ponto" aria-hidden="true" />
+                  {textoVigia}
+                </span>
+              )}
               {!e.fim && !!e.tipico_min && <i className="orq-espera-barra"><em style={{ width: `${Math.min(100, (min / e.tipico_min) * 100)}%` }} /></i>}
             </span>
             {e.link && <button className="orq-espera-link" title={e.link} aria-label={`Abrir o link de ${e.o_que}`} onClick={() => abrir({ v: "site", url: e.link! }, true)}><ExternalLink size={12} /></button>}
@@ -144,10 +204,11 @@ function Chamadas({ t }: { t: Trabalho }) {
 /** As terminadas que aparecem sem pedir. */
 const TERMINADAS = 5;
 
-interface PropsDaEquipe { lista: Trabalho[]; ciclo: Ciclo; parar: (t: Trabalho) => void; reiniciar: (t: Trabalho) => void; permitir: (t: Trabalho, opcao: string) => void }
+interface PropsDaEquipe { lista: Trabalho[]; ciclo: Ciclo; parar: (t: Trabalho) => void; reiniciar: (t: Trabalho) => void; permitir: (t: Trabalho, opcao: string) => void; entregar: (t: Trabalho) => void }
 
-export function Equipe({ lista, ciclo, parar, reiniciar, permitir }: PropsDaEquipe) {
+export function Equipe({ lista, ciclo, parar, reiniciar, permitir, entregar }: PropsDaEquipe) {
   const [aberto, setAberto] = useState<number | null>(null);
+  useRelogio(lista.some(comAlerta));
   const [todas, setTodas] = useState(false);
   // como nas tarefas: quem trabalha no topo, depois a fila, e quem terminou embaixo (a última primeiro)
   const [agora, antes] = separar(lista, ciclo.tarefa);
@@ -167,6 +228,7 @@ export function Equipe({ lista, ciclo, parar, reiniciar, permitir }: PropsDaEqui
         <button aria-expanded={aberto === t.id} onClick={() => setAberto(aberto === t.id ? null : t.id)}>
           <Selo agente={t.agente} tamanho={18} />
           <span className="orq-trab-texto"><b>{t.modelo}{seloEsforco}</b><span title={t.tarefa}>{t.tarefa}</span></span>
+          {comAlerta(t) && <span className={`orq-trab-alerta ${t.alerta}`} title={tituloDoAlerta(t)}><Clock size={13} /></span>}
           <Icone t={t} />
         </button>
         {t.estado === "esperando" && t.espera && (
@@ -179,13 +241,15 @@ export function Equipe({ lista, ciclo, parar, reiniciar, permitir }: PropsDaEqui
         )}
         {aberto === t.id && (
           <div className="orq-trab-mais">
-            <p>{[nomeDoEstado(t), duracao(t)].filter(Boolean).join(", ")}</p>
+            <p title={motivoDaFila(t)?.detalhe}>{[nomeDoEstado(t), duracao(t)].filter(Boolean).join(", ")}</p>
             {esf && <p className={t.esforco_erro ? "orq-trab-esforco-det aviso" : "orq-trab-esforco-det"}>{esf}</p>}
+            {comAlerta(t) && <p className={`orq-trab-ocio ${t.alerta}`}>{motivoDoAlerta(t)}</p>}
             {t.estado === "rodando" && t.agora && <p className="orq-trab-agora" title={t.agora}>Agora: {t.agora}</p>}
             {t.motivo && <p>Por que ele: {t.motivo}</p>}
             {!!t.anteriores?.length && <p className="orq-trab-antes">Antes: {[...t.anteriores].reverse().join(" · ")}</p>}
             {!ativa(t) && t.resultado && <p className="orq-trab-res">{t.resultado}</p>}
             <Chamadas t={t} />
+            {comAlerta(t) && t.ocioso_tipo === "texto_sem_ferramenta" && <button className="btn" title="Fecha o turno travado e manda ao orquestrador o que a tarefa já escreveu, como o relato dela" onClick={() => entregar(t)}><PackageCheck size={12} /> Entregar o que escreveu</button>}
             {ativa(t) && <button className="btn" onClick={() => parar(t)}><Square size={10} fill="currentColor" /> {t.estado === "fila" ? "Tirar da fila" : "Parar"}</button>}
             {ativa(t) && t.estado !== "fila" && <button className="btn" onClick={() => reiniciar(t)}><RotateCw size={11} /> Reiniciar sessão</button>}
           </div>
@@ -209,9 +273,11 @@ export function Equipe({ lista, ciclo, parar, reiniciar, permitir }: PropsDaEqui
 export function contaDaEquipe(lista: Trabalho[], orq: number) {
   const n = (e: Trabalho["estado"]) => lista.filter((t) => t.estado === e).length;
   const rodando = n("rodando"), pede = n("esperando"), fila = n("fila");
+  const semResposta = lista.filter(comAlerta).length;
   const partes = [
     pede && `${pede} esperando você`,
     rodando && `${rodando} ${orq ? "com a equipe" : "trabalhando"}`,
+    semResposta && `${semResposta} sem resposta`,
     orq && `${orq} com o orquestrador`,
     fila && `${fila} na fila`,
   ].filter(Boolean);
@@ -222,6 +288,7 @@ export function contaDaEquipe(lista: Trabalho[], orq: number) {
 export function FaixaEquipe(p: PropsDaEquipe & { orq: number }) {
   const [aberta, setAberta] = useState(false);
   const espera = p.lista.some((t) => t.estado === "esperando");
+  useRelogio(p.lista.some(comAlerta)); // a contagem de minutos do "sem resposta" anda sozinha
   // a faixa é da equipe: o orquestrador sozinho e as esperas já aparecem em Tarefas
   if (!p.lista.some(ativa)) return null;
   const trabalha = p.orq > 0 || p.lista.some((t) => t.estado === "rodando");

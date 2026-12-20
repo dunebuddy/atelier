@@ -95,7 +95,7 @@ export function Fio({ canal, membros, foco, verAgente }: { canal: Canal; membros
               <Fragment key={m.id}>
                 {(k === 0 || new Date(vistas[k - 1].hora).toDateString() !== dia.toDateString()) && (haMais || dia.toDateString() !== new Date(mensagens![0].hora).toDateString()) && <div className="cv-dia"><span>{nomeDoDia(dia)}</span></div>}
                 {m.tipo === "aviso" ? <Aviso canal={canal.id} aviso={m} />
-                  : m.tipo === "ajuda" ? <CartaoAjuda mensagem={m.id} autor={m.autor} quando={m.hora} texto={m.texto} opcoes={m.opcoes ?? []} aberta={!!canal.ajudas?.some((a) => a.mensagem === m.id)} foco={foco === m.id} verAgente={verAgente}
+                  : m.tipo === "ajuda" ? <CartaoAjuda mensagem={m.id} autor={m.autor} quando={m.hora} texto={m.texto} citacoes={m.citacoes} opcoes={m.opcoes ?? []} aberta={!!canal.ajudas?.some((a) => a.mensagem === m.id)} foco={foco === m.id} verAgente={verAgente}
                     responder={(t) => apiChat.falar(canal.id, t, [], { responde: m.id })} />
                   : <Fala fala={m} curto={curto} foco={foco === m.id} verAgente={verAgente} />}
               </Fragment>

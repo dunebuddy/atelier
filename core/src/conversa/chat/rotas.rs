@@ -1,13 +1,13 @@
 //! HTTP e WebSocket do chat, para a tela.
 
 use super::super::{bancada_de, bloqueando, conexao, viva_se_houver, Cmd, R};
-use super::{banco, chamar, tela};
+use super::{banco, chamar, falar as falar_ferramenta, tela};
 use crate::api::Banco;
 use crate::db::Erro;
 use axum::{
     extract::{ws::{Message, WebSocket, WebSocketUpgrade}, FromRequestParts, Path, Query, State},
     http::{request::Parts, StatusCode},
-    response::Response,
+    response::{IntoResponse, Response},
     Json,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -28,6 +28,23 @@ impl<S: Sync> FromRequestParts<S> for Paulo {
 
 fn textos(v: &Value) -> Vec<String> {
     v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect()
+}
+
+/// A porta do domínio do chat para quem está fora de `chat/` (a rede e os testes): o que não tem outra entrada pública.
+pub mod dominio {
+    pub use super::super::chamar::{
+        assumiu_bastao_arvore, assumiu_bastao_conversa, estado_rede, executar_chamado_remoto_autorizado, licenca_do_chamado, licenca_efetiva,
+        registrar_despachante_chamado_remoto, registrar_provedor_estado_rede, EstadoRedeChatSnapshot, Licenca, LicencaRemota, PedidoChamadoRemoto,
+    };
+    pub use super::super::falar::ambiguidade;
+    pub use super::super::tela::{agentes, canal, mensagens, notificar_mudanca_remota};
+    pub use super::super::texto::{proxima, Entrega};
+}
+
+/// Um endereço que serve a mais de um agente não escolhe ninguém: 409, com os candidatos para a tela perguntar qual.
+async fn ambiguos(enderecos: Vec<String>) -> Result<Option<Response>, Erro> {
+    let achou = bloqueando(move || falar_ferramenta::ambiguidade(enderecos.iter().map(String::as_str))).await?;
+    Ok(achou.map(|corpo| (StatusCode::CONFLICT, Json(corpo)).into_response()))
 }
 
 fn tudo(bancada: &str) -> Result<Value, Erro> {
@@ -51,25 +68,38 @@ pub async fn mensagens(Path(id): Path<i64>, Query(t): Query<Trecho>) -> R {
 }
 
 /// `POST /api/chat/canais { nome, assunto, membros }` (os endereços)
-pub async fn criar(_: Paulo, State(b): State<Banco>, Json(d): Json<Value>) -> R {
+pub async fn criar(_: Paulo, State(b): State<Banco>, Json(d): Json<Value>) -> Result<Response, Erro> {
     let banc = bancada_de(&b)?.caminho;
+    if let Some(r) = ambiguos(textos(&d["membros"])).await? {
+        return Ok(r);
+    }
     let id = bloqueando(move || chamar::criar(&banc, d["nome"].as_str().unwrap_or(""), d["assunto"].as_str().unwrap_or(""), &textos(&d["membros"]))).await?;
-    Ok(Json(json!({ "id": id })))
+    Ok(Json(json!({ "id": id })).into_response())
 }
 
 /// `POST /api/chat/canais/{id}/mensagens { texto, para, todos, responde }`. `para`: os endereços de quem a mensagem chama, os
 /// mesmos que a tela mostrou antes de enviar; sem ninguém, fica como aviso. `todos`: a mensagem tem @todos, e quem não foi
 /// citado pelo nome só acorda conectado. `responde`: a mensagem do pedido de ajuda cuja opção foi clicada.
-pub async fn falar(_: Paulo, State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
+pub async fn falar(_: Paulo, State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> Result<Response, Erro> {
     let banc = bancada_de(&b)?.caminho;
+    // o @ do texto e os de `para`: o que serve a duas máquinas não sai no chute
+    let citados: Vec<String> = banco::enderecos(d["texto"].as_str().unwrap_or("")).into_iter().map(|(e, _)| e.to_string()).chain(textos(&d["para"])).collect();
+    if let Some(r) = ambiguos(citados).await? {
+        return Ok(r);
+    }
     let m = bloqueando(move || chamar::falar(&banc, id, d["texto"].as_str().unwrap_or(""), &textos(&d["para"]), d["todos"] == true, d["responde"].as_i64())).await?;
-    Ok(Json(json!({ "id": m })))
+    Ok(Json(json!({ "id": m })).into_response())
 }
 
 /// `POST /api/chat/canais/{id} { acao }`: "convidar" (`quem`: endereços), "tirar" (`quem`: um endereço), "encerrar" (`texto`:
 /// a conclusão), "parar", "de_novo" (`mensagem`: o aviso de que o app fechou antes da resposta), "lido" ou "permitir" (`quem`, `evento`, `opcao`: um dos `permissoes` do canal).
-pub async fn mexer(_: Paulo, State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
+pub async fn mexer(_: Paulo, State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> Result<Response, Erro> {
     let banc = bancada_de(&b)?.caminho;
+    if d["acao"] == "convidar" {
+        if let Some(r) = ambiguos(textos(&d["quem"])).await? {
+            return Ok(r);
+        }
+    }
     bloqueando(move || {
         let quem = d["quem"].as_str().unwrap_or("");
         match d["acao"].as_str().unwrap_or("") {
@@ -92,7 +122,7 @@ pub async fn mexer(_: Paulo, State(b): State<Banco>, Path(id): Path<i64>, Json(d
             outra => Err(Erro::Invalido(format!("ação desconhecida: {outra}"))),
         }
     }).await?;
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(json!({ "ok": true })).into_response())
 }
 
 /// `PATCH /api/chat/agentes/{conversa} { papel }`: vazio tira o papel.

@@ -943,7 +943,7 @@ export interface Preferencias {
   /** a coleta de desempenho, só neste computador (Configurações → Desempenho) */
   telemetria: { ativa: boolean; dias: number; max_mb: number };
   /** de onde o modo Orquestrar escolhe os modelos; `liberados` ausente = os marcados de fábrica */
-  orquestrador: { escolhe: string; ligado: boolean; liberados?: string[]; vetados: string[]; diretivas: Record<string, string>; juntas?: number };
+  orquestrador: { escolhe: string; ligado: boolean; liberados?: string[]; vetados: string[]; diretivas: Record<string, string>; juntas?: number; juntas_global?: number; guarda_comandos?: boolean };
   /** por id da integração: Terminal, Executor e Prompt (tudo desligado até ligar) */
   agentes: Record<string, UsoAgente>;
   /** Warp (Configurações → Warp): nasce sempre desligada */

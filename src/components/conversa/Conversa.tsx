@@ -39,7 +39,7 @@ import { hora, nomeDoDia } from "./hora";
 import { abrirChamada, IdDaConversa } from "./daConversa";
 import { abrirArquivo, Markdown } from "./Markdown";
 import { ativa, contaDaEquipe, Equipe, Esperas, FaixaEquipe, Retorno, type Espera, type Relato, type Trabalho } from "./Trabalhos";
-import { correspondeAoTrabalho, trabalhoDaTarefa } from "./tarefas";
+import { correspondeAoTrabalho, trabalhosDaTarefa } from "./tarefas";
 import { cicloDe, separar } from "./ciclo";
 import { GrupoRecolhido } from "./GrupoRecolhido";
 import { Indicador, Pendente, PendenciasDaConversa, resumoDe, usePendencias, type Pendencia } from "./Pendencias";
@@ -129,6 +129,7 @@ interface Sub {
 }
 
 interface Tarefa { texto: string; estado: "pendente" | "fazendo" | "feito" | "cancelado"; /** quem faz, quando o orquestrador passou a outro */ quem?: { agente: string; modelo: string };
+  /** quantas vezes a equipe já rodou este item (o mesmo título pedido de novo): só aparece com mais de uma */ execucoes?: number;
   /** o que acontece com o item agora (calculado na tela): só "trabalhando" pisca */ sit?: { como: "trabalhando" | "aguardando" | "fila"; motivo?: string } }
 interface Estado extends EstadoOpcoes {
   uso?: { usado: number; total: number; custo?: { amount: number; currency: string } | null };
@@ -304,7 +305,7 @@ export const apiConversa = {
   apagar: (id: number) => req("DELETE", `/conversas/${id}`),
   /** para uma tarefa da equipe, ou responde o pedido de permissão dela */
   mudancas: (id: number, tarefa: number) => req<MudancaDaTarefa[]>("GET", `/conversas/${id}/tarefas/${tarefa}`),
-  tarefa: (id: number, tarefa: number, d: { acao: "parar" | "reiniciar" } | { acao: "desfazer"; caminho: string } | { acao: "permitir"; evento: number; opcao: string }) => req("POST", `/conversas/${id}/tarefas/${tarefa}`, d),
+  tarefa: (id: number, tarefa: number, d: { acao: "parar" | "reiniciar" | "entregar" } | { acao: "desfazer"; caminho: string } | { acao: "permitir"; evento: number; opcao: string }) => req("POST", `/conversas/${id}/tarefas/${tarefa}`, d),
   markdown: (id: number) => req<{ titulo: string; markdown: string }>("GET", `/conversas/${id}/markdown`),
   agentes: () => req<SituacaoAgente[]>("GET", "/conversas/agentes"),
   preparar: (id: string) => req<SituacaoAgente[]>("POST", `/conversas/agentes/${id}/preparar`),
@@ -2220,6 +2221,7 @@ function ListaDeTarefas({ plano, esperas = [] }: { plano: NonNullable<Estado["pl
                 <span className="quem" aria-hidden="true" />
               )}
               <span className="texto" title={t.sit?.como === "aguardando" ? t.sit.motivo : undefined}>{t.texto}</span>
+              {!!t.execucoes && t.execucoes > 1 && <span className="cv-execucoes" title={`${t.execucoes} execuções com este título`}>×{t.execucoes}</span>}
               {t.sit?.como === "fila" && <span className="nota">na fila</span>}
               <span className="marca" title={t.sit?.motivo}>
                 {t.estado === "feito" ? <Check size={12} strokeWidth={2.5} /> : t.estado === "cancelado" ? <X size={12} /> : t.sit?.como === "trabalhando" ? <Trabalhando /> : t.estado === "fazendo" ? <Clock size={12} /> : <Circle size={11} />}
@@ -2248,9 +2250,11 @@ function TarefasAntes({ lista, equipe, irAo }: { lista: NonNullable<Estado["tare
   const comQuem = (l: NonNullable<Estado["plano"]>): NonNullable<Estado["plano"]> => ({
     ...l,
     itens: itensValidos(l.itens).map((t) => {
-      if (t.quem) return t;
-      const q = trabalhoDaTarefa(equipe, t.texto);
-      return q ? { ...t, quem: { agente: q.agente, modelo: q.modelo } } : t;
+      const todas = trabalhosDaTarefa(equipe, t.texto);
+      const execucoes = todas.length > 1 ? todas.length : undefined;
+      if (t.quem) return execucoes ? { ...t, execucoes } : t;
+      const q = todas[0];
+      return q ? { ...t, quem: { agente: q.agente, modelo: q.modelo }, execucoes } : t;
     }),
   });
   return (
@@ -4083,16 +4087,19 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
   const reiniciarTarefa = async (t: Trabalho) => {
     if (await confirmar(`Reiniciar a sessão do ${t.modelo}?\n\nO que ele está fazendo é interrompido, e ele continua a tarefa numa sessão nova do agente.`, { confirmar: "Reiniciar", perigo: true })) apiConversa.tarefa(c.id, t.id, { acao: "reiniciar" }).catch(falhou);
   };
+  const entregarTarefa = async (t: Trabalho) => {
+    if (await confirmar(`Entregar o que o ${t.modelo} já escreveu?\n\nO turno travado é fechado e a resposta que ele escreveu vai ao orquestrador como o relato de "${t.tarefa}". Se ele ainda estava trabalhando de verdade, o que faltava não será feito.`, { confirmar: "Entregar" })) apiConversa.tarefa(c.id, t.id, { acao: "entregar" }).catch(falhou);
+  };
   const permitirTarefa = (t: Trabalho, opcao: string) => { apiConversa.tarefa(c.id, t.id, { acao: "permitir", evento: t.espera!.evento, opcao }).catch(falhou); };
   // o item da lista que o orquestrador passou a outro tem o mesmo texto da tarefa (inclusive em gerúndio ou renomeada): mostra quem faz
-  const quemFaz = (texto: string) => trabalhoDaTarefa(equipe, texto);
   const esperas = meta.estado.esperas ?? [];
   // o que cada item faz agora: quem é da equipe segue a tarefa; o resto é do orquestrador, que só trabalha num turno
   const daVez = equipe.find((t) => t.estado === "rodando") ?? equipe.find(ativa);
   const espera = esperas.find((e) => !e.fim);
   const situar = (t: Tarefa): Tarefa => {
-    const q = quemFaz(t.texto);
-    const item: Tarefa = q ? { ...t, quem: { agente: q.agente, modelo: q.modelo } } : t;
+    const todas = trabalhosDaTarefa(equipe, t.texto);
+    const q = todas[0];
+    const item: Tarefa = q ? { ...t, quem: { agente: q.agente, modelo: q.modelo }, execucoes: todas.length > 1 ? todas.length : undefined } : t;
     if (t.estado === "feito" || t.estado === "cancelado") return item;
     if (q?.estado === "rodando") return { ...item, estado: "fazendo", sit: { como: "trabalhando" } };
     if (q?.estado === "esperando") return { ...item, estado: "fazendo", sit: { como: "aguardando", motivo: "aguardando você" } };
@@ -4154,7 +4161,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
   const conta = contaDaEquipe(equipe, comOrquestrador);
   if (meta.estado.orquestrar || equipe.length) secoes.push({
     id: "orquestracao", icone: <Waypoints size={14} />, titulo: "Orquestração", resumo: conta && <span className="orq-resumo-card" title={conta}>{conta}</span>,
-    corpo: <Equipe lista={equipe} ciclo={ciclo} parar={pararTarefa} reiniciar={reiniciarTarefa} permitir={permitirTarefa} />,
+    corpo: <Equipe lista={equipe} ciclo={ciclo} parar={pararTarefa} reiniciar={reiniciarTarefa} permitir={permitirTarefa} entregar={entregarTarefa} />,
   });
   // sem lista, o card fica como sempre: sem nenhum agora, os últimos de antes, para não sumir a cada mensagem
   const [subsAgora, subsAntes] = ciclo.temLista
@@ -4453,7 +4460,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
                 ))}
               </div>
             )}
-            {!largo && <FaixaEquipe lista={equipe} ciclo={ciclo} orq={comOrquestrador} parar={pararTarefa} reiniciar={reiniciarTarefa} permitir={permitirTarefa} />}
+            {!largo && <FaixaEquipe lista={equipe} ciclo={ciclo} orq={comOrquestrador} parar={pararTarefa} reiniciar={reiniciarTarefa} permitir={permitirTarefa} entregar={entregarTarefa} />}
             {!largo && (plano || esperasAbertas.length > 0) && <Plano plano={plano} esperas={esperasAgora} />}
             {meta.estado.planejar && !meta.trabalhando && !meta.iniciando && eventos.some((e) => e?.tipo === "texto") && !eventos.some((e) => e?.tipo === "permissao" && e.plano != null && e.resposta == null) && (
               <div className="cv-planejar-faixa">

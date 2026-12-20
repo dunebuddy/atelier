@@ -4,7 +4,7 @@ import { Selo } from "../conversa/agentes";
 import { Bancada } from "./Bancada";
 import { SituacaoDoAgente } from "./SituacaoDoAgente";
 import { useNomes } from "./estado";
-import { conectado, type Agente, type Canal } from "./tipos";
+import { conectado, remoto, type Agente, type Canal } from "./tipos";
 
 /** De quantas em quantas as conversas fechadas aparecem. */
 const PAGINA = 50;
@@ -20,7 +20,7 @@ function PorBancada({ agentes, ver }: { agentes: Agente[]; ver: (id: string, anc
         {daqui.map((a) => (
           <button key={a.id} className="ch-membro" onClick={(e) => ver(a.id, e.currentTarget)} title={a.titulo}>
             <Selo agente={a.agente} tamanho={20} />
-            <span><b>{nomes.nome(a.id)}</b><SituacaoDoAgente situacao={a.situacao} /></span>
+            <span><b>{nomes.nome(a.id)}</b><SituacaoDoAgente situacao={a.situacao} executor_nome={a.executor_nome} executor_online={a.executor_online} /></span>
           </button>
         ))}
       </section>
@@ -36,7 +36,7 @@ export function Membros({ canal, membros, verAgente, convidar, fechar }: {
   const nomes = useNomes();
   // por nome: com a ordem de uso, a lista trocava de lugar a cada resposta
   const aqui = (geral ? membros.filter(conectado) : [...membros]).sort((a, b) => nomes.nome(a.id).localeCompare(nomes.nome(b.id)));
-  const fechadas = geral ? membros.filter((a) => a.situacao === "fechada") : [];
+  const fechadas = geral ? membros.filter((a) => (a.situacao === "fechada" || a.situacao === "remota") && !remoto(a)) : [];
   const [quantas, setQuantas] = useState(0);
   return (
     <aside className="cv-lateral ch-membros" aria-label="Quem está aqui">

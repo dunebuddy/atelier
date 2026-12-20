@@ -7504,6 +7504,55 @@ impl RedeGerente {
             .remove(&(*par_pub, bancada_id.to_string()));
     }
 
+    /// `true` se `tx` não pertence a nenhuma conexão urgente vigente do par: a conexão foi
+    /// substituída (desempate anti-ping-pong / rediscagem) ou já caiu.
+    fn canal_urgente_obsoleto(&self, par_pub: &[u8; 32], tx: &mpsc::Sender<Vec<u8>>) -> bool {
+        let mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
+        !mapa.get(par_pub).is_some_and(|lista| {
+            lista.iter().any(|c| {
+                c.canal == CanalTransporte::Urgente
+                    && !c.somente_renovacao
+                    && c.tx_enviar.same_channel(tx)
+            })
+        })
+    }
+
+    /// Envia um lote P1 cujo "em voo" já foi reservado e fecha a corrida com a troca de conexão.
+    ///
+    /// A reserva (`ReservaEmVoo`) é feita num `spawn_blocking` e o `tx` é uma foto do canal de
+    /// antes dela. Se uma conexão nova do mesmo par substitui a antiga nesse intervalo, a limpeza
+    /// do "em voo" feita no registro da conexão nova já passou, o lote vai para um canal
+    /// condenado e o `em_voo` fica preso: o handshake da conexão nova não consegue reservar de
+    /// novo (`atual > desde_seq`) e a bancada nunca mais converge. Por isso, depois do envio,
+    /// confere se o canal ainda é o vigente; se não for, libera o "em voo" e reagenda o push,
+    /// que sai pela conexão vigente. A ordem (reservar → enviar → conferir) cobre os dois
+    /// intercalamentos possíveis com o registro da conexão nova (troca antes ou depois da
+    /// conferência), porque o registro troca a conexão e só então limpa o "em voo".
+    ///
+    /// Retorna `false` se o lote não ficou em voo num canal válido.
+    async fn enviar_lote_p1_reservado(
+        &self,
+        par_pub: [u8; 32],
+        tx: &mpsc::Sender<Vec<u8>>,
+        lote: SyncOpsLote,
+    ) -> bool {
+        let bancada_id = lote.bancada_id.clone();
+        let enviado = match serde_json::to_vec(&MensagemP1::SyncOpsLote(lote)) {
+            Ok(bytes) => tx.send(bytes).await.is_ok(),
+            Err(_) => false,
+        };
+        if !enviado {
+            self.limpar_em_voo(&par_pub, &bancada_id);
+            return false;
+        }
+        if self.canal_urgente_obsoleto(&par_pub, tx) {
+            self.limpar_em_voo(&par_pub, &bancada_id);
+            self.notificar_bancada_suja(&bancada_id);
+            return false;
+        }
+        true
+    }
+
     fn limpar_cofre_em_voo(&self, par_pub: &[u8; 32], bancada_id: &str) {
         self.cofre_seq_em_voo
             .lock()
@@ -7727,70 +7776,79 @@ impl RedeGerente {
                 bancada_ausente,
                 encarnacao_id,
             } => {
+                // Desacoplado da conexão: reservar o "em voo" (no `spawn_blocking`) e enviar o lote
+                // precisam ser uma unidade. Se a conexão for abortada (substituída por outra do
+                // mesmo par) no meio, este task termina sozinho e limpa o "em voo" (ver
+                // `enviar_lote_p1_reservado`); a thread bloqueante não é cancelável e, sem isso,
+                // deixaria a reserva presa sem lote enviado.
                 let g = Arc::clone(self);
-                let bid_ev = bancada_id.clone();
-                match tokio::task::spawn_blocking(move || {
-                    g.tratar_watermarks_resposta_sync(
-                        par_pub,
-                        &bancada_id,
-                        seq_alvo_congelado,
-                        ultimo_seq_que_tenho_de_ti,
-                        poda_epoca,
-                        &poda_cutoff_hlc,
-                        precisa_rebase,
-                        bancada_ausente,
-                        &encarnacao_id,
-                    )
+                let tx = tx_out.clone();
+                tokio::spawn(async move {
+                    let bid_ev = bancada_id.clone();
+                    let g_blk = Arc::clone(&g);
+                    match tokio::task::spawn_blocking(move || {
+                        g_blk.tratar_watermarks_resposta_sync(
+                            par_pub,
+                            &bancada_id,
+                            seq_alvo_congelado,
+                            ultimo_seq_que_tenho_de_ti,
+                            poda_epoca,
+                            &poda_cutoff_hlc,
+                            precisa_rebase,
+                            bancada_ausente,
+                            &encarnacao_id,
+                        )
+                    })
+                    .await
+                    {
+                        Ok(Ok(ef_wm)) => {
+                            if let Some(lote) = ef_wm.proximo_lote {
+                                g.enviar_lote_p1_reservado(par_pub, &tx, lote).await;
+                            }
+                            if ef_wm.bancada_ausente {
+                                let p1_em_dia = g.p1_em_dia_atual_async().await;
+                                g.emitir_tela(json!({
+                                    "acao": "rede",
+                                    "evento": "sync_p1",
+                                    "bancada_id": bid_ev,
+                                    "p1_em_dia": p1_em_dia,
+                                    "conflitos_salvos": 0,
+                                }));
+                            } else if let Some(fronteira) = ef_wm.fronteira
+                                && fronteira.em_dia
+                            {
+                                if let Ok(bytes) =
+                                    serde_json::to_vec(&MensagemP1::FronteiraP1(fronteira))
+                                {
+                                    let _ = tx.send(bytes).await;
+                                }
+                                let p1_em_dia = g.p1_em_dia_atual_async().await;
+                                g.emitir_tela(json!({
+                                    "acao": "rede",
+                                    "evento": "sync_p1",
+                                    "bancada_id": bid_ev,
+                                    "p1_em_dia": p1_em_dia,
+                                    "conflitos_salvos": 0,
+                                }));
+                            }
+                            false
+                        }
+                        Ok(Err(e)) => {
+                            let derrubar = matches!(e, ErroRede::DispositivoRevogado(_));
+                            if let Ok(b) =
+                                serde_json::to_vec(&MensagemControleRede::ErroControle {
+                                    mensagem: e.to_string(),
+                                })
+                            {
+                                let _ = tx.send(b).await;
+                            }
+                            derrubar
+                        }
+                        Err(_) => false,
+                    }
                 })
                 .await
-                {
-                    Ok(Ok(ef_wm)) => {
-                        if let Some(lote) = ef_wm.proximo_lote {
-                            let bid_lote = lote.bancada_id.clone();
-                            if let Ok(bytes) = serde_json::to_vec(&MensagemP1::SyncOpsLote(lote))
-                                && tx_out.send(bytes).await.is_err()
-                            {
-                                self.limpar_em_voo(&par_pub, &bid_lote);
-                            }
-                        }
-                        if ef_wm.bancada_ausente {
-                            let p1_em_dia = self.p1_em_dia_atual_async().await;
-                            self.emitir_tela(json!({
-                                "acao": "rede",
-                                "evento": "sync_p1",
-                                "bancada_id": bid_ev,
-                                "p1_em_dia": p1_em_dia,
-                                "conflitos_salvos": 0,
-                            }));
-                        } else if let Some(fronteira) = ef_wm.fronteira
-                            && fronteira.em_dia
-                        {
-                            if let Ok(bytes) = serde_json::to_vec(&MensagemP1::FronteiraP1(fronteira))
-                            {
-                                let _ = tx_out.send(bytes).await;
-                            }
-                            let p1_em_dia = self.p1_em_dia_atual_async().await;
-                            self.emitir_tela(json!({
-                                "acao": "rede",
-                                "evento": "sync_p1",
-                                "bancada_id": bid_ev,
-                                "p1_em_dia": p1_em_dia,
-                                "conflitos_salvos": 0,
-                            }));
-                        }
-                        false
-                    }
-                    Ok(Err(e)) => {
-                        let derrubar = matches!(e, ErroRede::DispositivoRevogado(_));
-                        if let Ok(b) = serde_json::to_vec(&MensagemControleRede::ErroControle {
-                            mensagem: e.to_string(),
-                        }) {
-                            let _ = tx_out.send(b).await;
-                        }
-                        derrubar
-                    }
-                    Err(_) => false,
-                }
+                .unwrap_or(false)
             }
 
             MensagemP1::SyncOpsLote(lote) => {
@@ -7871,31 +7929,32 @@ impl RedeGerente {
                 conflitos_salvos,
                 ..
             } => {
+                // Desacoplado da conexão pelo mesmo motivo de `WatermarksResposta`: é o caso em que
+                // o Companion/par confirma um lote e a conexão é substituída logo em seguida.
                 let g = Arc::clone(self);
-                let bid_ev = bancada_id.clone();
-                if let Ok(Ok(proximo_lote_opt)) = tokio::task::spawn_blocking(move || {
-                    g.tratar_sync_ack_sync(par_pub, &bancada_id, ate_seq)
-                })
-                .await
-                {
-                    if let Some(proximo_lote) = proximo_lote_opt {
-                        let bid_lote = proximo_lote.bancada_id.clone();
-                        if let Ok(bytes) =
-                            serde_json::to_vec(&MensagemP1::SyncOpsLote(proximo_lote))
-                            && tx_out.send(bytes).await.is_err()
-                        {
-                            self.limpar_em_voo(&par_pub, &bid_lote);
+                let tx = tx_out.clone();
+                let _ = tokio::spawn(async move {
+                    let bid_ev = bancada_id.clone();
+                    let g_blk = Arc::clone(&g);
+                    if let Ok(Ok(proximo_lote_opt)) = tokio::task::spawn_blocking(move || {
+                        g_blk.tratar_sync_ack_sync(par_pub, &bancada_id, ate_seq)
+                    })
+                    .await
+                    {
+                        if let Some(proximo_lote) = proximo_lote_opt {
+                            g.enviar_lote_p1_reservado(par_pub, &tx, proximo_lote).await;
                         }
+                        let p1_em_dia = g.p1_em_dia_atual_async().await;
+                        g.emitir_tela(json!({
+                            "acao": "rede",
+                            "evento": "sync_p1",
+                            "bancada_id": bid_ev,
+                            "p1_em_dia": p1_em_dia,
+                            "conflitos_salvos": conflitos_salvos,
+                        }));
                     }
-                    let p1_em_dia = self.p1_em_dia_atual_async().await;
-                    self.emitir_tela(json!({
-                        "acao": "rede",
-                        "evento": "sync_p1",
-                        "bancada_id": bid_ev,
-                        "p1_em_dia": p1_em_dia,
-                        "conflitos_salvos": conflitos_salvos,
-                    }));
-                }
+                })
+                .await;
                 false
             }
 
@@ -8119,12 +8178,8 @@ impl RedeGerente {
                 continue;
             };
             for lote in lotes {
-                let bid_lote = lote.bancada_id.clone();
-                if let Ok(bytes) = serde_json::to_vec(&MensagemP1::SyncOpsLote(lote)) {
-                    if tx.send(bytes).await.is_err() {
-                        self.limpar_em_voo(&par_pub, &bid_lote);
-                        break;
-                    }
+                if !self.enviar_lote_p1_reservado(par_pub, &tx, lote).await && tx.is_closed() {
+                    break;
                 }
             }
         }

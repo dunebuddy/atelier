@@ -10,6 +10,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import br.com.atelier.companion.Sessao
 import br.com.atelier.companion.model.*
+import br.com.atelier.companion.platform.notifications.TipoAlerta
 import br.com.atelier.companion.theme.*
 import br.com.atelier.companion.ui.components.*
 import kotlinx.coroutines.launch
@@ -33,6 +34,8 @@ fun ConversaHostScreen(sessao: Sessao, estado: EstadoConexao) {
     fun abrirConversa(destino: String, pendencia: TipoPendencia? = null) {
         id = destino
         foco = pendencia
+        swarm = null
+        arquivo = null
         escopo.launch {
             paginas.scrollToPage(0)
             gaveta.close()
@@ -47,6 +50,27 @@ fun ConversaHostScreen(sessao: Sessao, estado: EstadoConexao) {
     fun atender(p: PendenciaAtencao) {
         if (p.tipo == TipoPendencia.AJUDA) abrirSwarm(p.destino)
         else abrirConversa(p.destino, p.tipo)
+    }
+
+    val destino by sessao.destino.collectAsState()
+    LaunchedEffect(destino) {
+        val d = destino ?: return@LaunchedEffect
+        when (d.tipo) {
+            TipoAlerta.AJUDA_SWARM -> d.canalUuid?.let(::abrirSwarm)
+            TipoAlerta.PERGUNTA,
+            TipoAlerta.PERMISSAO ->
+                d.conversaUuid
+                    ?.takeIf { alvo -> conversas.any { it.id == alvo } }
+                    ?.let {
+                        abrirConversa(
+                            it,
+                            if (d.tipo == TipoAlerta.PERGUNTA) TipoPendencia.PERGUNTA
+                            else TipoPendencia.PERMISSAO,
+                        )
+                    }
+            TipoAlerta.SEGURANCA_REDE -> preferencias = true
+        }
+        sessao.consumirDestino()
     }
 
     BackHandler(paginas.currentPage != 0 && gaveta.isClosed) {

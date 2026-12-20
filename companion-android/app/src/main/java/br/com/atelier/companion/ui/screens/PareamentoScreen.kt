@@ -13,6 +13,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import br.com.atelier.companion.BuildConfig
+import br.com.atelier.companion.platform.qr.LeitorQrDialog
 import br.com.atelier.companion.theme.*
 import br.com.atelier.companion.ui.components.*
 
@@ -65,7 +66,9 @@ fun PareamentoScreen(entrar: () -> Unit) {
             TextButton(entrar) { Text("Explorar prévia interativa", color = cores.textSecondary) }
         }
     }
-    if (etapa.isNotEmpty()) {
-        DialogoPareamento(etapa, codigo, { codigo = it }, { etapa = it }, entrar)
+    when (etapa) {
+        "" -> {}
+        "qr" -> LeitorQrDialog({ etapa = "" }, entrar) { entrar() }
+        else -> DialogoPareamento(etapa, codigo, { codigo = it }, { etapa = it }, entrar)
     }
 }

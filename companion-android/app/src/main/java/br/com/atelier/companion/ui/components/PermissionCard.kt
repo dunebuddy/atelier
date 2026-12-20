@@ -15,6 +15,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import br.com.atelier.companion.BuildConfig
 import br.com.atelier.companion.model.*
+import br.com.atelier.companion.platform.security.AssinaturaPermissaoV2
+import br.com.atelier.companion.platform.security.ChaveBiometricaPermissao
 import br.com.atelier.companion.theme.*
 import java.time.Instant
 import java.time.ZoneId
@@ -24,11 +26,13 @@ import java.time.format.DateTimeFormatter
 fun PermissionCard(
     cartao: CartaoPermissao,
     habilitada: Boolean,
-    aprovar: () -> Unit,
+    aprovar: (ByteArray?) -> Unit,
     recusar: () -> Unit,
 ) {
     val contexto = LocalContext.current
     var confirmar by remember { mutableStateOf(false) }
+    var aviso by remember(cartao) { mutableStateOf<String?>(null) }
+    val chave = remember { ChaveBiometricaPermissao() }
     var sinalAtivo by remember(cartao) { mutableStateOf<CancellationSignal?>(null) }
     DisposableEffect(cartao) { onDispose { sinalAtivo?.cancel() } }
     val hora =
@@ -80,9 +84,27 @@ fun PermissionCard(
                     val tipo = BiometricManager.Authenticators.BIOMETRIC_STRONG
                     val biometria = contexto.getSystemService(BiometricManager::class.java)
                     if (biometria?.canAuthenticate(tipo) == BiometricManager.BIOMETRIC_SUCCESS) {
+                        val cripto =
+                            try {
+                                chave.criarCryptoObject()
+                            } catch (_: Exception) {
+                                aviso =
+                                    "A chave biométrica foi invalidada. Pareie este celular de novo para aprovar permissões."
+                                return@Button
+                            }
+                        val mensagem =
+                            AssinaturaPermissaoV2.bytesCanonicos(
+                                cartao.requestUuid.ifEmpty { "previa-${cartao.evento}" },
+                                cartao.conversa,
+                                cartao.evento,
+                                "allow_once",
+                                cartao.sha256Comando,
+                                cartao.expiraEm,
+                            )
                         sinalAtivo?.cancel()
                         val novoSinal = CancellationSignal()
                         sinalAtivo = novoSinal
+                        aviso = null
                         BiometricPrompt.Builder(contexto)
                             .setTitle("Autorizar uma vez")
                             .setDescription(cartao.comando)
@@ -90,13 +112,23 @@ fun PermissionCard(
                             .setNegativeButton("Cancelar", contexto.mainExecutor) { _, _ -> }
                             .build()
                             .authenticate(
+                                cripto,
                                 novoSinal,
                                 contexto.mainExecutor,
                                 object : BiometricPrompt.AuthenticationCallback() {
                                     override fun onAuthenticationSucceeded(
                                         result: BiometricPrompt.AuthenticationResult
                                     ) {
-                                        if (!novoSinal.isCanceled) aprovar()
+                                        if (novoSinal.isCanceled) return
+                                        try {
+                                            val assinatura =
+                                                chave.assinar(result.cryptoObject, mensagem)
+                                            if (chave.verificar(mensagem, assinatura)) {
+                                                aprovar(assinatura)
+                                            } else aviso = "Assinatura não confere. Nada foi aprovado."
+                                        } catch (_: Exception) {
+                                            aviso = "Não foi possível assinar a aprovação."
+                                        }
                                     }
                                 },
                             )
@@ -107,6 +139,7 @@ fun PermissionCard(
             ) {
                 Text("Autorizar com biometria")
             }
+            aviso?.let { Text(it, style = tipos.labelMedium, color = cores.sobreErro) }
             TextButton(recusar, Modifier.fillMaxWidth()) {
                 Text("Recusar", color = cores.sobreErro)
             }
@@ -124,7 +157,7 @@ fun PermissionCard(
             confirmButton = {
                 TextButton({
                     confirmar = false
-                    aprovar()
+                    aprovar(null)
                 }) {
                     Text("Simular uma vez")
                 }

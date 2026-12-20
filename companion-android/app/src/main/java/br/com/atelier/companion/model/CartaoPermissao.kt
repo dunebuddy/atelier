@@ -7,4 +7,6 @@ data class CartaoPermissao(
     val sha256Comando: String,
     val expiraEm: Long,
     val opcao: String? = null,
+    /** Identificador do pedido no protocolo; vazio na prévia. */
+    val requestUuid: String = "",
 )

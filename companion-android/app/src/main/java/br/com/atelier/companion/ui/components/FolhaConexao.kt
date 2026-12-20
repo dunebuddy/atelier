@@ -1,5 +1,8 @@
 package br.com.atelier.companion.ui.components
 
+import android.Manifest
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
@@ -21,6 +24,25 @@ import java.time.format.DateTimeFormatter
 fun FolhaConexao(sessao: Sessao, estado: EstadoConexao, fechar: () -> Unit) {
     val tema by sessao.repo.tema.collectAsState()
     val pc = estado.mandatario
+    val alertas by sessao.alertasAtivos.collectAsState()
+    var aviso by remember { mutableStateOf<String?>(null) }
+    // Android 13+: a permissão só é pedida quando o usuário liga os alertas ou testa.
+    var depoisDaPermissao by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val pedirNotificacoes =
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+            if (ok) depoisDaPermissao?.invoke()
+            else aviso = "Sem permissão de notificações, o Android não mostra os alertas."
+            depoisDaPermissao = null
+        }
+
+    fun comPermissao(acao: () -> Unit) {
+        aviso = null
+        if (sessao.temPermissaoNotificacao()) acao()
+        else {
+            depoisDaPermissao = acao
+            pedirNotificacoes.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
     fun data(unix: Long, formato: String) =
         Instant.ofEpochSecond(unix)
             .atZone(ZoneId.systemDefault())
@@ -56,6 +78,38 @@ fun FolhaConexao(sessao: Sessao, estado: EstadoConexao, fechar: () -> Unit) {
             TextButton({ sessao.executar { reconectar() } }, enabled = !estado.reconectando) {
                 Text(if (estado.reconectando) "Reconectando…" else "Reconectar")
             }
+            HorizontalDivider()
+            Secao("Alertas")
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Alertas em segundo plano", style = tipos.titleMedium)
+                    Text(
+                        "Mantém um aviso discreto de conexão. Com a tela bloqueada, as notificações não mostram conteúdo.",
+                        style = tipos.bodyMedium,
+                        color = cores.textSecondary,
+                    )
+                }
+                Switch(
+                    alertas,
+                    { ligar ->
+                        if (ligar) comPermissao { sessao.ativarAlertas() }
+                        else sessao.desativarAlertas()
+                    },
+                    colors =
+                        SwitchDefaults.colors(
+                            checkedTrackColor = cores.primary,
+                            checkedThumbColor = cores.onPrimary,
+                        ),
+                )
+            }
+            TextButton({
+                comPermissao {
+                    if (!sessao.testarNotificacao()) aviso = "O Android bloqueou a notificação."
+                }
+            }) {
+                Text("Testar notificação")
+            }
+            aviso?.let { Text(it, style = tipos.labelMedium, color = cores.sobreErro) }
             HorizontalDivider()
             Secao("Aparência")
             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {

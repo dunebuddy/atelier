@@ -55,7 +55,7 @@ fun ConversaTab(
                     PermissionCard(
                         permissao,
                         conversa.capacidades.permissao,
-                        { sessao.executar { aprovarPermissao(permissao) } },
+                        { assinatura -> sessao.executar { aprovarPermissao(permissao, assinatura) } },
                         { sessao.executar { recusarPermissao(permissao) } },
                     )
                 }

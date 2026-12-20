@@ -105,7 +105,8 @@ class PreviewCompanionRepository(
         adicionar(atual.conversa, "Vou usar “${valor.trim()}” como referência no relatório.")
     }
 
-    override suspend fun aprovarPermissao(cartao: CartaoPermissao) = decidir(cartao, "allow_once")
+    override suspend fun aprovarPermissao(cartao: CartaoPermissao, assinatura: ByteArray?) =
+        decidir(cartao, "allow_once")
 
     override suspend fun recusarPermissao(cartao: CartaoPermissao) = decidir(cartao, "reject_once")
 

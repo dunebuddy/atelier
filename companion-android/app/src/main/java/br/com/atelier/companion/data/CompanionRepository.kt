@@ -27,7 +27,8 @@ interface CompanionRepository {
 
     suspend fun responderPergunta(evento: Long, valor: String)
 
-    suspend fun aprovarPermissao(cartao: CartaoPermissao)
+    /** [assinatura] é a `assinatura_permissao_v2` (ECDSA P-256 DER) quando houve biometria real. */
+    suspend fun aprovarPermissao(cartao: CartaoPermissao, assinatura: ByteArray? = null)
 
     suspend fun recusarPermissao(cartao: CartaoPermissao)
 

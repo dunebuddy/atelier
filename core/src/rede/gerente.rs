@@ -789,12 +789,12 @@ impl Drop for RuntimeAtivo {
 /// Snapshot em RAM de chaves, confiança, suspensões e autorização por par para o `canal_carga` (M6).
 /// Evita abrir `catalogo_dono.db`, reconstruir o log e consultar o chaveiro do SO a cada chunk de 512 KiB;
 /// invalidado imediatamente em toda mutação de catálogo, chaves, delegação, revogação, rotação ou suspensão.
-struct CacheSegurancaCarga {
-    estado_confianca: EstadoConfianca,
-    anel: AnelChavesRede,
-    suspensos: HashSet<[u8; 32]>,
-    bancadas_autorizadas: HashMap<[u8; 32], HashSet<String>>,
-    versoes_bancada: HashMap<String, u32>,
+pub(super) struct CacheSegurancaCarga {
+    pub(super) estado_confianca: EstadoConfianca,
+    pub(super) anel: AnelChavesRede,
+    pub(super) suspensos: HashSet<[u8; 32]>,
+    pub(super) bancadas_autorizadas: HashMap<[u8; 32], HashSet<String>>,
+    pub(super) versoes_bancada: HashMap<String, u32>,
 }
 
 /// Gerenciador principal da Rede Pessoal do Atelier.
@@ -802,7 +802,7 @@ struct CacheSegurancaCarga {
 /// Nasce 100% passivo (zero socket TCP/UDP, zero task em background, zero arquivo criado).
 pub struct RedeGerente {
     pub(super) pasta_atelier: PathBuf,
-    chaveiro: Arc<dyn CofreChavesRede>,
+    pub(super) chaveiro: Arc<dyn CofreChavesRede>,
     pub(super) cfg: Arc<RwLock<Config>>,
     estado_cfg: RwLock<(Arc<RwLock<Config>>, PathBuf)>,
     tela: broadcast::Sender<Value>,
@@ -861,7 +861,8 @@ pub struct RedeGerente {
     anexos_pendentes: Mutex<HashMap<String, ([u8; 32], oneshot::Sender<ConversaAnexoResp>)>>,
     ultimo_handoff_recebido: Mutex<Option<(Instant, HandoffTelaInfo)>>,
 
-    fila_carga: Mutex<FilaCarga>,
+    pub(super) fila_carga: Mutex<FilaCarga>,
+    pub(super) librarian_carga_lock: tokio::sync::Mutex<()>,
     carga_acordar: Arc<Notify>,
     hidratacao_notify: Arc<Notify>,
     enderecos_escuta_par: Mutex<HashMap<[u8; 32], SocketAddr>>,
@@ -871,7 +872,7 @@ pub struct RedeGerente {
     cache_seguranca_carga: RwLock<Option<Arc<CacheSegurancaCarga>>>,
     geracao_cache_seguranca: AtomicU64,
 
-    supressao_eco: Arc<MapaSupressaoEco>,
+    pub(super) supressao_eco: Arc<MapaSupressaoEco>,
     watcher_debounce: Duration,
     watcher_habilitado: bool,
     /// Só em testes: trata todo par como se fosse v0.5.3 (nunca anuncia `suporta_sync_chat`).
@@ -958,6 +959,7 @@ impl RedeGerente {
             anexos_pendentes: Mutex::new(HashMap::new()),
             ultimo_handoff_recebido: Mutex::new(None),
             fila_carga: Mutex::new(FilaCarga::nova()),
+            librarian_carga_lock: tokio::sync::Mutex::new(()),
             carga_acordar: Arc::new(Notify::new()),
             hidratacao_notify: Arc::new(Notify::new()),
             enderecos_escuta_par: Mutex::new(HashMap::new()),
@@ -1239,7 +1241,7 @@ impl RedeGerente {
         res
     }
 
-    async fn chaveiro_diagnosticar_async(&self) -> ResRede<()> {
+    pub(super) async fn chaveiro_diagnosticar_async(&self) -> ResRede<()> {
         let ch = Arc::clone(&self.chaveiro);
         let res = tokio::task::spawn_blocking(move || ch.diagnosticar())
             .await
@@ -1287,7 +1289,7 @@ impl RedeGerente {
     /// M6: Invalida imediatamente o snapshot em RAM de chaves/confiança/suspensões do `canal_carga`,
     /// avançando o contador de geração sob o lock de escrita para impedir que uma montagem concorrente
     /// em andamento grave um snapshot obsoleto por cima da invalidação.
-    fn invalidar_cache_seguranca_carga(&self) {
+    pub(super) fn invalidar_cache_seguranca_carga(&self) {
         let mut guard = self
             .cache_seguranca_carga
             .write()
@@ -1298,7 +1300,7 @@ impl RedeGerente {
 
     /// M6: Retorna o snapshot em RAM de segurança da carga, populando-o sob demanda a partir de
     /// `catalogo_dono.db` + chaveiro somente em cache miss (zero flood no chaveiro por chunk).
-    fn obter_cache_seguranca_carga(&self) -> ResRede<Arc<CacheSegurancaCarga>> {
+    pub(super) fn obter_cache_seguranca_carga(&self) -> ResRede<Arc<CacheSegurancaCarga>> {
         self.obter_cache_seguranca_carga_com_gancho(|| {})
     }
 
@@ -1388,7 +1390,7 @@ impl RedeGerente {
         Ok(ultimo_snap.expect("loop de montagem sempre executa ao menos uma iteração"))
     }
 
-    async fn identidade_transporte_async(&self) -> ResRede<IdentidadeTransporte> {
+    pub(super) async fn identidade_transporte_async(&self) -> ResRede<IdentidadeTransporte> {
         let caminho = self.caminho_catalogo();
         let ch = Arc::clone(&self.chaveiro);
         tokio::task::spawn_blocking(move || carregar_identidade_transporte(&caminho, ch.as_ref()))
@@ -2026,9 +2028,14 @@ impl RedeGerente {
     }
 
     /// Dispara imediatamente uma rodada completa de sync (catálogo + watermarks + lotes P1 + cofre)
-    /// para todos os pares online no `canal_urgente`.
+    /// para todos os pares online no `canal_urgente`. Quando nenhum `Par` está online, aplica o
+    /// fallback `par > librarian` consultando automaticamente o Librarian configurado.
     pub async fn sincronizar_agora(self: &Arc<Self>) -> ResRede<()> {
         let pares: Vec<([u8; 32], mpsc::Sender<Vec<u8>>)> = self.listar_canais_urgentes_normais();
+        if pares.is_empty() && !self.listar_librarians_conhecidos().is_empty() {
+            self.puxar_do_librarian().await?;
+            return Ok(());
+        }
         for (par_pub, tx) in pares {
             self.iniciar_sync_p1_em_conexao(par_pub, &tx).await;
             self.enviar_watermarks_para_par(par_pub, &tx, None).await;
@@ -6121,7 +6128,7 @@ impl RedeGerente {
         }
     }
 
-    async fn iniciar_ouvintes_internos(self: &Arc<Self>) -> ResRede<()> {
+    pub(super) async fn iniciar_ouvintes_internos(self: &Arc<Self>) -> ResRede<()> {
         let _guard = self.ouvintes_lock.lock().await;
         self.parar_ouvintes_e_conexoes_sem_lock().await;
 
@@ -6539,6 +6546,11 @@ impl RedeGerente {
                 .map(|c| c.tx_enviar.clone())
                 .collect()
         };
+
+        if canais.is_empty() && !self.listar_librarians_conhecidos().is_empty() {
+            let _ = self.renovar_vigencia_via_librarian(Some(agora), false).await;
+            return;
+        }
 
         for tx in canais {
             let _ = tx.try_send(bytes.clone());
@@ -14585,7 +14597,7 @@ impl RedeGerente {
 
     /// Resolve `bancada_chave_ou_id` (aceita `bancada_id` UUID, caminho local ou nome no `config.toml`)
     /// para `(bancada_id, caminho_local, nome)`.
-    fn resolver_bancada_por_chave_ou_id(
+    pub(super) fn resolver_bancada_por_chave_ou_id(
         &self,
         bancada_chave_ou_id: &str,
     ) -> Option<(String, String, String)> {
@@ -14704,7 +14716,7 @@ impl RedeGerente {
     }
 
     /// Reconcilia arquivos P2 pendentes em todas as bancadas sincronizáveis locais.
-    fn enfileirar_p2_pendentes_todas_bancadas(&self) -> usize {
+    pub(super) fn enfileirar_p2_pendentes_todas_bancadas(&self) -> usize {
         let bancadas_cfg = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
             cfg.bancadas.clone()
@@ -15500,7 +15512,7 @@ impl RedeGerente {
         }
     }
 
-    async fn finalizar_staging_e_notificar(self: &Arc<Self>, item: ItemFilaCarga) {
+    pub(super) async fn finalizar_staging_e_notificar(self: &Arc<Self>, item: ItemFilaCarga) {
         let g = Arc::clone(self);
         let bid = item.bancada_id.clone();
         let auuid = item.arquivo_uuid.clone();
@@ -15680,6 +15692,10 @@ impl RedeGerente {
 
         let canais_carga = self.listar_canais_carga_normais();
         if canais_carga.is_empty() {
+            // Fallback `par > librarian`: nenhum `Par` online no `canal_carga` → busca no Librarian.
+            if !self.listar_librarians_conhecidos().is_empty() {
+                let _ = self.baixar_chunks_pendentes_do_librarian().await;
+            }
             return;
         }
 
@@ -15766,11 +15782,22 @@ impl RedeGerente {
                 }
             }
         }
+
+        // Fallback `par > librarian`: se após tentar todos os `Par`es online ainda restarem chunks
+        // pendentes não atendidos por nenhum par, consulta o Librarian conectado.
+        let ainda_pendentes = self
+            .fila_carga
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tem_pendentes();
+        if ainda_pendentes && !self.listar_librarians_conhecidos().is_empty() {
+            let _ = self.baixar_chunks_pendentes_do_librarian().await;
+        }
     }
 
     /// Coleta os `bancada_id`s na rede que este dispositivo possui localmente e sincroniza ativamente
     /// (nunca anunciando bancadas ocultas/privadas ou desabilitadas no Selective Sync).
-    fn coletar_minhas_bancadas_ativas(&self, cat: &CatalogoDono) -> Vec<String> {
+    pub(super) fn coletar_minhas_bancadas_ativas(&self, cat: &CatalogoDono) -> Vec<String> {
         let Ok(lista_cat) = cat.obter_ou_listar_bancadas_sync() else {
             return Vec::new();
         };
@@ -17321,7 +17348,10 @@ impl RedeGerente {
             if proprio_pub == Some(*pk) {
                 continue;
             }
-            if reg.status != EstadoDispositivo::Ativo || estado.revogados.contains(pk) {
+            if reg.status != EstadoDispositivo::Ativo
+                || estado.revogados.contains(pk)
+                || reg.papel == PapelDispositivo::Librarian
+            {
                 continue;
             }
             let online = mapa.get(pk).is_some_and(|lista| {
@@ -17528,7 +17558,10 @@ impl RedeGerente {
             if proprio_pub == Some(*pk) {
                 continue;
             }
-            if reg.status != EstadoDispositivo::Ativo || estado.revogados.contains(pk) {
+            if reg.status != EstadoDispositivo::Ativo
+                || estado.revogados.contains(pk)
+                || reg.papel == PapelDispositivo::Librarian
+            {
                 continue;
             }
             if ja_conectados_urgente.contains(pk) {

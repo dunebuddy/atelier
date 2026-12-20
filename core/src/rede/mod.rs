@@ -12,6 +12,7 @@ pub mod chaveiro;
 pub mod companion_rpc;
 pub mod descoberta;
 pub mod gerente;
+pub mod librarian_cliente;
 pub mod protocolo_carga;
 pub mod protocolo_p1;
 pub mod rpc;

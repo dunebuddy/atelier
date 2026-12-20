@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::sync::identidade::validar_hlc_remoto;
 use crate::sync::log::SyncOp;
 
-use super::VERSAO_FORMATO;
+use super::{VERSAO_FORMATO, VERSAO_FORMATO_PADDED};
 use super::catalogo::PreferenciaGlobalSync;
 use super::cripto::{
     ChaveSimetrica, calcular_objeto_tag, cifrar_objeto, decifrar_objeto, desserializar_cabecalho,
@@ -523,12 +523,13 @@ pub fn op_requer_sinal_atencao(op: &SyncOp) -> bool {
     }
 }
 
-fn cifrar_envelope_op_p1(
+fn cifrar_envelope_op_p1_versao(
     bancada_id: &str,
     op: &SyncOp,
     seq_envio: i64,
     k_bancada: &ChaveSimetrica,
     chave_versao: u32,
+    versao_formato: u8,
 ) -> ResRede<Vec<u8>> {
     validar_campo_dominio(bancada_id, "bancada_id")?;
     validar_campo_dominio(&op.op_id, "op_id")?;
@@ -557,7 +558,7 @@ fn cifrar_envelope_op_p1(
 
     let objeto_tag = calcular_objeto_tag(k_bancada.as_bytes(), &op.tabela, &op.entidade_uuid);
     let cabecalho = CabecalhoObjeto {
-        versao_formato: VERSAO_FORMATO,
+        versao_formato,
         chave_versao,
         key_id: k_bancada.key_id(),
         compressao: escolher_compressao(plaintext.len()),
@@ -572,6 +573,89 @@ fn cifrar_envelope_op_p1(
     };
 
     cifrar_objeto(k_bancada.as_bytes(), &cabecalho, &aad, &plaintext)
+}
+
+fn cifrar_envelope_op_p1(
+    bancada_id: &str,
+    op: &SyncOp,
+    seq_envio: i64,
+    k_bancada: &ChaveSimetrica,
+    chave_versao: u32,
+) -> ResRede<Vec<u8>> {
+    cifrar_envelope_op_p1_versao(
+        bancada_id,
+        op,
+        seq_envio,
+        k_bancada,
+        chave_versao,
+        VERSAO_FORMATO,
+    )
+}
+
+/// Variante de [`selar_op_p1`] com padding AEAD determinístico em faixas (`VERSAO_FORMATO_PADDED`, M1)
+/// para ingestão Zero-Knowledge no Librarian.
+pub fn selar_op_p1_padded(
+    bancada_id: &str,
+    op: &SyncOp,
+    k_bancada: &ChaveSimetrica,
+    chave_versao: u32,
+    device_signing: &SigningKey,
+) -> ResRede<OpCifradaP1> {
+    let envelope_cifrado = cifrar_envelope_op_p1_versao(
+        bancada_id,
+        op,
+        op.seq,
+        k_bancada,
+        chave_versao,
+        VERSAO_FORMATO_PADDED,
+    )?;
+    let device_pub = device_signing.verifying_key().to_bytes();
+    let msg_assinar = bytes_para_assinar_op(bancada_id, op, &device_pub)?;
+    let assinatura_ed25519 = device_signing.sign(&msg_assinar).to_bytes().to_vec();
+
+    Ok(OpCifradaP1 {
+        op_id: op.op_id.clone(),
+        seq: op.seq,
+        device_pub,
+        assinatura_ed25519,
+        envelope_cifrado,
+    })
+}
+
+/// Variante de [`selar_op_p1_retransmitida`] com padding AEAD determinístico em faixas (`VERSAO_FORMATO_PADDED`, M1).
+#[allow(clippy::too_many_arguments)]
+pub fn selar_op_p1_retransmitida_padded(
+    bancada_id: &str,
+    op: &SyncOp,
+    seq_envio: i64,
+    autor_device_pub: [u8; 32],
+    assinatura_original: Vec<u8>,
+    k_bancada: &ChaveSimetrica,
+    chave_versao: u32,
+) -> ResRede<OpCifradaP1> {
+    let envelope_cifrado = cifrar_envelope_op_p1_versao(
+        bancada_id,
+        op,
+        seq_envio,
+        k_bancada,
+        chave_versao,
+        VERSAO_FORMATO_PADDED,
+    )?;
+    let msg_assinar = bytes_para_assinar_op(bancada_id, op, &autor_device_pub)?;
+    verificar_assinatura_estrita(
+        &autor_device_pub,
+        &assinatura_original,
+        &msg_assinar,
+        "SyncOp P1 retransmitida",
+    )?;
+
+    Ok(OpCifradaP1 {
+        op_id: op.op_id.clone(),
+        seq: seq_envio,
+        device_pub: autor_device_pub,
+        assinatura_ed25519: assinatura_original,
+        envelope_cifrado,
+    })
 }
 
 /// Serializa, cifra sob `K_bancada_vN` (AAD sem `dono_id`) e assina uma `SyncOp` para envio P1.
@@ -963,6 +1047,64 @@ pub fn selar_catalogo_sync(
         id_objeto: seq_max_log.to_string(),
     };
 
+    let payload_cifrado = cifrar_objeto(k_catalogo.as_bytes(), &cabecalho, &aad, &plaintext)?;
+    let emissor_pub = device_signing.verifying_key().to_bytes();
+    let msg_assinar =
+        bytes_para_assinar_catalogo(chave_versao, seq_max_log, &emissor_pub, &plaintext);
+    let assinatura_ed25519 = device_signing.sign(&msg_assinar).to_bytes().to_vec();
+
+    Ok(CatalogoSyncSelado {
+        payload_cifrado,
+        chave_versao,
+        seq_max_log,
+        emissor_pub,
+        assinatura_ed25519,
+    })
+}
+
+/// Variante de [`selar_catalogo_sync`] com padding AEAD determinístico (`VERSAO_FORMATO_PADDED`, M1)
+/// para armazenamento Zero-Knowledge no Librarian.
+pub fn selar_catalogo_sync_padded(
+    payload: &PayloadCatalogoSync,
+    k_catalogo: &ChaveSimetrica,
+    chave_versao: u32,
+    seq_max_log: i64,
+    device_signing: &SigningKey,
+) -> ResRede<CatalogoSyncSelado> {
+    if seq_max_log < 0 {
+        return Err(ErroRede::FormatoInvalido(format!(
+            "seq_max_log negativo: {seq_max_log}"
+        )));
+    }
+    if payload.dono_id.trim().is_empty() {
+        return Err(ErroRede::FormatoInvalido(
+            "dono_id vazio em PayloadCatalogoSync".into(),
+        ));
+    }
+    let plaintext = serde_json::to_vec(payload).map_err(|e| {
+        ErroRede::FormatoInvalido(format!("erro serializando PayloadCatalogoSync: {e}"))
+    })?;
+    if plaintext.len() > LIMITE_DESCOMPRESSAO_CATALOGO {
+        return Err(ErroRede::FormatoInvalido(format!(
+            "PayloadCatalogoSync ({} bytes) excede o limite máximo ({LIMITE_DESCOMPRESSAO_CATALOGO} bytes)",
+            plaintext.len()
+        )));
+    }
+    let objeto_tag = calcular_objeto_tag(k_catalogo.as_bytes(), "catalogo_sync", "catalogo_dono");
+    let cabecalho = CabecalhoObjeto {
+        versao_formato: VERSAO_FORMATO_PADDED,
+        chave_versao,
+        key_id: k_catalogo.key_id(),
+        compressao: escolher_compressao(plaintext.len()),
+        sinal_atencao: false,
+        objeto_tag,
+    };
+    let aad = AadObjeto {
+        escopo_id: "catalogo_dono".to_string(),
+        chave_versao,
+        tipo_objeto: "catalogo_sync".to_string(),
+        id_objeto: seq_max_log.to_string(),
+    };
     let payload_cifrado = cifrar_objeto(k_catalogo.as_bytes(), &cabecalho, &aad, &plaintext)?;
     let emissor_pub = device_signing.verifying_key().to_bytes();
     let msg_assinar =

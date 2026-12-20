@@ -1,0 +1,71 @@
+# Librarian do atelier no NAS: peer 24/7 Zero-Knowledge.
+#
+#   docker compose -f librarian/docker-compose.yml up -d --build
+#   docker exec -it atelier-librarian atelier-librarian parear --endereco 192.168.0.10:7480 --codigo 123-456-789
+#
+# O contexto de build é a raiz do repositório (".."). Veja librarian/README.md.
+name: atelier-librarian
+
+services:
+  librarian:
+    build:
+      context: ..
+      dockerfile: librarian/Dockerfile
+    image: atelier-librarian:0.6.0
+    container_name: atelier-librarian
+    restart: unless-stopped
+    init: false # o daemon trata SIGTERM sozinho (fecha o WAL)
+
+    # Tempo para as sessões acabarem e o SQLite fechar o WAL antes do SIGKILL.
+    stop_grace_period: 30s
+    stop_signal: SIGTERM
+
+    ports:
+      # Por padrão publica apenas em 127.0.0.1 para não expor 0.0.0.0 cegamente.
+      # Defina ATELIER_LIBRARIAN_LAN_IP com o IP privado (LAN/Tailscale) do NAS.
+      # Multiusuário: uma porta por dono; publique cada uma no mesmo IP privado.
+      # O pareamento usa a porta do Par, não esta.
+      - "${ATELIER_LIBRARIAN_LAN_IP:-127.0.0.1}:7479:7479/tcp"
+    # Na LAN com mDNS/descoberta automática prefira `network_mode: host` (e remova `ports`).
+
+    volumes:
+      # Único volume: log de dispositivos, objetos cifrados compactados, envelopes opacos,
+      # aposentados/*.zip cifrados e o `membro.json` (só K_rede, 0600). Faça backup dele;
+      # nunca monte uma pasta com dados em texto aqui.
+      - librarian-dados:/data
+      # Para usar uma pasta do NAS: "/volume1/docker/atelier-librarian:/data" (dono uid 10001, modo 0700).
+
+    environment:
+      ATELIER_LIBRARIAN_DADOS: /data           # volume persistente (caminho absoluto)
+      ATELIER_LIBRARIAN_PORTA: "7479"          # porta TCP mTLS (um dono ou o padrão do multiusuário)
+      ATELIER_LIBRARIAN_BIND: 0.0.0.0          # endereço de escuta
+      ATELIER_LIBRARIAN_NOME: nas-atelier      # nome mostrado ao parear
+      ATELIER_LIBRARIAN_SLOTS: "16"            # slots de E/S (2..1024); ~20% ficam reservados ao Servir
+      # Multiusuário: lista de dono_id separados por vírgula (dono_id = 64 hex da pública raiz).
+      # O 1º dono usa PORTA, o 2º PORTA+1, e assim por diante (portas próprias só pelo TOML).
+      # ATELIER_LIBRARIAN_DONOS: ""
+      # Alternativa em arquivo (o ambiente vence o TOML):
+      # ATELIER_LIBRARIAN_CONFIG: /data/librarian.toml
+
+    healthcheck:
+      test: ["CMD", "atelier-librarian", "saude"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+volumes:
+  librarian-dados:

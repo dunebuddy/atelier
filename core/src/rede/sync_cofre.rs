@@ -27,7 +27,7 @@ use crate::cofre::{
 };
 use crate::sync::identidade::{Autor, DeviceLocal, validar_hlc_remoto};
 
-use super::VERSAO_FORMATO;
+use super::{VERSAO_FORMATO, VERSAO_FORMATO_PADDED};
 use super::chaveiro::AnelChavesRede;
 use super::cripto::{
     calcular_objeto_tag, cifrar_objeto, decifrar_objeto, derivar_chave_dedup,
@@ -431,6 +431,115 @@ fn cifrar_envelope_op_cofre(
     cifrar_objeto(k_cofre_sync, &cabecalho, &aad, &plaintext)
 }
 
+fn cifrar_envelope_op_cofre_padded(
+    bancada_id: &str,
+    op: &OpCofre,
+    seq_envio: i64,
+    k_cofre_sync: &[u8; 32],
+    chave_versao: u32,
+) -> ResRede<Vec<u8>> {
+    validar_campo_dominio(bancada_id, "bancada_id")?;
+    validar_campo_dominio(&op.op_id, "op_id")?;
+    validar_campo_dominio(&op.hlc, "hlc")?;
+    validar_campo_dominio(&op.entidade_uuid, "entidade_uuid")?;
+    validar_campo_dominio(&op.device_id, "device_id")?;
+    if seq_envio <= 0 {
+        return Err(ErroRede::FormatoInvalido(format!(
+            "seq da OpCofre deve ser positivo, recebido {seq_envio}"
+        )));
+    }
+    let mut op_envio = op.clone();
+    op_envio.seq = seq_envio;
+    op_envio.assinatura = None;
+    let plaintext = Zeroizing::new(serde_json::to_vec(&op_envio).map_err(|_| {
+        ErroRede::FormatoInvalido(format!("erro serializando OpCofre '{}'", op.op_id))
+    })?);
+    if plaintext.len() > LIMITE_PLAINTEXT_OP_COFRE {
+        return Err(ErroRede::FormatoInvalido(format!(
+            "OpCofre '{}' ({} bytes) excede o limite máximo ({LIMITE_PLAINTEXT_OP_COFRE} bytes)",
+            op.op_id,
+            plaintext.len()
+        )));
+    }
+    let k_dedup = Zeroizing::new(derivar_chave_dedup(k_cofre_sync));
+    let objeto_tag = calcular_objeto_tag(&k_dedup, "segredos", &op.entidade_uuid);
+    let cabecalho = CabecalhoObjeto {
+        versao_formato: VERSAO_FORMATO_PADDED,
+        chave_versao,
+        key_id: key_id(k_cofre_sync),
+        compressao: Compressao::Nenhuma,
+        sinal_atencao: false,
+        objeto_tag,
+    };
+    let aad = AadObjeto {
+        escopo_id: escopo_cofre(bancada_id),
+        chave_versao,
+        tipo_objeto: "cofre_op".to_string(),
+        id_objeto: op.op_id.clone(),
+    };
+    cifrar_objeto(k_cofre_sync, &cabecalho, &aad, &plaintext)
+}
+
+/// Variante de [`selar_op_cofre`] com padding AEAD determinístico em faixas (`VERSAO_FORMATO_PADDED`, M1),
+/// mantendo `Compressao::Nenhuma` obrigatório para o cofre.
+pub fn selar_op_cofre_padded(
+    bancada_id: &str,
+    op: &OpCofre,
+    anel: &AnelChavesRede,
+    device_signing: &SigningKey,
+) -> ResRede<(u32, OpCifradaP1)> {
+    let (chave_versao, k_cofre_sync) = anel.k_cofre_sync_vigente(bancada_id).ok_or_else(|| {
+        ErroRede::Cripto(format!(
+            "K_cofre_sync vigente indisponível para a bancada '{bancada_id}'"
+        ))
+    })?;
+    let envelope_cifrado =
+        cifrar_envelope_op_cofre_padded(bancada_id, op, op.seq, k_cofre_sync, chave_versao)?;
+    let device_pub = device_signing.verifying_key().to_bytes();
+    let msg_assinar = bytes_para_assinar_op_cofre(bancada_id, op, &device_pub)?;
+    let assinatura_ed25519 = device_signing.sign(&msg_assinar).to_bytes().to_vec();
+
+    Ok((
+        chave_versao,
+        OpCifradaP1 {
+            op_id: op.op_id.clone(),
+            seq: op.seq,
+            device_pub,
+            assinatura_ed25519,
+            envelope_cifrado,
+        },
+    ))
+}
+
+/// Variante de [`selar_op_cofre_retransmitida`] com padding AEAD determinístico em faixas (`VERSAO_FORMATO_PADDED`, M1).
+#[allow(clippy::too_many_arguments)]
+pub fn selar_op_cofre_retransmitida_padded(
+    bancada_id: &str,
+    op: &OpCofre,
+    seq_envio: i64,
+    autor_device_pub: [u8; 32],
+    assinatura_original: Vec<u8>,
+    k_cofre_sync: &[u8; 32],
+    chave_versao: u32,
+) -> ResRede<OpCifradaP1> {
+    let envelope_cifrado =
+        cifrar_envelope_op_cofre_padded(bancada_id, op, seq_envio, k_cofre_sync, chave_versao)?;
+    let msg_assinar = bytes_para_assinar_op_cofre(bancada_id, op, &autor_device_pub)?;
+    verificar_assinatura_estrita(
+        &autor_device_pub,
+        &assinatura_original,
+        &msg_assinar,
+        "OpCofre retransmitida",
+    )?;
+    Ok(OpCifradaP1 {
+        op_id: op.op_id.clone(),
+        seq: seq_envio,
+        device_pub: autor_device_pub,
+        assinatura_ed25519: assinatura_original,
+        envelope_cifrado,
+    })
+}
+
 /// Cifra sob `anel.k_cofre_sync_vigente(bancada_id)` (com `Compressao::Nenhuma` obrigatório e
 /// `AadObjeto` sem `dono_id`) e assina em Ed25519 uma [`OpCofre`] local.
 ///
@@ -798,7 +907,7 @@ pub fn validar_limites_lote_cofre(lote: &LoteCofre) -> ResRede<()> {
 
 /// Normaliza `autor.id = dono_id` em ops locais gravadas sem rede (quando `autor.tipo == "humano"`
 /// e `autor.id == local_device_id`), mantendo coerência entre `autor_json` e `payload_json.autor_json`.
-fn normalizar_autor_local_para_dono(
+pub(super) fn normalizar_autor_local_para_dono(
     op: &mut OpCofre,
     local_device_id: &str,
     dono_id: &str,

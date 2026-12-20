@@ -7,11 +7,18 @@ pub mod vigencia;
 
 pub use tipos::*;
 
-/// Versão do formato de envelope/cabeçalho cifrado de objetos de rede.
+/// Versão do formato de envelope/cabeçalho cifrado de objetos de rede (sem padding interno AEAD).
 pub const VERSAO_FORMATO: u8 = 1;
+
+/// Versão do formato de envelope/cabeçalho cifrado com padding determinístico em faixas
+/// dentro do plaintext antes da cifra AEAD (achado M1 — Zero-Knowledge sem vazamento de tamanho).
+pub const VERSAO_FORMATO_PADDED: u8 = 2;
 
 /// ALPN do canal normal de sincronização e RPC mTLS.
 pub const ALPN_REDE: &[u8] = b"atelier-sync/1";
+
+/// ALPN do restore do zero autenticado pela raiz da Chave de Recuperação (sem `K_rede`).
+pub const ALPN_RESTORE: &[u8] = b"atelier-restore/1";
 
 /// ALPN isolado para a janela explícita de pareamento (PAKE / QR).
 pub const ALPN_PAREAMENTO: &[u8] = b"atelier-pair/1";

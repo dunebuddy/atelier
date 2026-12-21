@@ -223,6 +223,7 @@ export function SecaoRede({
   const [editandoBancadasId, setEditandoBancadasId] = useState<string | null>(null);
   const [bancadasEdicao, setBancadasEdicao] = useState<string[]>([]);
   const [salvandoBancadasId, setSalvandoBancadasId] = useState<string | null>(null);
+  const [salvandoLeituraId, setSalvandoLeituraId] = useState<string | null>(null);
   const [pareamentoSessao, setPareamentoSessao] = useState<ResultadoIniciarPareamento | null>(null);
   const [aprovacaoLocal, setAprovacaoLocal] = useState<PendenteAprovacaoUi | null>(null);
   const [sasClienteLocal, setSasClienteLocal] = useState<SasClientePendenteUi | null>(null);
@@ -887,6 +888,24 @@ export function SecaoRede({
       falhou(err);
     } finally {
       setSalvandoBancadasId(null);
+    }
+  };
+
+  /** Liga/desliga o somente leitura do celular: marcado = escreve e aprova permissões (o padrão). */
+  const alternarEscritaCompanion = async (d: DispositivoRedeUi, permitir: boolean) => {
+    setSalvandoLeituraId(d.device_id);
+    try {
+      await api.definirCompanionSomenteLeitura(d.device_id, !permitir);
+      avisar(
+        permitir
+          ? `O celular “${d.nome}” pode escrever e aprovar permissões.`
+          : `O celular “${d.nome}” agora só lê (sem escrever nem aprovar permissões).`,
+      );
+      await carregar(true, { forcar: true });
+    } catch (err) {
+      falhou(err);
+    } finally {
+      setSalvandoLeituraId(null);
     }
   };
 
@@ -2393,6 +2412,22 @@ export function SecaoRede({
                         ) : (
                           <span style={{ color: "var(--t-yellow)" }}>Nenhuma bancada liberada</span>
                         )}
+                      </div>
+                    )}
+                    {d.papel === "companion" && d.status === "ativo" && (
+                      <div className="rede-disp-meta">
+                        <label
+                          className={`rede-bancada-chip${d.somente_leitura ? "" : " marcada"}`}
+                          title="Desmarque para o celular só ler: sem enviar mensagens nem aprovar permissões. A aprovação de comandos continua exigindo a biometria do celular."
+                        >
+                          <input
+                            type="checkbox"
+                            checked={!d.somente_leitura}
+                            disabled={!localEhAdmin || salvandoLeituraId === d.device_id}
+                            onChange={(e) => alternarEscritaCompanion(d, e.target.checked)}
+                          />
+                          Permitir escrever e aprovar permissões
+                        </label>
                       </div>
                     )}
                     {editandoBancadasId === d.device_id && (

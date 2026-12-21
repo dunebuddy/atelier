@@ -1,7 +1,10 @@
 package br.com.atelier.companion.data
 
 import br.com.atelier.companion.model.*
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+
+private val SEM_CARGA = MutableStateFlow(false)
 
 interface CompanionRepository {
     val tema: StateFlow<Tema>
@@ -21,6 +24,22 @@ interface CompanionRepository {
     val tarefas: StateFlow<List<TarefaOrquestrador>>
     val canais: StateFlow<List<CanalSwarm>>
     val mensagens: StateFlow<List<MensagemSwarm>>
+
+    /** `true` enquanto a lista inicial de conversas ainda está a caminho (tela vazia ≠ bancada vazia). */
+    val carregandoConversas: StateFlow<Boolean>
+        get() = SEM_CARGA
+
+    /** `true` quando há mensagens anteriores às já carregadas na conversa aberta (lazy ao rolar para cima). */
+    val temMaisAnteriores: StateFlow<Boolean>
+        get() = SEM_CARGA
+
+    /** `true` enquanto uma página de mensagens anteriores está a caminho. */
+    val carregandoAnteriores: StateFlow<Boolean>
+        get() = SEM_CARGA
+
+    /** `true` quando a última página anterior falhou: pausa o disparo automático por scroll (o botão manual segue). */
+    val erroAnteriores: StateFlow<Boolean>
+        get() = SEM_CARGA
 
     suspend fun parearDemo()
 
@@ -48,6 +67,24 @@ interface CompanionRepository {
     suspend fun baixar(caminho: String)
 
     suspend fun cancelarTransferencia()
+
+    /**
+     * A conversa passou a ser a exibida: assina o streaming ao vivo e carrega plano e tarefas.
+     * Na prévia os dados já estão em memória, então não faz nada.
+     */
+    suspend fun abrirConversa(conversa: String) {}
+
+    /** Pede a página de mensagens anteriores às já carregadas de [conversa] e a funde no fio. */
+    suspend fun carregarAnteriores(conversa: String) {}
+
+    /** Recarrega a lista de conversas da bancada (botão "Atualizar" do estado vazio). */
+    suspend fun recarregarConversas() {}
+
+    /** Carrega os canais do Swarm (gaveta e tela do Swarm). */
+    suspend fun atualizarSwarm() {}
+
+    /** Carrega as mensagens do [canal] ao abri-lo. */
+    suspend fun abrirCanalSwarm(canal: String) {}
 
     suspend fun marcarLido(canal: String)
 

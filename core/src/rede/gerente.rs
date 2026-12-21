@@ -293,6 +293,10 @@ pub struct DispositivoUi {
     /// envelopes `K_bancada` vigentes no log). Vazio para qualquer outro papel/estado.
     #[serde(default)]
     pub bancadas_autorizadas: Vec<String>,
+    /// Só para `Companion` ativo: o celular está restrito a somente leitura (não envia texto nem aprova
+    /// permissões). `false` = escrita e permissões liberadas, o padrão nas bancadas autorizadas.
+    #[serde(default)]
+    pub somente_leitura: bool,
 }
 
 /// Pedido de aprovação humana pendente no dispositivo confiável (PAKE ou QR).
@@ -2501,6 +2505,13 @@ impl RedeGerente {
             mapa
         };
 
+        let companions_somente_leitura = self
+            .cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .local
+            .companions_somente_leitura
+            .clone();
         let agora = agora_unix_secs();
         let mut dispositivos = Vec::with_capacity(registros.len());
         for mut reg in registros {
@@ -2543,6 +2554,9 @@ impl RedeGerente {
                 reg.enderecos = mesclados;
             }
 
+            let somente_leitura = reg.papel == PapelDispositivo::Companion
+                && reg.status == EstadoDispositivo::Ativo
+                && companions_somente_leitura.contains(&reg.device_id);
             dispositivos.push(DispositivoUi {
                 registro: reg,
                 device_pub_hex: hex_minusculo(&pk),
@@ -2552,6 +2566,7 @@ impl RedeGerente {
                 online,
                 rota,
                 bancadas_autorizadas,
+                somente_leitura,
             });
         }
 
@@ -6949,6 +6964,7 @@ impl RedeGerente {
     async fn parar_ouvintes_e_conexoes(&self) {
         let _guard = self.ouvintes_lock.lock().await;
         self.parar_ouvintes_e_conexoes_sem_lock().await;
+        self.definir_erro_inicializacao(None);
     }
 
     async fn parar_ouvintes_e_conexoes_sem_lock(&self) {
@@ -6961,7 +6977,6 @@ impl RedeGerente {
 
         let rt_opt = self.runtime.lock().await.take();
         self.runtime_ativo_flag.store(false, Ordering::SeqCst);
-        self.definir_erro_inicializacao(None);
         *self.enderecos_cache.write().unwrap_or_else(|e| e.into_inner()) = Vec::new();
         *self
             .proprio_pub_cache
@@ -12461,7 +12476,7 @@ impl RedeGerente {
                 let g = Arc::clone(self);
                 let bid = bancada_id.clone();
                 let cu = conversa_uuid.clone();
-                let prep = tokio::task::spawn_blocking(move || -> Result<(String, i64, i64), String> {
+                let prep = tokio::task::spawn_blocking(move || -> Result<(String, i64, i64, PapelDispositivo), String> {
                     let (reg, bancs, bloqueado) = g
                         .carregar_contexto_par_rpc_sync(&par_pub)
                         .map_err(|e| e.to_string())?;
@@ -12492,14 +12507,20 @@ impl RedeGerente {
                     let geracao = crate::conversa::banco::ler(&conn, conv_id)
                         .map(|l| l.mandatario_geracao)
                         .unwrap_or(0);
-                    Ok((caminho, conv_id, geracao))
+                    Ok((caminho, conv_id, geracao, reg.papel))
                 })
                 .await;
 
                 match prep {
-                    Ok(Ok((caminho, conv_id, mut geracao_atual))) => {
+                    Ok(Ok((caminho, conv_id, mut geracao_atual, papel_assinante))) => {
                         match crate::conversa::assinar_conversa_remota(&caminho, conv_id) {
-                            Ok((guard_remoto, mut rx_ev, foto_inicial, geracao_inicial)) => {
+                            Ok((guard_remoto, mut rx_ev, mut foto_inicial, geracao_inicial)) => {
+                                // Companion: foto enxuta (última página leve) + deltas compactos; as páginas
+                                // anteriores vêm sob demanda por `conversa_historico_req`. `Par` não muda nada.
+                                let para_companion = papel_assinante == PapelDispositivo::Companion;
+                                if para_companion {
+                                    companion_rpc::enxugar_foto_para_companion(&mut foto_inicial);
+                                }
                                 geracao_atual = geracao_inicial.max(geracao_atual);
                                 let sub_id = self.prox_sub_id.fetch_add(1, Ordering::Relaxed);
                                 let tx_stream = tx_out.clone();
@@ -12530,8 +12551,21 @@ impl RedeGerente {
                                     while envio_ok {
                                         match rx_ev.recv().await {
                                             Ok(texto) => {
-                                                let evento: Value = serde_json::from_str(&texto)
+                                                let mut evento: Value = serde_json::from_str(&texto)
                                                     .unwrap_or_else(|_| json!({ "bruto": texto }));
+                                                if para_companion && evento["op"] == "tudo" {
+                                                    companion_rpc::enxugar_foto_para_companion(&mut evento);
+                                                } else if para_companion
+                                                    && evento["op"] == "ev"
+                                                    && let Some(i) = evento["i"].as_u64()
+                                                    && !evento["ev"].is_null()
+                                                {
+                                                    // bastidor (pensamento, retorno, ferramenta oculta) não vai ao celular
+                                                    match companion_rpc::compactar_evento_companion(i as usize, &evento["ev"]) {
+                                                        Some(compacto) => evento["ev"] = compacto,
+                                                        None => continue,
+                                                    }
+                                                }
                                                 if let Some(g) = evento
                                                     .get("conversa")
                                                     .and_then(|c| c.get("mandatario_geracao"))
@@ -12715,10 +12749,12 @@ impl RedeGerente {
                         );
                     }
 
-                    // C2: opt-in estritamente local em ConfigLocal (jamais lido do `estado` sincronizado).
+                    // C2: a trava é estritamente local em ConfigLocal (jamais lida do `estado` sincronizado). A bancada
+                    // já passou pela allowlist da política, então escrita e permissões vêm liberadas por padrão;
+                    // só um celular marcado em `companions_somente_leitura` fica de fora.
                     let companion_permitido = {
                         let cfg = g.cfg.read().unwrap_or_else(|e| e.into_inner());
-                        cfg.local.conversas_companion_permitidas.contains(&cu)
+                        !cfg.local.companions_somente_leitura.contains(&reg.device_id)
                     };
                     let (sha256_real_opt, tipo_opcao_opt, spec_pergunta_opt) = match &acao_val {
                         AcaoConversaRemota::Permissao { evento, opcao, .. } => {
@@ -13693,6 +13729,7 @@ impl RedeGerente {
             // Companion Android v0.6.0: quadros tratados em `companion_rpc.rs`; respostas/eventos recebidos são ignorados.
             m @ (MensagemRpc::CompanionHello { .. }
             | MensagemRpc::ConversaListarReq { .. }
+            | MensagemRpc::ConversaHistoricoReq { .. }
             | MensagemRpc::ConversaExplorarReq { .. }
             | MensagemRpc::ConversaArquivoAbrirReq { .. }
             | MensagemRpc::ConversaArquivoChunkPedido { .. }
@@ -13706,6 +13743,7 @@ impl RedeGerente {
             }
             MensagemRpc::CompanionHelloResp { .. }
             | MensagemRpc::ConversaListarResp { .. }
+            | MensagemRpc::ConversaHistoricoResp { .. }
             | MensagemRpc::ConversaExplorarResp { .. }
             | MensagemRpc::ConversaArquivoAbrirResp { .. }
             | MensagemRpc::ConversaArquivoChunkResp { .. }
@@ -14757,6 +14795,63 @@ impl RedeGerente {
             cwd_local: cwd_final_efetivo,
             aviso: None,
         })
+    }
+
+    /// Liga ou desliga o modo somente leitura de um celular (`[local.companions_somente_leitura]`, estritamente local).
+    /// Por padrão um celular com bancada autorizada escreve e aprova permissões; com `somente_leitura = true` ele só
+    /// lê (a assinatura P-256 das permissões de comando, o kill-switch e a proibição de `K_cofre_sync`/`K_canal`
+    /// seguem valendo em qualquer modo). Exige admin local e um `Companion` ativo. Devolve o valor gravado.
+    pub async fn definir_companion_somente_leitura(&self, device_id: &str, somente_leitura: bool) -> ResRede<bool> {
+        self.exigir_admin_local_async().await?;
+        let alvo = device_id.trim();
+        if alvo.is_empty() {
+            return Err(ErroRede::Invalido("informe o dispositivo (celular) a alterar".into()));
+        }
+        let caminho = self.caminho_catalogo();
+        let alvo_s = alvo.to_string();
+        let reg = tokio::task::spawn_blocking(move || -> ResRede<RegistroDispositivo> {
+            let cat = CatalogoDono::abrir(&caminho)?;
+            let estado = cat.reconstruir_estado_atual()?;
+            let reg = localizar_dispositivo(&estado, &alvo_s)?.clone();
+            if reg.papel != PapelDispositivo::Companion {
+                return Err(ErroRede::NaoAutorizado(format!(
+                    "'{}' não é um celular (Companion): só o Companion tem modo somente leitura",
+                    reg.nome
+                )));
+            }
+            if reg.status != EstadoDispositivo::Ativo
+                || estado.revogados.contains(&reg.device_pub)
+                || cat.esta_suspenso(&reg.device_pub)?
+            {
+                return Err(ErroRede::DispositivoRevogado(format!(
+                    "o celular '{}' não está ativo na rede (revogado, aposentado ou suspenso)",
+                    reg.nome
+                )));
+            }
+            Ok(reg)
+        })
+        .await
+        .map_err(|e| ErroRede::Io(format!("falha ao ler o celular: {e}")))??;
+        {
+            let mut cfg = self.cfg.write().unwrap_or_else(|e| e.into_inner());
+            let mudou = if somente_leitura {
+                cfg.local.companions_somente_leitura.insert(reg.device_id.clone())
+            } else {
+                cfg.local.companions_somente_leitura.remove(&reg.device_id)
+            };
+            if mudou {
+                bancada::salvar_em(&self.caminho_config(), &cfg).map_err(|e| ErroRede::Io(e.to_string()))?;
+            }
+        }
+        // cada RPC relê `cfg.local` a cada pedido: vale já na próxima ação do celular, sem derrubar a conexão
+        self.invalidar_cache_estado();
+        self.emitir_tela(json!({
+            "acao": "rede",
+            "evento": "companion_somente_leitura",
+            "device_id": reg.device_id,
+            "somente_leitura": somente_leitura,
+        }));
+        Ok(somente_leitura)
     }
 
     /// Habilita ou desabilita o opt-in estritamente local (`[local.conversas_companion_permitidas]`)
@@ -20477,7 +20572,16 @@ mod testes {
             BACKOFFS_CURTOS,
         ));
 
-        // Espera o primeiro aviso determinístico (evita corrida quando o runner do CI está carregado).
+        // Espera o primeiro erro determinístico (evita corrida quando um `estado_mudou` anterior ou
+        // carga alta no runner do CI faz o teste acordar antes da 1ª tentativa terminar).
+        let primeiro_erro = tokio::time::timeout(Duration::from_secs(5), async {
+            while no.erro_inicializacao_atual().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(primeiro_erro.is_ok(), "deveria registrar o primeiro erro de chaveiro trancado");
+        // Espera o primeiro `estado_mudou` sair (e drena eventuais residuais do teardown anterior).
         let primeiro_aviso = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let ev = rx.recv().await.expect("canal de eventos ativo");
@@ -20490,6 +20594,7 @@ mod testes {
         })
         .await;
         assert!(primeiro_aviso.is_ok(), "deveria emitir o primeiro estado_mudou de erro");
+        while rx.try_recv().is_ok() {}
 
         // Várias iterações do loop de 20ms dentro da janela do disjuntor (5s).
         tokio::time::sleep(Duration::from_millis(120)).await;

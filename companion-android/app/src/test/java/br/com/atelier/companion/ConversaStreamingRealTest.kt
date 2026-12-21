@@ -1,0 +1,343 @@
+package br.com.atelier.companion
+
+import br.com.atelier.companion.data.wire.CodecQuadrosRpc
+import br.com.atelier.companion.data.wire.OpStreaming
+import br.com.atelier.companion.data.wire.ProjecaoConversa
+import br.com.atelier.companion.data.wire.QuadroRpc
+import br.com.atelier.companion.data.wire.RpcCompanionRepository
+import br.com.atelier.companion.platform.network.PonteTransporte
+import br.com.atelier.companion.platform.network.RotaRede
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * `conversa_streaming` no formato nativo do desktop (`core/src/rede/gerente.rs` +
+ * `core/src/conversa/mod.rs`): o `op` vem DENTRO de `evento` e o fio é indexado pela posição.
+ */
+class ConversaStreamingRealTest {
+    private val conv = "conv-43"
+
+    private fun quadro(evento: String, opRaiz: String? = null): String =
+        buildString {
+            append("""{"tipo":"conversa_streaming","bancada_id":"banc-1","conversa_uuid":"$conv",""")
+            append(""""mandatario_geracao":1,""")
+            if (opRaiz != null) append(""""op":"$opRaiz",""")
+            append(""""evento":$evento}""")
+        }
+
+    private val snapshot =
+        """
+        {
+          "op": "tudo",
+          "conversa": {"id": 43, "titulo": "Conversa 43", "mandatario_geracao": 1},
+          "estado": {}, "trabalhando": true, "iniciando": false, "fila": [], "equipe": [], "pendencias": [],
+          "eventos": [
+            {"tipo":"usuario","texto":"Corrige o Companion","anexos":[],"hora":"2026-12-20T10:00:00-03:00"},
+            {"tipo":"pensamento","agente":"claude","texto":"hmm, devo olhar o repositório...","fim":"x"},
+            {"tipo":"texto","agente":"claude","texto":"Vou ler os arquivos."},
+            {"tipo":"ferramenta","agente":"claude","id":"t1","titulo":"Read Quadros.kt","kind":"read","status":"completed",
+             "diffs":[],"saida":"${"x".repeat(5000)}","locais":["/src/Quadros.kt"]},
+            {"tipo":"ferramenta","agente":"claude","id":"t2","titulo":"gradlew test","kind":"execute","status":"completed",
+             "diffs":[],"saida":"ok","locais":[]},
+            {"tipo":"ferramenta","agente":"claude","id":"t3","titulo":"Edit Quadros.kt","kind":"edit","status":"completed",
+             "diffs":[{"caminho":"/src/Quadros.kt","antes":"a","depois":"b"}],"saida":"","locais":["/src/Quadros.kt"]},
+            {"tipo":"ferramenta","agente":"claude","id":"t4","titulo":"passo do subagente","kind":"read","pai":"t0","status":"completed"},
+            {"tipo":"texto","agente":"claude","texto":"Pronto, ajustei."},
+            {"tipo":"aviso","texto":"Servidor lento","nivel":"info"},
+            {"tipo":"pergunta","agente":"claude","spec":{"pergunta":"Sobe a versão?","opcoes":["Sim","Não"],"livre":false},"resposta":null},
+            {"tipo":"ferramenta","agente":"claude","id":"t5","titulo":"git status","kind":"execute","status":"pending"}
+          ]
+        }
+        """
+            .trimIndent()
+
+    private fun brutos(json: String): List<JSONObject> {
+        val arr = JSONObject(json).getJSONArray("eventos")
+        return List(arr.length()) { ProjecaoConversa.compactar(arr.getJSONObject(it)) }
+    }
+
+    // ---- codec ----
+
+    @Test
+    fun `op dentro de evento vira TUDO sem op na raiz`() {
+        val q = CodecQuadrosRpc.desserializar(quadro(snapshot)) as QuadroRpc.ConversaStreaming
+        assertEquals(OpStreaming.TUDO, q.op)
+        assertEquals(1L, q.mandatarioGeracao)
+    }
+
+    @Test
+    fun `op atrasou e lag dentro de evento viram ATRASOU`() {
+        for (op in listOf("atrasou", "lag")) {
+            val q =
+                CodecQuadrosRpc.desserializar(quadro("""{"op":"$op"}""")) as QuadroRpc.ConversaStreaming
+            assertEquals(OpStreaming.ATRASOU, q.op)
+        }
+    }
+
+    @Test
+    fun `ev meta e fim dentro de evento viram DELTA`() {
+        for (op in listOf("ev", "texto", "pensando", "trabalhando", "meta", "fim", "limpar")) {
+            val q =
+                CodecQuadrosRpc.desserializar(quadro("""{"op":"$op","i":0}""")) as QuadroRpc.ConversaStreaming
+            assertEquals(op, OpStreaming.DELTA, q.op)
+        }
+    }
+
+    @Test
+    fun `op na raiz continua valendo e evento sem op e DELTA`() {
+        val raiz = CodecQuadrosRpc.desserializar(quadro("""{"eventos":[]}""", "tudo")) as QuadroRpc.ConversaStreaming
+        assertEquals(OpStreaming.TUDO, raiz.op)
+        val sem = CodecQuadrosRpc.desserializar(quadro("""{"id":9,"texto":"ok"}""")) as QuadroRpc.ConversaStreaming
+        assertEquals(OpStreaming.DELTA, sem.op)
+    }
+
+    // ---- projeção ----
+
+    @Test
+    fun `projecao agrupa ferramentas em acoes e ignora pensamento e subagente`() {
+        val msgs = ProjecaoConversa.projetar(conv, brutos(snapshot), ocultarPerguntaEm = 9)
+        // usuario(0), texto(2) com ferramentas 3-5 no próximo texto(7), aviso(8) e as acoes finais (10)
+        assertEquals(listOf(0L, 2L, 7L, 8L), msgs.map { it.evento })
+        assertTrue(msgs[0].dePaulo)
+        assertEquals("Corrige o Companion", msgs[0].texto)
+        assertFalse(msgs[1].dePaulo)
+        assertEquals("Vou ler os arquivos.", msgs[1].texto)
+        assertTrue(msgs[1].acoes.isEmpty())
+        assertEquals("Pronto, ajustei.", msgs[2].texto)
+        assertEquals(
+            listOf("Leu Quadros.kt", "Executou gradlew test", "Editou Quadros.kt"),
+            msgs[2].acoes,
+        )
+        assertEquals("/src/Quadros.kt", msgs[2].arquivo)
+        // ferramenta do fim do turno se junta à última mensagem do agente (aviso)
+        assertEquals(listOf("Executou git status"), msgs[3].acoes)
+    }
+
+    @Test
+    fun `ferramenta logo apos mensagem do usuario vira bloco proprio`() {
+        val j =
+            """{"eventos":[{"tipo":"usuario","texto":"oi"},
+            {"tipo":"ferramenta","titulo":"ls","kind":"execute","status":"pending"}]}"""
+        val msgs = ProjecaoConversa.projetar(conv, brutos(j))
+        assertEquals(2, msgs.size)
+        assertEquals(1L, msgs[1].evento)
+        assertEquals("", msgs[1].texto)
+        assertEquals(listOf("Executou ls"), msgs[1].acoes)
+    }
+
+    @Test
+    fun `usuario so com anexo mostra o nome e texto vazio some`() {
+        val j =
+            """{"eventos":[{"tipo":"usuario","texto":"","anexos":[{"nome":"foto.png","tipo":"image"}]},
+            {"tipo":"texto","texto":"   "},{"tipo":"usuario","texto":""}]}"""
+        val msgs = ProjecaoConversa.projetar(conv, brutos(j))
+        assertEquals(1, msgs.size)
+        assertEquals("📎 foto.png", msgs[0].texto)
+    }
+
+    @Test
+    fun `pergunta respondida aparece no historico e dispensada nao`() {
+        val j =
+            """{"eventos":[
+            {"tipo":"pergunta","spec":{"pergunta":"Qual?","opcoes":["A","B"]},"resposta":"A"},
+            {"tipo":"pergunta","spec":{"pergunta":"Velha?"},"resposta":null,"dispensada":true}]}"""
+        val b = brutos(j)
+        val msgs = ProjecaoConversa.projetar(conv, b)
+        assertEquals(1, msgs.size)
+        assertEquals("Qual?\n→ A", msgs[0].texto)
+        assertNull(ProjecaoConversa.perguntaAberta(conv, b))
+    }
+
+    @Test
+    fun `pergunta aberta vira cartao com opcoes`() {
+        val (i, cartao) = ProjecaoConversa.perguntaAberta(conv, brutos(snapshot))!!
+        assertEquals(9, i)
+        assertEquals(9L, cartao.evento)
+        assertEquals("Sobe a versão?", cartao.titulo)
+        assertEquals(listOf("Sim", "Não"), cartao.opcoes)
+        assertFalse(cartao.textoLivre)
+    }
+
+    @Test
+    fun `compactar descarta saida enorme da ferramenta`() {
+        val c = ProjecaoConversa.compactar(brutos(snapshot)[3])
+        assertFalse(c.has("saida"))
+        assertEquals("/src/Quadros.kt", c.getJSONArray("locais").getString(0))
+    }
+
+    // ---- repositório de ponta a ponta ----
+
+    private class Ponte : PonteTransporte {
+        val enviadas = CopyOnWriteArrayList<QuadroRpc>()
+        val recebidas = MutableSharedFlow<String>(extraBufferCapacity = 256)
+
+        override suspend fun reconectar(rota: RotaRede) = true
+
+        override suspend fun enviarQuadro(json: String) {
+            val q = CodecQuadrosRpc.desserializar(json)
+            enviadas.add(q)
+            val resposta: QuadroRpc =
+                when (q) {
+                    is QuadroRpc.CompanionHello ->
+                        QuadroRpc.CompanionHelloResp(
+                            ok = true,
+                            mandatarioDeviceId = "dev-arch",
+                            mandatarioNome = "Arch",
+                            rota = "LAN",
+                            vigenciaAte = 1_900_000_000L,
+                            bancadasAutorizadas = listOf("banc-1"),
+                        )
+                    is QuadroRpc.ConversaListarReq -> QuadroRpc.ConversaListarResp(q.requestUuid, true, emptyList())
+                    else -> return
+                }
+            recebidas.subscriptionCount.first { it > 0 }
+            recebidas.emit(CodecQuadrosRpc.serializar(resposta))
+        }
+
+        override fun quadrosRecebidos(): Flow<String> = recebidas
+
+        override suspend fun baixarCargaP0(bancadaId: String, caminho: String, aoProgredir: (Float) -> Unit) = true
+
+        override suspend fun cancelarCargaP0() {}
+    }
+
+    private suspend fun aguardar(condicao: () -> Boolean) =
+        withTimeout(3_000L) { while (!condicao()) delay(10) }
+
+    private fun comRepo(bloco: suspend (RpcCompanionRepository, Ponte) -> Unit) = runBlocking {
+        val escopo = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val ponte = Ponte()
+        var seq = 0
+        val repo =
+            RpcCompanionRepository(
+                ponte = ponte,
+                escopo = escopo,
+                bancadaId = "banc-1",
+                deviceId = "cel-01",
+                timeoutMs = 2_000L,
+                gerarUuid = { "req-${++seq}" },
+                agora = { 1_800_000_000L },
+            )
+        try {
+            assertTrue(repo.conectar(RotaRede.LAN))
+            ponte.recebidas.subscriptionCount.first { it > 0 }
+            bloco(repo, ponte)
+        } finally {
+            repo.encerrar()
+            escopo.cancel()
+        }
+    }
+
+    @Test
+    fun `snapshot real preenche mensagens, em resposta e cartao de pergunta`() = comRepo { repo, ponte ->
+        ponte.recebidas.emit(quadro(snapshot))
+        aguardar { repo.eventos.value.isNotEmpty() }
+        val msgs = repo.eventos.value.filter { it.conversa == conv }
+        // a pergunta aberta vira cartão: sai do histórico
+        assertEquals(listOf(0L, 2L, 7L, 8L), msgs.map { it.evento })
+        assertEquals(conv, repo.emResposta.value)
+        assertEquals(9L, repo.pergunta.value.evento)
+        assertEquals(conv, repo.pergunta.value.conversa)
+        assertEquals(listOf("Sim", "Não"), repo.pergunta.value.opcoes)
+    }
+
+    @Test
+    fun `snapshot com trabalhando false limpa em resposta`() = comRepo { repo, ponte ->
+        repo.emResposta.value = conv
+        ponte.recebidas.emit(
+            quadro("""{"op":"tudo","trabalhando":false,"eventos":[{"tipo":"texto","texto":"oi"}]}""")
+        )
+        aguardar { repo.eventos.value.isNotEmpty() }
+        assertNull(repo.emResposta.value)
+        assertEquals("oi", repo.eventos.value.single().texto)
+    }
+
+    @Test
+    fun `deltas ev meta e fim atualizam o fio`() = comRepo { repo, ponte ->
+        ponte.recebidas.emit(
+            quadro("""{"op":"tudo","trabalhando":false,"eventos":[{"tipo":"usuario","texto":"oi"}]}""")
+        )
+        aguardar { repo.eventos.value.size == 1 }
+
+        // evento novo no fim (i == tamanho)
+        ponte.recebidas.emit(quadro("""{"op":"ev","i":1,"ev":{"tipo":"texto","agente":"claude","texto":"Olá"}}"""))
+        aguardar { repo.eventos.value.size == 2 }
+        assertEquals("Olá", repo.eventos.value[1].texto)
+
+        // o mesmo evento, agora com mais texto (substitui, não duplica)
+        ponte.recebidas.emit(quadro("""{"op":"ev","i":1,"ev":{"tipo":"texto","agente":"claude","texto":"Olá, Paulo"}}"""))
+        aguardar { repo.eventos.value[1].texto == "Olá, Paulo" }
+        assertEquals(2, repo.eventos.value.size)
+
+        // ferramenta chega e se junta à mensagem anterior como ação
+        ponte.recebidas.emit(
+            quadro("""{"op":"ev","i":2,"ev":{"tipo":"ferramenta","id":"t","titulo":"ls","kind":"execute","status":"pending"}}""")
+        )
+        aguardar { repo.eventos.value[1].acoes.isNotEmpty() }
+        assertEquals(listOf("Executou ls"), repo.eventos.value[1].acoes)
+        assertEquals(2, repo.eventos.value.size)
+
+        // meta com trabalhando true / fim
+        ponte.recebidas.emit(quadro("""{"op":"meta","trabalhando":true,"iniciando":false,"fila":[]}"""))
+        aguardar { repo.emResposta.value == conv }
+        ponte.recebidas.emit(quadro("""{"op":"fim","motivo":"fim"}"""))
+        aguardar { repo.emResposta.value == null }
+    }
+
+    @Test
+    fun `delta com seq longe entra direto no fio sem pedir snapshot`() = comRepo { repo, ponte ->
+        ponte.recebidas.emit(quadro("""{"op":"tudo","eventos":[{"tipo":"texto","texto":"a"}]}"""))
+        aguardar { repo.eventos.value.size == 1 }
+        ponte.recebidas.emit(quadro("""{"op":"ev","i":7,"ev":{"tipo":"texto","texto":"longe"}}"""))
+        aguardar { repo.eventos.value.size == 2 }
+        assertEquals(listOf(0L, 7L), repo.eventos.value.map { it.evento })
+        assertFalse(ponte.enviadas.any { it is QuadroRpc.ConversaAssinar })
+    }
+
+    @Test
+    fun `atrasou dentro de evento pede snapshot completo`() = comRepo { _, ponte ->
+        ponte.recebidas.emit(quadro("""{"op":"atrasou"}"""))
+        aguardar { ponte.enviadas.any { it is QuadroRpc.ConversaAssinar && it.ultimoEvento == null } }
+    }
+
+    @Test
+    fun `limpar esvazia a conversa e chunk de texto concatena`() = comRepo { repo, ponte ->
+        ponte.recebidas.emit(quadro("""{"op":"tudo","eventos":[{"tipo":"texto","texto":"abc"}]}"""))
+        aguardar { repo.eventos.value.size == 1 }
+        ponte.recebidas.emit(quadro("""{"op":"texto","i":0,"d":"def"}"""))
+        aguardar { repo.eventos.value.single().texto == "abcdef" }
+        ponte.recebidas.emit(quadro("""{"op":"limpar"}"""))
+        aguardar { repo.eventos.value.isEmpty() }
+    }
+
+    @Test
+    fun `formato legado de teste segue funcionando`() = comRepo { repo, ponte ->
+        ponte.recebidas.emit(
+            quadro("""{"eventos":[{"evento":1,"texto":"Inicio","de_paulo":true}]}""", "tudo")
+        )
+        aguardar { repo.eventos.value.size == 1 }
+        assertTrue(repo.eventos.value[0].dePaulo)
+        ponte.recebidas.emit(quadro("""{"evento":2,"texto":"Resposta","de_paulo":false}"""))
+        aguardar { repo.eventos.value.size == 2 }
+        assertEquals(listOf(1L, 2L), repo.eventos.value.map { it.evento })
+        repo.emResposta.value = conv
+        ponte.recebidas.emit(quadro("""{"evento":2,"texto":"Resposta final","concluido":true}"""))
+        aguardar { repo.emResposta.value == null }
+        assertEquals("Resposta final", repo.eventos.value[1].texto)
+    }
+}

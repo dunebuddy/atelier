@@ -21,6 +21,7 @@ import br.com.atelier.companion.model.TransferenciaP0
 import br.com.atelier.companion.platform.network.PonteTransporte
 import br.com.atelier.companion.platform.network.RotaRede
 import java.util.Base64
+import java.util.TreeMap
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
@@ -71,6 +72,23 @@ class RpcCompanionRepository(
     override val conversas = MutableStateFlow<List<ConversaResumo>>(emptyList())
     override val eventos = MutableStateFlow<List<EventoConversa>>(emptyList())
     override val emResposta = MutableStateFlow<String?>(null)
+
+    /**
+     * Janela do fio bruto (compactado) por conversa, chaveada pelo `seq` real do desktop. Só a
+     * conversa aberta mora aqui (efêmero): a última página do snapshot + o que foi paginado para
+     * cima + os deltas ao vivo. Nada disso vai para o disco.
+     */
+    private val brutosPorConversa = HashMap<String, TreeMap<Int, JSONObject>>()
+
+    override val temMaisAnteriores = MutableStateFlow(false)
+    override val carregandoAnteriores = MutableStateFlow(false)
+    override val erroAnteriores = MutableStateFlow(false)
+
+    /** Menor `seq` já carregado da conversa aberta (cursor `antes_de` da próxima página). */
+    @Volatile private var primeiroSeq: Long? = null
+
+    /** Conversa a quem pertencem [temMaisAnteriores] e [primeiroSeq]. */
+    @Volatile private var donoPaginacao: String? = null
     override val pergunta =
         MutableStateFlow(CartaoPergunta(0L, "", "", emptyList(), textoLivre = false))
     override val permissao = MutableStateFlow(CartaoPermissao(0L, "", "", "", 0L))
@@ -90,6 +108,12 @@ class RpcCompanionRepository(
 
     private val _conversaAtiva = MutableStateFlow<String?>(null)
     val conversaAtiva: StateFlow<String?> = _conversaAtiva
+
+    /** Conversa com `conversa_assinar` válido nesta conexão; zera a cada (re)conexão. */
+    @Volatile private var assinadaId: String? = null
+
+    private val _carregandoConversas = MutableStateFlow(false)
+    override val carregandoConversas: StateFlow<Boolean> = _carregandoConversas
 
     /**
      * Vazio até o `companion_hello_resp`: o QR de pareamento não traz a bancada, então ela é
@@ -146,6 +170,7 @@ class RpcCompanionRepository(
             conexao.update { it?.copy(reconectando = false) }
             return false
         }
+        assinadaId = null
         val esperaHello = CompletableDeferred<QuadroRpc.CompanionHelloResp>()
         helloPendente = esperaHello
         enviar(
@@ -178,6 +203,8 @@ class RpcCompanionRepository(
 
         Tema.nativoPorSlug(respHello.temaAtivo)?.let { temaDesktop.value = it }
 
+        // A tela principal abre assim que `conexao` existe: avisa antes que a lista ainda vem.
+        _carregandoConversas.value = true
         conexao.value =
             EstadoConexao(
                 mandatario =
@@ -194,22 +221,40 @@ class RpcCompanionRepository(
         // Somente operações idempotentes após conectar/reconectar:
         enviar(QuadroRpc.SinalAtencaoAssinar(bancadaId, _cursorAtencao.value))
         atualizarConversas()
-        _conversaAtiva.value?.let { assinarConversa(it) }
+        _conversaAtiva.value?.let { ativa ->
+            if (assinadaId != ativa) assinarConversa(ativa)
+            // Reconexão: a tela já está aberta e não pede o plano de novo.
+            escopo.launch { atualizarPlano(ativa) }
+        }
         return true
     }
 
     /** Seleciona e assina o streaming de uma conversa específica. */
     suspend fun assinarConversa(conversaUuid: String) {
-        val anterior = _conversaAtiva.value
+        val anterior = assinadaId
         if (anterior != null && anterior != conversaUuid) {
             enviar(QuadroRpc.ConversaDesassinar(bancadaId, anterior))
         }
         _conversaAtiva.value = conversaUuid
-        val ultimoId = eventos.value.filter { it.conversa == conversaUuid }.maxOfOrNull { it.evento }
+        assinadaId = conversaUuid
+        descartarOutrasConversas(conversaUuid)
+        val ultimoId =
+            synchronized(brutosPorConversa) { brutosPorConversa[conversaUuid]?.lastEntry()?.key }
+                ?.toLong()
+                ?: eventos.value.filter { it.conversa == conversaUuid }.maxOfOrNull { it.evento }
         enviar(QuadroRpc.ConversaAssinar(bancadaId, conversaUuid, ultimoEvento = ultimoId))
     }
 
     suspend fun atualizarConversas(): List<ConversaResumo> {
+        _carregandoConversas.value = true
+        try {
+            return carregarConversas()
+        } finally {
+            _carregandoConversas.value = false
+        }
+    }
+
+    private suspend fun carregarConversas(): List<ConversaResumo> {
         val reqId = gerarUuid()
         val resp =
             requisitar<QuadroRpc.ConversaListarResp>(
@@ -224,8 +269,10 @@ class RpcCompanionRepository(
         resp.conversas.forEach { geracoesPorConversa[it.conversaUuid] = it.mandatarioGeracao }
         val lista = resp.conversas.map { it.paraModelo() }
         conversas.value = lista
-        if (_conversaAtiva.value == null && lista.isNotEmpty()) {
-            _conversaAtiva.value = lista.first().id
+        // A ativa some da lista (ou ainda não existe): cai na primeira, ou em nenhuma se vazia.
+        val ativa = _conversaAtiva.value
+        if (ativa == null || lista.none { it.id == ativa }) {
+            _conversaAtiva.value = lista.firstOrNull()?.id
         }
         return lista
     }
@@ -268,6 +315,116 @@ class RpcCompanionRepository(
         if (resp.ok) {
             val novas = resp.mensagens.map { it.paraModelo() }
             mensagens.update { atual -> atual.filterNot { it.canal == canalId } + novas }
+        }
+    }
+
+    override suspend fun abrirConversa(conversa: String) {
+        // Antes de qualquer suspensão: listar pasta/abrir arquivo leem a conversa ativa.
+        val trocou = _conversaAtiva.value != conversa
+        _conversaAtiva.value = conversa
+        descartarOutrasConversas(conversa)
+        if (trocou) {
+            plano.value = emptyList()
+            tarefas.value = emptyList()
+            alterados.value = emptyList()
+        }
+        seguro("conversa_abrir_erro") {
+            if (assinadaId != conversa) assinarConversa(conversa)
+            atualizarPlano(conversa)
+        }
+    }
+
+    /**
+     * Efêmero: só a conversa aberta fica na RAM. Ao trocar, o fio, as mensagens projetadas e o
+     * estado de paginação da anterior somem na hora.
+     */
+    private fun descartarOutrasConversas(manter: String) {
+        synchronized(brutosPorConversa) { brutosPorConversa.keys.retainAll { it == manter } }
+        eventos.update { atual -> if (atual.all { it.conversa == manter }) atual else atual.filter { it.conversa == manter } }
+        if (donoPaginacao != manter) zerarPaginacao()
+    }
+
+    private fun zerarPaginacao() {
+        donoPaginacao = null
+        primeiroSeq = null
+        temMaisAnteriores.value = false
+        carregandoAnteriores.value = false
+        erroAnteriores.value = false
+    }
+
+    /** `conversa` ainda é a exibida (ou nenhuma foi escolhida): descarta o que chega de outra. */
+    private fun ehAtual(conversa: String): Boolean =
+        _conversaAtiva.value.let { it == null || it == conversa }
+
+    override suspend fun carregarAnteriores(conversa: String) {
+        if (conversa != _conversaAtiva.value || donoPaginacao != conversa) return
+        val antesDe = primeiroSeq ?: return
+        if (!temMaisAnteriores.value) return
+        if (!carregandoAnteriores.compareAndSet(false, true)) return
+        erroAnteriores.value = false
+        try {
+            val reqId = gerarUuid()
+            val resp =
+                requisitar<QuadroRpc.ConversaHistoricoResp>(
+                    reqId,
+                    QuadroRpc.ConversaHistoricoReq(reqId, bancadaId, conversa, antesDe, LIMITE_PAGINA),
+                    mutante = false,
+                )
+            if (resp == null) {
+                _ultimoErroRpc.value = ErroRpc("conversa_historico_erro", "sem resposta ao carregar anteriores")
+                erroAnteriores.value = true
+                return
+            }
+            if (!resp.ok) {
+                _ultimoErroRpc.value =
+                    ErroRpc("conversa_historico_erro", resp.erro ?: "falha ao carregar anteriores")
+                erroAnteriores.value = true
+                return
+            }
+            // trocou de conversa durante a espera: a página não pertence mais à RAM
+            if (conversa != _conversaAtiva.value || donoPaginacao != conversa) return
+            val arr = runCatching { JSONArray(resp.eventosJson) }.getOrNull() ?: JSONArray()
+            val menor =
+                synchronized(brutosPorConversa) {
+                    val mapa = brutosPorConversa.getOrPut(conversa) { TreeMap() }
+                    for (k in 0 until arr.length()) {
+                        val ev = arr.optJSONObject(k) ?: continue
+                        val seq = ev.optInt("seq", -1)
+                        if (seq < 0) continue
+                        // não pisa num evento mais novo já recebido ao vivo
+                        if (!mapa.containsKey(seq)) mapa[seq] = ProjecaoConversa.compactar(ev)
+                    }
+                    mapa.firstEntry()?.key
+                }
+            temMaisAnteriores.value = resp.temMais
+            // confia no cursor do servidor: o menor seq do mapa pode ser uma pergunta aberta antiga (seq 0)
+            primeiroSeq = resp.primeiroSeq ?: primeiroSeq ?: menor?.toLong()
+            reprojetar(conversa)
+        } finally {
+            carregandoAnteriores.value = false
+        }
+    }
+
+    override suspend fun recarregarConversas() {
+        seguro("conversa_listar_erro") { atualizarConversas() }
+    }
+
+    override suspend fun atualizarSwarm() {
+        seguro("swarm_canais_erro") { atualizarCanaisSwarm() }
+    }
+
+    override suspend fun abrirCanalSwarm(canal: String) {
+        seguro("swarm_canal_erro") { carregarMensagensSwarm(canal) }
+    }
+
+    /** Chamadas disparadas pela UI não derrubam o app se o transporte cair no meio. */
+    private suspend fun seguro(codigo: String, bloco: suspend () -> Unit) {
+        try {
+            bloco()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            _ultimoErroRpc.value = ErroRpc(codigo, e.message ?: "falha de transporte")
         }
     }
 
@@ -633,6 +790,8 @@ class RpcCompanionRepository(
             is QuadroRpc.ConversaArquivoAbrirResp ->
                 pendentes.remove(quadro.requestUuid)?.complete(quadro)
             is QuadroRpc.ConversaPlanoResp -> pendentes.remove(quadro.requestUuid)?.complete(quadro)
+            is QuadroRpc.ConversaHistoricoResp ->
+                pendentes.remove(quadro.requestUuid)?.complete(quadro)
             is QuadroRpc.SwarmCanaisListarResp ->
                 pendentes.remove(quadro.requestUuid)?.complete(quadro)
             is QuadroRpc.SwarmCanalLerResp -> pendentes.remove(quadro.requestUuid)?.complete(quadro)
@@ -646,29 +805,144 @@ class RpcCompanionRepository(
 
     private suspend fun processarStreaming(quadro: QuadroRpc.ConversaStreaming) {
         geracoesPorConversa[quadro.conversaUuid] = quadro.mandatarioGeracao
+        val conversa = quadro.conversaUuid
         when (quadro.op) {
             OpStreaming.ATRASOU -> {
                 // O servidor sinalizou lag no canal: solicita snapshot completo novamente.
-                enviar(QuadroRpc.ConversaAssinar(bancadaId, quadro.conversaUuid, ultimoEvento = null))
+                enviar(QuadroRpc.ConversaAssinar(bancadaId, conversa, ultimoEvento = null))
             }
-            OpStreaming.TUDO -> {
-                val lista = extrairEventosDeSnapshot(quadro.conversaUuid, quadro.eventoJson)
-                eventos.update { atual ->
-                    atual.filterNot { it.conversa == quadro.conversaUuid } + lista
+            OpStreaming.TUDO -> aplicarSnapshot(conversa, quadro.eventoJson)
+            OpStreaming.DELTA -> aplicarDelta(conversa, quadro.eventoJson)
+        }
+    }
+
+    /** `trabalhando` do servidor decide se a conversa está em turno (botão de parar). */
+    private fun refletirTrabalhando(conversa: String, trabalhando: Boolean) {
+        if (trabalhando) {
+            emResposta.value = conversa
+        } else if (emResposta.value == conversa) {
+            emResposta.value = null
+        }
+    }
+
+    private fun aplicarSnapshot(conversa: String, json: String) {
+        if (!ehAtual(conversa)) return
+        val obj = runCatching { JSONObject(json) }.getOrNull() ?: return
+        val arr = obj.optJSONArray("eventos")
+        val nativo =
+            arr != null &&
+                (0 until arr.length()).any { arr.optJSONObject(it)?.has("tipo") == true }
+        if (nativo) {
+            // Formato real do atelier: cada item traz o `seq` (índice original no desktop); sem
+            // `seq` (testes legados) vale a posição no array. O snapshot é só a última página.
+            val mapa = TreeMap<Int, JSONObject>()
+            for (i in 0 until arr.length()) {
+                val ev = arr.optJSONObject(i) ?: JSONObject()
+                mapa[ev.optInt("seq", i)] = ProjecaoConversa.compactar(ev)
+            }
+            synchronized(brutosPorConversa) { brutosPorConversa[conversa] = mapa }
+            donoPaginacao = conversa
+            temMaisAnteriores.value = obj.optBoolean("tem_mais", false)
+            primeiroSeq =
+                if (obj.has("primeiro_seq") && !obj.isNull("primeiro_seq")) obj.optLong("primeiro_seq")
+                else mapa.firstEntry()?.key?.toLong()
+            reprojetar(conversa)
+        } else {
+            // Formato legado/de teste: `{ evento|id, texto, de_paulo, acoes, arquivo }`.
+            synchronized(brutosPorConversa) { brutosPorConversa.remove(conversa) }
+            if (donoPaginacao == conversa) zerarPaginacao()
+            val lista = extrairEventosDeSnapshot(conversa, json)
+            eventos.update { atual -> atual.filterNot { it.conversa == conversa } + lista }
+        }
+        if (obj.has("trabalhando") && !obj.isNull("trabalhando")) {
+            refletirTrabalhando(conversa, obj.optBoolean("trabalhando", false))
+        }
+    }
+
+    private suspend fun aplicarDelta(conversa: String, json: String) {
+        if (!ehAtual(conversa)) return
+        val obj = runCatching { JSONObject(json) }.getOrNull() ?: return
+        when (val op = obj.optString("op", "")) {
+            "ev" -> {
+                val novo =
+                    (obj.optJSONObject("ev") ?: obj.optJSONObject("e") ?: obj.optJSONObject("evento"))
+                        ?: return
+                val i = obj.optInt("i", -1)
+                if (i < 0) return
+                // o fio local é só uma janela: o `seq` real entra direto, sem exigir 0..i-1
+                synchronized(brutosPorConversa) {
+                    brutosPorConversa.getOrPut(conversa) { TreeMap() }[i] = ProjecaoConversa.compactar(novo)
                 }
+                reprojetar(conversa)
             }
-            OpStreaming.DELTA -> {
-                val item = extrairEventoUnico(quadro.conversaUuid, quadro.eventoJson) ?: return
+            "texto" -> {
+                // pedaço incremental no evento `i` (o desktop atual manda o evento inteiro em "ev")
+                val i = obj.optInt("i", -1)
+                val pedaco = obj.optString("d", obj.optString("texto", ""))
+                val aplicou =
+                    synchronized(brutosPorConversa) {
+                        val ev = brutosPorConversa[conversa]?.get(i)
+                        if (ev != null && pedaco.isNotEmpty()) {
+                            ev.put("texto", ev.optString("texto", "") + pedaco)
+                            true
+                        } else false
+                    }
+                if (aplicou) reprojetar(conversa)
+            }
+            "meta", "trabalhando", "estado" -> {
+                val chave =
+                    listOf("trabalhando", "ocupado").firstOrNull { obj.has(it) && !obj.isNull(it) }
+                if (chave != null) refletirTrabalhando(conversa, obj.optBoolean(chave, false))
+            }
+            "fim" -> refletirTrabalhando(conversa, false)
+            "limpar" -> {
+                synchronized(brutosPorConversa) { brutosPorConversa[conversa] = TreeMap() }
+                if (donoPaginacao == conversa) zerarPaginacao()
+                eventos.update { atual -> atual.filterNot { it.conversa == conversa } }
+            }
+            "apagada" -> {
+                synchronized(brutosPorConversa) { brutosPorConversa.remove(conversa) }
+                if (donoPaginacao == conversa) zerarPaginacao()
+                eventos.update { atual -> atual.filterNot { it.conversa == conversa } }
+            }
+            "equipe", "pendencias", "editar_da_fila", "erro" -> Unit
+            else -> {
+                // Legado: `{ evento, texto, de_paulo, concluido }`.
+                if (op.isNotEmpty()) return
+                val item = extrairEventoObjeto(conversa, obj) ?: return
                 eventos.update { atual ->
                     val idx = atual.indexOfFirst {
                         it.conversa == item.conversa && it.evento == item.evento
                     }
                     if (idx >= 0) atual.toMutableList().also { it[idx] = item } else atual + item
                 }
-                val obj = runCatching { JSONObject(quadro.eventoJson) }.getOrNull()
-                if (obj?.optBoolean("concluido", false) == true && emResposta.value == quadro.conversaUuid) {
+                if (obj.optBoolean("concluido", false) && emResposta.value == conversa) {
                     emResposta.value = null
                 }
+            }
+        }
+    }
+
+    /** Recalcula as mensagens da conversa a partir do fio bruto e hidrata a pergunta aberta. */
+    private fun reprojetar(conversa: String) {
+        val brutos = synchronized(brutosPorConversa) { brutosPorConversa[conversa]?.let { TreeMap(it) } }
+            ?: return
+        val aberta = ProjecaoConversa.perguntaAberta(conversa, brutos)
+        val lista = ProjecaoConversa.projetar(conversa, brutos, ocultarPerguntaEm = aberta?.first)
+        eventos.update { atual -> atual.filterNot { it.conversa == conversa } + lista }
+        hidratarPerguntaDoFio(conversa, aberta?.second)
+    }
+
+    private fun hidratarPerguntaDoFio(conversa: String, aberta: CartaoPergunta?) {
+        pergunta.update { atual ->
+            when {
+                aberta != null ->
+                    // preserva a resposta já enviada daqui para o mesmo evento
+                    if (atual.conversa == conversa && atual.evento == aberta.evento) atual else aberta
+                // respondida em outro lugar (ou dispensada): o cartão desta conversa some
+                atual.conversa == conversa && atual.resposta == null ->
+                    CartaoPergunta(0L, "", "", emptyList(), textoLivre = false)
+                else -> atual
             }
         }
     }
@@ -799,6 +1073,7 @@ class RpcCompanionRepository(
         _conversaAtiva.value ?: conversas.value.firstOrNull()?.id
 
     companion object {
+        const val LIMITE_PAGINA = 15
         const val CODIGO_NAO_EH_MANDATARIO = "nao_eh_mandatario"
         const val CODIGO_GERACAO_DIVERGENTE = "geracao_divergente"
 

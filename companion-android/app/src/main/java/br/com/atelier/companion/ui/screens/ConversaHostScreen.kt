@@ -9,6 +9,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
 import br.com.atelier.companion.Sessao
 import br.com.atelier.companion.model.*
 import br.com.atelier.companion.platform.notifications.TipoAlerta
@@ -22,8 +24,15 @@ fun ConversaHostScreen(sessao: Sessao, estado: EstadoConexao) {
     val repo = sessao.repo
     val conversas by repo.conversas.collectAsState()
     val pendencias by repo.pendencias.collectAsState()
-    var id by rememberSaveable { mutableStateOf(conversas.first().id) }
-    val conversa = conversas.first { it.id == id }
+    val carregando by repo.carregandoConversas.collectAsState()
+    var id by rememberSaveable { mutableStateOf<String?>(conversas.firstOrNull()?.id) }
+    // Lista vazia (ainda carregando ou bancada sem conversa) ou `id` que sumiu: nunca lança.
+    val conversa = escolherConversa(conversas, id)
+    LaunchedEffect(conversas, conversa?.id) {
+        if (conversa != null && id != conversa.id) id = conversa.id
+    }
+    // Assina o streaming e carrega o plano da conversa exibida (inclusive a primeira, na conexão).
+    LaunchedEffect(conversa?.id) { conversa?.id?.let { repo.abrirConversa(it) } }
     val gaveta = rememberDrawerState(DrawerValue.Closed)
     val paginas = rememberPagerState { 3 }
     val escopo = rememberCoroutineScope()
@@ -74,6 +83,8 @@ fun ConversaHostScreen(sessao: Sessao, estado: EstadoConexao) {
         sessao.consumirDestino()
     }
 
+    LaunchedEffect(gaveta.isOpen) { if (gaveta.isOpen) repo.atualizarSwarm() }
+
     BackHandler(paginas.currentPage != 0 && gaveta.isClosed) {
         escopo.launch { paginas.animateScrollToPage(0) }
     }
@@ -82,15 +93,30 @@ fun ConversaHostScreen(sessao: Sessao, estado: EstadoConexao) {
         gesturesEnabled = gaveta.isOpen,
         drawerContent = {
             ModalDrawerSheet(drawerContainerColor = cores.frame, windowInsets = WindowInsets(0)) {
-                GavetaContexto(repo, id, { abrirConversa(it) }, ::atender, ::abrirSwarm) {
+                GavetaContexto(
+                    repo,
+                    conversa?.id.orEmpty(),
+                    { abrirConversa(it) },
+                    ::atender,
+                    ::abrirSwarm,
+                ) {
                     preferencias = true
                 }
             }
         },
     ) {
         Column(Modifier.testTag("tela_conversa_host")) {
-            AtelierTopBar(conversa, estado, pendencias.size, { escopo.launch { gaveta.open() } }) {
-                preferencias = true
+            AtelierTopBar(
+                conversa,
+                estado,
+                pendencias.size,
+                { escopo.launch { gaveta.open() } },
+                { preferencias = true },
+                carregando,
+            )
+            if (conversa == null) {
+                SemConversa(carregando) { escopo.launch { repo.recarregarConversas() } }
+                return@Column
             }
             ContextTabs(listOf("Conversa", "Arquivos", "Tarefas"), paginas.currentPage) {
                 escopo.launch { paginas.animateScrollToPage(it) }
@@ -101,7 +127,7 @@ fun ConversaHostScreen(sessao: Sessao, estado: EstadoConexao) {
                 verticalAlignment = Alignment.Top,
                 beyondViewportPageCount = 1,
             ) { pagina ->
-                key(id) {
+                key(conversa.id) {
                     when (pagina) {
                         0 -> ConversaTab(sessao, conversa, foco, { foco = null }) { arquivo = it }
                         1 ->
@@ -125,4 +151,27 @@ fun ConversaHostScreen(sessao: Sessao, estado: EstadoConexao) {
     arquivo?.let { VisualizadorArquivoScreen(repo, it) { arquivo = null } }
     swarm?.let { SwarmScreen(sessao, it) { swarm = null } }
     if (preferencias) FolhaConexao(sessao, estado) { preferencias = false }
+}
+
+/** Corpo da tela enquanto não há conversa a mostrar; cabeçalho e gaveta continuam acessíveis. */
+@Composable
+private fun SemConversa(carregando: Boolean, atualizar: () -> Unit) {
+    Column(
+        Modifier.fillMaxSize().padding(margem).testTag("conversa_vazia"),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        if (carregando) {
+            CircularProgressIndicator(Modifier.testTag("conversa_carregando"))
+            Spacer(Modifier.height(16.dp))
+            Text("Carregando as conversas da bancada…", color = cores.textSecondary)
+        } else {
+            Text(
+                "Nenhuma conversa nesta bancada ainda",
+                style = tipos.titleMedium,
+                textAlign = TextAlign.Center,
+            )
+            TextButton(atualizar, Modifier.testTag("btn_atualizar_conversas")) { Text("Atualizar") }
+        }
+    }
 }

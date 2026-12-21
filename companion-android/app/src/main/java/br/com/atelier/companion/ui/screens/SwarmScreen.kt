@@ -27,6 +27,8 @@ fun SwarmScreen(sessao: Sessao, inicio: String, fechar: () -> Unit) {
         if (canal == null) fechar() else escolhido = ""
     }
     BackHandler { voltar() }
+    LaunchedEffect(Unit) { sessao.repo.atualizarSwarm() }
+    LaunchedEffect(canal?.id) { if (canal != null) sessao.repo.abrirCanalSwarm(canal.id) }
     LaunchedEffect(canal?.id) { if (canal != null) sessao.repo.marcarLido(canal.id) }
     Surface(Modifier.fillMaxSize().testTag("tela_swarm")) {
         Column {

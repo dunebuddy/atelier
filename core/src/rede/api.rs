@@ -157,6 +157,10 @@ pub fn rotas(estado: Arc<Estado>) -> Router<Arc<Estado>> {
             "/api/rede/dispositivos/{id}/bancadas",
             post(atualizar_bancadas_companion),
         )
+        .route(
+            "/api/rede/dispositivos/{id}/somente-leitura",
+            post(definir_companion_somente_leitura),
+        )
         .route("/api/rede/arbitrar-fork", post(arbitrar_fork))
         .route(
             "/api/rede/reautorizar-com-semente",
@@ -218,6 +222,11 @@ struct ReqIniciarPareamento {
 struct ReqBancadasCompanion {
     #[serde(default)]
     bancadas_autorizadas: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ReqSomenteLeituraCompanion {
+    somente_leitura: bool,
 }
 
 #[derive(Deserialize)]
@@ -485,6 +494,20 @@ async fn atualizar_bancadas_companion(
         .atualizar_bancadas_companion(&id, req.bancadas_autorizadas)
         .await?;
     Ok(Json(json!({ "ok": true, "bancadas_autorizadas": lista })))
+}
+
+/// `POST /api/rede/dispositivos/{id}/somente-leitura`: restringe (ou libera) um Companion a somente leitura.
+/// Mutante (exige `x-atelier-rede-token`) e restrita ao admin local pelo próprio gerente.
+async fn definir_companion_somente_leitura(
+    State(estado): State<Arc<Estado>>,
+    Path(id): Path<String>,
+    Json(req): Json<ReqSomenteLeituraCompanion>,
+) -> ResApi<Value> {
+    let somente_leitura = estado
+        .rede
+        .definir_companion_somente_leitura(&id, req.somente_leitura)
+        .await?;
+    Ok(Json(json!({ "ok": true, "somente_leitura": somente_leitura })))
 }
 
 async fn arbitrar_fork(

@@ -16,6 +16,7 @@ use atelier_core::bancada::{self, Bancada, Config};
 use atelier_core::cofre;
 use atelier_core::conversa::chat::banco as chat_banco;
 use atelier_core::conversa::banco as conv_banco;
+use atelier_core::conversa::EstadoVivaResumo;
 use atelier_core::db;
 use atelier_core::rede::catalogo::CatalogoDono;
 use atelier_core::rede::chaveiro::{ChaveiroMemoria, CofreChavesRede};
@@ -379,6 +380,17 @@ impl Cenario {
     }
 
     fn conversa_de(&self, banc: &Bancada, titulo: &str, mandatario: &str, eventos: &[Value]) -> (i64, String) {
+        let (cid, uuid) = self.conversa_desligada_de(banc, titulo, mandatario, eventos);
+        ligar_para_teste(&banc.caminho, cid, eventos);
+        (cid, uuid)
+    }
+
+    /// Como `conversa`, mas **desligada**: só existe no banco, sem sessão em memória (o caso do celular que não a vê).
+    fn conversa_desligada(&self, banc: &Bancada, titulo: &str, eventos: &[Value]) -> (i64, String) {
+        self.conversa_desligada_de(banc, titulo, &self.dev_a.device_id, eventos)
+    }
+
+    fn conversa_desligada_de(&self, banc: &Bancada, titulo: &str, mandatario: &str, eventos: &[Value]) -> (i64, String) {
         let conn = self.no_a.abrir_banco(&banc.caminho);
         let cid = conv_banco::criar(&conn, None, "claude", Some(&banc.caminho), titulo, &json!({})).unwrap();
         conv_banco::assumir_arvore_bastao(&conn, cid, mandatario, 1, &self.dev_a.os, false).unwrap();
@@ -393,6 +405,20 @@ impl Cenario {
         self.no_a.gerente.pausar_rede().await.unwrap();
         self.no_c.gerente.pausar_rede().await.unwrap();
     }
+}
+
+/// Os testes gravam a conversa direto no banco, sem ator: faz o servidor enxergá-la como ligada no PC, com as
+/// perguntas abertas de `eventos` como pendências (o que a memória diria). Conversa que não passa por aqui é desligada.
+fn ligar_para_teste(bancada: &str, id: i64, eventos: &[Value]) {
+    let pendencias = eventos
+        .iter()
+        .filter(|e| e["tipo"] == "pergunta" && e["resposta"].is_null() && e["ignorada"] != true && e["dispensada"] != true)
+        .count() as u32;
+    atelier_core::conversa::forcar_estado_viva_para_teste(
+        bancada,
+        id,
+        EstadoVivaResumo { sessao_ligada: true, trabalhando: false, pendencias },
+    );
 }
 
 fn pergunta(titulo: &str) -> Value {
@@ -598,18 +624,30 @@ async fn e2e_2_listar_prioriza_pendencias_e_nao_vaza_oculta_privada() {
     assert_eq!(lista[0]["pendencias"], json!(1));
     assert_eq!(lista[0]["mandatario_device_id"], json!(c.dev_a.device_id));
     assert_eq!(lista[0]["mandatario_geracao"], json!(1));
-    assert_eq!(lista[0]["capacidades"]["enviar"], json!(false), "sem opt-in local o Companion não envia");
-    assert_eq!(lista[0]["capacidades"]["permissao"], json!(false));
+    assert_eq!(lista[0]["capacidades"]["enviar"], json!(true), "bancada autorizada: escrita liberada por padrão");
+    assert_eq!(lista[0]["capacidades"]["permissao"], json!(true));
+    assert_eq!(lista[0]["capacidades"]["responder_texto"], json!(true));
     assert_eq!(lista[0]["tem_workspace"], json!(false));
 
-    // opt-in local por conversa liga `enviar`/`permissao`
-    c.no_a.gerente.definir_companion_optin(&c.banc.caminho, id_x, true).unwrap();
+    // o toggle local do celular em somente leitura tira `enviar`/`permissao` (e devolve ao religar)
+    let dev_c = c.no_c.device().device_id;
+    c.no_a.gerente.definir_companion_somente_leitura(&dev_c, true).await.unwrap();
+    let bid = c.bid.clone();
+    let r = c
+        .cli()
+        .chamar(json!({ "tipo": "conversa_listar_req", "request_uuid": req_id(), "bancada_id": bid }), "conversa_listar_resp")
+        .await;
+    assert_eq!(r["conversas"][0]["capacidades"]["enviar"], json!(false));
+    assert_eq!(r["conversas"][0]["capacidades"]["permissao"], json!(false));
+    assert_eq!(r["conversas"][0]["capacidades"]["responder_texto"], json!(false));
+    c.no_a.gerente.definir_companion_somente_leitura(&dev_c, false).await.unwrap();
     let bid = c.bid.clone();
     let r = c
         .cli()
         .chamar(json!({ "tipo": "conversa_listar_req", "request_uuid": req_id(), "bancada_id": bid }), "conversa_listar_resp")
         .await;
     assert_eq!(r["conversas"][0]["capacidades"]["enviar"], json!(true));
+    let _ = id_x;
 
     // paginação (limite 1 → próximo deslocamento; a segunda página fecha)
     let bid = c.bid.clone();
@@ -1285,7 +1323,8 @@ async fn e2e_7b_p256_pela_rede_conversa_cmd() {
                   "opcoes": [{ "id": "opt_once", "nome": "Uma vez", "tipo": "allow_once" }],
                   "resposta": null, "hora": db::agora() })],
     );
-    c.no_a.gerente.definir_companion_optin(&c.banc.caminho, cid, true).unwrap();
+    // sem opt-in por conversa: a bancada autorizada ao celular já libera permissões (só a assinatura P-256 vale)
+    let _ = cid;
     let (kp, spki) = nova_chave_p256();
     let pub_a = c.pub_a;
     let bid = c.bid.clone();
@@ -1682,7 +1721,7 @@ async fn e2e_10_g2_tofu_p256_so_em_permissao_e_bloqueia_downgrade_v1() {
                   "opcoes": [{ "id": "opt_once", "nome": "Uma vez", "tipo": "allow_once" }],
                   "resposta": null, "hora": db::agora() })],
     );
-    c.no_a.gerente.definir_companion_optin(&c.banc.caminho, cid, true).unwrap();
+    let _ = cid;
     let (kp_lixo, spki_lixo) = nova_chave_p256();
     let (kp_real, spki_real) = nova_chave_p256();
     let comp_sk = c.no_c.signing_key(&c.dono_id);
@@ -2184,6 +2223,7 @@ impl Duo {
         let conn = self.no_a.abrir_banco(&self.banc_a.caminho);
         let cid = conv_banco::criar(&conn, None, "claude", Some(&self.banc_a.caminho), titulo, &json!({})).unwrap();
         conv_banco::assumir_arvore_bastao(&conn, cid, &self.dev_a.device_id, 1, &self.dev_a.os, false).unwrap();
+        ligar_para_teste(&self.banc_a.caminho, cid, &[]);
         conv_banco::uuid_da_conversa(&conn, cid).unwrap()
     }
 }
@@ -2433,4 +2473,276 @@ async fn e2e_16_atualizar_bancadas_recusa_computador_revogado_e_quem_nao_e_admin
 
     d.no_a.gerente.pausar_rede().await.unwrap();
     d.no_c.gerente.pausar_rede().await.unwrap();
+}
+
+
+// ============================================================================================================
+// 17. escrita e permissões liberadas por padrão; o toggle local do celular vira somente leitura
+// ============================================================================================================
+
+#[tokio::test]
+async fn e2e_17_somente_leitura_bloqueia_escrita_e_permissao_e_o_estado_da_ui_reflete() {
+    let mut c = montar("e17", false).await;
+    let (_cid, uuid) = c.conversa(&c.banc.clone(), "Escrita", &[]);
+    let dev_c = c.no_c.device().device_id;
+    let pub_a = c.pub_a;
+    let bid = c.bid.clone();
+
+    let ui_somente_leitura = |c: &Cenario| {
+        let est = c.no_a.gerente.estado_atual().unwrap();
+        let d = est.dispositivos.iter().find(|d| d.registro.papel == PapelDispositivo::Companion).unwrap();
+        d.somente_leitura
+    };
+    assert!(!ui_somente_leitura(&c), "padrão: celular escreve");
+
+    let cmd = async |c: &mut Cenario, acao: AcaoConversaRemota| -> Value {
+        let _ = c.no_c.rx_tela.resubscribe();
+        let req = req_id();
+        c.no_c
+            .gerente
+            .enviar_rpc_para_par(
+                &pub_a,
+                &MensagemRpc::ConversaCmd {
+                    request_uuid: req.clone(),
+                    bancada_id: bid.clone(),
+                    conversa_uuid: uuid.clone(),
+                    geracao_esperada: 1,
+                    acao,
+                    assinatura_permissao: None,
+                    assinatura_permissao_v2: None,
+                },
+            )
+            .await
+            .unwrap();
+        esperar_evento_tela(
+            &mut c.no_c.rx_tela,
+            Duration::from_secs(8),
+            |ev| ev["evento"] == "conversa_cmd_resp" && ev["request_uuid"] == req.as_str(),
+            "conversa_cmd_resp",
+        )
+        .await
+    };
+    let enviar = || AcaoConversaRemota::Enviar { texto: "oi".into(), anexos_uuids: vec![], referencias: vec![] };
+    let permissao = || AcaoConversaRemota::Permissao {
+        evento: 0,
+        opcao: "opt_once".into(),
+        sha256_comando: "00".repeat(32),
+        expira_em: agora_unix() + 120,
+    };
+
+    // padrão (sem nenhum opt-in): a trava de escrita não nega; a próxima barreira (a política de referências, ou o
+    // evento inexistente) é que fala, nunca `companion_sem_opt_in`
+    let r = cmd(&mut c, permissao()).await;
+    assert_ne!(r["codigo"], json!("companion_sem_opt_in"), "liberado por padrão: {r}");
+
+    // o admin restringe o celular: escrita e permissão voltam a ser negadas, e a UI mostra o interruptor
+    assert!(c.no_a.gerente.definir_companion_somente_leitura(&dev_c, true).await.unwrap());
+    assert!(ui_somente_leitura(&c));
+    for acao in [enviar(), permissao()] {
+        let r = cmd(&mut c, acao).await;
+        assert_eq!(r["ok"], json!(false), "{r}");
+        assert_eq!(r["codigo"], json!("companion_sem_opt_in"), "{r}");
+        assert!(r["erro"].as_str().unwrap_or("").contains("somente leitura") || r["motivo"].as_str().unwrap_or("").contains("somente leitura") || r.to_string().contains("somente leitura"), "{r}");
+    }
+    // `Parar` e a leitura seguem valendo em somente leitura
+    let r = cmd(&mut c, AcaoConversaRemota::Parar).await;
+    assert_ne!(r["codigo"], json!("companion_sem_opt_in"), "{r}");
+
+    // persistiu em config.toml (local) e religar remove a marca
+    assert!(c.no_a.cfg.read().unwrap().local.companions_somente_leitura.contains(&dev_c));
+    assert!(!c.no_a.gerente.definir_companion_somente_leitura(&dev_c, false).await.unwrap());
+    assert!(!ui_somente_leitura(&c));
+    assert!(c.no_a.cfg.read().unwrap().local.companions_somente_leitura.is_empty());
+    let r = cmd(&mut c, permissao()).await;
+    assert_ne!(r["codigo"], json!("companion_sem_opt_in"), "{r}");
+
+    // alvo inválido: desconhecido ou computador (Par) nunca grava nada
+    assert!(c.no_a.gerente.definir_companion_somente_leitura("nao-existe", true).await.is_err());
+    assert!(c.no_a.gerente.definir_companion_somente_leitura(&c.dev_a.device_id, true).await.is_err());
+    assert!(c.no_a.cfg.read().unwrap().local.companions_somente_leitura.is_empty());
+    c.encerrar().await;
+}
+
+// ============================================================================================================
+// 18. só conversa realmente ligada no PC: lista, `em_andamento` da memória e sinal de atenção
+// ============================================================================================================
+
+#[tokio::test]
+async fn e2e_18_conversa_desligada_nao_lista_e_nao_gera_sinal_mesmo_com_turno_preso_no_banco() {
+    let mut c = montar("e18", true).await;
+    let (id_on, uuid_on) = c.conversa(&c.banc.clone(), "Ligada", &[pergunta("Ativa?")]);
+    let (id_off, uuid_off) = c.conversa_desligada(&c.banc.clone(), "Desligada", &[pergunta("Fantasma?")]);
+    // o SQLite diz "executando" nas duas: o estado preso de uma conversa que foi desligada no meio do turno
+    {
+        let conn = c.no_a.abrir_banco(&c.banc.caminho);
+        conn.execute("UPDATE conversas SET mandatario_turno_ativo = 'executando'", []).unwrap();
+    }
+    let bid = c.bid.clone();
+    c.cli().enviar(&json!({ "tipo": "sinal_atencao_assinar", "bancada_id": bid, "apos_cursor": 0 })).await;
+    let s = c
+        .cli()
+        .esperar(Duration::from_secs(8), |v| v["tipo"] == "sinal_atencao" && v["pendencia_tipo"] == "pergunta", "pergunta da ligada")
+        .await;
+    assert_eq!(s["titulo"], json!("Ativa?"));
+    assert_eq!(s["destino"], json!(uuid_on));
+
+    let bid = c.bid.clone();
+    let r = c
+        .cli()
+        .chamar(json!({ "tipo": "conversa_listar_req", "request_uuid": req_id(), "bancada_id": bid }), "conversa_listar_resp")
+        .await;
+    let lista = r["conversas"].as_array().unwrap();
+    let uuids: Vec<&str> = lista.iter().map(|x| x["conversa_uuid"].as_str().unwrap()).collect();
+    assert_eq!(uuids, vec![uuid_on.as_str()], "só a ligada aparece: {r}");
+    assert_eq!(lista[0]["em_andamento"], json!(false), "o `executando` preso do banco não vale");
+    assert_eq!(lista[0]["pendencias"], json!(1));
+
+    // nenhum sinal da desligada, nem no que ainda chega
+    let extras = c.cli().coletar(Duration::from_millis(2500), |v| v["tipo"] == "sinal_atencao").await;
+    assert!(extras.iter().all(|v| v["destino"] != uuid_off.as_str() && v["titulo"] != "Fantasma?"), "{extras:?}");
+
+    // ligou de verdade (agente trabalhando): entra na lista com `em_andamento` real e passa a sinalizar
+    atelier_core::conversa::forcar_estado_viva_para_teste(
+        &c.banc.caminho,
+        id_off,
+        EstadoVivaResumo { sessao_ligada: true, trabalhando: true, pendencias: 1 },
+    );
+    let bid = c.bid.clone();
+    let r = c
+        .cli()
+        .chamar(json!({ "tipo": "conversa_listar_req", "request_uuid": req_id(), "bancada_id": bid }), "conversa_listar_resp")
+        .await;
+    let off = r["conversas"].as_array().unwrap().iter().find(|x| x["conversa_uuid"] == uuid_off.as_str()).expect("ligou: aparece");
+    assert_eq!(off["em_andamento"], json!(true));
+    let s2 = c
+        .cli()
+        .esperar(Duration::from_secs(8), |v| v["tipo"] == "sinal_atencao" && v["titulo"] == "Fantasma?", "ligada, agora sinaliza")
+        .await;
+    assert_eq!(s2["destino"], json!(uuid_off));
+
+    // desligou outra vez: some da lista e o sinal que estava aberto é resolvido
+    atelier_core::conversa::limpar_estado_viva_para_teste(&c.banc.caminho, id_off);
+    let bid = c.bid.clone();
+    let r = c
+        .cli()
+        .chamar(json!({ "tipo": "conversa_listar_req", "request_uuid": req_id(), "bancada_id": bid }), "conversa_listar_resp")
+        .await;
+    assert!(r["conversas"].as_array().unwrap().iter().all(|x| x["conversa_uuid"] != uuid_off.as_str()), "{r}");
+    c.cli()
+        .esperar(Duration::from_secs(8), |v| v["tipo"] == "sinal_atencao" && v["titulo"] == "Fantasma?" && v["resolvido"] == true, "sinal da desligada resolvido")
+        .await;
+    let _ = id_on;
+    c.encerrar().await;
+}
+
+
+// ============================================================================================================
+// 19. histórico efêmero + lazy: `conversa_assinar` manda só a última página leve e o resto vem por `conversa_historico_*`
+// ============================================================================================================
+
+#[tokio::test]
+async fn e2e_19_assinar_manda_foto_enxuta_e_historico_pagina_sob_demanda() {
+    let mut c = montar("e19", true).await;
+    // 30 trocas com ferramenta (300 KB de saída e de diff) e pensamento de 100 KB: ~15 MB de JSON, bem acima do frame de 4 MiB
+    let mut eventos: Vec<Value> = Vec::new();
+    for i in 0..30 {
+        eventos.push(json!({ "tipo": "usuario", "texto": format!("pergunta {i}") }));
+        eventos.push(json!({ "tipo": "pensamento", "texto": "p".repeat(100 * 1024) }));
+        eventos.push(json!({ "tipo": "ferramenta", "id": format!("t{i}"), "titulo": "Edit", "kind": "edit", "nome": "Edit",
+                             "status": "completed", "locais": ["a.rs"], "saida": "s".repeat(300 * 1024),
+                             "diffs": [{ "caminho": "a.rs", "antes": "a".repeat(150 * 1024), "depois": "b".repeat(150 * 1024) }] }));
+        eventos.push(json!({ "tipo": "texto", "texto": format!("resposta {i}") }));
+    }
+    let (cid, uuid) = c.conversa(&c.banc.clone(), "Gigante", &eventos);
+    let bruto: usize = {
+        let conn = c.no_a.abrir_banco(&c.banc.caminho);
+        let ev = conv_banco::eventos(&conn, cid).unwrap();
+        assert_eq!(ev.len(), eventos.len());
+        serde_json::to_vec(&ev).unwrap().len()
+    };
+    assert!(bruto > 12_000_000, "{bruto}");
+
+    let bid = c.bid.clone();
+    c.cli().enviar(&json!({ "tipo": "conversa_assinar", "bancada_id": bid, "conversa_uuid": uuid })).await;
+    let foto = c
+        .cli()
+        .esperar(Duration::from_secs(15), |v| v["tipo"] == "conversa_streaming" && v["evento"]["op"] == "tudo", "foto inicial enxuta")
+        .await;
+    let f = &foto["evento"];
+    let tam = serde_json::to_vec(&foto).unwrap().len();
+    assert!(tam < 1_600_000, "a foto tem {tam} bytes (o frame do canal é 4 MiB)");
+    let pagina = f["eventos"].as_array().unwrap();
+    // 12 mensagens visíveis = 6 trocas (usuário + texto); pensamento fora, ferramenta sem saída nem conteúdo de diff
+    assert_eq!(pagina.iter().filter(|e| matches!(e["tipo"].as_str(), Some("usuario" | "texto"))).count(), 12);
+    assert!(pagina.iter().all(|e| e["tipo"] != "pensamento" && e["tipo"] != "retorno"));
+    for e in pagina.iter().filter(|e| e["tipo"] == "ferramenta") {
+        assert!(e.get("saida").is_none(), "{e}");
+        assert_eq!(e["diffs"], json!([{ "caminho": "a.rs" }]));
+    }
+    let seqs: Vec<i64> = pagina.iter().map(|e| e["seq"].as_i64().unwrap()).collect();
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "ordem crescente: {seqs:?}");
+    assert_eq!(*seqs.last().unwrap(), eventos.len() as i64 - 1, "o último evento real mantém o seq do fio");
+    assert_eq!(f["tem_mais"], json!(true));
+    assert_eq!(f["primeiro_seq"], json!(seqs[0]));
+    assert!(f.get("trabalhando").is_some() && f["conversa"].is_object(), "o resto do quadro segue na foto");
+
+    // páginas anteriores sob demanda, até o começo, sem buraco nem repetição
+    let mut vistos: Vec<i64> = seqs.clone();
+    let mut cursor = f["primeiro_seq"].as_i64();
+    let mut paginas = 0;
+    loop {
+        let bid = c.bid.clone();
+        let r = c
+            .cli()
+            .chamar(
+                json!({ "tipo": "conversa_historico_req", "request_uuid": req_id(), "bancada_id": bid, "conversa_uuid": uuid,
+                        "antes_de": cursor, "limite": 10 }),
+                "conversa_historico_resp",
+            )
+            .await;
+        assert_eq!(r["ok"], json!(true), "{r}");
+        assert_eq!(r["conversa_uuid"], json!(uuid));
+        assert!(serde_json::to_vec(&r).unwrap().len() < 1_600_000);
+        let ev = r["eventos"].as_array().unwrap();
+        let s: Vec<i64> = ev.iter().map(|e| e["seq"].as_i64().unwrap()).collect();
+        assert!(s.iter().all(|x| Some(*x) < cursor), "só eventos antes do cursor: {s:?} / {cursor:?}");
+        vistos.extend(s);
+        paginas += 1;
+        if r["tem_mais"] != json!(true) {
+            break;
+        }
+        cursor = r["primeiro_seq"].as_i64();
+        assert!(cursor.is_some() && paginas < 10);
+    }
+    vistos.sort_unstable();
+    let esperado: Vec<i64> = (0..eventos.len() as i64).filter(|i| i % 4 != 1).collect(); // tudo menos o pensamento
+    assert_eq!(vistos, esperado, "o histórico inteiro, uma vez só");
+
+    // vale também em somente leitura (é leitura), mas nunca fora da bancada autorizada nem de conversa desconhecida
+    let dev_c = c.no_c.device().device_id;
+    c.no_a.gerente.definir_companion_somente_leitura(&dev_c, true).await.unwrap();
+    let bid = c.bid.clone();
+    let r = c
+        .cli()
+        .chamar(json!({ "tipo": "conversa_historico_req", "request_uuid": req_id(), "bancada_id": bid, "conversa_uuid": uuid }), "conversa_historico_resp")
+        .await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    assert_eq!(r["eventos"].as_array().unwrap().len(), pagina_len_15(&r));
+    for (bancada, conversa) in [(c.bid.clone(), "inexistente".to_string()), (c.bid_oculta.clone(), uuid.clone()), (c.bid_privada.clone(), uuid.clone())] {
+        let r = c
+            .cli()
+            .chamar(json!({ "tipo": "conversa_historico_req", "request_uuid": req_id(), "bancada_id": bancada, "conversa_uuid": conversa }), "conversa_historico_resp")
+            .await;
+        assert_eq!(r["ok"], json!(false), "{r}");
+        assert!(r["eventos"].as_array().is_none_or(Vec::is_empty));
+        assert!(r["erro"].as_str().is_some_and(|e| !e.is_empty()));
+    }
+    c.encerrar().await;
+}
+
+/// O `limite` padrão (15 mensagens visíveis) mais as ferramentas que vão junto.
+fn pagina_len_15(r: &Value) -> usize {
+    let ev = r["eventos"].as_array().unwrap();
+    assert_eq!(ev.iter().filter(|e| matches!(e["tipo"].as_str(), Some("usuario" | "texto"))).count(), 15);
+    ev.len()
 }

@@ -453,6 +453,66 @@ pub fn na_memoria(bancada: &str, id: i64) -> bool {
     viva_se_houver(bancada, id).is_some()
 }
 
+/// O que o Companion precisa saber de uma conversa viva neste PC (lido da memória, nunca do SQLite).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EstadoVivaResumo {
+    /// a conversa está ligada de verdade: a tela do PC a tem aberta, ou o agente trabalha/inicia, ou a equipe está ativa
+    pub sessao_ligada: bool,
+    /// o agente está num turno (ou iniciando) ou a equipe de tarefas está ativa
+    pub trabalhando: bool,
+    /// perguntas, permissões e relatos que esperam o Paulo
+    pub pendencias: u32,
+}
+
+/// Estados forçados só pelos testes de integração (que gravam a conversa direto no banco, sem ator).
+static VIVAS_FORCADAS_TESTE: LazyLock<Mutex<HashMap<(String, i64), EstadoVivaResumo>>> = LazyLock::new(Default::default);
+
+/// Só para testes: faz `estado_vivas_da_bancada` enxergar a conversa como o `estado` dado, sem abrir ator.
+#[doc(hidden)]
+pub fn forcar_estado_viva_para_teste(bancada: &str, id: i64, estado: EstadoVivaResumo) {
+    VIVAS_FORCADAS_TESTE.lock().unwrap_or_else(|e| e.into_inner()).insert((chave(bancada), id), estado);
+}
+
+/// Só para testes: desfaz `forcar_estado_viva_para_teste`.
+#[doc(hidden)]
+pub fn limpar_estado_viva_para_teste(bancada: &str, id: i64) {
+    VIVAS_FORCADAS_TESTE.lock().unwrap_or_else(|e| e.into_inner()).remove(&(chave(bancada), id));
+}
+
+/// O estado, em memória, de cada conversa viva da bancada. Conversa fora de `VIVAS` não aparece: está desligada.
+/// `VIVAS` só fica presa para copiar os `Arc`; cada quadro é travado depois (a ordem de `obter`: mapa, depois quadro).
+pub fn estado_vivas_da_bancada(bancada: &str) -> HashMap<i64, EstadoVivaResumo> {
+    let alvo = chave(bancada);
+    let vivas: Vec<(i64, Arc<Viva>)> = VIVAS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|((b, _), _)| *b == alvo)
+        .map(|((_, id), v)| (*id, v.clone()))
+        .collect();
+    let mut saida = HashMap::with_capacity(vivas.len());
+    for (id, v) in vivas {
+        let remotos = v.assinantes_remotos.load(Ordering::SeqCst);
+        let telas_locais = v.saida.receiver_count().saturating_sub(remotos);
+        let q = v.quadro.lock().unwrap_or_else(|e| e.into_inner());
+        let trabalhando = q.trabalhando || q.iniciando || q.equipe.iter().any(orquestra::ativa);
+        saida.insert(
+            id,
+            EstadoVivaResumo {
+                sessao_ligada: trabalhando || telas_locais > 0,
+                trabalhando,
+                pendencias: pendencias::ativas(&q.pendencias) as u32,
+            },
+        );
+    }
+    for ((b, id), e) in VIVAS_FORCADAS_TESTE.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        if *b == alvo {
+            saida.insert(*id, *e);
+        }
+    }
+    saida
+}
+
 /// Quantos assinantes remotos (`conversa.assinar`) mantêm o ator vivo (os testes conferem).
 #[doc(hidden)]
 pub fn assinantes_remotos(bancada: &str, id: i64) -> usize {
@@ -5670,5 +5730,76 @@ mod testes_issue_135 {
             ator.q(|q| q.eventos[idx]["texto"].clone()),
             json!("trecho em streaming...")
         );
+    }
+}
+
+#[cfg(test)]
+mod testes_estado_vivas {
+    use super::*;
+
+    /// Põe uma conversa viva em `VIVAS` (sem ator) com o quadro dado; devolve a `Viva` para o teste mexer na tela.
+    fn viva_em_vivas(bancada: &str, id: i64, trabalhando: bool, pendentes: Vec<Value>) -> Arc<Viva> {
+        let conn = db::abrir_em_memoria();
+        let cid = banco::criar(&conn, None, "claude", None, "Viva", &json!({})).unwrap();
+        let linha = banco::ler(&conn, cid).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let viva = Arc::new(Viva {
+            bancada: bancada.to_string(),
+            cmd: tx,
+            saida: broadcast::channel(16).0,
+            quadro: Mutex::new(Quadro {
+                linha, eventos: vec![], trabalhando, iniciando: false, fila: vec![], proximo_id: 1, fila_passou: 0,
+                sugestao: None, equipe: vec![], pendencias: pendentes, saude: None,
+            }),
+            assinantes_remotos: Arc::new(AtomicUsize::new(0)),
+        });
+        VIVAS.lock().unwrap().insert((chave(bancada), id), viva.clone());
+        viva
+    }
+
+    #[test]
+    fn so_a_bancada_pedida_e_so_a_conversa_ligada() {
+        let banc = "/tmp/Teste-Vivas-A";
+        let outra = "/tmp/teste-vivas-b";
+        let _ocupada = viva_em_vivas(banc, 9_001, true, vec![]);
+        let tela = viva_em_vivas(banc, 9_002, false, vec![]);
+        let _remota_so = viva_em_vivas(banc, 9_003, false, vec![]);
+        let _fora = viva_em_vivas(outra, 9_004, true, vec![]);
+
+        // 9002 tem uma tela local; 9003 só um assinante remoto (o celular): não conta como ligada
+        let _rx_tela = tela.saida.subscribe();
+        let remota = viva_em_vivas(banc, 9_003, false, vec![]);
+        let _rx_remoto = remota.saida.subscribe();
+        remota.assinantes_remotos.fetch_add(1, Ordering::SeqCst);
+
+        // a chave ignora caixa e barra invertida, como o resto de `VIVAS`
+        let mapa = estado_vivas_da_bancada("/TMP/teste-vivas-a");
+        assert_eq!(mapa.len(), 3, "{mapa:?}");
+        assert!(!mapa.contains_key(&9_004));
+        assert_eq!(mapa[&9_001], EstadoVivaResumo { sessao_ligada: true, trabalhando: true, pendencias: 0 });
+        assert!(mapa[&9_002].sessao_ligada && !mapa[&9_002].trabalhando, "tela aberta liga a conversa parada");
+        assert!(!mapa[&9_003].sessao_ligada && !mapa[&9_003].trabalhando, "só o celular assinando não liga: {:?}", mapa[&9_003]);
+
+        for (b, id) in [(banc, 9_001), (banc, 9_002), (banc, 9_003), (outra, 9_004)] {
+            VIVAS.lock().unwrap().remove(&(chave(b), id));
+        }
+        assert!(estado_vivas_da_bancada(banc).is_empty());
+    }
+
+    #[test]
+    fn pendencias_vem_da_memoria_e_o_gancho_de_teste_sobrepoe() {
+        let banc = "/tmp/teste-vivas-pend";
+        let pergunta = json!({ "tipo": "pergunta", "resposta": null });
+        let calculadas = pendencias::calcular(&[pergunta], |_, _| false, &[], &Value::Null);
+        let n = pendencias::ativas(&calculadas) as u32;
+        assert_eq!(n, 1);
+        let _v = viva_em_vivas(banc, 9_010, false, calculadas);
+        assert_eq!(estado_vivas_da_bancada(banc)[&9_010].pendencias, n);
+
+        forcar_estado_viva_para_teste(banc, 9_011, EstadoVivaResumo { sessao_ligada: true, trabalhando: false, pendencias: 3 });
+        assert_eq!(estado_vivas_da_bancada(banc)[&9_011].pendencias, 3);
+        limpar_estado_viva_para_teste(banc, 9_011);
+        assert!(!estado_vivas_da_bancada(banc).contains_key(&9_011));
+        VIVAS.lock().unwrap().remove(&(chave(banc), 9_010));
     }
 }

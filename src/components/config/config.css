@@ -1496,3 +1496,32 @@
   text-decoration: underline;
   text-underline-offset: 3px;
 }
+
+.cfg-bancada-criada {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--acento) 45%, var(--borda));
+  background: var(--acento-suave);
+  color: var(--texto);
+}
+
+.cfg-bancada-criada-texto {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cfg-bancada-criada-texto strong {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--texto);
+}
+
+.cfg-bancada-criada-texto p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--texto-2);
+}

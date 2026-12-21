@@ -173,7 +173,7 @@ class PreviewCompanionRepository(
                 else it
             }
         }
-        if (eventos.value.last().texto != "Resposta interrompida.")
+        if (eventos.value.lastOrNull()?.texto != "Resposta interrompida.")
             adicionar(conversa, "Resposta interrompida.")
     }
 

@@ -31,6 +31,18 @@ enum class OpStreaming(val wire: String) {
                 "atrasou" -> ATRASOU
                 else -> throw IllegalArgumentException("op de streaming desconhecida: $valor")
             }
+
+        /**
+         * O servidor desktop não põe `op` na raiz do quadro: ele vai dentro de `evento`
+         * (`tudo`, `ev`, `meta`, `fim`, `atrasou`…). `lag` é aceito como sinônimo de `atrasou`;
+         * qualquer outro vira [DELTA].
+         */
+        fun doEvento(valor: String?): OpStreaming =
+            when (valor) {
+                "tudo" -> TUDO
+                "atrasou", "lag" -> ATRASOU
+                else -> DELTA
+            }
     }
 }
 
@@ -421,6 +433,38 @@ sealed interface QuadroRpc {
         }
     }
 
+    /** Pede a página de eventos anteriores a [antesDe] (`seq` real do fio do desktop). */
+    data class ConversaHistoricoReq(
+        val requestUuid: String,
+        val bancadaId: String,
+        val conversaUuid: String,
+        val antesDe: Long,
+        val limite: Int,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "conversa_historico_req"
+        }
+    }
+
+    /** [eventosJson] é um array JSON de eventos compactados, cada um com `seq`. */
+    data class ConversaHistoricoResp(
+        val requestUuid: String,
+        val ok: Boolean,
+        val erro: String? = null,
+        val conversaUuid: String = "",
+        val eventosJson: String = "[]",
+        val temMais: Boolean = false,
+        val primeiroSeq: Long? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "conversa_historico_resp"
+        }
+    }
+
     data class SwarmCanaisListarReq(
         val requestUuid: String,
         val bancadaId: String,
@@ -574,7 +618,11 @@ object CodecQuadrosRpc {
                     bancadaId = obj.exigirString("bancada_id"),
                     conversaUuid = obj.exigirString("conversa_uuid"),
                     mandatarioGeracao = obj.exigirLong("mandatario_geracao"),
-                    op = OpStreaming.deWire(obj.optStringOrNull("op")),
+                    op =
+                        obj.optStringOrNull("op")?.let(OpStreaming::deWire)
+                            ?: OpStreaming.doEvento(
+                                obj.optJSONObject("evento")?.optStringOrNull("op")
+                            ),
                     eventoJson = eventoBruto,
                 )
             }
@@ -700,6 +748,25 @@ object CodecQuadrosRpc {
                     plano = obj.optObjectList("plano", ::lerPlanoItem),
                     tarefas = obj.optObjectList("tarefas", ::lerTarefa),
                     erro = obj.optStringOrNull("erro"),
+                )
+            QuadroRpc.ConversaHistoricoReq.TIPO ->
+                QuadroRpc.ConversaHistoricoReq(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    bancadaId = obj.exigirString("bancada_id"),
+                    conversaUuid = obj.exigirString("conversa_uuid"),
+                    antesDe = obj.exigirLong("antes_de"),
+                    limite = obj.exigirLong("limite").toInt(),
+                )
+            QuadroRpc.ConversaHistoricoResp.TIPO ->
+                QuadroRpc.ConversaHistoricoResp(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    ok = obj.exigirBoolean("ok"),
+                    erro = obj.optStringOrNull("erro"),
+                    conversaUuid = obj.optStringOrNull("conversa_uuid").orEmpty(),
+                    eventosJson =
+                        obj.optJSONArray("eventos")?.toString() ?: "[]",
+                    temMais = obj.has("tem_mais") && !obj.isNull("tem_mais") && obj.getBoolean("tem_mais"),
+                    primeiroSeq = obj.optLongOrNull("primeiro_seq"),
                 )
             QuadroRpc.SwarmCanaisListarReq.TIPO ->
                 QuadroRpc.SwarmCanaisListarReq(
@@ -902,6 +969,22 @@ object CodecQuadrosRpc {
                 obj.put("plano", JSONArray(q.plano.map(::escreverPlanoItem)))
                 obj.put("tarefas", JSONArray(q.tarefas.map(::escreverTarefa)))
                 q.erro?.let { obj.put("erro", it) }
+            }
+            is QuadroRpc.ConversaHistoricoReq -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("bancada_id", q.bancadaId)
+                obj.put("conversa_uuid", q.conversaUuid)
+                obj.put("antes_de", q.antesDe)
+                obj.put("limite", q.limite)
+            }
+            is QuadroRpc.ConversaHistoricoResp -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("ok", q.ok)
+                obj.put("erro", q.erro ?: JSONObject.NULL)
+                obj.put("conversa_uuid", q.conversaUuid)
+                obj.put("eventos", JSONArray(q.eventosJson))
+                obj.put("tem_mais", q.temMais)
+                obj.put("primeiro_seq", q.primeiroSeq ?: JSONObject.NULL)
             }
             is QuadroRpc.SwarmCanaisListarReq -> {
                 obj.put("request_uuid", q.requestUuid)

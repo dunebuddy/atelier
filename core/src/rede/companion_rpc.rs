@@ -39,6 +39,7 @@ use tokio::sync::mpsc;
 use super::gerente::{
     MensagemControleRede, RedeGerente, agora_unix_secs, eh_bancada_somente_local, ler_bancada_id_existente,
 };
+use crate::conversa::EstadoVivaResumo;
 use crate::sync::identidade::DeviceLocal;
 use super::rpc::{ContextoPoliticaRpc, MensagemRpc, OperacaoPoliticaRpc, validar_politica_rpc};
 
@@ -1698,7 +1699,8 @@ pub struct ConversaParaListar {
     pub companion_permitido: bool,
 }
 
-/// Capacidades efetivas de uma conversa para o Companion (`companion_permitido` é o opt-in local por conversa).
+/// Capacidades efetivas de uma conversa para o Companion (`companion_permitido` vale por celular: liberado por padrão
+/// nas bancadas autorizadas, a menos que o celular esteja em somente leitura em `ConfigLocal`).
 pub fn capacidades_da_conversa(c: &ConversaParaListar) -> CapacidadesConversaWire {
     CapacidadesConversaWire {
         assinar: true,
@@ -1749,10 +1751,16 @@ pub fn paginar_conversas(
 }
 
 /// Lê o `conversas.estado` bruto (JSON) para saber o plano; barato (sem eventos).
+///
+/// `vivas` é o retrato em memória (`conversa::estado_vivas_da_bancada`). Com `Some`, só entram as conversas
+/// realmente ligadas neste PC (`sessao_ligada || trabalhando`), e `em_andamento`/`pendencias` vêm da memória:
+/// o `mandatario_turno_ativo` do SQLite fica preso em `executando` quando a conversa é desligada. Com `None`
+/// (só ferramentas de diagnóstico) vale o que o banco diz.
 pub fn ler_conversas_para_listar(
     conn: &Connection,
     dev_local: &str,
-    companion_permitidas: &[String],
+    companion_permitido: bool,
+    vivas: Option<&HashMap<i64, EstadoVivaResumo>>,
 ) -> Vec<ConversaParaListar> {
     let Ok(lista) = crate::conversa::banco::listar(conn, None, false, false) else {
         return Vec::new();
@@ -1770,6 +1778,16 @@ pub fn ler_conversas_para_listar(
                 return None;
             }
             let id = j["id"].as_i64()?;
+            let (em_andamento, pendencias) = match vivas {
+                Some(mapa) => {
+                    let v = mapa.get(&id).filter(|v| v.sessao_ligada || v.trabalhando)?;
+                    (v.trabalhando, v.pendencias)
+                }
+                None => (
+                    j["mandatario_turno_ativo"].as_str().unwrap_or("ocioso") != "ocioso",
+                    j["pendencias"].as_u64().unwrap_or(0) as u32,
+                ),
+            };
             let estado: Value = conn
                 .query_row("SELECT estado FROM conversas WHERE id = ?1", [id], |r| r.get::<_, String>(0))
                 .ok()
@@ -1782,12 +1800,12 @@ pub fn ler_conversas_para_listar(
                 titulo: j["titulo"].as_str().unwrap_or("").to_string(),
                 mandatario_device_id: if mand.is_empty() { dev_local.to_string() } else { mand },
                 mandatario_geracao: j["mandatario_geracao"].as_i64().unwrap_or(0),
-                em_andamento: j["mandatario_turno_ativo"].as_str().unwrap_or("ocioso") != "ocioso",
+                em_andamento,
                 tem_workspace: false,
                 tem_plano,
-                pendencias: j["pendencias"].as_u64().unwrap_or(0) as u32,
+                pendencias,
                 atualizada_em: j["atualizada_em"].as_str().unwrap_or("").to_string(),
-                companion_permitido: companion_permitidas.contains(&uuid),
+                companion_permitido,
                 uuid,
             })
         })
@@ -1841,7 +1859,7 @@ pub fn pendencias_de_conversa(
 ) -> Vec<(&'static str, usize, String, Value)> {
     let mut saida = Vec::new();
     for (i, e) in eventos.iter().enumerate() {
-        if !e["resposta"].is_null() || e["ignorada"] == true {
+        if !e["resposta"].is_null() || e["ignorada"] == true || e["dispensada"] == true {
             continue;
         }
         match e["tipo"].as_str() {
@@ -1880,6 +1898,170 @@ pub fn pendencias_de_conversa(
     saida
 }
 
+// ---------- Histórico enxuto e paginado (`conversa_assinar` do Companion + `conversa_historico_*`) ----------
+
+/// Orçamento de bytes de uma página de histórico (1,5 MB: cabe com folga em `LIMITE_FRAME_PADRAO` = 4 MiB, mesmo
+/// com o envelope JSON do quadro).
+pub const MAX_BYTES_PAGINA_COMPANION: usize = 1_500_000;
+/// Mensagens visíveis da foto inicial de `conversa_assinar`.
+pub const LIMITE_VISIVEIS_FOTO_COMPANION: usize = 12;
+/// Mensagens visíveis de uma página de `conversa_historico_req` sem `limite`.
+pub const LIMITE_VISIVEIS_HISTORICO_PADRAO: u32 = 15;
+/// Teto de `limite` em `conversa_historico_req`.
+pub const LIMITE_VISIVEIS_HISTORICO_MAX: u32 = 50;
+/// Campo auxiliar (fora dos protegidos) acima disto é omitido do evento enviado ao Companion.
+const MAX_BYTES_CAMPO_AUXILIAR: usize = 128 * 1024;
+/// Campos que nunca são omitidos por tamanho (o app os usa para desenhar a mensagem).
+const CAMPOS_PROTEGIDOS_COMPANION: [&str; 9] =
+    ["texto", "spec", "resposta", "anexos", "dispensada", "ignorada", "nivel", "titulo", "comando"];
+
+/// Corta `s` em no máximo `max` bytes, sem partir um caractere, e marca o corte.
+fn cortar_texto_companion(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut fim = max;
+    while fim > 0 && !s.is_char_boundary(fim) {
+        fim -= 1;
+    }
+    format!("{}… [cortado]", &s[..fim])
+}
+
+/// A versão leve de um evento da conversa para o Companion, com o `seq` (índice real no fio da conversa).
+/// `None` para o que é bastidor (`pensamento`, `retorno`, `chamado`, ferramenta oculta ou de tarefa filha).
+/// Ferramenta fica só com o cabeçalho (sem `saida` nem conteúdo de diff): são elas que pesam megabytes.
+pub fn compactar_evento_companion(seq: usize, ev: &Value) -> Option<Value> {
+    let obj = ev.as_object()?;
+    let tipo = ev["tipo"].as_str().unwrap_or("");
+    if matches!(tipo, "pensamento" | "retorno" | "chamado") {
+        return None;
+    }
+    let mut saida = if tipo == "ferramenta" {
+        if ev["oculta"] == true || !ev["pai"].is_null() {
+            return None;
+        }
+        let mut m = serde_json::Map::new();
+        for k in ["tipo", "id", "titulo", "kind", "nome", "status", "locais"] {
+            if let Some(v) = obj.get(k) {
+                m.insert(k.to_string(), v.clone());
+            }
+        }
+        let diffs: Vec<Value> = ev["diffs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|d| json!({ "caminho": d["caminho"].clone() }))
+            .collect();
+        m.insert("diffs".to_string(), Value::Array(diffs));
+        m
+    } else {
+        let mut m = obj.clone();
+        m.retain(|k, v| {
+            CAMPOS_PROTEGIDOS_COMPANION.contains(&k.as_str()) || match v {
+                Value::String(t) => t.len() <= MAX_BYTES_CAMPO_AUXILIAR,
+                Value::Array(_) | Value::Object(_) => v.to_string().len() <= MAX_BYTES_CAMPO_AUXILIAR,
+                _ => true,
+            }
+        });
+        m
+    };
+    saida.insert("seq".to_string(), json!(seq as i64));
+    Some(Value::Object(saida))
+}
+
+/// Conta como "mensagem visível" na cota da página. Pergunta dispensada sem resposta não conta.
+fn evento_visivel_companion(compacto: &Value) -> bool {
+    match compacto["tipo"].as_str() {
+        Some("usuario" | "texto" | "permissao" | "aviso" | "troca") => true,
+        Some("pergunta") => !(compacto["dispensada"] == true && compacto["resposta"].is_null()),
+        _ => false,
+    }
+}
+
+fn pergunta_aberta_companion(ev: &Value) -> bool {
+    ev["tipo"] == "pergunta" && ev["resposta"].is_null() && ev["dispensada"] != true && ev["ignorada"] != true
+}
+
+/// Uma página do histórico para o Companion: de trás para frente a partir de `antes_de` (exclusivo; `None` = o fim da
+/// conversa), até `limite_visiveis` mensagens visíveis ou `max_bytes`. As ferramentas entre elas vão junto sem gastar
+/// a cota. Devolve `(eventos em ordem de seq, tem_mais, primeiro_seq)`.
+///
+/// `primeiro_seq` é o `seq` do primeiro evento da página **contínua**: é o `antes_de` da próxima página. Na foto
+/// inicial (`antes_de == None`) uma pergunta aberta mais antiga que a página também entra (para o cartão aparecer),
+/// com o `seq` dela, fora desse cursor: o app tira a repetição pelo `seq` quando a página anterior chegar.
+pub fn fatiar_pagina_companion(
+    eventos: &[Value],
+    antes_de: Option<i64>,
+    limite_visiveis: usize,
+    max_bytes: usize,
+) -> (Vec<Value>, bool, Option<i64>) {
+    let limite_sup = antes_de.map(|a| (a.max(0) as usize).min(eventos.len())).unwrap_or(eventos.len());
+    let mut fatia: Vec<Value> = Vec::new();
+    let mut visiveis = 0usize;
+    let mut bytes = 0usize;
+    for idx in (0..limite_sup).rev() {
+        let Some(mut c) = compactar_evento_companion(idx, &eventos[idx]) else { continue };
+        let visivel = evento_visivel_companion(&c);
+        if visivel && visiveis >= limite_visiveis {
+            break;
+        }
+        let mut tam = c.to_string().len();
+        if tam > max_bytes {
+            // um evento sozinho maior que a página: corta o texto para caber
+            for campo in ["texto", "comando"] {
+                if let Some(t) = c[campo].as_str() {
+                    c[campo] = json!(cortar_texto_companion(t, max_bytes / 2));
+                }
+            }
+            tam = c.to_string().len();
+        }
+        if !fatia.is_empty() && bytes + tam > max_bytes {
+            break;
+        }
+        bytes += tam;
+        if visivel {
+            visiveis += 1;
+        }
+        fatia.push(c);
+    }
+    fatia.reverse();
+    let primeiro_seq = fatia.first().and_then(|e| e["seq"].as_i64());
+    let corte = primeiro_seq.map(|p| p as usize).unwrap_or(limite_sup);
+    let tem_mais = (0..corte).any(|i| compactar_evento_companion(i, &eventos[i]).is_some_and(|c| evento_visivel_companion(&c)));
+    if antes_de.is_none() {
+        let mut abertas: Vec<Value> = (0..corte)
+            .filter(|&i| pergunta_aberta_companion(&eventos[i]))
+            .filter_map(|i| compactar_evento_companion(i, &eventos[i]))
+            .collect();
+        if !abertas.is_empty() {
+            abertas.append(&mut fatia);
+            fatia = abertas;
+        }
+    }
+    (fatia, tem_mais, primeiro_seq)
+}
+
+/// Troca os `eventos` de uma foto `op: "tudo"` pela última página leve e anota `tem_mais` e `primeiro_seq`
+/// (campo ausente quando a página é vazia). Vale para a foto inicial de `conversa_assinar` e para qualquer `tudo`
+/// que o ator emitir depois (sync aplicado, desfazer...): o Companion nunca recebe o histórico inteiro.
+pub fn enxugar_foto_para_companion(foto: &mut Value) {
+    let bruto = foto.get_mut("eventos").map(Value::take).unwrap_or(Value::Null);
+    let eventos: &[Value] = bruto.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let (pagina, tem_mais, primeiro_seq) =
+        fatiar_pagina_companion(eventos, None, LIMITE_VISIVEIS_FOTO_COMPANION, MAX_BYTES_PAGINA_COMPANION);
+    foto["op"] = json!("tudo");
+    foto["eventos"] = json!(pagina);
+    foto["tem_mais"] = json!(tem_mais);
+    match primeiro_seq {
+        Some(p) => foto["primeiro_seq"] = json!(p),
+        None => {
+            if let Some(o) = foto.as_object_mut() {
+                o.remove("primeiro_seq");
+            }
+        }
+    }
+}
+
 // ---------- Handlers no gerente (colagem em `gerente.rs`: `tratar_mensagem_rpc` chama `tratar_rpc_companion`) ----------
 
 /// O que um handler precisa saber da sessão já autenticada e autorizada.
@@ -1887,7 +2069,10 @@ struct CtxCompanion {
     bancadas_autorizadas: Vec<String>,
     caminho: String,
     dev: DeviceLocal,
+    /// Opt-in local por conversa (`conversas_companion_permitidas`): só o Swarm (acordar agente) ainda o exige.
     companion_permitidas: Vec<String>,
+    /// Escrita e permissões liberadas para este celular (padrão nas bancadas autorizadas; some em somente leitura).
+    companion_permitido: bool,
     par_device_id: String,
     par_nome: String,
 }
@@ -1952,20 +2137,19 @@ impl RedeGerente {
             ));
         };
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier).map_err(erro_interno)?;
-        let companion_permitidas = self
-            .cfg
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .local
-            .conversas_companion_permitidas
-            .iter()
-            .cloned()
-            .collect();
+        let (companion_permitidas, companion_permitido) = {
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            (
+                cfg.local.conversas_companion_permitidas.iter().cloned().collect(),
+                !cfg.local.companions_somente_leitura.contains(&reg.device_id),
+            )
+        };
         Ok(CtxCompanion {
             bancadas_autorizadas: bancs,
             caminho,
             dev,
             companion_permitidas,
+            companion_permitido,
             par_device_id: reg.device_id,
             par_nome: reg.nome,
         })
@@ -2080,8 +2264,9 @@ impl RedeGerente {
         let ctx = self.ctx_companion(par_pub, bancada_id)?;
         let visiveis = self.bancadas_visiveis(&ctx.bancadas_autorizadas);
         let conn = Self::abrir_banco_leitura(&ctx)?;
+        let vivas = crate::conversa::estado_vivas_da_bancada(&ctx.caminho);
         let mut conversas =
-            ler_conversas_para_listar(&conn, &ctx.dev.device_id, &ctx.companion_permitidas);
+            ler_conversas_para_listar(&conn, &ctx.dev.device_id, ctx.companion_permitido, Some(&vivas));
         let ajudas = self.ajudas_abertas_por_conversa(&visiveis);
         for c in &mut conversas {
             c.tem_workspace =
@@ -2360,6 +2545,37 @@ impl RedeGerente {
 
     // ----- conversa_plano -----
 
+    /// `conversa_historico_req`: uma página leve do histórico (só leitura: vale mesmo com o celular em somente leitura).
+    fn historico_sync(
+        &self,
+        par_pub: [u8; 32],
+        request_uuid: &str,
+        bancada_id: &str,
+        conversa_uuid: &str,
+        antes_de: Option<i64>,
+        limite: Option<u32>,
+    ) -> Result<MensagemRpc, ErroCompanion> {
+        let ctx = self.ctx_companion(par_pub, bancada_id)?;
+        let conn = Self::abrir_banco_leitura(&ctx)?;
+        let (conv_id, _) = Self::conversa_sob_mandato(&conn, &ctx, conversa_uuid)?;
+        drop(conn);
+        let (_, eventos) = crate::conversa::resumo_para_rpc(&ctx.caminho, conv_id).map_err(erro_interno)?;
+        let limite = limite
+            .unwrap_or(LIMITE_VISIVEIS_HISTORICO_PADRAO)
+            .clamp(1, LIMITE_VISIVEIS_HISTORICO_MAX) as usize;
+        let (eventos, tem_mais, primeiro_seq) =
+            fatiar_pagina_companion(&eventos, antes_de, limite, MAX_BYTES_PAGINA_COMPANION);
+        Ok(MensagemRpc::ConversaHistoricoResp {
+            request_uuid: request_uuid.to_string(),
+            ok: true,
+            erro: None,
+            conversa_uuid: conversa_uuid.to_string(),
+            eventos,
+            tem_mais,
+            primeiro_seq,
+        })
+    }
+
     fn plano_sync(
         &self,
         par_pub: [u8; 32],
@@ -2510,6 +2726,12 @@ impl RedeGerente {
         texto: &str,
     ) -> Result<MensagemRpc, ErroCompanion> {
         let (ctx, visiveis) = self.visiveis_do_companion(par_pub, bancada_id)?;
+        if !ctx.companion_permitido {
+            return Err(ErroCompanion::novo(
+                "companion_sem_opt_in",
+                "este celular está em modo somente leitura nas configurações do PC",
+            ));
+        }
         let texto = texto.trim();
         if texto.is_empty() || texto.len() > 4000 {
             return Err(ErroCompanion::novo("texto_invalido", "a resposta deve ter de 1 a 4000 caracteres"));
@@ -2685,6 +2907,17 @@ impl RedeGerente {
                     erro: Some(e.texto()),
                     codigo: Some(e.codigo.to_string()),
                 }),
+            MensagemRpc::ConversaHistoricoReq { request_uuid, bancada_id, conversa_uuid, antes_de, limite } => self
+                .historico_sync(par_pub, &request_uuid, &bancada_id, &conversa_uuid, antes_de, limite)
+                .unwrap_or_else(|e| MensagemRpc::ConversaHistoricoResp {
+                    request_uuid,
+                    ok: false,
+                    erro: Some(e.texto()),
+                    conversa_uuid,
+                    eventos: Vec::new(),
+                    tem_mais: false,
+                    primeiro_seq: None,
+                }),
             MensagemRpc::ConversaPlanoReq { request_uuid, bancada_id, conversa_uuid } => self
                 .plano_sync(par_pub, &request_uuid, &bancada_id, &conversa_uuid)
                 .unwrap_or_else(|e| MensagemRpc::ConversaPlanoResp {
@@ -2790,7 +3023,10 @@ impl RedeGerente {
                 continue;
             }
             let Ok(conn) = Self::abrir_banco_leitura(&ctx) else { continue };
-            let conversas = ler_conversas_para_listar(&conn, &ctx.dev.device_id, &ctx.companion_permitidas);
+            // só conversa ligada neste PC gera sinal: a desligada (fora de `VIVAS`) nunca pede atenção
+            let vivas = crate::conversa::estado_vivas_da_bancada(&ctx.caminho);
+            let conversas =
+                ler_conversas_para_listar(&conn, &ctx.dev.device_id, ctx.companion_permitido, Some(&vivas));
             for c in conversas {
                 let viva = crate::conversa::na_memoria(&ctx.caminho, c.id);
                 if c.pendencias == 0 && !viva {
@@ -3350,6 +3586,248 @@ mod testes {
         assert_eq!(est.registrar_ack(&pk, "b", 2), 2);
         assert_eq!(est.registrar_ack(&pk, "b", 1), 2, "cursor de ack nunca recua");
         assert_eq!(est.registrar_ack(&pk, "b", 99), 2, "ack acima do teto é limitado");
+    }
+
+    // ----- histórico enxuto -----
+
+    fn usuario(t: &str) -> Value {
+        json!({ "tipo": "usuario", "texto": t })
+    }
+    fn texto(t: &str) -> Value {
+        json!({ "tipo": "texto", "texto": t })
+    }
+    fn ferramenta_pesada(id: &str, kb: usize) -> Value {
+        json!({ "tipo": "ferramenta", "id": id, "titulo": "Edit", "kind": "edit", "nome": "Edit", "status": "completed",
+                "locais": ["a.rs"], "agente": "claude", "saida": "x".repeat(kb * 1024),
+                "diffs": [{ "caminho": "a.rs", "antes": "y".repeat(kb * 512), "depois": "z".repeat(kb * 512) }] })
+    }
+
+    #[test]
+    fn compactar_tira_bastidor_e_enxuga_ferramenta() {
+        for t in ["pensamento", "retorno", "chamado"] {
+            assert!(compactar_evento_companion(0, &json!({ "tipo": t, "texto": "x" })).is_none(), "{t}");
+        }
+        assert!(compactar_evento_companion(0, &json!({ "tipo": "ferramenta", "oculta": true })).is_none());
+        assert!(compactar_evento_companion(0, &json!({ "tipo": "ferramenta", "pai": "tarefa-1" })).is_none());
+        assert!(compactar_evento_companion(0, &json!({ "tipo": "ferramenta", "pai": null })).is_some());
+
+        let c = compactar_evento_companion(7, &ferramenta_pesada("t1", 64)).unwrap();
+        assert_eq!(c["seq"], json!(7));
+        assert_eq!(c["id"], json!("t1"));
+        assert_eq!(c["locais"], json!(["a.rs"]));
+        assert_eq!(c["diffs"], json!([{ "caminho": "a.rs" }]));
+        for k in ["saida", "agente"] {
+            assert!(c.get(k).is_none(), "{k} deveria sair: {c}");
+        }
+        assert!(c.to_string().len() < 400);
+        // sem `locais` na origem, não inventa
+        let sem = compactar_evento_companion(1, &json!({ "tipo": "ferramenta", "id": "t", "status": "pending" })).unwrap();
+        assert!(sem.get("locais").is_none());
+        assert_eq!(sem["diffs"], json!([]));
+    }
+
+    #[test]
+    fn compactar_mantem_mensagens_e_omite_campo_auxiliar_gigante() {
+        let mut ev = json!({ "tipo": "permissao", "titulo": "Rodar?", "comando": "ls", "nivel": "alto", "hora": "h",
+                             "resposta": null, "opcoes": [{ "id": "a" }] });
+        ev["lixo_b64"] = json!("A".repeat(200 * 1024));
+        let c = compactar_evento_companion(3, &ev).unwrap();
+        assert_eq!(c["seq"], json!(3));
+        for k in ["titulo", "comando", "nivel", "opcoes", "hora"] {
+            assert_eq!(c[k], ev[k], "{k}");
+        }
+        assert!(c.get("lixo_b64").is_none());
+        // `texto` nunca some por tamanho (é a mensagem)
+        let grande = "t".repeat(300 * 1024);
+        let c = compactar_evento_companion(0, &texto(&grande)).unwrap();
+        assert_eq!(c["texto"].as_str().unwrap().len(), grande.len());
+    }
+
+    fn seqs(pagina: &[Value]) -> Vec<i64> {
+        pagina.iter().map(|e| e["seq"].as_i64().unwrap()).collect()
+    }
+
+    /// 0 usuario, 1 pensamento, 2 ferramenta, 3 texto, 4 usuario, 5 ferramenta, 6 retorno, 7 texto
+    fn conversa_curta() -> Vec<Value> {
+        vec![
+            usuario("a"),
+            json!({ "tipo": "pensamento", "texto": "hm" }),
+            ferramenta_pesada("t0", 4),
+            texto("b"),
+            usuario("c"),
+            ferramenta_pesada("t1", 4),
+            json!({ "tipo": "retorno", "texto": "r" }),
+            texto("d"),
+        ]
+    }
+
+    #[test]
+    fn fatiar_ultima_pagina_guarda_o_seq_real_e_diz_se_tem_mais() {
+        let ev = conversa_curta();
+        let (p, mais, primeiro) = fatiar_pagina_companion(&ev, None, 2, 1_500_000);
+        // 2 visíveis (texto d, ferramenta t1 junto, usuario c): a ferramenta 5 vem sem gastar cota
+        assert_eq!(seqs(&p), vec![4, 5, 7]);
+        assert_eq!(primeiro, Some(4));
+        assert!(mais, "ainda há texto b e usuario a antes");
+
+        let (p, mais, primeiro) = fatiar_pagina_companion(&ev, None, 50, 1_500_000);
+        assert_eq!(seqs(&p), vec![0, 2, 3, 4, 5, 7], "pensamento e retorno ficam de fora");
+        assert_eq!(primeiro, Some(0));
+        assert!(!mais);
+    }
+
+    #[test]
+    fn fatiar_pagina_anterior_continua_do_cursor_sem_buraco() {
+        let ev = conversa_curta();
+        let (p1, _, c1) = fatiar_pagina_companion(&ev, None, 2, 1_500_000);
+        let (p2, mais2, c2) = fatiar_pagina_companion(&ev, c1, 2, 1_500_000);
+        assert_eq!(seqs(&p2), vec![0, 2, 3]);
+        assert_eq!(c2, Some(0));
+        assert!(!mais2);
+        let mut todos = seqs(&p2);
+        todos.extend(seqs(&p1));
+        assert_eq!(todos, vec![0, 2, 3, 4, 5, 7]);
+        // antes_de além do fim ou negativo não quebra
+        assert_eq!(seqs(&fatiar_pagina_companion(&ev, Some(999), 1, 1_500_000).0), vec![5, 7], "a ferramenta 5 vai com o texto 7");
+        let (vazia, mais, primeiro) = fatiar_pagina_companion(&ev, Some(-5), 3, 1_500_000);
+        assert!(vazia.is_empty() && !mais && primeiro.is_none());
+        let (vazia, mais, primeiro) = fatiar_pagina_companion(&[], None, 3, 1_500_000);
+        assert!(vazia.is_empty() && !mais && primeiro.is_none());
+    }
+
+    #[test]
+    fn fatiar_respeita_o_orcamento_de_bytes_e_o_frame_do_canal() {
+        // 40 trocas, cada uma com uma ferramenta de 600 KB: o JSON bruto passa de 24 MB
+        let mut ev = Vec::new();
+        for i in 0..40 {
+            ev.push(usuario(&format!("pergunta {i}")));
+            ev.push(ferramenta_pesada(&format!("t{i}"), 600));
+            ev.push(texto(&format!("resposta {i}")));
+        }
+        let bruto = serde_json::to_vec(&ev).unwrap().len();
+        assert!(bruto > 20_000_000, "{bruto}");
+        let (p, mais, primeiro) = fatiar_pagina_companion(&ev, None, 12, 1_500_000);
+        let tam = serde_json::to_vec(&json!({ "op": "tudo", "eventos": p, "tem_mais": mais, "primeiro_seq": primeiro }))
+            .unwrap()
+            .len();
+        assert!(tam < 1_500_000 + 4096, "foto de {tam} bytes");
+        assert!(tam * 2 < super::super::transporte::LIMITE_FRAME_PADRAO, "precisa caber com folga no frame de 4 MiB");
+        assert!(mais);
+        assert_eq!(seqs(&p).last().copied(), Some(119));
+        // um orçamento minúsculo ainda devolve ao menos o último evento (cortado), nunca nada
+        let (p, _, _) = fatiar_pagina_companion(&[texto(&"x".repeat(10_000))], None, 5, 1_000);
+        assert_eq!(p.len(), 1);
+        assert!(p[0]["texto"].as_str().unwrap().len() < 1_000);
+    }
+
+    #[test]
+    fn fatiar_traz_a_pergunta_aberta_antiga_so_na_foto_inicial() {
+        let mut ev = vec![json!({ "tipo": "pergunta", "titulo": "Qual cor?", "resposta": null })];
+        for i in 0..6 {
+            ev.push(usuario(&format!("u{i}")));
+            ev.push(texto(&format!("t{i}")));
+        }
+        let (p, _, primeiro) = fatiar_pagina_companion(&ev, None, 3, 1_500_000);
+        assert_eq!(seqs(&p), vec![0, 10, 11, 12]);
+        assert_eq!(p[0]["tipo"], json!("pergunta"));
+        // o cursor da próxima página é o da parte contínua, não o da pergunta (senão o miolo se perderia)
+        assert_eq!(primeiro, Some(10));
+        let (p2, _, _) = fatiar_pagina_companion(&ev, primeiro, 3, 1_500_000);
+        assert_eq!(seqs(&p2), vec![7, 8, 9]);
+        // página anterior (antes_de dado) nunca injeta a pergunta por conta própria
+        let (p3, _, _) = fatiar_pagina_companion(&ev, Some(9), 1, 1_500_000);
+        assert_eq!(seqs(&p3), vec![8]);
+        // pergunta respondida, dispensada ou ignorada não entra à força
+        for extra in [json!({ "resposta": { "valor": "x" } }), json!({ "dispensada": true }), json!({ "ignorada": true })] {
+            let mut e2 = ev.clone();
+            e2[0].as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let (p, _, _) = fatiar_pagina_companion(&e2, None, 3, 1_500_000);
+            assert!(!seqs(&p).contains(&0), "{extra}: {:?}", seqs(&p));
+        }
+    }
+
+    #[test]
+    fn enxugar_foto_troca_os_eventos_e_anota_a_paginacao() {
+        let mut foto = json!({ "op": "tudo", "trabalhando": true, "conversa": { "id": 1 }, "eventos": conversa_curta() });
+        enxugar_foto_para_companion(&mut foto);
+        assert_eq!(foto["op"], json!("tudo"));
+        assert_eq!(foto["trabalhando"], json!(true));
+        assert_eq!(foto["conversa"]["id"], json!(1));
+        assert_eq!(foto["tem_mais"], json!(false));
+        assert_eq!(foto["primeiro_seq"], json!(0));
+        assert!(foto["eventos"].as_array().unwrap().iter().all(|e| e.get("saida").is_none()));
+        let mut vazia = json!({ "op": "tudo", "eventos": [], "primeiro_seq": 3 });
+        enxugar_foto_para_companion(&mut vazia);
+        assert!(vazia.get("primeiro_seq").is_none());
+        assert_eq!(vazia["tem_mais"], json!(false));
+    }
+
+    #[test]
+    fn pendencias_ignoram_pergunta_dispensada_e_ignorada() {
+        let eventos = vec![
+            json!({ "tipo": "pergunta", "titulo": "a", "resposta": null, "dispensada": true }),
+            json!({ "tipo": "pergunta", "titulo": "b", "resposta": null, "ignorada": true }),
+            json!({ "tipo": "pergunta", "titulo": "c", "resposta": null }),
+        ];
+        let p = pendencias_de_conversa(&eventos, true, "u");
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].1, 2);
+    }
+
+    #[test]
+    fn contrato_json_do_historico() {
+        let req: MensagemRpc = serde_json::from_str(
+            r#"{"tipo":"conversa_historico_req","request_uuid":"r","bancada_id":"b","conversa_uuid":"c"}"#,
+        )
+        .unwrap();
+        assert!(matches!(req, MensagemRpc::ConversaHistoricoReq { antes_de: None, limite: None, .. }));
+        let req: MensagemRpc = serde_json::from_str(
+            r#"{"tipo":"conversa_historico_req","request_uuid":"r","bancada_id":"b","conversa_uuid":"c","antes_de":40,"limite":15}"#,
+        )
+        .unwrap();
+        assert!(matches!(req, MensagemRpc::ConversaHistoricoReq { antes_de: Some(40), limite: Some(15), .. }));
+        let resp = serde_json::to_value(MensagemRpc::ConversaHistoricoResp {
+            request_uuid: "r".into(),
+            ok: true,
+            erro: None,
+            conversa_uuid: "c".into(),
+            eventos: vec![json!({ "seq": 3 })],
+            tem_mais: true,
+            primeiro_seq: Some(3),
+        })
+        .unwrap();
+        assert_eq!(
+            resp,
+            json!({ "tipo": "conversa_historico_resp", "request_uuid": "r", "ok": true, "conversa_uuid": "c",
+                    "eventos": [{ "seq": 3 }], "tem_mais": true, "primeiro_seq": 3 })
+        );
+    }
+
+    #[test]
+    fn listar_so_com_conversa_ligada_e_em_andamento_da_memoria() {
+        use crate::conversa::banco as cb;
+        let conn = crate::db::abrir_em_memoria();
+        const DEV: &str = "teste-memoria"; // o device que `abrir_em_memoria` grava como mandatário
+        let mk = |t: &str| cb::criar(&conn, None, "claude", None, t, &json!({})).unwrap();
+        let (ligada, trabalhando, desligada, fora) = (mk("ligada"), mk("trabalhando"), mk("desligada"), mk("fora"));
+        // o banco diz "executando" em todas (o estado preso de uma conversa desligada)
+        conn.execute("UPDATE conversas SET mandatario_turno_ativo = 'executando'", []).unwrap();
+        let mut vivas = HashMap::new();
+        vivas.insert(ligada, EstadoVivaResumo { sessao_ligada: true, trabalhando: false, pendencias: 2 });
+        vivas.insert(trabalhando, EstadoVivaResumo { sessao_ligada: true, trabalhando: true, pendencias: 0 });
+        vivas.insert(desligada, EstadoVivaResumo { sessao_ligada: false, trabalhando: false, pendencias: 5 });
+        let l = ler_conversas_para_listar(&conn, DEV, true, Some(&vivas));
+        let por_id = |id| l.iter().find(|c| c.id == id);
+        assert_eq!(l.len(), 2, "{l:?}");
+        assert!(por_id(desligada).is_none() && por_id(fora).is_none());
+        assert!(!por_id(ligada).unwrap().em_andamento, "o `executando` do banco não vale");
+        assert_eq!(por_id(ligada).unwrap().pendencias, 2);
+        assert!(por_id(trabalhando).unwrap().em_andamento);
+        assert!(l.iter().all(|c| c.companion_permitido));
+        // o retrato do banco só existe sem `vivas`
+        let todas = ler_conversas_para_listar(&conn, DEV, false, None);
+        assert_eq!(todas.len(), 4);
+        assert!(todas.iter().all(|c| c.em_andamento && !c.companion_permitido));
     }
 
     #[test]

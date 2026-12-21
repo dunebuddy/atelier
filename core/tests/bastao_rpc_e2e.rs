@@ -1173,7 +1173,15 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
         .await
     }
 
-    // 4a. Sem opt-in na conversa: Enviar bloqueado (`companion_sem_opt_in`).
+    // Escrita e permissões já vêm liberadas por padrão nas bancadas autorizadas; para provar as travas, o admin
+    // restringe este celular a somente leitura (`companions_somente_leitura`, local).
+    let dev_companion = no_comp.device().device_id;
+    no_a.gerente
+        .definir_companion_somente_leitura(&dev_companion, true)
+        .await
+        .unwrap();
+
+    // 4a. Celular em somente leitura: Enviar bloqueado (`companion_sem_opt_in`).
     let ev_comp_enviar = enviar_cmd_companion(
         &mut no_comp,
         &pub_a,
@@ -1369,10 +1377,11 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
         assert_eq!(ev_nm["codigo"], json!("nao_eh_mandatario"));
     }
 
-    // Habilita opt-in estritamente local na conversa em A (`ConfigLocal.conversas_companion_permitidas`)
+    // Devolve a escrita ao celular (`ConfigLocal.companions_somente_leitura`, estritamente local)
     // para testar `allow_always`, expiração, assinatura Ed25519 inválida e M4 anti-LFI sobre mTLS!
     no_a.gerente
-        .definir_companion_optin(&banc_a.caminho, conv_a, true)
+        .definir_companion_somente_leitura(&dev_companion, false)
+        .await
         .unwrap();
 
     // 4d-sexies (M4): mesmo com opt-in, Companion não pode referenciar arquivo fora de @bancada/!

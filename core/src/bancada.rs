@@ -388,6 +388,11 @@ pub struct ConfigLocal {
     /// (envio de mensagens / aprovação de permissões). Estritamente local e nunca sincronizado.
     #[serde(default)]
     pub conversas_companion_permitidas: std::collections::BTreeSet<String>,
+    /// Companions (`device_id`) restringidos localmente a modo somente leitura (não enviam texto nem aprovam
+    /// permissões). Ausente da lista = liberado por padrão em todas as bancadas autorizadas ao celular.
+    /// Estritamente local: nunca entra no sync P1.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub companions_somente_leitura: std::collections::BTreeSet<String>,
 }
 
 // a ordem dos campos importa para o TOML: valores simples antes das tabelas
@@ -835,6 +840,25 @@ mod testes {
             volta.local.mapeamento_cwd.get("/home/paulo/outro").map(String::as_str),
             Some("D:\\work\\outro")
         );
+    }
+
+    #[test]
+    fn companions_somente_leitura_retrocompativel_e_round_trip() {
+        // sem a chave: lista vazia (tudo liberado por padrão) e nada sai no TOML
+        let antigo = "[local]\nconversas_companion_permitidas = [\"c1\"]\n";
+        let carregado: Config = toml::from_str(antigo).unwrap();
+        assert!(carregado.local.companions_somente_leitura.is_empty());
+        let vazio = toml::to_string_pretty(&carregado).unwrap();
+        assert!(!vazio.contains("companions_somente_leitura"), "{vazio}");
+
+        let mut cfg = Config::default();
+        cfg.local.companions_somente_leitura.insert("dev-celular-1".into());
+        cfg.local.companions_somente_leitura.insert("dev-celular-2".into());
+        let t = toml::to_string_pretty(&cfg).unwrap();
+        assert!(t.contains("companions_somente_leitura"), "{t}");
+        let volta: Config = toml::from_str(&t).unwrap();
+        assert_eq!(volta.local, cfg.local);
+        assert!(volta.local.companions_somente_leitura.contains("dev-celular-1"));
     }
 }
 

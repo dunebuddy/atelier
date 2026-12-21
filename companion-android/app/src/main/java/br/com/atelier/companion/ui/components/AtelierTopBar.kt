@@ -16,11 +16,12 @@ import br.com.atelier.companion.theme.*
 
 @Composable
 fun AtelierTopBar(
-    conversa: ConversaResumo,
+    conversa: ConversaResumo?,
     estado: EstadoConexao,
     total: Int,
     menu: () -> Unit,
     preferencias: () -> Unit,
+    carregando: Boolean = false,
 ) {
     val descMenu =
         when (total) {
@@ -49,14 +50,18 @@ fun AtelierTopBar(
         }
         Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
-                conversa.titulo,
+                conversa?.titulo ?: "Atelier",
                 Modifier.testTag("titulo_conversa_topo"),
                 style = tipos.titleLarge,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                "Documento · #${conversa.id}",
+                when {
+                    conversa != null -> "Documento · #${conversa.id}"
+                    carregando -> "Carregando conversas…"
+                    else -> "Sem conversas"
+                },
                 style = tipos.labelMedium,
                 color = cores.textSecondary,
                 textAlign = TextAlign.Center,

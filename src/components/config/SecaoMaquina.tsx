@@ -36,6 +36,7 @@ import {
   publicarEstadoRede,
 } from "../../redeEstadoCompartilhado";
 import { avisar, falhou } from "../../ui";
+import { abrirJanelaDaBancada, BANCADA_DA_JANELA, codificarBancada } from "../../janela";
 import { FONTE_PADRAO, guardarFonteTerminal, instalada, lerFonteTerminal, pilhaDeFontes, SUGESTOES } from "../../fonteTerminal";
 import { mudarPerguntarLink, perguntarLink } from "../../linkTerminal";
 import { SecaoGeral } from "../Automacao";
@@ -168,6 +169,9 @@ export function SecaoBancadas({
   const [erroDados, setErroDados] = useState<string | null>(null);
   const [estadoRede, setEstadoRede] = useState<EstadoRedeUi | null>(() => obterSnapshotEstadoRede().estado);
   const [criando, setCriando] = useState(false);
+  const [salvandoNova, setSalvandoNova] = useState(false);
+  const [recemCriada, setRecemCriada] = useState<{ bancada: Bancada; origem: "criada" | "adicionada" } | null>(null);
+  const [abrindoRecemCriada, setAbrindoRecemCriada] = useState(false);
   const [renomeando, setRenomeando] = useState<string | null>(null);
   const [nome, setNome] = useState("");
   const [local, setLocal] = useState("");
@@ -283,6 +287,10 @@ export function SecaoBancadas({
 
   const ativar = async (b: Bancada) => {
     try {
+      if (BANCADA_DA_JANELA) {
+        location.search = `?bancada=${encodeURIComponent(codificarBancada(b.caminho))}`;
+        return;
+      }
       await api.ativarBancada(b.caminho);
       aoTrocar();
     } catch (e) {
@@ -291,23 +299,67 @@ export function SecaoBancadas({
   };
 
   const criar = async () => {
-    if (!nome.trim() || !localFinal.trim()) return;
+    if (!nome.trim() || !localFinal.trim() || salvandoNova) return;
+    setSalvandoNova(true);
     try {
-      await api.criarBancada({ nome: nome.trim(), caminho: localFinal.trim(), ativar: true });
-      aoTrocar();
+      const nova = await api.criarBancada({ nome: nome.trim(), caminho: localFinal.trim(), ativar: false });
+      setCriando(false);
+      setNome("");
+      setLocal("");
+      setLocalMexido(false);
+      carregar(true);
+      carregarRede(true);
+      notificarBancadasMudaram();
+      setRecemCriada({ bancada: nova, origem: "criada" });
     } catch (e) {
       falhou(e);
+    } finally {
+      setSalvandoNova(false);
     }
   };
 
   const abrirExistente = async () => {
+    if (salvandoNova) return;
     const p = await escolherPasta(dados.sugestao);
     if (!p) return;
+    setSalvandoNova(true);
     try {
-      await api.criarBancada({ nome: "", caminho: p, ativar: true });
-      aoTrocar();
+      const nova = await api.criarBancada({ nome: "", caminho: p, ativar: false });
+      carregar(true);
+      carregarRede(true);
+      notificarBancadasMudaram();
+      setRecemCriada({ bancada: nova, origem: "adicionada" });
     } catch (e) {
       falhou(e);
+    } finally {
+      setSalvandoNova(false);
+    }
+  };
+
+  const abrirRecemCriadaEmNovaJanela = async () => {
+    if (!recemCriada || abrindoRecemCriada) return;
+    const { bancada } = recemCriada;
+    setAbrindoRecemCriada(true);
+    try {
+      await abrirJanelaDaBancada(bancada.caminho, bancada.nome);
+      setRecemCriada(null);
+      avisar(`Bancada “${bancada.nome}” aberta em nova janela.`);
+    } catch (e) {
+      falhou(e);
+    } finally {
+      setAbrindoRecemCriada(false);
+    }
+  };
+
+  const trocarParaRecemCriada = async () => {
+    if (!recemCriada || abrindoRecemCriada) return;
+    const { bancada } = recemCriada;
+    setAbrindoRecemCriada(true);
+    try {
+      setRecemCriada(null);
+      await ativar(bancada);
+    } finally {
+      setAbrindoRecemCriada(false);
     }
   };
 
@@ -410,12 +462,49 @@ export function SecaoBancadas({
             >
               <Plus size={14} /> {criando ? "Fechar" : "Nova bancada"}
             </button>
-            <button type="button" className="btn" onClick={abrirExistente}>
+            <button type="button" className="btn" onClick={abrirExistente} disabled={salvandoNova}>
               <FolderOpen size={14} /> Abrir pasta existente…
             </button>
           </>
         }
       >
+        {recemCriada && (
+          <div className="cfg-bancada-criada" role="status" aria-live="polite">
+            <div className="cfg-bancada-criada-texto">
+              <strong>
+                Bancada “{recemCriada.bancada.nome}”{" "}
+                {recemCriada.origem === "criada" ? "criada" : "adicionada"}.
+              </strong>
+              <p>Como você quer abrir?</p>
+            </div>
+            <div className="cfg-acoes">
+              <button
+                type="button"
+                className="btn primario"
+                disabled={abrindoRecemCriada}
+                onClick={abrirRecemCriadaEmNovaJanela}
+              >
+                <ExternalLink size={14} /> Abrir em nova janela
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={abrindoRecemCriada}
+                onClick={trocarParaRecemCriada}
+              >
+                Trocar nesta janela
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={abrindoRecemCriada}
+                onClick={() => setRecemCriada(null)}
+              >
+                Ficar aqui
+              </button>
+            </div>
+          </div>
+        )}
         {criando && (
           <div className="nova-bancada">
             <label>
@@ -451,12 +540,13 @@ export function SecaoBancadas({
               </div>
             </label>
             <div className="cfg-acoes" style={{ marginTop: 2 }}>
-              <button type="button" className="btn primario" onClick={criar} disabled={!nome.trim()}>
-                <FolderPlus size={14} /> Criar e abrir
+              <button type="button" className="btn primario" onClick={criar} disabled={!nome.trim() || salvandoNova}>
+                <FolderPlus size={14} /> {salvandoNova ? "Criando…" : "Criar bancada"}
               </button>
               <button
                 type="button"
                 className="btn"
+                disabled={salvandoNova}
                 onClick={() => { setCriando(false); setNome(""); setLocal(""); setLocalMexido(false); }}
               >
                 Cancelar

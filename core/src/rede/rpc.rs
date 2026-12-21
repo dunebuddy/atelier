@@ -242,6 +242,31 @@ pub enum MensagemRpc {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proximo_deslocamento: Option<u32>,
     },
+    /// Página anterior do histórico (leve) de uma conversa, sob demanda: `antes_de` é o `seq` (índice real no fio
+    /// da conversa) do primeiro evento que o app já tem; ausente = a página mais recente.
+    ConversaHistoricoReq {
+        request_uuid: String,
+        bancada_id: String,
+        conversa_uuid: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        antes_de: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limite: Option<u32>,
+    },
+    ConversaHistoricoResp {
+        request_uuid: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
+        #[serde(default)]
+        conversa_uuid: String,
+        #[serde(default)]
+        eventos: Vec<Value>,
+        #[serde(default)]
+        tem_mais: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        primeiro_seq: Option<i64>,
+    },
     ConversaExplorarReq {
         request_uuid: String,
         bancada_id: String,
@@ -612,7 +637,8 @@ pub struct ContextoPoliticaRpc<'a> {
     pub controle_remoto_bloqueado: bool,
     /// Bancadas autorizadas para este par (relevante sobretudo para `Companion`).
     pub bancadas_autorizadas: &'a [String],
-    /// Flag de opt-in estritamente local (`cfg.local.conversas_companion_permitidas`) na conversa alvo.
+    /// Escrita e permissões liberadas para este celular: `!cfg.local.companions_somente_leitura.contains(device_id)`
+    /// (estritamente local; a allowlist de bancadas e o kill-switch são checados à parte).
     pub companion_permitido: bool,
     /// Timestamp Unix atual (em segundos).
     pub agora_unix: i64,
@@ -969,7 +995,7 @@ pub fn validar_politica_rpc(
                     if !ctx.companion_permitido {
                         return Err(NegacaoPoliticaRpc::nova(
                             "companion_sem_opt_in",
-                            "esta conversa não habilitou envio remoto pelo companion",
+                            "este celular está em modo somente leitura: não pode enviar mensagens",
                         ));
                     }
                     validar_referencias_enviar_rpc(PapelDispositivo::Companion, referencias)?;
@@ -983,7 +1009,7 @@ pub fn validar_politica_rpc(
                     if !ctx.companion_permitido {
                         return Err(NegacaoPoliticaRpc::nova(
                             "companion_sem_opt_in",
-                            "esta conversa não habilitou aprovação de permissão pelo companion",
+                            "este celular está em modo somente leitura: não pode aprovar permissões",
                         ));
                     }
                     if !opcao_permissao_remota_permitida(opcao, ctx.tipo_opcao_permissao) {

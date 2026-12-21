@@ -687,6 +687,16 @@ export const api = {
       `/rede/dispositivos/${encodeURIComponent(deviceId)}/bancadas`,
       { bancadas_autorizadas: bancadasAutorizadas },
     ),
+  /**
+   * Restringe (ou libera) um Companion a somente leitura. Por padrão o celular de uma bancada autorizada escreve e aprova
+   * permissões; com `somenteLeitura` ele só lê. Local deste PC (não sincroniza); exige admin local.
+   */
+  definirCompanionSomenteLeitura: (deviceId: string, somenteLeitura: boolean) =>
+    reqRedeMutante<{ ok: boolean; somente_leitura: boolean }>(
+      "POST",
+      `/rede/dispositivos/${encodeURIComponent(deviceId)}/somente-leitura`,
+      { somente_leitura: somenteLeitura },
+    ),
   redePreChecarAssumir: (conversaId: number) =>
     reqRedeMutante<PreChecagemAssumirUi>("POST", `/rede/conversas/${conversaId}/pre-checar-assumir`),
   redeAssumirConversa: (conversaId: number, dados?: { cwd_local?: string; forcar_parar?: boolean; forcar_offline?: boolean }) =>
@@ -998,6 +1008,8 @@ export interface DispositivoRedeUi {
   rota: string | null;
   /** `bancada_id` (UUID) liberados a um Companion ativo; ausente/vazio nos demais. */
   bancadas_autorizadas?: string[];
+  /** Só Companion ativo: restrito a somente leitura neste PC (não envia texto nem aprova permissões). */
+  somente_leitura?: boolean;
 }
 
 export interface PendenteAprovacaoUi {

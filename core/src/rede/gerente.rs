@@ -121,7 +121,13 @@ const CANAIS_PADRAO: [&str; 2] = [CANAL_GERAL_UUID, CANAL_DIRETORIO_ID];
 const ARQUIVO_CATALOGO: &str = "catalogo_dono.db";
 const ARQUIVO_CONFIG: &str = "config.toml";
 const TIMEOUT_CONEXAO_PAREAMENTO: Duration = Duration::from_secs(10);
-const TTL_CACHE_DIAGNOSTICO_DESLIGADA: Duration = Duration::from_secs(30);
+/// TTL do diagnóstico do chaveiro quando o último resultado foi **OK**.
+const TTL_CACHE_DIAGNOSTICO_OK: Duration = Duration::from_secs(60);
+/// Cooldown do diagnóstico do chaveiro quando o último resultado foi **erro/trancado**: evita que
+/// consultas passivas (`GET /api/rede/estado`) disparem uma tempestade de prompts de senha no SO.
+const TTL_CACHE_DIAGNOSTICO_ERRO: Duration = Duration::from_secs(15);
+/// TTL do cache curto (com single-flight) de `GET /api/rede/estado`.
+const TTL_CACHE_ESTADO_UI: Duration = Duration::from_millis(1000);
 const INTERVALO_RENOVACAO_PADRAO: Duration = Duration::from_secs(30 * 60);
 const DEBOUNCE_SYNC_PUSH: Duration = Duration::from_millis(60);
 const LIMITE_ENDERECOS_POR_PAR: usize = 8;
@@ -881,6 +887,14 @@ pub struct RedeGerente {
 
     filtro_descoberta: Arc<Mutex<FiltroAntiReplay>>,
     cache_diagnostico_chaveiro: Mutex<Option<(Instant, bool, Option<String>)>>,
+    /// Single-flight da sonda do chaveiro: só uma thread fala com o Secret Service por vez.
+    voo_diagnostico_chaveiro: Mutex<()>,
+    /// Cache curto de `GET /api/rede/estado`: `(geração_no_início_do_cálculo, instante, estado)`.
+    /// O `Mutex` é mantido durante o cálculo (single-flight): consultas simultâneas esperam e
+    /// reaproveitam o mesmo resultado em vez de recalcular N vezes.
+    cache_estado_ui: Mutex<Option<(u64, Instant, EstadoRedeUi)>>,
+    /// Geração do estado da UI; qualquer mutação/evento estrutural a incrementa (invalida o cache).
+    geracao_estado_ui: AtomicU64,
 }
 
 impl RedeGerente {
@@ -975,6 +989,9 @@ impl RedeGerente {
             watcher_controle: Mutex::new(None),
             filtro_descoberta: Arc::new(Mutex::new(FiltroAntiReplay::default())),
             cache_diagnostico_chaveiro: Mutex::new(None),
+            voo_diagnostico_chaveiro: Mutex::new(()),
+            cache_estado_ui: Mutex::new(None),
+            geracao_estado_ui: AtomicU64::new(1),
         }
     }
 
@@ -1203,6 +1220,9 @@ impl RedeGerente {
     }
 
     pub(super) fn emitir_tela(&self, ev: Value) {
+        if evento_invalida_estado_ui(&ev) {
+            self.invalidar_cache_estado();
+        }
         self.companion.registrar_sinal_rede(&ev);
         let _ = self.tela.send(ev.clone());
         if let Some(tx) = &self.tela_texto {
@@ -1406,22 +1426,90 @@ impl RedeGerente {
             .map_err(|e| ErroRede::Io(format!("falha ao verificar permissão admin: {e}")))?
     }
 
-    fn diagnosticar_chaveiro_leve(&self, usar_cache: bool) -> (bool, Option<String>) {
-        if usar_cache {
-            let guarda = self
-                .cache_diagnostico_chaveiro
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some((inst, ok, ref erro)) = *guarda
-                && inst.elapsed() < TTL_CACHE_DIAGNOSTICO_DESLIGADA
-            {
-                return (ok, erro.clone());
-            }
+    /// Diagnóstico **passivo** do chaveiro para `estado_atual()` (nunca dispara prompt em loop).
+    ///
+    /// 1. Runtime ativo ⇒ o anel já está em RAM e o chaveiro foi usado com sucesso: `(true, None)`
+    ///    sem tocar o chaveiro do SO.
+    /// 2. Cache (60s para OK, 15s de cooldown para erro/trancado), em **qualquer** `estado` da rede.
+    /// 3. Single-flight: no máximo uma sonda concorrente; as demais reaproveitam o resultado.
+    ///
+    /// Ações explícitas do usuário (iniciar/retomar/criar/entrar…) chamam
+    /// [`Self::invalidar_cache_chaveiro_e_estado`] para re-testar o chaveiro de imediato.
+    fn diagnosticar_chaveiro_leve(&self) -> (bool, Option<String>) {
+        if self.runtime_esta_ativo() {
+            return (true, None);
+        }
+        if let Some(r) = self.diagnostico_chaveiro_em_cache() {
+            return r;
+        }
+        let _voo = self
+            .voo_diagnostico_chaveiro
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = self.diagnostico_chaveiro_em_cache() {
+            return r;
         }
         match self.diagnosticar_chaveiro_direto() {
             Ok(()) => (true, None),
             Err(e) => (false, Some(e.to_string())),
         }
+    }
+
+    fn diagnostico_chaveiro_em_cache(&self) -> Option<(bool, Option<String>)> {
+        let guarda = self
+            .cache_diagnostico_chaveiro
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (inst, ok, erro) = guarda.as_ref()?;
+        let ttl = if *ok {
+            TTL_CACHE_DIAGNOSTICO_OK
+        } else {
+            TTL_CACHE_DIAGNOSTICO_ERRO
+        };
+        (inst.elapsed() < ttl).then(|| (*ok, erro.clone()))
+    }
+
+    /// Descarta o cache curto de `GET /api/rede/estado` (próxima consulta recalcula).
+    ///
+    /// Sem lock: só incrementa a geração, então é seguro chamar de qualquer contexto
+    /// (inclusive de dentro de `emitir_tela`) sem esperar um cálculo em andamento.
+    pub fn invalidar_cache_estado(&self) {
+        self.geracao_estado_ui.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Descarta o cache do diagnóstico do chaveiro **e** o cache de estado. Chamar nas ações
+    /// explícitas do usuário (iniciar/retomar/criar/entrar/parear/reconfigurar a rede) para que
+    /// "Tentar iniciar agora" re-teste o chaveiro imediatamente.
+    pub fn invalidar_cache_chaveiro_e_estado(&self) {
+        *self
+            .cache_diagnostico_chaveiro
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.invalidar_cache_estado();
+    }
+
+    /// [`Self::estado_atual`] com cache curto (TTL 1s) e single-flight, para `GET /api/rede/estado`.
+    ///
+    /// O cálculo roda sob o `Mutex` do cache: N consultas simultâneas viram 1 cálculo. Qualquer
+    /// mutação/evento estrutural invalida (geração). Chamadas diretas a `estado_atual()` (testes,
+    /// retorno de mutações) continuam sem cache.
+    pub fn estado_atual_cacheado(&self) -> ResRede<EstadoRedeUi> {
+        let mut guarda = self
+            .cache_estado_ui
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let gen_atual = self.geracao_estado_ui.load(Ordering::SeqCst);
+        if let Some((gen_cache, inst, estado)) = guarda.as_ref()
+            && *gen_cache == gen_atual
+            && inst.elapsed() < TTL_CACHE_ESTADO_UI
+        {
+            return Ok(estado.clone());
+        }
+        let estado = self.estado_atual()?;
+        // Se uma mutação invalidou durante o cálculo, `gen_atual` já ficou para trás e a
+        // entrada nasce inválida (a próxima consulta recalcula).
+        *guarda = Some((gen_atual, Instant::now(), estado.clone()));
+        Ok(estado)
     }
 
     fn validar_porta(&self, porta: u16) -> ResRede<u16> {
@@ -2061,8 +2149,7 @@ impl RedeGerente {
             (cfg.preferencias.rede.clone(), cfg.bancadas.clone())
         };
 
-        let usar_cache_diag = cfg_rede.estado == "desligada";
-        let (chaveiro_ok, chaveiro_erro) = self.diagnosticar_chaveiro_leve(usar_cache_diag);
+        let (chaveiro_ok, chaveiro_erro) = self.diagnosticar_chaveiro_leve();
 
         // Lê device.toml apenas se já existir (nunca cria arquivo ao consultar estado!).
         let dev_opt = ler_device_existente(&self.pasta_atelier);
@@ -2573,6 +2660,7 @@ impl RedeGerente {
         porta: u16,
         bancadas_iniciais: Option<Vec<String>>,
     ) -> ResRede<ResultadoCriarRede> {
+        self.invalidar_cache_chaveiro_e_estado();
         // 1. Validar entrada e chaveiro (em spawn_blocking) ANTES de qualquer escrita em disco.
         self.chaveiro_diagnosticar_async().await?;
 
@@ -2961,6 +3049,7 @@ impl RedeGerente {
     /// fecha janela de pareamento, aborta tarefas de pareamento, revoga/rotaciona eventuais
     /// delegações em voo sem ACK e encerra descoberta UDP sem revogar nem desparear pares ativos.
     pub async fn pausar_rede(self: &Arc<Self>) -> ResRede<()> {
+        self.invalidar_cache_chaveiro_e_estado();
         let estado_atual = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
             cfg.preferencias.rede.estado.clone()
@@ -2999,6 +3088,7 @@ impl RedeGerente {
     /// Também recupera uma rede `"ativa"` cujo runtime não subiu (ex.: chaveiro ainda bloqueado
     /// no login): tenta subir os ouvintes e, em falha, registra `erro_runtime` para a UI.
     pub async fn retomar_rede(self: &Arc<Self>) -> ResRede<()> {
+        self.invalidar_cache_chaveiro_e_estado();
         let r = self.retomar_rede_interno().await;
         if let Err(e) = &r {
             let ativa = {
@@ -3053,6 +3143,7 @@ impl RedeGerente {
         self: &Arc<Self>,
         req: AtualizarConfigRede,
     ) -> ResRede<ConfigRede> {
+        self.invalidar_cache_chaveiro_e_estado();
         if let Some(porta) = req.porta {
             self.validar_porta(porta)?;
         }
@@ -3132,6 +3223,7 @@ impl RedeGerente {
         papel_autorizado: PapelDispositivo,
         bancadas_autorizadas: Vec<String>,
     ) -> ResRede<DadosPareamentoUi> {
+        self.invalidar_cache_chaveiro_e_estado();
         let estado_rede = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
             cfg.preferencias.rede.estado.clone()
@@ -3381,6 +3473,7 @@ impl RedeGerente {
         self: &Arc<Self>,
         req: ReqEntrarRede,
     ) -> ResRede<ResultadoEntrarRede> {
+        self.invalidar_cache_chaveiro_e_estado();
         self.chaveiro_diagnosticar_async().await?;
 
         if self.caminho_catalogo().exists() {
@@ -5129,14 +5222,22 @@ impl RedeGerente {
     /// Proteção chamada por `DELETE /api/bancadas` (`core/src/api.rs`): remove `bancada_id` de
     /// `bancadas_sincronizadas` (convertendo `None` → lista explícita sem ela) para que o próximo
     /// `CatalogoSync` **NUNCA** recrie a bancada removida pelo usuário nesta máquina.
+    ///
+    /// Quando a pasta já sumiu/está vazia (`ler_bancada_id_existente` não acha o id), cai no
+    /// fallback [`Self::bancada_id_removida_por_nome`]: casa a última pasta do `caminho` com o
+    /// nome de uma bancada de `catalogo_bancadas` (match único) para ainda gravar a remoção.
     pub fn desativar_bancada_se_ativa(&self, caminho: &str) {
-        let Some(bid) = ler_bancada_id_existente(caminho) else {
-            return;
-        };
         let cat_opt = if self.caminho_catalogo().exists() {
             CatalogoDono::abrir(&self.caminho_catalogo()).ok()
         } else {
             None
+        };
+        let Some(bid) = ler_bancada_id_existente(caminho).or_else(|| {
+            cat_opt
+                .as_ref()
+                .and_then(|c| self.bancada_id_removida_por_nome(c, caminho))
+        }) else {
+            return;
         };
         let deve_gravar = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
@@ -5169,6 +5270,50 @@ impl RedeGerente {
             "evento": "estado_mudou",
             "bancada_id": bid,
         }));
+    }
+
+    /// Fallback de [`Self::desativar_bancada_se_ativa`]: acha o `bancada_id` de uma bancada cuja
+    /// pasta não tem mais `sync_meta` comparando a última pasta de `caminho` com o nome (ou o slug
+    /// do nome) das bancadas de `catalogo_bancadas`.
+    ///
+    /// Só devolve quando há **exatamente um** match e esse id **não** pertence a outra bancada
+    /// local ainda configurada (senão pararíamos de sincronizar a bancada errada).
+    fn bancada_id_removida_por_nome(&self, cat: &CatalogoDono, caminho: &str) -> Option<String> {
+        let ultima = Path::new(caminho.trim_end_matches(['/', '\\']))
+            .file_name()?
+            .to_string_lossy()
+            .to_string();
+        if ultima.trim().is_empty() {
+            return None;
+        }
+        let slug_ultima = slug_pasta(&ultima);
+        let mut candidatos: Vec<String> = cat
+            .listar_bancadas()
+            .ok()?
+            .into_iter()
+            .filter(|b| {
+                let nome = b.nome.trim();
+                !b.bancada_id.trim().is_empty()
+                    && (nome.eq_ignore_ascii_case(ultima.trim()) || slug_pasta(nome) == slug_ultima)
+            })
+            .map(|b| b.bancada_id.trim().to_string())
+            .collect();
+        candidatos.sort();
+        candidatos.dedup();
+        let [bid] = candidatos.as_slice() else {
+            return None;
+        };
+        let em_uso_por_outra = {
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            cfg.bancadas.iter().any(|b| {
+                !bancada::mesmo_caminho(&b.caminho, caminho)
+                    && ler_bancada_id_existente(&b.caminho).as_deref() == Some(bid.as_str())
+            })
+        };
+        if em_uso_por_outra {
+            return None;
+        }
+        Some(bid.clone())
     }
 
     /// Revoga um dispositivo (por `device_id` ou `device_pub` hex) com invalidação em cascata,
@@ -5786,6 +5931,7 @@ impl RedeGerente {
         &self,
         codigo_semente: &str,
     ) -> ResRede<AtestadoVigencia> {
+        self.invalidar_cache_chaveiro_e_estado();
         let semente = SementeOffline::de_codigo(codigo_semente)?;
         let raiz = semente.derivar_raiz();
 
@@ -15136,7 +15282,12 @@ impl RedeGerente {
                 .ultimo_ws_progresso_arquivo
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            match mapa.get(&chave) {
+            if progresso_pct >= 100 {
+                // 100% nunca é engolido pelo throttle e libera a entrada (sem vazar no mapa).
+                mapa.remove(&chave);
+                true
+            } else {
+                match mapa.get(&chave) {
                 Some(&prev) if agora.saturating_duration_since(prev) < Duration::from_millis(250) => {
                     false
                 }
@@ -15144,6 +15295,7 @@ impl RedeGerente {
                     mapa.insert(chave, agora);
                     true
                 }
+            }
             }
         };
         if deve_emitir {
@@ -16704,6 +16856,19 @@ fn marcar_bancada_somente_local(
         rusqlite::params![CHAVE_META_SOMENTE_LOCAL, valor],
     )?;
     Ok(())
+}
+
+/// Eventos `acao == "rede"` que mudam o `EstadoRedeUi` e invalidam o cache de `GET /api/rede/estado`.
+/// Só o progresso de transferência e o streaming de conversa ficam de fora: são rajadas que não
+/// alteram o estado estrutural (o TTL de 1s cobre os contadores de carga).
+fn evento_invalida_estado_ui(ev: &Value) -> bool {
+    if ev.get("acao").and_then(Value::as_str) != Some("rede") {
+        return false;
+    }
+    !matches!(
+        ev.get("evento").and_then(Value::as_str),
+        Some("arquivo_progresso" | "conversa_streaming")
+    )
 }
 
 pub(super) fn ler_bancada_id_existente(caminho_bancada: &str) -> Option<String> {
@@ -19726,5 +19891,334 @@ mod testes {
         let ok_ped = no.enviar_chat_watermarks_pedido(par_pub, &tx_obsoleto, pedido).await;
         assert!(!ok_ped, "pedido enviado em canal obsoleto deve retornar false");
         assert!(rx_obsoleto.try_recv().is_ok());
+    }
+    // ---------- hotfix 0.6.2: cache de estado/chaveiro, single-flight e fallback de remoção ----------
+
+    /// Chaveiro de teste que conta as sondas (`diagnosticar`) e alterna entre OK e trancado.
+    struct ChaveiroContador {
+        sondas: Arc<std::sync::atomic::AtomicU32>,
+        ok: Arc<AtomicBool>,
+    }
+    impl CofreChavesRede for ChaveiroContador {
+        fn diagnosticar(&self) -> ResRede<()> {
+            self.sondas.fetch_add(1, Ordering::SeqCst);
+            if self.ok.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(ErroRede::ChaveiroIndisponivel("trancado (teste)".into()))
+            }
+        }
+        fn guardar_anel(&self, _p: &str, _a: &AnelChavesRede) -> ResRede<()> {
+            Ok(())
+        }
+        fn carregar_anel(&self, _p: &str) -> ResRede<Option<AnelChavesRede>> {
+            Ok(None)
+        }
+        fn apagar_anel(&self, _p: &str) -> ResRede<()> {
+            Ok(())
+        }
+    }
+
+    fn gerente_com_contador(
+        prefixo: &str,
+        estado: &str,
+        ok: bool,
+    ) -> (
+        PastaTemp,
+        Arc<RedeGerente>,
+        Arc<RwLock<Config>>,
+        Arc<std::sync::atomic::AtomicU32>,
+        Arc<AtomicBool>,
+    ) {
+        let tmp = PastaTemp::nova(prefixo);
+        let sondas = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let flag_ok = Arc::new(AtomicBool::new(ok));
+        let mut cfg = Config::default();
+        cfg.preferencias.rede.estado = estado.into();
+        let cfg = Arc::new(RwLock::new(cfg));
+        let (tx, _) = broadcast::channel(16);
+        let g = Arc::new(RedeGerente::novo(
+            tmp.0.clone(),
+            Arc::new(ChaveiroContador {
+                sondas: Arc::clone(&sondas),
+                ok: Arc::clone(&flag_ok),
+            }),
+            Arc::clone(&cfg),
+            tx,
+        ));
+        (tmp, g, cfg, sondas, flag_ok)
+    }
+
+    #[test]
+    fn estado_atual_ativa_nao_sonda_chaveiro_a_cada_consulta() {
+        let (_tmp, g, _cfg, sondas, _ok) = gerente_com_contador("diag-ativa", "ativa", true);
+        for _ in 0..25 {
+            let st = g.estado_atual().unwrap();
+            assert!(st.chaveiro_ok);
+        }
+        assert_eq!(
+            sondas.load(Ordering::SeqCst),
+            1,
+            "com a rede 'ativa' o diagnóstico também deve ser cacheado"
+        );
+    }
+
+    #[test]
+    fn estado_atual_chaveiro_trancado_respeita_cooldown_e_invalidacao_explicita() {
+        let (_tmp, g, _cfg, sondas, ok) = gerente_com_contador("diag-erro", "ativa", false);
+        for _ in 0..10 {
+            let st = g.estado_atual().unwrap();
+            assert!(!st.chaveiro_ok);
+            assert!(st.chaveiro_erro.is_some());
+        }
+        assert_eq!(sondas.load(Ordering::SeqCst), 1, "erro entra em cooldown curto");
+
+        // O usuário destrancou e clicou em "Tentar iniciar agora": re-testa na hora.
+        ok.store(true, Ordering::SeqCst);
+        g.invalidar_cache_chaveiro_e_estado();
+        let st = g.estado_atual().unwrap();
+        assert!(st.chaveiro_ok);
+        assert_eq!(sondas.load(Ordering::SeqCst), 2);
+        let _ = g.estado_atual().unwrap();
+        assert_eq!(sondas.load(Ordering::SeqCst), 2, "OK volta a ser cacheado");
+    }
+
+    #[test]
+    fn estado_atual_runtime_ativo_nao_toca_o_chaveiro() {
+        let (_tmp, g, _cfg, sondas, _ok) = gerente_com_contador("diag-runtime", "ativa", false);
+        g.runtime_ativo_flag.store(true, Ordering::SeqCst);
+        for _ in 0..10 {
+            let st = g.estado_atual().unwrap();
+            assert!(st.chaveiro_ok, "runtime ativo ⇒ anel já está em RAM");
+            assert!(st.chaveiro_erro.is_none());
+        }
+        assert_eq!(sondas.load(Ordering::SeqCst), 0, "zero toques no chaveiro do SO");
+    }
+
+    #[test]
+    fn diagnostico_expirado_volta_a_sondar() {
+        let (_tmp, g, _cfg, sondas, _ok) = gerente_com_contador("diag-ttl", "desligada", false);
+        let _ = g.estado_atual().unwrap();
+        // Envelhece a entrada além do cooldown de erro.
+        {
+            let mut c = g.cache_diagnostico_chaveiro.lock().unwrap();
+            let e = c.as_mut().unwrap();
+            e.0 = Instant::now() - (TTL_CACHE_DIAGNOSTICO_ERRO + Duration::from_secs(1));
+        }
+        let _ = g.estado_atual().unwrap();
+        assert_eq!(sondas.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn diagnostico_concorrente_e_single_flight() {
+        let (_tmp, g, _cfg, sondas, _ok) = gerente_com_contador("diag-voo", "ativa", true);
+        let mut hs = Vec::new();
+        for _ in 0..16 {
+            let g2 = Arc::clone(&g);
+            hs.push(std::thread::spawn(move || g2.estado_atual().unwrap()));
+        }
+        for h in hs {
+            assert!(h.join().unwrap().chaveiro_ok);
+        }
+        assert_eq!(sondas.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn estado_cacheado_serve_no_ttl_e_invalida_por_evento_ou_mutacao() {
+        let (_tmp, g, cfg, _sondas, _ok) = gerente_com_contador("estado-cache", "desligada", true);
+        cfg.write().unwrap().preferencias.rede.descoberta_lan = false;
+        let st1 = g.estado_atual_cacheado().unwrap();
+        assert!(!st1.descoberta_lan);
+
+        // Mudança "silenciosa" de config: dentro do TTL o cache ainda responde o estado antigo.
+        cfg.write().unwrap().preferencias.rede.descoberta_lan = true;
+        assert!(!g.estado_atual_cacheado().unwrap().descoberta_lan);
+        // `estado_atual()` direto nunca usa cache (testes e retornos de mutações).
+        assert!(g.estado_atual().unwrap().descoberta_lan);
+
+        // Evento de progresso de arquivo NÃO invalida (rajada).
+        g.emitir_tela(json!({ "acao": "rede", "evento": "arquivo_progresso" }));
+        assert!(!g.estado_atual_cacheado().unwrap().descoberta_lan);
+
+        // Evento estrutural invalida.
+        g.emitir_tela(json!({ "acao": "rede", "evento": "par_conectado" }));
+        assert!(g.estado_atual_cacheado().unwrap().descoberta_lan);
+
+        // Invalidação explícita (middleware das rotas mutantes).
+        cfg.write().unwrap().preferencias.rede.descoberta_lan = false;
+        g.invalidar_cache_estado();
+        assert!(!g.estado_atual_cacheado().unwrap().descoberta_lan);
+    }
+
+    #[test]
+    fn estado_cacheado_expira_pelo_ttl() {
+        let (_tmp, g, cfg, _sondas, _ok) = gerente_com_contador("estado-ttl", "desligada", true);
+        cfg.write().unwrap().preferencias.rede.descoberta_lan = false;
+        let _ = g.estado_atual_cacheado().unwrap();
+        cfg.write().unwrap().preferencias.rede.descoberta_lan = true;
+        {
+            let mut c = g.cache_estado_ui.lock().unwrap();
+            let e = c.as_mut().unwrap();
+            e.1 = Instant::now() - (TTL_CACHE_ESTADO_UI + Duration::from_millis(50));
+        }
+        assert!(g.estado_atual_cacheado().unwrap().descoberta_lan);
+    }
+
+    #[test]
+    fn estado_cacheado_concorrente_calcula_uma_vez_por_janela() {
+        let (_tmp, g, _cfg, sondas, _ok) = gerente_com_contador("estado-voo", "ativa", true);
+        let mut hs = Vec::new();
+        for _ in 0..16 {
+            let g2 = Arc::clone(&g);
+            hs.push(std::thread::spawn(move || g2.estado_atual_cacheado().unwrap()));
+        }
+        for h in hs {
+            let _ = h.join().unwrap();
+        }
+        // Single-flight: 1 cálculo ⇒ 1 sonda (sem o cache seriam até 16 cálculos).
+        assert_eq!(sondas.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn evento_invalida_estado_ui_ignora_so_rajadas() {
+        assert!(evento_invalida_estado_ui(
+            &json!({ "acao": "rede", "evento": "sync_p1" })
+        ));
+        assert!(evento_invalida_estado_ui(
+            &json!({ "acao": "rede", "evento": "pareamento_concluido" })
+        ));
+        assert!(evento_invalida_estado_ui(
+            &json!({ "acao": "rede", "evento": "p1_em_dia" })
+        ));
+        assert!(!evento_invalida_estado_ui(
+            &json!({ "acao": "rede", "evento": "arquivo_progresso" })
+        ));
+        assert!(!evento_invalida_estado_ui(
+            &json!({ "acao": "mudou", "evento": "par_conectado" })
+        ));
+    }
+
+    #[test]
+    fn progresso_arquivo_coalesce_mas_cem_por_cento_e_imediato() {
+        let (_tmp, g, _cfg, _s, _ok) = gerente_com_contador("progresso", "desligada", true);
+        let mut rx = g.tela.subscribe();
+        for i in 0..200u64 {
+            g.emitir_progresso_arquivo_throttled("b", "a1", "x.bin", i, 1000, 10, "down");
+        }
+        let mut n = 0;
+        while rx.try_recv().is_ok() {
+            n += 1;
+        }
+        assert_eq!(n, 1, "rajada dentro de 250ms vira 1 evento");
+        g.emitir_progresso_arquivo_throttled("b", "a1", "x.bin", 1000, 1000, 100, "down");
+        let ev = rx.try_recv().expect("100% sai imediato, sem esperar o throttle");
+        assert_eq!(ev["progresso_pct"], 100);
+        assert!(
+            g.ultimo_ws_progresso_arquivo.lock().unwrap().is_empty(),
+            "100% libera a entrada do mapa"
+        );
+    }
+
+    #[tokio::test]
+    async fn desativar_bancada_sem_pasta_usa_fallback_por_nome_do_catalogo() {
+        let tmp = PastaTemp::nova("desativar-fallback");
+        let dir = tmp.0.join("bancadas").join("trabalho");
+        std::fs::create_dir_all(dir.join("itens")).unwrap();
+        let caminho = dir.to_string_lossy().to_string();
+        let dev = DeviceLocal::carregar_ou_criar_em(&tmp.0).unwrap();
+        drop(crate::db::abrir_com_device(&bancada::banco_da(&caminho), &dev).unwrap());
+
+        let mut cfg0 = Config::default();
+        cfg0.bancadas.push(Bancada {
+            nome: "Trabalho".into(),
+            caminho: caminho.clone(),
+        });
+        let cfg = Arc::new(RwLock::new(cfg0));
+        let (tx, _) = broadcast::channel(32);
+        let g = Arc::new(
+            RedeGerente::novo(
+                tmp.0.clone(),
+                Arc::new(ChaveiroMemoria::novo()),
+                Arc::clone(&cfg),
+                tx,
+            )
+            .com_loopback_teste(true),
+        );
+        g.criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+            .await
+            .unwrap();
+        let bid = ler_bancada_id_existente(&caminho).expect("bancada publicada com bancada_id");
+        assert!(g.bancada_habilitada_localmente(&bid));
+
+        // O usuário remove a bancada: cfg já sem ela e pasta sumiu ⇒ sem `sync_meta` para ler.
+        cfg.write().unwrap().bancadas.clear();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(ler_bancada_id_existente(&caminho).is_none());
+
+        g.desativar_bancada_se_ativa(&caminho);
+
+        assert!(
+            !g.bancada_habilitada_localmente(&bid),
+            "fallback por nome deve gravar bancadas_sincronizadas sem a bancada removida"
+        );
+        let lista = cfg
+            .read()
+            .unwrap()
+            .preferencias
+            .rede
+            .bancadas_sincronizadas
+            .clone()
+            .expect("lista explícita gravada");
+        assert!(!lista.contains(&bid));
+        g.pausar_rede().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn desativar_bancada_sem_pasta_e_sem_match_unico_nao_grava_nada() {
+        let tmp = PastaTemp::nova("desativar-sem-match");
+        let dir = tmp.0.join("bancadas").join("trabalho");
+        std::fs::create_dir_all(dir.join("itens")).unwrap();
+        let caminho = dir.to_string_lossy().to_string();
+        let dev = DeviceLocal::carregar_ou_criar_em(&tmp.0).unwrap();
+        drop(crate::db::abrir_com_device(&bancada::banco_da(&caminho), &dev).unwrap());
+
+        let mut cfg0 = Config::default();
+        cfg0.bancadas.push(Bancada {
+            nome: "Trabalho".into(),
+            caminho: caminho.clone(),
+        });
+        let cfg = Arc::new(RwLock::new(cfg0));
+        let (tx, _) = broadcast::channel(32);
+        let g = Arc::new(
+            RedeGerente::novo(
+                tmp.0.clone(),
+                Arc::new(ChaveiroMemoria::novo()),
+                Arc::clone(&cfg),
+                tx,
+            )
+            .com_loopback_teste(true),
+        );
+        g.criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+            .await
+            .unwrap();
+        let bid = ler_bancada_id_existente(&caminho).unwrap();
+        let antes = cfg
+            .read()
+            .unwrap()
+            .preferencias
+            .rede
+            .bancadas_sincronizadas
+            .clone();
+
+        // Pasta removida com nome que não casa com nenhuma bancada do catálogo.
+        let outro = tmp.0.join("bancadas").join("outra-coisa");
+        g.desativar_bancada_se_ativa(&outro.to_string_lossy());
+
+        assert_eq!(
+            cfg.read().unwrap().preferencias.rede.bancadas_sincronizadas,
+            antes
+        );
+        assert!(g.bancada_habilitada_localmente(&bid));
+        g.pausar_rede().await.unwrap();
     }
 }

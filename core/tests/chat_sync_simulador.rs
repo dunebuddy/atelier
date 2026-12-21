@@ -128,7 +128,7 @@ fn migra_v1_populado_preservando_as_referencias() {
 
     let dispositivo = DeviceLocal::para_teste("dev-A", "linux");
     let c = banco::abrir_com_device(&caminho, &dispositivo).unwrap();
-    assert_eq!(escalar::<i64>(&c, "PRAGMA user_version"), 2);
+    assert_eq!(escalar::<i64>(&c, "PRAGMA user_version"), 3);
     assert_eq!(escopo(&c, 1), CANAL_GERAL_UUID);
     let canal_uuid = escopo(&c, 3);
     assert_eq!(uuid::Uuid::parse_str(&canal_uuid).unwrap().get_version_num(), 4);
@@ -904,7 +904,7 @@ fn migra_pasta_de_bancada_clonada_sem_abortar() {
     c.execute_batch("PRAGMA user_version = 1;").unwrap();
     drop(c);
     let c = banco::abrir_com_device(&caminho, &DeviceLocal::para_teste("dev-A", "linux")).unwrap();
-    assert_eq!(escalar::<i64>(&c, "PRAGMA user_version"), 2);
+    assert_eq!(escalar::<i64>(&c, "PRAGMA user_version"), 3);
     assert_eq!(escalar::<i64>(&c, "SELECT COUNT(DISTINCT uuid) FROM agentes WHERE uuid <> ''"), 2, "cada registro com o seu uuid");
     assert_eq!(
         escalar::<i64>(&c, &format!("SELECT COUNT(*) FROM agentes WHERE uuid = '{}'", agente_uuid_deterministico("conversa-clonada"))),

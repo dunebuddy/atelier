@@ -712,6 +712,18 @@
 .cv-pend-ind [data-dica]:hover::after { opacity: 1; visibility: visible; transition: opacity .1s .25s, visibility 0s .25s; }
 .cv-pend-ind [data-dica]:focus-visible::after, .cv-lista-item:focus-visible .cv-lista-espera::after { opacity: 1; visibility: visible; }
 .cv-pend { position: relative; }
+.cv-perg-recolhida { gap: 0; }
+.cv-perg-recolhida-cab { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; padding: 3px 8px; border-radius: 7px; color: var(--texto-3); font-size: 12px; line-height: 1.5; text-align: left; transition: background .15s, color .15s; }
+.cv-perg-recolhida-cab:hover { background: var(--hover); color: var(--texto-2); }
+.cv-perg-recolhida-icone { flex: none; color: var(--t-orange); }
+.cv-perg-recolhida-resumo { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cv-perg-recolhida-motivo { flex: none; white-space: nowrap; }
+.cv-perg-recolhida-seta { flex: none; margin-left: auto; transition: transform .15s; }
+.cv-perg-recolhida.aberta .cv-perg-recolhida-seta { transform: rotate(90deg); }
+.cv-perg-recolhida-corpo { display: flex; flex-direction: column; gap: 8px; margin: 2px 0 2px 8px; padding: 6px 10px; border-left: 2px solid var(--borda); color: var(--texto-2); font-size: 12.5px; line-height: 1.45; }
+.cv-perg-recolhida-texto { color: var(--texto-2); font-weight: 600; }
+.cv-perg-recolhida-detalhe { color: var(--texto-3); }
+.cv-perg-recolhida-opcoes { margin: 3px 0 0; padding-left: 18px; color: var(--texto-3); }
 .cv-pend-ignorar, .cv-pend-ignorada { position: absolute; top: 8px; right: 8px; z-index: 6; display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border: 1px solid var(--borda); border-radius: 7px; background: var(--bg-elev); box-shadow: var(--sombra-folha); color: var(--texto-2); font-size: 11.5px; line-height: 1.4; white-space: nowrap; }
 .cv-pend-ignorar { opacity: 0; pointer-events: none; transition: opacity .15s, background .15s, color .15s, border-color .15s; }
 .cv-pend:hover .cv-pend-ignorar, .cv-pend-ignorar:focus-visible { opacity: 1; pointer-events: auto; }

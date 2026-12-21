@@ -108,6 +108,23 @@ async fn exigir_token_janela(
 ///
 /// - Rotas `GET` (`/estado`, `/interfaces`): leitura não-secreta sem necessidade do token de janela;
 /// - Todas as rotas mutantes (`POST` / `PATCH`): exigem o header `x-atelier-rede-token`.
+/// Camada das rotas mutantes: qualquer `POST`/`PATCH` autorizado descarta o cache curto de
+/// `GET /api/rede/estado` antes **e** depois do handler (o "depois" cobre um `GET` que tenha
+/// cacheado um estado intermediário no meio da mutação). O diagnóstico do chaveiro é descartado
+/// só pelas ações que realmente tentam iniciar/retomar/criar/entrar/parear/reconfigurar a rede
+/// (dentro de `RedeGerente`), não por qualquer mutação. Fica **depois** da checagem do token:
+/// requisição sem token válido não invalida nada.
+async fn invalidar_cache_estado_apos_mutacao(
+    State(estado): State<Arc<Estado>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    estado.rede.invalidar_cache_estado();
+    let resp = next.run(req).await;
+    estado.rede.invalidar_cache_estado();
+    resp
+}
+
 pub fn rotas(estado: Arc<Estado>) -> Router<Arc<Estado>> {
     let leitura = Router::new()
         .route("/api/rede/estado", get(obter_estado))
@@ -161,6 +178,10 @@ pub fn rotas(estado: Arc<Estado>) -> Router<Arc<Estado>> {
         )
         .route("/api/rede/handoff", post(enviar_handoff))
         .route("/api/rede/handoff/resolver", post(resolver_handoff))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&estado),
+            invalidar_cache_estado_apos_mutacao,
+        ))
         .route_layer(middleware::from_fn_with_state(estado, exigir_token_janela));
 
     leitura.merge(mutantes)
@@ -289,7 +310,7 @@ fn bancada_ativa_ou_erro(estado: &Estado) -> Result<String, ErroApiRede> {
 
 async fn obter_estado(State(estado): State<Arc<Estado>>) -> ResApi<Value> {
     let rede = Arc::clone(&estado.rede);
-    let res = tokio::task::spawn_blocking(move || rede.estado_atual())
+    let res = tokio::task::spawn_blocking(move || rede.estado_atual_cacheado())
         .await
         .map_err(|e| ErroRede::Io(format!("falha ao consultar estado da rede: {e}")))??;
     Ok(Json(json!(res)))

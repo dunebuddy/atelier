@@ -13,10 +13,15 @@ import {
   api, BASE, urlDaMiniatura, urlDoArquivo,
   type AcaoConversaRemota, type ConversaMetaBastao, type EstadoRedeUi, type EventoRedeTela, type PreChecagemAssumirUi,
 } from "../../api";
+import {
+  assinarEstadoRede,
+  obterEstadoRede,
+  obterSnapshotEstadoRede,
+} from "../../redeEstadoCompartilhado";
 import { Popover, usePopover } from "../Popover";
 import { verImagem, type ImagemVista } from "../VerImagem";
 import { McpLogin, type EvMcpLogin } from "./McpLogin";
-import { Formulario, Pergunta } from "./Formulario";
+import { Formulario, Pergunta, PerguntaRecolhida } from "./Formulario";
 import { Copiar } from "./componentes/Copiar";
 import { BANCADA_DA_JANELA } from "../../janela";
 import { useVisivel, VisivelContext } from "../../visivel";
@@ -111,6 +116,9 @@ export interface Ev {
   modo?: string; mensagem?: string; esquema?: unknown; url?: string;
   /** você tirou da contagem sem responder */
   ignorada?: boolean;
+  /** a pergunta que o agente recolheu porque a mensagem do Paulo a respondeu ou a superou */
+  dispensada?: boolean;
+  dispensada_motivo?: string;
   /** pedido para sair do modo Planejar: o plano que o agente fez */
   plano?: string;
   opcoes?: { id: string; nome: string; tipo: string }[];
@@ -2158,7 +2166,7 @@ const EventoDoBloco = memo(function EventoDoBloco({ e, i, mandar, yolo, doChat, 
     case "mcp_login": return <Pendente evento={i} ignorada={!!e.ignorada}><McpLogin e={e as EvMcpLogin} i={i} mandar={mandar} reiniciar={() => reiniciarSessao(mandar, false)} /></Pendente>;
     case "pensamento": return <Pensamento e={e} />;
     case "componente": return <Componente e={e} i={i} mandar={mandar} />;
-    case "pergunta": return <Pendente evento={i} ignorada={!!e.ignorada && e.resposta == null}>{e.canal != null ? <AjudaNoCanal e={e} conversa={conversa} /> : <Pergunta e={e} i={i} mandar={mandar} />}</Pendente>;
+    case "pergunta": if (e.dispensada && e.resposta == null) return <PerguntaRecolhida e={e} />; return <Pendente evento={i} ignorada={!!e.ignorada && e.resposta == null}>{e.canal != null ? <AjudaNoCanal e={e} conversa={conversa} /> : <Pergunta e={e} i={i} mandar={mandar} />}</Pendente>;
     case "permissao": return <Pendente evento={i} ignorada={!!e.ignorada && e.resposta == null}><Permissao e={e} i={i} mandar={mandar} yolo={yolo} ehRemota={ehRemota} /></Pendente>;
     case "aviso": return <AvisoDoFio e={e} mandar={mandar} ocupado={false} />;
     default: return null;
@@ -3426,7 +3434,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
   eventosRef.current = eventos;
 
   // Warp: Bastão remoto, pré-checagem, streaming efêmero e Handoff
-  const [redeEstado, setRedeEstado] = useState<EstadoRedeUi | null>(null);
+  const [redeEstado, setRedeEstado] = useState<EstadoRedeUi | null>(() => obterSnapshotEstadoRede().estado);
   const [preChecagem, setPreChecagem] = useState<PreChecagemAssumirUi | null>(null);
   const [carregandoPre, setCarregandoPre] = useState(false);
   const [assumindo, setAssumindo] = useState(false);
@@ -3441,12 +3449,14 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
     setAvisoAssumir(null);
   }, [id]);
 
-  const carregarRedeEstado = useCallback(() => {
-    api.redeEstado().then((r) => setRedeEstado(r)).catch(() => {});
+  const carregarRedeEstado = useCallback((forcar = false) => {
+    obterEstadoRede({ forcar }).then((r) => setRedeEstado(r)).catch(() => {});
   }, []);
 
   useEffect(() => {
+    const desassinar = assinarEstadoRede(setRedeEstado);
     carregarRedeEstado();
+    return desassinar;
   }, [carregarRedeEstado]);
 
   const mandatarioId = meta?.conversa.mandatario_device_id ?? "";
@@ -3530,7 +3540,6 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
       }
 
       if (ev.evento === "par_offline") {
-        carregarRedeEstado();
         if (ehRemota) executarPreChecagem();
         return;
       }
@@ -3542,13 +3551,12 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
         ev.evento === "config_mudou" ||
         ev.evento === "p1_em_dia"
       ) {
-        carregarRedeEstado();
         if (ehRemota) executarPreChecagem();
       }
     };
     window.addEventListener("atelier:rede", aoRede);
     return () => window.removeEventListener("atelier:rede", aoRede);
-  }, [ehRemota, conversaUuid, aplicarStreamingRemoto, recarregarQuadroRemoto, carregarRedeEstado, executarPreChecagem]);
+  }, [ehRemota, conversaUuid, aplicarStreamingRemoto, recarregarQuadroRemoto, executarPreChecagem]);
 
   // Despacho unificado: local vai para WS; remoto vai para `POST /api/rede/conversas/{id}/cmd-remoto`
   const mandar = useCallback(
@@ -3670,7 +3678,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
             de: "Troca de SO",
           });
         }
-        carregarRedeEstado();
+        carregarRedeEstado(true);
       } catch (e) {
         const msg = e instanceof Error ? e.message.toLowerCase() : String(e).toLowerCase();
         if (

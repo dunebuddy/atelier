@@ -17,19 +17,25 @@
 //! - `{perfil}:k:rede:{v}`, `{perfil}:k:cat:{v}`, `{perfil}:k:b:{bid}:{v}`,
 //!   `{perfil}:k:cofre:{bid}:{v}`, `{perfil}:k:canal:{cid}:{v}` — 64 bytes (hex de 32 bytes) por chave.
 //!
-//! Todas as chamadas ao `keyring` executam em `std::thread::spawn` com timeout rígido (5s) para
-//! nunca travar o boot nem rotas HTTP caso o serviço de segredos do SO trave.
+//! ## Hotfix v0.7.1: uma thread, uma conexão, cache em RAM
+//!
+//! Todas as chamadas ao chaveiro do SO passam pelo trabalhador único `atelier-chaveiro`
+//! ([`crate::chaveiro_so`]): nenhuma thread por chamada, uma só conexão D-Bus no Linux e **nunca**
+//! `unlock()`/`Prompt` automático. Por cima dele, [`ChaveiroNativo`] guarda o [`AnelChavesRede`] em RAM
+//! (lê do SO uma vez por processo) e mantém um disjuntor com backoff de 30s → 60s → 120s → 300s quando o
+//! chaveiro está trancado ou indisponível, de modo que laços de reconexão e handlers de sync não martelam o D-Bus.
 
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::tipos::{ErroRede, ResRede};
+use crate::chaveiro_so::{ChaveiroSo, ChaveiroSoGlobal, Disjuntor, ErroSo, MSG_TRANCADO};
 
 /// Nome do serviço dedicado no chaveiro nativo do SO para as chaves da Rede Pessoal.
 pub const SERVICO_REDE: &str = "atelier-rede";
@@ -41,9 +47,6 @@ const VERSAO_META: u8 = 2;
 pub const LIMITE_SEGURO_ENTRADA: usize = 1500;
 const MAX_BYTES_PAGINA_INDICE: usize = 1400;
 const MAX_VERSOES_POR_ITEM_INDICE: usize = 64;
-
-/// Timeout máximo por chamada bloqueante ao serviço de segredos do SO.
-const TIMEOUT_KEYRING: Duration = Duration::from_secs(12);
 
 /// TTL curto de cache positivo para evitar sondas repetitivas em cada `GET /api/rede/estado`.
 const TTL_CACHE_DIAGNOSTICO: Duration = Duration::from_secs(60);
@@ -209,6 +212,10 @@ pub trait CofreChavesRede: Send + Sync {
 
     /// Remove o anel de chaves de `perfil` (idempotente se não existir).
     fn apagar_anel(&self, perfil: &str) -> ResRede<()>;
+
+    /// Descarta caches em RAM e libera o disjuntor de chaveiro trancado, para a próxima chamada
+    /// consultar o SO de novo. Chamar em ação **explícita** do usuário ("tentar de novo"), nunca em laço.
+    fn invalidar_cache(&self) {}
 }
 
 // ---------- particionamento e serialização compacta (entradas <= 1500 bytes) ----------
@@ -634,7 +641,7 @@ fn apagar_anel_no_backend(backend: &impl BackendChaveiro, perfil: &str) -> ResRe
     Ok(())
 }
 
-// ---------- helpers do keyring nativo com timeout ----------
+// ---------- erros do chaveiro nativo ----------
 
 fn erro_chaveiro_so(detalhe: impl fmt::Display) -> ErroRede {
     let orientacao = if cfg!(target_os = "windows") {
@@ -649,63 +656,41 @@ fn erro_chaveiro_so(detalhe: impl fmt::Display) -> ErroRede {
     ))
 }
 
-/// Coleção do Secret Service (Linux) onde as chaves da Rede Pessoal ficam.
-#[cfg(target_os = "linux")]
-const COLECAO_SECRET_SERVICE: &str = "default";
-
-/// Cria a entrada do chaveiro nativo para `conta` no serviço [`SERVICO_REDE`].
-///
-/// No Linux nomeia explicitamente a coleção `default` (`Entry::new_with_target`). **Nota (keyring
-/// 3.6.3):** `Entry::new` já usa `target = "default"` e gera exatamente os mesmos atributos, então
-/// isto é equivalente — o que realmente evita prompts em coleções paralelas trancadas (`login`) é
-/// não sondar o chaveiro em loop (cache + single-flight em `RedeGerente`) e não tocá-lo com o
-/// runtime ativo. A busca de itens do Secret Service é sempre "service-wide" nesta versão.
-#[cfg(target_os = "linux")]
-fn nova_entrada_keyring(conta: &str) -> ResRede<keyring::Entry> {
-    keyring::Entry::new_with_target(COLECAO_SECRET_SERVICE, SERVICO_REDE, conta)
-        .map_err(erro_chaveiro_so)
+/// `true` quando o erro diz que o chaveiro do SO está **trancado** (o usuário precisa destrancá-lo).
+pub fn chaveiro_trancado(e: &ErroRede) -> bool {
+    matches!(e, ErroRede::ChaveiroIndisponivel(m) if m.contains(MSG_TRANCADO))
 }
 
-#[cfg(not(target_os = "linux"))]
-fn nova_entrada_keyring(conta: &str) -> ResRede<keyring::Entry> {
-    keyring::Entry::new(SERVICO_REDE, conta).map_err(erro_chaveiro_so)
-}
+/// Aviso claro e estável para o log e para o estado da Rede Pessoal com o chaveiro trancado.
+pub const AVISO_CHAVEIRO_TRANCADO: &str = "Chaveiro do sistema trancado — destranque a coleção padrão (ex.: Default keyring) para ativar a Rede Pessoal";
 
-fn executar_no_keyring<T: Send + 'static>(
-    f: impl FnOnce() -> ResRede<T> + Send + 'static,
-) -> ResRede<T> {
-    executar_no_keyring_com_timeout(TIMEOUT_KEYRING, f)
-}
-
-fn executar_no_keyring_com_timeout<T: Send + 'static>(
-    timeout: Duration,
-    f: impl FnOnce() -> ResRede<T> + Send + 'static,
-) -> ResRede<T> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let res = f();
-        let _ = tx.send(res);
-    });
-    match rx.recv_timeout(timeout) {
-        Ok(res) => res,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(erro_chaveiro_so(format!(
-            "tempo esgotado ({}s) aguardando resposta do chaveiro do sistema",
-            timeout.as_secs()
-        ))),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(erro_chaveiro_so(
-            "a thread do chaveiro do sistema encerrou inesperadamente",
-        )),
-    }
-}
-
-/// Implementação real usando exclusivamente o chaveiro nativo do SO (`keyring 3`).
+/// Implementação real usando exclusivamente o chaveiro nativo do SO, via trabalhador único serializado.
 ///
 /// **Nunca** grava arquivos em disco e ignora `ATELIER_COFRE_CHAVE`.
 /// Cada chave simétrica é gravada em uma entrada própria (`64` bytes) e o índice é paginado
 /// (`<= 1400` bytes por página) para respeitar o teto de 2560 bytes do Windows Credential Manager.
-#[derive(Clone, Default)]
+///
+/// - O anel carregado (ou guardado) fica em RAM por `perfil`: `carregar_anel` repetido não toca o SO.
+/// - Cache negativo ([`Disjuntor`]): chaveiro trancado/indisponível bloqueia novas consultas por 30s, 60s,
+///   120s e 300s (teto); nesse intervalo todas as operações devolvem o erro cacheado, **zero** chamadas ao D-Bus.
+/// - Single-flight: cargas e gravações são serializadas; chamadores concorrentes reaproveitam o resultado.
+#[derive(Clone)]
 pub struct ChaveiroNativo {
-    ultimo_diagnostico_ok: Arc<Mutex<Option<Instant>>>,
+    inner: Arc<EstadoNativo>,
+}
+
+struct EstadoNativo {
+    acesso: Arc<dyn ChaveiroSo>,
+    aneis: RwLock<HashMap<String, AnelChavesRede>>,
+    disjuntor: Disjuntor,
+    voo_unico: Mutex<()>,
+    ultimo_diagnostico_ok: Mutex<Option<Instant>>,
+}
+
+impl Default for ChaveiroNativo {
+    fn default() -> Self {
+        Self::novo()
+    }
 }
 
 impl fmt::Debug for ChaveiroNativo {
@@ -716,115 +701,197 @@ impl fmt::Debug for ChaveiroNativo {
 
 impl ChaveiroNativo {
     pub fn novo() -> Self {
-        Self::default()
+        Self::com_acesso(Arc::new(ChaveiroSoGlobal), Disjuntor::novo())
     }
 
-    fn marcar_ok(&self) {
-        if let Ok(mut guard) = self.ultimo_diagnostico_ok.lock() {
-            *guard = Some(Instant::now());
+    /// Construtor injetável (testes: acesso falso e degraus curtos do disjuntor).
+    pub(crate) fn com_acesso(acesso: Arc<dyn ChaveiroSo>, disjuntor: Disjuntor) -> Self {
+        Self {
+            inner: Arc::new(EstadoNativo {
+                acesso,
+                aneis: RwLock::new(HashMap::new()),
+                disjuntor,
+                voo_unico: Mutex::new(()),
+                ultimo_diagnostico_ok: Mutex::new(None),
+            }),
         }
     }
 
-    fn invalidar_cache(&self) {
-        if let Ok(mut guard) = self.ultimo_diagnostico_ok.lock() {
-            *guard = None;
-        }
-    }
-
-    fn cache_valido(&self) -> bool {
-        self.ultimo_diagnostico_ok
+    /// Zera o cache em RAM (anéis e diagnóstico OK) e libera o disjuntor.
+    ///
+    /// Chamar quando o usuário destrancar o chaveiro e pedir para tentar de novo.
+    pub fn invalidar_cache(&self) {
+        self.inner
+            .aneis
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear(); // `AnelChavesRede::drop` zera as chaves
+        *self
+            .inner
+            .ultimo_diagnostico_ok
             .lock()
-            .ok()
-            .and_then(|g| *g)
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.inner.disjuntor.resetar();
+    }
+
+    fn marcar_diagnostico_ok(&self, ok: bool) {
+        *self
+            .inner
+            .ultimo_diagnostico_ok
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = ok.then(Instant::now);
+    }
+
+    fn diagnostico_em_cache(&self) -> bool {
+        self.inner
+            .ultimo_diagnostico_ok
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .is_some_and(|inst| inst.elapsed() < TTL_CACHE_DIAGNOSTICO)
+    }
+
+    /// Erro cacheado enquanto o disjuntor está aberto (zero chamadas ao D-Bus).
+    fn verificar_disjuntor(&self) -> ResRede<()> {
+        match self.inner.disjuntor.bloqueio() {
+            Some(msg) => Err(ErroRede::ChaveiroIndisponivel(msg)),
+            None => Ok(()),
+        }
+    }
+
+    /// Converte o resultado do SO e atualiza o disjuntor: sucesso fecha; falha abre/escala o backoff.
+    fn registrar<T>(&self, res: Result<T, ErroSo>) -> ResRede<T> {
+        match res {
+            Ok(v) => {
+                self.inner.disjuntor.registrar_sucesso();
+                Ok(v)
+            }
+            Err(e) => {
+                let erro = erro_chaveiro_so(&e);
+                if let ErroRede::ChaveiroIndisponivel(msg) = &erro {
+                    self.inner.disjuntor.registrar_falha(msg.clone());
+                }
+                self.marcar_diagnostico_ok(false);
+                Err(erro)
+            }
+        }
+    }
+
+    fn voo_unico(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.inner
+            .voo_unico
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn anel_em_ram(&self, perfil: &str) -> Option<AnelChavesRede> {
+        self.inner
+            .aneis
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(perfil)
+            .cloned()
     }
 }
 
 impl BackendChaveiro for ChaveiroNativo {
     fn gravar_entrada(&self, conta: &str, bytes: &[u8]) -> ResRede<()> {
-        let conta_owned = conta.to_string();
-        let dados = Zeroizing::new(bytes.to_vec());
-        let res = executar_no_keyring(move || {
-            let entry =
-                nova_entrada_keyring(&conta_owned)?;
-            entry.set_secret(&dados).map_err(erro_chaveiro_so)
-        });
-        match &res {
-            Ok(()) => self.marcar_ok(),
-            Err(ErroRede::ChaveiroIndisponivel(_)) => self.invalidar_cache(),
-            Err(_) => {}
+        self.verificar_disjuntor()?;
+        let res = self.inner.acesso.gravar(SERVICO_REDE, conta, bytes);
+        if res.is_ok() {
+            self.marcar_diagnostico_ok(true);
         }
-        res
+        self.registrar(res)
     }
 
     fn ler_entrada(&self, conta: &str) -> ResRede<Option<Zeroizing<Vec<u8>>>> {
-        let conta_owned = conta.to_string();
-        let res = executar_no_keyring(move || {
-            let entry =
-                nova_entrada_keyring(&conta_owned)?;
-            match entry.get_secret() {
-                Ok(b) => Ok(Some(Zeroizing::new(b))),
-                Err(keyring::Error::NoEntry) => Ok(None),
-                Err(e) => Err(erro_chaveiro_so(e)),
-            }
-        });
-        match &res {
-            Ok(_) => self.marcar_ok(),
-            Err(ErroRede::ChaveiroIndisponivel(_)) => self.invalidar_cache(),
-            Err(_) => {}
+        self.verificar_disjuntor()?;
+        let res = self.inner.acesso.ler(SERVICO_REDE, conta);
+        if res.is_ok() {
+            self.marcar_diagnostico_ok(true);
         }
-        res
+        self.registrar(res).map(|o| o.map(Zeroizing::new))
     }
 
     fn apagar_entrada(&self, conta: &str) -> ResRede<()> {
-        let conta_owned = conta.to_string();
-        let res = executar_no_keyring(move || {
-            let entry =
-                nova_entrada_keyring(&conta_owned)?;
-            match entry.delete_credential() {
-                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-                Err(e) => Err(erro_chaveiro_so(e)),
-            }
-        });
-        match &res {
-            Ok(()) => self.marcar_ok(),
-            Err(ErroRede::ChaveiroIndisponivel(_)) => self.invalidar_cache(),
-            Err(_) => {}
+        self.verificar_disjuntor()?;
+        let res = self.inner.acesso.apagar(SERVICO_REDE, conta);
+        if res.is_ok() {
+            self.marcar_diagnostico_ok(true);
         }
-        res
+        self.registrar(res)
     }
 }
 
 impl CofreChavesRede for ChaveiroNativo {
     fn diagnosticar(&self) -> ResRede<()> {
-        if self.cache_valido() {
+        if self.diagnostico_em_cache() {
             return Ok(());
         }
-        // Sonda leve somente-leitura (sem escrita+exclusão destrutiva a cada GET /estado).
-        let res = executar_no_keyring(|| {
-            let entry = nova_entrada_keyring(CONTA_DIAGNOSTICO)?;
-            match entry.get_secret() {
-                Ok(_) | Err(keyring::Error::NoEntry) => Ok(()),
-                Err(e) => Err(erro_chaveiro_so(e)),
-            }
-        });
-        match &res {
-            Ok(()) => self.marcar_ok(),
-            Err(_) => self.invalidar_cache(),
-        }
+        self.verificar_disjuntor()?;
+        // Sonda sem efeito colateral: só confere se a coleção padrão existe e está destrancada.
+        let res = self.inner.acesso.diagnosticar();
+        let ok = res.is_ok();
+        let res = self.registrar(res);
+        self.marcar_diagnostico_ok(ok);
         res
     }
 
     fn guardar_anel(&self, perfil: &str, anel: &AnelChavesRede) -> ResRede<()> {
-        guardar_anel_no_backend(self, perfil, anel)
+        let perfil = perfil_limpo(perfil)?;
+        self.verificar_disjuntor()?;
+        let _voo = self.voo_unico();
+        self.verificar_disjuntor()?;
+        guardar_anel_no_backend(self, perfil, anel)?;
+        self.inner
+            .aneis
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(perfil.to_string(), anel.clone());
+        self.inner.disjuntor.registrar_sucesso();
+        Ok(())
     }
 
     fn carregar_anel(&self, perfil: &str) -> ResRede<Option<AnelChavesRede>> {
-        carregar_anel_do_backend(self, perfil)
+        let perfil = perfil_limpo(perfil)?;
+        if let Some(anel) = self.anel_em_ram(perfil) {
+            return Ok(Some(anel));
+        }
+        self.verificar_disjuntor()?;
+        // Single-flight: quem chega depois reaproveita o anel que o primeiro colocou em RAM
+        // (ou o erro que abriu o disjuntor), sem tocar o D-Bus.
+        let _voo = self.voo_unico();
+        if let Some(anel) = self.anel_em_ram(perfil) {
+            return Ok(Some(anel));
+        }
+        self.verificar_disjuntor()?;
+        let anel = carregar_anel_do_backend(self, perfil)?;
+        if let Some(a) = &anel {
+            self.inner
+                .aneis
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(perfil.to_string(), a.clone());
+        }
+        Ok(anel)
     }
 
     fn apagar_anel(&self, perfil: &str) -> ResRede<()> {
-        apagar_anel_no_backend(self, perfil)
+        let perfil = perfil_limpo(perfil)?;
+        self.verificar_disjuntor()?;
+        let _voo = self.voo_unico();
+        self.verificar_disjuntor()?;
+        let res = apagar_anel_no_backend(self, perfil);
+        // Seja qual for o resultado, as chaves não ficam na RAM depois de um pedido de apagar.
+        self.inner
+            .aneis
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(perfil);
+        res
+    }
+
+    fn invalidar_cache(&self) {
+        ChaveiroNativo::invalidar_cache(self);
     }
 }
 
@@ -1103,22 +1170,6 @@ mod testes {
     }
 
     #[test]
-    fn executar_no_keyring_com_timeout_nao_trava_indefinidamente() {
-        let inicio = Instant::now();
-        let err = executar_no_keyring_com_timeout(Duration::from_millis(60), || {
-            std::thread::sleep(Duration::from_millis(400));
-            Ok(())
-        })
-        .unwrap_err();
-        assert!(matches!(err, ErroRede::ChaveiroIndisponivel(_)));
-        assert!(err.to_string().contains("tempo esgotado"));
-        assert!(
-            inicio.elapsed() < Duration::from_millis(350),
-            "deveria abortar pelo timeout sem aguardar a thread bloqueada"
-        );
-    }
-
-    #[test]
     fn chaveiro_indisponivel_falha_fechado_sem_criar_arquivos() {
         // Backend real falhando em todas as operações (simula Secret Service / Credential Manager
         // indisponível) passando pelo MESMO fluxo de persistência particionada do ChaveiroNativo.
@@ -1272,31 +1323,227 @@ mod testes {
             "páginas da geração antiga devem ser removidas após o commit da nova geração"
         );
     }
-    /// Criar a entrada não fala com o Secret Service (só monta atributos): seguro em CI.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn entrada_linux_usa_colecao_default_com_atributos_estaveis() {
-        let entry = nova_entrada_keyring("perfil:meta").expect("entrada");
-        let cred = entry
-            .get_credential()
-            .downcast_ref::<keyring::secret_service::SsCredential>()
-            .expect("backend secret-service");
-        assert_eq!(cred.attributes.get("target").map(String::as_str), Some("default"));
-        assert_eq!(cred.attributes.get("service").map(String::as_str), Some(SERVICO_REDE));
-        assert_eq!(cred.attributes.get("username").map(String::as_str), Some("perfil:meta"));
 
-        // Equivalente a `Entry::new` no keyring 3.6.3: nenhum item já gravado deixa de ser achado.
-        let legado = keyring::Entry::new(SERVICO_REDE, "perfil:meta").unwrap();
-        let cred_legado = legado
-            .get_credential()
-            .downcast_ref::<keyring::secret_service::SsCredential>()
-            .unwrap();
-        assert_eq!(cred.attributes, cred_legado.attributes);
+    // ---------- hotfix v0.7.1: cache em RAM, disjuntor e single-flight ----------
+
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as Ord_};
+
+    /// Acesso falso ao chaveiro do SO: memória + contadores, pode "trancar" e atrasar.
+    #[derive(Default)]
+    struct AcessoFalso {
+        dados: Mutex<BTreeMap<String, Vec<u8>>>,
+        chamadas: AtomicUsize,
+        trancado: AtomicBool,
+        atraso_ms: AtomicUsize,
     }
 
-    #[cfg(not(target_os = "linux"))]
+    impl AcessoFalso {
+        fn entrar(&self) -> Result<(), ErroSo> {
+            self.chamadas.fetch_add(1, Ord_::SeqCst);
+            let atraso = self.atraso_ms.load(Ord_::SeqCst);
+            if atraso > 0 {
+                std::thread::sleep(Duration::from_millis(atraso as u64));
+            }
+            if self.trancado.load(Ord_::SeqCst) {
+                return Err(ErroSo::Trancado);
+            }
+            Ok(())
+        }
+        fn chamadas(&self) -> usize {
+            self.chamadas.load(Ord_::SeqCst)
+        }
+    }
+
+    impl ChaveiroSo for AcessoFalso {
+        fn ler(&self, servico: &str, conta: &str) -> Result<Option<Vec<u8>>, ErroSo> {
+            assert_eq!(servico, SERVICO_REDE);
+            self.entrar()?;
+            Ok(self.dados.lock().unwrap().get(conta).cloned())
+        }
+        fn gravar(&self, servico: &str, conta: &str, segredo: &[u8]) -> Result<(), ErroSo> {
+            assert_eq!(servico, SERVICO_REDE);
+            self.entrar()?;
+            self.dados.lock().unwrap().insert(conta.to_string(), segredo.to_vec());
+            Ok(())
+        }
+        fn apagar(&self, servico: &str, conta: &str) -> Result<(), ErroSo> {
+            assert_eq!(servico, SERVICO_REDE);
+            self.entrar()?;
+            self.dados.lock().unwrap().remove(conta);
+            Ok(())
+        }
+        fn diagnosticar(&self) -> Result<(), ErroSo> {
+            self.entrar()
+        }
+    }
+
+    fn nativo_com(acesso: &Arc<AcessoFalso>) -> ChaveiroNativo {
+        ChaveiroNativo::com_acesso(acesso.clone(), Disjuntor::novo())
+    }
+
     #[test]
-    fn entrada_nao_linux_usa_entry_new() {
-        assert!(nova_entrada_keyring("perfil:meta").is_ok());
+    fn anel_em_ram_cinquenta_cargas_consultam_o_so_uma_unica_vez() {
+        let acesso = Arc::new(AcessoFalso::default());
+        // grava por uma instância; carrega a frio por outra (sem cache) sobre o mesmo armazenamento
+        let escritor = nativo_com(&acesso);
+        let original = anel_exemplo();
+        escritor.guardar_anel("padrao", &original).unwrap();
+
+        let leitor = nativo_com(&acesso);
+        let antes = acesso.chamadas();
+        assert_eq!(leitor.carregar_anel("padrao").unwrap().unwrap(), original);
+        let depois_da_primeira = acesso.chamadas();
+        assert!(depois_da_primeira > antes, "a primeira carga lê do SO");
+        for _ in 0..49 {
+            assert_eq!(leitor.carregar_anel("padrao").unwrap().unwrap(), original);
+        }
+        assert_eq!(
+            acesso.chamadas(),
+            depois_da_primeira,
+            "as 49 cargas seguintes vêm da RAM, zero chamadas ao D-Bus"
+        );
+        // um clone do ChaveiroNativo compartilha o mesmo cache
+        let clone = leitor.clone();
+        assert_eq!(clone.carregar_anel(" padrao ").unwrap().unwrap(), original);
+        assert_eq!(acesso.chamadas(), depois_da_primeira);
+    }
+
+    #[test]
+    fn guardar_atualiza_o_cache_e_apagar_limpa() {
+        let acesso = Arc::new(AcessoFalso::default());
+        let ch = nativo_com(&acesso);
+        let mut a1 = anel_exemplo();
+        ch.guardar_anel("padrao", &a1).unwrap();
+        let apos_guardar = acesso.chamadas();
+        assert_eq!(ch.carregar_anel("padrao").unwrap().unwrap(), a1);
+        assert_eq!(acesso.chamadas(), apos_guardar, "guardar já deixou o anel em RAM");
+
+        a1.k_rede.insert(3, [0x13; 32]);
+        ch.guardar_anel("padrao", &a1).unwrap();
+        let apos_regravar = acesso.chamadas();
+        let lido = ch.carregar_anel("padrao").unwrap().unwrap();
+        assert_eq!(lido.k_rede_vigente(), Some((3, &[0x13; 32])), "cache atualizado, sem anel velho");
+        assert_eq!(acesso.chamadas(), apos_regravar);
+
+        ch.apagar_anel("padrao").unwrap();
+        let apos_apagar = acesso.chamadas();
+        assert!(ch.carregar_anel("padrao").unwrap().is_none(), "apagar limpa a RAM e o backend");
+        assert!(acesso.chamadas() > apos_apagar, "sem cache, a carga volta ao backend");
+        assert!(acesso.dados.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn chaveiro_trancado_abre_o_disjuntor_e_vinte_chamadas_nao_tocam_o_so() {
+        let acesso = Arc::new(AcessoFalso::default());
+        let ch = nativo_com(&acesso);
+        ch.guardar_anel("padrao", &anel_exemplo()).unwrap();
+        ch.invalidar_cache(); // esquece a RAM: a próxima carga precisa do SO
+        acesso.trancado.store(true, Ord_::SeqCst);
+
+        let antes = acesso.chamadas();
+        let erro = ch.carregar_anel("padrao").unwrap_err();
+        assert!(chaveiro_trancado(&erro), "{erro}");
+        let apos_primeira = acesso.chamadas();
+        assert_eq!(apos_primeira, antes + 1, "uma única tentativa e o disjuntor abre");
+
+        for _ in 0..20 {
+            assert!(chaveiro_trancado(&ch.carregar_anel("padrao").unwrap_err()));
+            assert!(ch.ler_entrada("padrao:meta").is_err());
+            assert!(chaveiro_trancado(&ch.diagnosticar().unwrap_err()));
+            assert!(ch.guardar_anel("padrao", &anel_exemplo()).is_err());
+        }
+        assert_eq!(acesso.chamadas(), apos_primeira, "dentro da janela: zero chamadas ao backend");
+
+        // usuário destrancou e pediu para tentar de novo
+        acesso.trancado.store(false, Ord_::SeqCst);
+        ch.invalidar_cache();
+        assert!(ch.carregar_anel("padrao").unwrap().is_some());
+        ch.diagnosticar().unwrap();
+    }
+
+    #[test]
+    fn disjuntor_do_chaveiro_reabre_depois_da_janela_e_escala_o_backoff() {
+        let acesso = Arc::new(AcessoFalso::default());
+        let degraus = [Duration::from_millis(80), Duration::from_millis(400)];
+        let ch = ChaveiroNativo::com_acesso(acesso.clone(), Disjuntor::com_passos(&degraus));
+        acesso.trancado.store(true, Ord_::SeqCst);
+
+        assert!(ch.carregar_anel("padrao").is_err());
+        assert_eq!(acesso.chamadas(), 1);
+        assert!(ch.carregar_anel("padrao").is_err());
+        assert_eq!(acesso.chamadas(), 1, "dentro dos 80ms não consulta");
+
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(ch.carregar_anel("padrao").is_err());
+        assert_eq!(acesso.chamadas(), 2, "janela vencida: uma nova tentativa");
+        std::thread::sleep(Duration::from_millis(100)); // 2º degrau (400ms) ainda fechado
+        assert!(ch.carregar_anel("padrao").is_err());
+        assert_eq!(acesso.chamadas(), 2, "o backoff escalou para o degrau maior");
+
+        acesso.trancado.store(false, Ord_::SeqCst);
+        std::thread::sleep(Duration::from_millis(350));
+        assert!(ch.carregar_anel("padrao").unwrap().is_none(), "destrancado: volta ao normal");
+        assert!(ch.diagnosticar().is_ok());
+    }
+
+    #[test]
+    fn cargas_concorrentes_com_chaveiro_trancado_ou_destrancado_fazem_uma_unica_tentativa() {
+        // trancado: 20 threads, 1 tentativa
+        let acesso = Arc::new(AcessoFalso::default());
+        acesso.trancado.store(true, Ord_::SeqCst);
+        acesso.atraso_ms.store(60, Ord_::SeqCst);
+        let ch = nativo_com(&acesso);
+        let hs: Vec<_> = (0..20)
+            .map(|_| {
+                let ch = ch.clone();
+                std::thread::spawn(move || ch.carregar_anel("padrao"))
+            })
+            .collect();
+        for h in hs {
+            assert!(chaveiro_trancado(&h.join().unwrap().unwrap_err()));
+        }
+        assert_eq!(acesso.chamadas(), 1, "single-flight + cache negativo");
+
+        // destrancado com anel: 20 threads frias leem o SO uma vez só
+        let acesso = Arc::new(AcessoFalso::default());
+        nativo_com(&acesso).guardar_anel("padrao", &anel_exemplo()).unwrap();
+        acesso.atraso_ms.store(5, Ord_::SeqCst);
+        let ch = nativo_com(&acesso);
+        let base = acesso.chamadas();
+        let hs: Vec<_> = (0..20)
+            .map(|_| {
+                let ch = ch.clone();
+                std::thread::spawn(move || ch.carregar_anel("padrao").unwrap().unwrap())
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        let uma_carga = acesso.chamadas() - base;
+        let outra = nativo_com(&acesso);
+        let base2 = acesso.chamadas();
+        outra.carregar_anel("padrao").unwrap();
+        assert_eq!(uma_carga, acesso.chamadas() - base2, "20 threads custaram uma única carga");
+    }
+
+    #[test]
+    fn mensagem_de_trancado_e_reconhecida_e_ocupado_nao_e_trancado() {
+        let t = erro_chaveiro_so(ErroSo::Trancado);
+        assert!(chaveiro_trancado(&t));
+        assert!(t.to_string().contains("desbloqueie a coleção padrão do chaveiro"));
+        assert!(!chaveiro_trancado(&erro_chaveiro_so(ErroSo::Ocupado)));
+        assert!(!chaveiro_trancado(&ErroRede::Invalido("x".into())));
+    }
+
+    #[test]
+    fn diagnostico_ok_fica_em_cache_e_invalidar_limpa() {
+        let acesso = Arc::new(AcessoFalso::default());
+        let ch = nativo_com(&acesso);
+        ch.diagnosticar().unwrap();
+        ch.diagnosticar().unwrap();
+        assert_eq!(acesso.chamadas(), 1, "TTL de 60s evita sondas repetidas");
+        ch.invalidar_cache();
+        ch.diagnosticar().unwrap();
+        assert_eq!(acesso.chamadas(), 2);
     }
 }

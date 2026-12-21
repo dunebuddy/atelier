@@ -44,7 +44,9 @@ use super::carga::{
 use super::catalogo::{
     BancadaCatalogo, CatalogoDono, ConflitoBancadaRegistro, IdentidadeRede, PreferenciaGlobalSync,
 };
-use super::chaveiro::{AnelChavesRede, ChaveiroNativo, CofreChavesRede};
+use super::chaveiro::{
+    AVISO_CHAVEIRO_TRANCADO, AnelChavesRede, ChaveiroNativo, CofreChavesRede, chaveiro_trancado,
+};
 use super::companion_rpc::{self, EstadoCompanion};
 use super::cripto::{ChaveSimetrica, abrir_envelope_chave, criar_envelope_chave};
 use super::descoberta::{ConfigDescoberta, FiltroAntiReplay, ServicoDescoberta};
@@ -1477,14 +1479,17 @@ impl RedeGerente {
         self.geracao_estado_ui.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Descarta o cache do diagnóstico do chaveiro **e** o cache de estado. Chamar nas ações
-    /// explícitas do usuário (iniciar/retomar/criar/entrar/parear/reconfigurar a rede) para que
-    /// "Tentar iniciar agora" re-teste o chaveiro imediatamente.
+    /// Descarta o cache do diagnóstico do chaveiro, o cache/disjuntor do chaveiro da Rede e do
+    /// Cofre **e** o cache de estado. Chamar nas ações explícitas do usuário
+    /// (iniciar/retomar/criar/entrar/parear/reconfigurar a rede) para que "Tentar iniciar agora"
+    /// re-teste o chaveiro imediatamente.
     pub fn invalidar_cache_chaveiro_e_estado(&self) {
         *self
             .cache_diagnostico_chaveiro
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        self.chaveiro.invalidar_cache();
+        crate::cofre::liberar_disjuntor_chaveiro();
         self.invalidar_cache_estado();
     }
 
@@ -1649,16 +1654,16 @@ impl RedeGerente {
                     return;
                 }
                 Err(e) => {
-                    let msg = e.to_string();
+                    let msg = mensagem_erro_inicializacao(&e);
                     rede.definir_erro_inicializacao(Some(msg.clone()));
                     if ultimo_log.as_deref() != Some(msg.as_str()) {
                         eprintln!(
-                            "atelier: rede pessoal não iniciou (nova tentativa em {}s): {e}",
+                            "atelier: rede pessoal não iniciou (nova tentativa em {}s): {msg}",
                             espera.as_secs()
                         );
                         ultimo_log = Some(msg);
+                        rede.emitir_tela(json!({ "acao": "rede", "evento": "estado_mudou" }));
                     }
-                    rede.emitir_tela(json!({ "acao": "rede", "evento": "estado_mudou" }));
                     drop(rede);
                 }
             }
@@ -3096,7 +3101,7 @@ impl RedeGerente {
                 cfg.preferencias.rede.estado == "ativa"
             };
             if ativa && !self.runtime_esta_ativo() {
-                self.definir_erro_inicializacao(Some(e.to_string()));
+                self.definir_erro_inicializacao(Some(mensagem_erro_inicializacao(e)));
                 self.emitir_tela(json!({ "acao": "rede", "evento": "estado_mudou" }));
             }
         }
@@ -17811,17 +17816,23 @@ impl RedeGerente {
                         self.conectar_e_registrar_par(addr, CanalTransporte::Urgente),
                     ) => r,
                 };
-                if let Ok(Ok(info)) = tentativa {
-                    backoff_por_par.remove(&info.par_pub);
-                    let g_ap = Arc::clone(self);
-                    let _ = tokio::task::spawn_blocking(move || {
-                        g_ap.aprender_enderecos_par_por_pub(&info.par_pub, &[addr.to_string()]);
-                    })
-                    .await;
-                    if info.par_pub == par_pub {
-                        conectou = true;
-                        break;
+                match tentativa {
+                    Ok(Ok(info)) => {
+                        backoff_por_par.remove(&info.par_pub);
+                        let g_ap = Arc::clone(self);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            g_ap.aprender_enderecos_par_por_pub(&info.par_pub, &[addr.to_string()]);
+                        })
+                        .await;
+                        if info.par_pub == par_pub {
+                            conectou = true;
+                            break;
+                        }
                     }
+                    Ok(Err(e)) if chaveiro_trancado(&e) => {
+                        return;
+                    }
+                    Ok(Err(_)) | Err(_) => {}
                 }
             }
 
@@ -17869,6 +17880,14 @@ fn coletar_segredos_para_trocar(bancadas: &[bancada::Bancada]) -> Vec<SegredosPa
         });
     }
     saida
+}
+
+fn mensagem_erro_inicializacao(e: &ErroRede) -> String {
+    if chaveiro_trancado(e) {
+        AVISO_CHAVEIRO_TRANCADO.to_string()
+    } else {
+        e.to_string()
+    }
 }
 
 fn parse_socket_addr(s: &str) -> ResRede<SocketAddr> {
@@ -19981,6 +20000,181 @@ mod testes {
         assert_eq!(sondas.load(Ordering::SeqCst), 2);
         let _ = g.estado_atual().unwrap();
         assert_eq!(sondas.load(Ordering::SeqCst), 2, "OK volta a ser cacheado");
+    }
+
+    #[derive(Default)]
+    struct AcessoSoTrancavel {
+        trancado: AtomicBool,
+        chamadas: std::sync::atomic::AtomicUsize,
+        entradas: Mutex<HashMap<String, Vec<u8>>>,
+    }
+
+    impl crate::chaveiro_so::ChaveiroSo for AcessoSoTrancavel {
+        fn ler(&self, servico: &str, conta: &str) -> crate::chaveiro_so::ResSo<Option<Vec<u8>>> {
+            self.chamadas.fetch_add(1, Ordering::SeqCst);
+            if self.trancado.load(Ordering::SeqCst) {
+                return Err(crate::chaveiro_so::ErroSo::Trancado);
+            }
+            Ok(self
+                .entradas
+                .lock()
+                .unwrap()
+                .get(&format!("{servico}:{conta}"))
+                .cloned())
+        }
+        fn gravar(
+            &self,
+            servico: &str,
+            conta: &str,
+            segredo: &[u8],
+        ) -> crate::chaveiro_so::ResSo<()> {
+            self.chamadas.fetch_add(1, Ordering::SeqCst);
+            if self.trancado.load(Ordering::SeqCst) {
+                return Err(crate::chaveiro_so::ErroSo::Trancado);
+            }
+            self.entradas
+                .lock()
+                .unwrap()
+                .insert(format!("{servico}:{conta}"), segredo.to_vec());
+            Ok(())
+        }
+        fn apagar(&self, servico: &str, conta: &str) -> crate::chaveiro_so::ResSo<()> {
+            self.chamadas.fetch_add(1, Ordering::SeqCst);
+            if self.trancado.load(Ordering::SeqCst) {
+                return Err(crate::chaveiro_so::ErroSo::Trancado);
+            }
+            self.entradas
+                .lock()
+                .unwrap()
+                .remove(&format!("{servico}:{conta}"));
+            Ok(())
+        }
+        fn diagnosticar(&self) -> crate::chaveiro_so::ResSo<()> {
+            self.chamadas.fetch_add(1, Ordering::SeqCst);
+            if self.trancado.load(Ordering::SeqCst) {
+                Err(crate::chaveiro_so::ErroSo::Trancado)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn invalidar_cache_chaveiro_e_estado_libera_disjuntor_do_chaveiro_nativo() {
+        let tmp = PastaTemp::nova("libera-disjuntor");
+        let acesso = Arc::new(AcessoSoTrancavel {
+            trancado: AtomicBool::new(true),
+            chamadas: std::sync::atomic::AtomicUsize::new(0),
+            entradas: Mutex::new(HashMap::new()),
+        });
+        let chaveiro = Arc::new(ChaveiroNativo::com_acesso(
+            acesso.clone(),
+            crate::chaveiro_so::Disjuntor::novo(),
+        ));
+        let mut cfg = Config::default();
+        cfg.preferencias.rede.estado = "ativa".into();
+        let cfg = Arc::new(RwLock::new(cfg));
+        let (tx, _) = broadcast::channel(16);
+        let g = Arc::new(RedeGerente::novo(tmp.0.clone(), chaveiro, cfg, tx));
+
+        // Falha abre o disjuntor de 30s no ChaveiroNativo e o cache de erro no gerente.
+        let st = g.estado_atual().unwrap();
+        assert!(!st.chaveiro_ok);
+        assert_eq!(acesso.chamadas.load(Ordering::SeqCst), 1);
+
+        // Mesmo se o cache de diagnóstico do gerente expirar, o disjuntor do ChaveiroNativo segura.
+        {
+            let mut c = g.cache_diagnostico_chaveiro.lock().unwrap();
+            let e = c.as_mut().unwrap();
+            e.0 = Instant::now() - (TTL_CACHE_DIAGNOSTICO_ERRO + Duration::from_secs(1));
+        }
+        let st = g.estado_atual().unwrap();
+        assert!(!st.chaveiro_ok);
+        assert_eq!(
+            acesso.chamadas.load(Ordering::SeqCst),
+            1,
+            "disjuntor do ChaveiroNativo deve impedir nova chamada ao SO"
+        );
+
+        // Ação explícita do usuário: libera também o disjuntor do ChaveiroNativo.
+        acesso.trancado.store(false, Ordering::SeqCst);
+        g.invalidar_cache_chaveiro_e_estado();
+        let st = g.estado_atual().unwrap();
+        assert!(st.chaveiro_ok);
+        assert_eq!(acesso.chamadas.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn inicializar_se_ativa_com_retry_com_chaveiro_trancado_avisa_sem_spam_e_recupera() {
+        let tmp = PastaTemp::nova("retry-trancado");
+        let acesso = Arc::new(AcessoSoTrancavel {
+            trancado: AtomicBool::new(false),
+            chamadas: std::sync::atomic::AtomicUsize::new(0),
+            entradas: Mutex::new(HashMap::new()),
+        });
+        let chaveiro = Arc::new(ChaveiroNativo::com_acesso(
+            acesso.clone(),
+            crate::chaveiro_so::Disjuntor::com_passos(&[Duration::from_millis(250)]),
+        ));
+        let cfg = Arc::new(RwLock::new(Config::default()));
+        let (tx, mut rx) = broadcast::channel(64);
+        let no = Arc::new(
+            RedeGerente::novo(tmp.0.clone(), chaveiro.clone(), Arc::clone(&cfg), tx)
+                .com_loopback_teste(true),
+        );
+        no.criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+            .await
+            .unwrap();
+        assert!(no.runtime_esta_ativo());
+
+        // Simula reinício com o chaveiro trancado: limpa o cache em RAM para forçar leitura no SO.
+        no.parar_ouvintes_e_conexoes().await;
+        chaveiro.invalidar_cache();
+        acesso.trancado.store(true, Ordering::SeqCst);
+        let base_chamadas = acesso.chamadas.load(Ordering::SeqCst);
+        // Drena eventos emitidos durante a criação da rede.
+        while rx.try_recv().is_ok() {}
+
+        const BACKOFFS_CURTOS: &[Duration] =
+            &[Duration::from_millis(20), Duration::from_millis(20)];
+        let weak = Arc::downgrade(&no);
+        let h = tokio::spawn(RedeGerente::inicializar_se_ativa_com_retry_com_backoff(
+            weak,
+            BACKOFFS_CURTOS,
+        ));
+
+        // Várias iterações do loop dentro da janela do disjuntor (250ms).
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let st = no.estado_atual().unwrap();
+        assert!(!st.runtime_ativo);
+        assert_eq!(st.erro_runtime.as_deref(), Some(AVISO_CHAVEIRO_TRANCADO));
+        assert_eq!(
+            acesso.chamadas.load(Ordering::SeqCst) - base_chamadas,
+            1,
+            "dentro da janela do disjuntor o loop não faz novas chamadas ao SO"
+        );
+        let mut eventos_erro = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if ev.get("acao").and_then(|v| v.as_str()) == Some("rede")
+                && ev.get("evento").and_then(|v| v.as_str()) == Some("estado_mudou")
+            {
+                eventos_erro += 1;
+            }
+        }
+        assert_eq!(eventos_erro, 1, "não deve fazer spam de estado_mudou com o mesmo erro");
+
+        // Destranca e simula ação explícita de retomar/invalidar: o loop recupera e encerra.
+        acesso.trancado.store(false, Ordering::SeqCst);
+        no.invalidar_cache_chaveiro_e_estado();
+        tokio::time::timeout(Duration::from_secs(10), h)
+            .await
+            .expect("loop deveria recuperar após destrancar")
+            .unwrap();
+        let st = no.estado_atual().unwrap();
+        assert!(st.runtime_ativo);
+        assert!(st.erro_runtime.is_none());
+
+        no.pausar_rede().await.unwrap();
     }
 
     #[test]

@@ -5,6 +5,7 @@ pub mod aposentar;
 pub mod apps;
 pub mod arvore;
 pub mod bancada;
+pub mod chaveiro_so;
 pub mod checklist;
 pub mod comentarios;
 pub mod cofre;

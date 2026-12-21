@@ -16,6 +16,9 @@
 //! que o gerou (código). O valor só sai por `valor()`: listar nunca traz o valor e nenhuma mensagem de erro inclui
 //! o valor de um segredo.
 
+use crate::chaveiro_so::Disjuntor;
+#[cfg(not(test))]
+use crate::chaveiro_so::{ChaveiroSo, ChaveiroSoGlobal};
 use crate::db::{Erro, Res};
 use crate::sync::identidade::{
     Autor, DeviceLocal, Hlc, agora_ms, comparar_lww, validar_hlc_remoto,
@@ -30,6 +33,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{self, AtomicU64};
+#[cfg(not(test))]
+use std::sync::LazyLock;
 use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 
@@ -445,27 +450,80 @@ fn chave_do_arquivo_em(
     Ok(k)
 }
 
+/// Cache negativo do chaveiro do SO para o cofre: depois de uma falha (trancado/indisponível) bloqueia novas
+/// consultas por 30s, 60s, 120s e 300s, para `abrir_com_device`, sync de cofre e `librarian_cliente` nunca
+/// martelarem o chaveiro.
+#[cfg(not(test))]
+static DISJUNTOR_COFRE: LazyLock<Disjuntor> = LazyLock::new(Disjuntor::novo);
+
+/// Single-flight: no máximo uma resolução de chave no chaveiro por vez; as demais esperam e reaproveitam
+/// a chave que entrou no cache em RAM (ou o erro que abriu o disjuntor).
+#[cfg(not(test))]
+static VOO_UNICO_COFRE: Mutex<()> = Mutex::new(());
+
+/// Libera o cache negativo do chaveiro do cofre (ação explícita do usuário: "tentar de novo").
+pub fn liberar_disjuntor_chaveiro() {
+    #[cfg(not(test))]
+    DISJUNTOR_COFRE.resetar();
+}
+
 #[cfg(not(test))]
 struct ChaveiroNativoLocal;
 
 #[cfg(not(test))]
 impl BackendChaveiroLocal for ChaveiroNativoLocal {
     fn ler(&self, conta: &str) -> ResChaveiro {
-        let entry = match keyring::Entry::new(SERVICO, conta) {
-            Ok(e) => e,
-            Err(e) => return ResChaveiro::Erro(e.to_string()),
-        };
-        match entry.get_secret() {
-            Ok(b) => ResChaveiro::Encontrado(b),
-            Err(keyring::Error::NoEntry) => ResChaveiro::NaoEncontrado,
+        match ChaveiroSoGlobal.ler(SERVICO, conta) {
+            Ok(Some(b)) => ResChaveiro::Encontrado(b),
+            Ok(None) => ResChaveiro::NaoEncontrado,
             Err(e) => ResChaveiro::Erro(e.to_string()),
         }
     }
 
     fn gravar(&self, conta: &str, segredo: &[u8]) -> Result<(), String> {
-        keyring::Entry::new(SERVICO, conta)
-            .and_then(|e| e.set_secret(segredo))
+        ChaveiroSoGlobal
+            .gravar(SERVICO, conta, segredo)
             .map_err(|e| e.to_string())
+    }
+}
+
+/// Resolve a chave com cache negativo e single-flight por cima do chaveiro:
+/// 1. disjuntor aberto → devolve o erro cacheado sem tocar o backend;
+/// 2. toma o voo único e reconfere cache em RAM e disjuntor (quem chegou depois não repete a consulta);
+/// 3. resolve; falha do chaveiro abre/escala o disjuntor, sucesso fecha.
+fn resolver_chave_protegida(
+    disjuntor: &Disjuntor,
+    voo_unico: &Mutex<()>,
+    em_cache: &dyn Fn() -> Option<ChaveEmRam>,
+    guardar_em_cache: &dyn Fn(&ChaveEmRam),
+    backend: &dyn BackendChaveiroLocal,
+    primaria: &str,
+    legada: &str,
+    pasta_atelier: &Path,
+) -> Res<ChaveEmRam> {
+    if let Some(msg) = disjuntor.bloqueio() {
+        return Err(erro(msg));
+    }
+    let _voo = voo_unico.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(k) = em_cache() {
+        return Ok(k);
+    }
+    if let Some(msg) = disjuntor.bloqueio() {
+        return Err(erro(msg));
+    }
+    match resolver_chave_no_chaveiro(backend, primaria, legada, pasta_atelier) {
+        Ok(k) => {
+            guardar_em_cache(&k);
+            disjuntor.registrar_sucesso();
+            Ok(k)
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains(MSG_CHAVEIRO_INDISPONIVEL) {
+                disjuntor.registrar_falha(msg);
+            }
+            Err(e)
+        }
     }
 }
 
@@ -475,13 +533,30 @@ fn chave_do_sistema(
     legada: String,
     pasta_atelier: PathBuf,
 ) -> Res<ChaveEmRam> {
-    // O cofre do sistema pode demorar (ou abrir uma caixa no desktop): fora da thread do servidor.
-    std::thread::spawn(move || {
-        let backend = ChaveiroNativoLocal;
-        resolver_chave_no_chaveiro(&backend, &primaria, &legada, &pasta_atelier)
-    })
-    .join()
-    .map_err(|_| erro("o cofre do sistema travou"))?
+    // Sem thread por chamada: o chaveiro do SO tem uma thread dedicada (`atelier-chaveiro`) com fila limitada.
+    let em_cache = || {
+        cache_chaves()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&primaria)
+            .map(ChaveEmRam::clonar)
+    };
+    let guardar_em_cache = |k: &ChaveEmRam| {
+        cache_chaves()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(primaria.clone(), k.clonar());
+    };
+    resolver_chave_protegida(
+        &DISJUNTOR_COFRE,
+        &VOO_UNICO_COFRE,
+        &em_cache,
+        &guardar_em_cache,
+        &ChaveiroNativoLocal,
+        &primaria,
+        &legada,
+        &pasta_atelier,
+    )
 }
 
 #[cfg(test)]
@@ -571,20 +646,19 @@ fn guardar_chave(bancada: &str, k: &ChaveEmRam) -> Res<()> {
 
     #[cfg(not(test))]
     {
-        let conta_owned = primaria.clone();
-        let k2 = k.clonar();
-        let r = std::thread::spawn(move || {
-            keyring::Entry::new(SERVICO, &conta_owned)
-                .and_then(|e| e.set_secret(k2.as_bytes()))
-                .map_err(|e| e.to_string())
-        })
-        .join()
-        .map_err(|_| "o cofre do sistema travou".to_string())
-        .and_then(|r| r);
-        match r {
-            Ok(()) => {}
+        if let Some(msg) = DISJUNTOR_COFRE.bloqueio() {
+            return Err(erro(msg));
+        }
+        let _voo = VOO_UNICO_COFRE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(msg) = DISJUNTOR_COFRE.bloqueio() {
+            return Err(erro(msg));
+        }
+        match ChaveiroNativoLocal.gravar(&primaria, k.as_bytes()) {
+            Ok(()) => DISJUNTOR_COFRE.registrar_sucesso(),
             Err(e) => {
-                return Err(erro(format!("{MSG_CHAVEIRO_INDISPONIVEL} ({e})")));
+                let msg = format!("{MSG_CHAVEIRO_INDISPONIVEL} ({e})");
+                DISJUNTOR_COFRE.registrar_falha(msg.clone());
+                return Err(erro(msg));
             }
         }
         invalidar_cache_chave(bancada);
@@ -2266,6 +2340,8 @@ pub fn aplicar_op_remota_cofre_com_device(
 #[cfg(test)]
 mod testes {
     use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     fn dir_temp(nome: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
@@ -2874,6 +2950,150 @@ mod testes {
         assert_eq!(do_chaveiro.as_bytes(), k_leg.as_bytes());
 
         let _ = std::fs::remove_dir_all(&pasta_mig);
+    }
+
+    /// Backend do cofre que conta chamadas, atrasa e pode simular chaveiro trancado.
+    struct ChaveiroContador {
+        trancado: bool,
+        atraso: Duration,
+        leituras: std::sync::atomic::AtomicUsize,
+        itens: Mutex<HashMap<String, Vec<u8>>>,
+    }
+
+    impl ChaveiroContador {
+        fn novo(trancado: bool, atraso_ms: u64) -> Self {
+            Self {
+                trancado,
+                atraso: Duration::from_millis(atraso_ms),
+                leituras: std::sync::atomic::AtomicUsize::new(0),
+                itens: Mutex::new(HashMap::new()),
+            }
+        }
+        fn chamadas(&self) -> usize {
+            self.leituras.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl BackendChaveiroLocal for ChaveiroContador {
+        fn ler(&self, conta: &str) -> ResChaveiro {
+            self.leituras.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(self.atraso);
+            if self.trancado {
+                return ResChaveiro::Erro("chaveiro do sistema trancado".into());
+            }
+            match self.itens.lock().unwrap().get(conta) {
+                Some(b) => ResChaveiro::Encontrado(b.clone()),
+                None => ResChaveiro::NaoEncontrado,
+            }
+        }
+
+        fn gravar(&self, conta: &str, segredo: &[u8]) -> Result<(), String> {
+            if self.trancado {
+                return Err("chaveiro do sistema trancado".into());
+            }
+            self.itens.lock().unwrap().insert(conta.to_string(), segredo.to_vec());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cofre_chaveiro_trancado_vinte_threads_fazem_uma_unica_consulta_e_o_disjuntor_segura() {
+        let pasta = dir_temp("cofre-disjuntor");
+        let primaria = format!("bancada:{}", Uuid::new_v4());
+        let legada = "c:\\bancada\\trancada";
+        let backend = Arc::new(ChaveiroContador::novo(true, 60));
+        let disjuntor = Arc::new(Disjuntor::novo());
+        let voo = Arc::new(Mutex::new(()));
+
+        let hs: Vec<_> = (0..20)
+            .map(|_| {
+                let (b, d, v, p, pr) = (
+                    Arc::clone(&backend),
+                    Arc::clone(&disjuntor),
+                    Arc::clone(&voo),
+                    pasta.clone(),
+                    primaria.clone(),
+                );
+                std::thread::spawn(move || {
+                    resolver_chave_protegida(&d, &v, &|| None, &|_| {}, b.as_ref(), &pr, legada, &p)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                })
+            })
+            .collect();
+        for h in hs {
+            let e = h.join().unwrap().unwrap_err();
+            assert!(e.contains("chaveiro do sistema indisponível"), "{e}");
+        }
+        // 1 consulta da chave primária (a leitura da legada nem chega a acontecer: falhou na primeira)
+        assert_eq!(backend.chamadas(), 1, "single-flight + cache negativo: uma única chamada ao backend");
+
+        // dentro da janela de backoff: zero chamadas novas
+        for _ in 0..20 {
+            assert!(
+                resolver_chave_protegida(&disjuntor, &voo, &|| None, &|_| {}, backend.as_ref(), &primaria, legada, &pasta)
+                    .is_err()
+            );
+        }
+        assert_eq!(backend.chamadas(), 1);
+        assert!(disjuntor.restante().is_some());
+
+        // liberar (ação explícita do usuário) permite nova tentativa
+        disjuntor.resetar();
+        assert!(
+            resolver_chave_protegida(&disjuntor, &voo, &|| None, &|_| {}, backend.as_ref(), &primaria, legada, &pasta).is_err()
+        );
+        assert_eq!(backend.chamadas(), 2);
+        let _ = std::fs::remove_dir_all(&pasta);
+    }
+
+    #[test]
+    fn cofre_single_flight_reaproveita_a_chave_que_o_primeiro_colocou_em_cache() {
+        let pasta = dir_temp("cofre-voo-unico");
+        let primaria = format!("bancada:{}", Uuid::new_v4());
+        let legada = primaria.clone();
+        let backend = Arc::new(ChaveiroContador::novo(false, 40));
+        let disjuntor = Arc::new(Disjuntor::novo());
+        let voo = Arc::new(Mutex::new(()));
+        let cache: Arc<Mutex<Option<ChaveEmRam>>> = Arc::new(Mutex::new(None));
+
+        let hs: Vec<_> = (0..20)
+            .map(|_| {
+                let (b, d, v, c, p, pr, lg) = (
+                    Arc::clone(&backend),
+                    Arc::clone(&disjuntor),
+                    Arc::clone(&voo),
+                    Arc::clone(&cache),
+                    pasta.clone(),
+                    primaria.clone(),
+                    legada.clone(),
+                );
+                std::thread::spawn(move || {
+                    let em_cache = || c.lock().unwrap().as_ref().map(ChaveEmRam::clonar);
+                    let guardar = |k: &ChaveEmRam| {
+                        *c.lock().unwrap() = Some(k.clonar());
+                    };
+                    let k = resolver_chave_protegida(&d, &v, &em_cache, &guardar, b.as_ref(), &pr, &lg, &p).unwrap();
+                    k.as_bytes().to_vec()
+                })
+            })
+            .collect();
+        let chaves: Vec<Vec<u8>> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(chaves.windows(2).all(|w| w[0] == w[1]), "todos recebem a mesma chave");
+        assert_eq!(backend.chamadas(), 1, "uma única leitura no chaveiro para 20 chamadas paralelas");
+        assert!(disjuntor.bloqueio().is_none(), "sucesso mantém o disjuntor fechado");
+        let _ = std::fs::remove_dir_all(&pasta);
+    }
+
+    #[test]
+    fn cofre_com_arquivo_de_teste_nunca_toca_o_chaveiro_do_so() {
+        // `ATELIER_COFRE_CHAVE=arquivo` (e o store em memória dos testes) resolvem sem passar por
+        // `resolver_chave_protegida`/chaveiro: nenhum disjuntor é consultado e o cofre abre normalmente.
+        let dir = dir_temp("cofre-sem-chaveiro");
+        let b = dir.to_string_lossy().to_string();
+        let id = criar(&b, "Token", "desc", "tok", "valor-secreto", None).unwrap();
+        assert_eq!(valor(&b, id).unwrap(), "valor-secreto");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

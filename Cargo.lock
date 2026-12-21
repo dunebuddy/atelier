@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "atelier"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "atelier-core",
  "gtk",
@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "atelier-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "atelier-rede-protocolo",
  "axum",
@@ -356,6 +356,7 @@ dependencies = [
  "ring",
  "rusqlite",
  "rust_xlsxwriter",
+ "secret-service",
  "serde",
  "serde_json",
  "sha2",
@@ -400,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "atelier-mcp"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "atelier-core",
  "rusqlite",

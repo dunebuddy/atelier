@@ -1,6 +1,6 @@
 [package]
 name = "atelier-core"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 
 [features]
@@ -85,7 +85,15 @@ libc = "0.2"
 version = "3"
 features = ["windows-native"]
 
-[target.'cfg(target_os = "linux")'.dependencies.keyring]
+# Linux: o chaveiro é falado direto com o Secret Service, numa única conexão D-Bus reutilizada pela thread
+# `atelier-chaveiro` (chaveiro_so.rs), sem `unlock()`/prompt automático. Mesma versão e mesmas features que o
+# `keyring 3.6.3` já puxava (async-io + crypto-rust): zero crate nova no Cargo.lock.
+[target.'cfg(target_os = "linux")'.dependencies.secret-service]
+version = "4"
+features = ["rt-async-io-crypto-rust"]
+
+# o `keyring` no Linux só serve de prova nos testes: os atributos dos itens têm de ser idênticos aos dele
+[target.'cfg(target_os = "linux")'.dev-dependencies.keyring]
 version = "3"
 features = ["async-secret-service", "async-io", "crypto-rust"]
 

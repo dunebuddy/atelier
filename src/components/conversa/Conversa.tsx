@@ -13,6 +13,11 @@ import {
   api, BASE, urlDaMiniatura, urlDoArquivo,
   type AcaoConversaRemota, type ConversaMetaBastao, type EstadoRedeUi, type EventoRedeTela, type PreChecagemAssumirUi,
 } from "../../api";
+import {
+  assinarEstadoRede,
+  obterEstadoRede,
+  obterSnapshotEstadoRede,
+} from "../../redeEstadoCompartilhado";
 import { Popover, usePopover } from "../Popover";
 import { verImagem, type ImagemVista } from "../VerImagem";
 import { McpLogin, type EvMcpLogin } from "./McpLogin";
@@ -3429,7 +3434,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
   eventosRef.current = eventos;
 
   // Warp: Bastão remoto, pré-checagem, streaming efêmero e Handoff
-  const [redeEstado, setRedeEstado] = useState<EstadoRedeUi | null>(null);
+  const [redeEstado, setRedeEstado] = useState<EstadoRedeUi | null>(() => obterSnapshotEstadoRede().estado);
   const [preChecagem, setPreChecagem] = useState<PreChecagemAssumirUi | null>(null);
   const [carregandoPre, setCarregandoPre] = useState(false);
   const [assumindo, setAssumindo] = useState(false);
@@ -3444,12 +3449,14 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
     setAvisoAssumir(null);
   }, [id]);
 
-  const carregarRedeEstado = useCallback(() => {
-    api.redeEstado().then((r) => setRedeEstado(r)).catch(() => {});
+  const carregarRedeEstado = useCallback((forcar = false) => {
+    obterEstadoRede({ forcar }).then((r) => setRedeEstado(r)).catch(() => {});
   }, []);
 
   useEffect(() => {
+    const desassinar = assinarEstadoRede(setRedeEstado);
     carregarRedeEstado();
+    return desassinar;
   }, [carregarRedeEstado]);
 
   const mandatarioId = meta?.conversa.mandatario_device_id ?? "";
@@ -3533,7 +3540,6 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
       }
 
       if (ev.evento === "par_offline") {
-        carregarRedeEstado();
         if (ehRemota) executarPreChecagem();
         return;
       }
@@ -3545,13 +3551,12 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
         ev.evento === "config_mudou" ||
         ev.evento === "p1_em_dia"
       ) {
-        carregarRedeEstado();
         if (ehRemota) executarPreChecagem();
       }
     };
     window.addEventListener("atelier:rede", aoRede);
     return () => window.removeEventListener("atelier:rede", aoRede);
-  }, [ehRemota, conversaUuid, aplicarStreamingRemoto, recarregarQuadroRemoto, carregarRedeEstado, executarPreChecagem]);
+  }, [ehRemota, conversaUuid, aplicarStreamingRemoto, recarregarQuadroRemoto, executarPreChecagem]);
 
   // Despacho unificado: local vai para WS; remoto vai para `POST /api/rede/conversas/{id}/cmd-remoto`
   const mandar = useCallback(
@@ -3673,7 +3678,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
             de: "Troca de SO",
           });
         }
-        carregarRedeEstado();
+        carregarRedeEstado(true);
       } catch (e) {
         const msg = e instanceof Error ? e.message.toLowerCase() : String(e).toLowerCase();
         if (

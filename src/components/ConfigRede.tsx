@@ -48,6 +48,12 @@ import {
   type SasClientePendenteUi,
 } from "../api";
 import { confirmar } from "../dialogo";
+import {
+  assinarEstadoRede,
+  obterEstadoRede,
+  obterSnapshotEstadoRede,
+  publicarEstadoRede,
+} from "../redeEstadoCompartilhado";
 import { avisar, falhou } from "../ui";
 import { Interruptor } from "./Automacao";
 import "../redeEstilos.css";
@@ -173,10 +179,11 @@ export function SecaoRede({
   setRecuperacaoPendente?: (r: ResultadoCriarRede | null) => void;
   aoIrBancadas?: () => void;
 }) {
-  const [carregando, setCarregando] = useState(true);
-  const [indisponivel, setIndisponivel] = useState(false);
+  const snapInicial = obterSnapshotEstadoRede();
+  const [carregando, setCarregando] = useState(!snapInicial.carregado);
+  const [indisponivel, setIndisponivel] = useState(snapInicial.carregado && snapInicial.estado === null);
   const [erroCarregar, setErroCarregar] = useState<string | null>(null);
-  const [estado, setEstado] = useState<EstadoRedeUi | null>(null);
+  const [estado, setEstado] = useState<EstadoRedeUi | null>(snapInicial.estado);
   const [interfaces, setInterfaces] = useState<InterfaceRedeUi[]>([]);
   const [bancadasLocais, setBancadasLocais] = useState<Bancada[]>([]);
 
@@ -221,8 +228,8 @@ export function SecaoRede({
   const [agoraUnix, setAgoraUnix] = useState(() => Math.floor(Date.now() / 1000));
 
   // Transporte (quando ativa / pausada)
-  const [portaCfg, setPortaCfg] = useState("7478");
-  const [ifacesCfg, setIfacesCfg] = useState<string[]>([]);
+  const [portaCfg, setPortaCfg] = useState(() => String(snapInicial.estado?.porta || 7478));
+  const [ifacesCfg, setIfacesCfg] = useState<string[]>(() => snapInicial.estado?.interfaces ?? []);
   const [salvandoTransporte, setSalvandoTransporte] = useState(false);
   const [alternandoEstado, setAlternandoEstado] = useState(false);
   const [salvandoToggle, setSalvandoToggle] = useState<string | null>(null);
@@ -239,51 +246,82 @@ export function SecaoRede({
   const [justificativaArbitrar, setJustificativaArbitrar] = useState("");
   const [arbitrando, setArbitrando] = useState(false);
 
-  const carregar = useCallback(async (silencioso = false) => {
-    if (!silencioso) {
-      setCarregando(true);
+  const aplicarEstado = useCallback((est: EstadoRedeUi | null) => {
+    if (est === null) {
+      setIndisponivel(true);
       setErroCarregar(null);
-    }
-    try {
-      const [est, ifaces] = await Promise.all([api.redeEstado(), api.redeInterfaces()]);
-      if (est === null) {
-        setIndisponivel(true);
-        setErroCarregar(null);
-        setEstado(null);
-      } else {
-        setIndisponivel(false);
-        setErroCarregar(null);
-        setEstado(est);
-        setPortaCfg(String(est.porta || 7478));
-        setIfacesCfg(est.interfaces);
-        if (!est.pareamento.ativa) {
-          setPareamentoSessao(null);
-          setAprovacaoLocal(null);
-        }
-        if (!est.pareamento.sas_cliente_pendente) {
-          setSasClienteLocal(null);
-        }
-      }
-      if (ifaces !== null) {
-        setInterfaces(ifaces);
-      }
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
+      setEstado(null);
+    } else {
       setIndisponivel(false);
-      setErroCarregar(msg);
-      if (silencioso) falhou(e);
-    } finally {
-      if (!silencioso) setCarregando(false);
+      setErroCarregar(null);
+      setEstado(est);
+      setPortaCfg(String(est.porta || 7478));
+      setIfacesCfg(est.interfaces);
+      if (!est.pareamento.ativa) {
+        setPareamentoSessao(null);
+        setAprovacaoLocal(null);
+      }
+      if (!est.pareamento.sas_cliente_pendente) {
+        setSasClienteLocal(null);
+      }
     }
   }, []);
 
+  const carregarInterfaces = useCallback(async () => {
+    try {
+      const ifaces = await api.redeInterfaces();
+      if (ifaces !== null) {
+        setInterfaces(ifaces);
+      }
+    } catch {
+      // Silencioso em recargas pontuais de interfaces
+    }
+  }, []);
+
+  const carregar = useCallback(
+    async (
+      silencioso = false,
+      opcoes?: { forcar?: boolean; recarregarInterfaces?: boolean },
+    ) => {
+      const forcar = opcoes?.forcar ?? !silencioso;
+      const recarregarInterfaces = opcoes?.recarregarInterfaces ?? false;
+      if (!silencioso) {
+        setCarregando(true);
+        setErroCarregar(null);
+      }
+      try {
+        const [est, ifaces] = await Promise.all([
+          obterEstadoRede({ forcar }),
+          recarregarInterfaces ? api.redeInterfaces() : Promise.resolve(null),
+        ]);
+        aplicarEstado(est);
+        if (ifaces !== null) {
+          setInterfaces(ifaces);
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        setIndisponivel(false);
+        setErroCarregar(msg);
+        if (silencioso) falhou(e);
+      } finally {
+        if (!silencioso) setCarregando(false);
+      }
+    },
+    [aplicarEstado],
+  );
+
   useEffect(() => {
-    carregar();
+    const desassinar = assinarEstadoRede((est) => {
+      aplicarEstado(est);
+      setCarregando(false);
+    });
+    carregar(false, { forcar: false, recarregarInterfaces: true });
     api
       .bancadas()
       .then((b) => setBancadasLocais(b.bancadas))
       .catch(() => {});
-  }, [carregar]);
+    return desassinar;
+  }, [aplicarEstado, carregar]);
 
   // Pré-seleciona apenas interfaces marcadas com `padrao_selecionada` (nunca CGNAT nem bridges docker/virbr)
   useEffect(() => {
@@ -302,6 +340,7 @@ export function SecaoRede({
     const aoEvento = (e: Event) => {
       const ev = (e as CustomEvent<EventoRedeTela>).detail;
       if (!ev || ev.acao !== "rede") return;
+      if (ev.evento === "arquivo_progresso") return;
 
       if (ev.evento === "pareamento_sas" && ev.sessao_id) {
         setErroPareamento(null);
@@ -339,13 +378,13 @@ export function SecaoRede({
       } else if (ev.evento === "pareamento_fechado") {
         setAprovacaoLocal(null);
         setPareamentoSessao(null);
+      } else if (ev.evento === "config_mudou") {
+        void carregarInterfaces();
       }
-
-      carregar(true);
     };
     window.addEventListener("atelier:rede", aoEvento);
     return () => window.removeEventListener("atelier:rede", aoEvento);
-  }, [carregar]);
+  }, [carregarInterfaces]);
 
   // Contagem regressiva ao vivo do TTL de pareamento
   const expiraPareamento = estado?.pareamento.expira_em ?? pareamentoSessao?.expira_em ?? null;
@@ -356,7 +395,7 @@ export function SecaoRede({
       const agora = Math.floor(Date.now() / 1000);
       setAgoraUnix(agora);
       if (agora > expiraPareamento) {
-        carregar(true);
+        carregar(true, { forcar: true });
       }
     }, 1000);
     return () => window.clearInterval(t);
@@ -500,7 +539,7 @@ export function SecaoRede({
       setNick("");
       setBancadasIniciaisCriar([]);
       avisar(`Warp @${res.nick}#${res.tag} criado.`);
-      await carregar(true);
+      await carregar(true, { forcar: true });
     } catch (err) {
       falhou(err);
     } finally {
@@ -548,7 +587,7 @@ export function SecaoRede({
         setCodigoCurto("");
         avisar(`Conectado ao Warp @${res.nick}#${res.tag}.`);
       }
-      await carregar(true);
+      await carregar(true, { forcar: true });
     } catch (err) {
       falhou(err);
     } finally {
@@ -570,7 +609,7 @@ export function SecaoRede({
         await api.redeRetomar();
         avisar("Warp retomado.");
       }
-      await carregar(true);
+      await carregar(true, { forcar: true });
     } catch (err) {
       falhou(err);
     } finally {
@@ -586,7 +625,7 @@ export function SecaoRede({
     } catch (err) {
       falhou(err);
     } finally {
-      await carregar(true);
+      await carregar(true, { forcar: true });
       setAlternandoEstado(false);
     }
   };
@@ -601,7 +640,7 @@ export function SecaoRede({
       });
       setPareamentoSessao(dados);
       setConfigurandoPareamento(false);
-      await carregar(true);
+      await carregar(true, { forcar: true });
     } catch (err) {
       falhou(err);
     } finally {
@@ -616,7 +655,7 @@ export function SecaoRede({
       setPareamentoSessao(null);
       setAprovacaoLocal(null);
       setErroPareamento(null);
-      await carregar(true);
+      await carregar(true, { forcar: true });
     } catch (err) {
       falhou(err);
     } finally {
@@ -639,7 +678,7 @@ export function SecaoRede({
       } else {
         avisar("Pareamento recusado.");
       }
-      await carregar(true);
+      await carregar(true, { forcar: true });
     } catch (err) {
       falhou(err);
     } finally {
@@ -663,7 +702,7 @@ export function SecaoRede({
       setPareamentoSessao(null);
       setAprovacaoLocal(null);
       avisar("Configurações de transporte atualizadas.");
-      await carregar(true);
+      await carregar(true, { forcar: true, recarregarInterfaces: true });
     } catch (err) {
       falhou(err);
     } finally {
@@ -675,7 +714,7 @@ export function SecaoRede({
     setSalvandoToggle("descoberta");
     try {
       await api.redeAtualizarConfig({ descoberta_lan: ligado });
-      await carregar(true);
+      await carregar(true, { forcar: true });
     } catch (err) {
       falhou(err);
     } finally {
@@ -688,7 +727,7 @@ export function SecaoRede({
     try {
       await api.redeAtualizarConfig({ controle_remoto_bloqueado: bloqueado });
       avisar(bloqueado ? "Controle remoto bloqueado neste computador." : "Controle remoto liberado neste computador.");
-      await carregar(true);
+      await carregar(true, { forcar: true });
     } catch (err) {
       falhou(err);
     } finally {
@@ -729,7 +768,7 @@ export function SecaoRede({
             : `Bancada “${res.nome_bancada}” vinculada à rede.`,
         );
       }
-      await carregar(true);
+      await carregar(true, { forcar: true });
     } catch (err) {
       falhou(err);
     } finally {
@@ -746,7 +785,7 @@ export function SecaoRede({
     try {
       const res = await api.redeReautorizarComSemente(codigo);
       avisar(`Aparelho reautorizado com sucesso (vigência válida até ${formatarDataUnix(res.expira_em)}).`);
-      await carregar(true);
+      await carregar(true, { forcar: true });
     } catch (err) {
       falhou(err);
     } finally {
@@ -771,7 +810,7 @@ export function SecaoRede({
       setRevogarArbitrarPubHex("");
       setJustificativaArbitrar("");
       avisar("Conflito no log arbitrado com sucesso.");
-      await carregar(true);
+      await carregar(true, { forcar: true });
     } catch (err) {
       falhou(err);
     } finally {
@@ -797,7 +836,7 @@ export function SecaoRede({
       const res = await api.redeRevogarDispositivo(d.device_id, "revogado pela interface");
       setPosRevogacao({ nome: d.nome, resultado: res });
       avisar(`Dispositivo “${d.nome}” revogado e chaves da rede rotacionadas.`);
-      await carregar(true);
+      await carregar(true, { forcar: true });
     } catch (err) {
       falhou(err);
     } finally {
@@ -810,7 +849,7 @@ export function SecaoRede({
     setOcupadoBancadaId(b.bancada_id);
     try {
       await api.redePublicarBancada(b.caminho_local);
-      await carregar(true);
+      await carregar(true, { forcar: true });
       avisar(`Bancada “${b.nome}” publicada no Warp.`);
     } catch (err) {
       falhou(err);
@@ -823,7 +862,8 @@ export function SecaoRede({
     setOcupadoBancadaId(b.bancada_id);
     try {
       const novo = await api.redeAlterarSincronizacaoBancada(b.bancada_id, sincronizar, false);
-      setEstado(novo);
+      publicarEstadoRede(novo);
+      aplicarEstado(novo);
       notificarBancadasMudaram();
       avisar(
         sincronizar
@@ -841,7 +881,8 @@ export function SecaoRede({
     setOcupadoBancadaId(b.bancada_id);
     try {
       const novo = await api.redeOcultarBancada(b.bancada_id, oculta);
-      setEstado(novo);
+      publicarEstadoRede(novo);
+      aplicarEstado(novo);
       avisar(
         oculta
           ? `Bancada “${b.nome}” marcada como invisível neste PC.`
@@ -854,11 +895,11 @@ export function SecaoRede({
     }
   };
 
-  if (carregando) {
+  if (carregando && !estado) {
     return (
       <>
         <h3>Warp</h3>
-        <p className="dica">Verificando estado do Warp…</p>
+        <p className="dica">Carregando Warp…</p>
       </>
     );
   }
@@ -891,7 +932,7 @@ export function SecaoRede({
             <strong>Não foi possível consultar o Warp</strong>
             <p>{erroCarregar ?? "Falha de comunicação com o núcleo local do atelier."}</p>
             <div className="rede-acoes">
-              <button type="button" className="btn" onClick={() => carregar()}>
+              <button type="button" className="btn" onClick={() => carregar(false, { forcar: true, recarregarInterfaces: true })}>
                 <RefreshCw size={14} /> Tentar novamente
               </button>
             </div>
@@ -958,7 +999,7 @@ export function SecaoRede({
             <strong>Falha ao atualizar o estado do Warp</strong>
             <p>{erroCarregar}</p>
             <div className="rede-acoes">
-              <button type="button" className="btn" onClick={() => carregar()}>
+              <button type="button" className="btn" onClick={() => carregar(false, { forcar: true, recarregarInterfaces: true })}>
                 <RefreshCw size={14} /> Tentar novamente
               </button>
             </div>
@@ -1260,7 +1301,7 @@ export function SecaoRede({
               ou habilite o chaveiro do sistema e tente novamente.
             </p>
             <div className="rede-acoes">
-              <button type="button" className="btn" onClick={() => carregar()}>
+              <button type="button" className="btn" onClick={() => carregar(false, { forcar: true, recarregarInterfaces: true })}>
                 <RefreshCw size={14} /> Verificar novamente
               </button>
             </div>
@@ -1393,7 +1434,7 @@ export function SecaoRede({
                       className="btn-icone mini"
                       title="Recarregar interfaces de rede"
                       aria-label="Recarregar interfaces de rede"
-                      onClick={() => carregar(true)}
+                      onClick={() => carregar(true, { forcar: true, recarregarInterfaces: true })}
                     >
                       <RefreshCw size={13} />
                     </button>
@@ -1622,7 +1663,7 @@ export function SecaoRede({
                       className="btn-icone mini"
                       title="Recarregar interfaces de rede"
                       aria-label="Recarregar interfaces de rede"
-                      onClick={() => carregar(true)}
+                      onClick={() => carregar(true, { forcar: true, recarregarInterfaces: true })}
                     >
                       <RefreshCw size={13} />
                     </button>
@@ -2142,7 +2183,7 @@ export function SecaoRede({
                 className="btn-icone mini"
                 title="Recarregar interfaces de rede"
                 aria-label="Recarregar interfaces de rede"
-                onClick={() => carregar(true)}
+                onClick={() => carregar(true, { forcar: true, recarregarInterfaces: true })}
               >
                 <RefreshCw size={13} />
               </button>

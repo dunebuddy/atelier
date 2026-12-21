@@ -1,5 +1,5 @@
 // Configurações → Esta máquina: Sistema, Bancadas, Terminal e Sobre.
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Cloud,
@@ -26,8 +26,15 @@ import {
   type BancadaRedeUi,
   type Bancadas,
   type EstadoRedeUi,
+  type EventoRedeTela,
   type Preferencias,
 } from "../../api";
+import {
+  assinarEstadoRede,
+  obterEstadoRede,
+  obterSnapshotEstadoRede,
+  publicarEstadoRede,
+} from "../../redeEstadoCompartilhado";
 import { avisar, falhou } from "../../ui";
 import { FONTE_PADRAO, guardarFonteTerminal, instalada, lerFonteTerminal, pilhaDeFontes, SUGESTOES } from "../../fonteTerminal";
 import { mudarPerguntarLink, perguntarLink } from "../../linkTerminal";
@@ -157,7 +164,9 @@ export function SecaoBancadas({
   aoIrRede?: () => void;
 }) {
   const [dados, setDados] = useState<Bancadas | null>(null);
-  const [estadoRede, setEstadoRede] = useState<EstadoRedeUi | null>(null);
+  const [carregandoDados, setCarregandoDados] = useState(true);
+  const [erroDados, setErroDados] = useState<string | null>(null);
+  const [estadoRede, setEstadoRede] = useState<EstadoRedeUi | null>(() => obterSnapshotEstadoRede().estado);
   const [criando, setCriando] = useState(false);
   const [renomeando, setRenomeando] = useState<string | null>(null);
   const [nome, setNome] = useState("");
@@ -165,33 +174,102 @@ export function SecaoBancadas({
   const [localMexido, setLocalMexido] = useState(false);
   const [ocupadoRede, setOcupadoRede] = useState<string | null>(null);
   const [confirmandoLimpar, setConfirmandoLimpar] = useState<string | null>(null);
+  const timerBancadasRef = useRef<number | null>(null);
 
-  const carregar = useCallback(() => {
-    api.bancadas().then(setDados).catch(falhou);
+  const carregar = useCallback((silencioso = false) => {
+    if (!silencioso) {
+      setCarregandoDados(true);
+      setErroDados(null);
+    }
+    api
+      .bancadas()
+      .then((res) => {
+        setDados(res);
+        setErroDados(null);
+      })
+      .catch((e) => {
+        const msg = e instanceof Error ? e.message : String(e);
+        setErroDados(msg);
+        if (silencioso) falhou(e);
+      })
+      .finally(() => {
+        if (!silencioso) setCarregandoDados(false);
+      });
   }, []);
 
-  const carregarRede = useCallback(() => {
-    api
-      .redeEstado()
+  const carregarRede = useCallback((forcar = false) => {
+    obterEstadoRede({ forcar })
       .then((est) => setEstadoRede(est))
-      .catch(() => setEstadoRede(null));
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
+    const desassinar = assinarEstadoRede(setEstadoRede);
     carregar();
     carregarRede();
+    return desassinar;
   }, [carregar, carregarRede]);
 
   useEffect(() => {
-    const aoRede = () => {
-      carregarRede();
-      api.bancadas().then(setDados).catch(() => {});
+    const aoRede = (e: Event) => {
+      const ev = (e as CustomEvent<EventoRedeTela>).detail;
+      const nomeEv = ev?.evento ?? "";
+      const estrutural =
+        nomeEv === "estado_mudou" ||
+        nomeEv === "config_mudou" ||
+        nomeEv === "conflito_bancada" ||
+        nomeEv === "conflito_bancada_resolvido" ||
+        nomeEv.startsWith("bancada_");
+      if (!estrutural) return;
+      if (timerBancadasRef.current !== null) {
+        window.clearTimeout(timerBancadasRef.current);
+      }
+      timerBancadasRef.current = window.setTimeout(() => {
+        timerBancadasRef.current = null;
+        api
+          .bancadas()
+          .then((res) => {
+            setDados(res);
+            setErroDados(null);
+          })
+          .catch(() => {});
+      }, 500);
     };
     window.addEventListener("atelier:rede", aoRede);
-    return () => window.removeEventListener("atelier:rede", aoRede);
-  }, [carregarRede]);
+    return () => {
+      window.removeEventListener("atelier:rede", aoRede);
+      if (timerBancadasRef.current !== null) {
+        window.clearTimeout(timerBancadasRef.current);
+        timerBancadasRef.current = null;
+      }
+    };
+  }, []);
 
-  if (!dados) return null;
+  if (!dados) {
+    if (carregandoDados) {
+      return (
+        <BlocoConfig titulo="Bancadas" alvo="Bancadas">
+          <p className="dica">Carregando bancadas…</p>
+        </BlocoConfig>
+      );
+    }
+    return (
+      <BlocoConfig titulo="Bancadas" alvo="Bancadas">
+        <div className="rede-alerta erro" role="alert">
+          <AlertTriangle size={18} />
+          <div className="rede-alerta-corpo">
+            <strong>Não foi possível carregar as bancadas</strong>
+            <p>{erroDados ?? "Falha de comunicação com o núcleo local do atelier."}</p>
+            <div className="rede-acoes">
+              <button type="button" className="btn" onClick={() => carregar()}>
+                <RefreshCw size={14} /> Tentar novamente
+              </button>
+            </div>
+          </div>
+        </div>
+      </BlocoConfig>
+    );
+  }
   const sep = dados.separador;
   const localSugerido = nome.trim() ? `${dados.sugestao}${sep}${slug(nome) || "bancada"}` : "";
   const localFinal = localMexido ? local : localSugerido;
@@ -237,7 +315,7 @@ export function SecaoBancadas({
     setOcupadoRede(chave);
     try {
       await api.redePublicarBancada(b.caminho);
-      carregarRede();
+      carregarRede(true);
       avisar(`Bancada “${b.nome}” publicada no Warp.`);
     } catch (e) {
       falhou(e);
@@ -250,6 +328,7 @@ export function SecaoBancadas({
     setOcupadoRede(info.bancada_id);
     try {
       const novoEstado = await api.redeOcultarBancada(info.bancada_id, oculta);
+      publicarEstadoRede(novoEstado);
       setEstadoRede(novoEstado);
       setConfirmandoLimpar((atual) => (atual === info.bancada_id ? null : atual));
       avisar(
@@ -276,9 +355,10 @@ export function SecaoBancadas({
         sincronizar,
         removerLocal,
       );
+      publicarEstadoRede(novoEstado);
       setEstadoRede(novoEstado);
       setConfirmandoLimpar(null);
-      carregar();
+      carregar(true);
       notificarBancadasMudaram();
       if (sincronizar) {
         const atualizada = (novoEstado.bancadas_rede ?? []).find((x) => x.bancada_id === info.bancada_id);
@@ -421,8 +501,8 @@ export function SecaoBancadas({
                           setRenomeando(null);
                           if (e.target.value.trim() && e.target.value !== b.nome) {
                             await api.renomearBancada(b.caminho, e.target.value).catch(falhou);
-                            carregar();
-                            carregarRede();
+                            carregar(true);
+                            carregarRede(true);
                             notificarBancadasMudaram();
                           }
                         }}
@@ -450,8 +530,8 @@ export function SecaoBancadas({
                         title="Tirar da lista (não apaga nada do disco)"
                         onClick={async () => {
                           await api.removerBancada(b.caminho).catch(falhou);
-                          carregar();
-                          carregarRede();
+                          carregar(true);
+                          carregarRede(true);
                           notificarBancadasMudaram();
                         }}
                       >

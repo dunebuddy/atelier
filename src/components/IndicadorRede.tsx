@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { AlertTriangle, ExternalLink, Pause, Play, Send, Settings } from "lucide-react";
 import {
   api,
@@ -10,6 +10,11 @@ import {
   type HandoffTelaInfo,
   type TransferenciaAtivaUi,
 } from "../api";
+import {
+  assinarEstadoRede,
+  obterEstadoRede,
+  obterSnapshotEstadoRede,
+} from "../redeEstadoCompartilhado";
 import { avisar, falhou, mostrar } from "../ui";
 import { dataHora } from "../visao";
 import { Popover, usePopover } from "./Popover";
@@ -39,30 +44,20 @@ function nomeCurtoCaminho(caminhoRel: string): string {
 
 /** Indicador discreto do Warp (rede pessoal) na barra de status. Oculto por completo quando o Warp está desligado ou indisponível. */
 export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: number; conversa_id?: number } } = {}) {
-  const [estado, setEstado] = useState<EstadoRedeUi | null>(null);
+  const [estado, setEstado] = useState<EstadoRedeUi | null>(() => obterSnapshotEstadoRede().estado);
   const [conflitos, setConflitos] = useState<ConflitoTexto[] | null>(null);
   const [backupsConflito, setBackupsConflito] = useState<string[]>([]);
   const [alternando, setAlternando] = useState(false);
   const [enviandoHandoff, setEnviandoHandoff] = useState(false);
-  const timerRefreshRef = useRef<number | null>(null);
   const pop = usePopover();
 
-  const carregar = useCallback(() => {
-    api
-      .redeEstado()
+  const carregar = useCallback((forcar = false) => {
+    obterEstadoRede({ forcar })
       .then((res) => setEstado(res))
       .catch(() => {
         // Silencioso na barra de status se o núcleo ainda estiver subindo ou offline
       });
   }, []);
-
-  const agendarRefreshLeve = useCallback(() => {
-    if (timerRefreshRef.current != null) return;
-    timerRefreshRef.current = window.setTimeout(() => {
-      timerRefreshRef.current = null;
-      carregar();
-    }, 2000);
-  }, [carregar]);
 
   const carregarConflitos = useCallback(() => {
     api
@@ -72,6 +67,7 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
   }, []);
 
   useEffect(() => {
+    const desassinar = assinarEstadoRede(setEstado);
     carregar();
     const aoEvento = (ev: Event) => {
       const d = (ev as CustomEvent<EventoRedeTela>).detail;
@@ -119,7 +115,6 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
           }
           return { ...prev, transferencias_ativas: prox };
         });
-        agendarRefreshLeve();
         return;
       }
 
@@ -127,12 +122,6 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
         const bk = d.caminho_backup;
         setBackupsConflito((prev) => [bk, ...prev.filter((c) => c !== bk)].slice(0, 10));
       }
-
-      if (timerRefreshRef.current != null) {
-        window.clearTimeout(timerRefreshRef.current);
-        timerRefreshRef.current = null;
-      }
-      carregar();
     };
     const aoFoco = () => {
       if (!document.hidden) carregar();
@@ -140,14 +129,11 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
     window.addEventListener("atelier:rede", aoEvento);
     window.addEventListener("focus", aoFoco);
     return () => {
+      desassinar();
       window.removeEventListener("atelier:rede", aoEvento);
       window.removeEventListener("focus", aoFoco);
-      if (timerRefreshRef.current != null) {
-        window.clearTimeout(timerRefreshRef.current);
-        timerRefreshRef.current = null;
-      }
     };
-  }, [carregar, agendarRefreshLeve]);
+  }, [carregar]);
 
   const conflitosTextoCount = estado?.conflitos_texto ?? 0;
   const conflitosArquivoCount = estado?.conflitos_arquivo ?? 0;
@@ -271,7 +257,7 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
         await api.redePausar();
         avisar("Warp pausado (Modo offline).");
       }
-      carregar();
+      carregar(true);
     } catch (e) {
       falhou(e);
     } finally {
@@ -287,7 +273,7 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
     } catch (e) {
       falhou(e);
     } finally {
-      carregar();
+      carregar(true);
       setAlternando(false);
     }
   };

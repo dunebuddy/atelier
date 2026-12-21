@@ -20448,7 +20448,7 @@ mod testes {
         });
         let chaveiro = Arc::new(ChaveiroNativo::com_acesso(
             acesso.clone(),
-            crate::chaveiro_so::Disjuntor::com_passos(&[Duration::from_millis(250)]),
+            crate::chaveiro_so::Disjuntor::com_passos(&[Duration::from_secs(5)]),
         ));
         let cfg = Arc::new(RwLock::new(Config::default()));
         let (tx, mut rx) = broadcast::channel(64);
@@ -20477,7 +20477,21 @@ mod testes {
             BACKOFFS_CURTOS,
         ));
 
-        // Várias iterações do loop dentro da janela do disjuntor (250ms).
+        // Espera o primeiro aviso determinístico (evita corrida quando o runner do CI está carregado).
+        let primeiro_aviso = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = rx.recv().await.expect("canal de eventos ativo");
+                if ev.get("acao").and_then(|v| v.as_str()) == Some("rede")
+                    && ev.get("evento").and_then(|v| v.as_str()) == Some("estado_mudou")
+                {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(primeiro_aviso.is_ok(), "deveria emitir o primeiro estado_mudou de erro");
+
+        // Várias iterações do loop de 20ms dentro da janela do disjuntor (5s).
         tokio::time::sleep(Duration::from_millis(120)).await;
         let st = no.estado_atual().unwrap();
         assert!(!st.runtime_ativo);
@@ -20487,15 +20501,15 @@ mod testes {
             1,
             "dentro da janela do disjuntor o loop não faz novas chamadas ao SO"
         );
-        let mut eventos_erro = 0usize;
+        let mut eventos_erro_extra = 0usize;
         while let Ok(ev) = rx.try_recv() {
             if ev.get("acao").and_then(|v| v.as_str()) == Some("rede")
                 && ev.get("evento").and_then(|v| v.as_str()) == Some("estado_mudou")
             {
-                eventos_erro += 1;
+                eventos_erro_extra += 1;
             }
         }
-        assert_eq!(eventos_erro, 1, "não deve fazer spam de estado_mudou com o mesmo erro");
+        assert_eq!(eventos_erro_extra, 0, "não deve fazer spam de estado_mudou com o mesmo erro");
 
         // Destranca e simula ação explícita de retomar/invalidar: o loop recupera e encerra.
         acesso.trancado.store(false, Ordering::SeqCst);

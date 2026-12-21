@@ -153,6 +153,10 @@ pub fn rotas(estado: Arc<Estado>) -> Router<Arc<Estado>> {
             "/api/rede/dispositivos/{id}/revogar",
             post(revogar_dispositivo),
         )
+        .route(
+            "/api/rede/dispositivos/{id}/bancadas",
+            post(atualizar_bancadas_companion),
+        )
         .route("/api/rede/arbitrar-fork", post(arbitrar_fork))
         .route(
             "/api/rede/reautorizar-com-semente",
@@ -206,6 +210,12 @@ fn porta_padrao() -> u16 {
 struct ReqIniciarPareamento {
     #[serde(default)]
     papel_autorizado: Option<PapelDispositivo>,
+    #[serde(default)]
+    bancadas_autorizadas: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ReqBancadasCompanion {
     #[serde(default)]
     bancadas_autorizadas: Vec<String>,
 }
@@ -461,6 +471,20 @@ async fn revogar_dispositivo(
     };
     let res = estado.rede.revogar_dispositivo(&id, req.motivo).await?;
     Ok(Json(json!(res)))
+}
+
+/// `POST /api/rede/dispositivos/{id}/bancadas`: troca as bancadas liberadas a um Companion já pareado.
+/// Mutante (exige `x-atelier-rede-token`) e restrita ao admin local pelo próprio gerente.
+async fn atualizar_bancadas_companion(
+    State(estado): State<Arc<Estado>>,
+    Path(id): Path<String>,
+    Json(req): Json<ReqBancadasCompanion>,
+) -> ResApi<Value> {
+    let lista = estado
+        .rede
+        .atualizar_bancadas_companion(&id, req.bancadas_autorizadas)
+        .await?;
+    Ok(Json(json!({ "ok": true, "bancadas_autorizadas": lista })))
 }
 
 async fn arbitrar_fork(

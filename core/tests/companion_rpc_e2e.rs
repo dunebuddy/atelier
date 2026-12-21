@@ -17,6 +17,7 @@ use atelier_core::cofre;
 use atelier_core::conversa::chat::banco as chat_banco;
 use atelier_core::conversa::banco as conv_banco;
 use atelier_core::db;
+use atelier_core::rede::catalogo::CatalogoDono;
 use atelier_core::rede::chaveiro::{ChaveiroMemoria, CofreChavesRede};
 use atelier_core::rede::companion_rpc::{
     AssinaturaPermissaoV2Payload, CAPACIDADES_SERVIDOR, bytes_para_assinar_permissao_v2, extrair_ponto_p256,
@@ -29,7 +30,7 @@ use atelier_core::rede::protocolo_p1::MensagemP1;
 use atelier_core::rede::rpc::{
     AcaoConversaRemota, MensagemRpc, assinar_permissao_remota, sha256_comando_hex,
 };
-use atelier_core::rede::tipos::{CanalTransporte, PapelDispositivo};
+use atelier_core::rede::tipos::{CanalTransporte, PapelDispositivo, TipoChave};
 use atelier_core::rede::transporte::{ConexaoAutenticada, QuadroTransporte};
 use atelier_core::sync::identidade::DeviceLocal;
 use base64::Engine;
@@ -2130,4 +2131,306 @@ async fn e2e_12_m5_m6_n3_isolamento_ajuda_kill_switch_e_pins_corrompido() {
     no_a.gerente.pausar_rede().await.unwrap();
     no_c1.gerente.pausar_rede().await.unwrap();
     no_c2.gerente.pausar_rede().await.unwrap();
+}
+
+// ============================================================================================================
+// 13-16. v0.7.2: bancadas liberadas ao Companion (resolução canônica no pareamento + edição pós-pareamento)
+// ============================================================================================================
+
+/// A (Desktop) com duas bancadas na Rede Pessoal (`atelier` e `Segunda`) e C (futuro Companion) ainda sem parear.
+struct Duo {
+    no_a: NoTeste,
+    no_c: NoTeste,
+    banc_a: Bancada,
+    bid_a: String,
+    bid_b: String,
+    dono_id: String,
+    dev_a: DeviceLocal,
+}
+
+async fn montar_duo(prefixo: &str) -> Duo {
+    let no_a = NoTeste::novo(&format!("{prefixo}-a"));
+    let (banc_a, bid_a) = criar_bancada_com_item(no_a.tmp.path(), "atelier", "atelier");
+    let (banc_b, bid_b) = criar_bancada_com_item(no_a.tmp.path(), "Segunda", "segunda");
+    {
+        let mut cfg = no_a.cfg.write().unwrap();
+        cfg.bancadas.push(banc_a.clone());
+        cfg.bancadas.push(banc_b);
+        cfg.ativa = Some(banc_a.caminho.clone());
+    }
+    let no_c = NoTeste::novo(&format!("{prefixo}-c"));
+    let criada = no_a.gerente.criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0).await.unwrap();
+    let dev_a = no_a.device();
+    Duo { no_a, no_c, banc_a, bid_a, bid_b, dono_id: criada.dono_id, dev_a }
+}
+
+impl Duo {
+    async fn abrir_cli(&self) -> Cli {
+        Cli::abrir(&self.no_c, self.no_a.addr(), CanalTransporte::Urgente).await
+    }
+
+    /// `(device_id, x25519_pub)` do Companion pareado, como o desktop o enxerga.
+    fn companion(&self) -> (String, [u8; 32], Vec<String>) {
+        let est = self.no_a.gerente.estado_atual().unwrap();
+        let d = est
+            .dispositivos
+            .iter()
+            .find(|d| d.registro.papel == PapelDispositivo::Companion)
+            .expect("Companion pareado");
+        (d.registro.device_id.clone(), d.registro.x25519_pub, d.bancadas_autorizadas.clone())
+    }
+
+    fn nova_conversa(&self, titulo: &str) -> String {
+        let conn = self.no_a.abrir_banco(&self.banc_a.caminho);
+        let cid = conv_banco::criar(&conn, None, "claude", Some(&self.banc_a.caminho), titulo, &json!({})).unwrap();
+        conv_banco::assumir_arvore_bastao(&conn, cid, &self.dev_a.device_id, 1, &self.dev_a.os, false).unwrap();
+        conv_banco::uuid_da_conversa(&conn, cid).unwrap()
+    }
+}
+
+async fn hello(cli: &mut Cli) -> Value {
+    cli.chamar(
+        json!({ "tipo": "companion_hello", "request_uuid": req_id(), "protocolo_versao": 1,
+                "app_versao": "0.7.2", "device_id": "dev-android", "bancadas_solicitadas": [] }),
+        "companion_hello_resp",
+    )
+    .await
+}
+
+fn autorizadas_do_hello(r: &Value) -> Vec<String> {
+    let mut v: Vec<String> = r["bancadas_autorizadas"]
+        .as_array()
+        .unwrap_or_else(|| panic!("hello sem bancadas_autorizadas: {r}"))
+        .iter()
+        .map(|x| x.as_str().unwrap().to_string())
+        .collect();
+    v.sort();
+    v
+}
+
+fn ordenadas(mut v: Vec<String>) -> Vec<String> {
+    v.sort();
+    v
+}
+
+async fn listar_conversas(cli: &mut Cli, bid: &str) -> Value {
+    cli.chamar(
+        json!({ "tipo": "conversa_listar_req", "request_uuid": req_id(), "bancada_id": bid }),
+        "conversa_listar_resp",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn e2e_13_pareamento_por_nome_resolve_para_uuid_e_hello_lista_a_bancada() {
+    let mut d = montar_duo("e13").await;
+    let uuid_conv = d.nova_conversa("Conversa do atelier");
+    // o que a UI antiga mandava: o NOME da bancada
+    parear_companion(&mut d.no_a, &d.no_c, vec!["atelier".into()], "Android Companion").await;
+
+    let mut cli = d.abrir_cli().await;
+    let r = hello(&mut cli).await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    assert_eq!(autorizadas_do_hello(&r), vec![d.bid_a.clone()], "o nome tem de virar o UUID canônico");
+
+    let lista = listar_conversas(&mut cli, &d.bid_a).await;
+    assert_eq!(lista["ok"], json!(true), "{lista}");
+    assert_eq!(lista["conversas"][0]["conversa_uuid"], json!(uuid_conv));
+    // a outra bancada continua fechada para o celular
+    let outra = listar_conversas(&mut cli, &d.bid_b).await;
+    assert_eq!(outra["ok"], json!(false), "{outra}");
+
+    // a UI do desktop recebe os UUIDs canônicos do Companion (e nada para o próprio PC)
+    let (_, _, ui) = d.companion();
+    assert_eq!(ui, vec![d.bid_a.clone()]);
+    let est = d.no_a.gerente.estado_atual().unwrap();
+    let par = est.dispositivos.iter().find(|x| x.registro.papel == PapelDispositivo::Par).unwrap();
+    assert!(par.bancadas_autorizadas.is_empty());
+
+    d.no_a.gerente.pausar_rede().await.unwrap();
+    d.no_c.gerente.pausar_rede().await.unwrap();
+}
+
+#[tokio::test]
+async fn e2e_14_pareamento_por_uuid_prefixo_e_caminho_funciona_igual_e_desconhecida_da_erro() {
+    let mut d = montar_duo("e14").await;
+
+    // erro explícito: nunca grava lista vazia calada nem abre a janela
+    let e = d
+        .no_a
+        .gerente
+        .iniciar_pareamento(PapelDispositivo::Companion, vec!["atelier".into(), "bancada-fantasma".into()])
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("'bancada-fantasma' não encontrada"), "{e}");
+    let e = d
+        .no_a
+        .gerente
+        .iniciar_pareamento(PapelDispositivo::Companion, vec![format!("bancada:{}", Uuid::new_v4())])
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("não encontrada"), "{e}");
+
+    // nome ambíguo pede o ID; bancada local ainda fora da rede é recusada com aviso claro
+    let (extra, _) = criar_bancada_com_item(d.no_a.tmp.path(), "ATELIER", "atelier-dois");
+    d.no_a.cfg.write().unwrap().bancadas.push(extra);
+    let e = d
+        .no_a
+        .gerente
+        .iniciar_pareamento(PapelDispositivo::Companion, vec!["atelier".into(), "Atelier".into()])
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("2 bancadas") && e.to_string().contains("informe o ID"), "{e}");
+    let e = d
+        .no_a
+        .gerente
+        .iniciar_pareamento(PapelDispositivo::Companion, vec!["ATELIER".into()])
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("não está compartilhada"), "{e}");
+
+    // UUID puro + `bancada:<uuid>` + caminho da pasta, com repetição (deduplicada)
+    let dados = d
+        .no_a
+        .gerente
+        .iniciar_pareamento(
+            PapelDispositivo::Companion,
+            vec![d.bid_a.clone(), format!("bancada:{}", d.bid_b), d.banc_a.caminho.clone(), d.bid_a.clone()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(dados.bancadas_autorizadas, vec![d.bid_a.clone(), d.bid_b.clone()]);
+    d.no_a.gerente.cancelar_pareamento();
+    parear_companion(&mut d.no_a, &d.no_c, vec![d.bid_a.clone(), format!("bancada:{}", d.bid_b)], "Android").await;
+
+    let mut cli = d.abrir_cli().await;
+    let r = hello(&mut cli).await;
+    assert_eq!(autorizadas_do_hello(&r), ordenadas(vec![d.bid_a.clone(), d.bid_b.clone()]), "{r}");
+
+    d.no_a.gerente.pausar_rede().await.unwrap();
+    d.no_c.gerente.pausar_rede().await.unwrap();
+}
+
+#[tokio::test]
+async fn e2e_15_atualizar_bancadas_libera_e_revoga_na_hora_sem_novo_pareamento() {
+    let mut d = montar_duo("e15").await;
+    let uuid_conv = d.nova_conversa("Conversa do atelier");
+    // celular pareado "sem nenhuma bancada" (o caso do Paulo: lista legada que nunca bateu com UUID)
+    parear_companion(&mut d.no_a, &d.no_c, vec![], "Android Companion").await;
+    let (comp_id, comp_x25519, ui) = d.companion();
+    assert!(ui.is_empty());
+
+    let mut cli = d.abrir_cli().await;
+    let r = hello(&mut cli).await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    assert!(autorizadas_do_hello(&r).is_empty(), "{r}");
+    let l = listar_conversas(&mut cli, &d.bid_a).await;
+    assert_eq!(l["ok"], json!(false), "sem bancada liberada nada lista: {l}");
+
+    // entradas inválidas não gravam nada (nem parcialmente)
+    for ruim in [vec!["atelier".to_string(), "fantasma".to_string()], vec!["bancada:zzz".to_string()]] {
+        let e = d.no_a.gerente.atualizar_bancadas_companion(&comp_id, ruim).await.unwrap_err();
+        assert!(e.to_string().contains("não encontrada"), "{e}");
+    }
+    assert!(d.companion().2.is_empty());
+
+    // ADICIONAR por nome: vale já na mesma conexão (hello e conversa_listar), sem derrubar nada
+    let r = d.no_a.gerente.atualizar_bancadas_companion(&comp_id, vec!["atelier".into()]).await.unwrap();
+    assert_eq!(r, vec![d.bid_a.clone()]);
+    let h = hello(&mut cli).await;
+    assert_eq!(autorizadas_do_hello(&h), vec![d.bid_a.clone()], "{h}");
+    let l = listar_conversas(&mut cli, &d.bid_a).await;
+    assert_eq!(l["ok"], json!(true), "{l}");
+    assert_eq!(l["conversas"][0]["conversa_uuid"], json!(uuid_conv));
+    assert_eq!(d.companion().2, vec![d.bid_a.clone()]);
+
+    // idempotente: mesma lista não muda nada
+    let seq_antes = CatalogoDono::abrir(&d.no_a.gerente.caminho_catalogo())
+        .unwrap()
+        .reconstruir_estado_atual()
+        .unwrap()
+        .cabeca_log
+        .seq;
+    let r = d.no_a.gerente.atualizar_bancadas_companion(&comp_id, vec![d.bid_a.clone()]).await.unwrap();
+    assert_eq!(r, vec![d.bid_a.clone()]);
+    let seq_depois = CatalogoDono::abrir(&d.no_a.gerente.caminho_catalogo())
+        .unwrap()
+        .reconstruir_estado_atual()
+        .unwrap()
+        .cabeca_log
+        .seq;
+    assert_eq!(seq_antes, seq_depois, "lista idêntica não pode gerar evento no log");
+
+    // acrescentar a segunda (UUID) mantendo a primeira
+    let r = d
+        .no_a
+        .gerente
+        .atualizar_bancadas_companion(&comp_id, vec![d.bid_a.clone(), format!("bancada:{}", d.bid_b)])
+        .await
+        .unwrap();
+    assert_eq!(r, ordenadas(vec![d.bid_a.clone(), d.bid_b.clone()]));
+    let h = hello(&mut cli).await;
+    assert_eq!(autorizadas_do_hello(&h), ordenadas(vec![d.bid_a.clone(), d.bid_b.clone()]));
+
+    // REMOVER a primeira: acesso some na hora e a conexão aberta do celular é derrubada
+    let r = d.no_a.gerente.atualizar_bancadas_companion(&comp_id, vec![d.bid_b.clone()]).await.unwrap();
+    assert_eq!(r, vec![d.bid_b.clone()]);
+    assert!(cli.proximo(Duration::from_secs(5)).await.is_none(), "conexão do celular deveria ter caído");
+    let mut cli2 = d.abrir_cli().await;
+    let h = hello(&mut cli2).await;
+    assert_eq!(autorizadas_do_hello(&h), vec![d.bid_b.clone()], "{h}");
+    let l = listar_conversas(&mut cli2, &d.bid_a).await;
+    assert_eq!(l["ok"], json!(false), "bancada removida não lista mais: {l}");
+    assert_eq!(d.companion().2, vec![d.bid_b.clone()]);
+
+    // esvaziar tudo e liberar de novo a mesma bancada removida
+    let r = d.no_a.gerente.atualizar_bancadas_companion(&comp_id, vec![]).await.unwrap();
+    assert!(r.is_empty());
+    let r = d.no_a.gerente.atualizar_bancadas_companion(&comp_id, vec!["atelier".into()]).await.unwrap();
+    assert_eq!(r, vec![d.bid_a.clone()]);
+
+    // fronteira de chaves: o celular só tem K_rede, K_catalogo e K_bancada — nunca K_cofre_sync nem K_canal
+    let cat = CatalogoDono::abrir(&d.no_a.gerente.caminho_catalogo()).unwrap();
+    let envs = cat.listar_envelopes_para_destinatario(&comp_x25519).unwrap();
+    assert!(!envs.is_empty());
+    for e in &envs {
+        assert!(
+            matches!(e.tipo_chave, TipoChave::Rede | TipoChave::Catalogo | TipoChave::Bancada),
+            "envelope proibido para Companion: {:?} {}",
+            e.tipo_chave,
+            e.escopo_id
+        );
+    }
+    let anel_c = d.no_c.chaveiro.carregar_anel(&d.dono_id).unwrap().unwrap();
+    assert!(anel_c.k_cofre_sync.is_empty() && anel_c.k_canal.is_empty(), "Companion nunca recebe K_cofre_sync/K_canal");
+
+    d.no_a.gerente.pausar_rede().await.unwrap();
+    d.no_c.gerente.pausar_rede().await.unwrap();
+}
+
+#[tokio::test]
+async fn e2e_16_atualizar_bancadas_recusa_computador_revogado_e_quem_nao_e_admin() {
+    let mut d = montar_duo("e16").await;
+    parear_companion(&mut d.no_a, &d.no_c, vec![d.bid_a.clone()], "Android Companion").await;
+    let (comp_id, _, _) = d.companion();
+
+    // Computador (par) nunca recebe bancadas por aqui
+    let e = d.no_a.gerente.atualizar_bancadas_companion(&d.dev_a.device_id, vec![d.bid_a.clone()]).await.unwrap_err();
+    assert!(e.to_string().contains("não é um celular"), "{e}");
+    // dispositivo inexistente
+    assert!(d.no_a.gerente.atualizar_bancadas_companion("nao-existe", vec![]).await.is_err());
+    // o próprio celular não é admin: não pode se auto-liberar bancadas
+    assert!(d.no_c.gerente.atualizar_bancadas_companion(&comp_id, vec![d.bid_b.clone()]).await.is_err());
+    assert_eq!(d.companion().2, vec![d.bid_a.clone()], "nada pode ter mudado");
+
+    // revogado: recusa
+    d.no_a.gerente.revogar_dispositivo(&comp_id, Some("teste".into())).await.unwrap();
+    let e = d.no_a.gerente.atualizar_bancadas_companion(&comp_id, vec![d.bid_b.clone()]).await.unwrap_err();
+    assert!(e.to_string().contains("não está ativo"), "{e}");
+    let est = d.no_a.gerente.estado_atual().unwrap();
+    let revogado = est.dispositivos.iter().find(|x| x.registro.device_id == comp_id).unwrap();
+    assert!(revogado.bancadas_autorizadas.is_empty(), "revogado não expõe bancadas na UI");
+
+    d.no_a.gerente.pausar_rede().await.unwrap();
+    d.no_c.gerente.pausar_rede().await.unwrap();
 }

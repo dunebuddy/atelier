@@ -768,7 +768,7 @@ impl ChaveiroNativo {
             Err(e) => {
                 let erro = erro_chaveiro_so(&e);
                 if let ErroRede::ChaveiroIndisponivel(msg) = &erro {
-                    self.inner.disjuntor.registrar_falha(msg.clone());
+                    self.inner.disjuntor.registrar_falha_de(&e, msg.clone());
                 }
                 self.marcar_diagnostico_ok(false);
                 Err(erro)

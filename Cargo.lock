@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "atelier"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "atelier-core",
  "gtk",
@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "atelier-core"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "atelier-rede-protocolo",
  "axum",
@@ -401,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "atelier-mcp"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "atelier-core",
  "rusqlite",

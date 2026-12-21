@@ -2407,6 +2407,11 @@ mod testes {
         assert_eq!(fila.len(), 1);
         assert_eq!(fila[0]["retorno"]["de"], "atelier");
         assert_eq!(fila[0]["retorno"]["tipo"], "aviso");
+        let curto = fila[0]["retorno"]["texto"].as_str().unwrap();
+        assert!(!curto.contains('\n') && curto.chars().count() <= 120 && curto.contains("CI"), "{curto}");
+        assert_eq!(fila[0]["retorno"]["nivel"], "info");
+        let prompt = fila[0]["texto"].as_str().unwrap_or_default();
+        assert!(prompt.contains('\n') && prompt.contains("resumo"), "o agente recebe o relatório completo: {prompt}");
     }
 
     #[test]

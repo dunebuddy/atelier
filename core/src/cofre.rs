@@ -16,7 +16,7 @@
 //! que o gerou (código). O valor só sai por `valor()`: listar nunca traz o valor e nenhuma mensagem de erro inclui
 //! o valor de um segredo.
 
-use crate::chaveiro_so::Disjuntor;
+use crate::chaveiro_so::{Disjuntor, ErroSo, MSG_TRANCADO};
 #[cfg(not(test))]
 use crate::chaveiro_so::{ChaveiroSo, ChaveiroSoGlobal};
 use crate::db::{Erro, Res};
@@ -461,6 +461,16 @@ static DISJUNTOR_COFRE: LazyLock<Disjuntor> = LazyLock::new(Disjuntor::novo);
 #[cfg(not(test))]
 static VOO_UNICO_COFRE: Mutex<()> = Mutex::new(());
 
+/// Abre/escala o disjuntor: chaveiro só trancado (`MSG_TRANCADO` na mensagem) fica com teto de 60s; qualquer
+/// outra falha segue 30s → 60s → 120s → 300s.
+fn registrar_falha_chaveiro(disjuntor: &Disjuntor, msg: String) {
+    if msg.contains(MSG_TRANCADO) {
+        disjuntor.registrar_falha_de(&ErroSo::Trancado, msg);
+    } else {
+        disjuntor.registrar_falha(msg);
+    }
+}
+
 /// Libera o cache negativo do chaveiro do cofre (ação explícita do usuário: "tentar de novo").
 pub fn liberar_disjuntor_chaveiro() {
     #[cfg(not(test))]
@@ -520,7 +530,7 @@ fn resolver_chave_protegida(
         Err(e) => {
             let msg = e.to_string();
             if msg.contains(MSG_CHAVEIRO_INDISPONIVEL) {
-                disjuntor.registrar_falha(msg);
+                registrar_falha_chaveiro(disjuntor, msg);
             }
             Err(e)
         }
@@ -657,7 +667,7 @@ fn guardar_chave(bancada: &str, k: &ChaveEmRam) -> Res<()> {
             Ok(()) => DISJUNTOR_COFRE.registrar_sucesso(),
             Err(e) => {
                 let msg = format!("{MSG_CHAVEIRO_INDISPONIVEL} ({e})");
-                DISJUNTOR_COFRE.registrar_falha(msg.clone());
+                registrar_falha_chaveiro(&DISJUNTOR_COFRE, msg.clone());
                 return Err(erro(msg));
             }
         }
@@ -3045,6 +3055,26 @@ mod testes {
         );
         assert_eq!(backend.chamadas(), 2);
         let _ = std::fs::remove_dir_all(&pasta);
+    }
+
+    #[test]
+    fn cofre_chaveiro_trancado_tem_teto_de_60s_e_falha_grave_vai_a_300s() {
+        let tranc = format!("{MSG_CHAVEIRO_INDISPONIVEL} ({MSG_TRANCADO})");
+        let d = Disjuntor::novo();
+        for _ in 0..4 {
+            registrar_falha_chaveiro(&d, tranc.clone());
+            assert!(d.restante().unwrap().as_secs() <= 60, "trancado nunca passa de 60s");
+            d.resetar_janela_para_teste();
+        }
+        let d = Disjuntor::novo();
+        let grave = format!("{MSG_CHAVEIRO_INDISPONIVEL} (timeout)");
+        for _ in 0..4 {
+            registrar_falha_chaveiro(&d, grave.clone());
+            d.resetar_janela_para_teste();
+        }
+        registrar_falha_chaveiro(&d, grave);
+        let r = d.restante().unwrap().as_secs();
+        assert!((298..=300).contains(&r), "falha grave segue até 300s, veio {r}s");
     }
 
     #[test]

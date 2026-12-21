@@ -791,7 +791,11 @@ impl Ator {
             &resumo,
         );
         // `de: atelier`: com o orquestrador ocupado, o aviso entra na fila como do atelier, não como mensagem do Paulo.
-        let aviso = json!({ "tipo": "aviso", "nivel": "aviso", "texto": msg, "de": "atelier" });
+        // No fio do Paulo vai só uma frase curta; o relatório completo (msg) é para o agente.
+        let curto = if fim == "ok" { format!("{o_que} — concluído (ok).") } else { format!("{o_que} — falhou.") };
+        let curto: String = curto.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
+        let nivel = if fim == "ok" { "info" } else { "aviso" };
+        let aviso = json!({ "tipo": "aviso", "nivel": nivel, "texto": curto, "de": "atelier" });
         self.enviar(msg, vec![], true, Some(aviso)).await;
     }
 

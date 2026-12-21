@@ -1986,7 +1986,17 @@ async fn cofre_listar(State(b): State<Banco>, Query(q): Query<std::collections::
     Ok(Json(json!(l)))
 }
 
-async fn cofre_criar(State(b): State<Banco>, Json(d): Json<Value>) -> R {
+/// Ação humana explícita na tela (revelar, criar, trocar valor, apagar): se o Paulo já destrancou o chaveiro do
+/// sistema, a tentativa roda na hora, sem esperar o backoff do disjuntor. **Nunca** chamar de rota de polling
+/// (listar/ler são recarregados no foco da janela e a cada `cofre-mudou`) nem de chamadas vindas do agente.
+fn destravar_cofre_por_acao_humana(headers: &axum::http::HeaderMap) {
+    if so_da_tela(headers).is_ok() {
+        crate::cofre::liberar_disjuntor_chaveiro();
+    }
+}
+
+async fn cofre_criar(State(b): State<Banco>, headers: axum::http::HeaderMap, Json(d): Json<Value>) -> R {
+    destravar_cofre_por_acao_humana(&headers);
     let banc = pasta_da_bancada(&b)?;
     let banc_sync = banc.clone();
     let t = |k: &str| d.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -2045,6 +2055,7 @@ async fn cofre_ler(State(b): State<Banco>, Path(referencia): Path<String>) -> R 
 
 async fn cofre_valor(State(b): State<Banco>, headers: axum::http::HeaderMap, Path(referencia): Path<String>) -> R {
     so_da_tela(&headers)?;
+    destravar_cofre_por_acao_humana(&headers);
     let banc = pasta_da_bancada(&b)?;
     let v = tokio::task::spawn_blocking(move || crate::cofre::valor_ref(&banc, &referencia)).await.map_err(falhou_tarefa)??;
     Ok(Json(json!({ "valor": v })))
@@ -2055,6 +2066,7 @@ async fn cofre_mudar(State(b): State<Banco>, headers: axum::http::HeaderMap, Pat
     let trocou_valor = d.get("valor").is_some();
     if trocou_valor {
         so_da_tela(&headers)?;
+        destravar_cofre_por_acao_humana(&headers);
     }
     let banc = pasta_da_bancada(&b)?;
     let banc_sync = banc.clone();
@@ -2074,6 +2086,7 @@ async fn cofre_mudar(State(b): State<Banco>, headers: axum::http::HeaderMap, Pat
 
 async fn cofre_apagar(State(b): State<Banco>, headers: axum::http::HeaderMap, Path(referencia): Path<String>) -> R {
     so_da_tela(&headers)?;
+    destravar_cofre_por_acao_humana(&headers);
     let banc = pasta_da_bancada(&b)?;
     let banc_sync = banc.clone();
     let (b2, ref2) = (banc.clone(), referencia.clone());

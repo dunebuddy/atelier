@@ -283,7 +283,7 @@
 .cv-passos-cab:hover { color: var(--texto); }
 .cv-passos-cab .cv-fraco { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 420px; }
 
-.cv-aviso { align-self: center; font-size: 12px; color: var(--texto-3); padding: 3px 10px; border-radius: 99px; background: var(--hover); white-space: pre-wrap; overflow-wrap: anywhere; max-width: 90%; }
+.cv-aviso { align-self: center; font-size: 12px; color: var(--texto-3); padding: 4px 12px; border-radius: 12px; background: var(--hover); white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; line-height: 1.45; text-align: center; max-width: 90%; }
 .cv-bloco .cv-aviso { align-self: flex-start; margin-left: 29px; border-radius: 8px; }
 .cv-aviso.erro { color: var(--t-red); background: color-mix(in srgb, var(--t-red) 10%, transparent); }
 .cv-aviso.aviso { color: var(--t-yellow); background: color-mix(in srgb, var(--t-yellow) 12%, transparent); }

@@ -680,6 +680,13 @@ export const api = {
     reqRedeMutante<EstadoRedeUi>("POST", "/rede/bancadas/ocultar", { bancada_id, oculta }),
   redeRevogarDispositivo: (id: string, motivo?: string) =>
     reqRedeMutante<ResultadoRevogarDispositivo>("POST", `/rede/dispositivos/${encodeURIComponent(id)}/revogar`, motivo !== undefined ? { motivo } : {}),
+  /** Troca as bancadas liberadas a um Companion já pareado (aceita UUID, nome ou caminho; o núcleo devolve os UUIDs). */
+  atualizarBancadasCompanion: (deviceId: string, bancadasAutorizadas: string[]) =>
+    reqRedeMutante<{ ok: boolean; bancadas_autorizadas: string[] }>(
+      "POST",
+      `/rede/dispositivos/${encodeURIComponent(deviceId)}/bancadas`,
+      { bancadas_autorizadas: bancadasAutorizadas },
+    ),
   redePreChecarAssumir: (conversaId: number) =>
     reqRedeMutante<PreChecagemAssumirUi>("POST", `/rede/conversas/${conversaId}/pre-checar-assumir`),
   redeAssumirConversa: (conversaId: number, dados?: { cwd_local?: string; forcar_parar?: boolean; forcar_offline?: boolean }) =>
@@ -989,6 +996,8 @@ export interface DispositivoRedeUi {
   vigencia_valida: boolean;
   online: boolean;
   rota: string | null;
+  /** `bancada_id` (UUID) liberados a um Companion ativo; ausente/vazio nos demais. */
+  bancadas_autorizadas?: string[];
 }
 
 export interface PendenteAprovacaoUi {

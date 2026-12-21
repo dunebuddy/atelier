@@ -310,6 +310,9 @@ impl ChaveiroSo for ChaveiroSoGlobal {
 
 // ---------- disjuntor (cache negativo com backoff) ----------
 
+/// Teto do backoff quando o chaveiro está só trancado (`ErroSo::Trancado`).
+pub const TETO_TRANCADO: Duration = Duration::from_secs(60);
+
 #[derive(Default)]
 struct EstadoDisjuntor {
     falhas: u32,
@@ -363,8 +366,22 @@ impl Disjuntor {
             .filter(|d| !d.is_zero())
     }
 
-    /// Registra uma falha. Falhas dentro de uma janela já aberta não escalam o backoff.
+    /// Registra uma falha grave (transporte/daemon): 30s → 60s → 120s → 300s. Falhas dentro de uma janela já
+    /// aberta não escalam o backoff.
     pub fn registrar_falha(&self, mensagem: String) {
+        self.registrar_falha_com_teto(mensagem, None);
+    }
+
+    /// Falha do chaveiro, escolhendo o teto pelo erro: `Trancado` não passa de 60s (30s → 60s → 60s), porque a
+    /// sondagem é barata (uma conexão D-Bus reaproveitada, sem prompt) e o Warp/Cofre se recuperam em até 1 minuto
+    /// depois que o Paulo destranca. Os demais erros seguem a escada inteira.
+    pub fn registrar_falha_de(&self, erro: &ErroSo, mensagem: String) {
+        let teto = matches!(erro, ErroSo::Trancado).then_some(TETO_TRANCADO);
+        self.registrar_falha_com_teto(mensagem, teto);
+    }
+
+    /// Como `registrar_falha`, com um teto opcional para o degrau.
+    pub fn registrar_falha_com_teto(&self, mensagem: String, teto: Option<Duration>) {
         let mut g = self.estado();
         let agora = Instant::now();
         if g.aberto_ate.is_some_and(|ate| agora < ate) {
@@ -373,8 +390,18 @@ impl Disjuntor {
         }
         g.falhas = g.falhas.saturating_add(1);
         let indice = (g.falhas as usize - 1).min(self.passos.len() - 1);
-        g.aberto_ate = Some(agora + self.passos[indice]);
+        let mut espera = self.passos[indice];
+        if let Some(t) = teto {
+            espera = espera.min(t);
+        }
+        g.aberto_ate = Some(agora + espera);
         g.erro = Some(mensagem);
+    }
+
+    /// Só para testes de outros módulos: expira a janela aberta sem zerar a contagem de falhas.
+    #[cfg(test)]
+    pub(crate) fn resetar_janela_para_teste(&self) {
+        self.estado().aberto_ate = Some(Instant::now() - Duration::from_millis(1));
     }
 
     /// O chaveiro respondeu: fecha o disjuntor e zera o backoff.
@@ -990,6 +1017,49 @@ mod testes {
         assert!(d.bloqueio().is_none());
         d.registrar_falha("y".into());
         assert!(d.restante().unwrap().as_secs() <= 30, "depois do reset volta ao primeiro degrau");
+    }
+
+    #[test]
+    fn disjuntor_erros_comuns_escalam_ate_300s() {
+        let d = Disjuntor::novo();
+        let comuns = [
+            ErroSo::Indisponivel("bus".into()),
+            ErroSo::Ocupado,
+            ErroSo::Indisponivel("timeout".into()),
+            ErroSo::Indisponivel("falha".into()),
+            ErroSo::Ocupado,
+        ];
+        for (e, s) in comuns.iter().zip([30u64, 60, 120, 300, 300]) {
+            d.registrar_falha_de(e, "x".into());
+            let r = d.restante().expect("aberto").as_secs();
+            assert!(r <= s && r + 2 >= s, "esperava ~{s}s, veio {r}s");
+            d.estado().aberto_ate = Some(Instant::now() - Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn disjuntor_trancado_nunca_passa_de_60s_e_reseta_no_sucesso() {
+        let d = Disjuntor::novo();
+        for s in [30u64, 60, 60, 60] {
+            d.registrar_falha_de(&ErroSo::Trancado, MSG_TRANCADO.into());
+            let r = d.restante().expect("aberto").as_secs();
+            assert!(r <= s && r + 2 >= s, "esperava ~{s}s, veio {r}s");
+            d.estado().aberto_ate = Some(Instant::now() - Duration::from_millis(1));
+        }
+        // sucesso zera: volta ao primeiro degrau
+        d.registrar_falha_de(&ErroSo::Trancado, MSG_TRANCADO.into());
+        d.registrar_sucesso();
+        assert!(d.bloqueio().is_none());
+        d.registrar_falha_de(&ErroSo::Trancado, MSG_TRANCADO.into());
+        assert!(d.restante().unwrap().as_secs() <= 30);
+        // depois de falhas graves já escaladas, Trancado respeita o teto de 60s
+        let d = Disjuntor::novo();
+        for _ in 0..3 {
+            d.registrar_falha("grave".into());
+            d.estado().aberto_ate = Some(Instant::now() - Duration::from_millis(1));
+        }
+        d.registrar_falha_de(&ErroSo::Trancado, MSG_TRANCADO.into());
+        assert!(d.restante().unwrap().as_secs() <= 60);
     }
 
     #[test]

@@ -219,6 +219,10 @@ export function SecaoRede({
   const [configurandoPareamento, setConfigurandoPareamento] = useState(false);
   const [papelPareamento, setPapelPareamento] = useState<PapelDispositivo>("par");
   const [bancadasAutorizadas, setBancadasAutorizadas] = useState<string[]>([]);
+  // Editor inline das bancadas de um Companion já pareado (um card aberto por vez).
+  const [editandoBancadasId, setEditandoBancadasId] = useState<string | null>(null);
+  const [bancadasEdicao, setBancadasEdicao] = useState<string[]>([]);
+  const [salvandoBancadasId, setSalvandoBancadasId] = useState<string | null>(null);
   const [pareamentoSessao, setPareamentoSessao] = useState<ResultadoIniciarPareamento | null>(null);
   const [aprovacaoLocal, setAprovacaoLocal] = useState<PendenteAprovacaoUi | null>(null);
   const [sasClienteLocal, setSasClienteLocal] = useState<SasClientePendenteUi | null>(null);
@@ -484,6 +488,25 @@ export function SecaoRede({
       return a.nome.localeCompare(b.nome, "pt-BR");
     });
   }, [estado]);
+
+  // Bancadas que podem ser liberadas a um celular: só as da Rede Pessoal, com o `bancada_id` (UUID)
+  // canônico. As ainda locais (`local:<caminho>`) não têm chave na rede e não entram aqui.
+  const bancadasParaCompanion = useMemo(() => {
+    if (!estado) return [];
+    return estado.bancadas_rede
+      .filter((b) => b.na_rede && !b.bancada_id.startsWith("local:"))
+      .map((b) => ({ id: b.bancada_id, nome: b.nome }));
+  }, [estado]);
+
+  const rotuloBancadaCompanion = useCallback(
+    (id: string) => {
+      const achada = bancadasParaCompanion.find((b) => b.id === id);
+      if (!achada) return `bancada desconhecida (${id.slice(0, 8)})`;
+      const homonimas = bancadasParaCompanion.filter((b) => b.nome === achada.nome).length > 1;
+      return homonimas ? `${achada.nome} (${id.slice(0, 8)})` : achada.nome;
+    },
+    [bancadasParaCompanion],
+  );
 
   const transporteMudou = useMemo(() => {
     if (!estado) return false;
@@ -841,6 +864,29 @@ export function SecaoRede({
       falhou(err);
     } finally {
       setRevogandoId(null);
+    }
+  };
+
+  const abrirEditorBancadas = (d: DispositivoRedeUi) => {
+    if (editandoBancadasId === d.device_id) {
+      setEditandoBancadasId(null);
+      return;
+    }
+    setBancadasEdicao(d.bancadas_autorizadas ?? []);
+    setEditandoBancadasId(d.device_id);
+  };
+
+  const salvarBancadasCompanion = async (d: DispositivoRedeUi) => {
+    setSalvandoBancadasId(d.device_id);
+    try {
+      await api.atualizarBancadasCompanion(d.device_id, bancadasEdicao);
+      avisar(`Bancadas do celular “${d.nome}” atualizadas.`);
+      setEditandoBancadasId(null);
+      await carregar(true, { forcar: true });
+    } catch (err) {
+      falhou(err);
+    } finally {
+      setSalvandoBancadasId(null);
     }
   };
 
@@ -1819,27 +1865,35 @@ export function SecaoRede({
                 ))}
               </div>
 
-              {papelPareamento === "companion" && bancadasLocais.length > 0 && (
+              {papelPareamento === "companion" && (
                 <div className="rede-campo">
-                  <span>Bancadas autorizadas para este Companion</span>
-                  <div className="rede-bancadas-lista">
-                    {bancadasLocais.map((b) => {
-                      const marcada = bancadasAutorizadas.includes(b.nome);
-                      return (
-                        <label
-                          key={b.caminho}
-                          className={`rede-bancada-chip${marcada ? " marcada" : ""}`}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={marcada}
-                            onChange={() => alternarLista(b.nome, bancadasAutorizadas, setBancadasAutorizadas)}
-                          />
-                          {b.nome}
-                        </label>
-                      );
-                    })}
-                  </div>
+                  <span>Bancadas liberadas para o celular</span>
+                  {bancadasParaCompanion.length > 0 ? (
+                    <div className="rede-bancadas-lista">
+                      {bancadasParaCompanion.map((b) => {
+                        const marcada = bancadasAutorizadas.includes(b.id);
+                        return (
+                          <label
+                            key={b.id}
+                            title={b.id}
+                            className={`rede-bancada-chip${marcada ? " marcada" : ""}`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={marcada}
+                              onChange={() => alternarLista(b.id, bancadasAutorizadas, setBancadasAutorizadas)}
+                            />
+                            {rotuloBancadaCompanion(b.id)}
+                          </label>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p className="dica" style={{ margin: 0 }}>
+                      Nenhuma bancada está compartilhada na Rede Pessoal ainda. Você pode parear assim e liberar as
+                      bancadas depois, no card do celular em Dispositivos.
+                    </p>
+                  )}
                 </div>
               )}
 
@@ -2291,6 +2345,7 @@ export function SecaoRede({
               const ehLocal = d.device_id === estado.device_id;
               const statusInfo = infoStatusDispositivo(d.status);
               const podeRevogar = localEhAdmin && !ehLocal && (d.status === "ativo" || d.status === "suspenso");
+              const podeEditarBancadas = localEhAdmin && d.papel === "companion" && d.status === "ativo";
               return (
                 <div
                   key={d.device_id}
@@ -2328,7 +2383,80 @@ export function SecaoRede({
                       </span>
                       {d.capacidades.includes("admin") && <span>· admin</span>}
                     </div>
+                    {d.papel === "companion" && d.status === "ativo" && (
+                      <div className="rede-disp-meta">
+                        {(d.bancadas_autorizadas ?? []).length > 0 ? (
+                          <span>
+                            Bancadas liberadas:{" "}
+                            {(d.bancadas_autorizadas ?? []).map((id) => rotuloBancadaCompanion(id)).join(", ")}
+                          </span>
+                        ) : (
+                          <span style={{ color: "var(--t-yellow)" }}>Nenhuma bancada liberada</span>
+                        )}
+                      </div>
+                    )}
+                    {editandoBancadasId === d.device_id && (
+                      <div className="rede-campo">
+                        {bancadasParaCompanion.length > 0 || bancadasEdicao.length > 0 ? (
+                          <div className="rede-bancadas-lista">
+                            {[
+                              ...bancadasParaCompanion.map((b) => b.id),
+                              ...bancadasEdicao.filter((id) => !bancadasParaCompanion.some((b) => b.id === id)),
+                            ].map((id) => {
+                              const marcada = bancadasEdicao.includes(id);
+                              return (
+                                <label
+                                  key={id}
+                                  title={id}
+                                  className={`rede-bancada-chip${marcada ? " marcada" : ""}`}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={marcada}
+                                    disabled={salvandoBancadasId === d.device_id}
+                                    onChange={() => alternarLista(id, bancadasEdicao, setBancadasEdicao)}
+                                  />
+                                  {rotuloBancadaCompanion(id)}
+                                </label>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <p className="dica" style={{ margin: 0 }}>
+                            Nenhuma bancada está compartilhada na Rede Pessoal para liberar.
+                          </p>
+                        )}
+                        <div className="rede-acoes">
+                          <button
+                            type="button"
+                            className="btn primario"
+                            disabled={salvandoBancadasId === d.device_id}
+                            onClick={() => salvarBancadasCompanion(d)}
+                          >
+                            {salvandoBancadasId === d.device_id ? "Salvando…" : "Salvar"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={salvandoBancadasId === d.device_id}
+                            onClick={() => setEditandoBancadasId(null)}
+                          >
+                            Cancelar
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
+                  {podeEditarBancadas && (
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={salvandoBancadasId === d.device_id}
+                      onClick={() => abrirEditorBancadas(d)}
+                    >
+                      <Smartphone size={14} /> Bancadas
+                    </button>
+                  )}
                   {podeRevogar && (
                     <button
                       type="button"

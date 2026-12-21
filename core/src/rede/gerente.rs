@@ -289,6 +289,10 @@ pub struct DispositivoUi {
     pub vigencia_valida: bool,
     pub online: bool,
     pub rota: Option<String>,
+    /// `bancada_id` canônicos (UUID) que este `Companion` ativo está autorizado a ver (derivados dos
+    /// envelopes `K_bancada` vigentes no log). Vazio para qualquer outro papel/estado.
+    #[serde(default)]
+    pub bancadas_autorizadas: Vec<String>,
 }
 
 /// Pedido de aprovação humana pendente no dispositivo confiável (PAKE ou QR).
@@ -2513,6 +2517,16 @@ impl RedeGerente {
             };
             let rota = online_map.get(&pk).cloned();
             let online = rota.is_some();
+            let bancadas_autorizadas = match estado_conf {
+                Some(ec)
+                    if reg.papel == PapelDispositivo::Companion
+                        && reg.status == EstadoDispositivo::Ativo
+                        && !ec.revogados.contains(&pk) =>
+                {
+                    bancadas_autorizadas_para_par(cat, ec, &reg).unwrap_or_default()
+                }
+                _ => Vec::new(),
+            };
 
             if let Some(lista_cfg) = enderecos_pares_cfg.get(&reg.device_id) {
                 let mut mesclados: Vec<String> = Vec::new();
@@ -2537,6 +2551,7 @@ impl RedeGerente {
                 vigencia_valida,
                 online,
                 rota,
+                bancadas_autorizadas,
             });
         }
 
@@ -3266,12 +3281,11 @@ impl RedeGerente {
             sessoes.retain(|_, s| s.lado != "servidor");
         }
 
+        // Só o `Companion` leva bancadas. Nome, caminho, `bancada:<uuid>` ou UUID são resolvidos para o
+        // `bancada_id` canônico (a comparação de permissão é sempre contra o UUID) e qualquer item que
+        // não bata em nenhuma bancada conhecida aborta o pareamento — nunca vira lista vazia calada.
         let bancadas_limpas: Vec<String> = if papel_autorizado == PapelDispositivo::Companion {
-            bancadas_autorizadas
-                .into_iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
+            self.resolver_bancadas_no_catalogo(&bancadas_autorizadas)?
         } else {
             Vec::new()
         };
@@ -3320,6 +3334,230 @@ impl RedeGerente {
             papel_autorizado,
             bancadas_autorizadas: bancadas_limpas,
         })
+    }
+
+    /// Reúne as bancadas conhecidas (catálogo da rede ∪ configuração local) para resolver pedidos
+    /// de liberação a um `Companion`. `compartilhada` só é verdadeira com entrada no catálogo **e**
+    /// `K_bancada` no anel: sem isso o celular nunca receberia a chave e ficaria sem a bancada.
+    fn coletar_bancadas_candidatas(
+        &self,
+        cat: &CatalogoDono,
+        anel: &AnelChavesRede,
+    ) -> ResRede<Vec<BancadaCandidata>> {
+        let mut mapa: BTreeMap<String, BancadaCandidata> = BTreeMap::new();
+        let mut no_catalogo: BTreeSet<String> = BTreeSet::new();
+        for b in cat.listar_bancadas()? {
+            no_catalogo.insert(b.bancada_id.clone());
+            let c = mapa
+                .entry(b.bancada_id.clone())
+                .or_insert_with(|| BancadaCandidata {
+                    bancada_id: b.bancada_id.clone(),
+                    nomes: Vec::new(),
+                    caminho: None,
+                    compartilhada: false,
+                });
+            if !b.nome.trim().is_empty() && !c.nomes.contains(&b.nome) {
+                c.nomes.push(b.nome);
+            }
+        }
+        let locais = {
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            cfg.bancadas.clone()
+        };
+        for b in locais {
+            let Some(id) = ler_bancada_id_existente(&b.caminho) else {
+                continue;
+            };
+            let c = mapa.entry(id.clone()).or_insert_with(|| BancadaCandidata {
+                bancada_id: id,
+                nomes: Vec::new(),
+                caminho: None,
+                compartilhada: false,
+            });
+            if !b.nome.trim().is_empty() && !c.nomes.contains(&b.nome) {
+                c.nomes.push(b.nome);
+            }
+            c.caminho = Some(b.caminho);
+        }
+        Ok(mapa
+            .into_values()
+            .map(|mut c| {
+                c.compartilhada =
+                    no_catalogo.contains(&c.bancada_id) && anel.k_bancada.contains_key(&c.bancada_id);
+                c
+            })
+            .collect())
+    }
+
+    /// Resolve `pedidas` (UUID, `bancada:<uuid>`, nome ou caminho) para `bancada_id` canônicos usando
+    /// o catálogo e o anel locais. Ver [`resolver_bancadas_autorizadas`].
+    fn resolver_bancadas_no_catalogo(&self, pedidas: &[String]) -> ResRede<Vec<String>> {
+        if pedidas.iter().all(|p| p.trim().is_empty()) {
+            return Ok(Vec::new());
+        }
+        let cat = CatalogoDono::abrir(&self.caminho_catalogo())?;
+        let identidade = cat
+            .obter_identidade()?
+            .ok_or_else(|| ErroRede::Invalido("Rede Pessoal não inicializada neste dispositivo".into()))?;
+        let anel = self
+            .chaveiro
+            .carregar_anel(&identidade.dono_id)?
+            .ok_or_else(|| ErroRede::ChaveiroIndisponivel("anel de chaves ausente no chaveiro".into()))?;
+        let candidatas = self.coletar_bancadas_candidatas(&cat, &anel)?;
+        resolver_bancadas_autorizadas(pedidas, &candidatas)
+    }
+
+    /// Troca **imediatamente** o conjunto de bancadas liberadas a um `Companion` já pareado, sem
+    /// novo pareamento nem revogação.
+    ///
+    /// - Só o admin local (par `admin` ativo deste PC) pode chamar; o alvo precisa ser um `Companion`
+    ///   ativo (nunca `Par`/`Librarian`, revogado, aposentado ou suspenso).
+    /// - `bancadas_autorizadas` aceita UUID, `bancada:<uuid>`, nome ou caminho; item desconhecido ou
+    ///   ambíguo devolve erro e nada é gravado. A lista informada **substitui** a atual.
+    /// - O log de dispositivos só acumula envelopes vigentes: o diff vira **um** evento `Rotacionar`
+    ///   (sem alterar nenhuma versão de chave) com `envelopes_hashes` = `K_bancada` (todas as versões
+    ///   do anel) seladas só para o `x25519_pub` do celular nas bancadas **adicionadas** e
+    ///   `envelopes_removidos` = envelopes vigentes dele nas bancadas **removidas**. Eventos antigos
+    ///   não mudam. `K_cofre_sync`, `K_canal`, `K_catalogo` e `K_rede` nunca são tocados aqui.
+    /// - A autorização é derivada dos envelopes vigentes, então vale já na próxima RPC
+    ///   (`companion_hello`, `conversa_listar`…); numa remoção as conexões do celular são derrubadas para que
+    ///   assinaturas/streams abertos percam o acesso e ele refaça o `companion_hello`.
+    ///
+    /// Devolve os `bancada_id` canônicos agora autorizados (ordenados).
+    pub async fn atualizar_bancadas_companion(
+        &self,
+        device_id: &str,
+        bancadas_autorizadas: Vec<String>,
+    ) -> ResRede<Vec<String>> {
+        self.exigir_admin_local_async().await?;
+
+        let mut cat = CatalogoDono::abrir(&self.caminho_catalogo())?;
+        let identidade = cat
+            .obter_identidade()?
+            .ok_or_else(|| ErroRede::Invalido("Rede Pessoal não inicializada neste dispositivo".into()))?;
+        let anel = self
+            .chaveiro_carregar_anel_async(identidade.dono_id.clone())
+            .await?
+            .ok_or_else(|| ErroRede::ChaveiroIndisponivel("anel de chaves ausente no chaveiro".into()))?;
+        let estado = cat.reconstruir_estado_atual()?;
+        let proprio_pub = anel.device_ed25519_pub();
+        if !estado.eh_admin_ativo(&proprio_pub) {
+            return Err(ErroRede::NaoAutorizado(
+                "somente um par com capacidade 'admin' ativo pode alterar as bancadas de um celular".into(),
+            ));
+        }
+
+        let alvo = device_id.trim();
+        if alvo.is_empty() {
+            return Err(ErroRede::Invalido("informe o dispositivo (celular) a alterar".into()));
+        }
+        let reg = localizar_dispositivo(&estado, alvo)?.clone();
+        if reg.papel != PapelDispositivo::Companion {
+            return Err(ErroRede::NaoAutorizado(format!(
+                "'{}' não é um celular (Companion): só o Companion tem bancadas liberadas por dispositivo",
+                reg.nome
+            )));
+        }
+        if reg.status != EstadoDispositivo::Ativo
+            || estado.revogados.contains(&reg.device_pub)
+            || cat.esta_suspenso(&reg.device_pub)?
+        {
+            return Err(ErroRede::DispositivoRevogado(format!(
+                "o celular '{}' não está ativo na rede (revogado, aposentado ou suspenso)",
+                reg.nome
+            )));
+        }
+
+        let candidatas = self.coletar_bancadas_candidatas(&cat, &anel)?;
+        let desejadas: Vec<String> = resolver_bancadas_autorizadas(&bancadas_autorizadas, &candidatas)?;
+        let desejadas_set: BTreeSet<&str> = desejadas.iter().map(String::as_str).collect();
+
+        let atuais: BTreeSet<String> = bancadas_autorizadas_para_par(&cat, &estado, &reg)?
+            .into_iter()
+            .collect();
+        let adicionadas: Vec<&String> = desejadas.iter().filter(|b| !atuais.contains(*b)).collect();
+        let removidas: BTreeSet<&str> = atuais
+            .iter()
+            .map(String::as_str)
+            .filter(|b| !desejadas_set.contains(b))
+            .collect();
+
+        if adicionadas.is_empty() && removidas.is_empty() {
+            return Ok(atuais.into_iter().collect());
+        }
+
+        // Envelopes novos: SOMENTE `K_bancada` (todas as versões do anel, para abrir ops históricas),
+        // seladas apenas para este celular. Nunca `K_cofre_sync` nem `K_canal`.
+        let mut envelopes_novos: Vec<EnvelopeChave> = Vec::new();
+        for bid in &adicionadas {
+            let mapa_v = anel.k_bancada.get(bid.as_str()).ok_or_else(|| {
+                ErroRede::Invalido(format!(
+                    "a bancada '{bid}' não tem chave no anel local; compartilhe-a na Rede Pessoal antes"
+                ))
+            })?;
+            let escopo = format!("bancada:{bid}");
+            for (&v, k) in mapa_v {
+                envelopes_novos.push(criar_envelope_chave(
+                    &escopo,
+                    v,
+                    TipoChave::Bancada,
+                    &reg.x25519_pub,
+                    k,
+                )?);
+            }
+        }
+        debug_assert!(envelopes_novos.iter().all(|e| e.tipo_chave == TipoChave::Bancada));
+
+        let mut envelopes_removidos: Vec<[u8; 32]> = Vec::new();
+        if !removidas.is_empty() {
+            for env in cat.listar_envelopes_para_destinatario(&reg.x25519_pub)? {
+                if env.tipo_chave == TipoChave::Bancada
+                    && estado.hashes_envelopes_vigentes.contains(&env.hash_blake3)
+                {
+                    let bid = env.escopo_id.strip_prefix("bancada:").unwrap_or(&env.escopo_id);
+                    if removidas.contains(bid) {
+                        envelopes_removidos.push(env.hash_blake3);
+                    }
+                }
+            }
+        }
+
+        let payload = PayloadRotacionar {
+            motivo: Some(format!("companion_bancadas:{}", reg.device_id)),
+            nova_chave_versao: BTreeMap::new(),
+            envelopes_hashes: envelopes_novos.iter().map(|e| e.hash_blake3).collect(),
+            envelopes_removidos,
+            substituir_envelopes: false,
+        };
+        let chave_admin = SigningKey::from_bytes(&anel.device_ed25519_priv);
+        let evento = EventoLogDispositivos::criar_rotacionar(
+            estado.cabeca_log.seq + 1,
+            estado.cabeca_log.hash,
+            &payload,
+            crate::db::agora(),
+            &chave_admin,
+        )?;
+        let agora_secs = agora_unix_secs();
+        let estado_novo = cat.anexar_evento_com_envelopes_e_bancadas(&evento, &envelopes_novos, &[], agora_secs)?;
+        let finais: Vec<String> = bancadas_autorizadas_para_par(&cat, &estado_novo, &reg)?;
+        drop(cat);
+
+        self.invalidar_cache_seguranca_carga();
+        // Remoção: quem estava conectado perde na hora streams/assinaturas (que guardam a lista antiga)
+        // e refaz o hello. Só adição não derruba nada: cada RPC reavalia o log e o hello já lista a nova.
+        if !removidas.is_empty() {
+            self.derrubar_conexoes_de(&[reg.device_pub]);
+        }
+        self.notificar_catalogo_broadcast(None);
+        self.invalidar_cache_estado();
+        self.emitir_tela(json!({
+            "acao": "rede",
+            "evento": "companion_bancadas_atualizadas",
+            "device_id": reg.device_id,
+            "device_pub_hex": hex_minusculo(&reg.device_pub),
+            "bancadas_autorizadas": finais,
+        }));
+        Ok(finais)
     }
 
     /// Fecha a janela de pareamento imediatamente, rejeita aprovações pendentes, aborta
@@ -16585,6 +16823,102 @@ fn chave_da_tela(caminho: &str) -> String {
     caminho.to_lowercase().replace('/', "\\")
 }
 
+/// Bancada conhecida deste PC (catálogo da rede ∪ configuração local) que pode ser liberada a um
+/// `Companion`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct BancadaCandidata {
+    /// UUID canônico (`sync_meta.bancada_id`).
+    pub bancada_id: String,
+    /// Nomes conhecidos (catálogo e pasta local podem divergir após um rename).
+    pub nomes: Vec<String>,
+    /// Pasta local, se a bancada existe neste PC.
+    pub caminho: Option<String>,
+    /// Há entrada no catálogo e `K_bancada` no anel (única forma de o celular receber a chave).
+    pub compartilhada: bool,
+}
+
+fn nome_para_erro(c: &BancadaCandidata) -> &str {
+    c.nomes.first().map(String::as_str).unwrap_or(&c.bancada_id)
+}
+
+/// Resolve cada item de `pedidas` para o `bancada_id` canônico (UUID). Aceita, nesta ordem:
+/// UUID puro ou `bancada:<uuid>`; caminho da pasta; nome (exato, depois sem diferenciar maiúsculas).
+///
+/// - Deduplica preservando a ordem do pedido; itens vazios são ignorados.
+/// - Nome que bate em mais de uma bancada é erro (pede o ID).
+/// - **Nunca descarta em silêncio:** item desconhecido, ou bancada ainda não compartilhada na rede
+///   (sem `K_bancada` para entregar), devolve `Err` em português apontando qual item.
+fn resolver_bancadas_autorizadas(
+    pedidas: &[String],
+    candidatas: &[BancadaCandidata],
+) -> ResRede<Vec<String>> {
+    let mut saida: Vec<String> = Vec::new();
+    for bruto in pedidas {
+        let item = bruto.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let sem_prefixo = item.strip_prefix("bancada:").map(str::trim).unwrap_or(item);
+
+        let por_id = candidatas
+            .iter()
+            .find(|c| c.bancada_id.eq_ignore_ascii_case(sem_prefixo));
+        let escolhida: &BancadaCandidata = if let Some(c) = por_id {
+            c
+        } else {
+            let item_caminho = item.trim_end_matches(['/', '\\']);
+            let por_caminho = candidatas.iter().find(|c| {
+                c.caminho.as_deref().is_some_and(|p| {
+                    bancada::mesmo_caminho(p.trim_end_matches(['/', '\\']), item_caminho)
+                })
+            });
+            if let Some(c) = por_caminho {
+                c
+            } else {
+                let exatas: Vec<&BancadaCandidata> = candidatas
+                    .iter()
+                    .filter(|c| c.nomes.iter().any(|n| n.trim() == item))
+                    .collect();
+                let achadas = if exatas.is_empty() {
+                    let minusc = item.to_lowercase();
+                    candidatas
+                        .iter()
+                        .filter(|c| c.nomes.iter().any(|n| n.trim().to_lowercase() == minusc))
+                        .collect()
+                } else {
+                    exatas
+                };
+                match achadas.as_slice() {
+                    [] => {
+                        return Err(ErroRede::Invalido(format!(
+                            "bancada '{item}' não encontrada: informe o ID, o nome ou o caminho de uma bancada deste PC ou da Rede Pessoal"
+                        )));
+                    }
+                    [unica] => unica,
+                    varias => {
+                        let ids: Vec<&str> = varias.iter().map(|c| c.bancada_id.as_str()).collect();
+                        return Err(ErroRede::Invalido(format!(
+                            "o nome '{item}' corresponde a {} bancadas ({}): informe o ID da bancada",
+                            varias.len(),
+                            ids.join(", ")
+                        )));
+                    }
+                }
+            }
+        };
+        if !escolhida.compartilhada {
+            return Err(ErroRede::Invalido(format!(
+                "a bancada '{}' ainda não está compartilhada na Rede Pessoal; publique-a antes de liberá-la ao celular",
+                nome_para_erro(escolhida)
+            )));
+        }
+        if !saida.contains(&escolhida.bancada_id) {
+            saida.push(escolhida.bancada_id.clone());
+        }
+    }
+    Ok(saida)
+}
+
 fn bancadas_autorizadas_para_par(
     cat: &CatalogoDono,
     estado: &EstadoConfianca,
@@ -20414,5 +20748,85 @@ mod testes {
         );
         assert!(g.bancada_habilitada_localmente(&bid));
         g.pausar_rede().await.unwrap();
+    }
+    // ---------- resolução canônica de bancadas liberadas a um Companion ----------
+
+    fn candidata(id: &str, nomes: &[&str], caminho: Option<&str>, compartilhada: bool) -> BancadaCandidata {
+        BancadaCandidata {
+            bancada_id: id.into(),
+            nomes: nomes.iter().map(|n| n.to_string()).collect(),
+            caminho: caminho.map(str::to_string),
+            compartilhada,
+        }
+    }
+
+    fn pedidas(itens: &[&str]) -> Vec<String> {
+        itens.iter().map(|s| s.to_string()).collect()
+    }
+
+    const UUID_A: &str = "a9d3ae38-1111-4222-8333-444455556666";
+    const UUID_B: &str = "b0b0b0b0-1111-4222-8333-444455556666";
+
+    #[test]
+    fn resolver_bancadas_aceita_uuid_prefixo_nome_e_caminho_e_deduplica_na_ordem() {
+        let cands = vec![
+            candidata(UUID_A, &["atelier"], Some("/home/p/atelier"), true),
+            candidata(UUID_B, &["Principal"], Some("/home/p/principal/"), true),
+        ];
+        // nome exato, nome em outra caixa, UUID, `bancada:<uuid>` e caminho: tudo vira UUID canônico
+        let r = resolver_bancadas_autorizadas(
+            &pedidas(&["Principal", "ATELIER", UUID_A, &format!("bancada:{UUID_B}"), "/home/p/atelier/"]),
+            &cands,
+        )
+        .unwrap();
+        assert_eq!(r, vec![UUID_B.to_string(), UUID_A.to_string()]);
+        // UUID em outra caixa e itens vazios
+        let r = resolver_bancadas_autorizadas(&pedidas(&["  ", &UUID_A.to_uppercase()]), &cands).unwrap();
+        assert_eq!(r, vec![UUID_A.to_string()]);
+        // lista vazia é válida (celular sem bancadas, editável depois)
+        assert!(resolver_bancadas_autorizadas(&[], &cands).unwrap().is_empty());
+    }
+
+    #[test]
+    fn resolver_bancadas_nunca_descarta_em_silencio() {
+        let cands = vec![candidata(UUID_A, &["atelier"], None, true)];
+        let e = resolver_bancadas_autorizadas(&pedidas(&["atelier", "fantasma"]), &cands).unwrap_err();
+        assert!(matches!(e, ErroRede::Invalido(_)));
+        assert!(e.to_string().contains("'fantasma' não encontrada"), "{e}");
+        // `bancada:` + nome não é id: também erro
+        assert!(resolver_bancadas_autorizadas(&pedidas(&["bancada:atelier"]), &cands).is_err());
+    }
+
+    #[test]
+    fn resolver_bancadas_nome_ambiguo_pede_o_id_e_nome_igual_do_mesmo_id_nao_e_ambiguo() {
+        let cands = vec![
+            candidata(UUID_A, &["Notas"], None, true),
+            candidata(UUID_B, &["notas"], None, true),
+        ];
+        // exato desempata
+        assert_eq!(
+            resolver_bancadas_autorizadas(&pedidas(&["Notas"]), &cands).unwrap(),
+            vec![UUID_A.to_string()]
+        );
+        // só a caixa difere em dois ids: ambíguo
+        let e = resolver_bancadas_autorizadas(&pedidas(&["NOTAS"]), &cands).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("2 bancadas") && msg.contains(UUID_A) && msg.contains(UUID_B), "{msg}");
+        assert!(msg.contains("informe o ID"), "{msg}");
+        // dois nomes exatos iguais em ids diferentes: ambíguo
+        let dup = vec![candidata(UUID_A, &["X"], None, true), candidata(UUID_B, &["X"], None, true)];
+        assert!(resolver_bancadas_autorizadas(&pedidas(&["X"]), &dup).is_err());
+        // o mesmo id com o nome do catálogo e o da pasta iguais não é ambiguidade
+        let uma = vec![candidata(UUID_A, &["X", "x"], None, true)];
+        assert_eq!(resolver_bancadas_autorizadas(&pedidas(&["x"]), &uma).unwrap(), vec![UUID_A.to_string()]);
+    }
+
+    #[test]
+    fn resolver_bancadas_recusa_bancada_ainda_nao_compartilhada() {
+        let cands = vec![candidata(UUID_A, &["so-local"], Some("/p"), false)];
+        for item in ["so-local", UUID_A, "/p"] {
+            let e = resolver_bancadas_autorizadas(&pedidas(&[item]), &cands).unwrap_err();
+            assert!(e.to_string().contains("não está compartilhada"), "{item}: {e}");
+        }
     }
 }

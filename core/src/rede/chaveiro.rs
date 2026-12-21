@@ -649,6 +649,28 @@ fn erro_chaveiro_so(detalhe: impl fmt::Display) -> ErroRede {
     ))
 }
 
+/// Coleção do Secret Service (Linux) onde as chaves da Rede Pessoal ficam.
+#[cfg(target_os = "linux")]
+const COLECAO_SECRET_SERVICE: &str = "default";
+
+/// Cria a entrada do chaveiro nativo para `conta` no serviço [`SERVICO_REDE`].
+///
+/// No Linux nomeia explicitamente a coleção `default` (`Entry::new_with_target`). **Nota (keyring
+/// 3.6.3):** `Entry::new` já usa `target = "default"` e gera exatamente os mesmos atributos, então
+/// isto é equivalente — o que realmente evita prompts em coleções paralelas trancadas (`login`) é
+/// não sondar o chaveiro em loop (cache + single-flight em `RedeGerente`) e não tocá-lo com o
+/// runtime ativo. A busca de itens do Secret Service é sempre "service-wide" nesta versão.
+#[cfg(target_os = "linux")]
+fn nova_entrada_keyring(conta: &str) -> ResRede<keyring::Entry> {
+    keyring::Entry::new_with_target(COLECAO_SECRET_SERVICE, SERVICO_REDE, conta)
+        .map_err(erro_chaveiro_so)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn nova_entrada_keyring(conta: &str) -> ResRede<keyring::Entry> {
+    keyring::Entry::new(SERVICO_REDE, conta).map_err(erro_chaveiro_so)
+}
+
 fn executar_no_keyring<T: Send + 'static>(
     f: impl FnOnce() -> ResRede<T> + Send + 'static,
 ) -> ResRede<T> {
@@ -724,7 +746,7 @@ impl BackendChaveiro for ChaveiroNativo {
         let dados = Zeroizing::new(bytes.to_vec());
         let res = executar_no_keyring(move || {
             let entry =
-                keyring::Entry::new(SERVICO_REDE, &conta_owned).map_err(erro_chaveiro_so)?;
+                nova_entrada_keyring(&conta_owned)?;
             entry.set_secret(&dados).map_err(erro_chaveiro_so)
         });
         match &res {
@@ -739,7 +761,7 @@ impl BackendChaveiro for ChaveiroNativo {
         let conta_owned = conta.to_string();
         let res = executar_no_keyring(move || {
             let entry =
-                keyring::Entry::new(SERVICO_REDE, &conta_owned).map_err(erro_chaveiro_so)?;
+                nova_entrada_keyring(&conta_owned)?;
             match entry.get_secret() {
                 Ok(b) => Ok(Some(Zeroizing::new(b))),
                 Err(keyring::Error::NoEntry) => Ok(None),
@@ -758,7 +780,7 @@ impl BackendChaveiro for ChaveiroNativo {
         let conta_owned = conta.to_string();
         let res = executar_no_keyring(move || {
             let entry =
-                keyring::Entry::new(SERVICO_REDE, &conta_owned).map_err(erro_chaveiro_so)?;
+                nova_entrada_keyring(&conta_owned)?;
             match entry.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
                 Err(e) => Err(erro_chaveiro_so(e)),
@@ -780,8 +802,7 @@ impl CofreChavesRede for ChaveiroNativo {
         }
         // Sonda leve somente-leitura (sem escrita+exclusão destrutiva a cada GET /estado).
         let res = executar_no_keyring(|| {
-            let entry = keyring::Entry::new(SERVICO_REDE, CONTA_DIAGNOSTICO)
-                .map_err(erro_chaveiro_so)?;
+            let entry = nova_entrada_keyring(CONTA_DIAGNOSTICO)?;
             match entry.get_secret() {
                 Ok(_) | Err(keyring::Error::NoEntry) => Ok(()),
                 Err(e) => Err(erro_chaveiro_so(e)),
@@ -1250,5 +1271,32 @@ mod testes {
                 .contains_key(&format!("{perfil}:idx:1:0")),
             "páginas da geração antiga devem ser removidas após o commit da nova geração"
         );
+    }
+    /// Criar a entrada não fala com o Secret Service (só monta atributos): seguro em CI.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn entrada_linux_usa_colecao_default_com_atributos_estaveis() {
+        let entry = nova_entrada_keyring("perfil:meta").expect("entrada");
+        let cred = entry
+            .get_credential()
+            .downcast_ref::<keyring::secret_service::SsCredential>()
+            .expect("backend secret-service");
+        assert_eq!(cred.attributes.get("target").map(String::as_str), Some("default"));
+        assert_eq!(cred.attributes.get("service").map(String::as_str), Some(SERVICO_REDE));
+        assert_eq!(cred.attributes.get("username").map(String::as_str), Some("perfil:meta"));
+
+        // Equivalente a `Entry::new` no keyring 3.6.3: nenhum item já gravado deixa de ser achado.
+        let legado = keyring::Entry::new(SERVICO_REDE, "perfil:meta").unwrap();
+        let cred_legado = legado
+            .get_credential()
+            .downcast_ref::<keyring::secret_service::SsCredential>()
+            .unwrap();
+        assert_eq!(cred.attributes, cred_legado.attributes);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn entrada_nao_linux_usa_entry_new() {
+        assert!(nova_entrada_keyring("perfil:meta").is_ok());
     }
 }

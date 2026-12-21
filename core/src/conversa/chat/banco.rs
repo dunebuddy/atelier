@@ -153,6 +153,35 @@ const MIGRACOES: &[&str] = &[
     "#,
 ];
 
+/// Migração 3 (em Rust, idempotente): garante `chamados.autorizado_rpc`.
+///
+/// Uma build intermediária gravou `user_version = 2` sem essa coluna (a 2 final a traz), e o
+/// `ALTER` da 2 não roda de novo. Aqui a coluna só é criada se faltar (com o backfill do que já
+/// havia nascido neste computador); onde ela já existe, é um no-op e só sobe o `user_version`.
+/// Nunca editar as migrações 1 e 2.
+const VERSAO_AUTORIZADO_RPC_IDEMPOTENTE: usize = 3;
+
+fn colunas_de(c: &Connection, tabela: &str) -> Res<Vec<String>> {
+    let mut stmt = c.prepare(&format!("PRAGMA table_info({tabela})"))?;
+    let nomes = stmt.query_map([], |r| r.get::<_, String>(1))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(nomes)
+}
+
+fn migracao_3_autorizado_rpc(c: &Connection) -> Res<()> {
+    let colunas = colunas_de(c, "chamados")?;
+    if colunas.iter().any(|n| n == "autorizado_rpc") {
+        return Ok(());
+    }
+    c.execute_batch("ALTER TABLE chamados ADD COLUMN autorizado_rpc INTEGER NOT NULL DEFAULT 0")?;
+    if colunas.iter().any(|n| n == "origem_remota") {
+        c.execute_batch("UPDATE chamados SET autorizado_rpc = 1 WHERE origem_remota = 0")?;
+    } else {
+        // sem `origem_remota` nada veio de fora: tudo nasceu aqui
+        c.execute_batch("UPDATE chamados SET autorizado_rpc = 1")?;
+    }
+    Ok(())
+}
+
 static CHAT: Mutex<Option<Connection>> = Mutex::new(None);
 
 type NotificadorSync = Arc<dyn Fn(Vec<String>) + Send + Sync>;
@@ -222,6 +251,10 @@ fn abrir_banco(caminho: &Path, device: &DeviceLocal) -> Res<(Connection, Vec<Str
     for (i, sql) in MIGRACOES.iter().enumerate().skip(versao) {
         tx.execute_batch(sql)?;
         tx.execute_batch(&format!("PRAGMA user_version = {}", i + 1))?;
+    }
+    if versao < VERSAO_AUTORIZADO_RPC_IDEMPOTENTE {
+        migracao_3_autorizado_rpc(&tx)?;
+        tx.execute_batch(&format!("PRAGMA user_version = {VERSAO_AUTORIZADO_RPC_IDEMPOTENTE}"))?;
     }
     sync::configurar(&tx, device)?;
     sync::preencher_identidades(&tx)?;
@@ -935,5 +968,105 @@ mod testes {
         // registrar de novo atualiza o nome e não perde o papel
         registrar(&c, "/x/casa", &linha(2, "Nome novo")).unwrap();
         assert_eq!(agente(&c, b.id).unwrap(), Agente { nome: "Nome novo".into(), papel: "Revisor".into(), ..b });
+    }
+    fn pasta_temp(nome: &str) -> std::path::PathBuf {
+        super::super::sem_a_casa_do_paulo();
+        let d = std::env::temp_dir().join(format!("atelier-chat-mig3-{nome}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn dispositivo() -> DeviceLocal {
+        DeviceLocal::para_teste("chat-mig3", crate::sync::identidade::os_normalizado())
+    }
+
+    fn versao(c: &Connection) -> i64 {
+        c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap()
+    }
+
+    /// Cria um `chat.db` no estado em que a produção ficou: migrações 1 e 2, `user_version = 2`,
+    /// mas **sem** `autorizado_rpc` (build intermediária anterior ao Fix A).
+    fn banco_v2_sem_autorizado_rpc(arq: &Path) {
+        let c = Connection::open(arq).unwrap();
+        c.execute_batch(MIGRACOES[0]).unwrap();
+        let sem: String = MIGRACOES[1].lines().filter(|l| !l.contains("autorizado_rpc")).collect::<Vec<_>>().join("\n");
+        c.execute_batch(&sem).unwrap();
+        c.execute_batch("PRAGMA user_version = 2").unwrap();
+        assert!(!colunas_de(&c, "chamados").unwrap().iter().any(|n| n == "autorizado_rpc"));
+    }
+
+    fn inserir_chamado(c: &Connection, mensagem: i64, origem_remota: i64) {
+        c.execute("INSERT INTO chamados (mensagem, agente, origem_remota) VALUES (?, 1, ?)", params![mensagem, origem_remota]).unwrap();
+    }
+
+    #[test]
+    fn migracao_3_banco_v2_sem_autorizado_rpc_migra_e_faz_backfill() {
+        let d = pasta_temp("sem-coluna");
+        let arq = d.join("chat.db");
+        banco_v2_sem_autorizado_rpc(&arq);
+        {
+            let c = Connection::open(&arq).unwrap();
+            c.execute("INSERT INTO agentes (id, endereco, bancada, nascida) VALUES (1, 'casa/1', '/x/casa', '')", []).unwrap();
+            for m in [1, 2] {
+                c.execute("INSERT INTO mensagens (id, canal, especie, texto, criada_em) VALUES (?, 1, 'fala', 'x', '')", [m]).unwrap();
+            }
+            inserir_chamado(&c, 1, 0); // nasceu aqui
+            inserir_chamado(&c, 2, 1); // veio de outro computador
+        }
+
+        let c = abrir_com_device(&arq, &dispositivo()).expect("migra v2 → v3 sem erro");
+
+        assert_eq!(versao(&c), 3);
+        assert!(colunas_de(&c, "chamados").unwrap().iter().any(|n| n == "autorizado_rpc"));
+        let valor = |m: i64| c.query_row("SELECT autorizado_rpc FROM chamados WHERE mensagem = ?", [m], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(valor(1), 1, "origem_remota = 0 vira autorizado_rpc = 1");
+        assert_eq!(valor(2), 0, "origem_remota = 1 continua autorizado_rpc = 0");
+        // a consulta que quebrava em produção
+        c.query_row("SELECT COUNT(*) FROM chamados h WHERE h.autorizado_rpc = 0", [], |r| r.get::<_, i64>(0)).unwrap();
+        drop(c);
+        // reabrir não repete nada
+        let c = abrir_com_device(&arq, &dispositivo()).unwrap();
+        assert_eq!(versao(&c), 3);
+        drop(c);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn migracao_3_banco_v2_com_autorizado_rpc_e_no_op_que_preserva_valores() {
+        let d = pasta_temp("com-coluna");
+        let arq = d.join("chat.db");
+        {
+            // um banco da 2 final, criado de ponta a ponta
+            let c = Connection::open(&arq).unwrap();
+            for sql in MIGRACOES { c.execute_batch(sql).unwrap(); }
+            c.execute_batch("PRAGMA user_version = 2").unwrap();
+            c.execute("INSERT INTO agentes (id, endereco, bancada, nascida) VALUES (1, 'casa/1', '/x/casa', '')", []).unwrap();
+            for m in [1, 2] {
+                c.execute("INSERT INTO mensagens (id, canal, especie, texto, criada_em) VALUES (?, 1, 'fala', 'x', '')", [m]).unwrap();
+            }
+            inserir_chamado(&c, 1, 0);
+            inserir_chamado(&c, 2, 1);
+            // valores que a migração NÃO pode reescrever: local não autorizado, remoto autorizado pelo RPC
+            c.execute("UPDATE chamados SET autorizado_rpc = 0 WHERE mensagem = 1", []).unwrap();
+            c.execute("UPDATE chamados SET autorizado_rpc = 1 WHERE mensagem = 2", []).unwrap();
+        }
+
+        let c = abrir_com_device(&arq, &dispositivo()).expect("v2 final migra para v3 sem erro");
+
+        assert_eq!(versao(&c), 3);
+        let valor = |m: i64| c.query_row("SELECT autorizado_rpc FROM chamados WHERE mensagem = ?", [m], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(valor(1), 0, "sem backfill: valor preservado");
+        assert_eq!(valor(2), 1, "valor do RPC preservado");
+        assert_eq!(colunas_de(&c, "chamados").unwrap().iter().filter(|n| *n == "autorizado_rpc").count(), 1);
+        drop(c);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn banco_novo_nasce_na_versao_3() {
+        let c = abrir(Path::new(":memory:")).unwrap();
+        assert_eq!(versao(&c), 3);
+        assert!(colunas_de(&c, "chamados").unwrap().iter().any(|n| n == "autorizado_rpc"));
     }
 }

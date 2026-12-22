@@ -2576,6 +2576,8 @@ async fn e2e_18_conversa_desligada_nao_lista_e_nao_gera_sinal_mesmo_com_turno_pr
     {
         let conn = c.no_a.abrir_banco(&c.banc.caminho);
         conn.execute("UPDATE conversas SET mandatario_turno_ativo = 'executando'", []).unwrap();
+        conn.execute("UPDATE conversas SET agente = 'codex' WHERE id = ?1", [id_on]).unwrap();
+        conn.execute("UPDATE conversas SET agente = 'opencode' WHERE id = ?1", [id_off]).unwrap();
     }
     let bid = c.bid.clone();
     c.cli().enviar(&json!({ "tipo": "sinal_atencao_assinar", "bancada_id": bid, "apos_cursor": 0 })).await;
@@ -2594,6 +2596,8 @@ async fn e2e_18_conversa_desligada_nao_lista_e_nao_gera_sinal_mesmo_com_turno_pr
     let lista = r["conversas"].as_array().unwrap();
     let uuids: Vec<&str> = lista.iter().map(|x| x["conversa_uuid"].as_str().unwrap()).collect();
     assert_eq!(uuids, vec![uuid_on.as_str()], "só a ligada aparece: {r}");
+    assert_eq!(lista[0]["agente"], "codex");
+    assert_eq!(lista[0]["aberta"], true);
     assert_eq!(lista[0]["em_andamento"], json!(false), "o `executando` preso do banco não vale");
     assert_eq!(lista[0]["pendencias"], json!(1));
 
@@ -2613,6 +2617,8 @@ async fn e2e_18_conversa_desligada_nao_lista_e_nao_gera_sinal_mesmo_com_turno_pr
         .chamar(json!({ "tipo": "conversa_listar_req", "request_uuid": req_id(), "bancada_id": bid }), "conversa_listar_resp")
         .await;
     let off = r["conversas"].as_array().unwrap().iter().find(|x| x["conversa_uuid"] == uuid_off.as_str()).expect("ligou: aparece");
+    assert_eq!(off["agente"], "opencode");
+    assert_eq!(off["aberta"], true);
     assert_eq!(off["em_andamento"], json!(true));
     let s2 = c
         .cli()
@@ -2669,6 +2675,7 @@ async fn e2e_19_assinar_manda_foto_enxuta_e_historico_pagina_sob_demanda() {
         .esperar(Duration::from_secs(15), |v| v["tipo"] == "conversa_streaming" && v["evento"]["op"] == "tudo", "foto inicial enxuta")
         .await;
     let f = &foto["evento"];
+    assert_eq!(f["meta"]["agente"], "claude");
     let tam = serde_json::to_vec(&foto).unwrap().len();
     assert!(tam < 1_600_000, "a foto tem {tam} bytes (o frame do canal é 4 MiB)");
     let pagina = f["eventos"].as_array().unwrap();

@@ -140,6 +140,10 @@ pub struct CapacidadesConversaWire {
 pub struct ConversaResumoWire {
     pub conversa_uuid: String,
     pub titulo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agente: Option<String>,
+    #[serde(default = "padrao_verdadeiro")]
+    pub aberta: bool,
     pub mandatario_device_id: String,
     #[serde(default)]
     pub mandatario_geracao: i64,
@@ -153,6 +157,10 @@ pub struct ConversaResumoWire {
     /// Pendências abertas (permissão + pergunta + ajuda); as conversas com mais pendências vêm primeiro.
     #[serde(default)]
     pub pendencias: u32,
+}
+
+fn padrao_verdadeiro() -> bool {
+    true
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1689,6 +1697,8 @@ pub struct ConversaParaListar {
     pub item_id: Option<i64>,
     pub uuid: String,
     pub titulo: String,
+    pub agente: Option<String>,
+    pub aberta: bool,
     pub mandatario_device_id: String,
     pub mandatario_geracao: i64,
     pub em_andamento: bool,
@@ -1728,6 +1738,7 @@ pub fn paginar_conversas(
             .cmp(&(a.pendencias > 0))
             .then(b.pendencias.cmp(&a.pendencias))
             .then(b.atualizada_em.cmp(&a.atualizada_em))
+            .then(a.id.cmp(&b.id))
     });
     let total = todas.len();
     let pagina: Vec<ConversaResumoWire> = todas
@@ -1738,6 +1749,8 @@ pub fn paginar_conversas(
             capacidades: capacidades_da_conversa(&c),
             conversa_uuid: c.uuid,
             titulo: c.titulo,
+            agente: c.agente,
+            aberta: c.aberta,
             mandatario_device_id: c.mandatario_device_id,
             mandatario_geracao: c.mandatario_geracao,
             em_andamento: c.em_andamento,
@@ -1762,9 +1775,17 @@ pub fn ler_conversas_para_listar(
     companion_permitido: bool,
     vivas: Option<&HashMap<i64, EstadoVivaResumo>>,
 ) -> Vec<ConversaParaListar> {
-    let Ok(lista) = crate::conversa::banco::listar(conn, None, false, false) else {
-        return Vec::new();
-    };
+    let lista = crate::conversa::banco::listar(conn, None, false, false).unwrap_or_default();
+    montar_conversas_para_listar(conn, dev_local, companion_permitido, vivas, lista)
+}
+
+fn montar_conversas_para_listar(
+    conn: &Connection,
+    dev_local: &str,
+    companion_permitido: bool,
+    vivas: Option<&HashMap<i64, EstadoVivaResumo>>,
+    lista: Vec<Value>,
+) -> Vec<ConversaParaListar> {
     lista
         .into_iter()
         .filter_map(|j| {
@@ -1795,6 +1816,8 @@ pub fn ler_conversas_para_listar(
                 .unwrap_or_else(|| json!({}));
             let tem_plano = !plano_do_estado(&estado).is_empty();
             Some(ConversaParaListar {
+                agente: agente_nao_vazio(&j["agente"]).map(str::to_owned),
+                aberta: vivas.is_some(),
                 id,
                 item_id: j["item_id"].as_i64(),
                 titulo: j["titulo"].as_str().unwrap_or("").to_string(),
@@ -1810,6 +1833,22 @@ pub fn ler_conversas_para_listar(
             })
         })
         .collect()
+}
+
+/// Parte das sessões locais, inclusive de abas nos workspaces em segundo plano.
+fn ler_conversas_abertas(
+    conn: &Connection,
+    dev_local: &str,
+    companion_permitido: bool,
+    vivas: &HashMap<i64, EstadoVivaResumo>,
+) -> Vec<ConversaParaListar> {
+    let lista = vivas
+        .iter()
+        .filter(|(_, v)| v.sessao_ligada || v.trabalhando)
+        .filter_map(|(&id, _)| crate::conversa::banco::ler(conn, id).ok())
+        .map(|linha| linha.json())
+        .collect();
+    montar_conversas_para_listar(conn, dev_local, companion_permitido, Some(vivas), lista)
 }
 
 /// Abre a conexão da bancada em leitura (nunca escreve no banco da bancada ao listar).
@@ -2041,10 +2080,20 @@ pub fn fatiar_pagina_companion(
     (fatia, tem_mais, primeiro_seq)
 }
 
+fn agente_nao_vazio(valor: &Value) -> Option<&str> {
+    valor.as_str().filter(|agente| !agente.trim().is_empty())
+}
+
 /// Troca os `eventos` de uma foto `op: "tudo"` pela última página leve e anota `tem_mais` e `primeiro_seq`
 /// (campo ausente quando a página é vazia). Vale para a foto inicial de `conversa_assinar` e para qualquer `tudo`
 /// que o ator emitir depois (sync aplicado, desfazer...): o Companion nunca recebe o histórico inteiro.
 pub fn enxugar_foto_para_companion(foto: &mut Value) {
+    if agente_nao_vazio(&foto["meta"]["agente"]).is_none()
+        && let Some(agente) = agente_nao_vazio(&foto["conversa"]["agente"])
+            .or_else(|| agente_nao_vazio(&foto["agente"]))
+    {
+        foto["meta"]["agente"] = json!(agente);
+    }
     let bruto = foto.get_mut("eventos").map(Value::take).unwrap_or(Value::Null);
     let eventos: &[Value] = bruto.as_array().map(Vec::as_slice).unwrap_or(&[]);
     let (pagina, tem_mais, primeiro_seq) =
@@ -2265,8 +2314,7 @@ impl RedeGerente {
         let visiveis = self.bancadas_visiveis(&ctx.bancadas_autorizadas);
         let conn = Self::abrir_banco_leitura(&ctx)?;
         let vivas = crate::conversa::estado_vivas_da_bancada(&ctx.caminho);
-        let mut conversas =
-            ler_conversas_para_listar(&conn, &ctx.dev.device_id, ctx.companion_permitido, Some(&vivas));
+        let mut conversas = ler_conversas_abertas(&conn, &ctx.dev.device_id, ctx.companion_permitido, &vivas);
         let ajudas = self.ajudas_abertas_por_conversa(&visiveis);
         for c in &mut conversas {
             c.tem_workspace =
@@ -3747,6 +3795,38 @@ mod testes {
     }
 
     #[test]
+    fn resumo_wire_aceita_json_legado_e_serializa_agente_e_aberta() {
+        let legado = json!({
+            "conversa_uuid": "c", "titulo": "Conversa", "mandatario_device_id": "d",
+            "capacidades": {}
+        });
+        let mut resumo: ConversaResumoWire = serde_json::from_value(legado).unwrap();
+        assert_eq!(resumo.agente, None);
+        assert!(resumo.aberta);
+        assert!(serde_json::to_value(&resumo).unwrap().get("agente").is_none());
+
+        resumo.agente = Some("claude-code".into());
+        resumo.aberta = false;
+        let novo = serde_json::to_value(&resumo).unwrap();
+        assert_eq!(novo["agente"], "claude-code");
+        assert_eq!(novo["aberta"], false);
+        assert_eq!(serde_json::from_value::<ConversaResumoWire>(novo).unwrap(), resumo);
+    }
+
+    #[test]
+    fn enxugar_foto_preserva_ou_completa_meta_agente() {
+        for (mut foto, esperado) in [
+            (json!({ "meta": { "agente": "pi", "outro": true }, "conversa": { "agente": "codex" } }), "pi"),
+            (json!({ "meta": { "outro": true }, "conversa": { "agente": "codex" } }), "codex"),
+            (json!({ "meta": { "agente": "", "outro": true }, "agente": "opencode" }), "opencode"),
+        ] {
+            enxugar_foto_para_companion(&mut foto);
+            assert_eq!(foto["meta"]["agente"], esperado);
+            assert_eq!(foto["meta"]["outro"], true);
+        }
+    }
+
+    #[test]
     fn enxugar_foto_troca_os_eventos_e_anota_a_paginacao() {
         let mut foto = json!({ "op": "tudo", "trabalhando": true, "conversa": { "id": 1 }, "eventos": conversa_curta() });
         enxugar_foto_para_companion(&mut foto);
@@ -3831,12 +3911,32 @@ mod testes {
     }
 
     #[test]
+    fn listar_inclui_aba_aberta_fora_do_limite_do_historico() {
+        let conn = crate::db::abrir_em_memoria();
+        let aba = crate::conversa::banco::criar(&conn, None, "antigravity", None, "Aba antiga", &json!({})).unwrap();
+        conn.execute("UPDATE conversas SET atualizada_em = '2000-01-01' WHERE id = ?1", [aba]).unwrap();
+        for _ in 0..300 {
+            crate::conversa::banco::criar(&conn, None, "codex", None, "Histórico", &json!({})).unwrap();
+        }
+        assert!(!crate::conversa::banco::listar(&conn, None, false, false).unwrap().iter().any(|j| j["id"] == aba));
+
+        let vivas = HashMap::from([(aba, EstadoVivaResumo { sessao_ligada: true, ..Default::default() })]);
+        let (lista, _) = paginar_conversas(ler_conversas_abertas(&conn, "teste-memoria", true, &vivas), 10, 0);
+        assert_eq!(lista.len(), 1);
+        assert_eq!(lista[0].agente.as_deref(), Some("antigravity"));
+        assert!(lista[0].aberta);
+        assert!(!lista[0].em_andamento);
+    }
+
+    #[test]
     fn paginacao_prioriza_pendencias() {
         let mk = |u: &str, p: u32, t: &str| ConversaParaListar {
             id: 0,
             item_id: None,
             uuid: u.into(),
             titulo: u.into(),
+            agente: None,
+            aberta: true,
             mandatario_device_id: "d".into(),
             mandatario_geracao: 1,
             em_andamento: false,

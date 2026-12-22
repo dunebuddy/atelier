@@ -2452,7 +2452,7 @@ const MODOS: OpcaoModo[] = [
   { valor: "orquestrar", nome: "Orquestrar", nota: "Divide entre modelos e confere", icone: <Waypoints size={13} />, cor: "green" },
 ];
 function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, referencias, setReferencias, irParaReferencia, caixa, ehRemota, mandatarioOnline }: {
-  meta: Meta; ouvintes: Set<(d: AvisoWs) => void>; mandar: (d: Record<string, unknown>, calado?: boolean) => void;
+  meta: Meta; ouvintes: Set<(d: AvisoWs) => void>; mandar: (d: Record<string, unknown>, calado?: boolean) => void | Promise<boolean>;
   rascunho: string; setRascunho: (t: string) => void;
   referencias: Referencia[]; setReferencias: (f: Referencia[] | ((l: Referencia[]) => Referencia[])) => void;
   irParaReferencia: (r: Referencia) => boolean;
@@ -2531,8 +2531,8 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, referencias
   // editar uma da fila: o núcleo tira ela de lá e devolve para cá; `daFila` guarda o lugar dela até mandar de novo
   const daFila = useRef<number | null>(null);
   const eu = useRef(Math.random().toString(36).slice(2));
+  const editandoRemota = useRef(false);
   const vazio = !rascunho && !anexos.length && !referencias.length && !ditado.ditando;
-  const editarDaFila = (id: number) => { if (vazio) mandar({ op: "tirar_da_fila", id, editar: eu.current }); };
   const receber = useRef<(m: NaFila) => void>(() => {});
   receber.current = (m) => {
     daFila.current = m.id;
@@ -2551,6 +2551,24 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, referencias
     ouvintes.add(f);
     return () => { ouvintes.delete(f); };
   }, [ouvintes]);
+  const editarDaFila = async (id: number) => {
+    if (!vazio) return;
+    if (!ehRemota) {
+      mandar({ op: "tirar_da_fila", id, editar: eu.current });
+      return;
+    }
+    const mensagem = meta.fila.find((m) => m.id === id);
+    if (!mensagem || editandoRemota.current) return;
+    editandoRemota.current = true;
+    try {
+      if (await mandar({ op: "tirar_da_fila", id })) {
+        if (mensagem.anexos?.length) avisar("Os anexos ficam no computador dono da conversa.");
+        receber.current({ ...mensagem, anexos: [] });
+      }
+    } finally {
+      editandoRemota.current = false;
+    }
+  };
   const enviar = (texto = rascunho) => {
     const t = texto.trim();
     const refs = refsAtuais.current;
@@ -3653,9 +3671,11 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
             reverterOtimista?.();
             falhou(new Error(resp.erro ?? resp.codigo ?? "Comando remoto recusado pelo outro computador."));
           }
+          return resp.ok;
         } catch (err) {
           reverterOtimista?.();
           falhou(err);
+          return false;
         }
       };
 
@@ -3671,6 +3691,9 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
           referencias: Array.isArray(d.referencias) ? d.referencias : [],
         });
         return;
+      }
+      if (op === "tirar_da_fila") {
+        return despacharRemoto({ acao: "tirar_da_fila", id: Number(d.id) });
       }
       if (op === "parar") {
         void despacharRemoto({ acao: "parar" });

@@ -12555,6 +12555,8 @@ impl RedeGerente {
                                                     .unwrap_or_else(|_| json!({ "bruto": texto }));
                                                 if para_companion && evento["op"] == "tudo" {
                                                     companion_rpc::enxugar_foto_para_companion(&mut evento);
+                                                } else if para_companion && evento["op"] == "meta" {
+                                                    companion_rpc::filtrar_fila_para_companion(&mut evento);
                                                 } else if para_companion
                                                     && evento["op"] == "ev"
                                                     && let Some(i) = evento["i"].as_u64()
@@ -12979,6 +12981,12 @@ impl RedeGerente {
                                 &caminho,
                                 conversa_id,
                                 crate::conversa::Cmd::Parar,
+                            )
+                            .map_err(|e| (Some("erro_ator"), e)),
+                            AcaoConversaRemota::TirarDaFila { id } => crate::conversa::enviar_cmd(
+                                &caminho,
+                                conversa_id,
+                                crate::conversa::Cmd::TirarDaFila { id, editar: None },
                             )
                             .map_err(|e| (Some("erro_ator"), e)),
                             AcaoConversaRemota::Enviar {

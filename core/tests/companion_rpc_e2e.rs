@@ -16,7 +16,7 @@ use atelier_core::bancada::{self, Bancada, Config};
 use atelier_core::cofre;
 use atelier_core::conversa::chat::banco as chat_banco;
 use atelier_core::conversa::banco as conv_banco;
-use atelier_core::conversa::EstadoVivaResumo;
+use atelier_core::conversa::{self, Cmd, EstadoVivaResumo};
 use atelier_core::db;
 use atelier_core::rede::catalogo::CatalogoDono;
 use atelier_core::rede::chaveiro::{ChaveiroMemoria, CofreChavesRede};
@@ -46,6 +46,8 @@ use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+mod apoio;
+
 // ---------- infraestrutura isolada ----------
 
 /// `ATELIER_HOME` do processo (o `chat.db` global mora aqui). Criado uma vez, antes de qualquer teste tocar o chat.
@@ -55,7 +57,16 @@ fn home_global() -> &'static Path {
         std::fs::create_dir_all(&p).unwrap();
         cofre::registrar_pasta_isolada(&p);
         // SAFETY: roda uma vez, antes de qualquer teste ler `ATELIER_HOME`.
-        unsafe { std::env::set_var("ATELIER_HOME", &p) };
+        let caminhos = std::env::join_paths(
+            std::iter::once(p.join("bin"))
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+        )
+        .unwrap();
+        unsafe {
+            std::env::set_var("ATELIER_HOME", &p);
+            std::env::set_var("ATELIER_ACP", p.join("acp"));
+            std::env::set_var("PATH", caminhos);
+        }
         p
     });
     HOME.as_path()
@@ -2752,4 +2763,93 @@ fn pagina_len_15(r: &Value) -> usize {
     let ev = r["eventos"].as_array().unwrap();
     assert_eq!(ev.iter().filter(|e| matches!(e["tipo"].as_str(), Some("usuario" | "texto"))).count(), 15);
     ev.len()
+}
+
+#[tokio::test]
+async fn e2e_20_tirar_da_fila_preserva_fila_visivel_na_foto_e_no_delta() {
+    let casa = home_global();
+    let falso = apoio::exemplo("agente_falso");
+    let sufixo = std::env::consts::EXE_SUFFIX;
+    for destino in [
+        casa.join(format!("bin/claude{sufixo}")),
+        casa.join(format!("acp/claude/claude-agent-acp{sufixo}")),
+    ] {
+        std::fs::create_dir_all(destino.parent().unwrap()).unwrap();
+        std::fs::copy(&falso, destino).unwrap();
+    }
+
+    let mut c = montar("e20", true).await;
+    let (cid, uuid) = c.conversa(&c.banc, "Fila", &[]);
+    let caminho = c.banc.caminho.clone();
+    let (guarda, mut quadros, _, _) = conversa::assinar_conversa_remota(&caminho, cid).unwrap();
+    for (texto, oculto, retorno) in [
+        ("{{demora 60}}", false, None),
+        ("Cancelar esta", false, None),
+        ("Manter esta", false, None),
+        ("Interna", true, None),
+        ("Relato", false, Some(json!([]))),
+    ] {
+        conversa::enviar_cmd(
+            &caminho,
+            cid,
+            Cmd::Enviar {
+                texto: texto.into(),
+                anexos: vec![],
+                referencias: vec![],
+                oculto,
+                da_fila: None,
+                retorno,
+            },
+        )
+        .unwrap();
+    }
+    let fila = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let quadro: Value = serde_json::from_str(&quadros.recv().await.unwrap()).unwrap();
+            if let Some(fila) = quadro["fila"].as_array().filter(|fila| fila.len() == 4) {
+                break fila.clone();
+            }
+        }
+    })
+    .await
+    .expect("quatro mensagens na fila do ator");
+
+    let bid = c.bid.clone();
+    c.cli().enviar(&json!({ "tipo": "conversa_assinar", "bancada_id": bid, "conversa_uuid": uuid })).await;
+    let foto = c.cli().esperar(
+        Duration::from_secs(10),
+        |v| v["tipo"] == "conversa_streaming" && v["conversa_uuid"] == uuid && v["evento"]["op"] == "tudo",
+        "foto com a fila visível",
+    ).await;
+    assert_eq!(foto["evento"]["fila"], json!(&fila[..2]));
+
+    let req = req_id();
+    c.cli().enviar(&json!({
+        "tipo": "conversa_cmd", "request_uuid": req, "bancada_id": bid,
+        "conversa_uuid": uuid, "geracao_esperada": 1,
+        "acao": { "acao": "tirar_da_fila", "id": fila[0]["id"] }
+    })).await;
+    let mut aceito = false;
+    let mut recebeu_delta = false;
+    c.cli().esperar(
+        Duration::from_secs(10),
+        |v| {
+            if v["tipo"] == "conversa_cmd_resp" && v["request_uuid"] == req {
+                assert_eq!(v["ok"], true, "{v}");
+                aceito = true;
+            }
+            if v["tipo"] == "conversa_streaming" && v["conversa_uuid"] == uuid
+                && v["evento"]["op"] == "meta"
+            {
+                assert_eq!(v["evento"]["fila"], json!([fila[1]]));
+                recebeu_delta = true;
+            }
+            aceito && recebeu_delta
+        },
+        "confirmação de tirar_da_fila e delta com a mensagem restante",
+    ).await;
+
+    conversa::enviar_cmd(&caminho, cid, Cmd::Encerrar).unwrap();
+    drop(guarda);
+    c.encerrar().await;
 }

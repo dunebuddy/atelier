@@ -65,6 +65,9 @@ pub enum AcaoConversaRemota {
         #[serde(default)]
         referencias: Vec<Value>,
     },
+    TirarDaFila {
+        id: u64,
+    },
     Permissao {
         evento: i64,
         opcao: String,
@@ -82,6 +85,7 @@ impl AcaoConversaRemota {
             AcaoConversaRemota::Responder { .. } => "responder",
             AcaoConversaRemota::Parar => "parar",
             AcaoConversaRemota::Enviar { .. } => "enviar",
+            AcaoConversaRemota::TirarDaFila { .. } => "tirar_da_fila",
             AcaoConversaRemota::Permissao { .. } => "permissao",
             AcaoConversaRemota::Trocar { .. } => "trocar",
         }
@@ -991,14 +995,16 @@ pub fn validar_politica_rpc(
                             .map_err(|m| NegacaoPoliticaRpc::nova("companion_sem_opt_in", m))?;
                     }
                 }
-                AcaoConversaRemota::Enviar { referencias, .. } => {
+                AcaoConversaRemota::Enviar { .. } | AcaoConversaRemota::TirarDaFila { .. } => {
                     if !ctx.companion_permitido {
                         return Err(NegacaoPoliticaRpc::nova(
                             "companion_sem_opt_in",
                             "este celular está em modo somente leitura: não pode enviar mensagens",
                         ));
                     }
-                    validar_referencias_enviar_rpc(PapelDispositivo::Companion, referencias)?;
+                    if let AcaoConversaRemota::Enviar { referencias, .. } = acao {
+                        validar_referencias_enviar_rpc(PapelDispositivo::Companion, referencias)?;
+                    }
                 }
                 AcaoConversaRemota::Permissao {
                     evento,
@@ -1326,6 +1332,50 @@ mod testes {
             )
             .unwrap();
         assert_eq!(ops, 0);
+    }
+
+    #[test]
+    fn tirar_da_fila_segue_politica_de_enviar() {
+        let bancadas = ["banc-1".to_string()];
+        let acao = AcaoConversaRemota::TirarDaFila { id: 42 };
+        assert_eq!(
+            serde_json::to_value(&acao).unwrap(),
+            json!({ "acao": "tirar_da_fila", "id": 42 })
+        );
+        let enviar = AcaoConversaRemota::Enviar {
+            texto: "oi".into(),
+            anexos_uuids: vec![],
+            referencias: vec![],
+        };
+        use PapelDispositivo::{Companion, Librarian, Par};
+        for (papel, permitido, bloqueado, codigo) in [
+            (Par, false, false, None),
+            (Companion, true, false, None),
+            (Companion, false, false, Some("companion_sem_opt_in")),
+            (Librarian, true, false, Some("papel_nao_autorizado")),
+            (Par, true, true, Some("controle_remoto_bloqueado")),
+            (Companion, true, true, Some("controle_remoto_bloqueado")),
+        ] {
+            let mut ctx = ctx_base(papel, [0; 32], &bancadas);
+            ctx.companion_permitido = permitido;
+            ctx.controle_remoto_bloqueado = bloqueado;
+            let validar = |acao| {
+                validar_politica_rpc(
+                    &ctx,
+                    OperacaoPoliticaRpc::Cmd {
+                        request_uuid: "r-fila",
+                        bancada_id: "banc-1",
+                        conversa_uuid: "c1",
+                        acao,
+                        assinatura_permissao: None,
+                        assinatura_permissao_v2: None,
+                    },
+                )
+            };
+            let resultado = validar(&acao);
+            assert_eq!(resultado, validar(&enviar));
+            assert_eq!(resultado.err().map(|n| n.codigo), codigo);
+        }
     }
 
     #[test]

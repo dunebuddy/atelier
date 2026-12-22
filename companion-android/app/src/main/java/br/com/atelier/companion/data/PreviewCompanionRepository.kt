@@ -21,6 +21,7 @@ class PreviewCompanionRepository(
     override val conversas = MutableStateFlow(Cenario.conversas)
     override val eventos = MutableStateFlow(Cenario.eventos)
     override val emResposta = MutableStateFlow<String?>(null)
+    override val fila = MutableStateFlow<List<ItemFila>>(emptyList())
     override val alterados = MutableStateFlow(workspace.alterados)
     override val transferencia = MutableStateFlow<TransferenciaP0?>(null)
     override val plano = MutableStateFlow(Cenario.plano)
@@ -161,6 +162,10 @@ class PreviewCompanionRepository(
         } finally {
             if (numero == turno) emResposta.value = null
         }
+    }
+
+    override suspend fun tirarDaFila(conversa: String, id: Long) {
+        fila.update { l -> l.filterNot { it.id == id } }
     }
 
     override suspend fun pararTurno(conversa: String) {

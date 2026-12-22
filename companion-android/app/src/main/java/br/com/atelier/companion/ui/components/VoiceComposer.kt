@@ -31,6 +31,9 @@ import kotlinx.coroutines.delay
 @Composable
 fun VoiceComposer(
     capacidades: CapacidadesConversa,
+    rascunhoExterno: String? = null,
+    aoConsumirRascunho: () -> Unit = {},
+    // por último: SwarmScreen segue passando o envio como lambda final
     enviar: (String) -> Unit,
 ) {
     var texto by rememberSaveable { mutableStateOf("") }
@@ -61,6 +64,13 @@ fun VoiceComposer(
         rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
             if (it) ouvir() else aviso = "Sem permissão do microfone. Digite a mensagem."
         }
+    // "Editar" da fila devolve o texto ao campo (somando ao que já foi digitado)
+    LaunchedEffect(rascunhoExterno) {
+        if (rascunhoExterno != null) {
+            texto = if (texto.isBlank()) rascunhoExterno else "$texto\n$rascunhoExterno"
+            aoConsumirRascunho()
+        }
+    }
     LaunchedEffect(simular) {
         if (simular) {
             delay(3000)

@@ -10,6 +10,7 @@ import br.com.atelier.companion.model.DiffUnificado
 import br.com.atelier.companion.model.EntradaWorkspace
 import br.com.atelier.companion.model.EstadoConexao
 import br.com.atelier.companion.model.EventoConversa
+import br.com.atelier.companion.model.ItemFila
 import br.com.atelier.companion.model.MandatarioInfo
 import br.com.atelier.companion.model.MensagemSwarm
 import br.com.atelier.companion.model.PendenciaAtencao
@@ -72,6 +73,7 @@ class RpcCompanionRepository(
     override val conversas = MutableStateFlow<List<ConversaResumo>>(emptyList())
     override val eventos = MutableStateFlow<List<EventoConversa>>(emptyList())
     override val emResposta = MutableStateFlow<String?>(null)
+    override val fila = MutableStateFlow<List<ItemFila>>(emptyList())
 
     /** Geração do último envio: só o envio mais recente pode reverter o `emResposta` otimista. */
     @Volatile private var geracaoEnvio = 0L
@@ -159,6 +161,7 @@ class RpcCompanionRepository(
 
     fun encerrar() {
         emResposta.value = null
+        fila.value = emptyList()
         cancelarComandosMutantesPendentes("repositorio_encerrado")
         pendentes.values.forEach { it.cancel() }
         pendentes.clear()
@@ -343,6 +346,7 @@ class RpcCompanionRepository(
             plano.value = emptyList()
             tarefas.value = emptyList()
             alterados.value = emptyList()
+            fila.value = emptyList()
         }
         seguro("conversa_abrir_erro") {
             if (assinadaId != conversa) assinarConversa(conversa)
@@ -452,6 +456,7 @@ class RpcCompanionRepository(
         // Regra de ouro: NUNCA reenviar comandos mutantes pendentes ao reconectar.
         cancelarComandosMutantesPendentes("reconexao_em_curso")
         emResposta.value = null
+        fila.value = emptyList()
         val atual = conexao.value
         if (atual != null) {
             conexao.value = atual.copy(reconectando = true)
@@ -541,7 +546,13 @@ class RpcCompanionRepository(
         // Um `fim`/`trabalhando=false` que chegue antes do `ok` limpa o estado (e o `ok` não o
         // reativa); falha no comando reverte.
         val geracao = ++geracaoEnvio
+        val jaEstavaRespondendo = emResposta.value == conversa
         emResposta.value = conversa
+        if (jaEstavaRespondendo) {
+            // já em turno: a mensagem entra na fila; aparece na hora, sem "sumir" durante o RPC
+            val otimista = ItemFila(id = -geracao, texto = texto.trim(), pendente = true)
+            fila.update { it + otimista }
+        }
         envioEmVoo = true
         val resp =
             try {
@@ -553,9 +564,48 @@ class RpcCompanionRepository(
             } finally {
                 if (geracao == geracaoEnvio) envioEmVoo = false
             }
-        if ((resp == null || !resp.ok) && geracao == geracaoEnvio && emResposta.value == conversa) {
-            emResposta.value = null
+        if (resp == null || !resp.ok) {
+            fila.update { l -> l.filterNot { it.id == -geracao } }
+            // se o agente já respondia, falhar o enfileiramento não parou o turno em curso
+            if (!jaEstavaRespondendo && geracao == geracaoEnvio && emResposta.value == conversa) {
+                emResposta.value = null
+            }
         }
+    }
+
+    override suspend fun tirarDaFila(conversa: String, id: Long) {
+        if (id <= 0L) return // otimista: ainda sem id real do servidor
+        val item = fila.value.firstOrNull { it.id == id }
+        fila.update { l -> l.filterNot { it.id == id } }
+        val resp =
+            enviarComandoMutante(
+                requestUuid = gerarUuid(),
+                conversaUuid = conversa,
+                acao = AcaoConversaWire.TirarDaFila(id),
+            )
+        if ((resp == null || !resp.ok) && item != null && ehAtual(conversa)) {
+            fila.update { l -> if (l.any { it.id == id }) l else (l + item).sortedBy { it.id } }
+        }
+    }
+
+    /** `fila` na raiz (`tudo`) ou em `meta`; ausente = não mexe. Ignora ocultos/retorno/sem id. */
+    private fun atualizarFila(conversa: String, obj: JSONObject) {
+        if (!ehAtual(conversa)) return
+        val arr =
+            when {
+                obj.has("fila") -> obj.optJSONArray("fila")
+                else -> obj.optJSONObject("meta")?.takeIf { it.has("fila") }?.optJSONArray("fila")
+            } ?: return
+        val itens = mutableListOf<ItemFila>()
+        for (i in 0 until arr.length()) {
+            val f = arr.optJSONObject(i) ?: continue
+            val id = f.optLong("id", 0L)
+            val texto = f.optString("texto", "")
+            val retorno = if (f.isNull("retorno")) "" else f.optString("retorno", "")
+            if (f.optBoolean("oculto", false) || retorno.isNotEmpty() || id <= 0L || texto.isBlank()) continue
+            itens.add(ItemFila(id, texto))
+        }
+        fila.value = itens
     }
 
     override suspend fun pararTurno(conversa: String) {
@@ -873,6 +923,7 @@ class RpcCompanionRepository(
         if (!ehAtual(conversa)) return
         val obj = runCatching { JSONObject(json) }.getOrNull() ?: return
         atualizarAgenteDaConversa(conversa, obj)
+        atualizarFila(conversa, obj)
         val arr = obj.optJSONArray("eventos")
         val nativo =
             arr != null &&
@@ -885,12 +936,33 @@ class RpcCompanionRepository(
                 val ev = arr.optJSONObject(i) ?: JSONObject()
                 mapa[ev.optInt("seq", i)] = ProjecaoConversa.compactar(ev)
             }
-            synchronized(brutosPorConversa) { brutosPorConversa[conversa] = mapa }
+            // Reconexão/ATRASOU: se a janela em memória já tem eventos mais antigos que o snapshot
+            // (o usuário paginou ou está lendo ali), eles ficam; a lista nunca encolhe por baixo da tela.
+            val menorNovo = mapa.firstEntry()?.key
+            val preservou =
+                synchronized(brutosPorConversa) {
+                    val antigo = brutosPorConversa[conversa]
+                    val mais = antigo?.takeIf { donoPaginacao == conversa && menorNovo != null }
+                        ?.headMap(menorNovo!!, false)
+                        ?.takeIf { it.isNotEmpty() }
+                    if (mais != null) {
+                        val fundido = TreeMap<Int, JSONObject>(mais)
+                        fundido.putAll(mapa)
+                        brutosPorConversa[conversa] = fundido
+                        true
+                    } else {
+                        brutosPorConversa[conversa] = mapa
+                        false
+                    }
+                }
             donoPaginacao = conversa
-            temMaisAnteriores.value = obj.optBoolean("tem_mais", false)
-            primeiroSeq =
-                if (obj.has("primeiro_seq") && !obj.isNull("primeiro_seq")) obj.optLong("primeiro_seq")
-                else mapa.firstEntry()?.key?.toLong()
+            if (!preservou) {
+                temMaisAnteriores.value = obj.optBoolean("tem_mais", false)
+                primeiroSeq =
+                    if (obj.has("primeiro_seq") && !obj.isNull("primeiro_seq")) obj.optLong("primeiro_seq")
+                    else mapa.firstEntry()?.key?.toLong()
+            }
+            // preservou: o cursor/tem_mais já carregados (mais antigos) continuam valendo
             reprojetar(conversa)
         } else {
             // Formato legado/de teste: `{ evento|id, texto, de_paulo, acoes, arquivo }`.
@@ -936,6 +1008,7 @@ class RpcCompanionRepository(
             }
             "meta", "trabalhando", "estado" -> {
                 atualizarAgenteDaConversa(conversa, obj)
+                if (op == "meta" || op == "estado") atualizarFila(conversa, obj)
                 val chave =
                     listOf("trabalhando", "ocupado").firstOrNull { obj.has(it) && !obj.isNull(it) }
                 if (chave != null) refletirTrabalhando(conversa, obj.optBoolean(chave, false))

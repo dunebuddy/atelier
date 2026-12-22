@@ -116,6 +116,11 @@ sealed interface AcaoConversaWire {
     ) : AcaoConversaWire {
         override val nomeAcao: String = "permissao"
     }
+
+    /** Tira da fila a mensagem [id] (Cancelar; Editar também a tira e devolve o texto ao campo). */
+    data class TirarDaFila(val id: Long) : AcaoConversaWire {
+        override val nomeAcao: String = "tirar_da_fila"
+    }
 }
 
 data class ConversaResumoWire(
@@ -1055,6 +1060,8 @@ object CodecQuadrosRpc {
                     .put("evento", acao.evento)
                     .put("valor", textoParaJsonValor(acao.valorJson))
             AcaoConversaWire.Parar -> JSONObject().put("acao", "parar")
+            is AcaoConversaWire.TirarDaFila ->
+                JSONObject().put("acao", "tirar_da_fila").put("id", acao.id)
             is AcaoConversaWire.Enviar ->
                 JSONObject()
                     .put("acao", "enviar")
@@ -1080,6 +1087,7 @@ object CodecQuadrosRpc {
                         else jsonParaTexto(obj.get("valor")),
                 )
             "parar" -> AcaoConversaWire.Parar
+            "tirar_da_fila" -> AcaoConversaWire.TirarDaFila(obj.exigirLong("id"))
             "enviar" -> {
                 val refs = mutableListOf<String>()
                 obj.optJSONArray("referencias")?.let { arr ->

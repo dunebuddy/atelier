@@ -5,6 +5,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 private val SEM_CARGA = MutableStateFlow(false)
+private val SEM_FILA = MutableStateFlow<List<ItemFila>>(emptyList())
 
 interface CompanionRepository {
     val tema: StateFlow<Tema>
@@ -24,6 +25,10 @@ interface CompanionRepository {
     val tarefas: StateFlow<List<TarefaOrquestrador>>
     val canais: StateFlow<List<CanalSwarm>>
     val mensagens: StateFlow<List<MensagemSwarm>>
+
+    /** Mensagens enviadas com o agente já trabalhando, aguardando a vez ("Na fila"). */
+    val fila: StateFlow<List<ItemFila>>
+        get() = SEM_FILA
 
     /** `true` enquanto a lista inicial de conversas ainda está a caminho (tela vazia ≠ bancada vazia). */
     val carregandoConversas: StateFlow<Boolean>
@@ -57,6 +62,9 @@ interface CompanionRepository {
     suspend fun enviarMensagem(conversa: String, texto: String)
 
     suspend fun pararTurno(conversa: String)
+
+    /** Tira a mensagem [id] da fila de [conversa] (Cancelar / Editar). */
+    suspend fun tirarDaFila(conversa: String, id: Long) {}
 
     suspend fun listarPasta(caminho: String): List<EntradaWorkspace>
 

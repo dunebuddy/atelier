@@ -1,6 +1,19 @@
 package br.com.atelier.companion.ui.screens
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.outlined.ArrowDownward
+import kotlinx.coroutines.launch
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.material3.*
@@ -29,6 +42,8 @@ fun ConversaTab(
     val alterados by repo.alterados.collectAsState()
     val turno by repo.emResposta.collectAsState()
     val plano by repo.plano.collectAsState()
+    val fila by repo.fila.collectAsState()
+    var rascunhoEditar by remember(conversa.id) { mutableStateOf<String?>(null) }
     val pensando = turno == conversa.id
     val temMais by repo.temMaisAnteriores.collectAsState()
     val carregandoAnteriores by repo.carregandoAnteriores.collectAsState()
@@ -61,15 +76,29 @@ fun ConversaTab(
     val cartoes = (if (temPermissao) 1 else 0) + (if (temCartoes) 1 else 0)
     // item fixo no topo (indicador / botão de mensagens anteriores) desloca todos os índices
     val topo = if (temMais || carregandoAnteriores) 1 else 0
-    var acompanhar by remember { mutableStateOf(false) }
+    // Regra de ouro do chat: no fim (ao abrir, ao enviar, ou rolando até o rodapé) a tela fica
+    // colada no rodapé; fora do fim, NENHUM movimento automático.
+    var seguirFim by remember(conversa.id) { mutableStateOf(true) }
+    val escopo = rememberCoroutineScope()
+    val rolandoAuto = remember(conversa.id) { BooleanArray(1) }
+    suspend fun irAoFim() {
+        val total = lista.layoutInfo.totalItemsCount
+        if (total <= 0) return
+        rolandoAuto[0] = true
+        try {
+            lista.scrollToItem(total - 1)
+            // o último card pode ser maior que a tela: encosta no rodapé absoluto
+            lista.scrollBy(1_000_000f)
+        } finally {
+            rolandoAuto[0] = false
+        }
+    }
     // Ao abrir a conversa (e quando o histórico inicial chega) vai para o fim: as mensagens
     // recentes, não o evento 0 de dias atrás. Uma vez por conversa.
     var rolouAoAbrir by remember(conversa.id) { mutableStateOf(false) }
     LaunchedEffect(conversa.id, historico.isNotEmpty()) {
         if (!rolouAoAbrir && historico.isNotEmpty()) {
-            lista.scrollToItem(historico.lastIndex + cartoes + topo)
-            // a última mensagem pode ser maior que a tela: encosta no rodapé dela
-            lista.scrollBy(1_000_000f)
+            irAoFim()
             // só depois do scroll inicial: o lazy load nunca dispara antes de chegar ao fim
             rolouAoAbrir = true
         }
@@ -77,7 +106,9 @@ fun ConversaTab(
     // Lazy load: ao rolar até o topo pede a página anterior (uma de cada vez).
     LaunchedEffect(conversa.id) {
         snapshotFlow {
-            rolouAoAbrir && temMais && !carregandoAnteriores && !erroAnteriores && lista.firstVisibleItemIndex <= 1
+            rolouAoAbrir && temMais && !carregandoAnteriores && !erroAnteriores &&
+                !seguirFim && lista.firstVisibleItemIndex == 0 &&
+                lista.firstVisibleItemScrollOffset < 40 && lista.canScrollForward
         }.collect { pronto ->
             if (pronto) sessao.executar { carregarAnteriores(conversa.id) }
         }
@@ -94,7 +125,7 @@ fun ConversaTab(
                         (it.key as? String)?.startsWith("m") == true
                     } ?: return@collect
                 anchor.evento = (visivel.key as String).drop(1).toLongOrNull()
-                anchor.offset = if (visivel.index == indice) offset else 0
+                anchor.offset = (-visivel.offset).coerceAtLeast(0)
             }
     }
     val primeiroEvento = historico.firstOrNull()?.evento
@@ -128,22 +159,26 @@ fun ConversaTab(
             focado()
         }
     }
-    LaunchedEffect(historico.lastOrNull()) {
-        if (acompanhar && historico.isNotEmpty() && !lista.isScrollInProgress) {
-            lista.scrollToItem(historico.lastIndex + cartoes + topo)
-            if (turno == null) acompanhar = false
-        }
+    // arrastar para fora do fim solta o rodapé; encostar de novo nele volta a segui-lo
+    LaunchedEffect(conversa.id) {
+        snapshotFlow { Triple(lista.isScrollInProgress, lista.canScrollForward, rolandoAuto[0]) }
+            .collect { (arrastando, podeDescer, auto) ->
+                if (auto) return@collect
+                if (arrastando && podeDescer) seguirFim = false
+                else if (!podeDescer) seguirFim = true
+            }
     }
-    // O card "pensando…" é o último item: ao começar o turno, rola até ele.
+    LaunchedEffect(historico.lastOrNull()) {
+        if (seguirFim && rolouAoAbrir && historico.isNotEmpty() && !lista.isScrollInProgress) irAoFim()
+    }
+    // O card "pensando…" é o último item: só rola até ele se o leitor está no fim.
     LaunchedEffect(pensando) {
-        if (pensando && rolouAoAbrir && !lista.isScrollInProgress) {
-            lista.scrollToItem(lista.layoutInfo.totalItemsCount - 1)
-            lista.scrollBy(1_000_000f)
-        }
+        if (pensando && seguirFim && rolouAoAbrir && !lista.isScrollInProgress) irAoFim()
     }
     Column(Modifier.fillMaxSize().testTag("aba_conteudo_conversa")) {
+        Box(Modifier.weight(1f).fillMaxWidth()) {
         LazyColumn(
-            Modifier.weight(1f).fillMaxWidth().testTag("lista_conversa"),
+            Modifier.fillMaxSize().testTag("lista_conversa"),
             state = lista,
             contentPadding = PaddingValues(margem, 24.dp),
             verticalArrangement = Arrangement.spacedBy(24.dp),
@@ -206,11 +241,106 @@ fun ConversaTab(
                 }
             }
         }
+        if (rolouAoAbrir && lista.canScrollForward) {
+            Surface(
+                onClick = {
+                    seguirFim = true
+                    escopo.launch { irAoFim() }
+                },
+                modifier =
+                    Modifier.align(Alignment.BottomCenter)
+                        .padding(bottom = 12.dp)
+                        .size(40.dp)
+                        .testTag("btn_ir_para_o_final"),
+                shape = CircleShape,
+                color = cores.surfaceRaised,
+                border = BorderStroke(1.dp, cores.outlineStrong),
+                shadowElevation = 3.dp,
+            ) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Icon(
+                        Icons.Outlined.ArrowDownward,
+                        "Ir para o final",
+                        Modifier.size(20.dp),
+                        tint = cores.textPrimary,
+                    )
+                }
+            }
+        }
+        }
+        if (fila.isNotEmpty()) {
+            FaixaFila(
+                fila,
+                editar = { item ->
+                    rascunhoEditar = item.texto
+                    sessao.executar { tirarDaFila(conversa.id, item.id) }
+                },
+                cancelar = { item -> sessao.executar { tirarDaFila(conversa.id, item.id) } },
+            )
+        }
         VoiceComposer(
             conversa.capacidades,
-        ) {
-            acompanhar = true
-            sessao.executar { enviarMensagem(conversa.id, it) }
+            enviar = {
+                seguirFim = true
+                sessao.executar { enviarMensagem(conversa.id, it) }
+            },
+            rascunhoExterno = rascunhoEditar,
+            aoConsumirRascunho = { rascunhoEditar = null },
+        )
+    }
+}
+
+/** "Na fila": mensagens aguardando a vez, acima do compositor, com Editar e Cancelar. */
+@Composable
+private fun FaixaFila(
+    fila: List<ItemFila>,
+    editar: (ItemFila) -> Unit,
+    cancelar: (ItemFila) -> Unit,
+) {
+    Column(
+        Modifier.fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .heightIn(max = 160.dp)
+            .background(cores.surfaceInset, formas.medium)
+            .border(1.dp, cores.outline, formas.medium)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .testTag("faixa_fila"),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Outlined.Schedule, null, Modifier.size(14.dp), tint = cores.textSecondary)
+            Spacer(Modifier.width(6.dp))
+            Text(
+                if (fila.size > 1) "Na fila (${fila.size})" else "Na fila",
+                style = tipos.labelMedium,
+                color = cores.textSecondary,
+            )
+        }
+        fila.forEach { item ->
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    item.texto,
+                    Modifier.weight(1f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    style = tipos.bodyMedium,
+                    color = cores.textPrimary,
+                )
+                IconButton(
+                    { editar(item) },
+                    Modifier.size(36.dp).testTag("fila_editar_${item.id}"),
+                    enabled = !item.pendente,
+                ) {
+                    Icon(Icons.Outlined.Edit, "Editar mensagem da fila", Modifier.size(18.dp))
+                }
+                IconButton(
+                    { cancelar(item) },
+                    Modifier.size(36.dp).testTag("fila_cancelar_${item.id}"),
+                    enabled = !item.pendente,
+                ) {
+                    Icon(Icons.Outlined.Close, "Cancelar mensagem da fila", Modifier.size(18.dp))
+                }
+            }
         }
     }
 }

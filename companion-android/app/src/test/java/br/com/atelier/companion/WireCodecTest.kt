@@ -238,6 +238,18 @@ class WireCodecTest {
     // ---------- Fixtures JSON compatíveis com core/src/rede/rpc.rs ----------
 
     @Test
+    fun `TirarDaFila serializa como tirar_da_fila com id e desserializa de volta`() {
+        val q = QuadroRpc.ConversaCmd("req-f", "banc", "conv", 2L, AcaoConversaWire.TirarDaFila(42L))
+        val json = JSONObject(CodecQuadrosRpc.serializar(q))
+        assertEquals("tirar_da_fila", json.getJSONObject("acao").getString("acao"))
+        assertEquals(42L, json.getJSONObject("acao").getLong("id"))
+        val volta = CodecQuadrosRpc.desserializar(CodecQuadrosRpc.serializar(q)) as QuadroRpc.ConversaCmd
+        assertEquals(AcaoConversaWire.TirarDaFila(42L), volta.acao)
+        val rust = """{"tipo":"conversa_cmd","request_uuid":"r","bancada_id":"b","conversa_uuid":"c","geracao_esperada":1,"acao":{"acao":"tirar_da_fila","id":12}}"""
+        assertEquals(AcaoConversaWire.TirarDaFila(12L), (CodecQuadrosRpc.desserializar(rust) as QuadroRpc.ConversaCmd).acao)
+    }
+
+    @Test
     fun `decodifica fixtures exatas emitidas pelo serde do core rust`() {
         val b64Sig = Base64.getEncoder().encodeToString(ByteArray(64) { 7 })
         val sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"

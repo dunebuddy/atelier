@@ -1,5 +1,6 @@
 package br.com.atelier.companion
 
+import br.com.atelier.companion.data.wire.AcaoConversaWire
 import br.com.atelier.companion.data.wire.CodecQuadrosRpc
 import br.com.atelier.companion.data.wire.OpStreaming
 import br.com.atelier.companion.data.wire.ProjecaoConversa
@@ -413,5 +414,104 @@ class ConversaStreamingRealTest {
         ponte.aoComando = { q -> ponte.recebidas.emit(cmdResp(q.requestUuid, false)) }
         repo.enviarMensagem(conv, "oi")
         assertNull(repo.emResposta.value)
+    }
+
+    // ---- fila ("Na fila") ----
+
+    private val filaJson =
+        """[{"id":12,"texto":"primeira","oculto":false,"retorno":null},
+        {"id":13,"texto":"escondida","oculto":true,"retorno":null},
+        {"id":14,"texto":"voltou","oculto":false,"retorno":"x"},
+        {"id":15,"texto":"segunda","oculto":false,"retorno":""}]"""
+
+    @Test
+    fun `snapshot tudo e delta meta atualizam a fila ignorando oculto e retorno`() = comRepo { repo, ponte ->
+        ponte.recebidas.emit(quadro("""{"op":"tudo","trabalhando":true,"fila":$filaJson,"eventos":[]}"""))
+        aguardar { repo.fila.value.isNotEmpty() }
+        assertEquals(listOf(12L, 15L), repo.fila.value.map { it.id })
+        assertEquals("primeira", repo.fila.value[0].texto)
+        // meta sem a chave "fila" não apaga
+        ponte.recebidas.emit(quadro("""{"op":"meta","trabalhando":true}"""))
+        aguardar { repo.emResposta.value == conv }
+        assertEquals(2, repo.fila.value.size)
+        // meta.fila (aninhada) substitui
+        ponte.recebidas.emit(quadro("""{"op":"meta","meta":{"fila":[{"id":20,"texto":"nova","oculto":false,"retorno":null}]}}"""))
+        aguardar { repo.fila.value.map { it.id } == listOf(20L) }
+    }
+
+    @Test
+    fun `enviar com agente ja respondendo cria item otimista e meta fila reconcilia`() = comRepo { repo, ponte ->
+        repo.emResposta.value = conv
+        ponte.aoComando = { q ->
+            // o comando ainda está em voo: o item otimista precisa estar visível
+            assertEquals(listOf(true), repo.fila.value.map { it.pendente })
+            assertTrue(repo.fila.value.single().id < 0)
+            assertEquals("segue", repo.fila.value.single().texto)
+            ponte.recebidas.emit(quadro("""{"op":"meta","fila":[{"id":33,"texto":"segue","oculto":false,"retorno":null}]}"""))
+            ponte.recebidas.emit(cmdResp(q.requestUuid, true))
+        }
+        repo.enviarMensagem(conv, " segue ")
+        aguardar { repo.fila.value.map { it.id } == listOf(33L) }
+        assertFalse(repo.fila.value.single().pendente)
+        assertEquals(conv, repo.emResposta.value)
+    }
+
+    @Test
+    fun `enviar recusado com agente respondendo remove o otimista e mantem em resposta`() = comRepo { repo, ponte ->
+        repo.emResposta.value = conv
+        ponte.aoComando = { q -> ponte.recebidas.emit(cmdResp(q.requestUuid, false)) }
+        repo.enviarMensagem(conv, "segue")
+        assertTrue(repo.fila.value.isEmpty())
+        assertEquals(conv, repo.emResposta.value)
+    }
+
+    @Test
+    fun `tirarDaFila remove e envia TirarDaFila e restaura se falhar`() = comRepo { repo, ponte ->
+        ponte.recebidas.emit(quadro("""{"op":"tudo","fila":$filaJson,"eventos":[]}"""))
+        aguardar { repo.fila.value.size == 2 }
+        ponte.aoComando = { q ->
+            assertEquals(listOf(15L), repo.fila.value.map { it.id })
+            ponte.recebidas.emit(cmdResp(q.requestUuid, true))
+        }
+        repo.tirarDaFila(conv, 12L)
+        val cmd = ponte.enviadas.filterIsInstance<QuadroRpc.ConversaCmd>().last()
+        assertEquals(AcaoConversaWire.TirarDaFila(12L), cmd.acao)
+        assertEquals(listOf(15L), repo.fila.value.map { it.id })
+
+        ponte.aoComando = { q -> ponte.recebidas.emit(cmdResp(q.requestUuid, false)) }
+        repo.tirarDaFila(conv, 15L)
+        assertEquals(listOf(15L), repo.fila.value.map { it.id })
+
+        // id otimista (<= 0) é ignorado: nada vai ao PC
+        val antes = ponte.enviadas.size
+        repo.tirarDaFila(conv, -1L)
+        assertEquals(antes, ponte.enviadas.size)
+    }
+
+    @Test
+    fun `segundo tudo apos reconexao nao apaga eventos anteriores ja carregados`() = comRepo { repo, ponte ->
+        // janela já carregada (como depois de carregarAnteriores): seq 0..3, começo real da conversa
+        ponte.recebidas.emit(
+            quadro(
+                """{"op":"tudo","tem_mais":false,"primeiro_seq":0,"eventos":[
+                {"seq":0,"tipo":"usuario","texto":"a"},{"seq":1,"tipo":"texto","agente":"claude","texto":"r1"},
+                {"seq":2,"tipo":"usuario","texto":"b"},{"seq":3,"tipo":"texto","agente":"claude","texto":"r2"}]}"""
+            )
+        )
+        aguardar { repo.eventos.value.size == 4 }
+        // reconexão: o snapshot novo só traz a última página (seq 2..4) e diz que há mais antes
+        ponte.recebidas.emit(
+            quadro(
+                """{"op":"tudo","tem_mais":true,"primeiro_seq":2,"eventos":[
+                {"seq":2,"tipo":"usuario","texto":"b"},{"seq":3,"tipo":"texto","agente":"claude","texto":"r2"},
+                {"seq":4,"tipo":"usuario","texto":"c"}]}"""
+            )
+        )
+        aguardar { repo.eventos.value.any { it.texto == "c" } }
+        val textos = repo.eventos.value.map { it.texto }
+        assertTrue(textos.toString(), textos.contains("a") && textos.contains("r1") && textos.contains("b"))
+        assertEquals(listOf(0L, 1L, 2L, 3L, 4L), repo.eventos.value.map { it.evento })
+        // o cursor já carregado (mais antigo) continua valendo
+        assertFalse(repo.temMaisAnteriores.value)
     }
 }

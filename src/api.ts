@@ -1088,6 +1088,7 @@ export interface ResultadoAssumir {
 export type AcaoConversaRemota =
   | { acao: "responder"; evento: number; valor: unknown }
   | { acao: "parar" }
+  | { acao: "tirar_da_fila"; id: number }
   | { acao: "enviar"; texto: string; anexos_uuids?: string[]; referencias?: unknown[] }
   | { acao: "permissao"; evento: number; opcao: string; sha256_comando: string; expira_em: number }
   | { acao: "trocar"; agente: string };

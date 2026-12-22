@@ -2084,10 +2084,18 @@ fn agente_nao_vazio(valor: &Value) -> Option<&str> {
     valor.as_str().filter(|agente| !agente.trim().is_empty())
 }
 
+/// Mantém a fila visível ao celular sem os recados internos do atelier.
+pub(super) fn filtrar_fila_para_companion(quadro: &mut Value) {
+    if let Some(fila) = quadro.get_mut("fila").and_then(Value::as_array_mut) {
+        fila.retain(|m| m["retorno"].is_null() && m["oculto"] != true);
+    }
+}
+
 /// Troca os `eventos` de uma foto `op: "tudo"` pela última página leve e anota `tem_mais` e `primeiro_seq`
 /// (campo ausente quando a página é vazia). Vale para a foto inicial de `conversa_assinar` e para qualquer `tudo`
 /// que o ator emitir depois (sync aplicado, desfazer...): o Companion nunca recebe o histórico inteiro.
 pub fn enxugar_foto_para_companion(foto: &mut Value) {
+    filtrar_fila_para_companion(foto);
     if agente_nao_vazio(&foto["meta"]["agente"]).is_none()
         && let Some(agente) = agente_nao_vazio(&foto["conversa"]["agente"])
             .or_else(|| agente_nao_vazio(&foto["agente"]))

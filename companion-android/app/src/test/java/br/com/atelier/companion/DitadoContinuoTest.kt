@@ -1,0 +1,173 @@
+package br.com.atelier.companion
+
+import android.speech.SpeechRecognizer
+import br.com.atelier.companion.platform.voice.AcumuladorDitado
+import br.com.atelier.companion.platform.voice.MotorDitadoContinuo
+import br.com.atelier.companion.platform.voice.MotorDitadoContinuo.Decisao
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** Escuta contínua do ditado (lógica pura): o SO corta em 2–3 s, o ditado não. */
+class DitadoContinuoTest {
+    private fun motor(max: Int = 6) = MotorDitadoContinuo(max).also { it.iniciar() }
+
+    @Test
+    fun `constantes espelham o SpeechRecognizer`() {
+        assertEquals(SpeechRecognizer.ERROR_SPEECH_TIMEOUT, MotorDitadoContinuo.ERROR_SPEECH_TIMEOUT)
+        assertEquals(SpeechRecognizer.ERROR_NO_MATCH, MotorDitadoContinuo.ERROR_NO_MATCH)
+        assertEquals(SpeechRecognizer.ERROR_RECOGNIZER_BUSY, MotorDitadoContinuo.ERROR_RECOGNIZER_BUSY)
+    }
+
+    @Test
+    fun `varios onResults apos pausas acumulam com espaco limpo e reiniciam`() {
+        val m = motor()
+        val a = m.aoResultados("preciso revisar o relatório")
+        assertEquals(Decisao.Reiniciar(80L, "preciso revisar o relatório"), a)
+        val b = m.aoResultados("  e depois mandar para o time ")
+        assertEquals(Decisao.Reiniciar(80L, "preciso revisar o relatório e depois mandar para o time"), b)
+        val c = m.aoResultados("amanhã cedo")
+        assertEquals(
+            Decisao.Reiniciar(80L, "preciso revisar o relatório e depois mandar para o time amanhã cedo"),
+            c,
+        )
+        assertTrue(m.ouvindoContinuo)
+    }
+
+    @Test
+    fun `parcial ao vivo se soma ao acumulado e nao duplica quando o resultado chega`() {
+        val m = motor()
+        m.aoResultados("primeira frase")
+        assertEquals(Decisao.Atualizar("primeira frase segunda"), m.aoParcial("segunda"))
+        assertEquals(Decisao.Atualizar("primeira frase segunda frase"), m.aoParcial("segunda frase"))
+        val r = m.aoResultados("segunda frase") as Decisao.Reiniciar
+        assertEquals("primeira frase segunda frase", r.texto)
+    }
+
+    @Test
+    fun `timeout e no match no meio da frase nao perdem texto nem encerram`() {
+        val m = motor()
+        m.aoParcial("compra leite")
+        val a = m.aoErro(SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+        assertEquals(Decisao.Reiniciar(150L, "compra leite"), a)
+        assertTrue(m.ouvindoContinuo)
+        m.aoReiniciou()
+        m.aoParcial("e pão")
+        val b = m.aoErro(SpeechRecognizer.ERROR_NO_MATCH)
+        assertEquals(Decisao.Reiniciar(150L, "compra leite e pão"), b)
+        assertTrue(m.ouvindoContinuo)
+    }
+
+    @Test
+    fun `recognizer busy recria o reconhecedor`() {
+        val m = motor()
+        val d = m.aoErro(SpeechRecognizer.ERROR_RECOGNIZER_BUSY) as Decisao.Reiniciar
+        assertTrue(d.recriar)
+    }
+
+    @Test
+    fun `silencio total acima do teto termina sem falha`() {
+        val m = motor(max = 3)
+        m.aoResultados("oi")
+        repeat(2) { assertTrue(m.aoErro(SpeechRecognizer.ERROR_NO_MATCH) is Decisao.Reiniciar) }
+        val fim = m.aoErro(SpeechRecognizer.ERROR_NO_MATCH)
+        assertEquals(Decisao.Terminar("oi", false), fim)
+        assertFalse(m.ouvindoContinuo)
+    }
+
+    @Test
+    fun `fala entre silencios zera a contagem de erros`() {
+        val m = motor(max = 3)
+        repeat(2) { m.aoErro(SpeechRecognizer.ERROR_SPEECH_TIMEOUT) }
+        m.aoParcial("voltei")
+        assertTrue(m.aoErro(SpeechRecognizer.ERROR_NO_MATCH) is Decisao.Reiniciar)
+        repeat(2) { assertTrue(m.aoErro(SpeechRecognizer.ERROR_NO_MATCH) is Decisao.Reiniciar) }
+        assertTrue(m.ouvindoContinuo)
+    }
+
+    @Test
+    fun `erro fatal para limpo entregando o que ja foi ouvido`() {
+        for (erro in listOf(
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS,
+            SpeechRecognizer.ERROR_NETWORK,
+            SpeechRecognizer.ERROR_AUDIO,
+            SpeechRecognizer.ERROR_SERVER,
+        )) {
+            val m = motor()
+            m.aoResultados("texto salvo")
+            m.aoParcial("parcial")
+            assertEquals(Decisao.Terminar("texto salvo parcial", true), m.aoErro(erro))
+            assertFalse(m.ouvindoContinuo)
+            // callbacks atrasados do reconhecedor morto são ignorados
+            assertEquals(Decisao.Ignorar, m.aoResultados("fantasma"))
+            assertEquals(Decisao.Ignorar, m.aoErro(SpeechRecognizer.ERROR_NO_MATCH))
+        }
+    }
+
+    @Test
+    fun `encerrar entrega o acumulado completo com o resultado final do SO`() {
+        val m = motor()
+        m.aoResultados("um")
+        m.aoReiniciou()
+        m.aoParcial("dois")
+        assertEquals(Decisao.AguardarEntrega(700L), m.pedirEncerrar())
+        assertTrue(m.ouvindoContinuo)
+        assertEquals(Decisao.Terminar("um dois", false), m.aoResultados("dois"))
+        assertFalse(m.ouvindoContinuo)
+    }
+
+    @Test
+    fun `encerrar sem onResults entrega acumulado mais parcial no prazo`() {
+        val m = motor()
+        m.aoResultados("um")
+        m.aoReiniciou()
+        m.aoParcial("dois três")
+        m.pedirEncerrar()
+        assertEquals(Decisao.Terminar("um dois três", false), m.aoPrazoDeEncerrar())
+        // o prazo atrasado não entrega duas vezes
+        assertEquals(Decisao.Ignorar, m.aoPrazoDeEncerrar())
+    }
+
+    @Test
+    fun `encerrar com no match depois do stop entrega o parcial`() {
+        val m = motor()
+        m.aoParcial("quase")
+        m.pedirEncerrar()
+        assertEquals(Decisao.Terminar("quase", false), m.aoErro(SpeechRecognizer.ERROR_NO_MATCH))
+    }
+
+    @Test
+    fun `encerrar entre dois trechos termina na hora sem esperar o SO`() {
+        val m = motor()
+        m.aoResultados("pronto") // reinício agendado, reconhecedor parado
+        assertEquals(Decisao.Terminar("pronto", false), m.pedirEncerrar())
+    }
+
+    @Test
+    fun `cancelar descarta tudo e ignora callbacks tardios`() {
+        val m = motor()
+        m.aoResultados("não quero isso")
+        m.aoParcial("nem isso")
+        m.cancelar()
+        assertFalse(m.ouvindoContinuo)
+        assertEquals("", m.texto)
+        assertEquals(Decisao.Ignorar, m.aoResultados("tarde"))
+        assertEquals(Decisao.Ignorar, m.pedirEncerrar())
+        // e uma nova sessão começa limpa
+        m.iniciar()
+        assertEquals("", m.texto)
+    }
+
+    @Test
+    fun `acumulador nao duplica repeticao nem texto cumulativo`() {
+        val a = AcumuladorDitado()
+        a.fecharTrecho("olá mundo")
+        a.fecharTrecho("Mundo") // o motor repetiu o fim
+        assertEquals("olá mundo", a.acumulado)
+        a.fecharTrecho("olá mundo como vai") // cumulativo
+        assertEquals("olá mundo como vai", a.acumulado)
+        a.fecharTrecho("   ")
+        assertEquals("olá mundo como vai", a.combinado)
+    }
+}

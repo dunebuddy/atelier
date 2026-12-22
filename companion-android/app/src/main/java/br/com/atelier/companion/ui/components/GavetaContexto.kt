@@ -82,14 +82,57 @@ fun GavetaContexto(
                 atender(p)
             }
         }
-        for (ativa in listOf(true, false)) {
-            item { Secao(if (ativa) "Em andamento" else "Recentes") }
-            val grupo = filtradas.filter { it.emAndamento == ativa }
-            items(if (ativa || busca.isNotBlank()) grupo else grupo.take(1)) { c ->
+        // Conversas ativas = TODAS as dos workspaces ligados no PC (abertas ou com o agente
+        // trabalhando), sem cortar. Quem espera você e quem está respondendo vêm primeiro.
+        val ativas =
+            filtradas
+                .filter { it.ativa }
+                .sortedWith(
+                    compareByDescending<ConversaResumo> { c -> pendencias.any { it.destino == c.id } }
+                        .thenByDescending { it.emAndamento }
+                )
+        item { Secao("Conversas ativas", ativas.size) }
+        if (ativas.isEmpty())
+            item {
+                Text(
+                    "Nenhuma conversa ativa no PC",
+                    color = cores.textSecondary,
+                    style = tipos.bodyMedium,
+                )
+            }
+        items(ativas, key = { "ativa_${it.id}" }) { c ->
+            val esperando = pendencias.any { it.destino == c.id }
+            Linha(
+                if (c.id == atual) Icons.Outlined.RadioButtonChecked
+                else Icons.Outlined.ChatBubbleOutline,
+                c.titulo,
+                detalheDaConversa(c, esperando),
+                destaque = c.id == atual,
+                fim = {
+                    if (c.emAndamento)
+                        CircularProgressIndicator(
+                            Modifier.size(16.dp).testTag("indicador_respondendo"),
+                            strokeWidth = 2.dp,
+                            color = cores.link,
+                        )
+                },
+            ) {
+                abrir(c.id)
+            }
+        }
+        // Recentes só existe quando há conversa fechada no PC (não ativa).
+        val recentes = filtradas.filter { !it.ativa }
+        if (recentes.isNotEmpty()) {
+            item { Secao("Recentes", recentes.size) }
+            items(
+                if (busca.isNotBlank()) recentes else recentes.take(LIMITE_RECENTES),
+                key = { "recente_${it.id}" },
+            ) { c ->
                 Linha(
                     if (c.id == atual) Icons.Outlined.RadioButtonChecked
                     else Icons.Outlined.ChatBubbleOutline,
                     c.titulo,
+                    c.agente?.let(NomeAgente::formatar),
                     destaque = c.id == atual,
                 ) {
                     abrir(c.id)
@@ -123,3 +166,17 @@ fun GavetaContexto(
             abrir(it)
         }
 }
+
+private const val LIMITE_RECENTES = 10
+
+/** Subtítulo da conversa ativa: `Antigravity · respondendo` / `· aguardando você` / `· ativa`. */
+internal fun detalheDaConversa(c: ConversaResumo, esperando: Boolean): String =
+    listOfNotNull(
+            c.agente?.let(NomeAgente::formatar),
+            when {
+                c.emAndamento -> "respondendo"
+                esperando -> "aguardando você"
+                else -> "ativa"
+            },
+        )
+        .joinToString(" · ")

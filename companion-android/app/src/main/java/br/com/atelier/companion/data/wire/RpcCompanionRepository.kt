@@ -267,7 +267,13 @@ class RpcCompanionRepository(
             return conversas.value
         }
         resp.conversas.forEach { geracoesPorConversa[it.conversaUuid] = it.mandatarioGeracao }
-        val lista = resp.conversas.map { it.paraModelo() }
+        // o agente aprendido no `foto`/`meta` sobrevive a uma lista que ainda não o traz
+        val anteriores = conversas.value.associate { it.id to it.agente }
+        val lista =
+            resp.conversas.map { w ->
+                val m = w.paraModelo()
+                if (m.agente == null) m.copy(agente = anteriores[m.id]) else m
+            }
         conversas.value = lista
         // A ativa some da lista (ou ainda não existe): cai na primeira, ou em nenhuma se vazia.
         val ativa = _conversaAtiva.value
@@ -825,9 +831,24 @@ class RpcCompanionRepository(
         }
     }
 
+    /** `foto.conversa.agente` / `meta.conversa.agente`: o agente real da conversa (`antigravity`…). */
+    private fun atualizarAgenteDaConversa(conversa: String, obj: JSONObject) {
+        val agente =
+            (obj.optJSONObject("conversa") ?: obj.optJSONObject("meta"))
+                ?.takeIf { it.has("agente") && !it.isNull("agente") }
+                ?.optString("agente", "")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() } ?: return
+        conversas.update { lista ->
+            if (lista.none { it.id == conversa && it.agente != agente }) lista
+            else lista.map { if (it.id == conversa) it.copy(agente = agente) else it }
+        }
+    }
+
     private fun aplicarSnapshot(conversa: String, json: String) {
         if (!ehAtual(conversa)) return
         val obj = runCatching { JSONObject(json) }.getOrNull() ?: return
+        atualizarAgenteDaConversa(conversa, obj)
         val arr = obj.optJSONArray("eventos")
         val nativo =
             arr != null &&
@@ -890,6 +911,7 @@ class RpcCompanionRepository(
                 if (aplicou) reprojetar(conversa)
             }
             "meta", "trabalhando", "estado" -> {
+                atualizarAgenteDaConversa(conversa, obj)
                 val chave =
                     listOf("trabalhando", "ocupado").firstOrNull { obj.has(it) && !obj.isNull(it) }
                 if (chave != null) refletirTrabalhando(conversa, obj.optBoolean(chave, false))

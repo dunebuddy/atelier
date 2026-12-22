@@ -16,9 +16,11 @@ import java.util.SortedMap
  *
  * Regras de leitura no celular:
  * - `usuario` e `texto` viram balões; `pensamento` fica de fora (milhares de tokens de raciocínio).
- * - `ferramenta` não vira balão: vira uma linha em `acoes` (“Leu x”, “Executou y”, “Editou z”) da
- *   próxima mensagem do agente, ou da anterior quando o turno acaba em ferramenta.
- * - o `evento` de cada mensagem é o `seq` do evento original (único por conversa). O celular só
+ * - `usuario` é o balão do Paulo; TODO o resto que o agente emite até a próxima mensagem do Paulo
+ *   (`texto`, `ferramenta`, `aviso`, `pergunta`, `permissao`, `troca`) vira UM único item (um card):
+ *   os textos em ordem, as ferramentas em `acoes` (“Leu x”, “Executou y”, “Editou z”) e os arquivos
+ *   editados em `arquivos`, com o `agente` real (`antigravity`, `claude-code`…) do turno.
+ * - o `evento` de cada item é o `seq` do primeiro evento dele (único por conversa). O celular só
  *   guarda uma janela do fio (última página + o que foi paginado para cima), então o `seq` é esparso.
  */
 internal object ProjecaoConversa {
@@ -28,7 +30,7 @@ internal object ProjecaoConversa {
     fun compactar(ev: JSONObject): JSONObject {
         if (ev.optString("tipo") != "ferramenta") return ev
         val enxuto = JSONObject()
-        for (k in listOf("tipo", "id", "titulo", "kind", "nome", "status", "oculta", "pai")) {
+        for (k in listOf("tipo", "id", "titulo", "kind", "nome", "status", "oculta", "pai", "agente")) {
             if (ev.has(k) && !ev.isNull(k)) enxuto.put(k, ev.get(k))
         }
         ev.optJSONArray("locais")?.let { enxuto.put("locais", it) }
@@ -60,44 +62,40 @@ internal object ProjecaoConversa {
         ocultarPerguntaEm: Int? = null,
     ): List<EventoConversa> {
         val saida = ArrayList<EventoConversa>(brutos.size / 2 + 1)
+        // O turno do agente: tudo o que ele emite entre duas mensagens do Paulo vira UM item.
+        val textos = ArrayList<String>()
         val acoes = ArrayList<String>()
-        var primeiraAcao = -1
-        var arquivo: String? = null
+        val arquivos = ArrayList<String>()
+        var inicio = -1
+        var agente: String? = null
 
-        fun descarregar() {
-            if (acoes.isEmpty()) return
-            val ultimo = saida.lastOrNull()
-            if (ultimo != null && !ultimo.dePaulo) {
-                saida[saida.lastIndex] =
-                    ultimo.copy(
-                        acoes = ultimo.acoes + acoes,
-                        arquivo = ultimo.arquivo ?: arquivo,
-                    )
-            } else {
-                saida += EventoConversa(
-                    evento = primeiraAcao.toLong(),
-                    conversa = conversa,
-                    texto = "",
-                    acoes = acoes.toList(),
-                    arquivo = arquivo,
-                )
-            }
-            acoes.clear()
-            primeiraAcao = -1
-            arquivo = null
+        fun abrirTurno(i: Int, ev: JSONObject) {
+            if (inicio < 0) inicio = i
+            ev.optString("agente", "").takeIf { it.isNotBlank() && !ev.isNull("agente") }?.let { agente = it }
         }
 
-        fun agente(i: Int, texto: String) {
-            saida += EventoConversa(
-                evento = i.toLong(),
-                conversa = conversa,
-                texto = texto,
-                acoes = acoes.toList(),
-                arquivo = arquivo,
-            )
+        fun descarregar() {
+            if (inicio >= 0 && (textos.isNotEmpty() || acoes.isNotEmpty())) {
+                saida += EventoConversa(
+                    evento = inicio.toLong(),
+                    conversa = conversa,
+                    texto = textos.joinToString("\n\n"),
+                    acoes = acoes.toList(),
+                    arquivo = arquivos.firstOrNull(),
+                    agente = agente,
+                    arquivos = arquivos.toList(),
+                )
+            }
+            textos.clear()
             acoes.clear()
-            primeiraAcao = -1
-            arquivo = null
+            arquivos.clear()
+            inicio = -1
+            agente = null
+        }
+
+        fun acrescentar(i: Int, ev: JSONObject, texto: String) {
+            abrirTurno(i, ev)
+            textos += texto
         }
 
         brutos.forEach { (i, ev) ->
@@ -111,19 +109,19 @@ internal object ProjecaoConversa {
                 }
                 "texto" -> {
                     val texto = ev.optString("texto", "").trim()
-                    if (texto.isNotEmpty()) agente(i, texto)
+                    if (texto.isNotEmpty()) acrescentar(i, ev, texto)
                 }
                 "ferramenta" -> {
                     if (ev.optBoolean("oculta", false) || ev.has("pai") && !ev.isNull("pai")) return@forEach
                     val linha = linhaDaFerramenta(ev) ?: return@forEach
-                    if (primeiraAcao < 0) primeiraAcao = i
+                    abrirTurno(i, ev)
                     acoes += linha
-                    arquivoEditado(ev)?.let { arquivo = it }
+                    arquivoEditado(ev)?.let { if (it !in arquivos) arquivos += it }
                 }
                 "aviso" -> {
                     val texto = ev.optString("texto", "").trim()
                     if (texto.isNotEmpty()) {
-                        agente(i, if (ev.optString("nivel") == "erro") "⚠ $texto" else texto)
+                        acrescentar(i, ev, if (ev.optString("nivel") == "erro") "⚠ $texto" else texto)
                     }
                 }
                 "pergunta" -> {
@@ -139,7 +137,7 @@ internal object ProjecaoConversa {
                             ignorada -> "$pergunta\n(ignorada)"
                             else -> "$pergunta\n(aguardando resposta)"
                         }
-                    agente(i, texto)
+                    acrescentar(i, ev, texto)
                 }
                 "permissao" -> {
                     val titulo = ev.optString("titulo", "").ifEmpty { "uma ação" }
@@ -151,13 +149,13 @@ internal object ProjecaoConversa {
                             ev.optBoolean("ignorada", false) -> "Permissão ignorada: $titulo"
                             else -> "Pede permissão: $titulo"
                         }
-                    agente(i, if (comando != null) "$cabecalho\n${comando.take(400)}" else cabecalho)
+                    acrescentar(i, ev, if (comando != null) "$cabecalho\n${comando.take(400)}" else cabecalho)
                 }
                 "troca" -> {
                     val para = ev.optString("para", "")
                     if (para.isNotEmpty()) {
                         val de = ev.optString("de", "")
-                        agente(i, if (de.isNotEmpty()) "Troca de agente: $de → $para" else "Troca de agente: $para")
+                        acrescentar(i, ev, if (de.isNotEmpty()) "Troca de agente: $de → $para" else "Troca de agente: $para")
                     }
                 }
                 else -> Unit // pensamento, imagem, componente, formulario, mcp_login, retorno, chamado…

@@ -127,6 +127,8 @@ data class ConversaResumoWire(
     val emAndamento: Boolean = false,
     val temWorkspace: Boolean = false,
     val temPlano: Boolean = false,
+    val aberta: Boolean = true,
+    val agente: String? = null,
 ) {
     fun paraModelo(): ConversaResumo =
         ConversaResumo(
@@ -137,6 +139,8 @@ data class ConversaResumoWire(
             emAndamento = emAndamento,
             temWorkspace = temWorkspace,
             temPlano = temPlano,
+            aberta = aberta,
+            agente = agente,
         )
 }
 
@@ -1115,6 +1119,8 @@ object CodecQuadrosRpc {
             .put("em_andamento", c.emAndamento)
             .put("tem_workspace", c.temWorkspace)
             .put("tem_plano", c.temPlano)
+            .put("aberta", c.aberta)
+            .apply { c.agente?.let { put("agente", it) } }
 
     private fun lerConversaResumo(obj: JSONObject): ConversaResumoWire {
         val cap = obj.optJSONObject("capacidades")
@@ -1134,6 +1140,8 @@ object CodecQuadrosRpc {
             emAndamento = obj.optBoolean("em_andamento", false),
             temWorkspace = obj.optBoolean("tem_workspace", false),
             temPlano = obj.optBoolean("tem_plano", false),
+            aberta = obj.optBoolean("aberta", true),
+            agente = obj.optString("agente", "").takeIf { it.isNotBlank() && !obj.isNull("agente") },
         )
     }
 

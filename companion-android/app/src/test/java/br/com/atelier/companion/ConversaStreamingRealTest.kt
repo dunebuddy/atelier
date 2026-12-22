@@ -109,23 +109,47 @@ class ConversaStreamingRealTest {
     // ---- projeção ----
 
     @Test
-    fun `projecao agrupa ferramentas em acoes e ignora pensamento e subagente`() {
+    fun `projecao junta todo o turno do agente em um unico card com o agente real`() {
         val msgs = ProjecaoConversa.projetar(conv, brutos(snapshot), ocultarPerguntaEm = 9)
-        // usuario(0), texto(2) com ferramentas 3-5 no próximo texto(7), aviso(8) e as acoes finais (10)
-        assertEquals(listOf(0L, 2L, 7L, 8L), msgs.map { it.evento })
+        // usuario(0) + UM card do agente (textos 2, 7, aviso 8 e todas as ferramentas, inclusive a do fim)
+        assertEquals(listOf(0L, 2L), msgs.map { it.evento })
         assertTrue(msgs[0].dePaulo)
         assertEquals("Corrige o Companion", msgs[0].texto)
-        assertFalse(msgs[1].dePaulo)
-        assertEquals("Vou ler os arquivos.", msgs[1].texto)
-        assertTrue(msgs[1].acoes.isEmpty())
-        assertEquals("Pronto, ajustei.", msgs[2].texto)
+        assertEquals(null, msgs[0].agente)
+        val card = msgs[1]
+        assertFalse(card.dePaulo)
+        assertEquals("claude", card.agente)
+        assertEquals("Vou ler os arquivos.\n\nPronto, ajustei.\n\nServidor lento", card.texto)
         assertEquals(
-            listOf("Leu Quadros.kt", "Executou gradlew test", "Editou Quadros.kt"),
-            msgs[2].acoes,
+            listOf("Leu Quadros.kt", "Executou gradlew test", "Editou Quadros.kt", "Executou git status"),
+            card.acoes,
         )
-        assertEquals("/src/Quadros.kt", msgs[2].arquivo)
-        // ferramenta do fim do turno se junta à última mensagem do agente (aviso)
-        assertEquals(listOf("Executou git status"), msgs[3].acoes)
+        assertEquals("/src/Quadros.kt", card.arquivo)
+        assertEquals(listOf("/src/Quadros.kt"), card.arquivos)
+    }
+
+    @Test
+    fun `cada mensagem do Paulo abre um novo card e o evento e o seq do primeiro do turno`() {
+        val j =
+            """{"eventos":[
+            {"tipo":"usuario","texto":"a"},
+            {"tipo":"texto","agente":"antigravity","texto":"r1"},
+            {"tipo":"ferramenta","agente":"antigravity","titulo":"ls","kind":"execute"},
+            {"tipo":"ferramenta","agente":"antigravity","titulo":"Edit A.kt","kind":"edit","diffs":[{"caminho":"/A.kt"}]},
+            {"tipo":"ferramenta","agente":"antigravity","titulo":"Edit B.kt","kind":"edit","diffs":[{"caminho":"/B.kt"}]},
+            {"tipo":"texto","agente":"antigravity","texto":"**r2**"},
+            {"tipo":"usuario","texto":"b"},
+            {"tipo":"ferramenta","agente":"codex","titulo":"pwd","kind":"execute"},
+            {"tipo":"texto","agente":"codex","texto":"r3"}]}"""
+        val msgs = ProjecaoConversa.projetar(conv, brutos(j))
+        assertEquals(listOf(0L, 1L, 6L, 7L), msgs.map { it.evento })
+        assertEquals(listOf(true, false, true, false), msgs.map { it.dePaulo })
+        assertEquals("r1\n\n**r2**", msgs[1].texto)
+        assertEquals("antigravity", msgs[1].agente)
+        assertEquals(listOf("/A.kt", "/B.kt"), msgs[1].arquivos)
+        assertEquals("/A.kt", msgs[1].arquivo)
+        assertEquals("codex", msgs[3].agente)
+        assertEquals(listOf("Executou pwd"), msgs[3].acoes)
     }
 
     @Test
@@ -249,7 +273,7 @@ class ConversaStreamingRealTest {
         aguardar { repo.eventos.value.isNotEmpty() }
         val msgs = repo.eventos.value.filter { it.conversa == conv }
         // a pergunta aberta vira cartão: sai do histórico
-        assertEquals(listOf(0L, 2L, 7L, 8L), msgs.map { it.evento })
+        assertEquals(listOf(0L, 2L), msgs.map { it.evento })
         assertEquals(conv, repo.emResposta.value)
         assertEquals(9L, repo.pergunta.value.evento)
         assertEquals(conv, repo.pergunta.value.conversa)
@@ -301,7 +325,7 @@ class ConversaStreamingRealTest {
 
     @Test
     fun `delta com seq longe entra direto no fio sem pedir snapshot`() = comRepo { repo, ponte ->
-        ponte.recebidas.emit(quadro("""{"op":"tudo","eventos":[{"tipo":"texto","texto":"a"}]}"""))
+        ponte.recebidas.emit(quadro("""{"op":"tudo","eventos":[{"tipo":"usuario","texto":"a"}]}"""))
         aguardar { repo.eventos.value.size == 1 }
         ponte.recebidas.emit(quadro("""{"op":"ev","i":7,"ev":{"tipo":"texto","texto":"longe"}}"""))
         aguardar { repo.eventos.value.size == 2 }

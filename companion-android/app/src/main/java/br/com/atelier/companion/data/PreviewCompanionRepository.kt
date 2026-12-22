@@ -129,7 +129,8 @@ class PreviewCompanionRepository(
     private var turno = 0L
 
     private fun adicionar(id: String, texto: String, dePaulo: Boolean = false): Long {
-        val evento = EventoConversa(++sequencia, id, texto, dePaulo)
+        val agente = if (dePaulo) null else Cenario.conversas.find { it.id == id }?.agente
+        val evento = EventoConversa(++sequencia, id, texto, dePaulo, agente = agente)
         eventos.update { it + evento }
         return evento.evento
     }

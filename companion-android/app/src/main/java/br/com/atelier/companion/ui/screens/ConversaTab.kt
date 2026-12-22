@@ -142,7 +142,7 @@ fun ConversaTab(
                     }
                 }
             }
-            items(inicio, key = { "m${it.evento}" }) { Mensagem(it, alterados, abrir) }
+            items(inicio, key = { "m${it.evento}" }) { Mensagem(it, alterados, abrir, conversa.agente) }
             if (temCartoes) {
                 if (temPermissao) {
                     item(key = "cartao_permissao") {
@@ -161,7 +161,7 @@ fun ConversaTab(
                 }
             }
             items(historico.drop(inicio.size), key = { "m${it.evento}" }) {
-                Mensagem(it, alterados, abrir)
+                Mensagem(it, alterados, abrir, conversa.agente)
             }
         }
         VoiceComposer(

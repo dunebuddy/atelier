@@ -117,13 +117,35 @@ fun VoiceComposer(
                 )
             }
             if (ouvindo) {
-                Text(
-                    if (simular) "Ouvindo… (simulação)"
-                    else if (parcial.isEmpty()) "Ouvindo…" else "Ouvindo… $parcial",
-                    Modifier.weight(1f),
-                    color = cores.link,
-                    maxLines = 3,
-                )
+                // Prévia ao vivo: trechos já fechados + parcial. Cresce com a fala e rola sozinha.
+                val rolagem = rememberScrollState()
+                val aoVivo = if (simular) "" else parcial
+                LaunchedEffect(aoVivo) { rolagem.animateScrollTo(rolagem.maxValue) }
+                Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
+                    Text(
+                        if (simular) "Ouvindo… (simulação)" else "Ouvindo… toque em Parar quando terminar",
+                        color = cores.link,
+                        style = tipos.labelMedium,
+                    )
+                    if (aoVivo.isNotEmpty())
+                        Text(
+                            aoVivo,
+                            Modifier.heightIn(max = 132.dp)
+                                .verticalScroll(rolagem)
+                                .padding(top = 4.dp)
+                                .testTag("previa_ditado"),
+                            color = cores.textPrimary,
+                            style = tipos.bodyLarge,
+                        )
+                }
+                TextButton(
+                    {
+                        if (simular) simular = false else ditado.encerrar()
+                    },
+                    Modifier.testTag("btn_parar_ditado"),
+                ) {
+                    Text("Parar", color = cores.link, style = tipos.labelLarge)
+                }
                 IconButton(
                     {
                         simular = false

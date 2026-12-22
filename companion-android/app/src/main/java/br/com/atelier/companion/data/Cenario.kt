@@ -16,11 +16,13 @@ internal object Cenario {
                 emAndamento = true,
                 temWorkspace = true,
                 temPlano = true,
+                agente = "antigravity",
             ),
-            ConversaResumo("b57aa21", "Rotina de ingestão", "arch", CapacidadesConversa(), true),
-            ConversaResumo("cec2107", "Revisão mensal", "arch", CapacidadesConversa(enviar = true)),
-            ConversaResumo("d9324fa", "Catálogo de métricas", "arch", CapacidadesConversa()),
-            ConversaResumo("e998106", "Caderno de decisões", "arch", CapacidadesConversa()),
+            ConversaResumo("b57aa21", "Rotina de ingestão", "arch", CapacidadesConversa(), true, agente = "claude-code"),
+            ConversaResumo("cec2107", "Revisão mensal", "arch", CapacidadesConversa(enviar = true), agente = "codex"),
+            // as duas últimas já foram fechadas no PC: aparecem em "Recentes"
+            ConversaResumo("d9324fa", "Catálogo de métricas", "arch", CapacidadesConversa(), aberta = false, agente = "opencode"),
+            ConversaResumo("e998106", "Caderno de decisões", "arch", CapacidadesConversa(), aberta = false, agente = "pi"),
         )
     val eventos =
         listOf(
@@ -44,16 +46,20 @@ internal object Cenario {
                         "Executou git diff",
                     ),
                 arquivo = "artefatos/custos.sql",
+                agente = "antigravity",
+                arquivos = listOf("artefatos/custos.sql"),
             ),
             EventoConversa(
                 1,
                 "b57aa21",
                 "A importação está em curso. Ainda faltam dois lotes de novembro.",
+                agente = "claude-code",
             ),
             EventoConversa(
                 1,
                 "cec2107",
                 "Fechei a revisão de outubro. O próximo passo é conferir os lançamentos de novembro.",
+                agente = "codex",
             ),
             EventoConversa(
                 1,

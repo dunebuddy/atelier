@@ -4,6 +4,6 @@ package br.com.atelier.companion.platform.voice
 sealed interface EstadoDitado {
     data object Ocioso : EstadoDitado
 
-    /** Escutando; [parcial] é o texto reconhecido até agora (ao vivo). */
+    /** Escutando; [parcial] é TODO o texto reconhecido até agora (trechos fechados + o que está sendo falado). */
     data class Ouvindo(val parcial: String = "") : EstadoDitado
 }

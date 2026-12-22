@@ -1039,6 +1039,126 @@ export function SecaoRede({
   const qtdDisponiveisOutros = bancadasRede.filter((b) => b.na_rede && !b.presente_local).length;
   const qtdLocaisFora = bancadasRede.filter((b) => !b.na_rede && b.presente_local).length;
 
+  const bancadasLocaisResumo = bancadasRede.filter((b) => b.presente_local);
+  const bancadasOutrosPcsResumo = bancadasRede.filter((b) => !b.presente_local);
+
+  const renderLinhaBancadaResumo = (b: BancadaRedeUi) => {
+    const ocupado = ocupadoBancadaId === b.bancada_id;
+    return (
+    <div key={b.bancada_id} className="rede-resumo-linha">
+      <div className="rede-resumo-info">
+        <div className="rede-resumo-topo">
+          <strong>{b.nome}</strong>
+          {renderBadgeBancadaResumo(b)}
+        </div>
+        {b.na_rede && (
+          <span className="rede-sync-dispositivos">
+            {b.em_dispositivos.length > 0
+              ? `Em: ${b.em_dispositivos.join(", ")}`
+              : "No Warp"}
+          </span>
+        )}
+      </div>
+      <div className="rede-sync-acoes">
+        {b.oculta_local ? (
+          <button
+            type="button"
+            className="btn rede-btn-compacto"
+            disabled={ocupado}
+            title="Volta a exibir esta bancada para o Warp neste computador."
+            onClick={() => alterarVisibilidadeResumo(b, false)}
+          >
+            <Eye size={13} /> Tornar visível
+          </button>
+        ) : !b.na_rede && b.presente_local && b.caminho_local ? (
+          <>
+            <button
+              type="button"
+              className="btn rede-btn-compacto"
+              disabled={ocupado}
+              onClick={() => publicarBancadaResumo(b)}
+            >
+              <CloudUpload size={13} /> Publicar no Warp
+            </button>
+            <button
+              type="button"
+              className="btn rede-btn-discreto"
+              disabled={ocupado}
+              title={TOOLTIP_INVISIVEL}
+              onClick={() => alterarVisibilidadeResumo(b, true)}
+            >
+              <EyeOff size={13} /> Tornar invisível
+            </button>
+          </>
+        ) : b.na_rede && !b.presente_local ? (
+          <>
+            <button
+              type="button"
+              className="btn primario rede-btn-compacto"
+              disabled={ocupado}
+              onClick={() => alterarSyncResumo(b, true)}
+            >
+              <CloudDownload size={13} /> Sincronizar neste PC
+            </button>
+            <button
+              type="button"
+              className="btn rede-btn-discreto"
+              disabled={ocupado}
+              title={TOOLTIP_INVISIVEL}
+              onClick={() => alterarVisibilidadeResumo(b, true)}
+            >
+              <EyeOff size={13} /> Tornar invisível
+            </button>
+          </>
+        ) : b.na_rede && b.sincronizando ? (
+          <>
+            <button
+              type="button"
+              className="btn rede-btn-compacto"
+              disabled={ocupado}
+              title="Para de sincronizar neste computador mantendo os arquivos locais (nunca apaga nos outros PCs)."
+              onClick={() => alterarSyncResumo(b, false)}
+            >
+              <Pause size={13} /> Parar sync
+            </button>
+            <button
+              type="button"
+              className="btn rede-btn-discreto"
+              disabled={ocupado}
+              title={TOOLTIP_INVISIVEL}
+              onClick={() => alterarVisibilidadeResumo(b, true)}
+            >
+              <EyeOff size={13} /> Tornar invisível
+            </button>
+          </>
+        ) : b.na_rede && !b.sincronizando ? (
+          <>
+            {!b.tem_conflito && (
+              <button
+                type="button"
+                className="btn rede-btn-compacto"
+                disabled={ocupado}
+                onClick={() => alterarSyncResumo(b, true)}
+              >
+                <Cloud size={13} /> Sincronizar aqui
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn rede-btn-discreto"
+              disabled={ocupado}
+              title={TOOLTIP_INVISIVEL}
+              onClick={() => alterarVisibilidadeResumo(b, true)}
+            >
+              <EyeOff size={13} /> Tornar invisível
+            </button>
+          </>
+        ) : null}
+      </div>
+    </div>
+    );
+  };
+
   const renderBadgeBancadaResumo = (b: BancadaRedeUi) => {
     if (b.tem_conflito) return <span className="tag cor-yellow">Conflito pendente</span>;
     if (b.oculta_local) return <span className="tag cor-gray">Invisível neste PC</span>;
@@ -2103,7 +2223,7 @@ export function SecaoRede({
           <div className="auto-bloco">
             <div className="auto-cabeca">
               <Package size={16} />
-              <strong>Bancadas nesta máquina</strong>
+              <strong>Bancadas no Warp</strong>
               {aoIrBancadas && (
                 <button
                   type="button"
@@ -2116,127 +2236,24 @@ export function SecaoRede({
               )}
             </div>
             <p className="rede-resumo-contagem">
-              {qtdSincronizandoAqui} sincronizando aqui · {qtdDisponiveisOutros} disponíveis em outros PCs ·{" "}
-              {qtdLocaisFora} locais
+              {qtdSincronizandoAqui} sincronizando aqui · {qtdDisponiveisOutros}{" "}
+              {qtdDisponiveisOutros === 1 ? "disponível" : "disponíveis"} em outros PCs · {qtdLocaisFora}{" "}
+              {qtdLocaisFora === 1 ? "local" : "locais"}
             </p>
             {bancadasRede.length > 0 ? (
               <div className="rede-resumo-lista">
-                {bancadasRede.map((b) => {
-                  const ocupado = ocupadoBancadaId === b.bancada_id;
-                  return (
-                    <div key={b.bancada_id} className="rede-resumo-linha">
-                      <div className="rede-resumo-info">
-                        <div className="rede-resumo-topo">
-                          <strong>{b.nome}</strong>
-                          {renderBadgeBancadaResumo(b)}
-                        </div>
-                        {b.na_rede && (
-                          <span className="rede-sync-dispositivos">
-                            {b.em_dispositivos.length > 0
-                              ? `Em: ${b.em_dispositivos.join(", ")}`
-                              : "No Warp"}
-                          </span>
-                        )}
-                      </div>
-                      <div className="rede-sync-acoes">
-                        {b.oculta_local ? (
-                          <button
-                            type="button"
-                            className="btn rede-btn-compacto"
-                            disabled={ocupado}
-                            title="Volta a exibir esta bancada para o Warp neste computador."
-                            onClick={() => alterarVisibilidadeResumo(b, false)}
-                          >
-                            <Eye size={13} /> Tornar visível
-                          </button>
-                        ) : !b.na_rede && b.presente_local && b.caminho_local ? (
-                          <>
-                            <button
-                              type="button"
-                              className="btn rede-btn-compacto"
-                              disabled={ocupado}
-                              onClick={() => publicarBancadaResumo(b)}
-                            >
-                              <CloudUpload size={13} /> Publicar no Warp
-                            </button>
-                            <button
-                              type="button"
-                              className="btn rede-btn-discreto"
-                              disabled={ocupado}
-                              title={TOOLTIP_INVISIVEL}
-                              onClick={() => alterarVisibilidadeResumo(b, true)}
-                            >
-                              <EyeOff size={13} /> Tornar invisível
-                            </button>
-                          </>
-                        ) : b.na_rede && !b.presente_local ? (
-                          <>
-                            <button
-                              type="button"
-                              className="btn primario rede-btn-compacto"
-                              disabled={ocupado}
-                              onClick={() => alterarSyncResumo(b, true)}
-                            >
-                              <CloudDownload size={13} /> Sincronizar neste PC
-                            </button>
-                            <button
-                              type="button"
-                              className="btn rede-btn-discreto"
-                              disabled={ocupado}
-                              title={TOOLTIP_INVISIVEL}
-                              onClick={() => alterarVisibilidadeResumo(b, true)}
-                            >
-                              <EyeOff size={13} /> Tornar invisível
-                            </button>
-                          </>
-                        ) : b.na_rede && b.sincronizando ? (
-                          <>
-                            <button
-                              type="button"
-                              className="btn rede-btn-compacto"
-                              disabled={ocupado}
-                              title="Para de sincronizar neste computador mantendo os arquivos locais (nunca apaga nos outros PCs)."
-                              onClick={() => alterarSyncResumo(b, false)}
-                            >
-                              <Pause size={13} /> Parar sync
-                            </button>
-                            <button
-                              type="button"
-                              className="btn rede-btn-discreto"
-                              disabled={ocupado}
-                              title={TOOLTIP_INVISIVEL}
-                              onClick={() => alterarVisibilidadeResumo(b, true)}
-                            >
-                              <EyeOff size={13} /> Tornar invisível
-                            </button>
-                          </>
-                        ) : b.na_rede && !b.sincronizando ? (
-                          <>
-                            {!b.tem_conflito && (
-                              <button
-                                type="button"
-                                className="btn rede-btn-compacto"
-                                disabled={ocupado}
-                                onClick={() => alterarSyncResumo(b, true)}
-                              >
-                                <Cloud size={13} /> Sincronizar aqui
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              className="btn rede-btn-discreto"
-                              disabled={ocupado}
-                              title={TOOLTIP_INVISIVEL}
-                              onClick={() => alterarVisibilidadeResumo(b, true)}
-                            >
-                              <EyeOff size={13} /> Tornar invisível
-                            </button>
-                          </>
-                        ) : null}
-                      </div>
-                    </div>
-                  );
-                })}
+                {bancadasLocaisResumo.length > 0 && (
+                  <>
+                    <div className="rede-resumo-subtitulo">Nesta máquina</div>
+                    {bancadasLocaisResumo.map(renderLinhaBancadaResumo)}
+                  </>
+                )}
+                {bancadasOutrosPcsResumo.length > 0 && (
+                  <>
+                    <div className="rede-resumo-subtitulo">Disponíveis em outros PCs</div>
+                    {bancadasOutrosPcsResumo.map(renderLinhaBancadaResumo)}
+                  </>
+                )}
               </div>
             ) : (
               <p className="dica" style={{ marginBottom: 0 }}>

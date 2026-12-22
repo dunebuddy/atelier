@@ -346,10 +346,16 @@ class RpcCompanionRepository(
         tarefas.value = ativas + todas.filter { it.concluida }.asReversed()
     }
 
-    /** `conversa.estado.plano.itens` (snapshot `tudo` e delta `meta`). */
+    /**
+     * `estado` do quadro. O desktop (`Quadro::resumo()` e o delta `meta`) manda na RAIZ; o formato antigo
+     * aninhava em `conversa.estado`. Os dois são aceitos.
+     */
+    private fun estadoDoQuadro(obj: JSONObject): JSONObject? =
+        obj.optJSONObject("estado") ?: obj.optJSONObject("conversa")?.optJSONObject("estado")
+
+    /** `estado.plano.itens` (snapshot `tudo` e delta `meta`). */
     private fun atualizarPlanoDoEstado(obj: JSONObject) {
-        val planoObj =
-            obj.optJSONObject("conversa")?.optJSONObject("estado")?.optJSONObject("plano") ?: return
+        val planoObj = estadoDoQuadro(obj)?.optJSONObject("plano") ?: return
         val itens = planoObj.optJSONArray("itens") ?: JSONArray()
         plano.value =
             (0 until itens.length()).mapNotNull { i ->
@@ -365,10 +371,9 @@ class RpcCompanionRepository(
             }
     }
 
-    /** `conversa.estado.esperas` (CI no GitHub Actions etc.). */
+    /** `estado.esperas` (CI no GitHub Actions etc.). */
     private fun atualizarEsperasDoEstado(obj: JSONObject) {
-        val arr =
-            obj.optJSONObject("conversa")?.optJSONObject("estado")?.optJSONArray("esperas") ?: return
+        val arr = estadoDoQuadro(obj)?.optJSONArray("esperas") ?: return
         esperasEstado =
             (0 until arr.length()).mapNotNull { i ->
                 val e = arr.optJSONObject(i) ?: return@mapNotNull null

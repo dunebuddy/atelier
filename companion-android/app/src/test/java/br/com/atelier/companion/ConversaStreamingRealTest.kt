@@ -610,6 +610,47 @@ class ConversaStreamingRealTest {
 
     // ---- aba Tarefas: campos ricos, ordem e proteção do streaming ----
 
+    @Test
+    fun `estado na raiz do quadro, como o desktop manda no tudo e no meta, atualiza plano e esperas ao vivo`() =
+        comRepo { repo, ponte ->
+            // Quadro::resumo() põe "estado" na RAIZ, fora de "conversa" (core/src/conversa/mod.rs).
+            ponte.recebidas.emit(
+                quadro(
+                    """{"op":"tudo","conversa":{"id":43,"titulo":"Conversa 43","mandatario_geracao":1},
+                    "estado":{"plano":{"itens":[
+                        {"texto":"Ler código","estado":"feito"},{"texto":"Editar","estado":"fazendo"},{"texto":"Testar","estado":"pendente"}]},
+                      "esperas":[{"o_que":"CI do GitHub Actions","vigiado":true,"fim":null,"detalhe":null}]},
+                    "trabalhando":true,"iniciando":false,"fila":[],"equipe":[],"pendencias":[],"eventos":[]}"""
+                )
+            )
+            aguardar { repo.tarefas.value.isNotEmpty() }
+            assertEquals(listOf("Ler código", "Editar", "Testar"), repo.plano.value.map { it.titulo })
+            assertEquals(listOf(true, false, false), repo.plano.value.map { it.concluido })
+            assertTrue(repo.plano.value[1].atual)
+            val espera = repo.tarefas.value.single()
+            assertEquals("CI do GitHub Actions", espera.titulo)
+            assertEquals("Acompanhando CI", espera.agora)
+            assertEquals("esperando", espera.estado)
+            assertFalse(espera.concluida)
+
+            // delta meta com "estado" na raiz: plano avança e a espera fecha
+            ponte.recebidas.emit(
+                quadro(
+                    """{"op":"meta","conversa":{"id":43,"mandatario_geracao":1},
+                    "estado":{"plano":{"itens":[
+                        {"texto":"Ler código","estado":"feito"},{"texto":"Editar","estado":"feito"},{"texto":"Testar","estado":"fazendo"}]},
+                      "esperas":[{"o_que":"CI do GitHub Actions","vigiado":true,"fim":"ok","detalhe":"CI verde"}]},
+                    "trabalhando":true,"fila":[],"equipe":[]}"""
+                )
+            )
+            aguardar { repo.tarefas.value.single().concluida }
+            assertEquals(listOf(true, true, false), repo.plano.value.map { it.concluido })
+            assertTrue(repo.plano.value[2].atual)
+            assertEquals("CI verde", repo.tarefas.value.single().agora)
+            assertEquals("ok", repo.tarefas.value.single().estado)
+            assertEquals(3, repo.plano.value.size)
+        }
+
     private val equipeRica =
         """{"op":"equipe","equipe":[
           {"id":1,"tarefa":"Primeira feita","agente":"codex","modelo":"GPT 5","estado":"pronta",

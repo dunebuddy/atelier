@@ -79,7 +79,7 @@ fun SwarmScreen(sessao: Sessao, inicio: String, fechar: () -> Unit) {
                     }
                 }
                 key(canal.id) {
-                    VoiceComposer(CapacidadesConversa(enviar = true), false, true, {}) {
+                    VoiceComposer(CapacidadesConversa(enviar = true)) {
                         sessao.executar { responderAjudaSwarm(canal.id, it) }
                     }
                 }

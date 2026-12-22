@@ -28,6 +28,8 @@ fun ConversaTab(
     val permissao by repo.permissao.collectAsState()
     val alterados by repo.alterados.collectAsState()
     val turno by repo.emResposta.collectAsState()
+    val plano by repo.plano.collectAsState()
+    val pensando = turno == conversa.id
     val temMais by repo.temMaisAnteriores.collectAsState()
     val carregandoAnteriores by repo.carregandoAnteriores.collectAsState()
     val erroAnteriores by repo.erroAnteriores.collectAsState()
@@ -122,6 +124,13 @@ fun ConversaTab(
             if (turno == null) acompanhar = false
         }
     }
+    // O card "pensando…" é o último item: ao começar o turno, rola até ele.
+    LaunchedEffect(pensando) {
+        if (pensando && rolouAoAbrir && !lista.isScrollInProgress) {
+            lista.scrollToItem(lista.layoutInfo.totalItemsCount - 1)
+            lista.scrollBy(1_000_000f)
+        }
+    }
     Column(Modifier.fillMaxSize().testTag("aba_conteudo_conversa")) {
         LazyColumn(
             Modifier.weight(1f).fillMaxWidth().testTag("lista_conversa"),
@@ -163,12 +172,18 @@ fun ConversaTab(
             items(historico.drop(inicio.size), key = { "m${it.evento}" }) {
                 Mensagem(it, alterados, abrir, conversa.agente)
             }
+            if (pensando) {
+                item(key = "agente_pensando") {
+                    AgentePensando(
+                        conversa.agente,
+                        plano.firstOrNull { it.atual && !it.concluido }?.titulo,
+                        conversa.capacidades.parar,
+                    ) { sessao.executar { pararTurno(conversa.id) } }
+                }
+            }
         }
         VoiceComposer(
             conversa.capacidades,
-            turno == conversa.id,
-            turno == null,
-            { sessao.executar { pararTurno(conversa.id) } },
         ) {
             acompanhar = true
             sessao.executar { enviarMensagem(conversa.id, it) }

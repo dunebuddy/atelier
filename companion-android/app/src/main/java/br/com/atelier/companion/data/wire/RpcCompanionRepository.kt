@@ -73,6 +73,10 @@ class RpcCompanionRepository(
     override val eventos = MutableStateFlow<List<EventoConversa>>(emptyList())
     override val emResposta = MutableStateFlow<String?>(null)
 
+    /** Geração do último envio: só o envio mais recente pode reverter o `emResposta` otimista. */
+    @Volatile private var geracaoEnvio = 0L
+    @Volatile private var envioEmVoo = false
+
     /**
      * Janela do fio bruto (compactado) por conversa, chaveada pelo `seq` real do desktop. Só a
      * conversa aberta mora aqui (efêmero): a última página do snapshot + o que foi paginado para
@@ -154,6 +158,7 @@ class RpcCompanionRepository(
     }
 
     fun encerrar() {
+        emResposta.value = null
         cancelarComandosMutantesPendentes("repositorio_encerrado")
         pendentes.values.forEach { it.cancel() }
         pendentes.clear()
@@ -275,6 +280,11 @@ class RpcCompanionRepository(
                 if (m.agente == null) m.copy(agente = anteriores[m.id]) else m
             }
         conversas.value = lista
+        // Sincroniza o turno com o servidor após reconexão (sem envio em voo, o `ok` pode atrasar).
+        val emR = emResposta.value
+        if (emR != null && lista.any { it.id == emR && !it.emAndamento } && !envioEmVoo) {
+            emResposta.value = null
+        }
         // A ativa some da lista (ou ainda não existe): cai na primeira, ou em nenhuma se vazia.
         val ativa = _conversaAtiva.value
         if (ativa == null || lista.none { it.id == ativa }) {
@@ -441,6 +451,7 @@ class RpcCompanionRepository(
     override suspend fun reconectar() {
         // Regra de ouro: NUNCA reenviar comandos mutantes pendentes ao reconectar.
         cancelarComandosMutantesPendentes("reconexao_em_curso")
+        emResposta.value = null
         val atual = conexao.value
         if (atual != null) {
             conexao.value = atual.copy(reconectando = true)
@@ -526,14 +537,24 @@ class RpcCompanionRepository(
     override suspend fun enviarMensagem(conversa: String, texto: String) {
         if (texto.isBlank()) return
         val reqId = gerarUuid()
+        // Feedback otimista: o card "pensando…" e o botão Parar aparecem já, antes da resposta.
+        // Um `fim`/`trabalhando=false` que chegue antes do `ok` limpa o estado (e o `ok` não o
+        // reativa); falha no comando reverte.
+        val geracao = ++geracaoEnvio
+        emResposta.value = conversa
+        envioEmVoo = true
         val resp =
-            enviarComandoMutante(
-                requestUuid = reqId,
-                conversaUuid = conversa,
-                acao = AcaoConversaWire.Enviar(texto = texto.trim()),
-            ) ?: return
-        if (resp.ok) {
-            emResposta.value = conversa
+            try {
+                enviarComandoMutante(
+                    requestUuid = reqId,
+                    conversaUuid = conversa,
+                    acao = AcaoConversaWire.Enviar(texto = texto.trim()),
+                )
+            } finally {
+                if (geracao == geracaoEnvio) envioEmVoo = false
+            }
+        if ((resp == null || !resp.ok) && geracao == geracaoEnvio && emResposta.value == conversa) {
+            emResposta.value = null
         }
     }
 
@@ -824,6 +845,9 @@ class RpcCompanionRepository(
 
     /** `trabalhando` do servidor decide se a conversa está em turno (botão de parar). */
     private fun refletirTrabalhando(conversa: String, trabalhando: Boolean) {
+        conversas.update { l ->
+            l.map { if (it.id == conversa && it.emAndamento != trabalhando) it.copy(emAndamento = trabalhando) else it }
+        }
         if (trabalhando) {
             emResposta.value = conversa
         } else if (emResposta.value == conversa) {

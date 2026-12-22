@@ -209,6 +209,8 @@ class ConversaStreamingRealTest {
     private class Ponte : PonteTransporte {
         val enviadas = CopyOnWriteArrayList<QuadroRpc>()
         val recebidas = MutableSharedFlow<String>(extraBufferCapacity = 256)
+        /** Gancho de teste: o que o "servidor" devolve a um `conversa_cmd` (nada = sem resposta). */
+        var aoComando: (suspend (QuadroRpc.ConversaCmd) -> Unit)? = null
 
         override suspend fun reconectar(rota: RotaRede) = true
 
@@ -226,6 +228,10 @@ class ConversaStreamingRealTest {
                             vigenciaAte = 1_900_000_000L,
                             bancadasAutorizadas = listOf("banc-1"),
                         )
+                    is QuadroRpc.ConversaCmd -> {
+                        aoComando?.invoke(q)
+                        return
+                    }
                     is QuadroRpc.ConversaListarReq -> QuadroRpc.ConversaListarResp(q.requestUuid, true, emptyList())
                     else -> return
                 }
@@ -363,5 +369,49 @@ class ConversaStreamingRealTest {
         ponte.recebidas.emit(quadro("""{"evento":2,"texto":"Resposta final","concluido":true}"""))
         aguardar { repo.emResposta.value == null }
         assertEquals("Resposta final", repo.eventos.value[1].texto)
+    }
+
+    private fun cmdResp(req: String, ok: Boolean) =
+        CodecQuadrosRpc.serializar(
+            QuadroRpc.ConversaCmdResp(req, ok, if (ok) null else "recusado", if (ok) null else "erro_x")
+        )
+
+    @Test
+    fun `enviar ativa em resposta na hora e fim limpa`() = comRepo { repo, ponte ->
+        ponte.aoComando = { q ->
+            // o PC ainda não confirmou o comando, e o turno já começou
+            ponte.recebidas.emit(quadro("""{"op":"meta","trabalhando":true}"""))
+            ponte.recebidas.emit(cmdResp(q.requestUuid, true))
+        }
+        repo.enviarMensagem(conv, "oi")
+        assertEquals(conv, repo.emResposta.value)
+        ponte.recebidas.emit(quadro("""{"op":"fim"}"""))
+        aguardar { repo.emResposta.value == null }
+    }
+
+    @Test
+    fun `fim antes do ok do comando nao deixa em resposta preso`() = comRepo { repo, ponte ->
+        ponte.aoComando = { q ->
+            ponte.recebidas.emit(quadro("""{"op":"fim"}"""))
+            kotlinx.coroutines.delay(100)
+            ponte.recebidas.emit(cmdResp(q.requestUuid, true))
+        }
+        repo.emResposta.value = null
+        repo.enviarMensagem(conv, "oi")
+        assertNull(repo.emResposta.value)
+    }
+
+    @Test
+    fun `meta trabalhando false limpa em resposta`() = comRepo { repo, ponte ->
+        repo.emResposta.value = conv
+        ponte.recebidas.emit(quadro("""{"op":"meta","trabalhando":false}"""))
+        aguardar { repo.emResposta.value == null }
+    }
+
+    @Test
+    fun `comando recusado reverte em resposta`() = comRepo { repo, ponte ->
+        ponte.aoComando = { q -> ponte.recebidas.emit(cmdResp(q.requestUuid, false)) }
+        repo.enviarMensagem(conv, "oi")
+        assertNull(repo.emResposta.value)
     }
 }

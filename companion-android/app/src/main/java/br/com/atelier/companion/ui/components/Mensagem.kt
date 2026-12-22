@@ -4,6 +4,10 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.alpha
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -122,4 +126,56 @@ internal fun resumoDasAcoes(acoes: List<String>): String {
         }
         .joinToString(" · ")
         .ifEmpty { "${acoes.size} ações" }
+}
+
+/** Card vivo no fim do fio: "<Agente> pensando…" (ou a tarefa do plano) + Parar, como no desktop. */
+@Composable
+fun AgentePensando(
+    agente: String?,
+    tarefa: String?,
+    podeParar: Boolean,
+    parar: () -> Unit,
+) {
+    val barra = barraDoAgente(agente, cores.textSecondary)
+    val nome = NomeAgente.formatar(agente)
+    val texto = if (tarefa != null) "$nome · $tarefa…" else "$nome pensando…"
+    Row(
+        Modifier.fillMaxWidth()
+            .clip(formas.medium)
+            .background(cores.surfaceRaised)
+            .drawBehind { drawRect(brush = barra, size = Size(3.5.dp.toPx(), size.height)) }
+            .border(1.dp, cores.outline, formas.medium)
+            .padding(start = 18.dp, top = 8.dp, end = 8.dp, bottom = 8.dp)
+            .testTag("card_pensando"),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        IconeAgente(agente, tamanho = 20.dp)
+        PontinhosPulsando(Modifier.padding(start = 10.dp))
+        Text(
+            texto,
+            Modifier.weight(1f).padding(start = 8.dp).testTag("texto_pensando"),
+            style = tipos.bodyMedium,
+            color = cores.textSecondary,
+            maxLines = 2,
+        )
+        TextButton(parar, Modifier.testTag("btn_parar"), enabled = podeParar) {
+            Icon(Icons.Rounded.Stop, null, Modifier.size(14.dp))
+            Text("Parar", Modifier.padding(start = 4.dp), style = tipos.labelMedium)
+        }
+    }
+}
+
+@Composable
+private fun PontinhosPulsando(modifier: Modifier = Modifier) {
+    val t = rememberInfiniteTransition(label = "pontinhos")
+    Row(modifier, horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+        for (i in 0 until 3) {
+            val a by t.animateFloat(
+                0.25f, 1f,
+                infiniteRepeatable(tween(600, delayMillis = i * 150), RepeatMode.Reverse),
+                label = "p$i",
+            )
+            Box(Modifier.size(5.dp).alpha(a).background(cores.textSecondary, CircleShape))
+        }
+    }
 }

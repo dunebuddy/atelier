@@ -31,9 +31,6 @@ import kotlinx.coroutines.delay
 @Composable
 fun VoiceComposer(
     capacidades: CapacidadesConversa,
-    respondendo: Boolean,
-    livre: Boolean,
-    parar: () -> Unit,
     enviar: (String) -> Unit,
 ) {
     var texto by rememberSaveable { mutableStateOf("") }
@@ -107,21 +104,16 @@ fun VoiceComposer(
             texto = ""
             if (finalTexto.isNotEmpty()) enviar(finalTexto)
         }
-        val podeEnviar =
-            if (respondendo) capacidades.parar
-            else livre && (if (ouvindo) textoAoVivo else texto).isNotBlank()
+        // Sempre Enviar (como no desktop): com o agente respondendo a mensagem entra na fila.
+        // Parar vive no card "pensando…" do fim do fio, nunca aqui.
+        val podeEnviar = (if (ouvindo) textoAoVivo else texto).isNotBlank()
         val botaoEnviar: @Composable () -> Unit = {
             FilledIconButton(
-                {
-                    if (respondendo) parar() else enviarAgora()
-                },
+                { enviarAgora() },
                 Modifier.testTag("btn_enviar_ou_parar"),
                 enabled = podeEnviar,
             ) {
-                Icon(
-                    if (respondendo) Icons.Outlined.Stop else Icons.Outlined.ArrowUpward,
-                    if (respondendo) "Parar resposta" else "Enviar mensagem",
-                )
+                Icon(Icons.Outlined.ArrowUpward, "Enviar mensagem")
             }
         }
         val moldura =

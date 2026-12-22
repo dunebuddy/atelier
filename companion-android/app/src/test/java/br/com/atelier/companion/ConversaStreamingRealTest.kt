@@ -536,7 +536,11 @@ class ConversaStreamingRealTest {
         assertTrue(repo.plano.value[1].atual)
         val espera = repo.tarefas.value.single()
         assertEquals("CI do GitHub Actions", espera.titulo)
-        assertEquals("Acompanhando CI", espera.responsavel)
+        assertEquals("Vigia automático", espera.responsavel)
+        assertEquals("Acompanhando CI", espera.agora)
+        assertTrue(espera.vigiado)
+        assertTrue(espera.ehEsperaDeFora)
+        assertEquals("esperando", espera.estado)
         assertTrue(espera.esperaExterna)
         assertFalse(espera.concluida)
 
@@ -553,7 +557,8 @@ class ConversaStreamingRealTest {
             )
         )
         aguardar { repo.tarefas.value.single().concluida }
-        assertEquals("CI verde", repo.tarefas.value.single().responsavel)
+        assertEquals("CI verde", repo.tarefas.value.single().agora)
+        assertEquals("ok", repo.tarefas.value.single().estado)
         assertEquals(3, repo.plano.value.size)
     }
 
@@ -571,11 +576,12 @@ class ConversaStreamingRealTest {
         )
         aguardar { repo.tarefas.value.size == 4 }
         val t = repo.tarefas.value
-        assertEquals(listOf("CI do GitHub Actions", "Revisar", "Aguardar deploy", "Feita"), t.map { it.titulo })
-        assertEquals("sonnet", t[1].responsavel)
-        assertFalse(t[1].esperaExterna)
-        assertTrue(t[2].esperaExterna)
-        assertEquals("codex", t[2].responsavel)
+        // ativas por estado (esperando, rodando), depois as concluídas
+        assertEquals(listOf("CI do GitHub Actions", "Aguardar deploy", "Revisar", "Feita"), t.map { it.titulo })
+        assertEquals("sonnet", t[2].responsavel)
+        assertFalse(t[2].esperaExterna)
+        assertTrue(t[1].esperaExterna)
+        assertEquals("Codex", t[1].responsavel)
         assertTrue(t[3].concluida)
         assertEquals("Agente", t[3].responsavel)
         // não concluídas primeiro
@@ -600,5 +606,141 @@ class ConversaStreamingRealTest {
         assertEquals(listOf("CI do GitHub Actions", "Agente X"), repo.tarefas.value.map { it.titulo })
         // plano do servidor vazio não apaga o plano do streaming
         assertEquals(3, repo.plano.value.size)
+    }
+
+    // ---- aba Tarefas: campos ricos, ordem e proteção do streaming ----
+
+    private val equipeRica =
+        """{"op":"equipe","equipe":[
+          {"id":1,"tarefa":"Primeira feita","agente":"codex","modelo":"GPT 5","estado":"pronta",
+           "resultado":"Tudo certo","comecou_em":"2026-12-22T10:00:00-03:00","terminou_em":"2026-12-22T10:05:00-03:00"},
+          {"id":2,"tarefa":"Segunda falhou","agente":"claude-code","modelo":"Sonnet 5.5","estado":"falhou",
+           "motivo":"Escolhido pelo custo","comecou_em":"2026-12-22T10:10:00-03:00","terminou_em":"2026-12-22T10:12:00-03:00"},
+          {"id":3,"tarefa":"Na fila","agente":"antigravity","modelo":"Gemini 3","estado":"fila","motivo_fila":"pasta"},
+          {"id":4,"tarefa":"Rodando agora","agente":"claude-code","modelo":"Opus 5.5","estado":"rodando",
+           "agora":"cargo test","esforco":"high","esforco_aplicado":"medium","comecou_em":"2026-12-22T10:20:00-03:00"},
+          {"id":5,"tarefa":"Pedindo","agente":"gemini-cli","modelo":"","estado":"esperando",
+           "agora":"lendo","espera":{"evento":9,"titulo":"rm -rf build","opcoes":[]}}]}"""
+
+    @Test
+    fun `equipe le todos os campos ricos do desktop`() = comRepo { repo, ponte ->
+        ponte.recebidas.emit(quadro(equipeRica))
+        aguardar { repo.tarefas.value.size == 5 }
+        val por = repo.tarefas.value.associateBy { it.titulo }
+
+        val rodando = por.getValue("Rodando agora")
+        assertEquals("claude-code", rodando.agente)
+        assertEquals("Opus 5.5", rodando.responsavel)
+        assertEquals("rodando", rodando.estado)
+        assertEquals("cargo test", rodando.agora)
+        assertEquals("medium", rodando.esforco) // esforco_aplicado vence
+        assertEquals("2026-12-22T10:20:00-03:00", rodando.inicioEm)
+        assertNull(rodando.fimEm)
+        assertFalse(rodando.concluida)
+        assertFalse(rodando.ehEsperaDeFora)
+
+        val fila = por.getValue("Na fila")
+        assertEquals("fila", fila.estado)
+        assertEquals("pasta", fila.motivoFila)
+        assertEquals("antigravity", fila.agente)
+
+        val pede = por.getValue("Pedindo")
+        assertEquals("esperando", pede.estado)
+        assertTrue(pede.esperaExterna)
+        assertEquals("Gemini", pede.responsavel) // sem modelo: nome do agente
+        assertEquals("Pede permissão: rm -rf build", pede.agora)
+
+        val feita = por.getValue("Primeira feita")
+        assertTrue(feita.concluida)
+        assertEquals("Tudo certo", feita.detalhe)
+        assertEquals("2026-12-22T10:05:00-03:00", feita.fimEm)
+
+        val falhou = por.getValue("Segunda falhou")
+        assertTrue(falhou.concluida)
+        assertEquals("falhou", falhou.estado)
+        assertEquals("Escolhido pelo custo", falhou.detalhe) // sem resultado: motivo
+    }
+
+    @Test
+    fun `ordem ativas primeiro e concluidas da mais recente para a mais antiga`() = comRepo { repo, ponte ->
+        ponte.recebidas.emit(quadro(equipeRica))
+        aguardar { repo.tarefas.value.size == 5 }
+        assertEquals(
+            listOf("Pedindo", "Rodando agora", "Na fila", "Segunda falhou", "Primeira feita"),
+            repo.tarefas.value.map { it.titulo },
+        )
+    }
+
+    @Test
+    fun `esperas leem os campos ricos e as concluidas ficam da mais recente para a mais antiga`() = comRepo { repo, ponte ->
+        ponte.recebidas.emit(
+            quadro(
+                """{"op":"meta","conversa":{"estado":{"esperas":[
+                {"o_que":"CI antigo","vigiado":true,"fim":"falhou","detalhe":"teste quebrou","desde":"2026-12-22T09:00:00-03:00","terminou_em":"2026-12-22T09:10:00-03:00","link":"https://github.com/x/y/actions/runs/1"},
+                {"o_que":"CI novo","vigiado":true,"fim":"ok","desde":"2026-12-22T09:30:00-03:00","terminou_em":"2026-12-22T09:40:00-03:00"},
+                {"o_que":"Deploy manual","vigiado":false,"fim":null,"desde":"2026-12-22T09:50:00-03:00"},
+                {"o_que":"Vigiando PR","vigiado":true,"fim":null,"detalhe":"2 de 3 jobs","desde":"2026-12-22T09:55:00-03:00","link":"https://github.com/x/y/pull/2"}]}}}"""
+            )
+        )
+        aguardar { repo.tarefas.value.size == 4 }
+        val t = repo.tarefas.value
+        assertEquals(listOf("Deploy manual", "Vigiando PR", "CI novo", "CI antigo"), t.map { it.titulo })
+        assertTrue(t.all { it.ehEsperaDeFora && it.esperaExterna })
+
+        val manual = t[0]
+        assertFalse(manual.vigiado)
+        assertEquals("Espera externa", manual.responsavel)
+        assertNull(manual.agora)
+        assertEquals("esperando", manual.estado)
+        assertEquals("2026-12-22T09:50:00-03:00", manual.inicioEm)
+
+        val vigia = t[1]
+        assertTrue(vigia.vigiado)
+        assertEquals("Vigia automático", vigia.responsavel)
+        assertEquals("2 de 3 jobs", vigia.agora)
+        assertEquals("https://github.com/x/y/pull/2", vigia.link)
+
+        val velho = t[3]
+        assertTrue(velho.concluida)
+        assertEquals("falhou", velho.estado)
+        assertEquals("teste quebrou", velho.detalhe)
+        assertEquals("2026-12-22T09:10:00-03:00", velho.fimEm)
+        assertEquals("ok", t[2].estado)
+    }
+
+    @Test
+    fun `atualizarPlano nao sobrescreve equipe rica vinda do streaming`() = comRepo { repo, ponte ->
+        ponte.recebidas.emit(quadro(equipeRica))
+        aguardar { repo.tarefas.value.size == 5 }
+        ponte.respostaPlano = { q ->
+            QuadroRpc.ConversaPlanoResp(
+                q.requestUuid,
+                true,
+                emptyList(),
+                listOf(br.com.atelier.companion.data.wire.TarefaOrquestradorWire("Pobre", "x")),
+            )
+        }
+        repo.atualizarPlano(conv)
+        assertEquals(5, repo.tarefas.value.size)
+        assertEquals("claude-code", repo.tarefas.value.first { it.titulo == "Rodando agora" }.agente)
+        assertTrue(repo.tarefas.value.none { it.titulo == "Pobre" })
+    }
+
+    @Test
+    fun `reconectar reabre o caminho para o plano preencher a equipe`() = comRepo { repo, ponte ->
+        ponte.recebidas.emit(quadro(equipeRica))
+        aguardar { repo.tarefas.value.size == 5 }
+        repo.reconectar()
+        aguardar { repo.tarefas.value.isEmpty() }
+        ponte.respostaPlano = { q ->
+            QuadroRpc.ConversaPlanoResp(
+                q.requestUuid,
+                true,
+                emptyList(),
+                listOf(br.com.atelier.companion.data.wire.TarefaOrquestradorWire("Do plano", "opus")),
+            )
+        }
+        repo.atualizarPlano(conv)
+        assertEquals(listOf("Do plano"), repo.tarefas.value.map { it.titulo })
     }
 }

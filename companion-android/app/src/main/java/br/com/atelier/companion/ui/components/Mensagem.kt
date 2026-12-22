@@ -16,6 +16,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import br.com.atelier.companion.model.*
@@ -199,7 +200,7 @@ fun RodapePensando(
 }
 
 @Composable
-private fun PontinhosPulsando(modifier: Modifier = Modifier) {
+internal fun PontinhosPulsando(modifier: Modifier = Modifier, cor: Color = cores.textSecondary) {
     val t = rememberInfiniteTransition(label = "pontinhos")
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
         for (i in 0 until 3) {
@@ -208,7 +209,7 @@ private fun PontinhosPulsando(modifier: Modifier = Modifier) {
                 infiniteRepeatable(tween(600, delayMillis = i * 150), RepeatMode.Reverse),
                 label = "p$i",
             )
-            Box(Modifier.size(5.dp).alpha(a).background(cores.textSecondary, CircleShape))
+            Box(Modifier.size(5.dp).alpha(a).background(cor, CircleShape))
         }
     }
 }

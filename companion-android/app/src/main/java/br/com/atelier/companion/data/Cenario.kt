@@ -78,10 +78,16 @@ internal object Cenario {
         )
     val tarefas =
         listOf(
-            TarefaOrquestrador("Revisar critérios de rateio", "Analista"),
-            TarefaOrquestrador("Importar último lote", "Ingestão", esperaExterna = true),
-            TarefaOrquestrador("Conferir totais", "Analista", concluida = true),
-            TarefaOrquestrador("Ajustar consulta", "Dados", concluida = true),
+            TarefaOrquestrador(
+                "Revisar critérios de rateio", "Analista",
+                agente = "claude-code", agora = "cargo test --lib rateio", esforco = "medium",
+            ),
+            TarefaOrquestrador(
+                "Importar último lote", "Ingestão", esperaExterna = true,
+                agente = "codex", estado = "esperando", agora = "Pede permissão: gravar no banco",
+            ),
+            TarefaOrquestrador("Conferir totais", "Analista", concluida = true, agente = "claude-code"),
+            TarefaOrquestrador("Ajustar consulta", "Dados", concluida = true, agente = "codex"),
         )
     val canais =
         listOf(

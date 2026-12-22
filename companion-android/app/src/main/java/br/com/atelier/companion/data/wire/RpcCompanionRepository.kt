@@ -13,6 +13,7 @@ import br.com.atelier.companion.model.EventoConversa
 import br.com.atelier.companion.model.ItemFila
 import br.com.atelier.companion.model.MandatarioInfo
 import br.com.atelier.companion.model.MensagemSwarm
+import br.com.atelier.companion.model.NomeAgente
 import br.com.atelier.companion.model.PendenciaAtencao
 import br.com.atelier.companion.model.PlanoItem
 import br.com.atelier.companion.model.TarefaOrquestrador
@@ -105,6 +106,8 @@ class RpcCompanionRepository(
     override val tarefas = MutableStateFlow<List<TarefaOrquestrador>>(emptyList())
     private var tarefasEquipe: List<TarefaOrquestrador> = emptyList()
     private var esperasEstado: List<TarefaOrquestrador> = emptyList()
+    /** `true` quando a equipe veio do streaming (rica); o `ConversaPlanoResp` (4 campos) não a sobrescreve. */
+    @Volatile private var equipeDoStreaming = false
     override val canais = MutableStateFlow<List<CanalSwarm>>(emptyList())
     override val mensagens = MutableStateFlow<List<MensagemSwarm>>(emptyList())
 
@@ -311,21 +314,36 @@ class RpcCompanionRepository(
             if (resp.plano.isNotEmpty() || plano.value.isEmpty()) {
                 plano.value = resp.plano.map { it.paraModelo() }
             }
-            tarefasEquipe = resp.tarefas.map { it.paraModelo() }
-            publicarTarefasCombinadas()
+            if (!equipeDoStreaming) {
+                tarefasEquipe = resp.tarefas.map { it.paraModelo() }
+                publicarTarefasCombinadas()
+            }
         }
     }
 
     private fun limparTarefas() {
+        equipeDoStreaming = false
         tarefasEquipe = emptyList()
         esperasEstado = emptyList()
         tarefas.value = emptyList()
     }
 
-    /** Esperas do estado + equipe; as não concluídas primeiro, nenhuma se perde. */
+    /**
+     * Esperas do estado + equipe, na ordem do desktop: ativas primeiro (esperando, rodando, fila) e as
+     * concluídas depois, a mais recente no topo (o desktop manda a equipe da mais antiga para a mais nova).
+     */
     private fun publicarTarefasCombinadas() {
         val todas = esperasEstado + tarefasEquipe
-        tarefas.value = todas.filterNot { it.concluida } + todas.filter { it.concluida }
+        val ativas =
+            todas.filterNot { it.concluida }.sortedBy {
+                when (it.estado) {
+                    "esperando" -> 0
+                    "rodando" -> 1
+                    "fila" -> 2
+                    else -> 3
+                }
+            }
+        tarefas.value = ativas + todas.filter { it.concluida }.asReversed()
     }
 
     /** `conversa.estado.plano.itens` (snapshot `tudo` e delta `meta`). */
@@ -356,18 +374,29 @@ class RpcCompanionRepository(
                 val e = arr.optJSONObject(i) ?: return@mapNotNull null
                 val titulo = e.optString("o_que", "").trim()
                 if (titulo.isEmpty()) return@mapNotNull null
-                val fim = e.optString("fim", "").takeUnless { e.isNull("fim") || it.isBlank() }
-                val detalhe =
-                    e.optString("detalhe", "").takeUnless { e.isNull("detalhe") || it.isBlank() }
+                val fim = textoOuNulo(e, "fim")
+                val detalhe = textoOuNulo(e, "detalhe")
+                val vigiado = e.optBoolean("vigiado", false)
                 TarefaOrquestrador(
                     titulo,
-                    detalhe ?: if (e.optBoolean("vigiado", false)) "Acompanhando CI" else "Espera externa",
+                    if (vigiado) "Vigia automático" else "Espera externa",
                     esperaExterna = true,
                     concluida = fim != null,
+                    estado = fim ?: "esperando",
+                    agora = detalhe ?: if (vigiado) "Acompanhando CI" else null,
+                    inicioEm = textoOuNulo(e, "desde"),
+                    fimEm = textoOuNulo(e, "terminou_em"),
+                    link = textoOuNulo(e, "link"),
+                    detalhe = detalhe,
+                    ehEsperaDeFora = true,
+                    vigiado = vigiado,
                 )
             }
         publicarTarefasCombinadas()
     }
+
+    private fun textoOuNulo(o: JSONObject, chave: String): String? =
+        if (o.isNull(chave)) null else o.optString(chave, "").trim().ifEmpty { null }
 
     /** Array `equipe` (snapshot `tudo` e delta `equipe`). */
     private fun atualizarEquipe(obj: JSONObject) {
@@ -377,16 +406,28 @@ class RpcCompanionRepository(
                 val t = arr.optJSONObject(i) ?: return@mapNotNull null
                 val titulo = t.optString("tarefa", t.optString("titulo", "")).trim()
                 if (titulo.isEmpty()) return@mapNotNull null
-                val modelo = t.optString("modelo", "").takeUnless { t.isNull("modelo") || it.isBlank() }
-                val agente = t.optString("agente", "").takeUnless { t.isNull("agente") || it.isBlank() }
+                val agente = textoOuNulo(t, "agente")
+                val modelo = textoOuNulo(t, "modelo")
                 val estado = t.optString("estado", "").lowercase()
+                val pede = t.optJSONObject("espera")?.let { textoOuNulo(it, "titulo") }
                 TarefaOrquestrador(
                     titulo,
-                    modelo ?: agente ?: "Agente",
+                    modelo ?: NomeAgente.formatar(agente),
                     esperaExterna = estado == "esperando",
-                    concluida = estado in setOf("pronta", "parada", "falhou", "cancelada"),
+                    concluida = estado in ESTADOS_FINAIS,
+                    agente = agente,
+                    estado = estado.ifEmpty { "rodando" },
+                    agora =
+                        if (estado == "esperando" && pede != null) "Pede permissão: $pede"
+                        else textoOuNulo(t, "agora"),
+                    esforco = textoOuNulo(t, "esforco_aplicado") ?: textoOuNulo(t, "esforco"),
+                    inicioEm = textoOuNulo(t, "comecou_em"),
+                    fimEm = textoOuNulo(t, "terminou_em"),
+                    detalhe = textoOuNulo(t, "resultado") ?: textoOuNulo(t, "motivo"),
+                    motivoFila = textoOuNulo(t, "motivo_fila"),
                 )
             }
+        equipeDoStreaming = true
         publicarTarefasCombinadas()
     }
 
@@ -1282,6 +1323,7 @@ class RpcCompanionRepository(
 
     companion object {
         const val LIMITE_PAGINA = 15
+        private val ESTADOS_FINAIS = setOf("pronta", "falhou", "parada", "interrompida", "cancelada")
         const val CODIGO_NAO_EH_MANDATARIO = "nao_eh_mandatario"
         const val CODIGO_GERACAO_DIVERGENTE = "geracao_divergente"
 

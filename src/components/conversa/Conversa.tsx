@@ -390,6 +390,9 @@ function eventoCritico(ev: Ev | undefined): boolean {
 
 function useConversa(id: number, visivel: boolean) {
   const [meta, setMeta] = useState<Meta | null>(null);
+  const metaRef = useRef<Meta | null>(null);
+  metaRef.current = meta;
+  const turnoRemotoConfirmadoRef = useRef(0);
   const [eventos, setEventos] = useState<Ev[]>([]);
   const [conectado, setConectado] = useState(false);
   const [apagada, setApagada] = useState(false);
@@ -585,7 +588,11 @@ function useConversa(id: number, visivel: boolean) {
       };
     };
     switch (op) {
-      case "tudo":
+      case "tudo": {
+        const convRem = (d.conversa ?? {}) as Partial<InfoConversa>;
+        if (d.trabalhando === true || convRem.mandatario_turno_ativo === "executando") {
+          turnoRemotoConfirmadoRef.current += 1;
+        }
         if (Array.isArray(d.eventos)) {
           cancelarFlush();
           pendentesRef.current.clear();
@@ -594,10 +601,12 @@ function useConversa(id: number, visivel: boolean) {
         }
         setMeta(mesclarMeta);
         break;
+      }
       case "ev": {
         const ev = d.ev as (Ev & { seq?: number }) | undefined;
         const idx = typeof d.i === "number" ? d.i : typeof ev?.seq === "number" ? ev.seq : -1;
         if (ev) {
+          turnoRemotoConfirmadoRef.current += 1;
           // M7: nunca indexa além do tamanho atual (evita buracos `undefined`); recarrega o quadro!
           if (idx < 0 || idx > eventosLenRef.current) {
             aoPrecisarRecarregar?.();
@@ -617,8 +626,32 @@ function useConversa(id: number, visivel: boolean) {
         // M7: recarrega foto completa do mandatário/quadro ao detectar atraso no stream remoto
         aoPrecisarRecarregar?.();
         break;
-      case "meta":
+      case "meta": {
+        const convRem = (d.conversa ?? {}) as Partial<InfoConversa>;
+        if (d.trabalhando === true || convRem.mandatario_turno_ativo === "executando") {
+          turnoRemotoConfirmadoRef.current += 1;
+        }
         setMeta(mesclarMeta);
+        break;
+      }
+      case "fim":
+        setMeta((prev) =>
+          prev
+            ? {
+                ...prev,
+                trabalhando: false,
+                iniciando: false,
+                conversa: {
+                  ...prev.conversa,
+                  mandatario_turno_ativo:
+                    prev.conversa.mandatario_turno_ativo === "executando"
+                      ? "ocioso"
+                      : prev.conversa.mandatario_turno_ativo,
+                },
+              }
+            : prev,
+        );
+        ouvintes.current.forEach((f) => f(d as unknown as AvisoWs));
         break;
       case "equipe":
         if (Array.isArray(d.equipe)) setMeta((m) => (m ? { ...m, equipe: d.equipe as Trabalho[] } : m));
@@ -628,7 +661,44 @@ function useConversa(id: number, visivel: boolean) {
         break;
     }
   }, [cancelarFlush]);
-  return { meta, eventos, conectado, apagada, mandar, recarregarWs, aplicarStreamingRemoto, ouvintes: ouvintes.current };
+  const marcarTrabalhandoRemotoOtimista = useCallback(() => {
+    const idConversa = id;
+    const versaoConfirmada = turnoRemotoConfirmadoRef.current;
+    const metaAtual = metaRef.current;
+    const jaTrabalhando = Boolean(metaAtual?.trabalhando);
+    const turnoAnterior = metaAtual?.conversa.mandatario_turno_ativo;
+
+    if (!jaTrabalhando) {
+      setMeta((prev) => {
+        if (!prev || prev.conversa.id !== idConversa) return prev;
+        return {
+          ...prev,
+          trabalhando: true,
+          conversa: {
+            ...prev.conversa,
+            mandatario_turno_ativo: "executando",
+          },
+        };
+      });
+    }
+
+    return () => {
+      if (jaTrabalhando) return;
+      if (turnoRemotoConfirmadoRef.current !== versaoConfirmada) return;
+      setMeta((prev) => {
+        if (!prev || prev.conversa.id !== idConversa) return prev;
+        return {
+          ...prev,
+          trabalhando: false,
+          conversa: {
+            ...prev.conversa,
+            mandatario_turno_ativo: turnoAnterior ?? "ocioso",
+          },
+        };
+      });
+    };
+  }, [id]);
+  return { meta, eventos, conectado, apagada, mandar, recarregarWs, aplicarStreamingRemoto, marcarTrabalhandoRemotoOtimista, ouvintes: ouvintes.current };
 }
 
 // ---------- peças ----------
@@ -1969,7 +2039,7 @@ function FioSolto({ eventos, meta, mandar, reusar, ehRemota }: { eventos: Ev[]; 
   const fazendo = meta.estado.plano?.itens.find((t) => t.estado === "fazendo")?.texto;
   const trab = ocupado && (
     <div className="cv-trabalhando"><span className="pontos"><i /><i /><i /></span>
-      {meta.iniciando ? `abrindo o ${nomeDo(meta.conversa.agente)}…` : fazendo ? <span className="cv-trab-tarefa" title={fazendo}>{fazendo}…</span> : "trabalhando…"}
+      {meta.iniciando ? `abrindo o ${nomeDo(meta.conversa.agente)}…` : fazendo ? <span className="cv-trab-tarefa" title={fazendo}>{fazendo}…</span> : `${nomeDo(meta.conversa.agente)} pensando…`}
       <button className="cv-parar" onClick={() => mandar({ op: "parar" })} title="Parar (Esc)"><Square size={10} fill="currentColor" /> Parar</button>
     </div>
   );
@@ -3429,7 +3499,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
   const estaVisivel = useVisivel() && visivel;
   const estaVisivelRef = useRef(estaVisivel);
   estaVisivelRef.current = estaVisivel;
-  const { meta, eventos, conectado, apagada, mandar: mandarWs, recarregarWs, aplicarStreamingRemoto, ouvintes } = useConversa(id, estaVisivel);
+  const { meta, eventos, conectado, apagada, mandar: mandarWs, recarregarWs, aplicarStreamingRemoto, marcarTrabalhandoRemotoOtimista, ouvintes } = useConversa(id, estaVisivel);
   const eventosRef = useRef(eventos);
   eventosRef.current = eventos;
 
@@ -3573,12 +3643,18 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
       }
 
       const despacharRemoto = async (acao: AcaoConversaRemota) => {
+        const reverterOtimista =
+          acao.acao === "enviar" || acao.acao === "responder"
+            ? marcarTrabalhandoRemotoOtimista()
+            : null;
         try {
           const resp = await api.redeCmdRemotoConversa(id, acao, gerarRequestUuid());
           if (!resp.ok) {
+            reverterOtimista?.();
             falhou(new Error(resp.erro ?? resp.codigo ?? "Comando remoto recusado pelo outro computador."));
           }
         } catch (err) {
+          reverterOtimista?.();
           falhou(err);
         }
       };
@@ -3637,7 +3713,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
 
       if (!calado) avisar(MOTIVO_SO_LOCAL);
     },
-    [ehRemota, mandarWs, mandatarioOnline, redeEstado?.estado, id],
+    [ehRemota, mandarWs, mandatarioOnline, redeEstado?.estado, id, marcarTrabalhandoRemotoOtimista],
   );
 
   const escolherPastaLocal = useCallback(async () => {

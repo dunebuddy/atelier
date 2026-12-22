@@ -32,6 +32,7 @@ fun Mensagem(
     alterados: List<ArquivoAlterado>,
     abrir: (String) -> Unit,
     agenteDaConversa: String? = null,
+    rodapePensando: (@Composable () -> Unit)? = null,
 ) {
     if (evento.dePaulo) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -111,6 +112,12 @@ fun Mensagem(
                 abrir(arquivo.caminho)
             }
         }
+        if (rodapePensando != null) {
+            Spacer(Modifier.height(10.dp))
+            HorizontalDivider(color = cores.outline.copy(alpha = 0.35f))
+            Spacer(Modifier.height(6.dp))
+            rodapePensando()
+        }
     }
 }
 
@@ -128,7 +135,7 @@ internal fun resumoDasAcoes(acoes: List<String>): String {
         .ifEmpty { "${acoes.size} ações" }
 }
 
-/** Card vivo no fim do fio: "<Agente> pensando…" (ou a tarefa do plano) + Parar, como no desktop. */
+/** Card vivo no fim do fio (turno sem bloco do agente ainda): o mesmo rodapé de pensamento, em card próprio. */
 @Composable
 fun AgentePensando(
     agente: String?,
@@ -137,30 +144,56 @@ fun AgentePensando(
     parar: () -> Unit,
 ) {
     val barra = barraDoAgente(agente, cores.textSecondary)
-    val nome = NomeAgente.formatar(agente)
-    val texto = if (tarefa != null) "$nome · $tarefa…" else "$nome pensando…"
-    Row(
+    Column(
         Modifier.fillMaxWidth()
             .clip(formas.medium)
             .background(cores.surfaceRaised)
             .drawBehind { drawRect(brush = barra, size = Size(3.5.dp.toPx(), size.height)) }
             .border(1.dp, cores.outline, formas.medium)
-            .padding(start = 18.dp, top = 8.dp, end = 8.dp, bottom = 8.dp)
+            .padding(start = 18.dp, top = 8.dp, end = 8.dp, bottom = 4.dp)
             .testTag("card_pensando"),
-        verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconeAgente(agente, tamanho = 20.dp)
-        PontinhosPulsando(Modifier.padding(start = 10.dp))
-        Text(
-            texto,
-            Modifier.weight(1f).padding(start = 8.dp).testTag("texto_pensando"),
-            style = tipos.bodyMedium,
-            color = cores.textSecondary,
-            maxLines = 2,
-        )
-        TextButton(parar, Modifier.testTag("btn_parar"), enabled = podeParar) {
-            Icon(Icons.Rounded.Stop, null, Modifier.size(14.dp))
-            Text("Parar", Modifier.padding(start = 4.dp), style = tipos.labelMedium)
+        RodapePensando(agente, tarefa, podeParar, parar)
+    }
+}
+
+/**
+ * Rodapé de pensamento do Antigravity: linha 1 com pontinhos + "<Agente> pensando…" (ou a tarefa do plano),
+ * linha 2 com o "Parar" compacto só quando o agente pode ser parado. Vive dentro do card da resposta
+ * em andamento (como no desktop) ou, sem bloco ainda, dentro do card `AgentePensando`.
+ */
+@Composable
+fun RodapePensando(
+    agente: String?,
+    tarefaAtiva: String?,
+    podeParar: Boolean,
+    parar: () -> Unit,
+) {
+    val nome = NomeAgente.formatar(agente)
+    val texto = if (tarefaAtiva != null) "$nome · $tarefaAtiva…" else "$nome pensando…"
+    Column(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            PontinhosPulsando()
+            Text(
+                texto,
+                Modifier.weight(1f).padding(start = 10.dp).testTag("texto_pensando"),
+                style = tipos.bodyMedium,
+                color = cores.textSecondary,
+                maxLines = 2,
+            )
+        }
+        if (podeParar) {
+            Spacer(Modifier.height(4.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(
+                    parar,
+                    Modifier.testTag("btn_parar").height(32.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                ) {
+                    Icon(Icons.Rounded.Stop, null, Modifier.size(14.dp))
+                    Text("Parar", Modifier.padding(start = 4.dp), style = tipos.labelMedium)
+                }
+            }
         }
     }
 }

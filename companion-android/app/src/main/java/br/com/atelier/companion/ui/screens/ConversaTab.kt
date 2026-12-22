@@ -46,6 +46,16 @@ fun ConversaTab(
             pergunta.titulo.isNotEmpty() &&
             pergunta.resposta == null
     val temCartoes = temPermissao || temPergunta
+    // o rodapé "pensando…" fica DENTRO do card da resposta em andamento (último item do agente);
+    // só vira card próprio quando o turno começou e nenhum bloco do agente chegou ainda
+    val continuaNoUltimoCard = pensando && historico.lastOrNull()?.dePaulo == false
+    val rodapePensando: @Composable () -> Unit = {
+        RodapePensando(
+            conversa.agente,
+            plano.firstOrNull { it.atual && !it.concluido }?.titulo,
+            conversa.capacidades.parar,
+        ) { sessao.executar { pararTurno(conversa.id) } }
+    }
     val ancora = if (temPermissao) permissao.evento else pergunta.evento
     val inicio = if (temCartoes) historico.takeWhile { it.evento < ancora } else emptyList()
     val cartoes = (if (temPermissao) 1 else 0) + (if (temCartoes) 1 else 0)
@@ -151,7 +161,15 @@ fun ConversaTab(
                     }
                 }
             }
-            items(inicio, key = { "m${it.evento}" }) { Mensagem(it, alterados, abrir, conversa.agente) }
+            items(inicio, key = { "m${it.evento}" }) {
+                Mensagem(
+                    it,
+                    alterados,
+                    abrir,
+                    conversa.agente,
+                    rodapePensando = if (continuaNoUltimoCard && it.evento == historico.last().evento) rodapePensando else null,
+                )
+            }
             if (temCartoes) {
                 if (temPermissao) {
                     item(key = "cartao_permissao") {
@@ -170,9 +188,15 @@ fun ConversaTab(
                 }
             }
             items(historico.drop(inicio.size), key = { "m${it.evento}" }) {
-                Mensagem(it, alterados, abrir, conversa.agente)
+                Mensagem(
+                    it,
+                    alterados,
+                    abrir,
+                    conversa.agente,
+                    rodapePensando = if (continuaNoUltimoCard && it.evento == historico.last().evento) rodapePensando else null,
+                )
             }
-            if (pensando) {
+            if (pensando && !continuaNoUltimoCard) {
                 item(key = "agente_pensando") {
                     AgentePensando(
                         conversa.agente,

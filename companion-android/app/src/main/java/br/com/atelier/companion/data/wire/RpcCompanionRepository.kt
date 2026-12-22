@@ -103,6 +103,8 @@ class RpcCompanionRepository(
     override val transferencia = MutableStateFlow<TransferenciaP0?>(null)
     override val plano = MutableStateFlow<List<PlanoItem>>(emptyList())
     override val tarefas = MutableStateFlow<List<TarefaOrquestrador>>(emptyList())
+    private var tarefasEquipe: List<TarefaOrquestrador> = emptyList()
+    private var esperasEstado: List<TarefaOrquestrador> = emptyList()
     override val canais = MutableStateFlow<List<CanalSwarm>>(emptyList())
     override val mensagens = MutableStateFlow<List<MensagemSwarm>>(emptyList())
 
@@ -162,6 +164,7 @@ class RpcCompanionRepository(
     fun encerrar() {
         emResposta.value = null
         fila.value = emptyList()
+        limparTarefas()
         cancelarComandosMutantesPendentes("repositorio_encerrado")
         pendentes.values.forEach { it.cancel() }
         pendentes.clear()
@@ -305,9 +308,86 @@ class RpcCompanionRepository(
                 mutante = false,
             ) ?: return
         if (resp.ok) {
-            plano.value = resp.plano.map { it.paraModelo() }
-            tarefas.value = resp.tarefas.map { it.paraModelo() }
+            if (resp.plano.isNotEmpty() || plano.value.isEmpty()) {
+                plano.value = resp.plano.map { it.paraModelo() }
+            }
+            tarefasEquipe = resp.tarefas.map { it.paraModelo() }
+            publicarTarefasCombinadas()
         }
+    }
+
+    private fun limparTarefas() {
+        tarefasEquipe = emptyList()
+        esperasEstado = emptyList()
+        tarefas.value = emptyList()
+    }
+
+    /** Esperas do estado + equipe; as não concluídas primeiro, nenhuma se perde. */
+    private fun publicarTarefasCombinadas() {
+        val todas = esperasEstado + tarefasEquipe
+        tarefas.value = todas.filterNot { it.concluida } + todas.filter { it.concluida }
+    }
+
+    /** `conversa.estado.plano.itens` (snapshot `tudo` e delta `meta`). */
+    private fun atualizarPlanoDoEstado(obj: JSONObject) {
+        val planoObj =
+            obj.optJSONObject("conversa")?.optJSONObject("estado")?.optJSONObject("plano") ?: return
+        val itens = planoObj.optJSONArray("itens") ?: JSONArray()
+        plano.value =
+            (0 until itens.length()).mapNotNull { i ->
+                val item = itens.optJSONObject(i) ?: return@mapNotNull null
+                val titulo = item.optString("texto", item.optString("titulo", "")).trim()
+                if (titulo.isEmpty()) return@mapNotNull null
+                val st = item.optString("estado", item.optString("status", "")).lowercase()
+                PlanoItem(
+                    titulo,
+                    concluido = st == "feito" || st == "concluido" || st == "done",
+                    atual = st == "fazendo" || st == "em_andamento" || st == "in_progress",
+                )
+            }
+    }
+
+    /** `conversa.estado.esperas` (CI no GitHub Actions etc.). */
+    private fun atualizarEsperasDoEstado(obj: JSONObject) {
+        val arr =
+            obj.optJSONObject("conversa")?.optJSONObject("estado")?.optJSONArray("esperas") ?: return
+        esperasEstado =
+            (0 until arr.length()).mapNotNull { i ->
+                val e = arr.optJSONObject(i) ?: return@mapNotNull null
+                val titulo = e.optString("o_que", "").trim()
+                if (titulo.isEmpty()) return@mapNotNull null
+                val fim = e.optString("fim", "").takeUnless { e.isNull("fim") || it.isBlank() }
+                val detalhe =
+                    e.optString("detalhe", "").takeUnless { e.isNull("detalhe") || it.isBlank() }
+                TarefaOrquestrador(
+                    titulo,
+                    detalhe ?: if (e.optBoolean("vigiado", false)) "Acompanhando CI" else "Espera externa",
+                    esperaExterna = true,
+                    concluida = fim != null,
+                )
+            }
+        publicarTarefasCombinadas()
+    }
+
+    /** Array `equipe` (snapshot `tudo` e delta `equipe`). */
+    private fun atualizarEquipe(obj: JSONObject) {
+        val arr = obj.optJSONArray("equipe") ?: return
+        tarefasEquipe =
+            (0 until arr.length()).mapNotNull { i ->
+                val t = arr.optJSONObject(i) ?: return@mapNotNull null
+                val titulo = t.optString("tarefa", t.optString("titulo", "")).trim()
+                if (titulo.isEmpty()) return@mapNotNull null
+                val modelo = t.optString("modelo", "").takeUnless { t.isNull("modelo") || it.isBlank() }
+                val agente = t.optString("agente", "").takeUnless { t.isNull("agente") || it.isBlank() }
+                val estado = t.optString("estado", "").lowercase()
+                TarefaOrquestrador(
+                    titulo,
+                    modelo ?: agente ?: "Agente",
+                    esperaExterna = estado == "esperando",
+                    concluida = estado in setOf("pronta", "parada", "falhou", "cancelada"),
+                )
+            }
+        publicarTarefasCombinadas()
     }
 
     suspend fun atualizarCanaisSwarm() {
@@ -344,7 +424,7 @@ class RpcCompanionRepository(
         descartarOutrasConversas(conversa)
         if (trocou) {
             plano.value = emptyList()
-            tarefas.value = emptyList()
+            limparTarefas()
             alterados.value = emptyList()
             fila.value = emptyList()
         }
@@ -457,6 +537,7 @@ class RpcCompanionRepository(
         cancelarComandosMutantesPendentes("reconexao_em_curso")
         emResposta.value = null
         fila.value = emptyList()
+        limparTarefas()
         val atual = conexao.value
         if (atual != null) {
             conexao.value = atual.copy(reconectando = true)
@@ -924,6 +1005,9 @@ class RpcCompanionRepository(
         val obj = runCatching { JSONObject(json) }.getOrNull() ?: return
         atualizarAgenteDaConversa(conversa, obj)
         atualizarFila(conversa, obj)
+        atualizarPlanoDoEstado(obj)
+        atualizarEsperasDoEstado(obj)
+        if (obj.has("equipe")) atualizarEquipe(obj)
         val arr = obj.optJSONArray("eventos")
         val nativo =
             arr != null &&
@@ -1009,6 +1093,10 @@ class RpcCompanionRepository(
             "meta", "trabalhando", "estado" -> {
                 atualizarAgenteDaConversa(conversa, obj)
                 if (op == "meta" || op == "estado") atualizarFila(conversa, obj)
+                if (op == "meta") {
+                    atualizarPlanoDoEstado(obj)
+                    atualizarEsperasDoEstado(obj)
+                }
                 val chave =
                     listOf("trabalhando", "ocupado").firstOrNull { obj.has(it) && !obj.isNull(it) }
                 if (chave != null) refletirTrabalhando(conversa, obj.optBoolean(chave, false))
@@ -1024,7 +1112,8 @@ class RpcCompanionRepository(
                 if (donoPaginacao == conversa) zerarPaginacao()
                 eventos.update { atual -> atual.filterNot { it.conversa == conversa } }
             }
-            "equipe", "pendencias", "editar_da_fila", "erro" -> Unit
+            "equipe" -> atualizarEquipe(obj)
+            "pendencias", "editar_da_fila", "erro" -> Unit
             else -> {
                 // Legado: `{ evento, texto, de_paulo, concluido }`.
                 if (op.isNotEmpty()) return

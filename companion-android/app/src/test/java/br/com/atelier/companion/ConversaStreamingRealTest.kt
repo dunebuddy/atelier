@@ -213,6 +213,8 @@ class ConversaStreamingRealTest {
         /** Gancho de teste: o que o "servidor" devolve a um `conversa_cmd` (nada = sem resposta). */
         var aoComando: (suspend (QuadroRpc.ConversaCmd) -> Unit)? = null
 
+        var respostaPlano: ((QuadroRpc.ConversaPlanoReq) -> QuadroRpc.ConversaPlanoResp)? = null
+
         override suspend fun reconectar(rota: RotaRede) = true
 
         override suspend fun enviarQuadro(json: String) {
@@ -234,6 +236,9 @@ class ConversaStreamingRealTest {
                         return
                     }
                     is QuadroRpc.ConversaListarReq -> QuadroRpc.ConversaListarResp(q.requestUuid, true, emptyList())
+                    is QuadroRpc.ConversaPlanoReq ->
+                        respostaPlano?.invoke(q)
+                            ?: QuadroRpc.ConversaPlanoResp(q.requestUuid, true)
                     else -> return
                 }
             recebidas.subscriptionCount.first { it > 0 }
@@ -513,5 +518,87 @@ class ConversaStreamingRealTest {
         assertEquals(listOf(0L, 1L, 2L, 3L, 4L), repo.eventos.value.map { it.evento })
         // o cursor já carregado (mais antigo) continua valendo
         assertFalse(repo.temMaisAnteriores.value)
+    }
+
+    // ---- aba Tarefas ao vivo: plano, esperas e equipe ----
+
+    private val estadoComEspera =
+        """{"conversa":{"estado":{"plano":{"itens":[
+            {"texto":"Ler código","estado":"feito"},{"texto":"Editar","estado":"fazendo"},{"texto":"Testar","estado":"pendente"},{"texto":"  "}]},
+          "esperas":[{"o_que":"CI do GitHub Actions","vigiado":true,"fim":null,"detalhe":null}]}}}"""
+
+    @Test
+    fun `tudo e meta com estado plano e esperas atualizam plano e tarefas`() = comRepo { repo, ponte ->
+        ponte.recebidas.emit(quadro("""{"op":"tudo","eventos":[],${estadoComEspera.trim().removeSurrounding("{", "}")}}"""))
+        aguardar { repo.tarefas.value.isNotEmpty() }
+        assertEquals(listOf("Ler código", "Editar", "Testar"), repo.plano.value.map { it.titulo })
+        assertEquals(listOf(true, false, false), repo.plano.value.map { it.concluido })
+        assertTrue(repo.plano.value[1].atual)
+        val espera = repo.tarefas.value.single()
+        assertEquals("CI do GitHub Actions", espera.titulo)
+        assertEquals("Acompanhando CI", espera.responsavel)
+        assertTrue(espera.esperaExterna)
+        assertFalse(espera.concluida)
+
+        // meta mínimo, sem conversa.estado, não apaga nada
+        ponte.recebidas.emit(quadro("""{"op":"meta","trabalhando":true}"""))
+        aguardar { repo.emResposta.value == conv }
+        assertEquals(3, repo.plano.value.size)
+        assertEquals(1, repo.tarefas.value.size)
+
+        // meta fecha a espera
+        ponte.recebidas.emit(
+            quadro(
+                """{"op":"meta","conversa":{"estado":{"esperas":[{"o_que":"CI do GitHub Actions","vigiado":true,"fim":"ok","detalhe":"CI verde"}]}}}"""
+            )
+        )
+        aguardar { repo.tarefas.value.single().concluida }
+        assertEquals("CI verde", repo.tarefas.value.single().responsavel)
+        assertEquals(3, repo.plano.value.size)
+    }
+
+    @Test
+    fun `delta equipe atualiza tarefas preservando esperas abertas`() = comRepo { repo, ponte ->
+        ponte.recebidas.emit(quadro("""{"op":"tudo","eventos":[],${estadoComEspera.trim().removeSurrounding("{", "}")}}"""))
+        aguardar { repo.tarefas.value.size == 1 }
+        ponte.recebidas.emit(
+            quadro(
+                """{"op":"equipe","equipe":[
+                {"tarefa":"Revisar","modelo":"sonnet","estado":"rodando"},
+                {"tarefa":"Aguardar deploy","agente":"codex","estado":"esperando"},
+                {"titulo":"Feita","estado":"pronta"}]}"""
+            )
+        )
+        aguardar { repo.tarefas.value.size == 4 }
+        val t = repo.tarefas.value
+        assertEquals(listOf("CI do GitHub Actions", "Revisar", "Aguardar deploy", "Feita"), t.map { it.titulo })
+        assertEquals("sonnet", t[1].responsavel)
+        assertFalse(t[1].esperaExterna)
+        assertTrue(t[2].esperaExterna)
+        assertEquals("codex", t[2].responsavel)
+        assertTrue(t[3].concluida)
+        assertEquals("Agente", t[3].responsavel)
+        // não concluídas primeiro
+        assertEquals(listOf(false, false, false, true), t.map { it.concluida })
+    }
+
+    @Test
+    fun `atualizarPlano nao apaga esperas vindas do streaming`() = comRepo { repo, ponte ->
+        ponte.recebidas.emit(quadro("""{"op":"tudo","eventos":[],${estadoComEspera.trim().removeSurrounding("{", "}")}}"""))
+        aguardar { repo.tarefas.value.size == 1 }
+        ponte.respostaPlano = { q ->
+            QuadroRpc.ConversaPlanoResp(
+                q.requestUuid,
+                true,
+                emptyList(),
+                listOf(
+                    br.com.atelier.companion.data.wire.TarefaOrquestradorWire("Agente X", "opus", false, false)
+                ),
+            )
+        }
+        repo.atualizarPlano(conv)
+        assertEquals(listOf("CI do GitHub Actions", "Agente X"), repo.tarefas.value.map { it.titulo })
+        // plano do servidor vazio não apaga o plano do streaming
+        assertEquals(3, repo.plano.value.size)
     }
 }

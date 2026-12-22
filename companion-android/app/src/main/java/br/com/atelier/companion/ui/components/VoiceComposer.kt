@@ -202,6 +202,21 @@ fun VoiceComposer(
             }
         } else
             Row(moldura.padding(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                BasicTextField(
+                    texto,
+                    { texto = it },
+                    Modifier.weight(1f).padding(start = 12.dp, top = 8.dp, bottom = 8.dp).testTag("campo_mensagem"),
+                    maxLines = 5,
+                    textStyle = tipos.bodyLarge.copy(color = cores.textPrimary),
+                    cursorBrush = SolidColor(cores.primary),
+                    decorationBox = { campo ->
+                        Box {
+                            if (texto.isEmpty())
+                                Text("Mensagem", color = cores.textSecondary, style = tipos.bodyLarge)
+                            campo()
+                        }
+                    },
+                )
                 IconButton(
                     {
                         if (
@@ -217,21 +232,6 @@ fun VoiceComposer(
                 ) {
                     Icon(Icons.Outlined.MicNone, "Ditar mensagem", tint = cores.textPrimary)
                 }
-                BasicTextField(
-                    texto,
-                    { texto = it },
-                    Modifier.weight(1f).padding(vertical = 8.dp).testTag("campo_mensagem"),
-                    maxLines = 5,
-                    textStyle = tipos.bodyLarge.copy(color = cores.textPrimary),
-                    cursorBrush = SolidColor(cores.primary),
-                    decorationBox = { campo ->
-                        Box {
-                            if (texto.isEmpty())
-                                Text("Mensagem", color = cores.textSecondary, style = tipos.bodyLarge)
-                            campo()
-                        }
-                    },
-                )
                 botaoEnviar()
             }
     }

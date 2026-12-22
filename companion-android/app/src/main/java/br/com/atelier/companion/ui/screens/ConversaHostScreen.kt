@@ -118,7 +118,7 @@ fun ConversaHostScreen(sessao: Sessao, estado: EstadoConexao) {
                 SemConversa(carregando) { escopo.launch { repo.recarregarConversas() } }
                 return@Column
             }
-            ContextTabs(listOf("Conversa", "Arquivos", "Tarefas"), paginas.currentPage) {
+            ContextTabs(listOf("Conversa", "Tarefas", "Arquivos"), paginas.currentPage) {
                 escopo.launch { paginas.animateScrollToPage(it) }
             }
             HorizontalPager(
@@ -130,11 +130,12 @@ fun ConversaHostScreen(sessao: Sessao, estado: EstadoConexao) {
                 key(conversa.id) {
                     when (pagina) {
                         0 -> ConversaTab(sessao, conversa, foco, { foco = null }) { arquivo = it }
-                        1 ->
+                        1 -> TarefasTab(repo, conversa, ::atender)
+                        2 ->
                             ArquivosTab(
                                 sessao,
                                 conversa,
-                                paginas.currentPage == 1 &&
+                                paginas.currentPage == 2 &&
                                     arquivo == null &&
                                     gaveta.isClosed &&
                                     swarm == null,
@@ -142,7 +143,6 @@ fun ConversaHostScreen(sessao: Sessao, estado: EstadoConexao) {
                             ) {
                                 escopo.launch { paginas.animateScrollToPage(0) }
                             }
-                        2 -> TarefasTab(repo, conversa, ::atender)
                     }
                 }
             }

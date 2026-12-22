@@ -29,22 +29,31 @@ fun TarefasTab(
     val feitas = plano.count { it.concluido }
     val minhas = pendencias.filter { it.destino == conversa.id }
     var expandido by rememberSaveable { mutableStateOf(false) }
-    if (!conversa.temPlano) {
-        Text("Nenhum plano nesta conversa.", Modifier.padding(margem), color = cores.textSecondary)
+    val ativas = tarefas.filterNot { it.concluida }
+    val concluidas = tarefas.filter { it.concluida }
+    if (plano.isEmpty() && tarefas.isEmpty() && minhas.isEmpty()) {
+        Text(
+            "Nenhum plano ou tarefa nesta conversa.",
+            Modifier.padding(margem).testTag("aba_conteudo_tarefas"),
+            color = cores.textSecondary,
+        )
         return
     }
     LazyColumn(
         Modifier.fillMaxSize().testTag("aba_conteudo_tarefas"),
         contentPadding = PaddingValues(margem, 24.dp),
     ) {
+        if (plano.isNotEmpty())
+            item {
+                Text("$feitas de ${plano.size} etapas concluídas", style = tipos.headlineSmall)
+                Spacer(Modifier.height(14.dp))
+                LinearProgressIndicator(
+                    { feitas.toFloat() / plano.size },
+                    Modifier.fillMaxWidth(),
+                    trackColor = cores.outlineStrong,
+                )
+            }
         item {
-            Text("$feitas de ${plano.size} etapas concluídas", style = tipos.headlineSmall)
-            Spacer(Modifier.height(14.dp))
-            LinearProgressIndicator(
-                { if (plano.isEmpty()) 0f else feitas.toFloat() / plano.size },
-                Modifier.fillMaxWidth(),
-                trackColor = cores.outlineStrong,
-            )
             Secao("Precisa de você", minhas.size)
             if (minhas.isEmpty()) Text("Tudo resolvido por aqui.", color = cores.sobreSucesso)
         }
@@ -59,20 +68,31 @@ fun TarefasTab(
                 atender(p)
             }
         }
-        item { Secao("Em execução") }
-        items(tarefas.filterNot { it.concluida }) { tarefa ->
-            Column(Modifier.padding(vertical = 8.dp)) {
-                Text(tarefa.titulo, style = tipos.titleMedium)
-                Text(
-                    tarefa.responsavel +
-                        if (tarefa.esperaExterna) " · Aguardando fonte externa"
-                        else " · Em andamento",
-                    style = tipos.labelMedium,
-                    color = if (tarefa.esperaExterna) cores.sobreInfo else cores.textSecondary,
-                )
+        item { Secao("Em execução", ativas.size) }
+        if (ativas.isEmpty())
+            item { Text("Nada em execução no momento.", color = cores.textSecondary) }
+        items(ativas) { tarefa ->
+            Row(Modifier.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (tarefa.esperaExterna)
+                    Icon(
+                        Icons.Outlined.Schedule,
+                        "Espera externa",
+                        Modifier.padding(end = 12.dp).size(18.dp),
+                        tint = cores.sobreInfo,
+                    )
+                Column {
+                    Text(tarefa.titulo, style = tipos.titleMedium)
+                    Text(
+                        tarefa.responsavel +
+                            if (tarefa.esperaExterna) " · Aguardando fonte externa"
+                            else " · Em andamento",
+                        style = tipos.labelMedium,
+                        color = if (tarefa.esperaExterna) cores.sobreInfo else cores.textSecondary,
+                    )
+                }
             }
         }
-        item { Secao("Plano") }
+        if (plano.isNotEmpty()) item { Secao("Plano") }
         items(plano) { etapa ->
             Row(Modifier.padding(vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(
@@ -94,17 +114,18 @@ fun TarefasTab(
                 )
             }
         }
-        item {
-            HorizontalDivider(Modifier.padding(top = 14.dp))
-            Linha(
-                if (expandido) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                "CONCLUÍDAS · ${tarefas.count { it.concluida }}",
-            ) {
-                expandido = !expandido
+        if (concluidas.isNotEmpty())
+            item {
+                HorizontalDivider(Modifier.padding(top = 14.dp))
+                Linha(
+                    if (expandido) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                    "CONCLUÍDAS · ${concluidas.size}",
+                ) {
+                    expandido = !expandido
+                }
             }
-        }
         if (expandido)
-            items(tarefas.filter { it.concluida }) {
+            items(concluidas) {
                 Text(it.titulo, Modifier.padding(vertical = 8.dp))
             }
     }

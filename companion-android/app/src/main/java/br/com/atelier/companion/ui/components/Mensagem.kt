@@ -2,7 +2,6 @@ package br.com.atelier.companion.ui.components
 
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
@@ -11,7 +10,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import br.com.atelier.companion.model.*
@@ -45,18 +45,24 @@ fun Mensagem(
         return
     }
     val agente = evento.agente ?: agenteDaConversa
+    val barra = barraDoAgente(agente, cores.textSecondary)
     Column(
         Modifier.fillMaxWidth()
-            .background(cores.surfaceRaised, formas.medium)
+            .clip(formas.medium)
+            .background(cores.surfaceRaised)
+            .drawBehind {
+                // barrinha lateral do agente (como no desktop), sem medir o conteúdo
+                drawRect(brush = barra, size = Size(3.5.dp.toPx(), size.height))
+            }
             .border(1.dp, cores.outline, formas.medium)
-            .padding(14.dp)
+            .padding(start = 18.dp, top = 14.dp, end = 14.dp, bottom = 14.dp)
             .testTag("card_agente"),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            SeloAgente(agente)
+            IconeAgente(agente, tamanho = 20.dp)
             Text(
                 NomeAgente.formatar(agente),
-                Modifier.padding(start = 10.dp).testTag("nome_agente"),
+                Modifier.padding(start = 8.dp).testTag("nome_agente"),
                 style = tipos.titleMedium,
             )
         }
@@ -117,30 +123,3 @@ internal fun resumoDasAcoes(acoes: List<String>): String {
         .joinToString(" · ")
         .ifEmpty { "${acoes.size} ações" }
 }
-
-/** Selo discreto do agente: círculo colorido com a inicial. */
-@Composable
-private fun SeloAgente(agente: String?) {
-    Box(
-        Modifier.size(26.dp).clip(CircleShape).background(corDoAgente(agente)),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            NomeAgente.inicial(agente),
-            color = Color.White,
-            style = tipos.labelLarge,
-        )
-    }
-}
-
-@Composable
-private fun corDoAgente(agente: String?): Color =
-    when (agente?.trim()?.lowercase()) {
-        "antigravity", "agy" -> Color(0xFF3F6FE0)
-        "claude-code", "claude" -> Color(0xFFC4623A)
-        "codex" -> Color(0xFF0E8A6C)
-        "opencode" -> Color(0xFF6B5CD6)
-        "pi" -> Color(0xFFA24F9F)
-        "gemini", "gemini-cli" -> Color(0xFF2F7DD1)
-        else -> cores.primary
-    }

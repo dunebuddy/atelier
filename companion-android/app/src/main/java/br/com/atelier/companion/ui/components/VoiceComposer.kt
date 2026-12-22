@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.rounded.StopCircle
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -87,75 +89,132 @@ fun VoiceComposer(
                 color = cores.textSecondary,
             )
         }
-        Row(
+        val textoAoVivo =
+            listOf(texto.trim(), if (simular) "" else parcial.trim())
+                .filter { it.isNotEmpty() }
+                .joinToString(" ")
+        // Enviar em 1 toque: se estiver ditando, fecha a escuta sem passar por aoTerminar.
+        fun enviarAgora() {
+            val finalTexto =
+                if (!ouvindo) texto.trim()
+                else if (simular) {
+                    simular = false
+                    textoAoVivo
+                } else {
+                    val ouvido = ditado.consumirEEncerrar()
+                    listOf(texto.trim(), ouvido.trim()).filter { it.isNotEmpty() }.joinToString(" ")
+                }
+            texto = ""
+            if (finalTexto.isNotEmpty()) enviar(finalTexto)
+        }
+        val podeEnviar =
+            if (respondendo) capacidades.parar
+            else livre && (if (ouvindo) textoAoVivo else texto).isNotBlank()
+        val botaoEnviar: @Composable () -> Unit = {
+            FilledIconButton(
+                {
+                    if (respondendo) parar() else enviarAgora()
+                },
+                Modifier.testTag("btn_enviar_ou_parar"),
+                enabled = podeEnviar,
+            ) {
+                Icon(
+                    if (respondendo) Icons.Outlined.Stop else Icons.Outlined.ArrowUpward,
+                    if (respondendo) "Parar resposta" else "Enviar mensagem",
+                )
+            }
+        }
+        val moldura =
             Modifier.fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 10.dp)
                 .background(cores.surfaceRaised, formas.large)
-                .border(1.dp, cores.outlineStrong, formas.large)
-                .padding(5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconButton(
-                {
-                    if (simular) simular = false
-                    else if (ouvindo) ditado.encerrar()
-                    else if (
-                        ContextCompat.checkSelfPermission(
-                            contexto,
-                            Manifest.permission.RECORD_AUDIO,
-                        ) == PackageManager.PERMISSION_GRANTED
-                    )
-                        ouvir()
-                    else pedirMicrofone.launch(Manifest.permission.RECORD_AUDIO)
-                },
-                Modifier.testTag("btn_ditar"),
-            ) {
-                Icon(
-                    if (ouvindo) Icons.Outlined.Stop else Icons.Outlined.MicNone,
-                    if (ouvindo) "Encerrar ditado" else "Ditar mensagem",
-                    tint = if (ouvindo) cores.link else cores.textPrimary,
+                .border(
+                    1.dp,
+                    if (ouvindo) cores.primary.copy(alpha = 0.55f) else cores.outlineStrong,
+                    formas.large,
                 )
-            }
-            if (ouvindo) {
-                // Prévia ao vivo: trechos já fechados + parcial. Cresce com a fala e rola sozinha.
-                val rolagem = rememberScrollState()
-                val aoVivo = if (simular) "" else parcial
-                LaunchedEffect(aoVivo) { rolagem.animateScrollTo(rolagem.maxValue) }
-                Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
+        if (ouvindo) {
+            val rolagem = rememberScrollState()
+            LaunchedEffect(textoAoVivo) { rolagem.animateScrollTo(rolagem.maxValue) }
+            Column(moldura.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                // andar de cima: o texto ouvido, em largura total, rolando até o fim
+                if (textoAoVivo.isNotEmpty())
                     Text(
-                        if (simular) "Ouvindo… (simulação)" else "Ouvindo… toque em Parar quando terminar",
-                        color = cores.link,
-                        style = tipos.labelMedium,
+                        textoAoVivo,
+                        Modifier.fillMaxWidth()
+                            .heightIn(min = 36.dp, max = 140.dp)
+                            .verticalScroll(rolagem)
+                            .testTag("previa_ditado"),
+                        color = cores.textPrimary,
+                        style = tipos.bodyLarge,
                     )
-                    if (aoVivo.isNotEmpty())
+                else
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 36.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(Modifier.size(8.dp).background(cores.primary, CircleShape))
                         Text(
-                            aoVivo,
-                            Modifier.heightIn(max = 132.dp)
-                                .verticalScroll(rolagem)
-                                .padding(top = 4.dp)
-                                .testTag("previa_ditado"),
-                            color = cores.textPrimary,
-                            style = tipos.bodyLarge,
+                            "Ouvindo…",
+                            Modifier.padding(start = 8.dp),
+                            color = cores.textSecondary,
+                            style = tipos.bodyMedium,
                         )
-                }
-                TextButton(
-                    {
-                        if (simular) simular = false else ditado.encerrar()
-                    },
-                    Modifier.testTag("btn_parar_ditado"),
+                    }
+                // andar de baixo: comandos
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Parar", color = cores.link, style = tipos.labelLarge)
+                    IconButton(
+                        {
+                            simular = false
+                            ditado.cancelar()
+                        },
+                        Modifier.testTag("btn_cancelar_ditado"),
+                    ) {
+                        Icon(Icons.Outlined.Close, "Cancelar ditado", tint = cores.textSecondary)
+                    }
+                    Icon(
+                        Icons.Outlined.Mic,
+                        null,
+                        Modifier.padding(start = 4.dp).size(16.dp),
+                        tint = cores.primary,
+                    )
+                    Spacer(Modifier.weight(1f))
+                    TextButton(
+                        { if (simular) simular = false else ditado.encerrar() },
+                        Modifier.testTag("btn_parar_ditado"),
+                    ) {
+                        Icon(Icons.Rounded.StopCircle, null, Modifier.size(18.dp), tint = cores.link)
+                        Text(
+                            "Parar",
+                            Modifier.padding(start = 4.dp),
+                            color = cores.link,
+                            style = tipos.labelLarge,
+                        )
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    botaoEnviar()
                 }
+            }
+        } else
+            Row(moldura.padding(5.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(
                     {
-                        simular = false
-                        ditado.cancelar()
+                        if (
+                            ContextCompat.checkSelfPermission(
+                                contexto,
+                                Manifest.permission.RECORD_AUDIO,
+                            ) == PackageManager.PERMISSION_GRANTED
+                        )
+                            ouvir()
+                        else pedirMicrofone.launch(Manifest.permission.RECORD_AUDIO)
                     },
-                    Modifier.testTag("btn_cancelar_ditado"),
+                    Modifier.testTag("btn_ditar"),
                 ) {
-                    Icon(Icons.Outlined.Close, "Cancelar ditado", tint = cores.textSecondary)
+                    Icon(Icons.Outlined.MicNone, "Ditar mensagem", tint = cores.textPrimary)
                 }
-            } else
                 BasicTextField(
                     texto,
                     { texto = it },
@@ -171,23 +230,7 @@ fun VoiceComposer(
                         }
                     },
                 )
-            FilledIconButton(
-                {
-                    if (respondendo) parar()
-                    else {
-                        enviar(texto)
-                        texto = ""
-                    }
-                },
-                Modifier.testTag("btn_enviar_ou_parar"),
-                enabled =
-                    if (respondendo) capacidades.parar else livre && texto.isNotBlank() && !ouvindo,
-            ) {
-                Icon(
-                    if (respondendo) Icons.Outlined.Stop else Icons.Outlined.ArrowUpward,
-                    if (respondendo) "Parar resposta" else "Enviar mensagem",
-                )
+                botaoEnviar()
             }
-        }
     }
 }

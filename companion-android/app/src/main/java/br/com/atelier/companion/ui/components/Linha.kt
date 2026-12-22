@@ -20,6 +20,7 @@ fun Linha(
     destaque: Boolean = false,
     fim: @Composable () -> Unit = {},
     maxLinhas: Int = 3,
+    marca: (@Composable () -> Unit)? = null,
     aoTocar: () -> Unit,
 ) {
     Row(
@@ -31,12 +32,14 @@ fun Linha(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Icon(
-            icone,
-            null,
-            Modifier.size(22.dp),
-            tint = if (destaque) cores.link else cores.textSecondary,
-        )
+        if (marca != null) Box(Modifier.size(22.dp), Alignment.Center) { marca() }
+        else
+            Icon(
+                icone,
+                null,
+                Modifier.size(22.dp),
+                tint = if (destaque) cores.link else cores.textSecondary,
+            )
         Column(Modifier.weight(1f)) {
             Text(
                 titulo,

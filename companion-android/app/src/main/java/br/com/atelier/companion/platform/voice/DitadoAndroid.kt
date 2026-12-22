@@ -68,6 +68,21 @@ class DitadoAndroid(
         } else aplicar(decisao)
     }
 
+    /**
+     * Enviar durante o ditado: devolve já o texto completo ouvido (acumulado + parcial), encerra o
+     * motor, cancela reinício/prazo agendados e libera o reconhecedor. [aoTerminar] não dispara.
+     */
+    fun consumirEEncerrar(): String {
+        principal.removeCallbacks(reinicio)
+        principal.removeCallbacks(prazoEncerrar)
+        val ouvido = motor.consumirEEncerrar()
+        geracao++
+        runCatching { reconhecedor?.cancel() }
+        liberarReconhecedor()
+        _estado.value = EstadoDitado.Ocioso
+        return ouvido
+    }
+
     /** Descarta a escuta em curso sem entregar texto. */
     fun cancelar() {
         principal.removeCallbacks(reinicio)

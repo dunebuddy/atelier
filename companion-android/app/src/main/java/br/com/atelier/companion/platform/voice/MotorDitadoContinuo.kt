@@ -92,6 +92,16 @@ class MotorDitadoContinuo(
         return Decisao.AguardarEntrega(PRAZO_ENCERRAR_MS)
     }
 
+    /**
+     * Enviar direto durante o ditado: devolve já tudo o que foi ouvido (acumulado + parcial) e
+     * encerra sem nenhuma decisão posterior ([Decisao.Terminar] nunca virá): sem duplicar texto.
+     */
+    fun consumirEEncerrar(): String {
+        val entrega = acumulador.combinado.trim()
+        cancelar()
+        return entrega
+    }
+
     /** O SO não entregou `onResults` depois do `stopListening()`: fecha com o que há. */
     fun aoPrazoDeEncerrar(): Decisao {
         if (!ouvindoContinuo || !encerrando) return Decisao.Ignorar

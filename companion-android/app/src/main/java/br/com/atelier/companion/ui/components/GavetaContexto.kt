@@ -1,5 +1,6 @@
 package br.com.atelier.companion.ui.components
 
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.material.icons.Icons
@@ -10,6 +11,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import br.com.atelier.companion.data.CompanionRepository
@@ -108,6 +110,22 @@ fun GavetaContexto(
                 c.titulo,
                 detalheDaConversa(c, esperando),
                 destaque = c.id == atual,
+                marca =
+                    c.agente?.let { ag ->
+                        {
+                            Box(
+                                Modifier.size(22.dp)
+                                    .then(
+                                        if (c.id == atual)
+                                            Modifier.border(1.5.dp, cores.link, CircleShape)
+                                        else Modifier
+                                    ),
+                                Alignment.Center,
+                            ) {
+                                IconeAgente(ag, tamanho = 18.dp)
+                            }
+                        }
+                    },
                 fim = {
                     if (c.emAndamento)
                         CircularProgressIndicator(

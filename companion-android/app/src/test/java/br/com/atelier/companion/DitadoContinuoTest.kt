@@ -170,4 +170,35 @@ class DitadoContinuoTest {
         a.fecharTrecho("   ")
         assertEquals("olá mundo como vai", a.combinado)
     }
+
+    @Test
+    fun `consumirEEncerrar devolve acumulado mais parcial de imediato`() {
+        val m = motor()
+        m.aoResultados("primeira frase")
+        m.aoParcial("segunda em curso")
+        assertEquals("primeira frase segunda em curso", m.consumirEEncerrar())
+        assertFalse(m.ouvindoContinuo)
+        assertEquals("", m.texto)
+    }
+
+    @Test
+    fun `consumirEEncerrar nao dispara terminar nem reinicia depois`() {
+        val m = motor()
+        m.aoParcial("enviar agora")
+        assertEquals("enviar agora", m.consumirEEncerrar())
+        // callbacks tardios do reconhecedor e o prazo de encerrar viram Ignorar: sem texto duplicado
+        assertEquals(Decisao.Ignorar, m.aoResultados("enviar agora"))
+        assertEquals(Decisao.Ignorar, m.aoParcial("enviar agora"))
+        assertEquals(Decisao.Ignorar, m.aoErro(MotorDitadoContinuo.ERROR_NO_MATCH))
+        assertEquals(Decisao.Ignorar, m.aoPrazoDeEncerrar())
+        assertEquals(Decisao.Ignorar, m.pedirEncerrar())
+    }
+
+    @Test
+    fun `consumirEEncerrar com reinicio pendente e sem nada ouvido`() {
+        val m = motor()
+        m.aoResultados("entre dois trechos") // reinício agendado
+        assertEquals("entre dois trechos", m.consumirEEncerrar())
+        assertEquals("", motor().consumirEEncerrar())
+    }
 }

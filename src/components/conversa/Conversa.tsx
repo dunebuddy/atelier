@@ -8,7 +8,7 @@ import {
   AlertTriangle, Hand, Archive, Columns2, ExternalLink, ArrowDown, ArrowDownToLine, ArrowRight, Folder, FolderOpen, Hash, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, Clock, Copy, Download, FileDiff, FileText, GitBranch,
   Globe, Hammer, History, Hourglass, Image as IconeImagem, KeyRound, Laptop, ListChecks, Loader2, Lock, Maximize2, MessageSquare, MessageSquarePlus, MessagesSquare, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
   PanelRight, PanelRightDashed, Paperclip, AtSign, Slash, Package, Power, Puzzle, Plug, Pencil, Reply, RotateCw, Search, Send, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Undo2, Wrench,
-  X, Zap, Waypoints } from "lucide-react";
+  X, Zap, Waypoints, Mail, MailOpen } from "lucide-react";
 import {
   api, BASE, urlDaMiniatura, urlDoArquivo,
   type AcaoConversaRemota, type ConversaMetaBastao, type EstadoRedeUi, type EventoRedeTela, type PreChecagemAssumirUi,
@@ -48,11 +48,12 @@ import { correspondeAoTrabalho, trabalhosDaTarefa } from "./tarefas";
 import { cicloDe, separar } from "./ciclo";
 import { GrupoRecolhido } from "./GrupoRecolhido";
 import { Indicador, Pendente, PendenciasDaConversa, resumoDe, usePendencias, type Pendencia } from "./Pendencias";
-import { marcarPendencias } from "../../agentes";
+import { desmarcarNaoLida, ehNaoLida, estadoDaSessao, marcarNaoLida, marcarPendencias } from "../../agentes";
 import { SeletorModelo, SeletorOpcao, type EstadoOpcoes, type OpcaoModo } from "./Seletores";
 import { CartaoChamado, type Chamado, Publicada, SemMensagem, calado } from "../chat/CartaoChamado";
 import { tampaoAposPergunta, tevePerguntaAntes } from "./tampaoAposPergunta";
 import { CartaoAjuda } from "../chat/CartaoAjuda";
+import { normalizarOpcoesPergunta } from "./normalizarPergunta";
 import { irAoCanal, useAgenteDaConversa } from "../chat/estado";
 import { Ficha } from "../chat/Ficha";
 import { Papel } from "../chat/Papel";
@@ -403,8 +404,8 @@ function useConversa(id: number, visivel: boolean) {
   const aVista = useRef(visivel);
   aVista.current = visivel;
 
-  // Coalescing de mensagens `ev`: acumula por índice e aplica em lote (64 ms + rAF visível; 1000 ms oculta).
-  const pendentesRef = useRef<Map<number, Ev>>(new Map());
+  // O último ev substitui o valor e os deltas anteriores. Os trechos seguintes se juntam no flush.
+  const pendentesRef = useRef(new Map<number, { ev?: Ev; trechos: string[]; fim?: string }>());
   const timerFlushRef = useRef<number | null>(null);
   const rafFlushRef = useRef<number | null>(null);
   const ultimoFlushRef = useRef(0);
@@ -431,9 +432,13 @@ function useConversa(id: number, visivel: boolean) {
       const chaves = [...lote.keys()].sort((a, b) => a - b);
       for (const idx of chaves) {
         if (idx < 0 || idx > n.length) continue;
-        n[idx] = lote.get(idx)!;
+        const { ev, trechos, fim } = lote.get(idx)!;
+        const base = ev ?? n[idx];
+        if (!base) continue;
+        n[idx] = trechos.length
+          ? { ...base, texto: (base.texto ?? "") + trechos.join(""), fim: fim ?? base.fim }
+          : base;
       }
-      eventosLenRef.current = n.length;
       return n;
     });
   }, [cancelarFlush]);
@@ -503,10 +508,27 @@ function useConversa(id: number, visivel: boolean) {
               break;
             }
             if (d.i === eventosLenRef.current) eventosLenRef.current = d.i + 1;
-            pendentesRef.current.set(d.i, d.ev);
+            pendentesRef.current.set(d.i, { ev: d.ev, trechos: [] });
             if (eventoCritico(d.ev)) flushEventos();
             else agendarFlush();
             break;
+          case "anexa": {
+            // Texto e pensamento têm tipos distintos, mas ambos guardam o conteúdo em texto.
+            // índice fora do intervalo: o trecho não tem onde entrar; fecha como o `ev` e reconecta com foto limpa
+            if (!Number.isInteger(d.i) || d.i < 0 || d.i >= eventosLenRef.current) {
+              cancelarFlush();
+              pendentesRef.current.clear();
+              s.close();
+              break;
+            }
+            if (d.campo !== "texto" || typeof d.trecho !== "string") break;
+            const anterior = pendentesRef.current.get(d.i) ?? { trechos: [] };
+            anterior.trechos.push(d.trecho);
+            if (typeof d.fim === "string") anterior.fim = d.fim;
+            pendentesRef.current.set(d.i, anterior);
+            agendarFlush();
+            break;
+          }
           case "meta":
             if (!d.trabalhando && pendentesRef.current.size > 0) flushEventos();
             setMeta(d);
@@ -934,6 +956,15 @@ function Mais({ meta, renomear, sair, mandar, ehRemota }: { meta: Meta; renomear
   const c = meta.conversa;
   const noChat = useAgenteDaConversa(c.id);
   const [papel, setPapel] = useState(false);
+  const [naoLida, setNaoLida] = useState(() => ehNaoLida(-c.id));
+  // `marcarNaoLida` não faz nada com o agente esperando você: nesse estado o botão some
+  const [esperando, setEsperando] = useState(() => estadoDaSessao(-c.id) === "esperando");
+  useEffect(() => {
+    const f = () => { setNaoLida(ehNaoLida(-c.id)); setEsperando(estadoDaSessao(-c.id) === "esperando"); };
+    f();
+    window.addEventListener("atelier:agentes", f);
+    return () => window.removeEventListener("atelier:agentes", f);
+  }, [c.id]);
   const exportar = async () => {
     try {
       const { markdown } = await apiConversa.markdown(c.id);
@@ -947,6 +978,13 @@ function Mais({ meta, renomear, sair, mandar, ehRemota }: { meta: Meta; renomear
     </button>
   );
   return (
+    <>
+      {!meta.trabalhando && !esperando && (
+        <button className="cv-icone" title={naoLida ? "Marcar como lida" : "Marcar como não lida (volta para a barra de status)"}
+          onClick={() => (naoLida ? desmarcarNaoLida(-c.id) : marcarNaoLida(-c.id))}>
+          {naoLida ? <MailOpen size={16} /> : <Mail size={16} />}
+        </button>
+      )}
     <div className="cv-agente-caixa" ref={ref}>
       <button className="cv-icone" title="Mais" onClick={() => setAberto(!aberto)}><MoreHorizontal size={16} /></button>
       {aberto && (
@@ -988,6 +1026,7 @@ function Mais({ meta, renomear, sair, mandar, ehRemota }: { meta: Meta; renomear
       )}
       {papel && noChat && <Popover ancora={ref.current} aoFechar={() => setPapel(false)} largura={290}><div className="ch-ficha"><Papel agente={noChat} salvo={() => setPapel(false)} /></div></Popover>}
     </div>
+    </>
   );
 }
 
@@ -2152,12 +2191,12 @@ const EventoSolto = memo(function EventoSolto({ e, i, reusar, mandar, eventosRef
 
 /** O agente pediu ajuda num canal do chat: a resposta é lá. */
 function AjudaNoCanal({ e, conversa }: { e: Ev; conversa: number }) {
-  const s = e.spec as { pergunta: string; detalhe?: string | null; opcoes?: string[] | null };
+  const s = e.spec as { pergunta: string; detalhe?: string | null; opcoes?: unknown[] | null; opcoes_descricoes?: (string | null)[] | null };
   const agente = useAgenteDaConversa(conversa);
   const [ficha, setFicha] = useState<{ id: string; ancora: HTMLElement } | null>(null);
   const mensagem = Number(e.mensagem);
   return <>
-    <CartaoAjuda mensagem={mensagem} autor={agente?.id} quando={e.hora} texto={s.detalhe ? `${s.pergunta}\n\n${s.detalhe}` : s.pergunta} opcoes={s.opcoes ?? []}
+    <CartaoAjuda mensagem={mensagem} autor={agente?.id} quando={e.hora} texto={s.detalhe ? `${s.pergunta}\n\n${s.detalhe}` : s.pergunta} opcoes={normalizarOpcoesPergunta(s.opcoes, s.opcoes_descricoes).map((o) => o.titulo)}
       aberta={e.resposta == null} resposta={e.resposta ? String(e.resposta) : undefined} verAgente={(id, ancora) => setFicha({ id, ancora })} abrir={() => irAoCanal(e.canal!, mensagem)} />
     {ficha && <Ficha key={ficha.id} {...ficha} fechar={() => setFicha(null)} />}
   </>;
@@ -2576,6 +2615,7 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, referencias
       ...(daFila.current != null ? { da_fila: daFila.current } : {}),
     });
     daFila.current = null;
+    desmarcarNaoLida(-meta.conversa.id);
     setRascunho("");
     setAnexos([]);
     if (refs.length) setReferencias([]);

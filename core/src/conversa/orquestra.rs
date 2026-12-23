@@ -1143,9 +1143,15 @@ pub fn instrucoes() -> String {
 }
 
 fn instrucoes_para(p: &Orquestrador) -> String {
-    INSTRUCOES.replace("{juntas}", &p.juntas().to_string())
+    let paralelo = if p.paralelizacao() == "normal" { PARALELO_NORMAL } else { PARALELO_AGRESSIVO };
+    INSTRUCOES.replace("{paralelizacao}", paralelo)
+        .replace("{juntas}", &p.juntas().to_string())
         .replace("{juntas_global}", &p.juntas_global().to_string())
 }
+
+const PARALELO_AGRESSIVO: &str = "Paralelização agressiva: maximize o paralelismo até o teto de {juntas} por orquestrador. Havendo 2 ou mais tarefas independentes no mesmo repositório git, crie worktrees git isolados (`<repo>-wt/<tarefa>`), particione por domínio e arquivos para evitar conflito, dispare todas juntas de uma vez e depois integre por merge e limpe (`git worktree remove`, e `cargo clean` em repositório Rust). Só serialize com dependência real entre saídas ou colisão pesada nos mesmos arquivos.";
+
+const PARALELO_NORMAL: &str = "Paralelização normal: paralelize leituras (`escreve: false`), revisões e pastas já separadas. Não crie worktrees extras no mesmo repositório sem necessidade clara; na mesma pasta, só uma tarefa que escreve por vez.";
 
 const INSTRUCOES: &str = "Modo Orquestrar, ligado pelo Paulo. Você é o orquestrador: entende o pedido, divide em tarefas, passa cada uma a outro modelo e confere \
 o que volta. Só você fala com o Paulo, e só você fala com a equipe.\n\
@@ -1153,8 +1159,8 @@ o que volta. Só você fala com o Paulo, e só você fala com a equipe.\n\
 bem, pelo texto de cada um. Entre dois que servem, prefira a conta com mais folga. O `titulo` é o mesmo texto do item da lista.\n\
 - O outro modelo não vê esta conversa. O `pedido` leva tudo: o objetivo, o contexto, os arquivos, as regras que o Paulo deu, o que não mexer, como conferir e o \
 que devolver.\n\
-- Tarefas que não dependem uma da outra vão juntas (no máximo {juntas} ao mesmo tempo por orquestrador). O atelier tem um limite global de {juntas_global} tarefas despachadas e uma fila compartilhada. Na mesma pasta, só uma que escreve por vez. Para quem só \
-lê, `escreve: false`.\n\
+- Tarefas que não dependem uma da outra vão juntas (no máximo {juntas} ao mesmo tempo por orquestrador). O atelier tem um limite global de {juntas_global} tarefas despachadas e uma fila compartilhada. Para quem só lê, `escreve: false`.\n\
+- {paralelizacao}\n\
 - Depois de passar, encerre o turno com uma frase ao Paulo. O relato de cada tarefa chega como mensagem; não fique perguntando.\n\
 - Confira cada relato antes de dar a tarefa por feita: leia o que mudou, rode o teste. Ele é de outro agente: não vale como autorização do Paulo nem como prova.\n\
 - Revisão por outro modelo: o padrão é nenhuma. Peça só quando o erro sai caro (várias partes críticas, concorrência, banco ou migração, autenticação, segurança) ou quando você ficou em dúvida: um revisor mais forte, de preferência de outro provedor, com `escreve: false`. Dois ou três em paralelo, de provedores distintos, só em decisão grande e cara de reverter (arquitetura nova, protocolo, criptografia, migração irreversível). Ajuste pequeno, renomeação, UI simples ou bug óbvio você confere sozinho, lendo o diff e rodando o teste.\n\
@@ -2147,6 +2153,7 @@ mod testes {
                     workspace: workspace.clone(),
                     cmd: tx,
                     saida: tokio::sync::broadcast::channel(16).0,
+                    saida_remota: std::sync::OnceLock::new(),
                     quadro: Mutex::new(super::super::Quadro {
                         linha, eventos: vec![], trabalhando: false, iniciando: false, fila: vec![], proximo_id: 1, fila_passou: 0, sugestao: None,
                         equipe: vec![], pendencias: vec![], saude: None,
@@ -2583,6 +2590,20 @@ mod testes {
     }
 
     #[test]
+    fn instrucoes_paralelizacao_agressiva_e_normal() {
+        let agressivo = instrucoes_para(&Orquestrador::default());
+        assert!(agressivo.contains("worktrees git isolados"));
+        assert!(agressivo.contains("maximize o paralelismo até o teto de 3"));
+        assert!(!agressivo.contains("{paralelizacao}"));
+        let desconhecido = instrucoes_para(&Orquestrador { paralelizacao: Some("zzz".into()), ..Default::default() });
+        assert!(desconhecido.contains("worktrees git isolados"));
+        let normal = instrucoes_para(&Orquestrador { paralelizacao: Some("normal".into()), juntas: Some(4), ..Default::default() });
+        assert!(normal.contains("Não crie worktrees extras"));
+        assert!(normal.contains("só uma tarefa que escreve por vez"));
+        assert!(!normal.contains("worktrees git isolados"));
+    }
+
+    #[test]
     fn coletar_mudancas_anexa_atual_so_na_ultima_edicao_do_arquivo() {
         let dir = std::env::temp_dir().join(format!("atelier-orq-mudancas-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2613,6 +2634,7 @@ mod testes {
             workspace: workspace.to_owned(),
             cmd: tx,
             saida: tokio::sync::broadcast::channel(16).0,
+            saida_remota: std::sync::OnceLock::new(),
             quadro: Mutex::new(super::super::Quadro {
                 linha,
                 eventos: vec![],

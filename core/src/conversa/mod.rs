@@ -43,7 +43,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -52,13 +52,54 @@ type R = Result<Json<Value>, Erro>;
 // ---------- estado compartilhado ----------
 
 /// Uma conversa viva (com ator rodando). A tela lê o quadro direto (foto ao conectar) e recebe as mudanças pela
-/// `saida`; os pedidos vão ao ator pelo `cmd`.
+/// `saida`. Assinantes remotos usam `saida_remota`, com os eventos completos. Os pedidos vão ao ator pelo `cmd`.
 pub struct Viva {
     workspace: String,
     cmd: mpsc::UnboundedSender<Cmd>,
     saida: broadcast::Sender<String>,
+    saida_remota: OnceLock<broadcast::Sender<String>>,
     quadro: Mutex<Quadro>,
     assinantes_remotos: Arc<AtomicUsize>,
+}
+
+impl Viva {
+    fn saida_remota_ativa(&self) -> Option<&broadcast::Sender<String>> {
+        self.saida_remota.get().filter(|tx| tx.receiver_count() > 0)
+    }
+
+    fn tem_assinantes(&self) -> bool {
+        self.saida.receiver_count() > 0 || self.saida_remota_ativa().is_some()
+    }
+
+    fn difundir(&self, v: Value) {
+        let local = self.saida.receiver_count() > 0;
+        let remoto = self.saida_remota_ativa();
+        match (local, remoto) {
+            (true, Some(remoto)) => {
+                let msg = v.to_string();
+                let _ = remoto.send(msg.clone());
+                let _ = self.saida.send(msg);
+            }
+            (false, Some(remoto)) => { let _ = remoto.send(v.to_string()); }
+            (true, None) => { let _ = self.saida.send(v.to_string()); }
+            (false, None) => {}
+        }
+    }
+
+    fn assinar_remota(&self) -> (AssinaturaRemota, broadcast::Receiver<String>, Value, i64) {
+        self.assinantes_remotos.fetch_add(1, Ordering::SeqCst);
+        let q = self.quadro.lock().unwrap_or_else(|e| e.into_inner());
+        let rx = self.saida_remota.get_or_init(|| broadcast::channel(1024).0).subscribe();
+        let mut foto = q.resumo();
+        foto["op"] = json!("tudo");
+        foto["eventos"] = json!(q.eventos);
+        (
+            AssinaturaRemota { contador: Arc::clone(&self.assinantes_remotos) },
+            rx,
+            foto,
+            q.linha.mandatario_geracao,
+        )
+    }
 }
 
 /// Guard RAII de assinatura remota (via `conversa.assinar` sobre `canal_urgente`).
@@ -517,8 +558,7 @@ pub fn estado_vivas_do_workspace(workspace: &str) -> HashMap<i64, EstadoVivaResu
         .collect();
     let mut saida = HashMap::with_capacity(vivas.len());
     for (id, v) in vivas {
-        let remotos = v.assinantes_remotos.load(Ordering::SeqCst);
-        let telas_locais = v.saida.receiver_count().saturating_sub(remotos);
+        let telas_locais = v.saida.receiver_count();
         let q = v.quadro.lock().unwrap_or_else(|e| e.into_inner());
         let trabalhando = q.trabalhando || q.iniciando || q.equipe.iter().any(orquestra::ativa);
         saida.insert(
@@ -566,6 +606,7 @@ fn obter(workspace: &str, id: i64) -> Result<Arc<Viva>, Erro> {
         workspace: workspace.to_string(),
         cmd: tx,
         saida: broadcast::channel(1024).0,
+        saida_remota: OnceLock::new(),
         quadro: Mutex::new(Quadro { linha, eventos, trabalhando: false, iniciando: false, fila: vec![], proximo_id: 1, fila_passou: 0, sugestao: None, equipe, pendencias, saude: None }),
         assinantes_remotos: Arc::new(AtomicUsize::new(0)),
     });
@@ -575,32 +616,14 @@ fn obter(workspace: &str, id: i64) -> Result<Arc<Viva>, Erro> {
     Ok(viva)
 }
 
-/// Abre uma assinatura remota com guard RAII sobre `viva.saida` e `assinantes_remotos`,
-/// devolvendo também a foto inicial (`op: "tudo"`) e a geração atual do mandatário capturadas
-/// logo após assinar `viva.saida` (garantindo sincronização inicial sem lacunas — M7).
-/// Enquanto o [`AssinaturaRemota`] estiver vivo, o ator não é fechado nem removido de `VIVAS`.
+/// Abre a assinatura no formato usado por peers e pelo Companion. A foto e a inscrição
+/// são capturadas sob o mesmo trinco para iniciar o fluxo sem lacunas.
 pub fn assinar_conversa_remota(
     workspace: &str,
     id: i64,
 ) -> Result<(AssinaturaRemota, broadcast::Receiver<String>, Value, i64), String> {
     let viva = obter(workspace, id).map_err(|e| e.to_string())?;
-    viva.assinantes_remotos.fetch_add(1, Ordering::SeqCst);
-    let rx = viva.saida.subscribe();
-    let (foto_inicial, geracao_inicial) = {
-        let q = viva.quadro.lock().unwrap_or_else(|e| e.into_inner());
-        let mut f = q.resumo();
-        f["op"] = json!("tudo");
-        f["eventos"] = json!(q.eventos);
-        (f, q.linha.mandatario_geracao)
-    };
-    Ok((
-        AssinaturaRemota {
-            contador: Arc::clone(&viva.assinantes_remotos),
-        },
-        rx,
-        foto_inicial,
-        geracao_inicial,
-    ))
+    Ok(viva.assinar_remota())
 }
 
 /// Notifica cada ator vivo correspondente em `VIVAS` de que `sync_ops` remotas foram aplicadas no SQLite.
@@ -1095,7 +1118,7 @@ impl Ator {
     fn dispensavel(&self) -> bool {
         // `entregar` só vale para a tarefa: nas outras, o fim do turno o preenche e ninguém o usa
         self.viva.assinantes_remotos.load(Ordering::SeqCst) == 0
-            && self.viva.saida.receiver_count() == 0
+            && !self.viva.tem_assinantes()
             && self.turno.is_none()
             && !(self.filha() && self.entregar.is_some())
             && self.ocupado().is_none()
@@ -1175,7 +1198,7 @@ impl Ator {
             return;
         }
         let remotos = self.viva.assinantes_remotos.load(Ordering::SeqCst);
-        let telas_locais = self.viva.saida.receiver_count().saturating_sub(remotos);
+        let telas_locais = self.viva.saida.receiver_count();
         if telas_locais > 0 {
             self.teve_tela = true;
             self.sem_tela = None;
@@ -1709,7 +1732,7 @@ impl Ator {
             // o orquestrador parou, mas a equipe continua: ainda não terminou. O fim de um chamado aparece no canal
             self.avisar(if m == "pergunta" || m == "permissao" { "esperando" } else if self.equipe_ativa() { "trabalhando" } else if self.responde_em().is_some() { "parado" } else { "terminou" });
         }
-        let _ = self.viva.saida.send(v.to_string());
+        self.viva.difundir(v);
     }
 
     fn meta(&mut self) {
@@ -1761,6 +1784,37 @@ impl Ator {
             if matches!(ev["tipo"].as_str(), Some("pergunta" | "formulario" | "permissao" | "mcp_login")) {
                 self.ver_pendencias();
             }
+        }
+    }
+
+    fn anexar_trecho(&mut self, i: usize, trecho: &str, pensamento: bool) {
+        let fim = pensamento.then(db::agora);
+        // O quadro e a publicação ficam sob o mesmo trinco. Uma foto inicial já com este
+        // trecho não pode ser seguida do mesmo delta.
+        let anexou = self.q(|q| {
+            let Some(e) = q.eventos.get_mut(i) else { return false };
+            if let Value::String(texto) = &mut e["texto"] {
+                texto.push_str(trecho);
+            } else {
+                e["texto"] = json!(trecho);
+            }
+            if let Some(fim) = &fim {
+                e["fim"] = json!(fim);
+            }
+            if self.viva.saida.receiver_count() > 0 {
+                let mut delta = json!({ "op": "anexa", "i": i, "campo": "texto", "trecho": trecho });
+                if let Some(fim) = &fim {
+                    delta["fim"] = json!(fim);
+                }
+                let _ = self.viva.saida.send(delta.to_string());
+            }
+            if let Some(remoto) = self.viva.saida_remota_ativa() {
+                let _ = remoto.send(json!({ "op": "ev", "i": i, "ev": e }).to_string());
+            }
+            true
+        });
+        if anexou {
+            self.sujos.insert(i);
         }
     }
 
@@ -3264,14 +3318,14 @@ impl Ator {
                 let mid = u["messageId"].as_str().map(String::from);
                 if let Some((k, i, m)) = self.corrente.clone() {
                     if k == nosso && (mid.is_none() || m.is_none() || m == mid) {
-                        let agora = db::agora();
-                        self.mudar_evento(i, |e| {
-                            let antes = e["texto"].as_str().unwrap_or("").to_string();
-                            e["texto"] = json!(antes + &t);
-                            if nosso == "pensamento" {
-                                e["fim"] = json!(agora);
-                            }
-                        });
+                        if nosso == "usuario" {
+                            self.mudar_evento(i, |e| {
+                                let antes = e["texto"].as_str().unwrap_or("");
+                                e["texto"] = json!(format!("{antes}{t}"));
+                            });
+                        } else {
+                            self.anexar_trecho(i, &t, nosso == "pensamento");
+                        }
                         return;
                     }
                 }
@@ -3508,13 +3562,55 @@ impl Ator {
     }
 }
 
+/// Normaliza `opcoes` de `perguntar`: cada item vira um título (string); objetos `{ rotulo, descricao }` (e variantes) também são
+/// aceitos, para nunca aparecer `[object Object]`. Devolve `opcoes` como `string[]` e, se alguma tiver descrição, as descrições
+/// alinhadas por índice. Quem não é lista passa como está.
+fn normalizar_opcoes_pergunta(raw: &Value) -> (Value, Option<Vec<Option<String>>>) {
+    let Some(lista) = raw.as_array() else { return (raw.clone(), None) };
+    let primeiro = |m: &serde_json::Map<String, Value>, campos: &[&str]| {
+        campos.iter().find_map(|c| m.get(*c).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+    };
+    let mut titulos: Vec<String> = vec![];
+    let mut descricoes: Vec<Option<String>> = vec![];
+    for item in lista {
+        let (titulo, descricao) = match item {
+            Value::String(s) => (s.trim().to_string(), None),
+            Value::Object(m) => (
+                primeiro(m, &["rotulo", "titulo", "label", "texto", "nome", "valor", "value", "text", "title"]).unwrap_or_default(),
+                primeiro(m, &["descricao", "description", "detalhe", "detail", "subtitulo"]),
+            ),
+            Value::Number(_) | Value::Bool(_) => (item.to_string(), None),
+            _ => continue,
+        };
+        if titulo.is_empty() {
+            continue;
+        }
+        match titulos.iter().position(|t| *t == titulo) {
+            Some(i) => {
+                if descricoes[i].is_none() {
+                    descricoes[i] = descricao;
+                }
+            }
+            None => {
+                titulos.push(titulo);
+                descricoes.push(descricao);
+            }
+        }
+    }
+    let com_descricao = descricoes.iter().any(Option::is_some).then_some(descricoes);
+    (json!(titulos), com_descricao)
+}
+
 /// Uma pergunta de `perguntar`, como a tela a desenha. Sem opções, a resposta é escrita.
 fn uma_pergunta(a: &Value) -> Result<Value, String> {
     let pergunta = a.as_str().or(a["pergunta"].as_str()).filter(|s| !s.trim().is_empty()).ok_or("informe pergunta")?;
-    Ok(json!({
-        "pergunta": pergunta, "opcoes": a["opcoes"], "multipla": a["multipla"] == true,
-        "livre": a["livre"] == true || a["opcoes"].as_array().is_none_or(|l| l.is_empty()), "detalhe": a["detalhe"],
-    }))
+    let (opcoes, descricoes) = normalizar_opcoes_pergunta(&a["opcoes"]);
+    let livre = a["livre"] == true || opcoes.as_array().is_none_or(|l| l.is_empty());
+    let mut spec = json!({ "pergunta": pergunta, "opcoes": opcoes, "multipla": a["multipla"] == true, "livre": livre, "detalhe": a["detalhe"] });
+    if let Some(d) = descricoes {
+        spec["opcoes_descricoes"] = json!(d);
+    }
+    Ok(spec)
 }
 
 /// O `spec` do evento `pergunta`. Uma só fica como sempre foi; várias vão em `perguntas` (o passo a passo da tela), e
@@ -3971,7 +4067,7 @@ pub async fn apagar(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     bloqueando(move || { orquestra::dispensar(&caminho, &conexao(&caminho)?, id); Ok(()) }).await?;
     if let Some(v) = VIVAS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(chave(&banc.caminho), id)) {
         let _ = v.cmd.send(Cmd::Fechar);
-        let _ = v.saida.send(json!({ "op": "apagada" }).to_string());
+        v.difundir(json!({ "op": "apagada" }));
     }
     // dá tempo do ator gravar o que tinha antes de apagar
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -4615,6 +4711,29 @@ mod testes_perguntas {
     use super::*;
 
     #[test]
+    fn opcoes_de_pergunta_normalizadas() {
+        // strings: formato de sempre, sem `opcoes_descricoes`
+        let s = spec_da_pergunta(&json!({ "pergunta": "Sigo?", "opcoes": ["Sim", "Não"] })).unwrap();
+        assert_eq!(s, json!({ "pergunta": "Sigo?", "opcoes": ["Sim", "Não"], "multipla": false, "livre": false, "detalhe": null }));
+        // objetos e misto, com duplicata
+        let s = spec_da_pergunta(&json!({ "pergunta": "Qual?", "opcoes": [
+            { "rotulo": "A", "descricao": "primeira" }, { "label": "B", "description": "segunda" }, "C", { "titulo": "C", "detalhe": "terceira" }, "A", 7,
+        ] })).unwrap();
+        assert_eq!(s["opcoes"], json!(["A", "B", "C", "7"]));
+        assert_eq!(s["opcoes_descricoes"], json!(["primeira", "segunda", "terceira", null]));
+        assert_eq!(s["livre"], json!(false));
+        // sem descrição nenhuma: campo omitido
+        let s = spec_da_pergunta(&json!({ "pergunta": "Qual?", "opcoes": [{ "texto": "X" }, { "valor": "Y" }] })).unwrap();
+        assert_eq!(s["opcoes"], json!(["X", "Y"]));
+        assert!(s.get("opcoes_descricoes").is_none());
+        // inválidas: ignoradas; nada sobra => livre
+        let s = spec_da_pergunta(&json!({ "pergunta": "Qual?", "opcoes": [{}, { "descricao": "só descrição" }, null, "  ", []] })).unwrap();
+        assert_eq!(s["opcoes"], json!([]));
+        assert_eq!(s["livre"], json!(true));
+        assert!(s.get("opcoes_descricoes").is_none());
+    }
+
+    #[test]
     fn uma_pergunta_fica_como_sempre_foi() {
         let s = spec_da_pergunta(&json!({ "pergunta": "Sigo?", "opcoes": ["Sim", "Não"] })).unwrap();
         assert_eq!(s, json!({ "pergunta": "Sigo?", "opcoes": ["Sim", "Não"], "multipla": false, "livre": false, "detalhe": null }));
@@ -4668,6 +4787,7 @@ mod testes_perguntas_dispensadas {
             workspace: dir.to_string_lossy().into_owned(),
             cmd: tx,
             saida: broadcast::channel(16).0,
+            saida_remota: OnceLock::new(),
             quadro: Mutex::new(Quadro {
                 linha, eventos, trabalhando: false, iniciando: false, fila: vec![], proximo_id: 1, fila_passou: 0,
                 sugestao: None, equipe: vec![], pendencias, saude: None,
@@ -4675,6 +4795,70 @@ mod testes_perguntas_dispensadas {
             assinantes_remotos: Arc::new(AtomicUsize::new(0)),
         });
         (Ator::novo(viva, conn, dir.to_string_lossy().into_owned(), cid, None), cid, dir)
+    }
+
+    #[test]
+    fn streaming_local_anexa_e_remoto_preserva_eventos_completos() {
+        let (mut ator, cid, dir) = ator_com(Vec::new());
+        let mut local = ator.viva.saida.subscribe();
+        let (_guard, mut remoto, foto, _) = ator.viva.assinar_remota();
+        assert_eq!(foto["eventos"], json!([]));
+        let ler = |rx: &mut broadcast::Receiver<String>| -> Value {
+            serde_json::from_str(&rx.try_recv().unwrap()).unwrap()
+        };
+        let mut projetados = vec![];
+        for (i, (tipo, especie)) in [
+            ("agent_message_chunk", "texto"),
+            ("agent_thought_chunk", "pensamento"),
+        ].into_iter().enumerate() {
+            let mut acumulado = String::new();
+            for (n, trecho) in ["Olá", " do ", "atelier"].into_iter().enumerate() {
+                acumulado.push_str(trecho);
+                ator.atualizacao(&json!({
+                    "sessionUpdate": tipo, "content": { "type": "text", "text": trecho }
+                }));
+                let delta = ler(&mut local);
+                let inteiro = ler(&mut remoto);
+                assert_eq!(inteiro["op"], "ev");
+                assert_eq!(inteiro["i"], i);
+                assert_eq!(inteiro["ev"]["tipo"], especie);
+                assert_eq!(inteiro["ev"]["texto"], acumulado);
+                if n == 0 {
+                    assert_eq!(delta, inteiro);
+                    projetados.push(delta["ev"].clone());
+                } else {
+                    let mut esperado = json!({"op": "anexa", "i": i, "campo": "texto", "trecho": trecho});
+                    if especie == "pensamento" {
+                        assert!(inteiro["ev"]["fim"].is_string());
+                        esperado["fim"] = inteiro["ev"]["fim"].clone();
+                        projetados[i]["fim"] = delta["fim"].clone();
+                    }
+                    assert_eq!(delta, esperado);
+                    projetados[i]["texto"] = json!(acumulado);
+                }
+                #[cfg(feature = "rede")]
+                {
+                    let compacto = crate::rede::companion_rpc::compactar_evento_companion(i, &inteiro["ev"]);
+                    if especie == "texto" {
+                        let compacto = compacto.unwrap();
+                        assert_eq!(compacto["texto"], acumulado);
+                        assert_eq!(compacto["seq"], i);
+                    } else {
+                        assert!(compacto.is_none());
+                    }
+                }
+            }
+        }
+        assert!(matches!(local.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+        assert!(matches!(remoto.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+        assert_eq!(ator.q(|q| q.eventos.clone()), projetados);
+        ator.gravar();
+        assert_eq!(banco::eventos(&ator.conn, cid).unwrap(), projetados);
+        // Uma nova assinatura começa com o texto completo e só recebe os trechos posteriores.
+        let (_guard, mut remoto, foto, _) = ator.viva.assinar_remota();
+        assert_eq!(foto["eventos"], json!(projetados));
+        assert!(matches!(remoto.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn contagem_na_lista(ator: &Ator, cid: i64) -> i64 {
@@ -5116,6 +5300,7 @@ mod testes_sync_ator {
             workspace: dir.to_string_lossy().into_owned(),
             cmd: tx,
             saida: broadcast::channel(16).0,
+            saida_remota: OnceLock::new(),
             quadro: Mutex::new(Quadro {
                 linha,
                 eventos: vec![json!({ "tipo": "ferramenta", "id": "tool-abc" })],
@@ -5177,6 +5362,7 @@ mod testes_concorrencia {
             workspace: workspace.to_string(),
             cmd: tx,
             saida: broadcast::channel(1024).0,
+            saida_remota: OnceLock::new(),
             quadro: Mutex::new(Quadro {
                 linha,
                 eventos,
@@ -5372,6 +5558,7 @@ mod testes_issue_135 {
             workspace: String::new(),
             cmd: tx,
             saida: broadcast::channel(64).0,
+            saida_remota: OnceLock::new(),
             quadro: Mutex::new(Quadro {
                 linha,
                 eventos: vec![],
@@ -5601,12 +5788,7 @@ mod testes_issue_135 {
         // Sem assinantes: dispensável
         assert!(ator.dispensavel());
 
-        // Simula criação de AssinaturaRemota + receiver em `viva.saida`
-        ator.viva.assinantes_remotos.fetch_add(1, Ordering::SeqCst);
-        let guard = AssinaturaRemota {
-            contador: Arc::clone(&ator.viva.assinantes_remotos),
-        };
-        let rx = ator.viva.saida.subscribe();
+        let (guard, rx, _, _) = ator.viva.assinar_remota();
 
         assert!(!ator.dispensavel(), "com assinatura remota ativa o ator não é dispensável");
 
@@ -5806,6 +5988,7 @@ mod testes_estado_vivas {
             workspace: workspace.to_string(),
             cmd: tx,
             saida: broadcast::channel(16).0,
+            saida_remota: OnceLock::new(),
             quadro: Mutex::new(Quadro {
                 linha, eventos: vec![], trabalhando, iniciando: false, fila: vec![], proximo_id: 1, fila_passou: 0,
                 sugestao: None, equipe: vec![], pendencias: pendentes, saude: None,
@@ -5828,8 +6011,7 @@ mod testes_estado_vivas {
         // 9002 tem uma tela local; 9003 só um assinante remoto (o celular): não conta como ligada
         let _rx_tela = tela.saida.subscribe();
         let remota = viva_em_vivas(banc, 9_003, false, vec![]);
-        let _rx_remoto = remota.saida.subscribe();
-        remota.assinantes_remotos.fetch_add(1, Ordering::SeqCst);
+        let (_guard_remoto, _rx_remoto, _, _) = remota.assinar_remota();
 
         // a chave ignora caixa e barra invertida, como o resto de `VIVAS`
         let mapa = estado_vivas_do_workspace("/TMP/teste-vivas-a");
@@ -5881,6 +6063,7 @@ mod testes_equipe_parada {
             workspace: ws.clone(),
             cmd: tx,
             saida: broadcast::channel(16).0,
+            saida_remota: OnceLock::new(),
             quadro: Mutex::new(Quadro {
                 linha, eventos: vec![], trabalhando: false, iniciando: false, fila: vec![], proximo_id: 1, fila_passou: 0,
                 sugestao: None, equipe: vec![], pendencias: vec![], saude: None,

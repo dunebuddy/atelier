@@ -79,6 +79,8 @@ teste("busca por token/oauth/mcp acha Agentes (MCPs)", () => {
 
 teste("busca por orquestrador/juntas/modelo/agente", () => {
   assert.ok(buscarConfig("juntas").some((x) => x.secao === "orquestrador"));
+  assert.ok(buscarConfig("worktree").some((x) => x.secao === "orquestrador"));
+  assert.ok(buscarConfig("paralelizacao").some((x) => x.secao === "orquestrador"));
   assert.ok(buscarConfig("orquestrador").some((x) => x.secao === "orquestrador"));
   assert.ok(buscarConfig("modelo").some((x) => x.secao === "orquestrador"));
   assert.ok(buscarConfig("agente").some((x) => x.secao === "conversa"));
@@ -111,6 +113,16 @@ teste("escopo workspace retorna apenas itens do workspace", () => {
   assert.ok(r.length > 0);
   assert.ok(r.every((x) => x.escopo === "workspace"));
   assert.equal(buscarConfig("telemetria", "workspace").length, 0);
+});
+
+teste("busca por rc/canal/release candidate/estavel/beta acha o canal de Atualizações", () => {
+  for (const termo of ["rc", "canal", "release candidate", "estavel", "Estável", "beta", "pré-lançamento"]) {
+    const r = buscarConfig(termo);
+    assert.ok(r.some((x) => x.secao === "atualizacoes" && x.alvo === "Canal de atualizações"), `'${termo}' deveria achar o canal de atualizações`);
+  }
+  // o canal é por máquina: nunca aparece como configuração pessoal que sincroniza
+  const item = buscarConfig("canal").find((x) => x.alvo === "Canal de atualizações");
+  assert.equal(item.escopo, "maquina");
 });
 
 console.log(`${passou} testes passaram.`);

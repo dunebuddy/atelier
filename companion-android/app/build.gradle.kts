@@ -11,8 +11,8 @@ android {
         applicationId = "br.com.atelier.companion"
         minSdk = 30
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.9.0"
+        versionCode = 4
+        versionName = "0.9.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildFeatures {

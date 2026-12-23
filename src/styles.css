@@ -404,6 +404,7 @@ body.redimensionando-v, body.redimensionando-v * { cursor: ns-resize !important;
 .cartao-aviso .ca-cabeca { display: flex; align-items: center; gap: 8px; }
 .cartao-aviso .ca-icone { color: var(--acento); flex-shrink: 0; }
 .cartao-aviso .ca-titulo { flex: 1; font-weight: 650; line-height: 1.3; }
+.cartao-aviso .ca-selo-rc { margin-left: 6px; font-size: 10px; line-height: 15px; padding: 0 5px; letter-spacing: .04em; vertical-align: middle; }
 .cartao-aviso .ca-texto { color: var(--texto-2); line-height: 1.45; padding-left: 24px; }
 .cartao-aviso .ca-barra { height: 4px; border-radius: 2px; background: var(--borda); overflow: hidden; margin: 4px 0 0 24px; }
 .cartao-aviso .ca-barra span { display: block; height: 100%; background: var(--acento); transition: width .2s; }

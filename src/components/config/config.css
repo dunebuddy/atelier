@@ -1374,6 +1374,70 @@
   gap: 6px;
 }
 
+/* selo discreto «RC» (pré-lançamento) ao lado de versões e canais */
+.cfg-selo-rc {
+  font-size: 10px;
+  line-height: 15px;
+  padding: 0 5px;
+  letter-spacing: 0.04em;
+  vertical-align: middle;
+}
+
+/* Canal de atualizações: duas (ou mais) opções lado a lado, a ativa em destaque */
+.cfg-canais {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.cfg-canal {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 10px 12px;
+  text-align: left;
+  border: 1px solid var(--borda);
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.cfg-canal:hover:not(:disabled):not(.ativo) {
+  background: var(--hover, var(--borda));
+}
+
+.cfg-canal.ativo {
+  border-color: var(--acento);
+  box-shadow: inset 0 0 0 1px var(--acento);
+  cursor: default;
+}
+
+.cfg-canal:disabled:not(.ativo) {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.cfg-canal-nome {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.cfg-canal-padrao {
+  font-weight: 400;
+  font-size: 11px;
+  opacity: 0.6;
+}
+
+.cfg-canal-desc {
+  font-size: 12px;
+  opacity: 0.75;
+  line-height: 1.4;
+}
+
 /* progresso do download/instalação, na própria seção */
 .cfg-att-barra {
   height: 4px;

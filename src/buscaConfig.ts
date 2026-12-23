@@ -268,6 +268,17 @@ export const INDICE_CONFIG: ItemBuscaConfig[] = [
     alvo: "Tarefas por orquestrador",
   },
   {
+    id: "orquestrador-paralelizacao",
+    secao: "orquestrador",
+    secaoNome: "Orquestrador",
+    grupoNome: "Agentes & IA",
+    escopo: "pessoal",
+    titulo: "Paralelização",
+    descricao: "Agressivo abre worktrees git isolados e enche as vagas; Normal só paraleliza leituras e pastas separadas.",
+    palavras: ["orquestrador", "paralelizacao", "paralelo", "agressivo", "normal", "worktree", "worktrees", "simultaneo"],
+    alvo: "Paralelização",
+  },
+  {
     id: "orquestrador-juntas-global",
     secao: "orquestrador",
     secaoNome: "Orquestrador",
@@ -486,6 +497,17 @@ export const INDICE_CONFIG: ItemBuscaConfig[] = [
     descricao: "Avisar quando houver versão nova, verificar agora e acompanhar o histórico de versões recentes.",
     palavras: ["atualizacao", "atualizacoes", "versao", "update", "avisar", "nova versao", "releases", "changelog", "novidades", "historico", "verificar"],
     alvo: "Atualização",
+  },
+  {
+    id: "atualizacoes-canal",
+    secao: "atualizacoes",
+    secaoNome: "Atualizações",
+    grupoNome: "Esta máquina",
+    escopo: "maquina",
+    titulo: "Canal de atualizações: Estável ou Release Candidate (RC)",
+    descricao: "Escolhe se este computador recebe só versões finais (Estável) ou também os pré-lançamentos para testar (RC).",
+    palavras: ["canal", "canais", "rc", "release candidate", "candidata", "estavel", "release", "beta", "pre-lancamento", "prerelease", "pre-release", "teste", "testar", "atualizacao", "versao"],
+    alvo: "Canal de atualizações",
   },
 
   // Sobre

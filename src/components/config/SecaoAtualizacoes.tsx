@@ -1,14 +1,15 @@
 // Configurações → Esta máquina → Atualizações:
 // versão atual, aviso automático, verificação manual, instalação direta («Atualizar para vX.Y.Z») e histórico de
-// releases do GitHub (com cache em memória).
+// releases do GitHub (com cache em memória) e escolha do canal de atualizações (Estável ou Release Candidate, issue #152;
+// o canal é desta máquina: não sincroniza com os outros PCs).
 // A oferta de versão (selo e botão «Atualizar para vX.Y.Z») vem SÓ do `check()` do atualizador do Tauri: a lista do GitHub
 // é histórico e changelog, nunca oferta (pode ter versão velha ou release sem instalador desta plataforma).
 import { Fragment, useCallback, useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, Download, ExternalLink, Loader2, RefreshCw } from "lucide-react";
-import { abrirNoNavegador, type Preferencias } from "../../api";
+import { abrirNoNavegador, api, type Preferencias } from "../../api";
 import { Interruptor } from "../Automacao";
-import { atualizarAgora, procurarAtualizacao, useEstadoAtualizacao, verificarAtualizacaoSeNecessario } from "../Atualizacao";
-import { rotuloProgresso } from "../../atualizador";
+import { atualizarAgora, procurarAtualizacao, trocarCanalAtualizacao, useEstadoAtualizacao, verificarAtualizacaoSeNecessario } from "../Atualizacao";
+import { CANAL_PADRAO, ehPrerelease, rotuloProgresso, type CanalAtualizacao } from "../../atualizador";
 import { BlocoConfig, LinhaConfig } from "./Estrutura";
 
 const URL_RELEASES_API = "https://api.github.com/repos/dunebuddy/atelier/releases?per_page=10";
@@ -23,6 +24,20 @@ interface ReleaseGithub {
   html_url: string;
   prerelease?: boolean;
   draft?: boolean;
+}
+
+/** O catálogo de canais vem do núcleo (`GET /api/atualizacao/canal`); se a API não responder, a tela ainda mostra os dois de hoje. */
+const CANAIS_RESERVA: CanalAtualizacao[] = [
+  { id: "release", nome: "Estável", descricao: "Recebe só versões finais, já validadas.", endpoint: "", prerelease: false },
+  { id: "rc", nome: "Release Candidate (RC)", descricao: "Recebe os pré-lançamentos (vX.Y.Z-rc.N) para testar antes, além das versões finais promovidas.", endpoint: "", prerelease: true },
+];
+
+/** `rc-latest` é só a release que guarda o manifesto do canal RC: não é versão do app e não entra no histórico. */
+const TAG_MANIFESTO_RC = "rc-latest";
+
+/** O selo discreto de pré-lançamento (Release Candidate). */
+function SeloRc({ titulo = "Pré-lançamento (Release Candidate)" }: { titulo?: string }) {
+  return <span className="tag cor-yellow cfg-selo-rc" title={titulo}>RC</span>;
 }
 
 /** Cache em memória da sessão para não refazer a chamada a cada visita à aba. */
@@ -123,7 +138,8 @@ export function SecaoAtualizacoes({
   const [releases, setReleases] = useState<ReleaseGithub[] | null>(cacheReleases);
   const [carregando, setCarregando] = useState(cacheReleases === null);
   const [erro, setErro] = useState<string | null>(null);
-  const { versao: versaoAchada, progresso, indeterminado, verificando, verificadoEm, erro: erroVerificacao } = useEstadoAtualizacao();
+  const { canal, versao: versaoAchada, prerelease: achadaEhRc, progresso, indeterminado, verificando, verificadoEm, erro: erroVerificacao } = useEstadoAtualizacao();
+  const [canais, setCanais] = useState<CanalAtualizacao[]>(CANAIS_RESERVA);
   const [abertas, setAbertas] = useState<Record<number, boolean>>({});
 
   const buscarReleases = useCallback(async (forcar = false) => {
@@ -143,7 +159,7 @@ export function SecaoAtualizacoes({
         throw new Error(r.status === 403 ? "Limite de consultas ao GitHub atingido no momento." : `GitHub respondeu ${r.status}.`);
       }
       const dados = (await r.json()) as ReleaseGithub[];
-      const publicadas = dados.filter((x) => !x.draft);
+      const publicadas = dados.filter((x) => !x.draft && x.tag_name !== TAG_MANIFESTO_RC);
       cacheReleases = publicadas;
       setReleases(publicadas);
     } catch (e) {
@@ -158,6 +174,12 @@ export function SecaoAtualizacoes({
     buscarReleases(false);
   }, [buscarReleases]);
 
+  useEffect(() => {
+    let vivo = true;
+    api.canalAtualizacao().then((r) => { if (vivo && r.canais.length > 0) setCanais(r.canais); }).catch(() => { /* fica o catálogo de reserva */ });
+    return () => { vivo = false; };
+  }, []);
+
   // ao abrir a seção, confere de verdade (o `check()` do Tauri) se ainda ninguém conferiu
   useEffect(() => {
     verificarAtualizacaoSeNecessario();
@@ -168,6 +190,8 @@ export function SecaoAtualizacoes({
   const versaoNova = versaoAchada != null && normalizarTag(versaoAchada) !== versaoAtual ? normalizarTag(versaoAchada) : null;
   const instalando = progresso !== null;
   const ocupado = verificando || instalando;
+  const instaladaEhRc = ehPrerelease(__VERSAO__);
+  const nomeDoCanal = canais.find((c) => c.id === canal)?.nome ?? canal;
 
   const verificarAgora = () => {
     procurarAtualizacao();
@@ -190,8 +214,9 @@ export function SecaoAtualizacoes({
           rotulo={
             <span className="cfg-att-versao">
               <span>atelier v{__VERSAO__}</span>
+              {instaladaEhRc && <SeloRc titulo="Você está numa versão de pré-lançamento (Release Candidate)" />}
               {versaoNova ? (
-                <span className="tag cor-blue">v{versaoNova} disponível</span>
+                <span className="tag cor-blue">v{versaoNova} disponível{achadaEhRc && " · RC"}</span>
               ) : verificadoEm !== null && !erroVerificacao ? (
                 <span className="tag cor-green">Atualizado</span>
               ) : null}
@@ -208,14 +233,14 @@ export function SecaoAtualizacoes({
                   ? `A v${versaoNova} está pronta para instalar. O app reinicia sozinho no fim; seus dados e workspaces ficam onde estão.`
                   : erroVerificacao
                     ? `Não consegui procurar atualização agora (${erroVerificacao}).`
-                    : `Só instala quando você mandar; seus dados e workspaces continuam no mesmo lugar.${hora ? ` Verificado às ${hora}.` : ""}`
+                    : `Só instala quando você mandar; seus dados e workspaces continuam no mesmo lugar. Canal: ${nomeDoCanal}.${hora ? ` Verificado às ${hora}.` : ""}`
           }
         >
           {versaoNova ? (
             <span className="cfg-att-acoes">
               <button type="button" className="btn primario" onClick={() => void atualizarAgora()} disabled={ocupado}>
                 {ocupado ? <Loader2 size={14} className="girando" /> : <Download size={14} />}
-                {" "}{instalando ? rotuloProgresso(progresso, indeterminado) : `Atualizar para v${versaoNova}`}
+                {" "}{instalando ? rotuloProgresso(progresso, indeterminado) : `Atualizar para v${versaoNova}${achadaEhRc ? " (RC)" : ""}`}
               </button>
               <button
                 type="button"
@@ -258,6 +283,37 @@ export function SecaoAtualizacoes({
             />
           </LinhaConfig>
         )}
+      </BlocoConfig>
+
+      <BlocoConfig
+        titulo="Canal de atualizações"
+        descricao="Vale só para este computador: cada máquina escolhe o seu canal."
+        alvo="Canal de atualizações"
+      >
+        <div className="cfg-canais" role="radiogroup" aria-label="Canal de atualizações">
+          {canais.map((c) => {
+            const ativo = c.id === canal;
+            return (
+              <button
+                key={c.id}
+                type="button"
+                role="radio"
+                aria-checked={ativo}
+                className={`cfg-canal${ativo ? " ativo" : ""}`}
+                disabled={instalando || (verificando && !ativo)}
+                title={instalando ? "Espere a instalação terminar para trocar o canal." : undefined}
+                onClick={() => { if (!ativo) void trocarCanalAtualizacao(c.id); }}
+              >
+                <span className="cfg-canal-nome">
+                  {c.nome}
+                  {c.prerelease && <SeloRc />}
+                  {c.id === CANAL_PADRAO && <span className="cfg-canal-padrao">padrão</span>}
+                </span>
+                <span className="cfg-canal-desc">{c.descricao}</span>
+              </button>
+            );
+          })}
+        </div>
       </BlocoConfig>
 
       <BlocoConfig
@@ -324,7 +380,7 @@ export function SecaoAtualizacoes({
                     <div className="cfg-rel-ident">
                       <strong className="cfg-rel-tag">{r.tag_name}</strong>
                       {ehInstalada && <span className="tag cor-green">instalada</span>}
-                      {r.prerelease && <span className="tag cor-yellow">pré-lançamento</span>}
+                      {(r.prerelease || ehPrerelease(r.tag_name)) && <SeloRc />}
                       {r.name && normalizarTag(r.name) !== tagNorm && r.name !== r.tag_name && (
                         <span className="cfg-rel-titulo">{r.name}</span>
                       )}

@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 
 let eventos = 0;
 globalThis.window = { dispatchEvent: () => { eventos++; return true; } };
-const { ehEntradaDeUsuarioTerminal: ehEntrada, esquecerAgente, marcarAgente, estadoDaSessao, filaDeEspera } = await import("../src/agentes.ts");
+const { ehEntradaDeUsuarioTerminal: ehEntrada, esquecerAgente, marcarAgente, estadoDaSessao, filaDeEspera, marcarNaoLida, desmarcarNaoLida, ehNaoLida, atualizarVisibilidade, atenderAutomatico, atender } = await import("../src/agentes.ts");
 
 let passou = 0;
 function teste(nome, fn) {
@@ -47,6 +47,62 @@ teste("esquecerAgente de sessão desconhecida não faz barulho", () => {
   const antes = eventos;
   esquecerAgente(999);
   assert.equal(eventos, antes);
+});
+
+teste("marcar como não lida: volta para a fila, e o auto-visto só limpa depois de sair e voltar", () => {
+  marcarAgente(20, "parado");
+  marcarNaoLida(20);
+  assert.equal(ehNaoLida(20), true);
+  assert.ok(filaDeEspera().some((f) => f.sessao === 20));
+  atualizarVisibilidade(() => true);
+  atenderAutomatico([20]); // ainda olhando: não limpa
+  assert.equal(ehNaoLida(20), true);
+  atualizarVisibilidade(() => false); // saiu de perto: a proteção cai (o App não chama o auto-visto para quem não está à vista)
+  atualizarVisibilidade(() => true); // voltou
+  atenderAutomatico([20]);
+  assert.equal(ehNaoLida(20), false);
+  assert.equal(estadoDaSessao(20), "parado");
+});
+
+teste("atender explícito sempre limpa; desmarcarNaoLida também", () => {
+  marcarNaoLida(21);
+  atender([21]);
+  assert.equal(ehNaoLida(21), false);
+  marcarNaoLida(22);
+  desmarcarNaoLida(22);
+  assert.equal(ehNaoLida(22), false);
+});
+
+teste("não rebaixa quem trabalha ou espera", () => {
+  marcarAgente(23, "trabalhando");
+  marcarNaoLida(23);
+  assert.equal(estadoDaSessao(23), "trabalhando");
+  marcarAgente(24, "esperando");
+  marcarNaoLida(24);
+  assert.equal(estadoDaSessao(24), "esperando");
+});
+
+teste("esquecerAgente tira a marca de não lida", () => {
+  marcarNaoLida(25);
+  esquecerAgente(25);
+  assert.equal(ehNaoLida(25), false);
+  marcarNaoLida(25);
+  atenderAutomatico([25]);
+  assert.equal(ehNaoLida(25), true); // nova marca: protegida de novo
+});
+
+teste("marcarAgente com mudança de estado limpa a proteção de não lida (voltou a trabalhar e terminou à vista)", () => {
+  marcarAgente(26, "parado");
+  marcarNaoLida(26);
+  assert.equal(ehNaoLida(26), true);
+  marcarAgente(26, "terminou"); // o mesmo estado (terminou): a marca manual continua
+  atenderAutomatico([26]);
+  assert.equal(ehNaoLida(26), true);
+  marcarAgente(26, "trabalhando"); // mudou de estado: a marca manual acabou
+  marcarAgente(26, "terminou");
+  atenderAutomatico([26]); // à vista: agora o auto-visto limpa, sem ficar preso como não lida
+  assert.equal(ehNaoLida(26), false);
+  assert.equal(estadoDaSessao(26), "parado");
 });
 
 console.log(`${passou} testes passaram`);

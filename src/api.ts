@@ -1,4 +1,5 @@
 import type { MesaAbertaTela } from "./bancadas";
+import type { CanalAtualizacao } from "./atualizador";
 // Cliente da API local do atelier (a mesma que o Claude e o MCP usam).
 
 // o teste sem janela (`bun run teste`) aponta para outra porta, ao lado do app aberto
@@ -405,8 +406,52 @@ async function req<T>(metodo: string, caminho: string, corpo?: unknown, signal?:
   return dados as T;
 }
 
+interface RespostaEmCache {
+  workspace: string | null;
+  etag: string;
+  dados: unknown;
+}
+
+let cacheDeLeituras = new Map<string, RespostaEmCache>();
+
+export function limparCacheDeLeituras() {
+  cacheDeLeituras = new Map();
+}
+
+async function reqComCache<T>(rota: string, query = ""): Promise<T> {
+  const cache = cacheDeLeituras;
+  const chave = JSON.stringify([WORKSPACE_DA_JANELA, rota]);
+  const anterior = cache.get(chave);
+  const url = BASE + rota + query;
+  let r = await fetch(url, {
+    cache: "no-store",
+    headers: anterior ? { "If-None-Match": anterior.etag } : undefined,
+  });
+  if (r.status === 304) {
+    if (anterior && r.headers.get("x-atelier-workspace") === anterior.workspace) {
+      if (cache !== cacheDeLeituras) return reqComCache(rota, query);
+      return anterior.dados as T;
+    }
+    // A janela principal pode seguir outro workspace antes de receber workspace_ativo.
+    r = await fetch(url, { cache: "no-store" });
+  }
+  const dados = await r.json().catch(() => ({}));
+  if (cache !== cacheDeLeituras) return reqComCache(rota, query);
+  if (!r.ok) throw new Error(dados.erro ?? `erro ${r.status}`);
+  const etag = r.headers.get("ETag");
+  const workspace = r.headers.get("x-atelier-workspace");
+  const atual = cache.get(chave);
+  if (etag && workspace) {
+    if (atual?.etag === etag && atual.workspace === workspace) return atual.dados as T;
+    if (atual === anterior) cache.set(chave, { workspace, etag, dados });
+  } else if (atual === anterior) {
+    cache.delete(chave);
+  }
+  return dados as T;
+}
+
 export const api = {
-  esquema: () => req<Esquema>("GET", "/esquema"),
+  esquema: () => reqComCache<Esquema>("/esquema"),
 
   bancadas: () => req<BancadaRemota[]>("GET", "/v2/bancadas"),
   salvarBancada: (entrada: EntradaBancadaSync) => req<{ ok: boolean; mudou: boolean }>("PUT", "/v2/bancadas", entrada),
@@ -595,13 +640,17 @@ export const api = {
   configInfo: () => req<{ caminho: string; existe: boolean }>("GET", "/config"),
   preferencias: () => req<Preferencias>("GET", "/preferencias"),
   mudarPreferencias: (d: Partial<Preferencias>) => req<Preferencias>("PATCH", "/preferencias", d),
+  /** O canal de atualização desta instalação e o catálogo de canais (só desta máquina: não sincroniza). */
+  canalAtualizacao: () => req<{ canal: string; canais: CanalAtualizacao[]; padrao: string }>("GET", "/atualizacao/canal"),
+  mudarCanalAtualizacao: (canal: string) => req<{ canal: string; canais: CanalAtualizacao[]; padrao: string }>("PATCH", "/atualizacao/canal", { canal }),
   recarregarPreferencias: () => req<{ preferencias: Preferencias; caminho: string }>("POST", "/preferencias/recarregar"),
 
   temas: () => req<{ pasta: string; temas: TemaArquivo[] }>("GET", "/temas"),
   backups: () => req<{ pasta: string; copias: { nome: string; caminho: string; criado_em: string | null; tamanho: number }[] }>("GET", "/backup"),
   backupAgora: () => req<{ caminho: string }>("POST", "/backup"),
 
-  visoes: () => req<Visao[]>("GET", "/visoes"),
+  visoes: () => reqComCache<Visao[]>("/visoes"),
+  contagensDasVisoes: () => reqComCache<Record<number, number>>("/visoes/contagens", `?hoje=${isoLocal(new Date())}`),
   criarVisao: (d: Partial<Visao>) => req<{ id: number }>("POST", "/visoes", d),
   atualizarVisao: (id: number, d: Partial<Visao>) => req("PATCH", `/visoes/${id}`, d),
   apagarVisao: (id: number) => req("DELETE", `/visoes/${id}`),
@@ -992,7 +1041,7 @@ export interface Preferencias {
   /** a coleta de desempenho, só neste computador (Configurações → Desempenho) */
   telemetria: { ativa: boolean; dias: number; max_mb: number };
   /** de onde o modo Orquestrar escolhe os modelos; `liberados` ausente = os marcados de fábrica */
-  orquestrador: { escolhe: string; ligado: boolean; liberados?: string[]; vetados: string[]; diretivas: Record<string, string>; juntas?: number; juntas_global?: number; guarda_comandos?: boolean };
+  orquestrador: { escolhe: string; ligado: boolean; liberados?: string[]; vetados: string[]; diretivas: Record<string, string>; juntas?: number; juntas_global?: number; guarda_comandos?: boolean; paralelizacao?: string };
   /** por id da integração: Terminal, Executor e Prompt (tudo desligado até ligar) */
   agentes: Record<string, UsoAgente>;
   /** Warp (Configurações → Warp): nasce sempre desligada */

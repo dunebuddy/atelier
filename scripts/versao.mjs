@@ -4,15 +4,18 @@
 // versionName muda: rodar de novo com a mesma versão não sobe nada).
 // Uso: node scripts/versao.mjs X.Y.Z [--simular]   → depois: commit, git push origin master, esperar o workflow
 // "testes" passar e só então git tag vX.Y.Z e git push origin vX.Y.Z (o CI gera a release)
+// Também aceita o pré-lançamento X.Y.Z-rc.N (ex.: 0.9.1-rc.1): a tag vX.Y.Z-rc.N publica no canal Release Candidate (RC) e não
+// mexe no canal Estável (issue #152). Para promover um RC testado a final: node scripts/promover-release.mjs vX.Y.Z-rc.N
 // --simular mostra o que mudaria, sem gravar nada.
 import { readFileSync, writeFileSync } from "node:fs";
+import { ehRc, versaoDoApp } from "./semver.mjs";
 
 const args = process.argv.slice(2);
 const simular = args.includes("--simular");
 const nova = args.find((a) => !a.startsWith("--"));
-// semver estrito: sem zero à esquerda (`00.8.0`, `0.08.0`) e sem sufixo
-if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(nova ?? "")) {
-  console.error("uso: node scripts/versao.mjs 0.2.0 [--simular]  (versão X.Y.Z, sem zeros à esquerda)");
+// semver estrito: sem zero à esquerda (`00.8.0`, `0.08.0`); o único sufixo é `-rc.N` com N ≥ 1 (nada de `-rc1` nem `-rc.0`)
+if (!versaoDoApp(nova)) {
+  console.error("uso: node scripts/versao.mjs 0.2.0 [--simular]  (versão X.Y.Z ou X.Y.Z-rc.N, sem zeros à esquerda; ex.: 0.9.1 ou 0.9.1-rc.1)");
   process.exit(1);
 }
 
@@ -82,6 +85,7 @@ if (simular) {
       ? `(simulação: nada foi gravado; versionCode iria de ${codigo[2]} para ${codigoNovo})`
       : `(simulação: nada foi gravado; versionName já é ${nova}, então o versionCode continua ${codigo[2]})`,
   );
+  console.log(`(simulação) tag correspondente: git tag v${nova}${ehRc(nova) ? "  [pré-lançamento: canal RC]" : "  [versão final: canal Estável]"}`);
   process.exit(0);
 }
 
@@ -92,3 +96,8 @@ console.log(
 console.log(
   `Agora: commit, git push origin master, esperar o workflow "testes" passar e só então git tag v${nova} e git push origin v${nova}`,
 );
+if (ehRc(nova)) {
+  console.log(
+    `v${nova} é um pré-lançamento (RC): a release sai marcada como pré-lançamento e só o canal Release Candidate (RC) recebe; o canal Estável não muda. Para promover a final depois de testar: node scripts/promover-release.mjs v${nova}`,
+  );
+}

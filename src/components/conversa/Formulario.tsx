@@ -8,22 +8,25 @@ import { useState } from "react";
 import { Check, ChevronRight, ExternalLink, EyeOff } from "lucide-react";
 import { abrirNoNavegador } from "../../api";
 import { AGENTES, AgenteId } from "./agentes";
+import { normalizarOpcoesPergunta } from "./normalizarPergunta";
 import { Perguntas, type Dada, type DadosPergunta } from "./componentes/Perguntas";
 
 const nomeAgente = (a?: string) => (a && a in AGENTES ? AGENTES[a as AgenteId].nome : "O agente");
 
 // ---------- a ferramenta `perguntar` ----------
 
-interface Simples { pergunta: string; detalhe?: string | null; opcoes?: string[] | null; multipla?: boolean; livre?: boolean; opcional?: boolean }
+interface Simples { pergunta: string; detalhe?: string | null; opcoes?: unknown[] | null; opcoes_descricoes?: (string | null)[] | null; multipla?: boolean; livre?: boolean; opcional?: boolean }
 
 const dePergunta = (s: Simples, i: number): DadosPergunta => {
-  const opcoes = [...new Set((s.opcoes ?? []).map(String))];
+  const opcoes = normalizarOpcoesPergunta(s.opcoes, s.opcoes_descricoes);
   return {
     id: String(i), pergunta: s.pergunta, detalhe: s.detalhe ?? undefined, opcional: !!s.opcional,
     tipo: !opcoes.length ? "texto" : s.multipla ? "multipla" : "unica",
-    opcoes: opcoes.map((o) => ({ valor: o, titulo: o })), livre: opcoes.length > 0,
+    opcoes, livre: opcoes.length > 0,
   };
 };
+
+const opcoesRecolhidas = (p: Simples) => normalizarOpcoesPergunta(p.opcoes, p.opcoes_descricoes);
 
 export function Pergunta({ e, i, mandar }: {
   e: { agente?: string; spec?: Record<string, unknown>; resposta?: unknown }; i: number; mandar: (d: Record<string, unknown>) => void;
@@ -42,7 +45,7 @@ export function Pergunta({ e, i, mandar }: {
     const obs = observacoes?.trim();
     const valor = varias
       ? (obs ? { respostas: dadas.map((x) => x.texto), observacoes: obs } : dadas.map((x) => x.texto))
-      : s.multipla && s.opcoes?.length ? [...d.marcadas, ...(d.escrito.trim() ? [d.escrito.trim()] : [])] : d.texto;
+      : s.multipla && perguntas[0].opcoes?.length ? [...d.marcadas, ...(d.escrito.trim() ? [d.escrito.trim()] : [])] : d.texto;
     mandar({ op: "responder", evento: i, valor });
   };
   return <div className="cv-componente"><Perguntas quem={nomeAgente(e.agente)} perguntas={perguntas} respondidas={respondidas} observacoes={observacoesRespondidas} comObservacoes comDiscutir aoEnviar={responder} /></div>;
@@ -70,7 +73,7 @@ export function PerguntaRecolhida({ e }: { e: { spec?: Record<string, unknown>; 
             <div key={k} className="cv-perg-recolhida-item">
               <div className="cv-perg-recolhida-texto">{p.pergunta}</div>
               {p.detalhe && <div className="cv-perg-recolhida-detalhe">{p.detalhe}</div>}
-              {!!p.opcoes?.length && <ul className="cv-perg-recolhida-opcoes">{p.opcoes.map((o) => <li key={o}>{o}</li>)}</ul>}
+              {opcoesRecolhidas(p).length > 0 && <ul className="cv-perg-recolhida-opcoes">{opcoesRecolhidas(p).map((o) => <li key={o.valor}>{o.titulo}{o.descricao && <span className="cv-perg-recolhida-opcao-desc"> — {o.descricao}</span>}</li>)}</ul>}
             </div>
           ))}
         </div>

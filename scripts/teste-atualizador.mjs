@@ -1,8 +1,8 @@
 // Testes do atualizador do app (src/atualizador.ts): a oferta vem só do `check()` do Tauri, a checagem é uma só por vez e
-// uma instalação em andamento não é apagada por outra checagem (issues #155).
+// uma instalação em andamento não é apagada por outra checagem (issues #155) e a troca de canal Estável/RC (issue #152).
 // Roda direto com Node/Bun (transpila via bun ou node --experimental-strip-types).
 import assert from "node:assert/strict";
-import { criarAtualizador, rotuloProgresso } from "../src/atualizador.ts";
+import { criarAtualizador, rotuloProgresso, ehPrerelease, CANAL_PADRAO } from "../src/atualizador.ts";
 
 let passou = 0;
 async function teste(nome, fn) {
@@ -206,6 +206,160 @@ await teste("atualizarAgora sem achado procura primeiro e instala em seguida", a
   assert.equal(u.chamadas, 1);
   assert.equal(a.instalando(), true);
   u.terminar();
+});
+
+// ---- canais (issue #152) ----
+
+/** Um servidor falso com um manifesto por canal: `release` só tem finais, `rc` tem RC e finais. */
+function manifestos(porCanal) {
+  const consultas = [];
+  const checar = async (canal) => {
+    consultas.push(canal);
+    const v = porCanal[canal];
+    return v ? atualizacaoFalsa(v) : null;
+  };
+  return { checar, consultas };
+}
+
+await teste("ehPrerelease: -rc.N é pré-lançamento; final, v e +build não", () => {
+  for (const v of ["0.9.1-rc.1", "v0.9.1-rc.2", "1.0.0-beta.3", "0.9.1-rc.1+x"]) assert.equal(ehPrerelease(v), true, v);
+  for (const v of ["0.9.0", "v0.9.1", "1.2.3+build-7", "", null, undefined, "-rc.1", "0.9.1-"]) assert.equal(ehPrerelease(v), false, String(v));
+  assert.equal(CANAL_PADRAO, "release");
+});
+
+await teste("canal padrão é o Estável e a checagem pergunta por ele", async () => {
+  const { checar, consultas } = manifestos({ release: "0.9.0", rc: "0.9.1-rc.1" });
+  const { a } = montar(checar);
+  assert.equal(a.estado().canal, "release");
+  assert.equal(await a.verificar(), "0.9.0");
+  assert.deepEqual(consultas, ["release"]);
+  assert.equal(a.estado().prerelease, false, "no Estável a oferta não é RC");
+});
+
+await teste("o canal gravado é lido antes da primeira checagem", async () => {
+  const { checar, consultas } = manifestos({ release: "0.9.0", rc: "0.9.1-rc.1" });
+  const { a } = montar(checar, { lerCanal: async () => "rc" });
+  assert.equal(await a.verificar(), "0.9.1-rc.1");
+  assert.deepEqual(consultas, ["rc"], "nem chega a checar o Estável");
+  assert.equal(a.estado().canal, "rc");
+  assert.equal(a.estado().prerelease, true, "selo RC na oferta");
+  // falha ao ler o canal: fica no padrão, sem derrubar a checagem
+  const { a: b } = montar(manifestos({ release: "0.9.0" }).checar, { lerCanal: async () => { throw new Error("api fora"); } });
+  assert.equal(await b.verificar(), "0.9.0");
+  assert.equal(b.estado().canal, "release");
+});
+
+await teste("trocar de canal grava, apaga a oferta antiga e checa o novo na hora", async () => {
+  const { checar, consultas } = manifestos({ release: "0.9.0", rc: "0.9.1-rc.2" });
+  const gravados = [];
+  const { a } = montar(checar, { gravarCanal: async (c) => { gravados.push(c); } });
+  await a.verificar();
+  assert.equal(a.estado().versao, "0.9.0");
+  assert.equal(await a.trocarCanal("release"), "igual", "mesmo canal: nada a fazer");
+  assert.deepEqual(gravados, []);
+
+  assert.equal(await a.trocarCanal("rc"), "trocado");
+  assert.deepEqual(gravados, ["rc"]);
+  assert.equal(a.estado().canal, "rc");
+  assert.equal(a.estado().versao, null, "a oferta do Estável some na hora");
+  assert.equal(a.estado().verificando, true, "e o novo canal já está sendo checado");
+  assert.equal(await a.verificar(), "0.9.1-rc.2");
+  assert.deepEqual(consultas, ["release", "rc"]);
+  assert.equal(a.estado().versao, "0.9.1-rc.2");
+  assert.equal(a.estado().prerelease, true);
+  assert.equal(a.estado().verificando, false);
+
+  // e de volta ao Estável: o RC deixa de ser oferecido
+  assert.equal(await a.trocarCanal("release"), "trocado");
+  assert.equal(await a.verificar(), "0.9.0");
+  assert.equal(a.estado().prerelease, false);
+  assert.deepEqual(gravados, ["rc", "release"]);
+});
+
+await teste("checagem em voo do canal antigo não escreve no canal novo", async () => {
+  const lenta = porta();
+  const consultas = [];
+  const { a } = montar((canal) => {
+    consultas.push(canal);
+    return canal === "release" ? lenta.promessa : Promise.resolve(atualizacaoFalsa("0.9.1-rc.1"));
+  });
+  const antiga = a.verificar(); // Estável, ainda sem resposta
+  assert.equal(await a.trocarCanal("rc"), "trocado");
+  assert.equal(await a.verificar(), "0.9.1-rc.1");
+  assert.equal(a.estado().versao, "0.9.1-rc.1");
+  // a resposta tardia do Estável chega depois: é descartada, sem apagar nem trocar a oferta do RC, nem mexer em `verificando`
+  lenta.resolver(atualizacaoFalsa("0.9.0"));
+  await antiga;
+  assert.equal(a.estado().versao, "0.9.1-rc.1");
+  assert.equal(a.estado().prerelease, true);
+  assert.equal(a.estado().verificando, false);
+  assert.deepEqual(consultas, ["release", "rc"]);
+});
+
+await teste("checagem antiga que falha depois da troca não suja o erro do canal novo", async () => {
+  const lenta = porta();
+  const { a } = montar((canal) => (canal === "release" ? lenta.promessa : Promise.resolve(null)));
+  const antiga = a.verificar();
+  await a.trocarCanal("rc");
+  await a.verificar();
+  lenta.rejeitar(new Error("sem rede"));
+  await antiga; // não rejeita: ficou velha
+  assert.equal(a.estado().erro, null);
+});
+
+await teste("falha ao gravar o canal: nada muda", async () => {
+  const { checar, consultas } = manifestos({ release: "0.9.0", rc: "0.9.1-rc.1" });
+  const { a } = montar(checar, { gravarCanal: async () => { throw new Error("config.toml travado"); } });
+  await a.verificar();
+  await assert.rejects(a.trocarCanal("rc"), /travado/);
+  assert.equal(a.estado().canal, "release");
+  assert.equal(a.estado().versao, "0.9.0", "a oferta continua");
+  assert.deepEqual(consultas, ["release"]);
+});
+
+await teste("com instalação em andamento o canal não troca e a oferta fica fixa", async () => {
+  const u = atualizacaoFalsa("0.9.0");
+  const consultas = [];
+  const gravados = [];
+  const { a } = montar(async (canal) => { consultas.push(canal); return u; }, { gravarCanal: async (c) => { gravados.push(c); } });
+  await a.verificar();
+  const instalacao = a.instalar();
+  u.aoEvento({ event: "Started", data: { contentLength: 100 } });
+  u.aoEvento({ event: "Progress", data: { chunkLength: 40 } });
+  assert.equal(await a.trocarCanal("rc"), "ocupado");
+  assert.deepEqual(gravados, [], "nem grava");
+  assert.equal(a.estado().canal, "release");
+  assert.equal(a.estado().versao, "0.9.0");
+  assert.equal(a.estado().progresso, 40);
+  assert.deepEqual(consultas, ["release"]);
+  u.terminar();
+  await instalacao;
+});
+
+await teste("fluxo completo no RC: achar, instalar com progresso e reiniciar; o selo acompanha a oferta", async () => {
+  const u = atualizacaoFalsa("0.9.1-rc.1");
+  u.prerelease = true;
+  const { a, reinicios } = montar(async (canal) => (canal === "rc" ? u : null), { lerCanal: async () => "rc" });
+  assert.equal(await a.verificar(), "0.9.1-rc.1");
+  assert.equal(a.estado().prerelease, true);
+  assert.equal(await a.atualizarAgora(), "instalando");
+  await solta();
+  assert.equal(u.chamadas, 1);
+  u.aoEvento({ event: "Started", data: { contentLength: 200 } });
+  u.aoEvento({ event: "Progress", data: { chunkLength: 100 } });
+  assert.equal(a.estado().progresso, 50);
+  assert.equal(a.estado().prerelease, true, "o selo fica durante a instalação");
+  u.aoEvento({ event: "Finished" });
+  assert.equal(rotuloProgresso(a.estado().progresso, a.estado().indeterminado), "Instalando…");
+  u.terminar();
+  await solta();
+  assert.equal(reinicios.length, 1);
+});
+
+await teste("sem o campo prerelease, o selo vem da própria versão", async () => {
+  const { a } = montar(async () => atualizacaoFalsa("0.9.2-rc.3"));
+  await a.verificar();
+  assert.equal(a.estado().prerelease, true);
 });
 
 console.log(`${passou} testes passaram`);

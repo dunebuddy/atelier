@@ -634,6 +634,29 @@ export function empilhar(e: EstadoPainel, id: string, sim: boolean): EstadoPaine
   if (!achada || (sim && achada.mi >= 0 && e.metades[achada.mi].janelas[0].id === id)) return e;
   return trocarJanela(e, id, (j) => ({ ...j, empilhada: sim }));
 }
+/** Título da aba de terminal: o nome automático (`base`) e, se a pessoa deu um apelido, `base — apelido`. */
+export function tituloDoTerminal(base: string, apelido?: string): string {
+  const a = (apelido ?? "").trim();
+  if (!a) return base;
+  if (a.startsWith(`${base} — `) || a.startsWith(`${base} - `)) return a;
+  return `${base} — ${a}`;
+}
+
+/** Dá (ou tira, se vazio) o apelido do terminal da janela: fica na rota, e o título da aba o acompanha. */
+export function renomearTerminal(e: EstadoPainel, id: string, apelido: string): EstadoPainel {
+  return trocarJanela(e, id, (j) => {
+    const r = rotaDe(j);
+    if (r.v !== "terminal") return j;
+    const a = apelido.trim();
+    const { apelido: _antigo, ...resto } = r;
+    const nova: Rota = a ? { ...resto, apelido: a } : resto;
+    const base = r.titulo ?? "terminal";
+    const titulo = tituloDoTerminal(base, a);
+    const hist = j.hist.map((x, i) => (i === j.pos ? nova : x));
+    const rotulos = Object.fromEntries(Object.entries({ ...j.rotulos, [chaveRota(nova)]: titulo }).filter(([c]) => hist.some((x) => chaveRota(x) === c)));
+    return { ...j, hist, titulo, rotulos };
+  });
+}
 export const chaveRota = (r: Rota) => JSON.stringify(r);
 export function rotular(e: EstadoPainel, id: string, d: Pick<Janela, "titulo" | "icone" | "tipo_id">): EstadoPainel {
   return trocarJanela(e, id, (j) => {

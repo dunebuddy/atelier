@@ -107,7 +107,7 @@ pub fn situacao(v: &Viva) -> &'static str {
     }
     if pergunta_aberta(&q.eventos) {
         "esperando"
-    } else if v.saida.receiver_count() > 0 {
+    } else if v.tem_assinantes() {
         "parado"
     } else {
         "fechada"
@@ -316,7 +316,7 @@ pub fn canal(c: &Connection, id: i64) -> Res<Value> {
     for a in &lendo {
         let Some(v) = a.conversa.and_then(|n| viva_se_houver(&a.workspace, n)) else { continue };
         let q = v.quadro.lock().unwrap_or_else(|e| e.into_inner());
-        permissoes.extend(esperando(&q.eventos, &["permissao"]).map(|(i, e)| json!({ "agente": a.endereco, "evento": i, "titulo": e["titulo"], "comando": e["comando"], "plano": e["plano"], "opcoes": e["opcoes"], "fechada": v.saida.receiver_count() == 0 })));
+        permissoes.extend(esperando(&q.eventos, &["permissao"]).map(|(i, e)| json!({ "agente": a.endereco, "evento": i, "titulo": e["titulo"], "comando": e["comando"], "plano": e["plano"], "opcoes": e["opcoes"], "fechada": !v.tem_assinantes() })));
     }
     let geral = k.especie == "geral";
     // sem @, quem a mensagem do Paulo chama: quem abriu o canal ou, se foi ele, o primeiro que entrou

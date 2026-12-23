@@ -41,8 +41,16 @@ jobs:
       - run: bun install --frozen-lockfile
       - name: Teste do atualizador (oferta só pelo check do Tauri)
         run: bun scripts/teste-atualizador.mjs
+      - name: Teste dos canais de atualização (versão RC, manifesto do canal RC e release.yml)
+        run: node scripts/teste-canais.mjs
       - name: Teste do status dos agentes (entrada do terminal e sessão encerrada)
         run: bun scripts/teste-agentes.mjs
+      - name: Teste da busca e da configuração (buscaConfig)
+        run: bun scripts/teste-busca-config.mjs
+      - name: Teste do painel e do terminal (apelido, título e rotas)
+        run: bun scripts/teste-painel-terminal.mjs
+      - name: Teste da normalização das opções de perguntar
+        run: bun scripts/teste-normalizar-pergunta.mjs
       - run: node_modules/.bin/tsc --noEmit -p .
 
   # Há código que só existe no Windows e que o Linux nem lê: sem este job, o erro só aparece depois da tag, no

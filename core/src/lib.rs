@@ -3,6 +3,7 @@ pub mod agentes;
 pub mod api;
 pub mod aposentar;
 pub mod apps;
+pub mod atualizacao;
 pub mod arvore;
 pub mod workspace;
 pub mod chaveiro_so;

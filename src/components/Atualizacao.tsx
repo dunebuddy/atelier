@@ -2,21 +2,47 @@ import { createPortal } from "react-dom";
 import { configuracao, notificar } from "../notificacoes";
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { CircleCheck, Download, Sparkles, X } from "lucide-react";
-import { abrirNoNavegador, Preferencias } from "../api";
+import { abrirNoNavegador, api, Preferencias } from "../api";
 import { avisar, falhou, guardar, ler } from "../ui";
 import { procurarModelosNovos } from "../ditado";
-import { criarAtualizador, rotuloProgresso, type EstadoAtualizacao } from "../atualizador";
+import { criarAtualizador, ehPrerelease, rotuloProgresso, type AtualizacaoTauri, type EstadoAtualizacao, type EventoDownload } from "../atualizador";
 
 // Atualização: o app pergunta ao atualizador do Tauri se tem versão nova para esta plataforma. Só instala se o Paulo mandar.
 // Fora do app (navegador de teste) não há atualizador: não faz nada.
 
-// A lógica (single-flight, instalação fixa, progresso) mora em `../atualizador.ts`, que tem teste (`bun scripts/teste-atualizador.mjs`).
-// Aqui só se liga o atualizador do Tauri e a tela. A oferta de versão vem SEMPRE do `check()` do Tauri.
+// A lógica (single-flight, instalação fixa, progresso, troca de canal) mora em `../atualizador.ts`, que tem teste
+// (`bun scripts/teste-atualizador.mjs`). Aqui só se liga o atualizador do Tauri e a tela. A oferta de versão vem SEMPRE do
+// Tauri; o canal (Estável ou RC, issue #152) escolhe o manifesto: o `check()` do plugin JS só enxerga o endpoint fixo do
+// `tauri.conf.json` (o Estável), então a checagem e a instalação passam pelos comandos `verificar_atualizacao` e
+// `instalar_atualizacao` do núcleo, que montam o atualizador com o endpoint do canal.
+interface OfertaDoNucleo {
+  versao: string;
+  notas: string | null;
+  data: string | null;
+  canal: string;
+  prerelease: boolean;
+}
+
+async function checarNoCanal(canal: string): Promise<AtualizacaoTauri | null> {
+  const { invoke, Channel } = await import("@tauri-apps/api/core");
+  const oferta = await invoke<OfertaDoNucleo | null>("verificar_atualizacao", { canal });
+  if (!oferta) return null;
+  return {
+    version: oferta.versao,
+    prerelease: oferta.prerelease,
+    downloadAndInstall: async (aoEvento) => {
+      // os mesmos eventos do `downloadAndInstall` do plugin JS (`Started` / `Progress` / `Finished`)
+      const onEvent = new Channel<EventoDownload>();
+      onEvent.onmessage = aoEvento;
+      await invoke("instalar_atualizacao", { canal: oferta.canal, onEvent });
+    },
+  };
+}
+
 const atualizador = criarAtualizador({
-  checar: async () => {
-    const { check } = await import("@tauri-apps/plugin-updater");
-    return check();
-  },
+  checar: checarNoCanal,
+  lerCanal: async () => (await api.canalAtualizacao()).canal,
+  gravarCanal: async (canal) => { await api.mudarCanalAtualizacao(canal); },
   reiniciar: async () => {
     // pelo núcleo: no AppImage a versão nova abre com o ambiente do sistema, não com o desta montagem
     const { invoke } = await import("@tauri-apps/api/core");
@@ -28,6 +54,16 @@ const atualizador = criarAtualizador({
     falhou(e);
   },
 });
+
+/** Troca o canal de atualização desta instalação (Configurações → Atualizações): grava, descarta a oferta do canal anterior e
+ *  procura no novo na hora. Com uma instalação em andamento não troca. */
+export async function trocarCanalAtualizacao(canal: string) {
+  try {
+    if ((await atualizador.trocarCanal(canal)) === "ocupado") avisar("Espere a instalação terminar para trocar o canal.");
+  } catch (e) {
+    falhou(e);
+  }
+}
 
 /** Procura agora (botão nas Configurações). Responde com aviso quando já está na última. */
 export function procurarAtualizacao() {
@@ -58,7 +94,7 @@ export async function atualizarAgora() {
 }
 
 export function AvisoAtualizacao({ prefs }: { prefs: Preferencias | null }) {
-  const { versao, progresso, indeterminado } = useEstadoAtualizacao();
+  const { versao, prerelease, progresso, indeterminado } = useEstadoAtualizacao();
   const [fechado, setFechado] = useState(false);
   // a versão de antes da atualização: ao reabrir numa versão diferente, avisa que deu certo
   const [atualizado, setAtualizado] = useState<string | null>(() => {
@@ -75,7 +111,7 @@ export function AvisoAtualizacao({ prefs }: { prefs: Preferencias | null }) {
       const versaoAchada = await atualizador.verificar();
       // vai para o sininho; o cartão só aparece se as notificações de atualização estão ligadas
       const c = configuracao();
-      if (versaoAchada) notificar({ msg: `Tem versão nova do atelier: ${versaoAchada}. Para instalar: Configurações → Atualizações.`, nivel: "info", assunto: "atualizacao" }, true);
+      if (versaoAchada) notificar({ msg: `Tem versão nova do atelier: ${versaoAchada}${ehPrerelease(versaoAchada) ? " (RC)" : ""}. Para instalar: Configurações → Atualizações.`, nivel: "info", assunto: "atualizacao" }, true);
       setFechado(!!versaoAchada && !manual && (c.soGuardar || !c.assuntos.atualizacao));
       if (!versaoAchada && manual) avisar("Você já está na versão mais nova.");
     } catch (e) {
@@ -125,7 +161,7 @@ export function AvisoAtualizacao({ prefs }: { prefs: Preferencias | null }) {
     <div className="cartao-aviso" role="dialog" aria-label="Versão nova" onContextMenu={(e) => { e.preventDefault(); if (!baixando) setFechado(true); }}>
       <div className="ca-cabeca">
         <Sparkles size={16} className="ca-icone" />
-        <span className="ca-titulo">Tem versão nova do atelier: {versao}</span>
+        <span className="ca-titulo">Tem versão nova do atelier: {versao}{prerelease && <span className="tag cor-yellow ca-selo-rc" title="Pré-lançamento (Release Candidate)">RC</span>}</span>
         {!baixando && <button className="btn-icone" title="Fechar" onClick={() => setFechado(true)}><X size={14} /></button>}
       </div>
       <div className="ca-texto">

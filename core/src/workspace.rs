@@ -260,9 +260,20 @@ pub struct Orquestrador {
     /// protege o orquestrador bloqueando comandos demorados (builds, testes, watch, sleep longo); None: true
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guarda_comandos: Option<bool>,
+    /// "agressivo" (padrão): worktrees isolados e vagas cheias; "normal": só leituras, revisões e pastas separadas
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paralelizacao: Option<String>,
 }
 
 impl Orquestrador {
+    /// Sempre "agressivo" ou "normal"; ausente ou desconhecido vira "agressivo".
+    pub fn paralelizacao(&self) -> &'static str {
+        match self.paralelizacao.as_deref().map(|v| v.trim().to_lowercase()) {
+            Some(v) if v == "normal" => "normal",
+            _ => "agressivo",
+        }
+    }
+
     pub fn juntas(&self) -> usize {
         self.juntas.unwrap_or(3).clamp(1, 10) as usize
     }
@@ -383,7 +394,7 @@ impl Default for Preferencias {
 
 /// Configurações estritamente locais desta máquina (`[local]` no `config.toml`).
 /// Nunca sincronizam com outros dispositivos.
-#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ConfigLocal {
     #[serde(default)]
     pub mapeamento_cwd: std::collections::BTreeMap<String, String>,
@@ -396,6 +407,31 @@ pub struct ConfigLocal {
     /// Estritamente local: nunca entra no sync P1.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub companions_somente_leitura: std::collections::BTreeSet<String>,
+    /// O canal de atualização desta instalação (`release` = Estável, `rc` = Release Candidate; catálogo em
+    /// [`crate::atualizacao`], que aceita canais futuros). Cada PC escolhe o seu: estritamente local, nunca entra no sync P1
+    /// nem em `CHAVES_PREFERENCIAS_GLOBAIS`. `config.toml` sem o campo continua valendo (`release`); o apelido antigo
+    /// `estavel` e qualquer canal desconhecido viram `release` ao ler; no Estável o campo nem é gravado.
+    #[serde(
+        default = "crate::atualizacao::canal_padrao",
+        deserialize_with = "crate::atualizacao::deserializar_canal",
+        skip_serializing_if = "canal_atualizacao_e_padrao"
+    )]
+    pub canal_atualizacao: String,
+}
+
+fn canal_atualizacao_e_padrao(c: &String) -> bool {
+    c == crate::atualizacao::CANAL_PADRAO
+}
+
+impl Default for ConfigLocal {
+    fn default() -> Self {
+        ConfigLocal {
+            mapeamento_cwd: Default::default(),
+            conversas_companion_permitidas: Default::default(),
+            companions_somente_leitura: Default::default(),
+            canal_atualizacao: crate::atualizacao::canal_padrao(),
+        }
+    }
 }
 
 // a ordem dos campos importa para o TOML: valores simples antes das tabelas
@@ -861,6 +897,24 @@ mod testes {
     }
 
     #[test]
+    fn orquestrador_paralelizacao_padrao_roundtrip_e_normalizacao() {
+        assert_eq!(Orquestrador::default().paralelizacao(), "agressivo");
+        let antigo: Orquestrador = toml::from_str("juntas = 4").unwrap();
+        assert_eq!(antigo.paralelizacao, None);
+        assert_eq!(antigo.paralelizacao(), "agressivo");
+        let normal: Orquestrador = toml::from_str("paralelizacao = \"normal\"").unwrap();
+        assert_eq!(normal.paralelizacao(), "normal");
+        let volta: Orquestrador = toml::from_str(&toml::to_string(&normal).unwrap()).unwrap();
+        assert_eq!(volta.paralelizacao(), "normal");
+        let json: Orquestrador = serde_json::from_str(r#"{"paralelizacao":"Normal"}"#).unwrap();
+        assert_eq!(json.paralelizacao(), "normal");
+        for v in ["", "xyz", "AGRESSIVO"] {
+            let p = Orquestrador { paralelizacao: Some(v.into()), ..Default::default() };
+            assert_eq!(p.paralelizacao(), "agressivo");
+        }
+    }
+
+    #[test]
     fn orquestrador_juntas_global_padrao_e_limites() {
         assert_eq!(Orquestrador::default().juntas_global(), 6);
         for (valor, limite) in [(0, 1), (1, 1), (8, 8), (20, 20), (25, 20)] {
@@ -1062,6 +1116,47 @@ mod testes {
         let volta: Config = toml::from_str(&t).unwrap();
         assert_eq!(volta.local, cfg.local);
         assert!(volta.local.companions_somente_leitura.contains("dev-celular-1"));
+    }
+
+    #[test]
+    fn canal_atualizacao_retrocompativel_normaliza_e_round_trip() {
+        // config.toml antigo, sem [local] ou sem o campo: Estável, e o Estável nem é gravado
+        for antigo in ["ativa = \"/x\"\n", "[local]\nconversas_companion_permitidas = [\"c1\"]\n"] {
+            let c: Config = toml::from_str(antigo).unwrap();
+            assert_eq!(c.local.canal_atualizacao, "release", "{antigo}");
+            assert!(!toml::to_string_pretty(&c).unwrap().contains("canal_atualizacao"));
+        }
+        assert_eq!(ConfigLocal::default().canal_atualizacao, "release");
+
+        // apelido antigo, maiúsculas, canal desconhecido e valor que não é texto: Estável
+        for v in ["\"estavel\"", "\"Estável\"", "\"canary\"", "\"\"", "42", "true"] {
+            let c: Config = toml::from_str(&format!("[local]\ncanal_atualizacao = {v}\n")).unwrap();
+            assert_eq!(c.local.canal_atualizacao, "release", "{v}");
+        }
+        let c: Config = toml::from_str("[local]\ncanal_atualizacao = \" RC \"\n").unwrap();
+        assert_eq!(c.local.canal_atualizacao, "rc");
+
+        // round-trip do RC, junto com os outros campos locais
+        let mut cfg = Config::default();
+        cfg.local.canal_atualizacao = "rc".into();
+        cfg.local.conversas_companion_permitidas.insert("c1".into());
+        let t = toml::to_string_pretty(&cfg).unwrap();
+        assert!(t.contains("canal_atualizacao = \"rc\""), "{t}");
+        let volta: Config = toml::from_str(&t).unwrap();
+        assert_eq!(volta.local, cfg.local);
+        assert_eq!(volta.local.canal_atualizacao, "rc");
+    }
+
+    #[test]
+    fn canal_atualizacao_nunca_vai_para_as_preferencias_sincronizadas() {
+        // é por instalação: nem a chave nem o campo podem estar entre as preferências globais do P1
+        #[cfg(feature = "rede")]
+        for chave in ["canal_atualizacao", "canal", "local"] {
+            assert!(!crate::rede::catalogo::eh_chave_preferencia_global(chave), "{chave} não pode sincronizar");
+        }
+        let prefs = serde_json::to_value(Preferencias::default()).unwrap();
+        assert!(prefs.get("canal_atualizacao").is_none());
+        assert!(prefs["atualizacao"].get("canal_atualizacao").is_none());
     }
 }
 

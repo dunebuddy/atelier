@@ -61,13 +61,13 @@ fn ferramentas() -> Value {
             "inputSchema": { "type": "object", "properties": {
                 "conversa": conversa,
                 "pergunta": { "type": "string", "description": "uma pergunta só (ou use `perguntas`)" },
-                "opcoes": { "type": "array", "items": { "type": "string" } },
+                "opcoes": { "type": "array", "items": { "type": "string" }, "description": "opções clicáveis; cada item é uma string curta (o rótulo do botão)" },
                 "multipla": { "type": "boolean", "description": "pode escolher mais de uma" },
                 "livre": { "type": "boolean", "description": "aceita também texto livre" },
                 "detalhe": { "type": "string", "description": "uma linha de contexto, opcional" },
                 "perguntas": { "type": "array", "description": "várias perguntas de uma vez, na ordem", "items": { "type": "object", "properties": {
                     "pergunta": { "type": "string" },
-                    "opcoes": { "type": "array", "items": { "type": "string" } },
+                    "opcoes": { "type": "array", "items": { "type": "string" }, "description": "opções clicáveis; cada item é uma string curta (o rótulo do botão)" },
                     "multipla": { "type": "boolean" },
                     "livre": { "type": "boolean" },
                     "detalhe": { "type": "string" },

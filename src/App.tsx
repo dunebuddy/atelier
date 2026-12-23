@@ -7,9 +7,9 @@ import { desfazerAgora, notificarFalta, PilhaDeAvisos } from "./components/Aviso
 import { ModalIngressoDireto } from "./components/ModalIngressoDireto";
 import { notificar } from "./notificacoes";
 import { anotar } from "./telemetria";
-import { atender, deveAvisar, EstadoAgente, filaDeEspera, marcarAgente, sessaoEmFoco, verSessoes } from "./agentes";
+import { atender, atenderAutomatico, atualizarVisibilidade, deveAvisar, EstadoAgente, filaDeEspera, marcarAgente, sessaoEmFoco, verSessoes } from "./agentes";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, BASE, Workspaces, Esquema, EventoRedeTela, formatarBytes, HandoffTelaInfo, Preferencias, ResultadoCriarRede, TemaArquivo, Visao } from "./api";
+import { limparCacheDeLeituras, api, BASE, Workspaces, Esquema, EventoRedeTela, formatarBytes, HandoffTelaInfo, Preferencias, ResultadoCriarRede, TemaArquivo, Visao } from "./api";
 import { aplicarTema, definirGraficos } from "./tema";
 import { BarraTitulo } from "./components/BarraTitulo";
 import type { SecaoConfig } from "./components/Configuracoes";
@@ -78,7 +78,7 @@ function rotuloSimples(r: Rota): string {
     case "lixeira": return "Lixeira";
     case "desempenho": return "Desempenho";
     case "sql": return "Consulta";
-    case "terminal": return r.titulo ?? "terminal";
+    case "terminal": return P.tituloDoTerminal(r.titulo ?? "terminal", r.apelido);
     case "arquivos": return r.titulo ?? "arquivos";
     case "pastas": return r.titulo ?? "pastas";
     case "site": return r.titulo ?? r.url;
@@ -152,19 +152,21 @@ export default function App() {
     if (ws?.estados[ws.ativo]) verSessoes(W.agentesDe(ws.estados[ws.ativo]).map((t) => t.sessao));
   }, [ws?.ativo]); // eslint-disable-line react-hooks/exhaustive-deps
   // o agente está diante da pessoa: app em foco, bancada dele aberta e a janela dele (terminal ou conversa) à vista
-  const agenteAVista = (sessao: number) => {
-    if (sessaoEmFoco() === sessao) return true;
+  // só o layout: o agente está numa aba ativa (ou em tile) da bancada que se vê, esteja o app em foco ou não
+  const agenteNoLayout = (sessao: number) => {
     const est = wsRef.current?.estados[wsRef.current.ativo];
-    return document.hasFocus() && !verWs && !!est && est.metades.some((m, mi) => {
+    return !verWs && !!est && est.metades.some((m, mi) => {
       if (est.maximizada && mi !== est.foco) return false;
       return m.janelas.some((j) => W.janelaDoAgente(P.rotaDe(j), sessao) && ((m.modo === "tile" && !est.maximizada) || m.ativa === j.id));
     });
   };
+  const agenteAVista = (sessao: number) => sessaoEmFoco() === sessao || (document.hasFocus() && agenteNoLayout(sessao));
   // voltou ao app, ou trocou de aba ou de bancada: quem esperava e ficou à vista já foi visto (sai da barra de status)
   const verOsDaTela = useRef(() => {});
   verOsDaTela.current = () => {
+    atualizarVisibilidade(agenteNoLayout);
     const vistos = filaDeEspera().map((f) => f.sessao).filter(agenteAVista);
-    if (vistos.length) atender(vistos);
+    if (vistos.length) atenderAutomatico(vistos);
   };
   useEffect(() => { verOsDaTela.current(); }, [ws, verWs]);
   useEffect(() => {
@@ -559,6 +561,7 @@ export default function App() {
 
   // depois de trocar o workspace: tudo do workspace anterior sai de cena
   const aposTrocarWorkspace = useCallback(async () => {
+    limparCacheDeLeituras();
     religarChat();
     setConfig(null);
     setWs(null);

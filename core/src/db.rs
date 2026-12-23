@@ -124,7 +124,7 @@ pub fn abrir_conexao_sync(caminho: &Path, device: &crate::sync::DeviceLocal) -> 
         .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
         .unwrap_or(0)
         .max(0) as usize;
-    if versao >= MIGRACOES.len() {
+    if versao >= VERSAO_ATUAL {
         let tem_workspace_id: bool = conn
             .query_row(
                 "SELECT EXISTS (SELECT 1 FROM sync_meta WHERE chave = ?1 AND trim(valor) != '')",
@@ -1017,7 +1017,82 @@ const MIGRACOES: &[&str] = &[
         apagado_em TEXT
     );
     "#,
+    // 26 — invalidação local da UI, sem registro no P1. Relações já moram em itens.props (migração 10).
+    r#"
+    CREATE TABLE dominio_meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        versao INTEGER NOT NULL DEFAULT 1
+    );
+    INSERT INTO dominio_meta (id) VALUES (1);
+    CREATE TRIGGER dominio_itens_insert AFTER INSERT ON itens
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_itens_update AFTER UPDATE ON itens
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_itens_delete AFTER DELETE ON itens
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_tipos_insert AFTER INSERT ON tipos
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_tipos_update AFTER UPDATE ON tipos
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_tipos_delete AFTER DELETE ON tipos
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_propriedades_insert AFTER INSERT ON propriedades
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_propriedades_update AFTER UPDATE ON propriedades
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_propriedades_delete AFTER DELETE ON propriedades
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_tipo_propriedades_insert AFTER INSERT ON tipo_propriedades
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_tipo_propriedades_update AFTER UPDATE ON tipo_propriedades
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_tipo_propriedades_delete AFTER DELETE ON tipo_propriedades
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_visoes_insert AFTER INSERT ON visoes
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_visoes_update AFTER UPDATE ON visoes
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_visoes_delete AFTER DELETE ON visoes
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_consultas_insert AFTER INSERT ON consultas
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_consultas_update AFTER UPDATE ON consultas
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_consultas_delete AFTER DELETE ON consultas
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_notas_insert AFTER INSERT ON notas
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_notas_update AFTER UPDATE ON notas
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_notas_delete AFTER DELETE ON notas
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_modelos_insert AFTER INSERT ON modelos
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_modelos_update AFTER UPDATE ON modelos
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_modelos_delete AFTER DELETE ON modelos
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_workspaces_insert AFTER INSERT ON workspaces
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_workspaces_update AFTER UPDATE ON workspaces
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_workspaces_delete AFTER DELETE ON workspaces
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_versoes_insert AFTER INSERT ON versoes
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_versoes_update AFTER UPDATE ON versoes
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    CREATE TRIGGER dominio_versoes_delete AFTER DELETE ON versoes
+    BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
+    "#,
 ];
+
+pub(crate) const VERSAO_ATUAL: usize = MIGRACOES.len();
+
+/// Versão local das tabelas que alimentam a interface. Zero indica leitura indisponível.
+pub fn dominio_versao(conn: &Connection) -> i64 {
+    conn.query_row("SELECT versao FROM dominio_meta WHERE id = 1", [], |r| r.get(0)).unwrap_or(0)
+}
 
 // ---------- relações ----------
 //
@@ -1495,14 +1570,14 @@ pub(crate) fn migrar_com_contexto(
     let versao_inicial: usize =
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize;
     let mut rodou_22 = false;
-    if versao_inicial < MIGRACOES.len() {
+    if versao_inicial < VERSAO_ATUAL {
         // M6: abre cada migração sob BEGIN IMMEDIATE e relê PRAGMA user_version dentro do lock
         // para impedir corrida `duplicate column` quando app e atelier-mcp abrem simultaneamente.
         loop {
             let tx = TxGuard::iniciar(conn)?;
             let atual: usize =
                 conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize;
-            if atual >= MIGRACOES.len() {
+            if atual >= VERSAO_ATUAL {
                 tx.commit()?;
                 break;
             }
@@ -2824,6 +2899,148 @@ fn sql_filtro(f: &Filtro, sql: &mut String, args: &mut Vec<Box<dyn rusqlite::ToS
 /// Texto livre → uma consulta FTS5 por palavra, como prefixo (`"palav"*`).
 fn termos_fts(q: &str) -> Vec<String> {
     q.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).map(|t| format!("\"{t}\"*")).collect()
+}
+
+fn filtro_visao_salva(v: &Value, hoje: chrono::NaiveDate) -> Filtro {
+    use chrono::{Datelike, Months, TimeDelta};
+    let somar = |dias| TimeDelta::try_days(dias).and_then(|d| hoje.checked_add_signed(d));
+    let formatar = |d: chrono::NaiveDate| d.format("%Y-%m-%d").to_string();
+    let seg = -i64::from(hoje.weekday().num_days_from_monday());
+    let faixa = |de, ate| somar(de).zip(somar(ate));
+    let periodo = match v["periodo"].as_str() {
+        Some("hoje") => faixa(0, 0),
+        Some("ontem") => faixa(-1, -1),
+        Some("semana") => faixa(seg, seg + 6),
+        Some("7d") => faixa(-6, 0),
+        Some("30d") => faixa(-29, 0),
+        Some("mes") => hoje.with_day(1).and_then(|de| {
+            Some((de, de.checked_add_months(Months::new(1))?.pred_opt()?))
+        }),
+        _ => None,
+    };
+    let datas = v["datas"].as_object().into_iter().flatten().filter_map(|(pid, fd)| {
+        let pid = pid.parse().ok()?;
+        let dia = |n| somar(n).map(formatar);
+        let intervalo = match fd["modo"].as_str()? {
+            "sem" => None,
+            "preenchido" => Some((None, None)),
+            "vencidos" => Some((None, dia(-1))),
+            "hoje" => Some((dia(0), dia(0))),
+            "semana" => Some((dia(seg), dia(seg + 6))),
+            "proximos" => Some((
+                if fd["com_vencidos"] == true { None } else { dia(0) },
+                dia(fd["dias"].as_i64().unwrap_or(7)),
+            )),
+            _ => return None,
+        };
+        Some((pid, intervalo))
+    }).collect();
+    let ids = |k: &str| v[k].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
+    let props = v["props"].as_object().into_iter().flatten().filter_map(|(pid, valores)| {
+        let valores = valores.as_array()?.iter().filter_map(Value::as_str).map(String::from).collect();
+        Some((pid.parse().ok()?, valores))
+    }).collect();
+    Filtro {
+        tipos: ids("tipos"),
+        sem_tipo: v["sem_tipo"] == true,
+        favoritos: v["favoritos"] == true,
+        props,
+        texto: v["texto"].as_str().map(String::from),
+        periodo: periodo.map(|(de, ate)| (formatar(de), formatar(ate))),
+        datas,
+        livres: ids("livres"),
+        sql: v["sql"].as_str().filter(|s| !s.trim().is_empty()).map(String::from),
+        ..Default::default()
+    }
+}
+
+/// A janela de "recentes" anda durante o dia e uma consulta SQL pode ler relógio ou tabelas locais.
+fn filtro_contagem_dinamica(v: &Value) -> bool {
+    v["recentes_dias"].as_f64().is_some_and(|n| n != 0.0)
+        || v["sql"].as_str().is_some_and(|s| !s.trim().is_empty())
+}
+
+/// Carrega só o que a contagem usa, sem a configuração de apresentação.
+pub(crate) fn filtros_das_contagens(conn: &Connection) -> Res<Vec<(i64, Value)>> {
+    let mut st = conn.prepare("SELECT id, filtro FROM visoes WHERE layout <> 'linha'")?;
+    Ok(st.query_map([], |r| Ok((r.get(0)?, json_col(r.get(1)?))))?.collect::<Result<_, _>>()?)
+}
+
+pub(crate) fn contagens_dependem_do_instante(filtros: &[(i64, Value)]) -> bool {
+    filtros.iter().any(|(_, v)| filtro_contagem_dinamica(v))
+}
+
+/// Reaproveita o WHERE de /itens e aplica o recorte de visivelNaVisao antes de contar.
+/// Só visões de consulta precisam ler os códigos dos candidatos (a consulta decide a interseção).
+pub(crate) fn contar_visoes(
+    conn: &Connection,
+    filtros: &[(i64, Value)],
+    hoje: chrono::NaiveDate,
+) -> Res<std::collections::BTreeMap<i64, usize>> {
+    let historicos = concluidos(conn)?;
+    let mut contagens = std::collections::BTreeMap::new();
+    let agora = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+    for (id, v) in filtros {
+        let mut f = filtro_visao_salva(v, hoje);
+        if !f.livres.is_empty() {
+            f.concluidos.clone_from(&historicos);
+        }
+        let mut sql = if f.sql.is_some() {
+            String::from("SELECT codigo FROM itens WHERE 1=1")
+        } else {
+            String::from("SELECT COUNT(*) FROM itens WHERE 1=1")
+        };
+        let mut args: Vec<Box<dyn rusqlite::ToSql>> = vec![];
+        sql_filtro(&f, &mut sql, &mut args);
+        if let Some(dias) = v["recentes_dias"].as_f64().filter(|n| *n != 0.0) {
+            sql.push_str(" AND COALESCE(unixepoch(itens.atualizado_em, 'subsec') >= ?, 1)");
+            args.push(Box::new(agora - dias * 86_400.0));
+        }
+        let abertos = v["abertos"] == true;
+        if (abertos || v["esconder_historico"] == true) && !historicos.is_empty() {
+            let mut historico = Vec::new();
+            for (tipo, prop, nomes) in &historicos {
+                historico.push(format!(
+                    "(itens.tipo_id = ? AND json_extract(itens.props, '$.\"{prop}\"') IN ({}))",
+                    vec!["?"; nomes.len()].join(",")
+                ));
+                args.push(Box::new(*tipo));
+                args.extend(nomes.iter().map(|n| Box::new(n.clone()) as Box<dyn rusqlite::ToSql>));
+            }
+            sql.push_str(&format!(" AND (NOT COALESCE(({}), 0)", historico.join(" OR ")));
+            if !abertos {
+                for (prop, valores) in f.props.iter().filter(|(_, valores)| !valores.is_empty()) {
+                    sql.push_str(&format!(
+                        " OR (EXISTS (SELECT 1 FROM propriedades WHERE id = ? AND especie = 'status') \
+                         AND COALESCE(json_extract(itens.props, '$.\"{prop}\"'), '') IN ({}))",
+                        vec!["?"; valores.len()].join(",")
+                    ));
+                    args.push(Box::new(*prop));
+                    args.extend(valores.iter().map(|n| Box::new(n.clone()) as Box<dyn rusqlite::ToSql>));
+                }
+            }
+            sql.push(')');
+        }
+        let params = rusqlite::params_from_iter(args.iter().map(|b| b.as_ref()));
+        let total = if let Some(consulta) = &f.sql {
+            // Uma consulta salva inválida não impede as outras visões de mostrarem a contagem.
+            let Ok(codigos) = crate::consultas::codigos(conn, consulta) else { continue };
+            let aceitos: std::collections::HashSet<_> = codigos.into_iter().collect();
+            let mut st = conn.prepare(&sql)?;
+            let mut rows = st.query(params)?;
+            let mut total = 0;
+            while let Some(row) = rows.next()? {
+                if row.get_ref(0)?.as_str().is_ok_and(|codigo| aceitos.contains(codigo)) {
+                    total += 1;
+                }
+            }
+            total
+        } else {
+            conn.query_row(&sql, params, |r| r.get(0))?
+        };
+        contagens.insert(*id, total);
+    }
+    Ok(contagens)
 }
 
 pub fn listar_itens(conn: &Connection, f: &Filtro) -> Res<Vec<Item>> {
@@ -4266,6 +4483,107 @@ mod testes {
     }
 
     #[test]
+    fn dominio_ignora_escritas_de_conversa_em_outra_conexao() {
+        let dir = std::env::temp_dir().join(format!("atelier-dominio-{}", uuid::Uuid::new_v4()));
+        let caminho = dir.join("teste.db");
+        let device = crate::sync::DeviceLocal::para_teste("teste-dominio", crate::sync::identidade::os_normalizado());
+        let leitora = abrir_com_device(&caminho, &device).unwrap();
+        let escritora = abrir_conexao(&caminho).unwrap();
+        let dados = || leitora.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0)).unwrap();
+        let antes = dominio_versao(&leitora);
+        let conversa = crate::conversa::banco::criar(&escritora, None, "claude", None, "Teste", &json!({})).unwrap();
+        assert_eq!(dominio_versao(&leitora), antes);
+        let mut revisao = dados();
+        for sql in [
+            format!("INSERT INTO conversa_eventos (conversa_id, seq, tipo, dados, hora) VALUES ({conversa}, 0, 'texto', '{{}}', '')"),
+            format!("INSERT INTO conversa_tarefas (pai_id, conversa_id, titulo, pedido, agente, modelo, pasta, criada_em) VALUES ({conversa}, {conversa}, 't', 'p', 'claude', 'm', '', '')"),
+            "UPDATE conversa_eventos SET dados = '{\"texto\":\"adiante\"}'".into(),
+            "UPDATE conversa_tarefas SET estado = 'feito'".into(),
+        ] {
+            escritora.execute_batch(&sql).unwrap();
+            assert_ne!(dados(), revisao, "{sql}");
+            assert_eq!(dominio_versao(&leitora), antes, "{sql}");
+            revisao = dados();
+        }
+
+        let item = criar_item(&escritora, &json!({"titulo": "Um"})).unwrap();
+        let mut versao = dominio_versao(&leitora);
+        assert!(versao > antes);
+        let mut incrementou = || {
+            let depois = dominio_versao(&leitora);
+            assert!(depois > versao);
+            versao = depois;
+        };
+        atualizar_item(&escritora, item, &json!({"titulo": "Dois"})).unwrap();
+        incrementou();
+        let tipo = criar_tipo(&escritora, &json!({"nome": "Tipo teste"})).unwrap();
+        incrementou();
+        atualizar_tipo(&escritora, tipo, &json!({"nome": "Tipo editado"})).unwrap();
+        incrementou();
+        apagar_tipo(&escritora, tipo).unwrap();
+        incrementou();
+        let prop = criar_propriedade(&escritora, &json!({"nome": "Prop teste", "especie": "texto"})).unwrap();
+        incrementou();
+        atualizar_propriedade(&escritora, prop, &json!({"nome": "Prop editada"})).unwrap();
+        incrementou();
+        apagar_propriedade(&escritora, prop).unwrap();
+        incrementou();
+        let visao = criar_visao(&escritora, &json!({"nome": "Visão teste"})).unwrap();
+        incrementou();
+        atualizar_visao(&escritora, visao, &json!({"nome": "Visão editada"})).unwrap();
+        incrementou();
+        apagar_visao(&escritora, visao).unwrap();
+        incrementou();
+        let nota = anotar(&escritora, item, "Nota teste", "Paulo").unwrap();
+        incrementou();
+        editar_nota(&escritora, nota, "Nota editada", "Paulo").unwrap();
+        incrementou();
+        apagar_nota(&escritora, nota).unwrap();
+        incrementou();
+        apagar_item(&escritora, item, "Paulo").unwrap();
+        incrementou();
+        let replicada = leitora.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sync_ops WHERE tabela = 'dominio_meta')", [], |r| r.get::<_, bool>(0)
+        ).unwrap();
+        assert!(!replicada);
+        drop((leitora, escritora));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dominio_avanca_com_mutacoes_em_workspaces_e_versoes() {
+        let c = banco();
+        let mut versao = dominio_versao(&c);
+        let mut incrementou = |c: &Connection, o: &str| {
+            let depois = dominio_versao(c);
+            assert!(depois > versao, "{o}: {depois} <= {versao}");
+            versao = depois;
+        };
+        c.execute(
+            "INSERT INTO workspaces (uuid, chave, nome, usado_em, arquivado_em, hlc, apagado_em) \
+             VALUES ('ws-dom-1', 'chave-dom-1', 'Bancada', 1, NULL, '', NULL)",
+            [],
+        ).unwrap();
+        incrementou(&c, "insert workspaces");
+        c.execute("UPDATE workspaces SET nome = 'Renomeada' WHERE uuid = 'ws-dom-1'", []).unwrap();
+        incrementou(&c, "update workspaces");
+        c.execute("UPDATE workspaces SET arquivado_em = 2 WHERE uuid = 'ws-dom-1'", []).unwrap();
+        incrementou(&c, "arquivar workspaces");
+        c.execute("DELETE FROM workspaces WHERE uuid = 'ws-dom-1'", []).unwrap();
+        incrementou(&c, "delete workspaces");
+
+        c.execute(
+            "INSERT INTO versoes (alvo, alvo_id, conteudo, autor, criado_em) VALUES ('item', 424242, 'a', 'Paulo', '2026-01-01')",
+            [],
+        ).unwrap();
+        incrementou(&c, "insert versoes");
+        c.execute("UPDATE versoes SET conflito = 1, conflito_origem = 'dev-b' WHERE alvo_id = 424242", []).unwrap();
+        incrementou(&c, "update versoes");
+        c.execute("DELETE FROM versoes WHERE alvo_id = 424242", []).unwrap();
+        incrementou(&c, "delete versoes");
+    }
+
+    #[test]
     fn tipo_novo_propriedade_nova_e_troca_de_tipo() {
         let c = banco();
         let tipo = criar_tipo(&c, &json!({"nome": "Demanda", "icone": "📥"})).unwrap();
@@ -4921,8 +5239,8 @@ mod testes {
         assert!(!existe_antes);
 
         migrar(&c).unwrap();
-        let v25: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v25, 25);
+        let atual: usize = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(atual, VERSAO_ATUAL);
         let existe_depois: bool = c
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workspaces')",

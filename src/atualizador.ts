@@ -7,6 +7,9 @@
 //  - com uma instalação em andamento, a versão e o progresso ficam fixos até reiniciar ou falhar: uma checagem que volte
 //    `null` no meio do download (a 37%) não apaga nada;
 //  - download sem `contentLength`: progresso indeterminado (nunca parado em 0%); no `Finished` o texto vira «Instalando…».
+// Canais (issue #152): `release` (Estável) e `rc` (Release Candidate), escolhidos por instalação. Ao trocar de canal, a oferta e
+// a checagem em voo do canal anterior são descartadas (nada de «0.9.1-rc.2» sobrando no Estável) e o novo canal é checado na hora;
+// com uma instalação em andamento, o canal não troca.
 // Não importa React nem Tauri: quem usa injeta `checar` e `reiniciar` (e o teste injeta falsos).
 
 export type EventoDownload =
@@ -14,15 +17,40 @@ export type EventoDownload =
   | { event: "Progress"; data: { chunkLength: number } }
   | { event: "Finished" };
 
-/** O que o app usa do `Update` do `@tauri-apps/plugin-updater`. */
+/** O canal padrão (Estável). O catálogo de verdade mora no núcleo (`core/src/atualizacao.rs`) e chega pela API. */
+export const CANAL_PADRAO = "release";
+
+/** Um canal do catálogo do núcleo (`GET /api/atualizacao/canal`). */
+export interface CanalAtualizacao {
+  id: string;
+  nome: string;
+  descricao: string;
+  endpoint: string;
+  prerelease: boolean;
+}
+
+/** `true` para um pré-lançamento semver (`0.9.1-rc.1`, `v0.9.1-rc.2`); o `v` e o `+build` não contam. */
+export function ehPrerelease(versao: string | null | undefined): boolean {
+  const v = (versao ?? "").trim().replace(/^v/i, "").split("+")[0];
+  const i = v.indexOf("-");
+  return i > 0 && i < v.length - 1;
+}
+
+/** O que o app usa de uma atualização achada (o comando `verificar_atualizacao` do Tauri, com o canal já embutido). */
 export interface AtualizacaoTauri {
   version: string;
+  /** a versão ofertada é um pré-lançamento (`-rc.N`); sem isso, deduz-se da própria versão */
+  prerelease?: boolean;
   downloadAndInstall(aoEvento: (ev: EventoDownload) => void): Promise<void>;
 }
 
 export interface EstadoAtualizacao {
+  /** o canal de atualização ativo desta instalação (`release`, `rc`...) */
+  canal: string;
   /** a versão que o atualizador achou (sem o "v"), ou null */
   versao: string | null;
+  /** a versão achada é um pré-lançamento (RC) */
+  prerelease: boolean;
   /** 0–100 enquanto baixa/instala; null quando não há instalação em curso */
   progresso: number | null;
   /** baixando sem saber o tamanho total: barra sem porcentagem */
@@ -36,8 +64,13 @@ export interface EstadoAtualizacao {
 }
 
 export interface DepsAtualizador {
-  /** `check()` do atualizador do Tauri: a atualização disponível para ESTA plataforma, ou null */
-  checar(): Promise<AtualizacaoTauri | null>;
+  /** a atualização disponível para ESTA plataforma no canal, ou null (o `verificar_atualizacao` do Tauri) */
+  checar(canal: string): Promise<AtualizacaoTauri | null>;
+  /** o canal gravado nesta instalação; lido uma vez, antes da primeira checagem (sem isto vale `canalInicial`) */
+  lerCanal?(): Promise<string>;
+  /** grava o canal escolhido (`PATCH /api/atualizacao/canal`); se falhar, nada muda */
+  gravarCanal?(canal: string): Promise<void>;
+  canalInicial?: string;
   /** reinicia o app depois de instalar */
   reiniciar(): Promise<void>;
   aoIniciarInstalacao?(versao: string): void;
@@ -46,6 +79,7 @@ export interface DepsAtualizador {
 }
 
 export type ResultadoAtualizarAgora = "instalando" | "em-dia";
+export type ResultadoTrocaCanal = "trocado" | "igual" | "ocupado";
 
 /** O texto do progresso: «Baixando… 37%», «Baixando…» (tamanho desconhecido) ou «Instalando…». */
 export function rotuloProgresso(progresso: number, indeterminado: boolean): string {
@@ -55,10 +89,22 @@ export function rotuloProgresso(progresso: number, indeterminado: boolean): stri
 
 export function criarAtualizador(deps: DepsAtualizador) {
   const agora = deps.agora ?? Date.now;
-  let estado: EstadoAtualizacao = { versao: null, progresso: null, indeterminado: false, verificando: false, verificadoEm: null, erro: null };
+  let estado: EstadoAtualizacao = {
+    canal: deps.canalInicial ?? CANAL_PADRAO,
+    versao: null,
+    prerelease: false,
+    progresso: null,
+    indeterminado: false,
+    verificando: false,
+    verificadoEm: null,
+    erro: null,
+  };
   let achada: AtualizacaoTauri | null = null;
   let instalandoAgora = false;
   let emVoo: Promise<string | null> | null = null;
+  // sobe a cada troca de canal: uma checagem de antes da troca vê que ficou velha e não escreve nada
+  let geracao = 0;
+  let canalCarregado = !deps.lerCanal;
   const ouvintes = new Set<() => void>();
 
   const mudar = (parcial: Partial<EstadoAtualizacao>) => {
@@ -66,32 +112,72 @@ export function criarAtualizador(deps: DepsAtualizador) {
     ouvintes.forEach((f) => f());
   };
 
+  /** Lê o canal gravado, uma vez, antes da primeira checagem. Se falhar, vale o padrão e tenta de novo na próxima. */
+  async function carregarCanal(): Promise<void> {
+    if (canalCarregado || !deps.lerCanal) return;
+    try {
+      const c = await deps.lerCanal();
+      if (!canalCarregado) {
+        canalCarregado = true;
+        mudar({ canal: c });
+      }
+    } catch { /* fica no canal atual; a próxima checagem tenta de novo */ }
+  }
+
   /** Procura (uma por vez; quem chega no meio recebe a mesma promessa). Devolve a versão achada ou null. */
   function verificar(): Promise<string | null> {
     // instalando: a versão e o progresso ficam como estão
     if (instalandoAgora) return Promise.resolve(achada?.version ?? null);
     if (emVoo) return emVoo;
+    const minha = geracao;
     mudar({ verificando: true, erro: null });
     const p = (async () => {
       await null; // `emVoo` já está posto quando o resto roda, mesmo se `checar` falhar de imediato
       try {
-        const u = await deps.checar();
+        await carregarCanal();
+        const u = await deps.checar(estado.canal);
+        // trocou de canal no meio: o que veio é do canal antigo
+        if (geracao !== minha) return achada?.version ?? null;
         // a instalação começou enquanto procurava: o que a procura trouxe não mexe nela
         if (!instalandoAgora) {
           achada = u;
-          mudar({ versao: u?.version ?? null });
+          mudar({ versao: u?.version ?? null, prerelease: u ? (u.prerelease ?? ehPrerelease(u.version)) : false });
         }
         return achada?.version ?? null;
       } catch (e) {
+        if (geracao !== minha) return achada?.version ?? null;
         if (!instalandoAgora) mudar({ erro: e instanceof Error ? e.message : String(e) });
         throw e;
       } finally {
-        emVoo = null;
-        mudar({ verificando: false, verificadoEm: agora() });
+        if (geracao === minha) {
+          emVoo = null;
+          mudar({ verificando: false, verificadoEm: agora() });
+        }
       }
     })();
     emVoo = p;
     return p;
+  }
+
+  /** Troca o canal desta instalação: grava, descarta a oferta e a checagem do canal anterior e procura no novo na hora.
+   *  Com uma instalação em andamento não troca (a versão e o progresso ficam fixos). Se a gravação falhar, rejeita e nada muda. */
+  async function trocarCanal(canal: string): Promise<ResultadoTrocaCanal> {
+    await carregarCanal();
+    if (instalandoAgora) return "ocupado";
+    if (canal === estado.canal) return "igual";
+    await deps.gravarCanal?.(canal);
+    canalCarregado = true;
+    if (instalandoAgora) {
+      // a instalação começou durante a gravação: ela segue com a oferta do canal de antes
+      mudar({ canal });
+      return "trocado";
+    }
+    geracao++;
+    emVoo = null;
+    achada = null;
+    mudar({ canal, versao: null, prerelease: false, verificando: false, verificadoEm: null, erro: null });
+    verificar().catch(() => { /* o erro fica em `estado.erro` */ });
+    return "trocado";
   }
 
   /** Baixa e instala o que foi achado; reinicia no fim. Nunca rejeita: a falha vai para `aoFalharInstalacao`. */
@@ -100,7 +186,7 @@ export function criarAtualizador(deps: DepsAtualizador) {
     if (instalandoAgora || !a) return;
     instalandoAgora = true;
     deps.aoIniciarInstalacao?.(a.version);
-    mudar({ versao: a.version, progresso: 0, indeterminado: false });
+    mudar({ versao: a.version, prerelease: a.prerelease ?? ehPrerelease(a.version), progresso: 0, indeterminado: false });
     let total = 0;
     let baixado = 0;
     try {
@@ -140,6 +226,7 @@ export function criarAtualizador(deps: DepsAtualizador) {
       return () => { ouvintes.delete(f); };
     },
     verificar,
+    trocarCanal,
     /** Procura só se ninguém procurou ainda (ao abrir as Configurações → Atualizações). */
     verificarSeNecessario(): Promise<string | null> {
       if (estado.verificadoEm !== null || instalandoAgora) return Promise.resolve(estado.versao);

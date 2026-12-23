@@ -1,3 +1,4 @@
+mod atualizacao;
 mod teclas;
 #[cfg(windows)]
 mod teclas_windows;
@@ -256,29 +257,6 @@ fn reiniciar(app: tauri::AppHandle) -> ! {
 #[tauri::command]
 fn reiniciar_app(app: tauri::AppHandle) {
     reiniciar(app)
-}
-
-async fn atualizar_sozinho(app: tauri::AppHandle) {
-    use tauri_plugin_updater::UpdaterExt;
-    anotar_atualizacao("procurando versão nova");
-    let achada = match app.updater() {
-        Ok(u) => u.check().await,
-        Err(e) => return anotar_atualizacao(&format!("sem atualizador: {e}")),
-    };
-    match achada {
-        Ok(Some(u)) => {
-            anotar_atualizacao(&format!("achou {}; baixando e instalando", u.version));
-            match u.download_and_install(|_, _| {}, || {}).await {
-                Ok(()) => {
-                    anotar_atualizacao("instalada; reiniciando");
-                    reiniciar(app);
-                }
-                Err(e) => anotar_atualizacao(&format!("falhou ao instalar: {e}")),
-            }
-        }
-        Ok(None) => anotar_atualizacao("já está na mais nova"),
-        Err(e) => anotar_atualizacao(&format!("falhou ao procurar: {e}")),
-    }
 }
 
 /// Rótulo da janela de um workspace (o mesmo caminho dá sempre o mesmo rótulo: uma janela por workspace).
@@ -614,6 +592,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(token_rede)
+        .manage(atualizacao::EstadoAtualizador::default())
         // um atelier só: abrir de novo traz para a frente o que já está aberto (vem primeiro, antes de tudo)
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             // abrir de novo (ou clicar num link atelier://) com o app já aberto: o link vem aqui
@@ -696,11 +675,11 @@ pub fn run() {
             // anotando cada passo em %TEMP%/atelier-atualizacao.log (no uso normal, a tela pergunta antes)
             if std::env::var("ATELIER_ATUALIZAR_SOZINHO").is_ok() {
                 let app = app.handle().clone();
-                tauri::async_runtime::spawn(async move { atualizar_sozinho(app).await });
+                tauri::async_runtime::spawn(async move { atualizacao::atualizar_sozinho(app).await });
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![abrir_janela_solta, abrir_janela_workspace, abrir_janela_bancada, abrir_janela_site, link_inicial, seguir_link, reiniciar_app, arquivos_copiados, imagem_solta, repor_ponteiro, colar_na_tela, token_rede_janela, teclas::atalhos_da_janela])
+        .invoke_handler(tauri::generate_handler![abrir_janela_solta, abrir_janela_workspace, abrir_janela_bancada, abrir_janela_site, link_inicial, seguir_link, reiniciar_app, atualizacao::verificar_atualizacao, atualizacao::instalar_atualizacao, arquivos_copiados, imagem_solta, repor_ponteiro, colar_na_tela, token_rede_janela, teclas::atalhos_da_janela])
         .on_window_event(|janela, ev| match ev {
             // "fechar vai para a bandeja" (Configurações → Geral): o × só esconde; sair é pelo menu da bandeja.
             // As janelas de outros workspaces fecham de verdade.

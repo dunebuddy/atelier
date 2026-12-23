@@ -2,6 +2,18 @@
 # publica a release com o latest.json que o app consulta para avisar de versão nova.
 # Antes da tag: node scripts/versao.mjs X.Y.Z (muda a versão em todos os arquivos), commit, push da master e esperar o
 # workflow "testes" (testes.yml) passar naquele commit; só então criar e subir a tag.
+#
+# Canais de atualização (issue #152):
+#  - Estável (`release`): tag vX.Y.Z. A release sai normal e vira o "latest" do GitHub; o app no Estável lê
+#    releases/latest/download/latest.json.
+#  - Release Candidate (`rc`): tag vX.Y.Z-rc.N (node scripts/versao.mjs X.Y.Z-rc.N). A release sai marcada como
+#    pré-lançamento, então NÃO vira o "latest" e o latest.json do Estável fica intocado. O job `publicar-canal-rc` copia o
+#    latest.json da tag para releases/download/rc-latest/latest-rc.json, que o app no canal RC consulta. Ele publica tanto
+#    RCs quanto versões finais, desde que a versão da tag seja >= à já publicada lá (0.9.1 > 0.9.1-rc.2 > 0.9.1-rc.1): quem
+#    está no RC recebe as finais promovidas, e quem está no Estável nunca recebe RC.
+#  - Promover uma RC testada a final: node scripts/promover-release.mjs vX.Y.Z-rc.N (confere que só a versão mudou desde a
+#    RC, grava a versão final e diz o commit e a tag). O binário carrega a própria versão, então a promoção é uma tag final
+#    nova sobre o mesmo código, gerada por este mesmo workflow; não se reaproveita o instalador da RC.
 name: release
 
 on:
@@ -55,6 +67,26 @@ jobs:
           app=$(node -p "require('./src-tauri/tauri.conf.json').version")
           [ "v$app" = "${GITHUB_REF_NAME}" ] || { echo "tag ${GITHUB_REF_NAME} mas o app está em $app: rode node scripts/versao.mjs"; exit 1; }
 
+      # RC (vX.Y.Z-rc.N) sai como pré-lançamento: não vira o "latest" do GitHub, então o latest.json do canal Estável não muda.
+      # Qualquer outro sufixo (-beta.1...) é erro: não existe canal para ele e não pode sair como versão final por engano.
+      - name: Canal da tag (Estável ou RC)
+        id: canal
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "aviso=" >> "$GITHUB_OUTPUT"
+          elif [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*$ ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "aviso=Pré-lançamento (Release Candidate): só chega a quem escolheu o canal RC em Configurações → Atualizações." >> "$GITHUB_OUTPUT"
+          elif [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "aviso=" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag $tag fora do padrão: use vX.Y.Z (final) ou vX.Y.Z-rc.N (pré-lançamento)"; exit 1
+          fi
+
       - run: bun install --frozen-lockfile
 
       - uses: tauri-apps/tauri-action@v0
@@ -70,5 +102,25 @@ jobs:
           releaseBody: |
             Windows: baixe o `atelier_*_x64-setup.exe`. Linux: o `.AppImage` ou o `.deb`.
             Quem já tem o atelier instalado recebe o aviso de versão nova ao abrir.
+            ${{ steps.canal.outputs.aviso }}
           releaseDraft: false
-          prerelease: false
+          prerelease: ${{ steps.canal.outputs.prerelease == 'true' }}
+
+  # Canal Release Candidate (RC): depois que TODOS os instaladores da tag subiram (needs: build; com um build falho este job
+  # nem roda e o manifesto do canal não muda), copia o latest.json da tag para o `latest-rc.json` da release `rc-latest`,
+  # se a versão da tag for >= à que já está lá. Vale para tags finais também: o canal RC recebe as finais mais novas.
+  publicar-canal-rc:
+    name: Manifesto do canal RC
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    # uma tag por vez: duas tags em sequência não podem se atropelar no mesmo latest-rc.json
+    concurrency:
+      group: canal-rc
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publica o latest-rc.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/publicar-canal-rc.mjs --tag "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --sha "${GITHUB_SHA}"

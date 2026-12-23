@@ -1,6 +1,6 @@
 import { lazy, memo, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { Braces, ExternalLink, Globe, MessageSquare, MessagesSquare, Monitor, Undo2,
+import { Braces, Mail, MailOpen, Pencil, ExternalLink, Globe, MessageSquare, MessagesSquare, Monitor, Undo2,
 } from "lucide-react";
 import { destacarEmJanela, devolverAba, ROTA_SOLTA } from "./JanelaSolta";
 import { PortalTela } from "./PortalTela";
@@ -28,7 +28,7 @@ import { AbaConversa } from "./conversa/AbaConversa";
 import { BotaoConversa } from "./conversa/Botao";
 import { notificarAbaConversaFechada } from "./conversa/daConversa";
 import { itemDa } from "../bancadas";
-import { estadoDaSessao, pendenciasDe } from "../agentes";
+import { desmarcarNaoLida, ehNaoLida, estadoDaSessao, marcarNaoLida, pendenciasDe } from "../agentes";
 import { VisaoTela } from "./Visao";
 import { VisivelContext } from "../visivel";
 import { useTrocaDeAba } from "../trocaDeAba";
@@ -440,6 +440,42 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, bancada }: { estado:
 
   // menu do botão direito na aba
   const [menu, setMenu] = useState<{ ancora: HTMLElement; id: string; mi: number } | null>(null);
+  // renomear terminal direto no rótulo da aba
+  const [renomeando, setRenomeando] = useState<string | null>(null);
+  const [, setAgentesTick] = useState(0);
+  useEffect(() => {
+    const f = () => setAgentesTick((n) => n + 1);
+    window.addEventListener("atelier:agentes", f);
+    return () => window.removeEventListener("atelier:agentes", f);
+  }, []);
+  // o rótulo da janela (aba ou cabeçalho do tile/fita): vira um campo quando se renomeia um terminal
+  const rotuloDaJanela = (j: Janela) => renomeando === j.id && rotaDe(j).v === "terminal" ? (
+    <input
+      className="aba-rotulo aba-renomear"
+      autoFocus
+      defaultValue={(rotaDe(j) as { apelido?: string }).apelido ?? ""}
+      placeholder={(rotaDe(j) as { titulo?: string }).titulo ?? "terminal"}
+      style={{ width: 120, font: "inherit", background: "var(--fundo, transparent)", color: "inherit", border: "1px solid var(--borda, currentColor)", borderRadius: 4, padding: "0 4px" }}
+      onFocus={(e) => e.currentTarget.select()}
+      onClick={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
+      onPointerDown={(e) => e.stopPropagation()}
+      onMouseDown={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (e.key === "Enter") { e.preventDefault(); e.currentTarget.blur(); }
+        else if (e.key === "Escape") { e.preventDefault(); e.currentTarget.dataset.cancelar = "1"; e.currentTarget.blur(); }
+      }}
+      onBlur={(e) => {
+        const cancelou = e.currentTarget.dataset.cancelar === "1";
+        const v = e.currentTarget.value;
+        setRenomeando(null);
+        if (!cancelou) mudar((s) => P.renomearTerminal(s, j.id, v));
+      }}
+    />
+  ) : (
+    <span className="aba-rotulo">{j.titulo ?? "…"}</span>
+  );
   const doMenu = (f: (s: EstadoPainel, id: string, mi: number) => EstadoPainel) => () => {
     if (!menu) return;
     const { id, mi } = menu;
@@ -480,10 +516,10 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, bancada }: { estado:
                   // sem isso o botão do meio liga o autoscroll do WebView2 (a faixa de abas rola) e o auxclick nem chega
                   onMouseDown={(e) => { if (e.button === 1) e.preventDefault(); }}
                   onAuxClick={(e) => { if (e.button === 1) { e.preventDefault(); mudar((s) => P.fechar(s, j.id)); } }}
-                  title={`${j.titulo ?? ""}${j.fixada ? " (fixada: o que se abre nela vai para outra janela)" : ""}`}
+                  title={`${j.titulo ?? ""}${(() => { const r = rotaDe(j); return r.v === "terminal" && r.cwd ? `\n${r.cwd}` : ""; })()}${j.fixada ? " (fixada: o que se abre nela vai para outra janela)" : ""}`}
                 >
                   <IconeJanela j={j} />
-                  <span className="aba-rotulo">{j.titulo ?? "…"}</span>
+                  {rotuloDaJanela(j)}
                   {ROTA_SOLTA && (
                     <button className="aba-fechar aba-devolver" title="Devolver: volta para a janela do atelier de onde saiu" onClick={(e) => { e.stopPropagation(); devolver(j); }}><Undo2 size={12} /></button>
                   )}
@@ -596,7 +632,7 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, bancada }: { estado:
             {l.cabeca && m.janelas.length > 1 && (
               <div className="janela-cabeca" onPointerDown={pegar(j)} onContextMenu={(e) => { e.preventDefault(); setMenu({ ancora: e.currentTarget, id: j.id, mi }); }} onDoubleClick={() => mudar((s) => P.alternarExpandida(P.ativar(s, mi, j.id), j.id))}>
                 <IconeJanela j={j} />
-                <span className="aba-rotulo">{j.titulo ?? "…"}</span>
+                {rotuloDaJanela(j)}
                 {j.fixada && <button className="btn-icone mini" title="Fixada. Clique para tirar o alfinete" onClick={() => mudar((s) => P.alternarFixada(s, j.id))}><Pin size={12} /></button>}
                 {m.modo === "fita" && (
                   <>
@@ -672,6 +708,23 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, bancada }: { estado:
                 <button className="menu-item" onClick={doMenu((s, id) => P.alternarFixada(s, id))}>
                   {j?.fixada ? <><PinOff size={14} /> Tirar o alfinete</> : <><Pin size={14} /> Fixar (nada troca o que ela mostra)</>}
                 </button>
+                {j && P.rotaDe(j).v === "terminal" && (
+                  <button className="menu-item" onClick={() => { const id = menu.id; setMenu(null); setRenomeando(id); }}>
+                    <Pencil size={14} /> Renomear terminal
+                  </button>
+                )}
+                {j && (() => {
+                  const r = P.rotaDe(j);
+                  if (r.v !== "conversa") return null;
+                  const sessao = -r.id;
+                  if (estadoDaSessao(sessao) === "esperando") return null; // `marcarNaoLida` não rebaixa quem espera
+                  const nao = ehNaoLida(sessao);
+                  return (
+                    <button className="menu-item" onClick={() => { setMenu(null); nao ? desmarcarNaoLida(sessao) : marcarNaoLida(sessao); }}>
+                      {nao ? <MailOpen size={14} /> : <Mail size={14} />} {nao ? "Marcar como lida" : "Marcar como não lida"}
+                    </button>
+                  );
+                })()}
                 <button className="menu-item" onClick={doMenu((s, id, mi) => P.alternarExpandida(P.ativar(s, mi, id), id))}>
                   {estado.expandida === menu.id ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
                   <span style={{ flex: 1 }}>{estado.expandida === menu.id ? "Voltar ao tamanho de antes" : "Expandir"}</span> <kbd>{combinacao("maximizar")}</kbd>
@@ -774,7 +827,7 @@ const Conteudo = memo(function Conteudo({ j, ctx, visivel, mudar, mesa }: { j: J
     else if (r.v === "chat") rotular({ titulo: "Swarm", tipo_id: null });
     else if (r.v === "sql") rotular({ titulo: "Consulta", icone: "🔎", tipo_id: null });
     else if (tipoConfig) rotular({ titulo: `Tipo: ${tipoConfig.nome}`, icone: tipoConfig.icone, tipo_id: null });
-    else if (r.v === "terminal") rotular({ titulo: r.titulo ?? "terminal", tipo_id: null });
+    else if (r.v === "terminal") rotular({ titulo: P.tituloDoTerminal(r.titulo ?? "terminal", r.apelido), tipo_id: null });
     else if (r.v === "pastas") rotular({ titulo: r.titulo ?? r.raiz.split(/[\\/]/).filter(Boolean).pop() ?? "pastas", tipo_id: null });
     else if (r.v === "site") rotular({ titulo: r.titulo ?? hostDe(r.url), tipo_id: null });
     else if (r.v === "dados") rotular({ titulo: r.titulo, tipo_id: null });

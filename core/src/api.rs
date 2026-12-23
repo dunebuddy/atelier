@@ -4,7 +4,7 @@ use crate::workspace::{self, Workspace, Config};
 use crate::db::{self, Erro, Filtro};
 use axum::{
     extract::{Path, Query, State},
-    http::{HeaderValue, Method, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, patch, post},
     Json, Router,
@@ -343,11 +343,13 @@ pub fn rotas(banco: Banco) -> Router {
         .filter_map(|o| HeaderValue::from_str(&o).ok())
         .collect();
     let cors = CorsLayer::new()
+        .expose_headers([header::ETAG, axum::http::HeaderName::from_static("x-atelier-workspace")])
         .allow_origin(origens)
         .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::PUT, Method::DELETE])
         // a janela de outra bancada manda qual é a dela; rotas mutantes de rede exigem o token de sessão da janela
         .allow_headers([
-            axum::http::header::CONTENT_TYPE,
+            header::CONTENT_TYPE,
+            header::IF_NONE_MATCH,
             axum::http::HeaderName::from_static("x-atelier-workspace"),
             axum::http::HeaderName::from_static("x-atelier-bancada"),
             axum::http::HeaderName::from_static("x-atelier-rede-token"),
@@ -367,6 +369,7 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/itens", get(listar).post(criar_item))
         .route("/api/linha", get(linha))
         .route("/api/visoes", get(visoes).post(criar_visao))
+        .route("/api/visoes/contagens", get(contagens_das_visoes))
         .route("/api/visoes/{id}", patch(atualizar_visao).delete(apagar_visao))
         .route("/api/workspaces", get(listar_bancadas).put(salvar_bancada))
         .route("/api/v2/bancadas", get(listar_bancadas).put(salvar_bancada))
@@ -474,6 +477,7 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/config", get(config_info))
         .route("/api/preferencias", get(preferencias).patch(mudar_preferencias))
         .route("/api/preferencias/recarregar", post(recarregar_preferencias))
+        .route("/api/atualizacao/canal", get(canal_atualizacao).patch(mudar_canal_atualizacao))
         .route("/api/backup", get(backups).post(backup_agora))
         .route("/api/integracoes", get(|| async { Json(crate::integracoes::listar()) }))
         .route("/api/agentes", get(agentes))
@@ -585,29 +589,32 @@ async fn manutencao(b: Banco) {
     }
 }
 
-/// O que o MCP (outro processo) grava no banco aparece na tela sozinho: o SQLite muda o `data_version` da nossa
-/// conexão quando outra conexão grava (as gravações da própria tela não mexem nele). Conferido a cada segundo; quando
-/// muda, a tela recebe `{"acao": "mudou"}` e recarrega o que estiver à vista.
+/// Consulta a revisão de domínio só quando outra conexão escreveu no SQLite.
 async fn vigiar_banco(b: Banco) {
-    // a ativa e as outras bancadas abertas (em outras janelas): cada janela recebe o "mudou" da sua
-    let mut ultimos: std::collections::HashMap<String, i64> = Default::default();
+    let mut ultimos = std::collections::HashMap::<String, (i64, i64)>::new();
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        let mut caminhos: Vec<Option<String>> = vec![None];
+        let mut caminhos = vec![None];
         caminhos.extend(b.outras.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().map(Some));
         for cam in caminhos {
-            let b2 = b.clone();
-            let lido = WORKSPACE_DO_PEDIDO
-                .scope(cam.clone(), async move {
-                    let chave = b2.chave_da_tela();
-                    com(&b2, |c| Ok(c.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))?)).ok().map(|v| (chave, v))
-                })
-                .await;
-            let Some((chave, v)) = lido else { continue };
-            if ultimos.get(&chave).is_some_and(|antes| *antes != v) {
-                let _ = b.tela.send(json!({ "acao": "mudou", "bancada": chave }).to_string());
-            }
-            ultimos.insert(chave, v);
+            WORKSPACE_DO_PEDIDO.scope(cam, async {
+                let chave = b.chave_da_tela();
+                let _ = com(&b, |c| {
+                    let dados = c.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))?;
+                    let anterior = ultimos.get(&chave);
+                    if anterior.is_some_and(|&(d, _)| d == dados) {
+                        return Ok(());
+                    }
+                    let dominio = db::dominio_versao(c);
+                    if dominio != 0 {
+                        if anterior.is_some_and(|&(_, v)| v != dominio) {
+                            let _ = b.tela.send(json!({ "acao": "mudou", "bancada": chave }).to_string());
+                        }
+                        ultimos.insert(chave, (dados, dominio));
+                    }
+                    Ok(())
+                });
+            }).await;
         }
     }
 }
@@ -890,8 +897,47 @@ async fn mudar_opcao(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn esquema(State(b): State<Banco>) -> R {
-    Ok(Json(com(&b, db::esquema)?))
+/// Versão zero = leitura da revisão indisponível: sem ETag, para nunca servir um `"d0"` constante.
+fn etag_do_dominio(versao: i64, sufixo: &str) -> Option<String> {
+    (versao != 0).then(|| format!(r#""d{versao}{sufixo}""#))
+}
+
+fn resposta_com_etag(
+    conn: &Connection,
+    headers: &HeaderMap,
+    etag: Option<String>,
+    carregar: impl FnOnce() -> db::Res<Value>,
+) -> db::Res<Response> {
+    let coincide = etag.is_some() && headers.get_all(header::IF_NONE_MATCH).iter()
+        .filter_map(|h| h.to_str().ok())
+        .flat_map(|h| h.split(','))
+        .map(str::trim)
+        .any(|h| h == "*" || etag.as_deref() == Some(h.strip_prefix("W/").unwrap_or(h)));
+    let mut resposta = if coincide {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        Json(carregar()?).into_response()
+    };
+    let h = resposta.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    if let Some(etag) = etag {
+        h.insert(header::ETAG, HeaderValue::from_str(&etag).expect("ETag local"));
+    }
+    // Dois bancos podem ter a mesma revisão. O cliente confere a origem mesmo no 304.
+    if let Some(caminho) = conn.path()
+        && let Ok(valor) = HeaderValue::from_str(&codificar_workspace(caminho))
+    {
+        h.insert("x-atelier-workspace", valor);
+    }
+    Ok(resposta)
+}
+
+async fn esquema(State(b): State<Banco>, headers: HeaderMap) -> Result<Response, Erro> {
+    com(&b, |c| {
+        let tx = c.unchecked_transaction()?;
+        let versao = db::dominio_versao(&tx);
+        resposta_com_etag(&tx, &headers, etag_do_dominio(versao, ""), || db::esquema(&tx))
+    })
 }
 
 async fn criar_tipo(State(b): State<Banco>, Json(d): Json<Value>) -> R {
@@ -1019,8 +1065,34 @@ async fn linha(State(b): State<Banco>, Query(q): Query<Vec<(String, String)>>) -
     Ok(Json(json!(ev)))
 }
 
-async fn visoes(State(b): State<Banco>) -> R {
-    Ok(Json(json!(com(&b, db::listar_visoes)?)))
+async fn visoes(State(b): State<Banco>, headers: HeaderMap) -> Result<Response, Erro> {
+    com(&b, |c| {
+        let tx = c.unchecked_transaction()?;
+        let versao = db::dominio_versao(&tx);
+        resposta_com_etag(&tx, &headers, etag_do_dominio(versao, ""), || Ok(json!(db::listar_visoes(&tx)?)))
+    })
+}
+
+async fn contagens_das_visoes(
+    State(b): State<Banco>,
+    headers: HeaderMap,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Result<Response, Erro> {
+    let hoje = q.get("hoje")
+        .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()
+            .filter(|data| data.format("%Y-%m-%d").to_string() == *d && d.len() == 10))
+        .unwrap_or_else(|| chrono::Local::now().date_naive());
+    com(&b, |c| {
+        let tx = c.unchecked_transaction()?;
+        let versao = db::dominio_versao(&tx);
+        let filtros = db::filtros_das_contagens(&tx)?;
+        let etag = if db::contagens_dependem_do_instante(&filtros) {
+            None
+        } else {
+            etag_do_dominio(versao, &format!("-{hoje}"))
+        };
+        resposta_com_etag(&tx, &headers, etag, || Ok(json!(db::contar_visoes(&tx, &filtros, hoje)?)))
+    })
 }
 
 async fn criar_visao(State(b): State<Banco>, Json(d): Json<Value>) -> R {
@@ -2460,6 +2532,33 @@ async fn config_info() -> R {
     Ok(Json(json!({ "caminho": arq, "existe": arq.exists() })))
 }
 
+/// O canal de atualização desta instalação e o catálogo de canais (issue #152). Local: não sincroniza com outros PCs.
+fn resposta_canal(atual: &str) -> Value {
+    json!({ "canal": atual, "canais": crate::atualizacao::canais(), "padrao": crate::atualizacao::CANAL_PADRAO })
+}
+
+async fn canal_atualizacao(State(b): State<Banco>) -> R {
+    let atual = cfg_de(&b).local.canal_atualizacao.clone();
+    Ok(Json(resposta_canal(&atual)))
+}
+
+/// `PATCH /api/atualizacao/canal` com `{ "canal": "rc" }`. Canal fora do catálogo é recusado (a tela só oferece os do catálogo);
+/// os apelidos antigos (`estavel`) valem. Grava só `[local]` do `config.toml`: não vai para o sync P1.
+async fn mudar_canal_atualizacao(State(b): State<Banco>, Json(d): Json<Value>) -> R {
+    let pedido = d.get("canal").and_then(|v| v.as_str()).ok_or_else(|| Erro::Invalido("informe o canal".into()))?;
+    // canal desconhecido é erro (não vira Estável em silêncio); os apelidos antigos (`estavel`) valem
+    let novo = crate::atualizacao::resolver_canal(pedido).ok_or_else(|| Erro::Invalido(format!("canal de atualização desconhecido: {pedido}")))?;
+    let mut cfg = cfg_de(&b);
+    if cfg.local.canal_atualizacao != novo {
+        cfg.local.canal_atualizacao = novo.clone();
+        #[cfg(feature = "rede")]
+        workspace::salvar_em(&b.rede.caminho_config(), &cfg)?;
+        #[cfg(not(feature = "rede"))]
+        workspace::salvar(&cfg)?;
+    }
+    Ok(Json(resposta_canal(&novo)))
+}
+
 async fn preferencias(State(b): State<Banco>) -> R {
     Ok(Json(json!(cfg_de(&b).preferencias)))
 }
@@ -2725,6 +2824,79 @@ mod testes_workspace_novo {
         let instrucoes = std::fs::read_to_string(pasta.join("CLAUDE.md")).unwrap();
         assert!(instrucoes.contains("tipo Workspace, workspace ponty"));
         drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Um `Estado` mínimo em pasta temporária (sem workspace aberto de verdade) para testar rotas de configuração.
+    fn estado_de_config_para_teste(dir: &std::path::Path) -> super::Banco {
+        let caminho = dir.to_string_lossy().to_string();
+        let dev = crate::sync::DeviceLocal::para_teste("teste-canal-atualizacao", crate::sync::identidade::os_normalizado());
+        let conn = crate::db::abrir_com_device(&crate::workspace::banco_da(&caminho), &dev).unwrap();
+        let mut cfg = crate::workspace::Config::default();
+        cfg.workspaces.push(crate::workspace::Workspace { nome: "Principal".into(), caminho: caminho.clone() });
+        cfg.ativa = Some(caminho);
+        let cfg = std::sync::Arc::new(std::sync::RwLock::new(cfg));
+        #[cfg(feature = "rede")]
+        let rede = {
+            let (tx_rede, _) = tokio::sync::broadcast::channel(16);
+            std::sync::Arc::new(crate::rede::gerente::RedeGerente::novo(
+                dir.to_path_buf(),
+                std::sync::Arc::new(crate::rede::chaveiro::ChaveiroMemoria::novo()),
+                cfg.clone(),
+                tx_rede,
+            ))
+        };
+        std::sync::Arc::new(super::Estado {
+            conn: std::sync::Mutex::new(conn),
+            ativar_lock: tokio::sync::Mutex::new(()),
+            outras: std::sync::Mutex::new(Default::default()),
+            cfg,
+            tela: tokio::sync::broadcast::channel(16).0,
+            tela_estado: std::sync::Mutex::new(Default::default()),
+            cofre: super::Cofre::default(),
+            #[cfg(feature = "rede")]
+            rede,
+        })
+    }
+
+    #[tokio::test]
+    async fn canal_de_atualizacao_lista_troca_grava_so_no_local_e_recusa_desconhecido() {
+        let dir = std::env::temp_dir().join(format!("atelier-canal-atualizacao-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let b = estado_de_config_para_teste(&dir);
+        let estado = |r: axum::Json<serde_json::Value>| r.0;
+
+        // padrão: Estável, e o catálogo traz os dois canais com nome e descrição para a tela
+        let r = estado(super::canal_atualizacao(axum::extract::State(b.clone())).await.unwrap());
+        assert_eq!(r["canal"], "release");
+        assert_eq!(r["padrao"], "release");
+        let ids: Vec<_> = r["canais"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect();
+        assert_eq!(ids, ["release", "rc"]);
+        assert_eq!(r["canais"][1]["nome"], "Release Candidate (RC)");
+        assert_eq!(r["canais"][1]["prerelease"], true);
+
+        // trocar para o RC grava em [local] do config.toml da instalação
+        let r = estado(super::mudar_canal_atualizacao(axum::extract::State(b.clone()), axum::Json(serde_json::json!({ "canal": "RC" }))).await.unwrap());
+        assert_eq!(r["canal"], "rc");
+        let arquivo = std::fs::read_to_string(dir.join("config.toml")).unwrap_or_else(|e| panic!("config.toml não gravado em {dir:?}: {e}"));
+        let gravado: crate::workspace::Config = toml::from_str(&arquivo).unwrap();
+        assert_eq!(gravado.local.canal_atualizacao, "rc");
+        let secao_local = arquivo.split("[local]").nth(1).expect("seção [local]");
+        assert!(secao_local.contains("canal_atualizacao = \"rc\""), "{arquivo}");
+        // nunca nas preferências (que sincronizam)
+        assert!(!arquivo.split("[local]").next().unwrap().contains("canal_atualizacao"), "{arquivo}");
+
+        // canal desconhecido é erro e não muda nada; o apelido antigo do Estável volta para release
+        let ruim = super::mudar_canal_atualizacao(axum::extract::State(b.clone()), axum::Json(serde_json::json!({ "canal": "canary" }))).await;
+        assert!(ruim.is_err());
+        let sem = super::mudar_canal_atualizacao(axum::extract::State(b.clone()), axum::Json(serde_json::json!({}))).await;
+        assert!(sem.is_err());
+        assert_eq!(estado(super::canal_atualizacao(axum::extract::State(b.clone())).await.unwrap())["canal"], "rc");
+        let r = estado(super::mudar_canal_atualizacao(axum::extract::State(b.clone()), axum::Json(serde_json::json!({ "canal": "estavel" }))).await.unwrap());
+        assert_eq!(r["canal"], "release");
+        // no Estável o campo nem fica no arquivo
+        assert!(!std::fs::read_to_string(dir.join("config.toml")).unwrap().contains("canal_atualizacao"));
+        drop(b);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3072,6 +3244,139 @@ mod testes_rotas_v2 {
         tcp.read_to_string(&mut resposta).await.unwrap();
         let (cab, corpo) = resposta.split_once("\r\n\r\n").unwrap();
         (cab[9..12].parse().unwrap(), cab.to_lowercase(), serde_json::from_str(corpo).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn contagens_das_visoes_e_etags_refletem_o_dominio() {
+        let dir = std::env::temp_dir().join(format!("atelier-contagens-{}", uuid::Uuid::new_v4()));
+        let caminho = dir.to_string_lossy();
+        let mut cfg = Config::default();
+        cfg.acrescentar("Contagens", &caminho).unwrap();
+        cfg.ativa = Some(caminho.to_string());
+        let db_path = workspace::banco_da(&caminho);
+        let device = crate::sync::DeviceLocal::para_teste("teste-contagens", crate::sync::identidade::os_normalizado());
+        let conn = db::abrir_com_device(&db_path, &device).unwrap();
+        let tipo = db::criar_tipo(&conn, &json!({"nome": "Caso"})).unwrap();
+        let status = db::criar_propriedade(&conn, &json!({
+            "nome": "Situação teste", "especie": "status",
+            "opcoes": [{"nome": "Aberto"}, {"nome": "Feito", "historico": true}]
+        })).unwrap();
+        db::tipo_por_propriedade(&conn, tipo, status, &json!({
+            "opcoes": [{"nome": "Aberto"}, {"nome": "Feito", "historico": true}]
+        })).unwrap();
+        let prazo = db::criar_propriedade(&conn, &json!({"nome": "Prazo teste", "especie": "data"})).unwrap();
+        db::tipo_por_propriedade(&conn, tipo, prazo, &json!({})).unwrap();
+        for (titulo, tipo_id, situacao, dia, lixeira) in [
+            ("Caso ativo", Some(tipo), "Aberto", "2026-12-23", false),
+            ("Caso concluído", Some(tipo), "Feito", "2026-12-22", false),
+            ("Caso na lixeira", Some(tipo), "Aberto", "2026-12-23", true),
+            ("Outro assunto", Some(tipo), "Aberto", "2026-12-01", false),
+            ("Caso avulso", None, "", "", false),
+        ] {
+            let id = db::criar_item(&conn, &json!({"titulo": titulo, "tipo_id": tipo_id, "props": {
+                status.to_string(): situacao, prazo.to_string(): dia
+            }})).unwrap();
+            conn.execute("UPDATE notas SET criado_em = ? WHERE item_id = ?", rusqlite::params![dia, id]).unwrap();
+            let nota = db::anotar(&conn, id, "atividade", "Paulo").unwrap();
+            conn.execute("UPDATE notas SET criado_em = ? WHERE id = ?", rusqlite::params![dia, nota]).unwrap();
+            if lixeira {
+                db::apagar_item(&conn, id, "Paulo").unwrap();
+            }
+        }
+
+        let casos = [
+            (json!({"tipos":[tipo], "texto":"Caso", "esconder_historico":true}),
+                format!("tipos={tipo}&q=Caso"), vec!["Caso ativo"]),
+            (json!({"props":{status.to_string():["Feito"]}, "esconder_historico":true}),
+                format!("p.{status}=Feito"), vec!["Caso concluído"]),
+            (json!({"props":{status.to_string():["Feito"]}, "abertos":true}),
+                format!("p.{status}=Feito"), vec![]),
+            (json!({"sem_tipo":true, "texto":"Caso"}), "sem_tipo=1&q=Caso".into(), vec!["Caso avulso"]),
+            (json!({"tipos":[tipo], "periodo":"hoje"}), format!("tipos={tipo}&de=2026-12-23&ate=2026-12-23"), vec!["Caso ativo"]),
+            (json!({"tipos":[tipo], "periodo":"semana"}), format!("tipos={tipo}&de=2026-12-21&ate=2026-12-27"), vec!["Caso ativo", "Caso concluído"]),
+            (json!({"tipos":[tipo], "periodo":"mes"}), format!("tipos={tipo}&de=2026-12-01&ate=2026-12-31"), vec!["Caso ativo", "Caso concluído", "Outro assunto"]),
+            (json!({"tipos":[tipo], "datas":{prazo.to_string():{"modo":"vencidos"}}}),
+                format!("tipos={tipo}&d.{prazo}=..2026-12-22"), vec!["Caso concluído", "Outro assunto"]),
+            (json!({"tipos":[tipo], "datas":{prazo.to_string():{"modo":"hoje"}}}),
+                format!("tipos={tipo}&d.{prazo}=2026-12-23..2026-12-23"), vec!["Caso ativo"]),
+        ];
+        let visoes: Vec<_> = casos.into_iter().enumerate().map(|(i, (filtro, query, titulos))| {
+            let id = db::criar_visao(&conn, &json!({"nome":format!("Visão {i}"), "filtro":filtro})).unwrap();
+            (id, query, titulos)
+        }).collect();
+        let linha = db::criar_visao(&conn, &json!({"nome":"Linha", "layout":"linha"})).unwrap();
+        let versao = db::dominio_versao(&conn);
+        let cfg = Arc::new(std::sync::RwLock::new(cfg));
+        let tela = tokio::sync::broadcast::channel(16).0;
+        let rede = Arc::new(crate::rede::gerente::RedeGerente::novo(
+            dir.clone(), Arc::new(crate::rede::chaveiro::ChaveiroMemoria::novo()), cfg.clone(), tokio::sync::broadcast::channel(16).0,
+        ));
+        let router = rotas(Estado::com_rede_para_teste(conn, cfg, tela, rede));
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let servidor = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+
+        let contagens = "/api/visoes/contagens?hoje=2026-12-23";
+        let (http, _, corpo) = pedir(addr, "GET", contagens, "", Value::Null).await;
+        assert_eq!(http, 200, "{corpo}");
+        assert!(corpo.get(linha.to_string()).is_none());
+        for (id, query, titulos) in visoes {
+            let (http, _, lista) = pedir(addr, "GET", &format!("/api/itens?{query}"), "", Value::Null).await;
+            assert_eq!(http, 200, "{lista}");
+            let esperados = lista.as_array().unwrap().iter()
+                .filter(|item| titulos.contains(&item["titulo"].as_str().unwrap())).count();
+            assert_eq!(esperados, titulos.len(), "{query}");
+            assert_eq!(corpo[id.to_string()], esperados, "{query}");
+        }
+
+        let escritora = db::abrir_conexao(&db_path).unwrap();
+        crate::conversa::banco::criar(&escritora, None, "claude", None, "Teste", &json!({})).unwrap();
+        assert_eq!(db::dominio_versao(&escritora), versao);
+        let rotas = [("/api/esquema", ""), ("/api/visoes", ""), (contagens, "-2026-12-23")];
+        for (rota, sufixo) in rotas {
+            let etag = format!(r#""d{versao}{sufixo}""#);
+            let (http, cab, _) = pedir(addr, "GET", rota, "Origin: http://localhost:1420\r\n", Value::Null).await;
+            assert_eq!(http, 200);
+            assert!(cab.contains(&format!("etag: {etag}\r\n")));
+            assert!(cab.contains("access-control-expose-headers: etag"));
+            let (http, cab, corpo) = pedir(addr, "GET", rota, &format!("If-None-Match: W/{etag}\r\n"), Value::Null).await;
+            assert_eq!(http, 304);
+            assert!(cab.contains(&format!("etag: {etag}\r\n")));
+            assert_eq!(corpo, Value::Null);
+        }
+        let (http, cab, _) = pedir(addr, "GET", "/api/visoes/contagens?hoje=2026-12-24",
+            &format!("If-None-Match: \"d{versao}-2026-12-23\"\r\n"), Value::Null).await;
+        assert_eq!(http, 200);
+        assert!(cab.contains(&format!("etag: \"d{versao}-2026-12-24\"\r\n")));
+
+        db::criar_item(&escritora, &json!({"titulo":"Caso novo"})).unwrap();
+        let nova = db::dominio_versao(&escritora);
+        assert!(nova > versao);
+        for (rota, sufixo) in rotas {
+            let headers = format!("If-None-Match: \"d{versao}{sufixo}\"\r\n");
+            let (http, cab, _) = pedir(addr, "GET", rota, &headers, Value::Null).await;
+            assert_eq!(http, 200);
+            assert!(cab.contains(&format!("etag: \"d{nova}{sufixo}\"\r\n")));
+        }
+        let (http, cab, _) = pedir(addr, "OPTIONS", contagens,
+            "Origin: http://localhost:1420\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: if-none-match\r\n",
+            Value::Null).await;
+        assert_eq!(http, 200);
+        assert!(cab.lines().any(|l| l.starts_with("access-control-allow-headers:") && l.contains("if-none-match")));
+
+        let recentes = db::criar_visao(&escritora, &json!({"nome":"Recentes", "filtro":{"recentes_dias":1}})).unwrap();
+        let consulta = db::criar_visao(&escritora, &json!({"nome":"Consulta", "filtro":{
+            "sql":"SELECT codigo FROM documentos WHERE titulo = 'Caso novo'"
+        }})).unwrap();
+        let (http, cab, corpo) = pedir(addr, "GET", contagens, &format!("If-None-Match: \"d{nova}-2026-12-23\"\r\n"), Value::Null).await;
+        assert_eq!(http, 200, "{corpo}");
+        assert!(!cab.lines().any(|l| l.starts_with("etag:")));
+        assert_eq!(corpo[recentes.to_string()], 5);
+        assert_eq!(corpo[consulta.to_string()], 1);
+        servidor.abort();
+        let _ = servidor.await;
+        drop(escritora);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

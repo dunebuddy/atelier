@@ -6,8 +6,6 @@ import { abrirJanelaDoWorkspace } from "../janela";
 import { api, Workspaces, Esquema, Item, Visao } from "../api";
 import { falhou, guardar, ler, mostrar, Rota } from "../ui";
 import { useSinal } from "./chat/estado";
-import { datasDo } from "../visao";
-import { visivelNaVisao } from "./Visao";
 import { ouvirDados, type OuvinteDeDados } from "../dados";
 import { Popover, usePopover } from "./Popover";
 import { ArvoreVisao } from "./Arvore";
@@ -68,33 +66,19 @@ export function Sidebar({
   // contagem ao lado de cada visão (menos a linha do tempo); relê a cada 30 s, ao voltar para a janela e quando o
   // banco muda (`atelier:dados`, no máximo a cada ~1,5 s, nunca escondida e sem empilhar rodadas). A dependência é a
   // assinatura das visões, não o objeto: `esquema` e `visoes` chegam em sequência e não podem disparar 2–3 rodadas.
-  const esquemaRef = useRef(esquema);
-  esquemaRef.current = esquema;
-  const visoesRef = useRef(visoes);
-  visoesRef.current = visoes;
   const assinaturaVisoes = visoes.map((v) => `${v.id}:${v.layout ?? ""}:${JSON.stringify(v.filtro ?? {})}`).join("|");
   const contador = useRef<OuvinteDeDados | null>(null);
   useEffect(() => {
-    const contar = () => Promise.all(visoesRef.current.map(async (v) => {
-      if (v.layout === "linha") return null;
-      const datas = v.filtro?.periodo ? datasDo(v.filtro.periodo) : null;
-      try {
-        const l = await api.itensDaVisao(v.filtro ?? {}, datas);
-        return [v.id, l.filter((i) => visivelNaVisao(esquemaRef.current, v.filtro ?? {}, i)).length] as const;
-      } catch {
-        return null;
-      }
-    })).then((rs) => setContagens((c) => {
-      let n = c;
-      for (const r of rs) if (r && n[r[0]] !== r[1]) n = { ...n, [r[0]]: r[1] };
-      return n;
-    }));
+    let ativo = true;
+    const contar = () => api.contagensDasVisoes().then((novas) => {
+      if (ativo) setContagens(novas);
+    });
     const o = ouvirDados(contar);
     contador.current = o;
     o.pedir(true);
     // escondido (minimizado, na bandeja) não conta; ao voltar, o focus conta de novo
     const t = window.setInterval(() => { if (!document.hidden) o.pedir(false); }, 30000);
-    return () => { window.clearInterval(t); o.parar(); contador.current = null; };
+    return () => { ativo = false; window.clearInterval(t); o.parar(); contador.current = null; };
   }, [assinaturaVisoes]);
   // o esquema mudou (propriedade, opção...): conta de novo, mas sem furar o intervalo mínimo
   const primeiroEsquema = useRef(true);

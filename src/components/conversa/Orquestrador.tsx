@@ -10,7 +10,7 @@ import { apiConversa, type SituacaoAgente } from "./Conversa";
 import { CAPACIDADES, FAZ, PROVEDORES, type CapacidadeId, type ModeloOrq, type ProvedorId, type ProvedorOrq } from "./modelosOrquestrador";
 import "./orquestrador.css";
 
-type PrefsOrq = { escolhe: string; liberados: string[]; vetados: string[]; diretivas: Record<string, string>; ligado: boolean; juntas?: number; juntas_global?: number; guarda_comandos?: boolean };
+type PrefsOrq = { escolhe: string; liberados: string[]; vetados: string[]; diretivas: Record<string, string>; ligado: boolean; juntas?: number; juntas_global?: number; guarda_comandos?: boolean; paralelizacao?: string };
 const chaveDe = (p: ProvedorId, m: string) => `${p}/${m}`;
 /** os que vêm marcados de fábrica no Mix & match */
 const DE_FABRICA = PROVEDORES.flatMap((p) => p.modelos.filter((m) => !m.desligado).map((m) => chaveDe(p.id, m.id)));
@@ -167,6 +167,26 @@ export function SecaoOrquestrador({ prefs, mudar: mudarPrefs }: { prefs: Prefere
               if (n !== (p.juntas_global ?? 6)) mudar({ juntas_global: n });
             }}
           />
+        </LinhaConfig>
+
+        <LinhaConfig
+          rotulo="Paralelização"
+          descricao={
+            (p.paralelizacao ?? "agressivo") === "normal"
+              ? "Normal: paraleliza leituras, revisões e pastas já separadas; evita criar worktrees extras."
+              : "Agressivo: abre worktrees git isolados para tarefas independentes no mesmo repo e enche as vagas simultâneas."
+          }
+          alvo="Paralelização"
+        >
+          <select
+            className="campo"
+            aria-label="Paralelização"
+            value={(p.paralelizacao ?? "agressivo") === "normal" ? "normal" : "agressivo"}
+            onChange={(e) => mudar({ paralelizacao: e.target.value })}
+          >
+            <option value="agressivo">Agressivo</option>
+            <option value="normal">Normal</option>
+          </select>
         </LinhaConfig>
 
         <LinhaConfig

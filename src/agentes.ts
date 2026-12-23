@@ -10,6 +10,8 @@ const estados = new Map<number, EstadoAgente>();
 const desde = new Map<number, number>();
 /** já atendidas: a pessoa foi até o agente; saem da fila até ele mudar de estado de novo */
 const atendidas = new Set<number>();
+/** marcadas como não lidas à mão enquanto ainda estão à vista: o auto-visto não as limpa até a pessoa sair de perto */
+const naoLidasAteSair = new Set<number>();
 
 /** o último estado que virou notificação, por sessão (o mesmo aviso repetido não vira outro toast) */
 const avisado = new Map<number, EstadoAgente>();
@@ -25,6 +27,8 @@ export function marcarAgente(sessao: number, estado: EstadoAgente) {
   if (avisado.has(sessao) && avisado.get(sessao) !== estado) avisado.delete(sessao);
   // o mesmo estado de novo: só importa se já tinha sido atendido (o agente pediu de novo: volta para a fila)
   if (estados.get(sessao) === estado && !atendidas.has(sessao)) return;
+  // mudou de estado de verdade: a marca manual de "não lida" acabou (voltou a trabalhar e terminou de novo, por exemplo)
+  if (estados.get(sessao) !== estado) naoLidasAteSair.delete(sessao);
   estados.set(sessao, estado);
   desde.set(sessao, Date.now());
   atendidas.delete(sessao);
@@ -39,10 +43,11 @@ export function filaDeEspera(): { sessao: number; estado: EstadoAgente; desde: n
     .sort((a, b) => a.desde - b.desde);
 }
 
-/** A pessoa foi até estes agentes: saem da fila (o "terminou" vira "parado"; o "esperando" continua, mas atendido). */
-export function atender(sessoes: number[]) {
+function atenderSessoes(sessoes: number[], respeitarManuais: boolean) {
   let mudou = false;
   for (const s of sessoes) {
+    if (respeitarManuais && naoLidasAteSair.has(s)) continue;
+    naoLidasAteSair.delete(s);
     avisado.delete(s);
     const e = estados.get(s);
     if (e === "terminou") { estados.set(s, "parado"); mudou = true; }
@@ -51,12 +56,43 @@ export function atender(sessoes: number[]) {
   if (mudou) window.dispatchEvent(new Event("atelier:agentes"));
 }
 
+/** A pessoa foi até estes agentes de propósito (clique): saem da fila, inclusive os marcados como não lidos à mão. */
+export function atender(sessoes: number[]) { atenderSessoes(sessoes, false); }
+
+/** O app viu estes agentes à vista (foco, troca de aba): igual a `atender`, mas não limpa o que a pessoa acabou de marcar como não lido. */
+export function atenderAutomatico(sessoes: number[]) { atenderSessoes(sessoes, true); }
+
+/** "Marcar como não lida": volta para a fila da barra de status, mesmo estando à vista. Não rebaixa quem trabalha ou espera. */
+export function marcarNaoLida(sessao: number) {
+  const e = estados.get(sessao);
+  if (e === "trabalhando" || e === "esperando") return;
+  estados.set(sessao, "terminou");
+  desde.set(sessao, Date.now());
+  atendidas.delete(sessao);
+  avisado.delete(sessao);
+  naoLidasAteSair.add(sessao);
+  window.dispatchEvent(new Event("atelier:agentes"));
+}
+
+export function desmarcarNaoLida(sessao: number) {
+  naoLidasAteSair.delete(sessao);
+  atender([sessao]);
+}
+
+export const ehNaoLida = (sessao: number): boolean => estados.get(sessao) === "terminou" && !atendidas.has(sessao);
+
+/** Quem não está mais à vista deixa de ser protegido: ao voltar, o auto-visto a marca como lida. */
+export function atualizarVisibilidade(estaAVista: (sessao: number) => boolean) {
+  for (const s of [...naoLidasAteSair]) if (!estaAVista(s)) naoLidasAteSair.delete(s);
+}
+
 /** O terminal da sessão acabou (o processo saiu): esquece tudo dela, para um "trabalhando" não ficar preso. */
 export function esquecerAgente(sessao: number) {
   const mudou = estados.delete(sessao) || pendencias.delete(sessao);
   desde.delete(sessao);
   atendidas.delete(sessao);
   avisado.delete(sessao);
+  naoLidasAteSair.delete(sessao);
   if (mudou) window.dispatchEvent(new Event("atelier:agentes"));
 }
 
@@ -108,7 +144,7 @@ export function estadoDe(sessoes: number[]): EstadoAgente | null {
 export function verSessoes(sessoes: number[]) {
   let mudou = false;
   for (const s of sessoes) {
-    if (estados.get(s) === "terminou") {
+    if (estados.get(s) === "terminou" && !naoLidasAteSair.has(s)) {
       estados.set(s, "parado");
       mudou = true;
     }

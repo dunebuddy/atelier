@@ -60,8 +60,16 @@ function aoEventoRede(e: Event): void {
   if (ev.acao && ev.acao !== "rede") return;
 
   const nome = ev.evento ?? "";
-  // Streaming efêmero de conversa não altera o estado global do Warp
-  if (nome === "conversa_streaming") return;
+  // Streaming efêmero de conversa e eventos de sessão do Portal de Tela não alteram o estado global do Warp
+  if (
+    nome === "conversa_streaming" ||
+    nome === "tela_sessao_aberta" ||
+    nome === "tela_modo_mudou" ||
+    nome === "tela_sessao_encerrada" ||
+    nome === "tela_config_mudou"
+  ) {
+    return;
+  }
 
   // Progresso de chunk em alta frequência: nunca martela `/api/rede/estado`
   if (nome === "arquivo_progresso") {

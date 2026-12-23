@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, ExternalLink, Pause, Play, Send, Settings } from "lucide-react";
+import { AlertTriangle, ExternalLink, Monitor, Pause, Play, Send, Settings } from "lucide-react";
 import {
   api,
   formatarBytes,
@@ -15,7 +15,7 @@ import {
   obterEstadoRede,
   obterSnapshotEstadoRede,
 } from "../redeEstadoCompartilhado";
-import { avisar, falhou, mostrar } from "../ui";
+import { abrir, avisar, falhou, mostrar } from "../ui";
 import { dataHora } from "../visao";
 import { Popover, usePopover } from "./Popover";
 import "../redeEstilos.css";
@@ -541,12 +541,26 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
             {outrosAtivos.length > 0 ? (
               outrosAtivos.map((d) => {
                 const rota = rotuloRota(d.rota);
+                const podeVerTela = !pausada && !motorParado && d.papel === "par" && d.online;
                 return (
                   <div key={d.device_id} className="bs-rede-par">
                     <span className={`rede-ponto${d.online ? " online" : ""}`} />
                     <span className="bs-rede-par-nome" title={d.nome}>
                       {d.nome}
                     </span>
+                    {podeVerTela && (
+                      <button
+                        type="button"
+                        className="bs-rede-ver-tela"
+                        onClick={() => {
+                          pop.fechar();
+                          abrir({ v: "tela", peer: d.device_id, nome: d.nome }, true, true);
+                        }}
+                        title={`Abrir tela remota de ${d.nome} ao lado`}
+                      >
+                        <Monitor size={11} /> Ver tela
+                      </button>
+                    )}
                     <span className={`selo ${d.online ? (rota === "Tailscale" ? "cor-purple" : "cor-blue") : "cor-gray"}`}>
                       {d.online ? (rota || "online") : "offline"}
                     </span>

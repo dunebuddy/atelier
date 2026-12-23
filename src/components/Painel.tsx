@@ -1,8 +1,9 @@
 import { lazy, memo, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { Braces, ExternalLink, Globe, MessageSquare, MessagesSquare, Undo2,
+import { Braces, ExternalLink, Globe, MessageSquare, MessagesSquare, Monitor, Undo2,
 } from "lucide-react";
 import { destacarEmJanela, devolverAba, ROTA_SOLTA } from "./JanelaSolta";
+import { PortalTela } from "./PortalTela";
 import { Site } from "./Site";
 import { TelaCofre } from "./Cofre";
 import { createPortal } from "react-dom";
@@ -113,6 +114,7 @@ function IconeJanela({ j }: { j: Janela }) {
   if (r.v === "conversa") return <IconeConversa id={r.id} />;
   if (r.v === "chat") return <MessagesSquare size={13} />;
   if (r.v === "dados") return <Braces size={13} />;
+  if (r.v === "tela") return <Monitor size={13} />;
   return <span className="j-emoji">{j.icone ?? "·"}</span>;
 }
 
@@ -776,6 +778,7 @@ const Conteudo = memo(function Conteudo({ j, ctx, visivel, mudar }: { j: Janela;
     else if (r.v === "pastas") rotular({ titulo: r.titulo ?? r.raiz.split(/[\\/]/).filter(Boolean).pop() ?? "pastas", tipo_id: null });
     else if (r.v === "site") rotular({ titulo: r.titulo ?? hostDe(r.url), tipo_id: null });
     else if (r.v === "dados") rotular({ titulo: r.titulo, tipo_id: null });
+    else if (r.v === "tela") rotular({ titulo: `Tela · ${r.nome}`, tipo_id: null });
     else if (r.v === "arquivos") rotular({ titulo: r.titulo ?? r.raiz.split(/[\\/]/).filter(Boolean).pop() ?? "arquivos", tipo_id: null });
   }, [JSON.stringify(r), visao?.nome, visao?.icone, tipoDaLista?.nome, tipoConfig?.nome]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -899,6 +902,16 @@ const Conteudo = memo(function Conteudo({ j, ctx, visivel, mudar }: { j: Janela;
       );
     case "arquivos":
       return <Explorador key={r.raiz + (r.arquivo ?? "")} raiz={r.raiz} arquivo={r.arquivo} titulo={r.titulo} />;
+    case "tela":
+      return (
+        <PortalTela
+          key={r.peer}
+          peerDeviceId={r.peer}
+          peerNome={r.nome}
+          visivel={visivel}
+          onFechar={() => mudar((s) => P.fechar(s, j.id))}
+        />
+      );
     default:
       return null;
   }

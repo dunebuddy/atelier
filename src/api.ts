@@ -19,6 +19,10 @@ export const urlDaImagem = (caminho: string, lado?: number) => `${BASE}/imagem?c
 /** Áudio ou vídeo do computador, para os tocadores da conversa (aceita `Range`). */
 export const urlDaMidia = (caminho: string) => `${BASE}/midia?caminho=${encodeURIComponent(caminho)}`;
 
+/** Endereço do WebSocket local do Portal Remoto de Tela (#150), autenticado pelo `ws_token` efêmero de uso único. */
+export const urlWsTela = (sessaoId: string, wsToken: string) =>
+  `${BASE.replace(/^http/, "ws")}/rede/tela/ws/${encodeURIComponent(sessaoId)}?token=${encodeURIComponent(wsToken)}`;
+
 /** De um endereço escrito num texto (markdown ou `file://`), o caminho no computador. `null`: é da internet, ou relativo. */
 export function caminhoLocal(endereco: string): string | null {
   let c = endereco.replace(/^file:\/\/(localhost(?=\/))?/i, "");
@@ -738,6 +742,20 @@ export const api = {
     }),
   redeArbitrarFork: (dados: { codigo_semente: string; dispositivo_revogado_pub_hex?: string | null; justificativa: string }) =>
     reqRedeMutante<{ ok: boolean }>("POST", "/rede/arbitrar-fork", dados),
+
+  // Portal Remoto de Tela (#150) — todas as rotas exigem `x-atelier-rede-token` (inclusive GET)
+  redeTelaConfig: () => reqRedeMutante<EstadoPortalTelaUi>("GET", "/rede/tela/config"),
+  redeTelaSalvarConfig: (cfg: ConfigTelaRemota) => reqRedeMutante<EstadoPortalTelaUi>("POST", "/rede/tela/config", cfg),
+  redeTelaSessoes: () => reqRedeMutante<RespostaSessoesTela>("GET", "/rede/tela/sessoes"),
+  redeTelaDesconectar: (sessaoId?: string) =>
+    reqRedeMutante<{ ok: boolean; derrubadas: number }>(
+      "POST",
+      "/rede/tela/desconectar",
+      sessaoId ? { sessao_id: sessaoId } : {},
+    ),
+  redeTelaPilulaBounds: (bounds: ReqPilulaBoundsTela) =>
+    reqRedeMutante<RespostaPilulaBoundsTela>("POST", "/rede/tela/pilula_bounds", bounds),
+  redeTelaAbrir: (req: ReqAbrirTela) => reqRedeMutante<RespostaAbrirTela>("POST", "/rede/tela/abrir", req),
 };
 
 export type Layout = "tabela" | "lista" | "kanban" | "linha";
@@ -1322,7 +1340,104 @@ export interface EventoRedeTela {
   tamanho_bytes?: number;
   progresso_pct?: number;
   direcao?: "down" | "up";
+  peer_nome?: string;
+  peer_device_id?: string;
+  modo?: ModoTela;
 }
+
+// ---------- Portal Remoto de Tela (#150) ----------
+
+export type ModoTela = "somente_ver" | "controlar";
+
+export interface InfoMonitorTela {
+  id: string;
+  nome: string;
+  x: number;
+  y: number;
+  largura: number;
+  altura: number;
+  primario: boolean;
+}
+
+export interface ConfigTelaRemota {
+  habilitada: boolean;
+  permitir_controle: boolean;
+  companions_permitidos: string[];
+}
+
+export interface EstadoPortalTelaUi extends ConfigTelaRemota {
+  /** `null` = arquivo íntegro (ou ausente). `"selo_invalido" | "chaveiro_indisponivel" | "arquivo_corrompido"` = caiu fechado por segurança. */
+  aviso: string | null;
+  controle_remoto_bloqueado: boolean;
+}
+
+export interface InfoSessaoTela {
+  sessao_id: string;
+  peer_nome: string;
+  peer_device_id: string;
+  papel: PapelDispositivo | string;
+  modo: ModoTela;
+  monitor_ativo: string;
+  iniciada_em: string;
+  entradas_descartadas: number;
+  entradas_bloqueadas_pilula: number;
+}
+
+export interface RespostaSessoesTela {
+  sessoes: InfoSessaoTela[];
+  clientes: string[];
+}
+
+export type ReqPilulaBoundsTela =
+  | { limpar: true }
+  | { limpar?: false; x0: number; y0: number; x1: number; y1: number; monitor_id?: string | null };
+
+export interface RespostaPilulaBoundsTela {
+  ok: boolean;
+  area: {
+    x0: number;
+    y0: number;
+    x1: number;
+    y1: number;
+    monitor_id: string | null;
+  } | null;
+}
+
+export interface ReqAbrirTela {
+  device_id: string;
+  monitor_id?: string | null;
+  largura_max?: number | null;
+  fps_max?: number | null;
+  endereco?: string | null;
+}
+
+export interface RespostaAbrirTela {
+  sessao_id: string;
+  ws_token: string;
+  largura: number;
+  altura: number;
+  monitores: InfoMonitorTela[];
+  monitor_ativo: string;
+  modo: ModoTela;
+  peer_device_id: string;
+  peer_nome: string;
+}
+
+export type ComandoWsTela =
+  | { tipo: "elevar" }
+  | { tipo: "rebaixar" }
+  | { tipo: "trocar_monitor"; monitor_id: string }
+  | { tipo: "mouse_move"; x: number; y: number }
+  | { tipo: "mouse_botao"; botao: number; pressionado: boolean; x: number; y: number }
+  | { tipo: "roda"; dx: number; dy: number }
+  | { tipo: "tecla"; codigo: string; pressionado: boolean; mods?: number }
+  | { tipo: "colar"; texto: string }
+  | { tipo: "fechar" };
+
+export type EventoWsTela =
+  | { tipo: "estado"; modo: ModoTela; motivo: string | null; monitor_ativo: string }
+  | { tipo: "erro"; codigo: string; mensagem: string }
+  | { tipo: "encerrada"; motivo: string };
 
 // ---------- ajudantes do esquema ----------
 

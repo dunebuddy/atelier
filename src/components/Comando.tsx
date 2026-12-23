@@ -75,6 +75,7 @@ function descreverRota(r: Rota): string {
     case "site": return `site ${r.url}`;
     case "conversa": return `conversa ${r.id}`;
     case "chat": return "Swarm";
+    case "tela": return `tela remota de ${r.nome}`;
     default: return r.v;
   }
 }

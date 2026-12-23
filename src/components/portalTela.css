@@ -1,0 +1,385 @@
+/* Visor Canvas 2D do Portal Remoto de Tela (#150) e pílula de transparência no hospedeiro.
+   Usa variáveis CSS do tema (src/styles.css) para funcionar em todos os temas. */
+
+.pt-raiz {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-fundo);
+  color: var(--texto);
+  position: relative;
+}
+
+.pt-barra {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--borda);
+  background: var(--bg-elev);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.pt-ident {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.pt-peer {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 220px;
+}
+
+.pt-ponto {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.pt-ponto.ver {
+  background: var(--t-blue, #3b82f6);
+}
+
+.pt-ponto.controlar {
+  background: var(--t-orange, #f59e0b);
+  box-shadow: 0 0 0 3px var(--c-yellow, rgba(245, 158, 11, 0.25));
+}
+
+.pt-ponto.conectando {
+  background: var(--t-yellow, #eab308);
+}
+
+.pt-ponto.off {
+  background: var(--texto-3);
+}
+
+.pt-select-monitor {
+  background: var(--bg-fundo);
+  color: var(--texto);
+  border: 1px solid var(--borda-forte);
+  border-radius: 7px;
+  padding: 4px 8px;
+  font-size: 12px;
+  max-width: 220px;
+}
+
+.pt-controles {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.pt-btn-modo {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.pt-btn-modo:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.pt-btn-modo.ver {
+  background: var(--c-blue);
+  border-color: var(--b-blue);
+  color: var(--t-blue);
+}
+
+.pt-btn-modo.ver:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+.pt-btn-modo.controlar {
+  background: var(--c-red);
+  border-color: var(--b-red);
+  color: var(--t-red);
+}
+
+.pt-btn-modo.controlar:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+.pt-btn-acao {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  padding: 5px 10px;
+}
+
+.pt-btn-acao.ativo {
+  border-color: var(--acento);
+  color: var(--acento);
+}
+
+.pt-dica-teclado {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--texto-2);
+  padding: 3px 8px;
+  border-radius: 7px;
+  background: var(--bg-fundo);
+  border: 1px solid var(--borda);
+  white-space: nowrap;
+}
+
+.pt-dica-teclado kbd {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--codigo);
+  border: 1px solid var(--borda-forte);
+  color: var(--texto);
+}
+
+.pt-btn-encerrar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  padding: 5px 11px;
+  margin-left: auto;
+}
+
+.pt-faixa-aviso {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--c-yellow);
+  border-bottom: 1px solid var(--b-yellow);
+  color: var(--t-yellow);
+  font-size: 12.5px;
+  flex-shrink: 0;
+}
+
+.pt-faixa-aviso span {
+  flex: 1;
+}
+
+.pt-colar-painel {
+  position: absolute;
+  top: 46px;
+  left: 12px;
+  right: 12px;
+  max-width: 480px;
+  z-index: 20;
+  background: var(--bg-elev);
+  border: 1px solid var(--borda-forte);
+  border-radius: 12px;
+  padding: 12px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pt-colar-cab {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.pt-colar-meta {
+  font-size: 11.5px;
+  color: var(--texto-2);
+}
+
+.pt-colar-textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 76px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--borda-forte);
+  background: var(--bg-fundo);
+  color: var(--texto);
+  font-family: inherit;
+  font-size: 13px;
+  box-sizing: border-box;
+}
+
+.pt-colar-acoes {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.pt-palco {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #0d1016;
+  overflow: hidden;
+  outline: none;
+  position: relative;
+}
+
+.pt-palco.teclado-ativo {
+  box-shadow: inset 0 0 0 2px var(--b-red, rgba(239, 68, 68, 0.7));
+}
+
+.pt-canvas {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  user-select: none;
+  cursor: default;
+}
+
+.pt-canvas.controlar {
+  cursor: crosshair;
+}
+
+.pt-estado {
+  max-width: 440px;
+  padding: 24px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  color: var(--texto);
+  background: var(--bg-elev);
+  border: 1px solid var(--borda-forte);
+  border-radius: 14px;
+  margin: 16px;
+}
+
+.pt-estado-icone-alerta {
+  color: var(--t-yellow);
+}
+
+.pt-estado-msg {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--texto-2);
+}
+
+.pt-estado-acoes {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+/* ---------- Pílula de transparência no hospedeiro ---------- */
+
+.pilula-tela-remota {
+  position: fixed;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 99999;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px 6px 13px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 600;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  border: 1.5px solid transparent;
+  backdrop-filter: blur(8px);
+  max-width: calc(100vw - 24px);
+}
+
+.pilula-tela-remota.ver {
+  background: rgba(30, 64, 175, 0.94);
+  border-color: rgba(147, 197, 253, 0.75);
+  color: #eff6ff;
+}
+
+.pilula-tela-remota.controlar {
+  background: rgba(185, 28, 28, 0.95);
+  border-color: rgba(253, 186, 116, 0.9);
+  color: #fff7ed;
+}
+
+.pilula-tela-texto {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pilula-tela-desconectar {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.4);
+  background: rgba(0, 0, 0, 0.22);
+  color: #ffffff;
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.pilula-tela-desconectar:hover:not(:disabled) {
+  background: rgba(0, 0, 0, 0.38);
+}
+
+.pilula-tela-desconectar:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+/* ---------- Botão discreto "Ver tela" no popover do IndicadorRede ---------- */
+
+.bs-rede-ver-tela {
+  appearance: none;
+  border: 1px solid var(--borda-forte);
+  background: var(--bg-fundo);
+  color: var(--texto-2);
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.bs-rede-ver-tela:hover {
+  color: var(--texto);
+  border-color: var(--acento);
+  background: var(--bg-elev);
+}

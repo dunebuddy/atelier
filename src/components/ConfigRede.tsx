@@ -14,6 +14,7 @@ import {
   KeyRound,
   Laptop,
   Link2,
+  Monitor,
   Network,
   Package,
   Pause,
@@ -54,8 +55,9 @@ import {
   obterSnapshotEstadoRede,
   publicarEstadoRede,
 } from "../redeEstadoCompartilhado";
-import { avisar, falhou } from "../ui";
+import { abrir, avisar, falhou } from "../ui";
 import { Interruptor } from "./Automacao";
+import { ConfigTelaRemota } from "./ConfigTelaRemota";
 import "../redeEstilos.css";
 
 function dataUriSvgSeguro(svg: string): string {
@@ -2374,6 +2376,11 @@ export function SecaoRede({
             </p>
           </div>
 
+          <ConfigTelaRemota
+            dispositivos={estado.dispositivos}
+            controleRemotoBloqueado={estado.controle_remoto_bloqueado}
+          />
+
           {/* Dispositivos do Warp */}
           <h4>Dispositivos do Warp ({dispositivosOrdenados.length})</h4>
           <div className="rede-dispositivos">
@@ -2382,6 +2389,13 @@ export function SecaoRede({
               const statusInfo = infoStatusDispositivo(d.status);
               const podeRevogar = localEhAdmin && !ehLocal && (d.status === "ativo" || d.status === "suspenso");
               const podeEditarWorkspaces = localEhAdmin && d.papel === "companion" && d.status === "ativo";
+              const podeVerTela =
+                !ehLocal &&
+                d.papel === "par" &&
+                d.status === "ativo" &&
+                d.online &&
+                estado.estado === "ativa" &&
+                estado.runtime_ativo !== false;
               return (
                 <div
                   key={d.device_id}
@@ -2499,6 +2513,16 @@ export function SecaoRede({
                       </div>
                     )}
                   </div>
+                  {podeVerTela && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => abrir({ v: "tela", peer: d.device_id, nome: d.nome }, true, true)}
+                      title={`Abrir tela remota de ${d.nome}`}
+                    >
+                      <Monitor size={14} /> Ver tela
+                    </button>
+                  )}
                   {podeEditarWorkspaces && (
                     <button
                       type="button"

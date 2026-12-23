@@ -14,7 +14,7 @@ export function pontoDoArraste(p: { x: number; y: number }) {
 /** O que vem arrastado de um navegador pode ser um endereço no lugar do arquivo. */
 const local = (c: string) => /^(\/|\\\\|[a-z]:[\\/])/i.test(c);
 
-/** A foto de fora vai com o conteúdo, como a colada: o atelier só faz miniatura do que está na bancada. A que o app
+/** A foto de fora vai com o conteúdo, como a colada: o atelier só faz miniatura do que está no workspace. A que o app
  *  não lê (grande demais) e o resto vão pelo caminho, como no clipe. */
 async function ler(caminhos: string[]): Promise<Colado> {
   const { invoke } = await import("@tauri-apps/api/core");
@@ -55,7 +55,7 @@ export function useSoltarArquivos(dentro: React.RefObject<HTMLElement | null>, a
           if (p.type === "leave") { destacar(false); return; }
           if (p.type === "enter") comArquivo = p.paths.some(local);
           const { x, y } = pontoDoArraste(p.position);
-          // escondida (outra aba, outro workspace) ela nunca está embaixo do ponteiro
+          // escondida (outra aba, outra bancada) ela nunca está embaixo do ponteiro
           const aqui = alvo.contains(document.elementFromPoint(x, y));
           if (p.type !== "drop") { destacar(aqui && comArquivo); return; }
           destacar(false);

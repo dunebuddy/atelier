@@ -34,7 +34,7 @@ export function SecaoEspaco({
 
       <BlocoConfig
         titulo="Painel padrão"
-        descricao="Define quais painéis, abas e modos (Abas, Tile, Fita) abrem num workspace novo."
+        descricao="Define quais painéis, abas e modos (Abas, Tile, Fita) abrem numa bancada nova."
         alvo="Painel padrão"
       >
         <div className="cfg-embutido">
@@ -48,7 +48,7 @@ export function SecaoEspaco({
         alvo="Editor de arquivos"
       >
         <h4 style={{ marginTop: 0 }}>Salvar automaticamente</h4>
-        <div className="inicio-bancada">
+        <div className="inicio-workspace">
           {([
             ["desligado", "Desligado", "Você salva com Ctrl+S ou no botão Salvar."],
             ["atraso", "Depois de uma pausa", "Salva sozinho quando você para de digitar."],
@@ -87,7 +87,7 @@ export function SecaoEspaco({
 
       <BlocoConfig
         titulo="Automação"
-        descricao="Rotinas que o atelier pode executar sozinho: backups, captura global, lixeira e arquivamento de workspaces."
+        descricao="Rotinas que o atelier pode executar sozinho: backups, captura global, lixeira e arquivamento de bancadas."
         alvo="Automação"
       >
         <div className="cfg-embutido">

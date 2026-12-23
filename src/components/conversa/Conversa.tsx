@@ -1,4 +1,4 @@
-// A conversa com os agentes (Claude Code, Codex, Antigravity) pelo ACP. Mora numa aba do painel, no workspace do
+// A conversa com os agentes (Claude Code, Codex, Antigravity) pelo ACP. Mora numa aba do painel, na bancada do
 // documento. Três colunas, pensadas para metade da tela: conversas da árvore à esquerda (escondível), o papo no
 // meio (da borda esquerda à direita) e, com espaço, tarefas e arquivos mudados à direita. O núcleo (core/src/conversa)
 // é dono do processo do agente e dos eventos; a tela só desenha e manda pedidos pelo WebSocket.
@@ -23,7 +23,7 @@ import { verImagem, type ImagemVista } from "../VerImagem";
 import { McpLogin, type EvMcpLogin } from "./McpLogin";
 import { Formulario, Pergunta, PerguntaRecolhida } from "./Formulario";
 import { Copiar } from "./componentes/Copiar";
-import { BANCADA_DA_JANELA } from "../../janela";
+import { WORKSPACE_DA_JANELA } from "../../janela";
 import { useVisivel, VisivelContext } from "../../visivel";
 import type { EstadoAtividade } from "./cacheConversa";
 import { cronometro } from "../../telemetria";
@@ -351,9 +351,9 @@ export async function novaConversa(item: number | null, agente: string, nova = t
   }
 }
 
-/** Abre a conversa mais recente do workspace; só cria uma nova se ele ainda não tem nenhuma (inclusive as
+/** Abre a conversa mais recente da bancada; só cria uma nova se ela ainda não tem nenhuma (inclusive as
  *  sincronizadas de outro PC). */
-export async function abrirConversaDoWorkspace(item: number | null, agente: string) {
+export async function abrirConversaDaBancada(item: number | null, agente: string) {
   try {
     const lista = await apiConversa.listar(item, false);
     if (lista.length > 0) { abrir({ v: "conversa", id: lista[0].id }, true); return lista[0].id; }
@@ -467,7 +467,7 @@ function useConversa(id: number, visivel: boolean) {
     }
   }, [flushEventos]);
 
-  // Ao voltar a ficar visível (troca de aba/workspace ou volta do app), drena na hora o que acumulou oculto.
+  // Ao voltar a ficar visível (troca de aba/bancada ou volta do app), drena na hora o que acumulou oculto.
   useEffect(() => {
     if (visivel && pendentesRef.current.size > 0) flushEventos();
   }, [visivel, flushEventos]);
@@ -478,7 +478,7 @@ function useConversa(id: number, visivel: boolean) {
     // telemetria: da abertura até a conversa na tela (as reconexões não contam)
     const medir = cronometro("abrir.conversa", aVista.current);
     const ligar = () => {
-      const q = BANCADA_DA_JANELA ? `?bancada=${encodeURIComponent(BANCADA_DA_JANELA)}` : "";
+      const q = WORKSPACE_DA_JANELA ? `?workspace=${encodeURIComponent(WORKSPACE_DA_JANELA)}` : "";
       const s = new WebSocket(`${WS}/conversas/${id}/ws${q}`);
       ws.current = s;
       s.onopen = () => { espera = 500; setConectado(true); };
@@ -2905,7 +2905,7 @@ function useLargura(chave: string, padrao: number, min: number, max: number) {
   return [l, arrastar] as const;
 }
 
-// ---------- lista de conversas (da árvore do workspace) e importação ----------
+// ---------- lista de conversas (da árvore da bancada) e importação ----------
 
 function Importar({ item, fechar, ir }: { item: number | null; fechar: () => void; ir: (id: number) => void }) {
   const [agente, setAgente] = useState<AgenteId>("claude");
@@ -2938,7 +2938,7 @@ function Importar({ item, fechar, ir }: { item: number | null; fechar: () => voi
     <div className="cv-modal-fundo">
       <div className="cv-modal" ref={ref}>
         <div className="cv-modal-cab"><b>Importar uma sessão</b><button className="cv-icone" onClick={fechar}><X size={15} /></button></div>
-        <p className="cv-fraco">As conversas que você teve com o agente fora do atelier (no terminal). A escolhida vira uma conversa deste workspace e continua de onde parou.</p>
+        <p className="cv-fraco">As conversas que você teve com o agente fora do atelier (no terminal). A escolhida vira uma conversa desta bancada e continua de onde parou.</p>
         <div className="cv-abas-agente">
           {IDS.map((id) => <button key={id} className={id === agente ? "ativo" : ""} onClick={() => setAgente(id)}><Selo agente={id} tamanho={16} /> {AGENTES[id].nome}</button>)}
         </div>
@@ -3140,10 +3140,10 @@ function Lista({ meta, ir, abrirEmNovaAba, abrirAoLado, esconder, largura, arras
   };
   const filtradas = lista.filter((c) => (!busca || c.titulo.toLowerCase().includes(busca.toLowerCase())) && (arquivadas || !c.arquivada || c.id === meta.conversa.id));
   const nArquivadas = lista.filter((c) => c.arquivada && (!busca || c.titulo.toLowerCase().includes(busca.toLowerCase()))).length;
-  // este workspace primeiro; depois um grupo por documento da árvore
+  // esta bancada primeiro; depois um grupo por documento da árvore
   const grupos = new Map<string, Resumo[]>();
   for (const c of filtradas) {
-    const k = c.item_id === item ? "Este workspace" : c.documento.titulo ? `${c.documento.titulo}` : "Sem documento";
+    const k = c.item_id === item ? "Esta bancada" : c.documento.titulo ? `${c.documento.titulo}` : "Sem documento";
     grupos.set(k, [...(grupos.get(k) ?? []), c]);
   }
   // ativas (sessão ligada, as trabalhando primeiro) no topo; as desligadas abaixo; a ordem de atualização se mantém em cada parte
@@ -3152,10 +3152,10 @@ function Lista({ meta, ir, abrirEmNovaAba, abrirAoLado, esconder, largura, arras
     ...cs.filter((c) => sessaoViva(c) && !trabalhandoDe(c)),
     ...cs.filter((c) => !sessaoViva(c)),
   ];
-  const ordem = [...grupos.keys()].sort((a, b) => (a === "Este workspace" ? -1 : b === "Este workspace" ? 1 : a.localeCompare(b)));
+  const ordem = [...grupos.keys()].sort((a, b) => (a === "Esta bancada" ? -1 : b === "Esta bancada" ? 1 : a.localeCompare(b)));
   // os grupos recolhidos pelo título; buscando, tudo aparece
   const [recolhidos, setRecolhidos] = useGuardada("lista.recolhidos");
-  const chaveDe = (g: string) => (g === "Este workspace" ? "este" : grupos.get(g)?.[0].documento.codigo ?? "sem");
+  const chaveDe = (g: string) => (g === "Esta bancada" ? "este" : grupos.get(g)?.[0].documento.codigo ?? "sem");
   const recolhido = (g: string) => !busca && recolhidos.includes(chaveDe(g));
   return (
     <aside className="cv-lista" style={{ width: largura }}>
@@ -3396,7 +3396,7 @@ function FaixaBastaoRemoto({
         {baixando && (
           <span
             className="cv-bastao-tag baixar"
-            title={`${baixando.qtd} arquivo(s) do workspace ainda baixando (${formatarTamanho(baixando.bytes)})`}
+            title={`${baixando.qtd} arquivo(s) da bancada ainda baixando (${formatarTamanho(baixando.bytes)})`}
           >
             ! {baixando.qtd} · {formatarTamanho(baixando.bytes)} ↓
           </span>
@@ -4043,7 +4043,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
   };
 
   // avisos: terminou ou espera você (com a conversa fora de vista)
-  // à vista de verdade: `visivel` é só o lugar no painel, e o workspace dela pode estar escondido
+  // à vista de verdade: `visivel` é só o lugar no painel, e a bancada dela pode estar escondida
   const naTela = useContext(VisivelContext) && visivel;
   const naTelaRef = useRef(naTela);
   naTelaRef.current = naTela;
@@ -4079,7 +4079,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
   }, [pedindo?.id, pedindo?.espera?.evento]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ao aparecer, a caixa pega o teclado só se esta é a janela ativa do painel com foco (senão roubava o foco de
-  // outro painel ao voltar ao workspace)
+  // outro painel ao voltar à bancada)
   useEffect(() => {
     if (visivel) setTimeout(() => { if (caixa.current?.closest(".janela.ativa")) caixa.current.focus({ preventScroll: true }); }, 50);
   }, [visivel, id]);
@@ -4510,7 +4510,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
                 <div className="cv-vazio">
                   <Selo agente={c.agente} tamanho={40} />
                   <b>{nomeDo(c.agente)}</b>
-                  <span className="cv-fraco">na pasta {c.cwd ?? "da bancada"}. Pode falar (ou ditar).</span>
+                  <span className="cv-fraco">na pasta {c.cwd ?? "do workspace"}. Pode falar (ou ditar).</span>
                 </div>
               )}
               <Pedido.Provider value={pedido}>

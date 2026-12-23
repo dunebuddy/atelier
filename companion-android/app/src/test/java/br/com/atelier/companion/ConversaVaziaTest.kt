@@ -25,7 +25,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Bancada sem conversas / lista ainda carregando: nada pode lançar e o fluxo real deve assinar. */
+/** Workspace sem conversas / lista ainda carregando: nada pode lançar e o fluxo real deve assinar. */
 class ConversaVaziaTest {
     private fun resumo(id: String) =
         ConversaResumo(id, "Conversa $id", "dev-arch", CapacidadesConversa(enviar = true))
@@ -69,7 +69,7 @@ class ConversaVaziaTest {
                             mandatarioNome = "Arch",
                             rota = "LAN",
                             vigenciaAte = 1_900_000_000L,
-                            bancadasAutorizadas = listOf("banc-1"),
+                            workspacesAutorizados = listOf("banc-1"),
                         )
                     is QuadroRpc.ConversaListarReq ->
                         QuadroRpc.ConversaListarResp(
@@ -100,7 +100,7 @@ class ConversaVaziaTest {
         override fun quadrosRecebidos(): Flow<String> = recebidas
 
         override suspend fun baixarCargaP0(
-            bancadaId: String,
+            workspaceId: String,
             caminho: String,
             aoProgredir: (Float) -> Unit,
         ) = true
@@ -113,7 +113,7 @@ class ConversaVaziaTest {
         return RpcCompanionRepository(
             ponte = ponte,
             escopo = escopo,
-            bancadaId = "banc-1",
+            workspaceId = "banc-1",
             deviceId = "cel-01",
             timeoutMs = 2_000L,
             gerarUuid = { "req-${++seq}" },
@@ -122,7 +122,7 @@ class ConversaVaziaTest {
     }
 
     @Test
-    fun `conectar com bancada vazia deixa conexao ativa sem conversa e sem carregando`() =
+    fun `conectar com workspace vazio deixa conexao ativa sem conversa e sem carregando`() =
         runBlocking {
             val escopo = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val ponte = Ponte()

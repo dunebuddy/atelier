@@ -35,8 +35,8 @@ const LOTE_SEMENTE_SYNC: i64 = 200;
 
 /// Snapshot dos watermarks locais de uma bancada em relação a um par específico.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EstadoWatermarkBancada {
-    pub bancada_id: String,
+pub struct EstadoWatermarkWorkspace {
+    pub workspace_id: String,
     pub meu_max_seq_local: i64,
     pub meu_ultimo_hlc: String,
     pub ultimo_seq_enviado: i64,
@@ -70,10 +70,10 @@ pub struct ResultadoAplicacaoLote {
 }
 
 /// Converte um caminho absoluto dentro de `pasta_bancada` para caminho relativo POSIX (M9).
-pub(crate) fn caminho_relativo_na_bancada(pasta_bancada: &Path, alvo: &Path) -> Option<String> {
-    let base_canon = std::fs::canonicalize(pasta_bancada).ok();
+pub(crate) fn caminho_relativo_no_workspace(pasta_workspace: &Path, alvo: &Path) -> Option<String> {
+    let base_canon = std::fs::canonicalize(pasta_workspace).ok();
     let rel = alvo
-        .strip_prefix(pasta_bancada)
+        .strip_prefix(pasta_workspace)
         .ok()
         .or_else(|| {
             base_canon
@@ -98,7 +98,7 @@ fn parse_json(texto: &str, padrao: Value) -> Value {
     serde_json::from_str(texto).unwrap_or(padrao)
 }
 
-fn ler_bancada_id(conn: &Connection) -> ResRede<String> {
+fn ler_workspace_id(conn: &Connection) -> ResRede<String> {
     let bid: Option<String> = conn
         .query_row(
             "SELECT valor FROM sync_meta WHERE chave = 'bancada_id'",
@@ -227,8 +227,8 @@ pub fn verificar_e_atualizar_encarnacao_peer(
 pub fn ler_estado_watermark(
     conn: &Connection,
     peer_device_id: &str,
-) -> ResRede<EstadoWatermarkBancada> {
-    let bancada_id = ler_bancada_id(conn)?;
+) -> ResRede<EstadoWatermarkWorkspace> {
+    let workspace_id = ler_workspace_id(conn)?;
     let encarnacao_id = ler_encarnacao_id(conn)?;
 
     let meu_max_seq_local: i64 = conn.query_row(
@@ -261,8 +261,8 @@ pub fn ler_estado_watermark(
     let inbox_pendentes: i64 =
         conn.query_row("SELECT COUNT(*) FROM sync_inbox", [], |r| r.get(0))?;
 
-    Ok(EstadoWatermarkBancada {
-        bancada_id,
+    Ok(EstadoWatermarkWorkspace {
+        workspace_id,
         meu_max_seq_local: meu_max_seq_local.max(0),
         meu_ultimo_hlc,
         ultimo_seq_enviado: ultimo_seq_enviado.max(0),
@@ -335,10 +335,10 @@ fn ler_ops_para_peer_janela(
 #[allow(clippy::too_many_arguments)]
 pub fn ler_lote_para_peer<F>(
     conn: &Connection,
-    bancada_id: &str,
+    workspace_id: &str,
     peer_device_id: &str,
     desde_seq: i64,
-    k_bancada: &ChaveSimetrica,
+    k_workspace: &ChaveSimetrica,
     chave_versao: u32,
     local_device_id: &str,
     dono_id: &str,
@@ -375,7 +375,7 @@ where
                     op.autor.id = dono_id.to_string();
                     autor_normalizado = true;
                 }
-                match selar_op_p1(bancada_id, &op, k_bancada, chave_versao, local_signing) {
+                match selar_op_p1(workspace_id, &op, k_workspace, chave_versao, local_signing) {
                     Ok(selada) => {
                         if op.assinatura.is_none() || autor_normalizado {
                             if let Ok(autor_str) = serde_json::to_string(&op.autor) {
@@ -392,7 +392,7 @@ where
                         ops_puladas = ops_puladas.saturating_add(1);
                         eprintln!(
                             "[atelier-sync] aviso: pulando SyncOp local '{}' (seq={}) na bancada '{}': {e}",
-                            op.op_id, op.seq, bancada_id
+                            op.op_id, op.seq, workspace_id
                         );
                         None
                     }
@@ -404,7 +404,7 @@ where
                 ) {
                     (Some(sig), Some((autor_pub, versao_relay, k_relay))) => {
                         match selar_op_p1_retransmitida(
-                            bancada_id,
+                            workspace_id,
                             &op,
                             op.seq,
                             autor_pub,
@@ -417,7 +417,7 @@ where
                                 ops_puladas = ops_puladas.saturating_add(1);
                                 eprintln!(
                                     "[atelier-sync] aviso: pulando SyncOp retransmitida '{}' (seq={}) na bancada '{}': {e}",
-                                    op.op_id, op.seq, bancada_id
+                                    op.op_id, op.seq, workspace_id
                                 );
                                 None
                             }
@@ -439,7 +439,7 @@ where
                 ops_puladas = ops_puladas.saturating_add(1);
                 eprintln!(
                     "[atelier-sync] aviso: pulando SyncOp '{}' (seq={}) na bancada '{}': {} bytes cifrados excede limite de op única ({} bytes)",
-                    op.op_id, op.seq, bancada_id, tam, MAX_BYTES_OP_UNICA_CIFRADA
+                    op.op_id, op.seq, workspace_id, tam, MAX_BYTES_OP_UNICA_CIFRADA
                 );
                 cursor = op.seq;
                 ultimo_seq_varrido = op.seq;
@@ -487,7 +487,7 @@ where
 
     if ops_puladas > 0 {
         eprintln!(
-            "[atelier-sync] aviso: {ops_puladas} op(s) pulada(s) ao montar lote P1 da bancada '{bancada_id}' até seq={ultimo_seq_varrido}"
+            "[atelier-sync] aviso: {ops_puladas} op(s) pulada(s) ao montar lote P1 da bancada '{workspace_id}' até seq={ultimo_seq_varrido}"
         );
     }
 
@@ -498,7 +498,7 @@ where
         // até `ultimo_seq_varrido` para que `FronteiraP1` e `ultimo_seq_enviado` nunca travem!
         if ultimo_seq_varrido > desde_seq.max(0) {
             return Ok(Some(SyncOpsLote {
-                bancada_id: bancada_id.to_string(),
+                workspace_id: workspace_id.to_string(),
                 chave_versao,
                 seq_inicio,
                 seq_fim: ultimo_seq_varrido,
@@ -523,7 +523,7 @@ where
     };
 
     Ok(Some(SyncOpsLote {
-        bancada_id: bancada_id.to_string(),
+        workspace_id: workspace_id.to_string(),
         chave_versao,
         seq_inicio,
         seq_fim,
@@ -545,8 +545,8 @@ where
 #[allow(clippy::too_many_arguments)]
 pub fn aplicar_lote_remoto<'a, F>(
     conn: &Connection,
-    bancada_dir: Option<&Path>,
-    bancada_id: &str,
+    workspace_dir: Option<&Path>,
+    workspace_id: &str,
     peer_device_id: &str,
     local_device: &DeviceLocal,
     lote: &SyncOpsLote,
@@ -560,8 +560,8 @@ where
 {
     aplicar_lote_remoto_com_supressao(
         conn,
-        bancada_dir,
-        bancada_id,
+        workspace_dir,
+        workspace_id,
         peer_device_id,
         local_device,
         lote,
@@ -579,8 +579,8 @@ where
 #[allow(clippy::too_many_arguments)]
 pub fn aplicar_lote_remoto_com_supressao<'a, F>(
     conn: &Connection,
-    bancada_dir: Option<&Path>,
-    bancada_id: &str,
+    workspace_dir: Option<&Path>,
+    workspace_id: &str,
     peer_device_id: &str,
     local_device: &DeviceLocal,
     lote: &SyncOpsLote,
@@ -595,10 +595,10 @@ where
 {
     // 1. Limites anti-DoS antes de decifrar qualquer envelope.
     validar_limites_lote(lote)?;
-    if lote.bancada_id != bancada_id {
+    if lote.workspace_id != workspace_id {
         return Err(ErroRede::FormatoInvalido(format!(
             "lote P1 para bancada '{}' recebido na bancada '{}'",
-            lote.bancada_id, bancada_id
+            lote.workspace_id, workspace_id
         )));
     }
     let agora_ms_u64 = u64::try_from(agora_ms)
@@ -612,7 +612,7 @@ where
     let mut max_seq_descartada_papel: i64 = 0;
     for op_cifrada in &lote.ops {
         match abrir_e_validar_op_p1_detalhada(
-            bancada_id,
+            workspace_id,
             op_cifrada,
             &obter_chave_versao,
             estado_confianca,
@@ -640,7 +640,7 @@ where
                     max_seq_descartada_papel = seq;
                 }
                 eprintln!(
-                    "[atelier-sync] aviso: descartando SyncOp isolada '{op_id}' (seq={seq}) proibida pela política do papel '{}' na bancada '{bancada_id}': {motivo}",
+                    "[atelier-sync] aviso: descartando SyncOp isolada '{op_id}' (seq={seq}) proibida pela política do papel '{}' na bancada '{workspace_id}': {motivo}",
                     papel.as_str()
                 );
             }
@@ -652,7 +652,7 @@ where
     //    (`SHA-256`, `rename`, `remove_file`, `.atelier-versoes/`) sob o lock de escrita SQLite!
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
 
-    let conflitos_antes = contar_conflitos_texto_bancada(&tx)?;
+    let conflitos_antes = contar_conflitos_texto_workspace(&tx)?;
     let mut aplicadas: u32 = 0;
     let mut enfileiradas_inbox: u32 = 0;
     let mut conflitos_diretos: u32 = 0;
@@ -678,7 +678,7 @@ where
             op,
             local_device,
             agora_ms_u64,
-            bancada_dir,
+            workspace_dir,
             &opcoes,
             Some(&mut acoes_disco_pendentes),
         ) {
@@ -688,7 +688,7 @@ where
                 // interno já reverteu a op sem gravar em `sync_ops`/`sync_tombstones`); descarta
                 // apenas esta op para manter o restante do lote e não travar o stream P1.
                 eprintln!(
-                    "[atelier-sync] aviso: descartando SyncOp isolada '{}' (seq={}) rejeitada por política de papel no aplicador na bancada '{bancada_id}': {msg}",
+                    "[atelier-sync] aviso: descartando SyncOp isolada '{}' (seq={}) rejeitada por política de papel no aplicador na bancada '{workspace_id}': {msg}",
                     op.op_id, seq_remoto
                 );
                 continue;
@@ -741,7 +741,7 @@ where
         seqs_aplicados.push(*seq_remoto);
     }
 
-    let conflitos_depois = contar_conflitos_texto_bancada(&tx)?;
+    let conflitos_depois = contar_conflitos_texto_workspace(&tx)?;
     let conflitos_delta = conflitos_depois.saturating_sub(conflitos_antes) as u32;
     let mut conflitos_salvos = conflitos_diretos.max(conflitos_delta);
 
@@ -771,7 +771,7 @@ where
     //    previamente `MapaSupressaoEco` com precisão (apenas `registrar_remocao` em `caminho_anterior`
     //    de rename ou no caminho de tombstone — nunca no caminho novo de um upsert comum).
     let mut backups_conflito_salvos: Vec<(String, String, String)> = Vec::new();
-    if let Some(dir) = bancada_dir {
+    if let Some(dir) = workspace_dir {
         for acao in &acoes_disco_pendentes {
             if let Some(sup) = supressao_eco {
                 let houve_rename = acao
@@ -780,29 +780,29 @@ where
                     .is_some_and(|ant| ant != acao.caminho_relativo);
                 if acao.foi_apagado {
                     if let Some(ant_loc) = acao.caminho_local_anterior.as_deref() {
-                        sup.registrar_remocao(bancada_id, ant_loc);
+                        sup.registrar_remocao(workspace_id, ant_loc);
                     }
                     if let Some(ant) = acao.caminho_anterior.as_deref() {
-                        sup.registrar_remocao(bancada_id, ant);
+                        sup.registrar_remocao(workspace_id, ant);
                     }
-                    sup.registrar_remocao(bancada_id, &acao.caminho_relativo);
+                    sup.registrar_remocao(workspace_id, &acao.caminho_relativo);
                 } else {
                     if houve_rename {
                         if let Some(ant_loc) = acao.caminho_local_anterior.as_deref() {
-                            sup.registrar_remocao(bancada_id, ant_loc);
+                            sup.registrar_remocao(workspace_id, ant_loc);
                         }
                         if let Some(ant) = acao.caminho_anterior.as_deref() {
-                            sup.registrar_remocao(bancada_id, ant);
+                            sup.registrar_remocao(workspace_id, ant);
                         }
                     }
-                    sup.registrar_escrita(bancada_id, &acao.caminho_relativo, &acao.sha256_total);
+                    sup.registrar_escrita(workspace_id, &acao.caminho_relativo, &acao.sha256_total);
                 }
             }
             match crate::sync::arquivos::executar_acao_disco_arquivo_pos_commit(conn, dir, acao) {
                 Ok(Some(backup)) => {
                     arquivos_conflito_salvos = arquivos_conflito_salvos.saturating_add(1);
                     conflitos_salvos = conflitos_salvos.saturating_add(1);
-                    if let Some(bk_rel) = caminho_relativo_na_bancada(dir, &backup) {
+                    if let Some(bk_rel) = caminho_relativo_no_workspace(dir, &backup) {
                         backups_conflito_salvos.push((
                             acao.arquivo_uuid.clone(),
                             acao.caminho_relativo.clone(),
@@ -933,7 +933,7 @@ pub fn registrar_ack_enviado(
 
 /// Conta quantas operações locais (`origem = 'local'`) ainda não foram confirmadas por todos os
 /// `peers_ativos` informados (usando o menor `ultimo_seq_enviado` entre eles; `0` se ausente).
-pub fn contar_pendencias_bancada(conn: &Connection, peers_ativos: &[String]) -> ResRede<u64> {
+pub fn contar_pendencias_workspace(conn: &Connection, peers_ativos: &[String]) -> ResRede<u64> {
     if peers_ativos.is_empty() {
         return Ok(0);
     }
@@ -961,7 +961,7 @@ pub fn contar_pendencias_bancada(conn: &Connection, peers_ativos: &[String]) -> 
 }
 
 /// Conta quantas versões de conflito de texto (`versoes.conflito = 1`) existem na bancada.
-pub fn contar_conflitos_texto_bancada(conn: &Connection) -> ResRede<u64> {
+pub fn contar_conflitos_texto_workspace(conn: &Connection) -> ResRede<u64> {
     let n: i64 = conn.query_row(
         "SELECT COUNT(*) FROM versoes WHERE conflito = 1",
         [],
@@ -986,7 +986,7 @@ fn semear_tabela_por_id(
     filtro_extra: &str,
     dev: &DeviceLocal,
     autor: &Autor,
-    bancada_dir: Option<&Path>,
+    workspace_dir: Option<&Path>,
 ) -> ResRede<usize> {
     let mut geradas = 0usize;
     let mut ultimo_id = i64::MIN;
@@ -1008,7 +1008,7 @@ fn semear_tabela_por_id(
             let mut ultimo = ultimo_id;
             let mut cont = 0usize;
             for id in ids {
-                registrar_upsert(tx, tabela, ChaveLocal::Id(id), None, None, dev, autor, bancada_dir)
+                registrar_upsert(tx, tabela, ChaveLocal::Id(id), None, None, dev, autor, workspace_dir)
                     .map_err(|e| ErroRede::Invalido(format!("bootstrap {tabela} id={id}: {e}")))?;
                 ultimo = id;
                 cont += 1;
@@ -1028,7 +1028,7 @@ fn semear_tipo_propriedades(
     conn: &Connection,
     dev: &DeviceLocal,
     autor: &Autor,
-    bancada_dir: Option<&Path>,
+    workspace_dir: Option<&Path>,
 ) -> ResRede<usize> {
     let mut geradas = 0usize;
     let mut ultimo_tid = i64::MIN;
@@ -1066,7 +1066,7 @@ fn semear_tipo_propriedades(
                     None,
                     dev,
                     autor,
-                    bancada_dir,
+                    workspace_dir,
                 )
                 .map_err(|e| ErroRede::Invalido(format!("bootstrap tipo_propriedades ({tid},{pid}): {e}")))?;
                 ut = tid;
@@ -1089,7 +1089,7 @@ fn semear_conversa_eventos(
     conn: &Connection,
     dev: &DeviceLocal,
     autor: &Autor,
-    bancada_dir: Option<&Path>,
+    workspace_dir: Option<&Path>,
 ) -> ResRede<usize> {
     let mut geradas = 0usize;
     let mut ultimo_cid = i64::MIN;
@@ -1125,7 +1125,7 @@ fn semear_conversa_eventos(
                     None,
                     dev,
                     autor,
-                    bancada_dir,
+                    workspace_dir,
                 )
                 .map_err(|e| ErroRede::Invalido(format!("bootstrap conversa_eventos ({cid},{seq}): {e}")))?;
                 uc = cid;
@@ -1148,7 +1148,7 @@ fn semear_sync_arquivos(
     conn: &Connection,
     dev: &DeviceLocal,
     autor: &Autor,
-    bancada_dir: Option<&Path>,
+    workspace_dir: Option<&Path>,
 ) -> ResRede<usize> {
     let mut geradas = 0usize;
     let mut ultimo_uuid = String::new();
@@ -1182,7 +1182,7 @@ fn semear_sync_arquivos(
                     None,
                     dev,
                     autor,
-                    bancada_dir,
+                    workspace_dir,
                 )
                 .map_err(|e| ErroRede::Invalido(format!("bootstrap sync_arquivos ({uuid}): {e}")))?;
                 uu = uuid;
@@ -1199,11 +1199,11 @@ fn semear_sync_arquivos(
     Ok(geradas)
 }
 
-fn semear_workspaces(
+fn semear_bancadas(
     conn: &Connection,
     dev: &DeviceLocal,
     autor: &Autor,
-    bancada_dir: Option<&Path>,
+    workspace_dir: Option<&Path>,
 ) -> ResRede<usize> {
     let mut geradas = 0usize;
     let mut ultimo_uuid = String::new();
@@ -1231,13 +1231,13 @@ fn semear_workspaces(
             for uuid in uuids {
                 registrar_upsert(
                     tx,
-                    "workspaces",
+                    crate::contratos_v1::TABELA_SYNC_BANCADAS_WIRE,
                     ChaveLocal::Uuid(uuid.clone()),
                     None,
                     None,
                     dev,
                     autor,
-                    bancada_dir,
+                    workspace_dir,
                 )
                 .map_err(|e| ErroRede::Invalido(format!("bootstrap workspaces ({uuid}): {e}")))?;
                 uu = uuid;
@@ -1264,7 +1264,7 @@ fn semear_workspaces(
 pub fn semear_sync_ops_iniciais(
     conn: &Connection,
     dev: &DeviceLocal,
-    bancada_dir: Option<&Path>,
+    workspace_dir: Option<&Path>,
 ) -> ResRede<usize> {
     let ja_feito: Option<String> = conn
         .query_row(
@@ -1281,31 +1281,31 @@ pub fn semear_sync_ops_iniciais(
     let mut geradas: usize = 0;
 
     // 1. Tabelas base de esquema
-    geradas += semear_tabela_por_id(conn, "tipos", "", dev, &autor, bancada_dir)?;
-    geradas += semear_tabela_por_id(conn, "propriedades", "", dev, &autor, bancada_dir)?;
+    geradas += semear_tabela_por_id(conn, "tipos", "", dev, &autor, workspace_dir)?;
+    geradas += semear_tabela_por_id(conn, "propriedades", "", dev, &autor, workspace_dir)?;
 
     // 2. `tipo_propriedades` (chave composta `tipo_id, propriedade_id`)
-    geradas += semear_tipo_propriedades(conn, dev, &autor, bancada_dir)?;
+    geradas += semear_tipo_propriedades(conn, dev, &autor, workspace_dir)?;
 
     // 3. Demais tabelas simples em ordem topológica
     for tabela in ["modelos", "itens", "notas", "visoes", "versoes", "consultas"] {
-        geradas += semear_tabela_por_id(conn, tabela, "", dev, &autor, bancada_dir)?;
+        geradas += semear_tabela_por_id(conn, tabela, "", dev, &autor, workspace_dir)?;
     }
     // `conversas`: raízes primeiro (`pai_id IS NULL`), depois filhas
-    geradas += semear_tabela_por_id(conn, "conversas", "AND pai_id IS NULL", dev, &autor, bancada_dir)?;
-    geradas += semear_tabela_por_id(conn, "conversas", "AND pai_id IS NOT NULL", dev, &autor, bancada_dir)?;
+    geradas += semear_tabela_por_id(conn, "conversas", "AND pai_id IS NULL", dev, &autor, workspace_dir)?;
+    geradas += semear_tabela_por_id(conn, "conversas", "AND pai_id IS NOT NULL", dev, &autor, workspace_dir)?;
 
     // 4. `conversa_eventos` (chave composta `conversa_id, seq`)
-    geradas += semear_conversa_eventos(conn, dev, &autor, bancada_dir)?;
+    geradas += semear_conversa_eventos(conn, dev, &autor, workspace_dir)?;
 
     // 5. `conversa_tarefas`
-    geradas += semear_tabela_por_id(conn, "conversa_tarefas", "", dev, &autor, bancada_dir)?;
+    geradas += semear_tabela_por_id(conn, "conversa_tarefas", "", dev, &autor, workspace_dir)?;
 
     // 6. `sync_arquivos` (manifesto de arquivos P1 ativos)
-    geradas += semear_sync_arquivos(conn, dev, &autor, bancada_dir)?;
+    geradas += semear_sync_arquivos(conn, dev, &autor, workspace_dir)?;
 
-    // 7. `workspaces` (lista de workspaces ativos da bancada)
-    geradas += semear_workspaces(conn, dev, &autor, bancada_dir)?;
+    // 7. Bancadas ativas do workspace (tabela `workspaces`)
+    geradas += semear_bancadas(conn, dev, &autor, workspace_dir)?;
 
     // Só marca como concluído após TODAS as tabelas terminarem com sucesso!
     executar_tx_imediata(conn, |tx| {
@@ -1358,12 +1358,12 @@ mod testes {
         }
     }
 
-    fn configurar_banco(dev: &DeviceLocal, bancada_id: &str) -> Connection {
+    fn configurar_banco(dev: &DeviceLocal, workspace_id: &str) -> Connection {
         let conn = abrir_em_memoria_com_device(dev).unwrap();
         conn.execute(
             "INSERT INTO sync_meta (chave, valor) VALUES ('bancada_id', ?1)
              ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor",
-            [bancada_id],
+            [workspace_id],
         )
         .unwrap();
         conn
@@ -1442,7 +1442,7 @@ mod testes {
         )
         .unwrap();
         assert!(id_item > 0);
-        let ops_a = contar_pendencias_bancada(&conn_a, &["dev-b".into()]).unwrap();
+        let ops_a = contar_pendencias_workspace(&conn_a, &["dev-b".into()]).unwrap();
         assert!(ops_a >= 1);
 
         // A sela lote sob K1 e envia para B
@@ -1487,7 +1487,7 @@ mod testes {
         // A registra SyncAck de B -> pendências de A caem para 0!
         registrar_ack_enviado(&conn_a, "dev-b", res_b.ate_seq, &db::agora()).unwrap();
         assert_eq!(
-            contar_pendencias_bancada(&conn_a, &["dev-b".into()]).unwrap(),
+            contar_pendencias_workspace(&conn_a, &["dev-b".into()]).unwrap(),
             0
         );
 
@@ -1497,7 +1497,7 @@ mod testes {
             &json!({ "titulo": "Documento de B", "corpo": "Escrito em B" }),
         )
         .unwrap();
-        let ops_b = contar_pendencias_bancada(&conn_b, &["dev-a".into()]).unwrap();
+        let ops_b = contar_pendencias_workspace(&conn_b, &["dev-a".into()]).unwrap();
         assert!(ops_b >= 1);
 
         // B envia para A: NÃO devolve as ops de A (device_id != 'dev-a'), envia apenas as de B!
@@ -1812,7 +1812,7 @@ mod testes {
         assert!(!lote2.mais_disponiveis);
 
         // Conflito de texto em versoes
-        assert_eq!(contar_conflitos_texto_bancada(&conn_a).unwrap(), 0);
+        assert_eq!(contar_conflitos_texto_workspace(&conn_a).unwrap(), 0);
         conn_a
             .execute(
                 "INSERT INTO versoes (alvo, alvo_id, conteudo, autor, conflito, criado_em)
@@ -1820,10 +1820,10 @@ mod testes {
                 [id],
             )
             .unwrap();
-        assert_eq!(contar_conflitos_texto_bancada(&conn_a).unwrap(), 1);
+        assert_eq!(contar_conflitos_texto_workspace(&conn_a).unwrap(), 1);
 
         let wm = ler_estado_watermark(&conn_a, "dev-b").unwrap();
-        assert_eq!(wm.bancada_id, bid);
+        assert_eq!(wm.workspace_id, bid);
         assert_eq!(wm.meu_max_seq_local, 70);
         assert_eq!(wm.ultimo_seq_enviado, 0);
         assert_eq!(wm.inbox_pendentes, 0);
@@ -2238,7 +2238,7 @@ mod testes {
         let sel_forjada = selar_op_p1(bid, &op_forjada, &k2, 2, &sk_r).unwrap();
         op_forjada.assinatura = Some(sel_forjada.assinatura_ed25519.clone());
         let lote_forjado = SyncOpsLote {
-            bancada_id: bid.into(),
+            workspace_id: bid.into(),
             chave_versao: 2,
             seq_inicio: 99,
             seq_fim: 99,

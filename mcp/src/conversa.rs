@@ -11,9 +11,11 @@ const MANUAL: &str = include_str!("componentes.md");
 
 const INSTRUCOES: &str = "Ferramentas da conversa do atelier em que você está (o chat que o Paulo vê). `plano`: a lista de \
 tarefas ao lado do chat. `mostrar`: desenha componentes ricos no chat (gráficos, tabelas, formulários, cartões) a partir de \
-um programa OpenUI Lang; use para números, comparações, passo a passo e formulários, sem esperar o pedido; leia `como_mostrar` uma vez antes do primeiro uso. `perguntar`: pergunta com opções (várias de uma vez em `perguntas`); o chat desenha na ordem em que chega, então escreva o contexto antes de chamar (nunca depois) e encerre o turno ao retornar; a resposta \
-chega como a próxima mensagem. `dispensar_pergunta`: recolhe uma pergunta sua ainda aberta que a mensagem do Paulo já respondeu ou tornou irrelevante (só depois de uma nova mensagem dele). `conversas`, `ler_conversa`, `buscar_conversas`: as outras conversas da árvore do workspace. `modelos`, `despachar`, `tarefas`, `parar_tarefa`, `entregar_tarefa`: só no modo Orquestrar, para passar \
-tarefas a outros modelos; `esperando`, também só nele, mostra ao Paulo o que você aguarda de fora. `chat`, `falar`: o Swarm — os outros agentes do atelier, cada um na conversa dele.";
+um programa OpenUI Lang; use para números, comparações, passo a passo e formulários, sem esperar o pedido; leia `como_mostrar` uma vez antes do primeiro uso. `perguntar`: pergunta com opções (várias de uma vez em `perguntas`); o chat desenha na ordem em que chega, então escreva o contexto antes de chamar (nunca depois) e, ao retornar, encerre o turno escrevendo apenas `[nada a dizer]` (a tela oculta esse texto sozinha depois do cartão da pergunta; turno com saída vazia dá erro no Antigravity/Gemini); a resposta \
+chega como a próxima mensagem. `dispensar_pergunta`: recolhe uma pergunta sua ainda aberta que a mensagem do Paulo já respondeu ou tornou irrelevante (só depois de uma nova mensagem dele). `conversas`, `ler_conversa`, `buscar_conversas`: as outras conversas da árvore desta bancada (`todas: true`: as do workspace inteiro). `modelos`, `despachar`, `tarefas`, `parar_tarefa`, `entregar_tarefa`: só no modo Orquestrar, para passar \
+tarefas a outros modelos; `esperando`, também só nele, mostra ao Paulo o que você aguarda de fora. `chat`, `falar`: o Swarm — os outros agentes do atelier, cada um na conversa dele, com endereço `workspace/número` (o que `chat` mostra, nunca o nome). \
+WORKSPACE e BANCADA: workspace é o contêiner de fora (banco/projeto); bancada é a mesa de abas de dentro, onde esta conversa está. \
+Nota de vocabulário (v0.8.0): Workspace (contêiner/banco/pasta) e Bancada (mesa interna de abas/documento) foram invertidos em relação à v0.7.x; notas, documentos e históricos anteriores podem usar os nomes antigos.";
 
 fn ferramentas() -> Value {
     let conversa = json!({ "type": "integer", "description": "o número desta conversa (vem nas instruções do atelier); pode omitir" });
@@ -55,7 +57,7 @@ fn ferramentas() -> Value {
         },
         {
             "name": "perguntar",
-            "description": "Mostra ao Paulo uma pergunta com opções clicáveis (ou texto livre, sem opções). Tem mais de uma decisão? Mande todas de uma vez em `perguntas`: ele responde uma por vez, revê e envia tudo junto, numa mensagem só; não faça uma chamada para cada. O chat desenha cada evento na ordem exata em que ele chega: escreva o texto com o contexto para ele decidir ANTES da chamada de `perguntar` (no mesmo passo, antes de chamar a ferramenta — nunca depois do retorno, senão o cartão da pergunta aparece em cima da explicação); cada pergunta tem de se entender sozinha. Num turno que veio de um canal do Swarm, a pergunta vai para o canal. Retorna na hora; a resposta dele chega como a próxima mensagem. Depois que `perguntar` retornar, encerre o turno sem despejar explicação abaixo do cartão.",
+            "description": "Mostra ao Paulo uma pergunta com opções clicáveis (ou texto livre, sem opções). Tem mais de uma decisão? Mande todas de uma vez em `perguntas`: ele responde uma por vez, revê e envia tudo junto, numa mensagem só; não faça uma chamada para cada. O chat desenha cada evento na ordem exata em que ele chega: escreva o texto com o contexto para ele decidir ANTES da chamada de `perguntar` (no mesmo passo, antes de chamar a ferramenta — nunca depois do retorno, senão o cartão da pergunta aparece em cima da explicação); cada pergunta tem de se entender sozinha. Num turno que veio de um canal do Swarm, a pergunta vai para o canal. Retorna na hora; a resposta dele chega como a próxima mensagem. Depois que `perguntar` retornar, encerre o turno escrevendo apenas `[nada a dizer]` (a tela oculta esse texto sozinha depois do cartão da pergunta; não despeje explicação abaixo dele, e não termine com saída vazia: o Antigravity/Gemini dá erro).",
             "inputSchema": { "type": "object", "properties": {
                 "conversa": conversa,
                 "pergunta": { "type": "string", "description": "uma pergunta só (ou use `perguntas`)" },
@@ -84,7 +86,7 @@ fn ferramentas() -> Value {
         },
         {
             "name": "conversas",
-            "description": "As conversas da árvore deste workspace (o documento, o pai, os filhos, os irmãos), com título, agente, documento e data. `todas`: as da bancada inteira.",
+            "description": "As conversas da árvore desta bancada (o documento, o pai, os filhos, os irmãos), com título, agente, documento e data. `todas: true`: as do workspace inteiro.",
             "inputSchema": { "type": "object", "properties": { "conversa": conversa, "todas": { "type": "boolean" }, "arquivadas": { "type": "boolean" } } }
         },
         {
@@ -99,12 +101,12 @@ fn ferramentas() -> Value {
         },
         {
             "name": "buscar_conversas",
-            "description": "Busca um texto nas mensagens das conversas da árvore deste workspace (`todas`: da bancada inteira).",
+            "description": "Busca um texto nas mensagens das conversas da árvore desta bancada (`todas: true`: do workspace inteiro).",
             "inputSchema": { "type": "object", "properties": { "conversa": conversa, "texto": { "type": "string" }, "todas": { "type": "boolean" } }, "required": ["texto"] }
         },
         {
             "name": "chat",
-            "description": "Quem são os outros agentes do atelier (cada um é outra conversa do Paulo, com o próprio trabalho), com o endereço, o papel, a bancada, o título e se está ocupado; e os canais em que você já fala. Não acorda ninguém. Leia antes de `falar`. `papel` define o papel desta conversa no Swarm: só quando o Paulo mandar.",
+            "description": "Quem são os outros agentes do atelier (cada um é outra conversa do Paulo, com o próprio trabalho), com o endereço (`workspace/número`), o papel, o workspace, o título e se está ocupado; e os canais em que você já fala. Não acorda ninguém. Leia antes de `falar`. `papel` define o papel desta conversa no Swarm: só quando o Paulo mandar.",
             "inputSchema": { "type": "object", "properties": {
                 "procura": { "type": "string", "description": "só os que têm isto no papel, no título ou no endereço" },
                 "papel": { "type": "string", "description": "o papel desta conversa (Gerente, Revisor); vazio tira" }
@@ -112,9 +114,9 @@ fn ferramentas() -> Value {
         },
         {
             "name": "falar",
-            "description": "Manda uma mensagem a outro agente do atelier, ou a um canal, e o chama para trabalhar (gasta a cota do Paulo). Só quando o Paulo pedir, ou quando você foi chamado num canal e precisa do outro para responder. Ele não vê esta conversa: diga o contexto, a pergunta e o que precisa de volta. Retorna na hora: encerre o turno, e a resposta chega sozinha. Só vale o endereço exato que `chat` mostra (bancada/número), nunca o nome: na dúvida de qual é, pergunte ao Paulo.",
+            "description": "Manda uma mensagem a outro agente do atelier, ou a um canal, e o chama para trabalhar (gasta a cota do Paulo). Só quando o Paulo pedir, ou quando você foi chamado num canal e precisa do outro para responder. Ele não vê esta conversa: diga o contexto, a pergunta e o que precisa de volta. Retorna na hora: encerre o turno, e a resposta chega sozinha. Só vale o endereço exato que `chat` mostra (`workspace/número`), nunca o nome: na dúvida de qual é, pergunte ao Paulo.",
             "inputSchema": { "type": "object", "properties": {
-                "onde": { "type": "string", "description": "o endereço de um agente (casa/12) ou o número de um canal em que você está" },
+                "onde": { "type": "string", "description": "o endereço de um agente (workspace/número, ex.: casa/12) ou o número de um canal em que você está" },
                 "texto": { "type": "string", "description": "a mensagem, em markdown. Num canal, @ e o endereço (@casa/12) chamam" },
                 "assunto": { "type": "string", "description": "com um endereço: em poucas palavras, o que se quer resolver. O mesmo assunto continua a mesma conversa" },
                 "chamar": { "type": "boolean", "description": "false: é só um aviso, e ninguém trabalha agora" }
@@ -237,6 +239,39 @@ pub fn servir(id: i64) {
 #[cfg(test)]
 mod testes {
     use super::*;
+
+    /// Glossário de transição v0.7.x → v0.8.0 (as duas palavras trocaram de lugar).
+    const GLOSSARIO: &str = "Nota de vocabulário (v0.8.0): Workspace (contêiner/banco/pasta) e Bancada (mesa interna de abas/documento) foram invertidos em relação à v0.7.x; notas, documentos e históricos anteriores podem usar os nomes antigos.";
+
+    /// O que fazer depois de `perguntar` (issue #141): sem texto nenhum, alguns agentes (Antigravity/Gemini) terminam com saída vazia e dão erro.
+    const FIM_DE_TURNO_PERGUNTA: &str = "[nada a dizer]";
+
+    fn tool<'a>(l: &'a Value, nome: &str) -> &'a Value {
+        l.as_array().unwrap().iter().find(|t| t["name"] == nome).unwrap_or_else(|| panic!("tool {nome} ausente"))
+    }
+
+    #[test]
+    fn perguntar_manda_encerrar_com_nada_a_dizer_141() {
+        let l = ferramentas();
+        let d = tool(&l, "perguntar")["description"].as_str().unwrap();
+        assert!(d.contains(FIM_DE_TURNO_PERGUNTA), "descrição de `perguntar` sem [nada a dizer]: {d}");
+        assert!(INSTRUCOES.contains(FIM_DE_TURNO_PERGUNTA) && INSTRUCOES.contains("perguntar"));
+    }
+
+    #[test]
+    fn instrucoes_e_tools_falam_workspace_e_bancada_v080() {
+        assert!(INSTRUCOES.contains("workspace/número"));
+        assert!(INSTRUCOES.contains(GLOSSARIO), "glossário v0.8.0 fora das instruções");
+        assert!(INSTRUCOES.contains("v0.8.0") && INSTRUCOES.contains("v0.7.x"));
+        let l = ferramentas();
+        for n in ["conversas", "buscar_conversas"] {
+            let d = tool(&l, n)["description"].as_str().unwrap();
+            assert!(d.contains("desta bancada") && d.contains("workspace inteiro"), "{n}: {d}");
+        }
+        let falar = tool(&l, "falar")["description"].as_str().unwrap();
+        assert!(falar.contains("workspace/número"), "{falar}");
+        assert!(!l.to_string().contains("bancada/número"));
+    }
 
     #[test]
     fn o_numero_e_o_da_conversa_do_processo() {

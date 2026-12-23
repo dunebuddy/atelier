@@ -2,7 +2,7 @@
 // WebSocket e muda na hora; o que o Paulo faz vai por HTTP e volta pelo mesmo caminho.
 import { useSyncExternalStore } from "react";
 import { BASE } from "../../api";
-import { abrirJanelaDaBancada, bancadaNaQuery } from "../../janela";
+import { abrirJanelaDoWorkspace, workspaceNaQuery } from "../../janela";
 import { falhou, mostrar } from "../../ui";
 import { nomear, type Nomes } from "./nomes";
 import { esperaVoce, grupo, temNova, type Agente, type CandidatoEnderecoAmbiguo, type Canal, type Mensagem } from "./tipos";
@@ -10,8 +10,8 @@ import { esperaVoce, grupo, temNova, type Agente, type CandidatoEnderecoAmbiguo,
 interface Estado {
   /** "abrindo": ainda não chegou nada; "caiu": o que está na tela é de antes */
   ligacao: "abrindo" | "ligado" | "caiu";
-  /** o caminho da bancada desta janela */
-  bancada: string;
+  /** o caminho do workspace desta janela */
+  workspace: string;
   agentes: Agente[];
   canais: Canal[];
   /** as mensagens do canal que está na tela, sem buraco no meio; as mais antigas, só quando o Paulo pede */
@@ -21,7 +21,7 @@ interface Estado {
   ir: { canal: number; mensagem?: number } | null;
 }
 
-const VAZIO: Estado = { ligacao: "abrindo", bancada: "", agentes: [], canais: [], mensagens: {}, nomes: nomear([]), ir: null };
+const VAZIO: Estado = { ligacao: "abrindo", workspace: "", agentes: [], canais: [], mensagens: {}, nomes: nomear([]), ir: null };
 let estado = VAZIO;
 const ouvintes = new Set<() => void>();
 
@@ -38,7 +38,7 @@ let timer = 0;
 let espera = 500;
 
 function ligar() {
-  const s = new WebSocket(`${BASE.replace(/^http/, "ws")}/chat/ws${bancadaNaQuery() && `?${bancadaNaQuery()}`}`);
+  const s = new WebSocket(`${BASE.replace(/^http/, "ws")}/chat/ws${workspaceNaQuery() && `?${workspaceNaQuery()}`}`);
   ws = s;
   s.onmessage = (m) => { if (ws === s) receber(JSON.parse(String(m.data))); };
   s.onclose = () => {
@@ -56,7 +56,7 @@ function desligar() {
   s?.close();
 }
 
-/** A bancada da janela mudou: tudo o que está aqui é da outra. */
+/** O workspace da janela mudou: tudo o que está aqui é da outra. */
 export function religarChat() {
   if (!ouvintes.size) return;
   desligar();
@@ -79,14 +79,14 @@ function receber(d: Recado) {
   switch (d.op) {
     case "tudo":
       espera = 500;
-      mudar({ ligacao: "ligado", bancada: d.bancada, agentes: d.agentes, canais: ordenar(d.canais) });
+      mudar({ ligacao: "ligado", workspace: d.bancada, agentes: d.agentes, canais: ordenar(d.canais) });
       relerMensagens();
       return;
     case "agente": {
       const i = estado.agentes.findIndex((a) => a.id === d.agente.id);
       if (i >= 0) mudar({ agentes: estado.agentes.with(i, d.agente) });
-      // os de outra bancada só interessam se já estão em algum canal, e aí vieram na foto
-      else if (d.agente.bancada.caminho === estado.bancada) mudar({ agentes: [d.agente, ...estado.agentes] });
+      // os de outro workspace só interessam se já estão em algum canal, e aí vieram na foto
+      else if (d.agente.bancada.caminho === estado.workspace) mudar({ agentes: [d.agente, ...estado.agentes] });
       return;
     }
     case "saiu":
@@ -96,7 +96,7 @@ function receber(d: Recado) {
       mudar({ canais: ordenar([...estado.canais.filter((c) => c.id !== d.canal.id), d.canal]) });
       const l = estado.mensagens[d.canal.id];
       if (l && (l.at(-1)?.id ?? 0) < d.canal.ultima) lerMensagens(d.canal.id).catch(() => {});
-      // alguém que a foto não trazia (de outra bancada): pede outra
+      // alguém que a foto não trazia (de outro workspace): pede outra
       if (d.canal.membros.some((m) => !estado.agentes.some((a) => a.id === m))) ws?.close();
       return;
     }
@@ -105,7 +105,7 @@ function receber(d: Recado) {
       if (l) mudar({ mensagens: { ...estado.mensagens, [d.canal]: juntar(l, [d.mensagem]) } });
       return;
     }
-    // ficou para trás, ou as bancadas mudaram de nome: a foto de novo
+    // ficou para trás, ou os workspaces mudaram de nome: a foto de novo
     case "atrasou": ws?.close();
   }
 }
@@ -228,10 +228,10 @@ let vendo: number | null = null;
 export const estaVendo = (canal: number | null) => { vendo = canal; };
 export const vendoCanal = (canal: number) => vendo === canal && document.hasFocus();
 
-/** Abre a conversa do agente: na aba em que ela já está, ou na janela da bancada dele. */
+/** Abre a conversa do agente: na aba em que ela já está, ou na janela do workspace dele. */
 export function falarDireto(a: Agente) {
-  if (a.bancada.caminho === estado.bancada) mostrar({ v: "conversa", id: a.conversa! });
-  else abrirJanelaDaBancada(a.bancada.caminho, a.bancada.nome, `conversa/${a.conversa}`).catch(falhou);
+  if (a.bancada.caminho === estado.workspace) mostrar({ v: "conversa", id: a.conversa! });
+  else abrirJanelaDoWorkspace(a.bancada.caminho, a.bancada.nome, `conversa/${a.conversa}`).catch(falhou);
 }
 
 // ---------- para os componentes ----------
@@ -249,7 +249,7 @@ function assinar(f: () => void) {
 export const useChat = <T,>(ler: (e: Estado) => T): T => useSyncExternalStore(assinar, () => ler(estado));
 export const useNomes = () => useChat((e) => e.nomes);
 export const useAgente = (id: string) => useChat((e) => e.agentes.find((a) => a.id === id));
-/** O agente que é esta conversa, na bancada da janela. */
-export const useAgenteDaConversa = (conversa: number) => useChat((e) => e.agentes.find((a) => a.conversa === conversa && a.bancada.caminho === e.bancada));
+/** O agente que é esta conversa, no workspace da janela. */
+export const useAgenteDaConversa = (conversa: number) => useChat((e) => e.agentes.find((a) => a.conversa === conversa && a.bancada.caminho === e.workspace));
 /** O sinal do ícone: alguém espera o Paulo, há mensagem nova, ou nada. */
 export const useSinal = () => useChat((e) => (e.canais.some((c) => esperaVoce(c, e.agentes)) ? "espera" : e.canais.some(temNova) ? "novo" : null));

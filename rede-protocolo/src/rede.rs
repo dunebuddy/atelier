@@ -1,3 +1,4 @@
+pub mod contratos_v1;
 pub mod cripto;
 pub mod log_dispositivos;
 pub mod pareamento;

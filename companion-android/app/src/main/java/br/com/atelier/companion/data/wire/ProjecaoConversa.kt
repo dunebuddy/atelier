@@ -98,8 +98,17 @@ internal object ProjecaoConversa {
             textos += texto
         }
 
+        // O evento anterior (sem contar `pensamento` nem ferramentas ocultas) foi um cartão de pergunta ou formulário?
+        // Espelha `tevePerguntaAntes` do Desktop: o texto-tampão logo depois dele não é uma resposta (#141).
+        var logoAposPergunta = false
+
         brutos.forEach { (i, ev) ->
-            when (ev.optString("tipo")) {
+            val tipo = ev.optString("tipo")
+            val tevePerguntaAntes = logoAposPergunta
+            if (tipo != "pensamento" && !(tipo == "ferramenta" && ferramentaOculta(ev))) {
+                logoAposPergunta = tipo == "pergunta" || tipo == "formulario"
+            }
+            when (tipo) {
                 "usuario" -> {
                     val texto = textoDoUsuario(ev)
                     if (texto.isNotEmpty()) {
@@ -109,10 +118,10 @@ internal object ProjecaoConversa {
                 }
                 "texto" -> {
                     val texto = ev.optString("texto", "").trim()
-                    if (texto.isNotEmpty()) acrescentar(i, ev, texto)
+                    if (texto.isNotEmpty() && !(tevePerguntaAntes && tampaoAposPergunta(texto))) acrescentar(i, ev, texto)
                 }
                 "ferramenta" -> {
-                    if (ev.optBoolean("oculta", false) || ev.has("pai") && !ev.isNull("pai")) return@forEach
+                    if (ferramentaOculta(ev)) return@forEach
                     val linha = linhaDaFerramenta(ev) ?: return@forEach
                     abrirTurno(i, ev)
                     acoes += linha
@@ -163,6 +172,18 @@ internal object ProjecaoConversa {
         }
         descarregar()
         return saida
+    }
+
+    private fun ferramentaOculta(ev: JSONObject): Boolean =
+        ev.optBoolean("oculta", false) || ev.has("pai") && !ev.isNull("pai")
+
+    /**
+     * Texto-tampão que alguns modelos (ex.: Antigravity/Gemini) devolvem logo após `perguntar`, quando a API recusa um
+     * turno sem texto: `[nada a dizer]`, `blank`, `.`, `…`, `-`, `—`. Espelha `tampaoAposPergunta` do Desktop.
+     */
+    internal fun tampaoAposPergunta(texto: String?): Boolean {
+        val t = texto.orEmpty().trim().lowercase()
+        return t.isEmpty() || t == "blank" || t == "." || t == "…" || t == "..." || t == "-" || t == "—" || t == "[nada a dizer]"
     }
 
     /** A última pergunta do fio, se ainda espera resposta: vira o cartão de pergunta. */

@@ -1,5 +1,5 @@
-// O seletor de ícone (emoji) de todo lugar: tipos, visões... Busca em cima (com o foco já nela), os ícones em uso na
-// bancada e o atual, e os grupos. Digitar ou colar um emoji que não está na lista também serve (Enter).
+// O seletor de ícone (emoji) de todo lugar: tipos, visões... Busca em cima (com o foco já nela), os ícones em uso no
+// workspace aberto e o atual, e os grupos. Digitar ou colar um emoji que não está na lista também serve (Enter).
 import { useMemo, useState } from "react";
 import { buscarEmojis, GRUPOS_EMOJI } from "../emojis";
 import { Popover } from "./Popover";
@@ -11,7 +11,7 @@ export function SeletorIcone({ ancora, aoFechar, aoEscolher, atual, emUso = [] }
   aoFechar: () => void;
   aoEscolher: (icone: string) => void;
   atual?: string | null;
-  /** os já usados (pelos tipos da bancada, pelas visões): aparecem primeiro */
+  /** os já usados (pelos tipos do workspace, pelas visões): aparecem primeiro */
   emUso?: string[];
 }) {
   const [q, setQ] = useState("");

@@ -44,7 +44,7 @@ fun PareamentoScreen(
         Text("Atelier", style = tipos.displaySmall.copy(fontSize = 44.sp, lineHeight = 54.sp))
         Text("C O M P A N I O N", style = tipos.labelMedium, color = cores.link)
         Spacer(Modifier.height(40.dp))
-        Text("Sua bancada, de perto.", style = tipos.headlineSmall, textAlign = TextAlign.Center)
+        Text("Seu workspace, de perto.", style = tipos.headlineSmall, textAlign = TextAlign.Center)
         Spacer(Modifier.height(12.dp))
         Text(
             "Acompanhe o trabalho dos agentes e responda quando precisarem de você.",

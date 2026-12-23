@@ -262,7 +262,7 @@ pub fn sanitizar_estado_plano(estado: &mut Value) {
 }
 
 pub fn criar(conn: &Connection, item_id: Option<i64>, agente: &str, cwd: Option<&str>, titulo: &str, estado: &Value) -> Res<i64> {
-    let (device, bancada_dir) = db::contexto_sync(conn)?;
+    let (device, workspace_dir) = db::contexto_sync(conn)?;
     let autor = Autor::humano_local(&device);
     let autor_json = serde_json::to_string(&autor)
         .map_err(|e| Erro::Invalido(format!("erro ao serializar autor: {e}")))?;
@@ -279,13 +279,13 @@ pub fn criar(conn: &Connection, item_id: Option<i64>, agente: &str, cwd: Option<
         && let Some(obj) = estado_gravar.as_object_mut()
         && !obj.contains_key("cwd_origem")
     {
-        match bancada_dir.as_deref() {
+        match workspace_dir.as_deref() {
             Some(dir) => match super::cross_os::resolver_cwd_para_local(
                 cwd_raw,
                 dir,
                 &std::collections::BTreeMap::new(),
             ) {
-                super::cross_os::ResolucaoCwd::InternoBancada(p_interno) => {
+                super::cross_os::ResolucaoCwd::InternoWorkspace(p_interno) => {
                     if let Ok(rel) = p_interno.strip_prefix(dir) {
                         let rel_norm: Vec<String> = rel
                             .components()
@@ -297,7 +297,7 @@ pub fn criar(conn: &Connection, item_id: Option<i64>, agente: &str, cwd: Option<
                         if !rel_norm.is_empty() {
                             obj.insert(
                                 "cwd_origem".into(),
-                                json!(format!("@bancada/{}", rel_norm.join("/"))),
+                                json!(format!("{}{}", crate::contratos_v1::prefixo_caminho_portatil_com_barra(), rel_norm.join("/"))),
                             );
                         }
                     }
@@ -349,10 +349,10 @@ pub fn criar(conn: &Connection, item_id: Option<i64>, agente: &str, cwd: Option<
         None,
         &device,
         &autor,
-        bancada_dir.as_deref(),
+        workspace_dir.as_deref(),
     )?;
     sp.commit()?;
-    super::avisar_sync_opt(bancada_dir.as_deref());
+    super::avisar_sync_opt(workspace_dir.as_deref());
     Ok(id)
 }
 
@@ -363,7 +363,7 @@ pub fn ler(conn: &Connection, id: i64) -> Res<Linha> {
 }
 
 pub fn gravar(conn: &Connection, l: &Linha) -> Res<()> {
-    let (device, bancada_dir) = db::contexto_sync(conn)?;
+    let (device, workspace_dir) = db::contexto_sync(conn)?;
     let autor = Autor::humano_local(&device);
     let sp = SavepointGuard::iniciar(conn)?;
     garantir_uuid_item(conn, l.item_id)?;
@@ -461,12 +461,12 @@ pub fn gravar(conn: &Connection, l: &Linha) -> Res<()> {
             dev_ant,
             &device,
             &autor,
-            bancada_dir.as_deref(),
+            workspace_dir.as_deref(),
         )?;
     }
     sp.commit()?;
     if deve_emitir_sync {
-        super::avisar_sync_opt(bancada_dir.as_deref());
+        super::avisar_sync_opt(workspace_dir.as_deref());
     }
     Ok(())
 }
@@ -539,7 +539,7 @@ pub fn assumir_arvore_bastao(
     os_atual: &str,
     modo_offline: bool,
 ) -> Res<Vec<i64>> {
-    let (device, bancada_dir) = db::contexto_sync(conn)?;
+    let (device, workspace_dir) = db::contexto_sync(conn)?;
     let autor = Autor::humano_local(&device);
     let agora = db::agora();
     let sp = SavepointGuard::iniciar(conn)?;
@@ -570,7 +570,7 @@ pub fn assumir_arvore_bastao(
                 dev_ant,
                 &device,
                 &autor,
-                bancada_dir.as_deref(),
+                workspace_dir.as_deref(),
             )?;
             emitiu = true;
         }
@@ -600,7 +600,7 @@ pub fn assumir_arvore_bastao(
                 dev_ant,
                 &device,
                 &autor,
-                bancada_dir.as_deref(),
+                workspace_dir.as_deref(),
             )?;
             emitiu = true;
         }
@@ -633,7 +633,7 @@ pub fn assumir_arvore_bastao(
                     dev_ant,
                     &device,
                     &autor,
-                    bancada_dir.as_deref(),
+                    workspace_dir.as_deref(),
                 )?;
                 emitiu = true;
             }
@@ -642,7 +642,7 @@ pub fn assumir_arvore_bastao(
 
     sp.commit()?;
     if emitiu {
-        super::avisar_sync_opt(bancada_dir.as_deref());
+        super::avisar_sync_opt(workspace_dir.as_deref());
     }
     Ok(arvore)
 }
@@ -658,7 +658,7 @@ pub fn atualizar_turno_bastao(
     ativo: bool,
     turno_id: Option<&str>,
 ) -> Res<()> {
-    let (device, bancada_dir) = db::contexto_sync(conn)?;
+    let (device, workspace_dir) = db::contexto_sync(conn)?;
     let autor = Autor::humano_local(&device);
     let novo_estado = if ativo { "executando" } else { "ocioso" };
     let sp = SavepointGuard::iniciar(conn)?;
@@ -696,23 +696,23 @@ pub fn atualizar_turno_bastao(
         dev_prev,
         &device,
         &autor,
-        bancada_dir.as_deref(),
+        workspace_dir.as_deref(),
     )?;
     sp.commit()?;
-    super::avisar_sync_opt(bancada_dir.as_deref());
+    super::avisar_sync_opt(workspace_dir.as_deref());
     Ok(())
 }
 
 /// Apaga a conversa e os trabalhos que ela passou, emitindo tombstones em `sync_ops` na mesma transação.
 /// Devolve os IDs apagados (filhas e a própria).
 pub fn apagar(conn: &Connection, id: i64) -> Res<Vec<i64>> {
-    let (device, bancada_dir) = db::contexto_sync(conn)?;
+    let (device, workspace_dir) = db::contexto_sync(conn)?;
     let autor = Autor::humano_local(&device);
     let sp = SavepointGuard::iniciar(conn)?;
     let apagados = apagar_interno(conn, id, &device, &autor)?;
     sp.commit()?;
     if !apagados.is_empty() {
-        super::avisar_sync_opt(bancada_dir.as_deref());
+        super::avisar_sync_opt(workspace_dir.as_deref());
     }
     Ok(apagados)
 }
@@ -801,18 +801,18 @@ fn coletar_chaves_pasta_arvore(conn: &Connection, id: i64, out: &mut Vec<String>
 
 /// Apaga a conversa (e suas tarefas filhas) do banco e limpa as pastas `<bancada>/conversas/<conversa_uuid>/`
 /// (e fallback legado `<id>/`) no disco, preservando arquivos que ainda sejam referenciados em documentos ou outras conversas.
-pub fn apagar_e_limpar(bancada: &str, conn: &Connection, id: i64) -> Res<()> {
+pub fn apagar_e_limpar(workspace: &str, conn: &Connection, id: i64) -> Res<()> {
     let mut chaves = vec![];
     coletar_chaves_pasta_arvore(conn, id, &mut chaves);
     let _ids = apagar(conn, id)?;
-    limpar_pastas_chaves(bancada, conn, &chaves);
+    limpar_pastas_chaves(workspace, conn, &chaves);
     Ok(())
 }
 
 /// Limpa `<bancada>/conversas/<conversa_uuid>/` (e fallback legado `<id>/`) para cada conversa em `ids`,
 /// preservando arquivos ainda referenciados em documentos (`itens`, `notas`, arquivos `.md` em `<bancada>/itens/`)
 /// ou em outras conversas (`conversas`, `conversa_eventos`, `conversa_tarefas`).
-pub fn limpar_pastas(bancada: &str, conn: &Connection, ids: &[i64]) {
+pub fn limpar_pastas(workspace: &str, conn: &Connection, ids: &[i64]) {
     let mut chaves = vec![];
     for &id in ids {
         if let Ok(Some(Some(uuid))) = conn
@@ -827,17 +827,17 @@ pub fn limpar_pastas(bancada: &str, conn: &Connection, ids: &[i64]) {
             chaves.push(id.to_string());
         }
     }
-    limpar_pastas_chaves(bancada, conn, &chaves);
+    limpar_pastas_chaves(workspace, conn, &chaves);
 }
 
-fn limpar_pastas_chaves(bancada: &str, conn: &Connection, chaves: &[String]) {
+fn limpar_pastas_chaves(workspace: &str, conn: &Connection, chaves: &[String]) {
     let mut alvos: Vec<(String, PathBuf, Vec<(PathBuf, String)>)> = vec![];
     let mut vistas = std::collections::HashSet::new();
     for chave in chaves {
         if !vistas.insert(chave.clone()) {
             continue;
         }
-        let Some(pasta) = pasta_da_conversa_segura(bancada, chave) else { continue };
+        let Some(pasta) = pasta_da_conversa_segura(workspace, chave) else { continue };
         let arquivos = coletar_arquivos(&pasta);
         if arquivos.is_empty() {
             let _ = std::fs::remove_dir_all(&pasta);
@@ -849,7 +849,7 @@ fn limpar_pastas_chaves(bancada: &str, conn: &Connection, chaves: &[String]) {
         return;
     }
 
-    let referencias = coletar_referencias(bancada, conn);
+    let referencias = coletar_referencias(workspace, conn);
     for (chave, pasta, arquivos) in alvos {
         let mut manter = vec![];
         let mut apagar_arqs = vec![];
@@ -874,7 +874,7 @@ fn limpar_pastas_chaves(bancada: &str, conn: &Connection, chaves: &[String]) {
 
 /// Garante que `<bancada>/conversas/<chave>` (UUID ou ID legado) existe, é um diretório real (não symlink)
 /// e está estritamente dentro de `<bancada>/conversas/`.
-fn pasta_da_conversa_segura(bancada: &str, chave: &str) -> Option<PathBuf> {
+fn pasta_da_conversa_segura(workspace: &str, chave: &str) -> Option<PathBuf> {
     let chave = chave.trim();
     if chave.is_empty()
         || chave == "."
@@ -886,7 +886,7 @@ fn pasta_da_conversa_segura(bancada: &str, chave: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    let base = Path::new(bancada).join("conversas");
+    let base = Path::new(workspace).join("conversas");
     let pasta = base.join(chave);
     let meta = std::fs::symlink_metadata(&pasta).ok()?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -941,7 +941,7 @@ fn remover_pastas_vazias(dir: &Path) {
 
 /// Textos normalizados de documentos (banco e arquivos `.md` em `<bancada>/itens/`) e de outras
 /// conversas que mencionam `conversas`.
-fn coletar_referencias(bancada: &str, conn: &Connection) -> Vec<String> {
+fn coletar_referencias(workspace: &str, conn: &Connection) -> Vec<String> {
     let mut textos = vec![];
     let consultas = [
         "SELECT corpo FROM itens WHERE corpo LIKE '%conversas%'",
@@ -962,7 +962,7 @@ fn coletar_referencias(bancada: &str, conn: &Connection) -> Vec<String> {
         }
     }
 
-    let pasta_itens = Path::new(bancada).join("itens");
+    let pasta_itens = Path::new(workspace).join("itens");
     if pasta_itens.is_dir() {
         coletar_markdowns(&pasta_itens, &mut textos);
     }
@@ -1080,7 +1080,7 @@ pub fn eventos(conn: &Connection, id: i64) -> Res<Vec<Value>> {
 /// Tira da conversa os eventos de `desde` em diante (voltar a um ponto, editar uma mensagem)
 /// e registra a operação `cortar` em `sync_ops` na mesma transação.
 pub fn cortar(conn: &Connection, id: i64, desde: usize) -> Res<()> {
-    let (device, bancada_dir) = db::contexto_sync(conn)?;
+    let (device, workspace_dir) = db::contexto_sync(conn)?;
     let autor = Autor::humano_local(&device);
     let sp = SavepointGuard::iniciar(conn)?;
     let geracao: i64 = conn
@@ -1090,7 +1090,7 @@ pub fn cortar(conn: &Connection, id: i64, desde: usize) -> Res<()> {
     conn.execute("DELETE FROM conversa_eventos WHERE conversa_id = ? AND seq >= ?", params![id, desde as i64])?;
     sync_log::registrar_cortar(conn, id, desde as i64, geracao, &device, &autor)?;
     sp.commit()?;
-    super::avisar_sync_opt(bancada_dir.as_deref());
+    super::avisar_sync_opt(workspace_dir.as_deref());
     Ok(())
 }
 
@@ -1101,9 +1101,9 @@ pub fn cortar(conn: &Connection, id: i64, desde: usize) -> Res<()> {
 /// - `emitir_sync == true`: incrementa `revisao` se for atualização e registra `upsert` em `sync_ops` na mesma transação.
 pub fn gravar_evento_com_sync(conn: &Connection, id: i64, seq: usize, ev: &Value, emitir_sync: bool) -> Res<()> {
     let ctx = if emitir_sync {
-        let (device, bancada_dir) = db::contexto_sync(conn)?;
+        let (device, workspace_dir) = db::contexto_sync(conn)?;
         let autor = Autor::humano_local(&device);
-        Some((device, autor, bancada_dir))
+        Some((device, autor, workspace_dir))
     } else {
         None
     };
@@ -1143,8 +1143,8 @@ pub fn gravar_evento_com_sync(conn: &Connection, id: i64, seq: usize, ev: &Value
             emitir_sync as i64,
         ],
     )?;
-    let bancada_notificar = ctx.as_ref().and_then(|(_, _, dir)| dir.clone());
-    if let Some((device, autor, bancada_dir)) = ctx {
+    let workspace_notificar = ctx.as_ref().and_then(|(_, _, dir)| dir.clone());
+    if let Some((device, autor, workspace_dir)) = ctx {
         let hlc_ant = hlc_anterior.as_deref().filter(|s| !s.trim().is_empty());
         let dev_ant = hlc_ant.and_then(device_de_hlc_opt);
         sync_log::registrar_upsert(
@@ -1155,12 +1155,12 @@ pub fn gravar_evento_com_sync(conn: &Connection, id: i64, seq: usize, ev: &Value
             dev_ant,
             &device,
             &autor,
-            bancada_dir.as_deref(),
+            workspace_dir.as_deref(),
         )?;
     }
     sp.commit()?;
     if emitir_sync {
-        super::avisar_sync_opt(bancada_notificar.as_deref());
+        super::avisar_sync_opt(workspace_notificar.as_deref());
     }
     Ok(())
 }
@@ -1179,7 +1179,7 @@ pub fn finalizar_eventos_pendentes_sync(conn: &Connection, conversa_id: i64) -> 
     if pendentes.is_empty() {
         return Ok(0);
     }
-    let (device, bancada_dir) = db::contexto_sync(conn)?;
+    let (device, workspace_dir) = db::contexto_sync(conn)?;
     let autor = Autor::humano_local(&device);
     let sp = SavepointGuard::iniciar(conn)?;
     for seq in &pendentes {
@@ -1191,11 +1191,11 @@ pub fn finalizar_eventos_pendentes_sync(conn: &Connection, conversa_id: i64) -> 
             None,
             &device,
             &autor,
-            bancada_dir.as_deref(),
+            workspace_dir.as_deref(),
         )?;
     }
     sp.commit()?;
-    super::avisar_sync_opt(bancada_dir.as_deref());
+    super::avisar_sync_opt(workspace_dir.as_deref());
     Ok(pendentes.len())
 }
 
@@ -1564,12 +1564,12 @@ mod testes_sync {
     }
 
     #[test]
-    fn criar_grava_cwd_origem_normalizado_para_subpasta_interna_da_bancada() {
+    fn criar_grava_cwd_origem_normalizado_para_subpasta_interna_do_workspace() {
         let dir = std::env::temp_dir().join(format!("atelier-m5-cwd-{}", Uuid::new_v4()));
         let sub = dir.join("itens").join("projeto-x");
         std::fs::create_dir_all(&sub).unwrap();
         let dev = DeviceLocal::para_teste("dev-m5", "linux");
-        let conn = db::abrir_com_device(&crate::bancada::banco_da(&dir.to_string_lossy()), &dev).unwrap();
+        let conn = db::abrir_com_device(&crate::workspace::banco_da(&dir.to_string_lossy()), &dev).unwrap();
 
         // 1. Subpasta interna -> grava estado["cwd_origem"] = "@bancada/itens/projeto-x"
         let id_sub = criar(&conn, None, "claude", Some(&sub.to_string_lossy()), "Sub", &json!({})).unwrap();

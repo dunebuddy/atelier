@@ -38,7 +38,10 @@ use super::tipos::{ErroRede, ResRede};
 use crate::chaveiro_so::{ChaveiroSo, ChaveiroSoGlobal, Disjuntor, ErroSo, MSG_TRANCADO};
 
 /// Nome do serviço dedicado no chaveiro nativo do SO para as chaves da Rede Pessoal.
-pub const SERVICO_REDE: &str = "atelier-rede";
+pub const SERVICO_REDE: &str = crate::contratos_v1::CHAVEIRO_REDE_SERVICO;
+
+/// Tipo curto congelado da chave de workspace no índice e na conta do chaveiro (`"b"`).
+const TIPO_WORKSPACE: &str = crate::contratos_v1::CHAVEIRO_REDE_TIPO_WORKSPACE;
 
 const CONTA_DIAGNOSTICO: &str = "__diagnostico_atelier_rede__";
 const VERSAO_META: u8 = 2;
@@ -63,7 +66,7 @@ pub struct AnelChavesRede {
     pub device_x25519_priv: [u8; 32],
     pub k_rede: BTreeMap<u32, [u8; 32]>,
     pub k_catalogo: BTreeMap<u32, [u8; 32]>,
-    pub k_bancada: BTreeMap<String, BTreeMap<u32, [u8; 32]>>,
+    pub k_workspace: BTreeMap<String, BTreeMap<u32, [u8; 32]>>,
     pub k_cofre_sync: BTreeMap<String, BTreeMap<u32, [u8; 32]>>,
     pub k_canal: BTreeMap<String, BTreeMap<u32, [u8; 32]>>,
 }
@@ -74,7 +77,7 @@ impl Zeroize for AnelChavesRede {
         self.device_x25519_priv.zeroize();
         zerar_mapa_versoes(&mut self.k_rede);
         zerar_mapa_versoes(&mut self.k_catalogo);
-        zerar_mapa_escopos(&mut self.k_bancada);
+        zerar_mapa_escopos(&mut self.k_workspace);
         zerar_mapa_escopos(&mut self.k_cofre_sync);
         zerar_mapa_escopos(&mut self.k_canal);
     }
@@ -96,7 +99,7 @@ impl fmt::Debug for AnelChavesRede {
                 "k_catalogo_versoes",
                 &self.k_catalogo.keys().collect::<Vec<_>>(),
             )
-            .field("k_bancada_escopos", &self.k_bancada.len())
+            .field("k_bancada_escopos", &self.k_workspace.len())
             .field("k_cofre_sync_escopos", &self.k_cofre_sync.len())
             .field("k_canal_escopos", &self.k_canal.len())
             .field("chaves", &"<oculto>")
@@ -118,7 +121,7 @@ impl AnelChavesRede {
             device_x25519_priv,
             k_rede: BTreeMap::new(),
             k_catalogo: BTreeMap::new(),
-            k_bancada: BTreeMap::new(),
+            k_workspace: BTreeMap::new(),
             k_cofre_sync: BTreeMap::new(),
             k_canal: BTreeMap::new(),
         })
@@ -147,28 +150,28 @@ impl AnelChavesRede {
     }
 
     /// Versão mais recente de `K_bancada` para `bancada_id`.
-    pub fn k_bancada_vigente(&self, bancada_id: &str) -> Option<(u32, &[u8; 32])> {
-        self.k_bancada
-            .get(bancada_id)
+    pub fn k_workspace_vigente(&self, workspace_id: &str) -> Option<(u32, &[u8; 32])> {
+        self.k_workspace
+            .get(workspace_id)
             .and_then(|m| m.iter().next_back().map(|(&v, k)| (v, k)))
     }
 
     /// Versão específica de `K_bancada` (leitura de histórico).
-    pub fn k_bancada_versao(&self, bancada_id: &str, versao: u32) -> Option<&[u8; 32]> {
-        self.k_bancada.get(bancada_id).and_then(|m| m.get(&versao))
+    pub fn k_workspace_versao(&self, workspace_id: &str, versao: u32) -> Option<&[u8; 32]> {
+        self.k_workspace.get(workspace_id).and_then(|m| m.get(&versao))
     }
 
     /// Versão mais recente de `K_cofre_sync` para `bancada_id`.
-    pub fn k_cofre_sync_vigente(&self, bancada_id: &str) -> Option<(u32, &[u8; 32])> {
+    pub fn k_cofre_sync_vigente(&self, workspace_id: &str) -> Option<(u32, &[u8; 32])> {
         self.k_cofre_sync
-            .get(bancada_id)
+            .get(workspace_id)
             .and_then(|m| m.iter().next_back().map(|(&v, k)| (v, k)))
     }
 
     /// Versão específica de `K_cofre_sync` (leitura de histórico do cofre).
-    pub fn k_cofre_sync_versao(&self, bancada_id: &str, versao: u32) -> Option<&[u8; 32]> {
+    pub fn k_cofre_sync_versao(&self, workspace_id: &str, versao: u32) -> Option<&[u8; 32]> {
         self.k_cofre_sync
-            .get(bancada_id)
+            .get(workspace_id)
             .and_then(|m| m.get(&versao))
     }
 
@@ -286,7 +289,7 @@ fn conta_chave(perfil: &str, tipo: &str, escopo: &str, versao: u32) -> ResRede<S
     match tipo {
         "r" => Ok(format!("{perfil}:k:rede:{versao}")),
         "c" => Ok(format!("{perfil}:k:cat:{versao}")),
-        "b" => Ok(format!("{perfil}:k:b:{escopo}:{versao}")),
+        TIPO_WORKSPACE => Ok(format!("{perfil}:k:{TIPO_WORKSPACE}:{escopo}:{versao}")),
         "s" => Ok(format!("{perfil}:k:cofre:{escopo}:{versao}")),
         "n" => Ok(format!("{perfil}:k:canal:{escopo}:{versao}")),
         outro => Err(ErroRede::FormatoInvalido(format!(
@@ -359,8 +362,8 @@ fn montar_itens_e_chaves(
 
     adicionar_mapa("r", "", &anel.k_rede)?;
     adicionar_mapa("c", "", &anel.k_catalogo)?;
-    for (escopo, mapa) in &anel.k_bancada {
-        adicionar_mapa("b", escopo, mapa)?;
+    for (escopo, mapa) in &anel.k_workspace {
+        adicionar_mapa(TIPO_WORKSPACE, escopo, mapa)?;
     }
     for (escopo, mapa) in &anel.k_cofre_sync {
         adicionar_mapa("s", escopo, mapa)?;
@@ -555,7 +558,7 @@ fn carregar_anel_do_backend(
         device_x25519_priv: de_hex(&meta.x)?,
         k_rede: BTreeMap::new(),
         k_catalogo: BTreeMap::new(),
-        k_bancada: BTreeMap::new(),
+        k_workspace: BTreeMap::new(),
         k_cofre_sync: BTreeMap::new(),
         k_canal: BTreeMap::new(),
     };
@@ -582,8 +585,8 @@ fn carregar_anel_do_backend(
                 "c" => {
                     anel.k_catalogo.insert(ver, chave);
                 }
-                "b" => {
-                    anel.k_bancada
+                TIPO_WORKSPACE => {
+                    anel.k_workspace
                         .entry(item.e.clone())
                         .or_default()
                         .insert(ver, chave);
@@ -1016,6 +1019,15 @@ impl CofreChavesRede for ChaveiroIndisponivelSimulado {
 mod testes {
     use super::*;
 
+    #[test]
+    fn kat_v075_contas_do_chaveiro_da_rede() {
+        assert_eq!(SERVICO_REDE, "atelier-rede");
+        assert_eq!(conta_chave("p", "b", "bancada:u", 3).unwrap(), "p:k:b:bancada:u:3");
+        assert_eq!(conta_chave("p", "s", "cofre:u", 1).unwrap(), "p:k:cofre:cofre:u:1");
+        assert_eq!(conta_chave("p", "n", "canal:u", 2).unwrap(), "p:k:canal:canal:u:2");
+        assert_eq!(conta_chave("p", "r", "", 4).unwrap(), "p:k:rede:4");
+    }
+
     fn anel_exemplo() -> AnelChavesRede {
         let mut anel = AnelChavesRede::gerar_novo_dispositivo().unwrap();
         anel.k_rede.insert(1, [0x11; 32]);
@@ -1025,7 +1037,7 @@ mod testes {
         let mut b_versoes = BTreeMap::new();
         b_versoes.insert(1, [0x31; 32]);
         b_versoes.insert(2, [0x32; 32]);
-        anel.k_bancada.insert("bancada-trabalho".into(), b_versoes);
+        anel.k_workspace.insert("bancada-trabalho".into(), b_versoes);
 
         // Chave do cofre estritamente independente de K_bancada
         let mut c_versoes = BTreeMap::new();
@@ -1058,11 +1070,11 @@ mod testes {
         assert_eq!(carregado.k_rede_vigente(), Some((2, &[0x12; 32])));
         assert_eq!(carregado.k_catalogo_vigente(), Some((1, &[0x21; 32])));
         assert_eq!(
-            carregado.k_bancada_vigente("bancada-trabalho"),
+            carregado.k_workspace_vigente("bancada-trabalho"),
             Some((2, &[0x32; 32]))
         );
         assert_eq!(
-            carregado.k_bancada_versao("bancada-trabalho", 1),
+            carregado.k_workspace_versao("bancada-trabalho", 1),
             Some(&[0x31; 32])
         );
         assert_eq!(
@@ -1071,7 +1083,7 @@ mod testes {
         );
         assert_ne!(
             carregado
-                .k_bancada_vigente("bancada-trabalho")
+                .k_workspace_vigente("bancada-trabalho")
                 .map(|(_, k)| k),
             carregado
                 .k_cofre_sync_vigente("bancada-trabalho")
@@ -1099,7 +1111,7 @@ mod testes {
     }
 
     #[test]
-    fn chaveiro_20_bancadas_5_rotacoes_respeita_limite_windows() {
+    fn chaveiro_20_workspaces_5_rotacoes_respeita_limite_windows() {
         let ch = ChaveiroMemoria::novo();
         let mut anel = AnelChavesRede::gerar_novo_dispositivo().unwrap();
         let perfil = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
@@ -1117,7 +1129,7 @@ mod testes {
                 mb.insert(v, [((b * 7 + v) & 0xFF) as u8; 32]);
                 mc.insert(v, [((b * 13 + v + 1) & 0xFF) as u8; 32]);
             }
-            anel.k_bancada.insert(bid.clone(), mb);
+            anel.k_workspace.insert(bid.clone(), mb);
             anel.k_cofre_sync.insert(bid, mc);
         }
 
@@ -1242,7 +1254,7 @@ mod testes {
         assert_eq!(anel.device_x25519_priv, [0u8; 32]);
         assert!(anel.k_rede.is_empty());
         assert!(anel.k_catalogo.is_empty());
-        assert!(anel.k_bancada.is_empty());
+        assert!(anel.k_workspace.is_empty());
         assert!(anel.k_cofre_sync.is_empty());
         assert!(anel.k_canal.is_empty());
     }
@@ -1297,7 +1309,7 @@ mod testes {
             let mut m = BTreeMap::new();
             m.insert(1, [b as u8; 32]);
             anel_v2
-                .k_bancada
+                .k_workspace
                 .insert(format!("bancada-grande-b4-{b:04}-abcdef123456"), m);
         }
 

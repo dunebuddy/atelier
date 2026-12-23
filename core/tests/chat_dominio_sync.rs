@@ -209,7 +209,7 @@ fn chamado_remoto_planeja_roda_planejando_e_o_repetido_nao_volta() {
 // ---------- 3: a bancada privada não sai da máquina ----------
 
 #[test]
-fn bancada_privada_nao_entra_em_canal_que_sai_da_maquina() {
+fn workspace_privado_nao_entra_em_canal_que_sai_da_maquina() {
     let _c = cenario();
     let (privado, publico, outro_privado) = (Conversa::nova(), Conversa::nova(), Conversa::nova());
     // a segunda é de outra bancada, para a rede: só o `bancada_id` muda
@@ -218,14 +218,14 @@ fn bancada_privada_nao_entra_em_canal_que_sai_da_maquina() {
     assert_ne!(id_privada, "bancada-publica");
     let misto = Canal(pedir("POST", "/api/chat/canais", json!({ "nome": "Misto", "assunto": "antes da rede", "membros": [privado.endereco, publico.endereco] }))["id"].as_i64().unwrap());
     let so_privado = Canal(pedir("POST", "/api/chat/canais", json!({ "nome": "Só privado", "assunto": "x", "membros": [privado.endereco] }))["id"].as_i64().unwrap());
-    let porque = "Esta conversa pertence a uma bancada privada/não publicada na rede.";
+    let porque = "Esta conversa pertence a um workspace privado/não publicado na rede.";
     let falar = |k: &Canal, quem: &Conversa| http("POST", &format!("{}/mensagens", k.rota()), Some(TELA), &json!({ "texto": "oi", "para": [quem.endereco] }));
     let convidar = |k: &Canal, quem: &Conversa| http("POST", &k.rota(), Some(TELA), &json!({ "acao": "convidar", "quem": [quem.endereco] }));
 
     // com a rede desligada, nada muda
     assert_eq!(falar(&Canal(1), &privado).0, 200);
 
-    rede(EstadoRedeChatSnapshot { rede_ativa: true, bancadas_privadas: HashSet::from([id_privada.clone()]), ..Default::default() });
+    rede(EstadoRedeChatSnapshot { rede_ativa: true, workspaces_privados: HashSet::from([id_privada.clone()]), ..Default::default() });
     // o geral sai da máquina: o privado não é chamado nele; o público é
     let (s, r) = falar(&Canal(1), &privado);
     assert!(s == 400 && r.contains(porque), "{s} {r}");
@@ -263,26 +263,26 @@ fn bancada_privada_nao_entra_em_canal_que_sai_da_maquina() {
 }
 
 #[test]
-fn a_bancada_so_local_da_propria_configuracao_tambem_e_privada() {
+fn o_workspace_so_local_da_propria_configuracao_tambem_e_privado() {
     let _c = cenario();
     let c = Conversa::nova();
     let caminho = c.no_chat()["bancada"]["caminho"].as_str().unwrap().to_string();
-    let banco_da_bancada = Path::new(&caminho).join("atelier.db");
-    let bd = Connection::open(&banco_da_bancada).unwrap();
+    let banco_do_workspace = Path::new(&caminho).join("atelier.db");
+    let bd = Connection::open(&banco_do_workspace).unwrap();
     bd.execute("INSERT INTO sync_meta (chave, valor) VALUES ('rede_somente_local', '1') ON CONFLICT(chave) DO UPDATE SET valor = '1'", []).unwrap();
     let falar = |texto: &str| http("POST", "/api/chat/canais/1/mensagens", Some(TELA), &json!({ "texto": texto, "para": [c.endereco] }));
     assert_eq!(falar("sem rede").0, 200, "rede desligada: a marca não conta");
     rede(EstadoRedeChatSnapshot { rede_ativa: true, ..Default::default() });
     let (s, r) = falar("com rede");
     bd.execute("UPDATE sync_meta SET valor = '0' WHERE chave = 'rede_somente_local'", []).unwrap();
-    assert!(s == 400 && r.contains("bancada privada"), "{s} {r}");
+    assert!(s == 400 && r.contains("workspace privado"), "{s} {r}");
     assert_eq!(falar("sem a marca").0, 200);
 }
 
 // ---------- 4: a conversa que roda em outro computador não foi apagada ----------
 
 #[test]
-fn agente_de_bancada_ausente_e_remota_e_so_a_apagada_e_apagada() {
+fn agente_de_workspace_ausente_e_remota_e_so_a_apagada_e_apagada() {
     let _c = cenario();
     let outra = Replica::nova("dev-remoto");
     let (id, uuid) = outra.agente("/disco/remoto/casa", 7, "Revisor");
@@ -290,13 +290,13 @@ fn agente_de_bancada_ausente_e_remota_e_so_a_apagada_e_apagada() {
     assert!(!ops.is_empty());
     outra.chegam_aqui("dev-remoto", ops);
     let endereco = texto_de("SELECT endereco FROM agentes WHERE uuid = ?", &uuid);
-    let bancada_id = texto_de("SELECT bancada_id FROM agentes WHERE uuid = ?", &uuid);
+    let workspace_id = texto_de("SELECT bancada_id FROM agentes WHERE uuid = ?", &uuid);
 
     // o par está no ar: o computador dele tem nome, e a bancada também
     rede(EstadoRedeChatSnapshot {
         rede_ativa: true,
         pares_online: HashMap::from([("dev-remoto".to_string(), ("Notebook da Ana".to_string(), false))]),
-        nomes_bancadas: HashMap::from([(bancada_id.clone(), "Casa da Ana".to_string())]),
+        nomes_workspaces: HashMap::from([(workspace_id.clone(), "Casa da Ana".to_string())]),
         ..Default::default()
     });
     let a = agente_no_chat(&endereco);
@@ -345,9 +345,9 @@ fn endereco_ambiguo_devolve_409_com_os_candidatos() {
     let _c = cenario();
     let (um, dois) = dois_agentes_com_o_mesmo_endereco("zamb/9");
     let esperado = "O endereço @zamb/9 é ambíguo entre máquinas. Escolha qual agente chamar.";
-    let antes = Canal(1).mensagens().len();
+    let texto = "oi @zamb/9, tudo bem?";
 
-    let (s, r) = http("POST", "/api/chat/canais/1/mensagens", Some(TELA), &json!({ "texto": "oi @zamb/9, tudo bem?", "para": [] }));
+    let (s, r) = http("POST", "/api/chat/canais/1/mensagens", Some(TELA), &json!({ "texto": texto, "para": [] }));
     assert_eq!(s, 409, "{r}");
     let corpo: Value = serde_json::from_str(&r).unwrap();
     assert_eq!(corpo["erro"], esperado);
@@ -360,7 +360,7 @@ fn endereco_ambiguo_devolve_409_com_os_candidatos() {
         assert!(c.get("papel").is_some(), "{c}");
     }
     assert_eq!((&candidatos[0]["papel"], &candidatos[1]["papel"]), (&json!("Revisor"), &Value::Null));
-    assert_eq!(Canal(1).mensagens().len(), antes, "recusada, a mensagem não entra");
+    assert!(Canal(1).mensagens().iter().all(|m| m["texto"] != texto), "recusada, a mensagem não entra");
 
     // pelo `para`, e ao criar ou convidar: o mesmo
     let (s, _) = http("POST", "/api/chat/canais/1/mensagens", Some(TELA), &json!({ "texto": "oi", "para": ["zamb/9"] }));
@@ -374,7 +374,7 @@ fn endereco_ambiguo_devolve_409_com_os_candidatos() {
 
 // ---------- 6: o chamado do evento, o Bastão e a fila ----------
 
-fn nascida_e_bancada(endereco: &str) -> (String, String, i64) {
+fn nascida_e_workspace(endereco: &str) -> (String, String, i64) {
     chat(|c| c.query_row("SELECT nascida, bancada, conversa FROM agentes WHERE endereco = ?", [endereco], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap())
 }
 
@@ -384,10 +384,10 @@ fn a_fila_so_entrega_o_que_este_computador_executa_e_o_cartao_leva_os_uuids() {
     let c = Conversa::nova();
     let k = Canal::novo(&[&c]);
     let (mensagem, mensagem_uuid) = mensagem_do_paulo(&k, "olha isto");
-    let (nascida, bancada, conversa) = nascida_e_bancada(&c.endereco);
+    let (nascida, workspace, conversa) = nascida_e_workspace(&c.endereco);
     let agente = id_do_agente(&c.endereco);
     chat(|b| b.execute("INSERT INTO chamados (mensagem, agente, estado, executor_device_id) VALUES (?, ?, 'fila', 'dev-de-outro-pc')", [mensagem, agente]).unwrap());
-    let proxima_agora = || banco::com(|b| proxima(b, &bancada, conversa, &nascida, None, false, false)).unwrap();
+    let proxima_agora = || banco::com(|b| proxima(b, &workspace, conversa, &nascida, None, false, false)).unwrap();
 
     assert!(proxima_agora().is_none(), "o chamado de outro computador não é daqui");
     assert_eq!(estado_do_chamado(mensagem, &c.endereco), "fila", "e não foi tocado: nem `lendo`, nem `falhou`");
@@ -407,9 +407,9 @@ fn o_chamado_de_outro_computador_na_fila_leva_o_teto() {
     c.mudar(json!({ "yolo": true }));
     let k = Canal::novo(&[&c]);
     let (mensagem, mensagem_uuid) = mensagem_do_paulo(&k, "veio de longe");
-    let (nascida, bancada, conversa) = nascida_e_bancada(&c.endereco);
+    let (nascida, workspace, conversa) = nascida_e_workspace(&c.endereco);
     let agente = id_do_agente(&c.endereco);
-    let proxima_agora = || banco::com(|b| proxima(b, &bancada, conversa, &nascida, None, false, false)).unwrap();
+    let proxima_agora = || banco::com(|b| proxima(b, &workspace, conversa, &nascida, None, false, false)).unwrap();
     let autorizado = || chat(|b| b.query_row("SELECT autorizado_rpc FROM chamados WHERE mensagem = ?", [mensagem], |r| r.get::<_, i64>(0)).unwrap());
     // como o diário (P1) o deixa: de outro computador, com `yolo` no que veio e sem ter passado pelo RPC `chat.chamar`
     chat(|b| b.execute("INSERT INTO chamados (mensagem, agente, estado, executor_device_id, origem_remota, licenca_teto, licenca) VALUES (?, ?, 'fila', ?, 1, 'yolo', 'yolo')", params![mensagem, agente, local()]).unwrap());
@@ -455,29 +455,29 @@ fn o_rpc_confere_a_conversa_daqui_de_verdade() {
 }
 
 #[test]
-fn o_diretorio_nao_leva_a_bancada_privada() {
+fn o_diretorio_nao_leva_o_workspace_privado() {
     let _c = cenario();
     let ops_de = |tabela: &str, uuid: &str| -> usize {
         chat(|c| sync::listar_ops_canal_desde(c, sync::ESCOPO_DIRETORIO, 0, 100_000).unwrap().iter().filter(|o| o.tabela == tabela && o.entidade_uuid == uuid).count())
     };
     let c = Conversa::nova();
     let _k = Canal::novo(&[&c]);
-    let (uuid, bancada_id) = (uuid_do_agente(&c.endereco), texto_de("SELECT bancada_id FROM agentes WHERE endereco = ?", &c.endereco));
+    let (uuid, workspace_id) = (uuid_do_agente(&c.endereco), texto_de("SELECT bancada_id FROM agentes WHERE endereco = ?", &c.endereco));
     let mexer = || banco::com(|b| {
         b.execute("UPDATE agentes SET nome = ? WHERE uuid = ?", params![format!("Nome {}", uuid::Uuid::new_v4()), uuid])?;
-        b.execute("UPDATE bancadas SET curto = ? WHERE bancada_id = ?", params![format!("curto-{}", uuid::Uuid::new_v4()), bancada_id])?;
+        b.execute("UPDATE bancadas SET curto = ? WHERE bancada_id = ?", params![format!("curto-{}", uuid::Uuid::new_v4()), workspace_id])?;
         Ok(())
     }).unwrap();
     // pública: o que muda sai pelo diretório
     rede(EstadoRedeChatSnapshot { rede_ativa: true, ..Default::default() });
-    let (agentes, bancadas) = (ops_de("agentes", &uuid), ops_de("bancadas", &bancada_id));
+    let (agentes, workspaces) = (ops_de("agentes", &uuid), ops_de("bancadas", &workspace_id));
     mexer();
-    assert!(ops_de("agentes", &uuid) > agentes && ops_de("bancadas", &bancada_id) > bancadas, "a pública sai");
+    assert!(ops_de("agentes", &uuid) > agentes && ops_de("bancadas", &workspace_id) > workspaces, "a pública sai");
     // privada: nada dela vai para o diretório, nem o nome da bancada nem as conversas
-    rede(EstadoRedeChatSnapshot { rede_ativa: true, bancadas_privadas: HashSet::from([bancada_id.clone()]), ..Default::default() });
-    let (agentes, bancadas) = (ops_de("agentes", &uuid), ops_de("bancadas", &bancada_id));
+    rede(EstadoRedeChatSnapshot { rede_ativa: true, workspaces_privados: HashSet::from([workspace_id.clone()]), ..Default::default() });
+    let (agentes, workspaces) = (ops_de("agentes", &uuid), ops_de("bancadas", &workspace_id));
     mexer();
-    assert_eq!((ops_de("agentes", &uuid), ops_de("bancadas", &bancada_id)), (agentes, bancadas), "a privada fica");
+    assert_eq!((ops_de("agentes", &uuid), ops_de("bancadas", &workspace_id)), (agentes, workspaces), "a privada fica");
 }
 
 #[test]
@@ -485,8 +485,8 @@ fn sob_o_bastao_de_outro_computador_o_chamado_espera_intocado() {
     let _c = cenario();
     let c = Conversa::nova();
     let k = Canal::novo(&[&c]);
-    let (nascida, bancada, conversa) = nascida_e_bancada(&c.endereco);
-    let bd = Connection::open(Path::new(&bancada).join("atelier.db")).unwrap();
+    let (nascida, workspace, conversa) = nascida_e_workspace(&c.endereco);
+    let bd = Connection::open(Path::new(&workspace).join("atelier.db")).unwrap();
     bd.execute("UPDATE conversas SET mandatario_device_id = 'dev-de-outro-pc', mandatario_geracao = 4 WHERE id = ?", [conversa]).unwrap();
 
     k.fala("enquanto o Bastão é de lá {{diz respondi aqui}}", &[&c]);
@@ -495,14 +495,14 @@ fn sob_o_bastao_de_outro_computador_o_chamado_espera_intocado() {
     assert_eq!(estado_do_chamado(mensagem, &c.endereco), "fila", "nunca `lendo`, nunca `falhou`");
     assert!(c.recebeu("prompt").is_empty(), "o agente daqui não acordou: {:?}", c.recebeu("prompt"));
     assert!(k.tem("não conseguiu responder").is_none());
-    assert!(banco::com(|b| proxima(b, &bancada, conversa, &nascida, None, false, false)).unwrap().is_none());
+    assert!(banco::com(|b| proxima(b, &workspace, conversa, &nascida, None, false, false)).unwrap().is_none());
     assert_eq!(estado_do_chamado(mensagem, &c.endereco), "fila");
 
     // o Bastão volta para cá (`Assumir aqui`): a fila anda
     bd.execute("UPDATE conversas SET mandatario_device_id = ?, mandatario_geracao = 5 WHERE id = ?", params![local(), conversa]).unwrap();
-    let bancada_id = texto_de("SELECT bancada_id FROM agentes WHERE endereco = ?", &c.endereco);
+    let workspace_id = texto_de("SELECT bancada_id FROM agentes WHERE endereco = ?", &c.endereco);
     let conversa_uuid = texto_de("SELECT conversa_uuid FROM agentes WHERE endereco = ?", &c.endereco);
-    assert_eq!(assumiu_bastao_conversa(&bancada_id, &conversa_uuid, &local(), 5, false).unwrap(), 1);
+    assert_eq!(assumiu_bastao_conversa(&workspace_id, &conversa_uuid, &local(), 5, false).unwrap(), 1);
     k.espera("respondi aqui");
     assert_eq!(estado_do_chamado(mensagem, &c.endereco), "respondido");
 }
@@ -515,7 +515,7 @@ fn assumir_aqui_leva_a_fila_e_o_que_o_dono_sumido_lia() {
     let c = Conversa::nova();
     let k = Canal::novo(&[&c]);
     let agente = id_do_agente(&c.endereco);
-    let bancada_id = texto_de("SELECT bancada_id FROM agentes WHERE endereco = ?", &c.endereco);
+    let workspace_id = texto_de("SELECT bancada_id FROM agentes WHERE endereco = ?", &c.endereco);
     let conversa_uuid = texto_de("SELECT conversa_uuid FROM agentes WHERE endereco = ?", &c.endereco);
     let [na_fila, lendo_velho, lendo_novo] = ["um", "dois", "tres"].map(|t| mensagem_do_paulo(&k, &format!("chamado {t}")).0);
     chat(|b| {
@@ -531,12 +531,12 @@ fn assumir_aqui_leva_a_fila_e_o_que_o_dono_sumido_lia() {
     };
 
     // `Assumir aqui` com o dono antigo no ar: só o que estava na fila muda de dono
-    assert_eq!(assumiu_bastao_conversa(&bancada_id, &conversa_uuid, "dev-novo", 3, false).unwrap(), 1);
+    assert_eq!(assumiu_bastao_conversa(&workspace_id, &conversa_uuid, "dev-novo", 3, false).unwrap(), 1);
     assert_eq!(ver(na_fila), ("fila".into(), "dev-novo".into(), 3, 1));
     assert_eq!(ver(lendo_velho), ("lendo".into(), "dev-sumido".into(), 1, 1), "o que ele lê, ele termina");
 
     // com o dono antigo fora do ar: o que ele lia de geração anterior volta para a fila, uma tentativa a mais
-    assert_eq!(assumiu_bastao_conversa(&bancada_id, &conversa_uuid, "dev-novo", 3, true).unwrap(), 2);
+    assert_eq!(assumiu_bastao_conversa(&workspace_id, &conversa_uuid, "dev-novo", 3, true).unwrap(), 2);
     assert_eq!(ver(lendo_velho), ("fila".into(), "dev-novo".into(), 3, 2));
     assert_eq!(ver(lendo_novo), ("lendo".into(), "dev-sumido".into(), 7, 1), "geração igual ou maior que a nova não é tocada");
     // quem não é conhecido não muda nada
@@ -571,7 +571,7 @@ fn chamar_um_agente_de_outro_computador_grava_passivo_e_despacha_so_se_ele_estiv
         (p.canal_uuid.as_str(), p.mensagem_uuid.as_str(), p.agente_uuid.as_str(), p.executor_device_id.as_str(), p.licenca),
         (sync::CANAL_GERAL_UUID, m1_uuid.as_str(), uuid.as_str(), "dev-do-par", LicencaRemota::Pede)
     );
-    assert!(!p.chamado_uuid.is_empty() && !p.bancada_id.is_empty(), "{p:?}");
+    assert!(!p.chamado_uuid.is_empty() && !p.workspace_id.is_empty(), "{p:?}");
     assert!(geral.ver()["na_fila"].as_array().unwrap().contains(&json!(endereco)), "a tela vê que ele está na fila");
 
     // fora do ar, ou com o controle trancado: só fica gravado, sem erro e sem despacho

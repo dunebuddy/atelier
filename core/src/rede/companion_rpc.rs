@@ -9,7 +9,7 @@
 //!   (que lê com `opt*`) os ignora.
 //! - **Verificador `assinatura_permissao_v2`**: ECDSA P-256/SHA-256 (DER) com `ring`, chave SPKI DER
 //!   do Android Keystore (ou ponto cru de 65 bytes) e os bytes canônicos de `AssinaturaPermissaoV2.kt`.
-//! - **Confinamento do workspace** (explorar/abrir arquivo): `entrada_id` opacos com TTL, sem `..`,
+//! - **Confinamento da pasta de trabalho** (explorar/abrir arquivo): `entrada_id` opacos com TTL, sem `..`,
 //!   caminho absoluto, UNC, drive, ADS, symlink/reparse point, `.atelier-versoes`, `.atelier-quarentena`,
 //!   `.git`, `node_modules`, `target`, `cofre.db` e `cofre.db-*`.
 //! - **Transferência P0 restrita** em chunks de 512 KiB, presa ao dispositivo, à bancada, à conversa e
@@ -37,7 +37,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use super::gerente::{
-    MensagemControleRede, RedeGerente, agora_unix_secs, eh_bancada_somente_local, ler_bancada_id_existente,
+    MensagemControleRede, RedeGerente, agora_unix_secs, eh_workspace_somente_local, ler_workspace_id_existente,
 };
 use crate::conversa::EstadoVivaResumo;
 use crate::sync::identidade::DeviceLocal;
@@ -131,7 +131,8 @@ pub struct CapacidadesConversaWire {
     #[serde(default)]
     pub ler_anexos: bool,
     #[serde(default)]
-    pub listar_workspace: bool,
+    #[serde(rename = "listar_workspace")]
+    pub listar_pasta_trabalho: bool,
     #[serde(default)]
     pub exportar_arquivo: bool,
 }
@@ -151,7 +152,8 @@ pub struct ConversaResumoWire {
     #[serde(default)]
     pub em_andamento: bool,
     #[serde(default)]
-    pub tem_workspace: bool,
+    #[serde(rename = "tem_workspace")]
+    pub tem_pasta_trabalho: bool,
     #[serde(default)]
     pub tem_plano: bool,
     /// Pendências abertas (permissão + pergunta + ajuda); as conversas com mais pendências vêm primeiro.
@@ -164,7 +166,7 @@ fn padrao_verdadeiro() -> bool {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct EntradaWorkspaceWire {
+pub struct EntradaPastaTrabalhoWire {
     pub caminho: String,
     #[serde(default)]
     pub pasta: bool,
@@ -440,9 +442,9 @@ pub fn verificar_assinatura_permissao_v2(
         .map_err(|_| "assinatura ECDSA P-256 da permissão remota inválida")
 }
 
-// ---------- Confinamento do workspace ----------
+// ---------- Confinamento da pasta de trabalho ----------
 
-/// Erro tipado de uma operação de workspace: `codigo` estável + mensagem para o app.
+/// Erro tipado de uma operação da pasta de trabalho: `codigo` estável + mensagem para o app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ErroCompanion {
     pub codigo: &'static str,
@@ -462,7 +464,7 @@ impl ErroCompanion {
     }
 }
 
-/// O nome é proibido no workspace do Companion (`.git`, `node_modules`, `cofre.db*`, versões, quarentena…)?
+/// O nome é proibido na pasta de trabalho do Companion (`.git`, `node_modules`, `cofre.db*`, versões, quarentena…)?
 pub fn nome_excluido(nome: &str) -> bool {
     let baixo = nome.to_lowercase();
     NOMES_EXCLUIDOS.contains(&baixo.as_str()) || baixo.starts_with("cofre.db")
@@ -475,9 +477,9 @@ fn parece_nome_curto_83(seg: &str) -> bool {
         .is_some_and(|(_, sufixo)| !sufixo.is_empty() && sufixo.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Valida e normaliza um caminho relativo ao workspace (`""` = a raiz): separador `/`, nada de `.`/`..`,
+/// Valida e normaliza um caminho relativo à pasta de trabalho (`""` = a raiz): separador `/`, nada de `.`/`..`,
 /// caminho absoluto, `\`, UNC, drive/ADS (`:`), byte nulo, nome terminado em ponto/espaço, alias 8.3 nem nome excluído.
-pub fn normalizar_caminho_workspace(rel: &str) -> Result<Vec<String>, ErroCompanion> {
+pub fn normalizar_caminho_pasta_trabalho(rel: &str) -> Result<Vec<String>, ErroCompanion> {
     let invalido = |m: &str| ErroCompanion::novo("caminho_invalido", m);
     if rel.contains('\0') || rel.contains('\\') || rel.contains(':') {
         return Err(invalido("caminho com caractere proibido (nulo, barra invertida ou dois-pontos)"));
@@ -576,13 +578,13 @@ fn validar_componentes_canonicos(
         let std::path::Component::Normal(os) = comp else {
             return Err(ErroCompanion::novo(
                 "caminho_proibido",
-                "componente canônico inválido no workspace",
+                "componente canônico inválido na pasta de trabalho",
             ));
         };
         let Some(s) = os.to_str() else {
             return Err(ErroCompanion::novo(
                 "caminho_proibido",
-                "nome de arquivo não-UTF-8 no workspace",
+                "nome de arquivo não-UTF-8 na pasta de trabalho",
             ));
         };
         if nome_excluido(s) || s.ends_with('.') || s.ends_with(' ') || parece_nome_curto_83(s) {
@@ -623,7 +625,7 @@ pub fn resolver_confinado(
         if eh_link_ou_reparse(&meta) {
             return Err(ErroCompanion::novo(
                 "caminho_proibido",
-                "symlinks e pontos de reanálise são proibidos no workspace remoto",
+                "symlinks e pontos de reanálise são proibidos na pasta de trabalho remota",
             ));
         }
         let ultimo = i + 1 == partes.len();
@@ -650,7 +652,7 @@ pub fn resolver_confinado(
         if pedido.contains('~') && !pedido.eq_ignore_ascii_case(real) {
             return Err(ErroCompanion::novo(
                 "caminho_proibido",
-                "nome curto (8.3) proibido no workspace remoto",
+                "nome curto (8.3) proibido na pasta de trabalho remota",
             ));
         }
     }
@@ -669,7 +671,7 @@ pub fn abrir_arquivo_confinado(
         if e.raw_os_error() == Some(libc::ELOOP) {
             return ErroCompanion::novo(
                 "caminho_proibido",
-                "symlinks e pontos de reanálise são proibidos no workspace remoto",
+                "symlinks e pontos de reanálise são proibidos na pasta de trabalho remota",
             );
         }
         let _ = e;
@@ -681,7 +683,7 @@ pub fn abrir_arquivo_confinado(
     if eh_link_ou_reparse(&meta) {
         return Err(ErroCompanion::novo(
             "caminho_proibido",
-            "symlinks e pontos de reanálise são proibidos no workspace remoto",
+            "symlinks e pontos de reanálise são proibidos na pasta de trabalho remota",
         ));
     }
     if !meta.file_type().is_file() {
@@ -690,7 +692,7 @@ pub fn abrir_arquivo_confinado(
     if tem_multiplos_links(&meta) {
         return Err(ErroCompanion::novo(
             "caminho_proibido",
-            "hardlinks são proibidos no workspace remoto",
+            "hardlinks são proibidos na pasta de trabalho remota",
         ));
     }
     Ok((file, meta, abs))
@@ -801,12 +803,12 @@ pub fn sha256_arquivo(caminho: &Path) -> std::io::Result<String> {
     Ok(hex(&h.finalize()))
 }
 
-/// Resolve a pasta de trabalho (workspace) de uma conversa dentro da bancada:
+/// Resolve a pasta de trabalho de uma conversa dentro do workspace:
 /// - com documento vinculado e `pasta` válida estritamente sob `<bancada>/itens/` (sem nenhum componente excluído);
 /// - quando sem pasta de documento: `<bancada>/conversas/<conversa_uuid>` (estritamente sob `<bancada>/conversas/`, sem excluídos);
 /// - senão `workspace_indisponivel`.
-pub fn resolver_workspace(
-    bancada: &Path,
+pub fn resolver_pasta_trabalho(
+    workspace: &Path,
     conn: &Connection,
     item_id: Option<i64>,
     conversa_uuid: &str,
@@ -817,19 +819,19 @@ pub fn resolver_workspace(
             "esta conversa não tem pasta de trabalho",
         )
     };
-    let bancada_canon = bancada.canonicalize().map_err(|_| indisponivel())?;
+    let workspace_canon = workspace.canonicalize().map_err(|_| indisponivel())?;
     if let Some(iid) = item_id
         && let Ok(item) = crate::db::ler_item(conn, iid)
         && let Some(pasta) = item.pasta.as_deref().map(str::trim).filter(|p| !p.is_empty())
     {
         let p = PathBuf::from(pasta);
-        let itens_dir = bancada.join("itens");
+        let itens_dir = workspace.join("itens");
         let meta_itens = std::fs::symlink_metadata(&itens_dir).map_err(|_| indisponivel())?;
         if eh_link_ou_reparse(&meta_itens) || !meta_itens.is_dir() {
             return Err(indisponivel());
         }
         let itens_canon = itens_dir.canonicalize().map_err(|_| indisponivel())?;
-        if !itens_canon.starts_with(&bancada_canon) || itens_canon == bancada_canon {
+        if !itens_canon.starts_with(&workspace_canon) || itens_canon == workspace_canon {
             return Err(indisponivel());
         }
         let meta = std::fs::symlink_metadata(&p).map_err(|_| indisponivel())?;
@@ -840,12 +842,12 @@ pub fn resolver_workspace(
         if !canon.starts_with(&itens_canon) || canon == itens_canon {
             return Err(indisponivel());
         }
-        let comps = validar_componentes_canonicos(&bancada_canon, &canon).map_err(|_| indisponivel())?;
+        let comps = validar_componentes_canonicos(&workspace_canon, &canon).map_err(|_| indisponivel())?;
         if comps.len() < 2 {
             return Err(indisponivel());
         }
         // Garante ausência de symlinks intermediários entre `<bancada>` e o alvo.
-        let mut cursor = bancada.to_path_buf();
+        let mut cursor = workspace.to_path_buf();
         for c in &comps {
             cursor.push(c);
             let m = std::fs::symlink_metadata(&cursor).map_err(|_| indisponivel())?;
@@ -867,7 +869,7 @@ pub fn resolver_workspace(
     {
         return Err(indisponivel());
     }
-    let base = bancada.join("conversas");
+    let base = workspace.join("conversas");
     let meta_base = std::fs::symlink_metadata(&base).map_err(|_| indisponivel())?;
     if eh_link_ou_reparse(&meta_base) || !meta_base.is_dir() {
         return Err(indisponivel());
@@ -878,14 +880,14 @@ pub fn resolver_workspace(
         return Err(indisponivel());
     }
     let base_canon = base.canonicalize().map_err(|_| indisponivel())?;
-    if !base_canon.starts_with(&bancada_canon) || base_canon == bancada_canon {
+    if !base_canon.starts_with(&workspace_canon) || base_canon == workspace_canon {
         return Err(indisponivel());
     }
     let canon = pasta.canonicalize().map_err(|_| indisponivel())?;
     if !canon.starts_with(&base_canon) || canon == base_canon {
         return Err(indisponivel());
     }
-    let comps = validar_componentes_canonicos(&bancada_canon, &canon).map_err(|_| indisponivel())?;
+    let comps = validar_componentes_canonicos(&workspace_canon, &canon).map_err(|_| indisponivel())?;
     if comps.len() < 2 {
         return Err(indisponivel());
     }
@@ -896,16 +898,16 @@ pub fn resolver_workspace(
 
 /// Contexto da sessão a que um `entrada_id`/`transferencia_id` está preso.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SessaoWorkspace {
+pub struct SessaoPastaTrabalho {
     pub device_pub: [u8; 32],
-    pub bancada_id: String,
+    pub workspace_id: String,
     pub conversa_uuid: String,
     pub geracao: i64,
 }
 
 #[derive(Clone, Debug)]
 struct EntradaOpaca {
-    sessao: SessaoWorkspace,
+    sessao: SessaoPastaTrabalho,
     partes: Vec<String>,
     pasta: bool,
     expira_em: i64,
@@ -914,7 +916,7 @@ struct EntradaOpaca {
 
 #[derive(Clone, Debug)]
 struct Transferencia {
-    sessao: SessaoWorkspace,
+    sessao: SessaoPastaTrabalho,
     partes: Vec<String>,
     tamanho: u64,
     sha256: String,
@@ -928,7 +930,7 @@ struct Transferencia {
 pub struct SinalAtencaoItem {
     pub cursor: i64,
     pub evento_id: String,
-    pub bancada_id: String,
+    pub workspace_id: String,
     pub pendencia_tipo: String,
     pub destino: String,
     pub titulo: String,
@@ -1112,7 +1114,7 @@ impl EstadoCompanion {
     // ----- entradas opacas -----
 
     /// Cria um `entrada_id` opaco preso à `sessao`, com teto **por dispositivo** (N5).
-    pub fn criar_entrada(&self, sessao: &SessaoWorkspace, partes: &[String], pasta: bool) -> String {
+    pub fn criar_entrada(&self, sessao: &SessaoPastaTrabalho, partes: &[String], pasta: bool) -> String {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let agora = agora_unix();
         let mut g = self.entradas.lock().unwrap_or_else(|e| e.into_inner());
@@ -1149,7 +1151,7 @@ impl EstadoCompanion {
     pub fn resolver_entrada(
         &self,
         id: &str,
-        sessao: &SessaoWorkspace,
+        sessao: &SessaoPastaTrabalho,
     ) -> Result<(Vec<String>, bool), ErroCompanion> {
         let g = self.entradas.lock().unwrap_or_else(|e| e.into_inner());
         let Some(e) = g.1.get(id) else {
@@ -1173,7 +1175,7 @@ impl EstadoCompanion {
     #[allow(clippy::too_many_arguments)]
     pub fn abrir_transferencia(
         &self,
-        sessao: &SessaoWorkspace,
+        sessao: &SessaoPastaTrabalho,
         partes: &[String],
         tamanho: u64,
         sha256: &str,
@@ -1343,7 +1345,7 @@ impl EstadoCompanion {
     }
 
     /// Sessão (dispositivo/bancada/conversa/geração) a que a transferência pertence, só se for do `device_pub`.
-    pub fn sessao_da_transferencia(&self, id: &str, device_pub: &[u8; 32]) -> Option<SessaoWorkspace> {
+    pub fn sessao_da_transferencia(&self, id: &str, device_pub: &[u8; 32]) -> Option<SessaoPastaTrabalho> {
         self.transferencias
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1359,7 +1361,7 @@ impl EstadoCompanion {
     #[allow(clippy::too_many_arguments)]
     pub fn publicar_sinal(
         &self,
-        bancada_id: &str,
+        workspace_id: &str,
         pendencia_tipo: &str,
         destino: &str,
         titulo: &str,
@@ -1378,7 +1380,7 @@ impl EstadoCompanion {
             let item = SinalAtencaoItem {
                 cursor: f.proximo_cursor,
                 evento_id: evento_id.to_string(),
-                bancada_id: bancada_id.to_string(),
+                workspace_id: workspace_id.to_string(),
                 pendencia_tipo: pendencia_tipo.to_string(),
                 destino: destino.to_string(),
                 titulo: titulo.to_string(),
@@ -1398,28 +1400,28 @@ impl EstadoCompanion {
     }
 
     /// Sinais com `cursor > apos` visíveis à bancada `bancada_id` (`""` em um sinal = vale para todas as bancadas).
-    pub fn sinais_desde(&self, bancada_id: &str, apos: i64) -> Vec<SinalAtencaoItem> {
+    pub fn sinais_desde(&self, workspace_id: &str, apos: i64) -> Vec<SinalAtencaoItem> {
         let f = self.fila.lock().unwrap_or_else(|e| e.into_inner());
         f.itens
             .iter()
-            .filter(|s| s.cursor > apos && (s.bancada_id == bancada_id || s.bancada_id.is_empty()))
+            .filter(|s| s.cursor > apos && (s.workspace_id == workspace_id || s.workspace_id.is_empty()))
             .cloned()
             .collect()
     }
 
     /// Registra o `ack` (cursor monotônico: nunca recua). Devolve o cursor efetivo.
-    pub fn registrar_ack(&self, device_pub: &[u8; 32], bancada_id: &str, cursor: i64) -> i64 {
+    pub fn registrar_ack(&self, device_pub: &[u8; 32], workspace_id: &str, cursor: i64) -> i64 {
         let mut f = self.fila.lock().unwrap_or_else(|e| e.into_inner());
         let teto = f.proximo_cursor;
-        let e = f.acks.entry((*device_pub, bancada_id.to_string())).or_insert(0);
+        let e = f.acks.entry((*device_pub, workspace_id.to_string())).or_insert(0);
         *e = (*e).max(cursor.min(teto));
         *e
     }
 
-    pub fn ultimo_ack(&self, device_pub: &[u8; 32], bancada_id: &str) -> i64 {
+    pub fn ultimo_ack(&self, device_pub: &[u8; 32], workspace_id: &str) -> i64 {
         let f = self.fila.lock().unwrap_or_else(|e| e.into_inner());
         f.acks
-            .get(&(*device_pub, bancada_id.to_string()))
+            .get(&(*device_pub, workspace_id.to_string()))
             .copied()
             .unwrap_or(0)
     }
@@ -1437,7 +1439,7 @@ impl EstadoCompanion {
             .filter(|i| {
                 !i.resolvido
                     && !i.evento_id.starts_with("rede:")
-                    && escopo.contains(&i.bancada_id)
+                    && escopo.contains(&i.workspace_id)
                     && !vigentes.contains(&i.evento_id)
             })
             .cloned()
@@ -1571,7 +1573,7 @@ pub fn tarefas_da_conversa(conn: &Connection, conversa_id: i64) -> Vec<TarefaOrq
 }
 
 /// Arquivos alterados pela conversa (eventos `ferramenta` com `diffs`), recentes primeiro, só os que ainda existem
-/// no workspace e passam pelo confinamento. `(caminho relativo, adicoes, remocoes, horario)`.
+/// na pasta de trabalho e passam pelo confinamento. `(caminho relativo, adicoes, remocoes, horario)`.
 pub fn arquivos_alterados(
     eventos: &[Value],
     raiz: &Path,
@@ -1590,10 +1592,10 @@ pub fn arquivos_alterados(
             .to_string();
         for d in e["diffs"].as_array().into_iter().flatten() {
             let Some(c) = d["caminho"].as_str() else { continue };
-            let Some(rel) = caminho_relativo_ao_workspace(c, raiz, raiz_canon.as_deref()) else {
+            let Some(rel) = caminho_relativo_a_pasta_trabalho(c, raiz, raiz_canon.as_deref()) else {
                 continue;
             };
-            let Ok(partes) = normalizar_caminho_workspace(&rel) else { continue };
+            let Ok(partes) = normalizar_caminho_pasta_trabalho(&rel) else { continue };
             if partes.is_empty() {
                 continue;
             }
@@ -1621,7 +1623,7 @@ pub fn arquivos_alterados(
     vistos
 }
 
-fn caminho_relativo_ao_workspace(c: &str, raiz: &Path, raiz_canon: Option<&Path>) -> Option<String> {
+fn caminho_relativo_a_pasta_trabalho(c: &str, raiz: &Path, raiz_canon: Option<&Path>) -> Option<String> {
     let p = PathBuf::from(c);
     let rel = if p.is_absolute() {
         p.strip_prefix(raiz)
@@ -1652,7 +1654,7 @@ pub fn diff_do_arquivo(eventos: &[Value], rel: &str, raiz: &Path) -> Option<Diff
         }
         for d in e["diffs"].as_array().into_iter().flatten() {
             let Some(c) = d["caminho"].as_str() else { continue };
-            if caminho_relativo_ao_workspace(c, raiz, raiz_canon.as_deref()).as_deref() != Some(rel) {
+            if caminho_relativo_a_pasta_trabalho(c, raiz, raiz_canon.as_deref()).as_deref() != Some(rel) {
                 continue;
             }
             let antes: Vec<&str> = d["antes"].as_str().unwrap_or("").lines().collect();
@@ -1702,7 +1704,7 @@ pub struct ConversaParaListar {
     pub mandatario_device_id: String,
     pub mandatario_geracao: i64,
     pub em_andamento: bool,
-    pub tem_workspace: bool,
+    pub tem_pasta_trabalho: bool,
     pub tem_plano: bool,
     pub pendencias: u32,
     pub atualizada_em: String,
@@ -1722,8 +1724,8 @@ pub fn capacidades_da_conversa(c: &ConversaParaListar) -> CapacidadesConversaWir
         responder_opcoes: true,
         responder_texto: c.companion_permitido,
         ler_anexos: true,
-        listar_workspace: c.tem_workspace,
-        exportar_arquivo: c.tem_workspace,
+        listar_pasta_trabalho: c.tem_pasta_trabalho,
+        exportar_arquivo: c.tem_pasta_trabalho,
     }
 }
 
@@ -1754,7 +1756,7 @@ pub fn paginar_conversas(
             mandatario_device_id: c.mandatario_device_id,
             mandatario_geracao: c.mandatario_geracao,
             em_andamento: c.em_andamento,
-            tem_workspace: c.tem_workspace,
+            tem_pasta_trabalho: c.tem_pasta_trabalho,
             tem_plano: c.tem_plano,
             pendencias: c.pendencias,
         })
@@ -1824,7 +1826,7 @@ fn montar_conversas_para_listar(
                 mandatario_device_id: if mand.is_empty() { dev_local.to_string() } else { mand },
                 mandatario_geracao: j["mandatario_geracao"].as_i64().unwrap_or(0),
                 em_andamento,
-                tem_workspace: false,
+                tem_pasta_trabalho: false,
                 tem_plano,
                 pendencias,
                 atualizada_em: j["atualizada_em"].as_str().unwrap_or("").to_string(),
@@ -1852,8 +1854,8 @@ fn ler_conversas_abertas(
 }
 
 /// Abre a conexão da bancada em leitura (nunca escreve no banco da bancada ao listar).
-pub fn abrir_leitura(bancada: &Path) -> Option<Connection> {
-    let arq = crate::bancada::banco_da(&bancada.to_string_lossy());
+pub fn abrir_leitura(workspace: &Path) -> Option<Connection> {
+    let arq = crate::workspace::banco_da(&workspace.to_string_lossy());
     if !arq.exists() {
         return None;
     }
@@ -1885,8 +1887,8 @@ pub fn sha256_chunk_hex(dados: &[u8]) -> String {
 }
 
 /// Id do evento de atenção de uma pendência de conversa (estável entre varreduras).
-pub fn evento_id_pendencia(tipo: &str, bancada_id: &str, conversa_uuid: &str, evento: usize) -> String {
-    format!("{tipo}:{bancada_id}:{conversa_uuid}:{evento}")
+pub fn evento_id_pendencia(tipo: &str, workspace_id: &str, conversa_uuid: &str, evento: usize) -> String {
+    format!("{tipo}:{workspace_id}:{conversa_uuid}:{evento}")
 }
 
 /// Lista de eventos abertos de uma conversa para o sinal de atenção.
@@ -2123,7 +2125,7 @@ pub fn enxugar_foto_para_companion(foto: &mut Value) {
 
 /// O que um handler precisa saber da sessão já autenticada e autorizada.
 struct CtxCompanion {
-    bancadas_autorizadas: Vec<String>,
+    workspaces_autorizados: Vec<String>,
     caminho: String,
     dev: DeviceLocal,
     /// Opt-in local por conversa (`conversas_companion_permitidas`): só o Swarm (acordar agente) ainda o exige.
@@ -2136,7 +2138,7 @@ struct CtxCompanion {
 
 /// `(bancada_id, caminho)` das bancadas que este `Companion` enxerga: autorizada, habilitada aqui e nunca
 /// privada (`rede_somente_local`) nem oculta.
-type BancadasVisiveis = Vec<(String, String)>;
+type WorkspacesVisiveis = Vec<(String, String)>;
 
 fn erro_interno(e: impl std::fmt::Display) -> ErroCompanion {
     ErroCompanion::novo("erro_interno", e.to_string())
@@ -2147,7 +2149,7 @@ impl RedeGerente {
     fn politica_companion(
         &self,
         par_pub: [u8; 32],
-        bancada_id: &str,
+        workspace_id: &str,
     ) -> Result<(super::tipos::RegistroDispositivo, Vec<String>), ErroCompanion> {
         let (reg, bancs, bloqueado) = self
             .carregar_contexto_par_rpc_sync(&par_pub)
@@ -2156,7 +2158,7 @@ impl RedeGerente {
             papel_autenticado: reg.papel,
             par_pub_tls: par_pub,
             controle_remoto_bloqueado: bloqueado,
-            bancadas_autorizadas: &bancs,
+            workspaces_autorizados: &bancs,
             companion_permitido: false,
             agora_unix: agora_unix_secs(),
             sha256_comando_real: None,
@@ -2164,19 +2166,19 @@ impl RedeGerente {
             spec_pergunta_pendente: None,
             chave_p256_pinada: None,
         };
-        validar_politica_rpc(&ctx, OperacaoPoliticaRpc::CompanionRpc { bancada_id })
+        validar_politica_rpc(&ctx, OperacaoPoliticaRpc::CompanionRpc { workspace_id })
             .map_err(|n| ErroCompanion::novo(n.codigo, n.motivo))?;
         Ok((reg, bancs))
     }
 
-    fn bancadas_visiveis(&self, autorizadas: &[String]) -> BancadasVisiveis {
-        let bancadas_cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner()).bancadas.clone();
+    fn workspaces_visiveis(&self, autorizadas: &[String]) -> WorkspacesVisiveis {
+        let workspaces_cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner()).workspaces.clone();
         let mut v = Vec::new();
-        for b in bancadas_cfg {
-            let Some(id) = ler_bancada_id_existente(&b.caminho) else { continue };
+        for b in workspaces_cfg {
+            let Some(id) = ler_workspace_id_existente(&b.caminho) else { continue };
             if autorizadas.contains(&id)
-                && self.bancada_habilitada_localmente(&id)
-                && !eh_bancada_somente_local(&b.caminho)
+                && self.workspace_habilitado_localmente(&id)
+                && !eh_workspace_somente_local(&b.caminho)
             {
                 v.push((id, b.caminho));
             }
@@ -2184,10 +2186,10 @@ impl RedeGerente {
         v
     }
 
-    fn ctx_companion(&self, par_pub: [u8; 32], bancada_id: &str) -> Result<CtxCompanion, ErroCompanion> {
-        let (reg, bancs) = self.politica_companion(par_pub, bancada_id)?;
-        let visiveis = self.bancadas_visiveis(&bancs);
-        let Some((_, caminho)) = visiveis.into_iter().find(|(id, _)| id == bancada_id) else {
+    fn ctx_companion(&self, par_pub: [u8; 32], workspace_id: &str) -> Result<CtxCompanion, ErroCompanion> {
+        let (reg, bancs) = self.politica_companion(par_pub, workspace_id)?;
+        let visiveis = self.workspaces_visiveis(&bancs);
+        let Some((_, caminho)) = visiveis.into_iter().find(|(id, _)| id == workspace_id) else {
             return Err(ErroCompanion::novo(
                 "bancada_nao_encontrada",
                 "bancada indisponível para o companion",
@@ -2202,7 +2204,7 @@ impl RedeGerente {
             )
         };
         Ok(CtxCompanion {
-            bancadas_autorizadas: bancs,
+            workspaces_autorizados: bancs,
             caminho,
             dev,
             companion_permitidas,
@@ -2259,7 +2261,7 @@ impl RedeGerente {
                 ),
             ));
         }
-        let visiveis = self.bancadas_visiveis(&bancs);
+        let visiveis = self.workspaces_visiveis(&bancs);
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier).map_err(erro_interno)?;
         let vigencia_ate = self.vigencia_do_par(&par_pub);
         let (cfg, _) = self.estado_cfg_atual();
@@ -2273,7 +2275,7 @@ impl RedeGerente {
             mandatario_nome: dev.nome,
             rota: self.rota_conexao_urgente(&par_pub).unwrap_or_default(),
             vigencia_ate,
-            bancadas_autorizadas: visiveis.into_iter().map(|(id, _)| id).collect(),
+            workspaces_autorizados: visiveis.into_iter().map(|(id, _)| id).collect(),
             servidor_unix: agora_unix_secs(),
             erro: None,
             versao: VERSAO_PROTOCOLO_COMPANION,
@@ -2284,7 +2286,7 @@ impl RedeGerente {
 
     // ----- conversa_listar -----
 
-    fn ajudas_abertas_por_conversa(&self, visiveis: &BancadasVisiveis) -> HashMap<String, u32> {
+    fn ajudas_abertas_por_conversa(&self, visiveis: &WorkspacesVisiveis) -> HashMap<String, u32> {
         let acesso = self.sync_chat.lock().unwrap_or_else(|e| e.into_inner()).acesso();
         let r = acesso.com(|c| {
             let mut st = c.prepare(&format!(
@@ -2314,19 +2316,19 @@ impl RedeGerente {
         &self,
         par_pub: [u8; 32],
         request_uuid: &str,
-        bancada_id: &str,
+        workspace_id: &str,
         limite: Option<u32>,
         deslocamento: Option<u32>,
     ) -> Result<MensagemRpc, ErroCompanion> {
-        let ctx = self.ctx_companion(par_pub, bancada_id)?;
-        let visiveis = self.bancadas_visiveis(&ctx.bancadas_autorizadas);
+        let ctx = self.ctx_companion(par_pub, workspace_id)?;
+        let visiveis = self.workspaces_visiveis(&ctx.workspaces_autorizados);
         let conn = Self::abrir_banco_leitura(&ctx)?;
-        let vivas = crate::conversa::estado_vivas_da_bancada(&ctx.caminho);
+        let vivas = crate::conversa::estado_vivas_do_workspace(&ctx.caminho);
         let mut conversas = ler_conversas_abertas(&conn, &ctx.dev.device_id, ctx.companion_permitido, &vivas);
         let ajudas = self.ajudas_abertas_por_conversa(&visiveis);
         for c in &mut conversas {
-            c.tem_workspace =
-                resolver_workspace(Path::new(&ctx.caminho), &conn, c.item_id, &c.uuid).is_ok();
+            c.tem_pasta_trabalho =
+                resolver_pasta_trabalho(Path::new(&ctx.caminho), &conn, c.item_id, &c.uuid).is_ok();
             if crate::conversa::na_memoria(&ctx.caminho, c.id)
                 && let Ok((_, eventos)) = crate::conversa::resumo_para_rpc(&ctx.caminho, c.id)
             {
@@ -2351,12 +2353,12 @@ impl RedeGerente {
 
     // ----- conversa_explorar / conversa_arquivo_* -----
 
-    /// Resolve `(sessão, raiz do workspace, conversa, partes do caminho)` comum a explorar e abrir arquivo.
+    /// Resolve `(sessão, raiz da pasta de trabalho, conversa, partes do caminho)` comum a explorar e abrir arquivo.
     #[allow(clippy::type_complexity)]
-    fn preparar_workspace(
+    fn preparar_pasta_trabalho(
         &self,
         par_pub: [u8; 32],
-        bancada_id: &str,
+        workspace_id: &str,
         conversa_uuid: &str,
         geracao_esperada: Option<i64>,
         entrada_id: Option<&str>,
@@ -2368,13 +2370,13 @@ impl RedeGerente {
             crate::conversa::banco::Linha,
             i64,
             PathBuf,
-            SessaoWorkspace,
+            SessaoPastaTrabalho,
             Vec<String>,
             bool,
         ),
         ErroCompanion,
     > {
-        let ctx = self.ctx_companion(par_pub, bancada_id)?;
+        let ctx = self.ctx_companion(par_pub, workspace_id)?;
         let conn = Self::abrir_banco_leitura(&ctx)?;
         let (conv_id, linha) = Self::conversa_sob_mandato(&conn, &ctx, conversa_uuid)?;
         if let Some(g) = geracao_esperada
@@ -2385,16 +2387,16 @@ impl RedeGerente {
                 format!("geração esperada {g} diverge da atual {}", linha.mandatario_geracao),
             ));
         }
-        let raiz = resolver_workspace(Path::new(&ctx.caminho), &conn, linha.item_id, &linha.uuid)?;
-        let sessao = SessaoWorkspace {
+        let raiz = resolver_pasta_trabalho(Path::new(&ctx.caminho), &conn, linha.item_id, &linha.uuid)?;
+        let sessao = SessaoPastaTrabalho {
             device_pub: par_pub,
-            bancada_id: bancada_id.to_string(),
+            workspace_id: workspace_id.to_string(),
             conversa_uuid: conversa_uuid.to_string(),
             geracao: linha.mandatario_geracao,
         };
         let (partes, pasta_da_entrada) = match entrada_id {
             Some(id) => self.companion.resolver_entrada(id, &sessao)?,
-            None => (normalizar_caminho_workspace(caminho_relativo)?, false),
+            None => (normalizar_caminho_pasta_trabalho(caminho_relativo)?, false),
         };
         Ok((ctx, conn, linha, conv_id, raiz, sessao, partes, pasta_da_entrada))
     }
@@ -2404,7 +2406,7 @@ impl RedeGerente {
         &self,
         par_pub: [u8; 32],
         request_uuid: &str,
-        bancada_id: &str,
+        workspace_id: &str,
         conversa_uuid: &str,
         caminho_relativo: &str,
         entrada_id: Option<&str>,
@@ -2412,9 +2414,9 @@ impl RedeGerente {
         limite: Option<u32>,
         deslocamento: Option<u32>,
     ) -> Result<MensagemRpc, ErroCompanion> {
-        let (ctx, _conn, _linha, conv_id, raiz, sessao, partes, _) = self.preparar_workspace(
+        let (ctx, _conn, _linha, conv_id, raiz, sessao, partes, _) = self.preparar_pasta_trabalho(
             par_pub,
-            bancada_id,
+            workspace_id,
             conversa_uuid,
             geracao_esperada,
             entrada_id,
@@ -2455,7 +2457,7 @@ impl RedeGerente {
             let mut filho = partes.clone();
             filho.push(nome.clone());
             let id = self.companion.criar_entrada(&sessao, &filho, pasta);
-            entradas.push(EntradaWorkspaceWire {
+            entradas.push(EntradaPastaTrabalhoWire {
                 caminho: filho.join("/"),
                 pasta,
                 tamanho: if pasta { String::new() } else { formatar_tamanho(tamanho) },
@@ -2492,16 +2494,16 @@ impl RedeGerente {
         &self,
         par_pub: [u8; 32],
         request_uuid: &str,
-        bancada_id: &str,
+        workspace_id: &str,
         conversa_uuid: &str,
         caminho_relativo: &str,
         entrada_id: Option<&str>,
         geracao_esperada: Option<i64>,
         incluir_diff: bool,
     ) -> Result<MensagemRpc, ErroCompanion> {
-        let (ctx, _conn, _linha, conv_id, raiz, sessao, partes, _) = self.preparar_workspace(
+        let (ctx, _conn, _linha, conv_id, raiz, sessao, partes, _) = self.preparar_pasta_trabalho(
             par_pub,
-            bancada_id,
+            workspace_id,
             conversa_uuid,
             geracao_esperada,
             entrada_id,
@@ -2575,10 +2577,10 @@ impl RedeGerente {
             .sessao_da_transferencia(transferencia_id, &par_pub)
             .ok_or_else(|| ErroCompanion::novo("transferencia_invalida", "transferência desconhecida"))?;
         // política + kill-switch + bancada autorizada/visível a cada chunk
-        let ctx = self.ctx_companion(par_pub, &sessao.bancada_id)?;
+        let ctx = self.ctx_companion(par_pub, &sessao.workspace_id)?;
         let conn = Self::abrir_banco_leitura(&ctx)?;
         let (_, linha) = Self::conversa_sob_mandato(&conn, &ctx, &sessao.conversa_uuid)?;
-        let raiz = resolver_workspace(Path::new(&ctx.caminho), &conn, linha.item_id, &linha.uuid)?;
+        let raiz = resolver_pasta_trabalho(Path::new(&ctx.caminho), &conn, linha.item_id, &linha.uuid)?;
         let (dados, total) = self.companion.servir_chunk(
             transferencia_id,
             &par_pub,
@@ -2606,12 +2608,12 @@ impl RedeGerente {
         &self,
         par_pub: [u8; 32],
         request_uuid: &str,
-        bancada_id: &str,
+        workspace_id: &str,
         conversa_uuid: &str,
         antes_de: Option<i64>,
         limite: Option<u32>,
     ) -> Result<MensagemRpc, ErroCompanion> {
-        let ctx = self.ctx_companion(par_pub, bancada_id)?;
+        let ctx = self.ctx_companion(par_pub, workspace_id)?;
         let conn = Self::abrir_banco_leitura(&ctx)?;
         let (conv_id, _) = Self::conversa_sob_mandato(&conn, &ctx, conversa_uuid)?;
         drop(conn);
@@ -2636,10 +2638,10 @@ impl RedeGerente {
         &self,
         par_pub: [u8; 32],
         request_uuid: &str,
-        bancada_id: &str,
+        workspace_id: &str,
         conversa_uuid: &str,
     ) -> Result<MensagemRpc, ErroCompanion> {
-        let ctx = self.ctx_companion(par_pub, bancada_id)?;
+        let ctx = self.ctx_companion(par_pub, workspace_id)?;
         let conn = Self::abrir_banco_leitura(&ctx)?;
         let (conv_id, linha) = Self::conversa_sob_mandato(&conn, &ctx, conversa_uuid)?;
         Ok(MensagemRpc::ConversaPlanoResp {
@@ -2653,9 +2655,9 @@ impl RedeGerente {
 
     // ----- swarm -----
 
-    fn visiveis_do_companion(&self, par_pub: [u8; 32], bancada_id: &str) -> Result<(CtxCompanion, BancadasVisiveis), ErroCompanion> {
-        let ctx = self.ctx_companion(par_pub, bancada_id)?;
-        let visiveis = self.bancadas_visiveis(&ctx.bancadas_autorizadas);
+    fn visiveis_do_companion(&self, par_pub: [u8; 32], workspace_id: &str) -> Result<(CtxCompanion, WorkspacesVisiveis), ErroCompanion> {
+        let ctx = self.ctx_companion(par_pub, workspace_id)?;
+        let visiveis = self.workspaces_visiveis(&ctx.workspaces_autorizados);
         Ok((ctx, visiveis))
     }
 
@@ -2663,9 +2665,9 @@ impl RedeGerente {
         &self,
         par_pub: [u8; 32],
         request_uuid: &str,
-        bancada_id: &str,
+        workspace_id: &str,
     ) -> Result<MensagemRpc, ErroCompanion> {
-        let (_ctx, visiveis) = self.visiveis_do_companion(par_pub, bancada_id)?;
+        let (_ctx, visiveis) = self.visiveis_do_companion(par_pub, workspace_id)?;
         let acesso = self.sync_chat.lock().unwrap_or_else(|e| e.into_inner()).acesso();
         let canais = acesso
             .com(|c| {
@@ -2718,12 +2720,12 @@ impl RedeGerente {
         &self,
         par_pub: [u8; 32],
         request_uuid: &str,
-        bancada_id: &str,
+        workspace_id: &str,
         canal_id: &str,
         apos_seq: Option<i64>,
         limite: Option<u32>,
     ) -> Result<MensagemRpc, ErroCompanion> {
-        let (_ctx, visiveis) = self.visiveis_do_companion(par_pub, bancada_id)?;
+        let (_ctx, visiveis) = self.visiveis_do_companion(par_pub, workspace_id)?;
         let acesso = self.sync_chat.lock().unwrap_or_else(|e| e.into_inner()).acesso();
         let lim = limite_efetivo(limite) as i64;
         let apos = apos_seq.unwrap_or(0);
@@ -2777,11 +2779,11 @@ impl RedeGerente {
         &self,
         par_pub: [u8; 32],
         request_uuid: &str,
-        bancada_id: &str,
+        workspace_id: &str,
         canal_id: &str,
         texto: &str,
     ) -> Result<MensagemRpc, ErroCompanion> {
-        let (ctx, visiveis) = self.visiveis_do_companion(par_pub, bancada_id)?;
+        let (ctx, visiveis) = self.visiveis_do_companion(par_pub, workspace_id)?;
         if !ctx.companion_permitido {
             return Err(ErroCompanion::novo(
                 "companion_sem_opt_in",
@@ -2865,7 +2867,7 @@ impl RedeGerente {
                         mandatario_nome: String::new(),
                         rota: String::new(),
                         vigencia_ate: 0,
-                        bancadas_autorizadas: Vec::new(),
+                        workspaces_autorizados: Vec::new(),
                         servidor_unix: agora_unix_secs(),
                         erro: Some(e.texto()),
                         versao: 0,
@@ -2874,8 +2876,8 @@ impl RedeGerente {
                     }
                 })
             }
-            MensagemRpc::ConversaListarReq { request_uuid, bancada_id, limite, deslocamento } => self
-                .listar_sync(par_pub, &request_uuid, &bancada_id, limite, deslocamento)
+            MensagemRpc::ConversaListarReq { request_uuid, workspace_id, limite, deslocamento } => self
+                .listar_sync(par_pub, &request_uuid, &workspace_id, limite, deslocamento)
                 .unwrap_or_else(|e| MensagemRpc::ConversaListarResp {
                     request_uuid,
                     ok: false,
@@ -2885,7 +2887,7 @@ impl RedeGerente {
                 }),
             MensagemRpc::ConversaExplorarReq {
                 request_uuid,
-                bancada_id,
+                workspace_id,
                 conversa_uuid,
                 caminho_relativo,
                 entrada_id,
@@ -2896,7 +2898,7 @@ impl RedeGerente {
                 .explorar_sync(
                     par_pub,
                     &request_uuid,
-                    &bancada_id,
+                    &workspace_id,
                     &conversa_uuid,
                     &caminho_relativo,
                     entrada_id.as_deref(),
@@ -2915,7 +2917,7 @@ impl RedeGerente {
                 }),
             MensagemRpc::ConversaArquivoAbrirReq {
                 request_uuid,
-                bancada_id,
+                workspace_id,
                 conversa_uuid,
                 caminho_relativo,
                 incluir_diff,
@@ -2925,7 +2927,7 @@ impl RedeGerente {
                 .abrir_arquivo_sync(
                     par_pub,
                     &request_uuid,
-                    &bancada_id,
+                    &workspace_id,
                     &conversa_uuid,
                     &caminho_relativo,
                     entrada_id.as_deref(),
@@ -2963,8 +2965,8 @@ impl RedeGerente {
                     erro: Some(e.texto()),
                     codigo: Some(e.codigo.to_string()),
                 }),
-            MensagemRpc::ConversaHistoricoReq { request_uuid, bancada_id, conversa_uuid, antes_de, limite } => self
-                .historico_sync(par_pub, &request_uuid, &bancada_id, &conversa_uuid, antes_de, limite)
+            MensagemRpc::ConversaHistoricoReq { request_uuid, workspace_id, conversa_uuid, antes_de, limite } => self
+                .historico_sync(par_pub, &request_uuid, &workspace_id, &conversa_uuid, antes_de, limite)
                 .unwrap_or_else(|e| MensagemRpc::ConversaHistoricoResp {
                     request_uuid,
                     ok: false,
@@ -2974,8 +2976,8 @@ impl RedeGerente {
                     tem_mais: false,
                     primeiro_seq: None,
                 }),
-            MensagemRpc::ConversaPlanoReq { request_uuid, bancada_id, conversa_uuid } => self
-                .plano_sync(par_pub, &request_uuid, &bancada_id, &conversa_uuid)
+            MensagemRpc::ConversaPlanoReq { request_uuid, workspace_id, conversa_uuid } => self
+                .plano_sync(par_pub, &request_uuid, &workspace_id, &conversa_uuid)
                 .unwrap_or_else(|e| MensagemRpc::ConversaPlanoResp {
                     request_uuid,
                     ok: false,
@@ -2983,16 +2985,16 @@ impl RedeGerente {
                     tarefas: Vec::new(),
                     erro: Some(e.texto()),
                 }),
-            MensagemRpc::SwarmCanaisListarReq { request_uuid, bancada_id } => self
-                .swarm_listar_sync(par_pub, &request_uuid, &bancada_id)
+            MensagemRpc::SwarmCanaisListarReq { request_uuid, workspace_id } => self
+                .swarm_listar_sync(par_pub, &request_uuid, &workspace_id)
                 .unwrap_or_else(|e| MensagemRpc::SwarmCanaisListarResp {
                     request_uuid,
                     ok: false,
                     canais: Vec::new(),
                     erro: Some(e.texto()),
                 }),
-            MensagemRpc::SwarmCanalLerReq { request_uuid, bancada_id, canal_id, apos_seq, limite } => self
-                .swarm_ler_sync(par_pub, &request_uuid, &bancada_id, &canal_id, apos_seq, limite)
+            MensagemRpc::SwarmCanalLerReq { request_uuid, workspace_id, canal_id, apos_seq, limite } => self
+                .swarm_ler_sync(par_pub, &request_uuid, &workspace_id, &canal_id, apos_seq, limite)
                 .unwrap_or_else(|e| MensagemRpc::SwarmCanalLerResp {
                     request_uuid,
                     ok: false,
@@ -3000,8 +3002,8 @@ impl RedeGerente {
                     mensagens: Vec::new(),
                     erro: Some(e.texto()),
                 }),
-            MensagemRpc::SwarmCanalResponderReq { request_uuid, bancada_id, canal_id, texto } => self
-                .swarm_responder_sync(par_pub, &request_uuid, &bancada_id, &canal_id, &texto)
+            MensagemRpc::SwarmCanalResponderReq { request_uuid, workspace_id, canal_id, texto } => self
+                .swarm_responder_sync(par_pub, &request_uuid, &workspace_id, &canal_id, &texto)
                 .unwrap_or_else(|e| MensagemRpc::SwarmCanalResponderResp {
                     request_uuid,
                     ok: false,
@@ -3020,14 +3022,14 @@ impl RedeGerente {
         tx_out: &mpsc::Sender<Vec<u8>>,
     ) {
         match msg {
-            MensagemRpc::SinalAtencaoAssinar { bancada_id, apos_cursor } => {
-                self.assinar_atencao(par_pub, bancada_id, apos_cursor, tx_out).await;
+            MensagemRpc::SinalAtencaoAssinar { workspace_id, apos_cursor } => {
+                self.assinar_atencao(par_pub, workspace_id, apos_cursor, tx_out).await;
                 return;
             }
-            MensagemRpc::SinalAtencaoAck { bancada_id, cursor } => {
+            MensagemRpc::SinalAtencaoAck { workspace_id, cursor } => {
                 // o ack só vale com a política em dia (kill-switch/bancada), como qualquer RPC
-                if self.politica_companion(par_pub, &bancada_id).is_ok() {
-                    self.companion.registrar_ack(&par_pub, &bancada_id, cursor);
+                if self.politica_companion(par_pub, &workspace_id).is_ok() {
+                    self.companion.registrar_ack(&par_pub, &workspace_id, cursor);
                 }
                 return;
             }
@@ -3067,20 +3069,20 @@ impl RedeGerente {
             .collect();
         let mut vigentes: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut escopo: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut visiveis_assinantes: Vec<(String, BancadasVisiveis)> = Vec::new();
+        let mut visiveis_assinantes: Vec<(String, WorkspacesVisiveis)> = Vec::new();
         let mut vistos = std::collections::HashSet::new();
         for (par_pub, bid) in alvos {
             // N2: valida o assinante ANTES de marcar `vistos`, para que um assinante revogado não
             // bloqueie outro assinante legítimo na mesma bancada.
             let Ok(ctx) = self.ctx_companion(par_pub, &bid) else { continue };
             escopo.insert(bid.clone());
-            visiveis_assinantes.push((bid.clone(), self.bancadas_visiveis(&ctx.bancadas_autorizadas)));
+            visiveis_assinantes.push((bid.clone(), self.workspaces_visiveis(&ctx.workspaces_autorizados)));
             if !vistos.insert(bid.clone()) {
                 continue;
             }
             let Ok(conn) = Self::abrir_banco_leitura(&ctx) else { continue };
             // só conversa ligada neste PC gera sinal: a desligada (fora de `VIVAS`) nunca pede atenção
-            let vivas = crate::conversa::estado_vivas_da_bancada(&ctx.caminho);
+            let vivas = crate::conversa::estado_vivas_do_workspace(&ctx.caminho);
             let conversas =
                 ler_conversas_para_listar(&conn, &ctx.dev.device_id, ctx.companion_permitido, Some(&vivas));
             for c in conversas {
@@ -3149,7 +3151,7 @@ impl RedeGerente {
         }
         for ant in self.companion.abertos_fora_de(&escopo, &vigentes) {
             self.companion.publicar_sinal(
-                &ant.bancada_id,
+                &ant.workspace_id,
                 &ant.pendencia_tipo,
                 &ant.destino,
                 &ant.titulo,
@@ -3169,14 +3171,14 @@ impl RedeGerente {
         item: &SinalAtencaoItem,
     ) -> Result<bool, ErroCompanion> {
         let ctx = self.ctx_companion(par_pub, bid_assinado)?;
-        if !(item.bancada_id == bid_assinado || item.bancada_id.is_empty()) {
+        if !(item.workspace_id == bid_assinado || item.workspace_id.is_empty()) {
             return Ok(false);
         }
         if item.pendencia_tipo == "ajuda" {
-            if item.bancada_id.is_empty() {
+            if item.workspace_id.is_empty() {
                 return Ok(false);
             }
-            let visiveis = self.bancadas_visiveis(&ctx.bancadas_autorizadas);
+            let visiveis = self.workspaces_visiveis(&ctx.workspaces_autorizados);
             let acesso = self.sync_chat.lock().unwrap_or_else(|e| e.into_inner()).acesso();
             let visivel = acesso
                 .com(|c| {
@@ -3219,12 +3221,12 @@ impl RedeGerente {
     async fn assinar_atencao(
         self: &Arc<Self>,
         par_pub: [u8; 32],
-        bancada_id: String,
+        workspace_id: String,
         apos_cursor: i64,
         tx_out: &mpsc::Sender<Vec<u8>>,
     ) {
         let g = Arc::clone(self);
-        let bid = bancada_id.clone();
+        let bid = workspace_id.clone();
         let prep = tokio::task::spawn_blocking(move || -> Result<i64, ErroCompanion> {
             g.ctx_companion(par_pub, &bid)?;
             Ok(apos_cursor.max(g.companion.ultimo_ack(&par_pub, &bid)))
@@ -3245,10 +3247,10 @@ impl RedeGerente {
         // assina o ao vivo ANTES do snapshot: nada se perde entre os dois (o cursor deduplica)
         let mut rx = self.companion.atencao_tx.subscribe();
         let sub_id = self.companion.prox_assinante.fetch_add(1, Ordering::Relaxed);
-        let chave = (par_pub, bancada_id.clone());
+        let chave = (par_pub, workspace_id.clone());
         let tx_stream = tx_out.clone();
         let fraco = Arc::downgrade(self);
-        let bid_task = bancada_id.clone();
+        let bid_task = workspace_id.clone();
         let (pronto_tx, pronto_rx) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             // Aguarda registro em `assinantes_atencao` + rechecagem de kill-switch (M6).
@@ -3260,7 +3262,7 @@ impl RedeGerente {
                 serde_json::to_vec(&MensagemRpc::SinalAtencao {
                     cursor: item.cursor,
                     evento_id: item.evento_id.clone(),
-                    bancada_id: item.bancada_id.clone(),
+                    workspace_id: item.workspace_id.clone(),
                     pendencia_tipo: item.pendencia_tipo.clone(),
                     destino: item.destino.clone(),
                     titulo: item.titulo.clone(),
@@ -3322,7 +3324,7 @@ impl RedeGerente {
                 match rx.recv().await {
                     Ok(item) => {
                         if item.cursor <= ultimo
-                            || !(item.bancada_id == bid_task || item.bancada_id.is_empty())
+                            || !(item.workspace_id == bid_task || item.workspace_id.is_empty())
                         {
                             continue;
                         }
@@ -3400,7 +3402,7 @@ impl RedeGerente {
         // M6: re-checa kill-switch e política imediatamente APÓS inserir no mapa de sessões, fechando
         // a janela de corrida com `encerrar_sessoes_companion`.
         let g_re = Arc::clone(self);
-        let bid_re = bancada_id.clone();
+        let bid_re = workspace_id.clone();
         let recheck = tokio::task::spawn_blocking(move || g_re.ctx_companion(par_pub, &bid_re))
             .await;
         match recheck {
@@ -3455,7 +3457,7 @@ impl RedeGerente {
 
 /// O canal do chat (`id` interno) é visível ao Companion? Nunca `privado_local` e nunca com membro de bancada que ele
 /// não enxerga (não autorizada, oculta ou privada).
-fn canal_visivel(c: &Connection, canal: i64, visiveis: &BancadasVisiveis) -> crate::db::Res<bool> {
+fn canal_visivel(c: &Connection, canal: i64, visiveis: &WorkspacesVisiveis) -> crate::db::Res<bool> {
     if crate::conversa::chat::canal_privado_local_para_rpc(c, canal)? {
         return Ok(false);
     }
@@ -3465,7 +3467,7 @@ fn canal_visivel(c: &Connection, canal: i64, visiveis: &BancadasVisiveis) -> cra
             .query_row("SELECT bancada_id FROM agentes WHERE id = ?1", [a.id], |r| r.get(0))
             .unwrap_or_default();
         let ok = (!bid.is_empty() && visiveis.iter().any(|(id, _)| *id == bid))
-            || visiveis.iter().any(|(_, cam)| crate::bancada::mesmo_caminho(cam, &a.bancada));
+            || visiveis.iter().any(|(_, cam)| crate::workspace::mesmo_caminho(cam, &a.workspace));
         if !ok {
             return Ok(false);
         }
@@ -3506,16 +3508,16 @@ mod testes {
     }
 
     #[test]
-    fn caminhos_do_workspace() {
-        assert!(normalizar_caminho_workspace("").unwrap().is_empty());
-        assert_eq!(normalizar_caminho_workspace("a/b.txt").unwrap(), vec!["a", "b.txt"]);
+    fn caminhos_da_pasta_trabalho() {
+        assert!(normalizar_caminho_pasta_trabalho("").unwrap().is_empty());
+        assert_eq!(normalizar_caminho_pasta_trabalho("a/b.txt").unwrap(), vec!["a", "b.txt"]);
         for ruim in [
             "..", "../x", "a/../b", "/etc/passwd", "a\\b", "C:/x", "a:b", "x\0y", "a//b", "a/",
             ".git/config", "node_modules/x", "Target/debug", ".atelier-versoes/x", "COFRE.DB",
             "cofre.db-wal", "a/.atelier-quarentena", "arq.", "arq ",
             "COFRE~1.DB", "ATELIE~1/x", "GIT~1", "sub/NODE_M~1/a.js",
         ] {
-            assert!(normalizar_caminho_workspace(ruim).is_err(), "deveria recusar {ruim:?}");
+            assert!(normalizar_caminho_pasta_trabalho(ruim).is_err(), "deveria recusar {ruim:?}");
         }
     }
 
@@ -3572,15 +3574,15 @@ mod testes {
     #[test]
     fn n5_teto_entradas_por_dispositivo_nao_expulsa_outro_dispositivo() {
         let est = EstadoCompanion::novo(&std::env::temp_dir());
-        let s_bom = SessaoWorkspace {
+        let s_bom = SessaoPastaTrabalho {
             device_pub: [10u8; 32],
-            bancada_id: "b1".into(),
+            workspace_id: "b1".into(),
             conversa_uuid: "c1".into(),
             geracao: 1,
         };
-        let s_barulhento = SessaoWorkspace {
+        let s_barulhento = SessaoPastaTrabalho {
             device_pub: [20u8; 32],
-            bancada_id: "b1".into(),
+            workspace_id: "b1".into(),
             conversa_uuid: "c1".into(),
             geracao: 1,
         };
@@ -3948,7 +3950,7 @@ mod testes {
             mandatario_device_id: "d".into(),
             mandatario_geracao: 1,
             em_andamento: false,
-            tem_workspace: false,
+            tem_pasta_trabalho: false,
             tem_plano: false,
             pendencias: p,
             atualizada_em: t.into(),

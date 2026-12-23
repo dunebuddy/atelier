@@ -1,4 +1,4 @@
-// Configurações → Painel padrão: o jeito como nasce um workspace novo. Dá para montar aqui (painéis, abas, modos)
+// Configurações → Painel padrão: o jeito como nasce uma bancada nova. Dá para montar aqui (painéis, abas, modos)
 // ou arrumar o painel na tela e usar a ação "Usar este painel como o padrão" (Ctrl+Shift+P).
 import { useEffect, useState } from "react";
 import { ArrowDown, ArrowUp, Columns2, LayoutPanelLeft, Plus, Rows2, Star, Trash2, X } from "lucide-react";
@@ -26,8 +26,8 @@ export function SecaoPainelPadrao({ prefs, mudar }: { prefs: Preferencias; mudar
     <>
       <h3>Painel padrão</h3>
       <p className="dica">
-        Como nasce um workspace novo: quais painéis, como ficam arrumados e o que abre em cada um. Vale para todas as
-        bancadas (visão vai pelo nome; o que não existir na bancada fica de fora). O jeito mais rápido: arrume o painel
+        Como nasce uma bancada nova: quais painéis, como ficam arrumados e o que abre em cada um. Vale para todos os
+        workspaces (visão vai pelo nome; o que não existir no workspace fica de fora). O jeito mais rápido: arrume o painel
         na tela como você gosta e use <b>Ctrl+Shift+P → Usar este painel como o padrão</b>.
       </p>
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 16 }}>
@@ -40,7 +40,7 @@ export function SecaoPainelPadrao({ prefs, mudar }: { prefs: Preferencias; mudar
         {modelo && <button className="btn" onClick={() => gravar(null)}><X size={14} /> Sem painel padrão</button>}
       </div>
       {!modelo ? (
-        <p className="dica">Sem painel padrão: o workspace de um documento nasce só com o documento aberto.</p>
+        <p className="dica">Sem painel padrão: a bancada de um documento nasce só com o documento aberto.</p>
       ) : (
         <>
           <div className="pp-esboco">
@@ -51,7 +51,7 @@ export function SecaoPainelPadrao({ prefs, mudar }: { prefs: Preferencias; mudar
             <button className="btn" onClick={() => gravar(M.bordaNoModelo(modelo, "baixo"))}><Rows2 size={14} /> Linha inteira embaixo</button>
           </div>
           <p className="dica" style={{ marginTop: 12 }}>
-            Terminais e agentes nascem na pasta do workspace (a do documento, criada se ainda não existe). A estrela
+            Terminais e agentes nascem na pasta da bancada (a do documento, criada se ainda não existe). A estrela
             marca a aba que fica à frente em cada painel. Os tamanhos são os do painel de onde veio; depois de aberto,
             arraste as divisórias à vontade.
           </p>
@@ -150,9 +150,9 @@ function NovaAba({ visoes, programas, aoEscolher }: { visoes: Visao[]; programas
         <Popover ancora={pop.ancora} aoFechar={pop.fechar} largura={280}>
           <div className="pp-menu">
             <div className="menu-rotulo">Especiais</div>
-            {item({ t: "documento" }, "Documento do workspace")}
-            {item({ t: "pasta" }, "Arquivos da pasta do workspace")}
-            {item({ t: "pasta", arvore: true }, "Árvore da pasta do workspace")}
+            {item({ t: "documento" }, "Documento da bancada")}
+            {item({ t: "pasta" }, "Arquivos da pasta da bancada")}
+            {item({ t: "pasta", arvore: true }, "Árvore da pasta da bancada")}
             {item({ t: "rota", rota: { v: "inicio" }, nome: "Início" })}
             {item({ t: "rota", rota: { v: "chat" }, nome: "Swarm" })}
             {item({ t: "rota", rota: { v: "cofre" }, nome: "Cofre" })}

@@ -136,7 +136,7 @@ impl DeviceLocal {
 
     /// Carrega ou cria `device.toml` na pasta padrão do atelier (`bancada::pasta_atelier()`).
     pub fn carregar_ou_criar() -> Res<Self> {
-        Self::carregar_ou_criar_em(&crate::bancada::pasta_atelier())
+        Self::carregar_ou_criar_em(&crate::workspace::pasta_atelier())
     }
 
     /// Construtor determinístico para testes e para o simulador de múltiplas réplicas.

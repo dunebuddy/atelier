@@ -137,7 +137,7 @@ class ConversaLazyTest {
                             mandatarioNome = "Arch",
                             rota = "LAN",
                             vigenciaAte = 1_900_000_000L,
-                            bancadasAutorizadas = listOf("banc-1"),
+                            workspacesAutorizados = listOf("banc-1"),
                         )
                     is QuadroRpc.ConversaListarReq -> QuadroRpc.ConversaListarResp(q.requestUuid, true, emptyList())
                     is QuadroRpc.ConversaPlanoReq -> QuadroRpc.ConversaPlanoResp(q.requestUuid, true)
@@ -150,7 +150,7 @@ class ConversaLazyTest {
 
         override fun quadrosRecebidos(): Flow<String> = recebidas
 
-        override suspend fun baixarCargaP0(bancadaId: String, caminho: String, aoProgredir: (Float) -> Unit) = true
+        override suspend fun baixarCargaP0(workspaceId: String, caminho: String, aoProgredir: (Float) -> Unit) = true
 
         override suspend fun cancelarCargaP0() {}
     }
@@ -166,7 +166,7 @@ class ConversaLazyTest {
             RpcCompanionRepository(
                 ponte = ponte,
                 escopo = escopo,
-                bancadaId = "banc-1",
+                workspaceId = "banc-1",
                 deviceId = "cel-01",
                 timeoutMs = 2_000L,
                 gerarUuid = { "req-${++n}" },

@@ -115,10 +115,10 @@ pub fn calcular_objeto_tag(
 /// Deriva a chave local de 32 bytes para `objeto_tag` a partir de `bancada_id` em `sync_meta`
 /// (na Fatia 2/3 poderá ser substituída pela chave de escopo `K_bancada_vN`).
 pub fn chave_tag_local(conn: &Connection) -> Res<[u8; 32]> {
-    let bancada_id: Option<String> = conn
-        .query_row("SELECT valor FROM sync_meta WHERE chave = 'bancada_id'", [], |r| r.get(0))
+    let workspace_id: Option<String> = conn
+        .query_row("SELECT valor FROM sync_meta WHERE chave = ?1", [crate::contratos_v1::META_CHAVE_WORKSPACE_ID_SQL], |r| r.get(0))
         .optional()?;
-    let id = bancada_id
+    let id = workspace_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| Erro::Invalido("bancada_id ausente em sync_meta".into()))?;
@@ -259,7 +259,7 @@ pub fn serializar_entidade(
     conn: &Connection,
     tabela: &str,
     chave_local: ChaveLocal,
-    bancada_dir: Option<&Path>,
+    workspace_dir: Option<&Path>,
 ) -> ResTrad<(String, Value)> {
     match tabela {
         "tipos" => {
@@ -462,7 +462,7 @@ pub fn serializar_entidade(
             };
             let pasta = row
                 .5
-                .map(|p| caminho_para_relativo(&p, bancada_dir))
+                .map(|p| caminho_para_relativo(&p, workspace_dir))
                 .filter(|s| !s.is_empty());
             let mut props = props_para_uuid(conn, &parse_json(&row.6, json!({})))?;
             let props_hlc = props_hlc_para_uuid(conn, &parse_json(&row.7, json!({})))?;
@@ -765,7 +765,7 @@ pub fn serializar_entidade(
                 ErroTraducao::Invalido(format!("conversa_eventos ({conversa_id}, {seq}) sem evento_uuid"))
             })?;
             let conversa_uuid = exigir_uuid_de_id(conn, "conversas", conversa_id)?;
-            let dados = evento_dados_para_uuid(conn, &row.1, &parse_json(&row.2, json!({})), bancada_dir)?;
+            let dados = evento_dados_para_uuid(conn, &row.1, &parse_json(&row.2, json!({})), workspace_dir)?;
             let payload = json!({
                 "evento_uuid": evento_uuid,
                 "conversa_uuid": conversa_uuid,
@@ -835,7 +835,7 @@ pub fn serializar_entidade(
             })?;
             let pai_uuid = exigir_uuid_de_id(conn, "conversas", row.1)?;
             let conversa_uuid = exigir_uuid_de_id(conn, "conversas", row.2)?;
-            let pasta_rel = tarefa_pasta_para_rel(&row.14, &row.13, bancada_dir);
+            let pasta_rel = tarefa_pasta_para_rel(&row.14, &row.13, workspace_dir);
             let payload = json!({
                 "uuid": uuid,
                 "pai_uuid": pai_uuid,
@@ -913,7 +913,7 @@ pub fn serializar_entidade(
             Ok((row.0, payload))
         }
 
-        "workspaces" => {
+        crate::contratos_v1::TABELA_SYNC_BANCADAS_WIRE => {
             let uuid = chave_local.exigir_uuid(tabela)?;
             let row = conn
                 .query_row(
@@ -1033,7 +1033,7 @@ fn garantir_metadados_linha(
                 params![novo_hlc, device_id, uuid],
             )?;
         }
-        "workspaces" => {
+        crate::contratos_v1::TABELA_SYNC_BANCADAS_WIRE => {
             let uuid = chave_local.exigir_uuid(tabela).map_err(Erro::from)?;
             conn.execute(
                 "UPDATE workspaces SET hlc = ?1 WHERE uuid = ?2",
@@ -1139,7 +1139,7 @@ pub fn registrar_upsert(
     device_anterior: Option<&str>,
     device: &DeviceLocal,
     autor: &Autor,
-    bancada_dir: Option<&Path>,
+    workspace_dir: Option<&Path>,
 ) -> Res<SyncOp> {
     let hlc = avancar_hlc(conn, &device.device_id, agora_ms())?;
     let autor_str = serde_json::to_string(autor)
@@ -1148,7 +1148,7 @@ pub fn registrar_upsert(
     garantir_metadados_linha(conn, tabela, &chave_local, &hlc, &device.device_id, &autor_str)?;
 
     let (entidade_uuid, payload) =
-        serializar_entidade(conn, tabela, chave_local, bancada_dir).map_err(Erro::from)?;
+        serializar_entidade(conn, tabela, chave_local, workspace_dir).map_err(Erro::from)?;
 
     let contexto_causal = json!({
         "hlc_anterior": hlc_anterior,
@@ -1388,7 +1388,7 @@ mod testes {
     #[test]
     fn registrar_upsert_contexto_causal_e_seguranca_conversas_e_tarefas() {
         let (conn, dev, autor) = preparar_banco();
-        let bancada = Path::new("/home/paulo/atelier/minha-bancada");
+        let workspace = Path::new("/home/paulo/atelier/minha-bancada");
 
         conn.execute_batch(
             "INSERT INTO itens (id, codigo, titulo, tipo_id, corpo, props, props_hlc, criado_em, atualizado_em)
@@ -1410,7 +1410,7 @@ mod testes {
             Some("dev-0"),
             &dev,
             &autor,
-            Some(bancada),
+            Some(workspace),
         )
         .unwrap();
         assert_eq!(op_item.tipo_op, "upsert");
@@ -1428,7 +1428,7 @@ mod testes {
             None,
             &dev,
             &autor,
-            Some(bancada),
+            Some(workspace),
         )
         .unwrap();
         for proibido in tradutor::CAMPOS_LOCAIS_CONVERSA {
@@ -1448,7 +1448,7 @@ mod testes {
             None,
             &dev,
             &autor,
-            Some(bancada),
+            Some(workspace),
         )
         .unwrap();
         assert!(op_t_ext.payload.get("pasta").is_none());
@@ -1464,7 +1464,7 @@ mod testes {
             None,
             &dev,
             &autor,
-            Some(bancada),
+            Some(workspace),
         )
         .unwrap();
         assert!(op_t_int.payload.get("pasta").is_none());
@@ -1543,7 +1543,7 @@ mod testes {
     #[test]
     fn serializar_todas_as_12_tabelas_de_dominio() {
         let (conn, dev, autor) = preparar_banco();
-        let bancada = Path::new("/tmp/bancada-12");
+        let workspace = Path::new("/tmp/bancada-12");
 
         conn.execute_batch(
             "INSERT INTO itens (id, codigo, titulo, tipo_id, corpo, props, props_hlc, criado_em, atualizado_em)
@@ -1585,7 +1585,7 @@ mod testes {
         ];
 
         for (tabela, chave) in casos {
-            let op = registrar_upsert(&conn, tabela, chave, None, None, &dev, &autor, Some(bancada))
+            let op = registrar_upsert(&conn, tabela, chave, None, None, &dev, &autor, Some(workspace))
                 .unwrap_or_else(|e| panic!("falha ao serializar/registrar {tabela}: {e}"));
             assert_eq!(op.tabela, tabela);
             assert!(!op.entidade_uuid.is_empty());

@@ -47,7 +47,7 @@ pub mod b64 {
 /// Cabeçalho externo de um objeto ingerido: tudo que o Librarian pode ver sem decifrar.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct CabecalhoIngestao {
-    /// `catalogo_dono`, `preferencias`, `bancada:<id>`, `cofre:<id>` ou `canal:<id>`.
+    /// `catalogo_dono`, `preferencias`, `bancada:<id>` (prefixo de fio v1 congelado: identifica um Workspace), `cofre:<id>` ou `canal:<id>`.
     pub escopo_id: String,
     /// `BLAKE3_keyed(K_escopo, tabela || uuid)` — a chave de compactação opaca.
     pub objeto_tag: [u8; 32],

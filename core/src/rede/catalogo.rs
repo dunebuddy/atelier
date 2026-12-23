@@ -19,7 +19,7 @@ use super::log_dispositivos::{
     aplicar_suspensoes_persistidas,
     reconstruir_estado, validar_autor_nao_suspenso,
 };
-use super::protocolo_p1::{BancadaCatalogoSync, CanalCatalogoSync};
+use super::protocolo_p1::{WorkspaceCatalogoSync, CanalCatalogoSync};
 use super::tipos::{
     AtestadoVigencia, EnvelopeChave, ErroRede, EstadoDispositivo, EstadoWorker, PapelDispositivo,
     RegistroDispositivo, ResRede, TipoChave,
@@ -201,8 +201,9 @@ pub struct IdentidadeRede {
 
 /// Entrada do catálogo global de bancadas (`catalogo_bancadas`).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct BancadaCatalogo {
-    pub bancada_id: String,
+pub struct WorkspaceCatalogo {
+    #[serde(rename = "bancada_id")]
+    pub workspace_id: String,
     pub nome: String,
     pub chave_versao_vigente: u32,
     pub chave_versao_cofre: u32,
@@ -222,8 +223,9 @@ pub struct RegistroAtestado {
 
 /// Conflito pendente entre bancada remota e bancada local pré-existente (`conflitos_bancadas`).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct ConflitoBancadaRegistro {
-    pub bancada_id: String,
+pub struct ConflitoWorkspaceRegistro {
+    #[serde(rename = "bancada_id")]
+    pub workspace_id: String,
     pub nome_remoto: String,
     pub caminho_local: String,
     pub nome_local: String,
@@ -363,7 +365,7 @@ impl CatalogoDono {
         evento_genese: &EventoLogDispositivos,
         atestado_inicial: &AtestadoVigencia,
         envelopes: &[EnvelopeChave],
-        bancadas: &[BancadaCatalogo],
+        workspaces: &[WorkspaceCatalogo],
         agora_secs: i64,
     ) -> ResRede<EstadoConfianca> {
         let atestado_json = serde_json::to_string(atestado_inicial).map_err(|e| {
@@ -420,8 +422,8 @@ impl CatalogoDono {
         for env in envelopes {
             inserir_envelope_tx(&tx, env)?;
         }
-        for b in bancadas {
-            inserir_bancada_tx(&tx, b)?;
+        for b in workspaces {
+            inserir_workspace_tx(&tx, b)?;
         }
 
         tx.commit()?;
@@ -439,8 +441,8 @@ impl CatalogoDono {
         atestado_local: &AtestadoVigencia,
         atestados_pares: &[AtestadoVigencia],
         envelopes: &[EnvelopeChave],
-        bancadas: &[BancadaCatalogo],
-        conflitos: &[ConflitoBancadaRegistro],
+        workspaces: &[WorkspaceCatalogo],
+        conflitos: &[ConflitoWorkspaceRegistro],
         agora_secs: i64,
     ) -> ResRede<EstadoConfianca> {
         let atestado_local_json = serde_json::to_string(atestado_local).map_err(|e| {
@@ -533,8 +535,8 @@ impl CatalogoDono {
         for env in envelopes {
             inserir_envelope_tx(&tx, env)?;
         }
-        for b in bancadas {
-            inserir_bancada_tx(&tx, b)?;
+        for b in workspaces {
+            inserir_workspace_tx(&tx, b)?;
         }
         for c in conflitos {
             tx.execute(
@@ -547,7 +549,7 @@ impl CatalogoDono {
                     nome_local = excluded.nome_local,
                     detectado_em = excluded.detectado_em",
                 params![
-                    &c.bancada_id,
+                    &c.workspace_id,
                     &c.nome_remoto,
                     &c.caminho_local,
                     &c.nome_local,
@@ -562,11 +564,11 @@ impl CatalogoDono {
 
     /// Anexa um evento de log (`Revogar`, `Delegar`, `ArbitrarRaiz`, etc.), salva os novos envelopes
     /// e atualiza as bancadas afetadas em **uma única transação `BEGIN IMMEDIATE ... COMMIT`**.
-    pub fn anexar_evento_com_envelopes_e_bancadas(
+    pub fn anexar_evento_com_envelopes_e_workspaces(
         &mut self,
         evento: &EventoLogDispositivos,
         envelopes: &[EnvelopeChave],
-        bancadas: &[BancadaCatalogo],
+        workspaces: &[WorkspaceCatalogo],
         agora_secs: i64,
     ) -> ResRede<EstadoConfianca> {
         let tx = self
@@ -599,8 +601,8 @@ impl CatalogoDono {
         for env in envelopes {
             inserir_envelope_tx(&tx, env)?;
         }
-        for b in bancadas {
-            inserir_bancada_tx(&tx, b)?;
+        for b in workspaces {
+            inserir_workspace_tx(&tx, b)?;
         }
 
         tx.commit()?;
@@ -880,7 +882,7 @@ impl CatalogoDono {
     }
 
     /// Persiste (upsert) um conflito de bancada pós-pareamento em `conflitos_bancadas`.
-    pub fn salvar_conflito_bancada(&self, conflito: &ConflitoBancadaRegistro) -> ResRede<()> {
+    pub fn salvar_conflito_workspace(&self, conflito: &ConflitoWorkspaceRegistro) -> ResRede<()> {
         self.conn.execute(
             "INSERT INTO conflitos_bancadas
                 (bancada_id, nome_remoto, caminho_local, nome_local, detectado_em)
@@ -891,7 +893,7 @@ impl CatalogoDono {
                 nome_local = excluded.nome_local,
                 detectado_em = excluded.detectado_em",
             params![
-                &conflito.bancada_id,
+                &conflito.workspace_id,
                 &conflito.nome_remoto,
                 &conflito.caminho_local,
                 &conflito.nome_local,
@@ -902,15 +904,15 @@ impl CatalogoDono {
     }
 
     /// Lista todos os conflitos de bancadas persistidos em `conflitos_bancadas`.
-    pub fn listar_conflitos_bancadas(&self) -> ResRede<Vec<ConflitoBancadaRegistro>> {
+    pub fn listar_conflitos_workspaces(&self) -> ResRede<Vec<ConflitoWorkspaceRegistro>> {
         let mut stmt = self.conn.prepare(
             "SELECT bancada_id, nome_remoto, caminho_local, nome_local, detectado_em
              FROM conflitos_bancadas
              ORDER BY detectado_em ASC, bancada_id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
-            Ok(ConflitoBancadaRegistro {
-                bancada_id: r.get(0)?,
+            Ok(ConflitoWorkspaceRegistro {
+                workspace_id: r.get(0)?,
                 nome_remoto: r.get(1)?,
                 caminho_local: r.get(2)?,
                 nome_local: r.get(3)?,
@@ -925,10 +927,10 @@ impl CatalogoDono {
     }
 
     /// Remove um conflito de bancada resolvido de `conflitos_bancadas`.
-    pub fn remover_conflito_bancada(&self, bancada_id: &str) -> ResRede<bool> {
+    pub fn remover_conflito_workspace(&self, workspace_id: &str) -> ResRede<bool> {
         let afetados = self.conn.execute(
             "DELETE FROM conflitos_bancadas WHERE bancada_id = ?1",
-            [bancada_id],
+            [workspace_id],
         )?;
         Ok(afetados > 0)
     }
@@ -1197,26 +1199,26 @@ impl CatalogoDono {
     }
 
     /// Salva (upsert) uma entrada em `catalogo_bancadas` em transação `BEGIN IMMEDIATE`.
-    pub fn salvar_bancada(&mut self, bancada: &BancadaCatalogo) -> ResRede<()> {
+    pub fn salvar_workspace(&mut self, workspace: &WorkspaceCatalogo) -> ResRede<()> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        inserir_bancada_tx(&tx, bancada)?;
+        inserir_workspace_tx(&tx, workspace)?;
         tx.commit()?;
         Ok(())
     }
 
     /// Obtém uma bancada do catálogo pelo `bancada_id`.
-    pub fn obter_bancada(&self, bancada_id: &str) -> ResRede<Option<BancadaCatalogo>> {
+    pub fn obter_workspace(&self, workspace_id: &str) -> ResRede<Option<WorkspaceCatalogo>> {
         let mut stmt = self.conn.prepare(
             "SELECT bancada_id, nome, chave_versao_vigente, chave_versao_cofre, metadados_json, atualizado_em
              FROM catalogo_bancadas
              WHERE bancada_id = ?1",
         )?;
         let row = stmt
-            .query_row([bancada_id], |r| {
-                Ok(BancadaCatalogo {
-                    bancada_id: r.get(0)?,
+            .query_row([workspace_id], |r| {
+                Ok(WorkspaceCatalogo {
+                    workspace_id: r.get(0)?,
                     nome: r.get(1)?,
                     chave_versao_vigente: r.get(2)?,
                     chave_versao_cofre: r.get(3)?,
@@ -1229,15 +1231,15 @@ impl CatalogoDono {
     }
 
     /// Lista todas as bancadas registradas em `catalogo_bancadas`.
-    pub fn listar_bancadas(&self) -> ResRede<Vec<BancadaCatalogo>> {
+    pub fn listar_workspaces(&self) -> ResRede<Vec<WorkspaceCatalogo>> {
         let mut stmt = self.conn.prepare(
             "SELECT bancada_id, nome, chave_versao_vigente, chave_versao_cofre, metadados_json, atualizado_em
              FROM catalogo_bancadas
              ORDER BY nome ASC, bancada_id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
-            Ok(BancadaCatalogo {
-                bancada_id: r.get(0)?,
+            Ok(WorkspaceCatalogo {
+                workspace_id: r.get(0)?,
                 nome: r.get(1)?,
                 chave_versao_vigente: r.get(2)?,
                 chave_versao_cofre: r.get(3)?,
@@ -1253,25 +1255,25 @@ impl CatalogoDono {
     }
 
     /// Remove uma bancada do catálogo em transação `BEGIN IMMEDIATE`.
-    pub fn remover_bancada(&mut self, bancada_id: &str) -> ResRede<bool> {
+    pub fn remover_workspace(&mut self, workspace_id: &str) -> ResRede<bool> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let afetados = tx.execute(
             "DELETE FROM catalogo_bancadas WHERE bancada_id = ?1",
-            [bancada_id],
+            [workspace_id],
         )?;
         tx.commit()?;
         Ok(afetados > 0)
     }
 
     /// Lista as bancadas de `catalogo_bancadas` no formato sincronizável [`BancadaCatalogoSync`].
-    pub fn obter_ou_listar_bancadas_sync(&self) -> ResRede<Vec<BancadaCatalogoSync>> {
-        let mut out: Vec<BancadaCatalogoSync> = self
-            .listar_bancadas()?
+    pub fn obter_ou_listar_workspaces_sync(&self) -> ResRede<Vec<WorkspaceCatalogoSync>> {
+        let mut out: Vec<WorkspaceCatalogoSync> = self
+            .listar_workspaces()?
             .into_iter()
-            .map(|b| BancadaCatalogoSync {
-                bancada_id: b.bancada_id,
+            .map(|b| WorkspaceCatalogoSync {
+                workspace_id: b.workspace_id,
                 nome: b.nome,
                 chave_versao_vigente: b.chave_versao_vigente,
                 chave_versao_cofre: b.chave_versao_cofre,
@@ -1279,7 +1281,7 @@ impl CatalogoDono {
                 metadados_json: b.metadados_json,
             })
             .collect();
-        out.sort_by(|a, b| a.bancada_id.cmp(&b.bancada_id));
+        out.sort_by(|a, b| a.workspace_id.cmp(&b.workspace_id));
         Ok(out)
     }
 
@@ -1289,14 +1291,14 @@ impl CatalogoDono {
     /// - Versões de chave (`chave_versao_vigente`, `chave_versao_cofre`) avançam monotonicamente
     ///   (`max(local, remoto)`);
     /// - Devolve a lista consolidada de [`BancadaCatalogoSync`] ordenada por `bancada_id`.
-    pub fn mesclar_bancadas_sync(
+    pub fn mesclar_workspaces_sync(
         &mut self,
-        remotas: &[BancadaCatalogoSync],
-    ) -> ResRede<Vec<BancadaCatalogoSync>> {
+        remotas: &[WorkspaceCatalogoSync],
+    ) -> ResRede<Vec<WorkspaceCatalogoSync>> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut mapa: BTreeMap<String, BancadaCatalogoSync> = {
+        let mut mapa: BTreeMap<String, WorkspaceCatalogoSync> = {
             let mut stmt = tx.prepare(
                 "SELECT bancada_id, nome, chave_versao_vigente, chave_versao_cofre, metadados_json, atualizado_em
                  FROM catalogo_bancadas
@@ -1304,8 +1306,8 @@ impl CatalogoDono {
             )?;
             let rows = stmt.query_map([], |r| {
                 let atual: String = r.get(5)?;
-                Ok(BancadaCatalogoSync {
-                    bancada_id: r.get(0)?,
+                Ok(WorkspaceCatalogoSync {
+                    workspace_id: r.get(0)?,
                     nome: r.get(1)?,
                     chave_versao_vigente: r.get(2)?,
                     chave_versao_cofre: r.get(3)?,
@@ -1316,16 +1318,16 @@ impl CatalogoDono {
             let mut m = BTreeMap::new();
             for row in rows {
                 let b = row?;
-                m.insert(b.bancada_id.clone(), b);
+                m.insert(b.workspace_id.clone(), b);
             }
             m
         };
 
         for rem in remotas {
-            if rem.bancada_id.trim().is_empty() {
+            if rem.workspace_id.trim().is_empty() {
                 continue;
             }
-            let vencedor = match mapa.get(&rem.bancada_id) {
+            let vencedor = match mapa.get(&rem.workspace_id) {
                 None => Some(rem.clone()),
                 Some(loc) => {
                     let v_vig = loc.chave_versao_vigente.max(rem.chave_versao_vigente);
@@ -1333,8 +1335,8 @@ impl CatalogoDono {
                     let rem_vence =
                         (rem.atualizado_em, rem.nome.as_str()) > (loc.atualizado_em, loc.nome.as_str());
                     if rem_vence {
-                        Some(BancadaCatalogoSync {
-                            bancada_id: rem.bancada_id.clone(),
+                        Some(WorkspaceCatalogoSync {
+                            workspace_id: rem.workspace_id.clone(),
                             nome: rem.nome.clone(),
                             chave_versao_vigente: v_vig,
                             chave_versao_cofre: v_cofre,
@@ -1344,7 +1346,7 @@ impl CatalogoDono {
                     } else if v_vig != loc.chave_versao_vigente
                         || v_cofre != loc.chave_versao_cofre
                     {
-                        Some(BancadaCatalogoSync {
+                        Some(WorkspaceCatalogoSync {
                             chave_versao_vigente: v_vig,
                             chave_versao_cofre: v_cofre,
                             ..loc.clone()
@@ -1367,7 +1369,7 @@ impl CatalogoDono {
                         metadados_json = excluded.metadados_json,
                         atualizado_em = excluded.atualizado_em",
                     params![
-                        &v.bancada_id,
+                        &v.workspace_id,
                         &v.nome,
                         v.chave_versao_vigente,
                         v.chave_versao_cofre,
@@ -1375,7 +1377,7 @@ impl CatalogoDono {
                         v.atualizado_em.to_string(),
                     ],
                 )?;
-                mapa.insert(v.bancada_id.clone(), v);
+                mapa.insert(v.workspace_id.clone(), v);
             }
         }
 
@@ -1941,7 +1943,7 @@ fn inserir_envelope_tx(tx: &Transaction<'_>, env: &EnvelopeChave) -> ResRede<()>
     Ok(())
 }
 
-fn inserir_bancada_tx(tx: &Transaction<'_>, bancada: &BancadaCatalogo) -> ResRede<()> {
+fn inserir_workspace_tx(tx: &Transaction<'_>, workspace: &WorkspaceCatalogo) -> ResRede<()> {
     tx.execute(
         "INSERT INTO catalogo_bancadas
             (bancada_id, nome, chave_versao_vigente, chave_versao_cofre, metadados_json, atualizado_em)
@@ -1953,12 +1955,12 @@ fn inserir_bancada_tx(tx: &Transaction<'_>, bancada: &BancadaCatalogo) -> ResRed
             metadados_json = excluded.metadados_json,
             atualizado_em = excluded.atualizado_em",
         params![
-            &bancada.bancada_id,
-            &bancada.nome,
-            bancada.chave_versao_vigente,
-            bancada.chave_versao_cofre,
-            &bancada.metadados_json,
-            &bancada.atualizado_em,
+            &workspace.workspace_id,
+            &workspace.nome,
+            workspace.chave_versao_vigente,
+            workspace.chave_versao_cofre,
+            &workspace.metadados_json,
+            &workspace.atualizado_em,
         ],
     )?;
     Ok(())
@@ -2321,7 +2323,7 @@ fn tipo_chave_as_str(t: TipoChave) -> &'static str {
     match t {
         TipoChave::Rede => "rede",
         TipoChave::Catalogo => "catalogo",
-        TipoChave::Bancada => "bancada",
+        TipoChave::Workspace => "bancada",
         TipoChave::CofreSync => "cofre_sync",
         TipoChave::Canal => "canal",
     }
@@ -2331,7 +2333,7 @@ fn tipo_chave_from_str(s: &str) -> ResRede<TipoChave> {
     match s {
         "rede" => Ok(TipoChave::Rede),
         "catalogo" => Ok(TipoChave::Catalogo),
-        "bancada" => Ok(TipoChave::Bancada),
+        "bancada" => Ok(TipoChave::Workspace),
         "cofre_sync" => Ok(TipoChave::CofreSync),
         "canal" => Ok(TipoChave::Canal),
         outro => Err(ErroRede::FormatoInvalido(format!(
@@ -2355,7 +2357,7 @@ mod testes {
     }
 
     #[test]
-    fn persistencia_completa_catalogo_worker_ganchos_envelopes_bancadas_e_anulacao() {
+    fn persistencia_completa_catalogo_worker_ganchos_envelopes_workspaces_e_anulacao() {
         let mut cat = CatalogoDono::abrir_em_memoria().unwrap();
 
         // Confere PRAGMAs básicos
@@ -2597,22 +2599,22 @@ mod testes {
         );
 
         // 7. Catálogo de bancadas
-        let bancada = BancadaCatalogo {
-            bancada_id: "bancada-uuid-1".into(),
+        let workspace = WorkspaceCatalogo {
+            workspace_id: "bancada-uuid-1".into(),
             nome: "Trabalho".into(),
             chave_versao_vigente: 2,
             chave_versao_cofre: 3,
             metadados_json: r#"{"cor":"azul"}"#.into(),
             atualizado_em: "2026-12-18T10:06:00Z".into(),
         };
-        cat.salvar_bancada(&bancada).unwrap();
+        cat.salvar_workspace(&workspace).unwrap();
         assert_eq!(
-            cat.obter_bancada("bancada-uuid-1").unwrap().unwrap(),
-            bancada
+            cat.obter_workspace("bancada-uuid-1").unwrap().unwrap(),
+            workspace
         );
-        assert_eq!(cat.listar_bancadas().unwrap().len(), 1);
-        assert!(cat.remover_bancada("bancada-uuid-1").unwrap());
-        assert!(cat.obter_bancada("bancada-uuid-1").unwrap().is_none());
+        assert_eq!(cat.listar_workspaces().unwrap().len(), 1);
+        assert!(cat.remover_workspace("bancada-uuid-1").unwrap());
+        assert!(cat.obter_workspace("bancada-uuid-1").unwrap().is_none());
 
         // 8. Log e estado reconstruído batem
         assert_eq!(cat.listar_log_dispositivos().unwrap().len(), 4);
@@ -2761,8 +2763,8 @@ mod testes {
             hash_blake3: *blake3::hash(&[1, 2, 3]).as_bytes(),
             criado_em: "2026-12-18T10:00:00Z".into(),
         };
-        let b1 = BancadaCatalogo {
-            bancada_id: "b-1".into(),
+        let b1 = WorkspaceCatalogo {
+            workspace_id: "b-1".into(),
             nome: "Principal".into(),
             chave_versao_vigente: 1,
             chave_versao_cofre: 1,
@@ -2772,7 +2774,7 @@ mod testes {
         cat.inicializar_rede_atomica(&id, &e1, &at_a, &[env1], &[b1], T0 + 100)
             .unwrap();
         assert_eq!(cat.obter_identidade().unwrap().unwrap(), id);
-        assert_eq!(cat.listar_bancadas().unwrap().len(), 1);
+        assert_eq!(cat.listar_workspaces().unwrap().len(), 1);
         assert_eq!(cat.listar_envelopes(None, None, None).unwrap().len(), 1);
 
         // 3. Anti-rollback em salvar_atestado: rejeita atestado com emitido_em mais antigo!
@@ -2855,17 +2857,17 @@ mod testes {
         assert!(!cat.esta_suspenso(&a_pub).unwrap());
 
         // 7. conflitos_bancadas: salvar, listar e remover
-        let conflito = ConflitoBancadaRegistro {
-            bancada_id: "b-conf".into(),
+        let conflito = ConflitoWorkspaceRegistro {
+            workspace_id: "b-conf".into(),
             nome_remoto: "Trabalho".into(),
             caminho_local: "/tmp/trabalho".into(),
             nome_local: "Trabalho".into(),
             detectado_em: T0 + 500,
         };
-        cat.salvar_conflito_bancada(&conflito).unwrap();
-        assert_eq!(cat.listar_conflitos_bancadas().unwrap(), vec![conflito]);
-        assert!(cat.remover_conflito_bancada("b-conf").unwrap());
-        assert!(cat.listar_conflitos_bancadas().unwrap().is_empty());
+        cat.salvar_conflito_workspace(&conflito).unwrap();
+        assert_eq!(cat.listar_conflitos_workspaces().unwrap(), vec![conflito]);
+        assert!(cat.remover_conflito_workspace("b-conf").unwrap());
+        assert!(cat.listar_conflitos_workspaces().unwrap().is_empty());
     }
 
     #[test]
@@ -3020,7 +3022,7 @@ mod testes {
     }
 
     #[test]
-    fn migracao_v2_para_v3_nick_lww_e_mesclar_bancadas_sync() {
+    fn migracao_v2_para_v3_nick_lww_e_mesclar_workspaces_sync() {
         let dir = std::env::temp_dir().join(format!(
             "atelier-catalogo-v2v3-{}",
             uuid::Uuid::new_v4()
@@ -3079,8 +3081,8 @@ mod testes {
 
         // Merge LWW de bancadas: empate usa maior (atualizado_em, nome) e preserva max(versoes).
         let r1 = cat
-            .mesclar_bancadas_sync(&[BancadaCatalogoSync {
-                bancada_id: "b-1".into(),
+            .mesclar_workspaces_sync(&[WorkspaceCatalogoSync {
+                workspace_id: "b-1".into(),
                 nome: "Casa".into(),
                 chave_versao_vigente: 2,
                 chave_versao_cofre: 1,
@@ -3093,8 +3095,8 @@ mod testes {
 
         // Remoto mais antigo perde nome, mas versão maior é preservada.
         let r2 = cat
-            .mesclar_bancadas_sync(&[BancadaCatalogoSync {
-                bancada_id: "b-1".into(),
+            .mesclar_workspaces_sync(&[WorkspaceCatalogoSync {
+                workspace_id: "b-1".into(),
                 nome: "Antigo".into(),
                 chave_versao_vigente: 3,
                 chave_versao_cofre: 2,
@@ -3108,8 +3110,8 @@ mod testes {
 
         // Empate em atualizado_em=500: "Trabalho" > "Casa" vence!
         let r3 = cat
-            .mesclar_bancadas_sync(&[BancadaCatalogoSync {
-                bancada_id: "b-1".into(),
+            .mesclar_workspaces_sync(&[WorkspaceCatalogoSync {
+                workspace_id: "b-1".into(),
                 nome: "Trabalho".into(),
                 chave_versao_vigente: 1,
                 chave_versao_cofre: 1,

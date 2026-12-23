@@ -1,10 +1,14 @@
 // Configurações → Esta máquina → Atualizações:
-// versão atual, aviso automático, verificação manual e histórico de releases do GitHub (com cache em memória).
+// versão atual, aviso automático, verificação manual, instalação direta («Atualizar para vX.Y.Z») e histórico de
+// releases do GitHub (com cache em memória).
+// A oferta de versão (selo e botão «Atualizar para vX.Y.Z») vem SÓ do `check()` do atualizador do Tauri: a lista do GitHub
+// é histórico e changelog, nunca oferta (pode ter versão velha ou release sem instalador desta plataforma).
 import { Fragment, useCallback, useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, Download, ExternalLink, Loader2, RefreshCw } from "lucide-react";
 import { abrirNoNavegador, type Preferencias } from "../../api";
 import { Interruptor } from "../Automacao";
-import { procurarAtualizacao } from "../Atualizacao";
+import { atualizarAgora, procurarAtualizacao, useEstadoAtualizacao, verificarAtualizacaoSeNecessario } from "../Atualizacao";
+import { rotuloProgresso } from "../../atualizador";
 import { BlocoConfig, LinhaConfig } from "./Estrutura";
 
 const URL_RELEASES_API = "https://api.github.com/repos/dunebuddy/atelier/releases?per_page=10";
@@ -119,7 +123,7 @@ export function SecaoAtualizacoes({
   const [releases, setReleases] = useState<ReleaseGithub[] | null>(cacheReleases);
   const [carregando, setCarregando] = useState(cacheReleases === null);
   const [erro, setErro] = useState<string | null>(null);
-  const [verificadoAgora, setVerificadoAgora] = useState(false);
+  const { versao: versaoAchada, progresso, indeterminado, verificando, verificadoEm, erro: erroVerificacao } = useEstadoAtualizacao();
   const [abertas, setAbertas] = useState<Record<number, boolean>>({});
 
   const buscarReleases = useCallback(async (forcar = false) => {
@@ -154,16 +158,22 @@ export function SecaoAtualizacoes({
     buscarReleases(false);
   }, [buscarReleases]);
 
-  const ultima = releases?.[0] ?? null;
+  // ao abrir a seção, confere de verdade (o `check()` do Tauri) se ainda ninguém conferiu
+  useEffect(() => {
+    verificarAtualizacaoSeNecessario();
+  }, []);
+
   const versaoAtual = normalizarTag(__VERSAO__);
-  const versaoUltima = ultima ? normalizarTag(ultima.tag_name) : null;
-  const haNova = versaoUltima != null && versaoUltima !== versaoAtual;
+  // a versão que o botão principal instala: só a que o atualizador do Tauri achou para esta plataforma
+  const versaoNova = versaoAchada != null && normalizarTag(versaoAchada) !== versaoAtual ? normalizarTag(versaoAchada) : null;
+  const instalando = progresso !== null;
+  const ocupado = verificando || instalando;
 
   const verificarAgora = () => {
-    setVerificadoAgora(true);
     procurarAtualizacao();
     buscarReleases(true);
   };
+  const hora = verificadoEm ? new Date(verificadoEm).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }) : null;
 
   const alternarNota = (id: number) => {
     setAbertas((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -180,28 +190,62 @@ export function SecaoAtualizacoes({
           rotulo={
             <span className="cfg-att-versao">
               <span>atelier v{__VERSAO__}</span>
-              {ultima && (
-                haNova ? (
-                  <span className="tag cor-blue">v{versaoUltima} disponível</span>
-                ) : (
-                  <span className="tag cor-green">Atualizado</span>
-                )
-              )}
+              {versaoNova ? (
+                <span className="tag cor-blue">v{versaoNova} disponível</span>
+              ) : verificadoEm !== null && !erroVerificacao ? (
+                <span className="tag cor-green">Atualizado</span>
+              ) : null}
             </span>
           }
           descricao={
-            verificadoAgora
-              ? "Verificação disparada. Se houver atualização instalável, o aviso aparecerá no app."
-              : haNova
-                ? `A versão ${ultima?.tag_name} já foi publicada no GitHub.`
-                : "Só instala quando você mandar; seus dados e bancadas continuam no mesmo lugar."
+            instalando
+              ? progresso < 100
+                ? `${rotuloProgresso(progresso, indeterminado).replace("Baixando…", `Baixando a v${versaoNova ?? ""}…`)}`
+                : "Instalando… Se demorar, o antivírus pode estar conferindo o instalador: espere, não precisa clicar de novo."
+              : verificando
+                ? "Procurando atualização…"
+                : versaoNova
+                  ? `A v${versaoNova} está pronta para instalar. O app reinicia sozinho no fim; seus dados e workspaces ficam onde estão.`
+                  : erroVerificacao
+                    ? `Não consegui procurar atualização agora (${erroVerificacao}).`
+                    : `Só instala quando você mandar; seus dados e workspaces continuam no mesmo lugar.${hora ? ` Verificado às ${hora}.` : ""}`
           }
         >
-          <button type="button" className="btn primario" onClick={verificarAgora} disabled={carregando}>
-            {carregando ? <Loader2 size={14} className="girando" /> : <Download size={14} />}
-            {" "}Verificar agora
-          </button>
+          {versaoNova ? (
+            <span className="cfg-att-acoes">
+              <button type="button" className="btn primario" onClick={() => void atualizarAgora()} disabled={ocupado}>
+                {ocupado ? <Loader2 size={14} className="girando" /> : <Download size={14} />}
+                {" "}{instalando ? rotuloProgresso(progresso, indeterminado) : `Atualizar para v${versaoNova}`}
+              </button>
+              <button
+                type="button"
+                className="btn-icone"
+                onClick={verificarAgora}
+                disabled={ocupado || carregando}
+                title="Verificar novamente"
+                aria-label="Verificar novamente"
+              >
+                <RefreshCw size={14} className={verificando ? "girando" : ""} />
+              </button>
+            </span>
+          ) : (
+            <button type="button" className="btn primario" onClick={verificarAgora} disabled={verificando}>
+              {verificando ? <Loader2 size={14} className="girando" /> : <Download size={14} />}
+              {" "}Verificar agora
+            </button>
+          )}
         </LinhaConfig>
+        {instalando && (
+          <div
+            className={`cfg-att-barra${indeterminado ? " indeterminada" : ""}`}
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={indeterminado ? undefined : progresso}
+          >
+            <span style={{ width: indeterminado ? undefined : `${progresso}%` }} />
+          </div>
+        )}
 
         {prefs && (
           <LinhaConfig
@@ -280,7 +324,6 @@ export function SecaoAtualizacoes({
                     <div className="cfg-rel-ident">
                       <strong className="cfg-rel-tag">{r.tag_name}</strong>
                       {ehInstalada && <span className="tag cor-green">instalada</span>}
-                      {!ehInstalada && idx === 0 && <span className="tag cor-blue">mais recente</span>}
                       {r.prerelease && <span className="tag cor-yellow">pré-lançamento</span>}
                       {r.name && normalizarTag(r.name) !== tagNorm && r.name !== r.tag_name && (
                         <span className="cfg-rel-titulo">{r.name}</span>

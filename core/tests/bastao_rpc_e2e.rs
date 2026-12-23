@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use atelier_core::bancada::{self, Bancada, Config};
+use atelier_core::workspace::{self, Workspace, Config};
 use atelier_core::cofre;
 use atelier_core::conversa::cross_os::{montar_contexto_retomada_cross_os, normalizar_chave_cwd};
 use atelier_core::conversa::{self, Cmd, banco as conv_banco, orquestra};
@@ -70,14 +70,14 @@ struct NoTeste {
 }
 
 impl NoTeste {
-    fn novo(nome: &str, bancadas: Vec<Bancada>) -> Self {
+    fn novo(nome: &str, workspaces: Vec<Workspace>) -> Self {
         let tmp = PastaTemp::nova(nome);
         let chaveiro = Arc::new(ChaveiroMemoria::novo());
         let mut cfg = Config::default();
-        if let Some(primeira) = bancadas.first() {
+        if let Some(primeira) = workspaces.first() {
             cfg.ativa = Some(primeira.caminho.clone());
         }
-        cfg.bancadas = bancadas;
+        cfg.workspaces = workspaces;
         let cfg = Arc::new(RwLock::new(cfg));
         let (tx_tela, rx_tela) = broadcast::channel(512);
         let gerente = Arc::new(
@@ -119,19 +119,19 @@ impl NoTeste {
         self.gerente.enderecos_ouvintes()[0]
     }
 
-    fn caminho_bancada(&self, nome: &str) -> Option<String> {
+    fn caminho_workspace(&self, nome: &str) -> Option<String> {
         self.cfg
             .read()
             .unwrap()
-            .bancadas
+            .workspaces
             .iter()
             .find(|b| b.nome == nome)
             .map(|b| b.caminho.clone())
     }
 
-    fn abrir_banco(&self, caminho_bancada: &str) -> Connection {
+    fn abrir_banco(&self, caminho_workspace: &str) -> Connection {
         let dev = self.device();
-        db::abrir_com_device(&bancada::banco_da(caminho_bancada), &dev).unwrap()
+        db::abrir_com_device(&workspace::banco_da(caminho_workspace), &dev).unwrap()
     }
 }
 
@@ -142,17 +142,17 @@ fn agora_unix() -> i64 {
         .as_secs() as i64
 }
 
-fn criar_bancada_com_item(
+fn criar_workspace_com_item(
     pasta_atelier: &Path,
     nome: &str,
     slug: &str,
     titulo_inicial: &str,
-) -> (Bancada, String) {
+) -> (Workspace, String) {
     let dir = pasta_atelier.join("bancadas").join(slug);
     std::fs::create_dir_all(dir.join("itens")).unwrap();
     let caminho = dir.to_string_lossy().to_string();
     let dev = DeviceLocal::carregar_ou_criar_em(pasta_atelier).unwrap();
-    let conn = db::abrir_com_device(&bancada::banco_da(&caminho), &dev).unwrap();
+    let conn = db::abrir_com_device(&workspace::banco_da(&caminho), &dev).unwrap();
     let tipo_id = db::criar_tipo(&conn, &json!({ "nome": "Nota", "icone": "📝" })).unwrap();
     db::criar_item(
         &conn,
@@ -163,7 +163,7 @@ fn criar_bancada_com_item(
         }),
     )
     .unwrap();
-    let bancada_id: String = conn
+    let workspace_id: String = conn
         .query_row(
             "SELECT valor FROM sync_meta WHERE chave = 'bancada_id'",
             [],
@@ -171,11 +171,11 @@ fn criar_bancada_com_item(
         )
         .unwrap();
     (
-        Bancada {
+        Workspace {
             nome: nome.to_string(),
             caminho,
         },
-        bancada_id,
+        workspace_id,
     )
 }
 
@@ -253,12 +253,12 @@ async fn parear_por_qr_com_aprovacao(
     servidor: &mut NoTeste,
     cliente: &NoTeste,
     papel: PapelDispositivo,
-    bancadas_autorizadas: Vec<String>,
+    workspaces_autorizados: Vec<String>,
     nome_dispositivo: &str,
 ) -> ResultadoEntrarRede {
     let dados_qr = servidor
         .gerente
-        .iniciar_pareamento(papel, bancadas_autorizadas)
+        .iniciar_pareamento(papel, workspaces_autorizados)
         .await
         .unwrap();
     let cli_g = Arc::clone(&cliente.gerente);
@@ -285,9 +285,9 @@ async fn parear_por_qr_com_aprovacao(
 /// sincronizada e em dia em ambos os lados.
 async fn montar_par_conectado(
     prefixo: &str,
-) -> (NoTeste, NoTeste, Bancada, String, String, String, String) {
+) -> (NoTeste, NoTeste, Workspace, String, String, String, String) {
     let mut no_a = NoTeste::novo(&format!("{prefixo}-a"), Vec::new());
-    let (banc_a, bancada_id) = criar_bancada_com_item(
+    let (banc_a, workspace_id) = criar_workspace_com_item(
         no_a.tmp.path(),
         "Principal",
         "principal",
@@ -295,7 +295,7 @@ async fn montar_par_conectado(
     );
     {
         let mut cfg = no_a.cfg.write().unwrap();
-        cfg.bancadas.push(banc_a.clone());
+        cfg.workspaces.push(banc_a.clone());
         cfg.ativa = Some(banc_a.caminho.clone());
     }
     let no_b = NoTeste::novo(&format!("{prefixo}-b"), Vec::new());
@@ -325,11 +325,11 @@ async fn montar_par_conectado(
 
     aguardar_ate(
         Duration::from_secs(8),
-        || no_b.caminho_bancada("Principal").is_some(),
+        || no_b.caminho_workspace("Principal").is_some(),
         "bancada Principal conciliada em B",
     )
     .await;
-    let caminho_b = no_b.caminho_bancada("Principal").unwrap();
+    let caminho_b = no_b.caminho_workspace("Principal").unwrap();
 
     // Garante que o banco de B já foi registrado com o DeviceLocal correto de B em `db::abertos()`.
     {
@@ -355,7 +355,7 @@ async fn montar_par_conectado(
         no_b,
         banc_a,
         caminho_b,
-        bancada_id,
+        workspace_id,
         dono_id,
         codigo_recuperacao,
     )
@@ -365,7 +365,7 @@ async fn montar_par_conectado(
 
 #[tokio::test]
 async fn e2e_1_transferencia_bastao_online_arvore_completa_e_streaming_efemero() {
-    let (no_a, mut no_b, banc_a, caminho_b, _bancada_id, _dono_id, _codigo) =
+    let (no_a, mut no_b, banc_a, caminho_b, _workspace_id, _dono_id, _codigo) =
         montar_par_conectado("e2e1").await;
 
     let dev_a = no_a.device();
@@ -467,7 +467,7 @@ async fn e2e_1_transferencia_bastao_online_arvore_completa_e_streaming_efemero()
         (pai_id, filha_id, p_uuid, f_uuid, t_uuid)
     };
 
-    no_a.gerente.notificar_bancada_suja(&banc_a.caminho);
+    no_a.gerente.notificar_workspace_sujo(&banc_a.caminho);
 
     // Aguarda árvore inteira (pai + filha + tarefa em `fila`) convergir em B.
     aguardar_ate(
@@ -680,7 +680,7 @@ async fn e2e_1_transferencia_bastao_online_arvore_completa_e_streaming_efemero()
 
 #[tokio::test]
 async fn e2e_2_assuncao_offline_split_brain_vira_ramo_automatico() {
-    let (mut no_a, no_b, banc_a, caminho_b, _bancada_id, _dono_id, _codigo) =
+    let (mut no_a, no_b, banc_a, caminho_b, _workspace_id, _dono_id, _codigo) =
         montar_par_conectado("e2e2").await;
 
     let dev_a = no_a.device();
@@ -710,7 +710,7 @@ async fn e2e_2_assuncao_offline_split_brain_vira_ramo_automatico() {
         (cid, u)
     };
 
-    no_a.gerente.notificar_bancada_suja(&banc_a.caminho);
+    no_a.gerente.notificar_workspace_sujo(&banc_a.caminho);
 
     aguardar_ate(
         Duration::from_secs(8),
@@ -815,8 +815,8 @@ async fn e2e_2_assuncao_offline_split_brain_vira_ramo_automatico() {
         .conectar_e_registrar_par(no_a.addr(), CanalTransporte::Urgente)
         .await
         .unwrap();
-    no_a.gerente.notificar_bancada_suja(&banc_a.caminho);
-    no_b.gerente.notificar_bancada_suja(&caminho_b);
+    no_a.gerente.notificar_workspace_sujo(&banc_a.caminho);
+    no_b.gerente.notificar_workspace_sujo(&caminho_b);
 
     let ramo_uuid_esperado = uuid_ramo_conflito(&conv_uuid, 1, &dev_a.device_id);
 
@@ -899,7 +899,7 @@ async fn e2e_2_assuncao_offline_split_brain_vira_ramo_automatico() {
 
 #[tokio::test]
 async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
-    let (mut no_a, mut no_b, banc_a, caminho_b, bancada_id, dono_id, _codigo) =
+    let (mut no_a, mut no_b, banc_a, caminho_b, workspace_id, dono_id, _codigo) =
         montar_par_conectado("e2e3").await;
 
     let dev_a = no_a.device();
@@ -957,7 +957,7 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
     std::fs::create_dir_all(&pasta_anexo).unwrap();
     std::fs::write(pasta_anexo.join("nota.txt"), b"conteudo autorizado do anexo").unwrap();
 
-    no_a.gerente.notificar_bancada_suja(&banc_a.caminho);
+    no_a.gerente.notificar_workspace_sujo(&banc_a.caminho);
     aguardar_ate(
         Duration::from_secs(8),
         || {
@@ -1057,7 +1057,7 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
             &pub_a,
             &MensagemRpc::ConversaBastaoPedir {
                 request_uuid: req_bastao_kill.clone(),
-                bancada_id: bancada_id.clone(),
+                workspace_id: workspace_id.clone(),
                 conversa_uuid: conv_uuid.clone(),
                 forcar_parar: false,
             },
@@ -1121,7 +1121,7 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
         &mut no_a,
         &no_comp,
         PapelDispositivo::Companion,
-        vec![bancada_id.clone()],
+        vec![workspace_id.clone()],
         "Android Companion E2E3",
     )
     .await;
@@ -1139,7 +1139,7 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
     async fn enviar_cmd_companion(
         comp: &mut NoTeste,
         pub_a: &[u8; 32],
-        bancada_id: &str,
+        workspace_id: &str,
         conv_uuid: &str,
         acao: AcaoConversaRemota,
         assinatura_permissao: Option<AssinaturaPermissaoRemota>,
@@ -1151,7 +1151,7 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
                 pub_a,
                 &MensagemRpc::ConversaCmd {
                     request_uuid: req_id.clone(),
-                    bancada_id: bancada_id.to_string(),
+                    workspace_id: workspace_id.to_string(),
                     conversa_uuid: conv_uuid.to_string(),
                     geracao_esperada: 1,
                     acao,
@@ -1185,7 +1185,7 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
     let ev_comp_enviar = enviar_cmd_companion(
         &mut no_comp,
         &pub_a,
-        &bancada_id,
+        &workspace_id,
         &conv_uuid,
         AcaoConversaRemota::Enviar {
             texto: "Tentativa sem opt-in".into(),
@@ -1202,7 +1202,7 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
     let ev_comp_trocar = enviar_cmd_companion(
         &mut no_comp,
         &pub_a,
-        &bancada_id,
+        &workspace_id,
         &conv_uuid,
         AcaoConversaRemota::Trocar {
             agente: "codex".into(),
@@ -1223,7 +1223,7 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
                 &pub_a,
                 &MensagemRpc::ConversaBastaoPedir {
                     request_uuid: req_b.clone(),
-                    bancada_id: bancada_id.clone(),
+                    workspace_id: workspace_id.clone(),
                     conversa_uuid: conv_uuid.clone(),
                     forcar_parar: false,
                 },
@@ -1254,7 +1254,7 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
     let ev_comp_perm_sem_optin = enviar_cmd_companion(
         &mut no_comp,
         &pub_a,
-        &bancada_id,
+        &workspace_id,
         &conv_uuid,
         AcaoConversaRemota::Permissao {
             evento: 0,
@@ -1273,7 +1273,7 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
     let ev_comp_resp_inj = enviar_cmd_companion(
         &mut no_comp,
         &pub_a,
-        &bancada_id,
+        &workspace_id,
         &conv_uuid,
         AcaoConversaRemota::Responder {
             evento: 0,
@@ -1295,7 +1295,7 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
                 &pub_a,
                 &MensagemRpc::ConversaCmd {
                     request_uuid: req_gen0.clone(),
-                    bancada_id: bancada_id.clone(),
+                    workspace_id: workspace_id.clone(),
                     conversa_uuid: conv_uuid.clone(),
                     geracao_esperada: 0,
                     acao: AcaoConversaRemota::Parar,
@@ -1330,7 +1330,7 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
     let ev_estado_ignorado = enviar_cmd_companion(
         &mut no_comp,
         &pub_a,
-        &bancada_id,
+        &workspace_id,
         &conv_uuid,
         AcaoConversaRemota::Enviar {
             texto: "Não deve passar via estado".into(),
@@ -1353,7 +1353,7 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
                 &pub_b,
                 &MensagemRpc::ConversaCmd {
                     request_uuid: req_nao_mand.clone(),
-                    bancada_id: bancada_id.clone(),
+                    workspace_id: workspace_id.clone(),
                     conversa_uuid: conv_uuid.clone(),
                     geracao_esperada: 1,
                     acao: AcaoConversaRemota::Parar,
@@ -1388,7 +1388,7 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
     let ev_comp_lfi = enviar_cmd_companion(
         &mut no_comp,
         &pub_a,
-        &bancada_id,
+        &workspace_id,
         &conv_uuid,
         AcaoConversaRemota::Enviar {
             texto: "Leia isto".into(),
@@ -1425,7 +1425,7 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
                 &pub_a,
                 &MensagemRpc::ConversaCmd {
                     request_uuid: req_id.clone(),
-                    bancada_id: bancada_id.clone(),
+                    workspace_id: workspace_id.clone(),
                     conversa_uuid: conv_uuid.clone(),
                     geracao_esperada: 1,
                     acao: AcaoConversaRemota::Permissao {
@@ -1474,7 +1474,7 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
                 &pub_a,
                 &MensagemRpc::ConversaCmd {
                     request_uuid: req_id.clone(),
-                    bancada_id: bancada_id.clone(),
+                    workspace_id: workspace_id.clone(),
                     conversa_uuid: conv_uuid.clone(),
                     geracao_esperada: 1,
                     acao: AcaoConversaRemota::Permissao {
@@ -1523,7 +1523,7 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
                 &pub_a,
                 &MensagemRpc::ConversaCmd {
                     request_uuid: req_id.clone(),
-                    bancada_id: bancada_id.clone(),
+                    workspace_id: workspace_id.clone(),
                     conversa_uuid: conv_uuid.clone(),
                     geracao_esperada: 1,
                     acao: AcaoConversaRemota::Permissao {
@@ -1562,7 +1562,7 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
                 &pub_a,
                 &MensagemRpc::ConversaAnexoReq {
                     request_uuid: req_anexo.clone(),
-                    bancada_id: bancada_id.clone(),
+                    workspace_id: workspace_id.clone(),
                     conversa_uuid: conv_uuid.clone(),
                     caminho_relativo: alvo_proibido.into(),
                 },
@@ -1609,7 +1609,7 @@ async fn e2e_3_rpc_idempotente_request_uuid_kill_switch_e_anti_rce() {
 
 #[tokio::test]
 async fn e2e_4_cross_os_mapeamento_cwd_sem_mkdir_cego_mcp_json_e_retomada() {
-    let (no_a, no_b, banc_a, caminho_b, _bancada_id, _dono_id, _codigo) =
+    let (no_a, no_b, banc_a, caminho_b, _workspace_id, _dono_id, _codigo) =
         montar_par_conectado("e2e4").await;
 
     let dev_a = no_a.device();
@@ -1632,7 +1632,7 @@ async fn e2e_4_cross_os_mapeamento_cwd_sem_mkdir_cego_mcp_json_e_retomada() {
         conv_banco::uuid_da_conversa(&conn_a, cid).unwrap()
     };
 
-    no_a.gerente.notificar_bancada_suja(&banc_a.caminho);
+    no_a.gerente.notificar_workspace_sujo(&banc_a.caminho);
 
     aguardar_ate(
         Duration::from_secs(8),
@@ -1727,7 +1727,7 @@ async fn e2e_4_cross_os_mapeamento_cwd_sem_mkdir_cego_mcp_json_e_retomada() {
     );
 
     // 4. Confirma persistência do mapeamento em `[local.mapeamento_cwd]` no `config.toml` de B.
-    let cfg_b_disco = bancada::carregar_de(&no_b.gerente.caminho_config()).unwrap();
+    let cfg_b_disco = workspace::carregar_de(&no_b.gerente.caminho_config()).unwrap();
     let chave_norm = normalizar_chave_cwd(cwd_win);
     assert_eq!(
         cfg_b_disco
@@ -1775,7 +1775,7 @@ async fn e2e_4_cross_os_mapeamento_cwd_sem_mkdir_cego_mcp_json_e_retomada() {
 
 #[tokio::test]
 async fn e2e_5_handoff_tela_por_uuid_e_12_meses_no_alasca() {
-    let (no_a, mut no_b, banc_a, caminho_b, bancada_id, _dono_id, codigo_recuperacao) =
+    let (no_a, mut no_b, banc_a, caminho_b, workspace_id, _dono_id, codigo_recuperacao) =
         montar_par_conectado("e2e5").await;
 
     let dev_a = no_a.device();
@@ -1800,7 +1800,7 @@ async fn e2e_5_handoff_tela_por_uuid_e_12_meses_no_alasca() {
             .unwrap();
         }
     }
-    no_b.gerente.notificar_bancada_suja(&caminho_b);
+    no_b.gerente.notificar_workspace_sujo(&caminho_b);
 
     // Agora A cria item e conversa alvo do Handoff (com IDs locais diferentes dos que B vai atribuir).
     let (item_a, item_uuid, conv_a, conv_uuid) = {
@@ -1826,7 +1826,7 @@ async fn e2e_5_handoff_tela_por_uuid_e_12_meses_no_alasca() {
         (iid, i_uuid, cid, c_uuid)
     };
 
-    no_a.gerente.notificar_bancada_suja(&banc_a.caminho);
+    no_a.gerente.notificar_workspace_sujo(&banc_a.caminho);
 
     aguardar_ate(
         Duration::from_secs(8),
@@ -1876,7 +1876,7 @@ async fn e2e_5_handoff_tela_por_uuid_e_12_meses_no_alasca() {
         .enviar_handoff(&banc_a.caminho, Some(item_a), Some(conv_a))
         .await
         .unwrap();
-    assert_eq!(enviado.bancada_id, bancada_id);
+    assert_eq!(enviado.workspace_id, workspace_id);
     assert_eq!(enviado.item_uuid.as_deref(), Some(item_uuid.as_str()));
     assert_eq!(enviado.conversa_uuid.as_deref(), Some(conv_uuid.as_str()));
 
@@ -1897,19 +1897,19 @@ async fn e2e_5_handoff_tela_por_uuid_e_12_meses_no_alasca() {
     let ultimo_h = st_b
         .ultimo_handoff
         .expect("estado_atual().ultimo_handoff deve estar populado em B");
-    assert_eq!(ultimo_h.bancada_id, bancada_id);
+    assert_eq!(ultimo_h.workspace_id, workspace_id);
     assert_eq!(ultimo_h.item_uuid.as_deref(), Some(item_uuid.as_str()));
     assert_eq!(ultimo_h.conversa_uuid.as_deref(), Some(conv_uuid.as_str()));
 
     let resolvido = no_b
         .gerente
         .resolver_handoff(
-            &ultimo_h.bancada_id,
+            &ultimo_h.workspace_id,
             ultimo_h.item_uuid.as_deref(),
             ultimo_h.conversa_uuid.as_deref(),
         )
         .unwrap();
-    assert_eq!(resolvido.bancada_caminho, caminho_b);
+    assert_eq!(resolvido.workspace_caminho, caminho_b);
     assert_eq!(resolvido.item_id, Some(item_b));
     assert_eq!(resolvido.conversa_id, Some(conv_b));
 
@@ -2034,7 +2034,7 @@ async fn e2e_5_handoff_tela_por_uuid_e_12_meses_no_alasca() {
         .conectar_e_registrar_par(no_a.addr(), CanalTransporte::Urgente)
         .await
         .unwrap();
-    no_a.gerente.notificar_bancada_suja(&banc_a.caminho);
+    no_a.gerente.notificar_workspace_sujo(&banc_a.caminho);
 
     aguardar_ate(
         Duration::from_secs(8),
@@ -2061,10 +2061,10 @@ async fn e2e_5_handoff_tela_por_uuid_e_12_meses_no_alasca() {
 #[tokio::test]
 async fn e2e_f4r2_a5_assumir_eh_local_idempotente_grava_cwd_e_limpa_sessao() {
     let no_a = NoTeste::novo("f4r2-a5-a", Vec::new());
-    let (banc_a, _) = criar_bancada_com_item(no_a.tmp.path(), "Principal", "principal", "Base A5");
+    let (banc_a, _) = criar_workspace_com_item(no_a.tmp.path(), "Principal", "principal", "Base A5");
     {
         let mut cfg = no_a.cfg.write().unwrap();
-        cfg.bancadas.push(banc_a.clone());
+        cfg.workspaces.push(banc_a.clone());
         cfg.ativa = Some(banc_a.caminho.clone());
     }
     let _ = no_a
@@ -2148,10 +2148,10 @@ async fn e2e_f4r2_a5_assumir_eh_local_idempotente_grava_cwd_e_limpa_sessao() {
 #[tokio::test]
 async fn e2e_f4r2_m7_handoff_autenticado_e_streaming_forjado_descartado() {
     let mut no_a = NoTeste::novo("f4r2-m7-a", Vec::new());
-    let (banc_a, bid) = criar_bancada_com_item(no_a.tmp.path(), "Principal", "principal", "Base M7");
+    let (banc_a, bid) = criar_workspace_com_item(no_a.tmp.path(), "Principal", "principal", "Base M7");
     {
         let mut cfg = no_a.cfg.write().unwrap();
-        cfg.bancadas.push(banc_a.clone());
+        cfg.workspaces.push(banc_a.clone());
         cfg.ativa = Some(banc_a.caminho.clone());
     }
     let no_b = NoTeste::novo("f4r2-m7-b", Vec::new());
@@ -2175,7 +2175,7 @@ async fn e2e_f4r2_m7_handoff_autenticado_e_streaming_forjado_descartado() {
 
     aguardar_ate(
         Duration::from_secs(8),
-        || no_b.caminho_bancada("Principal").is_some() && no_b.gerente.estado_atual().unwrap().p1_em_dia,
+        || no_b.caminho_workspace("Principal").is_some() && no_b.gerente.estado_atual().unwrap().p1_em_dia,
         "B sincronizar bancada Principal",
     )
     .await;
@@ -2194,9 +2194,9 @@ async fn e2e_f4r2_m7_handoff_autenticado_e_streaming_forjado_descartado() {
         .unwrap();
         conv_banco::uuid_da_conversa(&conn_a, id).unwrap()
     };
-    no_a.gerente.notificar_bancada_suja(&banc_a.caminho);
+    no_a.gerente.notificar_workspace_sujo(&banc_a.caminho);
 
-    let caminho_b = no_b.caminho_bancada("Principal").unwrap();
+    let caminho_b = no_b.caminho_workspace("Principal").unwrap();
     aguardar_ate(
         Duration::from_secs(8),
         || {
@@ -2215,7 +2215,7 @@ async fn e2e_f4r2_m7_handoff_autenticado_e_streaming_forjado_descartado() {
     // 1. B envia HandoffTela com device_id e device_nome FORJADOS no payload -> A deve ignorar
     //    os valores do payload e preencher com `dev_b_real` e `"PC B Real"` do mTLS!
     let handoff_forjado = MensagemRpc::HandoffTela {
-        bancada_id: bid.clone(),
+        workspace_id: bid.clone(),
         item_uuid: None,
         conversa_uuid: Some(conv_uuid.clone()),
         device_id: "device-falso-spoofed".into(),
@@ -2249,7 +2249,7 @@ async fn e2e_f4r2_m7_handoff_autenticado_e_streaming_forjado_descartado() {
     //    `ConversaStreaming` forjado para A -> A deve descartar silenciosamente!
     let _ = drenar_eventos_json(&mut no_a.rx_tela);
     let stream_forjado = MensagemRpc::ConversaStreaming {
-        bancada_id: bid.clone(),
+        workspace_id: bid.clone(),
         conversa_uuid: conv_uuid.clone(),
         mandatario_geracao: 1,
         evento: json!({ "op": "ev", "i": 0, "ev": { "tipo": "texto", "texto": "forjado" } }),

@@ -10,7 +10,7 @@ feature `rede`: sem Tauri, sem interface, sem PTY/agentes.
 
 ## Zero-Knowledge: o que fica no volume
 
-O Librarian **jamais** possui `K_bancada`, `K_cofre_sync`, `K_canal`, `K_catalogo` nem `R_priv`.
+O Librarian **jamais** possui `K_bancada` (chave do Workspace; o nome e o prefixo de fio `bancada:<uuid>` são do formato v1 e ficam congelados por compatibilidade criptográfica), `K_cofre_sync`, `K_canal`, `K_catalogo` nem `R_priv`.
 No volume `/data` existem apenas:
 
 | Conteúdo | Observação |

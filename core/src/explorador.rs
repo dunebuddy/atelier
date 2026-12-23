@@ -20,12 +20,12 @@ use std::path::{Component, Path, PathBuf};
 /// arquivo de pedidos ao atelier (`~/atelier/pedidos-ao-atelier.md`) e o `config.toml` (`~/atelier/config.toml`),
 /// abertos para leitura e edição dentro do próprio app.
 pub fn dentro(raiz: &Path, caminho: &Path) -> Result<PathBuf, Erro> {
-    let r = raiz.canonicalize().map_err(|e| Erro::Invalido(format!("bancada inacessível: {e}")))?;
+    let r = raiz.canonicalize().map_err(|e| Erro::Invalido(format!("workspace inacessível: {e}")))?;
     let c = caminho.canonicalize().map_err(|_| Erro::NaoEncontrado(format!("{}", caminho.display())))?;
-    let pedidos = crate::bancada::pasta_atelier().join("pedidos-ao-atelier.md").canonicalize().ok();
-    let config = crate::bancada::arquivo_config().canonicalize().ok();
+    let pedidos = crate::workspace::pasta_atelier().join("pedidos-ao-atelier.md").canonicalize().ok();
+    let config = crate::workspace::arquivo_config().canonicalize().ok();
     if !c.starts_with(&r) && pedidos.as_ref() != Some(&c) && config.as_ref() != Some(&c) {
-        return Err(Erro::Invalido("fora da bancada: o explorador só mostra arquivos da bancada aberta".into()));
+        return Err(Erro::Invalido("fora do workspace: o explorador só mostra arquivos do workspace aberto".into()));
     }
     Ok(sem_prefixo(c))
 }
@@ -36,7 +36,7 @@ pub fn dentro(raiz: &Path, caminho: &Path) -> Result<PathBuf, Erro> {
 pub fn dentro_virtual(raiz: &Path, caminho: &Path) -> Result<PathBuf, Erro> {
     let raiz_canon = raiz
         .canonicalize()
-        .map_err(|e| Erro::Invalido(format!("bancada inacessível: {e}")))?;
+        .map_err(|e| Erro::Invalido(format!("workspace inacessível: {e}")))?;
     let raiz_limpo = sem_prefixo(raiz_canon.clone());
 
     if caminho.to_string_lossy().as_bytes().contains(&0) {
@@ -63,12 +63,12 @@ pub fn dentro_virtual(raiz: &Path, caminho: &Path) -> Result<PathBuf, Erro> {
     while std::fs::symlink_metadata(&atual).is_err() {
         let Some(nome) = atual.file_name() else {
             return Err(Erro::Invalido(
-                "fora da bancada: o explorador só mostra arquivos da bancada aberta".into(),
+                "fora do workspace: o explorador só mostra arquivos do workspace aberto".into(),
             ));
         };
         let Some(pai) = atual.parent() else {
             return Err(Erro::Invalido(
-                "fora da bancada: o explorador só mostra arquivos da bancada aberta".into(),
+                "fora do workspace: o explorador só mostra arquivos do workspace aberto".into(),
             ));
         };
         let nome_s = nome.to_string_lossy();
@@ -112,7 +112,7 @@ pub fn dentro_virtual(raiz: &Path, caminho: &Path) -> Result<PathBuf, Erro> {
     let atual_limpo = sem_prefixo(atual_canon);
     if !atual_limpo.starts_with(&raiz_limpo) {
         return Err(Erro::Invalido(
-            "fora da bancada: o explorador só mostra arquivos da bancada aberta".into(),
+            "fora do workspace: o explorador só mostra arquivos do workspace aberto".into(),
         ));
     }
 
@@ -122,7 +122,7 @@ pub fn dentro_virtual(raiz: &Path, caminho: &Path) -> Result<PathBuf, Erro> {
     }
     if !final_path.starts_with(&raiz_limpo) {
         return Err(Erro::Invalido(
-            "fora da bancada: o explorador só mostra arquivos da bancada aberta".into(),
+            "fora do workspace: o explorador só mostra arquivos do workspace aberto".into(),
         ));
     }
     Ok(final_path)
@@ -139,7 +139,7 @@ fn sem_prefixo(p: PathBuf) -> PathBuf {
 }
 
 pub fn raiz(b: &Banco) -> Result<PathBuf, Erro> {
-    b.bancada_ativa().map(|x| PathBuf::from(x.caminho)).ok_or(Erro::Invalido("nenhuma bancada aberta".into()))
+    b.workspace_ativo().map(|x| PathBuf::from(x.caminho)).ok_or(Erro::Invalido("nenhum workspace aberto".into()))
 }
 
 fn caminho_de(q: &HashMap<String, String>) -> Result<PathBuf, Erro> {
@@ -206,7 +206,7 @@ pub fn explorar_com_manifesto(
 ) -> Result<Value, Erro> {
     let raiz_canon = sem_prefixo(
         raiz.canonicalize()
-            .map_err(|e| Erro::Invalido(format!("bancada inacessível: {e}")))?,
+            .map_err(|e| Erro::Invalido(format!("workspace inacessível: {e}")))?,
     );
     let sub_trim = sub.trim();
     let alvo = if sub_trim.is_empty() {
@@ -386,7 +386,7 @@ pub fn resposta_202(payload: Value) -> Response {
 
 fn montar_payload_202(
     status: &str,
-    bancada_id: &str,
+    workspace_id: &str,
     arq: &crate::sync::arquivos::SyncArquivo,
     bytes_baixados: u64,
     progresso_pct: u8,
@@ -394,7 +394,7 @@ fn montar_payload_202(
 ) -> Value {
     json!({
         "status": status,
-        "bancada_id": bancada_id,
+        "bancada_id": workspace_id,
         "arquivo_uuid": arq.arquivo_uuid,
         "caminho_relativo": arq.caminho_relativo,
         "tamanho_bytes": arq.tamanho_bytes,
@@ -421,7 +421,7 @@ fn resolver_caminho_disco_pos_hidratacao(
 ) -> Option<PathBuf> {
     // M1: consulta primeiro `caminho_local_efetivo` salvo no banco para este `arquivo_uuid`.
     let efetivo_db = b
-        .consultar_bancada(raiz, |c| {
+        .consultar_workspace(raiz, |c| {
             Ok(crate::sync::arquivos::buscar_por_uuid(c, arquivo_uuid)?
                 .and_then(|a| a.caminho_local_efetivo))
         })
@@ -442,7 +442,7 @@ fn resolver_caminho_disco_pos_hidratacao(
         return Some(p);
     }
     let efetivo_rel = b
-        .consultar_bancada(raiz, |c| {
+        .consultar_workspace(raiz, |c| {
             let res = crate::sync::arquivos::resolver_caminho_colisao_caixa_no_banco(
                 c,
                 arquivo_uuid,
@@ -489,7 +489,7 @@ pub async fn hidratar_relativo_lazy(
         return Ok(ResultadoLazy::Local(dentro(raiz, &alvo_virt)?));
     }
 
-    let (arq_opt, bancada_id_db) = b.consultar_bancada(raiz, |c| {
+    let (arq_opt, workspace_id_db) = b.consultar_workspace(raiz, |c| {
         let arq = crate::sync::arquivos::buscar_ativo_por_caminho(c, caminho_rel)?;
         let bid: String = rusqlite::OptionalExtension::optional(c.query_row(
             "SELECT valor FROM sync_meta WHERE chave = 'bancada_id'",
@@ -519,7 +519,7 @@ pub async fn hidratar_relativo_lazy(
         if !b.rede.esta_ativa() {
             return Ok(ResultadoLazy::Aceito202(montar_payload_202(
                 "rede_inativa",
-                &bancada_id_db,
+                &workspace_id_db,
                 &arq,
                 bytes_baixados_db,
                 progresso_pct_db,
@@ -553,7 +553,7 @@ pub async fn hidratar_relativo_lazy(
                 return Err(Erro::NaoEncontrado(caminho_rel.to_string()));
             }
             crate::rede::gerente::EstadoHidratacao::EmAndamento {
-                bancada_id,
+                workspace_id,
                 arquivo_uuid,
                 tamanho_bytes,
                 bytes_baixados,
@@ -567,7 +567,7 @@ pub async fn hidratar_relativo_lazy(
                     let hidratou = b
                         .rede
                         .aguardar_hidratacao_p0(
-                            &bancada_id,
+                            &workspace_id,
                             &arquivo_uuid,
                             std::time::Duration::from_millis(esperar_ms),
                         )
@@ -584,7 +584,7 @@ pub async fn hidratar_relativo_lazy(
                         return Ok(ResultadoLazy::Local(p));
                     }
                     let (bb_atual, pct_atual, online_atual) =
-                        b.rede.progresso_hidratacao(&bancada_id, &arquivo_uuid);
+                        b.rede.progresso_hidratacao(&workspace_id, &arquivo_uuid);
                     let status = if online_atual {
                         "baixando"
                     } else {
@@ -592,7 +592,7 @@ pub async fn hidratar_relativo_lazy(
                     };
                     return Ok(ResultadoLazy::Aceito202(montar_payload_202(
                         status,
-                        &bancada_id,
+                        &workspace_id,
                         &arq,
                         bb_atual.max(bytes_baixados),
                         pct_atual.max(progresso_pct),
@@ -603,7 +603,7 @@ pub async fn hidratar_relativo_lazy(
                 let status = if par_online { "baixando" } else { "par_offline" };
                 return Ok(ResultadoLazy::Aceito202(montar_payload_202(
                     status,
-                    &bancada_id,
+                    &workspace_id,
                     &arq,
                     bytes_baixados,
                     progresso_pct,
@@ -618,7 +618,7 @@ pub async fn hidratar_relativo_lazy(
         let _ = esperar_ms_override;
         Ok(ResultadoLazy::Aceito202(montar_payload_202(
             "rede_inativa",
-            &bancada_id_db,
+            &workspace_id_db,
             &arq,
             bytes_baixados_db,
             progresso_pct_db,
@@ -641,7 +641,7 @@ pub async fn hidratar_caminho_lazy(
 
     let raiz_canon = sem_prefixo(
         raiz.canonicalize()
-            .map_err(|e| Erro::Invalido(format!("bancada inacessível: {e}")))?,
+            .map_err(|e| Erro::Invalido(format!("workspace inacessível: {e}")))?,
     );
     let virt = dentro_virtual(raiz, alvo)?;
     let caminho_rel = virt
@@ -1071,16 +1071,16 @@ pub async fn ver(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let raiz = match (|| -> Result<PathBuf, Erro> {
-        let caminho = de_hex(&banc).ok_or(Erro::Invalido("bancada inválida".into()))?;
-        if let Some(bc) = b.encontrar_bancada(&caminho) {
+        let caminho = de_hex(&banc).ok_or(Erro::Invalido("workspace inválido".into()))?;
+        if let Some(bc) = b.encontrar_workspace(&caminho) {
             return Ok(PathBuf::from(bc.caminho));
         }
-        let cfg = crate::bancada::carregar();
+        let cfg = crate::workspace::carregar();
         let bc = cfg
-            .bancadas
+            .workspaces
             .iter()
-            .find(|x| crate::bancada::mesmo_caminho(&x.caminho, &caminho))
-            .ok_or(Erro::NaoEncontrado("bancada".into()))?;
+            .find(|x| crate::workspace::mesmo_caminho(&x.caminho, &caminho))
+            .ok_or(Erro::NaoEncontrado("workspace".into()))?;
         Ok(PathBuf::from(&bc.caminho))
     })() {
         Ok(r) => r,
@@ -1180,7 +1180,7 @@ mod testes {
     use super::*;
 
     #[test]
-    fn nao_sai_da_bancada() {
+    fn nao_sai_do_workspace() {
         let base = std::env::temp_dir().join(format!("atelier-expl-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("bancada").join("itens")).unwrap();
@@ -1263,7 +1263,7 @@ mod testes {
     }
 
     #[test]
-    fn criar_nao_sai_da_bancada() {
+    fn criar_nao_sai_do_workspace() {
         let base = std::env::temp_dir().join(format!("atelier-expl-criar-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("bancada").join("itens")).unwrap();

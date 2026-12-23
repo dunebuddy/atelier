@@ -6,11 +6,11 @@ Prompt para quem for desenhar (um agente como o Codex, um gerador de imagem ou u
 
 O **atelier** é um app desktop pessoal (Windows e Linux), tipo um Notion sob medida. Ele guarda **itens com
 propriedades** (o dono decide quais: status, datas, listas, ligações entre itens) e os mostra em **visões** (tabela,
-lista, kanban, linha do tempo). Cada item pode ter uma **pasta de trabalho** e um **workspace**: um painel de janelas
+lista, kanban, linha do tempo). Cada item pode ter uma **pasta de trabalho** e uma **bancada**: um painel de janelas
 lado a lado (páginas, arquivos, terminais) onde o dono trabalha junto com **agentes de IA**, que têm controle total do
 app via MCP. Serve para qualquer coisa: o trabalho do dia, um projeto, uma aventura de RPG.
 
-O nome vem de ateliê: a oficina, a **bancada** onde se trabalha. "Bancada" é também o nome de cada base do app.
+O nome vem de ateliê: a oficina, a **bancada** onde se trabalha. Até a v0.7.x "bancada" era também o nome de cada base do app; desde a v0.8.0 a base se chama **workspace**, e "bancada" ficou só para a mesa interna de abas, que ainda carrega a imagem do ateliê.
 
 ## O que o ícone precisa ser
 
@@ -22,7 +22,7 @@ O nome vem de ateliê: a oficina, a **bancada** onde se trabalha. "Bancada" é t
 
 ## Ideias que valem
 
-1. **A bancada**: um tampo com dois pés, visto de frente (já é a marca dentro do app).
+1. **A bancada** (a marca nasceu da base do app, hoje workspace): um tampo com dois pés, visto de frente (já é a marca dentro do app).
 2. **O painel**: três blocos lado a lado, um alto e dois baixos (o painel de trabalho em mosaico).
 3. **A letra**: um "a" minúsculo de serifa, com um pontinho de destaque (o agente trabalhando junto).
 

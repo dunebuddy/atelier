@@ -14,7 +14,7 @@ internal object Cenario {
                 "arch",
                 CapacidadesConversa(enviar = true, permissao = true),
                 emAndamento = true,
-                temWorkspace = true,
+                temPastaTrabalho = true,
                 temPlano = true,
                 agente = "antigravity",
             ),

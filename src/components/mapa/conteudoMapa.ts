@@ -1,5 +1,5 @@
 import { api, Resumo, urlDoArquivo } from "../../api";
-import { BANCADA_DA_JANELA } from "../../janela";
+import { WORKSPACE_DA_JANELA } from "../../janela";
 import { ehCorHex, ehCorPaleta, ehMarkdownArquivo, extensaoDoArquivo, juntarCaminho } from "../../mapa";
 
 export const LIMITE_MD = 102_400; // 100 KB para Markdown e Documento
@@ -27,8 +27,8 @@ export function ehSvgArquivo(caminho: string): boolean {
 
 export function chaveCacheDoc(codigo: string, resumo: Resumo | null): string {
   const atualizado = (resumo as (Resumo & { atualizado_em?: string }) | null)?.atualizado_em ?? "";
-  const bancada = BANCADA_DA_JANELA ?? document.title;
-  return `${bancada}|${codigo.toLowerCase()}|${atualizado}`;
+  const workspace = WORKSPACE_DA_JANELA ?? document.title;
+  return `${workspace}|${codigo.toLowerCase()}|${atualizado}`;
 }
 
 export function obterVersaoArquivoEmCache(caminhoAbs: string): string | undefined {
@@ -108,13 +108,13 @@ export async function carregarCorpoDoc(resumo: Resumo, chave: string): Promise<s
 }
 
 export function obterStatusDoc(codigo: string): "ok" | "ausente" | undefined {
-  const bancada = BANCADA_DA_JANELA ?? document.title;
-  return cacheDocStatus.get(`${bancada}|${codigo.toLowerCase()}`);
+  const workspace = WORKSPACE_DA_JANELA ?? document.title;
+  return cacheDocStatus.get(`${workspace}|${codigo.toLowerCase()}`);
 }
 
 export function marcarDocStatus(codigo: string, status: "ok" | "ausente") {
-  const bancada = BANCADA_DA_JANELA ?? document.title;
-  cacheDocStatus.set(`${bancada}|${codigo.toLowerCase()}`, status);
+  const workspace = WORKSPACE_DA_JANELA ?? document.title;
+  cacheDocStatus.set(`${workspace}|${codigo.toLowerCase()}`, status);
 }
 
 export async function verificarDocExiste(codigo: string): Promise<"ok" | "ausente"> {

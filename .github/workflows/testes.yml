@@ -33,8 +33,14 @@ jobs:
       - uses: actions/checkout@v4
       - name: Padrão de nomes
         run: node scripts/conferir-nomes.mjs
+      - name: Vocabulário congelado da v0.7.5 (fio, disco e chaveiro)
+        run: node scripts/conferir-vocabulario.mjs
+      - name: Teste do verificador de vocabulário
+        run: node scripts/teste-vocabulario.mjs
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
+      - name: Teste do atualizador (oferta só pelo check do Tauri)
+        run: bun scripts/teste-atualizador.mjs
       - run: node_modules/.bin/tsc --noEmit -p .
 
   # Há código que só existe no Windows e que o Linux nem lê: sem este job, o erro só aparece depois da tag, no

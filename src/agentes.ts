@@ -1,6 +1,6 @@
 // Status dos agentes rodando nos terminais do atelier, por sessão de terminal. Quem avisa é o hook do agente
 // (atelier-mcp hook ..., pela API → tela) e o sino do terminal (BEL), que vários agentes tocam quando esperam.
-// O status de um workspace é o mais importante dos agentes dele: esperando > trabalhando > terminou > parado.
+// O status de uma bancada é o mais importante dos agentes dela: esperando > trabalhando > terminou > parado.
 
 export type EstadoAgente = "esperando" | "trabalhando" | "terminou" | "parado";
 
@@ -81,7 +81,7 @@ export function estadoDe(sessoes: number[]): EstadoAgente | null {
   return melhor;
 }
 
-/** Abriu o workspace: o que tinha terminado passa a "parado" (já foi visto). */
+/** Abriu a bancada: o que tinha terminado passa a "parado" (já foi visto). */
 export function verSessoes(sessoes: number[]) {
   let mudou = false;
   for (const s of sessoes) {

@@ -15,8 +15,8 @@ fn nova() -> Conversa {
 }
 
 fn na_memoria(id: i64) -> bool {
-    let bancada = pedir("GET", "/api/chat", Value::Null)["bancada"].as_str().unwrap().to_string();
-    atelier_core::conversa::na_memoria(&bancada, id)
+    let workspace = pedir("GET", "/api/chat", Value::Null)["bancada"].as_str().unwrap().to_string();
+    atelier_core::conversa::na_memoria(&workspace, id)
 }
 
 #[track_caller]

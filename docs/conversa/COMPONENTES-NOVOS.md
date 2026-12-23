@@ -20,7 +20,7 @@ Conferido no código do worktree `componentes` (só leitura):
 - **Mermaid já está no app** (`mermaid` no `package.json`, `src/mermaid.ts`), no editor de documento e no leitor de Markdown. **Na conversa não**: `componentes/Texto.tsx` mostra o bloco `mermaid` como código.
 - **Sem fórmulas** (nenhum KaTeX nem remark-math).
 - **Já há moldura isolada** para HTML e Markdown (`src/moldura.ts`, `Explorador.tsx`). Isso barateia o SVG/HTML livre.
-- Já existem: fontes no rodapé do cartão, abrir documento e arquivo, imagens da bancada, linha do tempo, progresso e diferença de arquivo nas ferramentas do agente.
+- Já existem: fontes no rodapé do cartão, abrir documento e arquivo, imagens do workspace, linha do tempo, progresso e diferença de arquivo nas ferramentas do agente.
 
 ## 3. Tabela resumo (só o que não temos como componente da conversa)
 
@@ -39,7 +39,7 @@ Conferido no código do worktree `componentes` (só leitura):
 | K | Gantt | via Mermaid | cronograma de um projeto | 3 | P (vem com A) | baixo |
 | L | Kanban | apps de terceiros (Apps SDK, MCP Apps) | tarefas por situação | 2 | M | baixo |
 | M | Planilha editável | OpenUI (`EditableTable`), ChatGPT | corrigir valores de um orçamento e devolver | 3 | M/G | baixo |
-| N | Áudio e vídeo na conversa | [A2UI](https://a2ui.org/specification/v1.0-basic-catalog-implementation-guide/) (`Video`, `AudioPlayer`), AI Elements | ouvir gravação, ver captura de tela em vídeo | 2 | P | baixo (só da bancada) |
+| N | Áudio e vídeo na conversa | [A2UI](https://a2ui.org/specification/v1.0-basic-catalog-implementation-guide/) (`Video`, `AudioPlayer`), AI Elements | ouvir gravação, ver captura de tela em vídeo | 2 | P | baixo (só do workspace) |
 | O | Cartão de link com prévia | ChatGPT, Perplexity, Copilot | indicar uma página | 2 | M | médio: buscar a prévia avisa o site |
 | P | Prévia do arquivo dentro do cartão | [MCP Apps](https://blog.modelcontextprotocol.io/posts/2026-01-26-mcp-apps/) (PDF com trechos marcados) | "olhe a cláusula da página 3" | 3 | M | baixo |
 | Q | Organograma / árvore de arquivos | AI Elements (`File Tree`) | mostrar estrutura de pastas | 2 | P | baixo |

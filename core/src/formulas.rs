@@ -309,7 +309,7 @@ fn avaliar_em(amb: &Ambiente, expressao: &str) -> Result<V, String> {
 }
 
 /// As propriedades (nome → id, espécie, config) para as fórmulas.
-fn props_da_bancada(conn: &Connection) -> Res<Vec<(String, i64, String, Value)>> {
+fn props_do_workspace(conn: &Connection) -> Res<Vec<(String, i64, String, Value)>> {
     Ok(conn
         .prepare("SELECT id, nome, especie, config FROM propriedades")?
         .query_map([], |r| Ok((r.get::<_, String>(1)?.to_lowercase(), r.get(0)?, r.get(2)?, serde_json::from_str(&r.get::<_, Option<String>>(3)?.unwrap_or_default()).unwrap_or(Value::Null))))?
@@ -325,7 +325,7 @@ pub fn calcular(conn: &Connection, itens: &mut [Item]) -> Res<()> {
     if formulas.is_empty() {
         return Ok(());
     }
-    let props = props_da_bancada(conn)?;
+    let props = props_do_workspace(conn)?;
     for it in itens.iter_mut() {
         let minhas: Vec<&(i64, i64, String)> = formulas.iter().filter(|f| Some(f.0) == it.tipo_id).collect();
         if minhas.is_empty() {

@@ -1,4 +1,4 @@
-// Atalhos com o foco numa moldura que não repassa a tecla (um site, um HTML da bancada): a página não recebe nada,
+// Atalhos com o foco numa moldura que não repassa a tecla (um site, um HTML do workspace): a página não recebe nada,
 // quem pega é a janela do sistema (src-tauri/src/teclas.rs). Daqui vai a lista do que pegar, só enquanto o foco está
 // numa moldura dessas (no app a tecla chega como sempre, e nada dispara duas vezes); de lá volta a combinação.
 // As molduras com o repasse de src/moldura.ts se marcam com `data-repassa`.

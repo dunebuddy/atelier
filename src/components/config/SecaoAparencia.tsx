@@ -119,7 +119,7 @@ function PreviaTema({ paleta }: { paleta: PaletaTema }) {
       >
         <div className="cfg-tema-mini-topo">
           <span className="cfg-tema-mini-marca" style={{ background: paleta.acento, color: paleta.acentoTexto }}>A</span>
-          <span className="cfg-tema-mini-bancada" style={{ color: paleta.texto }}>{paleta.nome}</span>
+          <span className="cfg-tema-mini-workspace" style={{ color: paleta.texto }}>{paleta.nome}</span>
         </div>
         <div className="cfg-tema-mini-itens">
           <span
@@ -323,7 +323,7 @@ export function SecaoAparencia({
     <>
       <BlocoConfig
         titulo="Tema"
-        descricao="Vale para todas as bancadas. Aceita temas de fábrica e arquivos .toml."
+        descricao="Vale para todos os workspaces. Aceita temas de fábrica e arquivos .toml."
         alvo="De fábrica"
         acoes={
           <>

@@ -49,7 +49,7 @@ export interface EstadoPainel {
   metades: Metade[];
   /** onde fica cada grupo; sem ele (estado antigo), as metades ficam lado a lado com a `divisao` */
   arranjo?: No;
-  /** acabou de nascer (workspace novo): o App troca pelo painel padrão, se houver um; não vai para o disco */
+  /** acabou de nascer (bancada nova): o App troca pelo painel padrão, se houver um; não vai para o disco */
   novo?: boolean;
   /** metade com o foco (onde a barra lateral e o Ctrl+K abrem as coisas) */
   foco: number;

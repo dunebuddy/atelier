@@ -26,7 +26,7 @@ pub fn origem_permitida(o: &str) -> bool {
 
 /// O que o botão de terminal oferece: os shells da máquina e os agentes ligados como "Terminal" (com o MCP).
 pub async fn programas() -> Json<Value> {
-    let prefs = crate::bancada::carregar().preferencias;
+    let prefs = crate::workspace::carregar().preferencias;
     let r = tokio::task::spawn_blocking(move || {
         let agentes: Vec<Value> = crate::agentes::listar(&prefs)
             .into_iter()
@@ -111,7 +111,7 @@ pub async fn terminal(ws: WebSocketUpgrade, headers: HeaderMap, Query(q): Query<
         };
         Some((exe, crate::mcp_agentes::comandos::no_terminal(&programa, nome)))
     } else {
-        let prefs = crate::bancada::carregar().preferencias;
+        let prefs = crate::workspace::carregar().preferencias;
         let p = programa.clone();
         match tokio::task::spawn_blocking(move || crate::agentes::habilitado(&prefs, &p, "terminal")).await {
             Ok(Ok((_, exe, _))) => Some((exe, vec![])),
@@ -128,10 +128,10 @@ pub async fn terminal(ws: WebSocketUpgrade, headers: HeaderMap, Query(q): Query<
     let cwd = q.get("cwd").cloned().filter(|c| std::path::Path::new(c).is_dir());
     let cols = q.get("cols").and_then(|v| v.parse().ok()).unwrap_or(100);
     let rows = q.get("rows").and_then(|v| v.parse().ok()).unwrap_or(30);
-    // número da sessão que a tela deu: a barra de status soma a memória por workspace
+    // número da sessão que a tela deu: a barra de status soma a memória por bancada
     let num: Option<u64> = q.get("sessao").and_then(|v| v.parse().ok());
     // o agente que nascer aqui fica preso à bancada desta janela (o MCP dele usa ATELIER_BANCADA, não a ativa)
-    let banc = crate::api::bancada_do_pedido().or_else(|| crate::bancada::carregar().ativa().map(|b| b.caminho.clone()));
+    let banc = crate::api::workspace_do_pedido().or_else(|| crate::workspace::carregar().ativa().map(|b| b.caminho.clone()));
     ws.on_upgrade(move |s| sessao(s, num, banc, agente, path_extra, escolhido, cwd, cols, rows))
 }
 
@@ -197,6 +197,7 @@ async fn sessao(socket: WebSocket, num: Option<u64>, banc: Option<String>, agent
         cmd.env("ATELIER_SESSAO", n.to_string());
     }
     if let Some(b) = &banc {
+        cmd.env("ATELIER_WORKSPACE", &b);
         cmd.env("ATELIER_BANCADA", b);
     }
     cmd.env("COLORTERM", "truecolor");

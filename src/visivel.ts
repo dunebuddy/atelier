@@ -1,8 +1,8 @@
-// Se a janela está à vista. Abas de trás e workspaces escondidos continuam montados (o terminal não pode morrer), mas
+// Se a janela está à vista. Abas de trás e bancadas escondidas continuam montadas (o terminal não pode morrer), mas
 // não precisam ficar relendo coisas nem ouvindo eventos de quem está na frente.
 import { createContext, useContext, useEffect, useRef, useState } from "react";
 
-/** Falso quando a janela é uma aba de trás, saiu da fita ou o workspace dela não é o ativo. Fora do painel: sempre sim. */
+/** Falso quando a janela é uma aba de trás, saiu da fita ou a bancada dela não é a ativa. Fora do painel: sempre sim. */
 export const VisivelContext = createContext(true);
 
 /** O app está na tela (não minimizado nem na bandeja). */

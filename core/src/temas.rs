@@ -1,7 +1,7 @@
 //! Temas em arquivo: `~/atelier/temas/*.toml`. O app vem com dois temas de fábrica no CSS (claro e escuro) e
 //! semeia aqui os temas populares; o usuário edita ou cria os seus copiando um arquivo.
 
-use crate::bancada::pasta_atelier;
+use crate::workspace::pasta_atelier;
 use crate::db::{Erro, Res};
 use serde_json::{json, Value};
 use std::path::PathBuf;

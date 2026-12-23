@@ -75,7 +75,7 @@ pub fn pasta_bun() -> PathBuf {
         return p.into();
     }
     dirs::data_local_dir()
-        .unwrap_or_else(|| crate::bancada::pasta_atelier())
+        .unwrap_or_else(|| crate::workspace::pasta_atelier())
         .join("atelier")
         .join("ferramentas")
         .join("bun")
@@ -380,7 +380,7 @@ pub fn pasta_acp() -> PathBuf {
     if let Ok(p) = std::env::var("ATELIER_ACP") {
         return p.into();
     }
-    dirs::data_local_dir().unwrap_or_else(|| crate::bancada::pasta_atelier()).join("atelier").join("acp")
+    dirs::data_local_dir().unwrap_or_else(|| crate::workspace::pasta_atelier()).join("atelier").join("acp")
 }
 
 fn exe(nome: &str) -> String {

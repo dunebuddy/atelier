@@ -1,13 +1,14 @@
 //! atelier-mcp — servidor MCP (stdio, JSON-RPC por linha) do atelier.
 //!
-//! Fala direto com o banco da bancada aberta (a "ativa" do `~/atelier/config.toml`), então funciona com o app
-//! aberto ou fechado. Reabre a bancada a cada chamada: se o Paulo trocar de bancada no app, o agente acompanha.
+//! Fala direto com o banco do workspace aberto (o "ativo" do `~/atelier/config.toml`), então funciona com o app
+//! aberto ou fechado. Reabre o workspace a cada chamada: se o Paulo trocar de workspace no app, o agente acompanha.
+//! Vocabulário (v0.8.0): workspace é o contêiner de fora (banco/projeto); bancada é a mesa interna de abas.
 //! Tipos e propriedades são tratados pelo **nome** (o agente não precisa saber ids).
 
 // a lista de ferramentas é um json! grande demais para o limite padrão da macro
 #![recursion_limit = "256"]
 
-use atelier_core::{bancada, db};
+use atelier_core::{db, workspace as ws};
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, Write};
@@ -165,16 +166,16 @@ const INSTRUCOES: &str = "atelier é o sistema de gestão pessoal do usuário (f
 desejos, notas). Tudo é um documento com tipo e propriedades; tipos e propriedades são criados à vontade. \
 Ligações entre documentos (pai, bloqueio...) não são fixas: são propriedades da espécie relacao, criadas pelo usuário. Antes de criar, \
 use `buscar` para ver se já existe. Use `esquema` para conhecer os tipos, propriedades e opções. Registre o que \
-acontece com `anotar` (vira a linha do tempo do documento). Os dados ficam na bancada aberta no app. \
+acontece com `anotar` (vira a linha do tempo do documento). Os dados ficam no workspace aberto no app. \
 Cada documento tem um código de 7 hexadecimais (ex.: #a3f9c21); use esse código para se referir a ele. \
 PADRÃO DE PASTAS: nunca crie pasta de trabalho por conta própria. Quando o trabalho precisar de arquivos, peça ao \
-atelier: `criar_pasta` (ou `criar_documento` com `criar_pasta: true`). Ele cria `itens/<código>-<título>/` dentro da \
-bancada, com `insumos/` (o que entra), `artefatos/` (o que sai), `rascunho/` e um CLAUDE.md, e liga a pasta ao documento. \
+atelier: `criar_pasta` (ou `criar_documento` com `criar_pasta: true`). Ele cria `itens/<código>-<título>/` dentro do \
+workspace, com `insumos/` (o que entra), `artefatos/` (o que sai), `rascunho/` e um CLAUDE.md, e liga a pasta ao documento. \
 Guarde os arquivos nessas subpastas e registre o andamento no documento com `anotar`, não em arquivos soltos. Arquivo \
-de fora da bancada entra com `trazer_arquivos` (copia para insumos/, artefatos/ ou rascunho/ do documento). \
+de fora do workspace entra com `trazer_arquivos` (copia para insumos/, artefatos/ ou rascunho/ do documento). \
 TELA: com o app aberto, `tela` mostra as coisas para o usuário (abrir documento, visão, pasta, arquivo; metade esquerda ou \
-direita; workspaces; terminal; tema...); `tela` com acao \"estado\" diz o que está aberto agora. Vindo de um terminal do \
-atelier, a tela abre no SEU workspace (não no que o usuário está vendo). ARQUIVOS: o atelier mostra dentro do app HTML, \
+direita; bancadas; terminal; tema...); `tela` com acao \"estado\" diz o que está aberto agora. Vindo de um terminal do \
+atelier, a tela abre na SUA bancada (não na que o usuário está vendo); `tela` nunca troca de workspace. ARQUIVOS: o atelier mostra dentro do app HTML, \
 PDF, imagem (png, jpg, svg, gif, webp), markdown, texto/código, JSON, CSV, planilha (xlsx), Word (docx), vídeo e áudio: \
 para mostrar um desses ao usuário use `tela` acao \"abrir\" com `arquivo` (caminho absoluto), NUNCA o navegador, `start`, \
 `explorer` ou `Invoke-Item`. O que você gera (HTML, slides, relatório) abre SEMPRE no atelier, como `arquivo`. SITES \
@@ -186,7 +187,8 @@ disser que comentou/respondeu lá: `comentarios` ler, ajuste o arquivo, `comenta
 curta, e abra o arquivo de novo. MANUAL: `como_funciona` com um assunto (tela, arquivos, sites, pastas, checklist, cofre, \
 comentarios...) traz o detalhe; consulte antes de improvisar. \
 QUANDO NÃO DER: se o usuário pedir algo que estas ferramentas não fazem, NÃO improvise por fora (arquivos, comandos, \
-banco): chame `nao_consigo` com o pedido e o que faltou, e diga a ele que ficou anotado. Antes, confira se a tela já faz (ver e copiar segredo no Cofre, por exemplo, já existe): `nao_consigo` é para o que falta mesmo. CHECKLIST: roteiro de execução com muitos passos (sessão, implantação, migração) não vira um monte de documentos nem um app HTML: é um arquivo <nome>.checklist.json na pasta do documento, que o atelier mostra como checklist e onde grava o progresso; leia o formato com `checklist` acao \"formato\" antes de criar. MAPA: quadro livre de nós e setas (personagens e cenas, módulos, fluxos, ideias ligadas) é um arquivo <nome>.map.json na pasta do documento, que o atelier mostra como mapa; leia o formato com `mapa` acao \"formato\" e mude SEMPRE por ações pontuais (adicionar_no, editar_seta...), nunca reescrevendo o arquivo, porque o usuário também mexe nele na tela. LINKS: para o usuário abrir um documento com um clique (de fora do atelier, numa mensagem), escreva atelier://doc/<código> (também atelier://visao/<nome> e atelier://bancada/<nome>; arquivo da pasta de um documento: atelier://doc/<código>/<caminho>). SEGREDOS: senha, secret, token ou chave que o usuário passar NUNCA fica em texto (documento, nota, checklist, arquivo): guarde no cofre com `segredo` acao \"guardar\" (ligado ao documento) e cite pelo nome; num checklist, o valor fica `cofre:<uuid>` (portável entre máquinas; `cofre:<id>` legado continua aceito). Para usar um valor, `segredo` acao \"ler\" (aceita uuid, `cofre:<uuid>`, id, nome ou chave; o usuário permite na tela); use só no comando, sem repetir na conversa. `segredos` lista sem os valores (com `uuid` e `id`). BANCADA: você trabalha na bancada em que nasceu (a do terminal do atelier, ou a da pasta onde está); trocar_bancada só pede, o usuário aceita na tela.";
+banco): chame `nao_consigo` com o pedido e o que faltou, e diga a ele que ficou anotado. Antes, confira se a tela já faz (ver e copiar segredo no Cofre, por exemplo, já existe): `nao_consigo` é para o que falta mesmo. CHECKLIST: roteiro de execução com muitos passos (sessão, implantação, migração) não vira um monte de documentos nem um app HTML: é um arquivo <nome>.checklist.json na pasta do documento, que o atelier mostra como checklist e onde grava o progresso; leia o formato com `checklist` acao \"formato\" antes de criar. MAPA: quadro livre de nós e setas (personagens e cenas, módulos, fluxos, ideias ligadas) é um arquivo <nome>.map.json na pasta do documento, que o atelier mostra como mapa; leia o formato com `mapa` acao \"formato\" e mude SEMPRE por ações pontuais (adicionar_no, editar_seta...), nunca reescrevendo o arquivo, porque o usuário também mexe nele na tela. LINKS: para o usuário abrir um documento com um clique (de fora do atelier, numa mensagem), escreva atelier://doc/<código> (também atelier://visao/<nome> e atelier://workspace/<nome>; o antigo atelier://bancada/<nome> continua abrindo workspace; arquivo da pasta de um documento: atelier://doc/<código>/<caminho>). SEGREDOS: senha, secret, token ou chave que o usuário passar NUNCA fica em texto (documento, nota, checklist, arquivo): guarde no cofre com `segredo` acao \"guardar\" (ligado ao documento) e cite pelo nome; num checklist, o valor fica `cofre:<uuid>` (portável entre máquinas; `cofre:<id>` legado continua aceito). Para usar um valor, `segredo` acao \"ler\" (aceita uuid, `cofre:<uuid>`, id, nome ou chave; o usuário permite na tela); use só no comando, sem repetir na conversa. `segredos` lista sem os valores (com `uuid` e `id`). WORKSPACE E BANCADA: workspace é o contêiner de fora (banco/projeto: `workspaces`, `trocar_workspace`, `criar_workspace`); bancada é a mesa interna de abas de um documento ou do workspace (`tela` com acao \"bancada\"). Você trabalha no workspace em que nasceu (o do terminal do atelier, ou o da pasta onde está); `trocar_workspace` só pede, o usuário aceita na tela. \
+Nota de vocabulário (v0.8.0): Workspace (contêiner/banco/pasta) e Bancada (mesa interna de abas/documento) foram invertidos em relação à v0.7.x; notas, documentos e históricos anteriores podem usar os nomes antigos.";
 
 fn ferramentas() -> Value {
     #[allow(non_snake_case)]
@@ -199,7 +201,7 @@ fn ferramentas() -> Value {
     json!([
         {
             "name": "esquema",
-            "description": "Mostra a bancada aberta, os tipos (com suas propriedades e opções de status), todas as propriedades e os modelos. Chame antes de criar ou filtrar. Em cada propriedade, `concluidos` lista as opções que contam como concluído (o nome da opção é só o que está em `opcoes`).",
+            "description": "Mostra o workspace aberto, os tipos (com suas propriedades e opções de status), todas as propriedades e os modelos. Chame antes de criar ou filtrar. Em cada propriedade, `concluidos` lista as opções que contam como concluído (o nome da opção é só o que está em `opcoes`).",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -272,7 +274,7 @@ fn ferramentas() -> Value {
         },
         {
             "name": "consultar",
-            "description": "Roda um SQL só de leitura na bancada (SQLite). Use a tabela `documentos`: uma linha por documento, com codigo, titulo, tipo, corpo, criado_em, atualizado_em e uma coluna por propriedade, pelo nome entre aspas duplas (ex.: SELECT codigo, titulo, \"Status\" FROM documentos WHERE tipo = 'Task' AND \"Status\" <> 'Feito'). Relação vem como lista JSON de códigos. Devolve colunas e até 1000 linhas. `nome` roda uma consulta salva; `salvar_como` guarda esta com um nome (aparece em Consultas no app; com a coluna codigo, vira visão).",
+            "description": "Roda um SQL só de leitura no workspace (SQLite). Use a tabela `documentos`: uma linha por documento, com codigo, titulo, tipo, corpo, criado_em, atualizado_em e uma coluna por propriedade, pelo nome entre aspas duplas (ex.: SELECT codigo, titulo, \"Status\" FROM documentos WHERE tipo = 'Task' AND \"Status\" <> 'Feito'). Relação vem como lista JSON de códigos. Devolve colunas e até 1000 linhas. `nome` roda uma consulta salva; `salvar_como` guarda esta com um nome (aparece em Consultas no app; com a coluna codigo, vira visão).",
             "inputSchema": { "type": "object", "properties": {
                 "sql": { "type": "string" },
                 "nome": { "type": "string", "description": "nome de uma consulta salva para rodar" },
@@ -281,7 +283,7 @@ fn ferramentas() -> Value {
         },
         {
             "name": "consultas",
-            "description": "Lista as consultas salvas da bancada (nome e SQL).",
+            "description": "Lista as consultas salvas do workspace (nome e SQL).",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -302,9 +304,9 @@ fn ferramentas() -> Value {
         },
         {
             "name": "tela",
-            "description": "Mexe na tela do app atelier (precisa estar aberto). O painel de trabalho tem um ou mais painéis (grupos de janelas) arrumados em colunas e linhas (o usuário arrasta as abas para as bordas e cria quantos quiser), numerados 0, 1, 2... na ordem de leitura (de cima para baixo, da esquerda para a direita); cada um com janelas em abas, tile ou fita; cada documento tem um workspace (um painel só dele) e a bancada tem o seu. Ações: abrir (codigo = documento; visao = nome; lista = lista temporária, sem salvar; tipo = configuração do tipo; pasta = código do documento, abre a árvore da pasta dele; arquivo = caminho absoluto; url = site http/https, numa aba do atelier; lixeira: true) · workspace (codigo = do documento; sem codigo = o da bancada) · fechar_workspace · renomear_workspace (codigo = o do documento, sem codigo = o da bancada; nome; nome vazio volta ao título do documento; o workspace já acompanha sozinho o título do documento) · visao_geral (mostra todos os workspaces) · dividir (com um painel só, cria outro à direita; com os outros escondidos, mostra) · esconder_direita / mostrar_direita (todos os painéis menos o 0 somem da tela sem fechar nada, como o Ctrl+barra invertida do Paulo) · juntar (passa as janelas de todos os painéis para o 0; só se ele pedir) · modo (modo: abas|tile|fita) · fechar (janela: id do estado|atual|todas|parte do título; janela fixada nunca fecha por aqui) · fixar / desafixar (janela: id do estado|atual; fixada = alfinete: nada troca o que ela mostra, o que se abre nela vai para uma janela nova, e só o Paulo fecha) · expandir (janela: id|atual; liga/desliga: ela fica com 85% do painel e o resto à vista) · focar (janela: id do estado, ou painel) · terminal (codigo = na pasta do documento; bancada: true = na raiz; programa = id do agente, ex.: claude-code; shell = pwsh|cmd|wsl...) · explorador_sistema (abre a pasta no Explorer: codigo ou a bancada; app = claude|codex|deepseek|cursor|goose|opencode abre esse agente com janela própria na pasta, em vez do Explorer) · barra_lateral (mostrar) · tema (tema) · zoom (80-160) · configuracoes (secao: aparencia, bancadas, integracoes, editor, atalhos, automacao, bancada, tipos) · busca (texto: abre a busca rápida) · recarregar (depois de mudar coisas) · filtrar (texto, na visão aberta) · destacar (codigo) · estado (o que está aberto agora: a «Aba atual», que é a que o usuário está vendo, para «esse aqui»; os painéis numerados 0, 1, 2..., onde cada um fica e cada janela com id, posição e o que mostra; e o zoom atual). Em abrir e terminal, painel: 0, 1, 2... (ou lado: esquerda|direita = 0|1) escolhe o painel (pedir um número que não existe cria um painel novo à direita) e ao_lado: true abre numa janela nova. Para trocar uma janela por outra no mesmo lugar: leia o estado, feche pelo id e abra no mesmo painel.",
+            "description": "Mexe na tela do app atelier (precisa estar aberto). O painel de trabalho tem um ou mais painéis (grupos de janelas) arrumados em colunas e linhas (o usuário arrasta as abas para as bordas e cria quantos quiser), numerados 0, 1, 2... na ordem de leitura (de cima para baixo, da esquerda para a direita); cada um com janelas em abas, tile ou fita; cada documento tem uma bancada (um painel só dele) e o workspace tem a sua. `tela` age só nas bancadas: nunca troca de workspace (para isso, `trocar_workspace`). Ações: abrir (codigo = documento; visao = nome; lista = lista temporária, sem salvar; tipo = configuração do tipo; pasta = código do documento, abre a árvore da pasta dele; arquivo = caminho absoluto; url = site http/https, numa aba do atelier; lixeira: true) · bancada (codigo = do documento; sem codigo = a do workspace) · fechar_bancada · renomear_bancada (codigo = a do documento, sem codigo = a do workspace; nome; nome vazio volta ao título do documento; a bancada já acompanha sozinha o título do documento) · visao_geral (mostra todas as bancadas) · dividir (com um painel só, cria outro à direita; com os outros escondidos, mostra) · esconder_direita / mostrar_direita (todos os painéis menos o 0 somem da tela sem fechar nada, como o Ctrl+barra invertida do Paulo) · juntar (passa as janelas de todos os painéis para o 0; só se ele pedir) · modo (modo: abas|tile|fita) · fechar (janela: id do estado|atual|todas|parte do título; janela fixada nunca fecha por aqui) · fixar / desafixar (janela: id do estado|atual; fixada = alfinete: nada troca o que ela mostra, o que se abre nela vai para uma janela nova, e só o Paulo fecha) · expandir (janela: id|atual; liga/desliga: ela fica com 85% do painel e o resto à vista) · focar (janela: id do estado, ou painel) · terminal (codigo = na pasta do documento; raiz: true = abre o terminal na pasta raiz do workspace, em vez da pasta do documento; programa = id do agente, ex.: claude-code; shell = pwsh|cmd|wsl...) · explorador_sistema (abre a pasta no Explorer: codigo ou o workspace; app = claude|codex|deepseek|cursor|goose|opencode abre esse agente com janela própria na pasta, em vez do Explorer) · barra_lateral (mostrar) · tema (tema) · zoom (80-160) · configuracoes (secao: aparencia, workspaces, integracoes, editor, atalhos, automacao, workspace, tipos; os nomes antigos bancadas e bancada ainda valem) · busca (texto: abre a busca rápida) · recarregar (depois de mudar coisas) · filtrar (texto, na visão aberta) · destacar (codigo) · estado (o que está aberto agora: a «Aba atual», que é a que o usuário está vendo, para «esse aqui»; os painéis numerados 0, 1, 2..., onde cada um fica e cada janela com id, posição e o que mostra; e o zoom atual). Em abrir e terminal, painel: 0, 1, 2... (ou lado: esquerda|direita = 0|1) escolhe o painel (pedir um número que não existe cria um painel novo à direita) e ao_lado: true abre numa janela nova. Para trocar uma janela por outra no mesmo lugar: leia o estado, feche pelo id e abra no mesmo painel.",
             "inputSchema": { "type": "object", "properties": {
-                "acao": { "type": "string", "enum": ["abrir", "workspace", "fechar_workspace", "renomear_workspace", "visao_geral", "dividir", "esconder_direita", "mostrar_direita", "juntar", "modo", "fechar", "fixar", "desafixar", "expandir", "focar", "terminal", "explorador_sistema", "barra_lateral", "tema", "zoom", "configuracoes", "busca", "recarregar", "filtrar", "destacar", "estado"] },
+                "acao": { "type": "string", "enum": ["abrir", "bancada", "fechar_bancada", "renomear_bancada", "visao_geral", "dividir", "esconder_direita", "mostrar_direita", "juntar", "modo", "fechar", "fixar", "desafixar", "expandir", "focar", "terminal", "explorador_sistema", "barra_lateral", "tema", "zoom", "configuracoes", "busca", "recarregar", "filtrar", "destacar", "estado"] },
                 "codigo": { "type": "string", "description": "código do documento" },
                 "visao": { "type": "string" },
                 "tipo": { "type": "string" },
@@ -312,7 +314,7 @@ fn ferramentas() -> Value {
                 "arquivo": { "type": "string", "description": "abrir: caminho absoluto de um arquivo" },
                 "url": { "type": "string", "description": "abrir: um site (http/https), numa aba do atelier" },
                 "lixeira": { "type": "boolean" },
-                "nome": { "type": "string", "description": "renomear_workspace: o nome novo (vazio = volta ao do documento)" },
+                "nome": { "type": "string", "description": "renomear_bancada: o nome novo (vazio = volta ao do documento)" },
                 "lista": { "type": "object", "additionalProperties": true, "description": "abrir: uma lista TEMPORÁRIA, que não fica salva em lugar nenhum (o jeito certo de mostrar algo ao usuário, ex.: os filhos de um documento). Os mesmos campos de criar_visao: nome (título da janela), layout, tipos, filtros ({\"Pai\": [\"#abc1234\"]}), ordenar, colunas..." },
                 "lado": { "type": "string", "enum": ["esquerda", "direita"] },
                 "painel": { "type": "integer", "description": "abrir, terminal, focar, fechar, modo: o painel pelo número que o estado mostra (0, 1, 2...); vale mais que lado" },
@@ -320,7 +322,7 @@ fn ferramentas() -> Value {
                 "ao_lado": { "type": "boolean" },
                 "modo": { "type": "string", "enum": ["abas", "tile", "fita"] },
                 "janela": { "type": "string", "description": "fechar: o id da janela (do estado), atual, todas ou parte do título; focar: o id da janela" },
-                "bancada": { "type": "boolean", "description": "terminal: na raiz da bancada" },
+                "raiz": { "type": "boolean", "description": "terminal: abre o terminal na pasta raiz do workspace, em vez da pasta do documento" },
                 "programa": { "type": "string", "description": "terminal: id do agente (claude-code, codex...)" },
                 "shell": { "type": "string" },
                 "mostrar": { "type": "boolean" },
@@ -331,18 +333,18 @@ fn ferramentas() -> Value {
             }, "required": ["acao"] }
         },
         {
-            "name": "bancadas",
-            "description": "Lista as bancadas (cada uma é uma base separada: trabalho, um projeto, uma campanha de RPG...) e diz qual está aberta.",
+            "name": "workspaces",
+            "description": "Lista os workspaces (cada um é uma base separada: trabalho, um projeto, uma campanha de RPG...) e diz qual está aberto.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
-            "name": "trocar_bancada",
-            "description": "Abre outra bancada (pelo nome, sem diferenciar maiúsculas; serve parte do nome). Com o app aberto, a tela troca junto. Tudo o que vier depois (buscar, criar...) vale na bancada nova.",
+            "name": "trocar_workspace",
+            "description": "Abre outro workspace (pelo nome, sem diferenciar maiúsculas; serve parte do nome). Com o app aberto, a tela pergunta ao usuário e só troca se ele aceitar. Este agente continua no workspace em que nasceu.",
             "inputSchema": { "type": "object", "properties": { "nome": { "type": "string" } }, "required": ["nome"] }
         },
         {
             "name": "visoes",
-            "description": "Lista as visões da bancada aberta (o menu da esquerda): nome, layout, filtro (com nomes de tipos e propriedades).",
+            "description": "Lista as visões do workspace aberto (o menu da esquerda): nome, layout, filtro (com nomes de tipos e propriedades).",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -443,19 +445,19 @@ fn ferramentas() -> Value {
         },
         {
             "name": "como_funciona",
-            "description": "Manual do atelier para o agente: como fazer cada coisa direito. Assuntos: tela, arquivos, sites, pastas, checklist, mapa, cofre, comentarios, relacoes, workspace. Sem assunto, a lista. Consulte antes de improvisar.",
+            "description": "Manual do atelier para o agente: como fazer cada coisa direito. Assuntos: tela, arquivos, sites, pastas, checklist, mapa, cofre, comentarios, relacoes, bancada (e workspace, que explica o vocabulário novo). Sem assunto, a lista. Consulte antes de improvisar.",
             "inputSchema": { "type": "object", "properties": {
                 "assunto": { "type": "string" }
             } }
         },
         {
             "name": "espaco_em_disco",
-            "description": "Quanto ocupa no disco: com id (código do documento), a pasta do workspace dele e a dele somada à dos descendentes (Pai → Filhos, a árvore inteira); sem id, a pasta da bancada inteira. Pasta dentro de outra não conta duas vezes.",
+            "description": "Quanto ocupa no disco: com id (código do documento), a pasta da bancada dele e a dele somada à dos descendentes (Pai → Filhos, a árvore inteira); sem id, a pasta do workspace inteiro. Pasta dentro de outra não conta duas vezes.",
             "inputSchema": { "type": "object", "properties": { "id": ID } }
         },
         {
             "name": "buscar_aposentados",
-            "description": "Procura um texto no conteúdo APOSENTADO (cold storage): quando o usuário arquiva um workspace, a pasta do documento vira um zip em <bancada>/aposentados/<código>-<título>.zip e sai de itens/. Procura no nome dos arquivos e dentro dos arquivos de texto (até 5 MB), sem descompactar; devolve zip, código do documento, arquivo, linha e trecho. Para trabalhar de novo na pasta, o usuário reabre o workspace (descompacta de volta).",
+            "description": "Procura um texto no conteúdo APOSENTADO (cold storage): quando o usuário arquiva uma bancada, a pasta do documento vira um zip em <workspace>/aposentados/<código>-<título>.zip e sai de itens/. Procura no nome dos arquivos e dentro dos arquivos de texto (até 5 MB), sem descompactar; devolve zip, código do documento, arquivo, linha e trecho. Para trabalhar de novo na pasta, o usuário reabre a bancada (descompacta de volta).",
             "inputSchema": { "type": "object", "properties": {
                 "texto": { "type": "string", "description": "o que procurar (sem diferenciar maiúsculas)" },
                 "limite": { "type": "integer", "description": "máximo de achados (padrão 100)" }
@@ -463,7 +465,7 @@ fn ferramentas() -> Value {
         },
         {
             "name": "segredos",
-            "description": "Cofre de segredos da bancada (criptografado): lista os segredos SEM o valor (id, uuid, nome, descrição, chave, documento). Filtros: documento (código: só os dele; com descendentes: true, também os dos filhos, netos...) e busca (no nome, descrição ou chave). Para usar o valor, `segredo` ação ler.",
+            "description": "Cofre de segredos do workspace (criptografado): lista os segredos SEM o valor (id, uuid, nome, descrição, chave, documento). Filtros: documento (código: só os dele; com descendentes: true, também os dos filhos, netos...) e busca (no nome, descrição ou chave). Para usar o valor, `segredo` ação ler.",
             "inputSchema": { "type": "object", "properties": {
                 "documento": { "type": "string", "description": "código do documento" },
                 "descendentes": { "type": "boolean", "description": "com documento: inclui os segredos dos descendentes (Pai → Filhos)" },
@@ -505,12 +507,12 @@ fn ferramentas() -> Value {
         },
         {
             "name": "criar_pasta",
-            "description": "Cria a pasta de trabalho do item dentro da bancada (itens/00042-titulo/ com insumos, artefatos, rascunho e um CLAUDE.md) e liga ao item. Se já existe, devolve a mesma. Use quando o trabalho precisar de arquivos.",
+            "description": "Cria a pasta de trabalho do item dentro do workspace (itens/00042-titulo/ com insumos, artefatos, rascunho e um CLAUDE.md) e liga ao item. Se já existe, devolve a mesma. Use quando o trabalho precisar de arquivos.",
             "inputSchema": { "type": "object", "properties": { "id": ID }, "required": ["id"] }
         },
         {
             "name": "trazer_arquivos",
-            "description": "Copia arquivos ou pastas de QUALQUER lugar do disco (fora da bancada também: outro projeto, Downloads, o posto antigo) para a pasta de trabalho do documento, em insumos/ (padrão), artefatos/ ou rascunho/. Cria a pasta no padrão se ele ainda não tiver. Nunca sobrescreve: se o nome já existe, o novo ganha um sufixo. Fica nota na linha do tempo. É o jeito certo de trazer arquivo de fora (não copie por conta própria).",
+            "description": "Copia arquivos ou pastas de QUALQUER lugar do disco (fora do workspace também: outro projeto, Downloads, o posto antigo) para a pasta de trabalho do documento, em insumos/ (padrão), artefatos/ ou rascunho/. Cria a pasta no padrão se ele ainda não tiver. Nunca sobrescreve: se o nome já existe, o novo ganha um sufixo. Fica nota na linha do tempo. É o jeito certo de trazer arquivo de fora (não copie por conta própria).",
             "inputSchema": { "type": "object", "properties": {
                 "id": ID,
                 "caminhos": { "type": "array", "items": { "type": "string" }, "description": "caminhos absolutos dos arquivos ou pastas de origem" },
@@ -592,8 +594,8 @@ fn ferramentas() -> Value {
             }, "required": ["propriedade", "opcao"] }
         },
         {
-            "name": "criar_bancada",
-            "description": "Cria uma bancada nova, limpa (só a visão Todos os documentos). pasta padrão: ~/atelier/bancadas/<nome>. abrir: true já troca para ela.",
+            "name": "criar_workspace",
+            "description": "Cria um workspace novo, limpo (só a visão Todos os documentos). pasta padrão: ~/atelier/workspaces/<nome>. abrir: true já troca para ele.",
             "inputSchema": { "type": "object", "properties": {
                 "nome": { "type": "string" }, "pasta": { "type": "string" }, "abrir": { "type": "boolean" }
             }, "required": ["nome"] }
@@ -603,18 +605,42 @@ fn ferramentas() -> Value {
 
 // ---------- execução ----------
 
-/// A bancada deste agente: a do terminal do atelier em que ele nasceu (`ATELIER_BANCADA`); senão, a da pasta onde
-/// ele está, se ela fica dentro de uma bancada; senão, a ativa no app. Assim o agente não muda de bancada quando o
-/// Paulo troca a da janela.
-fn bancada_do_agente(cfg: &bancada::Config) -> Option<bancada::Bancada> {
-    if let Ok(c) = std::env::var("ATELIER_BANCADA") {
-        if let Some(b) = cfg.bancadas.iter().find(|b| bancada::mesmo_caminho(&b.caminho, &c)) {
+/// O workspace pedido pelo ambiente: `ATELIER_WORKSPACE` (primário) e `ATELIER_BANCADA` (nome da v0.7.x, só de
+/// reserva). Valores vazios não contam. Os dois definidos e apontando para pastas diferentes é erro: não dá para
+/// adivinhar qual vale.
+pub(crate) fn resolver_workspace_env(workspace: Option<&str>, legado: Option<&str>) -> Result<Option<String>, String> {
+    let limpo = |v: Option<&str>| v.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    match (limpo(workspace), limpo(legado)) {
+        (Some(a), Some(b)) if !ws::mesmo_caminho(&a, &b) => Err(format!(
+            "ATELIER_WORKSPACE (\"{a}\") e ATELIER_BANCADA (\"{b}\") apontam para workspaces diferentes: defina só ATELIER_WORKSPACE (ATELIER_BANCADA é o nome antigo da v0.7.x)"
+        )),
+        (Some(a), _) => Ok(Some(a)),
+        (None, b) => Ok(b),
+    }
+}
+
+/// O workspace do ambiente deste processo (ver [`resolver_workspace_env`]).
+pub(crate) fn workspace_do_ambiente() -> Result<Option<String>, String> {
+    resolver_workspace_env(std::env::var("ATELIER_WORKSPACE").ok().as_deref(), std::env::var("ATELIER_BANCADA").ok().as_deref())
+}
+
+/// O cabeçalho que diz ao núcleo de qual workspace é o pedido (vazio: vale o ativo).
+pub(crate) fn cabecalho_workspace(caminho: &str) -> String {
+    format!("x-atelier-workspace: {}\r\n", atelier_core::api::codificar_workspace(caminho))
+}
+
+/// O workspace deste agente: o do terminal do atelier em que ele nasceu (`ATELIER_WORKSPACE`); senão, o da pasta onde
+/// ele está, se ela fica dentro de um workspace; senão, o ativo no app. Assim o agente não muda de workspace quando o
+/// Paulo troca o da janela. (Conflito entre as variáveis de ambiente: `chamar` recusa antes de chegar aqui.)
+fn workspace_do_agente(cfg: &ws::Config) -> Option<ws::Workspace> {
+    if let Ok(Some(c)) = workspace_do_ambiente() {
+        if let Some(b) = cfg.workspaces.iter().find(|b| ws::mesmo_caminho(&b.caminho, &c)) {
             return Some(b.clone());
         }
     }
     if let Ok(aqui) = std::env::current_dir() {
         let aqui = aqui.to_string_lossy().to_lowercase().replace('/', "\\");
-        if let Some(b) = cfg.bancadas.iter().filter(|b| {
+        if let Some(b) = cfg.workspaces.iter().filter(|b| {
             let c = b.caminho.to_lowercase().replace('/', "\\");
             aqui == c || aqui.starts_with(&format!("{}\\", c.trim_end_matches('\\')))
         }).max_by_key(|b| b.caminho.len()) {
@@ -624,11 +650,11 @@ fn bancada_do_agente(cfg: &bancada::Config) -> Option<bancada::Bancada> {
     cfg.ativa().cloned()
 }
 
-fn abrir() -> Result<(Connection, bancada::Bancada), String> {
-    let cfg = bancada::carregar();
-    let b = bancada_do_agente(&cfg)
-        .ok_or("nenhuma bancada aberta: abra o app atelier uma vez para criar a primeira")?;
-    let conn = db::abrir(&bancada::banco_da(&b.caminho)).map_err(|e| e.to_string())?;
+fn abrir() -> Result<(Connection, ws::Workspace), String> {
+    let cfg = ws::carregar();
+    let b = workspace_do_agente(&cfg)
+        .ok_or("nenhum workspace aberto: abra o app atelier uma vez para criar o primeiro")?;
+    let conn = db::abrir(&ws::banco_da(&b.caminho)).map_err(|e| e.to_string())?;
     Ok((conn, b))
 }
 
@@ -972,8 +998,8 @@ fn post_api(caminho: &str, corpo: &Value) -> Result<Value, String> {
     let req = format!(
         "POST {caminho} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n{b}",
         b.len(),
-        // a tela que recebe é a da bancada deste agente
-        bancada_do_agente(&bancada::carregar()).map(|x| format!("x-atelier-bancada: {}\r\n", atelier_core::api::codificar_bancada(&x.caminho))).unwrap_or_default()
+        // a tela que recebe é a do workspace deste agente
+        workspace_do_agente(&ws::carregar()).map(|x| cabecalho_workspace(&x.caminho)).unwrap_or_default()
     );
     s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
     let mut resp = String::new();
@@ -992,7 +1018,7 @@ pub(crate) fn post_api_esperando(caminho: &str, corpo: &Value, segundos: u64) ->
     let req = format!(
         "POST {caminho} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n{b}",
         b.len(),
-        bancada_do_agente(&bancada::carregar()).map(|x| format!("x-atelier-bancada: {}\r\n", atelier_core::api::codificar_bancada(&x.caminho))).unwrap_or_default()
+        workspace_do_agente(&ws::carregar()).map(|x| cabecalho_workspace(&x.caminho)).unwrap_or_default()
     );
     s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
     let mut resp = String::new();
@@ -1002,7 +1028,8 @@ pub(crate) fn post_api_esperando(caminho: &str, corpo: &Value, segundos: u64) ->
 }
 
 /// Avisa o app em melhor esforço que o MCP gravou em `atelier.db` ou `cofre.db`,
-/// acordando o sync P1 / cofre ao vivo conforme `escopo` (`"bancada" | "cofre" | "todos"`).
+/// acordando o sync P1 / cofre ao vivo conforme `escopo` (`"bancada" | "cofre" | "todos"`; "bancada" é o nome que
+/// o núcleo ainda usa no protocolo para o banco do workspace).
 fn notificar_sync_mcp_escopo(escopo: &str) {
     let _ = post_api(
         "/api/sync/notificar",
@@ -1018,7 +1045,7 @@ fn notificar_sync_mcp() {
 /// POST na API local devolvendo `(status_http, json)`.
 fn post_api_com_status(
     caminho: &str,
-    bancada_caminho: Option<&str>,
+    workspace_caminho: Option<&str>,
     corpo: &Value,
     segundos: u64,
 ) -> Result<(u16, Value), String> {
@@ -1028,15 +1055,15 @@ fn post_api_com_status(
         .map_err(|_| "o app atelier não está aberto".to_string())?;
     s.set_read_timeout(Some(std::time::Duration::from_secs(segundos))).ok();
     let b = corpo.to_string();
-    let cab_banc = bancada_caminho
-        .map(|c| format!("x-atelier-bancada: {}\r\n", atelier_core::api::codificar_bancada(c)))
+    let cab_ws = workspace_caminho
+        .map(cabecalho_workspace)
         .or_else(|| {
-            bancada_do_agente(&bancada::carregar())
-                .map(|x| format!("x-atelier-bancada: {}\r\n", atelier_core::api::codificar_bancada(&x.caminho)))
+            workspace_do_agente(&ws::carregar())
+                .map(|x| cabecalho_workspace(&x.caminho))
         })
         .unwrap_or_default();
     let req = format!(
-        "POST {caminho} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{cab_banc}Connection: close\r\n\r\n{b}",
+        "POST {caminho} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{cab_ws}Connection: close\r\n\r\n{b}",
         b.len(),
     );
     s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
@@ -1064,13 +1091,13 @@ fn formatar_tamanho_bytes(bytes: u64) -> String {
     }
 }
 
-fn extrair_caminho_relativo_bancada(
-    pasta_bancada: &std::path::Path,
+fn extrair_caminho_relativo_workspace(
+    pasta_workspace: &std::path::Path,
     alvo: &std::path::Path,
 ) -> Option<String> {
-    let base = pasta_bancada
+    let base = pasta_workspace
         .canonicalize()
-        .unwrap_or_else(|_| pasta_bancada.to_path_buf());
+        .unwrap_or_else(|_| pasta_workspace.to_path_buf());
     let alvo_norm = if alvo.is_absolute() {
         alvo.to_path_buf()
     } else {
@@ -1078,7 +1105,7 @@ fn extrair_caminho_relativo_bancada(
     };
     let rel = alvo_norm
         .strip_prefix(&base)
-        .or_else(|_| alvo_norm.strip_prefix(pasta_bancada))
+        .or_else(|_| alvo_norm.strip_prefix(pasta_workspace))
         .ok()?;
     let partes: Vec<String> = rel
         .components()
@@ -1094,21 +1121,21 @@ fn extrair_caminho_relativo_bancada(
     }
 }
 
-/// Garante que um arquivo da bancada esteja disponível localmente antes de ser lido pelo `atelier-mcp`.
+/// Garante que um arquivo do workspace esteja disponível localmente antes de ser lido pelo `atelier-mcp`.
 /// - Se já existe em disco, retorna imediatamente sem chamada HTTP;
 /// - Se ausente em disco mas presente em `sync_arquivos` (`apagado_em IS NULL`), chama
 ///   `POST http://127.0.0.1:<porta>/api/sync/hidratar`;
 /// - Em `200 OK`, retorna o caminho local pronto; em `202 Accepted` (ou app fechado), devolve
 ///   erro amigável informando status, tamanho e progresso da Rede Pessoal.
 fn garantir_arquivo_local(
-    pasta_bancada: &std::path::Path,
-    chave_bancada: &str,
+    pasta_workspace: &std::path::Path,
+    chave_workspace: &str,
     conn: &Connection,
     caminho_rel_ou_abs: &str,
 ) -> Result<std::path::PathBuf, String> {
     garantir_arquivo_local_com_espera(
-        pasta_bancada,
-        chave_bancada,
+        pasta_workspace,
+        chave_workspace,
         conn,
         caminho_rel_ou_abs,
         atelier_core::explorador::TIMEOUT_ESPERA_LAZY_SEGS * 1000,
@@ -1118,8 +1145,8 @@ fn garantir_arquivo_local(
 /// Variante de [`garantir_arquivo_local`] com orçamento explícito de espera em milissegundos
 /// (usada em `ler_documento` para limitar o tempo acumulado de hidratação best-effort a no máximo 5s).
 fn garantir_arquivo_local_com_espera(
-    pasta_bancada: &std::path::Path,
-    chave_bancada: &str,
+    pasta_workspace: &std::path::Path,
+    chave_workspace: &str,
     conn: &Connection,
     caminho_rel_ou_abs: &str,
     esperar_ms: u64,
@@ -1128,7 +1155,7 @@ fn garantir_arquivo_local_com_espera(
     let abs = if entrada.is_absolute() {
         entrada.to_path_buf()
     } else {
-        pasta_bancada.join(caminho_rel_ou_abs.replace('/', std::path::MAIN_SEPARATOR_STR))
+        pasta_workspace.join(caminho_rel_ou_abs.replace('/', std::path::MAIN_SEPARATOR_STR))
     };
 
     // Fast-path: já está no disco, zero HTTP.
@@ -1136,7 +1163,7 @@ fn garantir_arquivo_local_com_espera(
         return Ok(abs);
     }
 
-    let Some(rel) = extrair_caminho_relativo_bancada(pasta_bancada, &abs) else {
+    let Some(rel) = extrair_caminho_relativo_workspace(pasta_workspace, &abs) else {
         return Ok(abs);
     };
     if atelier_core::sync::arquivos::validar_caminho_relativo_arquivo(&rel).is_err()
@@ -1155,11 +1182,11 @@ fn garantir_arquivo_local_com_espera(
     let esperar_efetivo = esperar_ms.min(limite_ms);
     let timeout_http_s = (esperar_efetivo.div_ceil(1000) + 2).clamp(2, 10);
     let payload = json!({
-        "bancada": chave_bancada,
+        "bancada": chave_workspace,
         "caminho_relativo": arq.caminho_relativo,
         "esperar_ms": esperar_efetivo,
     });
-    match post_api_com_status("/api/sync/hidratar", Some(chave_bancada), &payload, timeout_http_s) {
+    match post_api_com_status("/api/sync/hidratar", Some(chave_workspace), &payload, timeout_http_s) {
         Ok((200, resp)) => {
             let final_path = resp
                 .get("caminho")
@@ -1225,6 +1252,37 @@ fn s<'a>(a: &'a Value, campo: &str) -> Option<&'a str> {
     a.get(campo).and_then(|v| v.as_str())
 }
 
+/// A recusa dos nomes de contêiner da v0.7.x: nada de executar em silêncio, o agente precisa saber o que mudou.
+fn erro_nome_antigo_conteiner(nome: &str) -> String {
+    let novo = match nome {
+        "bancadas" => "workspaces",
+        "trocar_bancada" => "trocar_workspace",
+        _ => "criar_workspace",
+    };
+    format!(
+        "`{nome}` não existe mais. Na v0.8.0 os conceitos Workspace e Bancada foram invertidos: use `{novo}` (e `workspaces` / `trocar_workspace` / `criar_workspace`) para o contêiner externo (banco/projeto), ou `tela` com `acao: \"bancada\"` (ou `acao: \"estado\"`) para a mesa interna de abas."
+    )
+}
+
+/// `tela` na v0.8.0: aceita em silêncio os nomes antigos de mesa interna (`workspace`, `fechar_workspace`,
+/// `renomear_workspace`, que `tela` nunca usou para trocar de workspace) e recusa o `bancada: true` do terminal,
+/// que mudou para `raiz: true` (agora `bancada` é a mesa de abas do documento, e a confusão sairia cara).
+fn tela_v080(a: &Value) -> Result<Value, String> {
+    let mut x = a.clone();
+    let acao = s(a, "acao").unwrap_or("");
+    if acao == "terminal" && a.get("bancada").is_some_and(|v| !v.is_null()) {
+        return Err("em `tela` acao \"terminal\", o parâmetro `bancada` não existe mais (na v0.8.0 bancada é a mesa interna de abas). Para abrir o terminal na pasta raiz do workspace, use `raiz: true`; sem ele, abre na pasta do documento (`codigo`).".into());
+    }
+    let nova = match acao {
+        "workspace" => "bancada",
+        "fechar_workspace" => "fechar_bancada",
+        "renomear_workspace" => "renomear_bancada",
+        _ => return Ok(x),
+    };
+    x["acao"] = json!(nova);
+    Ok(x)
+}
+
 fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
     // 0.2.1: item virou "documento"; os nomes antigos das ferramentas continuam valendo (agentes com o nome guardado)
     let nome = match nome {
@@ -1235,62 +1293,73 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
         "restaurar_item" => "restaurar_documento",
         outro => outro,
     };
+    if matches!(nome, "bancadas" | "trocar_bancada" | "criar_bancada") {
+        return Err(erro_nome_antigo_conteiner(nome));
+    }
+    let traduzida;
+    let a = if nome == "tela" {
+        traduzida = tela_v080(a)?;
+        &traduzida
+    } else {
+        a
+    };
+    workspace_do_ambiente()?;
     match nome {
-        "bancadas" => {
-            let cfg = bancada::carregar();
+        "workspaces" => {
+            let cfg = ws::carregar();
             let ativa = cfg.ativa().map(|b| b.caminho.clone());
-            let l: Vec<Value> = cfg.bancadas.iter().map(|b| json!({ "nome": b.nome, "pasta": b.caminho, "aberta": Some(&b.caminho) == ativa.as_ref() })).collect();
-            return Ok(json!({ "bancadas": l }));
+            let l: Vec<Value> = cfg.workspaces.iter().map(|b| json!({ "nome": b.nome, "pasta": b.caminho, "aberta": Some(&b.caminho) == ativa.as_ref() })).collect();
+            return Ok(json!({ "workspaces": l }));
         }
-        "trocar_bancada" => {
+        "trocar_workspace" => {
             let nome = s(a, "nome").unwrap_or("").trim().to_lowercase();
-            let mut cfg = bancada::carregar();
-            let achadas: Vec<bancada::Bancada> = cfg.bancadas.iter().filter(|b| b.nome.to_lowercase() == nome).cloned().collect();
-            let achadas = if achadas.is_empty() { cfg.bancadas.iter().filter(|b| b.nome.to_lowercase().contains(&nome)).cloned().collect() } else { achadas };
+            let mut cfg = ws::carregar();
+            let achadas: Vec<ws::Workspace> = cfg.workspaces.iter().filter(|b| b.nome.to_lowercase() == nome).cloned().collect();
+            let achadas = if achadas.is_empty() { cfg.workspaces.iter().filter(|b| b.nome.to_lowercase().contains(&nome)).cloned().collect() } else { achadas };
             let b = match achadas.as_slice() {
                 [b] => b.clone(),
-                [] => return Err(format!("bancada \"{nome}\" não existe (bancadas: {})", cfg.bancadas.iter().map(|b| b.nome.as_str()).collect::<Vec<_>>().join(", "))),
-                v => return Err(format!("mais de uma bancada com \"{nome}\": {}", v.iter().map(|b| b.nome.as_str()).collect::<Vec<_>>().join(", "))),
+                [] => return Err(format!("workspace \"{nome}\" não existe (workspaces: {})", cfg.workspaces.iter().map(|b| b.nome.as_str()).collect::<Vec<_>>().join(", "))),
+                v => return Err(format!("mais de um workspace com \"{nome}\": {}", v.iter().map(|b| b.nome.as_str()).collect::<Vec<_>>().join(", "))),
             };
-            // trocar de bancada é sério: com o app aberto, a tela pergunta ao Paulo e só troca se ele aceitar;
+            // trocar de workspace é sério: com o app aberto, a tela pergunta ao Paulo e só troca se ele aceitar;
             // fechado, muda direto o config.toml (vale quando ele abrir)
-            match post_api("/api/tela", &json!({ "acao": "pedir_bancada", "caminho": b.caminho, "nome": b.nome })) {
+            match post_api("/api/tela", &json!({ "acao": "pedir_workspace", "caminho": b.caminho, "nome": b.nome })) {
                 Ok(r) if r["ok"] == true => {
-                    return Ok(json!({ "pedido": true, "bancada": b.nome,
-                        "diga_ao_usuario": format!("pedi para trocar para a bancada {}: aceite na tela do atelier", b.nome),
-                        "aviso": "a troca só acontece se o usuário aceitar; confira depois com a ferramenta bancadas. Este agente continua na bancada em que nasceu (a do terminal dele)." }));
+                    return Ok(json!({ "pedido": true, "workspace": b.nome,
+                        "diga_ao_usuario": format!("pedi para trocar para o workspace {}: aceite na tela do atelier", b.nome),
+                        "aviso": "a troca só acontece se o usuário aceitar; confira depois com a ferramenta workspaces. Este agente continua no workspace em que nasceu (o do terminal dele)." }));
                 }
                 Ok(r) if r.get("erro").is_some() => return Err(r["erro"].as_str().unwrap_or("o app recusou").to_string()),
                 _ => {
                     cfg.ativa = Some(b.caminho.clone());
-                    bancada::salvar(&cfg).map_err(|e| e.to_string())?;
+                    ws::salvar(&cfg).map_err(|e| e.to_string())?;
                 }
             }
             return Ok(json!({ "ok": true, "aberta": b.nome }));
         }
-        "criar_bancada" => {
-            let nome = s(a, "nome").map(str::trim).filter(|n| !n.is_empty()).ok_or("informe o nome da bancada")?;
+        "criar_workspace" => {
+            let nome = s(a, "nome").map(str::trim).filter(|n| !n.is_empty()).ok_or("informe o nome do workspace")?;
             let pasta = s(a, "pasta").map(String::from).unwrap_or_else(|| {
-                bancada::pasta_atelier().join("bancadas").join(atelier_core::pastas::slug(nome)).to_string_lossy().to_string()
+                ws::sugerir_caminho(nome, &ws::carregar()).to_string_lossy().to_string()
             });
             let abrir = a.get("abrir").and_then(|v| v.as_bool()).unwrap_or(false);
             // com o app aberto, pela API (a tela acompanha); fechado, direto na config
-            if let Ok(r) = post_api("/api/bancadas", &json!({ "nome": nome, "caminho": pasta, "ativar": abrir })) {
+            if let Ok(r) = post_api("/api/v2/workspaces/abrir", &json!({ "nome": nome, "caminho": pasta, "ativar": abrir })) {
                 if r.get("caminho").is_some() {
-                    return Ok(json!({ "ok": true, "bancada": r, "aberta": abrir }));
+                    return Ok(json!({ "ok": true, "workspace": r, "aberta": abrir }));
                 }
                 if let Some(erro) = r.get("erro") {
-                    return Err(erro.as_str().unwrap_or("não criei a bancada").to_string());
+                    return Err(erro.as_str().unwrap_or("não criei o workspace").to_string());
                 }
             }
-            let mut cfg = bancada::carregar();
+            let mut cfg = ws::carregar();
             let nova = cfg.acrescentar(nome, &pasta).map_err(|x| x.to_string())?;
-            db::abrir(&bancada::banco_da(&nova.caminho)).map_err(|x| x.to_string())?;
+            db::abrir(&ws::banco_da(&nova.caminho)).map_err(|x| x.to_string())?;
             if abrir {
                 cfg.ativa = Some(nova.caminho.clone());
             }
-            bancada::salvar(&cfg).map_err(|x| x.to_string())?;
-            return Ok(json!({ "ok": true, "bancada": { "nome": nova.nome, "caminho": nova.caminho }, "aberta": abrir }));
+            ws::salvar(&cfg).map_err(|x| x.to_string())?;
+            return Ok(json!({ "ok": true, "workspace": { "nome": nova.nome, "caminho": nova.caminho }, "aberta": abrir }));
         }
         "segredo" if s(a, "acao") == Some("ler") => {
             let alvo = s(a, "uuid")
@@ -1317,7 +1386,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
             let motivo = s(a, "motivo").unwrap_or("");
             let arq = match post_api("/api/falta", &json!({ "pedido": pedido, "motivo": motivo, "agente": autor })) {
                 Ok(r) if r["ok"] == true => r["arquivo"].as_str().unwrap_or("").to_string(),
-                _ => bancada::anotar_pedido(pedido, motivo, autor).map_err(|e| e.to_string())?,
+                _ => ws::anotar_pedido(pedido, motivo, autor).map_err(|e| e.to_string())?,
             };
             return Ok(json!({ "ok": true, "anotado_em": arq, "diga_ao_usuario": "isso ainda não dá para fazer pelo atelier; ficou anotado, e o aviso na tela deixa mandar como issue para o GitHub (não mande por conta própria)" }));
         }
@@ -1402,7 +1471,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                     json!({ "nome": t["nome"], "icone": t["icone"], "propriedades": props, "modelos": modelos })
                 })
                 .collect();
-            Ok(json!({ "bancada": banc, "tipos": tipos }))
+            Ok(json!({ "workspace": banc, "tipos": tipos }))
         }
         "buscar" => {
             let mut filtros = vec![];
@@ -1468,9 +1537,9 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
             // os checklists da pasta (*.checklist.json), resumidos: progresso e o que já pode andar
             if let Some(pasta) = it.pasta.as_deref().filter(|p| !p.is_empty()) {
                 let base = std::path::PathBuf::from(pasta);
-                let pasta_bancada = std::path::Path::new(&banc.caminho);
+                let pasta_workspace = std::path::Path::new(&banc.caminho);
                 let mut arquivos_remotos: Vec<Value> = Vec::new();
-                if let Some(pref) = extrair_caminho_relativo_bancada(pasta_bancada, &base)
+                if let Some(pref) = extrair_caminho_relativo_workspace(pasta_workspace, &base)
                     && let Ok(ativos) = atelier_core::sync::arquivos::listar_ativos_sob_prefixo(&conn, &pref)
                 {
                     let inicio_hidratacao = std::time::Instant::now();
@@ -1478,7 +1547,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                         atelier_core::explorador::TIMEOUT_ESPERA_LAZY_SEGS,
                     );
                     for arq in ativos {
-                        let abs_arq = pasta_bancada.join(arq.caminho_relativo.replace('/', std::path::MAIN_SEPARATOR_STR));
+                        let abs_arq = pasta_workspace.join(arq.caminho_relativo.replace('/', std::path::MAIN_SEPARATOR_STR));
                         if abs_arq.is_file() {
                             continue;
                         }
@@ -1489,7 +1558,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                             && arq.tamanho_bytes <= atelier_core::explorador::LIMITE_ESPERA_LAZY_BYTES
                             && !restante.is_zero()
                             && garantir_arquivo_local_com_espera(
-                                pasta_bancada,
+                                pasta_workspace,
                                 &banc.caminho,
                                 &conn,
                                 &arq.caminho_relativo,
@@ -1717,13 +1786,13 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
             if origens.is_empty() {
                 return Err("informe os caminhos (absolutos) dos arquivos".into());
             }
-            let pasta_bancada = std::path::Path::new(&banc.caminho);
+            let pasta_workspace = std::path::Path::new(&banc.caminho);
             let mut origens_prontas = Vec::with_capacity(origens.len());
             for orig in &origens {
-                let resolvido = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, orig)?;
+                let resolvido = garantir_arquivo_local(pasta_workspace, &banc.caminho, &conn, orig)?;
                 origens_prontas.push(resolvido.to_string_lossy().into_owned());
             }
-            let pasta = atelier_core::pastas::criar(&conn, pasta_bancada, &banc.nome, id, autor).map_err(e)?;
+            let pasta = atelier_core::pastas::criar(&conn, pasta_workspace, &banc.nome, id, autor).map_err(e)?;
             let nomes = atelier_core::pastas::copiar_para(std::path::Path::new(&pasta), &destino, &origens_prontas).map_err(e)?;
             db::anotar(&conn, id, &format!("Arquivos em {destino}/: {}", nomes.join(", ")), autor).map_err(e)?;
             let _ = post_api("/api/tela", &json!({ "acao": "recarregar" }));
@@ -1867,14 +1936,14 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
         "comentarios" => {
             use atelier_core::comentarios as cm;
             use std::path::Path;
-            let pasta_bancada = Path::new(&banc.caminho);
+            let pasta_workspace = Path::new(&banc.caminho);
             let n = |a: &Value| a.get("id").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).ok_or("informe o id do comentário (número)".to_string());
             match s(a, "acao").unwrap_or("") {
                 "ler" => {
                     if let Some(arq) = s(a, "arquivo") {
-                        let p = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, arq)?;
+                        let p = garantir_arquivo_local(pasta_workspace, &banc.caminho, &conn, arq)?;
                         let sidecar = format!("{}{}", p.display(), cm::SUFIXO);
-                        let _ = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, &sidecar);
+                        let _ = garantir_arquivo_local(pasta_workspace, &banc.caminho, &conn, &sidecar);
                         return Ok(if a.get("todos").and_then(|v| v.as_bool()) == Some(true) { cm::ler(&p) } else { cm::abertos(&p) });
                     }
                     let pasta = match s(a, "pasta") {
@@ -1888,25 +1957,25 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 }
                 "resolver" => {
                     let arq = s(a, "arquivo").ok_or("informe o arquivo")?;
-                    let p = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, arq)?;
+                    let p = garantir_arquivo_local(pasta_workspace, &banc.caminho, &conn, arq)?;
                     let sidecar = format!("{}{}", p.display(), cm::SUFIXO);
-                    let _ = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, &sidecar);
+                    let _ = garantir_arquivo_local(pasta_workspace, &banc.caminho, &conn, &sidecar);
                     cm::resolver(&p, n(a)?, s(a, "resposta").unwrap_or(""), autor)?;
                     Ok(json!({ "ok": true, "lembrete": "abra o arquivo de novo com `tela` abrir para o usuário ver" }))
                 }
                 "responder" => {
                     let arq = s(a, "arquivo").ok_or("informe o arquivo")?;
-                    let p = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, arq)?;
+                    let p = garantir_arquivo_local(pasta_workspace, &banc.caminho, &conn, arq)?;
                     let sidecar = format!("{}{}", p.display(), cm::SUFIXO);
-                    let _ = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, &sidecar);
+                    let _ = garantir_arquivo_local(pasta_workspace, &banc.caminho, &conn, &sidecar);
                     cm::responder(&p, n(a)?, s(a, "resposta").unwrap_or(""), autor)?;
                     Ok(json!({ "ok": true }))
                 }
                 "reabrir" => {
                     let arq = s(a, "arquivo").ok_or("informe o arquivo")?;
-                    let p = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, arq)?;
+                    let p = garantir_arquivo_local(pasta_workspace, &banc.caminho, &conn, arq)?;
                     let sidecar = format!("{}{}", p.display(), cm::SUFIXO);
-                    let _ = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, &sidecar);
+                    let _ = garantir_arquivo_local(pasta_workspace, &banc.caminho, &conn, &sidecar);
                     cm::reabrir(&p, n(a)?)?;
                     Ok(json!({ "ok": true }))
                 }
@@ -1917,12 +1986,12 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
         "checklist" => {
             use atelier_core::checklist as ck;
             use std::path::{Path, PathBuf};
-            let pasta_bancada = Path::new(&banc.caminho);
+            let pasta_workspace = Path::new(&banc.caminho);
             match s(a, "acao").unwrap_or("") {
                 "formato" => Ok(json!({ "formato": ck::FORMATO })),
                 "ler" => {
                     if let Some(arq) = s(a, "arquivo") {
-                        let p = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, arq)?;
+                        let p = garantir_arquivo_local(pasta_workspace, &banc.caminho, &conn, arq)?;
                         return Ok(ck::resumo(&p, p.parent()));
                     }
                     let id = id_de(&conn, a)?;
@@ -1935,7 +2004,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 }
                 "marcar" => {
                     let arq = s(a, "arquivo").ok_or("informe o arquivo")?;
-                    let p = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, arq)?;
+                    let p = garantir_arquivo_local(pasta_workspace, &banc.caminho, &conn, arq)?;
                     let passo = s(a, "passo").ok_or("informe o passo (id)")?;
                     let feito = a.get("feito").and_then(|v| v.as_bool()).unwrap_or(true);
                     let pulado = a.get("pulado").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1943,7 +2012,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 }
                 "valor" => {
                     let arq = s(a, "arquivo").ok_or("informe o arquivo")?;
-                    let p = garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, arq)?;
+                    let p = garantir_arquivo_local(pasta_workspace, &banc.caminho, &conn, arq)?;
                     let chave = s(a, "chave").ok_or("informe a chave")?;
                     let valor = s(a, "valor").ok_or("informe o valor")?;
                     ck::valor(&p, chave, valor, autor)
@@ -1954,11 +2023,11 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
         "mapa" => {
             use atelier_core::mapa as mp;
             use std::path::{Path, PathBuf};
-            let pasta_bancada = Path::new(&banc.caminho);
+            let pasta_workspace = Path::new(&banc.caminho);
             let arquivo = || s(a, "arquivo").map(Path::new).ok_or_else(|| "informe o arquivo".to_string());
             let arquivo_local = || -> Result<PathBuf, String> {
                 let arq = s(a, "arquivo").ok_or_else(|| "informe o arquivo".to_string())?;
-                garantir_arquivo_local(pasta_bancada, &banc.caminho, &conn, arq)
+                garantir_arquivo_local(pasta_workspace, &banc.caminho, &conn, arq)
             };
             let objeto = |campo: &str| a.get(campo).filter(|v| v.is_object()).cloned().ok_or_else(|| format!("informe `{campo}` (objeto)"));
             let lista = |campo: &str| -> Result<Option<Vec<Value>>, String> {
@@ -2019,7 +2088,7 @@ fn chamar(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
                 Ok(json!({ "pasta": pasta, "so_ele": legivel(proprio), "com_os_filhos": legivel(todos), "descendentes": n, "bytes": { "so_ele": proprio, "com_os_filhos": todos } }))
             } else {
                 let n = atelier_core::disco::somar_pastas([PathBuf::from(&banc.caminho)]);
-                Ok(json!({ "bancada": banc.nome, "pasta": banc.caminho, "ocupa": legivel(n), "bytes": n }))
+                Ok(json!({ "workspace": banc.nome, "pasta": banc.caminho, "ocupa": legivel(n), "bytes": n }))
             }
         }
         "criar_visao" => {
@@ -2081,8 +2150,8 @@ fn visao_por_nome(conn: &Connection, nome: &str) -> Result<i64, String> {
 fn manual(assunto: Option<&str>) -> Value {
     const ASSUNTOS: &[(&str, &str)] = &[
         ("tela", "`tela` mexe no app aberto. abrir: codigo (documento), visao (nome), lista (temporária, não salva), \
-tipo, pasta (código do documento: árvore da pasta), arquivo (caminho absoluto), url (site), lixeira. Vindo de um terminal do \
-atelier, tudo acontece no SEU workspace (o do terminal), sem trocar o que o usuário está vendo; abrir o que já está aberto \
+tipo, pasta (código do documento: árvore da pasta), arquivo (caminho absoluto), url (site), lixeira. Bancadas: acao \"bancada\" (codigo = a do documento; sem codigo = a do workspace), \"fechar_bancada\", \"renomear_bancada\". Terminal: `raiz: true` abre na pasta raiz do workspace. Vindo de um terminal do \
+atelier, tudo acontece na SUA bancada (a do terminal), sem trocar o que o usuário está vendo; abrir o que já está aberto \
 traz para a frente e recarrega. `tela` acao \"estado\" mostra o que está aberto (painéis, janelas, ids). painel 0 = \
 esquerda, 1 = direita."),
         ("arquivos", "O atelier mostra dentro dele: HTML (com CSS, imagens e scripts relativos à pasta do arquivo), PDF, imagem, \
@@ -2094,7 +2163,7 @@ ao navegador do sistema, se ele quiser; você não abre o navegador por conta pr
 ser mostrados dentro de outro app: a aba fica em branco e o usuário usa o botão."),
         ("pastas", "Nunca crie pasta de trabalho por conta própria: `criar_pasta` (ou `criar_documento` com criar_pasta) cria \
 itens/<código>-<título>/ com insumos/ (o que entra), artefatos/ (o que sai), rascunho/ e um CLAUDE.md, ligada ao documento. \
-Registre o andamento no documento com `anotar`, não em arquivos soltos. Arquivo de fora da bancada (outro projeto, \
+Registre o andamento no documento com `anotar`, não em arquivos soltos. Arquivo de fora do workspace (outro projeto, \
 Downloads) entra com `trazer_arquivos` (id, caminhos absolutos, destino insumos|artefatos|rascunho): copia sem sobrescrever \
 e anota na linha do tempo."),
         ("checklist", "Roteiro de execução com muitos passos é um arquivo <nome>.checklist.json na pasta do documento (a tela \
@@ -2118,14 +2187,143 @@ sem repetir na conversa. `segredos` lista sem os valores. Ver e copiar segredo o
         ("comentarios", atelier_core::comentarios::COMO_FUNCIONA),
         ("relacoes", "Ligações entre documentos (pai, bloqueio...) são propriedades da espécie relacao, criadas pelo usuário. \
 Use `esquema` para ver quais existem e `relacionar` para ligar. Antes de criar documento, `buscar` para ver se já existe."),
-        ("workspace", "Cada documento tem um workspace (um painel só dele) e a bancada tem o seu. `tela` acao \"workspace\" com \
-codigo abre o do documento. O terminal de um agente vive no workspace onde foi aberto, e o que o agente pede à tela vale ali. Quando o usuário arquiva o workspace, a pasta do documento é aposentada (cold storage): vira um zip em <bancada>/aposentados/<código>-<título>.zip e sai de itens/. Para procurar algo antigo: `buscar_aposentados`. Reabrir o workspace descompacta a pasta de volta."),
+        ("bancada", "Cada documento tem uma bancada (um painel só dele, a mesa interna de abas) e o workspace tem a sua. `tela` acao \"bancada\" com \
+codigo abre a do documento. O terminal de um agente vive na bancada onde foi aberto, e o que o agente pede à tela vale ali. Quando o usuário arquiva a bancada, a pasta do documento é aposentada (cold storage): vira um zip em <workspace>/aposentados/<código>-<título>.zip e sai de itens/. Para procurar algo antigo: `buscar_aposentados`. Reabrir a bancada descompacta a pasta de volta."),
+        ("workspace", "VOCABULÁRIO (v0.8.0): Workspace é o contêiner de fora (o banco/projeto/pasta: `workspaces`, `trocar_workspace`, `criar_workspace`, links atelier://workspace/<nome>); Bancada é a mesa interna de abas de um documento ou do workspace (`tela` acao \"bancada\", \"fechar_bancada\", \"renomear_bancada\"). Os dois nomes foram invertidos em relação à v0.7.x; notas, documentos e históricos anteriores podem usar os nomes antigos (o atelier://bancada/<nome> antigo continua abrindo workspace; `tela` acao \"workspace\" é aceita como \"bancada\"). `tela` nunca troca de workspace; quem pede a troca é `trocar_workspace` e o usuário aceita na tela."),
     ];
-    match assunto.map(|a| a.trim().to_lowercase()) {
+    // plurais e nomes antigos viram o assunto certo ("workspaces" explica o vocabulário novo)
+    let assunto = assunto.map(|a| match a.trim().to_lowercase().as_str() {
+        "workspaces" => "workspace".to_string(),
+        "bancadas" => "bancada".to_string(),
+        outro => outro.to_string(),
+    });
+    match assunto {
         Some(a) if !a.is_empty() => match ASSUNTOS.iter().find(|(n, _)| *n == a || n.starts_with(a.as_str())) {
             Some((n, t)) => json!({ "assunto": n, "texto": t }),
             None => json!({ "erro": format!("assunto desconhecido: {a}"), "assuntos": ASSUNTOS.iter().map(|(n, _)| *n).collect::<Vec<_>>() }),
         },
         _ => json!({ "assuntos": ASSUNTOS.iter().map(|(n, _)| *n).collect::<Vec<_>>(), "dica": "como_funciona com assunto" }),
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    fn nomes_das_tools() -> Vec<String> {
+        ferramentas().as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+    }
+
+    fn tool(nome: &str) -> Value {
+        ferramentas().as_array().unwrap().iter().find(|t| t["name"] == nome).cloned().unwrap_or_else(|| panic!("tool {nome} ausente"))
+    }
+
+    #[test]
+    fn tools_list_publica_os_nomes_v080_e_nao_os_antigos() {
+        let n = nomes_das_tools();
+        for novo in ["workspaces", "trocar_workspace", "criar_workspace", "tela", "como_funciona"] {
+            assert!(n.iter().any(|x| x == novo), "falta {novo}");
+        }
+        for antigo in ["bancadas", "trocar_bancada", "criar_bancada"] {
+            assert!(!n.iter().any(|x| x == antigo), "{antigo} não pode ser publicada");
+        }
+    }
+
+    #[test]
+    fn tela_publica_bancada_e_raiz_sem_os_nomes_antigos() {
+        let t = tool("tela");
+        let props = &t["inputSchema"]["properties"];
+        let acoes: Vec<&str> = props["acao"]["enum"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        for a in ["bancada", "fechar_bancada", "renomear_bancada", "estado", "configuracoes"] {
+            assert!(acoes.contains(&a), "acao {a} fora do schema");
+        }
+        for a in ["workspace", "fechar_workspace", "renomear_workspace"] {
+            assert!(!acoes.contains(&a), "acao {a} (alias) não deve ser publicada");
+        }
+        assert_eq!(props["raiz"]["type"], "boolean");
+        assert!(props["raiz"]["description"].as_str().unwrap().contains("pasta raiz do workspace"));
+        assert!(props.get("bancada").is_none(), "o parâmetro bancada: true do terminal saiu do schema");
+        let d = t["description"].as_str().unwrap();
+        assert!(d.contains("workspaces") && d.contains("workspace, ") && d.contains("raiz: true"), "{d}");
+    }
+
+    #[test]
+    fn nomes_antigos_de_conteiner_dao_erro_instrutivo() {
+        for (antigo, novo) in [("bancadas", "workspaces"), ("trocar_bancada", "trocar_workspace"), ("criar_bancada", "criar_workspace")] {
+            let e = chamar(antigo, &json!({ "nome": "x" }), "Teste").expect_err("não pode executar em silêncio");
+            assert!(e.contains(novo) && e.contains("v0.8.0") && e.contains("invertidos"), "{antigo}: {e}");
+            assert!(e.contains("acao: \"bancada\"") && e.contains("estado"), "{antigo}: {e}");
+        }
+    }
+
+    #[test]
+    fn terminal_com_bancada_true_manda_usar_raiz() {
+        let e = chamar("tela", &json!({ "acao": "terminal", "bancada": true }), "Teste").expect_err("recusa");
+        assert!(e.contains("raiz: true") && e.contains("bancada"), "{e}");
+        // com `raiz` não há o que recusar (o erro, se houver, é de outra coisa: workspace/app fechado)
+        assert!(tela_v080(&json!({ "acao": "terminal", "raiz": true })).is_ok());
+        // null conta como ausente
+        assert!(tela_v080(&json!({ "acao": "terminal", "bancada": null })).is_ok());
+        // fora do terminal, `bancada` não é problema desta checagem
+        assert!(tela_v080(&json!({ "acao": "abrir", "bancada": true })).is_ok());
+    }
+
+    #[test]
+    fn tela_aceita_workspace_como_alias_de_bancada() {
+        for (entra, sai) in [("workspace", "bancada"), ("fechar_workspace", "fechar_bancada"), ("renomear_workspace", "renomear_bancada")] {
+            let r = tela_v080(&json!({ "acao": entra, "codigo": "abc1234", "nome": "N" })).unwrap();
+            assert_eq!(r["acao"], sai);
+            assert_eq!(r["codigo"], "abc1234");
+            assert_eq!(r["nome"], "N");
+        }
+        let r = tela_v080(&json!({ "acao": "bancada" })).unwrap();
+        assert_eq!(r["acao"], "bancada");
+        assert_eq!(tela_v080(&json!({ "acao": "estado" })).unwrap()["acao"], "estado");
+    }
+
+    #[test]
+    fn instrucoes_usam_o_vocabulario_v080() {
+        assert!(INSTRUCOES.contains("atelier://workspace/<nome>"));
+        assert!(INSTRUCOES.contains("atelier://bancada/<nome>") && INSTRUCOES.contains("continua abrindo workspace"));
+        assert!(INSTRUCOES.contains("Nota de vocabulário (v0.8.0): Workspace (contêiner/banco/pasta) e Bancada (mesa interna de abas/documento) foram invertidos em relação à v0.7.x; notas, documentos e históricos anteriores podem usar os nomes antigos."));
+        assert!(INSTRUCOES.contains("`trocar_workspace`") && !INSTRUCOES.contains("trocar_bancada"));
+        assert!(INSTRUCOES.contains("Os dados ficam no workspace aberto"));
+    }
+
+    #[test]
+    fn como_funciona_explica_o_vocabulario_novo() {
+        for pedido in ["workspace", "workspaces"] {
+            let m = manual(Some(pedido));
+            assert_eq!(m["assunto"], "workspace", "{pedido}");
+            assert!(m["texto"].as_str().unwrap().contains("invertidos"));
+        }
+        for pedido in ["bancada", "bancadas"] {
+            assert_eq!(manual(Some(pedido))["assunto"], "bancada", "{pedido}");
+        }
+        assert!(manual(None)["assuntos"].as_array().unwrap().iter().any(|a| a == "bancada"));
+    }
+
+    #[test]
+    fn env_workspace_tem_prioridade_e_bancada_e_so_reserva() {
+        assert_eq!(resolver_workspace_env(Some("/w/a"), None).unwrap().as_deref(), Some("/w/a"));
+        assert_eq!(resolver_workspace_env(None, Some("/w/b")).unwrap().as_deref(), Some("/w/b"), "fallback legado");
+        assert_eq!(resolver_workspace_env(Some("  /w/a "), Some("/w/a")).unwrap().as_deref(), Some("/w/a"), "iguais (após trim) não conflitam");
+        assert_eq!(resolver_workspace_env(Some("/w/a"), Some("  ")).unwrap().as_deref(), Some("/w/a"), "vazio não conta");
+        assert_eq!(resolver_workspace_env(Some(""), Some("/w/b")).unwrap().as_deref(), Some("/w/b"));
+        assert_eq!(resolver_workspace_env(None, None).unwrap(), None);
+        assert_eq!(resolver_workspace_env(Some(" "), None).unwrap(), None);
+    }
+
+    #[test]
+    fn env_workspace_e_bancada_diferentes_dao_erro_claro() {
+        let e = resolver_workspace_env(Some("/w/a"), Some("/w/b")).expect_err("conflito");
+        assert!(e.contains("ATELIER_WORKSPACE") && e.contains("ATELIER_BANCADA") && e.contains("diferentes"), "{e}");
+    }
+
+    #[test]
+    fn o_cabecalho_do_workspace_e_o_novo() {
+        let c = cabecalho_workspace("/home/x/meu workspace");
+        assert!(c.starts_with("x-atelier-workspace: ") && c.ends_with("\r\n") && !c.contains("bancada"), "{c}");
+        assert!(c.contains("%20"), "{c}");
     }
 }

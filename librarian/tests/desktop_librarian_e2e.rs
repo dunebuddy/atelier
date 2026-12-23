@@ -12,10 +12,10 @@
 //! 3. **Cenário 3 — Restore do zero (`atelier-restore/1`):**
 //!    PC-virgem (pasta vazia, sem `atelier.db`, sem `catalogo_dono.db`, chaveiro vazio) executa
 //!    `restaurar_do_librarian` com PC-A e PC-B totalmente desligados, recupera log, catálogo,
-//!    envelopes de `R_pub`, bancada, documentos, cofre e arquivos sem nenhum outro PC online.
+//!    envelopes de `R_pub`, workspace, documentos, cofre e arquivos sem nenhum outro PC online.
 //! 4. **Cenário 4 — Zero-Knowledge + achado M1 fechado:**
 //!    Varredura completa em todos os arquivos do diretório de dados do Librarian prova zero
-//!    plaintext, zero chaves de bancada/cofre/catálogo/canal no disco, e prova que os dois
+//!    plaintext, zero chaves de workspace/cofre/catálogo/canal no disco, e prova que os dois
 //!    arquivos de tamanhos distintos na mesma faixa (100 B vs 9.000 B) ocupam exatamente
 //!    `16 KiB` (`16_384` bytes) tanto no disco quanto em `chunks_cifrados.tamanho` no SQLite,
 //!    sem prefixo de comprimento real em claro fora do AEAD.
@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use atelier_core::bancada::{self, Bancada, Config};
+use atelier_core::workspace::{self, Config, Workspace};
 use atelier_core::cofre;
 use atelier_core::db;
 use atelier_core::rede::catalogo::CatalogoDono;
@@ -104,19 +104,19 @@ impl NoDesktop {
             std::fs::create_dir_all(&pasta_banc).unwrap();
             let dev = DeviceLocal::carregar_ou_criar_em(&pasta_atelier).unwrap();
             let _conn = db::abrir_conexao_sync(
-                &bancada::banco_da(&pasta_banc.to_string_lossy()),
+                &workspace::banco_da(&pasta_banc.to_string_lossy()),
                 &dev,
             )
             .unwrap();
             let cam_str = pasta_banc.to_string_lossy().to_string();
-            cfg.bancadas.push(Bancada {
+            cfg.workspaces.push(Workspace {
                 nome: nome_banc.to_string(),
                 caminho: cam_str.clone(),
             });
             cfg.ativa = Some(cam_str);
         }
         let caminho_cfg = pasta_atelier.join("config.toml");
-        bancada::salvar_em(&caminho_cfg, &cfg).unwrap();
+        workspace::salvar_em(&caminho_cfg, &cfg).unwrap();
 
         let cfg_arc = Arc::new(RwLock::new(cfg));
         let chaveiro = Arc::new(ChaveiroMemoria::novo());
@@ -148,7 +148,7 @@ impl NoDesktop {
         self.cfg
             .read()
             .unwrap()
-            .bancadas
+            .workspaces
             .iter()
             .find(|b| b.nome.eq_ignore_ascii_case(nome))
             .map(|b| b.caminho.clone())
@@ -356,7 +356,7 @@ async fn e2e_desktop_librarian_completo_offline_testemunha_restore_zk_m1() {
     let anel_a = pc_a.chaveiro.carregar_anel(&dono_id).unwrap().unwrap();
     let cam_banc_a = pc_a.caminho_bancada("trabalho");
     let dev_a = DeviceLocal::carregar_ou_criar_em(&pc_a.pasta_atelier).unwrap();
-    let conn_a = db::abrir_conexao_sync(&bancada::banco_da(&cam_banc_a), &dev_a).unwrap();
+    let conn_a = db::abrir_conexao_sync(&workspace::banco_da(&cam_banc_a), &dev_a).unwrap();
     let bancada_id: String = conn_a
         .query_row("SELECT valor FROM sync_meta WHERE chave = 'bancada_id'", [], |r| r.get(0))
         .unwrap();
@@ -401,7 +401,7 @@ async fn e2e_desktop_librarian_completo_offline_testemunha_restore_zk_m1() {
     }
     drop(conn_a);
 
-    // Grava segredo no cofre.db da bancada em PC-A.
+    // Grava segredo no cofre.db do workspace em PC-A.
     cofre::criar_com_device(
         &cam_banc_a,
         "API_PRODUCAO_KEY",
@@ -419,7 +419,7 @@ async fn e2e_desktop_librarian_completo_offline_testemunha_restore_zk_m1() {
     assert!(res_push.chunks_novos >= 4, "esperado >= 4 chunks (1 + 1 + 2): {res_push:?}");
 
     // Guarda o chunk_hash dos dois arquivos (100 B e 9.000 B) para conferir M1 no Cenário 4.
-    let (_, k_banc_bytes) = anel_a.k_bancada_vigente(&bancada_id).unwrap();
+    let (_, k_banc_bytes) = anel_a.k_workspace_vigente(&bancada_id).unwrap();
     let hash_chunk_100 = derivar_chunk_hash_librarian(
         k_banc_bytes,
         &blake3::hash(&bytes_100).to_hex(),
@@ -447,7 +447,7 @@ async fn e2e_desktop_librarian_completo_offline_testemunha_restore_zk_m1() {
     // Verifica que PC-B convergiu 100% dos documentos (itens), do cofre e dos arquivos em disco!
     let cam_banc_b = pc_b.caminho_bancada("trabalho");
     let dev_b = DeviceLocal::carregar_ou_criar_em(&pc_b.pasta_atelier).unwrap();
-    let conn_b = db::abrir_conexao_sync(&bancada::banco_da(&cam_banc_b), &dev_b).unwrap();
+    let conn_b = db::abrir_conexao_sync(&workspace::banco_da(&cam_banc_b), &dev_b).unwrap();
     let corpo_b: String = conn_b
         .query_row(
             "SELECT corpo FROM itens WHERE titulo = ?1 AND apagado_em IS NULL",
@@ -532,9 +532,9 @@ async fn e2e_desktop_librarian_completo_offline_testemunha_restore_zk_m1() {
 
     assert_eq!(res_restore.dono_id, dono_id);
     assert!(
-        res_restore.bancadas_restauradas.iter().any(|n| n.eq_ignore_ascii_case("trabalho")),
-        "bancada 'trabalho' deve estar restaurada: {:?}",
-        res_restore.bancadas_restauradas
+        res_restore.workspaces_restaurados.iter().any(|n| n.eq_ignore_ascii_case("trabalho")),
+        "workspace 'trabalho' deve estar restaurado: {:?}",
+        res_restore.workspaces_restaurados
     );
     assert!(res_restore.objetos_restaurados > 0);
     assert!(res_restore.cofres_restaurados > 0);
@@ -543,7 +543,7 @@ async fn e2e_desktop_librarian_completo_offline_testemunha_restore_zk_m1() {
     // Confere dados restaurados no disco do PC virgem: itens, cofre e arquivos byte a byte!
     let cam_banc_v = pc_virgem.caminho_bancada("trabalho");
     let dev_v = DeviceLocal::carregar_ou_criar_em(&pc_virgem.pasta_atelier).unwrap();
-    let conn_v = db::abrir_conexao_sync(&bancada::banco_da(&cam_banc_v), &dev_v).unwrap();
+    let conn_v = db::abrir_conexao_sync(&workspace::banco_da(&cam_banc_v), &dev_v).unwrap();
     let corpo_v: String = conn_v
         .query_row(
             "SELECT corpo FROM itens WHERE titulo = ?1 AND apagado_em IS NULL",
@@ -577,7 +577,7 @@ async fn e2e_desktop_librarian_completo_offline_testemunha_restore_zk_m1() {
     let dir_dono = dir_lib.path().join("donos").join(&dono_id);
     assert!(!dir_dono.join("indice.db-wal").exists(), "WAL do Librarian fechado");
 
-    // 4a. Zero-Knowledge: nenhum plaintext e nenhuma chave de bancada/cofre/catálogo/canal no NAS!
+    // 4a. Zero-Knowledge: nenhum plaintext e nenhuma chave de workspace/cofre/catálogo/canal no NAS!
     let plaintexts_proibidos: &[&[u8]] = &[
         TITULO_ITEM_OFFLINE.as_bytes(),
         CORPO_ITEM_OFFLINE.as_bytes(),
@@ -591,7 +591,7 @@ async fn e2e_desktop_librarian_completo_offline_testemunha_restore_zk_m1() {
     for k in anel_a.k_catalogo.values() {
         chaves_proibidas.push(*k);
     }
-    for mapa in anel_a.k_bancada.values() {
+    for mapa in anel_a.k_workspace.values() {
         chaves_proibidas.extend(mapa.values().copied());
     }
     for mapa in anel_a.k_cofre_sync.values() {
@@ -709,7 +709,7 @@ async fn e2e_fallback_carga_p0_par_maior_que_librarian_quando_par_offline() {
     // Cria um arquivo em PC-A, faz push ao Librarian e sincroniza P1 via Librarian.
     let cam_a = pc_a.caminho_bancada("projetos");
     let dev_a = DeviceLocal::carregar_ou_criar_em(&pc_a.pasta_atelier).unwrap();
-    let conn_a = db::abrir_conexao_sync(&bancada::banco_da(&cam_a), &dev_a).unwrap();
+    let conn_a = db::abrir_conexao_sync(&workspace::banco_da(&cam_a), &dev_a).unwrap();
     let rel_p0 = "itens/p0/manual.bin";
     let conteudo_p0 = pseudo_aleatorio(42_000, 0x4242);
     let caminho_a = PathBuf::from(&cam_a).join(rel_p0);
@@ -741,7 +741,7 @@ async fn e2e_fallback_carga_p0_par_maior_que_librarian_quando_par_offline() {
     // e verifica que `enfileirar_hidratacao_p0` + `aguardar_hidratacao_p0` baixa do Librarian via `bombear_fila_carga`!
     std::fs::remove_file(&caminho_b).unwrap();
     let dev_b = DeviceLocal::carregar_ou_criar_em(&pc_b.pasta_atelier).unwrap();
-    let conn_b = db::abrir_conexao_sync(&bancada::banco_da(&cam_b), &dev_b).unwrap();
+    let conn_b = db::abrir_conexao_sync(&workspace::banco_da(&cam_b), &dev_b).unwrap();
     let bid: String = conn_b
         .query_row("SELECT valor FROM sync_meta WHERE chave = 'bancada_id'", [], |r| r.get(0))
         .unwrap();

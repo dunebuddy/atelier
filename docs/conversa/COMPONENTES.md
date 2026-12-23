@@ -166,7 +166,7 @@ obrigatório, e-mail, número, mínimo e máximo.
 `CompositeCardBlock`, `CompositeCardItem`, `ContextCardBlock`, `ContextCardItem` (imagens da internet e cartões de
 vitrine), `RadarChart`, `RadialChart`, `MetricIndicatorWithStrikethrough` (preço riscado), `EditableTable` (tabela
 editável), e da biblioteca geral `Modal` e `Stack`. Nenhum está no manual do agente. As imagens (25) são as do
-computador, de qualquer pasta (`GET /api/imagem`: só imagem, até 30 MB); o explorador continua preso à bancada.
+computador, de qualquer pasta (`GET /api/imagem`: só imagem, até 30 MB); o explorador continua preso ao workspace.
 
 ## 5. O que falta no OpenUI e valeria ter
 

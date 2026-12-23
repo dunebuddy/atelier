@@ -20,7 +20,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use atelier_core::api::{Estado, rotas};
-use atelier_core::bancada::{self, Bancada, Config, UsoAgente};
+use atelier_core::workspace::{self, Workspace, Config, UsoAgente};
 use atelier_core::cofre::{self, OpCofre, ResultadoAplicacaoCofre};
 use atelier_core::db;
 use atelier_core::rede::catalogo::{CatalogoDono, PreferenciaGlobalSync};
@@ -173,33 +173,33 @@ impl NoTeste {
         self.gerente.enderecos_ouvintes()[0]
     }
 
-    fn caminho_bancada(&self, nome: &str) -> Option<String> {
+    fn caminho_workspace(&self, nome: &str) -> Option<String> {
         self.cfg
             .read()
             .unwrap()
-            .bancadas
+            .workspaces
             .iter()
             .find(|b| b.nome == nome)
             .map(|b| b.caminho.clone())
     }
 
-    fn abrir_banco(&self, caminho_bancada: &str) -> Connection {
+    fn abrir_banco(&self, caminho_workspace: &str) -> Connection {
         let dev = self.device();
-        db::abrir_com_device(&bancada::banco_da(caminho_bancada), &dev).unwrap()
+        db::abrir_com_device(&workspace::banco_da(caminho_workspace), &dev).unwrap()
     }
 }
 
-fn criar_bancada_com_item(
+fn criar_workspace_com_item(
     pasta_atelier: &Path,
     nome: &str,
     slug: &str,
     titulo_inicial: &str,
-) -> (Bancada, String) {
+) -> (Workspace, String) {
     let dir = pasta_atelier.join("bancadas").join(slug);
     std::fs::create_dir_all(dir.join("itens")).unwrap();
     let caminho = dir.to_string_lossy().to_string();
     let dev = DeviceLocal::carregar_ou_criar_em(pasta_atelier).unwrap();
-    let conn = db::abrir_com_device(&bancada::banco_da(&caminho), &dev).unwrap();
+    let conn = db::abrir_com_device(&workspace::banco_da(&caminho), &dev).unwrap();
     let tipo_id = db::criar_tipo(&conn, &json!({ "nome": "Nota", "icone": "📝" })).unwrap();
     db::criar_item(
         &conn,
@@ -210,7 +210,7 @@ fn criar_bancada_com_item(
         }),
     )
     .unwrap();
-    let bancada_id: String = conn
+    let workspace_id: String = conn
         .query_row(
             "SELECT valor FROM sync_meta WHERE chave = 'bancada_id'",
             [],
@@ -218,11 +218,11 @@ fn criar_bancada_com_item(
         )
         .unwrap();
     (
-        Bancada {
+        Workspace {
             nome: nome.to_string(),
             caminho,
         },
-        bancada_id,
+        workspace_id,
     )
 }
 
@@ -254,17 +254,17 @@ fn assert_zero_bytes_em_arquivo(caminho: &Path, agulha: &[u8]) {
 
 fn auditar_arquivos_disco_sem_segredo(
     pasta_atelier: &Path,
-    pasta_bancada: &Path,
+    pasta_workspace: &Path,
     agulha: &[u8],
 ) {
     let alvos = [
-        pasta_bancada.join("atelier.db"),
-        pasta_bancada.join("atelier.db-wal"),
-        pasta_bancada.join("atelier.db-shm"),
+        pasta_workspace.join("atelier.db"),
+        pasta_workspace.join("atelier.db-wal"),
+        pasta_workspace.join("atelier.db-shm"),
         pasta_atelier.join("catalogo_dono.db"),
         pasta_atelier.join("catalogo_dono.db-wal"),
-        pasta_bancada.join(cofre::ARQUIVO),
-        pasta_bancada.join(format!("{}-wal", cofre::ARQUIVO)),
+        pasta_workspace.join(cofre::ARQUIVO),
+        pasta_workspace.join(format!("{}-wal", cofre::ARQUIVO)),
     ];
     for alvo in &alvos {
         assert_zero_bytes_em_arquivo(alvo, agulha);
@@ -341,13 +341,13 @@ async fn parear_por_qr_com_aprovacao(
     servidor: &mut NoTeste,
     cliente: &NoTeste,
     papel: PapelDispositivo,
-    bancadas_autorizadas: Vec<String>,
+    workspaces_autorizados: Vec<String>,
     nome_dispositivo: &str,
     cliente_ouve_loopback: bool,
 ) -> ResultadoEntrarRede {
     let dados_qr = servidor
         .gerente
-        .iniciar_pareamento(papel, bancadas_autorizadas)
+        .iniciar_pareamento(papel, workspaces_autorizados)
         .await
         .unwrap();
     let cli_g = Arc::clone(&cliente.gerente);
@@ -458,9 +458,9 @@ async fn montar_par_conectado(
     prefixo: &str,
     os_a: Option<&str>,
     os_b: Option<&str>,
-) -> (NoTeste, NoTeste, Bancada, String, String, String) {
+) -> (NoTeste, NoTeste, Workspace, String, String, String) {
     let mut no_a = NoTeste::novo(&format!("{prefixo}-a"), os_a);
-    let (banc_a, bancada_id) = criar_bancada_com_item(
+    let (banc_a, workspace_id) = criar_workspace_com_item(
         no_a.tmp.path(),
         "Principal",
         "principal",
@@ -468,9 +468,9 @@ async fn montar_par_conectado(
     );
     {
         let mut cfg = no_a.cfg.write().unwrap();
-        cfg.bancadas.push(banc_a.clone());
+        cfg.workspaces.push(banc_a.clone());
         cfg.ativa = Some(banc_a.caminho.clone());
-        bancada::salvar_em(&no_a.tmp.path().join("config.toml"), &cfg).unwrap();
+        workspace::salvar_em(&no_a.tmp.path().join("config.toml"), &cfg).unwrap();
     }
     let no_b = NoTeste::novo(&format!("{prefixo}-b"), os_b);
 
@@ -499,16 +499,16 @@ async fn montar_par_conectado(
 
     aguardar_ate(
         Duration::from_secs(8),
-        || no_b.caminho_bancada("Principal").is_some(),
+        || no_b.caminho_workspace("Principal").is_some(),
         "bancada Principal conciliada em B",
     )
     .await;
-    let caminho_b = no_b.caminho_bancada("Principal").unwrap();
+    let caminho_b = no_b.caminho_workspace("Principal").unwrap();
 
     {
         let mut cfg_b = no_b.cfg.write().unwrap();
         cfg_b.ativa = Some(caminho_b.clone());
-        bancada::salvar_em(&no_b.tmp.path().join("config.toml"), &cfg_b).unwrap();
+        workspace::salvar_em(&no_b.tmp.path().join("config.toml"), &cfg_b).unwrap();
     }
     {
         let _conn_b = no_b.abrir_banco(&caminho_b);
@@ -528,7 +528,7 @@ async fn montar_par_conectado(
     )
     .await;
 
-    (no_a, no_b, banc_a, caminho_b, bancada_id, dono_id)
+    (no_a, no_b, banc_a, caminho_b, workspace_id, dono_id)
 }
 
 fn ler_sync_op_por_seq(conn: &Connection, seq: i64, dono_id: &str) -> SyncOp {
@@ -572,7 +572,7 @@ fn ler_sync_op_por_seq(conn: &Connection, seq: i64, dono_id: &str) -> SyncOp {
 
 #[tokio::test]
 async fn e2e_1_cofre_sync_linux_windows_bootstrap_lww_e_zero_texto_em_atelier_db() {
-    let (no_a, mut no_b, banc_a, caminho_b, _bancada_id, _dono_id) =
+    let (no_a, mut no_b, banc_a, caminho_b, _workspace_id, _dono_id) =
         montar_par_conectado("e2e1", Some("linux"), Some("windows")).await;
 
     let dev_a = no_a.device();
@@ -863,7 +863,7 @@ async fn e2e_1_cofre_sync_linux_windows_bootstrap_lww_e_zero_texto_em_atelier_db
 #[tokio::test]
 async fn e2e_2_cofre_recusa_estrita_para_companion_e_librarian() {
     let mut no_a = NoTeste::novo("e2e2-a", Some("linux"));
-    let (banc_a, bancada_id) = criar_bancada_com_item(
+    let (banc_a, workspace_id) = criar_workspace_com_item(
         no_a.tmp.path(),
         "Principal",
         "principal",
@@ -871,9 +871,9 @@ async fn e2e_2_cofre_recusa_estrita_para_companion_e_librarian() {
     );
     {
         let mut cfg = no_a.cfg.write().unwrap();
-        cfg.bancadas.push(banc_a.clone());
+        cfg.workspaces.push(banc_a.clone());
         cfg.ativa = Some(banc_a.caminho.clone());
-        bancada::salvar_em(&no_a.tmp.path().join("config.toml"), &cfg).unwrap();
+        workspace::salvar_em(&no_a.tmp.path().join("config.toml"), &cfg).unwrap();
     }
 
     let no_c = NoTeste::novo("e2e2-companion", Some("android"));
@@ -891,7 +891,7 @@ async fn e2e_2_cofre_recusa_estrita_para_companion_e_librarian() {
         &mut no_a,
         &no_c,
         PapelDispositivo::Companion,
-        vec![bancada_id.clone()],
+        vec![workspace_id.clone()],
         "Celular Companion",
         true,
     )
@@ -920,11 +920,11 @@ async fn e2e_2_cofre_recusa_estrita_para_companion_e_librarian() {
 
     aguardar_ate(
         Duration::from_secs(8),
-        || no_c.caminho_bancada("Principal").is_some(),
+        || no_c.caminho_workspace("Principal").is_some(),
         "Companion C conciliar bancada autorizada Principal",
     )
     .await;
-    let caminho_c = no_c.caminho_bancada("Principal").unwrap();
+    let caminho_c = no_c.caminho_workspace("Principal").unwrap();
 
     // A cria segredo no cofre e altera preferências globais.
     let dev_a = no_a.device();
@@ -954,7 +954,7 @@ async fn e2e_2_cofre_recusa_estrita_para_companion_e_librarian() {
         let conn_a = no_a.abrir_banco(&banc_a.caminho);
         db::criar_item(&conn_a, &json!({ "titulo": "Ping P1 Companion" })).unwrap();
     }
-    no_a.gerente.notificar_bancada_suja(&banc_a.caminho);
+    no_a.gerente.notificar_workspace_sujo(&banc_a.caminho);
     tokio::time::sleep(Duration::from_millis(1500)).await;
     {
         let conn_c = no_c.abrir_banco(&caminho_c);
@@ -1006,7 +1006,7 @@ async fn e2e_2_cofre_recusa_estrita_para_companion_e_librarian() {
         None,
         PapelDispositivo::Companion,
         &no_c.pub_x25519(&dono_id),
-        std::slice::from_ref(&bancada_id),
+        std::slice::from_ref(&workspace_id),
     )
     .unwrap();
     assert!(
@@ -1054,7 +1054,7 @@ async fn e2e_2_cofre_recusa_estrita_para_companion_e_librarian() {
     let sk_a = no_a.signing_key(&dono_id);
     let conn_cofre_a = cofre::abrir_com_device(&banc_a.caminho, &dev_a).unwrap();
     let op_a = cofre::ler_ops_cofre_desde(&conn_cofre_a, 0, 10).unwrap()[0].clone();
-    let (_, op_selada_a) = selar_op_cofre(&bancada_id, &op_a, &anel_a, &sk_a).unwrap();
+    let (_, op_selada_a) = selar_op_cofre(&workspace_id, &op_a, &anel_a, &sk_a).unwrap();
 
     for (rotulo, no_forjador, dev_id_forj, pub_forj) in [
         (
@@ -1073,7 +1073,7 @@ async fn e2e_2_cofre_recusa_estrita_para_companion_e_librarian() {
         // Camada de protocolo direta: NaoAutorizado para ler lote e abrir op.
         let err_ler = ler_lote_cofre_para_peer(
             &conn_cofre_a,
-            &bancada_id,
+            &workspace_id,
             &pub_forj,
             &dev_id_forj,
             0,
@@ -1090,7 +1090,7 @@ async fn e2e_2_cofre_recusa_estrita_para_companion_e_librarian() {
         );
 
         let err_abrir = abrir_e_validar_op_cofre(
-            &bancada_id,
+            &workspace_id,
             &pub_forj,
             &op_selada_a,
             &anel_a,
@@ -1115,7 +1115,7 @@ async fn e2e_2_cofre_recusa_estrita_para_companion_e_librarian() {
             (
                 "CofreWatermarksPedido",
                 MensagemP1::CofreWatermarksPedido {
-                    bancada_id: bancada_id.clone(),
+                    workspace_id: workspace_id.clone(),
                     meu_max_seq_local: 0,
                     meu_ultimo_hlc: String::new(),
                     poda_epoca: 0,
@@ -1126,7 +1126,7 @@ async fn e2e_2_cofre_recusa_estrita_para_companion_e_librarian() {
             (
                 "CofreOpsLote",
                 MensagemP1::CofreOpsLote {
-                    bancada_id: bancada_id.clone(),
+                    workspace_id: workspace_id.clone(),
                     chave_versao: 1,
                     seq_inicio: 1,
                     seq_fim: 1,
@@ -1137,7 +1137,7 @@ async fn e2e_2_cofre_recusa_estrita_para_companion_e_librarian() {
             (
                 "CofreAck",
                 MensagemP1::CofreAck {
-                    bancada_id: bancada_id.clone(),
+                    workspace_id: workspace_id.clone(),
                     ate_seq: 1,
                     ultimo_hlc: String::new(),
                     aplicadas: 1,
@@ -1170,7 +1170,7 @@ async fn e2e_2_cofre_recusa_estrita_para_companion_e_librarian() {
 #[tokio::test]
 async fn e2e_3_cofre_rotacao_k_cofre_sync_pos_revogacao_e_relay_multi_hop() {
     let mut no_a = NoTeste::novo("e2e3-a", Some("linux"));
-    let (banc_a, bancada_id) = criar_bancada_com_item(
+    let (banc_a, workspace_id) = criar_workspace_com_item(
         no_a.tmp.path(),
         "Principal",
         "principal",
@@ -1178,9 +1178,9 @@ async fn e2e_3_cofre_rotacao_k_cofre_sync_pos_revogacao_e_relay_multi_hop() {
     );
     {
         let mut cfg = no_a.cfg.write().unwrap();
-        cfg.bancadas.push(banc_a.clone());
+        cfg.workspaces.push(banc_a.clone());
         cfg.ativa = Some(banc_a.caminho.clone());
-        bancada::salvar_em(&no_a.tmp.path().join("config.toml"), &cfg).unwrap();
+        workspace::salvar_em(&no_a.tmp.path().join("config.toml"), &cfg).unwrap();
     }
     let no_b = NoTeste::novo("e2e3-b", Some("linux"));
     // Desabilita discador automático em C para preservar topologia estrita A <-> B <-> C
@@ -1224,7 +1224,7 @@ async fn e2e_3_cofre_rotacao_k_cofre_sync_pos_revogacao_e_relay_multi_hop() {
         .unwrap();
     aguardar_ate(
         Duration::from_secs(8),
-        || no_b.caminho_bancada("Principal").is_some(),
+        || no_b.caminho_workspace("Principal").is_some(),
         "B conciliar bancada Principal via A",
     )
     .await;
@@ -1235,13 +1235,13 @@ async fn e2e_3_cofre_rotacao_k_cofre_sync_pos_revogacao_e_relay_multi_hop() {
         .unwrap();
     aguardar_ate(
         Duration::from_secs(8),
-        || no_c.caminho_bancada("Principal").is_some(),
+        || no_c.caminho_workspace("Principal").is_some(),
         "C conciliar bancada Principal via B",
     )
     .await;
 
-    let caminho_b = no_b.caminho_bancada("Principal").unwrap();
-    let caminho_c = no_c.caminho_bancada("Principal").unwrap();
+    let caminho_b = no_b.caminho_workspace("Principal").unwrap();
+    let caminho_c = no_c.caminho_workspace("Principal").unwrap();
     let dev_a = no_a.device();
     let dev_b = no_b.device();
     let dev_c = no_c.device();
@@ -1254,21 +1254,21 @@ async fn e2e_3_cofre_rotacao_k_cofre_sync_pos_revogacao_e_relay_multi_hop() {
                 .carregar_anel(&dono_id)
                 .unwrap()
                 .unwrap()
-                .k_cofre_sync_versao(&bancada_id, 1)
+                .k_cofre_sync_versao(&workspace_id, 1)
                 .is_some();
             let b_ok = no_b
                 .chaveiro
                 .carregar_anel(&dono_id)
                 .unwrap()
                 .unwrap()
-                .k_cofre_sync_versao(&bancada_id, 1)
+                .k_cofre_sync_versao(&workspace_id, 1)
                 .is_some();
             let c_ok = no_c
                 .chaveiro
                 .carregar_anel(&dono_id)
                 .unwrap()
                 .unwrap()
-                .k_cofre_sync_versao(&bancada_id, 1)
+                .k_cofre_sync_versao(&workspace_id, 1)
                 .is_some();
             a_ok && b_ok && c_ok
         },
@@ -1350,7 +1350,7 @@ async fn e2e_3_cofre_rotacao_k_cofre_sync_pos_revogacao_e_relay_multi_hop() {
         .unwrap();
     assert_eq!(rev.device_id, dev_c.device_id);
 
-    let escopo_cofre = format!("cofre:{bancada_id}");
+    let escopo_cofre = format!("cofre:{workspace_id}");
     {
         let cat_a = CatalogoDono::abrir(&no_a.gerente.caminho_catalogo()).unwrap();
         let ident = cat_a.obter_identidade().unwrap().unwrap();
@@ -1384,7 +1384,7 @@ async fn e2e_3_cofre_rotacao_k_cofre_sync_pos_revogacao_e_relay_multi_hop() {
             let anel_b = no_b.chaveiro.carregar_anel(&dono_id).unwrap().unwrap();
             let cat_b = CatalogoDono::abrir(&no_b.gerente.caminho_catalogo()).unwrap();
             let st_b = cat_b.reconstruir_estado_atual().unwrap();
-            anel_b.k_cofre_sync_versao(&bancada_id, 2).is_some()
+            anel_b.k_cofre_sync_versao(&workspace_id, 2).is_some()
                 && st_b.revogados.contains(&no_c.pub_ed25519(&dono_id))
         },
         "B receber revogação de C e abrir K_cofre_sync_v2",
@@ -1426,19 +1426,19 @@ async fn e2e_3_cofre_rotacao_k_cofre_sync_pos_revogacao_e_relay_multi_hop() {
     let anel_a = no_a.chaveiro.carregar_anel(&dono_id).unwrap().unwrap();
     let anel_b = no_b.chaveiro.carregar_anel(&dono_id).unwrap().unwrap();
     let anel_c = no_c.chaveiro.carregar_anel(&dono_id).unwrap().unwrap();
-    assert!(anel_c.k_cofre_sync_versao(&bancada_id, 2).is_none());
+    assert!(anel_c.k_cofre_sync_versao(&workspace_id, 2).is_none());
 
     let conn_a = cofre::abrir_com_device(&banc_a.caminho, &dev_a).unwrap();
     let ops_a = cofre::ler_ops_cofre_desde(&conn_a, 0, 10).unwrap();
     let op_v2_a = ops_a.last().unwrap().clone();
     let (ver_selada, op_cifrada_v2) =
-        selar_op_cofre(&bancada_id, &op_v2_a, &anel_a, &no_a.signing_key(&dono_id)).unwrap();
+        selar_op_cofre(&workspace_id, &op_v2_a, &anel_a, &no_a.signing_key(&dono_id)).unwrap();
     assert_eq!(ver_selada, 2);
 
     let cat_c = CatalogoDono::abrir(&no_c.gerente.caminho_catalogo()).unwrap();
     let estado_c = cat_c.reconstruir_estado_atual().unwrap();
     let err_c_decifra = abrir_e_validar_op_cofre(
-        &bancada_id,
+        &workspace_id,
         &no_a.pub_ed25519(&dono_id),
         &op_cifrada_v2,
         &anel_c,
@@ -1503,10 +1503,10 @@ async fn e2e_3_cofre_rotacao_k_cofre_sync_pos_revogacao_e_relay_multi_hop() {
     };
     // Mesmo simulando posse indevida de v2 e relay por B ativo, o corte `versao_corte_para` barra!
     let (v_forj, op_forj_c) =
-        selar_op_cofre(&bancada_id, &op_pos_rev_c, &anel_b, &no_c.signing_key(&dono_id)).unwrap();
+        selar_op_cofre(&workspace_id, &op_pos_rev_c, &anel_b, &no_c.signing_key(&dono_id)).unwrap();
     assert_eq!(v_forj, 2);
     let err_corte = abrir_e_validar_op_cofre(
-        &bancada_id,
+        &workspace_id,
         &no_b.pub_ed25519(&dono_id),
         &op_forj_c,
         &anel_b,
@@ -1529,7 +1529,7 @@ async fn e2e_3_cofre_rotacao_k_cofre_sync_pos_revogacao_e_relay_multi_hop() {
 
 #[tokio::test]
 async fn e2e_4_mcp_escrita_externa_cofre_via_http_sync_notificar() {
-    let (mut no_a, mut no_b, banc_a, caminho_b, _bancada_id, _dono_id) =
+    let (mut no_a, mut no_b, banc_a, caminho_b, _workspace_id, _dono_id) =
         montar_par_conectado("e2e4", Some("linux"), Some("linux")).await;
 
     // Monta router Axum real (`api::rotas`) em A ligado ao `RedeGerente` conectado A <-> B.
@@ -1633,7 +1633,7 @@ async fn e2e_4_mcp_escrita_externa_cofre_via_http_sync_notificar() {
 
 #[tokio::test]
 async fn e2e_5_preferencias_globais_vs_locais_lock_atomico_e_broadcast_ws() {
-    let (no_a, mut no_b, _banc_a, caminho_b, _bancada_id, dono_id) =
+    let (no_a, mut no_b, _banc_a, caminho_b, _workspace_id, dono_id) =
         montar_par_conectado("e2e5", Some("linux"), Some("windows")).await;
 
     let config_b_path = no_b.tmp.path().join("config.toml");
@@ -1662,9 +1662,9 @@ async fn e2e_5_preferencias_globais_vs_locais_lock_atomico_e_broadcast_ws() {
             },
         );
         gb.local.mapeamento_cwd = mapeamento_b.clone();
-        bancada::salvar_em(&config_b_path, &gb).unwrap();
+        workspace::salvar_em(&config_b_path, &gb).unwrap();
     }
-    let caminho_banc_b_antes = no_b.cfg.read().unwrap().bancadas[0].caminho.clone();
+    let caminho_banc_b_antes = no_b.cfg.read().unwrap().workspaces[0].caminho.clone();
     assert_eq!(caminho_banc_b_antes, caminho_b);
 
     let _ = drenar_eventos_json(&mut no_b.rx_tela);
@@ -1694,7 +1694,7 @@ async fn e2e_5_preferencias_globais_vs_locais_lock_atomico_e_broadcast_ws() {
                 ..Default::default()
             },
         );
-        bancada::salvar_em(&no_a.tmp.path().join("config.toml"), &ga).unwrap();
+        workspace::salvar_em(&no_a.tmp.path().join("config.toml"), &ga).unwrap();
         ga.preferencias.clone()
     };
 
@@ -1734,7 +1734,7 @@ async fn e2e_5_preferencias_globais_vs_locais_lock_atomico_e_broadcast_ws() {
     .await;
 
     // Confirma em memória (`Estado.cfg`) E no disco (`config.toml` salvo atomicamente).
-    let cfg_b_disco = bancada::carregar_de(&config_b_path).unwrap();
+    let cfg_b_disco = workspace::carregar_de(&config_b_path).unwrap();
     let cfg_b_mem = no_b.cfg.read().unwrap().clone();
 
     for (rotulo, cfg_b) in [("Estado.cfg", &cfg_b_mem), ("config.toml", &cfg_b_disco)] {
@@ -1788,7 +1788,7 @@ async fn e2e_5_preferencias_globais_vs_locais_lock_atomico_e_broadcast_ws() {
             "{rotulo}: local.mapeamento_cwd"
         );
         assert_eq!(
-            cfg_b.bancadas[0].caminho, caminho_banc_b_antes,
+            cfg_b.workspaces[0].caminho, caminho_banc_b_antes,
             "{rotulo}: bancadas[0].caminho"
         );
     }
@@ -1885,7 +1885,7 @@ async fn e2e_5_preferencias_globais_vs_locais_lock_atomico_e_broadcast_ws() {
 #[tokio::test]
 async fn e2e_6_contratos_v051_v060_sinal_atencao_objeto_tag_e_par_sobre_librarian() {
     let no_a = NoTeste::novo("e2e6-a", Some("linux"));
-    let (banc_a, bancada_id) = criar_bancada_com_item(
+    let (banc_a, workspace_id) = criar_workspace_com_item(
         no_a.tmp.path(),
         "Principal",
         "principal",
@@ -1893,9 +1893,9 @@ async fn e2e_6_contratos_v051_v060_sinal_atencao_objeto_tag_e_par_sobre_libraria
     );
     {
         let mut cfg = no_a.cfg.write().unwrap();
-        cfg.bancadas.push(banc_a.clone());
+        cfg.workspaces.push(banc_a.clone());
         cfg.ativa = Some(banc_a.caminho.clone());
-        bancada::salvar_em(&no_a.tmp.path().join("config.toml"), &cfg).unwrap();
+        workspace::salvar_em(&no_a.tmp.path().join("config.toml"), &cfg).unwrap();
     }
     let criada = no_a
         .gerente
@@ -1911,12 +1911,12 @@ async fn e2e_6_contratos_v051_v060_sinal_atencao_objeto_tag_e_par_sobre_libraria
     let estado_a = cat_a.reconstruir_estado_atual().unwrap();
 
     let (v_banc, kb_bytes) = anel_a
-        .k_bancada
-        .get(&bancada_id)
+        .k_workspace
+        .get(&workspace_id)
         .and_then(|m| m.iter().next_back())
         .map(|(&v, &k)| (v, k))
         .unwrap();
-    let k_bancada = ChaveSimetrica::de_bytes(kb_bytes);
+    let k_workspace = ChaveSimetrica::de_bytes(kb_bytes);
 
     // === 1. `objeto_tag` determinístico e idêntico entre updates da mesma entidade ===
     // (a) Em `atelier.db`: 3 ops (criar + 2 updates) da mesma entidade têm exatamente o mesmo `objeto_tag`.
@@ -1967,10 +1967,10 @@ async fn e2e_6_contratos_v051_v060_sinal_atencao_objeto_tag_e_par_sobre_libraria
 
     let seladas_item: Vec<OpCifradaP1> = ops_mesmo_item
         .iter()
-        .map(|op| selar_op_p1(&bancada_id, op, &k_bancada, v_banc, &sk_a).unwrap())
+        .map(|op| selar_op_p1(&workspace_id, op, &k_workspace, v_banc, &sk_a).unwrap())
         .collect();
     let tag_rede_esperada = calcular_objeto_tag(
-        k_bancada.as_bytes(),
+        k_workspace.as_bytes(),
         "itens",
         &ops_mesmo_item[0].entidade_uuid,
     );
@@ -2015,12 +2015,12 @@ async fn e2e_6_contratos_v051_v060_sinal_atencao_objeto_tag_e_par_sobre_libraria
     assert_eq!(ops_cofre[0].objeto_tag, ops_cofre[2].objeto_tag);
     assert_ne!(ops_cofre[0].objeto_tag, ops_cofre[3].objeto_tag);
 
-    let (_, k_cofre_sync) = anel_a.k_cofre_sync_vigente(&bancada_id).unwrap();
+    let (_, k_cofre_sync) = anel_a.k_cofre_sync_vigente(&workspace_id).unwrap();
     let k_dedup_cofre = derivar_chave_dedup(k_cofre_sync);
     let tag_cofre_rede_esperada =
         calcular_objeto_tag(&k_dedup_cofre, "segredos", &ops_cofre[0].entidade_uuid);
     for op_c in &ops_cofre[0..3] {
-        let (_, sel_c) = selar_op_cofre(&bancada_id, op_c, &anel_a, &sk_a).unwrap();
+        let (_, sel_c) = selar_op_cofre(&workspace_id, op_c, &anel_a, &sk_a).unwrap();
         let cab_c = desserializar_cabecalho(&sel_c.envelope_cifrado).unwrap();
         assert_eq!(cab_c.compressao, Compressao::Nenhuma);
         assert_eq!(cab_c.objeto_tag, tag_cofre_rede_esperada);
@@ -2110,7 +2110,7 @@ async fn e2e_6_contratos_v051_v060_sinal_atencao_objeto_tag_e_par_sobre_libraria
 
     for (idx, (tabela, payload, esperado)) in casos_sinal.into_iter().enumerate() {
         let op = fabricar_op(500 + idx as i64, tabela, payload);
-        let selada = selar_op_p1(&bancada_id, &op, &k_bancada, v_banc, &sk_a).unwrap();
+        let selada = selar_op_p1(&workspace_id, &op, &k_workspace, v_banc, &sk_a).unwrap();
 
         let byte14 = selada.envelope_cifrado[14];
         assert_eq!(
@@ -2123,9 +2123,9 @@ async fn e2e_6_contratos_v051_v060_sinal_atencao_objeto_tag_e_par_sobre_libraria
 
         // Abre normalmente sem adulteração:
         let ok = abrir_e_validar_op_p1(
-            &bancada_id,
+            &workspace_id,
             &selada,
-            |v| (v == v_banc).then_some(&k_bancada),
+            |v| (v == v_banc).then_some(&k_workspace),
             &estado_a,
             &dono_id,
             agora as i64,
@@ -2136,9 +2136,9 @@ async fn e2e_6_contratos_v051_v060_sinal_atencao_objeto_tag_e_par_sobre_libraria
         let mut adulterada = selada.clone();
         adulterada.envelope_cifrado[14] ^= 1;
         let err_aead = abrir_e_validar_op_p1(
-            &bancada_id,
+            &workspace_id,
             &adulterada,
-            |v| (v == v_banc).then_some(&k_bancada),
+            |v| (v == v_banc).then_some(&k_workspace),
             &estado_a,
             &dono_id,
             agora as i64,
@@ -2153,7 +2153,7 @@ async fn e2e_6_contratos_v051_v060_sinal_atencao_objeto_tag_e_par_sobre_libraria
     // Valida serialização estável de `EventoSinalAtencao` / `TipoSinalAtencao` (contrato v0.5.1).
     let ev_sinal = EventoSinalAtencao {
         tipo: TipoSinalAtencao::PerguntaAgente,
-        bancada_id: Some(bancada_id.clone()),
+        workspace_id: Some(workspace_id.clone()),
         entidade_uuid: Some(ops_mesmo_item[0].entidade_uuid.clone()),
         resumo: "Agente aguardando resposta".into(),
         criado_em: db::agora(),
@@ -2248,10 +2248,10 @@ async fn e2e_6_contratos_v051_v060_sinal_atencao_objeto_tag_e_par_sobre_libraria
 
 async fn subir_servidor_http_teste(
     no: &NoTeste,
-    caminho_bancada: &str,
+    caminho_workspace: &str,
     aprovar_cofre: bool,
 ) -> (u16, tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
-    let conn = no.abrir_banco(caminho_bancada);
+    let conn = no.abrir_banco(caminho_workspace);
     let banco = Estado::com_rede_para_teste(
         conn,
         no.cfg.clone(),
@@ -2301,7 +2301,7 @@ async fn subir_servidor_http_teste(
 
 #[tokio::test]
 async fn e2e_7_cofre_uuid_cross_machine_divergencia_id_e_retrocompatibilidade() {
-    let (no_a, no_b, banc_a, caminho_b, _bancada_id, _dono_id) =
+    let (no_a, no_b, banc_a, caminho_b, _workspace_id, _dono_id) =
         montar_par_conectado("e2e7", Some("linux"), Some("windows")).await;
 
     let dev_a = no_a.device();
@@ -2481,7 +2481,7 @@ async fn e2e_7_cofre_uuid_cross_machine_divergencia_id_e_retrocompatibilidade() 
 
 #[tokio::test]
 async fn e2e_8_relay_terceiro_revogado_e_hlc_futuro_nao_derruba_par_nem_envenena_lote() {
-    let (mut no_a, no_b, _banc_a, caminho_b, bancada_id, dono_id) =
+    let (mut no_a, no_b, _banc_a, caminho_b, workspace_id, dono_id) =
         montar_par_conectado("e2e8", Some("linux"), Some("linux")).await;
     let no_c = NoTeste::novo("e2e8-c", Some("linux"));
     let no_d = NoTeste::novo("e2e8-d", Some("linux"));
@@ -2535,7 +2535,7 @@ async fn e2e_8_relay_terceiro_revogado_e_hlc_futuro_nao_derruba_par_nem_envenena
             let Ok(est_b) = cat_b.reconstruir_estado_atual() else {
                 return false;
             };
-            anel_b.k_cofre_sync_vigente(&bancada_id).is_some_and(|(v, _)| v >= 2)
+            anel_b.k_cofre_sync_vigente(&workspace_id).is_some_and(|(v, _)| v >= 2)
                 && est_b.revogados.contains(&pub_c)
         },
         "B convergir revogação de C e receber K_cofre_sync v2",
@@ -2543,7 +2543,7 @@ async fn e2e_8_relay_terceiro_revogado_e_hlc_futuro_nao_derruba_par_nem_envenena
     .await;
 
     let anel_a = no_a.chaveiro.carregar_anel(&dono_id).unwrap().unwrap();
-    let (v_cofre, _) = anel_a.k_cofre_sync_vigente(&bancada_id).unwrap();
+    let (v_cofre, _) = anel_a.k_cofre_sync_vigente(&workspace_id).unwrap();
     assert!(v_cofre >= 2);
     let agora = agora_ms();
 
@@ -2595,14 +2595,14 @@ async fn e2e_8_relay_terceiro_revogado_e_hlc_futuro_nao_derruba_par_nem_envenena
     // - Op 2: autor terceiro ativo (D) com HLC +10 min futuro -> deve ser descartada
     // - Op 3: op válida de A -> DEVE ser aplicada!
     let (_, sel_rev) = selar_op_cofre(
-        &bancada_id,
+        &workspace_id,
         &fabricar_op_cofre(1, &dev_c.device_id, "REVOGADO_NAO_ENTRA", "bad-rev", agora),
         &anel_a,
         &sk_c,
     )
     .unwrap();
     let (_, sel_fut) = selar_op_cofre(
-        &bancada_id,
+        &workspace_id,
         &fabricar_op_cofre(
             2,
             &dev_d.device_id,
@@ -2615,7 +2615,7 @@ async fn e2e_8_relay_terceiro_revogado_e_hlc_futuro_nao_derruba_par_nem_envenena
     )
     .unwrap();
     let (_, sel_ok) = selar_op_cofre(
-        &bancada_id,
+        &workspace_id,
         &fabricar_op_cofre(
             3,
             &dev_a.device_id,
@@ -2633,7 +2633,7 @@ async fn e2e_8_relay_terceiro_revogado_e_hlc_futuro_nao_derruba_par_nem_envenena
         .enviar_p1_para_par(
             &pub_b,
             &MensagemP1::CofreOpsLote {
-                bancada_id: bancada_id.clone(),
+                workspace_id: workspace_id.clone(),
                 chave_versao: v_cofre,
                 seq_inicio: 1,
                 seq_fim: 3,
@@ -2663,7 +2663,7 @@ async fn e2e_8_relay_terceiro_revogado_e_hlc_futuro_nao_derruba_par_nem_envenena
 
     // Conexão mTLS de A em B continua viva: A envia mais uma op válida logo em seguida!
     let (_, sel_pos) = selar_op_cofre(
-        &bancada_id,
+        &workspace_id,
         &fabricar_op_cofre(
             4,
             &dev_a.device_id,
@@ -2679,7 +2679,7 @@ async fn e2e_8_relay_terceiro_revogado_e_hlc_futuro_nao_derruba_par_nem_envenena
         .enviar_p1_para_par(
             &pub_b,
             &MensagemP1::CofreOpsLote {
-                bancada_id: bancada_id.clone(),
+                workspace_id: workspace_id.clone(),
                 chave_versao: v_cofre,
                 seq_inicio: 4,
                 seq_fim: 4,
@@ -2720,16 +2720,16 @@ async fn e2e_9_semeadura_automatica_preferencias_ao_criar_rede_e_zoom_local_sile
         std::fs::write(dir_temas.join("floresta.toml"), conteudo_floresta).unwrap();
     }
 
-    let (banc_a, _bancada_id) =
-        criar_bancada_com_item(no_a.tmp.path(), "Principal", "principal", "Base E2E9");
+    let (banc_a, _workspace_id) =
+        criar_workspace_com_item(no_a.tmp.path(), "Principal", "principal", "Base E2E9");
     {
         let mut cfg = no_a.cfg.write().unwrap();
-        cfg.bancadas.push(banc_a.clone());
+        cfg.workspaces.push(banc_a.clone());
         cfg.ativa = Some(banc_a.caminho.clone());
         cfg.preferencias.tema = "floresta".into();
         cfg.preferencias.idioma = "en-US".into();
         cfg.preferencias.zoom = 110;
-        bancada::salvar_em(&no_a.tmp.path().join("config.toml"), &cfg).unwrap();
+        workspace::salvar_em(&no_a.tmp.path().join("config.toml"), &cfg).unwrap();
     }
 
     // A cria a rede (sem chamar `notificar_preferencias_globais` manualmente).
@@ -2776,7 +2776,7 @@ async fn e2e_9_semeadura_automatica_preferencias_ao_criar_rede_e_zoom_local_sile
     )
     .await;
 
-    let cfg_b_disco = bancada::carregar_de(&no_b.tmp.path().join("config.toml")).unwrap();
+    let cfg_b_disco = workspace::carregar_de(&no_b.tmp.path().join("config.toml")).unwrap();
     assert_eq!(cfg_b_disco.preferencias.tema, "floresta");
     assert_eq!(cfg_b_disco.preferencias.idioma, "en-US");
 
@@ -2811,7 +2811,7 @@ async fn e2e_9_semeadura_automatica_preferencias_ao_criar_rede_e_zoom_local_sile
 
 #[tokio::test]
 async fn e2e_10_preferencias_invalidas_rejeitadas_e_zero_nome_segredo_em_atelier_db() {
-    let (no_a, no_b, banc_a, _caminho_b, _bancada_id, _dono_id) =
+    let (no_a, no_b, banc_a, _caminho_b, _workspace_id, _dono_id) =
         montar_par_conectado("e2e10", Some("linux"), Some("linux")).await;
 
     // 1. Injeta no catálogo de A preferências remotas inválidas (tema inexistente, auto_salvar
@@ -2857,7 +2857,7 @@ async fn e2e_10_preferencias_invalidas_rejeitadas_e_zero_nome_segredo_em_atelier
     .await;
 
     let cfg_b_mem = no_b.cfg.read().unwrap().clone();
-    let cfg_b_disco = bancada::carregar_de(&no_b.tmp.path().join("config.toml")).unwrap();
+    let cfg_b_disco = workspace::carregar_de(&no_b.tmp.path().join("config.toml")).unwrap();
     for (rotulo, c) in [("Estado.cfg", &cfg_b_mem), ("config.toml", &cfg_b_disco)] {
         assert_eq!(c.preferencias.idioma, "es-ES", "{rotulo}: idioma válido");
         assert_ne!(

@@ -31,18 +31,18 @@ use tokio_rustls::client::TlsStream as ClientTlsStream;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::bancada::{self, Config, ConfigRede};
+use crate::workspace::{self, Config, ConfigRede, slug_pasta};
 use crate::sync::arquivos as sync_arquivos;
 use crate::sync::identidade::{DeviceLocal, agora_ms, os_normalizado};
 
 use super::carga::{
     FilaCarga, ItemFilaCarga, PrioridadeCarga, TIMEOUT_CHUNK_EM_VOO, TransferenciaAtivaUi,
     carregar_ou_inicializar_staging, finalizar_arquivo_staging_com_modo_e_supressao,
-    gravar_chunk_staging, limpar_staging_arquivo, limpar_staging_bancada,
-    limpar_staging_orfao_bancada,
+    gravar_chunk_staging, limpar_staging_arquivo, limpar_staging_workspace,
+    limpar_staging_orfao_workspace,
 };
 use super::catalogo::{
-    BancadaCatalogo, CatalogoDono, ConflitoBancadaRegistro, IdentidadeRede, PreferenciaGlobalSync,
+    WorkspaceCatalogo, CatalogoDono, ConflitoWorkspaceRegistro, IdentidadeRede, PreferenciaGlobalSync,
 };
 use super::chaveiro::{
     AVISO_CHAVEIRO_TRANCADO, AnelChavesRede, ChaveiroNativo, CofreChavesRede, chaveiro_trancado,
@@ -77,7 +77,7 @@ use super::rpc::{
 };
 use super::semente::{CodigoRecuperacao, SementeOffline, dono_id_de_pub};
 use super::sync_catalogo::{
-    aplicar_payload_catalogo_sync, conciliar_bancadas_com_config, escolher_chave_catalogo_envio,
+    aplicar_payload_catalogo_sync, conciliar_workspaces_com_config, escolher_chave_catalogo_envio,
     montar_payload_catalogo_sync, preparar_chaves_payload_catalogo_sync, validar_envelope_canal,
 };
 use super::sync_chat::{self, AmbienteRpcChat, CtxChat, EstadoSyncChatRuntime, LoteChat, PedidoChatChamar};
@@ -86,13 +86,13 @@ use super::sync_cofre::{
     validar_lote_cofre_em_memoria,
 };
 use super::sync_p1::{
-    aplicar_lote_remoto_com_supressao, caminho_relativo_na_bancada, contar_conflitos_texto_bancada,
-    contar_pendencias_bancada, ler_estado_watermark, ler_lote_para_peer, ler_ultimo_seq_recebido,
+    aplicar_lote_remoto_com_supressao, caminho_relativo_no_workspace, contar_conflitos_texto_workspace,
+    contar_pendencias_workspace, ler_estado_watermark, ler_lote_para_peer, ler_ultimo_seq_recebido,
     max_seq_para_peer, registrar_ack_enviado, semear_sync_ops_iniciais,
     verificar_e_atualizar_encarnacao_peer,
 };
 use super::watcher::{
-    BancadaVigiada, ControleWatcher, DEBOUNCE_WATCHER_PADRAO, MapaSupressaoEco, WatcherBancadas,
+    WorkspaceVigiada, ControleWatcher, DEBOUNCE_WATCHER_PADRAO, MapaSupressaoEco, WatcherWorkspaces,
 };
 use super::tipos::{
     AssinaturaAtestado, AtestadoVigencia, CanalTransporte, EnvelopeChave, ErroRede,
@@ -166,7 +166,8 @@ pub struct EstadoRedeUi {
     pub dispositivos: Vec<DispositivoUi>,
     pub pareamento: PareamentoEstadoUi,
     pub pendencias_sync: u64,
-    pub conflitos_bancada: Vec<ConflitoBancada>,
+    #[serde(rename = "conflitos_bancada")]
+    pub conflitos_workspace: Vec<ConflitoWorkspace>,
     pub p1_em_dia: bool,
     pub conflitos_texto: u64,
     #[serde(default)]
@@ -188,7 +189,8 @@ pub struct EstadoRedeUi {
     #[serde(default)]
     pub transferencias_ativas: Vec<TransferenciaAtivaUi>,
     #[serde(default)]
-    pub bancadas_rede: Vec<BancadaRedeUi>,
+    #[serde(rename = "bancadas_rede")]
+    pub workspaces_rede: Vec<WorkspaceRedeUi>,
     /// `true` quando listeners/descoberta realmente subiram (diferente de `estado == "ativa"`).
     #[serde(default)]
     pub runtime_ativo: bool,
@@ -199,8 +201,9 @@ pub struct EstadoRedeUi {
 
 /// Visão unificada de uma bancada na Rede Pessoal para o Selective Sync por máquina.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct BancadaRedeUi {
-    pub bancada_id: String,
+pub struct WorkspaceRedeUi {
+    #[serde(rename = "bancada_id")]
+    pub workspace_id: String,
     pub nome: String,
     pub na_rede: bool,
     pub presente_local: bool,
@@ -209,7 +212,8 @@ pub struct BancadaRedeUi {
     pub tem_conflito: bool,
     pub oculta_local: bool,
     pub outros_pares_ativos: usize,
-    pub outros_pares_com_bancada: usize,
+    #[serde(rename = "outros_pares_com_bancada")]
+    pub outros_pares_com_workspace: usize,
     pub em_dispositivos: Vec<String>,
 }
 
@@ -219,7 +223,8 @@ pub struct BancadaRedeUi {
 pub enum EstadoHidratacao {
     JaLocal,
     EmAndamento {
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         arquivo_uuid: String,
         tamanho_bytes: u64,
         bytes_baixados: u64,
@@ -272,8 +277,10 @@ pub struct ResultadoAssumir {
 /// Resultado de `POST /api/rede/handoff/resolver` (zero geometria/monitor/zoom).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct HandoffResolvidoUi {
-    pub bancada_caminho: String,
-    pub bancada_nome: String,
+    #[serde(rename = "bancada_caminho")]
+    pub workspace_caminho: String,
+    #[serde(rename = "bancada_nome")]
+    pub workspace_nome: String,
     pub item_id: Option<i64>,
     pub conversa_id: Option<i64>,
 }
@@ -292,7 +299,8 @@ pub struct DispositivoUi {
     /// `bancada_id` canônicos (UUID) que este `Companion` ativo está autorizado a ver (derivados dos
     /// envelopes `K_bancada` vigentes no log). Vazio para qualquer outro papel/estado.
     #[serde(default)]
-    pub bancadas_autorizadas: Vec<String>,
+    #[serde(rename = "bancadas_autorizadas")]
+    pub workspaces_autorizados: Vec<String>,
     /// Só para `Companion` ativo: o celular está restrito a somente leitura (não envia texto nem aprova
     /// permissões). `false` = escrita e permissões liberadas, o padrão nas bancadas autorizadas.
     #[serde(default)]
@@ -332,8 +340,9 @@ pub struct PareamentoEstadoUi {
 
 /// Conflito detectado no 1º pareamento entre uma bancada da rede e uma bancada local com mesmo nome.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct ConflitoBancada {
-    pub bancada_id: String,
+pub struct ConflitoWorkspace {
+    #[serde(rename = "bancada_id")]
+    pub workspace_id: String,
     pub nome_rede: String,
     pub nome_local: String,
     pub caminho_local: String,
@@ -373,7 +382,8 @@ pub struct DadosPareamentoUi {
     pub expira_em: i64,
     pub tentativas_restantes: u8,
     pub papel_autorizado: PapelDispositivo,
-    pub bancadas_autorizadas: Vec<String>,
+    #[serde(rename = "bancadas_autorizadas")]
+    pub workspaces_autorizados: Vec<String>,
 }
 
 /// Requisição para entrar em uma Rede Pessoal existente (via QR Code ou código curto PAKE).
@@ -401,7 +411,8 @@ pub struct ResultadoEntradaConcluida {
     pub nick: String,
     pub tag: String,
     pub device_id: String,
-    pub conflitos_bancada: Vec<ConflitoBancada>,
+    #[serde(rename = "conflitos_bancada")]
+    pub conflitos_workspace: Vec<ConflitoWorkspace>,
     #[serde(default)]
     pub aviso: Option<String>,
 }
@@ -420,7 +431,8 @@ pub enum ResultadoEntrarRede {
         nick: String,
         tag: String,
         device_id: String,
-        conflitos_bancada: Vec<ConflitoBancada>,
+        #[serde(rename = "conflitos_bancada")]
+        conflitos_workspace: Vec<ConflitoWorkspace>,
         #[serde(default)]
         aviso: Option<String>,
     },
@@ -437,9 +449,11 @@ pub struct ResultadoConfirmarSas {
 /// Resultado da resolução explícita de conflito de bancada pós-pareamento.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ResultadoResolverConflito {
-    pub bancada_id: String,
+    #[serde(rename = "bancada_id")]
+    pub workspace_id: String,
     pub escolha: String,
-    pub nome_bancada: String,
+    #[serde(rename = "nome_bancada")]
+    pub nome_workspace: String,
     pub caminho_rede: String,
     pub caminho_arquivado: Option<String>,
 }
@@ -447,8 +461,10 @@ pub struct ResultadoResolverConflito {
 /// Lista somente dos nomes de segredos do cofre local de uma bancada (nunca valores).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct SegredosParaTrocar {
-    pub bancada: String,
-    pub bancada_id: Option<String>,
+    #[serde(rename = "bancada")]
+    pub workspace: String,
+    #[serde(rename = "bancada_id")]
+    pub workspace_id: Option<String>,
     pub nomes: Vec<String>,
 }
 
@@ -484,11 +500,11 @@ pub enum QuadroUrgente {
 }
 
 enum SinalSyncLocal {
-    Bancada {
+    Workspace {
         alvo: String,
         excluir_par: Option<[u8; 32]>,
     },
-    WatermarksBancada(String),
+    WatermarksWorkspace(String),
     Catalogo {
         publicar_novas: bool,
         excluir_par: Option<[u8; 32]>,
@@ -518,7 +534,8 @@ pub struct InfoConexaoPar {
 struct PayloadExtraBoasVindas {
     identidade: IdentidadeRede,
     log_eventos: Vec<EventoLogDispositivos>,
-    bancadas: Vec<BancadaCatalogo>,
+    #[serde(rename = "bancadas")]
+    workspaces: Vec<WorkspaceCatalogo>,
     #[serde(default)]
     atestados: Vec<AtestadoVigencia>,
 }
@@ -663,7 +680,7 @@ impl ValidadorConexao for ValidadorCatalogo {
 // ---------- Estruturas internas do runtime de rede ----------
 
 struct ContextoMandatarioConversa {
-    bancada_id: String,
+    workspace_id: String,
     conversa_uuid: String,
     raiz_id: i64,
     linha: crate::conversa::banco::Linha,
@@ -675,7 +692,7 @@ struct ContextoMandatarioConversa {
     mandatario_nome: Option<String>,
     mandatario_online: bool,
     eh_local: bool,
-    inbox_bancada: u64,
+    inbox_workspace: u64,
 }
 
 fn cwd_efetivo_ou_origem(
@@ -753,7 +770,7 @@ struct EntradaPersistida {
     servidor_pub: Option<[u8; 32]>,
     estado_conf: EstadoConfianca,
     enderecos_pares: Vec<String>,
-    conflitos: Vec<ConflitoBancada>,
+    conflitos: Vec<ConflitoWorkspace>,
 }
 
 /// TTL máximo (15 minutos) para exibição do último Handoff de tela recebido.
@@ -778,7 +795,7 @@ struct RuntimeAtivo {
     tarefa_renovacao: Option<JoinHandle<()>>,
     tarefa_sync_push: Option<JoinHandle<()>>,
     tarefa_carga_bombeamento: Option<JoinHandle<()>>,
-    watcher: Option<WatcherBancadas>,
+    watcher: Option<WatcherWorkspaces>,
     assinaturas_rpc: MapaAssinaturasRpc,
 }
 
@@ -809,8 +826,8 @@ pub(super) struct CacheSegurancaCarga {
     pub(super) estado_confianca: EstadoConfianca,
     pub(super) anel: AnelChavesRede,
     pub(super) suspensos: HashSet<[u8; 32]>,
-    pub(super) bancadas_autorizadas: HashMap<[u8; 32], HashSet<String>>,
-    pub(super) versoes_bancada: HashMap<String, u32>,
+    pub(super) workspaces_autorizados: HashMap<[u8; 32], HashSet<String>>,
+    pub(super) versoes_workspace: HashMap<String, u32>,
 }
 
 /// Gerenciador principal da Rede Pessoal do Atelier.
@@ -859,7 +876,7 @@ pub struct RedeGerente {
     watermarks_pedidos_em_aberto: Mutex<HashSet<([u8; 32], String)>>,
     cofre_seq_em_voo: Mutex<HashMap<([u8; 32], String), i64>>,
     cofre_watermarks_pedidos_em_aberto: Mutex<HashSet<([u8; 32], String)>>,
-    bancadas_por_par: Mutex<HashMap<[u8; 32], Vec<String>>>,
+    workspaces_por_par: Mutex<HashMap<[u8; 32], Vec<String>>>,
     /// ALTO 1.3: pares que anunciaram `suporta_sync_chat = true` no último `CatalogoSync`
     /// (pares v0.5.3 nunca entram). Limpo na desconexão do par.
     pares_com_sync_chat: Mutex<HashSet<[u8; 32]>>,
@@ -970,7 +987,7 @@ impl RedeGerente {
             watermarks_pedidos_em_aberto: Mutex::new(HashSet::new()),
             cofre_seq_em_voo: Mutex::new(HashMap::new()),
             cofre_watermarks_pedidos_em_aberto: Mutex::new(HashSet::new()),
-            bancadas_por_par: Mutex::new(HashMap::new()),
+            workspaces_por_par: Mutex::new(HashMap::new()),
             pares_com_sync_chat: Mutex::new(HashSet::new()),
             sync_chat: Mutex::new(EstadoSyncChatRuntime::novo()),
             barreira_canais: Mutex::new(()),
@@ -1075,12 +1092,12 @@ impl RedeGerente {
     }
 
     /// Consulta `(bytes_baixados, progresso_pct, par_online)` atuais de um arquivo na fila de carga.
-    pub fn progresso_hidratacao(&self, bancada_id: &str, arquivo_uuid: &str) -> (u64, u8, bool) {
+    pub fn progresso_hidratacao(&self, workspace_id: &str, arquivo_uuid: &str) -> (u64, u8, bool) {
         let (bytes_baixados, progresso_pct) = self
             .fila_carga
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .progresso_tarefa(bancada_id, arquivo_uuid)
+            .progresso_tarefa(workspace_id, arquivo_uuid)
             .map(|(b, _, p)| (b, p))
             .unwrap_or((0, 0));
         (bytes_baixados, progresso_pct, self.tem_par_online_para_carga())
@@ -1091,42 +1108,42 @@ impl RedeGerente {
     /// - Se estiver em `bancadas_ocultas`: sempre `false`.
     /// - Se `bancadas_sincronizadas` for `None`: modo legado/compatibilidade (`true`).
     /// - Se `bancadas_sincronizadas` for `Some(ids)`: `true` somente se `bancada_id` constar em `ids`.
-    pub fn bancada_habilitada_localmente(&self, bancada_id: &str) -> bool {
+    pub fn workspace_habilitado_localmente(&self, workspace_id: &str) -> bool {
         let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-        bancada_habilitada_em_config(&cfg.preferencias.rede, bancada_id)
+        workspace_habilitado_em_config(&cfg.preferencias.rede, workspace_id)
     }
 
-    fn listar_bancadas_para_watcher(&self) -> Vec<BancadaVigiada> {
-        let (bancadas_cfg, cfg_rede) = {
+    fn listar_workspaces_para_watcher(&self) -> Vec<WorkspaceVigiada> {
+        let (workspaces_cfg, cfg_rede) = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-            (cfg.bancadas.clone(), cfg.preferencias.rede.clone())
+            (cfg.workspaces.clone(), cfg.preferencias.rede.clone())
         };
-        bancadas_cfg
+        workspaces_cfg
             .into_iter()
             .filter_map(|b| {
-                if eh_bancada_somente_local(&b.caminho) {
+                if eh_workspace_somente_local(&b.caminho) {
                     return None;
                 }
-                let bid = ler_bancada_id_existente(&b.caminho)?;
-                if !bancada_habilitada_em_config(&cfg_rede, &bid) {
+                let bid = ler_workspace_id_existente(&b.caminho)?;
+                if !workspace_habilitado_em_config(&cfg_rede, &bid) {
                     return None;
                 }
-                Some(BancadaVigiada {
-                    bancada_id: bid,
+                Some(WorkspaceVigiada {
+                    workspace_id: bid,
                     pasta: PathBuf::from(b.caminho),
                 })
             })
             .collect()
     }
 
-    fn sincronizar_bancadas_watcher(&self) {
+    fn sincronizar_workspaces_watcher(&self) {
         let ctrl = self
             .watcher_controle
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if let Some(c) = ctrl {
-            c.atualizar_bancadas(self.listar_bancadas_para_watcher());
+            c.atualizar_workspaces(self.listar_workspaces_para_watcher());
         }
     }
 
@@ -1253,7 +1270,7 @@ impl RedeGerente {
     fn ativa_mudou(antes: &Option<String>, depois: &Option<String>) -> bool {
         match (antes, depois) {
             (None, None) => false,
-            (Some(a), Some(b)) => !bancada::mesmo_caminho(a, b),
+            (Some(a), Some(b)) => !workspace::mesmo_caminho(a, b),
             _ => true,
         }
     }
@@ -1370,26 +1387,26 @@ impl RedeGerente {
                 .map(|(pk, _, _)| pk)
                 .collect();
 
-            let mut bancadas_autorizadas = HashMap::new();
+            let mut workspaces_autorizados = HashMap::new();
             for (&pk, reg) in &estado_confianca.dispositivos {
                 // Companion v0.6.0: fora do conjunto da carga (`chunk_pedido` genérico bloqueado nos dois sentidos).
                 if reg.status == EstadoDispositivo::Ativo
                     && reg.papel != PapelDispositivo::Companion
                     && !suspensos.contains(&pk)
                     && !estado_confianca.revogados.contains(&pk)
-                    && let Ok(lista) = bancadas_autorizadas_para_par(&cat, &estado_confianca, reg)
+                    && let Ok(lista) = workspaces_autorizados_para_par(&cat, &estado_confianca, reg)
                 {
                     let conjunto: HashSet<String> = lista.into_iter().collect();
                     if !conjunto.is_empty() {
-                        bancadas_autorizadas.insert(pk, conjunto);
+                        workspaces_autorizados.insert(pk, conjunto);
                     }
                 }
             }
 
-            let mut versoes_bancada = HashMap::new();
-            for (bid, mapa_v) in &anel.k_bancada {
+            let mut versoes_workspace = HashMap::new();
+            for (bid, mapa_v) in &anel.k_workspace {
                 if let Some((&v, _)) = mapa_v.iter().next_back() {
-                    versoes_bancada.insert(bid.clone(), v);
+                    versoes_workspace.insert(bid.clone(), v);
                 }
             }
 
@@ -1397,8 +1414,8 @@ impl RedeGerente {
                 estado_confianca,
                 anel,
                 suspensos,
-                bancadas_autorizadas,
-                versoes_bancada,
+                workspaces_autorizados,
+                versoes_workspace,
             });
             apos_leitura();
 
@@ -1897,15 +1914,15 @@ impl RedeGerente {
             .unwrap_or_default()
     }
 
-    fn resolver_bancada_id_de_alvo(&self, alvo: &str) -> Option<String> {
+    fn resolver_workspace_id_de_alvo(&self, alvo: &str) -> Option<String> {
         let a = alvo.trim();
         if a.is_empty() {
             return None;
         }
-        if let Some((bid, _, _)) = self.resolver_bancada_por_chave_ou_id(a) {
+        if let Some((bid, _, _)) = self.resolver_workspace_por_chave_ou_id(a) {
             return Some(bid);
         }
-        if let Some(bid) = ler_bancada_id_existente(a) {
+        if let Some(bid) = ler_workspace_id_existente(a) {
             return Some(bid);
         }
         if !a.contains('/') && !a.contains('\\') {
@@ -1917,46 +1934,46 @@ impl RedeGerente {
     /// Sinaliza que uma bancada (por caminho ou `bancada_id`) recebeu mutação local e deve
     /// disparar push P1 coalescido (debounce ~60 ms) para os pares online. No-op se desligada/pausada
     /// ou desabilitada no Selective Sync desta máquina.
-    pub fn notificar_bancada_suja(&self, caminho_ou_bancada_id: &str) {
-        let alvo = caminho_ou_bancada_id.trim();
+    pub fn notificar_workspace_sujo(&self, caminho_ou_workspace_id: &str) {
+        let alvo = caminho_ou_workspace_id.trim();
         if alvo.is_empty() {
             return;
         }
-        if let Some(bid) = self.resolver_bancada_id_de_alvo(alvo)
-            && !self.bancada_habilitada_localmente(&bid)
+        if let Some(bid) = self.resolver_workspace_id_de_alvo(alvo)
+            && !self.workspace_habilitado_localmente(&bid)
         {
             return;
         }
         let guard = self.sujas_tx.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tx) = guard.as_ref() {
-            let _ = tx.send(SinalSyncLocal::Bancada {
+            let _ = tx.send(SinalSyncLocal::Workspace {
                 alvo: alvo.to_string(),
                 excluir_par: None,
             });
         }
     }
 
-    fn notificar_bancada_para_relay(&self, bancada_id: &str, excluir_par: [u8; 32]) {
-        if !self.bancada_habilitada_localmente(bancada_id) {
+    fn notificar_workspace_para_relay(&self, workspace_id: &str, excluir_par: [u8; 32]) {
+        if !self.workspace_habilitado_localmente(workspace_id) {
             return;
         }
         let guard = self.sujas_tx.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tx) = guard.as_ref() {
-            let _ = tx.send(SinalSyncLocal::Bancada {
-                alvo: bancada_id.to_string(),
+            let _ = tx.send(SinalSyncLocal::Workspace {
+                alvo: workspace_id.to_string(),
                 excluir_par: Some(excluir_par),
             });
         }
     }
 
-    fn notificar_watermarks_bancada(&self, bancada_id: &str) {
-        let bid = bancada_id.trim();
-        if bid.is_empty() || !self.bancada_habilitada_localmente(bid) {
+    fn notificar_watermarks_workspace(&self, workspace_id: &str) {
+        let bid = workspace_id.trim();
+        if bid.is_empty() || !self.workspace_habilitado_localmente(bid) {
             return;
         }
         let guard = self.sujas_tx.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tx) = guard.as_ref() {
-            let _ = tx.send(SinalSyncLocal::WatermarksBancada(bid.to_string()));
+            let _ = tx.send(SinalSyncLocal::WatermarksWorkspace(bid.to_string()));
         }
     }
 
@@ -1977,13 +1994,13 @@ impl RedeGerente {
     /// - Quando `bancadas_sincronizadas.is_some()` (modo seletivo ativo), a bancada recém-criada
     ///   nasce **estritamente local/privada** até o usuário publicá-la explicitamente na rede.
     /// - Quando `bancadas_sincronizadas.is_none()` (modo legado/testes), mantém auto-publicação.
-    pub fn notificar_bancada_criada_na_rede(&self, caminho: &str) {
+    pub fn notificar_workspace_criado_na_rede(&self, caminho: &str) {
         let modo_seletivo = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-            cfg.preferencias.rede.bancadas_sincronizadas.is_some()
+            cfg.preferencias.rede.workspaces_sincronizados.is_some()
         };
         if modo_seletivo {
-            self.marcar_bancada_local_existente(caminho);
+            self.marcar_workspace_local_existente(caminho);
             self.emitir_tela(json!({
                 "acao": "rede",
                 "evento": "estado_mudou",
@@ -1991,15 +2008,15 @@ impl RedeGerente {
             return;
         }
         if let Ok(dev) = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier) {
-            let _ = marcar_bancada_somente_local(caminho, &dev, false);
+            let _ = marcar_workspace_somente_local(caminho, &dev, false);
         }
-        self.sincronizar_bancadas_watcher();
+        self.sincronizar_workspaces_watcher();
         self.notificar_catalogo_mudou();
     }
 
     /// M8: Sinaliza apenas atualização/renomeação de bancadas já presentes no catálogo,
     /// sem publicar bancadas locais fora do catálogo.
-    pub fn notificar_renomeacao_bancada(&self) {
+    pub fn notificar_renomeacao_workspace(&self) {
         self.notificar_catalogo_broadcast(None);
     }
 
@@ -2015,9 +2032,9 @@ impl RedeGerente {
 
     /// M8: Marca uma bancada local pré-existente (ex.: pasta antiga adicionada ao app) como
     /// estritamente local até ação explícita do usuário.
-    pub fn marcar_bancada_local_existente(&self, caminho: &str) {
+    pub fn marcar_workspace_local_existente(&self, caminho: &str) {
         if let Ok(dev) = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier) {
-            let _ = marcar_bancada_somente_local(caminho, &dev, true);
+            let _ = marcar_workspace_somente_local(caminho, &dev, true);
         }
     }
 
@@ -2067,7 +2084,7 @@ impl RedeGerente {
     ///
     /// Campos locais (`zoom`, `janela`, `captura`, `backup`, `lixeira`, `telemetria`, `rede`,
     /// `agentes`) jamais entram na serialização.
-    pub fn notificar_preferencias_globais(&self, prefs: &bancada::Preferencias) -> ResRede<usize> {
+    pub fn notificar_preferencias_globais(&self, prefs: &workspace::Preferencias) -> ResRede<usize> {
         let caminho_cat = self.caminho_catalogo();
         if !caminho_cat.exists() {
             return Ok(0);
@@ -2095,13 +2112,13 @@ impl RedeGerente {
     /// Sinaliza que `<bancada>/cofre.db` recebeu mutação local e deve disparar sync imediato
     /// (coalescido) com os pares `Par` autorizados online. No-op se desligada/pausada ou
     /// desabilitada no Selective Sync desta máquina.
-    pub fn notificar_cofre_sujo(&self, pasta_bancada: &Path) {
-        let alvo = pasta_bancada.to_string_lossy().trim().to_string();
+    pub fn notificar_cofre_sujo(&self, pasta_workspace: &Path) {
+        let alvo = pasta_workspace.to_string_lossy().trim().to_string();
         if alvo.is_empty() {
             return;
         }
-        if let Some(bid) = self.resolver_bancada_id_de_alvo(&alvo)
-            && !self.bancada_habilitada_localmente(&bid)
+        if let Some(bid) = self.resolver_workspace_id_de_alvo(&alvo)
+            && !self.workspace_habilitado_localmente(&bid)
         {
             return;
         }
@@ -2114,9 +2131,9 @@ impl RedeGerente {
         }
     }
 
-    fn notificar_cofre_para_relay(&self, bancada_id: &str, excluir_par: [u8; 32]) {
-        let bid = bancada_id.trim();
-        if bid.is_empty() || !self.bancada_habilitada_localmente(bid) {
+    fn notificar_cofre_para_relay(&self, workspace_id: &str, excluir_par: [u8; 32]) {
+        let bid = workspace_id.trim();
+        if bid.is_empty() || !self.workspace_habilitado_localmente(bid) {
             return;
         }
         let guard = self.sujas_tx.lock().unwrap_or_else(|e| e.into_inner());
@@ -2157,9 +2174,9 @@ impl RedeGerente {
     /// Consulta o estado consolidado da Rede Pessoal para a UI sem criar arquivos no disco
     /// e sem expor segredos de pareamento (`codigo_curto`, `qr_svg`, `qr_payload`).
     pub fn estado_atual(&self) -> ResRede<EstadoRedeUi> {
-        let (cfg_rede, bancadas_cfg) = {
+        let (cfg_rede, workspaces_cfg) = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-            (cfg.preferencias.rede.clone(), cfg.bancadas.clone())
+            (cfg.preferencias.rede.clone(), cfg.workspaces.clone())
         };
 
         let (chaveiro_ok, chaveiro_erro) = self.diagnosticar_chaveiro_leve();
@@ -2185,7 +2202,7 @@ impl RedeGerente {
             .as_ref()
             .and_then(|c| c.reconstruir_estado_atual().ok());
 
-        let (dono_id, nick, tag, dispositivos, sinal_atencao, motivo_atencao, conflitos_bancada) =
+        let (dono_id, nick, tag, dispositivos, sinal_atencao, motivo_atencao, conflitos_workspace) =
             self.ler_resumo_catalogo(cat_opt.as_ref(), estado_conf_opt.as_ref())?;
 
         let porta = self
@@ -2195,8 +2212,8 @@ impl RedeGerente {
             .unwrap_or(cfg_rede.porta);
 
         let pareamento = self.snapshot_pareamento();
-        let (pendencias_sync, conflitos_texto, inbox_total) = self.calcular_metricas_bancadas(
-            &bancadas_cfg,
+        let (pendencias_sync, conflitos_texto, inbox_total) = self.calcular_metricas_workspaces(
+            &workspaces_cfg,
             &cfg_rede,
             device_id.as_deref(),
             cat_opt.as_ref(),
@@ -2206,19 +2223,19 @@ impl RedeGerente {
         let pendencias_sync = pendencias_sync.saturating_add(self.pendencias_chat());
         let p1_em_dia = self.calcular_p1_em_dia(
             &cfg_rede,
-            &bancadas_cfg,
+            &workspaces_cfg,
             inbox_total,
             cat_opt.as_ref(),
             estado_conf_opt.as_ref(),
         );
-        let bancadas_rede = self.montar_bancadas_rede_ui(
+        let workspaces_rede = self.montar_workspaces_rede_ui(
             &cfg_rede,
-            &bancadas_cfg,
+            &workspaces_cfg,
             device_id.as_deref(),
             device_nome.as_deref(),
             cat_opt.as_ref(),
             estado_conf_opt.as_ref(),
-            &conflitos_bancada,
+            &conflitos_workspace,
         );
         let snap_carga = self
             .fila_carga
@@ -2245,7 +2262,7 @@ impl RedeGerente {
             dispositivos,
             pareamento,
             pendencias_sync,
-            conflitos_bancada,
+            conflitos_workspace,
             p1_em_dia,
             conflitos_texto,
             ultimo_handoff: self.ultimo_handoff_recebido(),
@@ -2257,26 +2274,26 @@ impl RedeGerente {
             taxa_up_bps: snap_carga.taxa_up_bps,
             conflitos_arquivo: snap_carga.conflitos_arquivo,
             transferencias_ativas: snap_carga.transferencias_ativas,
-            bancadas_rede,
+            workspaces_rede,
             runtime_ativo: self.runtime_esta_ativo(),
             erro_runtime: self.erro_inicializacao_atual(),
         })
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn montar_bancadas_rede_ui(
+    fn montar_workspaces_rede_ui(
         &self,
         cfg_rede: &ConfigRede,
-        bancadas_cfg: &[bancada::Bancada],
+        workspaces_cfg: &[workspace::Workspace],
         device_id_local: Option<&str>,
         device_nome_local: Option<&str>,
         cat_opt: Option<&CatalogoDono>,
         estado_conf_opt: Option<&EstadoConfianca>,
-        conflitos_bancada: &[ConflitoBancada],
-    ) -> Vec<BancadaRedeUi> {
-        let conflitos_set: HashSet<&str> = conflitos_bancada
+        conflitos_workspace: &[ConflitoWorkspace],
+    ) -> Vec<WorkspaceRedeUi> {
+        let conflitos_set: HashSet<&str> = conflitos_workspace
             .iter()
-            .map(|c| c.bancada_id.as_str())
+            .map(|c| c.workspace_id.as_str())
             .collect();
 
         // Outros dispositivos Par ativos (excluindo o próprio)
@@ -2307,32 +2324,32 @@ impl RedeGerente {
             })
             .unwrap_or_else(|| "Este computador".into());
 
-        let bancadas_por_par_snap = self
-            .bancadas_por_par
+        let workspaces_por_par_snap = self
+            .workspaces_por_par
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
 
         // Mapeia bancadas locais por `bancada_id` (lido de `sync_meta` sem criar arquivos!).
-        let mut locais_por_id: HashMap<String, bancada::Bancada> = HashMap::new();
-        let mut locais_sem_id: Vec<bancada::Bancada> = Vec::new();
-        for b in bancadas_cfg {
-            if let Some(bid) = ler_bancada_id_existente(&b.caminho) {
+        let mut locais_por_id: HashMap<String, workspace::Workspace> = HashMap::new();
+        let mut locais_sem_id: Vec<workspace::Workspace> = Vec::new();
+        for b in workspaces_cfg {
+            if let Some(bid) = ler_workspace_id_existente(&b.caminho) {
                 locais_por_id.entry(bid).or_insert_with(|| b.clone());
             } else {
                 locais_sem_id.push(b.clone());
             }
         }
 
-        let mut resultado: Vec<BancadaRedeUi> = Vec::new();
+        let mut resultado: Vec<WorkspaceRedeUi> = Vec::new();
         let mut ids_vistos: HashSet<String> = HashSet::new();
 
         // 1. Todas as bancadas conhecidas na rede (`catalogo_bancadas`)
         if let Some(cat) = cat_opt
-            && let Ok(lista_cat) = cat.obter_ou_listar_bancadas_sync()
+            && let Ok(lista_cat) = cat.obter_ou_listar_workspaces_sync()
         {
             for bc in lista_cat {
-                let bid = bc.bancada_id.trim().to_string();
+                let bid = bc.workspace_id.trim().to_string();
                 if bid.is_empty() || !ids_vistos.insert(bid.clone()) {
                     continue;
                 }
@@ -2344,32 +2361,32 @@ impl RedeGerente {
                     .map(|b| b.nome.clone())
                     .unwrap_or_else(|| bc.nome.clone());
                 let tem_conflito = conflitos_set.contains(bid.as_str());
-                let oculta_local = cfg_rede.bancadas_ocultas.iter().any(|o| o == &bid);
-                let habilitada = bancada_habilitada_em_config(cfg_rede, &bid);
+                let oculta_local = cfg_rede.workspaces_ocultos.iter().any(|o| o == &bid);
+                let habilitada = workspace_habilitado_em_config(cfg_rede, &bid);
                 let somente_local = caminho_local
                     .as_deref()
-                    .is_some_and(eh_bancada_somente_local);
+                    .is_some_and(eh_workspace_somente_local);
                 let sincronizando = !oculta_local && !tem_conflito && habilitada && !somente_local;
 
                 let mut em_dispositivos = Vec::new();
                 if presente_local {
                     em_dispositivos.push(nome_local.clone());
                 }
-                let mut outros_pares_com_bancada = 0usize;
+                let mut outros_pares_com_workspace = 0usize;
                 for (pk, nome_par) in &outros_pares {
-                    if bancadas_por_par_snap
+                    if workspaces_por_par_snap
                         .get(pk)
                         .is_some_and(|ids| ids.iter().any(|id| id == &bid))
                     {
-                        outros_pares_com_bancada += 1;
+                        outros_pares_com_workspace += 1;
                         if !em_dispositivos.contains(nome_par) {
                             em_dispositivos.push(nome_par.clone());
                         }
                     }
                 }
 
-                resultado.push(BancadaRedeUi {
-                    bancada_id: bid,
+                resultado.push(WorkspaceRedeUi {
+                    workspace_id: bid,
                     nome,
                     na_rede: true,
                     presente_local,
@@ -2378,7 +2395,7 @@ impl RedeGerente {
                     tem_conflito,
                     oculta_local,
                     outros_pares_ativos,
-                    outros_pares_com_bancada,
+                    outros_pares_com_workspace,
                     em_dispositivos,
                 });
             }
@@ -2389,9 +2406,9 @@ impl RedeGerente {
             if !ids_vistos.insert(bid.clone()) {
                 continue;
             }
-            let oculta_local = cfg_rede.bancadas_ocultas.iter().any(|o| o == &bid);
-            resultado.push(BancadaRedeUi {
-                bancada_id: bid,
+            let oculta_local = cfg_rede.workspaces_ocultos.iter().any(|o| o == &bid);
+            resultado.push(WorkspaceRedeUi {
+                workspace_id: bid,
                 nome: b.nome,
                 na_rede: false,
                 presente_local: true,
@@ -2400,7 +2417,7 @@ impl RedeGerente {
                 tem_conflito: false,
                 oculta_local,
                 outros_pares_ativos,
-                outros_pares_com_bancada: 0,
+                outros_pares_com_workspace: 0,
                 em_dispositivos: vec![nome_local.clone()],
             });
         }
@@ -2409,11 +2426,11 @@ impl RedeGerente {
         for b in locais_sem_id {
             let chave_fallback = format!("local:{}", b.caminho);
             let oculta_local = cfg_rede
-                .bancadas_ocultas
+                .workspaces_ocultos
                 .iter()
                 .any(|o| o == &chave_fallback || o == &b.caminho);
-            resultado.push(BancadaRedeUi {
-                bancada_id: chave_fallback,
+            resultado.push(WorkspaceRedeUi {
+                workspace_id: chave_fallback,
                 nome: b.nome,
                 na_rede: false,
                 presente_local: true,
@@ -2422,7 +2439,7 @@ impl RedeGerente {
                 tem_conflito: false,
                 oculta_local,
                 outros_pares_ativos,
-                outros_pares_com_bancada: 0,
+                outros_pares_com_workspace: 0,
                 em_dispositivos: vec![nome_local.clone()],
             });
         }
@@ -2431,7 +2448,7 @@ impl RedeGerente {
             a.nome
                 .to_lowercase()
                 .cmp(&b.nome.to_lowercase())
-                .then_with(|| a.bancada_id.cmp(&b.bancada_id))
+                .then_with(|| a.workspace_id.cmp(&b.workspace_id))
         });
         resultado
     }
@@ -2448,7 +2465,7 @@ impl RedeGerente {
         Vec<DispositivoUi>,
         bool,
         Option<String>,
-        Vec<ConflitoBancada>,
+        Vec<ConflitoWorkspace>,
     )> {
         let Some(cat) = cat_opt else {
             return Ok((None, None, None, Vec::new(), false, None, Vec::new()));
@@ -2528,13 +2545,13 @@ impl RedeGerente {
             };
             let rota = online_map.get(&pk).cloned();
             let online = rota.is_some();
-            let bancadas_autorizadas = match estado_conf {
+            let workspaces_autorizados = match estado_conf {
                 Some(ec)
                     if reg.papel == PapelDispositivo::Companion
                         && reg.status == EstadoDispositivo::Ativo
                         && !ec.revogados.contains(&pk) =>
                 {
-                    bancadas_autorizadas_para_par(cat, ec, &reg).unwrap_or_default()
+                    workspaces_autorizados_para_par(cat, ec, &reg).unwrap_or_default()
                 }
                 _ => Vec::new(),
             };
@@ -2565,7 +2582,7 @@ impl RedeGerente {
                 vigencia_valida,
                 online,
                 rota,
-                bancadas_autorizadas,
+                workspaces_autorizados,
                 somente_leitura,
             });
         }
@@ -2575,12 +2592,12 @@ impl RedeGerente {
             None => (false, None),
         };
 
-        let conflitos_bancada = cat
-            .listar_conflitos_bancadas()?
+        let conflitos_workspace = cat
+            .listar_conflitos_workspaces()?
             .into_iter()
-            .map(|c| ConflitoBancada {
+            .map(|c| ConflitoWorkspace {
                 tem_cofre: pasta_tem_cofre(&c.caminho_local),
-                bancada_id: c.bancada_id,
+                workspace_id: c.workspace_id,
                 nome_rede: c.nome_remoto,
                 nome_local: c.nome_local,
                 caminho_local: c.caminho_local,
@@ -2594,7 +2611,7 @@ impl RedeGerente {
             dispositivos,
             sinal_atencao,
             motivo_atencao,
-            conflitos_bancada,
+            conflitos_workspace,
         ))
     }
 
@@ -2678,7 +2695,7 @@ impl RedeGerente {
         interfaces: Vec<String>,
         porta: u16,
     ) -> ResRede<ResultadoCriarRede> {
-        self.criar_rede_pessoal_com_bancadas(nick, interfaces, porta, None)
+        self.criar_rede_pessoal_com_workspaces(nick, interfaces, porta, None)
             .await
     }
 
@@ -2688,12 +2705,12 @@ impl RedeGerente {
     ///   (`rede_somente_local = 1`) e grava `bancadas_sincronizadas = Some(ids_publicados)`
     ///   (inclusive `Some(vec![])` para 100% opt-in!).
     /// - `bancadas_iniciais = None`: comportamento legado/compatibilidade (`bancadas_sincronizadas = None`).
-    pub async fn criar_rede_pessoal_com_bancadas(
+    pub async fn criar_rede_pessoal_com_workspaces(
         self: &Arc<Self>,
         nick: String,
         interfaces: Vec<String>,
         porta: u16,
-        bancadas_iniciais: Option<Vec<String>>,
+        workspaces_iniciais: Option<Vec<String>>,
     ) -> ResRede<ResultadoCriarRede> {
         self.invalidar_cache_chaveiro_e_estado();
         // 1. Validar entrada e chaveiro (em spawn_blocking) ANTES de qualquer escrita em disco.
@@ -2791,22 +2808,22 @@ impl RedeGerente {
             }
         }
 
-        let (bancadas_cfg, ocultas_cfg, agentes_disponiveis) = {
+        let (workspaces_cfg, ocultas_cfg, agentes_disponiveis) = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
             (
-                cfg.bancadas.clone(),
-                cfg.preferencias.rede.bancadas_ocultas.clone(),
+                cfg.workspaces.clone(),
+                cfg.preferencias.rede.workspaces_ocultos.clone(),
                 coletar_agentes_disponiveis(&cfg),
             )
         };
 
-        let modo_seletivo_criacao = bancadas_iniciais.is_some();
-        let filtro_iniciais = bancadas_iniciais.unwrap_or_default();
+        let modo_seletivo_criacao = workspaces_iniciais.is_some();
+        let filtro_iniciais = workspaces_iniciais.unwrap_or_default();
 
         let agora_iso = crate::db::agora();
-        let mut bancadas_cat: Vec<BancadaCatalogo> = Vec::new();
-        let bancadas_preparadas: Vec<(String, String)> = {
-            let bancs = bancadas_cfg.clone();
+        let mut workspaces_cat: Vec<WorkspaceCatalogo> = Vec::new();
+        let workspaces_preparados: Vec<(String, String)> = {
+            let bancs = workspaces_cfg.clone();
             let dev_clone = dev.clone();
             let ocultas_c = ocultas_cfg.clone();
             let filtro_c = filtro_iniciais.clone();
@@ -2814,32 +2831,32 @@ impl RedeGerente {
                 let mut saida = Vec::new();
                 let mut vistas: BTreeSet<String> = BTreeSet::new();
                 for b in &bancs {
-                    let Some(bancada_id) = obter_ou_garantir_bancada_id(&b.caminho, &dev_clone)?
+                    let Some(workspace_id) = obter_ou_garantir_workspace_id(&b.caminho, &dev_clone)?
                     else {
                         continue;
                     };
-                    if !vistas.insert(bancada_id.clone()) {
+                    if !vistas.insert(workspace_id.clone()) {
                         continue;
                     }
-                    let oculta = ocultas_c.iter().any(|o| o == &bancada_id);
+                    let oculta = ocultas_c.iter().any(|o| o == &workspace_id);
                     let selecionada = if modo_seletivo_criacao {
                         !oculta
                             && filtro_c.iter().any(|sel| {
                                 let s = sel.trim();
                                 !s.is_empty()
-                                    && (bancada::mesmo_caminho(&b.caminho, s)
+                                    && (workspace::mesmo_caminho(&b.caminho, s)
                                         || b.nome.eq_ignore_ascii_case(s)
-                                        || bancada_id == s)
+                                        || workspace_id == s)
                             })
                     } else {
                         !oculta
                     };
                     if !selecionada {
-                        let _ = marcar_bancada_somente_local(&b.caminho, &dev_clone, true);
+                        let _ = marcar_workspace_somente_local(&b.caminho, &dev_clone, true);
                         continue;
                     }
-                    let _ = marcar_bancada_somente_local(&b.caminho, &dev_clone, false);
-                    match crate::db::abrir_conexao_sync(&bancada::banco_da(&b.caminho), &dev_clone)
+                    let _ = marcar_workspace_somente_local(&b.caminho, &dev_clone, false);
+                    match crate::db::abrir_conexao_sync(&workspace::banco_da(&b.caminho), &dev_clone)
                     {
                         Ok(conn_b) => garantir_semente_p1_sync(&conn_b, &dev_clone, &b.caminho),
                         Err(e) => eprintln!(
@@ -2847,30 +2864,30 @@ impl RedeGerente {
                             b.caminho
                         ),
                     }
-                    saida.push((bancada_id, b.nome.clone()));
+                    saida.push((workspace_id, b.nome.clone()));
                 }
                 Ok(saida)
             })
             .await
             .map_err(|e| ErroRede::Io(format!("falha preparando bancadas locais: {e}")))??
         };
-        let ids_publicados_criacao: Vec<String> = bancadas_preparadas
+        let ids_publicados_criacao: Vec<String> = workspaces_preparados
             .iter()
             .map(|(bid, _)| bid.clone())
             .collect();
 
-        for (bancada_id, nome_bancada) in bancadas_preparadas {
-            let k_bancada = ChaveSimetrica::gerar_aleatoria()?;
+        for (workspace_id, nome_workspace) in workspaces_preparados {
+            let k_workspace = ChaveSimetrica::gerar_aleatoria()?;
             let k_cofre = ChaveSimetrica::gerar_aleatoria()?;
-            let escopo_b = format!("bancada:{bancada_id}");
-            let escopo_c = format!("cofre:{bancada_id}");
+            let escopo_b = crate::contratos_v1::escopo_workspace(&workspace_id);
+            let escopo_c = crate::contratos_v1::escopo_cofre(&workspace_id);
 
-            anel.k_bancada
-                .entry(bancada_id.clone())
+            anel.k_workspace
+                .entry(workspace_id.clone())
                 .or_default()
-                .insert(1, *k_bancada.as_bytes());
+                .insert(1, *k_workspace.as_bytes());
             anel.k_cofre_sync
-                .entry(bancada_id.clone())
+                .entry(workspace_id.clone())
                 .or_default()
                 .insert(1, *k_cofre.as_bytes());
 
@@ -2881,9 +2898,9 @@ impl RedeGerente {
                 envelopes.push(criar_envelope_chave(
                     &escopo_b,
                     1,
-                    TipoChave::Bancada,
+                    TipoChave::Workspace,
                     dest,
-                    k_bancada.as_bytes(),
+                    k_workspace.as_bytes(),
                 )?);
                 envelopes.push(criar_envelope_chave(
                     &escopo_c,
@@ -2894,9 +2911,9 @@ impl RedeGerente {
                 )?);
             }
 
-            bancadas_cat.push(BancadaCatalogo {
-                bancada_id,
-                nome: nome_bancada,
+            workspaces_cat.push(WorkspaceCatalogo {
+                workspace_id,
+                nome: nome_workspace,
                 chave_versao_vigente: 1,
                 chave_versao_cofre: 1,
                 metadados_json: "{}".into(),
@@ -2983,7 +3000,7 @@ impl RedeGerente {
             &evento_genese,
             &atestado,
             &envelopes,
-            &bancadas_cat,
+            &workspaces_cat,
             agora_secs,
         ) {
             Ok(estado_genese) => {
@@ -3018,7 +3035,7 @@ impl RedeGerente {
             cfg.preferencias.rede.porta = porta_cfg;
             cfg.preferencias.rede.interfaces = interfaces_str.clone();
             if modo_seletivo_criacao {
-                cfg.preferencias.rede.bancadas_sincronizadas =
+                cfg.preferencias.rede.workspaces_sincronizados =
                     Some(ids_publicados_criacao.clone());
             }
         };
@@ -3029,7 +3046,7 @@ impl RedeGerente {
                 let mut cfg = self.cfg.write().unwrap_or_else(|e| e.into_inner());
                 aplicar_cfg_criacao(&mut cfg);
                 if mesmo_arc
-                    && let Err(e) = bancada::salvar_em(&caminho_cfg, &cfg)
+                    && let Err(e) = workspace::salvar_em(&caminho_cfg, &cfg)
                 {
                     avisos.push(format!("falha ao salvar config.toml: {e}"));
                 }
@@ -3037,7 +3054,7 @@ impl RedeGerente {
             if !mesmo_arc {
                 let mut cfg_est = cfg_arc.write().unwrap_or_else(|e| e.into_inner());
                 aplicar_cfg_criacao(&mut cfg_est);
-                if let Err(e) = bancada::salvar_em(&caminho_cfg, &cfg_est) {
+                if let Err(e) = workspace::salvar_em(&caminho_cfg, &cfg_est) {
                     avisos.push(format!("falha ao salvar config.toml: {e}"));
                 }
             }
@@ -3106,7 +3123,7 @@ impl RedeGerente {
         {
             let mut cfg = self.cfg.write().unwrap_or_else(|e| e.into_inner());
             cfg.preferencias.rede.estado = "pausada".into();
-            bancada::salvar_em(&self.caminho_config(), &cfg)
+            workspace::salvar_em(&self.caminho_config(), &cfg)
                 .map_err(|e| ErroRede::Io(e.to_string()))?;
         }
 
@@ -3152,7 +3169,7 @@ impl RedeGerente {
         {
             let mut cfg = self.cfg.write().unwrap_or_else(|e| e.into_inner());
             cfg.preferencias.rede.estado = "ativa".into();
-            bancada::salvar_em(&self.caminho_config(), &cfg)
+            workspace::salvar_em(&self.caminho_config(), &cfg)
                 .map_err(|e| ErroRede::Io(e.to_string()))?;
         }
 
@@ -3222,7 +3239,7 @@ impl RedeGerente {
                 cfg.preferencias.rede.controle_remoto_bloqueado = bloq;
             }
 
-            bancada::salvar_em(&self.caminho_config(), &cfg)
+            workspace::salvar_em(&self.caminho_config(), &cfg)
                 .map_err(|e| ErroRede::Io(e.to_string()))?;
 
             let ativa = cfg.preferencias.rede.estado == "ativa";
@@ -3256,7 +3273,7 @@ impl RedeGerente {
     pub async fn iniciar_pareamento(
         &self,
         papel_autorizado: PapelDispositivo,
-        bancadas_autorizadas: Vec<String>,
+        workspaces_autorizados: Vec<String>,
     ) -> ResRede<DadosPareamentoUi> {
         self.invalidar_cache_chaveiro_e_estado();
         let estado_rede = {
@@ -3299,8 +3316,8 @@ impl RedeGerente {
         // Só o `Companion` leva bancadas. Nome, caminho, `bancada:<uuid>` ou UUID são resolvidos para o
         // `bancada_id` canônico (a comparação de permissão é sempre contra o UUID) e qualquer item que
         // não bata em nenhuma bancada conhecida aborta o pareamento — nunca vira lista vazia calada.
-        let bancadas_limpas: Vec<String> = if papel_autorizado == PapelDispositivo::Companion {
-            self.resolver_bancadas_no_catalogo(&bancadas_autorizadas)?
+        let workspaces_limpas: Vec<String> = if papel_autorizado == PapelDispositivo::Companion {
+            self.resolver_workspaces_no_catalogo(&workspaces_autorizados)?
         } else {
             Vec::new()
         };
@@ -3316,7 +3333,7 @@ impl RedeGerente {
             fp,
             enderecos.clone(),
             papel_autorizado,
-            bancadas_limpas.clone(),
+            workspaces_limpas.clone(),
         )?;
         let expira_em = agora_unix_secs() + dados.ttl.as_secs() as i64;
         let fp_hex = hex_minusculo(&fp);
@@ -3347,26 +3364,26 @@ impl RedeGerente {
             expira_em,
             tentativas_restantes,
             papel_autorizado,
-            bancadas_autorizadas: bancadas_limpas,
+            workspaces_autorizados: workspaces_limpas,
         })
     }
 
     /// Reúne as bancadas conhecidas (catálogo da rede ∪ configuração local) para resolver pedidos
     /// de liberação a um `Companion`. `compartilhada` só é verdadeira com entrada no catálogo **e**
     /// `K_bancada` no anel: sem isso o celular nunca receberia a chave e ficaria sem a bancada.
-    fn coletar_bancadas_candidatas(
+    fn coletar_workspaces_candidatas(
         &self,
         cat: &CatalogoDono,
         anel: &AnelChavesRede,
-    ) -> ResRede<Vec<BancadaCandidata>> {
-        let mut mapa: BTreeMap<String, BancadaCandidata> = BTreeMap::new();
+    ) -> ResRede<Vec<WorkspaceCandidata>> {
+        let mut mapa: BTreeMap<String, WorkspaceCandidata> = BTreeMap::new();
         let mut no_catalogo: BTreeSet<String> = BTreeSet::new();
-        for b in cat.listar_bancadas()? {
-            no_catalogo.insert(b.bancada_id.clone());
+        for b in cat.listar_workspaces()? {
+            no_catalogo.insert(b.workspace_id.clone());
             let c = mapa
-                .entry(b.bancada_id.clone())
-                .or_insert_with(|| BancadaCandidata {
-                    bancada_id: b.bancada_id.clone(),
+                .entry(b.workspace_id.clone())
+                .or_insert_with(|| WorkspaceCandidata {
+                    workspace_id: b.workspace_id.clone(),
                     nomes: Vec::new(),
                     caminho: None,
                     compartilhada: false,
@@ -3377,14 +3394,14 @@ impl RedeGerente {
         }
         let locais = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-            cfg.bancadas.clone()
+            cfg.workspaces.clone()
         };
         for b in locais {
-            let Some(id) = ler_bancada_id_existente(&b.caminho) else {
+            let Some(id) = ler_workspace_id_existente(&b.caminho) else {
                 continue;
             };
-            let c = mapa.entry(id.clone()).or_insert_with(|| BancadaCandidata {
-                bancada_id: id,
+            let c = mapa.entry(id.clone()).or_insert_with(|| WorkspaceCandidata {
+                workspace_id: id,
                 nomes: Vec::new(),
                 caminho: None,
                 compartilhada: false,
@@ -3398,7 +3415,7 @@ impl RedeGerente {
             .into_values()
             .map(|mut c| {
                 c.compartilhada =
-                    no_catalogo.contains(&c.bancada_id) && anel.k_bancada.contains_key(&c.bancada_id);
+                    no_catalogo.contains(&c.workspace_id) && anel.k_workspace.contains_key(&c.workspace_id);
                 c
             })
             .collect())
@@ -3406,7 +3423,7 @@ impl RedeGerente {
 
     /// Resolve `pedidas` (UUID, `bancada:<uuid>`, nome ou caminho) para `bancada_id` canônicos usando
     /// o catálogo e o anel locais. Ver [`resolver_bancadas_autorizadas`].
-    fn resolver_bancadas_no_catalogo(&self, pedidas: &[String]) -> ResRede<Vec<String>> {
+    fn resolver_workspaces_no_catalogo(&self, pedidas: &[String]) -> ResRede<Vec<String>> {
         if pedidas.iter().all(|p| p.trim().is_empty()) {
             return Ok(Vec::new());
         }
@@ -3418,8 +3435,8 @@ impl RedeGerente {
             .chaveiro
             .carregar_anel(&identidade.dono_id)?
             .ok_or_else(|| ErroRede::ChaveiroIndisponivel("anel de chaves ausente no chaveiro".into()))?;
-        let candidatas = self.coletar_bancadas_candidatas(&cat, &anel)?;
-        resolver_bancadas_autorizadas(pedidas, &candidatas)
+        let candidatas = self.coletar_workspaces_candidatas(&cat, &anel)?;
+        resolver_workspaces_autorizados(pedidas, &candidatas)
     }
 
     /// Troca **imediatamente** o conjunto de bancadas liberadas a um `Companion` já pareado, sem
@@ -3439,10 +3456,10 @@ impl RedeGerente {
     ///   assinaturas/streams abertos percam o acesso e ele refaça o `companion_hello`.
     ///
     /// Devolve os `bancada_id` canônicos agora autorizados (ordenados).
-    pub async fn atualizar_bancadas_companion(
+    pub async fn atualizar_workspaces_companion(
         &self,
         device_id: &str,
-        bancadas_autorizadas: Vec<String>,
+        workspaces_autorizados: Vec<String>,
     ) -> ResRede<Vec<String>> {
         self.exigir_admin_local_async().await?;
 
@@ -3483,11 +3500,11 @@ impl RedeGerente {
             )));
         }
 
-        let candidatas = self.coletar_bancadas_candidatas(&cat, &anel)?;
-        let desejadas: Vec<String> = resolver_bancadas_autorizadas(&bancadas_autorizadas, &candidatas)?;
+        let candidatas = self.coletar_workspaces_candidatas(&cat, &anel)?;
+        let desejadas: Vec<String> = resolver_workspaces_autorizados(&workspaces_autorizados, &candidatas)?;
         let desejadas_set: BTreeSet<&str> = desejadas.iter().map(String::as_str).collect();
 
-        let atuais: BTreeSet<String> = bancadas_autorizadas_para_par(&cat, &estado, &reg)?
+        let atuais: BTreeSet<String> = workspaces_autorizados_para_par(&cat, &estado, &reg)?
             .into_iter()
             .collect();
         let adicionadas: Vec<&String> = desejadas.iter().filter(|b| !atuais.contains(*b)).collect();
@@ -3505,31 +3522,31 @@ impl RedeGerente {
         // seladas apenas para este celular. Nunca `K_cofre_sync` nem `K_canal`.
         let mut envelopes_novos: Vec<EnvelopeChave> = Vec::new();
         for bid in &adicionadas {
-            let mapa_v = anel.k_bancada.get(bid.as_str()).ok_or_else(|| {
+            let mapa_v = anel.k_workspace.get(bid.as_str()).ok_or_else(|| {
                 ErroRede::Invalido(format!(
                     "a bancada '{bid}' não tem chave no anel local; compartilhe-a na Rede Pessoal antes"
                 ))
             })?;
-            let escopo = format!("bancada:{bid}");
+            let escopo = crate::contratos_v1::escopo_workspace(&bid);
             for (&v, k) in mapa_v {
                 envelopes_novos.push(criar_envelope_chave(
                     &escopo,
                     v,
-                    TipoChave::Bancada,
+                    TipoChave::Workspace,
                     &reg.x25519_pub,
                     k,
                 )?);
             }
         }
-        debug_assert!(envelopes_novos.iter().all(|e| e.tipo_chave == TipoChave::Bancada));
+        debug_assert!(envelopes_novos.iter().all(|e| e.tipo_chave == TipoChave::Workspace));
 
         let mut envelopes_removidos: Vec<[u8; 32]> = Vec::new();
         if !removidas.is_empty() {
             for env in cat.listar_envelopes_para_destinatario(&reg.x25519_pub)? {
-                if env.tipo_chave == TipoChave::Bancada
+                if env.tipo_chave == TipoChave::Workspace
                     && estado.hashes_envelopes_vigentes.contains(&env.hash_blake3)
                 {
-                    let bid = env.escopo_id.strip_prefix("bancada:").unwrap_or(&env.escopo_id);
+                    let bid = env.escopo_id.strip_prefix(crate::contratos_v1::ESCOPO_PREFIXO_WORKSPACE_WIRE).unwrap_or(&env.escopo_id);
                     if removidas.contains(bid) {
                         envelopes_removidos.push(env.hash_blake3);
                     }
@@ -3553,8 +3570,8 @@ impl RedeGerente {
             &chave_admin,
         )?;
         let agora_secs = agora_unix_secs();
-        let estado_novo = cat.anexar_evento_com_envelopes_e_bancadas(&evento, &envelopes_novos, &[], agora_secs)?;
-        let finais: Vec<String> = bancadas_autorizadas_para_par(&cat, &estado_novo, &reg)?;
+        let estado_novo = cat.anexar_evento_com_envelopes_e_workspaces(&evento, &envelopes_novos, &[], agora_secs)?;
+        let finais: Vec<String> = workspaces_autorizados_para_par(&cat, &estado_novo, &reg)?;
         drop(cat);
 
         self.invalidar_cache_seguranca_carga();
@@ -3897,7 +3914,7 @@ impl RedeGerente {
                 nick: concluido.nick,
                 tag: concluido.tag,
                 device_id: concluido.device_id,
-                conflitos_bancada: concluido.conflitos_bancada,
+                conflitos_workspace: concluido.conflitos_workspace,
                 aviso: concluido.aviso,
             });
         }
@@ -4166,30 +4183,30 @@ impl RedeGerente {
         // locais (M8), para nunca serem publicadas silenciosamente sem consentimento.
         // Em `modo_seletivo == true`, nenhuma bancada da rede é sincronizada automaticamente na
         // entrada, portanto conflitos só serão detectados quando o usuário ativar cada bancada.
-        let (conflitos, bancadas_pre_existentes) = {
+        let (conflitos, workspaces_pre_existentes) = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
             let confs = if modo_seletivo {
                 Vec::new()
             } else {
-                detectar_conflitos_bancada(&cfg.bancadas, &extra.bancadas)
+                detectar_conflitos_workspace(&cfg.workspaces, &extra.workspaces)
             };
-            (confs, cfg.bancadas.clone())
+            (confs, cfg.workspaces.clone())
         };
         let ids_rede: BTreeSet<&str> = extra
-            .bancadas
+            .workspaces
             .iter()
-            .map(|b| b.bancada_id.as_str())
+            .map(|b| b.workspace_id.as_str())
             .collect();
-        for b_loc in &bancadas_pre_existentes {
-            let id_loc = ler_bancada_id_existente(&b_loc.caminho);
+        for b_loc in &workspaces_pre_existentes {
+            let id_loc = ler_workspace_id_existente(&b_loc.caminho);
             if id_loc.as_deref().is_none_or(|id| !ids_rede.contains(id)) {
-                let _ = marcar_bancada_somente_local(&b_loc.caminho, dev, true);
+                let _ = marcar_workspace_somente_local(&b_loc.caminho, dev, true);
             }
         }
-        let conflitos_reg: Vec<ConflitoBancadaRegistro> = conflitos
+        let conflitos_reg: Vec<ConflitoWorkspaceRegistro> = conflitos
             .iter()
-            .map(|c| ConflitoBancadaRegistro {
-                bancada_id: c.bancada_id.clone(),
+            .map(|c| ConflitoWorkspaceRegistro {
+                workspace_id: c.workspace_id.clone(),
                 nome_remoto: c.nome_rede.clone(),
                 caminho_local: c.caminho_local.clone(),
                 nome_local: c.nome_local.clone(),
@@ -4215,7 +4232,7 @@ impl RedeGerente {
             &atestado,
             &extra.atestados,
             &boas_vindas.envelopes,
-            &extra.bancadas,
+            &extra.workspaces,
             &conflitos_reg,
             agora_secs,
         ) {
@@ -4304,7 +4321,7 @@ impl RedeGerente {
             cfg.preferencias.rede.interfaces = interfaces_finais.clone();
             cfg.preferencias.rede.porta = porta_efetiva_bind;
             if modo_seletivo {
-                cfg.preferencias.rede.bancadas_sincronizadas = Some(Vec::new());
+                cfg.preferencias.rede.workspaces_sincronizados = Some(Vec::new());
             }
             for dev_id in &alvo_device_ids {
                 let lista = cfg
@@ -4324,7 +4341,7 @@ impl RedeGerente {
                 let mut cfg = self.cfg.write().unwrap_or_else(|e| e.into_inner());
                 aplicar_cfg(&mut cfg);
                 if mesmo_arc
-                    && let Err(e) = bancada::salvar_em(&caminho_cfg, &cfg)
+                    && let Err(e) = workspace::salvar_em(&caminho_cfg, &cfg)
                 {
                     avisos.push(format!("falha ao salvar config.toml: {e}"));
                 }
@@ -4332,7 +4349,7 @@ impl RedeGerente {
             if !mesmo_arc {
                 let mut cfg_est = cfg_arc.write().unwrap_or_else(|e| e.into_inner());
                 aplicar_cfg(&mut cfg_est);
-                if let Err(e) = bancada::salvar_em(&caminho_cfg, &cfg_est) {
+                if let Err(e) = workspace::salvar_em(&caminho_cfg, &cfg_est) {
                     avisos.push(format!("falha ao salvar config.toml: {e}"));
                 }
             }
@@ -4355,7 +4372,7 @@ impl RedeGerente {
             nick: persistida.identidade.nick,
             tag: persistida.identidade.tag,
             device_id: persistida.device_id,
-            conflitos_bancada: persistida.conflitos.clone(),
+            conflitos_workspace: persistida.conflitos.clone(),
             aviso,
         };
 
@@ -4385,9 +4402,9 @@ impl RedeGerente {
     ///   mantendo a bancada local intacta;
     /// - `"arquivar_local"`: usa **exclusivamente** `std::fs::rename` atômico (jamais cópia +
     ///   `remove_dir_all`), falhando com orientação clara em pt-BR se a pasta/banco estiver em uso.
-    pub fn resolver_conflito_bancada(
+    pub fn resolver_conflito_workspace(
         &self,
-        bancada_id: &str,
+        workspace_id: &str,
         nome_rede: &str,
         escolha: &str,
     ) -> ResRede<ResultadoResolverConflito> {
@@ -4398,13 +4415,13 @@ impl RedeGerente {
         }
 
         let cat = CatalogoDono::abrir(&self.caminho_catalogo())?;
-        let pendentes = cat.listar_conflitos_bancadas()?;
+        let pendentes = cat.listar_conflitos_workspaces()?;
         let conflito = pendentes
             .into_iter()
-            .find(|c| c.bancada_id == bancada_id)
+            .find(|c| c.workspace_id == workspace_id)
             .ok_or_else(|| {
                 ErroRede::Invalido(format!(
-                    "nenhum conflito pendente encontrado para a bancada '{bancada_id}'"
+                    "nenhum conflito pendente encontrado para a bancada '{workspace_id}'"
                 ))
             })?;
 
@@ -4421,25 +4438,29 @@ impl RedeGerente {
 
         let resultado = match escolha {
             "pasta_separada" => {
-                let base_dir = self.pasta_atelier.join("bancadas");
-                let pasta_rede = proximo_caminho_livre(&base_dir, &format!("{slug}-rede"));
+                let cfg_atual = self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone();
+                let pasta_rede = workspace::proximo_caminho_livre_em(
+                    &self.pasta_atelier,
+                    &format!("{slug}-rede"),
+                    &cfg_atual,
+                );
                 let caminho_str = pasta_rede.to_string_lossy().to_string();
-                bancada::preparar(&caminho_str).map_err(|e| ErroRede::Io(e.to_string()))?;
-                inicializar_banco_com_bancada_id(&caminho_str, bancada_id, &dev)?;
+                workspace::preparar(&caminho_str).map_err(|e| ErroRede::Io(e.to_string()))?;
+                inicializar_banco_com_workspace_id(&caminho_str, workspace_id, &dev)?;
 
                 let nome_final = format!("{nome_efetivo} (rede)");
                 {
                     let mut cfg = self.cfg.write().unwrap_or_else(|e| e.into_inner());
                     cfg.acrescentar(&nome_final, &caminho_str)
                         .map_err(|e| ErroRede::Io(e.to_string()))?;
-                    bancada::salvar_em(&self.caminho_config(), &cfg)
+                    workspace::salvar_em(&self.caminho_config(), &cfg)
                         .map_err(|e| ErroRede::Io(e.to_string()))?;
                 }
 
                 ResultadoResolverConflito {
-                    bancada_id: bancada_id.to_string(),
+                    workspace_id: workspace_id.to_string(),
                     escolha: escolha.to_string(),
-                    nome_bancada: nome_final,
+                    nome_workspace: nome_final,
                     caminho_rede: caminho_str,
                     caminho_arquivado: None,
                 }
@@ -4462,29 +4483,29 @@ impl RedeGerente {
                     })?;
                 }
 
-                bancada::preparar(&caminho_local).map_err(|e| ErroRede::Io(e.to_string()))?;
-                inicializar_banco_com_bancada_id(&caminho_local, bancada_id, &dev)?;
+                workspace::preparar(&caminho_local).map_err(|e| ErroRede::Io(e.to_string()))?;
+                inicializar_banco_com_workspace_id(&caminho_local, workspace_id, &dev)?;
 
                 {
                     let mut cfg = self.cfg.write().unwrap_or_else(|e| e.into_inner());
                     if let Some(b) = cfg
-                        .bancadas
+                        .workspaces
                         .iter_mut()
-                        .find(|b| bancada::mesmo_caminho(&b.caminho, &caminho_local))
+                        .find(|b| workspace::mesmo_caminho(&b.caminho, &caminho_local))
                     {
                         b.nome = nome_efetivo.clone();
                     } else {
                         cfg.acrescentar(&nome_efetivo, &caminho_local)
                             .map_err(|e| ErroRede::Io(e.to_string()))?;
                     }
-                    bancada::salvar_em(&self.caminho_config(), &cfg)
+                    workspace::salvar_em(&self.caminho_config(), &cfg)
                         .map_err(|e| ErroRede::Io(e.to_string()))?;
                 }
 
                 ResultadoResolverConflito {
-                    bancada_id: bancada_id.to_string(),
+                    workspace_id: workspace_id.to_string(),
                     escolha: escolha.to_string(),
-                    nome_bancada: nome_efetivo,
+                    nome_workspace: nome_efetivo,
                     caminho_rede: caminho_local,
                     caminho_arquivado: Some(destino_arq_str),
                 }
@@ -4492,16 +4513,16 @@ impl RedeGerente {
             _ => unreachable!(),
         };
 
-        cat.remover_conflito_bancada(bancada_id)?;
+        cat.remover_conflito_workspace(workspace_id)?;
 
         // Atualiza o watcher ativo e dispara troca de watermarks P1 para a bancada recém-conciliada.
-        self.sincronizar_bancadas_watcher();
-        self.notificar_watermarks_bancada(bancada_id);
+        self.sincronizar_workspaces_watcher();
+        self.notificar_watermarks_workspace(workspace_id);
 
         self.emitir_tela(json!({
             "acao": "rede",
             "evento": "conflito_resolvido",
-            "bancada_id": bancada_id,
+            "bancada_id": workspace_id,
             "escolha": escolha,
         }));
 
@@ -4520,13 +4541,13 @@ impl RedeGerente {
             let mut cfg = self.cfg.write().unwrap_or_else(|e| e.into_inner());
             f(&mut cfg);
             if mesmo_arc {
-                bancada::salvar_em(&caminho_cfg, &cfg).map_err(|e| ErroRede::Io(e.to_string()))?;
+                workspace::salvar_em(&caminho_cfg, &cfg).map_err(|e| ErroRede::Io(e.to_string()))?;
             }
         }
         if !mesmo_arc {
             let mut cfg_est = cfg_arc.write().unwrap_or_else(|e| e.into_inner());
             f(&mut cfg_est);
-            bancada::salvar_em(&caminho_cfg, &cfg_est)
+            workspace::salvar_em(&caminho_cfg, &cfg_est)
                 .map_err(|e| ErroRede::Io(e.to_string()))?;
         }
         Ok(())
@@ -4535,28 +4556,28 @@ impl RedeGerente {
     /// Materializa a lista explícita de `bancada_id`s atualmente habilitados quando
     /// `bancadas_sincronizadas` ainda era `None` (modo legado), excluindo bancadas ocultas.
     fn coletar_ids_habilitados_base(&self, cat_opt: Option<&CatalogoDono>) -> Vec<String> {
-        let (bancadas_cfg, cfg_rede) = {
+        let (workspaces_cfg, cfg_rede) = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-            (cfg.bancadas.clone(), cfg.preferencias.rede.clone())
+            (cfg.workspaces.clone(), cfg.preferencias.rede.clone())
         };
-        if let Some(ids) = cfg_rede.bancadas_sincronizadas {
+        if let Some(ids) = cfg_rede.workspaces_sincronizados {
             return ids;
         }
         let mut conjunto: BTreeSet<String> = BTreeSet::new();
         if let Some(cat) = cat_opt
-            && let Ok(lista) = cat.obter_ou_listar_bancadas_sync()
+            && let Ok(lista) = cat.obter_ou_listar_workspaces_sync()
         {
             for b in lista {
-                let bid = b.bancada_id.trim();
-                if !bid.is_empty() && !cfg_rede.bancadas_ocultas.iter().any(|o| o == bid) {
+                let bid = b.workspace_id.trim();
+                if !bid.is_empty() && !cfg_rede.workspaces_ocultos.iter().any(|o| o == bid) {
                     conjunto.insert(bid.to_string());
                 }
             }
         }
-        for b in &bancadas_cfg {
-            if let Some(bid) = ler_bancada_id_existente(&b.caminho)
-                && !eh_bancada_somente_local(&b.caminho)
-                && !cfg_rede.bancadas_ocultas.iter().any(|o| o == &bid)
+        for b in &workspaces_cfg {
+            if let Some(bid) = ler_workspace_id_existente(&b.caminho)
+                && !eh_workspace_somente_local(&b.caminho)
+                && !cfg_rede.workspaces_ocultos.iter().any(|o| o == &bid)
             {
                 conjunto.insert(bid);
             }
@@ -4566,60 +4587,60 @@ impl RedeGerente {
 
     /// Para imediatamente toda atividade de sincronização, watcher, fila de carga, staging
     /// e estado em voo de uma bancada nesta máquina (sem jamais tocar no catálogo da rede).
-    fn limpar_estado_sync_bancada(&self, bancada_id: &str) {
-        self.sincronizar_bancadas_watcher();
+    fn limpar_estado_sync_workspace(&self, workspace_id: &str) {
+        self.sincronizar_workspaces_watcher();
         {
             let mut fila = self.fila_carga.lock().unwrap_or_else(|e| e.into_inner());
-            fila.cancelar_bancada(bancada_id);
+            fila.cancelar_workspace(workspace_id);
         }
-        limpar_staging_bancada(&self.pasta_atelier, bancada_id);
+        limpar_staging_workspace(&self.pasta_atelier, workspace_id);
         {
             self.ultimo_seq_em_voo
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .retain(|(_, bid), _| bid != bancada_id);
+                .retain(|(_, bid), _| bid != workspace_id);
             self.watermarks_pedidos_em_aberto
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .retain(|(_, bid)| bid != bancada_id);
+                .retain(|(_, bid)| bid != workspace_id);
             self.cofre_seq_em_voo
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .retain(|(_, bid), _| bid != bancada_id);
+                .retain(|(_, bid), _| bid != workspace_id);
             self.cofre_watermarks_pedidos_em_aberto
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .retain(|(_, bid)| bid != bancada_id);
+                .retain(|(_, bid)| bid != workspace_id);
             self.fronteira_p1
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remover_bancada(bancada_id);
+                .remover_workspace(workspace_id);
         }
     }
 
     /// Consulta `(caminho_local, nova_ativa_se_era_ativa)` antes de uma remoção local de bancada,
     /// permitindo que a camada HTTP (`Estado`) libere handles SQLite antes de `remove_dir_all`.
-    pub fn alvo_remocao_local(&self, bancada_id: &str) -> Option<(String, Option<String>)> {
-        let bid = bancada_id.trim();
+    pub fn alvo_remocao_local(&self, workspace_id: &str) -> Option<(String, Option<String>)> {
+        let bid = workspace_id.trim();
         if bid.is_empty() {
             return None;
         }
         let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-        if cfg.bancadas.len() <= 1 {
+        if cfg.workspaces.len() <= 1 {
             return None;
         }
         let alvo = cfg
-            .bancadas
+            .workspaces
             .iter()
-            .find(|b| ler_bancada_id_existente(&b.caminho).as_deref() == Some(bid))?;
+            .find(|b| ler_workspace_id_existente(&b.caminho).as_deref() == Some(bid))?;
         let era_ativa = cfg
             .ativa
             .as_deref()
-            .is_some_and(|a| bancada::mesmo_caminho(a, &alvo.caminho));
+            .is_some_and(|a| workspace::mesmo_caminho(a, &alvo.caminho));
         let nova_ativa = if era_ativa {
-            cfg.bancadas
+            cfg.workspaces
                 .iter()
-                .find(|b| !bancada::mesmo_caminho(&b.caminho, &alvo.caminho))
+                .find(|b| !workspace::mesmo_caminho(&b.caminho, &alvo.caminho))
                 .map(|b| b.caminho.clone())
         } else {
             None
@@ -4756,7 +4777,7 @@ impl RedeGerente {
         // Ordem obrigatória (C2): chaveiro ANTES do catálogo, com rollback do chaveiro.
         self.chaveiro.guardar_anel(&identidade.dono_id, &anel)?;
         let estado_novo =
-            match cat.anexar_evento_com_envelopes_e_bancadas(&ev, &envelopes, &[], agora_secs) {
+            match cat.anexar_evento_com_envelopes_e_workspaces(&ev, &envelopes, &[], agora_secs) {
                 Ok(st) => st,
                 Err(e) => {
                     let _ = self.chaveiro.guardar_anel(&identidade.dono_id, &anel_anterior);
@@ -4924,7 +4945,7 @@ impl RedeGerente {
         let agora_secs = agora_unix_secs();
         self.chaveiro.guardar_anel(&identidade.dono_id, &anel)?;
         let estado_novo =
-            match cat.anexar_evento_com_envelopes_e_bancadas(&ev, &envelopes, &[], agora_secs) {
+            match cat.anexar_evento_com_envelopes_e_workspaces(&ev, &envelopes, &[], agora_secs) {
                 Ok(st) => st,
                 Err(e) => {
                     let _ = self.chaveiro.guardar_anel(&identidade.dono_id, &anel_anterior);
@@ -4947,7 +4968,7 @@ impl RedeGerente {
     /// watcher/sync. Se ainda não estiver, gera `K_bancada_v1` e `K_cofre_sync_v1` (CSPRNG),
     /// sela envelopes HPKE (`K_cofre_sync` somente para `Par`es + `R_pub`), anexa `Rotacionar`,
     /// grava chaveiro ANTES do catálogo, atualiza `config.toml` e dispara sync aos pares.
-    pub fn publicar_bancada_local(&self, caminho_ou_nome: &str) -> ResRede<BancadaRedeUi> {
+    pub fn publicar_workspace_local(&self, caminho_ou_nome: &str) -> ResRede<WorkspaceRedeUi> {
         let alvo = caminho_ou_nome.trim();
         if alvo.is_empty() {
             return Err(ErroRede::Invalido(
@@ -4955,12 +4976,12 @@ impl RedeGerente {
             ));
         }
 
-        let (estado_rede, bancadas_cfg, ocultas_cfg) = {
+        let (estado_rede, workspaces_cfg, ocultas_cfg) = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
             (
                 cfg.preferencias.rede.estado.clone(),
-                cfg.bancadas.clone(),
-                cfg.preferencias.rede.bancadas_ocultas.clone(),
+                cfg.workspaces.clone(),
+                cfg.preferencias.rede.workspaces_ocultos.clone(),
             )
         };
         if estado_rede != "ativa" && estado_rede != "pausada" {
@@ -4995,21 +5016,21 @@ impl RedeGerente {
             ));
         }
 
-        let banc_local = bancadas_cfg
+        let banc_local = workspaces_cfg
             .iter()
             .find(|b| {
-                bancada::mesmo_caminho(&b.caminho, alvo)
+                workspace::mesmo_caminho(&b.caminho, alvo)
                     || b.nome.eq_ignore_ascii_case(alvo)
-                    || ler_bancada_id_existente(&b.caminho).as_deref() == Some(alvo)
+                    || ler_workspace_id_existente(&b.caminho).as_deref() == Some(alvo)
             })
             .cloned()
             .ok_or_else(|| {
-                ErroRede::Invalido(format!("bancada local '{alvo}' não encontrada no config.toml"))
+                ErroRede::Invalido(format!("workspace local '{alvo}' não encontrado no config.toml"))
             })?;
 
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
             .map_err(|e| ErroRede::Io(e.to_string()))?;
-        let bid = obter_ou_garantir_bancada_id(&banc_local.caminho, &dev)?.ok_or_else(|| {
+        let bid = obter_ou_garantir_workspace_id(&banc_local.caminho, &dev)?.ok_or_else(|| {
             ErroRede::Invalido(format!(
                 "não foi possível inicializar o identificador da bancada '{}'",
                 banc_local.nome
@@ -5023,8 +5044,8 @@ impl RedeGerente {
             ));
         }
 
-        marcar_bancada_somente_local(&banc_local.caminho, &dev, false)?;
-        match crate::db::abrir_conexao_sync(&bancada::banco_da(&banc_local.caminho), &dev) {
+        marcar_workspace_somente_local(&banc_local.caminho, &dev, false)?;
+        match crate::db::abrir_conexao_sync(&workspace::banco_da(&banc_local.caminho), &dev) {
             Ok(conn_b) => garantir_semente_p1_sync(&conn_b, &dev, &banc_local.caminho),
             Err(e) => eprintln!(
                 "[atelier-sync] aviso: falha abrindo '{}' para semear sync_ops: {e}",
@@ -5033,15 +5054,15 @@ impl RedeGerente {
         }
 
         let ja_na_rede = cat
-            .listar_bancadas()?
+            .listar_workspaces()?
             .iter()
-            .any(|b| b.bancada_id == bid);
+            .any(|b| b.workspace_id == bid);
 
         if !ja_na_rede {
             let anel_anterior = anel.clone();
             let k_banc = ChaveSimetrica::gerar_aleatoria()?;
             let k_cofre = ChaveSimetrica::gerar_aleatoria()?;
-            anel.k_bancada
+            anel.k_workspace
                 .entry(bid.clone())
                 .or_default()
                 .insert(1, *k_banc.as_bytes());
@@ -5057,14 +5078,14 @@ impl RedeGerente {
                 .cloned()
                 .collect();
 
-            let escopo_banc = format!("bancada:{bid}");
-            let escopo_cofre = format!("cofre:{bid}");
+            let escopo_banc = crate::contratos_v1::escopo_workspace(&bid);
+            let escopo_cofre = crate::contratos_v1::escopo_cofre(&bid);
             let mut envelopes = Vec::new();
             selar_para_destinatarios(
                 &mut envelopes,
                 &escopo_banc,
                 1,
-                TipoChave::Bancada,
+                TipoChave::Workspace,
                 k_banc.as_bytes(),
                 &identidade.r_pub,
                 &sobreviventes,
@@ -5101,8 +5122,8 @@ impl RedeGerente {
                 &agora_iso,
                 &sk,
             )?;
-            let nova_banc = BancadaCatalogo {
-                bancada_id: bid.clone(),
+            let nova_banc = WorkspaceCatalogo {
+                workspace_id: bid.clone(),
                 nome: banc_local.nome.clone(),
                 chave_versao_vigente: 1,
                 chave_versao_cofre: 1,
@@ -5112,7 +5133,7 @@ impl RedeGerente {
 
             // Ordem obrigatória (C2): grava anel no chaveiro ANTES do commit no catálogo.
             self.chaveiro.guardar_anel(&identidade.dono_id, &anel)?;
-            if let Err(e) = cat.anexar_evento_com_envelopes_e_bancadas(
+            if let Err(e) = cat.anexar_evento_com_envelopes_e_workspaces(
                 &ev,
                 &envelopes,
                 &[nova_banc],
@@ -5128,17 +5149,17 @@ impl RedeGerente {
         // Se `bancadas_sincronizadas` estiver em modo explícito (`Some`), inclui `bid`.
         let bid_cfg = bid.clone();
         self.mutar_config_sincronizada(move |cfg| {
-            if let Some(ref mut ids) = cfg.preferencias.rede.bancadas_sincronizadas
+            if let Some(ref mut ids) = cfg.preferencias.rede.workspaces_sincronizados
                 && !ids.iter().any(|id| id == &bid_cfg)
             {
                 ids.push(bid_cfg.clone());
             }
         })?;
 
-        self.sincronizar_bancadas_watcher();
+        self.sincronizar_workspaces_watcher();
         self.notificar_catalogo_broadcast(None);
-        self.notificar_watermarks_bancada(&bid);
-        self.notificar_bancada_suja(&bid);
+        self.notificar_watermarks_workspace(&bid);
+        self.notificar_workspace_sujo(&bid);
         if Path::new(&banc_local.caminho)
             .join(crate::cofre::ARQUIVO)
             .exists()
@@ -5154,9 +5175,9 @@ impl RedeGerente {
 
         let estado_ui = self.estado_atual()?;
         estado_ui
-            .bancadas_rede
+            .workspaces_rede
             .into_iter()
-            .find(|b| b.bancada_id == bid)
+            .find(|b| b.workspace_id == bid)
             .ok_or_else(|| {
                 ErroRede::Invalido(format!(
                     "bancada '{bid}' publicada, mas não localizada no estado atual"
@@ -5169,13 +5190,13 @@ impl RedeGerente {
     ///
     /// **Regra de ouro:** desligar (`sincronizar = false`) — com ou sem `remover_local = true` —
     /// **NUNCA** apaga a bancada de `catalogo_bancadas` nem emite tombstone para os outros PCs.
-    pub fn alterar_sincronizacao_bancada(
+    pub fn alterar_sincronizacao_workspace(
         &self,
-        bancada_id: &str,
+        workspace_id: &str,
         sincronizar: bool,
         remover_local: bool,
     ) -> ResRede<EstadoRedeUi> {
-        let bid = bancada_id.trim();
+        let bid = workspace_id.trim();
         if bid.is_empty() {
             return Err(ErroRede::Invalido("bancada_id vazio".into()));
         }
@@ -5198,7 +5219,7 @@ impl RedeGerente {
                 let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
                 cfg.preferencias
                     .rede
-                    .bancadas_ocultas
+                    .workspaces_ocultos
                     .iter()
                     .any(|o| o == bid)
             };
@@ -5209,8 +5230,8 @@ impl RedeGerente {
                 ));
             }
 
-            let bancadas_cat = cat.obter_ou_listar_bancadas_sync()?;
-            if !bancadas_cat.iter().any(|b| b.bancada_id == bid) {
+            let workspaces_cat = cat.obter_ou_listar_workspaces_sync()?;
+            if !workspaces_cat.iter().any(|b| b.workspace_id == bid) {
                 return Err(ErroRede::Invalido(format!(
                     "bancada '{bid}' não está na rede; publique-a primeiro"
                 )));
@@ -5221,17 +5242,17 @@ impl RedeGerente {
                 nova_lista.push(bid.to_string());
             }
             self.mutar_config_sincronizada(move |cfg| {
-                cfg.preferencias.rede.bancadas_sincronizadas = Some(nova_lista.clone());
+                cfg.preferencias.rede.workspaces_sincronizados = Some(nova_lista.clone());
             })?;
 
             let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
                 .map_err(|e| ErroRede::Io(e.to_string()))?;
 
             // Se já existia localmente com a flag `rede_somente_local = 1`, desmarca agora.
-            if let Some(caminho_existente) = self.localizar_caminho_bancada_por_id(bid) {
-                let _ = marcar_bancada_somente_local(&caminho_existente, &dev, false);
+            if let Some(caminho_existente) = self.localizar_caminho_workspace_por_id(bid) {
+                let _ = marcar_workspace_somente_local(&caminho_existente, &dev, false);
                 if let Ok(conn_b) =
-                    crate::db::abrir_conexao_sync(&bancada::banco_da(&caminho_existente), &dev)
+                    crate::db::abrir_conexao_sync(&workspace::banco_da(&caminho_existente), &dev)
                 {
                     garantir_semente_p1_sync(&conn_b, &dev, &caminho_existente);
                 }
@@ -5244,43 +5265,43 @@ impl RedeGerente {
                 let mesmo_arc = Arc::ptr_eq(&self.cfg, &cfg_arc);
                 let (res_conc, bancs_pos) = {
                     let mut cfg_guard = self.cfg.write().unwrap_or_else(|e| e.into_inner());
-                    let r = conciliar_bancadas_com_config(
+                    let r = conciliar_workspaces_com_config(
                         &self.pasta_atelier,
                         &mut cfg_guard,
                         &cat,
-                        &bancadas_cat,
+                        &workspaces_cat,
                         &dev,
                     )?;
                     if r.config_mudou && caminho_cfg != self.pasta_atelier.join("config.toml") {
-                        bancada::salvar_em(&caminho_cfg, &cfg_guard)
+                        workspace::salvar_em(&caminho_cfg, &cfg_guard)
                             .map_err(|e| ErroRede::Io(e.to_string()))?;
                     }
-                    let bs = cfg_guard.bancadas.clone();
+                    let bs = cfg_guard.workspaces.clone();
                     (r, bs)
                 };
                 if !mesmo_arc && res_conc.config_mudou {
                     let mut cfg_est = cfg_arc.write().unwrap_or_else(|e| e.into_inner());
-                    cfg_est.bancadas = bancs_pos;
-                    bancada::salvar_em(&caminho_cfg, &cfg_est)
+                    cfg_est.workspaces = bancs_pos;
+                    workspace::salvar_em(&caminho_cfg, &cfg_est)
                         .map_err(|e| ErroRede::Io(e.to_string()))?;
                 }
                 res_conc
             };
             drop(cat);
 
-            if !conc.bancadas_criadas.is_empty() {
-                crate::conversa::chat::bancadas_mudaram();
+            if !conc.workspaces_criados.is_empty() {
+                crate::conversa::chat::workspaces_mudaram();
             }
 
             // Limpa eventual marcação anterior de ausência e ativa watcher + sync P1/Cofre/P2.
             self.fronteira_p1
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remover_bancada(bid);
-            self.sincronizar_bancadas_watcher();
+                .remover_workspace(bid);
+            self.sincronizar_workspaces_watcher();
             self.notificar_catalogo_broadcast(None);
-            self.notificar_watermarks_bancada(bid);
-            let _ = self.enfileirar_p2_pendentes_bancada(bid);
+            self.notificar_watermarks_workspace(bid);
+            let _ = self.enfileirar_p2_pendentes_workspace(bid);
 
             if !conc.conflitos_detectados.is_empty() {
                 self.emitir_tela(json!({
@@ -5289,17 +5310,17 @@ impl RedeGerente {
                     "quantidade": conc.conflitos_detectados.len(),
                 }));
             }
-            if !conc.bancadas_criadas.is_empty() || !conc.bancadas_renomeadas.is_empty() {
-                // Só `{"acao":"bancada"}` quando a ativa trocou de fato; senão o frontend
+            if !conc.workspaces_criados.is_empty() || !conc.workspaces_renomeados.is_empty() {
+                // Só `{"acao":"workspace_ativo"}` quando a ativa trocou de fato; senão o frontend
                 // recarregaria o workspace à toa (e a janela ficava vazia).
                 if Self::ativa_mudou(&ativa_antes, &self.ativa_atual()) {
-                    self.emitir_tela(json!({ "acao": "bancada" }));
+                    self.emitir_tela(json!({ "acao": "workspace_ativo" }));
                 } else {
                     self.emitir_tela(json!({
                         "acao": "rede",
                         "evento": "bancadas_mudaram",
-                        "criadas": conc.bancadas_criadas.len(),
-                        "renomeadas": conc.bancadas_renomeadas.len(),
+                        "criadas": conc.workspaces_criados.len(),
+                        "renomeadas": conc.workspaces_renomeados.len(),
                     }));
                 }
             }
@@ -5318,11 +5339,11 @@ impl RedeGerente {
         let alvo_remover: Option<String> = if remover_local {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
             if let Some(b) = cfg
-                .bancadas
+                .workspaces
                 .iter()
-                .find(|b| ler_bancada_id_existente(&b.caminho).as_deref() == Some(bid))
+                .find(|b| ler_workspace_id_existente(&b.caminho).as_deref() == Some(bid))
             {
-                if cfg.bancadas.len() <= 1 {
+                if cfg.workspaces.len() <= 1 {
                     return Err(ErroRede::Invalido(
                         "Mantenha ao menos uma bancada neste computador antes de remover esta"
                             .into(),
@@ -5339,16 +5360,16 @@ impl RedeGerente {
 
         let mut nova_lista = self.coletar_ids_habilitados_base(Some(&cat));
         nova_lista.retain(|id| id != bid);
-        let _ = cat.remover_conflito_bancada(bid);
+        let _ = cat.remover_conflito_workspace(bid);
         drop(cat);
 
         // 1. Persiste a remoção da bancada em `bancadas_sincronizadas` (sem jamais tocar em `catalogo_bancadas`).
         self.mutar_config_sincronizada(move |cfg| {
-            cfg.preferencias.rede.bancadas_sincronizadas = Some(nova_lista.clone());
+            cfg.preferencias.rede.workspaces_sincronizados = Some(nova_lista.clone());
         })?;
 
         // 2. Para watcher, cancela FilaCarga, limpa staging e reservas em voo desta bancada.
-        self.limpar_estado_sync_bancada(bid);
+        self.limpar_estado_sync_workspace(bid);
 
         // 3. Se `remover_local == true` e a pasta existe localmente: remove do disco com segurança e do `config.toml`.
         let mut removeu_do_config = false;
@@ -5364,7 +5385,7 @@ impl RedeGerente {
                 })?;
                 if meta.file_type().is_symlink() {
                     return Err(ErroRede::Invalido(
-                        "recusado: o caminho da bancada é um link simbólico".into(),
+                        "recusado: o caminho do workspace é um link simbólico".into(),
                     ));
                 }
                 std::fs::remove_dir_all(path_alvo).map_err(|e| {
@@ -5377,17 +5398,17 @@ impl RedeGerente {
 
             let cam_rem = caminho_alvo.clone();
             self.mutar_config_sincronizada(move |cfg| {
-                cfg.bancadas
-                    .retain(|b| !bancada::mesmo_caminho(&b.caminho, &cam_rem));
+                cfg.workspaces
+                    .retain(|b| !workspace::mesmo_caminho(&b.caminho, &cam_rem));
                 if cfg
                     .ativa
                     .as_deref()
-                    .is_some_and(|a| bancada::mesmo_caminho(a, &cam_rem))
+                    .is_some_and(|a| workspace::mesmo_caminho(a, &cam_rem))
                 {
-                    cfg.ativa = cfg.bancadas.first().map(|b| b.caminho.clone());
+                    cfg.ativa = cfg.workspaces.first().map(|b| b.caminho.clone());
                 }
             })?;
-            crate::conversa::chat::bancadas_mudaram();
+            crate::conversa::chat::workspaces_mudaram();
             removeu_do_config = true;
         }
 
@@ -5396,7 +5417,7 @@ impl RedeGerente {
 
         if removeu_do_config {
             if Self::ativa_mudou(&ativa_antes_remocao, &self.ativa_atual()) {
-                self.emitir_tela(json!({ "acao": "bancada" }));
+                self.emitir_tela(json!({ "acao": "workspace_ativo" }));
             } else {
                 self.emitir_tela(json!({
                     "acao": "rede",
@@ -5418,12 +5439,12 @@ impl RedeGerente {
     /// (`POST /api/rede/bancadas/ocultar`).
     ///
     /// Uma bancada marcada como oculta **nunca** é publicada nem sincronizada na rede.
-    pub fn definir_bancada_oculta(
+    pub fn definir_workspace_oculto(
         &self,
-        bancada_id: &str,
+        workspace_id: &str,
         oculta: bool,
     ) -> ResRede<EstadoRedeUi> {
-        let bid = bancada_id.trim();
+        let bid = workspace_id.trim();
         if bid.is_empty() {
             return Err(ErroRede::Invalido("bancada_id vazio".into()));
         }
@@ -5434,38 +5455,38 @@ impl RedeGerente {
                 if !cfg
                     .preferencias
                     .rede
-                    .bancadas_ocultas
+                    .workspaces_ocultos
                     .iter()
                     .any(|o| o == &bid_owned)
                 {
-                    cfg.preferencias.rede.bancadas_ocultas.push(bid_owned.clone());
+                    cfg.preferencias.rede.workspaces_ocultos.push(bid_owned.clone());
                 }
-                if let Some(ref mut ids) = cfg.preferencias.rede.bancadas_sincronizadas {
+                if let Some(ref mut ids) = cfg.preferencias.rede.workspaces_sincronizados {
                     ids.retain(|id| id != &bid_owned);
                 }
             } else {
                 cfg.preferencias
                     .rede
-                    .bancadas_ocultas
+                    .workspaces_ocultos
                     .retain(|o| o != &bid_owned);
             }
         })?;
 
         if oculta {
-            if let Some(caminho_local) = self.localizar_caminho_bancada_por_id(bid)
+            if let Some(caminho_local) = self.localizar_caminho_workspace_por_id(bid)
                 && let Ok(dev) = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
             {
-                let _ = marcar_bancada_somente_local(&caminho_local, &dev, true);
+                let _ = marcar_workspace_somente_local(&caminho_local, &dev, true);
             }
             if self.caminho_catalogo().exists()
                 && let Ok(cat) = CatalogoDono::abrir(&self.caminho_catalogo())
             {
-                let _ = cat.remover_conflito_bancada(bid);
+                let _ = cat.remover_conflito_workspace(bid);
             }
-            self.limpar_estado_sync_bancada(bid);
+            self.limpar_estado_sync_workspace(bid);
             self.notificar_catalogo_broadcast(None);
         } else {
-            self.sincronizar_bancadas_watcher();
+            self.sincronizar_workspaces_watcher();
         }
 
         self.emitir_tela(json!({
@@ -5484,23 +5505,23 @@ impl RedeGerente {
     /// Quando a pasta já sumiu/está vazia (`ler_bancada_id_existente` não acha o id), cai no
     /// fallback [`Self::bancada_id_removida_por_nome`]: casa a última pasta do `caminho` com o
     /// nome de uma bancada de `catalogo_bancadas` (match único) para ainda gravar a remoção.
-    pub fn desativar_bancada_se_ativa(&self, caminho: &str) {
+    pub fn desativar_workspace_se_ativo(&self, caminho: &str) {
         let cat_opt = if self.caminho_catalogo().exists() {
             CatalogoDono::abrir(&self.caminho_catalogo()).ok()
         } else {
             None
         };
-        let Some(bid) = ler_bancada_id_existente(caminho).or_else(|| {
+        let Some(bid) = ler_workspace_id_existente(caminho).or_else(|| {
             cat_opt
                 .as_ref()
-                .and_then(|c| self.bancada_id_removida_por_nome(c, caminho))
+                .and_then(|c| self.workspace_id_removida_por_nome(c, caminho))
         }) else {
             return;
         };
         let deve_gravar = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
             cfg.preferencias.rede.estado != "desligada"
-                || cfg.preferencias.rede.bancadas_sincronizadas.is_some()
+                || cfg.preferencias.rede.workspaces_sincronizados.is_some()
                 || cat_opt
                     .as_ref()
                     .and_then(|c| c.obter_identidade().ok().flatten())
@@ -5513,15 +5534,15 @@ impl RedeGerente {
         let mut nova_lista = self.coletar_ids_habilitados_base(cat_opt.as_ref());
         nova_lista.retain(|id| id != &bid);
         if let Some(ref cat) = cat_opt {
-            let _ = cat.remover_conflito_bancada(&bid);
+            let _ = cat.remover_conflito_workspace(&bid);
         }
         drop(cat_opt);
 
         let _ = self.mutar_config_sincronizada(move |cfg| {
-            cfg.preferencias.rede.bancadas_sincronizadas = Some(nova_lista.clone());
+            cfg.preferencias.rede.workspaces_sincronizados = Some(nova_lista.clone());
         });
 
-        self.limpar_estado_sync_bancada(&bid);
+        self.limpar_estado_sync_workspace(&bid);
         self.notificar_catalogo_broadcast(None);
         self.emitir_tela(json!({
             "acao": "rede",
@@ -5536,7 +5557,7 @@ impl RedeGerente {
     ///
     /// Só devolve quando há **exatamente um** match e esse id **não** pertence a outra bancada
     /// local ainda configurada (senão pararíamos de sincronizar a bancada errada).
-    fn bancada_id_removida_por_nome(&self, cat: &CatalogoDono, caminho: &str) -> Option<String> {
+    fn workspace_id_removida_por_nome(&self, cat: &CatalogoDono, caminho: &str) -> Option<String> {
         let ultima = Path::new(caminho.trim_end_matches(['/', '\\']))
             .file_name()?
             .to_string_lossy()
@@ -5546,15 +5567,15 @@ impl RedeGerente {
         }
         let slug_ultima = slug_pasta(&ultima);
         let mut candidatos: Vec<String> = cat
-            .listar_bancadas()
+            .listar_workspaces()
             .ok()?
             .into_iter()
             .filter(|b| {
                 let nome = b.nome.trim();
-                !b.bancada_id.trim().is_empty()
+                !b.workspace_id.trim().is_empty()
                     && (nome.eq_ignore_ascii_case(ultima.trim()) || slug_pasta(nome) == slug_ultima)
             })
-            .map(|b| b.bancada_id.trim().to_string())
+            .map(|b| b.workspace_id.trim().to_string())
             .collect();
         candidatos.sort();
         candidatos.dedup();
@@ -5563,9 +5584,9 @@ impl RedeGerente {
         };
         let em_uso_por_outra = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-            cfg.bancadas.iter().any(|b| {
-                !bancada::mesmo_caminho(&b.caminho, caminho)
-                    && ler_bancada_id_existente(&b.caminho).as_deref() == Some(bid.as_str())
+            cfg.workspaces.iter().any(|b| {
+                !workspace::mesmo_caminho(&b.caminho, caminho)
+                    && ler_workspace_id_existente(&b.caminho).as_deref() == Some(bid.as_str())
             })
         };
         if em_uso_por_outra {
@@ -5583,15 +5604,15 @@ impl RedeGerente {
         device_id_ou_pub: &str,
         motivo: Option<String>,
     ) -> ResRede<ResultadoRevogacao> {
-        let (identidade, eventos_atuais, mut bancadas_cat, canais_cat) = {
+        let (identidade, eventos_atuais, mut workspaces_cat, canais_cat) = {
             let cat = CatalogoDono::abrir(&self.caminho_catalogo())?;
             let identidade = cat.obter_identidade()?.ok_or_else(|| {
                 ErroRede::Invalido("Rede Pessoal não inicializada neste dispositivo".into())
             })?;
             let eventos_atuais = cat.listar_log_dispositivos()?;
-            let bancadas_cat = cat.listar_bancadas()?;
+            let workspaces_cat = cat.listar_workspaces()?;
             let canais_cat = cat.listar_canais_catalogo()?;
-            (identidade, eventos_atuais, bancadas_cat, canais_cat)
+            (identidade, eventos_atuais, workspaces_cat, canais_cat)
         };
         let mut anel = self
             .chaveiro_carregar_anel_async(identidade.dono_id.clone())
@@ -5698,7 +5719,7 @@ impl RedeGerente {
             for r in &sobreviventes {
                 if r.papel == PapelDispositivo::Companion {
                     let aut: BTreeSet<String> =
-                        bancadas_autorizadas_para_par(&cat_aut, &estado_antes, r)?
+                        workspaces_autorizados_para_par(&cat_aut, &estado_antes, r)?
                             .into_iter()
                             .collect();
                     mapa.insert(r.device_pub, aut);
@@ -5706,18 +5727,18 @@ impl RedeGerente {
             }
             mapa
         };
-        let mut ids_bancada: BTreeSet<String> = bancadas_cat
+        let mut ids_workspace: BTreeSet<String> = workspaces_cat
             .iter()
-            .map(|b| b.bancada_id.clone())
+            .map(|b| b.workspace_id.clone())
             .collect();
-        ids_bancada.extend(anel.k_bancada.keys().cloned());
-        ids_bancada.extend(anel.k_cofre_sync.keys().cloned());
+        ids_workspace.extend(anel.k_workspace.keys().cloned());
+        ids_workspace.extend(anel.k_cofre_sync.keys().cloned());
 
-        for bid in &ids_bancada {
-            let escopo_b = format!("bancada:{bid}");
-            let v_b = prox_versao_escopo(&estado_antes, anel.k_bancada.get(bid), &escopo_b)?;
+        for bid in &ids_workspace {
+            let escopo_b = crate::contratos_v1::escopo_workspace(&bid);
+            let v_b = prox_versao_escopo(&estado_antes, anel.k_workspace.get(bid), &escopo_b)?;
             let nova_kb = ChaveSimetrica::gerar_aleatoria()?;
-            anel.k_bancada
+            anel.k_workspace
                 .entry(bid.clone())
                 .or_default()
                 .insert(v_b, *nova_kb.as_bytes());
@@ -5725,13 +5746,13 @@ impl RedeGerente {
             // A4: Sela a nova versão `v_b` E todas as versões históricas presentes no anel para
             // `Par` e `Companion` autorizado (nunca `Librarian`, nunca revogados, nunca `K_cofre_sync`),
             // garantindo que qualquer par/companion sincronize ops históricas de autores revogados!
-            if let Some(mapa_hist) = anel.k_bancada.get(bid) {
+            if let Some(mapa_hist) = anel.k_workspace.get(bid) {
                 for (&v_hist, k_hist) in mapa_hist {
                     selar_para_destinatarios(
                         &mut novos_envelopes,
                         &escopo_b,
                         v_hist,
-                        TipoChave::Bancada,
+                        TipoChave::Workspace,
                         k_hist,
                         &identidade.r_pub,
                         &sobreviventes,
@@ -5746,7 +5767,7 @@ impl RedeGerente {
                 }
             }
 
-            let escopo_c = format!("cofre:{bid}");
+            let escopo_c = crate::contratos_v1::escopo_cofre(&bid);
             let v_c = prox_versao_escopo(&estado_antes, anel.k_cofre_sync.get(bid), &escopo_c)?;
             let nova_kc = ChaveSimetrica::gerar_aleatoria()?;
             anel.k_cofre_sync
@@ -5765,7 +5786,7 @@ impl RedeGerente {
                 |r| r.papel == PapelDispositivo::Par,
             )?;
 
-            if let Some(bc) = bancadas_cat.iter_mut().find(|b| b.bancada_id == *bid) {
+            if let Some(bc) = workspaces_cat.iter_mut().find(|b| b.workspace_id == *bid) {
                 bc.chave_versao_vigente = v_b;
                 bc.chave_versao_cofre = v_c;
                 bc.atualizado_em = agora_iso.clone();
@@ -5838,10 +5859,10 @@ impl RedeGerente {
         let agora_secs = agora_unix_secs();
         let res_cat = (|| -> ResRede<()> {
             let mut cat = CatalogoDono::abrir(&self.caminho_catalogo())?;
-            let estado_rev = cat.anexar_evento_com_envelopes_e_bancadas(
+            let estado_rev = cat.anexar_evento_com_envelopes_e_workspaces(
                 &evento_rev,
                 &novos_envelopes,
-                &bancadas_cat,
+                &workspaces_cat,
                 agora_secs,
             )?;
             let _ = cat.sincronizar_canais_com_estado(&estado_rev, agora_secs);
@@ -5891,11 +5912,11 @@ impl RedeGerente {
             });
 
         let segredos_para_trocar = if algum_par_revogado {
-            let bancadas_cfg = {
+            let workspaces_cfg = {
                 let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-                cfg.bancadas.clone()
+                cfg.workspaces.clone()
             };
-            coletar_segredos_para_trocar(&bancadas_cfg)
+            coletar_segredos_para_trocar(&workspaces_cfg)
         } else {
             Vec::new()
         };
@@ -6670,14 +6691,14 @@ impl RedeGerente {
                 };
 
                 let mut catalogo_alvo: Option<(bool, Option<[u8; 32]>)> = None;
-                let mut bancadas_alvo: BTreeMap<String, Option<[u8; 32]>> = BTreeMap::new();
+                let mut workspaces_alvo: BTreeMap<String, Option<[u8; 32]>> = BTreeMap::new();
                 let mut watermarks_alvo: BTreeSet<String> = BTreeSet::new();
                 let mut cofres_alvo: BTreeMap<String, Option<[u8; 32]>> = BTreeMap::new();
                 let mut chats_alvo: BTreeMap<Option<String>, Option<[u8; 32]>> = BTreeMap::new();
 
                 let acumular = |sinal: SinalSyncLocal,
                                 catalogo: &mut Option<(bool, Option<[u8; 32]>)>,
-                                bancadas: &mut BTreeMap<String, Option<[u8; 32]>>,
+                                workspaces: &mut BTreeMap<String, Option<[u8; 32]>>,
                                 watermarks: &mut BTreeSet<String>,
                                 cofres: &mut BTreeMap<String, Option<[u8; 32]>>,
                                 chats: &mut BTreeMap<Option<String>, Option<[u8; 32]>>| {
@@ -6698,11 +6719,11 @@ impl RedeGerente {
                                 None => (publicar_novas, excluir_par),
                             });
                         }
-                        SinalSyncLocal::WatermarksBancada(bid) => {
+                        SinalSyncLocal::WatermarksWorkspace(bid) => {
                             watermarks.insert(bid);
                         }
-                        SinalSyncLocal::Bancada { alvo, excluir_par } => {
-                            bancadas
+                        SinalSyncLocal::Workspace { alvo, excluir_par } => {
+                            workspaces
                                 .entry(alvo)
                                 .and_modify(|prev| {
                                     // Se chegou mutação local (excluir_par = None) ou de outro par,
@@ -6738,7 +6759,7 @@ impl RedeGerente {
                 acumular(
                     primeiro,
                     &mut catalogo_alvo,
-                    &mut bancadas_alvo,
+                    &mut workspaces_alvo,
                     &mut watermarks_alvo,
                     &mut cofres_alvo,
                     &mut chats_alvo,
@@ -6759,7 +6780,7 @@ impl RedeGerente {
                             Some(s) => acumular(
                                 s,
                                 &mut catalogo_alvo,
-                                &mut bancadas_alvo,
+                                &mut workspaces_alvo,
                                 &mut watermarks_alvo,
                                 &mut cofres_alvo,
                                 &mut chats_alvo,
@@ -6775,7 +6796,7 @@ impl RedeGerente {
                         .await;
                 }
                 for bid in watermarks_alvo {
-                    if !gerente_push.bancada_habilitada_localmente(&bid) {
+                    if !gerente_push.workspace_habilitado_localmente(&bid) {
                         continue;
                     }
                     let pares = gerente_push.listar_canais_urgentes_normais();
@@ -6791,9 +6812,9 @@ impl RedeGerente {
                             .await;
                     }
                 }
-                for (alvo, excluir) in bancadas_alvo {
+                for (alvo, excluir) in workspaces_alvo {
                     gerente_push
-                        .processar_push_bancadas(Some(alvo.as_str()), excluir)
+                        .processar_push_workspaces(Some(alvo.as_str()), excluir)
                         .await;
                 }
                 for (alvo, excluir) in cofres_alvo {
@@ -6819,7 +6840,7 @@ impl RedeGerente {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Reconcilia arquivos P2 pendentes ao subir/retomar a rede.
             let g_init = Arc::clone(&gerente_carga);
-            let _ = tokio::task::spawn_blocking(move || g_init.enfileirar_p2_pendentes_todas_bancadas()).await;
+            let _ = tokio::task::spawn_blocking(move || g_init.enfileirar_p2_pendentes_todos_workspaces()).await;
             gerente_carga.bombear_fila_carga().await;
 
             loop {
@@ -6863,15 +6884,15 @@ impl RedeGerente {
         };
 
         let watcher = if self.watcher_habilitado {
-            let bancadas_w = self.listar_bancadas_para_watcher();
+            let workspaces_w = self.listar_workspaces_para_watcher();
             let g_w = Arc::clone(self);
-            match WatcherBancadas::iniciar(
+            match WatcherWorkspaces::iniciar(
                 self.pasta_atelier.clone(),
-                bancadas_w,
+                workspaces_w,
                 Arc::clone(&self.supressao_eco),
                 self.watcher_debounce,
                 Arc::new(move |bid: &str| {
-                    g_w.notificar_bancada_suja(bid);
+                    g_w.notificar_workspace_sujo(bid);
                 }),
             ) {
                 Ok(w) => {
@@ -7321,7 +7342,7 @@ impl RedeGerente {
                     // Ao conectar `canal_carga`, reconcilia P2 pendentes e dispara bombeamento.
                     let g_rec = Arc::clone(&gerente_cons);
                     let _ = tokio::task::spawn_blocking(move || {
-                        g_rec.enfileirar_p2_pendentes_todas_bancadas()
+                        g_rec.enfileirar_p2_pendentes_todos_workspaces()
                     })
                     .await;
                     gerente_cons.carga_acordar.notify_one();
@@ -7971,7 +7992,7 @@ impl RedeGerente {
             }
         });
 
-        let bancadas_autorizadas = self.janela.bancadas_autorizadas();
+        let workspaces_autorizados = self.janela.workspaces_autorizados();
         let pareamento_cancelado = self
             .pareamento_cancelado
             .lock()
@@ -7989,7 +8010,7 @@ impl RedeGerente {
             },
             move |solicitacao| {
                 let sol = solicitacao.clone();
-                let bancs = bancadas_autorizadas.clone();
+                let bancs = workspaces_autorizados.clone();
                 let g = Arc::clone(&gerente_emitir);
                 let cancelado = Arc::clone(&pareamento_cancelado);
                 async move {
@@ -8090,7 +8111,7 @@ impl RedeGerente {
         &self,
         tarefa_id: u64,
         solicitacao: &SolicitacaoDelegacao,
-        bancadas_autorizadas: &[String],
+        workspaces_autorizados: &[String],
         pareamento_cancelado: &AtomicBool,
     ) -> ResRede<(PacoteBoasVindas, DelegacaoEmitida)> {
         if pareamento_cancelado.load(Ordering::SeqCst) {
@@ -8156,15 +8177,15 @@ impl RedeGerente {
 
         match solicitacao.papel {
             PapelDispositivo::Par => {
-                for (bid, mapa_v) in &anel.k_bancada {
-                    let escopo = format!("bancada:{bid}");
+                for (bid, mapa_v) in &anel.k_workspace {
+                    let escopo = crate::contratos_v1::escopo_workspace(&bid);
                     if let Some((&v_max, _)) = mapa_v.iter().next_back() {
                         chaves_versao.insert(escopo.clone(), v_max);
                         for (&v, k) in mapa_v {
                             envelopes_novos.push(criar_envelope_chave(
                                 &escopo,
                                 v,
-                                TipoChave::Bancada,
+                                TipoChave::Workspace,
                                 &solicitacao.x25519_pub,
                                 k,
                             )?);
@@ -8177,21 +8198,21 @@ impl RedeGerente {
                 // (incluindo TODAS as versões históricas de `K_bancada` no anel para abrir ops
                 // históricas de autores revogados/aposentados), e NUNCA K_cofre_sync!
                 let mut vistas: BTreeSet<&str> = BTreeSet::new();
-                for bid_raw in bancadas_autorizadas {
-                    let bid = bid_raw.strip_prefix("bancada:").unwrap_or(bid_raw);
+                for bid_raw in workspaces_autorizados {
+                    let bid = bid_raw.strip_prefix(crate::contratos_v1::ESCOPO_PREFIXO_WORKSPACE_WIRE).unwrap_or(bid_raw);
                     if !vistas.insert(bid) {
                         continue;
                     }
-                    if let Some(mapa_v) = anel.k_bancada.get(bid)
+                    if let Some(mapa_v) = anel.k_workspace.get(bid)
                         && let Some((&v_max, _)) = mapa_v.iter().next_back()
                     {
-                        let escopo = format!("bancada:{bid}");
+                        let escopo = crate::contratos_v1::escopo_workspace(&bid);
                         chaves_versao.insert(escopo.clone(), v_max);
                         for (&v, k) in mapa_v {
                             envelopes_novos.push(criar_envelope_chave(
                                 &escopo,
                                 v,
-                                TipoChave::Bancada,
+                                TipoChave::Workspace,
                                 &solicitacao.x25519_pub,
                                 k,
                             )?);
@@ -8233,7 +8254,7 @@ impl RedeGerente {
         // REGRA DURA (§3.1): `K_cofre_sync` vai APENAS para `par` — NUNCA para `companion` nem `librarian`!
         if solicitacao.papel == PapelDispositivo::Par {
             for (bid, mapa_v) in &anel.k_cofre_sync {
-                let escopo = format!("cofre:{bid}");
+                let escopo = crate::contratos_v1::escopo_cofre(&bid);
                 if let Some((&v_max, _)) = mapa_v.iter().next_back() {
                     chaves_versao.insert(escopo.clone(), v_max);
                 }
@@ -8296,7 +8317,7 @@ impl RedeGerente {
                     "pareamento cancelado antes de gravar delegação no catálogo".into(),
                 ));
             }
-            let st = cat.anexar_evento_com_envelopes_e_bancadas(
+            let st = cat.anexar_evento_com_envelopes_e_workspaces(
                 &evento,
                 &envelopes_novos,
                 &[],
@@ -8325,14 +8346,14 @@ impl RedeGerente {
         };
         assinar_atestado(&mut atestado, &chave_admin);
 
-        let bancadas: Vec<BancadaCatalogo> = cat
-            .listar_bancadas()?
+        let workspaces: Vec<WorkspaceCatalogo> = cat
+            .listar_workspaces()?
             .into_iter()
             .filter(|b| match solicitacao.papel {
                 PapelDispositivo::Par => true,
-                PapelDispositivo::Companion => bancadas_autorizadas
+                PapelDispositivo::Companion => workspaces_autorizados
                     .iter()
-                    .any(|a| a.strip_prefix("bancada:").unwrap_or(a) == b.bancada_id),
+                    .any(|a| a.strip_prefix(crate::contratos_v1::ESCOPO_PREFIXO_WORKSPACE_WIRE).unwrap_or(a) == b.workspace_id),
                 PapelDispositivo::Librarian => false,
             })
             .collect();
@@ -8340,7 +8361,7 @@ impl RedeGerente {
         let payload_extra = serde_json::to_vec(&PayloadExtraBoasVindas {
             identidade: identidade.clone(),
             log_eventos,
-            bancadas,
+            workspaces,
             atestados: atestados_pares,
         })
         .map_err(|e| ErroRede::FormatoInvalido(format!("erro serializando payload_extra: {e}")))?;
@@ -8519,11 +8540,11 @@ impl RedeGerente {
         self: &Arc<Self>,
         par_pub: [u8; 32],
         tx_out: &mpsc::Sender<Vec<u8>>,
-        filtro_bancada: Option<String>,
+        filtro_workspace: Option<String>,
     ) {
         let g = Arc::clone(self);
         let Ok(Ok(pedidos)) = tokio::task::spawn_blocking(move || {
-            g.montar_watermarks_pedidos_para_par_sync(par_pub, filtro_bancada.as_deref())
+            g.montar_watermarks_pedidos_para_par_sync(par_pub, filtro_workspace.as_deref())
         })
         .await
         else {
@@ -8531,7 +8552,7 @@ impl RedeGerente {
         };
         for msg in pedidos {
             let bid_opt = match &msg {
-                MensagemP1::WatermarksPedido { bancada_id, .. } => Some(bancada_id.clone()),
+                MensagemP1::WatermarksPedido { workspace_id, .. } => Some(workspace_id.clone()),
                 _ => None,
             };
             if let Some(ref bid) = bid_opt {
@@ -8552,11 +8573,11 @@ impl RedeGerente {
         }
     }
 
-    fn limpar_em_voo(&self, par_pub: &[u8; 32], bancada_id: &str) {
+    fn limpar_em_voo(&self, par_pub: &[u8; 32], workspace_id: &str) {
         self.ultimo_seq_em_voo
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&(*par_pub, bancada_id.to_string()));
+            .remove(&(*par_pub, workspace_id.to_string()));
     }
 
     /// `true` se `tx` não pertence a nenhuma conexão urgente vigente do par: a conexão foi
@@ -8591,39 +8612,39 @@ impl RedeGerente {
         tx: &mpsc::Sender<Vec<u8>>,
         lote: SyncOpsLote,
     ) -> bool {
-        let bancada_id = lote.bancada_id.clone();
+        let workspace_id = lote.workspace_id.clone();
         let enviado = match serde_json::to_vec(&MensagemP1::SyncOpsLote(lote)) {
             Ok(bytes) => tx.send(bytes).await.is_ok(),
             Err(_) => false,
         };
         if !enviado {
-            self.limpar_em_voo(&par_pub, &bancada_id);
+            self.limpar_em_voo(&par_pub, &workspace_id);
             return false;
         }
         if self.canal_urgente_obsoleto(&par_pub, tx) {
-            self.limpar_em_voo(&par_pub, &bancada_id);
-            self.notificar_bancada_suja(&bancada_id);
+            self.limpar_em_voo(&par_pub, &workspace_id);
+            self.notificar_workspace_sujo(&workspace_id);
             return false;
         }
         true
     }
 
-    fn limpar_cofre_em_voo(&self, par_pub: &[u8; 32], bancada_id: &str) {
+    fn limpar_cofre_em_voo(&self, par_pub: &[u8; 32], workspace_id: &str) {
         self.cofre_seq_em_voo
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&(*par_pub, bancada_id.to_string()));
+            .remove(&(*par_pub, workspace_id.to_string()));
     }
 
     async fn enviar_watermarks_cofre_para_par(
         self: &Arc<Self>,
         par_pub: [u8; 32],
         tx_out: &mpsc::Sender<Vec<u8>>,
-        filtro_bancada: Option<String>,
+        filtro_workspace: Option<String>,
     ) {
         let g = Arc::clone(self);
         let Ok(Ok(pedidos)) = tokio::task::spawn_blocking(move || {
-            g.montar_watermarks_cofre_pedidos_para_par_sync(par_pub, filtro_bancada.as_deref())
+            g.montar_watermarks_cofre_pedidos_para_par_sync(par_pub, filtro_workspace.as_deref())
         })
         .await
         else {
@@ -8631,7 +8652,7 @@ impl RedeGerente {
         };
         for msg in pedidos {
             let bid_opt = match &msg {
-                MensagemP1::CofreWatermarksPedido { bancada_id, .. } => Some(bancada_id.clone()),
+                MensagemP1::CofreWatermarksPedido { workspace_id, .. } => Some(workspace_id.clone()),
                 _ => None,
             };
             if let Some(ref bid) = bid_opt {
@@ -8788,7 +8809,7 @@ impl RedeGerente {
             }
 
             MensagemP1::WatermarksPedido {
-                bancada_id,
+                workspace_id,
                 meu_ultimo_hlc,
                 poda_epoca,
                 poda_cutoff_hlc,
@@ -8799,7 +8820,7 @@ impl RedeGerente {
                 match tokio::task::spawn_blocking(move || {
                     g.tratar_watermarks_pedido_sync(
                         par_pub,
-                        &bancada_id,
+                        &workspace_id,
                         &meu_ultimo_hlc,
                         poda_epoca,
                         &poda_cutoff_hlc,
@@ -8815,12 +8836,12 @@ impl RedeGerente {
                         if let Some(pedido_rev) = res_wm.pedido_reverso
                             && let Ok(bytes) = serde_json::to_vec(&pedido_rev)
                             && tx_out.send(bytes).await.is_err()
-                            && let MensagemP1::WatermarksPedido { bancada_id, .. } = pedido_rev
+                            && let MensagemP1::WatermarksPedido { workspace_id, .. } = pedido_rev
                         {
                             self.watermarks_pedidos_em_aberto
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .remove(&(par_pub, bancada_id));
+                                .remove(&(par_pub, workspace_id));
                         }
                     }
                     Ok(Ok(None)) => {}
@@ -8839,13 +8860,13 @@ impl RedeGerente {
             }
 
             MensagemP1::WatermarksResposta {
-                bancada_id,
+                workspace_id,
                 seq_alvo_congelado,
                 ultimo_seq_que_tenho_de_ti,
                 poda_epoca,
                 poda_cutoff_hlc,
                 precisa_rebase,
-                bancada_ausente,
+                workspace_ausente,
                 encarnacao_id,
             } => {
                 // Desacoplado da conexão: reservar o "em voo" (no `spawn_blocking`) e enviar o lote
@@ -8856,18 +8877,18 @@ impl RedeGerente {
                 let g = Arc::clone(self);
                 let tx = tx_out.clone();
                 tokio::spawn(async move {
-                    let bid_ev = bancada_id.clone();
+                    let bid_ev = workspace_id.clone();
                     let g_blk = Arc::clone(&g);
                     match tokio::task::spawn_blocking(move || {
                         g_blk.tratar_watermarks_resposta_sync(
                             par_pub,
-                            &bancada_id,
+                            &workspace_id,
                             seq_alvo_congelado,
                             ultimo_seq_que_tenho_de_ti,
                             poda_epoca,
                             &poda_cutoff_hlc,
                             precisa_rebase,
-                            bancada_ausente,
+                            workspace_ausente,
                             &encarnacao_id,
                         )
                     })
@@ -8877,7 +8898,7 @@ impl RedeGerente {
                             if let Some(lote) = ef_wm.proximo_lote {
                                 g.enviar_lote_p1_reservado(par_pub, &tx, lote).await;
                             }
-                            if ef_wm.bancada_ausente {
+                            if ef_wm.workspace_ausente {
                                 let p1_em_dia = g.p1_em_dia_atual_async().await;
                                 g.emitir_tela(json!({
                                     "acao": "rede",
@@ -8924,7 +8945,7 @@ impl RedeGerente {
             }
 
             MensagemP1::SyncOpsLote(lote) => {
-                let bid_lote = lote.bancada_id.clone();
+                let bid_lote = lote.workspace_id.clone();
                 let g = Arc::clone(self);
                 match tokio::task::spawn_blocking(move || {
                     g.tratar_sync_ops_lote_sync(par_pub, lote)
@@ -8933,7 +8954,7 @@ impl RedeGerente {
                 {
                     Ok(Ok(Some(ef))) => {
                         let ack = MensagemP1::SyncAck {
-                            bancada_id: ef.bancada_id.clone(),
+                            workspace_id: ef.workspace_id.clone(),
                             ate_seq: ef.res.ate_seq,
                             ultimo_hlc: ef.res.ultimo_hlc.clone(),
                             aplicadas: ef.res.aplicadas,
@@ -8951,13 +8972,13 @@ impl RedeGerente {
                         // Relay multi-hop (A → B → C): propaga ops novas aos demais pares online
                         // sem devolver para o remetente `par_pub`.
                         if ef.res.aplicadas > 0 {
-                            self.notificar_bancada_para_relay(&ef.bancada_id, par_pub);
+                            self.notificar_workspace_para_relay(&ef.workspace_id, par_pub);
                         }
                         let p1_em_dia = self.p1_em_dia_atual_async().await;
                         self.emitir_tela(json!({
                             "acao": "rede",
                             "evento": "sync_p1",
-                            "bancada_id": ef.bancada_id,
+                            "bancada_id": ef.workspace_id,
                             "p1_em_dia": p1_em_dia,
                             "conflitos_salvos": ef.res.conflitos_salvos,
                             "aplicadas": ef.res.aplicadas,
@@ -8968,13 +8989,13 @@ impl RedeGerente {
                         // Selective Sync: bancada desabilitada localmente — informa `bancada_ausente`
                         // sem erro e sem emitir ACK falso, mantendo `p1_em_dia` íntegro no par!
                         let ausente = MensagemP1::WatermarksResposta {
-                            bancada_id: bid_lote,
+                            workspace_id: bid_lote,
                             seq_alvo_congelado: 0,
                             ultimo_seq_que_tenho_de_ti: 0,
                             poda_epoca: 0,
                             poda_cutoff_hlc: String::new(),
                             precisa_rebase: false,
-                            bancada_ausente: true,
+                            workspace_ausente: true,
                             encarnacao_id: String::new(),
                         };
                         if let Ok(bytes) = serde_json::to_vec(&ausente) {
@@ -8996,7 +9017,7 @@ impl RedeGerente {
             }
 
             MensagemP1::SyncAck {
-                bancada_id,
+                workspace_id,
                 ate_seq,
                 conflitos_salvos,
                 ..
@@ -9006,10 +9027,10 @@ impl RedeGerente {
                 let g = Arc::clone(self);
                 let tx = tx_out.clone();
                 let _ = tokio::spawn(async move {
-                    let bid_ev = bancada_id.clone();
+                    let bid_ev = workspace_id.clone();
                     let g_blk = Arc::clone(&g);
                     if let Ok(Ok(proximo_lote_opt)) = tokio::task::spawn_blocking(move || {
-                        g_blk.tratar_sync_ack_sync(par_pub, &bancada_id, ate_seq)
+                        g_blk.tratar_sync_ack_sync(par_pub, &workspace_id, ate_seq)
                     })
                     .await
                     {
@@ -9035,7 +9056,7 @@ impl RedeGerente {
                 self.emitir_tela(json!({
                     "acao": "rede",
                     "evento": "sync_p1",
-                    "bancada_id": fronteira.bancada_id,
+                    "bancada_id": fronteira.workspace_id,
                     "p1_em_dia": p1_em_dia,
                     "conflitos_salvos": 0,
                 }));
@@ -9043,7 +9064,7 @@ impl RedeGerente {
             }
 
             MensagemP1::CofreWatermarksPedido {
-                bancada_id,
+                workspace_id,
                 meu_ultimo_hlc,
                 poda_epoca,
                 poda_cutoff_hlc,
@@ -9054,7 +9075,7 @@ impl RedeGerente {
                 match tokio::task::spawn_blocking(move || {
                     g.tratar_cofre_watermarks_pedido_sync(
                         par_pub,
-                        &bancada_id,
+                        &workspace_id,
                         &meu_ultimo_hlc,
                         poda_epoca,
                         &poda_cutoff_hlc,
@@ -9070,12 +9091,12 @@ impl RedeGerente {
                         if let Some(pedido_rev) = res_wm.pedido_reverso
                             && let Ok(bytes) = serde_json::to_vec(&pedido_rev)
                             && tx_out.send(bytes).await.is_err()
-                            && let MensagemP1::CofreWatermarksPedido { bancada_id, .. } = pedido_rev
+                            && let MensagemP1::CofreWatermarksPedido { workspace_id, .. } = pedido_rev
                         {
                             self.cofre_watermarks_pedidos_em_aberto
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .remove(&(par_pub, bancada_id));
+                                .remove(&(par_pub, workspace_id));
                         }
                     }
                     Ok(Ok(None)) => {}
@@ -9094,7 +9115,7 @@ impl RedeGerente {
             }
 
             MensagemP1::CofreWatermarksResposta {
-                bancada_id,
+                workspace_id,
                 seq_alvo_congelado,
                 ultimo_seq_que_tenho_de_ti,
                 poda_epoca,
@@ -9107,7 +9128,7 @@ impl RedeGerente {
                 match tokio::task::spawn_blocking(move || {
                     g.tratar_cofre_watermarks_resposta_sync(
                         par_pub,
-                        &bancada_id,
+                        &workspace_id,
                         seq_alvo_congelado,
                         ultimo_seq_que_tenho_de_ti,
                         poda_epoca,
@@ -9120,7 +9141,7 @@ impl RedeGerente {
                 .await
                 {
                     Ok(Ok(Some(lote))) => {
-                        let bid_lote = lote.bancada_id.clone();
+                        let bid_lote = lote.workspace_id.clone();
                         if let Ok(bytes) = serde_json::to_vec(&MensagemP1::from(lote))
                             && tx_out.send(bytes).await.is_err()
                         {
@@ -9143,7 +9164,7 @@ impl RedeGerente {
             }
 
             MensagemP1::CofreOpsLote {
-                bancada_id,
+                workspace_id,
                 chave_versao,
                 seq_inicio,
                 seq_fim,
@@ -9151,7 +9172,7 @@ impl RedeGerente {
                 ops,
             } => {
                 let lote = LoteCofre {
-                    bancada_id,
+                    workspace_id,
                     chave_versao,
                     seq_inicio,
                     seq_fim,
@@ -9166,7 +9187,7 @@ impl RedeGerente {
                 {
                     Ok(Ok(Some(ef))) => {
                         let ack = MensagemP1::CofreAck {
-                            bancada_id: ef.bancada_id.clone(),
+                            workspace_id: ef.workspace_id.clone(),
                             ate_seq: ef.ate_seq,
                             ultimo_hlc: ef.ultimo_hlc,
                             aplicadas: ef.aplicadas,
@@ -9175,7 +9196,7 @@ impl RedeGerente {
                             let _ = tx_out.send(bytes).await;
                         }
                         if ef.aplicadas > 0 {
-                            self.notificar_cofre_para_relay(&ef.bancada_id, par_pub);
+                            self.notificar_cofre_para_relay(&ef.workspace_id, par_pub);
                         }
                         false
                     }
@@ -9194,18 +9215,18 @@ impl RedeGerente {
             }
 
             MensagemP1::CofreAck {
-                bancada_id,
+                workspace_id,
                 ate_seq,
                 ..
             } => {
                 let g = Arc::clone(self);
                 match tokio::task::spawn_blocking(move || {
-                    g.tratar_cofre_ack_sync(par_pub, &bancada_id, ate_seq)
+                    g.tratar_cofre_ack_sync(par_pub, &workspace_id, ate_seq)
                 })
                 .await
                 {
                     Ok(Ok(Some(proximo_lote))) => {
-                        let bid_lote = proximo_lote.bancada_id.clone();
+                        let bid_lote = proximo_lote.workspace_id.clone();
                         if let Ok(bytes) = serde_json::to_vec(&MensagemP1::from(proximo_lote))
                             && tx_out.send(bytes).await.is_err()
                         {
@@ -9697,31 +9718,31 @@ impl RedeGerente {
     fn snapshot_estado_rede_chat(&self) -> crate::conversa::chat::dominio::EstadoRedeChatSnapshot {
         // Rede "pausada" mantém o isolamento de bancadas privadas ativo, evitando misturar
         // membros privados em canais sincronizados enquanto a rede está temporariamente pausada.
-        let (rede_ativa, rede_online, bloqueado, ocultas, bancadas_cfg, selecao) = {
+        let (rede_ativa, rede_online, bloqueado, ocultas, workspaces_cfg, selecao) = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
             let r = &cfg.preferencias.rede;
             (
                 matches!(r.estado.as_str(), "ativa" | "pausada"),
                 r.estado == "ativa",
                 r.controle_remoto_bloqueado,
-                r.bancadas_ocultas.clone(),
-                cfg.bancadas.clone(),
-                r.bancadas_sincronizadas.is_some(),
+                r.workspaces_ocultos.clone(),
+                cfg.workspaces.clone(),
+                r.workspaces_sincronizados.is_some(),
             )
         };
         let mut privadas: HashSet<String> = ocultas.into_iter().collect();
         if selecao {
             // Selective Sync ligado: o que não está habilitado aqui também não sai da máquina
-            for b in &bancadas_cfg {
-                if let Some(bid) = ler_bancada_id_existente(&b.caminho)
-                    && !self.bancada_habilitada_localmente(&bid)
+            for b in &workspaces_cfg {
+                if let Some(bid) = ler_workspace_id_existente(&b.caminho)
+                    && !self.workspace_habilitado_localmente(&bid)
                 {
                     privadas.insert(bid);
                     privadas.insert(b.caminho.clone());
                 }
             }
         }
-        let mut nomes_bancadas = HashMap::new();
+        let mut nomes_workspaces = HashMap::new();
         let mut pares_online = HashMap::new();
         if rede_ativa {
             let online: Vec<[u8; 32]> = if rede_online {
@@ -9744,14 +9765,14 @@ impl RedeGerente {
                         pares_online.insert(reg.device_id, reg.nome);
                     }
                 }
-                if let Ok(lista) = cat.listar_bancadas() {
+                if let Ok(lista) = cat.listar_workspaces() {
                     for b in lista {
-                        nomes_bancadas.insert(b.bancada_id, b.nome);
+                        nomes_workspaces.insert(b.workspace_id, b.nome);
                     }
                 }
             }
         }
-        sync_chat::montar_snapshot_estado_rede(rede_ativa, bloqueado, privadas, pares_online, nomes_bancadas)
+        sync_chat::montar_snapshot_estado_rede(rede_ativa, bloqueado, privadas, pares_online, nomes_workspaces)
     }
 
     /// Decide e executa um `chat.chamar` recebido de `par_pub` (síncrono: roda em `spawn_blocking`).
@@ -9763,7 +9784,7 @@ impl RedeGerente {
             erro: Some(erro),
             duplicata: false,
         };
-        let (reg, bancadas_autorizadas, bloqueado) = match self.carregar_contexto_par_rpc_sync(&par_pub) {
+        let (reg, workspaces_autorizados, bloqueado) = match self.carregar_contexto_par_rpc_sync(&par_pub) {
             Ok(v) => v,
             Err(e) => return negar("nao_autorizado", e.to_string()),
         };
@@ -9771,24 +9792,24 @@ impl RedeGerente {
             Ok(d) => d,
             Err(e) => return negar("erro_interno", e.to_string()),
         };
-        let caminho = self.localizar_caminho_bancada_por_id(ped.bancada_id);
+        let caminho = self.localizar_caminho_workspace_por_id(ped.workspace_id);
         let privada = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-            let ocultas = &cfg.preferencias.rede.bancadas_ocultas;
-            ocultas.iter().any(|o| o == ped.bancada_id)
+            let ocultas = &cfg.preferencias.rede.workspaces_ocultos;
+            ocultas.iter().any(|o| o == ped.workspace_id)
                 || caminho
                     .as_deref()
-                    .is_some_and(|c| ocultas.iter().any(|o| bancada::mesmo_caminho(o, c)))
+                    .is_some_and(|c| ocultas.iter().any(|o| workspace::mesmo_caminho(o, c)))
         };
         let amb = AmbienteRpcChat {
             papel: reg.papel,
             par_pub,
             par_device_id: &reg.device_id,
             controle_remoto_bloqueado: bloqueado,
-            bancadas_autorizadas: &bancadas_autorizadas,
-            bancada_caminho: caminho,
-            bancada_habilitada: self.bancada_habilitada_localmente(ped.bancada_id),
-            bancada_privada: privada,
+            workspaces_autorizados: &workspaces_autorizados,
+            workspace_caminho: caminho,
+            workspace_habilitado: self.workspace_habilitado_localmente(ped.workspace_id),
+            workspace_privado: privada,
             local: &dev,
         };
         sync_chat::executar_chat_chamar(&amb, ped)
@@ -9800,7 +9821,7 @@ impl RedeGerente {
     fn resolver_executor_chat_sync(
         &self,
         executor_device_id: &str,
-        bancada_id: &str,
+        workspace_id: &str,
         conversa_uuid: &str,
         chamado_uuid: &str,
     ) -> ResRede<([u8; 32], u64)> {
@@ -9818,7 +9839,7 @@ impl RedeGerente {
             .ok_or_else(|| {
                 ErroRede::NaoAutorizado("o executor do chamado não é um Par ativo desta rede".into())
             })?;
-        let Some(caminho) = self.localizar_caminho_bancada_por_id(bancada_id) else {
+        let Some(caminho) = self.localizar_caminho_workspace_por_id(workspace_id) else {
             let acesso = self
                 .sync_chat
                 .lock()
@@ -9839,7 +9860,7 @@ impl RedeGerente {
         };
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
             .map_err(|e| ErroRede::Io(e.to_string()))?;
-        let conn = crate::db::abrir_conexao_sync(&bancada::banco_da(&caminho), &dev)
+        let conn = crate::db::abrir_conexao_sync(&workspace::banco_da(&caminho), &dev)
             .map_err(|e| ErroRede::Banco(e.to_string()))?;
         let id = crate::conversa::banco::conversa_id_por_uuid(&conn, conversa_uuid)
             .map_err(|e| ErroRede::Banco(e.to_string()))?
@@ -9863,7 +9884,7 @@ impl RedeGerente {
         let g = Arc::clone(self);
         let (executor, bid, conv, chamado) = (
             pedido.executor_device_id.clone(),
-            pedido.bancada_id.clone(),
+            pedido.workspace_id.clone(),
             pedido.conversa_uuid.clone(),
             pedido.chamado_uuid.clone(),
         );
@@ -9884,7 +9905,7 @@ impl RedeGerente {
             mensagem_uuid: pedido.mensagem_uuid.clone(),
             chamado_uuid: pedido.chamado_uuid.clone(),
             agente_uuid: pedido.agente_uuid.clone(),
-            bancada_id: pedido.bancada_id.clone(),
+            workspace_id: pedido.workspace_id.clone(),
             conversa_uuid: pedido.conversa_uuid.clone(),
             geracao_esperada: geracao,
             licenca: pedido.licenca,
@@ -9937,13 +9958,13 @@ impl RedeGerente {
         }))
     }
 
-    async fn processar_push_bancadas(
+    async fn processar_push_workspaces(
         self: &Arc<Self>,
-        filtro_bancada: Option<&str>,
+        filtro_workspace: Option<&str>,
         excluir_par: Option<[u8; 32]>,
     ) {
         let pares = self.listar_canais_urgentes_normais();
-        let filtro_owned = filtro_bancada.map(str::to_string);
+        let filtro_owned = filtro_workspace.map(str::to_string);
         for (par_pub, tx) in pares {
             if excluir_par == Some(par_pub) {
                 continue;
@@ -9972,7 +9993,7 @@ impl RedeGerente {
     ) {
         let g_sync = Arc::clone(self);
         let mudou = tokio::task::spawn_blocking(move || {
-            g_sync.sincronizar_bancadas_locais_no_catalogo_sync(publicar_novas)
+            g_sync.sincronizar_workspaces_locais_no_catalogo_sync(publicar_novas)
         })
         .await
         .ok()
@@ -10005,11 +10026,11 @@ impl RedeGerente {
 
     async fn processar_push_cofres(
         self: &Arc<Self>,
-        filtro_bancada: Option<&str>,
+        filtro_workspace: Option<&str>,
         excluir_par: Option<[u8; 32]>,
     ) {
         let pares = self.listar_canais_urgentes_cofre_normais();
-        let filtro_owned = filtro_bancada.map(str::to_string);
+        let filtro_owned = filtro_workspace.map(str::to_string);
         for (par_pub, tx) in pares {
             if excluir_par == Some(par_pub) {
                 continue;
@@ -10024,7 +10045,7 @@ impl RedeGerente {
                 continue;
             };
             for lote in lotes {
-                let bid_lote = lote.bancada_id.clone();
+                let bid_lote = lote.workspace_id.clone();
                 if let Ok(bytes) = serde_json::to_vec(&MensagemP1::from(lote))
                     && tx.send(bytes).await.is_err()
                 {
@@ -10075,7 +10096,7 @@ impl RedeGerente {
         }))
     }
 
-    fn sincronizar_bancadas_locais_no_catalogo_sync(&self, publicar_novas: bool) -> ResRede<bool> {
+    fn sincronizar_workspaces_locais_no_catalogo_sync(&self, publicar_novas: bool) -> ResRede<bool> {
         let caminho = self.caminho_catalogo();
         if !caminho.exists() {
             return Ok(false);
@@ -10089,16 +10110,16 @@ impl RedeGerente {
         };
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
             .map_err(|e| ErroRede::Io(e.to_string()))?;
-        let (bancadas_cfg, cfg_rede) = {
+        let (workspaces_cfg, cfg_rede) = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-            (cfg.bancadas.clone(), cfg.preferencias.rede.clone())
+            (cfg.workspaces.clone(), cfg.preferencias.rede.clone())
         };
-        let modo_seletivo_explicito = cfg_rede.bancadas_sincronizadas.is_some();
+        let modo_seletivo_explicito = cfg_rede.workspaces_sincronizados.is_some();
 
-        let existentes: HashMap<String, BancadaCatalogo> = cat
-            .listar_bancadas()?
+        let existentes: HashMap<String, WorkspaceCatalogo> = cat
+            .listar_workspaces()?
             .into_iter()
-            .map(|b| (b.bancada_id.clone(), b))
+            .map(|b| (b.workspace_id.clone(), b))
             .collect();
         let estado = cat.reconstruir_estado_atual()?;
         let proprio_pub = anel.device_ed25519_pub();
@@ -10107,29 +10128,29 @@ impl RedeGerente {
 
         let mut mudou = false;
 
-        for b in &bancadas_cfg {
-            let Some(bid) = obter_ou_garantir_bancada_id(&b.caminho, &dev)? else {
+        for b in &workspaces_cfg {
+            let Some(bid) = obter_ou_garantir_workspace_id(&b.caminho, &dev)? else {
                 continue;
             };
-            if cfg_rede.bancadas_ocultas.iter().any(|o| o == &bid) {
+            if cfg_rede.workspaces_ocultos.iter().any(|o| o == &bid) {
                 continue;
             }
             if let Some(mut reg_b) = existentes.get(&bid).cloned() {
-                if !bancada_habilitada_em_config(&cfg_rede, &bid) {
+                if !workspace_habilitado_em_config(&cfg_rede, &bid) {
                     continue;
                 }
                 if reg_b.nome != b.nome {
                     // Menor #7: Se existe outra bancada local com o mesmo nome que `reg_b.nome`,
                     // a renomeação remota (ou conflito "pasta_separada") foi recusada localmente
                     // por colisão — NÃO sobrescrever no catálogo com timestamp novo (evita ping-pong)!
-                    let recusada_por_colisao = bancadas_cfg.iter().any(|outra| {
-                        !bancada::mesmo_caminho(&outra.caminho, &b.caminho)
+                    let recusada_por_colisao = workspaces_cfg.iter().any(|outra| {
+                        !workspace::mesmo_caminho(&outra.caminho, &b.caminho)
                             && outra.nome.eq_ignore_ascii_case(&reg_b.nome)
                     });
                     if !recusada_por_colisao {
                         reg_b.nome = b.nome.clone();
                         reg_b.atualizado_em = crate::db::agora();
-                        cat.salvar_bancada(&reg_b)?;
+                        cat.salvar_workspace(&reg_b)?;
                         mudou = true;
                     }
                 }
@@ -10142,11 +10163,11 @@ impl RedeGerente {
             if modo_seletivo_explicito
                 || !publicar_novas
                 || !eh_admin
-                || eh_bancada_somente_local(&b.caminho)
+                || eh_workspace_somente_local(&b.caminho)
             {
                 continue;
             }
-            match crate::db::abrir_conexao_sync(&bancada::banco_da(&b.caminho), &dev) {
+            match crate::db::abrir_conexao_sync(&workspace::banco_da(&b.caminho), &dev) {
                 Ok(conn_b) => garantir_semente_p1_sync(&conn_b, &dev, &b.caminho),
                 Err(e) => eprintln!(
                     "[atelier-sync] aviso: falha abrindo '{}' para semear sync_ops (será retentado): {e}",
@@ -10158,7 +10179,7 @@ impl RedeGerente {
             let anel_anterior = anel.clone();
             let k_banc = ChaveSimetrica::gerar_aleatoria()?;
             let k_cofre = ChaveSimetrica::gerar_aleatoria()?;
-            anel.k_bancada
+            anel.k_workspace
                 .entry(bid.clone())
                 .or_default()
                 .insert(1, *k_banc.as_bytes());
@@ -10174,14 +10195,14 @@ impl RedeGerente {
                 .cloned()
                 .collect();
 
-            let escopo_banc = format!("bancada:{bid}");
-            let escopo_cofre = format!("cofre:{bid}");
+            let escopo_banc = crate::contratos_v1::escopo_workspace(&bid);
+            let escopo_cofre = crate::contratos_v1::escopo_cofre(&bid);
             let mut envelopes = Vec::new();
             selar_para_destinatarios(
                 &mut envelopes,
                 &escopo_banc,
                 1,
-                TipoChave::Bancada,
+                TipoChave::Workspace,
                 k_banc.as_bytes(),
                 &identidade.r_pub,
                 &sobreviventes,
@@ -10216,8 +10237,8 @@ impl RedeGerente {
                 &crate::db::agora(),
                 &sk,
             )?;
-            let nova_banc = BancadaCatalogo {
-                bancada_id: bid,
+            let nova_banc = WorkspaceCatalogo {
+                workspace_id: bid,
                 nome: b.nome.clone(),
                 chave_versao_vigente: 1,
                 chave_versao_cofre: 1,
@@ -10226,7 +10247,7 @@ impl RedeGerente {
             };
             // Menor #6: grava chaveiro ANTES do catálogo, com rollback se o commit do catálogo falhar.
             self.chaveiro.guardar_anel(&identidade.dono_id, &anel)?;
-            if let Err(e) = cat.anexar_evento_com_envelopes_e_bancadas(
+            if let Err(e) = cat.anexar_evento_com_envelopes_e_workspaces(
                 &ev,
                 &envelopes,
                 &[nova_banc],
@@ -10300,7 +10321,7 @@ impl RedeGerente {
             return Ok(None);
         }
 
-        let autorizadas = bancadas_autorizadas_para_par(&cat, &estado, reg_par)?;
+        let autorizadas = workspaces_autorizados_para_par(&cat, &estado, reg_par)?;
         let (mut payload, seq_max_log) = montar_payload_catalogo_sync(
             &cat,
             ultimo_seq_log,
@@ -10319,7 +10340,7 @@ impl RedeGerente {
             .get(&proprio_pub)
             .is_some_and(|r| r.papel == PapelDispositivo::Par)
         {
-            payload.minhas_bancadas_ativas = self.coletar_minhas_bancadas_ativas(&cat);
+            payload.meus_workspaces_ativos = self.coletar_meus_workspaces_ativos(&cat);
         }
         let (v_envio, k_cat) = escolher_chave_catalogo_envio(&anel, versao_catalogo)?;
         let sk = SigningKey::from_bytes(&anel.device_ed25519_priv);
@@ -10433,7 +10454,7 @@ impl RedeGerente {
                 );
             }
             let ativas_sanitizadas: Vec<String> = payload
-                .minhas_bancadas_ativas
+                .meus_workspaces_ativos
                 .iter()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
@@ -10443,7 +10464,7 @@ impl RedeGerente {
                 .collect();
             let mudou_presenca = {
                 let mut mapa = self
-                    .bancadas_por_par
+                    .workspaces_por_par
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 let prev = mapa.insert(par_pub, ativas_sanitizadas.clone());
@@ -10503,7 +10524,7 @@ impl RedeGerente {
                     for r in &sobreviventes {
                         if r.papel == PapelDispositivo::Companion {
                             let aut: BTreeSet<String> =
-                                bancadas_autorizadas_para_par(&cat, &estado_atual, r)?
+                                workspaces_autorizados_para_par(&cat, &estado_atual, r)?
                                     .into_iter()
                                     .collect();
                             mapa.insert(r.device_pub, aut);
@@ -10524,8 +10545,8 @@ impl RedeGerente {
                 let anel_antes_rebase = anel.clone();
                 let mut anel_rebase_mudou = false;
                 let mut novas_versoes_rebase: BTreeMap<String, u32> = BTreeMap::new();
-                let mut bancadas_atualizadas: Vec<BancadaCatalogo> = cat.listar_bancadas()?;
-                let mut bancadas_mudaram = false;
+                let mut workspaces_atualizados: Vec<WorkspaceCatalogo> = cat.listar_workspaces()?;
+                let mut workspaces_mudaram = false;
                 let agora_iso = crate::db::agora();
 
                 let mut envelopes_novos: Vec<EnvelopeChave> = Vec::new();
@@ -10560,12 +10581,12 @@ impl RedeGerente {
                             .get(escopo)
                             .copied()
                             .unwrap_or(0);
-                        let v_anel = if let Some(bid) = escopo.strip_prefix("bancada:") {
-                            anel.k_bancada
+                        let v_anel = if let Some(bid) = escopo.strip_prefix(crate::contratos_v1::ESCOPO_PREFIXO_WORKSPACE_WIRE) {
+                            anel.k_workspace
                                 .get(bid)
                                 .and_then(|m| m.keys().next_back().copied())
                                 .unwrap_or(0)
-                        } else if let Some(bid) = escopo.strip_prefix("cofre:") {
+                        } else if let Some(bid) = escopo.strip_prefix(crate::contratos_v1::ESCOPO_PREFIXO_COFRE_WIRE) {
                             anel.k_cofre_sync
                                 .get(bid)
                                 .and_then(|m| m.keys().next_back().copied())
@@ -10598,26 +10619,26 @@ impl RedeGerente {
                         versao
                     };
 
-                    if let Some(bid) = escopo.strip_prefix("bancada:") {
+                    if let Some(bid) = escopo.strip_prefix(crate::contratos_v1::ESCOPO_PREFIXO_WORKSPACE_WIRE) {
                         let chave_bytes = if rotacionar_nova_chave {
                             let nova_k = ChaveSimetrica::gerar_aleatoria()?;
                             let bytes = *nova_k.as_bytes();
-                            anel.k_bancada
+                            anel.k_workspace
                                 .entry(bid.to_string())
                                 .or_default()
                                 .insert(versao_final, bytes);
                             anel_rebase_mudou = true;
-                            if let Some(bc) = bancadas_atualizadas
+                            if let Some(bc) = workspaces_atualizados
                                 .iter_mut()
-                                .find(|b| b.bancada_id == bid)
+                                .find(|b| b.workspace_id == bid)
                             {
                                 bc.chave_versao_vigente = versao_final;
                                 bc.atualizado_em = agora_iso.clone();
-                                bancadas_mudaram = true;
+                                workspaces_mudaram = true;
                             }
                             Some(bytes)
                         } else {
-                            anel.k_bancada.get(bid).and_then(|m| m.get(&versao)).copied()
+                            anel.k_workspace.get(bid).and_then(|m| m.get(&versao)).copied()
                         };
                         if let Some(k) = chave_bytes {
                             novas_versoes_rebase.insert(escopo.clone(), versao_final);
@@ -10626,7 +10647,7 @@ impl RedeGerente {
                                 &mut envelopes_novos,
                                 escopo,
                                 versao_final,
-                                TipoChave::Bancada,
+                                TipoChave::Workspace,
                                 &k,
                                 &identidade.r_pub,
                                 &sobreviventes,
@@ -10639,7 +10660,7 @@ impl RedeGerente {
                                 },
                             )?;
                         }
-                    } else if let Some(bid) = escopo.strip_prefix("cofre:") {
+                    } else if let Some(bid) = escopo.strip_prefix(crate::contratos_v1::ESCOPO_PREFIXO_COFRE_WIRE) {
                         let chave_bytes = if rotacionar_nova_chave {
                             let nova_k = ChaveSimetrica::gerar_aleatoria()?;
                             let bytes = *nova_k.as_bytes();
@@ -10648,13 +10669,13 @@ impl RedeGerente {
                                 .or_default()
                                 .insert(versao_final, bytes);
                             anel_rebase_mudou = true;
-                            if let Some(bc) = bancadas_atualizadas
+                            if let Some(bc) = workspaces_atualizados
                                 .iter_mut()
-                                .find(|b| b.bancada_id == bid)
+                                .find(|b| b.workspace_id == bid)
                             {
                                 bc.chave_versao_cofre = versao_final;
                                 bc.atualizado_em = agora_iso.clone();
-                                bancadas_mudaram = true;
+                                workspaces_mudaram = true;
                             }
                             Some(bytes)
                         } else {
@@ -10785,15 +10806,15 @@ impl RedeGerente {
                     &ev_loc.criado_em,
                     &sk,
                 )?;
-                let bancadas_salvar: &[BancadaCatalogo] = if bancadas_mudaram {
-                    &bancadas_atualizadas
+                let workspaces_salvar: &[WorkspaceCatalogo] = if workspaces_mudaram {
+                    &workspaces_atualizados
                 } else {
                     &[]
                 };
-                match cat.anexar_evento_com_envelopes_e_bancadas(
+                match cat.anexar_evento_com_envelopes_e_workspaces(
                     &ev_reassinado,
                     &envelopes_novos,
-                    bancadas_salvar,
+                    workspaces_salvar,
                     agora_unix_secs(),
                 ) {
                     Ok(estado_reassinado) => {
@@ -10828,36 +10849,36 @@ impl RedeGerente {
 
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
             .map_err(|e| ErroRede::Io(e.to_string()))?;
-        let bancadas_cat = cat.obter_ou_listar_bancadas_sync()?;
+        let workspaces_cat = cat.obter_ou_listar_workspaces_sync()?;
         let ativa_antes_conc = self.ativa_atual();
         let conc = {
             let (cfg_arc, caminho_cfg) = self.estado_cfg_atual();
             let mesmo_arc = Arc::ptr_eq(&self.cfg, &cfg_arc);
             let (res_conc, bancs_pos) = {
                 let mut cfg_guard = self.cfg.write().unwrap_or_else(|e| e.into_inner());
-                let r = conciliar_bancadas_com_config(
+                let r = conciliar_workspaces_com_config(
                     &self.pasta_atelier,
                     &mut cfg_guard,
                     &cat,
-                    &bancadas_cat,
+                    &workspaces_cat,
                     &dev,
                 )?;
                 if r.config_mudou && caminho_cfg != self.pasta_atelier.join("config.toml") {
-                    let _ = bancada::salvar_em(&caminho_cfg, &cfg_guard);
+                    let _ = workspace::salvar_em(&caminho_cfg, &cfg_guard);
                 }
-                let bs = cfg_guard.bancadas.clone();
+                let bs = cfg_guard.workspaces.clone();
                 (r, bs)
             };
             if !mesmo_arc && res_conc.config_mudou {
                 let mut cfg_est = cfg_arc.write().unwrap_or_else(|e| e.into_inner());
-                cfg_est.bancadas = bancs_pos;
-                let _ = bancada::salvar_em(&caminho_cfg, &cfg_est);
+                cfg_est.workspaces = bancs_pos;
+                let _ = workspace::salvar_em(&caminho_cfg, &cfg_est);
             }
             res_conc
         };
-        if !conc.bancadas_criadas.is_empty() || !conc.bancadas_renomeadas.is_empty() {
-            if !conc.bancadas_criadas.is_empty() {
-                self.sincronizar_bancadas_watcher();
+        if !conc.workspaces_criados.is_empty() || !conc.workspaces_renomeados.is_empty() {
+            if !conc.workspaces_criados.is_empty() {
+                self.sincronizar_workspaces_watcher();
                 // Selective Sync: anuncia imediatamente aos pares o novo `minhas_bancadas_ativas`
                 // agora incluindo a(s) bancada(s) recém-criadas localmente.
                 precisa_push_catalogo_volta = true;
@@ -10866,11 +10887,11 @@ impl RedeGerente {
             self.emitir_tela(json!({
                 "acao": "rede",
                 "evento": "bancadas_mudaram",
-                "criadas": conc.bancadas_criadas.len(),
-                "renomeadas": conc.bancadas_renomeadas.len(),
+                "criadas": conc.workspaces_criados.len(),
+                "renomeadas": conc.workspaces_renomeados.len(),
             }));
             if Self::ativa_mudou(&ativa_antes_conc, &self.ativa_atual()) {
-                self.emitir_tela(json!({ "acao": "bancada" }));
+                self.emitir_tela(json!({ "acao": "workspace_ativo" }));
             }
         }
         if !conc.conflitos_detectados.is_empty() {
@@ -10886,7 +10907,7 @@ impl RedeGerente {
         // `bancada::salvar_em`, solta o lock, reavalia orquestrador fora do lock e emite WS.
         if !res.preferencias_atualizadas.is_empty() {
             let (cfg_arc, caminho_cfg) = self.estado_cfg_atual();
-            let (aplicadas, orq_mudou, prefs_finais, bancadas_caminhos) = {
+            let (aplicadas, orq_mudou, prefs_finais, workspaces_caminhos) = {
                 let mut cfg_guard = cfg_arc.write().unwrap_or_else(|e| e.into_inner());
                 let (aplicadas, orq_mudou) = aplicar_preferencias_globais_validadas(
                     &mut cfg_guard.preferencias,
@@ -10894,14 +10915,14 @@ impl RedeGerente {
                     &self.pasta_atelier,
                 );
                 if aplicadas > 0 {
-                    if let Err(e) = bancada::salvar_em(&caminho_cfg, &cfg_guard) {
+                    if let Err(e) = workspace::salvar_em(&caminho_cfg, &cfg_guard) {
                         eprintln!(
                             "atelier: falha salvando preferências globais sincronizadas: {e}"
                         );
                     }
                     let prefs_clone = cfg_guard.preferencias.clone();
                     let cams: Vec<String> = cfg_guard
-                        .bancadas
+                        .workspaces
                         .iter()
                         .map(|b| b.caminho.clone())
                         .collect();
@@ -10911,7 +10932,7 @@ impl RedeGerente {
                 }
             };
             if orq_mudou {
-                crate::conversa::orquestra::reavaliar(&bancadas_caminhos);
+                crate::conversa::orquestra::reavaliar(&workspaces_caminhos);
             }
             if aplicadas > 0
                 && let Some(prefs_ws) = prefs_finais
@@ -10956,7 +10977,7 @@ impl RedeGerente {
     fn montar_watermarks_pedidos_para_par_sync(
         &self,
         par_pub: [u8; 32],
-        filtro_bancada: Option<&str>,
+        filtro_workspace: Option<&str>,
     ) -> ResRede<Vec<MensagemP1>> {
         let caminho_cat = self.caminho_catalogo();
         if !caminho_cat.exists() {
@@ -10991,34 +11012,34 @@ impl RedeGerente {
             return Ok(Vec::new());
         }
 
-        let autorizadas: BTreeSet<String> = bancadas_autorizadas_para_par(&cat, &estado, reg_par)?
+        let autorizadas: BTreeSet<String> = workspaces_autorizados_para_par(&cat, &estado, reg_par)?
             .into_iter()
             .collect();
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
             .map_err(|e| ErroRede::Io(e.to_string()))?;
-        let bancadas_cfg = {
+        let workspaces_cfg = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-            cfg.bancadas.clone()
+            cfg.workspaces.clone()
         };
 
         let mut pedidos = Vec::new();
-        for b in &bancadas_cfg {
-            let Some(bid) = ler_bancada_id_existente(&b.caminho) else {
+        for b in &workspaces_cfg {
+            let Some(bid) = ler_workspace_id_existente(&b.caminho) else {
                 continue;
             };
-            if !self.bancada_habilitada_localmente(&bid) {
+            if !self.workspace_habilitado_localmente(&bid) {
                 continue;
             }
-            if !autorizadas.contains(&bid) || !anel.k_bancada.contains_key(&bid) {
+            if !autorizadas.contains(&bid) || !anel.k_workspace.contains_key(&bid) {
                 continue;
             }
-            if let Some(f) = filtro_bancada
+            if let Some(f) = filtro_workspace
                 && f != bid
-                && !bancada::mesmo_caminho(&b.caminho, f)
+                && !workspace::mesmo_caminho(&b.caminho, f)
             {
                 continue;
             }
-            let arq = bancada::banco_da(&b.caminho);
+            let arq = workspace::banco_da(&b.caminho);
             if !arq.exists() {
                 continue;
             }
@@ -11026,12 +11047,12 @@ impl RedeGerente {
                 continue;
             };
             garantir_semente_p1_sync(&conn, &dev, &b.caminho);
-            registrar_dono_local_na_bancada(&conn, &identidade.dono_id);
+            registrar_dono_local_no_workspace(&conn, &identidade.dono_id);
             let Ok(wm) = ler_estado_watermark(&conn, &reg_par.device_id) else {
                 continue;
             };
             pedidos.push(MensagemP1::WatermarksPedido {
-                bancada_id: wm.bancada_id,
+                workspace_id: wm.workspace_id,
                 meu_max_seq_local: wm.meu_max_seq_local,
                 meu_ultimo_hlc: wm.meu_ultimo_hlc,
                 poda_epoca: wm.poda_epoca,
@@ -11045,7 +11066,7 @@ impl RedeGerente {
     fn tratar_watermarks_pedido_sync(
         &self,
         par_pub: [u8; 32],
-        bancada_id: &str,
+        workspace_id: &str,
         meu_ultimo_hlc_rem: &str,
         poda_epoca_rem: i64,
         poda_cutoff_rem: &str,
@@ -11059,18 +11080,18 @@ impl RedeGerente {
             return Ok(None);
         };
         let estado = cat.reconstruir_estado_atual()?;
-        let reg_par = exigir_par_autorizado_bancada(&cat, &estado, &par_pub, bancada_id)?;
+        let reg_par = exigir_par_autorizado_workspace(&cat, &estado, &par_pub, workspace_id)?;
 
         let resposta_ausente = || {
             Ok(Some(RespostaWatermarksPedido {
                 resposta: MensagemP1::WatermarksResposta {
-                    bancada_id: bancada_id.to_string(),
+                    workspace_id: workspace_id.to_string(),
                     seq_alvo_congelado: 0,
                     ultimo_seq_que_tenho_de_ti: 0,
                     poda_epoca: 0,
                     poda_cutoff_hlc: String::new(),
                     precisa_rebase: false,
-                    bancada_ausente: true,
+                    workspace_ausente: true,
                     encarnacao_id: String::new(),
                 },
                 pedido_reverso: None,
@@ -11079,7 +11100,7 @@ impl RedeGerente {
 
         // Selective Sync por máquina: se a bancada está desabilitada ou oculta nesta máquina,
         // responde `bancada_ausente = true` sem abrir banco nem baixar nada!
-        if !self.bancada_habilitada_localmente(bancada_id) {
+        if !self.workspace_habilitado_localmente(workspace_id) {
             return resposta_ausente();
         }
 
@@ -11087,17 +11108,17 @@ impl RedeGerente {
         // (ex.: conflito de nome pendente ou bancada removida), responde explicitamente
         // `bancada_ausente = true` em vez de silêncio `Ok(None)`.
         if anel
-            .k_bancada
-            .get(bancada_id)
+            .k_workspace
+            .get(workspace_id)
             .and_then(|m| m.iter().next_back())
             .is_none()
         {
             return resposta_ausente();
         }
-        let Some(caminho_banc) = self.localizar_caminho_bancada_por_id(bancada_id) else {
+        let Some(caminho_banc) = self.localizar_caminho_workspace_por_id(workspace_id) else {
             return resposta_ausente();
         };
-        let arq_banc = bancada::banco_da(&caminho_banc);
+        let arq_banc = workspace::banco_da(&caminho_banc);
         if !arq_banc.exists() {
             return resposta_ausente();
         }
@@ -11105,20 +11126,20 @@ impl RedeGerente {
             .map_err(|e| ErroRede::Io(e.to_string()))?;
         let conn = crate::db::abrir_conexao_sync(&arq_banc, &dev)?;
         garantir_semente_p1_sync(&conn, &dev, &caminho_banc);
-        registrar_dono_local_na_bancada(&conn, &identidade.dono_id);
+        registrar_dono_local_no_workspace(&conn, &identidade.dono_id);
 
         // M6: Se o par recriou o atelier.db com novo `encarnacao_id`, zera watermarks, fronteira e em-voo!
         let resetou_enc =
             verificar_e_atualizar_encarnacao_peer(&conn, &reg_par.device_id, encarnacao_id_rem)?;
         {
             let mut r = self.fronteira_p1.lock().unwrap_or_else(|e| e.into_inner());
-            r.limpar_bancada_ausente(bancada_id, &par_pub);
+            r.limpar_workspace_ausente(workspace_id, &par_pub);
             if resetou_enc {
-                r.remover(bancada_id, &par_pub);
+                r.remover(workspace_id, &par_pub);
             }
         }
         if resetou_enc {
-            self.limpar_em_voo(&par_pub, bancada_id);
+            self.limpar_em_voo(&par_pub, workspace_id);
         }
 
         let wm = ler_estado_watermark(&conn, &reg_par.device_id)?;
@@ -11145,17 +11166,17 @@ impl RedeGerente {
             .fronteira_p1
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .fronteira(bancada_id, &par_pub)
+            .fronteira(workspace_id, &par_pub)
             .is_some();
 
         let resposta = MensagemP1::WatermarksResposta {
-            bancada_id: bancada_id.to_string(),
+            workspace_id: workspace_id.to_string(),
             seq_alvo_congelado,
             ultimo_seq_que_tenho_de_ti,
             poda_epoca: wm.poda_epoca,
             poda_cutoff_hlc: wm.poda_cutoff_hlc.clone(),
             precisa_rebase,
-            bancada_ausente: false,
+            workspace_ausente: false,
             encarnacao_id: wm.encarnacao_id.clone(),
         };
 
@@ -11164,7 +11185,7 @@ impl RedeGerente {
         // fechar a direção reversa (sem fronteira ou há ops pendentes sem lote em voo),
         // enviamos um `WatermarksPedido` reverso para disparar o streaming sob demanda
         // exclusivamente em `tratar_watermarks_resposta_sync`.
-        let chave_par = (par_pub, bancada_id.to_string());
+        let chave_par = (par_pub, workspace_id.to_string());
         let tem_em_voo = self
             .ultimo_seq_em_voo
             .lock()
@@ -11182,7 +11203,7 @@ impl RedeGerente {
         };
 
         let pedido_reverso = enviar_reverso.then(|| MensagemP1::WatermarksPedido {
-            bancada_id: bancada_id.to_string(),
+            workspace_id: workspace_id.to_string(),
             meu_max_seq_local: wm.meu_max_seq_local,
             meu_ultimo_hlc: wm.meu_ultimo_hlc,
             poda_epoca: wm.poda_epoca,
@@ -11200,19 +11221,19 @@ impl RedeGerente {
     fn tratar_watermarks_resposta_sync(
         &self,
         par_pub: [u8; 32],
-        bancada_id: &str,
+        workspace_id: &str,
         seq_alvo_congelado: i64,
         ultimo_seq_que_tenho_de_ti: i64,
         poda_epoca_rem: i64,
         poda_cutoff_rem: &str,
         precisa_rebase_rem: bool,
-        bancada_ausente: bool,
+        workspace_ausente: bool,
         encarnacao_id_rem: &str,
     ) -> ResRede<EfeitoWatermarksResposta> {
         self.watermarks_pedidos_em_aberto
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&(par_pub, bancada_id.to_string()));
+            .remove(&(par_pub, workspace_id.to_string()));
 
         let cat = CatalogoDono::abrir(&self.caminho_catalogo())?;
         let Some(identidade) = cat.obter_identidade()? else {
@@ -11222,33 +11243,33 @@ impl RedeGerente {
             return Ok(EfeitoWatermarksResposta::vazio());
         };
         let estado = cat.reconstruir_estado_atual()?;
-        let reg_par = exigir_par_autorizado_bancada(&cat, &estado, &par_pub, bancada_id)?;
+        let reg_par = exigir_par_autorizado_workspace(&cat, &estado, &par_pub, workspace_id)?;
 
         // A2: O par online respondeu explicitamente que não possui esta bancada localmente
         // (ex.: conflito pendente ou removida). Marca como ausente sem travar `p1_em_dia`.
-        if bancada_ausente {
+        if workspace_ausente {
             self.fronteira_p1
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .marcar_bancada_ausente(bancada_id, par_pub);
-            self.limpar_em_voo(&par_pub, bancada_id);
+                .marcar_workspace_ausente(workspace_id, par_pub);
+            self.limpar_em_voo(&par_pub, workspace_id);
             return Ok(EfeitoWatermarksResposta {
                 fronteira: None,
                 proximo_lote: None,
-                bancada_ausente: true,
+                workspace_ausente: true,
                 _precisa_rebase_local: false,
             });
         }
 
         // Selective Sync: ignora resposta de bancada desabilitada localmente sem erro.
-        if !self.bancada_habilitada_localmente(bancada_id) {
-            self.limpar_em_voo(&par_pub, bancada_id);
+        if !self.workspace_habilitado_localmente(workspace_id) {
+            self.limpar_em_voo(&par_pub, workspace_id);
             return Ok(EfeitoWatermarksResposta::vazio());
         }
 
         let Some((v_vig, k_bytes)) = anel
-            .k_bancada
-            .get(bancada_id)
+            .k_workspace
+            .get(workspace_id)
             .and_then(|m| m.iter().next_back())
             .map(|(&v, &k)| (v, k))
         else {
@@ -11256,14 +11277,14 @@ impl RedeGerente {
         };
         let k_banc = ChaveSimetrica::de_bytes(k_bytes);
 
-        let Some(caminho_banc) = self.localizar_caminho_bancada_por_id(bancada_id) else {
+        let Some(caminho_banc) = self.localizar_caminho_workspace_por_id(workspace_id) else {
             return Ok(EfeitoWatermarksResposta::vazio());
         };
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
             .map_err(|e| ErroRede::Io(e.to_string()))?;
-        let conn = crate::db::abrir_conexao_sync(&bancada::banco_da(&caminho_banc), &dev)?;
+        let conn = crate::db::abrir_conexao_sync(&workspace::banco_da(&caminho_banc), &dev)?;
         garantir_semente_p1_sync(&conn, &dev, &caminho_banc);
-        registrar_dono_local_na_bancada(&conn, &identidade.dono_id);
+        registrar_dono_local_no_workspace(&conn, &identidade.dono_id);
 
         // M6: Se o par recriou o banco com novo `encarnacao_id`, zera watermarks, fronteira e em-voo!
         let resetou_enc =
@@ -11272,8 +11293,8 @@ impl RedeGerente {
             self.fronteira_p1
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remover(bancada_id, &par_pub);
-            self.limpar_em_voo(&par_pub, bancada_id);
+                .remover(workspace_id, &par_pub);
+            self.limpar_em_voo(&par_pub, workspace_id);
         }
 
         let ja_recebido = ler_ultimo_seq_recebido(&conn, &reg_par.device_id)?;
@@ -11288,8 +11309,8 @@ impl RedeGerente {
 
         let fronteira = {
             let mut r = self.fronteira_p1.lock().unwrap_or_else(|e| e.into_inner());
-            r.congelar_alvo(bancada_id, par_pub, seq_alvo_congelado, ja_recebido);
-            r.atualizar_inbox(bancada_id, par_pub, wm.inbox_pendentes)
+            r.congelar_alvo(workspace_id, par_pub, seq_alvo_congelado, ja_recebido);
+            r.atualizar_inbox(workspace_id, par_pub, wm.inbox_pendentes)
         };
 
         let desde_seq = if resetou_enc {
@@ -11307,17 +11328,17 @@ impl RedeGerente {
         };
 
         // M3: Streaming sob demanda — lê e envia NO MÁXIMO 1 lote; o restante avança via `SyncAck`.
-        let escopo_banc = format!("bancada:{bancada_id}");
+        let escopo_banc = crate::contratos_v1::escopo_workspace(&workspace_id);
         let proximo_lote = if let Some(reserva) = ReservaEmVoo::tentar_reservar(
             &self.ultimo_seq_em_voo,
             par_pub,
-            bancada_id,
+            workspace_id,
             desde_seq,
         ) {
             let sk = SigningKey::from_bytes(&anel.device_ed25519_priv);
             let lote_opt = ler_lote_para_peer(
                 &conn,
-                bancada_id,
+                workspace_id,
                 &reg_par.device_id,
                 desde_seq,
                 &k_banc,
@@ -11328,7 +11349,7 @@ impl RedeGerente {
                 |dev_id| {
                     let (autor_pub, v_relay) =
                         resolver_autor_para_relay(&estado, dev_id, &escopo_banc, v_vig)?;
-                    let kb = anel.k_bancada_versao(bancada_id, v_relay)?;
+                    let kb = anel.k_workspace_versao(workspace_id, v_relay)?;
                     Some((autor_pub, v_relay, ChaveSimetrica::de_bytes(*kb)))
                 },
             )?;
@@ -11345,7 +11366,7 @@ impl RedeGerente {
         Ok(EfeitoWatermarksResposta {
             fronteira: Some(fronteira),
             proximo_lote,
-            bancada_ausente: false,
+            workspace_ausente: false,
             _precisa_rebase_local: precisa_rebase_local,
         })
     }
@@ -11353,7 +11374,7 @@ impl RedeGerente {
     fn coletar_lotes_push_para_par_sync(
         &self,
         par_pub: [u8; 32],
-        filtro_bancada: Option<&str>,
+        filtro_workspace: Option<&str>,
     ) -> ResRede<Vec<SyncOpsLote>> {
         let caminho_cat = self.caminho_catalogo();
         if !caminho_cat.exists() {
@@ -11380,15 +11401,15 @@ impl RedeGerente {
             return Ok(Vec::new());
         }
 
-        let autorizadas: BTreeSet<String> = bancadas_autorizadas_para_par(&cat, &estado, reg_par)?
+        let autorizadas: BTreeSet<String> = workspaces_autorizados_para_par(&cat, &estado, reg_par)?
             .into_iter()
             .collect();
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
             .map_err(|e| ErroRede::Io(e.to_string()))?;
         let sk = SigningKey::from_bytes(&anel.device_ed25519_priv);
-        let bancadas_cfg = {
+        let workspaces_cfg = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-            cfg.bancadas.clone()
+            cfg.workspaces.clone()
         };
 
         let rastreador_snap = self
@@ -11398,34 +11419,34 @@ impl RedeGerente {
             .clone();
 
         let mut lotes_unitarios = Vec::new();
-        for b in &bancadas_cfg {
-            let Some(bid) = ler_bancada_id_existente(&b.caminho) else {
+        for b in &workspaces_cfg {
+            let Some(bid) = ler_workspace_id_existente(&b.caminho) else {
                 continue;
             };
-            if !self.bancada_habilitada_localmente(&bid) {
+            if !self.workspace_habilitado_localmente(&bid) {
                 continue;
             }
-            if rastreador_snap.bancada_ausente_no_par(&bid, &par_pub) {
+            if rastreador_snap.workspace_ausente_no_par(&bid, &par_pub) {
                 continue;
             }
             if !autorizadas.contains(&bid) {
                 continue;
             }
-            if let Some(f) = filtro_bancada
+            if let Some(f) = filtro_workspace
                 && f != bid
-                && !bancada::mesmo_caminho(&b.caminho, f)
+                && !workspace::mesmo_caminho(&b.caminho, f)
             {
                 continue;
             }
             let Some((v_vig, k_bytes)) = anel
-                .k_bancada
+                .k_workspace
                 .get(&bid)
                 .and_then(|m| m.iter().next_back())
                 .map(|(&v, &k)| (v, k))
             else {
                 continue;
             };
-            let arq = bancada::banco_da(&b.caminho);
+            let arq = workspace::banco_da(&b.caminho);
             if !arq.exists() {
                 continue;
             }
@@ -11433,7 +11454,7 @@ impl RedeGerente {
                 continue;
             };
             garantir_semente_p1_sync(&conn, &dev, &b.caminho);
-            registrar_dono_local_na_bancada(&conn, &identidade.dono_id);
+            registrar_dono_local_no_workspace(&conn, &identidade.dono_id);
             let Ok(wm) = ler_estado_watermark(&conn, &reg_par.device_id) else {
                 continue;
             };
@@ -11447,7 +11468,7 @@ impl RedeGerente {
                 continue;
             };
             let k_banc = ChaveSimetrica::de_bytes(k_bytes);
-            let escopo_banc = format!("bancada:{bid}");
+            let escopo_banc = crate::contratos_v1::escopo_workspace(&bid);
             if let Ok(Some(lote)) = ler_lote_para_peer(
                 &conn,
                 &bid,
@@ -11461,7 +11482,7 @@ impl RedeGerente {
                 |dev_id| {
                     let (autor_pub, v_relay) =
                         resolver_autor_para_relay(&estado, dev_id, &escopo_banc, v_vig)?;
-                    let kb = anel.k_bancada_versao(&bid, v_relay)?;
+                    let kb = anel.k_workspace_versao(&bid, v_relay)?;
                     Some((autor_pub, v_relay, ChaveSimetrica::de_bytes(*kb)))
                 },
             ) {
@@ -11488,16 +11509,16 @@ impl RedeGerente {
                 ErroRede::ChaveiroIndisponivel("anel de chaves ausente no chaveiro".into())
             })?;
         let estado = cat.reconstruir_estado_atual()?;
-        let reg_par = exigir_par_autorizado_bancada(&cat, &estado, &par_pub, &lote.bancada_id)?;
+        let reg_par = exigir_par_autorizado_workspace(&cat, &estado, &par_pub, &lote.workspace_id)?;
 
         // Selective Sync: bancada desabilitada localmente -> ignora sem erro e sem baixar/aplicar.
-        if !self.bancada_habilitada_localmente(&lote.bancada_id) {
+        if !self.workspace_habilitado_localmente(&lote.workspace_id) {
             return Ok(None);
         }
 
         let k_versoes: BTreeMap<u32, ChaveSimetrica> = anel
-            .k_bancada
-            .get(&lote.bancada_id)
+            .k_workspace
+            .get(&lote.workspace_id)
             .map(|m| {
                 m.iter()
                     .map(|(&v, &k)| (v, ChaveSimetrica::de_bytes(k)))
@@ -11507,26 +11528,26 @@ impl RedeGerente {
         if k_versoes.is_empty() {
             return Err(ErroRede::Cripto(format!(
                 "chave de bancada '{}' indisponível no anel local",
-                lote.bancada_id
+                lote.workspace_id
             )));
         }
 
         let caminho = self
-            .localizar_caminho_bancada_por_id(&lote.bancada_id)
+            .localizar_caminho_workspace_por_id(&lote.workspace_id)
             .ok_or_else(|| {
                 ErroRede::Invalido(format!(
                     "bancada '{}' não encontrada no config.toml local",
-                    lote.bancada_id
+                    lote.workspace_id
                 ))
             })?;
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
             .map_err(|e| ErroRede::Io(e.to_string()))?;
-        let conn = crate::db::abrir_conexao_sync(&bancada::banco_da(&caminho), &dev)?;
+        let conn = crate::db::abrir_conexao_sync(&workspace::banco_da(&caminho), &dev)?;
 
         let res = aplicar_lote_remoto_com_supressao(
             &conn,
             Some(Path::new(&caminho)),
-            &lote.bancada_id,
+            &lote.workspace_id,
             &reg_par.device_id,
             &dev,
             &lote,
@@ -11547,9 +11568,9 @@ impl RedeGerente {
         }
         let mut enfileirou_carga = false;
         if !res.arquivos_removidos.is_empty() || !res.arquivos_remotos_novos.is_empty() {
-            let nome_bancada = self
-                .nome_bancada_por_id(&lote.bancada_id)
-                .unwrap_or_else(|| lote.bancada_id.clone());
+            let nome_workspace = self
+                .nome_workspace_por_id(&lote.workspace_id)
+                .unwrap_or_else(|| lote.workspace_id.clone());
 
             // 1. Leitura SQLite e leitura/GC de staging (`meta.json`) FORA de `fila_carga.lock()` (M5).
             let mut preparados_p2 = Vec::new();
@@ -11560,7 +11581,7 @@ impl RedeGerente {
                     && arq.estado_local != sync_arquivos::ESTADO_QUARENTENA
                     && !sync_arquivos::eh_arquivo_aposentado_zip(&arq.caminho_relativo)
                     && let Ok(meta) =
-                        carregar_ou_inicializar_staging(&self.pasta_atelier, &lote.bancada_id, &arq)
+                        carregar_ou_inicializar_staging(&self.pasta_atelier, &lote.workspace_id, &arq)
                 {
                     preparados_p2.push((arq, meta));
                 }
@@ -11570,12 +11591,12 @@ impl RedeGerente {
             {
                 let mut fila = self.fila_carga.lock().unwrap_or_else(|e| e.into_inner());
                 for uuid_rem in &res.arquivos_removidos {
-                    let _ = fila.remover_tarefa(&lote.bancada_id, uuid_rem);
+                    let _ = fila.remover_tarefa(&lote.workspace_id, uuid_rem);
                 }
                 for (arq, meta) in preparados_p2 {
                     if fila.enfileirar_com_meta(
-                        &lote.bancada_id,
-                        &nome_bancada,
+                        &lote.workspace_id,
+                        &nome_workspace,
                         &arq,
                         PrioridadeCarga::P2,
                         meta,
@@ -11584,7 +11605,7 @@ impl RedeGerente {
                     }
                 }
                 if enfileirou_carga {
-                    fila.limpar_pares_sem_arquivo_bancada(&lote.bancada_id);
+                    fila.limpar_pares_sem_arquivo_workspace(&lote.workspace_id);
                 }
             }
 
@@ -11592,7 +11613,7 @@ impl RedeGerente {
             for uuid_rem in &res.arquivos_removidos {
                 // M2: limpa exclusivamente o staging deste `arquivo_uuid`, sem afetar outros
                 // arquivos que compartilhem o mesmo `sha256_total`.
-                limpar_staging_arquivo(&self.pasta_atelier, &lote.bancada_id, uuid_rem);
+                limpar_staging_arquivo(&self.pasta_atelier, &lote.workspace_id, uuid_rem);
             }
         }
         if enfileirou_carga {
@@ -11618,7 +11639,7 @@ impl RedeGerente {
             self.emitir_tela(json!({
                 "acao": "rede",
                 "evento": "conflito_salvo",
-                "bancada_id": lote.bancada_id,
+                "bancada_id": lote.workspace_id,
                 "arquivo_uuid": arquivo_uuid,
                 "caminho_relativo": caminho_rel,
                 "caminho_backup": caminho_backup,
@@ -11631,7 +11652,7 @@ impl RedeGerente {
             self.emitir_tela(json!({
                 "acao": "rede",
                 "evento": "conflito_salvo",
-                "bancada_id": lote.bancada_id,
+                "bancada_id": lote.workspace_id,
                 "conflitos_salvos": conflitos_texto_lote,
             }));
         }
@@ -11639,17 +11660,17 @@ impl RedeGerente {
         let fronteira = {
             let mut r = self.fronteira_p1.lock().unwrap_or_else(|e| e.into_inner());
             r.registrar_intervalo_aplicado(
-                &lote.bancada_id,
+                &lote.workspace_id,
                 par_pub,
                 lote.seq_inicio,
                 res.ate_seq,
                 &res.seqs_aplicados,
             );
-            r.atualizar_inbox(&lote.bancada_id, par_pub, res.inbox_pendentes)
+            r.atualizar_inbox(&lote.workspace_id, par_pub, res.inbox_pendentes)
         };
 
         Ok(Some(EfeitoLoteRemoto {
-            bancada_id: lote.bancada_id,
+            workspace_id: lote.workspace_id,
             res,
             fronteira,
         }))
@@ -11658,28 +11679,28 @@ impl RedeGerente {
     fn tratar_sync_ack_sync(
         &self,
         par_pub: [u8; 32],
-        bancada_id: &str,
+        workspace_id: &str,
         ate_seq: i64,
     ) -> ResRede<Option<SyncOpsLote>> {
-        if !self.bancada_habilitada_localmente(bancada_id) {
-            self.limpar_em_voo(&par_pub, bancada_id);
+        if !self.workspace_habilitado_localmente(workspace_id) {
+            self.limpar_em_voo(&par_pub, workspace_id);
             return Ok(None);
         }
         let cat = CatalogoDono::abrir(&self.caminho_catalogo())?;
         let estado = cat.reconstruir_estado_atual()?;
-        let reg_par = exigir_par_autorizado_bancada(&cat, &estado, &par_pub, bancada_id)?;
-        let Some(caminho) = self.localizar_caminho_bancada_por_id(bancada_id) else {
+        let reg_par = exigir_par_autorizado_workspace(&cat, &estado, &par_pub, workspace_id)?;
+        let Some(caminho) = self.localizar_caminho_workspace_por_id(workspace_id) else {
             return Ok(None);
         };
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
             .map_err(|e| ErroRede::Io(e.to_string()))?;
-        let conn = crate::db::abrir_conexao_sync(&bancada::banco_da(&caminho), &dev)?;
+        let conn = crate::db::abrir_conexao_sync(&workspace::banco_da(&caminho), &dev)?;
         registrar_ack_enviado(&conn, &reg_par.device_id, ate_seq, &crate::db::agora())?;
 
         // M3: Libera o lote confirmado em voo (se `ate_seq >= em_voo`) e puxa sob demanda
         // **apenas o próximo lote** (memória O(1), sem materializar backlog inteiro).
         {
-            let chave = (par_pub, bancada_id.to_string());
+            let chave = (par_pub, workspace_id.to_string());
             let mut mapa = self
                 .ultimo_seq_em_voo
                 .lock()
@@ -11699,8 +11720,8 @@ impl RedeGerente {
             return Ok(None);
         };
         let Some((v_vig, k_bytes)) = anel
-            .k_bancada
-            .get(bancada_id)
+            .k_workspace
+            .get(workspace_id)
             .and_then(|m| m.iter().next_back())
             .map(|(&v, &k)| (v, k))
         else {
@@ -11708,21 +11729,21 @@ impl RedeGerente {
         };
 
         garantir_semente_p1_sync(&conn, &dev, &caminho);
-        registrar_dono_local_na_bancada(&conn, &identidade.dono_id);
+        registrar_dono_local_no_workspace(&conn, &identidade.dono_id);
         let wm = ler_estado_watermark(&conn, &reg_par.device_id)?;
         let desde_seq = wm.ultimo_seq_enviado.max(ate_seq).max(0);
         let Some(reserva) =
-            ReservaEmVoo::tentar_reservar(&self.ultimo_seq_em_voo, par_pub, bancada_id, desde_seq)
+            ReservaEmVoo::tentar_reservar(&self.ultimo_seq_em_voo, par_pub, workspace_id, desde_seq)
         else {
             return Ok(None);
         };
 
         let k_banc = ChaveSimetrica::de_bytes(k_bytes);
         let sk = SigningKey::from_bytes(&anel.device_ed25519_priv);
-        let escopo_banc = format!("bancada:{bancada_id}");
+        let escopo_banc = crate::contratos_v1::escopo_workspace(&workspace_id);
         let prox = ler_lote_para_peer(
             &conn,
-            bancada_id,
+            workspace_id,
             &reg_par.device_id,
             desde_seq,
             &k_banc,
@@ -11733,7 +11754,7 @@ impl RedeGerente {
             |dev_id| {
                 let (autor_pub, v_relay) =
                     resolver_autor_para_relay(&estado, dev_id, &escopo_banc, v_vig)?;
-                let kb = anel.k_bancada_versao(bancada_id, v_relay)?;
+                let kb = anel.k_workspace_versao(workspace_id, v_relay)?;
                 Some((autor_pub, v_relay, ChaveSimetrica::de_bytes(*kb)))
             },
         )?;
@@ -11750,7 +11771,7 @@ impl RedeGerente {
     fn montar_watermarks_cofre_pedidos_para_par_sync(
         &self,
         par_pub: [u8; 32],
-        filtro_bancada: Option<&str>,
+        filtro_workspace: Option<&str>,
     ) -> ResRede<Vec<MensagemP1>> {
         let caminho_cat = self.caminho_catalogo();
         if !caminho_cat.exists() {
@@ -11771,9 +11792,9 @@ impl RedeGerente {
 
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
             .map_err(|e| ErroRede::Io(e.to_string()))?;
-        let bancadas_cfg = {
+        let workspaces_cfg = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-            cfg.bancadas.clone()
+            cfg.workspaces.clone()
         };
 
         let rastreador_snap = self
@@ -11783,22 +11804,22 @@ impl RedeGerente {
             .clone();
 
         let mut pedidos = Vec::new();
-        for b in &bancadas_cfg {
-            let Some(bid) = ler_bancada_id_existente(&b.caminho) else {
+        for b in &workspaces_cfg {
+            let Some(bid) = ler_workspace_id_existente(&b.caminho) else {
                 continue;
             };
-            if !self.bancada_habilitada_localmente(&bid) {
+            if !self.workspace_habilitado_localmente(&bid) {
                 continue;
             }
-            if rastreador_snap.bancada_ausente_no_par(&bid, &par_pub) {
+            if rastreador_snap.workspace_ausente_no_par(&bid, &par_pub) {
                 continue;
             }
             if anel.k_cofre_sync_vigente(&bid).is_none() {
                 continue;
             }
-            if let Some(f) = filtro_bancada
+            if let Some(f) = filtro_workspace
                 && f != bid
-                && !bancada::mesmo_caminho(&b.caminho, f)
+                && !workspace::mesmo_caminho(&b.caminho, f)
             {
                 continue;
             }
@@ -11813,7 +11834,7 @@ impl RedeGerente {
                 };
                 let max_seq = crate::cofre::max_seq_cofre(&conn).unwrap_or(0);
                 pedidos.push(MensagemP1::CofreWatermarksPedido {
-                    bancada_id: bid,
+                    workspace_id: bid,
                     meu_max_seq_local: max_seq,
                     meu_ultimo_hlc: meta.ultimo_hlc,
                     poda_epoca: meta.poda_epoca,
@@ -11823,7 +11844,7 @@ impl RedeGerente {
             } else {
                 // Bootstrap sem `cofre.db` prévio: anuncia estado vazio sem criar arquivo no disco.
                 pedidos.push(MensagemP1::CofreWatermarksPedido {
-                    bancada_id: bid,
+                    workspace_id: bid,
                     meu_max_seq_local: 0,
                     meu_ultimo_hlc: String::new(),
                     poda_epoca: 0,
@@ -11838,7 +11859,7 @@ impl RedeGerente {
     fn tratar_cofre_watermarks_pedido_sync(
         &self,
         par_pub: [u8; 32],
-        bancada_id: &str,
+        workspace_id: &str,
         meu_ultimo_hlc_rem: &str,
         poda_epoca_rem: i64,
         _poda_cutoff_rem: &str,
@@ -11858,7 +11879,7 @@ impl RedeGerente {
         let resposta_ausente = || {
             Ok(Some(RespostaWatermarksPedido {
                 resposta: MensagemP1::CofreWatermarksResposta {
-                    bancada_id: bancada_id.to_string(),
+                    workspace_id: workspace_id.to_string(),
                     seq_alvo_congelado: 0,
                     ultimo_seq_que_tenho_de_ti: 0,
                     poda_epoca: 0,
@@ -11873,14 +11894,14 @@ impl RedeGerente {
 
         // Selective Sync: bancada desabilitada localmente -> responde `cofre_ausente: true`
         // sem criar/abrir/enviar `cofre.db`.
-        if !self.bancada_habilitada_localmente(bancada_id) {
+        if !self.workspace_habilitado_localmente(workspace_id) {
             return resposta_ausente();
         }
 
-        if anel.k_cofre_sync_vigente(bancada_id).is_none() {
+        if anel.k_cofre_sync_vigente(workspace_id).is_none() {
             return resposta_ausente();
         }
-        let Some(caminho_banc) = self.localizar_caminho_bancada_por_id(bancada_id) else {
+        let Some(caminho_banc) = self.localizar_caminho_workspace_por_id(workspace_id) else {
             return resposta_ausente();
         };
         let arq_cofre = Path::new(&caminho_banc).join(crate::cofre::ARQUIVO);
@@ -11900,7 +11921,7 @@ impl RedeGerente {
             encarnacao_id_rem,
         )?;
         if resetou_enc {
-            self.limpar_cofre_em_voo(&par_pub, bancada_id);
+            self.limpar_cofre_em_voo(&par_pub, workspace_id);
         }
 
         let meta = crate::cofre::ler_meta_cofre(&conn)?;
@@ -11917,7 +11938,7 @@ impl RedeGerente {
         );
 
         let resposta = MensagemP1::CofreWatermarksResposta {
-            bancada_id: bancada_id.to_string(),
+            workspace_id: workspace_id.to_string(),
             seq_alvo_congelado,
             ultimo_seq_que_tenho_de_ti: wm.ultimo_seq_recebido,
             poda_epoca: meta.poda_epoca,
@@ -11927,7 +11948,7 @@ impl RedeGerente {
             encarnacao_id: meta.encarnacao_id.clone(),
         };
 
-        let chave_par = (par_pub, bancada_id.to_string());
+        let chave_par = (par_pub, workspace_id.to_string());
         let tem_em_voo = self
             .cofre_seq_em_voo
             .lock()
@@ -11946,7 +11967,7 @@ impl RedeGerente {
         };
 
         let pedido_reverso = enviar_reverso.then(|| MensagemP1::CofreWatermarksPedido {
-            bancada_id: bancada_id.to_string(),
+            workspace_id: workspace_id.to_string(),
             meu_max_seq_local,
             meu_ultimo_hlc: meta.ultimo_hlc,
             poda_epoca: meta.poda_epoca,
@@ -11964,7 +11985,7 @@ impl RedeGerente {
     fn tratar_cofre_watermarks_resposta_sync(
         &self,
         par_pub: [u8; 32],
-        bancada_id: &str,
+        workspace_id: &str,
         _seq_alvo_congelado: i64,
         ultimo_seq_que_tenho_de_ti: i64,
         _poda_epoca_rem: i64,
@@ -11976,7 +11997,7 @@ impl RedeGerente {
         self.cofre_watermarks_pedidos_em_aberto
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&(par_pub, bancada_id.to_string()));
+            .remove(&(par_pub, workspace_id.to_string()));
 
         let cat = CatalogoDono::abrir(&self.caminho_catalogo())?;
         let Some(identidade) = cat.obter_identidade()? else {
@@ -11990,15 +12011,15 @@ impl RedeGerente {
         let reg_par = exigir_par_ativo_cofre(&cat, &estado, &proprio_pub, &par_pub)?;
 
         // Selective Sync: bancada desabilitada localmente -> ignora sem erro.
-        if !self.bancada_habilitada_localmente(bancada_id) {
-            self.limpar_cofre_em_voo(&par_pub, bancada_id);
+        if !self.workspace_habilitado_localmente(workspace_id) {
+            self.limpar_cofre_em_voo(&par_pub, workspace_id);
             return Ok(None);
         }
 
-        if anel.k_cofre_sync_vigente(bancada_id).is_none() {
+        if anel.k_cofre_sync_vigente(workspace_id).is_none() {
             return Ok(None);
         }
-        let Some(caminho_banc) = self.localizar_caminho_bancada_por_id(bancada_id) else {
+        let Some(caminho_banc) = self.localizar_caminho_workspace_por_id(workspace_id) else {
             return Ok(None);
         };
         let arq_cofre = Path::new(&caminho_banc).join(crate::cofre::ARQUIVO);
@@ -12013,7 +12034,7 @@ impl RedeGerente {
 
         let desde_seq = if cofre_ausente {
             // Par ainda não possui `cofre.db`: bootstrap completo desde `seq 0`.
-            self.limpar_cofre_em_voo(&par_pub, bancada_id);
+            self.limpar_cofre_em_voo(&par_pub, workspace_id);
             0
         } else {
             let resetou_enc = crate::cofre::verificar_e_atualizar_encarnacao_peer_cofre(
@@ -12022,7 +12043,7 @@ impl RedeGerente {
                 encarnacao_id_rem,
             )?;
             if resetou_enc {
-                self.limpar_cofre_em_voo(&par_pub, bancada_id);
+                self.limpar_cofre_em_voo(&par_pub, workspace_id);
                 0
             } else {
                 let ultimo_env =
@@ -12041,7 +12062,7 @@ impl RedeGerente {
         let Some(reserva) = ReservaEmVoo::tentar_reservar(
             &self.cofre_seq_em_voo,
             par_pub,
-            bancada_id,
+            workspace_id,
             desde_seq,
         ) else {
             return Ok(None);
@@ -12050,7 +12071,7 @@ impl RedeGerente {
         let sk = SigningKey::from_bytes(&anel.device_ed25519_priv);
         let lote_opt = ler_lote_cofre_para_peer(
             &conn,
-            bancada_id,
+            workspace_id,
             &par_pub,
             &reg_par.device_id,
             desde_seq,
@@ -12071,7 +12092,7 @@ impl RedeGerente {
     fn coletar_lotes_push_cofre_para_par_sync(
         &self,
         par_pub: [u8; 32],
-        filtro_bancada: Option<&str>,
+        filtro_workspace: Option<&str>,
     ) -> ResRede<Vec<LoteCofre>> {
         let caminho_cat = self.caminho_catalogo();
         if !caminho_cat.exists() {
@@ -12093,9 +12114,9 @@ impl RedeGerente {
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
             .map_err(|e| ErroRede::Io(e.to_string()))?;
         let sk = SigningKey::from_bytes(&anel.device_ed25519_priv);
-        let bancadas_cfg = {
+        let workspaces_cfg = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-            cfg.bancadas.clone()
+            cfg.workspaces.clone()
         };
 
         let rastreador_snap = self
@@ -12105,22 +12126,22 @@ impl RedeGerente {
             .clone();
 
         let mut lotes = Vec::new();
-        for b in &bancadas_cfg {
-            let Some(bid) = ler_bancada_id_existente(&b.caminho) else {
+        for b in &workspaces_cfg {
+            let Some(bid) = ler_workspace_id_existente(&b.caminho) else {
                 continue;
             };
-            if !self.bancada_habilitada_localmente(&bid) {
+            if !self.workspace_habilitado_localmente(&bid) {
                 continue;
             }
-            if rastreador_snap.bancada_ausente_no_par(&bid, &par_pub) {
+            if rastreador_snap.workspace_ausente_no_par(&bid, &par_pub) {
                 continue;
             }
             if anel.k_cofre_sync_vigente(&bid).is_none() {
                 continue;
             }
-            if let Some(f) = filtro_bancada
+            if let Some(f) = filtro_workspace
                 && f != bid
-                && !bancada::mesmo_caminho(&b.caminho, f)
+                && !workspace::mesmo_caminho(&b.caminho, f)
             {
                 continue;
             }
@@ -12183,27 +12204,27 @@ impl RedeGerente {
         let reg_par = exigir_par_ativo_cofre(&cat, &estado, &proprio_pub, &par_pub)?;
 
         // Selective Sync: bancada desabilitada localmente -> ignora sem erro e sem criar `cofre.db`.
-        if !self.bancada_habilitada_localmente(&lote.bancada_id) {
+        if !self.workspace_habilitado_localmente(&lote.workspace_id) {
             return Ok(None);
         }
 
         if anel
             .k_cofre_sync
-            .get(&lote.bancada_id)
+            .get(&lote.workspace_id)
             .is_none_or(|m| m.is_empty())
         {
             return Err(ErroRede::Cripto(format!(
                 "K_cofre_sync indisponível no anel local para a bancada '{}'",
-                lote.bancada_id
+                lote.workspace_id
             )));
         }
 
         let caminho = self
-            .localizar_caminho_bancada_por_id(&lote.bancada_id)
+            .localizar_caminho_workspace_por_id(&lote.workspace_id)
             .ok_or_else(|| {
                 ErroRede::Invalido(format!(
                     "bancada '{}' não encontrada no config.toml local",
-                    lote.bancada_id
+                    lote.workspace_id
                 ))
             })?;
         let arq_cofre = Path::new(&caminho).join(crate::cofre::ARQUIVO);
@@ -12216,14 +12237,14 @@ impl RedeGerente {
         if !arq_cofre.exists() {
             if lote.ops.is_empty() {
                 return Ok(Some(EfeitoCofreLoteRemoto {
-                    bancada_id: lote.bancada_id,
+                    workspace_id: lote.workspace_id,
                     ate_seq: lote.seq_fim.max(0),
                     ultimo_hlc: String::new(),
                     aplicadas: 0,
                 }));
             }
             let (ops_validas, _) = validar_lote_cofre_em_memoria(
-                &lote.bancada_id,
+                &lote.workspace_id,
                 &par_pub,
                 &reg_par.device_id,
                 &lote,
@@ -12234,7 +12255,7 @@ impl RedeGerente {
             )?;
             if ops_validas.is_empty() {
                 return Ok(Some(EfeitoCofreLoteRemoto {
-                    bancada_id: lote.bancada_id,
+                    workspace_id: lote.workspace_id,
                     ate_seq: lote.seq_fim.max(0),
                     ultimo_hlc: String::new(),
                     aplicadas: 0,
@@ -12247,7 +12268,7 @@ impl RedeGerente {
         let conn = crate::cofre::abrir_com_device(&caminho, &dev)?;
         let res = aplicar_lote_cofre_remoto(
             &conn,
-            &lote.bancada_id,
+            &lote.workspace_id,
             &par_pub,
             &reg_par.device_id,
             &dev,
@@ -12266,7 +12287,7 @@ impl RedeGerente {
         }
 
         Ok(Some(EfeitoCofreLoteRemoto {
-            bancada_id: lote.bancada_id,
+            workspace_id: lote.workspace_id,
             ate_seq: res.ate_seq,
             ultimo_hlc: res.ultimo_hlc,
             aplicadas: res.aplicadas,
@@ -12276,11 +12297,11 @@ impl RedeGerente {
     fn tratar_cofre_ack_sync(
         &self,
         par_pub: [u8; 32],
-        bancada_id: &str,
+        workspace_id: &str,
         ate_seq: i64,
     ) -> ResRede<Option<LoteCofre>> {
-        if !self.bancada_habilitada_localmente(bancada_id) {
-            self.limpar_cofre_em_voo(&par_pub, bancada_id);
+        if !self.workspace_habilitado_localmente(workspace_id) {
+            self.limpar_cofre_em_voo(&par_pub, workspace_id);
             return Ok(None);
         }
         let cat = CatalogoDono::abrir(&self.caminho_catalogo())?;
@@ -12294,12 +12315,12 @@ impl RedeGerente {
         let proprio_pub = anel.device_ed25519_pub();
         let reg_par = exigir_par_ativo_cofre(&cat, &estado, &proprio_pub, &par_pub)?;
 
-        let Some(caminho) = self.localizar_caminho_bancada_por_id(bancada_id) else {
+        let Some(caminho) = self.localizar_caminho_workspace_por_id(workspace_id) else {
             return Ok(None);
         };
         let arq_cofre = Path::new(&caminho).join(crate::cofre::ARQUIVO);
         if !arq_cofre.exists() {
-            self.limpar_cofre_em_voo(&par_pub, bancada_id);
+            self.limpar_cofre_em_voo(&par_pub, workspace_id);
             return Ok(None);
         }
 
@@ -12310,7 +12331,7 @@ impl RedeGerente {
 
         // Libera o lote confirmado em voo e puxa sob demanda apenas o próximo lote (streaming O(1)).
         {
-            let chave = (par_pub, bancada_id.to_string());
+            let chave = (par_pub, workspace_id.to_string());
             let mut mapa = self
                 .cofre_seq_em_voo
                 .lock()
@@ -12323,7 +12344,7 @@ impl RedeGerente {
             }
         }
 
-        if anel.k_cofre_sync_vigente(bancada_id).is_none() {
+        if anel.k_cofre_sync_vigente(workspace_id).is_none() {
             return Ok(None);
         }
 
@@ -12332,7 +12353,7 @@ impl RedeGerente {
         let Some(reserva) = ReservaEmVoo::tentar_reservar(
             &self.cofre_seq_em_voo,
             par_pub,
-            bancada_id,
+            workspace_id,
             desde_seq,
         ) else {
             return Ok(None);
@@ -12341,7 +12362,7 @@ impl RedeGerente {
         let sk = SigningKey::from_bytes(&anel.device_ed25519_priv);
         let prox = ler_lote_cofre_para_peer(
             &conn,
-            bancada_id,
+            workspace_id,
             &par_pub,
             &reg_par.device_id,
             desde_seq,
@@ -12384,7 +12405,7 @@ impl RedeGerente {
                 "dispositivo não está ativo no log de confiança".into(),
             ));
         }
-        let bancadas_autorizadas = bancadas_autorizadas_para_par(&cat, &estado, &reg)?;
+        let workspaces_autorizados = workspaces_autorizados_para_par(&cat, &estado, &reg)?;
         let bloqueado = self
             .cfg
             .read()
@@ -12392,13 +12413,13 @@ impl RedeGerente {
             .preferencias
             .rede
             .controle_remoto_bloqueado;
-        Ok((reg, bancadas_autorizadas, bloqueado))
+        Ok((reg, workspaces_autorizados, bloqueado))
     }
 
     fn drenar_lotes_p1_para_par_sync(
         &self,
         par_pub: [u8; 32],
-        bancada_id: &str,
+        workspace_id: &str,
         caminho: &str,
     ) -> ResRede<(Vec<SyncOpsLote>, i64)> {
         let cat = CatalogoDono::abrir(&self.caminho_catalogo())?;
@@ -12409,16 +12430,16 @@ impl RedeGerente {
             return Ok((Vec::new(), 0));
         };
         let estado = cat.reconstruir_estado_atual()?;
-        let reg_par = exigir_par_autorizado_bancada(&cat, &estado, &par_pub, bancada_id)?;
+        let reg_par = exigir_par_autorizado_workspace(&cat, &estado, &par_pub, workspace_id)?;
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
             .map_err(|e| ErroRede::Io(e.to_string()))?;
-        let conn = crate::db::abrir_conexao_sync(&bancada::banco_da(caminho), &dev)?;
-        registrar_dono_local_na_bancada(&conn, &identidade.dono_id);
+        let conn = crate::db::abrir_conexao_sync(&workspace::banco_da(caminho), &dev)?;
+        registrar_dono_local_no_workspace(&conn, &identidade.dono_id);
         let ultimo_seq_p1 = max_seq_para_peer(&conn, &reg_par.device_id)?;
 
         let Some((v_vig, k_bytes)) = anel
-            .k_bancada
-            .get(bancada_id)
+            .k_workspace
+            .get(workspace_id)
             .and_then(|m| m.iter().next_back())
             .map(|(&v, &k)| (v, k))
         else {
@@ -12426,14 +12447,14 @@ impl RedeGerente {
         };
         let k_banc = ChaveSimetrica::de_bytes(k_bytes);
         let sk = SigningKey::from_bytes(&anel.device_ed25519_priv);
-        let escopo_banc = format!("bancada:{bancada_id}");
+        let escopo_banc = crate::contratos_v1::escopo_workspace(&workspace_id);
         let wm = ler_estado_watermark(&conn, &reg_par.device_id)?;
         let mut cursor = wm.ultimo_seq_enviado.max(0);
         let mut lotes = Vec::new();
         for _ in 0..16 {
             let Some(lote) = ler_lote_para_peer(
                 &conn,
-                bancada_id,
+                workspace_id,
                 &reg_par.device_id,
                 cursor,
                 &k_banc,
@@ -12444,7 +12465,7 @@ impl RedeGerente {
                 |dev_id| {
                     let (autor_pub, v_relay) =
                         resolver_autor_para_relay(&estado, dev_id, &escopo_banc, v_vig)?;
-                    let kb = anel.k_bancada_versao(bancada_id, v_relay)?;
+                    let kb = anel.k_workspace_versao(workspace_id, v_relay)?;
                     Some((autor_pub, v_relay, ChaveSimetrica::de_bytes(*kb)))
                 },
             )?
@@ -12470,11 +12491,11 @@ impl RedeGerente {
     ) {
         match msg {
             MensagemRpc::ConversaAssinar {
-                bancada_id,
+                workspace_id,
                 conversa_uuid,
             } => {
                 let g = Arc::clone(self);
-                let bid = bancada_id.clone();
+                let bid = workspace_id.clone();
                 let cu = conversa_uuid.clone();
                 let prep = tokio::task::spawn_blocking(move || -> Result<(String, i64, i64, PapelDispositivo), String> {
                     let (reg, bancs, bloqueado) = g
@@ -12484,7 +12505,7 @@ impl RedeGerente {
                         papel_autenticado: reg.papel,
                         par_pub_tls: par_pub,
                         controle_remoto_bloqueado: bloqueado,
-                        bancadas_autorizadas: &bancs,
+                        workspaces_autorizados: &bancs,
                         companion_permitido: false,
                         agora_unix: agora_unix_secs(),
                         sha256_comando_real: None,
@@ -12492,14 +12513,14 @@ impl RedeGerente {
                         spec_pergunta_pendente: None,
                         chave_p256_pinada: None,
                     };
-                    validar_politica_rpc(&ctx, OperacaoPoliticaRpc::Assinar { bancada_id: &bid })
+                    validar_politica_rpc(&ctx, OperacaoPoliticaRpc::Assinar { workspace_id: &bid })
                         .map_err(|n| format!("{}: {}", n.codigo, n.motivo))?;
                     let caminho = g
-                        .localizar_caminho_bancada_por_id(&bid)
-                        .ok_or_else(|| format!("bancada '{bid}' não encontrada"))?;
+                        .localizar_caminho_workspace_por_id(&bid)
+                        .ok_or_else(|| format!("workspace '{bid}' não encontrado"))?;
                     let dev = DeviceLocal::carregar_ou_criar_em(&g.pasta_atelier)
                         .map_err(|e| e.to_string())?;
-                    let conn = crate::db::abrir_conexao_sync(&bancada::banco_da(&caminho), &dev)
+                    let conn = crate::db::abrir_conexao_sync(&workspace::banco_da(&caminho), &dev)
                         .map_err(|e| e.to_string())?;
                     let conv_id = crate::conversa::banco::conversa_id_por_uuid(&conn, &cu)
                         .map_err(|e| e.to_string())?
@@ -12524,10 +12545,10 @@ impl RedeGerente {
                                 geracao_atual = geracao_inicial.max(geracao_atual);
                                 let sub_id = self.prox_sub_id.fetch_add(1, Ordering::Relaxed);
                                 let tx_stream = tx_out.clone();
-                                let bid_ev = bancada_id.clone();
+                                let bid_ev = workspace_id.clone();
                                 let cu_ev = conversa_uuid.clone();
                                 let mapa_ref = Arc::clone(&self.assinaturas_rpc);
-                                let chave_sub = (par_pub, bancada_id.clone(), conversa_uuid.clone());
+                                let chave_sub = (par_pub, workspace_id.clone(), conversa_uuid.clone());
 
                                 let task = tokio::spawn(async move {
                                     // Mantém o guard RAII vivo durante toda a assinatura remota!
@@ -12536,7 +12557,7 @@ impl RedeGerente {
                                     // M7: Envia foto inicial (`op: "tudo"`) imediatamente ao assinante
                                     // para sincronizar o quadro sem lacunas!
                                     let quadro_inicial = MensagemRpc::ConversaStreaming {
-                                        bancada_id: bid_ev.clone(),
+                                        workspace_id: bid_ev.clone(),
                                         conversa_uuid: cu_ev.clone(),
                                         mandatario_geracao: geracao_atual,
                                         evento: foto_inicial,
@@ -12576,7 +12597,7 @@ impl RedeGerente {
                                                     geracao_atual = g;
                                                 }
                                                 let quadro = MensagemRpc::ConversaStreaming {
-                                                    bancada_id: bid_ev.clone(),
+                                                    workspace_id: bid_ev.clone(),
                                                     conversa_uuid: cu_ev.clone(),
                                                     mandatario_geracao: geracao_atual,
                                                     evento,
@@ -12590,7 +12611,7 @@ impl RedeGerente {
                                             }
                                             Err(broadcast::error::RecvError::Lagged(_)) => {
                                                 let quadro = MensagemRpc::ConversaStreaming {
-                                                    bancada_id: bid_ev.clone(),
+                                                    workspace_id: bid_ev.clone(),
                                                     conversa_uuid: cu_ev.clone(),
                                                     mandatario_geracao: geracao_atual,
                                                     evento: json!({ "op": "atrasou" }),
@@ -12616,7 +12637,7 @@ impl RedeGerente {
                                     .assinaturas_rpc
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .insert((par_pub, bancada_id, conversa_uuid), (sub_id, abort_h));
+                                    .insert((par_pub, workspace_id, conversa_uuid), (sub_id, abort_h));
                                 if let Some((_, ant)) = antiga {
                                     ant.abort();
                                 }
@@ -12648,10 +12669,10 @@ impl RedeGerente {
             }
 
             MensagemRpc::ConversaDesassinar {
-                bancada_id,
+                workspace_id,
                 conversa_uuid,
             } => {
-                let chave = (par_pub, bancada_id, conversa_uuid);
+                let chave = (par_pub, workspace_id, conversa_uuid);
                 if let Some((_, h)) = self
                     .assinaturas_rpc
                     .lock()
@@ -12664,7 +12685,7 @@ impl RedeGerente {
 
             MensagemRpc::ConversaCmd {
                 request_uuid,
-                bancada_id,
+                workspace_id,
                 conversa_uuid,
                 geracao_esperada,
                 acao,
@@ -12682,7 +12703,7 @@ impl RedeGerente {
 
                 let g = Arc::clone(self);
                 let req_u = request_uuid.clone();
-                let bid = bancada_id.clone();
+                let bid = workspace_id.clone();
                 let cu = conversa_uuid.clone();
                 let acao_val = acao.clone();
                 let sig_val = assinatura_permissao.clone();
@@ -12703,17 +12724,17 @@ impl RedeGerente {
                         Ok(v) => v,
                         Err(e) => return resp_erro("nao_autorizado", e.to_string()),
                     };
-                    let Some(caminho) = g.localizar_caminho_bancada_por_id(&bid) else {
+                    let Some(caminho) = g.localizar_caminho_workspace_por_id(&bid) else {
                         return resp_erro(
                             "bancada_nao_encontrada",
-                            format!("bancada '{bid}' não encontrada"),
+                            format!("workspace '{bid}' não encontrado"),
                         );
                     };
                     let dev = match DeviceLocal::carregar_ou_criar_em(&g.pasta_atelier) {
                         Ok(d) => d,
                         Err(e) => return resp_erro("erro_interno", e.to_string()),
                     };
-                    let conn = match crate::db::abrir_conexao_sync(&bancada::banco_da(&caminho), &dev) {
+                    let conn = match crate::db::abrir_conexao_sync(&workspace::banco_da(&caminho), &dev) {
                         Ok(c) => c,
                         Err(e) => return resp_erro("erro_interno", e.to_string()),
                     };
@@ -12801,7 +12822,7 @@ impl RedeGerente {
                         papel_autenticado: reg.papel,
                         par_pub_tls: par_pub,
                         controle_remoto_bloqueado: bloqueado,
-                        bancadas_autorizadas: &bancs,
+                        workspaces_autorizados: &bancs,
                         companion_permitido,
                         agora_unix: agora_unix_secs(),
                         sha256_comando_real: sha256_real_opt.as_deref(),
@@ -12813,7 +12834,7 @@ impl RedeGerente {
                         &ctx,
                         OperacaoPoliticaRpc::Cmd {
                             request_uuid: &req_u,
-                            bancada_id: &bid,
+                            workspace_id: &bid,
                             conversa_uuid: &cu,
                             acao: &acao_val,
                             assinatura_permissao: sig_val.as_ref(),
@@ -13001,7 +13022,7 @@ impl RedeGerente {
                                     let mut refs = crate::conversa::referencias::extrair(&Value::Array(
                                         referencias,
                                     ));
-                                    let bancada_path = Path::new(&caminho);
+                                    let workspace_path = Path::new(&caminho);
                                     for r in &mut refs {
                                         let Some(c) = r.caminho.as_deref() else {
                                             continue;
@@ -13012,7 +13033,7 @@ impl RedeGerente {
                                         if c.starts_with("@bancada/") || c.starts_with("@bancada\\") {
                                             let resolvido = crate::sync::tradutor::relativo_para_local(
                                                 c,
-                                                Some(bancada_path),
+                                                Some(workspace_path),
                                             )
                                             .map_err(|e| {
                                                 (Some("referencia_caminho_proibido"), e.to_string())
@@ -13113,7 +13134,7 @@ impl RedeGerente {
                         let _ = tokio::task::spawn_blocking(move || {
                             if let Ok(dev) = DeviceLocal::carregar_ou_criar_em(&g_fim.pasta_atelier)
                                 && let Ok(conn) = crate::db::abrir_conexao_sync(
-                                    &bancada::banco_da(&caminho),
+                                    &workspace::banco_da(&caminho),
                                     &dev,
                                 )
                             {
@@ -13149,7 +13170,7 @@ impl RedeGerente {
                 mensagem_uuid,
                 chamado_uuid,
                 agente_uuid,
-                bancada_id,
+                workspace_id,
                 conversa_uuid,
                 geracao_esperada,
                 licenca,
@@ -13165,7 +13186,7 @@ impl RedeGerente {
                             mensagem_uuid: &mensagem_uuid,
                             chamado_uuid: &chamado_uuid,
                             agente_uuid: &agente_uuid,
-                            bancada_id: &bancada_id,
+                            workspace_id: &workspace_id,
                             conversa_uuid: &conversa_uuid,
                             geracao_esperada,
                             licenca,
@@ -13223,7 +13244,7 @@ impl RedeGerente {
 
             MensagemRpc::ConversaAnexoReq {
                 request_uuid,
-                bancada_id,
+                workspace_id,
                 conversa_uuid,
                 caminho_relativo,
             } => {
@@ -13246,7 +13267,7 @@ impl RedeGerente {
                         papel_autenticado: reg.papel,
                         par_pub_tls: par_pub,
                         controle_remoto_bloqueado: bloqueado,
-                        bancadas_autorizadas: &bancs,
+                        workspaces_autorizados: &bancs,
                         companion_permitido: false,
                         agora_unix: agora_unix_secs(),
                         sha256_comando_real: None,
@@ -13257,7 +13278,7 @@ impl RedeGerente {
                     if let Err(neg) = validar_politica_rpc(
                         &ctx,
                         OperacaoPoliticaRpc::Anexo {
-                            bancada_id: &bancada_id,
+                            workspace_id: &workspace_id,
                         },
                     ) {
                         return MensagemRpc::ConversaAnexoResp {
@@ -13268,13 +13289,13 @@ impl RedeGerente {
                             erro: Some(format!("{}: {}", neg.codigo, neg.motivo)),
                         };
                     }
-                    let Some(caminho) = g.localizar_caminho_bancada_por_id(&bancada_id) else {
+                    let Some(caminho) = g.localizar_caminho_workspace_por_id(&workspace_id) else {
                         return MensagemRpc::ConversaAnexoResp {
                             request_uuid: req_u,
                             ok: false,
                             mime: None,
                             dados_b64: None,
-                            erro: Some(format!("bancada '{bancada_id}' não encontrada")),
+                            erro: Some(format!("workspace '{workspace_id}' não encontrado")),
                         };
                     };
                     match ler_anexo_conversa_seguro(
@@ -13314,12 +13335,12 @@ impl RedeGerente {
 
             MensagemRpc::ConversaBastaoPedir {
                 request_uuid,
-                bancada_id,
+                workspace_id,
                 conversa_uuid,
                 forcar_parar,
             } => {
                 let g = Arc::clone(self);
-                let bid = bancada_id.clone();
+                let bid = workspace_id.clone();
                 let cu = conversa_uuid.clone();
                 let prep = tokio::task::spawn_blocking(
                     move || -> Result<(String, i64, String), String> {
@@ -13330,7 +13351,7 @@ impl RedeGerente {
                             papel_autenticado: reg.papel,
                             par_pub_tls: par_pub,
                             controle_remoto_bloqueado: bloqueado,
-                            bancadas_autorizadas: &bancs,
+                            workspaces_autorizados: &bancs,
                             companion_permitido: false,
                             agora_unix: agora_unix_secs(),
                             sha256_comando_real: None,
@@ -13340,16 +13361,16 @@ impl RedeGerente {
                         };
                         validar_politica_rpc(
                             &ctx,
-                            OperacaoPoliticaRpc::BastaoPedir { bancada_id: &bid },
+                            OperacaoPoliticaRpc::BastaoPedir { workspace_id: &bid },
                         )
                         .map_err(|n| format!("{}: {}", n.codigo, n.motivo))?;
                         let caminho = g
-                            .localizar_caminho_bancada_por_id(&bid)
-                            .ok_or_else(|| format!("bancada '{bid}' não encontrada"))?;
+                            .localizar_caminho_workspace_por_id(&bid)
+                            .ok_or_else(|| format!("workspace '{bid}' não encontrado"))?;
                         let dev = DeviceLocal::carregar_ou_criar_em(&g.pasta_atelier)
                             .map_err(|e| e.to_string())?;
                         let conn =
-                            crate::db::abrir_conexao_sync(&bancada::banco_da(&caminho), &dev)
+                            crate::db::abrir_conexao_sync(&workspace::banco_da(&caminho), &dev)
                                 .map_err(|e| e.to_string())?;
                         let conv_id = crate::conversa::banco::conversa_id_por_uuid(&conn, &cu)
                             .map_err(|e| e.to_string())?
@@ -13375,7 +13396,7 @@ impl RedeGerente {
                             {
                                 Ok(Ok(Ok(nova_geracao))) => {
                                     let g_dren = Arc::clone(self);
-                                    let bid_dren = bancada_id.clone();
+                                    let bid_dren = workspace_id.clone();
                                     let cam_dren = caminho.clone();
                                     let (lotes, ultimo_seq_p1) = tokio::task::spawn_blocking(move || {
                                         g_dren.drenar_lotes_p1_para_par_sync(
@@ -13397,7 +13418,7 @@ impl RedeGerente {
 
                                     MensagemRpc::ConversaBastaoCeder {
                                         request_uuid,
-                                        bancada_id,
+                                        workspace_id,
                                         conversa_uuid,
                                         ok: true,
                                         nova_geracao,
@@ -13407,7 +13428,7 @@ impl RedeGerente {
                                 }
                                 Ok(Ok(Err(motivo))) => MensagemRpc::ConversaBastaoCeder {
                                     request_uuid,
-                                    bancada_id,
+                                    workspace_id,
                                     conversa_uuid,
                                     ok: false,
                                     nova_geracao: 0,
@@ -13416,7 +13437,7 @@ impl RedeGerente {
                                 },
                                 Ok(Err(_)) => MensagemRpc::ConversaBastaoCeder {
                                     request_uuid,
-                                    bancada_id,
+                                    workspace_id,
                                     conversa_uuid,
                                     ok: false,
                                     nova_geracao: 0,
@@ -13425,7 +13446,7 @@ impl RedeGerente {
                                 },
                                 Err(_) => MensagemRpc::ConversaBastaoCeder {
                                     request_uuid,
-                                    bancada_id,
+                                    workspace_id,
                                     conversa_uuid,
                                     ok: false,
                                     nova_geracao: 0,
@@ -13435,7 +13456,7 @@ impl RedeGerente {
                             },
                             Err(e) => MensagemRpc::ConversaBastaoCeder {
                                 request_uuid,
-                                bancada_id,
+                                workspace_id,
                                 conversa_uuid,
                                 ok: false,
                                 nova_geracao: 0,
@@ -13446,7 +13467,7 @@ impl RedeGerente {
                     }
                     Ok(Err(motivo)) => MensagemRpc::ConversaBastaoCeder {
                         request_uuid,
-                        bancada_id,
+                        workspace_id,
                         conversa_uuid,
                         ok: false,
                         nova_geracao: 0,
@@ -13455,7 +13476,7 @@ impl RedeGerente {
                     },
                     Err(e) => MensagemRpc::ConversaBastaoCeder {
                         request_uuid,
-                        bancada_id,
+                        workspace_id,
                         conversa_uuid,
                         ok: false,
                         nova_geracao: 0,
@@ -13470,7 +13491,7 @@ impl RedeGerente {
             }
 
             MensagemRpc::HandoffTela {
-                bancada_id,
+                workspace_id,
                 item_uuid,
                 conversa_uuid,
                 device_id: _,
@@ -13478,7 +13499,7 @@ impl RedeGerente {
                 atualizado_em,
             } => {
                 let g = Arc::clone(self);
-                let bid = bancada_id.clone();
+                let bid = workspace_id.clone();
                 // Preenche `device_id` e `device_nome` EXCLUSIVAMENTE a partir do `RegistroDispositivo`
                 // autenticado pela chave `par_pub` da conexão mTLS (ignorando valores do payload).
                 let autenticado = tokio::task::spawn_blocking(move || -> Option<(String, String)> {
@@ -13490,7 +13511,7 @@ impl RedeGerente {
                         papel_autenticado: reg.papel,
                         par_pub_tls: par_pub,
                         controle_remoto_bloqueado: bloqueado,
-                        bancadas_autorizadas: &bancs,
+                        workspaces_autorizados: &bancs,
                         companion_permitido: false,
                         agora_unix: agora_unix_secs(),
                         sha256_comando_real: None,
@@ -13498,7 +13519,7 @@ impl RedeGerente {
                         spec_pergunta_pendente: None,
                         chave_p256_pinada: None,
                     };
-                    if validar_politica_rpc(&ctx, OperacaoPoliticaRpc::HandoffTela { bancada_id: &bid })
+                    if validar_politica_rpc(&ctx, OperacaoPoliticaRpc::HandoffTela { workspace_id: &bid })
                         .is_ok()
                     {
                         Some((reg.device_id, reg.nome))
@@ -13515,7 +13536,7 @@ impl RedeGerente {
                 };
 
                 let info = HandoffTelaInfo {
-                    bancada_id: bancada_id.clone(),
+                    workspace_id: workspace_id.clone(),
                     item_uuid: item_uuid.clone(),
                     conversa_uuid: conversa_uuid.clone(),
                     device_id: device_id.clone(),
@@ -13530,7 +13551,7 @@ impl RedeGerente {
                 self.emitir_tela(json!({
                     "acao": "rede",
                     "evento": "handoff",
-                    "bancada_id": bancada_id,
+                    "bancada_id": workspace_id,
                     "item_uuid": item_uuid,
                     "conversa_uuid": conversa_uuid,
                     "device_id": device_id,
@@ -13540,7 +13561,7 @@ impl RedeGerente {
             }
 
             MensagemRpc::ConversaStreaming {
-                bancada_id,
+                workspace_id,
                 conversa_uuid,
                 mandatario_geracao,
                 evento,
@@ -13548,16 +13569,16 @@ impl RedeGerente {
                 // M7: Valida que o `par_pub` autenticado no mTLS corresponde ao `mandatario_device_id`
                 // atual da conversa (descartando silenciosamente `ConversaStreaming` forjado).
                 let g = Arc::clone(self);
-                let bid = bancada_id.clone();
+                let bid = workspace_id.clone();
                 let cu = conversa_uuid.clone();
                 let autorizado = tokio::task::spawn_blocking(move || -> bool {
                     let Ok((reg, _, _)) = g.carregar_contexto_par_rpc_sync(&par_pub) else {
                         return false;
                     };
-                    let Some(caminho) = g.localizar_caminho_bancada_por_id(&bid) else {
+                    let Some(caminho) = g.localizar_caminho_workspace_por_id(&bid) else {
                         return false;
                     };
-                    let arq = bancada::banco_da(&caminho);
+                    let arq = workspace::banco_da(&caminho);
                     let Ok(conn) = Connection::open_with_flags(
                         &arq,
                         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -13596,7 +13617,7 @@ impl RedeGerente {
                 self.emitir_tela(json!({
                     "acao": "rede",
                     "evento": "conversa_streaming",
-                    "bancada_id": bancada_id,
+                    "bancada_id": workspace_id,
                     "conversa_uuid": conversa_uuid,
                     "mandatario_geracao": mandatario_geracao,
                     "dados": evento,
@@ -13689,7 +13710,7 @@ impl RedeGerente {
 
             MensagemRpc::ConversaBastaoCeder {
                 request_uuid,
-                bancada_id,
+                workspace_id,
                 conversa_uuid,
                 ok,
                 nova_geracao,
@@ -13698,7 +13719,7 @@ impl RedeGerente {
             } => {
                 let resp = ConversaBastaoCeder {
                     request_uuid: request_uuid.clone(),
-                    bancada_id: bancada_id.clone(),
+                    workspace_id: workspace_id.clone(),
                     conversa_uuid: conversa_uuid.clone(),
                     ok,
                     nova_geracao,
@@ -13726,7 +13747,7 @@ impl RedeGerente {
                     "acao": "rede",
                     "evento": "conversa_bastao_ceder",
                     "request_uuid": request_uuid,
-                    "bancada_id": bancada_id,
+                    "bancada_id": workspace_id,
                     "conversa_uuid": conversa_uuid,
                     "ok": ok,
                     "nova_geracao": nova_geracao,
@@ -13767,13 +13788,13 @@ impl RedeGerente {
 
     fn resolver_contexto_mandatario_sync(
         &self,
-        bancada_caminho: &str,
+        workspace_caminho: &str,
         conversa_id: i64,
     ) -> ResRede<ContextoMandatarioConversa> {
-        let arq = bancada::banco_da(bancada_caminho);
+        let arq = workspace::banco_da(workspace_caminho);
         if !arq.exists() {
             return Err(ErroRede::Invalido(format!(
-                "banco da bancada não encontrado em '{bancada_caminho}'"
+                "banco da bancada não encontrado em '{workspace_caminho}'"
             )));
         }
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
@@ -13781,7 +13802,7 @@ impl RedeGerente {
         let conn = crate::db::abrir_conexao_sync(&arq, &dev)
             .map_err(|e| ErroRede::Banco(e.to_string()))?;
 
-        let bancada_id: String = conn
+        let workspace_id: String = conn
             .query_row(
                 "SELECT valor FROM sync_meta WHERE chave = 'bancada_id'",
                 [],
@@ -13803,7 +13824,7 @@ impl RedeGerente {
         };
         let conversa_uuid = crate::conversa::banco::uuid_da_conversa(&conn, conversa_id)
             .map_err(|e| ErroRede::Banco(e.to_string()))?;
-        let inbox_bancada: u64 = conn
+        let inbox_workspace: u64 = conn
             .query_row("SELECT COUNT(*) FROM sync_inbox", [], |r| r.get::<_, i64>(0))
             .unwrap_or(0)
             .max(0) as u64;
@@ -13847,7 +13868,7 @@ impl RedeGerente {
         };
 
         Ok(ContextoMandatarioConversa {
-            bancada_id,
+            workspace_id,
             conversa_uuid,
             raiz_id,
             linha,
@@ -13859,24 +13880,24 @@ impl RedeGerente {
             mandatario_nome,
             mandatario_online,
             eh_local,
-            inbox_bancada,
+            inbox_workspace,
         })
     }
 
-    fn p1_em_dia_para_bancada(
+    fn p1_em_dia_para_workspace(
         &self,
-        bancada_id: &str,
-        bancada_caminho: &str,
-        inbox_bancada: u64,
+        workspace_id: &str,
+        workspace_caminho: &str,
+        inbox_workspace: u64,
     ) -> bool {
-        if inbox_bancada > 0 {
+        if inbox_workspace > 0 {
             return false;
         }
         let estado_rede = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
             cfg.preferencias.rede.estado.clone()
         };
-        if estado_rede != "ativa" || bancada_id.trim().is_empty() {
+        if estado_rede != "ativa" || workspace_id.trim().is_empty() {
             return true;
         }
         let pares_online: Vec<[u8; 32]> = {
@@ -13917,26 +13938,26 @@ impl RedeGerente {
             {
                 continue;
             }
-            let Ok(autorizadas) = bancadas_autorizadas_para_par(&cat, &estado, reg) else {
+            let Ok(autorizadas) = workspaces_autorizados_para_par(&cat, &estado, reg) else {
                 continue;
             };
-            if !autorizadas.iter().any(|b| b == bancada_id) {
+            if !autorizadas.iter().any(|b| b == workspace_id) {
                 continue;
             }
-            if rastreador_snap.bancada_ausente_no_par(bancada_id, &par_pub) {
+            if rastreador_snap.workspace_ausente_no_par(workspace_id, &par_pub) {
                 continue;
             }
-            match rastreador_snap.fronteira(bancada_id, &par_pub) {
+            match rastreador_snap.fronteira(workspace_id, &par_pub) {
                 Some(f) if f.em_dia => {}
                 _ => return false,
             }
-            let arq = bancada::banco_da(bancada_caminho);
+            let arq = workspace::banco_da(workspace_caminho);
             if arq.exists()
                 && let Ok(conn) = Connection::open_with_flags(
                     &arq,
                     OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                 )
-                && contar_pendencias_bancada(&conn, std::slice::from_ref(&reg.device_id))
+                && contar_pendencias_workspace(&conn, std::slice::from_ref(&reg.device_id))
                     .unwrap_or(0)
                     > 0
             {
@@ -13948,8 +13969,8 @@ impl RedeGerente {
 
     async fn aguardar_fronteira_p1_ate_seq(
         &self,
-        bancada_id: &str,
-        bancada_caminho: &str,
+        workspace_id: &str,
+        workspace_caminho: &str,
         par_pub: [u8; 32],
         mandatario_device_id: &str,
         seq_alvo: i64,
@@ -13960,12 +13981,12 @@ impl RedeGerente {
                 true
             } else {
                 let guard = self.fronteira_p1.lock().unwrap_or_else(|e| e.into_inner());
-                guard.fronteira(bancada_id, &par_pub).is_some_and(|f| {
+                guard.fronteira(workspace_id, &par_pub).is_some_and(|f| {
                     f.aplicado_ate_seq >= seq_alvo && f.inbox_pendentes == 0 && f.sem_lacunas
                 })
             };
 
-            let arq = bancada::banco_da(bancada_caminho);
+            let arq = workspace::banco_da(workspace_caminho);
             let dev_m = mandatario_device_id.to_string();
             let (inbox_zero, wm_ok) = tokio::task::spawn_blocking(move || {
                 let Ok(conn) = Connection::open_with_flags(
@@ -13989,7 +14010,7 @@ impl RedeGerente {
 
             if Instant::now() >= prazo {
                 return Err(ErroRede::Timeout(format!(
-                    "tempo esgotado aguardando fronteira P1 da bancada '{bancada_id}' atingir seq {seq_alvo}"
+                    "tempo esgotado aguardando fronteira P1 da bancada '{workspace_id}' atingir seq {seq_alvo}"
                 )));
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -13999,11 +14020,11 @@ impl RedeGerente {
     /// Assina streaming efêmero de uma conversa no dispositivo mandatário online (`ConversaAssinar`).
     pub async fn assinar_conversa_remota(
         self: &Arc<Self>,
-        bancada_caminho: &str,
+        workspace_caminho: &str,
         conversa_id: i64,
     ) -> ResRede<()> {
         let g = Arc::clone(self);
-        let cam = bancada_caminho.to_string();
+        let cam = workspace_caminho.to_string();
         let ctx = tokio::task::spawn_blocking(move || {
             g.resolver_contexto_mandatario_sync(&cam, conversa_id)
         })
@@ -14018,13 +14039,13 @@ impl RedeGerente {
         })?;
         // Prioriza em P0 eventuais anexos remotos da conversa aberta fora da thread async (M5).
         let g_p0 = Arc::clone(self);
-        let bid_p0 = ctx.bancada_id.clone();
+        let bid_p0 = ctx.workspace_id.clone();
         let pref_p0 = format!("conversas/{}", ctx.conversa_uuid);
         let _ = tokio::task::spawn_blocking(move || g_p0.enfileirar_pasta_p0(&bid_p0, &pref_p0)).await;
         self.enviar_rpc_para_par(
             &par_pub,
             &MensagemRpc::ConversaAssinar {
-                bancada_id: ctx.bancada_id,
+                workspace_id: ctx.workspace_id,
                 conversa_uuid: ctx.conversa_uuid,
             },
         )
@@ -14034,11 +14055,11 @@ impl RedeGerente {
     /// Encerra assinatura de streaming efêmero no dispositivo mandatário online (`ConversaDesassinar`).
     pub async fn desassinar_conversa_remota(
         self: &Arc<Self>,
-        bancada_caminho: &str,
+        workspace_caminho: &str,
         conversa_id: i64,
     ) -> ResRede<()> {
         let g = Arc::clone(self);
-        let cam = bancada_caminho.to_string();
+        let cam = workspace_caminho.to_string();
         let ctx = tokio::task::spawn_blocking(move || {
             g.resolver_contexto_mandatario_sync(&cam, conversa_id)
         })
@@ -14055,7 +14076,7 @@ impl RedeGerente {
             .enviar_rpc_para_par(
                 &par_pub,
                 &MensagemRpc::ConversaDesassinar {
-                    bancada_id: ctx.bancada_id,
+                    workspace_id: ctx.workspace_id,
                     conversa_uuid: ctx.conversa_uuid,
                 },
             )
@@ -14067,7 +14088,7 @@ impl RedeGerente {
     /// `ConversaCmdResp` com timeout de 15 segundos.
     pub async fn enviar_cmd_conversa_remota(
         self: &Arc<Self>,
-        bancada_caminho: &str,
+        workspace_caminho: &str,
         conversa_id: i64,
         acao: AcaoConversaRemota,
         request_uuid: Option<String>,
@@ -14078,7 +14099,7 @@ impl RedeGerente {
             .unwrap_or_else(|| Uuid::new_v4().to_string());
 
         let g = Arc::clone(self);
-        let cam = bancada_caminho.to_string();
+        let cam = workspace_caminho.to_string();
         let ctx = tokio::task::spawn_blocking(move || {
             g.resolver_contexto_mandatario_sync(&cam, conversa_id)
         })
@@ -14105,7 +14126,7 @@ impl RedeGerente {
                 &par_pub,
                 &MensagemRpc::ConversaCmd {
                     request_uuid: req_uuid.clone(),
-                    bancada_id: ctx.bancada_id,
+                    workspace_id: ctx.workspace_id,
                     conversa_uuid: ctx.conversa_uuid,
                     geracao_esperada: ctx.mandatario_geracao,
                     acao,
@@ -14143,7 +14164,7 @@ impl RedeGerente {
     /// Solicita leitura pontual de um anexo de conversa ao mandatário online (`ConversaAnexoReq`).
     pub async fn solicitar_anexo_conversa_remota(
         self: &Arc<Self>,
-        bancada_caminho: &str,
+        workspace_caminho: &str,
         conversa_id: i64,
         caminho_relativo: String,
         request_uuid: Option<String>,
@@ -14154,7 +14175,7 @@ impl RedeGerente {
             .unwrap_or_else(|| Uuid::new_v4().to_string());
 
         let g = Arc::clone(self);
-        let cam = bancada_caminho.to_string();
+        let cam = workspace_caminho.to_string();
         let ctx = tokio::task::spawn_blocking(move || {
             g.resolver_contexto_mandatario_sync(&cam, conversa_id)
         })
@@ -14181,7 +14202,7 @@ impl RedeGerente {
                 &par_pub,
                 &MensagemRpc::ConversaAnexoReq {
                     request_uuid: req_uuid.clone(),
-                    bancada_id: ctx.bancada_id,
+                    workspace_id: ctx.workspace_id,
                     conversa_uuid: ctx.conversa_uuid,
                     caminho_relativo,
                 },
@@ -14217,20 +14238,20 @@ impl RedeGerente {
     /// avisos cross-OS, estado do mandatário e fronteira P1).
     pub fn pre_checar_assumir(
         &self,
-        bancada_caminho: &str,
+        workspace_caminho: &str,
         conversa_id: i64,
     ) -> ResRede<PreChecagemAssumirUi> {
-        self.pre_checar_assumir_com_override(bancada_caminho, conversa_id, None)
+        self.pre_checar_assumir_com_override(workspace_caminho, conversa_id, None)
     }
 
     /// Variante testável de [`Self::pre_checar_assumir`] com override determinístico de CLI.
     pub fn pre_checar_assumir_com_override(
         &self,
-        bancada_caminho: &str,
+        workspace_caminho: &str,
         conversa_id: i64,
         cli_disponivel_override: Option<bool>,
     ) -> ResRede<PreChecagemAssumirUi> {
-        let ctx = self.resolver_contexto_mandatario_sync(bancada_caminho, conversa_id)?;
+        let ctx = self.resolver_contexto_mandatario_sync(workspace_caminho, conversa_id)?;
         let mapeamentos = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
             cfg.local.mapeamento_cwd.clone()
@@ -14247,14 +14268,14 @@ impl RedeGerente {
         let local = crate::conversa::cross_os::pre_checar_local_com_override(
             &ctx.linha.agente,
             cwd_origem.as_deref(),
-            Path::new(bancada_caminho),
+            Path::new(workspace_caminho),
             &mapeamentos,
             &os_atual,
             &ultimo_os,
             cli_disponivel_override,
         );
         let p1_em_dia =
-            self.p1_em_dia_para_bancada(&ctx.bancada_id, bancada_caminho, ctx.inbox_bancada);
+            self.p1_em_dia_para_workspace(&ctx.workspace_id, workspace_caminho, ctx.inbox_workspace);
 
         let motivo_bloqueio = if !local.cli_ok {
             Some(local.cli_motivo.unwrap_or_else(|| {
@@ -14273,7 +14294,7 @@ impl RedeGerente {
                 "A pasta de trabalho '{}' não existe neste computador; escolha a pasta local equivalente antes de assumir.",
                 local.cwd_origem.as_deref().unwrap_or("")
             ))
-        } else if !ctx.mandatario_online && ctx.inbox_bancada > 0 {
+        } else if !ctx.mandatario_online && ctx.inbox_workspace > 0 {
             Some(
                 "Há operações P1 pendentes na caixa de entrada desta bancada; aguarde a sincronização antes de assumir offline."
                     .into(),
@@ -14284,7 +14305,7 @@ impl RedeGerente {
 
         let pronto = motivo_bloqueio.is_none();
         let arquivos_baixando =
-            calcular_arquivos_baixando_conversa(bancada_caminho, &ctx.conversa_uuid);
+            calcular_arquivos_baixando_conversa(workspace_caminho, &ctx.conversa_uuid);
 
         Ok(PreChecagemAssumirUi {
             pronto,
@@ -14310,14 +14331,14 @@ impl RedeGerente {
     /// online com drenagem + fronteira P1; Modo 2: assunção offline validando `sync_inbox` vazio).
     pub async fn assumir_conversa_aqui(
         self: &Arc<Self>,
-        bancada_caminho: &str,
+        workspace_caminho: &str,
         conversa_id: i64,
         cwd_local: Option<String>,
         forcar_parar: bool,
         forcar_offline: bool,
     ) -> ResRede<ResultadoAssumir> {
         self.assumir_conversa_aqui_com_opcoes(
-            bancada_caminho,
+            workspace_caminho,
             conversa_id,
             cwd_local,
             forcar_parar,
@@ -14330,14 +14351,14 @@ impl RedeGerente {
     /// Variante testável de [`Self::assumir_conversa_aqui`] com override determinístico de CLI.
     pub async fn assumir_conversa_aqui_com_override(
         self: &Arc<Self>,
-        bancada_caminho: &str,
+        workspace_caminho: &str,
         conversa_id: i64,
         cwd_local: Option<String>,
         forcar_parar: bool,
         cli_disponivel_override: Option<bool>,
     ) -> ResRede<ResultadoAssumir> {
         self.assumir_conversa_aqui_com_opcoes(
-            bancada_caminho,
+            workspace_caminho,
             conversa_id,
             cwd_local,
             forcar_parar,
@@ -14350,7 +14371,7 @@ impl RedeGerente {
     /// Variante completa de [`Self::assumir_conversa_aqui`] com `forcar_offline` e override de CLI.
     pub async fn assumir_conversa_aqui_com_opcoes(
         self: &Arc<Self>,
-        bancada_caminho: &str,
+        workspace_caminho: &str,
         conversa_id: i64,
         cwd_local: Option<String>,
         forcar_parar: bool,
@@ -14358,7 +14379,7 @@ impl RedeGerente {
         cli_disponivel_override: Option<bool>,
     ) -> ResRede<ResultadoAssumir> {
         let g_ini = Arc::clone(self);
-        let cam_ini = bancada_caminho.to_string();
+        let cam_ini = workspace_caminho.to_string();
         let ctx_ini = tokio::task::spawn_blocking(move || {
             g_ini.resolver_contexto_mandatario_sync(&cam_ini, conversa_id)
         })
@@ -14391,14 +14412,14 @@ impl RedeGerente {
                 cfg.local
                     .mapeamento_cwd
                     .insert(chave, cwd_informado.clone());
-                bancada::salvar_em(&self.caminho_config(), &cfg)
+                workspace::salvar_em(&self.caminho_config(), &cfg)
                     .map_err(|e| ErroRede::Io(e.to_string()))?;
             }
         }
 
         // 2. Pré-checagem obrigatória: bloqueia sem assumir se CLI/MCPs/cwd falharem.
         let g_pre = Arc::clone(self);
-        let cam_pre = bancada_caminho.to_string();
+        let cam_pre = workspace_caminho.to_string();
         let pre = tokio::task::spawn_blocking(move || {
             g_pre.pre_checar_assumir_com_override(&cam_pre, conversa_id, cli_disponivel_override)
         })
@@ -14432,8 +14453,8 @@ impl RedeGerente {
         // Prioriza imediatamente em P0 os arquivos/anexos remotos da conversa sendo assumida
         // fora do worker async (M5).
         let g_p0 = Arc::clone(self);
-        let bid_p0 = ctx_ini.bancada_id.clone();
-        let cam_p0 = bancada_caminho.to_string();
+        let bid_p0 = ctx_ini.workspace_id.clone();
+        let cam_p0 = workspace_caminho.to_string();
         let cuuid_p0 = ctx_ini.conversa_uuid.clone();
         let arquivos_em_download_conv = tokio::task::spawn_blocking(move || {
             let prefixo_conv_p0 = format!("conversas/{cuuid_p0}");
@@ -14462,7 +14483,7 @@ impl RedeGerente {
                     .is_empty();
             if linha_sem_cwd || cwd_local_informado.is_some() {
                 let pasta_at = self.pasta_atelier.clone();
-                let cam_loc = bancada_caminho.to_string();
+                let cam_loc = workspace_caminho.to_string();
                 let raiz_id = ctx_ini.raiz_id;
                 let local_dev = ctx_ini.local_device_id.clone();
                 let os_loc = os_atual.clone();
@@ -14473,7 +14494,7 @@ impl RedeGerente {
                 let afetados = tokio::task::spawn_blocking(move || -> ResRede<Vec<i64>> {
                     let dev = DeviceLocal::carregar_ou_criar_em(&pasta_at)
                         .map_err(|e| ErroRede::Io(e.to_string()))?;
-                    let conn = crate::db::abrir_conexao_sync(&bancada::banco_da(&cam_loc), &dev)
+                    let conn = crate::db::abrir_conexao_sync(&workspace::banco_da(&cam_loc), &dev)
                         .map_err(|e| ErroRede::Banco(e.to_string()))?;
                     let afetados = crate::conversa::banco::assumir_arvore_bastao(
                         &conn,
@@ -14510,14 +14531,14 @@ impl RedeGerente {
 
                 for &cid in &afetados {
                     crate::conversa::registrar_retomada_pendente(
-                        bancada_caminho,
+                        workspace_caminho,
                         cid,
                         ultimo_os_anterior.clone(),
                         cwd_final_efetivo.clone(),
                         arquivos_em_download_conv.clone(),
                     );
                 }
-                crate::conversa::notificar_sync_aplicado(bancada_caminho, &afetados);
+                crate::conversa::notificar_sync_aplicado(workspace_caminho, &afetados);
             }
             return Ok(ResultadoAssumir {
                 modo: "local".into(),
@@ -14544,7 +14565,7 @@ impl RedeGerente {
                     &par_pub,
                     &MensagemRpc::ConversaBastaoPedir {
                         request_uuid: req_uuid.clone(),
-                        bancada_id: ctx_ini.bancada_id.clone(),
+                        workspace_id: ctx_ini.workspace_id.clone(),
                         conversa_uuid: ctx_ini.conversa_uuid.clone(),
                         forcar_parar,
                     },
@@ -14587,8 +14608,8 @@ impl RedeGerente {
             // Se a fronteira P1 estourar o timeout, conclui a assunção local e devolve `aviso`.
             let aviso_fronteira = match self
                 .aguardar_fronteira_p1_ate_seq(
-                    &ctx_ini.bancada_id,
-                    bancada_caminho,
+                    &ctx_ini.workspace_id,
+                    workspace_caminho,
                     par_pub,
                     &ctx_ini.mandatario_device_id,
                     ceder.ultimo_seq_p1,
@@ -14603,7 +14624,7 @@ impl RedeGerente {
             };
 
             let pasta_at = self.pasta_atelier.clone();
-            let cam_ap = bancada_caminho.to_string();
+            let cam_ap = workspace_caminho.to_string();
             let raiz_id = ctx_ini.raiz_id;
             let local_dev = ctx_ini.local_device_id.clone();
             let os_ap = os_atual.clone();
@@ -14615,7 +14636,7 @@ impl RedeGerente {
             let (nova_geracao, afetados) = tokio::task::spawn_blocking(move || -> ResRede<(i64, Vec<i64>)> {
                 let dev = DeviceLocal::carregar_ou_criar_em(&pasta_at)
                     .map_err(|e| ErroRede::Io(e.to_string()))?;
-                let conn = crate::db::abrir_conexao_sync(&bancada::banco_da(&cam_ap), &dev)
+                let conn = crate::db::abrir_conexao_sync(&workspace::banco_da(&cam_ap), &dev)
                     .map_err(|e| ErroRede::Banco(e.to_string()))?;
                 let ger_atual = crate::conversa::banco::ler(&conn, raiz_id)
                     .map(|l| l.mandatario_geracao)
@@ -14656,7 +14677,7 @@ impl RedeGerente {
 
             // os chamados do chat que esperavam na fila vão com o Bastão (e o agente daqui acorda)
             sync_chat::assumiu_bastao_async(
-                bancada_caminho.to_string(),
+                workspace_caminho.to_string(),
                 afetados.clone(),
                 ctx_ini.local_device_id.clone(),
                 nova_geracao,
@@ -14665,15 +14686,15 @@ impl RedeGerente {
             .await;
             for &cid in &afetados {
                 crate::conversa::registrar_retomada_pendente(
-                    bancada_caminho,
+                    workspace_caminho,
                     cid,
                     ult_os_ap.clone(),
                     cwd_final_efetivo.clone(),
                     arquivos_em_download_conv.clone(),
                 );
             }
-            crate::conversa::notificar_sync_aplicado(bancada_caminho, &afetados);
-            self.notificar_bancada_suja(&ctx_ini.bancada_id);
+            crate::conversa::notificar_sync_aplicado(workspace_caminho, &afetados);
+            self.notificar_workspace_sujo(&ctx_ini.workspace_id);
 
             return Ok(ResultadoAssumir {
                 modo: "online".into(),
@@ -14716,7 +14737,7 @@ impl RedeGerente {
 
         // 4. Modo 2 (mandatário offline / após heartbeat 15s): exige `sync_inbox` vazio e promove `geracao + 1`.
         let pasta_at = self.pasta_atelier.clone();
-        let cam_off = bancada_caminho.to_string();
+        let cam_off = workspace_caminho.to_string();
         let raiz_id = ctx_ini.raiz_id;
         let local_dev = ctx_ini.local_device_id.clone();
         let os_off = os_atual.clone();
@@ -14727,7 +14748,7 @@ impl RedeGerente {
         let (nova_geracao, afetados) = tokio::task::spawn_blocking(move || -> ResRede<(i64, Vec<i64>)> {
             let dev = DeviceLocal::carregar_ou_criar_em(&pasta_at)
                 .map_err(|e| ErroRede::Io(e.to_string()))?;
-            let conn = crate::db::abrir_conexao_sync(&bancada::banco_da(&cam_off), &dev)
+            let conn = crate::db::abrir_conexao_sync(&workspace::banco_da(&cam_off), &dev)
                 .map_err(|e| ErroRede::Banco(e.to_string()))?;
             let inbox: i64 = conn
                 .query_row("SELECT COUNT(*) FROM sync_inbox", [], |r| r.get(0))
@@ -14777,7 +14798,7 @@ impl RedeGerente {
 
         // o dono anterior sumiu: o que ele lia volta para a fila, uma tentativa a mais
         sync_chat::assumiu_bastao_async(
-            bancada_caminho.to_string(),
+            workspace_caminho.to_string(),
             afetados.clone(),
             ctx_ini.local_device_id.clone(),
             nova_geracao,
@@ -14786,15 +14807,15 @@ impl RedeGerente {
         .await;
         for &cid in &afetados {
             crate::conversa::registrar_retomada_pendente(
-                bancada_caminho,
+                workspace_caminho,
                 cid,
                 ult_os_off.clone(),
                 cwd_final_efetivo.clone(),
                 arquivos_em_download_conv.clone(),
             );
         }
-        crate::conversa::notificar_sync_aplicado(bancada_caminho, &afetados);
-        self.notificar_bancada_suja(&ctx_ini.bancada_id);
+        crate::conversa::notificar_sync_aplicado(workspace_caminho, &afetados);
+        self.notificar_workspace_sujo(&ctx_ini.workspace_id);
 
         Ok(ResultadoAssumir {
             modo: "offline".into(),
@@ -14848,7 +14869,7 @@ impl RedeGerente {
                 cfg.local.companions_somente_leitura.remove(&reg.device_id)
             };
             if mudou {
-                bancada::salvar_em(&self.caminho_config(), &cfg).map_err(|e| ErroRede::Io(e.to_string()))?;
+                workspace::salvar_em(&self.caminho_config(), &cfg).map_err(|e| ErroRede::Io(e.to_string()))?;
             }
         }
         // cada RPC relê `cfg.local` a cada pedido: vale já na próxima ação do celular, sem derrubar a conexão
@@ -14866,13 +14887,13 @@ impl RedeGerente {
     /// para interação remota do Companion nesta conversa (C2 — jamais sincronizado via P1).
     pub fn definir_companion_optin(
         &self,
-        bancada_caminho: &str,
+        workspace_caminho: &str,
         conversa_id: i64,
         permitido: bool,
     ) -> ResRede<(String, bool)> {
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
             .map_err(|e| ErroRede::Io(e.to_string()))?;
-        let conn = crate::db::abrir_conexao_sync(&bancada::banco_da(bancada_caminho), &dev)
+        let conn = crate::db::abrir_conexao_sync(&workspace::banco_da(workspace_caminho), &dev)
             .map_err(|e| ErroRede::Banco(e.to_string()))?;
         let conversa_uuid = crate::conversa::banco::uuid_da_conversa(&conn, conversa_id)
             .map_err(|e| ErroRede::Invalido(e.to_string()))?;
@@ -14886,7 +14907,7 @@ impl RedeGerente {
                 .conversas_companion_permitidas
                 .remove(&conversa_uuid);
         }
-        bancada::salvar_em(&self.caminho_config(), &cfg)
+        workspace::salvar_em(&self.caminho_config(), &cfg)
             .map_err(|e| ErroRede::Io(e.to_string()))?;
         Ok((conversa_uuid, permitido))
     }
@@ -14895,17 +14916,17 @@ impl RedeGerente {
     /// `Par` online pelo `canal_urgente` (jamais envia para `Librarian`).
     pub async fn enviar_handoff(
         self: &Arc<Self>,
-        bancada_caminho: &str,
+        workspace_caminho: &str,
         item_id: Option<i64>,
         conversa_id: Option<i64>,
     ) -> ResRede<HandoffTelaInfo> {
         let pasta_at = self.pasta_atelier.clone();
         let caminho_cat = self.caminho_catalogo();
-        let cam = bancada_caminho.to_string();
+        let cam = workspace_caminho.to_string();
 
         let (info, pares_autorizados_pub) = tokio::task::spawn_blocking(
             move || -> ResRede<(HandoffTelaInfo, HashSet<[u8; 32]>)> {
-                let arq = bancada::banco_da(&cam);
+                let arq = workspace::banco_da(&cam);
                 if !arq.exists() {
                     return Err(ErroRede::Invalido(format!(
                         "banco da bancada não encontrado em '{cam}'"
@@ -14919,7 +14940,7 @@ impl RedeGerente {
                 )
                 .map_err(|e| ErroRede::Banco(e.to_string()))?;
 
-                let bancada_id: String = conn
+                let workspace_id: String = conn
                     .query_row(
                         "SELECT valor FROM sync_meta WHERE chave = 'bancada_id'",
                         [],
@@ -14929,7 +14950,7 @@ impl RedeGerente {
                     .map_err(|e| ErroRede::Banco(e.to_string()))?
                     .filter(|s: &String| !s.trim().is_empty())
                     .ok_or_else(|| {
-                        ErroRede::Invalido("bancada sem bancada_id configurado para handoff".into())
+                        ErroRede::Invalido("workspace sem bancada_id configurado para handoff".into())
                     })?;
 
                 let item_uuid = match item_id {
@@ -14974,7 +14995,7 @@ impl RedeGerente {
                 }
 
                 let info = HandoffTelaInfo {
-                    bancada_id,
+                    workspace_id,
                     item_uuid,
                     conversa_uuid,
                     device_id: dev.device_id,
@@ -14988,7 +15009,7 @@ impl RedeGerente {
         .map_err(|e| ErroRede::Io(format!("falha ao montar handoff: {e}")))??;
 
         let msg = MensagemRpc::HandoffTela {
-            bancada_id: info.bancada_id.clone(),
+            workspace_id: info.workspace_id.clone(),
             item_uuid: info.item_uuid.clone(),
             conversa_uuid: info.conversa_uuid.clone(),
             device_id: info.device_id.clone(),
@@ -15011,28 +15032,28 @@ impl RedeGerente {
     /// (sem jamais tocar em geometria de janela, monitor ou zoom).
     pub fn resolver_handoff(
         &self,
-        bancada_id: &str,
+        workspace_id: &str,
         item_uuid: Option<&str>,
         conversa_uuid: Option<&str>,
     ) -> ResRede<HandoffResolvidoUi> {
-        let bid = bancada_id.trim();
+        let bid = workspace_id.trim();
         if bid.is_empty() {
             return Err(ErroRede::Invalido("bancada_id vazio para resolver handoff".into()));
         }
-        let bancadas_cfg = {
+        let workspaces_cfg = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-            cfg.bancadas.clone()
+            cfg.workspaces.clone()
         };
-        let bancada_local = bancadas_cfg
+        let workspace_local = workspaces_cfg
             .into_iter()
-            .find(|b| ler_bancada_id_existente(&b.caminho).as_deref() == Some(bid))
+            .find(|b| ler_workspace_id_existente(&b.caminho).as_deref() == Some(bid))
             .ok_or_else(|| {
                 ErroRede::Invalido(format!(
                     "bancada '{bid}' não encontrada neste computador"
                 ))
             })?;
 
-        let arq = bancada::banco_da(&bancada_local.caminho);
+        let arq = workspace::banco_da(&workspace_local.caminho);
         let conn = Connection::open_with_flags(
             &arq,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -15054,33 +15075,33 @@ impl RedeGerente {
         };
 
         Ok(HandoffResolvidoUi {
-            bancada_caminho: bancada_local.caminho,
-            bancada_nome: bancada_local.nome,
+            workspace_caminho: workspace_local.caminho,
+            workspace_nome: workspace_local.nome,
             item_id,
             conversa_id,
         })
     }
 
-    pub(super) fn localizar_caminho_bancada_por_id(&self, bancada_id: &str) -> Option<String> {
-        let bancadas_cfg = {
+    pub(super) fn localizar_caminho_workspace_por_id(&self, workspace_id: &str) -> Option<String> {
+        let workspaces_cfg = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-            cfg.bancadas.clone()
+            cfg.workspaces.clone()
         };
-        for b in bancadas_cfg {
-            if ler_bancada_id_existente(&b.caminho).as_deref() == Some(bancada_id) {
+        for b in workspaces_cfg {
+            if ler_workspace_id_existente(&b.caminho).as_deref() == Some(workspace_id) {
                 return Some(b.caminho);
             }
         }
         None
     }
 
-    fn nome_bancada_por_id(&self, bancada_id: &str) -> Option<String> {
-        let bancadas_cfg = {
+    fn nome_workspace_por_id(&self, workspace_id: &str) -> Option<String> {
+        let workspaces_cfg = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-            cfg.bancadas.clone()
+            cfg.workspaces.clone()
         };
-        for b in bancadas_cfg {
-            if ler_bancada_id_existente(&b.caminho).as_deref() == Some(bancada_id) {
+        for b in workspaces_cfg {
+            if ler_workspace_id_existente(&b.caminho).as_deref() == Some(workspace_id) {
                 return Some(b.nome);
             }
         }
@@ -15089,21 +15110,21 @@ impl RedeGerente {
 
     /// Resolve `bancada_chave_ou_id` (aceita `bancada_id` UUID, caminho local ou nome no `config.toml`)
     /// para `(bancada_id, caminho_local, nome)`.
-    pub(super) fn resolver_bancada_por_chave_ou_id(
+    pub(super) fn resolver_workspace_por_chave_ou_id(
         &self,
-        bancada_chave_ou_id: &str,
+        workspace_chave_ou_id: &str,
     ) -> Option<(String, String, String)> {
-        let alvo = bancada_chave_ou_id.trim();
+        let alvo = workspace_chave_ou_id.trim();
         if alvo.is_empty() {
             return None;
         }
         let alvo_norm = alvo.to_lowercase().replace('\\', "/");
-        let bancadas_cfg = {
+        let workspaces_cfg = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-            cfg.bancadas.clone()
+            cfg.workspaces.clone()
         };
-        for b in bancadas_cfg {
-            let bid = ler_bancada_id_existente(&b.caminho).unwrap_or_default();
+        for b in workspaces_cfg {
+            let bid = ler_workspace_id_existente(&b.caminho).unwrap_or_default();
             let cam_norm = b.caminho.to_lowercase().replace('\\', "/");
             if (!bid.is_empty() && bid == alvo)
                 || cam_norm == alvo_norm
@@ -15122,14 +15143,14 @@ impl RedeGerente {
     /// Reconcilia e enfileira em P2 todos os arquivos `remoto`/`baixando` de uma bancada
     /// (exceto `aposentados/*.zip`), reaproveitando eventual staging persistido e coletando
     /// diretórios de staging órfãos fora de `fila_carga.lock()` (M5).
-    pub fn enfileirar_p2_pendentes_bancada(&self, bancada_id: &str) -> ResRede<usize> {
-        let Some((bid, caminho, nome)) = self.resolver_bancada_por_chave_ou_id(bancada_id) else {
+    pub fn enfileirar_p2_pendentes_workspace(&self, workspace_id: &str) -> ResRede<usize> {
+        let Some((bid, caminho, nome)) = self.resolver_workspace_por_chave_ou_id(workspace_id) else {
             return Ok(0);
         };
-        if !self.bancada_habilitada_localmente(&bid) {
+        if !self.workspace_habilitado_localmente(&bid) {
             return Ok(0);
         }
-        let arq_db = bancada::banco_da(&caminho);
+        let arq_db = workspace::banco_da(&caminho);
         if !arq_db.exists() {
             return Ok(0);
         }
@@ -15161,7 +15182,7 @@ impl RedeGerente {
                 concluidos_ou_apagados.insert(u);
             }
         }
-        limpar_staging_orfao_bancada(
+        limpar_staging_orfao_workspace(
             &self.pasta_atelier,
             &bid,
             &pendentes_uuid_sha,
@@ -15208,16 +15229,16 @@ impl RedeGerente {
     }
 
     /// Reconcilia arquivos P2 pendentes em todas as bancadas sincronizáveis locais.
-    pub(super) fn enfileirar_p2_pendentes_todas_bancadas(&self) -> usize {
-        let bancadas_cfg = {
+    pub(super) fn enfileirar_p2_pendentes_todos_workspaces(&self) -> usize {
+        let workspaces_cfg = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-            cfg.bancadas.clone()
+            cfg.workspaces.clone()
         };
         let mut total = 0usize;
-        for b in bancadas_cfg {
-            if let Some(bid) = ler_bancada_id_existente(&b.caminho)
-                && self.bancada_habilitada_localmente(&bid)
-                && let Ok(n) = self.enfileirar_p2_pendentes_bancada(&bid)
+        for b in workspaces_cfg {
+            if let Some(bid) = ler_workspace_id_existente(&b.caminho)
+                && self.workspace_habilitado_localmente(&bid)
+                && let Ok(n) = self.enfileirar_p2_pendentes_workspace(&bid)
             {
                 total += n;
             }
@@ -15229,15 +15250,15 @@ impl RedeGerente {
     /// (§7.1–7.2). Aceita inclusive `aposentados/*.zip`.
     pub fn enfileirar_hidratacao_p0(
         &self,
-        bancada_chave_ou_id: &str,
+        workspace_chave_ou_id: &str,
         caminho_relativo: &str,
     ) -> ResRede<EstadoHidratacao> {
-        let Some((bancada_id, caminho_bancada, nome_bancada)) =
-            self.resolver_bancada_por_chave_ou_id(bancada_chave_ou_id)
+        let Some((workspace_id, caminho_workspace, nome_workspace)) =
+            self.resolver_workspace_por_chave_ou_id(workspace_chave_ou_id)
         else {
             return Ok(EstadoHidratacao::NaoEncontrado);
         };
-        if !self.bancada_habilitada_localmente(&bancada_id) {
+        if !self.workspace_habilitado_localmente(&workspace_id) {
             return Ok(EstadoHidratacao::NaoEncontrado);
         }
         let rel_norm = caminho_relativo
@@ -15247,7 +15268,7 @@ impl RedeGerente {
             .to_string();
         sync_arquivos::validar_caminho_relativo_arquivo(&rel_norm).map_err(ErroRede::Invalido)?;
 
-        let arq_db = bancada::banco_da(&caminho_bancada);
+        let arq_db = workspace::banco_da(&caminho_workspace);
         if !arq_db.exists() {
             return Ok(EstadoHidratacao::NaoEncontrado);
         }
@@ -15263,7 +15284,7 @@ impl RedeGerente {
 
         if arq.estado_local == "local" {
             let em_disco = sync_arquivos::caminho_longo_disco(
-                &Path::new(&caminho_bancada)
+                &Path::new(&caminho_workspace)
                     .join(arq.caminho_disco_rel().replace('/', std::path::MAIN_SEPARATOR_STR)),
             );
             if std::fs::symlink_metadata(&em_disco)
@@ -15277,10 +15298,10 @@ impl RedeGerente {
         // M5: Fast-path em RAM sob o lock; se precisar ler/inicializar staging, faz FORA do lock!
         let promovido_prog = {
             let mut fila = self.fila_carga.lock().unwrap_or_else(|e| e.into_inner());
-            if fila.promover_se_mesma_versao(&bancada_id, &nome_bancada, &arq, PrioridadeCarga::P0)
+            if fila.promover_se_mesma_versao(&workspace_id, &nome_workspace, &arq, PrioridadeCarga::P0)
             {
                 Some(
-                    fila.progresso_tarefa(&bancada_id, &arq.arquivo_uuid)
+                    fila.progresso_tarefa(&workspace_id, &arq.arquivo_uuid)
                         .map(|(b, _, p)| (b, p))
                         .unwrap_or((0, 0)),
                 )
@@ -15292,16 +15313,16 @@ impl RedeGerente {
             Some(prog) => prog,
             None => {
                 let meta =
-                    carregar_ou_inicializar_staging(&self.pasta_atelier, &bancada_id, &arq)?;
+                    carregar_ou_inicializar_staging(&self.pasta_atelier, &workspace_id, &arq)?;
                 let mut fila = self.fila_carga.lock().unwrap_or_else(|e| e.into_inner());
                 fila.enfileirar_com_meta(
-                    &bancada_id,
-                    &nome_bancada,
+                    &workspace_id,
+                    &nome_workspace,
                     &arq,
                     PrioridadeCarga::P0,
                     meta,
                 );
-                fila.progresso_tarefa(&bancada_id, &arq.arquivo_uuid)
+                fila.progresso_tarefa(&workspace_id, &arq.arquivo_uuid)
                     .map(|(b, _, p)| (b, p))
                     .unwrap_or((0, 0))
             }
@@ -15310,7 +15331,7 @@ impl RedeGerente {
 
         let par_online = self.tem_par_online_para_carga();
         Ok(EstadoHidratacao::EmAndamento {
-            bancada_id,
+            workspace_id,
             arquivo_uuid: arq.arquivo_uuid,
             tamanho_bytes: arq.tamanho_bytes,
             bytes_baixados,
@@ -15323,11 +15344,11 @@ impl RedeGerente {
     /// acordando imediatamente via [`Notify`] assim que o arquivo for finalizado em disco.
     pub async fn aguardar_hidratacao_p0(
         &self,
-        bancada_id: &str,
+        workspace_id: &str,
         arquivo_uuid: &str,
         timeout: Duration,
     ) -> ResRede<bool> {
-        let Some((bid, caminho_bancada, _)) = self.resolver_bancada_por_chave_ou_id(bancada_id)
+        let Some((bid, caminho_workspace, _)) = self.resolver_workspace_por_chave_ou_id(workspace_id)
         else {
             return Ok(false);
         };
@@ -15340,10 +15361,10 @@ impl RedeGerente {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            let cam_check = caminho_bancada.clone();
+            let cam_check = caminho_workspace.clone();
             let uuid_check = arquivo_uuid.to_string();
             let estado = tokio::task::spawn_blocking(move || -> ResRede<Option<String>> {
-                let arq_db = bancada::banco_da(&cam_check);
+                let arq_db = workspace::banco_da(&cam_check);
                 if !arq_db.exists() {
                     return Ok(None);
                 }
@@ -15386,11 +15407,11 @@ impl RedeGerente {
             let restante = deadline.saturating_duration_since(agora);
             if tokio::time::timeout(restante, notified).await.is_err() {
                 // Última checagem pós-timeout
-                let cam_fim = caminho_bancada.clone();
+                let cam_fim = caminho_workspace.clone();
                 let uuid_fim = arquivo_uuid.to_string();
                 let pronto = tokio::task::spawn_blocking(move || {
                     let conn = Connection::open_with_flags(
-                        bancada::banco_da(&cam_fim),
+                        workspace::banco_da(&cam_fim),
                         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                     )
                     .ok()?;
@@ -15410,18 +15431,18 @@ impl RedeGerente {
     /// (útil para workspace aberto, conversa aberta e `Assumir aqui`).
     pub fn enfileirar_pasta_p0(
         &self,
-        bancada_chave_ou_id: &str,
+        workspace_chave_ou_id: &str,
         prefixo_rel: &str,
     ) -> ResRede<usize> {
-        let Some((bancada_id, caminho_bancada, nome_bancada)) =
-            self.resolver_bancada_por_chave_ou_id(bancada_chave_ou_id)
+        let Some((workspace_id, caminho_workspace, nome_workspace)) =
+            self.resolver_workspace_por_chave_ou_id(workspace_chave_ou_id)
         else {
             return Ok(0);
         };
-        if !self.bancada_habilitada_localmente(&bancada_id) {
+        if !self.workspace_habilitado_localmente(&workspace_id) {
             return Ok(0);
         }
-        let arq_db = bancada::banco_da(&caminho_bancada);
+        let arq_db = workspace::banco_da(&caminho_workspace);
         if !arq_db.exists() {
             return Ok(0);
         }
@@ -15452,20 +15473,20 @@ impl RedeGerente {
                 .fila_carga
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .promover_se_mesma_versao(&bancada_id, &nome_bancada, &a, PrioridadeCarga::P0);
+                .promover_se_mesma_versao(&workspace_id, &nome_workspace, &a, PrioridadeCarga::P0);
             if promovido {
                 total += 1;
                 continue;
             }
-            let meta = carregar_ou_inicializar_staging(&self.pasta_atelier, &bancada_id, &a)?;
+            let meta = carregar_ou_inicializar_staging(&self.pasta_atelier, &workspace_id, &a)?;
             preparados.push((a, meta));
         }
         if !preparados.is_empty() {
             let mut fila = self.fila_carga.lock().unwrap_or_else(|e| e.into_inner());
             for (a, meta) in preparados {
                 if fila.enfileirar_com_meta(
-                    &bancada_id,
-                    &nome_bancada,
+                    &workspace_id,
+                    &nome_workspace,
                     &a,
                     PrioridadeCarga::P0,
                     meta,
@@ -15613,7 +15634,7 @@ impl RedeGerente {
     #[allow(clippy::too_many_arguments)]
     fn emitir_progresso_arquivo_throttled(
         &self,
-        bancada_id: &str,
+        workspace_id: &str,
         arquivo_uuid: &str,
         caminho_relativo: &str,
         bytes_baixados: u64,
@@ -15621,7 +15642,7 @@ impl RedeGerente {
         progresso_pct: u8,
         direcao: &'static str,
     ) {
-        let chave = (bancada_id.to_string(), arquivo_uuid.to_string(), direcao);
+        let chave = (workspace_id.to_string(), arquivo_uuid.to_string(), direcao);
         let agora = Instant::now();
         let deve_emitir = {
             let mut mapa = self
@@ -15648,7 +15669,7 @@ impl RedeGerente {
             self.emitir_tela(json!({
                 "acao": "rede",
                 "evento": "arquivo_progresso",
-                "bancada_id": bancada_id,
+                "bancada_id": workspace_id,
                 "arquivo_uuid": arquivo_uuid,
                 "caminho_relativo": caminho_relativo,
                 "bytes_baixados": bytes_baixados,
@@ -15671,7 +15692,7 @@ impl RedeGerente {
     )> {
         let MensagemCarga::ChunkPedido {
             pedido_id,
-            ref bancada_id,
+            ref workspace_id,
             ref arquivo_uuid,
             ref caminho_relativo,
             ref sha256_total,
@@ -15697,15 +15718,15 @@ impl RedeGerente {
                 "dispositivo está revogado no log".into(),
             ));
         }
-        let autorizado_bancada = cache
-            .bancadas_autorizadas
+        let autorizado_workspace = cache
+            .workspaces_autorizados
             .get(&par_pub)
-            .is_some_and(|set| set.contains(bancada_id));
-        if !autorizado_bancada {
+            .is_some_and(|set| set.contains(workspace_id));
+        if !autorizado_workspace {
             return Ok((
                 MensagemCarga::ChunkResposta {
                     pedido_id,
-                    bancada_id: bancada_id.clone(),
+                    workspace_id: workspace_id.clone(),
                     arquivo_uuid: arquivo_uuid.clone(),
                     sha256_total: sha256_total.clone(),
                     indice_chunk,
@@ -15722,30 +15743,30 @@ impl RedeGerente {
         let chave_resolvida = if chave_versao > 0 {
             cache
                 .anel
-                .k_bancada_versao(bancada_id, chave_versao)
+                .k_workspace_versao(workspace_id, chave_versao)
                 .map(|k| (chave_versao, ChaveSimetrica::de_bytes(*k)))
                 .or_else(|| {
                     cache
                         .anel
-                        .k_bancada
-                        .get(bancada_id)
+                        .k_workspace
+                        .get(workspace_id)
                         .and_then(|m| m.iter().next_back())
                         .map(|(&v, &k)| (v, ChaveSimetrica::de_bytes(k)))
                 })
         } else {
             cache
                 .anel
-                .k_bancada
-                .get(bancada_id)
+                .k_workspace
+                .get(workspace_id)
                 .and_then(|m| m.iter().next_back())
                 .map(|(&v, &k)| (v, ChaveSimetrica::de_bytes(k)))
         };
 
-        let Some((versao_efetiva, k_bancada)) = chave_resolvida else {
+        let Some((versao_efetiva, k_workspace)) = chave_resolvida else {
             return Ok((
                 MensagemCarga::ChunkResposta {
                     pedido_id,
-                    bancada_id: bancada_id.clone(),
+                    workspace_id: workspace_id.clone(),
                     arquivo_uuid: arquivo_uuid.clone(),
                     sha256_total: sha256_total.clone(),
                     indice_chunk,
@@ -15759,11 +15780,11 @@ impl RedeGerente {
             ));
         };
 
-        if !self.bancada_habilitada_localmente(bancada_id) {
+        if !self.workspace_habilitado_localmente(workspace_id) {
             return Ok((
                 MensagemCarga::ChunkResposta {
                     pedido_id,
-                    bancada_id: bancada_id.clone(),
+                    workspace_id: workspace_id.clone(),
                     arquivo_uuid: arquivo_uuid.clone(),
                     sha256_total: sha256_total.clone(),
                     indice_chunk,
@@ -15777,13 +15798,13 @@ impl RedeGerente {
             ));
         }
 
-        let Some((_, caminho_bancada, nome_bancada)) =
-            self.resolver_bancada_por_chave_ou_id(bancada_id)
+        let Some((_, caminho_workspace, nome_workspace)) =
+            self.resolver_workspace_por_chave_ou_id(workspace_id)
         else {
             return Ok((
                 MensagemCarga::ChunkResposta {
                     pedido_id,
-                    bancada_id: bancada_id.clone(),
+                    workspace_id: workspace_id.clone(),
                     arquivo_uuid: arquivo_uuid.clone(),
                     sha256_total: sha256_total.clone(),
                     indice_chunk,
@@ -15797,7 +15818,7 @@ impl RedeGerente {
             ));
         };
 
-        let arq_db = bancada::banco_da(&caminho_bancada);
+        let arq_db = workspace::banco_da(&caminho_workspace);
         let conn = Connection::open_with_flags(
             &arq_db,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -15810,7 +15831,7 @@ impl RedeGerente {
 
         let pedido_efetivo = MensagemCarga::ChunkPedido {
             pedido_id,
-            bancada_id: bancada_id.clone(),
+            workspace_id: workspace_id.clone(),
             arquivo_uuid: arquivo_uuid.clone(),
             caminho_relativo: caminho_relativo.clone(),
             sha256_total: sha256_total.clone(),
@@ -15819,10 +15840,10 @@ impl RedeGerente {
         };
 
         let resp = ler_chunk_local_para_envio(
-            Path::new(&caminho_bancada),
+            Path::new(&caminho_workspace),
             &conn,
             &pedido_efetivo,
-            &k_bancada,
+            &k_workspace,
         )?;
 
         let upload_info = match &resp {
@@ -15831,8 +15852,8 @@ impl RedeGerente {
                 erro: None,
                 ..
             } => Some((
-                bancada_id.clone(),
-                nome_bancada,
+                workspace_id.clone(),
+                nome_workspace,
                 arquivo_uuid.clone(),
                 caminho_relativo.clone(),
                 *tamanho_original as u64,
@@ -15847,7 +15868,7 @@ impl RedeGerente {
     async fn tratar_chunk_resposta(self: &Arc<Self>, par_pub: [u8; 32], resp: MensagemCarga) {
         let MensagemCarga::ChunkResposta {
             pedido_id,
-            bancada_id,
+            workspace_id,
             arquivo_uuid,
             sha256_total,
             indice_chunk,
@@ -15889,12 +15910,12 @@ impl RedeGerente {
                 .unwrap_or_else(|e| e.into_inner())
                 .liberar_pedido_em_voo(pedido_id, marcar_par);
             if err_str == "manifesto_desatualizado" {
-                self.notificar_watermarks_bancada(&info.bancada_id);
+                self.notificar_watermarks_workspace(&info.workspace_id);
             }
             return;
         }
 
-        if bancada_id != info.bancada_id
+        if workspace_id != info.workspace_id
             || arquivo_uuid != info.arquivo_uuid
             || !sha256_total.eq_ignore_ascii_case(&info.sha256_total)
             || indice_chunk != info.indice_chunk
@@ -15913,8 +15934,8 @@ impl RedeGerente {
             let cache = g_dec.obter_cache_seguranca_carga()?;
             let k_versoes: BTreeMap<u32, ChaveSimetrica> = cache
                 .anel
-                .k_bancada
-                .get(&info_c.bancada_id)
+                .k_workspace
+                .get(&info_c.workspace_id)
                 .map(|m| {
                     m.iter()
                         .map(|(&v, &k)| (v, ChaveSimetrica::de_bytes(k)))
@@ -15923,7 +15944,7 @@ impl RedeGerente {
                 .unwrap_or_default();
 
             let dados = abrir_e_validar_chunk_carga(
-                &info_c.bancada_id,
+                &info_c.workspace_id,
                 &info_c.arquivo_uuid,
                 info_c.indice_chunk,
                 tamanho_original,
@@ -15935,7 +15956,7 @@ impl RedeGerente {
 
             let (ok_count, completo) = gravar_chunk_staging(
                 &g_dec.pasta_atelier,
-                &info_c.bancada_id,
+                &info_c.workspace_id,
                 &info_c.arquivo_uuid,
                 &info_c.caminho_relativo,
                 &info_c.sha256_total,
@@ -15945,13 +15966,13 @@ impl RedeGerente {
                 &dados,
             )?;
 
-            if let Some(caminho_bancada) =
-                g_dec.localizar_caminho_bancada_por_id(&info_c.bancada_id)
+            if let Some(caminho_workspace) =
+                g_dec.localizar_caminho_workspace_por_id(&info_c.workspace_id)
             {
                 let dev = DeviceLocal::carregar_ou_criar_em(&g_dec.pasta_atelier)
                     .map_err(|e| ErroRede::Io(e.to_string()))?;
                 let conn =
-                    crate::db::abrir_conexao_sync(&bancada::banco_da(&caminho_bancada), &dev)?;
+                    crate::db::abrir_conexao_sync(&workspace::banco_da(&caminho_workspace), &dev)?;
                 sync_arquivos::atualizar_estado_local(
                     &conn,
                     &info_c.arquivo_uuid,
@@ -15993,13 +16014,13 @@ impl RedeGerente {
                 .fila_carga
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .reservar_finalizacao(&info.bancada_id, &info.arquivo_uuid);
+                .reservar_finalizacao(&info.workspace_id, &info.arquivo_uuid);
             if let Some(item) = reservado {
                 self.finalizar_staging_e_notificar(item).await;
             }
         } else {
             self.emitir_progresso_arquivo_throttled(
-                &info.bancada_id,
+                &info.workspace_id,
                 &info.arquivo_uuid,
                 &info.caminho_relativo,
                 bytes_baixados,
@@ -16012,15 +16033,15 @@ impl RedeGerente {
 
     pub(super) async fn finalizar_staging_e_notificar(self: &Arc<Self>, item: ItemFilaCarga) {
         let g = Arc::clone(self);
-        let bid = item.bancada_id.clone();
+        let bid = item.workspace_id.clone();
         let auuid = item.arquivo_uuid.clone();
         let res = tokio::task::spawn_blocking(move || -> ResRede<(String, super::carga::ResultadoFinalizacaoStaging)> {
-            let caminho_bancada = g.localizar_caminho_bancada_por_id(&bid).ok_or_else(|| {
-                ErroRede::Invalido(format!("bancada '{bid}' ausente ao finalizar staging"))
+            let caminho_workspace = g.localizar_caminho_workspace_por_id(&bid).ok_or_else(|| {
+                ErroRede::Invalido(format!("workspace '{bid}' ausente ao finalizar staging"))
             })?;
             let dev = DeviceLocal::carregar_ou_criar_em(&g.pasta_atelier)
                 .map_err(|e| ErroRede::Io(e.to_string()))?;
-            let conn = crate::db::abrir_conexao_sync(&bancada::banco_da(&caminho_bancada), &dev)?;
+            let conn = crate::db::abrir_conexao_sync(&workspace::banco_da(&caminho_workspace), &dev)?;
             // Registra supressão de eco de escrita ANTES de mover do staging para o destino final no disco
             // (sem `registrar_remocao`, para não engolir uma remoção real do usuário nos próximos 3s),
             // resolvendo eventual colisão de caixa via consulta SQL direta O(k) (M6).
@@ -16040,7 +16061,7 @@ impl RedeGerente {
             }
             let fin = finalizar_arquivo_staging_com_modo_e_supressao(
                 &g.pasta_atelier,
-                Path::new(&caminho_bancada),
+                Path::new(&caminho_workspace),
                 &conn,
                 &bid,
                 &auuid,
@@ -16048,16 +16069,16 @@ impl RedeGerente {
                 sync_arquivos::fs_case_insensitive_padrao(),
                 Some(g.supressao_eco.as_ref()),
             )?;
-            Ok((caminho_bancada, fin))
+            Ok((caminho_workspace, fin))
         })
         .await;
 
         match res {
-            Ok(Ok((caminho_bancada, fin))) => {
+            Ok(Ok((caminho_workspace, fin))) => {
                 {
                     let mut fila = self.fila_carga.lock().unwrap_or_else(|e| e.into_inner());
                     fila.concluir_finalizacao(
-                        &item.bancada_id,
+                        &item.workspace_id,
                         &item.arquivo_uuid,
                         &item.sha256_total,
                     );
@@ -16068,7 +16089,7 @@ impl RedeGerente {
                 self.ultimo_ws_progresso_arquivo
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .remove(&(item.bancada_id.clone(), item.arquivo_uuid.clone(), "down"));
+                    .remove(&(item.workspace_id.clone(), item.arquivo_uuid.clone(), "down"));
                 self.hidratacao_notify.notify_waiters();
 
                 if fin.conflito_salvo {
@@ -16076,11 +16097,11 @@ impl RedeGerente {
                     let caminho_backup = fin
                         .backup_versao
                         .as_deref()
-                        .and_then(|p| caminho_relativo_na_bancada(Path::new(&caminho_bancada), p));
+                        .and_then(|p| caminho_relativo_no_workspace(Path::new(&caminho_workspace), p));
                     self.emitir_tela(json!({
                         "acao": "rede",
                         "evento": "conflito_salvo",
-                        "bancada_id": item.bancada_id,
+                        "bancada_id": item.workspace_id,
                         "arquivo_uuid": item.arquivo_uuid,
                         "caminho_relativo": fin.caminho_final_rel,
                         "caminho_backup": caminho_backup,
@@ -16089,7 +16110,7 @@ impl RedeGerente {
                 self.emitir_tela(json!({
                     "acao": "rede",
                     "evento": "arquivo_pronto",
-                    "bancada_id": item.bancada_id,
+                    "bancada_id": item.workspace_id,
                     "arquivo_uuid": item.arquivo_uuid,
                     "caminho_relativo": fin.caminho_final_rel,
                     "tamanho_bytes": fin.tamanho_bytes,
@@ -16105,12 +16126,12 @@ impl RedeGerente {
                         .ultimo_ws_mudou_carga
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    match mapa.get(&item.bancada_id) {
+                    match mapa.get(&item.workspace_id) {
                         Some(&prev) if agora.saturating_duration_since(prev) < Duration::from_secs(2) => {
                             false
                         }
                         _ => {
-                            mapa.insert(item.bancada_id.clone(), agora);
+                            mapa.insert(item.workspace_id.clone(), agora);
                             true
                         }
                     }
@@ -16118,7 +16139,7 @@ impl RedeGerente {
                 if deve_emitir_mudou {
                     self.emitir_tela(json!({
                         "acao": "mudou",
-                        "bancada": chave_da_tela(&caminho_bancada),
+                        "bancada": chave_da_tela(&caminho_workspace),
                     }));
                 }
             }
@@ -16134,12 +16155,12 @@ impl RedeGerente {
                     let mut fila = self.fila_carga.lock().unwrap_or_else(|e| e.into_inner());
                     if permanente {
                         fila.concluir_finalizacao(
-                            &item.bancada_id,
+                            &item.workspace_id,
                             &item.arquivo_uuid,
                             &item.sha256_total,
                         );
                     } else {
-                        fila.cancelar_reserva_finalizacao(&item.bancada_id, &item.arquivo_uuid);
+                        fila.cancelar_reserva_finalizacao(&item.workspace_id, &item.arquivo_uuid);
                     }
                 }
                 self.hidratacao_notify.notify_waiters();
@@ -16148,7 +16169,7 @@ impl RedeGerente {
                 self.fila_carga
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .cancelar_reserva_finalizacao(&item.bancada_id, &item.arquivo_uuid);
+                    .cancelar_reserva_finalizacao(&item.workspace_id, &item.arquivo_uuid);
                 self.hidratacao_notify.notify_waiters();
             }
         }
@@ -16166,11 +16187,11 @@ impl RedeGerente {
             .unwrap_or_else(|e| e.into_inner())
             .listar_prontas_para_finalizar();
         for item in prontos {
-            if !self.bancada_habilitada_localmente(&item.bancada_id) {
+            if !self.workspace_habilitado_localmente(&item.workspace_id) {
                 self.fila_carga
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .cancelar_bancada(&item.bancada_id);
+                    .cancelar_workspace(&item.workspace_id);
                 continue;
             }
             self.finalizar_staging_e_notificar(item).await;
@@ -16227,7 +16248,7 @@ impl RedeGerente {
                 continue;
             }
             let Some(aut) = cache
-                .bancadas_autorizadas
+                .workspaces_autorizados
                 .get(&par_pub)
                 .filter(|s| !s.is_empty())
             else {
@@ -16235,7 +16256,7 @@ impl RedeGerente {
             };
             let aut_habilitadas: HashSet<String> = aut
                 .iter()
-                .filter(|bid| self.bancada_habilitada_localmente(bid))
+                .filter(|bid| self.workspace_habilitado_localmente(bid))
                 .cloned()
                 .collect();
             if aut_habilitadas.is_empty() {
@@ -16251,13 +16272,13 @@ impl RedeGerente {
                     break;
                 };
                 let chave_versao = cache
-                    .versoes_bancada
-                    .get(&sel.bancada_id)
+                    .versoes_workspace
+                    .get(&sel.workspace_id)
                     .copied()
                     .unwrap_or(1);
                 let msg = MensagemCarga::ChunkPedido {
                     pedido_id: sel.pedido_id,
-                    bancada_id: sel.bancada_id,
+                    workspace_id: sel.workspace_id,
                     arquivo_uuid: sel.arquivo_uuid,
                     caminho_relativo: sel.caminho_relativo,
                     sha256_total: sel.sha256_total,
@@ -16295,23 +16316,23 @@ impl RedeGerente {
 
     /// Coleta os `bancada_id`s na rede que este dispositivo possui localmente e sincroniza ativamente
     /// (nunca anunciando bancadas ocultas/privadas ou desabilitadas no Selective Sync).
-    pub(super) fn coletar_minhas_bancadas_ativas(&self, cat: &CatalogoDono) -> Vec<String> {
-        let Ok(lista_cat) = cat.obter_ou_listar_bancadas_sync() else {
+    pub(super) fn coletar_meus_workspaces_ativos(&self, cat: &CatalogoDono) -> Vec<String> {
+        let Ok(lista_cat) = cat.obter_ou_listar_workspaces_sync() else {
             return Vec::new();
         };
-        let ids_rede: HashSet<String> = lista_cat.into_iter().map(|b| b.bancada_id).collect();
-        let (bancadas_cfg, cfg_rede) = {
+        let ids_rede: HashSet<String> = lista_cat.into_iter().map(|b| b.workspace_id).collect();
+        let (workspaces_cfg, cfg_rede) = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-            (cfg.bancadas.clone(), cfg.preferencias.rede.clone())
+            (cfg.workspaces.clone(), cfg.preferencias.rede.clone())
         };
         let mut ativas = BTreeSet::new();
-        for b in &bancadas_cfg {
-            if eh_bancada_somente_local(&b.caminho) {
+        for b in &workspaces_cfg {
+            if eh_workspace_somente_local(&b.caminho) {
                 continue;
             }
-            if let Some(bid) = ler_bancada_id_existente(&b.caminho)
+            if let Some(bid) = ler_workspace_id_existente(&b.caminho)
                 && ids_rede.contains(&bid)
-                && bancada_habilitada_em_config(&cfg_rede, &bid)
+                && workspace_habilitado_em_config(&cfg_rede, &bid)
             {
                 ativas.insert(bid);
             }
@@ -16319,9 +16340,9 @@ impl RedeGerente {
         ativas.into_iter().collect()
     }
 
-    fn calcular_metricas_bancadas(
+    fn calcular_metricas_workspaces(
         &self,
-        bancadas: &[bancada::Bancada],
+        workspaces: &[workspace::Workspace],
         cfg_rede: &ConfigRede,
         proprio_device_id: Option<&str>,
         cat_opt: Option<&CatalogoDono>,
@@ -16332,12 +16353,12 @@ impl RedeGerente {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let mut peers_por_bancada: HashMap<String, Vec<([u8; 32], String)>> = HashMap::new();
+        let mut peers_por_workspace: HashMap<String, Vec<([u8; 32], String)>> = HashMap::new();
         let mut peers_par: Vec<([u8; 32], String)> = Vec::new();
-        let mut bancadas_no_catalogo: BTreeSet<String> = BTreeSet::new();
+        let mut workspaces_no_catalogo: BTreeSet<String> = BTreeSet::new();
         if let (Some(cat), Some(estado)) = (cat_opt, estado_opt) {
-            if let Ok(bs) = cat.obter_ou_listar_bancadas_sync() {
-                bancadas_no_catalogo.extend(bs.into_iter().map(|b| b.bancada_id));
+            if let Ok(bs) = cat.obter_ou_listar_workspaces_sync() {
+                workspaces_no_catalogo.extend(bs.into_iter().map(|b| b.workspace_id));
             }
             for (&pk, reg) in &estado.dispositivos {
                 if reg.status != EstadoDispositivo::Ativo {
@@ -16351,9 +16372,9 @@ impl RedeGerente {
                         peers_par.push((pk, reg.device_id.clone()));
                     }
                     PapelDispositivo::Companion => {
-                        if let Ok(aut) = bancadas_autorizadas_para_par(cat, estado, reg) {
+                        if let Ok(aut) = workspaces_autorizados_para_par(cat, estado, reg) {
                             for bid in aut {
-                                peers_por_bancada
+                                peers_por_workspace
                                     .entry(bid)
                                     .or_default()
                                     .push((pk, reg.device_id.clone()));
@@ -16369,8 +16390,8 @@ impl RedeGerente {
         let mut conflitos_total: u64 = 0;
         let mut inbox_total: u64 = 0;
 
-        for b in bancadas {
-            let arq = bancada::banco_da(&b.caminho);
+        for b in workspaces {
+            let arq = workspace::banco_da(&b.caminho);
             if !arq.exists() {
                 continue;
             }
@@ -16392,29 +16413,29 @@ impl RedeGerente {
                 .unwrap_or_default();
 
             // Selective Sync: bancada desabilitada ou oculta nesta máquina não conta em métricas de sync!
-            if !bid.is_empty() && !bancada_habilitada_em_config(cfg_rede, &bid) {
+            if !bid.is_empty() && !workspace_habilitado_em_config(cfg_rede, &bid) {
                 continue;
             }
 
-            let pend = if bancadas_no_catalogo.contains(&bid) {
+            let pend = if workspaces_no_catalogo.contains(&bid) {
                 let mut peers: Vec<String> = peers_par
                     .iter()
-                    .filter(|(pk, _)| !rastreador_snap.bancada_ausente_no_par(&bid, pk))
+                    .filter(|(pk, _)| !rastreador_snap.workspace_ausente_no_par(&bid, pk))
                     .map(|(_, id)| id.clone())
                     .collect();
-                if let Some(comp_peers) = peers_por_bancada.get(&bid) {
+                if let Some(comp_peers) = peers_por_workspace.get(&bid) {
                     peers.extend(
                         comp_peers
                             .iter()
-                            .filter(|(pk, _)| !rastreador_snap.bancada_ausente_no_par(&bid, pk))
+                            .filter(|(pk, _)| !rastreador_snap.workspace_ausente_no_par(&bid, pk))
                             .map(|(_, id)| id.clone()),
                     );
                 }
-                contar_pendencias_bancada(&conn, &peers).unwrap_or(0)
+                contar_pendencias_workspace(&conn, &peers).unwrap_or(0)
             } else {
                 0
             };
-            let conf = contar_conflitos_texto_bancada(&conn).unwrap_or(0);
+            let conf = contar_conflitos_texto_workspace(&conn).unwrap_or(0);
             let inbox: i64 = conn
                 .query_row("SELECT COUNT(*) FROM sync_inbox", [], |r| r.get(0))
                 .unwrap_or(0);
@@ -16433,7 +16454,7 @@ impl RedeGerente {
     fn calcular_p1_em_dia(
         &self,
         cfg_rede: &ConfigRede,
-        bancadas: &[bancada::Bancada],
+        workspaces: &[workspace::Workspace],
         inbox_total: u64,
         cat_opt: Option<&CatalogoDono>,
         estado_opt: Option<&EstadoConfianca>,
@@ -16478,9 +16499,9 @@ impl RedeGerente {
         let (Some(cat), Some(estado)) = (cat_opt, estado_opt) else {
             return true;
         };
-        let bancadas_locais: HashMap<String, String> = bancadas
+        let workspaces_locais: HashMap<String, String> = workspaces
             .iter()
-            .filter_map(|b| ler_bancada_id_existente(&b.caminho).map(|id| (id, b.caminho.clone())))
+            .filter_map(|b| ler_workspace_id_existente(&b.caminho).map(|id| (id, b.caminho.clone())))
             .collect();
 
         for par_pub in pares_online {
@@ -16495,30 +16516,30 @@ impl RedeGerente {
             {
                 continue;
             }
-            let Ok(autorizadas) = bancadas_autorizadas_para_par(cat, estado, reg) else {
+            let Ok(autorizadas) = workspaces_autorizados_para_par(cat, estado, reg) else {
                 continue;
             };
             for bid in autorizadas {
-                if !bancada_habilitada_em_config(cfg_rede, &bid) {
+                if !workspace_habilitado_em_config(cfg_rede, &bid) {
                     continue;
                 }
-                let Some(caminho_local) = bancadas_locais.get(&bid) else {
+                let Some(caminho_local) = workspaces_locais.get(&bid) else {
                     continue;
                 };
-                if rastreador_snap.bancada_ausente_no_par(&bid, &par_pub) {
+                if rastreador_snap.workspace_ausente_no_par(&bid, &par_pub) {
                     continue;
                 }
                 match rastreador_snap.fronteira(&bid, &par_pub) {
                     Some(f) if f.em_dia => {}
                     _ => return false,
                 }
-                let arq = bancada::banco_da(caminho_local);
+                let arq = workspace::banco_da(caminho_local);
                 if arq.exists()
                     && let Ok(conn) = Connection::open_with_flags(
                         &arq,
                         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                     )
-                    && contar_pendencias_bancada(&conn, std::slice::from_ref(&reg.device_id))
+                    && contar_pendencias_workspace(&conn, std::slice::from_ref(&reg.device_id))
                         .unwrap_or(0)
                         > 0
                 {
@@ -16530,9 +16551,9 @@ impl RedeGerente {
     }
 
     fn p1_em_dia_atual(&self) -> bool {
-        let (cfg_rede, bancadas_cfg) = {
+        let (cfg_rede, workspaces_cfg) = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-            (cfg.preferencias.rede.clone(), cfg.bancadas.clone())
+            (cfg.preferencias.rede.clone(), cfg.workspaces.clone())
         };
         let dev_id = ler_device_existente(&self.pasta_atelier).map(|d| d.device_id);
         let caminho_cat = self.caminho_catalogo();
@@ -16544,8 +16565,8 @@ impl RedeGerente {
         let estado_opt = cat_opt
             .as_ref()
             .and_then(|c| c.reconstruir_estado_atual().ok());
-        let (_, _, inbox) = self.calcular_metricas_bancadas(
-            &bancadas_cfg,
+        let (_, _, inbox) = self.calcular_metricas_workspaces(
+            &workspaces_cfg,
             &cfg_rede,
             dev_id.as_deref(),
             cat_opt.as_ref(),
@@ -16553,7 +16574,7 @@ impl RedeGerente {
         );
         self.calcular_p1_em_dia(
             &cfg_rede,
-            &bancadas_cfg,
+            &workspaces_cfg,
             inbox,
             cat_opt.as_ref(),
             estado_opt.as_ref(),
@@ -16578,10 +16599,10 @@ impl<'a> ReservaEmVoo<'a> {
     fn tentar_reservar(
         mapa: &'a Mutex<HashMap<([u8; 32], String), i64>>,
         par_pub: [u8; 32],
-        bancada_id: &str,
+        workspace_id: &str,
         desde_seq: i64,
     ) -> Option<Self> {
-        let chave = (par_pub, bancada_id.to_string());
+        let chave = (par_pub, workspace_id.to_string());
         let mut g = mapa.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&atual) = g.get(&chave)
             && (atual < 0 || atual > desde_seq)
@@ -16616,7 +16637,7 @@ impl Drop for ReservaEmVoo<'_> {
 
 /// A rede conhece o dono: grava o `dono_id` local no `atelier.db` da bancada, para a quarentena saber
 /// distinguir o arquivo de terceiro do nosso. Só escreve quando o valor muda.
-fn registrar_dono_local_na_bancada(conn: &Connection, dono_id: &str) {
+fn registrar_dono_local_no_workspace(conn: &Connection, dono_id: &str) {
     if crate::sync::quarentena::ler_dono_local(conn).ok().flatten().as_deref() == Some(dono_id) {
         return;
     }
@@ -16641,7 +16662,7 @@ struct RespostaWatermarksPedido {
 struct EfeitoWatermarksResposta {
     fronteira: Option<FronteiraP1>,
     proximo_lote: Option<SyncOpsLote>,
-    bancada_ausente: bool,
+    workspace_ausente: bool,
     _precisa_rebase_local: bool,
 }
 
@@ -16650,7 +16671,7 @@ impl EfeitoWatermarksResposta {
         Self {
             fronteira: None,
             proximo_lote: None,
-            bancada_ausente: false,
+            workspace_ausente: false,
             _precisa_rebase_local: false,
         }
     }
@@ -16664,13 +16685,13 @@ struct EfeitoCatalogoSync {
 }
 
 struct EfeitoLoteRemoto {
-    bancada_id: String,
+    workspace_id: String,
     res: super::sync_p1::ResultadoAplicacaoLote,
     fronteira: FronteiraP1,
 }
 
 struct EfeitoCofreLoteRemoto {
-    bancada_id: String,
+    workspace_id: String,
     ate_seq: i64,
     ultimo_hlc: String,
     aplicadas: u32,
@@ -16731,7 +16752,7 @@ fn exigir_par_ativo_cofre<'a>(
 /// Nunca serializa `zoom`, `janela`, `captura`, `backup`, `lixeira`, `telemetria`, `rede` ou
 /// `agentes` (anti-RCE cross-device).
 pub(crate) fn extrair_preferencias_globais_allowlist(
-    prefs: &bancada::Preferencias,
+    prefs: &workspace::Preferencias,
 ) -> ResRede<Vec<(&'static str, String)>> {
     fn ser<T: Serialize>(v: &T) -> ResRede<String> {
         serde_json::to_string(v).map_err(|e| {
@@ -16756,7 +16777,7 @@ pub(crate) fn extrair_preferencias_globais_allowlist(
 /// Valores JSON malformados ou chaves fora da allowlist são ignorados com segurança sem corromper
 /// o `config.toml`. Retorna `(quantidade_aplicada, orquestrador_mudou)`.
 pub(crate) fn aplicar_preferencias_globais_validadas(
-    prefs: &mut bancada::Preferencias,
+    prefs: &mut workspace::Preferencias,
     entradas: &[PreferenciaGlobalSync],
     pasta_atelier: &Path,
 ) -> (usize, bool) {
@@ -16804,7 +16825,7 @@ pub(crate) fn aplicar_preferencias_globais_validadas(
                 }
             }
             "editor" => {
-                if let Ok(v) = serde_json::from_str::<bancada::EditorArquivos>(&e.valor_json)
+                if let Ok(v) = serde_json::from_str::<workspace::EditorArquivos>(&e.valor_json)
                     && matches!(v.auto_salvar.as_str(), "desligado" | "atraso" | "foco")
                     && v.atraso_ms <= MAX_ATRASO_EDITOR_MS
                     && serde_json::to_value(&prefs.editor).ok() != serde_json::to_value(&v).ok()
@@ -16822,7 +16843,7 @@ pub(crate) fn aplicar_preferencias_globais_validadas(
                 }
             }
             "graficos" => {
-                if let Ok(v) = serde_json::from_str::<bancada::Graficos>(&e.valor_json)
+                if let Ok(v) = serde_json::from_str::<workspace::Graficos>(&e.valor_json)
                     && serde_json::to_value(&prefs.graficos).ok() != serde_json::to_value(&v).ok()
                 {
                     prefs.graficos = v;
@@ -16830,7 +16851,7 @@ pub(crate) fn aplicar_preferencias_globais_validadas(
                 }
             }
             "orquestrador" => {
-                if let Ok(v) = serde_json::from_str::<bancada::Orquestrador>(&e.valor_json)
+                if let Ok(v) = serde_json::from_str::<workspace::Orquestrador>(&e.valor_json)
                     && v.juntas.is_none_or(|j| (1..=16).contains(&j))
                     && v.diretivas.len() <= MAX_DIRETIVAS_ORQUESTRADOR
                     && v.diretivas
@@ -16847,7 +16868,7 @@ pub(crate) fn aplicar_preferencias_globais_validadas(
                 }
             }
             "atualizacao" => {
-                if let Ok(v) = serde_json::from_str::<bancada::Atualizacao>(&e.valor_json)
+                if let Ok(v) = serde_json::from_str::<workspace::Atualizacao>(&e.valor_json)
                     && serde_json::to_value(&prefs.atualizacao).ok()
                         != serde_json::to_value(&v).ok()
                 {
@@ -16866,14 +16887,14 @@ pub(crate) fn aplicar_preferencias_globais_validadas(
 }
 
 fn calcular_arquivos_baixando_conversa(
-    bancada_caminho: &str,
+    workspace_caminho: &str,
     conversa_uuid: &str,
 ) -> ArquivosBaixandoUi {
     let u = conversa_uuid.trim();
     if u.is_empty() {
         return ArquivosBaixandoUi::default();
     }
-    let arq_db = bancada::banco_da(bancada_caminho);
+    let arq_db = workspace::banco_da(workspace_caminho);
     if !arq_db.exists() {
         return ArquivosBaixandoUi::default();
     }
@@ -16906,10 +16927,10 @@ fn calcular_arquivos_baixando_conversa(
 }
 
 fn listar_arquivos_em_download_conversa(
-    bancada_caminho: &str,
+    workspace_caminho: &str,
     conversa_uuid: &str,
 ) -> Vec<String> {
-    let arq_db = bancada::banco_da(bancada_caminho);
+    let arq_db = workspace::banco_da(workspace_caminho);
     if !arq_db.exists() {
         return Vec::new();
     }
@@ -16929,9 +16950,9 @@ fn chave_da_tela(caminho: &str) -> String {
 /// Bancada conhecida deste PC (catálogo da rede ∪ configuração local) que pode ser liberada a um
 /// `Companion`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct BancadaCandidata {
+pub(super) struct WorkspaceCandidata {
     /// UUID canônico (`sync_meta.bancada_id`).
-    pub bancada_id: String,
+    pub workspace_id: String,
     /// Nomes conhecidos (catálogo e pasta local podem divergir após um rename).
     pub nomes: Vec<String>,
     /// Pasta local, se a bancada existe neste PC.
@@ -16940,8 +16961,8 @@ pub(super) struct BancadaCandidata {
     pub compartilhada: bool,
 }
 
-fn nome_para_erro(c: &BancadaCandidata) -> &str {
-    c.nomes.first().map(String::as_str).unwrap_or(&c.bancada_id)
+fn nome_para_erro(c: &WorkspaceCandidata) -> &str {
+    c.nomes.first().map(String::as_str).unwrap_or(&c.workspace_id)
 }
 
 /// Resolve cada item de `pedidas` para o `bancada_id` canônico (UUID). Aceita, nesta ordem:
@@ -16951,9 +16972,9 @@ fn nome_para_erro(c: &BancadaCandidata) -> &str {
 /// - Nome que bate em mais de uma bancada é erro (pede o ID).
 /// - **Nunca descarta em silêncio:** item desconhecido, ou bancada ainda não compartilhada na rede
 ///   (sem `K_bancada` para entregar), devolve `Err` em português apontando qual item.
-fn resolver_bancadas_autorizadas(
+fn resolver_workspaces_autorizados(
     pedidas: &[String],
-    candidatas: &[BancadaCandidata],
+    candidatas: &[WorkspaceCandidata],
 ) -> ResRede<Vec<String>> {
     let mut saida: Vec<String> = Vec::new();
     for bruto in pedidas {
@@ -16961,24 +16982,24 @@ fn resolver_bancadas_autorizadas(
         if item.is_empty() {
             continue;
         }
-        let sem_prefixo = item.strip_prefix("bancada:").map(str::trim).unwrap_or(item);
+        let sem_prefixo = item.strip_prefix(crate::contratos_v1::ESCOPO_PREFIXO_WORKSPACE_WIRE).map(str::trim).unwrap_or(item);
 
         let por_id = candidatas
             .iter()
-            .find(|c| c.bancada_id.eq_ignore_ascii_case(sem_prefixo));
-        let escolhida: &BancadaCandidata = if let Some(c) = por_id {
+            .find(|c| c.workspace_id.eq_ignore_ascii_case(sem_prefixo));
+        let escolhida: &WorkspaceCandidata = if let Some(c) = por_id {
             c
         } else {
             let item_caminho = item.trim_end_matches(['/', '\\']);
             let por_caminho = candidatas.iter().find(|c| {
                 c.caminho.as_deref().is_some_and(|p| {
-                    bancada::mesmo_caminho(p.trim_end_matches(['/', '\\']), item_caminho)
+                    workspace::mesmo_caminho(p.trim_end_matches(['/', '\\']), item_caminho)
                 })
             });
             if let Some(c) = por_caminho {
                 c
             } else {
-                let exatas: Vec<&BancadaCandidata> = candidatas
+                let exatas: Vec<&WorkspaceCandidata> = candidatas
                     .iter()
                     .filter(|c| c.nomes.iter().any(|n| n.trim() == item))
                     .collect();
@@ -16999,7 +17020,7 @@ fn resolver_bancadas_autorizadas(
                     }
                     [unica] => unica,
                     varias => {
-                        let ids: Vec<&str> = varias.iter().map(|c| c.bancada_id.as_str()).collect();
+                        let ids: Vec<&str> = varias.iter().map(|c| c.workspace_id.as_str()).collect();
                         return Err(ErroRede::Invalido(format!(
                             "o nome '{item}' corresponde a {} bancadas ({}): informe o ID da bancada",
                             varias.len(),
@@ -17015,33 +17036,33 @@ fn resolver_bancadas_autorizadas(
                 nome_para_erro(escolhida)
             )));
         }
-        if !saida.contains(&escolhida.bancada_id) {
-            saida.push(escolhida.bancada_id.clone());
+        if !saida.contains(&escolhida.workspace_id) {
+            saida.push(escolhida.workspace_id.clone());
         }
     }
     Ok(saida)
 }
 
-fn bancadas_autorizadas_para_par(
+fn workspaces_autorizados_para_par(
     cat: &CatalogoDono,
     estado: &EstadoConfianca,
     reg: &RegistroDispositivo,
 ) -> ResRede<Vec<String>> {
     match reg.papel {
         PapelDispositivo::Par => Ok(cat
-            .obter_ou_listar_bancadas_sync()?
+            .obter_ou_listar_workspaces_sync()?
             .into_iter()
-            .map(|b| b.bancada_id)
+            .map(|b| b.workspace_id)
             .collect()),
         PapelDispositivo::Companion => {
             let mut ids = BTreeSet::new();
             for env in cat.listar_envelopes_para_destinatario(&reg.x25519_pub)? {
-                if env.tipo_chave == TipoChave::Bancada
+                if env.tipo_chave == TipoChave::Workspace
                     && estado.hashes_envelopes_vigentes.contains(&env.hash_blake3)
                 {
                     let bid = env
                         .escopo_id
-                        .strip_prefix("bancada:")
+                        .strip_prefix(crate::contratos_v1::ESCOPO_PREFIXO_WORKSPACE_WIRE)
                         .unwrap_or(&env.escopo_id)
                         .to_string();
                     ids.insert(bid);
@@ -17053,11 +17074,11 @@ fn bancadas_autorizadas_para_par(
     }
 }
 
-fn exigir_par_autorizado_bancada<'a>(
+fn exigir_par_autorizado_workspace<'a>(
     _cat: &CatalogoDono,
     estado: &'a EstadoConfianca,
     par_pub: &[u8; 32],
-    bancada_id: &str,
+    workspace_id: &str,
 ) -> ResRede<&'a RegistroDispositivo> {
     if estado.revogados.contains(par_pub) {
         return Err(ErroRede::DispositivoRevogado(
@@ -17076,7 +17097,7 @@ fn exigir_par_autorizado_bancada<'a>(
         PapelDispositivo::Par => Ok(reg),
         // Companion v0.6.0: o protocolo P1 de dados de bancada é só entre Pares (o app usa RPCs explícitos).
         PapelDispositivo::Companion => Err(ErroRede::NaoAutorizado(format!(
-            "dispositivo companion não está autorizado ao protocolo P1 da bancada '{bancada_id}'"
+            "dispositivo companion não está autorizado ao protocolo P1 da bancada '{workspace_id}'"
         ))),
         PapelDispositivo::Librarian => Err(ErroRede::NaoAutorizado(
             "dispositivo librarian não tem acesso ao protocolo P1 de bancadas".into(),
@@ -17181,15 +17202,15 @@ fn ler_device_existente(pasta_atelier: &Path) -> Option<DeviceLocal> {
 
 const CHAVE_META_SOMENTE_LOCAL: &str = "rede_somente_local";
 
-pub(crate) fn bancada_habilitada_em_config(cfg_rede: &ConfigRede, bancada_id: &str) -> bool {
-    let bid = bancada_id.trim();
+pub(crate) fn workspace_habilitado_em_config(cfg_rede: &ConfigRede, workspace_id: &str) -> bool {
+    let bid = workspace_id.trim();
     if bid.is_empty() {
         return false;
     }
-    if cfg_rede.bancadas_ocultas.iter().any(|o| o == bid) {
+    if cfg_rede.workspaces_ocultos.iter().any(|o| o == bid) {
         return false;
     }
-    match &cfg_rede.bancadas_sincronizadas {
+    match &cfg_rede.workspaces_sincronizados {
         None => true,
         Some(ids) => ids.iter().any(|id| id == bid),
     }
@@ -17197,12 +17218,13 @@ pub(crate) fn bancada_habilitada_em_config(cfg_rede: &ConfigRede, bancada_id: &s
 
 /// Valida que um caminho de bancada é seguro para remoção local (`fs::remove_dir_all`),
 /// rejeitando caminhos relativos, symlinks, diretórios críticos do sistema (`/` / raiz / `home` /
-/// `pasta_atelier` / `pasta_atelier/bancadas`) e pastas sem estrutura reconhecida de bancada.
+/// `pasta_atelier` / as duas raízes de workspaces, `pasta_atelier/bancadas` e `pasta_atelier/workspaces`)
+/// e pastas sem estrutura reconhecida de bancada.
 fn validar_caminho_remocao_local(pasta_atelier: &Path, caminho: &str) -> ResRede<()> {
     let p = Path::new(caminho.trim());
     if !p.is_absolute() || p.parent().is_none() {
         return Err(ErroRede::Invalido(format!(
-            "caminho de bancada inválido para remoção local: '{}'",
+            "caminho de workspace inválido para remoção local: '{}'",
             p.display()
         )));
     }
@@ -17213,7 +17235,10 @@ fn validar_caminho_remocao_local(pasta_atelier: &Path, caminho: &str) -> ResRede
     };
     let p_norm = norm(p);
     let atelier_norm = norm(pasta_atelier);
-    let bancadas_dir_norm = norm(&pasta_atelier.join("bancadas"));
+    let raizes_norm: Vec<String> = workspace::raizes_workspaces_em(pasta_atelier)
+        .iter()
+        .map(|r| norm(r))
+        .collect();
     let mesmo_str = |a: &str, b: &str| {
         if cfg!(windows) {
             a.eq_ignore_ascii_case(b)
@@ -17221,7 +17246,7 @@ fn validar_caminho_remocao_local(pasta_atelier: &Path, caminho: &str) -> ResRede
             a == b
         }
     };
-    if mesmo_str(&p_norm, &atelier_norm) || mesmo_str(&p_norm, &bancadas_dir_norm) {
+    if mesmo_str(&p_norm, &atelier_norm) || raizes_norm.iter().any(|r| mesmo_str(&p_norm, r)) {
         return Err(ErroRede::Invalido(
             "recusado: não é permitido remover a pasta raiz do atelier".into(),
         ));
@@ -17240,15 +17265,15 @@ fn validar_caminho_remocao_local(pasta_atelier: &Path, caminho: &str) -> ResRede
         })?;
         if meta.file_type().is_symlink() {
             return Err(ErroRede::Invalido(
-                "recusado: o caminho da bancada é um link simbólico".into(),
+                "recusado: o caminho do workspace é um link simbólico".into(),
             ));
         }
         if !meta.is_dir() {
             return Err(ErroRede::Invalido(
-                "recusado: o caminho da bancada não é um diretório".into(),
+                "recusado: o caminho do workspace não é um diretório".into(),
             ));
         }
-        if !bancada::banco_da(caminho).exists() && !p.join("itens").is_dir() {
+        if !workspace::banco_da(caminho).exists() && !p.join("itens").is_dir() {
             return Err(ErroRede::Invalido(format!(
                 "recusado: '{}' não contém atelier.db nem itens/",
                 p.display()
@@ -17258,8 +17283,8 @@ fn validar_caminho_remocao_local(pasta_atelier: &Path, caminho: &str) -> ResRede
     Ok(())
 }
 
-pub(super) fn eh_bancada_somente_local(caminho_bancada: &str) -> bool {
-    let arq = bancada::banco_da(caminho_bancada);
+pub(super) fn eh_workspace_somente_local(caminho_workspace: &str) -> bool {
+    let arq = workspace::banco_da(caminho_workspace);
     if !arq.exists() {
         return false;
     }
@@ -17281,12 +17306,12 @@ pub(super) fn eh_bancada_somente_local(caminho_bancada: &str) -> bool {
     val.as_deref().map(str::trim) == Some("1")
 }
 
-fn marcar_bancada_somente_local(
-    caminho_bancada: &str,
+fn marcar_workspace_somente_local(
+    caminho_workspace: &str,
     dev: &DeviceLocal,
     somente_local: bool,
 ) -> ResRede<()> {
-    let arq = bancada::banco_da(caminho_bancada);
+    let arq = workspace::banco_da(caminho_workspace);
     if !arq.exists() {
         return Ok(());
     }
@@ -17313,8 +17338,8 @@ fn evento_invalida_estado_ui(ev: &Value) -> bool {
     )
 }
 
-pub(super) fn ler_bancada_id_existente(caminho_bancada: &str) -> Option<String> {
-    let arq = bancada::banco_da(caminho_bancada);
+pub(super) fn ler_workspace_id_existente(caminho_workspace: &str) -> Option<String> {
+    let arq = workspace::banco_da(caminho_workspace);
     if !arq.exists() {
         return None;
     }
@@ -17335,14 +17360,14 @@ pub(super) fn ler_bancada_id_existente(caminho_bancada: &str) -> Option<String> 
     id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-fn obter_ou_garantir_bancada_id(
-    caminho_bancada: &str,
+fn obter_ou_garantir_workspace_id(
+    caminho_workspace: &str,
     dev: &DeviceLocal,
 ) -> ResRede<Option<String>> {
-    if let Some(id) = ler_bancada_id_existente(caminho_bancada) {
+    if let Some(id) = ler_workspace_id_existente(caminho_workspace) {
         return Ok(Some(id));
     }
-    let arq = bancada::banco_da(caminho_bancada);
+    let arq = workspace::banco_da(caminho_workspace);
     if !arq.exists() {
         return Ok(None);
     }
@@ -17358,12 +17383,12 @@ fn obter_ou_garantir_bancada_id(
     Ok(id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
 }
 
-fn inicializar_banco_com_bancada_id(
-    caminho_bancada: &str,
-    bancada_id: &str,
+fn inicializar_banco_com_workspace_id(
+    caminho_workspace: &str,
+    workspace_id: &str,
     dev: &DeviceLocal,
 ) -> ResRede<()> {
-    let arq = bancada::banco_da(caminho_bancada);
+    let arq = workspace::banco_da(caminho_workspace);
     let conn = crate::db::abrir_com_device(&arq, dev)?;
     let tem_ops: i64 = conn.query_row("SELECT COUNT(*) FROM sync_ops", [], |r| r.get(0))?;
     let tem_itens: i64 = conn.query_row("SELECT COUNT(*) FROM itens", [], |r| r.get(0))?;
@@ -17381,7 +17406,7 @@ fn inicializar_banco_com_bancada_id(
     conn.execute(
         "INSERT INTO sync_meta (chave, valor) VALUES ('bancada_id', ?1)
          ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor",
-        [bancada_id],
+        [workspace_id],
     )?;
     conn.execute(
         "INSERT INTO sync_meta (chave, valor) VALUES ('sync_bootstrap_feito', '1')
@@ -17400,22 +17425,22 @@ fn coletar_agentes_disponiveis(cfg: &Config) -> Vec<String> {
         .collect()
 }
 
-fn detectar_conflitos_bancada(
-    locais: &[bancada::Bancada],
-    rede: &[BancadaCatalogo],
-) -> Vec<ConflitoBancada> {
+fn detectar_conflitos_workspace(
+    locais: &[workspace::Workspace],
+    rede: &[WorkspaceCatalogo],
+) -> Vec<ConflitoWorkspace> {
     let mut conflitos = Vec::new();
     for br in rede {
         for bl in locais {
             if !bl.nome.eq_ignore_ascii_case(&br.nome) {
                 continue;
             }
-            let id_local = ler_bancada_id_existente(&bl.caminho);
-            if id_local.as_deref() == Some(br.bancada_id.as_str()) {
+            let id_local = ler_workspace_id_existente(&bl.caminho);
+            if id_local.as_deref() == Some(br.workspace_id.as_str()) {
                 continue;
             }
-            conflitos.push(ConflitoBancada {
-                bancada_id: br.bancada_id.clone(),
+            conflitos.push(ConflitoWorkspace {
+                workspace_id: br.workspace_id.clone(),
                 nome_rede: br.nome.clone(),
                 nome_local: bl.nome.clone(),
                 tem_cofre: pasta_tem_cofre(&bl.caminho),
@@ -17438,13 +17463,13 @@ fn inserir_chave_no_anel(
         TipoChave::Catalogo => {
             anel.k_catalogo.insert(env.chave_versao, chave);
         }
-        TipoChave::Bancada => {
+        TipoChave::Workspace => {
             let bid = env
                 .escopo_id
-                .strip_prefix("bancada:")
+                .strip_prefix(crate::contratos_v1::ESCOPO_PREFIXO_WORKSPACE_WIRE)
                 .unwrap_or(&env.escopo_id)
                 .to_string();
-            anel.k_bancada
+            anel.k_workspace
                 .entry(bid)
                 .or_default()
                 .insert(env.chave_versao, chave);
@@ -17452,7 +17477,7 @@ fn inserir_chave_no_anel(
         TipoChave::CofreSync => {
             let bid = env
                 .escopo_id
-                .strip_prefix("cofre:")
+                .strip_prefix(crate::contratos_v1::ESCOPO_PREFIXO_COFRE_WIRE)
                 .unwrap_or(&env.escopo_id)
                 .to_string();
             anel.k_cofre_sync
@@ -18026,7 +18051,7 @@ impl RedeGerente {
                 mudou = true;
             }
             if mudou && mesmo_arc {
-                if let Err(e) = bancada::salvar_em(&caminho_cfg, &cfg) {
+                if let Err(e) = workspace::salvar_em(&caminho_cfg, &cfg) {
                     eprintln!("atelier: falha ao persistir enderecos_pares em config.toml: {e}");
                 }
             }
@@ -18043,7 +18068,7 @@ impl RedeGerente {
                 mudou = true;
             }
             if mudou {
-                if let Err(e) = bancada::salvar_em(&caminho_cfg, &cfg_est) {
+                if let Err(e) = workspace::salvar_em(&caminho_cfg, &cfg_est) {
                     eprintln!("atelier: falha ao persistir enderecos_pares em config.toml: {e}");
                 }
             }
@@ -18296,9 +18321,9 @@ impl RedeGerente {
 }
 
 /// Lista exclusivamente os nomes dos segredos existentes nos cofres locais (nunca os valores!).
-fn coletar_segredos_para_trocar(bancadas: &[bancada::Bancada]) -> Vec<SegredosParaTrocar> {
+fn coletar_segredos_para_trocar(workspaces: &[workspace::Workspace]) -> Vec<SegredosParaTrocar> {
     let mut saida = Vec::new();
-    for b in bancadas {
+    for b in workspaces {
         let arq_cofre = Path::new(&b.caminho).join(crate::cofre::ARQUIVO);
         if !arq_cofre.exists() {
             continue;
@@ -18311,8 +18336,8 @@ fn coletar_segredos_para_trocar(bancadas: &[bancada::Bancada]) -> Vec<SegredosPa
         }
         let nomes: Vec<String> = lista.into_iter().map(|s| s.nome).collect();
         saida.push(SegredosParaTrocar {
-            bancada: b.nome.clone(),
-            bancada_id: ler_bancada_id_existente(&b.caminho),
+            workspace: b.nome.clone(),
+            workspace_id: ler_workspace_id_existente(&b.caminho),
             nomes,
         });
     }
@@ -18335,26 +18360,8 @@ fn parse_socket_addr(s: &str) -> ResRede<SocketAddr> {
     })
 }
 
-fn slug_pasta(nome: &str) -> String {
-    let mut out = String::new();
-    let mut ultimo_hifen = false;
-    for ch in nome.trim().chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            ultimo_hifen = false;
-        } else if !ultimo_hifen && !out.is_empty() {
-            out.push('-');
-            ultimo_hifen = true;
-        }
-    }
-    let limpo = out.trim_matches('-').to_string();
-    if limpo.is_empty() {
-        "bancada".to_string()
-    } else {
-        limpo
-    }
-}
-
+/// Próxima pasta livre em `base_dir` (só para destinos que não são workspaces novos, como
+/// `bancadas-arquivadas/`; workspace novo usa [`bancada::proximo_caminho_livre_em`]).
 fn proximo_caminho_livre(base_dir: &Path, nome_base: &str) -> PathBuf {
     let candidato = base_dir.join(nome_base);
     if !candidato.exists() {
@@ -18372,7 +18379,33 @@ fn proximo_caminho_livre(base_dir: &Path, nome_base: &str) -> PathBuf {
 #[cfg(test)]
 mod testes {
     use super::*;
-    use crate::bancada::Bancada;
+
+    #[test]
+    fn remocao_local_recusa_as_duas_raizes_de_workspaces() {
+        let tmp = PastaTemp::nova("raizes");
+        for raiz in ["bancadas", "workspaces"] {
+            let p = tmp.0.join(raiz);
+            std::fs::create_dir_all(p.join("itens")).unwrap();
+            let e = validar_caminho_remocao_local(&tmp.0, &p.to_string_lossy()).unwrap_err();
+            assert!(e.to_string().contains("raiz do atelier"), "{raiz}: {e}");
+            // com barra final também
+            let com_barra = format!("{}/", p.to_string_lossy());
+            assert!(validar_caminho_remocao_local(&tmp.0, &com_barra).is_err(), "{raiz}/");
+        }
+        assert!(validar_caminho_remocao_local(&tmp.0, &tmp.0.to_string_lossy()).is_err());
+        // um workspace dentro de qualquer das raízes pode ser removido
+        for raiz in ["bancadas", "workspaces"] {
+            let w = tmp.0.join(raiz).join("trabalho");
+            std::fs::create_dir_all(w.join("itens")).unwrap();
+            validar_caminho_remocao_local(&tmp.0, &w.to_string_lossy()).unwrap();
+        }
+        // no Windows a comparação ignora maiúsculas
+        if cfg!(windows) {
+            let maiuscula = tmp.0.join("WORKSPACES");
+            assert!(validar_caminho_remocao_local(&tmp.0, &maiuscula.to_string_lossy()).is_err());
+        }
+    }
+    use crate::workspace::Workspace;
     use crate::rede::chaveiro::{ChaveiroIndisponivelSimulado, ChaveiroMemoria};
 
     struct PastaTemp(PathBuf);
@@ -18394,20 +18427,20 @@ mod testes {
         let tmp_a = PastaTemp::nova("cofre-a");
         let tmp_b = PastaTemp::nova("cofre-b");
 
-        let dir_bancada = tmp_a.0.join("bancadas").join("trabalho");
-        std::fs::create_dir_all(dir_bancada.join("itens")).unwrap();
-        let caminho_b = dir_bancada.to_string_lossy().to_string();
+        let dir_workspace = tmp_a.0.join("bancadas").join("trabalho");
+        std::fs::create_dir_all(dir_workspace.join("itens")).unwrap();
+        let caminho_b = dir_workspace.to_string_lossy().to_string();
 
         // Cria banco da bancada com device local explícito (não toca ATELIER_HOME)
         let dev_a = DeviceLocal::carregar_ou_criar_em(&tmp_a.0).unwrap();
-        let _conn = crate::db::abrir_com_device(&bancada::banco_da(&caminho_b), &dev_a).unwrap();
+        let _conn = crate::db::abrir_com_device(&workspace::banco_da(&caminho_b), &dev_a).unwrap();
 
         // Cria 2 segredos no cofre local (em #[cfg(test)] cofre usa chave fixa em RAM, sem keyring SO)
         crate::cofre::criar(&caminho_b, "Token Produção", "", "api_token", "SEGREDO-ULTRA-999", None).unwrap();
         crate::cofre::criar(&caminho_b, "Senha Banco", "", "db_pass", "OUTRA-SENHA-777", None).unwrap();
 
         let mut cfg_a = Config::default();
-        cfg_a.bancadas.push(Bancada {
+        cfg_a.workspaces.push(Workspace {
             nome: "Trabalho".into(),
             caminho: caminho_b.clone(),
         });
@@ -18871,7 +18904,7 @@ mod testes {
         let dev_a = DeviceLocal::carregar_ou_criar_em(&tmp_a.0).unwrap();
         {
             let conn_a = crate::db::abrir_com_device(
-                &bancada::banco_da(&pasta_banc_a.to_string_lossy()),
+                &workspace::banco_da(&pasta_banc_a.to_string_lossy()),
                 &dev_a,
             )
             .unwrap();
@@ -18879,7 +18912,7 @@ mod testes {
         }
 
         let mut cfg_a = Config::default();
-        cfg_a.bancadas.push(bancada::Bancada {
+        cfg_a.workspaces.push(workspace::Workspace {
             nome: "Trabalho".into(),
             caminho: pasta_banc_a.to_string_lossy().to_string(),
         });
@@ -18945,7 +18978,7 @@ mod testes {
         assert!(matches!(entrou, ResultadoEntrarRede::Concluido { .. }));
 
         // Descobre `bancada_id` em A
-        let bancada_id = ler_bancada_id_existente(&pasta_banc_a.to_string_lossy()).unwrap();
+        let workspace_id = ler_workspace_id_existente(&pasta_banc_a.to_string_lossy()).unwrap();
 
         // Cria arquivos em A: multichunk (> 512 KiB) com CRLF + aposentados/*.zip
         let mut dados_big = vec![b'R'; crate::rede::protocolo_carga::TAMANHO_CHUNK_CARGA];
@@ -18961,7 +18994,7 @@ mod testes {
 
         let (uuid_big, uuid_zip) = {
             let conn_a =
-                crate::db::abrir_conexao_sync(&bancada::banco_da(&pasta_banc_a.to_string_lossy()), &dev_a)
+                crate::db::abrir_conexao_sync(&workspace::banco_da(&pasta_banc_a.to_string_lossy()), &dev_a)
                     .unwrap();
             let a1 = sync_arquivos::registrar_arquivo_local(&conn_a, &pasta_banc_a, "itens/proj/grande.txt").unwrap();
             let a2 = sync_arquivos::registrar_arquivo_local(&conn_a, &pasta_banc_a, "aposentados/proj-antigo.zip").unwrap();
@@ -18976,7 +19009,7 @@ mod testes {
         // Aguarda conciliação da bancada em B
         let prazo_conc = Instant::now() + Duration::from_secs(5);
         let pasta_banc_b = loop {
-            if let Some(cam) = no_b.localizar_caminho_bancada_por_id(&bancada_id) {
+            if let Some(cam) = no_b.localizar_caminho_workspace_por_id(&workspace_id) {
                 break PathBuf::from(cam);
             }
             assert!(Instant::now() < prazo_conc, "bancada conciliada em B");
@@ -18987,7 +19020,7 @@ mod testes {
         let prazo_p1 = Instant::now() + Duration::from_secs(5);
         loop {
             let conn_b = Connection::open_with_flags(
-                bancada::banco_da(&pasta_banc_b.to_string_lossy()),
+                workspace::banco_da(&pasta_banc_b.to_string_lossy()),
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )
             .unwrap();
@@ -19009,7 +19042,7 @@ mod testes {
 
         // 1. `itens/proj/grande.txt` deve baixar automaticamente em P2 e bater byte a byte (incluindo CRLF)
         let ok_big = no_b
-            .aguardar_hidratacao_p0(&bancada_id, &uuid_big, Duration::from_secs(10))
+            .aguardar_hidratacao_p0(&workspace_id, &uuid_big, Duration::from_secs(10))
             .await
             .unwrap();
         assert!(ok_big, "grande.txt deveria ser baixado automaticamente via P2");
@@ -19027,7 +19060,7 @@ mod testes {
 
         // 3. Hidratação P0 explícita sob demanda baixa `aposentados/proj-antigo.zip`
         let hid_zip = no_b
-            .enfileirar_hidratacao_p0(&bancada_id, "aposentados/proj-antigo.zip")
+            .enfileirar_hidratacao_p0(&workspace_id, "aposentados/proj-antigo.zip")
             .unwrap();
         assert!(matches!(
             hid_zip,
@@ -19035,7 +19068,7 @@ mod testes {
             if arquivo_uuid == &uuid_zip
         ));
         let ok_zip = no_b
-            .aguardar_hidratacao_p0(&bancada_id, &uuid_zip, Duration::from_secs(10))
+            .aguardar_hidratacao_p0(&workspace_id, &uuid_zip, Duration::from_secs(10))
             .await
             .unwrap();
         assert!(ok_zip, "aposentados/*.zip deveria hidratar sob demanda em P0");
@@ -19045,7 +19078,7 @@ mod testes {
         );
         // Chamada subsequente devolve JaLocal
         assert_eq!(
-            no_b.enfileirar_hidratacao_p0(&bancada_id, "aposentados/proj-antigo.zip")
+            no_b.enfileirar_hidratacao_p0(&workspace_id, "aposentados/proj-antigo.zip")
                 .unwrap(),
             EstadoHidratacao::JaLocal
         );
@@ -19062,7 +19095,7 @@ mod testes {
         let dev_b = DeviceLocal::carregar_ou_criar_em(&tmp_b.0).unwrap();
         let conv_id = {
             let conn_b =
-                crate::db::abrir_conexao_sync(&bancada::banco_da(&pasta_banc_b.to_string_lossy()), &dev_b)
+                crate::db::abrir_conexao_sync(&workspace::banco_da(&pasta_banc_b.to_string_lossy()), &dev_b)
                     .unwrap();
             let cid = crate::conversa::banco::criar(
                 &conn_b,
@@ -19111,13 +19144,13 @@ mod testes {
         std::fs::create_dir_all(pasta_banc_a.join("aposentados")).unwrap();
         let dev_a = DeviceLocal::carregar_ou_criar_em(&tmp_a.0).unwrap();
         let _conn_a_ini = crate::db::abrir_conexao_sync(
-            &bancada::banco_da(&pasta_banc_a.to_string_lossy()),
+            &workspace::banco_da(&pasta_banc_a.to_string_lossy()),
             &dev_a,
         )
         .unwrap();
 
         let mut cfg_a = Config::default();
-        cfg_a.bancadas.push(bancada::Bancada {
+        cfg_a.workspaces.push(workspace::Workspace {
             nome: "Principal".into(),
             caminho: pasta_banc_a.to_string_lossy().to_string(),
         });
@@ -19182,7 +19215,7 @@ mod testes {
         h_aprov.await.unwrap();
         assert!(matches!(entrou, ResultadoEntrarRede::Concluido { .. }));
 
-        let bancada_id = ler_bancada_id_existente(&pasta_banc_a.to_string_lossy()).unwrap();
+        let workspace_id = ler_workspace_id_existente(&pasta_banc_a.to_string_lossy()).unwrap();
         no_b.conectar_e_registrar_par(addr_a, CanalTransporte::Urgente)
             .await
             .unwrap();
@@ -19190,7 +19223,7 @@ mod testes {
         // Aguarda conciliação da bancada em B
         let prazo_conc = Instant::now() + Duration::from_secs(5);
         let pasta_banc_b = loop {
-            if let Some(cam) = no_b.localizar_caminho_bancada_por_id(&bancada_id) {
+            if let Some(cam) = no_b.localizar_caminho_workspace_por_id(&workspace_id) {
                 break PathBuf::from(cam);
             }
             assert!(Instant::now() < prazo_conc, "bancada conciliada em B");
@@ -19219,7 +19252,7 @@ mod testes {
         tokio::time::sleep(Duration::from_millis(350)).await;
         let ops_locais_eco_b: i64 = {
             let conn_b = Connection::open_with_flags(
-                bancada::banco_da(&pasta_banc_b.to_string_lossy()),
+                workspace::banco_da(&pasta_banc_b.to_string_lossy()),
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )
             .unwrap();
@@ -19244,7 +19277,7 @@ mod testes {
         let prazo_zip_p1 = Instant::now() + Duration::from_secs(6);
         loop {
             let conn_b = Connection::open_with_flags(
-                bancada::banco_da(&pasta_banc_b.to_string_lossy()),
+                workspace::banco_da(&pasta_banc_b.to_string_lossy()),
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )
             .unwrap();
@@ -19266,7 +19299,7 @@ mod testes {
         }
         let dev_b = DeviceLocal::carregar_ou_criar_em(&tmp_b.0).unwrap();
         let conn_b_api = crate::db::abrir_conexao_sync(
-            &bancada::banco_da(&pasta_banc_b.to_string_lossy()),
+            &workspace::banco_da(&pasta_banc_b.to_string_lossy()),
             &dev_b,
         )
         .unwrap();
@@ -19302,7 +19335,7 @@ mod testes {
         let tam_big = (crate::explorador::LIMITE_ESPERA_LAZY_BYTES + 2 * 1024 * 1024) as i64;
         {
             let conn_b = crate::db::abrir_conexao_sync(
-                &bancada::banco_da(&pasta_banc_b.to_string_lossy()),
+                &workspace::banco_da(&pasta_banc_b.to_string_lossy()),
                 &dev_b,
             )
             .unwrap();
@@ -19438,12 +19471,12 @@ mod testes {
 
     #[test]
     fn preferencias_globais_allowlist_anti_rce_e_ignora_malformado() {
-        let mut prefs = bancada::Preferencias::default();
+        let mut prefs = workspace::Preferencias::default();
         prefs.zoom = 135;
         prefs.rede.estado = "ativa".into();
         prefs.agentes.insert(
             "claude-code".into(),
-            bancada::UsoAgente {
+            workspace::UsoAgente {
                 exec: Some("claude -p {prompt}".into()),
                 ..Default::default()
             },
@@ -19562,11 +19595,11 @@ mod testes {
         let banc_a = tmp_a.0.join("bancadas").join("principal");
         std::fs::create_dir_all(&banc_a).unwrap();
         let dev_a = DeviceLocal::carregar_ou_criar_em(&tmp_a.0).unwrap();
-        let _ = crate::db::abrir_conexao_sync(&bancada::banco_da(&banc_a.to_string_lossy()), &dev_a)
+        let _ = crate::db::abrir_conexao_sync(&workspace::banco_da(&banc_a.to_string_lossy()), &dev_a)
             .unwrap();
 
         let mut cfg_a = Config::default();
-        cfg_a.bancadas.push(bancada::Bancada {
+        cfg_a.workspaces.push(workspace::Workspace {
             nome: "Principal".into(),
             caminho: banc_a.to_string_lossy().to_string(),
         });
@@ -19574,7 +19607,7 @@ mod testes {
         cfg_a.preferencias.zoom = 125;
         cfg_a.preferencias.agentes.insert(
             "claude-code".into(),
-            bancada::UsoAgente {
+            workspace::UsoAgente {
                 exec: Some("exec-do-pc-a".into()),
                 ..Default::default()
             },
@@ -19600,7 +19633,7 @@ mod testes {
         cfg_b.preferencias.zoom = 90;
         cfg_b.preferencias.agentes.insert(
             "claude-code".into(),
-            bancada::UsoAgente {
+            workspace::UsoAgente {
                 exec: Some("exec-local-do-pc-b".into()),
                 ..Default::default()
             },
@@ -19702,7 +19735,7 @@ mod testes {
         assert!(salvo_b.contains("gruvbox"));
 
         // 2. Bootstrap do Cofre sem `cofre.db` prévio em B!
-        let caminho_banc_b = cfg_b_arc.read().unwrap().bancadas[0].caminho.clone();
+        let caminho_banc_b = cfg_b_arc.read().unwrap().workspaces[0].caminho.clone();
         let cofre_b_path = Path::new(&caminho_banc_b).join(crate::cofre::ARQUIVO);
         assert!(
             !cofre_b_path.exists(),
@@ -19823,29 +19856,29 @@ mod testes {
         // Prepara PC A ("weltall") com 2 bancadas locais: Trabalho e Pessoal
         let pasta_trab_a = tmp_a.0.join("bancadas/trabalho");
         let pasta_pess_a = tmp_a.0.join("bancadas/pessoal");
-        bancada::preparar(&pasta_trab_a.to_string_lossy()).unwrap();
-        bancada::preparar(&pasta_pess_a.to_string_lossy()).unwrap();
+        workspace::preparar(&pasta_trab_a.to_string_lossy()).unwrap();
+        workspace::preparar(&pasta_pess_a.to_string_lossy()).unwrap();
         let dev_a = DeviceLocal::carregar_ou_criar_em(&tmp_a.0).unwrap();
         let conn_trab_a =
-            crate::db::abrir_conexao_sync(&bancada::banco_da(&pasta_trab_a.to_string_lossy()), &dev_a)
+            crate::db::abrir_conexao_sync(&workspace::banco_da(&pasta_trab_a.to_string_lossy()), &dev_a)
                 .unwrap();
         crate::db::criar_item(&conn_trab_a, &json!({ "titulo": "Item A1" })).unwrap();
         drop(conn_trab_a);
         let _ = crate::db::abrir_conexao_sync(
-            &bancada::banco_da(&pasta_pess_a.to_string_lossy()),
+            &workspace::banco_da(&pasta_pess_a.to_string_lossy()),
             &dev_a,
         )
         .unwrap();
 
-        let bid_trab = ler_bancada_id_existente(&pasta_trab_a.to_string_lossy()).unwrap();
-        let bid_pess = ler_bancada_id_existente(&pasta_pess_a.to_string_lossy()).unwrap();
+        let bid_trab = ler_workspace_id_existente(&pasta_trab_a.to_string_lossy()).unwrap();
+        let bid_pess = ler_workspace_id_existente(&pasta_pess_a.to_string_lossy()).unwrap();
 
         let mut cfg_a = Config::default();
-        cfg_a.bancadas.push(bancada::Bancada {
+        cfg_a.workspaces.push(workspace::Workspace {
             nome: "Trabalho".into(),
             caminho: pasta_trab_a.to_string_lossy().to_string(),
         });
-        cfg_a.bancadas.push(bancada::Bancada {
+        cfg_a.workspaces.push(workspace::Workspace {
             nome: "Pessoal".into(),
             caminho: pasta_pess_a.to_string_lossy().to_string(),
         });
@@ -19865,11 +19898,11 @@ mod testes {
 
         // 1. Estado "desligada" já popula `bancadas_rede` com as bancadas locais (`na_rede: false`).
         let est_desl = no_a.estado_atual().unwrap();
-        assert_eq!(est_desl.bancadas_rede.len(), 2);
-        assert!(est_desl.bancadas_rede.iter().all(|b| !b.na_rede && b.presente_local));
+        assert_eq!(est_desl.workspaces_rede.len(), 2);
+        assert!(est_desl.workspaces_rede.iter().all(|b| !b.na_rede && b.presente_local));
 
         // 2. Cria rede em modo 100% opt-in (`bancadas_iniciais: Some(vec![])`): 0 bancadas publicadas!
-        no_a.criar_rede_pessoal_com_bancadas(
+        no_a.criar_rede_pessoal_com_workspaces(
             "paulo".into(),
             vec!["127.0.0.1".into()],
             0,
@@ -19879,27 +19912,27 @@ mod testes {
         .unwrap();
         let addr_a = no_a.enderecos_ouvintes()[0];
         assert_eq!(
-            cfg_a_arc.read().unwrap().preferencias.rede.bancadas_sincronizadas,
+            cfg_a_arc.read().unwrap().preferencias.rede.workspaces_sincronizados,
             Some(Vec::new())
         );
         let est_a0 = no_a.estado_atual().unwrap();
-        assert!(est_a0.bancadas_rede.iter().all(|b| !b.na_rede && !b.sincronizando));
+        assert!(est_a0.workspaces_rede.iter().all(|b| !b.na_rede && !b.sincronizando));
 
         // 3. Marca "Pessoal" como oculta neste PC -> proibido publicar!
-        let est_oculta = no_a.definir_bancada_oculta(&bid_pess, true).unwrap();
+        let est_oculta = no_a.definir_workspace_oculto(&bid_pess, true).unwrap();
         assert!(
             est_oculta
-                .bancadas_rede
+                .workspaces_rede
                 .iter()
-                .find(|b| b.bancada_id == bid_pess)
+                .find(|b| b.workspace_id == bid_pess)
                 .unwrap()
                 .oculta_local
         );
-        assert!(no_a.publicar_bancada_local(&pasta_pess_a.to_string_lossy()).is_err());
+        assert!(no_a.publicar_workspace_local(&pasta_pess_a.to_string_lossy()).is_err());
 
         // 4. Publica explicitamente "Trabalho" na rede.
         let pub_trab = no_a
-            .publicar_bancada_local(&pasta_trab_a.to_string_lossy())
+            .publicar_workspace_local(&pasta_trab_a.to_string_lossy())
             .unwrap();
         assert!(pub_trab.na_rede);
         assert!(pub_trab.presente_local);
@@ -19907,39 +19940,39 @@ mod testes {
 
         // 5. Cria nova bancada local com rede em modo seletivo -> nasce privada (não auto-publica!).
         let pasta_nova_a = tmp_a.0.join("bancadas/nova_local");
-        bancada::preparar(&pasta_nova_a.to_string_lossy()).unwrap();
+        workspace::preparar(&pasta_nova_a.to_string_lossy()).unwrap();
         let _ = crate::db::abrir_conexao_sync(
-            &bancada::banco_da(&pasta_nova_a.to_string_lossy()),
+            &workspace::banco_da(&pasta_nova_a.to_string_lossy()),
             &dev_a,
         )
         .unwrap();
-        let bid_nova_a = ler_bancada_id_existente(&pasta_nova_a.to_string_lossy()).unwrap();
-        cfg_a_arc.write().unwrap().bancadas.push(bancada::Bancada {
+        let bid_nova_a = ler_workspace_id_existente(&pasta_nova_a.to_string_lossy()).unwrap();
+        cfg_a_arc.write().unwrap().workspaces.push(workspace::Workspace {
             nome: "NovaLocal".into(),
             caminho: pasta_nova_a.to_string_lossy().to_string(),
         });
-        no_a.notificar_bancada_criada_na_rede(&pasta_nova_a.to_string_lossy());
+        no_a.notificar_workspace_criado_na_rede(&pasta_nova_a.to_string_lossy());
         let est_a1 = no_a.estado_atual().unwrap();
         let b_nova = est_a1
-            .bancadas_rede
+            .workspaces_rede
             .iter()
-            .find(|b| b.bancada_id == bid_nova_a)
+            .find(|b| b.workspace_id == bid_nova_a)
             .unwrap();
         assert!(!b_nova.na_rede, "nova bancada em modo seletivo não deve auto-publicar");
 
         // 6. Prepara PC B ("stier") com bancada local pré-existente "MDB" e entra com `modo_seletivo: Some(true)`.
         let pasta_mdb_b = tmp_b.0.join("bancadas/mdb");
-        bancada::preparar(&pasta_mdb_b.to_string_lossy()).unwrap();
+        workspace::preparar(&pasta_mdb_b.to_string_lossy()).unwrap();
         let dev_b = DeviceLocal::carregar_ou_criar_em(&tmp_b.0).unwrap();
         let conn_mdb_b =
-            crate::db::abrir_conexao_sync(&bancada::banco_da(&pasta_mdb_b.to_string_lossy()), &dev_b)
+            crate::db::abrir_conexao_sync(&workspace::banco_da(&pasta_mdb_b.to_string_lossy()), &dev_b)
                 .unwrap();
         crate::db::criar_item(&conn_mdb_b, &json!({ "titulo": "Item MDB" })).unwrap();
         drop(conn_mdb_b);
-        let bid_mdb = ler_bancada_id_existente(&pasta_mdb_b.to_string_lossy()).unwrap();
+        let bid_mdb = ler_workspace_id_existente(&pasta_mdb_b.to_string_lossy()).unwrap();
 
         let mut cfg_b = Config::default();
-        cfg_b.bancadas.push(bancada::Bancada {
+        cfg_b.workspaces.push(workspace::Workspace {
             nome: "MDB".into(),
             caminho: pasta_mdb_b.to_string_lossy().to_string(),
         });
@@ -19989,7 +20022,7 @@ mod testes {
         h_aprov.await.unwrap();
         assert!(matches!(entrou, ResultadoEntrarRede::Concluido { .. }));
         assert_eq!(
-            cfg_b_arc.read().unwrap().preferencias.rede.bancadas_sincronizadas,
+            cfg_b_arc.read().unwrap().preferencias.rede.workspaces_sincronizados,
             Some(Vec::new())
         );
 
@@ -20004,9 +20037,9 @@ mod testes {
         loop {
             let est_b = no_b.estado_atual().unwrap();
             let est_a = no_a.estado_atual().unwrap();
-            let trab_b = est_b.bancadas_rede.iter().find(|b| b.bancada_id == bid_trab);
+            let trab_b = est_b.workspaces_rede.iter().find(|b| b.workspace_id == bid_trab);
             if let Some(tb) = trab_b
-                && tb.outros_pares_com_bancada == 1
+                && tb.outros_pares_com_workspace == 1
                 && est_b.p1_em_dia
                 && est_a.p1_em_dia
             {
@@ -20025,19 +20058,19 @@ mod testes {
         }
         // Pessoal (oculta) e NovaLocal (não publicada) jamais aparecem em B
         let est_b_check = no_b.estado_atual().unwrap();
-        assert!(!est_b_check.bancadas_rede.iter().any(|b| b.bancada_id == bid_pess));
-        assert!(!est_b_check.bancadas_rede.iter().any(|b| b.bancada_id == bid_nova_a));
+        assert!(!est_b_check.workspaces_rede.iter().any(|b| b.workspace_id == bid_pess));
+        assert!(!est_b_check.workspaces_rede.iter().any(|b| b.workspace_id == bid_nova_a));
 
         // 7. B publica "MDB" -> A passa a ver "MDB" na rede (sem criar localmente em A!)
         let pub_mdb = no_b
-            .publicar_bancada_local(&pasta_mdb_b.to_string_lossy())
+            .publicar_workspace_local(&pasta_mdb_b.to_string_lossy())
             .unwrap();
         assert!(pub_mdb.na_rede && pub_mdb.sincronizando);
         let prazo_mdb_a = Instant::now() + Duration::from_secs(5);
         loop {
             let est_a = no_a.estado_atual().unwrap();
-            if let Some(mdb_a) = est_a.bancadas_rede.iter().find(|b| b.bancada_id == bid_mdb)
-                && mdb_a.outros_pares_com_bancada == 1
+            if let Some(mdb_a) = est_a.workspaces_rede.iter().find(|b| b.workspace_id == bid_mdb)
+                && mdb_a.outros_pares_com_workspace == 1
             {
                 assert!(mdb_a.na_rede);
                 assert!(!mdb_a.presente_local, "A não deve baixar MDB automaticamente em modo seletivo");
@@ -20050,16 +20083,16 @@ mod testes {
         }
 
         // 8. B liga sincronização de "Trabalho" -> cria pasta local e recebe "Item A1"!
-        no_b.alterar_sincronizacao_bancada(&bid_trab, true, false)
+        no_b.alterar_sincronizacao_workspace(&bid_trab, true, false)
             .unwrap();
         let pasta_trab_b = PathBuf::from(
-            no_b.localizar_caminho_bancada_por_id(&bid_trab)
+            no_b.localizar_caminho_workspace_por_id(&bid_trab)
                 .expect("pasta de Trabalho deveria ter sido criada em B"),
         );
         let prazo_item = Instant::now() + Duration::from_secs(6);
         loop {
             let conn_b = Connection::open_with_flags(
-                bancada::banco_da(&pasta_trab_b.to_string_lossy()),
+                workspace::banco_da(&pasta_trab_b.to_string_lossy()),
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )
             .unwrap();
@@ -20076,20 +20109,20 @@ mod testes {
         }
 
         // 9. B para de sincronizar "Trabalho" mantendo arquivos locais (`remover_local = false`)
-        no_b.alterar_sincronizacao_bancada(&bid_trab, false, false)
+        no_b.alterar_sincronizacao_workspace(&bid_trab, false, false)
             .unwrap();
         assert!(pasta_trab_b.exists(), "remover_local=false deve manter arquivos locais");
 
         // Nova escrita em A ("Item A2") NÃO chega em B, e `p1_em_dia` permanece true em A e B!
         {
             let conn_a = crate::db::abrir_conexao_sync(
-                &bancada::banco_da(&pasta_trab_a.to_string_lossy()),
+                &workspace::banco_da(&pasta_trab_a.to_string_lossy()),
                 &dev_a,
             )
             .unwrap();
             crate::db::criar_item(&conn_a, &json!({ "titulo": "Item A2" })).unwrap();
         }
-        no_a.notificar_bancada_suja(&bid_trab);
+        no_a.notificar_workspace_sujo(&bid_trab);
         no_a.sincronizar_agora().await.unwrap();
         let prazo_estavel = Instant::now() + Duration::from_secs(5);
         loop {
@@ -20108,7 +20141,7 @@ mod testes {
         }
         {
             let conn_b = Connection::open_with_flags(
-                bancada::banco_da(&pasta_trab_b.to_string_lossy()),
+                workspace::banco_da(&pasta_trab_b.to_string_lossy()),
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )
             .unwrap();
@@ -20123,14 +20156,14 @@ mod testes {
         // 10. B para e limpa arquivos locais de "Trabalho" (`remover_local = true`):
         //     pasta some em B, mas A mantém Trabalho + Item A1 + Item A2 intactos (ZERO tombstone)
         //     e novo CatalogoSync NÃO recria Trabalho em B!
-        no_b.alterar_sincronizacao_bancada(&bid_trab, false, true)
+        no_b.alterar_sincronizacao_workspace(&bid_trab, false, true)
             .unwrap();
         assert!(!pasta_trab_b.exists(), "remover_local=true deve apagar pasta em B");
-        assert!(no_b.localizar_caminho_bancada_por_id(&bid_trab).is_none());
+        assert!(no_b.localizar_caminho_workspace_por_id(&bid_trab).is_none());
 
         // Tentar remover a última bancada restante (MDB) em B falha com erro amigável!
         let err_ultima = no_b
-            .alterar_sincronizacao_bancada(&bid_mdb, false, true)
+            .alterar_sincronizacao_workspace(&bid_mdb, false, true)
             .unwrap_err();
         assert!(
             err_ultima
@@ -20144,7 +20177,7 @@ mod testes {
         no_b.sincronizar_agora().await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(
-            no_b.localizar_caminho_bancada_por_id(&bid_trab).is_none(),
+            no_b.localizar_caminho_workspace_por_id(&bid_trab).is_none(),
             "CatalogoSync não pode recriar bancada removida em B"
         );
         // Em A, Trabalho continua 100% intacta com Item A1 e Item A2 e no catálogo!
@@ -20152,14 +20185,14 @@ mod testes {
             let cat_a = CatalogoDono::abrir(&no_a.caminho_catalogo()).unwrap();
             assert!(
                 cat_a
-                    .listar_bancadas()
+                    .listar_workspaces()
                     .unwrap()
                     .iter()
-                    .any(|b| b.bancada_id == bid_trab),
+                    .any(|b| b.workspace_id == bid_trab),
                 "Trabalho deve continuar intacta no catálogo da rede"
             );
             let conn_a = Connection::open_with_flags(
-                bancada::banco_da(&pasta_trab_a.to_string_lossy()),
+                workspace::banco_da(&pasta_trab_a.to_string_lossy()),
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )
             .unwrap();
@@ -20175,8 +20208,8 @@ mod testes {
 
         // 11. Proteção `desativar_bancada_se_ativa` (usada por DELETE /api/bancadas):
         //     remove de `bancadas_sincronizadas` para que o próximo CatalogoSync nunca recrie!
-        no_a.desativar_bancada_se_ativa(&pasta_trab_a.to_string_lossy());
-        assert!(!no_a.bancada_habilitada_localmente(&bid_trab));
+        no_a.desativar_workspace_se_ativo(&pasta_trab_a.to_string_lossy());
+        assert!(!no_a.workspace_habilitado_localmente(&bid_trab));
 
         no_b.pausar_rede().await.unwrap();
         no_a.pausar_rede().await.unwrap();
@@ -20286,7 +20319,7 @@ mod testes {
         let cfg = Arc::new(RwLock::new(Config::default()));
         {
             let mut c = cfg.write().unwrap();
-            c.preferencias.rede.bancadas_ocultas.push("banc-privada".into());
+            c.preferencias.rede.workspaces_ocultos.push("banc-privada".into());
             c.preferencias.rede.controle_remoto_bloqueado = true;
         }
         let (tx, _rx) = broadcast::channel(64);
@@ -20300,7 +20333,7 @@ mod testes {
         let snap_ativa = no.snapshot_estado_rede_chat();
         assert!(snap_ativa.rede_ativa);
         assert!(snap_ativa.controle_remoto_bloqueado);
-        assert!(snap_ativa.bancadas_privadas.contains("banc-privada"));
+        assert!(snap_ativa.workspaces_privados.contains("banc-privada"));
 
         no.pausar_rede().await.unwrap();
         let snap_pausada = no.snapshot_estado_rede_chat();
@@ -20308,7 +20341,7 @@ mod testes {
             snap_pausada.rede_ativa,
             "rede pausada deve manter o isolamento de bancadas privadas ativo no chat"
         );
-        assert!(snap_pausada.bancadas_privadas.contains("banc-privada"));
+        assert!(snap_pausada.workspaces_privados.contains("banc-privada"));
         assert!(snap_pausada.pares_online.is_empty(), "rede pausada não lista pares online");
     }
 
@@ -20775,16 +20808,16 @@ mod testes {
     }
 
     #[tokio::test]
-    async fn desativar_bancada_sem_pasta_usa_fallback_por_nome_do_catalogo() {
+    async fn desativar_workspace_sem_pasta_usa_fallback_por_nome_do_catalogo() {
         let tmp = PastaTemp::nova("desativar-fallback");
         let dir = tmp.0.join("bancadas").join("trabalho");
         std::fs::create_dir_all(dir.join("itens")).unwrap();
         let caminho = dir.to_string_lossy().to_string();
         let dev = DeviceLocal::carregar_ou_criar_em(&tmp.0).unwrap();
-        drop(crate::db::abrir_com_device(&bancada::banco_da(&caminho), &dev).unwrap());
+        drop(crate::db::abrir_com_device(&workspace::banco_da(&caminho), &dev).unwrap());
 
         let mut cfg0 = Config::default();
-        cfg0.bancadas.push(Bancada {
+        cfg0.workspaces.push(Workspace {
             nome: "Trabalho".into(),
             caminho: caminho.clone(),
         });
@@ -20802,18 +20835,18 @@ mod testes {
         g.criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
             .await
             .unwrap();
-        let bid = ler_bancada_id_existente(&caminho).expect("bancada publicada com bancada_id");
-        assert!(g.bancada_habilitada_localmente(&bid));
+        let bid = ler_workspace_id_existente(&caminho).expect("bancada publicada com bancada_id");
+        assert!(g.workspace_habilitado_localmente(&bid));
 
         // O usuário remove a bancada: cfg já sem ela e pasta sumiu ⇒ sem `sync_meta` para ler.
-        cfg.write().unwrap().bancadas.clear();
+        cfg.write().unwrap().workspaces.clear();
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(ler_bancada_id_existente(&caminho).is_none());
+        assert!(ler_workspace_id_existente(&caminho).is_none());
 
-        g.desativar_bancada_se_ativa(&caminho);
+        g.desativar_workspace_se_ativo(&caminho);
 
         assert!(
-            !g.bancada_habilitada_localmente(&bid),
+            !g.workspace_habilitado_localmente(&bid),
             "fallback por nome deve gravar bancadas_sincronizadas sem a bancada removida"
         );
         let lista = cfg
@@ -20821,7 +20854,7 @@ mod testes {
             .unwrap()
             .preferencias
             .rede
-            .bancadas_sincronizadas
+            .workspaces_sincronizados
             .clone()
             .expect("lista explícita gravada");
         assert!(!lista.contains(&bid));
@@ -20829,16 +20862,16 @@ mod testes {
     }
 
     #[tokio::test]
-    async fn desativar_bancada_sem_pasta_e_sem_match_unico_nao_grava_nada() {
+    async fn desativar_workspace_sem_pasta_e_sem_match_unico_nao_grava_nada() {
         let tmp = PastaTemp::nova("desativar-sem-match");
         let dir = tmp.0.join("bancadas").join("trabalho");
         std::fs::create_dir_all(dir.join("itens")).unwrap();
         let caminho = dir.to_string_lossy().to_string();
         let dev = DeviceLocal::carregar_ou_criar_em(&tmp.0).unwrap();
-        drop(crate::db::abrir_com_device(&bancada::banco_da(&caminho), &dev).unwrap());
+        drop(crate::db::abrir_com_device(&workspace::banco_da(&caminho), &dev).unwrap());
 
         let mut cfg0 = Config::default();
-        cfg0.bancadas.push(Bancada {
+        cfg0.workspaces.push(Workspace {
             nome: "Trabalho".into(),
             caminho: caminho.clone(),
         });
@@ -20856,31 +20889,31 @@ mod testes {
         g.criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
             .await
             .unwrap();
-        let bid = ler_bancada_id_existente(&caminho).unwrap();
+        let bid = ler_workspace_id_existente(&caminho).unwrap();
         let antes = cfg
             .read()
             .unwrap()
             .preferencias
             .rede
-            .bancadas_sincronizadas
+            .workspaces_sincronizados
             .clone();
 
         // Pasta removida com nome que não casa com nenhuma bancada do catálogo.
         let outro = tmp.0.join("bancadas").join("outra-coisa");
-        g.desativar_bancada_se_ativa(&outro.to_string_lossy());
+        g.desativar_workspace_se_ativo(&outro.to_string_lossy());
 
         assert_eq!(
-            cfg.read().unwrap().preferencias.rede.bancadas_sincronizadas,
+            cfg.read().unwrap().preferencias.rede.workspaces_sincronizados,
             antes
         );
-        assert!(g.bancada_habilitada_localmente(&bid));
+        assert!(g.workspace_habilitado_localmente(&bid));
         g.pausar_rede().await.unwrap();
     }
     // ---------- resolução canônica de bancadas liberadas a um Companion ----------
 
-    fn candidata(id: &str, nomes: &[&str], caminho: Option<&str>, compartilhada: bool) -> BancadaCandidata {
-        BancadaCandidata {
-            bancada_id: id.into(),
+    fn candidata(id: &str, nomes: &[&str], caminho: Option<&str>, compartilhada: bool) -> WorkspaceCandidata {
+        WorkspaceCandidata {
+            workspace_id: id.into(),
             nomes: nomes.iter().map(|n| n.to_string()).collect(),
             caminho: caminho.map(str::to_string),
             compartilhada,
@@ -20895,64 +20928,64 @@ mod testes {
     const UUID_B: &str = "b0b0b0b0-1111-4222-8333-444455556666";
 
     #[test]
-    fn resolver_bancadas_aceita_uuid_prefixo_nome_e_caminho_e_deduplica_na_ordem() {
+    fn resolver_workspaces_aceita_uuid_prefixo_nome_e_caminho_e_deduplica_na_ordem() {
         let cands = vec![
             candidata(UUID_A, &["atelier"], Some("/home/p/atelier"), true),
             candidata(UUID_B, &["Principal"], Some("/home/p/principal/"), true),
         ];
         // nome exato, nome em outra caixa, UUID, `bancada:<uuid>` e caminho: tudo vira UUID canônico
-        let r = resolver_bancadas_autorizadas(
+        let r = resolver_workspaces_autorizados(
             &pedidas(&["Principal", "ATELIER", UUID_A, &format!("bancada:{UUID_B}"), "/home/p/atelier/"]),
             &cands,
         )
         .unwrap();
         assert_eq!(r, vec![UUID_B.to_string(), UUID_A.to_string()]);
         // UUID em outra caixa e itens vazios
-        let r = resolver_bancadas_autorizadas(&pedidas(&["  ", &UUID_A.to_uppercase()]), &cands).unwrap();
+        let r = resolver_workspaces_autorizados(&pedidas(&["  ", &UUID_A.to_uppercase()]), &cands).unwrap();
         assert_eq!(r, vec![UUID_A.to_string()]);
         // lista vazia é válida (celular sem bancadas, editável depois)
-        assert!(resolver_bancadas_autorizadas(&[], &cands).unwrap().is_empty());
+        assert!(resolver_workspaces_autorizados(&[], &cands).unwrap().is_empty());
     }
 
     #[test]
-    fn resolver_bancadas_nunca_descarta_em_silencio() {
+    fn resolver_workspaces_nunca_descarta_em_silencio() {
         let cands = vec![candidata(UUID_A, &["atelier"], None, true)];
-        let e = resolver_bancadas_autorizadas(&pedidas(&["atelier", "fantasma"]), &cands).unwrap_err();
+        let e = resolver_workspaces_autorizados(&pedidas(&["atelier", "fantasma"]), &cands).unwrap_err();
         assert!(matches!(e, ErroRede::Invalido(_)));
         assert!(e.to_string().contains("'fantasma' não encontrada"), "{e}");
         // `bancada:` + nome não é id: também erro
-        assert!(resolver_bancadas_autorizadas(&pedidas(&["bancada:atelier"]), &cands).is_err());
+        assert!(resolver_workspaces_autorizados(&pedidas(&["bancada:atelier"]), &cands).is_err());
     }
 
     #[test]
-    fn resolver_bancadas_nome_ambiguo_pede_o_id_e_nome_igual_do_mesmo_id_nao_e_ambiguo() {
+    fn resolver_workspaces_nome_ambiguo_pede_o_id_e_nome_igual_do_mesmo_id_nao_e_ambiguo() {
         let cands = vec![
             candidata(UUID_A, &["Notas"], None, true),
             candidata(UUID_B, &["notas"], None, true),
         ];
         // exato desempata
         assert_eq!(
-            resolver_bancadas_autorizadas(&pedidas(&["Notas"]), &cands).unwrap(),
+            resolver_workspaces_autorizados(&pedidas(&["Notas"]), &cands).unwrap(),
             vec![UUID_A.to_string()]
         );
         // só a caixa difere em dois ids: ambíguo
-        let e = resolver_bancadas_autorizadas(&pedidas(&["NOTAS"]), &cands).unwrap_err();
+        let e = resolver_workspaces_autorizados(&pedidas(&["NOTAS"]), &cands).unwrap_err();
         let msg = e.to_string();
         assert!(msg.contains("2 bancadas") && msg.contains(UUID_A) && msg.contains(UUID_B), "{msg}");
         assert!(msg.contains("informe o ID"), "{msg}");
         // dois nomes exatos iguais em ids diferentes: ambíguo
         let dup = vec![candidata(UUID_A, &["X"], None, true), candidata(UUID_B, &["X"], None, true)];
-        assert!(resolver_bancadas_autorizadas(&pedidas(&["X"]), &dup).is_err());
+        assert!(resolver_workspaces_autorizados(&pedidas(&["X"]), &dup).is_err());
         // o mesmo id com o nome do catálogo e o da pasta iguais não é ambiguidade
         let uma = vec![candidata(UUID_A, &["X", "x"], None, true)];
-        assert_eq!(resolver_bancadas_autorizadas(&pedidas(&["x"]), &uma).unwrap(), vec![UUID_A.to_string()]);
+        assert_eq!(resolver_workspaces_autorizados(&pedidas(&["x"]), &uma).unwrap(), vec![UUID_A.to_string()]);
     }
 
     #[test]
-    fn resolver_bancadas_recusa_bancada_ainda_nao_compartilhada() {
+    fn resolver_workspaces_recusa_workspace_ainda_nao_compartilhada() {
         let cands = vec![candidata(UUID_A, &["so-local"], Some("/p"), false)];
         for item in ["so-local", UUID_A, "/p"] {
-            let e = resolver_bancadas_autorizadas(&pedidas(&[item]), &cands).unwrap_err();
+            let e = resolver_workspaces_autorizados(&pedidas(&[item]), &cands).unwrap_err();
             assert!(e.to_string().contains("não está compartilhada"), "{item}: {e}");
         }
     }

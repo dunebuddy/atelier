@@ -226,7 +226,7 @@ kbd {
 .sb-botao > svg { width: 21px; height: 21px; stroke-width: 1.5; }
 .sb-sinal { position: absolute; right: 5px; top: 8px; width: 9px; height: 9px; border-radius: 50%; background: var(--acento); border: 2px solid color-mix(in srgb, var(--moldura) 93%, #000); }
 .sb-sinal.espera { background: var(--t-orange); }
-.sb-botao .bancada-icone { width: 26px; height: 26px; border-radius: 8px; }
+.sb-botao .workspace-icone { width: 26px; height: 26px; border-radius: 8px; }
 .sb-painel { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; background: var(--bg-fundo); border-left: 1px solid var(--borda); border-radius: 0 12px 12px 0; }
 .sb-titulo { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; height: 46px; padding: 2px 8px 0 14px; font-size: 13px; font-weight: 600; white-space: nowrap; }
 .sb-vazio { margin: 0; padding: 4px 8px; font-size: 12.5px; color: var(--texto-3); }
@@ -272,27 +272,27 @@ body.redimensionando-v, body.redimensionando-v * { cursor: ns-resize !important;
 .tipo-chip.pequeno { width: 22px; height: 22px; border-radius: 6px; font-size: 15px; color: var(--texto-2); }
 .tipo-chip.grande { width: 48px; height: 48px; margin-left: -7px; border-radius: 12px; font-size: 29px; color: var(--acento); }
 
-.bancada-icone {
+.workspace-icone {
   width: 30px; height: 30px; border-radius: 9px; flex-shrink: 0; display: grid; place-items: center; font-weight: 700; font-size: 13px;
   background: var(--acento); color: var(--acento-texto); font-family: "Fraunces Variable", "Atelier Emoji", Georgia, serif;
 }
-.bancada-icone.pequeno { width: 20px; height: 20px; border-radius: 6px; font-size: 11px; }
+.workspace-icone.pequeno { width: 20px; height: 20px; border-radius: 6px; font-size: 11px; }
 
 /* ---------- a folha (área de trabalho) ---------- */
 
 .principal { position: relative; flex: 1; display: flex; flex-direction: column; min-width: 0; }
 .conteudo { flex: 1; overflow: auto; }
 
-/* workspaces e barra de status */
-.workspace { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-/* trocando de workspace: o que sai desliza por cima do lugar dele; o recorte deixa passar a borda de 1 px dos painéis */
+/* bancadas e barra de status */
+.bancada { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+/* trocando de bancada: o que sai desliza por cima do lugar dele; o recorte deixa passar a borda de 1 px dos painéis */
 .principal.trocando { clip-path: inset(-1px); }
-.workspace.saindo { position: absolute; inset: 0; pointer-events: none; }
+.bancada.saindo { position: absolute; inset: 0; pointer-events: none; }
 .seletor-ws { gap: 6px; max-width: min(480px, 38vw); min-width: 120px; flex-shrink: 1; border: 1px solid var(--borda); }
 .seletor-ws .ws-nome { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
 .ws-conta { font-size: 10.5px; background: var(--acento-suave); color: var(--acento); border-radius: 999px; padding: 0 6px; }
 .ws-linha { cursor: pointer; }
-/* o workspace atual salta à vista: fundo de acento e uma barra à esquerda (na visão geral, borda e fundo) */
+/* a bancada atual salta à vista: fundo de acento e uma barra à esquerda (na visão geral, borda e fundo) */
 .ws-linha.atual { font-weight: 600; background: var(--acento-suave); box-shadow: inset 3px 0 0 var(--acento); }
 .ws-linha.arquivada { color: var(--texto-3); }
 .ws-arquivados { color: var(--texto-3); font-size: 12px; }
@@ -331,7 +331,7 @@ body.redimensionando-v, body.redimensionando-v * { cursor: ns-resize !important;
 .bs-cor { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; border: 1px solid var(--borda); vertical-align: middle; }
 .bs-cor.nosso { background: var(--acento); border-color: var(--acento); }
 .bs-cor.outros { background: var(--texto-3); opacity: .7; }
-/* seletor de workspace: a lupa ao lado do rótulo e a caixinha de busca */
+/* seletor de bancada: a lupa ao lado do rótulo e a caixinha de busca */
 .ws-rotulo-busca { display: flex; align-items: center; justify-content: space-between; }
 .ws-busca { display: flex; align-items: center; gap: 6px; padding: 4px 8px 6px; color: var(--texto-3); }
 .ws-busca .campo { flex: 1; height: 26px; }
@@ -344,7 +344,7 @@ body.redimensionando-v, body.redimensionando-v * { cursor: ns-resize !important;
 .janela-terminal.parado { display: grid; place-items: center; text-align: center; color: var(--texto-2); }
 .janela-terminal.parado p { margin: 8px 0; }
 
-/* visão geral dos workspaces */
+/* visão geral das bancadas */
 .ws-geral {
   position: fixed; inset: 0; z-index: 55; display: flex; flex-direction: column; gap: 14px; padding: 28px 36px;
   background: color-mix(in srgb, var(--bg-fundo) 82%, transparent); backdrop-filter: blur(10px); animation: aparecer .12s ease-out;
@@ -407,6 +407,9 @@ body.redimensionando-v, body.redimensionando-v * { cursor: ns-resize !important;
 .cartao-aviso .ca-texto { color: var(--texto-2); line-height: 1.45; padding-left: 24px; }
 .cartao-aviso .ca-barra { height: 4px; border-radius: 2px; background: var(--borda); overflow: hidden; margin: 4px 0 0 24px; }
 .cartao-aviso .ca-barra span { display: block; height: 100%; background: var(--acento); transition: width .2s; }
+/* tamanho do download desconhecido: a barra corre em vez de ficar parada em 0% (a das Configurações usa o mesmo movimento) */
+.cartao-aviso .ca-barra.indeterminada span { width: 35%; transition: none; animation: att-indeterminada 1.1s ease-in-out infinite; }
+@keyframes att-indeterminada { from { transform: translateX(-100%); } to { transform: translateX(290%); } }
 .cartao-aviso .ca-acoes { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
 .cartao-aviso .ca-acoes .btn { justify-content: center; }
 
@@ -999,16 +1002,16 @@ tr:hover .celula .vazio, .prop-valor .vazio { opacity: 1; }
 .tema-amostra span { display: block; height: 7px; border-radius: 4px; width: 80%; }
 .tema-nome { display: flex; align-items: center; gap: 6px; padding: 8px 2px 0; font-weight: 600; }
 
-.bancadas-lista { display: flex; flex-direction: column; gap: 6px; }
-.bancada-linha { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid var(--borda); border-radius: 12px; }
-.bancada-linha.ativa { border-color: var(--acento); background: var(--acento-suave); }
-.bancada-info { flex: 1; min-width: 0; }
-.bancada-nome { font-weight: 600; display: flex; align-items: center; gap: 8px; }
-.bancada-caminho { font-family: var(--mono); font-size: 11.5px; color: var(--texto-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.workspaces-lista { display: flex; flex-direction: column; gap: 6px; }
+.workspace-linha { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid var(--borda); border-radius: 12px; }
+.workspace-linha.ativa { border-color: var(--acento); background: var(--acento-suave); }
+.workspace-info { flex: 1; min-width: 0; }
+.workspace-nome { font-weight: 600; display: flex; align-items: center; gap: 8px; }
+.workspace-caminho { font-family: var(--mono); font-size: 11.5px; color: var(--texto-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .selo { font-size: 10px; font-weight: 650; text-transform: uppercase; letter-spacing: .07em; color: var(--acento); }
-.nova-bancada { display: flex; flex-direction: column; gap: 10px; max-width: 560px; }
-.nova-bancada label { display: flex; flex-direction: column; gap: 4px; }
-.nova-bancada label > span { font-size: 12.5px; color: var(--texto-2); font-weight: 500; }
+.nova-workspace { display: flex; flex-direction: column; gap: 10px; max-width: 560px; }
+.nova-workspace label { display: flex; flex-direction: column; gap: 4px; }
+.nova-workspace label > span { font-size: 12.5px; color: var(--texto-2); font-weight: 500; }
 
 .busca-rapida {
   width: min(620px, calc(100vw - 40px)); background: var(--bg-elev); border: 1px solid var(--borda-forte); border-radius: 16px;
@@ -1026,7 +1029,7 @@ tr:hover .celula .vazio, .prop-valor .vazio { opacity: 1; }
 .tema-erro { font-size: 11.5px; color: var(--t-red); padding: 0 2px; }
 .servidor-mcp { display: flex; align-items: center; gap: 12px; padding: 10px 14px; border-radius: 12px; border: 1px solid var(--b-green); background: var(--c-green); color: var(--t-green); margin-bottom: 16px; }
 .servidor-mcp.falta { border-color: var(--b-red); background: var(--c-red); color: var(--t-red); }
-.servidor-mcp .bancada-nome { color: inherit; }
+.servidor-mcp .workspace-nome { color: inherit; }
 .agentes { display: flex; flex-direction: column; gap: 6px; }
 .agente { border: 1px solid var(--borda); border-radius: 12px; padding: 10px 12px; }
 .agente-linha { display: flex; align-items: center; gap: 8px; }
@@ -1038,7 +1041,7 @@ tr:hover .celula .vazio, .prop-valor .vazio { opacity: 1; }
 .mcp-agente h4 { display: flex; align-items: center; gap: 8px; margin: 18px 0 8px; }
 .mcp-agente h4 .dica-inline { display: inline-flex; align-items: center; gap: 4px; font-weight: 400; }
 .mcp-linha { display: flex; align-items: center; gap: 12px; }
-.mcp-linha .bancada-nome { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mcp-linha .workspace-nome { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .mcp-entrando { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .mcp-entrando .agente-nota { flex: 1 1 100%; margin: 0; }
 .selo-aviso { font-size: 10px; font-weight: 650; text-transform: uppercase; letter-spacing: .06em; color: var(--t-yellow); }
@@ -1210,12 +1213,12 @@ button.id-item.copiar:hover { background: var(--hover); color: var(--acento); }
 button.quando.editada { text-decoration: underline dotted; text-underline-offset: 3px; }
 button.quando.editada:hover { color: var(--acento); }
 
-.inicio-bancada { display: flex; flex-direction: column; gap: 6px; }
-.inicio-bancada > span { font-size: 12.5px; color: var(--texto-2); font-weight: 500; }
-.inicio-bancada label { display: grid; grid-template-columns: auto 1fr; column-gap: 8px; align-items: center; padding: 8px 12px; border: 1px solid var(--borda); border-radius: 10px; cursor: pointer; }
-.inicio-bancada label.ligado { border-color: var(--acento); background: var(--acento-suave); }
-.inicio-bancada input { accent-color: var(--acento); }
-.inicio-bancada small { grid-column: 2; color: var(--texto-3); font-size: 12px; }
+.inicio-workspace { display: flex; flex-direction: column; gap: 6px; }
+.inicio-workspace > span { font-size: 12.5px; color: var(--texto-2); font-weight: 500; }
+.inicio-workspace label { display: grid; grid-template-columns: auto 1fr; column-gap: 8px; align-items: center; padding: 8px 12px; border: 1px solid var(--borda); border-radius: 10px; cursor: pointer; }
+.inicio-workspace label.ligado { border-color: var(--acento); background: var(--acento-suave); }
+.inicio-workspace input { accent-color: var(--acento); }
+.inicio-workspace small { grid-column: 2; color: var(--texto-3); font-size: 12px; }
 
 /* relações e menções */
 .relacoes { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--borda-forte); }
@@ -1396,7 +1399,7 @@ button.mencao:hover { text-decoration: underline; text-underline-offset: 2px; }
 .sobre .marca { width: 56px; height: 56px; margin: 0; }
 .sobre-nome { font-size: 18px; font-weight: 600; color: var(--texto); display: flex; align-items: center; gap: 8px; }
 
-/* "Abrir workspace" nas listas de itens: discreto, aparece no hover da linha (BotaoWorkspace.tsx) */
+/* "Abrir bancada" nas listas de itens: discreto, aparece no hover da linha (BotaoBancada.tsx) */
 .botao-ws {
   display: inline-grid; place-items: center; width: 20px; height: 20px; flex-shrink: 0; border-radius: 5px;
   color: var(--texto-3); cursor: pointer; opacity: 0; transition: opacity .12s;
@@ -1406,11 +1409,11 @@ button.mencao:hover { text-decoration: underline; text-underline-offset: 2px; }
 .arv-no:hover .botao-ws, .br-item:hover .botao-ws, .br-item.foco .botao-ws, .rel-chip:hover .botao-ws { opacity: 1; }
 /* nas ligações (Filhos, Pai...): centrado na linha e longe da borda direita */
 .rel-chip .rel-ws { width: 22px; height: 22px; line-height: 0; }
-/* rótulo de menu que traz um nome (pasta do workspace): sem caixa alta, corta em … */
+/* rótulo de menu que traz um nome (pasta da bancada): sem caixa alta, corta em … */
 .menu-rotulo-nome { text-transform: none; letter-spacing: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* arrastando uma visão na barra lateral: nada de selecionar texto, cursor de mover */
 body.arrastando-visao, body.arrastando-visao * { user-select: none; cursor: grabbing !important; }
-/* espaço em disco do workspace, ao lado do nome dele na barra de status */
+/* espaço em disco da bancada, ao lado do nome dele na barra de status */
 .bs-disco { gap: 5px; margin-left: 4px; }
 /* linha do tempo: eventos automáticos do mesmo instante agrupados (abre ao clicar) */
 .ldt-mais { list-style: none; margin: -4px 0 10px 98px; }
@@ -1419,7 +1422,7 @@ body.arrastando-visao, body.arrastando-visao * { user-select: none; cursor: grab
 .prop-nome.soltar-antes { box-shadow: inset 0 2px 0 var(--acento); }
 .prop-nome.arrastando { opacity: .45; }
 
-/* ícone do workspace (a marca do atelier no da bancada) */
+/* ícone da bancada (a marca do atelier no do workspace) */
 .ws-icone { display: inline-flex; align-items: center; margin-right: 5px; vertical-align: -2px; }
 .ws-cartao-icone .marca { vertical-align: -3px; }
 
@@ -1533,8 +1536,8 @@ body.arrastando-visao, body.arrastando-visao * { user-select: none; cursor: grab
 /* o balanço é o sinal de "trabalhando", não enfeite: fica mesmo com "menos movimento" no sistema (o Windows com os
    efeitos de animação desligados parava o robozinho, só laranja; pedido do Paulo, 13/12) */
 
-/* trocar de bancada: confirmação */
-.modal.confirmar-bancada {
+/* trocar de workspace: confirmação */
+.modal.confirmar-workspace {
   width: min(460px, calc(100vw - 48px));
   height: auto;
   max-height: 88vh;
@@ -1544,11 +1547,11 @@ body.arrastando-visao, body.arrastando-visao * { user-select: none; cursor: grab
   flex-direction: column;
   gap: 8px;
 }
-.modal.confirmar-bancada h3 { margin: 0 0 4px; }
-.modal.confirmar-bancada p { margin: 0; line-height: 1.45; }
-.modal.confirmar-bancada .ca-acoes { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
-/* arquivar workspace: cold storage (Aposentar.tsx) */
-.modal-fundo:has(> .modal.aposentar) { z-index: 90; } /* acima do menu de workspaces, de onde ela é aberta */
+.modal.confirmar-workspace h3 { margin: 0 0 4px; }
+.modal.confirmar-workspace p { margin: 0; line-height: 1.45; }
+.modal.confirmar-workspace .ca-acoes { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+/* arquivar bancada: cold storage (Aposentar.tsx) */
+.modal-fundo:has(> .modal.aposentar) { z-index: 90; } /* acima do menu de bancadas, de onde ela é aberta */
 .modal.aposentar { max-width: 560px; height: auto; max-height: 88vh; overflow-y: auto; }
 .modal.aposentar code { font-size: 12px; }
 .aposentar-aviso { color: var(--t-yellow); margin-bottom: 6px; }
@@ -1580,7 +1583,7 @@ body.arrastando-visao, body.arrastando-visao * { user-select: none; cursor: grab
 .quebrou-acoes { display: flex; gap: 8px; }
 .quebrou.global { position: fixed; inset: 0; justify-content: center; align-items: center; text-align: center; background: var(--bg-fundo); }
 
-/* renomear workspace */
+/* renomear bancada */
 .ws-renomear { flex: 1; min-width: 0; height: 24px; padding: 2px 8px; font-size: 13px; }
 .ws-lapis { opacity: 0; }
 .ws-linha:hover .ws-lapis, .ws-cartao:hover .ws-lapis, .ws-lapis:focus-visible { opacity: 1; }
@@ -1683,7 +1686,7 @@ body.arrastando-visao, body.arrastando-visao * { user-select: none; cursor: grab
 .barra-ed-sep { width: 1px; height: 16px; background: var(--borda-forte); margin: 0 4px; }
 .barra-ed-link { flex: 1 1 220px; font-size: 12.5px; padding: 3px 8px; }
 
-/* confirmação de apagar workspace, na própria linha do seletor */
+/* confirmação de apagar bancada, na própria linha do seletor */
 .ws-confirma { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--texto-2); }
 .ws-confirma .btn { padding: 1px 8px; font-size: 12px; }
 .ws-confirma-sim { background: #c0392b; border-color: #c0392b; color: #fff; }

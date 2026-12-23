@@ -76,7 +76,7 @@ total para agentes via MCP**. Ele nasceu numa conversa de 2026-10-30, no posto d
 - **Idioma:** português (interface, mensagens, docs, commits). Identificadores de código podem ser em inglês.
 - **Vocabulário (desde a 0.2.1):** a entidade central se chama **documento** em tudo o que o usuário lê (tela,
   mensagens, MCP). No código, no banco (tabela `itens`, rota `{ v: "item" }`, `/api/itens`) e na pasta do disco
-  (`<bancada>/itens/`) continua **item**, de propósito: renomear isso não muda nada para o Paulo e quebraria dados.
+  (`<workspace>/itens/`) continua **item**, de propósito: renomear isso não muda nada para o Paulo e quebraria dados.
   As ferramentas do MCP se chamam `*_documento`; os nomes antigos (`ler_item`...) ainda são aceitos.
 - **Máquinas:** o Paulo trabalha no atelier em **três computadores**, no que estiver à mão. Não suponha sistema,
   distribuição, shell, usuário nem caminho: confira. O app tem de funcionar no Linux e no Windows 11. Precisa de git, `gh` autenticado (conta `dunebuddy`), Rust e Bun.
@@ -98,9 +98,56 @@ maiúscula, nem com extensões diferentes (`Diff.tsx` com `diff.ts` quebrou o bu
 A conferência automática roda em `node scripts/conferir-nomes.mjs` e no gancho `.githooks/pre-push` (instalado via
 `bun install` pelo script `prepare`), além do workflow de testes no CI.
 
+### Vocabulário (v0.8.0, issue #138): Workspace fora, Bancada dentro
+
+Na v0.8.0 os dois nomes se inverteram em relação à v0.7.x. **Em tudo o que o Paulo lê** (tela, mensagens, MCP, docs) e no
+código novo vale:
+
+- **Workspace** = o contêiner de fora: a pasta com o banco, o cofre e os documentos (antes "bancada"). Ferramentas MCP
+  `workspaces`, `trocar_workspace`, `criar_workspace`; link `atelier://workspace/<nome>`; variável `ATELIER_WORKSPACE`;
+  novos nascem em `~/atelier/workspaces/`.
+- **Bancada** = a mesa interna de abas de um documento ou do workspace (antes "workspace"). `tela` com `acao: "bancada"`,
+  `fechar_bancada`, `renomear_bancada`.
+- **Pasta de trabalho** = a pasta de arquivos de um documento ou conversa (`insumos/`, `artefatos/`, `rascunho/`). É um
+  terceiro sentido, que **não** é nem workspace nem bancada: no Companion, `tem_workspace`/`listar_workspace` do fio e
+  `temPastaTrabalho`/`EntradaPastaTrabalho` no Kotlin falam disso. Na tela: "Pasta de trabalho" ou "Arquivos".
+- Os nomes antigos continuam **aceitos na entrada** (`ATELIER_BANCADA`, `?bancada=`, `x-atelier-bancada`,
+  `atelier://bancada/<nome>`, a chave `bancada` no `config.toml`, `tela` com `acao: "workspace"` / `"fechar_workspace"` /
+  `"renomear_workspace"`, que seguem como alias da mesa interna) e devem avisar o novo nome; nunca são gerados por padrão.
+- **Exceção, as ferramentas MCP de contêiner:** `bancadas`, `trocar_bancada` e `criar_bancada` **não** são mais executadas nem
+  publicadas no `tools/list`. Chamadas a elas devolvem um erro instrutivo (`isError: true`) que aponta `workspaces` /
+  `trocar_workspace` / `criar_workspace` (contêiner) e `tela` com `acao: "bancada"` (mesa de abas): na troca de significado,
+  executar em silêncio o nome antigo abriria ou criaria a coisa errada. O mesmo vale para `acao: "terminal"` com
+  `bancada: true` (agora `raiz: true`).
+- Texto histórico (`docs/SESSOES.md`, citações do Paulo) não se reescreve: nota curta de vocabulário no topo.
+
+### Vocabulário congelado (o que continua com o nome da v0.7.5)
+
+O que já está no fio entre máquinas, no disco (`config.toml`, `sync_meta`, caminhos `@bancada/...`) e no chaveiro do
+sistema mantém os nomes da v0.7.5: PCs e celulares antigos precisam continuar se entendendo. Neles, "bancada" significa
+**Workspace**. Regras:
+
+- Lista do fio v1 (não renomear): escopo `bancada:<uuid>`, `K_bancada`, `bancada_id`, `bancadas_solicitadas`,
+  `bancadas_autorizadas`, `tem_workspace`, `listar_workspace`, erro `bancada_nao_autorizada`, `companion_hello`, blobs
+  `identidade.bin` e `estado_pareado.bin` (o nome entra como AAD), rótulos `atelier_transporte_wrap_v1`,
+  `atelier_permissao_p256_v1`, `atelier-permissao-v2\0`, e as `SharedPreferences` do Companion (`aparencia`,
+  `plataforma`, `alertas_cursor`). O Librarian valida os prefixos `bancada:`, `cofre:` e `canal:` e não muda.
+- Literal de formato/fio/chaveiro mora só em `contratos_v1.rs` (`rede-protocolo/src/rede/` e `core/src/`); o resto
+  do código usa a constante. Mudar um valor exige migração explícita. No Kotlin do Companion, as chaves JSON ficam em
+  `QuadrosRpc.kt` com comentário de "contrato v1 congelado".
+- Todo campo ou variante serde com `bancada`/`workspace` no nome, nos arquivos de contrato, leva
+  `#[serde(rename = "...")]` explícito, e o valor tem de ser um nome de fio que já existia na v0.7.5 (tabela
+  `NOMES_FIO_V075` em `scripts/conferir-vocabulario.mjs`, gerada com `--gerar-v075` a partir da tag; não vale string
+  qualquer). Campo `#[serde(skip)]` não vai para o fio e fica de fora. `#[cfg(test)]` é ignorado só no bloco dele. No `config.toml` a gravação usa sempre a chave antiga e a leitura aceita as
+  duas (`alias`).
+- `node scripts/conferir-vocabulario.mjs` (pre-push e CI) confere as duas regras; `core/tests/kat_compat_v075.rs`
+  guarda os bytes da v0.7.5 como literais (gerados pela tag v0.7.5, nunca pelo código atual).
+- Workspaces novos nascem em `~/atelier/workspaces/`; os de `~/atelier/bancadas/` ficam onde estão e abrem pelo
+  caminho do `config.toml`. Pasta nova passa por `workspace::proximo_caminho_livre_em`, que confere as duas raízes.
+
 ## Trabalhar de qualquer computador
 
-Nada do que o próximo computador precisa pode ficar só neste. A bancada do atelier é local (a sincronização é a
+Nada do que o próximo computador precisa pode ficar só neste. O workspace do atelier é local (a sincronização é a
 issue #27): serve para abrir o agente e conversar, não para guardar.
 
 - **Ao começar:** `git fetch`, `git status` e `git pull --ff-only` (com mudança local ou branch divergente, pare e

@@ -51,7 +51,8 @@ teste("busca por atalho/tecla acha Atalhos e Captura global", () => {
     const r = buscarConfig(termo);
     const secoes = new Set(r.map((x) => x.secao));
     assert.ok(secoes.has("atalhos"), `'${termo}' deveria achar atalhos`);
-    assert.ok(secoes.has("automacao"), `'${termo}' deveria achar automacao (captura global)`);
+    // a captura global mora em Espaço de trabalho (a seção "automacao" virou legada)
+    assert.ok(secoes.has("espaco"), `'${termo}' deveria achar espaco (captura global)`);
   }
 });
 
@@ -69,10 +70,10 @@ teste("busca por notificação/aviso ignora acento", () => {
   }
 });
 
-teste("busca por token/oauth/mcp acha MCPs dos agentes", () => {
+teste("busca por token/oauth/mcp acha Agentes (MCPs)", () => {
   for (const termo of ["token", "oauth", "mcp"]) {
     const r = buscarConfig(termo);
-    assert.ok(r.some((x) => x.secao === "mcps"), `'${termo}' deveria achar mcps`);
+    assert.ok(r.some((x) => x.secao === "agentes"), `'${termo}' deveria achar agentes`);
   }
 });
 
@@ -83,10 +84,16 @@ teste("busca por orquestrador/juntas/modelo/agente", () => {
   assert.ok(buscarConfig("agente").some((x) => x.secao === "conversa"));
 });
 
-teste("busca por pasta/bancada e telemetria", () => {
-  assert.ok(buscarConfig("pasta").some((x) => x.secao === "bancadas"));
-  assert.ok(buscarConfig("bancada").some((x) => x.secao === "bancadas"));
+teste("busca por pasta/workspace e telemetria", () => {
+  assert.ok(buscarConfig("pasta").some((x) => x.secao === "workspaces"));
+  assert.ok(buscarConfig("workspace").some((x) => x.secao === "workspaces"));
   assert.ok(buscarConfig("telemetria").some((x) => x.secao === "desempenho"));
+});
+
+teste("bancada (mesa interna) acha o painel padrão e o arquivar sozinho, não a lista de workspaces", () => {
+  const r = buscarConfig("bancada");
+  assert.ok(r.some((x) => x.secao === "espaco"));
+  assert.ok(!r.some((x) => x.secao === "workspaces"));
 });
 
 teste("múltiplos termos restringem o resultado (AND)", () => {
@@ -99,11 +106,11 @@ teste("termo inexistente retorna vazio", () => {
   assert.deepEqual(buscarConfig("xyzzy-inexistente-999"), []);
 });
 
-teste("escopo bancada retorna apenas itens de bancada", () => {
-  const r = buscarConfig("tipo", "bancada");
+teste("escopo workspace retorna apenas itens do workspace", () => {
+  const r = buscarConfig("tipo", "workspace");
   assert.ok(r.length > 0);
-  assert.ok(r.every((x) => x.escopo === "bancada"));
-  assert.equal(buscarConfig("telemetria", "bancada").length, 0);
+  assert.ok(r.every((x) => x.escopo === "workspace"));
+  assert.equal(buscarConfig("telemetria", "workspace").length, 0);
 });
 
 console.log(`${passou} testes passaram.`);

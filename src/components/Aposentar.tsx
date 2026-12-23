@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { api, AnaliseAposentar } from "../api";
 import { avisar, falhou } from "../ui";
 
-// Arquivar o workspace de um documento é aposentar a pasta dele (cold storage): compactar em <bancada>/aposentados/
+// Arquivar a bancada de um documento é aposentar a pasta dele (cold storage): compactar em <workspace>/aposentados/
 // e tirar de itens/. Antes, mostra quanto ela ocupa e os arquivos grandes (> 5 MB), para o Paulo decidir quais
 // mantém (entram no zip) e quais vão para a Lixeira. Sem pasta, arquiva direto.
 
@@ -14,10 +14,10 @@ export const tamanho = (b: number) => {
   return `${Math.max(1, Math.round(b / 1024))} KB`;
 };
 
-export function AposentarWorkspace({ id, titulo, aoArquivar, aoFechar }: {
+export function AposentarBancada({ id, titulo, aoArquivar, aoFechar }: {
   id: number;
   titulo: string;
-  /** arquivar o workspace (a pasta já foi aposentada, ou não havia pasta) */
+  /** arquivar a bancada (a pasta já foi aposentada, ou não havia pasta) */
   aoArquivar: () => void;
   aoFechar: () => void;
 }) {
@@ -58,11 +58,11 @@ export function AposentarWorkspace({ id, titulo, aoArquivar, aoFechar }: {
 
   return (
     <div className="modal-fundo" onMouseDown={(e) => e.target === e.currentTarget && !indo && aoFechar()}>
-      <div className="modal confirmar-bancada aposentar" role="dialog" aria-label="Arquivar workspace">
+      <div className="modal confirmar-workspace aposentar" role="dialog" aria-label="Arquivar bancada">
         <h3>Arquivar “{titulo}”</h3>
         <p>
           A pasta do documento ({a.arquivos} arquivo{a.arquivos === 1 ? "" : "s"}, <strong>{tamanho(a.bytes ?? 0)}</strong>) vai ser
-          compactada em <code>aposentados/</code> e sai de <code>itens/</code>. Reabrir o workspace traz ela de volta.
+          compactada em <code>aposentados/</code> e sai de <code>itens/</code>. Reabrir a bancada traz ela de volta.
         </p>
         {grandes.length > 0 && (
           <>

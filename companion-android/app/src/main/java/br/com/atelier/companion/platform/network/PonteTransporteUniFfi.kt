@@ -122,7 +122,7 @@ class PonteTransporteUniFfi(
             .flowOn(io)
 
     override suspend fun baixarCargaP0(
-        bancadaId: String,
+        workspaceId: String,
         caminho: String,
         aoProgredir: (Float) -> Unit,
     ): Boolean = false // sem descritor não há o que baixar; veja baixarTransferenciaP0

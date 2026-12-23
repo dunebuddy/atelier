@@ -277,7 +277,7 @@ function SecaoListaAgentes() {
                             )}
                           </div>
                           <span className="cfg-ag-con-det">
-                            Permite buscar, ler, criar e anotar documentos na bancada aberta.
+                            Permite buscar, ler, criar e anotar documentos no workspace aberto.
                           </span>
                         </div>
                         <div className="cfg-ag-con-acoes">

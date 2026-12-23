@@ -69,9 +69,9 @@ function normalizarBarras(c: string): string {
   return c.replaceAll("\\", "/");
 }
 
-function caminhoRelativoNaBancada(raizBancada: string | null, caminhoAbs: string): string | null {
-  if (!raizBancada) return null;
-  const r = normalizarBarras(raizBancada).replace(/\/+$/, "");
+function caminhoRelativoNoWorkspace(raizWorkspace: string | null, caminhoAbs: string): string | null {
+  if (!raizWorkspace) return null;
+  const r = normalizarBarras(raizWorkspace).replace(/\/+$/, "");
   const c = normalizarBarras(caminhoAbs);
   if (c.length <= r.length + 1) return null;
   if (c.toLowerCase().startsWith(`${r.toLowerCase()}/`)) {
@@ -93,16 +93,16 @@ function entradaCombinaEvento(e: Entrada, d: EventoRedeTela): boolean {
 function eventoSobPastaAberta(
   d: EventoRedeTela,
   pastaAtual: string | null | undefined,
-  raizBancada: string | null | undefined,
+  raizWorkspace: string | null | undefined,
 ): boolean {
   if (!d.caminho_relativo || !pastaAtual) return false;
   const relArq = normalizarBarras(d.caminho_relativo).replace(/^\/+/, "").toLowerCase();
-  const dirRel = caminhoRelativoNaBancada(raizBancada ?? null, pastaAtual);
+  const dirRel = caminhoRelativoNoWorkspace(raizWorkspace ?? null, pastaAtual);
   if (dirRel !== null) {
     const pref = dirRel.replace(/^\/+|\/+$/g, "").toLowerCase();
     return pref === "" || relArq.startsWith(`${pref}/`);
   }
-  // Fallback quando `raizBancada` ainda não foi populada: compara pela pasta pai do arquivo
+  // Fallback quando `raizWorkspace` ainda não foi populada: compara pela pasta pai do arquivo
   const dirNorm = normalizarBarras(pastaAtual).replace(/\/+$/, "").toLowerCase();
   const idxBarra = relArq.lastIndexOf("/");
   if (idxBarra <= 0) return false;
@@ -116,15 +116,15 @@ function useEventosCargaEntradas(
   setEntradas: React.Dispatch<React.SetStateAction<Entrada[]>> | React.Dispatch<React.SetStateAction<Entrada[] | null>>,
   recarregar: () => void,
   pastaAtual: string | null | undefined,
-  raizBancada?: string | null,
+  raizWorkspace?: string | null,
   aoPronto?: (d: EventoRedeTela) => void,
 ) {
   const entradasRef = useRef<Entrada[] | null>(entradas);
   entradasRef.current = entradas;
   const pastaRef = useRef(pastaAtual);
   pastaRef.current = pastaAtual;
-  const raizRef = useRef(raizBancada);
-  raizRef.current = raizBancada;
+  const raizRef = useRef(raizWorkspace);
+  raizRef.current = raizWorkspace;
 
   useEffect(() => {
     const DEBOUNCE_PRONTO_MS = 350;
@@ -374,13 +374,13 @@ function PainelHidratacao({
 /** Garante hidratação P0 antes de montar telas especializadas (Checklist, Mapa, Canvas) quando o arquivo ainda é remoto. */
 function PortaoHidratacao({
   caminho,
-  raizBancada,
+  raizWorkspace,
   entradaInicial,
   aoVoltar,
   children,
 }: {
   caminho: string;
-  raizBancada: string | null;
+  raizWorkspace: string | null;
   entradaInicial?: Entrada | null;
   aoVoltar: () => void;
   children: React.ReactNode;
@@ -392,7 +392,7 @@ function PortaoHidratacao({
   const verificar = useCallback(async () => {
     setTentando(true);
     try {
-      const rel = caminhoRelativoNaBancada(raizBancada, caminho);
+      const rel = caminhoRelativoNoWorkspace(raizWorkspace, caminho);
       if (rel) {
         const resH = await api.syncHidratar(rel, undefined, 250);
         if (!resH.local) {
@@ -419,7 +419,7 @@ function PortaoHidratacao({
     } finally {
       setTentando(false);
     }
-  }, [caminho, raizBancada]);
+  }, [caminho, raizWorkspace]);
 
   useEffect(() => {
     if (!pronto) {
@@ -539,21 +539,21 @@ export function RamoPasta({ raiz, dir, nivel, recarga, titulo, abertasAntes, esc
   raiz: string; dir: string; nivel: number; recarga: number; titulo?: string; abertasAntes?: string[]; esconder?: string[]; vazio?: React.ReactNode;
 }) {
   const [entradas, setEntradas] = useState<Entrada[] | null>(null);
-  const [raizBancada, setRaizBancada] = useState<string | null>(null);
+  const [raizWorkspace, setRaizWorkspace] = useState<string | null>(null);
   const [abertas, setAbertas] = useState<Set<string>>(new Set());
   const primeira = useRef(true);
   const carregarRamo = useCallback(() => {
     api.explorar(dir).then((r) => {
       const l = r.entradas.filter((e) => !esconder?.includes(e.nome));
       setEntradas(l);
-      if (r.raiz_bancada) setRaizBancada(r.raiz_bancada);
+      if (r.raiz_bancada) setRaizWorkspace(r.raiz_bancada);
       // na primeira leitura, as pastas pedidas já abrem (pelo nome: o caminho volta normalizado do servidor)
       if (primeira.current && abertasAntes?.length) setAbertas(new Set(l.filter((e) => e.pasta && abertasAntes.includes(e.nome)).map((e) => e.caminho)));
       primeira.current = false;
     }).catch(() => setEntradas([]));
   }, [dir]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { carregarRamo(); }, [carregarRamo, recarga]);
-  useEventosCargaEntradas(entradas, setEntradas, carregarRamo, dir, raizBancada);
+  useEventosCargaEntradas(entradas, setEntradas, carregarRamo, dir, raizWorkspace);
   if (!entradas) return null;
   if (!entradas.length && nivel === 0) return <>{vazio ?? <div className="vazio-grande">Pasta vazia.</div>}</>;
   const alternar = (c: string) => setAbertas((s) => { const n = new Set(s); if (n.has(c)) n.delete(c); else n.add(c); return n; });
@@ -594,7 +594,7 @@ export function Explorador({ raiz, arquivo, titulo }: { raiz: string; arquivo?: 
     () => ({ raiz, titulo, dir: arquivo ? pai(arquivo) : raiz, arquivo: arquivo ?? null }),
   );
   const [entradas, setEntradas] = useState<Entrada[]>([]);
-  const [raizBancada, setRaizBancada] = useState<string | null>(null);
+  const [raizWorkspace, setRaizWorkspace] = useState<string | null>(null);
   const [modoLista, setModoLista] = useState<"lista" | "grade">("lista");
   const [chaveMiniatura, setChaveMiniatura] = useState(0);
   // checklist aberto como texto (o JSON cru), em vez da tela de checklist
@@ -606,7 +606,7 @@ export function Explorador({ raiz, arquivo, titulo }: { raiz: string; arquivo?: 
     if (!dir) return;
     api.explorar(dir).then((r) => {
       setEntradas(r.entradas);
-      if (r.raiz_bancada) setRaizBancada(r.raiz_bancada);
+      if (r.raiz_bancada) setRaizWorkspace(r.raiz_bancada);
     }).catch((e) => { setEntradas([]); falhou(e); });
   }, [dir]);
 
@@ -617,14 +617,14 @@ export function Explorador({ raiz, arquivo, titulo }: { raiz: string; arquivo?: 
     if (dir) {
       api.explorar(dir).then((r) => {
         setEntradas(r.entradas);
-        if (r.raiz_bancada) setRaizBancada(r.raiz_bancada);
+        if (r.raiz_bancada) setRaizWorkspace(r.raiz_bancada);
       }).catch(() => setEntradas([]));
     }
   }, [dir]);
   const aoArquivoPronto = useCallback(() => {
     setChaveMiniatura((k) => k + 1);
   }, []);
-  useEventosCargaEntradas(entradas, setEntradas, reler, dir, raizBancada, aoArquivoPronto);
+  useEventosCargaEntradas(entradas, setEntradas, reler, dir, raizWorkspace, aoArquivoPronto);
   useEffect(() => {
     if (!listando) return;
     const t = window.setInterval(reler, 5000);
@@ -745,7 +745,7 @@ export function Explorador({ raiz, arquivo, titulo }: { raiz: string; arquivo?: 
         <PortaoHidratacao
           key={`p:${estado.arquivo}`}
           caminho={estado.arquivo}
-          raizBancada={raizBancada}
+          raizWorkspace={raizWorkspace}
           entradaInicial={entradaDoArquivo}
           aoVoltar={() => setEstado({ ...estado, arquivo: null })}
         >
@@ -756,7 +756,7 @@ export function Explorador({ raiz, arquivo, titulo }: { raiz: string; arquivo?: 
         <PortaoHidratacao
           key={`p:${estado.arquivo}`}
           caminho={estado.arquivo}
-          raizBancada={raizBancada}
+          raizWorkspace={raizWorkspace}
           entradaInicial={entradaDoArquivo}
           aoVoltar={() => setEstado({ ...estado, arquivo: null })}
         >
@@ -769,7 +769,7 @@ export function Explorador({ raiz, arquivo, titulo }: { raiz: string; arquivo?: 
         <PortaoHidratacao
           key={`p:${estado.arquivo}`}
           caminho={estado.arquivo}
-          raizBancada={raizBancada}
+          raizWorkspace={raizWorkspace}
           entradaInicial={entradaDoArquivo}
           aoVoltar={() => setEstado({ ...estado, arquivo: null })}
         >
@@ -785,7 +785,7 @@ export function Explorador({ raiz, arquivo, titulo }: { raiz: string; arquivo?: 
         <Previa
           key={estado.arquivo}
           caminho={estado.arquivo}
-          raizBancada={raizBancada}
+          raizWorkspace={raizWorkspace}
           entradaInicial={entradaDoArquivo}
           aoVoltar={() => setEstado({ ...estado, arquivo: null })}
           aoVerChecklist={ehChecklist(estado.arquivo) ? () => setComoTexto(false) : undefined}
@@ -935,14 +935,14 @@ function TelaCanvas({ caminho, aoVoltar, aoVerTexto, aoConverter }: {
 
 function Previa({
   caminho,
-  raizBancada,
+  raizWorkspace,
   entradaInicial,
   aoVoltar,
   aoVerChecklist,
   aoVerMapa,
 }: {
   caminho: string;
-  raizBancada?: string | null;
+  raizWorkspace?: string | null;
   entradaInicial?: Entrada | null;
   aoVoltar: () => void;
   aoVerChecklist?: () => void;
@@ -1003,7 +1003,7 @@ function Previa({
 
     if (remotoInicialRef.current) {
       remotoInicialRef.current = false;
-      const rel = caminhoRelativoNaBancada(raizBancada ?? null, caminho);
+      const rel = caminhoRelativoNoWorkspace(raizWorkspace ?? null, caminho);
       if (rel) {
         const resH = await api.syncHidratar(rel, undefined, 250);
         if (n !== leitura.current) return;
@@ -1078,7 +1078,7 @@ function Previa({
     if (novo != null) { mudarTexto(novo); mudarEditado(null); }
     setVersao((v) => v + 1);
     setMudouFora(false);
-  }, [caminho, raizBancada, temPendencia, mudarTexto, mudarEditado, mudarUtf8]);
+  }, [caminho, raizWorkspace, temPendencia, mudarTexto, mudarEditado, mudarUtf8]);
 
   const tentarHidratarNovamente = useCallback(async () => {
     setTentandoHidratar(true);
@@ -1318,7 +1318,7 @@ function Previa({
   const ext = caminho.split(".").pop()?.toLowerCase();
 
   return (
-    // data-pendente: o painel não põe esta janela para dormir (workspace escondido) com mudança não salva
+    // data-pendente: o painel não põe esta janela para dormir (bancada escondida) com mudança não salva
     <div className="ex-previa" data-pendente={pendente ? "1" : undefined}>
       <div className="ex-barra">
         <button

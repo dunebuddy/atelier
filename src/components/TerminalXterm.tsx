@@ -5,7 +5,7 @@ import "@xterm/xterm/css/xterm.css";
 import { BASE } from "../api";
 import { bate, doPainel } from "../atalhos";
 import { atender, estadoDaSessao, marcarAgente, sessaoEmFoco } from "../agentes";
-import { BANCADA_DA_JANELA } from "../janela";
+import { WORKSPACE_DA_JANELA } from "../janela";
 import { usarLarguras } from "../larguras";
 import { colarEspecial, imagemEscondida } from "../colar";
 import { fonteEmbutidaPronta, lerFonteTerminal, pilhaDeFontes } from "../fonteTerminal";
@@ -99,7 +99,7 @@ export function TerminalXterm({ aba, visivel }: { aba: Aba; visivel: boolean; ao
     if (aba.mcp !== undefined) q.set("mcp", aba.mcp);
     if (aba.login) q.set("login", "1");
     q.set("sessao", String(aba.id));
-    if (BANCADA_DA_JANELA) q.set("bancada", BANCADA_DA_JANELA);
+    if (WORKSPACE_DA_JANELA) q.set("workspace", WORKSPACE_DA_JANELA);
     const ws = new WebSocket(`${WS}/terminal?${q}`);
     ws.binaryType = "arraybuffer";
     // o then mantém a ordem dos pedaços (todos esperam a mesma promessa)
@@ -110,7 +110,7 @@ export function TerminalXterm({ aba, visivel }: { aba: Aba; visivel: boolean; ao
     // Ctrl+V: false deixa o navegador colar sozinho (o xterm recebe o "paste", com bracketed paste); antes o atalho
     // também lia a área de transferência e mandava, e colava duas vezes. Ctrl+C copia quando há seleção (senão manda
     // o Ctrl+C para o programa)
-    // o sino do terminal (vários agentes tocam quando esperam você) acende o workspace; digitar responde
+    // o sino do terminal (vários agentes tocam quando esperam você) acende a bancada; digitar responde
     // (com o cursor neste terminal você já está vendo: não entra na fila da barra de status)
     // colar imagem: com só imagem na área de transferência o navegador não tem texto para colar e nada chegava ao
     // programa. Manda a tecla com que o Claude Code lê a imagem da área de transferência: Alt+V no Windows (lá o

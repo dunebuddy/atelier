@@ -87,7 +87,7 @@ export function Fio({ canal, membros, foco, verAgente }: { canal: Canal; membros
           {haMais && <button className="btn ch-antes" onClick={() => { verAnteriores().catch(falhou); }}>Ver as anteriores</button>}
           {!mensagens && <p className="ch-vazio">{ligado ? "Carregando…" : "Sem ligação com o atelier."}</p>}
           {mensagens && !mensagens.some((m) => m.tipo === "fala") && !canal.encerrado && (
-            <p className="ch-vazio">{membros.length ? "Ninguém escreveu aqui ainda. Chame alguém com @." : canal.especie === "geral" ? "Nenhum agente nesta bancada ainda. Abra uma conversa e chame por aqui." : "Este canal está vazio. Convide alguém para chamar."}</p>
+            <p className="ch-vazio">{membros.length ? "Ninguém escreveu aqui ainda. Chame alguém com @." : canal.especie === "geral" ? "Nenhum agente neste workspace ainda. Abra uma conversa e chame por aqui." : "Este canal está vazio. Convide alguém para chamar."}</p>
           )}
           {vistas.map((m, k) => {
             const dia = new Date(m.hora);

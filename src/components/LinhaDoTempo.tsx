@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { BotaoWorkspace } from "./BotaoWorkspace";
+import { BotaoBancada } from "./BotaoBancada";
 import { ArrowRight, Copy, CornerDownLeft, FileText, FolderOpen, Inbox, Save, X } from "lucide-react";
 import { api, Esquema, Evento, FiltroVisao, Opcao, opcoesDe } from "../api";
 import { avisar, falhou, Rota } from "../ui";
@@ -143,7 +143,7 @@ function Relatorio({ texto, nome, aoFechar }: { texto: string; nome: string; aoF
               }
             }}
           >
-            <Save size={14} /> Salvar na bancada (relatorios/)
+            <Save size={14} /> Salvar no workspace (relatorios/)
           </button>
         </div>
       </div>
@@ -215,7 +215,7 @@ function EventoLinha({ esquema, e, ir }: { esquema: Esquema; e: Evento; ir: (r: 
             <span className="id-item">#{e.codigo}</span>
             <span className="ldt-titulo">{e.titulo || "Sem título"}</span>
           </button>
-          <BotaoWorkspace esquema={esquema} item={{ id: e.item_id, titulo: e.titulo, tipo_id: e.tipo_id }} />
+          <BotaoBancada esquema={esquema} item={{ id: e.item_id, titulo: e.titulo, tipo_id: e.tipo_id }} />
         </div>
         <O_que esquema={esquema} e={e} ir={ir} />
       </div>

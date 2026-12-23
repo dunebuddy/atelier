@@ -17,7 +17,7 @@ export function registrarConversasDaAba(abaId: string, ids: number[]) {
   conversasPorAba.set(abaId, ids);
 }
 
-/** Avisa o núcleo que o usuário fechou explicitamente uma aba de conversa (ou o workspace dela). */
+/** Avisa o núcleo que o usuário fechou explicitamente uma aba de conversa (ou a bancada dela). */
 export function notificarAbaConversaFechada(abaId: string, conversaId?: number) {
   const ids = new Set<number>(conversasPorAba.get(abaId) ?? []);
   conversasPorAba.delete(abaId);

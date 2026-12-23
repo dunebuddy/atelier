@@ -7,7 +7,7 @@ import br.com.atelier.companion.model.CartaoPergunta
 import br.com.atelier.companion.model.CartaoPermissao
 import br.com.atelier.companion.model.ConversaResumo
 import br.com.atelier.companion.model.DiffUnificado
-import br.com.atelier.companion.model.EntradaWorkspace
+import br.com.atelier.companion.model.EntradaPastaTrabalho
 import br.com.atelier.companion.model.EstadoConexao
 import br.com.atelier.companion.model.EventoConversa
 import br.com.atelier.companion.model.ItemFila
@@ -56,7 +56,7 @@ data class ErroRpc(
 class RpcCompanionRepository(
     private val ponte: PonteTransporte,
     private val escopo: CoroutineScope,
-    bancadaId: String,
+    workspaceId: String,
     private val deviceId: String,
     private val appVersao: String = "0.1.0",
     temaInicial: Tema = Tema.ESCURO,
@@ -122,10 +122,10 @@ class RpcCompanionRepository(
     override val carregandoConversas: StateFlow<Boolean> = _carregandoConversas
 
     /**
-     * Vazio até o `companion_hello_resp`: o QR de pareamento não traz a bancada, então ela é
-     * descoberta pelas `bancadas_autorizadas` do mandatário (a primeira visível).
+     * Vazio até o `companion_hello_resp`: o QR de pareamento não traz o workspace, então ele é
+     * descoberto pelas `bancadas_autorizadas` (nome de fio v1) do mandatário (a primeira visível).
      */
-    @Volatile private var bancadaId: String = bancadaId
+    @Volatile private var workspaceId: String = workspaceId
 
     private val geracoesPorConversa = ConcurrentHashMap<String, Long>()
     private val pendenciasPorEventoId = LinkedHashMap<String, PendenciaAtencao>()
@@ -185,7 +185,7 @@ class RpcCompanionRepository(
             QuadroRpc.CompanionHello(
                 appVersao = appVersao,
                 deviceId = deviceId,
-                bancadasSolicitadas = listOfNotNull(bancadaId.ifEmpty { null }),
+                workspacesSolicitados = listOfNotNull(workspaceId.ifEmpty { null }),
                 ultimoCursorAtencao = _cursorAtencao.value,
             )
         )
@@ -198,15 +198,15 @@ class RpcCompanionRepository(
             return false
         }
 
-        if (bancadaId.isEmpty()) {
-            val descoberta = respHello.bancadasAutorizadas.firstOrNull()
+        if (workspaceId.isEmpty()) {
+            val descoberta = respHello.workspacesAutorizados.firstOrNull()
             if (descoberta == null) {
                 _ultimoErroRpc.value =
-                    ErroRpc("sem_bancada", "o PC não liberou nenhuma bancada para este celular")
+                    ErroRpc("sem_workspace", "o PC não liberou nenhum workspace para este celular")
                 conexao.update { it?.copy(reconectando = false) }
                 return false
             }
-            bancadaId = descoberta
+            workspaceId = descoberta
         }
 
         Tema.nativoPorSlug(respHello.temaAtivo)?.let { temaDesktop.value = it }
@@ -227,7 +227,7 @@ class RpcCompanionRepository(
             )
 
         // Somente operações idempotentes após conectar/reconectar:
-        enviar(QuadroRpc.SinalAtencaoAssinar(bancadaId, _cursorAtencao.value))
+        enviar(QuadroRpc.SinalAtencaoAssinar(workspaceId, _cursorAtencao.value))
         atualizarConversas()
         _conversaAtiva.value?.let { ativa ->
             if (assinadaId != ativa) assinarConversa(ativa)
@@ -241,7 +241,7 @@ class RpcCompanionRepository(
     suspend fun assinarConversa(conversaUuid: String) {
         val anterior = assinadaId
         if (anterior != null && anterior != conversaUuid) {
-            enviar(QuadroRpc.ConversaDesassinar(bancadaId, anterior))
+            enviar(QuadroRpc.ConversaDesassinar(workspaceId, anterior))
         }
         _conversaAtiva.value = conversaUuid
         assinadaId = conversaUuid
@@ -250,7 +250,7 @@ class RpcCompanionRepository(
             synchronized(brutosPorConversa) { brutosPorConversa[conversaUuid]?.lastEntry()?.key }
                 ?.toLong()
                 ?: eventos.value.filter { it.conversa == conversaUuid }.maxOfOrNull { it.evento }
-        enviar(QuadroRpc.ConversaAssinar(bancadaId, conversaUuid, ultimoEvento = ultimoId))
+        enviar(QuadroRpc.ConversaAssinar(workspaceId, conversaUuid, ultimoEvento = ultimoId))
     }
 
     suspend fun atualizarConversas(): List<ConversaResumo> {
@@ -267,7 +267,7 @@ class RpcCompanionRepository(
         val resp =
             requisitar<QuadroRpc.ConversaListarResp>(
                 reqId,
-                QuadroRpc.ConversaListarReq(reqId, bancadaId),
+                QuadroRpc.ConversaListarReq(reqId, workspaceId),
                 mutante = false,
             ) ?: return conversas.value
         if (!resp.ok) {
@@ -301,7 +301,7 @@ class RpcCompanionRepository(
         val resp =
             requisitar<QuadroRpc.ConversaPlanoResp>(
                 reqId,
-                QuadroRpc.ConversaPlanoReq(reqId, bancadaId, conversaUuid),
+                QuadroRpc.ConversaPlanoReq(reqId, workspaceId, conversaUuid),
                 mutante = false,
             ) ?: return
         if (resp.ok) {
@@ -315,7 +315,7 @@ class RpcCompanionRepository(
         val resp =
             requisitar<QuadroRpc.SwarmCanaisListarResp>(
                 reqId,
-                QuadroRpc.SwarmCanaisListarReq(reqId, bancadaId),
+                QuadroRpc.SwarmCanaisListarReq(reqId, workspaceId),
                 mutante = false,
             ) ?: return
         if (resp.ok) {
@@ -328,7 +328,7 @@ class RpcCompanionRepository(
         val resp =
             requisitar<QuadroRpc.SwarmCanalLerResp>(
                 reqId,
-                QuadroRpc.SwarmCanalLerReq(reqId, bancadaId, canalId, aposSeq),
+                QuadroRpc.SwarmCanalLerReq(reqId, workspaceId, canalId, aposSeq),
                 mutante = false,
             ) ?: return
         if (resp.ok) {
@@ -387,7 +387,7 @@ class RpcCompanionRepository(
             val resp =
                 requisitar<QuadroRpc.ConversaHistoricoResp>(
                     reqId,
-                    QuadroRpc.ConversaHistoricoReq(reqId, bancadaId, conversa, antesDe, LIMITE_PAGINA),
+                    QuadroRpc.ConversaHistoricoReq(reqId, workspaceId, conversa, antesDe, LIMITE_PAGINA),
                     mutante = false,
                 )
             if (resp == null) {
@@ -621,14 +621,14 @@ class RpcCompanionRepository(
         }
     }
 
-    override suspend fun listarPasta(caminho: String): List<EntradaWorkspace> {
+    override suspend fun listarPasta(caminho: String): List<EntradaPastaTrabalho> {
         if (caminho.isNotEmpty() && !caminhoRelativoSeguro(caminho)) return emptyList()
-        val conversaId = conversaAtualParaWorkspace() ?: return emptyList()
+        val conversaId = conversaAtualParaPastaTrabalho() ?: return emptyList()
         val reqId = gerarUuid()
         val resp =
             requisitar<QuadroRpc.ConversaExplorarResp>(
                 reqId,
-                QuadroRpc.ConversaExplorarReq(reqId, bancadaId, conversaId, caminho),
+                QuadroRpc.ConversaExplorarReq(reqId, workspaceId, conversaId, caminho),
                 mutante = false,
             ) ?: return emptyList()
         if (!resp.ok) return emptyList()
@@ -638,16 +638,16 @@ class RpcCompanionRepository(
         return resp.entradas.map { it.paraModelo() }
     }
 
-    override suspend fun abrirArquivo(caminho: String): EntradaWorkspace? {
+    override suspend fun abrirArquivo(caminho: String): EntradaPastaTrabalho? {
         if (!caminhoRelativoSeguro(caminho)) return null
-        val conversaId = conversaAtualParaWorkspace() ?: return null
+        val conversaId = conversaAtualParaPastaTrabalho() ?: return null
         val reqId = gerarUuid()
         val resp =
             requisitar<QuadroRpc.ConversaArquivoAbrirResp>(
                 reqId,
                 QuadroRpc.ConversaArquivoAbrirReq(
                     reqId,
-                    bancadaId,
+                    workspaceId,
                     conversaId,
                     caminho,
                     incluirDiff = true,
@@ -660,7 +660,7 @@ class RpcCompanionRepository(
             resp.dadosB64?.let { b64 ->
                 runCatching { Base64.getDecoder().decode(b64).toList() }.getOrNull()
             }
-        return EntradaWorkspace(
+        return EntradaPastaTrabalho(
             caminho = resp.caminhoRelativo,
             pasta = false,
             tamanho = resp.tamanho,
@@ -693,7 +693,7 @@ class RpcCompanionRepository(
                     val descritor = descritorP0(caminho)
                     val concluido =
                         if (descritor != null) ponte.baixarTransferenciaP0(caminho, descritor, aoProgredir)
-                        else ponte.baixarCargaP0(bancadaId, caminho, aoProgredir)
+                        else ponte.baixarCargaP0(workspaceId, caminho, aoProgredir)
                     if (concluido) {
                         transferencia.update { atual ->
                             if (atual == null || atual.cancelada) atual else atual.copy(progresso = 1f)
@@ -709,14 +709,14 @@ class RpcCompanionRepository(
 
     /** Pede ao PC o descritor P0 do arquivo (`conversa_arquivo_abrir_resp`) em JSON para a ponte. */
     private suspend fun descritorP0(caminho: String): String? {
-        val conversaId = conversaAtualParaWorkspace() ?: return null
+        val conversaId = conversaAtualParaPastaTrabalho() ?: return null
         val reqId = gerarUuid()
         val resp =
             requisitar<QuadroRpc.ConversaArquivoAbrirResp>(
                 reqId,
                 QuadroRpc.ConversaArquivoAbrirReq(
                     reqId,
-                    bancadaId,
+                    workspaceId,
                     conversaId,
                     caminho,
                     incluirDiff = false,
@@ -751,7 +751,7 @@ class RpcCompanionRepository(
         val resp =
             requisitar<QuadroRpc.SwarmCanalResponderResp>(
                 reqId,
-                QuadroRpc.SwarmCanalResponderReq(reqId, bancadaId, canal, texto.trim()),
+                QuadroRpc.SwarmCanalResponderReq(reqId, workspaceId, canal, texto.trim()),
                 mutante = true,
             ) ?: return
         if (resp.ok) {
@@ -775,7 +775,7 @@ class RpcCompanionRepository(
         val quadro =
             QuadroRpc.ConversaCmd(
                 requestUuid = requestUuid,
-                bancadaId = bancadaId,
+                workspaceId = workspaceId,
                 conversaUuid = conversaUuid,
                 geracaoEsperada = geracao,
                 acao = acao,
@@ -821,7 +821,7 @@ class RpcCompanionRepository(
         if (resp.novaGeracao == null || resp.novoMandatarioDeviceId == null) {
             atualizarConversas()
         }
-        enviar(QuadroRpc.ConversaAssinar(bancadaId, conversaUuid, ultimoEvento = null))
+        enviar(QuadroRpc.ConversaAssinar(workspaceId, conversaUuid, ultimoEvento = null))
     }
 
     private suspend inline fun <reified T : QuadroRpc> requisitar(
@@ -886,7 +886,7 @@ class RpcCompanionRepository(
         when (quadro.op) {
             OpStreaming.ATRASOU -> {
                 // O servidor sinalizou lag no canal: solicita snapshot completo novamente.
-                enviar(QuadroRpc.ConversaAssinar(bancadaId, conversa, ultimoEvento = null))
+                enviar(QuadroRpc.ConversaAssinar(workspaceId, conversa, ultimoEvento = null))
             }
             OpStreaming.TUDO -> aplicarSnapshot(conversa, quadro.eventoJson)
             OpStreaming.DELTA -> aplicarDelta(conversa, quadro.eventoJson)
@@ -1067,7 +1067,7 @@ class RpcCompanionRepository(
     }
 
     private suspend fun processarSinalAtencao(quadro: QuadroRpc.SinalAtencao) {
-        if (quadro.bancadaId != bancadaId) return
+        if (quadro.workspaceId != workspaceId) return
         val duplicado =
             quadro.cursor <= _cursorAtencao.value && quadro.eventoId in eventosAtencaoProcessados
         if (duplicado) return
@@ -1098,7 +1098,7 @@ class RpcCompanionRepository(
         if (quadro.cursor > _cursorAtencao.value) {
             _cursorAtencao.value = quadro.cursor
         }
-        enviar(QuadroRpc.SinalAtencaoAck(bancadaId, _cursorAtencao.value))
+        enviar(QuadroRpc.SinalAtencaoAck(workspaceId, _cursorAtencao.value))
     }
 
     private fun hidratarCartaoDeSinal(quadro: QuadroRpc.SinalAtencao) {
@@ -1188,7 +1188,7 @@ class RpcCompanionRepository(
         )
     }
 
-    private fun conversaAtualParaWorkspace(): String? =
+    private fun conversaAtualParaPastaTrabalho(): String? =
         _conversaAtiva.value ?: conversas.value.firstOrNull()?.id
 
     companion object {

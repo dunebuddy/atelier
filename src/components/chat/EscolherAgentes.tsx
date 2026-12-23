@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Selo } from "../conversa/agentes";
-import { Bancada } from "./Bancada";
+import { Workspace } from "./Workspace";
 import { SituacaoDoAgente } from "./SituacaoDoAgente";
 import { useNomes } from "./estado";
 import { procurar } from "./nomes";
@@ -8,7 +8,7 @@ import { chamavel, conectado, type Agente } from "./tipos";
 
 const MAXIMO = 50;
 
-/** Os agentes para marcar, separados por bancada: os conectados; as conversas fechadas aparecem quando se digita. */
+/** Os agentes para marcar, separados por workspace: os conectados; as conversas fechadas aparecem quando se digita. */
 export function EscolherAgentes({ agentes, marcados, mudar }: { agentes: Agente[]; marcados: string[]; mudar: (ids: string[]) => void }) {
   const nomes = useNomes();
   const [busca, setBusca] = useState("");
@@ -25,7 +25,7 @@ export function EscolherAgentes({ agentes, marcados, mudar }: { agentes: Agente[
           const daqui = lista.filter((a) => a.bancada.caminho === b);
           return (
             <fieldset key={b}>
-              <legend><Bancada de={daqui[0].id} /></legend>
+              <legend><Workspace de={daqui[0].id} /></legend>
               {daqui.map((a) => (
                 <label key={a.id}>
                   <input type="checkbox" checked={marcados.includes(a.id)} onChange={(e) => mudar(e.target.checked ? [...marcados, a.id] : marcados.filter((x) => x !== a.id))} />
@@ -35,7 +35,7 @@ export function EscolherAgentes({ agentes, marcados, mudar }: { agentes: Agente[
             </fieldset>
           );
         })}
-        {!lista.length && <p className="ch-nada">{busca.trim() ? "Nenhum agente com esse nome." : podem.length ? "Nenhum agente conectado. Digite para achar uma conversa fechada." : "Nenhum agente nesta bancada. Abra uma conversa primeiro."}</p>}
+        {!lista.length && <p className="ch-nada">{busca.trim() ? "Nenhum agente com esse nome." : podem.length ? "Nenhum agente conectado. Digite para achar uma conversa fechada." : "Nenhum agente neste workspace. Abra uma conversa primeiro."}</p>}
         {achados.length > MAXIMO && <p className="ch-nada">E mais {achados.length - MAXIMO}. Digite mais do nome para achar.</p>}
       </div>
     </>

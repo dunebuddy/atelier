@@ -1,5 +1,7 @@
 # Contexto — de onde veio o atelier
 
+> **Vocabulário (v0.8.0):** hoje **Workspace** é a base de fora (banco/projeto) e **Bancada** é a mesa interna de abas; na v0.7.x eram os nomes opostos. Este texto é histórico: onde ele diz "bancada" ou "workspace" no sentido antigo, leia pelo vocabulário atual. Os nomes de fio e de disco continuam os da v0.7.5.
+
 Escrito em 2026-10-30 pelo Claude do posto de trabalho do Paulo (`daily-work`), na conversa em que a
 ideia nasceu. Serve para o Claude que vai construir o atelier entender **o porquê** sem ter estado lá.
 

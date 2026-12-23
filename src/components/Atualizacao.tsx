@@ -1,48 +1,64 @@
 import { createPortal } from "react-dom";
 import { configuracao, notificar } from "../notificacoes";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { CircleCheck, Download, Sparkles, X } from "lucide-react";
 import { abrirNoNavegador, Preferencias } from "../api";
 import { avisar, falhou, guardar, ler } from "../ui";
 import { procurarModelosNovos } from "../ditado";
+import { criarAtualizador, rotuloProgresso, type EstadoAtualizacao } from "../atualizador";
 
-// Atualização: o app pergunta ao GitHub (release mais recente) se tem versão nova. Só instala se o Paulo mandar.
+// Atualização: o app pergunta ao atualizador do Tauri se tem versão nova para esta plataforma. Só instala se o Paulo mandar.
 // Fora do app (navegador de teste) não há atualizador: não faz nada.
 
-type Achada = { versao: string; notas: string; instalar: (progresso: (p: number) => void) => Promise<void> };
-
-async function procurar(): Promise<Achada | null> {
-  const { check } = await import("@tauri-apps/plugin-updater");
-  const u = await check();
-  if (!u) return null;
-  return {
-    versao: u.version,
-    notas: u.body ?? "",
-    instalar: async (progresso) => {
-      let total = 0;
-      let baixado = 0;
-      await u.downloadAndInstall((ev) => {
-        if (ev.event === "Started") total = ev.data.contentLength ?? 0;
-        if (ev.event === "Progress") { baixado += ev.data.chunkLength; if (total) progresso(Math.round((baixado / total) * 100)); }
-      });
-      // pelo núcleo: no AppImage a versão nova abre com o ambiente do sistema, não com o desta montagem
-      const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("reiniciar_app");
-    },
-  };
-}
+// A lógica (single-flight, instalação fixa, progresso) mora em `../atualizador.ts`, que tem teste (`bun scripts/teste-atualizador.mjs`).
+// Aqui só se liga o atualizador do Tauri e a tela. A oferta de versão vem SEMPRE do `check()` do Tauri.
+const atualizador = criarAtualizador({
+  checar: async () => {
+    const { check } = await import("@tauri-apps/plugin-updater");
+    return check();
+  },
+  reiniciar: async () => {
+    // pelo núcleo: no AppImage a versão nova abre com o ambiente do sistema, não com o desta montagem
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("reiniciar_app");
+  },
+  aoIniciarInstalacao: () => guardar("atualizacao.antes", __VERSAO__),
+  aoFalharInstalacao: (e) => {
+    guardar("atualizacao.antes", null);
+    falhou(e);
+  },
+});
 
 /** Procura agora (botão nas Configurações). Responde com aviso quando já está na última. */
 export function procurarAtualizacao() {
   window.dispatchEvent(new Event("atelier:atualizacao"));
 }
 
-// Uma instalação de cada vez: o clique repetido (ou uma segunda procura no meio) não abre outro instalador.
-let instalando = false;
+// O que se sabe da atualização, num lugar só: o cartão do canto (AvisoAtualizacao) e a seção Configurações →
+// Atualizações mostram o mesmo achado e o mesmo progresso, e qualquer um dos dois pode mandar instalar.
+export type { EstadoAtualizacao };
+
+export function useEstadoAtualizacao(): EstadoAtualizacao {
+  return useSyncExternalStore(atualizador.assinar, atualizador.estado, atualizador.estado);
+}
+
+/** Ao abrir as Configurações → Atualizações: procura se ninguém procurou ainda (a mesma promessa do cartão). */
+export function verificarAtualizacaoSeNecessario() {
+  atualizador.verificarSeNecessario().catch(() => { /* o erro fica em `estado.erro` */ });
+}
+
+/** Botão «Atualizar para vX.Y.Z» das Configurações: instala direto o que o atualizador achou; se ainda não procurou,
+ *  procura primeiro e instala em seguida. */
+export async function atualizarAgora() {
+  try {
+    if ((await atualizador.atualizarAgora()) === "em-dia") avisar("Você já está na versão mais nova.");
+  } catch (e) {
+    falhou(e);
+  }
+}
 
 export function AvisoAtualizacao({ prefs }: { prefs: Preferencias | null }) {
-  const [achada, setAchada] = useState<Achada | null>(null);
-  const [progresso, setProgresso] = useState<number | null>(null);
+  const { versao, progresso, indeterminado } = useEstadoAtualizacao();
   const [fechado, setFechado] = useState(false);
   // a versão de antes da atualização: ao reabrir numa versão diferente, avisa que deu certo
   const [atualizado, setAtualizado] = useState<string | null>(() => {
@@ -54,15 +70,14 @@ export function AvisoAtualizacao({ prefs }: { prefs: Preferencias | null }) {
   const verificar = useCallback(async (manual: boolean) => {
     // a lista de modelos de ditado também mora no GitHub: modelo novo vira aviso
     procurarModelosNovos();
-    if (instalando) return;
+    if (atualizador.instalando()) return;
     try {
-      const a = await procurar();
-      setAchada(a);
+      const versaoAchada = await atualizador.verificar();
       // vai para o sininho; o cartão só aparece se as notificações de atualização estão ligadas
       const c = configuracao();
-      if (a) notificar({ msg: `Tem versão nova do atelier: ${a.versao}. Para instalar: Configurações → Atualizações.`, nivel: "info", assunto: "atualizacao" }, true);
-      setFechado(!!a && !manual && (c.soGuardar || !c.assuntos.atualizacao));
-      if (!a && manual) avisar("Você já está na versão mais nova.");
+      if (versaoAchada) notificar({ msg: `Tem versão nova do atelier: ${versaoAchada}. Para instalar: Configurações → Atualizações.`, nivel: "info", assunto: "atualizacao" }, true);
+      setFechado(!!versaoAchada && !manual && (c.soGuardar || !c.assuntos.atualizacao));
+      if (!versaoAchada && manual) avisar("Você já está na versão mais nova.");
     } catch (e) {
       if (manual) falhou(e);
     }
@@ -83,18 +98,7 @@ export function AvisoAtualizacao({ prefs }: { prefs: Preferencias | null }) {
     return () => window.clearTimeout(t);
   }, [atualizado]);
 
-  const instalar = () => {
-    if (!achada || instalando) return;
-    instalando = true;
-    guardar("atualizacao.antes", __VERSAO__);
-    setProgresso(0);
-    achada.instalar(setProgresso).catch((e) => {
-      instalando = false;
-      guardar("atualizacao.antes", null);
-      setProgresso(null);
-      falhou(e);
-    });
-  };
+  const instalar = () => { void atualizador.instalar(); };
 
   // os cartões ficam na pilha de avisos (o mesmo canto dos outros), não soltos na tela
   const pilha = document.getElementById("pilha-avisos");
@@ -114,24 +118,24 @@ export function AvisoAtualizacao({ prefs }: { prefs: Preferencias | null }) {
       pilha,
     );
   }
-  if (!achada || fechado) return null;
+  if (!versao || fechado) return null;
   const baixando = progresso !== null;
   if (!pilha) return null;
   return createPortal(
     <div className="cartao-aviso" role="dialog" aria-label="Versão nova" onContextMenu={(e) => { e.preventDefault(); if (!baixando) setFechado(true); }}>
       <div className="ca-cabeca">
         <Sparkles size={16} className="ca-icone" />
-        <span className="ca-titulo">Tem versão nova do atelier: {achada.versao}</span>
+        <span className="ca-titulo">Tem versão nova do atelier: {versao}</span>
         {!baixando && <button className="btn-icone" title="Fechar" onClick={() => setFechado(true)}><X size={14} /></button>}
       </div>
       <div className="ca-texto">
         {!baixando
           ? "Quer instalar? O app reinicia sozinho no fim; seus dados ficam onde estão."
           : progresso < 100
-            ? `Baixando… ${progresso}%`
+            ? rotuloProgresso(progresso, indeterminado)
             : "Instalando… Se demorar, o antivírus pode estar conferindo o instalador: espere, não precisa clicar de novo."}
       </div>
-      {baixando && <div className="ca-barra"><span style={{ width: `${progresso}%` }} /></div>}
+      {baixando && <div className={`ca-barra${indeterminado ? " indeterminada" : ""}`}><span style={{ width: indeterminado ? undefined : `${progresso}%` }} /></div>}
       {!baixando && (
         <div className="ca-acoes">
           <button className="btn" onClick={() => setFechado(true)}>Agora não</button>

@@ -28,9 +28,9 @@ fun ArquivosTab(
     abrir: (String) -> Unit,
     chat: () -> Unit,
 ) {
-    if (!conversa.temWorkspace) {
+    if (!conversa.temPastaTrabalho) {
         Text(
-            "Ainda não há arquivos nesta conversa.",
+            "Esta conversa ainda não tem pasta de trabalho (arquivos).",
             Modifier.padding(margem),
             color = cores.textSecondary,
         )
@@ -42,7 +42,7 @@ fun ArquivosTab(
     val carga by repo.transferencia.collectAsState()
     val raiz = pasta.isEmpty()
     val entradas by
-        produceState(emptyList<EntradaWorkspace>(), pasta) { value = repo.listarPasta(pasta) }
+        produceState(emptyList<EntradaPastaTrabalho>(), pasta) { value = repo.listarPasta(pasta) }
     BackHandler(visivel && !raiz) { pasta = pasta.substringBeforeLast('/', "") }
     key(pasta) {
         LazyColumn(

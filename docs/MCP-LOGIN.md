@@ -231,4 +231,4 @@ só e a marca de quais agentes recebem.
    atelier)?
 2. Quais agentes e quantos MCP com login você usa de fato? Se o Antigravity for um deles, hoje só há o terminal, a não
    ser pela fatia 3.
-3. Na fatia 3: um login por computador valendo para todas as bancadas, ou um por bancada (contas diferentes)?
+3. Na fatia 3: um login por computador valendo para todos os workspaces, ou um por workspace (contas diferentes)?

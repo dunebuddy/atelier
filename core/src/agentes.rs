@@ -4,7 +4,7 @@
 //! atelier instalado: sem ele, o agente não enxerga a bancada. Cada uso (Terminal, Executor, Prompt) é ligado à mão
 //! nas Configurações e vem desligado.
 
-use crate::bancada::Preferencias;
+use crate::workspace::Preferencias;
 use crate::db::{Erro, Res};
 use serde_json::{json, Value};
 use std::path::PathBuf;

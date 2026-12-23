@@ -72,11 +72,11 @@ fn conhecido(agente: &str) -> Result<(), (StatusCode, Json<Value>)> {
 
 /// A pasta onde os comandos rodam: a da bancada da janela (os MCP "do projeto" dependem dela).
 fn pasta() -> std::path::PathBuf {
-    crate::api::bancada_do_pedido()
-        .or_else(|| crate::bancada::carregar().ativa().map(|b| b.caminho.clone()))
+    crate::api::workspace_do_pedido()
+        .or_else(|| crate::workspace::carregar().ativa().map(|b| b.caminho.clone()))
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_dir())
-        .unwrap_or_else(crate::bancada::pasta_atelier)
+        .unwrap_or_else(crate::workspace::pasta_atelier)
 }
 
 /// `GET /api/mcp-agentes`: os agentes instalados (rápido; a lista de cada um vem separada).

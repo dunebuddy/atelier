@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use atelier_core::api::{Estado, rotas};
-use atelier_core::bancada::{self, Bancada, Config};
+use atelier_core::workspace::{self, Workspace, Config};
 use atelier_core::cofre;
 use atelier_core::conversa::banco as conv_banco;
 use atelier_core::conversa::chat::dominio::{LicencaRemota, PedidoChamadoRemoto};
@@ -158,12 +158,12 @@ impl NoTeste {
         SigningKey::from_bytes(&anel.device_ed25519_priv)
     }
 
-    fn caminho_bancada(&self, nome: &str) -> Option<String> {
-        self.cfg.read().unwrap().bancadas.iter().find(|b| b.nome == nome).map(|b| b.caminho.clone())
+    fn caminho_workspace(&self, nome: &str) -> Option<String> {
+        self.cfg.read().unwrap().workspaces.iter().find(|b| b.nome == nome).map(|b| b.caminho.clone())
     }
 
     fn abrir_banco(&self, caminho: &str) -> Connection {
-        db::abrir_com_device(&bancada::banco_da(caminho), &self.device()).unwrap()
+        db::abrir_com_device(&workspace::banco_da(caminho), &self.device()).unwrap()
     }
 
     /// Escreve no chat deste nó como o app faria: numa transação local que registra as ops e avisa a rede.
@@ -189,18 +189,18 @@ impl NoTeste {
     }
 }
 
-fn criar_bancada_com_item(pasta_atelier: &Path, nome: &str, slug: &str) -> (Bancada, String) {
+fn criar_workspace_com_item(pasta_atelier: &Path, nome: &str, slug: &str) -> (Workspace, String) {
     let dir = pasta_atelier.join("bancadas").join(slug);
     std::fs::create_dir_all(dir.join("itens")).unwrap();
     let caminho = dir.to_string_lossy().to_string();
     let dev = DeviceLocal::carregar_ou_criar_em(pasta_atelier).unwrap();
-    let conn = db::abrir_com_device(&bancada::banco_da(&caminho), &dev).unwrap();
+    let conn = db::abrir_com_device(&workspace::banco_da(&caminho), &dev).unwrap();
     let tipo_id = db::criar_tipo(&conn, &json!({ "nome": "Nota", "icone": "📝" })).unwrap();
     db::criar_item(&conn, &json!({ "titulo": format!("Item de {nome}"), "tipo_id": tipo_id, "corpo": "corpo" })).unwrap();
-    let bancada_id: String = conn
+    let workspace_id: String = conn
         .query_row("SELECT valor FROM sync_meta WHERE chave = 'bancada_id'", [], |r| r.get(0))
         .unwrap();
-    (Bancada { nome: nome.to_string(), caminho }, bancada_id)
+    (Workspace { nome: nome.to_string(), caminho }, workspace_id)
 }
 
 async fn aguardar_ate<F>(prazo: Duration, mut cond: F, descricao: &str)
@@ -276,11 +276,11 @@ async fn parear(
     servidor: &mut NoTeste,
     cliente: &NoTeste,
     papel: PapelDispositivo,
-    bancadas_autorizadas: Vec<String>,
+    workspaces_autorizados: Vec<String>,
     nome_dispositivo: &str,
 ) {
     let marca = servidor.tela.marca();
-    let dados_qr = servidor.gerente.iniciar_pareamento(papel, bancadas_autorizadas).await.unwrap();
+    let dados_qr = servidor.gerente.iniciar_pareamento(papel, workspaces_autorizados).await.unwrap();
     let cli_g = Arc::clone(&cliente.gerente);
     let nome = nome_dispositivo.to_string();
     let qr_payload = dados_qr.qr_payload.clone();
@@ -381,7 +381,7 @@ fn chat_chamar(
     mensagem_uuid: &str,
     chamado_uuid: &str,
     agente_uuid: &str,
-    bancada_id: &str,
+    workspace_id: &str,
     conversa_uuid: &str,
     geracao_esperada: u64,
 ) -> MensagemRpc {
@@ -391,7 +391,7 @@ fn chat_chamar(
         mensagem_uuid: mensagem_uuid.into(),
         chamado_uuid: chamado_uuid.into(),
         agente_uuid: agente_uuid.into(),
-        bancada_id: bancada_id.into(),
+        workspace_id: workspace_id.into(),
         conversa_uuid: conversa_uuid.into(),
         geracao_esperada,
         licenca: LicencaRemota::Pede,
@@ -419,12 +419,12 @@ async fn e2e_1_sync_p1_passividade_chat_chamar_notificar_e_quarentena() {
     // ---- montagem: A cria a rede, pareia B, e só depois eles se conectam ----
     let mut a = NoTeste::novo("chat-a", false, false);
     let mut b = NoTeste::novo("chat-b", true, false);
-    let (banc_a, bancada_id) = criar_bancada_com_item(a.tmp.path(), "Principal", "principal");
+    let (banc_a, workspace_id) = criar_workspace_com_item(a.tmp.path(), "Principal", "principal");
     {
         let mut cfg = a.cfg.write().unwrap();
-        cfg.bancadas.push(banc_a.clone());
+        cfg.workspaces.push(banc_a.clone());
         cfg.ativa = Some(banc_a.caminho.clone());
-        bancada::salvar_em(&a.tmp.path().join("config.toml"), &cfg).unwrap();
+        workspace::salvar_em(&a.tmp.path().join("config.toml"), &cfg).unwrap();
     }
     let criada = a.gerente.criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0).await.unwrap();
     let dono_id = criada.dono_id.clone();
@@ -701,11 +701,11 @@ async fn e2e_1_sync_p1_passividade_chat_chamar_notificar_e_quarentena() {
         conv_banco::assumir_arvore_bastao(&conn_a, cid2, &dev_a.device_id, 1, &dev_a.os, false).unwrap();
         (conv_banco::uuid_da_conversa(&conn_a, cid).unwrap(), conv_banco::uuid_da_conversa(&conn_a, cid2).unwrap())
     };
-    a.gerente.notificar_bancada_suja(&banc_a.caminho);
+    a.gerente.notificar_workspace_sujo(&banc_a.caminho);
     aguardar_ate(
         Duration::from_secs(15),
         || {
-            b.caminho_bancada("Principal").is_some_and(|cam| {
+            b.caminho_workspace("Principal").is_some_and(|cam| {
                 let conn_b = b.abrir_banco(&cam);
                 conv_banco::conversa_id_por_uuid(&conn_b, &conv_uuid).unwrap().is_some()
                     && conv_banco::conversa_id_por_uuid(&conn_b, &conv_sem_bastao_uuid).unwrap().is_some()
@@ -714,7 +714,7 @@ async fn e2e_1_sync_p1_passividade_chat_chamar_notificar_e_quarentena() {
         "as conversas chegam a B pelo P1 da bancada",
     )
     .await;
-    let caminho_b = b.caminho_bancada("Principal").unwrap();
+    let caminho_b = b.caminho_workspace("Principal").unwrap();
     let (conv_id_b, criada_em) = {
         let conn_b = b.abrir_banco(&caminho_b);
         let id = conv_banco::conversa_id_por_uuid(&conn_b, &conv_uuid).unwrap().unwrap();
@@ -779,7 +779,7 @@ async fn e2e_1_sync_p1_passividade_chat_chamar_notificar_e_quarentena() {
         mensagem_uuid: mensagem_uuid.clone(),
         chamado_uuid: chamado_uuid.clone(),
         agente_uuid: agente_b_uuid.clone(),
-        bancada_id: bancada_id.clone(),
+        workspace_id: workspace_id.clone(),
         conversa_uuid: conv_uuid.clone(),
         executor_device_id: dev_b.device_id.clone(),
         licenca: LicencaRemota::Pede,
@@ -812,7 +812,7 @@ async fn e2e_1_sync_p1_passividade_chat_chamar_notificar_e_quarentena() {
     let rep = chamar_na_mao(
         &mut a,
         &pub_b,
-        chat_chamar(&resp.request_uuid, &canal_geral_uuid, &mensagem_uuid, &chamado_uuid, &agente_b_uuid, &bancada_id, &conv_uuid, 1),
+        chat_chamar(&resp.request_uuid, &canal_geral_uuid, &mensagem_uuid, &chamado_uuid, &agente_b_uuid, &workspace_id, &conv_uuid, 1),
         &resp.request_uuid,
     )
     .await;
@@ -825,7 +825,7 @@ async fn e2e_1_sync_p1_passividade_chat_chamar_notificar_e_quarentena() {
     let r_miss = chamar_na_mao(
         &mut a,
         &pub_b,
-        chat_chamar(&req_retry, &canal_geral_uuid, &msg_ainda_nao_chegou, &chamado_uuid, &agente_b_uuid, &bancada_id, &conv_uuid, 1),
+        chat_chamar(&req_retry, &canal_geral_uuid, &msg_ainda_nao_chegou, &chamado_uuid, &agente_b_uuid, &workspace_id, &conv_uuid, 1),
         &req_retry,
     )
     .await;
@@ -835,7 +835,7 @@ async fn e2e_1_sync_p1_passividade_chat_chamar_notificar_e_quarentena() {
     let r_retry_ok = chamar_na_mao(
         &mut a,
         &pub_b,
-        chat_chamar(&req_retry, &canal_geral_uuid, &mensagem_uuid, &chamado_uuid, &agente_b_uuid, &bancada_id, &conv_uuid, 1),
+        chat_chamar(&req_retry, &canal_geral_uuid, &mensagem_uuid, &chamado_uuid, &agente_b_uuid, &workspace_id, &conv_uuid, 1),
         &req_retry,
     )
     .await;
@@ -854,7 +854,7 @@ async fn e2e_1_sync_p1_passividade_chat_chamar_notificar_e_quarentena() {
     let r_pend = chamar_na_mao(
         &mut a,
         &pub_b,
-        chat_chamar(&req_pend, &canal_geral_uuid, &mensagem_uuid, &chamado_uuid, &agente_b_uuid, &bancada_id, &conv_uuid, 1),
+        chat_chamar(&req_pend, &canal_geral_uuid, &mensagem_uuid, &chamado_uuid, &agente_b_uuid, &workspace_id, &conv_uuid, 1),
         &req_pend,
     )
     .await;
@@ -866,14 +866,14 @@ async fn e2e_1_sync_p1_passividade_chat_chamar_notificar_e_quarentena() {
 
     // Carbon GRAVE 3: `chat.chamar` para agente `situacao: "remota"` sem a bancada clonada no remetente A
     {
-        let (banc_b_only, bid_b_only) = criar_bancada_com_item(b.tmp.path(), "SoNoB", "so-no-b");
+        let (banc_b_only, bid_b_only) = criar_workspace_com_item(b.tmp.path(), "SoNoB", "so-no-b");
         {
             let mut cfg_b = b.cfg.write().unwrap();
-            cfg_b.bancadas.push(banc_b_only.clone());
-            bancada::salvar_em(&b.tmp.path().join("config.toml"), &cfg_b).unwrap();
+            cfg_b.workspaces.push(banc_b_only.clone());
+            workspace::salvar_em(&b.tmp.path().join("config.toml"), &cfg_b).unwrap();
         }
         // Publica a bancada a partir de B, mantendo Selective Sync em A sem essa bancada local
-        b.gerente.publicar_bancada_local(&banc_b_only.caminho).unwrap();
+        b.gerente.publicar_workspace_local(&banc_b_only.caminho).unwrap();
         let (conv_rem_id, conv_rem_uuid, criada_rem) = {
             let conn_b = b.abrir_banco(&banc_b_only.caminho);
             let cid = conv_banco::criar(&conn_b, None, "fantasma", Some(&banc_b_only.caminho), "Conversa remota de B", &json!({})).unwrap();
@@ -895,8 +895,8 @@ async fn e2e_1_sync_p1_passividade_chat_chamar_notificar_e_quarentena() {
         // Garante que a bancada `SoNoB` NÃO está clonada em A
         {
             let mut cfg_a = a.cfg.write().unwrap();
-            cfg_a.bancadas.retain(|x| x.nome != "SoNoB");
-            bancada::salvar_em(&a.tmp.path().join("config.toml"), &cfg_a).unwrap();
+            cfg_a.workspaces.retain(|x| x.nome != "SoNoB");
+            workspace::salvar_em(&a.tmp.path().join("config.toml"), &cfg_a).unwrap();
         }
         let texto_rem = format!("chamando agente remoto sem bancada em A {}", Uuid::new_v4());
         let chamado_rem_uuid = Uuid::new_v4().to_string();
@@ -918,7 +918,7 @@ async fn e2e_1_sync_p1_passividade_chat_chamar_notificar_e_quarentena() {
                 mensagem_uuid: msg_rem_uuid,
                 chamado_uuid: chamado_rem_uuid,
                 agente_uuid: ag_rem_uuid,
-                bancada_id: bid_b_only,
+                workspace_id: bid_b_only,
                 conversa_uuid: conv_rem_uuid,
                 executor_device_id: dev_b.device_id.clone(),
                 licenca: LicencaRemota::Pede,
@@ -940,7 +940,7 @@ async fn e2e_1_sync_p1_passividade_chat_chamar_notificar_e_quarentena() {
     let r = chamar_na_mao(
         &mut a,
         &pub_b,
-        chat_chamar(&req_kill, &canal_geral_uuid, &mensagem_uuid, &chamado_uuid, &agente_b_uuid, &bancada_id, &conv_uuid, 1),
+        chat_chamar(&req_kill, &canal_geral_uuid, &mensagem_uuid, &chamado_uuid, &agente_b_uuid, &workspace_id, &conv_uuid, 1),
         &req_kill,
     )
     .await;
@@ -956,7 +956,7 @@ async fn e2e_1_sync_p1_passividade_chat_chamar_notificar_e_quarentena() {
     let r = chamar_na_mao(
         &mut a,
         &pub_b,
-        chat_chamar(&req_ger, &canal_geral_uuid, &mensagem_uuid, &chamado_uuid, &agente_b_uuid, &bancada_id, &conv_uuid, 99),
+        chat_chamar(&req_ger, &canal_geral_uuid, &mensagem_uuid, &chamado_uuid, &agente_b_uuid, &workspace_id, &conv_uuid, 99),
         &req_ger,
     )
     .await;
@@ -968,7 +968,7 @@ async fn e2e_1_sync_p1_passividade_chat_chamar_notificar_e_quarentena() {
     let r = chamar_na_mao(
         &mut a,
         &pub_b,
-        chat_chamar(&req_sem, &canal_geral_uuid, &mensagem_uuid, &chamado_uuid, &agente_b_uuid, &bancada_id, &conv_sem_bastao_uuid, 1),
+        chat_chamar(&req_sem, &canal_geral_uuid, &mensagem_uuid, &chamado_uuid, &agente_b_uuid, &workspace_id, &conv_sem_bastao_uuid, 1),
         &req_sem,
     )
     .await;
@@ -977,13 +977,13 @@ async fn e2e_1_sync_p1_passividade_chat_chamar_notificar_e_quarentena() {
 
     // Companion pareado com A nunca chama agente
     let mut comp = NoTeste::novo("chat-comp", false, false);
-    parear(&mut a, &comp, PapelDispositivo::Companion, vec![bancada_id.clone()], "Companion").await;
+    parear(&mut a, &comp, PapelDispositivo::Companion, vec![workspace_id.clone()], "Companion").await;
     comp.gerente.conectar_e_registrar_par(a.addr(), CanalTransporte::Urgente).await.unwrap();
     let req_comp = Uuid::new_v4().to_string();
     let r = chamar_na_mao(
         &mut comp,
         &pub_a,
-        chat_chamar(&req_comp, &canal_geral_uuid, &mensagem_uuid, &chamado_uuid, &agente_b_uuid, &bancada_id, &conv_uuid, 1),
+        chat_chamar(&req_comp, &canal_geral_uuid, &mensagem_uuid, &chamado_uuid, &agente_b_uuid, &workspace_id, &conv_uuid, 1),
         &req_comp,
     )
     .await;
@@ -991,10 +991,10 @@ async fn e2e_1_sync_p1_passividade_chat_chamar_notificar_e_quarentena() {
     comp.gerente.pausar_rede().await.unwrap();
 
     // ---- 5. POST /api/sync/notificar com escopo "chat", sem bancada ativa ----
-    let cfg_sem_bancada = Arc::new(RwLock::new(Config::default()));
+    let cfg_sem_workspace = Arc::new(RwLock::new(Config::default()));
     let estado_api = Estado::com_rede_para_teste(
         a.abrir_banco(&banc_a.caminho),
-        cfg_sem_bancada,
+        cfg_sem_workspace,
         a.tx_tela_texto.clone(),
         Arc::clone(&a.gerente),
     );
@@ -1084,7 +1084,7 @@ async fn e2e_1_sync_p1_passividade_chat_chamar_notificar_e_quarentena() {
                 .unwrap();
         }
     }
-    let enfileirados = b.gerente.enfileirar_p2_pendentes_bancada(&bancada_id).unwrap();
+    let enfileirados = b.gerente.enfileirar_p2_pendentes_workspace(&workspace_id).unwrap();
     assert_eq!(enfileirados, 2, "o arquivo em quarentena não entra na fila de download");
 
     b.gerente.pausar_rede().await.unwrap();
@@ -1098,12 +1098,12 @@ async fn e2e_2_par_sem_suporta_sync_chat_nao_recebe_nada_de_chat() {
     // os dois nós tratam o outro como v0.5.3: ninguém anuncia `suporta_sync_chat`
     let mut a = NoTeste::novo("v053-a", false, true);
     let mut b = NoTeste::novo("v053-b", false, true);
-    let (banc_a, bancada_id) = criar_bancada_com_item(a.tmp.path(), "Principal", "principal");
+    let (banc_a, workspace_id) = criar_workspace_com_item(a.tmp.path(), "Principal", "principal");
     {
         let mut cfg = a.cfg.write().unwrap();
-        cfg.bancadas.push(banc_a.clone());
+        cfg.workspaces.push(banc_a.clone());
         cfg.ativa = Some(banc_a.caminho.clone());
-        bancada::salvar_em(&a.tmp.path().join("config.toml"), &cfg).unwrap();
+        workspace::salvar_em(&a.tmp.path().join("config.toml"), &cfg).unwrap();
     }
     let criada = a.gerente.criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0).await.unwrap();
     let dono_id = criada.dono_id.clone();
@@ -1120,7 +1120,7 @@ async fn e2e_2_par_sem_suporta_sync_chat_nao_recebe_nada_de_chat() {
     // o P1 das bancadas segue normal...
     aguardar_ate(
         Duration::from_secs(15),
-        || b.caminho_bancada("Principal").is_some() && a.gerente.estado_atual().unwrap().p1_em_dia,
+        || b.caminho_workspace("Principal").is_some() && a.gerente.estado_atual().unwrap().p1_em_dia,
         "o P1 da bancada continua funcionando com o par v0.5.3",
     )
     .await;
@@ -1142,7 +1142,7 @@ async fn e2e_2_par_sem_suporta_sync_chat_nao_recebe_nada_de_chat() {
         mensagem_uuid: "m".into(),
         chamado_uuid: "c".into(),
         agente_uuid: "a".into(),
-        bancada_id,
+        workspace_id,
         conversa_uuid: "x".into(),
         executor_device_id: b.device().device_id,
         licenca: LicencaRemota::Pede,

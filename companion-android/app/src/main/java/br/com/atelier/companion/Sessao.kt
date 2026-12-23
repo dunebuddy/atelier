@@ -88,7 +88,7 @@ class Sessao(private val app: Application) : AndroidViewModel(app) {
                 RpcCompanionRepository(
                     ponte = ponte,
                     escopo = viewModelScope,
-                    bancadaId = "",
+                    workspaceId = "",
                     deviceId = deviceId,
                     appVersao = BuildConfig.VERSION_NAME,
                     temaInicial = repo.tema.value,

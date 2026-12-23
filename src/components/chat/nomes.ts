@@ -1,13 +1,13 @@
-// Como cada agente é mostrado e chamado, sem dúvida de quem é: o nome (papel, ou título da conversa) com a bancada do lado
+// Como cada agente é mostrado e chamado, sem dúvida de quem é: o nome (papel, ou título da conversa) com o workspace do lado
 // e, se ainda assim dois ficarem iguais, o número da conversa. O que se guarda e o que vai ao núcleo é sempre o endereço.
 import type { Agente, CitacaoResolvida } from "./tipos";
 
 const simples = (s: string) => s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
 
-/** Sem a bancada e o número, os dois teriam o mesmo nome. */
+/** Sem o workspace e o número, os dois teriam o mesmo nome. */
 export const mesmoNome = (a: Agente, b: Agente) => simples(a.papel ?? a.titulo) === simples(b.papel ?? b.titulo);
 
-export interface Nome { nome: string; bancada: string; /** quando há outra bancada com este nome, o que separa as duas pastas */ pasta: string; caminho: string }
+export interface Nome { nome: string; workspace: string; /** quando há outro workspace com este nome, o que separa as duas pastas */ pasta: string; caminho: string }
 
 /** O fim do caminho que distingue `c` dos outros: "casa", ou "obras/casa" se as duas pastas se chamam casa. */
 function cauda(c: string, outros: string[]) {
@@ -23,12 +23,12 @@ export class Nomes {
   /** o agente de hoje de cada uuid: o endereço pode mudar de dono, o uuid não */
   private uuids = new Map<string, string>();
   constructor(agentes: Agente[], readonly marca: string) {
-    const bancadas = new Map(agentes.map((a) => [a.bancada.caminho, a.bancada.nome]));
-    const pastas = new Map([...bancadas].map(([c, nome]) => {
-      const iguais = [...bancadas].filter(([o, n]) => o !== c && simples(n) === simples(nome)).map(([o]) => o);
+    const workspaces = new Map(agentes.map((a) => [a.bancada.caminho, a.bancada.nome]));
+    const pastas = new Map([...workspaces].map(([c, nome]) => {
+      const iguais = [...workspaces].filter(([o, n]) => o !== c && simples(n) === simples(nome)).map(([o]) => o);
       return [c, iguais.length ? cauda(c, iguais) : ""];
     }));
-    // a remota (de uma bancada que não está aqui) também é chamada e citada pelo nome
+    // a remota (de um workspace que não está aqui) também é chamada e citada pelo nome
     const vivos = agentes.filter((a) => a.conversa != null || a.situacao === "remota");
     const nomes = new Map(vivos.map((a) => [a, (a.papel ?? a.titulo).normalize("NFC")]));
     const chave = (a: Agente) => `${a.bancada.caminho}\n${simples(nomes.get(a)!)}`;
@@ -39,18 +39,18 @@ export class Nomes {
       for (const a of vivos.filter((a) => quantos.get(chave(a))! > 1)) nomes.set(a, `${nomes.get(a)} #${numero(a)}`);
     }
     for (const a of agentes) if (a.uuid) this.uuids.set(a.uuid, a.id);
-    for (const a of agentes) this.de.set(a.id, { nome: nomes.get(a) ?? `${a.titulo} (apagada)`, bancada: a.bancada.nome, pasta: pastas.get(a.bancada.caminho)!, caminho: a.bancada.caminho });
+    for (const a of agentes) this.de.set(a.id, { nome: nomes.get(a) ?? `${a.titulo} (apagada)`, workspace: a.bancada.nome, pasta: pastas.get(a.bancada.caminho)!, caminho: a.bancada.caminho });
   }
   /** O agente que um endereço citado numa mensagem quer dizer hoje: pelo uuid que o núcleo gravou, e só depois pelo endereço. */
   resolver = (endereco: string, citacoes?: CitacaoResolvida[]) => {
     const uuid = citacoes?.find((c) => c.endereco === endereco)?.agente_uuid;
     return (uuid && this.uuids.get(uuid)) || endereco;
   };
-  ver = (id: string): Nome => this.de.get(id) ?? { nome: id, bancada: "", pasta: "", caminho: "" };
+  ver = (id: string): Nome => this.de.get(id) ?? { nome: id, workspace: "", pasta: "", caminho: "" };
   nome = (id: string) => this.ver(id).nome;
-  bancada = (id: string) => { const n = this.ver(id); return n.pasta ? `${n.bancada} · ${n.pasta}` : n.bancada; };
+  workspace = (id: string) => { const n = this.ver(id); return n.pasta ? `${n.workspace} · ${n.pasta}` : n.workspace; };
   /** Como ele aparece na caixa de texto, depois do @. */
-  rotulo = (id: string) => `${this.nome(id)} (${this.bancada(id)})`;
+  rotulo = (id: string) => `${this.nome(id)} (${this.workspace(id)})`;
 }
 
 let ultimo: Nomes | null = null;
@@ -75,12 +75,12 @@ const existe = (nomes: Nomes, id?: string) => !!id && nomes.nome(id) !== id;
 /** O número da conversa no endereço, para quem não tem conversa aqui (remota): `casa/12` → 12. */
 export const numero = (a: Agente) => a.conversa ?? a.id.split("/")[1];
 
-/** Para o markdown: cada endereço vira um link que abre a ficha do agente. `curto`: sem a bancada. */
+/** Para o markdown: cada endereço vira um link que abre a ficha do agente. `curto`: sem o workspace. */
 export function comLinks(texto: string, nomes: Nomes, curto: boolean, citacoes?: CitacaoResolvida[]) {
   return texto.replace(CITADO, (tudo, _codigo, endereco?: string) => {
     const id = endereco && nomes.resolver(endereco, citacoes);
     return existe(nomes, id)
-    ? `[@${`${nomes.nome(id!)}${curto ? "" : ` · ${nomes.bancada(id!)}`}`.replace(/[\\[\]*_`~<>|]/g, "\\$&")}](atelier://agente/${id})` : tudo;
+    ? `[@${`${nomes.nome(id!)}${curto ? "" : ` · ${nomes.workspace(id!)}`}`.replace(/[\\[\]*_`~<>|]/g, "\\$&")}](atelier://agente/${id})` : tudo;
   });
 }
 
@@ -99,12 +99,12 @@ export function pedacos(texto: string, nomes: Nomes, citacoes?: CitacaoResolvida
 
 // ---------- chamar ----------
 
-/** Os agentes que o que foi digitado depois do @ encontra: alguma palavra do nome, do título ou da bancada começa assim. */
+/** Os agentes que o que foi digitado depois do @ encontra: alguma palavra do nome, do título ou do workspace começa assim. */
 export function procurar(agentes: Agente[], nomes: Nomes, busca: string) {
   const q = simples(busca.trim());
   if (!q) return agentes;
   return agentes.filter((a) => {
-    const t = simples(`${nomes.nome(a.id)} ${a.titulo} ${nomes.bancada(a.id)}`);
+    const t = simples(`${nomes.nome(a.id)} ${a.titulo} ${nomes.workspace(a.id)}`);
     return t.startsWith(q) || t.split(/[\s·/]+/).some((p) => p.startsWith(q)) || t.includes(` ${q}`);
   });
 }
@@ -120,14 +120,14 @@ export interface Lido { /** com os endereços no lugar dos nomes */ texto: strin
 export function ler(texto: string, escolhidos: Record<string, string>, daqui: Agente[], todos: Agente[], nomes: Nomes): Lido {
   const r: Lido = { texto: "", citados: [], todos: false, duvidas: [] };
   const bate = (resto: string, nome: string) => simples(resto.slice(0, nome.length)) === simples(nome) && !/^[\p{L}\p{N}_/]/u.test(resto.slice(nome.length));
-  /** os agentes com o nome mais comprido que está escrito ali, na bancada que vier entre parênteses */
+  /** os agentes com o nome mais comprido que está escrito ali, no workspace que vier entre parênteses */
   const servem = (l: Agente[], resto: string) => {
     const formas = l.flatMap((a) => [a.papel, a.titulo, nomes.nome(a.id), nomes.rotulo(a.id), a.id, a.apelido_local].filter((f) => !!f).map((f) => ({ a, f: f!.normalize("NFC") }))).filter(({ f }) => bate(resto, f));
     const maior = Math.max(0, ...formas.map(({ f }) => f.length));
-    const bancada = /^ \(([^)\n]+)\)/.exec(resto.slice(maior));
-    const diz = bancada && todos.some((a) => bate(bancada[1], a.bancada.nome));
+    const workspace = /^ \(([^)\n]+)\)/.exec(resto.slice(maior));
+    const diz = workspace && todos.some((a) => bate(workspace[1], a.bancada.nome));
     const achados = [...new Set(formas.filter(({ f }) => f.length === maior).map(({ a }) => a))];
-    return { tamanho: maior + (diz ? bancada[0].length : 0), agentes: diz ? achados.filter((a) => bate(bancada[1], a.bancada.nome)) : achados };
+    return { tamanho: maior + (diz ? workspace[0].length : 0), agentes: diz ? achados.filter((a) => bate(workspace[1], a.bancada.nome)) : achados };
   };
   let k = 0;
   while (k < texto.length) {
@@ -162,5 +162,5 @@ export function ler(texto: string, escolhidos: Record<string, string>, daqui: Ag
 /** O texto que entra na caixa quando um agente é escolhido. Nunca igual ao de outro escolhido antes. */
 export function rotuloPara(a: Agente, nomes: Nomes, escolhidos: Record<string, string>) {
   const r = nomes.rotulo(a.id);
-  return (escolhidos[r] ?? a.id) === a.id ? r : `${nomes.nome(a.id)} #${numero(a)} (${nomes.bancada(a.id)})`;
+  return (escolhidos[r] ?? a.id) === a.id ? r : `${nomes.nome(a.id)} #${numero(a)} (${nomes.workspace(a.id)})`;
 }

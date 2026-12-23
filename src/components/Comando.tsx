@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { Mic, RotateCcw, Sparkles, Square, X } from "lucide-react";
-import { AgenteCli, api, Bancadas, Preferencias, Visao } from "../api";
+import { AgenteCli, api, Workspaces, Preferencias, Visao } from "../api";
 import { bate, combinacao } from "../atalhos";
 import * as P from "../painel";
 import { janelaAtiva, rotaDe } from "../painel";
 import { avisar, guardar, ler, Rota } from "../ui";
 import { BotaoDitado, useCampoDitado } from "./Ditado";
-import * as W from "../workspaces";
+import * as W from "../bancadas";
 import { Seletor } from "./Seletor";
 
 /** Pedido que chega para a tela pelo websocket (do MCP ou do Comando). Veja ACOES_TELA em core/src/api.rs. */
@@ -29,13 +29,15 @@ export interface PedidoTela {
   zoom?: number;
   secao?: string;
   preferencias?: Preferencias;
-  /** a bancada a que o pedido se destina (cada janela só faz os da sua) */
+  /** o workspace a que o pedido se destina (cada janela só faz os da sua). O núcleo manda no campo `bancada` (nome do
+   *  fio da v0.7.5, congelado); `workspace` é aceito também. */
   bancada?: string;
-  /** pedir_bancada: para onde o agente quer trocar */
+  workspace?: string;
+  /** pedir_workspace: para onde o agente quer trocar */
   caminho?: string;
   nome?: string;
   /** agente: a sessão do terminal e o estado que o hook mandou; falta: quem pediu. Nos pedidos de tela, o terminal
-   *  do agente que pediu: a tela faz no workspace dele, não no que está à vista */
+   *  do agente que pediu: a tela faz na bancada dele, não no que está à vista */
   sessao?: number;
   estado?: string;
   agente?: string;
@@ -86,14 +88,14 @@ function ondeFica(r: P.Retangulo): string {
 }
 
 /** O que está na tela, em texto, para o agente saber onde o usuário está. */
-export function descreverTela(ws: W.Workspaces, bancadas: Bancadas | null, visoes: Visao[] | null, zoom = 100): string {
+export function descreverTela(ws: W.Bancadas, workspaces: Workspaces | null, visoes: Visao[] | null, zoom = 100): string {
   const l: string[] = [];
-  if (bancadas?.ativa) l.push(`Bancada aberta: ${bancadas.ativa.nome} (${bancadas.ativa.caminho}).`);
-  const outras = bancadas?.bancadas.filter((b) => b.caminho !== bancadas.ativa?.caminho).map((b) => b.nome) ?? [];
-  if (outras.length) l.push(`Outras bancadas: ${outras.join(", ")}.`);
+  if (workspaces?.ativa) l.push(`Workspace aberto: ${workspaces.ativa.nome} (${workspaces.ativa.caminho}).`);
+  const outras = workspaces?.workspaces.filter((b) => b.caminho !== workspaces.ativa?.caminho).map((b) => b.nome) ?? [];
+  if (outras.length) l.push(`Outros workspaces: ${outras.join(", ")}.`);
   if (visoes?.length) l.push(`Visões no menu: ${visoes.map((v) => v.nome).join(", ")}.`);
-  const nomeWs = (k: string) => (k === W.GERAL ? "o da bancada" : `o do documento "${ws.info[k]?.titulo ?? k}"`);
-  l.push(`Workspace ativo: ${nomeWs(ws.ativo)}. Abertos: ${ws.abertos.map(nomeWs).join("; ")}.`);
+  const nomeWs = (k: string) => (k === W.GERAL ? "a do workspace" : `a do documento "${ws.info[k]?.titulo ?? k}"`);
+  l.push(`Bancada ativa: ${nomeWs(ws.ativo)}. Abertas: ${ws.abertos.map(nomeWs).join("; ")}.`);
   const e = ws.estados[ws.ativo];
   if (e) {
     const ativa = janelaAtiva(e);
@@ -126,8 +128,8 @@ interface Troca {
 }
 
 /**
- * Comando do app: o usuário escreve (ou dita, com Win+H) o que quer e um agente faz pelo MCP — trocar de bancada,
- * abrir itens, criar coisas, arrumar o painel. Não é de nenhuma bancada. A conversa fica guardada e as últimas trocas
+ * Comando do app: o usuário escreve (ou dita, com Win+H) o que quer e um agente faz pelo MCP — trocar de workspace,
+ * abrir itens, criar coisas, arrumar o painel. Não é de nenhum workspace. A conversa fica guardada e as últimas trocas
  * vão junto, então dá para dizer "abre aquele" ou "agora muda o status dele".
  */
 export function ComandoAgente({ descricao }: { descricao: string }) {
@@ -283,7 +285,7 @@ export function ComandoAgente({ descricao }: { descricao: string }) {
               className="campo"
               rows={1}
               value={texto}
-              placeholder="Ex.: vai na bancada Firefly e cria um personagem chamado Kaylee, mecânica da nave…"
+              placeholder="Ex.: vai no workspace Firefly e cria um personagem chamado Kaylee, mecânica da nave…"
               onChange={(e) => setTexto(e.target.value)}
               onKeyDown={teclas}
               disabled={!agente}

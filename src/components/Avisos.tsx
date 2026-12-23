@@ -387,7 +387,7 @@ export function SecaoHooks() {
     <>
       <h4>Status dos agentes (hooks)</h4>
       <p className="dica">
-        Com os hooks, o próprio agente avisa quando começou, quando está esperando você e quando terminou: o workspace
+        Com os hooks, o próprio agente avisa quando começou, quando está esperando você e quando terminou: a bancada
         dele ganha a carinha colorida e o sininho avisa. O hook é o <code>atelier-mcp</code> que já está instalado; ele só
         age em terminais do atelier e manda só o evento (nunca a conversa). O arquivo do agente ganha backup antes.
       </p>
@@ -411,13 +411,13 @@ const DICAS: Record<EstadoAgente | "sem", string> = {
   parado: "Agente parado", sem: "Sem agente",
 };
 
-/** A carinha do agente de um workspace, na cor do status (esperando, trabalhando, terminou, parado, sem). */
+/** A carinha do agente de uma bancada, na cor do status (esperando, trabalhando, terminou, parado, sem). */
 export function CarinhaAgente({ estado, temAgente }: { estado: EstadoAgente | null; temAgente: boolean }) {
   const e = estado ?? (temAgente ? "parado" : "sem");
   return <span className={`carinha ${CORES[e]}`} title={DICAS[e]}><Bot size={13} /></span>;
 }
 
-/** Vai até o agente desta sessão (o App troca de workspace e foca o terminal dele). */
+/** Vai até o agente desta sessão (o App troca de bancada e foca o terminal dele). */
 export function irAoAgente(sessao: number) {
   window.dispatchEvent(new CustomEvent("atelier:ir-agente", { detail: sessao }));
 }

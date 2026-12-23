@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use atelier_core::api::{Estado, rotas};
 use atelier_core::aposentar;
-use atelier_core::bancada::{self, Bancada, Config};
+use atelier_core::workspace::{self, Workspace, Config};
 use atelier_core::conversa::banco as conv_banco;
 use atelier_core::db;
 use atelier_core::explorador;
@@ -101,14 +101,14 @@ struct NoTeste {
 }
 
 impl NoTeste {
-    fn novo(nome: &str, bancadas: Vec<Bancada>, watcher_debounce: Option<Duration>) -> Self {
+    fn novo(nome: &str, workspaces: Vec<Workspace>, watcher_debounce: Option<Duration>) -> Self {
         let tmp = PastaTemp::nova(nome);
         let chaveiro = Arc::new(ChaveiroMemoria::novo());
         let mut cfg = Config::default();
-        if let Some(primeira) = bancadas.first() {
+        if let Some(primeira) = workspaces.first() {
             cfg.ativa = Some(primeira.caminho.clone());
         }
-        cfg.bancadas = bancadas;
+        cfg.workspaces = workspaces;
         let cfg = Arc::new(RwLock::new(cfg));
         let (tx_tela, rx_tela) = broadcast::channel(512);
         let (tx_tela_texto, _) = broadcast::channel(512);
@@ -157,33 +157,33 @@ impl NoTeste {
         self.gerente.enderecos_ouvintes()[0]
     }
 
-    fn caminho_bancada(&self, nome: &str) -> Option<String> {
+    fn caminho_workspace(&self, nome: &str) -> Option<String> {
         self.cfg
             .read()
             .unwrap()
-            .bancadas
+            .workspaces
             .iter()
             .find(|b| b.nome == nome)
             .map(|b| b.caminho.clone())
     }
 
-    fn abrir_banco(&self, caminho_bancada: &str) -> Connection {
+    fn abrir_banco(&self, caminho_workspace: &str) -> Connection {
         let dev = self.device();
-        db::abrir_com_device(&bancada::banco_da(caminho_bancada), &dev).unwrap()
+        db::abrir_com_device(&workspace::banco_da(caminho_workspace), &dev).unwrap()
     }
 }
 
-fn criar_bancada_com_item(
+fn criar_workspace_com_item(
     pasta_atelier: &Path,
     nome: &str,
     slug: &str,
     titulo_inicial: &str,
-) -> (Bancada, String) {
+) -> (Workspace, String) {
     let dir = pasta_atelier.join("bancadas").join(slug);
     std::fs::create_dir_all(dir.join("itens")).unwrap();
     let caminho = dir.to_string_lossy().to_string();
     let dev = DeviceLocal::carregar_ou_criar_em(pasta_atelier).unwrap();
-    let conn = db::abrir_com_device(&bancada::banco_da(&caminho), &dev).unwrap();
+    let conn = db::abrir_com_device(&workspace::banco_da(&caminho), &dev).unwrap();
     let tipo_id = db::criar_tipo(&conn, &json!({ "nome": "Nota", "icone": "📝" })).unwrap();
     db::criar_item(
         &conn,
@@ -194,7 +194,7 @@ fn criar_bancada_com_item(
         }),
     )
     .unwrap();
-    let bancada_id: String = conn
+    let workspace_id: String = conn
         .query_row(
             "SELECT valor FROM sync_meta WHERE chave = 'bancada_id'",
             [],
@@ -202,11 +202,11 @@ fn criar_bancada_com_item(
         )
         .unwrap();
     (
-        Bancada {
+        Workspace {
             nome: nome.to_string(),
             caminho,
         },
-        bancada_id,
+        workspace_id,
     )
 }
 
@@ -252,12 +252,12 @@ async fn parear_por_qr_com_aprovacao(
     servidor: &mut NoTeste,
     cliente: &NoTeste,
     papel: PapelDispositivo,
-    bancadas_autorizadas: Vec<String>,
+    workspaces_autorizados: Vec<String>,
     nome_dispositivo: &str,
 ) -> ResultadoEntrarRede {
     let dados_qr = servidor
         .gerente
-        .iniciar_pareamento(papel, bancadas_autorizadas)
+        .iniciar_pareamento(papel, workspaces_autorizados)
         .await
         .unwrap();
     let cli_g = Arc::clone(&cliente.gerente);
@@ -285,9 +285,9 @@ async fn parear_por_qr_com_aprovacao(
 async fn montar_par_conectado(
     prefixo: &str,
     watcher_debounce: Option<Duration>,
-) -> (NoTeste, NoTeste, Bancada, String, String, String) {
+) -> (NoTeste, NoTeste, Workspace, String, String, String) {
     let mut no_a = NoTeste::novo(&format!("{prefixo}-a"), Vec::new(), watcher_debounce);
-    let (banc_a, bancada_id) = criar_bancada_com_item(
+    let (banc_a, workspace_id) = criar_workspace_com_item(
         no_a.tmp.path(),
         "Principal",
         "principal",
@@ -295,7 +295,7 @@ async fn montar_par_conectado(
     );
     {
         let mut cfg = no_a.cfg.write().unwrap();
-        cfg.bancadas.push(banc_a.clone());
+        cfg.workspaces.push(banc_a.clone());
         cfg.ativa = Some(banc_a.caminho.clone());
     }
     let no_b = NoTeste::novo(&format!("{prefixo}-b"), Vec::new(), watcher_debounce);
@@ -324,11 +324,11 @@ async fn montar_par_conectado(
 
     aguardar_ate(
         Duration::from_secs(8),
-        || no_b.caminho_bancada("Principal").is_some(),
+        || no_b.caminho_workspace("Principal").is_some(),
         "bancada Principal conciliada em B",
     )
     .await;
-    let caminho_b = no_b.caminho_bancada("Principal").unwrap();
+    let caminho_b = no_b.caminho_workspace("Principal").unwrap();
 
     {
         let mut cfg_b = no_b.cfg.write().unwrap();
@@ -352,7 +352,7 @@ async fn montar_par_conectado(
     )
     .await;
 
-    (no_a, no_b, banc_a, caminho_b, bancada_id, dono_id)
+    (no_a, no_b, banc_a, caminho_b, workspace_id, dono_id)
 }
 
 fn hex_minusculo(bytes: &[u8]) -> String {
@@ -518,8 +518,8 @@ async fn http_req_json(
     (status, parsed)
 }
 
-async fn subir_servidor_http(no: &NoTeste, caminho_bancada: &str) -> (u16, tokio::task::JoinHandle<()>) {
-    let conn = no.abrir_banco(caminho_bancada);
+async fn subir_servidor_http(no: &NoTeste, caminho_workspace: &str) -> (u16, tokio::task::JoinHandle<()>) {
+    let conn = no.abrir_banco(caminho_workspace);
     let banco = Estado::com_rede_para_teste(
         conn,
         no.cfg.clone(),
@@ -537,7 +537,7 @@ async fn subir_servidor_http(no: &NoTeste, caminho_bancada: &str) -> (u16, tokio
 
 fn validar_payload_202_padrao(
     body: &Value,
-    bancada_id_esperado: &str,
+    workspace_id_esperado: &str,
     uuid_esperado: &str,
     rel_esperado: &str,
     tamanho_esperado: u64,
@@ -548,7 +548,7 @@ fn validar_payload_202_padrao(
         matches!(status, "baixando" | "par_offline" | "rede_inativa"),
         "status 202 inesperado: {body}"
     );
-    assert_eq!(body["bancada_id"], json!(bancada_id_esperado), "{body}");
+    assert_eq!(body["bancada_id"], json!(workspace_id_esperado), "{body}");
     assert_eq!(body["arquivo_uuid"], json!(uuid_esperado), "{body}");
     assert_eq!(body["caminho_relativo"], json!(rel_esperado), "{body}");
     assert_eq!(body["tamanho_bytes"], json!(tamanho_esperado), "{body}");
@@ -561,7 +561,7 @@ fn validar_payload_202_padrao(
 
 #[tokio::test]
 async fn e2e_1_manifesto_p1_executavel_e_aposentados_fora_de_p2() {
-    let (no_a, no_b, banc_a, caminho_b, bancada_id, _dono_id) =
+    let (no_a, no_b, banc_a, caminho_b, workspace_id, _dono_id) =
         montar_par_conectado("e2e1", None).await;
     let pasta_a = PathBuf::from(&banc_a.caminho);
     let pasta_b = PathBuf::from(&caminho_b);
@@ -604,7 +604,7 @@ async fn e2e_1_manifesto_p1_executavel_e_aposentados_fora_de_p2() {
         (a_notas.arquivo_uuid, a_run.arquivo_uuid, a_zip.arquivo_uuid)
     };
 
-    no_a.gerente.notificar_bancada_suja(&banc_a.caminho);
+    no_a.gerente.notificar_workspace_sujo(&banc_a.caminho);
 
     // 1. Confirma chegada do manifesto P1 em B para os 3 arquivos.
     aguardar_ate(
@@ -732,7 +732,7 @@ async fn e2e_1_manifesto_p1_executavel_e_aposentados_fora_de_p2() {
     // 5. Hidratação explícita em P0 traz `aposentados/antigo.zip` byte-a-byte.
     let hid = no_b
         .gerente
-        .enfileirar_hidratacao_p0(&bancada_id, "aposentados/antigo.zip")
+        .enfileirar_hidratacao_p0(&workspace_id, "aposentados/antigo.zip")
         .unwrap();
     assert!(matches!(
         hid,
@@ -742,7 +742,7 @@ async fn e2e_1_manifesto_p1_executavel_e_aposentados_fora_de_p2() {
 
     let hidratou = no_b
         .gerente
-        .aguardar_hidratacao_p0(&bancada_id, &uuid_zip, Duration::from_secs(10))
+        .aguardar_hidratacao_p0(&workspace_id, &uuid_zip, Duration::from_secs(10))
         .await
         .unwrap();
     assert!(hidratou, "aposentados/antigo.zip deveria hidratar em P0");
@@ -773,7 +773,7 @@ async fn e2e_1_manifesto_p1_executavel_e_aposentados_fora_de_p2() {
 
 #[tokio::test]
 async fn e2e_2_retomada_chunk_2_5mb_apos_desconexao_e_crlf_byte_a_byte() {
-    let (no_a, no_b, banc_a, caminho_b, bancada_id, _dono_id) =
+    let (no_a, no_b, banc_a, caminho_b, workspace_id, _dono_id) =
         montar_par_conectado("e2e2", None).await;
     let pasta_a = PathBuf::from(&banc_a.caminho);
     let pasta_b = PathBuf::from(&caminho_b);
@@ -830,7 +830,7 @@ async fn e2e_2_retomada_chunk_2_5mb_apos_desconexao_e_crlf_byte_a_byte() {
         let fim = inicio + TAMANHO_CHUNK_CARGA;
         let (ok_count, completo) = gravar_chunk_staging(
             no_b.tmp.path(),
-            &bancada_id,
+            &workspace_id,
             &arq_a.arquivo_uuid,
             rel,
             &arq_a.sha256_total,
@@ -846,7 +846,7 @@ async fn e2e_2_retomada_chunk_2_5mb_apos_desconexao_e_crlf_byte_a_byte() {
 
     let pasta_stg = pasta_staging_arquivo(
         no_b.tmp.path(),
-        &bancada_id,
+        &workspace_id,
         &arq_a.arquivo_uuid,
         &arq_a.sha256_total,
     )
@@ -939,7 +939,7 @@ async fn e2e_2_retomada_chunk_2_5mb_apos_desconexao_e_crlf_byte_a_byte() {
 
 #[tokio::test]
 async fn e2e_3_preempcao_p0_menores_primeiro_sobre_p2_pesado() {
-    let (no_a, no_b, banc_a, caminho_b, bancada_id, _dono_id) =
+    let (no_a, no_b, banc_a, caminho_b, workspace_id, _dono_id) =
         montar_par_conectado("e2e3", None).await;
     let pasta_a = PathBuf::from(&banc_a.caminho);
     let pasta_b = PathBuf::from(&caminho_b);
@@ -958,7 +958,7 @@ async fn e2e_3_preempcao_p0_menores_primeiro_sobre_p2_pesado() {
         let stg_dir = PastaTemp::nova("e2e3-fila");
         let mut fila = FilaCarga::nova();
         let par = [0x11u8; 32];
-        let aut_banc: HashSet<String> = [bancada_id.clone()].into_iter().collect();
+        let aut_banc: HashSet<String> = [workspace_id.clone()].into_iter().collect();
 
         let arq_pesado = sync_arq_de_bytes(
             "u-pesado-p2",
@@ -987,15 +987,15 @@ async fn e2e_3_preempcao_p0_menores_primeiro_sobre_p2_pesado() {
 
         // Enfileira pesado em P2 primeiro, depois 120 KiB em P0, depois 8 KiB em P0.
         assert!(
-            fila.enfileirar_p2(stg_dir.path(), &bancada_id, "Principal", &arq_pesado)
+            fila.enfileirar_p2(stg_dir.path(), &workspace_id, "Principal", &arq_pesado)
                 .unwrap()
         );
         assert!(
-            fila.enfileirar_p0(stg_dir.path(), &bancada_id, "Principal", &arq_120k)
+            fila.enfileirar_p0(stg_dir.path(), &workspace_id, "Principal", &arq_120k)
                 .unwrap()
         );
         assert!(
-            fila.enfileirar_p0(stg_dir.path(), &bancada_id, "Principal", &arq_8k)
+            fila.enfileirar_p0(stg_dir.path(), &workspace_id, "Principal", &arq_8k)
                 .unwrap()
         );
 
@@ -1017,7 +1017,7 @@ async fn e2e_3_preempcao_p0_menores_primeiro_sobre_p2_pesado() {
         // Simula conclusão de chunk 0 do pesado no staging.
         gravar_chunk_staging(
             stg_dir.path(),
-            &bancada_id,
+            &workspace_id,
             &arq_pesado.arquivo_uuid,
             &arq_pesado.caminho_relativo,
             &arq_pesado.sha256_total,
@@ -1031,13 +1031,13 @@ async fn e2e_3_preempcao_p0_menores_primeiro_sobre_p2_pesado() {
 
         // Promove pesado de P2 → P0 sem duplicar staging nem tarefa!
         assert!(
-            fila.enfileirar_p0(stg_dir.path(), &bancada_id, "Principal", &arq_pesado)
+            fila.enfileirar_p0(stg_dir.path(), &workspace_id, "Principal", &arq_pesado)
                 .unwrap()
         );
         let snap = fila.snapshot_ui();
         assert_eq!(snap.p0_pendentes, 3, "pesado promovido + 2 P0 = 3 em P0");
         assert_eq!(snap.p2_pendentes, 0, "nenhuma tarefa duplicada em P2");
-        let prog_pesado = fila.progresso_tarefa(&bancada_id, "u-pesado-p2").unwrap();
+        let prog_pesado = fila.progresso_tarefa(&workspace_id, "u-pesado-p2").unwrap();
         assert_eq!(
             prog_pesado.0, TAMANHO_CHUNK_CARGA as u64,
             "promoção P2 -> P0 deve preservar chunk 0 já baixado no staging"
@@ -1065,7 +1065,7 @@ async fn e2e_3_preempcao_p0_menores_primeiro_sobre_p2_pesado() {
         .unwrap();
         conv_banco::uuid_da_conversa(&conn_a, cid).unwrap()
     };
-    no_a.gerente.notificar_bancada_suja(&banc_a.caminho);
+    no_a.gerente.notificar_workspace_sujo(&banc_a.caminho);
 
     aguardar_ate(
         Duration::from_secs(8),
@@ -1137,7 +1137,7 @@ async fn e2e_3_preempcao_p0_menores_primeiro_sobre_p2_pesado() {
     // 1. Enfileira P2 na bancada em B, depois promove os dois anexos da conversa em P0.
     let n_p2 = no_b
         .gerente
-        .enfileirar_p2_pendentes_bancada(&bancada_id)
+        .enfileirar_p2_pendentes_workspace(&workspace_id)
         .unwrap();
     assert_eq!(n_p2, 3);
 
@@ -1147,7 +1147,7 @@ async fn e2e_3_preempcao_p0_menores_primeiro_sobre_p2_pesado() {
 
     let n_promo = no_b
         .gerente
-        .enfileirar_pasta_p0(&bancada_id, &format!("conversas/{conv_uuid}"))
+        .enfileirar_pasta_p0(&workspace_id, &format!("conversas/{conv_uuid}"))
         .unwrap();
     assert_eq!(n_promo, 2);
 
@@ -1218,7 +1218,7 @@ async fn e2e_3_preempcao_p0_menores_primeiro_sobre_p2_pesado() {
 
 #[tokio::test]
 async fn e2e_4_move_delete_overwrite_vs_edit_preserva_atelier_versoes() {
-    let (no_a, no_b, banc_a, caminho_b, _bancada_id, _dono_id) =
+    let (no_a, no_b, banc_a, caminho_b, _workspace_id, _dono_id) =
         montar_par_conectado("e2e4", None).await;
     let pasta_a = PathBuf::from(&banc_a.caminho);
     let pasta_b = PathBuf::from(&caminho_b);
@@ -1236,7 +1236,7 @@ async fn e2e_4_move_delete_overwrite_vs_edit_preserva_atelier_versoes() {
         let a2 = arquivos::registrar_arquivo_local(&conn_a, &pasta_a, rel2).unwrap();
         (a1.arquivo_uuid, a2.arquivo_uuid)
     };
-    no_a.gerente.notificar_bancada_suja(&banc_a.caminho);
+    no_a.gerente.notificar_workspace_sujo(&banc_a.caminho);
 
     aguardar_ate(
         Duration::from_secs(10),
@@ -1440,7 +1440,7 @@ async fn e2e_5_sanitizacao_traversal_reservados_zip_bomb_e_case_collision() {
     {
         let dir = PastaTemp::nova("e2e5-chunk-srv");
         let dev = DeviceLocal::para_teste("dev-e2e5-srv", "linux");
-        let conn = db::abrir_com_device(&bancada::banco_da(&dir.path().to_string_lossy()), &dev).unwrap();
+        let conn = db::abrir_com_device(&workspace::banco_da(&dir.path().to_string_lossy()), &dev).unwrap();
         let k = ChaveSimetrica::de_bytes([0x42; 32]);
 
         for invalido in [
@@ -1452,7 +1452,7 @@ async fn e2e_5_sanitizacao_traversal_reservados_zip_bomb_e_case_collision() {
         ] {
             let ped = MensagemCarga::ChunkPedido {
                 pedido_id: 1,
-                bancada_id: "b-sanit".into(),
+                workspace_id: "b-sanit".into(),
                 arquivo_uuid: "u-inv".into(),
                 caminho_relativo: invalido.into(),
                 sha256_total: "a".repeat(64),
@@ -1489,7 +1489,7 @@ async fn e2e_5_sanitizacao_traversal_reservados_zip_bomb_e_case_collision() {
 
             let ped_sym = MensagemCarga::ChunkPedido {
                 pedido_id: 2,
-                bancada_id: "b-sanit".into(),
+                workspace_id: "b-sanit".into(),
                 arquivo_uuid: reg.arquivo_uuid,
                 caminho_relativo: rel.into(),
                 sha256_total: reg.sha256_total,
@@ -1561,13 +1561,13 @@ async fn e2e_5_sanitizacao_traversal_reservados_zip_bomb_e_case_collision() {
     {
         let dir = PastaTemp::nova("e2e5-caixa");
         let pasta_atelier = dir.path().join("atelier");
-        let pasta_bancada = dir.path().join("bancada");
+        let pasta_workspace = dir.path().join("bancada");
         std::fs::create_dir_all(&pasta_atelier).unwrap();
-        std::fs::create_dir_all(pasta_bancada.join("itens/doc")).unwrap();
+        std::fs::create_dir_all(pasta_workspace.join("itens/doc")).unwrap();
 
         let dev = DeviceLocal::carregar_ou_criar_em(&pasta_atelier).unwrap();
         let conn = db::abrir_com_device(
-            &bancada::banco_da(&pasta_bancada.to_string_lossy()),
+            &workspace::banco_da(&pasta_workspace.to_string_lossy()),
             &dev,
         )
         .unwrap();
@@ -1666,7 +1666,7 @@ async fn e2e_5_sanitizacao_traversal_reservados_zip_bomb_e_case_collision() {
 
         let fin_v = finalizar_arquivo_staging_com_modo(
             &pasta_atelier,
-            &pasta_bancada,
+            &pasta_workspace,
             &conn,
             "b-caixa",
             uuid_v,
@@ -1676,7 +1676,7 @@ async fn e2e_5_sanitizacao_traversal_reservados_zip_bomb_e_case_collision() {
         .unwrap();
         let fin_p = finalizar_arquivo_staging_com_modo(
             &pasta_atelier,
-            &pasta_bancada,
+            &pasta_workspace,
             &conn,
             "b-caixa",
             uuid_p,
@@ -1687,11 +1687,11 @@ async fn e2e_5_sanitizacao_traversal_reservados_zip_bomb_e_case_collision() {
         assert_eq!(fin_v.caminho_final_rel, "itens/doc/Nota.md");
         assert_eq!(fin_p.caminho_final_rel, "itens/doc/nota.1234abcd.md");
         assert_eq!(
-            std::fs::read(pasta_bancada.join("itens/doc/Nota.md")).unwrap(),
+            std::fs::read(pasta_workspace.join("itens/doc/Nota.md")).unwrap(),
             dados_vencedor
         );
         assert_eq!(
-            std::fs::read(pasta_bancada.join("itens/doc/nota.1234abcd.md")).unwrap(),
+            std::fs::read(pasta_workspace.join("itens/doc/nota.1234abcd.md")).unwrap(),
             dados_perdedor
         );
         // M1: `caminho_local_efetivo` salvo no banco e watcher reconhece `nota.1234abcd.md`
@@ -1702,8 +1702,8 @@ async fn e2e_5_sanitizacao_traversal_reservados_zip_bomb_e_case_collision() {
             Some("itens/doc/nota.1234abcd.md")
         );
         let sup_m1 = atelier_core::rede::watcher::MapaSupressaoEco::default();
-        let res_rec = atelier_core::rede::watcher::reconciliar_bancada_inicial(
-            &pasta_bancada,
+        let res_rec = atelier_core::rede::watcher::reconciliar_workspace_inicial(
+            &pasta_workspace,
             "b-caixa",
             &dev,
             &sup_m1,
@@ -1736,11 +1736,11 @@ async fn e2e_5_sanitizacao_traversal_reservados_zip_bomb_e_case_collision() {
     //      sem `caminho_relativo` no payload!) → funciona ponta-a-ponta!
     {
         let mut no_a = NoTeste::novo("e2e5-comp-a", Vec::new(), None);
-        let (banc_a, bancada_id) =
-            criar_bancada_com_item(no_a.tmp.path(), "Principal", "principal", "Base Comp");
+        let (banc_a, workspace_id) =
+            criar_workspace_com_item(no_a.tmp.path(), "Principal", "principal", "Base Comp");
         {
             let mut cfg = no_a.cfg.write().unwrap();
-            cfg.bancadas.push(banc_a.clone());
+            cfg.workspaces.push(banc_a.clone());
             cfg.ativa = Some(banc_a.caminho.clone());
         }
         let no_comp = NoTeste::novo("e2e5-comp-c", Vec::new(), None);
@@ -1756,7 +1756,7 @@ async fn e2e_5_sanitizacao_traversal_reservados_zip_bomb_e_case_collision() {
             &mut no_a,
             &no_comp,
             PapelDispositivo::Companion,
-            vec![bancada_id.clone()],
+            vec![workspace_id.clone()],
             "Android Companion E2E5",
         )
         .await;
@@ -1765,9 +1765,9 @@ async fn e2e_5_sanitizacao_traversal_reservados_zip_bomb_e_case_collision() {
         let cat_a = CatalogoDono::abrir(&no_a.gerente.caminho_catalogo()).unwrap();
         let estado_conf = cat_a.reconstruir_estado_atual().unwrap();
         let anel_a = no_a.chaveiro.carregar_anel(&dono_id).unwrap().unwrap();
-        let (chave_ver, k_bancada) = anel_a
-            .k_bancada
-            .get(&bancada_id)
+        let (chave_ver, k_workspace) = anel_a
+            .k_workspace
+            .get(&workspace_id)
             .unwrap()
             .iter()
             .max_by_key(|(v, _)| **v)
@@ -1820,11 +1820,11 @@ async fn e2e_5_sanitizacao_traversal_reservados_zip_bomb_e_case_collision() {
                 origem: "local".into(),
                 criado_em: db::agora(),
             };
-            let sel = selar_op_p1(&bancada_id, &op_conv, &k_bancada, chave_ver, &comp_sk).unwrap();
+            let sel = selar_op_p1(&workspace_id, &op_conv, &k_workspace, chave_ver, &comp_sk).unwrap();
             let err = abrir_e_validar_op_p1(
-                &bancada_id,
+                &workspace_id,
                 &sel,
-                |v| (v == chave_ver).then_some(&k_bancada),
+                |v| (v == chave_ver).then_some(&k_workspace),
                 &estado_conf,
                 &dono_id,
                 agora as i64,
@@ -1926,22 +1926,22 @@ async fn e2e_5_sanitizacao_traversal_reservados_zip_bomb_e_case_collision() {
             err_dir_move.to_string().contains(PREFIXO_NAO_AUTORIZADO),
             "aplicador direto deve continuar rejeitando com PREFIXO_NAO_AUTORIZADO, veio: {err_dir_move:?}"
         );
-        let sel_move = selar_op_p1(&bancada_id, &op_move_conv, &k_bancada, chave_ver, &comp_sk).unwrap();
+        let sel_move = selar_op_p1(&workspace_id, &op_move_conv, &k_workspace, chave_ver, &comp_sk).unwrap();
         let res_move = aplicar_lote_remoto(
             &conn_a,
             Some(&pasta_a),
-            &bancada_id,
+            &workspace_id,
             &comp_dev.device_id,
             &dev_a,
             &SyncOpsLote {
-                bancada_id: bancada_id.clone(),
+                workspace_id: workspace_id.clone(),
                 chave_versao: chave_ver,
                 seq_inicio: 10,
                 seq_fim: 10,
                 mais_disponiveis: false,
                 ops: vec![sel_move],
             },
-            |v| (v == chave_ver).then_some(&k_bancada),
+            |v| (v == chave_ver).then_some(&k_workspace),
             &estado_conf,
             &dono_id,
             (agora + 60) as i64,
@@ -2011,22 +2011,22 @@ async fn e2e_5_sanitizacao_traversal_reservados_zip_bomb_e_case_collision() {
                 err_dir_tomb.to_string().contains(PREFIXO_NAO_AUTORIZADO),
                 "aplicador direto deve rejeitar tombstone proibido com PREFIXO_NAO_AUTORIZADO: {err_dir_tomb:?}"
             );
-            let sel = selar_op_p1(&bancada_id, &op_tomb_mal, &k_bancada, chave_ver, &comp_sk).unwrap();
+            let sel = selar_op_p1(&workspace_id, &op_tomb_mal, &k_workspace, chave_ver, &comp_sk).unwrap();
             let res_lote = aplicar_lote_remoto(
                 &conn_a,
                 Some(&pasta_a),
-                &bancada_id,
+                &workspace_id,
                 &comp_dev.device_id,
                 &dev_a,
                 &SyncOpsLote {
-                    bancada_id: bancada_id.clone(),
+                    workspace_id: workspace_id.clone(),
                     chave_versao: chave_ver,
                     seq_inicio: seq_n,
                     seq_fim: seq_n,
                     mais_disponiveis: false,
                     ops: vec![sel],
                 },
-                |v| (v == chave_ver).then_some(&k_bancada),
+                |v| (v == chave_ver).then_some(&k_workspace),
                 &estado_conf,
                 &dono_id,
                 (agora + 100) as i64,
@@ -2075,22 +2075,22 @@ async fn e2e_5_sanitizacao_traversal_reservados_zip_bomb_e_case_collision() {
             origem: "local".into(),
             criado_em: db::agora(),
         };
-        let sel_desc = selar_op_p1(&bancada_id, &op_tomb_desc, &k_bancada, chave_ver, &comp_sk).unwrap();
+        let sel_desc = selar_op_p1(&workspace_id, &op_tomb_desc, &k_workspace, chave_ver, &comp_sk).unwrap();
         let res_desc = aplicar_lote_remoto(
             &conn_a,
             Some(&pasta_a),
-            &bancada_id,
+            &workspace_id,
             &comp_dev.device_id,
             &dev_a,
             &SyncOpsLote {
-                bancada_id: bancada_id.clone(),
+                workspace_id: workspace_id.clone(),
                 chave_versao: chave_ver,
                 seq_inicio: 13,
                 seq_fim: 13,
                 mais_disponiveis: false,
                 ops: vec![sel_desc],
             },
-            |v| (v == chave_ver).then_some(&k_bancada),
+            |v| (v == chave_ver).then_some(&k_workspace),
             &estado_conf,
             &dono_id,
             (agora + 120) as i64,
@@ -2132,22 +2132,22 @@ async fn e2e_5_sanitizacao_traversal_reservados_zip_bomb_e_case_collision() {
             origem: "local".into(),
             criado_em: db::agora(),
         };
-        let sel_leg = selar_op_p1(&bancada_id, &op_tomb_legitimo, &k_bancada, chave_ver, &comp_sk).unwrap();
+        let sel_leg = selar_op_p1(&workspace_id, &op_tomb_legitimo, &k_workspace, chave_ver, &comp_sk).unwrap();
         let res_leg = aplicar_lote_remoto(
             &conn_a,
             Some(&pasta_a),
-            &bancada_id,
+            &workspace_id,
             &comp_dev.device_id,
             &dev_a,
             &SyncOpsLote {
-                bancada_id: bancada_id.clone(),
+                workspace_id: workspace_id.clone(),
                 chave_versao: chave_ver,
                 seq_inicio: 14,
                 seq_fim: 14,
                 mais_disponiveis: false,
                 ops: vec![sel_leg],
             },
-            |v| (v == chave_ver).then_some(&k_bancada),
+            |v| (v == chave_ver).then_some(&k_workspace),
             &estado_conf,
             &dono_id,
             (agora + 140) as i64,
@@ -2247,26 +2247,26 @@ async fn e2e_5_sanitizacao_traversal_reservados_zip_bomb_e_case_collision() {
             origem: "local".into(),
             criado_em: db::agora(),
         };
-        let sel_p1 = selar_op_p1(&bancada_id, &op_proib_conv, &k_bancada, chave_ver, &comp_sk).unwrap();
+        let sel_p1 = selar_op_p1(&workspace_id, &op_proib_conv, &k_workspace, chave_ver, &comp_sk).unwrap();
         let sel_p2 =
-            selar_op_p1(&bancada_id, &op_proib_tomb_apos, &k_bancada, chave_ver, &comp_sk).unwrap();
-        let sel_ok = selar_op_p1(&bancada_id, &op_ok_itens, &k_bancada, chave_ver, &comp_sk).unwrap();
+            selar_op_p1(&workspace_id, &op_proib_tomb_apos, &k_workspace, chave_ver, &comp_sk).unwrap();
+        let sel_ok = selar_op_p1(&workspace_id, &op_ok_itens, &k_workspace, chave_ver, &comp_sk).unwrap();
 
         let res_misto = aplicar_lote_remoto(
             &conn_a,
             Some(&pasta_a),
-            &bancada_id,
+            &workspace_id,
             &comp_dev.device_id,
             &dev_a,
             &SyncOpsLote {
-                bancada_id: bancada_id.clone(),
+                workspace_id: workspace_id.clone(),
                 chave_versao: chave_ver,
                 seq_inicio: 15,
                 seq_fim: 17,
                 mais_disponiveis: false,
                 ops: vec![sel_p1, sel_p2, sel_ok],
             },
-            |v| (v == chave_ver).then_some(&k_bancada),
+            |v| (v == chave_ver).then_some(&k_workspace),
             &estado_conf,
             &dono_id,
             (agora + 160) as i64,
@@ -2303,7 +2303,7 @@ async fn e2e_5_sanitizacao_traversal_reservados_zip_bomb_e_case_collision() {
         op_forjada.seq = 18;
         op_forjada.op_id = "op-comp-lote-proib-sig-forjada".into();
         let mut sel_forjada =
-            selar_op_p1(&bancada_id, &op_forjada, &k_bancada, chave_ver, &comp_sk).unwrap();
+            selar_op_p1(&workspace_id, &op_forjada, &k_workspace, chave_ver, &comp_sk).unwrap();
         sel_forjada.assinatura_ed25519[0] ^= 0xFF;
         let mut op_nao_aplicar = op_ok_itens.clone();
         op_nao_aplicar.seq = 19;
@@ -2312,22 +2312,22 @@ async fn e2e_5_sanitizacao_traversal_reservados_zip_bomb_e_case_collision() {
         op_nao_aplicar.payload["arquivo_uuid"] = json!(uuid_nao_aplicar);
         op_nao_aplicar.payload["caminho_relativo"] = json!("itens/nao_pode_aplicar.txt");
         let sel_nao_aplicar =
-            selar_op_p1(&bancada_id, &op_nao_aplicar, &k_bancada, chave_ver, &comp_sk).unwrap();
+            selar_op_p1(&workspace_id, &op_nao_aplicar, &k_workspace, chave_ver, &comp_sk).unwrap();
         let err_fraude = aplicar_lote_remoto(
             &conn_a,
             Some(&pasta_a),
-            &bancada_id,
+            &workspace_id,
             &comp_dev.device_id,
             &dev_a,
             &SyncOpsLote {
-                bancada_id: bancada_id.clone(),
+                workspace_id: workspace_id.clone(),
                 chave_versao: chave_ver,
                 seq_inicio: 18,
                 seq_fim: 19,
                 mais_disponiveis: false,
                 ops: vec![sel_forjada, sel_nao_aplicar],
             },
-            |v| (v == chave_ver).then_some(&k_bancada),
+            |v| (v == chave_ver).then_some(&k_workspace),
             &estado_conf,
             &dono_id,
             (agora + 170) as i64,
@@ -2353,7 +2353,7 @@ async fn e2e_5_sanitizacao_traversal_reservados_zip_bomb_e_case_collision() {
 
 #[tokio::test]
 async fn e2e_6_lazy_load_nao_bloqueante_202_miniatura_vagas_e_restaurar_pasta() {
-    let (no_a, no_b, banc_a, caminho_b, bancada_id, _dono_id) =
+    let (no_a, no_b, banc_a, caminho_b, workspace_id, _dono_id) =
         montar_par_conectado("e2e6", None).await;
     let pasta_a = PathBuf::from(&banc_a.caminho);
     let pasta_b = PathBuf::from(&caminho_b);
@@ -2404,7 +2404,7 @@ async fn e2e_6_lazy_load_nao_bloqueante_202_miniatura_vagas_e_restaurar_pasta() 
             .to_string();
         (item_uuid, zip_rel, pasta_nome)
     };
-    no_a.gerente.notificar_bancada_suja(&banc_a.caminho);
+    no_a.gerente.notificar_workspace_sujo(&banc_a.caminho);
 
     // Aguarda item e manifestos P1 chegarem em B (ambos .zip permanecem remotos pois não entram em P2).
     aguardar_ate(
@@ -2535,7 +2535,7 @@ async fn e2e_6_lazy_load_nao_bloqueante_202_miniatura_vagas_e_restaurar_pasta() 
         assert_eq!(st_arq, 202);
         validar_payload_202_padrao(
             &body_arq,
-            &bancada_id,
+            &workspace_id,
             uuid_foto_6mb,
             "itens/doc6/foto_6mb.png",
             tam_6mb,
@@ -2544,7 +2544,7 @@ async fn e2e_6_lazy_load_nao_bloqueante_202_miniatura_vagas_e_restaurar_pasta() 
         assert_eq!(st_mini, 202);
         validar_payload_202_padrao(
             &body_mini,
-            &bancada_id,
+            &workspace_id,
             uuid_foto_6mb,
             "itens/doc6/foto_6mb.png",
             tam_6mb,
@@ -2569,7 +2569,7 @@ async fn e2e_6_lazy_load_nao_bloqueante_202_miniatura_vagas_e_restaurar_pasta() 
     assert_eq!(st_rest_big, 202);
     validar_payload_202_padrao(
         &body_rest_big,
-        &bancada_id,
+        &workspace_id,
         uuid_zip_6mb,
         &zip_grande_rel,
         tam_6mb,
@@ -2626,7 +2626,7 @@ async fn e2e_6_lazy_load_nao_bloqueante_202_miniatura_vagas_e_restaurar_pasta() 
     assert_eq!(st_off, 202);
     validar_payload_202_padrao(
         &body_off,
-        &bancada_id,
+        &workspace_id,
         uuid_foto_6mb,
         "itens/doc6/foto_6mb.png",
         tam_6mb,
@@ -2642,7 +2642,7 @@ async fn e2e_6_lazy_load_nao_bloqueante_202_miniatura_vagas_e_restaurar_pasta() 
 #[tokio::test]
 async fn e2e_7_watcher_notify_atelierignore_sem_eco_e_mcp_hidratar() {
     // Liga `WatcherBancadas` REAL com debounce curto de teste em A e B conectados.
-    let (no_a, no_b, banc_a, caminho_b, bancada_id, _dono_id) =
+    let (no_a, no_b, banc_a, caminho_b, workspace_id, _dono_id) =
         montar_par_conectado("e2e7", Some(Duration::from_millis(70))).await;
     let pasta_a = PathBuf::from(&banc_a.caminho);
     let pasta_b = PathBuf::from(&caminho_b);
@@ -2793,7 +2793,7 @@ async fn e2e_7_watcher_notify_atelierignore_sem_eco_e_mcp_hidratar() {
     assert_eq!(st_big, 202, "{body_big}");
     validar_payload_202_padrao(
         &body_big,
-        &bancada_id,
+        &workspace_id,
         uuid_big_mcp,
         "itens/w/grande_6mb.bin",
         tam_6mb,
@@ -2836,7 +2836,7 @@ async fn e2e_7_watcher_notify_atelierignore_sem_eco_e_mcp_hidratar() {
 
 #[tokio::test]
 async fn e2e_8_c1_conflito_concorrente_com_watcher_ativo_e_edicao_sequencial_limpa() {
-    let (no_a, mut no_b, banc_a, caminho_b, _bancada_id, _dono_id) =
+    let (no_a, mut no_b, banc_a, caminho_b, _workspace_id, _dono_id) =
         montar_par_conectado("e2e8", Some(Duration::from_millis(60))).await;
     let pasta_a = PathBuf::from(&banc_a.caminho);
     let pasta_b = PathBuf::from(&caminho_b);
@@ -3025,11 +3025,11 @@ async fn e2e_9_a1_finalizacao_concorrente_sem_backup_espurio_nem_tombstone() {
     {
         let tmp = PastaTemp::nova("a1-conc");
         let pasta_atelier = tmp.path().join("atelier");
-        let pasta_bancada = tmp.path().join("bancada");
+        let pasta_workspace = tmp.path().join("bancada");
         std::fs::create_dir_all(&pasta_atelier).unwrap();
-        std::fs::create_dir_all(pasta_bancada.join("itens/a1")).unwrap();
+        std::fs::create_dir_all(pasta_workspace.join("itens/a1")).unwrap();
         let dev = DeviceLocal::carregar_ou_criar_em(&pasta_atelier).unwrap();
-        let arq_db = bancada::banco_da(&pasta_bancada.to_string_lossy());
+        let arq_db = workspace::banco_da(&pasta_workspace.to_string_lossy());
 
         let dados: Vec<u8> = (0..(TAMANHO_CHUNK_CARGA + 9000))
             .map(|i| ((i * 29 + 7) % 251) as u8)
@@ -3091,7 +3091,7 @@ async fn e2e_9_a1_finalizacao_concorrente_sem_backup_espurio_nem_tombstone() {
             let f = Arc::clone(&fila);
             let b = Arc::clone(&barreira);
             let pa = pasta_atelier.clone();
-            let pb = pasta_bancada.clone();
+            let pb = pasta_workspace.clone();
             let dbp = arq_db.clone();
             let dev_c = dev.clone();
             let auuid = arq.arquivo_uuid.clone();
@@ -3113,7 +3113,7 @@ async fn e2e_9_a1_finalizacao_concorrente_sem_backup_espurio_nem_tombstone() {
                             &pa,
                             &pb,
                             &conn,
-                            &item.bancada_id,
+                            &item.workspace_id,
                             &item.arquivo_uuid,
                             &dev_c.device_id,
                             false,
@@ -3146,11 +3146,11 @@ async fn e2e_9_a1_finalizacao_concorrente_sem_backup_espurio_nem_tombstone() {
             "A1: finalização única não pode gerar backup espúrio"
         );
         assert!(
-            !pasta_bancada.join(PASTA_VERSOES_CONFLITO).exists(),
+            !pasta_workspace.join(PASTA_VERSOES_CONFLITO).exists(),
             "A1: .atelier-versoes/ não pode existir após finalização limpa"
         );
         assert_eq!(
-            std::fs::read(pasta_bancada.join("itens/a1/unico.bin")).unwrap(),
+            std::fs::read(pasta_workspace.join("itens/a1/unico.bin")).unwrap(),
             dados
         );
         let conn = db::abrir_com_device(&arq_db, &dev).unwrap();
@@ -3161,7 +3161,7 @@ async fn e2e_9_a1_finalizacao_concorrente_sem_backup_espurio_nem_tombstone() {
     }
 
     // Parte 2: Par real A↔B com watcher ativo em B e múltiplas hidratações P0 simultâneas.
-    let (no_a, no_b, banc_a, caminho_b, bancada_id, _dono_id) =
+    let (no_a, no_b, banc_a, caminho_b, workspace_id, _dono_id) =
         montar_par_conectado("e2e9a1", Some(Duration::from_millis(60))).await;
     let pasta_a = PathBuf::from(&banc_a.caminho);
     let pasta_b = PathBuf::from(&caminho_b);
@@ -3188,7 +3188,7 @@ async fn e2e_9_a1_finalizacao_concorrente_sem_backup_espurio_nem_tombstone() {
     let mut espera_handles = Vec::new();
     for _ in 0..4 {
         let g = Arc::clone(&no_b.gerente);
-        let bid = bancada_id.clone();
+        let bid = workspace_id.clone();
         espera_handles.push(tokio::spawn(async move {
             let est = tokio::task::spawn_blocking(move || {
                 g.enfileirar_hidratacao_p0(&bid, "itens/a1/grande.bin")
@@ -3242,11 +3242,11 @@ async fn e2e_9_a1_finalizacao_concorrente_sem_backup_espurio_nem_tombstone() {
 #[tokio::test]
 async fn e2e_10_a2_companion_tombstone_legitimo_e_rejeicao_maliciosa_sem_envenenar() {
     let mut no_a = NoTeste::novo("e2e10-a", Vec::new(), None);
-    let (banc_a, bancada_id) =
-        criar_bancada_com_item(no_a.tmp.path(), "Principal", "principal", "Base A2");
+    let (banc_a, workspace_id) =
+        criar_workspace_com_item(no_a.tmp.path(), "Principal", "principal", "Base A2");
     {
         let mut cfg = no_a.cfg.write().unwrap();
-        cfg.bancadas.push(banc_a.clone());
+        cfg.workspaces.push(banc_a.clone());
         cfg.ativa = Some(banc_a.caminho.clone());
     }
     let no_c = NoTeste::novo("e2e10-c", Vec::new(), None);
@@ -3262,7 +3262,7 @@ async fn e2e_10_a2_companion_tombstone_legitimo_e_rejeicao_maliciosa_sem_envenen
         &mut no_a,
         &no_c,
         PapelDispositivo::Companion,
-        vec![bancada_id.clone()],
+        vec![workspace_id.clone()],
         "Companion C",
     )
     .await;
@@ -3275,11 +3275,11 @@ async fn e2e_10_a2_companion_tombstone_legitimo_e_rejeicao_maliciosa_sem_envenen
 
     aguardar_ate(
         Duration::from_secs(8),
-        || no_c.caminho_bancada("Principal").is_some(),
+        || no_c.caminho_workspace("Principal").is_some(),
         "bancada Principal conciliada no Companion C",
     )
     .await;
-    let caminho_c = no_c.caminho_bancada("Principal").unwrap();
+    let caminho_c = no_c.caminho_workspace("Principal").unwrap();
     let pasta_a = PathBuf::from(&banc_a.caminho);
     let pasta_c = PathBuf::from(&caminho_c);
 
@@ -3308,7 +3308,7 @@ async fn e2e_10_a2_companion_tombstone_legitimo_e_rejeicao_maliciosa_sem_envenen
         let a3 = arquivos::registrar_arquivo_local(&conn_a, &pasta_a, rel_apos).unwrap();
         (a1, a2, a3)
     };
-    no_a.gerente.notificar_bancada_suja(&bancada_id);
+    no_a.gerente.notificar_workspace_sujo(&workspace_id);
 
     // Companion v0.6.0: o servidor NÃO empurra P1 de dados nem serve `chunk_pedido` genérico ao Companion;
     // o arquivo permitido NÃO chega ao Companion C (o app só lê por RPCs/P0 restrito).
@@ -3340,7 +3340,7 @@ async fn e2e_10_a2_companion_tombstone_legitimo_e_rejeicao_maliciosa_sem_envenen
             .unwrap()
             .expect("deveria emitir tombstone real localmente no Companion");
     }
-    no_c.gerente.notificar_bancada_suja(&bancada_id);
+    no_c.gerente.notificar_workspace_sujo(&workspace_id);
     tokio::time::sleep(Duration::from_millis(1500)).await;
     {
         let conn_a = no_a.abrir_banco(&banc_a.caminho);
@@ -3356,8 +3356,8 @@ async fn e2e_10_a2_companion_tombstone_legitimo_e_rejeicao_maliciosa_sem_envenen
     let sk_c = no_c.signing_key(&dono_id);
     let anel_a = no_a.chaveiro.carregar_anel(&dono_id).unwrap().unwrap();
     let (&v_banc, &k_banc_bytes) = anel_a
-        .k_bancada
-        .get(&bancada_id)
+        .k_workspace
+        .get(&workspace_id)
         .unwrap()
         .iter()
         .next_back()
@@ -3384,9 +3384,9 @@ async fn e2e_10_a2_companion_tombstone_legitimo_e_rejeicao_maliciosa_sem_envenen
     };
 
     let montar_e_aplicar = |seq: i64, op: SyncOp| {
-        let selada = selar_op_p1(&bancada_id, &op, &k_banc, v_banc, &sk_c).unwrap();
+        let selada = selar_op_p1(&workspace_id, &op, &k_banc, v_banc, &sk_c).unwrap();
         let lote = SyncOpsLote {
-            bancada_id: bancada_id.clone(),
+            workspace_id: workspace_id.clone(),
             chave_versao: v_banc,
             seq_inicio: seq,
             seq_fim: seq,
@@ -3397,7 +3397,7 @@ async fn e2e_10_a2_companion_tombstone_legitimo_e_rejeicao_maliciosa_sem_envenen
         aplicar_lote_remoto(
             &conn_a,
             Some(&pasta_a),
-            &bancada_id,
+            &workspace_id,
             &dev_c.device_id,
             &dev_a,
             &lote,
@@ -3531,9 +3531,9 @@ async fn e2e_10_a2_companion_tombstone_legitimo_e_rejeicao_maliciosa_sem_envenen
         origem: "local".into(),
         criado_em: db::agora(),
     };
-    let sel_uc = selar_op_p1(&bancada_id, &op_up_conv, &k_banc, v_banc, &sk_c).unwrap();
+    let sel_uc = selar_op_p1(&workspace_id, &op_up_conv, &k_banc, v_banc, &sk_c).unwrap();
     let err_uc = abrir_e_validar_op_p1(
-        &bancada_id,
+        &workspace_id,
         &sel_uc,
         |v| (v == v_banc).then_some(&k_banc),
         &estado_conf_a,
@@ -3581,9 +3581,9 @@ async fn e2e_10_a2_companion_tombstone_legitimo_e_rejeicao_maliciosa_sem_envenen
         origem: "local".into(),
         criado_em: db::agora(),
     };
-    let sel_ua = selar_op_p1(&bancada_id, &op_up_apos, &k_banc, v_banc, &sk_c).unwrap();
+    let sel_ua = selar_op_p1(&workspace_id, &op_up_apos, &k_banc, v_banc, &sk_c).unwrap();
     let err_ua = abrir_e_validar_op_p1(
-        &bancada_id,
+        &workspace_id,
         &sel_ua,
         |v| (v == v_banc).then_some(&k_banc),
         &estado_conf_a,
@@ -3632,7 +3632,7 @@ async fn e2e_10_a2_companion_tombstone_legitimo_e_rejeicao_maliciosa_sem_envenen
 async fn e2e_11_a3_symlink_intermediario_rejeitado_sem_tocar_externo() {
     use std::os::unix::fs::symlink;
 
-    let (no_a, no_b, banc_a, caminho_b, bancada_id, _dono_id) =
+    let (no_a, no_b, banc_a, caminho_b, workspace_id, _dono_id) =
         montar_par_conectado("e2e11a3", None).await;
     let pasta_a = PathBuf::from(&banc_a.caminho);
     let pasta_b = PathBuf::from(&caminho_b);
@@ -3655,7 +3655,7 @@ async fn e2e_11_a3_symlink_intermediario_rejeitado_sem_tocar_externo() {
         let conn_a = no_a.abrir_banco(&banc_a.caminho);
         arquivos::registrar_arquivo_local(&conn_a, &pasta_a, "itens/dados/segredo.txt").unwrap()
     };
-    no_a.gerente.notificar_bancada_suja(&bancada_id);
+    no_a.gerente.notificar_workspace_sujo(&workspace_id);
 
     // Aguarda o manifesto P1 chegar em B
     aguardar_ate(
@@ -3674,7 +3674,7 @@ async fn e2e_11_a3_symlink_intermediario_rejeitado_sem_tocar_externo() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     gravar_chunk_staging(
         no_b.tmp.path(),
-        &bancada_id,
+        &workspace_id,
         &arq_a.arquivo_uuid,
         "itens/dados/segredo.txt",
         &arq_a.sha256_total,
@@ -3690,7 +3690,7 @@ async fn e2e_11_a3_symlink_intermediario_rejeitado_sem_tocar_externo() {
             no_b.tmp.path(),
             &pasta_b,
             &conn_b,
-            &bancada_id,
+            &workspace_id,
             &arq_a.arquivo_uuid,
             &no_b.device().device_id,
             false,
@@ -3719,7 +3719,7 @@ async fn e2e_11_a3_symlink_intermediario_rejeitado_sem_tocar_externo() {
         let k = ChaveSimetrica::de_bytes([0x44; 32]);
         let ped = MensagemCarga::ChunkPedido {
             pedido_id: 777,
-            bancada_id: bancada_id.clone(),
+            workspace_id: workspace_id.clone(),
             arquivo_uuid: arq_a.arquivo_uuid.clone(),
             caminho_relativo: "itens/dados/segredo.txt".into(),
             sha256_total: arq_a.sha256_total.clone(),
@@ -3747,7 +3747,7 @@ async fn e2e_11_a3_symlink_intermediario_rejeitado_sem_tocar_externo() {
         let conn_a = no_a.abrir_banco(&banc_a.caminho);
         arquivos::registrar_remocao_local(&conn_a, "itens/dados/segredo.txt").unwrap();
     }
-    no_a.gerente.notificar_bancada_suja(&bancada_id);
+    no_a.gerente.notificar_workspace_sujo(&workspace_id);
 
     aguardar_ate(
         Duration::from_secs(10),
@@ -3783,7 +3783,7 @@ async fn e2e_11_a3_symlink_intermediario_rejeitado_sem_tocar_externo() {
 
 #[tokio::test]
 async fn e2e_12_m2_mesmo_sha256_download_simultaneo_e_tombstone_isolado() {
-    let (no_a, no_b, banc_a, caminho_b, bancada_id, _dono_id) =
+    let (no_a, no_b, banc_a, caminho_b, workspace_id, _dono_id) =
         montar_par_conectado("e2e12m2", None).await;
     let pasta_a = PathBuf::from(&banc_a.caminho);
     let pasta_b = PathBuf::from(&caminho_b);
@@ -3806,7 +3806,7 @@ async fn e2e_12_m2_mesmo_sha256_download_simultaneo_e_tombstone_isolado() {
     };
     assert_eq!(s1.sha256_total, s2.sha256_total, "mesmo SHA-256 esperado");
     assert_ne!(s1.arquivo_uuid, s2.arquivo_uuid, "UUIDs distintos esperados");
-    no_a.gerente.notificar_bancada_suja(&bancada_id);
+    no_a.gerente.notificar_workspace_sujo(&workspace_id);
 
     aguardar_ate(
         Duration::from_secs(15),
@@ -3843,7 +3843,7 @@ async fn e2e_12_m2_mesmo_sha256_download_simultaneo_e_tombstone_isolado() {
     for arq in [&iso1, &iso2] {
         gravar_chunk_staging(
             no_b.tmp.path(),
-            &bancada_id,
+            &workspace_id,
             &arq.arquivo_uuid,
             &arq.caminho_relativo,
             &arq.sha256_total,
@@ -3856,14 +3856,14 @@ async fn e2e_12_m2_mesmo_sha256_download_simultaneo_e_tombstone_isolado() {
     }
     let stg_iso1 = pasta_staging_arquivo(
         no_b.tmp.path(),
-        &bancada_id,
+        &workspace_id,
         &iso1.arquivo_uuid,
         &iso1.sha256_total,
     )
     .unwrap();
     let stg_iso2 = pasta_staging_arquivo(
         no_b.tmp.path(),
-        &bancada_id,
+        &workspace_id,
         &iso2.arquivo_uuid,
         &iso2.sha256_total,
     )

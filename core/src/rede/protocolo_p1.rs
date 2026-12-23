@@ -68,8 +68,9 @@ pub struct OpCifradaP1 {
 
 /// Entrada de bancada sincronizada dentro de `PayloadCatalogoSync`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct BancadaCatalogoSync {
-    pub bancada_id: String,
+pub struct WorkspaceCatalogoSync {
+    #[serde(rename = "bancada_id")]
+    pub workspace_id: String,
     pub nome: String,
     pub chave_versao_vigente: u32,
     pub chave_versao_cofre: u32,
@@ -104,7 +105,8 @@ pub struct PayloadCatalogoSync {
     #[serde(default)]
     pub envelopes: Vec<EnvelopeChave>,
     #[serde(default)]
-    pub bancadas: Vec<BancadaCatalogoSync>,
+    #[serde(rename = "bancadas")]
+    pub workspaces: Vec<WorkspaceCatalogoSync>,
     #[serde(default)]
     pub preferencias: Vec<PreferenciaGlobalSync>,
     #[serde(default)]
@@ -112,7 +114,8 @@ pub struct PayloadCatalogoSync {
     /// `bancada_id`s que este nó (`PapelDispositivo::Par`) possui localmente e sincroniza ativamente
     /// (nunca incluindo bancadas ocultas/privadas). Retrocompatível via `#[serde(default)]`.
     #[serde(default)]
-    pub minhas_bancadas_ativas: Vec<String>,
+    #[serde(rename = "minhas_bancadas_ativas")]
+    pub meus_workspaces_ativos: Vec<String>,
     /// `true` quando o emissor (v0.5.4+) entende as mensagens `MensagemP1::Chat*`.
     /// Pares v0.5.3 não enviam o campo e são lidos como `false` (`#[serde(default)]`).
     #[serde(default)]
@@ -138,7 +141,8 @@ pub struct CatalogoSyncSelado {
 /// Lote de operações cifradas trafegado em `MensagemP1::SyncOpsLote`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct SyncOpsLote {
-    pub bancada_id: String,
+    #[serde(rename = "bancada_id")]
+    pub workspace_id: String,
     pub chave_versao: u32,
     pub seq_inicio: i64,
     pub seq_fim: i64,
@@ -149,7 +153,8 @@ pub struct SyncOpsLote {
 /// Resumo verificável da fronteira P1 de uma bancada em relação a um par (§7.1).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct FronteiraP1 {
-    pub bancada_id: String,
+    #[serde(rename = "bancada_id")]
+    pub workspace_id: String,
     pub seq_alvo_congelado: i64,
     pub aplicado_ate_seq: i64,
     pub inbox_pendentes: u64,
@@ -173,7 +178,8 @@ pub enum MensagemP1 {
     },
     CatalogoSyncResposta(CatalogoSyncSelado),
     WatermarksPedido {
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         meu_max_seq_local: i64,
         meu_ultimo_hlc: String,
         poda_epoca: i64,
@@ -182,20 +188,23 @@ pub enum MensagemP1 {
         encarnacao_id: String,
     },
     WatermarksResposta {
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         seq_alvo_congelado: i64,
         ultimo_seq_que_tenho_de_ti: i64,
         poda_epoca: i64,
         poda_cutoff_hlc: String,
         precisa_rebase: bool,
         #[serde(default)]
-        bancada_ausente: bool,
+        #[serde(rename = "bancada_ausente")]
+        workspace_ausente: bool,
         #[serde(default)]
         encarnacao_id: String,
     },
     SyncOpsLote(SyncOpsLote),
     SyncAck {
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         ate_seq: i64,
         ultimo_hlc: String,
         aplicadas: u32,
@@ -204,7 +213,8 @@ pub enum MensagemP1 {
     },
     FronteiraP1(FronteiraP1),
     CofreWatermarksPedido {
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         meu_max_seq_local: i64,
         meu_ultimo_hlc: String,
         poda_epoca: i64,
@@ -213,7 +223,8 @@ pub enum MensagemP1 {
         encarnacao_id: String,
     },
     CofreWatermarksResposta {
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         seq_alvo_congelado: i64,
         ultimo_seq_que_tenho_de_ti: i64,
         poda_epoca: i64,
@@ -225,7 +236,8 @@ pub enum MensagemP1 {
         encarnacao_id: String,
     },
     CofreOpsLote {
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         chave_versao: u32,
         seq_inicio: i64,
         seq_fim: i64,
@@ -233,7 +245,8 @@ pub enum MensagemP1 {
         ops: Vec<OpCifradaP1>,
     },
     CofreAck {
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         ate_seq: i64,
         ultimo_hlc: String,
         aplicadas: u32,
@@ -470,14 +483,14 @@ fn hash_canonico_op(op: &SyncOp) -> ResRede<[u8; 32]> {
 /// `assinatura`), permitindo que um nó intermediário B retransmita uma op de A para C preservando
 /// a assinatura Ed25519 original de A mesmo com outro `seq` local e sob nova versão de `K_bancada`.
 pub fn bytes_para_assinar_op(
-    bancada_id: &str,
+    workspace_id: &str,
     op: &SyncOp,
     device_pub: &[u8; 32],
 ) -> ResRede<Vec<u8>> {
     let hash_canonico = hash_canonico_op(op)?;
     let mut buf = Vec::with_capacity(
         DOMINIO_ASSINATURA_OP.len()
-            + bancada_id.len()
+            + workspace_id.len()
             + op.op_id.len()
             + op.hlc.len()
             + op.tabela.len()
@@ -487,7 +500,7 @@ pub fn bytes_para_assinar_op(
             + 32,
     );
     buf.extend_from_slice(DOMINIO_ASSINATURA_OP);
-    buf.extend_from_slice(bancada_id.as_bytes());
+    buf.extend_from_slice(workspace_id.as_bytes());
     buf.push(0);
     buf.extend_from_slice(op.op_id.as_bytes());
     buf.push(0);
@@ -524,14 +537,14 @@ pub fn op_requer_sinal_atencao(op: &SyncOp) -> bool {
 }
 
 fn cifrar_envelope_op_p1_versao(
-    bancada_id: &str,
+    workspace_id: &str,
     op: &SyncOp,
     seq_envio: i64,
-    k_bancada: &ChaveSimetrica,
+    k_workspace: &ChaveSimetrica,
     chave_versao: u32,
     versao_formato: u8,
 ) -> ResRede<Vec<u8>> {
-    validar_campo_dominio(bancada_id, "bancada_id")?;
+    validar_campo_dominio(workspace_id, "bancada_id")?;
     validar_campo_dominio(&op.op_id, "op_id")?;
     validar_campo_dominio(&op.hlc, "hlc")?;
     validar_campo_dominio(&op.tabela, "tabela")?;
@@ -556,37 +569,37 @@ fn cifrar_envelope_op_p1_versao(
         )));
     }
 
-    let objeto_tag = calcular_objeto_tag(k_bancada.as_bytes(), &op.tabela, &op.entidade_uuid);
+    let objeto_tag = calcular_objeto_tag(k_workspace.as_bytes(), &op.tabela, &op.entidade_uuid);
     let cabecalho = CabecalhoObjeto {
         versao_formato,
         chave_versao,
-        key_id: k_bancada.key_id(),
+        key_id: k_workspace.key_id(),
         compressao: escolher_compressao(plaintext.len()),
         sinal_atencao: op_requer_sinal_atencao(op),
         objeto_tag,
     };
     let aad = AadObjeto {
-        escopo_id: format!("bancada:{bancada_id}"),
+        escopo_id: crate::contratos_v1::escopo_workspace(&workspace_id),
         chave_versao,
         tipo_objeto: "sync_op".to_string(),
         id_objeto: op.op_id.clone(),
     };
 
-    cifrar_objeto(k_bancada.as_bytes(), &cabecalho, &aad, &plaintext)
+    cifrar_objeto(k_workspace.as_bytes(), &cabecalho, &aad, &plaintext)
 }
 
 fn cifrar_envelope_op_p1(
-    bancada_id: &str,
+    workspace_id: &str,
     op: &SyncOp,
     seq_envio: i64,
-    k_bancada: &ChaveSimetrica,
+    k_workspace: &ChaveSimetrica,
     chave_versao: u32,
 ) -> ResRede<Vec<u8>> {
     cifrar_envelope_op_p1_versao(
-        bancada_id,
+        workspace_id,
         op,
         seq_envio,
-        k_bancada,
+        k_workspace,
         chave_versao,
         VERSAO_FORMATO,
     )
@@ -595,22 +608,22 @@ fn cifrar_envelope_op_p1(
 /// Variante de [`selar_op_p1`] com padding AEAD determinístico em faixas (`VERSAO_FORMATO_PADDED`, M1)
 /// para ingestão Zero-Knowledge no Librarian.
 pub fn selar_op_p1_padded(
-    bancada_id: &str,
+    workspace_id: &str,
     op: &SyncOp,
-    k_bancada: &ChaveSimetrica,
+    k_workspace: &ChaveSimetrica,
     chave_versao: u32,
     device_signing: &SigningKey,
 ) -> ResRede<OpCifradaP1> {
     let envelope_cifrado = cifrar_envelope_op_p1_versao(
-        bancada_id,
+        workspace_id,
         op,
         op.seq,
-        k_bancada,
+        k_workspace,
         chave_versao,
         VERSAO_FORMATO_PADDED,
     )?;
     let device_pub = device_signing.verifying_key().to_bytes();
-    let msg_assinar = bytes_para_assinar_op(bancada_id, op, &device_pub)?;
+    let msg_assinar = bytes_para_assinar_op(workspace_id, op, &device_pub)?;
     let assinatura_ed25519 = device_signing.sign(&msg_assinar).to_bytes().to_vec();
 
     Ok(OpCifradaP1 {
@@ -625,23 +638,23 @@ pub fn selar_op_p1_padded(
 /// Variante de [`selar_op_p1_retransmitida`] com padding AEAD determinístico em faixas (`VERSAO_FORMATO_PADDED`, M1).
 #[allow(clippy::too_many_arguments)]
 pub fn selar_op_p1_retransmitida_padded(
-    bancada_id: &str,
+    workspace_id: &str,
     op: &SyncOp,
     seq_envio: i64,
     autor_device_pub: [u8; 32],
     assinatura_original: Vec<u8>,
-    k_bancada: &ChaveSimetrica,
+    k_workspace: &ChaveSimetrica,
     chave_versao: u32,
 ) -> ResRede<OpCifradaP1> {
     let envelope_cifrado = cifrar_envelope_op_p1_versao(
-        bancada_id,
+        workspace_id,
         op,
         seq_envio,
-        k_bancada,
+        k_workspace,
         chave_versao,
         VERSAO_FORMATO_PADDED,
     )?;
-    let msg_assinar = bytes_para_assinar_op(bancada_id, op, &autor_device_pub)?;
+    let msg_assinar = bytes_para_assinar_op(workspace_id, op, &autor_device_pub)?;
     verificar_assinatura_estrita(
         &autor_device_pub,
         &assinatura_original,
@@ -660,15 +673,15 @@ pub fn selar_op_p1_retransmitida_padded(
 
 /// Serializa, cifra sob `K_bancada_vN` (AAD sem `dono_id`) e assina uma `SyncOp` para envio P1.
 pub fn selar_op_p1(
-    bancada_id: &str,
+    workspace_id: &str,
     op: &SyncOp,
-    k_bancada: &ChaveSimetrica,
+    k_workspace: &ChaveSimetrica,
     chave_versao: u32,
     device_signing: &SigningKey,
 ) -> ResRede<OpCifradaP1> {
-    let envelope_cifrado = cifrar_envelope_op_p1(bancada_id, op, op.seq, k_bancada, chave_versao)?;
+    let envelope_cifrado = cifrar_envelope_op_p1(workspace_id, op, op.seq, k_workspace, chave_versao)?;
     let device_pub = device_signing.verifying_key().to_bytes();
-    let msg_assinar = bytes_para_assinar_op(bancada_id, op, &device_pub)?;
+    let msg_assinar = bytes_para_assinar_op(workspace_id, op, &device_pub)?;
     let assinatura_ed25519 = device_signing.sign(&msg_assinar).to_bytes().to_vec();
 
     Ok(OpCifradaP1 {
@@ -685,16 +698,16 @@ pub fn selar_op_p1(
 /// autêntico multi-hop (A → B → C).
 #[allow(clippy::too_many_arguments)]
 pub fn selar_op_p1_retransmitida(
-    bancada_id: &str,
+    workspace_id: &str,
     op: &SyncOp,
     seq_envio: i64,
     autor_device_pub: [u8; 32],
     assinatura_original: Vec<u8>,
-    k_bancada: &ChaveSimetrica,
+    k_workspace: &ChaveSimetrica,
     chave_versao: u32,
 ) -> ResRede<OpCifradaP1> {
-    let envelope_cifrado = cifrar_envelope_op_p1(bancada_id, op, seq_envio, k_bancada, chave_versao)?;
-    let msg_assinar = bytes_para_assinar_op(bancada_id, op, &autor_device_pub)?;
+    let envelope_cifrado = cifrar_envelope_op_p1(workspace_id, op, seq_envio, k_workspace, chave_versao)?;
+    let msg_assinar = bytes_para_assinar_op(workspace_id, op, &autor_device_pub)?;
     verificar_assinatura_estrita(
         &autor_device_pub,
         &assinatura_original,
@@ -750,7 +763,7 @@ fn validar_politica_papel_op_p1(papel: PapelDispositivo, op: &SyncOp) -> Result<
         PapelDispositivo::Companion => {
             if matches!(
                 op.tabela.as_str(),
-                "conversas" | "conversa_tarefas" | "conversa_eventos" | "workspaces"
+                "conversas" | "conversa_tarefas" | "conversa_eventos" | crate::contratos_v1::TABELA_SYNC_BANCADAS_WIRE
             ) {
                 return Err(format!(
                     "dispositivo com papel 'companion' não pode sincronizar operações na tabela '{}'",
@@ -806,7 +819,7 @@ fn validar_politica_papel_op_p1(papel: PapelDispositivo, op: &SyncOp) -> Result<
 /// 7. Aplica política de papel (`Companion`/`Librarian`) após toda a verificação criptográfica.
 /// 8. Popula `op.assinatura = Some(op_cifrada.assinatura_ed25519)` para persistência e relay multi-hop.
 pub fn abrir_e_validar_op_p1<'a, F>(
-    bancada_id: &str,
+    workspace_id: &str,
     op_cifrada: &OpCifradaP1,
     obter_chave_versao: F,
     estado_confianca: &EstadoConfianca,
@@ -817,7 +830,7 @@ where
     F: Fn(u32) -> Option<&'a ChaveSimetrica>,
 {
     match abrir_e_validar_op_p1_detalhada(
-        bancada_id,
+        workspace_id,
         op_cifrada,
         obter_chave_versao,
         estado_confianca,
@@ -833,7 +846,7 @@ where
 /// criptográfico (`Err`, que aborta o lote inteiro) de uma op isolada autêntica mas proibida
 /// por política de papel de dispositivo ativo (`Ok(OpP1Validada::ProibidaPorPapel)`).
 pub(crate) fn abrir_e_validar_op_p1_detalhada<'a, F>(
-    bancada_id: &str,
+    workspace_id: &str,
     op_cifrada: &OpCifradaP1,
     obter_chave_versao: F,
     estado_confianca: &EstadoConfianca,
@@ -843,7 +856,7 @@ pub(crate) fn abrir_e_validar_op_p1_detalhada<'a, F>(
 where
     F: Fn(u32) -> Option<&'a ChaveSimetrica>,
 {
-    validar_campo_dominio(bancada_id, "bancada_id")?;
+    validar_campo_dominio(workspace_id, "bancada_id")?;
     validar_campo_dominio(&op_cifrada.op_id, "op_id")?;
     if op_cifrada.seq <= 0 {
         return Err(ErroRede::FormatoInvalido(format!(
@@ -865,7 +878,7 @@ where
     //    - `Suspenso` ou desconhecido: sempre rejeitado;
     //    - `Revogado`: somente se `chave_versao > 0 && chave_versao <= versao_corte_para(pub, escopo)`;
     //    - `Aposentado`: mesmo corte de `chave_versao` + teto opcional `ultimo_seq_aposentado`.
-    let escopo_id = format!("bancada:{bancada_id}");
+    let escopo_id = crate::contratos_v1::escopo_workspace(&workspace_id);
     let cabecalho = desserializar_cabecalho(&op_cifrada.envelope_cifrado)?;
     let (registro, teto_seq_aposentado) = exigir_dispositivo_autor_op(
         estado_confianca,
@@ -876,9 +889,9 @@ where
     )?;
 
     // 2. Localizar versão da chave e decifrar com AAD esperado.
-    let k_bancada = obter_chave_versao(cabecalho.chave_versao).ok_or_else(|| {
+    let k_workspace = obter_chave_versao(cabecalho.chave_versao).ok_or_else(|| {
         ErroRede::Cripto(format!(
-            "chave de bancada '{bancada_id}' versão {} indisponível",
+            "chave de bancada '{workspace_id}' versão {} indisponível",
             cabecalho.chave_versao
         ))
     })?;
@@ -889,7 +902,7 @@ where
         id_objeto: op_cifrada.op_id.clone(),
     };
     let (cabecalho_dec, plaintext) = decifrar_objeto(
-        k_bancada.as_bytes(),
+        k_workspace.as_bytes(),
         &aad,
         &op_cifrada.envelope_cifrado,
         LIMITE_DESCOMPRESSAO_OP,
@@ -923,7 +936,7 @@ where
             op.device_id, registro.device_id
         )));
     }
-    let tag_esperada = calcular_objeto_tag(k_bancada.as_bytes(), &op.tabela, &op.entidade_uuid);
+    let tag_esperada = calcular_objeto_tag(k_workspace.as_bytes(), &op.tabela, &op.entidade_uuid);
     if cabecalho_dec.objeto_tag != tag_esperada {
         return Err(ErroRede::FormatoInvalido(
             "objeto_tag do cabeçalho diverge de (tabela, entidade_uuid)".into(),
@@ -932,7 +945,7 @@ where
 
     // 4. Assinatura Ed25519 estrita sobre o domínio canônico independente de nó
     //    (SEMPRE validada ANTES da política de papel para jamais mascarar fraude/forja como A2!).
-    let msg_assinar = bytes_para_assinar_op(bancada_id, &op, &op_cifrada.device_pub)?;
+    let msg_assinar = bytes_para_assinar_op(workspace_id, &op, &op_cifrada.device_pub)?;
     verificar_assinatura_estrita(
         &op_cifrada.device_pub,
         &op_cifrada.assinatura_ed25519,
@@ -1396,9 +1409,9 @@ impl EstadoParFronteiraP1 {
             && self.sem_lacunas()
     }
 
-    pub fn como_fronteira(&self, bancada_id: &str) -> FronteiraP1 {
+    pub fn como_fronteira(&self, workspace_id: &str) -> FronteiraP1 {
         FronteiraP1 {
-            bancada_id: bancada_id.to_string(),
+            workspace_id: workspace_id.to_string(),
             seq_alvo_congelado: self.seq_alvo_congelado,
             aplicado_ate_seq: self.aplicado_ate_seq,
             inbox_pendentes: self.inbox_pendentes,
@@ -1437,29 +1450,29 @@ impl RastreadorFronteiraP1 {
 
     /// Registra que `par_pub` respondeu `bancada_ausente = true` para `bancada_id`, dispensando
     /// a exigência de fronteira para esta combinação até que o par passe a possuir a bancada.
-    pub fn marcar_bancada_ausente(&mut self, bancada_id: &str, par_pub: [u8; 32]) {
-        let chave = (bancada_id.to_string(), par_pub);
+    pub fn marcar_workspace_ausente(&mut self, workspace_id: &str, par_pub: [u8; 32]) {
+        let chave = (workspace_id.to_string(), par_pub);
         self.estados.remove(&chave);
         self.ausentes_no_par.insert(chave);
     }
 
     /// Remove a marcação de `bancada_ausente` para `(bancada_id, par_pub)`.
-    pub fn limpar_bancada_ausente(&mut self, bancada_id: &str, par_pub: &[u8; 32]) {
+    pub fn limpar_workspace_ausente(&mut self, workspace_id: &str, par_pub: &[u8; 32]) {
         self.ausentes_no_par
-            .remove(&(bancada_id.to_string(), *par_pub));
+            .remove(&(workspace_id.to_string(), *par_pub));
     }
 
     /// Informa se `par_pub` declarou explicitamente que não possui `bancada_id` localmente.
-    pub fn bancada_ausente_no_par(&self, bancada_id: &str, par_pub: &[u8; 32]) -> bool {
+    pub fn workspace_ausente_no_par(&self, workspace_id: &str, par_pub: &[u8; 32]) -> bool {
         self.ausentes_no_par
-            .contains(&(bancada_id.to_string(), *par_pub))
+            .contains(&(workspace_id.to_string(), *par_pub))
     }
 
     /// Congela o alvo anunciado por `par_pub` para `bancada_id` na rodada atual,
     /// inicializando ou avançando `aplicado_ate_seq` a partir do watermark local conhecido.
     pub fn congelar_alvo(
         &mut self,
-        bancada_id: &str,
+        workspace_id: &str,
         par_pub: [u8; 32],
         seq_alvo_congelado: i64,
         aplicado_ate_seq_inicial: i64,
@@ -1467,10 +1480,10 @@ impl RastreadorFronteiraP1 {
         let alvo = seq_alvo_congelado.max(0);
         let base = aplicado_ate_seq_inicial.max(0);
         self.ausentes_no_par
-            .remove(&(bancada_id.to_string(), par_pub));
+            .remove(&(workspace_id.to_string(), par_pub));
         let entry = self
             .estados
-            .entry((bancada_id.to_string(), par_pub))
+            .entry((workspace_id.to_string(), par_pub))
             .or_insert_with(|| EstadoParFronteiraP1 {
                 seq_alvo_congelado: alvo,
                 aplicado_ate_seq: base,
@@ -1483,7 +1496,7 @@ impl RastreadorFronteiraP1 {
             entry.seqs_fora_de_ordem.retain(|&s| s > base);
             entry.drenar_contiguos();
         }
-        entry.como_fronteira(bancada_id)
+        entry.como_fronteira(workspace_id)
     }
 
     /// Registra que o `seq` proveniente de `par_pub` na `bancada_id` foi recebido/aplicado.
@@ -1492,15 +1505,15 @@ impl RastreadorFronteiraP1 {
     /// que aguardavam em `seqs_fora_de_ordem`. Se `seq > aplicado_ate_seq + 1`, marca lacuna.
     pub fn registrar_seq_aplicado(
         &mut self,
-        bancada_id: &str,
+        workspace_id: &str,
         par_pub: [u8; 32],
         seq: i64,
     ) -> FronteiraP1 {
         self.ausentes_no_par
-            .remove(&(bancada_id.to_string(), par_pub));
+            .remove(&(workspace_id.to_string(), par_pub));
         let entry = self
             .estados
-            .entry((bancada_id.to_string(), par_pub))
+            .entry((workspace_id.to_string(), par_pub))
             .or_insert_with(|| EstadoParFronteiraP1 {
                 seq_alvo_congelado: 0,
                 aplicado_ate_seq: 0,
@@ -1515,7 +1528,7 @@ impl RastreadorFronteiraP1 {
                 entry.seqs_fora_de_ordem.insert(seq);
             }
         }
-        entry.como_fronteira(bancada_id)
+        entry.como_fronteira(workspace_id)
     }
 
     /// Registra a aplicação de um lote contíguo `seq_inicio..=seq_fim` proveniente de `par_pub`.
@@ -1526,17 +1539,17 @@ impl RastreadorFronteiraP1 {
     /// `seqs_fora_de_ordem` para sinalizar lacuna real até que o intervalo anterior chegue.
     pub fn registrar_intervalo_aplicado(
         &mut self,
-        bancada_id: &str,
+        workspace_id: &str,
         par_pub: [u8; 32],
         seq_inicio: i64,
         seq_fim: i64,
         seqs_presentes: &[i64],
     ) -> FronteiraP1 {
         self.ausentes_no_par
-            .remove(&(bancada_id.to_string(), par_pub));
+            .remove(&(workspace_id.to_string(), par_pub));
         let entry = self
             .estados
-            .entry((bancada_id.to_string(), par_pub))
+            .entry((workspace_id.to_string(), par_pub))
             .or_insert_with(|| EstadoParFronteiraP1 {
                 seq_alvo_congelado: 0,
                 aplicado_ate_seq: 0,
@@ -1559,7 +1572,7 @@ impl RastreadorFronteiraP1 {
                 }
             }
         }
-        entry.como_fronteira(bancada_id)
+        entry.como_fronteira(workspace_id)
     }
 
     /// Remove todas as entradas rastreadas (ex.: ao pausar a rede).
@@ -1571,13 +1584,13 @@ impl RastreadorFronteiraP1 {
     /// Atualiza a contagem de operações presas na caixa de entrada causal (`sync_inbox`).
     pub fn atualizar_inbox(
         &mut self,
-        bancada_id: &str,
+        workspace_id: &str,
         par_pub: [u8; 32],
         inbox_pendentes: u64,
     ) -> FronteiraP1 {
         let entry = self
             .estados
-            .entry((bancada_id.to_string(), par_pub))
+            .entry((workspace_id.to_string(), par_pub))
             .or_insert_with(|| EstadoParFronteiraP1 {
                 seq_alvo_congelado: 0,
                 aplicado_ate_seq: 0,
@@ -1585,30 +1598,30 @@ impl RastreadorFronteiraP1 {
                 inbox_pendentes,
             });
         entry.inbox_pendentes = inbox_pendentes;
-        entry.como_fronteira(bancada_id)
+        entry.como_fronteira(workspace_id)
     }
 
     /// Consulta o estado consolidado [`FronteiraP1`] para `(bancada_id, par_pub)`.
-    pub fn fronteira(&self, bancada_id: &str, par_pub: &[u8; 32]) -> Option<FronteiraP1> {
+    pub fn fronteira(&self, workspace_id: &str, par_pub: &[u8; 32]) -> Option<FronteiraP1> {
         self.estados
-            .get(&(bancada_id.to_string(), *par_pub))
-            .map(|e| e.como_fronteira(bancada_id))
+            .get(&(workspace_id.to_string(), *par_pub))
+            .map(|e| e.como_fronteira(workspace_id))
     }
 
     /// Consulta os detalhes internos (incluindo `seqs_fora_de_ordem`) de `(bancada_id, par_pub)`.
     pub fn detalhes(
         &self,
-        bancada_id: &str,
+        workspace_id: &str,
         par_pub: &[u8; 32],
     ) -> Option<&EstadoParFronteiraP1> {
-        self.estados.get(&(bancada_id.to_string(), *par_pub))
+        self.estados.get(&(workspace_id.to_string(), *par_pub))
     }
 
     /// Remove o rastreamento de `(bancada_id, par_pub)`.
-    pub fn remover(&mut self, bancada_id: &str, par_pub: &[u8; 32]) -> Option<EstadoParFronteiraP1> {
+    pub fn remover(&mut self, workspace_id: &str, par_pub: &[u8; 32]) -> Option<EstadoParFronteiraP1> {
         self.ausentes_no_par
-            .remove(&(bancada_id.to_string(), *par_pub));
-        self.estados.remove(&(bancada_id.to_string(), *par_pub))
+            .remove(&(workspace_id.to_string(), *par_pub));
+        self.estados.remove(&(workspace_id.to_string(), *par_pub))
     }
 
     /// Remove todas as bancadas rastreadas para `par_pub` (ex.: desconexão do par).
@@ -1618,9 +1631,9 @@ impl RastreadorFronteiraP1 {
     }
 
     /// Remove todos os pares rastreados para `bancada_id` (ex.: Selective Sync desabilitou a bancada).
-    pub fn remover_bancada(&mut self, bancada_id: &str) {
-        self.estados.retain(|(bid, _), _| bid != bancada_id);
-        self.ausentes_no_par.retain(|(bid, _)| bid != bancada_id);
+    pub fn remover_workspace(&mut self, workspace_id: &str) {
+        self.estados.retain(|(bid, _), _| bid != workspace_id);
+        self.ausentes_no_par.retain(|(bid, _)| bid != workspace_id);
     }
 
     /// Regra de rebase após poda (§5.2): um nó que retorna com watermark mais antigo que a época
@@ -1834,7 +1847,7 @@ mod testes {
     }
 
     #[test]
-    fn op_p1_round_trip_e_rotacao_de_chave_bancada() {
+    fn op_p1_round_trip_e_rotacao_de_chave_workspace() {
         let cen = montar_cenario_rede();
         let k1 = ChaveSimetrica::de_bytes([0xA1; 32]);
         let k2 = ChaveSimetrica::de_bytes([0xB2; 32]);
@@ -2073,10 +2086,10 @@ mod testes {
 
         // M1: Op de dispositivo Revogado em bancada criada APÓS a revogação (versao_corte == 0)
         // mesmo com HLC retroativo e chave_versao = 1 -> REJEITADA!
-        let sel_rev_bancada_nova =
+        let sel_rev_workspace_nova =
             selar_op_p1("bancada-pos-rev", &op_rev_hlc_retro, &k1, 1, &cen.dev_revogado).unwrap();
         assert!(matches!(
-            abrir_e_validar_op_p1("bancada-pos-rev", &sel_rev_bancada_nova, obter_k, &cen.estado, DONO_ID, AGORA_MS),
+            abrir_e_validar_op_p1("bancada-pos-rev", &sel_rev_workspace_nova, obter_k, &cen.estado, DONO_ID, AGORA_MS),
             Err(ErroRede::DispositivoRevogado(_))
         ));
 
@@ -2113,10 +2126,10 @@ mod testes {
             Err(ErroRede::NaoAutorizado(_))
         ));
         // - Em bancada criada após a aposentadoria (versao_corte == 0) -> REJEITADA!
-        let sel_apo_bancada_nova =
+        let sel_apo_workspace_nova =
             selar_op_p1("bancada-pos-apo", &op_apo, &k1, 1, &cen.dev_aposentado).unwrap();
         assert!(matches!(
-            abrir_e_validar_op_p1("bancada-pos-apo", &sel_apo_bancada_nova, obter_k, &cen.estado, DONO_ID, AGORA_MS),
+            abrir_e_validar_op_p1("bancada-pos-apo", &sel_apo_workspace_nova, obter_k, &cen.estado, DONO_ID, AGORA_MS),
             Err(ErroRede::NaoAutorizado(_))
         ));
 
@@ -2174,7 +2187,7 @@ mod testes {
         assert!(mais);
 
         let lote_valido = SyncOpsLote {
-            bancada_id: "b1".into(),
+            workspace_id: "b1".into(),
             chave_versao: 1,
             seq_inicio: 1,
             seq_fim: 64,
@@ -2185,7 +2198,7 @@ mod testes {
 
         // 65 ops -> rejeitado por `validar_limites_lote`
         let lote_65 = SyncOpsLote {
-            bancada_id: "b1".into(),
+            workspace_id: "b1".into(),
             chave_versao: 1,
             seq_inicio: 1,
             seq_fim: 65,
@@ -2204,7 +2217,7 @@ mod testes {
         assert!(mais_bytes);
 
         let lote_estourado = SyncOpsLote {
-            bancada_id: "b1".into(),
+            workspace_id: "b1".into(),
             chave_versao: 1,
             seq_inicio: 1,
             seq_fim: 3,
@@ -2225,7 +2238,7 @@ mod testes {
         assert!(mais_unico);
         assert!(
             validar_limites_lote(&SyncOpsLote {
-                bancada_id: "b1".into(),
+                workspace_id: "b1".into(),
                 chave_versao: 1,
                 seq_inicio: 10,
                 seq_fim: 10,
@@ -2242,7 +2255,7 @@ mod testes {
         assert!(mais_antes);
         assert!(matches!(
             validar_limites_lote(&SyncOpsLote {
-                bancada_id: "b1".into(),
+                workspace_id: "b1".into(),
                 chave_versao: 1,
                 seq_inicio: 10,
                 seq_fim: 11,
@@ -2256,7 +2269,7 @@ mod testes {
         let op_gigante = criar_op_falsa(12, MAX_BYTES_OP_UNICA_CIFRADA + 1);
         assert!(matches!(
             validar_limites_lote(&SyncOpsLote {
-                bancada_id: "b1".into(),
+                workspace_id: "b1".into(),
                 chave_versao: 1,
                 seq_inicio: 12,
                 seq_fim: 12,
@@ -2313,8 +2326,8 @@ mod testes {
                 }],
             }],
             envelopes: vec![env],
-            bancadas: vec![BancadaCatalogoSync {
-                bancada_id: "bancada-principal".into(),
+            workspaces: vec![WorkspaceCatalogoSync {
+                workspace_id: "bancada-principal".into(),
                 nome: "Principal".into(),
                 chave_versao_vigente: 2,
                 chave_versao_cofre: 1,
@@ -2323,7 +2336,7 @@ mod testes {
             }],
             preferencias: vec![],
             meus_enderecos: vec![],
-            minhas_bancadas_ativas: vec![],
+            meus_workspaces_ativos: vec![],
             suporta_sync_chat: false,
             canais: vec![],
         };
@@ -2526,7 +2539,7 @@ mod testes {
             (
                 "watermarks_pedido",
                 MensagemP1::WatermarksPedido {
-                    bancada_id: "b1".into(),
+                    workspace_id: "b1".into(),
                     meu_max_seq_local: 10,
                     meu_ultimo_hlc: "0000019780000000-0000-dev-a".into(),
                     poda_epoca: 1,
@@ -2537,20 +2550,20 @@ mod testes {
             (
                 "watermarks_resposta",
                 MensagemP1::WatermarksResposta {
-                    bancada_id: "b1".into(),
+                    workspace_id: "b1".into(),
                     seq_alvo_congelado: 15,
                     ultimo_seq_que_tenho_de_ti: 8,
                     poda_epoca: 1,
                     poda_cutoff_hlc: "".into(),
                     precisa_rebase: false,
-                    bancada_ausente: false,
+                    workspace_ausente: false,
                     encarnacao_id: "enc-b-1".into(),
                 },
             ),
             (
                 "sync_ops_lote",
                 MensagemP1::SyncOpsLote(SyncOpsLote {
-                    bancada_id: "b1".into(),
+                    workspace_id: "b1".into(),
                     chave_versao: 1,
                     seq_inicio: 1,
                     seq_fim: 1,
@@ -2561,7 +2574,7 @@ mod testes {
             (
                 "sync_ack",
                 MensagemP1::SyncAck {
-                    bancada_id: "b1".into(),
+                    workspace_id: "b1".into(),
                     ate_seq: 15,
                     ultimo_hlc: "0000019780000000-0001-dev-a".into(),
                     aplicadas: 5,
@@ -2572,7 +2585,7 @@ mod testes {
             (
                 "fronteira_p1",
                 MensagemP1::FronteiraP1(FronteiraP1 {
-                    bancada_id: "b1".into(),
+                    workspace_id: "b1".into(),
                     seq_alvo_congelado: 15,
                     aplicado_ate_seq: 15,
                     inbox_pendentes: 0,
@@ -2583,7 +2596,7 @@ mod testes {
             (
                 "cofre_watermarks_pedido",
                 MensagemP1::CofreWatermarksPedido {
-                    bancada_id: "b1".into(),
+                    workspace_id: "b1".into(),
                     meu_max_seq_local: 4,
                     meu_ultimo_hlc: "0000019780000000-0000-dev-a".into(),
                     poda_epoca: 0,
@@ -2594,7 +2607,7 @@ mod testes {
             (
                 "cofre_watermarks_resposta",
                 MensagemP1::CofreWatermarksResposta {
-                    bancada_id: "b1".into(),
+                    workspace_id: "b1".into(),
                     seq_alvo_congelado: 6,
                     ultimo_seq_que_tenho_de_ti: 4,
                     poda_epoca: 0,
@@ -2607,7 +2620,7 @@ mod testes {
             (
                 "cofre_ops_lote",
                 MensagemP1::CofreOpsLote {
-                    bancada_id: "b1".into(),
+                    workspace_id: "b1".into(),
                     chave_versao: 1,
                     seq_inicio: 1,
                     seq_fim: 1,
@@ -2618,7 +2631,7 @@ mod testes {
             (
                 "cofre_ack",
                 MensagemP1::CofreAck {
-                    bancada_id: "b1".into(),
+                    workspace_id: "b1".into(),
                     ate_seq: 6,
                     ultimo_hlc: "0000019780000000-0002-dev-a".into(),
                     aplicadas: 2,
@@ -2659,7 +2672,7 @@ mod testes {
         cen.eventos.push(ev_comp);
         cen.estado = reconstruir_estado(&cen.raiz.verifying_key().to_bytes(), &cen.eventos).unwrap();
 
-        let k_bancada = ChaveSimetrica::de_bytes([0x33; 32]);
+        let k_workspace = ChaveSimetrica::de_bytes([0x33; 32]);
         let hlc = Hlc {
             wall_ms: AGORA_MS as u64 - 1_000,
             logical: 0,
@@ -2698,11 +2711,11 @@ mod testes {
             criado_em: "2026-12-18T10:09:59Z".into(),
         };
 
-        let selada_conv = selar_op_p1("banc-1", &op_conv, &k_bancada, 1, &comp_sk).unwrap();
+        let selada_conv = selar_op_p1("banc-1", &op_conv, &k_workspace, 1, &comp_sk).unwrap();
         let err_conv = abrir_e_validar_op_p1(
             "banc-1",
             &selada_conv,
-            |v| (v == 1).then_some(&k_bancada),
+            |v| (v == 1).then_some(&k_workspace),
             &cen.estado,
             DONO_ID,
             AGORA_MS,
@@ -2721,11 +2734,11 @@ mod testes {
         op_tar.entidade_uuid = "tar-uuid-alvo".into();
         op_tar.payload = json!({ "executor_device_id": "dev-companion-malicioso" });
 
-        let selada_tar = selar_op_p1("banc-1", &op_tar, &k_bancada, 1, &comp_sk).unwrap();
+        let selada_tar = selar_op_p1("banc-1", &op_tar, &k_workspace, 1, &comp_sk).unwrap();
         let err_tar = abrir_e_validar_op_p1(
             "banc-1",
             &selada_tar,
-            |v| (v == 1).then_some(&k_bancada),
+            |v| (v == 1).then_some(&k_workspace),
             &cen.estado,
             DONO_ID,
             AGORA_MS,
@@ -2744,11 +2757,11 @@ mod testes {
         op_ev.entidade_uuid = "ev-uuid-alvo".into();
         op_ev.payload = json!({ "conversa_uuid": "conv-uuid-alvo", "tipo": "mensagem" });
 
-        let selada_ev = selar_op_p1("banc-1", &op_ev, &k_bancada, 1, &comp_sk).unwrap();
+        let selada_ev = selar_op_p1("banc-1", &op_ev, &k_workspace, 1, &comp_sk).unwrap();
         let err_ev = abrir_e_validar_op_p1(
             "banc-1",
             &selada_ev,
-            |v| (v == 1).then_some(&k_bancada),
+            |v| (v == 1).then_some(&k_workspace),
             &cen.estado,
             DONO_ID,
             AGORA_MS,
@@ -2767,11 +2780,11 @@ mod testes {
         op_ws.entidade_uuid = "ws-uuid-alvo".into();
         op_ws.payload = json!({ "uuid": "ws-uuid-alvo", "chave": "geral", "nome": "Hack", "usado_em": 1 });
 
-        let selada_ws = selar_op_p1("banc-1", &op_ws, &k_bancada, 1, &comp_sk).unwrap();
+        let selada_ws = selar_op_p1("banc-1", &op_ws, &k_workspace, 1, &comp_sk).unwrap();
         let err_ws = abrir_e_validar_op_p1(
             "banc-1",
             &selada_ws,
-            |v| (v == 1).then_some(&k_bancada),
+            |v| (v == 1).then_some(&k_workspace),
             &cen.estado,
             DONO_ID,
             AGORA_MS,
@@ -2811,11 +2824,11 @@ mod testes {
             device_id: "dev-librarian-ws".into(),
         }
         .to_string();
-        let selada_ws_lib = selar_op_p1("banc-1", &op_ws_lib, &k_bancada, 1, &lib_sk).unwrap();
+        let selada_ws_lib = selar_op_p1("banc-1", &op_ws_lib, &k_workspace, 1, &lib_sk).unwrap();
         let err_ws_lib = abrir_e_validar_op_p1(
             "banc-1",
             &selada_ws_lib,
-            |v| (v == 1).then_some(&k_bancada),
+            |v| (v == 1).then_some(&k_workspace),
             &cen.estado,
             DONO_ID,
             AGORA_MS,
@@ -2867,7 +2880,7 @@ mod testes {
         cen.eventos.push(ev_comp);
         cen.estado = reconstruir_estado(&cen.raiz.verifying_key().to_bytes(), &cen.eventos).unwrap();
 
-        let k_bancada = ChaveSimetrica::de_bytes([0x44; 32]);
+        let k_workspace = ChaveSimetrica::de_bytes([0x44; 32]);
         let autor = Autor {
             tipo: "humano".into(),
             id: DONO_ID.into(),
@@ -2904,11 +2917,11 @@ mod testes {
             origem: "local".into(),
             criado_em: "2026-12-18T10:09:59Z".into(),
         };
-        let sel_lib = selar_op_p1("banc-1", &op_lib, &k_bancada, 1, &lib_sk).unwrap();
+        let sel_lib = selar_op_p1("banc-1", &op_lib, &k_workspace, 1, &lib_sk).unwrap();
         let err_lib = abrir_e_validar_op_p1(
             "banc-1",
             &sel_lib,
-            |v| (v == 1).then_some(&k_bancada),
+            |v| (v == 1).then_some(&k_workspace),
             &cen.estado,
             DONO_ID,
             AGORA_MS,
@@ -2945,11 +2958,11 @@ mod testes {
             origem: "local".into(),
             criado_em: "2026-12-18T10:09:59Z".into(),
         };
-        let sel_comp_conv = selar_op_p1("banc-1", &op_comp_conv, &k_bancada, 1, &comp_sk).unwrap();
+        let sel_comp_conv = selar_op_p1("banc-1", &op_comp_conv, &k_workspace, 1, &comp_sk).unwrap();
         let err_comp_conv = abrir_e_validar_op_p1(
             "banc-1",
             &sel_comp_conv,
-            |v| (v == 1).then_some(&k_bancada),
+            |v| (v == 1).then_some(&k_workspace),
             &cen.estado,
             DONO_ID,
             AGORA_MS,
@@ -2972,11 +2985,11 @@ mod testes {
             let mut op_upper = op_comp_conv.clone();
             op_upper.op_id = format!("op-comp-upper-{cam_proibido}");
             op_upper.payload["caminho_relativo"] = json!(cam_proibido);
-            let sel_upper = selar_op_p1("banc-1", &op_upper, &k_bancada, 1, &comp_sk).unwrap();
+            let sel_upper = selar_op_p1("banc-1", &op_upper, &k_workspace, 1, &comp_sk).unwrap();
             let err_upper = abrir_e_validar_op_p1(
                 "banc-1",
                 &sel_upper,
-                |v| (v == 1).then_some(&k_bancada),
+                |v| (v == 1).then_some(&k_workspace),
                 &cen.estado,
                 DONO_ID,
                 AGORA_MS,
@@ -3008,11 +3021,11 @@ mod testes {
             op_tomb.op_id = format!("op-comp-tomb-{nome_caso}");
             op_tomb.tipo_op = "tombstone".into();
             op_tomb.payload = payload_tomb;
-            let sel_tomb = selar_op_p1("banc-1", &op_tomb, &k_bancada, 1, &comp_sk).unwrap();
+            let sel_tomb = selar_op_p1("banc-1", &op_tomb, &k_workspace, 1, &comp_sk).unwrap();
             let err_tomb = abrir_e_validar_op_p1(
                 "banc-1",
                 &sel_tomb,
-                |v| (v == 1).then_some(&k_bancada),
+                |v| (v == 1).then_some(&k_workspace),
                 &cen.estado,
                 DONO_ID,
                 AGORA_MS,
@@ -3034,12 +3047,12 @@ mod testes {
             "apagado_em": "2026-12-18T10:10:00Z",
             "epoca": 1
         });
-        let sel_tomb_real = selar_op_p1("banc-1", &op_tomb_real, &k_bancada, 1, &comp_sk).unwrap();
+        let sel_tomb_real = selar_op_p1("banc-1", &op_tomb_real, &k_workspace, 1, &comp_sk).unwrap();
         assert!(
             abrir_e_validar_op_p1(
                 "banc-1",
                 &sel_tomb_real,
-                |v| (v == 1).then_some(&k_bancada),
+                |v| (v == 1).then_some(&k_workspace),
                 &cen.estado,
                 DONO_ID,
                 AGORA_MS,
@@ -3055,11 +3068,11 @@ mod testes {
         op_comp_item.entidade_uuid = "arq-uuid-3".into();
         op_comp_item.payload["arquivo_uuid"] = json!("arq-uuid-3");
         op_comp_item.payload["caminho_relativo"] = json!("itens/p/foto.png");
-        let sel_comp_item = selar_op_p1("banc-1", &op_comp_item, &k_bancada, 1, &comp_sk).unwrap();
+        let sel_comp_item = selar_op_p1("banc-1", &op_comp_item, &k_workspace, 1, &comp_sk).unwrap();
         assert!(abrir_e_validar_op_p1(
             "banc-1",
             &sel_comp_item,
-            |v| (v == 1).then_some(&k_bancada),
+            |v| (v == 1).then_some(&k_workspace),
             &cen.estado,
             DONO_ID,
             AGORA_MS,
@@ -3070,7 +3083,7 @@ mod testes {
     #[test]
     fn op_sinal_atencao_no_cabecalho_aead_e_rejeicao_se_adulterado() {
         let cen = montar_cenario_rede();
-        let k_bancada = ChaveSimetrica::de_bytes([0x41; 32]);
+        let k_workspace = ChaveSimetrica::de_bytes([0x41; 32]);
         let dev_a_pub = cen.dev_a.verifying_key().to_bytes();
 
         let casos: &[(&str, serde_json::Value, bool)] = &[
@@ -3099,7 +3112,7 @@ mod testes {
                 "tabela={tabela} payload={payload}"
             );
 
-            let selada = selar_op_p1("banc-1", &op, &k_bancada, 1, &cen.dev_a).unwrap();
+            let selada = selar_op_p1("banc-1", &op, &k_workspace, 1, &cen.dev_a).unwrap();
             let cab = desserializar_cabecalho(&selada.envelope_cifrado).unwrap();
             assert_eq!(cab.sinal_atencao, *esperado);
             assert_eq!(selada.envelope_cifrado[14], u8::from(*esperado));
@@ -3111,7 +3124,7 @@ mod testes {
                 op.seq + 100,
                 dev_a_pub,
                 selada.assinatura_ed25519.clone(),
-                &k_bancada,
+                &k_workspace,
                 1,
             )
             .unwrap();
@@ -3124,7 +3137,7 @@ mod testes {
             let err = abrir_e_validar_op_p1(
                 "banc-1",
                 &adulterada,
-                |v| (v == 1).then_some(&k_bancada),
+                |v| (v == 1).then_some(&k_workspace),
                 &cen.estado,
                 DONO_ID,
                 AGORA_MS,

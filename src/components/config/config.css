@@ -43,7 +43,7 @@
   gap: 2px;
 }
 
-.cfg-nav-grupo.bancada {
+.cfg-nav-grupo.workspace {
   margin-top: 2px;
   padding-top: 12px;
   border-top: 1px solid var(--borda);
@@ -66,7 +66,7 @@
   white-space: nowrap;
 }
 
-.cfg-nav-bancada-nome {
+.cfg-nav-workspace-nome {
   font-size: 11px;
   font-weight: 550;
   color: var(--acento);
@@ -340,7 +340,7 @@
   border: 1px solid var(--borda);
 }
 
-.cfg-selo.bancada {
+.cfg-selo.workspace {
   background: var(--acento-suave);
   color: var(--acento);
   border: 1px solid color-mix(in srgb, var(--acento) 34%, var(--borda));
@@ -625,7 +625,7 @@
   white-space: nowrap;
 }
 
-/* blocos específicos (Sobre, Terminal, Aparência, Bancada) */
+/* blocos específicos (Sobre, Terminal, Aparência, Workspace) */
 
 .cfg-caminho-linha {
   display: flex;
@@ -783,7 +783,7 @@
   flex-shrink: 0;
 }
 
-.cfg-tema-mini-bancada {
+.cfg-tema-mini-workspace {
   font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
@@ -1367,6 +1367,36 @@
   line-height: 17px;
 }
 
+/* «Atualizar para vX.Y.Z» + «Verificar novamente» (discreto, só o ícone) */
+.cfg-att-acoes {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* progresso do download/instalação, na própria seção */
+.cfg-att-barra {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--borda);
+  overflow: hidden;
+  margin: 2px 0 6px;
+}
+
+.cfg-att-barra span {
+  display: block;
+  height: 100%;
+  background: var(--acento);
+  transition: width 0.2s;
+}
+
+/* tamanho do download desconhecido: a barra corre em vez de ficar parada em 0% */
+.cfg-att-barra.indeterminada span {
+  width: 35%;
+  transition: none;
+  animation: att-indeterminada 1.1s ease-in-out infinite;
+}
+
 .cfg-rel-estado {
   display: flex;
   align-items: center;
@@ -1497,7 +1527,7 @@
   text-underline-offset: 3px;
 }
 
-.cfg-bancada-criada {
+.cfg-workspace-criada {
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1508,19 +1538,19 @@
   color: var(--texto);
 }
 
-.cfg-bancada-criada-texto {
+.cfg-workspace-criada-texto {
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
 
-.cfg-bancada-criada-texto strong {
+.cfg-workspace-criada-texto strong {
   font-size: 13.5px;
   font-weight: 600;
   color: var(--texto);
 }
 
-.cfg-bancada-criada-texto p {
+.cfg-workspace-criada-texto p {
   margin: 0;
   font-size: 12.5px;
   color: var(--texto-2);

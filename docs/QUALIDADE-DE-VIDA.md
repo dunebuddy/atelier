@@ -50,16 +50,16 @@ Configurações → Automação.
 | 4 | Relações e menções | Ficha → **Relações**: filho de/pai de, relacionado, bloqueia/bloqueado por, absorvido por/absorve (um pai só). `#a3f9c21` no texto ou numa nota vira link (no editor, Ctrl+clique) e aparece em **Mencionado em**. MCP: `relacionar`. Ligar e desligar entram na linha do tempo dos dois itens. |
 | 5 | Prazos | Filtro de **data** nas visões: vencidos · hoje · esta semana · próximos N dias (com ou sem vencidos) · sem data. Datas vencidas em vermelho, perto em amarelo. Visão **Vence em breve** pronta. Ordenar a visão por qualquer propriedade. |
 | 6 | Captura global | Desligada por padrão. Ligada: atalho do sistema (padrão Ctrl+Alt+Espaço) traz a caixinha "o que chegou?"; ícone na bandeja (Capturar · Abrir · Sair); fechar a janela esconde na bandeja (opcional). |
-| 7 | Backup automático | Desligado por padrão. Ligado: cópia do banco em `<bancada>/backups/` a cada N horas, guarda as últimas M. Botão "Fazer backup agora". |
+| 7 | Backup automático | Desligado por padrão. Ligado: cópia do banco em `<workspace>/backups/` a cada N horas, guarda as últimas M. Botão "Fazer backup agora". |
 | 10 | Menu | Arrastar visões para reordenar; **grupos** (menu "…" da visão → Grupo), que abrem e fecham; **contagem** ao lado. |
 | 11 | Editor | **"/"** abre o menu (títulos, listas, tarefa, citação, código, divisor, data e hora, citar item). **Colar imagem** guarda em `insumos/` e põe um link no texto (Ctrl+clique abre). |
-| 12 | Relatório | Na linha do tempo, botão **Relatório**: markdown do período por item, com data e hora. Copiar ou salvar em `<bancada>/relatorios/`. |
+| 12 | Relatório | Na linha do tempo, botão **Relatório**: markdown do período por item, com data e hora. Copiar ou salvar em `<workspace>/relatorios/`. |
 | 13 | Desfazer | Mudou propriedade, status (inclusive arrastando no quadro), mandou item ou nota para a lixeira: o aviso traz **Desfazer**, e Ctrl+Z também funciona enquanto ele está na tela. |
 | 14 | Atalhos | **Ctrl+/** mostra todos. |
 | 15 | Tamanho da letra | Configurações → Aparência, ou Ctrl + / Ctrl − / Ctrl 0. |
 | 16 | Recentes | Busca rápida vazia mostra os últimos itens abertos. |
 | 17 | Lixeira automática | Desligada por padrão. Ligada: apaga de vez o que está na lixeira há mais de N dias. |
-| 20 | **Explorador de arquivos** (pedido do Paulo: "o VS Code para mim é visualizador de arquivo + terminal; o terminal já tem") | Painel à direita (botão **Arquivos** no item, ou "Aqui no atelier" no menu de pasta): navega na pasta do item e mostra **PDF** (pdf.js, igual no Windows e no Linux), **Markdown** formatado, **HTML**, imagem, vídeo, áudio e texto/código. Texto, Markdown e HTML são **editáveis** (Ctrl+S). Se o agente mudar o arquivo, o painel recarrega; com edição pendente, avisa e não salva por cima. Só alcança arquivos da bancada aberta; HTML e Markdown rodam numa caixa isolada, sem acesso ao atelier. |
+| 20 | **Explorador de arquivos** (pedido do Paulo: "o VS Code para mim é visualizador de arquivo + terminal; o terminal já tem") | Painel à direita (botão **Arquivos** no item, ou "Aqui no atelier" no menu de pasta): navega na pasta do item e mostra **PDF** (pdf.js, igual no Windows e no Linux), **Markdown** formatado, **HTML**, imagem, vídeo, áudio e texto/código. Texto, Markdown e HTML são **editáveis** (Ctrl+S). Se o agente mudar o arquivo, o painel recarrega; com edição pendente, avisa e não salva por cima. Só alcança arquivos do workspace aberto; HTML e Markdown rodam numa caixa isolada, sem acesso ao atelier. |
 | 21 | Auto-salvar do editor de arquivos | Configurações → Editor de arquivos: desligado (padrão), depois de uma pausa (ms configurável) ou ao sair do arquivo, como o `files.autoSave` do VS Code. |
 
 ## 8 e 9: acesso pelo celular e Windows ↔ Linux (análise)
@@ -82,8 +82,8 @@ O próprio Paulo levantou o ponto que pesa: **o trabalho é local** (pastas, VS 
 para consultar e capturar, não para trabalhar. **Recomendação: deixar para quando fizer falta.** É um trabalho
 médio e seguro de fazer depois, porque a arquitetura já permite.
 
-**Windows ↔ Linux sem servidor:** a bancada pode morar numa pasta sincronizada (Syncthing é o melhor para isso),
+**Windows ↔ Linux sem servidor:** o workspace pode morar numa pasta sincronizada (Syncthing é o melhor para isso),
 desde que **só um atelier fique aberto de cada vez**: SQLite aberto nas duas pontas ao mesmo tempo corrompe.
-Se for usar assim, vale um aviso de trava ("esta bancada está aberta em outra máquina"), que é pequeno de fazer.
+Se for usar assim, vale um aviso de trava ("este workspace está aberto em outra máquina"), que é pequeno de fazer.
 
 O que ficou sem decisão está nas [issues](https://github.com/dunebuddy/atelier/issues) (#27 e #31).

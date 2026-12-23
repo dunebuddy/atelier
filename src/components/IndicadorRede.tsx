@@ -414,7 +414,7 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
                           {conflitosTextoCount - conflitos.length === 1
                             ? "conflito salvo"
                             : "conflitos salvos"}{" "}
-                          em outra(s) bancada(s)
+                          em outros workspaces
                         </span>
                       </div>
                     )}
@@ -423,7 +423,7 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
                   <div className="bs-linha">
                     <span className="vazio">
                       Há {conflitosTextoCount}{" "}
-                      {conflitosTextoCount === 1 ? "conflito salvo" : "conflitos salvos"} em outra(s) bancada(s)
+                      {conflitosTextoCount === 1 ? "conflito salvo" : "conflitos salvos"} em outra(s) workspace(s)
                     </span>
                   </div>
                 )
@@ -569,7 +569,7 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
           {estado.conflitos_bancada.length > 0 && (
             <div className="bs-grupo">
               <div className="bs-linha forte">
-                <span>Conflitos de bancada</span>
+                <span>Conflitos de workspace</span>
                 <span className="selo cor-yellow">{estado.conflitos_bancada.length}</span>
               </div>
             </div>

@@ -6,11 +6,11 @@ import type { EscopoSecao } from "./mapaConfig";
 
 export function SeloEscopo({
   escopo,
-  nomeBancada,
+  nomeWorkspace,
   compacto = false,
 }: {
   escopo: EscopoSecao;
-  nomeBancada?: string | null;
+  nomeWorkspace?: string | null;
   compacto?: boolean;
 }) {
   if (escopo === "pessoal") {
@@ -24,14 +24,14 @@ export function SeloEscopo({
       </span>
     );
   }
-  if (escopo === "bancada") {
+  if (escopo === "workspace") {
     return (
       <span
-        className={`cfg-selo bancada${compacto ? " compacto" : ""}`}
-        title={nomeBancada ? `Vale apenas para a bancada ${nomeBancada}` : "Vale apenas para a bancada ativa"}
+        className={`cfg-selo workspace${compacto ? " compacto" : ""}`}
+        title={nomeWorkspace ? `Vale apenas para o workspace ${nomeWorkspace}` : "Vale apenas para o workspace ativo"}
       >
         <Package size={compacto ? 11 : 12} />
-        <span>Desta bancada</span>
+        <span>Deste workspace</span>
       </span>
     );
   }
@@ -50,13 +50,13 @@ export function CabecaSecao({
   titulo,
   subtitulo,
   escopo,
-  nomeBancada,
+  nomeWorkspace,
   acoes,
 }: {
   titulo: string;
   subtitulo?: string;
   escopo: EscopoSecao;
-  nomeBancada?: string | null;
+  nomeWorkspace?: string | null;
   acoes?: ReactNode;
 }) {
   return (
@@ -65,7 +65,7 @@ export function CabecaSecao({
         <h2 className="cfg-titulo">{titulo}</h2>
         <div className="cfg-cabeca-dir">
           {acoes}
-          <SeloEscopo escopo={escopo} nomeBancada={nomeBancada} />
+          <SeloEscopo escopo={escopo} nomeWorkspace={nomeWorkspace} />
         </div>
       </div>
       {subtitulo && <p className="cfg-subtitulo">{subtitulo}</p>}

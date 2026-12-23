@@ -33,7 +33,7 @@ pub fn ambiguidade<'a>(enderecos: impl IntoIterator<Item = &'a str>) -> Res<Opti
             let e = e.trim().trim_start_matches('@');
             if let ResolucaoEndereco::Ambiguo(l) = banco::resolver_endereco(c, e)? {
                 let candidatos: Vec<Value> = l.iter().map(|a| json!({
-                    "endereco": a.endereco, "nome": a.nome, "bancada": tela::nome_da_bancada_de(c, &snap, a), "papel": Some(&a.papel).filter(|p| !p.is_empty()),
+                    "endereco": a.endereco, "nome": a.nome, "bancada": tela::nome_do_workspace_de(c, &snap, a), "papel": Some(&a.papel).filter(|p| !p.is_empty()),
                 })).collect();
                 return Ok(Some(json!({ "erro": aviso_ambiguo(e), "candidatos": candidatos })));
             }
@@ -47,7 +47,7 @@ fn linha(a: &Value) -> String {
     let v = |x: &Value| x.as_str().unwrap_or("").to_string();
     let papel = a["papel"].as_str().map(|p| format!("{p} · ")).unwrap_or_default();
     let situacao = match a["situacao"].as_str().unwrap_or("") { "esperando" => "esperando o Paulo", "fechada" => "fechada (acorda se for chamada)", s => s };
-    format!("{} · {papel}bancada {} · \"{}\" · {} · {situacao}", v(&a["id"]), v(&a["bancada"]["nome"]), uma_linha(&v(&a["titulo"])), super::super::agentes::nome(a["agente"].as_str().unwrap_or("")))
+    format!("{} · {papel}workspace {} · \"{}\" · {} · {situacao}", v(&a["id"]), v(&a["bancada"]["nome"]), uma_linha(&v(&a["titulo"])), super::super::agentes::nome(a["agente"].as_str().unwrap_or("")))
 }
 
 fn simples(s: &str) -> String {
@@ -57,20 +57,20 @@ fn simples(s: &str) -> String {
 /// Quem foi chamado, por extenso: quem trocou um número percebe na hora.
 fn por_extenso(a: &Agente) -> String {
     let papel = if a.papel.is_empty() { String::new() } else { format!("{} · ", uma_linha(&a.papel)) };
-    let ocupado = if a.conversa.is_some_and(|n| tela::ocupado(&a.bancada, n)) { " (está ocupado e responde em seguida)" } else { "" };
-    format!("{} · {papel}bancada {} · \"{}\"{ocupado}", a.endereco, banco::nome_da_bancada(&a.bancada), uma_linha(&a.nome))
+    let ocupado = if a.conversa.is_some_and(|n| tela::ocupado(&a.workspace, n)) { " (está ocupado e responde em seguida)" } else { "" };
+    format!("{} · {papel}workspace {} · \"{}\"{ocupado}", a.endereco, banco::nome_do_workspace(&a.workspace), uma_linha(&a.nome))
 }
 
 /// Os agentes que este pode chamar: por enquanto, os da bancada dele.
-fn chamaveis(bancada: &str, eu: i64) -> Res<Vec<Value>> {
-    Ok(tela::agentes(bancada)?.into_iter()
-        .filter(|a| a["bancada"]["caminho"] == bancada && a["conversa"].as_i64().is_some_and(|n| n != eu) && a["situacao"] != "arquivada").collect())
+fn chamaveis(workspace: &str, eu: i64) -> Res<Vec<Value>> {
+    Ok(tela::agentes(workspace)?.into_iter()
+        .filter(|a| a["bancada"]["caminho"] == workspace && a["conversa"].as_i64().is_some_and(|n| n != eu) && a["situacao"] != "arquivada").collect())
 }
 
 /// Os que a lista mostra, e quantos ficaram de fora. `procura`: no papel, no título ou no endereço.
-fn quem_serve(bancada: &str, eu: i64, procura: &str) -> Res<(Vec<Value>, usize)> {
+fn quem_serve(workspace: &str, eu: i64, procura: &str) -> Res<(Vec<Value>, usize)> {
     let q = simples(procura);
-    let mut l = chamaveis(bancada, eu)?;
+    let mut l = chamaveis(workspace, eu)?;
     l.retain(|a| q.is_empty() || [&a["papel"], &a["titulo"], &a["id"]].iter().any(|x| x.as_str().is_some_and(|x| simples(x).contains(&q))));
     // os conectados primeiro; dos fechados, os mais recentes
     l.sort_by_key(|a| a["situacao"] == "fechada");
@@ -81,21 +81,21 @@ fn quem_serve(bancada: &str, eu: i64, procura: &str) -> Res<(Vec<Value>, usize)>
 }
 
 /// Por que não deu para chamar, com quem dá. Nunca se adivinha de quem era o nome.
-fn recusar<T>(bancada: &str, eu: i64, porque: &str, procura: &str) -> Res<T> {
-    let (mut l, _) = quem_serve(bancada, eu, procura)?;
-    let titulo = if l.is_empty() || procura.is_empty() { l = quem_serve(bancada, eu, "")?.0; "Quem você pode chamar:" } else { "Com esse nome há:" };
-    let lista = if l.is_empty() { "Não há outro agente nesta bancada.".into() } else { format!("{titulo}\n{}", l.iter().map(linha).collect::<Vec<_>>().join("\n")) };
-    invalido(format!("{porque} Ninguém foi chamado e nada foi enviado. Use o endereço exato (bancada/número). Na dúvida de qual é, pergunte ao Paulo.\n{lista}"))
+fn recusar<T>(workspace: &str, eu: i64, porque: &str, procura: &str) -> Res<T> {
+    let (mut l, _) = quem_serve(workspace, eu, procura)?;
+    let titulo = if l.is_empty() || procura.is_empty() { l = quem_serve(workspace, eu, "")?.0; "Quem você pode chamar:" } else { "Com esse nome há:" };
+    let lista = if l.is_empty() { "Não há outro agente neste workspace.".into() } else { format!("{titulo}\n{}", l.iter().map(linha).collect::<Vec<_>>().join("\n")) };
+    invalido(format!("{porque} Ninguém foi chamado e nada foi enviado. Use o endereço exato (workspace/número). Na dúvida de qual é, pergunte ao Paulo.\n{lista}"))
 }
 
 /// `chat { procura, papel }`
-pub fn quem_esta(bancada: &str, eu: &Linha, a: &Value) -> Res<String> {
+pub fn quem_esta(workspace: &str, eu: &Linha, a: &Value) -> Res<String> {
     if let Some(p) = a["papel"].as_str() {
-        chamar::papel(bancada, eu, p)?;
+        chamar::papel(workspace, eu, p)?;
     }
-    let (l, fora) = quem_serve(bancada, eu.id, a["procura"].as_str().unwrap_or(""))?;
+    let (l, fora) = quem_serve(workspace, eu.id, a["procura"].as_str().unwrap_or(""))?;
     let (dele, canais) = banco::com(|c| {
-        let dele = banco::registrar(c, bancada, eu)?;
+        let dele = banco::registrar(c, workspace, eu)?;
         let ids: Vec<(i64, i64)> = c.prepare("SELECT m.canal, m.visto FROM membros m JOIN canais k ON k.id = m.canal WHERE m.agente = ? AND m.saiu_em IS NULL AND k.encerrado_em IS NULL AND k.especie <> 'geral' ORDER BY m.canal")?
             .query_map([dele.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
         let canais = ids.into_iter().map(|(id, visto)| {
@@ -109,7 +109,7 @@ pub fn quem_esta(bancada: &str, eu: &Linha, a: &Value) -> Res<String> {
         }).collect::<Res<Vec<_>>>()?;
         Ok((dele, canais))
     })?;
-    let mut s = format!("Você: {}, bancada {}.\n\nOs outros agentes:\n", apresentar(&dele), banco::nome_da_bancada(bancada));
+    let mut s = format!("Você: {}, workspace {}.\n\nOs outros agentes:\n", apresentar(&dele), banco::nome_do_workspace(workspace));
     if l.is_empty() {
         s.push_str("nenhum\n");
     }
@@ -166,19 +166,19 @@ impl Ouviu {
 
 /// Dois com o mesmo nome: o agente não escolhe no chute. Vêm os outros com o nome de `a`, se ninguém disse a `eu` qual é: nem o
 /// endereço, no que ele ouviu há pouco, nem o próprio `a`, falando com ele neste canal. Se o Paulo escolheu outro, nada disso vale.
-pub fn no_chute(bancada: &str, eu: &Agente, canal: Option<i64>, ouviu: &Ouviu, a: &Agente) -> Res<Vec<Value>> {
+pub fn no_chute(workspace: &str, eu: &Agente, canal: Option<i64>, ouviu: &Ouviu, a: &Agente) -> Res<Vec<Value>> {
     let sabe = || Ok::<_, Erro>(traz(&ouviu.dito, &a.endereco) || canal.map_or(Ok(false), |k| banco::com(|c| banco::conversam(c, k, eu.id, a.id)))?);
     if !ouviu.preteridos.contains(&a.endereco) && sabe()? {
         return Ok(vec![]);
     }
-    mesmo_nome(bancada, eu, a)
+    mesmo_nome(workspace, eu, a)
 }
 
 /// Os outros da bancada com o papel ou o título deste.
-fn mesmo_nome(bancada: &str, eu: &Agente, a: &Agente) -> Res<Vec<Value>> {
+fn mesmo_nome(workspace: &str, eu: &Agente, a: &Agente) -> Res<Vec<Value>> {
     let nomes: Vec<String> = [&a.papel, &a.nome].into_iter().map(|n| simples(n)).filter(|n| !n.is_empty()).collect();
-    Ok(tela::agentes(bancada)?.into_iter().filter(|x| {
-        x["bancada"]["caminho"] == bancada && x["id"] != a.endereco.as_str() && x["id"] != eu.endereco.as_str() && !x["conversa"].is_null() && x["situacao"] != "arquivada"
+    Ok(tela::agentes(workspace)?.into_iter().filter(|x| {
+        x["bancada"]["caminho"] == workspace && x["id"] != a.endereco.as_str() && x["id"] != eu.endereco.as_str() && !x["conversa"].is_null() && x["situacao"] != "arquivada"
             && [&x["papel"], &x["titulo"]].iter().any(|n| n.as_str().is_some_and(|n| nomes.contains(&simples(n))))
     }).collect())
 }
@@ -205,7 +205,7 @@ struct Alvo {
 
 /// `falar { onde, texto, chamar, assunto }`. `em_chamado`: o turno começou pelo chat; `volta`: o canal em que ele responde;
 /// `ouviu`: o que disseram a ele há pouco.
-pub fn falar(bancada: &str, eu: &Linha, em_chamado: bool, volta: Option<i64>, licenca: Licenca, remota: bool, ouviu: &Ouviu, a: &Value) -> Res<String> {
+pub fn falar(workspace: &str, eu: &Linha, em_chamado: bool, volta: Option<i64>, licenca: Licenca, remota: bool, ouviu: &Ouviu, a: &Value) -> Res<String> {
     let texto = a["texto"].as_str().unwrap_or("").trim();
     if texto.is_empty() {
         return invalido("informe `texto`");
@@ -216,8 +216,8 @@ pub fn falar(bancada: &str, eu: &Linha, em_chamado: bool, volta: Option<i64>, li
     let onde = match (dito.trim_start_matches("canal ").parse(), banco::e_endereco(&dito)) {
         (Ok(n), _) => Onde::Canal(n),
         (_, true) => Onde::Agente(dito.clone()),
-        _ if dito.is_empty() => return recusar(bancada, eu.id, "Informe `onde`: o número do canal ou o endereço do agente.", ""),
-        _ => return recusar(bancada, eu.id, &format!("\"{dito}\" não é um endereço nem o número de um canal."), &dito),
+        _ if dito.is_empty() => return recusar(workspace, eu.id, "Informe `onde`: o número do canal ou o endereço do agente.", ""),
+        _ => return recusar(workspace, eu.id, &format!("\"{dito}\" não é um endereço nem o número de um canal."), &dito),
     };
     if matches!(onde, Onde::Agente(_)) && assunto.is_empty() {
         return invalido("Para falar com um agente, informe `assunto`: em poucas palavras, o que se quer resolver. Para continuar uma conversa que já existe, use o número dela.");
@@ -225,26 +225,26 @@ pub fn falar(bancada: &str, eu: &Linha, em_chamado: bool, volta: Option<i64>, li
     if banco::sem_codigo(texto).to_lowercase().split('@').skip(1).any(|p| p.strip_prefix("todos").is_some_and(|r| !r.starts_with(char::is_alphanumeric))) {
         return invalido("Só o Paulo chama @todos. Cite cada um pelo endereço.");
     }
-    if let Some(n) = nome_citado(&banco::sem_codigo(texto), &chamaveis(bancada, eu.id)?) {
-        return recusar(bancada, eu.id, &format!("No texto, \"@{n}\" é um nome, não um endereço."), &n);
+    if let Some(n) = nome_citado(&banco::sem_codigo(texto), &chamaveis(workspace, eu.id)?) {
+        return recusar(workspace, eu.id, &format!("No texto, \"@{n}\" é um nome, não um endereço."), &n);
     }
 
     // primeiro quem: um endereço errado não deixa rastro
     let alvo = banco::com(|c| {
-        let mim = banco::registrar(c, bancada, eu)?;
-        Ok((achar(c, bancada, &mim, &onde, texto, chama, assunto)?, mim))
+        let mim = banco::registrar(c, workspace, eu)?;
+        Ok((achar(c, workspace, &mim, &onde, texto, chama, assunto)?, mim))
     });
     let (alvo, mim) = match alvo {
         Ok(a) => a,
         Err(Erro::Invalido(porque)) if porque.starts_with(QUEM) => {
             // um endereço velho: os que têm o nome de quem ele era
             let nome = banco::com(|c| banco::do_endereco(c, &dito))?.map(|a| a.rotulo().to_string()).unwrap_or_default();
-            return recusar(bancada, eu.id, porque.trim_start_matches(QUEM), &nome);
+            return recusar(workspace, eu.id, porque.trim_start_matches(QUEM), &nome);
         }
         Err(e) => return Err(e),
     };
     for a in &alvo.chamados {
-        let iguais = no_chute(bancada, &mim, alvo.canal, ouviu, a)?;
+        let iguais = no_chute(workspace, &mim, alvo.canal, ouviu, a)?;
         if !iguais.is_empty() {
             return invalido(format!(
                 "Há mais de um agente com o nome de {}, e ninguém disse que é este. Ninguém foi chamado e nada foi enviado. Não escolha. Se o Paulo já respondeu com um endereço, use esse. Senão, use `perguntar`: uma opção para cada um, sempre com o endereço escrito nela (\"{} · {}\"), porque só o endereço na resposta vale.\n{}\n{}",
@@ -253,7 +253,7 @@ pub fn falar(bancada: &str, eu: &Linha, em_chamado: bool, volta: Option<i64>, li
         }
     }
     let (canal, mensagem, k, espera) = banco::com(|c| {
-        let mim = banco::registrar(c, bancada, eu)?;
+        let mim = banco::registrar(c, workspace, eu)?;
         let canal = match alvo.canal { Some(k) => k, None => abrir(c, mim.id, alvo.outro.as_ref().expect("sem canal, há o outro").id, assunto, volta)? };
         let k = banco::aberto(c, canal)?;
         if k.parado {
@@ -290,11 +290,11 @@ pub fn falar(bancada: &str, eu: &Linha, em_chamado: bool, volta: Option<i64>, li
 /// Marca as recusas que pedem a lista de quem dá para chamar.
 const QUEM: &str = "\u{1}";
 
-fn achar(c: &Connection, bancada: &str, mim: &Agente, onde: &Onde, texto: &str, chama: bool, assunto: &str) -> Res<Alvo> {
+fn achar(c: &Connection, workspace: &str, mim: &Agente, onde: &Onde, texto: &str, chama: bool, assunto: &str) -> Res<Alvo> {
     let agente = |e: &str| -> Res<Agente> {
-        let a = chamar::chamavel(c, bancada, e).map_err(|e| match e { Erro::Invalido(m) => Erro::Invalido(format!("{QUEM}{m}")), e => e })?;
-        if a.bancada != bancada {
-            return invalido(format!("{QUEM}{e} é de outra bancada: por enquanto, só dá para chamar os da sua."));
+        let a = chamar::chamavel(c, workspace, e).map_err(|e| match e { Erro::Invalido(m) => Erro::Invalido(format!("{QUEM}{m}")), e => e })?;
+        if a.workspace != workspace {
+            return invalido(format!("{QUEM}{e} é de outro workspace. Por enquanto, só dá para chamar os do seu."));
         }
         Ok(a)
     };

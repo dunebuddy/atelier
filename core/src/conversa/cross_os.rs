@@ -76,7 +76,7 @@ pub fn normalizar_chave_cwd(raw: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolucaoCwd {
     /// Pasta dentro da própria bancada (pode ser criada com `create_dir_all` se ainda não existir).
-    InternoBancada(PathBuf),
+    InternoWorkspace(PathBuf),
     /// Pasta externa que já existe localmente como diretório.
     LocalExistente(PathBuf),
     /// Pasta externa resolvida via `[local.mapeamento_cwd]` e existente como diretório no disco.
@@ -88,7 +88,7 @@ pub enum ResolucaoCwd {
 impl ResolucaoCwd {
     pub fn caminho_resolvido(&self) -> Option<&Path> {
         match self {
-            ResolucaoCwd::InternoBancada(p)
+            ResolucaoCwd::InternoWorkspace(p)
             | ResolucaoCwd::LocalExistente(p)
             | ResolucaoCwd::MapeadoExistente(p) => Some(p.as_path()),
             ResolucaoCwd::PrecisaMapear { .. } => None,
@@ -168,12 +168,12 @@ fn extrair_relativo_se_interno<'a>(alvo_norm: &'a str, base_norm: &str) -> Optio
 /// Resolve um `cwd` de conversa para o filesystem local sem jamais criar diretórios externos.
 pub fn resolver_cwd_para_local(
     cwd_origem: &str,
-    bancada_dir: &Path,
+    workspace_dir: &Path,
     mapeamentos: &BTreeMap<String, String>,
 ) -> ResolucaoCwd {
     let raw = cwd_origem.trim();
     if raw.is_empty() {
-        return ResolucaoCwd::InternoBancada(bancada_dir.to_path_buf());
+        return ResolucaoCwd::InternoWorkspace(workspace_dir.to_path_buf());
     }
 
     // Bloqueia qualquer tentativa de path traversal (`..`) ou byte nulo.
@@ -190,10 +190,10 @@ pub fn resolver_cwd_para_local(
             .unwrap_or("")
             .trim_start_matches(['/', '\\']);
         if sufixo.is_empty() {
-            return ResolucaoCwd::InternoBancada(bancada_dir.to_path_buf());
+            return ResolucaoCwd::InternoWorkspace(workspace_dir.to_path_buf());
         }
         return match caminho_relativo_seguro(sufixo) {
-            Some(rel) => ResolucaoCwd::InternoBancada(bancada_dir.join(rel)),
+            Some(rel) => ResolucaoCwd::InternoWorkspace(workspace_dir.join(rel)),
             None => ResolucaoCwd::PrecisaMapear {
                 cwd_origem: raw.to_string(),
             },
@@ -202,20 +202,20 @@ pub fn resolver_cwd_para_local(
 
     // 2. Caminho absoluto interno à `bancada_dir` (ou sua forma canonicalizada)
     let alvo_norm = normalizar_chave_cwd(raw);
-    let mut bases_bancada = vec![normalizar_chave_cwd(&bancada_dir.to_string_lossy())];
-    if let Ok(canon) = bancada_dir.canonicalize() {
+    let mut bases_workspace = vec![normalizar_chave_cwd(&workspace_dir.to_string_lossy())];
+    if let Ok(canon) = workspace_dir.canonicalize() {
         let canon_norm = normalizar_chave_cwd(&canon.to_string_lossy());
-        if !bases_bancada.contains(&canon_norm) {
-            bases_bancada.push(canon_norm);
+        if !bases_workspace.contains(&canon_norm) {
+            bases_workspace.push(canon_norm);
         }
     }
-    for base in &bases_bancada {
+    for base in &bases_workspace {
         if let Some(rel_str) = extrair_relativo_se_interno(&alvo_norm, base) {
             if rel_str.is_empty() {
-                return ResolucaoCwd::InternoBancada(bancada_dir.to_path_buf());
+                return ResolucaoCwd::InternoWorkspace(workspace_dir.to_path_buf());
             }
             return match caminho_relativo_seguro(rel_str) {
-                Some(rel) => ResolucaoCwd::InternoBancada(bancada_dir.join(rel)),
+                Some(rel) => ResolucaoCwd::InternoWorkspace(workspace_dir.join(rel)),
                 None => ResolucaoCwd::PrecisaMapear {
                     cwd_origem: raw.to_string(),
                 },
@@ -478,7 +478,7 @@ pub struct PreChecagemLocal {
 pub fn pre_checar_local(
     agente_id: &str,
     cwd_origem: Option<&str>,
-    bancada_dir: &Path,
+    workspace_dir: &Path,
     mapeamentos: &BTreeMap<String, String>,
     os_atual: &str,
     ultimo_os: &str,
@@ -486,7 +486,7 @@ pub fn pre_checar_local(
     pre_checar_local_com_override(
         agente_id,
         cwd_origem,
-        bancada_dir,
+        workspace_dir,
         mapeamentos,
         os_atual,
         ultimo_os,
@@ -498,7 +498,7 @@ pub fn pre_checar_local(
 pub fn pre_checar_local_com_override(
     agente_id: &str,
     cwd_origem: Option<&str>,
-    bancada_dir: &Path,
+    workspace_dir: &Path,
     mapeamentos: &BTreeMap<String, String>,
     os_atual: &str,
     ultimo_os: &str,
@@ -549,7 +549,7 @@ pub fn pre_checar_local_com_override(
 
     let resolucao = resolver_cwd_para_local(
         cwd_origem_limpo.as_deref().unwrap_or(""),
-        bancada_dir,
+        workspace_dir,
         mapeamentos,
     );
     let (precisa_mapear_cwd, cwd_resolvido) = match resolucao {
@@ -669,8 +669,8 @@ mod testes {
     #[test]
     fn resolver_cwd_interno_externo_mapeado_e_path_traversal() {
         let tmp = PastaTemp::nova("cwd");
-        let bancada = tmp.0.join("bancada");
-        std::fs::create_dir_all(&bancada).unwrap();
+        let workspace = tmp.0.join("bancada");
+        std::fs::create_dir_all(&workspace).unwrap();
         let proj_local = tmp.0.join("meu-projeto");
         std::fs::create_dir_all(&proj_local).unwrap();
 
@@ -678,24 +678,24 @@ mod testes {
 
         // 1. Interno à bancada (vazio, @bancada/... e caminho absoluto dentro da bancada)
         assert_eq!(
-            resolver_cwd_para_local("", &bancada, &mapa),
-            ResolucaoCwd::InternoBancada(bancada.clone())
+            resolver_cwd_para_local("", &workspace, &mapa),
+            ResolucaoCwd::InternoWorkspace(workspace.clone())
         );
         assert_eq!(
-            resolver_cwd_para_local("@bancada/itens/doc-1", &bancada, &mapa),
-            ResolucaoCwd::InternoBancada(bancada.join("itens").join("doc-1"))
+            resolver_cwd_para_local("@bancada/itens/doc-1", &workspace, &mapa),
+            ResolucaoCwd::InternoWorkspace(workspace.join("itens").join("doc-1"))
         );
-        let sub_bancada = bancada.join("itens").join("novo-doc");
+        let sub_workspace = workspace.join("itens").join("novo-doc");
         assert_eq!(
-            resolver_cwd_para_local(&sub_bancada.to_string_lossy(), &bancada, &mapa),
-            ResolucaoCwd::InternoBancada(sub_bancada.clone())
+            resolver_cwd_para_local(&sub_workspace.to_string_lossy(), &workspace, &mapa),
+            ResolucaoCwd::InternoWorkspace(sub_workspace.clone())
         );
-        assert!(!sub_bancada.exists(), "resolver_cwd_para_local não deve criar diretórios");
+        assert!(!sub_workspace.exists(), "resolver_cwd_para_local não deve criar diretórios");
 
         // 2. Externo inexistente retorna PrecisaMapear e NÃO cria nada no disco
         let externo_win = r"C:\Users\paulo\projetos\inexistente-xyz";
         assert_eq!(
-            resolver_cwd_para_local(externo_win, &bancada, &mapa),
+            resolver_cwd_para_local(externo_win, &workspace, &mapa),
             ResolucaoCwd::PrecisaMapear {
                 cwd_origem: externo_win.to_string()
             }
@@ -704,7 +704,7 @@ mod testes {
 
         // 3. Externo já existente localmente retorna LocalExistente
         assert_eq!(
-            resolver_cwd_para_local(&proj_local.to_string_lossy(), &bancada, &mapa),
+            resolver_cwd_para_local(&proj_local.to_string_lossy(), &workspace, &mapa),
             ResolucaoCwd::LocalExistente(proj_local.clone())
         );
 
@@ -714,19 +714,19 @@ mod testes {
             proj_local.to_string_lossy().to_string(),
         );
         assert_eq!(
-            resolver_cwd_para_local(r"c:/Users/paulo/projetos/inexistente-xyz/", &bancada, &mapa),
+            resolver_cwd_para_local(r"c:/Users/paulo/projetos/inexistente-xyz/", &workspace, &mapa),
             ResolucaoCwd::MapeadoExistente(proj_local.clone())
         );
 
         // 5. Path traversal `../` é estritamente bloqueado
         let trav1 = "@bancada/../meu-projeto";
         assert!(matches!(
-            resolver_cwd_para_local(trav1, &bancada, &mapa),
+            resolver_cwd_para_local(trav1, &workspace, &mapa),
             ResolucaoCwd::PrecisaMapear { .. }
         ));
-        let trav2 = format!("{}/../meu-projeto", bancada.display());
+        let trav2 = format!("{}/../meu-projeto", workspace.display());
         assert!(matches!(
-            resolver_cwd_para_local(&trav2, &bancada, &mapa),
+            resolver_cwd_para_local(&trav2, &workspace, &mapa),
             ResolucaoCwd::PrecisaMapear { .. }
         ));
     }
@@ -806,14 +806,14 @@ mod testes {
     #[test]
     fn pre_checar_local_bloqueia_cli_ausente_e_cwd_nao_mapeado() {
         let tmp = PastaTemp::nova("precheck");
-        let bancada = tmp.0.join("bancada");
-        std::fs::create_dir_all(&bancada).unwrap();
+        let workspace = tmp.0.join("bancada");
+        std::fs::create_dir_all(&workspace).unwrap();
         let mapa = BTreeMap::new();
 
         let r = pre_checar_local_com_override(
             "claude",
             Some(r"C:\Users\paulo\nao-existe-aqui"),
-            &bancada,
+            &workspace,
             &mapa,
             "linux",
             "windows",
@@ -829,10 +829,10 @@ mod testes {
     #[test]
     fn mcp_de_outro_so_vira_aviso_cross_os_enquanto_mcp_nativo_ausente_continua_bloqueando() {
         let tmp = PastaTemp::nova("mcp-cross-os");
-        let bancada = tmp.0.join("bancada");
+        let workspace = tmp.0.join("bancada");
         let proj_win_mcp = tmp.0.join("proj-win-mcp");
         let proj_linux_mcp = tmp.0.join("proj-linux-mcp");
-        std::fs::create_dir_all(&bancada).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
         std::fs::create_dir_all(&proj_win_mcp).unwrap();
         std::fs::create_dir_all(&proj_linux_mcp).unwrap();
 
@@ -851,7 +851,7 @@ mod testes {
         let r_win = pre_checar_local_com_override(
             "claude",
             Some(&proj_win_mcp.to_string_lossy()),
-            &bancada,
+            &workspace,
             &mapa,
             "linux",
             "windows",
@@ -871,7 +871,7 @@ mod testes {
         let r_linux = pre_checar_local_com_override(
             "claude",
             Some(&proj_linux_mcp.to_string_lossy()),
-            &bancada,
+            &workspace,
             &mapa,
             "linux",
             "linux",

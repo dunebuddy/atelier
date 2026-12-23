@@ -1,26 +1,26 @@
-// Configurações → Esta bancada: Geral da bancada (nome, pasta, workspace) e Tipos e modelos.
+// Configurações → Este workspace: Geral do workspace (nome, pasta, bancada) e Tipos e modelos.
 import { useEffect, useState } from "react";
 import { ArrowRight, FolderOpen, LayoutPanelLeft, Plus } from "lucide-react";
-import { api, type Bancada, type Esquema } from "../../api";
+import { api, type Workspace, type Esquema } from "../../api";
 import { falhou } from "../../ui";
-import { abrirWorkspace } from "../Workspaces";
+import { abrirBancada } from "../Bancadas";
 import { BlocoConfig } from "./Estrutura";
 
-export function SecaoEstaBancada({
-  bancada,
+export function SecaoEsteWorkspace({
+  workspace,
   aoFechar,
-  aoIrBancadas,
+  aoIrWorkspaces,
 }: {
-  bancada: Bancada;
+  workspace: Workspace;
   aoFechar: () => void;
-  aoIrBancadas: () => void;
+  aoIrWorkspaces: () => void;
 }) {
-  const [nome, setNome] = useState(bancada.nome);
-  useEffect(() => { setNome(bancada.nome); }, [bancada.nome, bancada.caminho]);
+  const [nome, setNome] = useState(workspace.nome);
+  useEffect(() => { setNome(workspace.nome); }, [workspace.nome, workspace.caminho]);
 
   const gravarNome = async () => {
-    if (nome.trim() && nome.trim() !== bancada.nome) {
-      await api.renomearBancada(bancada.caminho, nome.trim()).catch(falhou);
+    if (nome.trim() && nome.trim() !== workspace.nome) {
+      await api.renomearWorkspace(workspace.caminho, nome.trim()).catch(falhou);
     }
   };
 
@@ -28,10 +28,10 @@ export function SecaoEstaBancada({
     <>
       <BlocoConfig
         titulo="Identificação e pasta"
-        descricao="Os tipos, propriedades, visões e documentos desta bancada ficam no banco dela, na pasta abaixo."
-        alvo="Bancada"
+        descricao="Os tipos, propriedades, visões e documentos deste workspace ficam no banco dele, na pasta abaixo."
+        alvo="Workspace"
       >
-        <div className="nova-bancada">
+        <div className="nova-workspace">
           <label>
             <span>Nome</span>
             <input
@@ -46,8 +46,8 @@ export function SecaoEstaBancada({
           <label>
             <span>Pasta</span>
             <div className="cfg-caminho-linha">
-              <code className="cfg-caminho-codigo" title={bancada.caminho}>{bancada.caminho}</code>
-              <button type="button" className="btn" onClick={() => api.abrirPasta(bancada.caminho).catch(falhou)}>
+              <code className="cfg-caminho-codigo" title={workspace.caminho}>{workspace.caminho}</code>
+              <button type="button" className="btn" onClick={() => api.abrirPasta(workspace.caminho).catch(falhou)}>
                 <FolderOpen size={14} /> Abrir a pasta
               </button>
             </div>
@@ -56,25 +56,25 @@ export function SecaoEstaBancada({
       </BlocoConfig>
 
       <BlocoConfig
-        titulo="Workspace da bancada"
-        descricao="O painel de trabalho da bancada inteira, fora de qualquer documento. Terminal e agente abertos nele nascem na pasta da bancada: é o lugar do agente que coordena tudo (o do bom dia, do ponto, das regras do dia)."
-        alvo="Workspace da bancada"
+        titulo="Bancada do workspace"
+        descricao="O painel de trabalho do workspace inteiro, fora de qualquer documento. Terminal e agente abertos nele nascem na pasta do workspace: é o lugar do agente que coordena tudo (o do bom dia, do ponto, das regras do dia)."
+        alvo="Bancada do workspace"
       >
         <div className="cfg-acoes">
           <button
             type="button"
             className="btn primario"
-            onClick={() => { abrirWorkspace(); aoFechar(); }}
+            onClick={() => { abrirBancada(); aoFechar(); }}
           >
-            <LayoutPanelLeft size={14} /> Abrir o workspace da bancada
+            <LayoutPanelLeft size={14} /> Abrir a bancada do workspace
           </button>
         </div>
       </BlocoConfig>
 
       <p className="dica">
-        Para criar, trocar ou tirar bancadas desta máquina:{" "}
-        <button type="button" className="cfg-atalho-secao" onClick={aoIrBancadas}>
-          Ir para Bancadas <ArrowRight size={13} />
+        Para criar, trocar ou tirar workspaces desta máquina:{" "}
+        <button type="button" className="cfg-atalho-secao" onClick={aoIrWorkspaces}>
+          Ir para Workspaces <ArrowRight size={13} />
         </button>
       </p>
     </>
@@ -110,15 +110,15 @@ export function SecaoTipos({
         descricao="O tipo diz o que um item é: quais propriedades ele tem, os status e os modelos (templates) com que nasce. Tipo novo já ganha uma visão no menu."
         alvo="Tipos e modelos"
       >
-        <div className="bancadas-lista">
+        <div className="workspaces-lista">
           {esquema.tipos.map((t) => {
             const n = esquema.modelos.filter((m) => m.tipo_id === t.id).length;
             return (
-              <div key={t.id} className="bancada-linha">
+              <div key={t.id} className="workspace-linha">
                 <span className="tipo-chip">{t.icone}</span>
-                <div className="bancada-info">
-                  <div className="bancada-nome">{t.nome}</div>
-                  <div className="bancada-caminho">
+                <div className="workspace-info">
+                  <div className="workspace-nome">{t.nome}</div>
+                  <div className="workspace-caminho">
                     {t.propriedades.length} propriedades · {n} {n === 1 ? "modelo" : "modelos"}
                   </div>
                 </div>

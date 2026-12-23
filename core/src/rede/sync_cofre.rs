@@ -51,7 +51,8 @@ pub const LIMITE_PLAINTEXT_OP_COFRE: usize = LIMITE_DESCOMPRESSAO_OP;
 /// Lote de operações cifradas do cofre trafegado em [`MensagemP1::CofreOpsLote`].
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct LoteCofre {
-    pub bancada_id: String,
+    #[serde(rename = "bancada_id")]
+    pub workspace_id: String,
     pub chave_versao: u32,
     pub seq_inicio: i64,
     pub seq_fim: i64,
@@ -62,7 +63,7 @@ pub struct LoteCofre {
 impl From<LoteCofre> for MensagemP1 {
     fn from(lote: LoteCofre) -> Self {
         MensagemP1::CofreOpsLote {
-            bancada_id: lote.bancada_id,
+            workspace_id: lote.workspace_id,
             chave_versao: lote.chave_versao,
             seq_inicio: lote.seq_inicio,
             seq_fim: lote.seq_fim,
@@ -85,8 +86,8 @@ pub struct ResultadoAplicacaoLoteCofre {
 
 // ---------- helpers de domínio, JSON canônico e validação ----------
 
-fn escopo_cofre(bancada_id: &str) -> String {
-    format!("cofre:{bancada_id}")
+fn escopo_cofre(workspace_id: &str) -> String {
+    format!("cofre:{workspace_id}")
 }
 
 fn validar_campo_dominio(valor: &str, nome: &str) -> ResRede<()> {
@@ -335,11 +336,11 @@ fn hash_canonico_op_cofre(op: &OpCofre) -> ResRede<[u8; 32]> {
 /// Independente de `seq` local e `origem`, permitindo relay autêntico A → B → C mesmo sob
 /// nova versão rotacionada de `K_cofre_sync`.
 pub fn bytes_para_assinar_op_cofre(
-    bancada_id: &str,
+    workspace_id: &str,
     op: &OpCofre,
     device_pub: &[u8; 32],
 ) -> ResRede<Vec<u8>> {
-    validar_campo_dominio(bancada_id, "bancada_id")?;
+    validar_campo_dominio(workspace_id, "bancada_id")?;
     validar_campo_dominio(&op.op_id, "op_id")?;
     validar_campo_dominio(&op.hlc, "hlc")?;
     validar_campo_dominio(&op.device_id, "device_id")?;
@@ -349,7 +350,7 @@ pub fn bytes_para_assinar_op_cofre(
     let hash_canonico = hash_canonico_op_cofre(op)?;
     let mut buf = Vec::with_capacity(
         DOMINIO_ASSINATURA_OP_COFRE.len()
-            + bancada_id.len()
+            + workspace_id.len()
             + op.op_id.len()
             + op.hlc.len()
             + op.entidade_uuid.len()
@@ -358,7 +359,7 @@ pub fn bytes_para_assinar_op_cofre(
             + 32,
     );
     buf.extend_from_slice(DOMINIO_ASSINATURA_OP_COFRE);
-    buf.extend_from_slice(bancada_id.as_bytes());
+    buf.extend_from_slice(workspace_id.as_bytes());
     buf.push(0);
     buf.extend_from_slice(op.op_id.as_bytes());
     buf.push(0);
@@ -372,13 +373,13 @@ pub fn bytes_para_assinar_op_cofre(
 }
 
 fn cifrar_envelope_op_cofre(
-    bancada_id: &str,
+    workspace_id: &str,
     op: &OpCofre,
     seq_envio: i64,
     k_cofre_sync: &[u8; 32],
     chave_versao: u32,
 ) -> ResRede<Vec<u8>> {
-    validar_campo_dominio(bancada_id, "bancada_id")?;
+    validar_campo_dominio(workspace_id, "bancada_id")?;
     validar_campo_dominio(&op.op_id, "op_id")?;
     validar_campo_dominio(&op.hlc, "hlc")?;
     validar_campo_dominio(&op.device_id, "device_id")?;
@@ -422,7 +423,7 @@ fn cifrar_envelope_op_cofre(
         objeto_tag,
     };
     let aad = AadObjeto {
-        escopo_id: escopo_cofre(bancada_id),
+        escopo_id: escopo_cofre(workspace_id),
         chave_versao,
         tipo_objeto: "cofre_op".to_string(),
         id_objeto: op.op_id.clone(),
@@ -432,13 +433,13 @@ fn cifrar_envelope_op_cofre(
 }
 
 fn cifrar_envelope_op_cofre_padded(
-    bancada_id: &str,
+    workspace_id: &str,
     op: &OpCofre,
     seq_envio: i64,
     k_cofre_sync: &[u8; 32],
     chave_versao: u32,
 ) -> ResRede<Vec<u8>> {
-    validar_campo_dominio(bancada_id, "bancada_id")?;
+    validar_campo_dominio(workspace_id, "bancada_id")?;
     validar_campo_dominio(&op.op_id, "op_id")?;
     validar_campo_dominio(&op.hlc, "hlc")?;
     validar_campo_dominio(&op.entidade_uuid, "entidade_uuid")?;
@@ -472,7 +473,7 @@ fn cifrar_envelope_op_cofre_padded(
         objeto_tag,
     };
     let aad = AadObjeto {
-        escopo_id: escopo_cofre(bancada_id),
+        escopo_id: escopo_cofre(workspace_id),
         chave_versao,
         tipo_objeto: "cofre_op".to_string(),
         id_objeto: op.op_id.clone(),
@@ -483,20 +484,20 @@ fn cifrar_envelope_op_cofre_padded(
 /// Variante de [`selar_op_cofre`] com padding AEAD determinístico em faixas (`VERSAO_FORMATO_PADDED`, M1),
 /// mantendo `Compressao::Nenhuma` obrigatório para o cofre.
 pub fn selar_op_cofre_padded(
-    bancada_id: &str,
+    workspace_id: &str,
     op: &OpCofre,
     anel: &AnelChavesRede,
     device_signing: &SigningKey,
 ) -> ResRede<(u32, OpCifradaP1)> {
-    let (chave_versao, k_cofre_sync) = anel.k_cofre_sync_vigente(bancada_id).ok_or_else(|| {
+    let (chave_versao, k_cofre_sync) = anel.k_cofre_sync_vigente(workspace_id).ok_or_else(|| {
         ErroRede::Cripto(format!(
-            "K_cofre_sync vigente indisponível para a bancada '{bancada_id}'"
+            "K_cofre_sync vigente indisponível para a bancada '{workspace_id}'"
         ))
     })?;
     let envelope_cifrado =
-        cifrar_envelope_op_cofre_padded(bancada_id, op, op.seq, k_cofre_sync, chave_versao)?;
+        cifrar_envelope_op_cofre_padded(workspace_id, op, op.seq, k_cofre_sync, chave_versao)?;
     let device_pub = device_signing.verifying_key().to_bytes();
-    let msg_assinar = bytes_para_assinar_op_cofre(bancada_id, op, &device_pub)?;
+    let msg_assinar = bytes_para_assinar_op_cofre(workspace_id, op, &device_pub)?;
     let assinatura_ed25519 = device_signing.sign(&msg_assinar).to_bytes().to_vec();
 
     Ok((
@@ -514,7 +515,7 @@ pub fn selar_op_cofre_padded(
 /// Variante de [`selar_op_cofre_retransmitida`] com padding AEAD determinístico em faixas (`VERSAO_FORMATO_PADDED`, M1).
 #[allow(clippy::too_many_arguments)]
 pub fn selar_op_cofre_retransmitida_padded(
-    bancada_id: &str,
+    workspace_id: &str,
     op: &OpCofre,
     seq_envio: i64,
     autor_device_pub: [u8; 32],
@@ -523,8 +524,8 @@ pub fn selar_op_cofre_retransmitida_padded(
     chave_versao: u32,
 ) -> ResRede<OpCifradaP1> {
     let envelope_cifrado =
-        cifrar_envelope_op_cofre_padded(bancada_id, op, seq_envio, k_cofre_sync, chave_versao)?;
-    let msg_assinar = bytes_para_assinar_op_cofre(bancada_id, op, &autor_device_pub)?;
+        cifrar_envelope_op_cofre_padded(workspace_id, op, seq_envio, k_cofre_sync, chave_versao)?;
+    let msg_assinar = bytes_para_assinar_op_cofre(workspace_id, op, &autor_device_pub)?;
     verificar_assinatura_estrita(
         &autor_device_pub,
         &assinatura_original,
@@ -545,20 +546,20 @@ pub fn selar_op_cofre_retransmitida_padded(
 ///
 /// Retorna `(chave_versao, OpCifradaP1)`.
 pub fn selar_op_cofre(
-    bancada_id: &str,
+    workspace_id: &str,
     op: &OpCofre,
     anel: &AnelChavesRede,
     device_signing: &SigningKey,
 ) -> ResRede<(u32, OpCifradaP1)> {
-    let (chave_versao, k_cofre_sync) = anel.k_cofre_sync_vigente(bancada_id).ok_or_else(|| {
+    let (chave_versao, k_cofre_sync) = anel.k_cofre_sync_vigente(workspace_id).ok_or_else(|| {
         ErroRede::Cripto(format!(
-            "K_cofre_sync vigente indisponível para a bancada '{bancada_id}'"
+            "K_cofre_sync vigente indisponível para a bancada '{workspace_id}'"
         ))
     })?;
     let envelope_cifrado =
-        cifrar_envelope_op_cofre(bancada_id, op, op.seq, k_cofre_sync, chave_versao)?;
+        cifrar_envelope_op_cofre(workspace_id, op, op.seq, k_cofre_sync, chave_versao)?;
     let device_pub = device_signing.verifying_key().to_bytes();
-    let msg_assinar = bytes_para_assinar_op_cofre(bancada_id, op, &device_pub)?;
+    let msg_assinar = bytes_para_assinar_op_cofre(workspace_id, op, &device_pub)?;
     let assinatura_ed25519 = device_signing.sign(&msg_assinar).to_bytes().to_vec();
 
     Ok((
@@ -578,7 +579,7 @@ pub fn selar_op_cofre(
 /// para relay autêntico A → B → C.
 #[allow(clippy::too_many_arguments)]
 pub fn selar_op_cofre_retransmitida(
-    bancada_id: &str,
+    workspace_id: &str,
     op: &OpCofre,
     seq_envio: i64,
     autor_device_pub: [u8; 32],
@@ -587,8 +588,8 @@ pub fn selar_op_cofre_retransmitida(
     chave_versao: u32,
 ) -> ResRede<OpCifradaP1> {
     let envelope_cifrado =
-        cifrar_envelope_op_cofre(bancada_id, op, seq_envio, k_cofre_sync, chave_versao)?;
-    let msg_assinar = bytes_para_assinar_op_cofre(bancada_id, op, &autor_device_pub)?;
+        cifrar_envelope_op_cofre(workspace_id, op, seq_envio, k_cofre_sync, chave_versao)?;
+    let msg_assinar = bytes_para_assinar_op_cofre(workspace_id, op, &autor_device_pub)?;
     verificar_assinatura_estrita(
         &autor_device_pub,
         &assinatura_original,
@@ -615,7 +616,7 @@ enum DecisaoOpCofre {
 }
 
 fn abrir_e_validar_op_cofre_classificado(
-    bancada_id: &str,
+    workspace_id: &str,
     remetente_pub: &[u8; 32],
     op_cifrada: &OpCifradaP1,
     anel: &AnelChavesRede,
@@ -632,7 +633,7 @@ fn abrir_e_validar_op_cofre_classificado(
         };
     }
 
-    tentar_fatal!(validar_campo_dominio(bancada_id, "bancada_id"));
+    tentar_fatal!(validar_campo_dominio(workspace_id, "bancada_id"));
     tentar_fatal!(validar_campo_dominio(&op_cifrada.op_id, "op_id"));
     if op_cifrada.seq <= 0 {
         return DecisaoOpCofre::AbortarLote(ErroRede::FormatoInvalido(format!(
@@ -668,7 +669,7 @@ fn abrir_e_validar_op_cofre_classificado(
     let eh_relay_terceiro = op_cifrada.device_pub != *remetente_pub;
 
     // 3. Papel do autor + corte de segurança pelo log assinado (ZERO HLC).
-    let escopo_id = escopo_cofre(bancada_id);
+    let escopo_id = escopo_cofre(workspace_id);
     let (reg_autor, teto_seq_aposentado) = match exigir_autor_op_cofre(
         estado_confianca,
         &op_cifrada.device_pub,
@@ -702,10 +703,10 @@ fn abrir_e_validar_op_cofre_classificado(
 
     // 4. Decifragem sob `K_cofre_sync` da versão indicada.
     let k_cofre_sync = tentar_fatal!(
-        anel.k_cofre_sync_versao(bancada_id, cab.chave_versao)
+        anel.k_cofre_sync_versao(workspace_id, cab.chave_versao)
             .ok_or_else(|| {
                 ErroRede::Cripto(format!(
-                    "K_cofre_sync da bancada '{bancada_id}' versão {} indisponível",
+                    "K_cofre_sync da bancada '{workspace_id}' versão {} indisponível",
                     cab.chave_versao
                 ))
             })
@@ -771,7 +772,7 @@ fn abrir_e_validar_op_cofre_classificado(
 
     // 6. Assinatura Ed25519 estrita (`verify_strict`).
     let msg_assinar = tentar_fatal!(bytes_para_assinar_op_cofre(
-        bancada_id,
+        workspace_id,
         &op,
         &op_cifrada.device_pub
     ));
@@ -845,7 +846,7 @@ fn abrir_e_validar_op_cofre_classificado(
 /// 5. Confere consistência estrutural, `objeto_tag` com `derivar_chave_dedup`, `verify_strict`
 ///    Ed25519, `autor.id == dono_id_esperado` (quando humano) e deriva de HLC (`+5 min`).
 pub fn abrir_e_validar_op_cofre(
-    bancada_id: &str,
+    workspace_id: &str,
     remetente_pub: &[u8; 32],
     op_cifrada: &OpCifradaP1,
     anel: &AnelChavesRede,
@@ -854,7 +855,7 @@ pub fn abrir_e_validar_op_cofre(
     agora_ms: i64,
 ) -> ResRede<OpCofre> {
     match abrir_e_validar_op_cofre_classificado(
-        bancada_id,
+        workspace_id,
         remetente_pub,
         op_cifrada,
         anel,
@@ -951,7 +952,7 @@ pub(super) fn normalizar_autor_local_para_dono(
 #[allow(clippy::too_many_arguments)]
 pub fn ler_lote_cofre_para_peer(
     conn: &Connection,
-    bancada_id: &str,
+    workspace_id: &str,
     peer_pub: &[u8; 32],
     peer_device_id: &str,
     desde_seq: i64,
@@ -969,12 +970,12 @@ pub fn ler_lote_cofre_para_peer(
         ));
     }
 
-    let (chave_versao_vigente, _) = anel.k_cofre_sync_vigente(bancada_id).ok_or_else(|| {
+    let (chave_versao_vigente, _) = anel.k_cofre_sync_vigente(workspace_id).ok_or_else(|| {
         ErroRede::Cripto(format!(
-            "K_cofre_sync vigente indisponível para a bancada '{bancada_id}'"
+            "K_cofre_sync vigente indisponível para a bancada '{workspace_id}'"
         ))
     })?;
-    let escopo_id = escopo_cofre(bancada_id);
+    let escopo_id = escopo_cofre(workspace_id);
 
     let mut cursor = desde_seq.max(0);
     let mut cifradas: Vec<OpCifradaP1> = Vec::new();
@@ -1001,7 +1002,7 @@ pub fn ler_lote_cofre_para_peer(
         for (idx, mut op) in janela.into_iter().take(limite_iter).enumerate() {
             let resultado_item = if op.device_id == local_device_id {
                 let normalizou = normalizar_autor_local_para_dono(&mut op, local_device_id, dono_id);
-                match selar_op_cofre(bancada_id, &op, anel, local_signing) {
+                match selar_op_cofre(workspace_id, &op, anel, local_signing) {
                     Ok((_, selada)) => {
                         if op.assinatura.is_none() || normalizou {
                             let pay_opt = normalizou.then_some(op.payload_json.as_str());
@@ -1030,13 +1031,13 @@ pub fn ler_lote_cofre_para_peer(
                         ResAutorRelay::DefinitivamenteInvalido => SelagemItem::PularDefinitivo,
                         ResAutorRelay::Recuperavel(e) => SelagemItem::PararRecuperavel(e),
                         ResAutorRelay::Pronto(autor_pub, versao_relay) => {
-                            match anel.k_cofre_sync_versao(bancada_id, versao_relay) {
+                            match anel.k_cofre_sync_versao(workspace_id, versao_relay) {
                                 None => SelagemItem::PararRecuperavel(ErroRede::Cripto(format!(
                                     "chave de relay K_cofre_sync v{versao_relay} temporariamente indisponível para '{}'",
-                                    bancada_id
+                                    workspace_id
                                 ))),
                                 Some(k_relay) => match selar_op_cofre_retransmitida(
-                                    bancada_id,
+                                    workspace_id,
                                     &op,
                                     op.seq,
                                     autor_pub,
@@ -1121,7 +1122,7 @@ pub fn ler_lote_cofre_para_peer(
     if cifradas.is_empty() {
         if ultimo_seq_varrido > desde_seq.max(0) {
             return Ok(Some(LoteCofre {
-                bancada_id: bancada_id.to_string(),
+                workspace_id: workspace_id.to_string(),
                 chave_versao: chave_versao_vigente,
                 seq_inicio,
                 seq_fim: ultimo_seq_varrido,
@@ -1147,7 +1148,7 @@ pub fn ler_lote_cofre_para_peer(
     };
 
     Ok(Some(LoteCofre {
-        bancada_id: bancada_id.to_string(),
+        workspace_id: workspace_id.to_string(),
         chave_versao: chave_versao_vigente,
         seq_inicio,
         seq_fim,
@@ -1164,7 +1165,7 @@ pub fn ler_lote_cofre_para_peer(
 ///   essa op com aviso seguro (sem valor de segredo!) e mantém as demais ops válidas do lote.
 #[allow(clippy::too_many_arguments)]
 pub fn validar_lote_cofre_em_memoria(
-    bancada_id: &str,
+    workspace_id: &str,
     remetente_pub: &[u8; 32],
     peer_device_id: &str,
     lote: &LoteCofre,
@@ -1174,10 +1175,10 @@ pub fn validar_lote_cofre_em_memoria(
     agora_ms: i64,
 ) -> ResRede<(Vec<(i64, OpCofre)>, u32)> {
     validar_limites_lote_cofre(lote)?;
-    if lote.bancada_id != bancada_id {
+    if lote.workspace_id != workspace_id {
         return Err(ErroRede::FormatoInvalido(format!(
             "lote do cofre para bancada '{}' recebido na bancada '{}'",
-            lote.bancada_id, bancada_id
+            lote.workspace_id, workspace_id
         )));
     }
     let reg_rem = exigir_par_ativo(estado_confianca, remetente_pub, "remetente do cofre")?;
@@ -1192,7 +1193,7 @@ pub fn validar_lote_cofre_em_memoria(
 
     for op_cifrada in &lote.ops {
         match abrir_e_validar_op_cofre_classificado(
-            bancada_id,
+            workspace_id,
             remetente_pub,
             op_cifrada,
             anel,
@@ -1225,7 +1226,7 @@ pub fn validar_lote_cofre_em_memoria(
 #[allow(clippy::too_many_arguments)]
 pub fn aplicar_lote_cofre_remoto(
     conn: &Connection,
-    bancada_id: &str,
+    workspace_id: &str,
     remetente_pub: &[u8; 32],
     peer_device_id: &str,
     local_device: &DeviceLocal,
@@ -1239,7 +1240,7 @@ pub fn aplicar_lote_cofre_remoto(
         .map_err(|_| ErroRede::Invalido(format!("agora_ms inválido (negativo): {agora_ms}")))?;
 
     let (ops_validadas, descartadas_relay) = validar_lote_cofre_em_memoria(
-        bancada_id,
+        workspace_id,
         remetente_pub,
         peer_device_id,
         lote,
@@ -1344,7 +1345,7 @@ mod testes {
     }
 
     struct CenarioCofre {
-        bancada_id: String,
+        workspace_id: String,
         dev_a: SigningKey,
         dev_b: SigningKey,
         dev_c: SigningKey,
@@ -1357,8 +1358,8 @@ mod testes {
     }
 
     fn montar_cenario_cofre() -> CenarioCofre {
-        let bancada_id = Uuid::new_v4().to_string();
-        let escopo_c = escopo_cofre(&bancada_id);
+        let workspace_id = Uuid::new_v4().to_string();
+        let escopo_c = escopo_cofre(&workspace_id);
 
         let raiz = signing_key(0x01);
         let dev_a = signing_key(0x11);
@@ -1481,16 +1482,16 @@ mod testes {
 
         let mut anel = AnelChavesRede::gerar_novo_dispositivo().unwrap();
         anel.k_cofre_sync
-            .entry(bancada_id.clone())
+            .entry(workspace_id.clone())
             .or_default()
             .insert(1, [0xA1; 32]);
         anel.k_cofre_sync
-            .entry(bancada_id.clone())
+            .entry(workspace_id.clone())
             .or_default()
             .insert(2, [0xB2; 32]);
 
         CenarioCofre {
-            bancada_id,
+            workspace_id,
             dev_a,
             dev_b,
             dev_c,
@@ -1548,21 +1549,21 @@ mod testes {
         }
     }
 
-    fn criar_pasta_bancada_com_id(nome: &str, bancada_id: &str) -> PathBuf {
+    fn criar_pasta_workspace_com_id(nome: &str, workspace_id: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "atelier-sync-cofre-{nome}-{}-{}",
             std::process::id(),
             Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let conn = Connection::open(dir.join(crate::bancada::ARQUIVO_BANCO)).unwrap();
+        let conn = Connection::open(dir.join(crate::workspace::ARQUIVO_BANCO)).unwrap();
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS sync_meta (chave TEXT PRIMARY KEY, valor TEXT NOT NULL);",
         )
         .unwrap();
         conn.execute(
             "INSERT OR REPLACE INTO sync_meta (chave, valor) VALUES ('bancada_id', ?1)",
-            [bancada_id],
+            [workspace_id],
         )
         .unwrap();
         dir
@@ -1574,7 +1575,7 @@ mod testes {
         let agora = agora_ms();
         let op = op_cofre_exemplo(1, "dev-a", agora);
 
-        let (ver, selada) = selar_op_cofre(&cen.bancada_id, &op, &cen.anel, &cen.dev_a).unwrap();
+        let (ver, selada) = selar_op_cofre(&cen.workspace_id, &op, &cen.anel, &cen.dev_a).unwrap();
         assert_eq!(ver, 2, "deve usar a versão vigente de K_cofre_sync");
 
         let cab = desserializar_cabecalho(&selada.envelope_cifrado).unwrap();
@@ -1585,7 +1586,7 @@ mod testes {
             "cofre JAMAIS pode comprimir mesmo payloads grandes repetitivos"
         );
 
-        let k2 = cen.anel.k_cofre_sync_versao(&cen.bancada_id, 2).unwrap();
+        let k2 = cen.anel.k_cofre_sync_versao(&cen.workspace_id, 2).unwrap();
         let k_dedup = derivar_chave_dedup(k2);
         assert_eq!(
             cab.objeto_tag,
@@ -1593,7 +1594,7 @@ mod testes {
         );
 
         let aberta = abrir_e_validar_op_cofre(
-            &cen.bancada_id,
+            &cen.workspace_id,
             &cen.dev_a.verifying_key().to_bytes(),
             &selada,
             &cen.anel,
@@ -1613,13 +1614,13 @@ mod testes {
         let cen = montar_cenario_cofre();
         let agora = agora_ms();
         let op = op_cofre_exemplo(1, "dev-a", agora);
-        let (_, selada) = selar_op_cofre(&cen.bancada_id, &op, &cen.anel, &cen.dev_a).unwrap();
+        let (_, selada) = selar_op_cofre(&cen.workspace_id, &op, &cen.anel, &cen.dev_a).unwrap();
 
         // 1. Envelope adulterado com byte de compressão Deflate (1) é rejeitado imediatamente.
         let mut forjada = selada.clone();
         forjada.envelope_cifrado[13] = 1; // Compressao::Deflate
         let err = abrir_e_validar_op_cofre(
-            &cen.bancada_id,
+            &cen.workspace_id,
             &cen.dev_a.verifying_key().to_bytes(),
             &forjada,
             &cen.anel,
@@ -1642,7 +1643,7 @@ mod testes {
             objeto_tag: [0u8; 32],
         };
         let aad = AadObjeto {
-            escopo_id: escopo_cofre(&cen.bancada_id),
+            escopo_id: escopo_cofre(&cen.workspace_id),
             chave_versao: 2,
             tipo_objeto: "cofre_op".into(),
             id_objeto: op.op_id.clone(),
@@ -1655,11 +1656,11 @@ mod testes {
         let cen = montar_cenario_cofre();
         let agora = agora_ms();
         let op_a = op_cofre_exemplo(1, "dev-a", agora);
-        let (_, selada_a) = selar_op_cofre(&cen.bancada_id, &op_a, &cen.anel, &cen.dev_a).unwrap();
+        let (_, selada_a) = selar_op_cofre(&cen.workspace_id, &op_a, &cen.anel, &cen.dev_a).unwrap();
 
         // 1. Companion tentando enviar (como remetente) uma op válida de A -> NaoAutorizado.
         let err_comp_rem = abrir_e_validar_op_cofre(
-            &cen.bancada_id,
+            &cen.workspace_id,
             &cen.dev_companion.verifying_key().to_bytes(),
             &selada_a,
             &cen.anel,
@@ -1672,7 +1673,7 @@ mod testes {
 
         // 2. Librarian tentando enviar (como remetente) uma op válida de A -> NaoAutorizado.
         let err_lib_rem = abrir_e_validar_op_cofre(
-            &cen.bancada_id,
+            &cen.workspace_id,
             &cen.dev_librarian.verifying_key().to_bytes(),
             &selada_a,
             &cen.anel,
@@ -1686,9 +1687,9 @@ mod testes {
         // 3. Companion ou Librarian como AUTOR (mesmo retransmitido por um Par ativo B) -> NaoAutorizado.
         let op_comp = op_cofre_exemplo(2, "dev-comp", agora);
         let (_, selada_comp) =
-            selar_op_cofre(&cen.bancada_id, &op_comp, &cen.anel, &cen.dev_companion).unwrap();
+            selar_op_cofre(&cen.workspace_id, &op_comp, &cen.anel, &cen.dev_companion).unwrap();
         let err_comp_aut = abrir_e_validar_op_cofre(
-            &cen.bancada_id,
+            &cen.workspace_id,
             &cen.dev_b.verifying_key().to_bytes(),
             &selada_comp,
             &cen.anel,
@@ -1701,9 +1702,9 @@ mod testes {
 
         let op_lib = op_cofre_exemplo(3, "dev-lib", agora);
         let (_, selada_lib) =
-            selar_op_cofre(&cen.bancada_id, &op_lib, &cen.anel, &cen.dev_librarian).unwrap();
+            selar_op_cofre(&cen.workspace_id, &op_lib, &cen.anel, &cen.dev_librarian).unwrap();
         let err_lib_aut = abrir_e_validar_op_cofre(
-            &cen.bancada_id,
+            &cen.workspace_id,
             &cen.dev_b.verifying_key().to_bytes(),
             &selada_lib,
             &cen.anel,
@@ -1715,7 +1716,7 @@ mod testes {
         assert!(matches!(err_lib_aut, ErroRede::NaoAutorizado(_)));
 
         // 4. `ler_lote_cofre_para_peer` recusa montar lote destinado a Companion ou Librarian!
-        let dir = criar_pasta_bancada_com_id("recusa-peer", &cen.bancada_id);
+        let dir = criar_pasta_workspace_com_id("recusa-peer", &cen.workspace_id);
         let b_str = dir.to_string_lossy().to_string();
         let dev_a_local = DeviceLocal::para_teste("dev-a", "linux");
         criar_com_device(&b_str, "Token", "", "k", "val", None, &dev_a_local).unwrap();
@@ -1723,7 +1724,7 @@ mod testes {
 
         let err_lote_comp = ler_lote_cofre_para_peer(
             &conn,
-            &cen.bancada_id,
+            &cen.workspace_id,
             &cen.dev_companion.verifying_key().to_bytes(),
             "dev-comp",
             0,
@@ -1738,7 +1739,7 @@ mod testes {
 
         let err_lote_lib = ler_lote_cofre_para_peer(
             &conn,
-            &cen.bancada_id,
+            &cen.workspace_id,
             &cen.dev_librarian.verifying_key().to_bytes(),
             "dev-lib",
             0,
@@ -1764,7 +1765,7 @@ mod testes {
         let mut anel_v1 = AnelChavesRede::gerar_novo_dispositivo().unwrap();
         anel_v1
             .k_cofre_sync
-            .entry(cen.bancada_id.clone())
+            .entry(cen.workspace_id.clone())
             .or_default()
             .insert(1, [0xA1; 32]);
 
@@ -1772,10 +1773,10 @@ mod testes {
         //    é ACEITA mesmo com HLC posterior ao evento de revogação (ZERO HLC como corte de segurança!).
         let op_pre = op_cofre_exemplo(1, "dev-rev", agora);
         let (ver_pre, selada_pre) =
-            selar_op_cofre(&cen.bancada_id, &op_pre, &anel_v1, &cen.dev_revogado).unwrap();
+            selar_op_cofre(&cen.workspace_id, &op_pre, &anel_v1, &cen.dev_revogado).unwrap();
         assert_eq!(ver_pre, 1);
         let aberta_pre = abrir_e_validar_op_cofre(
-            &cen.bancada_id,
+            &cen.workspace_id,
             &cen.dev_b.verifying_key().to_bytes(),
             &selada_pre,
             &cen.anel,
@@ -1790,10 +1791,10 @@ mod testes {
         //    mesmo com HLC antigo no passado!
         let op_pos = op_cofre_exemplo(2, "dev-rev", agora.saturating_sub(60_000));
         let (ver_pos, selada_pos) =
-            selar_op_cofre(&cen.bancada_id, &op_pos, &cen.anel, &cen.dev_revogado).unwrap();
+            selar_op_cofre(&cen.workspace_id, &op_pos, &cen.anel, &cen.dev_revogado).unwrap();
         assert_eq!(ver_pos, 2);
         let err_pos = abrir_e_validar_op_cofre(
-            &cen.bancada_id,
+            &cen.workspace_id,
             &cen.dev_b.verifying_key().to_bytes(),
             &selada_pos,
             &cen.anel,
@@ -1808,10 +1809,10 @@ mod testes {
         //    seq=5 aceita, seq=6 rejeitada!
         let op_apo_ok = op_cofre_exemplo(5, "dev-apo", agora);
         let (_, selada_apo_ok) =
-            selar_op_cofre(&cen.bancada_id, &op_apo_ok, &cen.anel, &cen.dev_aposentado).unwrap();
+            selar_op_cofre(&cen.workspace_id, &op_apo_ok, &cen.anel, &cen.dev_aposentado).unwrap();
         assert!(
             abrir_e_validar_op_cofre(
-                &cen.bancada_id,
+                &cen.workspace_id,
                 &cen.dev_b.verifying_key().to_bytes(),
                 &selada_apo_ok,
                 &cen.anel,
@@ -1824,10 +1825,10 @@ mod testes {
 
         let op_apo_excede = op_cofre_exemplo(6, "dev-apo", agora);
         let (_, selada_apo_excede) =
-            selar_op_cofre(&cen.bancada_id, &op_apo_excede, &cen.anel, &cen.dev_aposentado)
+            selar_op_cofre(&cen.workspace_id, &op_apo_excede, &cen.anel, &cen.dev_aposentado)
                 .unwrap();
         let err_apo = abrir_e_validar_op_cofre(
-            &cen.bancada_id,
+            &cen.workspace_id,
             &cen.dev_b.verifying_key().to_bytes(),
             &selada_apo_excede,
             &cen.anel,
@@ -1841,9 +1842,9 @@ mod testes {
         // 4. Deriva futura de HLC (> +5 min) é rejeitada.
         let op_fut = op_cofre_exemplo(7, "dev-a", agora + TETO_DERIVA_FUTURA_MS + 10_000);
         let (_, selada_fut) =
-            selar_op_cofre(&cen.bancada_id, &op_fut, &cen.anel, &cen.dev_a).unwrap();
+            selar_op_cofre(&cen.workspace_id, &op_fut, &cen.anel, &cen.dev_a).unwrap();
         let err_fut = abrir_e_validar_op_cofre(
-            &cen.bancada_id,
+            &cen.workspace_id,
             &cen.dev_a.verifying_key().to_bytes(),
             &selada_fut,
             &cen.anel,
@@ -1860,9 +1861,9 @@ mod testes {
         let cen = montar_cenario_cofre();
         let agora = agora_ms() as i64;
 
-        let dir_a = criar_pasta_bancada_com_id("relay-a", &cen.bancada_id);
-        let dir_b = criar_pasta_bancada_com_id("relay-b", &cen.bancada_id);
-        let dir_c = criar_pasta_bancada_com_id("relay-c", &cen.bancada_id);
+        let dir_a = criar_pasta_workspace_com_id("relay-a", &cen.workspace_id);
+        let dir_b = criar_pasta_workspace_com_id("relay-b", &cen.workspace_id);
+        let dir_c = criar_pasta_workspace_com_id("relay-c", &cen.workspace_id);
         let ba = dir_a.to_string_lossy().to_string();
         let bb = dir_b.to_string_lossy().to_string();
         let bc = dir_c.to_string_lossy().to_string();
@@ -1905,7 +1906,7 @@ mod testes {
         let mut anel_a = AnelChavesRede::gerar_novo_dispositivo().unwrap();
         anel_a
             .k_cofre_sync
-            .entry(cen.bancada_id.clone())
+            .entry(cen.workspace_id.clone())
             .or_default()
             .insert(1, [0xA1; 32]);
 
@@ -1916,7 +1917,7 @@ mod testes {
         // Hop 1: A -> B sob K_cofre_sync v1.
         let lote_ab = ler_lote_cofre_para_peer(
             &conn_a,
-            &cen.bancada_id,
+            &cen.workspace_id,
             &cen.dev_b.verifying_key().to_bytes(),
             "dev-b",
             0,
@@ -1933,7 +1934,7 @@ mod testes {
 
         let res_b = aplicar_lote_cofre_remoto(
             &conn_b,
-            &cen.bancada_id,
+            &cen.workspace_id,
             &cen.dev_a.verifying_key().to_bytes(),
             "dev-a",
             &dev_b_loc,
@@ -1969,7 +1970,7 @@ mod testes {
         // (com assinatura Ed25519 ORIGINAL de A!) + 1 op local de B!
         let lote_bc = ler_lote_cofre_para_peer(
             &conn_b,
-            &cen.bancada_id,
+            &cen.workspace_id,
             &cen.dev_c.verifying_key().to_bytes(),
             "dev-c",
             0,
@@ -1991,7 +1992,7 @@ mod testes {
 
         let res_c = aplicar_lote_cofre_remoto(
             &conn_c,
-            &cen.bancada_id,
+            &cen.workspace_id,
             &cen.dev_b.verifying_key().to_bytes(),
             "dev-b",
             &dev_c_loc,
@@ -2015,7 +2016,7 @@ mod testes {
         // Reaplicar o mesmo lote em C é 100% idempotente.
         let res_c_dup = aplicar_lote_cofre_remoto(
             &conn_c,
-            &cen.bancada_id,
+            &cen.workspace_id,
             &cen.dev_b.verifying_key().to_bytes(),
             "dev-b",
             &dev_c_loc,
@@ -2046,7 +2047,7 @@ mod testes {
     fn remetente_nao_queima_watermark_em_op_recuperavel_de_relay() {
         let mut cen = montar_cenario_cofre();
         let agora = agora_ms();
-        let dir_b = criar_pasta_bancada_com_id("recup-b", &cen.bancada_id);
+        let dir_b = criar_pasta_workspace_com_id("recup-b", &cen.workspace_id);
         let bb = dir_b.to_string_lossy().to_string();
         let dev_b_loc = DeviceLocal::para_teste("dev-b", "linux");
 
@@ -2057,9 +2058,9 @@ mod testes {
 
         // Op 2 (seq 2): op remota válida de A gravada em B (com assinatura real de A).
         let op_a = op_cofre_exemplo(1, "dev-a", agora);
-        let (_, sel_a) = selar_op_cofre(&cen.bancada_id, &op_a, &cen.anel, &cen.dev_a).unwrap();
+        let (_, sel_a) = selar_op_cofre(&cen.workspace_id, &op_a, &cen.anel, &cen.dev_a).unwrap();
         let op_a_remota = abrir_e_validar_op_cofre(
-            &cen.bancada_id,
+            &cen.workspace_id,
             &cen.dev_a.verifying_key().to_bytes(),
             &sel_a,
             &cen.anel,
@@ -2084,7 +2085,7 @@ mod testes {
         // 1. Lendo desde seq 0: acumula apenas Op 1 (seq 1), para ANTES da Op 2 suspensa sem avançar seq_fim!
         let lote_parcial = ler_lote_cofre_para_peer(
             &conn_b,
-            &cen.bancada_id,
+            &cen.workspace_id,
             &cen.dev_c.verifying_key().to_bytes(),
             "dev-c",
             0,
@@ -2103,7 +2104,7 @@ mod testes {
         // 2. Lendo desde seq 1 (agora Op 2 suspensa é a 1ª op): retorna Err recuperável sem queimar watermark!
         let err = ler_lote_cofre_para_peer(
             &conn_b,
-            &cen.bancada_id,
+            &cen.workspace_id,
             &cen.dev_c.verifying_key().to_bytes(),
             "dev-c",
             1,
@@ -2124,7 +2125,7 @@ mod testes {
             .status = EstadoDispositivo::Ativo;
         let lote_apos = ler_lote_cofre_para_peer(
             &conn_b,
-            &cen.bancada_id,
+            &cen.workspace_id,
             &cen.dev_c.verifying_key().to_bytes(),
             "dev-c",
             1,
@@ -2148,30 +2149,30 @@ mod testes {
     {
         let cen = montar_cenario_cofre();
         let agora = agora_ms();
-        let dir_c = criar_pasta_bancada_com_id("relay-filtro-c", &cen.bancada_id);
+        let dir_c = criar_pasta_workspace_com_id("relay-filtro-c", &cen.workspace_id);
         let bc = dir_c.to_string_lossy().to_string();
         let dev_c_loc = DeviceLocal::para_teste("dev-c", "linux");
         let conn_c = abrir_com_device(&bc, &dev_c_loc).unwrap();
 
         // Op 1 válida de A.
         let op_ok1 = op_cofre_exemplo(1, "dev-a", agora);
-        let (_, sel_ok1) = selar_op_cofre(&cen.bancada_id, &op_ok1, &cen.anel, &cen.dev_a).unwrap();
+        let (_, sel_ok1) = selar_op_cofre(&cen.workspace_id, &op_ok1, &cen.anel, &cen.dev_a).unwrap();
 
         // Op 2 de terceiro revogado (dev_revogado) cifrada sob v2 (> versao_corte = 1) -> descartada no relay!
         let op_rev = op_cofre_exemplo(2, "dev-rev", agora);
         let (_, sel_rev) =
-            selar_op_cofre(&cen.bancada_id, &op_rev, &cen.anel, &cen.dev_revogado).unwrap();
+            selar_op_cofre(&cen.workspace_id, &op_rev, &cen.anel, &cen.dev_revogado).unwrap();
 
         // Op 3 de terceiro ativo (dev_a) com HLC +10 min no futuro -> descartada no relay!
         let op_fut = op_cofre_exemplo(3, "dev-a", agora + TETO_DERIVA_FUTURA_MS + 300_000);
-        let (_, sel_fut) = selar_op_cofre(&cen.bancada_id, &op_fut, &cen.anel, &cen.dev_a).unwrap();
+        let (_, sel_fut) = selar_op_cofre(&cen.workspace_id, &op_fut, &cen.anel, &cen.dev_a).unwrap();
 
         // Op 4 válida de B (o próprio remetente Par ativo).
         let op_ok2 = op_cofre_exemplo(4, "dev-b", agora);
-        let (_, sel_ok2) = selar_op_cofre(&cen.bancada_id, &op_ok2, &cen.anel, &cen.dev_b).unwrap();
+        let (_, sel_ok2) = selar_op_cofre(&cen.workspace_id, &op_ok2, &cen.anel, &cen.dev_b).unwrap();
 
         let lote_misto = LoteCofre {
-            bancada_id: cen.bancada_id.clone(),
+            workspace_id: cen.workspace_id.clone(),
             chave_versao: 2,
             seq_inicio: 1,
             seq_fim: 4,
@@ -2181,7 +2182,7 @@ mod testes {
 
         let res = aplicar_lote_cofre_remoto(
             &conn_c,
-            &cen.bancada_id,
+            &cen.workspace_id,
             &cen.dev_b.verifying_key().to_bytes(),
             "dev-b",
             &dev_c_loc,
@@ -2202,7 +2203,7 @@ mod testes {
         sel_sig_ruim.seq = 5;
         sel_sig_ruim.assinatura_ed25519[0] ^= 0xFF;
         let lote_adulterado = LoteCofre {
-            bancada_id: cen.bancada_id.clone(),
+            workspace_id: cen.workspace_id.clone(),
             chave_versao: 2,
             seq_inicio: 5,
             seq_fim: 5,
@@ -2211,7 +2212,7 @@ mod testes {
         };
         let err = aplicar_lote_cofre_remoto(
             &conn_c,
-            &cen.bancada_id,
+            &cen.workspace_id,
             &cen.dev_b.verifying_key().to_bytes(),
             "dev-b",
             &dev_c_loc,

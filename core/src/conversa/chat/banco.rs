@@ -205,7 +205,7 @@ fn com_modo<T>(emitir: bool, f: impl FnOnce(&Connection) -> Res<T>) -> Res<T> {
     let mut sujos = Vec::new();
     if g.is_none() {
         let (c, iniciais) = abrir_banco(
-            &crate::bancada::pasta_atelier().join("chat.db"),
+            &crate::workspace::pasta_atelier().join("chat.db"),
             &DeviceLocal::carregar_ou_criar()?,
         )?;
         *g = Some(c);
@@ -315,7 +315,7 @@ fn bastao_em_outro(c: &Connection, local: &str) -> Res<String> {
     let aqui: Vec<(i64, String, i64)> = c.prepare("SELECT id, bancada, conversa FROM agentes WHERE conversa IS NOT NULL")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
     let mut ids: Vec<String> = aqui.into_iter()
-        .filter(|(_, bancada, conversa)| super::chamar::dono_do_bastao(bancada, *conversa).is_some_and(|(dono, _)| !super::chamar::bastao_e_daqui(&dono, local)))
+        .filter(|(_, workspace, conversa)| super::chamar::dono_do_bastao(workspace, *conversa).is_some_and(|(dono, _)| !super::chamar::bastao_e_daqui(&dono, local)))
         .map(|(id, ..)| id.to_string()).collect();
     ids.push("-1".into());
     Ok(ids.join(","))
@@ -328,7 +328,7 @@ pub struct Agente {
     pub id: i64,
     /// Como os agentes se chamam: `casa/12`. Em colisões de sync, o canônico ganha sufixo e o endereço anterior pode virar apelido local.
     pub endereco: String,
-    pub bancada: String,
+    pub workspace: String,
     pub conversa: Option<i64>,
     pub nascida: String,
     pub passou: bool,
@@ -345,12 +345,12 @@ impl Agente {
 }
 
 /// O nome que a bancada tem agora. A que saiu da lista fica com o da pasta.
-pub fn nome_da_bancada(caminho: &str) -> String {
-    nome_em(&crate::bancada::carregar(), caminho)
+pub fn nome_do_workspace(caminho: &str) -> String {
+    nome_em(&crate::workspace::carregar(), caminho)
 }
 
-pub fn nome_em(cfg: &crate::bancada::Config, caminho: &str) -> String {
-    cfg.bancadas.iter().find(|b| crate::bancada::mesmo_caminho(&b.caminho, caminho)).map(|b| b.nome.clone())
+pub fn nome_em(cfg: &crate::workspace::Config, caminho: &str) -> String {
+    cfg.workspaces.iter().find(|b| crate::workspace::mesmo_caminho(&b.caminho, caminho)).map(|b| b.nome.clone())
         .unwrap_or_else(|| Path::new(caminho).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default())
 }
 
@@ -366,16 +366,16 @@ fn livre(c: &Connection, usado: &str, forma: impl Fn(usize) -> String) -> Res<St
 }
 
 /// O nome da bancada nos endereços: o da primeira vez, e nunca o que outra pasta já usou.
-fn curto(c: &Connection, bancada: &str) -> Res<String> {
-    if let Some(s) = c.query_row("SELECT curto FROM bancadas WHERE caminho = ?", [bancada], |r| r.get(0)).optional()? {
+fn curto(c: &Connection, workspace: &str) -> Res<String> {
+    if let Some(s) = c.query_row("SELECT curto FROM bancadas WHERE caminho = ?", [workspace], |r| r.get(0)).optional()? {
         return Ok(s);
     }
-    if let Some(s) = sync::vincular_bancada(c, bancada)? {
+    if let Some(s) = sync::vincular_workspace(c, workspace)? {
         return Ok(s);
     }
-    let s = crate::pastas::slug(&nome_da_bancada(bancada));
+    let s = crate::pastas::slug(&nome_do_workspace(workspace));
     let s = livre(c, "SELECT 1 FROM bancadas WHERE curto = ?", |n| if n == 1 { s.clone() } else { format!("{s}-{n}") })?;
-    c.execute("INSERT INTO bancadas (caminho, curto) VALUES (?, ?)", [bancada, &s])?;
+    c.execute("INSERT INTO bancadas (caminho, curto) VALUES (?, ?)", [workspace, &s])?;
     Ok(s)
 }
 
@@ -447,7 +447,7 @@ fn tamanho_do_endereco(s: &str) -> usize {
 
 pub(super) fn do_agente(r: &rusqlite::Row) -> rusqlite::Result<Agente> {
     Ok(Agente {
-        id: r.get(0)?, endereco: r.get(1)?, bancada: r.get(2)?, conversa: r.get(3)?, nascida: r.get(4)?, passou: r.get(5)?,
+        id: r.get(0)?, endereco: r.get(1)?, workspace: r.get(2)?, conversa: r.get(3)?, nascida: r.get(4)?, passou: r.get(5)?,
         papel: r.get(6)?, nome: r.get(7)?, agente: r.get(8)?,
     })
 }
@@ -477,8 +477,8 @@ pub fn agente(c: &Connection, id: i64) -> Res<Agente> {
     agentes(c, "WHERE a.id = ?", [id])?.pop().ok_or_else(|| Erro::NaoEncontrado(format!("agente {id}")))
 }
 
-pub fn da_conversa(c: &Connection, bancada: &str, conversa: i64) -> Res<Option<Agente>> {
-    Ok(agentes(c, "WHERE a.bancada = ? AND a.conversa = ?", params![bancada, conversa])?.pop())
+pub fn da_conversa(c: &Connection, workspace: &str, conversa: i64) -> Res<Option<Agente>> {
+    Ok(agentes(c, "WHERE a.bancada = ? AND a.conversa = ?", params![workspace, conversa])?.pop())
 }
 
 pub fn do_endereco(c: &Connection, endereco: &str) -> Res<Option<Agente>> {
@@ -511,12 +511,12 @@ pub fn titulo_ou_numero(titulo: &str, conversa: i64) -> String {
 
 /// O registro desta conversa. Na primeira vez ela ganha o endereço, que é dela para sempre: se o número for o de uma apagada, ou
 /// se a pasta da bancada for outra com o mesmo caminho, é outra conversa (`nascida`) e ganha outro endereço.
-pub fn conhecer(c: &Connection, bancada: &str, conversa: i64, nascida: &str, nome: &str, agente: &str) -> Res<Agente> {
-    conhecer_com_uuid(c, bancada, conversa, nascida, nome, agente, "")
+pub fn conhecer(c: &Connection, workspace: &str, conversa: i64, nascida: &str, nome: &str, agente: &str) -> Res<Agente> {
+    conhecer_com_uuid(c, workspace, conversa, nascida, nome, agente, "")
 }
 
-fn conhecer_com_uuid(c: &Connection, bancada: &str, conversa: i64, nascida: &str, nome: &str, agente: &str, conversa_uuid: &str) -> Res<Agente> {
-    if let Some(a) = da_conversa(c, bancada, conversa)? {
+fn conhecer_com_uuid(c: &Connection, workspace: &str, conversa: i64, nascida: &str, nome: &str, agente: &str, conversa_uuid: &str) -> Res<Agente> {
+    if let Some(a) = da_conversa(c, workspace, conversa)? {
         if a.nascida == nascida {
             if a.nome == nome && a.agente == agente {
                 return Ok(a);
@@ -526,8 +526,8 @@ fn conhecer_com_uuid(c: &Connection, bancada: &str, conversa: i64, nascida: &str
         }
         soltar(c, &a)?;
     }
-    let curto = curto(c, bancada)?;
-    let (bancada_id, conversa_uuid) = sync::identidade_conversa(c, bancada, conversa, nascida, conversa_uuid)?;
+    let curto = curto(c, workspace)?;
+    let (workspace_id, conversa_uuid) = sync::identidade_conversa(c, workspace, conversa, nascida, conversa_uuid)?;
     let uuid = if conversa_uuid.is_empty() { sync::uuid_novo() } else { sync::agente_uuid_deterministico(&conversa_uuid) };
     if let Some(a) = agentes(c, "WHERE a.uuid = ?", [&uuid])?.pop() {
         // apagada em outro computador (lápide): a conversa daqui não volta a ser a dele, e o apagado não ressuscita
@@ -536,7 +536,7 @@ fn conhecer_com_uuid(c: &Connection, bancada: &str, conversa: i64, nascida: &str
             c.execute("UPDATE agentes SET nome = ?, agente = ? WHERE id = ?", params![nome, agente, a.id])?;
         } else {
             c.execute("UPDATE agentes SET bancada = ?, conversa = ?, nascida = ?, nome = ?, agente = ? WHERE id = ?",
-                params![bancada, conversa, nascida, nome, agente, a.id])?;
+                params![workspace, conversa, nascida, nome, agente, a.id])?;
         }
         return self::agente(c, a.id);
     }
@@ -545,13 +545,13 @@ fn conhecer_com_uuid(c: &Connection, bancada: &str, conversa: i64, nascida: &str
     let autor = sync::autor_agente(&uuid, &endereco);
     c.execute("INSERT INTO agentes (endereco, bancada, conversa, nascida, nome, agente, uuid, bancada_id, conversa_uuid, device_id, autor_json)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        params![endereco, bancada, conversa, nascida, nome, agente, uuid, bancada_id, conversa_uuid, device.device_id, sync::json(&autor)?])?;
-    Ok(da_conversa(c, bancada, conversa)?.expect("acabou de entrar"))
+        params![endereco, workspace, conversa, nascida, nome, agente, uuid, workspace_id, conversa_uuid, device.device_id, sync::json(&autor)?])?;
+    Ok(da_conversa(c, workspace, conversa)?.expect("acabou de entrar"))
 }
 
 /// A conversa entra de vez no chat: quem já passou por ele continua na lista, mesmo de outra bancada ou apagado.
-pub fn registrar(c: &Connection, bancada: &str, l: &Linha) -> Res<Agente> {
-    let a = conhecer_com_uuid(c, bancada, l.id, &l.criada_em, &titulo(l), &l.agente, &l.uuid)?;
+pub fn registrar(c: &Connection, workspace: &str, l: &Linha) -> Res<Agente> {
+    let a = conhecer_com_uuid(c, workspace, l.id, &l.criada_em, &titulo(l), &l.agente, &l.uuid)?;
     passou(c, a.id)?;
     Ok(Agente { passou: true, ..a })
 }
@@ -582,12 +582,12 @@ pub fn definir_papel(c: &Connection, a: &Agente, papel: &str, fora: impl Fn(i64)
     if !papel.is_empty() {
         for outro in agentes(c, "WHERE a.papel = ? COLLATE NOCASE AND a.id <> ? AND
             (a.bancada = ? OR a.bancada_id <> '' AND a.bancada_id = (SELECT bancada_id FROM agentes WHERE id = ?2))",
-            params![papel, a.id, a.bancada])? {
-            let remoto_ativo = outro.bancada.starts_with("chat-remota:") && c.query_row(
+            params![papel, a.id, a.workspace])? {
+            let remoto_ativo = outro.workspace.starts_with("chat-remota:") && c.query_row(
                 "SELECT apagado_hlc = '' FROM agentes WHERE id = ?", [outro.id], |r| r.get::<_, bool>(0),
             )?;
             if remoto_ativo || !outro.conversa.is_none_or(&fora) {
-                return Err(Erro::Invalido(format!("Já existe {} nesta bancada: a conversa \"{}\". Escolha outro nome.", outro.papel, outro.nome)));
+                return Err(Erro::Invalido(format!("Já existe {} neste workspace: a conversa \"{}\". Escolha outro nome.", outro.papel, outro.nome)));
             }
             if outro.conversa.is_some() {
                 c.execute("UPDATE agentes SET papel = '' WHERE id = ?", [outro.id])?;
@@ -975,7 +975,7 @@ mod testes {
     }
 
     #[test]
-    fn papel_unico_na_bancada() {
+    fn papel_unico_no_workspace() {
         let c = abrir(Path::new(":memory:")).unwrap();
         let r = |b: &str, n: i64| registrar(&c, b, &linha(n, &format!("Conversa {n}"))).unwrap();
         let (a, b, outra) = (r("/x/casa", 1), r("/x/casa", 2), r("/x/oficina", 1));

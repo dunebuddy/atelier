@@ -1,5 +1,5 @@
-// Cofre de segredos da bancada (o arquivo `cofre.db`, todo criptografado; a chave fica no cofre do Windows).
-// - TelaCofre: os segredos da bancada, com busca; abre só com os da família do workspace atual (sobe até o primeiro
+// Cofre de segredos do workspace (o arquivo `cofre.db`, todo criptografado; a chave fica no cofre do Windows).
+// - TelaCofre: os segredos do workspace, com busca; abre só com os da família da bancada atual (sobe até o primeiro
 //   pai e pega a árvore dele), e um botão mostra todos;
 // - SegredosDoDocumento: a parte "Segredos" da página do documento (os dele e os dos descendentes);
 // - JanelaSegredo: a janelinha de criar/editar (abre de qualquer lugar com `novoSegredo`);
@@ -225,7 +225,7 @@ function FormSegredo({ inicial, documento, esquema, wsItem, aoFechar, aoCriar, v
     setAba(a);
   };
   const mudarPares = (n: Par[]) => { setPares(n); setValor(paraTexto(n)); };
-  const doWorkspace = async () => {
+  const daBancada = async () => {
     if (wsItem == null) return;
     try { const it = await api.item(wsItem); lembrarResumo(it); setDoc(it.codigo); } catch (e) { falhou(e); }
   };
@@ -281,7 +281,7 @@ function FormSegredo({ inicial, documento, esquema, wsItem, aoFechar, aoCriar, v
         <span style={{ flex: 1 }} />
         <button className="btn" onClick={docPop.abrir}><Search size={13} /> Buscar</button>
         {wsItem != null && (
-          <button className="btn" onClick={doWorkspace} title="Ligar ao documento do workspace em que você está"><LayoutDashboard size={13} /> Workspace atual</button>
+          <button className="btn" onClick={daBancada} title="Ligar ao documento da bancada em que você está"><LayoutDashboard size={13} /> Bancada atual</button>
         )}
       </div>
       {docPop.ancora && (
@@ -332,15 +332,15 @@ function FormSegredo({ inicial, documento, esquema, wsItem, aoFechar, aoCriar, v
   );
 }
 
-/** Todos os segredos da bancada. */
-/** O workspace atual (o documento dele), que o App informa: o filtro "família do workspace" do cofre parte dele. */
+/** Todos os segredos do workspace. */
+/** A bancada atual (o documento dela), que o App informa: o filtro "família da bancada" do cofre parte dele. */
 let wsDoCofre: { id: number | null; titulo: string } = { id: null, titulo: "" };
-export function definirWorkspaceDoCofre(id: number | null, titulo: string) {
+export function definirBancadaDoCofre(id: number | null, titulo: string) {
   if (wsDoCofre.id === id && wsDoCofre.titulo === titulo) return;
   wsDoCofre = { id, titulo };
   window.dispatchEvent(new Event("atelier:cofre-ws"));
 }
-function useWorkspaceDoCofre() {
+function useBancadaDoCofre() {
   const [w, setW] = useState(wsDoCofre);
   useEffect(() => {
     const f = () => setW(wsDoCofre);
@@ -354,8 +354,8 @@ export function TelaCofre({ foco }: { foco?: number | string }) {
   const [lista, setLista] = useState<Segredo[] | null>(null);
   const [q, setQ] = useState("");
   const [chave, setChave] = useState(false);
-  // padrão: só a família do workspace atual (no workspace da bancada, que não tem documento, todos)
-  const ws = useWorkspaceDoCofre();
+  // padrão: só a família da bancada atual (na bancada do workspace, que não tem documento, todos)
+  const ws = useBancadaDoCofre();
   // aberto para mostrar um segredo certo (pela ficha do documento): começa com todos, para ele estar na lista
   const [familia, setFamilia] = useState(foco == null);
   const filtrando = familia && ws.id != null;
@@ -370,7 +370,7 @@ export function TelaCofre({ foco }: { foco?: number | string }) {
     <div className="pagina cofre">
       <div className="cofre-topo">
         <h1 className="serif"><Lock size={22} /> Cofre</h1>
-        <span className="dica-inline">Os segredos desta bancada, criptografados (a chave fica no cofre do sistema, presa ao seu usuário; para outro computador, “Outro computador”). O agente só lê um valor com você permitindo.</span>
+        <span className="dica-inline">Os segredos deste workspace, criptografados (a chave fica no cofre do sistema, presa ao seu usuário; para outro computador, “Outro computador”). O agente só lê um valor com você permitindo.</span>
       </div>
       <div className="cofre-barra">
         <span className="cofre-busca"><Search size={14} /><input className="campo" placeholder="Buscar no nome, descrição, chave ou documento…" value={q} onChange={(e) => setQ(e.target.value)} /></span>
@@ -406,7 +406,7 @@ export function TelaCofre({ foco }: { foco?: number | string }) {
   );
 }
 
-/** Levar o cofre para outro computador: a chave fica no cofre do sistema desta máquina, então a pasta da bancada
+/** Levar o cofre para outro computador: a chave fica no cofre do sistema desta máquina, então a pasta do workspace
  *  copiada chega com o cofre trancado. Aqui a chave sai num arquivo com senha e entra do outro lado. */
 function ChaveDoCofre({ aoMudar, aoFechar }: { aoMudar: () => void; aoFechar: () => void }) {
   const [modo, setModo] = useState<"exportar" | "importar">("exportar");
@@ -442,7 +442,7 @@ function ChaveDoCofre({ aoMudar, aoFechar }: { aoMudar: () => void; aoFechar: ()
     setOcupado(true);
     try {
       await api.cofreImportarChave(senha, arquivo.trim());
-      avisar("Pronto: o cofre desta bancada abre com a chave importada.");
+      avisar("Pronto: o cofre deste workspace abre com a chave importada.");
       aoMudar();
       aoFechar();
     } catch (e) { falhou(e); } finally { setOcupado(false); }
@@ -458,7 +458,7 @@ function ChaveDoCofre({ aoMudar, aoFechar }: { aoMudar: () => void; aoFechar: ()
       {modo === "exportar" ? (
         <>
           <p className="dica">A chave que abre este cofre fica presa a esta máquina. Ela sai num arquivo trancado com a senha
-            que você escolher. No outro computador, abra a mesma bancada (a pasta copiada) e use “Trazer de lá”.</p>
+            que você escolher. No outro computador, abra o mesmo workspace (a pasta copiada) e use “Trazer de lá”.</p>
           <input className="campo" type="password" placeholder="Senha (pelo menos 8 caracteres)" value={senha} onChange={(e) => setSenha(e.target.value)} autoFocus />
           <input className="campo" type="password" placeholder="A senha de novo" value={confirma} onChange={(e) => setConfirma(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && exportar()} />
@@ -467,7 +467,7 @@ function ChaveDoCofre({ aoMudar, aoFechar }: { aoMudar: () => void; aoFechar: ()
       ) : (
         <>
           <p className="dica">Use aqui a chave exportada no outro computador: escolha o arquivo e digite a senha dele. Se ela não
-            abrir o cofre desta bancada, nada muda.</p>
+            abrir o cofre deste workspace, nada muda.</p>
           <span className="cofre-levar-arquivo">
             <input className="campo" placeholder="Arquivo .chave-atelier" value={arquivo} onChange={(e) => setArquivo(e.target.value)} />
             <button className="btn" onClick={escolher}>Escolher…</button>

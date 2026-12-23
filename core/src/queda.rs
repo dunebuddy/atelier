@@ -12,7 +12,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 fn arquivo() -> PathBuf {
-    crate::bancada::pasta_atelier().join("erros.log")
+    crate::workspace::pasta_atelier().join("erros.log")
 }
 
 fn agora() -> String {

@@ -5,7 +5,7 @@ import br.com.atelier.companion.model.CanalSwarm
 import br.com.atelier.companion.model.CapacidadesConversa
 import br.com.atelier.companion.model.ConversaResumo
 import br.com.atelier.companion.model.DiffUnificado
-import br.com.atelier.companion.model.EntradaWorkspace
+import br.com.atelier.companion.model.EntradaPastaTrabalho
 import br.com.atelier.companion.model.MensagemSwarm
 import br.com.atelier.companion.model.PlanoItem
 import br.com.atelier.companion.model.TarefaOrquestrador
@@ -17,6 +17,13 @@ import org.json.JSONException
 import org.json.JSONObject
 import org.json.JSONTokener
 
+/*
+ * CONTRATO v1 CONGELADO (v0.7.5): as chaves JSON do fio mantêm os nomes antigos mesmo com o domínio
+ * Kotlin já em "workspace" (v0.8.0): `bancada_id`, `bancadas_solicitadas`, `bancadas_autorizadas`,
+ * `tem_workspace`, `listar_workspace` e o erro `bancada_nao_autorizada`. `bancada_id` é o id do
+ * Workspace; `tem_workspace` diz se a conversa tem pasta de trabalho (arquivos), não é o Workspace.
+ * Renomear qualquer literal quebra o pareamento com PCs na v0.7.5.
+ */
 /** Operação de entrega de `conversa_streaming` no delta v0.6.0. */
 enum class OpStreaming(val wire: String) {
     TUDO("tudo"),
@@ -130,7 +137,7 @@ data class ConversaResumoWire(
     val mandatarioGeracao: Long,
     val capacidades: CapacidadesConversa,
     val emAndamento: Boolean = false,
-    val temWorkspace: Boolean = false,
+    val temPastaTrabalho: Boolean = false,
     val temPlano: Boolean = false,
     val aberta: Boolean = true,
     val agente: String? = null,
@@ -142,21 +149,21 @@ data class ConversaResumoWire(
             mandatarioDeviceId = mandatarioDeviceId,
             capacidades = capacidades,
             emAndamento = emAndamento,
-            temWorkspace = temWorkspace,
+            temPastaTrabalho = temPastaTrabalho,
             temPlano = temPlano,
             aberta = aberta,
             agente = agente,
         )
 }
 
-data class EntradaWorkspaceWire(
+data class EntradaPastaTrabalhoWire(
     val caminho: String,
     val pasta: Boolean = false,
     val tamanho: String = "",
     val mime: String? = null,
 ) {
-    fun paraModelo(): EntradaWorkspace =
-        EntradaWorkspace(caminho = caminho, pasta = pasta, tamanho = tamanho)
+    fun paraModelo(): EntradaPastaTrabalho =
+        EntradaPastaTrabalho(caminho = caminho, pasta = pasta, tamanho = tamanho)
 }
 
 data class ArquivoAlteradoWire(
@@ -225,7 +232,7 @@ sealed interface QuadroRpc {
     val tipo: String
 
     data class ConversaAssinar(
-        val bancadaId: String,
+        val workspaceId: String,
         val conversaUuid: String,
         val ultimoEvento: Long? = null,
     ) : QuadroRpc {
@@ -237,7 +244,7 @@ sealed interface QuadroRpc {
     }
 
     data class ConversaDesassinar(
-        val bancadaId: String,
+        val workspaceId: String,
         val conversaUuid: String,
     ) : QuadroRpc {
         override val tipo: String = TIPO
@@ -248,7 +255,7 @@ sealed interface QuadroRpc {
     }
 
     data class ConversaStreaming(
-        val bancadaId: String,
+        val workspaceId: String,
         val conversaUuid: String,
         val mandatarioGeracao: Long,
         val op: OpStreaming = OpStreaming.DELTA,
@@ -263,7 +270,7 @@ sealed interface QuadroRpc {
 
     data class ConversaCmd(
         val requestUuid: String,
-        val bancadaId: String,
+        val workspaceId: String,
         val conversaUuid: String,
         val geracaoEsperada: Long,
         val acao: AcaoConversaWire,
@@ -297,7 +304,7 @@ sealed interface QuadroRpc {
         val protocoloVersao: Int = 1,
         val appVersao: String,
         val deviceId: String,
-        val bancadasSolicitadas: List<String> = emptyList(),
+        val workspacesSolicitados: List<String> = emptyList(),
         val ultimoCursorAtencao: Long? = null,
     ) : QuadroRpc {
         override val tipo: String = TIPO
@@ -313,7 +320,7 @@ sealed interface QuadroRpc {
         val mandatarioNome: String,
         val rota: String,
         val vigenciaAte: Long,
-        val bancadasAutorizadas: List<String> = emptyList(),
+        val workspacesAutorizados: List<String> = emptyList(),
         val servidorUnix: Long = 0L,
         val erro: String? = null,
         /** Slug do tema ativo no desktop; ausente em servidores antigos. */
@@ -328,7 +335,7 @@ sealed interface QuadroRpc {
 
     data class ConversaListarReq(
         val requestUuid: String,
-        val bancadaId: String,
+        val workspaceId: String,
     ) : QuadroRpc {
         override val tipo: String = TIPO
 
@@ -352,7 +359,7 @@ sealed interface QuadroRpc {
 
     data class ConversaExplorarReq(
         val requestUuid: String,
-        val bancadaId: String,
+        val workspaceId: String,
         val conversaUuid: String,
         val caminhoRelativo: String,
     ) : QuadroRpc {
@@ -366,7 +373,7 @@ sealed interface QuadroRpc {
     data class ConversaExplorarResp(
         val requestUuid: String,
         val ok: Boolean,
-        val entradas: List<EntradaWorkspaceWire> = emptyList(),
+        val entradas: List<EntradaPastaTrabalhoWire> = emptyList(),
         val alterados: List<ArquivoAlteradoWire> = emptyList(),
         val erro: String? = null,
     ) : QuadroRpc {
@@ -379,7 +386,7 @@ sealed interface QuadroRpc {
 
     data class ConversaArquivoAbrirReq(
         val requestUuid: String,
-        val bancadaId: String,
+        val workspaceId: String,
         val conversaUuid: String,
         val caminhoRelativo: String,
         val incluirDiff: Boolean = true,
@@ -418,7 +425,7 @@ sealed interface QuadroRpc {
 
     data class ConversaPlanoReq(
         val requestUuid: String,
-        val bancadaId: String,
+        val workspaceId: String,
         val conversaUuid: String,
     ) : QuadroRpc {
         override val tipo: String = TIPO
@@ -445,7 +452,7 @@ sealed interface QuadroRpc {
     /** Pede a página de eventos anteriores a [antesDe] (`seq` real do fio do desktop). */
     data class ConversaHistoricoReq(
         val requestUuid: String,
-        val bancadaId: String,
+        val workspaceId: String,
         val conversaUuid: String,
         val antesDe: Long,
         val limite: Int,
@@ -476,7 +483,7 @@ sealed interface QuadroRpc {
 
     data class SwarmCanaisListarReq(
         val requestUuid: String,
-        val bancadaId: String,
+        val workspaceId: String,
     ) : QuadroRpc {
         override val tipo: String = TIPO
 
@@ -500,7 +507,7 @@ sealed interface QuadroRpc {
 
     data class SwarmCanalLerReq(
         val requestUuid: String,
-        val bancadaId: String,
+        val workspaceId: String,
         val canalId: String,
         val aposSeq: Long? = null,
     ) : QuadroRpc {
@@ -527,7 +534,7 @@ sealed interface QuadroRpc {
 
     data class SwarmCanalResponderReq(
         val requestUuid: String,
-        val bancadaId: String,
+        val workspaceId: String,
         val canalId: String,
         val texto: String,
     ) : QuadroRpc {
@@ -552,7 +559,7 @@ sealed interface QuadroRpc {
     }
 
     data class SinalAtencaoAssinar(
-        val bancadaId: String,
+        val workspaceId: String,
         val aposCursor: Long,
     ) : QuadroRpc {
         override val tipo: String = TIPO
@@ -565,7 +572,7 @@ sealed interface QuadroRpc {
     data class SinalAtencao(
         val cursor: Long,
         val eventoId: String,
-        val bancadaId: String,
+        val workspaceId: String,
         val pendenciaTipo: TipoPendencia,
         val destino: String,
         val titulo: String,
@@ -580,7 +587,7 @@ sealed interface QuadroRpc {
     }
 
     data class SinalAtencaoAck(
-        val bancadaId: String,
+        val workspaceId: String,
         val cursor: Long,
     ) : QuadroRpc {
         override val tipo: String = TIPO
@@ -610,13 +617,13 @@ object CodecQuadrosRpc {
         return when (tipo) {
             QuadroRpc.ConversaAssinar.TIPO ->
                 QuadroRpc.ConversaAssinar(
-                    bancadaId = obj.exigirString("bancada_id"),
+                    workspaceId = obj.exigirString("bancada_id"),
                     conversaUuid = obj.exigirString("conversa_uuid"),
                     ultimoEvento = obj.optLongOrNull("ultimo_evento"),
                 )
             QuadroRpc.ConversaDesassinar.TIPO ->
                 QuadroRpc.ConversaDesassinar(
-                    bancadaId = obj.exigirString("bancada_id"),
+                    workspaceId = obj.exigirString("bancada_id"),
                     conversaUuid = obj.exigirString("conversa_uuid"),
                 )
             QuadroRpc.ConversaStreaming.TIPO -> {
@@ -624,7 +631,7 @@ object CodecQuadrosRpc {
                     if (!obj.has("evento") || obj.isNull("evento")) "{}"
                     else jsonParaTexto(obj.get("evento"))
                 QuadroRpc.ConversaStreaming(
-                    bancadaId = obj.exigirString("bancada_id"),
+                    workspaceId = obj.exigirString("bancada_id"),
                     conversaUuid = obj.exigirString("conversa_uuid"),
                     mandatarioGeracao = obj.exigirLong("mandatario_geracao"),
                     op =
@@ -638,7 +645,7 @@ object CodecQuadrosRpc {
             QuadroRpc.ConversaCmd.TIPO ->
                 QuadroRpc.ConversaCmd(
                     requestUuid = obj.exigirString("request_uuid"),
-                    bancadaId = obj.exigirString("bancada_id"),
+                    workspaceId = obj.exigirString("bancada_id"),
                     conversaUuid = obj.exigirString("conversa_uuid"),
                     geracaoEsperada = obj.exigirLong("geracao_esperada"),
                     acao = lerAcao(obj.exigirObject("acao")),
@@ -676,7 +683,7 @@ object CodecQuadrosRpc {
                     protocoloVersao = obj.optInt("protocolo_versao", 1),
                     appVersao = obj.exigirString("app_versao"),
                     deviceId = obj.exigirString("device_id"),
-                    bancadasSolicitadas = obj.optStringList("bancadas_solicitadas"),
+                    workspacesSolicitados = obj.optStringList("bancadas_solicitadas"),
                     ultimoCursorAtencao = obj.optLongOrNull("ultimo_cursor_atencao"),
                 )
             QuadroRpc.CompanionHelloResp.TIPO ->
@@ -686,7 +693,7 @@ object CodecQuadrosRpc {
                     mandatarioNome = obj.exigirString("mandatario_nome"),
                     rota = obj.exigirString("rota"),
                     vigenciaAte = obj.exigirLong("vigencia_ate"),
-                    bancadasAutorizadas = obj.optStringList("bancadas_autorizadas"),
+                    workspacesAutorizados = obj.optStringList("bancadas_autorizadas"),
                     servidorUnix = obj.optLong("servidor_unix", 0L),
                     erro = obj.optStringOrNull("erro"),
                     temaAtivo = obj.optStringOrNull("tema_ativo")?.trim()?.takeIf { it.isNotEmpty() },
@@ -694,7 +701,7 @@ object CodecQuadrosRpc {
             QuadroRpc.ConversaListarReq.TIPO ->
                 QuadroRpc.ConversaListarReq(
                     requestUuid = obj.exigirString("request_uuid"),
-                    bancadaId = obj.exigirString("bancada_id"),
+                    workspaceId = obj.exigirString("bancada_id"),
                 )
             QuadroRpc.ConversaListarResp.TIPO ->
                 QuadroRpc.ConversaListarResp(
@@ -706,7 +713,7 @@ object CodecQuadrosRpc {
             QuadroRpc.ConversaExplorarReq.TIPO ->
                 QuadroRpc.ConversaExplorarReq(
                     requestUuid = obj.exigirString("request_uuid"),
-                    bancadaId = obj.exigirString("bancada_id"),
+                    workspaceId = obj.exigirString("bancada_id"),
                     conversaUuid = obj.exigirString("conversa_uuid"),
                     caminhoRelativo = obj.optString("caminho_relativo", ""),
                 )
@@ -714,14 +721,14 @@ object CodecQuadrosRpc {
                 QuadroRpc.ConversaExplorarResp(
                     requestUuid = obj.exigirString("request_uuid"),
                     ok = obj.exigirBoolean("ok"),
-                    entradas = obj.optObjectList("entradas", ::lerEntradaWorkspace),
+                    entradas = obj.optObjectList("entradas", ::lerEntradaPastaTrabalho),
                     alterados = obj.optObjectList("alterados", ::lerArquivoAlterado),
                     erro = obj.optStringOrNull("erro"),
                 )
             QuadroRpc.ConversaArquivoAbrirReq.TIPO ->
                 QuadroRpc.ConversaArquivoAbrirReq(
                     requestUuid = obj.exigirString("request_uuid"),
-                    bancadaId = obj.exigirString("bancada_id"),
+                    workspaceId = obj.exigirString("bancada_id"),
                     conversaUuid = obj.exigirString("conversa_uuid"),
                     caminhoRelativo = obj.exigirString("caminho_relativo"),
                     incluirDiff = obj.optBoolean("incluir_diff", true),
@@ -747,7 +754,7 @@ object CodecQuadrosRpc {
             QuadroRpc.ConversaPlanoReq.TIPO ->
                 QuadroRpc.ConversaPlanoReq(
                     requestUuid = obj.exigirString("request_uuid"),
-                    bancadaId = obj.exigirString("bancada_id"),
+                    workspaceId = obj.exigirString("bancada_id"),
                     conversaUuid = obj.exigirString("conversa_uuid"),
                 )
             QuadroRpc.ConversaPlanoResp.TIPO ->
@@ -761,7 +768,7 @@ object CodecQuadrosRpc {
             QuadroRpc.ConversaHistoricoReq.TIPO ->
                 QuadroRpc.ConversaHistoricoReq(
                     requestUuid = obj.exigirString("request_uuid"),
-                    bancadaId = obj.exigirString("bancada_id"),
+                    workspaceId = obj.exigirString("bancada_id"),
                     conversaUuid = obj.exigirString("conversa_uuid"),
                     antesDe = obj.exigirLong("antes_de"),
                     limite = obj.exigirLong("limite").toInt(),
@@ -780,7 +787,7 @@ object CodecQuadrosRpc {
             QuadroRpc.SwarmCanaisListarReq.TIPO ->
                 QuadroRpc.SwarmCanaisListarReq(
                     requestUuid = obj.exigirString("request_uuid"),
-                    bancadaId = obj.exigirString("bancada_id"),
+                    workspaceId = obj.exigirString("bancada_id"),
                 )
             QuadroRpc.SwarmCanaisListarResp.TIPO ->
                 QuadroRpc.SwarmCanaisListarResp(
@@ -792,7 +799,7 @@ object CodecQuadrosRpc {
             QuadroRpc.SwarmCanalLerReq.TIPO ->
                 QuadroRpc.SwarmCanalLerReq(
                     requestUuid = obj.exigirString("request_uuid"),
-                    bancadaId = obj.exigirString("bancada_id"),
+                    workspaceId = obj.exigirString("bancada_id"),
                     canalId = obj.exigirString("canal_id"),
                     aposSeq = obj.optLongOrNull("apos_seq"),
                 )
@@ -807,7 +814,7 @@ object CodecQuadrosRpc {
             QuadroRpc.SwarmCanalResponderReq.TIPO ->
                 QuadroRpc.SwarmCanalResponderReq(
                     requestUuid = obj.exigirString("request_uuid"),
-                    bancadaId = obj.exigirString("bancada_id"),
+                    workspaceId = obj.exigirString("bancada_id"),
                     canalId = obj.exigirString("canal_id"),
                     texto = obj.exigirString("texto"),
                 )
@@ -820,7 +827,7 @@ object CodecQuadrosRpc {
                 )
             QuadroRpc.SinalAtencaoAssinar.TIPO ->
                 QuadroRpc.SinalAtencaoAssinar(
-                    bancadaId = obj.exigirString("bancada_id"),
+                    workspaceId = obj.exigirString("bancada_id"),
                     aposCursor = obj.optLong("apos_cursor", 0L),
                 )
             QuadroRpc.SinalAtencao.TIPO -> {
@@ -830,7 +837,7 @@ object CodecQuadrosRpc {
                 QuadroRpc.SinalAtencao(
                     cursor = obj.exigirLong("cursor"),
                     eventoId = obj.exigirString("evento_id"),
-                    bancadaId = obj.exigirString("bancada_id"),
+                    workspaceId = obj.exigirString("bancada_id"),
                     pendenciaTipo = lerTipoPendencia(obj.exigirString("pendencia_tipo")),
                     destino = obj.exigirString("destino"),
                     titulo = obj.exigirString("titulo"),
@@ -840,7 +847,7 @@ object CodecQuadrosRpc {
             }
             QuadroRpc.SinalAtencaoAck.TIPO ->
                 QuadroRpc.SinalAtencaoAck(
-                    bancadaId = obj.exigirString("bancada_id"),
+                    workspaceId = obj.exigirString("bancada_id"),
                     cursor = obj.exigirLong("cursor"),
                 )
             else -> throw IllegalArgumentException("tipo de quadro RPC desconhecido: $tipo")
@@ -851,16 +858,16 @@ object CodecQuadrosRpc {
         val obj = JSONObject().put("tipo", q.tipo)
         when (q) {
             is QuadroRpc.ConversaAssinar -> {
-                obj.put("bancada_id", q.bancadaId)
+                obj.put("bancada_id", q.workspaceId)
                 obj.put("conversa_uuid", q.conversaUuid)
                 q.ultimoEvento?.let { obj.put("ultimo_evento", it) }
             }
             is QuadroRpc.ConversaDesassinar -> {
-                obj.put("bancada_id", q.bancadaId)
+                obj.put("bancada_id", q.workspaceId)
                 obj.put("conversa_uuid", q.conversaUuid)
             }
             is QuadroRpc.ConversaStreaming -> {
-                obj.put("bancada_id", q.bancadaId)
+                obj.put("bancada_id", q.workspaceId)
                 obj.put("conversa_uuid", q.conversaUuid)
                 obj.put("mandatario_geracao", q.mandatarioGeracao)
                 obj.put("op", q.op.wire)
@@ -868,7 +875,7 @@ object CodecQuadrosRpc {
             }
             is QuadroRpc.ConversaCmd -> {
                 obj.put("request_uuid", q.requestUuid)
-                obj.put("bancada_id", q.bancadaId)
+                obj.put("bancada_id", q.workspaceId)
                 obj.put("conversa_uuid", q.conversaUuid)
                 obj.put("geracao_esperada", q.geracaoEsperada)
                 obj.put("acao", escreverAcao(q.acao))
@@ -906,7 +913,7 @@ object CodecQuadrosRpc {
                 obj.put("protocolo_versao", q.protocoloVersao)
                 obj.put("app_versao", q.appVersao)
                 obj.put("device_id", q.deviceId)
-                obj.put("bancadas_solicitadas", JSONArray(q.bancadasSolicitadas))
+                obj.put("bancadas_solicitadas", JSONArray(q.workspacesSolicitados))
                 q.ultimoCursorAtencao?.let { obj.put("ultimo_cursor_atencao", it) }
             }
             is QuadroRpc.CompanionHelloResp -> {
@@ -915,14 +922,14 @@ object CodecQuadrosRpc {
                 obj.put("mandatario_nome", q.mandatarioNome)
                 obj.put("rota", q.rota)
                 obj.put("vigencia_ate", q.vigenciaAte)
-                obj.put("bancadas_autorizadas", JSONArray(q.bancadasAutorizadas))
+                obj.put("bancadas_autorizadas", JSONArray(q.workspacesAutorizados))
                 obj.put("servidor_unix", q.servidorUnix)
                 q.erro?.let { obj.put("erro", it) }
                 q.temaAtivo?.let { obj.put("tema_ativo", it) }
             }
             is QuadroRpc.ConversaListarReq -> {
                 obj.put("request_uuid", q.requestUuid)
-                obj.put("bancada_id", q.bancadaId)
+                obj.put("bancada_id", q.workspaceId)
             }
             is QuadroRpc.ConversaListarResp -> {
                 obj.put("request_uuid", q.requestUuid)
@@ -932,20 +939,20 @@ object CodecQuadrosRpc {
             }
             is QuadroRpc.ConversaExplorarReq -> {
                 obj.put("request_uuid", q.requestUuid)
-                obj.put("bancada_id", q.bancadaId)
+                obj.put("bancada_id", q.workspaceId)
                 obj.put("conversa_uuid", q.conversaUuid)
                 obj.put("caminho_relativo", q.caminhoRelativo)
             }
             is QuadroRpc.ConversaExplorarResp -> {
                 obj.put("request_uuid", q.requestUuid)
                 obj.put("ok", q.ok)
-                obj.put("entradas", JSONArray(q.entradas.map(::escreverEntradaWorkspace)))
+                obj.put("entradas", JSONArray(q.entradas.map(::escreverEntradaPastaTrabalho)))
                 obj.put("alterados", JSONArray(q.alterados.map(::escreverArquivoAlterado)))
                 q.erro?.let { obj.put("erro", it) }
             }
             is QuadroRpc.ConversaArquivoAbrirReq -> {
                 obj.put("request_uuid", q.requestUuid)
-                obj.put("bancada_id", q.bancadaId)
+                obj.put("bancada_id", q.workspaceId)
                 obj.put("conversa_uuid", q.conversaUuid)
                 obj.put("caminho_relativo", q.caminhoRelativo)
                 obj.put("incluir_diff", q.incluirDiff)
@@ -969,7 +976,7 @@ object CodecQuadrosRpc {
             }
             is QuadroRpc.ConversaPlanoReq -> {
                 obj.put("request_uuid", q.requestUuid)
-                obj.put("bancada_id", q.bancadaId)
+                obj.put("bancada_id", q.workspaceId)
                 obj.put("conversa_uuid", q.conversaUuid)
             }
             is QuadroRpc.ConversaPlanoResp -> {
@@ -981,7 +988,7 @@ object CodecQuadrosRpc {
             }
             is QuadroRpc.ConversaHistoricoReq -> {
                 obj.put("request_uuid", q.requestUuid)
-                obj.put("bancada_id", q.bancadaId)
+                obj.put("bancada_id", q.workspaceId)
                 obj.put("conversa_uuid", q.conversaUuid)
                 obj.put("antes_de", q.antesDe)
                 obj.put("limite", q.limite)
@@ -997,7 +1004,7 @@ object CodecQuadrosRpc {
             }
             is QuadroRpc.SwarmCanaisListarReq -> {
                 obj.put("request_uuid", q.requestUuid)
-                obj.put("bancada_id", q.bancadaId)
+                obj.put("bancada_id", q.workspaceId)
             }
             is QuadroRpc.SwarmCanaisListarResp -> {
                 obj.put("request_uuid", q.requestUuid)
@@ -1007,7 +1014,7 @@ object CodecQuadrosRpc {
             }
             is QuadroRpc.SwarmCanalLerReq -> {
                 obj.put("request_uuid", q.requestUuid)
-                obj.put("bancada_id", q.bancadaId)
+                obj.put("bancada_id", q.workspaceId)
                 obj.put("canal_id", q.canalId)
                 q.aposSeq?.let { obj.put("apos_seq", it) }
             }
@@ -1020,7 +1027,7 @@ object CodecQuadrosRpc {
             }
             is QuadroRpc.SwarmCanalResponderReq -> {
                 obj.put("request_uuid", q.requestUuid)
-                obj.put("bancada_id", q.bancadaId)
+                obj.put("bancada_id", q.workspaceId)
                 obj.put("canal_id", q.canalId)
                 obj.put("texto", q.texto)
             }
@@ -1031,13 +1038,13 @@ object CodecQuadrosRpc {
                 q.erro?.let { obj.put("erro", it) }
             }
             is QuadroRpc.SinalAtencaoAssinar -> {
-                obj.put("bancada_id", q.bancadaId)
+                obj.put("bancada_id", q.workspaceId)
                 obj.put("apos_cursor", q.aposCursor)
             }
             is QuadroRpc.SinalAtencao -> {
                 obj.put("cursor", q.cursor)
                 obj.put("evento_id", q.eventoId)
-                obj.put("bancada_id", q.bancadaId)
+                obj.put("bancada_id", q.workspaceId)
                 obj.put("pendencia_tipo", escreverTipoPendencia(q.pendenciaTipo))
                 obj.put("destino", q.destino)
                 obj.put("titulo", q.titulo)
@@ -1045,7 +1052,7 @@ object CodecQuadrosRpc {
                 q.payloadJson?.let { obj.put("payload", textoParaJsonValor(it)) }
             }
             is QuadroRpc.SinalAtencaoAck -> {
-                obj.put("bancada_id", q.bancadaId)
+                obj.put("bancada_id", q.workspaceId)
                 obj.put("cursor", q.cursor)
             }
         }
@@ -1125,7 +1132,7 @@ object CodecQuadrosRpc {
                     .put("permissao", c.capacidades.permissao),
             )
             .put("em_andamento", c.emAndamento)
-            .put("tem_workspace", c.temWorkspace)
+            .put("tem_workspace", c.temPastaTrabalho)
             .put("tem_plano", c.temPlano)
             .put("aberta", c.aberta)
             .apply { c.agente?.let { put("agente", it) } }
@@ -1146,22 +1153,22 @@ object CodecQuadrosRpc {
                     permissao = cap?.optBoolean("permissao", false) ?: false,
                 ),
             emAndamento = obj.optBoolean("em_andamento", false),
-            temWorkspace = obj.optBoolean("tem_workspace", false),
+            temPastaTrabalho = obj.optBoolean("tem_workspace", false),
             temPlano = obj.optBoolean("tem_plano", false),
             aberta = obj.optBoolean("aberta", true),
             agente = obj.optString("agente", "").takeIf { it.isNotBlank() && !obj.isNull("agente") },
         )
     }
 
-    private fun escreverEntradaWorkspace(e: EntradaWorkspaceWire): JSONObject =
+    private fun escreverEntradaPastaTrabalho(e: EntradaPastaTrabalhoWire): JSONObject =
         JSONObject()
             .put("caminho", e.caminho)
             .put("pasta", e.pasta)
             .put("tamanho", e.tamanho)
             .apply { e.mime?.let { put("mime", it) } }
 
-    private fun lerEntradaWorkspace(obj: JSONObject): EntradaWorkspaceWire =
-        EntradaWorkspaceWire(
+    private fun lerEntradaPastaTrabalho(obj: JSONObject): EntradaPastaTrabalhoWire =
+        EntradaPastaTrabalhoWire(
             caminho = obj.exigirString("caminho"),
             pasta = obj.optBoolean("pasta", false),
             tamanho = obj.optString("tamanho", ""),

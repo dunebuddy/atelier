@@ -1,12 +1,12 @@
-// Índice de busca unificada das Configurações (app + bancada ativa),
+// Índice de busca unificada das Configurações (app + workspace ativo),
 // com normalização de acentos, sinônimos em português, trilha de seção e escopo.
 import type { AbaAgentes, EscopoSecao, SecaoCanonica } from "./components/config/mapaConfig";
 
-export type EscopoConfig = "todos" | "app" | "bancada";
+export type EscopoConfig = "todos" | "app" | "workspace";
 
 export interface OpcoesBuscaConfig {
-  /** Quando false, esconde itens exclusivos da bancada (ex.: quando não há bancada aberta). Padrão: true. */
-  incluirBancada?: boolean;
+  /** Quando false, esconde itens exclusivos do workspace (ex.: quando não há workspace aberto). Padrão: true. */
+  incluirWorkspace?: boolean;
 }
 
 export interface ItemBuscaConfig {
@@ -83,9 +83,9 @@ export const INDICE_CONFIG: ItemBuscaConfig[] = [
     secaoNome: "Espaço de trabalho › Painel padrão",
     grupoNome: "Interface & trabalho",
     escopo: "pessoal",
-    titulo: "Painel padrão de workspaces",
-    descricao: "Define quais painéis, abas e modos (Abas, Tile, Fita) abrem num workspace novo.",
-    palavras: ["espaco", "trabalho", "painel", "layout", "arranjo", "abas", "tile", "fita", "workspace", "dividir", "coluna", "linha", "padrao"],
+    titulo: "Painel padrão de bancadas",
+    descricao: "Define quais painéis, abas e modos (Abas, Tile, Fita) abrem numa bancada nova.",
+    palavras: ["espaco", "trabalho", "painel", "layout", "arranjo", "abas", "tile", "fita", "bancada", "dividir", "coluna", "linha", "padrao"],
     alvo: "Painel padrão",
   },
   {
@@ -105,10 +105,10 @@ export const INDICE_CONFIG: ItemBuscaConfig[] = [
     secaoNome: "Espaço de trabalho › Automação",
     grupoNome: "Interface & trabalho",
     escopo: "pessoal",
-    titulo: "Backup automático da bancada",
+    titulo: "Backup automático do workspace",
     descricao: "Intervalo em horas, quantas cópias guardar e backup manual agora.",
     palavras: ["espaco", "automacao", "backup", "copia", "seguranca", "banco", "tempo", "horas", "intervalo", "pasta"],
-    alvo: "Backup automático da bancada",
+    alvo: "Backup automático do workspace",
   },
   {
     id: "espaco-automacao-captura",
@@ -138,10 +138,10 @@ export const INDICE_CONFIG: ItemBuscaConfig[] = [
     secaoNome: "Espaço de trabalho › Automação",
     grupoNome: "Interface & trabalho",
     escopo: "pessoal",
-    titulo: "Arquivar workspaces parados",
-    descricao: "Move workspaces fechados e sem uso há vários dias para a lista de arquivados.",
-    palavras: ["espaco", "automacao", "arquivar", "auto arquivar", "workspace", "workspaces", "parados", "dias", "limpar"],
-    alvo: "Arquivar workspaces parados",
+    titulo: "Arquivar bancadas paradas",
+    descricao: "Move bancadas fechadas e sem uso há vários dias para a lista de arquivados.",
+    palavras: ["espaco", "automacao", "arquivar", "auto arquivar", "bancada", "bancadas", "parados", "dias", "limpar"],
+    alvo: "Arquivar bancadas paradas",
   },
 
   // Atalhos
@@ -372,17 +372,17 @@ export const INDICE_CONFIG: ItemBuscaConfig[] = [
     alvo: "config.toml",
   },
 
-  // Bancadas
+  // Workspaces
   {
-    id: "bancadas-gerenciar",
-    secao: "bancadas",
-    secaoNome: "Bancadas",
+    id: "workspaces-gerenciar",
+    secao: "workspaces",
+    secaoNome: "Workspaces",
     grupoNome: "Esta máquina",
     escopo: "maquina",
-    titulo: "Bancadas e pastas locais",
-    descricao: "Criar nova bancada, abrir, renomear ou remover bancadas locais.",
-    palavras: ["bancada", "bancadas", "pasta", "diretorio", "banco", "atelier.db", "trocar", "nova bancada"],
-    alvo: "Bancadas",
+    titulo: "Workspaces e pastas locais",
+    descricao: "Criar novo workspace, abrir, renomear ou remover workspaces locais.",
+    palavras: ["workspace", "workspaces", "pasta", "diretorio", "banco", "atelier.db", "trocar", "novo workspace"],
+    alvo: "Workspaces",
   },
 
   // Warp
@@ -501,27 +501,27 @@ export const INDICE_CONFIG: ItemBuscaConfig[] = [
     alvo: "Sobre o atelier",
   },
 
-  // ---------- ESTA BANCADA ----------
+  // ---------- ESTE WORKSPACE ----------
   {
-    id: "bancada-nome-pasta",
-    secao: "bancada",
-    secaoNome: "Esta bancada › Geral da bancada",
-    grupoNome: "Esta bancada",
-    escopo: "bancada",
-    titulo: "Nome, pasta e workspace da bancada",
-    descricao: "Renomeia a bancada aberta, abre a pasta no disco ou abre o workspace da bancada.",
-    palavras: ["bancada", "esta bancada", "geral da bancada", "nome", "pasta", "diretorio", "workspace", "renomear"],
-    alvo: "Bancada",
+    id: "workspace-nome-pasta",
+    secao: "workspace",
+    secaoNome: "Este workspace › Geral do workspace",
+    grupoNome: "Este workspace",
+    escopo: "workspace",
+    titulo: "Nome, pasta e bancada do workspace",
+    descricao: "Renomeia o workspace aberto, abre a pasta no disco ou abre a bancada do workspace.",
+    palavras: ["workspace", "este workspace", "geral do workspace", "nome", "pasta", "diretorio", "bancada", "renomear"],
+    alvo: "Workspace",
   },
   {
-    id: "bancada-tipos",
+    id: "workspace-tipos",
     secao: "tipos",
-    secaoNome: "Esta bancada › Tipos e modelos",
-    grupoNome: "Esta bancada",
-    escopo: "bancada",
+    secaoNome: "Este workspace › Tipos e modelos",
+    grupoNome: "Este workspace",
+    escopo: "workspace",
     titulo: "Tipos de documento e modelos",
-    descricao: "Configura tipos, propriedades, status e templates dos documentos da bancada.",
-    palavras: ["tipo", "tipos", "modelo", "modelos", "template", "propriedade", "propriedades", "documento", "esquema", "esta bancada"],
+    descricao: "Configura tipos, propriedades, status e templates dos documentos do workspace.",
+    palavras: ["tipo", "tipos", "modelo", "modelos", "template", "propriedade", "propriedades", "documento", "esquema", "este workspace"],
     alvo: "Tipos e modelos",
   },
 ];
@@ -529,11 +529,11 @@ export const INDICE_CONFIG: ItemBuscaConfig[] = [
 function permiteItem(item: ItemBuscaConfig, filtro: EscopoConfig | OpcoesBuscaConfig): boolean {
   if (typeof filtro === "string") {
     if (filtro === "todos") return true;
-    if (filtro === "bancada") return item.escopo === "bancada";
-    return item.escopo !== "bancada";
+    if (filtro === "workspace") return item.escopo === "workspace";
+    return item.escopo !== "workspace";
   }
-  const incluirBancada = filtro.incluirBancada ?? true;
-  return incluirBancada || item.escopo !== "bancada";
+  const incluirWorkspace = filtro.incluirWorkspace ?? true;
+  return incluirWorkspace || item.escopo !== "workspace";
 }
 
 /**

@@ -2,4 +2,5 @@
 set -e
 
 node scripts/conferir-nomes.mjs
+node scripts/conferir-vocabulario.mjs
 ./node_modules/.bin/tsc --noEmit -p .

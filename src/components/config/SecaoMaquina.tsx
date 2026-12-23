@@ -1,4 +1,4 @@
-// Configurações → Esta máquina: Sistema, Bancadas, Terminal e Sobre.
+// Configurações → Esta máquina: Sistema, Workspaces, Terminal e Sobre.
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -22,9 +22,9 @@ import {
 import {
   abrirNoNavegador,
   api,
-  type Bancada,
-  type BancadaRedeUi,
-  type Bancadas,
+  type Workspace,
+  type WorkspaceRedeUi,
+  type Workspaces,
   type EstadoRedeUi,
   type EventoRedeTela,
   type Preferencias,
@@ -36,7 +36,7 @@ import {
   publicarEstadoRede,
 } from "../../redeEstadoCompartilhado";
 import { avisar, falhou } from "../../ui";
-import { abrirJanelaDaBancada, BANCADA_DA_JANELA, codificarBancada } from "../../janela";
+import { abrirJanelaDoWorkspace, WORKSPACE_DA_JANELA, codificarWorkspace } from "../../janela";
 import { FONTE_PADRAO, guardarFonteTerminal, instalada, lerFonteTerminal, pilhaDeFontes, SUGESTOES } from "../../fonteTerminal";
 import { mudarPerguntarLink, perguntarLink } from "../../linkTerminal";
 import { SecaoGeral } from "../Automacao";
@@ -64,7 +64,7 @@ function normalizarCaminho(c: string): string {
   return c.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 }
 
-function encontrarBancadaRede(b: Bancada, lista: BancadaRedeUi[]): BancadaRedeUi | null {
+function encontrarWorkspaceRede(b: Workspace, lista: WorkspaceRedeUi[]): WorkspaceRedeUi | null {
   const alvo = normalizarCaminho(b.caminho);
   const porCaminho = lista.find((r) => r.caminho_local && normalizarCaminho(r.caminho_local) === alvo);
   if (porCaminho) return porCaminho;
@@ -77,10 +77,10 @@ function encontrarBancadaRede(b: Bancada, lista: BancadaRedeUi[]): BancadaRedeUi
 }
 
 const TOOLTIP_INVISIVEL =
-  "Para o Warp, é como se esta máquina não tivesse esta bancada — outros PCs continuam sincronizando entre si normalmente.";
+  "Para o Warp, é como se esta máquina não tivesse este workspace — outros PCs continuam sincronizando entre si normalmente.";
 
-function notificarBancadasMudaram() {
-  window.dispatchEvent(new Event("atelier:bancadas"));
+function notificarWorkspacesMudaram() {
+  window.dispatchEvent(new Event("atelier:workspaces"));
   window.dispatchEvent(new Event("atelier:dados"));
 }
 
@@ -157,20 +157,20 @@ export function SecaoSistema({
   );
 }
 
-export function SecaoBancadas({
+export function SecaoWorkspaces({
   aoTrocar,
   aoIrRede,
 }: {
   aoTrocar: () => void;
   aoIrRede?: () => void;
 }) {
-  const [dados, setDados] = useState<Bancadas | null>(null);
+  const [dados, setDados] = useState<Workspaces | null>(null);
   const [carregandoDados, setCarregandoDados] = useState(true);
   const [erroDados, setErroDados] = useState<string | null>(null);
   const [estadoRede, setEstadoRede] = useState<EstadoRedeUi | null>(() => obterSnapshotEstadoRede().estado);
   const [criando, setCriando] = useState(false);
   const [salvandoNova, setSalvandoNova] = useState(false);
-  const [recemCriada, setRecemCriada] = useState<{ bancada: Bancada; origem: "criada" | "adicionada" } | null>(null);
+  const [recemCriada, setRecemCriada] = useState<{ workspace: Workspace; origem: "criada" | "adicionada" } | null>(null);
   const [abrindoRecemCriada, setAbrindoRecemCriada] = useState(false);
   const [renomeando, setRenomeando] = useState<string | null>(null);
   const [nome, setNome] = useState("");
@@ -178,7 +178,7 @@ export function SecaoBancadas({
   const [localMexido, setLocalMexido] = useState(false);
   const [ocupadoRede, setOcupadoRede] = useState<string | null>(null);
   const [confirmandoLimpar, setConfirmandoLimpar] = useState<string | null>(null);
-  const timerBancadasRef = useRef<number | null>(null);
+  const timerWorkspacesRef = useRef<number | null>(null);
 
   const carregar = useCallback((silencioso = false) => {
     if (!silencioso) {
@@ -186,7 +186,7 @@ export function SecaoBancadas({
       setErroDados(null);
     }
     api
-      .bancadas()
+      .workspaces()
       .then((res) => {
         setDados(res);
         setErroDados(null);
@@ -223,15 +223,16 @@ export function SecaoBancadas({
         nomeEv === "config_mudou" ||
         nomeEv === "conflito_bancada" ||
         nomeEv === "conflito_bancada_resolvido" ||
-        nomeEv.startsWith("bancada_");
+        nomeEv.startsWith("bancada_") ||
+        nomeEv.startsWith("workspace_");
       if (!estrutural) return;
-      if (timerBancadasRef.current !== null) {
-        window.clearTimeout(timerBancadasRef.current);
+      if (timerWorkspacesRef.current !== null) {
+        window.clearTimeout(timerWorkspacesRef.current);
       }
-      timerBancadasRef.current = window.setTimeout(() => {
-        timerBancadasRef.current = null;
+      timerWorkspacesRef.current = window.setTimeout(() => {
+        timerWorkspacesRef.current = null;
         api
-          .bancadas()
+          .workspaces()
           .then((res) => {
             setDados(res);
             setErroDados(null);
@@ -242,9 +243,9 @@ export function SecaoBancadas({
     window.addEventListener("atelier:rede", aoRede);
     return () => {
       window.removeEventListener("atelier:rede", aoRede);
-      if (timerBancadasRef.current !== null) {
-        window.clearTimeout(timerBancadasRef.current);
-        timerBancadasRef.current = null;
+      if (timerWorkspacesRef.current !== null) {
+        window.clearTimeout(timerWorkspacesRef.current);
+        timerWorkspacesRef.current = null;
       }
     };
   }, []);
@@ -252,17 +253,17 @@ export function SecaoBancadas({
   if (!dados) {
     if (carregandoDados) {
       return (
-        <BlocoConfig titulo="Bancadas" alvo="Bancadas">
-          <p className="dica">Carregando bancadas…</p>
+        <BlocoConfig titulo="Workspaces" alvo="Workspaces">
+          <p className="dica">Carregando workspaces…</p>
         </BlocoConfig>
       );
     }
     return (
-      <BlocoConfig titulo="Bancadas" alvo="Bancadas">
+      <BlocoConfig titulo="Workspaces" alvo="Workspaces">
         <div className="rede-alerta erro" role="alert">
           <AlertTriangle size={18} />
           <div className="rede-alerta-corpo">
-            <strong>Não foi possível carregar as bancadas</strong>
+            <strong>Não foi possível carregar os workspaces</strong>
             <p>{erroDados ?? "Falha de comunicação com o núcleo local do atelier."}</p>
             <div className="rede-acoes">
               <button type="button" className="btn" onClick={() => carregar()}>
@@ -275,23 +276,23 @@ export function SecaoBancadas({
     );
   }
   const sep = dados.separador;
-  const localSugerido = nome.trim() ? `${dados.sugestao}${sep}${slug(nome) || "bancada"}` : "";
+  const localSugerido = nome.trim() ? `${dados.sugestao}${sep}${slug(nome) || "workspace"}` : "";
   const localFinal = localMexido ? local : localSugerido;
 
   const redeAtivaOuPausada =
     estadoRede !== null && (estadoRede.estado === "ativa" || estadoRede.estado === "pausada");
-  const bancadasRede = estadoRede?.bancadas_rede ?? [];
+  const workspacesRede = estadoRede?.bancadas_rede ?? [];
   const disponiveisNaRede = redeAtivaOuPausada
-    ? bancadasRede.filter((b) => b.na_rede && !b.presente_local)
+    ? workspacesRede.filter((b) => b.na_rede && !b.presente_local)
     : [];
 
-  const ativar = async (b: Bancada) => {
+  const ativar = async (b: Workspace) => {
     try {
-      if (BANCADA_DA_JANELA) {
-        location.search = `?bancada=${encodeURIComponent(codificarBancada(b.caminho))}`;
+      if (WORKSPACE_DA_JANELA) {
+        location.search = `?workspace=${encodeURIComponent(codificarWorkspace(b.caminho))}`;
         return;
       }
-      await api.ativarBancada(b.caminho);
+      await api.ativarWorkspace(b.caminho);
       aoTrocar();
     } catch (e) {
       falhou(e);
@@ -299,18 +300,19 @@ export function SecaoBancadas({
   };
 
   const criar = async () => {
-    if (!nome.trim() || !localFinal.trim() || salvandoNova) return;
+    if (!nome.trim() || (localMexido && !local.trim()) || salvandoNova) return;
     setSalvandoNova(true);
     try {
-      const nova = await api.criarBancada({ nome: nome.trim(), caminho: localFinal.trim(), ativar: false });
+      // pasta que o usuário não escolheu: o núcleo aloca a livre (workspaces/ e bancadas/), sem reaproveitar destino cadastrado
+      const nova = await api.criarWorkspace({ nome: nome.trim(), ...(localMexido ? { caminho: local.trim() } : {}), ativar: false });
       setCriando(false);
       setNome("");
       setLocal("");
       setLocalMexido(false);
       carregar(true);
       carregarRede(true);
-      notificarBancadasMudaram();
-      setRecemCriada({ bancada: nova, origem: "criada" });
+      notificarWorkspacesMudaram();
+      setRecemCriada({ workspace: nova, origem: "criada" });
     } catch (e) {
       falhou(e);
     } finally {
@@ -324,11 +326,11 @@ export function SecaoBancadas({
     if (!p) return;
     setSalvandoNova(true);
     try {
-      const nova = await api.criarBancada({ nome: "", caminho: p, ativar: false });
+      const nova = await api.abrirWorkspace(p);
       carregar(true);
       carregarRede(true);
-      notificarBancadasMudaram();
-      setRecemCriada({ bancada: nova, origem: "adicionada" });
+      notificarWorkspacesMudaram();
+      setRecemCriada({ workspace: nova, origem: "adicionada" });
     } catch (e) {
       falhou(e);
     } finally {
@@ -338,12 +340,12 @@ export function SecaoBancadas({
 
   const abrirRecemCriadaEmNovaJanela = async () => {
     if (!recemCriada || abrindoRecemCriada) return;
-    const { bancada } = recemCriada;
+    const { workspace } = recemCriada;
     setAbrindoRecemCriada(true);
     try {
-      await abrirJanelaDaBancada(bancada.caminho, bancada.nome);
+      await abrirJanelaDoWorkspace(workspace.caminho, workspace.nome);
       setRecemCriada(null);
-      avisar(`Bancada “${bancada.nome}” aberta em nova janela.`);
+      avisar(`Workspace “${workspace.nome}” aberto em nova janela.`);
     } catch (e) {
       falhou(e);
     } finally {
@@ -353,22 +355,22 @@ export function SecaoBancadas({
 
   const trocarParaRecemCriada = async () => {
     if (!recemCriada || abrindoRecemCriada) return;
-    const { bancada } = recemCriada;
+    const { workspace } = recemCriada;
     setAbrindoRecemCriada(true);
     try {
       setRecemCriada(null);
-      await ativar(bancada);
+      await ativar(workspace);
     } finally {
       setAbrindoRecemCriada(false);
     }
   };
 
-  const publicarBancada = async (b: Bancada, chave: string) => {
+  const publicarWorkspace = async (b: Workspace, chave: string) => {
     setOcupadoRede(chave);
     try {
-      await api.redePublicarBancada(b.caminho);
+      await api.redePublicarWorkspace(b.caminho);
       carregarRede(true);
-      avisar(`Bancada “${b.nome}” publicada no Warp.`);
+      avisar(`Workspace “${b.nome}” publicado no Warp.`);
     } catch (e) {
       falhou(e);
     } finally {
@@ -376,17 +378,17 @@ export function SecaoBancadas({
     }
   };
 
-  const alterarVisibilidade = async (info: BancadaRedeUi, oculta: boolean) => {
+  const alterarVisibilidade = async (info: WorkspaceRedeUi, oculta: boolean) => {
     setOcupadoRede(info.bancada_id);
     try {
-      const novoEstado = await api.redeOcultarBancada(info.bancada_id, oculta);
+      const novoEstado = await api.redeOcultarWorkspace(info.bancada_id, oculta);
       publicarEstadoRede(novoEstado);
       setEstadoRede(novoEstado);
       setConfirmandoLimpar((atual) => (atual === info.bancada_id ? null : atual));
       avisar(
         oculta
-          ? `Bancada “${info.nome}” marcada como invisível neste PC.`
-          : `Bancada “${info.nome}” voltou a ficar visível neste PC.`,
+          ? `Workspace “${info.nome}” marcado como invisível neste PC.`
+          : `Workspace “${info.nome}” voltou a ficar visível neste PC.`,
       );
     } catch (e) {
       falhou(e);
@@ -396,13 +398,13 @@ export function SecaoBancadas({
   };
 
   const alterarSync = async (
-    info: BancadaRedeUi,
+    info: WorkspaceRedeUi,
     sincronizar: boolean,
     removerLocal = false,
   ) => {
     setOcupadoRede(info.bancada_id);
     try {
-      const novoEstado = await api.redeAlterarSincronizacaoBancada(
+      const novoEstado = await api.redeAlterarSincronizacaoWorkspace(
         info.bancada_id,
         sincronizar,
         removerLocal,
@@ -411,13 +413,13 @@ export function SecaoBancadas({
       setEstadoRede(novoEstado);
       setConfirmandoLimpar(null);
       carregar(true);
-      notificarBancadasMudaram();
+      notificarWorkspacesMudaram();
       if (sincronizar) {
         const atualizada = (novoEstado.bancadas_rede ?? []).find((x) => x.bancada_id === info.bancada_id);
         if (atualizada?.tem_conflito) {
           avisar(`Conflito detectado ao sincronizar “${info.nome}”. Resolva em Configurações → Warp.`);
         } else {
-          avisar(`Bancada “${info.nome}” sincronizando neste computador.`);
+          avisar(`Workspace “${info.nome}” sincronizando neste computador.`);
         }
       } else if (removerLocal) {
         avisar(`Sincronização interrompida e arquivos locais de “${info.nome}” removidos deste PC.`);
@@ -431,7 +433,7 @@ export function SecaoBancadas({
     }
   };
 
-  const renderBadgeRede = (info: BancadaRedeUi) => {
+  const renderBadgeRede = (info: WorkspaceRedeUi) => {
     if (info.tem_conflito) {
       return <span className="tag cor-yellow">Conflito pendente</span>;
     }
@@ -450,9 +452,9 @@ export function SecaoBancadas({
   return (
     <>
       <BlocoConfig
-        titulo="Nova bancada"
-        descricao="Crie uma pasta limpa (só a visão Todos os documentos) ou abra uma pasta que já é bancada."
-        alvo="Nova bancada"
+        titulo="Novo workspace"
+        descricao="Crie uma pasta limpa (só a visão Todos os documentos) ou abra uma pasta que já é workspace."
+        alvo="Novo workspace"
         acoes={
           <>
             <button
@@ -460,7 +462,7 @@ export function SecaoBancadas({
               className={`btn${criando ? "" : " primario"}`}
               onClick={() => setCriando((v) => !v)}
             >
-              <Plus size={14} /> {criando ? "Fechar" : "Nova bancada"}
+              <Plus size={14} /> {criando ? "Fechar" : "Novo workspace"}
             </button>
             <button type="button" className="btn" onClick={abrirExistente} disabled={salvandoNova}>
               <FolderOpen size={14} /> Abrir pasta existente…
@@ -469,11 +471,11 @@ export function SecaoBancadas({
         }
       >
         {recemCriada && (
-          <div className="cfg-bancada-criada" role="status" aria-live="polite">
-            <div className="cfg-bancada-criada-texto">
+          <div className="cfg-workspace-criada" role="status" aria-live="polite">
+            <div className="cfg-workspace-criada-texto">
               <strong>
-                Bancada “{recemCriada.bancada.nome}”{" "}
-                {recemCriada.origem === "criada" ? "criada" : "adicionada"}.
+                Workspace “{recemCriada.workspace.nome}”{" "}
+                {recemCriada.origem === "criada" ? "criado" : "adicionado"}.
               </strong>
               <p>Como você quer abrir?</p>
             </div>
@@ -506,7 +508,7 @@ export function SecaoBancadas({
           </div>
         )}
         {criando && (
-          <div className="nova-bancada">
+          <div className="nova-workspace">
             <label>
               <span>Nome</span>
               <input
@@ -538,10 +540,11 @@ export function SecaoBancadas({
                   <FolderOpen size={14} /> Escolher…
                 </button>
               </div>
+              {!localMexido && <small className="dica">Se já houver uma pasta com esse nome, o atelier usa a próxima livre (-2, -3…).</small>}
             </label>
             <div className="cfg-acoes" style={{ marginTop: 2 }}>
               <button type="button" className="btn primario" onClick={criar} disabled={!nome.trim() || salvandoNova}>
-                <FolderPlus size={14} /> {salvandoNova ? "Criando…" : "Criar bancada"}
+                <FolderPlus size={14} /> {salvandoNova ? "Criando…" : "Criar workspace"}
               </button>
               <button
                 type="button"
@@ -557,14 +560,14 @@ export function SecaoBancadas({
       </BlocoConfig>
 
       <BlocoConfig
-        titulo="Bancadas cadastradas"
-        descricao="Cada bancada é uma pasta com tudo dentro: o banco (atelier.db) e as pastas dos itens. Para backup, copie a pasta."
-        alvo="Bancadas"
+        titulo="Workspaces cadastrados"
+        descricao="Cada workspace é uma pasta com tudo dentro: o banco (atelier.db) e as pastas dos itens. Para backup, copie a pasta."
+        alvo="Workspaces"
       >
-        <div className="bancadas-lista">
-          {dados.bancadas.map((b) => {
+        <div className="workspaces-lista">
+          {dados.workspaces.map((b) => {
             const ativa = dados.ativa?.caminho === b.caminho;
-            const infoRede = redeAtivaOuPausada ? encontrarBancadaRede(b, bancadasRede) : null;
+            const infoRede = redeAtivaOuPausada ? encontrarWorkspaceRede(b, workspacesRede) : null;
             const chaveOcupado = infoRede?.bancada_id ?? b.caminho;
             const ocupado = ocupadoRede === chaveOcupado || ocupadoRede === b.caminho;
             const mostrandoConfirmLimpar = infoRede !== null && confirmandoLimpar === infoRede.bancada_id;
@@ -578,10 +581,10 @@ export function SecaoBancadas({
             const semCopiaConfirmada = infoRede !== null && infoRede.outros_pares_com_bancada === 0;
 
             return (
-              <div key={b.caminho} className={`bancada-card${ativa ? " ativa" : ""}`}>
-                <div className="bancada-linha">
-                  <div className="bancada-icone">{b.nome.slice(0, 1).toUpperCase()}</div>
-                  <div className="bancada-info">
+              <div key={b.caminho} className={`workspace-card${ativa ? " ativa" : ""}`}>
+                <div className="workspace-linha">
+                  <div className="workspace-icone">{b.nome.slice(0, 1).toUpperCase()}</div>
+                  <div className="workspace-info">
                     {renomeando === b.caminho ? (
                       <input
                         className="campo"
@@ -590,20 +593,20 @@ export function SecaoBancadas({
                         onBlur={async (e) => {
                           setRenomeando(null);
                           if (e.target.value.trim() && e.target.value !== b.nome) {
-                            await api.renomearBancada(b.caminho, e.target.value).catch(falhou);
+                            await api.renomearWorkspace(b.caminho, e.target.value).catch(falhou);
                             carregar(true);
                             carregarRede(true);
-                            notificarBancadasMudaram();
+                            notificarWorkspacesMudaram();
                           }
                         }}
                         onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
                       />
                     ) : (
-                      <div className="bancada-nome">
-                        {b.nome} {ativa && <span className="selo">aberta</span>}
+                      <div className="workspace-nome">
+                        {b.nome} {ativa && <span className="selo">aberto</span>}
                       </div>
                     )}
-                    <div className="bancada-caminho">{b.caminho}</div>
+                    <div className="workspace-caminho">{b.caminho}</div>
                   </div>
                   <button type="button" className="btn-icone" title="Renomear" onClick={() => setRenomeando(b.caminho)}>
                     <Pencil size={14} />
@@ -619,10 +622,10 @@ export function SecaoBancadas({
                         className="btn-icone"
                         title="Tirar da lista (não apaga nada do disco)"
                         onClick={async () => {
-                          await api.removerBancada(b.caminho).catch(falhou);
+                          await api.removerWorkspace(b.caminho).catch(falhou);
                           carregar(true);
                           carregarRede(true);
-                          notificarBancadasMudaram();
+                          notificarWorkspacesMudaram();
                         }}
                       >
                         <X size={14} />
@@ -632,7 +635,7 @@ export function SecaoBancadas({
                 </div>
 
                 {infoRede && (
-                  <div className="bancada-rede-barra">
+                  <div className="workspace-rede-barra">
                     <div className="rede-sync-status">
                       {renderBadgeRede(infoRede)}
                       {infoRede.na_rede && infoRede.sincronizando && !infoRede.oculta_local && infoRede.em_dispositivos.length > 0 && (
@@ -648,7 +651,7 @@ export function SecaoBancadas({
                           type="button"
                           className="btn rede-btn-compacto"
                           disabled={ocupado}
-                          title="Volta a exibir esta bancada para o Warp neste computador."
+                          title="Volta a exibir este workspace para o Warp neste computador."
                           onClick={() => alterarVisibilidade(infoRede, false)}
                         >
                           <Eye size={13} /> Tornar visível
@@ -659,7 +662,7 @@ export function SecaoBancadas({
                             type="button"
                             className="btn rede-btn-compacto"
                             disabled={ocupado}
-                            onClick={() => publicarBancada(b, chaveOcupado)}
+                            onClick={() => publicarWorkspace(b, chaveOcupado)}
                           >
                             <CloudUpload size={13} /> Publicar no Warp
                           </button>
@@ -744,20 +747,20 @@ export function SecaoBancadas({
 
                 {infoRede && mostrandoConfirmLimpar && (
                   <div
-                    className={`bancada-limpar-confirm${semCopiaConfirmada ? " perigo" : ""}`}
+                    className={`workspace-limpar-confirm${semCopiaConfirmada ? " perigo" : ""}`}
                     role="alertdialog"
                     aria-label={`Confirmar limpeza local de ${b.nome}`}
                   >
-                    <div className="bancada-limpar-texto">
+                    <div className="workspace-limpar-texto">
                       <AlertTriangle size={16} />
                       {semCopiaConfirmada ? (
                         <p>
-                          Atenção: nenhum outro computador confirmou cópia sincronizada desta bancada. Limpar os
+                          Atenção: nenhum outro computador confirmou cópia sincronizada deste workspace. Limpar os
                           arquivos deste computador pode causar perda de dados se você não tiver backup.
                         </p>
                       ) : (
                         <p>
-                          Esta bancada continua salva em:{" "}
+                          Este workspace continua salvo em:{" "}
                           <strong>
                             {outrosDispositivos.length > 0
                               ? outrosDispositivos.join(", ")
@@ -796,24 +799,24 @@ export function SecaoBancadas({
       {disponiveisNaRede.length > 0 && (
         <BlocoConfig
           titulo="Disponíveis no Warp (em outros computadores)"
-          descricao="Bancadas que existem no seu Warp, mas ainda não estão neste computador. Escolha quais deseja trazer para cá."
+          descricao="Workspaces que existem no seu Warp, mas ainda não estão neste computador. Escolha quais deseja trazer para cá."
           alvo="Disponíveis no Warp"
         >
-          <div className="bancadas-lista">
+          <div className="workspaces-lista">
             {disponiveisNaRede.map((b) => {
               const ocupado = ocupadoRede === b.bancada_id;
               return (
-                <div key={b.bancada_id} className="bancada-linha">
+                <div key={b.bancada_id} className="workspace-linha">
                   <div className="rede-disponivel-icone" aria-hidden="true">
                     <Cloud size={15} />
                   </div>
-                  <div className="bancada-info">
-                    <div className="bancada-nome">
+                  <div className="workspace-info">
+                    <div className="workspace-nome">
                       {b.nome}
                       {b.tem_conflito && <span className="tag cor-yellow">Conflito pendente</span>}
                       {b.oculta_local && <span className="tag cor-gray">Invisível neste PC</span>}
                     </div>
-                    <div className="bancada-caminho">
+                    <div className="workspace-caminho">
                       {b.em_dispositivos.length > 0
                         ? `Em: ${b.em_dispositivos.join(", ")}`
                         : "No Warp"}
@@ -825,7 +828,7 @@ export function SecaoBancadas({
                         type="button"
                         className="btn rede-btn-compacto"
                         disabled={ocupado}
-                        title="Volta a exibir esta bancada para o Warp neste computador."
+                        title="Volta a exibir este workspace para o Warp neste computador."
                         onClick={() => alterarVisibilidade(b, false)}
                       >
                         <Eye size={13} /> Tornar visível

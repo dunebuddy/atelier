@@ -6,7 +6,7 @@ data class ConversaResumo(
     val mandatarioDeviceId: String,
     val capacidades: CapacidadesConversa,
     val emAndamento: Boolean = false,
-    val temWorkspace: Boolean = false,
+    val temPastaTrabalho: Boolean = false,
     val temPlano: Boolean = false,
     /** Conversa de um workspace ligado no PC. Ausente no JSON = `true` (o servidor só lista as vivas). */
     val aberta: Boolean = true,

@@ -7,7 +7,7 @@ use apoio::*;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
-fn bancada_ativa() -> PathBuf {
+fn workspace_ativo() -> PathBuf {
     let chat = pedir("GET", "/api/chat", Value::Null);
     PathBuf::from(chat["bancada"].as_str().unwrap())
 }
@@ -51,7 +51,7 @@ fn popular_pasta_da_conversa(c: &Conversa, pasta_trabalho: &std::path::Path) -> 
     let pasta_conversa = imagem.parent().unwrap().to_path_buf();
     let chave_pasta = pasta_conversa.file_name().unwrap().to_string_lossy();
     assert_eq!(chave_pasta.len(), 36, "pasta da conversa deve usar UUID, veio {chave_pasta}");
-    assert_eq!(pasta_conversa.parent().unwrap(), bancada_ativa().join("conversas"));
+    assert_eq!(pasta_conversa.parent().unwrap(), workspace_ativo().join("conversas"));
 
     assert!(pasta_conversa.is_dir(), "pasta da conversa deveria existir: {}", pasta_conversa.display());
     assert!(imagem.is_file(), "imagem deveria existir: {}", imagem.display());
@@ -97,7 +97,7 @@ fn apagar_conversa_preserva_arquivo_referenciado_em_documento() {
 fn apagar_conversa_preserva_referencias_url_md_e_outra_conversa_e_aceita_sem_pasta() {
     // 1. Conversa sem pasta no disco: apagar não pode falhar
     let sem_pasta = Conversa::nova();
-    assert!(!bancada_ativa().join("conversas").join(sem_pasta.id.to_string()).exists());
+    assert!(!workspace_ativo().join("conversas").join(sem_pasta.id.to_string()).exists());
     pedir("DELETE", &format!("/api/conversas/{}", sem_pasta.id), Value::Null);
 
     // 2. Imagem referenciada via URL percent-encoded em outra conversa e anexo referenciado em .md na pasta de um documento

@@ -2,9 +2,11 @@
 
 > **Status:** Especificação v2 — blindada após revisão cruzada de quatro pareceres independentes (criptografia/segurança, sistemas distribuídos, arquitetura SQLite/`atelier-core` e UX/operação multiplataforma). Substitui integralmente a v1.
 
+> **Vocabulário (v0.8.0, issue #138):** o contêiner de fora (banco/projeto/pasta) chama-se **Workspace**; a mesa interna de abas chama-se **Bancada**. Os nomes são o inverso dos da v0.7.x, e o texto abaixo já usa os novos. **Os nomes do fio e do disco ficam congelados no formato v1 da v0.7.5**, porque PCs e celulares antigos precisam continuar se entendendo: o escopo `bancada:<uuid>`, `K_bancada`, `bancada_id`, `bancadas_solicitadas`, `bancadas_autorizadas`, o erro `bancada_nao_autorizada`, o prefixo `@bancada/...` nos caminhos, a chave `sync_meta.bancada_id` e as chaves do chaveiro. Em todos eles "bancada" significa **Workspace**. Já `tem_workspace` e `listar_workspace` (RPC do Companion) falam da **pasta de trabalho da conversa** (arquivos), não do Workspace. Os literais vivem só em `contratos_v1.rs`; mudá-los exige migração explícita.
+
 Especificação arquitetural da **Rede Pessoal do Atelier**, organizada em três marcos encadeados sobre o mesmo protocolo, formato de envelopes e contratos de RPC:
 
-- **v0.5.0:** Sincronização P2P entre computadores (`par`) de **Bancadas (`atelier.db`)**, **Arquivos + Lazy Load (P1/P0/P2)**, **Bastão/Controle Remoto/`Assumir aqui`/Handoff**, **Cofre (`cofre.db` por bancada)** e **Preferências globais**, com rede 100% *opt-in*, Modo Offline e validação prévia em simulador determinístico de 3 réplicas SQLite. Cabeçalhos, chaves, envelopes (`chave_versao`, `compressao`, `sinal_atencao`) e RPC unificado já nascem 100% compatíveis com a v0.5.1 e a v0.6.0.
+- **v0.5.0:** Sincronização P2P entre computadores (`par`) de **Workspaces (`atelier.db`)**, **Arquivos + Lazy Load (P1/P0/P2)**, **Bastão/Controle Remoto/`Assumir aqui`/Handoff**, **Cofre (`cofre.db` por workspace)** e **Preferências globais**, com rede 100% *opt-in*, Modo Offline e validação prévia em simulador determinístico de 3 réplicas SQLite. Cabeçalhos, chaves, envelopes (`chave_versao`, `compressao`, `sinal_atencao`) e RPC unificado já nascem 100% compatíveis com a v0.5.1 e a v0.6.0.
 - **v0.5.1:** Sincronização de `chat.db` (Swarm) particionado por `canal_uuid` (com `executor_device_id` nos `chamados`, corrigindo `recomecar()` e evitando colisão de endereços/papéis) + eventual melhoria de busca em `aposentados/`.
 - **v0.6.0:** **Librarian** (container Docker headless 24/7 com storage Zero-Knowledge compactado, restore do zero via Chave de Recuperação e escalonamento *Ingestão > Servir* com piso mínimo anti-starvation) + **Companion Android** (APK exclusivo Android com push em tela bloqueada, consumindo o mesmo mTLS e RPC de controle remoto).
 
@@ -21,7 +23,7 @@ A **Rede Pessoal do Atelier** vive em `core/src/rede/` no `atelier-core` (Rust p
 
 O mesmo protocolo de identidade, criptografia, transporte mTLS, `sync_ops`, manifesto de arquivos e RPC opera em três perfis de dispositivo:
 
-| Papel | Onde roda | Sincroniza bancadas e arquivos | `aposentados/*.zip` | Cofre (`cofre.db` + `K_cofre_sync`) | Pode puxar Bastão (`Assumir aqui`) | Execução de agentes / UI |
+| Papel | Onde roda | Sincroniza workspaces e arquivos | `aposentados/*.zip` | Cofre (`cofre.db` + `K_cofre_sync`) | Pode puxar Bastão (`Assumir aqui`) | Execução de agentes / UI |
 |---|---|---|---|---|---|---|
 | `par` | PC Linux / Notebook Windows 11 | Sim (leitura e escrita; P1 + P0/P2) | Manifesto em P1; `.zip` sob demanda em P0 | Sim (recebe `K_cofre_sync` em envelope X25519) | **Sim** | UI completa + agentes locais + controle remoto |
 | `librarian` | Container Docker headless (NAS / servidor, v0.6.0) | Sim (100% cifrado, compactado por `objeto_tag`, Zero-Knowledge) | **Sempre 100%** (cifrado) | **Apenas ciphertext + envelopes opacos** (jamais tem chave de leitura) | **Não** | Headless (sem UI, sem agentes) |
@@ -31,7 +33,7 @@ O mesmo protocolo de identidade, criptografia, transporte mTLS, `sync_ops`, mani
 
 | Marco | Entregas principais | Fora deste marco |
 |---|---|---|
-| **v0.5.0** | Rede *opt-in* + Modo Offline; identidade 2 níveis com raiz offline e certificados autorrenováveis; mTLS em 2 canais; PAKE/QR; sync P1 de `atelier.db` + `catalogo_dono`; Bastão na árvore completa + RPC unificado + `Assumir aqui` (Linux ↔ Windows) + Handoff; Lazy Load P0/P2 + watcher + barra de status; `cofre.db` por bancada + envelopes HPKE; Preferências globais; simulador determinístico de 3 réplicas. | Sync de `chat.db`, índice FTS novo de `aposentados/`, container Docker do Librarian, APK Android. |
+| **v0.5.0** | Rede *opt-in* + Modo Offline; identidade 2 níveis com raiz offline e certificados autorrenováveis; mTLS em 2 canais; PAKE/QR; sync P1 de `atelier.db` + `catalogo_dono`; Bastão na árvore completa + RPC unificado + `Assumir aqui` (Linux ↔ Windows) + Handoff; Lazy Load P0/P2 + watcher + barra de status; `cofre.db` por workspace + envelopes HPKE; Preferências globais; simulador determinístico de 3 réplicas. | Sync de `chat.db`, índice FTS novo de `aposentados/`, container Docker do Librarian, APK Android. |
 | **v0.5.1** | Sync de `chat.db` particionado por `canal:<uuid>`, `executor_device_id` nos `chamados`, política anti-colisão de endereços/papéis e eventual melhoria de busca em `aposentados/`. | Librarian Docker e Companion Android. |
 | **v0.6.0** | Empacotamento Docker do Librarian (storage Zero-Knowledge compactado, padding, restore via Chave de Recuperação, *Ingestão > Servir*) + APK Companion Android (push em tela bloqueada, biometria + Android Keystore). | iOS, relays públicos de terceiros. |
 
@@ -54,11 +56,11 @@ O usuário escolhe um de três fluxos explícitos:
    - Exige chaveiro nativo do SO funcional (ver seção 3.1).
    - Gera uma semente de alta entropia (24 palavras ou código base32 agrupado com `>= 128` bits efetivos + checksum). **A semente nunca é gravada em disco.**
    - Da semente derivam em RAM apenas a chave raiz Ed25519 (`dono_id`) e o par assimétrico X25519 de recuperação (`R_pub`, `R_priv`).
-   - Gera as chaves aleatórias de 256 bits (`K_rede`, `K_catalogo`, `K_bancada` e `K_cofre_sync` por bancada), assina com a raiz Ed25519 o certificado `admin` deste primeiro `par`, grava os envelopes cifrados para `R_pub` (e para o próprio `par`), persiste apenas `R_pub` + chaves operacionais no chaveiro nativo do SO e **zera imediatamente** a semente, a chave privada raiz Ed25519 e `R_priv` da RAM.
+   - Gera as chaves aleatórias de 256 bits (`K_rede`, `K_catalogo`, `K_bancada` e `K_cofre_sync` por workspace), assina com a raiz Ed25519 o certificado `admin` deste primeiro `par`, grava os envelopes cifrados para `R_pub` (e para o próprio `par`), persiste apenas `R_pub` + chaves operacionais no chaveiro nativo do SO e **zera imediatamente** a semente, a chave privada raiz Ed25519 e `R_priv` da RAM.
    - Exibe uma única vez a **Chave de Recuperação** para guarda offline em papel ou cofre físico/externo.
 2. **Entrar em Rede Existente (pareamento com dispositivo confiável):**
    - Via QR Code ou código curto temporário (PAKE + conferência SAS nas duas telas, seção 3.5).
-   - Caso esta máquina já possua bancadas locais pré-existentes com o mesmo nome de bancadas da rede, **nunca** faz merge cego: exibe escolha explícita por bancada entre **"Manter em pasta separada"** ou **"Arquivar bancada local e usar a da rede"**.
+   - Caso esta máquina já possua workspaces locais pré-existentes com o mesmo nome de workspaces da rede, **nunca** faz merge cego: exibe escolha explícita por workspace entre **"Manter em pasta separada"** ou **"Arquivar workspace local e usar o da rede"**.
 3. **Restaurar do zero via Chave de Recuperação (v0.6.0 com Librarian ou via `par`):**
    - Informa a Chave de Recuperação + endereço do Librarian (ou de um `par`), recompõe temporariamente em RAM a chave raiz Ed25519 (`dono_id`) e `R_priv`, autentica o nó remoto (ver seção 3.5), emite novo certificado `admin` no log de dispositivos, abre os envelopes destinados a `R_pub`, baixa o estado compactado + arquivos e zera a semente/raiz/`R_priv` da RAM.
 
@@ -95,9 +97,9 @@ Chaves operacionais (CSPRNG 256 bits, independentes e versionadas por chave_vers
 - **Por que sem `K_mestra` quente:** se um notebook for roubado, o atacante não possui `R_priv` nem a chave raiz; após a revogação e rotação em outro `par`, o dispositivo roubado não consegue decifrar nada gravado posteriormente, não abre envelopes selados para `R_pub` e não consegue publicar envelopes falsos aceitos pela rede (pois os hashes dos envelopes vigentes exigem assinatura de um `admin` ativo no log de dispositivos).
 - **Envelopes por destinatário (HPKE / X25519):** toda chave operacional versionada (`K_rede`, `K_catalogo_vN`, `K_bancada_vN`, `K_cofre_sync_vN`, `K_canal_vN`) é distribuída em envelopes individuais cifrados para a chave pública X25519 de cada destinatário autorizado:
   - `R_pub` — permite restore completo pelo dono a partir do Librarian usando apenas a Chave de Recuperação;
-  - chave X25519 de cada `par` ativo — recebe `K_rede`, `K_catalogo_vN`, `K_bancada_vN` e `K_cofre_sync_vN` das bancadas autorizadas;
+  - chave X25519 de cada `par` ativo — recebe `K_rede`, `K_catalogo_vN`, `K_bancada_vN` e `K_cofre_sync_vN` dos workspaces autorizados;
   - chave X25519 de cada `companion` ativo — recebe `K_rede` e apenas `K_bancada` necessária para leitura pontual, **nunca** `K_cofre_sync`;
-  - no futuro, chave X25519 de outro `dono_id` — permite compartilhar uma bancada ou canal de Swarm específico sem expor as demais bancadas nem o cofre.
+  - no futuro, chave X25519 de outro `dono_id` — permite compartilhar um workspace ou canal de Swarm específico sem expor os demais workspaces nem o cofre.
 - **Anel histórico de versões (`{ versao -> chave }`):** cada `par` mantém versões antigas de `K_bancada` e `K_cofre_sync` somente para leitura de chunks/ops históricos; escritas novas usam sempre a `chave_versao` vigente no log assinado.
 - **Armazenamento obrigatório no chaveiro nativo do SO (sem fallback em disco):**
   - Linux: Secret Service (`libsecret`); Windows 11: Windows Credential Manager; Android (v0.6.0): Android Keystore.
@@ -155,7 +157,7 @@ O HLC **nunca** ordena nem arbitra decisões de segurança. Toda a gestão de co
   AAD = (escopo_id, chave_versao, tipo_objeto, id_objeto)
   ```
   - No storage do Librarian, `id_objeto` é opaco: `HMAC-SHA256(K_escopo, uuid)`.
-  - Excluir `dono_id` do AAD permite compartilhamento futuro de bancadas ou canais de Swarm entre múltiplos `dono_id`s sem quebrar o formato de armazenamento nem reescrever dados antigos.
+  - Excluir `dono_id` do AAD permite compartilhamento futuro de workspaces ou canais de Swarm entre múltiplos `dono_id`s sem quebrar o formato de armazenamento nem reescrever dados antigos.
 - **Compressão segura e leve:**
   - **v0.5.0:** algoritmo em **Rust puro** (`flate2` ou `lz4_flex`), sem dependência C (`zstd-sys`) e sem janela de descompressão de 128 MB. A flag `compressao` no cabeçalho permite habilitar `zstd` no Librarian (v0.6.0) com retrocompatibilidade.
   - **Regras obrigatórias contra *side-channels* e DoS:**
@@ -217,9 +219,9 @@ Em vez de misturar domínios no mesmo log, a sincronização é particionada em 
 
 | Escopo | Chave simétrica | Onde persiste localmente | Versão |
 |---|---|---|---|
-| `catalogo_dono` | `K_catalogo` (versionada, envelope p/ `par` + `R_pub`) | `~/atelier/catalogo_dono.db` (ou estado global) — guarda nomes/metadados das bancadas (hoje só no `config.toml`), `@nick`, envelopes de chaves e o log assinado de dispositivos/revogações (onde o registro de cada `par` já carrega `os`, `agentes_disponiveis` e `aceita_worker: bool`, sempre `false` na v0.5.0; gancho da issue #134) | **v0.5.0** |
-| `bancada:<uuid>` | `K_bancada_vN` | `sync_ops` em `<bancada>/atelier.db` | **v0.5.0** |
-| `cofre:<uuid>` | `K_cofre_sync_vN` (independente de `K_bancada_vN`) | `cofre_sync_ops` **dentro do próprio `<bancada>/cofre.db` cifrado** (nunca em `atelier.db`) | **v0.5.0** |
+| `catalogo_dono` | `K_catalogo` (versionada, envelope p/ `par` + `R_pub`) | `~/atelier/catalogo_dono.db` (ou estado global) — guarda nomes/metadados dos workspaces (hoje só no `config.toml`), `@nick`, envelopes de chaves e o log assinado de dispositivos/revogações (onde o registro de cada `par` já carrega `os`, `agentes_disponiveis` e `aceita_worker: bool`, sempre `false` na v0.5.0; gancho da issue #134) | **v0.5.0** |
+| `bancada:<uuid>` | `K_bancada_vN` | `sync_ops` em `<workspace>/atelier.db` | **v0.5.0** |
+| `cofre:<uuid>` | `K_cofre_sync_vN` (independente de `K_bancada_vN`) | `cofre_sync_ops` **dentro do próprio `<workspace>/cofre.db` cifrado** (nunca em `atelier.db`) | **v0.5.0** |
 | `preferencias` | `K_catalogo` | Preferências globais em `config.toml` (`Estado.cfg`) | **v0.5.0** |
 | `canal:<uuid>` | `K_canal_vN` | Partição por canal em `chat.db` | **v0.5.1** |
 
@@ -254,7 +256,7 @@ Em vez de combinar deltas parciais com snapshots P1 separados, o protocolo adota
 
 ### 5.4 Migração única de fundação e catálogo completo de tradução `id ↔ uuid`
 
-Uma única migração versionada adiciona `bancada_id`, UUIDs em todas as entidades sincronizáveis (mantendo `id` inteiros locais para compatibilidade com UI, API HTTP e MCP), HLC, tombstones, `autor` estruturado, colunas do Bastão, `ultimo_os`, `executor_device_id` em `conversa_tarefas` (na v0.5.0 sempre preenchida com o `device_id` do pai, blindando `recuperar()`/`andar()` e deixando o schema pronto para Worker Remoto #134 sem nova migration), `evento_uuid`/`mandatario_geracao`/revisão em `conversa_eventos`, `props_hlc` em `itens`, tabela `sync_arquivos` e migra anexos de conversa para `<bancada>/conversas/<conversa_uuid>/` com nomes baseados em hash `BLAKE3` (eliminando colisões como `conversas/<id>/colado-1.txt`).
+Uma única migração versionada adiciona `bancada_id`, UUIDs em todas as entidades sincronizáveis (mantendo `id` inteiros locais para compatibilidade com UI, API HTTP e MCP), HLC, tombstones, `autor` estruturado, colunas do Bastão, `ultimo_os`, `executor_device_id` em `conversa_tarefas` (na v0.5.0 sempre preenchida com o `device_id` do pai, blindando `recuperar()`/`andar()` e deixando o schema pronto para Worker Remoto #134 sem nova migration), `evento_uuid`/`mandatario_geracao`/revisão em `conversa_eventos`, `props_hlc` em `itens`, tabela `sync_arquivos` e migra anexos de conversa para `<workspace>/conversas/<conversa_uuid>/` com nomes baseados em hash `BLAKE3` (eliminando colisões como `conversas/<id>/colado-1.txt`).
 
 **Catálogo obrigatório de tradução `id ↔ uuid` na borda de serialização/aplicação:**
 
@@ -267,7 +269,7 @@ Uma única migração versionada adiciona `bancada_id`, UUIDs em todas as entida
 | `visoes.config` | `agrupar_por`, `colunas`, `larguras`, `ordenar.prop`, `arvore.prop`, `secoes[].filtro` |
 | `versoes.alvo_id` | UUID do `item` ou `nota` alvo |
 | `conversas` | `item_id`, `pai_id`, `estado` (referências internas) |
-| `conversa_tarefas` | `pai_id`, `conversa_id` (não `filha_id`), `executor_device_id` (já é UUID/`device_id`) e `pasta` (normalizar caminhos internos da bancada para `@bancada/...`; caminhos externos fora da bancada nunca são criados/executados cegamente em outro dispositivo, seguindo a mesma regra anti-RCE de `cwd`) |
+| `conversa_tarefas` | `pai_id`, `conversa_id` (não `filha_id`), `executor_device_id` (já é UUID/`device_id`) e `pasta` (normalizar caminhos internos do workspace para `@bancada/...`; caminhos externos fora do workspace nunca são criados/executados cegamente em outro dispositivo, seguindo a mesma regra anti-RCE de `cwd`) |
 | `pendencias` | `conversa_id`, `item_id` |
 | `conversa_eventos.dados` | IDs embutidos e caminhos `@bancada/conversas/<conversa_uuid>/...` |
 
@@ -278,18 +280,18 @@ Uma única migração versionada adiciona `bancada_id`, UUIDs em todas as entida
 | `tipos.nome`, `propriedades.nome`, `consultas.nome` | O perdedor por `(HLC DESC, device_id DESC)` é renomeado deterministicamente para `"<Nome> (2)"` (ou próximo sufixo livre), preservando ambos os UUIDs e referências. |
 | `itens.codigo` | O perdedor recebe novo código gerado deterministicamente, atualizando referências/menções locais ao código antigo. |
 | `modelo_padrao` | Desempate determinístico por `(HLC DESC, device_id DESC)` mantendo apenas um padrão ativo por tipo. |
-| Bancadas pré-existentes com mesmo nome no 1º pareamento | Nunca faz merge cego: o usuário escolhe entre *"Pasta separada"* ou *"Arquivar local e usar a da rede"*. |
+| Workspaces pré-existentes com mesmo nome no 1º pareamento | Nunca faz merge cego: o usuário escolhe entre *"Pasta separada"* ou *"Arquivar local e usar a da rede"*. |
 
-### 5.6 Cofre por bancada (`cofre.db`) e Preferências globais
+### 5.6 Cofre por workspace (`cofre.db`) e Preferências globais
 
 - **Cofre (`cofre:<uuid>`):**
   - A chave local do SQLite3MC (cifra em repouso no disco) é estritamente separada de `K_cofre_sync_vN` (cifra de rede/envelopes).
   - No chaveiro nativo do SO, as chaves do cofre são indexadas por `bancada_id` (permitindo renomear ou mover pastas locais sem perder acesso).
-  - O log `cofre_sync_ops` vive **dentro do próprio `<bancada>/cofre.db` cifrado** — nunca vaza metadados ou entradas do cofre para `atelier.db`.
+  - O log `cofre_sync_ops` vive **dentro do próprio `<workspace>/cofre.db` cifrado** — nunca vaza metadados ou entradas do cofre para `atelier.db`.
   - Payloads do cofre são cifrados com `XChaCha20-Poly1305` sob `K_cofre_sync_vN` **sem compressão**, com envelopes entregues apenas a `R_pub` e `par`es autorizados (jamais a `companion`).
 - **Preferências globais (`config.toml`):**
   - **Sincronizam em P1:** tema, idioma, painel padrão, agente padrão, editor, atalhos, gráficos, regras do orquestrador e flags gerais de uso (exceto `yolo` e `cwd`).
-  - **Estritamente locais (nunca sincronizam):** caminhos locais das bancadas, `cwd` de conversas/workspaces, `yolo`, bancada ativa, posição/tamanho de janela, monitor, bandeja, zoom, atalho de captura, telemetria local, backup e lixeira locais.
+  - **Estritamente locais (nunca sincronizam):** caminhos locais dos workspaces, `cwd` (pasta de trabalho) de conversas, `yolo`, workspace ativo, posição/tamanho de janela, monitor, bandeja, zoom, atalho de captura, telemetria local, backup e lixeira locais.
   - **Aplicação segura:** atualizações remotas são aplicadas sob o lock de `Estado.cfg` com escrita atômica (arquivo temporário + `rename`) seguida de broadcast para todas as janelas abertas.
 
 ---
@@ -331,14 +333,14 @@ Quando o usuário abre no PC B (ou no Companion na v0.6.0) uma conversa cujo man
 
 - **Idempotência durável de RPC:** todo comando remoto carrega um `request_uuid` persistido e vinculado a `(conversa_uuid, geracao, alvo)`. O mandatário persiste a intenção do comando antes de despachar ao CLI local (corrigindo também `Ator::gravar()` para nunca limpar `sujos` em caso de erro de escrita), evitando execução duplicada em reconexões.
 - **Travas duras anti-RCE no controle remoto:**
-  1. **Estritamente proibido via RPC remoto:** `segredo ler`, ligar modo `yolo` e alterar `cwd` de conversa/workspace.
+  1. **Estritamente proibido via RPC remoto:** `segredo ler`, ligar modo `yolo` e alterar `cwd` (pasta de trabalho) da conversa.
   2. **Escopo mínimo no `companion`:** nasce apenas com `assinar`, `responder` e `parar`; `enviar` e `permissao` são opt-in explícitos por conversa no `par`.
   3. **Aprovação remota de permissão no `companion`:** assina `(permissao_id, sha256(comando_exibido), expira_em)` usando chave protegida no **Android Keystore com biometria obrigatória**; o mandatário valida a assinatura, o hash exato do comando exibido e a expiração antes de liberar.
   4. **Kill-switch e auditoria:** interruptor local de bloqueio imediato do controle remoto em **Configurações → Rede** + registro de auditoria local vinculando cada comando remoto ao `device_id` solicitante.
 
 ### 6.4 `Assumir aqui`, troca de SO (Linux ↔ Windows) e Handoff
 
-- **Sem popup/modal de confirmação:** clicar em `Assumir aqui` inicia a assunção imediatamente. Exibe apenas um badge discreto ao lado se ainda houver arquivos do workspace baixando (ex.: `! 3 · 300 MB ↓`), sem travar o clique.
+- **Sem popup/modal de confirmação:** clicar em `Assumir aqui` inicia a assunção imediatamente. Exibe apenas um badge discreto ao lado se ainda houver arquivos da pasta de trabalho baixando (ex.: `! 3 · 300 MB ↓`), sem travar o clique.
 - **Dois modos explícitos de assunção:**
   1. **Transferência segura (mandatário anterior online):** envia `conversa.assumir` / `conversa.parar` ao mandatário atual, **congela o escalonador de novas tarefas da árvore**, drena o turno ativo e as tarefas filhas em curso, aguarda a fronteira P1 ficar 100% em dia e só então incrementa `mandatario_geracao` e sobe o agente local.
   2. **Assunção offline (mandatário anterior inalcançável — detectado em <= 15s pelo heartbeat):** permitida desde que a fronteira P1 local já estivesse em dia com a última fronteira conhecida antes da desconexão; promove `mandatario_geracao + 1` localmente, assumindo o risco explícito de bifurcação limpa via `ramo()` caso o outro PC também produza eventos offline.
@@ -353,7 +355,7 @@ Quando o usuário abre no PC B (ou no Companion na v0.6.0) uma conversa cujo man
     - Reconstrói o contexto a partir de `conversa_eventos`, informando `SO anterior → SO atual`, shell atual, `cwd` local e lembrando explicitamente ao agente que **terminais e processos/servidores locais (`localhost:porta`) abertos no outro PC não vieram junto** (além de adaptar caminhos, ferramentas e scripts `.sh` ↔ `.ps1` quando `ultimo_os != os_atual`).
     - Se ainda restarem arquivos pesados baixando em P0, injeta **1 linha discreta** listando os caminhos relativos ainda em download (sem FUSE e sem interceptar tools nativas dos CLIs).
 - **Handoff de tela (contexto por UUID, nunca geometria):**
-  - Sincronizado em P1 como `{ ultimo_device_id, ultimo_device_nome, bancada_id, item_uuid | null, conversa_uuid, atualizado_em }` (zero `workspace_id` inteiro; o destino resolve para o `id_local` da bancada).
+  - Sincronizado em P1 como `{ ultimo_device_id, ultimo_device_nome, bancada_id, item_uuid | null, conversa_uuid, atualizado_em }` (zero id inteiro local de workspace; o destino resolve para o `id_local` do workspace).
   - Nunca sincroniza posição de janela, tamanho, monitor nem zoom.
 
 ---
@@ -365,10 +367,10 @@ Quando o usuário abre no PC B (ou no Companion na v0.6.0) uma conversa cujo man
 | Faixa | Canal mTLS | O que trafega | Objetivo |
 |---|---|---|---|
 | **P1 — Prioritária** | `canal_urgente` | `sync_ops` (`atelier.db`, `cofre.db`, `catalogo_dono`, `preferencias`), `conversa_eventos` finalizados, Bastão, Handoff, log de dispositivos e manifesto `sync_arquivos` | **< 1 segundo** para deltas pequenos em conexão estabelecida; sua conclusão libera `Assumir aqui` |
-| **P0 — Fura-fila ("menores primeiro")** | `canal_carga` (prioridade sobre P2) | Arquivos `remoto` do workspace/conversa aberto ou requisitados pela UI / `atelier-mcp` / `conversa.anexo`; `.zip` de `aposentados/` ao clicar em Restaurar | Hidratação quase instantânea de textos, `.md`, `.json`, código e imagens pequenas antes de binários gigantes |
-| **P2 — Carga (background)** | `canal_carga` | Demais chunks de arquivos de `itens/` e `conversas/` das bancadas sincronizadas | Convergência total em segundo plano sem competir com P1 nem P0 |
+| **P0 — Fura-fila ("menores primeiro")** | `canal_carga` (prioridade sobre P2) | Arquivos `remoto` da pasta de trabalho da conversa aberta ou requisitados pela UI / `atelier-mcp` / `conversa.anexo`; `.zip` de `aposentados/` ao clicar em Restaurar | Hidratação quase instantânea de textos, `.md`, `.json`, código e imagens pequenas antes de binários gigantes |
+| **P2 — Carga (background)** | `canal_carga` | Demais chunks de arquivos de `itens/` e `conversas/` dos workspaces sincronizados | Convergência total em segundo plano sem competir com P1 nem P0 |
 
-- **Fronteira P1 verificável:** uma bancada só é considerada "P1 em dia" (liberando `✓ Sincronizado` e `Assumir aqui`) quando `aplicado_local >= alvo_anunciado` **sem lacunas de sequência nem operações presas na caixa de entrada causal**. O `alvo_anunciado` é **congelado no início da rodada de verificação**, evitando perseguir infinitamente um fluxo contínuo de escritas novas.
+- **Fronteira P1 verificável:** um workspace só é considerado "P1 em dia" (liberando `✓ Sincronizado` e `Assumir aqui`) quando `aplicado_local >= alvo_anunciado` **sem lacunas de sequência nem operações presas na caixa de entrada causal**. O `alvo_anunciado` é **congelado no início da rodada de verificação**, evitando perseguir infinitamente um fluxo contínuo de escritas novas.
 
 ### 7.2 Manifesto, `explorador.rs` e Lazy Load sem travar HTTP/1.1 nem `miniatura::VAGAS`
 
@@ -386,10 +388,10 @@ Quando o usuário abre no PC B (ou no Companion na v0.6.0) uma conversa cujo man
 - **Download em staging atômico:** chunks P0/P2 (ex.: 512 KB, deduplicados por `BLAKE3_keyed(K_dedup_vN, chunk)`) são baixados, validados e montados em pasta de staging fora do watcher; só ao fechar o hash total (`sha256_total`) o arquivo é movido atomicamente para o destino final, com supressão de eco no watcher.
 - **Proteção contra perda em conflito `MOVE / DELETE vs. EDIT`:**
   - Antes de aplicar qualquer `OVERWRITE`, `RENAME` ou `TOMBSTONE` remoto sobre um arquivo local, o motor calcula o hash atual em disco.
-  - Se `sha256_disco_atual != ultimo_sha256_sincronizado` (há edição local não enviada), a versão local é movida atomicamente para `.atelier-versoes/` dentro da bancada antes de aplicar a operação remota, acendendo `⚠ Conflito salvo`.
+  - Se `sha256_disco_atual != ultimo_sha256_sincronizado` (há edição local não enviada), a versão local é movida atomicamente para `.atelier-versoes/` dentro do workspace antes de aplicar a operação remota, acendendo `⚠ Conflito salvo`.
   - A pasta `.atelier-versoes/` é estritamente local e **filtrada** em `core/src/explorador.rs` e `core/src/aposentar.rs` (não entra em sync nem em pacotes de aposentadoria).
 - **Watcher `notify` não-recursivo e seguro:**
-  - Monitora seletivamente os diretórios de bancada sem varrer recursivamente árvores pesadas, pulando `.git/`, `node_modules/`, `.venv/`, `__pycache__/`, `target/`, `*.local.*`, `.atelier-versoes/`, `backups/`, `aposentados/` e entradas de `.atelierignore`.
+  - Monitora seletivamente os diretórios de workspace sem varrer recursivamente árvores pesadas, pulando `.git/`, `node_modules/`, `.venv/`, `__pycache__/`, `target/`, `*.local.*`, `.atelier-versoes/`, `backups/`, `aposentados/` e entradas de `.atelierignore`.
   - **Integridade, sanitização e portabilidade Linux ↔ Windows:**
     - **Sync byte a byte** sem conversão automática de EOL (`LF`/`CRLF` preservados integralmente).
     - No Windows, toda abertura/gravação de arquivo usa o prefixo **`\\?\`** (evitando falhas de `MAX_PATH`).
@@ -421,7 +423,7 @@ Visível discretamente na barra de status enquanto a Rede Pessoal estiver ligada
 
 ### 8.2 v0.6.0 — Librarian em Docker (headless 24/7)
 - Empacotado em imagem Docker minimalista (`linux/amd64` e `linux/arm64`) com volume único persistente e configuração mínima via TOML/variáveis de ambiente.
-- **Armazenamento Zero-Knowledge compactado:** retém 100% das bancadas, `cofre.db` (cifrado), `catalogo_dono`, `preferencias`, `canal:<uuid>`, chunks e `aposentados/*.zip`, compactando versões antigas por `objeto_tag` opaco sem jamais decifrar conteúdo, com padding em faixas e suporte opcional a `zstd` via flag `compressao` no cabeçalho.
+- **Armazenamento Zero-Knowledge compactado:** retém 100% dos workspaces, `cofre.db` (cifrado), `catalogo_dono`, `preferencias`, `canal:<uuid>`, chunks e `aposentados/*.zip`, compactando versões antigas por `objeto_tag` opaco sem jamais decifrar conteúdo, com padding em faixas e suporte opcional a `zstd` via flag `compressao` no cabeçalho.
 - **Restore do zero:** um novo computador equipado apenas com a Chave de Recuperação autentica o Librarian (prova mútua + validação do log assinado), abre os envelopes endereçados a `R_pub` com `R_priv` em RAM e reconstrói 100% do estado local.
 - **Política de fonte nos `par`es (`par > librarian`):** todo `par` busca deltas/chunks preferencialmente de outro `par` online (dado quente na LAN), usando o Librarian apenas como fallback.
 - **Escalonamento interno (*Ingestão > Servir* sem starvation):** fila de escrita (Ingestão) tem prioridade máxima para confirmar ACKs rapidamente antes de o usuário fechar o notebook; a fila de leitura (Servir) possui **piso mínimo garantido** (~20% dos slots de I/O e banda sob carga pesada), impedindo starvation de downloads P0 ou restores.
@@ -445,10 +447,10 @@ Cada fatia entrega código compilando, testado e verificável ponta a ponta:
    Migração única de `atelier.db`, Row-State + `props_hlc` + `evento_uuid`/`mandatario_geracao`/revisão + `autor` estruturado + `executor_device_id` em `conversa_tarefas` + anexos em `conversas/<conversa_uuid>/` (nomes `BLAKE3`) + tradutor completo `id ↔ uuid` (incluindo normalização de `conversa_tarefas.pasta` para `@bancada/...`) + camada crua de aplicação (sem `INSERT OR REPLACE`, reindexando `mencoes`/`ligacoes`) + compatibilidade com `atelier-mcp` + **simulador determinístico em memória com 3 réplicas SQLite** validando convergência, ordenação de FKs, colisões `UNIQUE`, lacunas, anti-ressurreição e conflitos antes de abrir um único socket.
 
 2. **Fatia 2 — Identidade em 2 níveis (raiz offline + HPKE), Log Assinado, Atestado de Vigência, mTLS (2 canais), PAKE/Pareamento e Modo Offline:**
-   Módulo `core/src/rede/` atrás da feature flag `rede` (`rustls` + `ring`), semente offline (`dono_id` + `R_pub`/`R_priv`, sem `K_mestra` quente e sem fallback em arquivo para chaves de rede), log assinado de dispositivos (delegações/revogações, com `os`, `agentes_disponiveis` e `aceita_worker: bool` — sempre `false` na v0.5.0 — no registro de `par` em `catalogo_dono`) separado do **atestado de vigência autorrenovável** (`180d` `par`/`librarian`, `90d` `companion`, renovação silenciosa após 7d com 2 assinaturas de testemunha diferente + modo solo seguro + exceção para `admin` renovar `librarian`/`companion`), revogação em cascata anulando vigências + rotação obrigatória, 2 conexões mTLS na mesma porta (`canal_urgente` + `canal_carga`, TLS sem `notAfter` bloqueando handshake) com anti-enumeração e heartbeat 5s/15s, `ALPN atelier-pair/1` com PAKE + SAS nas duas telas / QR com fingerprint (máx. 3 tentativas), UDP multicast cego (`rede_tag || nonce`), rede desligada por padrão, **Configurações → Rede** (com tratamento seguro de bancadas pré-existentes) e interruptor **Pausar rede / Modo offline**.
+   Módulo `core/src/rede/` atrás da feature flag `rede` (`rustls` + `ring`), semente offline (`dono_id` + `R_pub`/`R_priv`, sem `K_mestra` quente e sem fallback em arquivo para chaves de rede), log assinado de dispositivos (delegações/revogações, com `os`, `agentes_disponiveis` e `aceita_worker: bool` — sempre `false` na v0.5.0 — no registro de `par` em `catalogo_dono`) separado do **atestado de vigência autorrenovável** (`180d` `par`/`librarian`, `90d` `companion`, renovação silenciosa após 7d com 2 assinaturas de testemunha diferente + modo solo seguro + exceção para `admin` renovar `librarian`/`companion`), revogação em cascata anulando vigências + rotação obrigatória, 2 conexões mTLS na mesma porta (`canal_urgente` + `canal_carga`, TLS sem `notAfter` bloqueando handshake) com anti-enumeração e heartbeat 5s/15s, `ALPN atelier-pair/1` com PAKE + SAS nas duas telas / QR com fingerprint (máx. 3 tentativas), UDP multicast cego (`rede_tag || nonce`), rede desligada por padrão, **Configurações → Rede** (com tratamento seguro de workspaces pré-existentes) e interruptor **Pausar rede / Modo offline**.
 
 3. **Fatia 3 — Sync P1 ao vivo/offline (`atelier.db`), Conflitos e `catalogo_dono`:**
-   Replicação P1 sobre `canal_urgente` (ao vivo + watermarks/deltas + `POST /api/sync/notificar` do `atelier-mcp`), caixa de entrada causal persistente, fronteira P1 verificável, LWW com merge por propriedade (`props_hlc`) + preservação de conflitos em `versoes` com detecção causal, `catalogo_dono` (nomes das bancadas, `@nick`, envelopes, dispositivos) e atualização reativa das janelas abertas.
+   Replicação P1 sobre `canal_urgente` (ao vivo + watermarks/deltas + `POST /api/sync/notificar` do `atelier-mcp`), caixa de entrada causal persistente, fronteira P1 verificável, LWW com merge por propriedade (`props_hlc`) + preservação de conflitos em `versoes` com detecção causal, `catalogo_dono` (nomes dos workspaces, `@nick`, envelopes, dispositivos) e atualização reativa das janelas abertas.
 
 4. **Fatia 4 — Bastão (árvore completa), Controle Remoto Unificado, `Assumir aqui`, Troca de SO e Handoff:**
    Bastão cobrindo conversa pai + `conversa_tarefas` + conversas filhas (`orquestra.rs` + `recuperar()`/`andar()` filtrando por `executor_device_id == local_device_id` + `ver_se_fechou()` contando assinantes remotos + `VIVAS` recebendo `Cmd::SyncAplicado`), RPC unificado com allowlist própria + `request_uuid` durável (corrigindo `sujos` em `Ator::gravar()`) + travas anti-RCE (`yolo`/`cwd` locais, aprovações presas a `(device_id, SO, shell)`, sem `segredo ler`, auditoria e kill-switch), streaming efêmero (ticks de 400ms só em `conversa.assinar` + `conversa.cortar`), `Assumir aqui` sem modal (transferência segura online vs. assunção offline com `ramo()` automático em *split-brain*, pré-checagem de CLI/MCPs, mapeamento salvo de `cwd` externo sem `create_dir_all(&cwd)` cego, aviso para `.mcp.json`/`.claude/settings.json` de outro SO, `NoDefaultCurrentDirectoryInExePath=1` + UTF-8 no Windows e contexto de retomada com `SO anterior → atual`, shell, `cwd` e aviso sobre terminais/`localhost:porta` locais) e Handoff por UUID.
@@ -456,5 +458,5 @@ Cada fatia entrega código compilando, testado e verificável ponta a ponta:
 5. **Fatia 5 — Manifesto, Fila P0/P2, Lazy Load não-bloqueante, Watcher e Barra de Status:**
    `sync_arquivos` em P1 (com `executavel: bool` preservado só em POSIX e exclusões padrão `.git/`, `node_modules/`, `.venv/`, `__pycache__/`, `target/`, `*.local.*` + `.atelierignore`) + merge em `explorador.rs::explorar()` (ícone `↓`), fila P0 ("menores primeiro", `<= 5 MB` síncrono/5s e `202 Accepted` + WS acima disso, sem travar HTTP/1.1 nem `miniatura::VAGAS`), fila P2 byte a byte (sem conversão de EOL) em chunks `BLAKE3`/SHA-256 sobre `canal_carga` com compressão Rust pura (`flate2`/`lz4_flex`) + flag `compressao` + retomada, staging atômico + proteção `MOVE/DELETE vs. EDIT` em `.atelier-versoes/` (filtrada em `explorador.rs` e `aposentar.rs`), watcher `notify` não-recursivo + prefixo `\\?\` e sanitização Linux ↔ Windows, manifesto de `aposentados/*.zip` e indicador estilo Kazaa/Torrent + popover na barra de status.
 
-6. **Fatia 6 — Cofre por bancada (`cofre.db` + envelopes HPKE/X25519) e Preferências globais:**
+6. **Fatia 6 — Cofre por workspace (`cofre.db` + envelopes HPKE/X25519) e Preferências globais:**
    Keyring indexado por `bancada_id` (sem fallback em arquivo), separação chave local SQLite3MC vs. `K_cofre_sync`, `cofre_sync_ops` dentro do próprio `cofre.db` cifrado com `XChaCha20-Poly1305` (sem compressão) + envelopes por destinatário (`R_pub` + `par`, nunca `companion`), preferências globais aplicadas sob lock de `Estado.cfg` com escrita atômica + broadcast a todas as janelas, e validação dos contratos `sinal_atencao`, `objeto_tag` e `par > librarian` prontos para v0.5.1 e v0.6.0.

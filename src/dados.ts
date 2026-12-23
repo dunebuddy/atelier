@@ -1,6 +1,6 @@
-// Quem lê dados da bancada (itens, visões, favoritos, resumos...) relê quando o servidor avisa que o banco mudou.
+// Quem lê dados do workspace (itens, visões, favoritos, resumos...) relê quando o servidor avisa que o banco mudou.
 // O App traduz o `{"acao":"mudou"}` (1×/s enquanto um agente faz streaming) em `atelier:dados`; o `focus` é só da
-// janela de verdade (antes o App o disparava falso e acordava tudo, inclusive temas e bancadas).
+// janela de verdade (antes o App o disparava falso e acordava tudo, inclusive temas e workspaces).
 
 export const EVENTO_DADOS = "atelier:dados";
 

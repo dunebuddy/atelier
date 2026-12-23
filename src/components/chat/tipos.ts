@@ -1,7 +1,7 @@
 // O que o núcleo manda à tela do chat (core/src/conversa/chat/tela.rs).
 import type { AgenteId } from "../conversa/agentes";
 
-/** "remota": o agente é de uma bancada que não foi baixada nesta máquina (Selective Sync) e roda em outro computador. */
+/** "remota": o agente é de um workspace que não foi baixada nesta máquina (Selective Sync) e roda em outro computador. */
 export type Situacao = "parado" | "trabalhando" | "esperando" | "fechada" | "arquivada" | "apagada" | "remota";
 
 /** O autor estruturado de uma mensagem; `local: false` é outro humano, não o dono desta máquina. */
@@ -16,6 +16,7 @@ export interface Agente {
   id: string;
   /** o número da conversa; null: foi apagada */
   conversa: number | null;
+  /** o workspace do agente (campo do fio `bancada`, congelado da v0.7.5) */
   bancada: { nome: string; caminho: string };
   agente: AgenteId;
   papel: string | null;

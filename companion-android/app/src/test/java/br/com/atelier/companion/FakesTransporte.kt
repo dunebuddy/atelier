@@ -68,7 +68,7 @@ class NativoFalso : TransporteNativo {
     var erroEnviar: ErroTransporte? = null
     var arquivoP0: ByteArray = ByteArray(0)
     var desparearChamado = false
-    var bancadas = listOf("bancada-1")
+    var workspaces = listOf("bancada-1")
 
     override fun decodificarQr(texto: String): QrNativo =
         if (texto.startsWith("{")) QrNativo(1, "ab".repeat(32), "cd".repeat(32), listOf("127.0.0.1:1"))
@@ -110,7 +110,7 @@ class NativoFalso : TransporteNativo {
                         mandatarioNome = "PC do Paulo",
                         rota = "LAN",
                         vigenciaAte = 1_900_000_000,
-                        bancadasAutorizadas = bancadas,
+                        workspacesAutorizados = workspaces,
                         servidorUnix = 1_800_000_000,
                     )
                 )

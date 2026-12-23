@@ -1,14 +1,14 @@
 // Cliente da API local do atelier (a mesma que o Claude e o MCP usam).
 
 // o teste sem janela (`bun run teste`) aponta para outra porta, ao lado do app aberto
-import { BANCADA_DA_JANELA, bancadaNaQuery } from "./janela";
+import { WORKSPACE_DA_JANELA, workspaceNaQuery, marcarTrocaLocal } from "./janela";
 
 export const BASE: string = import.meta.env.VITE_ATELIER_API ?? "http://127.0.0.1:7477/api";
 
-/** Endereço de um arquivo da bancada para `<img>`, `<iframe>`, `<video>`... Eles não mandam o cabeçalho da bancada, então
- * ela vai na query: sem isso, a janela que não é a principal procurava o arquivo na bancada errada. */
+/** Endereço de um arquivo do workspace para `<img>`, `<iframe>`, `<video>`... Eles não mandam o cabeçalho do workspace, então
+ * ela vai na query: sem isso, a janela que não é a principal procurava o arquivo no workspace errado. */
 export const urlDoArquivo = (caminho: string) =>
-  `${BASE}/arquivo?caminho=${encodeURIComponent(caminho)}${BANCADA_DA_JANELA ? `&${bancadaNaQuery()}` : ""}`;
+  `${BASE}/arquivo?caminho=${encodeURIComponent(caminho)}${WORKSPACE_DA_JANELA ? `&${workspaceNaQuery()}` : ""}`;
 
 /** A imagem pequena, feita pelo núcleo: `lado` é o lado menor em px (peça o dobro do que vai mostrar). */
 export const urlDaMiniatura = (caminho: string, lado: number) => urlDoArquivo(caminho).replace("/arquivo?", `/arquivo/miniatura?lado=${lado}&`);
@@ -283,6 +283,7 @@ export type ResultadoRestaurarPasta =
 
 export interface TransferenciaAtivaUi {
   bancada_id: string;
+  /** nome do workspace (campo do fio `bancada`, congelado da v0.7.5) */
   bancada: string;
   arquivo_uuid: string;
   caminho_relativo: string;
@@ -330,7 +331,7 @@ export interface Resumo {
   props?: Props;
 }
 
-export interface WorkspaceRemoto {
+export interface BancadaRemota {
   uuid: string;
   chave: string;
   item_id: number | null;
@@ -342,7 +343,7 @@ export interface WorkspaceRemoto {
   arquivado_em: number | null;
 }
 
-export interface EntradaWorkspaceSync {
+export interface EntradaBancadaSync {
   chave: string;
   nome?: string | null;
   usado_em: number;
@@ -402,12 +403,12 @@ async function req<T>(metodo: string, caminho: string, corpo?: unknown, signal?:
 export const api = {
   esquema: () => req<Esquema>("GET", "/esquema"),
 
-  workspaces: () => req<WorkspaceRemoto[]>("GET", "/workspaces"),
-  salvarWorkspace: (entrada: EntradaWorkspaceSync) => req<{ ok: boolean; mudou: boolean }>("PUT", "/workspaces", entrada),
-  sincronizarWorkspaces: (workspaces: EntradaWorkspaceSync[]) =>
-    req<WorkspaceRemoto[]>("POST", "/workspaces/sincronizar", { workspaces }),
-  esquecerWorkspace: (chave: string) =>
-    req<{ ok: boolean; removido: boolean }>("DELETE", `/workspaces/${encodeURIComponent(chave)}`),
+  bancadas: () => req<BancadaRemota[]>("GET", "/v2/bancadas"),
+  salvarBancada: (entrada: EntradaBancadaSync) => req<{ ok: boolean; mudou: boolean }>("PUT", "/v2/bancadas", entrada),
+  sincronizarBancadas: (bancadas: EntradaBancadaSync[]) =>
+    req<BancadaRemota[]>("POST", "/v2/bancadas/sincronizar", { bancadas }),
+  esquecerBancada: (chave: string) =>
+    req<{ ok: boolean; removido: boolean }>("DELETE", `/v2/bancadas/${encodeURIComponent(chave)}`),
 
   criarTipo: (d: { nome: string; icone?: string }) => req<{ id: number }>("POST", "/tipos", d),
   atualizarTipo: (id: number, d: Partial<Pick<Tipo, "nome" | "icone" | "cor" | "ordem">>) => req("PATCH", `/tipos/${id}`, d),
@@ -488,9 +489,9 @@ export const api = {
   criarPasta: (id: number) => req<{ pasta: string }>("POST", `/itens/${id}/pasta`),
   /** Cold storage: o que a pasta do documento tem antes de aposentar (tamanho, arquivos grandes). */
   analisarAposentar: (id: number) => req<AnaliseAposentar>("GET", `/itens/${id}/aposentar`),
-  /** Compacta a pasta em <bancada>/aposentados/ e tira de itens/; `remover` vai para a Lixeira. */
+  /** Compacta a pasta em <workspace>/aposentados/ e tira de itens/; `remover` vai para a Lixeira. */
   aposentar: (id: number, remover: string[]) => req<ResultadoAposentar>("POST", `/itens/${id}/aposentar`, { remover }),
-  /** Descompacta a pasta aposentada de volta (ao reabrir o workspace), reconhecendo 202 quando o .zip está remoto. */
+  /** Descompacta a pasta aposentada de volta (ao reabrir a bancada), reconhecendo 202 quando o .zip está remoto. */
   restaurarPasta: async (id: number): Promise<ResultadoRestaurarPasta> => {
     const r = await fetch(BASE + `/itens/${id}/restaurar-pasta`, { method: "POST" });
     const dados = await r.json().catch(() => ({}));
@@ -538,11 +539,12 @@ export const api = {
   },
   syncHidratar: async (
     caminho_relativo: string,
-    bancada?: string,
+    workspace?: string,
     esperar_ms?: number,
   ): Promise<ResultadoSyncHidratar> => {
+    // o campo do fio continua `bancada` (v0.7.5)
     const corpo: { caminho_relativo: string; bancada?: string; esperar_ms?: number } = { caminho_relativo };
-    if (bancada) corpo.bancada = bancada;
+    if (workspace) corpo.bancada = workspace;
     if (esperar_ms !== undefined) corpo.esperar_ms = esperar_ms;
     const r = await fetch(BASE + "/sync/hidratar", {
       method: "POST",
@@ -562,18 +564,28 @@ export const api = {
   },
   salvarArquivo: (caminho: string, conteudo: string, modificado: string | null) =>
     req<{ ok: boolean; modificado: string | null }>("PUT", "/arquivo", { caminho, conteudo, modificado }),
-  /** Cria (ou opcionalmente sobrescreve) um arquivo de texto na bancada (ex.: novo `.map.json` ou exportação `.canvas`). */
+  /** Cria (ou opcionalmente sobrescreve) um arquivo de texto no workspace (ex.: novo `.map.json` ou exportação `.canvas`). */
   criarArquivo: (caminho: string, conteudo: string, sobrescrever = false) =>
     req<{ ok: boolean; modificado: string | null }>("PUT", "/arquivo", { caminho, conteudo, modificado: null, criar: true, sobrescrever }),
   colarArquivo: (id: number, nome: string, base64: string) => req<{ caminho: string }>("POST", `/itens/${id}/colar`, { nome, base64 }),
   salvarRelatorio: (nome: string, conteudo: string) => req<{ caminho: string }>("POST", "/relatorios", { nome, conteudo }),
 
-  bancadas: () => req<Bancadas>("GET", "/bancadas"),
-  /** inicio: "vazia" (sem tipos) ou "trabalho" (Task, Dívida, Pendência...). Só vale para bancada nova. */
-  criarBancada: (d: { nome: string; caminho: string; ativar?: boolean }) => req<Bancada>("POST", "/bancadas", d),
-  ativarBancada: (caminho: string) => req<Bancada>("POST", "/bancadas/ativar", { caminho }),
-  renomearBancada: (caminho: string, nome: string) => req("PATCH", "/bancadas", { caminho, nome }),
-  removerBancada: (caminho: string) => req("DELETE", "/bancadas", { caminho }),
+  workspaces: () => req<Workspaces>("GET", "/v2/workspaces"),
+  /** inicio: "vazia" (sem tipos) ou "trabalho" (Task, Dívida, Pendência...). Só vale para workspace novo. */
+  /** Sem `caminho`, o núcleo escolhe a pasta livre em `~/atelier/workspaces/` (sem colidir com `bancadas/`). Com `ativar`, o
+   *  núcleo avisa a tela (`workspace_ativo`): quem chama roda o `aposTrocarWorkspace` uma vez só, e o eco é ignorado. */
+  criarWorkspace: (d: { nome: string; caminho?: string; ativar?: boolean }) => {
+    if (d.ativar) marcarTrocaLocal(d.caminho ?? null);
+    return req<Workspace>("POST", "/v2/workspaces", d);
+  },
+  /** Cadastra uma pasta que já existe. */
+  abrirWorkspace: (caminho: string) => req<Workspace>("POST", "/v2/workspaces/abrir", { nome: "", caminho, ativar: false }),
+  ativarWorkspace: (caminho: string) => {
+    marcarTrocaLocal(caminho);
+    return req<Workspace>("POST", "/v2/workspaces/ativar", { caminho });
+  },
+  renomearWorkspace: (caminho: string, nome: string) => req("PATCH", "/v2/workspaces/renomear", { caminho, nome }),
+  removerWorkspace: (caminho: string) => req("DELETE", "/v2/workspaces/esquecer", { caminho }),
 
   configInfo: () => req<{ caminho: string; existe: boolean }>("GET", "/config"),
   preferencias: () => req<Preferencias>("GET", "/preferencias"),
@@ -590,16 +602,16 @@ export const api = {
   apagarVisao: (id: number) => req("DELETE", `/visoes/${id}`),
 
   /** itens que passam no filtro de uma visão (período já resolvido em datas) */
-  /** quanto o workspace do item ocupa no disco (só ele e com os descendentes) */
+  /** quanto a bancada do item ocupa no disco (só ele e com os descendentes) */
   /** renomear (os itens acompanham), cor, histórico ou apagar uma opção de seleção/status */
   mudarOpcao: (prop: number, d: { tipo_id?: number | null; opcao: string; nome?: string; cor?: string; historico?: boolean; apagar?: boolean }) =>
     req("POST", `/propriedades/${prop}/opcao`, d),
   /** placas de vídeo e a memória própria de cada uma (para o ditado na VRAM) */
   placasDeVideo: () => req<{ nome: string; vram_mb: number; dedicada: boolean }[]>("GET", "/sistema/placas"),
   tamanhoDoItem: (id: number) => req<{ proprio: number; com_filhos: number; filhos: number }>("GET", `/itens/${id}/tamanho`),
-  tamanhoDaBancada: () => req<{ bytes: number }>("GET", "/bancadas/tamanho"),
+  tamanhoDoWorkspace: () => req<{ bytes: number }>("GET", "/v2/workspaces/tamanho"),
   /** esquece as medidas guardadas (valem 5 minutos): a próxima é feita na hora */
-  esquecerTamanhos: () => req<{ ok: boolean }>("DELETE", "/bancadas/tamanho"),
+  esquecerTamanhos: () => req<{ ok: boolean }>("DELETE", "/v2/workspaces/tamanho"),
   itensDaVisao: (f: FiltroVisao, periodo: { de: string; ate: string } | null, q?: string) =>
     req<Item[]>("GET", `/itens?${queryFiltro(f, periodo, q)}`),
   linha: (de: string, ate: string, f: FiltroVisao) => req<Evento[]>("GET", `/linha?${queryFiltro(f, { de, ate })}`),
@@ -666,29 +678,29 @@ export const api = {
     reqRedeMutante<ResultadoConfirmarSas>("POST", "/rede/pareamento/confirmar-sas", { sessao_id, aceito }),
   redePareamentoCancelar: () => reqRedeMutante<{ ok: boolean }>("POST", "/rede/pareamento/cancelar"),
   redeEntrar: (d: ReqEntrarRede) => reqRedeMutante<ResultadoEntrarRede>("POST", "/rede/entrar", d),
-  redeResolverConflitoBancada: (d: { bancada_id: string; nome_rede?: string; escolha: EscolhaConflitoBancada }) =>
-    reqRedeMutante<ResultadoResolverConflito>("POST", "/rede/bancadas/resolver-conflito", d),
-  redePublicarBancada: (caminho: string) =>
-    reqRedeMutante<BancadaRedeUi>("POST", "/rede/bancadas/publicar", { caminho }),
-  redeAlterarSincronizacaoBancada: (bancada_id: string, sincronizar: boolean, remover_local?: boolean) =>
+  redeResolverConflitoWorkspace: (d: { bancada_id: string; nome_rede?: string; escolha: EscolhaConflitoWorkspace }) =>
+    reqRedeMutante<ResultadoResolverConflito>("POST", "/v2/rede/workspaces/resolver-conflito", d),
+  redePublicarWorkspace: (caminho: string) =>
+    reqRedeMutante<WorkspaceRedeUi>("POST", "/v2/rede/workspaces/publicar", { caminho }),
+  redeAlterarSincronizacaoWorkspace: (bancada_id: string, sincronizar: boolean, remover_local?: boolean) =>
     reqRedeMutante<EstadoRedeUi>(
       "POST",
-      "/rede/bancadas/sincronizacao",
+      "/v2/rede/workspaces/sincronizacao",
       remover_local !== undefined ? { bancada_id, sincronizar, remover_local } : { bancada_id, sincronizar },
     ),
-  redeOcultarBancada: (bancada_id: string, oculta: boolean) =>
-    reqRedeMutante<EstadoRedeUi>("POST", "/rede/bancadas/ocultar", { bancada_id, oculta }),
+  redeOcultarWorkspace: (bancada_id: string, oculta: boolean) =>
+    reqRedeMutante<EstadoRedeUi>("POST", "/v2/rede/workspaces/ocultar", { bancada_id, oculta }),
   redeRevogarDispositivo: (id: string, motivo?: string) =>
     reqRedeMutante<ResultadoRevogarDispositivo>("POST", `/rede/dispositivos/${encodeURIComponent(id)}/revogar`, motivo !== undefined ? { motivo } : {}),
-  /** Troca as bancadas liberadas a um Companion já pareado (aceita UUID, nome ou caminho; o núcleo devolve os UUIDs). */
-  atualizarBancadasCompanion: (deviceId: string, bancadasAutorizadas: string[]) =>
+  /** Troca os workspaces liberados a um Companion já pareado (aceita UUID, nome ou caminho; o núcleo devolve os UUIDs). */
+  atualizarWorkspacesCompanion: (deviceId: string, workspacesAutorizados: string[]) =>
     reqRedeMutante<{ ok: boolean; bancadas_autorizadas: string[] }>(
       "POST",
-      `/rede/dispositivos/${encodeURIComponent(deviceId)}/bancadas`,
-      { bancadas_autorizadas: bancadasAutorizadas },
+      `/v2/rede/dispositivos/${encodeURIComponent(deviceId)}/workspaces`,
+      { bancadas_autorizadas: workspacesAutorizados },
     ),
   /**
-   * Restringe (ou libera) um Companion a somente leitura. Por padrão o celular de uma bancada autorizada escreve e aprova
+   * Restringe (ou libera) um Companion a somente leitura. Por padrão o celular de um workspace autorizado escreve e aprova
    * permissões; com `somenteLeitura` ele só lê. Local deste PC (não sincroniza); exige admin local.
    */
   definirCompanionSomenteLeitura: (deviceId: string, somenteLeitura: boolean) =>
@@ -920,15 +932,15 @@ export interface HookAgente {
   aviso?: string;
 }
 
-export interface Bancada {
+export interface Workspace {
   nome: string;
   caminho: string;
 }
 
-export interface Bancadas {
-  ativa: Bancada | null;
-  bancadas: Bancada[];
-  /** pasta padrão onde nascem bancadas novas (~/atelier/bancadas) */
+export interface Workspaces {
+  ativa: Workspace | null;
+  workspaces: Workspace[];
+  /** pasta padrão onde nascem workspaces novos (~/atelier/workspaces) */
   sugestao: string;
   pasta_atelier: string;
   separador: string;
@@ -940,7 +952,7 @@ export interface Preferencias {
   idioma: string;
   /** tamanho da letra em % */
   zoom: number;
-  /** o painel com que nasce o workspace novo: o modelo em JSON (src/painelPadrao.ts); "" = sem padrão */
+  /** o painel com que nasce a bancada nova: o modelo em JSON (src/painelPadrao.ts); "" = sem padrão */
   painel_padrao: string;
   /** o agente com que nasce a conversa nova (o id de `AGENTES` em conversa/agentes.tsx) */
   conversa_agente: string;
@@ -973,7 +985,7 @@ export type EstadoRede = "desligada" | "ativa" | "pausada";
 export type PapelDispositivo = "par" | "librarian" | "companion";
 export type EstadoDispositivo = "ativo" | "revogado" | "aposentado" | "suspenso";
 export type EstadoWorker = "desligado" | "disponivel" | "drenando" | "pausado";
-export type EscolhaConflitoBancada = "pasta_separada" | "arquivar_local";
+export type EscolhaConflitoWorkspace = "pasta_separada" | "arquivar_local";
 
 export interface ConfigRede {
   estado: EstadoRede;
@@ -1036,7 +1048,7 @@ export interface PareamentoEstadoUi {
   sas_cliente_pendente: SasClientePendenteUi | null;
 }
 
-export interface ConflitoBancadaUi {
+export interface ConflitoWorkspaceUi {
   bancada_id: string;
   nome_rede: string;
   nome_local: string;
@@ -1117,7 +1129,7 @@ export interface HandoffResolvidoUi {
   conversa_id: number | null;
 }
 
-export interface BancadaRedeUi {
+export interface WorkspaceRedeUi {
   bancada_id: string;
   nome: string;
   na_rede: boolean;
@@ -1150,7 +1162,7 @@ export interface EstadoRedeUi {
   dispositivos: DispositivoRedeUi[];
   pareamento: PareamentoEstadoUi;
   pendencias_sync: number;
-  conflitos_bancada: ConflitoBancadaUi[];
+  conflitos_bancada: ConflitoWorkspaceUi[];
   p1_em_dia: boolean;
   conflitos_texto: number;
   conflitos_arquivo: number;
@@ -1161,7 +1173,7 @@ export interface EstadoRedeUi {
   taxa_down_bps: number;
   taxa_up_bps: number;
   transferencias_ativas: TransferenciaAtivaUi[];
-  bancadas_rede: BancadaRedeUi[];
+  bancadas_rede: WorkspaceRedeUi[];
   /** `false` quando a rede está "ativa" na config mas listeners/descoberta ainda não subiram. */
   runtime_ativo?: boolean;
   erro_runtime?: string | null;
@@ -1240,17 +1252,18 @@ export interface ReqEntrarRede {
 
 export type ResultadoEntrarRede =
   | { status: "aguardando_sas"; sessao_id: string; sas: string; papel: PapelDispositivo }
-  | { status: "concluido"; dono_id: string; nick: string; tag: string; device_id: string; conflitos_bancada: ConflitoBancadaUi[]; aviso?: string | null };
+  | { status: "concluido"; dono_id: string; nick: string; tag: string; device_id: string; conflitos_bancada: ConflitoWorkspaceUi[]; aviso?: string | null };
 
 export interface ResultadoResolverConflito {
   bancada_id: string;
-  escolha: EscolhaConflitoBancada | string;
+  escolha: EscolhaConflitoWorkspace | string;
   nome_bancada: string;
   caminho_rede: string;
   caminho_arquivado: string | null;
 }
 
 export interface SegredosParaTrocarUi {
+  /** nome do workspace (campo do fio `bancada`, congelado da v0.7.5) */
   bancada: string;
   bancada_id: string | null;
   nomes: string[];
@@ -1289,7 +1302,7 @@ export interface EventoRedeTela {
   motivo?: string;
   bancada_id?: string;
   escolha?: string;
-  conflitos_bancada?: ConflitoBancadaUi[];
+  conflitos_bancada?: ConflitoWorkspaceUi[];
   revogados_em_cascata?: string[];
   controle_remoto_bloqueado?: boolean;
   p1_em_dia?: boolean;
@@ -1340,7 +1353,7 @@ export function corAleatoria(): Cor {
   return CORES[1 + Math.floor(Math.random() * (CORES.length - 1))];
 }
 
-/** Um segredo do cofre da bancada, sem o valor. */
+/** Um segredo do cofre do workspace, sem o valor. */
 export interface Segredo {
   id: number;
   uuid: string;

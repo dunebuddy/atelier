@@ -83,11 +83,11 @@ pub struct EstadoRedeChatSnapshot {
     pub rede_ativa: bool,
     pub controle_remoto_bloqueado: bool,
     /// `bancada_id` ou caminho
-    pub bancadas_privadas: HashSet<String>,
+    pub workspaces_privados: HashSet<String>,
     /// `device_id` -> (nome, controle remoto bloqueado)
     pub pares_online: HashMap<String, (String, bool)>,
     /// `bancada_id` -> nome
-    pub nomes_bancadas: HashMap<String, String>,
+    pub nomes_workspaces: HashMap<String, String>,
 }
 
 type ProvedorRede = Arc<dyn Fn() -> EstadoRedeChatSnapshot + Send + Sync>;
@@ -110,7 +110,7 @@ pub struct PedidoChamadoRemoto {
     pub mensagem_uuid: String,
     pub chamado_uuid: String,
     pub agente_uuid: String,
-    pub bancada_id: String,
+    pub workspace_id: String,
     pub conversa_uuid: String,
     pub executor_device_id: String,
     pub licenca: LicencaRemota,
@@ -127,8 +127,8 @@ pub fn registrar_despachante_chamado_remoto(cb: impl Fn(PedidoChamadoRemoto) -> 
 
 /// O Bastão da conversa, lido da bancada sem abrir nada de novo: `(dono, geração)`. None: a bancada não está aqui, e o
 /// que roda nela roda aqui como sempre rodou.
-pub(super) fn dono_do_bastao(bancada: &str, conversa: i64) -> Option<(String, i64)> {
-    let arq = crate::bancada::banco_da(bancada);
+pub(super) fn dono_do_bastao(workspace: &str, conversa: i64) -> Option<(String, i64)> {
+    let arq = crate::workspace::banco_da(workspace);
     if !arq.exists() {
         return None;
     }
@@ -143,22 +143,22 @@ pub(super) fn bastao_e_daqui(dono: &str, local: &str) -> bool {
 }
 
 /// A bancada fica só nesta máquina: a rede a listou como privada, ou a configuração dela diz `rede_somente_local`.
-fn bancada_privada(c: &Connection, snap: &EstadoRedeChatSnapshot, a: &Agente) -> bool {
+fn workspace_privado(c: &Connection, snap: &EstadoRedeChatSnapshot, a: &Agente) -> bool {
     if !snap.rede_ativa {
         return false;
     }
     let id: String = c.query_row("SELECT bancada_id FROM agentes WHERE id = ?", [a.id], |r| r.get(0)).unwrap_or_default();
-    bancada_privada_por(snap, &a.bancada, &id)
+    workspace_privado_por(snap, &a.workspace, &id)
 }
 
 /// Como [`bancada_privada`], pelo caminho e pelo `bancada_id` (vazio, se ainda não tem).
-pub(super) fn bancada_privada_por(snap: &EstadoRedeChatSnapshot, caminho: &str, bancada_id: &str) -> bool {
+pub(super) fn workspace_privado_por(snap: &EstadoRedeChatSnapshot, caminho: &str, workspace_id: &str) -> bool {
     snap.rede_ativa
-        && ((!bancada_id.is_empty() && snap.bancadas_privadas.contains(bancada_id)) || snap.bancadas_privadas.contains(caminho) || somente_local_na_bancada(caminho))
+        && ((!workspace_id.is_empty() && snap.workspaces_privados.contains(workspace_id)) || snap.workspaces_privados.contains(caminho) || somente_local_no_workspace(caminho))
 }
 
-fn somente_local_na_bancada(caminho: &str) -> bool {
-    let arq = crate::bancada::banco_da(caminho);
+fn somente_local_no_workspace(caminho: &str) -> bool {
+    let arq = crate::workspace::banco_da(caminho);
     if !arq.exists() {
         return false;
     }
@@ -166,7 +166,7 @@ fn somente_local_na_bancada(caminho: &str) -> bool {
     c.query_row("SELECT valor FROM sync_meta WHERE chave = 'rede_somente_local'", [], |r| r.get::<_, String>(0)).optional().ok().flatten().is_some_and(|v| v.trim() == "1")
 }
 
-const PRIVADA: &str = "Esta conversa pertence a uma bancada privada/não publicada na rede.";
+const PRIVADA: &str = "Esta conversa pertence a um workspace privado/não publicado na rede.";
 
 /// Um canal só de agentes de bancadas privadas nunca sai da máquina: `privado_local`. Vazio, o geral e os outros não são.
 pub(super) fn canal_privado_local(c: &Connection, k: &Canal) -> bool {
@@ -180,7 +180,7 @@ pub(super) fn canal_privado_com(c: &Connection, k: &Canal, snap: &EstadoRedeChat
     }
     // quem já passou pelo canal conta, mesmo que tenha saído ou que a conversa tenha sido apagada: senão tirar o último agente
     // privado (ou apagar a conversa dele) tornaria público, de volta no tempo, o que foi dito ali
-    banco::membros_historicos(c, k.id).is_ok_and(|m| !m.is_empty() && m.iter().all(|a| bancada_privada(c, snap, a)))
+    banco::membros_historicos(c, k.id).is_ok_and(|m| !m.is_empty() && m.iter().all(|a| workspace_privado(c, snap, a)))
 }
 
 /// Quem vai ser chamado ou convidado (`alvos`) pode entrar neste canal? Com a rede ativa, um agente de bancada privada só fala
@@ -192,7 +192,7 @@ pub(super) fn conferir_publicavel(c: &Connection, canal: Option<&Canal>, existen
         return Ok(());
     }
     let geral = canal.is_some_and(|k| k.especie == "geral");
-    let privada = |a: &Agente| bancada_privada(c, &snap, a);
+    let privada = |a: &Agente| workspace_privado(c, &snap, a);
     let (privados, publicos): (Vec<&Agente>, Vec<&Agente>) = alvos.iter().partition(|a| privada(a));
     if !privados.is_empty() && (geral || !publicos.is_empty() || !existentes.iter().all(privada)) {
         return Err(Erro::Invalido(PRIVADA.into()));
@@ -277,11 +277,11 @@ pub const CALADO: &str = "[nada a dizer]";
 // ---------- o que o Paulo faz ----------
 
 /// O agente deste endereço, se ainda dá para chamar: o endereço é de uma conversa só, e nunca passa a outra.
-pub fn chamavel(c: &Connection, bancada: &str, endereco: &str) -> Res<Agente> {
+pub fn chamavel(c: &Connection, workspace: &str, endereco: &str) -> Res<Agente> {
     let mut a = resolver(c, endereco)?;
     if a.is_none() {
         // uma conversa que ninguém listou ainda
-        tela::conhecer_todas(c, bancada)?;
+        tela::conhecer_todas(c, workspace)?;
         a = resolver(c, endereco)?;
     }
     let a = a.ok_or_else(|| Erro::Invalido(format!("{endereco} não existe")))?;
@@ -290,7 +290,7 @@ pub fn chamavel(c: &Connection, bancada: &str, endereco: &str) -> Res<Agente> {
         return Ok(a);
     }
     let apagada = || Erro::Invalido(format!("A conversa de {endereco} (\"{}\") foi apagada.", a.nome));
-    let l = conversas::ler(&tela::da_pasta(&a.bancada)?, a.conversa.ok_or_else(apagada)?).map_err(|e| if matches!(e, Erro::NaoEncontrado(_)) { apagada() } else { e })?;
+    let l = conversas::ler(&tela::da_pasta(&a.workspace)?, a.conversa.ok_or_else(apagada)?).map_err(|e| if matches!(e, Erro::NaoEncontrado(_)) { apagada() } else { e })?;
     // a pasta da bancada é outra, e o número também voltou
     if l.criada_em != a.nascida {
         return Err(apagada());
@@ -298,7 +298,7 @@ pub fn chamavel(c: &Connection, bancada: &str, endereco: &str) -> Res<Agente> {
     if l.arquivada {
         return Err(Erro::Invalido(format!("\"{}\" está arquivada. Tire do arquivo para chamar.", banco::titulo(&l))));
     }
-    banco::registrar(c, &a.bancada, &l)
+    banco::registrar(c, &a.workspace, &l)
 }
 
 /// O agente deste endereço. Um endereço que serve a mais de um agente de máquinas diferentes não escolhe nenhum.
@@ -316,10 +316,10 @@ pub(super) fn e_de_outro_computador(c: &Connection, a: &Agente) -> Res<bool> {
     Ok(c.query_row("SELECT apagado_hlc = '' AND device_id <> '' AND device_id <> ? FROM agentes WHERE id = ?", params![local, a.id], |r| r.get(0))?)
 }
 
-fn do_canal(c: &Connection, bancada: &str, k: &Canal, endereco: &str) -> Res<Agente> {
+fn do_canal(c: &Connection, workspace: &str, k: &Canal, endereco: &str) -> Res<Agente> {
     let dentro = banco::membros(c, k.id)?.iter().any(|a| a.endereco == endereco);
-    let a = chamavel(c, bancada, endereco)?;
-    if !dentro && (k.especie != "geral" || a.bancada != bancada) {
+    let a = chamavel(c, workspace, endereco)?;
+    if !dentro && (k.especie != "geral" || a.workspace != workspace) {
         return Err(Erro::Invalido(format!("{endereco} não está neste canal")));
     }
     Ok(a)
@@ -335,16 +335,16 @@ fn citados(l: &[Agente]) -> String {
 }
 
 /// Põe no canal quem ainda não está. Um canal é de uma bancada só enquanto os agentes não falam entre bancadas.
-fn por_no_canal(c: &Connection, bancada: &str, canal: i64, enderecos: &[String]) -> Res<Vec<Agente>> {
+fn por_no_canal(c: &Connection, workspace: &str, canal: i64, enderecos: &[String]) -> Res<Vec<Agente>> {
     let dentro = banco::membros(c, canal)?;
-    if dentro.iter().any(|a| a.bancada != bancada) {
-        return Err(Erro::Invalido("este canal é de outra bancada".into()));
+    if dentro.iter().any(|a| a.workspace != workspace) {
+        return Err(Erro::Invalido("este canal é de outro workspace".into()));
     }
     let mut novos: Vec<Agente> = vec![];
     for e in enderecos {
-        let a = chamavel(c, bancada, e)?;
-        if a.bancada != bancada {
-            return Err(Erro::Invalido(format!("{e} não é desta bancada")));
+        let a = chamavel(c, workspace, e)?;
+        if a.workspace != workspace {
+            return Err(Erro::Invalido(format!("{e} não é deste workspace")));
         }
         if !dentro.iter().chain(&novos).any(|x| x.id == a.id) {
             novos.push(a);
@@ -359,18 +359,18 @@ fn por_no_canal(c: &Connection, bancada: &str, canal: i64, enderecos: &[String])
 }
 
 /// O papel da conversa no chat; vazio, tira.
-pub fn papel(bancada: &str, l: &conversas::Linha, papel: &str) -> Res<()> {
+pub fn papel(workspace: &str, l: &conversas::Linha, papel: &str) -> Res<()> {
     if l.pai_id.is_some() {
         return Err(Erro::Invalido("uma tarefa do orquestrador não tem papel no Swarm".into()));
     }
-    let conn = conexao(bancada)?;
+    let conn = conexao(workspace)?;
     let fora = |n: i64| conversas::ler(&conn, n).map_or(true, |l| l.arquivada);
-    banco::com(|c| banco::definir_papel(c, &banco::registrar(c, bancada, l)?, papel, fora))?;
-    tela::agente_mudou(bancada, l.id);
+    banco::com(|c| banco::definir_papel(c, &banco::registrar(c, workspace, l)?, papel, fora))?;
+    tela::agente_mudou(workspace, l.id);
     Ok(())
 }
 
-pub fn criar(bancada: &str, nome: &str, assunto: &str, enderecos: &[String]) -> Res<i64> {
+pub fn criar(workspace: &str, nome: &str, assunto: &str, enderecos: &[String]) -> Res<i64> {
     let nome = nome.trim();
     if nome.is_empty() {
         return Err(Erro::Invalido("o canal precisa de nome".into()));
@@ -378,7 +378,7 @@ pub fn criar(bancada: &str, nome: &str, assunto: &str, enderecos: &[String]) -> 
     let id = banco::com(|c| {
         c.execute("INSERT INTO canais (especie, nome, assunto, criado_em) VALUES ('canal', ?, ?, ?)", params![nome, assunto.trim(), db::agora()])?;
         let id = c.last_insert_rowid();
-        let novos = por_no_canal(c, bancada, id, enderecos)?;
+        let novos = por_no_canal(c, workspace, id, enderecos)?;
         let convidou = if novos.is_empty() { String::new() } else { format!(" e convidou {}", citados(&novos)) };
         banco::dizer(c, id, "aviso", None, &format!("Você criou o canal{convidou}"))?;
         Ok(id)
@@ -387,12 +387,12 @@ pub fn criar(bancada: &str, nome: &str, assunto: &str, enderecos: &[String]) -> 
     Ok(id)
 }
 
-pub fn convidar(bancada: &str, canal: i64, enderecos: &[String]) -> Res<()> {
+pub fn convidar(workspace: &str, canal: i64, enderecos: &[String]) -> Res<()> {
     banco::com(|c| {
         if banco::aberto(c, canal)?.especie != "canal" {
             return Err(Erro::Invalido("só dá para convidar para um canal".into()));
         }
-        let novos = por_no_canal(c, bancada, canal, enderecos)?;
+        let novos = por_no_canal(c, workspace, canal, enderecos)?;
         if !novos.is_empty() {
             banco::dizer(c, canal, "aviso", None, &format!("Você convidou {}", citados(&novos)))?;
         }
@@ -468,7 +468,7 @@ fn desistir(c: &Connection, canal: i64, so: Option<i64>) -> Res<bool> {
 fn interromper(canal: i64, quem: Vec<Agente>) {
     tela::canal_mudou(canal);
     for a in quem {
-        if let Some(v) = a.conversa.and_then(|n| viva_se_houver(&a.bancada, n)) {
+        if let Some(v) = a.conversa.and_then(|n| viva_se_houver(&a.workspace, n)) {
             let _ = v.cmd.send(Cmd::Chat(Pedido::Parar { canal }));
         }
     }
@@ -484,10 +484,10 @@ pub fn chamar(l: &[Agente]) {
     let local = banco::com_sem_sync(|c| Ok(sync::device_local(c)?.device_id)).unwrap_or_default();
     for a in l {
         let Some(n) = a.conversa else { continue };
-        if dono_do_bastao(&a.bancada, n).is_some_and(|(dono, _)| !bastao_e_daqui(&dono, &local)) {
+        if dono_do_bastao(&a.workspace, n).is_some_and(|(dono, _)| !bastao_e_daqui(&dono, &local)) {
             continue;
         }
-        if let Ok(v) = obter(&a.bancada, n) {
+        if let Ok(v) = obter(&a.workspace, n) {
             let _ = v.cmd.send(Cmd::Chat(Pedido::Chamado));
         }
     }
@@ -510,7 +510,7 @@ pub fn cutucar(canais: &[i64], fila: bool) {
 /// O Paulo fala no canal. `para`: quem a tela disse que ia acordar; vazio, ninguém. `todos`: escreveu @todos, e quem não foi
 /// citado pelo nome só acorda se está conectado. `responde`: o pedido de ajuda que a opção clicada responde; escrita, a fala
 /// responde a todos os abertos. Quem pediu acorda com ela.
-pub fn falar(bancada: &str, canal: i64, texto: &str, para: &[String], todos: bool, responde: Option<i64>) -> Res<i64> {
+pub fn falar(workspace: &str, canal: i64, texto: &str, para: &[String], todos: bool, responde: Option<i64>) -> Res<i64> {
     let texto = texto.trim();
     if texto.is_empty() {
         return Err(Erro::Invalido("mensagem vazia".into()));
@@ -530,13 +530,13 @@ pub fn falar(bancada: &str, canal: i64, texto: &str, para: &[String], todos: boo
         for (ajuda, autor) in &ajudas {
             c.execute("UPDATE mensagens SET resposta = ? WHERE id = ?", [id, *ajuda])?;
             // arquivado no meio, não acorda; a resposta fica no canal
-            if let Ok(a) = chamavel(c, bancada, &banco::agente(c, *autor)?.endereco) {
+            if let Ok(a) = chamavel(c, workspace, &banco::agente(c, *autor)?.endereco) {
                 chamados.push(a);
             }
         }
         let citados = banco::enderecos(texto);
         for e in para {
-            let a = do_canal(c, bancada, &k, e)?;
+            let a = do_canal(c, workspace, &k, e)?;
             if !todos || citados.iter().any(|x| x.0 == e) || tela::conectado(&a) || executor_remoto_online(c, &a, &rede) {
                 chamados.push(a);
             }
@@ -567,7 +567,7 @@ pub fn falar(bancada: &str, canal: i64, texto: &str, para: &[String], todos: boo
 /// - grava a mensagem com autoria remota estruturada (`Autor::humano_companion_remoto`) e o chamado com
 ///   `origem_remota = 1`, `autorizado_rpc = 1`, `licenca = 'pede'` e `licenca_teto = 'pede'` (nunca `None`/`yolo`).
 pub fn responder_ajuda_companion(
-    bancada: &str,
+    workspace: &str,
     canal: i64,
     texto: &str,
     mandatario_local_device_id: &str,
@@ -603,7 +603,7 @@ pub fn responder_ajuda_companion(
                     "companion não pode acordar agente sem conversa local neste dispositivo".into(),
                 ));
             };
-            let conn_b = tela::da_pasta(&a_raw.bancada)?;
+            let conn_b = tela::da_pasta(&a_raw.workspace)?;
             let linha = conversas::ler(&conn_b, conv_id).map_err(|_| {
                 Erro::Invalido(format!("A conversa de {} foi apagada.", a_raw.endereco))
             })?;
@@ -646,7 +646,7 @@ pub fn responder_ajuda_companion(
                     "yolo_proibido: companion não pode acordar conversa em modo YOLO".into(),
                 ));
             }
-            let a = chamavel(c, bancada, &a_raw.endereco)?;
+            let a = chamavel(c, workspace, &a_raw.endereco)?;
             chamados.push((a, linha.mandatario_geracao));
         }
         chamados.sort_by_key(|(a, _)| a.id);
@@ -680,12 +680,12 @@ pub fn responder_ajuda_companion(
 }
 
 /// O app fechou antes da resposta, e o Paulo chama de novo. `aviso`: a mensagem do canal que conta isso.
-pub fn de_novo(bancada: &str, canal: i64, aviso: i64) -> Res<()> {
+pub fn de_novo(workspace: &str, canal: i64, aviso: i64) -> Res<()> {
     let (a, avisos) = banco::com(|c| {
         banco::aberto(c, canal)?;
         let autor: Option<i64> = c.query_row("SELECT autor FROM mensagens WHERE id = ? AND canal = ?", [aviso, canal], |r| r.get(0)).optional()?.flatten();
         let autor = match autor { Some(a) if banco::da_para_repetir(c, aviso)? => a, _ => return Err(Erro::Invalido("este chamado já foi refeito".into())) };
-        let a = chamavel(c, bancada, &banco::agente(c, autor)?.endereco)?;
+        let a = chamavel(c, workspace, &banco::agente(c, autor)?.endereco)?;
         let avisos: Vec<i64> = c.prepare("SELECT id FROM mensagens WHERE canal = ? AND autor = ? AND especie = 'aviso'")?.query_map([canal, a.id], |r| r.get(0))?.collect::<Result<_, _>>()?;
         let avisos = avisos.into_iter().filter(|m| banco::da_para_repetir(c, *m).unwrap_or(false)).collect::<Vec<_>>();
         let reabertos = banco::repetir(c, canal, a.id)?;
@@ -699,9 +699,9 @@ pub fn de_novo(bancada: &str, canal: i64, aviso: i64) -> Res<()> {
 }
 
 /// A conversa foi arquivada: sai do chat, e o que ela ainda ia responder não vem mais.
-pub fn conversa_arquivada(bancada: &str, conversa: i64) {
+pub fn conversa_arquivada(workspace: &str, conversa: i64) {
     let r = banco::com(|c| {
-        let Some(a) = banco::da_conversa(c, bancada, conversa)? else { return Ok(None) };
+        let Some(a) = banco::da_conversa(c, workspace, conversa)? else { return Ok(None) };
         Ok(Some((banco::fechar(c, &format!("h.agente = {}", a.id), "parado", "Você arquivou a conversa antes da resposta de")?, a)))
     });
     match r {
@@ -715,9 +715,9 @@ pub fn conversa_arquivada(bancada: &str, conversa: i64) {
 }
 
 /// A conversa foi apagada. O número dela pode voltar em outra; o endereço, não.
-pub fn conversa_apagada(bancada: &str, conversa: i64) {
+pub fn conversa_apagada(workspace: &str, conversa: i64) {
     let r = banco::com(|c| {
-        let Some(a) = banco::da_conversa(c, bancada, conversa)? else { return Ok(None) };
+        let Some(a) = banco::da_conversa(c, workspace, conversa)? else { return Ok(None) };
         let canais = banco::soltar(c, &a)?;
         Ok(Some((banco::agente(c, a.id)?, canais)))
     });
@@ -734,9 +734,9 @@ pub fn conversa_apagada(bancada: &str, conversa: i64) {
 
 /// A conversa tem o que fazer ou o que esperar no chat: um chamado para ela sem fim, ou um que ela fez e ainda não leu a
 /// resposta. Sem conseguir ler, vale que sim.
-pub fn pendente(bancada: &str, conversa: i64) -> bool {
+pub fn pendente(workspace: &str, conversa: i64) -> bool {
     banco::com(|c| {
-        let Some(a) = banco::da_conversa(c, bancada, conversa)? else { return Ok(false) };
+        let Some(a) = banco::da_conversa(c, workspace, conversa)? else { return Ok(false) };
         Ok(c.query_row(
             "SELECT EXISTS (SELECT 1 FROM chamados h JOIN mensagens m ON m.id = h.mensagem \
              WHERE (h.agente = ?1 AND h.estado IN ('fila', 'lendo', 'esperando')) OR (m.autor = ?1 AND h.lida_em IS NULL))",
@@ -862,7 +862,7 @@ impl Ator {
         let (nascida, sessao) = self.q(|q| (q.linha.criada_em.clone(), q.linha.sessao.clone()));
         // abrir com menos permissão fecha o agente, e com ele o que deixou rodando: o chamado espera aquilo acabar
         let so_yolo = self.yolo_vivo && self.em_segundo_plano();
-        let entrega = match banco::com(|c| texto::proxima(c, &self.bancada, self.id, &nascida, sessao.as_deref(), pergunta, so_yolo)) {
+        let entrega = match banco::com(|c| texto::proxima(c, &self.workspace, self.id, &nascida, sessao.as_deref(), pergunta, so_yolo)) {
             Ok(Some(e)) => e,
             Ok(None) => {
                 self.chat.procurar = so_yolo;
@@ -896,7 +896,7 @@ impl Ator {
         let agora = (tela::situacao(&self.viva), permissoes, titulo, agente);
         if agora != self.chat.contado {
             self.chat.contado = agora;
-            tela::agente_mudou(&self.bancada, self.id);
+            tela::agente_mudou(&self.workspace, self.id);
             if let Some(a) = &self.chat.atual {
                 canais_mudaram(&a.entrega);
             }
@@ -956,8 +956,8 @@ impl Ator {
         }
         let linha = self.q(|q| q.linha.clone());
         let r = match nome {
-            "chat" => super::falar::quem_esta(&self.bancada, &linha, a),
-            _ => super::falar::falar(&self.bancada, &linha, self.em_chamado(), self.responde_em(), self.licenca(), self.turno_remoto(), &self.q(|q| ouviu(&q.eventos)), a),
+            "chat" => super::falar::quem_esta(&self.workspace, &linha, a),
+            _ => super::falar::falar(&self.workspace, &linha, self.em_chamado(), self.responde_em(), self.licenca(), self.turno_remoto(), &self.q(|q| ouviu(&q.eventos)), a),
         };
         r.map(Value::String).map_err(|e| e.to_string())
     }
@@ -999,7 +999,7 @@ impl Ator {
         if motivo == "cancelled" && !furou {
             let _ = banco::com(|c| Ok(c.execute(
                 "UPDATE chamados SET lida_em = ? WHERE lida_em IS NULL AND mensagem IN (SELECT m.id FROM mensagens m JOIN agentes a ON a.id = m.autor WHERE a.bancada = ? AND a.conversa = ?)",
-                params![db::agora(), self.bancada, self.id],
+                params![db::agora(), self.workspace, self.id],
             )?));
         }
         let Some(a) = self.chat.atual.take() else {
@@ -1013,7 +1013,7 @@ impl Ator {
         let licenca = a.entrega.licenca.map_or(self.licenca(), |l| l.min(self.licenca()));
         let sessao = self.q(|q| q.linha.sessao.clone());
         let chute = match (&fim, a.entrega.destino) {
-            (Fim::Respondeu(t), Some(d)) => citados_no_chute(&self.bancada, a.entrega.agente, d, t, &self.q(|q| ouviu(&q.eventos))),
+            (Fim::Respondeu(t), Some(d)) => citados_no_chute(&self.workspace, a.entrega.agente, d, t, &self.q(|q| ouviu(&q.eventos))),
             _ => Ok(vec![]),
         };
         let valia = match chute.and_then(|chute| banco::com(|c| entregar(c, &a.entrega, &fim, &chute, licenca, sessao.as_deref()))) {
@@ -1153,14 +1153,14 @@ fn entregar(c: &Connection, e: &texto::Entrega, fim: &Fim, chute: &[i64], licenc
 }
 
 /// Os que a resposta cita sem que ninguém tenha dito ao agente qual é, havendo outro de mesmo nome: a mesma regra de `falar`.
-fn citados_no_chute(bancada: &str, agente: i64, canal: i64, texto: &str, ouviu: &Ouviu) -> Res<Vec<i64>> {
+fn citados_no_chute(workspace: &str, agente: i64, canal: i64, texto: &str, ouviu: &Ouviu) -> Res<Vec<i64>> {
     let (eu, citados) = banco::com(|c| {
         let citados = banco::enderecos(texto).into_iter().filter_map(|(e, _)| banco::do_endereco(c, e).transpose()).collect::<Res<Vec<_>>>()?;
         Ok((banco::agente(c, agente)?, citados))
     })?;
     let mut l = vec![];
     for a in citados {
-        if !super::falar::no_chute(bancada, &eu, Some(canal), ouviu, &a)?.is_empty() {
+        if !super::falar::no_chute(workspace, &eu, Some(canal), ouviu, &a)?.is_empty() {
             l.push(a.id);
         }
     }
@@ -1181,10 +1181,10 @@ fn citados_na_resposta(c: &Connection, e: &texto::Entrega, canal: i64, mensagem:
     let herda = heranca_do_turno(c, e, licenca)?;
     let (mut l, mut em_duvida): (Vec<Agente>, Vec<Agente>) = Default::default();
     for (endereco, _) in banco::enderecos(texto) {
-        if endereco == eu.endereco || !membros.iter().any(|a| a.endereco == endereco && a.bancada == eu.bancada) || l.iter().chain(&em_duvida).any(|a| a.endereco == endereco) {
+        if endereco == eu.endereco || !membros.iter().any(|a| a.endereco == endereco && a.workspace == eu.workspace) || l.iter().chain(&em_duvida).any(|a| a.endereco == endereco) {
             continue;
         }
-        let Ok(a) = chamavel(c, &eu.bancada, endereco) else { continue };
+        let Ok(a) = chamavel(c, &eu.workspace, endereco) else { continue };
         if esperam.contains(&a.id) {
             continue;
         }
@@ -1220,7 +1220,7 @@ pub fn chamado_de_agente(c: &Connection, mensagem: i64, agente: i64, devolve: Op
 /// diretório diz ser o dono dele. Sem nada disso, aqui.
 fn executor_do(c: &Connection, a: &Agente, local: &str) -> Res<(String, i64)> {
     if let Some(n) = a.conversa {
-        return Ok(match dono_do_bastao(&a.bancada, n) {
+        return Ok(match dono_do_bastao(&a.workspace, n) {
             Some((dono, geracao)) if !dono.trim().is_empty() => (dono, geracao),
             Some((_, geracao)) => (local.into(), geracao),
             None => (local.into(), 0),
@@ -1307,12 +1307,12 @@ fn despachar_pendentes() {
                     r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, String>(6)?, r.get::<_, String>(7)?)),
             ).optional()?;
             // a transação que o criou pode ter voltado atrás
-            let Some((chamado_uuid, teto, executor, mensagem_uuid, canal_uuid, agente_uuid, bancada_id, conversa_uuid)) = linha else { continue };
+            let Some((chamado_uuid, teto, executor, mensagem_uuid, canal_uuid, agente_uuid, workspace_id, conversa_uuid)) = linha else { continue };
             let Some(licenca) = LicencaRemota::parse(&teto) else { continue };
             if chamado_uuid.is_empty() || snap.pares_online.get(&executor).is_none_or(|(_, bloqueado)| *bloqueado) {
                 continue;
             }
-            l.push(PedidoChamadoRemoto { canal_uuid, mensagem_uuid, chamado_uuid, agente_uuid, bancada_id, conversa_uuid, executor_device_id: executor, licenca });
+            l.push(PedidoChamadoRemoto { canal_uuid, mensagem_uuid, chamado_uuid, agente_uuid, workspace_id, conversa_uuid, executor_device_id: executor, licenca });
         }
         Ok(l)
     });
@@ -1333,7 +1333,7 @@ fn despachar_pendentes() {
 fn conferir_conversa_daqui(c: &Connection, a: &Agente, agente_uuid: &str) -> Res<()> {
     let fora = || Erro::Invalido(format!("o agente {agente_uuid} não roda neste computador"));
     let n = a.conversa.ok_or_else(fora)?;
-    let l = conversas::ler(&tela::da_pasta(&a.bancada)?, n).map_err(|_| fora())?;
+    let l = conversas::ler(&tela::da_pasta(&a.workspace)?, n).map_err(|_| fora())?;
     let conversa_uuid: String = c.query_row("SELECT conversa_uuid FROM agentes WHERE id = ?", [a.id], |r| r.get(0))?;
     if l.criada_em != a.nascida || l.arquivada || (!conversa_uuid.is_empty() && !l.uuid.is_empty() && conversa_uuid != l.uuid) {
         return Err(fora());
@@ -1384,14 +1384,14 @@ pub fn executar_chamado_remoto_autorizado(
 /// O Bastão de uma conversa passou a outro computador (`Assumir aqui`). O que ainda esperava na fila vai com ele. `foi_offline`:
 /// o dono anterior sumiu, então o que ele estava lendo (de geração anterior) volta para a fila, uma tentativa a mais. Devolve
 /// quantos chamados mudaram; se o novo dono é este computador e há chamado para ele, o agente acorda.
-pub fn assumiu_bastao_conversa(bancada_id: &str, conversa_uuid: &str, novo_device_id: &str, nova_geracao: u64, foi_offline: bool) -> Res<usize> {
+pub fn assumiu_bastao_conversa(workspace_id: &str, conversa_uuid: &str, novo_device_id: &str, nova_geracao: u64, foi_offline: bool) -> Res<usize> {
     let (n, acordar) = banco::com(|c| {
         let local = sync::device_local(c)?.device_id;
         let novo = if novo_device_id.trim().is_empty() { local.clone() } else { novo_device_id.trim().to_string() };
         let uuid = sync::agente_uuid_deterministico(conversa_uuid);
         let Some(agente) = c.query_row(
             "SELECT id FROM agentes WHERE uuid = ?1 OR (bancada_id = ?2 AND conversa_uuid = ?3 AND ?2 <> '' AND ?3 <> '') ORDER BY (uuid = ?1) DESC LIMIT 1",
-            params![uuid, bancada_id, conversa_uuid], |r| r.get::<_, i64>(0),
+            params![uuid, workspace_id, conversa_uuid], |r| r.get::<_, i64>(0),
         ).optional()? else { return Ok((0, None)) };
         let geracao = nova_geracao as i64;
         // de volta a este computador, o chamado que nasceu aqui deixa o teto de quem o esperava passivo lá: ele é do Paulo de novo
@@ -1422,15 +1422,15 @@ pub fn assumiu_bastao_conversa(bancada_id: &str, conversa_uuid: &str, novo_devic
 }
 
 /// O `Assumir aqui` terminou para estas conversas da bancada: o que elas têm na fila do chat vai para o novo dono.
-pub fn assumiu_bastao_arvore(bancada: &str, conversas_ids: &[i64], novo_device_id: &str, nova_geracao: u64, foi_offline: bool) {
-    let Ok(conn) = conexao(bancada) else { return };
-    let bancada_id = banco::com_sem_sync(|c| Ok(c.query_row("SELECT bancada_id FROM bancadas WHERE caminho = ?", [bancada], |r| r.get::<_, String>(0)).optional()?.unwrap_or_default())).unwrap_or_default();
+pub fn assumiu_bastao_arvore(workspace: &str, conversas_ids: &[i64], novo_device_id: &str, nova_geracao: u64, foi_offline: bool) {
+    let Ok(conn) = conexao(workspace) else { return };
+    let workspace_id = banco::com_sem_sync(|c| Ok(c.query_row("SELECT bancada_id FROM bancadas WHERE caminho = ?", [workspace], |r| r.get::<_, String>(0)).optional()?.unwrap_or_default())).unwrap_or_default();
     for &id in conversas_ids {
         let Ok(l) = conversas::ler(&conn, id) else { continue };
         if l.uuid.is_empty() {
             continue;
         }
-        if let Err(e) = assumiu_bastao_conversa(&bancada_id, &l.uuid, novo_device_id, nova_geracao, foi_offline) {
+        if let Err(e) = assumiu_bastao_conversa(&workspace_id, &l.uuid, novo_device_id, nova_geracao, foi_offline) {
             eprintln!("atelier: chat, bastão da conversa {id}: {e}");
         }
     }
@@ -1474,9 +1474,9 @@ mod testes {
         assert!(!agy("run_command", json!({ "ServerName": "atelier-conversa", "ToolName": "falar", "CommandLine": "rm -rf x" })));
     }
 
-    fn conhecida(c: &Connection, bancada: &str, n: i64) -> Agente {
+    fn conhecida(c: &Connection, workspace: &str, n: i64) -> Agente {
         super::super::sem_a_casa_do_paulo();
-        banco::conhecer(c, bancada, n, "ontem", "Conversa", "claude").unwrap()
+        banco::conhecer(c, workspace, n, "ontem", "Conversa", "claude").unwrap()
     }
 
     #[test]
@@ -1487,7 +1487,7 @@ mod testes {
         let canal = c.last_insert_rowid();
         banco::entrar(&c, canal, a.id).unwrap();
         banco::entrar(&c, canal, b.id).unwrap();
-        let snap = EstadoRedeChatSnapshot { rede_ativa: true, bancadas_privadas: HashSet::from(["/x/privada".to_string()]), ..Default::default() };
+        let snap = EstadoRedeChatSnapshot { rede_ativa: true, workspaces_privados: HashSet::from(["/x/privada".to_string()]), ..Default::default() };
         let privado = || canal_privado_com(&c, &banco::canal(&c, canal).unwrap(), &snap);
         assert!(privado());
         // tirar todo mundo, ou apagar as conversas, não torna público o que já foi dito ali

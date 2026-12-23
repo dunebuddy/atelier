@@ -1,6 +1,6 @@
 // Store e coalescer compartilhado de `GET /api/rede/estado`.
 // Evita tempestade de chamadas paralelas quando múltiplos componentes
-// (IndicadorRede, ConfigRede, SecaoBancadas, abas de Conversa) reagem a eventos `atelier:rede`.
+// (IndicadorRede, ConfigRede, SecaoWorkspaces, abas de Conversa) reagem a eventos `atelier:rede`.
 import { api, type EstadoRedeUi, type EventoRedeTela } from "./api";
 
 const CACHE_MS = 1000;

@@ -1,24 +1,28 @@
 package br.com.atelier.companion.data.wire
 
 import br.com.atelier.companion.data.CompanionRepository
+import br.com.atelier.companion.model.AnsiTerminal
 import br.com.atelier.companion.model.ArquivoAlterado
 import br.com.atelier.companion.model.CanalSwarm
 import br.com.atelier.companion.model.CartaoPergunta
 import br.com.atelier.companion.model.CartaoPermissao
 import br.com.atelier.companion.model.ConversaResumo
 import br.com.atelier.companion.model.DiffUnificado
+import br.com.atelier.companion.model.DocumentoDetalhe
 import br.com.atelier.companion.model.EntradaPastaTrabalho
 import br.com.atelier.companion.model.EstadoConexao
 import br.com.atelier.companion.model.EventoConversa
 import br.com.atelier.companion.model.ItemFila
 import br.com.atelier.companion.model.MandatarioInfo
 import br.com.atelier.companion.model.MensagemSwarm
+import br.com.atelier.companion.model.MesaResumo
 import br.com.atelier.companion.model.NomeAgente
 import br.com.atelier.companion.model.ParRede
 import br.com.atelier.companion.model.PendenciaAtencao
 import br.com.atelier.companion.model.PlanoItem
 import br.com.atelier.companion.model.TarefaOrquestrador
 import br.com.atelier.companion.model.Tema
+import br.com.atelier.companion.model.TerminalResumo
 import br.com.atelier.companion.model.TipoPendencia
 import br.com.atelier.companion.model.TransferenciaP0
 import br.com.atelier.companion.platform.network.ParEstado
@@ -87,6 +91,33 @@ class RpcCompanionRepository(
 
     private val _workspaceAtivo = MutableStateFlow<String?>(workspaceId.ifEmpty { null })
     override val workspaceAtivo: StateFlow<String?> = _workspaceAtivo
+
+    private val _mesas = MutableStateFlow<List<MesaResumo>>(emptyList())
+    override val mesas: StateFlow<List<MesaResumo>> = _mesas
+
+    private val _mesaAtiva = MutableStateFlow<String?>(null)
+    override val mesaAtiva: StateFlow<String?> = _mesaAtiva
+
+    private val _documentoAtual = MutableStateFlow<DocumentoDetalhe?>(null)
+    override val documentoAtual: StateFlow<DocumentoDetalhe?> = _documentoAtual
+
+    private val _carregandoDocumento = MutableStateFlow(false)
+    override val carregandoDocumento: StateFlow<Boolean> = _carregandoDocumento
+
+    private val _terminais = MutableStateFlow<List<TerminalResumo>>(emptyList())
+    override val terminais: StateFlow<List<TerminalResumo>> = _terminais
+
+    private val _terminalAtivo = MutableStateFlow<String?>(null)
+    override val terminalAtivo: StateFlow<String?> = _terminalAtivo
+
+    private val _saidaTerminal = MutableStateFlow("")
+    override val saidaTerminal: StateFlow<String> = _saidaTerminal
+
+    private val _terminalEncerrado = MutableStateFlow(false)
+    override val terminalEncerrado: StateFlow<Boolean> = _terminalEncerrado
+
+    /** Terminal com `companion_terminal_assinar` válido nesta conexão; zera ao trocar/reconectar. */
+    @Volatile private var terminalAssinadoId: String? = null
 
     /** Serializa a troca de Workspace (hello na conexão, push de rede e escolha na gaveta). */
     private val travaWorkspace = Any()
@@ -185,6 +216,7 @@ class RpcCompanionRepository(
         emResposta.value = null
         fila.value = emptyList()
         limparTarefas()
+        limparMesasETerminal()
         cancelarComandosMutantesPendentes("repositorio_encerrado")
         pendentes.values.forEach { it.cancel() }
         pendentes.clear()
@@ -264,6 +296,7 @@ class RpcCompanionRepository(
         } else {
             enviar(QuadroRpc.SinalAtencaoAssinar(workspaceId, _cursorAtencao.value))
             atualizarConversas()
+            escopo.launch { seguro("mesas_listar_erro") { atualizarMesas() } }
         }
         _conversaAtiva.value?.let { ativa ->
             if (assinadaId != ativa) assinarConversa(ativa)
@@ -310,10 +343,12 @@ class RpcCompanionRepository(
     private suspend fun trocarWorkspace(novo: String?): Boolean {
         val antigoWs: String
         val assinadaAntes: String?
+        val terminalAntes: String?
         synchronized(travaWorkspace) {
             if (_workspaceAtivo.value == novo) return false
             antigoWs = workspaceId
             assinadaAntes = assinadaId
+            terminalAntes = terminalAssinadoId
             val tinha = antigoWs.isNotEmpty()
             workspaceId = novo.orEmpty()
             if (tinha) descartarEstadoDoWorkspace()
@@ -323,7 +358,22 @@ class RpcCompanionRepository(
             // O servidor para de empurrar a conversa do Workspace que saiu.
             enviar(QuadroRpc.ConversaDesassinar(antigoWs, assinadaAntes))
         }
+        if (antigoWs.isNotEmpty() && terminalAntes != null) {
+            enviar(QuadroRpc.CompanionTerminalDesassinar(antigoWs, terminalAntes))
+        }
         return true
+    }
+
+    private fun limparMesasETerminal() {
+        terminalAssinadoId = null
+        _mesas.value = emptyList()
+        _mesaAtiva.value = null
+        _documentoAtual.value = null
+        _carregandoDocumento.value = false
+        _terminais.value = emptyList()
+        _terminalAtivo.value = null
+        _saidaTerminal.value = ""
+        _terminalEncerrado.value = false
     }
 
     private fun descartarEstadoDoWorkspace() {
@@ -337,6 +387,7 @@ class RpcCompanionRepository(
         fila.value = emptyList()
         plano.value = emptyList()
         limparTarefas()
+        limparMesasETerminal()
         alterados.value = emptyList()
         canais.value = emptyList()
         mensagens.value = emptyList()
@@ -353,11 +404,12 @@ class RpcCompanionRepository(
         _carregandoConversas.value = false
     }
 
-    /** Carrega o Workspace recém-ativo: pendências, conversas e canais do Swarm. */
+    /** Carrega o Workspace recém-ativo: pendências, conversas, bancadas e canais do Swarm. */
     private suspend fun carregarWorkspaceAtivo() {
         if (workspaceId.isEmpty()) return
         enviar(QuadroRpc.SinalAtencaoAssinar(workspaceId, _cursorAtencao.value))
         atualizarConversas()
+        escopo.launch { seguro("mesas_listar_erro") { atualizarMesas() } }
         atualizarCanaisSwarm()
     }
 
@@ -413,7 +465,10 @@ class RpcCompanionRepository(
         if (trocou) {
             escopo.launch { seguro("workspace_trocar_erro") { carregarWorkspaceAtivo() } }
         } else if (q.somenteLeitura != leituraAntes || q.bancadasAutorizadas != autorizadosAntes) {
-            escopo.launch { seguro("conversa_listar_erro") { atualizarConversas() } }
+            escopo.launch {
+                seguro("conversa_listar_erro") { atualizarConversas() }
+                seguro("mesas_listar_erro") { atualizarMesas() }
+            }
         }
     }
 
@@ -768,6 +823,7 @@ class RpcCompanionRepository(
         emResposta.value = null
         fila.value = emptyList()
         limparTarefas()
+        limparMesasETerminal()
         val atual = conexao.value
         if (atual != null) {
             conexao.value = atual.copy(reconectando = true)
@@ -1074,6 +1130,219 @@ class RpcCompanionRepository(
         }
     }
 
+    // ---------- Bancadas (Mesas), Documento e Terminal PTY ----------
+
+    override suspend fun atualizarMesas() {
+        val ws = workspaceId
+        if (ws.isEmpty()) return
+        val reqId = gerarUuid()
+        val resp =
+            requisitar<QuadroRpc.CompanionMesasListarResp>(
+                reqId,
+                QuadroRpc.CompanionMesasListarReq(reqId, ws),
+                mutante = false,
+            ) ?: return
+        if (!resp.ok) {
+            _ultimoErroRpc.value = ErroRpc("mesas_listar_erro", resp.erro ?: "falha ao listar bancadas")
+            return
+        }
+        if (workspaceId != ws) return
+        val lista = resp.mesas.map { it.paraModelo() }
+        _mesas.value = lista
+        val ativa = _mesaAtiva.value
+        if (ativa == null || lista.none { it.chave == ativa }) {
+            val escolhida =
+                lista.firstOrNull { it.ativa }
+                    ?: lista.firstOrNull { it.aberta }
+                    ?: lista.firstOrNull()
+            _mesaAtiva.value = escolhida?.chave
+        }
+    }
+
+    override suspend fun selecionarMesa(mesaChave: String) {
+        val anterior = _mesaAtiva.value
+        _mesaAtiva.value = mesaChave
+        val mesa = _mesas.value.firstOrNull { it.chave == mesaChave }
+        if (anterior != mesaChave) {
+            desassinarTerminal()
+            _terminais.value = emptyList()
+            val codigoNovo = mesa?.documentoCodigo
+            if (codigoNovo == null || _documentoAtual.value?.codigo != codigoNovo) {
+                _documentoAtual.value = null
+            }
+        }
+        val codigoDoc = mesa?.documentoCodigo
+        if (codigoDoc != null) {
+            escopo.launch { seguro("documento_ler_erro") { carregarDocumento(codigoDoc) } }
+        }
+        escopo.launch { seguro("terminal_listar_erro") { atualizarTerminais(mesaChave) } }
+    }
+
+    override suspend fun carregarDocumento(codigo: String) {
+        val ws = workspaceId
+        val limpo = codigo.trim()
+        if (ws.isEmpty() || limpo.isEmpty()) return
+        _carregandoDocumento.value = true
+        try {
+            val reqId = gerarUuid()
+            val resp =
+                requisitar<QuadroRpc.CompanionDocumentoLerResp>(
+                    reqId,
+                    QuadroRpc.CompanionDocumentoLerReq(reqId, ws, limpo),
+                    mutante = false,
+                ) ?: return
+            if (workspaceId != ws) return
+            if (resp.ok) {
+                _documentoAtual.value = resp.paraModelo()
+            } else {
+                _ultimoErroRpc.value =
+                    ErroRpc("documento_ler_erro", resp.erro ?: "falha ao carregar documento")
+            }
+        } finally {
+            _carregandoDocumento.value = false
+        }
+    }
+
+    override suspend fun atualizarTerminais(mesaChave: String?) {
+        val ws = workspaceId
+        if (ws.isEmpty()) return
+        val reqId = gerarUuid()
+        val resp =
+            requisitar<QuadroRpc.CompanionTerminalListarResp>(
+                reqId,
+                QuadroRpc.CompanionTerminalListarReq(reqId, ws, mesaChave),
+                mutante = false,
+            ) ?: return
+        if (workspaceId != ws) return
+        if (!resp.ok) {
+            _ultimoErroRpc.value =
+                ErroRpc("terminal_listar_erro", resp.erro ?: "falha ao listar terminais")
+            return
+        }
+        val lista = resp.terminais.map { it.paraModelo() }
+        _terminais.value = lista
+        val ativo = _terminalAtivo.value
+        if (ativo != null && lista.none { it.terminalId == ativo }) {
+            _terminalEncerrado.value = true
+        }
+    }
+
+    override suspend fun abrirTerminal(mesaChave: String, cols: Int, rows: Int) {
+        val ws = workspaceId
+        if (ws.isEmpty()) return
+        val reqId = gerarUuid()
+        val resp =
+            requisitar<QuadroRpc.CompanionTerminalAbrirResp>(
+                reqId,
+                QuadroRpc.CompanionTerminalAbrirReq(reqId, ws, mesaChave, cols, rows),
+                mutante = true,
+            ) ?: return
+        if (!resp.ok) {
+            _ultimoErroRpc.value =
+                ErroRpc("terminal_abrir_erro", resp.erro ?: "falha ao abrir terminal")
+            return
+        }
+        val criado = resp.terminal?.paraModelo() ?: return
+        _terminais.update { atual ->
+            atual.filterNot { it.terminalId == criado.terminalId } + criado
+        }
+        assinarTerminal(criado.terminalId)
+    }
+
+    override suspend fun assinarTerminal(terminalId: String) {
+        val ws = workspaceId
+        if (ws.isEmpty() || terminalId.isBlank()) return
+        val anterior = terminalAssinadoId
+        if (anterior != null && anterior != terminalId) {
+            enviar(QuadroRpc.CompanionTerminalDesassinar(ws, anterior))
+        }
+        if (anterior != terminalId) {
+            _saidaTerminal.value = ""
+            _terminalEncerrado.value = false
+        }
+        _terminalAtivo.value = terminalId
+        terminalAssinadoId = terminalId
+        enviar(QuadroRpc.CompanionTerminalAssinar(ws, terminalId))
+    }
+
+    override suspend fun desassinarTerminal() {
+        val anterior = terminalAssinadoId
+        terminalAssinadoId = null
+        _terminalAtivo.value = null
+        _saidaTerminal.value = ""
+        _terminalEncerrado.value = false
+        val ws = workspaceId
+        if (anterior != null && ws.isNotEmpty()) {
+            enviar(QuadroRpc.CompanionTerminalDesassinar(ws, anterior))
+        }
+    }
+
+    override suspend fun escreverTerminal(dados: ByteArray) {
+        val ws = workspaceId
+        val termId = _terminalAtivo.value ?: return
+        if (ws.isEmpty() || dados.isEmpty()) return
+        val b64 = Base64.getEncoder().encodeToString(dados)
+        val reqId = gerarUuid()
+        val resp =
+            requisitar<QuadroRpc.CompanionTerminalEscreverResp>(
+                reqId,
+                QuadroRpc.CompanionTerminalEscreverReq(reqId, ws, termId, b64),
+                mutante = true,
+            ) ?: return
+        if (!resp.ok) {
+            _ultimoErroRpc.value =
+                ErroRpc("terminal_escrever_erro", resp.erro ?: "falha ao escrever no terminal")
+        }
+    }
+
+    override suspend fun redimensionarTerminal(cols: Int, rows: Int) {
+        val ws = workspaceId
+        val termId = _terminalAtivo.value ?: return
+        if (ws.isEmpty() || cols <= 0 || rows <= 0) return
+        enviar(QuadroRpc.CompanionTerminalRedimensionar(ws, termId, cols, rows))
+    }
+
+    override suspend fun fecharTerminal(terminalId: String) {
+        val ws = workspaceId
+        if (ws.isEmpty() || terminalId.isBlank()) return
+        val reqId = gerarUuid()
+        val resp =
+            requisitar<QuadroRpc.CompanionTerminalFecharResp>(
+                reqId,
+                QuadroRpc.CompanionTerminalFecharReq(reqId, ws, terminalId),
+                mutante = true,
+            ) ?: return
+        if (!resp.ok) {
+            _ultimoErroRpc.value =
+                ErroRpc("terminal_fechar_erro", resp.erro ?: "falha ao fechar terminal")
+            return
+        }
+        _terminais.update { lista -> lista.filterNot { it.terminalId == terminalId } }
+        if (_terminalAtivo.value == terminalId) {
+            terminalAssinadoId = null
+            _terminalAtivo.value = null
+            _saidaTerminal.value = ""
+            _terminalEncerrado.value = false
+        }
+    }
+
+    private fun processarSaidaTerminal(quadro: QuadroRpc.CompanionTerminalSaida) {
+        if (quadro.workspaceId != workspaceId || quadro.terminalId != _terminalAtivo.value) return
+        if (quadro.dadosB64.isNotEmpty()) {
+            val texto =
+                runCatching {
+                    val bytes = Base64.getDecoder().decode(quadro.dadosB64)
+                    String(bytes, Charsets.UTF_8)
+                }.getOrDefault("")
+            if (texto.isNotEmpty()) {
+                _saidaTerminal.update { acumulado -> AnsiTerminal.aplicar(acumulado, texto) }
+            }
+        }
+        if (quadro.encerrado) {
+            _terminalEncerrado.value = true
+        }
+    }
+
     // ---------- Internos de protocolo ----------
 
     private suspend fun enviarComandoMutante(
@@ -1171,6 +1440,19 @@ class RpcCompanionRepository(
         when (quadro) {
             is QuadroRpc.CompanionHelloResp -> helloPendente?.complete(quadro)
             is QuadroRpc.CompanionEstadoRede -> processarEstadoRede(quadro)
+            is QuadroRpc.CompanionMesasListarResp ->
+                pendentes.remove(quadro.requestUuid)?.complete(quadro)
+            is QuadroRpc.CompanionDocumentoLerResp ->
+                pendentes.remove(quadro.requestUuid)?.complete(quadro)
+            is QuadroRpc.CompanionTerminalListarResp ->
+                pendentes.remove(quadro.requestUuid)?.complete(quadro)
+            is QuadroRpc.CompanionTerminalAbrirResp ->
+                pendentes.remove(quadro.requestUuid)?.complete(quadro)
+            is QuadroRpc.CompanionTerminalEscreverResp ->
+                pendentes.remove(quadro.requestUuid)?.complete(quadro)
+            is QuadroRpc.CompanionTerminalFecharResp ->
+                pendentes.remove(quadro.requestUuid)?.complete(quadro)
+            is QuadroRpc.CompanionTerminalSaida -> processarSaidaTerminal(quadro)
             is QuadroRpc.ConversaCmdResp -> pendentes.remove(quadro.requestUuid)?.complete(quadro)
             is QuadroRpc.ConversaListarResp ->
                 pendentes.remove(quadro.requestUuid)?.complete(quadro)

@@ -1,14 +1,20 @@
 package br.com.atelier.companion.data.wire
 
+import br.com.atelier.companion.model.AbaMesa
 import br.com.atelier.companion.model.ArquivoAlterado
 import br.com.atelier.companion.model.CanalSwarm
 import br.com.atelier.companion.model.CapacidadesConversa
 import br.com.atelier.companion.model.ConversaResumo
 import br.com.atelier.companion.model.DiffUnificado
+import br.com.atelier.companion.model.DocumentoDetalhe
 import br.com.atelier.companion.model.EntradaPastaTrabalho
 import br.com.atelier.companion.model.MensagemSwarm
+import br.com.atelier.companion.model.MesaResumo
+import br.com.atelier.companion.model.NotaDoc
 import br.com.atelier.companion.model.PlanoItem
+import br.com.atelier.companion.model.PropriedadeDoc
 import br.com.atelier.companion.model.TarefaOrquestrador
+import br.com.atelier.companion.model.TerminalResumo
 import br.com.atelier.companion.model.TipoPendencia
 import br.com.atelier.companion.model.TrechoDiff
 import java.util.Base64
@@ -155,6 +161,9 @@ data class ConversaResumoWire(
     val temPlano: Boolean = false,
     val aberta: Boolean = true,
     val agente: String? = null,
+    val mesaChave: String? = null,
+    val documentoCodigo: String? = null,
+    val documentoTitulo: String? = null,
 ) {
     fun paraModelo(): ConversaResumo =
         ConversaResumo(
@@ -167,6 +176,89 @@ data class ConversaResumoWire(
             temPlano = temPlano,
             aberta = aberta,
             agente = agente,
+            mesaChave = mesaChave,
+            documentoCodigo = documentoCodigo,
+            documentoTitulo = documentoTitulo,
+        )
+}
+
+data class AbaMesaWire(
+    val tipo: String,
+    val titulo: String,
+    val refId: String = "",
+    val ativa: Boolean = false,
+) {
+    fun paraModelo(): AbaMesa =
+        AbaMesa(
+            tipo = tipo,
+            titulo = titulo,
+            refId = refId.ifEmpty { null },
+            ativa = ativa,
+        )
+}
+
+data class MesaResumoWire(
+    val chave: String,
+    val titulo: String,
+    val documentoCodigo: String? = null,
+    val documentoTipo: String? = null,
+    val aberta: Boolean = false,
+    val ativa: Boolean = false,
+    val conversasAtivas: Int = 0,
+    val totalConversas: Int = 0,
+    val pendencias: Int = 0,
+    val terminaisAtivos: Int = 0,
+    val abas: List<AbaMesaWire> = emptyList(),
+) {
+    fun paraModelo(): MesaResumo =
+        MesaResumo(
+            chave = chave,
+            titulo = titulo,
+            documentoCodigo = documentoCodigo,
+            documentoTipo = documentoTipo,
+            aberta = aberta,
+            ativa = ativa,
+            conversasAtivas = conversasAtivas,
+            totalConversas = totalConversas,
+            pendencias = pendencias,
+            terminaisAtivos = terminaisAtivos,
+            abas = abas.map { it.paraModelo() },
+        )
+}
+
+data class PropriedadeDocWire(
+    val id: Long = 0L,
+    val nome: String,
+    val especie: String = "",
+    val valor: String,
+) {
+    fun paraModelo(): PropriedadeDoc = PropriedadeDoc(nome = nome, valor = valor)
+}
+
+data class NotaDocWire(
+    val id: Long = 0L,
+    val texto: String,
+    val autor: String,
+    val criadoEm: String,
+    val editadoEm: String? = null,
+) {
+    fun paraModelo(): NotaDoc = NotaDoc(autor = autor, criadoEm = criadoEm, texto = texto)
+}
+
+data class TerminalResumoWire(
+    val terminalId: String,
+    val mesaChave: String,
+    val titulo: String,
+    val cwdRelativo: String = "",
+    val criadoPorCompanion: Boolean = false,
+) {
+    fun paraModelo(): TerminalResumo =
+        TerminalResumo(
+            terminalId = terminalId,
+            mesaChave = mesaChave,
+            titulo = titulo,
+            cwdRelativo = cwdRelativo,
+            ativo = true,
         )
 }
 
@@ -364,6 +456,221 @@ sealed interface QuadroRpc {
 
         companion object {
             const val TIPO = "companion_estado_rede"
+        }
+    }
+
+    data class CompanionMesasListarReq(
+        val requestUuid: String,
+        val workspaceId: String,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "companion_mesas_listar_req"
+        }
+    }
+
+    data class CompanionMesasListarResp(
+        val requestUuid: String,
+        val ok: Boolean,
+        val mesas: List<MesaResumoWire> = emptyList(),
+        val erro: String? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "companion_mesas_listar_resp"
+        }
+    }
+
+    data class CompanionDocumentoLerReq(
+        val requestUuid: String,
+        val workspaceId: String,
+        val codigo: String,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "companion_documento_ler_req"
+        }
+    }
+
+    data class CompanionDocumentoLerResp(
+        val requestUuid: String,
+        val ok: Boolean,
+        val codigo: String = "",
+        val titulo: String = "",
+        val tipoDoc: String? = null,
+        val propriedades: List<PropriedadeDocWire> = emptyList(),
+        val corpo: String = "",
+        val atualizadoEm: String = "",
+        val notas: List<NotaDocWire> = emptyList(),
+        val erro: String? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        fun paraModelo(): DocumentoDetalhe =
+            DocumentoDetalhe(
+                codigo = codigo,
+                titulo = titulo,
+                tipoDoc = tipoDoc,
+                propriedades = propriedades.map { it.paraModelo() },
+                corpo = corpo,
+                atualizadoEm = atualizadoEm.ifBlank { null },
+                notas = notas.map { it.paraModelo() },
+            )
+
+        companion object {
+            const val TIPO = "companion_documento_ler_resp"
+        }
+    }
+
+    data class CompanionTerminalListarReq(
+        val requestUuid: String,
+        val workspaceId: String,
+        val mesaChave: String? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "companion_terminal_listar_req"
+        }
+    }
+
+    data class CompanionTerminalListarResp(
+        val requestUuid: String,
+        val ok: Boolean,
+        val terminais: List<TerminalResumoWire> = emptyList(),
+        val erro: String? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "companion_terminal_listar_resp"
+        }
+    }
+
+    data class CompanionTerminalAbrirReq(
+        val requestUuid: String,
+        val workspaceId: String,
+        val mesaChave: String,
+        val cols: Int,
+        val rows: Int,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "companion_terminal_abrir_req"
+        }
+    }
+
+    data class CompanionTerminalAbrirResp(
+        val requestUuid: String,
+        val ok: Boolean,
+        val terminal: TerminalResumoWire? = null,
+        val erro: String? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "companion_terminal_abrir_resp"
+        }
+    }
+
+    data class CompanionTerminalAssinar(
+        val workspaceId: String,
+        val terminalId: String,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "companion_terminal_assinar"
+        }
+    }
+
+    data class CompanionTerminalDesassinar(
+        val workspaceId: String,
+        val terminalId: String,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "companion_terminal_desassinar"
+        }
+    }
+
+    data class CompanionTerminalSaida(
+        val workspaceId: String,
+        val terminalId: String,
+        val dadosB64: String,
+        val encerrado: Boolean = false,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "companion_terminal_saida"
+        }
+    }
+
+    data class CompanionTerminalEscreverReq(
+        val requestUuid: String,
+        val workspaceId: String,
+        val terminalId: String,
+        val dadosB64: String,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "companion_terminal_escrever_req"
+        }
+    }
+
+    data class CompanionTerminalEscreverResp(
+        val requestUuid: String,
+        val ok: Boolean,
+        val erro: String? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "companion_terminal_escrever_resp"
+        }
+    }
+
+    data class CompanionTerminalRedimensionar(
+        val workspaceId: String,
+        val terminalId: String,
+        val cols: Int,
+        val rows: Int,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "companion_terminal_redimensionar"
+        }
+    }
+
+    data class CompanionTerminalFecharReq(
+        val requestUuid: String,
+        val workspaceId: String,
+        val terminalId: String,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "companion_terminal_fechar_req"
+        }
+    }
+
+    data class CompanionTerminalFecharResp(
+        val requestUuid: String,
+        val ok: Boolean,
+        val erro: String? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "companion_terminal_fechar_resp"
         }
     }
 
@@ -741,6 +1048,115 @@ object CodecQuadrosRpc {
                     paresRede = lerParesRede(obj),
                     temaAtivo = obj.optStringOrNull("tema_ativo")?.trim()?.takeIf { it.isNotEmpty() },
                 )
+            QuadroRpc.CompanionMesasListarReq.TIPO ->
+                QuadroRpc.CompanionMesasListarReq(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    // contrato v1 congelado: "bancada_id" é o id do Workspace
+                    workspaceId = obj.exigirString("bancada_id"),
+                )
+            QuadroRpc.CompanionMesasListarResp.TIPO ->
+                QuadroRpc.CompanionMesasListarResp(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    ok = obj.exigirBoolean("ok"),
+                    mesas = obj.optObjectList("mesas", ::lerMesaResumo),
+                    erro = obj.optStringOrNull("erro"),
+                )
+            QuadroRpc.CompanionDocumentoLerReq.TIPO ->
+                QuadroRpc.CompanionDocumentoLerReq(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    workspaceId = obj.exigirString("bancada_id"),
+                    codigo = obj.exigirString("codigo"),
+                )
+            QuadroRpc.CompanionDocumentoLerResp.TIPO ->
+                QuadroRpc.CompanionDocumentoLerResp(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    ok = obj.exigirBoolean("ok"),
+                    codigo = obj.optString("codigo", ""),
+                    titulo = obj.optString("titulo", ""),
+                    tipoDoc = obj.optStringOrNull("tipo_doc")?.takeIf { it.isNotBlank() },
+                    propriedades = obj.optObjectList("propriedades", ::lerPropriedadeDoc),
+                    corpo = obj.optString("corpo", ""),
+                    atualizadoEm = obj.optString("atualizado_em", ""),
+                    notas = obj.optObjectList("notas", ::lerNotaDoc),
+                    erro = obj.optStringOrNull("erro"),
+                )
+            QuadroRpc.CompanionTerminalListarReq.TIPO ->
+                QuadroRpc.CompanionTerminalListarReq(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    workspaceId = obj.exigirString("bancada_id"),
+                    mesaChave = obj.optStringOrNull("mesa_chave")?.takeIf { it.isNotBlank() },
+                )
+            QuadroRpc.CompanionTerminalListarResp.TIPO ->
+                QuadroRpc.CompanionTerminalListarResp(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    ok = obj.exigirBoolean("ok"),
+                    terminais = obj.optObjectList("terminais", ::lerTerminalResumo),
+                    erro = obj.optStringOrNull("erro"),
+                )
+            QuadroRpc.CompanionTerminalAbrirReq.TIPO ->
+                QuadroRpc.CompanionTerminalAbrirReq(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    workspaceId = obj.exigirString("bancada_id"),
+                    mesaChave = obj.exigirString("mesa_chave"),
+                    cols = obj.optInt("cols", 80),
+                    rows = obj.optInt("rows", 24),
+                )
+            QuadroRpc.CompanionTerminalAbrirResp.TIPO ->
+                QuadroRpc.CompanionTerminalAbrirResp(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    ok = obj.exigirBoolean("ok"),
+                    terminal = obj.optJSONObject("terminal")?.let(::lerTerminalResumo),
+                    erro = obj.optStringOrNull("erro"),
+                )
+            QuadroRpc.CompanionTerminalAssinar.TIPO ->
+                QuadroRpc.CompanionTerminalAssinar(
+                    workspaceId = obj.exigirString("bancada_id"),
+                    terminalId = obj.exigirString("terminal_id"),
+                )
+            QuadroRpc.CompanionTerminalDesassinar.TIPO ->
+                QuadroRpc.CompanionTerminalDesassinar(
+                    workspaceId = obj.exigirString("bancada_id"),
+                    terminalId = obj.exigirString("terminal_id"),
+                )
+            QuadroRpc.CompanionTerminalSaida.TIPO ->
+                QuadroRpc.CompanionTerminalSaida(
+                    workspaceId = obj.exigirString("bancada_id"),
+                    terminalId = obj.exigirString("terminal_id"),
+                    dadosB64 = obj.optString("dados_b64", ""),
+                    encerrado = obj.optBoolean("encerrado", false),
+                )
+            QuadroRpc.CompanionTerminalEscreverReq.TIPO ->
+                QuadroRpc.CompanionTerminalEscreverReq(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    workspaceId = obj.exigirString("bancada_id"),
+                    terminalId = obj.exigirString("terminal_id"),
+                    dadosB64 = obj.exigirString("dados_b64"),
+                )
+            QuadroRpc.CompanionTerminalEscreverResp.TIPO ->
+                QuadroRpc.CompanionTerminalEscreverResp(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    ok = obj.exigirBoolean("ok"),
+                    erro = obj.optStringOrNull("erro"),
+                )
+            QuadroRpc.CompanionTerminalRedimensionar.TIPO ->
+                QuadroRpc.CompanionTerminalRedimensionar(
+                    workspaceId = obj.exigirString("bancada_id"),
+                    terminalId = obj.exigirString("terminal_id"),
+                    cols = obj.optInt("cols", 80),
+                    rows = obj.optInt("rows", 24),
+                )
+            QuadroRpc.CompanionTerminalFecharReq.TIPO ->
+                QuadroRpc.CompanionTerminalFecharReq(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    workspaceId = obj.exigirString("bancada_id"),
+                    terminalId = obj.exigirString("terminal_id"),
+                )
+            QuadroRpc.CompanionTerminalFecharResp.TIPO ->
+                QuadroRpc.CompanionTerminalFecharResp(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    ok = obj.exigirBoolean("ok"),
+                    erro = obj.optStringOrNull("erro"),
+                )
             QuadroRpc.ConversaListarReq.TIPO ->
                 QuadroRpc.ConversaListarReq(
                     requestUuid = obj.exigirString("request_uuid"),
@@ -977,6 +1393,99 @@ object CodecQuadrosRpc {
                 obj.put("somente_leitura", q.somenteLeitura)
                 obj.put("pares_rede", escreverParesRede(q.paresRede))
                 q.temaAtivo?.let { obj.put("tema_ativo", it) }
+            }
+            is QuadroRpc.CompanionMesasListarReq -> {
+                obj.put("request_uuid", q.requestUuid)
+                // contrato v1 congelado: "bancada_id" é o id do Workspace
+                obj.put("bancada_id", q.workspaceId)
+            }
+            is QuadroRpc.CompanionMesasListarResp -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("ok", q.ok)
+                obj.put("mesas", JSONArray(q.mesas.map(::escreverMesaResumo)))
+                q.erro?.let { obj.put("erro", it) }
+            }
+            is QuadroRpc.CompanionDocumentoLerReq -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("bancada_id", q.workspaceId)
+                obj.put("codigo", q.codigo)
+            }
+            is QuadroRpc.CompanionDocumentoLerResp -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("ok", q.ok)
+                obj.put("codigo", q.codigo)
+                obj.put("titulo", q.titulo)
+                q.tipoDoc?.let { obj.put("tipo_doc", it) }
+                obj.put("propriedades", JSONArray(q.propriedades.map(::escreverPropriedadeDoc)))
+                obj.put("corpo", q.corpo)
+                obj.put("atualizado_em", q.atualizadoEm)
+                obj.put("notas", JSONArray(q.notas.map(::escreverNotaDoc)))
+                q.erro?.let { obj.put("erro", it) }
+            }
+            is QuadroRpc.CompanionTerminalListarReq -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("bancada_id", q.workspaceId)
+                q.mesaChave?.let { obj.put("mesa_chave", it) }
+            }
+            is QuadroRpc.CompanionTerminalListarResp -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("ok", q.ok)
+                obj.put("terminais", JSONArray(q.terminais.map(::escreverTerminalResumo)))
+                q.erro?.let { obj.put("erro", it) }
+            }
+            is QuadroRpc.CompanionTerminalAbrirReq -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("bancada_id", q.workspaceId)
+                obj.put("mesa_chave", q.mesaChave)
+                obj.put("cols", q.cols)
+                obj.put("rows", q.rows)
+            }
+            is QuadroRpc.CompanionTerminalAbrirResp -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("ok", q.ok)
+                q.terminal?.let { obj.put("terminal", escreverTerminalResumo(it)) }
+                q.erro?.let { obj.put("erro", it) }
+            }
+            is QuadroRpc.CompanionTerminalAssinar -> {
+                obj.put("bancada_id", q.workspaceId)
+                obj.put("terminal_id", q.terminalId)
+            }
+            is QuadroRpc.CompanionTerminalDesassinar -> {
+                obj.put("bancada_id", q.workspaceId)
+                obj.put("terminal_id", q.terminalId)
+            }
+            is QuadroRpc.CompanionTerminalSaida -> {
+                obj.put("bancada_id", q.workspaceId)
+                obj.put("terminal_id", q.terminalId)
+                obj.put("dados_b64", q.dadosB64)
+                obj.put("encerrado", q.encerrado)
+            }
+            is QuadroRpc.CompanionTerminalEscreverReq -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("bancada_id", q.workspaceId)
+                obj.put("terminal_id", q.terminalId)
+                obj.put("dados_b64", q.dadosB64)
+            }
+            is QuadroRpc.CompanionTerminalEscreverResp -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("ok", q.ok)
+                q.erro?.let { obj.put("erro", it) }
+            }
+            is QuadroRpc.CompanionTerminalRedimensionar -> {
+                obj.put("bancada_id", q.workspaceId)
+                obj.put("terminal_id", q.terminalId)
+                obj.put("cols", q.cols)
+                obj.put("rows", q.rows)
+            }
+            is QuadroRpc.CompanionTerminalFecharReq -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("bancada_id", q.workspaceId)
+                obj.put("terminal_id", q.terminalId)
+            }
+            is QuadroRpc.CompanionTerminalFecharResp -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("ok", q.ok)
+                q.erro?.let { obj.put("erro", it) }
             }
             is QuadroRpc.ConversaListarReq -> {
                 obj.put("request_uuid", q.requestUuid)
@@ -1216,7 +1725,12 @@ object CodecQuadrosRpc {
             .put("tem_workspace", c.temPastaTrabalho)
             .put("tem_plano", c.temPlano)
             .put("aberta", c.aberta)
-            .apply { c.agente?.let { put("agente", it) } }
+            .apply {
+                c.agente?.let { put("agente", it) }
+                c.mesaChave?.let { put("mesa_chave", it) }
+                c.documentoCodigo?.let { put("documento_codigo", it) }
+                c.documentoTitulo?.let { put("documento_titulo", it) }
+            }
 
     private fun lerConversaResumo(obj: JSONObject): ConversaResumoWire {
         val cap = obj.optJSONObject("capacidades")
@@ -1238,8 +1752,116 @@ object CodecQuadrosRpc {
             temPlano = obj.optBoolean("tem_plano", false),
             aberta = obj.optBoolean("aberta", true),
             agente = obj.optString("agente", "").takeIf { it.isNotBlank() && !obj.isNull("agente") },
+            mesaChave = obj.optStringOrNull("mesa_chave")?.takeIf { it.isNotBlank() },
+            documentoCodigo = obj.optStringOrNull("documento_codigo")?.takeIf { it.isNotBlank() },
+            documentoTitulo = obj.optStringOrNull("documento_titulo")?.takeIf { it.isNotBlank() },
         )
     }
+
+    private fun escreverAbaMesa(a: AbaMesaWire): JSONObject =
+        JSONObject()
+            .put("tipo", a.tipo)
+            .put("titulo", a.titulo)
+            .put("ref_id", a.refId)
+            .put("ativa", a.ativa)
+
+    private fun lerAbaMesa(obj: JSONObject): AbaMesaWire =
+        AbaMesaWire(
+            tipo = obj.exigirString("tipo"),
+            titulo = obj.optString("titulo", ""),
+            refId = obj.optStringOrNull("ref_id").orEmpty(),
+            ativa = obj.optBoolean("ativa", false),
+        )
+
+    private fun escreverMesaResumo(m: MesaResumoWire): JSONObject =
+        JSONObject()
+            .put("chave", m.chave)
+            .put("titulo", m.titulo)
+            .put("documento_codigo", m.documentoCodigo ?: JSONObject.NULL)
+            .put("documento_tipo", m.documentoTipo ?: JSONObject.NULL)
+            .put("aberta", m.aberta)
+            .put("ativa", m.ativa)
+            .put("conversas_ativas", m.conversasAtivas)
+            .put("total_conversas", m.totalConversas)
+            .put("pendencias", m.pendencias)
+            .put("terminais_ativos", m.terminaisAtivos)
+            .put("abas", JSONArray(m.abas.map(::escreverAbaMesa)))
+
+    private fun lerMesaResumo(obj: JSONObject): MesaResumoWire =
+        MesaResumoWire(
+            chave = obj.exigirString("chave"),
+            titulo = obj.exigirString("titulo"),
+            documentoCodigo = obj.optStringOrNull("documento_codigo")?.takeIf { it.isNotBlank() },
+            documentoTipo = obj.optStringOrNull("documento_tipo")?.takeIf { it.isNotBlank() },
+            aberta = obj.optBoolean("aberta", false),
+            ativa = obj.optBoolean("ativa", false),
+            conversasAtivas = obj.optInt("conversas_ativas", 0),
+            totalConversas = obj.optInt("total_conversas", 0),
+            pendencias = obj.optInt("pendencias", 0),
+            terminaisAtivos = obj.optInt("terminais_ativos", 0),
+            abas = obj.optObjectList("abas", ::lerAbaMesa),
+        )
+
+    private fun formatarValorPropriedade(valor: Any?): String =
+        when (valor) {
+            null, JSONObject.NULL -> ""
+            is String -> valor
+            is JSONArray ->
+                (0 until valor.length())
+                    .map { formatarValorPropriedade(valor.opt(it)) }
+                    .filter { it.isNotEmpty() }
+                    .joinToString(", ")
+            else -> valor.toString()
+        }
+
+    private fun escreverPropriedadeDoc(p: PropriedadeDocWire): JSONObject =
+        JSONObject()
+            .put("id", p.id)
+            .put("nome", p.nome)
+            .put("especie", p.especie)
+            .put("valor", p.valor)
+
+    private fun lerPropriedadeDoc(obj: JSONObject): PropriedadeDocWire =
+        PropriedadeDocWire(
+            id = obj.optLong("id", 0L),
+            nome = obj.exigirString("nome"),
+            especie = obj.optString("especie", ""),
+            valor = formatarValorPropriedade(if (obj.has("valor")) obj.get("valor") else null),
+        )
+
+    private fun escreverNotaDoc(n: NotaDocWire): JSONObject =
+        JSONObject()
+            .put("id", n.id)
+            .put("texto", n.texto)
+            .put("autor", n.autor)
+            .put("criado_em", n.criadoEm)
+            .put("editado_em", n.editadoEm ?: JSONObject.NULL)
+
+    private fun lerNotaDoc(obj: JSONObject): NotaDocWire =
+        NotaDocWire(
+            id = obj.optLong("id", 0L),
+            texto = obj.optString("texto", ""),
+            autor = obj.optString("autor", ""),
+            criadoEm = obj.optString("criado_em", ""),
+            editadoEm = obj.optStringOrNull("editado_em")?.takeIf { it.isNotBlank() },
+        )
+
+    private fun escreverTerminalResumo(t: TerminalResumoWire): JSONObject =
+        JSONObject()
+            .put("terminal_id", t.terminalId)
+            .put("mesa_chave", t.mesaChave)
+            .put("titulo", t.titulo)
+            .put("cwd_relativo", t.cwdRelativo)
+            .put("criado_por_companion", t.criadoPorCompanion)
+
+    private fun lerTerminalResumo(obj: JSONObject): TerminalResumoWire =
+        TerminalResumoWire(
+            terminalId = obj.exigirString("terminal_id"),
+            mesaChave = obj.exigirString("mesa_chave"),
+            titulo = obj.optString("titulo", "Terminal"),
+            cwdRelativo = obj.optString("cwd_relativo", ""),
+            criadoPorCompanion = obj.optBoolean("criado_por_companion", false),
+        )
 
     private fun escreverEntradaPastaTrabalho(e: EntradaPastaTrabalhoWire): JSONObject =
         JSONObject()

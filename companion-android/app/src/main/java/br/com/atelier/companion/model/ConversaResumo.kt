@@ -12,6 +12,9 @@ data class ConversaResumo(
     val aberta: Boolean = true,
     /** Id do agente real (`antigravity`, `claude-code`, `codex`…); `null` enquanto o PC não disse. */
     val agente: String? = null,
+    val mesaChave: String? = null,
+    val documentoCodigo: String? = null,
+    val documentoTitulo: String? = null,
 ) {
     /** Ativa = aberta no PC ou com o agente trabalhando. */
     val ativa: Boolean get() = aberta || emAndamento

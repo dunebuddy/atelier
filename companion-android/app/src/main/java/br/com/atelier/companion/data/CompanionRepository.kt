@@ -9,6 +9,10 @@ private val SEM_FILA = MutableStateFlow<List<ItemFila>>(emptyList())
 private val SEM_PARES = MutableStateFlow<List<ParRede>>(emptyList())
 private val SEM_WORKSPACES = MutableStateFlow<List<String>>(emptyList())
 private val SEM_ATIVO = MutableStateFlow<String?>(null)
+private val SEM_MESAS = MutableStateFlow<List<MesaResumo>>(emptyList())
+private val SEM_DOCUMENTO = MutableStateFlow<DocumentoDetalhe?>(null)
+private val SEM_TERMINAIS = MutableStateFlow<List<TerminalResumo>>(emptyList())
+private val SEM_SAIDA = MutableStateFlow("")
 
 interface CompanionRepository {
     val tema: StateFlow<Tema>
@@ -63,6 +67,38 @@ interface CompanionRepository {
 
     /** `true` quando a última página anterior falhou: pausa o disparo automático por scroll (o botão manual segue). */
     val erroAnteriores: StateFlow<Boolean>
+        get() = SEM_CARGA
+
+    /** Bancadas (documentos/mesas) do Workspace ativo. */
+    val mesas: StateFlow<List<MesaResumo>>
+        get() = SEM_MESAS
+
+    /** Chave da Bancada selecionada (`"geral"`, `"item:42"`, …). */
+    val mesaAtiva: StateFlow<String?>
+        get() = SEM_ATIVO
+
+    /** Documento completo da Bancada ativa, quando ela representa um documento. */
+    val documentoAtual: StateFlow<DocumentoDetalhe?>
+        get() = SEM_DOCUMENTO
+
+    /** `true` enquanto o documento atual está sendo carregado do PC. */
+    val carregandoDocumento: StateFlow<Boolean>
+        get() = SEM_CARGA
+
+    /** Terminais PTY abertos na Bancada atual (ou no Workspace). */
+    val terminais: StateFlow<List<TerminalResumo>>
+        get() = SEM_TERMINAIS
+
+    /** Id do terminal atualmente selecionado/assinado. */
+    val terminalAtivo: StateFlow<String?>
+        get() = SEM_ATIVO
+
+    /** Saída acumulada (limpa de ANSI) do terminal assinado. */
+    val saidaTerminal: StateFlow<String>
+        get() = SEM_SAIDA
+
+    /** `true` quando a sessão PTY do terminal assinado encerrou no PC. */
+    val terminalEncerrado: StateFlow<Boolean>
         get() = SEM_CARGA
 
     /**
@@ -125,4 +161,24 @@ interface CompanionRepository {
     suspend fun marcarLido(canal: String)
 
     suspend fun responderAjudaSwarm(canal: String, texto: String)
+
+    suspend fun atualizarMesas() {}
+
+    suspend fun selecionarMesa(mesaChave: String) {}
+
+    suspend fun carregarDocumento(codigo: String) {}
+
+    suspend fun atualizarTerminais(mesaChave: String? = null) {}
+
+    suspend fun abrirTerminal(mesaChave: String, cols: Int = 80, rows: Int = 24) {}
+
+    suspend fun assinarTerminal(terminalId: String) {}
+
+    suspend fun desassinarTerminal() {}
+
+    suspend fun escreverTerminal(dados: ByteArray) {}
+
+    suspend fun redimensionarTerminal(cols: Int, rows: Int) {}
+
+    suspend fun fecharTerminal(terminalId: String) {}
 }

@@ -22,6 +22,7 @@ fun AtelierTopBar(
     menu: () -> Unit,
     preferencias: () -> Unit,
     carregando: Boolean = false,
+    mesaAtual: MesaResumo? = null,
 ) {
     val descMenu =
         when (total) {
@@ -50,7 +51,7 @@ fun AtelierTopBar(
         }
         Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
-                conversa?.titulo ?: "Atelier",
+                mesaAtual?.titulo ?: conversa?.titulo ?: "Atelier",
                 Modifier.testTag("titulo_conversa_topo"),
                 style = tipos.titleLarge,
                 maxLines = 1,
@@ -58,6 +59,10 @@ fun AtelierTopBar(
             )
             Text(
                 when {
+                    mesaAtual != null && mesaAtual.documentoCodigo != null ->
+                        "${mesaAtual.documentoTipo ?: "Documento"} · #${mesaAtual.documentoCodigo}"
+                    mesaAtual != null ->
+                        if (mesaAtual.chave == "geral") "Bancada Geral" else "Bancada"
                     conversa != null -> "Documento · #${conversa.id}"
                     carregando -> "Carregando conversas…"
                     else -> "Sem conversas"

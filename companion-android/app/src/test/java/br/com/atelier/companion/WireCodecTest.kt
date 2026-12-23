@@ -1,5 +1,6 @@
 package br.com.atelier.companion
 
+import br.com.atelier.companion.data.wire.AbaMesaWire
 import br.com.atelier.companion.data.wire.AcaoConversaWire
 import br.com.atelier.companion.data.wire.ArquivoAlteradoWire
 import br.com.atelier.companion.data.wire.AssinaturaPermissaoV1Wire
@@ -10,12 +11,16 @@ import br.com.atelier.companion.data.wire.ConversaResumoWire
 import br.com.atelier.companion.data.wire.DiffUnificadoWire
 import br.com.atelier.companion.data.wire.EntradaPastaTrabalhoWire
 import br.com.atelier.companion.data.wire.MensagemSwarmWire
+import br.com.atelier.companion.data.wire.MesaResumoWire
+import br.com.atelier.companion.data.wire.NotaDocWire
 import br.com.atelier.companion.data.wire.OpStreaming
 import br.com.atelier.companion.data.wire.ParRedeWire
 import br.com.atelier.companion.data.wire.PlanoItemWire
+import br.com.atelier.companion.data.wire.PropriedadeDocWire
 import br.com.atelier.companion.data.wire.QuadroRpc
 import br.com.atelier.companion.data.wire.RpcCompanionRepository
 import br.com.atelier.companion.data.wire.TarefaOrquestradorWire
+import br.com.atelier.companion.data.wire.TerminalResumoWire
 import br.com.atelier.companion.data.wire.TrechoDiffWire
 import br.com.atelier.companion.model.CapacidadesConversa
 import br.com.atelier.companion.model.CartaoPermissao
@@ -816,5 +821,143 @@ class WireCodecTest {
 
         val ida = QuadroRpc.CompanionHelloResp(true, "pc-1", "Arch", "LAN", 1L, paresRede = paresDeExemplo)
         assertEquals(ida, CodecQuadrosRpc.desserializar(CodecQuadrosRpc.serializar(ida)))
+    }
+
+    @Test
+    fun `round-trip completo de todos os quadros da Onda 2 (mesas, documento e terminal)`() {
+        val b64Cmd = Base64.getEncoder().encodeToString("ls -la\r".toByteArray(Charsets.UTF_8))
+        val b64Out = Base64.getEncoder().encodeToString("README.md\r\n".toByteArray(Charsets.UTF_8))
+
+        val mesa =
+            MesaResumoWire(
+                chave = "item:42",
+                titulo = "Atelier Multi-dispositivo",
+                documentoCodigo = "4bbbee3",
+                documentoTipo = "Horizonte",
+                aberta = true,
+                ativa = true,
+                conversasAtivas = 2,
+                totalConversas = 3,
+                pendencias = 1,
+                terminaisAtivos = 1,
+                abas =
+                    listOf(
+                        AbaMesaWire("documento", "Atelier Multi-dispositivo", "4bbbee3", ativa = false),
+                        AbaMesaWire("conversa", "Onda 2B", "conv-1", ativa = true),
+                        AbaMesaWire("terminal", "bash · wt", "term-1", ativa = false),
+                    ),
+            )
+        val term =
+            TerminalResumoWire(
+                terminalId = "term-1",
+                mesaChave = "item:42",
+                titulo = "bash · wt",
+                cwdRelativo = "itens/4bbbee3",
+                criadoPorCompanion = true,
+            )
+
+        val quadros =
+            listOf<QuadroRpc>(
+                QuadroRpc.CompanionMesasListarReq("req-m1", "ws-1"),
+                QuadroRpc.CompanionMesasListarResp("req-m1", true, listOf(mesa)),
+                QuadroRpc.CompanionDocumentoLerReq("req-d1", "ws-1", "4bbbee3"),
+                QuadroRpc.CompanionDocumentoLerResp(
+                    requestUuid = "req-d1",
+                    ok = true,
+                    codigo = "4bbbee3",
+                    titulo = "Atelier Multi-dispositivo",
+                    tipoDoc = "Horizonte",
+                    propriedades =
+                        listOf(
+                            PropriedadeDocWire(1L, "Status", "selecao", "Em andamento"),
+                            PropriedadeDocWire(2L, "Prioridade", "selecao", "Alta"),
+                        ),
+                    corpo = "# Titulo\n\nCorpo markdown.",
+                    atualizadoEm = "2026-12-23T12:00:00Z",
+                    notas =
+                        listOf(
+                            NotaDocWire(
+                                id = 10L,
+                                texto = "Onda 2A pronta",
+                                autor = "Paulo",
+                                criadoEm = "2026-12-23T11:30:00Z",
+                                editadoEm = null,
+                            )
+                        ),
+                ),
+                QuadroRpc.CompanionTerminalListarReq("req-tl1", "ws-1", "item:42"),
+                QuadroRpc.CompanionTerminalListarReq("req-tl2", "ws-1", null),
+                QuadroRpc.CompanionTerminalListarResp("req-tl1", true, listOf(term)),
+                QuadroRpc.CompanionTerminalAbrirReq("req-ta1", "ws-1", "item:42", cols = 100, rows = 30),
+                QuadroRpc.CompanionTerminalAbrirResp("req-ta1", true, term),
+                QuadroRpc.CompanionTerminalAssinar("ws-1", "term-1"),
+                QuadroRpc.CompanionTerminalDesassinar("ws-1", "term-1"),
+                QuadroRpc.CompanionTerminalSaida("ws-1", "term-1", b64Out, encerrado = false),
+                QuadroRpc.CompanionTerminalSaida("ws-1", "term-1", "", encerrado = true),
+                QuadroRpc.CompanionTerminalEscreverReq("req-te1", "ws-1", "term-1", b64Cmd),
+                QuadroRpc.CompanionTerminalEscreverResp("req-te1", true),
+                QuadroRpc.CompanionTerminalRedimensionar("ws-1", "term-1", cols = 120, rows = 40),
+                QuadroRpc.CompanionTerminalFecharReq("req-tf1", "ws-1", "term-1"),
+                QuadroRpc.CompanionTerminalFecharResp("req-tf1", true),
+                QuadroRpc.ConversaListarResp(
+                    requestUuid = "req-cl",
+                    ok = true,
+                    conversas =
+                        listOf(
+                            ConversaResumoWire(
+                                conversaUuid = "conv-1",
+                                titulo = "Onda 2B",
+                                mandatarioDeviceId = "dev-arch",
+                                mandatarioGeracao = 1L,
+                                capacidades = CapacidadesConversa(enviar = true),
+                                mesaChave = "item:42",
+                                documentoCodigo = "4bbbee3",
+                                documentoTitulo = "Atelier Multi-dispositivo",
+                            )
+                        ),
+                ),
+            )
+
+        for (original in quadros) {
+            val json = CodecQuadrosRpc.serializar(original)
+            val obj = JSONObject(json)
+            if (obj.has("bancada_id")) {
+                assertFalse("Chave congelada v1 deve ser bancada_id", obj.has("workspace_id"))
+            }
+            val volta = CodecQuadrosRpc.desserializar(json)
+            assertEquals("Falha de round-trip para ${original.tipo}", original, volta)
+        }
+    }
+
+    @Test
+    fun `decodifica PropriedadeDocWire do Rust com valor string, numero, booleano e array`() {
+        val rustJson =
+            """
+            {
+              "tipo": "companion_documento_ler_resp",
+              "request_uuid": "r-doc",
+              "ok": true,
+              "codigo": "4bbbee3",
+              "titulo": "Doc",
+              "tipo_doc": "Fatia",
+              "propriedades": [
+                {"id": 1, "nome": "Status", "especie": "selecao", "valor": "Fazendo"},
+                {"id": 2, "nome": "Pontos", "especie": "numero", "valor": 8},
+                {"id": 3, "nome": "Ativo", "especie": "booleano", "valor": true},
+                {"id": 4, "nome": "Tags", "especie": "multi", "valor": ["android", "rpc"]}
+              ],
+              "corpo": "Texto",
+              "atualizado_em": "2026-12-23",
+              "notas": []
+            }
+            """
+                .trimIndent()
+        val resp = CodecQuadrosRpc.desserializar(rustJson) as QuadroRpc.CompanionDocumentoLerResp
+        val doc = resp.paraModelo()
+        assertEquals(4, doc.propriedades.size)
+        assertEquals("Fazendo", doc.propriedades[0].valor)
+        assertEquals("8", doc.propriedades[1].valor)
+        assertEquals("true", doc.propriedades[2].valor)
+        assertEquals("android, rpc", doc.propriedades[3].valor)
     }
 }

@@ -13,6 +13,9 @@ internal object Cenario {
             ParRede("mesa", "Mesa", emptyList(), online = false, escopos = emptyList()),
         )
     const val comando = "psql -d custos -v ON_ERROR_STOP=1 -f artefatos/custos.sql"
+    const val mesaCustos = "item:42"
+    const val docCustosCodigo = "4bbbee3"
+    const val terminalDemoId = "term-demo-1"
     val conversas =
         listOf(
             ConversaResumo(
@@ -24,13 +27,142 @@ internal object Cenario {
                 temPastaTrabalho = true,
                 temPlano = true,
                 agente = "antigravity",
+                mesaChave = mesaCustos,
+                documentoCodigo = docCustosCodigo,
+                documentoTitulo = "Painel de custos",
             ),
-            ConversaResumo("b57aa21", "Rotina de ingestão", "arch", CapacidadesConversa(), true, agente = "claude-code"),
-            ConversaResumo("cec2107", "Revisão mensal", "arch", CapacidadesConversa(enviar = true), agente = "codex"),
+            ConversaResumo(
+                "b57aa21",
+                "Rotina de ingestão",
+                "arch",
+                CapacidadesConversa(),
+                true,
+                agente = "claude-code",
+                mesaChave = "geral",
+            ),
+            ConversaResumo(
+                "cec2107",
+                "Revisão mensal",
+                "arch",
+                CapacidadesConversa(enviar = true),
+                agente = "codex",
+                mesaChave = mesaCustos,
+                documentoCodigo = docCustosCodigo,
+                documentoTitulo = "Painel de custos",
+            ),
             // as duas últimas já foram fechadas no PC: aparecem em "Recentes"
-            ConversaResumo("d9324fa", "Catálogo de métricas", "arch", CapacidadesConversa(), aberta = false, agente = "opencode"),
-            ConversaResumo("e998106", "Caderno de decisões", "arch", CapacidadesConversa(), aberta = false, agente = "pi"),
+            ConversaResumo(
+                "d9324fa",
+                "Catálogo de métricas",
+                "arch",
+                CapacidadesConversa(),
+                aberta = false,
+                agente = "opencode",
+                mesaChave = "geral",
+            ),
+            ConversaResumo(
+                "e998106",
+                "Caderno de decisões",
+                "arch",
+                CapacidadesConversa(),
+                aberta = false,
+                agente = "pi",
+                mesaChave = "geral",
+            ),
         )
+    val mesas =
+        listOf(
+            MesaResumo(
+                chave = mesaCustos,
+                titulo = "Painel de custos",
+                documentoCodigo = docCustosCodigo,
+                documentoTipo = "Horizonte",
+                aberta = true,
+                ativa = true,
+                conversasAtivas = 2,
+                totalConversas = 2,
+                pendencias = 2,
+                terminaisAtivos = 1,
+                abas =
+                    listOf(
+                        AbaMesa("documento", "Painel de custos", docCustosCodigo, ativa = false),
+                        AbaMesa("conversa", "Painel de custos", painel, ativa = true),
+                        AbaMesa("conversa", "Revisão mensal", "cec2107", ativa = false),
+                        AbaMesa("terminal", "bash · custos", terminalDemoId, ativa = false),
+                    ),
+            ),
+            MesaResumo(
+                chave = "geral",
+                titulo = "Geral",
+                aberta = true,
+                ativa = false,
+                conversasAtivas = 1,
+                totalConversas = 3,
+                pendencias = 0,
+                terminaisAtivos = 0,
+                abas =
+                    listOf(
+                        AbaMesa("conversa", "Rotina de ingestão", "b57aa21", ativa = true),
+                    ),
+            ),
+        )
+    val documentoCustos =
+        DocumentoDetalhe(
+            codigo = docCustosCodigo,
+            titulo = "Painel de custos",
+            tipoDoc = "Horizonte",
+            propriedades =
+                listOf(
+                    PropriedadeDoc("Status", "Em andamento"),
+                    PropriedadeDoc("Prioridade", "Alta"),
+                    PropriedadeDoc("Área", "Finanças"),
+                ),
+            corpo =
+                """
+                # Painel de custos por equipe
+
+                Consolidado mensal dos gastos de infraestrutura e processamento em lote, removendo estornos internos.
+
+                ## Destaques de novembro
+                - Queda geral de **12%** em relação a outubro
+                - Maior economia veio da migração do pipeline em lote
+                - Consulta SQL pronta em `artefatos/custos.sql`
+
+                ```sql
+                SELECT equipe, SUM(valor_liquido) AS total
+                FROM custos_mensais
+                WHERE competencia = '2026-11'
+                GROUP BY equipe;
+                ```
+                """
+                    .trimIndent(),
+            atualizadoEm = "2026-12-23 11:40",
+            notas =
+                listOf(
+                    NotaDoc(
+                        autor = "Paulo",
+                        criadoEm = "Hoje · 11:25",
+                        texto = "Validar estornos de novembro antes de fechar a visão executiva.",
+                    ),
+                    NotaDoc(
+                        autor = "Antigravity",
+                        criadoEm = "Ontem · 18:10",
+                        texto = "Consulta ajustada para ignorar lançamentos duplicados do lote 4.",
+                    ),
+                ),
+        )
+    val terminais =
+        listOf(
+            TerminalResumo(
+                terminalId = terminalDemoId,
+                mesaChave = mesaCustos,
+                titulo = "bash · custos",
+                cwdRelativo = "itens/$docCustosCodigo",
+                ativo = true,
+            )
+        )
+    const val saidaTerminalInicial =
+        "$ pwd\n~/atelier/workspaces/principal/itens/4bbbee3\n$ git status -sb\n## main\n M artefatos/custos.sql\n$ "
     val eventos =
         listOf(
             EventoConversa(

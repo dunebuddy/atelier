@@ -32,6 +32,17 @@ class PreviewCompanionRepository(
     override val workspaceAtivo = MutableStateFlow<String?>(Cenario.workspaces.first())
     override val somenteLeitura = MutableStateFlow(false)
     override val paresRede = MutableStateFlow(Cenario.pares)
+    override val mesas = MutableStateFlow(Cenario.mesas)
+    override val mesaAtiva = MutableStateFlow<String?>(Cenario.mesaCustos)
+    override val documentoAtual = MutableStateFlow<DocumentoDetalhe?>(Cenario.documentoCustos)
+    override val carregandoDocumento = MutableStateFlow(false)
+    override val terminais = MutableStateFlow(Cenario.terminais)
+    override val terminalAtivo = MutableStateFlow<String?>(Cenario.terminalDemoId)
+    override val saidaTerminal = MutableStateFlow(Cenario.saidaTerminalInicial)
+    override val terminalEncerrado = MutableStateFlow(false)
+    private var proximoTerminal = 2
+    private val saidasPorTerminal =
+        mutableMapOf(Cenario.terminalDemoId to Cenario.saidaTerminalInicial)
     override val pergunta =
         MutableStateFlow(
             CartaoPergunta(
@@ -240,5 +251,89 @@ class PreviewCompanionRepository(
                 MensagemSwarm(canal, "Paulo", "Você", "@celular/01", texto.trim())
         }
         if (canal == Cenario.canal) resolver(TipoPendencia.AJUDA)
+    }
+
+    override suspend fun selecionarMesa(mesaChave: String) {
+        mesaAtiva.value = mesaChave
+        val mesa = mesas.value.firstOrNull { it.chave == mesaChave }
+        documentoAtual.value =
+            if (mesa?.documentoCodigo == Cenario.docCustosCodigo) Cenario.documentoCustos else null
+        atualizarTerminais(mesaChave)
+    }
+
+    override suspend fun carregarDocumento(codigo: String) {
+        documentoAtual.value =
+            if (codigo.trim().removePrefix("#").equals(Cenario.docCustosCodigo, ignoreCase = true))
+                Cenario.documentoCustos
+            else null
+    }
+
+    override suspend fun atualizarTerminais(mesaChave: String?) {
+        val filtrados =
+            if (mesaChave == null) Cenario.terminais
+            else terminais.value.filter { it.mesaChave == mesaChave }.ifEmpty {
+                Cenario.terminais.filter { it.mesaChave == mesaChave }
+            }
+        terminais.value = filtrados
+        if (terminalAtivo.value != null && filtrados.none { it.terminalId == terminalAtivo.value }) {
+            terminalAtivo.value = filtrados.firstOrNull()?.terminalId
+            saidaTerminal.value = terminalAtivo.value?.let { saidasPorTerminal[it].orEmpty() }.orEmpty()
+            terminalEncerrado.value = false
+        }
+    }
+
+    override suspend fun abrirTerminal(mesaChave: String, cols: Int, rows: Int) {
+        val num = proximoTerminal++
+        val id = "term-demo-$num"
+        val novo =
+            TerminalResumo(
+                terminalId = id,
+                mesaChave = mesaChave,
+                titulo = "bash $num",
+                cwdRelativo = if (mesaChave == Cenario.mesaCustos) "itens/${Cenario.docCustosCodigo}" else ".",
+                ativo = true,
+            )
+        val inicial = "$ # sessão demo ($id)\n$ "
+        saidasPorTerminal[id] = inicial
+        terminais.update { it + novo }
+        assinarTerminal(id)
+    }
+
+    override suspend fun assinarTerminal(terminalId: String) {
+        terminalAtivo.value = terminalId
+        terminalEncerrado.value = false
+        saidaTerminal.value = saidasPorTerminal[terminalId] ?: "$ "
+    }
+
+    override suspend fun desassinarTerminal() {
+        terminalAtivo.value = null
+        saidaTerminal.value = ""
+        terminalEncerrado.value = false
+    }
+
+    override suspend fun escreverTerminal(dados: ByteArray) {
+        val id = terminalAtivo.value ?: return
+        val texto = String(dados, Charsets.UTF_8)
+        val eco =
+            when {
+                dados.size == 1 && dados[0] == 3.toByte() -> "^C\n$ "
+                texto.trim() == "clear" -> ""
+                else -> "${texto.trimEnd('\r', '\n')}\n$ "
+            }
+        val novo =
+            if (texto.trim() == "clear") "$ "
+            else AnsiTerminal.aplicar(saidaTerminal.value, eco)
+        saidasPorTerminal[id] = novo
+        saidaTerminal.value = novo
+    }
+
+    override suspend fun fecharTerminal(terminalId: String) {
+        saidasPorTerminal.remove(terminalId)
+        terminais.update { it.filterNot { t -> t.terminalId == terminalId } }
+        if (terminalAtivo.value == terminalId) {
+            terminalAtivo.value = terminais.value.firstOrNull()?.terminalId
+            saidaTerminal.value = terminalAtivo.value?.let { saidasPorTerminal[it].orEmpty() }.orEmpty()
+            terminalEncerrado.value = false
+        }
     }
 }

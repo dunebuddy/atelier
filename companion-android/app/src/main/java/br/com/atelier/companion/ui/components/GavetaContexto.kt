@@ -1,8 +1,10 @@
 package br.com.atelier.companion.ui.components
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.*
@@ -11,7 +13,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import br.com.atelier.companion.data.CompanionRepository
@@ -26,6 +28,7 @@ fun GavetaContexto(
     atender: (PendenciaAtencao) -> Unit,
     swarm: (String) -> Unit,
     trocarWorkspace: (String) -> Unit = {},
+    selecionarMesa: (String) -> Unit = {},
     pcConectadoNome: String? = null,
     aoVerTela: (() -> Unit)? = null,
     preferencias: () -> Unit,
@@ -33,12 +36,23 @@ fun GavetaContexto(
     var busca by rememberSaveable { mutableStateOf("") }
     var outros by rememberSaveable { mutableStateOf(false) }
     val conversas by repo.conversas.collectAsState()
+    val mesas by repo.mesas.collectAsState()
+    val mesaAtiva by repo.mesaAtiva.collectAsState()
     val pendencias by repo.pendencias.collectAsState()
     val canais by repo.canais.collectAsState()
     val workspaces by repo.workspacesAutorizados.collectAsState()
     val workspaceAtivo by repo.workspaceAtivo.collectAsState()
     val filtradas =
         conversas.filter { it.titulo.contains(busca, true) || it.id.contains(busca, true) }
+    val mesasFiltradas =
+        mesas.filter { m ->
+            busca.isBlank() ||
+                m.titulo.contains(busca, true) ||
+                m.chave.contains(busca, true) ||
+                (m.documentoCodigo?.contains(busca, true) == true) ||
+                (m.documentoTipo?.contains(busca, true) == true) ||
+                m.abas.any { it.titulo.contains(busca, true) }
+        }
     val atencao =
         pendencias.filter { p ->
             p.titulo.contains(busca, true) ||
@@ -104,76 +118,136 @@ fun GavetaContexto(
                 atender(p)
             }
         }
-        // Conversas ativas = TODAS as dos workspaces ligados no PC (abertas ou com o agente
-        // trabalhando), sem cortar. Quem espera você e quem está respondendo vêm primeiro.
-        val ativas =
-            filtradas
-                .filter { it.ativa }
-                .sortedWith(
-                    compareByDescending<ConversaResumo> { c -> pendencias.any { it.destino == c.id } }
-                        .thenByDescending { it.emAndamento }
-                )
-        item { Secao("Conversas ativas", ativas.size) }
-        if (ativas.isEmpty())
-            item {
-                Text(
-                    "Nenhuma conversa ativa no PC",
-                    color = cores.textSecondary,
-                    style = tipos.bodyMedium,
-                )
+        if (mesas.isNotEmpty()) {
+            item { Secao("Bancadas", mesasFiltradas.size) }
+            if (mesasFiltradas.isEmpty()) {
+                item {
+                    Text(
+                        "Nenhuma bancada encontrada",
+                        color = cores.textSecondary,
+                        style = tipos.bodyMedium,
+                    )
+                }
             }
-        items(ativas, key = { "ativa_${it.id}" }) { c ->
-            val esperando = pendencias.any { it.destino == c.id }
-            Linha(
-                if (c.id == atual) Icons.Outlined.RadioButtonChecked
-                else Icons.Outlined.ChatBubbleOutline,
-                c.titulo,
-                detalheDaConversa(c, esperando),
-                destaque = c.id == atual,
-                marca =
-                    c.agente?.let { ag ->
-                        {
-                            Box(
-                                Modifier.size(22.dp)
-                                    .then(
-                                        if (c.id == atual)
-                                            Modifier.border(1.5.dp, cores.link, CircleShape)
-                                        else Modifier
-                                    ),
-                                Alignment.Center,
-                            ) {
-                                IconeAgente(ag, tamanho = 18.dp)
+            items(mesasFiltradas, key = { "mesa_${it.chave}" }) { mesa ->
+                val selecionada = mesa.chave == mesaAtiva
+                val modLinha =
+                    Modifier.testTag("mesa_${mesa.chave}")
+                        .then(
+                            if (selecionada)
+                                Modifier.clip(formas.small)
+                                    .background(cores.surfaceInset)
+                                    .border(1.dp, cores.link.copy(alpha = 0.45f), formas.small)
+                            else Modifier
+                        )
+                Linha(
+                    icone =
+                        if (mesa.documentoCodigo != null) Icons.Outlined.Description
+                        else Icons.Outlined.SpaceDashboard,
+                    titulo = mesa.titulo,
+                    detalhe = detalheDaMesa(mesa),
+                    destaque = selecionada,
+                    modifier = modLinha,
+                    fim = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (mesa.conversasAtivas > 0) {
+                                Box(
+                                    Modifier.size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(cores.sobreSucesso)
+                                        .testTag("mesa_ativa_indicador_${mesa.chave}")
+                                )
+                            }
+                            if (mesa.pendencias > 0) {
+                                Badge(
+                                    containerColor = cores.primary,
+                                    contentColor = cores.onPrimary,
+                                ) {
+                                    Text("${mesa.pendencias}")
+                                }
                             }
                         }
                     },
-                fim = {
-                    if (c.emAndamento)
-                        CircularProgressIndicator(
-                            Modifier.size(16.dp).testTag("indicador_respondendo"),
-                            strokeWidth = 2.dp,
-                            color = cores.link,
-                        )
-                },
-            ) {
-                abrir(c.id)
+                ) {
+                    selecionarMesa(mesa.chave)
+                }
             }
-        }
-        // Recentes só existe quando há conversa fechada no PC (não ativa).
-        val recentes = filtradas.filter { !it.ativa }
-        if (recentes.isNotEmpty()) {
-            item { Secao("Recentes", recentes.size) }
-            items(
-                if (busca.isNotBlank()) recentes else recentes.take(LIMITE_RECENTES),
-                key = { "recente_${it.id}" },
-            ) { c ->
+        } else {
+            // Fallback gracioso para servidores antigos que ainda não enviam `mesas`:
+            val ativas =
+                filtradas
+                    .filter { it.ativa }
+                    .sortedWith(
+                        compareByDescending<ConversaResumo> { c ->
+                                pendencias.any { it.destino == c.id }
+                            }
+                            .thenByDescending { it.emAndamento }
+                    )
+            item { Secao("Conversas ativas", ativas.size) }
+            if (ativas.isEmpty())
+                item {
+                    Text(
+                        "Nenhuma conversa ativa no PC",
+                        color = cores.textSecondary,
+                        style = tipos.bodyMedium,
+                    )
+                }
+            items(ativas, key = { "ativa_${it.id}" }) { c ->
+                val esperando = pendencias.any { it.destino == c.id }
                 Linha(
                     if (c.id == atual) Icons.Outlined.RadioButtonChecked
                     else Icons.Outlined.ChatBubbleOutline,
                     c.titulo,
-                    c.agente?.let(NomeAgente::formatar),
+                    detalheDaConversa(c, esperando),
                     destaque = c.id == atual,
+                    marca =
+                        c.agente?.let { ag ->
+                            {
+                                Box(
+                                    Modifier.size(22.dp)
+                                        .then(
+                                            if (c.id == atual)
+                                                Modifier.border(1.5.dp, cores.link, CircleShape)
+                                            else Modifier
+                                        ),
+                                    Alignment.Center,
+                                ) {
+                                    IconeAgente(ag, tamanho = 18.dp)
+                                }
+                            }
+                        },
+                    fim = {
+                        if (c.emAndamento)
+                            CircularProgressIndicator(
+                                Modifier.size(16.dp).testTag("indicador_respondendo"),
+                                strokeWidth = 2.dp,
+                                color = cores.link,
+                            )
+                    },
                 ) {
                     abrir(c.id)
+                }
+            }
+            // Recentes só existe quando há conversa fechada no PC (não ativa).
+            val recentes = filtradas.filter { !it.ativa }
+            if (recentes.isNotEmpty()) {
+                item { Secao("Recentes", recentes.size) }
+                items(
+                    if (busca.isNotBlank()) recentes else recentes.take(LIMITE_RECENTES),
+                    key = { "recente_${it.id}" },
+                ) { c ->
+                    Linha(
+                        if (c.id == atual) Icons.Outlined.RadioButtonChecked
+                        else Icons.Outlined.ChatBubbleOutline,
+                        c.titulo,
+                        c.agente?.let(NomeAgente::formatar),
+                        destaque = c.id == atual,
+                    ) {
+                        abrir(c.id)
+                    }
                 }
             }
         }
@@ -240,3 +314,20 @@ internal fun detalheDaConversa(c: ConversaResumo, esperando: Boolean): String =
             },
         )
         .joinToString(" · ")
+
+/** Subtítulo da Bancada: `#4bbbee3 · Horizonte · 2 chats · 1 bash` ou `ativa`. */
+internal fun detalheDaMesa(m: MesaResumo): String {
+    val partes = mutableListOf<String>()
+    m.documentoTipo?.takeIf { it.isNotBlank() }?.let(partes::add)
+    m.documentoCodigo?.takeIf { it.isNotBlank() }?.let { partes.add("#$it") }
+    if (m.totalConversas > 0) {
+        partes.add(if (m.totalConversas == 1) "1 chat" else "${m.totalConversas} chats")
+    }
+    if (m.terminaisAtivos > 0) {
+        partes.add(if (m.terminaisAtivos == 1) "1 bash" else "${m.terminaisAtivos} bash")
+    }
+    if (partes.isEmpty() && (m.conversasAtivas > 0 || m.aberta)) {
+        partes.add("ativa")
+    }
+    return partes.joinToString(" · ")
+}

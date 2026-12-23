@@ -16,7 +16,7 @@ mod texto;
 
 pub use rotas::dominio;
 pub use chamar::{conversa_apagada, conversa_arquivada, do_chat, pendente, Licenca, NoAtor, Pedido};
-pub use tela::{agente_mudou, bancadas_mudaram, pergunta_aberta};
+pub use tela::{agente_mudou, workspaces_mudaram, pergunta_aberta};
 
 /// Companion (RPC): o canal só tem agentes de bancadas privadas (`privado_local`, nunca sai da máquina)?
 pub fn canal_privado_local_para_rpc(c: &rusqlite::Connection, canal: i64) -> crate::db::Res<bool> {
@@ -28,7 +28,7 @@ pub fn canal_privado_local_para_rpc(c: &rusqlite::Connection, canal: i64) -> cra
 /// (opt-in explícito em `conversas_companion_permitidas`, bloqueio de `yolo`, autoria remota estruturada e
 /// chamado gravado com `origem_remota = 1`, `autorizado_rpc = 1`, `licenca = 'pede'` e `licenca_teto = 'pede'`).
 pub fn responder_ajuda_companion(
-    bancada: &str,
+    workspace: &str,
     canal: i64,
     texto: &str,
     mandatario_local_device_id: &str,
@@ -37,7 +37,7 @@ pub fn responder_ajuda_companion(
     companion_nome: &str,
 ) -> crate::db::Res<i64> {
     chamar::responder_ajuda_companion(
-        bancada,
+        workspace,
         canal,
         texto,
         mandatario_local_device_id,

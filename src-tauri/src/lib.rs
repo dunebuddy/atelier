@@ -2,7 +2,7 @@ mod teclas;
 #[cfg(windows)]
 mod teclas_windows;
 
-use atelier_core::{api, bancada};
+use atelier_core::{api, workspace};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, WindowEvent};
@@ -40,7 +40,7 @@ fn trazer_para_frente(app: &tauri::AppHandle) {
     }
 }
 
-/// O que toda janela do atelier precisa ao nascer (a principal, a de outra bancada e a solta). Janela nova no código
+/// O que toda janela do atelier precisa ao nascer (a principal, a de outro workspace e a solta). Janela nova no código
 /// passa por aqui: sem isso ela fica sem microfone no Linux.
 fn preparar_janela(janela: &tauri::WebviewWindow) {
     #[cfg(windows)]
@@ -281,31 +281,42 @@ async fn atualizar_sozinho(app: tauri::AppHandle) {
     }
 }
 
-/// Rótulo da janela de uma bancada (o mesmo caminho dá sempre o mesmo rótulo: uma janela por bancada).
-fn rotulo_da_bancada(caminho: &str) -> String {
+/// Rótulo da janela de um workspace (o mesmo caminho dá sempre o mesmo rótulo: uma janela por workspace).
+fn rotulo_do_workspace(caminho: &str) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     caminho.trim().trim_end_matches(['\\', '/']).to_lowercase().replace('/', "\\").hash(&mut h);
-    format!("bancada-{:016x}", h.finish())
+    format!("workspace-{:016x}", h.finish())
 }
 
-/// Abre a bancada numa janela nova (ou traz para a frente a que já está com ela). A janela principal é a da bancada
-/// ativa: pedir a ativa só traz a principal. `abrir` (código de documento, ou `conversa/<número>`) é aberto quando a
+/// Abre o workspace numa janela nova (ou traz para a frente a que já está com ela). A janela principal é a do workspace
+/// ativo: pedir o ativo só traz a principal. `abrir` (código de documento, ou `conversa/<número>`) é aberto quando a
 /// janela carrega.
 // Criar janela num comando síncrono trava o WebView2 no Windows (a janela nova fica branca e nada fecha): os
 // comandos que abrem janela são `async`.
 #[tauri::command]
-async fn abrir_janela_bancada(app: tauri::AppHandle, caminho: String, nome: String, abrir: Option<String>) -> Result<(), String> {
-    abrir_bancada_em_janela(app, caminho, nome, abrir)
+async fn abrir_janela_workspace(app: tauri::AppHandle, caminho: String, nome: String, abrir: Option<String>) -> Result<(), String> {
+    abrir_workspace_em_janela(app, caminho, nome, abrir)
 }
 
-fn abrir_bancada_em_janela(app: tauri::AppHandle, caminho: String, nome: String, abrir: Option<String>) -> Result<(), String> {
-    let ativa = bancada::carregar().ativa().map(|b| b.caminho.clone()).unwrap_or_default();
-    if bancada::mesmo_caminho(&ativa, &caminho) && abrir.is_none() {
+/// Alias do comando chamado pela tela durante a transição para a v0.8.
+#[tauri::command]
+async fn abrir_janela_bancada(app: tauri::AppHandle, caminho: String, nome: String, abrir: Option<String>) -> Result<(), String> {
+    abrir_janela_workspace(app, caminho, nome, abrir).await
+}
+
+fn seletores_da_janela(codificado: &str) -> String {
+    let valor = codificado.replace('%', "%25").replace('&', "%26").replace('#', "%23");
+    format!("workspace={valor}&bancada={valor}")
+}
+
+fn abrir_workspace_em_janela(app: tauri::AppHandle, caminho: String, nome: String, abrir: Option<String>) -> Result<(), String> {
+    let ativa = workspace::carregar().ativa().map(|b| b.caminho.clone()).unwrap_or_default();
+    if workspace::mesmo_caminho(&ativa, &caminho) && abrir.is_none() {
         trazer_para_frente(&app);
         return Ok(());
     }
-    let rotulo = if bancada::mesmo_caminho(&ativa, &caminho) { "main".to_string() } else { rotulo_da_bancada(&caminho) };
+    let rotulo = if workspace::mesmo_caminho(&ativa, &caminho) { "main".to_string() } else { rotulo_do_workspace(&caminho) };
     if let Some(w) = app.get_webview_window(&rotulo) {
         if rotulo == "main" {
             trazer_para_frente(&app);
@@ -319,10 +330,10 @@ fn abrir_bancada_em_janela(app: tauri::AppHandle, caminho: String, nome: String,
         }
         return Ok(());
     }
-    let mut url = format!("index.html?bancada={}", api::codificar_bancada(&caminho).replace('%', "%25").replace('&', "%26").replace('#', "%23"));
+    let mut url = format!("index.html?{}", seletores_da_janela(&api::codificar_workspace(&caminho)));
     if let Some(c) = abrir {
         // o código e, se for link de arquivo, o caminho (com espaço, & ou # codificados)
-        url.push_str(&format!("&abrir={}", api::codificar_bancada(&c)));
+        url.push_str(&format!("&abrir={}", api::codificar_workspace(&c)));
     }
     let w = tauri::WebviewWindowBuilder::new(&app, &rotulo, tauri::WebviewUrl::App(url.into()))
         .title(format!("atelier · {nome}"))
@@ -336,23 +347,24 @@ fn abrir_bancada_em_janela(app: tauri::AppHandle, caminho: String, nome: String,
     Ok(())
 }
 
-/// A janelinha destacada: uma aba numa janela pequena (`?solta=<rota em JSON>`), com a bancada da janela que pediu.
+/// A janelinha destacada: uma aba numa janela pequena (`?solta=<rota em JSON>`), com o workspace da janela que pediu.
 /// `x`/`y`: onde a aba foi solta ao ser arrastada para fora (posição na tela); sem eles, o sistema escolhe.
 #[tauri::command]
 /// `origem`: o rótulo da janela de onde saiu (o "devolver" manda a aba de volta para ela).
-async fn abrir_janela_solta(app: tauri::AppHandle, rota: String, titulo: String, bancada: Option<String>, largura: Option<f64>, altura: Option<f64>, x: Option<f64>, y: Option<f64>, origem: Option<String>, de: Option<String>) -> Result<(), String> {
+async fn abrir_janela_solta(app: tauri::AppHandle, rota: String, titulo: String, workspace: Option<String>, bancada: Option<String>, largura: Option<f64>, altura: Option<f64>, x: Option<f64>, y: Option<f64>, origem: Option<String>, de: Option<String>) -> Result<(), String> {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     // a rota vem codificada pela tela (encodeURIComponent): vai como está
     let mut url = format!("index.html?solta={rota}");
-    if let Some(b) = bancada.filter(|b| !b.is_empty()) {
+    if let Some(b) = workspace.filter(|b| !b.is_empty()).or_else(|| bancada.filter(|b| !b.is_empty())) {
         // já vem codificada (como a API recebe); na URL, o % vira %25
-        url.push_str(&format!("&bancada={}", b.replace('%', "%25").replace('&', "%26").replace('#', "%23")));
+        url.push('&');
+        url.push_str(&seletores_da_janela(&b));
     }
     if let Some(o) = origem.filter(|o| o.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
         url.push_str(&format!("&origem={o}"));
     }
-    // de onde saiu (workspace, painel, aba seguinte): vem codificado pela tela (encodeURIComponent)
+    // de onde saiu (bancada, painel, aba seguinte): vem codificado pela tela (encodeURIComponent)
     if let Some(d) = de.filter(|d| d.chars().all(|c| c.is_ascii_alphanumeric() || "-_.!~*'()%".contains(c))) {
         url.push_str(&format!("&de={d}"));
     }
@@ -451,22 +463,36 @@ async fn abrir_janela_site(app: tauri::AppHandle, url: String, titulo: Option<St
     Ok(())
 }
 
-/// Um link `atelier://...`: `doc/<código>` abre o documento na janela da bancada dele (abrindo a janela se for de
-/// outra); `visao/<nome>` e o resto vão para a janela principal, que sabe abrir.
+fn workspace_no_link(query: &str) -> Option<String> {
+    let seletor = |prefixo| query.split('&')
+        .filter_map(|p| p.strip_prefix(prefixo))
+        .map(|v| api::decodificar_workspace(&v.replace('+', " ")))
+        .find(|v| !v.trim().is_empty());
+    seletor("workspace=").or_else(|| seletor("bancada="))
+}
+
+/// Abre links de workspace e resolve a janela de links de documento.
 fn tratar_link(app: &tauri::AppHandle, url: &str) {
     let resto = url.trim().trim_start_matches("atelier://").trim_end_matches('/');
-    // `doc/<código>` ou `doc/<código>/<caminho do arquivo>`, com `?bancada=<nome>` opcional (diz onde olhar primeiro);
-    // `item/` é o nome antigo de `doc/`
+    if let Some(nome) = resto.strip_prefix("workspace/").or_else(|| resto.strip_prefix("bancada/")) {
+        let nome = api::decodificar_workspace(nome);
+        let cfg = workspace::carregar();
+        if let Some(w) = cfg.workspaces.into_iter().find(|w| w.nome.eq_ignore_ascii_case(&nome)) {
+            let _ = abrir_workspace_em_janela(app.clone(), w.caminho, w.nome, None);
+            return;
+        }
+    }
+    // `item/` é o alias legado de `doc/`.
     if let Some(parte) = resto.strip_prefix("doc/").or_else(|| resto.strip_prefix("item/")) {
         let (alvo, query) = parte.split_once('?').unwrap_or((parte, ""));
         let codigo = alvo.split('/').next().unwrap_or_default().trim_start_matches('#').to_lowercase();
-        let pedida = query.split('&').find_map(|p| p.strip_prefix("bancada=")).map(|n| n.replace("%20", " ").replace('+', " "));
-        let cfg = bancada::carregar();
+        let pedida = workspace_no_link(query);
+        let cfg = workspace::carregar();
         let ativa = cfg.ativa().map(|b| b.caminho.clone()).unwrap_or_default();
-        let na_pedida = pedida.and_then(|n| cfg.bancadas.iter().find(|b| b.nome.eq_ignore_ascii_case(&n)).cloned());
-        match na_pedida.or_else(|| bancada::achar_codigo(&codigo)) {
-            Some(b) if !bancada::mesmo_caminho(&b.caminho, &ativa) => {
-                let _ = abrir_bancada_em_janela(app.clone(), b.caminho, b.nome, Some(alvo.to_string()));
+        let na_pedida = pedida.and_then(|n| cfg.workspaces.iter().find(|b| b.nome.eq_ignore_ascii_case(&n)).cloned());
+        match na_pedida.or_else(|| workspace::achar_codigo(&codigo)) {
+            Some(b) if !workspace::mesmo_caminho(&b.caminho, &ativa) => {
+                let _ = abrir_workspace_em_janela(app.clone(), b.caminho, b.nome, Some(alvo.to_string()));
                 return;
             }
             _ => {}
@@ -583,7 +609,7 @@ pub fn run() {
     atelier_core::queda::registrar(env!("CARGO_PKG_VERSION"));
     // quanto demora cada etapa (só neste computador); aqui começa a contar o "abrir o app até pronto"
     atelier_core::telemetria::ligar(env!("CARGO_PKG_VERSION"));
-    let estado = api::Estado::iniciar().unwrap_or_else(|e| panic!("não abri a bancada: {e}"));
+    let estado = api::Estado::iniciar().unwrap_or_else(|e| panic!("não abri o workspace: {e}"));
     let token_rede = TokenRedeJanela(estado.rede.token_sessao_janela().to_string());
 
     tauri::Builder::default()
@@ -674,19 +700,19 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![abrir_janela_solta, abrir_janela_bancada, abrir_janela_site, link_inicial, seguir_link, reiniciar_app, arquivos_copiados, imagem_solta, repor_ponteiro, colar_na_tela, token_rede_janela, teclas::atalhos_da_janela])
+        .invoke_handler(tauri::generate_handler![abrir_janela_solta, abrir_janela_workspace, abrir_janela_bancada, abrir_janela_site, link_inicial, seguir_link, reiniciar_app, arquivos_copiados, imagem_solta, repor_ponteiro, colar_na_tela, token_rede_janela, teclas::atalhos_da_janela])
         .on_window_event(|janela, ev| match ev {
             // "fechar vai para a bandeja" (Configurações → Geral): o × só esconde; sair é pelo menu da bandeja.
-            // As janelas de outras bancadas fecham de verdade.
+            // As janelas de outros workspaces fecham de verdade.
             WindowEvent::CloseRequested { api, .. } => {
-                if janela.label() == "main" && bancada::carregar().preferencias.captura.bandeja {
+                if janela.label() == "main" && workspace::carregar().preferencias.captura.bandeja {
                     api.prevent_close();
                     esconder(janela.app_handle());
                 }
             }
             // "minimizar vai para a bandeja": minimizada, some da barra de tarefas
             WindowEvent::Resized(_) => {
-                if janela.label() == "main" && janela.is_minimized().unwrap_or(false) && bancada::carregar().preferencias.janela.minimizar_bandeja {
+                if janela.label() == "main" && janela.is_minimized().unwrap_or(false) && workspace::carregar().preferencias.janela.minimizar_bandeja {
                     // esconde ainda minimizada (sem piscar); trazer_para_frente mostra e restaura
                     esconder(janela.app_handle());
                 }
@@ -706,6 +732,14 @@ pub fn run() {
 #[cfg(test)]
 mod testes_site {
     use super::*;
+
+    #[test]
+    fn janelas_e_links_aceitam_os_seletores_de_workspace() {
+        assert!(rotulo_do_workspace(r"C:\Projetos\atelier").starts_with("workspace-"));
+        assert_eq!(seletores_da_janela("C:%5COficina%20A"), "workspace=C:%255COficina%2520A&bancada=C:%255COficina%2520A");
+        assert_eq!(workspace_no_link("bancada=Oficina+Antiga&workspace=Oficina%20S%C3%A3o"), Some("Oficina São".into()));
+        assert_eq!(workspace_no_link("workspace=&bancada=Oficina+Antiga"), Some("Oficina Antiga".into()));
+    }
 
     #[test]
     fn valida_url_apenas_http_e_https() {

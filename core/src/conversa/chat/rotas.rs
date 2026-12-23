@@ -1,6 +1,6 @@
 //! HTTP e WebSocket do chat, para a tela.
 
-use super::super::{bancada_de, bloqueando, conexao, viva_se_houver, Cmd, R};
+use super::super::{workspace_de, bloqueando, conexao, viva_se_houver, Cmd, R};
 use super::{banco, chamar, falar as falar_ferramenta, tela};
 use crate::api::Banco;
 use crate::db::Erro;
@@ -47,13 +47,13 @@ async fn ambiguos(enderecos: Vec<String>) -> Result<Option<Response>, Erro> {
     Ok(achou.map(|corpo| (StatusCode::CONFLICT, Json(corpo)).into_response()))
 }
 
-fn tudo(bancada: &str) -> Result<Value, Erro> {
-    Ok(json!({ "bancada": bancada, "agentes": tela::agentes(bancada)?, "canais": banco::com(tela::canais)? }))
+fn tudo(workspace: &str) -> Result<Value, Erro> {
+    Ok(json!({ "bancada": workspace, "agentes": tela::agentes(workspace)?, "canais": banco::com(tela::canais)? }))
 }
 
 /// `GET /api/chat`: a bancada aberta, os agentes e os canais.
 pub async fn ler(State(b): State<Banco>) -> R {
-    let banc = bancada_de(&b)?.caminho;
+    let banc = workspace_de(&b)?.caminho;
     Ok(Json(bloqueando(move || tudo(&banc)).await?))
 }
 
@@ -69,7 +69,7 @@ pub async fn mensagens(Path(id): Path<i64>, Query(t): Query<Trecho>) -> R {
 
 /// `POST /api/chat/canais { nome, assunto, membros }` (os endereços)
 pub async fn criar(_: Paulo, State(b): State<Banco>, Json(d): Json<Value>) -> Result<Response, Erro> {
-    let banc = bancada_de(&b)?.caminho;
+    let banc = workspace_de(&b)?.caminho;
     if let Some(r) = ambiguos(textos(&d["membros"])).await? {
         return Ok(r);
     }
@@ -81,7 +81,7 @@ pub async fn criar(_: Paulo, State(b): State<Banco>, Json(d): Json<Value>) -> Re
 /// mesmos que a tela mostrou antes de enviar; sem ninguém, fica como aviso. `todos`: a mensagem tem @todos, e quem não foi
 /// citado pelo nome só acorda conectado. `responde`: a mensagem do pedido de ajuda cuja opção foi clicada.
 pub async fn falar(_: Paulo, State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> Result<Response, Erro> {
-    let banc = bancada_de(&b)?.caminho;
+    let banc = workspace_de(&b)?.caminho;
     // o @ do texto e os de `para`: o que serve a duas máquinas não sai no chute
     let citados: Vec<String> = banco::enderecos(d["texto"].as_str().unwrap_or("")).into_iter().map(|(e, _)| e.to_string()).chain(textos(&d["para"])).collect();
     if let Some(r) = ambiguos(citados).await? {
@@ -94,7 +94,7 @@ pub async fn falar(_: Paulo, State(b): State<Banco>, Path(id): Path<i64>, Json(d
 /// `POST /api/chat/canais/{id} { acao }`: "convidar" (`quem`: endereços), "tirar" (`quem`: um endereço), "encerrar" (`texto`:
 /// a conclusão), "parar", "de_novo" (`mensagem`: o aviso de que o app fechou antes da resposta), "lido" ou "permitir" (`quem`, `evento`, `opcao`: um dos `permissoes` do canal).
 pub async fn mexer(_: Paulo, State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> Result<Response, Erro> {
-    let banc = bancada_de(&b)?.caminho;
+    let banc = workspace_de(&b)?.caminho;
     if d["acao"] == "convidar" {
         if let Some(r) = ambiguos(textos(&d["quem"])).await? {
             return Ok(r);
@@ -115,7 +115,7 @@ pub async fn mexer(_: Paulo, State(b): State<Banco>, Path(id): Path<i64>, Json(d
             }
             "permitir" => {
                 let a = banco::com(|c| banco::membros(c, id))?.into_iter().find(|a| a.endereco == quem);
-                let v = a.and_then(|a| viva_se_houver(&a.bancada, a.conversa?)).ok_or_else(|| Erro::Invalido(format!("{quem} já não espera por isto")))?;
+                let v = a.and_then(|a| viva_se_houver(&a.workspace, a.conversa?)).ok_or_else(|| Erro::Invalido(format!("{quem} já não espera por isto")))?;
                 let _ = v.cmd.send(Cmd::Permissao { evento: d["evento"].as_u64().unwrap_or(0) as usize, opcao: d["opcao"].as_str().unwrap_or("").into() });
                 Ok(())
             }
@@ -127,7 +127,7 @@ pub async fn mexer(_: Paulo, State(b): State<Banco>, Path(id): Path<i64>, Json(d
 
 /// `PATCH /api/chat/agentes/{conversa} { papel }`: vazio tira o papel.
 pub async fn papel(_: Paulo, State(b): State<Banco>, Path(conversa): Path<i64>, Json(d): Json<Value>) -> R {
-    let banc = bancada_de(&b)?.caminho;
+    let banc = workspace_de(&b)?.caminho;
     bloqueando(move || {
         chamar::papel(&banc, &super::super::banco::ler(&conexao(&banc)?, conversa)?, d["papel"].as_str().unwrap_or(""))?;
         Ok(())
@@ -139,15 +139,15 @@ pub async fn papel(_: Paulo, State(b): State<Banco>, Path(conversa): Path<i64>, 
 /// `{op: "agente", agente}` (apareceu ou mudou), `{op: "saiu", id, ficou}` (a conversa foi apagada), `{op: "canal", canal}`,
 /// `{op: "mensagem", canal, mensagem}`. `{op: "atrasou"}`: a tela pede tudo de novo.
 pub async fn ws(_: Paulo, State(b): State<Banco>, ws: WebSocketUpgrade) -> Result<Response, Erro> {
-    let banc = bancada_de(&b)?.caminho;
+    let banc = workspace_de(&b)?.caminho;
     Ok(ws.on_upgrade(move |s| ligar(s, banc)))
 }
 
-async fn ligar(socket: WebSocket, bancada: String) {
+async fn ligar(socket: WebSocket, workspace: String) {
     let (mut tx, mut rx) = socket.split();
     // inscrito antes da foto: o que mudar no meio chega de novo, e nada se perde
     let mut sub = tela::SAIDA.subscribe();
-    let Ok(mut foto) = bloqueando(move || tudo(&bancada)).await else { return };
+    let Ok(mut foto) = bloqueando(move || tudo(&workspace)).await else { return };
     foto["op"] = json!("tudo");
     if tx.send(Message::Text(foto.to_string().into())).await.is_err() {
         return;

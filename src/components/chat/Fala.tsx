@@ -1,14 +1,14 @@
 import { memo } from "react";
 import { Selo } from "../conversa/agentes";
 import { hora } from "../conversa/hora";
-import { Bancada } from "./Bancada";
+import { Workspace } from "./Workspace";
 import { useAgente, useNomes } from "./estado";
 import { Frase } from "./Frase";
 import { TextoDoChat } from "./TextoDoChat";
 import { nomeDoHumano } from "./Quem";
 import type { Mensagem } from "./tipos";
 
-/** Uma mensagem do canal. A do Paulo é o balão da direita, como na conversa; a do agente leva o selo, o papel e a bancada. */
+/** Uma mensagem do canal. A do Paulo é o balão da direita, como na conversa; a do agente leva o selo, o papel e o workspace. */
 export const Fala = memo(function Fala({ fala, curto, foco, verAgente }: { fala: Mensagem; curto: boolean; foco: boolean; verAgente: (id: string, ancora: HTMLElement) => void }) {
   const agente = useAgente(fala.autor), nomes = useNomes();
   const texto = <TextoDoChat texto={fala.texto} curto={curto} citacoes={fala.citacoes} verAgente={verAgente} />;
@@ -29,7 +29,7 @@ export const Fala = memo(function Fala({ fala, curto, foco, verAgente }: { fala:
     <article className={`ch-fala${foco ? " ch-foco" : ""}`} data-msg={fala.id}>
       <button className="ch-fala-selo" onClick={ver} aria-label={`Ver ${nomes.nome(fala.autor)}`}><Selo agente={agente?.agente} tamanho={24} /></button>
       <div>
-        <header><button onClick={ver}>{nomes.nome(fala.autor)}</button><Bancada de={fala.autor} />{aHora}</header>
+        <header><button onClick={ver}>{nomes.nome(fala.autor)}</button><Workspace de={fala.autor} />{aHora}</header>
         {texto}
       </div>
     </article>

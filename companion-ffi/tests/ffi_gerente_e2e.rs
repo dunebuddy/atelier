@@ -1,11 +1,15 @@
 #![cfg(not(target_os = "android"))]
 
+//! E2E do Companion FFI contra o desktop real. Os literais JSON do fio (`bancada_id`,
+//! `bancadas_solicitadas`, `bancadas_autorizadas`) e a chave `sync_meta.bancada_id` são nomes
+//! congelados da v0.7.5: aqui o valor é o id do Workspace.
+
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use atelier_companion_ffi::{ErroCompanionFfi, SessaoTransporteFfi, decodificar_qr_v1};
-use atelier_core::bancada::{self, Bancada, Config};
+use atelier_core::workspace::{self, Config, Workspace};
 use atelier_core::conversa::banco as conversas;
 use atelier_core::db;
 use atelier_core::rede::PapelDispositivo;
@@ -55,11 +59,11 @@ fn pareia_e_troca_rpcs_com_desktop_real_em_loopback() {
         .build()
         .unwrap();
     let dev = DeviceLocal::carregar_ou_criar_em(pasta).unwrap();
-    let pasta_bancada = pasta.join("bancada");
-    std::fs::create_dir_all(pasta_bancada.join("itens")).unwrap();
-    let caminho = pasta_bancada.to_str().unwrap().to_owned();
-    let banco = db::abrir_com_device(bancada::banco_da(&caminho), &dev).unwrap();
-    let bancada_id: String = banco
+    let pasta_workspace = pasta.join("bancada");
+    std::fs::create_dir_all(pasta_workspace.join("itens")).unwrap();
+    let caminho = pasta_workspace.to_str().unwrap().to_owned();
+    let banco = db::abrir_com_device(workspace::banco_da(&caminho), &dev).unwrap();
+    let workspace_id: String = banco
         .query_row(
             "SELECT valor FROM sync_meta WHERE chave = 'bancada_id'",
             [],
@@ -78,15 +82,22 @@ fn pareia_e_troca_rpcs_com_desktop_real_em_loopback() {
     conversas::assumir_arvore_bastao(&banco, conversa_id, &dev.device_id, 1, &dev.os, false)
         .unwrap();
     let conversa_uuid = conversas::uuid_da_conversa(&banco, conversa_id).unwrap();
-    let workspace = pasta_bancada.join("conversas").join(&conversa_uuid);
-    std::fs::create_dir_all(&workspace).unwrap();
+    // A listagem do Companion só mostra conversa viva; aqui a conversa é gravada direto no banco, sem ator.
+    let caminho_viva = caminho.clone();
+    atelier_core::conversa::forcar_estado_viva_para_teste(
+        &caminho,
+        conversa_id,
+        atelier_core::conversa::EstadoVivaResumo { sessao_ligada: true, trabalhando: false, pendencias: 0 },
+    );
+    let pasta_trabalho = pasta_workspace.join("conversas").join(&conversa_uuid);
+    std::fs::create_dir_all(&pasta_trabalho).unwrap();
     let arquivo = vec![0xa5; 600_000]; // cruza a fronteira de dois chunks
-    std::fs::write(workspace.join("arquivo.bin"), &arquivo).unwrap();
+    std::fs::write(pasta_trabalho.join("arquivo.bin"), &arquivo).unwrap();
 
     let mut cfg = Config::default();
     cfg.preferencias.tema = "dracula".into();
     cfg.ativa = Some(caminho.clone());
-    cfg.bancadas.push(Bancada {
+    cfg.workspaces.push(Workspace {
         nome: "E2E Companion".into(),
         caminho,
     });
@@ -106,7 +117,7 @@ fn pareia_e_troca_rpcs_com_desktop_real_em_loopback() {
         .block_on(gerente.criar_rede_pessoal("desktop-e2e".into(), vec!["127.0.0.1".into()], 0))
         .unwrap();
     let dados_qr = desktop
-        .block_on(gerente.iniciar_pareamento(PapelDispositivo::Companion, vec![bancada_id.clone()]))
+        .block_on(gerente.iniciar_pareamento(PapelDispositivo::Companion, vec![workspace_id.clone()]))
         .unwrap();
     let endereco = gerente.enderecos_ouvintes()[0].to_string();
     let qr = decodificar_qr_v1(dados_qr.qr_payload.clone()).unwrap();
@@ -159,7 +170,7 @@ fn pareia_e_troca_rpcs_com_desktop_real_em_loopback() {
     // O JSON segue o CompanionHello de QuadrosRpc.kt, que não carrega request_uuid.
     let hello = json!({
         "tipo": "companion_hello", "protocolo_versao": 1, "app_versao": "0.6.0",
-        "device_id": info.device_id, "bancadas_solicitadas": [bancada_id], "ultimo_cursor_atencao": 0,
+        "device_id": info.device_id, "bancadas_solicitadas": [workspace_id], "ultimo_cursor_atencao": 0,
     });
     let resp = std::thread::scope(|threads| {
         let recebe = threads.spawn(|| proximo_rpc(&ffi, "companion_hello_resp", None));
@@ -169,12 +180,12 @@ fn pareia_e_troca_rpcs_com_desktop_real_em_loopback() {
     assert_eq!(resp["ok"], true, "{resp}");
     assert_eq!(resp["versao"], 1);
     assert_eq!(resp["tema_ativo"], "dracula");
-    assert_eq!(resp["bancadas_autorizadas"], json!([bancada_id]));
+    assert_eq!(resp["bancadas_autorizadas"], json!([workspace_id]));
 
     let pedido = Uuid::new_v4().to_string();
     ffi.enviar_quadro_urgente(
         json!({
-            "tipo": "conversa_listar_req", "request_uuid": pedido, "bancada_id": bancada_id,
+            "tipo": "conversa_listar_req", "request_uuid": pedido, "bancada_id": workspace_id,
         })
         .to_string(),
     )
@@ -186,7 +197,7 @@ fn pareia_e_troca_rpcs_com_desktop_real_em_loopback() {
 
     let pedido = Uuid::new_v4().to_string();
     ffi.enviar_quadro_urgente(json!({
-        "tipo": "conversa_arquivo_abrir_req", "request_uuid": pedido, "bancada_id": bancada_id,
+        "tipo": "conversa_arquivo_abrir_req", "request_uuid": pedido, "bancada_id": workspace_id,
         "conversa_uuid": conversa_uuid, "caminho_relativo": "arquivo.bin", "incluir_diff": false,
     }).to_string()).unwrap();
     let descritor = proximo_rpc(&ffi, "conversa_arquivo_abrir_resp", Some(&pedido));
@@ -199,7 +210,7 @@ fn pareia_e_troca_rpcs_com_desktop_real_em_loopback() {
 
     ffi.enviar_quadro_urgente(
         json!({
-            "tipo": "sinal_atencao_assinar", "bancada_id": bancada_id, "apos_cursor": 0,
+            "tipo": "sinal_atencao_assinar", "bancada_id": workspace_id, "apos_cursor": 0,
         })
         .to_string(),
     )
@@ -208,9 +219,14 @@ fn pareia_e_troca_rpcs_com_desktop_real_em_loopback() {
     conversas::gravar_evento(&banco, conversa_id, 0, &json!({
         "tipo": "pergunta", "titulo": "Pergunta criada no desktop", "resposta": null, "hora": db::agora(),
     })).unwrap();
+    atelier_core::conversa::forcar_estado_viva_para_teste(
+        &caminho_viva,
+        conversa_id,
+        atelier_core::conversa::EstadoVivaResumo { sessao_ligada: true, trabalhando: false, pendencias: 1 },
+    );
     let sinal = proximo_rpc(&ffi, "sinal_atencao", None);
     assert_eq!(sinal["pendencia_tipo"], "pergunta");
-    assert_eq!(sinal["bancada_id"], bancada_id);
+    assert_eq!(sinal["bancada_id"], workspace_id);
     assert_eq!(sinal["destino"], conversa_uuid);
     assert_eq!(sinal["titulo"], "Pergunta criada no desktop");
 

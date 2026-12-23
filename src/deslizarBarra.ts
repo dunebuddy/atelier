@@ -3,7 +3,7 @@
 // a barra é uma camada por cima, que se descobre ou se recolhe, e cada parte da tela vai do lugar antigo ao novo.
 import { useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
-import { TEMPO } from "./trocaDeWorkspace";
+import { TEMPO } from "./trocaDeBancada";
 import { guardar, ler } from "./ui";
 
 /** a coluna de ícones, que fica quando a barra fecha */
@@ -41,7 +41,7 @@ export function mudarBarra(para: boolean | ((f: boolean) => boolean)) {
   alvo = f;
   guardar("sidebarFechada", f);
   const barra = document.querySelector<HTMLElement>(".corpo-app > .sidebar");
-  const tela = [...document.querySelectorAll<HTMLElement>(".corpo-app > .principal > .workspace")].find((x) => x.offsetWidth);
+  const tela = [...document.querySelectorAll<HTMLElement>(".corpo-app > .principal > .bancada")].find((x) => x.offsetWidth);
   if (!barra || !tela || matchMedia("(prefers-reduced-motion: reduce)").matches) { mudar(f); return; }
 
   // as janelas do painel têm o tamanho calculado: pede a conta agora, sem esperar o quadro

@@ -16,9 +16,9 @@ export interface Notificacao {
   lida: boolean;
   /** quem mandou (o agente) */
   de?: string;
-  /** clicar abre isto (um documento, um workspace...) */
+  /** clicar abre isto (um documento, uma bancada...) */
   rota?: Rota;
-  /** clicar vai até este agente (a sessão do terminal dele): o workspace dele, com o foco no terminal */
+  /** clicar vai até este agente (a sessão do terminal dele): a bancada dele, com o foco no terminal */
   agente?: number;
   /** clicar abre o chat neste canal, nesta mensagem; sem ela, no fim */
   canal?: { id: number; mensagem?: number };

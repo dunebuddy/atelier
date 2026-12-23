@@ -15,7 +15,7 @@ use super::tipos::{
 };
 
 /// Prefixo dos escopos de chave de canal de chat (`"canal:<uuid>"`).
-pub const PREFIXO_ESCOPO_CANAL: &str = "canal:";
+pub const PREFIXO_ESCOPO_CANAL: &str = super::contratos_v1::ESCOPO_PREFIXO_CANAL_WIRE;
 
 /// Tipos de eventos suportados no log append-only de dispositivos.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]

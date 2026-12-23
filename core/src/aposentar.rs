@@ -1,7 +1,7 @@
-//! Cold storage dos workspaces: ao arquivar um workspace à mão, a pasta do documento
-//! (`<bancada>/itens/<código>-<título>/`) é compactada em `<bancada>/aposentados/<mesmo nome>.zip` e sai de `itens/`.
+//! Cold storage das bancadas: ao arquivar uma bancada à mão, a pasta do documento
+//! (`<workspace>/itens/<código>-<título>/`) é compactada em `<workspace>/aposentados/<mesmo nome>.zip` e sai de `itens/`.
 //! Antes, a tela mostra o tamanho e os arquivos grandes (> 5 MB) para o Paulo decidir quais vão para a Lixeira em vez
-//! de entrar no zip. Reabrir o workspace descompacta de volta no mesmo lugar. O conteúdo aposentado continua
+//! de entrar no zip. Reabrir a bancada descompacta de volta no mesmo lugar. O conteúdo aposentado continua
 //! pesquisável (`buscar`), sem descompactar. O banco não muda: o documento guarda o caminho da pasta de sempre, e o
 //! zip se acha pelo nome dela.
 
@@ -20,33 +20,33 @@ fn erro(msg: impl Into<String>) -> Erro {
     Erro::Invalido(msg.into())
 }
 
-/// A pasta do documento, se ele tem uma e ela fica dentro da bancada (nada fora dela é compactado nem apagado).
-fn pasta_do_item(conn: &Connection, bancada: &Path, id: i64) -> Res<Option<PathBuf>> {
+/// A pasta do documento, se ele tem uma e ela fica dentro do workspace (nada fora dela é compactado nem apagado).
+fn pasta_do_item(conn: &Connection, workspace: &Path, id: i64) -> Res<Option<PathBuf>> {
     let item = db::ler_item(conn, id)?;
     let Some(p) = item.pasta.filter(|p| !p.trim().is_empty()) else { return Ok(None) };
     let p = PathBuf::from(p);
-    let raiz = bancada.canonicalize().map_err(|e| erro(format!("bancada inacessível: {e}")))?;
+    let raiz = workspace.canonicalize().map_err(|e| erro(format!("workspace inacessível: {e}")))?;
     // a pasta pode já estar aposentada (não existe): confere pelo pai, que existe
     let conferir = if p.exists() { p.clone() } else { p.parent().map(Path::to_path_buf).unwrap_or_default() };
     match conferir.canonicalize() {
         Ok(c) if c.starts_with(&raiz) && c != raiz => Ok(Some(p)),
-        Ok(_) => Err(erro("a pasta deste documento fica fora da bancada: o atelier não compacta nem apaga ela")),
+        Ok(_) => Err(erro("a pasta deste documento fica fora do workspace: o atelier não compacta nem apaga ela")),
         Err(_) => Ok(Some(p)),
     }
 }
 
-/// Onde fica o zip da pasta: `<bancada>/aposentados/<nome da pasta>.zip`.
-pub fn zip_de(bancada: &Path, pasta: &Path) -> PathBuf {
+/// Onde fica o zip da pasta: `<workspace>/aposentados/<nome da pasta>.zip`.
+pub fn zip_de(workspace: &Path, pasta: &Path) -> PathBuf {
     let nome = pasta.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "pasta".into());
-    bancada.join(PASTA).join(format!("{nome}.zip"))
+    workspace.join(PASTA).join(format!("{nome}.zip"))
 }
 
-/// Retorna `(caminho_abs_zip, caminho_rel_zip)` se o documento tem pasta dentro da bancada.
-pub fn zip_relativo_do_item(conn: &Connection, bancada: &Path, id: i64) -> Res<Option<(PathBuf, String)>> {
-    let Some(pasta) = pasta_do_item(conn, bancada, id)? else {
+/// Retorna `(caminho_abs_zip, caminho_rel_zip)` se o documento tem pasta dentro do workspace.
+pub fn zip_relativo_do_item(conn: &Connection, workspace: &Path, id: i64) -> Res<Option<(PathBuf, String)>> {
+    let Some(pasta) = pasta_do_item(conn, workspace, id)? else {
         return Ok(None);
     };
-    let zip = zip_de(bancada, &pasta);
+    let zip = zip_de(workspace, &pasta);
     let nome = zip
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -117,9 +117,9 @@ fn subpastas(raiz: &Path) -> Vec<String> {
 }
 
 /// O que a tela mostra antes de arquivar: se há pasta, quanto ela ocupa e os arquivos grandes (maior primeiro).
-pub fn analisar(conn: &Connection, bancada: &Path, id: i64) -> Res<Value> {
-    let Some(p) = pasta_do_item(conn, bancada, id)? else { return Ok(json!({ "pasta": null })) };
-    let zip = zip_de(bancada, &p);
+pub fn analisar(conn: &Connection, workspace: &Path, id: i64) -> Res<Value> {
+    let Some(p) = pasta_do_item(conn, workspace, id)? else { return Ok(json!({ "pasta": null })) };
+    let zip = zip_de(workspace, &p);
     if !p.is_dir() {
         return Ok(json!({ "pasta": p, "existe": false, "aposentada": zip.is_file(), "zip": zip }));
     }
@@ -132,12 +132,12 @@ pub fn analisar(conn: &Connection, bancada: &Path, id: i64) -> Res<Value> {
 
 /// Compacta a pasta do documento no cold storage e tira ela de `itens/`. `remover`: caminhos relativos (da
 /// análise) que vão para a Lixeira em vez de entrar no zip.
-pub fn aposentar(conn: &Connection, bancada: &Path, id: i64, remover: &[String], autor: &str) -> Res<Value> {
-    let Some(pasta) = pasta_do_item(conn, bancada, id)? else { return Ok(json!({ "aposentada": false, "motivo": "sem pasta" })) };
+pub fn aposentar(conn: &Connection, workspace: &Path, id: i64, remover: &[String], autor: &str) -> Res<Value> {
+    let Some(pasta) = pasta_do_item(conn, workspace, id)? else { return Ok(json!({ "aposentada": false, "motivo": "sem pasta" })) };
     if !pasta.is_dir() {
         return Ok(json!({ "aposentada": false, "motivo": "a pasta não existe" }));
     }
-    let zip = zip_de(bancada, &pasta);
+    let zip = zip_de(workspace, &pasta);
     if zip.exists() {
         return Err(erro(format!("já existe {}: restaure ou tire de lá antes", zip.display())));
     }
@@ -203,7 +203,7 @@ pub fn aposentar(conn: &Connection, bancada: &Path, id: i64, remover: &[String],
     // 4. só agora a pasta sai do disco
     let sobrou = std::fs::remove_dir_all(&temp).err();
     let tam_zip = zip.metadata().map(|m| m.len()).unwrap_or(0);
-    let rel_zip = zip.strip_prefix(bancada).unwrap_or(&zip).to_string_lossy().replace('\\', "/");
+    let rel_zip = zip.strip_prefix(workspace).unwrap_or(&zip).to_string_lossy().replace('\\', "/");
     let mut nota = format!("Pasta aposentada em {rel_zip}: {} arquivos, {} → {} compactado", lista.len(), mb(bytes), mb(tam_zip));
     if n_lixeira > 0 {
         nota.push_str(&format!("; {n_lixeira} arquivo(s) grande(s) para a Lixeira ({})", mb(lixeira)));
@@ -216,10 +216,10 @@ pub fn aposentar(conn: &Connection, bancada: &Path, id: i64, remover: &[String],
     }))
 }
 
-/// Descompacta de volta no lugar de sempre (reabrir o workspace). Sem zip ou com a pasta já de volta, não faz nada.
-pub fn restaurar(conn: &Connection, bancada: &Path, id: i64, autor: &str) -> Res<Value> {
-    let Some(pasta) = pasta_do_item(conn, bancada, id)? else { return Ok(json!({ "restaurada": false })) };
-    let zip = zip_de(bancada, &pasta);
+/// Descompacta de volta no lugar de sempre (reabrir a bancada). Sem zip ou com a pasta já de volta, não faz nada.
+pub fn restaurar(conn: &Connection, workspace: &Path, id: i64, autor: &str) -> Res<Value> {
+    let Some(pasta) = pasta_do_item(conn, workspace, id)? else { return Ok(json!({ "restaurada": false })) };
+    let zip = zip_de(workspace, &pasta);
     if !zip.is_file() {
         return Ok(json!({ "restaurada": false }));
     }
@@ -265,13 +265,13 @@ pub fn restaurar(conn: &Connection, bancada: &Path, id: i64, autor: &str) -> Res
 }
 
 /// Procura um texto no conteúdo aposentado, sem descompactar: no nome dos arquivos e dentro dos que são texto.
-pub fn buscar(bancada: &Path, texto: &str, limite: usize) -> Res<Value> {
+pub fn buscar(workspace: &Path, texto: &str, limite: usize) -> Res<Value> {
     let q = texto.trim().to_lowercase();
     if q.is_empty() {
         return Err(erro("informe o texto"));
     }
     let mut achados = vec![];
-    let mut zips: Vec<PathBuf> = std::fs::read_dir(bancada.join(PASTA))
+    let mut zips: Vec<PathBuf> = std::fs::read_dir(workspace.join(PASTA))
         .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "zip")).collect())
         .unwrap_or_default();
     zips.sort();

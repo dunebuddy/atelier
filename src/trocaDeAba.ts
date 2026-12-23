@@ -1,9 +1,9 @@
 // A troca de aba: a nova entra pelo lado em que está na fileira enquanto a de antes sai pelo outro, como a troca de
-// workspace. As janelas são soltas no painel (sem uma caixa por grupo): o corte anda junto com cada uma, para ela não
+// bancada. As janelas são soltas no painel (sem uma caixa por grupo): o corte anda junto com cada uma, para ela não
 // passar por cima do grupo vizinho.
 import { useLayoutEffect, useRef, type RefObject } from "react";
 import type { Metade } from "./painel";
-import { TEMPO } from "./trocaDeWorkspace";
+import { TEMPO } from "./trocaDeBancada";
 
 export function useTrocaDeAba(palco: RefObject<HTMLElement | null>, metades: Metade[], parado: boolean) {
   const antes = useRef<Map<string, { ativa: string | null; ids: string[] }> | null>(null);

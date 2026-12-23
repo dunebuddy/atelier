@@ -40,13 +40,13 @@ pasta no Explorer/VS Code; o MCP devolve o caminho para o Claude trabalhar lá. 
 trabalho no posto, cria também o item e liga os dois.
 
 **Código do item (decidido em 2026-10-30).** Cada item tem um **código de 7 hexadecimais** (`#a3f9c21`), sorteado
-e único na bancada. Tamanho fixo: o Paulo não quer ID que "começa pequenininho e cresce" (1, 2, 3... nem 00042). É o
+e único no workspace. Tamanho fixo: o Paulo não quer ID que "começa pequenininho e cresce" (1, 2, 3... nem 00042). É o
 que aparece na tela, na busca (Ctrl+K acha pelo código) e no MCP. O id numérico existe só por dentro do banco.
 
 **Modelo de pastas (implementado em 2026-10-30).** O Paulo pediu para não se prender ao
 `trabalhos/<prefixo>-<num>-<slug>` do posto: os prefixos `adot`/`adoh`/`dmd`/`cvll` saem, porque achar pasta à mão
 "se mostrou idiótico". Quem acha é o atelier; a pasta só guarda arquivos.
-- **Dentro da bancada** (ver 3b), fora do repo (dado da empresa): `<bancada>/itens/`.
+- **Dentro do workspace** (ver 3b), fora do repo (dado da empresa): `<workspace>/itens/`.
 - **Plana, pelo código:** `itens/a3f9c21-painel-de-custos/` (título cortado em até 40 letras). O código nunca
   muda, então a pasta não precisa mudar quando o item troca de tipo, de espaço ou de frente.
   Nada de subpasta por espaço ou tipo (isso mudaria com o item e obrigaria a mover pasta).
@@ -95,7 +95,7 @@ item.
 
 ## 3. Para o Claude: MCP + API
 
-> **Estado (2026-10-30):** servidor MCP pronto, executável `atelier-mcp` (stdio, crate `mcp/`), lendo a bancada ativa
+> **Estado (2026-10-30):** servidor MCP pronto, executável `atelier-mcp` (stdio, crate `mcp/`), lendo o workspace ativo
 > do `config.toml` a cada chamada (funciona com o app fechado). Ferramentas: `esquema`, `buscar`, `ler_item`,
 > `criar_item`, `atualizar_item`, `anotar`, `criar_pasta`, `criar_tipo`, `criar_propriedade`, `ligar_propriedade`.
 > Tudo por nome (tipo, propriedade, opção nova vira opção sozinha); itens pelo código. A nota sai assinada com o nome
@@ -120,17 +120,18 @@ Requisitos:
   na implementação.
 - Documentar como registrar o MCP no Claude Code (`claude mcp add ...`), para o posto passar a usá-lo.
 
-## 3b. Bancadas e configuração (decidido em 2026-10-30)
+## 3b. Workspaces e configuração (decidido em 2026-10-30)
 
-- **Bancada** = bancada de trabalho, como o vault do Obsidian: uma **pasta com tudo dentro**, o banco
+- **Workspace** = espaço de trabalho, como o vault do Obsidian: uma **pasta com tudo dentro**, o banco
   `atelier.db` e as pastas dos itens em `itens/`. Uma por cliente ou contexto (trabalho, fábrica, pessoal...). Backup ou
   levar para outra máquina = copiar a pasta.
-- Fora das bancadas, só a pasta do atelier na home: **`~/atelier/`** (Windows `C:\Users\paulo\atelier`, Linux
-  `/home/paulo/atelier`), com o **`config.toml`** (tema, idioma, lista de bancadas, qual está aberta). Bancadas novas
-  nascem por padrão em `~/atelier/bancadas/<nome>/`, mas podem ficar em qualquer pasta. Sem banco central.
-- **Cada bancada tem os seus próprios tipos**, propriedades, modelos e visões: uma pode ser o trabalho, outra uma
-  aventura de RPG. Bancada nova nasce **em branco** (padrão) ou com os tipos de **trabalho**.
-- Troca de bancada no rodapé do menu lateral; criar, abrir pasta existente, renomear e tirar da lista na tela de
+- Fora dos workspaces, só a pasta do atelier na home: **`~/atelier/`** (Windows `C:\Users\paulo\atelier`, Linux
+  `/home/paulo/atelier`), com o **`config.toml`** (tema, idioma, lista de workspaces, qual está aberta). Workspaces novos
+  nascem por padrão em `~/atelier/workspaces/<nome>/` (a raiz legada, de até a v0.7.x, era `~/atelier/bancadas/<nome>/`:
+  os que já estão lá ficam onde estão e abrem normalmente), mas podem ficar em qualquer pasta. Sem banco central.
+- **Cada workspace tem os seus próprios tipos**, propriedades, modelos e visões: uma pode ser o trabalho, outra uma
+  aventura de RPG. Workspace novo nasce **em branco** (padrão) ou com os tipos de **trabalho**.
+- Troca de workspace no rodapé do menu lateral; criar, abrir pasta existente, renomear e tirar da lista na tela de
   **Configurações** (Ctrl+,), que também tem Aparência e Idioma (só português por enquanto).
 - **Windows e Linux** desde já: caminhos sem suposição de Windows, `xdg-open` no Linux, fontes embutidas.
 - `ATELIER_HOME=<pasta>` troca a home do atelier (para testar sem mexer na real).
@@ -151,7 +152,7 @@ legalmente distinta** ("até as pílulas e o ícone de status estavam iguais"). 
 
 - **App desktop com Tauri:** um executável que abre a janela e serve interface, API e MCP. Sem Docker, sem servidor
   à parte.
-- **Banco SQLite** um por bancada (`<bancada>/atelier.db`), fora do repositório. Migrations
+- **Banco SQLite** um por workspace (`<workspace>/atelier.db`), fora do repositório. Migrations
   versionadas. Backup = copiar o arquivo (um botão de backup é bem-vindo).
 - Stack livre, a critério do Claude. Ferramentas na máquina: Node 22, Bun 1.4, Rust/Cargo 1.96.
 

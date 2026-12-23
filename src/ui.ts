@@ -6,7 +6,7 @@ export type Rota =
   | { v: "lixeira" }
   /** quanto demora cada etapa do app e quanta memória e processador ele usa */
   | { v: "desempenho" }
-  /** o cofre de segredos da bancada */
+  /** o cofre de segredos do workspace */
   | { v: "cofre"; segredo?: number | string }
   | { v: "visao"; id: number }
   /** visão avulsa, não salva: o filtro vem junto (ex.: "Filhos de X", aberta do "Apontado por" de um item) */
@@ -26,7 +26,7 @@ export type Rota =
   | { v: "dados"; conversa: number; evento: number; ferramenta: string; campo: "entrada" | "saida"; titulo: string }
   /** um site (http/https) dentro do atelier, com botão para o navegador do sistema */
   | { v: "site"; url: string; titulo?: string }
-  /** conversa com os agentes (ACP), do workspace de um documento */
+  /** conversa com os agentes (ACP), da bancada de um documento */
   | { v: "conversa"; id: number }
   /** o chat dos agentes: os canais em que o Paulo e eles conversam */
   | { v: "chat" };
@@ -37,7 +37,7 @@ export function abrir(rota: Rota, nova = false, outro = false) {
   window.dispatchEvent(new CustomEvent("atelier:abrir", { detail: { rota, nova, outro } }));
 }
 
-/** Leva à janela que já mostra esta rota, em qualquer workspace; se não há, abre uma ao lado. */
+/** Leva à janela que já mostra esta rota, em qualquer bancada; se não há, abre uma ao lado. */
 export function mostrar(rota: Rota) {
   window.dispatchEvent(new CustomEvent("atelier:abrir", { detail: { rota, nova: true, achar: true } }));
 }

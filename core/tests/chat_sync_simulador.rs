@@ -84,9 +84,9 @@ impl Drop for PastaTeste {
 fn migra_v1_populado_preservando_as_referencias() {
     let pasta = PastaTeste::nova();
     let caminho = pasta.0.join("chat.db");
-    let bancada = pasta.0.join("casa");
-    std::fs::create_dir(&bancada).unwrap();
-    let at = Connection::open(bancada.join("atelier.db")).unwrap();
+    let workspace = pasta.0.join("casa");
+    std::fs::create_dir(&workspace).unwrap();
+    let at = Connection::open(workspace.join("atelier.db")).unwrap();
     at.execute_batch(
         "CREATE TABLE sync_meta (chave TEXT, valor TEXT);
          INSERT INTO sync_meta VALUES ('bancada_id','bancada-compartilhada');
@@ -108,11 +108,11 @@ fn migra_v1_populado_preservando_as_referencias() {
         .unwrap()
         .0;
     c.execute_batch(v1).unwrap();
-    c.execute("INSERT INTO bancadas VALUES (?, 'casa')", [bancada.to_str().unwrap()])
+    c.execute("INSERT INTO bancadas VALUES (?, 'casa')", [workspace.to_str().unwrap()])
         .unwrap();
     c.execute(
         "INSERT INTO agentes(id, endereco, bancada, conversa, nascida, passou, nome, papel) VALUES (7, 'casa/12', ?, 12, 'ontem', 1, 'Revisão', 'Revisor')",
-        [bancada.to_str().unwrap()],
+        [workspace.to_str().unwrap()],
     ).unwrap();
     c.execute_batch(
         "PRAGMA user_version = 1;
@@ -876,7 +876,7 @@ fn apagar_canal_e_mensagem_vale_mesmo_com_relogio_atrasado() {
 }
 
 #[test]
-fn migra_pasta_de_bancada_clonada_sem_abortar() {
+fn migra_pasta_de_workspace_clonada_sem_abortar() {
     let pasta = PastaTeste::nova();
     let caminho = pasta.0.join("chat.db");
     let casas = ["casa", "casa2"].map(|n| {

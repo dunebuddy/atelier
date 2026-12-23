@@ -1,8 +1,8 @@
 [package]
 name = "atelier-librarian"
-version = "0.6.0"
+version = "0.8.0"
 edition = "2024"
-description = "Librarian do atelier: peer headless 24/7 Zero-Knowledge (storage cifrado compactado, restore do zero e testemunha de vigência)"
+description = "Librarian do atelier: peer headless 24/7 Zero-Knowledge (storage cifrado compactado, restore do zero e testemunha de vigência de workspaces, cofres e canais)"
 
 [lib]
 name = "atelier_librarian"

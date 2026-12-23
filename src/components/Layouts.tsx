@@ -5,7 +5,7 @@ import { avisar, falhou, Rota } from "../ui";
 import { dataHora } from "../visao";
 import { itensDoDocumento } from "../menus";
 import { menuDe } from "../menuContexto";
-import { BotaoWorkspace } from "./BotaoWorkspace";
+import { BotaoBancada } from "./BotaoBancada";
 import { Estrela, MarcaFavorito } from "./Estrela";
 import { MenuPasta } from "./MenuPasta";
 import { ehHistorico } from "./Visao";
@@ -219,7 +219,7 @@ export function Tabela({
                     {it.favorito && <MarcaFavorito tam={13} />}
                     <span className="acoes-linha">
                       <BotaoPasta pasta={it.pasta} />
-                      <BotaoWorkspace esquema={esquema} item={it} />
+                      <BotaoBancada esquema={esquema} item={it} />
                       <span className="abrir"><Maximize2 size={11} /> Abrir</span>
                       <Estrela item={it} tam={13} classe="estrela-linha" aoMudar={(fav) => aoMudarItens(comFavorito(todos, it.id, fav))} />
                     </span>
@@ -264,7 +264,7 @@ export function ListaCompacta({ esquema, itens, todos, colunas, ir, aoMudarItens
               <span className="lc-titulo">{it.titulo || "Sem título"}</span>
               <span className="acoes-linha">
                 <BotaoPasta pasta={it.pasta} />
-                <BotaoWorkspace esquema={esquema} item={it} />
+                <BotaoBancada esquema={esquema} item={it} />
               </span>
             </span>
             <span className="lc-props">
@@ -397,7 +397,7 @@ export function Kanban({
                 </div>
                 <div className="kb-rodape">
                   <span className="id-item">#{it.codigo}</span>
-                  <BotaoWorkspace esquema={esquema} item={it} />
+                  <BotaoBancada esquema={esquema} item={it} />
                   <Estrela item={it} tam={13} classe="estrela-linha" aoMudar={(fav) => aoMudarItens(comFavorito(todos, it.id, fav))} />
                   <BotaoPasta pasta={it.pasta} />
                   <span className="data-hora">{dataHora(it.atualizado_em)}</span>

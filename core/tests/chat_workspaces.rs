@@ -6,13 +6,13 @@ mod apoio;
 use apoio::*;
 use serde_json::json;
 
-fn papel(bancada: &str, c: &Conversa, papel: &str) {
-    let (s, r) = http_em(bancada, "PATCH", &format!("/api/chat/agentes/{}", c.id), Some(TELA), &json!({ "papel": papel }));
+fn papel(workspace: &str, c: &Conversa, papel: &str) {
+    let (s, r) = http_em(workspace, "PATCH", &format!("/api/chat/agentes/{}", c.id), Some(TELA), &json!({ "papel": papel }));
     assert_eq!(s, 200, "{r}");
 }
 
 #[test]
-fn bancadas_e_agentes_de_nome_igual() {
+fn workspaces_e_agentes_de_nome_igual() {
     let a = Conversa::nova();
     let k = Canal::novo(&[&a]);
     k.fala(&format!("Pergunte a @{}. {{{{diz eu respondo}}}}", a.endereco), &[&a]);
@@ -56,7 +56,7 @@ fn bancadas_e_agentes_de_nome_igual() {
     assert_eq!((&a.no_chat()["bancada"]["nome"], &b.no_chat()["bancada"]["caminho"]), (&json!("Oficina"), &json!(oficina)));
     geral.fala("depois da troca, à primeira", &[&a]);
     let p = a.espera_prompt("depois da troca, à primeira");
-    assert!(p.contains("Os endereços principal/ são da bancada \"Oficina\".") && p.contains("Os endereços oficina/ são da bancada \"Principal\"."), "{p}");
+    assert!(p.contains("Os endereços principal/ são do workspace \"Oficina\".") && p.contains("Os endereços oficina/ são do workspace \"Principal\"."), "{p}");
     geral.fala("depois da troca, à segunda", &[&b]);
     b.espera_prompt("depois da troca, à segunda");
     folga();

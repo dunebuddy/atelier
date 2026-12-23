@@ -34,7 +34,7 @@ use tokio_rustls::client::TlsStream as ClientTlsStream;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
-use crate::bancada;
+use crate::workspace;
 use crate::cofre;
 use crate::sync::arquivos as sync_arquivos;
 use crate::sync::identidade::{DeviceLocal, agora_ms, os_normalizado};
@@ -44,7 +44,7 @@ use super::carga::{
     ItemFilaCarga, carregar_ou_inicializar_staging, finalizar_arquivo_staging_com_modo_e_supressao,
     gravar_chunk_staging,
 };
-use super::catalogo::{BancadaCatalogo, CatalogoDono, IdentidadeRede};
+use super::catalogo::{WorkspaceCatalogo, CatalogoDono, IdentidadeRede};
 use super::chaveiro::AnelChavesRede;
 use super::cripto::{
     ChaveSimetrica, cifrar_objeto, criar_envelope_chave, decifrar_objeto, desserializar_cabecalho,
@@ -65,7 +65,7 @@ use super::protocolo_p1::{
 };
 use super::semente::{MaterialRaiz, SementeOffline, tag_de_id, verificar_assinatura_ed25519};
 use super::sync_catalogo::{
-    aplicar_payload_catalogo_sync, conciliar_bancadas_com_config, escolher_chave_catalogo_envio,
+    aplicar_payload_catalogo_sync, conciliar_workspaces_com_config, escolher_chave_catalogo_envio,
     montar_payload_catalogo_sync,
 };
 use super::sync_chat::{
@@ -897,7 +897,7 @@ pub struct ResultadoPullLibrarian {
 pub struct ResultadoRestoreLibrarian {
     pub dono_id: String,
     pub device_id: String,
-    pub bancadas_restauradas: Vec<String>,
+    pub workspaces_restaurados: Vec<String>,
     pub objetos_restaurados: u64,
     pub cofres_restaurados: u64,
     pub chunks_restaurados: u64,
@@ -1005,8 +1005,8 @@ fn extrair_hashes_envelopes_autorizados_historico(
     set
 }
 
-fn construir_id_aposentado_librarian(bancada_id: &str, nome_arquivo: &str) -> Option<String> {
-    let id = format!("{bancada_id}--{nome_arquivo}");
+fn construir_id_aposentado_librarian(workspace_id: &str, nome_arquivo: &str) -> Option<String> {
+    let id = format!("{workspace_id}--{nome_arquivo}");
     let ok = !id.is_empty()
         && id.len() <= 128
         && !id.starts_with('.')
@@ -1018,7 +1018,7 @@ fn construir_id_aposentado_librarian(bancada_id: &str, nome_arquivo: &str) -> Op
 }
 
 fn dividir_ops_em_lotes_p1(
-    bancada_id: &str,
+    workspace_id: &str,
     objetos: &[ObjetoServidoLibrarian],
 ) -> Vec<SyncOpsLote> {
     let mut ordenados: Vec<&ObjetoServidoLibrarian> = objetos.iter().collect();
@@ -1042,7 +1042,7 @@ fn dividir_ops_em_lotes_p1(
         let seq_inicio = atual.first().map(|o| o.seq).unwrap_or(1);
         let seq_fim = atual.last().map(|o| o.seq).unwrap_or(seq_inicio).max(seq_inicio);
         lotes.push(SyncOpsLote {
-            bancada_id: bancada_id.to_string(),
+            workspace_id: workspace_id.to_string(),
             chave_versao: cv,
             seq_inicio,
             seq_fim,
@@ -1225,7 +1225,7 @@ impl RedeGerente {
                 salvar = true;
             }
             if salvar {
-                let _ = bancada::salvar_em(&caminho_cfg, &cfg);
+                let _ = workspace::salvar_em(&caminho_cfg, &cfg);
             }
         }
         if !Arc::ptr_eq(&self.cfg, &cfg_arc) {
@@ -1350,7 +1350,7 @@ impl RedeGerente {
 
         // 1. Escopo `catalogo_dono` (cifrado sob K_catalogo com padding AEAD M1).
         if let Ok((v_cat, k_cat_sim)) = escolher_chave_catalogo_envio(&anel, 0) {
-            let minhas_bancadas = self.coletar_minhas_bancadas_ativas(&cat);
+            let minhas_workspaces = self.coletar_meus_workspaces_ativos(&cat);
             let meus_enderecos: Vec<String> = self
                 .enderecos_ouvintes()
                 .into_iter()
@@ -1362,10 +1362,10 @@ impl RedeGerente {
                 None,
                 PapelDispositivo::Par,
                 &identidade.r_pub,
-                &minhas_bancadas,
+                &minhas_workspaces,
             )?;
             payload_cat.meus_enderecos = meus_enderecos;
-            payload_cat.minhas_bancadas_ativas = minhas_bancadas;
+            payload_cat.meus_workspaces_ativos = minhas_workspaces;
             let selado = selar_catalogo_sync_padded(
                 &payload_cat,
                 &k_cat_sim,
@@ -1402,24 +1402,24 @@ impl RedeGerente {
         }
 
         // 2. Escopos `bancada:<id>`, chunks e `cofre:<id>` das bancadas habilitadas localmente.
-        let bancadas_cfg = {
+        let workspaces_cfg = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-            cfg.bancadas.clone()
+            cfg.workspaces.clone()
         };
-        for b in &bancadas_cfg {
-            let Some(bid) = super::gerente::ler_bancada_id_existente(&b.caminho) else {
+        for b in &workspaces_cfg {
+            let Some(bid) = super::gerente::ler_workspace_id_existente(&b.caminho) else {
                 continue;
             };
-            if !self.bancada_habilitada_localmente(&bid) {
+            if !self.workspace_habilitado_localmente(&bid) {
                 continue;
             }
-            let Some((v_banc, k_banc_bytes)) = anel.k_bancada_vigente(&bid) else {
+            let Some((v_banc, k_banc_bytes)) = anel.k_workspace_vigente(&bid) else {
                 continue;
             };
             let k_banc = ChaveSimetrica::de_bytes(*k_banc_bytes);
-            let escopo_banc = format!("bancada:{bid}");
+            let escopo_banc = crate::contratos_v1::escopo_workspace(&bid);
 
-            let arq_db = bancada::banco_da(&b.caminho);
+            let arq_db = workspace::banco_da(&b.caminho);
             if arq_db.exists() {
                 let conn = crate::db::abrir_conexao_sync(&arq_db, &dev)?;
                 let _ = semear_sync_ops_iniciais(&conn, &dev, Some(Path::new(&b.caminho)));
@@ -1447,7 +1447,7 @@ impl RedeGerente {
                             )
                         {
                             let k_relay = anel
-                                .k_bancada_versao(&bid, versao_relay)
+                                .k_workspace_versao(&bid, versao_relay)
                                 .map(|kb| ChaveSimetrica::de_bytes(*kb))
                                 .unwrap_or_else(|| k_banc.clone());
                             if autor_pub == proprio_pub {
@@ -1486,7 +1486,7 @@ impl RedeGerente {
                     }
                     let rel_disco = arq.caminho_disco_rel();
                     let Ok(caminho_seguro) =
-                        sync_arquivos::resolver_caminho_seguro_na_bancada(pasta_banc, rel_disco)
+                        sync_arquivos::resolver_caminho_seguro_no_workspace(pasta_banc, rel_disco)
                     else {
                         continue;
                     };
@@ -1563,7 +1563,7 @@ impl RedeGerente {
                 && let Some((v_cof, k_cof)) = anel.k_cofre_sync_vigente(&bid)
                 && let Ok(conn_cof) = cofre::abrir_com_device(&b.caminho, &dev)
             {
-                let escopo_cof = format!("cofre:{bid}");
+                let escopo_cof = crate::contratos_v1::escopo_cofre(&bid);
                 let mut apos_seq = 0i64;
                 loop {
                     let ops = cofre::ler_ops_cofre_desde(&conn_cof, apos_seq, 500)?;
@@ -1747,7 +1747,7 @@ impl RedeGerente {
         let g_ap = Arc::clone(self);
         let lib_id_ap = lib_id.clone();
         let (objs_ap, cofs_ap) = tokio::task::spawn_blocking(move || {
-            g_ap.aplicar_objetos_bancadas_e_cofres_do_librarian(&lib_id_ap, &objetos_por_escopo)
+            g_ap.aplicar_objetos_workspaces_e_cofres_do_librarian(&lib_id_ap, &objetos_por_escopo)
         })
         .await
         .map_err(|e| ErroRede::Io(format!("falha aplicando objetos do Librarian: {e}")))??;
@@ -1756,7 +1756,7 @@ impl RedeGerente {
 
         // 6. Reconcilia P2 pendentes e baixa chunks ausentes usando a mesma sessão do Librarian!
         let g_p2 = Arc::clone(self);
-        let _ = tokio::task::spawn_blocking(move || g_p2.enfileirar_p2_pendentes_todas_bancadas()).await;
+        let _ = tokio::task::spawn_blocking(move || g_p2.enfileirar_p2_pendentes_todos_workspaces()).await;
         res.chunks_baixados = self.baixar_chunks_com_sessao_librarian(&mut sessao).await?;
 
         Ok(res)
@@ -1806,22 +1806,22 @@ impl RedeGerente {
         if res_ap.anel_atualizado {
             self.chaveiro.guardar_anel(&identidade.dono_id, &anel)?;
         }
-        let bancadas_rede = cat.obter_ou_listar_bancadas_sync()?;
+        let workspaces_rede = cat.obter_ou_listar_workspaces_sync()?;
         let (cfg_arc, caminho_cfg) = self.estado_cfg_atual();
         {
             let mut cfg = cfg_arc.write().unwrap_or_else(|e| e.into_inner());
-            let conc = conciliar_bancadas_com_config(
+            let conc = conciliar_workspaces_com_config(
                 &self.pasta_atelier,
                 &mut cfg,
                 &cat,
-                &bancadas_rede,
+                &workspaces_rede,
                 &dev,
             )?;
             if conc.config_mudou {
-                let _ = bancada::salvar_em(&caminho_cfg, &cfg);
+                let _ = workspace::salvar_em(&caminho_cfg, &cfg);
                 if !Arc::ptr_eq(&self.cfg, &cfg_arc) {
                     let mut cfg_self = self.cfg.write().unwrap_or_else(|e| e.into_inner());
-                    cfg_self.bancadas = cfg.bancadas.clone();
+                    cfg_self.workspaces = cfg.workspaces.clone();
                 }
             }
         }
@@ -1829,7 +1829,7 @@ impl RedeGerente {
         Ok(())
     }
 
-    fn aplicar_objetos_bancadas_e_cofres_do_librarian(
+    fn aplicar_objetos_workspaces_e_cofres_do_librarian(
         &self,
         peer_label: &str,
         objetos_por_escopo: &BTreeMap<String, Vec<ObjetoServidoLibrarian>>,
@@ -1853,21 +1853,21 @@ impl RedeGerente {
             if lista.is_empty() {
                 continue;
             }
-            if let Some(bid) = escopo.strip_prefix("bancada:") {
-                if !self.bancada_habilitada_localmente(bid) {
+            if let Some(bid) = escopo.strip_prefix(crate::contratos_v1::ESCOPO_PREFIXO_WORKSPACE_WIRE) {
+                if !self.workspace_habilitado_localmente(bid) {
                     continue;
                 }
-                let Some((_, caminho_banc, _)) = self.resolver_bancada_por_chave_ou_id(bid) else {
+                let Some((_, caminho_banc, _)) = self.resolver_workspace_por_chave_ou_id(bid) else {
                     continue;
                 };
-                let Some(mapa_k) = anel.k_bancada.get(bid) else {
+                let Some(mapa_k) = anel.k_workspace.get(bid) else {
                     continue;
                 };
                 let chaves_banc: HashMap<u32, ChaveSimetrica> = mapa_k
                     .iter()
                     .map(|(&v, k)| (v, ChaveSimetrica::de_bytes(*k)))
                     .collect();
-                let conn = crate::db::abrir_conexao_sync(&bancada::banco_da(&caminho_banc), &dev)?;
+                let conn = crate::db::abrir_conexao_sync(&workspace::banco_da(&caminho_banc), &dev)?;
                 let pasta_banc = Path::new(&caminho_banc);
 
                 // Separa objetos <= MAX_BYTES_OP_UNICA_CIFRADA (lote normal) dos eventuais > 2.8 MiB (4 MiB padded).
@@ -1924,11 +1924,11 @@ impl RedeGerente {
                         total_objs += 1;
                     }
                 }
-            } else if let Some(bid) = escopo.strip_prefix("cofre:") {
-                if !self.bancada_habilitada_localmente(bid) {
+            } else if let Some(bid) = escopo.strip_prefix(crate::contratos_v1::ESCOPO_PREFIXO_COFRE_WIRE) {
+                if !self.workspace_habilitado_localmente(bid) {
                     continue;
                 }
-                let Some((_, caminho_banc, _)) = self.resolver_bancada_por_chave_ou_id(bid) else {
+                let Some((_, caminho_banc, _)) = self.resolver_workspace_por_chave_ou_id(bid) else {
                     continue;
                 };
                 if !anel.k_cofre_sync.contains_key(bid) {
@@ -1963,7 +1963,7 @@ impl RedeGerente {
                         let seq_fim = ops.last().map(|o| o.seq).unwrap_or(seq_inicio).max(seq_inicio);
                         let chave_versao = sub.first().map(|o| o.cabecalho.chave_versao).unwrap_or(1);
                         let lote_cofre = LoteCofre {
-                            bancada_id: bid.to_string(),
+                            workspace_id: bid.to_string(),
                             chave_versao,
                             seq_inicio,
                             seq_fim,
@@ -2068,14 +2068,14 @@ impl RedeGerente {
                 .await
                 .map_err(|e| ErroRede::Io(format!("falha ao carregar cache de carga: {e}")))??
         };
-        let bancadas_habilitadas: HashSet<String> = cache
+        let workspaces_habilitados: HashSet<String> = cache
             .anel
-            .k_bancada
+            .k_workspace
             .keys()
-            .filter(|bid| self.bancada_habilitada_localmente(bid))
+            .filter(|bid| self.workspace_habilitado_localmente(bid))
             .cloned()
             .collect();
-        if bancadas_habilitadas.is_empty() {
+        if workspaces_habilitados.is_empty() {
             return Ok(0);
         }
 
@@ -2088,12 +2088,12 @@ impl RedeGerente {
                 .fila_carga
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .proximo_chunk_a_pedir(lib_slot_pub, &bancadas_habilitadas);
+                .proximo_chunk_a_pedir(lib_slot_pub, &workspaces_habilitados);
             let Some(sel) = prox else {
                 break;
             };
 
-            let Some((_, caminho_banc, _)) = self.resolver_bancada_por_chave_ou_id(&sel.bancada_id)
+            let Some((_, caminho_banc, _)) = self.resolver_workspace_por_chave_ou_id(&sel.workspace_id)
             else {
                 self.fila_carga
                     .lock()
@@ -2102,7 +2102,7 @@ impl RedeGerente {
                 continue;
             };
             let arq_opt = {
-                let arq_db = bancada::banco_da(&caminho_banc);
+                let arq_db = workspace::banco_da(&caminho_banc);
                 Connection::open_with_flags(
                     &arq_db,
                     OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -2124,7 +2124,7 @@ impl RedeGerente {
                     .liberar_pedido_em_voo(sel.pedido_id, Some(lib_slot_pub));
                 continue;
             };
-            let Some(mapa_k) = cache.anel.k_bancada.get(&sel.bancada_id) else {
+            let Some(mapa_k) = cache.anel.k_workspace.get(&sel.workspace_id) else {
                 self.fila_carga
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -2145,7 +2145,7 @@ impl RedeGerente {
                 let chunk_hash = derivar_chunk_hash_librarian(k.as_bytes(), &chunk_info.blake3);
                 if let Ok(Some(blob)) = sessao.ler_chunk(chunk_hash).await
                     && let Ok(dec) = abrir_chunk_librarian(
-                        &sel.bancada_id,
+                        &sel.workspace_id,
                         &chunk_hash,
                         chunk_info.tamanho,
                         &chunk_info.blake3,
@@ -2168,7 +2168,7 @@ impl RedeGerente {
 
             let tam_chunk = dados.len() as u64;
             let pasta_at = self.pasta_atelier.clone();
-            let bid = sel.bancada_id.clone();
+            let bid = sel.workspace_id.clone();
             let uuid = sel.arquivo_uuid.clone();
             let cam_rel = sel.caminho_relativo.clone();
             let sha = sel.sha256_total.clone();
@@ -2327,7 +2327,7 @@ impl RedeGerente {
             extrair_hashes_envelopes_autorizados_historico(&pacote.eventos_log);
         let mut k_rede_map: BTreeMap<u32, [u8; 32]> = BTreeMap::new();
         let mut k_catalogo_map: BTreeMap<u32, [u8; 32]> = BTreeMap::new();
-        let mut k_bancada_map: BTreeMap<String, BTreeMap<u32, [u8; 32]>> = BTreeMap::new();
+        let mut k_workspace_map: BTreeMap<String, BTreeMap<u32, [u8; 32]>> = BTreeMap::new();
         let mut k_cofre_map: BTreeMap<String, BTreeMap<u32, [u8; 32]>> = BTreeMap::new();
         let mut k_canal_map: BTreeMap<String, BTreeMap<u32, [u8; 32]>> = BTreeMap::new();
 
@@ -2351,16 +2351,16 @@ impl RedeGerente {
                 TipoChave::Catalogo => {
                     k_catalogo_map.insert(env.chave_versao, *chave.as_bytes());
                 }
-                TipoChave::Bancada => {
-                    if let Some(bid) = env.escopo_id.strip_prefix("bancada:") {
-                        k_bancada_map
+                TipoChave::Workspace => {
+                    if let Some(bid) = env.escopo_id.strip_prefix(crate::contratos_v1::ESCOPO_PREFIXO_WORKSPACE_WIRE) {
+                        k_workspace_map
                             .entry(bid.to_string())
                             .or_default()
                             .insert(env.chave_versao, *chave.as_bytes());
                     }
                 }
                 TipoChave::CofreSync => {
-                    if let Some(bid) = env.escopo_id.strip_prefix("cofre:") {
+                    if let Some(bid) = env.escopo_id.strip_prefix(crate::contratos_v1::ESCOPO_PREFIXO_COFRE_WIRE) {
                         k_cofre_map
                             .entry(bid.to_string())
                             .or_default()
@@ -2405,7 +2405,7 @@ impl RedeGerente {
             device_x25519_priv: *x_priv,
             k_rede: k_rede_map,
             k_catalogo: k_catalogo_map,
-            k_bancada: k_bancada_map,
+            k_workspace: k_workspace_map,
             k_cofre_sync: k_cofre_map,
             k_canal: k_canal_map,
         };
@@ -2433,8 +2433,8 @@ impl RedeGerente {
                 k,
             )?);
         }
-        for (bid, mapa) in &anel.k_bancada {
-            let esc = format!("bancada:{bid}");
+        for (bid, mapa) in &anel.k_workspace {
+            let esc = crate::contratos_v1::escopo_workspace(&bid);
             if let Some((&v_max, _)) = mapa.iter().next_back() {
                 chaves_versao.insert(esc.clone(), v_max);
             }
@@ -2442,14 +2442,14 @@ impl RedeGerente {
                 envelopes_novo_pc.push(criar_envelope_chave(
                     &esc,
                     v,
-                    TipoChave::Bancada,
+                    TipoChave::Workspace,
                     &device_x25519_pub,
                     k,
                 )?);
             }
         }
         for (bid, mapa) in &anel.k_cofre_sync {
-            let esc = format!("cofre:{bid}");
+            let esc = crate::contratos_v1::escopo_cofre(&bid);
             if let Some((&v_max, _)) = mapa.iter().next_back() {
                 chaves_versao.insert(esc.clone(), v_max);
             }
@@ -2527,7 +2527,7 @@ impl RedeGerente {
         // 5. Decifra `catalogo_dono` (se presente) para recuperar nick, bancadas, preferências e atestados.
         let mut nick = "dono".to_string();
         let mut nick_atualizado_em = 0i64;
-        let mut bancadas_cat: Vec<BancadaCatalogo> = Vec::new();
+        let mut workspaces_cat: Vec<WorkspaceCatalogo> = Vec::new();
         let mut atestados_pares: Vec<AtestadoVigencia> = vec![sessao_restore.servidor.atestado.clone()];
         let mut payload_cat_opt = None;
 
@@ -2557,9 +2557,9 @@ impl RedeGerente {
             ) {
                 nick = p.nick.clone();
                 nick_atualizado_em = p.nick_atualizado_em;
-                for b in &p.bancadas {
-                    bancadas_cat.push(BancadaCatalogo {
-                        bancada_id: b.bancada_id.clone(),
+                for b in &p.workspaces {
+                    workspaces_cat.push(WorkspaceCatalogo {
+                        workspace_id: b.workspace_id.clone(),
                         nome: b.nome.clone(),
                         chave_versao_vigente: b.chave_versao_vigente,
                         chave_versao_cofre: b.chave_versao_cofre,
@@ -2576,14 +2576,14 @@ impl RedeGerente {
             }
         }
         // Fallback: se o catálogo não trouxe bancadas, deriva a lista dos escopos `bancada:<id>` no pacote.
-        if bancadas_cat.is_empty() {
+        if workspaces_cat.is_empty() {
             for esc in pacote.objetos.keys() {
-                if let Some(bid) = esc.strip_prefix("bancada:") {
-                    bancadas_cat.push(BancadaCatalogo {
-                        bancada_id: bid.to_string(),
+                if let Some(bid) = esc.strip_prefix(crate::contratos_v1::ESCOPO_PREFIXO_WORKSPACE_WIRE) {
+                    workspaces_cat.push(WorkspaceCatalogo {
+                        workspace_id: bid.to_string(),
                         nome: format!("bancada-{}", &bid[..bid.len().min(8)]),
                         chave_versao_vigente: anel
-                            .k_bancada_vigente(bid)
+                            .k_workspace_vigente(bid)
                             .map(|(v, _)| v)
                             .unwrap_or(1),
                         chave_versao_cofre: anel
@@ -2628,7 +2628,7 @@ impl RedeGerente {
                 &atestado_local,
                 &atestados_pares,
                 &todos_envelopes,
-                &bancadas_cat,
+                &workspaces_cat,
                 &[],
                 agora_secs,
             )?;
@@ -2652,9 +2652,9 @@ impl RedeGerente {
         }
 
         // 7. Configura `config.toml` e cria pastas/bancos locais para todas as bancadas restauradas.
-        let bancadas_restauradas = {
+        let workspaces_restaurados = {
             let cat = CatalogoDono::abrir(&self.caminho_catalogo())?;
-            let bancadas_sync = cat.obter_ou_listar_bancadas_sync()?;
+            let workspaces_sync = cat.obter_ou_listar_workspaces_sync()?;
             let (cfg_arc, caminho_cfg) = self.estado_cfg_atual();
             let mut cfg = cfg_arc.write().unwrap_or_else(|e| e.into_inner());
             cfg.preferencias.rede.estado = "ativa".into();
@@ -2673,15 +2673,15 @@ impl RedeGerente {
             if !entry_lib.contains(&addr_lib_str) {
                 entry_lib.insert(0, addr_lib_str.clone());
             }
-            let _ = conciliar_bancadas_com_config(
+            let _ = conciliar_workspaces_com_config(
                 &self.pasta_atelier,
                 &mut cfg,
                 &cat,
-                &bancadas_sync,
+                &workspaces_sync,
                 &dev,
             )?;
-            let nomes: Vec<String> = cfg.bancadas.iter().map(|b| b.nome.clone()).collect();
-            let _ = bancada::salvar_em(&caminho_cfg, &cfg);
+            let nomes: Vec<String> = cfg.workspaces.iter().map(|b| b.nome.clone()).collect();
+            let _ = workspace::salvar_em(&caminho_cfg, &cfg);
             if !Arc::ptr_eq(&self.cfg, &cfg_arc) {
                 let mut cfg_self = self.cfg.write().unwrap_or_else(|e| e.into_inner());
                 *cfg_self = cfg.clone();
@@ -2692,20 +2692,20 @@ impl RedeGerente {
 
         // 8. Aplica todos os objetos de bancadas e cofres + restaura chunks e aposentados do pacote!
         let (objetos_restaurados, cofres_restaurados) = self
-            .aplicar_objetos_bancadas_e_cofres_do_librarian(&lib_device_id, &pacote.objetos)?;
+            .aplicar_objetos_workspaces_e_cofres_do_librarian(&lib_device_id, &pacote.objetos)?;
 
         let mut chunks_restaurados = 0u64;
         let mut aposentados_restaurados = 0u64;
 
-        let bancadas_cfg = {
+        let workspaces_cfg = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-            cfg.bancadas.clone()
+            cfg.workspaces.clone()
         };
-        for b in &bancadas_cfg {
-            let Some(bid) = super::gerente::ler_bancada_id_existente(&b.caminho) else {
+        for b in &workspaces_cfg {
+            let Some(bid) = super::gerente::ler_workspace_id_existente(&b.caminho) else {
                 continue;
             };
-            let Some(mapa_k) = anel.k_bancada.get(&bid) else {
+            let Some(mapa_k) = anel.k_workspace.get(&bid) else {
                 continue;
             };
             let chaves_sim: HashMap<u32, ChaveSimetrica> = mapa_k
@@ -2716,7 +2716,7 @@ impl RedeGerente {
             versoes.sort_unstable_by(|a, b| b.cmp(a));
 
             let pasta_banc = Path::new(&b.caminho);
-            let conn = crate::db::abrir_conexao_sync(&bancada::banco_da(&b.caminho), &dev)?;
+            let conn = crate::db::abrir_conexao_sync(&workspace::banco_da(&b.caminho), &dev)?;
             let ativos = sync_arquivos::listar_ativos_sob_prefixo(&conn, "")?;
             for arq in ativos {
                 if arq.apagado_em.is_some()
@@ -2787,7 +2787,7 @@ impl RedeGerente {
                     && let Some(k) = chaves_sim.get(&cab.chave_versao)
                 {
                     let aad = AadObjeto {
-                        escopo_id: format!("bancada:{bid}"),
+                        escopo_id: crate::contratos_v1::escopo_workspace(&bid),
                         chave_versao: cab.chave_versao,
                         tipo_objeto: "aposentado".into(),
                         id_objeto: info_ap.id.clone(),
@@ -2811,7 +2811,7 @@ impl RedeGerente {
         Ok(ResultadoRestoreLibrarian {
             dono_id,
             device_id: dev.device_id,
-            bancadas_restauradas,
+            workspaces_restaurados,
             objetos_restaurados,
             cofres_restaurados,
             chunks_restaurados,

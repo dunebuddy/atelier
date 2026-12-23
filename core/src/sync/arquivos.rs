@@ -284,16 +284,16 @@ fn sem_prefixo_win(p: PathBuf) -> PathBuf {
 ///    `fs::symlink_metadata` — qualquer symlink em qualquer nível é rejeitado imediatamente;
 /// 4. O ancestral existente mais profundo canonicalizado permanece estritamente dentro de
 ///    `pasta_bancada` canonicalizada.
-pub fn resolver_caminho_seguro_na_bancada(
-    pasta_bancada: &Path,
+pub fn resolver_caminho_seguro_no_workspace(
+    pasta_workspace: &Path,
     caminho_rel: &str,
 ) -> Res<PathBuf> {
     validar_caminho_relativo_arquivo(caminho_rel).map_err(Erro::Invalido)?;
     let raiz_canon = sem_prefixo_win(
-        std::fs::canonicalize(caminho_longo_disco(pasta_bancada)).map_err(|e| {
+        std::fs::canonicalize(caminho_longo_disco(pasta_workspace)).map_err(|e| {
             Erro::Invalido(format!(
                 "pasta da bancada inacessível ({}): {e}",
-                pasta_bancada.display()
+                pasta_workspace.display()
             ))
         })?,
     );
@@ -445,8 +445,8 @@ impl RegrasIgnore {
     }
 
     /// Carrega `<pasta_bancada>/.atelierignore`. Se ausente ou ilegível, devolve regras vazias.
-    pub fn carregar(pasta_bancada: &Path) -> Self {
-        let arq = caminho_longo_disco(&pasta_bancada.join(".atelierignore"));
+    pub fn carregar(pasta_workspace: &Path) -> Self {
+        let arq = caminho_longo_disco(&pasta_workspace.join(".atelierignore"));
         match std::fs::read_to_string(arq) {
             Ok(txt) => Self::de_texto(&txt),
             Err(_) => Self::default(),
@@ -722,14 +722,14 @@ fn bytes_para_hex(bytes: &[u8]) -> String {
 /// - Quando `forcar_preservar == false`, preserva se o SHA-256 atual diferir de
 ///   `ultimo_sha256_sincronizado` (ou se este for `None`).
 pub fn preservar_edicao_local_em_versoes_com_forca(
-    pasta_bancada: &Path,
+    pasta_workspace: &Path,
     caminho_rel: &str,
     ultimo_sha256_sincronizado: Option<&str>,
     forcar_preservar: bool,
     sha_destino_novo: Option<&str>,
     device_id: &str,
 ) -> Res<Option<PathBuf>> {
-    let origem_logico = resolver_caminho_seguro_na_bancada(pasta_bancada, caminho_rel)?;
+    let origem_logico = resolver_caminho_seguro_no_workspace(pasta_workspace, caminho_rel)?;
     let origem = caminho_longo_disco(&origem_logico);
 
     let meta = match std::fs::symlink_metadata(&origem) {
@@ -782,7 +782,7 @@ pub fn preservar_edicao_local_em_versoes_com_forca(
         Some(d) => format!("{PASTA_VERSOES_CONFLITO}/{d}"),
         None => PASTA_VERSOES_CONFLITO.to_string(),
     };
-    let pasta_dest_base = resolver_caminho_seguro_na_bancada(pasta_bancada, &pasta_dest_rel)?;
+    let pasta_dest_base = resolver_caminho_seguro_no_workspace(pasta_workspace, &pasta_dest_rel)?;
     std::fs::create_dir_all(caminho_longo_disco(&pasta_dest_base)).map_err(|e| {
         Erro::Invalido(format!(
             "não criei pasta de versões {}: {e}",
@@ -833,13 +833,13 @@ pub fn preservar_edicao_local_em_versoes_com_forca(
 /// `<pasta_bancada>/.atelier-versoes/<rel_sem_ext>.<YYYYMMDD-HHMMSS>-<dev8><ext>`,
 /// sem jamais sobrescrever um backup já existente.
 pub fn preservar_edicao_local_em_versoes(
-    pasta_bancada: &Path,
+    pasta_workspace: &Path,
     caminho_rel: &str,
     ultimo_sha256_sincronizado: Option<&str>,
     device_id: &str,
 ) -> Res<Option<PathBuf>> {
     preservar_edicao_local_em_versoes_com_forca(
-        pasta_bancada,
+        pasta_workspace,
         caminho_rel,
         ultimo_sha256_sincronizado,
         false,
@@ -987,11 +987,11 @@ pub fn calcular_manifesto_disco(caminho_disco: &Path) -> Res<ManifestoDisco> {
 /// Variante segura de [`calcular_manifesto_disco`] a partir de um `caminho_rel` dentro de
 /// `pasta_bancada`: valida todos os segmentos intermediários contra symlinks via
 /// [`resolver_caminho_seguro_na_bancada`] antes de abrir o arquivo (A3).
-pub fn calcular_manifesto_disco_na_bancada(
-    pasta_bancada: &Path,
+pub fn calcular_manifesto_disco_no_workspace(
+    pasta_workspace: &Path,
     caminho_rel: &str,
 ) -> Res<ManifestoDisco> {
-    let seguro = resolver_caminho_seguro_na_bancada(pasta_bancada, caminho_rel)?;
+    let seguro = resolver_caminho_seguro_no_workspace(pasta_workspace, caminho_rel)?;
     calcular_manifesto_disco(&seguro)
 }
 
@@ -1373,7 +1373,7 @@ pub fn marcar_conflito_local_pendente(
 /// - No Windows (`executavel = None`), preserva o bit `executavel` pré-existente no banco.
 pub fn registrar_arquivo_local(
     conn: &Connection,
-    pasta_bancada: &Path,
+    pasta_workspace: &Path,
     caminho_rel: &str,
 ) -> Res<SyncArquivo> {
     validar_caminho_relativo_arquivo(caminho_rel).map_err(Erro::Invalido)?;
@@ -1388,7 +1388,7 @@ pub fn registrar_arquivo_local(
         )));
     }
 
-    let caminho_disco = resolver_caminho_seguro_na_bancada(pasta_bancada, caminho_rel)?;
+    let caminho_disco = resolver_caminho_seguro_no_workspace(pasta_workspace, caminho_rel)?;
     let manifesto = calcular_manifesto_disco(&caminho_disco)?;
     let chunks_json = serde_json::to_string(&manifesto.chunks)
         .map_err(|e| Erro::Invalido(format!("erro serializando chunks_json: {e}")))?;
@@ -1495,7 +1495,7 @@ pub fn registrar_arquivo_local(
         dev_ant.as_deref(),
         &device,
         &autor,
-        Some(pasta_bancada),
+        Some(pasta_workspace),
     )?;
 
     let atualizado = buscar_por_uuid(conn, &arquivo_uuid)?
@@ -1559,7 +1559,7 @@ pub fn registrar_remocao_local(conn: &Connection, caminho_rel: &str) -> Res<Opti
 ///   limpa `conflito_local_pendente = 0` em micro-UPDATE rápido.
 pub fn executar_acao_disco_arquivo_pos_commit(
     conn: &Connection,
-    pasta_bancada: &Path,
+    pasta_workspace: &Path,
     acao: &AcaoDiscoArquivoPendente,
 ) -> Res<Option<PathBuf>> {
     let mut backup_salvo: Option<PathBuf> = None;
@@ -1571,9 +1571,9 @@ pub fn executar_acao_disco_arquivo_pos_commit(
             .filter(|s| !s.is_empty())
             .or(acao.caminho_anterior.as_deref())
             .unwrap_or(&acao.caminho_relativo);
-        let caminho_seguro = resolver_caminho_seguro_na_bancada(pasta_bancada, alvo)?;
+        let caminho_seguro = resolver_caminho_seguro_no_workspace(pasta_workspace, alvo)?;
         if let Some(bk) = preservar_edicao_local_em_versoes_com_forca(
-            pasta_bancada,
+            pasta_workspace,
             alvo,
             acao.ultimo_sha256_sincronizado.as_deref(),
             acao.conflito_causal,
@@ -1602,7 +1602,7 @@ pub fn executar_acao_disco_arquivo_pos_commit(
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(ant_manifesto);
-        let p_ant_seguro = resolver_caminho_seguro_na_bancada(pasta_bancada, ant_disco)?;
+        let p_ant_seguro = resolver_caminho_seguro_no_workspace(pasta_workspace, ant_disco)?;
         let p_ant_longo = caminho_longo_disco(&p_ant_seguro);
 
         if let Ok(m) = std::fs::symlink_metadata(&p_ant_longo)
@@ -1637,7 +1637,7 @@ pub fn executar_acao_disco_arquivo_pos_commit(
                 marcar_quarentena(conn, &acao.arquivo_uuid, 0)?;
             } else if limpo_para_mover {
                 let p_novo_seguro =
-                    resolver_caminho_seguro_na_bancada(pasta_bancada, &acao.caminho_relativo)?;
+                    resolver_caminho_seguro_no_workspace(pasta_workspace, &acao.caminho_relativo)?;
                 let p_novo_longo = caminho_longo_disco(&p_novo_seguro);
                 if std::fs::symlink_metadata(&p_novo_longo).is_err() {
                     if let Some(pai) = p_novo_longo.parent() {
@@ -1648,7 +1648,7 @@ pub fn executar_acao_disco_arquivo_pos_commit(
                     let _ = std::fs::remove_file(&p_ant_longo);
                 }
             } else if let Some(bk) = preservar_edicao_local_em_versoes_com_forca(
-                pasta_bancada,
+                pasta_workspace,
                 ant_disco,
                 acao.ultimo_sha256_sincronizado.as_deref(),
                 acao.conflito_causal,
@@ -1671,7 +1671,7 @@ pub fn executar_acao_disco_arquivo_pos_commit(
         acao.caminho_relativo.as_str()
     };
 
-    let caminho_atual = resolver_caminho_seguro_na_bancada(pasta_bancada, destino_disco_rel)?;
+    let caminho_atual = resolver_caminho_seguro_no_workspace(pasta_workspace, destino_disco_rel)?;
     let p_atual = caminho_longo_disco(&caminho_atual);
     match std::fs::symlink_metadata(&p_atual) {
         Ok(m) if m.is_file() && !m.file_type().is_symlink() => {
@@ -1727,7 +1727,7 @@ pub fn executar_acao_disco_arquivo_pos_commit(
 /// todos os segmentos intermediários via [`resolver_caminho_seguro_na_bancada`]).
 pub fn reconciliar_arquivo_em_disco_pos_remoto(
     conn: &Connection,
-    pasta_bancada: &Path,
+    pasta_workspace: &Path,
     arquivo_uuid: &str,
     caminho_anterior: Option<&str>,
     foi_apagado: bool,
@@ -1747,7 +1747,7 @@ pub fn reconciliar_arquivo_em_disco_pos_remoto(
         conflito_causal: arq.conflito_local_pendente,
         device_id_op: device_id.to_string(),
     };
-    executar_acao_disco_arquivo_pos_commit(conn, pasta_bancada, &acao)
+    executar_acao_disco_arquivo_pos_commit(conn, pasta_workspace, &acao)
 }
 
 #[cfg(test)]
@@ -2087,22 +2087,22 @@ mod testes {
 
     #[cfg(unix)]
     #[test]
-    fn a3_rejeita_symlink_em_diretorio_intermediario_na_bancada() {
+    fn a3_rejeita_symlink_em_diretorio_intermediario_no_workspace() {
         use std::os::unix::fs::symlink;
 
-        let dir_bancada = PastaTemp::nova("a3-banc");
+        let dir_workspace = PastaTemp::nova("a3-banc");
         let dir_fora = PastaTemp::nova("a3-fora");
         std::fs::write(dir_fora.0.join("precioso.txt"), b"nao tocar").unwrap();
-        std::fs::create_dir_all(dir_bancada.0.join("itens")).unwrap();
-        symlink(&dir_fora.0, dir_bancada.0.join("itens/dados")).unwrap();
+        std::fs::create_dir_all(dir_workspace.0.join("itens")).unwrap();
+        symlink(&dir_fora.0, dir_workspace.0.join("itens/dados")).unwrap();
 
         assert!(
-            resolver_caminho_seguro_na_bancada(&dir_bancada.0, "itens/dados/precioso.txt").is_err(),
+            resolver_caminho_seguro_no_workspace(&dir_workspace.0, "itens/dados/precioso.txt").is_err(),
             "diretório intermediário symlink deve ser rejeitado"
         );
         assert!(
             preservar_edicao_local_em_versoes(
-                &dir_bancada.0,
+                &dir_workspace.0,
                 "itens/dados/precioso.txt",
                 None,
                 "dev-a3"
@@ -2110,7 +2110,7 @@ mod testes {
             .is_err()
         );
         assert!(
-            calcular_manifesto_disco_na_bancada(&dir_bancada.0, "itens/dados/precioso.txt")
+            calcular_manifesto_disco_no_workspace(&dir_workspace.0, "itens/dados/precioso.txt")
                 .is_err()
         );
         // Arquivo fora da bancada permanece intacto

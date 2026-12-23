@@ -23,7 +23,7 @@ fun interface PonteTransporte {
      * Retorna `true` se o download terminou por completo, `false` se falhou ou foi cancelado.
      */
     suspend fun baixarCargaP0(
-        bancadaId: String,
+        workspaceId: String,
         caminho: String,
         aoProgredir: (Float) -> Unit,
     ): Boolean = false

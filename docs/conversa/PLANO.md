@@ -21,7 +21,7 @@ quero". Pesquisa que embasa o plano, com as fontes: [`pesquisa-acp.md`](pesquisa
   OpenCode (modelos grátis, MCP do atelier, Planejar pela opção `mode`, importação). Gemini, Copilot e pi
   respondem ao `initialize` e pedem login; o Kiro não foi instalado aqui.
 - **YOLO por padrão.**
-- A conversa **mora no workspace** (o documento). Os agentes sabem que podem consultar as conversas **da árvore
+- A conversa **mora no documento** (na bancada dele). Os agentes sabem que podem consultar as conversas **da árvore
   inteira**: pai, filhos, irmãos, e acima e abaixo ("comecei com o pai e desci para a demanda filha").
 - A **lista de tarefas do Antigravity** ("primeiro isso, depois isso") em todos os agentes.
 - **Ver o contexto**, para saber a hora de compactar.
@@ -39,7 +39,7 @@ quero". Pesquisa que embasa o plano, com as fontes: [`pesquisa-acp.md`](pesquisa
 
 ```
 tela (React) ──WebSocket──► núcleo (core, Rust) ──stdio JSON-RPC (ACP v1)──► adaptador do agente ──► CLI do agente
-     ▲                          │  grava eventos no banco da bancada                │
+     ▲                          │  grava eventos no banco do workspace              │
      └──── eventos ─────────────┘                                                    └─► MCP do atelier (injetado)
 ```
 
@@ -47,8 +47,8 @@ tela (React) ──WebSocket──► núcleo (core, Rust) ──stdio JSON-RPC 
   do agente, falando ACP v1 pelo crate Rust `agent-client-protocol` (versão fixa; a API muda entre versões maiores).
   O núcleo é o **cliente** ACP:
   - `initialize` anunciando o que o atelier sabe fazer (fs, terminal, elicitation quando o formulário estiver pronto);
-  - `session/new` com `cwd` = pasta do workspace, `additionalDirectories` (pastas da árvore, quando o agente aceitar),
-    `mcpServers` = o `atelier-mcp` (stdio, com `ATELIER_BANCADA` e `ATELIER_CONVERSA`) e `systemPrompt` (append) com as
+  - `session/new` com `cwd` = pasta do documento, `additionalDirectories` (pastas da árvore, quando o agente aceitar),
+    `mcpServers` = o `atelier-mcp` (stdio, com `ATELIER_WORKSPACE` e `ATELIER_CONVERSA`) e `systemPrompt` (append) com as
     regras do atelier (seção 4);
   - `session/prompt` com texto, imagens e anexos (`resource_link`); `session/cancel` no Parar;
   - recebe `session/update` (mensagem, pensamento, ferramenta, plano, uso, comandos, modo, compactação) e transforma
@@ -58,10 +58,10 @@ tela (React) ──WebSocket──► núcleo (core, Rust) ──stdio JSON-RPC 
   - fs e terminal do lado do cliente: ler/gravar arquivo pelo próprio atelier, e terminal pelo PTY que já existe.
 - **Eventos normalizados** são a fonte da verdade da conversa (não o histórico de cada agente): é o que permite trocar
   de agente, buscar, citar de outra conversa, mostrar na árvore e reabrir depois de fechar o app.
-- **Banco** (migration nova, na bancada): `conversas` (id, item = workspace, título, agente, modelo, modo, id da
+- **Banco** (migration nova, no workspace): `conversas` (id, item = documento, título, agente, modelo, modo, id da
   sessão ACP do agente, criada/atualizada, arquivada) e `conversa_eventos` (conversa, seq, tipo, JSON, hora). Anexos
-  grandes vão para a pasta do workspace, não para o banco.
-- **Tela**: rota nova `{ v: "conversa", id }`, que abre como aba de painel (como o terminal), dentro do workspace do
+  grandes vão para a pasta do documento, não para o banco.
+- **Tela**: rota nova `{ v: "conversa", id }`, que abre como aba de painel (como o terminal), dentro da bancada do
   documento. Um WebSocket por conversa aberta recebe os eventos ao vivo; ao abrir, carrega os eventos gravados.
 - **Processos**: o adaptador fica vivo enquanto a conversa está aberta em alguma aba (e trabalhando, mesmo
   escondida). Conversa fechada e parada: processo encerrado; ao reabrir, `session/resume` (ou `load`) se o agente
@@ -109,7 +109,7 @@ junto das releases do atelier, porque o Paulo não tem Node. O Antigravity não 
 ## 4. O que o atelier ensina aos agentes (systemPrompt append + MCP)
 
 Toda conversa começa com um texto curto do atelier (append, não substitui o do agente):
-- quem é o Paulo, que esta é uma conversa do workspace `#código Título` e onde fica a pasta;
+- quem é o Paulo, que esta é uma conversa do documento `#código Título` e onde fica a pasta;
 - **trabalhar com lista de tarefas**: antes de mexer, montar o plano com a ferramenta `plano`, marcar cada item ao
   começar e ao terminar, e fechar com um resumo do que foi feito (o "walkthrough");
 - que dá para **consultar as conversas da árvore** (ferramentas abaixo) e um índice curto do que existe (título,
@@ -121,7 +121,7 @@ Toda conversa começa com um texto curto do atelier (append, não substitui o do
 - `plano` (definir lista, marcar item: pendente/fazendo/feito/cancelado, ler). Uma só lista para os três agentes: a
   tela desenha sempre a mesma. Quando o agente também manda o plano nativo (Claude, Codex), o atelier usa o que vier
   mais recente e não mostra dois. Se o agente parar com item pendente, a tela oferece "continuar do item X".
-- `conversas` (listar as da árvore inteira do workspace: ancestrais, descendentes, irmãos; com filtro) e
+- `conversas` (listar as da árvore inteira do documento: ancestrais, descendentes, irmãos; com filtro) e
   `ler_conversa` (inteira ou só as mensagens, com paginação). Também `buscar_conversas` (texto).
 - `mostrar` (um componente do catálogo, com id para atualizar depois), `atualizar` e `perguntar` (desenha a pergunta
   e **retorna na hora**; a resposta do Paulo chega como a próxima mensagem, porque as ferramentas têm limite de ~60 s
@@ -148,16 +148,16 @@ O mesmo mecanismo serve para "nova conversa a partir desta", para reabrir uma co
 conversa do atelier e eu posso continuar dela." Na lista de conversas, **Importar de um agente**: escolhe o agente,
 o atelier pede `session/list` (todas as sessões dele, com título, pasta e data; filtro por pasta e busca), o Paulo
 escolhe uma e o atelier faz `session/load`: o agente **reproduz a conversa inteira** como `session/update`, que o
-atelier grava como eventos de uma conversa nova do workspace (marcada "importada do Claude Code, sessão X"). A
+atelier grava como eventos de uma conversa nova do documento (marcada "importada do Claude Code, sessão X"). A
 conversa continua com a mesma sessão do agente (sem perder nada) ou, se trocar de agente, pelo caminho da seção 5.
 Limitação conhecida: no Antigravity, conversas criadas no app ou no IDE dele não aparecem no `session/list`.
 
 ## 6. A tela
 
-- **Onde**: aba de painel no workspace do documento (rota `conversa`). O botão de workspace ganha "Nova conversa"
+- **Onde**: aba de painel na bancada do documento (rota `conversa`). O botão de bancada ganha "Nova conversa"
   (escolhendo o agente), e o painel padrão pode nascer com uma conversa no lugar do terminal com agente.
 - **Três colunas**, pensadas para **metade da tela**:
-  - esquerda: **conversas** do workspace e da árvore (este workspace, pai, irmãos, filhos), busca, nova conversa;
+  - esquerda: **conversas** do documento e da árvore (este documento, pai, irmãos, filhos), busca, nova conversa;
     escondível a qualquer hora (botão e atalho), largura arrastável;
   - meio: **o papo**, da borda esquerda à direita, sem limite de largura;
   - direita: **coisas opcionais** (tarefas, arquivos mudados, e o que entrar depois), largura arrastável.
@@ -220,7 +220,7 @@ react-hook-form; o resto feito à mão no estilo do atelier; cada componente car
 ## 8. Funcionalidades: o que entra e o que fica
 
 Entra nesta leva (do levantamento): lista de tarefas ao vivo com passo expansível · medidor de contexto com cores ·
-compactar e "nova a partir desta" · troca de agente com a conversa inteira · conversas no workspace e consulta à
+compactar e "nova a partir desta" · troca de agente com a conversa inteira · conversas no documento e consulta à
 árvore (`@conversa` e MCP) · resumo final (walkthrough) · arquivos mudados com contador · editar e reenviar · voltar
 até aqui (com cópia dos arquivos tocados) · fila de mensagens com enviar agora · ditado com palavra de envio · avisos
 e ponto na aba · ferramentas recolhidas e agrupadas · pensamento recolhido · streaming em markdown com mermaid ·

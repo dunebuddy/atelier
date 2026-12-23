@@ -11,16 +11,20 @@ export type SecaoCanonica =
   | "orquestrador"
   | "ditado"
   | "sistema"
-  | "bancadas"
+  | "workspaces"
   | "rede"
   | "terminal"
   | "desempenho"
   | "atualizacoes"
   | "sobre"
-  | "bancada"
+  | "workspace"
   | "tipos";
 
 export type SecaoLegada =
+  // `bancadas` e `bancada` eram, na v0.7.x, o que hoje se chama `workspaces` e `workspace` (o contêiner externo): o MCP
+  // e links antigos ainda pedem assim, e continuam abrindo as mesmas telas.
+  | "bancadas"
+  | "bancada"
   | "geral"
   | "integracoes"
   | "mcps"
@@ -30,7 +34,7 @@ export type SecaoLegada =
 
 export type SecaoConfig = SecaoCanonica | SecaoLegada;
 
-export type EscopoSecao = "pessoal" | "maquina" | "bancada";
+export type EscopoSecao = "pessoal" | "maquina" | "workspace";
 
 export type AbaAgentes = "clis" | "mcps";
 
@@ -65,9 +69,9 @@ export interface DefinicaoSecao {
 }
 
 export interface GrupoConfig {
-  id: "interface" | "agentes" | "maquina" | "bancada";
+  id: "interface" | "agentes" | "maquina" | "workspace";
   titulo: string;
-  soComBancada?: boolean;
+  soComWorkspace?: boolean;
   itens: DefinicaoSecao[];
 }
 
@@ -88,7 +92,7 @@ export const GRUPOS_CONFIG: GrupoConfig[] = [
         id: "espaco",
         rotulo: "Espaço de trabalho",
         titulo: "Espaço de trabalho",
-        subtitulo: "Painel padrão de workspaces, salvamento do editor e rotinas automáticas.",
+        subtitulo: "Painel padrão de bancadas, salvamento do editor e rotinas automáticas.",
         icone: "LayoutPanelLeft",
         escopo: "pessoal",
         larga: true,
@@ -165,10 +169,10 @@ export const GRUPOS_CONFIG: GrupoConfig[] = [
         escopo: "maquina",
       },
       {
-        id: "bancadas",
-        rotulo: "Bancadas",
-        titulo: "Bancadas",
-        subtitulo: "Crie novas pastas ou gerencie e troque as bancadas locais desta máquina.",
+        id: "workspaces",
+        rotulo: "Workspaces",
+        titulo: "Workspaces",
+        subtitulo: "Crie novas pastas ou gerencie e troque os workspaces locais desta máquina.",
         icone: "Package",
         escopo: "maquina",
       },
@@ -216,25 +220,25 @@ export const GRUPOS_CONFIG: GrupoConfig[] = [
     ],
   },
   {
-    id: "bancada",
-    titulo: "Esta bancada",
-    soComBancada: true,
+    id: "workspace",
+    titulo: "Este workspace",
+    soComWorkspace: true,
     itens: [
       {
-        id: "bancada",
-        rotulo: "Geral da bancada",
-        titulo: "Geral da bancada",
-        subtitulo: "Nome, pasta no disco e workspace dedicado da bancada ativa.",
+        id: "workspace",
+        rotulo: "Geral do workspace",
+        titulo: "Geral do workspace",
+        subtitulo: "Nome, pasta no disco e bancada dedicada do workspace ativo.",
         icone: "FolderCog",
-        escopo: "bancada",
+        escopo: "workspace",
       },
       {
         id: "tipos",
         rotulo: "Tipos e modelos",
         titulo: "Tipos e modelos",
-        subtitulo: "Tipos de documento, propriedades, status e modelos desta bancada.",
+        subtitulo: "Tipos de documento, propriedades, status e modelos deste workspace.",
         icone: "Shapes",
-        escopo: "bancada",
+        escopo: "workspace",
       },
     ],
   },
@@ -251,7 +255,7 @@ export interface DestinoInicial {
 }
 
 /** Normaliza qualquer ID de seção (novo ou legado) para a seção canônica, aba interna e bloco de destino. */
-export function resolverInicial(inicial: SecaoConfig | undefined, temBancada: boolean): DestinoInicial {
+export function resolverInicial(inicial: SecaoConfig | undefined, temWorkspace: boolean): DestinoInicial {
   switch (inicial) {
     case "integracoes":
       return { secao: "agentes", abaAgentes: "clis" };
@@ -265,9 +269,13 @@ export function resolverInicial(inicial: SecaoConfig | undefined, temBancada: bo
       return { secao: "espaco", alvo: "Automação" };
     case "geral":
       return { secao: "sistema" };
+    case "bancadas":
+      return { secao: "workspaces" };
     case "bancada":
+      return temWorkspace ? { secao: "workspace" } : { secao: "aparencia" };
+    case "workspace":
     case "tipos":
-      return temBancada ? { secao: inicial } : { secao: "aparencia" };
+      return temWorkspace ? { secao: inicial } : { secao: "aparencia" };
     default:
       if (inicial && inicial in META_SECAO) {
         return { secao: inicial as SecaoCanonica };

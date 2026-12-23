@@ -2,8 +2,8 @@ import { mudarBarra, TRILHO, useBarraFechada } from "../deslizarBarra";
 import type { SecaoConfig } from "./Configuracoes";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {Activity, Check, ChevronDown, ChevronRight, ExternalLink, Layers, Link2, List, ListTree, Lock, MessagesSquare, Plus, Search, Settings2, Star, Trash2 } from "lucide-react";
-import { abrirJanelaDaBancada } from "../janela";
-import { api, Bancadas, Esquema, Item, Visao } from "../api";
+import { abrirJanelaDoWorkspace } from "../janela";
+import { api, Workspaces, Esquema, Item, Visao } from "../api";
 import { falhou, guardar, ler, mostrar, Rota } from "../ui";
 import { useSinal } from "./chat/estado";
 import { datasDo } from "../visao";
@@ -11,7 +11,7 @@ import { visivelNaVisao } from "./Visao";
 import { ouvirDados, type OuvinteDeDados } from "../dados";
 import { Popover, usePopover } from "./Popover";
 import { ArvoreVisao } from "./Arvore";
-import { copiarLink, linkVisao } from "../links";
+import { copiarLink, linkVisao, linkWorkspace } from "../links";
 import { menuDe } from "../menuContexto";
 import { itensDeAbrir, itensDoDocumento } from "../menus";
 
@@ -29,7 +29,7 @@ export interface Navegacao {
 type Parte = "favoritos" | "visoes" | "consultas";
 
 export function Sidebar({
-  visoes, esquema, rota, ir, bancadas, abrirConfig, trocarBancada, aoMudarVisoes, largura, setLargura,
+  visoes, esquema, rota, ir, workspaces, abrirConfig, trocarWorkspace, aoMudarVisoes, largura, setLargura,
 }: {
   largura: number;
   setLargura: (n: number) => void;
@@ -37,9 +37,9 @@ export function Sidebar({
   esquema: Esquema;
   rota: Rota;
   ir: (r: Rota) => void;
-  bancadas: Bancadas | null;
+  workspaces: Workspaces | null;
   abrirConfig: (secao?: SecaoConfig) => void;
-  trocarBancada: (caminho: string) => void;
+  trocarWorkspace: (caminho: string) => void;
   aoMudarVisoes: () => Promise<void>;
 }) {
   const fechada = useBarraFechada();
@@ -219,7 +219,7 @@ export function Sidebar({
     o.pedir(true);
     window.addEventListener("atelier:consultas", agora);
     return () => { window.removeEventListener("atelier:consultas", agora); o.parar(); };
-  }, [bancadas?.ativa?.caminho]);
+  }, [workspaces?.ativa?.caminho]);
 
   // favoritos: os documentos com estrela, um por um
   const [favoritos, setFavoritos] = useState<Item[]>([]);
@@ -230,7 +230,7 @@ export function Sidebar({
     o.pedir(true);
     window.addEventListener("atelier:favoritos", agora);
     return () => { window.removeEventListener("atelier:favoritos", agora); o.parar(); };
-  }, [bancadas?.ativa?.caminho]);
+  }, [workspaces?.ativa?.caminho]);
 
   // a coluna de ícones: clicar na parte que já está aberta recolhe a barra
   const icone = (id: Parte, nome: string, desenho: ReactNode) => (
@@ -253,13 +253,13 @@ export function Sidebar({
           title={doChat === "espera" ? "Swarm: alguém espera a sua resposta" : doChat === "novo" ? "Swarm: há mensagens novas" : "Swarm"}>
           <MessagesSquare />{doChat && <i className={`sb-sinal ${doChat}`} />}
         </button>
-        <button className={`sb-botao${rota.v === "cofre" ? " aberto" : ""}`} title="Cofre de segredos da bancada (criptografado)" aria-label="Cofre" onClick={() => ir({ v: "cofre" })}><Lock /></button>
+        <button className={`sb-botao${rota.v === "cofre" ? " aberto" : ""}`} title="Cofre de segredos do workspace (criptografado)" aria-label="Cofre" onClick={() => ir({ v: "cofre" })}><Lock /></button>
         <button className={`sb-botao${rota.v === "desempenho" ? " aberto" : ""}`} title="Desempenho: o que demora, memória e processador" aria-label="Desempenho" onClick={() => ir({ v: "desempenho" })}><Activity /></button>
         <button className={`sb-botao${rota.v === "lixeira" ? " aberto" : ""}`} title="Lixeira" aria-label="Lixeira" onClick={() => ir({ v: "lixeira" })}><Trash2 /></button>
-        <button className="sb-botao" title={`Bancada ${bancadas?.ativa?.nome ?? ""}: trocar`} aria-label="Trocar de bancada" onClick={seletor.abrir}>
-          <span className="bancada-icone">{bancadas?.ativa?.nome.slice(0, 1).toUpperCase() ?? "?"}</span>
+        <button className="sb-botao" title={`Workspace ${workspaces?.ativa?.nome ?? ""}: trocar`} aria-label="Trocar de workspace" onClick={seletor.abrir}>
+          <span className="workspace-icone">{workspaces?.ativa?.nome.slice(0, 1).toUpperCase() ?? "?"}</span>
         </button>
-        <button className="sb-botao" title="Configurações da bancada (tipos, modelos, workspace)" aria-label="Configurações da bancada" onClick={() => abrirConfig("bancada")}><Settings2 /></button>
+        <button className="sb-botao" title="Configurações do workspace (tipos, modelos, bancada)" aria-label="Configurações do workspace" onClick={() => abrirConfig("workspace")}><Settings2 /></button>
       </nav>
 
       {!fechada && <div className="sb-painel">
@@ -316,34 +316,37 @@ export function Sidebar({
       </div>}
       {!fechada && <div className="sb-alca" onMouseDown={arrastarBorda} title="Arraste para mudar a largura" />}
 
-      {seletor.ancora && bancadas && (
+      {seletor.ancora && workspaces && (
         <Popover ancora={seletor.ancora} aoFechar={seletor.fechar} largura={260}>
-          <div className="menu-rotulo">Bancadas</div>
-          {bancadas.bancadas.map((b) => (
+          <div className="menu-rotulo">Workspaces</div>
+          {workspaces.workspaces.map((b) => (
             <button
               key={b.caminho}
               className="menu-item"
               title={b.caminho}
-              onContextMenu={menuDe(() => b.caminho === bancadas.ativa?.caminho ? [] : [
-                { rotulo: "Trocar para esta bancada", icone: <Check size={14} />, ao: () => { seletor.fechar(); trocarBancada(b.caminho); } },
-                { rotulo: "Abrir em nova janela", icone: <ExternalLink size={14} />, ao: () => { seletor.fechar(); abrirJanelaDaBancada(b.caminho, b.nome); } },
+              onContextMenu={menuDe(() => [
+                ...(b.caminho === workspaces.ativa?.caminho ? [] : [
+                  { rotulo: "Trocar para este workspace", icone: <Check size={14} />, ao: () => { seletor.fechar(); trocarWorkspace(b.caminho); } },
+                  { rotulo: "Abrir em nova janela", icone: <ExternalLink size={14} />, ao: () => { seletor.fechar(); abrirJanelaDoWorkspace(b.caminho, b.nome); } },
+                ]),
+                { rotulo: "Copiar link do workspace", icone: <Link2 size={14} />, ao: () => { seletor.fechar(); copiarLink(linkWorkspace(b.nome)); } },
               ])}
-              onClick={() => { seletor.fechar(); if (b.caminho !== bancadas.ativa?.caminho) trocarBancada(b.caminho); }}
+              onClick={() => { seletor.fechar(); if (b.caminho !== workspaces.ativa?.caminho) trocarWorkspace(b.caminho); }}
             >
-              <span className="bancada-icone pequeno">{b.nome.slice(0, 1).toUpperCase()}</span> {b.nome}
-              {b.caminho === bancadas.ativa?.caminho ? (
+              <span className="workspace-icone pequeno">{b.nome.slice(0, 1).toUpperCase()}</span> {b.nome}
+              {b.caminho === workspaces.ativa?.caminho ? (
                 <span className="dir"><Check size={14} /></span>
               ) : (
                 <span className="dir btn-icone mini" role="button" title="Abrir em nova janela (esta fica como está)"
-                  onClick={(e) => { e.stopPropagation(); seletor.fechar(); abrirJanelaDaBancada(b.caminho, b.nome); }}>
+                  onClick={(e) => { e.stopPropagation(); seletor.fechar(); abrirJanelaDoWorkspace(b.caminho, b.nome); }}>
                   <ExternalLink size={13} />
                 </span>
               )}
             </button>
           ))}
           <div className="menu-sep" />
-          <button className="menu-item" onClick={() => { seletor.fechar(); abrirConfig("bancadas"); }}>
-            <Settings2 size={14} /> Gerenciar bancadas…
+          <button className="menu-item" onClick={() => { seletor.fechar(); abrirConfig("workspaces"); }}>
+            <Settings2 size={14} /> Gerenciar workspaces…
           </button>
         </Popover>
       )}

@@ -7,7 +7,7 @@ import {
 import { janelaAtiva, rotaDe } from "../painel";
 import type * as P from "../painel";
 import { api, BASE } from "../api";
-import { agentesDe as agentesDoPainel, casaBusca, GERAL, InfoWorkspace, itemDa, porUso, sessoesDe, workspaceDaSessao, Workspaces } from "../workspaces";
+import { agentesDe as agentesDoPainel, casaBusca, GERAL, InfoBancada, itemDa, porUso, sessoesDe, bancadaDaSessao, Bancadas } from "../bancadas";
 import { falhou, guardar, ler } from "../ui";
 import { Popover, usePopover } from "./Popover";
 import { Marca } from "./Marca";
@@ -16,16 +16,16 @@ import { Interruptor } from "./Automacao";
 import { atender, estadoDe, filaDeEspera } from "../agentes";
 import { ItemMenu, menuDe } from "../menuContexto";
 
-/** Pede para abrir o workspace de um item (ou o "Geral", sem id). */
-/** O ícone do workspace: o da bancada (fixo, nunca some) é a marca do atelier; o de um documento, o ícone dele. */
+/** Pede para abrir a bancada de um documento (ou a "Geral", sem id). */
+/** O ícone da bancada: o da bancada do workspace (fixa, nunca some) é a marca do atelier; o de um documento, o ícone dele. */
 function IconeWs({ k, icone }: { k: string; icone?: string }) {
   if (k === GERAL) return <span className="ws-icone"><Marca tamanho={13} /></span>;
   return icone ? <span className="ws-icone">{icone}</span> : null;
 }
 
-/** O nome do workspace, que vira campo ao renomear (Enter grava, Esc desiste; vazio volta ao título do documento). */
+/** O nome da bancada, que vira campo ao renomear (Enter grava, Esc desiste; vazio volta ao título do documento). */
 function NomeWs({ info, editando, aoGravar, aoSair, classe, children }: {
-  info: InfoWorkspace;
+  info: InfoBancada;
   editando: boolean;
   aoGravar: (nome: string) => void;
   aoSair: () => void;
@@ -41,7 +41,7 @@ function NomeWs({ info, editando, aoGravar, aoSair, classe, children }: {
       autoFocus
       className="campo ws-renomear"
       defaultValue={info.nome ?? info.titulo}
-      placeholder={info.doc ?? "Nome do workspace"}
+      placeholder={info.doc ?? "Nome da bancada"}
       title="Enter grava · Esc desiste · vazio volta ao nome do documento"
       onClick={(e) => e.stopPropagation()}
       onMouseDown={(e) => e.stopPropagation()}
@@ -56,17 +56,17 @@ function NomeWs({ info, editando, aoGravar, aoSair, classe, children }: {
   );
 }
 
-export function abrirWorkspace(item?: { id: number; titulo: string; icone?: string }) {
-  window.dispatchEvent(new CustomEvent("atelier:workspace", { detail: item ?? null }));
+export function abrirBancada(item?: { id: number; titulo: string; icone?: string }) {
+  window.dispatchEvent(new CustomEvent("atelier:bancada", { detail: item ?? null }));
 }
 
-/** Arquivar sozinho os workspaces parados (Configurações → Automação). Vale para todas as bancadas desta máquina. */
+/** Arquivar sozinho as bancadas paradas (Configurações → Automação). Vale para todos os workspaces desta máquina. */
 interface AutoArquivar { ativo: boolean; dias: number }
 const lerAuto = (): AutoArquivar => {
   const v = ler<AutoArquivar | number>("workspaces.autoArquivar", { ativo: false, dias: 30 });
   return typeof v === "number" ? { ativo: v > 0, dias: v || 30 } : v;
 };
-/** Quantos dias parado até arquivar (0 = desligado). */
+/** Quantos dias parada até arquivar (0 = desligado). */
 export const diasAutoArquivar = () => { const a = lerAuto(); return a.ativo ? a.dias : 0; };
 
 export function DiasAutoArquivar() {
@@ -76,15 +76,15 @@ export function DiasAutoArquivar() {
     <div className="auto-bloco">
       <div className="auto-cabeca">
         <Archive size={16} />
-        <strong>Arquivar workspaces parados</strong>
+        <strong>Arquivar bancadas paradas</strong>
         <Interruptor ligado={a.ativo} aoMudar={(v) => mudar({ ...a, ativo: v })} />
       </div>
       <p className="dica">
-        Tira da lista de workspaces o que ficou fechado e sem ser aberto por muito tempo. As janelas ficam guardadas: ele
-        vai para “Arquivados”, no fim da lista, e abrir de novo desarquiva. O da bancada e os abertos nunca são arquivados.
+        Tira da lista de bancadas o que ficou fechado e sem ser aberto por muito tempo. As janelas ficam guardadas: ela
+        vai para “Arquivadas”, no fim da lista, e abrir de novo desarquiva. A do workspace e as abertas nunca são arquivadas.
       </p>
       <div className={`auto-campos${a.ativo ? "" : " desligado"}`}>
-        <label>Depois de <input type="number" min={1} value={a.dias} onChange={(e) => mudar({ ...a, dias: Math.max(1, Number(e.target.value) || 1) })} /> dias parado</label>
+        <label>Depois de <input type="number" min={1} value={a.dias} onChange={(e) => mudar({ ...a, dias: Math.max(1, Number(e.target.value) || 1) })} /> dias parada</label>
       </div>
     </div>
   );
@@ -92,13 +92,13 @@ export function DiasAutoArquivar() {
 
 const mb = (b: number) => (b >= 1024 ** 3 ? `${(b / 1024 ** 3).toFixed(1)} GB` : `${Math.round(b / 1024 ** 2)} MB`);
 
-/** Na barra de título: o workspace atual; o menu troca, fecha (para os terminais) ou esquece. */
-/** Apagar (esquecer) um workspace desligado: pede confirmação ali mesmo, na linha (Sim / Não). */
+/** Na barra de título: a bancada atual; o menu troca, fecha (para os terminais) ou esquece. */
+/** Apagar (esquecer) uma bancada desligada: pede confirmação ali mesmo, na linha (Sim / Não). */
 function ApagarWs({ aoApagar }: { aoApagar: () => void }) {
   const [confirmando, setConfirmando] = useState(false);
   if (!confirmando) {
     return (
-      <button className="btn-icone mini" title="Apagar (some da lista; o workspace do documento volta vazio; o documento fica)"
+      <button className="btn-icone mini" title="Apagar (some da lista; a bancada do documento volta vazia; o documento fica)"
         onClick={(e) => { e.stopPropagation(); setConfirmando(true); }}><Trash2 size={12} /></button>
     );
   }
@@ -111,8 +111,8 @@ function ApagarWs({ aoApagar }: { aoApagar: () => void }) {
   );
 }
 
-/** Botão direito num workspace (linha da lista ou cartão): os mesmos botões que ele mostra. */
-function itensDoWorkspace({ k, aberto, atual, arquivado, abrir, renomear, desligar, arquivar, desarquivar, apagar }: {
+/** Botão direito numa bancada (linha da lista ou cartão): os mesmos botões que ela mostra. */
+function itensDaBancada({ k, aberto, atual, arquivado, abrir, renomear, desligar, arquivar, desarquivar, apagar }: {
   k: string; aberto: boolean; atual: boolean; arquivado: boolean;
   abrir: () => void; renomear?: () => void; desligar: () => void; arquivar: () => void; desarquivar: () => void; apagar: () => void;
 }): (ItemMenu | false)[] {
@@ -124,12 +124,12 @@ function itensDoWorkspace({ k, aberto, atual, arquivado, abrir, renomear, deslig
     aberto && !(k === GERAL && atual) && { rotulo: "Desligar (para os terminais)", icone: <Power size={14} />, ao: desligar },
     guardado && !arquivado && { rotulo: "Arquivar", icone: <Archive size={14} />, ao: arquivar },
     guardado && arquivado && { rotulo: "Desarquivar", icone: <ArchiveRestore size={14} />, ao: desarquivar },
-    guardado && { rotulo: "Apagar o workspace", icone: <Trash2 size={14} />, perigo: true, confirmar: "Apagar? O documento fica. Clique de novo", ao: apagar },
+    guardado && { rotulo: "Apagar a bancada", icone: <Trash2 size={14} />, perigo: true, confirmar: "Apagar? O documento fica. Clique de novo", ao: apagar },
   ];
 }
 
-export function SeletorWorkspace({ ws, trocar, fechar, esquecer, renomear, arquivar, desarquivar }: {
-  ws: Workspaces;
+export function SeletorBancada({ ws, trocar, fechar, esquecer, renomear, arquivar, desarquivar }: {
+  ws: Bancadas;
   trocar: (chave: string) => void;
   fechar: (chave: string) => void;
   esquecer: (chave: string) => void;
@@ -153,12 +153,12 @@ export function SeletorWorkspace({ ws, trocar, fechar, esquecer, renomear, arqui
     const ss = e ? agentesDoPainel(e) : [];
     return { estado: estadoDe(ss.map((s) => s.sessao)), temAgente: ss.some((s) => !!s.programa) };
   };
-  // no botão: o mais importante entre todos os workspaces abertos
+  // no botão: o mais importante entre todas as bancadas abertas
   const todos = ws.abertos.flatMap((k) => (ws.estados[k] ? agentesDoPainel(ws.estados[k]) : []));
   const geral = { estado: estadoDe(todos.map((s) => s.sessao)), temAgente: todos.some((s) => !!s.programa) };
-  // o da bancada sempre em primeiro (ligado ou não; ele nunca é apagado nem arquivado); depois os ativos (abertos),
-  // os fechados e, à parte, no fim, os arquivados
-  // os ativos por nome; os fechados e os arquivados do usado por último para o mais antigo
+  // a do workspace sempre em primeiro (ligada ou não; ela nunca é apagada nem arquivada); depois as ativas (abertas),
+  // as fechadas e, à parte, no fim, as arquivadas
+  // as ativas por nome; as fechadas e as arquivadas da usada por último para a mais antiga
   const porNome = (a: string, b: string) => (ws.info[a]?.titulo ?? "").localeCompare(ws.info[b]?.titulo ?? "");
   // busca pelo nome: a lupa abre a caixinha, ou é só começar a digitar com a lista aberta
   const [busca, setBusca] = useState<string | null>(null);
@@ -186,7 +186,7 @@ export function SeletorWorkspace({ ws, trocar, fechar, esquecer, renomear, arqui
   const mostrarArquivados = verArquivados || (!!busca?.trim() && arquivados.length > 0);
   return (
     <>
-      <button className="bt-btn seletor-ws" title="Workspace (Ctrl+Alt+PgUp / PgDn troca entre os abertos)" onClick={pop.abrir}>
+      <button className="bt-btn seletor-ws" title="Bancada (Ctrl+Alt+PgUp / PgDn troca entre as abertas)" onClick={pop.abrir}>
         <LayoutDashboard size={14} />
         <span className="ws-nome" title={info.titulo}><IconeWs k={ws.ativo} icone={info.icone} />{info.titulo}</span>
         {(geral.temAgente || geral.estado) && <CarinhaAgente {...geral} />}
@@ -197,7 +197,7 @@ export function SeletorWorkspace({ ws, trocar, fechar, esquecer, renomear, arqui
         <Popover ancora={pop.ancora} aoFechar={pop.fechar} largura={480}>
           {busca == null ? (
             <div className="menu-rotulo ws-rotulo-busca">
-              Workspaces
+              Bancadas
               <button className="btn-icone mini" title="Procurar pelo nome (ou comece a digitar)" onClick={() => setBusca("")}><Search size={12} /></button>
             </div>
           ) : (
@@ -206,7 +206,7 @@ export function SeletorWorkspace({ ws, trocar, fechar, esquecer, renomear, arqui
               <input
                 autoFocus
                 className="campo"
-                placeholder="Procurar workspace…"
+                placeholder="Procurar bancada…"
                 value={busca}
                 onChange={(e) => setBusca(e.target.value)}
                 onKeyDown={(e) => {
@@ -220,30 +220,30 @@ export function SeletorWorkspace({ ws, trocar, fechar, esquecer, renomear, arqui
               />
             </div>
           )}
-          {chaves.length === 0 && arquivados.length === 0 && <div className="menu-item vazio">Nenhum workspace com esse nome.</div>}
+          {chaves.length === 0 && arquivados.length === 0 && <div className="menu-item vazio">Nenhuma bancada com esse nome.</div>}
           {chaves.map((k) => {
             const i = ws.info[k] ?? { titulo: k };
             const aberto = ws.abertos.includes(k);
             const janelas = ws.estados[k].metades.reduce((n, m) => n + m.janelas.length, 0);
             return (
               <div key={k} className={`menu-item ws-linha${k === ws.ativo ? " atual" : ""}`} onClick={() => { if (editando !== k) { trocar(k); pop.fechar(); } }}
-                onContextMenu={menuDe(() => itensDoWorkspace({
+                onContextMenu={menuDe(() => itensDaBancada({
                   k, aberto, atual: k === ws.ativo, arquivado: false,
                   abrir: () => { trocar(k); pop.fechar(); }, renomear: () => setEditando(k), desligar: () => fechar(k),
                   arquivar: () => arquivar(k), desarquivar: () => desarquivar(k), apagar: () => esquecer(k),
                 }))}>
-                <span className={`ws-ponto${aberto ? " vivo" : ""}`} title={aberto ? "Aberto (terminais rodando)" : "Fechado (as janelas voltam ao abrir)"} />
+                <span className={`ws-ponto${aberto ? " vivo" : ""}`} title={aberto ? "Aberta (terminais rodando)" : "Fechada (as janelas voltam ao abrir)"} />
                 <NomeWs info={i} editando={editando === k} aoGravar={(n) => renomear(k, n)} aoSair={() => setEditando(null)} classe="ws-titulo">
                   <IconeWs k={k} icone={i.icone} />
                 </NomeWs>
                 <button className="btn-icone mini ws-lapis" title="Renomear" onClick={(e) => { e.stopPropagation(); setEditando(k); }}><Pencil size={12} /></button>
                 {aberto && <CarinhaAgente {...agentesDe(k)} />}
                 <span className="dir" style={{ fontSize: 11 }}>{janelas} {janelas === 1 ? "janela" : "janelas"}</span>
-                {/* ligado: só desligar (o atual vai para o da bancada; o da bancada, sendo o atual, não desliga).
+                {/* ligado: só desligar (a atual vai para a do workspace; a do workspace, sendo a atual, não desliga).
                     desligado: arquivar ou apagar */}
                 {aberto && !(k === GERAL && k === ws.ativo) && (
                   <button className="btn-icone mini" onClick={(e) => { e.stopPropagation(); fechar(k); }}
-                    title={k === ws.ativo ? "Desligar (para os terminais; as janelas ficam guardadas) e ir para o workspace da bancada" : "Desligar (para os terminais; as janelas ficam guardadas)"}>
+                    title={k === ws.ativo ? "Desligar (para os terminais; as janelas ficam guardadas) e ir para a bancada do workspace" : "Desligar (para os terminais; as janelas ficam guardadas)"}>
                     <Power size={12} />
                   </button>
                 )}
@@ -257,13 +257,13 @@ export function SeletorWorkspace({ ws, trocar, fechar, esquecer, renomear, arqui
           {arquivados.length > 0 && (
             <>
               <button className="menu-item ws-arquivados" onClick={() => setVerArquivados((v) => !v)}>
-                {mostrarArquivados ? <ChevronDown size={13} /> : <ChevronRight size={13} />} Arquivados ({arquivados.length})
+                {mostrarArquivados ? <ChevronDown size={13} /> : <ChevronRight size={13} />} Arquivadas ({arquivados.length})
               </button>
               {mostrarArquivados && arquivados.map((k) => {
                 const i = ws.info[k] ?? { titulo: k };
                 return (
                   <div key={k} className="menu-item ws-linha arquivada" title="Clique para abrir (desarquiva)" onClick={() => { trocar(k); pop.fechar(); }}
-                    onContextMenu={menuDe(() => itensDoWorkspace({
+                    onContextMenu={menuDe(() => itensDaBancada({
                       k, aberto: false, atual: false, arquivado: true,
                       abrir: () => { trocar(k); pop.fechar(); }, desligar: () => fechar(k),
                       arquivar: () => arquivar(k), desarquivar: () => desarquivar(k), apagar: () => esquecer(k),
@@ -271,7 +271,7 @@ export function SeletorWorkspace({ ws, trocar, fechar, esquecer, renomear, arqui
                     <span className="ws-ponto" />
                     <span className="ws-titulo"><IconeWs k={k} icone={i.icone} />{i.titulo}</span>
                     <span className="dir" style={{ fontSize: 11 }}>{i.arquivado ? `desde ${new Date(i.arquivado).toLocaleDateString("pt-BR")}` : ""}</span>
-                    <button className="btn-icone mini" title="Desarquivar (volta para a lista, fechado)" onClick={(e) => { e.stopPropagation(); desarquivar(k); }}><ArchiveRestore size={12} /></button>
+                    <button className="btn-icone mini" title="Desarquivar (volta para a lista, fechada)" onClick={(e) => { e.stopPropagation(); desarquivar(k); }}><ArchiveRestore size={12} /></button>
                     <ApagarWs aoApagar={() => esquecer(k)} />
                   </div>
                 );
@@ -279,10 +279,10 @@ export function SeletorWorkspace({ ws, trocar, fechar, esquecer, renomear, arqui
             </>
           )}
           <div className="menu-sep" />
-          <button className="menu-item" onClick={() => { pop.fechar(); verWorkspaces(); }}>
-            <LayoutDashboard size={14} /> Ver todos <span className="dir"><kbd>Ctrl Shift O</kbd></span>
+          <button className="menu-item" onClick={() => { pop.fechar(); verBancadas(); }}>
+            <LayoutDashboard size={14} /> Ver todas <span className="dir"><kbd>Ctrl Shift O</kbd></span>
           </button>
-          <div className="menu-rotulo" style={{ textTransform: "none", letterSpacing: 0 }}>Todo documento tem o seu: na página do documento, “Workspace”.</div>
+          <div className="menu-rotulo" style={{ textTransform: "none", letterSpacing: 0 }}>Todo documento tem o seu: na página do documento, “Bancada”.</div>
         </Popover>
       )}
     </>
@@ -300,19 +300,19 @@ interface Medida {
   sessoes: Record<string, { ram: number; cpu: number }>;
 }
 
-/** Barra de status: memória (principal) e CPU do atelier; o detalhe mostra quanto cada workspace gasta. */
+/** Barra de status: memória (principal) e CPU do atelier; o detalhe mostra quanto cada bancada gasta. */
 /** Bytes como gente lê: 840 KB, 12 MB, 1,4 GB. */
 const tamanho = (b: number) =>
   b >= 1024 ** 3 ? `${(b / 1024 ** 3).toLocaleString("pt-BR", { maximumFractionDigits: 1 })} GB`
   : b >= 1024 ** 2 ? `${Math.round(b / 1024 ** 2)} MB`
   : `${Math.max(1, Math.round(b / 1024))} KB`;
 
-/** Quanto o workspace ocupa no disco: o do item (só ele e com os filhos) ou a bancada inteira. O núcleo guarda a
- *  medida por 5 minutos; aqui relê ao trocar de workspace e a cada 5 minutos. */
+/** Quanto a bancada ocupa no disco: a do documento (só ela e com os filhos) ou o workspace inteiro. O núcleo guarda a
+ *  medida por 5 minutos; aqui relê ao trocar de bancada e a cada 5 minutos. */
 function IndicadorDisco({ ativo }: { ativo: string }) {
   const id = ativo === GERAL ? null : itemDa(ativo);
   const [item, setItem] = useState<{ proprio: number; com_filhos: number; filhos: number } | null>(null);
-  const [bancada, setBancada] = useState<number | null>(null);
+  const [workspace, setWorkspace] = useState<number | null>(null);
   const pop = usePopover();
   const [medindo, setMedindo] = useState(false);
   const medirRef = useRef<() => Promise<unknown>>(async () => {});
@@ -325,7 +325,7 @@ function IndicadorDisco({ ativo }: { ativo: string }) {
     let vivo = true;
     const pedir = () => Promise.all([
       id != null ? api.tamanhoDoItem(id).then((r) => { if (vivo) setItem(r); }) : setItem(null),
-      api.tamanhoDaBancada().then((r) => { if (vivo) setBancada(r.bytes); }),
+      api.tamanhoDoWorkspace().then((r) => { if (vivo) setWorkspace(r.bytes); }),
     ]);
     medirRef.current = pedir;
     const medir = () => { pedir().catch(() => {}); };
@@ -335,10 +335,10 @@ function IndicadorDisco({ ativo }: { ativo: string }) {
     const t = window.setInterval(() => { if (!document.hidden) medir(); }, 300000);
     return () => { vivo = false; window.clearInterval(t); };
   }, [id]);
-  const principal = id != null ? (item ? tamanho(item.proprio) : "…") : bancada != null ? tamanho(bancada) : "…";
+  const principal = id != null ? (item ? tamanho(item.proprio) : "…") : workspace != null ? tamanho(workspace) : "…";
   return (
     <>
-      <button className="bs-medida bs-disco" onClick={pop.abrir} title="Espaço em disco deste workspace (clique para ver com os filhos e a bancada inteira)">
+      <button className="bs-medida bs-disco" onClick={pop.abrir} title="Espaço em disco desta bancada (clique para ver com os filhos e o workspace inteiro)">
         <HardDrive size={12} /> {principal}
         {id != null && item && item.filhos > 0 && <span className="rotulo-fraco">· {tamanho(item.com_filhos)} com os filhos</span>}
       </button>
@@ -357,11 +357,11 @@ function IndicadorDisco({ ativo }: { ativo: string }) {
             </div>
           )}
           <div className="bs-grupo">
-            <div className="bs-linha forte"><span>A bancada inteira</span><span>{bancada != null ? tamanho(bancada) : "calculando…"}</span></div>
+            <div className="bs-linha forte"><span>O workspace inteiro</span><span>{workspace != null ? tamanho(workspace) : "calculando…"}</span></div>
           </div>
           <div className="menu-rotulo" style={{ textTransform: "none", letterSpacing: 0 }}>
-            Filhos são os itens que têm este como Pai, descendo a árvore. Para ver um filho, abra o workspace dele (ou
-            pergunte ao agente da bancada). A medida é refeita a cada 5 minutos, ou na hora pelo botão acima.
+            Filhos são os itens que têm este como Pai, descendo a árvore. Para ver um filho, abra a bancada dele (ou
+            pergunte ao agente do workspace). A medida é refeita a cada 5 minutos, ou na hora pelo botão acima.
           </div>
         </Popover>
       )}
@@ -369,8 +369,8 @@ function IndicadorDisco({ ativo }: { ativo: string }) {
   );
 }
 
-/** A fila dos agentes que esperam você (terminaram ou pedem ação), um por workspace, o mais antigo à esquerda. */
-function FilaAgentes({ ws, irAoAgente }: { ws: Workspaces; irAoAgente: (sessao: number) => void }) {
+/** A fila dos agentes que esperam você (terminaram ou pedem ação), um por bancada, o mais antigo à esquerda. */
+function FilaAgentes({ ws, irAoAgente }: { ws: Bancadas; irAoAgente: (sessao: number) => void }) {
   const [, setN] = useState(0);
   useEffect(() => {
     const f = () => setN((n) => n + 1);
@@ -380,8 +380,8 @@ function FilaAgentes({ ws, irAoAgente }: { ws: Workspaces; irAoAgente: (sessao: 
   const todas = new Map<string, number[]>();
   const fila: { k: string; sessao: number; estado: "esperando" | "terminou" }[] = [];
   for (const f of filaDeEspera()) {
-    const k = workspaceDaSessao(ws, f.sessao);
-    // só os abertos: fechar ou arquivar o workspace para os terminais (o agente dele já não espera ninguém)
+    const k = bancadaDaSessao(ws, f.sessao);
+    // só as abertas: fechar ou arquivar a bancada para os terminais (o agente dela já não espera ninguém)
     if (!k || !ws.abertos.includes(k)) continue;
     const ja = todas.get(k);
     if (ja) { ja.push(f.sessao); continue; }
@@ -395,7 +395,7 @@ function FilaAgentes({ ws, irAoAgente }: { ws: Workspaces; irAoAgente: (sessao: 
         const titulo = ws.info[f.k]?.titulo ?? f.k;
         return (
           <button key={f.k} className={`bs-pilula ${f.estado}`} onClick={() => irAoAgente(f.sessao)}
-            // botão direito: dispensa o alerta sem ir até lá (todos os agentes deste workspace na fila)
+            // botão direito: dispensa o alerta sem ir até lá (todos os agentes desta bancada na fila)
             onContextMenu={(e) => { e.preventDefault(); atender(todas.get(f.k) ?? [f.sessao]); }}
             title={`${titulo}: ${f.estado === "esperando" ? "um agente está esperando você" : "um agente terminou"} (clique para ir até ele; botão direito dispensa)`}>
             <CarinhaAgente estado={f.estado} temAgente />
@@ -407,7 +407,7 @@ function FilaAgentes({ ws, irAoAgente }: { ws: Workspaces; irAoAgente: (sessao: 
   );
 }
 
-export function BarraStatus({ ws, irAoAgente }: { ws: Workspaces; irAoAgente: (sessao: number) => void }) {
+export function BarraStatus({ ws, irAoAgente }: { ws: Bancadas; irAoAgente: (sessao: number) => void }) {
   const [m, setM] = useState<Medida | null>(null);
   const pop = usePopover();
   useEffect(() => {
@@ -431,7 +431,7 @@ export function BarraStatus({ ws, irAoAgente }: { ws: Workspaces; irAoAgente: (s
           ? { item_id: itemWs }
           : {};
   const botaoWs = (
-    <button className="bs-ws" title="Workspaces: ver todos (Ctrl+Shift+O)" onClick={() => window.dispatchEvent(new Event("atelier:ver-workspaces"))}>
+    <button className="bs-ws" title="Bancadas: ver todas (Ctrl+Shift+O)" onClick={() => window.dispatchEvent(new Event("atelier:ver-bancadas"))}>
       <LayoutPanelLeft size={13} />
     </button>
   );
@@ -469,7 +469,7 @@ export function BarraStatus({ ws, irAoAgente }: { ws: Workspaces; irAoAgente: (s
       <IndicadorRede handoffAlvo={handoffAlvo} />
       <IndicadorDisco ativo={ws.ativo} />
       <button className="bs-medida" onClick={pop.abrir}
-        title={`Memória da máquina (${mb(m.ram_maquina)}):\n· atelier: ${mb(m.ram)}\n· outros programas e o sistema: ${mb(outros)}\n· livre: ${mb(livre)}\nCPU do atelier ${m.cpu.toFixed(0)}% (clique para ver por workspace)`}>
+        title={`Memória da máquina (${mb(m.ram_maquina)}):\n· atelier: ${mb(m.ram)}\n· outros programas e o sistema: ${mb(outros)}\n· livre: ${mb(livre)}\nCPU do atelier ${m.cpu.toFixed(0)}% (clique para ver por bancada)`}>
         <MemoryStick size={12} />
         <span className={`bs-barra empilhada${apertado ? " apertada" : ""}`}>
           <span style={{ width: `${Math.max(2, pct)}%` }} className={pct > 25 ? "alto" : ""} />
@@ -506,7 +506,7 @@ export function BarraStatus({ ws, irAoAgente }: { ws: Workspaces; irAoAgente: (s
             <div className="bs-linha forte"><span>Núcleo (banco, API, MCP)</span><span>{mb(m.nucleo + resto)}</span></div>
           </div>
           <div className="menu-rotulo" style={{ textTransform: "none", letterSpacing: 0 }}>
-            Terminais e agentes são contados por workspace. A interface é uma só para todos. Fechar um workspace (no seletor lá em cima) para os terminais dele.
+            Terminais e agentes são contados por bancada. A interface é uma só para todos. Fechar uma bancada (no seletor lá em cima) para os terminais dela.
           </div>
         </Popover>
       )}
@@ -515,9 +515,9 @@ export function BarraStatus({ ws, irAoAgente }: { ws: Workspaces; irAoAgente: (s
 }
 
 
-/** Abre a visão geral dos workspaces (Ctrl+Shift+O). */
-export function verWorkspaces() {
-  window.dispatchEvent(new Event("atelier:ver-workspaces"));
+/** Abre a visão geral das bancadas (Ctrl+Shift+O). */
+export function verBancadas() {
+  window.dispatchEvent(new Event("atelier:ver-bancadas"));
 }
 
 const ICONE_MODO: Record<string, React.ReactNode> = {
@@ -527,11 +527,11 @@ const ICONE_MODO: Record<string, React.ReactNode> = {
 };
 
 /**
- * Visão geral (como o overview do Niri ou do Hyprland): um cartão por workspace, com o item dele, memória e CPU dos
+ * Visão geral (como o overview do Niri ou do Hyprland): um cartão por bancada, com o documento dela, memória e CPU dos
  * terminais e agentes, e um esboço das janelas abertas. Setas escolhem, Enter vai, Esc fecha; digitar filtra.
  */
-export function VisaoGeralWorkspaces({ ws, aoEscolher, aoFechar, fecharWs, renomear, arquivar, desarquivar, esquecer }: {
-  ws: Workspaces;
+export function VisaoGeralBancadas({ ws, aoEscolher, aoFechar, fecharWs, renomear, arquivar, desarquivar, esquecer }: {
+  ws: Bancadas;
   aoEscolher: (chave: string) => void;
   aoFechar: () => void;
   fecharWs: (chave: string) => void;
@@ -550,23 +550,23 @@ export function VisaoGeralWorkspaces({ ws, aoEscolher, aoFechar, fecharWs, renom
     window.addEventListener("atelier:agentes", f);
     return () => window.removeEventListener("atelier:agentes", f);
   }, []);
-  // o da bancada sempre em primeiro (ligado ou não), depois os abertos, depois os guardados; os arquivados não entram
+  // a do workspace sempre em primeiro (ligada ou não), depois as abertas, depois as guardadas; as arquivadas não entram
   const ordem = [
     GERAL,
     ...ws.abertos.filter((k) => k !== GERAL),
     ...Object.keys(ws.estados).filter((k) => k !== GERAL && !ws.abertos.includes(k)).sort(porUso(ws)),
   ].filter((k) => ws.estados[k] && !ws.info[k]?.arquivado && casaBusca(ws, k, busca));
-  // os arquivados, à parte: só com "Mostrar arquivados", embaixo, depois de um traço
+  // as arquivadas, à parte: só com "Mostrar arquivadas", embaixo, depois de um traço
   const [verArquivados, setVerArquivados] = useState(() => ler("workspaces.geral.arquivados", false));
   const todosArquivados = Object.keys(ws.estados).filter((k) => ws.info[k]?.arquivado);
   const arquivados = todosArquivados
     .filter((k) => casaBusca(ws, k, busca))
     .sort(porUso(ws));
-  // o que as setas percorrem: os ativos e, se à vista, os arquivados
+  // o que as setas percorrem: as ativas e, se à vista, as arquivadas
   const nav = verArquivados ? [...ordem, ...arquivados] : ordem;
   const [sel, setSel] = useState(() => Math.max(0, ordem.indexOf(ws.ativo)));
   const grade = useRef<HTMLDivElement>(null);
-  // a tela nasce com o atual selecionado, mesmo com o mouse parado em cima de outro cartão: o mouse só passa a
+  // a tela nasce com a atual selecionada, mesmo com o mouse parado em cima de outro cartão: o mouse só passa a
   // escolher depois de andar de verdade (uns pixels), para dar para começar pelo teclado
   const mouse = useRef<{ livre: boolean; x?: number; y?: number }>({ livre: false });
   const mexeu = (e: React.MouseEvent) => {
@@ -594,7 +594,7 @@ export function VisaoGeralWorkspaces({ ws, aoEscolher, aoFechar, fecharWs, renom
   };
   const tecla = (e: React.KeyboardEvent) => {
     if (editando) return;
-    // Enter num botão (o "Sim" do apagar) é do botão, não abre o workspace
+    // Enter num botão (o "Sim" do apagar) é do botão, não abre a bancada
     if ((e.key === "Enter" || e.key === " ") && (e.target as HTMLElement).closest("button")) return;
     const n = nav.length;
     if (e.key === "Escape") { e.preventDefault(); aoFechar(); }
@@ -610,14 +610,14 @@ export function VisaoGeralWorkspaces({ ws, aoEscolher, aoFechar, fecharWs, renom
     <div className="ws-geral" onMouseDown={(e) => e.target === e.currentTarget && aoFechar()} onMouseMove={mexeu} onKeyDown={tecla}>
       <div className="ws-geral-topo">
         <LayoutDashboard size={18} />
-        <strong>Workspaces</strong>
-        <input autoFocus className="campo" placeholder="Procurar workspace pelo nome…" value={busca} onChange={(e) => { setBusca(e.target.value); setSel(0); }} />
+        <strong>Bancadas</strong>
+        <input autoFocus className="campo" placeholder="Procurar bancada pelo nome…" value={busca} onChange={(e) => { setBusca(e.target.value); setSel(0); }} />
         {m && <span className="dica-inline">atelier: {mb(m.ram)} · CPU {m.cpu.toFixed(0)}%</span>}
         <span style={{ flex: 1 }} />
         {todosArquivados.length > 0 && (
-          <button className={`btn${verArquivados ? " ativo" : ""}`} title="Mostra os arquivados embaixo, separados"
+          <button className={`btn${verArquivados ? " ativo" : ""}`} title="Mostra as arquivadas embaixo, separadas"
             onClick={() => { const v = !verArquivados; setVerArquivados(v); guardar("workspaces.geral.arquivados", v); }}>
-            <Archive size={13} /> {verArquivados ? "Esconder" : "Mostrar"} arquivados ({todosArquivados.length})
+            <Archive size={13} /> {verArquivados ? "Esconder" : "Mostrar"} arquivadas ({todosArquivados.length})
           </button>
         )}
         <span className="dica-inline">← → ↑ ↓ escolhe · Enter vai · Esc fecha</span>
@@ -625,12 +625,12 @@ export function VisaoGeralWorkspaces({ ws, aoEscolher, aoFechar, fecharWs, renom
       </div>
       <div className="ws-grade" ref={grade}>
         {ordem.map((k, i) => cartao(k, i))}
-        {ordem.length === 0 && <div className="vazio-grande">Nenhum workspace com esse nome.</div>}
+        {ordem.length === 0 && <div className="vazio-grande">Nenhuma bancada com esse nome.</div>}
         {verArquivados && todosArquivados.length > 0 && (
           <>
-            <div className="ws-geral-traco"><span>Arquivados ({arquivados.length})</span></div>
+            <div className="ws-geral-traco"><span>Arquivadas ({arquivados.length})</span></div>
             {arquivados.map((k, i) => cartao(k, ordem.length + i))}
-            {arquivados.length === 0 && <div className="vazio-grande">Nenhum arquivado com esse nome.</div>}
+            {arquivados.length === 0 && <div className="vazio-grande">Nenhuma arquivada com esse nome.</div>}
           </>
         )}
       </div>
@@ -654,7 +654,7 @@ export function VisaoGeralWorkspaces({ ws, aoEscolher, aoFechar, fecharWs, renom
               className={`ws-cartao${i === sel ? " sel" : ""}${k === ws.ativo ? " atual" : ""}${aberto ? "" : " guardado"}${info.arquivado ? " arquivado" : ""}`}
               onMouseMove={(ev) => { if (mexeu(ev) && sel !== i) setSel(i); }}
               onClick={() => editando !== k && aoEscolher(k)}
-              onContextMenu={menuDe(() => itensDoWorkspace({
+              onContextMenu={menuDe(() => itensDaBancada({
                 k, aberto, atual: k === ws.ativo, arquivado: !!info.arquivado,
                 abrir: () => aoEscolher(k), renomear: () => setEditando(k), desligar: () => fecharWs(k),
                 arquivar: () => arquivar(k), desarquivar: () => desarquivar(k), apagar: () => esquecer(k),
@@ -668,11 +668,11 @@ export function VisaoGeralWorkspaces({ ws, aoEscolher, aoFechar, fecharWs, renom
                 <button className="btn-icone mini ws-lapis" title="Renomear" onClick={(ev) => { ev.stopPropagation(); setEditando(k); }}><Pencil size={12} /></button>
                 {aberto && !(k === GERAL && k === ws.ativo) && (
                   <button className="btn-icone mini" onClick={(ev) => { ev.stopPropagation(); fecharWs(k); }}
-                    title={k === ws.ativo ? "Desligar (para os terminais; as janelas ficam guardadas) e ir para o workspace da bancada" : "Desligar (para os terminais; as janelas ficam guardadas)"}>
+                    title={k === ws.ativo ? "Desligar (para os terminais; as janelas ficam guardadas) e ir para a bancada do workspace" : "Desligar (para os terminais; as janelas ficam guardadas)"}>
                     <Power size={12} />
                   </button>
                 )}
-                {/* desligado (e não o da bancada): arquivar (ou desarquivar) e apagar, como na lista da barra de título */}
+                {/* desligada (e não a do workspace): arquivar (ou desarquivar) e apagar, como na lista da barra de título */}
                 {!aberto && k !== GERAL && (info.arquivado ? (
                   <button className="btn-icone mini ws-some" title="Desarquivar (volta para a lista, sem abrir)"
                     onClick={(ev) => { ev.stopPropagation(); desarquivar(k); }}><ArchiveRestore size={12} /></button>
@@ -685,7 +685,7 @@ export function VisaoGeralWorkspaces({ ws, aoEscolher, aoFechar, fecharWs, renom
               {/* esboço das metades e das janelas */}
               <div className="ws-esboco">
                 {(() => {
-                  // um grupo (painel) do workspace, com as janelas dele
+                  // um grupo (painel) da bancada, com as janelas dele
                   const grupo = (mt: (typeof e.metades)[number], mi: number) => (
                   <div key={mi} className={`ws-metade${mt.escondida ? " escondida" : ""}`}>
                     <div className="ws-modo">{ICONE_MODO[mt.modo]}</div>

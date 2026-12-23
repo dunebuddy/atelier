@@ -1442,7 +1442,7 @@ pub fn tratar_ops_lote(
                 if !ja_tem {
                     sinais.push(EventoSinalAtencao {
                         tipo: TipoSinalAtencao::PedidoAjudaChat,
-                        bancada_id: None,
+                        workspace_id: None,
                         entidade_uuid: Some(a.op.entidade_uuid.clone()),
                         resumo: "Um agente pediu ajuda no chat".into(),
                         criado_em: db::agora(),
@@ -1605,13 +1605,13 @@ pub struct AmbienteRpcChat<'a> {
     pub par_device_id: &'a str,
     /// kill-switch local (`controle_remoto_bloqueado`)
     pub controle_remoto_bloqueado: bool,
-    pub bancadas_autorizadas: &'a [String],
+    pub workspaces_autorizados: &'a [String],
     /// onde a bancada está neste computador (`None`: não está sincronizada aqui)
-    pub bancada_caminho: Option<String>,
+    pub workspace_caminho: Option<String>,
     /// a bancada está habilitada para sync neste computador
-    pub bancada_habilitada: bool,
+    pub workspace_habilitado: bool,
     /// a bancada é privada ou oculta aqui
-    pub bancada_privada: bool,
+    pub workspace_privado: bool,
     pub local: &'a DeviceLocal,
 }
 
@@ -1622,7 +1622,7 @@ pub struct PedidoChatChamar<'a> {
     pub mensagem_uuid: &'a str,
     pub chamado_uuid: &'a str,
     pub agente_uuid: &'a str,
-    pub bancada_id: &'a str,
+    pub workspace_id: &'a str,
     pub conversa_uuid: &'a str,
     pub geracao_esperada: u64,
     pub licenca: LicencaRemota,
@@ -1655,7 +1655,7 @@ pub fn executar_chat_chamar(amb: &AmbienteRpcChat<'_>, ped: &PedidoChatChamar<'_
         papel_autenticado: amb.papel,
         par_pub_tls: amb.par_pub,
         controle_remoto_bloqueado: amb.controle_remoto_bloqueado,
-        bancadas_autorizadas: amb.bancadas_autorizadas,
+        workspaces_autorizados: amb.workspaces_autorizados,
         companion_permitido: false,
         agora_unix: i64::try_from(agora_ms() / 1000).unwrap_or(0),
         sha256_comando_real: None,
@@ -1663,7 +1663,7 @@ pub fn executar_chat_chamar(amb: &AmbienteRpcChat<'_>, ped: &PedidoChatChamar<'_
         spec_pergunta_pendente: None,
         chave_p256_pinada: None,
     };
-    if let Err(neg) = validar_politica_rpc(&ctx_pol, OperacaoPoliticaRpc::ChatChamar { bancada_id: ped.bancada_id }) {
+    if let Err(neg) = validar_politica_rpc(&ctx_pol, OperacaoPoliticaRpc::ChatChamar { workspace_id: ped.workspace_id }) {
         return nega(neg.codigo, neg.motivo);
     }
     if amb.papel != PapelDispositivo::Par {
@@ -1674,16 +1674,16 @@ pub fn executar_chat_chamar(amb: &AmbienteRpcChat<'_>, ped: &PedidoChatChamar<'_
     }
 
     // 3. a bancada: sincronizada aqui, autorizada para o par e pública
-    let Some(caminho) = amb.bancada_caminho.as_deref() else {
-        return nega("bancada_nao_encontrada", format!("bancada '{}' não encontrada", ped.bancada_id));
+    let Some(caminho) = amb.workspace_caminho.as_deref() else {
+        return nega("bancada_nao_encontrada", format!("bancada '{}' não encontrada", ped.workspace_id));
     };
-    if !amb.bancadas_autorizadas.iter().any(|b| b == ped.bancada_id) {
-        return nega("bancada_nao_autorizada", format!("o par não está autorizado para a bancada '{}'", ped.bancada_id));
+    if !amb.workspaces_autorizados.iter().any(|b| b == ped.workspace_id) {
+        return nega("bancada_nao_autorizada", format!("o par não está autorizado para a bancada '{}'", ped.workspace_id));
     }
-    if !amb.bancada_habilitada || amb.bancada_privada {
+    if !amb.workspace_habilitado || amb.workspace_privado {
         return nega("bancada_privada", "a bancada é privada ou não está sincronizada neste computador".into());
     }
-    let conn = match crate::db::abrir_conexao_sync(&crate::bancada::banco_da(caminho), amb.local) {
+    let conn = match crate::db::abrir_conexao_sync(&crate::workspace::banco_da(caminho), amb.local) {
         Ok(c) => c,
         Err(e) => return nega("erro_interno", e.to_string()),
     };
@@ -1737,7 +1737,7 @@ pub fn executar_chat_chamar(amb: &AmbienteRpcChat<'_>, ped: &PedidoChatChamar<'_
         let agente_ok: Option<bool> = c
             .query_row(
                 "SELECT bancada_id = ?2 AND conversa_uuid = ?3 FROM agentes WHERE uuid = ?1",
-                [ped.agente_uuid, ped.bancada_id, ped.conversa_uuid],
+                [ped.agente_uuid, ped.workspace_id, ped.conversa_uuid],
                 |r| r.get::<_, bool>(0),
             )
             .optional()?;
@@ -1854,28 +1854,28 @@ pub fn executar_chat_chamar(amb: &AmbienteRpcChat<'_>, ped: &PedidoChatChamar<'_
 pub fn montar_snapshot_estado_rede(
     rede_ativa: bool,
     controle_remoto_bloqueado: bool,
-    bancadas_privadas: HashSet<String>,
+    workspaces_privados: HashSet<String>,
     pares_online: HashMap<String, String>,
-    nomes_bancadas: HashMap<String, String>,
+    nomes_workspaces: HashMap<String, String>,
 ) -> dominio::EstadoRedeChatSnapshot {
     dominio::EstadoRedeChatSnapshot {
         rede_ativa,
         controle_remoto_bloqueado,
-        bancadas_privadas,
+        workspaces_privados,
         // o segundo campo é o bloqueio remoto daquele par (não o kill-switch local)
         pares_online: pares_online
             .into_iter()
             .map(|(device_id, nome)| (device_id, (nome, false)))
             .collect(),
-        nomes_bancadas,
+        nomes_workspaces,
     }
 }
 
 /// `Assumir aqui` terminou neste computador: os chamados do chat na fila vão com o Bastão.
 /// Acorda o agente daqui, então roda fora das threads do Tokio.
-pub async fn assumiu_bastao_async(bancada: String, conversas_ids: Vec<i64>, novo_device_id: String, nova_geracao: i64, foi_offline: bool) {
+pub async fn assumiu_bastao_async(workspace: String, conversas_ids: Vec<i64>, novo_device_id: String, nova_geracao: i64, foi_offline: bool) {
     let _ = tokio::task::spawn_blocking(move || {
-        dominio::assumiu_bastao_arvore(&bancada, &conversas_ids, &novo_device_id, nova_geracao.max(0) as u64, foi_offline);
+        dominio::assumiu_bastao_arvore(&workspace, &conversas_ids, &novo_device_id, nova_geracao.max(0) as u64, foi_offline);
     })
     .await;
 }

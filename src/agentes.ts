@@ -1,6 +1,6 @@
 // Status dos agentes rodando nos terminais do atelier, por sessão de terminal. Quem avisa é o hook do agente
 // (atelier-mcp hook ..., pela API → tela) e o sino do terminal (BEL), que vários agentes tocam quando esperam.
-// O status de um workspace é o mais importante dos agentes dele: esperando > trabalhando > terminou > parado.
+// O status de uma bancada é o mais importante dos agentes dela: esperando > trabalhando > terminou > parado.
 
 export type EstadoAgente = "esperando" | "trabalhando" | "terminou" | "parado";
 
@@ -51,6 +51,29 @@ export function atender(sessoes: number[]) {
   if (mudou) window.dispatchEvent(new Event("atelier:agentes"));
 }
 
+/** O terminal da sessão acabou (o processo saiu): esquece tudo dela, para um "trabalhando" não ficar preso. */
+export function esquecerAgente(sessao: number) {
+  const mudou = estados.delete(sessao) || pendencias.delete(sessao);
+  desde.delete(sessao);
+  atendidas.delete(sessao);
+  avisado.delete(sessao);
+  if (mudou) window.dispatchEvent(new Event("atelier:agentes"));
+}
+
+/**
+ * O que o xterm manda sozinho (foco, mouse, respostas a consultas do programa) não é a pessoa mexendo no agente.
+ * Só tecla de verdade (texto, Enter, Ctrl+C, setas...) conta como entrada.
+ */
+export function ehEntradaDeUsuarioTerminal(dados: string): boolean {
+  if (dados === "") return false;
+  if (/^\x1b\[[IO]$/.test(dados)) return false; // foco
+  if (/^\x1b\[<\d+;\d+;\d+[Mm]$/.test(dados)) return false; // mouse SGR
+  if (/^\x1b\[M[\s\S]{3}$/.test(dados)) return false; // mouse X10
+  if (/^\x1b\[[?>=]?[\d;]*[cRn]$/.test(dados)) return false; // DA / DSR / CPR
+  if (/^\x1b\]\d+;[\s\S]*(\x07|\x1b\\)$/.test(dados)) return false; // resposta OSC
+  return true;
+}
+
 /** Quantas coisas cada conversa espera de você (a sessão é `-id`): acende a aba, mesmo com o turno já terminado. */
 const pendencias = new Map<number, number>();
 export function marcarPendencias(sessao: number, n: number) {
@@ -81,7 +104,7 @@ export function estadoDe(sessoes: number[]): EstadoAgente | null {
   return melhor;
 }
 
-/** Abriu o workspace: o que tinha terminado passa a "parado" (já foi visto). */
+/** Abriu a bancada: o que tinha terminado passa a "parado" (já foi visto). */
 export function verSessoes(sessoes: number[]) {
   let mudou = false;
   for (const s of sessoes) {

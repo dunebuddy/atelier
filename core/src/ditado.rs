@@ -425,7 +425,7 @@ impl Nemotron {
 
 fn pasta_base() -> PathBuf {
     std::env::var("ATELIER_DITADO").map(PathBuf::from).unwrap_or_else(|_| {
-        dirs::data_local_dir().unwrap_or_else(crate::bancada::pasta_atelier).join("atelier").join("ditado")
+        dirs::data_local_dir().unwrap_or_else(crate::workspace::pasta_atelier).join("atelier").join("ditado")
     })
 }
 

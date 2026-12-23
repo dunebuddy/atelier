@@ -443,7 +443,7 @@ fn papel_e_conversa_apagada() {
     assert_eq!(papel(&a, "Revisor").0, 200);
     assert_eq!(a.no_chat()["papel"], "Revisor");
     let (s, e) = papel(&b, "revisor");
-    assert!(s == 400 && e.contains("Já existe Revisor nesta bancada"), "{s} {e}");
+    assert!(s == 400 && e.contains("Já existe Revisor neste workspace"), "{s} {e}");
     let k = Canal::novo(&[&a, &b]);
     k.fala("{{diz assino embaixo}}", &[&a]);
     k.espera("assino embaixo");

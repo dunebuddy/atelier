@@ -2,11 +2,11 @@
 //! é uma conversa sem tela (`pai_id`), com o ator de sempre, e uma linha em `conversa_tarefas`. Quando termina, o relato
 //! volta ao orquestrador como a próxima mensagem. Só ele fala com a equipe; o Paulo fala com ele.
 //!
-//! A fila é compartilhada entre bancadas, com limites por orquestrador e para todo o atelier. Na mesma pasta, só uma tarefa escreve por vez.
+//! A fila é compartilhada entre workspaces, com limites por orquestrador e para todo o atelier. Na mesma pasta, só uma tarefa escreve por vez.
 
-use super::{agentes, banco, bancada_de, bloqueando, conexao, cortar, cota, obter, viva_se_houver, Ator, Cliente, Cmd, FOLGA, LIMITE_SEGUNDO_PLANO, R, VIVAS};
+use super::{agentes, banco, workspace_de, bloqueando, conexao, cortar, cota, obter, viva_se_houver, Ator, Cliente, Cmd, FOLGA, LIMITE_SEGUNDO_PLANO, R, VIVAS};
 use crate::api::Banco;
-use crate::bancada::Orquestrador;
+use crate::workspace::Orquestrador;
 use crate::db::{self, Erro, Res};
 use crate::sync::identidade::{Autor, DeviceLocal};
 use crate::sync::log::{self as sync_log, ChaveLocal};
@@ -66,7 +66,7 @@ fn prontos() -> Vec<String> {
 }
 
 fn preferencias() -> Orquestrador {
-    crate::bancada::carregar().preferencias.orquestrador
+    crate::workspace::carregar().preferencias.orquestrador
 }
 
 fn texto_da_cota(c: &Value, modelo: &str) -> String {
@@ -245,8 +245,8 @@ fn tarefas_locais(conn: &Connection, onde: &str, valor: i64, local_device_id: &s
 }
 
 /// Normaliza `pasta` para `pasta_rel` (`@bancada/...`); caminhos externos gravam `""`.
-fn calcular_pasta_rel(pasta: &str, bancada_dir: Option<&Caminho>) -> String {
-    let rel = caminho_para_relativo(pasta, bancada_dir);
+fn calcular_pasta_rel(pasta: &str, workspace_dir: Option<&Caminho>) -> String {
+    let rel = caminho_para_relativo(pasta, workspace_dir);
     if rel == "@bancada" || rel.starts_with("@bancada/") {
         rel
     } else {
@@ -298,7 +298,7 @@ fn emitir_upsert_tarefa(
     tid: i64,
     hlc_anterior: Option<&str>,
     device: &DeviceLocal,
-    bancada_dir: Option<&Caminho>,
+    workspace_dir: Option<&Caminho>,
 ) -> Res<()> {
     let autor = Autor::humano_local(device);
     let hlc_ant = hlc_anterior.filter(|s| !s.trim().is_empty());
@@ -311,22 +311,22 @@ fn emitir_upsert_tarefa(
         dev_ant,
         device,
         &autor,
-        bancada_dir,
+        workspace_dir,
     )?;
     Ok(())
 }
 
 /// A equipe como a tela mostra (as últimas 40 tarefas da conversa), com a saúde que o ator de cada tarefa viva guarda na
 /// memória e, para as que esperam na fila, o motivo (`motivo_fila`).
-pub fn equipe(bancada: &str, conn: &Connection, pai: i64) -> Vec<Value> {
-    let mut equipe = equipe_com(conn, pai, |c| viva_se_houver(bancada, c).and_then(|v| saude_da(&v)));
+pub fn equipe(workspace: &str, conn: &Connection, pai: i64) -> Vec<Value> {
+    let mut equipe = equipe_com(conn, pai, |c| viva_se_houver(workspace, c).and_then(|v| saude_da(&v)));
     if !equipe.iter().any(|t| t["estado"] == "fila") {
         return equipe;
     }
     let fila = tarefas(conn, "pai_id = ? AND estado = 'fila'", pai).unwrap_or_default();
-    let chave = super::chave(bancada);
+    let chave = super::chave(workspace);
     let p = preferencias();
-    let vivas = bancadas_vivas();
+    let vivas = workspaces_vivas();
     let rodando: Vec<_> = vivas.iter().flat_map(|(k, viva)| {
         let tarefas = if *k == chave {
             viva.rodando(conn)
@@ -347,7 +347,7 @@ pub fn equipe(bancada: &str, conn: &Connection, pai: i64) -> Vec<Value> {
 }
 
 /// A equipe sem os motivos da fila, com a saúde (por conversa da tarefa) vinda de quem chama: `obter` já segura `VIVAS`
-/// e não pode travá-la de novo (nem olhar as outras bancadas vivas, que também a travam).
+/// e não pode travá-la de novo (nem olhar os outros workspaces vivas, que também a travam).
 pub fn equipe_com(conn: &Connection, pai: i64, saude: impl Fn(i64) -> Option<SaudeTarefa>) -> Vec<Value> {
     let ler = || -> rusqlite::Result<Vec<Value>> {
         let mut st = conn.prepare(
@@ -395,7 +395,7 @@ pub fn pendente(conn: &Connection, conversa: i64) -> bool {
 /// ficam interrompidas. Nunca interrompe tarefas sob custódia de outro `executor_device_id`.
 /// Devolve o que o orquestrador precisa saber.
 pub fn recuperar(conn: &Connection, pai: i64, viva: impl Fn(i64) -> bool) -> Option<String> {
-    let (device, bancada_dir) = db::contexto_sync(conn).ok()?;
+    let (device, workspace_dir) = db::contexto_sync(conn).ok()?;
     let l: Vec<Tarefa> = tarefas_locais(conn, &format!("pai_id = ?1 AND {ATIVAS}"), pai, &device.device_id)
         .ok()?
         .into_iter()
@@ -410,10 +410,10 @@ pub fn recuperar(conn: &Connection, pai: i64, viva: impl Fn(i64) -> bool) -> Opt
                 params![db::agora(), t.id],
             )
             .is_ok()
-            && emitir_upsert_tarefa(conn, t.id, hlc_ant.as_deref(), &device, bancada_dir.as_deref()).is_ok()
+            && emitir_upsert_tarefa(conn, t.id, hlc_ant.as_deref(), &device, workspace_dir.as_deref()).is_ok()
             && sp.commit().is_ok()
         {
-            super::avisar_sync_opt(bancada_dir.as_deref());
+            super::avisar_sync_opt(workspace_dir.as_deref());
         }
     }
     (!l.is_empty()).then(|| format!(
@@ -431,15 +431,15 @@ static CONGELADOS: LazyLock<Mutex<HashSet<(String, i64)>>> = LazyLock::new(Defau
 /// Guard RAII que congela todos os nós de `arvore_ids` ao construir e garante o descongelamento
 /// no `Drop`, evitando vazamento de congelamento em qualquer caminho de erro ou retorno antecipado.
 pub struct DescongelarGuard {
-    bancada: String,
+    workspace: String,
     arvore_ids: Vec<i64>,
 }
 
 impl DescongelarGuard {
-    pub fn congelar(bancada: &str, arvore_ids: Vec<i64>) -> Self {
-        congelar_arvore(bancada, &arvore_ids);
+    pub fn congelar(workspace: &str, arvore_ids: Vec<i64>) -> Self {
+        congelar_arvore(workspace, &arvore_ids);
         Self {
-            bancada: bancada.to_string(),
+            workspace: workspace.to_string(),
             arvore_ids,
         }
     }
@@ -447,14 +447,14 @@ impl DescongelarGuard {
 
 impl Drop for DescongelarGuard {
     fn drop(&mut self) {
-        descongelar_arvore(&self.bancada, &self.arvore_ids);
+        descongelar_arvore(&self.workspace, &self.arvore_ids);
     }
 }
 
 /// Congela o escalonador do Orquestrador para todos os nós de `arvore_ids` (raiz, filhas, netas e
 /// eventuais sub-orquestradores): enquanto congelada, `andar()` e `despachar()` não iniciam novas tarefas.
-pub fn congelar_arvore(bancada: &str, arvore_ids: &[i64]) {
-    let k = super::chave(bancada);
+pub fn congelar_arvore(workspace: &str, arvore_ids: &[i64]) {
+    let k = super::chave(workspace);
     let mut g = CONGELADOS.lock().unwrap_or_else(|e| e.into_inner());
     for &cid in arvore_ids {
         g.insert((k.clone(), cid));
@@ -462,8 +462,8 @@ pub fn congelar_arvore(bancada: &str, arvore_ids: &[i64]) {
 }
 
 /// Libera o congelamento do escalonador para todos os nós de `arvore_ids`.
-pub fn descongelar_arvore(bancada: &str, arvore_ids: &[i64]) {
-    let k = super::chave(bancada);
+pub fn descongelar_arvore(workspace: &str, arvore_ids: &[i64]) {
+    let k = super::chave(workspace);
     let mut g = CONGELADOS.lock().unwrap_or_else(|e| e.into_inner());
     for &cid in arvore_ids {
         g.remove(&(k.clone(), cid));
@@ -471,11 +471,11 @@ pub fn descongelar_arvore(bancada: &str, arvore_ids: &[i64]) {
 }
 
 /// Indica se o nó `conversa_id` da árvore está congelado (ex.: transferência de Bastão em curso).
-pub fn arvore_congelada(bancada: &str, conversa_id: i64) -> bool {
+pub fn arvore_congelada(workspace: &str, conversa_id: i64) -> bool {
     CONGELADOS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains(&(super::chave(bancada), conversa_id))
+        .contains(&(super::chave(workspace), conversa_id))
 }
 
 /// Verifica se há tarefas filhas de qualquer nó em `arvore_ids` atualmente rodando ou aguardando
@@ -503,10 +503,10 @@ pub fn tem_tarefas_rodando(conn: &Connection, arvore_ids: &[i64], local_device_i
 
 /// Interrompe e encerra as tarefas em execução sob custódia deste dispositivo para toda a `arvore_ids`
 /// (incluindo sub-orquestradores em filhas), preservando tarefas em `fila` para migração do Bastão.
-pub fn parar_tarefas_locais(bancada: &str, arvore_ids: &[i64]) {
+pub fn parar_tarefas_locais(workspace: &str, arvore_ids: &[i64]) {
     let _g = FILA.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(conn) = conexao(bancada) else { return };
-    let Ok((device, bancada_dir)) = db::contexto_sync(&conn) else { return };
+    let Ok(conn) = conexao(workspace) else { return };
+    let Ok((device, workspace_dir)) = db::contexto_sync(&conn) else { return };
     let mut mudou = false;
     let mut pais_notificar = HashSet::new();
     for &cid in arvore_ids {
@@ -526,18 +526,18 @@ pub fn parar_tarefas_locais(bancada: &str, arvore_ids: &[i64]) {
                     params![db::agora(), t.id],
                 )
                 .is_ok()
-                && emitir_upsert_tarefa(&conn, t.id, hlc_ant.as_deref(), &device, bancada_dir.as_deref()).is_ok();
+                && emitir_upsert_tarefa(&conn, t.id, hlc_ant.as_deref(), &device, workspace_dir.as_deref()).is_ok();
             if ok && sp.commit().is_ok() {
                 mudou = true;
                 pais_notificar.insert(cid);
-                fechar(bancada, t.conversa_id);
+                fechar(workspace, t.conversa_id);
             }
         }
     }
     if mudou {
-        super::avisar_sync(bancada);
+        super::avisar_sync(workspace);
         for pid in pais_notificar {
-            avisar_pai(bancada, pid, None);
+            avisar_pai(workspace, pid, None);
         }
         andar_global();
     }
@@ -549,15 +549,15 @@ fn mesma_pasta(a: &str, b: &str) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
-type TarefaNaBancada<'a> = (&'a str, &'a Tarefa);
+type TarefaNaWorkspace<'a> = (&'a str, &'a Tarefa);
 
-fn rodando_do_pai((bancada, tarefa): TarefaNaBancada<'_>, rodando: &[TarefaNaBancada<'_>]) -> usize {
-    rodando.iter().filter(|(b, t)| *b == bancada && t.pai_id == tarefa.pai_id).count()
+fn rodando_do_pai((workspace, tarefa): TarefaNaWorkspace<'_>, rodando: &[TarefaNaWorkspace<'_>]) -> usize {
+    rodando.iter().filter(|(b, t)| *b == workspace && t.pai_id == tarefa.pai_id).count()
 }
 
 fn motivo_fila(
-    item: TarefaNaBancada<'_>,
-    rodando: &[TarefaNaBancada<'_>],
+    item: TarefaNaWorkspace<'_>,
+    rodando: &[TarefaNaWorkspace<'_>],
     juntas_por_orq: usize,
     juntas_global: usize,
 ) -> Option<&'static str> {
@@ -575,11 +575,11 @@ fn motivo_fila(
 
 /// A fila vem em ordem de chegada. A cada vaga, o orquestrador com menos tarefas ativas tem vez.
 fn podem_comecar<'a>(
-    rodando: &[TarefaNaBancada<'a>],
-    fila: &[TarefaNaBancada<'a>],
+    rodando: &[TarefaNaWorkspace<'a>],
+    fila: &[TarefaNaWorkspace<'a>],
     juntas_por_orq: usize,
     juntas_global: usize,
-) -> Vec<TarefaNaBancada<'a>> {
+) -> Vec<TarefaNaWorkspace<'a>> {
     let mut rodando = rodando.to_vec();
     let mut fila = fila.to_vec();
     let mut escolhidas = vec![];
@@ -596,12 +596,12 @@ fn podem_comecar<'a>(
 }
 
 #[derive(Default)]
-struct BancadaViva {
+struct WorkspaceViva {
     caminho: String,
     conversas: HashSet<i64>,
 }
 
-impl BancadaViva {
+impl WorkspaceViva {
     fn rodando(&self, conn: &Connection) -> Vec<Tarefa> {
         tarefas(conn, "id > ? AND estado IN ('rodando', 'esperando')", 0)
             .unwrap_or_default().into_iter()
@@ -610,47 +610,47 @@ impl BancadaViva {
     }
 }
 
-fn bancadas_vivas() -> HashMap<String, BancadaViva> {
+fn workspaces_vivas() -> HashMap<String, WorkspaceViva> {
     let vivas = VIVAS.lock().unwrap_or_else(|e| e.into_inner());
-    let mut bancadas = HashMap::<String, BancadaViva>::new();
+    let mut workspaces = HashMap::<String, WorkspaceViva>::new();
     for ((chave, id), viva) in vivas.iter() {
-        let b = bancadas.entry(chave.clone()).or_insert_with(|| BancadaViva {
-            caminho: viva.bancada.clone(),
+        let b = workspaces.entry(chave.clone()).or_insert_with(|| WorkspaceViva {
+            caminho: viva.workspace.clone(),
             ..Default::default()
         });
         b.conversas.insert(*id);
     }
-    bancadas
+    workspaces
 }
 
-/// Começa o que cabe na fila compartilhada, inclusive em outras bancadas.
-fn andar(_bancada: &str) {
+/// Começa o que cabe na fila compartilhada, inclusive em outros workspaces.
+fn andar(_workspace: &str) {
     let _g = FILA.lock().unwrap_or_else(|e| e.into_inner());
     andar_global();
 }
 
 /// A preferência mudou: o que esperava na fila pode caber agora.
 /// VIVAS inclui também as bancadas que já saíram da configuração.
-pub fn reavaliar(_bancadas: &[String]) {
+pub fn reavaliar(_workspaces: &[String]) {
     let _g = FILA.lock().unwrap_or_else(|e| e.into_inner());
     andar_global();
 }
 
 /// Chamado com FILA travada para duas reavaliações não ocuparem a mesma vaga.
 fn andar_global() {
-    let vivas = bancadas_vivas();
+    let vivas = workspaces_vivas();
     let mut conexoes = HashMap::new();
     let mut rodando = vec![];
     let mut fila = vec![];
     for (chave, viva) in &vivas {
         let Ok(conn) = conexao(&viva.caminho) else { continue };
         rodando.extend(viva.rodando(&conn).into_iter().map(|t| (chave.as_str(), t)));
-        let Ok((device, bancada_dir)) = db::contexto_sync(&conn) else { continue };
+        let Ok((device, workspace_dir)) = db::contexto_sync(&conn) else { continue };
         let tarefas = tarefas_locais(&conn, "id > ?1 AND estado = 'fila'", 0, &device.device_id).unwrap_or_default();
         // Sem o pai vivo, é resto de uma queda (recuperar cuida).
         fila.extend(tarefas.into_iter().filter(|t| viva.conversas.contains(&t.pai_id))
             .map(|t| (chave.as_str(), t)));
-        conexoes.insert(chave.as_str(), (conn, device, bancada_dir));
+        conexoes.insert(chave.as_str(), (conn, device, workspace_dir));
     }
     fila.sort_by_cached_key(|(b, t)| (chrono::DateTime::parse_from_rfc3339(&t.criada_em).ok(), *b, t.id));
     let rodando: Vec<_> = rodando.iter().map(|(b, t)| (*b, t)).collect();
@@ -658,37 +658,37 @@ fn andar_global() {
         .map(|(b, t)| (*b, t)).collect();
     let p = preferencias();
     for (chave, t) in podem_comecar(&rodando, &elegiveis, p.juntas(), p.juntas_global()) {
-        let bancada = &vivas[chave].caminho;
-        let (conn, device, bancada_dir) = &conexoes[chave];
+        let workspace = &vivas[chave].caminho;
+        let (conn, device, workspace_dir) = &conexoes[chave];
         let id = t.id;
         let Ok(sp) = banco::SavepointGuard::iniciar(conn) else { continue };
         let hlc_ant = ler_hlc_tarefa(conn, id);
-        let pasta_rel = calcular_pasta_rel(&t.pasta, bancada_dir.as_deref());
+        let pasta_rel = calcular_pasta_rel(&t.pasta, workspace_dir.as_deref());
         let ok = conn
             .execute(
                 "UPDATE conversa_tarefas SET estado = 'rodando', agora = 'Começando', comecou_em = ?1, executor_device_id = ?2, pasta_rel = ?3 WHERE id = ?4 AND estado = 'fila'",
                 params![db::agora(), device.device_id, pasta_rel, id],
             )
             .is_ok_and(|n| n == 1)
-            && emitir_upsert_tarefa(conn, id, hlc_ant.as_deref(), device, bancada_dir.as_deref()).is_ok();
+            && emitir_upsert_tarefa(conn, id, hlc_ant.as_deref(), device, workspace_dir.as_deref()).is_ok();
         if !ok || sp.commit().is_err() {
             continue;
         }
-        super::avisar_sync(bancada);
-        match obter(bancada, t.conversa_id) {
+        super::avisar_sync(workspace);
+        match obter(workspace, t.conversa_id) {
             Ok(v) => { let _ = v.cmd.send(Cmd::Enviar { texto: t.pedido.clone(), anexos: vec![], referencias: vec![], oculto: false, da_fila: None, retorno: None }); }
             Err(e) => eprintln!("atelier: tarefa {id}: {}", e.to_string()),
         }
     }
-    // A vaga tomada em outra bancada também pode mudar o motivo de quem ficou na fila.
+    // A vaga tomada em outro workspace também pode mudar o motivo de quem ficou na fila.
     let pais: HashSet<_> = fila.iter().map(|(b, t)| (*b, t.pai_id)).collect();
     for (chave, pai) in pais {
         avisar_pai(&vivas[chave].caminho, pai, None);
     }
 }
 
-fn avisar_pai(bancada: &str, pai: i64, nota: Option<String>) {
-    if let Some(v) = viva_se_houver(bancada, pai) {
+fn avisar_pai(workspace: &str, pai: i64, nota: Option<String>) {
+    if let Some(v) = viva_se_houver(workspace, pai) {
         let _ = v.cmd.send(Cmd::Equipe { nota, aviso: None });
     }
 }
@@ -696,11 +696,11 @@ fn avisar_pai(bancada: &str, pai: i64, nota: Option<String>) {
 // ---------- o que o orquestrador pede ----------
 
 /// As ferramentas dele. `None`: não é uma delas.
-pub async fn ferramenta(bancada: &str, id: i64, nome: &str, a: &Value) -> Option<Result<Value, String>> {
+pub async fn ferramenta(workspace: &str, id: i64, nome: &str, a: &Value) -> Option<Result<Value, String>> {
     if !matches!(nome, "modelos" | "despachar" | "tarefas" | "parar_tarefa" | "entregar_tarefa") {
         return None;
     }
-    let (b, nome, a) = (bancada.to_string(), nome.to_string(), a.clone());
+    let (b, nome, a) = (workspace.to_string(), nome.to_string(), a.clone());
     // o estado de agora está no quadro, não no banco
     // fica na mão até o fim: a conversa não sai da memória no meio de um `despachar`
     let viva = match obter(&b, id) {
@@ -740,13 +740,13 @@ pub async fn ferramenta(bancada: &str, id: i64, nome: &str, a: &Value) -> Option
     Some(r.unwrap_or_else(|e| Err(e.to_string())))
 }
 
-fn despachar(bancada: &str, pai: &banco::Linha, a: &Value) -> Result<Value, String> {
-    if arvore_congelada(bancada, pai.id) {
+fn despachar(workspace: &str, pai: &banco::Linha, a: &Value) -> Result<Value, String> {
+    if arvore_congelada(workspace, pai.id) {
         return Err("a árvore desta conversa está congelada para transferência do Bastão; não é possível iniciar novas tarefas agora".into());
     }
     let texto = |k: &str| a[k].as_str().map(str::trim).filter(|s| !s.is_empty());
     let pedido = texto("pedido").ok_or("informe `pedido`: tudo o que o outro modelo precisa saber (ele não vê esta conversa)")?;
-    let mut conn = conexao(bancada).map_err(|e| e.to_string())?;
+    let mut conn = conexao(workspace).map_err(|e| e.to_string())?;
     let erro = |e: rusqlite::Error| e.to_string();
 
     // de novo a mesma: continua a conversa dela, com o mesmo modelo
@@ -759,10 +759,10 @@ fn despachar(bancada: &str, pai: &banco::Linha, a: &Value) -> Result<Value, Stri
                 return Err("uma tarefa continua com o modelo que começou: para trocar, despache outra, sem `tarefa_id`".into());
             }
             let sp = banco::SavepointGuard::iniciar(&conn).map_err(|e| e.to_string())?;
-            let (device, bancada_dir) = db::contexto_sync(&conn).map_err(|e| e.to_string())?;
+            let (device, workspace_dir) = db::contexto_sync(&conn).map_err(|e| e.to_string())?;
             let exec_dev = executor_do_pai_ou_local(&conn, pai.id, &device.device_id);
             let renomeou = if let Some(novo) = texto("titulo").filter(|x| *x != t.titulo) {
-                renomear(bancada, &conn, &t, novo).map_err(|e| e.to_string())?;
+                renomear(workspace, &conn, &t, novo).map_err(|e| e.to_string())?;
                 true
             } else {
                 false
@@ -776,25 +776,25 @@ fn despachar(bancada: &str, pai: &banco::Linha, a: &Value) -> Result<Value, Stri
             };
             let soma_vez: i64 = if na_fila && !renomeou { 0 } else { 1 };
             let hlc_ant = ler_hlc_tarefa(&conn, tid);
-            let pasta_rel = calcular_pasta_rel(&t.pasta, bancada_dir.as_deref());
+            let pasta_rel = calcular_pasta_rel(&t.pasta, workspace_dir.as_deref());
             conn.execute(
                 "UPDATE conversa_tarefas SET pedido = ?1, vez = vez + ?2, estado = ?3, agora = '', espera = NULL, terminou_em = NULL, executor_device_id = ?4, pasta_rel = ?5 WHERE id = ?6",
                 params![novo_pedido, soma_vez, if rodando { "rodando" } else { "fila" }, exec_dev, pasta_rel, tid],
             ).map_err(erro)?;
-            emitir_upsert_tarefa(&conn, tid, hlc_ant.as_deref(), &device, bancada_dir.as_deref())
+            emitir_upsert_tarefa(&conn, tid, hlc_ant.as_deref(), &device, workspace_dir.as_deref())
                 .map_err(|e| e.to_string())?;
             sp.commit().map_err(|e| e.to_string())?;
-            super::avisar_sync(bancada);
+            super::avisar_sync(workspace);
             (na_fila, rodando, t.conversa_id)
         };
         if rodando {
-            if let Some(v) = viva_se_houver(bancada, conversa_id) {
+            if let Some(v) = viva_se_houver(workspace, conversa_id) {
                 let _ = v.cmd.send(Cmd::Parar);
                 let _ = v.cmd.send(Cmd::Enviar { texto: pedido.into(), anexos: vec![], referencias: vec![], oculto: false, da_fila: None, retorno: None });
             }
         }
-        avisar_pai(bancada, pai.id, None);
-        andar(bancada);
+        avisar_pai(workspace, pai.id, None);
+        andar(workspace);
         let msg = if na_fila {
             format!("A tarefa {tid} ainda está na fila; o acréscimo foi somado ao pedido dela. O relato chega como mensagem quando ela terminar.")
         } else {
@@ -835,7 +835,7 @@ fn despachar(bancada: &str, pai: &banco::Linha, a: &Value) -> Result<Value, Stri
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(erro)?;
-    let (device, bancada_dir) = db::contexto_sync(&tx).map_err(|e| e.to_string())?;
+    let (device, workspace_dir) = db::contexto_sync(&tx).map_err(|e| e.to_string())?;
     let exec_dev = executor_do_pai_ou_local(&tx, pai.id, &device.device_id);
     let autor = Autor::humano_local(&device);
     let filha = banco::criar(&tx, pai.item_id, agente, Some(&pasta), titulo, &estado).map_err(|e| e.to_string())?;
@@ -854,11 +854,11 @@ fn despachar(bancada: &str, pai: &banco::Linha, a: &Value) -> Result<Value, Stri
         dev_f_ant,
         &device,
         &autor,
-        bancada_dir.as_deref(),
+        workspace_dir.as_deref(),
     )
     .map_err(|e| e.to_string())?;
     let evento: i64 = tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM conversa_eventos WHERE conversa_id = ?", [pai.id], |r| r.get(0)).map_err(erro)?;
-    let pasta_rel = calcular_pasta_rel(&pasta, bancada_dir.as_deref());
+    let pasta_rel = calcular_pasta_rel(&pasta, workspace_dir.as_deref());
     let uuid_tarefa = Uuid::new_v4().to_string();
     tx.execute(
         "INSERT INTO conversa_tarefas \
@@ -883,11 +883,11 @@ fn despachar(bancada: &str, pai: &banco::Linha, a: &Value) -> Result<Value, Stri
         ],
     ).map_err(erro)?;
     let tid = tx.last_insert_rowid();
-    emitir_upsert_tarefa(&tx, tid, None, &device, bancada_dir.as_deref()).map_err(|e| e.to_string())?;
+    emitir_upsert_tarefa(&tx, tid, None, &device, workspace_dir.as_deref()).map_err(|e| e.to_string())?;
     tx.commit().map_err(erro)?;
-    super::avisar_sync(bancada);
-    fechar(bancada, filha);
-    avisar_pai(bancada, pai.id, None);
+    super::avisar_sync(workspace);
+    fechar(workspace, filha);
+    avisar_pai(workspace, pai.id, None);
     andar_global();
     drop(g);
     let estado: String = conn.query_row("SELECT estado FROM conversa_tarefas WHERE id = ?", [tid], |r| r.get(0)).map_err(erro)?;
@@ -902,9 +902,9 @@ const ANTERIORES: usize = 20;
 
 /// O trabalho da tarefa mudou: o título novo vale em tudo (card, lista de tarefas, relato), e os de antes ficam guardados.
 /// A conta das voltas (`vez`) recomeça: é trabalho novo, não o anterior sendo refeito.
-fn renomear(bancada: &str, conn: &Connection, t: &Tarefa, novo: &str) -> Res<()> {
+fn renomear(workspace: &str, conn: &Connection, t: &Tarefa, novo: &str) -> Res<()> {
     let sp = banco::SavepointGuard::iniciar(conn)?;
-    let (device, bancada_dir) = db::contexto_sync(conn)?;
+    let (device, workspace_dir) = db::contexto_sync(conn)?;
     let autor = Autor::humano_local(&device);
     let hlc_t = ler_hlc_tarefa(conn, t.id);
     let hlc_c: Option<String> = conn
@@ -916,7 +916,7 @@ fn renomear(bancada: &str, conn: &Connection, t: &Tarefa, novo: &str) -> Res<()>
     antes.drain(..antes.len().saturating_sub(ANTERIORES));
     conn.execute("UPDATE conversa_tarefas SET titulo = ?, titulos = ?, vez = 0 WHERE id = ?", params![novo, json!(antes).to_string(), t.id])?;
     conn.execute("UPDATE conversas SET titulo = ? WHERE id = ?", params![novo, t.conversa_id])?;
-    emitir_upsert_tarefa(conn, t.id, hlc_t.as_deref(), &device, bancada_dir.as_deref())?;
+    emitir_upsert_tarefa(conn, t.id, hlc_t.as_deref(), &device, workspace_dir.as_deref())?;
     let hlc_c_ant = hlc_c.as_deref().filter(|s| !s.trim().is_empty());
     let dev_c_ant = hlc_c_ant.and_then(device_de_hlc_opt);
     sync_log::registrar_upsert(
@@ -927,15 +927,15 @@ fn renomear(bancada: &str, conn: &Connection, t: &Tarefa, novo: &str) -> Res<()>
         dev_c_ant,
         &device,
         &autor,
-        bancada_dir.as_deref(),
+        workspace_dir.as_deref(),
     )?;
     sp.commit()?;
-    super::avisar_sync(bancada);
+    super::avisar_sync(workspace);
     // viva, o ator dela grava a linha que tem na memória
-    if let Some(v) = viva_se_houver(bancada, t.conversa_id) {
+    if let Some(v) = viva_se_houver(workspace, t.conversa_id) {
         v.quadro.lock().unwrap_or_else(|e| e.into_inner()).linha.titulo = novo.into();
     }
-    if let Some(v) = viva_se_houver(bancada, t.pai_id) {
+    if let Some(v) = viva_se_houver(workspace, t.pai_id) {
         let _ = v.cmd.send(Cmd::Renomeada { de: t.titulo.clone(), para: novo.into() });
     }
     Ok(())
@@ -963,12 +963,12 @@ fn poupar(modelo: &str, agente: &str, l: &[Modelo], cotas: &HashMap<String, Valu
 }
 
 /// Para uma tarefa (na fila ou rodando). `paulo`: foi ele, pelo botão; o orquestrador fica sabendo na próxima mensagem.
-fn parar(bancada: &str, pai: i64, tid: i64, paulo: bool) -> Result<(), String> {
+fn parar(workspace: &str, pai: i64, tid: i64, paulo: bool) -> Result<(), String> {
     let g = FILA.lock().unwrap_or_else(|e| e.into_inner());
-    let conn = conexao(bancada).map_err(|e| e.to_string())?;
+    let conn = conexao(workspace).map_err(|e| e.to_string())?;
     let t = tarefas(&conn, "id = ?", tid).map_err(|e| e.to_string())?.into_iter().find(|t| t.pai_id == pai).ok_or(format!("não há tarefa {tid} nesta conversa"))?;
     let sp = banco::SavepointGuard::iniciar(&conn).map_err(|e| e.to_string())?;
-    let (device, bancada_dir) = db::contexto_sync(&conn).map_err(|e| e.to_string())?;
+    let (device, workspace_dir) = db::contexto_sync(&conn).map_err(|e| e.to_string())?;
     let hlc_ant = ler_hlc_tarefa(&conn, tid);
     let n = conn.execute(
         &format!("UPDATE conversa_tarefas SET estado = 'parada', agora = '', espera = NULL, terminou_em = ? WHERE id = ? AND {ATIVAS}"), params![db::agora(), tid],
@@ -976,46 +976,46 @@ fn parar(bancada: &str, pai: i64, tid: i64, paulo: bool) -> Result<(), String> {
     if n == 0 {
         return Err(format!("a tarefa {tid} já não estava em andamento ({})", t.estado));
     }
-    emitir_upsert_tarefa(&conn, tid, hlc_ant.as_deref(), &device, bancada_dir.as_deref())
+    emitir_upsert_tarefa(&conn, tid, hlc_ant.as_deref(), &device, workspace_dir.as_deref())
         .map_err(|e| e.to_string())?;
     sp.commit().map_err(|e| e.to_string())?;
-    super::avisar_sync(bancada);
+    super::avisar_sync(workspace);
     if t.estado != "fila" {
-        if let Some(v) = viva_se_houver(bancada, t.conversa_id) {
+        if let Some(v) = viva_se_houver(workspace, t.conversa_id) {
             let _ = v.cmd.send(Cmd::Encerrar);
         }
     }
-    avisar_pai(bancada, pai, paulo.then(|| format!("[atelier] O Paulo parou a tarefa {tid} ({}). O que ela já fez continua nos arquivos. Não comece de novo sem ele pedir.", t.titulo)));
+    avisar_pai(workspace, pai, paulo.then(|| format!("[atelier] O Paulo parou a tarefa {tid} ({}). O que ela já fez continua nos arquivos. Não comece de novo sem ele pedir.", t.titulo)));
     andar_global();
     drop(g);
     Ok(())
 }
 
 /// Para todas as de uma conversa. `desde`: só as passadas a partir desse evento, e elas saem de vez.
-pub fn parar_todas(bancada: &str, conn: &Connection, pai: i64, desde: Option<usize>) {
+pub fn parar_todas(workspace: &str, conn: &Connection, pai: i64, desde: Option<usize>) {
     for t in tarefas(conn, &format!("pai_id = ? AND {ATIVAS}"), pai).unwrap_or_default() {
-        let _ = parar(bancada, pai, t.id, false);
+        let _ = parar(workspace, pai, t.id, false);
     }
     if let Some(d) = desde {
         for t in tarefas(conn, &format!("evento >= {d} AND pai_id = ?"), pai).unwrap_or_default() {
-            fechar(bancada, t.conversa_id);
-            let _ = banco::apagar_e_limpar(bancada, conn, t.conversa_id);
+            fechar(workspace, t.conversa_id);
+            let _ = banco::apagar_e_limpar(workspace, conn, t.conversa_id);
         }
     }
 }
 
-/// Tira da memória uma conversa que vai ser apagada, ou a que tinha este número antes (a pasta da bancada foi trocada por
+/// Tira da memória uma conversa que vai ser apagada, ou a que tinha este número antes (a pasta do workspace foi trocada por
 /// outra): a nova não pode cair nela.
-pub fn fechar(bancada: &str, conversa: i64) {
-    if let Some(v) = VIVAS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(super::chave(bancada), conversa)) {
+pub fn fechar(workspace: &str, conversa: i64) {
+    if let Some(v) = VIVAS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(super::chave(workspace), conversa)) {
         let _ = v.cmd.send(Cmd::Fechar);
     }
 }
 
 /// A conversa de cima vai ser apagada: ninguém da equipe continua.
-pub fn dispensar(bancada: &str, conn: &Connection, pai: i64) {
+pub fn dispensar(workspace: &str, conn: &Connection, pai: i64) {
     for t in tarefas(conn, "pai_id = ?", pai).unwrap_or_default() {
-        fechar(bancada, t.conversa_id);
+        fechar(workspace, t.conversa_id);
     }
 }
 
@@ -1032,17 +1032,17 @@ pub async fn cotas() -> R {
 }
 
 /// Os eventos de uma tarefa: os da memória, se ela está viva (os últimos podem não estar no banco).
-pub(super) fn eventos_da_tarefa(bancada: &str, conn: &Connection, conversa: i64) -> Vec<Value> {
-    match viva_se_houver(bancada, conversa) {
+pub(super) fn eventos_da_tarefa(workspace: &str, conn: &Connection, conversa: i64) -> Vec<Value> {
+    match viva_se_houver(workspace, conversa) {
         Some(v) => v.quadro.lock().unwrap_or_else(|e| e.into_inner()).eventos.clone(),
         None => banco::eventos(conn, conversa).unwrap_or_default(),
     }
 }
 
 /// Os eventos e a pasta das tarefas passadas a partir do evento `desde`, da mais nova para a mais velha.
-pub fn eventos_da_equipe(bancada: &str, conn: &Connection, pai: i64, desde: usize) -> Vec<(Vec<Value>, String)> {
+pub fn eventos_da_equipe(workspace: &str, conn: &Connection, pai: i64, desde: usize) -> Vec<(Vec<Value>, String)> {
     tarefas(conn, &format!("evento >= {desde} AND pai_id = ?"), pai).unwrap_or_default().into_iter().rev()
-        .map(|t| (eventos_da_tarefa(bancada, conn, t.conversa_id), t.pasta)).collect()
+        .map(|t| (eventos_da_tarefa(workspace, conn, t.conversa_id), t.pasta)).collect()
 }
 
 /// Lê o conteúdo atual de um arquivo no disco para reconstruir o diff consolidado (até 300 KB, texto UTF-8).
@@ -1081,7 +1081,7 @@ fn coletar_mudancas(eventos: &[Value], pasta: &str) -> Vec<Value> {
 /// `GET /api/conversas/{id}/tarefas/{tarefa}`: o que a tarefa mudou nos arquivos, na ordem, sem o que já foi desfeito.
 /// `caminho` é como o agente escreveu (o desfazer usa); `arquivo`, o caminho inteiro; `atual`, o conteúdo atual no disco.
 pub async fn mudancas(State(b): State<Banco>, Path((id, tid)): Path<(i64, i64)>) -> R {
-    let banc = bancada_de(&b)?.caminho;
+    let banc = workspace_de(&b)?.caminho;
     bloqueando(move || {
         let conn = conexao(&banc)?;
         let t = tarefas(&conn, "id = ?", tid)?.into_iter().find(|t| t.pai_id == id).ok_or(Erro::NaoEncontrado(format!("tarefa {tid}")))?;
@@ -1094,7 +1094,7 @@ pub async fn mudancas(State(b): State<Banco>, Path((id, tid)): Path<(i64, i64)>)
 /// `GET /api/conversas/{id}/tarefas/{tarefa}/ferramentas`: as chamadas de ferramenta da tarefa, para abrir a entrada e
 /// o resultado de cada uma (`conversa`: a dela, de onde o texto vem).
 pub async fn ferramentas(State(b): State<Banco>, Path((id, tid)): Path<(i64, i64)>) -> R {
-    let banc = bancada_de(&b)?.caminho;
+    let banc = workspace_de(&b)?.caminho;
     bloqueando(move || {
         let conn = conexao(&banc)?;
         let t = tarefas(&conn, "id = ?", tid)?.into_iter().find(|t| t.pai_id == id).ok_or(Erro::NaoEncontrado(format!("tarefa {tid}")))?;
@@ -1109,7 +1109,7 @@ pub async fn ferramentas(State(b): State<Banco>, Path((id, tid)): Path<(i64, i64
 
 /// `POST /api/conversas/{id}/tarefas/{tarefa} { acao: "parar" | "entregar" | "reiniciar" | "permitir" | "desfazer", evento, opcao, caminho }`
 pub async fn mexer(State(b): State<Banco>, Path((id, tid)): Path<(i64, i64)>, Json(d): Json<Value>) -> R {
-    let banc = bancada_de(&b)?.caminho;
+    let banc = workspace_de(&b)?.caminho;
     bloqueando(move || {
         if d["acao"] == "parar" {
             return parar(&banc, id, tid, true).map_err(Erro::Invalido);
@@ -1342,11 +1342,11 @@ fn conferir_entrega(estado: &str, eventos: &[Value]) -> Result<(String, Vec<Stri
 }
 
 /// "Entregar o que escreveu": pede ao ator da tarefa que feche o turno travado e entregue o relato já escrito.
-fn entregar_escrito(bancada: &str, pai: i64, tid: i64) -> Result<(), String> {
-    let conn = conexao(bancada).map_err(|e| e.to_string())?;
+fn entregar_escrito(workspace: &str, pai: i64, tid: i64) -> Result<(), String> {
+    let conn = conexao(workspace).map_err(|e| e.to_string())?;
     let t = tarefas(&conn, "id = ?", tid).map_err(|e| e.to_string())?.into_iter().find(|t| t.pai_id == pai).ok_or(format!("não há tarefa {tid} nesta conversa"))?;
-    conferir_entrega(&t.estado, &eventos_da_tarefa(bancada, &conn, t.conversa_id))?;
-    let v = viva_se_houver(bancada, t.conversa_id).ok_or("a tarefa já não está em andamento")?;
+    conferir_entrega(&t.estado, &eventos_da_tarefa(workspace, &conn, t.conversa_id))?;
+    let v = viva_se_houver(workspace, t.conversa_id).ok_or("a tarefa já não está em andamento")?;
     v.cmd.send(Cmd::EntregarEscrito).map_err(|_| "a tarefa já não está em andamento".to_string())
 }
 
@@ -1458,7 +1458,7 @@ impl Ator {
 
     /// A equipe mudou: a tela recebe só isso, não a conversa inteira.
     pub(super) fn ler_equipe(&mut self) {
-        let l = equipe(&self.bancada, &self.conn, self.id);
+        let l = equipe(&self.workspace, &self.conn, self.id);
         self.q(|q| q.equipe = l.clone());
         self.mandar(json!({ "op": "equipe", "equipe": l }));
     }
@@ -1566,7 +1566,7 @@ impl Ator {
 
     fn registrar_esforco(&mut self, aplicado: &str, erro: &str) {
         let Some(pai) = self.pai else { return };
-        if let (Ok(sp), Ok((device, bancada_dir))) = (
+        if let (Ok(sp), Ok((device, workspace_dir))) = (
             banco::SavepointGuard::iniciar(&self.conn),
             db::contexto_sync(&self.conn),
         ) {
@@ -1584,16 +1584,16 @@ impl Ator {
                         tid,
                         Some(&hlc_ant),
                         &device,
-                        bancada_dir.as_deref(),
+                        workspace_dir.as_deref(),
                     )
                     .is_ok(),
                     None => true,
                 };
             if ok && sp.commit().is_ok() {
-                super::avisar_sync(&self.bancada);
+                super::avisar_sync(&self.workspace);
             }
         }
-        avisar_pai(&self.bancada, pai, None);
+        avisar_pai(&self.workspace, pai, None);
     }
 
     async fn mudar_opcao(&mut self, c: &Cliente, sid: &str, id: &str, valor: &str) -> Result<bool, String> {
@@ -1627,7 +1627,7 @@ impl Ator {
                 Some(p) => self.mudar_tarefa("estado = 'esperando', espera = ?2", &p.to_string()),
                 None => {
                     self.mudar_tarefa("estado = 'rodando', espera = NULL", "");
-                    super::avisar_tela(&self.bancada, self.pai.unwrap_or(0), "trabalhando");
+                    super::avisar_tela(&self.workspace, self.pai.unwrap_or(0), "trabalhando");
                 }
             }
         }
@@ -1647,7 +1647,7 @@ impl Ator {
         self.atividade();
         if self.q(|q| q.saude.take()).is_some() {
             if let Some(pai) = self.pai {
-                avisar_pai(&self.bancada, pai, None);
+                avisar_pai(&self.workspace, pai, None);
             }
         }
     }
@@ -1670,7 +1670,7 @@ impl Ator {
         let (enviado, acordar) = decidir(self.alerta_enviado, nova.as_ref());
         self.alerta_enviado = enviado;
         if chave(&antes) != chave(&nova) {
-            avisar_pai(&self.bancada, pai, None);
+            avisar_pai(&self.workspace, pai, None);
         }
         if let (true, Some(tipo)) = (acordar, nova.as_ref().and_then(|s| s.ocioso_tipo)) {
             self.acordar_o_orquestrador(pai, tipo, ocioso);
@@ -1679,10 +1679,10 @@ impl Ator {
 
     /// Uma mensagem ao orquestrador (na fila dele, se estiver ocupado). Só se ele está na memória: não abre conversa por isso.
     fn acordar_o_orquestrador(&self, pai: i64, tipo: &str, ocioso_seg: u64) {
-        if arvore_congelada(&self.bancada, pai) {
+        if arvore_congelada(&self.workspace, pai) {
             return;
         }
-        let (Some(v), Some(t)) = (viva_se_houver(&self.bancada, pai), tarefas(&self.conn, "conversa_id = ?", self.id).ok().and_then(|l| l.into_iter().next())) else { return };
+        let (Some(v), Some(t)) = (viva_se_houver(&self.workspace, pai), tarefas(&self.conn, "conversa_id = ?", self.id).ok().and_then(|l| l.into_iter().next())) else { return };
         let texto = texto_do_aviso(t.id, &t.titulo, self.id, tipo, ocioso_seg);
         let aviso = json!({ "tipo": "aviso", "nivel": "aviso", "texto": texto, "de": "atelier" });
         let _ = v.cmd.send(Cmd::Enviar { texto, anexos: vec![], referencias: vec![], oculto: false, da_fila: None, retorno: Some(aviso) });
@@ -1728,10 +1728,10 @@ impl Ator {
                 &format!("UPDATE conversa_tarefas SET {campos} WHERE conversa_id = ?1 AND ?2 = ?2"),
                 params![self.id, valor],
             );
-            avisar_pai(&self.bancada, pai, None);
+            avisar_pai(&self.workspace, pai, None);
             return;
         }
-        if let (Ok(sp), Ok((device, bancada_dir))) = (
+        if let (Ok(sp), Ok((device, workspace_dir))) = (
             banco::SavepointGuard::iniciar(&self.conn),
             db::contexto_sync(&self.conn),
         ) {
@@ -1747,7 +1747,7 @@ impl Ator {
                         tid,
                         Some(&hlc_ant),
                         &device,
-                        bancada_dir.as_deref(),
+                        workspace_dir.as_deref(),
                     )
                     .is_ok(),
                     None => true,
@@ -1756,10 +1756,10 @@ impl Ator {
                 Err(_) => false,
             };
             if ok && sp.commit().is_ok() {
-                super::avisar_sync(&self.bancada);
+                super::avisar_sync(&self.workspace);
             }
         }
-        avisar_pai(&self.bancada, pai, None);
+        avisar_pai(&self.workspace, pai, None);
     }
 
     /// Os comandos de quem só lê não contam o que outro mudou ao mesmo tempo, nem os do orquestrador com a equipe
@@ -1784,7 +1784,7 @@ impl Ator {
             "[atelier] O Paulo desfez mudanças da equipe nestes arquivos (voltaram ao que eram antes da tarefa, ou foram apagados se ela os criou):\n{}",
             feitos.iter().map(|c| format!("- {c}")).collect::<Vec<_>>().join("\n")
         ));
-        if let Some(v) = viva_se_houver(&self.bancada, pai) {
+        if let Some(v) = viva_se_houver(&self.workspace, pai) {
             let _ = v.cmd.send(Cmd::Equipe { nota, aviso: Some((aviso.into(), nivel)) });
         }
     }
@@ -1825,7 +1825,7 @@ impl Ator {
         self.encerrar_agente();
         let atualizado = (|| -> bool {
             let Ok(sp) = banco::SavepointGuard::iniciar(&self.conn) else { return false };
-            let Ok((device, bancada_dir)) = db::contexto_sync(&self.conn) else { return false };
+            let Ok((device, workspace_dir)) = db::contexto_sync(&self.conn) else { return false };
             let alvo = ler_id_hlc_tarefa_por_conversa(&self.conn, self.id);
             let Ok(n) = self.conn.execute(
                 &format!("UPDATE conversa_tarefas SET estado = ?, agora = '', espera = NULL, resultado = ?, terminou_em = ? WHERE conversa_id = ? AND {ATIVAS}"),
@@ -1836,24 +1836,24 @@ impl Ator {
                 return false;
             }
             if let Some((tid, hlc_ant)) = alvo {
-                if emitir_upsert_tarefa(&self.conn, tid, Some(&hlc_ant), &device, bancada_dir.as_deref()).is_err() {
+                if emitir_upsert_tarefa(&self.conn, tid, Some(&hlc_ant), &device, workspace_dir.as_deref()).is_err() {
                     return false;
                 }
             }
             sp.commit().is_ok()
         })();
-        let bancada = self.bancada.clone();
+        let workspace = self.workspace.clone();
         if atualizado {
-            super::avisar_sync(&bancada);
-            if let Err(e) = entregar(&bancada, &self.conn, pai, self.id, estado, &texto, &arquivos) {
+            super::avisar_sync(&workspace);
+            if let Err(e) = entregar(&workspace, &self.conn, pai, self.id, estado, &texto, &arquivos) {
                 eprintln!("atelier: tarefa da conversa {}: {}", self.id, e.to_string());
             }
         }
-        andar(&bancada);
+        andar(&workspace);
     }
 }
 
-fn entregar(bancada: &str, conn: &Connection, pai: i64, filha: i64, estado: &str, texto: &str, arquivos: &[String]) -> Res<()> {
+fn entregar(workspace: &str, conn: &Connection, pai: i64, filha: i64, estado: &str, texto: &str, arquivos: &[String]) -> Res<()> {
     let Some(t) = tarefas(conn, "conversa_id = ?", filha)?.into_iter().next() else { return Ok(()) };
     let nome = nome_do_modelo(&t.modelo);
     let como = match estado { "pronta" => "terminou", "parada" => "foi parada no meio", _ => "não conseguiu terminar" };
@@ -1879,7 +1879,7 @@ fn entregar(bancada: &str, conn: &Connection, pai: i64, filha: i64, estado: &str
         "texto": cortar(texto, RELATO_MAX), "arquivos": arquivos,
         "esforco": t.esforco, "esforco_aplicado": t.esforco_aplicado, "esforco_erro": t.esforco_erro,
     }]);
-    let v: Arc<super::Viva> = obter(bancada, pai)?;
+    let v: Arc<super::Viva> = obter(workspace, pai)?;
     let _ = v.cmd.send(Cmd::Equipe { nota: None, aviso: None });
     let _ = v.cmd.send(Cmd::Enviar { texto: m, anexos: vec![], referencias: vec![], oculto: false, da_fila: None, retorno: Some(retorno) });
     Ok(())
@@ -1940,15 +1940,15 @@ mod testes {
     #[test]
     fn vez_de_cada_uma() {
         let (a, b, c, d, e) = (tarefa(1, 9, "/x", true), tarefa(2, 9, "/x/y", true), tarefa(3, 9, "/x", false), tarefa(4, 9, "/xis", true), tarefa(5, 9, "/z", true));
-        let ids = |l: Vec<TarefaNaBancada<'_>>| l.into_iter().map(|(_, t)| t.id).collect::<Vec<_>>();
+        let ids = |l: Vec<TarefaNaWorkspace<'_>>| l.into_iter().map(|(_, t)| t.id).collect::<Vec<_>>();
         assert_eq!(ids(podem_comecar(&[], &[("a", &a), ("a", &b), ("a", &c), ("a", &d), ("a", &e)], 3, 6)), [1, 3, 4]);
         assert_eq!(ids(podem_comecar(&[("a", &c), ("a", &d)], &[("a", &b), ("a", &e)], 3, 6)), [2]);
         let outra = tarefa(6, 8, "/x", true);
-        assert!(podem_comecar(&[("a", &a)], &[("b", &outra)], 3, 6).is_empty(), "a pasta vale entre bancadas");
+        assert!(podem_comecar(&[("a", &a)], &[("b", &outra)], 3, 6).is_empty(), "a pasta vale entre workspaces");
     }
 
     #[test]
-    fn teto_global_soma_orquestradores_e_bancadas() {
+    fn teto_global_soma_orquestradores_e_workspaces() {
         let a = tarefa(1, 9, "/a", true);
         let b = tarefa(2, 8, "/b", false);
         let c = tarefa(1, 9, "/c", true);
@@ -2120,7 +2120,7 @@ mod testes {
     }
 
     struct Mundo {
-        bancada: String,
+        workspace: String,
         conn: Connection,
         pai: i64,
         filha: i64,
@@ -2130,7 +2130,7 @@ mod testes {
 
     impl Mundo {
         fn novo(nome: &str) -> Mundo {
-            let bancada = format!("watchdog-{nome}-{}", Uuid::new_v4());
+            let workspace = format!("watchdog-{nome}-{}", Uuid::new_v4());
             let conn = Connection::open_in_memory().unwrap();
             db::migrar(&conn).unwrap();
             let pai = banco::criar(&conn, None, "claude", None, "Orq", &json!({ "orquestrar": true })).unwrap();
@@ -2144,7 +2144,7 @@ mod testes {
             let viva = |linha: banco::Linha| {
                 let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
                 let v = Arc::new(super::super::Viva {
-                    bancada: bancada.clone(),
+                    workspace: workspace.clone(),
                     cmd: tx,
                     saida: tokio::sync::broadcast::channel(16).0,
                     quadro: Mutex::new(super::super::Quadro {
@@ -2159,8 +2159,8 @@ mod testes {
             let (viva_filha, _rx_filha) = viva(banco::ler(&conn, filha).unwrap());
             {
                 let mut v = VIVAS.lock().unwrap();
-                v.insert((super::super::chave(&bancada), pai), viva_pai);
-                v.insert((super::super::chave(&bancada), filha), viva_filha.clone());
+                v.insert((super::super::chave(&workspace), pai), viva_pai);
+                v.insert((super::super::chave(&workspace), filha), viva_filha.clone());
             }
             // o ator tem a própria conexão (um banco em memória à parte, com as mesmas linhas)
             let ator_conn = Connection::open_in_memory().unwrap();
@@ -2172,8 +2172,8 @@ mod testes {
                  VALUES (1, ?1, ?2, 'Mexer no x', 'faca', 'claude', 'claude-sonnet-5-5', '/x', 'rodando', '', 'uuid-t-watchdog')",
                 params![pai, filha],
             ).unwrap();
-            let ator = Ator::novo(viva_filha, ator_conn, bancada.clone(), filha, None);
-            Mundo { bancada, conn, pai, filha, rx_pai, ator }
+            let ator = Ator::novo(viva_filha, ator_conn, workspace.clone(), filha, None);
+            Mundo { workspace, conn, pai, filha, rx_pai, ator }
         }
 
         /// Põe a tarefa no meio de um turno, parada há `seg` segundos, com estes eventos.
@@ -2204,8 +2204,8 @@ mod testes {
     impl Drop for Mundo {
         fn drop(&mut self) {
             let mut v = VIVAS.lock().unwrap_or_else(|e| e.into_inner());
-            v.remove(&(super::super::chave(&self.bancada), self.pai));
-            v.remove(&(super::super::chave(&self.bancada), self.filha));
+            v.remove(&(super::super::chave(&self.workspace), self.pai));
+            v.remove(&(super::super::chave(&self.workspace), self.filha));
         }
     }
 
@@ -2268,7 +2268,7 @@ mod testes {
 
     fn equipe_da(m: &Mundo) -> Value {
         // a equipe vem do banco do pai e da saúde que o ator da tarefa guarda em `VIVAS`
-        equipe(&m.bancada, &m.conn, m.pai).into_iter().find(|t| t["id"] == 1).unwrap()
+        equipe(&m.workspace, &m.conn, m.pai).into_iter().find(|t| t["id"] == 1).unwrap()
     }
 
     #[test]
@@ -2383,7 +2383,7 @@ mod testes {
     }
 
     #[test]
-    fn conclusao_de_espera_respeita_o_bastao_e_avisa_como_atelier() {
+    fn conclusao_de_espera_respeita_o_bastao_e_acorda_o_agente() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let mut m = Mundo::novo("bastao-espera");
         let espera = json!([{ "id": 1, "o_que": "CI", "link": "https://github.com/x/y/actions/runs/9", "vigiado": true, "fim": null }]);
@@ -2399,17 +2399,15 @@ mod testes {
         assert!(fim(&m).is_null(), "a espera continua aberta fora do bastão");
         assert!(m.ator.q(|q| q.fila.is_empty()));
 
-        // de volta ao bastão local: fecha e entra na fila como aviso do atelier, não como mensagem do Paulo
+        // De volta ao bastão local: fecha e enfileira o relatório interno.
         m.ator.q(|q| q.linha.mandatario_device_id = String::new());
         concluir(&mut m);
         assert_eq!(fim(&m), json!("ok"));
         let fila = m.ator.q(|q| q.fila.clone());
         assert_eq!(fila.len(), 1);
-        assert_eq!(fila[0]["retorno"]["de"], "atelier");
-        assert_eq!(fila[0]["retorno"]["tipo"], "aviso");
-        let curto = fila[0]["retorno"]["texto"].as_str().unwrap();
-        assert!(!curto.contains('\n') && curto.chars().count() <= 120 && curto.contains("CI"), "{curto}");
-        assert_eq!(fila[0]["retorno"]["nivel"], "info");
+        assert!(fila[0]["retorno"].is_null());
+        assert_eq!(fila[0]["oculto"], true);
+        assert_eq!(m.ator.q(|q| q.resumo()["fila"].clone()), json!([]));
         let prompt = fila[0]["texto"].as_str().unwrap_or_default();
         assert!(prompt.contains('\n') && prompt.contains("resumo"), "o agente recebe o relatório completo: {prompt}");
     }
@@ -2418,13 +2416,13 @@ mod testes {
     fn vigia_de_espera_encerra_quando_o_bastao_sai_deste_dispositivo() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let m = Mundo::novo("bastao-vigia");
-        let viva = viva_se_houver(&m.bancada, m.filha).unwrap();
+        let viva = viva_se_houver(&m.workspace, m.filha).unwrap();
         {
             let mut q = viva.quadro.lock().unwrap();
             q.linha.estado["esperas"] = json!([{ "id": 1, "o_que": "CI", "fim": null }]);
             q.linha.mandatario_device_id = String::new(); // sem dono: vale para qualquer dispositivo
         }
-        let aberta = || rt.block_on(super::super::esperas::espera_ainda_aberta(&m.bancada, m.filha, 1));
+        let aberta = || rt.block_on(super::super::esperas::espera_ainda_aberta(&m.workspace, m.filha, 1));
         assert!(aberta(), "bastão local: o vigia segue");
         viva.quadro.lock().unwrap().linha.mandatario_device_id = "outro-dispositivo".into();
         assert!(!aberta(), "bastão de outro dispositivo: o vigia encerra sem gravar");
@@ -2606,13 +2604,13 @@ mod testes {
     }
 
     fn registrar_viva_de_teste(
-        bancada: &str,
+        workspace: &str,
         linha: banco::Linha,
     ) -> tokio::sync::mpsc::UnboundedReceiver<Cmd> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let id = linha.id;
         let viva = Arc::new(super::super::Viva {
-            bancada: bancada.to_owned(),
+            workspace: workspace.to_owned(),
             cmd: tx,
             saida: tokio::sync::broadcast::channel(16).0,
             quadro: Mutex::new(super::super::Quadro {
@@ -2630,28 +2628,28 @@ mod testes {
             }),
             assinantes_remotos: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         });
-        VIVAS.lock().unwrap().insert((super::super::chave(bancada), id), viva);
+        VIVAS.lock().unwrap().insert((super::super::chave(workspace), id), viva);
         rx
     }
 
     #[test]
-    fn parar_em_uma_bancada_libera_a_fila_da_outra() {
+    fn parar_em_uma_workspace_libera_a_fila_da_outra() {
         let dir = std::env::temp_dir().join(format!("atelier-orq-fila-{}", Uuid::new_v4()));
         let dev = DeviceLocal::para_teste("dev-orq-fila", "linux");
-        let bancadas: Vec<_> = ["Bancada A", "Bancada B"].iter().map(|nome| {
+        let workspaces: Vec<_> = ["Bancada A", "Bancada B"].iter().map(|nome| {
             let caminho = dir.join(nome).to_string_lossy().into_owned();
-            let conn = db::abrir_com_device(&crate::bancada::banco_da(&caminho), &dev).unwrap();
+            let conn = db::abrir_com_device(&crate::workspace::banco_da(&caminho), &dev).unwrap();
             (caminho, conn)
         }).collect();
         let mut receptores = vec![];
-        let mut criar_conversa = |bancada: &str, conn: &Connection, pai: Option<i64>| {
-            let id = banco::criar(conn, None, "claude", Some(bancada), "Conversa", &json!({})).unwrap();
+        let mut criar_conversa = |workspace: &str, conn: &Connection, pai: Option<i64>| {
+            let id = banco::criar(conn, None, "claude", Some(workspace), "Conversa", &json!({})).unwrap();
             conn.execute("UPDATE conversas SET pai_id = ?1 WHERE id = ?2", params![pai, id]).unwrap();
-            receptores.push((bancada.to_owned(), id, registrar_viva_de_teste(bancada, banco::ler(conn, id).unwrap())));
+            receptores.push((workspace.to_owned(), id, registrar_viva_de_teste(workspace, banco::ler(conn, id).unwrap())));
             id
         };
-        let (a, conn_a) = &bancadas[0];
-        let (b, conn_b) = &bancadas[1];
+        let (a, conn_a) = &workspaces[0];
+        let (b, conn_b) = &workspaces[1];
         let pais_a = [criar_conversa(a, conn_a, None), criar_conversa(a, conn_a, None)];
         let pai_b = criar_conversa(b, conn_b, None);
         let criar_tarefa = |conn: &Connection, pai, filha, estado| {
@@ -2680,10 +2678,10 @@ mod testes {
         let (_, _, rx) = receptores.last_mut().unwrap();
         assert!(matches!(rx.try_recv(), Ok(Cmd::Enviar { texto, .. }) if texto == "pedido"));
 
-        for (bancada, id, _) in receptores {
-            fechar(&bancada, id);
+        for (workspace, id, _) in receptores {
+            fechar(&workspace, id);
         }
-        drop(bancadas);
+        drop(workspaces);
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -2691,17 +2689,17 @@ mod testes {
     fn congelar_arvore_impede_despachar_e_andar_de_iniciar_novas_tarefas() {
         let dir = std::env::temp_dir().join(format!("atelier-orq-congela-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let bancada = dir.to_string_lossy().to_string();
+        let workspace = dir.to_string_lossy().to_string();
         let dev = crate::sync::DeviceLocal::para_teste("dev-orq-congela", "linux");
-        let conn = db::abrir_com_device(&crate::bancada::banco_da(&bancada), &dev).unwrap();
+        let conn = db::abrir_com_device(&crate::workspace::banco_da(&workspace), &dev).unwrap();
 
-        let pai_id = banco::criar(&conn, None, "claude", Some(&bancada), "Orq", &json!({ "orquestrar": true })).unwrap();
-        let filha_id = banco::criar(&conn, None, "claude", Some(&bancada), "F1", &json!({})).unwrap();
+        let pai_id = banco::criar(&conn, None, "claude", Some(&workspace), "Orq", &json!({ "orquestrar": true })).unwrap();
+        let filha_id = banco::criar(&conn, None, "claude", Some(&workspace), "F1", &json!({})).unwrap();
         conn.execute("UPDATE conversas SET pai_id = ?1 WHERE id = ?2", params![pai_id, filha_id]).unwrap();
         conn.execute(
             "INSERT INTO conversa_tarefas (id, pai_id, conversa_id, titulo, pedido, agente, modelo, pasta, estado, criada_em, uuid, executor_device_id) \
              VALUES (1, ?1, ?2, 't1', 'faca', 'claude', 'claude-sonnet-5-5', ?3, 'fila', '', 'uuid-t-congela', ?4)",
-            params![pai_id, filha_id, &bancada, &dev.device_id],
+            params![pai_id, filha_id, &workspace, &dev.device_id],
         )
         .unwrap();
 
@@ -2710,21 +2708,21 @@ mod testes {
         let arvore = banco::arvore_completa_ids(&conn, pai_id).unwrap();
         assert_eq!(arvore, vec![pai_id, filha_id]);
 
-        assert!(!arvore_congelada(&bancada, pai_id));
-        assert!(!arvore_congelada(&bancada, filha_id));
-        let guard = DescongelarGuard::congelar(&bancada, arvore.clone());
-        assert!(arvore_congelada(&bancada, pai_id));
-        assert!(arvore_congelada(&bancada, filha_id));
+        assert!(!arvore_congelada(&workspace, pai_id));
+        assert!(!arvore_congelada(&workspace, filha_id));
+        let guard = DescongelarGuard::congelar(&workspace, arvore.clone());
+        assert!(arvore_congelada(&workspace, pai_id));
+        assert!(arvore_congelada(&workspace, filha_id));
 
         // despachar() recusa imediatamente enquanto congelada
-        let err = despachar(&bancada, &pai_linha, &json!({ "pedido": "novo", "titulo": "T2", "modelo": "claude-sonnet-5-5" }))
+        let err = despachar(&workspace, &pai_linha, &json!({ "pedido": "novo", "titulo": "T2", "modelo": "claude-sonnet-5-5" }))
             .unwrap_err();
         assert!(err.contains("congelada"), "erro esperado mencionando congelada: {err}");
 
         // andar() não promove a tarefa da fila enquanto congelada (mesmo que o pai esteja em VIVAS)
-        let _rx = registrar_viva_de_teste(&bancada, pai_linha);
+        let _rx = registrar_viva_de_teste(&workspace, pai_linha);
 
-        andar(&bancada);
+        andar(&workspace);
         let estado: String = conn
             .query_row("SELECT estado FROM conversa_tarefas WHERE id = 1", [], |r| r.get(0))
             .unwrap();
@@ -2739,7 +2737,7 @@ mod testes {
         assert!(tem_tarefas_rodando(&conn, &arvore, &dev.device_id));
         assert!(!tem_tarefas_rodando(&conn, &arvore, "outro-device"));
 
-        parar_tarefas_locais(&bancada, &arvore);
+        parar_tarefas_locais(&workspace, &arvore);
         let estado_apos: String = conn
             .query_row("SELECT estado FROM conversa_tarefas WHERE id = 1", [], |r| r.get(0))
             .unwrap();
@@ -2747,9 +2745,9 @@ mod testes {
         assert!(!tem_tarefas_rodando(&conn, &arvore, &dev.device_id));
 
         drop(guard);
-        assert!(!arvore_congelada(&bancada, pai_id));
-        assert!(!arvore_congelada(&bancada, filha_id));
-        VIVAS.lock().unwrap().remove(&(super::super::chave(&bancada), pai_id));
+        assert!(!arvore_congelada(&workspace, pai_id));
+        assert!(!arvore_congelada(&workspace, filha_id));
+        VIVAS.lock().unwrap().remove(&(super::super::chave(&workspace), pai_id));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,11 +1,11 @@
-// Botão de conversa na barra do painel (ao lado do terminal): clique abre a conversa mais recente do workspace (ou
+// Botão de conversa na barra do painel (ao lado do terminal): clique abre a conversa mais recente da bancada (ou
 // cria a primeira, com o agente padrão (Configurações → Conversa)); a setinha escolhe entre agentes prontos ou reabre uma conversa recente.
 import { useEffect, useState } from "react";
 import { ChevronDown, MessageSquare, Plug } from "lucide-react";
 import { abrir } from "../../ui";
 import { Popover, usePopover } from "../Popover";
 import { agentePadrao, AGENTES, IDS, Selo } from "./agentes";
-import { abrirConversaDoWorkspace, apiConversa, novaConversa, type SituacaoAgente } from "./Conversa";
+import { abrirConversaDaBancada, apiConversa, novaConversa, type SituacaoAgente } from "./Conversa";
 
 function abrirConfigAgentes() {
   window.dispatchEvent(new CustomEvent("atelier:config", { detail: "agentes" }));
@@ -28,7 +28,7 @@ export function BotaoConversa({ item }: { item: number | null }) {
 
   return (
     <span className="botao-terminal">
-      <button className="btn-icone" title="Abrir conversa deste workspace (ou iniciar nova)" onClick={() => abrirConversaDoWorkspace(item, agente)}><MessageSquare size={15} /></button>
+      <button className="btn-icone" title="Abrir conversa desta bancada (ou iniciar nova)" onClick={() => abrirConversaDaBancada(item, agente)}><MessageSquare size={15} /></button>
       <button className="btn-icone seta" title="Conversar com outro agente, ou reabrir uma conversa" onClick={pop.abrir}><ChevronDown size={12} /></button>
       {pop.ancora && (
         <Popover ancora={pop.ancora} aoFechar={pop.fechar} largura={265}>
@@ -45,7 +45,7 @@ export function BotaoConversa({ item }: { item: number | null }) {
           ) : (
             <div className="cv-pop-nota">Nenhum agente pronto nesta máquina.</div>
           )}
-          {recentes.length > 0 && <div className="menu-rotulo">Conversas deste workspace</div>}
+          {recentes.length > 0 && <div className="menu-rotulo">Conversas desta bancada</div>}
           {recentes.map((c) => (
             <button key={c.id} className="menu-item" title={c.titulo} onClick={() => { pop.fechar(); abrir({ v: "conversa", id: c.id }, true); }}>
               <Selo agente={c.agente} tamanho={15} /> <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{c.titulo || "Conversa nova"}</span>

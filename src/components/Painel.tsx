@@ -26,7 +26,7 @@ import { Chat } from "./chat/Chat";
 import { AbaConversa } from "./conversa/AbaConversa";
 import { BotaoConversa } from "./conversa/Botao";
 import { notificarAbaConversaFechada } from "./conversa/daConversa";
-import { itemDa } from "../workspaces";
+import { itemDa } from "../bancadas";
 import { estadoDaSessao, pendenciasDe } from "../agentes";
 import { VisaoTela } from "./Visao";
 import { VisivelContext } from "../visivel";
@@ -116,13 +116,13 @@ function IconeJanela({ j }: { j: Janela }) {
   return <span className="j-emoji">{j.icone ?? "·"}</span>;
 }
 
-/** Quanto tempo um workspace fica escondido antes de as janelas dele dormirem (trocar e voltar logo não recarrega). */
+/** Quanto tempo uma bancada fica escondida antes de as janelas dela dormirem (trocar e voltar logo não recarrega). */
 const DORMIR_MS = 5 * 60_000;
 
-/** `ativo`: é o workspace que está na tela (os outros ficam montados por trás). */
-export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estado: EstadoPainel; mudar: Mudar; ctx: Contexto; ativo: boolean; workspace?: string }) {
+/** `ativo`: é a bancada que está na tela (as outras ficam montadas por trás). */
+export function PainelTrabalho({ estado, mudar, ctx, ativo, bancada }: { estado: EstadoPainel; mudar: Mudar; ctx: Contexto; ativo: boolean; bancada?: string }) {
   const caixa = useRef<HTMLDivElement>(null);
-  // workspace escondido há um tempo: as janelas dormem (saem da memória) e acordam quando você volta. O terminal
+  // bancada escondida há um tempo: as janelas dormem (saem da memória) e acordam quando você volta. O terminal
   // nunca dorme (o agente continua lá), nem janela com mudança não salva (`data-pendente`). Dormindo = o conjunto das
   // que ficam acordadas; null = acordado.
   const [acordadas, setAcordadas] = useState<Set<string> | null>(null);
@@ -136,7 +136,7 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
     }, DORMIR_MS);
     return () => window.clearTimeout(t);
   }, [ativo]);
-  // o campo em que você estava (terminal, caixa da conversa, editor): ao voltar ao workspace, o foco volta para ele,
+  // o campo em que você estava (terminal, caixa da conversa, editor): ao voltar à bancada, o foco volta para ele,
   // e o painel dele volta a ser o painel com foco
   const ultimoFoco = useRef<HTMLElement | null>(null);
   useEffect(() => {
@@ -148,7 +148,7 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
   }, []);
   const estadoRef = useRef(estado);
   estadoRef.current = estado;
-  // detecta fechamento explícito de abas de conversa (saíram do estado do painel); quedas de ErrorBoundary ou troca de workspace não removem a janela
+  // detecta fechamento explícito de abas de conversa (saíram do estado do painel); quedas de ErrorBoundary ou troca de bancada não removem a janela
   const abasConversaRef = useRef<Map<string, number>>(new Map());
   useEffect(() => {
     const atual = new Map<string, number>();
@@ -192,7 +192,7 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
   useLayoutEffect(() => {
     const el = caixa.current;
     if (!el) return;
-    // escondido (outro workspace à vista) mede zero: fica com o último tamanho, senão as janelas "cresceriam" ao voltar
+    // escondida (outra bancada à vista) mede zero: fica com o último tamanho, senão as janelas "cresceriam" ao voltar
     const medir = () => {
       const w = el.clientWidth, h = el.clientHeight;
       if (w && h) setTam((t) => (t.w === w && t.h === h ? t : { w, h }));
@@ -409,12 +409,12 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
     window.addEventListener("keydown", aoTecla, true);
   };
   // destacar tira a aba daqui: ela passa para a janelinha (não fica duas)
-  // e lembra de onde saiu (workspace, painel e a aba seguinte), para o "devolver" pôr de volta no mesmo lugar
+  // e lembra de onde saiu (bancada, painel e a aba seguinte), para o "devolver" pôr de volta no mesmo lugar
   const destacar = (j: Janela, onde?: { x: number; y: number }) => {
     const a = P.acharJanela(estado, j.id);
     const lista = a ? estado.metades[a.mi].janelas : [];
     const antes = lista[lista.findIndex((x) => x.id === j.id) + 1]?.id;
-    destacarEmJanela(P.rotaDe(j), j.titulo ?? "atelier", onde, { ws: workspace, mi: a?.mi ?? 0, antes })
+    destacarEmJanela(P.rotaDe(j), j.titulo ?? "atelier", onde, { ws: bancada, mi: a?.mi ?? 0, antes })
       .then((ok) => { if (ok) mudar((s) => P.fechar(s, j.id)); });
   };
   // na janela destacada: a aba volta para a janela de onde saiu
@@ -505,7 +505,7 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
               </button>
             )}
             <SeletorModo modo={m.modo} aoEscolher={(x) => mudar((s) => P.mudarModo(s, mi, x))} />
-            <BotaoConversa item={workspace ? itemDa(workspace) : null} />
+            <BotaoConversa item={bancada ? itemDa(bancada) : null} />
             <BotaoTerminal />
             <button className="btn-icone" title="Dividir: abre um painel vazio à direita deste (ou arraste uma aba para a borda de um painel)"
               onClick={() => mudar((s) => P.dividirAqui(s, mi, "dir"))}>
@@ -618,7 +618,7 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, workspace }: { estad
               </div>
             )}
             <div className="janela-corpo">
-              {/* o terminal segue o lugar da janela; o resto também para quando o workspace está escondido */}
+              {/* o terminal segue o lugar da janela; o resto também para quando a bancada está escondida */}
               <VisivelContext.Provider value={ativo && l.visivel}>
                 <Quebrou onde={`janela: ${j.titulo ?? JSON.stringify(P.rotaDe(j))}`} aoFechar={() => mudar((s) => P.fechar(s, j.id))}>
                   {dorme ? <div className="janela-dormindo" /> : <Conteudo j={j} ctx={ctx} visivel={l.visivel} mudar={mudar} />}
@@ -830,7 +830,7 @@ const Conteudo = memo(function Conteudo({ j, ctx, visivel, mudar }: { j: Janela;
             if (!it) return;
             const icone = esquema.tipos.find((t) => t.id === it.tipo_id)?.icone ?? "📄";
             rotular({ titulo: it.titulo || "Sem título", icone, tipo_id: it.tipo_id });
-            // o workspace do documento acompanha o título dele
+            // a bancada do documento acompanha o título dele
             window.dispatchEvent(new CustomEvent("atelier:documento-lido", { detail: { id: it.id, titulo: it.titulo || "Sem título", icone } }));
           }}
         />

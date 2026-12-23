@@ -12,23 +12,22 @@
 //!   com bancadas locais pré-existentes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
-use uuid::Uuid;
 
-use crate::bancada::{self, Config};
+use crate::workspace::{self, Config};
 use crate::sync::identidade::DeviceLocal;
 
-use super::catalogo::{CatalogoDono, ConflitoBancadaRegistro, PreferenciaGlobalSync};
+use super::catalogo::{CatalogoDono, ConflitoWorkspaceRegistro, PreferenciaGlobalSync};
 use super::chaveiro::AnelChavesRede;
 use super::cripto::{ChaveSimetrica, abrir_envelope_chave};
 use super::log_dispositivos::{
     EstadoConfianca, EventoLogDispositivos, PREFIXO_ESCOPO_CANAL, PayloadArbitrarRaiz,
     ResultadoMescla, TipoEventoLog, mesclar_cadeias, reconstruir_estado,
 };
-use super::protocolo_p1::{BancadaCatalogoSync, CanalCatalogoSync, PayloadCatalogoSync};
+use super::protocolo_p1::{WorkspaceCatalogoSync, CanalCatalogoSync, PayloadCatalogoSync};
 use super::tipos::{
     AtestadoVigencia, EnvelopeChave, ErroRede, EstadoDispositivo, PapelDispositivo, ResRede,
     TipoChave,
@@ -44,8 +43,8 @@ pub struct ResultadoSyncCatalogo {
     pub dispositivos_derrubar: Vec<[u8; 32]>,
     pub nick_mudou: bool,
     pub anel_atualizado: bool,
-    pub novas_bancadas: Vec<BancadaCatalogoSync>,
-    pub bancadas_renomeadas: Vec<BancadaCatalogoSync>,
+    pub novas_workspaces: Vec<WorkspaceCatalogoSync>,
+    pub workspaces_renomeados: Vec<WorkspaceCatalogoSync>,
     pub atestados_atualizados: usize,
     pub envelopes_abertos: usize,
     /// A1: Eventos locais (`Rotacionar` disjunto) que perderam o desempate e devem ser
@@ -64,16 +63,16 @@ pub struct ResultadoSyncCatalogo {
 
 /// Metadados de uma bancada criada localmente durante a conciliação com `config.toml`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BancadaCriadaSync {
-    pub bancada_id: String,
+pub struct WorkspaceCriadoSync {
+    pub workspace_id: String,
     pub nome: String,
     pub caminho: String,
 }
 
 /// Metadados de uma bancada local renomeada durante a conciliação com `config.toml`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BancadaRenomeadaSync {
-    pub bancada_id: String,
+pub struct WorkspaceRenomeadoSync {
+    pub workspace_id: String,
     pub nome_anterior: String,
     pub nome_novo: String,
     pub caminho: String,
@@ -81,11 +80,11 @@ pub struct BancadaRenomeadaSync {
 
 /// Resultado da conciliação de `catalogo_bancadas` com o `config.toml` local.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ResultadoConciliacaoBancadas {
+pub struct ResultadoConciliacaoWorkspaces {
     pub config_mudou: bool,
-    pub bancadas_criadas: Vec<BancadaCriadaSync>,
-    pub bancadas_renomeadas: Vec<BancadaRenomeadaSync>,
-    pub conflitos_detectados: Vec<ConflitoBancadaRegistro>,
+    pub workspaces_criados: Vec<WorkspaceCriadoSync>,
+    pub workspaces_renomeados: Vec<WorkspaceRenomeadoSync>,
+    pub conflitos_detectados: Vec<ConflitoWorkspaceRegistro>,
 }
 
 /// Escolhe a versão de `K_catalogo` usada para cifrar `CatalogoSyncResposta` (carência na rotação):
@@ -141,7 +140,7 @@ pub fn montar_payload_catalogo_sync(
     hash_cabeca_remota: Option<[u8; 32]>,
     papel_destinatario: PapelDispositivo,
     destino_x25519_pub: &[u8; 32],
-    bancadas_autorizadas: &[String],
+    workspaces_autorizados: &[String],
 ) -> ResRede<(PayloadCatalogoSync, i64)> {
     let identidade = catalogo.obter_identidade()?.ok_or_else(|| {
         ErroRede::Invalido("identidade_rede não inicializada ao montar payload de catálogo".into())
@@ -186,7 +185,7 @@ pub fn montar_payload_catalogo_sync(
             {
                 return false;
             }
-            if !envelope_permitido_para_papel(env, papel_destinatario, bancadas_autorizadas) {
+            if !envelope_permitido_para_papel(env, papel_destinatario, workspaces_autorizados) {
                 return false;
             }
             // `K_canal`: só envelopes estritamente válidos contra o log assinado.
@@ -219,11 +218,11 @@ pub fn montar_payload_catalogo_sync(
         Vec::new()
     };
 
-    let bancadas: Vec<BancadaCatalogoSync> = catalogo
-        .obter_ou_listar_bancadas_sync()?
+    let workspaces: Vec<WorkspaceCatalogoSync> = catalogo
+        .obter_ou_listar_workspaces_sync()?
         .into_iter()
         .filter(|b| match papel_destinatario {
-            PapelDispositivo::Companion => bancada_autorizada(&b.bancada_id, bancadas_autorizadas),
+            PapelDispositivo::Companion => workspace_autorizado(&b.workspace_id, workspaces_autorizados),
             PapelDispositivo::Par | PapelDispositivo::Librarian => true,
         })
         .collect();
@@ -244,10 +243,10 @@ pub fn montar_payload_catalogo_sync(
         eventos_log,
         atestados,
         envelopes,
-        bancadas,
+        workspaces,
         preferencias,
         meus_enderecos: Vec::new(),
-        minhas_bancadas_ativas: Vec::new(),
+        meus_workspaces_ativos: Vec::new(),
         suporta_sync_chat: true,
         canais,
     };
@@ -627,17 +626,17 @@ pub fn aplicar_payload_catalogo_sync(
     res.nick_mudou = catalogo.atualizar_nick_lww(&payload.nick, payload.nick_atualizado_em)?;
 
     // 6. Mescla `catalogo_bancadas` via LWW determinístico e classifica novas vs. renomeadas.
-    let bancadas_antes: BTreeMap<String, BancadaCatalogoSync> = catalogo
-        .obter_ou_listar_bancadas_sync()?
+    let workspaces_antes: BTreeMap<String, WorkspaceCatalogoSync> = catalogo
+        .obter_ou_listar_workspaces_sync()?
         .into_iter()
-        .map(|b| (b.bancada_id.clone(), b))
+        .map(|b| (b.workspace_id.clone(), b))
         .collect();
-    let bancadas_depois = catalogo.mesclar_bancadas_sync(&payload.bancadas)?;
+    let workspaces_depois = catalogo.mesclar_workspaces_sync(&payload.workspaces)?;
 
-    for b in bancadas_depois {
-        match bancadas_antes.get(&b.bancada_id) {
-            None => res.novas_bancadas.push(b),
-            Some(ant) if ant.nome != b.nome => res.bancadas_renomeadas.push(b),
+    for b in workspaces_depois {
+        match workspaces_antes.get(&b.workspace_id) {
+            None => res.novas_workspaces.push(b),
+            Some(ant) if ant.nome != b.nome => res.workspaces_renomeados.push(b),
             Some(_) => {}
         }
     }
@@ -663,28 +662,28 @@ pub fn aplicar_payload_catalogo_sync(
 ///    - Se houver bancada local pré-existente com o mesmo nome (case-insensitive) e `bancada_id`
 ///      diferente: **NUNCA faz merge cego!** Grava em `conflitos_bancadas` (`catalogo.salvar_conflito_bancada`)
 ///      e reporta em `conflitos_detectados`;
-///    - Sem colisão de nome: cria `<pasta_atelier>/bancadas/<slug>` (slug único no disco),
+///    - Sem colisão de nome: cria `<pasta_atelier>/workspaces/<slug>` (slug único nas duas raízes e no config),
 ///      inicializa `atelier.db` com o `bancada_id` exato da rede e acrescenta em `cfg.bancadas`;
 /// 3. Salva `config.toml` atomicamente via [`bancada::salvar_em`] se `config_mudou`.
-pub fn conciliar_bancadas_com_config(
+pub fn conciliar_workspaces_com_config(
     pasta_atelier: &Path,
     cfg: &mut Config,
     catalogo: &CatalogoDono,
-    bancadas_rede: &[BancadaCatalogoSync],
+    workspaces_rede: &[WorkspaceCatalogoSync],
     device: &DeviceLocal,
-) -> ResRede<ResultadoConciliacaoBancadas> {
-    let mut res = ResultadoConciliacaoBancadas::default();
+) -> ResRede<ResultadoConciliacaoWorkspaces> {
+    let mut res = ResultadoConciliacaoWorkspaces::default();
     let agora_secs = agora_unix_secs();
 
     // Mapeia índice em `cfg.bancadas` -> `bancada_id` lido do `atelier.db` (se existir).
     let mut ids_locais: Vec<Option<String>> = cfg
-        .bancadas
+        .workspaces
         .iter()
-        .map(|b| ler_bancada_id_existente(&b.caminho))
+        .map(|b| ler_workspace_id_existente(&b.caminho))
         .collect();
 
-    for b in bancadas_rede {
-        let bid = b.bancada_id.trim();
+    for b in workspaces_rede {
+        let bid = b.workspace_id.trim();
         let nome_remoto = b.nome.trim();
         if bid.is_empty() || nome_remoto.is_empty() {
             continue;
@@ -693,13 +692,13 @@ pub fn conciliar_bancadas_com_config(
         if cfg
             .preferencias
             .rede
-            .bancadas_ocultas
+            .workspaces_ocultos
             .iter()
             .any(|o| o == bid)
         {
             continue;
         }
-        if let Some(ref sincronizadas) = cfg.preferencias.rede.bancadas_sincronizadas
+        if let Some(ref sincronizadas) = cfg.preferencias.rede.workspaces_sincronizados
             && !sincronizadas.iter().any(|id| id == bid)
         {
             continue;
@@ -710,21 +709,21 @@ pub fn conciliar_bancadas_com_config(
             .iter()
             .position(|id_opt| id_opt.as_deref() == Some(bid))
         {
-            if cfg.bancadas[idx].nome != nome_remoto {
+            if cfg.workspaces[idx].nome != nome_remoto {
                 let colide_outra = cfg
-                    .bancadas
+                    .workspaces
                     .iter()
                     .enumerate()
                     .any(|(j, outra)| j != idx && outra.nome.eq_ignore_ascii_case(nome_remoto));
                 if !colide_outra {
                     let nome_anterior =
-                        std::mem::replace(&mut cfg.bancadas[idx].nome, nome_remoto.to_string());
+                        std::mem::replace(&mut cfg.workspaces[idx].nome, nome_remoto.to_string());
                     res.config_mudou = true;
-                    res.bancadas_renomeadas.push(BancadaRenomeadaSync {
-                        bancada_id: bid.to_string(),
+                    res.workspaces_renomeados.push(WorkspaceRenomeadoSync {
+                        workspace_id: bid.to_string(),
                         nome_anterior,
                         nome_novo: nome_remoto.to_string(),
-                        caminho: cfg.bancadas[idx].caminho.clone(),
+                        caminho: cfg.workspaces[idx].caminho.clone(),
                     });
                 }
             }
@@ -733,44 +732,43 @@ pub fn conciliar_bancadas_com_config(
 
         // 2a. Não existe com esse `bancada_id`, mas colide por nome (case-insensitive) com local!
         if let Some(local_conflito) = cfg
-            .bancadas
+            .workspaces
             .iter()
             .find(|bl| bl.nome.eq_ignore_ascii_case(nome_remoto))
         {
-            let conflito = ConflitoBancadaRegistro {
-                bancada_id: bid.to_string(),
+            let conflito = ConflitoWorkspaceRegistro {
+                workspace_id: bid.to_string(),
                 nome_remoto: nome_remoto.to_string(),
                 caminho_local: local_conflito.caminho.clone(),
                 nome_local: local_conflito.nome.clone(),
                 detectado_em: agora_secs,
             };
-            catalogo.salvar_conflito_bancada(&conflito)?;
+            catalogo.salvar_conflito_workspace(&conflito)?;
             res.conflitos_detectados.push(conflito);
             continue;
         }
 
         // 2b. Sem colisão: cria pasta única, inicializa `atelier.db` com o `bancada_id` exato e registra em `cfg`.
-        let slug = slug_pasta(nome_remoto);
-        let base_dir = pasta_atelier.join("bancadas");
-        let pasta_nova = proximo_caminho_livre(&base_dir, &slug);
+        let slug = workspace::slug_pasta(nome_remoto);
+        let pasta_nova = workspace::proximo_caminho_livre_em(pasta_atelier, &slug, cfg);
         let caminho_str = pasta_nova.to_string_lossy().to_string();
 
-        bancada::preparar(&caminho_str).map_err(|e| ErroRede::Io(e.to_string()))?;
-        inicializar_banco_com_bancada_id(&caminho_str, bid, device)?;
+        workspace::preparar(&caminho_str).map_err(|e| ErroRede::Io(e.to_string()))?;
+        inicializar_banco_com_workspace_id(&caminho_str, bid, device)?;
         cfg.acrescentar(nome_remoto, &caminho_str)
             .map_err(|e| ErroRede::Io(e.to_string()))?;
         ids_locais.push(Some(bid.to_string()));
 
         res.config_mudou = true;
-        res.bancadas_criadas.push(BancadaCriadaSync {
-            bancada_id: bid.to_string(),
+        res.workspaces_criados.push(WorkspaceCriadoSync {
+            workspace_id: bid.to_string(),
             nome: nome_remoto.to_string(),
             caminho: caminho_str,
         });
     }
 
     if res.config_mudou {
-        bancada::salvar_em(&pasta_atelier.join("config.toml"), cfg)
+        workspace::salvar_em(&pasta_atelier.join("config.toml"), cfg)
             .map_err(|e| ErroRede::Io(e.to_string()))?;
     }
 
@@ -779,9 +777,9 @@ pub fn conciliar_bancadas_com_config(
 
 // ---------- Helpers internos ----------
 
-fn bancada_autorizada(bancada_id: &str, bancadas_autorizadas: &[String]) -> bool {
-    let bid = bancada_id.strip_prefix("bancada:").unwrap_or(bancada_id);
-    bancadas_autorizadas
+fn workspace_autorizado(workspace_id: &str, workspaces_autorizados: &[String]) -> bool {
+    let bid = workspace_id.strip_prefix("bancada:").unwrap_or(workspace_id);
+    workspaces_autorizados
         .iter()
         .any(|a| a.strip_prefix("bancada:").unwrap_or(a) == bid)
 }
@@ -789,14 +787,14 @@ fn bancada_autorizada(bancada_id: &str, bancadas_autorizadas: &[String]) -> bool
 fn envelope_permitido_para_papel(
     env: &EnvelopeChave,
     papel: PapelDispositivo,
-    bancadas_autorizadas: &[String],
+    workspaces_autorizados: &[String],
 ) -> bool {
     match env.tipo_chave {
         TipoChave::Rede => true,
         TipoChave::Catalogo => matches!(papel, PapelDispositivo::Par | PapelDispositivo::Companion),
-        TipoChave::Bancada => match papel {
+        TipoChave::Workspace => match papel {
             PapelDispositivo::Par => true,
-            PapelDispositivo::Companion => bancada_autorizada(&env.escopo_id, bancadas_autorizadas),
+            PapelDispositivo::Companion => workspace_autorizado(&env.escopo_id, workspaces_autorizados),
             PapelDispositivo::Librarian => false,
         },
         // REGRA DURA (§3.1): `K_cofre_sync` NUNCA vai para Companion nem Librarian!
@@ -933,13 +931,13 @@ fn inserir_chave_no_anel_preservando(
     match env.tipo_chave {
         TipoChave::Rede => anel.k_rede.insert(env.chave_versao, chave) != Some(chave),
         TipoChave::Catalogo => anel.k_catalogo.insert(env.chave_versao, chave) != Some(chave),
-        TipoChave::Bancada => {
+        TipoChave::Workspace => {
             let bid = env
                 .escopo_id
                 .strip_prefix("bancada:")
                 .unwrap_or(&env.escopo_id)
                 .to_string();
-            anel.k_bancada
+            anel.k_workspace
                 .entry(bid)
                 .or_default()
                 .insert(env.chave_versao, chave)
@@ -972,8 +970,8 @@ fn inserir_chave_no_anel_preservando(
     }
 }
 
-fn ler_bancada_id_existente(caminho_bancada: &str) -> Option<String> {
-    let arq = bancada::banco_da(caminho_bancada);
+fn ler_workspace_id_existente(caminho_workspace: &str) -> Option<String> {
+    let arq = workspace::banco_da(caminho_workspace);
     if !arq.exists() {
         return None;
     }
@@ -994,12 +992,12 @@ fn ler_bancada_id_existente(caminho_bancada: &str) -> Option<String> {
     id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-fn inicializar_banco_com_bancada_id(
-    caminho_bancada: &str,
-    bancada_id: &str,
+fn inicializar_banco_com_workspace_id(
+    caminho_workspace: &str,
+    workspace_id: &str,
     dev: &DeviceLocal,
 ) -> ResRede<()> {
-    let arq = bancada::banco_da(caminho_bancada);
+    let arq = workspace::banco_da(caminho_workspace);
     let conn = crate::db::abrir_com_device(&arq, dev)?;
     let tem_ops: i64 = conn.query_row("SELECT COUNT(*) FROM sync_ops", [], |r| r.get(0))?;
     let tem_itens: i64 = conn.query_row("SELECT COUNT(*) FROM itens", [], |r| r.get(0))?;
@@ -1015,7 +1013,7 @@ fn inicializar_banco_com_bancada_id(
     conn.execute(
         "INSERT INTO sync_meta (chave, valor) VALUES ('bancada_id', ?1)
          ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor",
-        [bancada_id],
+        [workspace_id],
     )?;
     conn.execute(
         "INSERT INTO sync_meta (chave, valor) VALUES ('sync_bootstrap_feito', '1')
@@ -1023,40 +1021,6 @@ fn inicializar_banco_com_bancada_id(
         [],
     )?;
     Ok(())
-}
-
-fn slug_pasta(nome: &str) -> String {
-    let mut out = String::new();
-    let mut ultimo_hifen = false;
-    for ch in nome.trim().chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            ultimo_hifen = false;
-        } else if !ultimo_hifen && !out.is_empty() {
-            out.push('-');
-            ultimo_hifen = true;
-        }
-    }
-    let limpo = out.trim_matches('-').to_string();
-    if limpo.is_empty() {
-        "bancada".to_string()
-    } else {
-        limpo
-    }
-}
-
-fn proximo_caminho_livre(base_dir: &Path, nome_base: &str) -> PathBuf {
-    let candidato = base_dir.join(nome_base);
-    if !candidato.exists() {
-        return candidato;
-    }
-    for n in 2..10_000 {
-        let c = base_dir.join(format!("{nome_base}-{n}"));
-        if !c.exists() {
-            return c;
-        }
-    }
-    base_dir.join(format!("{nome_base}-{}", Uuid::new_v4()))
 }
 
 fn agora_unix_secs() -> i64 {
@@ -1069,10 +1033,12 @@ fn agora_unix_secs() -> i64 {
 #[cfg(test)]
 mod testes {
     use ed25519_dalek::SigningKey;
+    use std::path::PathBuf;
+    use uuid::Uuid;
 
     use super::*;
-    use crate::bancada::Bancada;
-    use crate::rede::catalogo::{BancadaCatalogo, IdentidadeRede};
+    use crate::workspace::Workspace;
+    use crate::rede::catalogo::{WorkspaceCatalogo, IdentidadeRede};
     use crate::rede::cripto::criar_envelope_chave;
     use crate::rede::log_dispositivos::{PayloadDelegar, PayloadRevogar};
     use crate::rede::protocolo_p1::{
@@ -1110,7 +1076,7 @@ mod testes {
             device_x25519_priv: [seed_x; 32],
             k_rede: BTreeMap::new(),
             k_catalogo: BTreeMap::new(),
-            k_bancada: BTreeMap::new(),
+            k_workspace: BTreeMap::new(),
             k_cofre_sync: BTreeMap::new(),
             k_canal: BTreeMap::new(),
         }
@@ -1167,7 +1133,7 @@ mod testes {
         anel_a.k_rede.insert(1, k_rede_v1);
         anel_a.k_catalogo.insert(1, k_cat_v1);
         anel_a
-            .k_bancada
+            .k_workspace
             .entry("b-1".into())
             .or_default()
             .insert(1, k_banc_v1);
@@ -1182,7 +1148,7 @@ mod testes {
 
         // Envelopes v1 destinados a B.
         let env_b_banc =
-            criar_envelope_chave("bancada:b-1", 1, TipoChave::Bancada, &b_x, &k_banc_v1).unwrap();
+            criar_envelope_chave("bancada:b-1", 1, TipoChave::Workspace, &b_x, &k_banc_v1).unwrap();
         let env_b_cofre =
             criar_envelope_chave("cofre:b-1", 1, TipoChave::CofreSync, &b_x, &k_cofre_v1).unwrap();
 
@@ -1306,11 +1272,11 @@ mod testes {
             .inicializar_rede_atomica(&id_a, &e1, &at_a, &[], &[], T0 + 200)
             .unwrap();
         cat_a
-            .anexar_evento_com_envelopes_e_bancadas(
+            .anexar_evento_com_envelopes_e_workspaces(
                 &e2,
                 &[env_b_banc, env_b_cofre],
-                &[BancadaCatalogo {
-                    bancada_id: "b-1".into(),
+                &[WorkspaceCatalogo {
+                    workspace_id: "b-1".into(),
                     nome: "Trabalho".into(),
                     chave_versao_vigente: 1,
                     chave_versao_cofre: 1,
@@ -1378,14 +1344,14 @@ mod testes {
         assert!(res.anel_atualizado);
         assert_eq!(res.envelopes_abertos, 2);
         assert_eq!(res.atestados_atualizados, 2);
-        assert_eq!(res.novas_bancadas.len(), 1);
-        assert_eq!(res.novas_bancadas[0].nome, "Trabalho");
+        assert_eq!(res.novas_workspaces.len(), 1);
+        assert_eq!(res.novas_workspaces[0].nome, "Trabalho");
 
         assert_eq!(
             cat_b.obter_identidade().unwrap().unwrap().nick,
             "paulo-atualizado"
         );
-        assert_eq!(anel_b.k_bancada_versao("b-1", 1), Some(&k_banc_v1));
+        assert_eq!(anel_b.k_workspace_versao("b-1", 1), Some(&k_banc_v1));
         assert_eq!(anel_b.k_cofre_sync_versao("b-1", 1), Some(&k_cofre_v1));
         assert!(cat_b.obter_atestado(&a_pub).unwrap().is_some());
         assert!(cat_b.obter_atestado(&c_pub).unwrap().is_some());
@@ -1416,7 +1382,7 @@ mod testes {
         anel_a.k_rede.insert(1, k_rede_v1);
         anel_a.k_catalogo.insert(1, k_cat_v1);
         anel_a
-            .k_bancada
+            .k_workspace
             .entry("b-1".into())
             .or_default()
             .insert(1, k_banc_v1);
@@ -1424,7 +1390,7 @@ mod testes {
         anel_b.k_rede.insert(1, k_rede_v1);
         anel_b.k_catalogo.insert(1, k_cat_v1);
         anel_b
-            .k_bancada
+            .k_workspace
             .entry("b-1".into())
             .or_default()
             .insert(1, k_banc_v1);
@@ -1493,7 +1459,7 @@ mod testes {
         anel_a.k_rede.insert(2, k_rede_v2);
         anel_a.k_catalogo.insert(2, k_cat_v2);
         anel_a
-            .k_bancada
+            .k_workspace
             .entry("b-1".into())
             .or_default()
             .insert(2, k_banc_v2);
@@ -1503,7 +1469,7 @@ mod testes {
         let env_b_cat_v2 =
             criar_envelope_chave("catalogo_dono", 2, TipoChave::Catalogo, &b_x, &k_cat_v2).unwrap();
         let env_b_banc_v2 =
-            criar_envelope_chave("bancada:b-1", 2, TipoChave::Bancada, &b_x, &k_banc_v2).unwrap();
+            criar_envelope_chave("bancada:b-1", 2, TipoChave::Workspace, &b_x, &k_banc_v2).unwrap();
         let envs_v2 = vec![env_b_rede_v2, env_b_cat_v2, env_b_banc_v2];
 
         let mut novas_v2 = BTreeMap::new();
@@ -1570,7 +1536,7 @@ mod testes {
         cat_a.anexar_evento_log(&e2, T0).unwrap();
         cat_a.anexar_evento_log(&e3, T0).unwrap();
         cat_a
-            .anexar_evento_com_envelopes_e_bancadas(&e4_rev, &envs_v2, &[], T0 + 100)
+            .anexar_evento_com_envelopes_e_workspaces(&e4_rev, &envs_v2, &[], T0 + 100)
             .unwrap();
 
         let mut cat_b = CatalogoDono::abrir_em_memoria().unwrap();
@@ -1664,8 +1630,8 @@ mod testes {
         assert_eq!(anel_b.k_rede.get(&1), Some(&k_rede_v1));
         assert_eq!(anel_b.k_catalogo_vigente(), Some((2, &k_cat_v2)));
         assert_eq!(anel_b.k_catalogo.get(&1), Some(&k_cat_v1));
-        assert_eq!(anel_b.k_bancada_vigente("b-1"), Some((2, &k_banc_v2)));
-        assert_eq!(anel_b.k_bancada_versao("b-1", 1), Some(&k_banc_v1));
+        assert_eq!(anel_b.k_workspace_vigente("b-1"), Some((2, &k_banc_v2)));
+        assert_eq!(anel_b.k_workspace_versao("b-1", 1), Some(&k_banc_v1));
         assert_eq!(
             cat_b.reconstruir_estado_atual().unwrap().dispositivos[&c_pub].status,
             EstadoDispositivo::Revogado
@@ -1690,10 +1656,10 @@ mod testes {
         // não autorizada que JAMAIS podem vazar para Companion).
         let env_rede = criar_envelope_chave("rede", 1, TipoChave::Rede, &comp_x, &[0x11; 32]).unwrap();
         let env_b1 =
-            criar_envelope_chave("bancada:b-1", 1, TipoChave::Bancada, &comp_x, &[0x22; 32])
+            criar_envelope_chave("bancada:b-1", 1, TipoChave::Workspace, &comp_x, &[0x22; 32])
                 .unwrap();
         let env_b2 =
-            criar_envelope_chave("bancada:b-2", 1, TipoChave::Bancada, &comp_x, &[0x33; 32])
+            criar_envelope_chave("bancada:b-2", 1, TipoChave::Workspace, &comp_x, &[0x33; 32])
                 .unwrap();
         let env_cofre =
             criar_envelope_chave("cofre:b-1", 1, TipoChave::CofreSync, &comp_x, &[0x44; 32])
@@ -1780,20 +1746,20 @@ mod testes {
             .inicializar_rede_atomica(&id, &e1, &at_a, &[], &[], T0)
             .unwrap();
         cat_a
-            .anexar_evento_com_envelopes_e_bancadas(
+            .anexar_evento_com_envelopes_e_workspaces(
                 &e2,
                 &[env_rede, env_b1, env_b2, env_cofre],
                 &[
-                    BancadaCatalogo {
-                        bancada_id: "b-1".into(),
+                    WorkspaceCatalogo {
+                        workspace_id: "b-1".into(),
                         nome: "Autorizada".into(),
                         chave_versao_vigente: 1,
                         chave_versao_cofre: 1,
                         metadados_json: "{}".into(),
                         atualizado_em: T0.to_string(),
                     },
-                    BancadaCatalogo {
-                        bancada_id: "b-2".into(),
+                    WorkspaceCatalogo {
+                        workspace_id: "b-2".into(),
                         nome: "Restrita".into(),
                         chave_versao_vigente: 1,
                         chave_versao_cofre: 1,
@@ -1830,8 +1796,8 @@ mod testes {
             "Companion NUNCA pode receber bancada não autorizada"
         );
         assert_eq!(payload_comp.envelopes.len(), 2); // rede + bancada:b-1
-        assert_eq!(payload_comp.bancadas.len(), 1);
-        assert_eq!(payload_comp.bancadas[0].bancada_id, "b-1");
+        assert_eq!(payload_comp.workspaces.len(), 1);
+        assert_eq!(payload_comp.workspaces[0].workspace_id, "b-1");
 
         // 2. Isolamento de Librarian: nunca recebe CofreSync nem Bancada!
         let (payload_lib, _) = montar_payload_catalogo_sync(
@@ -1853,7 +1819,7 @@ mod testes {
             .unwrap();
 
         let env_forjado =
-            criar_envelope_chave("bancada:b-1", 9, TipoChave::Bancada, &comp_x, &[0xEE; 32])
+            criar_envelope_chave("bancada:b-1", 9, TipoChave::Workspace, &comp_x, &[0xEE; 32])
                 .unwrap();
         let mut payload_adulterado = payload_comp.clone();
         payload_adulterado.envelopes.push(env_forjado);
@@ -1868,13 +1834,13 @@ mod testes {
         .unwrap_err();
         assert!(matches!(err, ErroRede::AssinaturaInvalida(_)));
         assert!(
-            anel_comp.k_bancada.is_empty(),
+            anel_comp.k_workspace.is_empty(),
             "anel não pode ser mutado quando há envelope rejeitado"
         );
     }
 
     #[test]
-    fn conciliacao_bancadas_cria_nova_detecta_conflito_renomeia_e_atualiza_nick_lww() {
+    fn conciliacao_workspaces_cria_nova_detecta_conflito_renomeia_e_atualiza_nick_lww() {
         let tmp = PastaTemp::nova("concil");
         let dev = DeviceLocal::carregar_ou_criar_em(&tmp.0).unwrap();
 
@@ -1894,28 +1860,28 @@ mod testes {
         // e uma bancada local "Antigo" já vinculada a "b-existente".
         let dir_pessoal_local = tmp.0.join("bancadas").join("pessoal");
         let cam_pessoal = dir_pessoal_local.to_string_lossy().to_string();
-        bancada::preparar(&cam_pessoal).unwrap();
-        inicializar_banco_com_bancada_id(&cam_pessoal, "b-pessoal-local-diferente", &dev).unwrap();
+        workspace::preparar(&cam_pessoal).unwrap();
+        inicializar_banco_com_workspace_id(&cam_pessoal, "b-pessoal-local-diferente", &dev).unwrap();
 
         let dir_existente = tmp.0.join("bancadas").join("antigo");
         let cam_existente = dir_existente.to_string_lossy().to_string();
-        bancada::preparar(&cam_existente).unwrap();
-        inicializar_banco_com_bancada_id(&cam_existente, "b-existente", &dev).unwrap();
+        workspace::preparar(&cam_existente).unwrap();
+        inicializar_banco_com_workspace_id(&cam_existente, "b-existente", &dev).unwrap();
 
         let mut cfg = Config::default();
-        cfg.bancadas.push(Bancada {
+        cfg.workspaces.push(Workspace {
             nome: "Pessoal".into(),
             caminho: cam_pessoal.clone(),
         });
-        cfg.bancadas.push(Bancada {
+        cfg.workspaces.push(Workspace {
             nome: "Antigo".into(),
             caminho: cam_existente.clone(),
         });
 
-        let bancadas_rede = vec![
+        let workspaces_rede = vec![
             // (a) Nova bancada sem colisão -> deve criar pasta + sync_meta + config.toml
-            BancadaCatalogoSync {
-                bancada_id: "b-nova".into(),
+            WorkspaceCatalogoSync {
+                workspace_id: "b-nova".into(),
                 nome: "Estudos Rust".into(),
                 chave_versao_vigente: 1,
                 chave_versao_cofre: 1,
@@ -1923,8 +1889,8 @@ mod testes {
                 metadados_json: "{}".into(),
             },
             // (b) Mesmo nome (case-insensitive) de bancada local com outro bancada_id -> CONFLITO!
-            BancadaCatalogoSync {
-                bancada_id: "b-pessoal-rede".into(),
+            WorkspaceCatalogoSync {
+                workspace_id: "b-pessoal-rede".into(),
                 nome: "pessoal".into(),
                 chave_versao_vigente: 1,
                 chave_versao_cofre: 1,
@@ -1932,8 +1898,8 @@ mod testes {
                 metadados_json: "{}".into(),
             },
             // (c) Bancada existente renomeada -> atualiza nome em config.toml!
-            BancadaCatalogoSync {
-                bancada_id: "b-existente".into(),
+            WorkspaceCatalogoSync {
+                workspace_id: "b-existente".into(),
                 nome: "Trabalho Novo".into(),
                 chave_versao_vigente: 2,
                 chave_versao_cofre: 1,
@@ -1943,41 +1909,41 @@ mod testes {
         ];
 
         let res =
-            conciliar_bancadas_com_config(&tmp.0, &mut cfg, &cat, &bancadas_rede, &dev).unwrap();
+            conciliar_workspaces_com_config(&tmp.0, &mut cfg, &cat, &workspaces_rede, &dev).unwrap();
 
         assert!(res.config_mudou);
 
         // (a) Nova bancada criada com pasta + sync_meta.bancada_id == "b-nova"
-        assert_eq!(res.bancadas_criadas.len(), 1);
-        assert_eq!(res.bancadas_criadas[0].bancada_id, "b-nova");
-        assert_eq!(res.bancadas_criadas[0].nome, "Estudos Rust");
+        assert_eq!(res.workspaces_criados.len(), 1);
+        assert_eq!(res.workspaces_criados[0].workspace_id, "b-nova");
+        assert_eq!(res.workspaces_criados[0].nome, "Estudos Rust");
         assert_eq!(
-            ler_bancada_id_existente(&res.bancadas_criadas[0].caminho).as_deref(),
+            ler_workspace_id_existente(&res.workspaces_criados[0].caminho).as_deref(),
             Some("b-nova")
         );
 
         // (b) Conflito gravado em `conflitos_bancadas` sem fazer merge cego!
         assert_eq!(res.conflitos_detectados.len(), 1);
-        assert_eq!(res.conflitos_detectados[0].bancada_id, "b-pessoal-rede");
+        assert_eq!(res.conflitos_detectados[0].workspace_id, "b-pessoal-rede");
         assert_eq!(res.conflitos_detectados[0].caminho_local, cam_pessoal);
         assert_eq!(
-            ler_bancada_id_existente(&cam_pessoal).as_deref(),
+            ler_workspace_id_existente(&cam_pessoal).as_deref(),
             Some("b-pessoal-local-diferente"),
             "NUNCA deve sobrescrever bancada_id local em conflito"
         );
-        let conflitos_db = cat.listar_conflitos_bancadas().unwrap();
+        let conflitos_db = cat.listar_conflitos_workspaces().unwrap();
         assert_eq!(conflitos_db.len(), 1);
-        assert_eq!(conflitos_db[0].bancada_id, "b-pessoal-rede");
+        assert_eq!(conflitos_db[0].workspace_id, "b-pessoal-rede");
 
         // (c) Bancada existente renomeada e config.toml salvo atomicamente
-        assert_eq!(res.bancadas_renomeadas.len(), 1);
-        assert_eq!(res.bancadas_renomeadas[0].nome_anterior, "Antigo");
-        assert_eq!(res.bancadas_renomeadas[0].nome_novo, "Trabalho Novo");
+        assert_eq!(res.workspaces_renomeados.len(), 1);
+        assert_eq!(res.workspaces_renomeados[0].nome_anterior, "Antigo");
+        assert_eq!(res.workspaces_renomeados[0].nome_novo, "Trabalho Novo");
 
-        let cfg_disco = bancada::carregar_de(&tmp.0.join("config.toml")).unwrap();
-        assert!(cfg_disco.bancadas.iter().any(|b| b.nome == "Estudos Rust"));
-        assert!(cfg_disco.bancadas.iter().any(|b| b.nome == "Trabalho Novo"));
-        assert!(!cfg_disco.bancadas.iter().any(|b| b.nome == "Antigo"));
+        let cfg_disco = workspace::carregar_de(&tmp.0.join("config.toml")).unwrap();
+        assert!(cfg_disco.workspaces.iter().any(|b| b.nome == "Estudos Rust"));
+        assert!(cfg_disco.workspaces.iter().any(|b| b.nome == "Trabalho Novo"));
+        assert!(!cfg_disco.workspaces.iter().any(|b| b.nome == "Antigo"));
 
         // (d) @nick LWW atualiza em identidade_rede
         assert!(cat.atualizar_nick_lww("paulo-sync", T0 + 100).unwrap());
@@ -1987,7 +1953,7 @@ mod testes {
     }
 
     #[test]
-    fn montar_payload_catalogo_sync_inclui_todas_versoes_historicas_de_k_bancada_para_companion() {
+    fn montar_payload_catalogo_sync_inclui_todas_versoes_historicas_de_k_workspace_para_companion() {
         let raiz = signing(70);
         let raiz_pub = raiz.verifying_key().to_bytes();
         let r_pub = [0x77; 32];
@@ -2005,13 +1971,13 @@ mod testes {
             criar_envelope_chave("catalogo_dono", 2, TipoChave::Catalogo, &comp_x, &[0x12; 32])
                 .unwrap();
         let env_b1_v1 =
-            criar_envelope_chave("bancada:b-1", 1, TipoChave::Bancada, &comp_x, &[0x21; 32])
+            criar_envelope_chave("bancada:b-1", 1, TipoChave::Workspace, &comp_x, &[0x21; 32])
                 .unwrap();
         let env_b1_v2 =
-            criar_envelope_chave("bancada:b-1", 2, TipoChave::Bancada, &comp_x, &[0x22; 32])
+            criar_envelope_chave("bancada:b-1", 2, TipoChave::Workspace, &comp_x, &[0x22; 32])
                 .unwrap();
         let env_b2_v2 =
-            criar_envelope_chave("bancada:b-2", 2, TipoChave::Bancada, &comp_x, &[0x32; 32])
+            criar_envelope_chave("bancada:b-2", 2, TipoChave::Workspace, &comp_x, &[0x32; 32])
                 .unwrap();
         let env_cofre_v2 =
             criar_envelope_chave("cofre:b-1", 2, TipoChave::CofreSync, &comp_x, &[0x42; 32])
@@ -2087,7 +2053,7 @@ mod testes {
             .inicializar_rede_atomica(&id, &e1, &at_a, &[], &[], T0)
             .unwrap();
         cat_a
-            .anexar_evento_com_envelopes_e_bancadas(
+            .anexar_evento_com_envelopes_e_workspaces(
                 &e2,
                 &[
                     env_rede,
@@ -2098,16 +2064,16 @@ mod testes {
                     env_cofre_v2,
                 ],
                 &[
-                    BancadaCatalogo {
-                        bancada_id: "b-1".into(),
+                    WorkspaceCatalogo {
+                        workspace_id: "b-1".into(),
                         nome: "Autorizada".into(),
                         chave_versao_vigente: 2,
                         chave_versao_cofre: 2,
                         metadados_json: "{}".into(),
                         atualizado_em: T0.to_string(),
                     },
-                    BancadaCatalogo {
-                        bancada_id: "b-2".into(),
+                    WorkspaceCatalogo {
+                        workspace_id: "b-2".into(),
                         nome: "Restrita".into(),
                         chave_versao_vigente: 2,
                         chave_versao_cofre: 2,
@@ -2132,7 +2098,7 @@ mod testes {
         let versoes_b1: Vec<u32> = payload_comp
             .envelopes
             .iter()
-            .filter(|e| e.tipo_chave == TipoChave::Bancada && e.escopo_id == "bancada:b-1")
+            .filter(|e| e.tipo_chave == TipoChave::Workspace && e.escopo_id == "bancada:b-1")
             .map(|e| e.chave_versao)
             .collect();
         assert!(

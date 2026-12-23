@@ -54,7 +54,7 @@ class GerenciadorTransporteTest {
         )
 
     @Test
-    fun `parear de verdade troca para o repositorio ao vivo e descobre a bancada`() = runBlocking {
+    fun `parear de verdade troca para o repositorio ao vivo e descobre o workspace`() = runBlocking {
         val g = gerenciador()
         assertNull(g.repositorio.value)
         val r = g.parear("""{"v":1}""")
@@ -65,7 +65,7 @@ class GerenciadorTransporteTest {
         assertEquals("celular-1", cofre.lerDeviceId())
         assertEquals(EstadoPareamento.Ocioso, g.estado.value)
         assertTrue(g.temPareamentoSalvo)
-        // O hello saiu sem bancada (o QR não traz) e as chamadas seguintes usam a descoberta.
+        // O hello saiu sem workspace (o QR não traz) e as chamadas seguintes usam a descoberta.
         assertTrue(nativo.enviados.first().contains("\"bancadas_solicitadas\":[]"))
         assertTrue(nativo.enviados.any { it.contains("\"bancada_id\":\"bancada-1\"") })
     }

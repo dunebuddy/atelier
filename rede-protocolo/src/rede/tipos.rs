@@ -132,7 +132,8 @@ pub enum EstadoWorker {
 pub enum TipoChave {
     Rede,
     Catalogo,
-    Bancada,
+    #[serde(rename = "bancada")]
+    Workspace,
     CofreSync,
     Canal,
 }
@@ -352,7 +353,8 @@ pub enum TipoSinalAtencao {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct EventoSinalAtencao {
     pub tipo: TipoSinalAtencao,
-    pub bancada_id: Option<String>,
+    #[serde(rename = "bancada_id")]
+    pub workspace_id: Option<String>,
     pub entidade_uuid: Option<String>,
     pub resumo: String,
     pub criado_em: String,
@@ -546,7 +548,7 @@ mod testes {
     fn sinal_atencao_serializa_em_snake_case() {
         let ev = EventoSinalAtencao {
             tipo: TipoSinalAtencao::PedidoPermissao,
-            bancada_id: Some("banc-1".into()),
+            workspace_id: Some("banc-1".into()),
             entidade_uuid: Some("ent-1".into()),
             resumo: "Permissão solicitada".into(),
             criado_em: "2026-12-19T12:00:00Z".into(),

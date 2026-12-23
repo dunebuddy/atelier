@@ -1,10 +1,12 @@
 // Links atelier://: o "endereço" de qualquer coisa do atelier, para colar no Teams, numa nota ou na busca.
-//   atelier://doc/<código>                 um documento (o código é único no atelier inteiro, em qualquer bancada)
+//   atelier://doc/<código>                 um documento (o código é único no atelier inteiro, em qualquer workspace)
 //   atelier://doc/<código>/<caminho>       um arquivo dentro da pasta do documento
-//   atelier://visao/<nome>                 uma visão da bancada aberta
-//   atelier://bancada/<nome>               uma bancada (abre a janela dela)
-//   atelier://cofre/<id>                   um segredo do cofre da bancada aberta (o valor nunca vai no link)
-// `?bancada=<nome>` no fim é opcional: desempata e diz onde procurar primeiro.
+//   atelier://visao/<nome>                 uma visão do workspace aberto
+//   atelier://workspace/<nome>             um workspace (o contêiner: abre a janela dele)
+//   atelier://bancada/<nome>               o mesmo que o de cima: é o endereço da v0.7.x e continua valendo para sempre
+//                                          (nunca significa a mesa interna de painéis)
+//   atelier://cofre/<id>                   um segredo do cofre do workspace aberto (o valor nunca vai no link)
+// `?workspace=<nome>` no fim é opcional: desempata e diz onde procurar primeiro (`?bancada=<nome>`, da v0.7.x, vale igual).
 import { avisar, falhou } from "./ui";
 
 export const RE_LINK = /^atelier:\/\/\S+$/i;
@@ -12,6 +14,7 @@ export const RE_CODIGO_SOLTO = /^#?([0-9a-f]{7})$/i;
 
 export const linkDoc = (codigo: string) => `atelier://doc/${codigo.toLowerCase()}`;
 export const linkVisao = (nome: string) => `atelier://visao/${encodeURIComponent(nome)}`;
+export const linkWorkspace = (nome: string) => `atelier://workspace/${encodeURIComponent(nome)}`;
 export const linkSegredo = (id: number) => `atelier://cofre/${id}`;
 
 /** O link de um arquivo que mora na pasta de um documento (`.../itens/<código>-<título>/...`), ou null. */
@@ -53,7 +56,7 @@ export function copiarCaminho(caminho: string) {
   navigator.clipboard.writeText(caminho).then(() => avisar(`Caminho copiado: ${caminho}`)).catch(falhou);
 }
 
-/** Segue um link. No app, pelo núcleo: ele acha a bancada do documento e abre a janela dela se for outra. No
+/** Segue um link. No app, pelo núcleo: ele acha o workspace do documento e abre a janela dele se for outro. No
  *  navegador de teste (sem o núcleo do app), a própria tela abre. */
 export async function seguirLink(url: string) {
   try {
@@ -64,15 +67,18 @@ export async function seguirLink(url: string) {
   }
 }
 
-/** Separa um link de documento: o código, o caminho de arquivo (se houver) e a bancada pedida (se houver). */
-export function partesDoLink(url: string): { tipo: string; valor: string; codigo?: string; caminho?: string; bancada?: string } {
+/** Separa um link de documento: o código, o caminho de arquivo (se houver) e o workspace pedido (se houver). */
+export function partesDoLink(url: string): { tipo: string; valor: string; codigo?: string; caminho?: string; workspace?: string } {
   const [semQuery, query = ""] = url.trim().replace(/^atelier:\/\//i, "").split("?");
-  const [tipo, ...resto] = semQuery.replace(/\/+$/, "").split("/");
-  const bancada = new URLSearchParams(query).get("bancada") ?? undefined;
+  const [tipoBruto, ...resto] = semQuery.replace(/\/+$/, "").split("/");
+  // `atelier://bancada/<nome>` é o endereço antigo do workspace (contêiner externo), nunca da mesa interna
+  const tipo = tipoBruto === "bancada" ? "workspace" : tipoBruto;
+  const q = new URLSearchParams(query);
+  const workspace = q.get("workspace") ?? q.get("bancada") ?? undefined;
   const dec = (s: string) => { try { return decodeURIComponent(s); } catch { return s; } };
   if (tipo === "doc" || tipo === "item") {
     const [codigo, ...cam] = resto;
-    return { tipo: "doc", valor: codigo ?? "", codigo: (codigo ?? "").replace(/^#/, "").toLowerCase(), caminho: cam.length ? cam.map(dec).join("/") : undefined, bancada };
+    return { tipo: "doc", valor: codigo ?? "", codigo: (codigo ?? "").replace(/^#/, "").toLowerCase(), caminho: cam.length ? cam.map(dec).join("/") : undefined, workspace };
   }
-  return { tipo, valor: dec(resto.join("/")), bancada };
+  return { tipo, valor: dec(resto.join("/")), workspace };
 }

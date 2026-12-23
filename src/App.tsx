@@ -1,18 +1,18 @@
 import { abrirCodigo } from "./components/Mencoes";
-import { definirWorkspaceDoCofre, JanelaSegredo, PedidoDoAgente } from "./components/Cofre";
+import { definirBancadaDoCofre, JanelaSegredo, PedidoDoAgente } from "./components/Cofre";
 import { SeloDoisTempos } from "./components/DoisTempos";
 import { partesDoLink } from "./links";
-import { abrirJanelaDaBancada, ABRIR_AO_CARREGAR, BANCADA_DA_JANELA, bancadaNaQuery, codificarBancada, decodificarBancada, mesmaBancada } from "./janela";
+import { abrirJanelaDoWorkspace, ABRIR_AO_CARREGAR, WORKSPACE_DA_JANELA, workspaceNaQuery, codificarWorkspace, decodificarWorkspace, mesmoWorkspace, marcarTrocaLocal, eraTrocaLocal } from "./janela";
 import { desfazerAgora, notificarFalta, PilhaDeAvisos } from "./components/Avisos";
 import { notificar } from "./notificacoes";
 import { anotar } from "./telemetria";
 import { atender, deveAvisar, EstadoAgente, filaDeEspera, marcarAgente, sessaoEmFoco, verSessoes } from "./agentes";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, BASE, Bancadas, Esquema, EventoRedeTela, formatarBytes, HandoffTelaInfo, Preferencias, ResultadoCriarRede, TemaArquivo, Visao } from "./api";
+import { api, BASE, Workspaces, Esquema, EventoRedeTela, formatarBytes, HandoffTelaInfo, Preferencias, ResultadoCriarRede, TemaArquivo, Visao } from "./api";
 import { aplicarTema, definirGraficos } from "./tema";
 import { BarraTitulo } from "./components/BarraTitulo";
 import type { SecaoConfig } from "./components/Configuracoes";
-import { abrirTerminal, rotaTerminal, definirInfoWorkspace, definirPastaDoWorkspace, EscolherAgente } from "./components/Terminal";
+import { abrirTerminal, rotaTerminal, definirInfoBancada, definirPastaDaBancada, EscolherAgente } from "./components/Terminal";
 import { ComandoAgente, descreverTela, PedidoTela } from "./components/Comando";
 import { ConversasFechadas } from "./components/conversa/ConversaFechada";
 import { notificarAbaConversaFechada } from "./components/conversa/daConversa";
@@ -32,18 +32,18 @@ import { EstadoPainel, janelaAtiva, rotaDe } from "./painel";
 import { avisar, falhou, guardar, ler, passoZoom, Rota, Tema, mostrar } from "./ui";
 import { religarChat } from "./components/chat/estado";
 import { useAvisosDoChat } from "./components/chat/useAvisosDoChat";
-import { AposentarWorkspace } from "./components/Aposentar";
+import { AposentarBancada } from "./components/Aposentar";
 import type { Lugar } from "./components/JanelaSolta";
 
 type Devolvida = { rota: Rota; de?: Lugar | null };
-import * as W from "./workspaces";
+import * as W from "./bancadas";
 
 import { mudarBarra } from "./deslizarBarra";
-import { useTrocaDeWorkspace } from "./trocaDeWorkspace";
+import { useTrocaDeBancada } from "./trocaDeBancada";
 import { bate, definirAtalhos, doPainel } from "./atalhos";
 import { ouvirTeclasDaJanela } from "./teclasDaJanela";
 import { definirAgentePadrao } from "./components/conversa/agentes";
-import { BarraStatus, diasAutoArquivar, SeletorWorkspace, VisaoGeralWorkspaces } from "./components/Workspaces";
+import { BarraStatus, diasAutoArquivar, SeletorBancada, VisaoGeralBancadas } from "./components/Bancadas";
 
 /** Devolve `prev` quando `novo` tem o mesmo conteúdo: o setState não refaz o App (nem os efeitos que dependem dele). */
 function mesmoConteudo<T>(prev: T, novo: T): T {
@@ -94,11 +94,11 @@ export default function App() {
   const [tema, setTemaEstado] = useState<Tema>(() => ler("tema", "nord"));
   const [largura, setLargura] = useState<number>(() => ler("sidebarLargura", 280));
   useEffect(() => guardar("sidebarLargura", largura), [largura]);
-  // workspaces da bancada aberta (o painel de agora é o do workspace ativo)
-  const [ws, setWs] = useState<W.Workspaces | null>(null);
+  // bancadas do workspace aberto (o painel de agora é a da bancada ativa)
+  const [ws, setWs] = useState<W.Bancadas | null>(null);
   const palco = useRef<HTMLElement>(null);
-  useTrocaDeWorkspace(palco, ws);
-  const [bancadas, setBancadas] = useState<Bancadas | null>(null);
+  useTrocaDeBancada(palco, ws);
+  const [workspaces, setWorkspaces] = useState<Workspaces | null>(null);
   const [config, setConfig] = useState<null | SecaoConfig>(null);
   // Chave de Recuperação do Warp (somente RAM — nunca localStorage/sessionStorage)
   const [recuperacaoPendente, setRecuperacaoPendente] = useState<ResultadoCriarRede | null>(null);
@@ -128,9 +128,9 @@ export default function App() {
     const tecla = (e: KeyboardEvent) => {
       if (bate("visao-geral", e)) { e.preventDefault(); setVerWs((v) => !v); }
     };
-    window.addEventListener("atelier:ver-workspaces", abrir);
+    window.addEventListener("atelier:ver-bancadas", abrir);
     window.addEventListener("keydown", tecla);
-    return () => { window.removeEventListener("atelier:ver-workspaces", abrir); window.removeEventListener("keydown", tecla); };
+    return () => { window.removeEventListener("atelier:ver-bancadas", abrir); window.removeEventListener("keydown", tecla); };
   }, []);
 
   const painel: EstadoPainel = ws?.estados[ws.ativo] ?? VAZIO;
@@ -138,17 +138,17 @@ export default function App() {
   const pronto = !!esquema && !!visoes && !!ws;
   const anotouPronto = useRef(false);
   useEffect(() => {
-    if (!pronto || anotouPronto.current || BANCADA_DA_JANELA) return;
+    if (!pronto || anotouPronto.current || WORKSPACE_DA_JANELA) return;
     anotouPronto.current = true;
     requestAnimationFrame(() => anotar("abrir.tela", performance.now()));
   }, [pronto]);
   const wsRef = useRef(ws);
   wsRef.current = ws;
-  // abriu o workspace: o agente que tinha terminado ali já foi visto
+  // abriu a bancada: o agente que tinha terminado ali já foi visto
   useEffect(() => {
     if (ws?.estados[ws.ativo]) verSessoes(W.agentesDe(ws.estados[ws.ativo]).map((t) => t.sessao));
   }, [ws?.ativo]); // eslint-disable-line react-hooks/exhaustive-deps
-  // o agente está diante da pessoa: app em foco, workspace dele aberto e a janela dele (terminal ou conversa) à vista
+  // o agente está diante da pessoa: app em foco, bancada dele aberta e a janela dele (terminal ou conversa) à vista
   const agenteAVista = (sessao: number) => {
     if (sessaoEmFoco() === sessao) return true;
     const est = wsRef.current?.estados[wsRef.current.ativo];
@@ -157,7 +157,7 @@ export default function App() {
       return m.janelas.some((j) => W.janelaDoAgente(P.rotaDe(j), sessao) && ((m.modo === "tile" && !est.maximizada) || m.ativa === j.id));
     });
   };
-  // voltou ao app, ou trocou de aba ou de workspace: quem esperava e ficou à vista já foi visto (sai da barra de status)
+  // voltou ao app, ou trocou de aba ou de bancada: quem esperava e ficou à vista já foi visto (sai da barra de status)
   const verOsDaTela = useRef(() => {});
   verOsDaTela.current = () => {
     const vistos = filaDeEspera().map((f) => f.sessao).filter(agenteAVista);
@@ -169,7 +169,7 @@ export default function App() {
     window.addEventListener("focus", f);
     return () => window.removeEventListener("focus", f);
   }, []);
-  // muda o painel de um workspace (o ativo, se não disser qual)
+  // muda o painel de uma bancada (o ativo, se não disser qual)
   const mudarDe = useCallback((chave?: string) => (f: EstadoPainel | ((e: EstadoPainel) => EstadoPainel)) =>
     setWs((w) => {
       if (!w) return w;
@@ -179,7 +179,7 @@ export default function App() {
       const novo = typeof f === "function" ? f(atual) : f;
       return novo === atual ? w : { ...w, estados: { ...w.estados, [k]: novo } };
     }), []);
-  // um `mudar` estável por workspace: função nova a cada render anulava o memo(Conteudo) e refazia até os escondidos
+  // um `mudar` estável por bancada: função nova a cada render anulava o memo(Conteudo) e refazia até os escondidos
   const mudarPorChave = useRef(new Map<string, ReturnType<typeof mudarDe>>());
   const mudarEstavel = useCallback((k: string) => {
     let f = mudarPorChave.current.get(k);
@@ -190,15 +190,15 @@ export default function App() {
   const setPainelAtivo = setPainel;
   const ativa = janelaAtiva(painel);
   const rota: Rota = ativa ? rotaDe(ativa) : { v: "inicio" };
-  const bancadaAtual = bancadas?.ativa?.caminho ?? null;
-  const bancadaSeqRef = useRef(0);
-  /** seq da bancada cujo backfill de workspaces já terminou com sucesso: até lá, a poda de fechados é proibida */
+  const workspaceAtual = workspaces?.ativa?.caminho ?? null;
+  const workspaceSeqRef = useRef(0);
+  /** seq do workspace cujo backfill de bancadas já terminou com sucesso: até lá, a poda de fechados é proibida */
   const backfillWsOkSeqRef = useRef(0);
   const ultimoSyncUsadoRef = useRef<Map<string, number>>(new Map());
-  // reabrir (ou desarquivar) um workspace arquivado descompacta a pasta de volta, venha de onde vier o pedido
+  // reabrir (ou desarquivar) uma bancada arquivada descompacta a pasta de volta, venha de onde vier o pedido
   const arquivadosAntes = useRef<Set<string>>(new Set());
 
-  const persistirWorkspace = useCallback((chave: string, prox: W.Workspaces, imediato: boolean) => {
+  const persistirBancada = useCallback((chave: string, prox: W.Bancadas, imediato: boolean) => {
     if (chave !== W.GERAL && W.itemDa(chave) == null) return;
     const agora = Date.now();
     if (!imediato) {
@@ -208,7 +208,7 @@ export default function App() {
     ultimoSyncUsadoRef.current.set(chave, agora);
     const i = prox.info[chave];
     const nomeLimpo = i?.nome?.trim();
-    const nome = nomeLimpo && !(chave === W.GERAL && nomeLimpo === "Bancada") ? nomeLimpo : null;
+    const nome = chave === W.GERAL ? W.nomeProprioDaGeral(nomeLimpo) : nomeLimpo || null;
     const usado_em = typeof i?.usado === "number" && Number.isFinite(i.usado) ? Math.trunc(i.usado) : agora;
     const arquivado_em =
       chave === W.GERAL
@@ -216,41 +216,41 @@ export default function App() {
         : typeof i?.arquivado === "number" && Number.isFinite(i.arquivado)
           ? Math.trunc(i.arquivado)
           : null;
-    api.salvarWorkspace({ chave, nome, usado_em, arquivado_em }).catch(() => {});
+    api.salvarBancada({ chave, nome, usado_em, arquivado_em }).catch(() => {});
   }, []);
 
-  const abrirWs = useCallback((chave: string, info?: W.InfoWorkspace) => {
+  const abrirWs = useCallback((chave: string, info?: W.InfoBancada) => {
     const w0 = wsRef.current;
     if (!w0) return;
     const eraNovoOuArq = !w0.estados[chave] || !!w0.info[chave]?.arquivado;
     const prox = W.abrir(w0, chave, info);
     setWs((w) => (w ? W.abrir(w, chave, info) : w));
-    if (prox !== w0) persistirWorkspace(chave, prox, eraNovoOuArq);
-  }, [persistirWorkspace]);
+    if (prox !== w0) persistirBancada(chave, prox, eraNovoOuArq);
+  }, [persistirBancada]);
 
   const renomearWs = useCallback((chave: string, nome: string) => {
     const w0 = wsRef.current;
     if (!w0) return;
     const prox = W.renomear(w0, chave, nome);
     setWs((w) => (w ? W.renomear(w, chave, nome) : w));
-    if (prox !== w0) persistirWorkspace(chave, prox, true);
-  }, [persistirWorkspace]);
+    if (prox !== w0) persistirBancada(chave, prox, true);
+  }, [persistirBancada]);
 
   const arquivarAgora = useCallback((chave: string) => {
     const w0 = wsRef.current;
     if (!w0) return;
     const prox = W.arquivar(w0, chave);
     setWs((w) => (w ? W.arquivar(w, chave) : w));
-    if (prox !== w0) persistirWorkspace(chave, prox, true);
-  }, [persistirWorkspace]);
+    if (prox !== w0) persistirBancada(chave, prox, true);
+  }, [persistirBancada]);
 
   const desarquivarWs = useCallback((chave: string) => {
     const w0 = wsRef.current;
     if (!w0) return;
     const prox = W.desarquivar(w0, chave);
     setWs((w) => (w ? W.desarquivar(w, chave) : w));
-    if (prox !== w0) persistirWorkspace(chave, prox, true);
-  }, [persistirWorkspace]);
+    if (prox !== w0) persistirBancada(chave, prox, true);
+  }, [persistirBancada]);
 
   const esquecerWs = useCallback((chave: string) => {
     const w0 = wsRef.current;
@@ -259,19 +259,19 @@ export default function App() {
     setWs((w) => (w ? W.esquecer(w, chave) : w));
     if (prox !== w0) {
       ultimoSyncUsadoRef.current.delete(chave);
-      api.esquecerWorkspace(chave).catch(() => {});
+      api.esquecerBancada(chave).catch(() => {});
     }
   }, []);
 
   const carregarESincronizarWs = useCallback((caminho: string) => {
     ultimoSyncUsadoRef.current.clear();
-    const seq = ++bancadaSeqRef.current;
+    const seq = ++workspaceSeqRef.current;
     const inicial = W.carregar(caminho);
     arquivadosAntes.current = new Set(Object.keys(inicial.info).filter((k) => inicial.info[k]?.arquivado));
     setWs(inicial);
-    api.sincronizarWorkspaces(W.extrairParaSync(inicial))
+    api.sincronizarBancadas(W.extrairParaSync(inicial))
       .then((remotos) => {
-        if (bancadaSeqRef.current !== seq) return;
+        if (workspaceSeqRef.current !== seq) return;
         backfillWsOkSeqRef.current = seq;
         setWs((w) => {
           if (!w) return w;
@@ -286,11 +286,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (bancadaAtual) carregarESincronizarWs(bancadaAtual);
-  }, [bancadaAtual, carregarESincronizarWs]);
-  // arquivar sozinho os workspaces parados (ao abrir a bancada, ao mudar a configuração e de hora em hora)
+    if (workspaceAtual) carregarESincronizarWs(workspaceAtual);
+  }, [workspaceAtual, carregarESincronizarWs]);
+  // arquivar sozinho as bancadas paradas (ao abrir o workspace, ao mudar a configuração e de hora em hora)
   useEffect(() => {
-    if (!bancadaAtual) return;
+    if (!workspaceAtual) return;
     const rodar = () => {
       const dias = diasAutoArquivar();
       const w = wsRef.current;
@@ -298,10 +298,10 @@ export default function App() {
       if (!w || !r?.arquivados.length) return;
       const chavesArq = Object.keys(r.w.info).filter((k) => r.w.info[k]?.arquivado && !w.info[k]?.arquivado);
       setWs((x) => (x ? W.autoArquivar(x, dias).w : x));
-      for (const k of chavesArq) persistirWorkspace(k, r.w, true);
+      for (const k of chavesArq) persistirBancada(k, r.w, true);
       const um = r.arquivados.length === 1;
       notificar({
-        msg: `${um ? "arquivei o workspace" : "arquivei os workspaces"} ${r.arquivados.map((t) => `“${t}”`).join(", ")}, parado${um ? "" : "s"} há mais de ${dias} dias. ${um ? "Está" : "Estão"} em “Arquivados”, na lista de workspaces.`,
+        msg: `${um ? "arquivei a bancada" : "arquivei as bancadas"} ${r.arquivados.map((t) => `“${t}”`).join(", ")}, parada${um ? "" : "s"} há mais de ${dias} dias. ${um ? "Está" : "Estão"} em “Arquivadas”, na lista de bancadas.`,
         nivel: "info", assunto: "app",
       });
     };
@@ -309,31 +309,31 @@ export default function App() {
     const t = window.setInterval(rodar, 3_600_000);
     window.addEventListener("atelier:auto-arquivar", rodar);
     return () => { window.clearTimeout(t0); window.clearInterval(t); window.removeEventListener("atelier:auto-arquivar", rodar); };
-  }, [bancadaAtual, persistirWorkspace]);
-  // ir até um agente (a pílula da barra de status, a notificação): o workspace dele, o foco no terminal, sai da fila
+  }, [workspaceAtual, persistirBancada]);
+  // ir até um agente (a pílula da barra de status, a notificação): a bancada dele, o foco no terminal, sai da fila
   const irAoAgente = useCallback((sessao: number) => {
     setVerWs(false);
     const w0 = wsRef.current;
-    const k = w0 ? W.workspaceDaSessao(w0, sessao) : undefined;
+    const k = w0 ? W.bancadaDaSessao(w0, sessao) : undefined;
     const eraNovoOuArq = !!k && !!w0 && (!w0.estados[k] || !!w0.info[k]?.arquivado);
     const prox = w0 ? W.irAoAgente(w0, sessao) : null;
     setWs((w) => (w ? W.irAoAgente(w, sessao) : w));
-    if (k && w0 && prox && prox !== w0) persistirWorkspace(k, prox, eraNovoOuArq);
+    if (k && w0 && prox && prox !== w0) persistirBancada(k, prox, eraNovoOuArq);
     atender([sessao]);
-  }, [persistirWorkspace]);
+  }, [persistirBancada]);
   useEffect(() => {
     const f = (e: Event) => irAoAgente((e as CustomEvent<number>).detail);
     window.addEventListener("atelier:ir-agente", f);
     return () => window.removeEventListener("atelier:ir-agente", f);
   }, [irAoAgente]);
-  // terminal e agente nascem na pasta do workspace: a do item (criada na hora, se ainda não tem) ou a raiz da bancada
+  // terminal e agente nascem na pasta da bancada: a do item (criada na hora, se ainda não tem) ou a raiz do workspace
   const wsAtivo = ws?.ativo;
   const pastaDe = useCallback((chave: string) => async () => {
     const id = W.itemDa(chave);
-    return id != null ? (await api.criarPasta(id)).pasta : bancadaAtual ?? undefined;
-  }, [bancadaAtual]);
+    return id != null ? (await api.criarPasta(id)).pasta : workspaceAtual ?? undefined;
+  }, [workspaceAtual]);
 
-  // workspace que acabou de nascer: monta o painel padrão (Configurações → Painel padrão), se houver um. Se alguém
+  // bancada que acabou de nascer: monta o painel padrão (Configurações → Painel padrão), se houver um. Se alguém
   // mexeu no painel antes de montar (o agente abriu algo nele), fica o que está.
   const novoAgora = wsAtivo && ws?.estados[wsAtivo]?.novo ? wsAtivo : null;
   useEffect(() => {
@@ -344,8 +344,8 @@ export default function App() {
     const tirarMarca = () => mudarDe(k)((s) => (s.novo ? { ...s, novo: undefined } : s));
     if (!modelo || !antes) { tirarMarca(); return; }
     montar(modelo, {
-      itemDoWorkspace: W.itemDa(k),
-      pastaDoWorkspace: pastaDe(k),
+      itemDaBancada: W.itemDa(k),
+      pastaDaBancada: pastaDe(k),
       visoes,
       idsDe: async (cods) => new Map((await api.resumos(cods)).map((r) => [r.codigo, r.id])),
       terminal: rotaTerminal,
@@ -370,14 +370,14 @@ export default function App() {
     const codigos = new Map<number, { codigo: string; titulo: string }>();
     try {
       for (const id of ids) { const it = await api.item(id); codigos.set(id, { codigo: it.codigo, titulo: it.titulo }); }
-      // a pasta do workspace só interessa (e só é criada) se há terminal ou pasta aberta
+      // a pasta da bancada só interessa (e só é criada) se há terminal ou pasta aberta
       const precisa = rotas.some((r) => r.v === "terminal" || r.v === "arquivos" || r.v === "pastas");
       const pasta = precisa ? await pastaDe(w.ativo)().catch(() => undefined) : undefined;
-      const modelo = capturar(e, { itemDoWorkspace: itemDoWs, pastaDoWorkspace: pasta, visoes }, codigos);
+      const modelo = capturar(e, { itemDaBancada: itemDoWs, pastaDaBancada: pasta, visoes }, codigos);
       const anterior = prefs.painel_padrao;
       mudarPrefs({ painel_padrao: escreverModelo(modelo) });
       const abas = modelo.grupos.reduce((n, g) => n + g.abas.length, 0);
-      avisar(`Painel padrão guardado: ${modelo.grupos.length} ${modelo.grupos.length === 1 ? "painel" : "painéis"}, ${abas} ${abas === 1 ? "aba" : "abas"}. Workspace novo já nasce assim (ajuste em Configurações → Painel padrão).`,
+      avisar(`Painel padrão guardado: ${modelo.grupos.length} ${modelo.grupos.length === 1 ? "painel" : "painéis"}, ${abas} ${abas === 1 ? "aba" : "abas"}. Bancada nova já nasce assim (ajuste em Configurações → Painel padrão).`,
         () => mudarPrefs({ painel_padrao: anterior }));
     } catch (er) {
       falhou(er);
@@ -390,41 +390,41 @@ export default function App() {
   }, [usarComoPadrao]);
   useEffect(() => {
     const id = wsAtivo ? W.itemDa(wsAtivo) : null;
-    definirPastaDoWorkspace(async () => (id != null ? (await api.criarPasta(id)).pasta : bancadaAtual ?? undefined));
-  }, [wsAtivo, bancadaAtual]);
-  // o cofre filtra pela família do workspace atual
+    definirPastaDaBancada(async () => (id != null ? (await api.criarPasta(id)).pasta : workspaceAtual ?? undefined));
+  }, [wsAtivo, workspaceAtual]);
+  // o cofre filtra pela família da bancada atual
   useEffect(() => {
-    definirWorkspaceDoCofre(wsAtivo ? W.itemDa(wsAtivo) : null, wsAtivo ? ws?.info[wsAtivo]?.titulo ?? "" : "");
+    definirBancadaDoCofre(wsAtivo ? W.itemDa(wsAtivo) : null, wsAtivo ? ws?.info[wsAtivo]?.titulo ?? "" : "");
   });
-  // o menu do terminal diz de quem é a pasta, e oferece a do item em foco quando ele não é o do workspace
+  // o menu do terminal diz de quem é a pasta, e oferece a do item em foco quando ele não é a da bancada
   useEffect(() => {
     const id = wsAtivo ? W.itemDa(wsAtivo) : null;
     const doItem = rota.v === "item" && rota.id !== id ? rota.id : null;
-    definirInfoWorkspace(() => ({
-      nome: id != null ? `${ws?.info[wsAtivo!]?.titulo ?? "item"}` : `bancada ${bancadas?.ativa?.nome ?? ""}`.trim(),
+    definirInfoBancada(() => ({
+      nome: id != null ? `${ws?.info[wsAtivo!]?.titulo ?? "item"}` : `workspace ${workspaces?.ativa?.nome ?? ""}`.trim(),
       outroItem: doItem != null ? { id: doItem, titulo: ativa?.titulo ?? "item" } : null,
       item: id,
     }));
   });
   useEffect(() => {
-    if (!ws || !bancadaAtual) return;
-    const t = window.setTimeout(() => W.salvar(bancadaAtual, ws), 300);
+    if (!ws || !workspaceAtual) return;
+    const t = window.setTimeout(() => W.salvar(workspaceAtual, ws), 300);
     return () => window.clearTimeout(t);
-  }, [ws, bancadaAtual]);
-  // "Workspace" na página do item (ou o Geral)
+  }, [ws, workspaceAtual]);
+  // "Bancada" na página do item (ou o Geral)
   useEffect(() => {
     const f = (e: Event) => {
       const d = (e as CustomEvent<{ id: number; titulo: string; icone?: string } | null>).detail;
       abrirWs(d ? W.chaveItem(d.id) : W.GERAL, d ? { titulo: d.titulo || "Sem título", icone: d.icone } : undefined);
     };
-    window.addEventListener("atelier:workspace", f);
-    // um documento foi lido (aberto, recarregado): o workspace dele acompanha o título
+    window.addEventListener("atelier:bancada", f);
+    // um documento foi lido (aberto, recarregado): a bancada dele acompanha o título
     const lido = (e: Event) => {
       const d = (e as CustomEvent<{ id: number; titulo: string; icone?: string }>).detail;
       setWs((w) => (w ? W.seguirDocumento(w, d.id, d.titulo, d.icone) : w));
     };
     window.addEventListener("atelier:documento-lido", lido);
-    return () => { window.removeEventListener("atelier:workspace", f); window.removeEventListener("atelier:documento-lido", lido); };
+    return () => { window.removeEventListener("atelier:bancada", f); window.removeEventListener("atelier:documento-lido", lido); };
   }, [abrirWs]);
 
   // itens abertos por último (aparecem na busca rápida vazia)
@@ -458,31 +458,31 @@ export default function App() {
     await Promise.all([carregarEsquema(), carregarVisoes()]);
   }, [carregarEsquema, carregarVisoes]);
 
-  const carregarBancadas = useCallback((): Promise<Bancadas | null> => api.bancadas().then((b) => {
-    if (BANCADA_DA_JANELA) {
-      const minha = b.bancadas.find((x) => mesmaBancada(x.caminho, decodificarBancada(BANCADA_DA_JANELA!)));
+  const carregarWorkspaces = useCallback((): Promise<Workspaces | null> => api.workspaces().then((b) => {
+    if (WORKSPACE_DA_JANELA) {
+      const minha = b.workspaces.find((x) => mesmoWorkspace(x.caminho, decodificarWorkspace(WORKSPACE_DA_JANELA!)));
       if (minha) b = { ...b, ativa: minha };
     }
-    setBancadas((p) => mesmoConteudo(p, b));
+    setWorkspaces((p) => mesmoConteudo(p, b));
     return b;
   }).catch(() => null), []);
 
   useEffect(() => {
     aoMudarEsquema();
-    carregarBancadas();
+    carregarWorkspaces();
     // o tema mora no config.toml; o localStorage só evita piscar na abertura
     api.preferencias().then((p) => { setTemaEstado(p.tema); setPrefs(p); }).catch(() => {});
     api.configInfo().then((r) => setConfigCaminho(r.caminho)).catch(() => {});
-  }, [aoMudarEsquema, carregarBancadas]);
+  }, [aoMudarEsquema, carregarWorkspaces]);
 
   const recarregarConfig = useCallback(async () => {
     const r = await api.recarregarPreferencias();
     setConfigCaminho(r.caminho);
     setTemaEstado(r.preferencias.tema);
     setPrefs(r.preferencias);
-    carregarBancadas();
+    carregarWorkspaces();
     return r;
-  }, [carregarBancadas]);
+  }, [carregarWorkspaces]);
 
   // se o usuário editar e salvar config.toml dentro do próprio atelier, relê e valida na hora
   useEffect(() => {
@@ -500,15 +500,15 @@ export default function App() {
   }, [configCaminho, recarregarConfig]);
 
   // temas em arquivo: relê ao voltar para a janela (quem editou o .toml vê na hora)
-  // bancadas: o "mudou" do banco não mexe nelas; relê ao voltar para a janela (focus de verdade)
+  // workspaces: o "mudou" do banco não mexe nelas; relê ao voltar para a janela (focus de verdade)
   useEffect(() => {
-    window.addEventListener("focus", carregarBancadas);
-    window.addEventListener("atelier:bancadas", carregarBancadas);
+    window.addEventListener("focus", carregarWorkspaces);
+    window.addEventListener("atelier:workspaces", carregarWorkspaces);
     return () => {
-      window.removeEventListener("focus", carregarBancadas);
-      window.removeEventListener("atelier:bancadas", carregarBancadas);
+      window.removeEventListener("focus", carregarWorkspaces);
+      window.removeEventListener("atelier:workspaces", carregarWorkspaces);
     };
-  }, [carregarBancadas]);
+  }, [carregarWorkspaces]);
   const carregarTemas = useCallback(() => api.temas().then((r) => setTemas((p) => mesmoConteudo(p, r.temas))).catch(() => {}), []);
   useEffect(() => {
     carregarTemas();
@@ -554,34 +554,33 @@ export default function App() {
 
   useAvisosDoChat();
 
-  // depois de trocar a bancada: tudo da bancada anterior sai de cena
-  const aposTrocarBancada = useCallback(async () => {
+  // depois de trocar o workspace: tudo do workspace anterior sai de cena
+  const aposTrocarWorkspace = useCallback(async () => {
     religarChat();
     setConfig(null);
     setWs(null);
     setEsquema(null);
     setVisoes(null);
-    const [, b] = await Promise.all([aoMudarEsquema(), carregarBancadas()]);
-    // se a ativa não mudou, o efeito de `bancadaAtual` não dispara: sem isto `ws` ficaria
+    const [, b] = await Promise.all([aoMudarEsquema(), carregarWorkspaces()]);
+    // se a ativa não mudou, o efeito de `workspaceAtual` não dispara: sem isto `ws` ficaria
     // em null e a janela inteira renderizaria vazia
     const caminho = b?.ativa?.caminho;
     if (caminho && !wsRef.current) carregarESincronizarWs(caminho);
-  }, [aoMudarEsquema, carregarBancadas, carregarESincronizarWs]);
+  }, [aoMudarEsquema, carregarWorkspaces, carregarESincronizarWs]);
 
-  const ultimaTrocaLocalRef = useRef<{ caminho: string; em: number } | null>(null);
-  const trocarBancadaJa = async (caminho: string) => {
+  const trocarWorkspaceJa = async (caminho: string) => {
     try {
-      // janela de outra bancada: troca só esta janela (a principal e a ativa ficam como estão)
-      if (BANCADA_DA_JANELA) {
-        location.search = `?bancada=${encodeURIComponent(codificarBancada(caminho))}`;
+      // janela de outro workspace: troca só esta janela (a principal e a ativa ficam como estão)
+      if (WORKSPACE_DA_JANELA) {
+        location.search = `?workspace=${encodeURIComponent(codificarWorkspace(caminho))}`;
         return;
       }
-      // o servidor também avisa a tela ({"acao":"bancada"}); marca a troca local para o aviso não repetir o trabalho
-      ultimaTrocaLocalRef.current = { caminho, em: Date.now() };
-      await api.ativarBancada(caminho);
-      ultimaTrocaLocalRef.current = { caminho, em: Date.now() };
-      await aposTrocarBancada();
-      ultimaTrocaLocalRef.current = { caminho, em: Date.now() };
+      // o servidor também avisa a tela ({"acao":"workspace_ativo"}); marca a troca local para o aviso não repetir o trabalho
+      marcarTrocaLocal(caminho);
+      await api.ativarWorkspace(caminho);
+      marcarTrocaLocal(caminho);
+      await aposTrocarWorkspace();
+      marcarTrocaLocal(caminho);
     } catch (e) {
       falhou(e);
     }
@@ -605,11 +604,11 @@ export default function App() {
         item_uuid: info.item_uuid ?? null,
         conversa_uuid: info.conversa_uuid ?? null,
       });
-      const atual = bancadasRef.current?.ativa?.caminho;
-      const precisaTrocar = Boolean(res.bancada_caminho && (!atual || !mesmaBancada(atual, res.bancada_caminho)));
+      const atual = workspacesRef.current?.ativa?.caminho;
+      const precisaTrocar = Boolean(res.bancada_caminho && (!atual || !mesmoWorkspace(atual, res.bancada_caminho)));
       if (precisaTrocar) {
         handoffPendenteRef.current = { item_id: res.item_id, conversa_id: res.conversa_id };
-        await trocarBancadaJa(res.bancada_caminho);
+        await trocarWorkspaceJa(res.bancada_caminho);
         return;
       }
       if (res.conversa_id != null) {
@@ -617,7 +616,7 @@ export default function App() {
       } else if (res.item_id != null) {
         mostrar({ v: "item", id: res.item_id });
       } else {
-        avisar(`Bancada “${res.bancada_nome}” já está aberta.`);
+        avisar(`Workspace “${res.bancada_nome}” já está aberto.`);
       }
     } catch (e) {
       falhou(e);
@@ -634,7 +633,7 @@ export default function App() {
   }, [abrirHandoffRecebido]);
   // toda troca pergunta antes, seja o Paulo clicando, seja o agente pedindo
   const [pedidoTroca, setPedidoTroca] = useState<{ caminho: string; nome: string; doAgente: boolean } | null>(null);
-  // cold storage: arquivar à mão o workspace de um documento aposenta a pasta dele (ver Aposentar.tsx); o arquivar
+  // cold storage: arquivar à mão a bancada de um documento aposenta a pasta dele (ver Aposentar.tsx); o arquivar
   // sozinho dos parados só tira da lista (não tem ninguém para responder a checagem dos arquivos grandes)
   const [aposentando, setAposentando] = useState<string | null>(null);
   const arquivarWs = (k: string) => {
@@ -704,8 +703,8 @@ export default function App() {
     }
     arquivadosAntes.current = agora;
   }, [ws?.info, solicitarRestaurarPasta]); // eslint-disable-line react-hooks/exhaustive-deps
-  const trocarBancada = (caminho: string) => {
-    const b = bancadas?.bancadas.find((x) => mesmaBancada(x.caminho, caminho));
+  const trocarWorkspace = (caminho: string) => {
+    const b = workspaces?.workspaces.find((x) => mesmoWorkspace(x.caminho, caminho));
     setPedidoTroca({ caminho, nome: b?.nome ?? caminho, doAgente: false });
   };
 
@@ -749,12 +748,12 @@ export default function App() {
   const recarregarTudo = () => {
     window.clearTimeout(tRecarga.current);
     tRecarga.current = window.setTimeout(() => {
-      // temas (arquivos em disco) e bancadas têm o seu fluxo: o "focus" falso acordava tudo, 1×/s durante o streaming.
-      // Quem lê dados da bancada ouve `atelier:dados`.
-      const seq = bancadaSeqRef.current;
-      api.workspaces()
+      // temas (arquivos em disco) e workspaces têm o seu fluxo: o "focus" falso acordava tudo, 1×/s durante o streaming.
+      // Quem lê dados do workspace ouve `atelier:dados`.
+      const seq = workspaceSeqRef.current;
+      api.bancadas()
         .then((remotos) => {
-          if (bancadaSeqRef.current !== seq) return;
+          if (workspaceSeqRef.current !== seq) return;
           const podePodar = backfillWsOkSeqRef.current === seq;
           setWs((w) => {
             if (!w) return w;
@@ -769,8 +768,8 @@ export default function App() {
       aoMudarEsquema().finally(() => window.dispatchEvent(new Event("atelier:dados")));
     }, 300);
   };
-  // uma aba devolvida por uma janela destacada: volta para o workspace e o painel de onde saiu (e para perto da aba
-  // que estava depois dela); o workspace dela fica à vista. Workspace que não existe mais: no que está à vista.
+  // uma aba devolvida por uma janela destacada: volta para a bancada e o painel de onde saiu (e para perto da aba
+  // que estava depois dela); a bancada dela fica à vista. Bancada que não existe mais: no que está à vista.
   const receberDevolvida = (d: Devolvida) => {
     const lugar = d.de;
     const k = lugar?.ws && wsRef.current?.estados[lugar.ws] ? lugar.ws : undefined;
@@ -780,8 +779,8 @@ export default function App() {
 
   // pedidos para a tela, vindos do MCP (o agente) e do Comando: a lista está em core/src/api.rs (ACOES_TELA)
   const pedidoDaTela = (d: PedidoTela) => {
-    // pedido de um agente que roda num terminal do atelier: vale no workspace desse terminal (o Paulo continua no
-    // que está vendo); sem sessão (ou terminal não achado), no workspace à vista
+    // pedido de um agente que roda num terminal do atelier: vale na bancada desse terminal (o Paulo continua no
+    // que está vendo); sem sessão (ou terminal não achado), na bancada à vista
     const w0 = wsRef.current;
     const doAgente = d.sessao != null && w0 ? Object.keys(w0.estados).find((k) => W.sessoesDe(w0.estados[k]).some((t) => t.sessao === d.sessao)) : undefined;
     const setPainel = doAgente ? mudarDe(doAgente) : setPainelAtivo;
@@ -793,7 +792,7 @@ export default function App() {
     switch (d.acao) {
       case "abrir": {
         if (!d.rota) return;
-        // já aberto (a mesma coisa numa janela do workspace): traz para a frente e recarrega, em vez de abrir outra
+        // já aberto (a mesma coisa numa janela da bancada): traz para a frente e recarrega, em vez de abrir outra
         const ja = !d.ao_lado ? P.janelaCom((doAgente ? w0?.estados[doAgente] : null) ?? painel, d.rota) : null;
         if (ja) {
           setPainel((s) => P.ativar(s, ja.mi, ja.j.id));
@@ -803,10 +802,10 @@ export default function App() {
         else setPainel((s) => (d.ao_lado ? P.abrirNova(s, d.rota!) : P.navegar(s, d.rota!)));
         return;
       }
-      case "workspace":
+      case "bancada":
         abrirWs(d.item ? W.chaveItem(d.item.id) : W.GERAL, d.item ? { titulo: d.item.titulo || "Sem título" } : undefined);
         return;
-      case "fechar_workspace":
+      case "fechar_bancada":
         setWs((w) => {
           if (!w) return w;
           const k = d.item ? W.chaveItem(d.item.id) : w.ativo;
@@ -823,7 +822,7 @@ export default function App() {
         });
         return;
       case "visao_geral": setVerWs(true); return;
-      case "renomear_workspace":
+      case "renomear_bancada":
         renomearWs(d.item ? W.chaveItem(d.item.id) : W.GERAL, d.nome ?? "");
         return;
       // com um painel só, dividir cria outro à direita; com os outros escondidos (Ctrl+\\), mostra de novo
@@ -850,7 +849,7 @@ export default function App() {
         return;
       }
       case "terminal":
-        // pedido de um agente: o terminal novo nasce no workspace dele (na pasta do terminal dele, se não disser)
+        // pedido de um agente: o terminal novo nasce na bancada dele (na pasta do terminal dele, se não disser)
         if (doAgente && w0) {
           const dele = W.sessoesDe(w0.estados[doAgente]).find((t) => t.sessao === d.sessao);
           rotaTerminal(d.cwd ?? dele?.cwd ?? undefined, d.programa ?? undefined, d.titulo ?? undefined, d.shell ?? undefined)
@@ -874,11 +873,12 @@ export default function App() {
         return;
       case "configuracoes": setConfig((d.secao as SecaoConfig) ?? "aparencia"); return;
       case "busca": window.dispatchEvent(new CustomEvent("atelier:busca", { detail: d.texto ?? "" })); return;
-      case "bancada": return;
-      // o agente pediu para trocar de bancada: pergunta
-      case "pedir_bancada": if (d.caminho) setPedidoTroca({ caminho: d.caminho, nome: d.nome ?? d.caminho, doAgente: true }); return;
+      case "workspace_ativo": return;
+      // o agente pediu para trocar de workspace: pergunta
+      case "pedir_bancada": // nome da v0.7.x: o núcleo já converte, mas aceitar não custa
+      case "pedir_workspace": if (d.caminho) setPedidoTroca({ caminho: d.caminho, nome: d.nome ?? d.caminho, doAgente: true }); return;
       case "recarregar": window.dispatchEvent(new Event("focus")); return;
-      // outro processo (o agente, pelo MCP) gravou no banco: esquema, visões, bancadas e o que está à vista
+      // outro processo (o agente, pelo MCP) gravou no banco: esquema, visões, workspaces e o que está à vista
       case "mudou": recarregarTudo(); return;
       case "filtrar": window.dispatchEvent(new CustomEvent("atelier:filtrar", { detail: { texto: d.texto ?? "" } })); return;
       case "destacar": if (d.codigo) destacar(d.codigo); return;
@@ -888,11 +888,11 @@ export default function App() {
         window.dispatchEvent(new CustomEvent("atelier:cofre", { detail: d }));
         return;
       case "conversa_fechada": window.dispatchEvent(new CustomEvent("atelier:conversa-fechada", { detail: d })); return;
-      // rede pessoal: repassa para ConfigRede, Conversa e IndicadorRede, recarrega bancadas e avisa conflito/atenção/handoff
+      // rede pessoal: repassa para ConfigRede, Conversa e IndicadorRede, recarrega workspaces e avisa conflito/atenção/handoff
       case "rede":
         window.dispatchEvent(new CustomEvent("atelier:rede", { detail: d }));
         if (d.evento === "bancadas_mudaram" || d.evento === "estado_mudou") {
-          carregarBancadas();
+          carregarWorkspaces();
         }
         if (d.evento === "handoff" && d.bancada_id) {
           const infoHandoff = {
@@ -943,22 +943,22 @@ export default function App() {
           });
         }
         return;
-      // o hook de um agente avisou: acende o workspace e, se terminou ou espera você, avisa
+      // o hook de um agente avisou: acende a bancada e, se terminou ou espera você, avisa
       case "agente": {
         if (d.sessao == null || !d.estado) return;
         marcarAgente(d.sessao, d.estado as EstadoAgente);
         // o mesmo aviso repetido (sem ninguém ter ido ver) não vira outro toast
         if (d.estado === "trabalhando" || !deveAvisar(d.sessao, d.estado as EstadoAgente)) return;
         const w = wsRef.current;
-        const k = w ? W.workspaceDaSessao(w, d.sessao) : undefined;
-        // o agente que você está olhando agora (app em foco, workspace dele aberto, terminal dele à vista) não vira
+        const k = w ? W.bancadaDaSessao(w, d.sessao) : undefined;
+        // o agente que você está olhando agora (app em foco, bancada dele aberta, terminal dele à vista) não vira
         // toast: vai só para o sininho, e a carinha muda de cor
         const aVista = agenteAVista(d.sessao);
         // olhando para ele: já foi atendido (não entra na fila da barra de status)
         if (aVista) atender([d.sessao]);
         // a conversa avisa o sininho por conta própria (com o texto do que aconteceu)
         if (d.sessao < 0) return;
-        // quem manda é o workspace (o nome dele em destaque); clicar vai até o agente
+        // quem manda é a bancada (o nome dele em destaque); clicar vai até o agente
         notificar({
           msg: d.estado === "esperando" ? "um agente está esperando você." : "um agente terminou.",
           nivel: d.estado === "esperando" ? "aviso" : "info", assunto: "agente",
@@ -976,42 +976,42 @@ export default function App() {
   }, []);
   const pedidoRef = useRef(pedidoDaTela);
   pedidoRef.current = pedidoDaTela;
-  // os pedidos vão em fila: o que vem logo depois de uma troca de bancada espera ela terminar (o agente costuma
+  // os pedidos vão em fila: o que vem logo depois de uma troca de workspace espera ela terminar (o agente costuma
   // trocar e já mandar abrir alguma coisa)
   const fila = useRef(Promise.resolve());
   const mudouPendenteRef = useRef(false);
   const enfileirar = (d: PedidoTela) => {
-    if (d.bancada) {
-      const minha = BANCADA_DA_JANELA ? decodificarBancada(BANCADA_DA_JANELA) : bancadasRef.current?.ativa?.caminho;
-      if (minha && !mesmaBancada(minha, d.bancada)) return;
+    const alvo = d.bancada ?? d.workspace;
+    if (alvo) {
+      const minha = WORKSPACE_DA_JANELA ? decodificarWorkspace(WORKSPACE_DA_JANELA) : workspacesRef.current?.ativa?.caminho;
+      if (minha && !mesmoWorkspace(minha, alvo)) return;
     }
-    if (d.acao === "bancada" && BANCADA_DA_JANELA) return;
-    // rajada de "mudou" (sync aplicando lotes): um só pendente basta, senão o "bancada" fica atrás de dezenas de recargas
+    if (d.acao === "workspace_ativo" && WORKSPACE_DA_JANELA) return;
+    // rajada de "mudou" (sync aplicando lotes): um só pendente basta, senão o "workspace_ativo" fica atrás de dezenas de recargas
     if (d.acao === "mudou") {
       if (mudouPendenteRef.current) return;
       mudouPendenteRef.current = true;
     }
     fila.current = fila.current.then(async () => {
       if (d.acao === "mudou") mudouPendenteRef.current = false;
-      if (d.acao === "bancada") {
-        // troca iniciada por esta janela (trocarBancadaJa) já roda aposTrocarBancada: não duplica
-        const ult = ultimaTrocaLocalRef.current;
-        if (ult && Date.now() - ult.em < 1500 && (!d.caminho || mesmaBancada(d.caminho, ult.caminho))) return;
-        await aposTrocarBancadaRef.current();
+      if (d.acao === "workspace_ativo") {
+        // troca iniciada por esta janela (trocarWorkspaceJa) já roda aposTrocarWorkspace: não duplica
+        if (eraTrocaLocal(d.caminho)) return;
+        await aposTrocarWorkspaceRef.current();
         await new Promise((r) => window.setTimeout(r, 300));
       } else pedidoRef.current(d);
     }).catch(() => {});
   };
-  const bancadasRef = useRef(bancadas);
-  bancadasRef.current = bancadas;
-  const aposTrocarBancadaRef = useRef(aposTrocarBancada);
-  aposTrocarBancadaRef.current = aposTrocarBancada;
+  const workspacesRef = useRef(workspaces);
+  workspacesRef.current = workspaces;
+  const aposTrocarWorkspaceRef = useRef(aposTrocarWorkspace);
+  aposTrocarWorkspaceRef.current = aposTrocarWorkspace;
   useEffect(() => {
     let ws: WebSocket | null = null;
     let parar = false;
     let espera = 0;
     const ligar = () => {
-      ws = new WebSocket(BASE.replace(/^http/, "ws") + "/tela/eventos" + (bancadaNaQuery() ? `?${bancadaNaQuery()}` : ""));
+      ws = new WebSocket(BASE.replace(/^http/, "ws") + "/tela/eventos" + (workspaceNaQuery() ? `?${workspaceNaQuery()}` : ""));
       ws.onmessage = (m) => enfileirar(JSON.parse(String(m.data)) as PedidoTela);
       ws.onopen = () => { espera = 0; };
       ws.onclose = () => { if (!parar) window.setTimeout(ligar, Math.min(10000, (espera = espera * 2 || 500))); };
@@ -1046,12 +1046,12 @@ export default function App() {
         api.visoes().then((vs) => {
           const v = vs.find((x) => x.nome.toLowerCase() === valor.toLowerCase());
           if (v) abrirAoLado({ v: "visao", id: v.id });
-          else avisar(`A visão “${valor}” não existe nesta bancada.`);
+          else avisar(`A visão “${valor}” não existe neste workspace.`);
         }).catch(falhou);
-      } else if (tipo === "bancada") {
-        const b = bancadasRef.current?.bancadas.find((x) => x.nome.toLowerCase() === valor.toLowerCase());
-        if (b) abrirJanelaDaBancada(b.caminho, b.nome);
-        else avisar(`A bancada “${valor}” não existe.`);
+      } else if (tipo === "workspace") {
+        const b = workspacesRef.current?.workspaces.find((x) => x.nome.toLowerCase() === valor.toLowerCase());
+        if (b) abrirJanelaDoWorkspace(b.caminho, b.nome);
+        else avisar(`O workspace “${valor}” não existe.`);
       } else if (tipo === "conversa" && Number(valor)) mostrar({ v: "conversa", id: Number(valor) });
     };
     // no navegador de teste (sem o núcleo), o link colado na busca abre aqui mesmo
@@ -1072,7 +1072,7 @@ export default function App() {
         });
         solta = () => { largarLink(); largarDevolver(); };
         void listen;
-        if (!BANCADA_DA_JANELA) {
+        if (!WORKSPACE_DA_JANELA) {
           const { invoke } = await import("@tauri-apps/api/core");
           const inicial = await invoke<string | null>("link_inicial");
           if (inicial) await invoke("seguir_link", { url: inicial });
@@ -1085,7 +1085,7 @@ export default function App() {
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // o que está na tela, em texto: vai para a API (o agente consulta com tela → estado) e para o Comando
-  const descricaoTela = useMemo(() => (ws ? descreverTela(ws, bancadas, visoes, zoom) : ""), [ws, bancadas, visoes, zoom]);
+  const descricaoTela = useMemo(() => (ws ? descreverTela(ws, workspaces, visoes, zoom) : ""), [ws, workspaces, visoes, zoom]);
   useEffect(() => {
     if (!descricaoTela) return;
     const t = window.setTimeout(() => api.estadoDaTela(descricaoTela).catch(() => {}), 400);
@@ -1213,9 +1213,9 @@ export default function App() {
   }
   if (!esquema || !visoes || !ws || !ctx) return null;
 
-  // a trilha da barra de título: bancada › tipo (do item) › o que está aberto na janela com o foco
+  // a trilha da barra de título: workspace › tipo (do item) › o que está aberto na janela com o foco
   const visaoDoTipo = (tid: number) => visoes.find((v) => v.filtro?.tipos?.length === 1 && v.filtro.tipos[0] === tid);
-  const trilha: { rotulo: string; rota?: Rota }[] = [{ rotulo: bancadas?.ativa?.nome ?? "atelier", rota: { v: "inicio" } }];
+  const trilha: { rotulo: string; rota?: Rota }[] = [{ rotulo: workspaces?.ativa?.nome ?? "atelier", rota: { v: "inicio" } }];
   const tipoDoItem = rota.v === "item" ? esquema.tipos.find((t) => t.id === ativa?.tipo_id) : undefined;
   if (tipoDoItem) {
     const vt = visaoDoTipo(tipoDoItem.id);
@@ -1249,8 +1249,8 @@ export default function App() {
         nav={nav}
         zoom={zoom}
         mudarZoom={(z) => mudarPrefs({ zoom: z })}
-        workspace={
-          <SeletorWorkspace
+        bancada={
+          <SeletorBancada
             ws={ws}
             trocar={abrirWs}
             fechar={(k) => setWs((w) => {
@@ -1294,18 +1294,18 @@ export default function App() {
           esquema={esquema}
           rota={rota}
           ir={ir}
-          bancadas={bancadas}
+          workspaces={workspaces}
           abrirConfig={(secao) => setConfig(secao ?? "aparencia")}
-          trocarBancada={trocarBancada}
+          trocarWorkspace={trocarWorkspace}
           aoMudarVisoes={carregarVisoes}
           largura={largura}
           setLargura={setLargura}
         />
         <main className="principal" ref={palco}>
-          {/* os workspaces abertos ficam montados por trás: trocar não mata terminal nem agente */}
+          {/* as bancadas abertas ficam montadas por trás: trocar não mata terminal nem agente */}
           {ws.abertos.filter((k) => ws.estados[k]).map((k) => (
-            <div key={k} data-ws={k} className="workspace" style={{ display: k === ws.ativo ? undefined : "none" }}>
-              <PainelTrabalho estado={ws.estados[k]} mudar={mudarEstavel(k)} ctx={ctx} ativo={k === ws.ativo} workspace={k} />
+            <div key={k} data-ws={k} className="bancada" style={{ display: k === ws.ativo ? undefined : "none" }}>
+              <PainelTrabalho estado={ws.estados[k]} mudar={mudarEstavel(k)} ctx={ctx} ativo={k === ws.ativo} bancada={k} />
             </div>
           ))}
         </main>
@@ -1321,13 +1321,13 @@ export default function App() {
             esquema={esquema}
             irTipo={(id) => { setConfig(null); ir({ v: "tipo", id }); }}
             aoMudarEsquema={aoMudarEsquema}
-            aoFechar={() => { setConfig(null); carregarBancadas(); }}
-            aoTrocarBancada={aposTrocarBancada}
+            aoFechar={() => { setConfig(null); carregarWorkspaces(); }}
+            aoTrocarWorkspace={aposTrocarWorkspace}
             prefs={prefs}
             mudarPrefs={mudarPrefs}
             configCaminho={configCaminho}
             recarregarConfig={recarregarConfig}
-            bancada={bancadas?.ativa ?? null}
+            workspace={workspaces?.ativa ?? null}
             recuperacaoPendente={recuperacaoPendente}
             setRecuperacaoPendente={setRecuperacaoPendente}
           />
@@ -1343,7 +1343,7 @@ export default function App() {
       <ConversasFechadas />
       {verAtalhos && <Atalhos aoFechar={() => setVerAtalhos(false)} />}
       {verWs && (
-        <VisaoGeralWorkspaces
+        <VisaoGeralBancadas
           ws={ws}
           aoEscolher={(k) => { abrirWs(k); setVerWs(false); }}
           aoFechar={() => setVerWs(false)}
@@ -1373,7 +1373,7 @@ export default function App() {
       <PedidoDoAgente />
       {esquema && <JanelaSegredo esquema={esquema} wsItem={ws ? W.itemDa(ws.ativo) : null} />}
       {aposentando && (
-        <AposentarWorkspace
+        <AposentarBancada
           id={W.itemDa(aposentando)!}
           titulo={ws?.info[aposentando]?.titulo ?? aposentando}
           aoArquivar={() => { const k = aposentando; arquivarAgora(k); }}
@@ -1382,10 +1382,10 @@ export default function App() {
       )}
       {pedidoTroca && (
         <div className="modal-fundo" onMouseDown={(e) => e.target === e.currentTarget && setPedidoTroca(null)}>
-          <div className="modal confirmar-bancada">
-            <h3>{pedidoTroca.doAgente ? "O agente quer trocar de bancada" : "Trocar de bancada"}</h3>
+          <div className="modal confirmar-workspace">
+            <h3>{pedidoTroca.doAgente ? "O agente quer trocar de workspace" : "Trocar de workspace"}</h3>
             <p>
-              Trocar esta janela para a bancada <strong>{pedidoTroca.nome}</strong>?
+              Trocar esta janela para o workspace <strong>{pedidoTroca.nome}</strong>?
               {ws && ws.abertos.some((k) => ws.estados[k] && W.sessoesDe(ws.estados[k]).length > 0)
                 ? " Os terminais e agentes abertos nesta janela vão fechar."
                 : ""}
@@ -1393,8 +1393,8 @@ export default function App() {
             <p className="dica">Para trabalhar nas duas ao mesmo tempo, abra a outra numa janela nova.</p>
             <div className="ca-acoes">
               <button className="btn" onClick={() => setPedidoTroca(null)}>Cancelar</button>
-              <button className="btn" onClick={() => { const p = pedidoTroca; setPedidoTroca(null); abrirJanelaDaBancada(p.caminho, p.nome); }}>Abrir em nova janela</button>
-              <button className="btn primario" autoFocus onClick={() => { const p = pedidoTroca; setPedidoTroca(null); trocarBancadaJa(p.caminho); }}>Trocar</button>
+              <button className="btn" onClick={() => { const p = pedidoTroca; setPedidoTroca(null); abrirJanelaDoWorkspace(p.caminho, p.nome); }}>Abrir em nova janela</button>
+              <button className="btn primario" autoFocus onClick={() => { const p = pedidoTroca; setPedidoTroca(null); trocarWorkspaceJa(p.caminho); }}>Trocar</button>
             </div>
           </div>
         </div>

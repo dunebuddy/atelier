@@ -153,7 +153,7 @@ fn montar_rede_com(lib: Arc<IdentidadeLibrarian>) -> Rede {
         vec![
             criar_envelope_chave("rede", 1, TipoChave::Rede, dest, k_rede.as_bytes()).unwrap(),
             criar_envelope_chave("catalogo_dono", 1, TipoChave::Catalogo, dest, k_catalogo.as_bytes()).unwrap(),
-            criar_envelope_chave(&format!("bancada:{bancada_id}"), 1, TipoChave::Bancada, dest, k_bancada.as_bytes())
+            criar_envelope_chave(&format!("bancada:{bancada_id}"), 1, TipoChave::Workspace, dest, k_bancada.as_bytes())
                 .unwrap(),
             criar_envelope_chave(&format!("cofre:{bancada_id}"), 1, TipoChave::CofreSync, dest, k_cofre.as_bytes())
                 .unwrap(),

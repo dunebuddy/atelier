@@ -138,8 +138,8 @@ function Servidor({ agente, s, aoEntrar, noTerminal }: {
     <div className="agente">
       <div className="mcp-linha">
         <div className="agente-info">
-          <div className="bancada-nome">{s.nome} <span className={`tag cor-${estado.cor}`}>{estado.texto}</span></div>
-          <div className="bancada-caminho">
+          <div className="workspace-nome">{s.nome} <span className={`tag cor-${estado.cor}`}>{estado.texto}</span></div>
+          <div className="workspace-caminho">
             {s.dominio ?? "programa neste computador"}
             {s.desde && ` · conectado até ${s.desde.split("-").reverse().slice(0, 2).join("/")}`}
           </div>

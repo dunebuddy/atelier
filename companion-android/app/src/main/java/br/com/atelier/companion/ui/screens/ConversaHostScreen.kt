@@ -26,7 +26,7 @@ fun ConversaHostScreen(sessao: Sessao, estado: EstadoConexao) {
     val pendencias by repo.pendencias.collectAsState()
     val carregando by repo.carregandoConversas.collectAsState()
     var id by rememberSaveable { mutableStateOf<String?>(conversas.firstOrNull()?.id) }
-    // Lista vazia (ainda carregando ou bancada sem conversa) ou `id` que sumiu: nunca lança.
+    // Lista vazia (ainda carregando ou workspace sem conversa) ou `id` que sumiu: nunca lança.
     val conversa = escolherConversa(conversas, id)
     LaunchedEffect(conversas, conversa?.id) {
         if (conversa != null && id != conversa.id) id = conversa.id
@@ -164,10 +164,10 @@ private fun SemConversa(carregando: Boolean, atualizar: () -> Unit) {
         if (carregando) {
             CircularProgressIndicator(Modifier.testTag("conversa_carregando"))
             Spacer(Modifier.height(16.dp))
-            Text("Carregando as conversas da bancada…", color = cores.textSecondary)
+            Text("Carregando as conversas do workspace…", color = cores.textSecondary)
         } else {
             Text(
-                "Nenhuma conversa nesta bancada ainda",
+                "Nenhuma conversa neste workspace ainda",
                 style = tipos.titleMedium,
                 textAlign = TextAlign.Center,
             )

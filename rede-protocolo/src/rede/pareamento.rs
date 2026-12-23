@@ -192,7 +192,7 @@ struct EstadoJanela {
     token_qr: [u8; 32],
     token_qr_consumido: bool,
     papel_autorizado: PapelDispositivo,
-    bancadas_autorizadas: Vec<String>,
+    workspaces_autorizados: Vec<String>,
 }
 
 impl Default for EstadoJanela {
@@ -206,7 +206,7 @@ impl Default for EstadoJanela {
             token_qr: [0u8; 32],
             token_qr_consumido: false,
             papel_autorizado: PapelDispositivo::Par,
-            bancadas_autorizadas: Vec::new(),
+            workspaces_autorizados: Vec::new(),
         }
     }
 }
@@ -219,7 +219,7 @@ impl EstadoJanela {
         self.codigo_normalizado.clear();
         self.token_qr.zeroize();
         self.token_qr_consumido = true;
-        self.bancadas_autorizadas.clear();
+        self.workspaces_autorizados.clear();
     }
 
     fn verificar_vigencia(&mut self) -> bool {
@@ -294,7 +294,7 @@ impl JanelaPareamento {
         cert_fingerprint_sha256: [u8; 32],
         enderecos: Vec<String>,
         papel_autorizado: PapelDispositivo,
-        bancadas_autorizadas: Vec<String>,
+        workspaces_autorizados: Vec<String>,
     ) -> ResRede<DadosJanelaPareamento> {
         let codigo_formatado = gerar_codigo_curto()?;
         let codigo_norm = normalizar_codigo_curto(&codigo_formatado)?;
@@ -322,7 +322,7 @@ impl JanelaPareamento {
         guarda.token_qr = token;
         guarda.token_qr_consumido = false;
         guarda.papel_autorizado = papel_autorizado;
-        guarda.bancadas_autorizadas = bancadas_autorizadas;
+        guarda.workspaces_autorizados = workspaces_autorizados;
 
         token.zeroize();
 
@@ -359,10 +359,10 @@ impl JanelaPareamento {
     }
 
     /// Retorna a lista de `bancada_id`s autorizadas na janela atual (relevante para `Companion`).
-    pub fn bancadas_autorizadas(&self) -> Vec<String> {
+    pub fn workspaces_autorizados(&self) -> Vec<String> {
         let mut guarda = self.estado.lock().unwrap_or_else(|e| e.into_inner());
         if guarda.verificar_vigencia() {
-            guarda.bancadas_autorizadas.clone()
+            guarda.workspaces_autorizados.clone()
         } else {
             Vec::new()
         }

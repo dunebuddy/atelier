@@ -388,7 +388,7 @@ impl Drop for LimparVigia {
 
 /// Inicia (idempotente) o vigia Tokio desacoplado do `Ator` para `(bancada, conversa_id, espera_id)`.
 pub(super) fn iniciar_vigia(
-    bancada: &str,
+    workspace: &str,
     conversa_id: i64,
     espera_id: u64,
     _o_que: String,
@@ -396,7 +396,7 @@ pub(super) fn iniciar_vigia(
     alvo: AlvoVigia,
 ) {
     let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
-    let k: ChaveVigia = (chave(bancada), conversa_id, espera_id);
+    let k: ChaveVigia = (chave(workspace), conversa_id, espera_id);
     let mut mapa = VIGIAS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existente) = mapa.get(&k) {
         if !existente.handle.is_finished() {
@@ -405,26 +405,26 @@ pub(super) fn iniciar_vigia(
         mapa.remove(&k);
     }
     let token = VIGIA_SEQ.fetch_add(1, Ordering::Relaxed);
-    let bancada_str = bancada.to_string();
+    let workspace_str = workspace.to_string();
     let k_task = k.clone();
     let jh = rt.spawn(async move {
         let _guard = LimparVigia { chave: k_task, token };
-        vigiar_alvo(bancada_str, conversa_id, espera_id, alvo).await;
+        vigiar_alvo(workspace_str, conversa_id, espera_id, alvo).await;
     });
     mapa.insert(k, VigiaAtivo { token, handle: jh.abort_handle() });
 }
 
 /// Cancela o vigia de uma espera específica.
-pub(super) fn cancelar_vigia(bancada: &str, conversa_id: i64, espera_id: u64) {
-    let k: ChaveVigia = (chave(bancada), conversa_id, espera_id);
+pub(super) fn cancelar_vigia(workspace: &str, conversa_id: i64, espera_id: u64) {
+    let k: ChaveVigia = (chave(workspace), conversa_id, espera_id);
     if let Some(v) = VIGIAS.lock().unwrap_or_else(|e| e.into_inner()).remove(&k) {
         v.handle.abort();
     }
 }
 
 /// Cancela todos os vigias abertos de uma conversa (ao apagar a conversa, etc.).
-pub(super) fn cancelar_vigias_da_conversa(bancada: &str, conversa_id: i64) {
-    let b = chave(bancada);
+pub(super) fn cancelar_vigias_da_conversa(workspace: &str, conversa_id: i64) {
+    let b = chave(workspace);
     let mut mapa = VIGIAS.lock().unwrap_or_else(|e| e.into_inner());
     let chaves: Vec<ChaveVigia> = mapa
         .keys()
@@ -439,8 +439,8 @@ pub(super) fn cancelar_vigias_da_conversa(bancada: &str, conversa_id: i64) {
 }
 
 /// Cancela todos os vigias abertos de uma árvore de conversas (ao ceder o Bastão).
-pub(super) fn cancelar_vigias_da_arvore(bancada: &str, arvore_ids: &[i64]) {
-    let b = chave(bancada);
+pub(super) fn cancelar_vigias_da_arvore(workspace: &str, arvore_ids: &[i64]) {
+    let b = chave(workspace);
     let mut mapa = VIGIAS.lock().unwrap_or_else(|e| e.into_inner());
     let chaves: Vec<ChaveVigia> = mapa
         .keys()
@@ -488,15 +488,15 @@ async fn rodar_gh(args: &[&str], timeout_segs: u64) -> Result<String, ErroGh> {
 }
 
 /// Verifica se a espera ainda está aberta na conversa (na memória se viva, ou no SQLite caso contrário).
-pub(super) async fn espera_ainda_aberta(bancada: &str, conversa_id: i64, espera_id: u64) -> bool {
-    let banc = bancada.to_string();
+pub(super) async fn espera_ainda_aberta(workspace: &str, conversa_id: i64, espera_id: u64) -> bool {
+    let banc = workspace.to_string();
     // Sem o bastão deste dispositivo o vigia encerra: não grava fora dele.
     let local_dev = tokio::task::spawn_blocking(move || {
         conexao(&banc).ok().and_then(|c| db::contexto_sync(&c).ok()).map(|(d, _)| d.device_id).unwrap_or_default()
     })
     .await
     .unwrap_or_default();
-    if let Some(viva) = viva_se_houver(bancada, conversa_id) {
+    if let Some(viva) = viva_se_houver(workspace, conversa_id) {
         let q = viva.quadro.lock().unwrap_or_else(|e| e.into_inner());
         return banco::eh_mandatario_local(&q.linha, &local_dev)
             && q.linha.estado["esperas"]
@@ -504,7 +504,7 @@ pub(super) async fn espera_ainda_aberta(bancada: &str, conversa_id: i64, espera_
                 .and_then(|l| l.iter().find(|e| e["id"] == espera_id))
                 .is_some_and(|e| e["fim"].is_null());
     }
-    let banc = bancada.to_string();
+    let banc = workspace.to_string();
     tokio::task::spawn_blocking(move || {
         let Ok(conn) = conexao(&banc) else { return false };
         let Ok(linha) = banco::ler(&conn, conversa_id) else { return false };
@@ -520,14 +520,14 @@ pub(super) async fn espera_ainda_aberta(bancada: &str, conversa_id: i64, espera_
 
 /// Propaga atualização de progresso ao `Ator` vivo ou persiste diretamente no banco se o `Ator` saiu da memória.
 async fn publicar_atualizacao(
-    bancada: &str,
+    workspace: &str,
     conversa_id: i64,
     espera_id: u64,
     vigiado: Option<bool>,
     status_externo: Option<String>,
     detalhe: Option<String>,
 ) {
-    if let Some(viva) = viva_se_houver(bancada, conversa_id) {
+    if let Some(viva) = viva_se_houver(workspace, conversa_id) {
         let _ = viva.cmd.send(Cmd::EsperaAtualizada {
             id: espera_id,
             vigiado,
@@ -536,7 +536,7 @@ async fn publicar_atualizacao(
         });
         return;
     }
-    let banc = bancada.to_string();
+    let banc = workspace.to_string();
     let _ = tokio::task::spawn_blocking(move || {
         let Ok(conn) = conexao(&banc) else { return };
         let Ok(mut linha) = banco::ler(&conn, conversa_id) else { return };
@@ -555,7 +555,7 @@ async fn publicar_atualizacao(
     .await;
 }
 
-async fn vigiar_alvo(bancada: String, conversa_id: i64, espera_id: u64, alvo: AlvoVigia) {
+async fn vigiar_alvo(workspace: String, conversa_id: i64, espera_id: u64, alvo: AlvoVigia) {
     let AlvoVigia::GitHubActionsRun { owner, repo, run_id } = alvo;
     let rota_run = format!("repos/{owner}/{repo}/actions/runs/{run_id}");
     let rota_jobs = format!("repos/{owner}/{repo}/actions/runs/{run_id}/jobs?per_page=30");
@@ -568,7 +568,7 @@ async fn vigiar_alvo(bancada: String, conversa_id: i64, espera_id: u64, alvo: Al
     let mut ultimo_estado: Option<(String, String)> = None;
 
     loop {
-        if !espera_ainda_aberta(&bancada, conversa_id, espera_id).await {
+        if !espera_ainda_aberta(&workspace, conversa_id, espera_id).await {
             return;
         }
 
@@ -581,7 +581,7 @@ async fn vigiar_alvo(bancada: String, conversa_id: i64, espera_id: u64, alvo: Al
                 Err(_) => {
                     falhas += 1;
                     if falhas >= MAX_FALHAS_SEGUIDAS {
-                        publicar_atualizacao(&bancada, conversa_id, espera_id, Some(false), None, None).await;
+                        publicar_atualizacao(&workspace, conversa_id, espera_id, Some(false), None, None).await;
                         return;
                     }
                     tokio::time::sleep(StdDuration::from_secs(POLL_INTERVALO_SEGS)).await;
@@ -590,13 +590,13 @@ async fn vigiar_alvo(bancada: String, conversa_id: i64, espera_id: u64, alvo: Al
             },
             Err(ErroGh::Ausente) => {
                 // degradação graciosa imediata: mantém a espera manual
-                publicar_atualizacao(&bancada, conversa_id, espera_id, Some(false), None, None).await;
+                publicar_atualizacao(&workspace, conversa_id, espera_id, Some(false), None, None).await;
                 return;
             }
             Err(ErroGh::Falha) => {
                 falhas += 1;
                 if falhas >= MAX_FALHAS_SEGUIDAS {
-                    publicar_atualizacao(&bancada, conversa_id, espera_id, Some(false), None, None).await;
+                    publicar_atualizacao(&workspace, conversa_id, espera_id, Some(false), None, None).await;
                     return;
                 }
                 tokio::time::sleep(StdDuration::from_secs(POLL_INTERVALO_SEGS)).await;
@@ -648,7 +648,7 @@ async fn vigiar_alvo(bancada: String, conversa_id: i64, espera_id: u64, alvo: Al
                 }
             }
             let resumo = partes_resumo.join("\n\n");
-            if let Ok(viva) = obter(&bancada, conversa_id) {
+            if let Ok(viva) = obter(&workspace, conversa_id) {
                 let _ = viva.cmd.send(Cmd::EsperaConcluida {
                     id: espera_id,
                     fim,
@@ -665,7 +665,7 @@ async fn vigiar_alvo(bancada: String, conversa_id: i64, espera_id: u64, alvo: Al
         if ultimo_estado.as_ref() != Some(&chave_estado) {
             ultimo_estado = Some(chave_estado);
             publicar_atualizacao(
-                &bancada,
+                &workspace,
                 conversa_id,
                 espera_id,
                 Some(true),
@@ -700,11 +700,11 @@ impl Ator {
         match acao {
             AcaoAnotar::IniciarVigia { id, o_que, link, alvo } => {
                 if self.verificar_mandatario_local().is_ok() {
-                    iniciar_vigia(&self.bancada, self.id, id, o_que, link, alvo);
+                    iniciar_vigia(&self.workspace, self.id, id, o_que, link, alvo);
                 }
             }
             AcaoAnotar::CancelarVigia { id } => {
-                cancelar_vigia(&self.bancada, self.id, id);
+                cancelar_vigia(&self.workspace, self.id, id);
             }
             AcaoAnotar::Manual => {}
         }
@@ -725,7 +725,7 @@ impl Ator {
             let Some(link) = e["link"].as_str() else { continue };
             let Some(alvo) = AlvoVigia::de_url(link) else { continue };
             let o_que = e["o_que"].as_str().unwrap_or("").to_string();
-            iniciar_vigia(&self.bancada, self.id, id, o_que, link.to_string(), alvo);
+            iniciar_vigia(&self.workspace, self.id, id, o_que, link.to_string(), alvo);
         }
     }
 
@@ -763,7 +763,7 @@ impl Ator {
     ) {
         // Sem o bastão deste dispositivo, nada é gravado nem enviado: o vigia se encerra.
         if self.verificar_mandatario_local().is_err() {
-            cancelar_vigia(&self.bancada, self.id, id);
+            cancelar_vigia(&self.workspace, self.id, id);
             return;
         }
         let Some(mut l) = self.q(|q| q.linha.estado["esperas"].as_array().cloned()) else { return };
@@ -779,7 +779,7 @@ impl Ator {
         ) else {
             return;
         };
-        cancelar_vigia(&self.bancada, self.id, id);
+        cancelar_vigia(&self.workspace, self.id, id);
         self.mudar_linha(|x| x.estado["esperas"] = json!(l));
         self.gravar();
         let msg = montar_mensagem_conclusao(
@@ -790,13 +790,14 @@ impl Ator {
             conclusao.as_deref(),
             &resumo,
         );
-        // `de: atelier`: com o orquestrador ocupado, o aviso entra na fila como do atelier, não como mensagem do Paulo.
-        // No fio do Paulo vai só uma frase curta; o relatório completo (msg) é para o agente.
-        let curto = if fim == "ok" { format!("{o_que} — concluído (ok).") } else { format!("{o_que} — falhou.") };
-        let curto: String = curto.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
-        let nivel = if fim == "ok" { "info" } else { "aviso" };
-        let aviso = json!({ "tipo": "aviso", "nivel": nivel, "texto": curto, "de": "atelier" });
-        self.enviar(msg, vec![], true, Some(aviso)).await;
+        // O cartão de Orquestração já mostra a conclusão. Mesmo na fila, o log só vai ao agente.
+        if self.q(|q| q.trabalhando || q.iniciando) {
+            let mensagem = json!({ "texto": msg, "oculto": true, "so_agente": true });
+            self.q(|q| super::entrar_na_fila(&mut q.fila, &mut q.proximo_id, q.fila_passou, mensagem, None));
+            self.meta();
+        } else {
+            self.enviar(msg, vec![], true, None).await;
+        }
     }
 
     /// No relógio do ator. Não conta como a conversa ter mudado (a lista de conversas não troca de ordem).
@@ -807,7 +808,7 @@ impl Ator {
             for id in abertas_antes {
                 let ainda_aberta = l.iter().any(|e| e["id"] == id && e["fim"].is_null());
                 if !ainda_aberta {
-                    cancelar_vigia(&self.bancada, self.id, id);
+                    cancelar_vigia(&self.workspace, self.id, id);
                 }
             }
             self.q(|q| q.linha.estado["esperas"] = json!(l));
@@ -910,6 +911,27 @@ mod testes {
         assert_eq!(mapear_conclusao(Some("timed_out")), "falhou");
         assert_eq!(mapear_conclusao(Some("action_required")), "falhou");
         assert_eq!(mapear_conclusao(None), "falhou");
+    }
+
+    #[tokio::test]
+    async fn log_da_espera_concluida_fica_apenas_na_fila_interna() {
+        let (mut ator, _) = super::super::testes_issue_135::ator_de_teste(json!({
+            "esperas": [{ "id": 1, "o_que": "CI da release", "fim": null }]
+        }));
+        ator.q(|q| q.trabalhando = true);
+
+        ator.concluir_espera(1, "falhou".into(), "log bruto do CI".into(), None, None, None).await;
+
+        ator.q(|q| {
+            assert_eq!(q.linha.estado["esperas"][0]["fim"], "falhou");
+            assert_eq!(q.fila.len(), 1);
+            let interna = &q.fila[0];
+            assert!(interna["texto"].as_str().unwrap().contains("log bruto do CI"));
+            assert_eq!(interna["oculto"], true);
+            assert!(interna["retorno"].is_null());
+            assert_eq!(q.resumo()["fila"], json!([]));
+            assert!(q.eventos.is_empty());
+        });
     }
 
     #[test]

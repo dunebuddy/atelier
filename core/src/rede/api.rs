@@ -21,7 +21,7 @@ use crate::api::Estado;
 
 use super::PORTA_PADRAO;
 use super::gerente::{
-    AtualizarConfigRede, BancadaRedeUi, EstadoRedeUi, HandoffResolvidoUi, PreChecagemAssumirUi,
+    AtualizarConfigRede, WorkspaceRedeUi, EstadoRedeUi, HandoffResolvidoUi, PreChecagemAssumirUi,
     ReqEntrarRede, ResultadoAssumir, ResultadoCriarRede, listar_interfaces_elegiveis,
 };
 use super::rpc::{AcaoConversaRemota, ConversaCmdResp, HandoffTelaInfo};
@@ -141,21 +141,21 @@ pub fn rotas(estado: Arc<Estado>) -> Router<Arc<Estado>> {
         .route("/api/rede/entrar", post(entrar_rede))
         .route(
             "/api/rede/bancadas/resolver-conflito",
-            post(resolver_conflito_bancada),
+            post(resolver_conflito_workspace),
         )
-        .route("/api/rede/bancadas/publicar", post(publicar_bancada_local))
+        .route("/api/rede/bancadas/publicar", post(publicar_workspace_local))
         .route(
             "/api/rede/bancadas/sincronizacao",
-            post(alterar_sincronizacao_bancada),
+            post(alterar_sincronizacao_workspace),
         )
-        .route("/api/rede/bancadas/ocultar", post(ocultar_bancada_local))
+        .route("/api/rede/bancadas/ocultar", post(ocultar_workspace_local))
         .route(
             "/api/rede/dispositivos/{id}/revogar",
             post(revogar_dispositivo),
         )
         .route(
             "/api/rede/dispositivos/{id}/bancadas",
-            post(atualizar_bancadas_companion),
+            post(atualizar_workspaces_companion),
         )
         .route(
             "/api/rede/dispositivos/{id}/somente-leitura",
@@ -186,6 +186,11 @@ pub fn rotas(estado: Arc<Estado>) -> Router<Arc<Estado>> {
         )
         .route("/api/rede/handoff", post(enviar_handoff))
         .route("/api/rede/handoff/resolver", post(resolver_handoff))
+        .route("/api/v2/rede/workspaces/resolver-conflito", post(resolver_conflito_workspace))
+        .route("/api/v2/rede/workspaces/publicar", post(publicar_workspace_local))
+        .route("/api/v2/rede/workspaces/sincronizacao", post(alterar_sincronizacao_workspace))
+        .route("/api/v2/rede/workspaces/ocultar", post(ocultar_workspace_local))
+        .route("/api/v2/rede/dispositivos/{id}/workspaces", post(atualizar_workspaces_companion))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&estado),
             invalidar_cache_estado_apos_mutacao,
@@ -203,7 +208,8 @@ struct ReqCriarRede {
     #[serde(default = "porta_padrao")]
     porta: u16,
     #[serde(default)]
-    bancadas_iniciais: Option<Vec<String>>,
+    #[serde(rename = "bancadas_iniciais", alias = "workspaces_iniciais")]
+    workspaces_iniciais: Option<Vec<String>>,
 }
 
 fn porta_padrao() -> u16 {
@@ -215,13 +221,15 @@ struct ReqIniciarPareamento {
     #[serde(default)]
     papel_autorizado: Option<PapelDispositivo>,
     #[serde(default)]
-    bancadas_autorizadas: Vec<String>,
+    #[serde(rename = "bancadas_autorizadas", alias = "workspaces_autorizados")]
+    workspaces_autorizados: Vec<String>,
 }
 
 #[derive(Deserialize)]
-struct ReqBancadasCompanion {
+struct ReqWorkspacesCompanion {
     #[serde(default)]
-    bancadas_autorizadas: Vec<String>,
+    #[serde(rename = "bancadas_autorizadas", alias = "workspaces_autorizados")]
+    workspaces_autorizados: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -237,28 +245,31 @@ struct ReqConfirmarSas {
 
 #[derive(Deserialize)]
 struct ReqResolverConflito {
-    bancada_id: String,
+    #[serde(rename = "bancada_id", alias = "workspace_id")]
+    workspace_id: String,
     #[serde(default)]
     nome_rede: String,
     escolha: String,
 }
 
 #[derive(Deserialize)]
-struct ReqPublicarBancada {
+struct ReqPublicarWorkspace {
     caminho: String,
 }
 
 #[derive(Deserialize)]
-struct ReqSincronizacaoBancada {
-    bancada_id: String,
+struct ReqSincronizacaoWorkspace {
+    #[serde(rename = "bancada_id", alias = "workspace_id")]
+    workspace_id: String,
     sincronizar: bool,
     #[serde(default)]
     remover_local: Option<bool>,
 }
 
 #[derive(Deserialize)]
-struct ReqOcultarBancada {
-    bancada_id: String,
+struct ReqOcultarWorkspace {
+    #[serde(rename = "bancada_id", alias = "workspace_id")]
+    workspace_id: String,
     oculta: bool,
 }
 
@@ -313,18 +324,19 @@ struct ReqEnviarHandoff {
 
 #[derive(Deserialize)]
 struct ReqResolverHandoff {
-    bancada_id: String,
+    #[serde(rename = "bancada_id", alias = "workspace_id")]
+    workspace_id: String,
     #[serde(default)]
     item_uuid: Option<String>,
     #[serde(default)]
     conversa_uuid: Option<String>,
 }
 
-fn bancada_ativa_ou_erro(estado: &Estado) -> Result<String, ErroApiRede> {
+fn workspace_ativo_ou_erro(estado: &Estado) -> Result<String, ErroApiRede> {
     estado
-        .bancada_ativa()
+        .workspace_ativo()
         .map(|b| b.caminho)
-        .ok_or_else(|| ErroApiRede(ErroRede::Invalido("nenhuma bancada ativa".into())))
+        .ok_or_else(|| ErroApiRede(ErroRede::Invalido("nenhum workspace ativo".into())))
 }
 
 async fn obter_estado(State(estado): State<Arc<Estado>>) -> ResApi<Value> {
@@ -356,7 +368,7 @@ async fn criar_rede(
 ) -> ResApi<ResultadoCriarRede> {
     let res = estado
         .rede
-        .criar_rede_pessoal_com_bancadas(req.nick, req.interfaces, req.porta, req.bancadas_iniciais)
+        .criar_rede_pessoal_com_workspaces(req.nick, req.interfaces, req.porta, req.workspaces_iniciais)
         .await?;
     Ok(Json(res))
 }
@@ -384,7 +396,7 @@ async fn iniciar_pareamento(
     let papel = req.papel_autorizado.unwrap_or(PapelDispositivo::Par);
     let dados = estado
         .rede
-        .iniciar_pareamento(papel, req.bancadas_autorizadas)
+        .iniciar_pareamento(papel, req.workspaces_autorizados)
         .await?;
     Ok(Json(json!(dados)))
 }
@@ -410,60 +422,60 @@ async fn entrar_rede(
     Ok(Json(json!(res)))
 }
 
-async fn resolver_conflito_bancada(
+async fn resolver_conflito_workspace(
     State(estado): State<Arc<Estado>>,
     Json(req): Json<ReqResolverConflito>,
 ) -> ResApi<Value> {
     let rede = Arc::clone(&estado.rede);
     let res = tokio::task::spawn_blocking(move || {
-        rede.resolver_conflito_bancada(&req.bancada_id, &req.nome_rede, &req.escolha)
+        rede.resolver_conflito_workspace(&req.workspace_id, &req.nome_rede, &req.escolha)
     })
     .await
-    .map_err(|e| ErroRede::Io(format!("falha ao resolver conflito de bancada: {e}")))??;
+    .map_err(|e| ErroRede::Io(format!("falha ao resolver conflito de workspace: {e}")))??;
     Ok(Json(json!(res)))
 }
 
-async fn publicar_bancada_local(
+async fn publicar_workspace_local(
     State(estado): State<Arc<Estado>>,
-    Json(req): Json<ReqPublicarBancada>,
-) -> ResApi<BancadaRedeUi> {
+    Json(req): Json<ReqPublicarWorkspace>,
+) -> ResApi<WorkspaceRedeUi> {
     let rede = Arc::clone(&estado.rede);
-    let res = tokio::task::spawn_blocking(move || rede.publicar_bancada_local(&req.caminho))
+    let res = tokio::task::spawn_blocking(move || rede.publicar_workspace_local(&req.caminho))
         .await
-        .map_err(|e| ErroRede::Io(format!("falha ao publicar bancada local: {e}")))??;
+        .map_err(|e| ErroRede::Io(format!("falha ao publicar workspace local: {e}")))??;
     Ok(Json(res))
 }
 
-async fn alterar_sincronizacao_bancada(
+async fn alterar_sincronizacao_workspace(
     State(estado): State<Arc<Estado>>,
-    Json(req): Json<ReqSincronizacaoBancada>,
+    Json(req): Json<ReqSincronizacaoWorkspace>,
 ) -> ResApi<EstadoRedeUi> {
     let remover_local = req.remover_local.unwrap_or(false);
     if !req.sincronizar
         && remover_local
-        && let Some((cam, nova_ativa)) = estado.rede.alvo_remocao_local(&req.bancada_id)
+        && let Some((cam, nova_ativa)) = estado.rede.alvo_remocao_local(&req.workspace_id)
     {
-        estado.liberar_conexoes_bancada(&cam, nova_ativa.as_deref());
+        estado.liberar_conexoes_workspace(&cam, nova_ativa.as_deref());
     }
     let rede = Arc::clone(&estado.rede);
     let res = tokio::task::spawn_blocking(move || {
-        rede.alterar_sincronizacao_bancada(&req.bancada_id, req.sincronizar, remover_local)
+        rede.alterar_sincronizacao_workspace(&req.workspace_id, req.sincronizar, remover_local)
     })
     .await
-    .map_err(|e| ErroRede::Io(format!("falha ao alterar sincronização da bancada: {e}")))??;
+    .map_err(|e| ErroRede::Io(format!("falha ao alterar sincronização do workspace: {e}")))??;
     Ok(Json(res))
 }
 
-async fn ocultar_bancada_local(
+async fn ocultar_workspace_local(
     State(estado): State<Arc<Estado>>,
-    Json(req): Json<ReqOcultarBancada>,
+    Json(req): Json<ReqOcultarWorkspace>,
 ) -> ResApi<EstadoRedeUi> {
     let rede = Arc::clone(&estado.rede);
     let res = tokio::task::spawn_blocking(move || {
-        rede.definir_bancada_oculta(&req.bancada_id, req.oculta)
+        rede.definir_workspace_oculto(&req.workspace_id, req.oculta)
     })
     .await
-    .map_err(|e| ErroRede::Io(format!("falha ao ocultar/exibir bancada local: {e}")))??;
+    .map_err(|e| ErroRede::Io(format!("falha ao ocultar/exibir workspace local: {e}")))??;
     Ok(Json(res))
 }
 
@@ -482,16 +494,16 @@ async fn revogar_dispositivo(
     Ok(Json(json!(res)))
 }
 
-/// `POST /api/rede/dispositivos/{id}/bancadas`: troca as bancadas liberadas a um Companion já pareado.
+/// `POST /api/rede/dispositivos/{id}/bancadas`: troca os workspaces liberados a um Companion já pareado.
 /// Mutante (exige `x-atelier-rede-token`) e restrita ao admin local pelo próprio gerente.
-async fn atualizar_bancadas_companion(
+async fn atualizar_workspaces_companion(
     State(estado): State<Arc<Estado>>,
     Path(id): Path<String>,
-    Json(req): Json<ReqBancadasCompanion>,
+    Json(req): Json<ReqWorkspacesCompanion>,
 ) -> ResApi<Value> {
     let lista = estado
         .rede
-        .atualizar_bancadas_companion(&id, req.bancadas_autorizadas)
+        .atualizar_workspaces_companion(&id, req.workspaces_autorizados)
         .await?;
     Ok(Json(json!({ "ok": true, "bancadas_autorizadas": lista })))
 }
@@ -568,9 +580,9 @@ async fn pre_checar_assumir(
     State(estado): State<Arc<Estado>>,
     Path(id): Path<i64>,
 ) -> ResApi<PreChecagemAssumirUi> {
-    let bancada = bancada_ativa_ou_erro(&estado)?;
+    let workspace = workspace_ativo_ou_erro(&estado)?;
     let rede = Arc::clone(&estado.rede);
-    let res = tokio::task::spawn_blocking(move || rede.pre_checar_assumir(&bancada, id))
+    let res = tokio::task::spawn_blocking(move || rede.pre_checar_assumir(&workspace, id))
         .await
         .map_err(|e| ErroRede::Io(format!("falha na pré-checagem de Assumir aqui: {e}")))??;
     Ok(Json(res))
@@ -581,7 +593,7 @@ async fn assumir_conversa(
     Path(id): Path<i64>,
     body: Bytes,
 ) -> ResApi<ResultadoAssumir> {
-    let bancada = bancada_ativa_ou_erro(&estado)?;
+    let workspace = workspace_ativo_ou_erro(&estado)?;
     let req: ReqAssumirConversa = if body.iter().all(|b| b.is_ascii_whitespace()) {
         ReqAssumirConversa::default()
     } else {
@@ -591,7 +603,7 @@ async fn assumir_conversa(
     let res = estado
         .rede
         .assumir_conversa_aqui(
-            &bancada,
+            &workspace,
             id,
             req.cwd_local,
             req.forcar_parar,
@@ -606,10 +618,10 @@ async fn cmd_remoto_conversa(
     Path(id): Path<i64>,
     Json(req): Json<ReqCmdRemoto>,
 ) -> ResApi<ConversaCmdResp> {
-    let bancada = bancada_ativa_ou_erro(&estado)?;
+    let workspace = workspace_ativo_ou_erro(&estado)?;
     let res = estado
         .rede
-        .enviar_cmd_conversa_remota(&bancada, id, req.acao, req.request_uuid)
+        .enviar_cmd_conversa_remota(&workspace, id, req.acao, req.request_uuid)
         .await?;
     Ok(Json(res))
 }
@@ -618,8 +630,8 @@ async fn assinar_conversa(
     State(estado): State<Arc<Estado>>,
     Path(id): Path<i64>,
 ) -> ResApi<Value> {
-    let bancada = bancada_ativa_ou_erro(&estado)?;
-    estado.rede.assinar_conversa_remota(&bancada, id).await?;
+    let workspace = workspace_ativo_ou_erro(&estado)?;
+    estado.rede.assinar_conversa_remota(&workspace, id).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -627,8 +639,8 @@ async fn desassinar_conversa(
     State(estado): State<Arc<Estado>>,
     Path(id): Path<i64>,
 ) -> ResApi<Value> {
-    let bancada = bancada_ativa_ou_erro(&estado)?;
-    estado.rede.desassinar_conversa_remota(&bancada, id).await?;
+    let workspace = workspace_ativo_ou_erro(&estado)?;
+    estado.rede.desassinar_conversa_remota(&workspace, id).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -637,10 +649,10 @@ async fn definir_companion_optin(
     Path(id): Path<i64>,
     Json(req): Json<ReqCompanionOptin>,
 ) -> ResApi<Value> {
-    let bancada = bancada_ativa_ou_erro(&estado)?;
+    let workspace = workspace_ativo_ou_erro(&estado)?;
     let rede = Arc::clone(&estado.rede);
     let (conversa_uuid, permitido) = tokio::task::spawn_blocking(move || {
-        rede.definir_companion_optin(&bancada, id, req.permitido)
+        rede.definir_companion_optin(&workspace, id, req.permitido)
     })
     .await
     .map_err(|e| ErroRede::Io(format!("falha ao atualizar companion-optin: {e}")))??;
@@ -655,7 +667,7 @@ async fn enviar_handoff(
     State(estado): State<Arc<Estado>>,
     body: Bytes,
 ) -> ResApi<HandoffTelaInfo> {
-    let bancada = bancada_ativa_ou_erro(&estado)?;
+    let workspace = workspace_ativo_ou_erro(&estado)?;
     let req: ReqEnviarHandoff = if body.iter().all(|b| b.is_ascii_whitespace()) {
         ReqEnviarHandoff::default()
     } else {
@@ -664,7 +676,7 @@ async fn enviar_handoff(
     };
     let info = estado
         .rede
-        .enviar_handoff(&bancada, req.item_id, req.conversa_id)
+        .enviar_handoff(&workspace, req.item_id, req.conversa_id)
         .await?;
     Ok(Json(info))
 }
@@ -676,7 +688,7 @@ async fn resolver_handoff(
     let rede = Arc::clone(&estado.rede);
     let res = tokio::task::spawn_blocking(move || {
         rede.resolver_handoff(
-            &req.bancada_id,
+            &req.workspace_id,
             req.item_uuid.as_deref(),
             req.conversa_uuid.as_deref(),
         )

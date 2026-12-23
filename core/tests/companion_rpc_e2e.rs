@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use atelier_core::bancada::{self, Bancada, Config};
+use atelier_core::workspace::{self, Workspace, Config};
 use atelier_core::cofre;
 use atelier_core::conversa::chat::banco as chat_banco;
 use atelier_core::conversa::banco as conv_banco;
@@ -136,8 +136,8 @@ impl NoTeste {
         self.gerente.enderecos_ouvintes()[0]
     }
 
-    fn abrir_banco(&self, caminho_bancada: &str) -> Connection {
-        db::abrir_com_device(&bancada::banco_da(caminho_bancada), &self.device()).unwrap()
+    fn abrir_banco(&self, caminho_workspace: &str) -> Connection {
+        db::abrir_com_device(&workspace::banco_da(caminho_workspace), &self.device()).unwrap()
     }
 }
 
@@ -145,18 +145,18 @@ fn agora_unix() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
 }
 
-fn criar_bancada_com_item(pasta_atelier: &Path, nome: &str, slug: &str) -> (Bancada, String) {
+fn criar_workspace_com_item(pasta_atelier: &Path, nome: &str, slug: &str) -> (Workspace, String) {
     let dir = pasta_atelier.join("bancadas").join(slug);
     std::fs::create_dir_all(dir.join("itens")).unwrap();
     let caminho = dir.to_string_lossy().to_string();
     let dev = DeviceLocal::carregar_ou_criar_em(pasta_atelier).unwrap();
-    let conn = db::abrir_com_device(&bancada::banco_da(&caminho), &dev).unwrap();
+    let conn = db::abrir_com_device(&workspace::banco_da(&caminho), &dev).unwrap();
     let tipo_id = db::criar_tipo(&conn, &json!({ "nome": "Nota", "icone": "📝" })).unwrap();
     db::criar_item(&conn, &json!({ "titulo": format!("Base {nome}"), "tipo_id": tipo_id })).unwrap();
-    let bancada_id: String = conn
+    let workspace_id: String = conn
         .query_row("SELECT valor FROM sync_meta WHERE chave = 'bancada_id'", [], |r| r.get(0))
         .unwrap();
-    (Bancada { nome: nome.to_string(), caminho }, bancada_id)
+    (Workspace { nome: nome.to_string(), caminho }, workspace_id)
 }
 
 async fn esperar_evento_tela<F: FnMut(&Value) -> bool>(
@@ -178,10 +178,10 @@ async fn esperar_evento_tela<F: FnMut(&Value) -> bool>(
     .unwrap_or_else(|_| panic!("timeout ({prazo:?}) aguardando evento de tela: {descricao}"))
 }
 
-async fn parear_companion(servidor: &mut NoTeste, cliente: &NoTeste, bancadas: Vec<String>, nome: &str) {
+async fn parear_companion(servidor: &mut NoTeste, cliente: &NoTeste, workspaces: Vec<String>, nome: &str) {
     let dados_qr = servidor
         .gerente
-        .iniciar_pareamento(PapelDispositivo::Companion, bancadas)
+        .iniciar_pareamento(PapelDispositivo::Companion, workspaces)
         .await
         .unwrap();
     let cli_g = Arc::clone(&cliente.gerente);
@@ -298,9 +298,9 @@ impl Cli {
     }
 }
 
-async fn aguardar_ate_assinantes(bancada: &str, conversa: i64, esperado: usize) {
+async fn aguardar_ate_assinantes(workspace: &str, conversa: i64, esperado: usize) {
     let inicio = Instant::now();
-    while atelier_core::conversa::assinantes_remotos(bancada, conversa) != esperado {
+    while atelier_core::conversa::assinantes_remotos(workspace, conversa) != esperado {
         assert!(inicio.elapsed() < Duration::from_secs(5), "assinantes remotos não chegaram a {esperado}");
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
@@ -315,11 +315,11 @@ fn req_id() -> String {
 struct Cenario {
     no_a: NoTeste,
     no_c: NoTeste,
-    banc: Bancada,
+    banc: Workspace,
     bid: String,
-    banc_oculta: Bancada,
+    banc_oculta: Workspace,
     bid_oculta: String,
-    banc_privada: Bancada,
+    banc_privada: Workspace,
     bid_privada: String,
     dono_id: String,
     pub_a: [u8; 32],
@@ -331,14 +331,14 @@ struct Cenario {
 /// `Privada` vira "somente local". `raw`: abre a conexão mTLS crua do Companion (senão, só o gerente registrado).
 async fn montar(prefixo: &str, raw: bool) -> Cenario {
     let mut no_a = NoTeste::novo(&format!("{prefixo}-a"));
-    let (banc, bid) = criar_bancada_com_item(no_a.tmp.path(), "Principal", "principal");
-    let (banc_oculta, bid_oculta) = criar_bancada_com_item(no_a.tmp.path(), "Oculta", "oculta");
-    let (banc_privada, bid_privada) = criar_bancada_com_item(no_a.tmp.path(), "Privada", "privada");
+    let (banc, bid) = criar_workspace_com_item(no_a.tmp.path(), "Principal", "principal");
+    let (banc_oculta, bid_oculta) = criar_workspace_com_item(no_a.tmp.path(), "Oculta", "oculta");
+    let (banc_privada, bid_privada) = criar_workspace_com_item(no_a.tmp.path(), "Privada", "privada");
     {
         let mut cfg = no_a.cfg.write().unwrap();
-        cfg.bancadas.push(banc.clone());
-        cfg.bancadas.push(banc_oculta.clone());
-        cfg.bancadas.push(banc_privada.clone());
+        cfg.workspaces.push(banc.clone());
+        cfg.workspaces.push(banc_oculta.clone());
+        cfg.workspaces.push(banc_privada.clone());
         cfg.ativa = Some(banc.caminho.clone());
     }
     let no_c = NoTeste::novo(&format!("{prefixo}-c"));
@@ -356,7 +356,7 @@ async fn montar(prefixo: &str, raw: bool) -> Cenario {
     .await;
 
     // depois do pareamento: uma bancada some da rede e outra vira privada
-    no_a.cfg.write().unwrap().preferencias.rede.bancadas_ocultas = vec![bid_oculta.clone()];
+    no_a.cfg.write().unwrap().preferencias.rede.workspaces_ocultos = vec![bid_oculta.clone()];
     no_a.abrir_banco(&banc_privada.caminho)
         .execute(
             "INSERT INTO sync_meta (chave, valor) VALUES ('rede_somente_local', '1')
@@ -386,22 +386,22 @@ impl Cenario {
     }
 
     /// Conversa sob mandato de A (Bastão local, geração 1) com `eventos`. Devolve `(id, uuid)`.
-    fn conversa(&self, banc: &Bancada, titulo: &str, eventos: &[Value]) -> (i64, String) {
+    fn conversa(&self, banc: &Workspace, titulo: &str, eventos: &[Value]) -> (i64, String) {
         self.conversa_de(banc, titulo, &self.dev_a.device_id, eventos)
     }
 
-    fn conversa_de(&self, banc: &Bancada, titulo: &str, mandatario: &str, eventos: &[Value]) -> (i64, String) {
+    fn conversa_de(&self, banc: &Workspace, titulo: &str, mandatario: &str, eventos: &[Value]) -> (i64, String) {
         let (cid, uuid) = self.conversa_desligada_de(banc, titulo, mandatario, eventos);
         ligar_para_teste(&banc.caminho, cid, eventos);
         (cid, uuid)
     }
 
     /// Como `conversa`, mas **desligada**: só existe no banco, sem sessão em memória (o caso do celular que não a vê).
-    fn conversa_desligada(&self, banc: &Bancada, titulo: &str, eventos: &[Value]) -> (i64, String) {
+    fn conversa_desligada(&self, banc: &Workspace, titulo: &str, eventos: &[Value]) -> (i64, String) {
         self.conversa_desligada_de(banc, titulo, &self.dev_a.device_id, eventos)
     }
 
-    fn conversa_desligada_de(&self, banc: &Bancada, titulo: &str, mandatario: &str, eventos: &[Value]) -> (i64, String) {
+    fn conversa_desligada_de(&self, banc: &Workspace, titulo: &str, mandatario: &str, eventos: &[Value]) -> (i64, String) {
         let conn = self.no_a.abrir_banco(&banc.caminho);
         let cid = conv_banco::criar(&conn, None, "claude", Some(&banc.caminho), titulo, &json!({})).unwrap();
         conv_banco::assumir_arvore_bastao(&conn, cid, mandatario, 1, &self.dev_a.os, false).unwrap();
@@ -420,13 +420,13 @@ impl Cenario {
 
 /// Os testes gravam a conversa direto no banco, sem ator: faz o servidor enxergá-la como ligada no PC, com as
 /// perguntas abertas de `eventos` como pendências (o que a memória diria). Conversa que não passa por aqui é desligada.
-fn ligar_para_teste(bancada: &str, id: i64, eventos: &[Value]) {
+fn ligar_para_teste(workspace: &str, id: i64, eventos: &[Value]) {
     let pendencias = eventos
         .iter()
         .filter(|e| e["tipo"] == "pergunta" && e["resposta"].is_null() && e["ignorada"] != true && e["dispensada"] != true)
         .count() as u32;
     atelier_core::conversa::forcar_estado_viva_para_teste(
-        bancada,
+        workspace,
         id,
         EstadoVivaResumo { sessao_ligada: true, trabalhando: false, pendencias },
     );
@@ -549,7 +549,7 @@ async fn e2e_1_hello_negocia_e_p1_de_dados_e_chunk_generico_bloqueados() {
     // P1 de dados, nos dois sentidos de quadro: cada um recebe `ErroControle` e nada é aplicado/servido
     let quadros_p1 = vec![
         serde_json::to_value(MensagemP1::WatermarksPedido {
-            bancada_id: bid.clone(),
+            workspace_id: bid.clone(),
             meu_max_seq_local: 0,
             meu_ultimo_hlc: String::new(),
             poda_epoca: 1,
@@ -599,7 +599,7 @@ async fn e2e_1_hello_negocia_e_p1_de_dados_e_chunk_generico_bloqueados() {
     assert!(resp["dados_cifrados"].as_str().is_none_or(str::is_empty));
 
     // o que o Companion NÃO ganhou: nenhum item da bancada chegou a ele
-    assert!(c.no_c.cfg.read().unwrap().bancadas.is_empty() || c.no_c.cfg.read().unwrap().bancadas.iter().all(|b| {
+    assert!(c.no_c.cfg.read().unwrap().workspaces.is_empty() || c.no_c.cfg.read().unwrap().workspaces.iter().all(|b| {
         let conn = c.no_c.abrir_banco(&b.caminho);
         db::listar_itens(&conn, &db::Filtro::default()).unwrap().is_empty()
     }));
@@ -701,7 +701,7 @@ async fn e2e_2_listar_prioriza_pendencias_e_nao_vaza_oculta_privada() {
 // ============================================================================================================
 
 /// Monta o workspace `conversas/<uuid>/` da conversa com arquivos legítimos e todas as armadilhas.
-fn montar_workspace(banc: &Bancada, uuid: &str) -> PathBuf {
+fn montar_pasta_trabalho(banc: &Workspace, uuid: &str) -> PathBuf {
     let ws = Path::new(&banc.caminho).join("conversas").join(uuid);
     std::fs::create_dir_all(ws.join("sub")).unwrap();
     std::fs::write(ws.join("nota.txt"), b"conteudo autorizado do anexo").unwrap();
@@ -721,7 +721,7 @@ async fn e2e_3_explorar_com_entrada_id_e_recusas_de_seguranca() {
     let mut c = montar("e3", true).await;
     let (_, uuid) = c.conversa(&c.banc.clone(), "Com workspace", &[]);
     let (_, uuid_sem) = c.conversa(&c.banc.clone(), "Sem workspace", &[]);
-    let ws = montar_workspace(&c.banc, &uuid);
+    let ws = montar_pasta_trabalho(&c.banc, &uuid);
 
     let fora = c.no_a.tmp.path().join("fora-da-bancada");
     std::fs::create_dir_all(&fora).unwrap();
@@ -796,7 +796,7 @@ fn pedir_chunk(tid: &str, i: u64) -> Value {
 async fn e2e_4_abrir_arquivo_chunks_sha256_dono_e_kill_switch() {
     let mut c = montar("e4", true).await;
     let (_, uuid) = c.conversa(&c.banc.clone(), "Arquivos", &[]);
-    let ws = montar_workspace(&c.banc, &uuid);
+    let ws = montar_pasta_trabalho(&c.banc, &uuid);
     // 1,3 MB pseudoaleatórios (3 chunks de 512 KiB) e um binário pequeno
     let mut grande = Vec::with_capacity(1_300_000);
     let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -1348,7 +1348,7 @@ async fn e2e_7b_p256_pela_rede_conversa_cmd() {
                 &pub_a,
                 &MensagemRpc::ConversaCmd {
                     request_uuid: req.to_string(),
-                    bancada_id: bid.clone(),
+                    workspace_id: bid.clone(),
                     conversa_uuid: uuid.clone(),
                     geracao_esperada: 1,
                     acao: AcaoConversaRemota::Permissao {
@@ -1422,9 +1422,9 @@ fn lido(json_literal: &str) -> MensagemRpc {
 fn e2e_8_fixtures_literais_do_quadros_rpc_kotlin() {
     // --- o que o app ESCREVE: o servidor tem de ler ---
     match lido(r#"{"tipo":"companion_hello","protocolo_versao":1,"app_versao":"0.6.0","device_id":"dev-android","bancadas_solicitadas":["b1","b2"],"ultimo_cursor_atencao":7}"#) {
-        MensagemRpc::CompanionHello { protocolo_versao, app_versao, device_id, bancadas_solicitadas, ultimo_cursor_atencao } => {
+        MensagemRpc::CompanionHello { protocolo_versao, app_versao, device_id, workspaces_solicitados, ultimo_cursor_atencao } => {
             assert_eq!((protocolo_versao, app_versao.as_str(), device_id.as_str()), (1, "0.6.0", "dev-android"));
-            assert_eq!(bancadas_solicitadas, vec!["b1", "b2"]);
+            assert_eq!(workspaces_solicitados, vec!["b1", "b2"]);
             assert_eq!(ultimo_cursor_atencao, Some(7));
         }
         o => panic!("{o:?}"),
@@ -1515,7 +1515,7 @@ fn e2e_8_fixtures_literais_do_quadros_rpc_kotlin() {
         mandatario_nome: "PC".into(),
         rota: "lan".into(),
         vigencia_ate: 1_900_000_000,
-        bancadas_autorizadas: vec!["b1".into()],
+        workspaces_autorizados: vec!["b1".into()],
         servidor_unix: 1_800_000_000,
         erro: None,
         versao: 1,
@@ -1547,7 +1547,7 @@ fn e2e_8_fixtures_literais_do_quadros_rpc_kotlin() {
     let sinal = serde_json::to_value(MensagemRpc::SinalAtencao {
         cursor: 9,
         evento_id: "permissao:b1:c1:0".into(),
-        bancada_id: "b1".into(),
+        workspace_id: "b1".into(),
         pendencia_tipo: "permissao".into(),
         destino: "c1".into(),
         titulo: "Executar comando".into(),
@@ -1752,7 +1752,7 @@ async fn e2e_10_g2_tofu_p256_so_em_permissao_e_bloqueia_downgrade_v1() {
                 &pub_a,
                 &MensagemRpc::ConversaCmd {
                     request_uuid: req.to_string(),
-                    bancada_id: bid.clone(),
+                    workspace_id: bid.clone(),
                     conversa_uuid: uuid.clone(),
                     geracao_esperada: geracao,
                     acao,
@@ -1929,7 +1929,7 @@ async fn e2e_11_m1_m3_m4_workspace_raiz_proibida_hardlink_e_83_recusados() {
 
     // M3: hardlink dentro do workspace é recusado em abrir_arquivo e omitido em explorar!
     let (_, uuid_ws) = c.conversa(&c.banc.clone(), "Workspace Hardlink", &[]);
-    let ws = montar_workspace(&c.banc, &uuid_ws);
+    let ws = montar_pasta_trabalho(&c.banc, &uuid_ws);
     let alvo_fora = c.no_a.tmp.path().join("segredo_hardlink.txt");
     std::fs::write(&alvo_fora, b"SEGREDO-VIA-HARDLINK").unwrap();
     let hardlink_no_ws = ws.join("hardlink.txt");
@@ -1993,12 +1993,12 @@ async fn e2e_11_m1_m3_m4_workspace_raiz_proibida_hardlink_e_83_recusados() {
 #[tokio::test]
 async fn e2e_12_m5_m6_n3_isolamento_ajuda_kill_switch_e_pins_corrompido() {
     let mut no_a = NoTeste::novo("e12-a");
-    let (banc1, bid1) = criar_bancada_com_item(no_a.tmp.path(), "B1", "b1");
-    let (banc2, bid2) = criar_bancada_com_item(no_a.tmp.path(), "B2", "b2");
+    let (banc1, bid1) = criar_workspace_com_item(no_a.tmp.path(), "B1", "b1");
+    let (banc2, bid2) = criar_workspace_com_item(no_a.tmp.path(), "B2", "b2");
     {
         let mut cfg = no_a.cfg.write().unwrap();
-        cfg.bancadas.push(banc1.clone());
-        cfg.bancadas.push(banc2.clone());
+        cfg.workspaces.push(banc1.clone());
+        cfg.workspaces.push(banc2.clone());
         cfg.ativa = Some(banc1.caminho.clone());
     }
     let criada = no_a
@@ -2017,7 +2017,7 @@ async fn e2e_12_m5_m6_n3_isolamento_ajuda_kill_switch_e_pins_corrompido() {
     parear_companion(&mut no_a, &no_c2, vec![bid1.clone(), bid2.clone()], "Companion B1+B2").await;
 
     // Cria conversa em B1 e em B2, e um canal Swarm que MISTURA B1 + B2 com ajuda pedida pelo agente de B1!
-    let criar_conv = |banc: &Bancada, titulo: &str, eventos: &[Value]| -> (i64, String) {
+    let criar_conv = |banc: &Workspace, titulo: &str, eventos: &[Value]| -> (i64, String) {
         let conn = no_a.abrir_banco(&banc.caminho);
         let cid = conv_banco::criar(&conn, None, "claude", Some(&banc.caminho), titulo, &json!({})).unwrap();
         conv_banco::assumir_arvore_bastao(&conn, cid, &dev_a.device_id, 1, &dev_a.os, false).unwrap();
@@ -2132,7 +2132,7 @@ async fn e2e_12_m5_m6_n3_isolamento_ajuda_kill_switch_e_pins_corrompido() {
         .chamar(
             serde_json::to_value(MensagemRpc::ConversaCmd {
                 request_uuid: r_corromp,
-                bancada_id: bid1.clone(),
+                workspace_id: bid1.clone(),
                 conversa_uuid: uuid_p.clone(),
                 geracao_esperada: 1,
                 acao: AcaoConversaRemota::Permissao {
@@ -2158,7 +2158,7 @@ async fn e2e_12_m5_m6_n3_isolamento_ajuda_kill_switch_e_pins_corrompido() {
         .chamar(
             serde_json::to_value(MensagemRpc::ConversaCmd {
                 request_uuid: r_corromp_v1,
-                bancada_id: bid1.clone(),
+                workspace_id: bid1.clone(),
                 conversa_uuid: uuid_p.clone(),
                 geracao_esperada: 1,
                 acao: AcaoConversaRemota::Permissao {
@@ -2191,7 +2191,7 @@ async fn e2e_12_m5_m6_n3_isolamento_ajuda_kill_switch_e_pins_corrompido() {
 struct Duo {
     no_a: NoTeste,
     no_c: NoTeste,
-    banc_a: Bancada,
+    banc_a: Workspace,
     bid_a: String,
     bid_b: String,
     dono_id: String,
@@ -2200,12 +2200,12 @@ struct Duo {
 
 async fn montar_duo(prefixo: &str) -> Duo {
     let no_a = NoTeste::novo(&format!("{prefixo}-a"));
-    let (banc_a, bid_a) = criar_bancada_com_item(no_a.tmp.path(), "atelier", "atelier");
-    let (banc_b, bid_b) = criar_bancada_com_item(no_a.tmp.path(), "Segunda", "segunda");
+    let (banc_a, bid_a) = criar_workspace_com_item(no_a.tmp.path(), "atelier", "atelier");
+    let (banc_b, bid_b) = criar_workspace_com_item(no_a.tmp.path(), "Segunda", "segunda");
     {
         let mut cfg = no_a.cfg.write().unwrap();
-        cfg.bancadas.push(banc_a.clone());
-        cfg.bancadas.push(banc_b);
+        cfg.workspaces.push(banc_a.clone());
+        cfg.workspaces.push(banc_b);
         cfg.ativa = Some(banc_a.caminho.clone());
     }
     let no_c = NoTeste::novo(&format!("{prefixo}-c"));
@@ -2227,7 +2227,7 @@ impl Duo {
             .iter()
             .find(|d| d.registro.papel == PapelDispositivo::Companion)
             .expect("Companion pareado");
-        (d.registro.device_id.clone(), d.registro.x25519_pub, d.bancadas_autorizadas.clone())
+        (d.registro.device_id.clone(), d.registro.x25519_pub, d.workspaces_autorizados.clone())
     }
 
     fn nova_conversa(&self, titulo: &str) -> String {
@@ -2273,7 +2273,7 @@ async fn listar_conversas(cli: &mut Cli, bid: &str) -> Value {
 }
 
 #[tokio::test]
-async fn e2e_13_pareamento_por_nome_resolve_para_uuid_e_hello_lista_a_bancada() {
+async fn e2e_13_pareamento_por_nome_resolve_para_uuid_e_hello_lista_a_workspace() {
     let mut d = montar_duo("e13").await;
     let uuid_conv = d.nova_conversa("Conversa do atelier");
     // o que a UI antiga mandava: o NOME da bancada
@@ -2296,7 +2296,7 @@ async fn e2e_13_pareamento_por_nome_resolve_para_uuid_e_hello_lista_a_bancada() 
     assert_eq!(ui, vec![d.bid_a.clone()]);
     let est = d.no_a.gerente.estado_atual().unwrap();
     let par = est.dispositivos.iter().find(|x| x.registro.papel == PapelDispositivo::Par).unwrap();
-    assert!(par.bancadas_autorizadas.is_empty());
+    assert!(par.workspaces_autorizados.is_empty());
 
     d.no_a.gerente.pausar_rede().await.unwrap();
     d.no_c.gerente.pausar_rede().await.unwrap();
@@ -2323,8 +2323,8 @@ async fn e2e_14_pareamento_por_uuid_prefixo_e_caminho_funciona_igual_e_desconhec
     assert!(e.to_string().contains("não encontrada"), "{e}");
 
     // nome ambíguo pede o ID; bancada local ainda fora da rede é recusada com aviso claro
-    let (extra, _) = criar_bancada_com_item(d.no_a.tmp.path(), "ATELIER", "atelier-dois");
-    d.no_a.cfg.write().unwrap().bancadas.push(extra);
+    let (extra, _) = criar_workspace_com_item(d.no_a.tmp.path(), "ATELIER", "atelier-dois");
+    d.no_a.cfg.write().unwrap().workspaces.push(extra);
     let e = d
         .no_a
         .gerente
@@ -2350,7 +2350,7 @@ async fn e2e_14_pareamento_por_uuid_prefixo_e_caminho_funciona_igual_e_desconhec
         )
         .await
         .unwrap();
-    assert_eq!(dados.bancadas_autorizadas, vec![d.bid_a.clone(), d.bid_b.clone()]);
+    assert_eq!(dados.workspaces_autorizados, vec![d.bid_a.clone(), d.bid_b.clone()]);
     d.no_a.gerente.cancelar_pareamento();
     parear_companion(&mut d.no_a, &d.no_c, vec![d.bid_a.clone(), format!("bancada:{}", d.bid_b)], "Android").await;
 
@@ -2363,7 +2363,7 @@ async fn e2e_14_pareamento_por_uuid_prefixo_e_caminho_funciona_igual_e_desconhec
 }
 
 #[tokio::test]
-async fn e2e_15_atualizar_bancadas_libera_e_revoga_na_hora_sem_novo_pareamento() {
+async fn e2e_15_atualizar_workspaces_libera_e_revoga_na_hora_sem_novo_pareamento() {
     let mut d = montar_duo("e15").await;
     let uuid_conv = d.nova_conversa("Conversa do atelier");
     // celular pareado "sem nenhuma bancada" (o caso do Paulo: lista legada que nunca bateu com UUID)
@@ -2380,13 +2380,13 @@ async fn e2e_15_atualizar_bancadas_libera_e_revoga_na_hora_sem_novo_pareamento()
 
     // entradas inválidas não gravam nada (nem parcialmente)
     for ruim in [vec!["atelier".to_string(), "fantasma".to_string()], vec!["bancada:zzz".to_string()]] {
-        let e = d.no_a.gerente.atualizar_bancadas_companion(&comp_id, ruim).await.unwrap_err();
+        let e = d.no_a.gerente.atualizar_workspaces_companion(&comp_id, ruim).await.unwrap_err();
         assert!(e.to_string().contains("não encontrada"), "{e}");
     }
     assert!(d.companion().2.is_empty());
 
     // ADICIONAR por nome: vale já na mesma conexão (hello e conversa_listar), sem derrubar nada
-    let r = d.no_a.gerente.atualizar_bancadas_companion(&comp_id, vec!["atelier".into()]).await.unwrap();
+    let r = d.no_a.gerente.atualizar_workspaces_companion(&comp_id, vec!["atelier".into()]).await.unwrap();
     assert_eq!(r, vec![d.bid_a.clone()]);
     let h = hello(&mut cli).await;
     assert_eq!(autorizadas_do_hello(&h), vec![d.bid_a.clone()], "{h}");
@@ -2402,7 +2402,7 @@ async fn e2e_15_atualizar_bancadas_libera_e_revoga_na_hora_sem_novo_pareamento()
         .unwrap()
         .cabeca_log
         .seq;
-    let r = d.no_a.gerente.atualizar_bancadas_companion(&comp_id, vec![d.bid_a.clone()]).await.unwrap();
+    let r = d.no_a.gerente.atualizar_workspaces_companion(&comp_id, vec![d.bid_a.clone()]).await.unwrap();
     assert_eq!(r, vec![d.bid_a.clone()]);
     let seq_depois = CatalogoDono::abrir(&d.no_a.gerente.caminho_catalogo())
         .unwrap()
@@ -2416,7 +2416,7 @@ async fn e2e_15_atualizar_bancadas_libera_e_revoga_na_hora_sem_novo_pareamento()
     let r = d
         .no_a
         .gerente
-        .atualizar_bancadas_companion(&comp_id, vec![d.bid_a.clone(), format!("bancada:{}", d.bid_b)])
+        .atualizar_workspaces_companion(&comp_id, vec![d.bid_a.clone(), format!("bancada:{}", d.bid_b)])
         .await
         .unwrap();
     assert_eq!(r, ordenadas(vec![d.bid_a.clone(), d.bid_b.clone()]));
@@ -2424,7 +2424,7 @@ async fn e2e_15_atualizar_bancadas_libera_e_revoga_na_hora_sem_novo_pareamento()
     assert_eq!(autorizadas_do_hello(&h), ordenadas(vec![d.bid_a.clone(), d.bid_b.clone()]));
 
     // REMOVER a primeira: acesso some na hora e a conexão aberta do celular é derrubada
-    let r = d.no_a.gerente.atualizar_bancadas_companion(&comp_id, vec![d.bid_b.clone()]).await.unwrap();
+    let r = d.no_a.gerente.atualizar_workspaces_companion(&comp_id, vec![d.bid_b.clone()]).await.unwrap();
     assert_eq!(r, vec![d.bid_b.clone()]);
     assert!(cli.proximo(Duration::from_secs(5)).await.is_none(), "conexão do celular deveria ter caído");
     let mut cli2 = d.abrir_cli().await;
@@ -2435,9 +2435,9 @@ async fn e2e_15_atualizar_bancadas_libera_e_revoga_na_hora_sem_novo_pareamento()
     assert_eq!(d.companion().2, vec![d.bid_b.clone()]);
 
     // esvaziar tudo e liberar de novo a mesma bancada removida
-    let r = d.no_a.gerente.atualizar_bancadas_companion(&comp_id, vec![]).await.unwrap();
+    let r = d.no_a.gerente.atualizar_workspaces_companion(&comp_id, vec![]).await.unwrap();
     assert!(r.is_empty());
-    let r = d.no_a.gerente.atualizar_bancadas_companion(&comp_id, vec!["atelier".into()]).await.unwrap();
+    let r = d.no_a.gerente.atualizar_workspaces_companion(&comp_id, vec!["atelier".into()]).await.unwrap();
     assert_eq!(r, vec![d.bid_a.clone()]);
 
     // fronteira de chaves: o celular só tem K_rede, K_catalogo e K_bancada — nunca K_cofre_sync nem K_canal
@@ -2446,7 +2446,7 @@ async fn e2e_15_atualizar_bancadas_libera_e_revoga_na_hora_sem_novo_pareamento()
     assert!(!envs.is_empty());
     for e in &envs {
         assert!(
-            matches!(e.tipo_chave, TipoChave::Rede | TipoChave::Catalogo | TipoChave::Bancada),
+            matches!(e.tipo_chave, TipoChave::Rede | TipoChave::Catalogo | TipoChave::Workspace),
             "envelope proibido para Companion: {:?} {}",
             e.tipo_chave,
             e.escopo_id
@@ -2460,27 +2460,27 @@ async fn e2e_15_atualizar_bancadas_libera_e_revoga_na_hora_sem_novo_pareamento()
 }
 
 #[tokio::test]
-async fn e2e_16_atualizar_bancadas_recusa_computador_revogado_e_quem_nao_e_admin() {
+async fn e2e_16_atualizar_workspaces_recusa_computador_revogado_e_quem_nao_e_admin() {
     let mut d = montar_duo("e16").await;
     parear_companion(&mut d.no_a, &d.no_c, vec![d.bid_a.clone()], "Android Companion").await;
     let (comp_id, _, _) = d.companion();
 
     // Computador (par) nunca recebe bancadas por aqui
-    let e = d.no_a.gerente.atualizar_bancadas_companion(&d.dev_a.device_id, vec![d.bid_a.clone()]).await.unwrap_err();
+    let e = d.no_a.gerente.atualizar_workspaces_companion(&d.dev_a.device_id, vec![d.bid_a.clone()]).await.unwrap_err();
     assert!(e.to_string().contains("não é um celular"), "{e}");
     // dispositivo inexistente
-    assert!(d.no_a.gerente.atualizar_bancadas_companion("nao-existe", vec![]).await.is_err());
+    assert!(d.no_a.gerente.atualizar_workspaces_companion("nao-existe", vec![]).await.is_err());
     // o próprio celular não é admin: não pode se auto-liberar bancadas
-    assert!(d.no_c.gerente.atualizar_bancadas_companion(&comp_id, vec![d.bid_b.clone()]).await.is_err());
+    assert!(d.no_c.gerente.atualizar_workspaces_companion(&comp_id, vec![d.bid_b.clone()]).await.is_err());
     assert_eq!(d.companion().2, vec![d.bid_a.clone()], "nada pode ter mudado");
 
     // revogado: recusa
     d.no_a.gerente.revogar_dispositivo(&comp_id, Some("teste".into())).await.unwrap();
-    let e = d.no_a.gerente.atualizar_bancadas_companion(&comp_id, vec![d.bid_b.clone()]).await.unwrap_err();
+    let e = d.no_a.gerente.atualizar_workspaces_companion(&comp_id, vec![d.bid_b.clone()]).await.unwrap_err();
     assert!(e.to_string().contains("não está ativo"), "{e}");
     let est = d.no_a.gerente.estado_atual().unwrap();
     let revogado = est.dispositivos.iter().find(|x| x.registro.device_id == comp_id).unwrap();
-    assert!(revogado.bancadas_autorizadas.is_empty(), "revogado não expõe bancadas na UI");
+    assert!(revogado.workspaces_autorizados.is_empty(), "revogado não expõe bancadas na UI");
 
     d.no_a.gerente.pausar_rede().await.unwrap();
     d.no_c.gerente.pausar_rede().await.unwrap();
@@ -2515,7 +2515,7 @@ async fn e2e_17_somente_leitura_bloqueia_escrita_e_permissao_e_o_estado_da_ui_re
                 &pub_a,
                 &MensagemRpc::ConversaCmd {
                     request_uuid: req.clone(),
-                    bancada_id: bid.clone(),
+                    workspace_id: bid.clone(),
                     conversa_uuid: uuid.clone(),
                     geracao_esperada: 1,
                     acao,
@@ -2746,10 +2746,10 @@ async fn e2e_19_assinar_manda_foto_enxuta_e_historico_pagina_sob_demanda() {
         .await;
     assert_eq!(r["ok"], json!(true), "{r}");
     assert_eq!(r["eventos"].as_array().unwrap().len(), pagina_len_15(&r));
-    for (bancada, conversa) in [(c.bid.clone(), "inexistente".to_string()), (c.bid_oculta.clone(), uuid.clone()), (c.bid_privada.clone(), uuid.clone())] {
+    for (workspace, conversa) in [(c.bid.clone(), "inexistente".to_string()), (c.bid_oculta.clone(), uuid.clone()), (c.bid_privada.clone(), uuid.clone())] {
         let r = c
             .cli()
-            .chamar(json!({ "tipo": "conversa_historico_req", "request_uuid": req_id(), "bancada_id": bancada, "conversa_uuid": conversa }), "conversa_historico_resp")
+            .chamar(json!({ "tipo": "conversa_historico_req", "request_uuid": req_id(), "bancada_id": workspace, "conversa_uuid": conversa }), "conversa_historico_resp")
             .await;
         assert_eq!(r["ok"], json!(false), "{r}");
         assert!(r["eventos"].as_array().is_none_or(Vec::is_empty));

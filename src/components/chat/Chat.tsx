@@ -21,7 +21,7 @@ import "./chat.css";
 
 /** Cada coluna some quando a janela não dá para ela. */
 export function Chat({ visivel }: { visivel: boolean }) {
-  const ligacao = useChat((e) => e.ligacao), bancada = useChat((e) => e.bancada), ir = useChat((e) => e.ir);
+  const ligacao = useChat((e) => e.ligacao), workspace = useChat((e) => e.workspace), ir = useChat((e) => e.ir);
   const canais = useChat((e) => e.canais), agentes = useChat((e) => e.agentes);
   const naTela = useContext(VisivelContext) && visivel;
   const tela = useRef<HTMLDivElement>(null);
@@ -67,11 +67,11 @@ export function Chat({ visivel }: { visivel: boolean }) {
     return () => { estaVendo(null); window.removeEventListener("focus", f); };
   }, [naTela, novas, id, ultima]);
 
-  const daBancada = useMemo(() => agentes.filter((a) => a.conversa != null && a.bancada.caminho === bancada), [agentes, bancada]);
-  // no geral estão todos os da bancada, e quem já foi chamado lá
+  const doWorkspace = useMemo(() => agentes.filter((a) => a.conversa != null && a.bancada.caminho === workspace), [agentes, workspace]);
+  // no geral estão todos os do workspace, e quem já foi chamado lá
   const membros = useMemo(() => (!canal ? [] : canal.especie === "geral"
-    ? agentes.filter((a) => (a.conversa != null && a.bancada.caminho === bancada) || ((a.conversa != null || a.situacao === "remota") && canal.membros.includes(a.id)))
-    : agentes.filter((a) => canal.membros.includes(a.id))), [agentes, bancada, canal]);
+    ? agentes.filter((a) => (a.conversa != null && a.bancada.caminho === workspace) || ((a.conversa != null || a.situacao === "remota") && canal.membros.includes(a.id)))
+    : agentes.filter((a) => canal.membros.includes(a.id))), [agentes, workspace, canal]);
 
   const cabeLista = largura >= 640, cabeMembros = largura >= 980;
   const comMembros = pediuMembros ?? cabeMembros;
@@ -113,8 +113,8 @@ export function Chat({ visivel }: { visivel: boolean }) {
         <Ficha key={ficha.id} id={ficha.id} ancora={ficha.ancora} fechar={() => setFicha(null)}
           tirar={canal.especie === "canal" && !canal.encerrado && canal.membros.includes(ficha.id) ? () => mexer({ acao: "tirar", quem: ficha.id }) : undefined} />
       )}
-      {dialogo === "novo" && <NovoCanal agentes={daBancada} criado={abrir} fechar={() => setDialogo(null)} />}
-      {dialogo === "convidar" && <Convidar canal={canal} agentes={daBancada} fechar={() => setDialogo(null)} />}
+      {dialogo === "novo" && <NovoCanal agentes={doWorkspace} criado={abrir} fechar={() => setDialogo(null)} />}
+      {dialogo === "convidar" && <Convidar canal={canal} agentes={doWorkspace} fechar={() => setDialogo(null)} />}
       {dialogo === "encerrar" && <Encerrar canal={canal} fechar={() => setDialogo(null)} />}
     </div>
   );

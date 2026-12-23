@@ -16,6 +16,7 @@ use crate::sync::identidade::{
 };
 use crate::sync::log::{SyncOp, calcular_objeto_tag, chave_tag_local, ler_poda_info};
 use crate::sync::tradutor::{
+    PREFIXO_PORTATIL, resto_portatil, resto_portatil_barra,
     ErroTraducao, RelacaoPendente, ResTrad, conversa_estado_para_local,
     evento_dados_para_local_tolerante, exigir_id_de_uuid, id_de_uuid, limpar_props_json,
     limpar_refs_prop_config, limpar_refs_visao_config, limpar_refs_visao_filtro,
@@ -203,7 +204,7 @@ fn tabela_valida(tabela: &str) -> bool {
             | "conversa_eventos"
             | "conversa_tarefas"
             | "sync_arquivos"
-            | "workspaces"
+            | crate::contratos_v1::TABELA_SYNC_BANCADAS_WIRE
     )
 }
 
@@ -263,14 +264,14 @@ pub fn aplicar_op_remota(
     op: &SyncOp,
     local_device: &DeviceLocal,
     agora_ms: u64,
-    bancada_dir: Option<&Path>,
+    workspace_dir: Option<&Path>,
 ) -> Res<ResultadoAplicacao> {
     aplicar_op_remota_com_opcoes(
         conn,
         op,
         local_device,
         agora_ms,
-        bancada_dir,
+        workspace_dir,
         &OpcoesAplicacao::default(),
         None,
     )
@@ -283,7 +284,7 @@ pub fn aplicar_op_remota_com_opcoes(
     op: &SyncOp,
     local_device: &DeviceLocal,
     agora_ms: u64,
-    bancada_dir: Option<&Path>,
+    workspace_dir: Option<&Path>,
     opcoes: &OpcoesAplicacao,
     acoes_disco: Option<&mut Vec<AcaoDiscoArquivoPendente>>,
 ) -> Res<ResultadoAplicacao> {
@@ -306,7 +307,7 @@ pub fn aplicar_op_remota_com_opcoes(
         op,
         local_device,
         agora_ms,
-        bancada_dir,
+        workspace_dir,
         true,
         opcoes,
         acoes_disco,
@@ -522,7 +523,7 @@ pub fn drenar_inbox(
     dep_uuid: &str,
     local_device: &DeviceLocal,
     agora_ms: u64,
-    bancada_dir: Option<&Path>,
+    workspace_dir: Option<&Path>,
 ) -> Res<usize> {
     let mut fila: VecDeque<(String, String)> = VecDeque::new();
     fila.push_back((dep_tabela.to_string(), dep_uuid.to_string()));
@@ -573,7 +574,7 @@ pub fn drenar_inbox(
                 &pend_op,
                 local_device,
                 agora_ms,
-                bancada_dir,
+                workspace_dir,
                 false,
                 &OpcoesAplicacao::default(),
                 None,
@@ -626,7 +627,7 @@ fn aplicar_op_interna(
     op: &SyncOp,
     local_device: &DeviceLocal,
     agora_ms: u64,
-    bancada_dir: Option<&Path>,
+    workspace_dir: Option<&Path>,
     deve_drenar: bool,
     opcoes: &OpcoesAplicacao,
     acoes_disco: Option<&mut Vec<AcaoDiscoArquivoPendente>>,
@@ -647,7 +648,7 @@ fn aplicar_op_interna(
                     op.tabela
                 )))
             } else {
-                aplicar_upsert(conn, op, bancada_dir, opcoes, acoes_disco)
+                aplicar_upsert(conn, op, workspace_dir, opcoes, acoes_disco)
             }
         }
         "tombstone" => {
@@ -657,7 +658,7 @@ fn aplicar_op_interna(
                     op.tabela
                 )))
             } else {
-                aplicar_tombstone(conn, op, bancada_dir, opcoes, acoes_disco)
+                aplicar_tombstone(conn, op, workspace_dir, opcoes, acoes_disco)
                     .map_err(ErroTraducao::from)
             }
         }
@@ -687,7 +688,7 @@ fn aplicar_op_interna(
                         &op.entidade_uuid,
                         local_device,
                         agora_ms,
-                        bancada_dir,
+                        workspace_dir,
                     )?;
                 }
                 if let Some(ref ramo_uuid) = ramo_conflito_uuid {
@@ -697,7 +698,7 @@ fn aplicar_op_interna(
                         ramo_uuid,
                         local_device,
                         agora_ms,
-                        bancada_dir,
+                        workspace_dir,
                     )?;
                 }
             }
@@ -762,7 +763,7 @@ fn entidade_existe_localmente(conn: &Connection, tabela: &str, entidade_uuid: &s
             [entidade_uuid],
             |r| r.get(0),
         )?),
-        "workspaces" => Ok(conn.query_row(
+        crate::contratos_v1::TABELA_SYNC_BANCADAS_WIRE => Ok(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspaces WHERE uuid = ?1)",
             [entidade_uuid],
             |r| r.get(0),
@@ -790,7 +791,7 @@ fn tabela_estatica(tabela: &str) -> Res<&'static str> {
         "conversa_eventos" => Ok("conversa_eventos"),
         "conversa_tarefas" => Ok("conversa_tarefas"),
         "sync_arquivos" => Ok("sync_arquivos"),
-        "workspaces" => Ok("workspaces"),
+        crate::contratos_v1::TABELA_SYNC_BANCADAS_WIRE => Ok(crate::contratos_v1::TABELA_SYNC_BANCADAS_WIRE),
         _ => Err(Erro::Invalido(format!("tabela desconhecida: {tabela}"))),
     }
 }
@@ -828,7 +829,7 @@ fn bloqueado_por_anti_ressurreicao(conn: &Connection, op: &SyncOp) -> Res<bool> 
 fn aplicar_tombstone(
     conn: &Connection,
     op: &SyncOp,
-    bancada_dir: Option<&Path>,
+    workspace_dir: Option<&Path>,
     opcoes: &OpcoesAplicacao,
     acoes_disco: Option<&mut Vec<AcaoDiscoArquivoPendente>>,
 ) -> Res<DesfechoUnico> {
@@ -1135,7 +1136,7 @@ fn aplicar_tombstone(
                     if let Some(lista) = acoes_disco {
                         lista.push(acao);
                     }
-                } else if let Some(dir) = bancada_dir {
+                } else if let Some(dir) = workspace_dir {
                     let backup = crate::sync::arquivos::executar_acao_disco_arquivo_pos_commit(
                         conn, dir, &acao,
                     )?;
@@ -1146,7 +1147,7 @@ fn aplicar_tombstone(
             }
         }
 
-        "workspaces" => {
+        crate::contratos_v1::TABELA_SYNC_BANCADAS_WIRE => {
             let local_hlc: Option<String> = conn
                 .query_row(
                     "SELECT hlc FROM workspaces WHERE uuid = ?1",
@@ -2181,7 +2182,7 @@ fn mesclar_props_e_hlc(
 fn aplicar_upsert(
     conn: &Connection,
     op: &SyncOp,
-    bancada_dir: Option<&Path>,
+    workspace_dir: Option<&Path>,
     opcoes: &OpcoesAplicacao,
     acoes_disco: Option<&mut Vec<AcaoDiscoArquivoPendente>>,
 ) -> ResTrad<DesfechoUnico> {
@@ -2218,16 +2219,16 @@ fn aplicar_upsert(
         "propriedades" => aplicar_upsert_propriedades(conn, op),
         "tipo_propriedades" => aplicar_upsert_tipo_propriedades(conn, op),
         "modelos" => aplicar_upsert_modelos(conn, op),
-        "itens" => aplicar_upsert_itens(conn, op, bancada_dir),
+        "itens" => aplicar_upsert_itens(conn, op, workspace_dir),
         "notas" => aplicar_upsert_notas(conn, op),
         "visoes" => aplicar_upsert_visoes(conn, op),
         "versoes" => aplicar_upsert_versoes(conn, op),
         "consultas" => aplicar_upsert_consultas(conn, op),
         "conversas" => aplicar_upsert_conversas(conn, op),
-        "conversa_eventos" => aplicar_upsert_conversa_eventos(conn, op, bancada_dir),
-        "conversa_tarefas" => aplicar_upsert_conversa_tarefas(conn, op, bancada_dir),
-        "sync_arquivos" => aplicar_upsert_sync_arquivos(conn, op, bancada_dir, opcoes, acoes_disco),
-        "workspaces" => aplicar_upsert_workspaces(conn, op),
+        "conversa_eventos" => aplicar_upsert_conversa_eventos(conn, op, workspace_dir),
+        "conversa_tarefas" => aplicar_upsert_conversa_tarefas(conn, op, workspace_dir),
+        "sync_arquivos" => aplicar_upsert_sync_arquivos(conn, op, workspace_dir, opcoes, acoes_disco),
+        crate::contratos_v1::TABELA_SYNC_BANCADAS_WIRE => aplicar_upsert_bancadas(conn, op),
         outra => Err(ErroTraducao::Invalido(format!(
             "tabela não suportada: {outra}"
         ))),
@@ -2512,7 +2513,7 @@ fn aplicar_upsert_modelos(conn: &Connection, op: &SyncOp) -> ResTrad<DesfechoUni
 fn aplicar_upsert_itens(
     conn: &Connection,
     op: &SyncOp,
-    bancada_dir: Option<&Path>,
+    workspace_dir: Option<&Path>,
 ) -> ResTrad<DesfechoUnico> {
     let p = &op.payload;
     let uuid = campo_str(p, "uuid")
@@ -2527,7 +2528,7 @@ fn aplicar_upsert_itens(
     let corpo = campo_str_ou(p, "corpo", "");
     let pasta = match campo_str_opt(p, "pasta") {
         Some(s) if !s.is_empty() => {
-            let loc = relativo_para_local(&s, bancada_dir)?;
+            let loc = relativo_para_local(&s, workspace_dir)?;
             if loc.is_empty() { None } else { Some(loc) }
         }
         Some(_) => None,
@@ -3334,7 +3335,7 @@ fn seq_livre_no_ramo(conn: &Connection, ramo_id: i64, seq_preferido: i64) -> Res
 fn aplicar_upsert_conversa_eventos(
     conn: &Connection,
     op: &SyncOp,
-    bancada_dir: Option<&Path>,
+    workspace_dir: Option<&Path>,
 ) -> ResTrad<DesfechoUnico> {
     let p = &op.payload;
     let evento_uuid = campo_str(p, "evento_uuid")
@@ -3351,7 +3352,7 @@ fn aplicar_upsert_conversa_eventos(
     let tipo = campo_str_ou(p, "tipo", "");
     let dados_raw = p.get("dados").cloned().unwrap_or_else(|| json!({}));
     let dados_local =
-        evento_dados_para_local_tolerante(conn, &tipo, &dados_raw, bancada_dir, Some(&op.hlc))?;
+        evento_dados_para_local_tolerante(conn, &tipo, &dados_raw, workspace_dir, Some(&op.hlc))?;
     let hora = campo_str_ou(p, "hora", &db::agora());
     let mand_gen = campo_i64_ou(p, "mandatario_geracao", 0);
     let revisao = campo_i64_ou(p, "revisao", 1);
@@ -3618,7 +3619,7 @@ fn aplicar_cortar(conn: &Connection, op: &SyncOp) -> ResTrad<DesfechoUnico> {
 fn aplicar_upsert_conversa_tarefas(
     conn: &Connection,
     op: &SyncOp,
-    bancada_dir: Option<&Path>,
+    workspace_dir: Option<&Path>,
 ) -> ResTrad<DesfechoUnico> {
     let p = &op.payload;
     let uuid = campo_str(p, "uuid")
@@ -3648,13 +3649,13 @@ fn aplicar_upsert_conversa_tarefas(
     // caminhos externos absolutos jamais entram em `pasta`.
     let pasta_rel_raw = campo_str_ou(p, "pasta_rel", "");
     let pasta_rel_trim = pasta_rel_raw.trim();
-    let (pasta_local, pasta_rel_segura) = if pasta_rel_trim == "@bancada"
-        || pasta_rel_trim.starts_with("@bancada/")
-        || pasta_rel_trim.starts_with("@bancada\\")
+    let (pasta_local, pasta_rel_segura) = if pasta_rel_trim == PREFIXO_PORTATIL
+        || resto_portatil_barra(pasta_rel_trim).is_some()
+        || resto_portatil(pasta_rel_trim).is_some()
     {
-        let resolvido = relativo_para_local(pasta_rel_trim, bancada_dir)?;
-        let norm_rel = if pasta_rel_trim == "@bancada" {
-            "@bancada".to_string()
+        let resolvido = relativo_para_local(pasta_rel_trim, workspace_dir)?;
+        let norm_rel = if pasta_rel_trim == PREFIXO_PORTATIL {
+            PREFIXO_PORTATIL.to_string()
         } else {
             pasta_rel_trim.replace('\\', "/")
         };
@@ -3787,7 +3788,7 @@ fn aplicar_upsert_conversa_tarefas(
 fn aplicar_upsert_sync_arquivos(
     conn: &Connection,
     op: &SyncOp,
-    bancada_dir: Option<&Path>,
+    workspace_dir: Option<&Path>,
     opcoes: &OpcoesAplicacao,
     acoes_disco: Option<&mut Vec<AcaoDiscoArquivoPendente>>,
 ) -> ResTrad<DesfechoUnico> {
@@ -4141,7 +4142,7 @@ fn aplicar_upsert_sync_arquivos(
         if let Some(lista) = acoes_disco {
             lista.push(acao);
         }
-    } else if let Some(dir) = bancada_dir {
+    } else if let Some(dir) = workspace_dir {
         let backup = arquivos::executar_acao_disco_arquivo_pos_commit(conn, dir, &acao)?;
         if backup.is_some() {
             conflito_salvo = true;
@@ -4154,8 +4155,8 @@ fn aplicar_upsert_sync_arquivos(
     })
 }
 
-// 14. workspaces (lista sincronizável de workspaces da bancada)
-fn aplicar_upsert_workspaces(conn: &Connection, op: &SyncOp) -> ResTrad<DesfechoUnico> {
+// 14. Bancadas sincronizáveis do workspace
+fn aplicar_upsert_bancadas(conn: &Connection, op: &SyncOp) -> ResTrad<DesfechoUnico> {
     let p = &op.payload;
     let uuid = campo_str(p, "uuid")
         .map(str::trim)
@@ -4176,7 +4177,7 @@ fn aplicar_upsert_workspaces(conn: &Connection, op: &SyncOp) -> ResTrad<Desfecho
         .ok_or_else(|| ErroTraducao::Invalido("workspaces sem chave".into()))?;
     let nome = campo_str_opt(p, "nome")
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && !(chave == "geral" && s == "Bancada"));
+        .filter(|s| !s.is_empty() && !crate::contratos_v1::eh_sentinela_bancada_geral(chave, s));
     let usado_em = campo_i64_ou(p, "usado_em", 0);
     let arquivado_em = if chave == "geral" {
         None
@@ -4239,6 +4240,53 @@ fn aplicar_upsert_workspaces(conn: &Connection, op: &SyncOp) -> ResTrad<Desfecho
 #[cfg(test)]
 mod testes {
     use super::*;
+
+    #[test]
+    fn kat_v075_sentinelas_da_mesa_geral_vindas_da_rede_viram_none() {
+        use crate::db::{EntradaBancadaLocal, listar_bancadas, upsert_bancada};
+        use crate::sync::identidade::agora_ms;
+        use crate::sync::log::ler_ops_desde;
+
+        let bid = "22222222-3333-4444-8555-777777777777";
+        let com_bid = |c: &Connection| {
+            c.execute(
+                "INSERT INTO sync_meta (chave, valor) VALUES ('bancada_id', ?1) \
+                 ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor",
+                [bid],
+            )
+            .unwrap();
+        };
+        let dev_a = DeviceLocal::para_teste("dev-sent-a", "linux");
+        let ca = abrir_em_memoria_com_device(&dev_a).unwrap();
+        com_bid(&ca);
+        upsert_bancada(
+            &ca,
+            &EntradaBancadaLocal { chave: "geral".into(), nome: Some("Minha Mesa".into()), usado_em: 1000, arquivado_em: None },
+        )
+        .unwrap();
+        let op = ler_ops_desde(&ca, 0, 100)
+            .unwrap()
+            .into_iter()
+            .rev()
+            .find(|o| o.tabela == crate::contratos_v1::TABELA_SYNC_BANCADAS_WIRE)
+            .expect("op de workspaces");
+
+        for (nome, esperado) in [
+            ("Bancada", None),
+            ("Workspace", None),
+            ("Geral", None),
+            ("Minha Mesa", Some("Minha Mesa")),
+        ] {
+            let dev_b = DeviceLocal::para_teste("dev-sent-b", "windows");
+            let cb = abrir_em_memoria_com_device(&dev_b).unwrap();
+            com_bid(&cb);
+            let mut op_b = op.clone();
+            op_b.payload["nome"] = json!(nome);
+            aplicar_op_remota(&cb, &op_b, &dev_b, agora_ms(), None).unwrap();
+            let g = listar_bancadas(&cb).unwrap().into_iter().find(|w| w.chave == "geral").unwrap();
+            assert_eq!(g.nome.as_deref(), esperado, "nome {nome:?}");
+        }
+    }
     use crate::db::abrir_em_memoria_com_device;
     use crate::sync::identidade::{Hlc, TETO_DERIVA_FUTURA_MS};
     use crate::sync::log::podar_tombstones;
@@ -5154,7 +5202,7 @@ mod testes {
     #[test]
     fn conversas_preserva_campos_locais_tarefas_bloqueia_pasta_externa_e_fts5_nao_duplica() {
         let (conn, dev) = nova_replica("dev-seg");
-        let bancada = Path::new("/tmp/bancada-teste-seg");
+        let workspace = Path::new("/tmp/bancada-teste-seg");
 
         // 1. Conversa existente com campos estritamente locais preenchidos
         conn.execute(
@@ -5187,7 +5235,7 @@ mod testes {
                 "mandatario_geracao": 2
             }),
         );
-        aplicar_op_remota(&conn, &op_conv_upd, &dev, BASE_MS + 100, Some(bancada)).unwrap();
+        aplicar_op_remota(&conn, &op_conv_upd, &dev, BASE_MS + 100, Some(workspace)).unwrap();
 
         let (titulo, sessao, sessao_ag, cwd, yolo): (String, Option<String>, Option<String>, Option<String>, i64) = conn
             .query_row(
@@ -5221,7 +5269,7 @@ mod testes {
                 "estado": {}
             }),
         );
-        aplicar_op_remota(&conn, &op_conv_nova, &dev, BASE_MS + 100, Some(bancada)).unwrap();
+        aplicar_op_remota(&conn, &op_conv_nova, &dev, BASE_MS + 100, Some(workspace)).unwrap();
         let (s2, sa2, cwd2, yolo2): (Option<String>, Option<String>, Option<String>, i64) = conn
             .query_row(
                 "SELECT sessao, sessao_agente, cwd, yolo FROM conversas WHERE uuid = 'uuid-conv-nova'",
@@ -5252,7 +5300,7 @@ mod testes {
                 "pasta_rel": "/etc/shadow"
             }),
         );
-        aplicar_op_remota(&conn, &op_t_ext, &dev, BASE_MS + 100, Some(bancada)).unwrap();
+        aplicar_op_remota(&conn, &op_t_ext, &dev, BASE_MS + 100, Some(workspace)).unwrap();
         let (p_ext, pr_ext): (String, String) = conn
             .query_row("SELECT pasta, pasta_rel FROM conversa_tarefas WHERE uuid = 'uuid-t-ext'", [], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap();
@@ -5278,11 +5326,11 @@ mod testes {
                 "pasta_rel": "@bancada/itens/abc1234"
             }),
         );
-        aplicar_op_remota(&conn, &op_t_int, &dev, BASE_MS + 100, Some(bancada)).unwrap();
+        aplicar_op_remota(&conn, &op_t_int, &dev, BASE_MS + 100, Some(workspace)).unwrap();
         let p_int: String = conn
             .query_row("SELECT pasta FROM conversa_tarefas WHERE uuid = 'uuid-t-int'", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(p_int, bancada.join("itens/abc1234").to_string_lossy().as_ref());
+        assert_eq!(p_int, workspace.join("itens/abc1234").to_string_lossy().as_ref());
 
         // 3. FTS5 e menções em itens e notas: atualizações múltiplas não duplicam entradas em busca nem mencoes
         let h1 = hlc(BASE_MS + 14, 0, "dev-remoto");
@@ -5340,7 +5388,7 @@ mod testes {
 
         // Abre transação externa para provar que SavepointGuard funciona aninhado
         let tx = conn.transaction().unwrap();
-        let bancada = Path::new("/tmp/bancada-12-ap");
+        let workspace = Path::new("/tmp/bancada-12-ap");
 
         let ops = vec![
             op_remota("o1", "dev-r", &hlc(BASE_MS + 1, 0, "dev-r"), "tipos", "u-tipo", "upsert", None, json!({ "uuid": "u-tipo", "nome": "Tipo12" })),
@@ -5358,7 +5406,7 @@ mod testes {
         ];
 
         for op in &ops {
-            let r = aplicar_op_remota(&tx, op, &dev, BASE_MS + 100, Some(bancada)).unwrap();
+            let r = aplicar_op_remota(&tx, op, &dev, BASE_MS + 100, Some(workspace)).unwrap();
             assert!(matches!(r, ResultadoAplicacao::Aplicada { .. }), "falha em {}: {r:?}", op.tabela);
         }
         tx.commit().unwrap();
@@ -6282,10 +6330,10 @@ mod testes {
     }
 
     #[test]
-    fn workspaces_roundtrip_p1_lww_e_reabertura_apos_tombstone() {
+    fn bancadas_roundtrip_p1_lww_e_reabertura_apos_tombstone() {
         use crate::db::{
-            EntradaWorkspaceLocal, criar_item, criar_tipo, esquecer_workspace, listar_workspaces,
-            upsert_workspace,
+            EntradaBancadaLocal, criar_item, criar_tipo, esquecer_bancada, listar_bancadas,
+            upsert_bancada,
         };
         use crate::sync::identidade::agora_ms;
         use crate::sync::log::ler_ops_desde;
@@ -6322,9 +6370,9 @@ mod testes {
             .unwrap();
 
         // 1. Criar, renomear, arquivar, desarquivar e propagar A -> B
-        upsert_workspace(
+        upsert_bancada(
             &ca,
-            &EntradaWorkspaceLocal {
+            &EntradaBancadaLocal {
                 chave: format!("item:{id_a}"),
                 nome: Some("Nome 1".into()),
                 usado_em: 1000,
@@ -6332,9 +6380,9 @@ mod testes {
             },
         )
         .unwrap();
-        upsert_workspace(
+        upsert_bancada(
             &ca,
-            &EntradaWorkspaceLocal {
+            &EntradaBancadaLocal {
                 chave: format!("item:{id_a}"),
                 nome: Some("Nome 2".into()),
                 usado_em: 1100,
@@ -6348,16 +6396,16 @@ mod testes {
             let r = aplicar_op_remota(&cb, op, &dev_b, agora_ms(), None).unwrap();
             assert!(matches!(r, ResultadoAplicacao::Aplicada { .. }));
         }
-        let lista_b = listar_workspaces(&cb).unwrap();
+        let lista_b = listar_bancadas(&cb).unwrap();
         assert_eq!(lista_b.len(), 1);
         assert_eq!(lista_b[0].chave, format!("item:{id_b}"));
         assert_eq!(lista_b[0].nome.as_deref(), Some("Nome 2"));
         assert_eq!(lista_b[0].arquivado_em, Some(1100));
 
         // Desarquivar em A e propagar
-        upsert_workspace(
+        upsert_bancada(
             &ca,
-            &EntradaWorkspaceLocal {
+            &EntradaBancadaLocal {
                 chave: format!("item:{id_a}"),
                 nome: Some("Nome 2".into()),
                 usado_em: 1200,
@@ -6370,7 +6418,7 @@ mod testes {
         for op in &ops_desarq {
             aplicar_op_remota(&cb, op, &dev_b, agora_ms(), None).unwrap();
         }
-        assert!(listar_workspaces(&cb).unwrap()[0].arquivado_em.is_none());
+        assert!(listar_bancadas(&cb).unwrap()[0].arquivado_em.is_none());
 
         // 2. LWW concorrente (incluindo colisão UNIQUE(chave) com outro uuid)
         let ws_uuid = lista_b[0].uuid.clone();
@@ -6395,7 +6443,7 @@ mod testes {
             aplicar_op_remota(&cb, &op_antiga, &dev_b, agora_ms(), None).unwrap(),
             ResultadoAplicacao::IgnoradaAntigaOuTombstone
         );
-        assert_eq!(listar_workspaces(&cb).unwrap()[0].nome.as_deref(), Some("Nome 2"));
+        assert_eq!(listar_bancadas(&cb).unwrap()[0].nome.as_deref(), Some("Nome 2"));
 
         // Colisão UNIQUE(chave) com outro UUID antigo perde; novo vence
         let op_colisao_antiga = op_remota(
@@ -6420,19 +6468,19 @@ mod testes {
         );
 
         // 3. Esquecer (tombstone) propaga para B e remove da listagem
-        assert!(esquecer_workspace(&ca, &format!("item:{id_a}")).unwrap());
+        assert!(esquecer_bancada(&ca, &format!("item:{id_a}")).unwrap());
         let ops_tomb = ler_ops_desde(&ca, seq_a, 100).unwrap();
         seq_a = ops_tomb.last().unwrap().seq;
         for op in &ops_tomb {
             let r = aplicar_op_remota(&cb, op, &dev_b, agora_ms(), None).unwrap();
             assert!(matches!(r, ResultadoAplicacao::Aplicada { .. }));
         }
-        assert!(listar_workspaces(&cb).unwrap().is_empty());
+        assert!(listar_bancadas(&cb).unwrap().is_empty());
 
         // Reabertura após tombstone com HLC mais novo recria o workspace em ambos
-        upsert_workspace(
+        upsert_bancada(
             &ca,
-            &EntradaWorkspaceLocal {
+            &EntradaBancadaLocal {
                 chave: format!("item:{id_a}"),
                 nome: Some("Reaberto".into()),
                 usado_em: 5000,
@@ -6445,15 +6493,15 @@ mod testes {
             let r = aplicar_op_remota(&cb, op, &dev_b, agora_ms(), None).unwrap();
             assert!(matches!(r, ResultadoAplicacao::Aplicada { .. }));
         }
-        let lista_b_final = listar_workspaces(&cb).unwrap();
+        let lista_b_final = listar_bancadas(&cb).unwrap();
         assert_eq!(lista_b_final.len(), 1);
         assert_eq!(lista_b_final[0].nome.as_deref(), Some("Reaberto"));
     }
 
     #[test]
-    fn workspaces_chegada_fora_de_ordem_antes_do_item() {
+    fn bancadas_chegada_fora_de_ordem_antes_do_item() {
         use crate::db::{
-            EntradaWorkspaceLocal, criar_item, criar_tipo, listar_workspaces, upsert_workspace,
+            EntradaBancadaLocal, criar_item, criar_tipo, listar_bancadas, upsert_bancada,
         };
         use crate::sync::identidade::agora_ms;
         use crate::sync::log::ler_ops_desde;
@@ -6481,9 +6529,9 @@ mod testes {
         let ops_item = ler_ops_desde(&ca, 0, 100).unwrap();
         let seq_pos_item = ops_item.last().unwrap().seq;
 
-        upsert_workspace(
+        upsert_bancada(
             &ca,
-            &EntradaWorkspaceLocal {
+            &EntradaBancadaLocal {
                 chave: format!("item:{id_a}"),
                 nome: Some("WS Antecipado".into()),
                 usado_em: 7777,
@@ -6503,7 +6551,7 @@ mod testes {
         assert_eq!(inbox_qtd, 0, "op de workspaces não pode travar sync_inbox");
 
         // Fica oculta em listar_workspaces, mas permanece gravada no banco
-        assert!(listar_workspaces(&cb).unwrap().is_empty());
+        assert!(listar_bancadas(&cb).unwrap().is_empty());
         let gravados: i64 = cb
             .query_row("SELECT COUNT(*) FROM workspaces", [], |r| r.get(0))
             .unwrap();
@@ -6513,7 +6561,7 @@ mod testes {
         for op in &ops_item {
             aplicar_op_remota(&cb, op, &dev_b, agora_ms(), None).unwrap();
         }
-        let lista = listar_workspaces(&cb).unwrap();
+        let lista = listar_bancadas(&cb).unwrap();
         assert_eq!(lista.len(), 1);
         assert_eq!(lista[0].nome.as_deref(), Some("WS Antecipado"));
         assert_eq!(lista[0].doc_titulo.as_deref(), Some("Chega Depois"));

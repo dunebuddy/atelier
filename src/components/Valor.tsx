@@ -1,5 +1,5 @@
 import { ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { BotaoWorkspace } from "./BotaoWorkspace";
+import { BotaoBancada } from "./BotaoBancada";
 import {
   CalendarDays, Clock, ExternalLink, Flag, Hash, Link2, Mail, PenLine, Phone, Plus, SquareCheck, Tag, Tags, Waypoints, X,
 } from "lucide-react";
@@ -519,7 +519,7 @@ export function ChipItem({ esquema, r, codigo, remover, comStatus }: {
       </button>
       {(r || remover) && (
         <span className="acoes-linha">
-          {r && <BotaoWorkspace esquema={esquema} item={r} tam={11} classe="botao-ws rel-ws" />}
+          {r && <BotaoBancada esquema={esquema} item={r} tam={11} classe="botao-ws rel-ws" />}
           {r && <Estrela item={{ id: r.id, favorito }} tam={11} classe="estrela-linha" aoMudar={setFavorito} />}
           {remover && <button className="rel-tirar" title="Desligar" onClick={(e) => { e.stopPropagation(); remover(); }}><X size={11} /></button>}
         </span>

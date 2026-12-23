@@ -1,8 +1,9 @@
-//! Bancadas: cada bancada é uma pasta com tudo dentro (o banco `atelier.db` e as pastas dos itens em `itens/`).
+//! Workspaces: cada workspace é uma pasta com tudo dentro (o banco `atelier.db` e as pastas dos itens em `itens/`).
 //! Uma por cliente ou contexto, como o vault do Obsidian.
 //!
 //! Fora delas só existe a pasta do atelier na home (`~/atelier`, ou `ATELIER_HOME`), com o `config.toml`
-//! (preferências e lista de bancadas) e, por padrão, as bancadas em `~/atelier/bancadas/`. Vale para Windows e Linux.
+//! (preferências e lista de workspaces) e, por padrão, os workspaces novos em `~/atelier/workspaces/` (desde a v0.8.0;
+//! os criados antes continuam em `~/atelier/bancadas/` e abrem pelo caminho do `config.toml`). Vale para Windows e Linux.
 
 use crate::db::{Erro, Res};
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,7 @@ use std::path::{Path, PathBuf};
 pub const ARQUIVO_BANCO: &str = "atelier.db";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct Bancada {
+pub struct Workspace {
     pub nome: String,
     pub caminho: String,
 }
@@ -164,15 +165,17 @@ pub struct ConfigRede {
     /// endereços manuais ou aprendidos indexados por `device_id`
     #[serde(default)]
     pub enderecos_pares: std::collections::BTreeMap<String, Vec<String>>,
-    /// Selective Sync local: lista explícita de `bancada_id`s habilitadas nesta máquina.
-    /// `None` = modo legado/compatibilidade (sincroniza todas do catálogo, exceto `bancadas_ocultas`).
+    /// Selective Sync local: lista explícita de IDs de workspaces habilitados nesta máquina.
+    /// `None` = modo legado/compatibilidade (sincroniza todos do catálogo, exceto `workspaces_ocultos`).
     /// Estritamente local — nunca sincronizado via preferências globais.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bancadas_sincronizadas: Option<Vec<String>>,
-    /// Bancadas marcadas como privadas/ocultas nesta máquina: nunca são publicadas nem sincronizadas.
+    #[serde(rename = "bancadas_sincronizadas", alias = "workspaces_sincronizados")]
+    pub workspaces_sincronizados: Option<Vec<String>>,
+    /// Workspaces marcados como privados/ocultos nesta máquina: nunca são publicados nem sincronizados.
     /// Estritamente local — nunca sincronizado via preferências globais.
     #[serde(default)]
-    pub bancadas_ocultas: Vec<String>,
+    #[serde(rename = "bancadas_ocultas", alias = "workspaces_ocultos")]
+    pub workspaces_ocultos: Vec<String>,
 }
 
 fn rede_desligada() -> String {
@@ -192,8 +195,8 @@ impl Default for ConfigRede {
             descoberta_lan: true,
             controle_remoto_bloqueado: false,
             enderecos_pares: std::collections::BTreeMap::new(),
-            bancadas_sincronizadas: None,
-            bancadas_ocultas: Vec::new(),
+            workspaces_sincronizados: None,
+            workspaces_ocultos: Vec::new(),
         }
     }
 }
@@ -389,7 +392,7 @@ pub struct ConfigLocal {
     #[serde(default)]
     pub conversas_companion_permitidas: std::collections::BTreeSet<String>,
     /// Companions (`device_id`) restringidos localmente a modo somente leitura (não enviam texto nem aprovam
-    /// permissões). Ausente da lista = liberado por padrão em todas as bancadas autorizadas ao celular.
+    /// permissões). Ausente da lista = liberado por padrão em todos os workspaces autorizados ao celular.
     /// Estritamente local: nunca entra no sync P1.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub companions_somente_leitura: std::collections::BTreeSet<String>,
@@ -405,7 +408,8 @@ pub struct Config {
     #[serde(default)]
     pub local: ConfigLocal,
     #[serde(default)]
-    pub bancadas: Vec<Bancada>,
+    #[serde(rename = "bancadas", alias = "workspaces")]
+    pub workspaces: Vec<Workspace>,
 }
 
 /// `~/atelier` (ou `ATELIER_HOME`, para testes).
@@ -473,9 +477,109 @@ pub fn fechar_pedido(linha: &str, url: &str) -> Res<()> {
     Ok(())
 }
 
-/// Onde nascem as bancadas novas por padrão.
+/// Nome da pasta, dentro da pasta do atelier, onde nascem os workspaces novos (desde a v0.8.0).
+pub const PASTA_WORKSPACES_NOVOS: &str = "workspaces";
+
+/// Nome da pasta, dentro da pasta do atelier, dos workspaces criados até a v0.7.x. As pastas que já
+/// estão lá **não** são movidas: cada workspace abre do caminho cadastrado no `config.toml`.
+pub const PASTA_BANCADAS_LEGADA: &str = "bancadas";
+
+/// Onde nascem os workspaces novos: `~/atelier/workspaces/`.
+pub fn pasta_workspaces_novos() -> PathBuf {
+    pasta_workspaces_novos_em(&pasta_atelier())
+}
+
+/// [`pasta_workspaces_novos`] sobre uma pasta do atelier explícita (testes e gerente da rede).
+pub fn pasta_workspaces_novos_em(pasta_atelier: &Path) -> PathBuf {
+    pasta_atelier.join(PASTA_WORKSPACES_NOVOS)
+}
+
+/// Onde moram os workspaces criados até a v0.7.x: `~/atelier/bancadas/`.
+pub fn pasta_bancadas_legada() -> PathBuf {
+    pasta_bancadas_legada_em(&pasta_atelier())
+}
+
+/// [`pasta_bancadas_legada`] sobre uma pasta do atelier explícita.
+pub fn pasta_bancadas_legada_em(pasta_atelier: &Path) -> PathBuf {
+    pasta_atelier.join(PASTA_BANCADAS_LEGADA)
+}
+
+/// As raízes padrão de workspaces que nunca podem ser apagadas nem usadas como workspace: a nova
+/// (`workspaces/`) e a legada (`bancadas/`).
+pub fn raizes_workspaces_em(pasta_atelier: &Path) -> [PathBuf; 2] {
+    [pasta_workspaces_novos_em(pasta_atelier), pasta_bancadas_legada_em(pasta_atelier)]
+}
+
+/// Onde nascem os workspaces novos por padrão (a tela sugere `<raiz>/<slug>`).
 pub fn raiz_sugerida() -> PathBuf {
-    pasta_atelier().join("bancadas")
+    pasta_workspaces_novos()
+}
+
+/// Nome de pasta seguro a partir do nome do workspace: ASCII minúsculo, hífens no lugar do resto.
+pub fn slug_pasta(nome: &str) -> String {
+    let mut out = String::new();
+    let mut ultimo_hifen = false;
+    for ch in nome.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            ultimo_hifen = false;
+        } else if !ultimo_hifen && !out.is_empty() {
+            out.push('-');
+            ultimo_hifen = true;
+        }
+    }
+    let limpo = out.trim_matches('-').to_string();
+    if limpo.is_empty() { "workspace".to_string() } else { limpo }
+}
+
+/// O nome de pasta `nome` já está tomado em alguma das duas raízes ou por um workspace do `config.toml`?
+/// A comparação ignora maiúsculas (o `curto` do Swarm e o Windows não distinguem).
+fn nome_pasta_ocupado(pasta_atelier: &Path, nome: &str, cfg: &Config) -> bool {
+    if raizes_workspaces_em(pasta_atelier).iter().any(|r| existe_sem_caixa(r, nome)) {
+        return true;
+    }
+    // separa por `/` e `\` nos dois sistemas: o config pode ter vindo de outra máquina
+    cfg.workspaces.iter().any(|b| {
+        b.caminho
+            .trim()
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .is_some_and(|f| f.eq_ignore_ascii_case(nome))
+    })
+}
+
+/// Existe em `raiz` uma entrada chamada `nome`, a menos da maiúscula?
+fn existe_sem_caixa(raiz: &Path, nome: &str) -> bool {
+    if raiz.join(nome).exists() {
+        return true;
+    }
+    std::fs::read_dir(raiz)
+        .map(|it| it.flatten().any(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(nome)))
+        .unwrap_or(false)
+}
+
+/// Pasta livre para um workspace novo chamado `nome_base` (já em slug), sempre em
+/// `<pasta_atelier>/workspaces/`. Confere as **duas** raízes (`workspaces/` e `bancadas/`) e os
+/// caminhos cadastrados no `config.toml`, para nunca existirem dois workspaces com a mesma pasta
+/// final (o que colidiria no `curto` do Swarm). Ocupado: tenta `-2`, `-3`, ...
+pub fn proximo_caminho_livre_em(pasta_atelier: &Path, nome_base: &str, cfg: &Config) -> PathBuf {
+    let base = pasta_workspaces_novos_em(pasta_atelier);
+    if !nome_pasta_ocupado(pasta_atelier, nome_base, cfg) {
+        return base.join(nome_base);
+    }
+    for n in 2..10_000 {
+        let c = format!("{nome_base}-{n}");
+        if !nome_pasta_ocupado(pasta_atelier, &c, cfg) {
+            return base.join(c);
+        }
+    }
+    base.join(format!("{nome_base}-{}", uuid::Uuid::new_v4()))
+}
+
+/// Caminho sugerido para um workspace novo chamado `nome`, na pasta padrão do atelier.
+pub fn sugerir_caminho(nome: &str, cfg: &Config) -> PathBuf {
+    proximo_caminho_livre_em(&pasta_atelier(), &slug_pasta(nome), cfg)
 }
 
 pub fn carregar() -> Config {
@@ -545,15 +649,15 @@ pub fn banco_da(caminho: &str) -> PathBuf {
     Path::new(caminho).join(ARQUIVO_BANCO)
 }
 
-/// Prepara a pasta da bancada (cria se não existir). Serve para bancada nova e para abrir uma existente.
+/// Prepara a pasta do workspace, para criação ou abertura.
 pub fn preparar(caminho: &str) -> Res<()> {
     let p = Path::new(caminho);
     if !p.is_absolute() {
         return Err(Erro::Invalido(
-            "use um caminho absoluto (ex.: C:\\Users\\paulo\\atelier\\bancadas\\trabalho ou /home/paulo/atelier/bancadas/trabalho)".into(),
+            "use um caminho absoluto (ex.: C:\\Users\\paulo\\atelier\\workspaces\\trabalho ou /home/paulo/atelier/workspaces/trabalho)".into(),
         ));
     }
-    std::fs::create_dir_all(p.join("itens")).map_err(|e| Erro::Invalido(format!("não criei a bancada em {p:?}: {e}")))
+    std::fs::create_dir_all(p.join("itens")).map_err(|e| Erro::Invalido(format!("não criei o workspace em {p:?}: {e}")))
 }
 
 fn normalizar(caminho: &str) -> String {
@@ -564,37 +668,37 @@ fn normalizar(caminho: &str) -> String {
 }
 
 impl Config {
-    pub fn ativa(&self) -> Option<&Bancada> {
+    pub fn ativa(&self) -> Option<&Workspace> {
         let a = self.ativa.as_deref()?;
-        self.bancadas.iter().find(|b| mesmo_caminho(&b.caminho, a))
+        self.workspaces.iter().find(|b| mesmo_caminho(&b.caminho, a))
     }
 
     fn achar(&self, caminho: &str) -> Option<usize> {
-        self.bancadas.iter().position(|b| mesmo_caminho(&b.caminho, caminho))
+        self.workspaces.iter().position(|b| mesmo_caminho(&b.caminho, caminho))
     }
 
-    /// Acrescenta (ou reaproveita) uma bancada na lista. Nome vazio = nome da pasta.
-    pub fn acrescentar(&mut self, nome: &str, caminho: &str) -> Res<Bancada> {
+    /// Acrescenta (ou reaproveita) um workspace na lista. Nome vazio = nome da pasta.
+    pub fn acrescentar(&mut self, nome: &str, caminho: &str) -> Res<Workspace> {
         let caminho = normalizar(caminho);
         preparar(&caminho)?;
         if let Some(i) = self.achar(&caminho) {
-            return Ok(self.bancadas[i].clone());
+            return Ok(self.workspaces[i].clone());
         }
         let nome = match nome.trim() {
-            "" => Path::new(&caminho).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or("Bancada".into()),
+            "" => Path::new(&caminho).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or("Workspace".into()),
             n => n.to_string(),
         };
-        let b = Bancada { nome, caminho };
-        self.bancadas.push(b.clone());
+        let b = Workspace { nome, caminho };
+        self.workspaces.push(b.clone());
         Ok(b)
     }
 
     pub fn renomear(&mut self, caminho: &str, nome: &str) -> Res<()> {
-        let i = self.achar(&normalizar(caminho)).ok_or(Erro::NaoEncontrado("bancada".into()))?;
+        let i = self.achar(&normalizar(caminho)).ok_or(Erro::NaoEncontrado("workspace".into()))?;
         if nome.trim().is_empty() {
-            return Err(Erro::Invalido("a bancada precisa de nome".into()));
+            return Err(Erro::Invalido("o workspace precisa de nome".into()));
         }
-        self.bancadas[i].nome = nome.trim().to_string();
+        self.workspaces[i].nome = nome.trim().to_string();
         Ok(())
     }
 
@@ -602,21 +706,31 @@ impl Config {
     pub fn remover(&mut self, caminho: &str) -> Res<()> {
         let caminho = normalizar(caminho);
         if self.ativa.as_deref().is_some_and(|a| mesmo_caminho(a, &caminho)) {
-            return Err(Erro::Invalido("troque de bancada antes de tirar esta da lista".into()));
+            return Err(Erro::Invalido("troque de workspace antes de tirá-lo da lista".into()));
         }
-        let i = self.achar(&caminho).ok_or(Erro::NaoEncontrado("bancada".into()))?;
-        self.bancadas.remove(i);
+        let i = self.achar(&caminho).ok_or(Erro::NaoEncontrado("workspace".into()))?;
+        self.workspaces.remove(i);
         Ok(())
     }
 
-    /// Bancada para abrir agora: a ativa; se não houver nenhuma, cria a "Principal".
-    pub fn garantir_ativa(&mut self) -> Res<Bancada> {
+    /// Workspace para abrir agora: o ativo. Se não houver nenhum, cria a "Principal".
+    pub fn garantir_ativa(&mut self) -> Res<Workspace> {
         if let Some(b) = self.ativa().cloned() {
             return Ok(b);
         }
-        let b = match self.bancadas.first().cloned() {
+        let b = match self.workspaces.first().cloned() {
             Some(b) => b,
-            None => self.acrescentar("Principal", &raiz_sugerida().join("principal").to_string_lossy())?,
+            None => {
+                // Instalação antiga sem lista no config: reaproveita a `bancadas/principal` que já
+                // tem banco; senão, a nova nasce em `workspaces/principal`.
+                let legada = pasta_bancadas_legada().join("principal");
+                let caminho = if banco_da(&legada.to_string_lossy()).exists() {
+                    legada
+                } else {
+                    raiz_sugerida().join("principal")
+                };
+                self.acrescentar("Principal", &caminho.to_string_lossy())?
+            }
         };
         self.ativa = Some(b.caminho.clone());
         Ok(b)
@@ -627,10 +741,99 @@ impl Config {
 mod testes {
     use super::*;
 
+    // ---------- fundação de disco da v0.8.0 (workspaces/ + bancadas/ legada) ----------
+
+    struct DirTemp(PathBuf);
+    impl DirTemp {
+        fn novo(prefixo: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("atelier-{prefixo}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for DirTemp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn raizes_de_workspaces_nova_e_legada() {
+        let base = Path::new("/x/atelier");
+        assert_eq!(pasta_workspaces_novos_em(base), base.join("workspaces"));
+        assert_eq!(pasta_bancadas_legada_em(base), base.join("bancadas"));
+        assert_eq!(raizes_workspaces_em(base), [base.join("workspaces"), base.join("bancadas")]);
+        assert_eq!(raiz_sugerida(), pasta_workspaces_novos());
+        assert_eq!(pasta_workspaces_novos(), pasta_atelier().join("workspaces"));
+        assert_eq!(pasta_bancadas_legada(), pasta_atelier().join("bancadas"));
+    }
+
+    #[test]
+    fn slug_pasta_mantem_o_formato() {
+        assert_eq!(slug_pasta("Minha Mesa!"), "minha-mesa");
+        assert_eq!(slug_pasta("  Ação 2  "), "a-o-2");
+        assert_eq!(slug_pasta("***"), "workspace");
+    }
+
+    #[test]
+    fn workspace_novo_nasce_em_workspaces() {
+        let t = DirTemp::novo("ws-novo");
+        let cfg = Config::default();
+        let c = proximo_caminho_livre_em(&t.0, "trabalho", &cfg);
+        assert_eq!(c, t.0.join("workspaces").join("trabalho"));
+        preparar(&c.to_string_lossy()).unwrap();
+        assert!(c.join("itens").is_dir());
+        // a mesma pasta já existe em workspaces/: vai para -2
+        assert_eq!(proximo_caminho_livre_em(&t.0, "trabalho", &cfg), t.0.join("workspaces").join("trabalho-2"));
+    }
+
+    #[test]
+    fn colisao_com_pasta_da_raiz_legada_bancadas() {
+        let t = DirTemp::novo("ws-legada");
+        std::fs::create_dir_all(t.0.join("bancadas").join("trabalho")).unwrap();
+        let cfg = Config::default();
+        // nunca cria workspaces/trabalho se bancadas/trabalho existe (colidiria no `curto` do Swarm)
+        assert_eq!(proximo_caminho_livre_em(&t.0, "trabalho", &cfg), t.0.join("workspaces").join("trabalho-2"));
+        // nem a menos da maiúscula
+        std::fs::create_dir_all(t.0.join("bancadas").join("Pessoal")).unwrap();
+        assert_eq!(proximo_caminho_livre_em(&t.0, "pessoal", &cfg), t.0.join("workspaces").join("pessoal-2"));
+        // e pula os sufixos já tomados em qualquer das raízes
+        std::fs::create_dir_all(t.0.join("workspaces").join("trabalho-2")).unwrap();
+        std::fs::create_dir_all(t.0.join("bancadas").join("trabalho-3")).unwrap();
+        assert_eq!(proximo_caminho_livre_em(&t.0, "trabalho", &cfg), t.0.join("workspaces").join("trabalho-4"));
+        // a pasta antiga continua lá, sem ser movida
+        assert!(t.0.join("bancadas").join("trabalho").is_dir());
+    }
+
+    #[test]
+    fn colisao_com_workspace_cadastrado_no_config_fora_das_raizes() {
+        let t = DirTemp::novo("ws-cfg");
+        let mut cfg = Config::default();
+        cfg.workspaces.push(Workspace { nome: "Cliente".into(), caminho: "/outro/lugar/cliente/".into() });
+        cfg.workspaces.push(Workspace { nome: "Win".into(), caminho: "D:\\Projetos\\Win".into() });
+        assert_eq!(proximo_caminho_livre_em(&t.0, "cliente", &cfg), t.0.join("workspaces").join("cliente-2"));
+        assert_eq!(proximo_caminho_livre_em(&t.0, "win", &cfg), t.0.join("workspaces").join("win-2"));
+        assert_eq!(proximo_caminho_livre_em(&t.0, "livre", &cfg), t.0.join("workspaces").join("livre"));
+    }
+
+    #[test]
+    fn workspace_cadastrado_em_bancadas_continua_abrindo_do_caminho_cadastrado() {
+        let t = DirTemp::novo("ws-cadastrado");
+        let mut cfg = Config::default();
+        let antigo = t.0.join("bancadas").join("trabalho").to_string_lossy().into_owned();
+        cfg.acrescentar("Trabalho", &antigo).unwrap();
+        cfg.ativa = Some(antigo.clone());
+        let b = cfg.garantir_ativa().unwrap();
+        assert_eq!(b.caminho, antigo);
+        assert_eq!(cfg.workspaces.len(), 1);
+        // nada foi criado em workspaces/
+        assert!(!t.0.join("workspaces").exists());
+    }
+
     #[test]
     fn config_toml_vai_e_volta() {
         let mut cfg = Config::default();
-        cfg.bancadas.push(Bancada { nome: "Trabalho".into(), caminho: "C:\\x\\trabalho".into() });
+        cfg.workspaces.push(Workspace { nome: "Trabalho".into(), caminho: "C:\\x\\trabalho".into() });
         cfg.ativa = Some("C:\\x\\trabalho".into());
         cfg.preferencias.tema = "escuro".into();
         let t = toml::to_string_pretty(&cfg).unwrap();
@@ -742,8 +945,8 @@ mod testes {
         assert!(padrao.preferencias.rede.descoberta_lan);
         assert!(!padrao.preferencias.rede.controle_remoto_bloqueado);
         assert!(padrao.preferencias.rede.enderecos_pares.is_empty());
-        assert!(padrao.preferencias.rede.bancadas_sincronizadas.is_none());
-        assert!(padrao.preferencias.rede.bancadas_ocultas.is_empty());
+        assert!(padrao.preferencias.rede.workspaces_sincronizados.is_none());
+        assert!(padrao.preferencias.rede.workspaces_ocultos.is_empty());
 
         // config antigo sem [preferencias.rede] carrega intacto e com rede desligada
         let antigo = "[preferencias]\ntema = \"escuro\"\nidioma = \"pt-BR\"\nzoom = 105\n";
@@ -763,8 +966,8 @@ mod testes {
             "dev-pc-b".into(),
             vec!["192.168.1.20:7478".into(), "100.64.0.3:7478".into()],
         );
-        cfg.preferencias.rede.bancadas_sincronizadas = Some(vec!["banc-a".into(), "banc-b".into()]);
-        cfg.preferencias.rede.bancadas_ocultas = vec!["banc-privada".into()];
+        cfg.preferencias.rede.workspaces_sincronizados = Some(vec!["banc-a".into(), "banc-b".into()]);
+        cfg.preferencias.rede.workspaces_ocultos = vec!["banc-privada".into()];
         let serializado = toml::to_string_pretty(&cfg).unwrap();
         let volta: Config = toml::from_str(&serializado).unwrap();
         assert_eq!(volta.preferencias.rede, cfg.preferencias.rede);
@@ -823,7 +1026,7 @@ mod testes {
         cfg.local
             .conversas_companion_permitidas
             .insert("conv-uuid-123".into());
-        cfg.bancadas.push(Bancada {
+        cfg.workspaces.push(Workspace {
             nome: "Trabalho".into(),
             caminho: "/home/paulo/atelier/bancadas/trabalho".into(),
         });
@@ -862,14 +1065,14 @@ mod testes {
     }
 }
 
-/// O código já está em uso em alguma bancada desta máquina? O código do documento é único no atelier inteiro, não só
-/// na bancada (o link `atelier://doc/<código>` não diz a bancada). Abre os bancos só para ler, sem migrar nem criar.
+/// O código já está em uso em algum workspace desta máquina? O código do documento é único no atelier inteiro, não só
+/// no workspace (o link `atelier://doc/<código>` não diz o workspace). Abre os bancos só para ler, sem migrar nem criar.
 pub fn codigo_em_uso(codigo: &str) -> bool {
     if cfg!(test) {
-        return false; // os testes não olham as bancadas de verdade
+        return false; // os testes não olham os workspaces de verdade
     }
     use rusqlite::{Connection, OpenFlags};
-    carregar().bancadas.iter().any(|b| {
+    carregar().workspaces.iter().any(|b| {
         let banco = banco_da(&b.caminho);
         banco.exists()
             && Connection::open_with_flags(&banco, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
@@ -879,12 +1082,12 @@ pub fn codigo_em_uso(codigo: &str) -> bool {
     })
 }
 
-/// Em que bancada mora o documento deste código (para um link `atelier://doc/<código>` abrir a janela certa).
-pub fn achar_codigo(codigo: &str) -> Option<Bancada> {
+/// Em que workspace mora o documento deste código (para um link `atelier://doc/<código>` abrir a janela certa).
+pub fn achar_codigo(codigo: &str) -> Option<Workspace> {
     let c = codigo.trim().trim_start_matches('#').to_lowercase();
     let cfg = carregar();
-    let mut ordem: Vec<&Bancada> = cfg.ativa().into_iter().collect();
-    ordem.extend(cfg.bancadas.iter().filter(|b| cfg.ativa().is_none_or(|a| !mesmo_caminho(&a.caminho, &b.caminho))));
+    let mut ordem: Vec<&Workspace> = cfg.ativa().into_iter().collect();
+    ordem.extend(cfg.workspaces.iter().filter(|b| cfg.ativa().is_none_or(|a| !mesmo_caminho(&a.caminho, &b.caminho))));
     ordem.into_iter().find(|b| {
         crate::db::abrir(&banco_da(&b.caminho))
             .ok()

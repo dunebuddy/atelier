@@ -5,7 +5,7 @@ import { abrir, falhou, Rota } from "../ui";
 import { datasDo } from "../visao";
 import { itensDoDocumento } from "../menus";
 import { menuDe } from "../menuContexto";
-import { BotaoWorkspace } from "./BotaoWorkspace";
+import { BotaoBancada } from "./BotaoBancada";
 import { Estrela, MarcaFavorito, useFavorito } from "./Estrela";
 import { Popover, usePopover } from "./Popover";
 import { codigos } from "./Valor";
@@ -162,7 +162,7 @@ function No({ item, esquema, rota, ir, prop, sentido, nivel, caminho, esconder }
         <span className="rotulo">{item.titulo || "Sem título"}</span>
         {favorito && <MarcaFavorito tam={13} />}
         <span className="acoes-linha">
-          <BotaoWorkspace esquema={esquema} item={item} />
+          <BotaoBancada esquema={esquema} item={item} />
           <Estrela item={{ id: item.id, favorito }} tam={13} classe="estrela-linha" aoMudar={setFavorito} />
         </span>
       </div>

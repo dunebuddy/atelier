@@ -136,7 +136,7 @@ pub(super) fn autor_da_mensagem(c: &Connection, id: Option<i64>) -> Res<String> 
 
 // Cada conjunto registra a versão de um campo que pode ser mesclado independentemente.
 const CAMPOS: &[(&str, &[&[&str]])] = &[
-    ("bancadas", &[&["curto"]]),
+    (crate::contratos_v1::TABELA_CHAT_WORKSPACES_WIRE, &[&["curto"]]),
     (
         "agentes",
         &[
@@ -278,7 +278,7 @@ fn meta(c: &Connection, chave: &str, valor: &str) -> Res<()> {
     Ok(())
 }
 
-fn abrir_bancada(caminho: &str) -> Option<Connection> {
+fn abrir_workspace(caminho: &str) -> Option<Connection> {
     Connection::open_with_flags(
         Path::new(caminho).join("atelier.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -286,7 +286,7 @@ fn abrir_bancada(caminho: &str) -> Option<Connection> {
     .ok()
 }
 
-fn id_da_bancada(c: &Connection) -> Option<String> {
+fn id_do_workspace(c: &Connection) -> Option<String> {
     c.query_row(
         "SELECT valor FROM sync_meta WHERE chave = 'bancada_id' AND valor <> ''",
         [],
@@ -295,8 +295,8 @@ fn id_da_bancada(c: &Connection) -> Option<String> {
     .ok()
 }
 
-pub(super) fn vincular_bancada(c: &Connection, caminho: &str) -> Res<Option<String>> {
-    let Some(id) = abrir_bancada(caminho).as_ref().and_then(id_da_bancada) else {
+pub(super) fn vincular_workspace(c: &Connection, caminho: &str) -> Res<Option<String>> {
+    let Some(id) = abrir_workspace(caminho).as_ref().and_then(id_do_workspace) else {
         return Ok(None);
     };
     let remoto = format!("chat-remota:{id}");
@@ -320,24 +320,24 @@ pub(super) fn vincular_bancada(c: &Connection, caminho: &str) -> Res<Option<Stri
 
 pub(super) fn identidade_conversa(
     c: &Connection,
-    bancada: &str,
+    workspace: &str,
     conversa: i64,
     nascida: &str,
     conhecida: &str,
 ) -> Res<(String, String)> {
-    let db = abrir_bancada(bancada);
-    let bancada_id: String = c.query_row("SELECT bancada_id FROM bancadas WHERE caminho = ?", [bancada], |r| {
+    let db = abrir_workspace(workspace);
+    let workspace_id: String = c.query_row("SELECT bancada_id FROM bancadas WHERE caminho = ?", [workspace], |r| {
         r.get(0)
     })?;
-    let bancada_id = if bancada_id.is_empty() {
-        let id = db.as_ref().and_then(id_da_bancada).unwrap_or_else(uuid_novo);
+    let workspace_id = if workspace_id.is_empty() {
+        let id = db.as_ref().and_then(id_do_workspace).unwrap_or_else(uuid_novo);
         c.execute(
             "UPDATE bancadas SET bancada_id = ? WHERE caminho = ?",
-            params![id, bancada],
+            params![id, workspace],
         )?;
         id
     } else {
-        bancada_id
+        workspace_id
     };
     let conversa_uuid = if conhecida.is_empty() {
         db.and_then(|c| {
@@ -352,7 +352,7 @@ pub(super) fn identidade_conversa(
     } else {
         conhecida.into()
     };
-    Ok((bancada_id, conversa_uuid))
+    Ok((workspace_id, conversa_uuid))
 }
 
 fn ids(c: &Connection, sql: &str) -> Res<Vec<i64>> {
@@ -371,20 +371,20 @@ pub(super) fn preencher_identidades(c: &Connection) -> Res<()> {
             params![chave, valor],
         )?;
     }
-    let bancadas = c
+    let workspaces = c
         .prepare("SELECT caminho FROM bancadas WHERE bancada_id = ''")?
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    for caminho in bancadas {
+    for caminho in workspaces {
         identidade_conversa(c, &caminho, 0, "", "")?;
     }
     for id in ids(c, "SELECT id FROM agentes WHERE uuid = '' ORDER BY id")? {
         let a = banco::agente(c, id)?;
         c.execute(
             "INSERT INTO bancadas(caminho, curto) VALUES (?1, 'legado-' || ?2) ON CONFLICT(caminho) DO NOTHING",
-            params![a.bancada, uuid_novo()],
+            params![a.workspace, uuid_novo()],
         )?;
-        let (bancada_id, conversa_uuid) = identidade_conversa(c, &a.bancada, a.conversa.unwrap_or(0), &a.nascida, "")?;
+        let (workspace_id, conversa_uuid) = identidade_conversa(c, &a.workspace, a.conversa.unwrap_or(0), &a.nascida, "")?;
         // uma pasta de bancada clonada repete a conversa: o uuid determinístico já é de outro registro, e a migração segue com um novo
         let uuid = if conversa_uuid.is_empty() {
             uuid_novo()
@@ -399,7 +399,7 @@ pub(super) fn preencher_identidades(c: &Connection) -> Res<()> {
         };
         let autor = json(&autor_agente(&uuid, &a.endereco))?;
         c.execute("UPDATE agentes SET uuid = ?, bancada_id = ?, conversa_uuid = ?, device_id = ?, autor_json = ? WHERE id = ?",
-            params![uuid, bancada_id, conversa_uuid, device.device_id, autor, id])?;
+            params![uuid, workspace_id, conversa_uuid, device.device_id, autor, id])?;
     }
     for id in ids(c, "SELECT id FROM canais WHERE uuid = ''")? {
         let uuid = if id == 1 { CANAL_GERAL_UUID.into() } else { uuid_novo() };
@@ -432,7 +432,7 @@ pub(super) fn preencher_identidades(c: &Connection) -> Res<()> {
 /// Captura o acervo legado uma vez e restaura o espelho local de bancos anteriores.
 pub(super) fn registrar_legado(c: &Connection) -> Res<()> {
     for (tabela, relogio) in [
-        ("bancadas", "curto_hlc"),
+        (crate::contratos_v1::TABELA_CHAT_WORKSPACES_WIRE, "curto_hlc"),
         ("agentes", "hlc"),
         ("canais", "hlc"),
         ("membros", "hlc"),
@@ -484,7 +484,7 @@ fn proximo_hlc(c: &Connection, device: &str) -> Res<String> {
 }
 
 const SNAPSHOTS: &[(&str, &str)] = &[
-    ("bancadas", "SELECT 'diretorio', bancada_id, json_object('curto',
+    (crate::contratos_v1::TABELA_CHAT_WORKSPACES_WIRE, "SELECT 'diretorio', bancada_id, json_object('curto',
         COALESCE((SELECT valor FROM chat_meta WHERE chave = 'curto:' || bancada_id), curto))
         FROM bancadas WHERE rowid = ?"),
     ("agentes", "SELECT 'diretorio', uuid, json_object(
@@ -567,13 +567,13 @@ pub(super) fn emitir_pendentes(c: &Connection) -> Res<Vec<String>> {
                 };
                 if canal_uuid == ESCOPO_DIRETORIO && snap.rede_ativa {
                     let origem = match tabela {
-                        "bancadas" => Some("SELECT caminho, bancada_id FROM bancadas WHERE rowid = ?"),
+                        crate::contratos_v1::TABELA_CHAT_WORKSPACES_WIRE => Some("SELECT caminho, bancada_id FROM bancadas WHERE rowid = ?"),
                         "agentes" => Some("SELECT bancada, bancada_id FROM agentes WHERE id = ?"),
                         _ => None,
                     };
                     if let Some(origem) = origem {
-                        let (caminho, bancada_id): (String, String) = c.query_row(origem, [linha], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                        if super::chamar::bancada_privada_por(&snap, &caminho, &bancada_id) {
+                        let (caminho, workspace_id): (String, String) = c.query_row(origem, [linha], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                        if super::chamar::workspace_privado_por(&snap, &caminho, &workspace_id) {
                             continue;
                         }
                     }
@@ -616,7 +616,7 @@ pub(super) fn emitir_pendentes(c: &Connection) -> Res<Vec<String>> {
 
 fn carimbar(c: &Connection, tabela: &str, linha: i64, campos: i64, hlc: &str, device: &DeviceLocal) -> Res<()> {
     let sql = match tabela {
-        "bancadas" => "UPDATE bancadas SET curto_hlc = ?2, curto_device_id = ?4 WHERE rowid = ?1",
+        crate::contratos_v1::TABELA_CHAT_WORKSPACES_WIRE => "UPDATE bancadas SET curto_hlc = ?2, curto_device_id = ?4 WHERE rowid = ?1",
         "agentes" => "UPDATE agentes SET hlc = ?2,
             endereco_hlc = CASE WHEN ?3 & 2 OR endereco_hlc = '' THEN ?2 ELSE endereco_hlc END,
             papel_hlc = CASE WHEN ?3 & 4 OR papel_hlc = '' THEN ?2 ELSE papel_hlc END,
@@ -1081,7 +1081,7 @@ macro_rules! referencia {
 
 fn materializar(c: &Connection, local: &str, peer: &str, op: &ChatSyncOp, p: &Value, escopo: &str) -> Res<Aplicacao> {
     match (op.tabela.as_str(), escopo) {
-        ("bancadas", ESCOPO_DIRETORIO) => aplicar_bancada(c, op, p),
+        (crate::contratos_v1::TABELA_CHAT_WORKSPACES_WIRE, ESCOPO_DIRETORIO) => aplicar_workspace(c, op, p),
         // Aceita também o anúncio de agente junto ao canal.
         ("agentes", _) => aplicar_agente(c, local, op, p),
         (_, ESCOPO_DIRETORIO) => Err(Erro::Invalido("Tabela fora do diretório do chat".into())),
@@ -1102,7 +1102,7 @@ fn materializar(c: &Connection, local: &str, peer: &str, op: &ChatSyncOp, p: &Va
     }
 }
 
-fn aplicar_bancada(c: &Connection, op: &ChatSyncOp, p: &Value) -> Res<Aplicacao> {
+fn aplicar_workspace(c: &Connection, op: &ChatSyncOp, p: &Value) -> Res<Aplicacao> {
     if p.get("caminho").is_some() {
         return Err(Erro::Invalido("Caminho local em bancada remota".into()));
     }
@@ -1138,12 +1138,12 @@ fn aplicar_bancada(c: &Connection, op: &ChatSyncOp, p: &Value) -> Res<Aplicacao>
             op.device_id
         ],
     )?;
-    canonizar_bancadas(c)?;
+    canonizar_workspaces(c)?;
     Ok(Aplicacao::linhas(1))
 }
 
-fn canonizar_bancadas(c: &Connection) -> Res<()> {
-    let bancadas = c
+fn canonizar_workspaces(c: &Connection) -> Res<()> {
+    let workspaces = c
         .prepare(
             "SELECT caminho, bancada_id, curto, COALESCE(
             (SELECT valor FROM chat_meta WHERE chave = 'curto:' || bancada_id), curto)
@@ -1158,10 +1158,10 @@ fn canonizar_bancadas(c: &Connection) -> Res<()> {
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    let bases: BTreeSet<_> = bancadas.iter().map(|(_, _, _, base)| base.as_str()).collect();
+    let bases: BTreeSet<_> = workspaces.iter().map(|(_, _, _, base)| base.as_str()).collect();
     let mut usados = BTreeSet::new();
     let mut alteracoes = Vec::new();
-    for (caminho, id, curto, base) in &bancadas {
+    for (caminho, id, curto, base) in &workspaces {
         let novo = if usados.insert(base.clone()) {
             base.clone()
         } else {
@@ -1209,8 +1209,8 @@ fn aplicar_agente(c: &Connection, local: &str, op: &ChatSyncOp, p: &Value) -> Re
     if id.is_none() && !flag(p, "passou") {
         return Ok(Aplicacao::linhas(0));
     }
-    let bancada = texto(p, "bancada_id");
-    let caminho_remoto = format!("chat-remota:{bancada}");
+    let workspace = texto(p, "bancada_id");
+    let caminho_remoto = format!("chat-remota:{workspace}");
     let device = versao(p, "device_id", &op.device_id);
     let endereco_hlc = versao(p, "endereco_hlc", &op.hlc);
     let papel_hlc = versao(p, "papel_hlc", &op.hlc);
@@ -1254,7 +1254,7 @@ fn aplicar_agente(c: &Connection, local: &str, op: &ChatSyncOp, p: &Value) -> Re
             OR (excluded.papel_hlc, excluded.papel_device_id) > (agentes.papel_hlc, agentes.papel_device_id)
             OR excluded.apagado_hlc > agentes.apagado_hlc",
         params![temporario, caminho_remoto, texto(p, "nascida"), flag(p, "passou"), texto(p, "papel"),
-            texto(p, "nome"), texto(p, "agente"), op.entidade_uuid, bancada, texto(p, "conversa_uuid"),
+            texto(p, "nome"), texto(p, "agente"), op.entidade_uuid, workspace, texto(p, "conversa_uuid"),
             device, op.hlc, endereco_hlc, papel_hlc, papel_device, apagado, autor, conflito],
     )?;
     let conflito_novo = conflito && !ja_conflitava && !mudar_endereco;

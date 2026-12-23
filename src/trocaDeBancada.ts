@@ -1,12 +1,12 @@
-// A troca de workspace: o novo entra por um lado enquanto o de antes sai pelo outro, como telas lado a lado.
+// A troca de bancada: a nova entra por um lado enquanto a de antes sai pelo outro, como telas lado a lado.
 import { useLayoutEffect, useRef, type RefObject } from "react";
-import type { Workspaces } from "./workspaces";
+import type { Bancadas } from "./bancadas";
 
 export const TEMPO = { duration: 260, easing: "cubic-bezier(.2, .8, .2, 1)" };
 /** o vão entre os dois, igual ao que separa os cartões da tela */
 const VAO = 8;
 
-export function useTrocaDeWorkspace(palco: RefObject<HTMLElement | null>, ws: Workspaces | null) {
+export function useTrocaDeBancada(palco: RefObject<HTMLElement | null>, ws: Bancadas | null) {
   const antes = useRef<{ ativo: string; i: number } | null>(null);
   const ativo = ws?.ativo;
   useLayoutEffect(() => {

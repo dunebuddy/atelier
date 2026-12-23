@@ -212,6 +212,20 @@ pub fn exigir_chave_de_evento_uuid(conn: &Connection, evento_uuid: &str) -> ResT
 
 // ---------- normalização segura de caminhos (@bancada/...) ----------
 
+/// Prefixo congelado dos caminhos portáteis (`@bancada`), ver [`crate::contratos_v1`].
+pub(crate) const PREFIXO_PORTATIL: &str = crate::contratos_v1::PREFIXO_CAMINHO_PORTATIL_WORKSPACE;
+
+/// Resto depois de `@bancada/` ou `@bancada\` (o separador do Windows também é aceito).
+pub(crate) fn resto_portatil(s: &str) -> Option<&str> {
+    s.strip_prefix(PREFIXO_PORTATIL)
+        .and_then(|r| r.strip_prefix('/').or_else(|| r.strip_prefix('\\')))
+}
+
+/// Resto depois de `@bancada/` (só com a barra normal, já normalizado).
+pub(crate) fn resto_portatil_barra(s: &str) -> Option<&str> {
+    s.strip_prefix(PREFIXO_PORTATIL).and_then(|r| r.strip_prefix('/'))
+}
+
 fn limpar_prefixo_windows_e_barras(s: &str) -> String {
     let sem_pref = if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
         format!("//{unc}")
@@ -314,39 +328,39 @@ fn validar_segmentos_relativos(resto: &str) -> ResTrad<Vec<String>> {
 /// Converte caminhos internos à bancada (Unix `/` ou Windows `\`, com ou sem `\\?\`)
 /// em `@bancada/<relativo_com_barra>`. Preserva `@bancada/...`.
 /// Caminhos externos à bancada permanecem inalterados (fora do prefixo `@bancada/`).
-pub fn caminho_para_relativo(caminho: &str, bancada_dir: Option<&Path>) -> String {
+pub fn caminho_para_relativo(caminho: &str, workspace_dir: Option<&Path>) -> String {
     let bruto = caminho.trim();
     if bruto.is_empty() {
         return String::new();
     }
 
-    if bruto == "@bancada" {
-        return "@bancada".to_string();
+    if bruto == PREFIXO_PORTATIL {
+        return PREFIXO_PORTATIL.to_string();
     }
-    if let Some(resto) = bruto.strip_prefix("@bancada/").or_else(|| bruto.strip_prefix("@bancada\\")) {
+    if let Some(resto) = resto_portatil(bruto) {
         let norm = resto.replace('\\', "/");
         let limpo = norm.trim_start_matches('/');
         if limpo.is_empty() {
-            return "@bancada".to_string();
+            return PREFIXO_PORTATIL.to_string();
         }
-        return format!("@bancada/{limpo}");
+        return format!("{PREFIXO_PORTATIL}/{limpo}");
     }
 
     let caminho_norm = limpar_prefixo_windows_e_barras(bruto);
 
-    if let Some(dir) = bancada_dir {
+    if let Some(dir) = workspace_dir {
         let dir_str = dir.to_string_lossy();
         let dir_norm = limpar_prefixo_windows_e_barras(&dir_str);
         if !dir_norm.is_empty() {
             if let Some(rel) = comparar_prefixo_caminho(&caminho_norm, &dir_norm) {
                 if rel.is_empty() {
-                    return "@bancada".to_string();
+                    return PREFIXO_PORTATIL.to_string();
                 }
                 if let Ok(segs) = validar_segmentos_relativos(rel) {
                     if segs.is_empty() {
-                        return "@bancada".to_string();
+                        return PREFIXO_PORTATIL.to_string();
                     }
-                    return format!("@bancada/{}", segs.join("/"));
+                    return format!("{PREFIXO_PORTATIL}/{}", segs.join("/"));
                 }
             }
         }
@@ -357,7 +371,7 @@ pub fn caminho_para_relativo(caminho: &str, bancada_dir: Option<&Path>) -> Strin
         if caminho_norm.starts_with("conversas/") {
             if let Ok(segs) = validar_segmentos_relativos(&caminho_norm) {
                 if !segs.is_empty() {
-                    return format!("@bancada/{}", segs.join("/"));
+                    return format!("{PREFIXO_PORTATIL}/{}", segs.join("/"));
                 }
             }
         }
@@ -377,22 +391,19 @@ pub fn caminho_para_relativo(caminho: &str, bancada_dir: Option<&Path>) -> Strin
 /// letras de drive, caminhos absolutos escondidos e Alternate Data Streams (`:`).
 /// Se `bancada_dir` for `None`, valida e mantém o formato normalizado `@bancada/...`.
 /// Caminhos absolutos externos fora de `@bancada/...` nunca são aceitos (retornam `""`).
-pub fn relativo_para_local(caminho: &str, bancada_dir: Option<&Path>) -> ResTrad<String> {
+pub fn relativo_para_local(caminho: &str, workspace_dir: Option<&Path>) -> ResTrad<String> {
     let bruto = caminho.trim();
     if bruto.is_empty() {
         return Ok(String::new());
     }
-    if bruto == "@bancada" {
-        return Ok(match bancada_dir {
+    if bruto == PREFIXO_PORTATIL {
+        return Ok(match workspace_dir {
             Some(dir) => dir.to_string_lossy().into_owned(),
-            None => "@bancada".to_string(),
+            None => PREFIXO_PORTATIL.to_string(),
         });
     }
 
-    let Some(resto) = bruto
-        .strip_prefix("@bancada/")
-        .or_else(|| bruto.strip_prefix("@bancada\\"))
-    else {
+    let Some(resto) = resto_portatil(bruto) else {
         if eh_caminho_absoluto_externo(bruto) || validar_segmentos_relativos(bruto).is_err() {
             return Ok(String::new());
         }
@@ -400,7 +411,7 @@ pub fn relativo_para_local(caminho: &str, bancada_dir: Option<&Path>) -> ResTrad
     };
 
     let segmentos = validar_segmentos_relativos(resto)?;
-    match bancada_dir {
+    match workspace_dir {
         Some(dir) => {
             let mut pb = PathBuf::from(dir);
             for seg in segmentos {
@@ -410,9 +421,9 @@ pub fn relativo_para_local(caminho: &str, bancada_dir: Option<&Path>) -> ResTrad
         }
         None => {
             if segmentos.is_empty() {
-                Ok("@bancada".to_string())
+                Ok(PREFIXO_PORTATIL.to_string())
             } else {
-                Ok(format!("@bancada/{}", segmentos.join("/")))
+                Ok(format!("{PREFIXO_PORTATIL}/{}", segmentos.join("/")))
             }
         }
     }
@@ -1400,15 +1411,15 @@ pub fn conversa_estado_para_local(conn: &Connection, estado: &Value) -> ResTrad<
 
 /// Normaliza a pasta de uma tarefa para `pasta_rel` de rede (`@bancada/...`).
 /// Caminhos externos fora da bancada nunca são exportados (retorna string vazia).
-pub fn tarefa_pasta_para_rel(pasta_rel: &str, pasta_local: &str, bancada_dir: Option<&Path>) -> String {
+pub fn tarefa_pasta_para_rel(pasta_rel: &str, pasta_local: &str, workspace_dir: Option<&Path>) -> String {
     let candidato = if !pasta_rel.trim().is_empty() {
-        caminho_para_relativo(pasta_rel, bancada_dir)
+        caminho_para_relativo(pasta_rel, workspace_dir)
     } else if !pasta_local.trim().is_empty() {
-        caminho_para_relativo(pasta_local, bancada_dir)
+        caminho_para_relativo(pasta_local, workspace_dir)
     } else {
         String::new()
     };
-    if candidato == "@bancada" || candidato.starts_with("@bancada/") {
+    if candidato == PREFIXO_PORTATIL || resto_portatil_barra(&candidato).is_some() {
         candidato
     } else {
         String::new()
@@ -1458,7 +1469,7 @@ pub fn evento_dados_para_uuid(
     conn: &Connection,
     tipo: &str,
     dados: &Value,
-    bancada_dir: Option<&Path>,
+    workspace_dir: Option<&Path>,
 ) -> ResTrad<Value> {
     let Some(obj) = dados.as_object() else {
         return Ok(dados.clone());
@@ -1489,19 +1500,19 @@ pub fn evento_dados_para_uuid(
 
     for &campo in CAMPOS_CAMINHO_EVENTO {
         if let Some(s) = obj.get(campo).and_then(Value::as_str) {
-            out.insert(campo.into(), Value::String(caminho_para_relativo(s, bancada_dir)));
+            out.insert(campo.into(), Value::String(caminho_para_relativo(s, workspace_dir)));
         }
     }
 
     for &campo in LISTAS_CAMINHO_EVENTO {
-        traduzir_caminhos_em_lista(obj, &mut out, campo, |s| Ok(caminho_para_relativo(s, bancada_dir)))?;
+        traduzir_caminhos_em_lista(obj, &mut out, campo, |s| Ok(caminho_para_relativo(s, workspace_dir)))?;
     }
 
     if let Some(imagens) = obj.get("imagens").and_then(Value::as_array) {
         let mut novas = Vec::with_capacity(imagens.len());
         for img in imagens {
             if let Some(s) = img.as_str() {
-                novas.push(Value::String(caminho_para_relativo(s, bancada_dir)));
+                novas.push(Value::String(caminho_para_relativo(s, workspace_dir)));
             } else {
                 novas.push(img.clone());
             }
@@ -1517,9 +1528,9 @@ pub fn evento_dados_para_local(
     conn: &Connection,
     tipo: &str,
     dados: &Value,
-    bancada_dir: Option<&Path>,
+    workspace_dir: Option<&Path>,
 ) -> ResTrad<Value> {
-    evento_dados_para_local_tolerante(conn, tipo, dados, bancada_dir, None)
+    evento_dados_para_local_tolerante(conn, tipo, dados, workspace_dir, None)
 }
 
 /// Traduz `conversa_eventos.dados` recebido da rede para IDs e caminhos locais de forma
@@ -1529,7 +1540,7 @@ pub(crate) fn evento_dados_para_local_tolerante(
     conn: &Connection,
     tipo: &str,
     dados: &Value,
-    bancada_dir: Option<&Path>,
+    workspace_dir: Option<&Path>,
     op_hlc: Option<&str>,
 ) -> ResTrad<Value> {
     let Some(obj) = dados.as_object() else {
@@ -1564,19 +1575,19 @@ pub(crate) fn evento_dados_para_local_tolerante(
 
     for &campo in CAMPOS_CAMINHO_EVENTO {
         if let Some(s) = obj.get(campo).and_then(Value::as_str) {
-            out.insert(campo.into(), Value::String(relativo_para_local(s, bancada_dir)?));
+            out.insert(campo.into(), Value::String(relativo_para_local(s, workspace_dir)?));
         }
     }
 
     for &campo in LISTAS_CAMINHO_EVENTO {
-        traduzir_caminhos_em_lista(obj, &mut out, campo, |s| relativo_para_local(s, bancada_dir))?;
+        traduzir_caminhos_em_lista(obj, &mut out, campo, |s| relativo_para_local(s, workspace_dir))?;
     }
 
     if let Some(imagens) = obj.get("imagens").and_then(Value::as_array) {
         let mut novas = Vec::with_capacity(imagens.len());
         for img in imagens {
             if let Some(s) = img.as_str() {
-                novas.push(Value::String(relativo_para_local(s, bancada_dir)?));
+                novas.push(Value::String(relativo_para_local(s, workspace_dir)?));
             } else {
                 novas.push(img.clone());
             }
@@ -1739,7 +1750,7 @@ mod testes {
     #[test]
     fn roundtrip_versoes_conversas_estado_tarefas_eventos_e_tipo_props() {
         let conn = banco_teste();
-        let bancada = Path::new("/home/paulo/atelier/trabalho");
+        let workspace = Path::new("/home/paulo/atelier/trabalho");
 
         // versoes.alvo_id
         assert_eq!(versao_alvo_para_uuid(&conn, "item", 10).unwrap(), "uuid-item-10");
@@ -1762,11 +1773,11 @@ mod testes {
 
         // conversa_tarefas.pasta_rel
         assert_eq!(
-            tarefa_pasta_para_rel("", "/home/paulo/atelier/trabalho/itens/abc", Some(bancada)),
+            tarefa_pasta_para_rel("", "/home/paulo/atelier/trabalho/itens/abc", Some(workspace)),
             "@bancada/itens/abc"
         );
         assert_eq!(
-            tarefa_pasta_para_rel("", "/home/paulo/outro-repo", Some(bancada)),
+            tarefa_pasta_para_rel("", "/home/paulo/outro-repo", Some(workspace)),
             ""
         );
 
@@ -1780,7 +1791,7 @@ mod testes {
             "anexos": [{ "nome": "a.png", "caminho": "/home/paulo/atelier/trabalho/conversas/uuid-conv-30/anexos/anexo-1234.png" }],
             "imagens": ["/home/paulo/atelier/trabalho/conversas/uuid-conv-30/anexos/img.png"]
         });
-        let dados_rede = evento_dados_para_uuid(&conn, "retorno", &dados, Some(bancada)).unwrap();
+        let dados_rede = evento_dados_para_uuid(&conn, "retorno", &dados, Some(workspace)).unwrap();
         assert_eq!(dados_rede["tarefas"][0]["id"], json!("uuid-tarefa-40"));
         assert_eq!(dados_rede["entrada_arquivo"], json!("@bancada/conversas/uuid-conv-30/in.txt"));
         assert_eq!(dados_rede["saida_arquivo"], json!("@bancada/conversas/uuid-conv-30/out.txt"));
@@ -1794,11 +1805,11 @@ mod testes {
             json!("@bancada/conversas/uuid-conv-30/anexos/img.png")
         );
 
-        let dados_local = evento_dados_para_local(&conn, "retorno", &dados_rede, Some(bancada)).unwrap();
+        let dados_local = evento_dados_para_local(&conn, "retorno", &dados_rede, Some(workspace)).unwrap();
         assert_eq!(dados_local["tarefas"][0]["id"], json!(40));
         assert_eq!(
             dados_local["entrada_arquivo"],
-            json!(bancada.join("conversas/uuid-conv-30/in.txt").to_string_lossy().as_ref())
+            json!(workspace.join("conversas/uuid-conv-30/in.txt").to_string_lossy().as_ref())
         );
         assert_eq!(dados_local["caminho"], json!(""));
 
@@ -1827,7 +1838,7 @@ mod testes {
             ErroTraducao::DependenciaAusente { tabela: "propriedades", ref uuid } if uuid == "uuid-prop-fantasma"
         ));
 
-        let bancada = Path::new("/home/paulo/atelier/trabalho");
+        let workspace = Path::new("/home/paulo/atelier/trabalho");
         for malicioso in [
             "@bancada/../../etc/passwd",
             "@bancada/conversas/../../../etc/shadow",
@@ -1836,7 +1847,7 @@ mod testes {
             "@bancada/arquivo.txt:stream",
             "@bancada\\..\\segredo",
         ] {
-            let r = relativo_para_local(malicioso, Some(bancada));
+            let r = relativo_para_local(malicioso, Some(workspace));
             assert!(matches!(r, Err(ErroTraducao::Invalido(_))), "deveria rejeitar {malicioso}: {r:?}");
         }
 
@@ -1852,7 +1863,7 @@ mod testes {
             ""
         );
         assert_eq!(
-            caminho_para_relativo("/etc/passwd", Some(bancada)),
+            caminho_para_relativo("/etc/passwd", Some(workspace)),
             ""
         );
         assert_eq!(
@@ -1860,11 +1871,11 @@ mod testes {
             ""
         );
         assert_eq!(
-            relativo_para_local("/etc/passwd", Some(bancada)).unwrap(),
+            relativo_para_local("/etc/passwd", Some(workspace)).unwrap(),
             ""
         );
         assert_eq!(
-            relativo_para_local(r"C:\Users\outro\doc.md", Some(bancada)).unwrap(),
+            relativo_para_local(r"C:\Users\outro\doc.md", Some(workspace)).unwrap(),
             ""
         );
     }
@@ -1931,18 +1942,18 @@ mod testes {
     }
 
     #[test]
-    fn path_traversal_fora_de_bancada_e_sanitizado_e_n2_orfaos_nao_falham() {
+    fn path_traversal_fora_de_workspace_e_sanitizado_e_n2_orfaos_nao_falham() {
         let conn = banco_teste();
-        let bancada = Path::new("/home/paulo/atelier/trabalho");
+        let workspace = Path::new("/home/paulo/atelier/trabalho");
 
         // Path traversal fora de @bancada/ vira "" na saída e na entrada
         for malicioso in ["../x", "a/../../b", "..\\segredo", "sub/..", "C:foo"] {
-            assert_eq!(caminho_para_relativo(malicioso, Some(bancada)), "", "saida: {malicioso}");
-            assert_eq!(relativo_para_local(malicioso, Some(bancada)).unwrap(), "", "entrada: {malicioso}");
+            assert_eq!(caminho_para_relativo(malicioso, Some(workspace)), "", "saida: {malicioso}");
+            assert_eq!(relativo_para_local(malicioso, Some(workspace)).unwrap(), "", "entrada: {malicioso}");
         }
         // Caminho relativo benigno continua passando
-        assert_eq!(caminho_para_relativo("sub/arquivo.txt", Some(bancada)), "sub/arquivo.txt");
-        assert_eq!(relativo_para_local("sub/arquivo.txt", Some(bancada)).unwrap(), "sub/arquivo.txt");
+        assert_eq!(caminho_para_relativo("sub/arquivo.txt", Some(workspace)), "sub/arquivo.txt");
+        assert_eq!(relativo_para_local("sub/arquivo.txt", Some(workspace)).unwrap(), "sub/arquivo.txt");
 
         // N2 saída: equipe_ignorada e retorno.tarefas[].id com tarefa órfã (999) não falham
         let est_rede = conversa_estado_para_uuid(
@@ -1956,7 +1967,7 @@ mod testes {
             &conn,
             "retorno",
             &json!({ "tarefas": [{ "id": 40, "titulo": "Viva" }, { "id": 999, "titulo": "Orfa" }] }),
-            Some(bancada),
+            Some(workspace),
         )
         .unwrap();
         assert_eq!(ev_rede["tarefas"][0]["id"], json!("uuid-tarefa-40"));
@@ -1982,7 +1993,7 @@ mod testes {
             &conn,
             "retorno",
             &json!({ "tarefas": [{ "id": "uuid-tarefa-40", "titulo": "Viva" }, { "id": "uuid-tarefa-morta", "titulo": "Morta" }] }),
-            Some(bancada),
+            Some(workspace),
             Some("0002-0000-dev"),
         )
         .unwrap();
@@ -1994,7 +2005,7 @@ mod testes {
     #[test]
     fn evento_referencias_caminho_roundtrip_e_bloqueio_traversal() {
         let conn = banco_teste();
-        let bancada = Path::new("/home/paulo/atelier/trabalho");
+        let workspace = Path::new("/home/paulo/atelier/trabalho");
 
         let dados = json!({
             "tipo": "usuario",
@@ -2018,7 +2029,7 @@ mod testes {
             ]
         });
 
-        let rede = evento_dados_para_uuid(&conn, "usuario", &dados, Some(bancada)).unwrap();
+        let rede = evento_dados_para_uuid(&conn, "usuario", &dados, Some(workspace)).unwrap();
         assert_eq!(
             rede["referencias"][0]["caminho"],
             json!("@bancada/conversas/uuid-conv-30/imagem-abc.png")
@@ -2026,10 +2037,10 @@ mod testes {
         assert_eq!(rede["referencias"][1]["caminho"], json!(""));
         assert!(rede["referencias"][2].get("caminho").is_none());
 
-        let local = evento_dados_para_local(&conn, "usuario", &rede, Some(bancada)).unwrap();
+        let local = evento_dados_para_local(&conn, "usuario", &rede, Some(workspace)).unwrap();
         assert_eq!(
             local["referencias"][0]["caminho"],
-            json!(bancada
+            json!(workspace
                 .join("conversas/uuid-conv-30/imagem-abc.png")
                 .to_string_lossy()
                 .as_ref())
@@ -2038,7 +2049,7 @@ mod testes {
         assert_eq!(local["referencias"][2]["texto"], json!("trecho sem caminho"));
 
         let local_tol =
-            evento_dados_para_local_tolerante(&conn, "usuario", &rede, Some(bancada), None)
+            evento_dados_para_local_tolerante(&conn, "usuario", &rede, Some(workspace), None)
                 .unwrap();
         assert_eq!(local_tol, local);
 
@@ -2048,7 +2059,7 @@ mod testes {
                 "tipo": "usuario",
                 "referencias": [{ "tipo": "imagem", "caminho": malicioso }]
             });
-            let err = evento_dados_para_local(&conn, "usuario", &payload_malicioso, Some(bancada))
+            let err = evento_dados_para_local(&conn, "usuario", &payload_malicioso, Some(workspace))
                 .unwrap_err();
             assert!(
                 matches!(err, ErroTraducao::Invalido(_)),
@@ -2061,7 +2072,7 @@ mod testes {
             "referencias": [{ "tipo": "imagem", "caminho": "/etc/shadow" }]
         });
         let loc_externo =
-            evento_dados_para_local(&conn, "usuario", &payload_externo, Some(bancada)).unwrap();
+            evento_dados_para_local(&conn, "usuario", &payload_externo, Some(workspace)).unwrap();
         assert_eq!(loc_externo["referencias"][0]["caminho"], json!(""));
     }
 

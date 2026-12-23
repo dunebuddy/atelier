@@ -22,7 +22,7 @@ import br.com.atelier.companion.ui.components.*
 fun VisualizadorArquivoScreen(repo: CompanionRepository, caminho: String, voltar: () -> Unit) {
     BackHandler { voltar() }
     val dados by
-        produceState<Pair<EntradaWorkspace?, DiffUnificado?>?>(null, caminho) {
+        produceState<Pair<EntradaPastaTrabalho?, DiffUnificado?>?>(null, caminho) {
             value = repo.abrirArquivo(caminho) to repo.abrirDiff(caminho)
         }
     var aba by rememberSaveable(caminho) { mutableIntStateOf(0) }

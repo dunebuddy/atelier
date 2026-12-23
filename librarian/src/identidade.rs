@@ -2,7 +2,7 @@
 //! participação em uma rede (`Membro`): atestado de vigência + `K_rede`.
 //!
 //! O Librarian só guarda **uma** chave simétrica: `K_rede` (admissão na rede, prova de posse no
-//! handshake mTLS). Ela não decifra dado nenhum. `K_catalogo`, `K_bancada`, `K_cofre_sync`,
+//! handshake mTLS). Ela não decifra dado nenhum. `K_catalogo`, `K_bancada` (Workspace), `K_cofre_sync`,
 //! `K_canal` e `R_priv` nunca chegam aqui — se um pacote de boas-vindas trouxer qualquer
 //! envelope que não seja de `K_rede`, o pareamento é recusado.
 //!
@@ -500,7 +500,7 @@ mod testes {
         assert_eq!(ok.piso_seq_log(), 2);
 
         for (tipo, escopo) in [
-            (TipoChave::Bancada, "bancada:b1"),
+            (TipoChave::Workspace, "bancada:b1"),
             (TipoChave::CofreSync, "cofre:b1"),
             (TipoChave::Catalogo, "catalogo_dono"),
             (TipoChave::Canal, "canal:c1"),

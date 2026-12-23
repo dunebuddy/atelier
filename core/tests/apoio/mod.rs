@@ -91,16 +91,16 @@ pub fn http(metodo: &str, caminho: &str, origem: Option<&str>, corpo: &Value) ->
 }
 
 /// `bancada`: o caminho da bancada da janela; vazio, a que está aberta.
-pub fn http_em(bancada: &str, metodo: &str, caminho: &str, origem: Option<&str>, corpo: &Value) -> (u16, String) {
-    http_na(CASA.porta, bancada, metodo, caminho, origem, corpo)
+pub fn http_em(workspace: &str, metodo: &str, caminho: &str, origem: Option<&str>, corpo: &Value) -> (u16, String) {
+    http_na(CASA.porta, workspace, metodo, caminho, origem, corpo)
 }
 
-pub fn http_na(porta: u16, bancada: &str, metodo: &str, caminho: &str, origem: Option<&str>, corpo: &Value) -> (u16, String) {
+pub fn http_na(porta: u16, workspace: &str, metodo: &str, caminho: &str, origem: Option<&str>, corpo: &Value) -> (u16, String) {
     let mut s = TcpStream::connect(("127.0.0.1", porta)).unwrap();
     let corpo = corpo.to_string();
     let origem = origem.map(|o| format!("Origin: {o}\r\n")).unwrap_or_default();
-    let bancada = if bancada.is_empty() { String::new() } else { format!("x-atelier-bancada: {bancada}\r\n") };
-    write!(s, "{metodo} {caminho} HTTP/1.1\r\nHost: 127.0.0.1:{porta}\r\n{origem}{bancada}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{corpo}", corpo.len()).unwrap();
+    let workspace = if workspace.is_empty() { String::new() } else { format!("x-atelier-bancada: {workspace}\r\n") };
+    write!(s, "{metodo} {caminho} HTTP/1.1\r\nHost: 127.0.0.1:{porta}\r\n{origem}{workspace}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{corpo}", corpo.len()).unwrap();
     let mut r = String::new();
     s.read_to_string(&mut r).unwrap();
     let (cab, corpo) = r.split_once("\r\n\r\n").unwrap();
@@ -187,9 +187,9 @@ impl Conversa {
     }
 
     /// Uma conversa de outra bancada, nascida numa janela dela. O endereço é o que a lista mostra.
-    pub fn em(bancada: &str) -> Conversa {
+    pub fn em(workspace: &str) -> Conversa {
         let da_janela = |metodo, rota, corpo: &Value| {
-            let (s, r) = http_em(bancada, metodo, rota, Some(TELA), corpo);
+            let (s, r) = http_em(workspace, metodo, rota, Some(TELA), corpo);
             assert_eq!(s, 200, "{r}");
             serde_json::from_str::<Value>(&r).unwrap()
         };

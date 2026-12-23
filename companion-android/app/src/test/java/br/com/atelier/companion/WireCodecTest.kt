@@ -8,7 +8,7 @@ import br.com.atelier.companion.data.wire.CanalSwarmWire
 import br.com.atelier.companion.data.wire.CodecQuadrosRpc
 import br.com.atelier.companion.data.wire.ConversaResumoWire
 import br.com.atelier.companion.data.wire.DiffUnificadoWire
-import br.com.atelier.companion.data.wire.EntradaWorkspaceWire
+import br.com.atelier.companion.data.wire.EntradaPastaTrabalhoWire
 import br.com.atelier.companion.data.wire.MensagemSwarmWire
 import br.com.atelier.companion.data.wire.OpStreaming
 import br.com.atelier.companion.data.wire.PlanoItemWire
@@ -84,21 +84,21 @@ class WireCodecTest {
                 ),
                 QuadroRpc.ConversaCmd(
                     requestUuid = "req-resp",
-                    bancadaId = "banc-1",
+                    workspaceId = "banc-1",
                     conversaUuid = "conv-1",
                     geracaoEsperada = 4L,
                     acao = AcaoConversaWire.Responder(4L, """{"respostas":"Mês anterior"}"""),
                 ),
                 QuadroRpc.ConversaCmd(
                     requestUuid = "req-parar",
-                    bancadaId = "banc-1",
+                    workspaceId = "banc-1",
                     conversaUuid = "conv-1",
                     geracaoEsperada = 4L,
                     acao = AcaoConversaWire.Parar,
                 ),
                 QuadroRpc.ConversaCmd(
                     requestUuid = "req-enviar",
-                    bancadaId = "banc-1",
+                    workspaceId = "banc-1",
                     conversaUuid = "conv-1",
                     geracaoEsperada = 4L,
                     acao =
@@ -110,7 +110,7 @@ class WireCodecTest {
                 ),
                 QuadroRpc.ConversaCmd(
                     requestUuid = "req-perm-v2",
-                    bancadaId = "banc-1",
+                    workspaceId = "banc-1",
                     conversaUuid = "conv-1",
                     geracaoEsperada = 4L,
                     acao = AcaoConversaWire.Permissao(3L, "allow_once", sha, 1_800_000_300L),
@@ -130,7 +130,7 @@ class WireCodecTest {
                     protocoloVersao = 1,
                     appVersao = "0.6.0",
                     deviceId = "cel-pixel7",
-                    bancadasSolicitadas = listOf("banc-1"),
+                    workspacesSolicitados = listOf("banc-1"),
                     ultimoCursorAtencao = 42L,
                 ),
                 QuadroRpc.CompanionHelloResp(
@@ -139,7 +139,7 @@ class WireCodecTest {
                     mandatarioNome = "Arch",
                     rota = "LAN",
                     vigenciaAte = 1_900_000_000L,
-                    bancadasAutorizadas = listOf("banc-1"),
+                    workspacesAutorizados = listOf("banc-1"),
                     servidorUnix = 1_800_000_000L,
                 ),
                 QuadroRpc.ConversaListarReq("req-list", "banc-1"),
@@ -155,7 +155,7 @@ class WireCodecTest {
                                 mandatarioGeracao = 4L,
                                 capacidades = CapacidadesConversa(enviar = true, permissao = true),
                                 emAndamento = true,
-                                temWorkspace = true,
+                                temPastaTrabalho = true,
                                 temPlano = true,
                             )
                         ),
@@ -164,7 +164,7 @@ class WireCodecTest {
                 QuadroRpc.ConversaExplorarResp(
                     requestUuid = "req-exp",
                     ok = true,
-                    entradas = listOf(EntradaWorkspaceWire("artefatos/custos.sql", false, "1 KB", "text/sql")),
+                    entradas = listOf(EntradaPastaTrabalhoWire("artefatos/custos.sql", false, "1 KB", "text/sql")),
                     alterados = listOf(ArquivoAlteradoWire("artefatos/custos.sql", 18, 6, "14:32")),
                 ),
                 QuadroRpc.ConversaArquivoAbrirReq("req-arq", "banc-1", "conv-1", "artefatos/custos.sql", true),
@@ -218,7 +218,7 @@ class WireCodecTest {
                 QuadroRpc.SinalAtencao(
                     cursor = 43L,
                     eventoId = "ev-perm-3",
-                    bancadaId = "banc-1",
+                    workspaceId = "banc-1",
                     pendenciaTipo = TipoPendencia.PERMISSAO,
                     destino = "conv-1",
                     titulo = "Validar consulta SQL",
@@ -359,7 +359,7 @@ class WireCodecTest {
         }
 
         override suspend fun baixarCargaP0(
-            bancadaId: String,
+            workspaceId: String,
             caminho: String,
             aoProgredir: (Float) -> Unit,
         ): Boolean {
@@ -384,7 +384,7 @@ class WireCodecTest {
         return RpcCompanionRepository(
             ponte = ponte,
             escopo = escopo,
-            bancadaId = "banc-1",
+            workspaceId = "banc-1",
             deviceId = "cel-01",
             cursorInicial = cursorInicial,
             timeoutMs = 2_000L,
@@ -407,7 +407,7 @@ class WireCodecTest {
                             mandatarioNome = "Arch",
                             rota = "LAN",
                             vigenciaAte = 1_900_000_000L,
-                            bancadasAutorizadas = listOf("banc-1"),
+                            workspacesAutorizados = listOf("banc-1"),
                         )
                     )
                 is QuadroRpc.ConversaListarReq ->
@@ -569,7 +569,7 @@ class WireCodecTest {
                     QuadroRpc.SinalAtencao(
                         cursor = 11L,
                         eventoId = "ev-11",
-                        bancadaId = "banc-1",
+                        workspaceId = "banc-1",
                         pendenciaTipo = TipoPendencia.PERMISSAO,
                         destino = "conv-1",
                         titulo = "Validar SQL",
@@ -593,7 +593,7 @@ class WireCodecTest {
                     QuadroRpc.SinalAtencao(
                         cursor = 11L,
                         eventoId = "ev-11",
-                        bancadaId = "banc-1",
+                        workspaceId = "banc-1",
                         pendenciaTipo = TipoPendencia.PERMISSAO,
                         destino = "conv-1",
                         titulo = "Validar SQL",
@@ -609,7 +609,7 @@ class WireCodecTest {
                     QuadroRpc.SinalAtencao(
                         cursor = 12L,
                         eventoId = "ev-11-fim",
-                        bancadaId = "banc-1",
+                        workspaceId = "banc-1",
                         pendenciaTipo = TipoPendencia.PERMISSAO,
                         destino = "conv-1",
                         titulo = "Validar SQL",

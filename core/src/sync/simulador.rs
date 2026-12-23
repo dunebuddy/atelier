@@ -88,12 +88,12 @@ pub struct Replica {
     pub device: DeviceLocal,
     pub autor: Autor,
     pub conn: Connection,
-    pub bancada_dir: Option<PathBuf>,
+    pub workspace_dir: Option<PathBuf>,
 }
 
 impl Replica {
     /// Cria uma réplica limpa (sem sementes aleatórias locais) compartilhando `bancada_id`.
-    pub fn nova(nome: &str, device_id: &str, os: &str, bancada_id: &str) -> Res<Self> {
+    pub fn nova(nome: &str, device_id: &str, os: &str, workspace_id: &str) -> Res<Self> {
         let mut device = DeviceLocal::para_teste(device_id, os);
         device.nome = nome.to_string();
         let autor = Autor::humano_local(&device);
@@ -124,7 +124,7 @@ impl Replica {
         conn.execute(
             "INSERT INTO sync_meta (chave, valor) VALUES ('bancada_id', ?1) \
              ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor",
-            [bancada_id],
+            [workspace_id],
         )?;
         conn.execute(
             "INSERT INTO sync_meta (chave, valor) VALUES ('ultimo_hlc', '') \
@@ -147,13 +147,13 @@ impl Replica {
             device,
             autor,
             conn,
-            bancada_dir: None,
+            workspace_dir: None,
         })
     }
 
     /// Cria uma réplica mantendo as sementes reais da migração (`"Todos os documentos"` e `"Status"`)
     /// derivadas com `uuid_semente` determinístico para o `bancada_id` compartilhado.
-    pub fn nova_com_sementes(nome: &str, device_id: &str, os: &str, bancada_id: &str) -> Res<Self> {
+    pub fn nova_com_sementes(nome: &str, device_id: &str, os: &str, workspace_id: &str) -> Res<Self> {
         let mut device = DeviceLocal::para_teste(device_id, os);
         device.nome = nome.to_string();
         let autor = Autor::humano_local(&device);
@@ -174,7 +174,7 @@ impl Replica {
         conn.execute(
             "INSERT INTO sync_meta (chave, valor) VALUES ('bancada_id', ?1) \
              ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor",
-            [bancada_id],
+            [workspace_id],
         )?;
         conn.execute(
             "INSERT INTO sync_meta (chave, valor) VALUES ('ultimo_hlc', '') \
@@ -199,35 +199,35 @@ impl Replica {
             device,
             autor,
             conn,
-            bancada_dir: None,
+            workspace_dir: None,
         })
     }
 
-    pub fn com_bancada_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.bancada_dir = Some(dir.into());
+    pub fn com_workspace_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.workspace_dir = Some(dir.into());
         self
     }
 
     /// Cria o trio padrão da simulação: `A` (Linux), `B` (Windows), `C` (Linux),
     /// todos compartilhando o mesmo `bancada_id`.
-    pub fn trio_padrao(bancada_id: &str) -> Res<[Self; 3]> {
-        let a = Self::nova("pc-a", "dev-a-linux", "linux", bancada_id)?
-            .com_bancada_dir("/home/paulo/atelier/trabalho");
-        let b = Self::nova("pc-b", "dev-b-windows", "windows", bancada_id)?
-            .com_bancada_dir(r"C:\Users\paulo\atelier\trabalho");
-        let c = Self::nova("pc-c", "dev-c-linux", "linux", bancada_id)?
-            .com_bancada_dir("/srv/atelier/trabalho");
+    pub fn trio_padrao(workspace_id: &str) -> Res<[Self; 3]> {
+        let a = Self::nova("pc-a", "dev-a-linux", "linux", workspace_id)?
+            .com_workspace_dir("/home/paulo/atelier/trabalho");
+        let b = Self::nova("pc-b", "dev-b-windows", "windows", workspace_id)?
+            .com_workspace_dir(r"C:\Users\paulo\atelier\trabalho");
+        let c = Self::nova("pc-c", "dev-c-linux", "linux", workspace_id)?
+            .com_workspace_dir("/srv/atelier/trabalho");
         Ok([a, b, c])
     }
 
     /// Cria o trio padrão preservando as sementes determinísticas da migração (`"Todos os documentos"` e `"Status"`).
-    pub fn trio_padrao_com_sementes(bancada_id: &str) -> Res<[Self; 3]> {
-        let a = Self::nova_com_sementes("pc-a", "dev-a-linux", "linux", bancada_id)?
-            .com_bancada_dir("/home/paulo/atelier/trabalho");
-        let b = Self::nova_com_sementes("pc-b", "dev-b-windows", "windows", bancada_id)?
-            .com_bancada_dir(r"C:\Users\paulo\atelier\trabalho");
-        let c = Self::nova_com_sementes("pc-c", "dev-c-linux", "linux", bancada_id)?
-            .com_bancada_dir("/srv/atelier/trabalho");
+    pub fn trio_padrao_com_sementes(workspace_id: &str) -> Res<[Self; 3]> {
+        let a = Self::nova_com_sementes("pc-a", "dev-a-linux", "linux", workspace_id)?
+            .com_workspace_dir("/home/paulo/atelier/trabalho");
+        let b = Self::nova_com_sementes("pc-b", "dev-b-windows", "windows", workspace_id)?
+            .com_workspace_dir(r"C:\Users\paulo\atelier\trabalho");
+        let c = Self::nova_com_sementes("pc-c", "dev-c-linux", "linux", workspace_id)?
+            .com_workspace_dir("/srv/atelier/trabalho");
         Ok([a, b, c])
     }
 
@@ -258,8 +258,8 @@ impl Replica {
         Ok(())
     }
 
-    pub fn bancada_path(&self) -> Option<&Path> {
-        self.bancada_dir.as_deref()
+    pub fn workspace_path(&self) -> Option<&Path> {
+        self.workspace_dir.as_deref()
     }
 
     // ---------- helpers de mutação local atômica com Row-State Log ----------
@@ -289,7 +289,7 @@ impl Replica {
             None,
             &self.device,
             &self.autor,
-            self.bancada_path(),
+            self.workspace_path(),
         )?;
         Ok((id, op))
     }
@@ -319,7 +319,7 @@ impl Replica {
             None,
             &self.device,
             &self.autor,
-            self.bancada_path(),
+            self.workspace_path(),
         )?;
         Ok((id, op))
     }
@@ -348,7 +348,7 @@ impl Replica {
             None,
             &self.device,
             &self.autor,
-            self.bancada_path(),
+            self.workspace_path(),
         )
     }
 
@@ -389,7 +389,7 @@ impl Replica {
             None,
             &self.device,
             &self.autor,
-            self.bancada_path(),
+            self.workspace_path(),
         )?;
         Ok((id, op))
     }
@@ -421,7 +421,7 @@ impl Replica {
             None,
             &self.device,
             &self.autor,
-            self.bancada_path(),
+            self.workspace_path(),
         )?;
         Ok((id, op))
     }
@@ -474,7 +474,7 @@ impl Replica {
             None,
             &self.device,
             &self.autor,
-            self.bancada_path(),
+            self.workspace_path(),
         )?;
         Ok((id, op))
     }
@@ -547,7 +547,7 @@ impl Replica {
             if dev_ant.is_empty() { None } else { Some(dev_ant.as_str()) },
             &self.device,
             &self.autor,
-            self.bancada_path(),
+            self.workspace_path(),
         )
     }
 
@@ -577,7 +577,7 @@ impl Replica {
             None,
             &self.device,
             &self.autor,
-            self.bancada_path(),
+            self.workspace_path(),
         )?;
         Ok((id, op))
     }
@@ -607,7 +607,7 @@ impl Replica {
             if dev_ant.is_empty() { None } else { Some(dev_ant.as_str()) },
             &self.device,
             &self.autor,
-            self.bancada_path(),
+            self.workspace_path(),
         )
     }
 
@@ -637,7 +637,7 @@ impl Replica {
             None,
             &self.device,
             &self.autor,
-            self.bancada_path(),
+            self.workspace_path(),
         )?;
         Ok((id, op))
     }
@@ -665,7 +665,7 @@ impl Replica {
             None,
             &self.device,
             &self.autor,
-            self.bancada_path(),
+            self.workspace_path(),
         )?;
         Ok((id, op))
     }
@@ -722,7 +722,7 @@ impl Replica {
             None,
             &self.device,
             &self.autor,
-            self.bancada_path(),
+            self.workspace_path(),
         )?;
         Ok((id, op))
     }
@@ -754,7 +754,7 @@ impl Replica {
             if dev_ant.is_empty() { None } else { Some(dev_ant.as_str()) },
             &self.device,
             &self.autor,
-            self.bancada_path(),
+            self.workspace_path(),
         )
     }
 
@@ -798,7 +798,7 @@ impl Replica {
             None,
             &self.device,
             &self.autor,
-            self.bancada_path(),
+            self.workspace_path(),
         )
     }
 
@@ -863,7 +863,7 @@ impl Replica {
             None,
             &self.device,
             &self.autor,
-            self.bancada_path(),
+            self.workspace_path(),
         )?;
         Ok((id, op))
     }
@@ -1143,7 +1143,7 @@ impl RedeSimulada {
                 op,
                 &destino.device,
                 self.agora_ms,
-                destino.bancada_path(),
+                destino.workspace_path(),
             )?;
             self.entregues
                 .entry(destino.device.device_id.clone())
@@ -1158,7 +1158,7 @@ impl RedeSimulada {
                 &op_lacuna,
                 &destino.device,
                 self.agora_ms,
-                destino.bancada_path(),
+                destino.workspace_path(),
             )?;
             self.entregues
                 .entry(destino.device.device_id.clone())
@@ -1247,19 +1247,19 @@ pub fn snapshot_canonico(conn: &Connection) -> Value {
 }
 
 /// Versão de `snapshot_canonico` que normaliza caminhos internos usando `bancada_dir`.
-pub fn snapshot_canonico_com_dir(conn: &Connection, bancada_dir: Option<&Path>) -> Value {
-    let tipos = extrair_tabela_id(conn, "tipos", bancada_dir);
-    let propriedades = extrair_tabela_id(conn, "propriedades", bancada_dir);
-    let tipo_propriedades = extrair_tipo_propriedades(conn, bancada_dir);
-    let modelos = extrair_tabela_id(conn, "modelos", bancada_dir);
-    let itens = extrair_tabela_id(conn, "itens", bancada_dir);
-    let notas = extrair_tabela_id(conn, "notas", bancada_dir);
-    let visoes = extrair_tabela_id(conn, "visoes", bancada_dir);
-    let versoes = extrair_tabela_id(conn, "versoes", bancada_dir);
-    let consultas = extrair_tabela_id(conn, "consultas", bancada_dir);
-    let conversas = extrair_tabela_id(conn, "conversas", bancada_dir);
-    let conversa_eventos = extrair_conversa_eventos(conn, bancada_dir);
-    let conversa_tarefas = extrair_tabela_id(conn, "conversa_tarefas", bancada_dir);
+pub fn snapshot_canonico_com_dir(conn: &Connection, workspace_dir: Option<&Path>) -> Value {
+    let tipos = extrair_tabela_id(conn, "tipos", workspace_dir);
+    let propriedades = extrair_tabela_id(conn, "propriedades", workspace_dir);
+    let tipo_propriedades = extrair_tipo_propriedades(conn, workspace_dir);
+    let modelos = extrair_tabela_id(conn, "modelos", workspace_dir);
+    let itens = extrair_tabela_id(conn, "itens", workspace_dir);
+    let notas = extrair_tabela_id(conn, "notas", workspace_dir);
+    let visoes = extrair_tabela_id(conn, "visoes", workspace_dir);
+    let versoes = extrair_tabela_id(conn, "versoes", workspace_dir);
+    let consultas = extrair_tabela_id(conn, "consultas", workspace_dir);
+    let conversas = extrair_tabela_id(conn, "conversas", workspace_dir);
+    let conversa_eventos = extrair_conversa_eventos(conn, workspace_dir);
+    let conversa_tarefas = extrair_tabela_id(conn, "conversa_tarefas", workspace_dir);
 
     json!({
         "tipos": tipos,
@@ -1277,7 +1277,7 @@ pub fn snapshot_canonico_com_dir(conn: &Connection, bancada_dir: Option<&Path>) 
     })
 }
 
-fn extrair_tabela_id(conn: &Connection, tabela: &str, bancada_dir: Option<&Path>) -> Vec<Value> {
+fn extrair_tabela_id(conn: &Connection, tabela: &str, workspace_dir: Option<&Path>) -> Vec<Value> {
     let sql = format!("SELECT id FROM {tabela} ORDER BY id");
     let ids: Vec<i64> = conn
         .prepare(&sql)
@@ -1290,7 +1290,7 @@ fn extrair_tabela_id(conn: &Connection, tabela: &str, bancada_dir: Option<&Path>
     let mut itens: Vec<(String, Value)> = ids
         .into_iter()
         .map(|id| {
-            let (uuid, payload) = serializar_entidade(conn, tabela, id.into(), bancada_dir)
+            let (uuid, payload) = serializar_entidade(conn, tabela, id.into(), workspace_dir)
                 .unwrap_or_else(|e| panic!("falha ao serializar {tabela} id={id}: {e}"));
             (uuid, canonizar_json(payload))
         })
@@ -1299,7 +1299,7 @@ fn extrair_tabela_id(conn: &Connection, tabela: &str, bancada_dir: Option<&Path>
     itens.into_iter().map(|(_, v)| v).collect()
 }
 
-fn extrair_tipo_propriedades(conn: &Connection, bancada_dir: Option<&Path>) -> Vec<Value> {
+fn extrair_tipo_propriedades(conn: &Connection, workspace_dir: Option<&Path>) -> Vec<Value> {
     let pares: Vec<(i64, i64)> = conn
         .prepare("SELECT tipo_id, propriedade_id FROM tipo_propriedades ORDER BY tipo_id, propriedade_id")
         .unwrap()
@@ -1312,7 +1312,7 @@ fn extrair_tipo_propriedades(conn: &Connection, bancada_dir: Option<&Path>) -> V
         .into_iter()
         .map(|(tid, pid)| {
             let (chave, payload) =
-                serializar_entidade(conn, "tipo_propriedades", (tid, pid).into(), bancada_dir)
+                serializar_entidade(conn, "tipo_propriedades", (tid, pid).into(), workspace_dir)
                     .unwrap_or_else(|e| {
                         panic!("falha ao serializar tipo_propriedades ({tid},{pid}): {e}")
                     });
@@ -1323,7 +1323,7 @@ fn extrair_tipo_propriedades(conn: &Connection, bancada_dir: Option<&Path>) -> V
     linhas.into_iter().map(|(_, v)| v).collect()
 }
 
-fn extrair_conversa_eventos(conn: &Connection, bancada_dir: Option<&Path>) -> Vec<Value> {
+fn extrair_conversa_eventos(conn: &Connection, workspace_dir: Option<&Path>) -> Vec<Value> {
     let pares: Vec<(i64, i64)> = conn
         .prepare("SELECT conversa_id, seq FROM conversa_eventos ORDER BY conversa_id, seq")
         .unwrap()
@@ -1336,7 +1336,7 @@ fn extrair_conversa_eventos(conn: &Connection, bancada_dir: Option<&Path>) -> Ve
         .into_iter()
         .map(|(cid, seq)| {
             let (ev_uuid, payload) =
-                serializar_entidade(conn, "conversa_eventos", (cid, seq).into(), bancada_dir)
+                serializar_entidade(conn, "conversa_eventos", (cid, seq).into(), workspace_dir)
                     .unwrap_or_else(|e| {
                         panic!("falha ao serializar conversa_eventos ({cid},{seq}): {e}")
                     });
@@ -1547,9 +1547,9 @@ pub fn assert_convergencia_total(replicas: &[&Replica; 3]) {
         verificar_invariantes_locais(&r.conn, &r.nome);
     }
 
-    let snap_a = snapshot_canonico_com_dir(&replicas[0].conn, replicas[0].bancada_path());
-    let snap_b = snapshot_canonico_com_dir(&replicas[1].conn, replicas[1].bancada_path());
-    let snap_c = snapshot_canonico_com_dir(&replicas[2].conn, replicas[2].bancada_path());
+    let snap_a = snapshot_canonico_com_dir(&replicas[0].conn, replicas[0].workspace_path());
+    let snap_b = snapshot_canonico_com_dir(&replicas[1].conn, replicas[1].workspace_path());
+    let snap_c = snapshot_canonico_com_dir(&replicas[2].conn, replicas[2].workspace_path());
 
     comparar_snapshots(&replicas[0].nome, &snap_a, &replicas[1].nome, &snap_b);
     comparar_snapshots(&replicas[1].nome, &snap_b, &replicas[2].nome, &snap_c);
@@ -1626,12 +1626,12 @@ mod testes {
     use crate::sync::log::{ler_poda_info, podar_tombstones};
     use crate::sync::tradutor::id_de_uuid;
 
-    const BANCADA_TESTE: &str = "11111111-2222-4333-8444-555555555555";
+    const WORKSPACE_TESTE: &str = "11111111-2222-4333-8444-555555555555";
 
     /// Cenário 1: Reordenação extrema + duplicação + FKs fora de ordem (`sync_inbox`).
     #[test]
     fn cenario_1_reordenacao_extrema_duplicacao_e_fks_fora_de_ordem() {
-        let [a, b, c] = Replica::trio_padrao(BANCADA_TESTE).unwrap();
+        let [a, b, c] = Replica::trio_padrao(WORKSPACE_TESTE).unwrap();
         let mut rede = RedeSimulada::nova(42);
 
         // A cria cadeia completa cobrindo todas as 12 tabelas de domínio
@@ -1890,7 +1890,7 @@ mod testes {
     /// Cenário 2: Lacunas e partição com `props_hlc` (merge por propriedade sem perda).
     #[test]
     fn cenario_2_lacunas_e_particao_com_props_hlc() {
-        let [a, b, c] = Replica::trio_padrao(BANCADA_TESTE).unwrap();
+        let [a, b, c] = Replica::trio_padrao(WORKSPACE_TESTE).unwrap();
         let mut rede = RedeSimulada::nova(2026);
 
         // Estado inicial compartilhado: 3 propriedades (status, prioridade, dono) + 1 documento
@@ -2015,7 +2015,7 @@ mod testes {
         assert_convergencia_total(&[&a, &b, &c]);
 
         // Valida que TODAS as mudanças concorrentes foram preservadas sem perda
-        let snap = snapshot_canonico_com_dir(&a.conn, a.bancada_path());
+        let snap = snapshot_canonico_com_dir(&a.conn, a.workspace_path());
         let doc = &snap["itens"][0];
         assert_eq!(doc["props"]["u-p-status"], json!("Em andamento"));
         assert_eq!(doc["props"]["u-p-prio"], json!("Alta"));
@@ -2030,7 +2030,7 @@ mod testes {
     /// Cenário 3: Conflitos reais em texto (`itens.corpo` e `notas.texto`) vs. cadeia linear fora de ordem.
     #[test]
     fn cenario_3_conflitos_reais_em_texto_vs_cadeia_linear_fora_de_ordem() {
-        let [a, b, c] = Replica::trio_padrao(BANCADA_TESTE).unwrap();
+        let [a, b, c] = Replica::trio_padrao(WORKSPACE_TESTE).unwrap();
         let mut rede = RedeSimulada::nova(3030);
 
         // Parte 1: Conflito real concorrente em itens.corpo e notas.texto
@@ -2144,7 +2144,7 @@ mod testes {
     /// Cenário 4: Colisões `UNIQUE` em todas as restrições da §5.5.
     #[test]
     fn cenario_4_colisoes_unique_em_todas_restricoes() {
-        let [a, b, c] = Replica::trio_padrao(BANCADA_TESTE).unwrap();
+        let [a, b, c] = Replica::trio_padrao(WORKSPACE_TESTE).unwrap();
         let mut rede = RedeSimulada::nova(4040);
 
         // Base compartilhada: 1 tipo para os modelos concorrentes e 1 propriedade de relação
@@ -2262,7 +2262,7 @@ mod testes {
     /// Cenário 5: Conversas, `ramo()` em *split-brain* offline, `conversa.cortar` e preservação de `yolo`/`cwd`/`executor_device_id`.
     #[test]
     fn cenario_5_conversas_ramo_split_brain_cortar_e_preservacao_local() {
-        let [a, b, c] = Replica::trio_padrao(BANCADA_TESTE).unwrap();
+        let [a, b, c] = Replica::trio_padrao(WORKSPACE_TESTE).unwrap();
         let mut rede = RedeSimulada::nova(5050);
 
         let (item_a, _) = a
@@ -2482,7 +2482,7 @@ mod testes {
     /// Cenário 6: Poda, épocas e anti-ressurreição.
     #[test]
     fn cenario_6_poda_epocas_e_anti_ressurreicao() {
-        let [a, b, c] = Replica::trio_padrao(BANCADA_TESTE).unwrap();
+        let [a, b, c] = Replica::trio_padrao(WORKSPACE_TESTE).unwrap();
         let mut rede = RedeSimulada::nova(6060);
 
         let (item_a, _) = a
@@ -2571,8 +2571,8 @@ mod testes {
     #[test]
     fn cenario_7_fuzz_deterministico_multi_seed() {
         for seed in [101u64, 202, 303, 404, 505] {
-            let bancada_id = format!("fuzz-bancada-{seed}");
-            let [a, b, c] = Replica::trio_padrao(&bancada_id).unwrap();
+            let workspace_id = format!("fuzz-bancada-{seed}");
+            let [a, b, c] = Replica::trio_padrao(&workspace_id).unwrap();
             let mut rede = RedeSimulada::nova(seed);
             let mut rng = Prng::novo(seed ^ 0x5a5a_a5a5_1234_5678);
 
@@ -2878,12 +2878,12 @@ mod testes {
         use crate::conversa::banco as conv_db;
         use crate::sync::migracao::uuid_semente;
 
-        let [a, b, c] = Replica::trio_padrao_com_sementes(BANCADA_TESTE).unwrap();
+        let [a, b, c] = Replica::trio_padrao_com_sementes(WORKSPACE_TESTE).unwrap();
         let mut rede = RedeSimulada::nova(8080);
 
         // Confirma que as sementes nasceram com uuid_semente determinístico idêntico nas 3 réplicas
-        let uuid_todos_esp = uuid_semente(BANCADA_TESTE, "visoes", "Todos os documentos");
-        let uuid_status_esp = uuid_semente(BANCADA_TESTE, "propriedades", "Status");
+        let uuid_todos_esp = uuid_semente(WORKSPACE_TESTE, "visoes", "Todos os documentos");
+        let uuid_status_esp = uuid_semente(WORKSPACE_TESTE, "propriedades", "Status");
         for rep in [&a, &b, &c] {
             let u_vis: String = rep
                 .conn
@@ -3224,7 +3224,7 @@ mod testes {
     /// `db::atualizar_item` preenchendo `P` e mudando título em B, e edição de outro campo em C.
     #[test]
     fn cenario_9_apagar_propriedade_concorrente_com_edicao_3_replicas() {
-        let [a, b, c] = Replica::trio_padrao(BANCADA_TESTE).unwrap();
+        let [a, b, c] = Replica::trio_padrao(WORKSPACE_TESTE).unwrap();
         let mut rede = RedeSimulada::nova(9090);
 
         // Estado inicial sincronizado: propriedades P e Q + documento compartilhado
@@ -3399,7 +3399,7 @@ mod testes {
     fn cenario_10_relacoes_ciclicas_com_compactacao_para_replica_nova() {
         use crate::sync::log::compactar_sync_ops;
 
-        let [a, b, c] = Replica::trio_padrao(BANCADA_TESTE).unwrap();
+        let [a, b, c] = Replica::trio_padrao(WORKSPACE_TESTE).unwrap();
         let mut rede = RedeSimulada::nova(10_100);
 
         // Em A: cria propriedade de relação e dois documentos X e Y ligados em ciclo (X -> Y e Y -> X)
@@ -3492,7 +3492,7 @@ mod testes {
     /// antes de Y chegar.
     #[test]
     fn cenario_11_relacao_pendente_com_edicao_antes_da_hidratacao() {
-        let [a, b, c] = Replica::trio_padrao(BANCADA_TESTE).unwrap();
+        let [a, b, c] = Replica::trio_padrao(WORKSPACE_TESTE).unwrap();
         let mut rede = RedeSimulada::nova(11_100);
 
         // A cria propriedade relacional, Doc X, Doc Y e liga X -> Y
@@ -3646,7 +3646,7 @@ mod testes {
     fn cenario_12_conversa_equipe_ignorada_com_tarefa_apagada() {
         use crate::conversa::banco as conv_banco;
 
-        let [a, b, c] = Replica::trio_padrao(BANCADA_TESTE).unwrap();
+        let [a, b, c] = Replica::trio_padrao(WORKSPACE_TESTE).unwrap();
         let mut rede = RedeSimulada::nova(12_100);
 
         // Em A: cria conversa pai, conversa filha e tarefa ligada às duas

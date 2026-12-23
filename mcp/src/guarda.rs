@@ -73,8 +73,11 @@ fn avaliar_no_ambiente() -> Decisao {
         .and_then(|s| s.trim().parse::<u16>().ok())
         .filter(|&p| p > 0)
         .unwrap_or_else(atelier_core::api::porta);
-    let bancada = std::env::var("ATELIER_BANCADA").ok().filter(|s| !s.trim().is_empty());
-    let Ok((orquestrando, guarda)) = consultar_orquestrando(porta, conversa_id, bancada.as_deref()) else {
+    // conflito entre ATELIER_WORKSPACE e ATELIER_BANCADA: o hook não decide nada (fail-open)
+    let Ok(workspace) = crate::workspace_do_ambiente() else {
+        return Decisao::Permitir;
+    };
+    let Ok((orquestrando, guarda)) = consultar_orquestrando(porta, conversa_id, workspace.as_deref()) else {
         return Decisao::Permitir;
     };
     if !orquestrando || !guarda {
@@ -93,16 +96,14 @@ fn avaliar_no_ambiente() -> Decisao {
 }
 
 /// Consulta `GET http://127.0.0.1:{porta}/api/conversas/{id}/orquestrando` com timeout curto (~250-300 ms).
-fn consultar_orquestrando(porta: u16, conversa_id: i64, bancada: Option<&str>) -> Result<(bool, bool), ()> {
+fn consultar_orquestrando(porta: u16, conversa_id: i64, workspace: Option<&str>) -> Result<(bool, bool), ()> {
     let addr = SocketAddr::from(([127, 0, 0, 1], porta));
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).map_err(|_| ())?;
     let _ = s.set_write_timeout(Some(Duration::from_millis(250)));
     let _ = s.set_read_timeout(Some(Duration::from_millis(300)));
-    let cab_banc = bancada
-        .map(|b| format!("x-atelier-bancada: {}\r\n", atelier_core::api::codificar_bancada(b)))
-        .unwrap_or_default();
+    let cab_ws = workspace.map(crate::cabecalho_workspace).unwrap_or_default();
     let req = format!(
-        "GET /api/conversas/{conversa_id}/orquestrando HTTP/1.1\r\nHost: 127.0.0.1\r\n{cab_banc}Connection: close\r\n\r\n"
+        "GET /api/conversas/{conversa_id}/orquestrando HTTP/1.1\r\nHost: 127.0.0.1\r\n{cab_ws}Connection: close\r\n\r\n"
     );
     s.write_all(req.as_bytes()).map_err(|_| ())?;
     let mut resp = String::new();

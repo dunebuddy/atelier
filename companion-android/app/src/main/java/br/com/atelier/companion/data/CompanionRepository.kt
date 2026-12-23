@@ -30,7 +30,7 @@ interface CompanionRepository {
     val fila: StateFlow<List<ItemFila>>
         get() = SEM_FILA
 
-    /** `true` enquanto a lista inicial de conversas ainda está a caminho (tela vazia ≠ bancada vazia). */
+    /** `true` enquanto a lista inicial de conversas ainda está a caminho (tela vazia ≠ workspace vazio). */
     val carregandoConversas: StateFlow<Boolean>
         get() = SEM_CARGA
 
@@ -66,9 +66,9 @@ interface CompanionRepository {
     /** Tira a mensagem [id] da fila de [conversa] (Cancelar / Editar). */
     suspend fun tirarDaFila(conversa: String, id: Long) {}
 
-    suspend fun listarPasta(caminho: String): List<EntradaWorkspace>
+    suspend fun listarPasta(caminho: String): List<EntradaPastaTrabalho>
 
-    suspend fun abrirArquivo(caminho: String): EntradaWorkspace?
+    suspend fun abrirArquivo(caminho: String): EntradaPastaTrabalho?
 
     suspend fun abrirDiff(caminho: String): DiffUnificado?
 
@@ -85,7 +85,7 @@ interface CompanionRepository {
     /** Pede a página de mensagens anteriores às já carregadas de [conversa] e a funde no fio. */
     suspend fun carregarAnteriores(conversa: String) {}
 
-    /** Recarrega a lista de conversas da bancada (botão "Atualizar" do estado vazio). */
+    /** Recarrega a lista de conversas do workspace (botão "Atualizar" do estado vazio). */
     suspend fun recarregarConversas() {}
 
     /** Carrega os canais do Swarm (gaveta e tela do Swarm). */

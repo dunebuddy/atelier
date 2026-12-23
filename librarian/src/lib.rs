@@ -1,7 +1,8 @@
 //! Librarian do atelier (v0.6.0): peer headless 24/7 **Zero-Knowledge**.
 //!
 //! Guarda e serve apenas ciphertext, cabeçalhos autenticados e envelopes opacos; jamais possui
-//! `K_bancada`, `K_cofre_sync`, `K_canal`, `K_catalogo` nem `R_priv`. Veja `README.md`.
+//! `K_bancada` (chave do Workspace; o nome e o prefixo de fio `bancada:<uuid>` são do formato v1 e
+//! ficam congelados), `K_cofre_sync`, `K_canal`, `K_catalogo` nem `R_priv`. Veja `README.md`.
 //!
 //! Módulos (uma responsabilidade por arquivo):
 //! - [`config`]: TOML + variáveis de ambiente, validação estrita;

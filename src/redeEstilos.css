@@ -410,7 +410,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Conflitos de bancada */
+/* Conflitos de workspace */
 .rede-conflito-item {
   border: 1px solid var(--b-yellow);
   background: var(--bg-elev);
@@ -554,13 +554,13 @@
   line-height: 1.35;
 }
 
-.rede-bancadas-lista {
+.rede-workspaces-lista {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
 }
 
-.rede-bancada-chip {
+.rede-workspace-chip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -573,7 +573,7 @@
   cursor: pointer;
 }
 
-.rede-bancada-chip.marcada {
+.rede-workspace-chip.marcada {
   border-color: var(--acento);
   background: var(--acento-suave);
 }
@@ -1305,9 +1305,9 @@
   margin-top: 6px;
 }
 
-/* ---------- Selective Sync por máquina (Gerenciar bancadas e ConfigRede) ---------- */
+/* ---------- Selective Sync por máquina (Gerenciar workspaces e ConfigRede) ---------- */
 
-.bancada-card {
+.workspace-card {
   display: flex;
   flex-direction: column;
   border: 1px solid var(--borda);
@@ -1316,18 +1316,18 @@
   overflow: hidden;
 }
 
-.bancada-card.ativa {
+.workspace-card.ativa {
   border-color: var(--acento);
   background: var(--acento-suave);
 }
 
-.bancada-card .bancada-linha {
+.workspace-card .workspace-linha {
   border: 0;
   border-radius: 0;
   background: transparent;
 }
 
-.bancada-rede-barra {
+.workspace-rede-barra {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1338,7 +1338,7 @@
   background: var(--bg-fundo);
 }
 
-.bancada-card.ativa .bancada-rede-barra {
+.workspace-card.ativa .workspace-rede-barra {
   border-top-color: color-mix(in srgb, var(--acento) 25%, var(--borda));
 }
 
@@ -1385,7 +1385,7 @@
   color: var(--texto);
 }
 
-.bancada-limpar-confirm {
+.workspace-limpar-confirm {
   display: flex;
   flex-direction: column;
   gap: 9px;
@@ -1397,28 +1397,28 @@
   line-height: 1.45;
 }
 
-.bancada-limpar-confirm.perigo {
+.workspace-limpar-confirm.perigo {
   border-top-color: var(--b-red);
   background: var(--c-red);
   color: var(--t-red);
 }
 
-.bancada-limpar-texto {
+.workspace-limpar-texto {
   display: flex;
   align-items: flex-start;
   gap: 8px;
 }
 
-.bancada-limpar-texto > svg {
+.workspace-limpar-texto > svg {
   flex-shrink: 0;
   margin-top: 2px;
 }
 
-.bancada-limpar-texto p {
+.workspace-limpar-texto p {
   margin: 0;
 }
 
-.bancada-limpar-confirm.perigo .bancada-limpar-texto p {
+.workspace-limpar-confirm.perigo .workspace-limpar-texto p {
   color: var(--t-red);
   font-weight: 500;
 }
@@ -1499,7 +1499,7 @@
   white-space: nowrap;
 }
 
-/* Bloco compacto "Bancadas no Warp" em ConfigRede */
+/* Bloco compacto "Workspaces no Warp" em ConfigRede */
 .rede-resumo-contagem {
   font-size: 12.5px;
   color: var(--texto-2);

@@ -1,6 +1,6 @@
 //! API HTTP local (só 127.0.0.1). A interface usa ela; o Claude e o MCP também.
 
-use crate::bancada::{self, Bancada, Config};
+use crate::workspace::{self, Workspace, Config};
 use crate::db::{self, Erro, Filtro};
 use axum::{
     extract::{Path, Query, State},
@@ -22,28 +22,28 @@ pub fn porta() -> u16 {
 }
 
 tokio::task_local! {
-    /// A bancada deste pedido (cabeçalho `x-atelier-bancada` ou `?bancada=`): cada janela do app é de uma bancada, e
-    /// cada agente fica preso à sua. Sem ela, vale a bancada ativa (a da janela principal).
-    static BANCADA_DO_PEDIDO: Option<String>;
+    /// O workspace deste pedido (cabeçalho `x-atelier-bancada` ou `?bancada=`): cada janela do app é de uma bancada, e
+    /// cada agente fica preso à sua. Sem ela, vale o workspace ativo (a da janela principal).
+    static WORKSPACE_DO_PEDIDO: Option<String>;
 }
 
-/// A bancada deste pedido (None: a ativa). O terminal usa para prender o agente à bancada da janela.
-pub fn bancada_do_pedido() -> Option<String> {
-    BANCADA_DO_PEDIDO.try_with(|b| b.clone()).ok().flatten()
+/// O workspace deste pedido (None: a ativa). O terminal usa para prender o agente à bancada da janela.
+pub fn workspace_do_pedido() -> Option<String> {
+    WORKSPACE_DO_PEDIDO.try_with(|b| b.clone()).ok().flatten()
 }
 
-/// O caminho de bancada para ir num cabeçalho HTTP (só ASCII visível): `%` + hexa no resto.
-pub fn codificar_bancada(caminho: &str) -> String {
+/// O caminho do workspace para ir num cabeçalho HTTP (só ASCII visível): `%` + hexa no resto.
+pub fn codificar_workspace(caminho: &str) -> String {
     caminho.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.:/\\".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-pub fn decodificar_bancada(s: &str) -> String {
+pub fn decodificar_workspace(s: &str) -> String {
     let b = s.as_bytes();
     let mut v = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(x) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+            if let Some(x) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
                 v.push(x);
                 i += 3;
                 continue;
@@ -55,7 +55,7 @@ pub fn decodificar_bancada(s: &str) -> String {
     String::from_utf8_lossy(&v).into_owned()
 }
 
-/// Estado do app: a conexão da bancada aberta e a lista de bancadas. Trocar de bancada troca a conexão.
+/// Estado do app: a conexão do workspace aberto e a lista de workspaces.
 pub struct Estado {
     conn: Mutex<Connection>,
     /// serializa `ativar`: `conn` e `cfg.ativa` trocam juntos. Ordem de lock: `ativar_lock` -> `cfg.write()` -> `conn`
@@ -89,14 +89,14 @@ pub type Banco = Arc<Estado>;
 impl Estado {
     /// Abre a bancada ativa (cria a "Principal" na primeira vez).
     pub fn iniciar() -> db::Res<Banco> {
-        let mut cfg = bancada::carregar();
+        let mut cfg = workspace::carregar();
         let b = cfg.garantir_ativa()?;
-        let conn = db::abrir(&bancada::banco_da(&b.caminho))?;
-        bancada::salvar(&cfg)?;
+        let conn = db::abrir(&workspace::banco_da(&b.caminho))?;
+        workspace::salvar(&cfg)?;
         if let Err(e) = crate::temas::semear() {
             eprintln!("atelier: temas: {e}");
         }
-        let tela = tokio::sync::broadcast::channel(64).0;
+        let tela = tokio::sync::broadcast::channel(512).0;
         crate::conversa::avisar_tela_por(tela.clone());
         let cfg = Arc::new(std::sync::RwLock::new(cfg));
         #[cfg(feature = "rede")]
@@ -104,16 +104,16 @@ impl Estado {
             let (tela_rede_tx, _) = tokio::sync::broadcast::channel(64);
             let r = Arc::new(
                 crate::rede::gerente::RedeGerente::nativo(
-                    bancada::pasta_atelier(),
+                    workspace::pasta_atelier(),
                     cfg.clone(),
                     tela_rede_tx,
                 )
                 .com_tela_texto(tela.clone()),
             );
-            r.configurar_estado_cfg(cfg.clone(), bancada::arquivo_config());
+            r.configurar_estado_cfg(cfg.clone(), workspace::arquivo_config());
             let r_cb = r.clone();
             crate::conversa::avisar_sync_por(Arc::new(move |caminho: &str| {
-                r_cb.notificar_bancada_suja(caminho);
+                r_cb.notificar_workspace_sujo(caminho);
             }));
             r
         };
@@ -154,24 +154,24 @@ impl Estado {
     /// Libera conexões SQLite abertas para `caminho` antes de uma remoção local via Selective Sync
     /// (remove de `outras` e, se for a ativa em `conn`, troca `conn` para `nova_ativa`).
     #[cfg(feature = "rede")]
-    pub fn liberar_conexoes_bancada(&self, caminho: &str, nova_ativa: Option<&str>) {
+    pub fn liberar_conexoes_workspace(&self, caminho: &str, nova_ativa: Option<&str>) {
         {
             let mut outras = self.outras.lock().unwrap_or_else(|e| e.into_inner());
-            outras.retain(|k, _| !bancada::mesmo_caminho(k, caminho));
+            outras.retain(|k, _| !workspace::mesmo_caminho(k, caminho));
         }
         if let Some(prox) = nova_ativa
-            && let Ok(nova_conn) = db::abrir(&bancada::banco_da(prox))
+            && let Ok(nova_conn) = db::abrir(&workspace::banco_da(prox))
         {
             *self.conn.lock().unwrap_or_else(|e| e.into_inner()) = nova_conn;
         }
     }
 
-    /// A bancada deste pedido: a da janela (ou do agente) que pediu; sem ela, a ativa.
-    pub fn bancada_ativa(&self) -> Option<Bancada> {
+    /// O workspace deste pedido: o da janela (ou do agente) que pediu. Sem ele, vale o ativo.
+    pub fn workspace_ativo(&self) -> Option<Workspace> {
         let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-        let pedida = BANCADA_DO_PEDIDO.try_with(|b| b.clone()).ok().flatten();
+        let pedida = WORKSPACE_DO_PEDIDO.try_with(|b| b.clone()).ok().flatten();
         match pedida {
-            Some(c) => cfg.bancadas.iter().find(|b| bancada::mesmo_caminho(&b.caminho, &c)).cloned(),
+            Some(c) => cfg.workspaces.iter().find(|b| workspace::mesmo_caminho(&b.caminho, &c)).cloned(),
             None => cfg.ativa().cloned(),
         }
     }
@@ -187,24 +187,24 @@ impl Estado {
     }
 
     /// Procura uma bancada configurada pelo caminho (case/separador tolerante) ou por `bancada_id`.
-    pub(crate) fn encontrar_bancada(&self, chave: &str) -> Option<Bancada> {
+    pub(crate) fn encontrar_workspace(&self, chave: &str) -> Option<Workspace> {
         let chave = chave.trim();
         if chave.is_empty() {
             return None;
         }
         let lista = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-            cfg.bancadas.clone()
+            cfg.workspaces.clone()
         };
         if let Some(b) = lista
             .iter()
-            .find(|x| bancada::mesmo_caminho(&x.caminho, chave))
+            .find(|x| workspace::mesmo_caminho(&x.caminho, chave))
         {
             return Some(b.clone());
         }
         for b in lista {
             let bid = self
-                .consultar_bancada(std::path::Path::new(&b.caminho), |c| {
+                .consultar_workspace(std::path::Path::new(&b.caminho), |c| {
                     Ok(c.query_row(
                         "SELECT valor FROM sync_meta WHERE chave = 'bancada_id'",
                         [],
@@ -223,12 +223,12 @@ impl Estado {
 
     /// Executa `f` na conexão SQLite associada a `caminho_bancada` (reutilizando `self.conn`
     /// quando coincidir com a bancada ativa ou o cache `self.outras`).
-    pub(crate) fn consultar_bancada<T>(
+    pub(crate) fn consultar_workspace<T>(
         &self,
-        caminho_bancada: &std::path::Path,
+        caminho_workspace: &std::path::Path,
         f: impl FnOnce(&Connection) -> db::Res<T>,
     ) -> db::Res<T> {
-        let cam_str = caminho_bancada.to_string_lossy();
+        let cam_str = caminho_workspace.to_string_lossy();
         let ativa = self
             .cfg
             .read()
@@ -237,7 +237,7 @@ impl Estado {
             .map(|x| x.caminho.clone());
         if ativa
             .as_deref()
-            .is_some_and(|a| bancada::mesmo_caminho(a, &cam_str))
+            .is_some_and(|a| workspace::mesmo_caminho(a, &cam_str))
         {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             return f(&conn);
@@ -248,7 +248,7 @@ impl Estado {
             match outras.get(&chave) {
                 Some(c) => c.clone(),
                 None => {
-                    let c = Arc::new(Mutex::new(db::abrir(&bancada::banco_da(&cam_str))?));
+                    let c = Arc::new(Mutex::new(db::abrir(&workspace::banco_da(&cam_str))?));
                     outras.insert(chave, c.clone());
                     c
                 }
@@ -260,7 +260,7 @@ impl Estado {
 
     /// O caminho que marca os eventos e o estado da tela deste pedido.
     fn chave_da_tela(&self) -> String {
-        self.bancada_ativa().map(|b| b.caminho.to_lowercase().replace('/', "\\")).unwrap_or_default()
+        self.workspace_ativo().map(|b| b.caminho.to_lowercase().replace('/', "\\")).unwrap_or_default()
     }
 }
 
@@ -279,18 +279,18 @@ type R = Result<Json<Value>, Erro>;
 
 /// Roda `f` na conexão da bancada deste pedido (a ativa, ou a da janela/agente que pediu).
 fn com<T>(b: &Banco, f: impl FnOnce(&Connection) -> db::Res<T>) -> db::Res<T> {
-    let pedida = BANCADA_DO_PEDIDO.try_with(|x| x.clone()).ok().flatten();
+    let pedida = WORKSPACE_DO_PEDIDO.try_with(|x| x.clone()).ok().flatten();
     let ativa = b.cfg.read().unwrap_or_else(|e| e.into_inner()).ativa().map(|x| x.caminho.clone());
     match pedida {
-        Some(c) if !ativa.as_deref().is_some_and(|a| bancada::mesmo_caminho(a, &c)) => {
-            let alvo = b.bancada_ativa().ok_or_else(|| Erro::NaoEncontrado(format!("bancada {c}")))?;
+        Some(c) if !ativa.as_deref().is_some_and(|a| workspace::mesmo_caminho(a, &c)) => {
+            let alvo = b.workspace_ativo().ok_or_else(|| Erro::NaoEncontrado(format!("workspace {c}")))?;
             let chave = alvo.caminho.to_lowercase();
             let conn = {
                 let mut outras = b.outras.lock().unwrap_or_else(|e| e.into_inner());
                 match outras.get(&chave) {
                     Some(c) => c.clone(),
                     None => {
-                        let c = Arc::new(Mutex::new(db::abrir(&bancada::banco_da(&alvo.caminho))?));
+                        let c = Arc::new(Mutex::new(db::abrir(&workspace::banco_da(&alvo.caminho))?));
                         outras.insert(chave, c.clone());
                         c
                     }
@@ -306,13 +306,33 @@ fn com<T>(b: &Banco, f: impl FnOnce(&Connection) -> db::Res<T>) -> db::Res<T> {
     }
 }
 
-/// Lê a bancada do pedido (cabeçalho ou `?bancada=`) e roda o resto dentro dela.
-async fn escolher_bancada(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let do_cabecalho = req.headers().get("x-atelier-bancada").and_then(|v| v.to_str().ok()).map(String::from);
-    let da_query = req.uri().query().and_then(|q| q.split('&').find_map(|p| p.strip_prefix("bancada=").map(String::from)));
-    // na query vem codificada duas vezes (a da URL e a nossa); no cabeçalho, uma
-    let bancada = do_cabecalho.map(|c| decodificar_bancada(&c)).or(da_query.map(|c| decodificar_bancada(&decodificar_bancada(&c)))).filter(|c| !c.trim().is_empty());
-    BANCADA_DO_PEDIDO.scope(bancada, next.run(req)).await
+/// Seleciona o workspace antes de despachar o pedido HTTP ou o upgrade WebSocket.
+async fn escolher_workspace(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let (workspace, legado) = {
+        let selecionar = |header: &str, parametro: &str| {
+            let cabecalho = req.headers().get(header).and_then(|v| v.to_str().ok())
+                .map(decodificar_workspace).filter(|c| !c.trim().is_empty());
+            cabecalho.or_else(|| {
+                // A query recebe a codificação do caminho e, por cima, a da URL.
+                let prefixo = format!("{parametro}=");
+                req.uri().query()?.split('&')
+                    .filter_map(|p| p.strip_prefix(&prefixo))
+                    .map(|c| decodificar_workspace(&decodificar_workspace(c)))
+                    .find(|c| !c.trim().is_empty())
+            })
+        };
+        (selecionar("x-atelier-workspace", "workspace"), selecionar("x-atelier-bancada", "bancada"))
+    };
+    // No Windows o mesmo caminho vem com caixa e barras diferentes (`C:\\x` / `c:/x`): não é conflito
+    let normal = |c: &str| if cfg!(windows) { c.replace('\\', "/").trim_end_matches('/').to_string() } else { c.to_string() };
+    if let (Some(a), Some(b)) = (&workspace, &legado)
+        && !workspace::mesmo_caminho(&normal(a), &normal(b))
+    {
+        return Erro::Invalido(
+            "seletores de workspace conflitantes: x-atelier-workspace/?workspace= e x-atelier-bancada/?bancada= apontam para caminhos diferentes".into(),
+        ).into_response();
+    }
+    WORKSPACE_DO_PEDIDO.scope(workspace.or(legado), next.run(req)).await
 }
 
 pub fn rotas(banco: Banco) -> Router {
@@ -328,6 +348,7 @@ pub fn rotas(banco: Banco) -> Router {
         // a janela de outra bancada manda qual é a dela; rotas mutantes de rede exigem o token de sessão da janela
         .allow_headers([
             axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderName::from_static("x-atelier-workspace"),
             axum::http::HeaderName::from_static("x-atelier-bancada"),
             axum::http::HeaderName::from_static("x-atelier-rede-token"),
         ]);
@@ -347,9 +368,12 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/linha", get(linha))
         .route("/api/visoes", get(visoes).post(criar_visao))
         .route("/api/visoes/{id}", patch(atualizar_visao).delete(apagar_visao))
-        .route("/api/workspaces", get(listar_workspaces).put(salvar_workspace))
-        .route("/api/workspaces/sincronizar", post(sincronizar_workspaces))
-        .route("/api/workspaces/{chave}", axum::routing::delete(esquecer_workspace))
+        .route("/api/workspaces", get(listar_bancadas).put(salvar_bancada))
+        .route("/api/v2/bancadas", get(listar_bancadas).put(salvar_bancada))
+        .route("/api/workspaces/sincronizar", post(sincronizar_bancadas))
+        .route("/api/v2/bancadas/sincronizar", post(sincronizar_bancadas))
+        .route("/api/workspaces/{chave}", axum::routing::delete(esquecer_bancada))
+        .route("/api/v2/bancadas/{chave}", axum::routing::delete(esquecer_bancada))
         .route("/api/itens/{id}", get(ler_item).patch(atualizar_item).delete(apagar_item))
         .route("/api/itens/{id}/notas", post(anotar))
         .route("/api/itens/{id}/pasta", post(criar_pasta))
@@ -423,7 +447,8 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/itens/{id}/ligar", post(ligar))
         .route("/api/itens/{id}/ramo", get(ramo))
         .route("/api/itens/{id}/tamanho", get(tamanho_item))
-        .route("/api/bancadas/tamanho", get(tamanho_bancada).delete(esquecer_tamanhos))
+        .route("/api/bancadas/tamanho", get(tamanho_workspace).delete(esquecer_tamanhos))
+        .route("/api/v2/workspaces/tamanho", get(tamanho_workspace).delete(esquecer_tamanhos))
         .route("/api/resumos", get(resumos))
         .route("/api/conflitos", get(listar_conflitos))
         .route("/api/versoes/{id}/restaurar", post(restaurar_versao))
@@ -439,8 +464,13 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/hooks", get(|| async { Json(tokio::task::spawn_blocking(crate::hooks::listar).await.unwrap_or_default()) }))
         .route("/api/hooks/{id}", post(instalar_hooks).delete(remover_hooks))
         .route("/api/apps", get(|| async { Json(json!(tokio::task::spawn_blocking(crate::apps::listar).await.unwrap_or_default())) }))
-        .route("/api/bancadas", get(bancadas).post(criar_bancada).patch(renomear_bancada).delete(remover_bancada))
-        .route("/api/bancadas/ativar", post(ativar_bancada))
+        .route("/api/bancadas", get(workspaces_legados).post(criar_workspace).patch(renomear_workspace).delete(remover_workspace))
+        .route("/api/v2/workspaces", get(workspaces).post(criar_workspace).patch(renomear_workspace).delete(remover_workspace))
+        .route("/api/bancadas/ativar", post(ativar_workspace))
+        .route("/api/v2/workspaces/ativar", post(ativar_workspace))
+        .route("/api/v2/workspaces/abrir", post(abrir_workspace))
+        .route("/api/v2/workspaces/renomear", patch(renomear_workspace))
+        .route("/api/v2/workspaces/esquecer", axum::routing::delete(remover_workspace))
         .route("/api/config", get(config_info))
         .route("/api/preferencias", get(preferencias).patch(mudar_preferencias))
         .route("/api/preferencias/recarregar", post(recarregar_preferencias))
@@ -481,8 +511,8 @@ pub fn rotas(banco: Banco) -> Router {
 
     app
         .layer(axum::middleware::from_fn(crate::telemetria::medir_rota))
+        .layer(axum::middleware::from_fn(escolher_workspace))
         .layer(cors)
-        .layer(axum::middleware::from_fn(escolher_bancada))
         .layer(axum::middleware::from_fn(guarda))
         .with_state(banco)
 }
@@ -543,7 +573,7 @@ mod testes_guarda {
 async fn manutencao(b: Banco) {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(20)).await;
-        if let Some(banc) = b.bancada_ativa() {
+        if let Some(banc) = b.workspace_ativo() {
             let r = com(&b, |c| crate::manutencao::rodada(c, std::path::Path::new(&banc.caminho)));
             match r {
                 Ok(feito) if !feito.is_empty() => eprintln!("atelier: {}", feito.join(" · ")),
@@ -567,7 +597,7 @@ async fn vigiar_banco(b: Banco) {
         caminhos.extend(b.outras.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().map(Some));
         for cam in caminhos {
             let b2 = b.clone();
-            let lido = BANCADA_DO_PEDIDO
+            let lido = WORKSPACE_DO_PEDIDO
                 .scope(cam.clone(), async move {
                     let chave = b2.chave_da_tela();
                     com(&b2, |c| Ok(c.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))?)).ok().map(|v| (chave, v))
@@ -622,19 +652,19 @@ async fn esquecer_tamanhos() -> R {
     Ok(Json(json!({ "ok": true })))
 }
 
-/// Quanto a bancada aberta ocupa no disco (a pasta inteira: itens, banco, anexos).
-async fn tamanho_bancada(State(b): State<Banco>) -> R {
-    let Some(banc) = b.bancada_ativa() else { return Err(Erro::Invalido("nenhuma bancada aberta".into())) };
+/// Quanto o workspace aberto ocupa no disco (a pasta inteira: itens, banco, anexos).
+async fn tamanho_workspace(State(b): State<Banco>) -> R {
+    let Some(banc) = b.workspace_ativo() else { return Err(Erro::Invalido("nenhum workspace aberto".into())) };
     let n = tokio::task::spawn_blocking(move || crate::disco::somar_pastas([std::path::PathBuf::from(banc.caminho)]))
         .await
         .map_err(|e| Erro::Invalido(e.to_string()))?;
     Ok(Json(json!({ "bytes": n })))
 }
 
-fn notificar_sync_bancada(b: &Banco) {
+fn notificar_sync_workspace(b: &Banco) {
     #[cfg(feature = "rede")]
-    if let Some(banc) = b.bancada_ativa() {
-        b.rede.notificar_bancada_suja(&banc.caminho);
+    if let Some(banc) = b.workspace_ativo() {
+        b.rede.notificar_workspace_sujo(&banc.caminho);
     }
     #[cfg(not(feature = "rede"))]
     let _ = b;
@@ -642,34 +672,34 @@ fn notificar_sync_bancada(b: &Banco) {
 
 fn notificar_sync_caminho(b: &Banco, caminho: &str) {
     #[cfg(feature = "rede")]
-    b.rede.notificar_bancada_suja(caminho);
+    b.rede.notificar_workspace_sujo(caminho);
     #[cfg(not(feature = "rede"))]
     let _ = (b, caminho);
 }
 
-fn notificar_sync_nova_bancada(b: &Banco, caminho: &str, banco_novo: bool) {
+fn notificar_sync_novo_workspace(b: &Banco, caminho: &str, banco_novo: bool) {
     #[cfg(feature = "rede")]
     {
         if banco_novo {
-            b.rede.notificar_bancada_criada_na_rede(caminho);
+            b.rede.notificar_workspace_criado_na_rede(caminho);
         } else {
-            b.rede.marcar_bancada_local_existente(caminho);
+            b.rede.marcar_workspace_local_existente(caminho);
         }
     }
     #[cfg(not(feature = "rede"))]
     let _ = (b, caminho, banco_novo);
 }
 
-fn notificar_sync_renomeacao_bancada(b: &Banco) {
+fn notificar_sync_renomeacao_workspace(b: &Banco) {
     #[cfg(feature = "rede")]
-    b.rede.notificar_renomeacao_bancada();
+    b.rede.notificar_renomeacao_workspace();
     #[cfg(not(feature = "rede"))]
     let _ = b;
 }
 
 /// Dispara em background (sem bloquear a resposta HTTP) a priorização P0 de todos os arquivos
 /// remotos/baixando sob `prefixo_rel` (`itens/<pasta>` ou `conversas/<uuid>`).
-pub(crate) fn priorizar_pasta_p0_em_background(b: &Banco, bancada_caminho: &str, prefixo_rel: &str) {
+pub(crate) fn priorizar_pasta_p0_em_background(b: &Banco, workspace_caminho: &str, prefixo_rel: &str) {
     #[cfg(feature = "rede")]
     {
         let pref = prefixo_rel.trim().replace('\\', "/");
@@ -678,16 +708,16 @@ pub(crate) fn priorizar_pasta_p0_em_background(b: &Banco, bancada_caminho: &str,
             return;
         }
         let rede = b.rede.clone();
-        let banc = bancada_caminho.to_string();
+        let banc = workspace_caminho.to_string();
         tokio::task::spawn_blocking(move || {
             let _ = rede.enfileirar_pasta_p0(&banc, &pref);
         });
     }
     #[cfg(not(feature = "rede"))]
-    let _ = (b, bancada_caminho, prefixo_rel);
+    let _ = (b, workspace_caminho, prefixo_rel);
 }
 
-fn prefixo_relativo_na_bancada(raiz: &std::path::Path, pasta: &std::path::Path) -> Option<String> {
+fn prefixo_relativo_no_workspace(raiz: &std::path::Path, pasta: &std::path::Path) -> Option<String> {
     let raiz_c = raiz.canonicalize().unwrap_or_else(|_| raiz.to_path_buf());
     let pasta_c = if pasta.exists() {
         pasta.canonicalize().unwrap_or_else(|_| pasta.to_path_buf())
@@ -754,18 +784,18 @@ async fn sync_notificar(State(b): State<Banco>, body: Option<Json<Value>>) -> R 
     let alvo = match caminho_explicito {
         Some(c) => {
             let cfg = b.cfg.read().unwrap_or_else(|e| e.into_inner());
-            cfg.bancadas
+            cfg.workspaces
                 .iter()
-                .find(|x| bancada::mesmo_caminho(&x.caminho, c))
+                .find(|x| workspace::mesmo_caminho(&x.caminho, c))
                 .cloned()
-                .ok_or_else(|| Erro::NaoEncontrado(format!("bancada {c}")))?
+                .ok_or_else(|| Erro::NaoEncontrado(format!("workspace {c}")))?
         }
         None => b
-            .bancada_ativa()
-            .ok_or_else(|| Erro::NaoEncontrado("bancada".into()))?,
+            .workspace_ativo()
+            .ok_or_else(|| Erro::NaoEncontrado("workspace".into()))?,
     };
 
-    let notifica_bancada = matches!(escopo, "bancada" | "todos");
+    let notifica_workspace = matches!(escopo, "bancada" | "todos");
     let notifica_cofre = matches!(escopo, "cofre" | "todos");
 
     if notifica_cofre {
@@ -774,8 +804,8 @@ async fn sync_notificar(State(b): State<Banco>, body: Option<Json<Value>>) -> R 
 
     #[cfg(feature = "rede")]
     {
-        if notifica_bancada {
-            b.rede.notificar_bancada_suja(&alvo.caminho);
+        if notifica_workspace {
+            b.rede.notificar_workspace_sujo(&alvo.caminho);
         }
         if notifica_cofre {
             b.rede
@@ -785,7 +815,7 @@ async fn sync_notificar(State(b): State<Banco>, body: Option<Json<Value>>) -> R 
     }
     #[cfg(not(feature = "rede"))]
     {
-        let _ = (alvo, notifica_bancada);
+        let _ = (alvo, notifica_workspace);
         Ok(Json(json!({ "ok": true, "ativo": false })))
     }
 }
@@ -794,20 +824,20 @@ async fn sync_notificar(State(b): State<Banco>, body: Option<Json<Value>>) -> R 
 /// hidratação P0 sob demanda para a UI e para o binário leve `atelier-mcp` (loopback-only, sem exigir
 /// `x-atelier-rede-token`, compilando com e sem `feature = "rede"`).
 async fn sync_hidratar(State(b): State<Banco>, Json(d): Json<Value>) -> Response {
-    let bancada_chave = d
+    let workspace_chave = d
         .get("bancada")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let alvo = match bancada_chave {
-        Some(c) => match b.encontrar_bancada(c) {
+    let alvo = match workspace_chave {
+        Some(c) => match b.encontrar_workspace(c) {
             Some(bc) => bc,
-            None => return Erro::NaoEncontrado(format!("bancada {c}")).into_response(),
+            None => return Erro::NaoEncontrado(format!("workspace {c}")).into_response(),
         },
-        None => match b.bancada_ativa() {
+        None => match b.workspace_ativo() {
             Some(bc) => bc,
-            None => return Erro::NaoEncontrado("bancada".into()).into_response(),
+            None => return Erro::NaoEncontrado("workspace".into()).into_response(),
         },
     };
 
@@ -856,7 +886,7 @@ async fn sync_hidratar(State(b): State<Banco>, Json(d): Json<Value>) -> Response
 async fn mudar_opcao(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
     let opcao = d.get("opcao").and_then(|v| v.as_str()).unwrap_or("").to_string();
     com(&b, |c| db::mudar_opcao(c, d.get("tipo_id").and_then(|v| v.as_i64()), id, &opcao, &d))?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -866,67 +896,67 @@ async fn esquema(State(b): State<Banco>) -> R {
 
 async fn criar_tipo(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let id = com(&b, |c| db::criar_tipo(c, &d))?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!({ "id": id })))
 }
 
 async fn atualizar_tipo(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
     com(&b, |c| db::atualizar_tipo(c, id, &d))?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn apagar_tipo(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::apagar_tipo(c, id))?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn tipo_poe_prop(State(b): State<Banco>, Path((id, pid)): Path<(i64, i64)>, Json(d): Json<Value>) -> R {
     com(&b, |c| db::tipo_por_propriedade(c, id, pid, &d))?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn tipo_tira_prop(State(b): State<Banco>, Path((id, pid)): Path<(i64, i64)>) -> R {
     com(&b, |c| db::tipo_tira_propriedade(c, id, pid))?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn criar_prop(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let id = com(&b, |c| db::criar_propriedade(c, &d))?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!({ "id": id })))
 }
 
 async fn atualizar_prop(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
     com(&b, |c| db::atualizar_propriedade(c, id, &d))?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn apagar_prop(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::apagar_propriedade(c, id))?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn criar_modelo(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let id = com(&b, |c| db::criar_modelo(c, &d))?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!({ "id": id })))
 }
 
 async fn atualizar_modelo(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
     com(&b, |c| db::atualizar_modelo(c, id, &d))?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn apagar_modelo(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::apagar_modelo(c, id))?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -995,55 +1025,55 @@ async fn visoes(State(b): State<Banco>) -> R {
 
 async fn criar_visao(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let id = com(&b, |c| db::criar_visao(c, &d))?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!({ "id": id })))
 }
 
 async fn atualizar_visao(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
     com(&b, |c| db::atualizar_visao(c, id, &d))?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn apagar_visao(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::apagar_visao(c, id))?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn listar_workspaces(State(b): State<Banco>) -> R {
-    Ok(Json(json!(com(&b, db::listar_workspaces)?)))
+async fn listar_bancadas(State(b): State<Banco>) -> R {
+    Ok(Json(json!(com(&b, db::listar_bancadas)?)))
 }
 
-async fn salvar_workspace(State(b): State<Banco>, Json(entrada): Json<db::EntradaWorkspaceLocal>) -> R {
-    let mudou = com(&b, |c| db::upsert_workspace(c, &entrada))?;
+async fn salvar_bancada(State(b): State<Banco>, Json(entrada): Json<db::EntradaBancadaLocal>) -> R {
+    let mudou = com(&b, |c| db::upsert_bancada(c, &entrada))?;
     if mudou {
-        notificar_sync_bancada(&b);
+        notificar_sync_workspace(&b);
     }
     Ok(Json(json!({ "ok": true, "mudou": mudou })))
 }
 
-async fn sincronizar_workspaces(State(b): State<Banco>, Json(d): Json<Value>) -> R {
+async fn sincronizar_bancadas(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let lista_val = if d.is_array() {
         d
-    } else if let Some(arr) = d.get("workspaces").or_else(|| d.get("itens")) {
+    } else if let Some(arr) = d.get("bancadas").or_else(|| d.get("workspaces")).or_else(|| d.get("itens")) {
         arr.clone()
     } else {
         Value::Array(Vec::new())
     };
-    let entradas: Vec<db::EntradaWorkspaceLocal> = serde_json::from_value(lista_val)
-        .map_err(|e| Erro::Invalido(format!("workspaces inválidos: {e}")))?;
-    let (lista, ops_emitidas) = com(&b, |c| db::sincronizar_workspaces_lote(c, &entradas))?;
+    let entradas: Vec<db::EntradaBancadaLocal> = serde_json::from_value(lista_val)
+        .map_err(|e| Erro::Invalido(format!("bancadas inválidas: {e}")))?;
+    let (lista, ops_emitidas) = com(&b, |c| db::sincronizar_bancadas_lote(c, &entradas))?;
     if ops_emitidas > 0 {
-        notificar_sync_bancada(&b);
+        notificar_sync_workspace(&b);
     }
     Ok(Json(json!(lista)))
 }
 
-async fn esquecer_workspace(State(b): State<Banco>, Path(chave): Path<String>) -> R {
-    let removeu = com(&b, |c| db::esquecer_workspace(c, &chave))?;
+async fn esquecer_bancada(State(b): State<Banco>, Path(chave): Path<String>) -> R {
+    let removeu = com(&b, |c| db::esquecer_bancada(c, &chave))?;
     if removeu {
-        notificar_sync_bancada(&b);
+        notificar_sync_workspace(&b);
     }
     Ok(Json(json!({ "ok": true, "removido": removeu })))
 }
@@ -1053,15 +1083,15 @@ async fn criar_item(State(b): State<Banco>, Json(d): Json<Value>) -> R {
         let id = db::criar_item(c, &d)?;
         db::ler_item(c, id)
     })?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!(item)))
 }
 
 async fn ler_item(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     let item = com(&b, |c| db::ler_item(c, id))?;
     if let Some(pasta) = item.pasta.as_deref().filter(|p| !p.trim().is_empty())
-        && let Some(banc) = b.bancada_ativa()
-        && let Some(pref) = prefixo_relativo_na_bancada(
+        && let Some(banc) = b.workspace_ativo()
+        && let Some(pref) = prefixo_relativo_no_workspace(
             std::path::Path::new(&banc.caminho),
             std::path::Path::new(pasta),
         )
@@ -1077,13 +1107,13 @@ async fn atualizar_item(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Js
         db::atualizar_item(c, id, &d)?;
         db::ler_item(c, id)
     })?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!(item)))
 }
 
 async fn apagar_item(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::apagar_item(c, id, "Paulo"))?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1094,14 +1124,14 @@ async fn anotar(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value
     }
     let autor = d.get("autor").and_then(|v| v.as_str()).unwrap_or("Paulo").to_string();
     let nid = com(&b, |c| db::anotar(c, id, &texto, &autor))?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!({ "id": nid })))
 }
 
 async fn editar_nota(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
     let texto = d.get("texto").and_then(|v| v.as_str()).unwrap_or("").to_string();
     com(&b, |c| db::editar_nota(c, id, &texto, "Paulo"))?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1118,7 +1148,7 @@ async fn ligar(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>
         let autor = d.get("autor").and_then(|v| v.as_str()).unwrap_or("Paulo");
         db::ligar(c, id, prop, para, d.get("desligar").and_then(|v| v.as_bool()).unwrap_or(false), autor)
     })?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1142,7 +1172,7 @@ async fn resumos(State(b): State<Banco>, Query(q): Query<Vec<(String, String)>>)
 
 async fn restaurar_nota(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::restaurar_nota(c, id))?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1160,7 +1190,7 @@ async fn listar_conflitos(State(b): State<Banco>) -> R {
 
 async fn dispensar_conflito(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::dispensar_conflito_versao(c, id))?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     let _ = b.tela.send(json!({ "acao": "mudou", "bancada": b.chave_da_tela() }).to_string());
     let _ = b.tela.send(json!({ "acao": "rede", "evento": "sync_p1" }).to_string());
     Ok(Json(json!({ "ok": true })))
@@ -1175,7 +1205,7 @@ async fn restaurar_versao(State(b): State<Banco>, Path(id): Path<i64>) -> R {
         db::restaurar_versao(c, id, "Paulo")?;
         Ok(era)
     })?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     if era_conflito {
         let _ = b.tela.send(json!({ "acao": "mudou", "bancada": b.chave_da_tela() }).to_string());
         let _ = b.tela.send(json!({ "acao": "rede", "evento": "sync_p1" }).to_string());
@@ -1185,7 +1215,7 @@ async fn restaurar_versao(State(b): State<Banco>, Path(id): Path<i64>) -> R {
 
 async fn restaurar_item(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::restaurar_item(c, id, "Paulo"))?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1195,19 +1225,19 @@ async fn lixeira(State(b): State<Banco>) -> R {
 
 async fn esvaziar_lixeira(State(b): State<Banco>) -> R {
     let (itens, notas) = com(&b, db::esvaziar_lixeira)?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!({ "itens": itens, "notas": notas })))
 }
 
 async fn apagar_de_vez(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::apagar_de_vez(c, id))?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn apagar_nota(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| db::apagar_nota(c, id))?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1219,7 +1249,7 @@ async fn arquivos_do_item(State(b): State<Banco>, Path(id): Path<i64>) -> R {
 /// Copia arquivos para a pasta do item (`destino`: insumos, artefatos ou rascunho; padrão insumos).
 /// Cria a pasta no padrão se o item ainda não tiver. Fica nota na linha do tempo.
 async fn trazer_arquivos(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
-    let banc = b.bancada_ativa().ok_or(Erro::Invalido("nenhuma bancada aberta".into()))?;
+    let banc = b.workspace_ativo().ok_or(Erro::Invalido("nenhum workspace aberto".into()))?;
     let destino = d.get("destino").and_then(|v| v.as_str()).unwrap_or("insumos").to_string();
     let origens: Vec<String> = d
         .get("caminhos")
@@ -1242,7 +1272,7 @@ async fn trazer_arquivos(State(b): State<Banco>, Path(id): Path<i64>, Json(d): J
 /// Imagem (ou arquivo) colada no texto: `{ "nome": "print.png", "base64": "..." }` → `insumos/` do item.
 async fn colar_arquivo(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
     use base64::Engine;
-    let banc = b.bancada_ativa().ok_or(Erro::Invalido("nenhuma bancada aberta".into()))?;
+    let banc = b.workspace_ativo().ok_or(Erro::Invalido("nenhum workspace aberto".into()))?;
     let nome = d.get("nome").and_then(|v| v.as_str()).unwrap_or("colado.png").to_string();
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(d.get("base64").and_then(|v| v.as_str()).unwrap_or(""))
@@ -1262,7 +1292,7 @@ async fn colar_arquivo(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Jso
 
 /// Grava um relatório em markdown em `<bancada>/relatorios/<nome>.md` (sem sobrescrever).
 async fn salvar_relatorio(State(b): State<Banco>, Json(d): Json<Value>) -> R {
-    let banc = b.bancada_ativa().ok_or(Erro::Invalido("nenhuma bancada aberta".into()))?;
+    let banc = b.workspace_ativo().ok_or(Erro::Invalido("nenhum workspace aberto".into()))?;
     let nome = d.get("nome").and_then(|v| v.as_str()).unwrap_or("relatorio");
     let limpo: String = nome.chars().map(|c| if c.is_alphanumeric() || "-_".contains(c) { c } else { '-' }).collect();
     let dir = std::path::Path::new(&banc.caminho).join("relatorios");
@@ -1306,13 +1336,13 @@ async fn salvar_consulta(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let nome = d.get("nome").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let sql = d.get("sql").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let id = com(&b, |c| crate::consultas::salvar(c, id, &nome, &sql))?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!({ "id": id })))
 }
 
 async fn apagar_consulta(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     com(&b, |c| crate::consultas::apagar(c, id))?;
-    notificar_sync_bancada(&b);
+    notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1382,7 +1412,7 @@ async fn verificar_site(Query(q): Query<std::collections::HashMap<String, String
 
 /// Cria a pasta de trabalho do item dentro da bancada aberta.
 async fn criar_pasta(State(b): State<Banco>, Path(id): Path<i64>) -> R {
-    let banc = b.bancada_ativa().ok_or(Erro::Invalido("nenhuma bancada aberta".into()))?;
+    let banc = b.workspace_ativo().ok_or(Erro::Invalido("nenhum workspace aberto".into()))?;
     let caminho = com(&b, |c| crate::pastas::criar(c, std::path::Path::new(&banc.caminho), &banc.nome, id, "Paulo"))?;
     notificar_sync_caminho(&b, &banc.caminho);
     Ok(Json(json!({ "pasta": caminho })))
@@ -1390,14 +1420,14 @@ async fn criar_pasta(State(b): State<Banco>, Path(id): Path<i64>) -> R {
 
 /// Cold storage (ver `aposentar`): o que a tela mostra antes de arquivar o workspace (tamanho, arquivos grandes).
 async fn analisar_aposentar(State(b): State<Banco>, Path(id): Path<i64>) -> R {
-    let banc = b.bancada_ativa().ok_or(Erro::Invalido("nenhuma bancada aberta".into()))?;
+    let banc = b.workspace_ativo().ok_or(Erro::Invalido("nenhum workspace aberto".into()))?;
     let r = com(&b, |c| crate::aposentar::analisar(c, std::path::Path::new(&banc.caminho), id))?;
     Ok(Json(r))
 }
 
 /// Compacta a pasta do documento em `<bancada>/aposentados/`; `remover` vai para a Lixeira.
 async fn aposentar(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
-    let banc = b.bancada_ativa().ok_or(Erro::Invalido("nenhuma bancada aberta".into()))?;
+    let banc = b.workspace_ativo().ok_or(Erro::Invalido("nenhum workspace aberto".into()))?;
     let remover: Vec<String> = d.get("remover").and_then(|v| v.as_array()).map(|l| l.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     let r = com(&b, |c| crate::aposentar::aposentar(c, std::path::Path::new(&banc.caminho), id, &remover, "Paulo"))?;
     notificar_sync_caminho(&b, &banc.caminho);
@@ -1407,9 +1437,9 @@ async fn aposentar(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Va
 /// Descompacta a pasta de volta (ao reabrir o workspace), hidratando `aposentados/<nome>.zip`
 /// via Lazy Load P0 quando ainda estiver apenas remoto/baixando em `sync_arquivos`.
 async fn restaurar_pasta(State(b): State<Banco>, Path(id): Path<i64>) -> Response {
-    let banc = match b.bancada_ativa() {
+    let banc = match b.workspace_ativo() {
         Some(bc) => bc,
-        None => return Erro::Invalido("nenhuma bancada aberta".into()).into_response(),
+        None => return Erro::Invalido("nenhum workspace aberto".into()).into_response(),
     };
     let raiz = std::path::PathBuf::from(&banc.caminho);
 
@@ -1448,7 +1478,7 @@ async fn restaurar_pasta(State(b): State<Banco>, Path(id): Path<i64>) -> Respons
 
 /// Procura texto no conteúdo aposentado (nome e dentro dos arquivos de texto), sem descompactar.
 async fn buscar_aposentados(State(b): State<Banco>, Query(q): Query<std::collections::HashMap<String, String>>) -> R {
-    let banc = b.bancada_ativa().ok_or(Erro::Invalido("nenhuma bancada aberta".into()))?;
+    let banc = b.workspace_ativo().ok_or(Erro::Invalido("nenhum workspace aberto".into()))?;
     let texto = q.get("q").cloned().unwrap_or_default();
     let limite = q.get("limite").and_then(|l| l.parse().ok()).unwrap_or(100);
     let r = tokio::task::spawn_blocking(move || crate::aposentar::buscar(std::path::Path::new(&banc.caminho), &texto, limite))
@@ -1471,7 +1501,7 @@ async fn explorar_pasta(
     let r = com(&b, |c| crate::explorador::explorar_com_manifesto(&raiz, &caminho, Some(c)))?;
     if let Some(dir_resolvido) = r.get("caminho").and_then(|v| v.as_str())
         && let Some(pref) =
-            prefixo_relativo_na_bancada(&raiz, std::path::Path::new(dir_resolvido))
+            prefixo_relativo_no_workspace(&raiz, std::path::Path::new(dir_resolvido))
         && (pref.starts_with("itens/") || pref.starts_with("conversas/"))
     {
         priorizar_pasta_p0_em_background(&b, &raiz.to_string_lossy(), &pref);
@@ -1557,7 +1587,7 @@ fn abrir_com(com: &str, p: &std::path::Path) -> std::io::Result<()> {
     c.spawn().map(|_| ())
 }
 
-// ---------- bancadas ----------
+// ---------- workspaces ----------
 
 fn cfg_de(b: &Banco) -> std::sync::RwLockWriteGuard<'_, Config> {
     b.cfg.write().unwrap_or_else(|e| e.into_inner())
@@ -1568,18 +1598,26 @@ fn caminho_de(d: &Value) -> db::Res<String> {
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or(Erro::Invalido("informe o caminho da bancada".into()))
+        .ok_or(Erro::Invalido("informe o caminho do workspace".into()))
 }
 
-async fn bancadas(State(b): State<Banco>) -> R {
-    let cfg = cfg_de(&b);
-    Ok(Json(json!({
+async fn workspaces(State(b): State<Banco>) -> R {
+    Ok(Json(lista_workspaces(&b, "workspaces")))
+}
+
+async fn workspaces_legados(State(b): State<Banco>) -> R {
+    Ok(Json(lista_workspaces(&b, "bancadas")))
+}
+
+fn lista_workspaces(b: &Banco, chave: &str) -> Value {
+    let cfg = cfg_de(b);
+    json!({
         "ativa": cfg.ativa(),
-        "bancadas": cfg.bancadas,
-        "sugestao": bancada::raiz_sugerida(),
-        "pasta_atelier": bancada::pasta_atelier(),
+        (chave): cfg.workspaces,
+        "sugestao": workspace::raiz_sugerida(),
+        "pasta_atelier": workspace::pasta_atelier(),
         "separador": std::path::MAIN_SEPARATOR.to_string(),
-    })))
+    })
 }
 
 // a CLI do Claude e a escrita de arquivos bloqueiam: fora do runtime assíncrono
@@ -1610,7 +1648,7 @@ async fn exportar(State(b): State<Banco>, Json(d): Json<Value>) -> R {
             p
         }
         None => {
-            let banc = b.bancada_ativa().ok_or(Erro::Invalido("nenhuma bancada aberta".into()))?;
+            let banc = b.workspace_ativo().ok_or(Erro::Invalido("nenhum workspace aberto".into()))?;
             let nome = d.get("nome").and_then(|v| v.as_str()).unwrap_or("relatorio");
             crate::exportar::livre_em(&std::path::Path::new(&banc.caminho).join("relatorios"), nome, &ext)
         }
@@ -1621,7 +1659,7 @@ async fn exportar(State(b): State<Banco>, Json(d): Json<Value>) -> R {
 }
 
 /// Ações que a tela entende (o MCP `tela` e o Comando do app usam esta lista).
-pub const ACOES_TELA: &str = "abrir (codigo | visao | pasta | arquivo | url | lixeira | tipo | lista), workspace, fechar_workspace, renomear_workspace, \
+pub const ACOES_TELA: &str = "abrir (codigo | visao | pasta | arquivo | url | lixeira | tipo | lista), bancada, fechar_bancada, renomear_bancada, pedir_workspace, \
 visao_geral, dividir, esconder_direita, mostrar_direita, juntar, modo, fechar, fixar, desafixar, expandir, focar, terminal, explorador_sistema, barra_lateral, tema, zoom, configuracoes, \
 busca, recarregar, filtrar, destacar, estado";
 
@@ -1632,7 +1670,7 @@ busca, recarregar, filtrar, destacar, estado";
 /// arquivo recomeça (o antigo vira `erros.log.1`).
 async fn gravar_log(Json(d): Json<Value>) -> R {
     use std::io::Write;
-    let caminho = crate::bancada::pasta_atelier().join("erros.log");
+    let caminho = crate::workspace::pasta_atelier().join("erros.log");
     if std::fs::metadata(&caminho).map(|m| m.len() > 1_048_576).unwrap_or(false) {
         let _ = std::fs::rename(&caminho, caminho.with_extension("log.1"));
     }
@@ -1650,11 +1688,17 @@ async fn gravar_log(Json(d): Json<Value>) -> R {
 }
 
 async fn tela(State(b): State<Banco>, Json(d): Json<Value>) -> R {
-    let acao = d.get("acao").and_then(|v| v.as_str()).unwrap_or("");
+    let acao = match d.get("acao").and_then(Value::as_str).unwrap_or("") {
+        "workspace" => "bancada",
+        "fechar_workspace" => "fechar_bancada",
+        "renomear_workspace" => "renomear_bancada",
+        "pedir_bancada" => "pedir_workspace",
+        acao => acao,
+    };
     let txt = |k: &str| d.get(k).and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let sim = |k: &str| d.get(k).and_then(|v| v.as_bool());
     let mut ev = json!({ "acao": acao, "ao_lado": sim("ao_lado").unwrap_or(false) });
-    // o terminal do agente que pediu (o MCP manda o seu): a tela faz no workspace dele, não no que está à vista
+    // o terminal do agente que pediu (o MCP manda o seu): a tela faz na bancada dele, não no que está à vista
     if let Some(s) = d.get("sessao").and_then(|v| v.as_u64()) {
         ev["sessao"] = json!(s);
     }
@@ -1671,7 +1715,7 @@ async fn tela(State(b): State<Banco>, Json(d): Json<Value>) -> R {
         }
         ev["metade"] = json!(n);
     }
-    let banc = || b.bancada_ativa().ok_or(Erro::Invalido("nenhuma bancada aberta".into()));
+    let banc = || b.workspace_ativo().ok_or(Erro::Invalido("nenhum workspace aberto".into()));
     // pasta do item (criada no padrão, se ainda não tem), com o título dele
     let pasta_do = |codigo: &str| -> Result<(String, String), Erro> {
         let bc = banc()?;
@@ -1702,7 +1746,7 @@ async fn tela(State(b): State<Banco>, Json(d): Json<Value>) -> R {
                 let raiz = crate::explorador::raiz(&b)?;
                 if crate::explorador::dentro(&raiz, p).is_err() {
                     return Err(Erro::Invalido(format!(
-                        "fora da bancada: o atelier só abre arquivos de dentro da bancada aberta ({}). Traga o arquivo para a pasta de um documento (trazer_arquivos) e abra de lá: {arq}",
+                        "o atelier só abre arquivos de dentro do workspace aberto ({}). Traga o arquivo para a pasta de um documento (trazer_arquivos) e abra de lá: {arq}",
                         raiz.display()
                     )));
                 }
@@ -1739,14 +1783,14 @@ async fn tela(State(b): State<Banco>, Json(d): Json<Value>) -> R {
                 return Err(Erro::Invalido("abrir: informe codigo (documento), visao, tipo (a configuração dele), pasta (código do documento), arquivo (caminho), lista (temporária) ou lixeira: true".into()));
             }
         }
-        // workspace do item (codigo) ou o da bancada (sem codigo); fechar_workspace suspende (os terminais param)
-        "workspace" | "fechar_workspace" | "renomear_workspace" => {
+        // Bancada do documento (codigo) ou geral (sem codigo). Fechar suspende os terminais.
+        "bancada" | "fechar_bancada" | "renomear_bancada" => {
             if let Some(c) = txt("codigo") {
                 let it = com(&b, |c2| db::id_por_codigo(c2, &c).and_then(|id| db::ler_item(c2, id)))?;
                 ev["item"] = json!({ "id": it.id, "titulo": it.titulo });
             }
             // renomear: nome vazio volta ao título do documento
-            if acao == "renomear_workspace" {
+            if acao == "renomear_bancada" {
                 ev["nome"] = json!(d.get("nome").and_then(|v| v.as_str()).unwrap_or("").trim());
             }
         }
@@ -1769,13 +1813,13 @@ async fn tela(State(b): State<Banco>, Json(d): Json<Value>) -> R {
                 return Err(Erro::Invalido("focar: informe janela (id do estado), painel (0, 1) ou lado".into()));
             }
         }
-        // terminal ou agente: na pasta do item (codigo), na raiz da bancada (bancada: true) ou na pasta do workspace aberto
+        // Terminal ou agente: na pasta do documento, na raiz do workspace ou na pasta da bancada aberta.
         "terminal" => {
             if let Some(c) = txt("codigo") {
                 let (raiz, titulo) = pasta_do(&c)?;
                 ev["cwd"] = json!(raiz);
                 ev["titulo"] = json!(titulo);
-            } else if sim("bancada") == Some(true) {
+            } else if sim("raiz") == Some(true) || sim("bancada") == Some(true) {
                 ev["cwd"] = json!(banc()?.caminho);
             }
             ev["programa"] = json!(txt("programa"));
@@ -1822,8 +1866,8 @@ async fn tela(State(b): State<Banco>, Json(d): Json<Value>) -> R {
             return Ok(Json(json!({ "ok": true, "estado": e })));
         }
         // o agente pediu para trocar de bancada: a tela pergunta ao Paulo
-        "pedir_bancada" => {
-            ev["caminho"] = json!(txt("caminho").ok_or(Erro::Invalido("pedir_bancada: informe o caminho".into()))?);
+        "pedir_workspace" => {
+            ev["caminho"] = json!(txt("caminho").ok_or(Erro::Invalido("pedir_workspace: informe o caminho".into()))?);
             ev["nome"] = json!(txt("nome").unwrap_or_default());
         }
         "recarregar" | "dividir" | "esconder_direita" | "mostrar_direita" | "juntar" | "visao_geral" => {}
@@ -1870,7 +1914,7 @@ async fn tela_estado(State(b): State<Banco>, Json(d): Json<Value>) -> R {
 
 /// Onde estão os pedidos anotados e quais ainda estão em aberto (`- [ ]`).
 async fn pedidos() -> R {
-    let (arq, itens) = bancada::pedidos_abertos();
+    let (arq, itens) = workspace::pedidos_abertos();
     Ok(Json(json!({ "arquivo": arq, "existe": arq.exists(), "abertos": itens.len(), "itens": itens })))
 }
 
@@ -1913,7 +1957,7 @@ async fn pedido_vira_issue(headers: axum::http::HeaderMap, Json(d): Json<Value>)
     }
     let url = saida.lines().rev().find(|l| l.starts_with("https://")).unwrap_or("").to_string();
     // a issue já existe: não conseguir marcar o arquivo não pode parecer que o envio falhou
-    let marcado = bancada::fechar_pedido(&linha, &url).is_ok();
+    let marcado = workspace::fechar_pedido(&linha, &url).is_ok();
     Ok(Json(json!({ "ok": true, "url": url, "marcado": marcado })))
 }
 
@@ -1922,7 +1966,7 @@ async fn falta(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let pedido = d.get("pedido").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let motivo = d.get("motivo").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let agente = d.get("agente").and_then(|v| v.as_str()).unwrap_or("Agente").to_string();
-    let arquivo = bancada::anotar_pedido(&pedido, &motivo, &agente)?;
+    let arquivo = workspace::anotar_pedido(&pedido, &motivo, &agente)?;
     let _ = b.tela.send(json!({ "acao": "falta", "texto": pedido, "motivo": motivo, "arquivo": arquivo, "agente": agente, "bancada": b.chave_da_tela() }).to_string());
     Ok(Json(json!({ "ok": true, "arquivo": arquivo })))
 }
@@ -1942,8 +1986,8 @@ fn so_da_tela(headers: &axum::http::HeaderMap) -> Result<(), Erro> {
     }
 }
 
-fn pasta_da_bancada(b: &Banco) -> Result<String, Erro> {
-    b.bancada_ativa().map(|x| x.caminho).ok_or(Erro::Invalido("nenhuma bancada aberta".into()))
+fn pasta_do_workspace(b: &Banco) -> Result<String, Erro> {
+    b.workspace_ativo().map(|x| x.caminho).ok_or(Erro::Invalido("nenhum workspace aberto".into()))
 }
 
 fn falhou_tarefa(e: tokio::task::JoinError) -> Erro {
@@ -1962,7 +2006,7 @@ fn avisar_cofre(b: &Banco) {
 }
 
 async fn cofre_listar(State(b): State<Banco>, Query(q): Query<std::collections::HashMap<String, String>>) -> R {
-    let banc = pasta_da_bancada(&b)?;
+    let banc = pasta_do_workspace(&b)?;
     let mut docs: Option<Vec<String>> = q.get("documentos").map(|d| d.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
     // `de=<código>`: os segredos do documento e dos descendentes dele (a cadeia toda)
     if let Some(c) = q.get("de") {
@@ -1997,7 +2041,7 @@ fn destravar_cofre_por_acao_humana(headers: &axum::http::HeaderMap) {
 
 async fn cofre_criar(State(b): State<Banco>, headers: axum::http::HeaderMap, Json(d): Json<Value>) -> R {
     destravar_cofre_por_acao_humana(&headers);
-    let banc = pasta_da_bancada(&b)?;
+    let banc = pasta_do_workspace(&b)?;
     let banc_sync = banc.clone();
     let t = |k: &str| d.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     let (nome, descricao, chave, valor) = (t("nome"), t("descricao"), t("chave"), t("valor"));
@@ -2022,13 +2066,13 @@ async fn cofre_criar(State(b): State<Banco>, headers: axum::http::HeaderMap, Jso
 /// Exporta a chave do cofre num arquivo protegido por senha (para abrir esta bancada noutro computador). Só pela tela.
 async fn cofre_exportar_chave(State(b): State<Banco>, headers: axum::http::HeaderMap, Json(d): Json<Value>) -> R {
     so_da_tela(&headers)?;
-    let banc = pasta_da_bancada(&b)?;
+    let banc = pasta_do_workspace(&b)?;
     let senha = d.get("senha").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let destino = match d.get("destino").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
         Some(p) => std::path::PathBuf::from(p),
         None => {
-            let nome = b.bancada_ativa().map(|x| x.nome).unwrap_or_else(|| "bancada".into());
-            dirs::download_dir().unwrap_or_else(crate::bancada::pasta_atelier).join(format!("cofre-{nome}.chave-atelier"))
+            let nome = b.workspace_ativo().map(|x| x.nome).unwrap_or_else(|| "workspace".into());
+            dirs::download_dir().unwrap_or_else(crate::workspace::pasta_atelier).join(format!("cofre-{nome}.chave-atelier"))
         }
     };
     let d2 = destino.clone();
@@ -2039,7 +2083,7 @@ async fn cofre_exportar_chave(State(b): State<Banco>, headers: axum::http::Heade
 /// Passa a usar, no cofre desta bancada, a chave de um arquivo exportado (com a senha dele). Só pela tela.
 async fn cofre_importar_chave(State(b): State<Banco>, headers: axum::http::HeaderMap, Json(d): Json<Value>) -> R {
     so_da_tela(&headers)?;
-    let banc = pasta_da_bancada(&b)?;
+    let banc = pasta_do_workspace(&b)?;
     let senha = d.get("senha").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let origem = std::path::PathBuf::from(d.get("origem").and_then(|v| v.as_str()).unwrap_or(""));
     tokio::task::spawn_blocking(move || crate::cofre::importar_chave(&banc, &senha, &origem)).await.map_err(falhou_tarefa)??;
@@ -2048,7 +2092,7 @@ async fn cofre_importar_chave(State(b): State<Banco>, headers: axum::http::Heade
 }
 
 async fn cofre_ler(State(b): State<Banco>, Path(referencia): Path<String>) -> R {
-    let banc = pasta_da_bancada(&b)?;
+    let banc = pasta_do_workspace(&b)?;
     let s = tokio::task::spawn_blocking(move || crate::cofre::ler_ref(&banc, &referencia)).await.map_err(falhou_tarefa)??;
     Ok(Json(json!(s)))
 }
@@ -2056,7 +2100,7 @@ async fn cofre_ler(State(b): State<Banco>, Path(referencia): Path<String>) -> R 
 async fn cofre_valor(State(b): State<Banco>, headers: axum::http::HeaderMap, Path(referencia): Path<String>) -> R {
     so_da_tela(&headers)?;
     destravar_cofre_por_acao_humana(&headers);
-    let banc = pasta_da_bancada(&b)?;
+    let banc = pasta_do_workspace(&b)?;
     let v = tokio::task::spawn_blocking(move || crate::cofre::valor_ref(&banc, &referencia)).await.map_err(falhou_tarefa)??;
     Ok(Json(json!({ "valor": v })))
 }
@@ -2068,7 +2112,7 @@ async fn cofre_mudar(State(b): State<Banco>, headers: axum::http::HeaderMap, Pat
         so_da_tela(&headers)?;
         destravar_cofre_por_acao_humana(&headers);
     }
-    let banc = pasta_da_bancada(&b)?;
+    let banc = pasta_do_workspace(&b)?;
     let banc_sync = banc.clone();
     let (b2, ref2, d2) = (banc.clone(), referencia.clone(), d.clone());
     tokio::task::spawn_blocking(move || crate::cofre::atualizar_ref(&b2, &ref2, &d2)).await.map_err(falhou_tarefa)??;
@@ -2087,7 +2131,7 @@ async fn cofre_mudar(State(b): State<Banco>, headers: axum::http::HeaderMap, Pat
 async fn cofre_apagar(State(b): State<Banco>, headers: axum::http::HeaderMap, Path(referencia): Path<String>) -> R {
     so_da_tela(&headers)?;
     destravar_cofre_por_acao_humana(&headers);
-    let banc = pasta_da_bancada(&b)?;
+    let banc = pasta_do_workspace(&b)?;
     let banc_sync = banc.clone();
     let (b2, ref2) = (banc.clone(), referencia.clone());
     let s = tokio::task::spawn_blocking(move || crate::cofre::ler_ref(&b2, &ref2)).await.map_err(falhou_tarefa)??;
@@ -2101,7 +2145,7 @@ async fn cofre_apagar(State(b): State<Banco>, headers: axum::http::HeaderMap, Pa
     Ok(Json(json!({ "ok": true })))
 }
 
-fn conta_bancada(c: &str) -> String {
+fn conta_workspace(c: &str) -> String {
     c.trim().trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase()
 }
 
@@ -2109,7 +2153,7 @@ fn conta_bancada(c: &str) -> String {
 /// pergunta e este pedido espera a resposta (até 2 minutos). Toda leitura vai para a linha do tempo do documento
 /// com texto neutro (jamais grava nome ou valor do segredo em `atelier.db`).
 async fn cofre_pedir(State(b): State<Banco>, Json(d): Json<Value>) -> R {
-    let banc = pasta_da_bancada(&b)?;
+    let banc = pasta_do_workspace(&b)?;
     let alvo = d.get("segredo").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let ref_explicita: Option<String> = d
         .get("uuid")
@@ -2130,7 +2174,7 @@ async fn cofre_pedir(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     })
     .await
     .map_err(falhou_tarefa)??;
-    let chave = (conta_bancada(&banc), s.id);
+    let chave = (conta_workspace(&banc), s.id);
     let liberado = b.cofre.liberados.lock().unwrap_or_else(|e| e.into_inner()).get(&chave).is_some_and(|ate| *ate > std::time::Instant::now());
     if !liberado {
         let n = b.cofre.proximo.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -2245,11 +2289,11 @@ async fn executar(State(b): State<Banco>, Json(d): Json<Value>) -> R {
 
 /// O que o agente do Comando sabe de saída (o pedido e o estado da tela vêm junto, da tela).
 const COMANDO_INSTRUCOES: &str = "Você é o agente do app atelier (gestão pessoal do usuário: documentos com propriedades, visões, \
-bancadas). O usuário fala com você por uma caixa de comando do app, muitas vezes ditando por voz (pode vir com erros de \
-transcrição). Faça o que ele pede usando SÓ as ferramentas do MCP `atelier`: `bancadas`/`trocar_bancada` para mudar de \
-bancada; `buscar`/`ler_documento`/`esquema` para achar as coisas; `criar_documento`/`atualizar_documento`/`anotar` para mudar; `tela` para \
+workspaces e bancadas). O usuário fala com você por uma caixa de comando do app, muitas vezes ditando por voz (pode vir com erros de \
+transcrição). Faça o que ele pede usando SÓ as ferramentas do MCP `atelier`: `workspaces`/`trocar_workspace` para mudar de \
+workspace; `buscar`/`ler_documento`/`esquema` para achar as coisas; `criar_documento`/`atualizar_documento`/`anotar` para mudar; `tela` para \
 mostrar (abrir documento, visão, a pasta do documento em árvore, um arquivo; `lado: direita|esquerda` escolhe a metade do painel; \
-`workspace` abre o workspace de um documento ou o da bancada). Quando ele disser \"abre\", \"mostra\", \"me dá uma olhada\", \
+a ação `bancada` abre a bancada, a mesa interna de abas, de um documento ou do workspace; o nome antigo `workspace` da ação ainda é aceito). Quando ele disser \"abre\", \"mostra\", \"me dá uma olhada\", \
 abra na tela. Não mexa em arquivos fora das pastas dos documentos e não rode comandos no computador. Não peça confirmação para \
 coisas simples e reversíveis; para apagar, pergunte. Responda em português, curto (uma ou duas frases dizendo o que fez \
 ou o que não achou).";
@@ -2281,7 +2325,7 @@ async fn comando(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     }
     prompt.push_str(&format!("\n## Pedido\n{pedido}\n"));
     // roda na pasta do atelier (fora de qualquer projeto): o agente só tem o MCP para trabalhar
-    let cwd = Some(bancada::pasta_atelier());
+    let cwd = Some(workspace::pasta_atelier());
     let r = crate::agentes::executar(exe, &modelo, &prompt, cwd, std::time::Duration::from_secs(600)).await?;
     Ok(Json(r))
 }
@@ -2312,26 +2356,26 @@ até </html>, sem cercas de código e sem texto antes ou depois. Mantenha todos 
         "Responda em markdown simples (parágrafos, listas, **negrito**), sem título e sem cercas de código."
     };
     let prompt = format!("{REDIGIR_INSTRUCOES}\n{formato}\n\n## Instrução\n{instrucao}\n\n<conteudo>\n{texto}\n</conteudo>\n");
-    let cwd = Some(bancada::pasta_atelier());
+    let cwd = Some(workspace::pasta_atelier());
     let r = crate::agentes::executar(exe, &args, &prompt, cwd, std::time::Duration::from_secs(if html { 900 } else { 300 })).await?;
     Ok(Json(r))
 }
 
 async fn backups(State(b): State<Banco>) -> R {
-    let banc = b.bancada_ativa().ok_or(Erro::Invalido("nenhuma bancada aberta".into()))?;
+    let banc = b.workspace_ativo().ok_or(Erro::Invalido("nenhum workspace aberto".into()))?;
     let p = std::path::Path::new(&banc.caminho);
     Ok(Json(json!({ "pasta": crate::manutencao::pasta_backups(p), "copias": crate::manutencao::listar(p) })))
 }
 
 async fn backup_agora(State(b): State<Banco>) -> R {
-    let banc = b.bancada_ativa().ok_or(Erro::Invalido("nenhuma bancada aberta".into()))?;
+    let banc = b.workspace_ativo().ok_or(Erro::Invalido("nenhum workspace aberto".into()))?;
     let manter = cfg_de(&b).preferencias.backup.manter;
     let p = com(&b, |c| crate::manutencao::fazer_backup(c, std::path::Path::new(&banc.caminho), manter))?;
     Ok(Json(json!({ "caminho": p })))
 }
 
 async fn config_info() -> R {
-    let arq = bancada::arquivo_config();
+    let arq = workspace::arquivo_config();
     Ok(Json(json!({ "caminho": arq, "existe": arq.exists() })))
 }
 
@@ -2340,8 +2384,8 @@ async fn preferencias(State(b): State<Banco>) -> R {
 }
 
 async fn recarregar_preferencias(State(b): State<Banco>) -> R {
-    let novo = bancada::carregar_estrito()?;
-    let (preferencias, tel_mudou, orq_mudou, bancadas) = {
+    let novo = workspace::carregar_estrito()?;
+    let (preferencias, tel_mudou, orq_mudou, workspaces) = {
         let mut cfg = cfg_de(&b);
         let j_antes = cfg.preferencias.janela.clone();
         let j_depois = &novo.preferencias.janela;
@@ -2350,27 +2394,27 @@ async fn recarregar_preferencias(State(b): State<Banco>) -> R {
         }
         let tel_mudou = serde_json::to_value(&cfg.preferencias.telemetria).ok() != serde_json::to_value(&novo.preferencias.telemetria).ok();
         let orq_mudou = serde_json::to_value(&cfg.preferencias.orquestrador).ok() != serde_json::to_value(&novo.preferencias.orquestrador).ok();
-        let bancs_mudaram = cfg.bancadas.len() != novo.bancadas.len()
-            || cfg.bancadas.iter().zip(&novo.bancadas).any(|(a, b)| a.nome != b.nome || a.caminho != b.caminho);
+        let bancs_mudaram = cfg.workspaces.len() != novo.workspaces.len()
+            || cfg.workspaces.iter().zip(&novo.workspaces).any(|(a, b)| a.nome != b.nome || a.caminho != b.caminho);
         *cfg = novo;
         if bancs_mudaram {
-            crate::conversa::chat::bancadas_mudaram();
+            crate::conversa::chat::workspaces_mudaram();
         }
-        let bancadas: Vec<String> = cfg.bancadas.iter().map(|x| x.caminho.clone()).collect();
-        (cfg.preferencias.clone(), tel_mudou, orq_mudou, bancadas)
+        let workspaces: Vec<String> = cfg.workspaces.iter().map(|x| x.caminho.clone()).collect();
+        (cfg.preferencias.clone(), tel_mudou, orq_mudou, workspaces)
     };
     if tel_mudou {
         let t = preferencias.telemetria.clone();
         let _ = tokio::task::spawn_blocking(move || crate::telemetria::configurar(&t)).await;
     }
     if orq_mudou {
-        tokio::task::spawn_blocking(move || crate::conversa::orquestra::reavaliar(&bancadas));
+        tokio::task::spawn_blocking(move || crate::conversa::orquestra::reavaliar(&workspaces));
     }
     #[cfg(feature = "rede")]
     if let Err(e) = b.rede.notificar_preferencias_globais(&preferencias) {
         eprintln!("atelier: sync de preferências globais: {e}");
     }
-    Ok(Json(json!({ "preferencias": preferencias, "caminho": bancada::arquivo_config() })))
+    Ok(Json(json!({ "preferencias": preferencias, "caminho": workspace::arquivo_config() })))
 }
 
 async fn mudar_preferencias(State(b): State<Banco>, Json(d): Json<Value>) -> R {
@@ -2383,7 +2427,7 @@ async fn mudar_preferencias(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     Ok(Json(json!(preferencias)))
 }
 
-fn gravar_preferencias(b: &Banco, d: &Value) -> db::Res<bancada::Preferencias> {
+fn gravar_preferencias(b: &Banco, d: &Value) -> db::Res<workspace::Preferencias> {
     let mut cfg = cfg_de(b);
     if let Some(t) = d.get("tema").and_then(|v| v.as_str()) {
         if !crate::temas::existe(t) {
@@ -2410,12 +2454,12 @@ fn gravar_preferencias(b: &Banco, d: &Value) -> db::Res<bancada::Preferencias> {
         crate::arvore::iniciar_com_sistema(j.iniciar_com_sistema, j.iniciar_escondido).map_err(Erro::Invalido)?;
     }
     #[cfg(feature = "rede")]
-    bancada::salvar_em(&b.rede.caminho_config(), &cfg)?;
+    workspace::salvar_em(&b.rede.caminho_config(), &cfg)?;
     #[cfg(not(feature = "rede"))]
-    bancada::salvar(&cfg)?;
+    workspace::salvar(&cfg)?;
     if d.get("orquestrador").is_some() {
-        let bancadas: Vec<String> = cfg.bancadas.iter().map(|x| x.caminho.clone()).collect();
-        tokio::task::spawn_blocking(move || crate::conversa::orquestra::reavaliar(&bancadas));
+        let workspaces: Vec<String> = cfg.workspaces.iter().map(|x| x.caminho.clone()).collect();
+        tokio::task::spawn_blocking(move || crate::conversa::orquestra::reavaliar(&workspaces));
     }
     let prefs = cfg.preferencias.clone();
     drop(cfg);
@@ -2426,44 +2470,67 @@ fn gravar_preferencias(b: &Banco, d: &Value) -> db::Res<bancada::Preferencias> {
     Ok(prefs)
 }
 
-/// Cria uma bancada nova ou acrescenta uma pasta que já é bancada. `"ativar": true` já abre.
-async fn criar_bancada(State(b): State<Banco>, Json(d): Json<Value>) -> R {
-    let caminho = caminho_de(&d)?;
+/// Cria um workspace ou cadastra uma pasta que já contém um. `"ativar": true` já abre.
+///
+/// Sem `caminho` (o Desktop só pediu o nome), o núcleo escolhe a pasta livre em `~/atelier/workspaces/`, conferindo também
+/// `bancadas/` e o `config.toml`. Com `caminho` explícito, abre exatamente essa pasta.
+async fn criar_workspace(State(b): State<Banco>, Json(d): Json<Value>) -> R {
+    criar_ou_abrir_workspace(&b, &d, true).await
+}
+
+/// `POST /api/v2/workspaces/abrir`: cadastra uma pasta que já existe; o `caminho` é obrigatório.
+async fn abrir_workspace(State(b): State<Banco>, Json(d): Json<Value>) -> R {
+    criar_ou_abrir_workspace(&b, &d, false).await
+}
+
+/// A pasta de um workspace novo sem `caminho` explícito: a primeira livre em `<pasta_atelier>/workspaces/`, sem colidir
+/// com `bancadas/<nome>` nem com um destino já cadastrado.
+fn caminho_novo_workspace(pasta_atelier: &std::path::Path, nome: &str, cfg: &workspace::Config) -> String {
+    workspace::proximo_caminho_livre_em(pasta_atelier, &workspace::slug_pasta(nome), cfg).to_string_lossy().into_owned()
+}
+
+async fn criar_ou_abrir_workspace(b: &Banco, d: &Value, alocar: bool) -> R {
+    let explicito = d.get("caminho").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    if explicito.is_none() && !alocar {
+        return Err(Erro::Invalido("informe o caminho do workspace".into()));
+    }
     let nome = d.get("nome").and_then(|v| v.as_str()).unwrap_or("");
     let (nova, banco_novo) = {
-        let mut cfg = cfg_de(&b);
+        let mut cfg = cfg_de(b);
+        // a escolha da pasta e o cadastro acontecem sob a mesma trava: dois pedidos seguidos não pegam o mesmo destino
+        let caminho = explicito.unwrap_or_else(|| caminho_novo_workspace(&workspace::pasta_atelier(), nome, &cfg));
         let nova = cfg.acrescentar(nome, &caminho)?;
-        let banco_novo = !bancada::banco_da(&nova.caminho).exists();
+        let banco_novo = !workspace::banco_da(&nova.caminho).exists();
         // garante o banco criado e migrado já agora (nasce limpo: só a visão Todos os itens)
-        let conn = db::abrir(&bancada::banco_da(&nova.caminho))?;
+        let conn = db::abrir(&workspace::banco_da(&nova.caminho))?;
         if banco_novo {
-            documento_da_bancada(&conn, &nova)?;
+            documento_do_workspace(&conn, &nova)?;
         }
         #[cfg(feature = "rede")]
-        bancada::salvar_em(&b.rede.caminho_config(), &cfg)?;
+        workspace::salvar_em(&b.rede.caminho_config(), &cfg)?;
         #[cfg(not(feature = "rede"))]
-        bancada::salvar(&cfg)?;
-        crate::conversa::chat::bancadas_mudaram();
+        workspace::salvar(&cfg)?;
+        crate::conversa::chat::workspaces_mudaram();
         (nova, banco_novo)
     };
     if d.get("ativar").and_then(|v| v.as_bool()).unwrap_or(false) {
-        ativar(&b, &nova.caminho).await?;
+        ativar(b, &nova.caminho).await?;
     }
-    notificar_sync_nova_bancada(&b, &nova.caminho, banco_novo);
+    notificar_sync_novo_workspace(b, &nova.caminho, banco_novo);
     if banco_novo {
-        notificar_sync_caminho(&b, &nova.caminho);
+        notificar_sync_caminho(b, &nova.caminho);
     }
     Ok(Json(json!(nova)))
 }
 
-/// A bancada nova nasce com um documento do tipo Bancada, com o nome dela e a pasta no padrão (insumos, artefatos,
+/// O workspace novo nasce com um documento do tipo Workspace, com o nome dele e a pasta no padrão (insumos, artefatos,
 /// CLAUDE.md): um lugar para começar a trabalhar sem ter de inventar um "projeto" antes. Não é pai de nada à força;
-/// usa quem quiser. As bancadas que já existiam não ganham (pedido do Paulo, 2026-11-21).
-fn documento_da_bancada(conn: &Connection, b: &Bancada) -> db::Res<i64> {
-    let tipo: Option<i64> = conn.query_row("SELECT id FROM tipos WHERE nome = 'Bancada'", [], |r| r.get(0)).optional()?;
+/// usa quem quiser. Os workspaces que já existiam não ganham (pedido do Paulo, 2026-11-21).
+fn documento_do_workspace(conn: &Connection, b: &Workspace) -> db::Res<i64> {
+    let tipo: Option<i64> = conn.query_row("SELECT id FROM tipos WHERE nome = 'Workspace'", [], |r| r.get(0)).optional()?;
     let tipo = match tipo {
         Some(t) => t,
-        None => db::criar_tipo(conn, &json!({ "nome": "Bancada", "icone": "🗂️" }))?,
+        None => db::criar_tipo(conn, &json!({ "nome": "Workspace", "icone": "🗂️" }))?,
     };
     let id = db::criar_item(conn, &json!({ "titulo": b.nome, "tipo_id": tipo }))?;
     crate::pastas::criar(conn, std::path::Path::new(&b.caminho), &b.nome, id, "atelier")?;
@@ -2472,105 +2539,123 @@ fn documento_da_bancada(conn: &Connection, b: &Bancada) -> db::Res<i64> {
 
 /// Troca a bancada ativa sem segurar `cfg`/`conn` enquanto o banco novo abre (PRAGMAs, migração, escrita): durante um
 /// sync pesado isso travava o executor e disputava `cfg` com o próprio sync.
-async fn ativar(b: &Banco, caminho: &str) -> db::Res<Bancada> {
+async fn ativar(b: &Banco, caminho: &str) -> db::Res<Workspace> {
     let _guard_ativar = b.ativar_lock.lock().await;
     let alvo = {
         let cfg = b.cfg.read().unwrap_or_else(|e| e.into_inner());
-        cfg.bancadas
+        cfg.workspaces
             .iter()
-            .find(|x| bancada::mesmo_caminho(&x.caminho, caminho.trim()))
+            .find(|x| workspace::mesmo_caminho(&x.caminho, caminho.trim()))
             .cloned()
-            .ok_or(Erro::NaoEncontrado("bancada".into()))?
+            .ok_or(Erro::NaoEncontrado("workspace".into()))?
     };
-    let banco = bancada::banco_da(&alvo.caminho);
+    let banco = workspace::banco_da(&alvo.caminho);
     let nova = tokio::task::spawn_blocking(move || db::abrir(&banco))
         .await
-        .map_err(|e| Erro::Invalido(format!("abrir bancada: {e}")))??;
+        .map_err(|e| Erro::Invalido(format!("abrir workspace: {e}")))??;
     // conn e cfg.ativa trocam juntos sob cfg.write(): `com()` nunca vê a ativa antiga com a conexão nova
     let mut cfg = cfg_de(b);
     *b.conn.lock().unwrap_or_else(|e| e.into_inner()) = nova;
     cfg.ativa = Some(alvo.caminho.clone());
     #[cfg(feature = "rede")]
-    bancada::salvar_em(&b.rede.caminho_config(), &cfg)?;
+    workspace::salvar_em(&b.rede.caminho_config(), &cfg)?;
     #[cfg(not(feature = "rede"))]
-    bancada::salvar(&cfg)?;
+    workspace::salvar(&cfg)?;
+    drop(cfg);
+    let _ = b.tela.send(json!({ "acao": "workspace_ativo", "caminho": alvo.caminho }).to_string());
     Ok(alvo)
 }
 
-async fn ativar_bancada(State(b): State<Banco>, Json(d): Json<Value>) -> R {
+async fn ativar_workspace(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let nova = ativar(&b, &caminho_de(&d)?).await?;
-    // a tela troca junto (quem pediu pode ter sido o agente, pelo MCP)
-    let _ = b.tela.send(json!({ "acao": "bancada", "caminho": nova.caminho }).to_string());
     Ok(Json(json!(nova)))
 }
 
-async fn renomear_bancada(State(b): State<Banco>, Json(d): Json<Value>) -> R {
+async fn renomear_workspace(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let mut cfg = cfg_de(&b);
     cfg.renomear(&caminho_de(&d)?, d.get("nome").and_then(|v| v.as_str()).unwrap_or(""))?;
     #[cfg(feature = "rede")]
-    bancada::salvar_em(&b.rede.caminho_config(), &cfg)?;
+    workspace::salvar_em(&b.rede.caminho_config(), &cfg)?;
     #[cfg(not(feature = "rede"))]
-    bancada::salvar(&cfg)?;
-    crate::conversa::chat::bancadas_mudaram();
-    notificar_sync_renomeacao_bancada(&b);
+    workspace::salvar(&cfg)?;
+    crate::conversa::chat::workspaces_mudaram();
+    notificar_sync_renomeacao_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn remover_bancada(State(b): State<Banco>, Json(d): Json<Value>) -> R {
+async fn remover_workspace(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let caminho = caminho_de(&d)?;
     {
         let mut cfg = cfg_de(&b);
         cfg.remover(&caminho)?;
         #[cfg(feature = "rede")]
-        bancada::salvar_em(&b.rede.caminho_config(), &cfg)?;
+        workspace::salvar_em(&b.rede.caminho_config(), &cfg)?;
         #[cfg(not(feature = "rede"))]
-        bancada::salvar(&cfg)?;
+        workspace::salvar(&cfg)?;
     }
     #[cfg(feature = "rede")]
     {
         b.outras
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|k, _| !bancada::mesmo_caminho(k, &caminho));
-        b.rede.desativar_bancada_se_ativa(&caminho);
+            .retain(|k, _| !workspace::mesmo_caminho(k, &caminho));
+        b.rede.desativar_workspace_se_ativo(&caminho);
     }
-    crate::conversa::chat::bancadas_mudaram();
+    crate::conversa::chat::workspaces_mudaram();
     Ok(Json(json!({ "ok": true })))
 }
 
 #[cfg(test)]
-mod testes_bancada_nova {
+mod testes_workspace_novo {
     #[test]
-    fn bancada_nova_nasce_com_o_documento_dela() {
+    fn sem_caminho_o_nucleo_escolhe_pasta_livre_nas_duas_raizes() {
+        let dir = std::env::temp_dir().join(format!("atelier-caminho-novo-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("bancadas").join("loja")).unwrap();
+        std::fs::create_dir_all(dir.join("workspaces").join("loja-2")).unwrap();
+        let mut cfg = crate::workspace::Config::default();
+        // um destino já cadastrado (de outra máquina, barras invertidas) também conta como ocupado
+        cfg.workspaces.push(crate::workspace::Workspace { nome: "Loja 3".into(), caminho: "C:\\atelier\\workspaces\\loja-3".into() });
+        let c = super::caminho_novo_workspace(&dir, "Loja", &cfg);
+        assert_eq!(std::path::PathBuf::from(&c), dir.join("workspaces").join("loja-4"), "{c}");
+        // nome livre: a raiz nova, sem sufixo
+        let livre = super::caminho_novo_workspace(&dir, "Café Novo", &cfg);
+        assert_eq!(std::path::PathBuf::from(&livre), dir.join("workspaces").join("caf-novo"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_novo_nasce_com_o_documento_dele() {
         let dir = std::env::temp_dir().join(format!("atelier-bancada-nova-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let b = crate::bancada::Bancada { nome: "ponty".into(), caminho: dir.to_string_lossy().to_string() };
+        let b = crate::workspace::Workspace { nome: "ponty".into(), caminho: dir.to_string_lossy().to_string() };
         let dev = crate::sync::DeviceLocal::para_teste(
             "teste-api-bancada",
             crate::sync::identidade::os_normalizado(),
         );
-        let conn = crate::db::abrir_com_device(&crate::bancada::banco_da(&b.caminho), &dev).unwrap();
-        let id = super::documento_da_bancada(&conn, &b).unwrap();
+        let conn = crate::db::abrir_com_device(&crate::workspace::banco_da(&b.caminho), &dev).unwrap();
+        let id = super::documento_do_workspace(&conn, &b).unwrap();
         let it = crate::db::ler_item(&conn, id).unwrap();
         assert_eq!(it.titulo, "ponty");
         let tipo: String = conn.query_row("SELECT nome FROM tipos WHERE id = ?", [it.tipo_id.unwrap()], |r| r.get(0)).unwrap();
-        assert_eq!(tipo, "Bancada");
+        assert_eq!(tipo, "Workspace");
         let pasta = std::path::PathBuf::from(it.pasta.expect("nasce com pasta"));
-        assert!(pasta.join("insumos").is_dir() && pasta.join("CLAUDE.md").is_file());
+        assert!(pasta.join("insumos").is_dir());
+        let instrucoes = std::fs::read_to_string(pasta.join("CLAUDE.md")).unwrap();
+        assert!(instrucoes.contains("tipo Workspace, workspace ponty"));
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
-    async fn sync_notificar_valida_bancada_e_responde_ativo_conforme_feature() {
+    async fn sync_notificar_valido_workspace_e_responde_ativo_conforme_feature() {
         let dir = std::env::temp_dir().join(format!("atelier-sync-notif-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let caminho = dir.to_string_lossy().to_string();
         let dev = crate::sync::DeviceLocal::para_teste("teste-sync-notif", crate::sync::identidade::os_normalizado());
-        let conn = crate::db::abrir_com_device(&crate::bancada::banco_da(&caminho), &dev).unwrap();
-        let mut cfg = crate::bancada::Config::default();
-        cfg.bancadas.push(crate::bancada::Bancada { nome: "Principal".into(), caminho: caminho.clone() });
+        let conn = crate::db::abrir_com_device(&crate::workspace::banco_da(&caminho), &dev).unwrap();
+        let mut cfg = crate::workspace::Config::default();
+        cfg.workspaces.push(crate::workspace::Workspace { nome: "Principal".into(), caminho: caminho.clone() });
         cfg.ativa = Some(caminho.clone());
         let cfg = std::sync::Arc::new(std::sync::RwLock::new(cfg));
         let tela = tokio::sync::broadcast::channel(16).0;
@@ -2666,7 +2751,7 @@ mod testes_bancada_nova {
             "teste-lazy-rotas",
             crate::sync::identidade::os_normalizado(),
         );
-        let conn = crate::db::abrir_com_device(&crate::bancada::banco_da(&caminho), &dev).unwrap();
+        let conn = crate::db::abrir_com_device(&crate::workspace::banco_da(&caminho), &dev).unwrap();
 
         // Arquivo local presente em disco
         let local_path = dir.join("itens/proj/local.md");
@@ -2700,8 +2785,8 @@ mod testes_bancada_nova {
         )
         .unwrap();
 
-        let mut cfg = crate::bancada::Config::default();
-        cfg.bancadas.push(crate::bancada::Bancada {
+        let mut cfg = crate::workspace::Config::default();
+        cfg.workspaces.push(crate::workspace::Workspace {
             nome: "Principal".into(),
             caminho: caminho.clone(),
         });
@@ -2884,5 +2969,126 @@ mod testes_bancada_nova {
         validar_payload_202(&body, "uuid-img-big", "itens/proj/grande.png");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, feature = "rede"))]
+mod testes_rotas_v2 {
+    use super::*;
+    use futures_util::StreamExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    async fn pedir(addr: std::net::SocketAddr, metodo: &str, rota: &str, headers: &str, corpo: Value) -> (u16, String, Value) {
+        let corpo = corpo.to_string();
+        let pedido = format!(
+            "{metodo} {rota} HTTP/1.1\r\nHost: 127.0.0.1\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{corpo}",
+            corpo.len()
+        );
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(pedido.as_bytes()).await.unwrap();
+        let mut resposta = String::new();
+        tcp.read_to_string(&mut resposta).await.unwrap();
+        let (cab, corpo) = resposta.split_once("\r\n\r\n").unwrap();
+        (cab[9..12].parse().unwrap(), cab.to_lowercase(), serde_json::from_str(corpo).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn workspaces_bancadas_e_tela_mantem_os_contratos() {
+        let dir = std::env::temp_dir().join(format!("atelier-api-v2-{}", uuid::Uuid::new_v4()));
+        let principal = dir.join("principal").to_string_lossy().into_owned();
+        let oficina = dir.join("Oficina São Paulo").to_string_lossy().into_owned();
+        let mut cfg = Config::default();
+        cfg.acrescentar("Principal", &principal).unwrap();
+        cfg.ativa = Some(principal.clone());
+        let conn = db::abrir(&workspace::banco_da(&principal)).unwrap();
+        let cfg = Arc::new(std::sync::RwLock::new(cfg));
+        let tela = tokio::sync::broadcast::channel(16).0;
+        let rede = Arc::new(crate::rede::gerente::RedeGerente::novo(
+            dir.clone(),
+            Arc::new(crate::rede::chaveiro::ChaveiroMemoria::novo()),
+            cfg.clone(),
+            tokio::sync::broadcast::channel(16).0,
+        ));
+        let router = rotas(Estado::com_rede_para_teste(conn, cfg, tela, rede));
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let servidor = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+
+        let (_, _, nova) = pedir(addr, "GET", "/api/v2/workspaces", "", Value::Null).await;
+        let (_, _, antiga) = pedir(addr, "GET", "/api/bancadas", "", Value::Null).await;
+        assert_eq!(nova["workspaces"][0]["nome"], "Principal");
+        assert_eq!(nova["workspaces"], antiga["bancadas"]);
+
+        let (status, _, _) = pedir(addr, "POST", "/api/v2/workspaces/abrir", "", json!({"nome": "Oficina", "caminho": oficina})).await;
+        assert_eq!(status, 200);
+        let (status, _, _) = pedir(addr, "PUT", "/api/v2/bancadas", "", json!({"chave": "geral", "nome": "Mesa", "usado_em": 42})).await;
+        assert_eq!(status, 200);
+        for rota in ["/api/v2/bancadas", "/api/workspaces"] {
+            let (status, _, lista) = pedir(addr, "GET", rota, "", Value::Null).await;
+            assert_eq!(status, 200);
+            assert_eq!(lista[0]["nome"], "Mesa");
+        }
+
+        let seletor = codificar_workspace(&oficina);
+        let query = seletor.replace('%', "%25").replace('\\', "%255C");
+        let (status, _, lista) = pedir(addr, "GET", &format!("/api/v2/bancadas?workspace={query}"), &format!("x-atelier-bancada: {seletor}\r\n"), Value::Null).await;
+        assert_eq!(status, 200);
+        assert_eq!(lista, json!([]));
+
+        let (status, _, erro) = pedir(addr, "GET", "/api/v2/bancadas", "x-atelier-workspace: /um\r\nx-atelier-bancada: /outro\r\n", Value::Null).await;
+        assert_eq!(status, 400);
+        assert!(erro["erro"].as_str().unwrap().contains("conflitantes"));
+
+        let (status, _, erro) = pedir(addr, "GET", "/api/v2/bancadas?bancada=C%253A%255CProjetos%255CS%25C3%25A3o", "", Value::Null).await;
+        assert_eq!(status, 404);
+        assert!(erro["erro"].as_str().unwrap().contains(r"C:\Projetos\São"));
+
+        let (status, cab, _) = pedir(addr, "OPTIONS", "/api/v2/bancadas", "Origin: http://localhost:1420\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: x-atelier-workspace,x-atelier-bancada\r\n", Value::Null).await;
+        assert_eq!(status, 200);
+        let permitidos = cab.lines().find(|l| l.starts_with("access-control-allow-headers:")).unwrap();
+        assert!(permitidos.contains("x-atelier-workspace") && permitidos.contains("x-atelier-bancada"));
+
+        for rota in ["/api/v2/rede/workspaces/ocultar", "/api/rede/bancadas/ocultar"] {
+            let (status, _, erro) = pedir(addr, "POST", rota, "", Value::Null).await;
+            assert_eq!(status, 403);
+            assert_eq!(erro["codigo"], "nao_autorizado");
+        }
+
+        let mut pedido = format!("ws://{addr}/api/tela/eventos?workspace={query}").into_client_request().unwrap();
+        pedido.headers_mut().insert("host", "127.0.0.1".parse().unwrap());
+        pedido.headers_mut().insert("origin", "http://localhost:1420".parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(pedido).await.unwrap();
+        let (status, _, _) = pedir(addr, "POST", "/api/v2/workspaces/ativar", "", json!({"caminho": oficina})).await;
+        assert_eq!(status, 200);
+        let evento = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
+        let evento: Value = serde_json::from_str(evento.to_text().unwrap()).unwrap();
+        assert_eq!(evento, json!({"acao": "workspace_ativo", "caminho": oficina}));
+
+        for chave in ["raiz", "bancada"] {
+            let (status, _, _) = pedir(addr, "POST", "/api/tela", "", json!({"acao": "terminal", (chave): true})).await;
+            assert_eq!(status, 200);
+            let evento = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
+            let evento: Value = serde_json::from_str(evento.to_text().unwrap()).unwrap();
+            assert_eq!(evento["cwd"], oficina);
+        }
+
+        for (nova, antiga) in [
+            ("bancada", "workspace"), ("fechar_bancada", "fechar_workspace"),
+            ("renomear_bancada", "renomear_workspace"), ("pedir_workspace", "pedir_bancada"),
+        ] {
+            for acao in [nova, antiga] {
+                let (status, _, _) = pedir(addr, "POST", "/api/tela", "", json!({"acao": acao, "nome": "Mesa", "caminho": oficina})).await;
+                assert_eq!(status, 200);
+                let evento = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
+                let evento: Value = serde_json::from_str(evento.to_text().unwrap()).unwrap();
+                assert_eq!(evento["acao"], nova);
+            }
+        }
+
+        drop(ws);
+        servidor.abort();
+        let _ = servidor.await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

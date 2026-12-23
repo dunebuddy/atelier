@@ -16,7 +16,7 @@ use crate::sync::arquivos::{
     self, ChunkInfo, SyncArquivo, calcular_sha256_arquivo, caminho_longo_disco,
     eh_arquivo_aposentado_zip, fs_case_insensitive_padrao,
     preservar_edicao_local_em_versoes_com_forca, resolver_caminho_colisao_caixa_no_banco,
-    resolver_caminho_seguro_na_bancada, validar_caminho_relativo_arquivo,
+    resolver_caminho_seguro_no_workspace, validar_caminho_relativo_arquivo,
 };
 
 use super::protocolo_carga::TAMANHO_CHUNK_CARGA;
@@ -72,8 +72,10 @@ impl PrioridadeCarga {
 /// Item ativo de download ou upload exibido na barra de status e popover de rede (§7.5).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct TransferenciaAtivaUi {
-    pub bancada_id: String,
-    pub bancada: String,
+    #[serde(rename = "bancada_id")]
+    pub workspace_id: String,
+    #[serde(rename = "bancada")]
+    pub workspace: String,
     pub arquivo_uuid: String,
     pub caminho_relativo: String,
     /// `"p0"` ou `"p2"`.
@@ -134,14 +136,14 @@ fn validar_segmento_staging(valor: &str, nome: &str) -> ResRede<()> {
 /// Retorna `<pasta_atelier>/staging/<bancada_id>/<arquivo_uuid>`.
 fn pasta_staging_uuid(
     pasta_atelier: &Path,
-    bancada_id: &str,
+    workspace_id: &str,
     arquivo_uuid: &str,
 ) -> ResRede<PathBuf> {
-    validar_segmento_staging(bancada_id, "bancada_id")?;
+    validar_segmento_staging(workspace_id, "bancada_id")?;
     validar_segmento_staging(arquivo_uuid, "arquivo_uuid")?;
     Ok(pasta_atelier
         .join("staging")
-        .join(bancada_id)
+        .join(workspace_id)
         .join(arquivo_uuid))
 }
 
@@ -149,11 +151,11 @@ fn pasta_staging_uuid(
 /// `arquivo_uuid` para que arquivos com conteúdo idêntico nunca colidam no mesmo `dados.part`).
 pub fn pasta_staging_arquivo(
     pasta_atelier: &Path,
-    bancada_id: &str,
+    workspace_id: &str,
     arquivo_uuid: &str,
     sha256_total: &str,
 ) -> ResRede<PathBuf> {
-    let base_uuid = pasta_staging_uuid(pasta_atelier, bancada_id, arquivo_uuid)?;
+    let base_uuid = pasta_staging_uuid(pasta_atelier, workspace_id, arquivo_uuid)?;
     let sha_norm = sha256_total.trim().to_ascii_lowercase();
     if sha_norm.len() != 64 || !sha_norm.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(ErroRede::FormatoInvalido(format!(
@@ -202,13 +204,13 @@ fn salvar_meta_staging_atomico(pasta_staging: &Path, meta: &MetaStaging) -> ResR
 /// Aproveita para remover subpastas `<sha256_antigo>` obsoletas sob o mesmo `arquivo_uuid`.
 pub fn carregar_ou_inicializar_staging(
     pasta_atelier: &Path,
-    bancada_id: &str,
+    workspace_id: &str,
     arq: &SyncArquivo,
 ) -> ResRede<MetaStaging> {
-    limpar_staging_versoes_obsoletas(pasta_atelier, bancada_id, &arq.arquivo_uuid, &arq.sha256_total);
+    limpar_staging_versoes_obsoletas(pasta_atelier, workspace_id, &arq.arquivo_uuid, &arq.sha256_total);
     let pasta = pasta_staging_arquivo(
         pasta_atelier,
-        bancada_id,
+        workspace_id,
         &arq.arquivo_uuid,
         &arq.sha256_total,
     )?;
@@ -264,7 +266,7 @@ pub fn carregar_ou_inicializar_staging(
 #[allow(clippy::too_many_arguments)]
 pub fn gravar_chunk_staging(
     pasta_atelier: &Path,
-    bancada_id: &str,
+    workspace_id: &str,
     arquivo_uuid: &str,
     caminho_relativo: &str,
     sha256_total: &str,
@@ -278,7 +280,7 @@ pub fn gravar_chunk_staging(
             "indice_chunk ({indice_chunk}) fora dos limites (total_chunks={total_chunks})"
         )));
     }
-    let pasta = pasta_staging_arquivo(pasta_atelier, bancada_id, arquivo_uuid, sha256_total)?;
+    let pasta = pasta_staging_arquivo(pasta_atelier, workspace_id, arquivo_uuid, sha256_total)?;
     fs::create_dir_all(caminho_longo_disco(&pasta))
         .map_err(|e| ErroRede::Io(format!("falha ao criar pasta de staging: {e}")))?;
 
@@ -338,11 +340,11 @@ pub fn gravar_chunk_staging(
 /// diretórios pais apenas se ficarem vazios (M2).
 pub fn limpar_staging_versao(
     pasta_atelier: &Path,
-    bancada_id: &str,
+    workspace_id: &str,
     arquivo_uuid: &str,
     sha256_total: &str,
 ) {
-    if let Ok(pasta) = pasta_staging_arquivo(pasta_atelier, bancada_id, arquivo_uuid, sha256_total)
+    if let Ok(pasta) = pasta_staging_arquivo(pasta_atelier, workspace_id, arquivo_uuid, sha256_total)
     {
         let _ = fs::remove_dir_all(caminho_longo_disco(&pasta));
         if let Some(dir_uuid) = pasta.parent() {
@@ -358,11 +360,11 @@ pub fn limpar_staging_versao(
 /// preservando apenas `sha256_atual` (coleta de lixo de staging órfão).
 pub fn limpar_staging_versoes_obsoletas(
     pasta_atelier: &Path,
-    bancada_id: &str,
+    workspace_id: &str,
     arquivo_uuid: &str,
     sha256_atual: &str,
 ) {
-    let Ok(pasta_uuid) = pasta_staging_uuid(pasta_atelier, bancada_id, arquivo_uuid) else {
+    let Ok(pasta_uuid) = pasta_staging_uuid(pasta_atelier, workspace_id, arquivo_uuid) else {
         return;
     };
     let sha_norm = sha256_atual.trim().to_ascii_lowercase();
@@ -389,17 +391,17 @@ pub fn limpar_staging_versoes_obsoletas(
 /// - Para UUIDs já finalizados ou apagados (`concluidos_ou_apagados`): remove imediatamente;
 /// - Para UUIDs ausentes do banco local (ex.: manifesto P1 ainda chegando pós-reconexão):
 ///   remove apenas se estiverem obsoletos há mais de `idade_max_desconhecido_secs` (ou sem `meta.json` válido).
-pub fn limpar_staging_orfao_bancada(
+pub fn limpar_staging_orfao_workspace(
     pasta_atelier: &Path,
-    bancada_id: &str,
+    workspace_id: &str,
     pendentes_uuid_sha: &HashMap<String, String>,
     concluidos_ou_apagados: &HashSet<String>,
     idade_max_desconhecido_secs: i64,
 ) {
-    if validar_segmento_staging(bancada_id, "bancada_id").is_err() {
+    if validar_segmento_staging(workspace_id, "bancada_id").is_err() {
         return;
     }
-    let dir_banc = pasta_atelier.join("staging").join(bancada_id);
+    let dir_banc = pasta_atelier.join("staging").join(workspace_id);
     let Ok(entradas) = fs::read_dir(caminho_longo_disco(&dir_banc)) else {
         return;
     };
@@ -407,7 +409,7 @@ pub fn limpar_staging_orfao_bancada(
     for ent in entradas.flatten() {
         let uuid = ent.file_name().to_string_lossy().into_owned();
         if let Some(sha_atual) = pendentes_uuid_sha.get(&uuid) {
-            limpar_staging_versoes_obsoletas(pasta_atelier, bancada_id, &uuid, sha_atual);
+            limpar_staging_versoes_obsoletas(pasta_atelier, workspace_id, &uuid, sha_atual);
             continue;
         }
         let deve_remover = if concluidos_ou_apagados.contains(&uuid) {
@@ -446,8 +448,8 @@ pub fn limpar_staging_orfao_bancada(
 /// Remove toda a pasta de staging de um `arquivo_uuid`
 /// (`<pasta_atelier>/staging/<bancada_id>/<arquivo_uuid>`), sem jamais afetar outros arquivos
 /// que compartilhem o mesmo `sha256_total` (M2).
-pub fn limpar_staging_arquivo(pasta_atelier: &Path, bancada_id: &str, arquivo_uuid: &str) {
-    if let Ok(pasta_uuid) = pasta_staging_uuid(pasta_atelier, bancada_id, arquivo_uuid) {
+pub fn limpar_staging_arquivo(pasta_atelier: &Path, workspace_id: &str, arquivo_uuid: &str) {
+    if let Ok(pasta_uuid) = pasta_staging_uuid(pasta_atelier, workspace_id, arquivo_uuid) {
         let _ = fs::remove_dir_all(caminho_longo_disco(&pasta_uuid));
         if let Some(dir_banc) = pasta_uuid.parent() {
             let _ = fs::remove_dir(caminho_longo_disco(dir_banc));
@@ -457,9 +459,9 @@ pub fn limpar_staging_arquivo(pasta_atelier: &Path, bancada_id: &str, arquivo_uu
 
 /// Remove toda a pasta de staging de uma bancada (`<pasta_atelier>/staging/<bancada_id>`),
 /// validando estritamente `bancada_id` para impedir traversal.
-pub fn limpar_staging_bancada(pasta_atelier: &Path, bancada_id: &str) {
-    if validar_segmento_staging(bancada_id, "bancada_id").is_ok() {
-        let dir_banc = pasta_atelier.join("staging").join(bancada_id);
+pub fn limpar_staging_workspace(pasta_atelier: &Path, workspace_id: &str) {
+    if validar_segmento_staging(workspace_id, "bancada_id").is_ok() {
+        let dir_banc = pasta_atelier.join("staging").join(workspace_id);
         if dir_banc.exists() {
             let _ = fs::remove_dir_all(caminho_longo_disco(&dir_banc));
         }
@@ -483,17 +485,17 @@ pub struct ResultadoFinalizacaoStaging {
 /// usando o modo de sensibilidade de caixa padrão da plataforma ([`fs_case_insensitive_padrao`]).
 pub fn finalizar_arquivo_staging(
     pasta_atelier: &Path,
-    pasta_bancada: &Path,
+    pasta_workspace: &Path,
     conn: &Connection,
-    bancada_id: &str,
+    workspace_id: &str,
     arquivo_uuid: &str,
     device_id: &str,
 ) -> ResRede<ResultadoFinalizacaoStaging> {
     finalizar_arquivo_staging_com_modo(
         pasta_atelier,
-        pasta_bancada,
+        pasta_workspace,
         conn,
-        bancada_id,
+        workspace_id,
         arquivo_uuid,
         device_id,
         fs_case_insensitive_padrao(),
@@ -515,18 +517,18 @@ pub fn finalizar_arquivo_staging(
 #[allow(clippy::too_many_arguments)]
 pub fn finalizar_arquivo_staging_com_modo(
     pasta_atelier: &Path,
-    pasta_bancada: &Path,
+    pasta_workspace: &Path,
     conn: &Connection,
-    bancada_id: &str,
+    workspace_id: &str,
     arquivo_uuid: &str,
     device_id: &str,
     case_insensitive: bool,
 ) -> ResRede<ResultadoFinalizacaoStaging> {
     finalizar_arquivo_staging_com_modo_e_supressao(
         pasta_atelier,
-        pasta_bancada,
+        pasta_workspace,
         conn,
-        bancada_id,
+        workspace_id,
         arquivo_uuid,
         device_id,
         case_insensitive,
@@ -541,9 +543,9 @@ pub fn finalizar_arquivo_staging_com_modo(
 #[allow(clippy::too_many_arguments)]
 pub fn finalizar_arquivo_staging_com_modo_e_supressao(
     pasta_atelier: &Path,
-    pasta_bancada: &Path,
+    pasta_workspace: &Path,
     conn: &Connection,
-    bancada_id: &str,
+    workspace_id: &str,
     arquivo_uuid: &str,
     device_id: &str,
     case_insensitive: bool,
@@ -552,21 +554,21 @@ pub fn finalizar_arquivo_staging_com_modo_e_supressao(
     let arq = arquivos::buscar_por_uuid(conn, arquivo_uuid)?
         .ok_or_else(|| ErroRede::Invalido(format!("arquivo '{arquivo_uuid}' ausente em sync_arquivos")))?;
     if arq.apagado_em.is_some() {
-        limpar_staging_arquivo(pasta_atelier, bancada_id, arquivo_uuid);
+        limpar_staging_arquivo(pasta_atelier, workspace_id, arquivo_uuid);
         return Err(ErroRede::Invalido(format!(
             "arquivo '{arquivo_uuid}' foi apagado antes da finalização"
         )));
     }
 
     let pasta_stg =
-        pasta_staging_arquivo(pasta_atelier, bancada_id, arquivo_uuid, &arq.sha256_total)?;
+        pasta_staging_arquivo(pasta_atelier, workspace_id, arquivo_uuid, &arq.sha256_total)?;
     let part_logico = pasta_stg.join("dados.part");
     let part_longo = caminho_longo_disco(&part_logico);
 
     // 1. Verifica SHA-256 total de dados.part (trata arquivo 0 bytes criando part vazio se necessário).
     if arq.tamanho_bytes == 0 {
         if !arq.sha256_total.eq_ignore_ascii_case(SHA256_VAZIO) {
-            limpar_staging_versao(pasta_atelier, bancada_id, arquivo_uuid, &arq.sha256_total);
+            limpar_staging_versao(pasta_atelier, workspace_id, arquivo_uuid, &arq.sha256_total);
             return Err(ErroRede::Cripto(
                 "sha256_total inválido para arquivo vazio".into(),
             ));
@@ -582,11 +584,11 @@ pub fn finalizar_arquivo_staging_com_modo_e_supressao(
             ))
         })?;
         if meta_part.file_type().is_symlink() || !meta_part.is_file() {
-            limpar_staging_versao(pasta_atelier, bancada_id, arquivo_uuid, &arq.sha256_total);
+            limpar_staging_versao(pasta_atelier, workspace_id, arquivo_uuid, &arq.sha256_total);
             return Err(ErroRede::Invalido("dados.part inválido no staging".into()));
         }
         if meta_part.len() != arq.tamanho_bytes {
-            limpar_staging_versao(pasta_atelier, bancada_id, arquivo_uuid, &arq.sha256_total);
+            limpar_staging_versao(pasta_atelier, workspace_id, arquivo_uuid, &arq.sha256_total);
             return Err(ErroRede::Cripto(format!(
                 "tamanho de dados.part ({}) diverge de tamanho_bytes ({}); staging descartado",
                 meta_part.len(),
@@ -596,7 +598,7 @@ pub fn finalizar_arquivo_staging_com_modo_e_supressao(
         let sha_part = calcular_sha256_arquivo(&part_logico)
             .map_err(|e| ErroRede::Io(format!("erro calculando SHA-256 do staging: {e}")))?;
         if !sha_part.eq_ignore_ascii_case(&arq.sha256_total) {
-            limpar_staging_versao(pasta_atelier, bancada_id, arquivo_uuid, &arq.sha256_total);
+            limpar_staging_versao(pasta_atelier, workspace_id, arquivo_uuid, &arq.sha256_total);
             return Err(ErroRede::Cripto(format!(
                 "SHA-256 de dados.part ({sha_part}) diverge de sha256_total ({}); staging descartado",
                 arq.sha256_total
@@ -630,7 +632,7 @@ pub fn finalizar_arquivo_staging_com_modo_e_supressao(
             .map_err(|e| ErroRede::Io(format!("falha ao reter em quarentena ({motivo}): {e}")))?;
             let total_chunks = arq.chunks.len() as u32;
             arquivos::marcar_quarentena(conn, arquivo_uuid, total_chunks)?;
-            limpar_staging_versao(pasta_atelier, bancada_id, arquivo_uuid, &arq.sha256_total);
+            limpar_staging_versao(pasta_atelier, workspace_id, arquivo_uuid, &arq.sha256_total);
             return Ok(ResultadoFinalizacaoStaging {
                 caminho_final_rel: arq.caminho_relativo.clone(),
                 conflito_salvo: false,
@@ -688,7 +690,7 @@ pub fn finalizar_arquivo_staging_com_modo_e_supressao(
                 .unwrap_or(&perdedor.caminho_relativo);
             if novo_rel_perdedor != disco_atual_rel {
                 let origem_logico =
-                    resolver_caminho_seguro_na_bancada(pasta_bancada, disco_atual_rel).map_err(
+                    resolver_caminho_seguro_no_workspace(pasta_workspace, disco_atual_rel).map_err(
                         |e| {
                             ErroRede::NaoAutorizado(format!(
                                 "origem insegura de perdedor em colisão de caixa: {e}"
@@ -696,7 +698,7 @@ pub fn finalizar_arquivo_staging_com_modo_e_supressao(
                         },
                     )?;
                 let dest_perdedor_logico =
-                    resolver_caminho_seguro_na_bancada(pasta_bancada, &novo_rel_perdedor).map_err(
+                    resolver_caminho_seguro_no_workspace(pasta_workspace, &novo_rel_perdedor).map_err(
                         |e| {
                             ErroRede::NaoAutorizado(format!(
                                 "destino inseguro de perdedor em colisão de caixa: {e}"
@@ -710,13 +712,13 @@ pub fn finalizar_arquivo_staging_com_modo_e_supressao(
                     .is_some_and(|m| m.is_file() && !m.file_type().is_symlink())
                 {
                     if let Some(sup) = supressao_eco {
-                        sup.registrar_remocao(bancada_id, disco_atual_rel);
+                        sup.registrar_remocao(workspace_id, disco_atual_rel);
                         sup.registrar_escrita(
-                            bancada_id,
+                            workspace_id,
                             &novo_rel_perdedor,
                             &perdedor.sha256_total,
                         );
-                        sup.registrar_escrita(bancada_id, disco_atual_rel, &arq.sha256_total);
+                        sup.registrar_escrita(workspace_id, disco_atual_rel, &arq.sha256_total);
                     }
                     if let Some(pai) = dest_perdedor_logico.parent() {
                         fs::create_dir_all(caminho_longo_disco(pai)).map_err(|e| {
@@ -726,7 +728,7 @@ pub fn finalizar_arquivo_staging_com_modo_e_supressao(
                         })?;
                     }
                     if fs::rename(&origem_longo, &dest_perdedor_longo).is_err() {
-                        let pai = dest_perdedor_logico.parent().unwrap_or(pasta_bancada);
+                        let pai = dest_perdedor_logico.parent().unwrap_or(pasta_workspace);
                         let sufixo_tmp = Uuid::new_v4().simple().to_string();
                         let tmp_dest = pai.join(format!(".atelier-m1-{}.tmp", &sufixo_tmp[..12]));
                         let tmp_dest_longo = caminho_longo_disco(&tmp_dest);
@@ -758,7 +760,7 @@ pub fn finalizar_arquivo_staging_com_modo_e_supressao(
     }
 
     // 3. A3: Valida todos os segmentos intermediários e final contra symlinks + confinamento à bancada.
-    let destino_logico = resolver_caminho_seguro_na_bancada(pasta_bancada, &caminho_destino_rel)
+    let destino_logico = resolver_caminho_seguro_no_workspace(pasta_workspace, &caminho_destino_rel)
         .map_err(|e| ErroRede::NaoAutorizado(format!("destino inseguro na bancada: {e}")))?;
     let destino_longo = caminho_longo_disco(&destino_logico);
 
@@ -776,7 +778,7 @@ pub fn finalizar_arquivo_staging_com_modo_e_supressao(
     // 4. C1: Proteção OVERWRITE/MOVE/DELETE vs. EDIT em `.atelier-versoes/`
     //    (usa `conflito_local_pendente` causal + `ultimo_sha256_sincronizado` para janela de debounce).
     let backup_versao = preservar_edicao_local_em_versoes_com_forca(
-        pasta_bancada,
+        pasta_workspace,
         &caminho_destino_rel,
         arq.ultimo_sha256_sincronizado.as_deref(),
         arq.conflito_local_pendente,
@@ -791,7 +793,7 @@ pub fn finalizar_arquivo_staging_com_modo_e_supressao(
             .map_err(|e| ErroRede::Io(format!("falha ao criar pasta destino: {e}")))?;
     }
     if fs::rename(&part_longo, &destino_longo).is_err() {
-        let pai = destino_logico.parent().unwrap_or(pasta_bancada);
+        let pai = destino_logico.parent().unwrap_or(pasta_workspace);
         let sufixo_tmp = Uuid::new_v4().simple().to_string();
         let tmp_dest = pai.join(format!(".atelier-dl-{}.tmp", &sufixo_tmp[..12]));
         let tmp_dest_longo = caminho_longo_disco(&tmp_dest);
@@ -869,7 +871,7 @@ pub fn finalizar_arquivo_staging_com_modo_e_supressao(
         &arq.sha256_total,
         caminho_local_efetivo,
     )?;
-    limpar_staging_versao(pasta_atelier, bancada_id, arquivo_uuid, &arq.sha256_total);
+    limpar_staging_versao(pasta_atelier, workspace_id, arquivo_uuid, &arq.sha256_total);
 
     Ok(ResultadoFinalizacaoStaging {
         caminho_final_rel: caminho_destino_rel,
@@ -936,8 +938,8 @@ struct ChunkEmVoo {
 
 #[derive(Clone, Debug)]
 struct TarefaCarga {
-    bancada_id: String,
-    bancada_nome: String,
+    workspace_id: String,
+    workspace_nome: String,
     arquivo_uuid: String,
     caminho_relativo: String,
     sha256_total: String,
@@ -982,8 +984,8 @@ impl TarefaCarga {
 
 #[derive(Clone, Debug)]
 struct UploadAtivoRecente {
-    bancada_id: String,
-    bancada_nome: String,
+    workspace_id: String,
+    workspace_nome: String,
     arquivo_uuid: String,
     caminho_relativo: String,
     bytes_enviados: u64,
@@ -995,7 +997,7 @@ struct UploadAtivoRecente {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PedidoChunkSelecionado {
     pub pedido_id: u64,
-    pub bancada_id: String,
+    pub workspace_id: String,
     pub arquivo_uuid: String,
     pub caminho_relativo: String,
     pub sha256_total: String,
@@ -1007,8 +1009,8 @@ pub struct PedidoChunkSelecionado {
 /// Metadados de um pedido em voo validado ao receber `ChunkResposta`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InfoPedidoEmVoo {
-    pub bancada_id: String,
-    pub bancada_nome: String,
+    pub workspace_id: String,
+    pub workspace_nome: String,
     pub arquivo_uuid: String,
     pub caminho_relativo: String,
     pub sha256_total: String,
@@ -1022,7 +1024,7 @@ pub struct InfoPedidoEmVoo {
 /// Metadados da tarefa reservada exclusivamente para finalização do staging (A1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ItemFilaCarga {
-    pub bancada_id: String,
+    pub workspace_id: String,
     pub arquivo_uuid: String,
     pub caminho_relativo: String,
     pub sha256_total: String,
@@ -1064,15 +1066,15 @@ impl FilaCarga {
     /// estritamente em RAM (M5: evita tocar no disco sob `fila_carga.lock()`).
     pub fn promover_se_mesma_versao(
         &mut self,
-        bancada_id: &str,
-        bancada_nome: &str,
+        workspace_id: &str,
+        workspace_nome: &str,
         arq: &SyncArquivo,
         prioridade: PrioridadeCarga,
     ) -> bool {
         if arq.apagado_em.is_some() {
             return false;
         }
-        let chave = (bancada_id.to_string(), arq.arquivo_uuid.clone());
+        let chave = (workspace_id.to_string(), arq.arquivo_uuid.clone());
         let sha_norm = arq.sha256_total.to_ascii_lowercase();
         let Some(existente) = self.tarefas.get_mut(&chave) else {
             return false;
@@ -1084,8 +1086,8 @@ impl FilaCarga {
             existente.prioridade = prioridade;
         }
         existente.caminho_relativo = arq.caminho_relativo.clone();
-        if !bancada_nome.is_empty() {
-            existente.bancada_nome = bancada_nome.to_string();
+        if !workspace_nome.is_empty() {
+            existente.workspace_nome = workspace_nome.to_string();
         }
         existente.pares_sem_arquivo.clear();
         true
@@ -1095,8 +1097,8 @@ impl FilaCarga {
     /// fora do lock (M5: operação 100% em RAM, zero I/O segurando `fila_carga.lock()`).
     pub fn enfileirar_com_meta(
         &mut self,
-        bancada_id: &str,
-        bancada_nome: &str,
+        workspace_id: &str,
+        workspace_nome: &str,
         arq: &SyncArquivo,
         prioridade: PrioridadeCarga,
         meta: MetaStaging,
@@ -1107,11 +1109,11 @@ impl FilaCarga {
         if prioridade == PrioridadeCarga::P2 && eh_arquivo_aposentado_zip(&arq.caminho_relativo) {
             return false;
         }
-        if self.promover_se_mesma_versao(bancada_id, bancada_nome, arq, prioridade) {
+        if self.promover_se_mesma_versao(workspace_id, workspace_nome, arq, prioridade) {
             return true;
         }
 
-        let chave = (bancada_id.to_string(), arq.arquivo_uuid.clone());
+        let chave = (workspace_id.to_string(), arq.arquivo_uuid.clone());
         let sha_norm = arq.sha256_total.to_ascii_lowercase();
         if let Some(existente) = self.tarefas.get(&chave) {
             let antigos: Vec<u64> = existente
@@ -1134,8 +1136,8 @@ impl FilaCarga {
         self.tarefas.insert(
             chave,
             TarefaCarga {
-                bancada_id: bancada_id.to_string(),
-                bancada_nome: bancada_nome.to_string(),
+                workspace_id: workspace_id.to_string(),
+                workspace_nome: workspace_nome.to_string(),
                 arquivo_uuid: arq.arquivo_uuid.clone(),
                 caminho_relativo: arq.caminho_relativo.clone(),
                 sha256_total: sha_norm,
@@ -1154,19 +1156,19 @@ impl FilaCarga {
     fn enfileirar_interno(
         &mut self,
         pasta_atelier: &Path,
-        bancada_id: &str,
-        bancada_nome: &str,
+        workspace_id: &str,
+        workspace_nome: &str,
         arq: &SyncArquivo,
         prioridade: PrioridadeCarga,
     ) -> ResRede<bool> {
         if arq.apagado_em.is_some() {
             return Ok(false);
         }
-        if self.promover_se_mesma_versao(bancada_id, bancada_nome, arq, prioridade) {
+        if self.promover_se_mesma_versao(workspace_id, workspace_nome, arq, prioridade) {
             return Ok(true);
         }
-        let meta = carregar_ou_inicializar_staging(pasta_atelier, bancada_id, arq)?;
-        Ok(self.enfileirar_com_meta(bancada_id, bancada_nome, arq, prioridade, meta))
+        let meta = carregar_ou_inicializar_staging(pasta_atelier, workspace_id, arq)?;
+        Ok(self.enfileirar_com_meta(workspace_id, workspace_nome, arq, prioridade, meta))
     }
 
     /// Enfileira ou promove um arquivo em **P0** (fura-fila "menores primeiro").
@@ -1174,14 +1176,14 @@ impl FilaCarga {
     pub fn enfileirar_p0(
         &mut self,
         pasta_atelier: &Path,
-        bancada_id: &str,
-        bancada_nome: &str,
+        workspace_id: &str,
+        workspace_nome: &str,
         arq: &SyncArquivo,
     ) -> ResRede<bool> {
         self.enfileirar_interno(
             pasta_atelier,
-            bancada_id,
-            bancada_nome,
+            workspace_id,
+            workspace_nome,
             arq,
             PrioridadeCarga::P0,
         )
@@ -1192,8 +1194,8 @@ impl FilaCarga {
     pub fn enfileirar_p2(
         &mut self,
         pasta_atelier: &Path,
-        bancada_id: &str,
-        bancada_nome: &str,
+        workspace_id: &str,
+        workspace_nome: &str,
         arq: &SyncArquivo,
     ) -> ResRede<bool> {
         if eh_arquivo_aposentado_zip(&arq.caminho_relativo) {
@@ -1201,8 +1203,8 @@ impl FilaCarga {
         }
         self.enfileirar_interno(
             pasta_atelier,
-            bancada_id,
-            bancada_nome,
+            workspace_id,
+            workspace_nome,
             arq,
             PrioridadeCarga::P2,
         )
@@ -1226,9 +1228,9 @@ impl FilaCarga {
     pub fn proximo_chunk_a_pedir(
         &mut self,
         par_pub: [u8; 32],
-        bancadas_autorizadas: &HashSet<String>,
+        workspaces_autorizados: &HashSet<String>,
     ) -> Option<PedidoChunkSelecionado> {
-        if bancadas_autorizadas.is_empty() {
+        if workspaces_autorizados.is_empty() {
             return None;
         }
         if self.em_voo_para_par(&par_pub) >= MAX_CHUNKS_EM_VOO_POR_PAR {
@@ -1242,7 +1244,7 @@ impl FilaCarga {
                 if self.em_finalizacao.contains(chave) {
                     return None;
                 }
-                if !bancadas_autorizadas.contains(&tarefa.bancada_id) {
+                if !workspaces_autorizados.contains(&tarefa.workspace_id) {
                     return None;
                 }
                 if tarefa.pares_sem_arquivo.contains(&par_pub) {
@@ -1280,7 +1282,7 @@ impl FilaCarga {
             .unwrap_or_default();
         let sel = PedidoChunkSelecionado {
             pedido_id,
-            bancada_id: tarefa_mut.bancada_id.clone(),
+            workspace_id: tarefa_mut.workspace_id.clone(),
             arquivo_uuid: tarefa_mut.arquivo_uuid.clone(),
             caminho_relativo: tarefa_mut.caminho_relativo.clone(),
             sha256_total: tarefa_mut.sha256_total.clone(),
@@ -1305,10 +1307,10 @@ impl FilaCarga {
     /// tarefa já estiver finalizando este mesmo arquivo.
     pub fn reservar_finalizacao(
         &mut self,
-        bancada_id: &str,
+        workspace_id: &str,
         arquivo_uuid: &str,
     ) -> Option<ItemFilaCarga> {
-        let chave = (bancada_id.to_string(), arquivo_uuid.to_string());
+        let chave = (workspace_id.to_string(), arquivo_uuid.to_string());
         if self.em_finalizacao.contains(&chave) {
             return None;
         }
@@ -1318,7 +1320,7 @@ impl FilaCarga {
         }
         self.em_finalizacao.insert(chave);
         Some(ItemFilaCarga {
-            bancada_id: t.bancada_id.clone(),
+            workspace_id: t.workspace_id.clone(),
             arquivo_uuid: t.arquivo_uuid.clone(),
             caminho_relativo: t.caminho_relativo.clone(),
             sha256_total: t.sha256_total.clone(),
@@ -1349,27 +1351,27 @@ impl FilaCarga {
     /// preservando eventual nova versão enfileirada durante a finalização, A1).
     pub fn concluir_finalizacao(
         &mut self,
-        bancada_id: &str,
+        workspace_id: &str,
         arquivo_uuid: &str,
         sha256: &str,
     ) -> Option<String> {
-        let chave = (bancada_id.to_string(), arquivo_uuid.to_string());
+        let chave = (workspace_id.to_string(), arquivo_uuid.to_string());
         self.em_finalizacao.remove(&chave);
         let remover = self
             .tarefas
             .get(&chave)
             .is_some_and(|t| sha256.is_empty() || t.sha256_total.eq_ignore_ascii_case(sha256));
         if remover {
-            self.remover_tarefa(bancada_id, arquivo_uuid)
+            self.remover_tarefa(workspace_id, arquivo_uuid)
         } else {
             None
         }
     }
 
     /// Libera a reserva de finalização em caso de erro transitório, permitindo nova tentativa (A1).
-    pub fn cancelar_reserva_finalizacao(&mut self, bancada_id: &str, arquivo_uuid: &str) {
+    pub fn cancelar_reserva_finalizacao(&mut self, workspace_id: &str, arquivo_uuid: &str) {
         self.em_finalizacao
-            .remove(&(bancada_id.to_string(), arquivo_uuid.to_string()));
+            .remove(&(workspace_id.to_string(), arquivo_uuid.to_string()));
     }
 
     /// Consulta os metadados de um `pedido_id` em voo validando que pertence a `par_pub`.
@@ -1385,8 +1387,8 @@ impl FilaCarga {
         let t = self.tarefas.get(chave)?;
         let blake3_esperado = t.chunks.get(*indice_chunk as usize)?.blake3.clone();
         Some(InfoPedidoEmVoo {
-            bancada_id: t.bancada_id.clone(),
-            bancada_nome: t.bancada_nome.clone(),
+            workspace_id: t.workspace_id.clone(),
+            workspace_nome: t.workspace_nome.clone(),
             arquivo_uuid: t.arquivo_uuid.clone(),
             caminho_relativo: t.caminho_relativo.clone(),
             sha256_total: t.sha256_total.clone(),
@@ -1472,17 +1474,17 @@ impl FilaCarga {
     }
 
     /// Limpa marcações `pares_sem_arquivo` para permitir nova tentativa (ex.: após chegada de novo P1).
-    pub fn limpar_pares_sem_arquivo_bancada(&mut self, bancada_id: &str) {
+    pub fn limpar_pares_sem_arquivo_workspace(&mut self, workspace_id: &str) {
         for t in self.tarefas.values_mut() {
-            if t.bancada_id == bancada_id {
+            if t.workspace_id == workspace_id {
                 t.pares_sem_arquivo.clear();
             }
         }
     }
 
     /// Remove uma tarefa concluída ou cancelada da fila, retornando seu `sha256_total`.
-    pub fn remover_tarefa(&mut self, bancada_id: &str, arquivo_uuid: &str) -> Option<String> {
-        let chave = (bancada_id.to_string(), arquivo_uuid.to_string());
+    pub fn remover_tarefa(&mut self, workspace_id: &str, arquivo_uuid: &str) -> Option<String> {
+        let chave = (workspace_id.to_string(), arquivo_uuid.to_string());
         self.em_finalizacao.remove(&chave);
         let t = self.tarefas.remove(&chave)?;
         for c in t.chunks_em_voo.values() {
@@ -1493,11 +1495,11 @@ impl FilaCarga {
 
     /// Cancela todas as tarefas P0/P2, pedidos em voo, finalizações e uploads ativos de uma `bancada_id`
     /// (usado pelo Selective Sync ao desativar ou ocultar uma bancada nesta máquina).
-    pub fn cancelar_bancada(&mut self, bancada_id: &str) -> usize {
+    pub fn cancelar_workspace(&mut self, workspace_id: &str) -> usize {
         let chaves: Vec<ChaveTarefaCarga> = self
             .tarefas
             .keys()
-            .filter(|(bid, _)| bid == bancada_id)
+            .filter(|(bid, _)| bid == workspace_id)
             .cloned()
             .collect();
         let removidas = chaves.len();
@@ -1510,9 +1512,9 @@ impl FilaCarga {
             }
         }
         self.pedidos_em_voo
-            .retain(|_, ((bid, _), _, _)| bid != bancada_id);
-        self.em_finalizacao.retain(|(bid, _)| bid != bancada_id);
-        self.uploads_ativos.retain(|(bid, _), _| bid != bancada_id);
+            .retain(|_, ((bid, _), _, _)| bid != workspace_id);
+        self.em_finalizacao.retain(|(bid, _)| bid != workspace_id);
+        self.uploads_ativos.retain(|(bid, _), _| bid != workspace_id);
         removidas
     }
 
@@ -1520,8 +1522,8 @@ impl FilaCarga {
     #[allow(clippy::too_many_arguments)]
     pub fn registrar_upload(
         &mut self,
-        bancada_id: &str,
-        bancada_nome: &str,
+        workspace_id: &str,
+        workspace_nome: &str,
         arquivo_uuid: &str,
         caminho_relativo: &str,
         bytes_chunk: u64,
@@ -1529,13 +1531,13 @@ impl FilaCarga {
     ) {
         let agora = Instant::now();
         self.taxa_up.registrar(bytes_chunk, agora);
-        let chave = (bancada_id.to_string(), arquivo_uuid.to_string());
+        let chave = (workspace_id.to_string(), arquivo_uuid.to_string());
         let entry = self
             .uploads_ativos
             .entry(chave)
             .or_insert_with(|| UploadAtivoRecente {
-                bancada_id: bancada_id.to_string(),
-                bancada_nome: bancada_nome.to_string(),
+                workspace_id: workspace_id.to_string(),
+                workspace_nome: workspace_nome.to_string(),
                 arquivo_uuid: arquivo_uuid.to_string(),
                 caminho_relativo: caminho_relativo.to_string(),
                 bytes_enviados: 0,
@@ -1556,10 +1558,10 @@ impl FilaCarga {
     }
 
     /// Consulta `(bytes_baixados, tamanho_bytes, progresso_pct)` de uma tarefa na fila.
-    pub fn progresso_tarefa(&self, bancada_id: &str, arquivo_uuid: &str) -> Option<(u64, u64, u8)> {
+    pub fn progresso_tarefa(&self, workspace_id: &str, arquivo_uuid: &str) -> Option<(u64, u64, u8)> {
         let t = self
             .tarefas
-            .get(&(bancada_id.to_string(), arquivo_uuid.to_string()))?;
+            .get(&(workspace_id.to_string(), arquivo_uuid.to_string()))?;
         Some((t.bytes_baixados(), t.tamanho_bytes, t.progresso_pct()))
     }
 
@@ -1569,9 +1571,9 @@ impl FilaCarga {
     }
 
     /// Indica se `(bancada_id, arquivo_uuid)` está na fila.
-    pub fn contem(&self, bancada_id: &str, arquivo_uuid: &str) -> bool {
+    pub fn contem(&self, workspace_id: &str, arquivo_uuid: &str) -> bool {
         self.tarefas
-            .contains_key(&(bancada_id.to_string(), arquivo_uuid.to_string()))
+            .contains_key(&(workspace_id.to_string(), arquivo_uuid.to_string()))
     }
 
     /// Gera o snapshot de métricas e transferências ativas para `EstadoRedeUi`.
@@ -1611,8 +1613,8 @@ impl FilaCarga {
             }
             if t.prioridade == PrioridadeCarga::P0 || !t.chunks_em_voo.is_empty() || baixados > 0 {
                 transferencias_ativas.push(TransferenciaAtivaUi {
-                    bancada_id: t.bancada_id.clone(),
-                    bancada: t.bancada_nome.clone(),
+                    workspace_id: t.workspace_id.clone(),
+                    workspace: t.workspace_nome.clone(),
                     arquivo_uuid: t.arquivo_uuid.clone(),
                     caminho_relativo: t.caminho_relativo.clone(),
                     prioridade: t.prioridade.as_str().to_string(),
@@ -1631,8 +1633,8 @@ impl FilaCarga {
                 ((u.bytes_enviados.saturating_mul(100)) / u.tamanho_bytes).min(100) as u8
             };
             transferencias_ativas.push(TransferenciaAtivaUi {
-                bancada_id: u.bancada_id.clone(),
-                bancada: u.bancada_nome.clone(),
+                workspace_id: u.workspace_id.clone(),
+                workspace: u.workspace_nome.clone(),
                 arquivo_uuid: u.arquivo_uuid.clone(),
                 caminho_relativo: u.caminho_relativo.clone(),
                 prioridade: "p2".to_string(),
@@ -1714,7 +1716,7 @@ mod testes {
         }
     }
 
-    fn set_bancadas(ids: &[&str]) -> HashSet<String> {
+    fn set_workspaces(ids: &[&str]) -> HashSet<String> {
         ids.iter().map(|s| s.to_string()).collect()
     }
 
@@ -1723,7 +1725,7 @@ mod testes {
         let dir = PastaTemp::nova("ordem");
         let mut fila = FilaCarga::nova();
         let par = [1u8; 32];
-        let aut_b1 = set_bancadas(&["b1"]);
+        let aut_b1 = set_workspaces(&["b1"]);
 
         let p2_grande = sync_arq_de_bytes("u-p2-g", "itens/p/grande.bin", &vec![1u8; 600_000], false);
         let p2_pequeno = sync_arq_de_bytes("u-p2-p", "itens/p/peq.md", b"pequeno p2", false);
@@ -1737,7 +1739,7 @@ mod testes {
 
         // M7: fail-closed com conjunto vazio ou outra bancada retorna None
         assert!(fila.proximo_chunk_a_pedir(par, &HashSet::new()).is_none());
-        assert!(fila.proximo_chunk_a_pedir(par, &set_bancadas(&["outra"])).is_none());
+        assert!(fila.proximo_chunk_a_pedir(par, &set_workspaces(&["outra"])).is_none());
 
         // 1º: P0 menor (`u-p0-p`)
         let c1 = fila.proximo_chunk_a_pedir(par, &aut_b1).unwrap();
@@ -1765,7 +1767,7 @@ mod testes {
     fn aposentados_zip_bloqueado_em_p2_e_aceito_em_p0() {
         let dir = PastaTemp::nova("aposentados");
         let mut fila = FilaCarga::nova();
-        let aut_b1 = set_bancadas(&["b1"]);
+        let aut_b1 = set_workspaces(&["b1"]);
         let zip = sync_arq_de_bytes("u-zip", "aposentados/proj-antigo.zip", b"PK\x03\x04zip", false);
 
         assert!(!fila.enfileirar_p2(&dir.0, "b1", "Trab", &zip).unwrap());
@@ -1780,7 +1782,7 @@ mod testes {
     #[test]
     fn retomada_real_staging_e_promocao_p2_para_p0_sem_rebaixa() {
         let dir = PastaTemp::nova("retomada");
-        let aut_b1 = set_bancadas(&["b1"]);
+        let aut_b1 = set_workspaces(&["b1"]);
         let mut dados = vec![b'X'; TAMANHO_CHUNK_CARGA];
         dados.extend_from_slice(&vec![b'Y'; 2000]);
         let arq = sync_arq_de_bytes("u-mult", "itens/p/big.txt", &dados, false);
@@ -1830,9 +1832,9 @@ mod testes {
     fn finalizacao_staging_preserva_edicao_local_crlf_executavel_e_valida_sha256() {
         let dir = PastaTemp::nova("finalizar");
         let pasta_atelier = dir.0.join("atelier_home");
-        let pasta_bancada = dir.0.join("bancada");
+        let pasta_workspace = dir.0.join("bancada");
         fs::create_dir_all(&pasta_atelier).unwrap();
-        fs::create_dir_all(pasta_bancada.join("itens/p")).unwrap();
+        fs::create_dir_all(pasta_workspace.join("itens/p")).unwrap();
 
         let dev = DeviceLocal::para_teste("dev-local-1", "linux");
         let conn = abrir_em_memoria_com_device(&dev).unwrap();
@@ -1842,7 +1844,7 @@ mod testes {
         let arq = sync_arq_de_bytes("u-script", "itens/p/run.sh", conteudo_remoto, true);
 
         // Versão sincronizada anteriormente em disco + edição local não enviada
-        let destino_disco = pasta_bancada.join("itens/p/run.sh");
+        let destino_disco = pasta_workspace.join("itens/p/run.sh");
         fs::write(&destino_disco, b"edicao local preciosa").unwrap();
         let sha_base_antigo = "1".repeat(64);
         conn.execute(
@@ -1876,7 +1878,7 @@ mod testes {
         .unwrap();
         let err_sha = finalizar_arquivo_staging(
             &pasta_atelier,
-            &pasta_bancada,
+            &pasta_workspace,
             &conn,
             "b-1",
             &arq.arquivo_uuid,
@@ -1908,7 +1910,7 @@ mod testes {
         .unwrap();
         let res = finalizar_arquivo_staging(
             &pasta_atelier,
-            &pasta_bancada,
+            &pasta_workspace,
             &conn,
             "b-1",
             &arq.arquivo_uuid,
@@ -1917,7 +1919,7 @@ mod testes {
         .unwrap();
         assert!(res.conflito_salvo, "edição local deveria ser salva em .atelier-versoes/");
         let bk = res.backup_versao.expect("backup em .atelier-versoes/");
-        assert!(bk.starts_with(pasta_bancada.join(arquivos::PASTA_VERSOES_CONFLITO)));
+        assert!(bk.starts_with(pasta_workspace.join(arquivos::PASTA_VERSOES_CONFLITO)));
         assert_eq!(fs::read(&bk).unwrap(), b"edicao local preciosa");
 
         // Conteúdo final preservado byte a byte (CRLF intacto)
@@ -1952,9 +1954,9 @@ mod testes {
     fn finalizacao_resolve_colisao_caixa_e_metricas_snapshot_ui() {
         let dir = PastaTemp::nova("caixa-ui");
         let pasta_atelier = dir.0.join("atelier_home");
-        let pasta_bancada = dir.0.join("bancada");
+        let pasta_workspace = dir.0.join("bancada");
         fs::create_dir_all(&pasta_atelier).unwrap();
-        fs::create_dir_all(pasta_bancada.join("itens/p")).unwrap();
+        fs::create_dir_all(pasta_workspace.join("itens/p")).unwrap();
 
         let dev = DeviceLocal::para_teste("dev-local-2", "linux");
         let conn = abrir_em_memoria_com_device(&dev).unwrap();
@@ -2013,7 +2015,7 @@ mod testes {
         // Modo case-insensitive (Windows/macOS): renomeia perdedor e persiste `caminho_local_efetivo` (M1)
         let fin = finalizar_arquivo_staging_com_modo(
             &pasta_atelier,
-            &pasta_bancada,
+            &pasta_workspace,
             &conn,
             "b-caixa",
             &p_arq.arquivo_uuid,
@@ -2023,7 +2025,7 @@ mod testes {
         .unwrap();
         assert_eq!(fin.caminho_final_rel, "itens/p/guia.bbbbbbbb.md");
         assert_eq!(
-            fs::read(pasta_bancada.join("itens/p/guia.bbbbbbbb.md")).unwrap(),
+            fs::read(pasta_workspace.join("itens/p/guia.bbbbbbbb.md")).unwrap(),
             p_dados
         );
         let reg_p = arquivos::buscar_por_uuid(&conn, &p_arq.arquivo_uuid)
@@ -2036,7 +2038,7 @@ mod testes {
 
         // Valida SnapshotCargaUi (down/up bps, p0/p2 pendentes, conflitos_arquivo, transferencias_ativas)
         let mut fila = FilaCarga::nova();
-        let aut = set_bancadas(&["b-1"]);
+        let aut = set_workspaces(&["b-1"]);
         let a_p0 = sync_arq_de_bytes("u-snap-p0", "itens/p/a.md", &vec![1u8; 4096], false);
         let a_p2 = sync_arq_de_bytes("u-snap-p2", "itens/p/b.md", &vec![2u8; 8192], false);
         fila.enfileirar_p0(&pasta_atelier, "b-1", "Trabalho", &a_p0).unwrap();
@@ -2062,7 +2064,7 @@ mod testes {
     fn a1_reserva_exclusiva_finalizacao_impede_dupla_execucao() {
         let dir = PastaTemp::nova("a1-res");
         let mut fila = FilaCarga::nova();
-        let aut = set_bancadas(&["b1"]);
+        let aut = set_workspaces(&["b1"]);
         let arq = sync_arq_de_bytes("u-a1", "itens/p/ok.txt", b"conteudo", false);
         fila.enfileirar_p0(&dir.0, "b1", "Trab", &arq).unwrap();
 
@@ -2136,7 +2138,7 @@ mod testes {
     }
 
     #[test]
-    fn gc_staging_remove_versoes_obsoletas_e_orfaos_da_bancada() {
+    fn gc_staging_remove_versoes_obsoletas_e_orfaos_do_workspace() {
         let dir = PastaTemp::nova("gc-staging");
         let a_v1 = sync_arq_de_bytes("uuid-gc-1", "itens/p/a.txt", b"versao 1", false);
         let a_v2 = sync_arq_de_bytes("uuid-gc-1", "itens/p/a.txt", b"versao 2 nova", false);
@@ -2195,7 +2197,7 @@ mod testes {
         ativos.insert(a_v2.arquivo_uuid.clone(), a_v2.sha256_total.clone());
         let mut concluidos = HashSet::new();
         concluidos.insert(b_orfao.arquivo_uuid.clone());
-        limpar_staging_orfao_bancada(&dir.0, "b1", &ativos, &concluidos, 24 * 3600);
+        limpar_staging_orfao_workspace(&dir.0, "b1", &ativos, &concluidos, 24 * 3600);
 
         assert!(p_v2.exists(), "staging ativo v2 deve ser preservado");
         assert!(!p_orfao.exists(), "staging órfão deveria ser coletado");
@@ -2208,15 +2210,15 @@ mod testes {
 
         let dir = PastaTemp::nova("perm-unix");
         let pasta_atelier = dir.0.join("atelier_home");
-        let pasta_bancada = dir.0.join("bancada");
+        let pasta_workspace = dir.0.join("bancada");
         fs::create_dir_all(&pasta_atelier).unwrap();
-        fs::create_dir_all(pasta_bancada.join("itens/p")).unwrap();
+        fs::create_dir_all(pasta_workspace.join("itens/p")).unwrap();
 
         let dev = DeviceLocal::para_teste("dev-perm", "linux");
         let conn = abrir_em_memoria_com_device(&dev).unwrap();
 
         // 1. Arquivo existente com modo restritivo 0o600 e executavel = false → permanece 0o600
-        let destino = pasta_bancada.join("itens/p/chave.pem");
+        let destino = pasta_workspace.join("itens/p/chave.pem");
         let base_bytes = b"versao base";
         fs::write(&destino, base_bytes).unwrap();
         fs::set_permissions(&destino, fs::Permissions::from_mode(0o600)).unwrap();
@@ -2256,7 +2258,7 @@ mod testes {
         .unwrap();
         finalizar_arquivo_staging(
             &pasta_atelier,
-            &pasta_bancada,
+            &pasta_workspace,
             &conn,
             "b1",
             &arq.arquivo_uuid,
@@ -2295,7 +2297,7 @@ mod testes {
         .unwrap();
         finalizar_arquivo_staging(
             &pasta_atelier,
-            &pasta_bancada,
+            &pasta_workspace,
             &conn,
             "b1",
             &arq2.arquivo_uuid,
@@ -2312,9 +2314,9 @@ mod testes {
 
         let dir = PastaTemp::nova("m1-raro-vencedor-depois");
         let pasta_atelier = dir.0.join("atelier_home");
-        let pasta_bancada = dir.0.join("bancada");
+        let pasta_workspace = dir.0.join("bancada");
         fs::create_dir_all(&pasta_atelier).unwrap();
-        fs::create_dir_all(pasta_bancada.join("itens/p")).unwrap();
+        fs::create_dir_all(pasta_workspace.join("itens/p")).unwrap();
 
         let dev = DeviceLocal::para_teste("dev-win", "windows");
         let conn = abrir_em_memoria_com_device(&dev).unwrap();
@@ -2334,7 +2336,7 @@ mod testes {
             v_dados,
             false,
         );
-        fs::write(pasta_bancada.join("itens/p/nota.md"), p_dados).unwrap();
+        fs::write(pasta_workspace.join("itens/p/nota.md"), p_dados).unwrap();
 
         conn.execute(
             "INSERT INTO sync_arquivos \
@@ -2376,7 +2378,7 @@ mod testes {
         let sup = MapaSupressaoEco::novo(Duration::from_secs(10));
         let fin = finalizar_arquivo_staging_com_modo_e_supressao(
             &pasta_atelier,
-            &pasta_bancada,
+            &pasta_workspace,
             &conn,
             "b-m1",
             &v_arq.arquivo_uuid,
@@ -2394,16 +2396,16 @@ mod testes {
 
         // 3. Ambos os arquivos existem intactos no disco sem sobrescrever o perdedor!
         assert_eq!(
-            fs::read(pasta_bancada.join("itens/p/Nota.md")).unwrap(),
+            fs::read(pasta_workspace.join("itens/p/Nota.md")).unwrap(),
             v_dados
         );
         assert_eq!(
-            fs::read(pasta_bancada.join("itens/p/nota.bbbbbbbb.md")).unwrap(),
+            fs::read(pasta_workspace.join("itens/p/nota.bbbbbbbb.md")).unwrap(),
             p_dados
         );
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         assert!(
-            !pasta_bancada.join("itens/p/nota.md").exists(),
+            !pasta_workspace.join("itens/p/nota.md").exists(),
             "caminho antigo do perdedor deve ter sido movido para nota.bbbbbbbb.md"
         );
 
@@ -2427,7 +2429,7 @@ mod testes {
     }
 
     #[test]
-    fn fila_carga_cancelar_bancada_remove_apenas_alvo() {
+    fn fila_carga_cancelar_workspace_remove_apenas_alvo() {
         let tmp = PastaTemp::nova("fila-cancelar-bancada");
         let mut fila = FilaCarga::nova();
         let a1 = sync_arq_de_bytes("uuid-a1", "itens/p/a1.md", b"conteudo a1", false);
@@ -2443,11 +2445,11 @@ mod testes {
         fila.registrar_upload("banc-A", "A", "uuid-a1", "itens/p/a1.md", 11, 11);
         fila.registrar_upload("banc-B", "B", "uuid-b1", "itens/p/b1.md", 11, 11);
 
-        let removidas = fila.cancelar_bancada("banc-A");
+        let removidas = fila.cancelar_workspace("banc-A");
         assert_eq!(removidas, 1);
         assert!(!fila.contem("banc-A", "uuid-a1"));
         assert!(fila.contem("banc-B", "uuid-b1"));
         let snap = fila.snapshot_ui();
-        assert!(snap.transferencias_ativas.iter().all(|t| t.bancada_id != "banc-A"));
+        assert!(snap.transferencias_ativas.iter().all(|t| t.workspace_id != "banc-A"));
     }
 }

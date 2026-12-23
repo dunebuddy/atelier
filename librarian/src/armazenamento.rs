@@ -21,6 +21,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use atelier_core::rede::contratos_v1::{
+    ESCOPO_PREFIXO_CANAL_WIRE, ESCOPO_PREFIXO_COFRE_WIRE, ESCOPO_PREFIXO_WORKSPACE_WIRE,
+};
 use atelier_core::rede::cripto::{TAMANHO_CABECALHO, desserializar_cabecalho};
 use atelier_core::rede::log_dispositivos::{EstadoConfianca, EventoLogDispositivos, reconstruir_estado};
 use atelier_core::rede::semente::verificar_assinatura_ed25519;
@@ -243,12 +246,12 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `catalogo_dono`, `preferencias`, `rede` (só envelopes), `bancada:<id>`, `cofre:<id>`, `canal:<id>`.
+/// `catalogo_dono`, `preferencias`, `rede` (só envelopes), `bancada:<id>` (prefixo de fio v1 congelado: identifica um Workspace), `cofre:<id>`, `canal:<id>`.
 pub fn validar_escopo_id(escopo: &str, permite_rede: bool) -> ResRede<()> {
     let ok = match escopo {
         "catalogo_dono" | "preferencias" => true,
         "rede" => permite_rede,
-        outro => ["bancada:", "cofre:", "canal:"].iter().any(|p| {
+        outro => [ESCOPO_PREFIXO_WORKSPACE_WIRE, ESCOPO_PREFIXO_COFRE_WIRE, ESCOPO_PREFIXO_CANAL_WIRE].iter().any(|p| {
             outro.strip_prefix(p).is_some_and(|resto| {
                 !resto.is_empty()
                     && resto.len() <= 128
@@ -908,7 +911,7 @@ impl ArmazenoDono {
                 "cabeçalho externo diverge do cabeçalho autenticado do envelope".into(),
             ));
         }
-        if c.escopo_id.starts_with("cofre:") && c.compressao != Compressao::Nenhuma {
+        if c.escopo_id.starts_with(ESCOPO_PREFIXO_COFRE_WIRE) && c.compressao != Compressao::Nenhuma {
             return Err(ErroRede::Cripto("objetos do cofre nunca são comprimidos".into()));
         }
         // Remetente e autor (`device_pub`): ambos precisam ser `Par` ativos (não revogados/suspensos) no log.

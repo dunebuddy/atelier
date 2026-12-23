@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { AppWindow, Bot, ChevronDown, FolderOpen, FolderTree, MessageSquare, SquareTerminal } from "lucide-react";
 import { agentePadrao, nomeDo } from "./conversa/agentes";
-import { abrirConversaDoWorkspace } from "./conversa/Conversa";
+import { abrirConversaDaBancada } from "./conversa/Conversa";
 import { Popover, usePopover } from "./Popover";
 import { api, BASE } from "../api";
 import { abrir, avisar, falhou, Rota } from "../ui";
@@ -18,34 +18,34 @@ interface Programa {
 const TerminalXterm = lazy(() => import("./TerminalXterm").then((m) => ({ default: m.TerminalXterm })));
 
 let proximaSessao = Date.now() % 1_000_000;
-/** sessões abertas nesta execução do app; as outras voltaram do workspace guardado e estão paradas */
+/** sessões abertas nesta execução do app; as outras voltaram da bancada guardada e estão paradas */
 const vivas = new Set<number>();
 
-/** Pasta do workspace ativo (a do item, ou a raiz da bancada): onde nasce o terminal que não disse onde. */
-let pastaDoWorkspace: () => Promise<string | undefined> = async () => undefined;
-export function definirPastaDoWorkspace(f: () => Promise<string | undefined>) {
-  pastaDoWorkspace = f;
+/** Pasta da bancada ativa (a do item, ou a raiz do workspace): onde nasce o terminal que não disse onde. */
+let pastaDaBancada: () => Promise<string | undefined> = async () => undefined;
+export function definirPastaDaBancada(f: () => Promise<string | undefined>) {
+  pastaDaBancada = f;
 }
 
-/** De quem é a pasta do workspace (para o menu dizer) e o item da janela em foco, quando não é o do workspace. */
-export interface InfoWorkspace {
-  /** "bancada MDB" ou "#d475363 Calculadora" */
+/** De quem é a pasta da bancada (para o menu dizer) e o item da janela em foco, quando não é a da bancada. */
+export interface InfoBancada {
+  /** "workspace MDB" ou "#d475363 Calculadora" */
   nome: string;
-  /** o item aberto na janela em foco, se for outro que não o do workspace: oferece a pasta dele */
+  /** o item aberto na janela em foco, se for outro que não a da bancada: oferece a pasta dele */
   outroItem?: { id: number; codigo?: string; titulo: string } | null;
-  /** o documento do workspace (null = workspace da bancada): a conversa nova nasce nele */
+  /** o documento da bancada (null = bancada do workspace): a conversa nova nasce nela */
   item?: number | null;
 }
-let infoWorkspace: () => InfoWorkspace = () => ({ nome: "workspace" });
-export function definirInfoWorkspace(f: () => InfoWorkspace) {
-  infoWorkspace = f;
+let infoBancada: () => InfoBancada = () => ({ nome: "bancada" });
+export function definirInfoBancada(f: () => InfoBancada) {
+  infoBancada = f;
 }
 
-/** Pasta do workspace ativo nas mãos de `f` (avisa se não tem). */
+/** Pasta da bancada ativa nas mãos de `f` (avisa se não tem). */
 async function naPasta(f: (pasta: string) => void) {
-  const p = await pastaDoWorkspace().catch(() => undefined);
+  const p = await pastaDaBancada().catch(() => undefined);
   if (p) f(p);
-  else avisar("Este workspace não tem pasta.");
+  else avisar("Esta bancada não tem pasta.");
 }
 
 /** Pasta de um item (criada na hora, se ainda não tem) nas mãos de `f`. */
@@ -82,9 +82,9 @@ export async function abrirTerminal(cwd?: string, programa?: string, titulo?: st
   abrir(await rotaTerminal(cwd, programa, titulo, shell, mcp, login), true);
 }
 
-/** A rota de um terminal novo (sessão nova); sem `cwd`, a pasta do workspace à vista. */
+/** A rota de um terminal novo (sessão nova); sem `cwd`, a pasta da bancada à vista. */
 export async function rotaTerminal(cwd?: string, programa?: string, titulo?: string, shell?: string, mcp?: string, login?: boolean): Promise<Rota> {
-  cwd ??= await pastaDoWorkspace().catch(() => undefined);
+  cwd ??= await pastaDaBancada().catch(() => undefined);
   const sessao = proximaSessao++;
   vivas.add(sessao);
   return { v: "terminal", sessao, cwd, programa, shell, mcp, login, titulo: titulo ?? nomePasta(cwd) ?? "terminal" };
@@ -100,15 +100,15 @@ export function BotaoTerminal() {
     fetch(`${BASE}/terminal/programas`).then((r) => r.json()).then(setD).catch(() => {});
     fetch(`${BASE}/apps`).then((r) => r.json()).then(setApps).catch(() => {});
   }, [pop.ancora]);
-  const info = pop.ancora ? infoWorkspace() : { nome: "" };
+  const info = pop.ancora ? infoBancada() : { nome: "" };
   return (
     <span className="botao-terminal">
       <button className="btn-icone" title="Novo terminal (Ctrl+`)" onClick={() => abrirTerminal()}><SquareTerminal size={15} /></button>
-      <button className="btn-icone seta" title="Outro terminal, um agente ou a pasta do workspace" onClick={pop.abrir}><ChevronDown size={12} /></button>
+      <button className="btn-icone seta" title="Outro terminal, um agente ou a pasta da bancada" onClick={pop.abrir}><ChevronDown size={12} /></button>
       {pop.ancora && (
         <Popover ancora={pop.ancora} aoFechar={pop.fechar} largura={250}>
-          <button className="menu-item" title={`Abre a conversa deste workspace (ou inicia uma com o ${nomeDo(agentePadrao())}, o agente padrão em Configurações → Conversa)`}
-            onClick={() => { pop.fechar(); abrirConversaDoWorkspace(infoWorkspace().item ?? null, agentePadrao()); }}>
+          <button className="menu-item" title={`Abre a conversa desta bancada (ou inicia uma com o ${nomeDo(agentePadrao())}, o agente padrão em Configurações → Conversa)`}
+            onClick={() => { pop.fechar(); abrirConversaDaBancada(infoBancada().item ?? null, agentePadrao()); }}>
             <MessageSquare size={14} /> Chat
           </button>
           <div className="menu-rotulo">Terminal</div>
@@ -117,8 +117,8 @@ export function BotaoTerminal() {
               <SquareTerminal size={14} /> {s.nome}
             </button>
           ))}
-          <div className="menu-rotulo menu-rotulo-nome" title="O terminal e o explorador abrem na pasta do workspace em que você está">
-            Pasta do workspace: {info.nome}
+          <div className="menu-rotulo menu-rotulo-nome" title="O terminal e o explorador abrem na pasta da bancada em que você está">
+            Pasta da bancada: {info.nome}
           </div>
           <button className="menu-item" onClick={() => { pop.fechar(); naPasta((p) => abrir({ v: "pastas", raiz: p }, true)); }}>
             <FolderTree size={14} /> Explorador em árvore
@@ -126,7 +126,7 @@ export function BotaoTerminal() {
           <button className="menu-item" onClick={() => { pop.fechar(); naPasta((p) => api.abrirPasta(p).catch(falhou)); }}>
             <FolderOpen size={14} /> No explorador do sistema
           </button>
-          {apps.length > 0 && <div className="menu-rotulo" title="Agentes com janela própria: abrem fora do atelier, na pasta do workspace">Abrir com</div>}
+          {apps.length > 0 && <div className="menu-rotulo" title="Agentes com janela própria: abrem fora do atelier, na pasta da bancada">Abrir com</div>}
           {apps.map((a) => (
             <button key={a.id} className="menu-item" title={a.pasta ? undefined : "Este app não abre direto numa pasta: o caminho vai copiado"}
               onClick={() => { pop.fechar(); naPasta((p) => abrirNoApp(a, p)); }}>
@@ -135,7 +135,7 @@ export function BotaoTerminal() {
           ))}
           {info.outroItem && (
             <>
-              <div className="menu-rotulo menu-rotulo-nome" title="O documento aberto na janela em foco não é o deste workspace">
+              <div className="menu-rotulo menu-rotulo-nome" title="O documento aberto na janela em foco não é a desta bancada">
                 Pasta deste item: {info.outroItem.codigo ? `#${info.outroItem.codigo} ` : ""}{info.outroItem.titulo}
               </div>
               <button className="menu-item" onClick={() => { pop.fechar(); naPastaDoItem(info.outroItem!.id, (p) => abrirTerminal(p)); }}>
@@ -220,7 +220,7 @@ export function EscolherAgente() {
         e.preventDefault();
         abrirTerminal();
       }
-      // Ctrl+Shift+E: o explorador em árvore da pasta do workspace
+      // Ctrl+Shift+E: o explorador em árvore da pasta da bancada
       if (bate("explorador", e)) {
         e.preventDefault();
         naPasta((p) => abrir({ v: "pastas", raiz: p }, true));

@@ -113,7 +113,7 @@ function ehCampoTextoAceito(el: Element): el is CampoTexto {
   return false;
 }
 
-/** O elemento ainda está conectado, visível (não escondido por aba/workspace) e dentro da área visível da janela? */
+/** O elemento ainda está conectado, visível (não escondido por aba/bancada) e dentro da área visível da janela? */
 export function elementoAVista(el: HTMLElement | null): boolean {
   if (!el || !el.isConnected) return false;
   if (el.closest("[hidden], .guardada, .dormindo")) return false;

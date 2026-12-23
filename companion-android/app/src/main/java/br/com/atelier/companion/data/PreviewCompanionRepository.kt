@@ -14,7 +14,7 @@ class PreviewCompanionRepository(
     imagem: List<Byte>? = null,
     private val agora: () -> Long = { System.currentTimeMillis() / 1000 },
 ) : CompanionRepository {
-    private val workspace = WorkspaceDemo(imagem)
+    private val pastaTrabalho = PastaTrabalhoDemo(imagem)
     override val tema = MutableStateFlow(temaInicial)
     override val temaDesktop = MutableStateFlow(temaDesktopInicial)
     override val conexao = MutableStateFlow<EstadoConexao?>(null)
@@ -22,7 +22,7 @@ class PreviewCompanionRepository(
     override val eventos = MutableStateFlow(Cenario.eventos)
     override val emResposta = MutableStateFlow<String?>(null)
     override val fila = MutableStateFlow<List<ItemFila>>(emptyList())
-    override val alterados = MutableStateFlow(workspace.alterados)
+    override val alterados = MutableStateFlow(pastaTrabalho.alterados)
     override val transferencia = MutableStateFlow<TransferenciaP0?>(null)
     override val plano = MutableStateFlow(Cenario.plano)
     override val tarefas = MutableStateFlow(Cenario.tarefas)
@@ -183,12 +183,12 @@ class PreviewCompanionRepository(
             adicionar(conversa, "Resposta interrompida.")
     }
 
-    override suspend fun listarPasta(caminho: String) = workspace.listar(caminho)
+    override suspend fun listarPasta(caminho: String) = pastaTrabalho.listar(caminho)
 
-    override suspend fun abrirArquivo(caminho: String) = workspace.abrir(caminho)
+    override suspend fun abrirArquivo(caminho: String) = pastaTrabalho.abrir(caminho)
 
     override suspend fun abrirDiff(caminho: String) =
-        workspace.diff.takeIf { it.caminho == caminho }
+        pastaTrabalho.diff.takeIf { it.caminho == caminho }
 
     private var carga = 0L
 

@@ -1,4 +1,4 @@
-//! Pasta de trabalho do item, dentro da bancada: `<bancada>/itens/a3f9c21-titulo-curto/`, com
+//! Pasta de trabalho do item, dentro do workspace: `<workspace>/itens/a3f9c21-titulo-curto/`, com
 //! `insumos/` (entra), `artefatos/` (sai), `rascunho/` e um `CLAUDE.md` que diz de que item se trata.
 //! O nome começa pelo código do item (7 hexadecimais, tamanho fixo), então não cresce com o tempo.
 
@@ -40,7 +40,7 @@ pub fn slug(titulo: &str) -> String {
 }
 
 /// Cria (ou reaproveita) a pasta do item e grava o caminho nele. Devolve o caminho.
-pub fn criar(conn: &Connection, bancada: &Path, nome_bancada: &str, id: i64, autor: &str) -> Res<String> {
+pub fn criar(conn: &Connection, workspace: &Path, nome_workspace: &str, id: i64, autor: &str) -> Res<String> {
     let item = db::ler_item(conn, id)?;
     if let Some(p) = item.pasta.as_deref().filter(|p| Path::new(p).is_dir()) {
         return Ok(p.to_string());
@@ -48,7 +48,7 @@ pub fn criar(conn: &Connection, bancada: &Path, nome_bancada: &str, id: i64, aut
     let cod = &item.codigo;
     let s = slug(&item.titulo);
     let nome = if s.is_empty() { cod.clone() } else { format!("{cod}-{s}") };
-    let dir = bancada.join("itens").join(nome);
+    let dir = workspace.join("itens").join(nome);
     for sub in ["insumos", "artefatos", "rascunho"] {
         std::fs::create_dir_all(dir.join(sub)).map_err(|e| Erro::Invalido(format!("não criei {dir:?}: {e}")))?;
     }
@@ -62,7 +62,7 @@ pub fn criar(conn: &Connection, bancada: &Path, nome_bancada: &str, id: i64, aut
         let texto = [
             format!("# #{cod} — {titulo}"),
             String::new(),
-            format!("Esta pasta é o documento **#{cod}** do atelier (tipo {tipo}, bancada {nome_bancada})."),
+            format!("Esta pasta é o documento **#{cod}** do atelier (tipo {tipo}, workspace {nome_workspace})."),
             "O registro vivo (status, propriedades, texto e linha do tempo) fica no atelier, não aqui.".into(),
             format!("Use o MCP `atelier` para ler e registrar o andamento: `ler_documento` com id \"{cod}\", `anotar`, `atualizar_documento`."),
             String::new(),

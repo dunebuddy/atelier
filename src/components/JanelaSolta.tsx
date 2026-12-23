@@ -1,6 +1,6 @@
 // Janela destacada: uma aba do atelier numa janela separada, para pôr do lado do que você está fazendo (o caso do
-// checklist durante uma sessão). Ela mostra só o conteúdo da aba (sem barra lateral, workspaces nem terminais) e não
-// grava nada do workspace da janela principal. A barra de título é a do atelier: devolver (a aba volta para a janela
+// checklist durante uma sessão). Ela mostra só o conteúdo da aba (sem barra lateral, bancadas nem terminais) e não
+// grava nada da bancada da janela principal. A barra de título é a do atelier: devolver (a aba volta para a janela
 // de onde saiu), "sempre por cima", minimizar, maximizar e fechar.
 // No app, é uma janela do Tauri (`abrir_janela_solta`); no navegador de teste, uma janela do navegador.
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -15,7 +15,7 @@ import { DialogoConfirmar } from "./DialogoConfirmar";
 import { DitadoGlobal } from "./Ditado";
 import { JanelaSegredo, PedidoDoAgente } from "./Cofre";
 import type { PedidoTela } from "./Comando";
-import { BANCADA_DA_JANELA, bancadaNaQuery } from "../janela";
+import { WORKSPACE_DA_JANELA, workspaceNaQuery } from "../janela";
 
 const params = new URLSearchParams(location.search);
 
@@ -30,7 +30,7 @@ const TAMANHO = "janela-solta.tamanho";
 /** o rótulo da janela de onde a aba saiu (o "devolver" manda para ela) */
 const ORIGEM = params.get("origem");
 
-/** De onde a aba saiu, na janela de origem: workspace, painel (0 = esquerda, 1 = direita) e a aba que vinha depois. */
+/** De onde a aba saiu, na janela de origem: bancada, painel (0 = esquerda, 1 = direita) e a aba que vinha depois. */
 export type Lugar = { ws?: string; mi: number; antes?: string };
 const LUGAR: Lugar | null = (() => {
   const s = params.get("de");
@@ -38,7 +38,7 @@ const LUGAR: Lugar | null = (() => {
   try { return JSON.parse(s) as Lugar; } catch { return null; }
 })();
 
-/** Manda a aba de volta para a janela do atelier de onde saiu (mesmo workspace e mesmo painel). Devolve se foi. */
+/** Manda a aba de volta para a janela do atelier de onde saiu (mesma bancada e mesmo painel). Devolve se foi. */
 export async function devolverAba(rota: Rota): Promise<boolean> {
   const detalhe = { rota, de: LUGAR };
   if (await janelaTauri()) {
@@ -71,7 +71,7 @@ export async function destacarEmJanela(rota: Rota, titulo: string, onde?: { x: n
       const origem = (await janelaTauri())?.label ?? "main";
       await invoke("abrir_janela_solta", {
         origem, de: de ? encodeURIComponent(JSON.stringify(de)) : null,
-        rota: encodeURIComponent(JSON.stringify(rota)), titulo, bancada: BANCADA_DA_JANELA, largura: t.largura, altura: t.altura,
+        rota: encodeURIComponent(JSON.stringify(rota)), titulo, workspace: WORKSPACE_DA_JANELA, largura: t.largura, altura: t.altura,
         x: onde ? Math.max(0, onde.x - 40) : null, y: onde ? Math.max(0, onde.y - 15) : null,
       });
       return true;
@@ -81,7 +81,7 @@ export async function destacarEmJanela(rota: Rota, titulo: string, onde?: { x: n
     }
   }
   const q = new URLSearchParams({ solta: JSON.stringify(rota) });
-  if (BANCADA_DA_JANELA) q.set("bancada", BANCADA_DA_JANELA);
+  if (WORKSPACE_DA_JANELA) q.set("workspace", WORKSPACE_DA_JANELA);
   if (de) q.set("de", JSON.stringify(de));
   const pos = onde ? `,left=${Math.round(onde.x - 40)},top=${Math.round(onde.y - 15)}` : "";
   return !!window.open(`${location.pathname}?${q}`, "_blank", `popup,width=${t.largura},height=${t.altura}${pos}`);
@@ -124,7 +124,7 @@ export function JanelaSolta({ rota }: { rota: Rota }) {
     let parar = false;
     let espera = 0;
     const ligar = () => {
-      ws = new WebSocket(BASE.replace(/^http/, "ws") + "/tela/eventos" + (bancadaNaQuery() ? `?${bancadaNaQuery()}` : ""));
+      ws = new WebSocket(BASE.replace(/^http/, "ws") + "/tela/eventos" + (workspaceNaQuery() ? `?${workspaceNaQuery()}` : ""));
       ws.onmessage = (m) => {
         try {
           const d = JSON.parse(String(m.data)) as PedidoTela;

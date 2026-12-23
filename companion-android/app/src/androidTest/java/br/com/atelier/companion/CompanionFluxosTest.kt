@@ -61,7 +61,7 @@ class CompanionFluxosTest {
     @Test
     fun fluxo1_pareamentoEntraNaPreviaERenderizaTresAbas() {
         composeRule.onNodeWithTag("tela_pareamento").assertIsDisplayed()
-        composeRule.onNodeWithText("Sua bancada, de perto.").assertIsDisplayed()
+        composeRule.onNodeWithText("Seu workspace, de perto.").assertIsDisplayed()
         capturarSeAtivado("01-pareamento.png")
 
         composeRule.onNodeWithTag("btn_previa_interativa").performScrollTo().performClick()

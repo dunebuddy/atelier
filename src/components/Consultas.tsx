@@ -1,4 +1,4 @@
-// Consultas: SQL só de leitura sobre a bancada (a tabela `documentos` tem uma coluna por propriedade). Salva-se à
+// Consultas: SQL só de leitura sobre o workspace (a tabela `documentos` tem uma coluna por propriedade). Salva-se à
 // parte das visões; com a coluna `codigo`, a consulta vira uma visão (que roda o SQL de novo a cada abertura).
 import { useEffect, useRef, useState } from "react";
 import { Play, Save, Table2, Trash2 } from "lucide-react";

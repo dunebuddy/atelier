@@ -31,11 +31,11 @@ import {
 } from "lucide-react";
 import {
   api,
-  type Bancada,
-  type BancadaRedeUi,
-  type ConflitoBancadaUi,
+  type Workspace,
+  type WorkspaceRedeUi,
+  type ConflitoWorkspaceUi,
   type DispositivoRedeUi,
-  type EscolhaConflitoBancada,
+  type EscolhaConflitoWorkspace,
   type EstadoDispositivo,
   type EstadoRedeUi,
   type EventoRedeTela,
@@ -148,12 +148,12 @@ const OPCOES_PAPEL_PAREAMENTO: { id: PapelDispositivo; nome: string; descricao: 
   {
     id: "par",
     nome: "Par completo",
-    descricao: "Sincroniza bancadas e cofre, pode administrar dispositivos",
+    descricao: "Sincroniza workspaces e cofre, pode administrar dispositivos",
   },
   {
     id: "companion",
     nome: "Companion",
-    descricao: "Acesso restrito às bancadas selecionadas, sem cofre",
+    descricao: "Acesso restrito aos workspaces selecionados, sem cofre",
   },
   {
     id: "librarian",
@@ -163,21 +163,21 @@ const OPCOES_PAPEL_PAREAMENTO: { id: PapelDispositivo; nome: string; descricao: 
 ];
 
 const TOOLTIP_INVISIVEL =
-  "Para o Warp, é como se esta máquina não tivesse esta bancada — outros PCs continuam sincronizando entre si normalmente.";
+  "Para o Warp, é como se esta máquina não tivesse este workspace — outros PCs continuam sincronizando entre si normalmente.";
 
-function notificarBancadasMudaram() {
-  window.dispatchEvent(new Event("atelier:bancadas"));
+function notificarWorkspacesMudaram() {
+  window.dispatchEvent(new Event("atelier:workspaces"));
   window.dispatchEvent(new Event("atelier:dados"));
 }
 
 export function SecaoRede({
   recuperacaoPendente,
   setRecuperacaoPendente,
-  aoIrBancadas,
+  aoIrWorkspaces,
 }: {
   recuperacaoPendente?: ResultadoCriarRede | null;
   setRecuperacaoPendente?: (r: ResultadoCriarRede | null) => void;
-  aoIrBancadas?: () => void;
+  aoIrWorkspaces?: () => void;
 }) {
   const snapInicial = obterSnapshotEstadoRede();
   const [carregando, setCarregando] = useState(!snapInicial.carregado);
@@ -185,7 +185,7 @@ export function SecaoRede({
   const [erroCarregar, setErroCarregar] = useState<string | null>(null);
   const [estado, setEstado] = useState<EstadoRedeUi | null>(snapInicial.estado);
   const [interfaces, setInterfaces] = useState<InterfaceRedeUi[]>([]);
-  const [bancadasLocais, setBancadasLocais] = useState<Bancada[]>([]);
+  const [workspacesLocais, setWorkspacesLocais] = useState<Workspace[]>([]);
 
   // Chave de Recuperação (elevada em App.tsx em RAM; fallback local apenas se usado isoladamente)
   const [chaveLocal, setChaveLocal] = useState<ResultadoCriarRede | null>(null);
@@ -200,9 +200,9 @@ export function SecaoRede({
   const [portaCriar, setPortaCriar] = useState("7478");
   const [ifacesCriar, setIfacesCriar] = useState<string[]>([]);
   const [ifacesCriarTocadas, setIfacesCriarTocadas] = useState(false);
-  const [bancadasIniciaisCriar, setBancadasIniciaisCriar] = useState<string[]>([]);
+  const [workspacesIniciaisCriar, setWorkspacesIniciaisCriar] = useState<string[]>([]);
   const [criando, setCriando] = useState(false);
-  const [ocupadoBancadaId, setOcupadoBancadaId] = useState<string | null>(null);
+  const [ocupadoWorkspaceId, setOcupadoWorkspaceId] = useState<string | null>(null);
 
   // Fluxo Entrar no Warp
   const [modoEntrar, setModoEntrar] = useState<"qr" | "pake">("qr");
@@ -218,11 +218,11 @@ export function SecaoRede({
   // Abertura de pareamento (escolha explícita de papel + segredos só da sessão local de abertura)
   const [configurandoPareamento, setConfigurandoPareamento] = useState(false);
   const [papelPareamento, setPapelPareamento] = useState<PapelDispositivo>("par");
-  const [bancadasAutorizadas, setBancadasAutorizadas] = useState<string[]>([]);
-  // Editor inline das bancadas de um Companion já pareado (um card aberto por vez).
-  const [editandoBancadasId, setEditandoBancadasId] = useState<string | null>(null);
-  const [bancadasEdicao, setBancadasEdicao] = useState<string[]>([]);
-  const [salvandoBancadasId, setSalvandoBancadasId] = useState<string | null>(null);
+  const [workspacesAutorizadas, setWorkspacesAutorizadas] = useState<string[]>([]);
+  // Editor inline dos workspaces de um Companion já pareado (um card aberto por vez).
+  const [editandoWorkspacesId, setEditandoWorkspacesId] = useState<string | null>(null);
+  const [workspacesEdicao, setWorkspacesEdicao] = useState<string[]>([]);
+  const [salvandoWorkspacesId, setSalvandoWorkspacesId] = useState<string | null>(null);
   const [salvandoLeituraId, setSalvandoLeituraId] = useState<string | null>(null);
   const [pareamentoSessao, setPareamentoSessao] = useState<ResultadoIniciarPareamento | null>(null);
   const [aprovacaoLocal, setAprovacaoLocal] = useState<PendenteAprovacaoUi | null>(null);
@@ -239,7 +239,7 @@ export function SecaoRede({
   const [alternandoEstado, setAlternandoEstado] = useState(false);
   const [salvandoToggle, setSalvandoToggle] = useState<string | null>(null);
 
-  // Conflitos de bancada, revogação, reautorização (> 180d) e arbitragem de fork
+  // Conflitos de workspace, revogação, reautorização (> 180d) e arbitragem de fork
   const [resolvendoConflito, setResolvendoConflito] = useState<string | null>(null);
   const [revogandoId, setRevogandoId] = useState<string | null>(null);
   const [posRevogacao, setPosRevogacao] = useState<{ nome: string; resultado: ResultadoRevogarDispositivo } | null>(null);
@@ -322,8 +322,8 @@ export function SecaoRede({
     });
     carregar(false, { forcar: false, recarregarInterfaces: true });
     api
-      .bancadas()
-      .then((b) => setBancadasLocais(b.bancadas))
+      .workspaces()
+      .then((b) => setWorkspacesLocais(b.workspaces))
       .catch(() => {});
     return desassinar;
   }, [aplicarEstado, carregar]);
@@ -490,23 +490,23 @@ export function SecaoRede({
     });
   }, [estado]);
 
-  // Bancadas que podem ser liberadas a um celular: só as da Rede Pessoal, com o `bancada_id` (UUID)
+  // Workspaces que podem ser liberados a um celular: só os da Rede Pessoal, com o `bancada_id` (UUID)
   // canônico. As ainda locais (`local:<caminho>`) não têm chave na rede e não entram aqui.
-  const bancadasParaCompanion = useMemo(() => {
+  const workspacesParaCompanion = useMemo(() => {
     if (!estado) return [];
     return estado.bancadas_rede
       .filter((b) => b.na_rede && !b.bancada_id.startsWith("local:"))
       .map((b) => ({ id: b.bancada_id, nome: b.nome }));
   }, [estado]);
 
-  const rotuloBancadaCompanion = useCallback(
+  const rotuloWorkspaceCompanion = useCallback(
     (id: string) => {
-      const achada = bancadasParaCompanion.find((b) => b.id === id);
-      if (!achada) return `bancada desconhecida (${id.slice(0, 8)})`;
-      const homonimas = bancadasParaCompanion.filter((b) => b.nome === achada.nome).length > 1;
+      const achada = workspacesParaCompanion.find((b) => b.id === id);
+      if (!achada) return `workspace desconhecido (${id.slice(0, 8)})`;
+      const homonimas = workspacesParaCompanion.filter((b) => b.nome === achada.nome).length > 1;
       return homonimas ? `${achada.nome} (${id.slice(0, 8)})` : achada.nome;
     },
-    [bancadasParaCompanion],
+    [workspacesParaCompanion],
   );
 
   const transporteMudou = useMemo(() => {
@@ -555,13 +555,13 @@ export function SecaoRede({
         nick: nickLimpo,
         porta,
         interfaces: ifacesCriar,
-        bancadas_iniciais: bancadasIniciaisCriar,
+        bancadas_iniciais: workspacesIniciaisCriar,
       });
       setChaveRecuperacao(res);
       setGuardouChave(false);
       setCopiouChave(false);
       setNick("");
-      setBancadasIniciaisCriar([]);
+      setWorkspacesIniciaisCriar([]);
       avisar(`Warp @${res.nick}#${res.tag} criado.`);
       await carregar(true, { forcar: true });
     } catch (err) {
@@ -660,7 +660,7 @@ export function SecaoRede({
     try {
       const dados = await api.redePareamentoIniciar({
         papel_autorizado: papelPareamento,
-        bancadas_autorizadas: papelPareamento === "companion" ? bancadasAutorizadas : [],
+        bancadas_autorizadas: papelPareamento === "companion" ? workspacesAutorizadas : [],
       });
       setPareamentoSessao(dados);
       setConfigurandoPareamento(false);
@@ -759,16 +759,16 @@ export function SecaoRede({
     }
   };
 
-  const resolverConflito = async (c: ConflitoBancadaUi, escolha: EscolhaConflitoBancada) => {
+  const resolverConflito = async (c: ConflitoWorkspaceUi, escolha: EscolhaConflitoWorkspace) => {
     if (escolha === "arquivar_local") {
       const avisoCofre = c.tem_cofre
-        ? "\n\nATENÇÃO: esta bancada local possui um cofre (cofre.db) vinculado ao caminho local. É recomendável fechá-la e verificar seus segredos antes de arquivar."
+        ? "\n\nATENÇÃO: este workspace local possui um cofre (cofre.db) vinculado ao caminho local. É recomendável fechá-lo e verificar seus segredos antes de arquivar."
         : "";
       const ok = await confirmar(
-        `Arquivar a bancada local “${c.nome_local}” (${c.caminho_local}) e usar a bancada “${c.nome_rede}” da rede no lugar dela?${avisoCofre}`,
+        `Arquivar o workspace local “${c.nome_local}” (${c.caminho_local}) e usar o workspace “${c.nome_rede}” da rede no lugar dele?${avisoCofre}`,
         {
-          titulo: "Arquivar bancada local",
-          confirmar: "Arquivar e usar a da rede",
+          titulo: "Arquivar workspace local",
+          confirmar: "Arquivar e usar o da rede",
           cancelar: "Cancelar",
           perigo: true,
         },
@@ -778,18 +778,18 @@ export function SecaoRede({
 
     setResolvendoConflito(c.bancada_id);
     try {
-      const res = await api.redeResolverConflitoBancada({
+      const res = await api.redeResolverConflitoWorkspace({
         bancada_id: c.bancada_id,
         nome_rede: c.nome_rede,
         escolha,
       });
       if (escolha === "pasta_separada") {
-        avisar(`Bancada da rede criada como “${res.nome_bancada}” em pasta separada.`);
+        avisar(`Workspace da rede criado como “${res.nome_bancada}” em pasta separada.`);
       } else {
         avisar(
           res.caminho_arquivado
-            ? `Bancada local arquivada em ${res.caminho_arquivado}. A bancada “${res.nome_bancada}” agora usa a da rede.`
-            : `Bancada “${res.nome_bancada}” vinculada à rede.`,
+            ? `Workspace local arquivado em ${res.caminho_arquivado}. O workspace “${res.nome_bancada}” agora usa o da rede.`
+            : `Workspace “${res.nome_bancada}” vinculado à rede.`,
         );
       }
       await carregar(true, { forcar: true });
@@ -868,26 +868,26 @@ export function SecaoRede({
     }
   };
 
-  const abrirEditorBancadas = (d: DispositivoRedeUi) => {
-    if (editandoBancadasId === d.device_id) {
-      setEditandoBancadasId(null);
+  const abrirEditorWorkspaces = (d: DispositivoRedeUi) => {
+    if (editandoWorkspacesId === d.device_id) {
+      setEditandoWorkspacesId(null);
       return;
     }
-    setBancadasEdicao(d.bancadas_autorizadas ?? []);
-    setEditandoBancadasId(d.device_id);
+    setWorkspacesEdicao(d.bancadas_autorizadas ?? []);
+    setEditandoWorkspacesId(d.device_id);
   };
 
-  const salvarBancadasCompanion = async (d: DispositivoRedeUi) => {
-    setSalvandoBancadasId(d.device_id);
+  const salvarWorkspacesCompanion = async (d: DispositivoRedeUi) => {
+    setSalvandoWorkspacesId(d.device_id);
     try {
-      await api.atualizarBancadasCompanion(d.device_id, bancadasEdicao);
-      avisar(`Bancadas do celular “${d.nome}” atualizadas.`);
-      setEditandoBancadasId(null);
+      await api.atualizarWorkspacesCompanion(d.device_id, workspacesEdicao);
+      avisar(`Workspaces do celular “${d.nome}” atualizados.`);
+      setEditandoWorkspacesId(null);
       await carregar(true, { forcar: true });
     } catch (err) {
       falhou(err);
     } finally {
-      setSalvandoBancadasId(null);
+      setSalvandoWorkspacesId(null);
     }
   };
 
@@ -909,54 +909,54 @@ export function SecaoRede({
     }
   };
 
-  const publicarBancadaResumo = async (b: BancadaRedeUi) => {
+  const publicarWorkspaceResumo = async (b: WorkspaceRedeUi) => {
     if (!b.caminho_local) return;
-    setOcupadoBancadaId(b.bancada_id);
+    setOcupadoWorkspaceId(b.bancada_id);
     try {
-      await api.redePublicarBancada(b.caminho_local);
+      await api.redePublicarWorkspace(b.caminho_local);
       await carregar(true, { forcar: true });
-      avisar(`Bancada “${b.nome}” publicada no Warp.`);
+      avisar(`Workspace “${b.nome}” publicado no Warp.`);
     } catch (err) {
       falhou(err);
     } finally {
-      setOcupadoBancadaId(null);
+      setOcupadoWorkspaceId(null);
     }
   };
 
-  const alterarSyncResumo = async (b: BancadaRedeUi, sincronizar: boolean) => {
-    setOcupadoBancadaId(b.bancada_id);
+  const alterarSyncResumo = async (b: WorkspaceRedeUi, sincronizar: boolean) => {
+    setOcupadoWorkspaceId(b.bancada_id);
     try {
-      const novo = await api.redeAlterarSincronizacaoBancada(b.bancada_id, sincronizar, false);
+      const novo = await api.redeAlterarSincronizacaoWorkspace(b.bancada_id, sincronizar, false);
       publicarEstadoRede(novo);
       aplicarEstado(novo);
-      notificarBancadasMudaram();
+      notificarWorkspacesMudaram();
       avisar(
         sincronizar
-          ? `Bancada “${b.nome}” sincronizando neste computador.`
+          ? `Workspace “${b.nome}” sincronizando neste computador.`
           : `Sincronização de “${b.nome}” pausada neste PC (arquivos locais mantidos).`,
       );
     } catch (err) {
       falhou(err);
     } finally {
-      setOcupadoBancadaId(null);
+      setOcupadoWorkspaceId(null);
     }
   };
 
-  const alterarVisibilidadeResumo = async (b: BancadaRedeUi, oculta: boolean) => {
-    setOcupadoBancadaId(b.bancada_id);
+  const alterarVisibilidadeResumo = async (b: WorkspaceRedeUi, oculta: boolean) => {
+    setOcupadoWorkspaceId(b.bancada_id);
     try {
-      const novo = await api.redeOcultarBancada(b.bancada_id, oculta);
+      const novo = await api.redeOcultarWorkspace(b.bancada_id, oculta);
       publicarEstadoRede(novo);
       aplicarEstado(novo);
       avisar(
         oculta
-          ? `Bancada “${b.nome}” marcada como invisível neste PC.`
-          : `Bancada “${b.nome}” voltou a ficar visível neste PC.`,
+          ? `Workspace “${b.nome}” marcado como invisível neste PC.`
+          : `Workspace “${b.nome}” voltou a ficar visível neste PC.`,
       );
     } catch (err) {
       falhou(err);
     } finally {
-      setOcupadoBancadaId(null);
+      setOcupadoWorkspaceId(null);
     }
   };
 
@@ -1019,37 +1019,37 @@ export function SecaoRede({
   const portaEntrarValida = validarPorta(portaEntrar) !== null;
   const portaCfgValida = validarPorta(portaCfg) !== null;
 
-  const bancadasRede = estado.bancadas_rede ?? [];
-  const bancadasLocaisCriar: { chave: string; nome: string; caminho: string | null }[] =
-    bancadasRede.some((b) => b.presente_local)
-      ? bancadasRede
+  const workspacesRede = estado.bancadas_rede ?? [];
+  const workspacesLocaisCriar: { chave: string; nome: string; caminho: string | null }[] =
+    workspacesRede.some((b) => b.presente_local)
+      ? workspacesRede
           .filter((b) => b.presente_local)
           .map((b) => ({
             chave: b.caminho_local ?? b.bancada_id,
             nome: b.nome,
             caminho: b.caminho_local,
           }))
-      : bancadasLocais.map((b) => ({
+      : workspacesLocais.map((b) => ({
           chave: b.caminho,
           nome: b.nome,
           caminho: b.caminho,
         }));
 
-  const qtdSincronizandoAqui = bancadasRede.filter((b) => b.na_rede && b.presente_local && b.sincronizando).length;
-  const qtdDisponiveisOutros = bancadasRede.filter((b) => b.na_rede && !b.presente_local).length;
-  const qtdLocaisFora = bancadasRede.filter((b) => !b.na_rede && b.presente_local).length;
+  const qtdSincronizandoAqui = workspacesRede.filter((b) => b.na_rede && b.presente_local && b.sincronizando).length;
+  const qtdDisponiveisOutros = workspacesRede.filter((b) => b.na_rede && !b.presente_local).length;
+  const qtdLocaisFora = workspacesRede.filter((b) => !b.na_rede && b.presente_local).length;
 
-  const bancadasLocaisResumo = bancadasRede.filter((b) => b.presente_local);
-  const bancadasOutrosPcsResumo = bancadasRede.filter((b) => !b.presente_local);
+  const workspacesLocaisResumo = workspacesRede.filter((b) => b.presente_local);
+  const workspacesOutrosPcsResumo = workspacesRede.filter((b) => !b.presente_local);
 
-  const renderLinhaBancadaResumo = (b: BancadaRedeUi) => {
-    const ocupado = ocupadoBancadaId === b.bancada_id;
+  const renderLinhaWorkspaceResumo = (b: WorkspaceRedeUi) => {
+    const ocupado = ocupadoWorkspaceId === b.bancada_id;
     return (
     <div key={b.bancada_id} className="rede-resumo-linha">
       <div className="rede-resumo-info">
         <div className="rede-resumo-topo">
           <strong>{b.nome}</strong>
-          {renderBadgeBancadaResumo(b)}
+          {renderBadgeWorkspaceResumo(b)}
         </div>
         {b.na_rede && (
           <span className="rede-sync-dispositivos">
@@ -1065,7 +1065,7 @@ export function SecaoRede({
             type="button"
             className="btn rede-btn-compacto"
             disabled={ocupado}
-            title="Volta a exibir esta bancada para o Warp neste computador."
+            title="Volta a exibir este workspace para o Warp neste computador."
             onClick={() => alterarVisibilidadeResumo(b, false)}
           >
             <Eye size={13} /> Tornar visível
@@ -1076,7 +1076,7 @@ export function SecaoRede({
               type="button"
               className="btn rede-btn-compacto"
               disabled={ocupado}
-              onClick={() => publicarBancadaResumo(b)}
+              onClick={() => publicarWorkspaceResumo(b)}
             >
               <CloudUpload size={13} /> Publicar no Warp
             </button>
@@ -1159,7 +1159,7 @@ export function SecaoRede({
     );
   };
 
-  const renderBadgeBancadaResumo = (b: BancadaRedeUi) => {
+  const renderBadgeWorkspaceResumo = (b: WorkspaceRedeUi) => {
     if (b.tem_conflito) return <span className="tag cor-yellow">Conflito pendente</span>;
     if (b.oculta_local) return <span className="tag cor-gray">Invisível neste PC</span>;
     if (b.na_rede && !b.presente_local) return <span className="tag cor-blue">Em outro PC</span>;
@@ -1383,15 +1383,15 @@ export function SecaoRede({
         </div>
       )}
 
-      {/* Alerta explícito de conflitos de bancadas pré-existentes (nunca merge cego) */}
+      {/* Alerta explícito de conflitos de workspaces pré-existentes (nunca merge cego) */}
       {estado.conflitos_bancada.length > 0 && (
         <div className="rede-alerta aviso" role="alert">
           <FolderGit2 size={18} />
           <div className="rede-alerta-corpo">
-            <strong>Conflito de bancadas pré-existentes</strong>
+            <strong>Conflito de workspaces pré-existentes</strong>
             <p>
-              Este computador já possui bancadas locais com o mesmo nome de bancadas da rede. O atelier nunca faz
-              mesclagem automática — escolha o destino de cada bancada abaixo:
+              Este computador já possui workspaces locais com o mesmo nome de workspaces da rede. O atelier nunca faz
+              mesclagem automática — escolha o destino de cada workspace abaixo:
             </p>
             {estado.conflitos_bancada.map((c) => {
               const ocupado = resolvendoConflito === c.bancada_id;
@@ -1418,7 +1418,7 @@ export function SecaoRede({
                       disabled={ocupado}
                       onClick={() => resolverConflito(c, "arquivar_local")}
                     >
-                      Arquivar bancada local e usar a da rede
+                      Arquivar workspace local e usar o da rede
                     </button>
                   </div>
                 </div>
@@ -1465,7 +1465,7 @@ export function SecaoRede({
                 </ul>
               </>
             ) : (
-              <p>Nenhum segredo local do cofre foi encontrado nas bancadas deste computador.</p>
+              <p>Nenhum segredo local do cofre foi encontrado nos workspaces deste computador.</p>
             )}
           </div>
         </div>
@@ -1660,36 +1660,36 @@ export function SecaoRede({
                   )}
                 </div>
 
-                {bancadasLocaisCriar.length > 0 && (
+                {workspacesLocaisCriar.length > 0 && (
                   <div className="rede-campo">
                     <div className="rede-optin-cab">
-                      <span>Bancadas para publicar na rede agora ({bancadasIniciaisCriar.length} de {bancadasLocaisCriar.length})</span>
+                      <span>Workspaces para publicar na rede agora ({workspacesIniciaisCriar.length} de {workspacesLocaisCriar.length})</span>
                       <div className="rede-optin-atalhos">
                         <button
                           type="button"
                           className="btn rede-btn-discreto"
                           disabled={!estado.chaveiro_ok || criando}
-                          onClick={() => setBancadasIniciaisCriar(bancadasLocaisCriar.map((b) => b.chave))}
+                          onClick={() => setWorkspacesIniciaisCriar(workspacesLocaisCriar.map((b) => b.chave))}
                         >
                           Marcar todas
                         </button>
                         <button
                           type="button"
                           className="btn rede-btn-discreto"
-                          disabled={!estado.chaveiro_ok || criando || bancadasIniciaisCriar.length === 0}
-                          onClick={() => setBancadasIniciaisCriar([])}
+                          disabled={!estado.chaveiro_ok || criando || workspacesIniciaisCriar.length === 0}
+                          onClick={() => setWorkspacesIniciaisCriar([])}
                         >
                           Nenhuma
                         </button>
                       </div>
                     </div>
                     <p className="dica" style={{ margin: "0 0 4px" }}>
-                      Por padrão, todas as bancadas ficam só neste PC (fora da rede). Marque apenas as que quiser
+                      Por padrão, todos os workspaces ficam só neste PC (fora da rede). Marque apenas os que quiser
                       publicar na rede agora.
                     </p>
                     <div className="rede-optin-lista">
-                      {bancadasLocaisCriar.map((b) => {
-                        const marcada = bancadasIniciaisCriar.includes(b.chave);
+                      {workspacesLocaisCriar.map((b) => {
+                        const marcada = workspacesIniciaisCriar.includes(b.chave);
                         return (
                           <label
                             key={b.chave}
@@ -1700,7 +1700,7 @@ export function SecaoRede({
                               checked={marcada}
                               disabled={!estado.chaveiro_ok || criando}
                               onChange={() =>
-                                alternarLista(b.chave, bancadasIniciaisCriar, setBancadasIniciaisCriar)
+                                alternarLista(b.chave, workspacesIniciaisCriar, setWorkspacesIniciaisCriar)
                               }
                             />
                             <div className="rede-optin-info">
@@ -1740,7 +1740,7 @@ export function SecaoRede({
                 <ShieldCheck size={16} />
                 <div className="rede-alerta-corpo">
                   <p>
-                    Ao entrar, nenhuma bancada será baixada automaticamente — depois escolha em <b>Bancadas</b>{" "}
+                    Ao entrar, nenhum workspace será baixado automaticamente — depois escolha em <b>Workspaces</b>{" "}
                     exatamente quais quer sincronizar neste computador.
                   </p>
                 </div>
@@ -2006,31 +2006,31 @@ export function SecaoRede({
 
               {papelPareamento === "companion" && (
                 <div className="rede-campo">
-                  <span>Bancadas liberadas para o celular</span>
-                  {bancadasParaCompanion.length > 0 ? (
-                    <div className="rede-bancadas-lista">
-                      {bancadasParaCompanion.map((b) => {
-                        const marcada = bancadasAutorizadas.includes(b.id);
+                  <span>Workspaces liberados para o celular</span>
+                  {workspacesParaCompanion.length > 0 ? (
+                    <div className="rede-workspaces-lista">
+                      {workspacesParaCompanion.map((b) => {
+                        const marcada = workspacesAutorizadas.includes(b.id);
                         return (
                           <label
                             key={b.id}
                             title={b.id}
-                            className={`rede-bancada-chip${marcada ? " marcada" : ""}`}
+                            className={`rede-workspace-chip${marcada ? " marcada" : ""}`}
                           >
                             <input
                               type="checkbox"
                               checked={marcada}
-                              onChange={() => alternarLista(b.id, bancadasAutorizadas, setBancadasAutorizadas)}
+                              onChange={() => alternarLista(b.id, workspacesAutorizadas, setWorkspacesAutorizadas)}
                             />
-                            {rotuloBancadaCompanion(b.id)}
+                            {rotuloWorkspaceCompanion(b.id)}
                           </label>
                         );
                       })}
                     </div>
                   ) : (
                     <p className="dica" style={{ margin: 0 }}>
-                      Nenhuma bancada está compartilhada na Rede Pessoal ainda. Você pode parear assim e liberar as
-                      bancadas depois, no card do celular em Dispositivos.
+                      Nenhum workspace está compartilhado na Rede Pessoal ainda. Você pode parear assim e liberar os
+                      workspaces depois, no card do celular em Dispositivos.
                     </p>
                   )}
                 </div>
@@ -2223,15 +2223,15 @@ export function SecaoRede({
           <div className="auto-bloco">
             <div className="auto-cabeca">
               <Package size={16} />
-              <strong>Bancadas no Warp</strong>
-              {aoIrBancadas && (
+              <strong>Workspaces no Warp</strong>
+              {aoIrWorkspaces && (
                 <button
                   type="button"
                   className="btn rede-btn-compacto"
                   style={{ marginLeft: "auto" }}
-                  onClick={aoIrBancadas}
+                  onClick={aoIrWorkspaces}
                 >
-                  Gerenciar em Bancadas
+                  Gerenciar em Workspaces
                 </button>
               )}
             </div>
@@ -2240,24 +2240,24 @@ export function SecaoRede({
               {qtdDisponiveisOutros === 1 ? "disponível" : "disponíveis"} em outros PCs · {qtdLocaisFora}{" "}
               {qtdLocaisFora === 1 ? "local" : "locais"}
             </p>
-            {bancadasRede.length > 0 ? (
+            {workspacesRede.length > 0 ? (
               <div className="rede-resumo-lista">
-                {bancadasLocaisResumo.length > 0 && (
+                {workspacesLocaisResumo.length > 0 && (
                   <>
                     <div className="rede-resumo-subtitulo">Nesta máquina</div>
-                    {bancadasLocaisResumo.map(renderLinhaBancadaResumo)}
+                    {workspacesLocaisResumo.map(renderLinhaWorkspaceResumo)}
                   </>
                 )}
-                {bancadasOutrosPcsResumo.length > 0 && (
+                {workspacesOutrosPcsResumo.length > 0 && (
                   <>
                     <div className="rede-resumo-subtitulo">Disponíveis em outros PCs</div>
-                    {bancadasOutrosPcsResumo.map(renderLinhaBancadaResumo)}
+                    {workspacesOutrosPcsResumo.map(renderLinhaWorkspaceResumo)}
                   </>
                 )}
               </div>
             ) : (
               <p className="dica" style={{ marginBottom: 0 }}>
-                Nenhuma bancada encontrada neste computador ou no Warp.
+                Nenhum workspace encontrado neste computador ou no Warp.
               </p>
             )}
           </div>
@@ -2381,7 +2381,7 @@ export function SecaoRede({
               const ehLocal = d.device_id === estado.device_id;
               const statusInfo = infoStatusDispositivo(d.status);
               const podeRevogar = localEhAdmin && !ehLocal && (d.status === "ativo" || d.status === "suspenso");
-              const podeEditarBancadas = localEhAdmin && d.papel === "companion" && d.status === "ativo";
+              const podeEditarWorkspaces = localEhAdmin && d.papel === "companion" && d.status === "ativo";
               return (
                 <div
                   key={d.device_id}
@@ -2423,18 +2423,18 @@ export function SecaoRede({
                       <div className="rede-disp-meta">
                         {(d.bancadas_autorizadas ?? []).length > 0 ? (
                           <span>
-                            Bancadas liberadas:{" "}
-                            {(d.bancadas_autorizadas ?? []).map((id) => rotuloBancadaCompanion(id)).join(", ")}
+                            Workspaces liberados:{" "}
+                            {(d.bancadas_autorizadas ?? []).map((id) => rotuloWorkspaceCompanion(id)).join(", ")}
                           </span>
                         ) : (
-                          <span style={{ color: "var(--t-yellow)" }}>Nenhuma bancada liberada</span>
+                          <span style={{ color: "var(--t-yellow)" }}>Nenhum workspace liberado</span>
                         )}
                       </div>
                     )}
                     {d.papel === "companion" && d.status === "ativo" && (
                       <div className="rede-disp-meta">
                         <label
-                          className={`rede-bancada-chip${d.somente_leitura ? "" : " marcada"}`}
+                          className={`rede-workspace-chip${d.somente_leitura ? "" : " marcada"}`}
                           title="Desmarque para o celular só ler: sem enviar mensagens nem aprovar permissões. A aprovação de comandos continua exigindo a biometria do celular."
                         >
                           <input
@@ -2447,51 +2447,51 @@ export function SecaoRede({
                         </label>
                       </div>
                     )}
-                    {editandoBancadasId === d.device_id && (
+                    {editandoWorkspacesId === d.device_id && (
                       <div className="rede-campo">
-                        {bancadasParaCompanion.length > 0 || bancadasEdicao.length > 0 ? (
-                          <div className="rede-bancadas-lista">
+                        {workspacesParaCompanion.length > 0 || workspacesEdicao.length > 0 ? (
+                          <div className="rede-workspaces-lista">
                             {[
-                              ...bancadasParaCompanion.map((b) => b.id),
-                              ...bancadasEdicao.filter((id) => !bancadasParaCompanion.some((b) => b.id === id)),
+                              ...workspacesParaCompanion.map((b) => b.id),
+                              ...workspacesEdicao.filter((id) => !workspacesParaCompanion.some((b) => b.id === id)),
                             ].map((id) => {
-                              const marcada = bancadasEdicao.includes(id);
+                              const marcada = workspacesEdicao.includes(id);
                               return (
                                 <label
                                   key={id}
                                   title={id}
-                                  className={`rede-bancada-chip${marcada ? " marcada" : ""}`}
+                                  className={`rede-workspace-chip${marcada ? " marcada" : ""}`}
                                 >
                                   <input
                                     type="checkbox"
                                     checked={marcada}
-                                    disabled={salvandoBancadasId === d.device_id}
-                                    onChange={() => alternarLista(id, bancadasEdicao, setBancadasEdicao)}
+                                    disabled={salvandoWorkspacesId === d.device_id}
+                                    onChange={() => alternarLista(id, workspacesEdicao, setWorkspacesEdicao)}
                                   />
-                                  {rotuloBancadaCompanion(id)}
+                                  {rotuloWorkspaceCompanion(id)}
                                 </label>
                               );
                             })}
                           </div>
                         ) : (
                           <p className="dica" style={{ margin: 0 }}>
-                            Nenhuma bancada está compartilhada na Rede Pessoal para liberar.
+                            Nenhum workspace está compartilhado na Rede Pessoal para liberar.
                           </p>
                         )}
                         <div className="rede-acoes">
                           <button
                             type="button"
                             className="btn primario"
-                            disabled={salvandoBancadasId === d.device_id}
-                            onClick={() => salvarBancadasCompanion(d)}
+                            disabled={salvandoWorkspacesId === d.device_id}
+                            onClick={() => salvarWorkspacesCompanion(d)}
                           >
-                            {salvandoBancadasId === d.device_id ? "Salvando…" : "Salvar"}
+                            {salvandoWorkspacesId === d.device_id ? "Salvando…" : "Salvar"}
                           </button>
                           <button
                             type="button"
                             className="btn"
-                            disabled={salvandoBancadasId === d.device_id}
-                            onClick={() => setEditandoBancadasId(null)}
+                            disabled={salvandoWorkspacesId === d.device_id}
+                            onClick={() => setEditandoWorkspacesId(null)}
                           >
                             Cancelar
                           </button>
@@ -2499,14 +2499,14 @@ export function SecaoRede({
                       </div>
                     )}
                   </div>
-                  {podeEditarBancadas && (
+                  {podeEditarWorkspaces && (
                     <button
                       type="button"
                       className="btn"
-                      disabled={salvandoBancadasId === d.device_id}
-                      onClick={() => abrirEditorBancadas(d)}
+                      disabled={salvandoWorkspacesId === d.device_id}
+                      onClick={() => abrirEditorWorkspaces(d)}
                     >
-                      <Smartphone size={14} /> Bancadas
+                      <Smartphone size={14} /> Workspaces
                     </button>
                   )}
                   {podeRevogar && (

@@ -8,7 +8,7 @@ controle da tela.
 - Visões em tabela, lista, quadro e linha do tempo, com filtros; a barra lateral mostra a visão em árvore.
 - Painel de trabalho com abas, tile ou fita (colunas que rolam), em uma ou duas metades.
 - Relações entre itens como propriedades; links por ferramenta; busca no texto e nas anotações.
-- Bancadas: cada uma é uma pasta com o banco e as pastas de trabalho dos itens.
+- Workspaces: cada um é uma pasta com o banco e as pastas de trabalho dos itens; cada workspace e cada documento têm a sua bancada, a mesa interna de abas.
 - Agentes no terminal embutido e no editor (`/prompt`), só depois de terem o MCP instalado.
 - Exportar item ou visão em Markdown, HTML, PDF, Excel ou CSV.
 - Temas em arquivo (`~/atelier/temas/*.toml`), lixeira, versões do texto, backup.

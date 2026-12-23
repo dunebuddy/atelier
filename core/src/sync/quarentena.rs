@@ -14,7 +14,7 @@
 
 use crate::db::{Erro, Res};
 use crate::sync::arquivos::{
-    caminho_longo_disco, resolver_caminho_seguro_na_bancada, validar_caminho_relativo_arquivo,
+    caminho_longo_disco, resolver_caminho_seguro_no_workspace, validar_caminho_relativo_arquivo,
 };
 use crate::sync::identidade::Autor;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -504,7 +504,7 @@ fn promover_por_copia_exclusiva(
 /// A atualização do estado no `sync_arquivos` é responsabilidade de quem chama.
 pub fn aprovar_e_promover_quarentena(
     raiz_quarentena: &Path,
-    pasta_bancada: &Path,
+    pasta_workspace: &Path,
     pedido: &PedidoAprovacaoQuarentena,
     sha256_registrado: &str,
     origem_registrada: &str,
@@ -522,7 +522,7 @@ pub fn aprovar_e_promover_quarentena(
     validar_caminho_relativo_arquivo(&pedido.destino_relativo)?;
 
     let qbin = caminho_longo_disco(&caminho_qbin(raiz_quarentena, &pedido.arquivo_uuid));
-    let destino_logico = resolver_caminho_seguro_na_bancada(pasta_bancada, &pedido.destino_relativo)
+    let destino_logico = resolver_caminho_seguro_no_workspace(pasta_workspace, &pedido.destino_relativo)
         .map_err(|e: Erro| format!("destino inseguro na bancada: {e}"))?;
     let destino = caminho_longo_disco(&destino_logico);
     let pai = destino

@@ -64,7 +64,7 @@ fun GavetaContexto(
                 singleLine = true,
                 shape = formas.medium,
                 leadingIcon = { Icon(Icons.Outlined.Search, null) },
-                placeholder = { Text("Buscar na bancada") },
+                placeholder = { Text("Buscar no workspace") },
             )
             Secao("Precisando de você agora", atencao.size)
             if (atencao.isEmpty())

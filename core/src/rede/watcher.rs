@@ -12,10 +12,10 @@ use notify::{Config as NotifyConfig, Event, EventKind, RecommendedWatcher, Recur
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::bancada;
+use crate::workspace;
 use crate::db;
 use crate::sync::arquivos::{
-    self, RegrasIgnore, calcular_manifesto_disco_na_bancada, caminho_longo_disco,
+    self, RegrasIgnore, calcular_manifesto_disco_no_workspace, caminho_longo_disco,
     caminho_no_escopo_manifesto, eh_arquivo_aposentado_zip, eh_excluido_embutido,
     validar_caminho_relativo_arquivo,
 };
@@ -84,30 +84,30 @@ impl MapaSupressaoEco {
     }
 
     /// Registra que o motor de rede vai gravar/mover `caminho_rel` com conteúdo `sha256_total`.
-    pub fn registrar_escrita(&self, bancada_id: &str, caminho_rel: &str, sha256_total: &str) {
+    pub fn registrar_escrita(&self, workspace_id: &str, caminho_rel: &str, sha256_total: &str) {
         let rel = Self::normalizar_caminho(caminho_rel);
-        if bancada_id.is_empty() || rel.is_empty() {
+        if workspace_id.is_empty() || rel.is_empty() {
             return;
         }
         let sha = sha256_total.trim().to_ascii_lowercase();
         let agora = Instant::now();
         let mut mapa = self.entradas.lock().unwrap_or_else(|e| e.into_inner());
         Self::podar_locked(&mut mapa, self.ttl, agora);
-        mapa.entry((bancada_id.to_string(), rel))
+        mapa.entry((workspace_id.to_string(), rel))
             .or_default()
             .push((Some(sha), agora));
     }
 
     /// Registra que o motor de rede vai remover/mover de saída `caminho_rel`.
-    pub fn registrar_remocao(&self, bancada_id: &str, caminho_rel: &str) {
+    pub fn registrar_remocao(&self, workspace_id: &str, caminho_rel: &str) {
         let rel = Self::normalizar_caminho(caminho_rel);
-        if bancada_id.is_empty() || rel.is_empty() {
+        if workspace_id.is_empty() || rel.is_empty() {
             return;
         }
         let agora = Instant::now();
         let mut mapa = self.entradas.lock().unwrap_or_else(|e| e.into_inner());
         Self::podar_locked(&mut mapa, self.ttl, agora);
-        mapa.entry((bancada_id.to_string(), rel))
+        mapa.entry((workspace_id.to_string(), rel))
             .or_default()
             .push((None, agora));
     }
@@ -115,7 +115,7 @@ impl MapaSupressaoEco {
     /// Indica se o evento para `(bancada_id, caminho_rel, sha256_atual)` é um eco recente do motor.
     pub fn deve_suprimir(
         &self,
-        bancada_id: &str,
+        workspace_id: &str,
         caminho_rel: &str,
         sha256_atual: Option<&str>,
     ) -> bool {
@@ -123,7 +123,7 @@ impl MapaSupressaoEco {
         let agora = Instant::now();
         let mut mapa = self.entradas.lock().unwrap_or_else(|e| e.into_inner());
         Self::podar_locked(&mut mapa, self.ttl, agora);
-        let Some(lista) = mapa.get(&(bancada_id.to_string(), rel)) else {
+        let Some(lista) = mapa.get(&(workspace_id.to_string(), rel)) else {
             return false;
         };
         match sha256_atual {
@@ -158,8 +158,8 @@ impl MapaSupressaoEco {
 
 /// Especificação de uma bancada monitorada pelo watcher.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BancadaVigiada {
-    pub bancada_id: String,
+pub struct WorkspaceVigiada {
+    pub workspace_id: String,
     pub pasta: PathBuf,
 }
 
@@ -207,15 +207,15 @@ pub fn pasta_elegivel_para_watch(rel_dir: &str, regras: &RegrasIgnore) -> bool {
 
 /// Coleta todas as pastas elegíveis dentro de `raiz_bancada` para registro `NonRecursive`,
 /// sem jamais seguir symlinks nem entrar em pastas excluídas/ignoradas.
-pub fn coletar_pastas_elegiveis(raiz_bancada: &Path, regras: &RegrasIgnore) -> BTreeSet<PathBuf> {
+pub fn coletar_pastas_elegiveis(raiz_workspace: &Path, regras: &RegrasIgnore) -> BTreeSet<PathBuf> {
     let mut out = BTreeSet::new();
-    if !raiz_bancada.is_dir() {
+    if !raiz_workspace.is_dir() {
         return out;
     }
-    out.insert(raiz_bancada.to_path_buf());
+    out.insert(raiz_workspace.to_path_buf());
 
     // `aposentados/` (somente 1º nível — nunca subpastas)
-    let dir_apos = raiz_bancada.join("aposentados");
+    let dir_apos = raiz_workspace.join("aposentados");
     if fs::symlink_metadata(caminho_longo_disco(&dir_apos))
         .ok()
         .is_some_and(|m| m.is_dir() && !m.file_type().is_symlink())
@@ -226,13 +226,13 @@ pub fn coletar_pastas_elegiveis(raiz_bancada: &Path, regras: &RegrasIgnore) -> B
 
     // `itens/` e `conversas/` seletivamente (pilha manual — nunca RecursiveMode::Recursive)
     for topo in ["itens", "conversas"] {
-        let dir_topo = raiz_bancada.join(topo);
+        let dir_topo = raiz_workspace.join(topo);
         if fs::symlink_metadata(caminho_longo_disco(&dir_topo))
             .ok()
             .is_some_and(|m| m.is_dir() && !m.file_type().is_symlink())
             && pasta_elegivel_para_watch(topo, regras)
         {
-            coletar_subpastas_elegiveis_em(raiz_bancada, &dir_topo, regras, &mut out);
+            coletar_subpastas_elegiveis_em(raiz_workspace, &dir_topo, regras, &mut out);
         }
     }
 
@@ -240,14 +240,14 @@ pub fn coletar_pastas_elegiveis(raiz_bancada: &Path, regras: &RegrasIgnore) -> B
 }
 
 fn coletar_subpastas_elegiveis_em(
-    raiz_bancada: &Path,
+    raiz_workspace: &Path,
     pasta_inicial: &Path,
     regras: &RegrasIgnore,
     out: &mut BTreeSet<PathBuf>,
 ) {
     let mut pilha = vec![pasta_inicial.to_path_buf()];
     while let Some(dir) = pilha.pop() {
-        let Some(rel) = caminho_relativo_unix(raiz_bancada, &dir) else {
+        let Some(rel) = caminho_relativo_unix(raiz_workspace, &dir) else {
             continue;
         };
         if !pasta_elegivel_para_watch(&rel, regras) {
@@ -267,7 +267,7 @@ fn coletar_subpastas_elegiveis_em(
                 continue;
             }
             let filho = dir.join(entrada.file_name());
-            if let Some(rel_f) = caminho_relativo_unix(raiz_bancada, &filho)
+            if let Some(rel_f) = caminho_relativo_unix(raiz_workspace, &filho)
                 && pasta_elegivel_para_watch(&rel_f, regras)
             {
                 pilha.push(filho);
@@ -279,12 +279,12 @@ fn coletar_subpastas_elegiveis_em(
 /// Coleta arquivos regulares elegíveis existentes dentro de `pasta_dir` (respeitando escopo,
 /// exclusões embutidas, `.atelierignore` e rejeitando symlinks).
 fn coletar_arquivos_elegiveis_em(
-    raiz_bancada: &Path,
+    raiz_workspace: &Path,
     pasta_dir: &Path,
     regras: &RegrasIgnore,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    let Some(rel_ini) = caminho_relativo_unix(raiz_bancada, pasta_dir) else {
+    let Some(rel_ini) = caminho_relativo_unix(raiz_workspace, pasta_dir) else {
         return out;
     };
     if !pasta_elegivel_para_watch(&rel_ini, regras) {
@@ -299,7 +299,7 @@ fn coletar_arquivos_elegiveis_em(
                     continue;
                 }
                 let p = pasta_dir.join(e.file_name());
-                if let Some(rel) = caminho_relativo_unix(raiz_bancada, &p)
+                if let Some(rel) = caminho_relativo_unix(raiz_workspace, &p)
                     && eh_arquivo_aposentado_zip(&rel)
                     && !eh_excluido_embutido(&rel)
                     && !regras.ignora(&rel, false)
@@ -322,7 +322,7 @@ fn coletar_arquivos_elegiveis_em(
                 continue;
             }
             let p = dir.join(e.file_name());
-            let Some(rel) = caminho_relativo_unix(raiz_bancada, &p) else {
+            let Some(rel) = caminho_relativo_unix(raiz_workspace, &p) else {
                 continue;
             };
             if tipo.is_dir() {
@@ -360,15 +360,15 @@ impl ResumoProcessamentoWatcher {
 /// Processa uma lista de caminhos relativos candidatos de uma bancada (em thread bloqueante),
 /// validando escopo, symlink, `.atelierignore`, `MapaSupressaoEco` e comparando com o registro
 /// atual em `sync_arquivos` para evitar emissão duplicada de `sync_ops`.
-pub fn processar_caminhos_bancada(
-    pasta_bancada: &Path,
-    bancada_id: &str,
+pub fn processar_caminhos_workspace(
+    pasta_workspace: &Path,
+    workspace_id: &str,
     dev: &DeviceLocal,
     caminhos_rel: &[String],
     regras: &RegrasIgnore,
     supressao: &MapaSupressaoEco,
 ) -> ResRede<ResumoProcessamentoWatcher> {
-    let arq_db = bancada::banco_da(&pasta_bancada.to_string_lossy());
+    let arq_db = workspace::banco_da(&pasta_workspace.to_string_lossy());
     if !arq_db.exists() {
         return Ok(ResumoProcessamentoWatcher::default());
     }
@@ -385,7 +385,7 @@ pub fn processar_caminhos_bancada(
         if eh_excluido_embutido(&rel) {
             continue;
         }
-        let abs = pasta_bancada.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let abs = pasta_workspace.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         let abs_longo = caminho_longo_disco(&abs);
 
         match fs::symlink_metadata(&abs_longo) {
@@ -399,10 +399,10 @@ pub fn processar_caminhos_bancada(
                 {
                     continue;
                 }
-                let Ok(manifesto) = calcular_manifesto_disco_na_bancada(pasta_bancada, &rel) else {
+                let Ok(manifesto) = calcular_manifesto_disco_no_workspace(pasta_workspace, &rel) else {
                     continue;
                 };
-                if supressao.deve_suprimir(bancada_id, &rel, Some(&manifesto.sha256_total)) {
+                if supressao.deve_suprimir(workspace_id, &rel, Some(&manifesto.sha256_total)) {
                     resumo.ignorados_eco += 1;
                     continue;
                 }
@@ -423,7 +423,7 @@ pub fn processar_caminhos_bancada(
                         continue;
                     }
                 }
-                if arquivos::registrar_arquivo_local(&conn, pasta_bancada, &rel).is_ok() {
+                if arquivos::registrar_arquivo_local(&conn, pasta_workspace, &rel).is_ok() {
                     resumo.registrados += 1;
                 }
             }
@@ -436,7 +436,7 @@ pub fn processar_caminhos_bancada(
                     if ex.estado_local != "local" {
                         continue;
                     }
-                    if supressao.deve_suprimir(bancada_id, &rel, None) {
+                    if supressao.deve_suprimir(workspace_id, &rel, None) {
                         resumo.ignorados_eco += 1;
                         continue;
                     }
@@ -454,13 +454,13 @@ pub fn processar_caminhos_bancada(
                                 continue;
                             }
                             let disco_rel = arq.caminho_disco_rel();
-                            let p_arq = pasta_bancada.join(
+                            let p_arq = pasta_workspace.join(
                                 disco_rel.replace('/', std::path::MAIN_SEPARATOR_STR),
                             );
                             if fs::symlink_metadata(caminho_longo_disco(&p_arq)).is_ok() {
                                 continue;
                             }
-                            if supressao.deve_suprimir(bancada_id, disco_rel, None) {
+                            if supressao.deve_suprimir(workspace_id, disco_rel, None) {
                                 resumo.ignorados_eco += 1;
                                 continue;
                             }
@@ -483,26 +483,26 @@ pub fn processar_caminhos_bancada(
 /// varre seletivamente `itens/`, `conversas/` e `aposentados/*.zip` respeitando `.atelierignore`,
 /// exclusões embutidas e sem symlinks, refletindo arquivos pré-existentes e remoções locais em
 /// `sync_arquivos` sem duplicar `sync_ops` quando já idênticos.
-pub fn reconciliar_bancada_inicial(
-    pasta_bancada: &Path,
-    bancada_id: &str,
+pub fn reconciliar_workspace_inicial(
+    pasta_workspace: &Path,
+    workspace_id: &str,
     dev: &DeviceLocal,
     supressao: &MapaSupressaoEco,
 ) -> ResRede<ResumoProcessamentoWatcher> {
-    let arq_db = bancada::banco_da(&pasta_bancada.to_string_lossy());
-    if !arq_db.exists() || !pasta_bancada.is_dir() {
+    let arq_db = workspace::banco_da(&pasta_workspace.to_string_lossy());
+    if !arq_db.exists() || !pasta_workspace.is_dir() {
         return Ok(ResumoProcessamentoWatcher::default());
     }
-    let regras = RegrasIgnore::carregar(pasta_bancada);
+    let regras = RegrasIgnore::carregar(pasta_workspace);
     let mut candidatos = BTreeSet::new();
 
     for topo in ["itens", "conversas", "aposentados"] {
-        let dir = pasta_bancada.join(topo);
+        let dir = pasta_workspace.join(topo);
         if fs::symlink_metadata(caminho_longo_disco(&dir))
             .ok()
             .is_some_and(|m| m.is_dir() && !m.file_type().is_symlink())
         {
-            for rel in coletar_arquivos_elegiveis_em(pasta_bancada, &dir, &regras) {
+            for rel in coletar_arquivos_elegiveis_em(pasta_workspace, &dir, &regras) {
                 candidatos.insert(rel);
             }
         }
@@ -523,7 +523,7 @@ pub fn reconciliar_bancada_inicial(
                 && !eh_excluido_embutido(disco_rel)
                 && !regras.ignora(disco_rel, false)
             {
-                let abs = pasta_bancada.join(
+                let abs = pasta_workspace.join(
                     disco_rel.replace('/', std::path::MAIN_SEPARATOR_STR),
                 );
                 if fs::symlink_metadata(caminho_longo_disco(&abs)).is_err() {
@@ -538,13 +538,13 @@ pub fn reconciliar_bancada_inicial(
         return Ok(ResumoProcessamentoWatcher::default());
     }
     let lista: Vec<String> = candidatos.into_iter().collect();
-    processar_caminhos_bancada(pasta_bancada, bancada_id, dev, &lista, &regras, supressao)
+    processar_caminhos_workspace(pasta_workspace, workspace_id, dev, &lista, &regras, supressao)
 }
 
 // ---------- Gerenciador interno de watches `NonRecursive` ----------
 
-struct EstadoBancadaWatch {
-    bancada_id: String,
+struct EstadoWorkspaceWatch {
+    workspace_id: String,
     pasta_canon: PathBuf,
     regras: RegrasIgnore,
     pastas_vigiadas: BTreeSet<PathBuf>,
@@ -552,7 +552,7 @@ struct EstadoBancadaWatch {
 
 struct GerenciadorNotify {
     watcher: RecommendedWatcher,
-    bancadas: HashMap<String, EstadoBancadaWatch>,
+    workspaces: HashMap<String, EstadoWorkspaceWatch>,
     /// Contador por diretório físico para evitar `unwatch` indevido se compartilhado.
     refcount_pastas: HashMap<PathBuf, usize>,
 }
@@ -574,7 +574,7 @@ impl GerenciadorNotify {
 
         Ok(Self {
             watcher,
-            bancadas: HashMap::new(),
+            workspaces: HashMap::new(),
             refcount_pastas: HashMap::new(),
         })
     }
@@ -617,14 +617,14 @@ impl GerenciadorNotify {
 
     /// Aplica uma bancada já preparada fora do lock (M5: sem varredura de disco nem leitura de
     /// `.atelierignore` segurando o mutex). Retorna `(eh_nova, pastas_recem_adicionadas)`.
-    fn aplicar_bancada_preparada(
+    fn aplicar_workspace_preparado(
         &mut self,
-        bancada_id: &str,
+        workspace_id: &str,
         pasta_canon: PathBuf,
         regras: RegrasIgnore,
         desejadas: BTreeSet<PathBuf>,
     ) -> (bool, Vec<PathBuf>) {
-        if let Some(antiga) = self.bancadas.get_mut(bancada_id) {
+        if let Some(antiga) = self.workspaces.get_mut(workspace_id) {
             let remover: Vec<PathBuf> = antiga
                 .pastas_vigiadas
                 .difference(&desejadas)
@@ -646,10 +646,10 @@ impl GerenciadorNotify {
             (false, adicionar)
         } else {
             let adicionar: Vec<PathBuf> = desejadas.iter().cloned().collect();
-            self.bancadas.insert(
-                bancada_id.to_string(),
-                EstadoBancadaWatch {
-                    bancada_id: bancada_id.to_string(),
+            self.workspaces.insert(
+                workspace_id.to_string(),
+                EstadoWorkspaceWatch {
+                    workspace_id: workspace_id.to_string(),
                     pasta_canon,
                     regras,
                     pastas_vigiadas: desejadas,
@@ -664,20 +664,20 @@ impl GerenciadorNotify {
 
     fn aplicar_lista_preparada(
         &mut self,
-        preparadas: Vec<(BancadaVigiada, PathBuf, RegrasIgnore, BTreeSet<PathBuf>)>,
-    ) -> Vec<BancadaVigiada> {
+        preparadas: Vec<(WorkspaceVigiada, PathBuf, RegrasIgnore, BTreeSet<PathBuf>)>,
+    ) -> Vec<WorkspaceVigiada> {
         let novos_ids: HashSet<String> = preparadas
             .iter()
-            .map(|(b, _, _, _)| b.bancada_id.clone())
+            .map(|(b, _, _, _)| b.workspace_id.clone())
             .collect();
         let removidas: Vec<String> = self
-            .bancadas
+            .workspaces
             .keys()
             .filter(|id| !novos_ids.contains(*id))
             .cloned()
             .collect();
         for id in removidas {
-            if let Some(ant) = self.bancadas.remove(&id) {
+            if let Some(ant) = self.workspaces.remove(&id) {
                 for d in ant.pastas_vigiadas {
                     self.desvigiardir(&d);
                 }
@@ -687,7 +687,7 @@ impl GerenciadorNotify {
         let mut recem_adicionadas = Vec::new();
         for (b, pasta_canon, regras, desejadas) in preparadas {
             let (nova, _) =
-                self.aplicar_bancada_preparada(&b.bancada_id, pasta_canon, regras, desejadas);
+                self.aplicar_workspace_preparado(&b.workspace_id, pasta_canon, regras, desejadas);
             if nova {
                 recem_adicionadas.push(b);
             }
@@ -695,7 +695,7 @@ impl GerenciadorNotify {
         recem_adicionadas
     }
 
-    fn sincronizar_lista(&mut self, lista: &[BancadaVigiada]) -> Vec<BancadaVigiada> {
+    fn sincronizar_lista(&mut self, lista: &[WorkspaceVigiada]) -> Vec<WorkspaceVigiada> {
         let preparadas: Vec<_> = lista
             .iter()
             .map(|b| {
@@ -708,9 +708,9 @@ impl GerenciadorNotify {
         self.aplicar_lista_preparada(preparadas)
     }
 
-    fn aplicar_subpastas_dinamicas(&mut self, bancada_id: &str, novas: BTreeSet<PathBuf>) {
+    fn aplicar_subpastas_dinamicas(&mut self, workspace_id: &str, novas: BTreeSet<PathBuf>) {
         let mut para_vigiar = Vec::new();
-        if let Some(est) = self.bancadas.get_mut(bancada_id) {
+        if let Some(est) = self.workspaces.get_mut(workspace_id) {
             for d in novas {
                 if est.pastas_vigiadas.insert(d.clone()) {
                     para_vigiar.push(d);
@@ -722,8 +722,8 @@ impl GerenciadorNotify {
         }
     }
 
-    fn remover_watches_lista(&mut self, bancada_id: &str, remover: &[PathBuf]) {
-        if let Some(est) = self.bancadas.get_mut(bancada_id) {
+    fn remover_watches_lista(&mut self, workspace_id: &str, remover: &[PathBuf]) {
+        if let Some(est) = self.workspaces.get_mut(workspace_id) {
             for d in remover {
                 est.pastas_vigiadas.remove(d);
             }
@@ -733,24 +733,24 @@ impl GerenciadorNotify {
         }
     }
 
-    fn snapshot_bancada_para_io(
+    fn snapshot_workspace_para_io(
         &self,
-        bancada_id: &str,
+        workspace_id: &str,
     ) -> Option<(PathBuf, RegrasIgnore, BTreeSet<PathBuf>)> {
-        self.bancadas
-            .get(bancada_id)
+        self.workspaces
+            .get(workspace_id)
             .map(|b| (b.pasta_canon.clone(), b.regras.clone(), b.pastas_vigiadas.clone()))
     }
 
-    fn encontrar_bancada_do_caminho(&self, path: &Path) -> Option<(String, PathBuf, String)> {
+    fn encontrar_workspace_do_caminho(&self, path: &Path) -> Option<(String, PathBuf, String)> {
         // Escolhe a bancada de caminho mais específico (maior número de bytes) que contém `path`.
-        self.bancadas
+        self.workspaces
             .values()
             .filter_map(|est| {
                 let rel = caminho_relativo_unix(&est.pasta_canon, path)?;
                 Some((
                     est.pasta_canon.as_os_str().len(),
-                    est.bancada_id.clone(),
+                    est.workspace_id.clone(),
                     est.pasta_canon.clone(),
                     rel,
                 ))
@@ -759,9 +759,9 @@ impl GerenciadorNotify {
             .map(|(_, id, canon, rel)| (id, canon, rel))
     }
 
-    fn pastas_vigiadas_de(&self, bancada_id: &str) -> Vec<PathBuf> {
-        self.bancadas
-            .get(bancada_id)
+    fn pastas_vigiadas_de(&self, workspace_id: &str) -> Vec<PathBuf> {
+        self.workspaces
+            .get(workspace_id)
             .map(|b| b.pastas_vigiadas.iter().cloned().collect())
             .unwrap_or_default()
     }
@@ -770,7 +770,7 @@ impl GerenciadorNotify {
 // ---------- Handle assíncrono do Watcher (`WatcherBancadas`) ----------
 
 enum ComandoWatcher {
-    AtualizarBancadas(Vec<BancadaVigiada>),
+    AtualizarWorkspaces(Vec<WorkspaceVigiada>),
 }
 
 /// Handle leve e cloneável para atualizar a lista de bancadas monitoradas sem travar `RuntimeAtivo`.
@@ -780,60 +780,60 @@ pub struct ControleWatcher {
 }
 
 impl ControleWatcher {
-    pub fn atualizar_bancadas(&self, bancadas: Vec<BancadaVigiada>) {
-        let _ = self.cmd_tx.send(ComandoWatcher::AtualizarBancadas(bancadas));
+    pub fn atualizar_workspaces(&self, workspaces: Vec<WorkspaceVigiada>) {
+        let _ = self.cmd_tx.send(ComandoWatcher::AtualizarWorkspaces(workspaces));
     }
 }
 
 /// Callback disparado quando o watcher registra mudanças reais em `sync_arquivos` de uma bancada.
-pub type AoAlterarBancada = Arc<dyn Fn(&str) + Send + Sync + 'static>;
+pub type AoAlterarWorkspace = Arc<dyn Fn(&str) + Send + Sync + 'static>;
 
 /// Watcher de bancadas em segundo plano com ciclo de vida limpo (`parar()` + `Drop`).
-pub struct WatcherBancadas {
+pub struct WatcherWorkspaces {
     parar_tx: watch::Sender<bool>,
     cmd_tx: mpsc::UnboundedSender<ComandoWatcher>,
     gerenciador: Arc<Mutex<Option<GerenciadorNotify>>>,
     tarefa: Option<JoinHandle<()>>,
 }
 
-impl WatcherBancadas {
+impl WatcherWorkspaces {
     /// Inicia o watcher `NonRecursive` para `bancadas`, executando reconciliação inicial
     /// em `spawn_blocking` e processando eventos futuros em lotes com janela `debounce`.
     pub fn iniciar(
         pasta_atelier: PathBuf,
-        bancadas: Vec<BancadaVigiada>,
+        workspaces: Vec<WorkspaceVigiada>,
         supressao: Arc<MapaSupressaoEco>,
         debounce: Duration,
-        ao_alterar: AoAlterarBancada,
+        ao_alterar: AoAlterarWorkspace,
     ) -> ResRede<Self> {
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Event>();
         let mut ger = GerenciadorNotify::novo(ev_tx)?;
-        ger.sincronizar_lista(&bancadas);
+        ger.sincronizar_lista(&workspaces);
 
         let gerenciador = Arc::new(Mutex::new(Some(ger)));
         let (parar_tx, mut parar_rx) = watch::channel(false);
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ComandoWatcher>();
 
         let ger_loop = Arc::clone(&gerenciador);
-        let bancadas_iniciais = bancadas;
+        let workspaces_iniciais = workspaces;
 
         let tarefa = tokio::spawn(async move {
             // 1. Reconciliação inicial (startup / retomar_rede) fora da thread async.
-            if !bancadas_iniciais.is_empty() {
+            if !workspaces_iniciais.is_empty() {
                 let pa = pasta_atelier.clone();
                 let sup = Arc::clone(&supressao);
                 let ao = Arc::clone(&ao_alterar);
-                let lista_rec = bancadas_iniciais;
+                let lista_rec = workspaces_iniciais;
                 let _ = tokio::task::spawn_blocking(move || {
                     let Ok(dev) = DeviceLocal::carregar_ou_criar_em(&pa) else {
                         return;
                     };
                     for b in lista_rec {
                         if let Ok(res) =
-                            reconciliar_bancada_inicial(&b.pasta, &b.bancada_id, &dev, &sup)
+                            reconciliar_workspace_inicial(&b.pasta, &b.workspace_id, &dev, &sup)
                             && res.houve_mudanca()
                         {
-                            ao(&b.bancada_id);
+                            ao(&b.workspace_id);
                         }
                     }
                 })
@@ -877,8 +877,8 @@ impl WatcherBancadas {
                             ).await;
                         }
                         cmd = cmd_rx.recv() => {
-                            if let Some(ComandoWatcher::AtualizarBancadas(nova_lista)) = cmd {
-                                Self::tratar_atualizacao_bancadas(
+                            if let Some(ComandoWatcher::AtualizarWorkspaces(nova_lista)) = cmd {
+                                Self::tratar_atualizacao_workspaces(
                                     &ger_loop,
                                     &pasta_atelier,
                                     &supressao,
@@ -904,8 +904,8 @@ impl WatcherBancadas {
                             }
                         }
                         cmd = cmd_rx.recv() => {
-                            if let Some(ComandoWatcher::AtualizarBancadas(nova_lista)) = cmd {
-                                Self::tratar_atualizacao_bancadas(
+                            if let Some(ComandoWatcher::AtualizarWorkspaces(nova_lista)) = cmd {
+                                Self::tratar_atualizacao_workspaces(
                                     &ger_loop,
                                     &pasta_atelier,
                                     &supressao,
@@ -973,7 +973,7 @@ impl WatcherBancadas {
         };
         let mut acumulou = false;
         for path in ev.paths {
-            let Some((bid, _, rel)) = ger.encontrar_bancada_do_caminho(&path) else {
+            let Some((bid, _, rel)) = ger.encontrar_workspace_do_caminho(&path) else {
                 continue;
             };
             if rel == ARQUIVO_ATELIERIGNORE {
@@ -990,12 +990,12 @@ impl WatcherBancadas {
         acumulou
     }
 
-    async fn tratar_atualizacao_bancadas(
+    async fn tratar_atualizacao_workspaces(
         ger_lock: &Arc<Mutex<Option<GerenciadorNotify>>>,
         pasta_atelier: &Path,
         supressao: &Arc<MapaSupressaoEco>,
-        ao_alterar: &AoAlterarBancada,
-        nova_lista: Vec<BancadaVigiada>,
+        ao_alterar: &AoAlterarWorkspace,
+        nova_lista: Vec<WorkspaceVigiada>,
     ) {
         // M5: Todo I/O de disco (canonicalize, leitura de .atelierignore, varredura de pastas,
         // reconciliação inicial) roda fora da thread async e sem segurar `ger_lock`.
@@ -1029,10 +1029,10 @@ impl WatcherBancadas {
                 return;
             };
             for b in recem_adicionadas {
-                if let Ok(res) = reconciliar_bancada_inicial(&b.pasta, &b.bancada_id, &dev, &sup)
+                if let Ok(res) = reconciliar_workspace_inicial(&b.pasta, &b.workspace_id, &dev, &sup)
                     && res.houve_mudanca()
                 {
-                    ao(&b.bancada_id);
+                    ao(&b.workspace_id);
                 }
             }
         })
@@ -1043,7 +1043,7 @@ impl WatcherBancadas {
         ger_lock: &Arc<Mutex<Option<GerenciadorNotify>>>,
         pasta_atelier: &Path,
         supressao: &Arc<MapaSupressaoEco>,
-        ao_alterar: &AoAlterarBancada,
+        ao_alterar: &AoAlterarWorkspace,
         pendentes: BTreeMap<String, BTreeSet<PathBuf>>,
         ignore_sujo: BTreeSet<String>,
     ) {
@@ -1054,17 +1054,17 @@ impl WatcherBancadas {
         let sup = Arc::clone(supressao);
         let ao = Arc::clone(ao_alterar);
         let _ = tokio::task::spawn_blocking(move || {
-            let mut bancadas_envolvidas: BTreeSet<String> = pendentes.keys().cloned().collect();
-            bancadas_envolvidas.extend(ignore_sujo.iter().cloned());
+            let mut workspaces_envolvidos: BTreeSet<String> = pendentes.keys().cloned().collect();
+            workspaces_envolvidos.extend(ignore_sujo.iter().cloned());
 
             let mut trabalhos: Vec<(String, PathBuf, RegrasIgnore, Vec<String>)> = Vec::new();
 
-            for bid in bancadas_envolvidas {
+            for bid in workspaces_envolvidos {
                 let snapshot = {
                     let guard = ger_bg.lock().unwrap_or_else(|e| e.into_inner());
                     guard
                         .as_ref()
-                        .and_then(|ger| ger.snapshot_bancada_para_io(&bid))
+                        .and_then(|ger| ger.snapshot_workspace_para_io(&bid))
                 };
                 let Some((pasta_canon, mut regras, mut vigiadas_snap)) = snapshot else {
                     continue;
@@ -1082,7 +1082,7 @@ impl WatcherBancadas {
                         let Some(ger) = guard.as_mut() else {
                             return;
                         };
-                        let (_, add) = ger.aplicar_bancada_preparada(
+                        let (_, add) = ger.aplicar_workspace_preparado(
                             &bid,
                             pasta_canon.clone(),
                             novas_regras.clone(),
@@ -1180,7 +1180,7 @@ impl WatcherBancadas {
             };
             for (bid, pasta, regras, rels) in trabalhos {
                 if let Ok(res) =
-                    processar_caminhos_bancada(&pasta, &bid, &dev, &rels, &regras, &sup)
+                    processar_caminhos_workspace(&pasta, &bid, &dev, &rels, &regras, &sup)
                     && res.houve_mudanca()
                 {
                     ao(&bid);
@@ -1198,18 +1198,18 @@ impl WatcherBancadas {
     }
 
     /// Atualiza a lista de bancadas monitoradas em tempo de execução (ex.: nova bancada descoberta).
-    pub fn atualizar_bancadas(&self, bancadas: Vec<BancadaVigiada>) {
-        let _ = self.cmd_tx.send(ComandoWatcher::AtualizarBancadas(bancadas));
+    pub fn atualizar_workspaces(&self, workspaces: Vec<WorkspaceVigiada>) {
+        let _ = self.cmd_tx.send(ComandoWatcher::AtualizarWorkspaces(workspaces));
     }
 
     /// Retorna os diretórios atualmente monitorados em modo `NonRecursive` para `bancada_id`
     /// (útil para diagnóstico e testes).
-    pub fn pastas_vigiadas(&self, bancada_id: &str) -> Vec<PathBuf> {
+    pub fn pastas_vigiadas(&self, workspace_id: &str) -> Vec<PathBuf> {
         self.gerenciador
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .map(|g| g.pastas_vigiadas_de(bancada_id))
+            .map(|g| g.pastas_vigiadas_de(workspace_id))
             .unwrap_or_default()
     }
 
@@ -1228,7 +1228,7 @@ impl WatcherBancadas {
     }
 }
 
-impl Drop for WatcherBancadas {
+impl Drop for WatcherWorkspaces {
     fn drop(&mut self) {
         let _ = self.parar_tx.send(true);
         let _ = self
@@ -1267,22 +1267,22 @@ mod testes {
         }
     }
 
-    fn preparar_bancada_teste(base: &Path) -> (PathBuf, PathBuf, DeviceLocal, String) {
+    fn preparar_workspace_teste(base: &Path) -> (PathBuf, PathBuf, DeviceLocal, String) {
         let pasta_atelier = base.join("atelier_home");
-        let pasta_bancada = base.join("bancada");
+        let pasta_workspace = base.join("bancada");
         fs::create_dir_all(&pasta_atelier).unwrap();
-        fs::create_dir_all(pasta_bancada.join("itens/proj")).unwrap();
+        fs::create_dir_all(pasta_workspace.join("itens/proj")).unwrap();
         let dev = DeviceLocal::carregar_ou_criar_em(&pasta_atelier).unwrap();
-        let conn = db::abrir_conexao_sync(&bancada::banco_da(&pasta_bancada.to_string_lossy()), &dev)
+        let conn = db::abrir_conexao_sync(&workspace::banco_da(&pasta_workspace.to_string_lossy()), &dev)
             .unwrap();
-        let bancada_id: String = conn
+        let workspace_id: String = conn
             .query_row(
                 "SELECT valor FROM sync_meta WHERE chave = 'bancada_id'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        (pasta_atelier, pasta_bancada, dev, bancada_id)
+        (pasta_atelier, pasta_workspace, dev, workspace_id)
     }
 
     #[test]
@@ -1360,27 +1360,27 @@ mod testes {
     #[test]
     fn reconciliacao_inicial_nao_duplica_sync_ops_e_respeita_ignore() {
         let tmp = PastaTemp::nova("reconcilia");
-        let (pasta_atelier, pasta_bancada, dev, bancada_id) = preparar_bancada_teste(&tmp.0);
+        let (pasta_atelier, pasta_workspace, dev, workspace_id) = preparar_workspace_teste(&tmp.0);
         let _ = pasta_atelier;
-        fs::write(pasta_bancada.join(".atelierignore"), "*.ignorado\n").unwrap();
-        fs::write(pasta_bancada.join("itens/proj/ok.md"), b"conteudo 1").unwrap();
-        fs::write(pasta_bancada.join("itens/proj/pular.ignorado"), b"nao sincroniza").unwrap();
-        fs::create_dir_all(pasta_bancada.join("itens/proj/.git")).unwrap();
-        fs::write(pasta_bancada.join("itens/proj/.git/HEAD"), b"ref: master").unwrap();
-        fs::create_dir_all(pasta_bancada.join("aposentados")).unwrap();
-        fs::write(pasta_bancada.join("aposentados/velho.zip"), b"PK\x03\x04").unwrap();
+        fs::write(pasta_workspace.join(".atelierignore"), "*.ignorado\n").unwrap();
+        fs::write(pasta_workspace.join("itens/proj/ok.md"), b"conteudo 1").unwrap();
+        fs::write(pasta_workspace.join("itens/proj/pular.ignorado"), b"nao sincroniza").unwrap();
+        fs::create_dir_all(pasta_workspace.join("itens/proj/.git")).unwrap();
+        fs::write(pasta_workspace.join("itens/proj/.git/HEAD"), b"ref: master").unwrap();
+        fs::create_dir_all(pasta_workspace.join("aposentados")).unwrap();
+        fs::write(pasta_workspace.join("aposentados/velho.zip"), b"PK\x03\x04").unwrap();
 
         let sup = MapaSupressaoEco::default();
-        let r1 = reconciliar_bancada_inicial(&pasta_bancada, &bancada_id, &dev, &sup).unwrap();
+        let r1 = reconciliar_workspace_inicial(&pasta_workspace, &workspace_id, &dev, &sup).unwrap();
         assert_eq!(r1.registrados, 2, "esperava ok.md e velho.zip: {r1:?}");
 
-        let conn = db::abrir_conexao_sync(&bancada::banco_da(&pasta_bancada.to_string_lossy()), &dev)
+        let conn = db::abrir_conexao_sync(&workspace::banco_da(&pasta_workspace.to_string_lossy()), &dev)
             .unwrap();
         let ops_1 = sync_log::ler_ops_desde(&conn, 0, 50).unwrap();
         assert_eq!(ops_1.len(), 2);
 
         // Segunda rodada com disco idêntico NÃO pode emitir novos sync_ops!
-        let r2 = reconciliar_bancada_inicial(&pasta_bancada, &bancada_id, &dev, &sup).unwrap();
+        let r2 = reconciliar_workspace_inicial(&pasta_workspace, &workspace_id, &dev, &sup).unwrap();
         assert_eq!(r2.registrados, 0);
         assert_eq!(r2.removidos, 0);
         assert_eq!(r2.sem_alteracao, 2);
@@ -1391,19 +1391,19 @@ mod testes {
     #[tokio::test]
     async fn watcher_detecta_escrita_subpasta_dinamica_ignore_supressao_eco_e_shutdown_limpo() {
         let tmp = PastaTemp::nova("e2e");
-        let (pasta_atelier, pasta_bancada, dev, bancada_id) = preparar_bancada_teste(&tmp.0);
-        fs::write(pasta_bancada.join(".atelierignore"), "bloqueado/\n*.skip\n").unwrap();
-        fs::create_dir_all(pasta_bancada.join("itens/proj/bloqueado")).unwrap();
+        let (pasta_atelier, pasta_workspace, dev, workspace_id) = preparar_workspace_teste(&tmp.0);
+        fs::write(pasta_workspace.join(".atelierignore"), "bloqueado/\n*.skip\n").unwrap();
+        fs::create_dir_all(pasta_workspace.join("itens/proj/bloqueado")).unwrap();
 
         let sup = Arc::new(MapaSupressaoEco::novo(Duration::from_secs(3)));
         let notificacoes = Arc::new(AtomicUsize::new(0));
         let notif_cb = Arc::clone(&notificacoes);
 
-        let w = WatcherBancadas::iniciar(
+        let w = WatcherWorkspaces::iniciar(
             pasta_atelier.clone(),
-            vec![BancadaVigiada {
-                bancada_id: bancada_id.clone(),
-                pasta: pasta_bancada.clone(),
+            vec![WorkspaceVigiada {
+                workspace_id: workspace_id.clone(),
+                pasta: pasta_workspace.clone(),
             }],
             Arc::clone(&sup),
             Duration::from_millis(120),
@@ -1414,31 +1414,31 @@ mod testes {
         .unwrap();
 
         // Confirma que `bloqueado/` não entrou nos watches NonRecursive
-        let vigiadas_ini = w.pastas_vigiadas(&bancada_id);
-        let canon = canonicalizar_ou_original(&pasta_bancada);
+        let vigiadas_ini = w.pastas_vigiadas(&workspace_id);
+        let canon = canonicalizar_ou_original(&pasta_workspace);
         assert!(!vigiadas_ini.contains(&canon.join("itens/proj/bloqueado")));
 
         // 1. Escrita suprimida por eco NÃO emite sync_ops!
         let dados_eco = b"baixado da rede remota";
-        let arq_eco = pasta_bancada.join("itens/proj/remoto_eco.md");
+        let arq_eco = pasta_workspace.join("itens/proj/remoto_eco.md");
         let mut sha = sha2::Sha256::new();
         use sha2::Digest;
         sha.update(dados_eco);
         let sha_eco = format!("{:x}", sha.finalize());
-        sup.registrar_escrita(&bancada_id, "itens/proj/remoto_eco.md", &sha_eco);
+        sup.registrar_escrita(&workspace_id, "itens/proj/remoto_eco.md", &sha_eco);
         fs::write(&arq_eco, dados_eco).unwrap();
 
         // 2. Arquivo ignorado (.skip) também não entra
-        fs::write(pasta_bancada.join("itens/proj/lixo.skip"), b"ignorar").unwrap();
+        fs::write(pasta_workspace.join("itens/proj/lixo.skip"), b"ignorar").unwrap();
 
         // 3. Escrita real + rajada (debounce deve coalescer em um único sync_op para o conteúdo final)
-        let arq_real = pasta_bancada.join("itens/proj/real.md");
+        let arq_real = pasta_workspace.join("itens/proj/real.md");
         fs::write(&arq_real, b"rascunho 1").unwrap();
         fs::write(&arq_real, b"rascunho 2").unwrap();
         fs::write(&arq_real, b"versao final coalescida").unwrap();
 
         // 4. Nova subpasta elegível criada dinamicamente + arquivo dentro dela
-        let sub_din = pasta_bancada.join("itens/proj/nova_sub/neta");
+        let sub_din = pasta_workspace.join("itens/proj/nova_sub/neta");
         fs::create_dir_all(&sub_din).unwrap();
         fs::write(sub_din.join("dentro.md"), b"ola subpasta").unwrap();
 
@@ -1446,7 +1446,7 @@ mod testes {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let conn =
-                db::abrir_conexao_sync(&bancada::banco_da(&pasta_bancada.to_string_lossy()), &dev)
+                db::abrir_conexao_sync(&workspace::banco_da(&pasta_workspace.to_string_lossy()), &dev)
                     .unwrap();
             let tem_real = arquivos::buscar_ativo_por_caminho(&conn, "itens/proj/real.md")
                 .unwrap()
@@ -1466,7 +1466,7 @@ mod testes {
         }
 
         let conn =
-            db::abrir_conexao_sync(&bancada::banco_da(&pasta_bancada.to_string_lossy()), &dev)
+            db::abrir_conexao_sync(&workspace::banco_da(&pasta_workspace.to_string_lossy()), &dev)
                 .unwrap();
         assert!(
             arquivos::buscar_ativo_por_caminho(&conn, "itens/proj/remoto_eco.md")
@@ -1483,10 +1483,10 @@ mod testes {
         assert!(notificacoes.load(Ordering::SeqCst) >= 1);
 
         // 5. Atualiza `.atelierignore` removendo `bloqueado/` e cria arquivo lá dentro
-        fs::write(pasta_bancada.join(".atelierignore"), "*.skip\n").unwrap();
+        fs::write(pasta_workspace.join(".atelierignore"), "*.skip\n").unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
         fs::write(
-            pasta_bancada.join("itens/proj/bloqueado/agora_liberado.md"),
+            pasta_workspace.join("itens/proj/bloqueado/agora_liberado.md"),
             b"agora entra",
         )
         .unwrap();
@@ -1533,19 +1533,19 @@ mod testes {
     #[tokio::test]
     async fn watcher_teto_maximo_debounce_m4_e_unwatch_ignore_m8() {
         let tmp = PastaTemp::nova("m4-m8");
-        let (pasta_atelier, pasta_bancada, dev, bancada_id) = preparar_bancada_teste(&tmp.0);
-        fs::create_dir_all(pasta_bancada.join("itens/proj/pasta_nova")).unwrap();
+        let (pasta_atelier, pasta_workspace, dev, workspace_id) = preparar_workspace_teste(&tmp.0);
+        fs::create_dir_all(pasta_workspace.join("itens/proj/pasta_nova")).unwrap();
 
         let sup = Arc::new(MapaSupressaoEco::novo(Duration::from_secs(3)));
         let notificacoes = Arc::new(AtomicUsize::new(0));
         let notif_cb = Arc::clone(&notificacoes);
 
         // Debounce de 120ms → teto máximo de 600ms (120 * 5).
-        let w = WatcherBancadas::iniciar(
+        let w = WatcherWorkspaces::iniciar(
             pasta_atelier.clone(),
-            vec![BancadaVigiada {
-                bancada_id: bancada_id.clone(),
-                pasta: pasta_bancada.clone(),
+            vec![WorkspaceVigiada {
+                workspace_id: workspace_id.clone(),
+                pasta: pasta_workspace.clone(),
             }],
             Arc::clone(&sup),
             Duration::from_millis(120),
@@ -1558,7 +1558,7 @@ mod testes {
         // M4: Escreve continuamente em um arquivo a cada 40ms (< debounce 120ms) por ~1.2s;
         // sem teto máximo, nenhum flush ocorreria antes de parar. Com teto máximo, o watcher
         // DEVE disparar pelo menos 1 flush ENQUANTO o fluxo contínuo ainda está escrevendo!
-        let arq_fluxo = pasta_bancada.join("itens/proj/continuo.txt");
+        let arq_fluxo = pasta_workspace.join("itens/proj/continuo.txt");
         let mut flush_durante_fluxo = false;
         for i in 0..30 {
             fs::write(&arq_fluxo, format!("linha-{i}")).unwrap();
@@ -1574,18 +1574,18 @@ mod testes {
         );
 
         // M8: Adiciona `pasta_nova/` ao `.atelierignore` → deve fazer unwatch e não gerar ops!
-        let canon = canonicalizar_ou_original(&pasta_bancada);
+        let canon = canonicalizar_ou_original(&pasta_workspace);
         assert!(
-            w.pastas_vigiadas(&bancada_id)
+            w.pastas_vigiadas(&workspace_id)
                 .contains(&canon.join("itens/proj/pasta_nova")),
             "pasta_nova deveria estar vigiada antes do .atelierignore"
         );
-        fs::write(pasta_bancada.join(".atelierignore"), "pasta_nova/\n").unwrap();
+        fs::write(pasta_workspace.join(".atelierignore"), "pasta_nova/\n").unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(4);
         loop {
             if !w
-                .pastas_vigiadas(&bancada_id)
+                .pastas_vigiadas(&workspace_id)
                 .contains(&canon.join("itens/proj/pasta_nova"))
             {
                 break;
@@ -1599,13 +1599,13 @@ mod testes {
 
         // Escrita na pasta recém-ignorada NÃO deve gerar sync_arquivos
         fs::write(
-            pasta_bancada.join("itens/proj/pasta_nova/proibido.md"),
+            pasta_workspace.join("itens/proj/pasta_nova/proibido.md"),
             b"nao entra",
         )
         .unwrap();
         tokio::time::sleep(Duration::from_millis(350)).await;
         let conn =
-            db::abrir_conexao_sync(&bancada::banco_da(&pasta_bancada.to_string_lossy()), &dev)
+            db::abrir_conexao_sync(&workspace::banco_da(&pasta_workspace.to_string_lossy()), &dev)
                 .unwrap();
         assert!(
             arquivos::buscar_ativo_por_caminho(&conn, "itens/proj/pasta_nova/proibido.md")
@@ -1624,16 +1624,16 @@ mod testes {
         use crate::sync::log as sync_log;
 
         let tmp = PastaTemp::nova("c1-runtime");
-        let (pasta_atelier, pasta_bancada, dev, bancada_id) = preparar_bancada_teste(&tmp.0);
-        fs::create_dir_all(pasta_bancada.join("itens/proj")).unwrap();
+        let (pasta_atelier, pasta_workspace, dev, workspace_id) = preparar_workspace_teste(&tmp.0);
+        fs::create_dir_all(pasta_workspace.join("itens/proj")).unwrap();
 
         let rel = "itens/proj/nota_conflito.md";
-        let arq_disco = pasta_bancada.join(rel);
+        let arq_disco = pasta_workspace.join(rel);
         fs::write(&arq_disco, b"v0-base-sincronizada").unwrap();
 
-        let arq_db = bancada::banco_da(&pasta_bancada.to_string_lossy());
+        let arq_db = workspace::banco_da(&pasta_workspace.to_string_lossy());
         let conn = db::abrir_conexao_sync(&arq_db, &dev).unwrap();
-        let reg0 = arquivos::registrar_arquivo_local(&conn, &pasta_bancada, rel).unwrap();
+        let reg0 = arquivos::registrar_arquivo_local(&conn, &pasta_workspace, rel).unwrap();
         arquivos::atualizar_pos_finalizacao_local(
             &conn,
             &reg0.arquivo_uuid,
@@ -1674,11 +1674,11 @@ mod testes {
         let sup = Arc::new(MapaSupressaoEco::novo(Duration::from_secs(3)));
         let notificacoes = Arc::new(AtomicUsize::new(0));
         let notif_cb = Arc::clone(&notificacoes);
-        let w = WatcherBancadas::iniciar(
+        let w = WatcherWorkspaces::iniciar(
             pasta_atelier.clone(),
-            vec![BancadaVigiada {
-                bancada_id: bancada_id.clone(),
-                pasta: pasta_bancada.clone(),
+            vec![WorkspaceVigiada {
+                workspace_id: workspace_id.clone(),
+                pasta: pasta_workspace.clone(),
             }],
             Arc::clone(&sup),
             Duration::from_millis(80),
@@ -1693,10 +1693,10 @@ mod testes {
         tokio::time::sleep(Duration::from_millis(350)).await;
 
         // Também testa chamada direta a `processar_caminhos_bancada` para determinismo total
-        let regras = RegrasIgnore::carregar(&pasta_bancada);
-        let res_proc = processar_caminhos_bancada(
-            &pasta_bancada,
-            &bancada_id,
+        let regras = RegrasIgnore::carregar(&pasta_workspace);
+        let res_proc = processar_caminhos_workspace(
+            &pasta_workspace,
+            &workspace_id,
             &dev,
             &[rel.to_string()],
             &regras,
@@ -1726,7 +1726,7 @@ mod testes {
         //    `.atelier-versoes/` e versão remota ocupa o caminho principal!
         gravar_chunk_staging(
             &pasta_atelier,
-            &bancada_id,
+            &workspace_id,
             &reg0.arquivo_uuid,
             rel,
             &man_rem.sha256_total,
@@ -1738,9 +1738,9 @@ mod testes {
         .unwrap();
         let fin = finalizar_arquivo_staging(
             &pasta_atelier,
-            &pasta_bancada,
+            &pasta_workspace,
             &conn,
-            &bancada_id,
+            &workspace_id,
             &reg0.arquivo_uuid,
             &dev.device_id,
         )

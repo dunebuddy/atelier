@@ -4,8 +4,8 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { BASE } from "../api";
 import { bate, doPainel } from "../atalhos";
-import { atender, estadoDaSessao, marcarAgente, sessaoEmFoco } from "../agentes";
-import { BANCADA_DA_JANELA } from "../janela";
+import { atender, ehEntradaDeUsuarioTerminal, esquecerAgente, estadoDaSessao, marcarAgente, sessaoEmFoco } from "../agentes";
+import { WORKSPACE_DA_JANELA } from "../janela";
 import { usarLarguras } from "../larguras";
 import { colarEspecial, imagemEscondida } from "../colar";
 import { fonteEmbutidaPronta, lerFonteTerminal, pilhaDeFontes } from "../fonteTerminal";
@@ -99,18 +99,18 @@ export function TerminalXterm({ aba, visivel }: { aba: Aba; visivel: boolean; ao
     if (aba.mcp !== undefined) q.set("mcp", aba.mcp);
     if (aba.login) q.set("login", "1");
     q.set("sessao", String(aba.id));
-    if (BANCADA_DA_JANELA) q.set("bancada", BANCADA_DA_JANELA);
+    if (WORKSPACE_DA_JANELA) q.set("workspace", WORKSPACE_DA_JANELA);
     const ws = new WebSocket(`${WS}/terminal?${q}`);
     ws.binaryType = "arraybuffer";
     // o then mantém a ordem dos pedaços (todos esperam a mesma promessa)
     ws.onmessage = (ev) => { void larguras.then(() => !morto && term.write(typeof ev.data === "string" ? ev.data : new Uint8Array(ev.data))); };
-    ws.onclose = () => { void larguras.then(() => !morto && term.write("\r\n\x1b[2m[sessão encerrada]\x1b[0m\r\n")); };
+    ws.onclose = () => { if (!morto) esquecerAgente(aba.id); void larguras.then(() => !morto && term.write("\r\n\x1b[2m[sessão encerrada]\x1b[0m\r\n")); };
     const dados = term.onData((d) => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ t: "i", d })));
 
     // Ctrl+V: false deixa o navegador colar sozinho (o xterm recebe o "paste", com bracketed paste); antes o atalho
     // também lia a área de transferência e mandava, e colava duas vezes. Ctrl+C copia quando há seleção (senão manda
     // o Ctrl+C para o programa)
-    // o sino do terminal (vários agentes tocam quando esperam você) acende o workspace; digitar responde
+    // o sino do terminal (vários agentes tocam quando esperam você) acende a bancada; digitar responde
     // (com o cursor neste terminal você já está vendo: não entra na fila da barra de status)
     // colar imagem: com só imagem na área de transferência o navegador não tem texto para colar e nada chegava ao
     // programa. Manda a tecla com que o Claude Code lê a imagem da área de transferência: Alt+V no Windows (lá o
@@ -172,8 +172,18 @@ export function TerminalXterm({ aba, visivel }: { aba: Aba; visivel: boolean; ao
       if (compondo) return;
       window.setTimeout(() => { if (!compondo && term.textarea) term.textarea.value = ""; }, 0);
     });
-    term.onBell(() => { marcarAgente(aba.id, "esperando"); if (sessaoEmFoco() === aba.id) atender([aba.id]); });
-    term.onData(() => { if (estadoDaSessao(aba.id) === "esperando") marcarAgente(aba.id, "trabalhando"); });
+    // só aba de agente: o sino do shell (Tab no fish/bash, less, vim) não acende carinha
+    term.onBell(() => {
+      if (!aba.programa) return;
+      marcarAgente(aba.id, "esperando");
+      if (sessaoEmFoco() === aba.id) atender([aba.id]);
+    });
+    // a pessoa atendeu o agente: "parado". Quem acende "trabalhando" é o hook do agente quando o turno começa de verdade
+    // (o Codex só avisa no fim; sem isso um clique/foco no terminal prendia o robô em laranja)
+    term.onData((d) => {
+      if (!aba.programa || !ehEntradaDeUsuarioTerminal(d)) return;
+      if (estadoDaSessao(aba.id) === "esperando") marcarAgente(aba.id, "parado");
+    });
     term.attachCustomKeyEventHandler((e) => {
       if (e.type !== "keydown") return true;
       if (e.ctrlKey && e.key === "c" && term.hasSelection()) { navigator.clipboard.writeText(term.getSelection()); return false; }

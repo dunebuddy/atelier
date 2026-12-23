@@ -18,6 +18,8 @@ use sha2::Sha256;
 use std::fmt;
 use std::io::{Read, Write};
 use x25519_dalek::{PublicKey, StaticSecret};
+
+use super::contratos_v1::{ESCOPO_PREFIXO_COFRE_WIRE, TIPO_CHAVE_WORKSPACE_WIRE};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::tipos::{AadObjeto, CabecalhoObjeto, Compressao, EnvelopeChave, ErroRede, ResRede, TipoChave};
@@ -157,8 +159,8 @@ pub fn key_id(chave: &[u8; 32]) -> [u8; 8] {
 }
 
 /// Deriva a chave de deduplicação de chunks de uma bancada via `HKDF-SHA256` (§3.1).
-pub fn derivar_chave_dedup(k_bancada: &[u8; 32]) -> [u8; 32] {
-    let hk = Hkdf::<Sha256>::new(None, k_bancada);
+pub fn derivar_chave_dedup(k_workspace: &[u8; 32]) -> [u8; 32] {
+    let hk = Hkdf::<Sha256>::new(None, k_workspace);
     let mut out = [0u8; 32];
     hk.expand(DOMINIO_DEDUP, &mut out)
         .expect("32 bytes é um comprimento válido para HKDF-SHA256");
@@ -255,7 +257,7 @@ pub fn desserializar_cabecalho(bytes: &[u8]) -> ResRede<CabecalhoObjeto> {
 }
 
 fn eh_objeto_cofre(aad: &AadObjeto) -> bool {
-    aad.escopo_id.starts_with("cofre:")
+    aad.escopo_id.starts_with(ESCOPO_PREFIXO_COFRE_WIRE)
         || aad.tipo_objeto == "cofre"
         || aad.tipo_objeto.starts_with("cofre:")
         || aad.tipo_objeto.starts_with("cofre_")
@@ -649,7 +651,7 @@ fn tipo_chave_str(tipo: TipoChave) -> &'static str {
     match tipo {
         TipoChave::Rede => "rede",
         TipoChave::Catalogo => "catalogo",
-        TipoChave::Bancada => "bancada",
+        TipoChave::Workspace => TIPO_CHAVE_WORKSPACE_WIRE,
         TipoChave::CofreSync => "cofre_sync",
         TipoChave::Canal => "canal",
     }
@@ -890,19 +892,19 @@ mod testes {
         let mut priv_outro = [0u8; 32];
         getrandom::getrandom(&mut priv_outro).unwrap();
 
-        let chave_bancada = ChaveSimetrica::gerar_aleatoria().unwrap();
+        let chave_workspace = ChaveSimetrica::gerar_aleatoria().unwrap();
         let env = criar_envelope_chave(
             "bancada:uuid-1",
             2,
-            TipoChave::Bancada,
+            TipoChave::Workspace,
             &pub_dest,
-            chave_bancada.as_bytes(),
+            chave_workspace.as_bytes(),
         )
         .unwrap();
 
         // Abre com a chave privada certa
         let aberta = abrir_envelope_chave(&priv_dest, &env).unwrap();
-        assert_eq!(aberta.as_bytes(), chave_bancada.as_bytes());
+        assert_eq!(aberta.as_bytes(), chave_workspace.as_bytes());
 
         // Chave privada errada é rejeitada
         assert!(abrir_envelope_chave(&priv_outro, &env).is_err());

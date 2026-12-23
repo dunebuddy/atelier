@@ -4,7 +4,7 @@ import { copiarLink, linkDoc } from "../links";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, Link2, Bot, Check, ChevronDown, ChevronRight, Copy, FileDown, KeyRound, LayoutDashboard, PanelRight, FolderOpen, FolderPlus, History, Layers, Pencil, RotateCcw, Send, Trash2, X } from "lucide-react";
 import "../redeEstilos.css";
-import { abrirWorkspace } from "./Workspaces";
+import { abrirBancada } from "./Bancadas";
 import { api, Esquema, Item, Nota, Propriedade, propsDoTipo, Valor } from "../api";
 import { avisar, falhou, guardar, ler, lerBase64, Rota } from "../ui";
 import { useAoReaparecer, useVisivel } from "../visivel";
@@ -66,7 +66,7 @@ export function PaginaItem({
     carregar();
   }, [carregar]);
 
-  // relê ao voltar para o app, quando o banco muda (`atelier:dados`) e ao reaparecer (aba, workspace); escondida, fica quieta
+  // relê ao voltar para o app, quando o banco muda (`atelier:dados`) e ao reaparecer (aba, bancada); escondida, fica quieta
   useEffect(() => {
     if (!visivel) return;
     const o = ouvirDados(carregar, 1000);
@@ -388,7 +388,7 @@ export function PaginaItem({
               <Copy size={14} /> Duplicar
             </button>
             <button className="btn" onClick={() => copiarLink(linkDoc(item.codigo))}
-              title={`Copia ${linkDoc(item.codigo)}: colado na busca (Ctrl+P), clicado no Teams ou numa nota, abre este documento (em qualquer bancada)`}>
+              title={`Copia ${linkDoc(item.codigo)}: colado na busca (Ctrl+P), clicado no Teams ou numa nota, abre este documento (em qualquer workspace)`}>
               <Link2 size={14} /> Copiar link
             </button>
             <button className="btn" onClick={() => novoSegredo({ documento: item.codigo })}
@@ -397,10 +397,10 @@ export function PaginaItem({
             </button>
             <button
               className="btn"
-              onClick={() => abrirWorkspace({ id: item.id, titulo: item.titulo, icone: esquema.tipos.find((t) => t.id === item.tipo_id)?.icone })}
-              title="Vai para o workspace deste documento: as janelas, terminais e agentes dele (Ctrl+Alt+PgUp / PgDn troca)"
+              onClick={() => abrirBancada({ id: item.id, titulo: item.titulo, icone: esquema.tipos.find((t) => t.id === item.tipo_id)?.icone })}
+              title="Vai para a bancada deste documento: as janelas, terminais e agentes dele (Ctrl+Alt+PgUp / PgDn troca)"
             >
-              <LayoutDashboard size={14} /> Workspace
+              <LayoutDashboard size={14} /> Bancada
             </button>
             <button className="btn" onClick={() => setExportando(true)} title="Markdown, HTML, PDF, Excel ou CSV, com os campos que você escolher">
               <FileDown size={14} /> Exportar
@@ -616,7 +616,7 @@ function PastaValor({ pasta, aoMudar, aoCriar }: { pasta: string | null; aoMudar
           <button
             className="btn"
             style={{ padding: "1px 8px", fontSize: 12.5, marginLeft: "auto" }}
-            title="Cria itens/00042-titulo/ na bancada, com insumos, artefatos e rascunho"
+            title="Cria itens/00042-titulo/ no workspace, com insumos, artefatos e rascunho"
             onClick={(e) => { e.stopPropagation(); aoCriar(); }}
           >
             <FolderPlus size={13} /> Criar

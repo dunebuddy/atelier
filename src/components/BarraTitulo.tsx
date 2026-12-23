@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { linkDoc, RE_CODIGO_SOLTO, RE_LINK, seguirLink } from "../links";
-import { BotaoWorkspace } from "./BotaoWorkspace";
+import { BotaoBancada } from "./BotaoBancada";
 import {
   ChevronLeft, ChevronRight, Copy, Keyboard, Minus, PanelLeft, Plus, Search, Settings, Sparkles, Square, Trash2, X,
 } from "lucide-react";
@@ -27,7 +27,7 @@ async function janela() {
 export { Marca };
 
 export function BarraTitulo({
-  esquema, rota, ir, trilha, alternarMenu, abrirConfig, abrirAtalhos, aoApagarItem, workspace, nav, zoom, mudarZoom,
+  esquema, rota, ir, trilha, alternarMenu, abrirConfig, abrirAtalhos, aoApagarItem, bancada, nav, zoom, mudarZoom,
 }: {
   /** tamanho da letra (zoom) em %; fora de 100% aparece na barra, com − e + e o número voltando a 100% */
   zoom: number;
@@ -35,8 +35,8 @@ export function BarraTitulo({
   /** voltar/avançar da janela com o foco: ficam aqui em cima, à vista mesmo com a barra lateral escondida */
   nav: Navegacao;
   abrirAtalhos: () => void;
-  /** seletor de workspace */
-  workspace?: React.ReactNode;
+  /** seletor de bancada */
+  bancada?: React.ReactNode;
   esquema: Esquema | null;
   rota: Rota;
   ir: (r: Rota) => void;
@@ -98,7 +98,7 @@ export function BarraTitulo({
         <button className="bt-btn" title={`Menu lateral (${combinacao("menu")})`} onClick={alternarMenu}><PanelLeft size={16} /></button>
         <button className="bt-btn" title={`Voltar (${combinacao("voltar")}) · botão direito: histórico`} onClick={nav.voltar} disabled={!nav.podeVoltar} onContextMenu={(e) => { e.preventDefault(); pHist.abrir(e); }}><ChevronLeft size={17} /></button>
         <button className="bt-btn" title={`Avançar (${combinacao("avancar")}) · botão direito: histórico`} onClick={nav.avancar} disabled={!nav.podeAvancar} onContextMenu={(e) => { e.preventDefault(); pHist.abrir(e); }}><ChevronRight size={17} /></button>
-        {workspace}
+        {bancada}
         <nav className="trilha" data-tauri-drag-region>
           {trilha.map((t, i) => (
             <span key={i} className="trilha-pedaco">
@@ -200,14 +200,14 @@ function BuscaRapida({ esquema, ir, aoFechar, inicial = "" }: { esquema: Esquema
         item: itens.find((i) => i.id === r.id) ?? r,
       }))
     : [];
-  // colou um link atelier:// ou um código que não está nesta bancada: abrir pelo link (acha a bancada certa)
+  // colou um link atelier:// ou um código que não está neste workspace: abrir pelo link (acha o workspace certo)
   const ehLink = RE_LINK.test(q.trim());
   const codigoSolto = q.trim().match(RE_CODIGO_SOLTO)?.[1].toLowerCase();
   const link = ehLink ? q.trim() : codigoSolto && !itens.some((i) => i.codigo === codigoSolto) ? linkDoc(codigoSolto) : null;
   const opcoes: { rotulo: string; icone: string; detalhe: string; rota?: Rota; acao?: string; link?: string; item?: { id: number; codigo: string; titulo: string; tipo_id: number | null; pasta?: string | null; favorito?: boolean } }[] = emAcoes
     ? acharAtalhos(q.slice(1)).map((a) => ({ rotulo: a.nome, icone: "⌨", detalhe: combinacao(a.id), acao: a.id }))
     : [
-    ...(link ? [{ rotulo: ehLink ? "Abrir o link" : `Procurar #${codigoSolto} nas outras bancadas`, icone: "🔗", detalhe: link, link }] : []),
+    ...(link ? [{ rotulo: ehLink ? "Abrir o link" : `Procurar #${codigoSolto} nos outros workspaces`, icone: "🔗", detalhe: link, link }] : []),
     ...recentes,
     ...tipos.map((t) => ({ rotulo: t.nome, icone: t.icone, detalhe: "tipo", rota: { v: "lista", tipo: t.id } as Rota })),
     ...itens.filter((it) => !recentes.some((r) => (r.rota as { id: number }).id === it.id)).map((it) => {
@@ -255,7 +255,7 @@ function BuscaRapida({ esquema, ir, aoFechar, inicial = "" }: { esquema: Esquema
               <span className="tipo-chip pequeno">{o.icone}</span>
               <span className="br-rotulo">{o.rotulo}</span>
               <span className="br-detalhe">{o.detalhe}</span>
-              {o.item && <BotaoWorkspace esquema={esquema} item={o.item} depois={aoFechar} />}
+              {o.item && <BotaoBancada esquema={esquema} item={o.item} depois={aoFechar} />}
             </button>
           ))}
           {opcoes.length === 0 && <div className="br-vazio">{emAcoes ? "Nenhuma ação com isso." : b ? "Nada encontrado." : "Nenhum documento ainda."}</div>}

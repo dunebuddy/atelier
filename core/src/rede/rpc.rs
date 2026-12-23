@@ -24,7 +24,7 @@ use crate::conversa::opcao_permissao_remota_permitida;
 
 use super::companion_rpc::{
     self as companion_rpc, ArquivoAlteradoWire, AssinaturaPermissaoV2Payload, CanalSwarmWire,
-    ConversaResumoWire, DiffUnificadoWire, EntradaWorkspaceWire, MensagemSwarmWire, PlanoItemWire,
+    ConversaResumoWire, DiffUnificadoWire, EntradaPastaTrabalhoWire, MensagemSwarmWire, PlanoItemWire,
     TarefaOrquestradorWire, verificar_assinatura_permissao_v2,
 };
 use super::tipos::{PapelDispositivo, serde_bytes_b64};
@@ -99,22 +99,26 @@ impl AcaoConversaRemota {
 #[serde(tag = "tipo", rename_all = "snake_case")]
 pub enum MensagemRpc {
     ConversaAssinar {
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         conversa_uuid: String,
     },
     ConversaDesassinar {
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         conversa_uuid: String,
     },
     ConversaStreaming {
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         conversa_uuid: String,
         mandatario_geracao: i64,
         evento: Value,
     },
     ConversaCmd {
         request_uuid: String,
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         conversa_uuid: String,
         geracao_esperada: i64,
         acao: AcaoConversaRemota,
@@ -136,7 +140,8 @@ pub enum MensagemRpc {
     },
     ConversaAnexoReq {
         request_uuid: String,
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         conversa_uuid: String,
         caminho_relativo: String,
     },
@@ -152,14 +157,16 @@ pub enum MensagemRpc {
     },
     ConversaBastaoPedir {
         request_uuid: String,
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         conversa_uuid: String,
         #[serde(default)]
         forcar_parar: bool,
     },
     ConversaBastaoCeder {
         request_uuid: String,
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         conversa_uuid: String,
         ok: bool,
         nova_geracao: i64,
@@ -175,7 +182,8 @@ pub enum MensagemRpc {
         mensagem_uuid: String,
         chamado_uuid: String,
         agente_uuid: String,
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         conversa_uuid: String,
         geracao_esperada: u64,
         licenca: LicencaRemota,
@@ -200,7 +208,8 @@ pub enum MensagemRpc {
         #[serde(default)]
         device_id: String,
         #[serde(default)]
-        bancadas_solicitadas: Vec<String>,
+        #[serde(rename = "bancadas_solicitadas")]
+        workspaces_solicitados: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ultimo_cursor_atencao: Option<i64>,
     },
@@ -215,7 +224,8 @@ pub enum MensagemRpc {
         #[serde(default)]
         vigencia_ate: i64,
         #[serde(default)]
-        bancadas_autorizadas: Vec<String>,
+        #[serde(rename = "bancadas_autorizadas")]
+        workspaces_autorizados: Vec<String>,
         #[serde(default)]
         servidor_unix: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -230,7 +240,8 @@ pub enum MensagemRpc {
     },
     ConversaListarReq {
         request_uuid: String,
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limite: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -250,7 +261,8 @@ pub enum MensagemRpc {
     /// da conversa) do primeiro evento que o app já tem; ausente = a página mais recente.
     ConversaHistoricoReq {
         request_uuid: String,
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         conversa_uuid: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         antes_de: Option<i64>,
@@ -273,7 +285,8 @@ pub enum MensagemRpc {
     },
     ConversaExplorarReq {
         request_uuid: String,
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         conversa_uuid: String,
         #[serde(default)]
         caminho_relativo: String,
@@ -291,7 +304,7 @@ pub enum MensagemRpc {
         request_uuid: String,
         ok: bool,
         #[serde(default)]
-        entradas: Vec<EntradaWorkspaceWire>,
+        entradas: Vec<EntradaPastaTrabalhoWire>,
         #[serde(default)]
         alterados: Vec<ArquivoAlteradoWire>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -303,7 +316,8 @@ pub enum MensagemRpc {
     },
     ConversaArquivoAbrirReq {
         request_uuid: String,
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         conversa_uuid: String,
         #[serde(default)]
         caminho_relativo: String,
@@ -371,7 +385,8 @@ pub enum MensagemRpc {
     },
     ConversaPlanoReq {
         request_uuid: String,
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         conversa_uuid: String,
     },
     ConversaPlanoResp {
@@ -386,7 +401,8 @@ pub enum MensagemRpc {
     },
     SwarmCanaisListarReq {
         request_uuid: String,
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
     },
     SwarmCanaisListarResp {
         request_uuid: String,
@@ -398,7 +414,8 @@ pub enum MensagemRpc {
     },
     SwarmCanalLerReq {
         request_uuid: String,
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         canal_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         apos_seq: Option<i64>,
@@ -417,7 +434,8 @@ pub enum MensagemRpc {
     },
     SwarmCanalResponderReq {
         request_uuid: String,
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         canal_id: String,
         texto: String,
     },
@@ -430,14 +448,16 @@ pub enum MensagemRpc {
         erro: Option<String>,
     },
     SinalAtencaoAssinar {
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         #[serde(default)]
         apos_cursor: i64,
     },
     SinalAtencao {
         cursor: i64,
         evento_id: String,
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         pendencia_tipo: String,
         destino: String,
         titulo: String,
@@ -447,11 +467,13 @@ pub enum MensagemRpc {
         payload: Option<Value>,
     },
     SinalAtencaoAck {
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         cursor: i64,
     },
     HandoffTela {
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         item_uuid: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -465,7 +487,8 @@ pub enum MensagemRpc {
 /// Último estado de Handoff de tela recebido da rede (sem geometria, apenas UUIDs).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct HandoffTelaInfo {
-    pub bancada_id: String,
+    #[serde(rename = "bancada_id")]
+    pub workspace_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_uuid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -505,7 +528,8 @@ pub struct ChatChamarResp {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ConversaBastaoCeder {
     pub request_uuid: String,
-    pub bancada_id: String,
+    #[serde(rename = "bancada_id")]
+    pub workspace_id: String,
     pub conversa_uuid: String,
     pub ok: bool,
     pub nova_geracao: i64,
@@ -640,7 +664,7 @@ pub struct ContextoPoliticaRpc<'a> {
     /// Kill-switch local (`preferencias.rede.controle_remoto_bloqueado`).
     pub controle_remoto_bloqueado: bool,
     /// Bancadas autorizadas para este par (relevante sobretudo para `Companion`).
-    pub bancadas_autorizadas: &'a [String],
+    pub workspaces_autorizados: &'a [String],
     /// Escrita e permissões liberadas para este celular: `!cfg.local.companions_somente_leitura.contains(device_id)`
     /// (estritamente local; a allowlist de bancadas e o kill-switch são checados à parte).
     pub companion_permitido: bool,
@@ -660,14 +684,14 @@ pub struct ContextoPoliticaRpc<'a> {
 #[derive(Clone, Debug)]
 pub enum OperacaoPoliticaRpc<'a> {
     Assinar {
-        bancada_id: &'a str,
+        workspace_id: &'a str,
     },
     Desassinar {
-        bancada_id: &'a str,
+        workspace_id: &'a str,
     },
     Cmd {
         request_uuid: &'a str,
-        bancada_id: &'a str,
+        workspace_id: &'a str,
         conversa_uuid: &'a str,
         acao: &'a AcaoConversaRemota,
         assinatura_permissao: Option<&'a AssinaturaPermissaoRemota>,
@@ -675,19 +699,19 @@ pub enum OperacaoPoliticaRpc<'a> {
     },
     /// RPCs do Companion v0.6.0 (`companion_rpc.rs`): `bancada_id` vazio = quadro sem bancada (hello).
     CompanionRpc {
-        bancada_id: &'a str,
+        workspace_id: &'a str,
     },
     Anexo {
-        bancada_id: &'a str,
+        workspace_id: &'a str,
     },
     BastaoPedir {
-        bancada_id: &'a str,
+        workspace_id: &'a str,
     },
     HandoffTela {
-        bancada_id: &'a str,
+        workspace_id: &'a str,
     },
     ChatChamar {
-        bancada_id: &'a str,
+        workspace_id: &'a str,
     },
 }
 
@@ -816,7 +840,7 @@ pub fn validar_resposta_somente_opcoes_spec(
     validar_uma_pergunta_opcoes_literais(spec, respostas)
 }
 
-fn validar_caminho_relativo_bancada_rpc(caminho: &str) -> Result<(), &'static str> {
+fn validar_caminho_relativo_workspace_rpc(caminho: &str) -> Result<(), &'static str> {
     let Some(resto) = caminho
         .strip_prefix("@bancada/")
         .or_else(|| caminho.strip_prefix("@bancada\\"))
@@ -872,15 +896,15 @@ pub fn validar_referencias_enviar_rpc(
             ));
         }
 
-        let eh_bancada = c == "@bancada" || c.starts_with("@bancada/") || c.starts_with("@bancada\\");
-        if eh_bancada {
+        let eh_workspace = c == "@bancada" || c.starts_with("@bancada/") || c.starts_with("@bancada\\");
+        if eh_workspace {
             if c == "@bancada" {
                 return Err(NegacaoPoliticaRpc::nova(
                     "referencia_caminho_proibido",
                     "referência deve apontar para um arquivo dentro de @bancada/",
                 ));
             }
-            validar_caminho_relativo_bancada_rpc(c)
+            validar_caminho_relativo_workspace_rpc(c)
                 .map_err(|m| NegacaoPoliticaRpc::nova("referencia_caminho_proibido", m))?;
         } else if papel == PapelDispositivo::Companion {
             return Err(NegacaoPoliticaRpc::nova(
@@ -922,15 +946,15 @@ pub fn validar_politica_rpc(
         ));
     }
 
-    let bancada_id = match op {
-        OperacaoPoliticaRpc::Assinar { bancada_id }
-        | OperacaoPoliticaRpc::Desassinar { bancada_id }
-        | OperacaoPoliticaRpc::Cmd { bancada_id, .. }
-        | OperacaoPoliticaRpc::Anexo { bancada_id }
-        | OperacaoPoliticaRpc::BastaoPedir { bancada_id }
-        | OperacaoPoliticaRpc::HandoffTela { bancada_id }
-        | OperacaoPoliticaRpc::CompanionRpc { bancada_id }
-        | OperacaoPoliticaRpc::ChatChamar { bancada_id } => bancada_id,
+    let workspace_id = match op {
+        OperacaoPoliticaRpc::Assinar { workspace_id }
+        | OperacaoPoliticaRpc::Desassinar { workspace_id }
+        | OperacaoPoliticaRpc::Cmd { workspace_id, .. }
+        | OperacaoPoliticaRpc::Anexo { workspace_id }
+        | OperacaoPoliticaRpc::BastaoPedir { workspace_id }
+        | OperacaoPoliticaRpc::HandoffTela { workspace_id }
+        | OperacaoPoliticaRpc::CompanionRpc { workspace_id }
+        | OperacaoPoliticaRpc::ChatChamar { workspace_id } => workspace_id,
     };
 
     // 2b. RPCs do Companion v0.6.0 existem só para o papel `Companion` (nunca `Par`, nunca `Librarian`).
@@ -946,12 +970,12 @@ pub fn validar_politica_rpc(
     // 3. Regras específicas de Companion: escopo de bancadas autorizadas, sem Bastão, sem Trocar,
     //    opt-in explícito para Enviar/Permissao e assinatura Ed25519 + hash + validade em Permissao.
     if ctx.papel_autenticado == PapelDispositivo::Companion {
-        let sem_bancada =
-            matches!(op, OperacaoPoliticaRpc::CompanionRpc { .. }) && bancada_id.is_empty();
-        if !sem_bancada && !ctx.bancadas_autorizadas.iter().any(|b| b == bancada_id) {
+        let sem_workspace =
+            matches!(op, OperacaoPoliticaRpc::CompanionRpc { .. }) && workspace_id.is_empty();
+        if !sem_workspace && !ctx.workspaces_autorizados.iter().any(|b| b == workspace_id) {
             return Err(NegacaoPoliticaRpc::nova(
                 "bancada_nao_autorizada",
-                format!("companion não está autorizado para a bancada '{bancada_id}'"),
+                format!("companion não está autorizado para o workspace '{workspace_id}'"),
             ));
         }
 
@@ -1150,7 +1174,7 @@ fn validar_segmento_uuid(seg: &str) -> Result<(), String> {
 /// - o alvo deve existir, ser arquivo regular dentro de `<bancada>/conversas/<conversa_uuid>` e ter
 ///   tamanho `<= MAX_BYTES_ANEXO_RPC` (2 MiB).
 pub fn validar_caminho_anexo_conversa(
-    bancada_dir: &Path,
+    workspace_dir: &Path,
     conversa_uuid: &str,
     caminho_relativo: &str,
 ) -> Result<(PathBuf, String), String> {
@@ -1191,7 +1215,7 @@ pub fn validar_caminho_anexo_conversa(
         return Err("caminho relativo de anexo vazio".into());
     }
 
-    let conversas_dir = bancada_dir.join("conversas");
+    let conversas_dir = workspace_dir.join("conversas");
     let meta_convs = std::fs::symlink_metadata(&conversas_dir)
         .map_err(|_| "pasta de conversas não encontrada".to_string())?;
     if meta_convs.file_type().is_symlink() || !meta_convs.is_dir() {
@@ -1250,11 +1274,11 @@ pub fn validar_caminho_anexo_conversa(
 
 /// Valida e lê um anexo de conversa devolvendo `(mime, dados_b64)`.
 pub fn ler_anexo_conversa_seguro(
-    bancada_dir: &Path,
+    workspace_dir: &Path,
     conversa_uuid: &str,
     caminho_relativo: &str,
 ) -> Result<(String, String), String> {
-    let (caminho, mime) = validar_caminho_anexo_conversa(bancada_dir, conversa_uuid, caminho_relativo)?;
+    let (caminho, mime) = validar_caminho_anexo_conversa(workspace_dir, conversa_uuid, caminho_relativo)?;
     let bytes = std::fs::read(&caminho).map_err(|e| format!("falha ao ler anexo: {e}"))?;
     if bytes.len() as u64 > MAX_BYTES_ANEXO_RPC {
         return Err(format!(
@@ -1279,13 +1303,13 @@ mod testes {
     fn ctx_base<'a>(
         papel: PapelDispositivo,
         pub_key: [u8; 32],
-        bancadas: &'a [String],
+        workspaces: &'a [String],
     ) -> ContextoPoliticaRpc<'a> {
         ContextoPoliticaRpc {
             papel_autenticado: papel,
             par_pub_tls: pub_key,
             controle_remoto_bloqueado: false,
-            bancadas_autorizadas: bancadas,
+            workspaces_autorizados: workspaces,
             companion_permitido: false,
             agora_unix: 1_700_000_000,
             sha256_comando_real: None,
@@ -1336,7 +1360,7 @@ mod testes {
 
     #[test]
     fn tirar_da_fila_segue_politica_de_enviar() {
-        let bancadas = ["banc-1".to_string()];
+        let workspaces = ["banc-1".to_string()];
         let acao = AcaoConversaRemota::TirarDaFila { id: 42 };
         assert_eq!(
             serde_json::to_value(&acao).unwrap(),
@@ -1356,7 +1380,7 @@ mod testes {
             (Par, true, true, Some("controle_remoto_bloqueado")),
             (Companion, true, true, Some("controle_remoto_bloqueado")),
         ] {
-            let mut ctx = ctx_base(papel, [0; 32], &bancadas);
+            let mut ctx = ctx_base(papel, [0; 32], &workspaces);
             ctx.companion_permitido = permitido;
             ctx.controle_remoto_bloqueado = bloqueado;
             let validar = |acao| {
@@ -1364,7 +1388,7 @@ mod testes {
                     &ctx,
                     OperacaoPoliticaRpc::Cmd {
                         request_uuid: "r-fila",
-                        bancada_id: "banc-1",
+                        workspace_id: "banc-1",
                         conversa_uuid: "c1",
                         acao,
                         assinatura_permissao: None,
@@ -1395,7 +1419,7 @@ mod testes {
             &ctx,
             OperacaoPoliticaRpc::Cmd {
                 request_uuid: "r1",
-                bancada_id: "banc-1",
+                workspace_id: "banc-1",
                 conversa_uuid: "c1",
                 acao: &cmd_enviar,
                 assinatura_permissao: None,
@@ -1408,7 +1432,7 @@ mod testes {
         let neg_bastao = validar_politica_rpc(
             &ctx,
             OperacaoPoliticaRpc::BastaoPedir {
-                bancada_id: "banc-1",
+                workspace_id: "banc-1",
             },
         )
         .unwrap_err();
@@ -1417,7 +1441,7 @@ mod testes {
         let neg_assinar = validar_politica_rpc(
             &ctx,
             OperacaoPoliticaRpc::Assinar {
-                bancada_id: "banc-1",
+                workspace_id: "banc-1",
             },
         )
         .unwrap_err();
@@ -1426,7 +1450,7 @@ mod testes {
         let neg_anexo = validar_politica_rpc(
             &ctx,
             OperacaoPoliticaRpc::Anexo {
-                bancada_id: "banc-1",
+                workspace_id: "banc-1",
             },
         )
         .unwrap_err();
@@ -1441,7 +1465,7 @@ mod testes {
         let ctx = ctx_base(PapelDispositivo::Librarian, pub_k, &bancs);
 
         assert_eq!(
-            validar_politica_rpc(&ctx, OperacaoPoliticaRpc::Assinar { bancada_id: "banc-1" })
+            validar_politica_rpc(&ctx, OperacaoPoliticaRpc::Assinar { workspace_id: "banc-1" })
                 .unwrap_err()
                 .codigo,
             "papel_nao_autorizado"
@@ -1451,7 +1475,7 @@ mod testes {
                 &ctx,
                 OperacaoPoliticaRpc::Cmd {
                     request_uuid: "r1",
-                    bancada_id: "banc-1",
+                    workspace_id: "banc-1",
                     conversa_uuid: "c1",
                     acao: &AcaoConversaRemota::Parar,
                     assinatura_permissao: None,
@@ -1463,19 +1487,19 @@ mod testes {
             "papel_nao_autorizado"
         );
         assert_eq!(
-            validar_politica_rpc(&ctx, OperacaoPoliticaRpc::BastaoPedir { bancada_id: "banc-1" })
+            validar_politica_rpc(&ctx, OperacaoPoliticaRpc::BastaoPedir { workspace_id: "banc-1" })
                 .unwrap_err()
                 .codigo,
             "papel_nao_autorizado"
         );
         assert_eq!(
-            validar_politica_rpc(&ctx, OperacaoPoliticaRpc::Anexo { bancada_id: "banc-1" })
+            validar_politica_rpc(&ctx, OperacaoPoliticaRpc::Anexo { workspace_id: "banc-1" })
                 .unwrap_err()
                 .codigo,
             "papel_nao_autorizado"
         );
         assert_eq!(
-            validar_politica_rpc(&ctx, OperacaoPoliticaRpc::HandoffTela { bancada_id: "banc-1" })
+            validar_politica_rpc(&ctx, OperacaoPoliticaRpc::HandoffTela { workspace_id: "banc-1" })
                 .unwrap_err()
                 .codigo,
             "papel_nao_autorizado"
@@ -1495,7 +1519,7 @@ mod testes {
             validar_politica_rpc(
                 &ctx,
                 OperacaoPoliticaRpc::Assinar {
-                    bancada_id: "banc-proibida",
+                    workspace_id: "banc-proibida",
                 },
             )
             .unwrap_err()
@@ -1505,7 +1529,7 @@ mod testes {
 
         // Bastão proibido para Companion
         assert_eq!(
-            validar_politica_rpc(&ctx, OperacaoPoliticaRpc::BastaoPedir { bancada_id: "banc-ok" })
+            validar_politica_rpc(&ctx, OperacaoPoliticaRpc::BastaoPedir { workspace_id: "banc-ok" })
                 .unwrap_err()
                 .codigo,
             "papel_nao_autorizado"
@@ -1517,7 +1541,7 @@ mod testes {
                 &ctx,
                 OperacaoPoliticaRpc::Cmd {
                     request_uuid: "r-trocar",
-                    bancada_id: "banc-ok",
+                    workspace_id: "banc-ok",
                     conversa_uuid: "c1",
                     acao: &AcaoConversaRemota::Trocar {
                         agente: "codex".into(),
@@ -1536,7 +1560,7 @@ mod testes {
             &ctx,
             OperacaoPoliticaRpc::Cmd {
                 request_uuid: "r-parar",
-                bancada_id: "banc-ok",
+                workspace_id: "banc-ok",
                 conversa_uuid: "c1",
                 acao: &AcaoConversaRemota::Parar,
                 assinatura_permissao: None,
@@ -1556,7 +1580,7 @@ mod testes {
                 &ctx,
                 OperacaoPoliticaRpc::Cmd {
                     request_uuid: "r-env",
-                    bancada_id: "banc-ok",
+                    workspace_id: "banc-ok",
                     conversa_uuid: "c1",
                     acao: &enviar,
                     assinatura_permissao: None,
@@ -1574,7 +1598,7 @@ mod testes {
             &ctx,
             OperacaoPoliticaRpc::Cmd {
                 request_uuid: "r-env2",
-                bancada_id: "banc-ok",
+                workspace_id: "banc-ok",
                 conversa_uuid: "c1",
                 acao: &enviar,
                 assinatura_permissao: None,
@@ -1603,7 +1627,7 @@ mod testes {
                 &ctx,
                 OperacaoPoliticaRpc::Cmd {
                     request_uuid: "r-p1",
-                    bancada_id: "banc-ok",
+                    workspace_id: "banc-ok",
                     conversa_uuid: "c1",
                     acao: &acao_always,
                     assinatura_permissao: Some(&sig_always),
@@ -1631,7 +1655,7 @@ mod testes {
                 &ctx,
                 OperacaoPoliticaRpc::Cmd {
                     request_uuid: "r-p2",
-                    bancada_id: "banc-ok",
+                    workspace_id: "banc-ok",
                     conversa_uuid: "c1",
                     acao: &acao_exp,
                     assinatura_permissao: Some(&sig_exp),
@@ -1657,7 +1681,7 @@ mod testes {
                 &ctx,
                 OperacaoPoliticaRpc::Cmd {
                     request_uuid: "r-p3",
-                    bancada_id: "banc-ok",
+                    workspace_id: "banc-ok",
                     conversa_uuid: "c1",
                     acao: &acao_hash,
                     assinatura_permissao: Some(&sig_hash),
@@ -1682,7 +1706,7 @@ mod testes {
                 &ctx,
                 OperacaoPoliticaRpc::Cmd {
                     request_uuid: "r-p4",
-                    bancada_id: "banc-ok",
+                    workspace_id: "banc-ok",
                     conversa_uuid: "c1",
                     acao: &acao_ok,
                     assinatura_permissao: Some(&sig_falsa),
@@ -1700,7 +1724,7 @@ mod testes {
             &ctx,
             OperacaoPoliticaRpc::Cmd {
                 request_uuid: "r-p5",
-                bancada_id: "banc-ok",
+                workspace_id: "banc-ok",
                 conversa_uuid: "c1",
                 acao: &acao_ok,
                 assinatura_permissao: Some(&sig_valida),
@@ -1729,7 +1753,7 @@ mod testes {
                 &ctx,
                 OperacaoPoliticaRpc::Cmd {
                     request_uuid: "r-par-always",
-                    bancada_id: "banc-1",
+                    workspace_id: "banc-1",
                     conversa_uuid: "c1",
                     acao: &acao,
                     assinatura_permissao: None,
@@ -1787,7 +1811,7 @@ mod testes {
         let sig = assinar_permissao_remota(&sk, "r1", "c1", 1, "allow_once", &sha256_comando_hex("echo hi"), 2000);
         let msg = MensagemRpc::ConversaCmd {
             request_uuid: "r1".into(),
-            bancada_id: "b1".into(),
+            workspace_id: "b1".into(),
             conversa_uuid: "c1".into(),
             geracao_esperada: 1,
             acao: AcaoConversaRemota::Permissao {
@@ -1828,7 +1852,7 @@ mod testes {
             &ctx,
             OperacaoPoliticaRpc::Cmd {
                 request_uuid: "r-resp-0",
-                bancada_id: "banc-ok",
+                workspace_id: "banc-ok",
                 conversa_uuid: "c1",
                 acao: &AcaoConversaRemota::Responder {
                     evento: 0,
@@ -1847,7 +1871,7 @@ mod testes {
             &ctx,
             OperacaoPoliticaRpc::Cmd {
                 request_uuid: "r-resp-1",
-                bancada_id: "banc-ok",
+                workspace_id: "banc-ok",
                 conversa_uuid: "c1",
                 acao: &AcaoConversaRemota::Responder {
                     evento: 0,
@@ -1865,7 +1889,7 @@ mod testes {
             &ctx,
             OperacaoPoliticaRpc::Cmd {
                 request_uuid: "r-resp-2",
-                bancada_id: "banc-ok",
+                workspace_id: "banc-ok",
                 conversa_uuid: "c1",
                 acao: &AcaoConversaRemota::Responder {
                     evento: 0,
@@ -1883,7 +1907,7 @@ mod testes {
             &ctx,
             OperacaoPoliticaRpc::Cmd {
                 request_uuid: "r-resp-3",
-                bancada_id: "banc-ok",
+                workspace_id: "banc-ok",
                 conversa_uuid: "c1",
                 acao: &AcaoConversaRemota::Responder {
                     evento: 0,
@@ -1901,7 +1925,7 @@ mod testes {
             &ctx,
             OperacaoPoliticaRpc::Cmd {
                 request_uuid: "r-resp-4",
-                bancada_id: "banc-ok",
+                workspace_id: "banc-ok",
                 conversa_uuid: "c1",
                 acao: &AcaoConversaRemota::Responder {
                     evento: 0,
@@ -1941,7 +1965,7 @@ mod testes {
                 &ctx_comp,
                 OperacaoPoliticaRpc::Cmd {
                     request_uuid: "r-lfi",
-                    bancada_id: "banc-ok",
+                    workspace_id: "banc-ok",
                     conversa_uuid: "c1",
                     acao: &acao,
                     assinatura_permissao: None,
@@ -1965,7 +1989,7 @@ mod testes {
             &ctx_comp,
             OperacaoPoliticaRpc::Cmd {
                 request_uuid: "r-lfi-ok",
-                bancada_id: "banc-ok",
+                workspace_id: "banc-ok",
                 conversa_uuid: "c1",
                 acao: &acao_ok,
                 assinatura_permissao: None,
@@ -1986,7 +2010,7 @@ mod testes {
                 &ctx_par,
                 OperacaoPoliticaRpc::Cmd {
                     request_uuid: "r-par-trav",
-                    bancada_id: "banc-ok",
+                    workspace_id: "banc-ok",
                     conversa_uuid: "c1",
                     acao: &acao_par_trav,
                     assinatura_permissao: None,
@@ -2025,7 +2049,7 @@ mod testes {
                 &ctx,
                 OperacaoPoliticaRpc::Cmd {
                     request_uuid: "r-ttl-exc",
-                    bancada_id: "banc-ok",
+                    workspace_id: "banc-ok",
                     conversa_uuid: "c1",
                     acao: &acao_exc,
                     assinatura_permissao: Some(&sig_exc),
@@ -2051,7 +2075,7 @@ mod testes {
             &ctx,
             OperacaoPoliticaRpc::Cmd {
                 request_uuid: "r-ttl-ok",
-                bancada_id: "banc-ok",
+                workspace_id: "banc-ok",
                 conversa_uuid: "c1",
                 acao: &acao_ok,
                 assinatura_permissao: Some(&sig_ok),

@@ -5,7 +5,7 @@
 export interface DefAtalho {
   id: string;
   nome: string;
-  grupo: "Geral" | "Navegação" | "Painel de trabalho" | "Workspaces";
+  grupo: "Geral" | "Navegação" | "Painel de trabalho" | "Bancadas";
   padrao: string;
   /** combinações que também valem enquanto o atalho não foi mudado (o jeito antigo do atelier, ou outro do VS Code) */
   extras?: string[];
@@ -28,7 +28,7 @@ export const ATALHOS: DefAtalho[] = [
   { id: "ditar", nome: "Ditar por voz (escreve onde estiver o cursor; segurado, grava enquanto segura)", grupo: "Geral", padrao: "F9", tags: "ditado microfone falar voz gravar áudio transcrever" },
   { id: "terminal", nome: "Novo terminal", grupo: "Geral", padrao: "Ctrl+Shift+`", tags: "shell console prompt powershell abrir terminal" },
   { id: "ir-terminal", nome: "Ir para o terminal (abre um, se não há)", grupo: "Geral", padrao: "Ctrl+`", tags: "shell console focar terminal agente" },
-  { id: "explorador", nome: "Explorador da pasta do workspace", grupo: "Geral", padrao: "Ctrl+Shift+E", tags: "arquivos pastas árvore explorer" },
+  { id: "explorador", nome: "Explorador da pasta da bancada", grupo: "Geral", padrao: "Ctrl+Shift+E", tags: "arquivos pastas árvore explorer" },
   { id: "zoom-mais", nome: "Letra maior", grupo: "Geral", padrao: "Ctrl+=", tags: "zoom aumentar fonte tamanho" },
   { id: "zoom-menos", nome: "Letra menor", grupo: "Geral", padrao: "Ctrl+-", tags: "zoom diminuir fonte tamanho" },
   { id: "zoom-normal", nome: "Letra no tamanho normal", grupo: "Geral", padrao: "Ctrl+0", tags: "zoom voltar fonte tamanho padrão" },
@@ -56,10 +56,10 @@ export const ATALHOS: DefAtalho[] = [
   { id: "desempilhar", dois: "↑", nome: "Fita: tirar da coluna", grupo: "Painel de trabalho", padrao: "Ctrl+Alt+↑", tags: "coluna separar" },
   { id: "promover", dois: "Enter", nome: "Tile: virar a janela principal", grupo: "Painel de trabalho", padrao: "Ctrl+Alt+Enter", tags: "principal grande destaque" },
   // sem tecla de fábrica: pela lista de ações (Ctrl+Shift+P); dá para pôr uma em Configurações → Atalhos
-  { id: "painel-padrao", nome: "Usar este painel como o padrão dos workspaces novos", grupo: "Workspaces", padrao: "", tags: "painel padrão modelo layout formato salvar definir começar workspace novo template" },
-  { id: "visao-geral", dois: "W", nome: "Visão geral dos workspaces", grupo: "Workspaces", padrao: "Ctrl+R", extras: ["Ctrl+Shift+O"], tags: "workspaces recentes todos abertos overview trocar" },
-  { id: "workspace-proximo", nome: "Próximo workspace aberto", grupo: "Workspaces", padrao: "Ctrl+Alt+PgDn", tags: "trocar workspace seguinte" },
-  { id: "workspace-anterior", nome: "Workspace anterior", grupo: "Workspaces", padrao: "Ctrl+Alt+PgUp", tags: "trocar workspace anterior" },
+  { id: "painel-padrao", nome: "Usar este painel como o padrão das bancadas novas", grupo: "Bancadas", padrao: "", tags: "painel padrão modelo layout formato salvar definir começar bancada nova template" },
+  { id: "visao-geral", dois: "W", nome: "Visão geral das bancadas", grupo: "Bancadas", padrao: "Ctrl+R", extras: ["Ctrl+Shift+O"], tags: "bancadas recentes todos abertos overview trocar" },
+  { id: "workspace-proximo", nome: "Próxima bancada", grupo: "Bancadas", padrao: "Ctrl+Alt+PgDn", tags: "trocar bancada seguinte" },
+  { id: "workspace-anterior", nome: "Bancada anterior", grupo: "Bancadas", padrao: "Ctrl+Alt+PgUp", tags: "trocar bancada anterior" },
 ];
 
 let mudados: Record<string, string> = {};
@@ -119,12 +119,12 @@ export function bate(id: string, e: KeyboardEvent): boolean {
 const FORA_DO_TERMINAL = new Set(["busca", "acoes", "buscar-texto", "config", "explorador", "zen", "maximizar"]);
 const DO_TERMINAL = new Set(["fechar-janela", "visao-geral"]);
 
-/** Atalho que vale também com o foco num terminal, que senão engoliria a tecla: os do painel e dos workspaces
+/** Atalho que vale também com o foco num terminal, que senão engoliria a tecla: os do painel e das bancadas
  *  (andar na fita, mover, dividir...) e os de `FORA_DO_TERMINAL`. */
 export function doPainel(e: KeyboardEvent): boolean {
   // Ctrl+Alt+letra/número é o AltGr do teclado (ABNT2: ?, °, ¹...): fica com o terminal
   if (e.ctrlKey && e.altKey && !e.shiftKey && /^(Key|Digit)/.test(e.code)) return false;
-  return ATALHOS.some((a) => (FORA_DO_TERMINAL.has(a.id) || a.grupo === "Painel de trabalho" || a.grupo === "Workspaces") && !DO_TERMINAL.has(a.id) && bate(a.id, e));
+  return ATALHOS.some((a) => (FORA_DO_TERMINAL.has(a.id) || a.grupo === "Painel de trabalho" || a.grupo === "Bancadas") && !DO_TERMINAL.has(a.id) && bate(a.id, e));
 }
 
 /** Qual atalho usa esta combinação (para avisar de conflito). */

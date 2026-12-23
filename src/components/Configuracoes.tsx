@@ -4,7 +4,7 @@ import {
   MessageSquare, Mic, Monitor, Network, Package, Palette, Plug, RefreshCw, Search, Shapes,
   SquareTerminal, Workflow, X,
 } from "lucide-react";
-import { api, type Bancada, type Esquema, type Preferencias, type ResultadoCriarRede, type TemaArquivo } from "../api";
+import { api, type Workspace, type Esquema, type Preferencias, type ResultadoCriarRede, type TemaArquivo } from "../api";
 import { buscarConfig, normalizarTexto, type ResultadoBuscaConfig } from "../buscaConfig";
 import { avisar, falhou, type Tema } from "../ui";
 import { abrirArquivo } from "./conversa/Markdown";
@@ -23,9 +23,9 @@ import {
 import { SecaoAparencia } from "./config/SecaoAparencia";
 import { SecaoEspaco } from "./config/SecaoEspaco";
 import { SecaoAgentes } from "./config/SecaoAgentes";
-import { SecaoBancadas, SecaoSistema, SecaoSobre, SecaoTerminal } from "./config/SecaoMaquina";
+import { SecaoWorkspaces, SecaoSistema, SecaoSobre, SecaoTerminal } from "./config/SecaoMaquina";
 import { SecaoAtualizacoes } from "./config/SecaoAtualizacoes";
-import { SecaoEstaBancada, SecaoTipos } from "./config/SecaoBancada";
+import { SecaoEsteWorkspace, SecaoTipos } from "./config/SecaoWorkspace";
 import "./config/config.css";
 
 export type { SecaoConfig };
@@ -60,18 +60,18 @@ export function Configuracoes({
   irTipo,
   aoMudarEsquema,
   aoFechar,
-  aoTrocarBancada,
+  aoTrocarWorkspace,
   prefs,
   mudarPrefs,
-  bancada,
+  workspace,
   configCaminho,
   recarregarConfig,
   recuperacaoPendente = null,
   setRecuperacaoPendente,
 }: {
   inicial?: SecaoConfig;
-  /** a bancada aberta (para as configurações dela) */
-  bancada: Bancada | null;
+  /** o workspace aberto (para as configurações dele) */
+  workspace: Workspace | null;
   prefs: Preferencias | null;
   mudarPrefs: (d: Partial<Preferencias>) => void;
   configCaminho?: string | null;
@@ -84,11 +84,11 @@ export function Configuracoes({
   recarregarTemas: () => void;
   setTema: (t: Tema) => void;
   aoFechar: () => void;
-  aoTrocarBancada: () => void;
+  aoTrocarWorkspace: () => void;
   recuperacaoPendente?: ResultadoCriarRede | null;
   setRecuperacaoPendente?: (r: ResultadoCriarRede | null) => void;
 }) {
-  const destinoInicial = useMemo(() => resolverInicial(inicial, bancada != null), [inicial, bancada]);
+  const destinoInicial = useMemo(() => resolverInicial(inicial, workspace != null), [inicial, workspace]);
   const [secao, setSecao] = useState<SecaoCanonica>(destinoInicial.secao);
   const [abaAgentes, setAbaAgentes] = useState<AbaAgentes>(destinoInicial.abaAgentes ?? "clis");
   const [busca, setBusca] = useState("");
@@ -149,12 +149,12 @@ export function Configuracoes({
     }
   }, [destinoInicial]);
 
-  // se a bancada fechar enquanto estava numa seção dela, volta para Aparência
+  // se o workspace fechar enquanto estava numa seção dela, volta para Aparência
   useEffect(() => {
-    if (!bancada && (secao === "bancada" || secao === "tipos")) {
+    if (!workspace && (secao === "workspace" || secao === "tipos")) {
       setSecao("aparencia");
     }
-  }, [bancada, secao]);
+  }, [workspace, secao]);
 
   const caminho = configCaminho ?? caminhoLocal;
   useEffect(() => {
@@ -163,8 +163,8 @@ export function Configuracoes({
   }, [configCaminho]);
 
   const resultados = useMemo(
-    () => buscarConfig(busca, { incluirBancada: bancada != null }),
-    [busca, bancada],
+    () => buscarConfig(busca, { incluirWorkspace: workspace != null }),
+    [busca, workspace],
   );
   useEffect(() => { setSelecionado(0); }, [busca]);
 
@@ -290,7 +290,7 @@ export function Configuracoes({
   };
 
   const meta = META_SECAO[secao];
-  const gruposVisiveis = GRUPOS_CONFIG.filter((g) => !g.soComBancada || bancada != null);
+  const gruposVisiveis = GRUPOS_CONFIG.filter((g) => !g.soComWorkspace || workspace != null);
 
   return (
     <div className="modal-fundo" onMouseDown={(e) => e.target === e.currentTarget && tentarFechar()}>
@@ -298,11 +298,11 @@ export function Configuracoes({
         <nav className="config-nav" aria-label="Seções de configuração">
           <div className="cfg-nav-lista">
             {gruposVisiveis.map((g) => (
-              <div key={g.id} className={`cfg-nav-grupo${g.id === "bancada" ? " bancada" : ""}`}>
+              <div key={g.id} className={`cfg-nav-grupo${g.id === "workspace" ? " workspace" : ""}`}>
                 <div className="cfg-nav-grupo-cabeca">
                   <span className="cfg-nav-grupo-titulo">{g.titulo}</span>
-                  {g.id === "bancada" && bancada && (
-                    <span className="cfg-nav-bancada-nome" title={bancada.nome}>{bancada.nome}</span>
+                  {g.id === "workspace" && workspace && (
+                    <span className="cfg-nav-workspace-nome" title={workspace.nome}>{workspace.nome}</span>
                   )}
                 </div>
                 {g.itens.map((it) => {
@@ -449,7 +449,7 @@ export function Configuracoes({
                           <strong>{r.titulo}</strong>
                           <div className="config-resultado-meta">
                             <span className="config-resultado-secao">{r.secaoNome}</span>
-                            <SeloEscopo escopo={r.escopo} nomeBancada={bancada?.nome} compacto />
+                            <SeloEscopo escopo={r.escopo} nomeWorkspace={workspace?.nome} compacto />
                           </div>
                         </div>
                         <span className="config-resultado-desc">{r.descricao}</span>
@@ -473,7 +473,7 @@ export function Configuracoes({
                   titulo={meta.titulo}
                   subtitulo={meta.subtitulo}
                   escopo={meta.escopo}
-                  nomeBancada={bancada?.nome}
+                  nomeWorkspace={workspace?.nome}
                 />
 
                 {secao === "aparencia" && (
@@ -514,7 +514,7 @@ export function Configuracoes({
                     prefs={prefs}
                     mudar={mudarPrefs}
                     aoIrParaSecao={(s) => {
-                      const d = resolverInicial(s, bancada != null);
+                      const d = resolverInicial(s, workspace != null);
                       irParaSecao(d.secao, { aba: d.abaAgentes, alvo: d.alvo });
                     }}
                   />
@@ -551,9 +551,9 @@ export function Configuracoes({
                   />
                 )}
 
-                {secao === "bancadas" && (
-                  <SecaoBancadas
-                    aoTrocar={aoTrocarBancada}
+                {secao === "workspaces" && (
+                  <SecaoWorkspaces
+                    aoTrocar={aoTrocarWorkspace}
                     aoIrRede={() => irParaSecao("rede")}
                   />
                 )}
@@ -563,7 +563,7 @@ export function Configuracoes({
                     <SecaoRede
                       recuperacaoPendente={recuperacaoPendente}
                       setRecuperacaoPendente={setRecuperacaoPendente}
-                      aoIrBancadas={() => irParaSecao("bancadas")}
+                      aoIrWorkspaces={() => irParaSecao("workspaces")}
                     />
                   </div>
                 )}
@@ -580,15 +580,15 @@ export function Configuracoes({
 
                 {secao === "sobre" && <SecaoSobre />}
 
-                {secao === "bancada" && bancada && (
-                  <SecaoEstaBancada
-                    bancada={bancada}
+                {secao === "workspace" && workspace && (
+                  <SecaoEsteWorkspace
+                    workspace={workspace}
                     aoFechar={tentarFechar}
-                    aoIrBancadas={() => irParaSecao("bancadas")}
+                    aoIrWorkspaces={() => irParaSecao("workspaces")}
                   />
                 )}
 
-                {secao === "tipos" && bancada && (
+                {secao === "tipos" && workspace && (
                   <SecaoTipos esquema={esquema} irTipo={irTipo} aoMudarEsquema={aoMudarEsquema} />
                 )}
               </div>

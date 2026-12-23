@@ -36,16 +36,16 @@ pub fn disse(canal: i64, id: i64) {
 }
 
 /// Um agente apareceu, ou mudou a situação, o título ou o papel dele.
-pub fn agente_mudou(bancada: &str, conversa: i64) {
+pub fn agente_mudou(workspace: &str, conversa: i64) {
     mandar(|| {
-        let c = da_bancada(&conexao(bancada)?, &format!("c.id = {conversa}"))?.pop().ok_or_else(|| Erro::NaoEncontrado(format!("conversa {conversa}")))?;
+        let c = do_workspace(&conexao(workspace)?, &format!("c.id = {conversa}"))?.pop().ok_or_else(|| Erro::NaoEncontrado(format!("conversa {conversa}")))?;
         let snap = estado_rede();
         let (a, ident, local) = banco::com(|b| {
-            let a = c.conhecer(b, bancada)?;
+            let a = c.conhecer(b, workspace)?;
             let ident = identidade(b, a.id)?;
             Ok((a, ident, sync::device_local(b)?.device_id))
         })?;
-        Ok(json!({ "op": "agente", "agente": agente(&snap, &local, &banco::nome_da_bancada(bancada), &c, &a, &ident) }))
+        Ok(json!({ "op": "agente", "agente": agente(&snap, &local, &banco::nome_do_workspace(workspace), &c, &a, &ident) }))
     });
 }
 
@@ -68,12 +68,12 @@ pub fn notificar_mudanca_remota(canais_afetados: &[String]) {
         }
     }
     if tudo {
-        bancadas_mudaram();
+        workspaces_mudaram();
     }
 }
 
 /// As bancadas mudaram de nome, ou são outras: as telas pedem tudo de novo.
-pub fn bancadas_mudaram() {
+pub fn workspaces_mudaram() {
     mandar(|| Ok(json!({ "op": "atrasou" })));
 }
 
@@ -81,7 +81,7 @@ pub fn bancadas_mudaram() {
 pub fn agente_saiu(a: &Agente) {
     mandar(|| {
         let uuid = banco::com_sem_sync(|c| Ok(identidade(c, a.id)?.uuid))?;
-        Ok(json!({ "op": "saiu", "id": a.endereco, "ficou": a.passou.then(|| apagada(a, &banco::nome_da_bancada(&a.bancada), &uuid)) }))
+        Ok(json!({ "op": "saiu", "id": a.endereco, "ficou": a.passou.then(|| apagada(a, &banco::nome_do_workspace(&a.workspace), &uuid)) }))
     });
 }
 
@@ -116,16 +116,16 @@ pub fn situacao(v: &Viva) -> &'static str {
 
 /// A conversa tem aba aberta, ou trabalha, ou espera o Paulo.
 pub fn conectado(a: &Agente) -> bool {
-    a.conversa.and_then(|n| viva_se_houver(&a.bancada, n)).is_some_and(|v| situacao(&v) != "fechada")
+    a.conversa.and_then(|n| viva_se_houver(&a.workspace, n)).is_some_and(|v| situacao(&v) != "fechada")
 }
 
-pub fn ocupado(bancada: &str, conversa: i64) -> bool {
-    viva_se_houver(bancada, conversa).is_some_and(|v| { let q = v.quadro.lock().unwrap_or_else(|e| e.into_inner()); q.trabalhando || q.iniciando })
+pub fn ocupado(workspace: &str, conversa: i64) -> bool {
+    viva_se_houver(workspace, conversa).is_some_and(|v| { let q = v.quadro.lock().unwrap_or_else(|e| e.into_inner()); q.trabalhando || q.iniciando })
 }
 
 /// O turno que ele faz agora é por causa deste canal: foi chamado nele, ou lê as respostas do que perguntou nele.
 pub fn trabalha_em(a: &Agente, canal: i64) -> bool {
-    let Some(v) = a.conversa.and_then(|n| viva_se_houver(&a.bancada, n)) else { return false };
+    let Some(v) = a.conversa.and_then(|n| viva_se_houver(&a.workspace, n)) else { return false };
     let q = v.quadro.lock().unwrap_or_else(|e| e.into_inner());
     (q.trabalhando || q.iniciando)
         && q.eventos.iter().rev().find(|e| matches!(e["tipo"].as_str(), Some("usuario" | "chamado" | "retorno"))).is_some_and(|e| e["tipo"] == "chamado" && (e["canal"] == canal || e["destino"] == canal))
@@ -146,13 +146,13 @@ struct Conversa {
 }
 
 impl Conversa {
-    fn conhecer(&self, c: &Connection, bancada: &str) -> Res<Agente> {
-        banco::conhecer(c, bancada, self.id, &self.nascida, &banco::titulo_ou_numero(&self.titulo, self.id), &self.agente)
+    fn conhecer(&self, c: &Connection, workspace: &str) -> Res<Agente> {
+        banco::conhecer(c, workspace, self.id, &self.nascida, &banco::titulo_ou_numero(&self.titulo, self.id), &self.agente)
     }
 }
 
 /// As conversas da bancada, a mais recente primeiro. `onde`: filtro sobre `c`. As tarefas do orquestrador ficam de fora.
-fn da_bancada(conn: &Connection, onde: &str) -> Res<Vec<Conversa>> {
+fn do_workspace(conn: &Connection, onde: &str) -> Res<Vec<Conversa>> {
     let mut st = conn.prepare(&format!(
         "SELECT c.id, c.agente, c.titulo, c.arquivada, i.id, i.codigo, i.titulo, c.criada_em, COALESCE(c.mandatario_device_id, '') FROM conversas c LEFT JOIN itens i ON i.id = c.item_id \
          WHERE c.pai_id IS NULL AND {onde} ORDER BY c.atualizada_em DESC"
@@ -184,16 +184,16 @@ fn identidade(c: &Connection, id: i64) -> Res<Identidade> {
 }
 
 /// O nome da bancada de um agente: o que a rede diz dela, ou o nome de agora (a daqui), ou o curto dos endereços (a que não está aqui).
-pub(super) fn nome_da_bancada_de(c: &Connection, snap: &EstadoRedeChatSnapshot, a: &Agente) -> String {
+pub(super) fn nome_do_workspace_de(c: &Connection, snap: &EstadoRedeChatSnapshot, a: &Agente) -> String {
     let id: String = c.query_row("SELECT bancada_id FROM agentes WHERE id = ?", [a.id], |r| r.get(0)).unwrap_or_default();
-    if let Some(n) = snap.nomes_bancadas.get(&id).filter(|n| !n.is_empty()) {
+    if let Some(n) = snap.nomes_workspaces.get(&id).filter(|n| !n.is_empty()) {
         return n.clone();
     }
-    if a.bancada.starts_with("chat-remota:") {
-        let curto = c.query_row("SELECT curto FROM bancadas WHERE caminho = ?", [&a.bancada], |r| r.get::<_, String>(0)).optional().ok().flatten();
+    if a.workspace.starts_with("chat-remota:") {
+        let curto = c.query_row("SELECT curto FROM bancadas WHERE caminho = ?", [&a.workspace], |r| r.get::<_, String>(0)).optional().ok().flatten();
         return curto.unwrap_or_else(|| a.endereco.split('/').next().unwrap_or("").to_string());
     }
-    banco::nome_da_bancada(&a.bancada)
+    banco::nome_do_workspace(&a.workspace)
 }
 
 /// Onde o agente roda e como chegar nele: o nome do computador, se está no ar e se deixa controlar. Daqui, nada disso.
@@ -212,15 +212,15 @@ fn onde_roda(v: &mut Value, snap: &EstadoRedeChatSnapshot, local: &str, executor
 }
 
 /// `bancada`: o nome dela agora.
-fn agente(snap: &EstadoRedeChatSnapshot, local: &str, bancada: &str, c: &Conversa, a: &Agente, ident: &Identidade) -> Value {
-    let viva = viva_se_houver(&a.bancada, c.id);
+fn agente(snap: &EstadoRedeChatSnapshot, local: &str, workspace: &str, c: &Conversa, a: &Agente, ident: &Identidade) -> Value {
+    let viva = viva_se_houver(&a.workspace, c.id);
     // o que a conversa aberta tem de novo chega ao banco um instante depois
     let (agente, titulo, arquivada) = match &viva {
         Some(v) => { let q = v.quadro.lock().unwrap_or_else(|e| e.into_inner()); (q.linha.agente.clone(), q.linha.titulo.clone(), q.linha.arquivada) }
         None => (c.agente.clone(), c.titulo.clone(), c.arquivada),
     };
     let mut v = json!({
-        "id": a.endereco, "conversa": c.id, "bancada": { "nome": bancada, "caminho": a.bancada },
+        "id": a.endereco, "conversa": c.id, "bancada": { "nome": workspace, "caminho": a.workspace },
         "agente": agente, "papel": Some(&a.papel).filter(|p| !p.is_empty()), "titulo": banco::titulo_ou_numero(&titulo, c.id),
         "situacao": if arquivada { "arquivada" } else { viva.map_or("fechada", |v| situacao(&v)) }, "documento": c.documento,
         "uuid": ident.uuid, "apelido_local": ident.apelido, "conflito_endereco": ident.conflito,
@@ -230,18 +230,18 @@ fn agente(snap: &EstadoRedeChatSnapshot, local: &str, bancada: &str, c: &Convers
 }
 
 /// A conversa foi apagada de verdade.
-fn apagada(a: &Agente, bancada: &str, uuid: &str) -> Value {
+fn apagada(a: &Agente, workspace: &str, uuid: &str) -> Value {
     json!({
-        "id": a.endereco, "conversa": null, "bancada": { "nome": bancada, "caminho": a.bancada },
+        "id": a.endereco, "conversa": null, "bancada": { "nome": workspace, "caminho": a.workspace },
         "agente": a.agente, "papel": null, "titulo": a.nome, "situacao": "apagada", "documento": null, "uuid": uuid,
     })
 }
 
 /// A conversa roda em outro computador e a bancada dela não está aqui (o Selective Sync não a trouxe): não foi apagada.
 /// Conserva o papel, o nome e o uuid, e diz onde ela roda.
-fn remota(snap: &EstadoRedeChatSnapshot, local: &str, a: &Agente, bancada: &str, ident: &Identidade) -> Value {
+fn remota(snap: &EstadoRedeChatSnapshot, local: &str, a: &Agente, workspace: &str, ident: &Identidade) -> Value {
     let mut v = json!({
-        "id": a.endereco, "conversa": null, "bancada": { "nome": bancada, "caminho": a.bancada },
+        "id": a.endereco, "conversa": null, "bancada": { "nome": workspace, "caminho": a.workspace },
         "agente": a.agente, "papel": Some(&a.papel).filter(|p| !p.is_empty()), "titulo": a.nome, "situacao": "remota", "documento": null,
         "uuid": ident.uuid, "apelido_local": ident.apelido, "conflito_endereco": ident.conflito,
     });
@@ -250,25 +250,25 @@ fn remota(snap: &EstadoRedeChatSnapshot, local: &str, a: &Agente, bancada: &str,
 }
 
 /// O banco de uma bancada que pode não existir mais: abrir criaria uma vazia no lugar.
-pub fn da_pasta(bancada: &str) -> Res<Connection> {
-    if !crate::bancada::banco_da(bancada).exists() {
-        return Err(Erro::Invalido(format!("a bancada que ficava em {bancada} não está mais lá")));
+pub fn da_pasta(workspace: &str) -> Res<Connection> {
+    if !crate::workspace::banco_da(workspace).exists() {
+        return Err(Erro::Invalido(format!("o workspace que ficava em {workspace} não está mais lá")));
     }
-    conexao(bancada)
+    conexao(workspace)
 }
 
 /// Dá endereço às conversas da bancada que ainda não têm.
-pub fn conhecer_todas(c: &Connection, bancada: &str) -> Res<()> {
-    da_bancada(&conexao(bancada)?, "c.arquivada = 0")?.iter().try_for_each(|x| x.conhecer(c, bancada).map(drop))
+pub fn conhecer_todas(c: &Connection, workspace: &str) -> Res<()> {
+    do_workspace(&conexao(workspace)?, "c.arquivada = 0")?.iter().try_for_each(|x| x.conhecer(c, workspace).map(drop))
 }
 
 /// As conversas da bancada, que podem ser chamadas, e quem mais já passou pelo chat (de outra bancada, arquivada ou apagada).
-pub fn agentes(bancada: &str) -> Res<Vec<Value>> {
-    let cfg = crate::bancada::carregar();
-    let daqui = da_bancada(&conexao(bancada)?, "c.arquivada = 0")?;
+pub fn agentes(workspace: &str) -> Res<Vec<Value>> {
+    let cfg = crate::workspace::carregar();
+    let daqui = do_workspace(&conexao(workspace)?, "c.arquivada = 0")?;
     let snap = estado_rede();
     let (conhecidas, outros, idents, nomes_remotos, local) = banco::com(|c| {
-        let conhecidas = daqui.iter().map(|x| x.conhecer(c, bancada)).collect::<Res<Vec<_>>>()?;
+        let conhecidas = daqui.iter().map(|x| x.conhecer(c, workspace)).collect::<Res<Vec<_>>>()?;
         // o papel já vem resolvido: dois agentes da mesma bancada não ficam com o mesmo
         let outros: Vec<Agente> = banco::agentes_com_papel_resolvido(c)?.into_iter().filter(|a| a.passou).collect();
         let mut idents = HashMap::new();
@@ -277,16 +277,16 @@ pub fn agentes(bancada: &str) -> Res<Vec<Value>> {
                 idents.insert(a.id, identidade(c, a.id)?);
             }
         }
-        let nomes_remotos: HashMap<i64, String> = outros.iter().filter(|a| a.conversa.is_none()).map(|a| (a.id, nome_da_bancada_de(c, &snap, a))).collect();
+        let nomes_remotos: HashMap<i64, String> = outros.iter().filter(|a| a.conversa.is_none()).map(|a| (a.id, nome_do_workspace_de(c, &snap, a))).collect();
         Ok((conhecidas, outros, idents, nomes_remotos, sync::device_local(c)?.device_id))
     })?;
-    let nome = banco::nome_em(&cfg, bancada);
+    let nome = banco::nome_em(&cfg, workspace);
     let mut l: Vec<Value> = daqui.iter().zip(&conhecidas).map(|(c, a)| agente(&snap, &local, &nome, c, a, &idents[&a.id])).collect();
     let aqui: std::collections::HashSet<i64> = conhecidas.iter().map(|a| a.id).collect();
     for a in outros.iter().filter(|a| !aqui.contains(&a.id)) {
-        let nome = banco::nome_em(&cfg, &a.bancada);
+        let nome = banco::nome_em(&cfg, &a.workspace);
         let ident = &idents[&a.id];
-        let c = a.conversa.and_then(|n| da_bancada(&da_pasta(&a.bancada).ok()?, &format!("c.id = {n}")).ok()?.pop()).filter(|c| c.nascida == a.nascida);
+        let c = a.conversa.and_then(|n| do_workspace(&da_pasta(&a.workspace).ok()?, &format!("c.id = {n}")).ok()?.pop()).filter(|c| c.nascida == a.nascida);
         l.push(match c {
             Some(c) => agente(&snap, &local, &nome, &c, a, ident),
             // de outro computador, e não apagada: só não está aqui. Apagada de verdade, ou daqui que sumiu, é "apagada"
@@ -314,7 +314,7 @@ pub fn canal(c: &Connection, id: i64) -> Res<Value> {
     )?;
     let mut permissoes = vec![];
     for a in &lendo {
-        let Some(v) = a.conversa.and_then(|n| viva_se_houver(&a.bancada, n)) else { continue };
+        let Some(v) = a.conversa.and_then(|n| viva_se_houver(&a.workspace, n)) else { continue };
         let q = v.quadro.lock().unwrap_or_else(|e| e.into_inner());
         permissoes.extend(esperando(&q.eventos, &["permissao"]).map(|(i, e)| json!({ "agente": a.endereco, "evento": i, "titulo": e["titulo"], "comando": e["comando"], "plano": e["plano"], "opcoes": e["opcoes"], "fechada": v.saida.receiver_count() == 0 })));
     }

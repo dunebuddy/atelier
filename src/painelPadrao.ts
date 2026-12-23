@@ -1,22 +1,22 @@
-// O painel padrão: o jeito como nasce um workspace novo (o Paulo gosta de começar com o documento e um agente).
+// O painel padrão: o jeito como nasce uma bancada nova (o Paulo gosta de começar com o documento e um agente).
 // É um modelo do painel, sem nada desta sessão: os painéis (grupos de abas) e o arranjo deles, e em cada aba uma
-// "peça" que vira a coisa de verdade na hora de montar. Peças especiais (o documento do workspace, a pasta dele)
-// valem para qualquer workspace; visão vai pelo nome e documento pelo código, para servir em qualquer bancada.
+// "peça" que vira a coisa de verdade na hora de montar. Peças especiais (o documento da bancada, a pasta dele)
+// valem para qualquer bancada; visão vai pelo nome e documento pelo código, para servir em qualquer workspace.
 // Guardado nas preferências (config.toml, `painel_padrao`) como JSON.
 import * as P from "./painel";
 import type { Rota } from "./ui";
 
 export type Peca =
-  /** o documento do workspace (no workspace da bancada, o Início) */
+  /** o documento da bancada (na bancada do workspace, o Início) */
   | { t: "documento" }
   /** uma visão, pelo nome */
   | { t: "visao"; nome: string }
   /** um documento específico, pelo código */
   | { t: "doc"; codigo: string; titulo?: string }
-  /** a pasta do workspace (a do documento, criada se preciso; no da bancada, a raiz), ou um caminho fixo; `arvore`:
+  /** a pasta da bancada (a do documento, criada se preciso; na do workspace, a raiz), ou um caminho fixo; `arvore`:
    *  a árvore de pastas em vez da lista de arquivos */
   | { t: "pasta"; caminho?: string; arvore?: boolean }
-  /** um terminal novo na pasta do workspace: um shell (`shell`, ou o padrão) ou um agente (`programa`) */
+  /** um terminal novo na pasta da bancada: um shell (`shell`, ou o padrão) ou um agente (`programa`) */
   | { t: "terminal"; programa?: string; shell?: string; nome?: string }
   /** o resto, como está (Início, Cofre, Favoritos, Lixeira, um site...) */
   | { t: "rota"; rota: Rota; nome?: string };
@@ -93,10 +93,10 @@ export function mudarGrupo(m: ModeloPainel, id: string, f: (g: GrupoModelo) => G
 // ---------- do painel para o modelo ----------
 
 export interface Contexto {
-  /** o documento do workspace (null = o da bancada) */
-  itemDoWorkspace: number | null;
-  /** a pasta do workspace, se já se sabe (para reconhecer a pasta e o terminal "do workspace") */
-  pastaDoWorkspace?: string | null;
+  /** o documento da bancada (null = o da bancada do workspace) */
+  itemDaBancada: number | null;
+  /** a pasta da bancada, se já se sabe (para reconhecer a pasta e o terminal "da bancada") */
+  pastaDaBancada?: string | null;
   visoes: { id: number; nome: string }[];
 }
 
@@ -106,11 +106,11 @@ export function capturar(e: P.EstadoPainel, ctx: Contexto, codigos: Map<number, 
   const visiveis = e.metades.filter((m) => !m.escondida && m.id);
   const ids = new Set(visiveis.map((m) => m.id!));
   const arv = e.arranjo ? P.limparNo(e.arranjo, (g) => ids.has(g)) : null;
-  const mesmaPasta = (a?: string | null) => !!a && !!ctx.pastaDoWorkspace && semBarra(a) === semBarra(ctx.pastaDoWorkspace);
+  const mesmaPasta = (a?: string | null) => !!a && !!ctx.pastaDaBancada && semBarra(a) === semBarra(ctx.pastaDaBancada);
   const peca = (r: Rota, titulo?: string): Peca | null => {
     switch (r.v) {
       case "item":
-        if (r.id === ctx.itemDoWorkspace) return { t: "documento" };
+        if (r.id === ctx.itemDaBancada) return { t: "documento" };
         { const c = codigos.get(r.id); return c ? { t: "doc", codigo: c.codigo, titulo: c.titulo } : null; }
       case "visao": {
         const v = ctx.visoes.find((x) => x.id === r.id);
@@ -121,7 +121,7 @@ export function capturar(e: P.EstadoPainel, ctx: Contexto, codigos: Map<number, 
       case "arquivos": case "pastas":
         return mesmaPasta(r.raiz) ? { t: "pasta", arvore: r.v === "pastas" } : { t: "pasta", caminho: r.raiz, arvore: r.v === "pastas" };
       case "inicio":
-        return ctx.itemDoWorkspace == null ? { t: "documento" } : { t: "rota", rota: r, nome: "Início" };
+        return ctx.itemDaBancada == null ? { t: "documento" } : { t: "rota", rota: r, nome: "Início" };
       default:
         return { t: "rota", rota: r, nome: titulo };
     }
@@ -145,9 +145,9 @@ const semBarra = (s: string) => s.replace(/[\\/]+$/, "").toLowerCase();
 // ---------- do modelo para o painel ----------
 
 export interface Montagem {
-  itemDoWorkspace: number | null;
-  /** a pasta do workspace (cria a do documento, se ainda não tem) */
-  pastaDoWorkspace: () => Promise<string | undefined>;
+  itemDaBancada: number | null;
+  /** a pasta da bancada (cria a do documento, se ainda não tem) */
+  pastaDaBancada: () => Promise<string | undefined>;
   visoes: { id: number; nome: string }[];
   /** id dos documentos pelos códigos */
   idsDe: (codigos: string[]) => Promise<Map<string, number>>;
@@ -155,16 +155,16 @@ export interface Montagem {
   terminal: (cwd: string | undefined, programa?: string, titulo?: string, shell?: string) => Promise<Rota>;
 }
 
-/** Monta o painel do modelo. O que não dá para abrir (visão que não existe nesta bancada, documento apagado) fica de
+/** Monta o painel do modelo. O que não dá para abrir (visão que não existe neste workspace, documento apagado) fica de
  *  fora; painel que fica sem nada continua, vazio. */
 export async function montar(m: ModeloPainel, ctx: Montagem): Promise<P.EstadoPainel> {
   const precisaPasta = m.grupos.some((g) => g.abas.some((a) => a.t === "terminal" || (a.t === "pasta" && !a.caminho)));
-  const pasta = precisaPasta ? await ctx.pastaDoWorkspace().catch(() => undefined) : undefined;
+  const pasta = precisaPasta ? await ctx.pastaDaBancada().catch(() => undefined) : undefined;
   const codigos = m.grupos.flatMap((g) => g.abas.flatMap((a) => (a.t === "doc" ? [a.codigo] : [])));
   const ids = codigos.length ? await ctx.idsDe(codigos).catch(() => new Map<string, number>()) : new Map<string, number>();
   const rota = async (a: Peca): Promise<{ r: Rota; titulo?: string } | null> => {
     switch (a.t) {
-      case "documento": return { r: ctx.itemDoWorkspace != null ? { v: "item", id: ctx.itemDoWorkspace } : { v: "inicio" } };
+      case "documento": return { r: ctx.itemDaBancada != null ? { v: "item", id: ctx.itemDaBancada } : { v: "inicio" } };
       case "visao": {
         const v = ctx.visoes.find((x) => x.nome.toLowerCase() === a.nome.toLowerCase());
         return v ? { r: { v: "visao", id: v.id }, titulo: v.nome } : null;
@@ -195,9 +195,9 @@ export async function montar(m: ModeloPainel, ctx: Montagem): Promise<P.EstadoPa
     metades.push({ id: g.id, janelas, ativa: janelas.some((j) => j.id === ativa) ? ativa : janelas[0]?.id ?? null, modo: g.modo, proporcao: 0.6 });
   }
   if (!metades.length || metades.every((x) => !x.janelas.length)) {
-    return P.inicial(ctx.itemDoWorkspace != null ? { v: "item", id: ctx.itemDoWorkspace } : { v: "inicio" });
+    return P.inicial(ctx.itemDaBancada != null ? { v: "item", id: ctx.itemDaBancada } : { v: "inicio" });
   }
-  // os ids do modelo ficam: o arranjo aponta para eles (e não se repetem, cada workspace tem o seu estado)
+  // os ids do modelo ficam: o arranjo aponta para eles (e não se repetem, cada bancada tem o seu estado)
   const n = P.normalizar({ metades, arranjo: m.arranjo, foco: 0, divisao: 0.5 });
   const foco = Math.max(0, n.metades.findIndex((x) => x.id === m.foco));
   return { ...n, foco };
@@ -206,10 +206,10 @@ export async function montar(m: ModeloPainel, ctx: Montagem): Promise<P.EstadoPa
 /** Uma linha curta para cada peça (Configurações, e o título enquanto não abre). */
 export function nomeDaPeca(a: Peca, programas?: { id: string; nome: string }[]): string {
   switch (a.t) {
-    case "documento": return "Documento do workspace";
+    case "documento": return "Documento da bancada";
     case "visao": return `Visão: ${a.nome}`;
     case "doc": return `#${a.codigo}${a.titulo ? ` ${a.titulo}` : ""}`;
-    case "pasta": return `${a.arvore ? "Árvore" : "Arquivos"}: ${a.caminho ?? "pasta do workspace"}`;
+    case "pasta": return `${a.arvore ? "Árvore" : "Arquivos"}: ${a.caminho ?? "pasta da bancada"}`;
     case "terminal":
       if (a.programa) return `Agente: ${programas?.find((p) => p.id === a.programa)?.nome ?? a.nome ?? a.programa}`;
       return a.shell ? `Shell: ${programas?.find((p) => p.id === a.shell)?.nome ?? a.nome ?? a.shell}` : "Terminal (shell padrão)";

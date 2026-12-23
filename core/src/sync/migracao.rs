@@ -4,7 +4,8 @@
 use crate::db::{Erro, Res, TxGuard};
 use crate::sync::identidade::{Autor, DeviceLocal, agora_ms, avancar_hlc};
 use crate::sync::tradutor::{
-    limpar_props_json, limpar_refs_prop_config, limpar_refs_visao_config, limpar_refs_visao_filtro,
+    PREFIXO_PORTATIL, limpar_props_json, limpar_refs_prop_config, limpar_refs_visao_config, limpar_refs_visao_filtro,
+    resto_portatil_barra,
 };
 use rusqlite::{Connection, params};
 use serde_json::{Map, Value};
@@ -14,8 +15,8 @@ use uuid::Uuid;
 
 /// Deriva UUID canônico determinístico para entidades semente de migração
 /// (`BLAKE3("semente\0" || bancada_id || "\0" || tabela || "\0" || nome)`).
-pub fn uuid_semente(bancada_id: &str, tabela: &str, nome: &str) -> String {
-    let entrada = format!("semente\0{bancada_id}\0{tabela}\0{nome}");
+pub fn uuid_semente(workspace_id: &str, tabela: &str, nome: &str) -> String {
+    let entrada = format!("semente\0{workspace_id}\0{tabela}\0{nome}");
     let hash = blake3::hash(entrada.as_bytes());
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&hash.as_bytes()[..16]);
@@ -45,7 +46,7 @@ const TABELAS_ID_UUID: &[&str] = &[
 /// É 100% idempotente: pode ser chamada repetidamente ao reabrir a bancada.
 pub fn backfill_fundacao(
     conn: &Connection,
-    bancada_dir: Option<&Path>,
+    workspace_dir: Option<&Path>,
     device: &DeviceLocal,
 ) -> Res<()> {
     let now_ms = agora_ms();
@@ -56,14 +57,14 @@ pub fn backfill_fundacao(
         let tx = TxGuard::iniciar(conn)?;
 
         // 1. Metadados obrigatórios em sync_meta
-        garantir_meta(conn, "bancada_id", &Uuid::new_v4().to_string())?;
+        garantir_meta(conn, crate::contratos_v1::META_CHAVE_WORKSPACE_ID_SQL, &Uuid::new_v4().to_string())?;
         garantir_meta(conn, "poda_epoca", "1")?;
         garantir_meta(conn, "poda_cutoff_hlc", "")?;
         garantir_meta(conn, "encarnacao_id", &device.encarnacao_id)?;
 
-        let bancada_id: String = conn.query_row(
-            "SELECT valor FROM sync_meta WHERE chave = 'bancada_id'",
-            [],
+        let workspace_id: String = conn.query_row(
+            "SELECT valor FROM sync_meta WHERE chave = ?1",
+            [crate::contratos_v1::META_CHAVE_WORKSPACE_ID_SQL],
             |r| r.get(0),
         )?;
 
@@ -72,7 +73,7 @@ pub fn backfill_fundacao(
 
         // 2. UUIDs (determinísticos para sementes) e HLCs em todas as tabelas com id + uuid
         for tabela in TABELAS_ID_UUID {
-            preencher_uuid_e_hlc_por_id(conn, &bancada_id, tabela, &device.device_id, now_ms)?;
+            preencher_uuid_e_hlc_por_id(conn, &workspace_id, tabela, &device.device_id, now_ms)?;
         }
 
         // conversa_eventos usa (conversa_id, seq) e evento_uuid
@@ -100,14 +101,14 @@ pub fn backfill_fundacao(
             "UPDATE conversa_tarefas SET executor_device_id = ?1 WHERE executor_device_id = ''",
             [&device.device_id],
         )?;
-        preencher_pasta_rel_tarefas(conn, bancada_dir)?;
+        preencher_pasta_rel_tarefas(conn, workspace_dir)?;
 
         tx.commit()?;
     }
 
     // Fase 2 (disco, FORA da transação de UUIDs — M6):
     // migração de pastas de anexos + atualização de referências no banco.
-    if let Some(dir) = bancada_dir {
+    if let Some(dir) = workspace_dir {
         migrar_pastas_anexos(conn, dir)?;
     }
 
@@ -206,7 +207,7 @@ fn garantir_meta(conn: &Connection, chave: &str, valor: &str) -> Res<()> {
 
 fn uuid_semente_se_aplicavel(
     conn: &Connection,
-    bancada_id: &str,
+    workspace_id: &str,
     tabela: &str,
     id: i64,
 ) -> Res<Option<String>> {
@@ -228,7 +229,7 @@ fn uuid_semente_se_aplicavel(
             if !eh_semente {
                 return Ok(None);
             }
-            let cand = uuid_semente(bancada_id, "visoes", &nome);
+            let cand = uuid_semente(workspace_id, "visoes", &nome);
             let ocupado: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM visoes WHERE uuid = ?1)",
                 [&cand],
@@ -243,7 +244,7 @@ fn uuid_semente_se_aplicavel(
                 nome.as_str(),
                 "Status" | "Prioridade" | "Prazo" | "Espaço" | "Tags" | "Frente"
             ) {
-                let cand = uuid_semente(bancada_id, "propriedades", &nome);
+                let cand = uuid_semente(workspace_id, "propriedades", &nome);
                 let ocupado: bool = conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM propriedades WHERE uuid = ?1)",
                     [&cand],
@@ -258,7 +259,7 @@ fn uuid_semente_se_aplicavel(
             let nome: String =
                 conn.query_row("SELECT nome FROM tipos WHERE id = ?1", [id], |r| r.get(0))?;
             if matches!(nome.as_str(), "Task" | "Dívida" | "Pendência" | "Desejo" | "Nota") {
-                let cand = uuid_semente(bancada_id, "tipos", &nome);
+                let cand = uuid_semente(workspace_id, "tipos", &nome);
                 let ocupado: bool = conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM tipos WHERE uuid = ?1)",
                     [&cand],
@@ -275,7 +276,7 @@ fn uuid_semente_se_aplicavel(
 
 fn preencher_uuid_e_hlc_por_id(
     conn: &Connection,
-    bancada_id: &str,
+    workspace_id: &str,
     tabela: &str,
     device_id: &str,
     now_ms: u64,
@@ -297,7 +298,7 @@ fn preencher_uuid_e_hlc_por_id(
     let mut upd = conn.prepare(&sql_upd)?;
     for (id, uuid_atual, hlc_atual) in linhas {
         let uuid = if uuid_atual.is_empty() {
-            match uuid_semente_se_aplicavel(conn, bancada_id, tabela, id)? {
+            match uuid_semente_se_aplicavel(conn, workspace_id, tabela, id)? {
                 Some(u) => u,
                 None => Uuid::new_v4().to_string(),
             }
@@ -491,7 +492,7 @@ fn preencher_autores(conn: &Connection, device: &DeviceLocal) -> Res<()> {
     Ok(())
 }
 
-fn preencher_pasta_rel_tarefas(conn: &Connection, bancada_dir: Option<&Path>) -> Res<()> {
+fn preencher_pasta_rel_tarefas(conn: &Connection, workspace_dir: Option<&Path>) -> Res<()> {
     let linhas: Vec<(i64, String)> = conn
         .prepare("SELECT id, pasta FROM conversa_tarefas WHERE pasta_rel = '' AND pasta != ''")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -503,9 +504,9 @@ fn preencher_pasta_rel_tarefas(conn: &Connection, bancada_dir: Option<&Path>) ->
 
     let mut upd = conn.prepare("UPDATE conversa_tarefas SET pasta_rel = ?1 WHERE id = ?2")?;
     for (id, pasta) in linhas {
-        let rel = if pasta.starts_with("@bancada/") {
+        let rel = if resto_portatil_barra(&pasta).is_some() {
             Some(pasta)
-        } else if let Some(dir) = bancada_dir {
+        } else if let Some(dir) = workspace_dir {
             normalizar_pasta_rel(&pasta, dir)
         } else {
             None
@@ -517,25 +518,25 @@ fn preencher_pasta_rel_tarefas(conn: &Connection, bancada_dir: Option<&Path>) ->
     Ok(())
 }
 
-fn normalizar_pasta_rel(pasta: &str, bancada_dir: &Path) -> Option<String> {
+fn normalizar_pasta_rel(pasta: &str, workspace_dir: &Path) -> Option<String> {
     let p = Path::new(pasta);
-    let rel = p.strip_prefix(bancada_dir).ok()?;
+    let rel = p.strip_prefix(workspace_dir).ok()?;
     let norm = rel
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join("/");
     if norm.is_empty() {
-        Some("@bancada".to_string())
+        Some(PREFIXO_PORTATIL.to_string())
     } else {
-        Some(format!("@bancada/{norm}"))
+        Some(format!("{PREFIXO_PORTATIL}/{norm}"))
     }
 }
 
 /// Move `<bancada>/conversas/<id>/` → `<bancada>/conversas/<uuid>/`, renomeia
 /// `anexos/colado-N.<ext>` → `anexos/anexo-<16hex_blake3>.<ext>` e atualiza referências no banco.
-fn migrar_pastas_anexos(conn: &Connection, bancada_dir: &Path) -> Res<()> {
-    let raiz_conversas = bancada_dir.join("conversas");
+fn migrar_pastas_anexos(conn: &Connection, workspace_dir: &Path) -> Res<()> {
+    let raiz_conversas = workspace_dir.join("conversas");
     let meta_raiz = match std::fs::symlink_metadata(&raiz_conversas) {
         Ok(m) if m.is_dir() && !m.file_type().is_symlink() => m,
         _ => return Ok(()),
@@ -847,10 +848,10 @@ mod testes {
         assert_eq!(versao, 25);
 
         // sync_meta preenchido
-        let bancada_id: String = conn
+        let workspace_id: String = conn
             .query_row("SELECT valor FROM sync_meta WHERE chave = 'bancada_id'", [], |r| r.get(0))
             .unwrap();
-        assert!(!bancada_id.is_empty());
+        assert!(!workspace_id.is_empty());
         let poda_epoca: String = conn
             .query_row("SELECT valor FROM sync_meta WHERE chave = 'poda_epoca'", [], |r| r.get(0))
             .unwrap();
@@ -949,13 +950,13 @@ mod testes {
         // Idempotência ao reabrir o banco já migrado e ao rodar backfill novamente
         let conn2 = abrir_com_device(&db_path, &dev).unwrap();
         backfill_fundacao(&conn2, Some(&dir), &dev).unwrap();
-        let bancada_id_2: String = conn2
+        let workspace_id_2: String = conn2
             .query_row("SELECT valor FROM sync_meta WHERE chave = 'bancada_id'", [], |r| r.get(0))
             .unwrap();
         let conv_uuid_2: String = conn2
             .query_row("SELECT uuid FROM conversas WHERE id = 1", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(bancada_id, bancada_id_2);
+        assert_eq!(workspace_id, workspace_id_2);
         assert_eq!(conv_uuid, conv_uuid_2);
         assert!(caminho_novo.exists());
 
@@ -974,22 +975,22 @@ mod testes {
             conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
             // Simula schema já em v22 sem ter executado `backfill_fundacao`
             migrar_ate_versao_para_teste(&conn, 22).unwrap();
-            let tem_bancada_id: bool = conn
+            let tem_workspace_id: bool = conn
                 .query_row(
                     "SELECT EXISTS (SELECT 1 FROM sync_meta WHERE chave = 'bancada_id')",
                     [],
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert!(!tem_bancada_id);
+            assert!(!tem_workspace_id);
         }
 
         let dev = DeviceLocal::para_teste("dev-crash-1", "linux");
         let conn = abrir_com_device(&db_path, &dev).unwrap();
-        let bancada_id: String = conn
+        let workspace_id: String = conn
             .query_row("SELECT valor FROM sync_meta WHERE chave = 'bancada_id'", [], |r| r.get(0))
             .unwrap();
-        assert!(!bancada_id.is_empty());
+        assert!(!workspace_id.is_empty());
 
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1003,7 +1004,7 @@ mod testes {
         std::fs::create_dir_all(&dir2).unwrap();
         let p1 = dir1.join("atelier.db");
         let p2 = dir2.join("atelier.db");
-        let bancada_fixa = "11111111-2222-4333-8444-555555555555";
+        let workspace_fixa = "11111111-2222-4333-8444-555555555555";
 
         for p in [&p1, &p2] {
             let conn = Connection::open(p).unwrap();
@@ -1011,7 +1012,7 @@ mod testes {
             migrar_ate_versao_para_teste(&conn, 22).unwrap();
             conn.execute(
                 "INSERT INTO sync_meta (chave, valor) VALUES ('bancada_id', ?1)",
-                [bancada_fixa],
+                [workspace_fixa],
             )
             .unwrap();
             // Injeta referências órfãs a prop 999 e tipo 888
@@ -1042,7 +1043,7 @@ mod testes {
             .query_row("SELECT uuid FROM visoes WHERE fixa = 1", [], |r| r.get(0))
             .unwrap();
         assert_eq!(u_todos_1, u_todos_2);
-        assert_eq!(u_todos_1, uuid_semente(bancada_fixa, "visoes", "Todos os documentos"));
+        assert_eq!(u_todos_1, uuid_semente(workspace_fixa, "visoes", "Todos os documentos"));
 
         let u_status_1: String = c1
             .query_row("SELECT uuid FROM propriedades WHERE nome = 'Status'", [], |r| r.get(0))
@@ -1051,7 +1052,7 @@ mod testes {
             .query_row("SELECT uuid FROM propriedades WHERE nome = 'Status'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(u_status_1, u_status_2);
-        assert_eq!(u_status_1, uuid_semente(bancada_fixa, "propriedades", "Status"));
+        assert_eq!(u_status_1, uuid_semente(workspace_fixa, "propriedades", "Status"));
 
         // Referências órfãs sanitizadas
         let (ip, iph): (String, String) = c1
@@ -1121,10 +1122,10 @@ mod testes {
                 let item_uuid: String = conn
                     .query_row("SELECT uuid FROM itens WHERE id = 1", [], |r| r.get(0))
                     .unwrap();
-                let bancada_id: String = conn
+                let workspace_id: String = conn
                     .query_row("SELECT valor FROM sync_meta WHERE chave = 'bancada_id'", [], |r| r.get(0))
                     .unwrap();
-                (bancada_id, item_uuid)
+                (workspace_id, item_uuid)
             }));
         }
 

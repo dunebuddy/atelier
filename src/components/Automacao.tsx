@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { DatabaseBackup, EyeOff, FolderOpen, Keyboard, Minimize2, PanelBottomClose, Power, Trash2 } from "lucide-react";
 import { api, Preferencias } from "../api";
 import { avisar, falhou } from "../ui";
-import { DiasAutoArquivar } from "./Workspaces";
+import { DiasAutoArquivar } from "./Bancadas";
 import { dataHora } from "../visao";
 
 /** Configurações do que roda sozinho. Tudo começa desligado. */
@@ -23,11 +23,11 @@ export function SecaoAutomacao({ prefs, mudar }: { prefs: Preferencias; mudar: (
       <div className="auto-bloco">
         <div className="auto-cabeca">
           <DatabaseBackup size={16} />
-          <strong>Backup automático da bancada</strong>
+          <strong>Backup automático do workspace</strong>
           <Interruptor ligado={b.ativo} aoMudar={(v) => mudar({ backup: { ...b, ativo: v } })} />
         </div>
         <p className="dica">
-          Copia o banco da bancada aberta para <code>backups/</code> dentro dela. A cópia é feita com o app aberto, sem
+          Copia o banco do workspace aberto para <code>backups/</code> dentro dela. A cópia é feita com o app aberto, sem
           parar nada.
         </p>
         <div className={`auto-campos${b.ativo ? "" : " desligado"}`}>

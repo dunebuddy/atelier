@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use atelier_core::bancada::{self, Bancada, Config};
+use atelier_core::workspace::{self, Workspace, Config};
 use atelier_core::rede::catalogo::CatalogoDono;
 use atelier_core::rede::chaveiro::{ChaveiroIndisponivelSimulado, ChaveiroMemoria, CofreChavesRede};
 use atelier_core::rede::gerente::{
@@ -71,12 +71,12 @@ fn agora_unix() -> i64 {
         .as_secs() as i64
 }
 
-fn criar_bancada_local(pasta_atelier: &Path, nome: &str, slug: &str) -> Bancada {
+fn criar_workspace_local(pasta_atelier: &Path, nome: &str, slug: &str) -> Workspace {
     let dir = pasta_atelier.join("bancadas").join(slug);
     std::fs::create_dir_all(dir.join("itens")).unwrap();
     let caminho = dir.to_string_lossy().to_string();
     let dev = DeviceLocal::carregar_ou_criar_em(pasta_atelier).unwrap();
-    let conn = atelier_core::db::abrir_com_device(&bancada::banco_da(&caminho), &dev).unwrap();
+    let conn = atelier_core::db::abrir_com_device(&workspace::banco_da(&caminho), &dev).unwrap();
     let tipo_id = atelier_core::db::criar_tipo(
         &conn,
         &serde_json::json!({ "nome": "Nota", "icone": "📝" }),
@@ -87,7 +87,7 @@ fn criar_bancada_local(pasta_atelier: &Path, nome: &str, slug: &str) -> Bancada 
         &serde_json::json!({ "titulo": format!("Item local de {nome}"), "tipo_id": tipo_id }),
     )
     .unwrap();
-    Bancada {
+    Workspace {
         nome: nome.to_string(),
         caminho,
     }
@@ -177,11 +177,11 @@ async fn parear_por_qr_com_aprovacao(
     rx_servidor: &mut broadcast::Receiver<Value>,
     cliente: &Arc<RedeGerente>,
     papel: PapelDispositivo,
-    bancadas_autorizadas: Vec<String>,
+    workspaces_autorizados: Vec<String>,
     nome_dispositivo: &str,
 ) -> ResultadoEntrarRede {
     let dados_qr = servidor
-        .iniciar_pareamento(papel, bancadas_autorizadas)
+        .iniciar_pareamento(papel, workspaces_autorizados)
         .await
         .unwrap();
     let cliente_c = Arc::clone(cliente);
@@ -250,10 +250,10 @@ async fn c1_estado_inicial_desligado_e_chaveiro_indisponivel_falha_fechado_sem_c
 async fn c2_criar_rede_pessoal_codigo_base32_e_catalogo_com_ganchos_worker_desligados() {
     let tmp = PastaTemp::nova("c2-criar");
     tmp.garantir();
-    let banc = criar_bancada_local(tmp.path(), "Principal", "principal");
+    let banc = criar_workspace_local(tmp.path(), "Principal", "principal");
 
     let mut cfg = Config::default();
-    cfg.bancadas.push(banc);
+    cfg.workspaces.push(banc);
     let chaveiro = Arc::new(ChaveiroMemoria::novo());
     let (no_a, _rx) = novo_gerente(tmp.path(), chaveiro.clone(), cfg);
 
@@ -288,10 +288,10 @@ async fn c2_criar_rede_pessoal_codigo_base32_e_catalogo_com_ganchos_worker_desli
     let anel = chaveiro.carregar_anel(&res.dono_id).unwrap().unwrap();
     assert_eq!(anel.k_rede.len(), 1);
     assert_eq!(anel.k_catalogo.len(), 1);
-    let bancs_cat = cat.listar_bancadas().unwrap();
+    let bancs_cat = cat.listar_workspaces().unwrap();
     assert_eq!(bancs_cat.len(), 1);
-    let bid = &bancs_cat[0].bancada_id;
-    let kb = anel.k_bancada_vigente(bid).unwrap().1;
+    let bid = &bancs_cat[0].workspace_id;
+    let kb = anel.k_workspace_vigente(bid).unwrap().1;
     let kc = anel.k_cofre_sync_vigente(bid).unwrap().1;
     assert_ne!(kb, kc, "K_cofre_sync deve ser estritamente independente de K_bancada");
 
@@ -321,8 +321,8 @@ async fn c3_a_c7_fluxo_completo_pake_qr_conflitos_mtls_offline_carencia_a2_e_rev
     tmp_c.garantir();
     tmp_comp.garantir();
 
-    let b_a_trab = criar_bancada_local(tmp_a.path(), "Trabalho", "trabalho");
-    let b_a_pess = criar_bancada_local(tmp_a.path(), "Pessoal", "pessoal");
+    let b_a_trab = criar_workspace_local(tmp_a.path(), "Trabalho", "trabalho");
+    let b_a_pess = criar_workspace_local(tmp_a.path(), "Pessoal", "pessoal");
     // Cria um segredo no cofre de Trabalho em Nó A para validar regra de revogação de Companion vs Par
     atelier_core::cofre::criar(
         &b_a_trab.caminho,
@@ -334,8 +334,8 @@ async fn c3_a_c7_fluxo_completo_pake_qr_conflitos_mtls_offline_carencia_a2_e_rev
     )
     .unwrap();
     let mut cfg_a = Config::default();
-    cfg_a.bancadas.push(b_a_trab);
-    cfg_a.bancadas.push(b_a_pess);
+    cfg_a.workspaces.push(b_a_trab);
+    cfg_a.workspaces.push(b_a_pess);
 
     let ch_a = Arc::new(ChaveiroMemoria::novo());
     let (no_a, mut rx_a) = novo_gerente(tmp_a.path(), ch_a.clone(), cfg_a);
@@ -345,8 +345,8 @@ async fn c3_a_c7_fluxo_completo_pake_qr_conflitos_mtls_offline_carencia_a2_e_rev
         .unwrap();
     let addr_a = no_a.enderecos_ouvintes()[0];
 
-    let b_b_trab = criar_bancada_local(tmp_b.path(), "Trabalho", "trabalho");
-    let b_b_pess = criar_bancada_local(tmp_b.path(), "Pessoal", "pessoal");
+    let b_b_trab = criar_workspace_local(tmp_b.path(), "Trabalho", "trabalho");
+    let b_b_pess = criar_workspace_local(tmp_b.path(), "Pessoal", "pessoal");
     atelier_core::cofre::criar(
         &b_b_pess.caminho,
         "Cofre Local Pessoal",
@@ -359,8 +359,8 @@ async fn c3_a_c7_fluxo_completo_pake_qr_conflitos_mtls_offline_carencia_a2_e_rev
     let caminho_b_trab_orig = b_b_trab.caminho.clone();
     let caminho_b_pess_orig = b_b_pess.caminho.clone();
     let mut cfg_b = Config::default();
-    cfg_b.bancadas.push(b_b_trab);
-    cfg_b.bancadas.push(b_b_pess);
+    cfg_b.workspaces.push(b_b_trab);
+    cfg_b.workspaces.push(b_b_pess);
     let ch_b = Arc::new(ChaveiroMemoria::novo());
     let (no_b, _rx_b) = novo_gerente(tmp_b.path(), ch_b.clone(), cfg_b);
 
@@ -423,17 +423,17 @@ async fn c3_a_c7_fluxo_completo_pake_qr_conflitos_mtls_offline_carencia_a2_e_rev
 
     let concluido_b = no_b.aguardar_entrada_concluida(&sessao_b).await.unwrap();
     assert_eq!(concluido_b.dono_id, criado_a.dono_id);
-    assert_eq!(concluido_b.conflitos_bancada.len(), 2);
+    assert_eq!(concluido_b.conflitos_workspace.len(), 2);
 
     // A8: Conflitos persistidos em catalogo_dono.db com flag `tem_cofre` e rejeição de id inválido!
     let conf_trab = concluido_b
-        .conflitos_bancada
+        .conflitos_workspace
         .iter()
         .find(|c| c.nome_rede == "Trabalho")
         .unwrap()
         .clone();
     let conf_pess = concluido_b
-        .conflitos_bancada
+        .conflitos_workspace
         .iter()
         .find(|c| c.nome_rede == "Pessoal")
         .unwrap()
@@ -443,14 +443,14 @@ async fn c3_a_c7_fluxo_completo_pake_qr_conflitos_mtls_offline_carencia_a2_e_rev
 
     assert!(
         matches!(
-            no_b.resolver_conflito_bancada("bancada-fantasma-inexistente", "X", "pasta_separada"),
+            no_b.resolver_conflito_workspace("bancada-fantasma-inexistente", "X", "pasta_separada"),
             Err(ErroRede::Invalido(_))
         ),
         "resolver_conflito_bancada deve rejeitar bancada_id não presente nos conflitos pendentes"
     );
 
     let res_sep = no_b
-        .resolver_conflito_bancada(&conf_trab.bancada_id, &conf_trab.nome_rede, "pasta_separada")
+        .resolver_conflito_workspace(&conf_trab.workspace_id, &conf_trab.nome_rede, "pasta_separada")
         .unwrap();
     assert_eq!(res_sep.escolha, "pasta_separada");
     assert!(res_sep.caminho_arquivado.is_none());
@@ -459,13 +459,13 @@ async fn c3_a_c7_fluxo_completo_pake_qr_conflitos_mtls_offline_carencia_a2_e_rev
     assert!(Path::new(&res_sep.caminho_rede).join("atelier.db").exists());
 
     let res_arq = no_b
-        .resolver_conflito_bancada(&conf_pess.bancada_id, &conf_pess.nome_rede, "arquivar_local")
+        .resolver_conflito_workspace(&conf_pess.workspace_id, &conf_pess.nome_rede, "arquivar_local")
         .unwrap();
     assert_eq!(res_arq.escolha, "arquivar_local");
     let arq_path = res_arq.caminho_arquivado.as_deref().unwrap();
     assert!(Path::new(arq_path).join("atelier.db").exists());
     assert!(Path::new(&caminho_b_pess_orig).join("atelier.db").exists());
-    assert!(no_b.estado_atual().unwrap().conflitos_bancada.is_empty());
+    assert!(no_b.estado_atual().unwrap().conflitos_workspace.is_empty());
 
     // ===== Cenário 4: QR Code + aprovação humana + MITM + Companion sem K_cofre_sync =====
     let dados_qr = no_a
@@ -526,7 +526,7 @@ async fn c3_a_c7_fluxo_completo_pake_qr_conflitos_mtls_offline_carencia_a2_e_rev
     let anel_comp = ch_comp.carregar_anel(&criado_a.dono_id).unwrap().unwrap();
     assert!(anel_comp.k_cofre_sync.is_empty(), "companion NUNCA recebe K_cofre_sync");
     assert!(
-        anel_comp.k_bancada.is_empty(),
+        anel_comp.k_workspace.is_empty(),
         "companion sem bancadas_autorizadas não recebe K_bancada"
     );
     assert!(anel_comp.k_rede_vigente().is_some());
@@ -1701,9 +1701,9 @@ async fn f3e4_sync_p1_ao_vivo_offline_conflito_texto_e_broadcast_mudou() {
     tmp_a.garantir();
     tmp_b.garantir();
 
-    let banc_a = criar_bancada_local(tmp_a.path(), "Principal", "principal");
+    let banc_a = criar_workspace_local(tmp_a.path(), "Principal", "principal");
     let mut cfg_a = Config::default();
-    cfg_a.bancadas.push(banc_a.clone());
+    cfg_a.workspaces.push(banc_a.clone());
     cfg_a.ativa = Some(banc_a.caminho.clone());
 
     let ch_a = Arc::new(ChaveiroMemoria::novo());
@@ -1752,16 +1752,16 @@ async fn f3e4_sync_p1_ao_vivo_offline_conflito_texto_e_broadcast_mudou() {
     let caminho_b = {
         aguardar_ate(
             Duration::from_secs(6),
-            || !cfg_b_arc.read().unwrap().bancadas.is_empty(),
+            || !cfg_b_arc.read().unwrap().workspaces.is_empty(),
             "bancada Principal conciliada em B",
         )
         .await;
-        cfg_b_arc.read().unwrap().bancadas[0].caminho.clone()
+        cfg_b_arc.read().unwrap().workspaces[0].caminho.clone()
     };
 
     let inicio = std::time::Instant::now();
     loop {
-        let conn_b = atelier_core::db::abrir_com_device(&bancada::banco_da(&caminho_b), &dev_b);
+        let conn_b = atelier_core::db::abrir_com_device(&workspace::banco_da(&caminho_b), &dev_b);
         let itens = conn_b
             .as_ref()
             .ok()
@@ -1806,7 +1806,7 @@ async fn f3e4_sync_p1_ao_vivo_offline_conflito_texto_e_broadcast_mudou() {
     // 2. Push ao vivo com debounce: A cria um novo documento e chama `notificar_bancada_suja`
     let id_doc_a = {
         let conn_a =
-            atelier_core::db::abrir_com_device(&bancada::banco_da(&banc_a.caminho), &dev_a)
+            atelier_core::db::abrir_com_device(&workspace::banco_da(&banc_a.caminho), &dev_a)
                 .unwrap();
         atelier_core::db::criar_item(
             &conn_a,
@@ -1814,13 +1814,13 @@ async fn f3e4_sync_p1_ao_vivo_offline_conflito_texto_e_broadcast_mudou() {
         )
         .unwrap()
     };
-    no_a.notificar_bancada_suja(&banc_a.caminho);
+    no_a.notificar_workspace_sujo(&banc_a.caminho);
 
     aguardar_ate(
         Duration::from_secs(5),
         || {
             let conn_b =
-                atelier_core::db::abrir_com_device(&bancada::banco_da(&caminho_b), &dev_b)
+                atelier_core::db::abrir_com_device(&workspace::banco_da(&caminho_b), &dev_b)
                     .unwrap();
             let itens =
                 atelier_core::db::listar_itens(&conn_b, &atelier_core::db::Filtro::default())
@@ -1846,7 +1846,7 @@ async fn f3e4_sync_p1_ao_vivo_offline_conflito_texto_e_broadcast_mudou() {
     // A edita o corpo enquanto B está offline
     {
         let conn_a =
-            atelier_core::db::abrir_com_device(&bancada::banco_da(&banc_a.caminho), &dev_a)
+            atelier_core::db::abrir_com_device(&workspace::banco_da(&banc_a.caminho), &dev_a)
                 .unwrap();
         atelier_core::db::atualizar_item(
             &conn_a,
@@ -1868,7 +1868,7 @@ async fn f3e4_sync_p1_ao_vivo_offline_conflito_texto_e_broadcast_mudou() {
     // B também edita o mesmo documento offline (garante HLC concorrente sobre a mesma base)
     {
         let conn_b =
-            atelier_core::db::abrir_com_device(&bancada::banco_da(&caminho_b), &dev_b)
+            atelier_core::db::abrir_com_device(&workspace::banco_da(&caminho_b), &dev_b)
                 .unwrap();
         let id_doc_b =
             atelier_core::db::listar_itens(&conn_b, &atelier_core::db::Filtro::default())
@@ -1910,7 +1910,7 @@ async fn f3e4_sync_p1_ao_vivo_offline_conflito_texto_e_broadcast_mudou() {
     // Confirma que ambos convergiram para o MESMO corpo vencedor
     let corpo_a = {
         let conn_a =
-            atelier_core::db::abrir_com_device(&bancada::banco_da(&banc_a.caminho), &dev_a)
+            atelier_core::db::abrir_com_device(&workspace::banco_da(&banc_a.caminho), &dev_a)
                 .unwrap();
         atelier_core::db::ler_item(&conn_a, id_doc_a)
             .unwrap()
@@ -1919,7 +1919,7 @@ async fn f3e4_sync_p1_ao_vivo_offline_conflito_texto_e_broadcast_mudou() {
     };
     let corpo_b = {
         let conn_b =
-            atelier_core::db::abrir_com_device(&bancada::banco_da(&caminho_b), &dev_b)
+            atelier_core::db::abrir_com_device(&workspace::banco_da(&caminho_b), &dev_b)
                 .unwrap();
         let id_b =
             atelier_core::db::listar_itens(&conn_b, &atelier_core::db::Filtro::default())
@@ -1961,9 +1961,9 @@ async fn f3e4_relay_multi_hop_a_para_b_para_c_preserva_assinatura_original() {
     tmp_b.garantir();
     tmp_c.garantir();
 
-    let banc_a = criar_bancada_local(tmp_a.path(), "Principal", "principal");
+    let banc_a = criar_workspace_local(tmp_a.path(), "Principal", "principal");
     let mut cfg_a = Config::default();
-    cfg_a.bancadas.push(banc_a.clone());
+    cfg_a.workspaces.push(banc_a.clone());
     cfg_a.ativa = Some(banc_a.caminho.clone());
 
     let cfg_a_arc = Arc::new(RwLock::new(cfg_a));
@@ -2044,16 +2044,16 @@ async fn f3e4_relay_multi_hop_a_para_b_para_c_preserva_assinatura_original() {
     // Aguarda C conciliar a bancada Principal
     aguardar_ate(
         Duration::from_secs(6),
-        || !cfg_c_arc.read().unwrap().bancadas.is_empty(),
+        || !cfg_c_arc.read().unwrap().workspaces.is_empty(),
         "bancada conciliada em C",
     )
     .await;
-    let caminho_c = cfg_c_arc.read().unwrap().bancadas[0].caminho.clone();
+    let caminho_c = cfg_c_arc.read().unwrap().workspaces[0].caminho.clone();
 
     // A cria um documento e dispara push ao vivo -> deve atravessar B e chegar em C com assinatura original de A!
     {
         let conn_a =
-            atelier_core::db::abrir_com_device(&bancada::banco_da(&banc_a.caminho), &dev_a)
+            atelier_core::db::abrir_com_device(&workspace::banco_da(&banc_a.caminho), &dev_a)
                 .unwrap();
         atelier_core::db::criar_item(
             &conn_a,
@@ -2061,13 +2061,13 @@ async fn f3e4_relay_multi_hop_a_para_b_para_c_preserva_assinatura_original() {
         )
         .unwrap();
     }
-    no_a.notificar_bancada_suja(&banc_a.caminho);
+    no_a.notificar_workspace_sujo(&banc_a.caminho);
 
     aguardar_ate(
         Duration::from_secs(6),
         || {
             let Ok(conn_c) =
-                atelier_core::db::abrir_com_device(&bancada::banco_da(&caminho_c), &dev_c)
+                atelier_core::db::abrir_com_device(&workspace::banco_da(&caminho_c), &dev_c)
             else {
                 return false;
             };
@@ -2082,7 +2082,7 @@ async fn f3e4_relay_multi_hop_a_para_b_para_c_preserva_assinatura_original() {
 
     // Verifica que em C a op foi gravada com o `device_id` original de A e com a assinatura Ed25519 (64 bytes)!
     let conn_c =
-        atelier_core::db::abrir_com_device(&bancada::banco_da(&caminho_c), &dev_c).unwrap();
+        atelier_core::db::abrir_com_device(&workspace::banco_da(&caminho_c), &dev_c).unwrap();
     let (dev_id_op, sig_len): (String, i64) = conn_c
         .query_row(
             "SELECT device_id, LENGTH(assinatura) FROM sync_ops
@@ -2103,7 +2103,7 @@ async fn f3e4_relay_multi_hop_a_para_b_para_c_preserva_assinatura_original() {
 /// Fatia 3 Etapa 4 — E2E: Nova bancada criada em A propaga via `notificar_catalogo_mudou`
 /// e sessão `SomenteRenovacao` rejeita qualquer quadro P1 derrubando a conexão.
 #[tokio::test]
-async fn f3e4_catalogo_nova_bancada_ao_vivo_e_rejeicao_p1_em_somente_renovacao() {
+async fn f3e4_catalogo_nova_workspace_ao_vivo_e_rejeicao_p1_em_somente_renovacao() {
     let tmp_a = PastaTemp::nova("f3e4-cat-a");
     let tmp_b = PastaTemp::nova("f3e4-cat-b");
     let tmp_comp = PastaTemp::nova("f3e4-cat-comp");
@@ -2111,9 +2111,9 @@ async fn f3e4_catalogo_nova_bancada_ao_vivo_e_rejeicao_p1_em_somente_renovacao()
     tmp_b.garantir();
     tmp_comp.garantir();
 
-    let banc_a = criar_bancada_local(tmp_a.path(), "Principal", "principal");
+    let banc_a = criar_workspace_local(tmp_a.path(), "Principal", "principal");
     let mut cfg_a = Config::default();
-    cfg_a.bancadas.push(banc_a);
+    cfg_a.workspaces.push(banc_a);
 
     let cfg_a_arc = Arc::new(RwLock::new(cfg_a));
     let cfg_b_arc = Arc::new(RwLock::new(Config::default()));
@@ -2165,10 +2165,10 @@ async fn f3e4_catalogo_nova_bancada_ao_vivo_e_rejeicao_p1_em_somente_renovacao()
         .unwrap();
 
     // (1) A cria uma nova bancada "Projetos" após a rede estar ativa e chama `notificar_catalogo_mudou()`
-    let banc_nova = criar_bancada_local(tmp_a.path(), "Projetos", "projetos");
+    let banc_nova = criar_workspace_local(tmp_a.path(), "Projetos", "projetos");
     {
         let mut guard = cfg_a_arc.write().unwrap();
-        guard.bancadas.push(banc_nova.clone());
+        guard.workspaces.push(banc_nova.clone());
     }
     no_a.notificar_catalogo_mudou();
 
@@ -2179,7 +2179,7 @@ async fn f3e4_catalogo_nova_bancada_ao_vivo_e_rejeicao_p1_em_somente_renovacao()
             cfg_b_arc
                 .read()
                 .unwrap()
-                .bancadas
+                .workspaces
                 .iter()
                 .any(|b| b.nome == "Projetos")
         },
@@ -2190,7 +2190,7 @@ async fn f3e4_catalogo_nova_bancada_ao_vivo_e_rejeicao_p1_em_somente_renovacao()
     let caminho_proj_b = cfg_b_arc
         .read()
         .unwrap()
-        .bancadas
+        .workspaces
         .iter()
         .find(|b| b.nome == "Projetos")
         .unwrap()
@@ -2202,7 +2202,7 @@ async fn f3e4_catalogo_nova_bancada_ao_vivo_e_rejeicao_p1_em_somente_renovacao()
         Duration::from_secs(6),
         || {
             let Ok(conn) =
-                atelier_core::db::abrir_com_device(&bancada::banco_da(&caminho_proj_b), &dev_b)
+                atelier_core::db::abrir_com_device(&workspace::banco_da(&caminho_proj_b), &dev_b)
             else {
                 return false;
             };
@@ -2215,15 +2215,15 @@ async fn f3e4_catalogo_nova_bancada_ao_vivo_e_rejeicao_p1_em_somente_renovacao()
     )
     .await;
 
-    let mut viu_bancadas_mudaram = false;
+    let mut viu_workspaces_mudaram = false;
     while let Ok(ev) = rx_b.try_recv() {
         if ev.get("acao").and_then(Value::as_str) == Some("rede")
             && ev.get("evento").and_then(Value::as_str) == Some("bancadas_mudaram")
         {
-            viu_bancadas_mudaram = true;
+            viu_workspaces_mudaram = true;
         }
     }
-    assert!(viu_bancadas_mudaram, "B deve emitir evento 'bancadas_mudaram'");
+    assert!(viu_workspaces_mudaram, "B deve emitir evento 'bancadas_mudaram'");
 
     // (2) Companion com atestado vencido conecta em modo `SomenteRenovacao` e tenta enviar quadro P1:
     // servidor DEVE rejeitar com `ErroControle` e derrubar a conexão imediatamente!
@@ -2284,7 +2284,7 @@ async fn f3e4_catalogo_nova_bancada_ao_vivo_e_rejeicao_p1_em_somente_renovacao()
     assert!(conn_restrita.somente_renovacao);
 
     let quadro_p1_proibido = serde_json::to_vec(&atelier_core::rede::protocolo_p1::MensagemP1::WatermarksPedido {
-        bancada_id: "qualquer".into(),
+        workspace_id: "qualquer".into(),
         meu_max_seq_local: 0,
         meu_ultimo_hlc: String::new(),
         poda_epoca: 1,
@@ -2318,7 +2318,7 @@ async fn f3e4_catalogo_nova_bancada_ao_vivo_e_rejeicao_p1_em_somente_renovacao()
     assert!(conn_restrita_rpc.somente_renovacao);
 
     let quadro_rpc_proibido = serde_json::to_vec(&atelier_core::rede::rpc::MensagemRpc::ConversaAssinar {
-        bancada_id: "qualquer".into(),
+        workspace_id: "qualquer".into(),
         conversa_uuid: "conv-1".into(),
     })
     .unwrap();
@@ -2357,10 +2357,10 @@ async fn fatia4_passo4_assumir_online_offline_par_offline_cross_os_e_handoff() {
     dir_a.garantir();
     dir_b.garantir();
 
-    let banc_a = criar_bancada_local(dir_a.path(), "Principal", "principal");
+    let banc_a = criar_workspace_local(dir_a.path(), "Principal", "principal");
     let mut cfg_a = Config::default();
     cfg_a.ativa = Some(banc_a.caminho.clone());
-    cfg_a.bancadas.push(banc_a.clone());
+    cfg_a.workspaces.push(banc_a.clone());
 
     let ch_a: Arc<dyn CofreChavesRede> = Arc::new(ChaveiroMemoria::novo());
     let ch_b: Arc<dyn CofreChavesRede> = Arc::new(ChaveiroMemoria::novo());
@@ -2394,11 +2394,11 @@ async fn fatia4_passo4_assumir_online_offline_par_offline_cross_os_e_handoff() {
         loop {
             let estado_b = no_b.estado_atual().unwrap();
             let cat_b = CatalogoDono::abrir(&no_b.caminho_catalogo()).unwrap();
-            let bancs_cat = cat_b.listar_bancadas().unwrap();
+            let bancs_cat = cat_b.listar_workspaces().unwrap();
             if !bancs_cat.is_empty() && estado_b.p1_em_dia {
-                let bid = &bancs_cat[0].bancada_id;
-                let cfg_b_lido = bancada::carregar_de(&no_b.caminho_config()).unwrap();
-                if let Some(b_loc) = cfg_b_lido.bancadas.first() {
+                let bid = &bancs_cat[0].workspace_id;
+                let cfg_b_lido = workspace::carregar_de(&no_b.caminho_config()).unwrap();
+                if let Some(b_loc) = cfg_b_lido.workspaces.first() {
                     let _ = bid;
                     break b_loc.caminho.clone();
                 }
@@ -2415,7 +2415,7 @@ async fn fatia4_passo4_assumir_online_offline_par_offline_cross_os_e_handoff() {
     let dev_a = DeviceLocal::carregar_ou_criar_em(dir_a.path()).unwrap();
     let (item_a_id, conv1_a_id, conv1_uuid, conv2_uuid) = {
         let conn_a =
-            atelier_core::db::abrir_conexao_sync(&bancada::banco_da(&banc_a.caminho), &dev_a)
+            atelier_core::db::abrir_conexao_sync(&workspace::banco_da(&banc_a.caminho), &dev_a)
                 .unwrap();
         let item_id: i64 = conn_a
             .query_row("SELECT id FROM itens LIMIT 1", [], |r| r.get(0))
@@ -2452,7 +2452,7 @@ async fn fatia4_passo4_assumir_online_offline_par_offline_cross_os_e_handoff() {
         let u2 = atelier_core::conversa::banco::uuid_da_conversa(&conn_a, c2).unwrap();
         (item_id, c1, u1, u2)
     };
-    no_a.notificar_bancada_suja(&banc_a.caminho);
+    no_a.notificar_workspace_sujo(&banc_a.caminho);
 
     // Aguarda ambas as conversas chegarem em B via P1
     let dev_b = DeviceLocal::carregar_ou_criar_em(dir_b.path()).unwrap();
@@ -2460,7 +2460,7 @@ async fn fatia4_passo4_assumir_online_offline_par_offline_cross_os_e_handoff() {
         let prazo = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let conn_b = atelier_core::db::abrir_conexao_sync(
-                &bancada::banco_da(&banc_b_caminho),
+                &workspace::banco_da(&banc_b_caminho),
                 &dev_b,
             )
             .unwrap();
@@ -2482,7 +2482,7 @@ async fn fatia4_passo4_assumir_online_offline_par_offline_cross_os_e_handoff() {
     // Garante que conv1 em B herda o cwd externo Windows (cwd não sincroniza; simulamos o cenário de projeto externo)
     {
         let conn_b =
-            atelier_core::db::abrir_conexao_sync(&bancada::banco_da(&banc_b_caminho), &dev_b)
+            atelier_core::db::abrir_conexao_sync(&workspace::banco_da(&banc_b_caminho), &dev_b)
                 .unwrap();
         conn_b
             .execute(
@@ -2561,7 +2561,7 @@ async fn fatia4_passo4_assumir_online_offline_par_offline_cross_os_e_handoff() {
         res_on.avisos_cross_os
     );
     // Confirma persistência do mapeamento em `[local.mapeamento_cwd]` no config.toml de B
-    let cfg_b_salvo = bancada::carregar_de(&no_b.caminho_config()).unwrap();
+    let cfg_b_salvo = workspace::carregar_de(&no_b.caminho_config()).unwrap();
     assert_eq!(
         cfg_b_salvo
             .local
@@ -2600,12 +2600,12 @@ async fn fatia4_passo4_assumir_online_offline_par_offline_cross_os_e_handoff() {
 
     let resolvido = no_b
         .resolver_handoff(
-            &ultimo_ho.bancada_id,
+            &ultimo_ho.workspace_id,
             ultimo_ho.item_uuid.as_deref(),
             ultimo_ho.conversa_uuid.as_deref(),
         )
         .unwrap();
-    assert_eq!(resolvido.bancada_caminho, banc_b_caminho);
+    assert_eq!(resolvido.workspace_caminho, banc_b_caminho);
     assert!(resolvido.item_id.is_some());
     assert_eq!(resolvido.conversa_id, Some(conv1_b_id));
 
@@ -2647,9 +2647,9 @@ async fn e2e_autoconexao_pos_pareamento_e_reconexao_automatica() {
     tmp_a.garantir();
     tmp_b.garantir();
 
-    let banc_a = criar_bancada_local(tmp_a.path(), "Principal", "principal");
+    let banc_a = criar_workspace_local(tmp_a.path(), "Principal", "principal");
     let mut cfg_a = Config::default();
-    cfg_a.bancadas.push(banc_a.clone());
+    cfg_a.workspaces.push(banc_a.clone());
     cfg_a.ativa = Some(banc_a.caminho.clone());
     let cfg_a_arc = Arc::new(RwLock::new(cfg_a));
     let cfg_b_arc = Arc::new(RwLock::new(Config::default()));
@@ -2755,8 +2755,8 @@ async fn e2e_autoconexao_pos_pareamento_e_reconexao_automatica() {
                     && d.vigencia_valida
                     && d.registro.enderecos.contains(&addr_a.to_string())
             });
-            let bancada_b_ok = !cfg_b_arc.read().unwrap().bancadas.is_empty();
-            ok_a && ok_b && bancada_b_ok
+            let workspace_b_ok = !cfg_b_arc.read().unwrap().workspaces.is_empty();
+            ok_a && ok_b && workspace_b_ok
         },
         "A e B conectarem automaticamente pós-pareamento com vigência válida e endereços aprendidos nos dois lados",
     )
@@ -2764,8 +2764,8 @@ async fn e2e_autoconexao_pos_pareamento_e_reconexao_automatica() {
 
     // Confirma que `config.toml` persistiu `enderecos_pares` sem duplicatas nos dois lados.
     {
-        let cfg_a_lido = bancada::carregar_de(&tmp_a.path().join("config.toml")).unwrap();
-        let cfg_b_lido = bancada::carregar_de(&tmp_b.path().join("config.toml")).unwrap();
+        let cfg_a_lido = workspace::carregar_de(&tmp_a.path().join("config.toml")).unwrap();
+        let cfg_b_lido = workspace::carregar_de(&tmp_b.path().join("config.toml")).unwrap();
         let ends_b_em_a = cfg_a_lido
             .preferencias
             .rede
@@ -2789,10 +2789,10 @@ async fn e2e_autoconexao_pos_pareamento_e_reconexao_automatica() {
     // Cria documento em A e confirma sincronização automática para B (sem conectar manualmente!).
     let dev_a = DeviceLocal::carregar_ou_criar_em(tmp_a.path()).unwrap();
     let dev_b = DeviceLocal::carregar_ou_criar_em(tmp_b.path()).unwrap();
-    let caminho_b = cfg_b_arc.read().unwrap().bancadas[0].caminho.clone();
+    let caminho_b = cfg_b_arc.read().unwrap().workspaces[0].caminho.clone();
     {
         let conn_a =
-            atelier_core::db::abrir_com_device(&bancada::banco_da(&banc_a.caminho), &dev_a)
+            atelier_core::db::abrir_com_device(&workspace::banco_da(&banc_a.caminho), &dev_a)
                 .unwrap();
         atelier_core::db::criar_item(
             &conn_a,
@@ -2803,13 +2803,13 @@ async fn e2e_autoconexao_pos_pareamento_e_reconexao_automatica() {
         )
         .unwrap();
     }
-    no_a.notificar_bancada_suja(&banc_a.caminho);
+    no_a.notificar_workspace_sujo(&banc_a.caminho);
 
     aguardar_ate(
         Duration::from_secs(8),
         || {
             let Ok(conn_b) =
-                atelier_core::db::abrir_com_device(&bancada::banco_da(&caminho_b), &dev_b)
+                atelier_core::db::abrir_com_device(&workspace::banco_da(&caminho_b), &dev_b)
             else {
                 return false;
             };
@@ -2841,7 +2841,7 @@ async fn e2e_autoconexao_pos_pareamento_e_reconexao_automatica() {
 
     {
         let conn_a =
-            atelier_core::db::abrir_com_device(&bancada::banco_da(&banc_a.caminho), &dev_a)
+            atelier_core::db::abrir_com_device(&workspace::banco_da(&banc_a.caminho), &dev_a)
                 .unwrap();
         atelier_core::db::criar_item(
             &conn_a,
@@ -2852,7 +2852,7 @@ async fn e2e_autoconexao_pos_pareamento_e_reconexao_automatica() {
         )
         .unwrap();
     }
-    no_a.notificar_bancada_suja(&banc_a.caminho);
+    no_a.notificar_workspace_sujo(&banc_a.caminho);
 
     no_b.retomar_rede().await.unwrap();
 
@@ -2876,7 +2876,7 @@ async fn e2e_autoconexao_pos_pareamento_e_reconexao_automatica() {
                 .find(|d| d.registro.device_id == criado_a.device_id)
                 .is_some_and(|d| d.online);
             let Ok(conn_b) =
-                atelier_core::db::abrir_com_device(&bancada::banco_da(&caminho_b), &dev_b)
+                atelier_core::db::abrir_com_device(&workspace::banco_da(&caminho_b), &dev_b)
             else {
                 return false;
             };

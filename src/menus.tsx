@@ -5,7 +5,7 @@ import { marcarFavorito } from "./components/Estrela";
 import { abrirExplorador } from "./components/Explorador";
 import { abrirCodigo } from "./components/Mencoes";
 import { itensDaPasta } from "./components/MenuPasta";
-import { abrirWorkspace } from "./components/Workspaces";
+import { abrirBancada } from "./components/Bancadas";
 import { copiarCaminho, copiarLink, linkDoArquivo, linkDoc } from "./links";
 import type { ItemMenu } from "./menuContexto";
 import { abrir, avisar, falhou, Rota } from "./ui";
@@ -41,7 +41,7 @@ export function itensDoDocumento(
   return [
     ...saindo([
       ...itensDeAbrir({ v: "item", id: it.id }, ir),
-      { rotulo: "Abrir o workspace", icone: <LayoutDashboard size={14} />, ao: () => abrirWorkspace({ id: it.id, titulo: it.titulo, icone: esquema.tipos.find((t) => t.id === it.tipo_id)?.icone }) },
+      { rotulo: "Abrir a bancada", icone: <LayoutDashboard size={14} />, ao: () => abrirBancada({ id: it.id, titulo: it.titulo, icone: esquema.tipos.find((t) => t.id === it.tipo_id)?.icone }) },
       ...(it.pasta ? [{ rotulo: "Abrir a pasta", icone: <FolderOpen size={14} />, ao: () => abrirExplorador(it.pasta!) }] : []),
     ]),
     "sep",

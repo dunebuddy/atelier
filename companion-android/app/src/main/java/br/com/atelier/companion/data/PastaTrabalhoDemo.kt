@@ -2,7 +2,7 @@ package br.com.atelier.companion.data
 
 import br.com.atelier.companion.model.*
 
-internal class WorkspaceDemo(imagem: List<Byte>?) {
+internal class PastaTrabalhoDemo(imagem: List<Byte>?) {
     private val inicio =
         listOf(
             " WITH custos AS (",
@@ -70,31 +70,31 @@ internal class WorkspaceDemo(imagem: List<Byte>?) {
 
     private val entradas =
         listOf(
-            EntradaWorkspace("artefatos", pasta = true),
-            EntradaWorkspace("insumos", pasta = true),
-            EntradaWorkspace("rascunho", pasta = true),
-            EntradaWorkspace(
+            EntradaPastaTrabalho("artefatos", pasta = true),
+            EntradaPastaTrabalho("insumos", pasta = true),
+            EntradaPastaTrabalho("rascunho", pasta = true),
+            EntradaPastaTrabalho(
                 sql,
                 tamanho = "1 KB",
                 conteudo = (atuais(inicio) + intervalo + atuais(fim)).joinToString("\n"),
             ),
-            EntradaWorkspace("relatorio.md", tamanho = "1 KB", conteudo = relatorio),
-            EntradaWorkspace("relatorio.pdf", tamanho = "38 MB"),
-            EntradaWorkspace(
+            EntradaPastaTrabalho("relatorio.md", tamanho = "1 KB", conteudo = relatorio),
+            EntradaPastaTrabalho("relatorio.pdf", tamanho = "38 MB"),
+            EntradaPastaTrabalho(
                 "insumos/novembro.csv",
                 tamanho = "1 KB",
                 conteudo = "equipe,valor\nDados,3480\nProduto,2860",
             ),
-            EntradaWorkspace(
+            EntradaPastaTrabalho(
                 "rascunho/notas.txt",
                 tamanho = "1 KB",
                 conteudo = "Conferir a competência dos estornos antes de publicar.",
             ),
-            EntradaWorkspace("artefatos/despesas.png", tamanho = "Imagem", imagem = imagem),
+            EntradaPastaTrabalho("artefatos/despesas.png", tamanho = "Imagem", imagem = imagem),
         )
 
-    // Apenas chaves exatas da bancada. Nenhum caminho recebido chega ao disco.
-    fun listar(pasta: String): List<EntradaWorkspace> {
+    // Apenas chaves exatas da pasta de trabalho. Nenhum caminho recebido chega ao disco.
+    fun listar(pasta: String): List<EntradaPastaTrabalho> {
         if (pasta.isNotEmpty() && entradas.none { it.pasta && it.caminho == pasta })
             return emptyList()
         return entradas.filter { it.caminho.substringBeforeLast('/', "") == pasta }

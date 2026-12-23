@@ -20,7 +20,7 @@ pub use arquivos::Dia;
 pub use consulta::Filtro;
 pub use evento::Evento;
 
-use crate::bancada::Telemetria as Config;
+use crate::workspace::Telemetria as Config;
 use buffer::Buffer;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -200,9 +200,9 @@ static ABRIU: OnceLock<Instant> = OnceLock::new();
 /// chamada é a partida do "abrir o app até pronto".
 pub fn ligar(versao: &str) {
     ABRIU.get_or_init(Instant::now);
-    let config = crate::bancada::carregar().preferencias.telemetria;
+    let config = crate::workspace::carregar().preferencias.telemetria;
     let maquina = sysinfo::System::host_name().unwrap_or_else(|_| "?".into());
-    let novo = Arc::new(Coletor::novo(crate::bancada::pasta_atelier().join("telemetria"), versao, &maquina, &config));
+    let novo = Arc::new(Coletor::novo(crate::workspace::pasta_atelier().join("telemetria"), versao, &maquina, &config));
     if COLETOR.set(novo.clone()).is_ok() {
         if let Err(e) = std::thread::Builder::new().name("telemetria".into()).spawn(move || novo.rodar()) {
             eprintln!("atelier: telemetria: {e}");

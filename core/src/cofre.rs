@@ -40,7 +40,7 @@ use uuid::Uuid;
 
 pub const ARQUIVO: &str = "cofre.db";
 #[cfg(not(test))]
-const SERVICO: &str = "atelier-cofre";
+const SERVICO: &str = crate::contratos_v1::CHAVEIRO_COFRE_SERVICO;
 const VERSAO_SCHEMA_COFRE: i64 = 1;
 const PREFIXO_META_PEER_ENCARNACAO: &str = "wm_peer_encarnacao:";
 const PREFIXO_META_TX_SEQ: &str = "wm_tx_seq:";
@@ -96,7 +96,8 @@ impl fmt::Debug for OpCofre {
 /// Metadados de sincronização persistidos em `cofre_sync_meta` dentro de `<bancada>/cofre.db`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct MetaSyncCofre {
-    pub bancada_id: String,
+    #[serde(rename = "bancada_id")]
+    pub workspace_id: String,
     pub ultimo_hlc: String,
     pub poda_epoca: i64,
     pub poda_cutoff_hlc: String,
@@ -206,9 +207,9 @@ pub fn desregistrar_pasta_isolada(pasta: &Path) {
     }
 }
 
-fn encontrar_pasta_isolada(bancada: &str) -> Option<PathBuf> {
+fn encontrar_pasta_isolada(workspace: &str) -> Option<PathBuf> {
     let lista = PASTAS_ISOLADAS.get()?;
-    let caminho = Path::new(bancada);
+    let caminho = Path::new(workspace);
     let g = lista.lock().unwrap_or_else(|e| e.into_inner());
     g.iter()
         .filter(|base| caminho.starts_with(base))
@@ -245,9 +246,9 @@ fn store_chaves_teste() -> &'static Mutex<HashMap<String, ChaveEmRam>> {
 }
 
 /// Remove do cache em RAM a chave local do cofre desta bancada (chamada em `importar_chave`).
-pub fn invalidar_cache_chave(bancada: &str) {
-    let primaria = conta_primaria(bancada);
-    let legada = conta(bancada);
+pub fn invalidar_cache_chave(workspace: &str) {
+    let primaria = conta_primaria(workspace);
+    let legada = conta(workspace);
     let mut guarda = cache_chaves().lock().unwrap_or_else(|e| e.into_inner());
     guarda.remove(&primaria);
     guarda.remove(&legada);
@@ -266,8 +267,8 @@ fn hex(b: &[u8]) -> String {
 }
 
 /// Conta legada da chave no cofre do sistema: caminho da bancada normalizado.
-fn conta(bancada: &str) -> String {
-    bancada
+fn conta(workspace: &str) -> String {
+    workspace
         .trim()
         .trim_end_matches(['\\', '/'])
         .replace('/', "\\")
@@ -276,8 +277,8 @@ fn conta(bancada: &str) -> String {
 
 /// Lê `sync_meta['bancada_id']` diretamente de `<bancada>/atelier.db` em modo `SQLITE_OPEN_READ_ONLY`,
 /// sem nunca criar nem migrar `atelier.db`. Retorna `None` se o banco não existir ou ainda não tiver `bancada_id`.
-fn ler_bancada_id_somente_leitura(bancada: &str) -> Option<String> {
-    let arq = Path::new(bancada).join(crate::bancada::ARQUIVO_BANCO);
+fn ler_workspace_id_somente_leitura(workspace: &str) -> Option<String> {
+    let arq = Path::new(workspace).join(crate::workspace::ARQUIVO_BANCO);
     if !arq.exists() {
         return None;
     }
@@ -288,8 +289,8 @@ fn ler_bancada_id_somente_leitura(bancada: &str) -> Option<String> {
     .ok()?;
     let val: Option<String> = conn
         .query_row(
-            "SELECT valor FROM sync_meta WHERE chave = 'bancada_id'",
-            [],
+            "SELECT valor FROM sync_meta WHERE chave = ?1",
+            [crate::contratos_v1::META_CHAVE_WORKSPACE_ID_SQL],
             |r| r.get(0),
         )
         .optional()
@@ -300,10 +301,10 @@ fn ler_bancada_id_somente_leitura(bancada: &str) -> Option<String> {
 
 /// Conta primária no serviço `atelier-cofre`: `"bancada:<bancada_id>"` quando `atelier.db`
 /// possui `bancada_id`, com fallback para o cálculo legado por caminho normalizado.
-fn conta_primaria(bancada: &str) -> String {
-    match ler_bancada_id_somente_leitura(bancada) {
-        Some(bid) => format!("bancada:{bid}"),
-        None => conta(bancada),
+fn conta_primaria(workspace: &str) -> String {
+    match ler_workspace_id_somente_leitura(workspace) {
+        Some(bid) => crate::contratos_v1::conta_chaveiro_cofre(&bid),
+        None => conta(workspace),
     }
 }
 
@@ -587,11 +588,11 @@ fn chave_no_store_teste(primaria: &str, legada: &str) -> Res<ChaveEmRam> {
 }
 
 /// A chave local SQLite3MC do cofre desta bancada (cria na primeira vez; usa cache RAM zerável).
-fn chave(bancada: &str) -> Res<ChaveEmRam> {
-    let primaria = conta_primaria(bancada);
-    let legada = conta(bancada);
+fn chave(workspace: &str) -> Res<ChaveEmRam> {
+    let primaria = conta_primaria(workspace);
+    let legada = conta(workspace);
 
-    if let Some(pasta_iso) = encontrar_pasta_isolada(bancada) {
+    if let Some(pasta_iso) = encontrar_pasta_isolada(workspace) {
         return chave_no_store_isolado(&pasta_iso, &primaria, &legada);
     }
 
@@ -608,7 +609,7 @@ fn chave(bancada: &str) -> Res<ChaveEmRam> {
             // Em testes unitários, `ATELIER_COFRE_CHAVE=arquivo` fica restrito a `#[cfg(test)]`;
             // por padrão usa store em memória sem tocar o chaveiro real nem `~/atelier`.
             if std::env::var("ATELIER_COFRE_CHAVE").is_ok_and(|v| v == "arquivo") {
-                let pasta_atelier = crate::bancada::pasta_atelier();
+                let pasta_atelier = crate::workspace::pasta_atelier();
                 chave_do_arquivo_em(&pasta_atelier, &primaria, &legada)?
             } else {
                 chave_no_store_teste(&primaria, &legada)?
@@ -617,7 +618,7 @@ fn chave(bancada: &str) -> Res<ChaveEmRam> {
         #[cfg(not(test))]
         {
             // Em produção: zero fallback silencioso em arquivo e `ATELIER_COFRE_CHAVE=arquivo` ignorado.
-            let pasta_atelier = crate::bancada::pasta_atelier();
+            let pasta_atelier = crate::workspace::pasta_atelier();
             chave_do_sistema(primaria.clone(), legada.clone(), pasta_atelier)?
         }
     };
@@ -629,10 +630,10 @@ fn chave(bancada: &str) -> Res<ChaveEmRam> {
 
 /// Grava a chave local SQLite3MC desta bancada sob a conta primária (`"bancada:<bancada_id>"` ou legada)
 /// e invalida o cache em RAM.
-fn guardar_chave(bancada: &str, k: &ChaveEmRam) -> Res<()> {
-    let primaria = conta_primaria(bancada);
+fn guardar_chave(workspace: &str, k: &ChaveEmRam) -> Res<()> {
+    let primaria = conta_primaria(workspace);
 
-    if let Some(pasta_iso) = encontrar_pasta_isolada(bancada) {
+    if let Some(pasta_iso) = encontrar_pasta_isolada(workspace) {
         let mut store = store_chaves_isoladas()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -643,14 +644,14 @@ fn guardar_chave(bancada: &str, k: &ChaveEmRam) -> Res<()> {
     #[cfg(test)]
     {
         if std::env::var("ATELIER_COFRE_CHAVE").is_ok_and(|v| v == "arquivo") {
-            let pasta_atelier = crate::bancada::pasta_atelier();
+            let pasta_atelier = crate::workspace::pasta_atelier();
             let p = arquivo_da_conta_em(&pasta_atelier, &primaria);
             gravar_arquivo_chave(&p, k)?;
         } else {
             let mut store = store_chaves_teste().lock().unwrap_or_else(|e| e.into_inner());
             store.insert(primaria, k.clonar());
         }
-        invalidar_cache_chave(bancada);
+        invalidar_cache_chave(workspace);
         return Ok(());
     }
 
@@ -671,7 +672,7 @@ fn guardar_chave(bancada: &str, k: &ChaveEmRam) -> Res<()> {
                 return Err(erro(msg));
             }
         }
-        invalidar_cache_chave(bancada);
+        invalidar_cache_chave(workspace);
         Ok(())
     }
 }
@@ -710,12 +711,12 @@ fn abrir_com_senha(arquivo: &Path, senha: &str) -> Res<Connection> {
 }
 
 /// Grava a chave do cofre desta bancada em `destino`, protegida por `senha`.
-pub fn exportar_chave(bancada: &str, senha: &str, destino: &Path) -> Res<()> {
+pub fn exportar_chave(workspace: &str, senha: &str, destino: &Path) -> Res<()> {
     if senha.chars().count() < 8 {
         return Err(erro("a senha precisa de pelo menos 8 caracteres"));
     }
-    abrir(bancada)?; // confere que a chave desta máquina abre o cofre antes de levar ela embora
-    let k = chave(bancada)?;
+    abrir(workspace)?; // confere que a chave desta máquina abre o cofre antes de levar ela embora
+    let k = chave(workspace)?;
     let _ = std::fs::remove_file(destino);
     let conn = abrir_com_senha(destino, senha)?;
     conn.execute_batch("CREATE TABLE chave (hex TEXT NOT NULL, exportada_em TEXT NOT NULL);")?;
@@ -728,7 +729,7 @@ pub fn exportar_chave(bancada: &str, senha: &str, destino: &Path) -> Res<()> {
 
 /// Lê a chave exportada (com a senha) e passa a usar ela no cofre desta bancada. Recusa se ela não abre o cofre que
 /// já está aqui: assim uma chave errada nunca toma o lugar da certa.
-pub fn importar_chave(bancada: &str, senha: &str, origem: &Path) -> Res<()> {
+pub fn importar_chave(workspace: &str, senha: &str, origem: &Path) -> Res<()> {
     let h: String = abrir_com_senha(origem, senha)?
         .query_row("SELECT hex FROM chave", [], |r| r.get(0))
         .map_err(|_| erro("senha errada, ou o arquivo não é uma chave do cofre do atelier"))?;
@@ -738,14 +739,14 @@ pub fn importar_chave(bancada: &str, senha: &str, origem: &Path) -> Res<()> {
         .collect::<Result<_, _>>()
         .map_err(|_| erro("a chave do arquivo está estragada"))?;
     let k = ChaveEmRam::de_slice(&k_vec).map_err(|_| erro("a chave do arquivo está estragada"))?;
-    if Path::new(bancada).join(ARQUIVO).exists() {
-        let device = device_local_cofre_para(bancada)?;
-        abrir_com(bancada, &k, &device).map_err(|_| {
+    if Path::new(workspace).join(ARQUIVO).exists() {
+        let device = device_local_cofre_para(workspace)?;
+        abrir_com(workspace, &k, &device).map_err(|_| {
             erro("essa chave não abre o cofre desta bancada (é a chave de outra bancada?)")
         })?;
     }
-    guardar_chave(bancada, &k)?;
-    invalidar_cache_chave(bancada);
+    guardar_chave(workspace, &k)?;
+    invalidar_cache_chave(workspace);
     Ok(())
 }
 
@@ -765,8 +766,8 @@ fn device_local_cofre() -> Res<DeviceLocal> {
     }
 }
 
-fn device_local_cofre_para(bancada: &str) -> Res<DeviceLocal> {
-    if let Some(pasta_iso) = encontrar_pasta_isolada(bancada) {
+fn device_local_cofre_para(workspace: &str) -> Res<DeviceLocal> {
+    if let Some(pasta_iso) = encontrar_pasta_isolada(workspace) {
         return DeviceLocal::carregar_ou_criar_em(&pasta_iso);
     }
     device_local_cofre()
@@ -863,8 +864,8 @@ fn mesclar_hlc_remoto_cofre(
 fn chave_tag_local_cofre(conn: &Connection) -> Res<[u8; 32]> {
     let bid: Option<String> = conn
         .query_row(
-            "SELECT valor FROM cofre_sync_meta WHERE chave = 'bancada_id'",
-            [],
+            "SELECT valor FROM cofre_sync_meta WHERE chave = ?1",
+            [crate::contratos_v1::META_CHAVE_WORKSPACE_ID_SQL],
             |r| r.get(0),
         )
         .optional()?;
@@ -878,19 +879,19 @@ fn chave_tag_local_cofre(conn: &Connection) -> Res<[u8; 32]> {
 // ---------- abertura e migração v0 -> v1 ----------
 
 /// Abre (e cria/migra na primeira vez) o cofre da bancada.
-pub fn abrir(bancada: &str) -> Res<Connection> {
-    let device = device_local_cofre_para(bancada)?;
-    abrir_com_device(bancada, &device)
+pub fn abrir(workspace: &str) -> Res<Connection> {
+    let device = device_local_cofre_para(workspace)?;
+    abrir_com_device(workspace, &device)
 }
 
 /// Abre o cofre da bancada passando explicitamente o [`DeviceLocal`] usado na migração v0→v1.
-pub fn abrir_com_device(bancada: &str, device: &DeviceLocal) -> Res<Connection> {
-    let k = chave(bancada)?;
-    abrir_com(bancada, &k, device)
+pub fn abrir_com_device(workspace: &str, device: &DeviceLocal) -> Res<Connection> {
+    let k = chave(workspace)?;
+    abrir_com(workspace, &k, device)
 }
 
-fn abrir_com(bancada: &str, k: &ChaveEmRam, device: &DeviceLocal) -> Res<Connection> {
-    let mut conn = Connection::open(Path::new(bancada).join(ARQUIVO))?;
+fn abrir_com(workspace: &str, k: &ChaveEmRam, device: &DeviceLocal) -> Res<Connection> {
+    let mut conn = Connection::open(Path::new(workspace).join(ARQUIVO))?;
     // A cifra antes da chave, e a chave antes de qualquer leitura.
     let mut hex_k = hex(k.as_bytes());
     let mut pragma = format!(
@@ -911,7 +912,7 @@ fn abrir_com(bancada: &str, k: &ChaveEmRam, device: &DeviceLocal) -> Res<Connect
         erro("não consegui abrir o cofre com a chave desta máquina (o cofre veio de outro computador ou usuário?)")
     })?;
 
-    migrar_se_preciso(&mut conn, bancada, device)?;
+    migrar_se_preciso(&mut conn, workspace, device)?;
     Ok(conn)
 }
 
@@ -923,13 +924,13 @@ fn colunas_tabela(conn: &Connection, tabela: &str) -> Res<HashSet<String>> {
     Ok(cols)
 }
 
-fn migrar_se_preciso(conn: &mut Connection, bancada: &str, device: &DeviceLocal) -> Res<()> {
+fn migrar_se_preciso(conn: &mut Connection, workspace: &str, device: &DeviceLocal) -> Res<()> {
     let versao: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if versao >= VERSAO_SCHEMA_COFRE {
         return Ok(());
     }
 
-    let bancada_id = ler_bancada_id_somente_leitura(bancada)
+    let workspace_id = ler_workspace_id_somente_leitura(workspace)
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     let autor_local_json = serde_json::to_string(&Autor::humano_local(device))
         .map_err(|_| erro("falha ao serializar autor local"))?;
@@ -1008,7 +1009,7 @@ fn migrar_se_preciso(conn: &mut Connection, bancada: &str, device: &DeviceLocal)
 
         let encarnacao_id = Uuid::new_v4().to_string();
         for (chave_m, valor_m) in [
-            ("bancada_id", bancada_id.as_str()),
+            ("bancada_id", workspace_id.as_str()),
             ("ultimo_hlc", ""),
             ("poda_epoca", "0"),
             ("poda_cutoff_hlc", ""),
@@ -1132,15 +1133,15 @@ pub fn resolver_id_por_ref(conn: &Connection, referencia: &str) -> Res<i64> {
 }
 
 /// Lê um segredo na bancada por referência (`cofre:<uuid>`, `<uuid>`, `cofre:<id>` ou `<id>`).
-pub fn ler_ref(bancada: &str, referencia: &str) -> Res<Segredo> {
-    let conn = abrir(bancada)?;
+pub fn ler_ref(workspace: &str, referencia: &str) -> Res<Segredo> {
+    let conn = abrir(workspace)?;
     ler_por_ref(&conn, referencia)?
         .ok_or_else(|| Erro::NaoEncontrado(format!("segredo {referencia}")))
 }
 
 /// Lê o valor de um segredo por referência (`cofre:<uuid>`, `<uuid>`, `cofre:<id>` ou `<id>`).
-pub fn valor_ref(bancada: &str, referencia: &str) -> Res<String> {
-    let conn = abrir(bancada)?;
+pub fn valor_ref(workspace: &str, referencia: &str) -> Res<String> {
+    let conn = abrir(workspace)?;
     let id = resolver_id_por_ref(&conn, referencia)?;
     conn.query_row("SELECT valor FROM segredos WHERE id = ?1", [id], |r| r.get(0))
         .optional()?
@@ -1148,21 +1149,21 @@ pub fn valor_ref(bancada: &str, referencia: &str) -> Res<String> {
 }
 
 /// Atualiza um segredo por referência (`cofre:<uuid>`, `<uuid>`, `cofre:<id>` ou `<id>`).
-pub fn atualizar_ref(bancada: &str, referencia: &str, d: &Value) -> Res<()> {
+pub fn atualizar_ref(workspace: &str, referencia: &str, d: &Value) -> Res<()> {
     let id = {
-        let conn = abrir(bancada)?;
+        let conn = abrir(workspace)?;
         resolver_id_por_ref(&conn, referencia)?
     };
-    atualizar(bancada, id, d)
+    atualizar(workspace, id, d)
 }
 
 /// Apaga um segredo por referência (`cofre:<uuid>`, `<uuid>`, `cofre:<id>` ou `<id>`).
-pub fn apagar_ref(bancada: &str, referencia: &str) -> Res<()> {
+pub fn apagar_ref(workspace: &str, referencia: &str) -> Res<()> {
     let id = {
-        let conn = abrir(bancada)?;
+        let conn = abrir(workspace)?;
         resolver_id_por_ref(&conn, referencia)?
     };
-    apagar(bancada, id)
+    apagar(workspace, id)
 }
 
 fn codigo(c: &str) -> String {
@@ -1170,8 +1171,8 @@ fn codigo(c: &str) -> String {
 }
 
 /// Os segredos (sem o valor). `documentos`: só os destes documentos; `q`: no nome, descrição, chave ou documento.
-pub fn listar(bancada: &str, documentos: Option<&[String]>, q: Option<&str>) -> Res<Vec<Segredo>> {
-    let conn = abrir(bancada)?;
+pub fn listar(workspace: &str, documentos: Option<&[String]>, q: Option<&str>) -> Res<Vec<Segredo>> {
+    let conn = abrir(workspace)?;
     let mut st = conn.prepare(&format!("SELECT {COLUNAS} FROM segredos ORDER BY lower(nome)"))?;
     let todos: Vec<Segredo> = st.query_map([], de_linha)?.collect::<Result<_, _>>()?;
     let docs: Option<Vec<String>> = documentos.map(|d| d.iter().map(|c| codigo(c)).collect());
@@ -1194,8 +1195,8 @@ pub fn listar(bancada: &str, documentos: Option<&[String]>, q: Option<&str>) -> 
         .collect())
 }
 
-pub fn ler(bancada: &str, id: i64) -> Res<Segredo> {
-    abrir(bancada)?
+pub fn ler(workspace: &str, id: i64) -> Res<Segredo> {
+    abrir(workspace)?
         .query_row(
             &format!("SELECT {COLUNAS} FROM segredos WHERE id = ?"),
             [id],
@@ -1207,15 +1208,15 @@ pub fn ler(bancada: &str, id: i64) -> Res<Segredo> {
 
 /// Acha por referência (`cofre:<uuid>`, `<uuid>`, `cofre:<id>`, `<id>`), pelo nome (sem diferenciar maiúsculas),
 /// ou pela chave se só um tiver aquela chave.
-pub fn achar(bancada: &str, id_ou_nome: &str) -> Res<Segredo> {
+pub fn achar(workspace: &str, id_ou_nome: &str) -> Res<Segredo> {
     let t = id_ou_nome.trim();
     {
-        let conn = abrir(bancada)?;
+        let conn = abrir(workspace)?;
         if let Some(s) = ler_por_ref(&conn, t)? {
             return Ok(s);
         }
     }
-    let todos = listar(bancada, None, None)?;
+    let todos = listar(workspace, None, None)?;
     if let Some(s) = todos.iter().find(|s| s.nome.eq_ignore_ascii_case(t)) {
         return Ok(s.clone());
     }
@@ -1234,8 +1235,8 @@ pub fn achar(bancada: &str, id_ou_nome: &str) -> Res<Segredo> {
 }
 
 /// O valor (só por aqui o valor sai do cofre).
-pub fn valor(bancada: &str, id: i64) -> Res<String> {
-    abrir(bancada)?
+pub fn valor(workspace: &str, id: i64) -> Res<String> {
+    abrir(workspace)?
         .query_row("SELECT valor FROM segredos WHERE id = ?", [id], |r| r.get(0))
         .optional()?
         .ok_or_else(|| Erro::NaoEncontrado(format!("segredo {id}")))
@@ -1288,20 +1289,20 @@ fn montar_payload_delete(
 }
 
 pub fn criar(
-    bancada: &str,
+    workspace: &str,
     nome: &str,
     descricao: &str,
     chave_campo: &str,
     valor_segredo: &str,
     documento: Option<&str>,
 ) -> Res<i64> {
-    let device = device_local_cofre_para(bancada)?;
-    criar_com_device(bancada, nome, descricao, chave_campo, valor_segredo, documento, &device)
+    let device = device_local_cofre_para(workspace)?;
+    criar_com_device(workspace, nome, descricao, chave_campo, valor_segredo, documento, &device)
 }
 
 /// Variante de [`criar`] com [`DeviceLocal`] explícito (usada em testes e sincronização).
 pub fn criar_com_device(
-    bancada: &str,
+    workspace: &str,
     nome: &str,
     descricao: &str,
     chave_campo: &str,
@@ -1313,7 +1314,7 @@ pub fn criar_com_device(
     if nome_limpo.is_empty() {
         return Err(Erro::Invalido("o segredo precisa de um nome".into()));
     }
-    let mut conn = abrir_com_device(bancada, device)?;
+    let mut conn = abrir_com_device(workspace, device)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let agora = crate::db::agora();
     let uuid = Uuid::new_v4().to_string();
@@ -1382,14 +1383,14 @@ pub fn criar_com_device(
 }
 
 /// Muda só o que vier: nome, descricao, chave, valor, documento (vazio tira o documento).
-pub fn atualizar(bancada: &str, id: i64, d: &Value) -> Res<()> {
-    let device = device_local_cofre_para(bancada)?;
-    atualizar_com_device(bancada, id, d, &device)
+pub fn atualizar(workspace: &str, id: i64, d: &Value) -> Res<()> {
+    let device = device_local_cofre_para(workspace)?;
+    atualizar_com_device(workspace, id, d, &device)
 }
 
 /// Variante de [`atualizar`] com [`DeviceLocal`] explícito.
-pub fn atualizar_com_device(bancada: &str, id: i64, d: &Value, device: &DeviceLocal) -> Res<()> {
-    let mut conn = abrir_com_device(bancada, device)?;
+pub fn atualizar_com_device(workspace: &str, id: i64, d: &Value, device: &DeviceLocal) -> Res<()> {
+    let mut conn = abrir_com_device(workspace, device)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     let atual: Option<(
@@ -1507,14 +1508,14 @@ pub fn atualizar_com_device(bancada: &str, id: i64, d: &Value, device: &DeviceLo
     Ok(())
 }
 
-pub fn apagar(bancada: &str, id: i64) -> Res<()> {
-    let device = device_local_cofre_para(bancada)?;
-    apagar_com_device(bancada, id, &device)
+pub fn apagar(workspace: &str, id: i64) -> Res<()> {
+    let device = device_local_cofre_para(workspace)?;
+    apagar_com_device(workspace, id, &device)
 }
 
 /// Variante de [`apagar`] com [`DeviceLocal`] explícito.
-pub fn apagar_com_device(bancada: &str, id: i64, device: &DeviceLocal) -> Res<()> {
-    let mut conn = abrir_com_device(bancada, device)?;
+pub fn apagar_com_device(workspace: &str, id: i64, device: &DeviceLocal) -> Res<()> {
+    let mut conn = abrir_com_device(workspace, device)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     let uuid_opt: Option<Option<String>> = tx
@@ -1708,7 +1709,7 @@ pub fn ler_meta_cofre(conn: &Connection) -> Res<MetaSyncCofre> {
     };
     let poda_epoca = ler("poda_epoca")?.trim().parse::<i64>().unwrap_or(0);
     Ok(MetaSyncCofre {
-        bancada_id: ler("bancada_id")?,
+        workspace_id: ler("bancada_id")?,
         ultimo_hlc: ler("ultimo_hlc")?,
         poda_epoca,
         poda_cutoff_hlc: ler("poda_cutoff_hlc")?,
@@ -2350,6 +2351,19 @@ pub fn aplicar_op_remota_cofre_com_device(
 #[cfg(test)]
 mod testes {
     use super::*;
+
+    #[test]
+    fn kat_v075_contas_do_chaveiro_do_cofre() {
+        // legado por caminho normalizado (sem `bancada_id`): minúsculas, `\` e sem barra final
+        assert_eq!(conta("/home/Paulo/Atelier/Bancadas/Trabalho/"), "\\home\\paulo\\atelier\\bancadas\\trabalho");
+        assert_eq!(conta("C:\\Users\\Paulo\\atelier\\bancadas\\X\\"), "c:\\users\\paulo\\atelier\\bancadas\\x");
+        // sem `atelier.db`, a conta primária cai no legado
+        assert_eq!(conta_primaria("/nao/existe/Trabalho"), "\\nao\\existe\\trabalho");
+        assert_eq!(
+            crate::contratos_v1::conta_chaveiro_cofre("7d2f6a5e-3b1c-4e8a-9f00-112233445566"),
+            "bancada:7d2f6a5e-3b1c-4e8a-9f00-112233445566"
+        );
+    }
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -2363,8 +2377,8 @@ mod testes {
         d
     }
 
-    fn criar_atelier_db_com_bancada_id(pasta: &Path, bancada_id: &str) {
-        let conn = Connection::open(pasta.join(crate::bancada::ARQUIVO_BANCO)).unwrap();
+    fn criar_atelier_db_com_workspace_id(pasta: &Path, workspace_id: &str) {
+        let conn = Connection::open(pasta.join(crate::workspace::ARQUIVO_BANCO)).unwrap();
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS sync_meta (chave TEXT PRIMARY KEY, valor TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS sync_ops (seq INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT);",
@@ -2372,7 +2386,7 @@ mod testes {
         .unwrap();
         conn.execute(
             "INSERT OR REPLACE INTO sync_meta (chave, valor) VALUES ('bancada_id', ?1)",
-            [bancada_id],
+            [workspace_id],
         )
         .unwrap();
     }
@@ -2466,7 +2480,7 @@ mod testes {
     fn migracao_v0_para_v1_faz_backfill_e_semeia_ops_sem_tocar_atelier_db() {
         let dir = dir_temp("mig-v0-v1");
         let bid = Uuid::new_v4().to_string();
-        criar_atelier_db_com_bancada_id(&dir, &bid);
+        criar_atelier_db_com_workspace_id(&dir, &bid);
         let b = dir.to_string_lossy().to_string();
 
         // Cria manualmente um cofre.db legado (v0: sem uuid/hlc/device_id/autor_json, user_version = 0).
@@ -2518,7 +2532,7 @@ mod testes {
 
         // Metadados preenchidos com o `bancada_id` lido de `atelier.db`.
         let meta = ler_meta_cofre(&conn).unwrap();
-        assert_eq!(meta.bancada_id, bid);
+        assert_eq!(meta.workspace_id, bid);
         assert_eq!(meta.poda_epoca, 0);
         assert_eq!(meta.poda_cutoff_hlc, "");
         assert!(!meta.encarnacao_id.is_empty());
@@ -2546,12 +2560,12 @@ mod testes {
         assert_eq!(max_seq_cofre(&conn).unwrap(), 2);
 
         // REGRA DE OURO: nenhum segredo, valor ou `cofre_sync_ops` em `atelier.db`!
-        let atelier_bytes = std::fs::read(dir.join(crate::bancada::ARQUIVO_BANCO)).unwrap();
+        let atelier_bytes = std::fs::read(dir.join(crate::workspace::ARQUIVO_BANCO)).unwrap();
         let atelier_txt = String::from_utf8_lossy(&atelier_bytes);
         assert!(!atelier_txt.contains("SEGREDO-LEGADO-XYZ"));
         assert!(!atelier_txt.contains("OUTRO-VALOR-999"));
         assert!(!atelier_txt.contains("cofre_sync_ops"));
-        let conn_at = Connection::open(dir.join(crate::bancada::ARQUIVO_BANCO)).unwrap();
+        let conn_at = Connection::open(dir.join(crate::workspace::ARQUIVO_BANCO)).unwrap();
         let qtd_sync_ops: i64 = conn_at
             .query_row("SELECT COUNT(*) FROM sync_ops", [], |r| r.get(0))
             .unwrap();
@@ -2573,7 +2587,7 @@ mod testes {
     }
 
     #[test]
-    fn chave_arquivo_promove_legada_para_bancada_id_em_pasta_isolada() {
+    fn chave_arquivo_promove_legada_para_workspace_id_em_pasta_isolada() {
         let pasta_home = dir_temp("home-arq");
         let primaria = format!("bancada:{}", Uuid::new_v4());
         let legada = "c:\\antigo\\caminho\\bancada";
@@ -2597,7 +2611,7 @@ mod testes {
     fn aplicar_op_remota_lww_anti_ressurreicao_e_preserva_id_local() {
         let dir = dir_temp("lww-remoto");
         let bid = Uuid::new_v4().to_string();
-        criar_atelier_db_com_bancada_id(&dir, &bid);
+        criar_atelier_db_com_workspace_id(&dir, &bid);
         let b = dir.to_string_lossy().to_string();
 
         let dev_a = DeviceLocal::para_teste("dev-a", "linux");
@@ -3130,7 +3144,7 @@ mod testes {
     fn resolver_referencias_cofre_uuid_e_id_legado_e_guarda_semeado_v1() {
         let dir = dir_temp("refs-e-indice");
         let bid = Uuid::new_v4().to_string();
-        criar_atelier_db_com_bancada_id(&dir, &bid);
+        criar_atelier_db_com_workspace_id(&dir, &bid);
         let b = dir.to_string_lossy().to_string();
 
         let id1 = criar(&b, "Token Alfa", "desc", "alfa", "val-alfa", None).unwrap();

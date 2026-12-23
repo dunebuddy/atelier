@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use atelier_core::bancada::Config;
+use atelier_core::workspace::Config;
 use atelier_core::rede::catalogo::CatalogoDono;
 use atelier_core::rede::chaveiro::{AnelChavesRede, ChaveiroMemoria, CofreChavesRede};
 use atelier_core::rede::cripto::abrir_envelope_chave;
@@ -27,7 +27,7 @@ use atelier_core::rede::log_dispositivos::{
     reconstruir_estado,
 };
 use atelier_core::rede::protocolo_p1::{
-    BancadaCatalogoSync, CanalCatalogoSync, MensagemP1, PayloadCatalogoSync, selar_catalogo_sync,
+    WorkspaceCatalogoSync, CanalCatalogoSync, MensagemP1, PayloadCatalogoSync, selar_catalogo_sync,
 };
 use atelier_core::rede::semente::SementeOffline;
 use atelier_core::rede::sync_catalogo::montar_payload_catalogo_sync;
@@ -779,13 +779,15 @@ struct PayloadCatalogoSyncV053 {
     #[serde(default)]
     envelopes: Vec<EnvelopeChave>,
     #[serde(default)]
-    bancadas: Vec<BancadaCatalogoSync>,
+    #[serde(rename = "bancadas")]
+    workspaces: Vec<WorkspaceCatalogoSync>,
     #[serde(default)]
     preferencias: Vec<PreferenciaGlobalSync>,
     #[serde(default)]
     meus_enderecos: Vec<String>,
     #[serde(default)]
-    minhas_bancadas_ativas: Vec<String>,
+    #[serde(rename = "minhas_bancadas_ativas")]
+    meus_workspaces_ativos: Vec<String>,
 }
 
 fn como_v053(p: &PayloadCatalogoSync) -> PayloadCatalogoSync {
@@ -806,10 +808,10 @@ fn kcanal_5a_payload_catalogo_sync_retrocompat_v053_nos_dois_sentidos() {
         eventos_log: Vec::new(),
         atestados: Vec::new(),
         envelopes: Vec::new(),
-        bancadas: Vec::new(),
+        workspaces: Vec::new(),
         preferencias: Vec::new(),
         meus_enderecos: vec!["10.0.0.2:7478".into()],
-        minhas_bancadas_ativas: vec!["b1".into()],
+        meus_workspaces_ativos: vec!["b1".into()],
         suporta_sync_chat: true,
         canais: vec![CanalCatalogoSync {
             canal_uuid: CANAL_GERAL_UUID.into(),
@@ -821,7 +823,7 @@ fn kcanal_5a_payload_catalogo_sync_retrocompat_v053_nos_dois_sentidos() {
     let lido_053: PayloadCatalogoSyncV053 =
         serde_json::from_str(&serde_json::to_string(&p054).unwrap()).unwrap();
     assert_eq!(lido_053.nick, "paulo");
-    assert_eq!(lido_053.minhas_bancadas_ativas, vec!["b1".to_string()]);
+    assert_eq!(lido_053.meus_workspaces_ativos, vec!["b1".to_string()]);
     // v0.5.3 → v0.5.4: `suporta_sync_chat == false`, `canais == []`.
     let json_053 = serde_json::to_string(&lido_053).unwrap();
     assert!(!json_053.contains("suporta_sync_chat") && !json_053.contains("canais"));

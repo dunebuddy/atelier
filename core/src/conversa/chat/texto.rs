@@ -199,11 +199,11 @@ fn da_fila(c: &Connection, eu: &Agente, local: &str, so_yolo: bool, preso: &impl
 
 /// Tira do banco o que acorda esta conversa e monta o que ela vai ler. `pergunta`: ela espera uma resposta do Paulo a outra
 /// coisa. `so_yolo`: o que pede menos permissão espera.
-pub fn proxima(c: &Connection, bancada: &str, conversa: i64, nascida: &str, sessao: Option<&str>, pergunta: bool, so_yolo: bool) -> Res<Option<Entrega>> {
-    let Some(eu) = banco::da_conversa(c, bancada, conversa)?.filter(|a| a.nascida == nascida) else { return Ok(None) };
+pub fn proxima(c: &Connection, workspace: &str, conversa: i64, nascida: &str, sessao: Option<&str>, pergunta: bool, so_yolo: bool) -> Res<Option<Entrega>> {
+    let Some(eu) = banco::da_conversa(c, workspace, conversa)?.filter(|a| a.nascida == nascida) else { return Ok(None) };
     // sob o Bastão de outro computador, esta conversa não lê nem tira nada da fila: nada vira `lendo`, e nada falha por isso
     let local = sync::device_local(c)?.device_id;
-    if chamar::dono_do_bastao(bancada, conversa).is_some_and(|(dono, _)| !chamar::bastao_e_daqui(&dono, &local)) {
+    if chamar::dono_do_bastao(workspace, conversa).is_some_and(|(dono, _)| !chamar::bastao_e_daqui(&dono, &local)) {
         return Ok(None);
     }
     // um canal que espera o Paulo segura todos, menos quem ele chamou depois do pedido de ajuda
@@ -226,7 +226,7 @@ pub fn proxima(c: &Connection, bancada: &str, conversa: i64, nascida: &str, sess
     let ditas = falas(c, &format!("m.id IN ({}) ORDER BY m.id", em(&m.mensagens)))?;
     // as falas de agentes de outras bancadas ficam de fora: ele ainda não fala com elas
     let perdidas: Vec<Fala> = falas(c, &format!("m.canal = {canal} AND m.id > {visto} AND m.id NOT IN ({}) AND COALESCE(m.autor, 0) <> {} ORDER BY m.id DESC", em(&m.mensagens), eu.id))?
-        .into_iter().filter(|f| f.autor.as_ref().is_none_or(|a| a.bancada == bancada)).collect();
+        .into_iter().filter(|f| f.autor.as_ref().is_none_or(|a| a.workspace == workspace)).collect();
     let geral = if canal == GERAL { vec![] } else {
         falas(c, &format!("m.canal = {GERAL} AND m.autor IS NULL AND m.id NOT IN (SELECT mensagem FROM chamados) AND m.id > {visto_geral} ORDER BY m.id DESC LIMIT {DO_GERAL}"))?
     };
@@ -244,9 +244,9 @@ pub fn proxima(c: &Connection, bancada: &str, conversa: i64, nascida: &str, sess
     let sem_resposta = m.sem_resposta.iter().map(|(a, p)| Ok(format!("{} {p}.\n", apresentar(&banco::agente(c, *a)?)))).collect::<Res<String>>()?;
     let citados = banco::citados(c, &format!("m.id IN ({})", em(&m.mensagens)))?;
     let autores: Vec<&Agente> = ditas.iter().chain(&perdidas).filter_map(|f| f.autor.as_ref()).collect();
-    let bancadas = renomeadas([&eu].into_iter().chain(&membros).chain(&citados).chain(autores.iter().copied()));
+    let workspaces = renomeadas([&eu].into_iter().chain(&membros).chain(&citados).chain(autores.iter().copied()));
     let texto = montar(&Pedacos {
-        k: &k, eu: &eu, membros: &membros, bancadas: &bancadas, ditas: &ditas, ajuda: ajuda.as_deref(), chegou: m.chegou, sem_resposta: &sem_resposta,
+        k: &k, eu: &eu, membros: &membros, workspaces: &workspaces, ditas: &ditas, ajuda: ajuda.as_deref(), chegou: m.chegou, sem_resposta: &sem_resposta,
         destino: match m.destino { Some(d) if d != canal => Some(banco::canal(c, d)?), _ => None }, na_conversa: m.destino.is_none(),
         perdidas: &perdidas, geral: &geral, pergunta, lembrete, orientar: lembrete.is_some() || orientado.is_none() || orientado.as_deref() != sessao,
     }, &codigo());
@@ -259,7 +259,7 @@ pub fn proxima(c: &Connection, bancada: &str, conversa: i64, nascida: &str, sess
     for a in citados.iter().chain(de).chain(&sem) {
         if !nomes.iter().any(|x| x.id == a.id) { nomes.push(a); }
     }
-    let nomes: Vec<Value> = nomes.iter().map(|a| json!({ "id": a.endereco, "nome": a.rotulo(), "bancada": banco::nome_da_bancada(&a.bancada) })).collect();
+    let nomes: Vec<Value> = nomes.iter().map(|a| json!({ "id": a.endereco, "nome": a.rotulo(), "bancada": banco::nome_do_workspace(&a.workspace) })).collect();
     let dito = ditas.iter().map(|f| f.texto.as_str()).collect::<Vec<_>>().join("\n\n");
     let mensagem = match m.mensagens.first() { Some(x) => *x, None => ate };
     // o cartão leva os uuids: o número só vale nesta máquina, e o "Abrir o canal" tem de achar o canal em qualquer uma
@@ -295,9 +295,9 @@ fn renomeadas<'a>(l: impl Iterator<Item = &'a Agente>) -> String {
             continue;
         }
         vistas.push(curto);
-        let nome = banco::nome_da_bancada(&a.bancada);
+        let nome = banco::nome_do_workspace(&a.workspace);
         if crate::pastas::slug(&nome) != curto {
-            s.push_str(&format!(" Os endereços {curto}/ são da bancada \"{nome}\"."));
+            s.push_str(&format!(" Os endereços {curto}/ são do workspace \"{nome}\"."));
         }
     }
     s
@@ -319,7 +319,7 @@ struct Pedacos<'a> {
     eu: &'a Agente,
     membros: &'a [Agente],
     /// o que `renomeadas` disse
-    bancadas: &'a str,
+    workspaces: &'a str,
     /// o que o chamou, ou as respostas
     ditas: &'a [Fala],
     /// a pergunta dele que o Paulo respondeu
@@ -351,7 +351,7 @@ fn montar(p: &Pedacos, codigo: &str) -> String {
         let outros: String = p.membros.iter().filter(|a| a.id != eu.id).map(|a| format!("{}{}, ", a.endereco, papel(a))).collect();
         s.push_str(&format!(" Aqui: {outros}você ({}{}).", eu.endereco, papel(eu)));
     }
-    s.push_str(p.bancadas);
+    s.push_str(p.workspaces);
     s.push('\n');
 
     let (do_paulo, de_agentes): (Vec<&Fala>, Vec<&Fala>) = p.ditas.iter().partition(|f| f.autor.is_none());
@@ -432,7 +432,7 @@ mod testes {
     use super::*;
 
     fn agente(id: i64, papel: &str) -> Agente {
-        Agente { id, endereco: format!("casa/{}", id + 10), bancada: "/x/casa".into(), conversa: Some(id + 10), nascida: String::new(), passou: true, papel: papel.into(), nome: "Reforma".into(), agente: "claude".into() }
+        Agente { id, endereco: format!("casa/{}", id + 10), workspace: "/x/casa".into(), conversa: Some(id + 10), nascida: String::new(), passou: true, papel: papel.into(), nome: "Reforma".into(), agente: "claude".into() }
     }
     fn fala(id: i64, autor: Option<Agente>, texto: &str) -> Fala {
         Fala { id, autor, texto: texto.into(), quando: "2026-12-16T09:10:00-03:00".into() }
@@ -472,7 +472,7 @@ mod testes {
 
     /// Um chamado sem mais nada.
     fn simples<'a>(k: &'a Canal, eu: &'a Agente, membros: &'a [Agente], ditas: &'a [Fala]) -> Pedacos<'a> {
-        Pedacos { k, eu, membros, bancadas: "", ditas, ajuda: None, chegou: false, sem_resposta: "", destino: None, na_conversa: false, perdidas: &[], geral: &[], pergunta: false, lembrete: None, orientar: false }
+        Pedacos { k, eu, membros, workspaces: "", ditas, ajuda: None, chegou: false, sem_resposta: "", destino: None, na_conversa: false, perdidas: &[], geral: &[], pergunta: false, lembrete: None, orientar: false }
     }
 
     #[test]

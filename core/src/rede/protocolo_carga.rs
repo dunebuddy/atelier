@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::sync::arquivos::{
     self, RegrasIgnore, TAMANHO_CHUNK_PADRAO, caminho_longo_disco, caminho_no_escopo_manifesto,
-    eh_excluido_embutido, resolver_caminho_seguro_na_bancada, validar_caminho_relativo_arquivo,
+    eh_excluido_embutido, resolver_caminho_seguro_no_workspace, validar_caminho_relativo_arquivo,
 };
 
 use super::{VERSAO_FORMATO, VERSAO_FORMATO_PADDED};
@@ -42,7 +42,8 @@ pub const LIMITE_DESCOMPRESSAO_CHUNK: usize = 512 * 1024;
 pub enum MensagemCarga {
     ChunkPedido {
         pedido_id: u64,
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         arquivo_uuid: String,
         caminho_relativo: String,
         sha256_total: String,
@@ -51,7 +52,8 @@ pub enum MensagemCarga {
     },
     ChunkResposta {
         pedido_id: u64,
-        bancada_id: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
         arquivo_uuid: String,
         sha256_total: String,
         indice_chunk: u32,
@@ -100,15 +102,15 @@ fn validar_campo_nao_vazio(valor: &str, nome: &str) -> ResRede<()> {
 /// e `AadObjeto` sem `dono_id`, retornando `(dados_cifrados, hash_chunk_blake3)`.
 #[allow(clippy::too_many_arguments)]
 pub fn selar_chunk_carga(
-    bancada_id: &str,
+    workspace_id: &str,
     arquivo_uuid: &str,
     caminho_relativo: &str,
     indice_chunk: u32,
     chunk_plaintext: &[u8],
-    k_bancada: &ChaveSimetrica,
+    k_workspace: &ChaveSimetrica,
     chave_versao: u32,
 ) -> ResRede<(Vec<u8>, [u8; 32])> {
-    validar_campo_nao_vazio(bancada_id, "bancada_id")?;
+    validar_campo_nao_vazio(workspace_id, "bancada_id")?;
     validar_campo_nao_vazio(arquivo_uuid, "arquivo_uuid")?;
     if chunk_plaintext.len() > TAMANHO_CHUNK_CARGA {
         return Err(ErroRede::FormatoInvalido(format!(
@@ -119,25 +121,25 @@ pub fn selar_chunk_carga(
 
     let hash_chunk_blake3 = *blake3::hash(chunk_plaintext).as_bytes();
     let hash_hex = hex_minusculo(&hash_chunk_blake3);
-    let k_dedup = derivar_chave_dedup(k_bancada.as_bytes());
+    let k_dedup = derivar_chave_dedup(k_workspace.as_bytes());
     let objeto_tag = calcular_objeto_tag(&k_dedup, "chunk_arquivo", &hash_hex);
 
     let cabecalho = CabecalhoObjeto {
         versao_formato: VERSAO_FORMATO,
         chave_versao,
-        key_id: k_bancada.key_id(),
+        key_id: k_workspace.key_id(),
         compressao: compressao_para_caminho(caminho_relativo),
         sinal_atencao: false,
         objeto_tag,
     };
     let aad = AadObjeto {
-        escopo_id: format!("bancada:{bancada_id}"),
+        escopo_id: crate::contratos_v1::escopo_workspace(&workspace_id),
         chave_versao,
         tipo_objeto: "chunk_arquivo".to_string(),
         id_objeto: format!("{arquivo_uuid}:{indice_chunk}"),
     };
 
-    let dados_cifrados = cifrar_objeto(k_bancada.as_bytes(), &cabecalho, &aad, chunk_plaintext)?;
+    let dados_cifrados = cifrar_objeto(k_workspace.as_bytes(), &cabecalho, &aad, chunk_plaintext)?;
     Ok((dados_cifrados, hash_chunk_blake3))
 }
 
@@ -146,8 +148,8 @@ pub fn selar_chunk_carga(
 ///
 /// Derivável tanto na origem quanto no destino apenas com `(K_bancada_vN, chunk_info.blake3)`,
 /// sem expor o hash do plaintext nem permitir deduplicação cruzada entre donos.
-pub fn derivar_chunk_hash_librarian(k_bancada: &[u8; 32], blake3_plaintext_hex: &str) -> [u8; 32] {
-    let k_dedup = derivar_chave_dedup(k_bancada);
+pub fn derivar_chunk_hash_librarian(k_workspace: &[u8; 32], blake3_plaintext_hex: &str) -> [u8; 32] {
+    let k_dedup = derivar_chave_dedup(k_workspace);
     calcular_objeto_tag(
         &k_dedup,
         "chunk_arquivo",
@@ -160,13 +162,13 @@ pub fn derivar_chunk_hash_librarian(k_bancada: &[u8; 32], blake3_plaintext_hex: 
 ///
 /// Retorna `(chunk_hash, blob_padded_cifrado)`.
 pub fn selar_chunk_librarian(
-    bancada_id: &str,
+    workspace_id: &str,
     caminho_relativo: &str,
     chunk_plaintext: &[u8],
-    k_bancada: &ChaveSimetrica,
+    k_workspace: &ChaveSimetrica,
     chave_versao: u32,
 ) -> ResRede<([u8; 32], Vec<u8>)> {
-    validar_campo_nao_vazio(bancada_id, "bancada_id")?;
+    validar_campo_nao_vazio(workspace_id, "bancada_id")?;
     if chunk_plaintext.len() > TAMANHO_CHUNK_CARGA {
         return Err(ErroRede::FormatoInvalido(format!(
             "chunk excede o tamanho máximo permitido ({} > {TAMANHO_CHUNK_CARGA} bytes)",
@@ -175,30 +177,30 @@ pub fn selar_chunk_librarian(
     }
     let hash_plain = *blake3::hash(chunk_plaintext).as_bytes();
     let hash_hex = hex_minusculo(&hash_plain);
-    let chunk_hash = derivar_chunk_hash_librarian(k_bancada.as_bytes(), &hash_hex);
+    let chunk_hash = derivar_chunk_hash_librarian(k_workspace.as_bytes(), &hash_hex);
 
     let cabecalho = CabecalhoObjeto {
         versao_formato: VERSAO_FORMATO_PADDED,
         chave_versao,
-        key_id: k_bancada.key_id(),
+        key_id: k_workspace.key_id(),
         compressao: compressao_para_caminho(caminho_relativo),
         sinal_atencao: false,
         objeto_tag: chunk_hash,
     };
     let aad = AadObjeto {
-        escopo_id: format!("bancada:{bancada_id}"),
+        escopo_id: crate::contratos_v1::escopo_workspace(&workspace_id),
         chave_versao,
         tipo_objeto: "chunk_librarian".to_string(),
         id_objeto: hex_minusculo(&chunk_hash),
     };
-    let blob = cifrar_objeto(k_bancada.as_bytes(), &cabecalho, &aad, chunk_plaintext)?;
+    let blob = cifrar_objeto(k_workspace.as_bytes(), &cabecalho, &aad, chunk_plaintext)?;
     Ok((chunk_hash, blob))
 }
 
 /// Decifra e valida um chunk baixado do Librarian (`VERSAO_FORMATO_PADDED` ou retrocompatível v1),
 /// conferindo `tamanho_esperado`, `blake3_esperado_hex` do manifesto e `objeto_tag`.
 pub fn abrir_chunk_librarian<'a, F>(
-    bancada_id: &str,
+    workspace_id: &str,
     chunk_hash: &[u8; 32],
     tamanho_esperado: u32,
     blake3_esperado_hex: &str,
@@ -208,7 +210,7 @@ pub fn abrir_chunk_librarian<'a, F>(
 where
     F: Fn(u32) -> Option<&'a ChaveSimetrica>,
 {
-    validar_campo_nao_vazio(bancada_id, "bancada_id")?;
+    validar_campo_nao_vazio(workspace_id, "bancada_id")?;
     if (tamanho_esperado as usize) > LIMITE_DESCOMPRESSAO_CHUNK {
         return Err(ErroRede::FormatoInvalido(format!(
             "tamanho_esperado do chunk ({tamanho_esperado}) excede o limite ({LIMITE_DESCOMPRESSAO_CHUNK} bytes)"
@@ -223,20 +225,20 @@ where
         ));
     }
     let cab = desserializar_cabecalho(blob)?;
-    let k_bancada = obter_chave_versao(cab.chave_versao).ok_or_else(|| {
+    let k_workspace = obter_chave_versao(cab.chave_versao).ok_or_else(|| {
         ErroRede::Cripto(format!(
-            "chave de bancada '{bancada_id}' versão {} indisponível para abrir chunk do Librarian",
+            "chave de bancada '{workspace_id}' versão {} indisponível para abrir chunk do Librarian",
             cab.chave_versao
         ))
     })?;
     let aad = AadObjeto {
-        escopo_id: format!("bancada:{bancada_id}"),
+        escopo_id: crate::contratos_v1::escopo_workspace(&workspace_id),
         chave_versao: cab.chave_versao,
         tipo_objeto: "chunk_librarian".to_string(),
         id_objeto: hex_minusculo(chunk_hash),
     };
     let (cab_dec, dados) = decifrar_objeto(
-        k_bancada.as_bytes(),
+        k_workspace.as_bytes(),
         &aad,
         blob,
         LIMITE_DESCOMPRESSAO_CHUNK,
@@ -254,7 +256,7 @@ where
         ));
     }
     let tag_esperada =
-        derivar_chunk_hash_librarian(k_bancada.as_bytes(), &hex_minusculo(&hash_calculado));
+        derivar_chunk_hash_librarian(k_workspace.as_bytes(), &hex_minusculo(&hash_calculado));
     if !comparar_tempo_constante(&cab_dec.objeto_tag, &tag_esperada)
         || !comparar_tempo_constante(chunk_hash, &tag_esperada)
     {
@@ -274,7 +276,7 @@ where
 /// 5. Recalcula `BLAKE3(dados)` e valida contra `hash_chunk_blake3`, o manifesto e `objeto_tag`.
 #[allow(clippy::too_many_arguments)]
 pub fn abrir_e_validar_chunk_carga<'a, F>(
-    bancada_id: &str,
+    workspace_id: &str,
     arquivo_uuid: &str,
     indice_chunk: u32,
     tamanho_original: u32,
@@ -286,7 +288,7 @@ pub fn abrir_e_validar_chunk_carga<'a, F>(
 where
     F: Fn(u32) -> Option<&'a ChaveSimetrica>,
 {
-    validar_campo_nao_vazio(bancada_id, "bancada_id")?;
+    validar_campo_nao_vazio(workspace_id, "bancada_id")?;
     validar_campo_nao_vazio(arquivo_uuid, "arquivo_uuid")?;
     if (tamanho_original as usize) > LIMITE_DESCOMPRESSAO_CHUNK {
         return Err(ErroRede::FormatoInvalido(format!(
@@ -310,22 +312,22 @@ where
     }
 
     let cabecalho = desserializar_cabecalho(dados_cifrados)?;
-    let k_bancada = obter_chave_versao(cabecalho.chave_versao).ok_or_else(|| {
+    let k_workspace = obter_chave_versao(cabecalho.chave_versao).ok_or_else(|| {
         ErroRede::Cripto(format!(
-            "chave de bancada '{bancada_id}' versão {} indisponível para decifrar chunk",
+            "chave de bancada '{workspace_id}' versão {} indisponível para decifrar chunk",
             cabecalho.chave_versao
         ))
     })?;
 
     let aad = AadObjeto {
-        escopo_id: format!("bancada:{bancada_id}"),
+        escopo_id: crate::contratos_v1::escopo_workspace(&workspace_id),
         chave_versao: cabecalho.chave_versao,
         tipo_objeto: "chunk_arquivo".to_string(),
         id_objeto: format!("{arquivo_uuid}:{indice_chunk}"),
     };
 
     let (cab_dec, dados) = decifrar_objeto(
-        k_bancada.as_bytes(),
+        k_workspace.as_bytes(),
         &aad,
         dados_cifrados,
         LIMITE_DESCOMPRESSAO_CHUNK,
@@ -347,7 +349,7 @@ where
         ));
     }
 
-    let k_dedup = derivar_chave_dedup(k_bancada.as_bytes());
+    let k_dedup = derivar_chave_dedup(k_workspace.as_bytes());
     let tag_esperada =
         calcular_objeto_tag(&k_dedup, "chunk_arquivo", &hex_minusculo(&hash_calculado));
     if !comparar_tempo_constante(&cab_dec.objeto_tag, &tag_esperada) {
@@ -361,7 +363,7 @@ where
 
 fn resposta_erro_chunk(
     pedido_id: u64,
-    bancada_id: &str,
+    workspace_id: &str,
     arquivo_uuid: &str,
     sha256_total: &str,
     indice_chunk: u32,
@@ -370,7 +372,7 @@ fn resposta_erro_chunk(
 ) -> MensagemCarga {
     MensagemCarga::ChunkResposta {
         pedido_id,
-        bancada_id: bancada_id.to_string(),
+        workspace_id: workspace_id.to_string(),
         arquivo_uuid: arquivo_uuid.to_string(),
         sha256_total: sha256_total.to_string(),
         indice_chunk,
@@ -393,14 +395,14 @@ fn resposta_erro_chunk(
 /// - leitura do slice `[indice * 512 KiB ..]` via `seek` + `take(512 KiB)` e conferência de
 ///   tamanho e hash `BLAKE3` contra `chunks_json`.
 pub fn ler_chunk_local_para_envio(
-    pasta_bancada: &Path,
+    pasta_workspace: &Path,
     conn: &Connection,
     pedido: &MensagemCarga,
-    chave_bancada: &ChaveSimetrica,
+    chave_workspace: &ChaveSimetrica,
 ) -> ResRede<MensagemCarga> {
     let MensagemCarga::ChunkPedido {
         pedido_id,
-        bancada_id,
+        workspace_id,
         arquivo_uuid,
         caminho_relativo,
         sha256_total,
@@ -419,7 +421,7 @@ pub fn ler_chunk_local_para_envio(
     {
         return Ok(resposta_erro_chunk(
             *pedido_id,
-            bancada_id,
+            workspace_id,
             arquivo_uuid,
             sha256_total,
             *indice_chunk,
@@ -429,11 +431,11 @@ pub fn ler_chunk_local_para_envio(
     }
 
     // M8: `.atelierignore` vale retroativamente — recusa servir chunks de arquivos agora ignorados.
-    let regras_ignore = RegrasIgnore::carregar(pasta_bancada);
+    let regras_ignore = RegrasIgnore::carregar(pasta_workspace);
     if regras_ignore.ignora(caminho_relativo, false) {
         return Ok(resposta_erro_chunk(
             *pedido_id,
-            bancada_id,
+            workspace_id,
             arquivo_uuid,
             sha256_total,
             *indice_chunk,
@@ -445,7 +447,7 @@ pub fn ler_chunk_local_para_envio(
     let Some(arq) = arquivos::buscar_por_uuid(conn, arquivo_uuid)? else {
         return Ok(resposta_erro_chunk(
             *pedido_id,
-            bancada_id,
+            workspace_id,
             arquivo_uuid,
             sha256_total,
             *indice_chunk,
@@ -460,7 +462,7 @@ pub fn ler_chunk_local_para_envio(
     {
         return Ok(resposta_erro_chunk(
             *pedido_id,
-            bancada_id,
+            workspace_id,
             arquivo_uuid,
             sha256_total,
             *indice_chunk,
@@ -473,7 +475,7 @@ pub fn ler_chunk_local_para_envio(
     let Some(chunk_info) = arq.chunks.get(*indice_chunk as usize) else {
         return Ok(resposta_erro_chunk(
             *pedido_id,
-            bancada_id,
+            workspace_id,
             arquivo_uuid,
             sha256_total,
             *indice_chunk,
@@ -485,7 +487,7 @@ pub fn ler_chunk_local_para_envio(
     if arq.estado_local != "local" {
         return Ok(resposta_erro_chunk(
             *pedido_id,
-            bancada_id,
+            workspace_id,
             arquivo_uuid,
             sha256_total,
             *indice_chunk,
@@ -500,7 +502,7 @@ pub fn ler_chunk_local_para_envio(
     if regras_ignore.ignora(caminho_disco_rel, false) {
         return Ok(resposta_erro_chunk(
             *pedido_id,
-            bancada_id,
+            workspace_id,
             arquivo_uuid,
             sha256_total,
             *indice_chunk,
@@ -508,11 +510,11 @@ pub fn ler_chunk_local_para_envio(
             "arquivo_ignorado",
         ));
     }
-    let Ok(caminho_seguro) = resolver_caminho_seguro_na_bancada(pasta_bancada, caminho_disco_rel)
+    let Ok(caminho_seguro) = resolver_caminho_seguro_no_workspace(pasta_workspace, caminho_disco_rel)
     else {
         return Ok(resposta_erro_chunk(
             *pedido_id,
-            bancada_id,
+            workspace_id,
             arquivo_uuid,
             sha256_total,
             *indice_chunk,
@@ -527,7 +529,7 @@ pub fn ler_chunk_local_para_envio(
         Err(_) => {
             return Ok(resposta_erro_chunk(
                 *pedido_id,
-                bancada_id,
+                workspace_id,
                 arquivo_uuid,
                 sha256_total,
                 *indice_chunk,
@@ -539,7 +541,7 @@ pub fn ler_chunk_local_para_envio(
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Ok(resposta_erro_chunk(
             *pedido_id,
-            bancada_id,
+            workspace_id,
             arquivo_uuid,
             sha256_total,
             *indice_chunk,
@@ -566,7 +568,7 @@ pub fn ler_chunk_local_para_envio(
     if buf.len() != chunk_info.tamanho as usize {
         return Ok(resposta_erro_chunk(
             *pedido_id,
-            bancada_id,
+            workspace_id,
             arquivo_uuid,
             sha256_total,
             *indice_chunk,
@@ -579,7 +581,7 @@ pub fn ler_chunk_local_para_envio(
     if !hash_lido.eq_ignore_ascii_case(&chunk_info.blake3) {
         return Ok(resposta_erro_chunk(
             *pedido_id,
-            bancada_id,
+            workspace_id,
             arquivo_uuid,
             sha256_total,
             *indice_chunk,
@@ -589,18 +591,18 @@ pub fn ler_chunk_local_para_envio(
     }
 
     let (dados_cifrados, hash_chunk_blake3) = selar_chunk_carga(
-        bancada_id,
+        workspace_id,
         arquivo_uuid,
         &arq.caminho_relativo,
         *indice_chunk,
         &buf,
-        chave_bancada,
+        chave_workspace,
         *chave_versao,
     )?;
 
     Ok(MensagemCarga::ChunkResposta {
         pedido_id: *pedido_id,
-        bancada_id: bancada_id.clone(),
+        workspace_id: workspace_id.clone(),
         arquivo_uuid: arquivo_uuid.clone(),
         sha256_total: arq.sha256_total,
         indice_chunk: *indice_chunk,
@@ -857,7 +859,7 @@ mod testes {
         // Chunk 1 (segundo bloco)
         let pedido = MensagemCarga::ChunkPedido {
             pedido_id: 42,
-            bancada_id: "banc-1".into(),
+            workspace_id: "banc-1".into(),
             arquivo_uuid: arq.arquivo_uuid.clone(),
             caminho_relativo: rel.into(),
             sha256_total: arq.sha256_total.clone(),
@@ -898,7 +900,7 @@ mod testes {
         // SHA-256 diferente → manifesto_desatualizado
         let pedido_velho = MensagemCarga::ChunkPedido {
             pedido_id: 43,
-            bancada_id: "banc-1".into(),
+            workspace_id: "banc-1".into(),
             arquivo_uuid: arq.arquivo_uuid.clone(),
             caminho_relativo: rel.into(),
             sha256_total: "0".repeat(64),
@@ -916,7 +918,7 @@ mod testes {
         // Caminho com traversal → caminho_invalido
         let pedido_trav = MensagemCarga::ChunkPedido {
             pedido_id: 44,
-            bancada_id: "banc-1".into(),
+            workspace_id: "banc-1".into(),
             arquivo_uuid: arq.arquivo_uuid.clone(),
             caminho_relativo: "itens/../etc/passwd".into(),
             sha256_total: arq.sha256_total.clone(),
@@ -963,7 +965,7 @@ mod testes {
         let arq = arquivos::registrar_arquivo_local(&conn, &dir.0, rel).unwrap();
         let pedido = MensagemCarga::ChunkPedido {
             pedido_id: 99,
-            bancada_id: "banc-m8".into(),
+            workspace_id: "banc-m8".into(),
             arquivo_uuid: arq.arquivo_uuid.clone(),
             caminho_relativo: rel.into(),
             sha256_total: arq.sha256_total.clone(),

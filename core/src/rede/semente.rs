@@ -421,17 +421,17 @@ mod testes {
         assert!(verificar_assinatura_ed25519(&raiz1.dono_pub(), b"outra msg", &sig).is_err());
 
         // R_priv abre envelope selado para R_pub
-        let k_bancada = ChaveSimetrica::gerar_aleatoria().unwrap();
+        let k_workspace = ChaveSimetrica::gerar_aleatoria().unwrap();
         let env = criar_envelope_chave(
             "bancada:trabalho",
             1,
-            TipoChave::Bancada,
+            TipoChave::Workspace,
             &raiz1.r_pub(),
-            k_bancada.as_bytes(),
+            k_workspace.as_bytes(),
         )
         .unwrap();
         let recuperada = raiz2.abrir_envelope_recuperacao(&env).unwrap();
-        assert_eq!(recuperada.as_bytes(), k_bancada.as_bytes());
+        assert_eq!(recuperada.as_bytes(), k_workspace.as_bytes());
     }
 
     #[test]

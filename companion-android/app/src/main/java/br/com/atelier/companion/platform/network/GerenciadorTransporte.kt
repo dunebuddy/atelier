@@ -62,6 +62,10 @@ class GerenciadorTransporte(
     val estado: StateFlow<EstadoPareamento> = _estado
 
     private var ponte: PonteTransporteUniFfi? = null
+    @Volatile private var nativoAtual: TransporteNativo? = null
+
+    /** Transporte nativo atualmente instanciado (reaproveitado pelo canal dedicado de tela). */
+    fun obterNativoAtual(): TransporteNativo? = nativoAtual
 
     /** Pedido direto entre as duas etapas: a ponte que bateu na porta e os que o usuário cancelou. */
     private class IngressoPendente(val ponte: PonteTransporteUniFfi, val desafio: DesafioIngresso)
@@ -101,7 +105,8 @@ class GerenciadorTransporte(
     suspend fun parear(qrTexto: String): ResultadoPareamento {
         _estado.value = EstadoPareamento.Pareando
         return try {
-            val nova = withContext(io) { criarPonte(criarNativo()) }
+            val nativo = withContext(io) { criarNativo().also { nativoAtual = it } }
+            val nova = withContext(io) { criarPonte(nativo) }
             val pareado = nova.parearComQr(qrTexto.trim())
             withContext(io) { cofre.salvarDeviceId(pareado.deviceId) }
             descartarAtual(apagarCofre = false)
@@ -121,7 +126,8 @@ class GerenciadorTransporte(
         if (hostOuIp.isBlank()) return ResultadoIngresso.Falha("Digite o nome ou o IP do PC.")
         _estado.value = EstadoPareamento.Procurando
         return try {
-            val nova = withContext(io) { criarPonte(criarNativo()) }
+            val nativo = withContext(io) { criarNativo().also { nativoAtual = it } }
+            val nova = withContext(io) { criarPonte(nativo) }
             val desafio = nova.iniciarIngressoDireto(hostOuIp)
             ingresso = IngressoPendente(nova, desafio)
             _estado.value = EstadoPareamento.AguardandoAprovacao(desafio)
@@ -204,7 +210,8 @@ class GerenciadorTransporte(
     }
 
     private suspend fun instalar(deviceId: String): RpcCompanionRepository {
-        val nova = withContext(io) { criarPonte(criarNativo()) }
+        val nativo = withContext(io) { criarNativo().also { nativoAtual = it } }
+        val nova = withContext(io) { criarPonte(nativo) }
         ponte = nova
         return criarRepositorio(nova, deviceId).also { _repositorio.value = it }
     }

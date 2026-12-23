@@ -13,12 +13,16 @@ import br.com.atelier.companion.platform.notifications.AtelierNotificacoes
 import br.com.atelier.companion.platform.notifications.DestinoPendencia
 import br.com.atelier.companion.platform.notifications.SincronizadorAlertas
 import br.com.atelier.companion.platform.notifications.TipoAlerta
+import br.com.atelier.companion.platform.network.ClienteTelaNativo
+import br.com.atelier.companion.platform.network.ClienteTelaUniFfi
+import br.com.atelier.companion.platform.network.ControladorTelaRemota
 import br.com.atelier.companion.platform.network.EstadoPareamento
 import br.com.atelier.companion.platform.network.GerenciadorTransporte
 import br.com.atelier.companion.platform.network.PonteTransporteUniFfi
 import br.com.atelier.companion.platform.network.ResultadoIngresso
 import br.com.atelier.companion.platform.network.ResultadoPareamento
 import br.com.atelier.companion.platform.network.TransporteNativoUniFfi
+import br.com.atelier.companion.ffi.SessaoTransporteFfi
 import br.com.atelier.companion.platform.security.ArmazemArquivos
 import br.com.atelier.companion.platform.security.CofreEstadoTransporte
 import br.com.atelier.companion.platform.security.CofreTransporteKeystore
@@ -181,6 +185,22 @@ class Sessao(private val app: Application) : AndroidViewModel(app) {
                     is ResultadoIngresso.Falha -> {}
                 }
             }
+    }
+
+    /** Lê o estado pareado e o `device_id` deste celular para abrir `CANAL_TELA = 0x03`. */
+    suspend fun credenciaisTelaRemota(): Pair<String, String>? =
+        withContext(Dispatchers.IO) {
+            val estado = cofreTransporte.lerEstado() ?: return@withContext null
+            val deviceId = cofreTransporte.lerDeviceId() ?: return@withContext null
+            estado to deviceId
+        }
+
+    /** Cria um [ControladorTelaRemota] sobre o canal independente de tela da sessão nativa. */
+    fun criarControladorTela(): ControladorTelaRemota {
+        val cliente: ClienteTelaNativo =
+            (transporte.obterNativoAtual() as? TransporteNativoUniFfi)?.clienteTela()
+                ?: ClienteTelaUniFfi(SessaoTransporteFfi.nova())
+        return ControladorTelaRemota(cliente)
     }
 
     /** Desiste do pedido direto que espera o Aceitar no PC. */

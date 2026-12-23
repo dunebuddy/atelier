@@ -26,6 +26,8 @@ fun GavetaContexto(
     atender: (PendenciaAtencao) -> Unit,
     swarm: (String) -> Unit,
     trocarWorkspace: (String) -> Unit = {},
+    pcConectadoNome: String? = null,
+    aoVerTela: (() -> Unit)? = null,
     preferencias: () -> Unit,
 ) {
     var busca by rememberSaveable { mutableStateOf("") }
@@ -60,6 +62,17 @@ fun GavetaContexto(
                 }
             }
             Spacer(Modifier.height(12.dp))
+            if (aoVerTela != null) {
+                Linha(
+                    Icons.Outlined.DesktopWindows,
+                    "Ver tela",
+                    pcConectadoNome,
+                    destaque = false,
+                    modifier = Modifier.testTag("btn_gaveta_ver_tela"),
+                    aoTocar = aoVerTela,
+                )
+                Spacer(Modifier.height(6.dp))
+            }
             if (workspaces.isNotEmpty()) {
                 SeletorWorkspace(workspaces, workspaceAtivo, trocarWorkspace)
                 Spacer(Modifier.height(12.dp))

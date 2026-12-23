@@ -19,6 +19,7 @@ enum class CodigoErroTransporte {
     INGRESSO_RECUSADO,
     INGRESSO_CANCELADO,
     INGRESSO_INEXISTENTE,
+    TELA_RECUSADA,
 }
 
 /** Erro do transporte nativo; [message] já vem em português, pronta para a tela. */

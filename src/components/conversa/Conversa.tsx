@@ -51,6 +51,7 @@ import { Indicador, Pendente, PendenciasDaConversa, resumoDe, usePendencias, typ
 import { marcarPendencias } from "../../agentes";
 import { SeletorModelo, SeletorOpcao, type EstadoOpcoes, type OpcaoModo } from "./Seletores";
 import { CartaoChamado, type Chamado, Publicada, SemMensagem, calado } from "../chat/CartaoChamado";
+import { tampaoAposPergunta, tevePerguntaAntes } from "./tampaoAposPergunta";
 import { CartaoAjuda } from "../chat/CartaoAjuda";
 import { irAoCanal, useAgenteDaConversa } from "../chat/estado";
 import { Ficha } from "../chat/Ficha";
@@ -2206,23 +2207,6 @@ function TextoAgente({ e, i, doChat }: { e: Ev; i: number; doChat: boolean }) {
       </div>
     </OrigemMensagemContext.Provider>
   );
-}
-
-/** Texto-tampão que alguns modelos (ex.: Antigravity/Gemini) devolvem logo após `perguntar` quando a API recusa turno sem texto. */
-function tampaoAposPergunta(texto?: string): boolean {
-  const t = (texto ?? "").trim().toLowerCase();
-  return !t || t === "blank" || t === "." || t === "…" || t === "..." || t === "-" || t === "—" || calado(texto);
-}
-
-/** True se o evento anterior significativo no mesmo bloco foi um cartão de pergunta ou formulário. */
-function tevePerguntaAntes(itens: { e: Ev; i: number }[], idx: number): boolean {
-  for (let j = idx - 1; j >= 0; j--) {
-    const tipo = itens[j].e.tipo;
-    if (tipo === "pergunta" || tipo === "formulario") return true;
-    if (tipo === "pensamento") continue;
-    return false;
-  }
-  return false;
 }
 
 const EventoDoBloco = memo(function EventoDoBloco({ e, i, mandar, yolo, doChat, conversa, ehRemota }: { e: Ev; i: number; mandar: (d: Record<string, unknown>) => void; yolo: boolean; doChat: boolean; conversa: number; ehRemota: boolean }) {

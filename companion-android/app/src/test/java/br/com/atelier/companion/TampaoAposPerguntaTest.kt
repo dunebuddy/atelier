@@ -55,10 +55,10 @@ class TampaoAposPerguntaTest {
 
     @Test
     fun `tampao que nao vem logo depois da pergunta nao e escondido`() {
-        val ferramenta = """{"tipo":"ferramenta","agente":"antigravity","titulo":"ls","kind":"execute"}"""
-        // outra ação entre a pergunta e o texto: não é o tampão da API
-        val comAcao = projetar(usuario, pergunta, ferramenta, texto("blank"))
-        assertTrue(comAcao.last().texto.contains("blank"))
+        val aviso = """{"tipo":"aviso","agente":"antigravity","texto":"Aviso"}"""
+        // outro evento entre a pergunta e o texto: não é o tampão da API
+        val comAviso = projetar(usuario, pergunta, aviso, texto("blank"))
+        assertTrue(comAviso.last().texto.contains("blank"))
         // sem pergunta nenhuma antes
         val solto = projetar(usuario, texto("blank"))
         assertEquals("blank", solto.last().texto)
@@ -74,5 +74,18 @@ class TampaoAposPerguntaTest {
         assertEquals(2, msgs.size)
         assertEquals("Qual?\n→ A", msgs.last().texto)
         assertEquals(false, msgs.last().texto.contains("nada a dizer"))
+    }
+
+    @Test
+    fun `tampao depois da pilula Perguntou a voce (ferramenta visivel) some, texto real nao`() {
+        val pilula = """{"tipo":"ferramenta","agente":"antigravity","nome":"call_mcp_tool","titulo":"MCP Tool perguntar","kind":"other"}"""
+        val tampao = projetar(usuario, pergunta, pilula, texto("\n\n[nada a dizer]"))
+        assertFalse(tampao.last().texto.contains("nada a dizer"))
+        assertTrue(tampao.last().texto.contains("Qual?"))
+        val real = projetar(usuario, pergunta, pilula, texto("Tudo certo"))
+        assertTrue(real.last().texto.contains("Tudo certo"))
+        // sem pergunta antes, a ferramenta não autoriza esconder nada
+        val solto = projetar(usuario, pilula, texto("blank"))
+        assertTrue(solto.last().texto.contains("blank"))
     }
 }

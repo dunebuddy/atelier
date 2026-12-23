@@ -98,14 +98,14 @@ internal object ProjecaoConversa {
             textos += texto
         }
 
-        // O evento anterior (sem contar `pensamento` nem ferramentas ocultas) foi um cartão de pergunta ou formulário?
+        // O evento anterior (sem contar `pensamento` nem `ferramenta`, como a pílula "Perguntou a você") foi um cartão de pergunta ou formulário?
         // Espelha `tevePerguntaAntes` do Desktop: o texto-tampão logo depois dele não é uma resposta (#141).
         var logoAposPergunta = false
 
         brutos.forEach { (i, ev) ->
             val tipo = ev.optString("tipo")
             val tevePerguntaAntes = logoAposPergunta
-            if (tipo != "pensamento" && !(tipo == "ferramenta" && ferramentaOculta(ev))) {
+            if (tipo != "pensamento" && tipo != "ferramenta") {
                 logoAposPergunta = tipo == "pergunta" || tipo == "formulario"
             }
             when (tipo) {

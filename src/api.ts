@@ -1,3 +1,4 @@
+import type { MesaAbertaTela } from "./bancadas";
 // Cliente da API local do atelier (a mesma que o Claude e o MCP usam).
 
 // o teste sem janela (`bun run teste`) aponta para outra porta, ao lado do app aberto
@@ -633,7 +634,8 @@ export const api = {
   pedidos: () => req<{ arquivo: string; existe: boolean; abertos: number; itens: string[] }>("GET", "/falta"),
   /** um pedido anotado vira issue no GitHub (o texto que o usuário conferiu na tela) */
   pedidoViraIssue: (d: { linha: string; titulo: string; corpo: string }) => req<{ ok: true; url: string; marcado: boolean }>("POST", "/falta/issue", d),
-  estadoDaTela: (texto: string) => req("POST", "/tela/estado", { texto }),
+  estadoDaTela: (texto: string, foto: MesaAbertaTela[], janela?: string) =>
+    req("POST", "/tela/estado", { texto, estruturado: janela ? foto : undefined, janela }),
   /** redigir com um agente (relatório): só texto entra e sai; `html` = o relatório inteiro */
   redigir: (d: { agente: string; modelo?: string; instrucao: string; texto: string; html?: boolean }, sinal?: AbortSignal) =>
     fetch(BASE + "/redigir", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(d), signal: sinal })

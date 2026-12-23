@@ -795,7 +795,14 @@ const TTL_HANDOFF_TELA: Duration = Duration::from_secs(900);
 /// do par ainda é incerto (não confirmado via `par_offline`).
 const JANELA_GRACA_OFFLINE_PADRAO: Duration = Duration::from_secs(15);
 
-type MapaAssinaturasRpc = Arc<Mutex<HashMap<([u8; 32], String, String), (u64, AbortHandle)>>>;
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum AlvoAssinaturaRpc {
+    Conversa(String),
+    Terminal(String),
+}
+
+type ChaveAssinaturaRpc = ([u8; 32], String, AlvoAssinaturaRpc);
+type MapaAssinaturasRpc = Arc<Mutex<HashMap<ChaveAssinaturaRpc, (u64, AbortHandle)>>>;
 
 struct CancelamentoIngresso {
     gerente: Arc<RedeGerente>,
@@ -1935,7 +1942,7 @@ impl RedeGerente {
             .assinaturas_rpc
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let chaves: Vec<([u8; 32], String, String)> = mapa
+        let chaves: Vec<ChaveAssinaturaRpc> = mapa
             .keys()
             .filter(|(p, _, _)| p == par_pub)
             .cloned()
@@ -7817,6 +7824,17 @@ impl RedeGerente {
                             }
                         }
                         QuadroUrgente::Rpc(msg_rpc) => {
+                            // Comandos PTY seguem a ordem em que chegaram no canal, inclusive escritas sucessivas.
+                            if matches!(msg_rpc, MensagemRpc::CompanionTerminalAbrirReq { .. }
+                                | MensagemRpc::CompanionTerminalAssinar { .. }
+                                | MensagemRpc::CompanionTerminalDesassinar { .. }
+                                | MensagemRpc::CompanionTerminalEscreverReq { .. }
+                                | MensagemRpc::CompanionTerminalRedimensionar { .. }
+                                | MensagemRpc::CompanionTerminalFecharReq { .. })
+                            {
+                                gerente_cons.tratar_mensagem_rpc(par_pub, msg_rpc, &tx_out_cons).await;
+                                continue;
+                            }
                             // M8: Despacha `tratar_mensagem_rpc` em task própria (rastreada e abortada
                             // na desconexão / `pausar_rede`) para nunca bloquear P1, SyncAck ou heartbeat!
                             let rpc_id = prox_rpc_id.fetch_add(1, Ordering::Relaxed);
@@ -13084,6 +13102,76 @@ impl RedeGerente {
         Ok((lotes, ultimo_seq_p1))
     }
 
+    fn assinar_terminal_companion(
+        self: &Arc<Self>,
+        par_pub: [u8; 32],
+        workspace_id: String,
+        terminal_id: String,
+        tx_out: &mpsc::Sender<Vec<u8>>,
+    ) {
+        let sub_id = self.prox_sub_id.fetch_add(1, Ordering::Relaxed);
+        let chave = (par_pub, workspace_id.clone(), AlvoAssinaturaRpc::Terminal(terminal_id.clone()));
+        let mapa = Arc::clone(&self.assinaturas_rpc);
+        let chave_sub = chave.clone();
+        let g = Arc::clone(self);
+        let tx = tx_out.clone();
+        let (pronto_tx, pronto_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            if pronto_rx.await.is_err() {
+                return;
+            }
+            let bid = workspace_id.clone();
+            let tid = terminal_id.clone();
+            let preparado = tokio::task::spawn_blocking(move || {
+                g.preparar_assinatura_terminal(par_pub, &bid, &tid)
+            }).await;
+            let enviar = |dados: &[u8], encerrado| {
+                serde_json::to_vec(&MensagemRpc::CompanionTerminalSaida {
+                    workspace_id: workspace_id.clone(),
+                    terminal_id: terminal_id.clone(),
+                    dados_b64: companion_rpc::b64(dados),
+                    encerrado,
+                }).expect("quadro de terminal só contém strings e booleano")
+            };
+            match preparado {
+                Ok(Ok((historico, mut rx))) => {
+                    if tx.send(enviar(&historico, false)).await.is_ok() {
+                        loop {
+                            match rx.recv().await {
+                                Ok(dados) => {
+                                    if tx.send(enviar(&dados, false)).await.is_err() { break; }
+                                }
+                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(broadcast::error::RecvError::Closed) => {
+                                    let _ = tx.send(enviar(&[], true)).await;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(Err(e)) => {
+                    if let Ok(bytes) = serde_json::to_vec(&MensagemControleRede::ErroControle { mensagem: e.texto() }) {
+                        let _ = tx.send(bytes).await;
+                    }
+                }
+                Err(_) => {}
+            }
+            let mut mapa = mapa.lock().unwrap_or_else(|e| e.into_inner());
+            if mapa.get(&chave_sub).is_some_and(|(id, _)| *id == sub_id) {
+                mapa.remove(&chave_sub);
+            }
+        });
+        // Registra antes de autorizar a leitura. Revogação e kill-switch podem cancelar
+        // a tarefa inclusive enquanto ela confere as permissões ou prepara o histórico.
+        if let Some((_, anterior)) = self.assinaturas_rpc.lock().unwrap_or_else(|e| e.into_inner())
+            .insert(chave, (sub_id, task.abort_handle()))
+        {
+            anterior.abort();
+        }
+        let _ = pronto_tx.send(());
+    }
+
     async fn tratar_mensagem_rpc(
         self: &Arc<Self>,
         par_pub: [u8; 32],
@@ -13149,7 +13237,7 @@ impl RedeGerente {
                                 let bid_ev = workspace_id.clone();
                                 let cu_ev = conversa_uuid.clone();
                                 let mapa_ref = Arc::clone(&self.assinaturas_rpc);
-                                let chave = (par_pub, workspace_id.clone(), conversa_uuid);
+                                let chave = (par_pub, workspace_id.clone(), AlvoAssinaturaRpc::Conversa(conversa_uuid));
                                 let chave_sub = chave.clone();
 
                                 let (pronto_tx, pronto_rx) = oneshot::channel();
@@ -13297,7 +13385,7 @@ impl RedeGerente {
                 workspace_id,
                 conversa_uuid,
             } => {
-                let chave = (par_pub, workspace_id, conversa_uuid);
+                let chave = (par_pub, workspace_id, AlvoAssinaturaRpc::Conversa(conversa_uuid));
                 if let Some((_, h)) = self
                     .assinaturas_rpc
                     .lock()
@@ -14380,8 +14468,24 @@ impl RedeGerente {
                     "motivo": motivo,
                 }));
             }
+            MensagemRpc::CompanionTerminalAssinar { workspace_id, terminal_id } => {
+                self.assinar_terminal_companion(par_pub, workspace_id, terminal_id, tx_out);
+            }
+            MensagemRpc::CompanionTerminalDesassinar { workspace_id, terminal_id } => {
+                let chave = (par_pub, workspace_id, AlvoAssinaturaRpc::Terminal(terminal_id));
+                if let Some((_, tarefa)) = self.assinaturas_rpc.lock().unwrap_or_else(|e| e.into_inner()).remove(&chave) {
+                    tarefa.abort();
+                }
+            }
             // Companion Android v0.6.0: quadros tratados em `companion_rpc.rs`; respostas/eventos recebidos são ignorados.
             m @ (MensagemRpc::CompanionHello { .. }
+            | MensagemRpc::CompanionMesasListarReq { .. }
+            | MensagemRpc::CompanionDocumentoLerReq { .. }
+            | MensagemRpc::CompanionTerminalListarReq { .. }
+            | MensagemRpc::CompanionTerminalAbrirReq { .. }
+            | MensagemRpc::CompanionTerminalEscreverReq { .. }
+            | MensagemRpc::CompanionTerminalRedimensionar { .. }
+            | MensagemRpc::CompanionTerminalFecharReq { .. }
             | MensagemRpc::ConversaListarReq { .. }
             | MensagemRpc::ConversaHistoricoReq { .. }
             | MensagemRpc::ConversaExplorarReq { .. }
@@ -14397,6 +14501,13 @@ impl RedeGerente {
             }
             MensagemRpc::CompanionHelloResp { .. }
             | MensagemRpc::CompanionEstadoRede { .. }
+            | MensagemRpc::CompanionMesasListarResp { .. }
+            | MensagemRpc::CompanionDocumentoLerResp { .. }
+            | MensagemRpc::CompanionTerminalListarResp { .. }
+            | MensagemRpc::CompanionTerminalAbrirResp { .. }
+            | MensagemRpc::CompanionTerminalEscreverResp { .. }
+            | MensagemRpc::CompanionTerminalFecharResp { .. }
+            | MensagemRpc::CompanionTerminalSaida { .. }
             | MensagemRpc::ConversaListarResp { .. }
             | MensagemRpc::ConversaHistoricoResp { .. }
             | MensagemRpc::ConversaExplorarResp { .. }

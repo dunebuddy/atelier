@@ -167,7 +167,7 @@ export function BotaoTerminal() {
 }
 
 /** Conteúdo de uma janela de terminal. A sessão vive enquanto a janela existir (trocar de aba ou de modo não mata). */
-export function TerminalJanela({ sessao, cwd, programa, shell, mcp, login, visivel }: { sessao: number; cwd?: string; programa?: string; shell?: string; mcp?: string; login?: boolean; visivel: boolean }) {
+export function TerminalJanela({ sessao, cwd, programa, shell, mcp, login, visivel, mesa }: { mesa?: string; sessao: number; cwd?: string; programa?: string; shell?: string; mcp?: string; login?: boolean; visivel: boolean }) {
   const [, setN] = useState(0);
   if (!vivas.has(sessao)) {
     return (
@@ -184,7 +184,7 @@ export function TerminalJanela({ sessao, cwd, programa, shell, mcp, login, visiv
   return (
     <div className="janela-terminal">
       <Suspense fallback={null}>
-        <TerminalXterm aba={{ id: sessao, titulo: "", cwd, programa, shell, mcp, login }} visivel={visivel} aoSair={() => {}} />
+        <TerminalXterm aba={{ id: sessao, titulo: "", cwd, programa, shell, mcp, login, mesa }} visivel={visivel} aoSair={() => {}} />
       </Suspense>
     </div>
   );

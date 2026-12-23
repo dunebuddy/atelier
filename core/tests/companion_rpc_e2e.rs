@@ -3256,3 +3256,598 @@ async fn conectar_celular_cru(
         .await
         .unwrap()
 }
+
+async fn api_local_da_onda(c: &Cenario) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let estado = atelier_core::api::Estado::com_rede_para_teste(
+        c.no_a.abrir_banco(&c.banc.caminho),
+        c.no_a.cfg.clone(),
+        broadcast::channel(16).0,
+        c.no_a.gerente.clone(),
+    );
+    let tarefa = tokio::spawn(async move {
+        axum::serve(listener, atelier_core::api::rotas(estado))
+            .await
+            .unwrap();
+    });
+    (addr, tarefa)
+}
+
+async fn ws_local_da_onda(
+    addr: SocketAddr,
+    rota: &str,
+    caminho: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = format!("ws://{addr}/api/{rota}")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("Host", "127.0.0.1".parse().unwrap());
+    req.headers_mut()
+        .insert("Origin", "http://localhost:1420".parse().unwrap());
+    req.headers_mut().insert(
+        "x-atelier-workspace",
+        atelier_core::api::codificar_workspace(caminho)
+            .parse()
+            .unwrap(),
+    );
+    tokio_tungstenite::connect_async(req).await.unwrap().0
+}
+
+#[tokio::test]
+async fn e2e_34_mesas_listar_combina_foto_do_desktop_e_fallback() {
+    use futures_util::StreamExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut c = montar("e34", true).await;
+    let conn = c.no_a.abrir_banco(&c.banc.caminho);
+    let (id, codigo): (i64, String) = conn
+        .query_row(
+            "SELECT id, codigo FROM itens WHERE titulo = 'Base Principal'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let chave = format!("item:{id}");
+    let (cid, uuid) = c.conversa(
+        &c.banc.clone(),
+        "Conversa da bancada",
+        &[pergunta("Confirma?")],
+    );
+    conn.execute("UPDATE conversas SET item_id = ? WHERE id = ?", [id, cid])
+        .unwrap();
+    db::upsert_bancada(
+        &conn,
+        &db::EntradaBancadaLocal {
+            chave: chave.clone(),
+            nome: None,
+            usado_em: 42,
+            arquivado_em: None,
+        },
+    )
+    .unwrap();
+
+    let bid = c.bid.clone();
+    let listar = || json!({"tipo": "companion_mesas_listar_req", "request_uuid": req_id(), "bancada_id": bid});
+    let r = c
+        .cli()
+        .chamar(listar(), "companion_mesas_listar_resp")
+        .await;
+    assert_eq!(r["ok"], true, "{r}");
+    let mesas = r["mesas"].as_array().unwrap();
+    assert_eq!(mesas.len(), 2);
+    let mesa = &mesas[0];
+    assert_eq!(mesa["chave"], chave);
+    assert_eq!(mesa["titulo"], "Base Principal");
+    assert_eq!(mesa["documento_tipo"], "Nota");
+    assert_eq!(mesa["documento_codigo"], codigo);
+    assert_eq!(mesa["aberta"], false);
+    assert_eq!(mesa["conversas_ativas"], 1);
+    assert_eq!(mesa["total_conversas"], 1);
+    assert_eq!(mesa["pendencias"], 1);
+    assert_eq!(mesa["abas"][0]["tipo"], "documento");
+    assert_eq!(mesa["abas"][1]["ref_id"], uuid);
+    assert_eq!(mesas[1]["titulo"], "Geral");
+    assert!(!mesas[1]["abas"].as_array().unwrap().is_empty());
+
+    let r = listar_conversas(c.cli(), &bid).await;
+    let conversa = &r["conversas"][0];
+    assert_eq!(conversa["mesa_chave"], chave);
+    assert_eq!(conversa["documento_codigo"], codigo);
+    assert_eq!(conversa["documento_titulo"], "Base Principal");
+
+    let (addr, servidor) = api_local_da_onda(&c).await;
+    let janela = req_id();
+    let mut tela = ws_local_da_onda(
+        addr,
+        &format!("tela/eventos?janela={janela}"),
+        &c.banc.caminho,
+    )
+    .await;
+    let pronto = tokio::time::timeout(Duration::from_secs(5), tela.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(pronto.to_text().unwrap()).unwrap()["acao"],
+        "foto_da_tela_pronta"
+    );
+    let corpo = json!({
+        "texto": "Geral em foco",
+        "janela": janela,
+        "estruturado": [
+            {"chave": "geral", "titulo": "Geral", "ativa": true, "abas": [
+                {"tipo": "visao", "titulo": "Visão do Desktop", "ref_id": "1", "ativa": true}
+            ]},
+            {"chave": chave, "titulo": "Base Principal", "doc_codigo": codigo, "ativa": false, "abas": [
+                {"tipo": "conversa", "titulo": "Conversa do Desktop", "ref_id": cid.to_string(), "ativa": true}
+            ]}
+        ]
+    }).to_string();
+    let mut http = TcpStream::connect(addr).await.unwrap();
+    http.write_all(format!(
+        "POST /api/tela/estado HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{corpo}",
+        corpo.len(),
+    ).as_bytes()).await.unwrap();
+    let mut resposta = String::new();
+    http.read_to_string(&mut resposta).await.unwrap();
+    assert!(resposta.starts_with("HTTP/1.1 200"), "{resposta}");
+
+    let r = c
+        .cli()
+        .chamar(listar(), "companion_mesas_listar_resp")
+        .await;
+    assert_eq!(r["mesas"][0]["chave"], "geral");
+    assert_eq!(r["mesas"][0]["ativa"], true);
+    assert_eq!(r["mesas"][0]["abas"][0]["titulo"], "Visão do Desktop");
+    let mesa = &r["mesas"][1];
+    assert_eq!(mesa["aberta"], true);
+    assert_eq!(mesa["abas"].as_array().unwrap().len(), 2, "{r}");
+    assert_eq!(mesa["abas"][0]["ref_id"], uuid);
+    assert_eq!(mesa["abas"][0]["ativa"], true);
+    tela.close(None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let r = c
+                .cli()
+                .chamar(listar(), "companion_mesas_listar_resp")
+                .await;
+            if r["mesas"][0]["aberta"] == false {
+                assert_eq!(r["mesas"][0]["chave"], chave);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a janela fechada deve retirar o snapshot");
+    servidor.abort();
+    c.encerrar().await;
+}
+
+#[tokio::test]
+async fn e2e_35_documento_ler_limita_conteudo_e_respeita_workspace_e_modo_leitura() {
+    let mut d = montar_duo("e35").await;
+    parear_companion(
+        &mut d.no_a,
+        &d.no_c,
+        vec![d.bid_a.clone()],
+        "Android Companion",
+    )
+    .await;
+    let (comp_id, _, _) = d.companion();
+    let conn = d.no_a.abrir_banco(&d.banc_a.caminho);
+    let prop =
+        db::criar_propriedade(&conn, &json!({"nome": "Texto E2E", "especie": "texto"})).unwrap();
+    let md = format!("# Cabeçalho\n{}", "€".repeat(175_000));
+    let id = db::criar_item(&conn, &json!({"titulo": "Documento de teste", "corpo": md, "props": { (prop.to_string()): "valor" }})).unwrap();
+    let codigo = db::ler_item(&conn, id).unwrap().codigo;
+    for n in 0..23 {
+        db::anotar(&conn, id, &format!("Nota {n}"), "Paulo").unwrap();
+    }
+    let caminho_alheio = d
+        .no_a
+        .cfg
+        .read()
+        .unwrap()
+        .workspaces
+        .iter()
+        .find(|w| w.nome == "Segunda")
+        .unwrap()
+        .caminho
+        .clone();
+    let alheio = d.no_a.abrir_banco(&caminho_alheio);
+    let codigo_alheio: String = alheio
+        .query_row("SELECT codigo FROM itens LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    d.no_a
+        .gerente
+        .definir_companion_somente_leitura(&comp_id, true)
+        .await
+        .unwrap();
+    let mut cli = d.abrir_cli().await;
+    for referencia in [format!("#{codigo}"), codigo.clone(), format!("item:{id}")] {
+        let r = cli.chamar(json!({
+            "tipo": "companion_documento_ler_req", "request_uuid": req_id(), "bancada_id": d.bid_a, "codigo": referencia,
+        }), "companion_documento_ler_resp").await;
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["codigo"], codigo);
+        assert_eq!(r["titulo"], "Documento de teste");
+        let corpo = r["corpo"].as_str().unwrap();
+        assert!(corpo.starts_with("# Cabeçalho\n"));
+        assert!(corpo.len() <= 512 * 1024 && corpo.len() > 512 * 1024 - 4);
+        assert_eq!(r["propriedades"][0]["nome"], "Texto E2E");
+        assert_eq!(r["propriedades"][0]["valor"], "valor");
+        assert_eq!(r["notas"].as_array().unwrap().len(), 20);
+        assert_eq!(r["notas"][0]["texto"], "Nota 22");
+        assert_eq!(r["notas"][19]["texto"], "Nota 3");
+    }
+    let r = cli.chamar(json!({
+        "tipo": "companion_documento_ler_req", "request_uuid": req_id(), "bancada_id": d.bid_b, "codigo": codigo_alheio,
+    }), "companion_documento_ler_resp").await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(
+        r["erro"]
+            .as_str()
+            .unwrap()
+            .contains("bancada_nao_autorizada")
+    );
+    assert_eq!(r["corpo"], "");
+    d.no_a.gerente.pausar_rede().await.unwrap();
+    d.no_c.gerente.pausar_rede().await.unwrap();
+}
+
+async fn rpc_terminal(cli: &mut Cli, acao: &str, bid: &str, campos: Value) -> Value {
+    let mut req = json!({
+        "tipo": format!("companion_terminal_{acao}_req"), "request_uuid": req_id(), "bancada_id": bid,
+    });
+    req.as_object_mut()
+        .unwrap()
+        .extend(campos.as_object().unwrap().clone());
+    cli.chamar(req, &format!("companion_terminal_{acao}_resp"))
+        .await
+}
+
+async fn assinar_terminal(cli: &mut Cli, bid: &str, tid: &str) -> Value {
+    cli.enviar(
+        &json!({"tipo": "companion_terminal_assinar", "bancada_id": bid, "terminal_id": tid}),
+    )
+    .await;
+    cli.esperar(
+        Duration::from_secs(5),
+        |v| v["tipo"] == "companion_terminal_saida" && v["terminal_id"] == tid,
+        "histórico inicial do PTY",
+    )
+    .await
+}
+
+fn bytes_terminal(v: &Value) -> Vec<u8> {
+    B64.decode(v["dados_b64"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn e2e_36_terminal_pty_real_compartilha_saida_e_corta_assinaturas() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let mut c = montar("e36", true).await;
+    let bid = c.bid.clone();
+    let dev = c.no_c.device().device_id;
+    let caminho = c.banc.caminho.clone();
+    let pasta = Path::new(&caminho).join("itens/teste-terminal");
+    std::fs::create_dir_all(&pasta).unwrap();
+    let conn = c.no_a.abrir_banco(&caminho);
+    let id: i64 = conn
+        .query_row("SELECT id FROM itens LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    conn.execute(
+        "UPDATE itens SET pasta = ?1 WHERE id = ?2",
+        rusqlite::params![pasta.to_str().unwrap(), id],
+    )
+    .unwrap();
+    let chave = format!("item:{id}");
+    let abrir = || json!({"mesa_chave": chave, "cols": 80, "rows": 24});
+    let r = rpc_terminal(c.cli(), "abrir", &bid, abrir()).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["terminal"]["mesa_chave"], chave);
+    assert_eq!(r["terminal"]["cwd_relativo"], "itens/teste-terminal");
+    let tid = r["terminal"]["terminal_id"].as_str().unwrap().to_owned();
+    assert!(tid.starts_with("term-"));
+    let campos_terminal = || json!({"terminal_id": tid});
+    let escrita = |texto: &str| json!({"terminal_id": tid, "dados_b64": B64.encode(texto)});
+
+    let inicial = assinar_terminal(c.cli(), &bid, &tid).await;
+    assert_eq!(inicial["encerrado"], false);
+    if r["terminal"]["titulo"] == "fish" {
+        // O Fish consulta o emulador antes de abrir o prompt. Simula a resposta do xterm.
+        let mut consulta = bytes_terminal(&inicial);
+        for resposta in ["\x1b[?1;2c", "\x1b[1;1R\x1b[?1;2c"] {
+            if !consulta.windows(4).any(|p| p == b"\x1b[0c") {
+                c.cli()
+                    .esperar(
+                        Duration::from_secs(5),
+                        |v| {
+                            if v["tipo"] == "companion_terminal_saida" && v["terminal_id"] == tid {
+                                consulta.extend(bytes_terminal(v));
+                            }
+                            consulta.windows(4).any(|p| p == b"\x1b[0c")
+                        },
+                        "consulta do Fish ao emulador",
+                    )
+                    .await;
+            }
+            consulta.clear();
+            let req = req_id();
+            c.cli()
+                .enviar(&json!({
+                    "tipo": "companion_terminal_escrever_req", "request_uuid": req,
+                    "bancada_id": bid, "terminal_id": tid, "dados_b64": B64.encode(resposta),
+                }))
+                .await;
+            c.cli()
+                .esperar(
+                    Duration::from_secs(5),
+                    |v| {
+                        if v["tipo"] == "companion_terminal_saida" && v["terminal_id"] == tid {
+                            consulta.extend(bytes_terminal(v));
+                        }
+                        if v["request_uuid"] != req {
+                            return false;
+                        }
+                        assert_eq!(v["ok"], true, "{v}");
+                        true
+                    },
+                    "resposta à sonda do Fish",
+                )
+                .await;
+        }
+    }
+    let pedido = json!({
+        "tipo": "companion_terminal_escrever_req", "request_uuid": req_id(), "bancada_id": bid,
+        "terminal_id": tid, "dados_b64": B64.encode("echo COMPANION_PTY_OK\r"),
+    });
+    // A saída pode preceder a resposta RPC. Acumula os chunks e exige a linha impressa pelo shell.
+    c.cli().enviar(&pedido).await;
+    let mut saida = Vec::new();
+    let mut confirma = false;
+    c.cli()
+        .esperar(
+            Duration::from_secs(10),
+            |v| {
+                if v["request_uuid"] == pedido["request_uuid"] {
+                    assert_eq!(v["ok"], true, "{v}");
+                    confirma = true;
+                } else if v["tipo"] == "companion_terminal_saida" && v["terminal_id"] == tid {
+                    saida.extend(bytes_terminal(v));
+                }
+                confirma
+                    && String::from_utf8_lossy(&saida)
+                        .split(['\r', '\n'])
+                        .any(|l| l.trim() == "COMPANION_PTY_OK")
+            },
+            "resposta de escrita e linha COMPANION_PTY_OK do shell",
+        )
+        .await;
+
+    // Desktop abre um PTY com o protocolo anterior e compartilha sua saída na bancada indicada.
+    let (addr, servidor) = api_local_da_onda(&c).await;
+    let shell_desktop = if cfg!(unix) { "&shell=bash" } else { "" };
+    let mut desktop = ws_local_da_onda(
+        addr,
+        &format!("terminal?sessao=8675&mesa={chave}{shell_desktop}"),
+        &caminho,
+    )
+    .await;
+    desktop
+        .send(Message::Text(
+            json!({"t": "i", "d": "echo DESKTOP_PTY_OK\r"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut bytes = Vec::new();
+        while let Some(msg) = desktop.next().await {
+            bytes.extend(msg.unwrap().into_data());
+            if String::from_utf8_lossy(&bytes)
+                .split(['\r', '\n'])
+                .any(|l| l.trim() == "DESKTOP_PTY_OK")
+            {
+                return;
+            }
+        }
+        panic!("WebSocket Desktop encerrou antes da saída");
+    })
+    .await
+    .unwrap();
+    let hist = assinar_terminal(c.cli(), &bid, "8675").await;
+    assert!(
+        String::from_utf8_lossy(&bytes_terminal(&hist))
+            .split(['\r', '\n'])
+            .any(|l| l.trim() == "DESKTOP_PTY_OK")
+    );
+    let r = rpc_terminal(c.cli(), "listar", &bid, json!({"mesa_chave": chave})).await;
+    assert_eq!(r["terminais"].as_array().unwrap().len(), 2, "{r}");
+    desktop
+        .send(Message::Text(
+            json!({"t": "i", "d": "exit\r"}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    c.cli()
+        .esperar(
+            Duration::from_secs(5),
+            |v| {
+                v["tipo"] == "companion_terminal_saida"
+                    && v["terminal_id"] == "8675"
+                    && v["encerrado"] == true
+            },
+            "fim do terminal Desktop",
+        )
+        .await;
+    servidor.abort();
+
+    let fora = c.banc_oculta.caminho.clone();
+    #[cfg(unix)]
+    let fora = {
+        let link = Path::new(&caminho).join("itens/link-fora");
+        std::os::unix::fs::symlink(&fora, &link).unwrap();
+        link.to_string_lossy().into_owned()
+    };
+    conn.execute(
+        "UPDATE itens SET pasta = ?1 WHERE id = ?2",
+        rusqlite::params![fora, id],
+    ).unwrap();
+    let r = rpc_terminal(c.cli(), "abrir", &bid, abrir()).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["terminal"]["cwd_relativo"], ".", "pasta fora do Workspace deve cair na raiz: {r}");
+    let tid_fallback = r["terminal"]["terminal_id"].as_str().unwrap();
+    let r = rpc_terminal(c.cli(), "fechar", &bid, json!({"terminal_id": tid_fallback})).await;
+    assert_eq!(r["ok"], true, "{r}");
+
+    let g = c.no_a.gerente.clone();
+    g.definir_companion_somente_leitura(&dev, true)
+        .await
+        .unwrap();
+    for (acao, campos) in [
+        ("abrir", abrir()),
+        ("escrever", escrita("echo NEGADO\r")),
+        ("fechar", campos_terminal()),
+    ] {
+        let r = rpc_terminal(c.cli(), acao, &bid, campos).await;
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(
+            r["erro"].as_str().unwrap().contains("somente_leitura"),
+            "{r}"
+        );
+    }
+    let r = rpc_terminal(c.cli(), "listar", &bid, json!({})).await;
+    assert_eq!(r["terminais"][0]["terminal_id"], tid);
+    let hist = assinar_terminal(c.cli(), &bid, &tid).await;
+    assert!(String::from_utf8_lossy(&bytes_terminal(&hist)).contains("COMPANION_PTY_OK"));
+    g.definir_companion_somente_leitura(&dev, false)
+        .await
+        .unwrap();
+
+    g.atualizar_config(AtualizarConfigRede {
+        controle_remoto_bloqueado: Some(true),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    atelier_core::terminal::escrever(&tid, &caminho, b"echo SEM_STREAM\r").unwrap();
+    for (acao, campos) in [
+        ("abrir", abrir()),
+        ("escrever", escrita("echo NEGADO\r")),
+        ("fechar", campos_terminal()),
+    ] {
+        let pedido = json!({
+            "tipo": format!("companion_terminal_{acao}_req"), "request_uuid": req_id(), "bancada_id": bid,
+        });
+        let mut pedido = pedido.as_object().unwrap().clone();
+        pedido.extend(campos.as_object().unwrap().clone());
+        c.cli().enviar(&Value::Object(pedido.clone())).await;
+        let r = c
+            .cli()
+            .esperar(
+                Duration::from_secs(5),
+                |v| {
+                    assert_ne!(
+                        v["tipo"], "companion_terminal_saida",
+                        "assinatura ativa sob kill-switch: {v}"
+                    );
+                    v["request_uuid"] == pedido["request_uuid"]
+                },
+                "recusa do kill-switch",
+            )
+            .await;
+        assert_eq!(r["ok"], false);
+        assert!(
+            r["erro"]
+                .as_str()
+                .unwrap()
+                .contains("controle_remoto_bloqueado"),
+            "{r}"
+        );
+    }
+    assert!(
+        c.cli()
+            .coletar(Duration::from_millis(250), |v| v["tipo"]
+                == "companion_terminal_saida")
+            .await
+            .is_empty()
+    );
+    g.atualizar_config(AtualizarConfigRede {
+        controle_remoto_bloqueado: Some(false),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        assinar_terminal(c.cli(), &bid, &tid).await["encerrado"],
+        false
+    );
+
+    g.atualizar_workspaces_companion(&dev, vec![])
+        .await
+        .unwrap();
+    atelier_core::terminal::escrever(&tid, &caminho, b"echo SEM_WORKSPACE\r").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(quadro) = c.cli().conn.receber_quadro().await {
+            if let QuadroTransporte::Dados(bytes) = quadro
+                && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+            {
+                assert_ne!(
+                    v["tipo"], "companion_terminal_saida",
+                    "assinatura ativa após revogação: {v}"
+                );
+            }
+        }
+    })
+    .await
+    .expect("revogação deve derrubar a conexão e seu stream");
+    let mut cli = Cli::abrir(&c.no_c, c.no_a.addr(), CanalTransporte::Urgente).await;
+    let r = rpc_terminal(&mut cli, "listar", &bid, json!({})).await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(
+        r["erro"]
+            .as_str()
+            .unwrap()
+            .contains("bancada_nao_autorizada")
+    );
+    g.atualizar_workspaces_companion(&dev, vec![bid.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        assinar_terminal(&mut cli, &bid, &tid).await["encerrado"],
+        false
+    );
+    let req = req_id();
+    cli.enviar(&json!({
+        "tipo": "companion_terminal_fechar_req", "request_uuid": req, "bancada_id": bid, "terminal_id": tid,
+    })).await;
+    let (mut fechou, mut encerrou) = (false, false);
+    cli.esperar(
+        Duration::from_secs(5),
+        |v| {
+            if v["request_uuid"] == req {
+                assert_eq!(v["ok"], true, "{v}");
+                fechou = true;
+            }
+            if v["tipo"] == "companion_terminal_saida"
+                && v["terminal_id"] == tid
+                && v["encerrado"] == true
+            {
+                encerrou = true;
+            }
+            fechou && encerrou
+        },
+        "resposta de fechamento e fim do terminal Companion",
+    )
+    .await;
+    c.encerrar().await;
+}

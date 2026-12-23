@@ -460,6 +460,9 @@ mod fio {
             exportar_arquivo: false,
         };
         let resumo = ConversaResumoWire {
+            mesa_chave: None,
+            documento_codigo: None,
+            documento_titulo: None,
             conversa_uuid: ITEM.into(),
             titulo: "T".into(),
             agente: None,

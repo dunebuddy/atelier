@@ -25,7 +25,8 @@ use crate::conversa::opcao_permissao_remota_permitida;
 use super::companion_rpc::{
     self as companion_rpc, ArquivoAlteradoWire, AssinaturaPermissaoV2Payload, CanalSwarmWire,
     ConversaResumoWire, DiffUnificadoWire, EntradaPastaTrabalhoWire, MensagemSwarmWire, PlanoItemWire,
-    TarefaOrquestradorWire, verificar_assinatura_permissao_v2,
+    MesaResumoWire, NotaDocWire, PropriedadeDocWire, TarefaOrquestradorWire, TerminalResumoWire,
+    verificar_assinatura_permissao_v2,
 };
 use super::tipos::{PapelDispositivo, serde_bytes_b64};
 
@@ -253,6 +254,117 @@ pub enum MensagemRpc {
         pares_rede: Vec<companion_rpc::ParRedeCompanionWire>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tema_ativo: Option<String>,
+    },
+    CompanionMesasListarReq {
+        request_uuid: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
+    },
+    CompanionMesasListarResp {
+        request_uuid: String,
+        ok: bool,
+        mesas: Vec<MesaResumoWire>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
+    },
+    CompanionDocumentoLerReq {
+        request_uuid: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
+        codigo: String,
+    },
+    CompanionDocumentoLerResp {
+        request_uuid: String,
+        ok: bool,
+        codigo: String,
+        titulo: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tipo_doc: Option<String>,
+        propriedades: Vec<PropriedadeDocWire>,
+        corpo: String,
+        atualizado_em: String,
+        notas: Vec<NotaDocWire>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
+    },
+    CompanionTerminalListarReq {
+        request_uuid: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mesa_chave: Option<String>,
+    },
+    CompanionTerminalListarResp {
+        request_uuid: String,
+        ok: bool,
+        terminais: Vec<TerminalResumoWire>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
+    },
+    CompanionTerminalAbrirReq {
+        request_uuid: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
+        mesa_chave: String,
+        cols: u16,
+        rows: u16,
+    },
+    CompanionTerminalAbrirResp {
+        request_uuid: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal: Option<TerminalResumoWire>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
+    },
+    CompanionTerminalAssinar {
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
+        terminal_id: String,
+    },
+    CompanionTerminalDesassinar {
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
+        terminal_id: String,
+    },
+    CompanionTerminalSaida {
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
+        terminal_id: String,
+        dados_b64: String,
+        encerrado: bool,
+    },
+    CompanionTerminalEscreverReq {
+        request_uuid: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
+        terminal_id: String,
+        dados_b64: String,
+    },
+    CompanionTerminalEscreverResp {
+        request_uuid: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
+    },
+    CompanionTerminalRedimensionar {
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
+        terminal_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    CompanionTerminalFecharReq {
+        request_uuid: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
+        terminal_id: String,
+    },
+    CompanionTerminalFecharResp {
+        request_uuid: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
     },
     ConversaListarReq {
         request_uuid: String,

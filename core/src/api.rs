@@ -11,7 +11,7 @@ use axum::{
 };
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tower_http::cors::CorsLayer;
 
 pub const PORTA: u16 = 7477;
@@ -1905,8 +1905,81 @@ fn codigos_no_estado(c: &rusqlite::Connection, e: &str) -> String {
     saida
 }
 
-/// A tela conta o que está mostrando (bancada, workspace, janelas de cada metade), para o agente saber onde está.
-async fn tela_estado(State(b): State<Banco>, Json(d): Json<Value>) -> R {
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum TipoAbaTela {
+    Documento,
+    Conversa,
+    Terminal,
+    Visao,
+    Mapa,
+    Arquivo,
+    Outro,
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct AbaAbertaTela {
+    pub tipo: TipoAbaTela,
+    pub titulo: String,
+    pub ref_id: String,
+    pub ativa: bool,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct MesaAbertaTela {
+    pub chave: String,
+    pub titulo: String,
+    pub doc_codigo: Option<String>,
+    pub ativa: bool,
+    pub abas: Vec<AbaAbertaTela>,
+}
+
+#[derive(Default)]
+struct TelaEstruturada {
+    janelas: std::collections::HashSet<uuid::Uuid>,
+    por_workspace: std::collections::HashMap<String, (Option<uuid::Uuid>, Vec<MesaAbertaTela>)>,
+}
+
+fn tela_estruturado() -> &'static Mutex<TelaEstruturada> {
+    static TELA: OnceLock<Mutex<TelaEstruturada>> = OnceLock::new();
+    TELA.get_or_init(Mutex::default)
+}
+
+#[cfg(feature = "rede")]
+pub(crate) fn mesas_abertas_na_tela(caminho: &str) -> Vec<MesaAbertaTela> {
+    let Some(raiz) = crate::terminal::caminho_canonico(caminho) else { return Vec::new() };
+    tela_estruturado().lock().unwrap_or_else(|e| e.into_inner())
+        .por_workspace.get(&raiz).map(|(_, mesas)| mesas.clone()).unwrap_or_default()
+}
+
+/// O snapshot de uma janela sai junto com o WebSocket de eventos dela.
+struct JanelaTela(uuid::Uuid);
+
+impl Drop for JanelaTela {
+    fn drop(&mut self) {
+        let mut tela = tela_estruturado().lock().unwrap_or_else(|e| e.into_inner());
+        tela.janelas.remove(&self.0);
+        tela.por_workspace.retain(|_, (janela, _)| *janela != Some(self.0));
+    }
+}
+
+/// A tela conta o que está mostrando para o agente e para o Companion.
+async fn tela_estado(State(b): State<Banco>, Json(mut d): Json<Value>) -> R {
+    if let Some(estruturado) = d.as_object_mut().and_then(|d| d.remove("estruturado"))
+        && let Some(raiz) = b.workspace_ativo().and_then(|w| crate::terminal::caminho_canonico(&w.caminho))
+    {
+        let mesas: Vec<MesaAbertaTela> = serde_json::from_value(estruturado)
+            .map_err(|e| Erro::Invalido(format!("estado estruturado da tela inválido: {e}")))?;
+        let janela = d["janela"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok());
+        let mut tela = tela_estruturado().lock().unwrap_or_else(|e| e.into_inner());
+        if janela.is_none_or(|id| tela.janelas.contains(&id)) {
+            if janela.is_some() {
+                // A janela principal pode trocar de Workspace mantendo o mesmo WebSocket.
+                tela.por_workspace.retain(|_, (dona, _)| *dona != janela);
+            }
+            tela.por_workspace.insert(raiz, (janela, mesas));
+        }
+    }
     let chave = b.chave_da_tela();
     b.tela_estado.lock().unwrap_or_else(|e| e.into_inner()).insert(chave, d.get("texto").and_then(|v| v.as_str()).unwrap_or("").to_string());
     Ok(Json(json!({ "ok": true })))
@@ -2229,14 +2302,22 @@ async fn cofre_resposta(State(b): State<Banco>, headers: axum::http::HeaderMap, 
 }
 
 /// Websocket por onde a tela recebe os pedidos acima (só da janela do atelier).
-async fn tela_eventos(State(b): State<Banco>, ws: axum::extract::WebSocketUpgrade, headers: axum::http::HeaderMap) -> axum::response::Response {
+async fn tela_eventos(State(b): State<Banco>, Query(q): Query<std::collections::HashMap<String, String>>, ws: axum::extract::WebSocketUpgrade, headers: axum::http::HeaderMap) -> axum::response::Response {
     let origem = headers.get("origin").and_then(|v| v.to_str().ok()).unwrap_or("");
     if !crate::terminal::origem_permitida(origem) {
         return (StatusCode::FORBIDDEN, "origem não permitida").into_response();
     }
     let mut rx = b.tela.subscribe();
+    let janela = q.get("janela").and_then(|id| uuid::Uuid::parse_str(id).ok());
     ws.on_upgrade(move |mut s| async move {
         use axum::extract::ws::Message;
+        let _janela = janela.map(|id| {
+            tela_estruturado().lock().unwrap_or_else(|e| e.into_inner()).janelas.insert(id);
+            JanelaTela(id)
+        });
+        if janela.is_some() && s.send(Message::Text(r#"{"acao":"foto_da_tela_pronta"}"#.into())).await.is_err() {
+            return;
+        }
         loop {
             tokio::select! {
                 m = rx.recv() => match m {

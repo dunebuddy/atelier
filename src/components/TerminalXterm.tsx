@@ -22,6 +22,7 @@ export interface Aba {
   id: number;
   titulo: string;
   cwd?: string;
+  mesa?: string;
   programa?: string;
   shell?: string;
   /** abrir o agente já no login deste servidor MCP ("" = só o agente, mesmo sem ele ligado como terminal) */
@@ -99,6 +100,7 @@ export function TerminalXterm({ aba, visivel }: { aba: Aba; visivel: boolean; ao
     if (aba.mcp !== undefined) q.set("mcp", aba.mcp);
     if (aba.login) q.set("login", "1");
     q.set("sessao", String(aba.id));
+    if (aba.mesa) q.set("mesa", aba.mesa);
     if (WORKSPACE_DA_JANELA) q.set("workspace", WORKSPACE_DA_JANELA);
     const ws = new WebSocket(`${WS}/terminal?${q}`);
     ws.binaryType = "arraybuffer";

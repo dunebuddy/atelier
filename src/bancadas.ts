@@ -33,6 +33,7 @@ export interface InfoBancada {
   nome?: string;
   /** o título atual do documento (a bancada acompanha quando o documento muda de nome) */
   doc?: string;
+  codigo?: string;
   icone?: string;
   /** quando foi aberta pela última vez (para a poda do que fica guardado e o arquivar sozinho) */
   usado?: number;
@@ -166,6 +167,7 @@ export function mesclarRemotos(w: Bancadas, remotos: BancadaRemota[], podarAusen
       const prox: InfoBancada = { titulo: tituloFinal };
       if (nomeFinal !== undefined) prox.nome = nomeFinal;
       if (docFinal !== undefined) prox.doc = docFinal;
+      if (atual?.codigo !== undefined) prox.codigo = atual.codigo;
       if (iconeFinal !== undefined) prox.icone = iconeFinal;
       if (usadoFinal !== undefined) prox.usado = usadoFinal;
       if (arquivadoFinal !== undefined) prox.arquivado = arquivadoFinal;
@@ -225,11 +227,11 @@ export function renomear(w: Bancadas, chave: string, nome: string): Bancadas {
 }
 
 /** O documento mudou de título (ou de ícone): a bancada dele acompanha. */
-export function seguirDocumento(w: Bancadas, id: number, titulo: string, icone?: string): Bancadas {
+export function seguirDocumento(w: Bancadas, id: number, titulo: string, icone?: string, codigo?: string): Bancadas {
   const k = chaveItem(id);
   const i = w.info[k];
-  if (!i || (i.doc === titulo && (icone == null || i.icone === icone))) return w;
-  return { ...w, info: { ...w.info, [k]: { ...i, doc: titulo, titulo: i.nome || titulo, ...(icone != null ? { icone } : {}) } } };
+  if (!i || (i.doc === titulo && (icone == null || i.icone === icone) && (codigo == null || codigo === i.codigo))) return w;
+  return { ...w, info: { ...w.info, [k]: { ...i, doc: titulo, titulo: i.nome || titulo, ...(icone != null ? { icone } : {}), ...(codigo != null ? { codigo } : {}) } } };
 }
 
 /** Fecha (desliga): os terminais dela param, as janelas ficam guardadas. Desligar a atual leva à do workspace (que
@@ -340,4 +342,47 @@ export function sessoesDe(e: EstadoPainel): { sessao: number; titulo: string; pr
   return e.metades.flatMap((m) => m.janelas).map((j) => ({ r: P.rotaDe(j), j }))
     .filter((x) => x.r.v === "terminal")
     .map((x) => ({ sessao: (x.r as { sessao: number }).sessao, titulo: x.j.titulo ?? "terminal", programa: (x.r as { programa?: string }).programa, cwd: (x.r as { cwd?: string }).cwd }));
+}
+
+type TipoAbaTela = "documento" | "conversa" | "terminal" | "visao" | "mapa" | "arquivo" | "outro";
+
+export interface MesaAbertaTela {
+  chave: string;
+  titulo: string;
+  doc_codigo: string | null;
+  ativa: boolean;
+  abas: { tipo: TipoAbaTela; titulo: string; ref_id: string; ativa: boolean }[];
+}
+
+function referenciaDaAba(rota: Rota, id: string): [TipoAbaTela, string] {
+  switch (rota.v) {
+    case "item": return ["documento", chaveItem(rota.id)];
+    case "conversa": return ["conversa", String(rota.id)];
+    case "terminal": return ["terminal", String(rota.sessao)];
+    case "visao": return ["visao", String(rota.id)];
+    case "consulta": return ["visao", id];
+    case "arquivos":
+    case "pastas": return ["arquivo", id];
+    default: return ["outro", id];
+  }
+}
+
+export function fotografarAbertas(w: Bancadas): MesaAbertaTela[] {
+  return w.abertos.flatMap((chave) => {
+    const e = w.estados[chave];
+    if (!e) return [];
+    const emFoco = P.janelaAtiva(e)?.id;
+    return [{
+      chave,
+      titulo: w.info[chave]?.titulo ?? chave,
+      doc_codigo: w.info[chave]?.codigo ?? null,
+      ativa: chave === w.ativo,
+      abas: e.metades.flatMap((m) => m.janelas.map((j) => {
+        const rota = P.rotaDe(j);
+        const [tipo, ref_id] = referenciaDaAba(rota, j.id);
+        const titulo = rota.v === "cofre" ? "Cofre" : j.titulo ?? tipo;
+        return { tipo, ref_id, titulo, ativa: j.id === emFoco };
+      })),
+    }];
+  });
 }

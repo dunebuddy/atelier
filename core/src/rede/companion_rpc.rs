@@ -160,6 +160,12 @@ pub struct ConversaResumoWire {
     pub conversa_uuid: String,
     pub titulo: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesa_chave: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub documento_codigo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub documento_titulo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agente: Option<String>,
     #[serde(default = "padrao_verdadeiro")]
     pub aberta: bool,
@@ -177,6 +183,61 @@ pub struct ConversaResumoWire {
     /// Pendências abertas (permissão + pergunta + ajuda); as conversas com mais pendências vêm primeiro.
     #[serde(default)]
     pub pendencias: u32,
+}
+
+pub type AbaMesaWire = crate::api::AbaAbertaTela;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct MesaResumoWire {
+    pub chave: String,
+    pub titulo: String,
+    pub documento_codigo: Option<String>,
+    pub documento_tipo: Option<String>,
+    pub aberta: bool,
+    pub ativa: bool,
+    pub conversas_ativas: u32,
+    pub total_conversas: u32,
+    pub pendencias: u32,
+    pub terminais_ativos: u32,
+    pub abas: Vec<AbaMesaWire>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PropriedadeDocWire {
+    pub id: i64,
+    pub nome: String,
+    pub especie: String,
+    pub valor: Value,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct NotaDocWire {
+    pub id: i64,
+    pub texto: String,
+    pub autor: String,
+    pub criado_em: String,
+    pub editado_em: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct TerminalResumoWire {
+    pub terminal_id: String,
+    pub mesa_chave: String,
+    pub titulo: String,
+    pub cwd_relativo: String,
+    pub criado_por_companion: bool,
+}
+
+impl From<crate::terminal::InfoTerminal> for TerminalResumoWire {
+    fn from(t: crate::terminal::InfoTerminal) -> Self {
+        Self {
+            terminal_id: t.id,
+            mesa_chave: t.mesa_chave,
+            titulo: t.titulo,
+            cwd_relativo: t.cwd_relativo,
+            criado_por_companion: t.criado_por_companion,
+        }
+    }
 }
 
 fn padrao_verdadeiro() -> bool {
@@ -1810,6 +1871,9 @@ pub fn paginar_conversas(
             capacidades: capacidades_da_conversa(&c),
             conversa_uuid: c.uuid,
             titulo: c.titulo,
+            mesa_chave: Some(mesas::chave_da_mesa(c.item_id)),
+            documento_codigo: None,
+            documento_titulo: None,
             agente: c.agente,
             aberta: c.aberta,
             mandatario_device_id: c.mandatario_device_id,
@@ -2203,6 +2267,8 @@ fn erro_interno(e: impl std::fmt::Display) -> ErroCompanion {
     ErroCompanion::novo("erro_interno", e.to_string())
 }
 
+mod mesas;
+
 impl RedeGerente {
     /// Política anti-RCE (papel, kill-switch, bancada autorizada) para um RPC do Companion.
     fn politica_companion(
@@ -2518,11 +2584,24 @@ impl RedeGerente {
             }
             c.pendencias += ajudas.get(&c.uuid).copied().unwrap_or(0);
         }
-        let (pagina, proximo) = paginar_conversas(
+        let (mut pagina, proximo) = paginar_conversas(
             conversas,
             limite_efetivo(limite),
             deslocamento.unwrap_or(0) as usize,
         );
+        let mut docs = conn.prepare(
+            "SELECT i.codigo, i.titulo FROM conversas c JOIN itens i ON i.id = c.item_id
+             WHERE c.uuid = ?1 AND i.apagado_em IS NULL",
+        ).map_err(erro_interno)?;
+        for conversa in &mut pagina {
+            let doc = docs.query_row([&conversa.conversa_uuid], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            }).optional().map_err(erro_interno)?;
+            if let Some((codigo, titulo)) = doc {
+                conversa.documento_codigo = codigo;
+                conversa.documento_titulo = Some(titulo);
+            }
+        }
         Ok(MensagemRpc::ConversaListarResp {
             request_uuid: request_uuid.to_string(),
             ok: true,
@@ -3049,6 +3128,13 @@ impl RedeGerente {
 
     fn responder_rpc_companion_sync(&self, par_pub: [u8; 32], msg: MensagemRpc) -> Option<MensagemRpc> {
         Some(match msg {
+            m @ (MensagemRpc::CompanionMesasListarReq { .. }
+                | MensagemRpc::CompanionDocumentoLerReq { .. }
+                | MensagemRpc::CompanionTerminalListarReq { .. }
+                | MensagemRpc::CompanionTerminalAbrirReq { .. }
+                | MensagemRpc::CompanionTerminalEscreverReq { .. }
+                | MensagemRpc::CompanionTerminalRedimensionar { .. }
+                | MensagemRpc::CompanionTerminalFecharReq { .. }) => return self.responder_mesas_sync(par_pub, m),
             MensagemRpc::CompanionHello { protocolo_versao, .. } => {
                 self.hello_sync(par_pub, protocolo_versao).unwrap_or_else(|e| {
                     MensagemRpc::CompanionHelloResp {

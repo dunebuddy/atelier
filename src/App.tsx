@@ -423,8 +423,8 @@ export default function App() {
     window.addEventListener("atelier:bancada", f);
     // um documento foi lido (aberto, recarregado): a bancada dele acompanha o título
     const lido = (e: Event) => {
-      const d = (e as CustomEvent<{ id: number; titulo: string; icone?: string }>).detail;
-      setWs((w) => (w ? W.seguirDocumento(w, d.id, d.titulo, d.icone) : w));
+      const d = (e as CustomEvent<{ id: number; titulo: string; icone?: string; codigo?: string }>).detail;
+      setWs((w) => (w ? W.seguirDocumento(w, d.id, d.titulo, d.icone, d.codigo) : w));
     };
     window.addEventListener("atelier:documento-lido", lido);
     return () => { window.removeEventListener("atelier:bancada", f); window.removeEventListener("atelier:documento-lido", lido); };
@@ -1010,13 +1010,20 @@ export default function App() {
   workspacesRef.current = workspaces;
   const aposTrocarWorkspaceRef = useRef(aposTrocarWorkspace);
   aposTrocarWorkspaceRef.current = aposTrocarWorkspace;
+  const [janelaDoSnapshot, setJanelaDoSnapshot] = useState<string>();
   useEffect(() => {
     let ws: WebSocket | null = null;
     let parar = false;
     let espera = 0;
     const ligar = () => {
-      ws = new WebSocket(BASE.replace(/^http/, "ws") + "/tela/eventos" + (workspaceNaQuery() ? `?${workspaceNaQuery()}` : ""));
-      ws.onmessage = (m) => enfileirar(JSON.parse(String(m.data)) as PedidoTela);
+      const janela = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+      const q = workspaceNaQuery();
+      ws = new WebSocket(BASE.replace(/^http/, "ws") + `/tela/eventos?janela=${janela}${q ? `&${q}` : ""}`);
+      ws.onmessage = (m) => {
+        const pedido = JSON.parse(String(m.data));
+        if (pedido.acao === "foto_da_tela_pronta") setJanelaDoSnapshot(janela);
+        else enfileirar(pedido as PedidoTela);
+      };
       ws.onopen = () => { espera = 0; };
       ws.onclose = () => { if (!parar) window.setTimeout(ligar, Math.min(10000, (espera = espera * 2 || 500))); };
     };
@@ -1090,11 +1097,12 @@ export default function App() {
 
   // o que está na tela, em texto: vai para a API (o agente consulta com tela → estado) e para o Comando
   const descricaoTela = useMemo(() => (ws ? descreverTela(ws, workspaces, visoes, zoom) : ""), [ws, workspaces, visoes, zoom]);
+  const fotoDaTela = useMemo(() => ws ? W.fotografarAbertas(ws) : [], [ws]);
   useEffect(() => {
     if (!descricaoTela) return;
-    const t = window.setTimeout(() => api.estadoDaTela(descricaoTela).catch(() => {}), 400);
+    const t = window.setTimeout(() => api.estadoDaTela(descricaoTela, fotoDaTela, janelaDoSnapshot).catch(() => {}), 400);
     return () => window.clearTimeout(t);
-  }, [descricaoTela]);
+  }, [descricaoTela, fotoDaTela, janelaDoSnapshot]);
 
   const passo = (n: number) => setPainel((e) => { const a = janelaAtiva(e); return a ? P.irParaPasso(e, a.id, a.pos + n) : e; });
   const voltar = () => passo(-1);

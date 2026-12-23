@@ -623,7 +623,7 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, bancada }: { estado:
               {/* o terminal segue o lugar da janela; o resto também para quando a bancada está escondida */}
               <VisivelContext.Provider value={ativo && l.visivel}>
                 <Quebrou onde={`janela: ${j.titulo ?? JSON.stringify(P.rotaDe(j))}`} aoFechar={() => mudar((s) => P.fechar(s, j.id))}>
-                  {dorme ? <div className="janela-dormindo" /> : <Conteudo j={j} ctx={ctx} visivel={l.visivel} mudar={mudar} />}
+                  {dorme ? <div className="janela-dormindo" /> : <Conteudo j={j} ctx={ctx} visivel={l.visivel} mudar={mudar} mesa={bancada} />}
                 </Quebrou>
               </VisivelContext.Provider>
             </div>
@@ -739,7 +739,7 @@ window.addEventListener("click", marcar, true);
 window.addEventListener("auxclick", marcar, true);
 
 /** O que a janela mostra, conforme a rota dela. `memo`: mudar o tamanho do painel não refaz o conteúdo das janelas. */
-const Conteudo = memo(function Conteudo({ j, ctx, visivel, mudar }: { j: Janela; ctx: Contexto; visivel: boolean; mudar: Mudar }) {
+const Conteudo = memo(function Conteudo({ j, ctx, visivel, mudar, mesa }: { j: Janela; ctx: Contexto; visivel: boolean; mudar: Mudar; mesa?: string }) {
   const r = rotaDe(j);
   const ir = (nova: Rota) => {
     const outro = cliqueNoOutro();
@@ -834,7 +834,7 @@ const Conteudo = memo(function Conteudo({ j, ctx, visivel, mudar }: { j: Janela;
             const icone = esquema.tipos.find((t) => t.id === it.tipo_id)?.icone ?? "📄";
             rotular({ titulo: it.titulo || "Sem título", icone, tipo_id: it.tipo_id });
             // a bancada do documento acompanha o título dele
-            window.dispatchEvent(new CustomEvent("atelier:documento-lido", { detail: { id: it.id, titulo: it.titulo || "Sem título", icone } }));
+            window.dispatchEvent(new CustomEvent("atelier:documento-lido", { detail: { id: it.id, titulo: it.titulo || "Sem título", icone, codigo: it.codigo } }));
           }}
         />
       );
@@ -860,7 +860,7 @@ const Conteudo = memo(function Conteudo({ j, ctx, visivel, mudar }: { j: Janela;
     case "tipo":
       return <ConfigTipo key={r.id} esquema={esquema} id={r.id} ir={ir} aoMudarEsquema={ctx.aoMudarEsquema} />;
     case "terminal":
-      return <TerminalJanela sessao={r.sessao} cwd={r.cwd} programa={r.programa} shell={r.shell} mcp={r.mcp} login={r.login} visivel={visivel} />;
+      return <TerminalJanela mesa={mesa} sessao={r.sessao} cwd={r.cwd} programa={r.programa} shell={r.shell} mcp={r.mcp} login={r.login} visivel={visivel} />;
     case "pastas":
       return <ArvoreArquivos key={r.raiz} raiz={r.raiz} titulo={r.titulo} />;
     case "site":

@@ -23,6 +23,7 @@ function agruparSas(sas: string): string {
 }
 
 interface Liberacao {
+  sessaoId: string;
   workspaces: string[];
 }
 
@@ -66,6 +67,7 @@ export function ModalIngressoDireto() {
       if (!ev || ev.acao !== "rede") return;
       if (ev.evento === "pareamento_sas") {
         if (ev.lado !== "servidor" || ev.metodo !== METODO || !ev.sessao_id) return;
+        aLiberar.current = null;
         setMarcados([]);
         setDispensado(null);
         setLocal({
@@ -78,20 +80,21 @@ export function ModalIngressoDireto() {
           origem_ip: ev.origem_ip ?? null,
         });
       } else if (ev.evento === "pareamento_concluido") {
-        setLocal(null);
-        if (ev.lado === "servidor" && ev.metodo === METODO) {
-          const lib = aLiberar.current;
-          aLiberar.current = null;
-          const nome = ev.nome ?? "Aparelho";
-          if (lib && lib.workspaces.length > 0 && ev.device_id) {
-            void liberarWorkspaces(ev.device_id, nome, lib.workspaces);
-          } else {
-            avisar(`${nome} conectado ao Warp. Libere Workspaces em Configurações → Warp.`);
-          }
+        if (ev.lado !== "servidor" || ev.metodo !== METODO) return;
+        const lib = aLiberar.current;
+        if (lib && ev.sessao_id !== lib.sessaoId) return;
+        aLiberar.current = null;
+        setLocal((atual) => (atual?.sessao_id === ev.sessao_id ? null : atual));
+        const nome = ev.nome ?? "Aparelho";
+        if (lib && lib.workspaces.length > 0 && ev.device_id) {
+          void liberarWorkspaces(ev.device_id, nome, lib.workspaces);
+        } else {
+          avisar(`${nome} conectado ao Warp. Libere Workspaces em Configurações → Warp.`);
         }
       } else if (ev.evento === "pareamento_erro") {
-        if (ev.lado === "servidor" && ev.metodo === METODO) aLiberar.current = null;
-        setLocal(null);
+        if (ev.lado !== "servidor" || ev.metodo !== METODO) return;
+        if (aLiberar.current?.sessaoId === ev.sessao_id) aLiberar.current = null;
+        setLocal((atual) => (atual?.sessao_id === ev.sessao_id ? null : atual));
       } else if (ev.evento === "pareamento_fechado") {
         aLiberar.current = null;
         setLocal(null);
@@ -118,19 +121,21 @@ export function ModalIngressoDireto() {
     async (aceito: boolean) => {
       if (!pedido) return;
       setRespondendo(true);
+      aLiberar.current = aceito ? { sessaoId: pedido.sessao_id, workspaces: [...marcados] } : null;
       try {
         await api.redePareamentoConfirmarSas(pedido.sessao_id, aceito);
         if (aceito) {
-          aLiberar.current = marcados.length > 0 ? { workspaces: marcados } : null;
-          avisar("Aceito. Concluindo a conexão com o aparelho…");
+          if (aLiberar.current?.sessaoId === pedido.sessao_id) {
+            avisar("Aceito. Concluindo a conexão com o aparelho…");
+          }
         } else {
-          aLiberar.current = null;
           avisar("Pedido recusado.");
         }
-        setLocal(null);
+        setLocal((atual) => (atual?.sessao_id === pedido.sessao_id ? null : atual));
         setDispensado(pedido.sessao_id);
         obterEstadoRede({ forcar: true }).then(setEstado).catch(() => {});
       } catch (err) {
+        if (aLiberar.current?.sessaoId === pedido.sessao_id) aLiberar.current = null;
         falhou(err);
       } finally {
         setRespondendo(false);

@@ -7,6 +7,7 @@ import br.com.atelier.companion.data.wire.ProjecaoConversa
 import br.com.atelier.companion.data.wire.QuadroRpc
 import br.com.atelier.companion.data.wire.RpcCompanionRepository
 import br.com.atelier.companion.model.Tema
+import br.com.atelier.companion.model.TipoPendencia
 import br.com.atelier.companion.platform.network.PonteTransporte
 import br.com.atelier.companion.platform.network.RotaRede
 import java.util.concurrent.CopyOnWriteArrayList
@@ -35,9 +36,9 @@ import org.junit.Test
 class ConversaStreamingRealTest {
     private val conv = "conv-43"
 
-    private fun quadro(evento: String, opRaiz: String? = null): String =
+    private fun quadro(evento: String, opRaiz: String? = null, workspace: String = "banc-1"): String =
         buildString {
-            append("""{"tipo":"conversa_streaming","bancada_id":"banc-1","conversa_uuid":"$conv",""")
+            append("""{"tipo":"conversa_streaming","bancada_id":"$workspace","conversa_uuid":"$conv",""")
             append(""""mandatario_geracao":1,""")
             if (opRaiz != null) append(""""op":"$opRaiz",""")
             append(""""evento":$evento}""")
@@ -219,8 +220,14 @@ class ConversaStreamingRealTest {
 
         /** Workspaces que o "PC" libera no hello. */
         var workspacesHello = listOf("banc-1")
+        var mandatarioDeviceId = "dev-arch"
 
         override suspend fun reconectar(rota: RotaRede) = true
+
+        override suspend fun conectarNoPar(deviceId: String): Boolean {
+            mandatarioDeviceId = deviceId
+            return true
+        }
 
         override suspend fun enviarQuadro(json: String) {
             val q = CodecQuadrosRpc.desserializar(json)
@@ -230,7 +237,7 @@ class ConversaStreamingRealTest {
                     is QuadroRpc.CompanionHello ->
                         QuadroRpc.CompanionHelloResp(
                             ok = true,
-                            mandatarioDeviceId = "dev-arch",
+                            mandatarioDeviceId = mandatarioDeviceId,
                             mandatarioNome = "Arch",
                             rota = "LAN",
                             vigenciaAte = 1_900_000_000L,
@@ -241,6 +248,7 @@ class ConversaStreamingRealTest {
                         return
                     }
                     is QuadroRpc.ConversaListarReq -> QuadroRpc.ConversaListarResp(q.requestUuid, true, emptyList())
+                    is QuadroRpc.SwarmCanaisListarReq -> QuadroRpc.SwarmCanaisListarResp(q.requestUuid, true)
                     is QuadroRpc.ConversaPlanoReq ->
                         respostaPlano?.invoke(q)
                             ?: QuadroRpc.ConversaPlanoResp(q.requestUuid, true)
@@ -281,6 +289,7 @@ class ConversaStreamingRealTest {
         try {
             assertTrue(repo.conectar(RotaRede.LAN))
             ponte.recebidas.subscriptionCount.first { it > 0 }
+            if (workspace in hello) repo.assinarConversa(conv)
             bloco(repo, ponte)
         } finally {
             repo.encerrar()
@@ -351,13 +360,13 @@ class ConversaStreamingRealTest {
         ponte.recebidas.emit(quadro("""{"op":"ev","i":7,"ev":{"tipo":"texto","texto":"longe"}}"""))
         aguardar { repo.eventos.value.size == 2 }
         assertEquals(listOf(0L, 7L), repo.eventos.value.map { it.evento })
-        assertFalse(ponte.enviadas.any { it is QuadroRpc.ConversaAssinar })
+        assertEquals(1, ponte.enviadasDe { it is QuadroRpc.ConversaAssinar })
     }
 
     @Test
     fun `atrasou dentro de evento pede snapshot completo`() = comRepo { _, ponte ->
         ponte.recebidas.emit(quadro("""{"op":"atrasou"}"""))
-        aguardar { ponte.enviadas.any { it is QuadroRpc.ConversaAssinar && it.ultimoEvento == null } }
+        aguardar { ponte.enviadasDe { it is QuadroRpc.ConversaAssinar && it.ultimoEvento == null } == 2 }
     }
 
     @Test
@@ -908,4 +917,61 @@ class ConversaStreamingRealTest {
             assertTrue(ponte.enviadas.any { it is QuadroRpc.ConversaListarReq && it.workspaceId == "banc-2" })
             assertTrue(ponte.enviadas.any { it is QuadroRpc.SwarmCanaisListarReq && it.workspaceId == "banc-2" })
         }
+    @Test
+    fun `trocar de PC no mesmo Workspace reinicia o cursor e aceita a primeira pendencia`() =
+        comRepo { repo, ponte ->
+            suspend fun sinal(cursor: Long, titulo: String) {
+                val quadro = QuadroRpc.SinalAtencao(
+                    cursor, "evento-compartilhado", "banc-1", TipoPendencia.PERMISSAO, conv, titulo,
+                )
+                ponte.recebidas.emit(CodecQuadrosRpc.serializar(quadro))
+            }
+            ponte.recebidas.emit(quadro(snapshot))
+            aguardar { repo.eventos.value.isNotEmpty() }
+            sinal(42L, "Pendência do PC-A")
+            aguardar { repo.cursorAtencao.value == 42L }
+
+            repo.conectarNoPc("pc-b")
+            assertEquals("pc-b", repo.conexao.value?.mandatario?.deviceId)
+            assertEquals("banc-1", repo.workspaceAtivo.value)
+            assertEquals(0L, repo.cursorAtencao.value)
+            assertTrue(repo.eventos.value.isEmpty())
+            assertTrue(repo.pendencias.value.isEmpty())
+            val assinatura = ponte.enviadas.filterIsInstance<QuadroRpc.SinalAtencaoAssinar>().last()
+            assertEquals("banc-1", assinatura.workspaceId)
+            assertEquals(0L, assinatura.aposCursor)
+
+            sinal(1L, "Pendência do PC-B")
+            aguardar { ponte.enviadas.any { it is QuadroRpc.SinalAtencaoAck && it.cursor == 1L } }
+            assertEquals(1L, repo.cursorAtencao.value)
+            assertEquals("Pendência do PC-B", repo.pendencias.value.single().titulo)
+        }
+
+    @Test
+    fun `quadros atrasados nao restauram o fio apos trocar de Workspace`() =
+        comRepo(hello = listOf("banc-1", "banc-2")) { repo, ponte ->
+            repo.selecionarWorkspace("banc-2")
+            assertNull(repo.conversaAtiva.value)
+
+            ponte.recebidas.emit(quadro(snapshot))
+            ponte.recebidas.emit(quadro(snapshot, workspace = "banc-2"))
+            // O ack comprova que a escuta já tratou ambos os quadros anteriores.
+            val sinal = QuadroRpc.SinalAtencao(1L, "verificar", "banc-2", TipoPendencia.PERMISSAO, conv, "")
+            ponte.recebidas.emit(CodecQuadrosRpc.serializar(sinal))
+            aguardar { ponte.enviadas.any { it is QuadroRpc.SinalAtencaoAck && it.workspaceId == "banc-2" } }
+            assertTrue(repo.eventos.value.isEmpty())
+            assertTrue(repo.fila.value.isEmpty())
+            assertTrue(repo.plano.value.isEmpty())
+
+            // Mesmo UUID em ambos os Workspaces. Só entram dados do Workspace ativo.
+            repo.assinarConversa(conv)
+            ponte.recebidas.emit(quadro(snapshot, workspace = "banc-2"))
+            aguardar { repo.eventos.value.isNotEmpty() }
+            val eventos = repo.eventos.value
+            ponte.recebidas.emit(quadro("""{"op":"limpar"}"""))
+            ponte.recebidas.emit(CodecQuadrosRpc.serializar(sinal.copy(cursor = 2L)))
+            aguardar { ponte.enviadas.any { it is QuadroRpc.SinalAtencaoAck && it.cursor == 2L } }
+            assertEquals(eventos, repo.eventos.value)
+        }
+
 }

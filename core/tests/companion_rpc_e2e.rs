@@ -2954,6 +2954,14 @@ async fn e2e_30_ingresso_direto_mesmo_sas_zero_vazamento_antes_de_aprovar_e_depo
         .await
         .unwrap();
     aprovar.await.unwrap();
+    let concluido = esperar_evento_tela(
+        &mut d.no_a.rx_tela,
+        Duration::from_secs(5),
+        |ev| ev["evento"] == "pareamento_concluido" && ev["metodo"] == "ingresso_direto",
+        "conclusão do ingresso direto",
+    )
+    .await;
+    assert_eq!(concluido["sessao_id"], ev["sessao_id"]);
     assert_eq!(bv.dono_id, d.dono_id);
     assert!(bv.atestado.is_some() && !bv.envelopes.is_empty());
     assert!(bv.envelopes.iter().all(|e| e.tipo_chave != TipoChave::CofreSync && e.tipo_chave != TipoChave::Canal));
@@ -3173,18 +3181,41 @@ async fn e2e_33_outro_pc_admin_autoriza_bancadas_e_o_celular_conectado_no_primei
     let nomes: Vec<&str> = est["pares_rede"].as_array().unwrap().iter().map(|p| p["nome"].as_str().unwrap()).collect();
     assert!(nomes.contains(&"PC-B"), "{est}");
 
-    // e a revogação por B também vale: o celular perde a bancada (conexão derrubada, refaz o hello)
+    let caminho = &d.banc_a.caminho;
+    let conn = d.no_a.abrir_banco(caminho);
+    let cid = conv_banco::criar(&conn, None, "claude", Some(caminho), "Revogação", &json!({})).unwrap();
+    conv_banco::assumir_arvore_bastao(&conn, cid, &d.dev_a.device_id, 1, &d.dev_a.os, false).unwrap();
+    let uuid = conv_banco::uuid_da_conversa(&conn, cid).unwrap();
+    drop(conn);
+    let (guarda, mut local, _, _) = conversa::assinar_conversa_remota(caminho, cid).unwrap();
+
+    cli.enviar(&json!({ "tipo": "conversa_assinar", "bancada_id": d.bid_a, "conversa_uuid": uuid })).await;
+    cli.esperar(
+        Duration::from_secs(5),
+        |v| v["tipo"] == "conversa_streaming" && v["conversa_uuid"] == uuid && v["evento"]["op"] == "tudo",
+        "foto inicial da conversa no celular",
+    ).await;
+    assert_eq!(conversa::assinantes_remotos(caminho, cid), 2);
+
     no_b.gerente.atualizar_workspaces_companion(&comp_id, vec![]).await.unwrap();
-    let inicio = Instant::now();
-    loop {
-        let mut cli2 = Cli { conn: conectar_celular_cru(d.no_a.addr(), &sol, &ed_sec, &x_sec, &bv).await };
-        let r = hello(&mut cli2).await;
-        if autorizadas_do_hello(&r).is_empty() {
-            break;
-        }
-        assert!(inicio.elapsed() < Duration::from_secs(15), "revogação de B não chegou a A: {r}");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    cli.esperar(
+        Duration::from_secs(15),
+        |v| v["tipo"] == "companion_estado_rede" && v["bancadas_autorizadas"] == json!([]),
+        "revogação por PC-B na conexão aberta com PC-A",
+    ).await;
+    aguardar_ate_assinantes(caminho, cid, 1).await;
+
+    conversa::enviar_cmd(caminho, cid, Cmd::Mudou).unwrap();
+    let delta = tokio::time::timeout(Duration::from_secs(5), local.recv()).await.unwrap().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&delta).unwrap()["op"], "meta");
+    let vazados = cli.coletar(
+        Duration::from_millis(500),
+        |v| v["tipo"] == "conversa_streaming" && v["conversa_uuid"] == uuid,
+    ).await;
+    assert!(vazados.is_empty(), "{vazados:?}");
+    assert!(autorizadas_do_hello(&hello(&mut cli).await).is_empty());
+    conversa::enviar_cmd(caminho, cid, Cmd::Encerrar).unwrap();
+    drop(guarda);
     d.no_a.gerente.pausar_rede().await.unwrap();
     no_b.gerente.pausar_rede().await.unwrap();
 }

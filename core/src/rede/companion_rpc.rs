@@ -1255,6 +1255,27 @@ impl EstadoCompanion {
         antes - g.len()
     }
 
+    pub(super) fn cancelar_recursos_workspace_se(
+        &self,
+        par_pub: &[u8; 32],
+        revogado: &impl Fn(&str) -> bool,
+    ) {
+        self.assinantes_atencao
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(pk, wid), (_, tarefa)| {
+                if pk == par_pub && revogado(wid) {
+                    tarefa.abort();
+                    return false;
+                }
+                true
+            });
+        self.transferencias
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, t| &t.sessao.device_pub != par_pub || !revogado(&t.sessao.workspace_id));
+    }
+
     pub fn cancelar_todas_transferencias(&self) -> usize {
         let mut g = self.transferencias.lock().unwrap_or_else(|e| e.into_inner());
         let n = g.len();
@@ -2224,6 +2245,10 @@ impl RedeGerente {
         v
     }
 
+    pub(super) fn validar_workspace_companion_sync(&self, par_pub: [u8; 32], workspace_id: &str) -> Result<(), ErroCompanion> {
+        self.ctx_companion(par_pub, workspace_id).map(|_| ())
+    }
+
     fn ctx_companion(&self, par_pub: [u8; 32], workspace_id: &str) -> Result<CtxCompanion, ErroCompanion> {
         let (reg, bancs) = self.politica_companion(par_pub, workspace_id)?;
         let visiveis = self.workspaces_visiveis(&bancs);
@@ -2366,6 +2391,11 @@ impl RedeGerente {
         }
         pares.sort_by(|a, b| b.local.cmp(&a.local).then_with(|| a.nome.to_lowercase().cmp(&b.nome.to_lowercase())));
         pares
+    }
+
+    pub(super) fn workspaces_visiveis_companion_sync(&self, par_pub: [u8; 32]) -> Result<Vec<String>, ErroCompanion> {
+        let (_, bancs) = self.politica_companion(par_pub, "")?;
+        Ok(self.workspaces_visiveis(&bancs).into_iter().map(|(id, _)| id).collect())
     }
 
     /// Monta o `companion_estado_rede` deste celular: bancadas autorizadas, somente leitura, computadores e tema.
@@ -2680,6 +2710,15 @@ impl RedeGerente {
             &sha,
             modificado,
         )?;
+        // A leitura do arquivo pode ter demorado enquanto o Workspace era revogado.
+        if let Err(e) = self.ctx_companion(par_pub, workspace_id) {
+            self.companion
+                .transferencias
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&tid);
+            return Err(e);
+        }
         let rel = partes.join("/");
         let mime = mime_guess::from_path(&abs).first_or_octet_stream().essence_str().to_string();
         let (mut conteudo, mut dados_b64) = (None, None);

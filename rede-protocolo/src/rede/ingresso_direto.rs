@@ -181,7 +181,8 @@ enum DecisaoIngresso {
 
 struct EstadoControlador {
     por_ip: HashMap<IpAddr, VecDeque<Instant>>,
-    pendente_ate: Option<Instant>,
+    pendente: Option<(u64, Instant)>,
+    proximo_id: u64,
 }
 
 /// Limite de taxa por IP e fila de **um** pedido direto pendente (compartilhado entre conexões).
@@ -201,12 +202,16 @@ impl Default for ControladorIngressoDireto {
 
 /// Reserva do único pedido pendente; liberada ao sair de escopo.
 pub struct ReservaPendente {
+    id: u64,
     estado: Arc<Mutex<EstadoControlador>>,
 }
 
 impl Drop for ReservaPendente {
     fn drop(&mut self) {
-        self.estado.lock().unwrap_or_else(|e| e.into_inner()).pendente_ate = None;
+        let mut st = self.estado.lock().unwrap_or_else(|e| e.into_inner());
+        if st.pendente.map(|(id, _)| id) == Some(self.id) {
+            st.pendente = None;
+        }
     }
 }
 
@@ -215,7 +220,8 @@ impl ControladorIngressoDireto {
         Self {
             estado: Arc::new(Mutex::new(EstadoControlador {
                 por_ip: HashMap::new(),
-                pendente_ate: None,
+                pendente: None,
+                proximo_id: 0,
             })),
             max_por_janela,
             janela,
@@ -253,18 +259,21 @@ impl ControladorIngressoDireto {
     pub fn reservar_pendente(&self) -> Result<ReservaPendente, MotivoRecusaIngresso> {
         let agora = Instant::now();
         let mut st = self.estado.lock().unwrap_or_else(|e| e.into_inner());
-        if st.pendente_ate.is_some_and(|ate| ate > agora) {
+        if st.pendente.is_some_and(|(_, ate)| ate > agora) {
             return Err(MotivoRecusaIngresso::Ocupado);
         }
-        st.pendente_ate = Some(agora + self.ttl_pendente);
+        let id = st.proximo_id;
+        st.proximo_id += 1;
+        st.pendente = Some((id, agora + self.ttl_pendente));
         Ok(ReservaPendente {
+            id,
             estado: Arc::clone(&self.estado),
         })
     }
 
     pub fn ha_pendente(&self) -> bool {
         let st = self.estado.lock().unwrap_or_else(|e| e.into_inner());
-        st.pendente_ate.is_some_and(|ate| ate > Instant::now())
+        st.pendente.is_some_and(|(_, ate)| ate > Instant::now())
     }
 }
 
@@ -770,6 +779,20 @@ mod testes {
         drop(r);
         assert!(!c.ha_pendente());
         assert!(c.reservar_pendente().is_ok());
+    }
+
+    #[test]
+    fn reserva_expirada_nao_libera_a_reserva_atual() {
+        let c = ControladorIngressoDireto::default();
+        let primeira = c.reservar_pendente().unwrap();
+        // Simula a expiração sem depender do relógio do teste.
+        c.estado.lock().unwrap().pendente.as_mut().unwrap().1 = Instant::now();
+        let segunda = c.reservar_pendente().unwrap();
+
+        drop(primeira);
+        assert_eq!(c.reservar_pendente().err(), Some(MotivoRecusaIngresso::Ocupado));
+        drop(segunda);
+        assert!(!c.ha_pendente());
     }
 
     #[test]

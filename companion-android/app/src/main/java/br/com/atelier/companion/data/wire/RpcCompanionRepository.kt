@@ -137,6 +137,7 @@ class RpcCompanionRepository(
 
     /** Conversa com `conversa_assinar` válido nesta conexão; zera a cada (re)conexão. */
     @Volatile private var assinadaId: String? = null
+    private var ultimoPcMandatarioId: String? = null
 
     private val _carregandoConversas = MutableStateFlow(false)
     override val carregandoConversas: StateFlow<Boolean> = _carregandoConversas
@@ -180,6 +181,7 @@ class RpcCompanionRepository(
     }
 
     fun encerrar() {
+        synchronized(travaWorkspace) { ultimoPcMandatarioId = null }
         emResposta.value = null
         fila.value = emptyList()
         limparTarefas()
@@ -228,6 +230,13 @@ class RpcCompanionRepository(
             return false
         }
 
+        val mudouPc = synchronized(travaWorkspace) {
+            val anterior = ultimoPcMandatarioId
+            val mudou = anterior != null && anterior != respHello.mandatarioDeviceId
+            if (mudou) descartarEstadoDoWorkspace()
+            ultimoPcMandatarioId = respHello.mandatarioDeviceId
+            mudou
+        }
         Tema.nativoPorSlug(respHello.temaAtivo)?.let { temaDesktop.value = it }
         publicarPares(respHello.paresRede, respHello.mandatarioDeviceId)
         reconciliarWorkspaces(respHello.workspacesAutorizados)
@@ -250,8 +259,12 @@ class RpcCompanionRepository(
         if (semWorkspace) return true
 
         // Somente operações idempotentes após conectar/reconectar:
-        enviar(QuadroRpc.SinalAtencaoAssinar(workspaceId, _cursorAtencao.value))
-        atualizarConversas()
+        if (mudouPc) {
+            carregarWorkspaceAtivo()
+        } else {
+            enviar(QuadroRpc.SinalAtencaoAssinar(workspaceId, _cursorAtencao.value))
+            atualizarConversas()
+        }
         _conversaAtiva.value?.let { ativa ->
             if (assinadaId != ativa) assinarConversa(ativa)
             // Reconexão: a tela já está aberta e não pede o plano de novo.
@@ -303,8 +316,8 @@ class RpcCompanionRepository(
             assinadaAntes = assinadaId
             val tinha = antigoWs.isNotEmpty()
             workspaceId = novo.orEmpty()
-            _workspaceAtivo.value = novo
             if (tinha) descartarEstadoDoWorkspace()
+            _workspaceAtivo.value = novo
         }
         if (antigoWs.isNotEmpty() && assinadaAntes != null) {
             // O servidor para de empurrar a conversa do Workspace que saiu.
@@ -659,9 +672,9 @@ class RpcCompanionRepository(
         erroAnteriores.value = false
     }
 
-    /** `conversa` ainda é a exibida (ou nenhuma foi escolhida): descarta o que chega de outra. */
+    /** Aceita a conversa exibida ou uma assinatura que ainda pertence ao Workspace ativo. */
     private fun ehAtual(conversa: String): Boolean =
-        _conversaAtiva.value.let { it == null || it == conversa }
+        (_conversaAtiva.value ?: assinadaId) == conversa
 
     override suspend fun carregarAnteriores(conversa: String) {
         if (conversa != _conversaAtiva.value || donoPaginacao != conversa) return
@@ -1180,15 +1193,19 @@ class RpcCompanionRepository(
     }
 
     private suspend fun processarStreaming(quadro: QuadroRpc.ConversaStreaming) {
-        geracoesPorConversa[quadro.conversaUuid] = quadro.mandatarioGeracao
         val conversa = quadro.conversaUuid
-        when (quadro.op) {
-            OpStreaming.ATRASOU -> {
-                // O servidor sinalizou lag no canal: solicita snapshot completo novamente.
-                enviar(QuadroRpc.ConversaAssinar(workspaceId, conversa, ultimoEvento = null))
+        val workspaceParaReassinar = synchronized(travaWorkspace) {
+            if (quadro.workspaceId != workspaceId || !ehAtual(conversa)) return
+            geracoesPorConversa[conversa] = quadro.mandatarioGeracao
+            when (quadro.op) {
+                OpStreaming.ATRASOU -> return@synchronized workspaceId
+                OpStreaming.TUDO -> aplicarSnapshot(conversa, quadro.eventoJson)
+                OpStreaming.DELTA -> aplicarDelta(conversa, quadro.eventoJson)
             }
-            OpStreaming.TUDO -> aplicarSnapshot(conversa, quadro.eventoJson)
-            OpStreaming.DELTA -> aplicarDelta(conversa, quadro.eventoJson)
+            null
+        }
+        if (workspaceParaReassinar != null) {
+            enviar(QuadroRpc.ConversaAssinar(workspaceParaReassinar, conversa, ultimoEvento = null))
         }
     }
 
@@ -1219,7 +1236,6 @@ class RpcCompanionRepository(
     }
 
     private fun aplicarSnapshot(conversa: String, json: String) {
-        if (!ehAtual(conversa)) return
         val obj = runCatching { JSONObject(json) }.getOrNull() ?: return
         atualizarAgenteDaConversa(conversa, obj)
         atualizarFila(conversa, obj)
@@ -1278,8 +1294,7 @@ class RpcCompanionRepository(
         }
     }
 
-    private suspend fun aplicarDelta(conversa: String, json: String) {
-        if (!ehAtual(conversa)) return
+    private fun aplicarDelta(conversa: String, json: String) {
         val obj = runCatching { JSONObject(json) }.getOrNull() ?: return
         when (val op = obj.optString("op", "")) {
             "ev" -> {
@@ -1374,38 +1389,41 @@ class RpcCompanionRepository(
     }
 
     private suspend fun processarSinalAtencao(quadro: QuadroRpc.SinalAtencao) {
-        if (quadro.workspaceId != workspaceId) return
-        val duplicado =
-            quadro.cursor <= _cursorAtencao.value && quadro.eventoId in eventosAtencaoProcessados
-        if (duplicado) return
+        val ack = synchronized(travaWorkspace) {
+            if (quadro.workspaceId != workspaceId) return
+            val duplicado =
+                quadro.cursor <= _cursorAtencao.value && quadro.eventoId in eventosAtencaoProcessados
+            if (duplicado) return
 
-        eventosAtencaoProcessados.add(quadro.eventoId)
-        synchronized(pendenciasPorEventoId) {
-            if (quadro.resolvido) {
-                pendenciasPorEventoId.remove(quadro.eventoId)
-                // Também limpa entrada correspondente se o evento de resolução usou novo eventoId.
-                val iter = pendenciasPorEventoId.entries.iterator()
-                while (iter.hasNext()) {
-                    val p = iter.next().value
-                    if (p.tipo == quadro.pendenciaTipo && p.destino == quadro.destino) {
-                        iter.remove()
+            eventosAtencaoProcessados.add(quadro.eventoId)
+            synchronized(pendenciasPorEventoId) {
+                if (quadro.resolvido) {
+                    pendenciasPorEventoId.remove(quadro.eventoId)
+                    // Também limpa entrada correspondente se o evento de resolução usou novo eventoId.
+                    val iter = pendenciasPorEventoId.entries.iterator()
+                    while (iter.hasNext()) {
+                        val p = iter.next().value
+                        if (p.tipo == quadro.pendenciaTipo && p.destino == quadro.destino) {
+                            iter.remove()
+                        }
                     }
+                } else {
+                    pendenciasPorEventoId[quadro.eventoId] =
+                        PendenciaAtencao(quadro.pendenciaTipo, quadro.destino, quadro.titulo)
                 }
-            } else {
-                pendenciasPorEventoId[quadro.eventoId] =
-                    PendenciaAtencao(quadro.pendenciaTipo, quadro.destino, quadro.titulo)
+                pendencias.value = pendenciasPorEventoId.values.toList()
             }
-            pendencias.value = pendenciasPorEventoId.values.toList()
-        }
 
-        if (!quadro.resolvido && quadro.payloadJson != null) {
-            hidratarCartaoDeSinal(quadro)
-        }
+            if (!quadro.resolvido && quadro.payloadJson != null) {
+                hidratarCartaoDeSinal(quadro)
+            }
 
-        if (quadro.cursor > _cursorAtencao.value) {
-            _cursorAtencao.value = quadro.cursor
+            if (quadro.cursor > _cursorAtencao.value) {
+                _cursorAtencao.value = quadro.cursor
+            }
+            QuadroRpc.SinalAtencaoAck(workspaceId, _cursorAtencao.value)
         }
-        enviar(QuadroRpc.SinalAtencaoAck(workspaceId, _cursorAtencao.value))
+        enviar(ack)
     }
 
     private fun hidratarCartaoDeSinal(quadro: QuadroRpc.SinalAtencao) {

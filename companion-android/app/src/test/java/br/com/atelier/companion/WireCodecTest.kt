@@ -38,6 +38,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -636,6 +637,7 @@ class WireCodecTest {
             val ponte = PonteFake()
             val repo = criarRepo(ponte, escopo)
             try {
+                repo.assinarConversa("conv-1")
                 // Streaming TUDO + DELTA + ATRASOU
                 ponte.injetar(
                     QuadroRpc.ConversaStreaming(
@@ -667,11 +669,11 @@ class WireCodecTest {
                 delay(100)
                 assertEquals(2, repo.eventos.value.size)
                 assertTrue(
-                    ponte.enviadas.any {
+                    ponte.enviadas.count {
                         it is QuadroRpc.ConversaAssinar &&
                             it.conversaUuid == "conv-1" &&
                             it.ultimoEvento == null
-                    }
+                    } == 2
                 )
 
                 // Segurança local: path traversal e cofre.db nunca chegam na rede
@@ -682,9 +684,14 @@ class WireCodecTest {
                 assertTrue(ponte.enviadas.none { it is QuadroRpc.ConversaExplorarReq })
                 assertTrue(ponte.enviadas.none { it is QuadroRpc.ConversaArquivoAbrirReq })
 
-                // Cancelamento P0 preserva progresso e notifica transporte
+                // Simula um servidor sem descritor P0, que usa baixarCargaP0 na ponte.
+                ponte.manipuladorEnvio = { q, fake ->
+                    if (q is QuadroRpc.ConversaArquivoAbrirReq) {
+                        fake.injetar(QuadroRpc.ConversaArquivoAbrirResp(q.requestUuid, true, q.caminhoRelativo))
+                    }
+                }
                 val carga = launch(start = CoroutineStart.UNDISPATCHED) { repo.baixar("relatorio.pdf") }
-                delay(50)
+                withTimeout(2_000L) { repo.transferencia.first { it?.progresso == 0.35f } }
                 repo.cancelarTransferencia()
                 carga.join()
                 val estadoCarga = repo.transferencia.value!!

@@ -17,6 +17,7 @@ import br.com.atelier.companion.platform.network.TransporteNativo
 import br.com.atelier.companion.platform.security.ArmazemBlobs
 import br.com.atelier.companion.platform.security.CifraTransporte
 import java.security.GeneralSecurityException
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -61,7 +62,7 @@ class ArmazemMemoria : ArmazemBlobs {
  */
 class NativoFalso : TransporteNativo {
     val recebidos = LinkedBlockingQueue<String>()
-    val enviados = mutableListOf<String>()
+    val enviados = CopyOnWriteArrayList<String>()
     val chamadasConectar = mutableListOf<String>()
     val chamadasReceber = AtomicInteger()
     val conectado = AtomicBoolean(false)

@@ -96,7 +96,7 @@ impl Estado {
         if let Err(e) = crate::temas::semear() {
             eprintln!("atelier: temas: {e}");
         }
-        let tela = tokio::sync::broadcast::channel(64).0;
+        let tela = tokio::sync::broadcast::channel(512).0;
         crate::conversa::avisar_tela_por(tela.clone());
         let cfg = Arc::new(std::sync::RwLock::new(cfg));
         #[cfg(feature = "rede")]

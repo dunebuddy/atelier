@@ -51,6 +51,29 @@ export function atender(sessoes: number[]) {
   if (mudou) window.dispatchEvent(new Event("atelier:agentes"));
 }
 
+/** O terminal da sessão acabou (o processo saiu): esquece tudo dela, para um "trabalhando" não ficar preso. */
+export function esquecerAgente(sessao: number) {
+  const mudou = estados.delete(sessao) || pendencias.delete(sessao);
+  desde.delete(sessao);
+  atendidas.delete(sessao);
+  avisado.delete(sessao);
+  if (mudou) window.dispatchEvent(new Event("atelier:agentes"));
+}
+
+/**
+ * O que o xterm manda sozinho (foco, mouse, respostas a consultas do programa) não é a pessoa mexendo no agente.
+ * Só tecla de verdade (texto, Enter, Ctrl+C, setas...) conta como entrada.
+ */
+export function ehEntradaDeUsuarioTerminal(dados: string): boolean {
+  if (dados === "") return false;
+  if (/^\x1b\[[IO]$/.test(dados)) return false; // foco
+  if (/^\x1b\[<\d+;\d+;\d+[Mm]$/.test(dados)) return false; // mouse SGR
+  if (/^\x1b\[M[\s\S]{3}$/.test(dados)) return false; // mouse X10
+  if (/^\x1b\[[?>=]?[\d;]*[cRn]$/.test(dados)) return false; // DA / DSR / CPR
+  if (/^\x1b\]\d+;[\s\S]*(\x07|\x1b\\)$/.test(dados)) return false; // resposta OSC
+  return true;
+}
+
 /** Quantas coisas cada conversa espera de você (a sessão é `-id`): acende a aba, mesmo com o turno já terminado. */
 const pendencias = new Map<number, number>();
 export function marcarPendencias(sessao: number, n: number) {

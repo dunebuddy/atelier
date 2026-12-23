@@ -2494,10 +2494,11 @@ impl Ator {
                 }
                 if let Some(n) = nota {
                     self.somar_nota(n);
-                    // o Paulo parou a última: o orquestrador já estava parado, e nenhum relato vem
-                    if !self.equipe_ativa() && !self.q(|q| q.trabalhando || q.iniciando) {
-                        self.avisar("parado");
-                    }
+                }
+                // a equipe ficou toda parada (o Paulo parou a última, ou ela terminou fora de turno) e o orquestrador já
+                // estava parado: nenhum relato vem, e sem este aviso a aba ficaria laranja (trabalhando) para sempre
+                if !self.equipe_ativa() && !self.q(|q| q.trabalhando || q.iniciando) {
+                    self.avisar("parado");
                 }
             }
             Cmd::Parar => self.parar().await,
@@ -2970,8 +2971,14 @@ impl Ator {
             self.mudar_evento(i, |e| e["resposta"] = json!({ "acao": "cancel" }));
         }
         if self.turno.is_none() {
-            self.q(|q| q.trabalhando = false);
+            self.q(|q| {
+                q.trabalhando = false;
+                q.iniciando = false;
+            });
             self.meta();
+            if !self.equipe_ativa() {
+                self.avisar("parado");
+            }
         }
     }
 
@@ -5853,5 +5860,47 @@ mod testes_estado_vivas {
         limpar_estado_viva_para_teste(banc, 9_011);
         assert!(!estado_vivas_do_workspace(banc).contains_key(&9_011));
         VIVAS.lock().unwrap().remove(&(chave(banc), 9_010));
+    }
+}
+
+#[cfg(test)]
+mod testes_equipe_parada {
+    use super::*;
+
+    #[tokio::test]
+    async fn equipe_sem_nota_com_orquestrador_parado_avisa_parado() {
+        let dir = std::env::temp_dir().join(format!("atelier-equipe-parada-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = dir.to_string_lossy().into_owned();
+        let conn = Connection::open_in_memory().unwrap();
+        db::migrar(&conn).unwrap();
+        let cid = banco::criar(&conn, None, "claude", None, "Equipe", &json!({})).unwrap();
+        let linha = banco::ler(&conn, cid).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let viva = Arc::new(Viva {
+            workspace: ws.clone(),
+            cmd: tx,
+            saida: broadcast::channel(16).0,
+            quadro: Mutex::new(Quadro {
+                linha, eventos: vec![], trabalhando: false, iniciando: false, fila: vec![], proximo_id: 1, fila_passou: 0,
+                sugestao: None, equipe: vec![], pendencias: vec![], saude: None,
+            }),
+            assinantes_remotos: Arc::new(AtomicUsize::new(0)),
+        });
+        let mut ator = Ator::novo(viva, conn, ws.clone(), cid, None);
+        // o canal da tela é global (OnceLock): usa o que já existir, ou cria
+        let mut rx = TELA.get_or_init(|| tokio::sync::broadcast::channel(512).0).subscribe();
+
+        ator.comando(Cmd::Equipe { nota: None, aviso: None }).await;
+
+        let mut estados = vec![];
+        while let Ok(m) = rx.try_recv() {
+            let v: Value = serde_json::from_str(&m).unwrap();
+            if v["conversa"] == cid && v["bancada"] == ws.as_str() {
+                estados.push(v["estado"].as_str().unwrap_or("").to_string());
+            }
+        }
+        assert_eq!(estados, vec!["parado"], "equipe parada e orquestrador parado: tem de avisar parado, mesmo sem nota");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

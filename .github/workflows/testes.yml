@@ -41,6 +41,8 @@ jobs:
       - run: bun install --frozen-lockfile
       - name: Teste do atualizador (oferta só pelo check do Tauri)
         run: bun scripts/teste-atualizador.mjs
+      - name: Teste do status dos agentes (entrada do terminal e sessão encerrada)
+        run: bun scripts/teste-agentes.mjs
       - run: node_modules/.bin/tsc --noEmit -p .
 
   # Há código que só existe no Windows e que o Linux nem lê: sem este job, o erro só aparece depois da tag, no

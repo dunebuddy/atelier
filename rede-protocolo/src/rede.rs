@@ -1,5 +1,6 @@
 pub mod contratos_v1;
 pub mod cripto;
+pub mod ingresso_direto;
 pub mod log_dispositivos;
 pub mod pareamento;
 pub mod tipos;
@@ -23,6 +24,9 @@ pub const ALPN_RESTORE: &[u8] = b"atelier-restore/1";
 
 /// ALPN isolado para a janela explícita de pareamento (PAKE / QR).
 pub const ALPN_PAREAMENTO: &[u8] = b"atelier-pair/1";
+
+/// ALPN do ingresso direto por Nome/IP ("bate na porta → Aceitar no PC", SAS de 6 dígitos).
+pub const ALPN_INGRESSO_DIRETO: &[u8] = b"atelier-ingresso-direto/1";
 
 /// 1º byte pós-autenticação que identifica o canal urgente (`TCP_NODELAY`, P1 + RPC).
 pub const CANAL_URGENTE: u8 = 0x01;

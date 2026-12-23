@@ -237,6 +237,22 @@ pub enum MensagemRpc {
         capacidades: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tema_ativo: Option<String>,
+        /// Computadores `Par` ativos da Rede Pessoal (Multi-PC). Ausente nos servidores antigos.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pares_rede: Vec<companion_rpc::ParRedeCompanionWire>,
+    },
+    /// Push do servidor ao `Companion` (sem pedido) sempre que mudam as bancadas autorizadas, o modo
+    /// somente leitura, os computadores da rede (endereços/online) ou o tema ativo.
+    CompanionEstadoRede {
+        #[serde(default)]
+        #[serde(rename = "bancadas_autorizadas")]
+        workspaces_autorizados: Vec<String>,
+        #[serde(default)]
+        somente_leitura: bool,
+        #[serde(default)]
+        pares_rede: Vec<companion_rpc::ParRedeCompanionWire>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tema_ativo: Option<String>,
     },
     ConversaListarReq {
         request_uuid: String,

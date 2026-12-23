@@ -5,17 +5,19 @@ mod enderecos;
 mod parear;
 mod transferencia;
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use atelier_rede_protocolo::rede::CanalTransporte;
 use atelier_rede_protocolo::rede::transporte::{OpcoesTransporte, conectar_canal_rede};
 use tokio::runtime::{Builder, Runtime};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 use canal_urgente::CanalUrgente;
-use parear::EstadoLocal;
+use parear::{EstadoLocal, IngressoEmEspera};
 pub use parear::decodificar_qr_v1;
 use transferencia::TransferenciaP0;
 
@@ -29,6 +31,16 @@ pub struct QrPareamentoFfi {
     pub enderecos: Vec<String>,
 }
 
+/// Computador `Par` da Rede Pessoal conhecido pelo Companion (Multi-PC).
+#[derive(Clone, uniffi::Record)]
+pub struct ParRedeFfi {
+    pub device_id: String,
+    pub nome: String,
+    pub enderecos: Vec<String>,
+    /// `true` no computador que fez o pareamento (o que assinou o atestado do celular).
+    pub mandatario: bool,
+}
+
 #[derive(uniffi::Record)]
 pub struct EstadoPareadoFfi {
     pub estado_json: String,
@@ -37,6 +49,18 @@ pub struct EstadoPareadoFfi {
     pub mandatario_device_id: String,
     pub vigencia_ate: i64,
     pub enderecos: Vec<String>,
+    /// Todos os computadores `Par` ativos da rede, com os endereços guardados.
+    pub pares: Vec<ParRedeFfi>,
+}
+
+/// Primeira etapa do ingresso direto: o SAS de 6 dígitos que o celular mostra enquanto o Paulo
+/// confere e clica Aceitar no PC.
+#[derive(uniffi::Record)]
+pub struct DesafioIngressoFfi {
+    pub sessao_id: String,
+    pub sas: String,
+    pub nome_servidor: String,
+    pub endereco_resolvido: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, uniffi::Enum)]
@@ -85,6 +109,12 @@ pub enum ErroCompanionFfi {
     TransferenciaRecusada,
     #[error("Já há uma transferência P0 em andamento nesta conexão.")]
     TransferenciaEmAndamento,
+    #[error("O PC recusou o pedido direto (recusado, ocupado, limite de pedidos ou sem permissão).")]
+    IngressoRecusado,
+    #[error("O pedido direto foi cancelado.")]
+    IngressoCancelado,
+    #[error("Não existe pedido direto em andamento com esse identificador.")]
+    IngressoInexistente,
 }
 
 struct ConexaoAtiva {
@@ -104,10 +134,17 @@ struct EstadoSessao {
     conexao: Option<ConexaoAtiva>,
 }
 
+/// Pedido direto registrado entre `iniciar_ingresso_direto` e `aguardar_aprovacao_ingresso`.
+struct IngressoRegistrado {
+    espera: Option<IngressoEmEspera>,
+    cancelar: watch::Sender<bool>,
+}
+
 /// Métodos bloqueantes para uso em `Dispatchers.IO`. O I/O de rede roda num runtime próprio.
 #[derive(uniffi::Object)]
 pub struct SessaoTransporteFfi {
     estado: Mutex<EstadoSessao>,
+    ingressos: Mutex<HashMap<String, IngressoRegistrado>>,
     runtime: Runtime,
     discagem: tokio::sync::Mutex<()>,
 }
@@ -123,6 +160,7 @@ impl SessaoTransporteFfi {
             .map_err(|_| ErroCompanionFfi::FalhaLocal)?;
         Ok(Arc::new(Self {
             estado: Mutex::default(),
+            ingressos: Mutex::default(),
             runtime,
             discagem: tokio::sync::Mutex::default(),
         }))
@@ -151,6 +189,7 @@ impl SessaoTransporteFfi {
     }
 
     /// Endereços de override substituem os do pareamento quando a lista é preenchida.
+    /// Só autentica o computador que fez o pareamento (o mandatário). Para a rede inteira, `conectar_par`.
     pub fn conectar(
         &self,
         estado_json: String,
@@ -158,59 +197,126 @@ impl SessaoTransporteFfi {
     ) -> Result<InfoConexaoFfi, ErroCompanionFfi> {
         let estado_json = Zeroizing::new(estado_json);
         let estado_local = EstadoLocal::de_json(&estado_json)?;
-        let enderecos = enderecos::ordenar(if enderecos_override.is_empty() {
-            &estado_local.enderecos
+        let enderecos = if enderecos_override.is_empty() {
+            estado_local.enderecos.clone()
         } else {
-            &enderecos_override
-        })?;
-        let (identidade, confianca) = estado_local.validar()?;
-        let mandatario = confianca
-            .mandatario()
-            .map_err(|_| ErroCompanionFfi::EstadoInvalido)?;
-        let companion = confianca
-            .companion(&identidade.device_pub())
-            .map_err(|_| ErroCompanionFfi::EstadoInvalido)?;
-        let geracao = self.invalidar_conexao();
-        self.runtime.block_on(async {
-            let _discagem = self.discagem.lock().await;
-            for endereco in enderecos {
-                for addr in endereco.resolver().await {
-                    if self.estado().geracao != geracao {
-                        return Err(ErroCompanionFfi::Desconectado);
-                    }
-                    let tentativa = tokio::time::timeout(
-                        Duration::from_secs(8),
-                        conectar_canal_rede(
-                            addr,
-                            CanalTransporte::Urgente,
-                            &identidade,
-                            &confianca,
-                            OpcoesTransporte::default(),
-                        ),
-                    )
-                    .await;
-                    if let Ok(Ok(conexao)) = tentativa
-                        && !conexao.somente_renovacao
-                    {
-                        let mut estado = self.estado();
-                        if estado.geracao != geracao {
-                            return Err(ErroCompanionFfi::Desconectado);
-                        }
-                        let (canal, tarefa) = CanalUrgente::abrir(conexao);
-                        estado.conexao = Some(ConexaoAtiva { canal, tarefa });
-                        return Ok(InfoConexaoFfi {
-                            endereco: addr.to_string(),
-                            rota: enderecos::rota(addr.ip()),
-                            device_id: companion.device_id.clone(),
-                            mandatario_nome: mandatario.nome.clone(),
-                            mandatario_device_id: mandatario.device_id.clone(),
-                            vigencia_ate: identidade.atestado.expira_em,
-                        });
+            enderecos_override
+        };
+        self.conectar_interno(&estado_local, Some(estado_local.mandatario_pub()), enderecos)
+    }
+
+    /// Conecta a um computador `Par` da Rede Pessoal (Multi-PC).
+    ///
+    /// - `par_device_id = Some(id)`: só esse computador autentica (o certificado/atestado dele é conferido
+    ///   contra o `log_dispositivos`); endereços = `enderecos_override`, senão os guardados dele.
+    /// - `par_device_id = None`: qualquer `Par` ativo e não revogado da mesma rede (`dono_id`), tentando os
+    ///   endereços na ordem LAN → Tailscale → outra. O `InfoConexaoFfi` traz o computador efetivamente conectado.
+    pub fn conectar_par(
+        &self,
+        estado_json: String,
+        par_device_id: Option<String>,
+        enderecos_override: Vec<String>,
+    ) -> Result<InfoConexaoFfi, ErroCompanionFfi> {
+        let estado_json = Zeroizing::new(estado_json);
+        let estado_local = EstadoLocal::de_json(&estado_json)?;
+        let (_, confianca) = estado_local.validar_para(None)?;
+        let exigido = match par_device_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => Some(confianca.pub_do_par(id).ok_or(ErroCompanionFfi::EstadoInvalido)?),
+            None => None,
+        };
+        let enderecos = if !enderecos_override.is_empty() {
+            enderecos_override
+        } else if let Some(id) = par_device_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let mut lista = estado_local.enderecos_de(id);
+            if exigido == Some(estado_local.mandatario_pub()) {
+                for e in &estado_local.enderecos {
+                    if !lista.contains(e) {
+                        lista.push(e.clone());
                     }
                 }
             }
-            Err(ErroCompanionFfi::ConexaoIndisponivel)
-        })
+            lista
+        } else {
+            estado_local.todos_os_enderecos()
+        };
+        self.conectar_interno(&estado_local, exigido, enderecos)
+    }
+
+    /// Junta ao estado os endereços descobertos da rede (de `companion_hello_resp.pares_rede` ou de
+    /// `companion_estado_rede.pares_rede`) e devolve o estado atualizado para o app persistir.
+    pub fn atualizar_pares_estado_json(
+        &self,
+        estado_json: String,
+        pares: Vec<ParRedeFfi>,
+    ) -> Result<EstadoPareadoFfi, ErroCompanionFfi> {
+        let estado_json = Zeroizing::new(estado_json);
+        parear::atualizar_pares(&estado_json, &pares)
+    }
+
+    /// Ingresso direto, etapa 1: "bate na porta" do PC por nome ou IP (`host`, `host:porta`, IPv4, IPv6,
+    /// DNS/mDNS/Tailscale; porta padrão 7478). Devolve o SAS de 6 dígitos para mostrar na tela enquanto
+    /// o Paulo confere e clica Aceitar no PC. Nada secreto é recebido até a aprovação.
+    pub fn iniciar_ingresso_direto(
+        &self,
+        identidade_json: String,
+        host_ou_ip: String,
+        nome_dispositivo: String,
+    ) -> Result<DesafioIngressoFfi, ErroCompanionFfi> {
+        let identidade_json = Zeroizing::new(identidade_json);
+        let (desafio, espera) = self.runtime.block_on(parear::iniciar_ingresso(
+            &identidade_json,
+            &host_ou_ip,
+            &nome_dispositivo,
+        ))?;
+        let (cancelar, _) = watch::channel(false);
+        self.ingressos().insert(
+            desafio.sessao_id.clone(),
+            IngressoRegistrado {
+                espera: Some(espera),
+                cancelar,
+            },
+        );
+        Ok(desafio)
+    }
+
+    /// Ingresso direto, etapa 2: espera o Aceitar/Recusar no PC (prazo alinhado ao TTL do pedido, 120 s)
+    /// e devolve o estado pareado. `cancelar_ingresso_direto` interrompe a espera.
+    pub fn aguardar_aprovacao_ingresso(
+        &self,
+        sessao_id: String,
+    ) -> Result<EstadoPareadoFfi, ErroCompanionFfi> {
+        let (espera, mut cancelado) = {
+            let mut mapa = self.ingressos();
+            let reg = mapa
+                .get_mut(&sessao_id)
+                .ok_or(ErroCompanionFfi::IngressoInexistente)?;
+            let espera = reg.espera.take().ok_or(ErroCompanionFfi::IngressoInexistente)?;
+            (espera, reg.cancelar.subscribe())
+        };
+        let resultado = self.runtime.block_on(async {
+            if *cancelado.borrow() {
+                return Err(ErroCompanionFfi::IngressoCancelado);
+            }
+            tokio::select! {
+                r = parear::concluir_ingresso(espera) => r,
+                _ = cancelado.wait_for(|c| *c) => Err(ErroCompanionFfi::IngressoCancelado),
+            }
+        });
+        self.ingressos().remove(&sessao_id);
+        resultado
+    }
+
+    /// Cancela o pedido direto: fecha a conexão com o PC (que libera o pedido pendente lá) e acorda
+    /// `aguardar_aprovacao_ingresso`, se estiver esperando.
+    pub fn cancelar_ingresso_direto(&self, sessao_id: String) {
+        let mut mapa = self.ingressos();
+        if let Some(reg) = mapa.get_mut(&sessao_id) {
+            let _ = reg.cancelar.send(true);
+            // Ainda não aguardando: soltar a espera fecha o socket agora.
+            if reg.espera.take().is_some() {
+                mapa.remove(&sessao_id);
+            }
+        }
     }
 
     /// Enfileira um quadro para escrita na sessão autenticada.
@@ -252,6 +358,69 @@ impl SessaoTransporteFfi {
 }
 
 impl SessaoTransporteFfi {
+    fn ingressos(&self) -> MutexGuard<'_, HashMap<String, IngressoRegistrado>> {
+        self.ingressos.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn conectar_interno(
+        &self,
+        estado_local: &EstadoLocal,
+        par_exigido: Option<[u8; 32]>,
+        enderecos: Vec<String>,
+    ) -> Result<InfoConexaoFfi, ErroCompanionFfi> {
+        let enderecos = enderecos::ordenar(&enderecos)?;
+        let (identidade, confianca) = estado_local.validar_para(par_exigido)?;
+        let companion = confianca
+            .companion(&identidade.device_pub())
+            .map_err(|_| ErroCompanionFfi::EstadoInvalido)?;
+        let geracao = self.invalidar_conexao();
+        self.runtime.block_on(async {
+            let _discagem = self.discagem.lock().await;
+            for endereco in enderecos {
+                for addr in endereco.resolver().await {
+                    if self.estado().geracao != geracao {
+                        return Err(ErroCompanionFfi::Desconectado);
+                    }
+                    let tentativa = tokio::time::timeout(
+                        Duration::from_secs(8),
+                        conectar_canal_rede(
+                            addr,
+                            CanalTransporte::Urgente,
+                            &identidade,
+                            &confianca,
+                            OpcoesTransporte::default(),
+                        ),
+                    )
+                    .await;
+                    if let Ok(Ok(conexao)) = tentativa
+                        && !conexao.somente_renovacao
+                    {
+                        // Quem efetivamente atendeu (o validador já garantiu que é um `Par` ativo).
+                        let par = confianca
+                            .par(&conexao.par_pub)
+                            .map_err(|_| ErroCompanionFfi::EstadoInvalido)?;
+                        let (par_nome, par_device_id) = (par.nome.clone(), par.device_id.clone());
+                        let mut estado = self.estado();
+                        if estado.geracao != geracao {
+                            return Err(ErroCompanionFfi::Desconectado);
+                        }
+                        let (canal, tarefa) = CanalUrgente::abrir(conexao);
+                        estado.conexao = Some(ConexaoAtiva { canal, tarefa });
+                        return Ok(InfoConexaoFfi {
+                            endereco: addr.to_string(),
+                            rota: enderecos::rota(addr.ip()),
+                            device_id: companion.device_id.clone(),
+                            mandatario_nome: par_nome,
+                            mandatario_device_id: par_device_id,
+                            vigencia_ate: identidade.atestado.expira_em,
+                        });
+                    }
+                }
+            }
+            Err(ErroCompanionFfi::ConexaoIndisponivel)
+        })
+    }
+
     fn estado(&self) -> MutexGuard<'_, EstadoSessao> {
         self.estado.lock().unwrap_or_else(|e| e.into_inner())
     }

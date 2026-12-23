@@ -1521,6 +1521,7 @@ fn e2e_8_fixtures_literais_do_quadros_rpc_kotlin() {
         versao: 1,
         capacidades: CAPACIDADES_SERVIDOR.iter().map(|s| s.to_string()).collect(),
         tema_ativo: None,
+        pares_rede: Vec::new(),
     })
     .unwrap();
     assert_eq!(hello_resp["tipo"], json!("companion_hello_resp"));
@@ -2852,4 +2853,375 @@ async fn e2e_20_tirar_da_fila_preserva_fila_visivel_na_foto_e_no_delta() {
     conversa::enviar_cmd(&caminho, cid, Cmd::Encerrar).unwrap();
     drop(guarda);
     c.encerrar().await;
+}
+
+// ============================================================================================================
+// Onda 1A: ingresso direto por Nome/IP, push `companion_estado_rede` e Companion na Rede inteira
+// ============================================================================================================
+
+use atelier_core::rede::ingresso_direto::{
+    MotivoRecusaIngresso, iniciar_ingresso_direto_cliente, motivo_de_erro,
+};
+use atelier_core::rede::pareamento::SolicitacaoDelegacao;
+use x25519_dalek::{PublicKey as PubX25519, StaticSecret as SecretoX25519};
+
+/// Celular "cru": chaves novas e a solicitação de ingresso (papel `Companion`).
+fn celular_cru(nome: &str) -> (SolicitacaoDelegacao, [u8; 32], [u8; 32]) {
+    let mut ed = [0u8; 32];
+    let mut x = [0u8; 32];
+    getrandom::getrandom(&mut ed).unwrap();
+    getrandom::getrandom(&mut x).unwrap();
+    let device_pub = SigningKey::from_bytes(&ed).verifying_key().to_bytes();
+    (
+        SolicitacaoDelegacao {
+            device_id: Uuid::new_v4().to_string(),
+            device_pub,
+            x25519_pub: PubX25519::from(&SecretoX25519::from(x)).to_bytes(),
+            nome: nome.into(),
+            papel: PapelDispositivo::Companion,
+            os: "android".into(),
+            agentes_disponiveis: Vec::new(),
+        },
+        x,
+        ed,
+    )
+}
+
+fn cabeca_log(no: &NoTeste) -> i64 {
+    CatalogoDono::abrir(&no.gerente.caminho_catalogo())
+        .unwrap()
+        .reconstruir_estado_atual()
+        .unwrap()
+        .cabeca_log
+        .seq
+}
+
+fn companions_no_log(no: &NoTeste) -> usize {
+    CatalogoDono::abrir(&no.gerente.caminho_catalogo())
+        .unwrap()
+        .reconstruir_estado_atual()
+        .unwrap()
+        .dispositivos
+        .values()
+        .filter(|r| r.papel == PapelDispositivo::Companion)
+        .count()
+}
+
+#[tokio::test]
+async fn e2e_30_ingresso_direto_mesmo_sas_zero_vazamento_antes_de_aprovar_e_depois_autentica() {
+    let mut d = montar_duo("e30").await;
+    let seq_antes = cabeca_log(&d.no_a);
+    let (sol, x_sec, _) = celular_cru("Pixel do Paulo");
+
+    let pendente = iniciar_ingresso_direto_cliente(d.no_a.addr(), &sol, &x_sec, Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_eq!(pendente.sas.len(), 6);
+
+    // o PC mostra o pop-up com o MESMO SAS, o nome, o SO e o IP de origem
+    let ev = esperar_evento_tela(
+        &mut d.no_a.rx_tela,
+        Duration::from_secs(5),
+        |ev| ev["evento"] == "pareamento_sas" && ev["lado"] == "servidor",
+        "pop-up de ingresso direto",
+    )
+    .await;
+    assert_eq!(ev["metodo"], "ingresso_direto");
+    assert_eq!(ev["sas"], pendente.sas.as_str());
+    assert_eq!(ev["candidato_nome"], "Pixel do Paulo");
+    assert_eq!(ev["candidato_os"], "android");
+    assert_eq!(ev["papel"], "companion");
+    assert_eq!(ev["origem_ip"], "127.0.0.1");
+    // ... e o mesmo pedido aparece em `estado_atual()` (UI remontada)
+    let pend = d.no_a.gerente.estado_atual().unwrap().pareamento.pendente_aprovacao.unwrap();
+    assert_eq!(pend.sessao_id, ev["sessao_id"].as_str().unwrap());
+    assert_eq!(pend.metodo, "ingresso_direto");
+    assert_eq!(pend.sas.as_deref(), Some(pendente.sas.as_str()));
+    assert_eq!(pend.origem_ip.as_deref(), Some("127.0.0.1"));
+
+    // ZERO segredo antes do Aceitar: nada entra no log e nenhum Companion existe
+    assert_eq!(cabeca_log(&d.no_a), seq_antes, "Delegar só pode ser gravado depois da aprovação humana");
+    assert_eq!(companions_no_log(&d.no_a), 0);
+
+    let sessao = ev["sessao_id"].as_str().unwrap().to_string();
+    let g = Arc::clone(&d.no_a.gerente);
+    let aprovar = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        g.confirmar_sas(&sessao, true).unwrap();
+    });
+    let bv = pendente
+        .aguardar_aprovacao(Duration::from_secs(10), |bv| async move { Ok(bv) })
+        .await
+        .unwrap();
+    aprovar.await.unwrap();
+    assert_eq!(bv.dono_id, d.dono_id);
+    assert!(bv.atestado.is_some() && !bv.envelopes.is_empty());
+    assert!(bv.envelopes.iter().all(|e| e.tipo_chave != TipoChave::CofreSync && e.tipo_chave != TipoChave::Canal));
+    assert_eq!(companions_no_log(&d.no_a), 1);
+    assert!(cabeca_log(&d.no_a) > seq_antes);
+    // o pedido pendente some da UI depois de decidido
+    assert!(d.no_a.gerente.estado_atual().unwrap().pareamento.pendente_aprovacao.is_none());
+    d.no_a.gerente.pausar_rede().await.unwrap();
+}
+
+#[tokio::test]
+async fn e2e_31_ingresso_direto_recusa_humana_bloqueio_e_limite_de_taxa_sem_vazar_nada() {
+    let mut d = montar_duo("e31").await;
+    let seq_antes = cabeca_log(&d.no_a);
+    let (sol, x_sec, _) = celular_cru("Celular recusado");
+
+    // Recusar no PC
+    let p = iniciar_ingresso_direto_cliente(d.no_a.addr(), &sol, &x_sec, Duration::from_secs(3)).await.unwrap();
+    let ev = esperar_evento_tela(
+        &mut d.no_a.rx_tela,
+        Duration::from_secs(5),
+        |ev| ev["evento"] == "pareamento_sas" && ev["lado"] == "servidor",
+        "pop-up",
+    )
+    .await;
+    d.no_a.gerente.confirmar_sas(ev["sessao_id"].as_str().unwrap(), false).unwrap();
+    let err = p
+        .aguardar_aprovacao(Duration::from_secs(5), |bv| async move { Ok(bv) })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(motivo_de_erro(&err), Some(MotivoRecusaIngresso::RecusadoPeloUsuario));
+    assert_eq!(cabeca_log(&d.no_a), seq_antes);
+    assert_eq!(companions_no_log(&d.no_a), 0);
+
+    // controle remoto bloqueado: recusa limpa imediata
+    d.no_a
+        .gerente
+        .atualizar_config(AtualizarConfigRede { controle_remoto_bloqueado: Some(true), ..Default::default() })
+        .await
+        .unwrap();
+    let err = iniciar_ingresso_direto_cliente(d.no_a.addr(), &sol, &x_sec, Duration::from_secs(3))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(motivo_de_erro(&err), Some(MotivoRecusaIngresso::ControleRemotoBloqueado));
+    d.no_a
+        .gerente
+        .atualizar_config(AtualizarConfigRede { controle_remoto_bloqueado: Some(false), ..Default::default() })
+        .await
+        .unwrap();
+
+    // Um pedido pendente por vez; o 4º pedido do minuto no mesmo IP leva limite de taxa (já foram 2 acima).
+    let p1 = iniciar_ingresso_direto_cliente(d.no_a.addr(), &sol, &x_sec, Duration::from_secs(3)).await.unwrap();
+    let err = iniciar_ingresso_direto_cliente(d.no_a.addr(), &sol, &x_sec, Duration::from_secs(3))
+        .await
+        .err()
+        .unwrap();
+    // o 3º pedido do minuto já passou do limite (1 recusado + 1 bloqueado + este pendente = 3)
+    assert!(
+        matches!(
+            motivo_de_erro(&err),
+            Some(MotivoRecusaIngresso::Ocupado | MotivoRecusaIngresso::LimiteTaxa)
+        ),
+        "{err}"
+    );
+    drop(p1);
+    let err = iniciar_ingresso_direto_cliente(d.no_a.addr(), &sol, &x_sec, Duration::from_secs(3))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(motivo_de_erro(&err), Some(MotivoRecusaIngresso::LimiteTaxa), "{err}");
+    assert_eq!(cabeca_log(&d.no_a), seq_antes, "recusas nunca tocam o log");
+    d.no_a.gerente.pausar_rede().await.unwrap();
+}
+
+#[tokio::test]
+async fn e2e_32_push_estado_rede_instantaneo_bancadas_somente_leitura_tema_e_pares() {
+    let mut d = montar_duo("e32").await;
+    parear_companion(&mut d.no_a, &d.no_c, vec![], "Android Companion").await;
+    let (comp_id, _, _) = d.companion();
+    let mut cli = d.abrir_cli().await;
+    let r = hello(&mut cli).await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    // Multi-PC no hello: o PC que responde aparece como `local`, online, com endereço e sem escopos ainda
+    let pares = r["pares_rede"].as_array().expect("hello traz pares_rede");
+    assert_eq!(pares.len(), 1, "{r}");
+    assert_eq!(pares[0]["device_id"], d.dev_a.device_id.as_str());
+    assert_eq!(pares[0]["local"], true);
+    assert_eq!(pares[0]["online"], true);
+    assert_eq!(pares[0]["enderecos"], json!([d.no_a.addr().to_string()]));
+    assert_eq!(pares[0]["escopos"], json!([]));
+
+    // Admin autoriza uma bancada: o celular recebe o quadro na hora, na MESMA conexão (sem novo hello)
+    d.no_a.gerente.atualizar_workspaces_companion(&comp_id, vec![d.bid_a.clone()]).await.unwrap();
+    let est = cli
+        .esperar(Duration::from_secs(5), |v| v["tipo"] == "companion_estado_rede", "push de bancadas")
+        .await;
+    assert_eq!(est["bancadas_autorizadas"], json!([d.bid_a.clone()]), "{est}");
+    assert_eq!(est["somente_leitura"], false);
+    assert_eq!(est["pares_rede"][0]["escopos"], json!([d.bid_a.clone()]));
+
+    // somente leitura
+    d.no_a.gerente.definir_companion_somente_leitura(&comp_id, true).await.unwrap();
+    let est = cli
+        .esperar(Duration::from_secs(5), |v| v["tipo"] == "companion_estado_rede", "push de somente leitura")
+        .await;
+    assert_eq!(est["somente_leitura"], true, "{est}");
+
+    // tema ativo
+    d.no_a.cfg.write().unwrap().preferencias.tema = "dracula".into();
+    let est = cli
+        .esperar(Duration::from_secs(6), |v| v["tipo"] == "companion_estado_rede", "push de tema")
+        .await;
+    assert_eq!(est["tema_ativo"], "dracula", "{est}");
+
+    // sem mudança nenhuma, nada é empurrado de novo
+    let extras = cli.coletar(Duration::from_millis(1500), |v| v["tipo"] == "companion_estado_rede").await;
+    assert!(extras.is_empty(), "push repetido sem mudança: {extras:?}");
+    d.no_a.gerente.pausar_rede().await.unwrap();
+    d.no_c.gerente.pausar_rede().await.unwrap();
+}
+
+/// Pareia `cliente` como `Par` na rede de `servidor` (QR + aprovação humana).
+async fn parear_par(servidor: &mut NoTeste, cliente: &NoTeste, nome: &str) {
+    let dados_qr = servidor.gerente.iniciar_pareamento(PapelDispositivo::Par, vec![]).await.unwrap();
+    let cli_g = Arc::clone(&cliente.gerente);
+    let nome = nome.to_string();
+    let qr_payload = dados_qr.qr_payload.clone();
+    let h = tokio::spawn(async move {
+        cli_g
+            .entrar_na_rede(ReqEntrarRede {
+                qr_payload: Some(qr_payload),
+                papel: Some(PapelDispositivo::Par),
+                nome_dispositivo: Some(nome),
+                ..Default::default()
+            })
+            .await
+    });
+    let ev = esperar_evento_tela(
+        &mut servidor.rx_tela,
+        Duration::from_secs(10),
+        |ev| ev["evento"] == "pareamento_sas" && ev["lado"] == "servidor",
+        "aprovação do Par",
+    )
+    .await;
+    servidor.gerente.confirmar_sas(ev["sessao_id"].as_str().unwrap(), true).unwrap();
+    assert!(matches!(h.await.unwrap().unwrap(), ResultadoEntrarRede::Concluido { .. }));
+}
+
+#[tokio::test]
+async fn e2e_33_outro_pc_admin_autoriza_bancadas_e_o_celular_conectado_no_primeiro_recebe_o_push() {
+    let mut d = montar_duo("e33").await;
+    // PC-B entra como Par (admin) e passa a sincronizar o log com PC-A
+    let no_b = NoTeste::novo("e33-b");
+    parear_par(&mut d.no_a, &no_b, "PC-B").await;
+    no_b.gerente.conectar_e_registrar_par(d.no_a.addr(), CanalTransporte::Urgente).await.unwrap();
+
+    // O celular entra DEPOIS (ingresso direto em A); B precisa enxergá-lo via log sincronizado
+    let (sol, x_sec, ed_sec) = celular_cru("Celular multi-admin");
+    let pendente = iniciar_ingresso_direto_cliente(d.no_a.addr(), &sol, &x_sec, Duration::from_secs(3))
+        .await
+        .unwrap();
+    let ev = esperar_evento_tela(
+        &mut d.no_a.rx_tela,
+        Duration::from_secs(5),
+        |ev| ev["evento"] == "pareamento_sas" && ev["lado"] == "servidor",
+        "pop-up",
+    )
+    .await;
+    d.no_a.gerente.confirmar_sas(ev["sessao_id"].as_str().unwrap(), true).unwrap();
+    let bv = pendente
+        .aguardar_aprovacao(Duration::from_secs(10), |bv| async move { Ok(bv) })
+        .await
+        .unwrap();
+    // o `PayloadExtra` leva o endereço do PC-A para o Multi-PC
+    assert!(!bv.enderecos_pares.is_empty());
+
+    // B vê o celular (sincronização do log) e é admin: consegue listá-lo na lista de dispositivos
+    let comp_id = sol.device_id.clone();
+    let inicio = Instant::now();
+    loop {
+        let ve = no_b
+            .gerente
+            .estado_atual()
+            .map(|e| e.dispositivos.iter().any(|x| x.registro.device_id == comp_id))
+            .unwrap_or(false);
+        if ve {
+            break;
+        }
+        assert!(inicio.elapsed() < Duration::from_secs(15), "PC-B não viu o Companion pelo log sincronizado");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // O celular conecta em A com a identidade/atestado reais do pacote e abre a sessão urgente
+    let mut cli = Cli { conn: conectar_celular_cru(d.no_a.addr(), &sol, &ed_sec, &x_sec, &bv).await };
+    let r = hello(&mut cli).await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    assert!(autorizadas_do_hello(&r).is_empty(), "{r}");
+
+    // PC-B (outro admin) libera a bancada ao celular: o log sincroniza para A e A empurra o estado ao celular
+    let liberadas = no_b
+        .gerente
+        .atualizar_workspaces_companion(&comp_id, vec![d.bid_a.clone()])
+        .await
+        .unwrap();
+    assert_eq!(liberadas, vec![d.bid_a.clone()]);
+    let est = cli
+        .esperar(
+            Duration::from_secs(15),
+            |v| v["tipo"] == "companion_estado_rede" && v["bancadas_autorizadas"] == json!([d.bid_a.clone()]),
+            "push de bancadas autorizadas por OUTRO PC admin",
+        )
+        .await;
+    assert_eq!(est["bancadas_autorizadas"], json!([d.bid_a.clone()]), "{est}");
+    // Multi-PC: o celular enxerga os dois computadores da rede
+    let nomes: Vec<&str> = est["pares_rede"].as_array().unwrap().iter().map(|p| p["nome"].as_str().unwrap()).collect();
+    assert!(nomes.contains(&"PC-B"), "{est}");
+
+    // e a revogação por B também vale: o celular perde a bancada (conexão derrubada, refaz o hello)
+    no_b.gerente.atualizar_workspaces_companion(&comp_id, vec![]).await.unwrap();
+    let inicio = Instant::now();
+    loop {
+        let mut cli2 = Cli { conn: conectar_celular_cru(d.no_a.addr(), &sol, &ed_sec, &x_sec, &bv).await };
+        let r = hello(&mut cli2).await;
+        if autorizadas_do_hello(&r).is_empty() {
+            break;
+        }
+        assert!(inicio.elapsed() < Duration::from_secs(15), "revogação de B não chegou a A: {r}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    d.no_a.gerente.pausar_rede().await.unwrap();
+    no_b.gerente.pausar_rede().await.unwrap();
+}
+
+/// Conecta o celular cru ao PC usando só o que o pacote de boas-vindas entregou.
+async fn conectar_celular_cru(
+    addr: SocketAddr,
+    sol: &SolicitacaoDelegacao,
+    ed_sec: &[u8; 32],
+    x_sec: &[u8; 32],
+    bv: &atelier_core::rede::pareamento::PacoteBoasVindas,
+) -> Conn {
+    use atelier_core::rede::cripto::abrir_envelope_chave;
+    use atelier_core::rede::transporte::{IdentidadeTransporte, OpcoesTransporte, ValidadorConexao, conectar_canal_rede};
+    use atelier_core::rede::vigencia::assinar_atestado;
+    struct Aceita;
+    impl ValidadorConexao for Aceita {
+        fn validar_par(
+            &self,
+            _: &[u8; 32],
+            _: &atelier_core::rede::AtestadoVigencia,
+        ) -> atelier_core::rede::ResRede<()> {
+            Ok(())
+        }
+    }
+    let env = bv.envelopes.iter().find(|e| e.tipo_chave == TipoChave::Rede).unwrap();
+    let k = abrir_envelope_chave(x_sec, env).unwrap();
+    let signing = SigningKey::from_bytes(ed_sec);
+    assert_eq!(signing.verifying_key().to_bytes(), sol.device_pub);
+    let mut atestado = bv.atestado.clone().unwrap();
+    assinar_atestado(&mut atestado, &signing);
+    let identidade = IdentidadeTransporte {
+        chave_privada: signing,
+        atestado,
+        k_rede_vigentes: vec![(env.chave_versao, k)],
+    };
+    conectar_canal_rede(addr, CanalTransporte::Urgente, &identidade, &Aceita, OpcoesTransporte::default())
+        .await
+        .unwrap()
 }

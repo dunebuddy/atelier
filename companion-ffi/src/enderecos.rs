@@ -6,6 +6,7 @@ use atelier_rede_protocolo::rede::transporte::classificar_ip_privado;
 use crate::{ErroCompanionFfi, RotaConexaoFfi};
 
 const MAX_ENDERECOS: usize = 32;
+const PORTA_PADRAO: u16 = atelier_rede_protocolo::rede::PORTA_PADRAO;
 const TIMEOUT_DNS: Duration = Duration::from_secs(2);
 
 #[derive(PartialEq, Eq)]
@@ -57,6 +58,33 @@ impl Endereco {
         })
     }
 
+    /// Aceita o que o Paulo digita: `host` (porta padrão 7478), `host:porta`, IPv4, IPv6 (`::1`, `[::1]`,
+    /// `[::1]:7478`) e nomes DNS/mDNS/Tailscale.
+    pub(crate) fn interpretar_host(texto: &str) -> Result<Self, ErroCompanionFfi> {
+        let texto = texto.trim();
+        if texto.is_empty() || texto.len() > 300 || texto.chars().any(char::is_whitespace) {
+            return Err(ErroCompanionFfi::EnderecoInvalido);
+        }
+        if let Ok(addr) = texto.parse::<SocketAddr>() {
+            return Self::interpretar(&addr_texto(addr));
+        }
+        if let Ok(ip) = texto.parse::<IpAddr>() {
+            return Self::interpretar(&addr_texto(SocketAddr::new(ip, PORTA_PADRAO)));
+        }
+        if let Some(interno) = texto.strip_prefix('[').and_then(|t| t.strip_suffix(']'))
+            && let Ok(ip) = interno.parse::<IpAddr>()
+        {
+            return Self::interpretar(&addr_texto(SocketAddr::new(ip, PORTA_PADRAO)));
+        }
+        if texto.matches(':').count() == 1 {
+            return Self::interpretar(texto);
+        }
+        if texto.contains(':') || texto.contains('/') || texto.contains('@') {
+            return Err(ErroCompanionFfi::EnderecoInvalido);
+        }
+        Self::interpretar(&format!("{texto}:{PORTA_PADRAO}"))
+    }
+
     pub(crate) fn texto(&self) -> String {
         if self.host.contains(':') {
             format!("[{}]:{}", self.host, self.porta)
@@ -92,6 +120,10 @@ impl Endereco {
     }
 }
 
+fn addr_texto(addr: SocketAddr) -> String {
+    addr.to_string()
+}
+
 pub(crate) fn ordenar(textos: &[String]) -> Result<Vec<Endereco>, ErroCompanionFfi> {
     if textos.is_empty() || textos.len() > MAX_ENDERECOS {
         return Err(ErroCompanionFfi::EnderecoInvalido);
@@ -118,5 +150,39 @@ pub(crate) fn rota(ip: IpAddr) -> RotaConexaoFfi {
             RotaConexaoFfi::Lan
         }
         _ => RotaConexaoFfi::Outra,
+    }
+}
+
+#[cfg(test)]
+mod testes_host {
+    use super::*;
+
+    fn texto(entrada: &str) -> String {
+        Endereco::interpretar_host(entrada).unwrap().texto()
+    }
+
+    #[test]
+    fn interpreta_host_com_e_sem_porta_ipv4_ipv6_e_dns() {
+        assert_eq!(texto("192.168.0.10"), "192.168.0.10:7478");
+        assert_eq!(texto("192.168.0.10:9000"), "192.168.0.10:9000");
+        assert_eq!(texto("::1"), "[::1]:7478");
+        assert_eq!(texto("[::1]"), "[::1]:7478");
+        assert_eq!(texto("[::1]:7478"), "[::1]:7478");
+        assert_eq!(texto("[fe80::1]:8000"), "[fe80::1]:8000");
+        assert_eq!(texto("pc-do-paulo"), "pc-do-paulo:7478");
+        assert_eq!(texto("PC-Do-Paulo.local"), "pc-do-paulo.local:7478");
+        assert_eq!(texto("pc.tailnet-1234.ts.net:7480"), "pc.tailnet-1234.ts.net:7480");
+        assert_eq!(texto("  localhost:1234  "), "localhost:1234");
+    }
+
+    #[test]
+    fn recusa_entradas_malformadas() {
+        for ruim in ["", "   ", "a b", "http://pc", "user@pc", "pc:0", "pc:99999", "-pc", "pc..local", "a:b:c"] {
+            assert_eq!(
+                Endereco::interpretar_host(ruim).err(),
+                Some(ErroCompanionFfi::EnderecoInvalido),
+                "{ruim:?} deveria ser recusado"
+            );
+        }
     }
 }

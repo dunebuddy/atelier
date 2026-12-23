@@ -61,9 +61,9 @@ const CONTEXTO_PROVA_PAKE_SRV: &[u8] = b"atelier-pake-srv-v1";
 const CONTEXTO_PROVA_QR_CLI: &[u8] = b"atelier-qr-cli-v1";
 const CONTEXTO_PROVA_QR_SRV: &[u8] = b"atelier-qr-srv-v1";
 const AAD_DELEGACAO: &[u8] = b"atelier-pair-delegacao-v1";
-const AAD_BOAS_VINDAS: &[u8] = b"atelier-pair-boas-vindas-v1";
-const AAD_ACK_BOAS_VINDAS: &[u8] = b"atelier-pair-ack-v1";
-const AAD_COMMIT_SERVIDOR: &[u8] = b"atelier-pair-commit-srv-v1";
+pub(super) const AAD_BOAS_VINDAS: &[u8] = b"atelier-pair-boas-vindas-v1";
+pub(super) const AAD_ACK_BOAS_VINDAS: &[u8] = b"atelier-pair-ack-v1";
+pub(super) const AAD_COMMIT_SERVIDOR: &[u8] = b"atelier-pair-commit-srv-v1";
 
 /// Payload JSON embutido no QR Code exibido pelo dispositivo confiável.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -594,18 +594,18 @@ struct FrameConfirmacaoSas {
 }
 
 #[derive(Serialize, Deserialize)]
-struct FrameAckBoasVindas {
-    recebido: bool,
+pub(super) struct FrameAckBoasVindas {
+    pub(super) recebido: bool,
 }
 
 #[derive(Serialize, Deserialize)]
-struct EnvelopeCifrado {
+pub(super) struct EnvelopeCifrado {
     nonce: [u8; 24],
     #[serde(with = "super::tipos::serde_bytes_b64")]
     ciphertext: Vec<u8>,
 }
 
-async fn ler_json_com_timeout<R: AsyncRead + Unpin, T: DeserializeOwned>(
+pub(super) async fn ler_json_com_timeout<R: AsyncRead + Unpin, T: DeserializeOwned>(
     reader: &mut R,
     limite: usize,
     prazo: Duration,
@@ -616,7 +616,7 @@ async fn ler_json_com_timeout<R: AsyncRead + Unpin, T: DeserializeOwned>(
         .map_err(|_| ErroRede::Timeout(format!("tempo esgotado ({contexto})")))?
 }
 
-async fn escrever_json_com_timeout<W: AsyncWrite + Unpin, T: Serialize>(
+pub(super) async fn escrever_json_com_timeout<W: AsyncWrite + Unpin, T: Serialize>(
     writer: &mut W,
     valor: &T,
     limite: usize,
@@ -666,14 +666,14 @@ fn calcular_mac_pareamento(chave: &[u8; 32], contexto: &[u8], tls_exporter: &[u8
     out
 }
 
-fn montar_aad_pareamento(contexto: &[u8], tls_exporter: &[u8; 32]) -> Vec<u8> {
+pub(super) fn montar_aad_pareamento(contexto: &[u8], tls_exporter: &[u8; 32]) -> Vec<u8> {
     let mut aad = Vec::with_capacity(contexto.len() + 32);
     aad.extend_from_slice(contexto);
     aad.extend_from_slice(tls_exporter);
     aad
 }
 
-fn cifrar_json<T: Serialize>(
+pub(super) fn cifrar_json<T: Serialize>(
     chave: &[u8; 32],
     aad: &[u8],
     valor: &T,
@@ -699,7 +699,7 @@ fn cifrar_json<T: Serialize>(
     })
 }
 
-fn decifrar_json<T: DeserializeOwned>(
+pub(super) fn decifrar_json<T: DeserializeOwned>(
     chave: &[u8; 32],
     aad: &[u8],
     envelope: &EnvelopeCifrado,
@@ -1588,7 +1588,7 @@ where
     Ok((resultado?, None))
 }
 
-async fn receber_boas_vindas_validar_e_enviar_ack<S, R, F, Fut>(
+pub(super) async fn receber_boas_vindas_validar_e_enviar_ack<S, R, F, Fut>(
     stream: &mut S,
     tls_exporter: &[u8; 32],
     chave_sessao: &[u8; 32],

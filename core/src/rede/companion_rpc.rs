@@ -108,6 +108,24 @@ fn agora_unix() -> i64 {
 
 // ---------- Tipos de fio (nomes JSON idênticos ao `QuadrosRpc.kt`) ----------
 
+/// Computador `Par` da Rede Pessoal visto pelo Companion (Multi-PC). Campos opcionais para que apps antigos
+/// ignorem; `escopos` são os ids de Workspace autorizados a este celular que o computador tem disponíveis
+/// (nome sem "bancada"/"workspace" de propósito: é um campo novo, fora do vocabulário congelado da v0.7.5).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct ParRedeCompanionWire {
+    pub device_id: String,
+    pub nome: String,
+    #[serde(default)]
+    pub enderecos: Vec<String>,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub escopos: Vec<String>,
+    /// `true` no computador que está respondendo esta sessão.
+    #[serde(default)]
+    pub local: bool,
+}
+
 /// Capacidades efetivas por conversa. As cinco primeiras são as do app (`CapacidadesConversa`);
 /// as demais detalham o que o servidor permite (o app as ignora).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -977,6 +995,8 @@ pub struct EstadoCompanion {
     pub(super) prox_assinante: std::sync::atomic::AtomicU64,
     /// `(device_pub, request_uuid)` reservados/aplicados (dedupe atômico de `swarm_canal_responder`).
     requisicoes_vistas: Mutex<DedupeSwarmResponder>,
+    /// Último `companion_estado_rede` enviado (ou entregue no hello) a cada celular: evita repetir o push.
+    ultimo_estado_rede: Mutex<HashMap<[u8; 32], Vec<u8>>>,
 }
 
 impl EstadoCompanion {
@@ -993,7 +1013,25 @@ impl EstadoCompanion {
             assinantes_atencao: Mutex::new(HashMap::new()),
             prox_assinante: std::sync::atomic::AtomicU64::new(1),
             requisicoes_vistas: Mutex::new(DedupeSwarmResponder::default()),
+            ultimo_estado_rede: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Guarda o estado enviado; `false` quando é idêntico ao último (nada a empurrar).
+    pub(super) fn registrar_estado_rede_enviado(&self, par_pub: [u8; 32], bytes: &[u8]) -> bool {
+        let mut m = self.ultimo_estado_rede.lock().unwrap_or_else(|e| e.into_inner());
+        if m.get(&par_pub).is_some_and(|b| b == bytes) {
+            return false;
+        }
+        m.insert(par_pub, bytes.to_vec());
+        true
+    }
+
+    pub(super) fn esquecer_estado_rede_enviado(&self, par_pub: &[u8; 32]) {
+        self.ultimo_estado_rede
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(par_pub);
     }
 
     // ----- chaves P-256 fixadas (primeiro uso, fail-closed) -----
@@ -2249,6 +2287,110 @@ impl RedeGerente {
             .ok_or_else(|| ErroCompanion::novo("bancada_nao_encontrada", "banco da bancada indisponível"))
     }
 
+    // ----- Multi-PC: computadores da rede e estado empurrado -----
+
+    /// Computadores `Par` ativos da Rede Pessoal com endereços, presença e as bancadas deste celular que cada um
+    /// tem. `autorizadas` = bancadas liberadas ao celular; `visiveis_locais` = as que este PC realmente serve.
+    pub(super) fn pares_rede_para_companion_sync(
+        &self,
+        device_id_local: &str,
+        autorizadas: &[String],
+        visiveis_locais: &[String],
+    ) -> Vec<ParRedeCompanionWire> {
+        let Ok(cat) = super::catalogo::CatalogoDono::abrir(&self.caminho_catalogo()) else {
+            return Vec::new();
+        };
+        let Ok(estado) = cat.reconstruir_estado_atual() else {
+            return Vec::new();
+        };
+        let (online, escuta, ws_por_par) = self.snapshot_conectividade_pares();
+        let enderecos_cfg: BTreeMap<String, Vec<String>> = {
+            let (cfg, _) = self.estado_cfg_atual();
+            let mapa = cfg
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .preferencias
+                .rede
+                .enderecos_pares
+                .clone();
+            mapa
+        };
+        let proprios: Vec<String> = self.enderecos_ouvintes().iter().map(ToString::to_string).collect();
+        let mut pares: Vec<ParRedeCompanionWire> = Vec::new();
+        for (pk, reg) in &estado.dispositivos {
+            if reg.papel != super::tipos::PapelDispositivo::Par
+                || reg.status != super::tipos::EstadoDispositivo::Ativo
+                || estado.revogados.contains(pk)
+            {
+                continue;
+            }
+            let local = reg.device_id == device_id_local;
+            let mut enderecos: Vec<String> = Vec::new();
+            let mut juntar = |e: String| {
+                if !enderecos.contains(&e) && enderecos.len() < 8 {
+                    enderecos.push(e);
+                }
+            };
+            if local {
+                proprios.iter().cloned().for_each(&mut juntar);
+            } else {
+                if let Some(a) = escuta.get(pk) {
+                    juntar(a.to_string());
+                }
+                enderecos_cfg
+                    .get(&reg.device_id)
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .for_each(&mut juntar);
+                reg.enderecos.iter().cloned().for_each(&mut juntar);
+            }
+            let mut escopos: Vec<String> = if local {
+                visiveis_locais.to_vec()
+            } else {
+                ws_por_par
+                    .get(pk)
+                    .map(|ids| ids.iter().filter(|id| autorizadas.contains(id)).cloned().collect())
+                    .unwrap_or_default()
+            };
+            escopos.sort();
+            escopos.dedup();
+            pares.push(ParRedeCompanionWire {
+                device_id: reg.device_id.clone(),
+                nome: reg.nome.clone(),
+                enderecos,
+                online: local || online.contains(pk),
+                escopos,
+                local,
+            });
+        }
+        pares.sort_by(|a, b| b.local.cmp(&a.local).then_with(|| a.nome.to_lowercase().cmp(&b.nome.to_lowercase())));
+        pares
+    }
+
+    /// Monta o `companion_estado_rede` deste celular: bancadas autorizadas, somente leitura, computadores e tema.
+    pub(super) fn montar_estado_rede_companion_sync(&self, par_pub: [u8; 32]) -> Result<MensagemRpc, ErroCompanion> {
+        let (reg, bancs) = self.politica_companion(par_pub, "")?;
+        let visiveis = self.workspaces_visiveis(&bancs);
+        let ids_visiveis: Vec<String> = visiveis.into_iter().map(|(id, _)| id).collect();
+        let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier).map_err(erro_interno)?;
+        let pares_rede = self.pares_rede_para_companion_sync(&dev.device_id, &bancs, &ids_visiveis);
+        let (somente_leitura, tema_ativo) = {
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            let tema = cfg.preferencias.tema.trim();
+            (
+                cfg.local.companions_somente_leitura.contains(&reg.device_id),
+                (!tema.is_empty()).then(|| tema.to_owned()),
+            )
+        };
+        Ok(MensagemRpc::CompanionEstadoRede {
+            workspaces_autorizados: ids_visiveis,
+            somente_leitura,
+            pares_rede,
+            tema_ativo,
+        })
+    }
+
     // ----- companion_hello -----
 
     fn hello_sync(&self, par_pub: [u8; 32], protocolo_versao: u32) -> Result<MensagemRpc, ErroCompanion> {
@@ -2263,24 +2405,33 @@ impl RedeGerente {
         }
         let visiveis = self.workspaces_visiveis(&bancs);
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier).map_err(erro_interno)?;
+        let ids_visiveis: Vec<String> = visiveis.iter().map(|(id, _)| id.clone()).collect();
+        let pares_rede = self.pares_rede_para_companion_sync(&dev.device_id, &bancs, &ids_visiveis);
         let vigencia_ate = self.vigencia_do_par(&par_pub);
         let (cfg, _) = self.estado_cfg_atual();
         let tema_ativo = cfg.read().ok().and_then(|cfg| {
             let tema = cfg.preferencias.tema.trim();
             (!tema.is_empty()).then(|| tema.to_owned())
         });
+        // O hello já entrega o estado de rede: o push seguinte só sai se algo mudar depois.
+        if let Ok(estado) = self.montar_estado_rede_companion_sync(par_pub)
+            && let Ok(bytes) = serde_json::to_vec(&estado)
+        {
+            self.companion.registrar_estado_rede_enviado(par_pub, &bytes);
+        }
         Ok(MensagemRpc::CompanionHelloResp {
             ok: true,
             mandatario_device_id: dev.device_id,
             mandatario_nome: dev.nome,
             rota: self.rota_conexao_urgente(&par_pub).unwrap_or_default(),
             vigencia_ate,
-            workspaces_autorizados: visiveis.into_iter().map(|(id, _)| id).collect(),
+            workspaces_autorizados: ids_visiveis,
             servidor_unix: agora_unix_secs(),
             erro: None,
             versao: VERSAO_PROTOCOLO_COMPANION,
             capacidades: CAPACIDADES_SERVIDOR.iter().map(|c| c.to_string()).collect(),
             tema_ativo,
+            pares_rede,
         })
     }
 
@@ -2873,6 +3024,7 @@ impl RedeGerente {
                         versao: 0,
                         capacidades: Vec::new(),
                         tema_ativo: None,
+                        pares_rede: Vec::new(),
                     }
                 })
             }

@@ -175,8 +175,32 @@ pub fn montar_payload_catalogo_sync(
         .map(|r| r.atestado)
         .collect();
 
-    let envelopes: Vec<EnvelopeChave> = catalogo
-        .listar_envelopes_para_destinatario(destino_x25519_pub)?
+    // Multi-PC: um `Par` também recebe os envelopes `K_workspace` selados para cada Companion
+    // ativo (só o Companion consegue abri-los). Sem isso, as liberações feitas por OUTRO PC admin
+    // nunca chegariam aos demais, e o Companion conectado neles não veria as bancadas.
+    let mut alvos_envelopes: Vec<[u8; 32]> = vec![*destino_x25519_pub];
+    if papel_destinatario == PapelDispositivo::Par {
+        for reg in estado_atual.dispositivos.values() {
+            if reg.papel == PapelDispositivo::Companion
+                && !estado_atual.revogados.contains(&reg.device_pub)
+                && reg.x25519_pub != *destino_x25519_pub
+                && !alvos_envelopes.contains(&reg.x25519_pub)
+            {
+                alvos_envelopes.push(reg.x25519_pub);
+            }
+        }
+    }
+    let mut envelopes_brutos: Vec<EnvelopeChave> = Vec::new();
+    for alvo in &alvos_envelopes {
+        let proprio = alvo == destino_x25519_pub;
+        envelopes_brutos.extend(
+            catalogo
+                .listar_envelopes_para_destinatario(alvo)?
+                .into_iter()
+                .filter(|env| proprio || env.tipo_chave == TipoChave::Workspace),
+        );
+    }
+    let envelopes: Vec<EnvelopeChave> = envelopes_brutos
         .into_iter()
         .filter(|env| {
             if !estado_atual

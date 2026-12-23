@@ -41,7 +41,7 @@ use zeroize::Zeroizing;
 use super::cripto::ChaveSimetrica;
 use super::tipos::{AtestadoVigencia, CanalTransporte, ErroRede, ResRede};
 use super::{
-    ALPN_PAREAMENTO, ALPN_REDE, HEARTBEAT_INTERVALO_SEGS, HEARTBEAT_TIMEOUT_SEGS, TIMEOUT_AUTH_SEGS,
+    ALPN_INGRESSO_DIRETO, ALPN_PAREAMENTO, ALPN_REDE, HEARTBEAT_INTERVALO_SEGS, HEARTBEAT_TIMEOUT_SEGS, TIMEOUT_AUTH_SEGS,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -382,6 +382,12 @@ impl ServerCertVerifier for VerificadorServidorTls {
 pub struct ConfigServidorTransporte {
     pub cfg_so_rede: Arc<ServerConfig>,
     pub cfg_rede_e_pareamento: Arc<ServerConfig>,
+    /// `ALPN_REDE` + `ALPN_INGRESSO_DIRETO` (ingresso direto por Nome/IP, sem janela de pareamento).
+    pub cfg_rede_e_ingresso: Arc<ServerConfig>,
+    /// `ALPN_REDE` + `ALPN_PAREAMENTO` + `ALPN_INGRESSO_DIRETO`.
+    pub cfg_todos: Arc<ServerConfig>,
+    /// SHA-256 do certificado TLS efêmero apresentado por este listener.
+    pub cert_fp_sha256: [u8; 32],
 }
 
 impl ConfigServidorTransporte {
@@ -391,9 +397,24 @@ impl ConfigServidorTransporte {
             cert,
             vec![ALPN_REDE.to_vec(), ALPN_PAREAMENTO.to_vec()],
         )?;
+        let cfg_rede_e_ingresso = configurar_servidor_tls_com_alpns(
+            cert,
+            vec![ALPN_REDE.to_vec(), ALPN_INGRESSO_DIRETO.to_vec()],
+        )?;
+        let cfg_todos = configurar_servidor_tls_com_alpns(
+            cert,
+            vec![
+                ALPN_REDE.to_vec(),
+                ALPN_PAREAMENTO.to_vec(),
+                ALPN_INGRESSO_DIRETO.to_vec(),
+            ],
+        )?;
         Ok(Self {
             cfg_so_rede,
             cfg_rede_e_pareamento,
+            cfg_rede_e_ingresso,
+            cfg_todos,
+            cert_fp_sha256: cert.fingerprint_sha256,
         })
     }
 }
@@ -845,6 +866,12 @@ pub enum ConexaoEntrada {
         tls_exporter: [u8; 32],
         peer_addr: SocketAddr,
     },
+    /// Conexão `ALPN atelier-ingresso-direto/1` pronta para o módulo `ingresso_direto`.
+    IngressoDireto {
+        stream: ServerTlsStream<TcpStream>,
+        tls_exporter: [u8; 32],
+        peer_addr: SocketAddr,
+    },
 }
 
 /// Aceita uma conexão TCP no listener unificado usando `LazyConfigAcceptor`:
@@ -859,6 +886,33 @@ pub async fn aceitar_conexao_entrada(
     peer_addr: SocketAddr,
     cfg_srv: &ConfigServidorTransporte,
     pareamento_aberto: bool,
+    identidade: &IdentidadeTransporte,
+    validador: &dyn ValidadorConexao,
+    opcoes: OpcoesTransporte,
+) -> ResRede<ConexaoEntrada> {
+    aceitar_conexao_entrada_com_ingresso(
+        tcp,
+        peer_addr,
+        cfg_srv,
+        pareamento_aberto,
+        false,
+        identidade,
+        validador,
+        opcoes,
+    )
+    .await
+}
+
+/// Como [`aceitar_conexao_entrada`], mas também negocia `ALPN atelier-ingresso-direto/1` quando
+/// `ingresso_direto_ativo` (rede ativa neste PC). A elegibilidade fina (admin, controle remoto,
+/// limite de taxa) é decidida pelo módulo `ingresso_direto`, que responde com recusa limpa.
+#[allow(clippy::too_many_arguments)]
+pub async fn aceitar_conexao_entrada_com_ingresso(
+    tcp: TcpStream,
+    peer_addr: SocketAddr,
+    cfg_srv: &ConfigServidorTransporte,
+    pareamento_aberto: bool,
+    ingresso_direto_ativo: bool,
     identidade: &IdentidadeTransporte,
     validador: &dyn ValidadorConexao,
     opcoes: OpcoesTransporte,
@@ -881,25 +935,27 @@ pub async fn aceitar_conexao_entrada(
         .client_hello()
         .alpn()
         .is_some_and(|mut iter| iter.any(|p| p == ALPN_PAREAMENTO));
+    let oferece_ingresso = start
+        .client_hello()
+        .alpn()
+        .is_some_and(|mut iter| iter.any(|p| p == ALPN_INGRESSO_DIRETO));
 
-    if !pareamento_aberto {
-        // Quando a janela de pareamento está fechada, nunca negociamos `atelier-pair/1`
-        // nem respondemos a clientes sem `ALPN_REDE` (fecha silenciosamente com 0 bytes).
-        if !oferece_rede {
-            drop(start);
-            return Err(ErroRede::NaoAutorizado(
-                "ALPN não suportado ou janela de pareamento fechada".into(),
-            ));
-        }
-    } else if !oferece_rede && !oferece_pareamento {
+    let aceita_pareamento = pareamento_aberto && oferece_pareamento;
+    let aceita_ingresso = ingresso_direto_ativo && oferece_ingresso;
+    if !oferece_rede && !aceita_pareamento && !aceita_ingresso {
+        // Janela fechada / rede inativa: nunca negociamos `atelier-pair/1` nem o ingresso direto,
+        // e clientes sem `ALPN_REDE` são descartados silenciosamente (0 bytes).
         drop(start);
-        return Err(ErroRede::NaoAutorizado("ALPN não suportado".into()));
+        return Err(ErroRede::NaoAutorizado(
+            "ALPN não suportado ou janela de pareamento fechada".into(),
+        ));
     }
 
-    let server_cfg = if pareamento_aberto {
-        cfg_srv.cfg_rede_e_pareamento.clone()
-    } else {
-        cfg_srv.cfg_so_rede.clone()
+    let server_cfg = match (pareamento_aberto, ingresso_direto_ativo) {
+        (true, true) => cfg_srv.cfg_todos.clone(),
+        (true, false) => cfg_srv.cfg_rede_e_pareamento.clone(),
+        (false, true) => cfg_srv.cfg_rede_e_ingresso.clone(),
+        (false, false) => cfg_srv.cfg_so_rede.clone(),
     };
 
     let tls_stream = tokio::time::timeout_at(prazo_final, start.into_stream(server_cfg))
@@ -928,6 +984,14 @@ pub async fn aceitar_conexao_entrada(
         Some(p) if p == ALPN_PAREAMENTO && pareamento_aberto => {
             let tls_exporter = extrair_exporter_servidor(tls_stream.get_ref().1)?;
             Ok(ConexaoEntrada::Pareamento {
+                stream: tls_stream,
+                tls_exporter,
+                peer_addr,
+            })
+        }
+        Some(p) if p == ALPN_INGRESSO_DIRETO && ingresso_direto_ativo => {
+            let tls_exporter = extrair_exporter_servidor(tls_stream.get_ref().1)?;
+            Ok(ConexaoEntrada::IngressoDireto {
                 stream: tls_stream,
                 tls_exporter,
                 peer_addr,
@@ -1175,6 +1239,30 @@ pub async fn conectar_tls_pareamento(
         .map_err(|_| ErroRede::Timeout("tempo esgotado no handshake TLS de pareamento".into()))?
         .map_err(|e| ErroRede::Transporte(format!("falha no handshake TLS de pareamento: {e}")))?;
 
+    let tls_exporter = extrair_exporter_cliente(stream.get_ref().1)?;
+    Ok((stream, tls_exporter))
+}
+
+/// Abre um túnel TLS 1.3 cru com `ALPN_INGRESSO_DIRETO`, **sem** pin de certificado: a autenticação
+/// do PC vem do SAS de 6 dígitos conferido por um humano (o fingerprint entra no SAS).
+pub async fn conectar_tls_ingresso_direto(
+    endereco: SocketAddr,
+    timeout_conexao: Duration,
+) -> ResRede<(ClientTlsStream<TcpStream>, [u8; 32])> {
+    let tcp = tokio::time::timeout(timeout_conexao, TcpStream::connect(endereco))
+        .await
+        .map_err(|_| ErroRede::Timeout(format!("tempo esgotado ao conectar em {endereco}")))?
+        .map_err(|e| ErroRede::Transporte(format!("falha ao conectar TCP em {endereco}: {e}")))?;
+    tcp.set_nodelay(true)
+        .map_err(|e| ErroRede::Io(format!("falha ao ativar TCP_NODELAY: {e}")))?;
+
+    let cfg = configurar_cliente_tls(ALPN_INGRESSO_DIRETO, None)?;
+    let connector = TlsConnector::from(cfg);
+    let server_name = ServerName::IpAddress(endereco.ip().into());
+    let stream = tokio::time::timeout(timeout_conexao, connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| ErroRede::Timeout("tempo esgotado no handshake TLS do ingresso direto".into()))?
+        .map_err(|e| ErroRede::Transporte(format!("falha no handshake TLS do ingresso direto: {e}")))?;
     let tls_exporter = extrair_exporter_cliente(stream.get_ref().1)?;
     Ok((stream, tls_exporter))
 }
@@ -1706,7 +1794,7 @@ mod testes {
                         resp.extend_from_slice(&msg);
                         conn.enviar_frame(&resp).await.unwrap();
                     }
-                    ConexaoEntrada::Pareamento { .. } => panic!("esperava ALPN_REDE"),
+                    ConexaoEntrada::Pareamento { .. } | ConexaoEntrada::IngressoDireto { .. } => panic!("esperava ALPN_REDE"),
                 }
             }
             versoes

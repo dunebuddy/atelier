@@ -56,6 +56,10 @@ use super::log_dispositivos::{
     mesclar_cadeias, reconstruir_estado, validar_autor_nao_suspenso,
     validar_cobertura_rotacao_canais, validar_vigencia_autor_evento,
 };
+use super::ingresso_direto::{
+    ControladorIngressoDireto, IdentidadeServidorIngresso, MotivoRecusaIngresso,
+    atender_ingresso_direto_servidor,
+};
 use super::pareamento::{
     AprovacaoServidor, ConfirmacaoSas, JanelaPareamento, PacoteBoasVindas, PayloadQrPareamento,
     PedidoAprovacaoPareamento, SolicitacaoDelegacao, atender_pareamento_servidor,
@@ -103,7 +107,7 @@ use super::transporte::{
     CertificadoAnonimo, ConexaoAutenticada, ConexaoEntrada, ConfigHeartbeat,
     ConfigServidorTransporte, IdentidadeTransporte, InterfaceElegivel, LIMITE_FRAME_CONTROLE,
     LIMITE_FRAME_PADRAO, ModoValidacaoPar, OpcoesTransporte, ValidadorConexao,
-    aceitar_conexao_entrada, classificar_ip_privado, conectar_canal_rede, decodificar_hex,
+    aceitar_conexao_entrada_com_ingresso, classificar_ip_privado, conectar_canal_rede, decodificar_hex,
     executar_loop_heartbeat, gerar_certificado_anonimo, hex_minusculo, listar_interfaces_privadas,
     vincular_ouvintes_seletivos,
 };
@@ -317,6 +321,9 @@ pub struct AprovacaoPendenteUi {
     pub candidato_nome: String,
     pub candidato_os: String,
     pub papel: PapelDispositivo,
+    /// IP de origem do pedido (só no ingresso direto por Nome/IP, `metodo == "ingresso_direto"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origem_ip: Option<String>,
 }
 
 /// SAS pendente no lado cliente durante `entrar_na_rede` via PAKE (sobrevive à remontagem da tela).
@@ -538,6 +545,9 @@ struct PayloadExtraBoasVindas {
     workspaces: Vec<WorkspaceCatalogo>,
     #[serde(default)]
     atestados: Vec<AtestadoVigencia>,
+    /// `device_id` de cada computador `Par` → endereços conhecidos (Multi-PC do Companion).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pares_enderecos: BTreeMap<String, Vec<String>>,
 }
 
 // ---------- ValidadorCatalogo ----------
@@ -749,6 +759,7 @@ struct SessaoAprovacaoPendente {
     candidato_nome: String,
     candidato_os: String,
     papel: PapelDispositivo,
+    origem_ip: Option<String>,
     tx_confirmacao: Option<oneshot::Sender<bool>>,
     expira_em: i64,
 }
@@ -794,6 +805,7 @@ struct RuntimeAtivo {
     tarefa_reconexao: Option<JoinHandle<()>>,
     tarefa_renovacao: Option<JoinHandle<()>>,
     tarefa_sync_push: Option<JoinHandle<()>>,
+    tarefa_estado_rede: Option<JoinHandle<()>>,
     tarefa_carga_bombeamento: Option<JoinHandle<()>>,
     watcher: Option<WatcherWorkspaces>,
     assinaturas_rpc: MapaAssinaturasRpc,
@@ -856,6 +868,12 @@ pub struct RedeGerente {
     prox_pair_id: AtomicU64,
     tarefas_handshake: Mutex<HashMap<u64, AbortHandle>>,
     prox_hs_id: AtomicU64,
+    /// Limite de taxa por IP e pedido pendente único do ingresso direto (Nome/IP).
+    ingresso_direto: ControladorIngressoDireto,
+    /// Acorda a tarefa que empurra `companion_estado_rede` aos celulares conectados.
+    estado_rede_notify: Notify,
+    /// Último tema empurrado (a tarefa compara a cada segundo; `None` = ainda não lido).
+    ultimo_tema_empurrado: Mutex<Option<String>>,
 
     ouvintes_lock: tokio::sync::Mutex<()>,
     runtime: tokio::sync::Mutex<Option<RuntimeAtivo>>,
@@ -968,6 +986,9 @@ impl RedeGerente {
             pareamento_cancelado: Mutex::new(Arc::new(AtomicBool::new(false))),
             barreira_emissao_delegacao: Mutex::new(()),
             prox_pair_id: AtomicU64::new(1),
+            ingresso_direto: ControladorIngressoDireto::default(),
+            estado_rede_notify: Notify::new(),
+            ultimo_tema_empurrado: Mutex::new(None),
             tarefas_handshake: Mutex::new(HashMap::new()),
             prox_hs_id: AtomicU64::new(1),
             ouvintes_lock: tokio::sync::Mutex::new(()),
@@ -1251,6 +1272,23 @@ impl RedeGerente {
             self.invalidar_cache_estado();
         }
         self.companion.registrar_sinal_rede(&ev);
+        if ev.get("acao").and_then(Value::as_str) == Some("rede")
+            && matches!(
+                ev.get("evento").and_then(Value::as_str),
+                Some(
+                    "companion_bancadas_atualizadas"
+                        | "companion_somente_leitura"
+                        | "par_conectado"
+                        | "par_offline"
+                        | "par_desconectado"
+                        | "log_sincronizado"
+                        | "dispositivo_revogado"
+                        | "config_mudou"
+                )
+            )
+        {
+            self.estado_rede_notify.notify_one();
+        }
         let _ = self.tela.send(ev.clone());
         if let Some(tx) = &self.tela_texto {
             let _ = tx.send(ev.to_string());
@@ -1343,6 +1381,9 @@ impl RedeGerente {
             .unwrap_or_else(|e| e.into_inner());
         self.geracao_cache_seguranca.fetch_add(1, Ordering::SeqCst);
         *guard = None;
+        drop(guard);
+        // O log/as chaves mudaram: bancadas autorizadas de algum celular podem ter mudado.
+        self.estado_rede_notify.notify_one();
     }
 
     /// M6: Retorna o snapshot em RAM de segurança da carga, populando-o sob demanda a partir de
@@ -2630,6 +2671,7 @@ impl RedeGerente {
                 candidato_nome: s.candidato_nome.clone(),
                 candidato_os: s.candidato_os.clone(),
                 papel: s.papel,
+                origem_ip: s.origem_ip.clone(),
             });
 
         let sas_cliente_pendente = sessoes
@@ -4026,6 +4068,7 @@ impl RedeGerente {
                             candidato_nome: String::new(),
                             candidato_os: String::new(),
                             papel,
+                            origem_ip: None,
                             tx_confirmacao: Some(tx_conf),
                             expira_em,
                         },
@@ -6918,6 +6961,34 @@ impl RedeGerente {
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(identidade.device_pub());
 
+        // Empurra `companion_estado_rede` aos celulares conectados quando bancadas, somente leitura,
+        // computadores da rede ou tema mudam (acordada por `estado_rede_notify` + conferência do tema a cada 1 s).
+        let mut parar_estado_rx = parar_tx.subscribe();
+        let gerente_estado = Arc::clone(self);
+        let tarefa_estado_rede = Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = parar_estado_rx.changed() => {
+                        if *parar_estado_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ = gerente_estado.estado_rede_notify.notified() => {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                    }
+                    _ = ticker.tick() => {
+                        if !gerente_estado.tema_mudou_desde_ultimo_push() {
+                            continue;
+                        }
+                    }
+                }
+                gerente_estado.empurrar_estado_rede_companions().await;
+            }
+        }));
+
         let tarefa_reconexao = if self.reconexao_automatica {
             Some(self.iniciar_tarefa_reconexao(parar_tx.subscribe()))
         } else {
@@ -6936,6 +7007,7 @@ impl RedeGerente {
             tarefa_reconexao,
             tarefa_renovacao,
             tarefa_sync_push,
+            tarefa_estado_rede,
             tarefa_carga_bombeamento,
             watcher,
             assinaturas_rpc: Arc::clone(&self.assinaturas_rpc),
@@ -7030,6 +7102,10 @@ impl RedeGerente {
             if let Some(h_push) = rt.tarefa_sync_push.take() {
                 h_push.abort();
                 let _ = h_push.await;
+            }
+            if let Some(h_estado) = rt.tarefa_estado_rede.take() {
+                h_estado.abort();
+                let _ = h_estado.await;
             }
             if let Some(h_carga) = rt.tarefa_carga_bombeamento.take() {
                 h_carga.abort();
@@ -7188,11 +7264,14 @@ impl RedeGerente {
             .validador_catalogo()
             .com_proprio_pub(identidade.device_pub());
         let pareamento_aberto = self.janela.esta_aberta();
-        let entrada = match aceitar_conexao_entrada(
+        // O runtime só existe com a rede ativa: o ingresso direto (Nome/IP) está sempre anunciado;
+        // admin/controle remoto/limite de taxa são decididos dentro do protocolo (recusa limpa).
+        let entrada = match aceitar_conexao_entrada_com_ingresso(
             tcp,
             peer_addr,
             &cfg_srv,
             pareamento_aberto,
+            true,
             &identidade,
             &validador,
             OpcoesTransporte::default(),
@@ -7226,6 +7305,36 @@ impl RedeGerente {
                 let handle = tokio::spawn(async move {
                     gerente_c
                         .atender_pareamento_entrada(pair_id, stream, tls_exporter)
+                        .await;
+                    gerente_limpar
+                        .tarefas_pareamento
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&pair_id);
+                });
+                self.tarefas_pareamento
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(pair_id, handle.abort_handle());
+            }
+            ConexaoEntrada::IngressoDireto {
+                stream,
+                tls_exporter,
+                peer_addr,
+            } => {
+                let pair_id = self.prox_pair_id.fetch_add(1, Ordering::Relaxed);
+                let cert_fp = cfg_srv.cert_fp_sha256;
+                let gerente_c = Arc::clone(&self);
+                let gerente_limpar = Arc::clone(&self);
+                let handle = tokio::spawn(async move {
+                    gerente_c
+                        .atender_ingresso_direto_entrada(
+                            pair_id,
+                            stream,
+                            tls_exporter,
+                            peer_addr,
+                            cert_fp,
+                        )
                         .await;
                     gerente_limpar
                         .tarefas_pareamento
@@ -7974,6 +8083,7 @@ impl RedeGerente {
                             candidato_nome: pedido.candidato_nome.clone(),
                             candidato_os: pedido.candidato_os.clone(),
                             papel: pedido.papel,
+                            origem_ip: None,
                             tx_confirmacao: Some(tx_conf),
                             expira_em,
                         },
@@ -8069,6 +8179,8 @@ impl RedeGerente {
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&tarefa_id);
                 *self.info_janela.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                // Os outros computadores admin precisam enxergar já o novo dispositivo no log.
+                self.agendar_catalogo_so_pares();
                 self.emitir_tela(json!({
                     "acao": "rede",
                     "evento": "pareamento_concluido",
@@ -8100,6 +8212,316 @@ impl RedeGerente {
                     "tentativas_restantes": self.janela.tentativas_restantes(),
                     "erro": e.to_string(),
                 }));
+            }
+        }
+    }
+
+    /// Ingresso direto por Nome/IP (`ALPN atelier-ingresso-direto/1`): o celular bate na porta, o PC mostra
+    /// o pop-up Aceitar/Recusar com o SAS de 6 dígitos (evento `pareamento_sas` e `pareamento.pendente_aprovacao`
+    /// de `estado_atual()`), e só depois da aprovação entrega `K_rede`, atestado, log e endereços dos pares.
+    async fn atender_ingresso_direto_entrada(
+        self: Arc<Self>,
+        tarefa_id: u64,
+        stream: tokio_rustls::server::TlsStream<TcpStream>,
+        tls_exporter: [u8; 32],
+        peer_addr: SocketAddr,
+        cert_fp_sha256: [u8; 32],
+    ) {
+        let sessao_id = Uuid::new_v4().to_string();
+        let origem_ip = peer_addr.ip().to_string();
+        let (tx_pedido, rx_pedido) = oneshot::channel::<PedidoAprovacaoPareamento>();
+        let (tx_conf, rx_conf) = oneshot::channel::<bool>();
+
+        let gerente_aprov = Arc::clone(&self);
+        let sessao_aprov = sessao_id.clone();
+        let ip_aprov = origem_ip.clone();
+        let watcher_aprov = tokio::spawn(async move {
+            if let Ok(pedido) = rx_pedido.await {
+                let expira_em =
+                    agora_unix_secs() + crate::rede::ingresso_direto::TTL_PEDIDO_PENDENTE.as_secs() as i64;
+                gerente_aprov
+                    .sessoes_sas
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        sessao_aprov.clone(),
+                        SessaoAprovacaoPendente {
+                            lado: "servidor",
+                            metodo: pedido.metodo.clone(),
+                            sas: pedido.sas.clone(),
+                            candidato_nome: pedido.candidato_nome.clone(),
+                            candidato_os: pedido.candidato_os.clone(),
+                            papel: pedido.papel,
+                            origem_ip: Some(ip_aprov.clone()),
+                            tx_confirmacao: Some(tx_conf),
+                            expira_em,
+                        },
+                    );
+                gerente_aprov.emitir_tela(json!({
+                    "acao": "rede",
+                    "evento": "pareamento_sas",
+                    "lado": "servidor",
+                    "sessao_id": sessao_aprov,
+                    "metodo": pedido.metodo,
+                    "sas": pedido.sas,
+                    "candidato_nome": pedido.candidato_nome,
+                    "candidato_os": pedido.candidato_os,
+                    "origem_ip": ip_aprov,
+                    "papel": pedido.papel,
+                }));
+            }
+        });
+
+        let dev = match DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier) {
+            Ok(d) => d,
+            Err(_) => {
+                watcher_aprov.abort();
+                return;
+            }
+        };
+        let servidor = IdentidadeServidorIngresso {
+            nome: dev.nome.clone(),
+            device_id: dev.device_id.clone(),
+            cert_fp_sha256,
+        };
+        // Cada pedido direto tem o próprio sinalizador de cancelamento (`cancelar_pareamento` aborta a tarefa
+        // e recusa a sessão pendente; a revogação por falta de ACK cobre o resto).
+        let cancelado = Arc::new(AtomicBool::new(false));
+        let caminho_catalogo = self.caminho_catalogo();
+        let chaveiro = Arc::clone(&self.chaveiro);
+        let gerente_elegivel = Arc::clone(&self);
+        let gerente_emitir = Arc::clone(&self);
+        let gerente_rollback = Arc::clone(&self);
+        let res = atender_ingresso_direto_servidor(
+            stream,
+            tls_exporter,
+            peer_addr.ip(),
+            sessao_id.clone(),
+            &self.ingresso_direto,
+            &servidor,
+            move || {
+                let (ativa, bloqueado) = {
+                    let cfg = gerente_elegivel.cfg.read().unwrap_or_else(|e| e.into_inner());
+                    (
+                        cfg.preferencias.rede.estado == "ativa",
+                        cfg.preferencias.rede.controle_remoto_bloqueado,
+                    )
+                };
+                if !ativa {
+                    return Err(MotivoRecusaIngresso::RedeInativa);
+                }
+                if bloqueado {
+                    return Err(MotivoRecusaIngresso::ControleRemotoBloqueado);
+                }
+                exigir_admin_no_catalogo(&caminho_catalogo, chaveiro.as_ref())
+                    .map_err(|_| MotivoRecusaIngresso::NaoAdmin)
+            },
+            AprovacaoServidor {
+                tx_pedido,
+                rx_aprovacao: rx_conf,
+            },
+            move |solicitacao| {
+                let sol = solicitacao.clone();
+                let g = Arc::clone(&gerente_emitir);
+                let cancelado = Arc::clone(&cancelado);
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        // Ingresso direto não leva bancadas: o admin as libera depois, em
+                        // `atualizar_workspaces_companion`, e o celular recebe o push na hora.
+                        g.emitir_delegacao_e_boas_vindas(tarefa_id, &sol, &[], &cancelado)
+                    })
+                    .await
+                    .map_err(|e| {
+                        ErroRede::Io(format!("falha na tarefa de emissão de delegação: {e}"))
+                    })?
+                }
+            },
+            move |delegada: DelegacaoEmitida| {
+                let g_rev = Arc::clone(&gerente_rollback);
+                async move {
+                    let pendente = g_rev
+                        .delegacoes_aguardando_ack
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&tarefa_id);
+                    if pendente.is_some()
+                        && let Err(err_rev) = g_rev
+                            .revogar_dispositivo(
+                                &delegada.device_pub_hex,
+                                Some("ingresso direto interrompido sem confirmação (ACK) do celular".into()),
+                            )
+                            .await
+                    {
+                        g_rev.emitir_tela(json!({
+                            "acao": "rede",
+                            "evento": "sinal_atencao",
+                            "device_pub_hex": delegada.device_pub_hex,
+                            "motivo": format!(
+                                "ingresso direto sem ACK; falha ao revogar/rotacionar automaticamente: {err_rev}"
+                            ),
+                        }));
+                    }
+                }
+            },
+        )
+        .await;
+
+        watcher_aprov.abort();
+        let tinha_pedido = self
+            .sessoes_sas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&sessao_id)
+            .is_some();
+
+        match res {
+            Ok(ok) => {
+                self.delegacoes_aguardando_ack
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&tarefa_id);
+                self.agendar_catalogo_so_pares();
+                self.emitir_tela(json!({
+                    "acao": "rede",
+                    "evento": "pareamento_concluido",
+                    "lado": "servidor",
+                    "metodo": "ingresso_direto",
+                    "device_id": ok.solicitacao.device_id,
+                    "nome": ok.solicitacao.nome,
+                    "os": ok.solicitacao.os,
+                    "papel": ok.solicitacao.papel,
+                }));
+            }
+            Err(e) => {
+                let restante = self
+                    .delegacoes_aguardando_ack
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&tarefa_id);
+                if let Some(dev_id) = restante {
+                    self.revogar_delegacoes_sem_ack(vec![dev_id]).await;
+                }
+                // Só avisa a tela quando havia pop-up aberto (recusas por limite/inelegível ficam quietas).
+                if tinha_pedido {
+                    self.emitir_tela(json!({
+                        "acao": "rede",
+                        "evento": "pareamento_erro",
+                        "lado": "servidor",
+                        "metodo": "ingresso_direto",
+                        "sessao_id": sessao_id,
+                        "origem_ip": origem_ip,
+                        "tentativas_restantes": self.janela.tentativas_restantes(),
+                        "erro": e.to_string(),
+                    }));
+                }
+            }
+        }
+    }
+
+    // ---------- estado de rede empurrado ao Companion (Multi-PC) ----------
+
+    /// Visão da conectividade dos pares para o Companion: `(online, endereço de escuta, bancadas por par)`.
+    pub(super) fn snapshot_conectividade_pares(
+        &self,
+    ) -> (
+        HashSet<[u8; 32]>,
+        HashMap<[u8; 32], SocketAddr>,
+        HashMap<[u8; 32], Vec<String>>,
+    ) {
+        let offline = self
+            .pares_offline_confirmados
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let online: HashSet<[u8; 32]> = self
+            .conexoes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(pk, lista)| {
+                !offline.contains(*pk)
+                    && lista
+                        .iter()
+                        .any(|c| c.canal == CanalTransporte::Urgente && !c.somente_renovacao)
+            })
+            .map(|(pk, _)| *pk)
+            .collect();
+        let escuta = self
+            .enderecos_escuta_par
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let ws = self
+            .workspaces_por_par
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        (online, escuta, ws)
+    }
+
+    fn tema_mudou_desde_ultimo_push(&self) -> bool {
+        let atual = self
+            .cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .preferencias
+            .tema
+            .trim()
+            .to_owned();
+        let mut ultimo = self
+            .ultimo_tema_empurrado
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match ultimo.as_deref() {
+            None => {
+                *ultimo = Some(atual);
+                false
+            }
+            Some(antigo) if antigo == atual => false,
+            Some(_) => {
+                *ultimo = Some(atual);
+                true
+            }
+        }
+    }
+
+    /// Empurra `companion_estado_rede` (só se mudou desde o último envio) a cada celular conectado no
+    /// canal urgente. Quem acabou de perder bancadas teve a conexão derrubada e refaz o `companion_hello`.
+    pub(super) async fn empurrar_estado_rede_companions(self: &Arc<Self>) {
+        let alvos: Vec<([u8; 32], mpsc::Sender<Vec<u8>>)> = self
+            .conexoes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|(pk, lista)| {
+                lista
+                    .iter()
+                    .find(|c| {
+                        c.canal == CanalTransporte::Urgente
+                            && c.papel == PapelDispositivo::Companion
+                            && !c.somente_renovacao
+                    })
+                    .map(|c| (*pk, c.tx_enviar.clone()))
+            })
+            .collect();
+        for (pk, tx) in alvos {
+            let g = Arc::clone(self);
+            let Ok(Ok(msg)) =
+                tokio::task::spawn_blocking(move || g.montar_estado_rede_companion_sync(pk)).await
+            else {
+                continue;
+            };
+            let Ok(bytes) = serde_json::to_vec(&msg) else {
+                continue;
+            };
+            if !self.companion.registrar_estado_rede_enviado(pk, &bytes) {
+                continue;
+            }
+            if tokio::time::timeout(Duration::from_secs(2), tx.send(bytes))
+                .await
+                .is_err_and(|_| true)
+            {
+                self.companion.esquecer_estado_rede_enviado(&pk);
             }
         }
     }
@@ -8358,11 +8780,25 @@ impl RedeGerente {
             })
             .collect();
         let atestados_pares: Vec<AtestadoVigencia> = atestados_ativos.into_values().collect();
+        let pares_enderecos: BTreeMap<String, Vec<String>> =
+            if solicitacao.papel == PapelDispositivo::Companion {
+                let id_local = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
+                    .map(|d| d.device_id)
+                    .unwrap_or_default();
+                self.pares_rede_para_companion_sync(&id_local, &[], &[])
+                    .into_iter()
+                    .filter(|p| !p.enderecos.is_empty())
+                    .map(|p| (p.device_id, p.enderecos))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            };
         let payload_extra = serde_json::to_vec(&PayloadExtraBoasVindas {
             identidade: identidade.clone(),
             log_eventos,
             workspaces,
             atestados: atestados_pares,
+            pares_enderecos,
         })
         .map_err(|e| ErroRede::FormatoInvalido(format!("erro serializando payload_extra: {e}")))?;
 
@@ -10022,6 +10458,42 @@ impl RedeGerente {
                     .await;
             }
         }
+    }
+
+    /// Empurra o catálogo (log + envelopes) só aos computadores `Par` conectados, sem acordar o
+    /// Companion que acabou de entrar (ele recebe o catálogo quando o hello/os envelopes o pedirem).
+    fn agendar_catalogo_so_pares(self: &Arc<Self>) {
+        let g = Arc::clone(self);
+        tokio::spawn(async move {
+            let pares = g.listar_canais_urgentes_normais();
+            for (par_pub, tx) in pares {
+                let g2 = Arc::clone(&g);
+                let eh_par = tokio::task::spawn_blocking(move || {
+                    let cat = CatalogoDono::abrir(&g2.caminho_catalogo()).ok()?;
+                    let estado = cat.reconstruir_estado_atual().ok()?;
+                    Some(
+                        estado
+                            .dispositivos
+                            .get(&par_pub)
+                            .is_some_and(|r| r.papel == PapelDispositivo::Par),
+                    )
+                })
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(false);
+                if !eh_par {
+                    continue;
+                }
+                let g3 = Arc::clone(&g);
+                if let Ok(Ok(Some(resp))) =
+                    tokio::task::spawn_blocking(move || g3.montar_push_catalogo_para_par_sync(par_pub)).await
+                    && let Ok(bytes) = serde_json::to_vec(&resp)
+                {
+                    let _ = tx.send(bytes).await;
+                }
+            }
+        });
     }
 
     async fn processar_push_cofres(
@@ -13771,6 +14243,7 @@ impl RedeGerente {
                 self.tratar_rpc_companion(par_pub, m, tx_out).await;
             }
             MensagemRpc::CompanionHelloResp { .. }
+            | MensagemRpc::CompanionEstadoRede { .. }
             | MensagemRpc::ConversaListarResp { .. }
             | MensagemRpc::ConversaHistoricoResp { .. }
             | MensagemRpc::ConversaExplorarResp { .. }

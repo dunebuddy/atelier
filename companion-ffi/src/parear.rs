@@ -1,7 +1,11 @@
+use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use atelier_rede_protocolo::rede::cripto::{ChaveSimetrica, abrir_envelope_chave};
 use atelier_rede_protocolo::rede::dono_id_de_pub;
+use atelier_rede_protocolo::rede::ingresso_direto::{
+    IngressoDiretoPendente, TTL_PEDIDO_PENDENTE, iniciar_ingresso_direto_cliente, motivo_de_erro,
+};
 use atelier_rede_protocolo::rede::log_dispositivos::{
     EstadoConfianca, EventoLogDispositivos, reconstruir_estado,
 };
@@ -24,9 +28,10 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::enderecos::{self, Endereco};
-use crate::{ErroCompanionFfi, EstadoPareadoFfi, QrPareamentoFfi};
+use crate::{DesafioIngressoFfi, ErroCompanionFfi, EstadoPareadoFfi, ParRedeFfi, QrPareamentoFfi};
 
 const TIMEOUT_CONEXAO_QR: Duration = Duration::from_secs(2);
+const TIMEOUT_INGRESSO: Duration = Duration::from_secs(4);
 const VERSAO_ESTADO: u8 = 1;
 
 #[derive(Serialize, Deserialize, ZeroizeOnDrop)]
@@ -63,6 +68,9 @@ struct IdentidadeRede {
 struct BoasVindasRede {
     identidade: IdentidadeRede,
     log_eventos: Vec<EventoLogDispositivos>,
+    /// Endereços de cada computador `Par` (`device_id` → endereços); ausente nos desktops antigos.
+    #[serde(default)]
+    pares_enderecos: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, ZeroizeOnDrop)]
@@ -80,20 +88,39 @@ pub(crate) struct EstadoLocal {
     mandatario_pub: [u8; 32],
     #[zeroize(skip)]
     pub enderecos: Vec<String>,
+    /// Endereços por computador `Par` da rede (`device_id` → endereços). Estados antigos não têm.
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub pares_enderecos: BTreeMap<String, Vec<String>>,
 }
 
 pub(crate) struct ConfiancaMandatario {
     rede: IdentidadeRede,
     estado: EstadoConfianca,
     mandatario_pub: [u8; 32],
+    /// `Some`: só este computador autentica (`conectar` e `conectar_par` com id).
+    /// `None`: qualquer `Par` ativo e não revogado da mesma rede.
+    par_exigido: Option<[u8; 32]>,
 }
 
 impl ValidadorConexao for ConfiancaMandatario {
     fn validar_par(&self, device_pub: &[u8; 32], atestado: &AtestadoVigencia) -> ResRede<()> {
-        if *device_pub != self.mandatario_pub || atestado.device_pub != self.mandatario_pub {
+        if atestado.device_pub != *device_pub {
             return Err(ErroRede::NaoAutorizado(
-                "a chave diverge do mandatário pareado".into(),
+                "a chave do atestado diverge da chave autenticada".into(),
             ));
+        }
+        match self.par_exigido {
+            Some(exigido) if exigido != *device_pub => {
+                return Err(ErroRede::NaoAutorizado(
+                    "a chave diverge do computador escolhido".into(),
+                ));
+            }
+            Some(_) => {}
+            None => {
+                // Qualquer computador `Par` ativo (o log já recusa revogados/suspensos em `verificar_atestado`).
+                self.registro(device_pub, PapelDispositivo::Par)?;
+            }
         }
         self.validar_atestado(atestado)
     }
@@ -112,6 +139,41 @@ impl ConfiancaMandatario {
 
     pub(crate) fn mandatario(&self) -> ResRede<&RegistroDispositivo> {
         self.registro(&self.mandatario_pub, PapelDispositivo::Par)
+    }
+
+    /// Registro do computador `Par` ativo com esta chave (o efetivamente conectado).
+    pub(crate) fn par(&self, chave: &[u8; 32]) -> ResRede<&RegistroDispositivo> {
+        self.registro(chave, PapelDispositivo::Par)
+    }
+
+    /// Chave pública de um `Par` ativo pelo `device_id`.
+    pub(crate) fn pub_do_par(&self, device_id: &str) -> Option<[u8; 32]> {
+        self.estado
+            .dispositivos
+            .values()
+            .find(|r| {
+                r.device_id == device_id
+                    && r.papel == PapelDispositivo::Par
+                    && r.status == EstadoDispositivo::Ativo
+                    && !self.estado.revogados.contains(&r.device_pub)
+            })
+            .map(|r| r.device_pub)
+    }
+
+    /// Todos os computadores `Par` ativos e não revogados.
+    pub(crate) fn pares_ativos(&self) -> Vec<&RegistroDispositivo> {
+        let mut v: Vec<_> = self
+            .estado
+            .dispositivos
+            .values()
+            .filter(|r| {
+                r.papel == PapelDispositivo::Par
+                    && r.status == EstadoDispositivo::Ativo
+                    && !self.estado.revogados.contains(&r.device_pub)
+            })
+            .collect();
+        v.sort_by(|a, b| a.nome.to_lowercase().cmp(&b.nome.to_lowercase()));
+        v
     }
 
     pub(crate) fn companion(&self, pub_companion: &[u8; 32]) -> ResRede<&RegistroDispositivo> {
@@ -140,8 +202,17 @@ impl EstadoLocal {
         Ok(estado)
     }
 
+    /// Confiança presa ao mandatário do pareamento (comportamento de `conectar`).
     pub(crate) fn validar(
         &self,
+    ) -> Result<(IdentidadeTransporte, ConfiancaMandatario), ErroCompanionFfi> {
+        self.validar_para(Some(self.mandatario_pub))
+    }
+
+    /// `par_exigido = None` aceita qualquer `Par` ativo da rede; `Some` prende a um computador.
+    pub(crate) fn validar_para(
+        &self,
+        par_exigido: Option<[u8; 32]>,
     ) -> Result<(IdentidadeTransporte, ConfiancaMandatario), ErroCompanionFfi> {
         let chave_privada = SigningKey::from_bytes(&self.ed25519);
         if self.atestado.device_pub != chave_privada.verifying_key().to_bytes()
@@ -157,6 +228,7 @@ impl EstadoLocal {
                 raiz_pub: self.identidade_rede.raiz_pub,
             },
             mandatario_pub: self.mandatario_pub,
+            par_exigido,
         };
         confianca
             .validar_atestado(&self.atestado)
@@ -355,6 +427,7 @@ fn preparar_estado(
         .map(Endereco::texto)
         .collect();
     let vigencia_ate = atestado.expira_em;
+    let pares_enderecos = normalizar_pares_enderecos(&estado, &extra.pares_enderecos);
     let estado = EstadoLocal {
         v: VERSAO_ESTADO,
         ed25519: id.ed25519,
@@ -364,8 +437,10 @@ fn preparar_estado(
         atestado,
         mandatario_pub,
         enderecos: enderecos.clone(),
+        pares_enderecos,
     };
     let estado_json = serde_json::to_string(&estado).map_err(|_| pacote_invalido())?;
+    let pares = estado.pares_ffi().map_err(|_| pacote_invalido())?;
     Ok(EstadoPareadoFfi {
         estado_json,
         device_id: id.device_id.clone(),
@@ -373,7 +448,246 @@ fn preparar_estado(
         mandatario_device_id: mandatario.device_id.clone(),
         vigencia_ate,
         enderecos,
+        pares,
     })
+}
+
+/// Mantém só endereços válidos de computadores `Par` ativos do log (nada de id desconhecido).
+fn normalizar_pares_enderecos(
+    estado: &EstadoConfianca,
+    bruto: &BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut saida = BTreeMap::new();
+    for (device_id, lista) in bruto {
+        let conhecido = estado.dispositivos.values().any(|r| {
+            r.device_id == *device_id
+                && r.papel == PapelDispositivo::Par
+                && r.status == EstadoDispositivo::Ativo
+        });
+        if !conhecido {
+            continue;
+        }
+        let mut limpos: Vec<String> = Vec::new();
+        for texto in lista {
+            if let Ok(e) = Endereco::interpretar(texto) {
+                let t = e.texto();
+                if !limpos.contains(&t) && limpos.len() < 8 {
+                    limpos.push(t);
+                }
+            }
+        }
+        if !limpos.is_empty() {
+            saida.insert(device_id.clone(), limpos);
+        }
+    }
+    saida
+}
+
+impl EstadoLocal {
+    /// Computadores `Par` ativos do log com os endereços guardados.
+    pub(crate) fn pares_ffi(&self) -> Result<Vec<ParRedeFfi>, ErroCompanionFfi> {
+        let (_, confianca) = self.validar_para(None)?;
+        Ok(confianca
+            .pares_ativos()
+            .into_iter()
+            .map(|r| {
+                let mut enderecos = self
+                    .pares_enderecos
+                    .get(&r.device_id)
+                    .cloned()
+                    .unwrap_or_default();
+                if r.device_pub == self.mandatario_pub {
+                    for e in &self.enderecos {
+                        if !enderecos.contains(e) {
+                            enderecos.push(e.clone());
+                        }
+                    }
+                }
+                ParRedeFfi {
+                    device_id: r.device_id.clone(),
+                    nome: r.nome.clone(),
+                    enderecos,
+                    mandatario: r.device_pub == self.mandatario_pub,
+                }
+            })
+            .collect())
+    }
+
+    pub(crate) fn mandatario_pub(&self) -> [u8; 32] {
+        self.mandatario_pub
+    }
+
+    pub(crate) fn enderecos_de(&self, device_id: &str) -> Vec<String> {
+        self.pares_enderecos.get(device_id).cloned().unwrap_or_default()
+    }
+
+    /// Todos os endereços conhecidos da rede (mandatário primeiro), sem repetir.
+    pub(crate) fn todos_os_enderecos(&self) -> Vec<String> {
+        let mut v = self.enderecos.clone();
+        for lista in self.pares_enderecos.values() {
+            for e in lista {
+                if !v.contains(e) {
+                    v.push(e.clone());
+                }
+            }
+        }
+        v
+    }
+
+    /// Junta endereços descobertos (`companion_estado_rede`/`companion_hello_resp`) ao estado.
+    pub(crate) fn mesclar_pares(&mut self, pares: &[ParRedeFfi]) -> Result<(), ErroCompanionFfi> {
+        let (_, confianca) = self.validar_para(None)?;
+        let ativos: Vec<(String, [u8; 32])> = confianca
+            .pares_ativos()
+            .into_iter()
+            .map(|r| (r.device_id.clone(), r.device_pub))
+            .collect();
+        for par in pares {
+            let Some((id, chave)) = ativos.iter().find(|(id, _)| *id == par.device_id) else {
+                continue;
+            };
+            let mut limpos: Vec<String> = Vec::new();
+            for texto in &par.enderecos {
+                if let Ok(e) = Endereco::interpretar(texto) {
+                    let t = e.texto();
+                    if !limpos.contains(&t) && limpos.len() < 8 {
+                        limpos.push(t);
+                    }
+                }
+            }
+            if limpos.is_empty() {
+                continue;
+            }
+            if *chave == self.mandatario_pub {
+                for e in &limpos {
+                    if !self.enderecos.contains(e) && self.enderecos.len() < 32 {
+                        self.enderecos.push(e.clone());
+                    }
+                }
+            }
+            self.pares_enderecos.insert(id.clone(), limpos);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn para_ffi(&self, device_id: &str) -> Result<EstadoPareadoFfi, ErroCompanionFfi> {
+        let (identidade, confianca) = self.validar()?;
+        let mandatario = confianca
+            .mandatario()
+            .map_err(|_| ErroCompanionFfi::EstadoInvalido)?;
+        Ok(EstadoPareadoFfi {
+            estado_json: serde_json::to_string(self).map_err(|_| ErroCompanionFfi::FalhaLocal)?,
+            device_id: device_id.to_owned(),
+            mandatario_nome: mandatario.nome.clone(),
+            mandatario_device_id: mandatario.device_id.clone(),
+            vigencia_ate: identidade.atestado.expira_em,
+            enderecos: self.enderecos.clone(),
+            pares: self.pares_ffi()?,
+        })
+    }
+}
+
+pub(crate) fn atualizar_pares(
+    estado_json: &str,
+    pares: &[ParRedeFfi],
+) -> Result<EstadoPareadoFfi, ErroCompanionFfi> {
+    let mut estado = EstadoLocal::de_json(estado_json)?;
+    estado.mesclar_pares(pares)?;
+    let (_, confianca) = estado.validar_para(None)?;
+    let device_id = confianca
+        .estado
+        .dispositivos
+        .get(&estado.atestado.device_pub)
+        .map(|r| r.device_id.clone())
+        .ok_or(ErroCompanionFfi::EstadoInvalido)?;
+    estado.para_ffi(&device_id)
+}
+
+// ---------- ingresso direto por Nome/IP ----------
+
+/// Pedido direto entre as duas etapas (SAS mostrado, esperando o Aceitar no PC).
+pub(crate) struct IngressoEmEspera {
+    pendente: IngressoDiretoPendente,
+    id: IdentidadeLocal,
+    solicitacao: SolicitacaoDelegacao,
+    signing: SigningKey,
+    endereco: Endereco,
+}
+
+pub(crate) async fn iniciar_ingresso(
+    identidade_json: &str,
+    host_ou_ip: &str,
+    nome: &str,
+) -> Result<(DesafioIngressoFfi, IngressoEmEspera), ErroCompanionFfi> {
+    let id = IdentidadeLocal::de_json(identidade_json)?;
+    let endereco = Endereco::interpretar_host(host_ou_ip)?;
+    let signing = SigningKey::from_bytes(&id.ed25519);
+    let solicitacao = SolicitacaoDelegacao {
+        device_id: id.device_id.clone(),
+        device_pub: signing.verifying_key().to_bytes(),
+        x25519_pub: PublicKey::from(&StaticSecret::from(id.x25519)).to_bytes(),
+        nome: nome_valido(nome, &id.nome)?.to_owned(),
+        papel: PapelDispositivo::Companion,
+        os: "android".into(),
+        agentes_disponiveis: Vec::new(),
+    };
+    let alvos = endereco.resolver().await;
+    if alvos.is_empty() {
+        return Err(ErroCompanionFfi::ConexaoIndisponivel);
+    }
+    for addr in alvos {
+        match iniciar_ingresso_direto_cliente(addr, &solicitacao, &id.x25519, TIMEOUT_INGRESSO).await {
+            Ok(pendente) => {
+                let desafio = DesafioIngressoFfi {
+                    sessao_id: pendente.sessao_id.clone(),
+                    sas: pendente.sas.clone(),
+                    nome_servidor: pendente.nome_servidor.clone(),
+                    endereco_resolvido: addr.to_string(),
+                };
+                return Ok((
+                    desafio,
+                    IngressoEmEspera {
+                        pendente,
+                        id,
+                        solicitacao,
+                        signing,
+                        endereco,
+                    },
+                ));
+            }
+            Err(e) if motivo_de_erro(&e).is_some() => return Err(ErroCompanionFfi::IngressoRecusado),
+            // Falha de conexão/TLS: tenta o próximo endereço resolvido.
+            Err(ErroRede::Transporte(_) | ErroRede::Timeout(_)) => {}
+            Err(_) => return Err(ErroCompanionFfi::PareamentoRecusado),
+        }
+    }
+    Err(ErroCompanionFfi::ConexaoIndisponivel)
+}
+
+pub(crate) async fn concluir_ingresso(
+    espera: IngressoEmEspera,
+) -> Result<EstadoPareadoFfi, ErroCompanionFfi> {
+    let IngressoEmEspera {
+        pendente,
+        id,
+        solicitacao,
+        signing,
+        endereco,
+    } = espera;
+    let enderecos = [endereco];
+    let prazo = TTL_PEDIDO_PENDENTE + Duration::from_secs(10);
+    pendente
+        .aguardar_aprovacao(prazo, |boas_vindas| async {
+            preparar_estado(&id, &solicitacao, &signing, &enderecos, boas_vindas)
+        })
+        .await
+        .map_err(|e| match motivo_de_erro(&e) {
+            Some(_) => ErroCompanionFfi::IngressoRecusado,
+            None => match e {
+                ErroRede::Timeout(_) => ErroCompanionFfi::PrazoEsgotado,
+                _ => ErroCompanionFfi::PareamentoRecusado,
+            },
+        })
 }
 
 pub(crate) fn agora() -> i64 {

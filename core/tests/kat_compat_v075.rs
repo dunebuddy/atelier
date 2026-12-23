@@ -438,6 +438,7 @@ mod fio {
                 versao: 1,
                 capacidades: vec!["x".into()],
                 tema_ativo: None,
+                pares_rede: Vec::new(),
             },
             RPC_COMPANION_HELLO_RESP,
         );

@@ -211,7 +211,7 @@ pub fn rotas(estado: Arc<Estado>) -> Router<Arc<Estado>> {
         .route("/api/rede/tela/pilula_bounds", post(tela_pilula_bounds))
         .route("/api/rede/tela/abrir", post(tela_abrir))
         .route_layer(middleware::from_fn_with_state(estado, exigir_token_janela));
-    let tela_ws = Router::new().route("/api/rede/tela/ws/{sessao_id}", get(tela_ws));
+    let tela_ws = Router::new().route("/api/rede/tela/ws/{ponte_id}", get(tela_ws));
 
     leitura.merge(mutantes).merge(tela).merge(tela_ws)
 }
@@ -742,8 +742,12 @@ async fn tela_sessoes(State(estado): State<Arc<Estado>>) -> ResApi<Value> {
 
 #[derive(Deserialize, Default)]
 struct ReqDesconectarTela {
+    /// Sessão de hospedeiro (pílula).
     #[serde(default)]
     sessao_id: Option<String>,
+    /// Ponte de cliente local (visor), o `ponte_id` de `POST /api/rede/tela/abrir`.
+    #[serde(default)]
+    ponte_id: Option<String>,
 }
 
 async fn tela_desconectar(State(estado): State<Arc<Estado>>, body: Bytes) -> ResApi<Value> {
@@ -753,13 +757,15 @@ async fn tela_desconectar(State(estado): State<Arc<Estado>>, body: Bytes) -> Res
         serde_json::from_slice(&body).map_err(|e| ErroRede::FormatoInvalido(format!("corpo JSON inválido: {e}")))?
     };
     let portal = estado.rede.portal_tela();
-    let derrubadas = match req.sessao_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(id) => {
-            let mut n = usize::from(portal.derrubar(id, "desconectada_no_hospedeiro"));
-            n += usize::from(portal.cliente_fechar(id));
+    let limpo = |v: &Option<String>| v.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let derrubadas = match (limpo(&req.sessao_id), limpo(&req.ponte_id)) {
+        (None, Some(p)) => usize::from(portal.cliente_fechar(&p)),
+        (Some(id), p) => {
+            let mut n = usize::from(portal.derrubar(&id, "desconectada_no_hospedeiro"));
+            n += usize::from(portal.cliente_fechar(p.as_deref().unwrap_or(&id)));
             n
         }
-        None => portal.derrubar_todas("desconectada_no_hospedeiro"),
+        (None, None) => portal.derrubar_todas("desconectada_no_hospedeiro"),
     };
     Ok(Json(json!({ "ok": true, "derrubadas": derrubadas })))
 }
@@ -805,39 +811,34 @@ struct QueryWsTela {
 
 async fn tela_ws(
     State(estado): State<Arc<Estado>>,
-    Path(sessao_id): Path<String>,
+    Path(ponte_id): Path<String>,
     Query(q): Query<QueryWsTela>,
     ws: WebSocketUpgrade,
 ) -> Response {
     let portal = Arc::clone(estado.rede.portal_tela());
-    let canais = match portal.cliente_tomar_canal(&sessao_id, &q.token) {
+    // o `ponte_id` é o id LOCAL da ponte (nunca o `sessao_id` que o hospedeiro escolheu)
+    let canais = match portal.cliente_tomar_canal(&ponte_id, &q.token) {
         Ok(c) => c,
         Err(e) => return ErroApiRede(e).into_response(),
     };
     ws.max_message_size(super::tela::MAX_COLAR_TEXTO_BYTES * 2)
-        .on_upgrade(move |socket| ponte_ws_tela(socket, canais, portal, sessao_id))
+        .on_upgrade(move |socket| ponte_ws_tela(socket, canais, portal, ponte_id))
 }
 
-/// Ponte WebSocket local ↔ canal de tela: quadros binários para o Canvas (com `Ack` depois de entregues) e comandos
-/// JSON ([`ComandoWsTela`]) de volta.
+/// Ponte WebSocket local ↔ canal de tela: quadros binários (já validados) para o Canvas e comandos JSON
+/// ([`ComandoWsTela`]) de volta. O `Ack` de cada quadro vem do **visor**, depois de desenhar (`{"tipo":"ack"}`): é o
+/// backpressure de ponta a ponta (o hospedeiro nunca tem mais que 2 quadros em voo, nem o navegador na fila).
 async fn ponte_ws_tela(
     mut socket: WebSocket,
     (tx, mut rx): (tokio::sync::mpsc::Sender<QuadroTela>, tokio::sync::mpsc::Receiver<SaidaClienteTela>),
     portal: Arc<super::tela_servidor::ServidorTela>,
-    sessao_id: String,
+    ponte_id: String,
 ) {
     loop {
         tokio::select! {
             saida = rx.recv() => match saida {
-                Some(s @ SaidaClienteTela::Binario(_)) => {
-                    let g = s.geracao();
-                    let SaidaClienteTela::Binario(b) = s else { continue };
+                Some(SaidaClienteTela::Binario(b)) => {
                     if socket.send(Message::Binary(b.into())).await.is_err() {
-                        break;
-                    }
-                    if let Some(g) = g
-                        && tx.send(QuadroTela::Ack { geracao: g }).await.is_err()
-                    {
                         break;
                     }
                 }
@@ -869,7 +870,7 @@ async fn ponte_ws_tela(
             },
         }
     }
-    portal.cliente_fechar(&sessao_id);
+    portal.cliente_fechar(&ponte_id);
 }
 
 #[cfg(test)]

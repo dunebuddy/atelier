@@ -8,6 +8,10 @@
 //!
 //! As coordenadas valem para o processo com DPI awareness por monitor (o app Tauri/WebView2 já é); a tela segura
 //! (UAC/Ctrl+Alt+Del) não é capturada nem controlada a partir do user-space, por desenho.
+//!
+//! `ColarTexto` recusa caracteres de controle e confere o corte antes de cada caractere (um `SendInput` por
+//! caractere). [`sessao_bloqueada`]: `OpenInputDesktop` falha quando o desktop de entrada não é o do usuário
+//! (tela trancada, UAC, Ctrl+Alt+Del).
 
 use windows::Win32::Foundation::{LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -24,11 +28,28 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, MONITORINFOF_PRIMARY, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
+use windows::Win32::System::StationsAndDesktops::{CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_SWITCHDESKTOP, OpenInputDesktop};
 use windows::core::BOOL;
 
-use super::tela::{BOTAO_DIREITO, BOTAO_ESQUERDO, EventoEntradaTela, InfoMonitor};
+use std::sync::atomic::AtomicBool;
+
+use super::tela::{BOTAO_DIREITO, BOTAO_ESQUERDO, EventoEntradaTela, InfoMonitor, validar_dimensoes_tela};
 use super::tela_captura::{ErroBackendTela, ProvedorTela, QuadroRgba};
-use super::tela_entrada::{InjetorEntradaTela, normal_para_pixel};
+use super::tela_entrada::{InjetorEntradaTela, conferir_corte, normal_para_pixel, validar_texto_colar};
+
+/// `true` se o desktop de entrada não é o do usuário (estação trancada, UAC, Ctrl+Alt+Del): nada é capturado nem
+/// injetado e as sessões caem. Falha ao abrir = trancada (fail-closed).
+pub(crate) fn sessao_bloqueada() -> bool {
+    // SAFETY: `OpenInputDesktop` só devolve um handle, fechado logo em seguida por `CloseDesktop`.
+    match unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_SWITCHDESKTOP) } {
+        Ok(h) => {
+            // SAFETY: `h` veio de `OpenInputDesktop` e ainda não foi fechado.
+            let _ = unsafe { CloseDesktop(h) };
+            false
+        }
+        Err(_) => true,
+    }
+}
 
 pub(crate) fn provedor_nativo() -> Result<Box<dyn ProvedorTela>, ErroBackendTela> {
     let p = ProvedorGdi;
@@ -123,6 +144,10 @@ impl ProvedorTela for ProvedorGdi {
             .into_iter()
             .find(|m| m.id == monitor_id)
             .ok_or_else(|| ErroBackendTela::novo("monitor_inexistente", format!("monitor '{monitor_id}' não existe")))?;
+        // tetos do protocolo ANTES de criar bitmap/alocar o buffer BGRA
+        validar_dimensoes_tela(u32::from(m.largura), u32::from(m.altura)).map_err(|_| {
+            ErroBackendTela::novo("quadro_invalido", format!("tela {}x{} maior que o teto suportado", m.largura, m.altura))
+        })?;
         let (w, h) = (i32::from(m.largura), i32::from(m.altura));
         let falha = |o: &str| ErroBackendTela::novo("falha_captura", format!("GDI: {o}"));
         // SAFETY: chamadas GDI com handles verificados; `RecursosGdi` libera tudo no fim.
@@ -311,7 +336,8 @@ fn codigo_para_vk(codigo: &str) -> Option<(u16, bool)> {
 }
 
 impl InjetorEntradaTela for InjetorSendInput {
-    fn injetar(&mut self, m: &InfoMonitor, ev: &EventoEntradaTela) -> Result<(), ErroBackendTela> {
+    fn injetar(&mut self, m: &InfoMonitor, ev: &EventoEntradaTela, cancelado: &AtomicBool) -> Result<(), ErroBackendTela> {
+        conferir_corte(cancelado)?;
         let mover = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
         match ev {
             EventoEntradaTela::MouseMove { x_norm, y_norm } => {
@@ -355,21 +381,19 @@ impl InjetorEntradaTela for InjetorSendInput {
                 enviar(&[teclado(vk, 0, f)])
             }
             EventoEntradaTela::ColarTexto { texto } => {
-                let mut v = Vec::with_capacity(texto.len() * 2);
-                for c in texto.chars().filter(|c| *c != '\r') {
-                    if c == '\n' {
-                        v.push(teclado(0x0D, 0, KEYBD_EVENT_FLAGS(0)));
-                        v.push(teclado(0x0D, 0, KEYEVENTF_KEYUP));
-                        continue;
-                    }
+                // nunca Enter/controles: o texto inteiro é recusado antes de digitar qualquer coisa
+                validar_texto_colar(texto)?;
+                let mut v: Vec<INPUT> = Vec::with_capacity(4);
+                for c in texto.chars() {
+                    // corte cooperativo: antes de CADA caractere (um SendInput por caractere)
+                    conferir_corte(cancelado)?;
+                    v.clear();
                     let mut buf = [0u16; 2];
                     for u in c.encode_utf16(&mut buf).iter() {
                         v.push(teclado(0, *u, KEYEVENTF_UNICODE));
                         v.push(teclado(0, *u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
                     }
-                }
-                for lote in v.chunks(256) {
-                    enviar(lote)?;
+                    enviar(&v)?;
                 }
                 Ok(())
             }

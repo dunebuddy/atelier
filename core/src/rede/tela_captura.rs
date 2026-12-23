@@ -67,7 +67,7 @@ impl QuadroRgba {
         if self.largura == 0 || self.altura == 0 || esperado != Some(self.pixels.len()) {
             return Err(ErroBackendTela::novo("quadro_invalido", "buffer RGBA com tamanho incoerente"));
         }
-        if self.largura > u32::from(super::tela::MAX_LADO_TELA) || self.altura > u32::from(super::tela::MAX_LADO_TELA) {
+        if super::tela::validar_dimensoes_tela(self.largura, self.altura).is_err() {
             return Err(ErroBackendTela::novo("quadro_invalido", "tela maior que o teto suportado"));
         }
         Ok(())
@@ -96,6 +96,11 @@ pub trait ProvedorTela: Send {
 pub trait FabricaBackendTela: Send + Sync {
     fn provedor(&self) -> Result<Box<dyn ProvedorTela>, ErroBackendTela>;
     fn injetor(&self) -> Result<Box<dyn InjetorEntradaTela>, ErroBackendTela>;
+    /// `true` se a tela do hospedeiro está trancada (bloqueio do SO): as sessões caem. Chamada **bloqueante**
+    /// (subprocesso/API do SO, com prazo curto), sempre de `spawn_blocking`; sem como saber, `false`.
+    fn tela_bloqueada(&self) -> bool {
+        false
+    }
 }
 
 /// Fábrica do sistema: detecta o ambiente gráfico a cada sessão.
@@ -132,6 +137,21 @@ impl FabricaBackendTela for FabricaBackendNativo {
             Err(ErroBackendTela::indisponivel("Portal de Tela ainda não suportado neste sistema"))
         }
     }
+
+    fn tela_bloqueada(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            super::tela_linux::sessao_bloqueada()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            super::tela_windows::sessao_bloqueada()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            false
+        }
+    }
 }
 
 // ---------- backend simulado ----------
@@ -140,6 +160,7 @@ struct EstadoSimulado {
     monitores: Vec<(InfoMonitor, QuadroRgba)>,
     capturas: u64,
     indisponivel: bool,
+    bloqueada: bool,
 }
 
 /// Tela em memória, determinística, controlada pelo teste (compartilhada entre fábrica e teste).
@@ -169,7 +190,7 @@ impl TelaSimulada {
                 (info, QuadroRgba::novo(u32::from(*w), u32::from(*h), cor))
             })
             .collect();
-        Self { inner: Arc::new(Mutex::new(EstadoSimulado { monitores: lista, capturas: 0, indisponivel: false })) }
+        Self { inner: Arc::new(Mutex::new(EstadoSimulado { monitores: lista, capturas: 0, indisponivel: false, bloqueada: false })) }
     }
 
     fn com<R>(&self, f: impl FnOnce(&mut EstadoSimulado) -> R) -> R {
@@ -194,6 +215,11 @@ impl TelaSimulada {
     /// Simula um ambiente sem protocolo de captura.
     pub fn definir_indisponivel(&self, sim: bool) {
         self.com(|e| e.indisponivel = sim);
+    }
+
+    /// Simula a tela do hospedeiro trancada (bloqueio do SO).
+    pub fn definir_bloqueada(&self, sim: bool) {
+        self.com(|e| e.bloqueada = sim);
     }
 
     /// O quadro atual do monitor (para o teste conferir o que o cliente remontou).
@@ -252,6 +278,10 @@ impl FabricaBackendTela for FabricaSimulada {
 
     fn injetor(&self) -> Result<Box<dyn InjetorEntradaTela>, ErroBackendTela> {
         Ok(Box::new(self.entrada.clone()))
+    }
+
+    fn tela_bloqueada(&self) -> bool {
+        self.tela.com(|e| e.bloqueada)
     }
 }
 

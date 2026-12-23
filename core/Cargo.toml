@@ -27,6 +27,8 @@ rede = [
     "windows/Win32_Graphics_Gdi",
     "windows/Win32_UI_Input_KeyboardAndMouse",
     "windows/Win32_UI_WindowsAndMessaging",
+    # #150: `OpenInputDesktop` detecta a estação trancada (as sessões de tela caem)
+    "windows/Win32_System_StationsAndDesktops",
 ]
 
 [dependencies]

@@ -3142,6 +3142,9 @@ impl RedeGerente {
             .await
             .unwrap_or_default();
         self.revogar_delegacoes_sem_ack(pendentes_ack).await;
+        // #150: marca a pausa ANTES de parar os ouvintes (derruba sessões e pontes, inclusive as que estão abrindo,
+        // e nenhuma abre até retomar)
+        self.portal_tela.definir_rede_pausada(true);
         self.parar_ouvintes_e_conexoes().await;
         self.portal_tela.derrubar_todas("rede_pausada");
         self.invalidar_cache_seguranca_carga();
@@ -3167,6 +3170,7 @@ impl RedeGerente {
     /// no login): tenta subir os ouvintes e, em falha, registra `erro_runtime` para a UI.
     pub async fn retomar_rede(self: &Arc<Self>) -> ResRede<()> {
         self.invalidar_cache_chaveiro_e_estado();
+        self.portal_tela.definir_rede_pausada(false);
         let r = self.retomar_rede_interno().await;
         if let Err(e) = &r {
             let ativa = {
@@ -5906,7 +5910,7 @@ impl RedeGerente {
         // Derruba imediatamente conexões ativas do dispositivo revogado e de eventuais revogados em cascata.
         let mut pubs_derrubar = vec![alvo_reg.device_pub];
         pubs_derrubar.extend(revogados_em_cascata_pubs.iter().copied());
-        self.derrubar_conexoes_de(&pubs_derrubar);
+        self.derrubar_dispositivos_revogados(&pubs_derrubar);
 
         // Atualiza a identidade de transporte (nova K_rede + versões anteriores em carência!) nos listeners ativos.
         self.atualizar_identidade_runtime_e_descoberta(Some(nova_k_rede))
@@ -6092,6 +6096,9 @@ impl RedeGerente {
 
                     cat.reaplicar_log(eventos, agora_secs)?;
                     self.invalidar_cache_seguranca_carga();
+                    drop(cat);
+                    // #150: revogação que chegou pelo log derruba a tela daquele dispositivo na hora
+                    self.derrubar_telas_de_revogados();
                     self.emitir_tela(json!({
                         "acao": "rede",
                         "evento": "log_sincronizado",
@@ -6106,6 +6113,8 @@ impl RedeGerente {
                 if !eventos_reaplicar_locais.is_empty() {
                     cat.reaplicar_log(cadeia_vencedora, agora_secs)?;
                     self.invalidar_cache_seguranca_carga();
+                    drop(cat);
+                    self.derrubar_telas_de_revogados();
                     self.emitir_tela(json!({
                         "acao": "rede",
                         "evento": "log_sincronizado",
@@ -6126,7 +6135,7 @@ impl RedeGerente {
                     pubs_derrubar.push(*dev_pub);
                 }
                 self.invalidar_cache_seguranca_carga();
-                self.derrubar_conexoes_de(&pubs_derrubar);
+                self.derrubar_dispositivos_revogados(&pubs_derrubar);
 
                 let suspensos_hex: Vec<String> =
                     pubs_derrubar.iter().map(|p| hex_minusculo(p)).collect();
@@ -6217,7 +6226,7 @@ impl RedeGerente {
         self.invalidar_cache_seguranca_carga();
 
         if !revogar_dispositivos.is_empty() {
-            self.derrubar_conexoes_de(&revogar_dispositivos);
+            self.derrubar_dispositivos_revogados(&revogar_dispositivos);
         }
 
         self.emitir_tela(json!({
@@ -7141,6 +7150,25 @@ impl RedeGerente {
             let _ = fila.expirar_chunks_em_voo(Duration::ZERO);
         }
         self.hidratacao_notify.notify_waiters();
+    }
+
+    /// Revogação/suspensão: derruba as conexões **e** o Portal de Tela (sessões de hospedeiro e pontes de cliente)
+    /// desses dispositivos na hora, sem esperar a revalidação periódica da sessão.
+    fn derrubar_dispositivos_revogados(&self, pubs: &[[u8; 32]]) {
+        for pk in pubs {
+            self.portal_tela.desconectar_por_device(pk, "dispositivo_revogado");
+        }
+        self.derrubar_conexoes_de(pubs);
+    }
+
+    /// Reconfere no log quem tem sessão de tela agora e derruba os que deixaram de valer (revogação aplicada por
+    /// sincronização do log).
+    fn derrubar_telas_de_revogados(&self) {
+        for pk in self.portal_tela.dispositivos_envolvidos() {
+            if self.carregar_contexto_par_rpc_sync(&pk).is_err() {
+                self.portal_tela.desconectar_por_device(&pk, "dispositivo_revogado");
+            }
+        }
     }
 
     fn derrubar_conexoes_de(&self, pubs: &[[u8; 32]]) {
@@ -8776,7 +8804,7 @@ impl RedeGerente {
                             self.atualizar_identidade_runtime_e_descoberta(ef.nova_k_rede).await;
                         }
                         if !ef.res.dispositivos_derrubar.is_empty() {
-                            self.derrubar_conexoes_de(&ef.res.dispositivos_derrubar);
+                            self.derrubar_dispositivos_revogados(&ef.res.dispositivos_derrubar);
                             if ef.res.dispositivos_derrubar.contains(&par_pub) {
                                 return true;
                             }
@@ -18432,6 +18460,19 @@ pub struct EstadoPortalTelaUi {
     #[serde(flatten)]
     pub config: EstadoConfigTela,
     pub controle_remoto_bloqueado: bool,
+    /// Companions ativos da rede e a chave P-256 (biométrica) já fixada de cada um, para o Paulo conferir.
+    pub companions: Vec<CompanionTelaUi>,
+}
+
+/// Um Companion na configuração do Portal de Tela.
+#[derive(Clone, Debug, Serialize)]
+pub struct CompanionTelaUi {
+    pub device_id: String,
+    pub nome: String,
+    /// Fingerprint curto (SHA-256) da chave P-256 fixada; `None` = ainda sem chave: o Companion só pode `Somente ver`.
+    pub chave_p256_fingerprint: Option<String>,
+    /// Arquivo de chaves fixadas ilegível/corrompido (fail-closed: nenhuma elevação até resolver).
+    pub erro_chave: Option<String>,
 }
 
 impl AmbienteHospedeiroTela for RedeGerente {
@@ -18506,11 +18547,40 @@ impl RedeGerente {
         tokio::spawn(portal.atender_hospedeiro(amb, ident, peer, conn.into_inner()));
     }
 
-    /// Configuração do Portal de Tela (com aviso quando caiu fechado por selo inválido).
+    /// Configuração do Portal de Tela (com aviso quando caiu fechado por selo inválido) e o fingerprint da chave
+    /// P-256 fixada de cada Companion. **Bloqueante** (disco, chaveiro, catálogo).
     pub fn tela_config(&self) -> EstadoPortalTelaUi {
+        let companions = CatalogoDono::abrir(&self.caminho_catalogo())
+            .and_then(|c| c.reconstruir_estado_atual())
+            .map(|estado| {
+                let mut v: Vec<CompanionTelaUi> = estado
+                    .dispositivos
+                    .values()
+                    .filter(|r| {
+                        r.papel == PapelDispositivo::Companion
+                            && r.status == EstadoDispositivo::Ativo
+                            && !estado.revogados.contains(&r.device_pub)
+                    })
+                    .map(|r| {
+                        let (chave_p256_fingerprint, erro_chave) = match self.companion.chave_p256_pinada(&r.device_pub) {
+                            Ok(Some(k)) => match super::tela_seguranca::fingerprint_p256(&k) {
+                                Ok(f) => (Some(f), None),
+                                Err(e) => (None, Some(e)),
+                            },
+                            Ok(None) => (None, None),
+                            Err(e) => (None, Some(e.mensagem.to_string())),
+                        };
+                        CompanionTelaUi { device_id: r.device_id.clone(), nome: r.nome.clone(), chave_p256_fingerprint, erro_chave }
+                    })
+                    .collect();
+                v.sort_by(|a, b| a.nome.cmp(&b.nome).then_with(|| a.device_id.cmp(&b.device_id)));
+                v
+            })
+            .unwrap_or_default();
         EstadoPortalTelaUi {
             config: self.portal_tela.config(),
             controle_remoto_bloqueado: AmbienteHospedeiroTela::controle_remoto_bloqueado(self),
+            companions,
         }
     }
 
@@ -18571,19 +18641,36 @@ impl RedeGerente {
         if candidatos.is_empty() {
             return Err(ErroRede::Transporte("nenhum endereço conhecido para este dispositivo".into()));
         }
+        // a ponte é registrada (com id local) ANTES de discar: pausa e revogação a alcançam desde já
+        let (ponte_id, mut cancelar) = self.portal_tela.registrar_ponte(reg.device_pub)?;
         let mut ultimo = ErroRede::Transporte("não foi possível conectar".into());
         for addr in candidatos {
-            match self.conectar_par(addr, CanalTransporte::Tela).await {
+            let cancelada = cancelar.borrow().clone();
+            if let Some(m) = cancelada {
+                ultimo = ErroRede::Invalido(format!("ponte de tela cancelada ({m})"));
+                break;
+            }
+            let conexao = tokio::select! {
+                biased;
+                _ = cancelar.changed() => {
+                    let m = cancelar.borrow().clone().unwrap_or_else(|| "cancelada".into());
+                    ultimo = ErroRede::Invalido(format!("ponte de tela cancelada ({m})"));
+                    break;
+                }
+                c = self.conectar_par(addr, CanalTransporte::Tela) => c,
+            };
+            match conexao {
                 Ok(conn) if conn.par_pub == reg.device_pub => {
                     return self
                         .portal_tela
-                        .abrir_cliente(conn.into_inner(), abrir, reg.device_id.clone(), reg.nome.clone())
+                        .abrir_cliente(ponte_id, cancelar, conn.into_inner(), abrir, reg.device_id.clone(), reg.nome.clone())
                         .await;
                 }
                 Ok(_) => ultimo = ErroRede::NaoAutorizado("o endereço respondeu com outro dispositivo".into()),
                 Err(e) => ultimo = e,
             }
         }
+        self.portal_tela.descartar_ponte(&ponte_id);
         Err(ultimo)
     }
 }

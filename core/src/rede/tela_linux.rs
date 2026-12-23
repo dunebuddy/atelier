@@ -14,6 +14,9 @@
 //! Limitações conhecidas da 1A: escala/rotação do output não são compensadas na captura Wayland; o teclado
 //! virtual usa o layout de `XKB_DEFAULT_LAYOUT` (padrão `us`) para teclas físicas; texto acentuado deve ir por
 //! `ColarTexto`, que gera um keymap Unicode temporário.
+//!
+//! `ColarTexto` recusa caracteres de controle (`\n`, `\r`, `\0`...; ver [`validar_texto_colar`]) e confere o corte
+//! (`cancelado`) antes de cada caractere. [`sessao_bloqueada`] pergunta ao logind (`LockedHint`) se a tela trancou.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -21,11 +24,58 @@ use std::io::Write as _;
 use std::os::fd::AsFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
-use super::tela::{BOTAO_DIREITO, BOTAO_ESQUERDO, EventoEntradaTela, InfoMonitor};
+use super::tela::{BOTAO_DIREITO, BOTAO_ESQUERDO, EventoEntradaTela, InfoMonitor, validar_dimensoes_tela};
 use super::tela_captura::{ErroBackendTela, ProvedorTela, QuadroRgba};
-use super::tela_entrada::{InjetorEntradaTela, codigo_para_evdev, normal_para_pixel};
+use super::tela_entrada::{InjetorEntradaTela, codigo_para_evdev, conferir_corte, normal_para_pixel, validar_texto_colar};
+
+/// Confere as dimensões de uma captura contra os tetos do protocolo **antes** de alocar qualquer buffer.
+fn conferir_tamanho_captura(largura: u32, altura: u32) -> Result<(), ErroBackendTela> {
+    validar_dimensoes_tela(largura, altura)
+        .map_err(|_| ErroBackendTela::novo("quadro_invalido", format!("tela {largura}x{altura} maior que o teto suportado")))
+}
+
+/// Prazo da consulta ao logind.
+const PRAZO_LOGINCTL: Duration = Duration::from_millis(800);
+
+/// `true` se o logind diz que a sessão gráfica está trancada (`LockedHint=yes`). Consulta bloqueante, com prazo curto,
+/// via `loginctl` (D-Bus `org.freedesktop.login1`); sem `loginctl`, sem logind ou estourando o prazo: `false`.
+pub(crate) fn sessao_bloqueada() -> bool {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+    let sessao = std::env::var("XDG_SESSION_ID")
+        .ok()
+        .filter(|s| !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .unwrap_or_else(|| "auto".into());
+    let Ok(mut filho) = Command::new("loginctl")
+        .args(["show-session", &sessao, "-p", "LockedHint", "--value"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let fim = Instant::now() + PRAZO_LOGINCTL;
+    loop {
+        match filho.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < fim => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = filho.kill();
+                let _ = filho.wait();
+                return false;
+            }
+        }
+    }
+    let mut saida = String::new();
+    if let Some(mut s) = filho.stdout.take() {
+        let _ = s.by_ref().take(64).read_to_string(&mut saida);
+    }
+    saida.trim() == "yes"
+}
 
 fn wayland_presente() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
@@ -99,7 +149,6 @@ fn para_rgba(bytes: &[u8], largura: u32, altura: u32, stride: u32, bgr: bool, in
 /// Keysym XKB (nome) de um caractere para o keymap Unicode temporário.
 fn nome_keysym(c: char) -> String {
     match c {
-        '\n' => "Return".into(),
         '\t' => "Tab".into(),
         ' ' => "space".into(),
         _ => format!("U{:04X}", c as u32),
@@ -141,7 +190,7 @@ fn lotes_unicode(texto: &str, max_unicos: usize) -> Vec<(Vec<char>, Vec<usize>)>
     let mut lotes = Vec::new();
     let mut unicos: Vec<char> = Vec::new();
     let mut seq: Vec<usize> = Vec::new();
-    for c in texto.chars().filter(|c| *c != '\r') {
+    for c in texto.chars() {
         let idx = match unicos.iter().position(|u| *u == c) {
             Some(i) => i,
             None => {
@@ -420,6 +469,11 @@ mod wayland {
                     .find(|(f, ..)| suportado(*f).is_some())
                     .ok_or_else(|| ErroBackendTela::novo("falha_captura", "nenhum formato wl_shm suportado"))?;
                 let bgr = suportado(fmt).unwrap_or(true);
+                // tetos do protocolo ANTES de criar o arquivo/alocar (compositor não escolhe o tamanho do buffer)
+                conferir_tamanho_captura(w, h)?;
+                if u64::from(stride) < u64::from(w) * 4 || u64::from(stride) > u64::from(w) * 4 + 4096 {
+                    return Err(ErroBackendTela::novo("falha_captura", "stride wl_shm incoerente"));
+                }
                 let tamanho = u64::from(stride) * u64::from(h);
                 let tam_i32 = i32::try_from(tamanho).map_err(|_| ErroBackendTela::novo("falha_captura", "tela grande demais"))?;
                 let chave = (fmt as u32, w, h, stride);
@@ -533,25 +587,35 @@ mod wayland {
             Ok(p)
         }
 
-        fn digitar(&mut self, texto: &str) -> Result<(), ErroBackendTela> {
-            for (unicos, seq) in lotes_unicode(texto, 200) {
-                self.enviar_keymap(&keymap_unicode(&unicos))?;
-                for idx in seq {
-                    let kc = 1 + idx as u32; // xkb 9 + idx, evdev = xkb - 8
-                    let t = self.agora();
-                    self.teclado.key(t, kc, 1);
-                    self.teclado.key(t, kc, 0);
-                    self.base.conn.flush().map_err(erro_wl)?;
-                    std::thread::sleep(Duration::from_millis(2));
+        fn digitar(&mut self, texto: &str, cancelado: &AtomicBool) -> Result<(), ErroBackendTela> {
+            validar_texto_colar(texto)?;
+            let r = (|| {
+                for (unicos, seq) in lotes_unicode(texto, 200) {
+                    conferir_corte(cancelado)?;
+                    self.enviar_keymap(&keymap_unicode(&unicos))?;
+                    for idx in seq {
+                        // corte cooperativo: antes de CADA caractere
+                        conferir_corte(cancelado)?;
+                        let kc = 1 + idx as u32; // xkb 9 + idx, evdev = xkb - 8
+                        let t = self.agora();
+                        self.teclado.key(t, kc, 1);
+                        self.teclado.key(t, kc, 0);
+                        self.base.conn.flush().map_err(erro_wl)?;
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    self.base.fila.roundtrip(&mut self.base.estado).map_err(erro_wl)?;
                 }
-                self.base.fila.roundtrip(&mut self.base.estado).map_err(erro_wl)?;
-            }
-            self.enviar_keymap(&keymap_base())
+                Ok(())
+            })();
+            // o keymap de teclas físicas volta mesmo depois do corte
+            let base = self.enviar_keymap(&keymap_base());
+            r.and(base)
         }
     }
 
     impl InjetorEntradaTela for InjetorWayland {
-        fn injetar(&mut self, monitor: &InfoMonitor, ev: &EventoEntradaTela) -> Result<(), ErroBackendTela> {
+        fn injetar(&mut self, monitor: &InfoMonitor, ev: &EventoEntradaTela, cancelado: &AtomicBool) -> Result<(), ErroBackendTela> {
+            conferir_corte(cancelado)?;
             match ev {
                 EventoEntradaTela::MouseMove { x_norm, y_norm } => {
                     let p = self.mover(monitor, *x_norm, *y_norm)?;
@@ -598,7 +662,7 @@ mod wayland {
                     self.teclado.modifiers(m, 0, 0, 0);
                     self.teclado.key(self.agora(), kc, u32::from(*pressionado));
                 }
-                EventoEntradaTela::ColarTexto { texto } => self.digitar(texto)?,
+                EventoEntradaTela::ColarTexto { texto } => self.digitar(texto, cancelado)?,
             }
             self.base.conn.flush().map_err(erro_wl)?;
             Ok(())
@@ -722,6 +786,7 @@ mod x11 {
                 .into_iter()
                 .find(|m| m.id == monitor_id)
                 .ok_or_else(|| ErroBackendTela::novo("monitor_inexistente", format!("monitor '{monitor_id}' não existe")))?;
+            conferir_tamanho_captura(u32::from(m.largura), u32::from(m.altura))?;
             let x = i16::try_from(m.x).map_err(erro_x)?;
             let y = i16::try_from(m.y).map_err(erro_x)?;
             let r = self
@@ -794,31 +859,38 @@ mod x11 {
             Err(ErroBackendTela::novo("falha_entrada", "nenhum keycode livre para digitar texto"))
         }
 
-        fn digitar(&mut self, texto: &str) -> Result<(), ErroBackendTela> {
+        fn digitar(&mut self, texto: &str, cancelado: &AtomicBool) -> Result<(), ErroBackendTela> {
+            validar_texto_colar(texto)?;
             let (kc, por) = self.keycode_livre()?;
-            for c in texto.chars().filter(|c| *c != '\r') {
-                let ks: u32 = match c {
-                    '\n' => 0xff0d,
-                    '\t' => 0xff09,
-                    c if (0x20..=0x7e).contains(&(c as u32)) || (0xa0..=0xff).contains(&(c as u32)) => c as u32,
-                    c => 0x0100_0000 | c as u32,
-                };
-                let syms = vec![ks; por as usize];
-                self.base.conn.change_keyboard_mapping(1, kc, por, &syms).map_err(erro_x)?;
-                self.base.conn.sync().map_err(erro_x)?;
-                std::thread::sleep(Duration::from_millis(5));
-                self.falso(xproto::KEY_PRESS_EVENT, kc, 0, 0)?;
-                self.falso(xproto::KEY_RELEASE_EVENT, kc, 0, 0)?;
-                self.base.conn.sync().map_err(erro_x)?;
-            }
+            let r = (|| {
+                for c in texto.chars() {
+                    // corte cooperativo: antes de CADA caractere (e de novo depois da espera do remapeamento)
+                    conferir_corte(cancelado)?;
+                    let ks: u32 = match c {
+                        '\t' => 0xff09,
+                        c if (0x20..=0x7e).contains(&(c as u32)) || (0xa0..=0xff).contains(&(c as u32)) => c as u32,
+                        c => 0x0100_0000 | c as u32,
+                    };
+                    let syms = vec![ks; por as usize];
+                    self.base.conn.change_keyboard_mapping(1, kc, por, &syms).map_err(erro_x)?;
+                    self.base.conn.sync().map_err(erro_x)?;
+                    std::thread::sleep(Duration::from_millis(4));
+                    conferir_corte(cancelado)?;
+                    self.falso(xproto::KEY_PRESS_EVENT, kc, 0, 0)?;
+                    self.falso(xproto::KEY_RELEASE_EVENT, kc, 0, 0)?;
+                    self.base.conn.sync().map_err(erro_x)?;
+                }
+                Ok(())
+            })();
             let vazio = vec![0u32; por as usize];
-            self.base.conn.change_keyboard_mapping(1, kc, por, &vazio).map_err(erro_x)?;
-            Ok(())
+            let limpo = self.base.conn.change_keyboard_mapping(1, kc, por, &vazio).map(|_| ()).map_err(erro_x);
+            r.and(limpo)
         }
     }
 
     impl InjetorEntradaTela for InjetorX11 {
-        fn injetar(&mut self, m: &InfoMonitor, ev: &EventoEntradaTela) -> Result<(), ErroBackendTela> {
+        fn injetar(&mut self, m: &InfoMonitor, ev: &EventoEntradaTela, cancelado: &AtomicBool) -> Result<(), ErroBackendTela> {
+            conferir_corte(cancelado)?;
             match ev {
                 EventoEntradaTela::MouseMove { x_norm, y_norm } => self.mover(m, *x_norm, *y_norm)?,
                 EventoEntradaTela::MouseBotao { botao, pressionado, x_norm, y_norm } => {
@@ -856,7 +928,7 @@ mod x11 {
                     let tipo = if *pressionado { xproto::KEY_PRESS_EVENT } else { xproto::KEY_RELEASE_EVENT };
                     self.falso(tipo, (kc + 8).min(255) as u8, 0, 0)?;
                 }
-                EventoEntradaTela::ColarTexto { texto } => self.digitar(texto)?,
+                EventoEntradaTela::ColarTexto { texto } => self.digitar(texto, cancelado)?,
             }
             self.base.conn.flush().map_err(erro_x)?;
             Ok(())
@@ -885,16 +957,32 @@ mod testes {
 
     #[test]
     fn keymap_unicode_e_lotes() {
-        let k = keymap_unicode(&['ç', '\n', 'a']);
+        let k = keymap_unicode(&['ç', '\t', 'a']);
         assert!(k.contains("<I9> = 9;"));
         assert!(k.contains("key <I9> { [ U00E7 ] };"));
-        assert!(k.contains("key <I10> { [ Return ] };"));
-        let l = lotes_unicode("abca\r\n", 2);
+        assert!(k.contains("key <I10> { [ Tab ] };"));
+        assert!(!k.contains("Return"), "Enter nunca entra no keymap do colar");
+        let l = lotes_unicode("abca\t", 2);
         assert_eq!(l.len(), 3);
         assert_eq!(l[0], (vec!['a', 'b'], vec![0, 1]));
         assert_eq!(l[1], (vec!['c', 'a'], vec![0, 1]));
-        assert_eq!(l[2], (vec!['\n'], vec![0]));
+        assert_eq!(l[2], (vec!['\t'], vec![0]));
         assert!(keymap_base().contains("evdev"));
+    }
+
+    #[test]
+    fn captura_acima_do_teto_e_recusada_antes_de_alocar() {
+        assert!(conferir_tamanho_captura(1920, 1080).is_ok());
+        assert_eq!(conferir_tamanho_captura(16_000, 16_000).unwrap_err().codigo, "quadro_invalido");
+        assert!(conferir_tamanho_captura(8192, 8192).is_err());
+    }
+
+    #[test]
+    fn consulta_de_bloqueio_nao_entra_em_panico() {
+        // com ou sem logind nesta máquina: devolve um bool dentro do prazo
+        let t0 = Instant::now();
+        let _ = sessao_bloqueada();
+        assert!(t0.elapsed() < PRAZO_LOGINCTL + Duration::from_millis(500));
     }
 
     #[test]

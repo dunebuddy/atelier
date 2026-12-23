@@ -383,3 +383,49 @@
   border-color: var(--acento);
   background: var(--bg-elev);
 }
+
+/* ---------- Fingerprint P-256 dos Companions em ConfigTelaRemota ---------- */
+
+.pt-companion-linha {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pt-chave-selo {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--borda);
+  color: var(--texto-2);
+  background: var(--bg-fundo);
+}
+
+.pt-chave-selo code {
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.03em;
+  color: var(--texto);
+}
+
+.pt-chave-selo.ok {
+  border-color: var(--b-green, var(--borda-forte));
+  background: var(--c-green, var(--bg-fundo));
+  color: var(--t-green, var(--texto-2));
+}
+
+.pt-chave-selo.aviso {
+  border-color: var(--b-yellow, var(--borda-forte));
+  background: var(--c-yellow, var(--bg-fundo));
+  color: var(--t-yellow, var(--texto-2));
+}
+
+.pt-chave-selo.erro {
+  border-color: var(--b-red, var(--borda-forte));
+  background: var(--c-red, var(--bg-fundo));
+  color: var(--t-red, var(--texto-2));
+}

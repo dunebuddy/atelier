@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, Monitor, RefreshCw, ShieldAlert, Smartphone } from "lucide-react";
+import { AlertTriangle, KeyRound, Monitor, RefreshCw, ShieldAlert, Smartphone } from "lucide-react";
 import {
   api,
+  type CompanionTelaUi,
   type ConfigTelaRemota as ConfigTelaRemotaPayload,
   type DispositivoRedeUi,
   type EstadoPortalTelaUi,
@@ -9,6 +10,7 @@ import {
 } from "../api";
 import { avisar, falhou } from "../ui";
 import { Interruptor } from "./Automacao";
+import "./portalTela.css";
 
 export interface ConfigTelaRemotaProps {
   dispositivos: DispositivoRedeUi[];
@@ -84,7 +86,28 @@ export function ConfigTelaRemota({ dispositivos, controleRemotoBloqueado }: Conf
     }
   };
 
-  const companionsAtivos = dispositivos.filter((d) => d.papel === "companion" && d.status === "ativo");
+  const companionsBackend = estado?.companions;
+  const companionPorId = new Map<string, CompanionTelaUi>(
+    (companionsBackend ?? []).map((c) => [c.device_id, c]),
+  );
+  const companionsAtivos: CompanionTelaUi[] =
+    companionsBackend && companionsBackend.length > 0
+      ? companionsBackend
+      : dispositivos
+          .filter((d) => d.papel === "companion" && d.status === "ativo")
+          .map((d) => {
+            const info = companionPorId.get(d.device_id);
+            return {
+              device_id: d.device_id,
+              nome: d.nome,
+              chave_p256_fingerprint: info?.chave_p256_fingerprint ?? null,
+              erro_chave: info?.erro_chave ?? null,
+            };
+          });
+  const temCompanionSemChave =
+    companionsBackend !== undefined &&
+    companionsAtivos.some((c) => !c.chave_p256_fingerprint && !c.erro_chave);
+  const temCompanionErroChave = companionsAtivos.some((c) => Boolean(c.erro_chave));
 
   const habilitada = estado?.habilitada ?? false;
   const permitirControle = estado?.permitir_controle ?? false;
@@ -233,24 +256,50 @@ export function ConfigTelaRemota({ dispositivos, controleRemotoBloqueado }: Conf
             </div>
 
             {companionsAtivos.length > 0 ? (
-              <div className="rede-workspaces-lista">
+              <div className="rede-workspaces-lista" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
                 {companionsAtivos.map((c) => {
                   const marcado = companionsPermitidos.includes(c.device_id);
+                  const semChave = companionsBackend !== undefined && !c.chave_p256_fingerprint && !c.erro_chave;
                   return (
-                    <label
-                      key={c.device_id}
-                      className={`rede-workspace-chip${marcado ? " marcada" : ""}`}
-                      style={!habilitada ? { opacity: 0.6 } : undefined}
-                      title={c.device_id}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={marcado}
-                        disabled={!habilitada || salvando}
-                        onChange={(e) => alternarCompanion(c.device_id, e.target.checked)}
-                      />
-                      {c.nome}
-                    </label>
+                    <div key={c.device_id} className="pt-companion-linha">
+                      <label
+                        className={`rede-workspace-chip${marcado ? " marcada" : ""}`}
+                        style={!habilitada ? { opacity: 0.6 } : undefined}
+                        title={c.device_id}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={marcado}
+                          disabled={!habilitada || salvando}
+                          onChange={(e) => alternarCompanion(c.device_id, e.target.checked)}
+                        />
+                        {c.nome}
+                      </label>
+
+                      {c.erro_chave ? (
+                        <span
+                          className="pt-chave-selo erro"
+                          title={`Erro ao ler chave P-256 fixada: ${c.erro_chave}`}
+                        >
+                          <AlertTriangle size={12} /> Erro na chave P-256 · somente ver
+                        </span>
+                      ) : c.chave_p256_fingerprint ? (
+                        <span
+                          className="pt-chave-selo ok"
+                          title="Fingerprint curto (SHA-256) da chave biométrica P-256 fixada neste PC"
+                        >
+                          <KeyRound size={12} />
+                          <code>{c.chave_p256_fingerprint}</code>
+                        </span>
+                      ) : semChave ? (
+                        <span
+                          className="pt-chave-selo aviso"
+                          title="Este Companion ainda não tem chave P-256 fixada neste PC e só poderá usar Somente ver"
+                        >
+                          <AlertTriangle size={12} /> Sem chave P-256 fixada · somente ver
+                        </span>
+                      ) : null}
+                    </div>
                   );
                 })}
               </div>
@@ -258,6 +307,30 @@ export function ConfigTelaRemota({ dispositivos, controleRemotoBloqueado }: Conf
               <p className="dica" style={{ margin: 0 }}>
                 Nenhum Companion pareado neste Warp.
               </p>
+            )}
+
+            {temCompanionErroChave && (
+              <div className="rede-alerta erro" role="alert">
+                <ShieldAlert size={15} />
+                <div className="rede-alerta-corpo">
+                  <p>
+                    Não foi possível validar a chave P-256 fixada de um ou mais Companions. Por segurança, eles ficam
+                    restritos a <strong>Somente ver</strong> até o arquivo de chaves ser corrigido.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {temCompanionSemChave && (
+              <div className="rede-alerta aviso" role="status">
+                <AlertTriangle size={15} />
+                <div className="rede-alerta-corpo">
+                  <p>
+                    Companions sem chave P-256 fixada neste PC ficam restritos a <strong>Somente ver</strong> — a
+                    elevação para <strong>Controlar</strong> só é liberada após o celular fixar a chave biométrica.
+                  </p>
+                </div>
+              </div>
             )}
 
             <p className="dica" style={{ margin: 0 }}>

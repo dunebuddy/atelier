@@ -59,8 +59,112 @@ pub const MAX_ASSINATURA_DER: usize = 80;
 /// Teto da chave pública P-256 opcional (SPKI DER de 91 bytes ou ponto cru de 65).
 pub const MAX_CHAVE_PUB_P256: usize = 128;
 
-/// Largura/altura máxima aceita (lado) de uma tela capturada.
-pub const MAX_LADO_TELA: u16 = 16_384;
+/// Largura máxima aceita de uma tela capturada/transmitida (anti-OOM no hospedeiro e no visor).
+pub const MAX_LARGURA_TELA: u16 = 8192;
+
+/// Altura máxima aceita de uma tela capturada/transmitida.
+pub const MAX_ALTURA_TELA: u16 = 8192;
+
+/// Teto de pixels de um quadro (`largura * altura`): 8K "full" (8192 × 4320).
+pub const MAX_PIXELS_TELA: u64 = 8192 * 4320;
+
+/// Teto de tiles num quadro: a grade inteira da maior tela aceita.
+pub const MAX_TILES_POR_QUADRO: usize =
+    ((MAX_LARGURA_TELA as usize).div_ceil(TAMANHO_TILE as usize)) * ((MAX_ALTURA_TELA as usize).div_ceil(TAMANHO_TILE as usize));
+
+/// Teto de um frame no sentido cliente → hospedeiro: o maior é `ColarTexto` (32 KiB + cabeçalho). Quadros de tela
+/// nunca vão nesse sentido, então o hospedeiro nunca aceita frame de 4 MiB do cliente.
+pub const MAX_QUADRO_CLIENTE_BYTES: usize = MAX_COLAR_TEXTO_BYTES + 1024;
+
+/// Sentido de uma mensagem do canal de tela (cada lado só aceita as tags do sentido oposto).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirecaoTela {
+    /// Cliente (visor) → hospedeiro: `Abrir`, `Ack`, `TrocarMonitor`, `ElevarControle`, `RebaixarVer`, `Entrada`,
+    /// `Encerrar`.
+    ClienteParaHospedeiro,
+    /// Hospedeiro → cliente: `Aberta`, `Quadro`, `Estado`, `Encerrar`, `Erro`.
+    HospedeiroParaCliente,
+}
+
+impl DirecaoTela {
+    /// Teto do frame neste sentido.
+    pub fn teto_bytes(&self) -> usize {
+        match self {
+            DirecaoTela::ClienteParaHospedeiro => MAX_QUADRO_CLIENTE_BYTES,
+            DirecaoTela::HospedeiroParaCliente => MAX_QUADRO_TELA_BYTES,
+        }
+    }
+
+    fn aceita_tag(&self, tag: u8) -> bool {
+        match self {
+            DirecaoTela::ClienteParaHospedeiro => matches!(
+                tag,
+                TAG_ABRIR | TAG_ACK | TAG_TROCAR_MONITOR | TAG_ELEVAR_CONTROLE | TAG_REBAIXAR_VER | TAG_ENTRADA | TAG_ENCERRAR
+            ),
+            DirecaoTela::HospedeiroParaCliente => {
+                matches!(tag, TAG_ABERTA | TAG_QUADRO | TAG_ESTADO | TAG_ENCERRAR | TAG_ERRO)
+            }
+        }
+    }
+}
+
+/// Confere as dimensões de uma tela/quadro contra os tetos ([`MAX_LARGURA_TELA`], [`MAX_ALTURA_TELA`],
+/// [`MAX_PIXELS_TELA`]). Zero é inválido.
+pub fn validar_dimensoes_tela(largura: u32, altura: u32) -> ResRede<()> {
+    if largura == 0
+        || altura == 0
+        || largura > u32::from(MAX_LARGURA_TELA)
+        || altura > u32::from(MAX_ALTURA_TELA)
+        || u64::from(largura) * u64::from(altura) > MAX_PIXELS_TELA
+    {
+        return Err(invalido(format!(
+            "dimensões de tela {largura}x{altura} fora dos tetos ({MAX_LARGURA_TELA}x{MAX_ALTURA_TELA}, {MAX_PIXELS_TELA} pixels)"
+        )));
+    }
+    Ok(())
+}
+
+/// Quantos tiles tem a grade de um quadro `largura × altura`.
+pub fn tiles_na_grade(largura: u16, altura: u16) -> usize {
+    (largura as usize).div_ceil(TAMANHO_TILE as usize) * (altura as usize).div_ceil(TAMANHO_TILE as usize)
+}
+
+/// Dimensões intrínsecas `(largura, altura)` de um WebP (`RIFF....WEBP` + `VP8L` ou `VP8X`), conferindo o tamanho
+/// do contêiner RIFF. `None` = não é um WebP aceito (inclusive `VP8 ` com perdas, que o hospedeiro nunca gera).
+pub fn dimensoes_webp(dados: &[u8]) -> Option<(u32, u32)> {
+    if dados.len() < 25 || &dados[0..4] != b"RIFF" || &dados[8..12] != b"WEBP" {
+        return None;
+    }
+    let riff = u32::from_le_bytes([dados[4], dados[5], dados[6], dados[7]]) as usize;
+    if riff.checked_add(8) != Some(dados.len()) {
+        return None;
+    }
+    let chunk = u32::from_le_bytes([dados[16], dados[17], dados[18], dados[19]]) as usize;
+    if chunk.checked_add(20).is_none_or(|fim| fim > dados.len()) {
+        return None;
+    }
+    match &dados[12..16] {
+        b"VP8L" => {
+            if dados[20] != 0x2f {
+                return None;
+            }
+            let bits = u32::from_le_bytes([dados[21], dados[22], dados[23], dados[24]]);
+            let w = (bits & 0x3fff) + 1;
+            let h = ((bits >> 14) & 0x3fff) + 1;
+            // versão (3 bits do topo) tem de ser 0
+            if bits >> 29 != 0 {
+                return None;
+            }
+            Some((w, h))
+        }
+        b"VP8X" if dados.len() >= 30 => {
+            let w = u32::from_le_bytes([dados[24], dados[25], dados[26], 0]) + 1;
+            let h = u32::from_le_bytes([dados[27], dados[28], dados[29], 0]) + 1;
+            Some((w, h))
+        }
+        _ => None,
+    }
+}
 
 const TAG_ABRIR: u8 = 0x01;
 const TAG_ABERTA: u8 = 0x02;
@@ -382,9 +486,14 @@ impl<'a> Leitor<'a> {
 }
 
 fn validar_tiles(largura: u16, altura: u16, tiles: &[TileWebp]) -> ResRede<()> {
-    if largura == 0 || altura == 0 || largura > MAX_LADO_TELA || altura > MAX_LADO_TELA {
-        return Err(invalido("dimensões do quadro de tela inválidas"));
+    validar_dimensoes_tela(u32::from(largura), u32::from(altura))
+        .map_err(|_| invalido("dimensões do quadro de tela inválidas"))?;
+    let grade = tiles_na_grade(largura, altura);
+    if tiles.len() > grade || tiles.len() > MAX_TILES_POR_QUADRO {
+        return Err(invalido("tiles demais para a grade do quadro"));
     }
+    let colunas = (largura as usize).div_ceil(TAMANHO_TILE as usize);
+    let mut vistos = vec![false; grade];
     for t in tiles {
         if t.w == 0 || t.h == 0 || t.w > TAMANHO_TILE || t.h > TAMANHO_TILE {
             return Err(invalido("tile com dimensões inválidas"));
@@ -394,8 +503,25 @@ fn validar_tiles(largura: u16, altura: u16, tiles: &[TileWebp]) -> ResRede<()> {
         {
             return Err(invalido("tile fora dos limites do quadro"));
         }
+        // a grade é fixa: tile alinhado a 128 e com o tamanho exato da célula (os de borda menores)
+        if t.x % TAMANHO_TILE != 0
+            || t.y % TAMANHO_TILE != 0
+            || t.w != TAMANHO_TILE.min(largura - t.x)
+            || t.h != TAMANHO_TILE.min(altura - t.y)
+        {
+            return Err(invalido("tile fora da grade de 128 px"));
+        }
+        let idx = (t.y / TAMANHO_TILE) as usize * colunas + (t.x / TAMANHO_TILE) as usize;
+        if std::mem::replace(&mut vistos[idx], true) {
+            return Err(invalido("tile duplicado/sobreposto no quadro"));
+        }
         if t.dados.is_empty() {
             return Err(invalido("tile sem dados"));
+        }
+        match dimensoes_webp(&t.dados) {
+            Some((w, h)) if w <= u32::from(t.w) && h <= u32::from(t.h) => {}
+            Some(_) => return Err(invalido("WebP do tile maior que o tile")),
+            None => return Err(invalido("tile não é um WebP válido (RIFF/WEBP VP8L/VP8X)")),
         }
     }
     Ok(())
@@ -514,6 +640,7 @@ impl QuadroTela {
                 if monitores.len() > MAX_MONITORES {
                     return Err(invalido("monitores demais"));
                 }
+                validar_dimensoes_tela(u32::from(*largura), u32::from(*altura))?;
                 b.push(TAG_ABERTA);
                 escrever_texto(&mut b, sessao_id, MAX_TEXTO_CURTO, "sessao_id")?;
                 b.extend_from_slice(&(monitores.len() as u16).to_be_bytes());
@@ -608,6 +735,21 @@ impl QuadroTela {
         Ok(b)
     }
 
+    /// Decodifica conferindo **antes de alocar** que a tag pertence ao sentido esperado e que o frame cabe no teto
+    /// daquele sentido (o hospedeiro nunca aceita `Quadro`/`Aberta` do cliente nem frame de 4 MiB).
+    pub fn decodificar_na_direcao(bytes: &[u8], direcao: DirecaoTela) -> ResRede<Self> {
+        if bytes.len() > direcao.teto_bytes() {
+            return Err(invalido("quadro de tela acima do teto deste sentido"));
+        }
+        let Some(&tag) = bytes.first() else {
+            return Err(invalido("quadro de tela vazio"));
+        };
+        if !direcao.aceita_tag(tag) {
+            return Err(invalido(format!("tag 0x{tag:02x} não é aceita no sentido {direcao:?}")));
+        }
+        Self::decodificar(bytes)
+    }
+
     /// Decodifica e valida estritamente (tamanho, faixas, UTF-8, bytes sobrando).
     pub fn decodificar(bytes: &[u8]) -> ResRede<Self> {
         if bytes.len() > MAX_QUADRO_TELA_BYTES {
@@ -642,23 +784,26 @@ impl QuadroTela {
                         primario: l.bool()?,
                     });
                 }
-                QuadroTela::Aberta {
-                    sessao_id,
-                    monitores,
-                    monitor_ativo: l.texto(MAX_TEXTO_CURTO, "monitor_ativo")?,
-                    largura: l.u16()?,
-                    altura: l.u16()?,
-                    modo: ModoTela::de_byte(l.u8()?)?,
-                }
+                let monitor_ativo = l.texto(MAX_TEXTO_CURTO, "monitor_ativo")?;
+                let largura = l.u16()?;
+                let altura = l.u16()?;
+                validar_dimensoes_tela(u32::from(largura), u32::from(altura))?;
+                QuadroTela::Aberta { sessao_id, monitores, monitor_ativo, largura, altura, modo: ModoTela::de_byte(l.u8()?)? }
             }
             TAG_QUADRO => {
                 let geracao = l.u64()?;
                 let largura = l.u16()?;
                 let altura = l.u16()?;
                 let completo = l.bool()?;
+                // dimensões e grade conferidas ANTES de alocar qualquer tile
+                validar_dimensoes_tela(u32::from(largura), u32::from(altura))
+                    .map_err(|_| invalido("dimensões do quadro de tela inválidas"))?;
                 let n = l.u32()? as usize;
-                // cada tile ocupa ao menos 12 bytes de cabeçalho + 1 de dados: limita a alocação ao que cabe
-                if n > (bytes.len().saturating_sub(l.pos)) / 13 {
+                if n > tiles_na_grade(largura, altura) || n > MAX_TILES_POR_QUADRO {
+                    return Err(invalido("tiles demais para a grade do quadro"));
+                }
+                // cada tile ocupa ao menos 12 bytes de cabeçalho + 25 de WebP: limita a alocação ao que cabe
+                if n > (bytes.len().saturating_sub(l.pos)) / 37 {
                     return Err(invalido("contagem de tiles incoerente com o tamanho do quadro"));
                 }
                 let mut tiles = Vec::with_capacity(n);
@@ -668,6 +813,9 @@ impl QuadroTela {
                     let w = l.u16()?;
                     let h = l.u16()?;
                     let len = l.u32()? as usize;
+                    if len > MAX_QUADRO_TELA_BYTES {
+                        return Err(invalido("tile grande demais"));
+                    }
                     let dados = l.pegar(len)?.to_vec();
                     tiles.push(TileWebp { x, y, w, h, dados });
                 }
@@ -722,6 +870,13 @@ pub async fn ler_quadro_tela<R: AsyncRead + Unpin>(r: &mut R) -> ResRede<QuadroT
     QuadroTela::decodificar(&bytes)
 }
 
+/// Lê o próximo [`QuadroTela`] de um sentido: o teto do frame ([`DirecaoTela::teto_bytes`]) é conferido no prefixo
+/// de tamanho, antes de alocar, e a tag tem de ser do sentido.
+pub async fn ler_quadro_tela_na_direcao<R: AsyncRead + Unpin>(r: &mut R, direcao: DirecaoTela) -> ResRede<QuadroTela> {
+    let bytes = ler_frame(r, direcao.teto_bytes()).await?;
+    QuadroTela::decodificar_na_direcao(&bytes, direcao)
+}
+
 fn escrever_texto_assinado(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(&(s.len() as u32).to_be_bytes());
     buf.extend_from_slice(s.as_bytes());
@@ -770,6 +925,24 @@ pub fn validar_janela_elevacao(expira_em: i64, agora_unix: i64) -> Result<(), &'
 mod testes {
     use super::*;
 
+    /// Cabeçalho mínimo de um WebP sem perdas `w × h` (o protocolo só confere o contêiner e as dimensões).
+    fn webp_minimo(w: u32, h: u32) -> Vec<u8> {
+        let mut corpo = vec![0x2f];
+        let bits = (w - 1) | ((h - 1) << 14);
+        corpo.extend_from_slice(&bits.to_le_bytes());
+        corpo.extend_from_slice(&[0, 0, 0]);
+        let mut b = b"RIFF".to_vec();
+        b.extend_from_slice(&((4 + 8 + corpo.len()) as u32).to_le_bytes());
+        b.extend_from_slice(b"WEBPVP8L");
+        b.extend_from_slice(&(corpo.len() as u32).to_le_bytes());
+        b.extend_from_slice(&corpo);
+        b
+    }
+
+    fn tile(x: u16, y: u16, w: u16, h: u16) -> TileWebp {
+        TileWebp { x, y, w, h, dados: webp_minimo(u32::from(w), u32::from(h)) }
+    }
+
     fn ida_e_volta(q: QuadroTela) {
         let b = q.codificar().unwrap();
         assert_eq!(QuadroTela::decodificar(&b).unwrap(), q, "ida e volta de {}", q.nome());
@@ -800,7 +973,7 @@ mod testes {
             largura: 300,
             altura: 200,
             completo: false,
-            tiles: vec![TileWebp { x: 256, y: 128, w: 44, h: 72, dados: vec![1, 2, 3] }],
+            tiles: vec![tile(256, 128, 44, 72), tile(0, 0, 128, 128)],
         });
         ida_e_volta(QuadroTela::Quadro { geracao: 8, largura: 10, altura: 10, completo: false, tiles: vec![] });
         ida_e_volta(QuadroTela::Ack { geracao: u64::MAX });
@@ -852,7 +1025,7 @@ mod testes {
             largura: 100,
             altura: 100,
             completo: true,
-            tiles: vec![TileWebp { x: 64, y: 0, w: 64, h: 64, dados: vec![1] }],
+            tiles: vec![TileWebp { x: 64, y: 0, w: 64, h: 64, dados: webp_minimo(64, 64) }],
         };
         assert!(ruim.codificar().is_err());
         // contagem de tiles absurda não aloca
@@ -874,6 +1047,134 @@ mod testes {
         // colar texto acima do teto
         let grande = "a".repeat(MAX_COLAR_TEXTO_BYTES + 1);
         assert!(QuadroTela::Entrada(EventoEntradaTela::ColarTexto { texto: grande }).codificar().is_err());
+    }
+
+    /// Codifica um `Quadro` cru, sem a validação do codificador (o que um hospedeiro malicioso mandaria).
+    fn quadro_cru(largura: u16, altura: u16, tiles: &[TileWebp]) -> Vec<u8> {
+        let mut q = vec![TAG_QUADRO];
+        q.extend_from_slice(&1u64.to_be_bytes());
+        q.extend_from_slice(&largura.to_be_bytes());
+        q.extend_from_slice(&altura.to_be_bytes());
+        q.push(1);
+        q.extend_from_slice(&(tiles.len() as u32).to_be_bytes());
+        for t in tiles {
+            for v in [t.x, t.y, t.w, t.h] {
+                q.extend_from_slice(&v.to_be_bytes());
+            }
+            q.extend_from_slice(&(t.dados.len() as u32).to_be_bytes());
+            q.extend_from_slice(&t.dados);
+        }
+        q
+    }
+
+    #[test]
+    fn quadro_respeita_tetos_de_dimensao_e_grade() {
+        assert_eq!(MAX_TILES_POR_QUADRO, 64 * 64);
+        assert!(validar_dimensoes_tela(8192, 4320).is_ok());
+        assert!(validar_dimensoes_tela(8192, 4321).is_err(), "acima de MAX_PIXELS_TELA");
+        assert!(validar_dimensoes_tela(8193, 10).is_err());
+        assert!(validar_dimensoes_tela(10, 8193).is_err());
+        assert!(validar_dimensoes_tela(0, 10).is_err());
+        // a mesma recusa nos dois lados (codificar e decodificar)
+        for (l, a) in [(8193u16, 10u16), (8192, 8192), (0, 5)] {
+            let q = QuadroTela::Quadro { geracao: 1, largura: l, altura: a, completo: true, tiles: vec![] };
+            assert!(q.codificar().is_err(), "{l}x{a}");
+            assert!(QuadroTela::decodificar(&quadro_cru(l, a, &[])).is_err(), "{l}x{a}");
+        }
+        // `Aberta` com tela acima do teto: recusada antes do visor redimensionar o canvas
+        let aberta = |l: u16, a: u16| QuadroTela::Aberta {
+            sessao_id: "s".into(),
+            monitores: vec![],
+            monitor_ativo: "m".into(),
+            largura: l,
+            altura: a,
+            modo: ModoTela::SomenteVer,
+        };
+        assert!(aberta(8192, 8192).codificar().is_err());
+        let mut b = aberta(100, 100).codificar().unwrap();
+        let n = b.len();
+        b[n - 5..n - 3].copy_from_slice(&9000u16.to_be_bytes());
+        assert!(QuadroTela::decodificar(&b).is_err());
+        // mais tiles que a grade (300x200 = 3x2 = 6): recusado antes de alocar
+        let mut q = quadro_cru(300, 200, &[]);
+        q[14..18].copy_from_slice(&7u32.to_be_bytes());
+        q.extend(std::iter::repeat_n(0u8, 7 * 60));
+        assert!(QuadroTela::decodificar(&q).is_err());
+        // tile duplicado / sobreposto / fora da grade
+        let dup = [tile(0, 0, 128, 128), tile(0, 0, 128, 128)];
+        assert!(QuadroTela::decodificar(&quadro_cru(300, 200, &dup)).is_err());
+        assert!(QuadroTela::Quadro { geracao: 1, largura: 300, altura: 200, completo: true, tiles: dup.to_vec() }.codificar().is_err());
+        let sobreposto = [tile(0, 0, 128, 128), tile(64, 0, 128, 128)];
+        assert!(QuadroTela::decodificar(&quadro_cru(300, 200, &sobreposto)).is_err());
+        let fora = [tile(256, 128, 128, 128)];
+        assert!(QuadroTela::decodificar(&quadro_cru(300, 200, &fora)).is_err());
+        let borda_errada = [tile(256, 128, 40, 72)];
+        assert!(QuadroTela::decodificar(&quadro_cru(300, 200, &borda_errada)).is_err());
+        // a grade inteira, cada tile uma vez: aceita
+        let mut todos = Vec::new();
+        for y in [0u16, 128] {
+            for x in [0u16, 128, 256] {
+                todos.push(tile(x, y, if x == 256 { 44 } else { 128 }, if y == 128 { 72 } else { 128 }));
+            }
+        }
+        assert!(QuadroTela::decodificar(&quadro_cru(300, 200, &todos)).is_ok());
+    }
+
+    #[test]
+    fn tile_precisa_de_cabecalho_webp_coerente() {
+        assert_eq!(dimensoes_webp(&webp_minimo(44, 72)), Some((44, 72)));
+        let lixo = TileWebp { x: 0, y: 0, w: 10, h: 10, dados: vec![1, 2, 3] };
+        assert!(QuadroTela::decodificar(&quadro_cru(10, 10, &[lixo])).is_err());
+        // WebP intrínseco maior que o tile (decodificaria um bitmap enorme no visor)
+        let grande = TileWebp { x: 0, y: 0, w: 10, h: 10, dados: webp_minimo(5000, 5000) };
+        assert!(QuadroTela::decodificar(&quadro_cru(10, 10, &[grande])).is_err());
+        // tamanho do RIFF incoerente
+        let mut riff = webp_minimo(10, 10);
+        riff.push(0);
+        assert!(QuadroTela::decodificar(&quadro_cru(10, 10, &[TileWebp { x: 0, y: 0, w: 10, h: 10, dados: riff }])).is_err());
+        // VP8 com perdas não é aceito
+        let mut perdas = webp_minimo(10, 10);
+        perdas[12..16].copy_from_slice(b"VP8 ");
+        assert_eq!(dimensoes_webp(&perdas), None);
+        // VP8X com canvas dentro do tile
+        let mut x = b"RIFF".to_vec();
+        x.extend_from_slice(&22u32.to_le_bytes());
+        x.extend_from_slice(b"WEBPVP8X");
+        x.extend_from_slice(&10u32.to_le_bytes());
+        x.extend_from_slice(&[0, 0, 0, 0]);
+        x.extend_from_slice(&[9, 0, 0, 19, 0, 0]);
+        assert_eq!(dimensoes_webp(&x), Some((10, 20)));
+    }
+
+    #[test]
+    fn cada_sentido_so_aceita_as_suas_tags() {
+        let cli = DirecaoTela::ClienteParaHospedeiro;
+        let hos = DirecaoTela::HospedeiroParaCliente;
+        let quadro = QuadroTela::Quadro { geracao: 1, largura: 10, altura: 10, completo: false, tiles: vec![] }.codificar().unwrap();
+        assert!(QuadroTela::decodificar_na_direcao(&quadro, cli).is_err(), "o cliente não manda quadros");
+        assert!(QuadroTela::decodificar_na_direcao(&quadro, hos).is_ok());
+        let ack = QuadroTela::Ack { geracao: 1 }.codificar().unwrap();
+        assert!(QuadroTela::decodificar_na_direcao(&ack, cli).is_ok());
+        assert!(QuadroTela::decodificar_na_direcao(&ack, hos).is_err());
+        let fim = QuadroTela::Encerrar { motivo: "x".into() }.codificar().unwrap();
+        assert!(QuadroTela::decodificar_na_direcao(&fim, cli).is_ok() && QuadroTela::decodificar_na_direcao(&fim, hos).is_ok());
+        assert!(QuadroTela::decodificar_na_direcao(&[], cli).is_err());
+        // o maior frame legítimo do cliente (colar 32 KiB) cabe; mais que isso, não
+        let colar = QuadroTela::Entrada(EventoEntradaTela::ColarTexto { texto: "a".repeat(MAX_COLAR_TEXTO_BYTES) }).codificar().unwrap();
+        assert!(colar.len() <= MAX_QUADRO_CLIENTE_BYTES);
+        assert!(QuadroTela::decodificar_na_direcao(&colar, cli).is_ok());
+        assert!(QuadroTela::decodificar_na_direcao(&vec![TAG_ACK; MAX_QUADRO_CLIENTE_BYTES + 1], cli).is_err());
+    }
+
+    #[tokio::test]
+    async fn leitura_por_sentido_recusa_frame_grande_do_cliente_antes_de_alocar() {
+        let (mut a, mut b) = tokio::io::duplex(64);
+        let h = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let _ = a.write_all(&((MAX_QUADRO_CLIENTE_BYTES as u32) + 1).to_be_bytes()).await;
+        });
+        assert!(ler_quadro_tela_na_direcao(&mut b, DirecaoTela::ClienteParaHospedeiro).await.is_err());
+        let _ = h.await;
     }
 
     #[test]

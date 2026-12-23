@@ -5,15 +5,114 @@
 //! ao espaço dele (Wayland: `motion_absolute` no output; X11: XTEST no root; Windows: `SendInput` 0..65535 no
 //! desktop virtual). Teclas chegam como `KeyboardEvent.code` e passam por [`codigo_para_evdev`] (Linux) ou pelo
 //! mapa de virtual-keys do Windows.
+//!
+//! **Corte imediato:** todo `injetar` recebe o `cancelado` da sessão (um `Arc<AtomicBool>` que o servidor liga no
+//! rebaixamento, no kill-switch, na revogação e no encerramento). Os backends conferem antes de cada evento e, no
+//! `ColarTexto`, antes de **cada caractere/lote**: depois do corte nada mais é digitado.
 
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use super::tela::{EventoEntradaTela, InfoMonitor};
+use super::tela::{BOTAO_DIREITO, EventoEntradaTela, InfoMonitor};
 use super::tela_captura::ErroBackendTela;
+
+/// Código de erro de uma injeção interrompida pelo corte.
+pub const ERRO_ENTRADA_CANCELADA: &str = "entrada_cancelada";
+
+/// Código de erro de `ColarTexto` com caractere de controle.
+pub const ERRO_TEXTO_COM_CONTROLE: &str = "texto_com_controle";
 
 /// Injeta eventos de entrada no hospedeiro (user-space, sem privilégio de administrador).
 pub trait InjetorEntradaTela: Send {
-    fn injetar(&mut self, monitor: &InfoMonitor, evento: &EventoEntradaTela) -> Result<(), ErroBackendTela>;
+    /// Injeta um evento. `cancelado` ligado = parar já (antes de cada caractere de um `ColarTexto`).
+    fn injetar(&mut self, monitor: &InfoMonitor, evento: &EventoEntradaTela, cancelado: &AtomicBool) -> Result<(), ErroBackendTela>;
+}
+
+/// `Err` se o corte já foi pedido.
+pub fn conferir_corte(cancelado: &AtomicBool) -> Result<(), ErroBackendTela> {
+    if cancelado.load(Ordering::Acquire) {
+        return Err(ErroBackendTela::novo(ERRO_ENTRADA_CANCELADA, "entrada interrompida pelo corte da sessão"));
+    }
+    Ok(())
+}
+
+/// `true` para caracteres que um `ColarTexto` nunca digita: C0 (`\0`, `\r`, `\n`... menos `\t`), DEL, C1 e os
+/// separadores de linha/parágrafo Unicode. Colar um `\n` submeteria formulários ou executaria um comando no terminal.
+pub fn caractere_de_controle(c: char) -> bool {
+    let u = c as u32;
+    (u < 0x20 && c != '\t') || u == 0x7f || (0x80..=0x9f).contains(&u) || c == '\u{2028}' || c == '\u{2029}'
+}
+
+/// Recusa o texto inteiro se tiver caractere de controle (nada é digitado pela metade).
+pub fn validar_texto_colar(texto: &str) -> Result<(), ErroBackendTela> {
+    if let Some(c) = texto.chars().find(|c| caractere_de_controle(*c)) {
+        return Err(ErroBackendTela::novo(
+            ERRO_TEXTO_COM_CONTROLE,
+            format!("texto colado tem caractere de controle (U+{:04X}); quebras de linha e Enter não são enviados", c as u32),
+        ));
+    }
+    Ok(())
+}
+
+/// Teclas e botões que a sessão deixou **pressionados** no hospedeiro, para soltar tudo ao sair de `Controlar`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EstadoPressionado {
+    teclas: BTreeSet<String>,
+    botoes: u8,
+}
+
+/// Teto de teclas distintas lembradas (um teclado tem ~110; código vem do cliente).
+const MAX_TECLAS_PRESSIONADAS: usize = 128;
+
+impl EstadoPressionado {
+    /// Registra um evento que **foi** entregue ao injetor. `false` = evento recusado (tecla demais presa).
+    pub fn registrar(&mut self, ev: &EventoEntradaTela) -> bool {
+        match ev {
+            EventoEntradaTela::Tecla { codigo, pressionado: true, .. } => {
+                if !self.teclas.contains(codigo) && self.teclas.len() >= MAX_TECLAS_PRESSIONADAS {
+                    return false;
+                }
+                self.teclas.insert(codigo.clone());
+            }
+            EventoEntradaTela::Tecla { codigo, pressionado: false, .. } => {
+                self.teclas.remove(codigo);
+            }
+            EventoEntradaTela::MouseBotao { botao, pressionado, .. } if *botao <= BOTAO_DIREITO => {
+                if *pressionado {
+                    self.botoes |= 1 << *botao;
+                } else {
+                    self.botoes &= !(1 << *botao);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    pub fn botao_pressionado(&self, botao: u8) -> bool {
+        botao <= BOTAO_DIREITO && self.botoes & (1 << botao) != 0
+    }
+
+    pub fn vazio(&self) -> bool {
+        self.teclas.is_empty() && self.botoes == 0
+    }
+
+    /// Eventos que soltam tudo (botões na última posição `pos`, teclas com `mods = 0`) e zera o estado.
+    pub fn soltar_tudo(&mut self, pos: (f32, f32)) -> Vec<EventoEntradaTela> {
+        let mut v = Vec::new();
+        for botao in 0..=BOTAO_DIREITO {
+            if self.botoes & (1 << botao) != 0 {
+                v.push(EventoEntradaTela::MouseBotao { botao, pressionado: false, x_norm: pos.0, y_norm: pos.1 });
+            }
+        }
+        for codigo in std::mem::take(&mut self.teclas) {
+            v.push(EventoEntradaTela::Tecla { codigo, pressionado: false, mods: 0 });
+        }
+        self.botoes = 0;
+        v
+    }
 }
 
 /// Um evento que chegou ao injetor simulado.
@@ -23,10 +122,13 @@ pub struct EntradaRegistrada {
     pub evento: EventoEntradaTela,
 }
 
-/// Injetor em memória: só registra o que chegou (testes determinísticos).
+/// Injetor em memória: só registra o que chegou (testes determinísticos). `ColarTexto` "digita" um caractere por
+/// vez (com [`Self::definir_atraso_por_caractere`]) conferindo o corte antes de cada um, como os backends reais.
 #[derive(Clone, Default)]
 pub struct EntradaSimulada {
     eventos: Arc<Mutex<Vec<EntradaRegistrada>>>,
+    atraso_us: Arc<AtomicU64>,
+    digitados: Arc<AtomicU64>,
 }
 
 impl EntradaSimulada {
@@ -36,11 +138,34 @@ impl EntradaSimulada {
 
     pub fn limpar(&self) {
         self.eventos.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.digitados.store(0, Ordering::Release);
+    }
+
+    /// Simula digitação lenta no `ColarTexto` (um caractere a cada `atraso`).
+    pub fn definir_atraso_por_caractere(&self, atraso: Duration) {
+        self.atraso_us.store(atraso.as_micros() as u64, Ordering::Release);
+    }
+
+    /// Caracteres de `ColarTexto` efetivamente "digitados" até agora.
+    pub fn caracteres_digitados(&self) -> u64 {
+        self.digitados.load(Ordering::Acquire)
     }
 }
 
 impl InjetorEntradaTela for EntradaSimulada {
-    fn injetar(&mut self, monitor: &InfoMonitor, evento: &EventoEntradaTela) -> Result<(), ErroBackendTela> {
+    fn injetar(&mut self, monitor: &InfoMonitor, evento: &EventoEntradaTela, cancelado: &AtomicBool) -> Result<(), ErroBackendTela> {
+        conferir_corte(cancelado)?;
+        if let EventoEntradaTela::ColarTexto { texto } = evento {
+            validar_texto_colar(texto)?;
+            let atraso = Duration::from_micros(self.atraso_us.load(Ordering::Acquire));
+            for _ in texto.chars() {
+                conferir_corte(cancelado)?;
+                if !atraso.is_zero() {
+                    std::thread::sleep(atraso);
+                }
+                self.digitados.fetch_add(1, Ordering::AcqRel);
+            }
+        }
         self.eventos
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -182,13 +307,77 @@ mod testes {
         assert_eq!(normal_para_pixel(2.0, -1.0, 10, 10), (9, 0));
     }
 
+    fn monitor() -> InfoMonitor {
+        InfoMonitor { id: "m".into(), nome: "m".into(), x: 0, y: 0, largura: 1, altura: 1, primario: true }
+    }
+
     #[test]
     fn simulado_registra() {
         let mut e = EntradaSimulada::default();
-        let m = InfoMonitor { id: "m".into(), nome: "m".into(), x: 0, y: 0, largura: 1, altura: 1, primario: true };
-        e.injetar(&m, &EventoEntradaTela::Roda { dx: 0, dy: 1 }).unwrap();
+        let livre = AtomicBool::new(false);
+        e.injetar(&monitor(), &EventoEntradaTela::Roda { dx: 0, dy: 1 }, &livre).unwrap();
         assert_eq!(e.eventos().len(), 1);
         e.limpar();
         assert!(e.eventos().is_empty());
+    }
+
+    #[test]
+    fn colar_texto_recusa_controles() {
+        for ruim in ["a\nb", "a\rb", "\0", "x\u{1b}[2J", "\u{7f}", "\u{85}", "a\u{2028}b", "rm -rf /\r\n"] {
+            assert_eq!(validar_texto_colar(ruim).unwrap_err().codigo, ERRO_TEXTO_COM_CONTROLE, "{ruim:?}");
+        }
+        assert!(validar_texto_colar("olá, mundo\tção 🎉").is_ok());
+        let mut e = EntradaSimulada::default();
+        let livre = AtomicBool::new(false);
+        let r = e.injetar(&monitor(), &EventoEntradaTela::ColarTexto { texto: "ls\n".into() }, &livre);
+        assert_eq!(r.unwrap_err().codigo, ERRO_TEXTO_COM_CONTROLE);
+        assert_eq!(e.caracteres_digitados(), 0, "nada é digitado pela metade");
+        assert!(e.eventos().is_empty());
+    }
+
+    #[test]
+    fn colar_texto_para_no_corte_antes_do_proximo_caractere() {
+        let e = EntradaSimulada::default();
+        e.definir_atraso_por_caractere(Duration::from_millis(2));
+        let corte = Arc::new(AtomicBool::new(false));
+        let (mut inj, c2) = (e.clone(), Arc::clone(&corte));
+        let h = std::thread::spawn(move || {
+            inj.injetar(&monitor(), &EventoEntradaTela::ColarTexto { texto: "a".repeat(5000) }, &c2)
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        corte.store(true, std::sync::atomic::Ordering::Release);
+        let t0 = std::time::Instant::now();
+        let r = h.join().unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(50), "corte em poucos ms: {:?}", t0.elapsed());
+        assert_eq!(r.unwrap_err().codigo, ERRO_ENTRADA_CANCELADA);
+        let n = e.caracteres_digitados();
+        assert!(n > 0 && n < 5000, "parou no meio: {n}");
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(e.caracteres_digitados(), n, "nada é digitado depois do corte");
+        // corte já ligado: nem começa
+        let mut inj = e.clone();
+        assert!(inj.injetar(&monitor(), &EventoEntradaTela::Roda { dx: 0, dy: 1 }, &corte).is_err());
+    }
+
+    #[test]
+    fn estado_pressionado_solta_tudo() {
+        let mut p = EstadoPressionado::default();
+        p.registrar(&EventoEntradaTela::Tecla { codigo: "ControlLeft".into(), pressionado: true, mods: 2 });
+        p.registrar(&EventoEntradaTela::Tecla { codigo: "KeyA".into(), pressionado: true, mods: 2 });
+        p.registrar(&EventoEntradaTela::Tecla { codigo: "KeyA".into(), pressionado: false, mods: 2 });
+        p.registrar(&EventoEntradaTela::MouseBotao { botao: 0, pressionado: true, x_norm: 0.1, y_norm: 0.1 });
+        p.registrar(&EventoEntradaTela::MouseBotao { botao: 2, pressionado: true, x_norm: 0.1, y_norm: 0.1 });
+        p.registrar(&EventoEntradaTela::MouseBotao { botao: 2, pressionado: false, x_norm: 0.1, y_norm: 0.1 });
+        assert!(p.botao_pressionado(0) && !p.botao_pressionado(2));
+        let soltar = p.soltar_tudo((0.3, 0.4));
+        assert_eq!(
+            soltar,
+            vec![
+                EventoEntradaTela::MouseBotao { botao: 0, pressionado: false, x_norm: 0.3, y_norm: 0.4 },
+                EventoEntradaTela::Tecla { codigo: "ControlLeft".into(), pressionado: false, mods: 0 },
+            ]
+        );
+        assert!(p.vazio());
+        assert!(p.soltar_tudo((0.0, 0.0)).is_empty());
     }
 }

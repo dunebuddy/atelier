@@ -26,6 +26,22 @@ import "./portalTela.css";
 const TAG_QUADRO = 0x03;
 const THROTTLE_MOUSE_MS = 33; // ~30 Hz
 const MAX_COLAR_BYTES = 32 * 1024;
+const MAX_DIMENSAO_TELA = 8192;
+const MAX_PIXELS_TELA = 8192 * 4320;
+const MAX_FILA_QUADROS = 2;
+const LOTE_DECODE_TILES = 8;
+
+function dimensoesValidas(largura: number, altura: number): boolean {
+  return (
+    Number.isInteger(largura) &&
+    Number.isInteger(altura) &&
+    largura > 0 &&
+    altura > 0 &&
+    largura <= MAX_DIMENSAO_TELA &&
+    altura <= MAX_DIMENSAO_TELA &&
+    largura * altura <= MAX_PIXELS_TELA
+  );
+}
 
 interface TileDecodificado {
   x: number;
@@ -51,6 +67,7 @@ function decodificarQuadroBinario(buf: ArrayBuffer): QuadroDecodificado | null {
   const geracao = view.getBigUint64(1, false);
   const largura = view.getUint16(9, false);
   const altura = view.getUint16(11, false);
+  if (!dimensoesValidas(largura, altura)) return null;
   const completo = view.getUint8(13) !== 0;
   const numTiles = view.getUint32(14, false);
 
@@ -64,6 +81,7 @@ function decodificarQuadroBinario(buf: ArrayBuffer): QuadroDecodificado | null {
     const h = view.getUint16(off + 6, false);
     const len = view.getUint32(off + 8, false);
     off += 12;
+    if (w === 0 || h === 0 || x + w > largura || y + h > altura) return null;
     if (off + len > buf.byteLength) return null;
     tiles.push({ x, y, w, h, dados: new Uint8Array(buf, off, len) });
     off += len;
@@ -144,6 +162,12 @@ function mensagemErroAbertura(err: unknown, peerNome: string): string {
   if (bruto.includes("terceiro_bloqueado")) {
     return `Acesso recusado: ${peerNome} pertence a outro dono.`;
   }
+  if (bruto.includes("limite_sessoes_tela")) {
+    return `Limite de sessões de tela simultâneas atingido em ${peerNome}.`;
+  }
+  if (bruto.includes("tela_bloqueada")) {
+    return `A tela de ${peerNome} está bloqueada.`;
+  }
   return bruto || `Não foi possível abrir a tela de ${peerNome}.`;
 }
 
@@ -178,6 +202,12 @@ function textoMotivoEncerramento(motivo: string | null | undefined, peerNome: st
       return "Sessão encerrada por inatividade (10 min).";
     case "dispositivo_revogado":
       return `Acesso revogado em ${peerNome}.`;
+    case "tela_bloqueada":
+      return `Sessão encerrada porque a tela de ${peerNome} foi bloqueada.`;
+    case "quadro_invalido":
+      return `Sessão encerrada: quadro inválido recebido de ${peerNome}.`;
+    case "ws_token_expirado":
+      return "Tempo limite para conectar ao visor local expirado.";
     case "conexao_perdida":
       return `Conexão com ${peerNome} foi perdida.`;
     case "cliente_fechou":
@@ -213,12 +243,14 @@ export function PortalTela({ peerDeviceId, peerNome, onFechar, visivel = true }:
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const palcoRef = useRef<HTMLDivElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
-  const sessaoIdRef = useRef<string | null>(null);
+  const ponteIdRef = useRef<string | null>(null);
   const modoRef = useRef<ModoTela>("somente_ver");
   modoRef.current = modo;
+  const solicitouControleRef = useRef(false);
   const dimensoesRef = useRef(dimensoes);
   dimensoesRef.current = dimensoes;
   const botoesPressionadosRef = useRef<number>(0);
+  const teclasPressionadasRef = useRef<Set<string>>(new Set());
 
   // Fila sequencial de quadros binários (tiles são incrementais, precisam pintar em ordem)
   const filaQuadrosRef = useRef<QuadroDecodificado[]>([]);
@@ -245,21 +277,42 @@ export function PortalTela({ peerDeviceId, peerNome, onFechar, visivel = true }:
     pendenteMoveRef.current = null;
   }, []);
 
+  const soltarTeclasLocais = useCallback(
+    (notificarRemoto: boolean) => {
+      if (notificarRemoto && modoRef.current === "controlar") {
+        for (const codigo of teclasPressionadasRef.current) {
+          enviarWs({ tipo: "tecla", codigo, pressionado: false, mods: 0 });
+        }
+      }
+      teclasPressionadasRef.current.clear();
+      botoesPressionadosRef.current = 0;
+    },
+    [enviarWs],
+  );
+
   const drenarFilaQuadros = useCallback(async () => {
     if (pintandoRef.current) return;
     pintandoRef.current = true;
     try {
       while (!desmontadoRef.current && filaQuadrosRef.current.length > 0) {
         const quadro = filaQuadrosRef.current.shift()!;
+        if (!dimensoesValidas(quadro.largura, quadro.altura)) {
+          continue;
+        }
         const bitmaps: (ImageBitmap | null)[] = new Array(quadro.tiles.length).fill(null);
         try {
-          const resultados = await Promise.allSettled(
-            quadro.tiles.map((t) => createImageBitmap(new Blob([t.dados], { type: "image/webp" }))),
-          );
-          for (let i = 0; i < resultados.length; i++) {
-            const r = resultados[i];
-            if (r.status === "fulfilled") {
-              bitmaps[i] = r.value;
+          for (let inicio = 0; inicio < quadro.tiles.length; inicio += LOTE_DECODE_TILES) {
+            if (desmontadoRef.current) break;
+            const fim = Math.min(inicio + LOTE_DECODE_TILES, quadro.tiles.length);
+            const lote = quadro.tiles.slice(inicio, fim);
+            const resultados = await Promise.allSettled(
+              lote.map((t) => createImageBitmap(new Blob([t.dados], { type: "image/webp" }))),
+            );
+            for (let j = 0; j < resultados.length; j++) {
+              const r = resultados[j];
+              if (r.status === "fulfilled") {
+                bitmaps[inicio + j] = r.value;
+              }
             }
           }
           if (desmontadoRef.current) break;
@@ -280,6 +333,7 @@ export function PortalTela({ peerDeviceId, peerNome, onFechar, visivel = true }:
               }
             }
           }
+          enviarWs({ tipo: "ack", geracao: Number(quadro.geracao) });
         } finally {
           // Sempre fecha todos os ImageBitmaps para não vazar memória GPU
           for (const bmp of bitmaps) {
@@ -299,45 +353,54 @@ export function PortalTela({ peerDeviceId, peerNome, onFechar, visivel = true }:
         void drenarFilaQuadros();
       }
     }
-  }, []);
+  }, [enviarWs]);
 
-  // Conexão principal: POST /api/rede/tela/abrir + WebSocket local /api/rede/tela/ws/{sessao_id}?token=...
+  // Conexão principal: POST /api/rede/tela/abrir + WebSocket local /api/rede/tela/ws/{ponte_id}?token=...
   useEffect(() => {
     desmontadoRef.current = false;
     let cancelado = false;
     let wsLocal: WebSocket | null = null;
-    let sessaoAbertaId: string | null = null;
+    let ponteAbertaId: string | null = null;
 
     filaQuadrosRef.current = [];
+    solicitouControleRef.current = false;
+    teclasPressionadasRef.current.clear();
+    botoesPressionadosRef.current = 0;
     setEstado("conectando");
     setErroMsg(null);
     setAvisoBarra(null);
     setModo("somente_ver");
     setTecladoCapturado(false);
     setColarAberto(false);
-    botoesPressionadosRef.current = 0;
 
     api
       .redeTelaAbrir({ device_id: peerDeviceId })
       .then((resp) => {
+        const ponteId = resp.ponte_id || resp.sessao_id;
         if (cancelado) {
-          api.redeTelaDesconectar(resp.sessao_id).catch(() => {});
+          api.redeTelaDesconectar({ ponte_id: ponteId }).catch(() => {});
           return;
         }
-        sessaoAbertaId = resp.sessao_id;
-        sessaoIdRef.current = resp.sessao_id;
+        ponteAbertaId = ponteId;
+        ponteIdRef.current = ponteId;
         setMonitores(resp.monitores);
         setMonitorAtivo(resp.monitor_ativo);
-        setModo(resp.modo);
-        setDimensoes({ largura: resp.largura, altura: resp.altura });
+        // Sempre iniciar em Somente ver localmente, ignorando `modo: "controlar"` vindo do hospedeiro sem clique local
+        const precisaRebaixarInicial = resp.modo === "controlar";
+        setModo("somente_ver");
 
-        const canvas = canvasRef.current;
-        if (canvas && resp.largura > 0 && resp.altura > 0) {
-          canvas.width = resp.largura;
-          canvas.height = resp.altura;
+        if (dimensoesValidas(resp.largura, resp.altura)) {
+          setDimensoes({ largura: resp.largura, altura: resp.altura });
+          const canvas = canvasRef.current;
+          if (canvas) {
+            canvas.width = resp.largura;
+            canvas.height = resp.altura;
+          }
+        } else {
+          setDimensoes({ largura: 0, altura: 0 });
         }
 
-        const ws = new WebSocket(urlWsTela(resp.sessao_id, resp.ws_token));
+        const ws = new WebSocket(urlWsTela(ponteId, resp.ws_token));
         ws.binaryType = "arraybuffer";
         wsLocal = ws;
         wsRef.current = ws;
@@ -347,6 +410,9 @@ export function PortalTela({ peerDeviceId, peerNome, onFechar, visivel = true }:
             ws.close();
             return;
           }
+          if (precisaRebaixarInicial) {
+            ws.send(JSON.stringify({ tipo: "rebaixar" } satisfies ComandoWsTela));
+          }
           setEstado("ativa");
         };
 
@@ -355,9 +421,17 @@ export function PortalTela({ peerDeviceId, peerNome, onFechar, visivel = true }:
           if (ev.data instanceof ArrayBuffer) {
             const quadro = decodificarQuadroBinario(ev.data);
             if (!quadro) return;
-            // Nota: o Ack de backpressure no canal mTLS já é enviado pela ponte local em `core/src/rede/api.rs`
-            // logo após entregar o frame binário no WebSocket local (o WS local não aceita `{"tipo":"ack"}`).
-            filaQuadrosRef.current.push(quadro);
+            // Limita a fila de renderização (teto de 2 quadros pendentes), descartando intermediários se atrasar
+            const fila = filaQuadrosRef.current;
+            if (quadro.completo) {
+              fila.length = 0;
+              fila.push(quadro);
+            } else {
+              while (fila.length >= MAX_FILA_QUADROS) {
+                fila.shift();
+              }
+              fila.push(quadro);
+            }
             void drenarFilaQuadros();
             return;
           }
@@ -369,13 +443,24 @@ export function PortalTela({ peerDeviceId, peerNome, onFechar, visivel = true }:
               return;
             }
             if (msg.tipo === "estado") {
-              setModo(msg.modo);
               if (msg.monitor_ativo) setMonitorAtivo(msg.monitor_ativo);
-              if (msg.modo !== "controlar") {
+              if (msg.modo === "controlar" && !solicitouControleRef.current) {
+                // Ignora elevação para Controlar que o cliente não pediu localmente
+                setModo("somente_ver");
+                soltarTeclasLocais(false);
                 setTecladoCapturado(false);
                 setColarAberto(false);
                 limparTimerMove();
-                botoesPressionadosRef.current = 0;
+                enviarWs({ tipo: "rebaixar" });
+                return;
+              }
+              setModo(msg.modo);
+              if (msg.modo !== "controlar") {
+                solicitouControleRef.current = false;
+                soltarTeclasLocais(false);
+                setTecladoCapturado(false);
+                setColarAberto(false);
+                limparTimerMove();
               }
               const texto = textoMotivoEstado(msg.motivo, peerNome);
               if (texto) {
@@ -388,10 +473,14 @@ export function PortalTela({ peerDeviceId, peerNome, onFechar, visivel = true }:
               const texto =
                 msg.codigo === "backend_entrada_indisponivel"
                   ? `Entrada remota indisponível em ${peerNome}: ${msg.mensagem}`
-                  : msg.mensagem || msg.codigo;
+                  : msg.codigo === "texto_com_controle"
+                    ? "Texto recusado: quebras de linha e caracteres de controle não são permitidos em Colar texto."
+                    : msg.mensagem || msg.codigo;
               setAvisoBarra(texto);
               avisar(texto, undefined, true);
             } else if (msg.tipo === "encerrada") {
+              solicitouControleRef.current = false;
+              soltarTeclasLocais(false);
               setEstado("encerrada");
               setErroMsg(textoMotivoEncerramento(msg.motivo, peerNome));
               setModo("somente_ver");
@@ -410,6 +499,8 @@ export function PortalTela({ peerDeviceId, peerNome, onFechar, visivel = true }:
         ws.onclose = () => {
           if (cancelado) return;
           wsRef.current = null;
+          solicitouControleRef.current = false;
+          soltarTeclasLocais(false);
           setTecladoCapturado(false);
           setColarAberto(false);
           limparTimerMove();
@@ -429,6 +520,8 @@ export function PortalTela({ peerDeviceId, peerNome, onFechar, visivel = true }:
     return () => {
       cancelado = true;
       desmontadoRef.current = true;
+      solicitouControleRef.current = false;
+      soltarTeclasLocais(false);
       limparTimerMove();
       filaQuadrosRef.current = [];
       if (wsLocal) {
@@ -444,22 +537,23 @@ export function PortalTela({ peerDeviceId, peerNome, onFechar, visivel = true }:
       if (wsRef.current === wsLocal) {
         wsRef.current = null;
       }
-      if (sessaoAbertaId) {
-        api.redeTelaDesconectar(sessaoAbertaId).catch(() => {});
-        if (sessaoIdRef.current === sessaoAbertaId) {
-          sessaoIdRef.current = null;
+      if (ponteAbertaId) {
+        api.redeTelaDesconectar({ ponte_id: ponteAbertaId }).catch(() => {});
+        if (ponteIdRef.current === ponteAbertaId) {
+          ponteIdRef.current = null;
         }
       }
     };
-  }, [peerDeviceId, peerNome, tentativa, drenarFilaQuadros, limparTimerMove]);
+  }, [peerDeviceId, peerNome, tentativa, drenarFilaQuadros, limparTimerMove, soltarTeclasLocais, enviarWs]);
 
-  // Se a aba ficar escondida (outra bancada/aba), solta captura de teclado
+  // Se a aba ficar escondida (outra bancada/aba), solta captura de teclado e teclas pressionadas
   useEffect(() => {
     if (!visivel) {
+      soltarTeclasLocais(true);
       setTecladoCapturado(false);
       limparTimerMove();
     }
-  }, [visivel, limparTimerMove]);
+  }, [visivel, limparTimerMove, soltarTeclasLocais]);
 
   // Captura de teclado em fase de capture para impedir vazamento de atalhos do Atelier em modo Controlar
   useEffect(() => {
@@ -475,6 +569,7 @@ export function PortalTela({ peerDeviceId, peerNome, onFechar, visivel = true }:
         e.preventDefault();
         e.stopPropagation();
         ignorarProximoEscUp = true;
+        soltarTeclasLocais(true);
         setTecladoCapturado(false);
         palcoRef.current?.blur();
         return;
@@ -482,6 +577,7 @@ export function PortalTela({ peerDeviceId, peerNome, onFechar, visivel = true }:
       if (!e.code) return;
       e.preventDefault();
       e.stopPropagation();
+      teclasPressionadasRef.current.add(e.code);
       enviarWs({
         tipo: "tecla",
         codigo: e.code,
@@ -500,6 +596,7 @@ export function PortalTela({ peerDeviceId, peerNome, onFechar, visivel = true }:
       if (!e.code) return;
       e.preventDefault();
       e.stopPropagation();
+      teclasPressionadasRef.current.delete(e.code);
       enviarWs({
         tipo: "tecla",
         codigo: e.code,
@@ -509,6 +606,7 @@ export function PortalTela({ peerDeviceId, peerNome, onFechar, visivel = true }:
     };
 
     const aoPerderFoco = () => {
+      soltarTeclasLocais(true);
       setTecladoCapturado(false);
     };
 
@@ -520,7 +618,7 @@ export function PortalTela({ peerDeviceId, peerNome, onFechar, visivel = true }:
       window.removeEventListener("keyup", aoKeyUp, true);
       window.removeEventListener("blur", aoPerderFoco);
     };
-  }, [estado, modo, tecladoCapturado, colarAberto, visivel, enviarWs]);
+  }, [estado, modo, tecladoCapturado, colarAberto, visivel, enviarWs, soltarTeclasLocais]);
 
   // Listener nativo não-passivo de wheel no canvas para poder chamar preventDefault() sem warning
   useEffect(() => {
@@ -543,10 +641,13 @@ export function PortalTela({ peerDeviceId, peerNome, onFechar, visivel = true }:
     if (estado !== "ativa") return;
     setAvisoBarra(null);
     if (modo === "controlar") {
+      solicitouControleRef.current = false;
+      soltarTeclasLocais(false);
       setTecladoCapturado(false);
       setColarAberto(false);
       enviarWs({ tipo: "rebaixar" });
     } else {
+      solicitouControleRef.current = true;
       enviarWs({ tipo: "elevar" });
     }
   };
@@ -558,6 +659,8 @@ export function PortalTela({ peerDeviceId, peerNome, onFechar, visivel = true }:
   };
 
   const encerrarSessao = () => {
+    solicitouControleRef.current = false;
+    soltarTeclasLocais(false);
     setTecladoCapturado(false);
     setColarAberto(false);
     limparTimerMove();
@@ -571,10 +674,10 @@ export function PortalTela({ peerDeviceId, peerNome, onFechar, visivel = true }:
       }
       wsRef.current = null;
     }
-    const sid = sessaoIdRef.current;
-    if (sid) {
-      sessaoIdRef.current = null;
-      api.redeTelaDesconectar(sid).catch(() => {});
+    const pid = ponteIdRef.current;
+    if (pid) {
+      ponteIdRef.current = null;
+      api.redeTelaDesconectar({ ponte_id: pid }).catch(() => {});
     }
     onFechar?.();
   };
@@ -743,7 +846,10 @@ export function PortalTela({ peerDeviceId, peerNome, onFechar, visivel = true }:
             onClick={() => {
               setColarAberto((v) => {
                 const prox = !v;
-                if (prox) setTecladoCapturado(false);
+                if (prox) {
+                  soltarTeclasLocais(true);
+                  setTecladoCapturado(false);
+                }
                 return prox;
               });
             }}
@@ -855,7 +961,10 @@ export function PortalTela({ peerDeviceId, peerNome, onFechar, visivel = true }:
         ref={palcoRef}
         className={`pt-palco${modo === "controlar" && estado === "ativa" ? " controlar" : ""}${tecladoCapturado ? " teclado-ativo" : ""}`}
         tabIndex={0}
-        onBlur={() => setTecladoCapturado(false)}
+        onBlur={() => {
+          soltarTeclasLocais(true);
+          setTecladoCapturado(false);
+        }}
       >
         <canvas
           ref={canvasRef}

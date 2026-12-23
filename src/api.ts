@@ -20,8 +20,8 @@ export const urlDaImagem = (caminho: string, lado?: number) => `${BASE}/imagem?c
 export const urlDaMidia = (caminho: string) => `${BASE}/midia?caminho=${encodeURIComponent(caminho)}`;
 
 /** Endereço do WebSocket local do Portal Remoto de Tela (#150), autenticado pelo `ws_token` efêmero de uso único. */
-export const urlWsTela = (sessaoId: string, wsToken: string) =>
-  `${BASE.replace(/^http/, "ws")}/rede/tela/ws/${encodeURIComponent(sessaoId)}?token=${encodeURIComponent(wsToken)}`;
+export const urlWsTela = (ponteId: string, wsToken: string) =>
+  `${BASE.replace(/^http/, "ws")}/rede/tela/ws/${encodeURIComponent(ponteId)}?token=${encodeURIComponent(wsToken)}`;
 
 /** De um endereço escrito num texto (markdown ou `file://`), o caminho no computador. `null`: é da internet, ou relativo. */
 export function caminhoLocal(endereco: string): string | null {
@@ -747,11 +747,11 @@ export const api = {
   redeTelaConfig: () => reqRedeMutante<EstadoPortalTelaUi>("GET", "/rede/tela/config"),
   redeTelaSalvarConfig: (cfg: ConfigTelaRemota) => reqRedeMutante<EstadoPortalTelaUi>("POST", "/rede/tela/config", cfg),
   redeTelaSessoes: () => reqRedeMutante<RespostaSessoesTela>("GET", "/rede/tela/sessoes"),
-  redeTelaDesconectar: (sessaoId?: string) =>
+  redeTelaDesconectar: (alvo?: string | { sessao_id?: string; ponte_id?: string }) =>
     reqRedeMutante<{ ok: boolean; derrubadas: number }>(
       "POST",
       "/rede/tela/desconectar",
-      sessaoId ? { sessao_id: sessaoId } : {},
+      typeof alvo === "string" ? { sessao_id: alvo } : (alvo ?? {}),
     ),
   redeTelaPilulaBounds: (bounds: ReqPilulaBoundsTela) =>
     reqRedeMutante<RespostaPilulaBoundsTela>("POST", "/rede/tela/pilula_bounds", bounds),
@@ -1365,10 +1365,21 @@ export interface ConfigTelaRemota {
   companions_permitidos: string[];
 }
 
+export interface CompanionTelaUi {
+  device_id: string;
+  nome: string;
+  /** Fingerprint curto (SHA-256) da chave P-256 fixada; `null` = ainda sem chave (só `Somente ver`). */
+  chave_p256_fingerprint: string | null;
+  /** Arquivo de chaves fixadas ilegível/corrompido (fail-closed até resolver). */
+  erro_chave: string | null;
+}
+
 export interface EstadoPortalTelaUi extends ConfigTelaRemota {
   /** `null` = arquivo íntegro (ou ausente). `"selo_invalido" | "chaveiro_indisponivel" | "arquivo_corrompido"` = caiu fechado por segurança. */
   aviso: string | null;
   controle_remoto_bloqueado: boolean;
+  /** Companions ativos da rede e o fingerprint da chave P-256 fixada de cada um. */
+  companions?: CompanionTelaUi[];
 }
 
 export interface InfoSessaoTela {
@@ -1412,6 +1423,9 @@ export interface ReqAbrirTela {
 }
 
 export interface RespostaAbrirTela {
+  /** Id local da ponte: vai na URL do WebSocket e no `desconectar`. */
+  ponte_id: string;
+  /** Id da sessão no hospedeiro (informativo). */
   sessao_id: string;
   ws_token: string;
   largura: number;
@@ -1424,6 +1438,7 @@ export interface RespostaAbrirTela {
 }
 
 export type ComandoWsTela =
+  | { tipo: "ack"; geracao: number }
   | { tipo: "elevar" }
   | { tipo: "rebaixar" }
   | { tipo: "trocar_monitor"; monitor_id: string }

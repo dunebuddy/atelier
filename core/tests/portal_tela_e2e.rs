@@ -15,7 +15,7 @@ use atelier_core::rede::catalogo::CatalogoDono;
 use atelier_core::rede::chaveiro::{ChaveiroMemoria, CofreChavesRede};
 use atelier_core::rede::gerente::{AtualizarConfigRede, RedeGerente, ReqAbrirTela, ReqEntrarRede, ResultadoEntrarRede};
 use atelier_core::rede::tela::{
-    AssinaturaTelaP256, BOTAO_ESQUERDO, EventoEntradaTela, ModoTela, QuadroTela, TileWebp,
+    AssinaturaTelaP256, BOTAO_ESQUERDO, EventoEntradaTela, MOD_CTRL, MOD_SHIFT, ModoTela, QuadroTela, TileWebp,
     bytes_para_assinar_elevacao_tela, escrever_quadro_tela, ler_quadro_tela,
 };
 use atelier_core::rede::tela_captura::{FabricaSimulada, TelaSimulada, eh_webp_vp8l};
@@ -73,8 +73,18 @@ struct NoTeste {
     rx_tela: broadcast::Receiver<Value>,
 }
 
+const TEMPOS_TESTE: TemposTela = TemposTela {
+    decaimento_controle: Duration::from_millis(1500),
+    ociosidade: Duration::from_secs(60),
+    reconferir_politica: Duration::from_millis(200),
+};
+
 impl NoTeste {
     fn novo(nome: &str, fabrica: Option<FabricaSimulada>) -> Self {
+        Self::com_tempos(nome, fabrica, TEMPOS_TESTE)
+    }
+
+    fn com_tempos(nome: &str, fabrica: Option<FabricaSimulada>, tempos: TemposTela) -> Self {
         let tmp = PastaTemp::nova(nome);
         let chaveiro = Arc::new(ChaveiroMemoria::novo());
         let cfg = Arc::new(RwLock::new(Config::default()));
@@ -83,11 +93,7 @@ impl NoTeste {
             .com_loopback_teste(true)
             .com_reconexao_automatica_teste(false)
             .com_watcher_habilitado_teste(false)
-            .com_tempos_tela_teste(TemposTela {
-                decaimento_controle: Duration::from_millis(1500),
-                ociosidade: Duration::from_secs(60),
-                reconferir_politica: Duration::from_millis(200),
-            });
+            .com_tempos_tela_teste(tempos);
         if let Some(f) = fabrica {
             g = g.com_backend_tela_teste(Arc::new(f));
         }
@@ -115,7 +121,12 @@ impl NoTeste {
     fn salvar_tela(&self, habilitada: bool, permitir_controle: bool, companions: &[String]) {
         let e = self
             .gerente
-            .tela_salvar_config(ConfigTelaRemota { habilitada, permitir_controle, companions_permitidos: companions.to_vec() })
+            .tela_salvar_config(ConfigTelaRemota {
+                habilitada,
+                permitir_controle,
+                companions_permitidos: companions.to_vec(),
+                ..Default::default()
+            })
             .unwrap();
         assert_eq!(e.config.aviso, None);
         assert_eq!(e.config.config.habilitada, habilitada);
@@ -187,7 +198,12 @@ impl ClienteTela {
             }
         });
         let mut c = Self { wr, rx, _leitor: leitor };
-        c.enviar(QuadroTela::Abrir { monitor_id: monitor.map(str::to_string), largura_max: 0, fps_max: 20 }).await;
+        // se o hospedeiro já recusou na entrada (ex.: cota), pode fechar após enviar `Erro`; lemos a resposta mesmo assim
+        let _ = escrever_quadro_tela(
+            &mut c.wr,
+            &QuadroTela::Abrir { monitor_id: monitor.map(str::to_string), largura_max: 0, fps_max: 20 },
+        )
+        .await;
         let primeira = c.proximo(PRAZO).await.expect("resposta à abertura");
         (c, primeira)
     }
@@ -278,6 +294,7 @@ async fn esperar_entradas(fab: &FabricaSimulada, n: usize) {
 }
 
 fn linhas_auditoria(no: &NoTeste) -> Vec<Value> {
+    assert!(no.gerente.portal_tela().auditoria().aguardar_gravacao(PRAZO), "auditoria gravada");
     std::fs::read_to_string(no.gerente.portal_tela().auditoria().caminho())
         .unwrap_or_default()
         .lines()
@@ -398,12 +415,18 @@ async fn par_ve_controla_e_e_derrubado() {
         // apertado fora e solto dentro: solta na última posição permitida (sem botão preso, sem tocar a pílula)
         EventoEntradaTela::MouseBotao { botao: BOTAO_ESQUERDO, pressionado: true, x_norm: 0.4, y_norm: 0.4 },
         EventoEntradaTela::MouseBotao { botao: BOTAO_ESQUERDO, pressionado: false, x_norm: 0.97, y_norm: 0.02 },
+        // a roda age onde o cursor foi pedido por último (dentro da pílula): bloqueada
+        EventoEntradaTela::Roda { dx: 0, dy: 120 },
+        // fora da pílula a roda passa; de volta para dentro, não
+        EventoEntradaTela::MouseMove { x_norm: 0.3, y_norm: 0.3 },
+        EventoEntradaTela::Roda { dx: 0, dy: -120 },
+        EventoEntradaTela::MouseMove { x_norm: 0.95, y_norm: 0.05 },
         EventoEntradaTela::Roda { dx: 0, dy: 120 },
     ];
     for e in &entradas {
         c.enviar(QuadroTela::Entrada(e.clone())).await;
     }
-    esperar_entradas(&fab, 9).await;
+    esperar_entradas(&fab, 10).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     let recebidas: Vec<EventoEntradaTela> = fab.entrada.eventos().into_iter().map(|r| r.evento).collect();
     assert_eq!(
@@ -417,11 +440,24 @@ async fn par_ve_controla_e_e_derrubado() {
             entradas[5].clone(),
             entradas[9].clone(),
             EventoEntradaTela::MouseBotao { botao: BOTAO_ESQUERDO, pressionado: false, x_norm: 0.4, y_norm: 0.4 },
-            entradas[11].clone(),
+            entradas[12].clone(),
+            entradas[13].clone(),
         ]
     );
     assert!(fab.entrada.eventos().iter().all(|r| r.monitor_id == "m1"));
-    assert_eq!(no_a.gerente.portal_tela().sessoes()[0].entradas_bloqueadas_pilula, 3);
+    assert_eq!(no_a.gerente.portal_tela().sessoes()[0].entradas_bloqueadas_pilula, 6);
+    // com sessão em Controlar, a área da pílula não pode ser limpa (nem trocada por retângulo inválido)
+    assert!(no_a.gerente.portal_tela().definir_area_protegida(None).is_err());
+    assert!(
+        no_a.gerente
+            .portal_tela()
+            .definir_area_protegida(Some(AreaProtegida {
+                retangulo: RetanguloProtegido { x0: 0.9, y0: 0.0, x1: f32::NAN, y1: 0.1 },
+                monitor_id: None,
+            }))
+            .is_err()
+    );
+    assert!(no_a.gerente.portal_tela().area_protegida().is_some());
 
     // 10. sem entrada por `decaimento_controle`: volta sozinho para SomenteVer
     let antes = Instant::now();
@@ -498,10 +534,13 @@ async fn par_ve_controla_e_e_derrubado() {
     assert_eq!((resp.largura, resp.altura, resp.modo), (300, 200, ModoTela::SomenteVer));
     assert_eq!(resp.peer_device_id, device_id_a);
     assert_eq!(resp.ws_token.len(), 64);
+    assert_ne!(resp.ponte_id, resp.sessao_id, "a ponte tem id local, nunca o do hospedeiro");
+    assert!(!format!("{resp:?}").contains(&resp.ws_token), "Debug nunca mostra o ws_token");
     let portal_b = Arc::clone(no_b.gerente.portal_tela());
-    assert!(portal_b.cliente_tomar_canal(&resp.sessao_id, "token-errado").is_err());
-    let (tx, mut rx) = portal_b.cliente_tomar_canal(&resp.sessao_id, &resp.ws_token).unwrap();
-    assert!(portal_b.cliente_tomar_canal(&resp.sessao_id, &resp.ws_token).is_err(), "ws_token é de uso único");
+    assert!(portal_b.cliente_tomar_canal(&resp.sessao_id, &resp.ws_token).is_err(), "o id do hospedeiro não abre a ponte");
+    assert!(portal_b.cliente_tomar_canal(&resp.ponte_id, "token-errado").is_err());
+    let (tx, mut rx) = portal_b.cliente_tomar_canal(&resp.ponte_id, &resp.ws_token).unwrap();
+    assert!(portal_b.cliente_tomar_canal(&resp.ponte_id, &resp.ws_token).is_err(), "ws_token é de uso único");
     let saida = tokio::time::timeout(PRAZO, rx.recv()).await.unwrap().unwrap();
     let g = saida.geracao().expect("primeira saída é um quadro binário");
     let SaidaClienteTela::Binario(bytes) = &saida else { unreachable!() };
@@ -666,5 +705,136 @@ async fn backend_indisponivel_responde_erro_claro() {
     let (_c, r) = ClienteTela::abrir(&no_b, no_a.addr(), None).await;
     assert_eq!(codigo_erro(&r), "backend_tela_indisponivel");
     assert!(no_a.gerente.portal_tela().sessoes().is_empty());
+    no_a.gerente.pausar_rede().await.unwrap();
+}
+
+/// Cota de sessões, frame no sentido errado, teclas/botões soltos ao rebaixar e ao encerrar, `ColarTexto` sem
+/// `\n`/`\r` e revogação que corta uma colagem no meio **na hora** (sem esperar a revalidação periódica).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cota_teclas_presas_colar_texto_e_revogacao_imediata() {
+    let tela = TelaSimulada::nova(&[("m1", 256, 128)], CINZA);
+    let fab = FabricaSimulada::nova(tela.clone());
+    // revalidação periódica lenta (30 s): o que derruba aqui é o corte imediato, nunca o tick
+    let tempos = TemposTela {
+        decaimento_controle: Duration::from_secs(60),
+        ociosidade: Duration::from_secs(60),
+        reconferir_politica: Duration::from_secs(30),
+    };
+    let mut no_a = NoTeste::com_tempos("cota-a", Some(fab.clone()), tempos);
+    let no_b = NoTeste::novo("cota-b", None);
+    let no_c = NoTeste::novo("cota-c", None);
+    let criada = no_a.gerente.criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0).await.unwrap();
+    parear(&mut no_a, &no_b, PapelDispositivo::Par, "B").await;
+    parear(&mut no_a, &no_c, PapelDispositivo::Par, "C").await;
+    no_a.salvar_tela(true, true, &[]);
+    let addr = no_a.addr();
+    let id_b = no_a.device_id_de(&no_b.pub_ed25519(&criada.dono_id));
+    let portal = Arc::clone(no_a.gerente.portal_tela());
+
+    // 1. cota: uma sessão por dispositivo (a segunda é recusada antes de abrir a captura)
+    let (mut cb, r) = ClienteTela::abrir(&no_b, addr, None).await;
+    assert!(matches!(r, QuadroTela::Aberta { .. }), "{r:?}");
+    cb.quadro().await;
+    let capturas = tela.capturas();
+    let (_x, r) = ClienteTela::abrir(&no_b, addr, None).await;
+    assert_eq!(codigo_erro(&r), "limite_sessoes_tela");
+    let (mut cc, r) = ClienteTela::abrir(&no_c, addr, None).await;
+    assert!(matches!(r, QuadroTela::Aberta { .. }), "{r:?}");
+    assert_eq!(portal.sessoes().len(), 2);
+    assert!(tela.capturas() >= capturas);
+
+    // 2. um `Quadro` vindo do cliente (sentido errado) derruba a sessão dele
+    cc.enviar(QuadroTela::Quadro { geracao: 1, largura: 10, altura: 10, completo: false, tiles: vec![] }).await;
+    let fim = Instant::now() + PRAZO;
+    while portal.sessoes().len() != 1 {
+        assert!(Instant::now() < fim, "frame no sentido errado derruba a sessão");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 3. teclas e botão presos são soltos ao rebaixar
+    let elevar = |n: &str| QuadroTela::ElevarControle { nonce_cliente: n.into(), expira_em: agora_unix() + 60, assinatura_p256_v2: None };
+    cb.enviar(elevar("n1")).await;
+    assert_eq!(cb.estado().await, (ModoTela::Controlar, None));
+    for e in [
+        EventoEntradaTela::Tecla { codigo: "ControlLeft".into(), pressionado: true, mods: MOD_CTRL },
+        EventoEntradaTela::Tecla { codigo: "KeyC".into(), pressionado: true, mods: MOD_CTRL },
+        EventoEntradaTela::MouseBotao { botao: BOTAO_ESQUERDO, pressionado: true, x_norm: 0.2, y_norm: 0.3 },
+    ] {
+        cb.enviar(QuadroTela::Entrada(e)).await;
+    }
+    esperar_entradas(&fab, 3).await;
+    cb.enviar(QuadroTela::RebaixarVer).await;
+    assert_eq!(cb.estado().await, (ModoTela::SomenteVer, Some("pedido_cliente".into())));
+    esperar_entradas(&fab, 6).await;
+    let soltos: Vec<EventoEntradaTela> = fab.entrada.eventos()[3..].iter().map(|r| r.evento.clone()).collect();
+    assert_eq!(
+        soltos,
+        vec![
+            EventoEntradaTela::MouseBotao { botao: BOTAO_ESQUERDO, pressionado: false, x_norm: 0.2, y_norm: 0.3 },
+            EventoEntradaTela::Tecla { codigo: "ControlLeft".into(), pressionado: false, mods: 0 },
+            EventoEntradaTela::Tecla { codigo: "KeyC".into(), pressionado: false, mods: 0 },
+        ]
+    );
+
+    // 4. `ColarTexto` com `\n`/`\r`: recusado inteiro, nada digitado
+    cb.enviar(elevar("n2")).await;
+    assert_eq!(cb.estado().await, (ModoTela::Controlar, None));
+    fab.entrada.limpar();
+    for texto in ["ls -la\n", "a\rb", "echo\u{0}"] {
+        cb.enviar(QuadroTela::Entrada(EventoEntradaTela::ColarTexto { texto: texto.into() })).await;
+        let q = cb.esperar("erro do colar", |q| matches!(q, QuadroTela::Erro { .. })).await;
+        assert_eq!(codigo_erro(&q), "texto_com_controle");
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(fab.entrada.eventos().is_empty());
+    assert_eq!(fab.entrada.caracteres_digitados(), 0);
+
+    // 5. revogação no meio de uma colagem longa: corta na hora, nada é digitado depois e a tecla presa é solta
+    fab.entrada.definir_atraso_por_caractere(Duration::from_millis(2));
+    cb.enviar(QuadroTela::Entrada(EventoEntradaTela::Tecla { codigo: "ShiftLeft".into(), pressionado: true, mods: MOD_SHIFT })).await;
+    cb.enviar(QuadroTela::Entrada(EventoEntradaTela::ColarTexto { texto: "x".repeat(4000) })).await;
+    let fim = Instant::now() + PRAZO;
+    while fab.entrada.caracteres_digitados() < 20 {
+        assert!(Instant::now() < fim, "a colagem começou");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let t0 = Instant::now();
+    no_a.gerente.revogar_dispositivo(&id_b, Some("notebook perdido".into())).await.unwrap();
+    let n = fab.entrada.caracteres_digitados();
+    assert_eq!(cb.encerramento().await, "dispositivo_revogado");
+    assert!(t0.elapsed() < Duration::from_secs(5), "revogação derruba na hora (a revalidação é de 30 s): {:?}", t0.elapsed());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let depois = fab.entrada.caracteres_digitados();
+    assert!(depois <= n + 1, "nada digitado depois do corte ({n} -> {depois})");
+    assert!(depois < 4000, "a colagem foi interrompida");
+    let eventos: Vec<EventoEntradaTela> = fab.entrada.eventos().into_iter().map(|r| r.evento).collect();
+    assert!(!eventos.iter().any(|e| matches!(e, EventoEntradaTela::ColarTexto { .. })), "colagem não terminou");
+    assert!(
+        eventos.contains(&EventoEntradaTela::Tecla { codigo: "ShiftLeft".into(), pressionado: false, mods: 0 }),
+        "a tecla presa é solta no encerramento: {eventos:?}"
+    );
+    assert!(portal.sessoes().is_empty());
+
+    no_a.gerente.pausar_rede().await.unwrap();
+}
+
+/// Tela do hospedeiro trancada: a sessão cai e nenhuma abre enquanto continuar trancada.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tela_trancada_derruba_e_recusa() {
+    let tela = TelaSimulada::nova(&[("m1", 64, 64)], CINZA);
+    let mut no_a = NoTeste::novo("tranca-a", Some(FabricaSimulada::nova(tela.clone())));
+    let no_b = NoTeste::novo("tranca-b", None);
+    no_a.gerente.criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0).await.unwrap();
+    parear(&mut no_a, &no_b, PapelDispositivo::Par, "B").await;
+    no_a.salvar_tela(true, false, &[]);
+    let (mut c, r) = ClienteTela::abrir(&no_b, no_a.addr(), None).await;
+    assert!(matches!(r, QuadroTela::Aberta { .. }), "{r:?}");
+    tela.definir_bloqueada(true);
+    assert_eq!(c.encerramento().await, "tela_bloqueada");
+    let (_c, r) = ClienteTela::abrir(&no_b, no_a.addr(), None).await;
+    assert_eq!(codigo_erro(&r), "tela_bloqueada");
+    tela.definir_bloqueada(false);
+    let (_c, r) = ClienteTela::abrir(&no_b, no_a.addr(), None).await;
+    assert!(matches!(r, QuadroTela::Aberta { .. }), "{r:?}");
     no_a.gerente.pausar_rede().await.unwrap();
 }

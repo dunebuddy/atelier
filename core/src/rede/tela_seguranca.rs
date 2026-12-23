@@ -4,21 +4,28 @@
 //!   `CHAVES_PREFERENCIAS_GLOBAIS` nem sincroniza. O arquivo leva um selo HMAC-SHA256 (`ring::hmac`) cuja chave mora
 //!   só no chaveiro nativo do SO ([`CHAVEIRO_REDE_CONTA_SELO_TELA`]): quem edita o arquivo sem a chave (um agente, um
 //!   script) não consegue ligar nada; selo ausente/inválido ou chaveiro indisponível = tudo desligado + aviso.
+//!   O selo cobre também a `versao_politica` (monotônica), que fica **também** no chaveiro (junto da chave): restaurar
+//!   um arquivo antigo, ainda que com selo válido, cai fechado (`versao_politica_antiga`). O arquivo tem teto de
+//!   [`MAX_BYTES_CONFIG_TELA`] e o cache é pelo **conteúdo** (BLAKE3), nunca por `mtime + tamanho`; falha do chaveiro
+//!   limpa o cache na hora.
 //! - Política do hospedeiro ([`avaliar_abertura`], [`avaliar_elevacao_par`], [`verificar_elevacao_companion`]):
 //!   `Librarian` e terceiros sempre bloqueados; kill-switch ou opt-in desligado bloqueiam tudo; `Par` do mesmo dono
 //!   vê e (com `permitir_controle`) controla; `Companion` só se listado, e controla só com assinatura ECDSA P-256 da
 //!   chave já fixada, dentro de 120 s e sem replay do `nonce_cliente`.
 //! - [`AreaProtegida`]: retângulo normalizado da pílula `alwaysOnTop` do hospedeiro, onde a entrada remota não chega.
-//! - [`AuditoriaTela`]: linhas JSON locais (início, elevação, colar texto, rebaixamento, encerramento, recusa).
+//! - [`AuditoriaTela`]: linhas JSON locais (início, elevação, colar texto, rebaixamento, encerramento, recusa),
+//!   gravadas por uma thread própria (nunca I/O de disco dentro da task async da sessão).
 
 use std::collections::HashMap;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::Digest as _;
+use zeroize::Zeroizing;
 
 use super::chaveiro::CofreChavesRede;
 use super::companion_rpc::extrair_ponto_p256;
@@ -36,6 +43,9 @@ pub const ARQUIVO_CONFIG_TELA: &str = "tela_remota.json";
 /// Arquivo local de auditoria do Portal de Tela (uma linha JSON por evento).
 pub const ARQUIVO_AUDITORIA_TELA: &str = "tela_auditoria.log";
 
+/// Teto do `tela_remota.json` (conferido antes de ler): acima disso, cai fechado.
+pub const MAX_BYTES_CONFIG_TELA: u64 = 64 * 1024;
+
 /// Teto do arquivo de auditoria antes de girar para `.1`.
 const MAX_BYTES_AUDITORIA: u64 = 2 * 1024 * 1024;
 
@@ -45,14 +55,20 @@ pub const MAX_COMPANIONS_PERMITIDOS: usize = 64;
 /// Teto de nonces lembrados pelo anti-replay.
 const MAX_NONCES_LEMBRADOS: usize = 4096;
 
-const DOMINIO_SELO_CONFIG: &[u8] = b"atelier-tela-config-selo-v1\0";
+/// Validade do cache da configuração antes de reconferir o chaveiro (o conteúdo do arquivo é conferido sempre).
+const TTL_CACHE_CONFIG: Duration = Duration::from_secs(5);
+
+/// v2: o selo cobre a `versao_politica`.
+const DOMINIO_SELO_CONFIG: &[u8] = b"atelier-tela-config-selo-v2\0";
 
 /// Aviso quando o arquivo foi mexido sem selo válido.
 pub const AVISO_SELO_INVALIDO: &str = "selo_invalido";
 /// Aviso quando o chaveiro não pôde ser lido para conferir o selo.
 pub const AVISO_CHAVEIRO_INDISPONIVEL: &str = "chaveiro_indisponivel";
-/// Aviso quando o arquivo não é JSON válido.
+/// Aviso quando o arquivo não é JSON válido (ou passou do teto de tamanho).
 pub const AVISO_ARQUIVO_CORROMPIDO: &str = "arquivo_corrompido";
+/// Aviso quando o arquivo tem selo válido, mas é de uma política mais antiga que a do chaveiro (restaurado).
+pub const AVISO_VERSAO_ANTIGA: &str = "versao_politica_antiga";
 
 /// Opt-in local do Portal de Tela neste hospedeiro.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,11 +82,19 @@ pub struct ConfigTelaRemota {
     /// `device_id` dos Companions liberados a abrir a tela deste hospedeiro (padrão: nenhum).
     #[serde(default)]
     pub companions_permitidos: Vec<String>,
+    /// Versão monotônica da política, atribuída por [`ArmazemConfigTela::salvar`] (o que vier da tela é ignorado).
+    #[serde(default)]
+    pub versao_politica: u64,
 }
 
 impl ConfigTelaRemota {
     /// Ordena, tira duplicatas/vazios e confere tetos.
     pub fn normalizada(mut self) -> ResRede<Self> {
+        if self.companions_permitidos.len() > MAX_COMPANIONS_PERMITIDOS * 4 {
+            return Err(ErroRede::Invalido(format!(
+                "no máximo {MAX_COMPANIONS_PERMITIDOS} Companions liberados"
+            )));
+        }
         for id in &mut self.companions_permitidos {
             *id = id.trim().to_string();
         }
@@ -89,8 +113,9 @@ impl ConfigTelaRemota {
     }
 
     fn bytes_selo(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(64 + self.companions_permitidos.len() * 40);
+        let mut b = Vec::with_capacity(72 + self.companions_permitidos.len() * 40);
         b.extend_from_slice(DOMINIO_SELO_CONFIG);
+        b.extend_from_slice(&self.versao_politica.to_be_bytes());
         b.push(u8::from(self.habilitada));
         b.push(u8::from(self.permitir_controle));
         b.extend_from_slice(&(self.companions_permitidos.len() as u32).to_be_bytes());
@@ -124,12 +149,53 @@ fn calcular_selo(chave: &[u8], cfg: &ConfigTelaRemota) -> Vec<u8> {
     ring::hmac::sign(&k, &cfg.bytes_selo()).as_ref().to_vec()
 }
 
-/// Leitura/gravação selada da [`ConfigTelaRemota`], com cache por `(mtime, tamanho)` do arquivo.
+/// O que fica no chaveiro: chave HMAC (32 bytes) + `versao_politica` (u64 BE).
+struct SegredoSelo {
+    chave: Zeroizing<Vec<u8>>,
+    versao: u64,
+}
+
+impl SegredoSelo {
+    fn de_bytes(b: &[u8]) -> Option<Self> {
+        match b.len() {
+            32 => Some(Self { chave: Zeroizing::new(b.to_vec()), versao: 0 }),
+            40 => {
+                let mut v = [0u8; 8];
+                v.copy_from_slice(&b[32..40]);
+                Some(Self { chave: Zeroizing::new(b[..32].to_vec()), versao: u64::from_be_bytes(v) })
+            }
+            _ => None,
+        }
+    }
+
+    fn para_bytes(&self) -> Zeroizing<Vec<u8>> {
+        let mut b = Zeroizing::new(Vec::with_capacity(40));
+        b.extend_from_slice(&self.chave);
+        b.extend_from_slice(&self.versao.to_be_bytes());
+        b
+    }
+}
+
+struct CacheConfig {
+    /// BLAKE3 do conteúdo do arquivo (`None` = arquivo ausente).
+    hash: Option<[u8; 32]>,
+    em: Instant,
+    estado: EstadoConfigTela,
+}
+
+/// Leitura/gravação selada da [`ConfigTelaRemota`], com cache pelo conteúdo do arquivo.
 pub struct ArmazemConfigTela {
     arquivo: PathBuf,
     chaveiro: Arc<dyn CofreChavesRede>,
-    cache: Mutex<Option<(Option<(SystemTime, u64)>, EstadoConfigTela)>>,
+    cache: Mutex<Option<CacheConfig>>,
+    ttl_cache: Duration,
     gravacao: Mutex<()>,
+}
+
+enum LidoConfig {
+    Ausente,
+    Conteudo(Vec<u8>),
+    Ruim,
 }
 
 impl ArmazemConfigTela {
@@ -138,36 +204,75 @@ impl ArmazemConfigTela {
             arquivo: pasta_atelier.join(ARQUIVO_CONFIG_TELA),
             chaveiro,
             cache: Mutex::new(None),
+            ttl_cache: TTL_CACHE_CONFIG,
             gravacao: Mutex::new(()),
         }
+    }
+
+    /// Troca a validade do cache (testes: `Duration::ZERO` reconfere o chaveiro a cada leitura).
+    pub fn com_ttl_cache(mut self, ttl: Duration) -> Self {
+        self.ttl_cache = ttl;
+        self
     }
 
     pub fn caminho(&self) -> &Path {
         &self.arquivo
     }
 
-    fn assinatura_arquivo(&self) -> Option<(SystemTime, u64)> {
-        std::fs::metadata(&self.arquivo)
-            .ok()
-            .map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()))
+    /// Lê o arquivo com teto de [`MAX_BYTES_CONFIG_TELA`] (conferido no `metadata` e de novo na leitura).
+    fn ler_arquivo(&self) -> LidoConfig {
+        let f = match std::fs::File::open(&self.arquivo) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LidoConfig::Ausente,
+            Err(_) => return LidoConfig::Ruim,
+        };
+        match f.metadata() {
+            Ok(m) if m.is_file() && m.len() <= MAX_BYTES_CONFIG_TELA => {}
+            _ => return LidoConfig::Ruim,
+        }
+        let mut bytes = Vec::with_capacity(4096);
+        if f.take(MAX_BYTES_CONFIG_TELA + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > MAX_BYTES_CONFIG_TELA {
+            return LidoConfig::Ruim;
+        }
+        LidoConfig::Conteudo(bytes)
     }
 
-    /// Configuração efetiva. **Nunca** devolve algo ligado sem selo válido.
+    fn ler_segredo(&self) -> Result<Option<SegredoSelo>, ()> {
+        match self.chaveiro.ler_segredo_local(CHAVEIRO_REDE_CONTA_SELO_TELA) {
+            Ok(Some(b)) => Ok(SegredoSelo::de_bytes(&b)),
+            Ok(None) => Ok(None),
+            Err(_) => Err(()),
+        }
+    }
+
+    /// Configuração efetiva. **Nunca** devolve algo ligado sem selo válido. Chamada bloqueante (disco + chaveiro):
+    /// de dentro de uma task async, use `spawn_blocking`.
     pub fn carregar(&self) -> EstadoConfigTela {
-        let assinatura = self.assinatura_arquivo();
+        let lido = self.ler_arquivo();
+        let hash = match &lido {
+            LidoConfig::Ausente => None,
+            LidoConfig::Conteudo(b) => Some(*blake3::hash(b).as_bytes()),
+            LidoConfig::Ruim => {
+                *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                return Self::fechado(AVISO_ARQUIVO_CORROMPIDO);
+            }
+        };
         {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((a, est)) = cache.as_ref()
-                && *a == assinatura
-                && assinatura.is_some()
+            if let Some(c) = cache.as_ref()
+                && c.hash == hash
+                && c.em.elapsed() < self.ttl_cache
             {
-                return est.clone();
+                return c.estado.clone();
             }
         }
-        let est = self.carregar_sem_cache();
-        // só guarda em cache leitura conclusiva (chaveiro indisponível tenta de novo na próxima)
-        if est.aviso.as_deref() != Some(AVISO_CHAVEIRO_INDISPONIVEL) {
-            *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((assinatura, est.clone()));
+        let est = self.validar(lido);
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if est.aviso.as_deref() == Some(AVISO_CHAVEIRO_INDISPONIVEL) {
+            // chaveiro falhou: nada de cache (nem o antigo) até ele voltar
+            *cache = None;
+        } else {
+            *cache = Some(CacheConfig { hash, em: Instant::now(), estado: est.clone() });
         }
         est
     }
@@ -176,60 +281,85 @@ impl ArmazemConfigTela {
         EstadoConfigTela { config: ConfigTelaRemota::default(), aviso: Some(aviso.to_string()) }
     }
 
-    fn carregar_sem_cache(&self) -> EstadoConfigTela {
-        let texto = match std::fs::read_to_string(&self.arquivo) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return EstadoConfigTela { config: ConfigTelaRemota::default(), aviso: None };
-            }
-            Err(_) => return Self::fechado(AVISO_ARQUIVO_CORROMPIDO),
+    fn validar(&self, lido: LidoConfig) -> EstadoConfigTela {
+        let bytes = match lido {
+            LidoConfig::Ausente => return EstadoConfigTela { config: ConfigTelaRemota::default(), aviso: None },
+            LidoConfig::Ruim => return Self::fechado(AVISO_ARQUIVO_CORROMPIDO),
+            LidoConfig::Conteudo(b) => b,
         };
-        let Ok(arq) = serde_json::from_str::<ArquivoConfigTela>(&texto) else {
+        let Ok(arq) = serde_json::from_slice::<ArquivoConfigTela>(&bytes) else {
             return Self::fechado(AVISO_ARQUIVO_CORROMPIDO);
         };
         let Ok(cfg) = arq.config.normalizada() else {
             return Self::fechado(AVISO_ARQUIVO_CORROMPIDO);
         };
-        let chave = match self.chaveiro.ler_segredo_local(CHAVEIRO_REDE_CONTA_SELO_TELA) {
-            Ok(Some(k)) => k,
+        let segredo = match self.ler_segredo() {
+            Ok(Some(s)) => s,
             Ok(None) => return Self::fechado(AVISO_SELO_INVALIDO),
-            Err(_) => return Self::fechado(AVISO_CHAVEIRO_INDISPONIVEL),
+            Err(()) => return Self::fechado(AVISO_CHAVEIRO_INDISPONIVEL),
         };
         let Ok(selo) = decodificar_hex(arq.selo.trim()) else {
             return Self::fechado(AVISO_SELO_INVALIDO);
         };
-        let esperado = calcular_selo(&chave, &cfg);
+        let esperado = calcular_selo(&segredo.chave, &cfg);
         if !igual_tempo_constante(&selo, &esperado) {
             return Self::fechado(AVISO_SELO_INVALIDO);
+        }
+        if cfg.versao_politica != segredo.versao {
+            return Self::fechado(AVISO_VERSAO_ANTIGA);
         }
         EstadoConfigTela { config: cfg, aviso: None }
     }
 
-    /// Grava a configuração + selo. Sem chaveiro, recusa (nada é ligado sem selo).
+    /// Grava a configuração + selo com a próxima `versao_politica` (a versão vai primeiro para o chaveiro). Sem
+    /// chaveiro, recusa (nada é ligado sem selo).
     pub fn salvar(&self, cfg: ConfigTelaRemota) -> ResRede<EstadoConfigTela> {
-        let cfg = cfg.normalizada()?;
+        let mut cfg = cfg.normalizada()?;
         let _g = self.gravacao.lock().unwrap_or_else(|e| e.into_inner());
-        let chave = match self.chaveiro.ler_segredo_local(CHAVEIRO_REDE_CONTA_SELO_TELA)? {
-            Some(k) if k.len() == 32 => k.to_vec(),
-            _ => {
-                let mut nova = [0u8; 32];
+        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let anterior = self.chaveiro.ler_segredo_local(CHAVEIRO_REDE_CONTA_SELO_TELA)?;
+        let atual = anterior.as_deref().and_then(|b| SegredoSelo::de_bytes(b));
+        let chave = match &atual {
+            Some(s) => s.chave.clone(),
+            None => {
+                let mut nova = Zeroizing::new(vec![0u8; 32]);
                 getrandom::getrandom(&mut nova)
                     .map_err(|e| ErroRede::Cripto(format!("falha CSPRNG ao gerar chave do selo: {e}")))?;
-                self.chaveiro.guardar_segredo_local(CHAVEIRO_REDE_CONTA_SELO_TELA, &nova)?;
-                nova.to_vec()
+                nova
             }
         };
-        let selo = hex_minusculo(&calcular_selo(&chave, &cfg));
-        let arq = ArquivoConfigTela { config: cfg.clone(), selo };
-        let json = serde_json::to_string_pretty(&arq)
-            .map_err(|e| ErroRede::FormatoInvalido(format!("falha ao serializar config de tela: {e}")))?;
+        let versao = atual
+            .as_ref()
+            .map_or(0, |s| s.versao)
+            .checked_add(1)
+            .ok_or_else(|| ErroRede::Invalido("versao_politica esgotada".into()))?;
+        cfg.versao_politica = versao;
+        let novo = SegredoSelo { chave, versao };
+        self.chaveiro.guardar_segredo_local(CHAVEIRO_REDE_CONTA_SELO_TELA, &novo.para_bytes())?;
+        let selo = hex_minusculo(&calcular_selo(&novo.chave, &cfg));
+        let arq = ArquivoConfigTela { config: cfg, selo };
+        let res = serde_json::to_string_pretty(&arq)
+            .map_err(|e| ErroRede::FormatoInvalido(format!("falha ao serializar config de tela: {e}")))
+            .and_then(|json| self.gravar_atomico(json.as_bytes()));
+        if let Err(e) = res {
+            // devolve a versão anterior ao chaveiro (se não der, o arquivo antigo cai fechado: nunca abre)
+            if let Some(b) = anterior {
+                let _ = self.chaveiro.guardar_segredo_local(CHAVEIRO_REDE_CONTA_SELO_TELA, &b);
+            }
+            return Err(e);
+        }
+        drop(_g);
+        Ok(self.carregar())
+    }
+
+    fn gravar_atomico(&self, bytes: &[u8]) -> ResRede<()> {
         if let Some(pai) = self.arquivo.parent() {
             std::fs::create_dir_all(pai)?;
         }
         let tmp = self.arquivo.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
         let res = (|| -> std::io::Result<()> {
             let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-            f.write_all(json.as_bytes())?;
+            f.write_all(bytes)?;
             f.sync_all()?;
             drop(f);
             std::fs::rename(&tmp, &self.arquivo)
@@ -238,9 +368,17 @@ impl ArmazemConfigTela {
             let _ = std::fs::remove_file(&tmp);
             return Err(ErroRede::Io(format!("falha ao gravar {ARQUIVO_CONFIG_TELA}: {e}")));
         }
-        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        Ok(self.carregar())
+        Ok(())
     }
+}
+
+/// Fingerprint curto (SHA-256 do ponto P-256 não comprimido, 8 primeiros bytes em grupos de 4 hex) de uma chave
+/// P-256 fixada, para o Paulo conferir com o que o Companion mostra.
+pub fn fingerprint_p256(chave: &[u8]) -> Result<String, String> {
+    let ponto = extrair_ponto_p256(chave).map_err(|m| m.to_string())?;
+    let h = sha2::Sha256::digest(&ponto[..]);
+    let hex = hex_minusculo(&h[..8]);
+    Ok(hex.as_bytes().chunks(4).map(|c| std::str::from_utf8(c).unwrap_or("")).collect::<Vec<_>>().join(" "))
 }
 
 // ---------- política ----------
@@ -466,22 +604,72 @@ impl Default for TemposTela {
 
 // ---------- auditoria ----------
 
-/// Auditoria local do Portal de Tela (o texto colado nunca é gravado, só o tamanho).
+enum MsgAuditoria {
+    Linha(String),
+    Barreira(std::sync::mpsc::Sender<()>),
+}
+
+/// Auditoria local do Portal de Tela (o texto colado nunca é gravado, só o tamanho). `registrar` só enfileira: uma
+/// thread própria (`atelier-tela-auditoria`) grava no disco, então a task async da sessão nunca bloqueia em I/O.
+/// A thread nasce no primeiro registro e termina quando a auditoria é descartada.
 pub struct AuditoriaTela {
     arquivo: PathBuf,
-    trava: Mutex<()>,
+    fila: Mutex<Option<std::sync::mpsc::Sender<MsgAuditoria>>>,
+}
+
+fn gravar_linha_auditoria(arquivo: &Path, linha: &str) {
+    if std::fs::metadata(arquivo).map(|m| m.len()).unwrap_or(0) > MAX_BYTES_AUDITORIA {
+        let _ = std::fs::rename(arquivo, arquivo.with_extension("log.1"));
+    }
+    if let Some(pai) = arquivo.parent() {
+        let _ = std::fs::create_dir_all(pai);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(arquivo) {
+        let _ = writeln!(f, "{linha}");
+    }
 }
 
 impl AuditoriaTela {
     pub fn nova(pasta_atelier: &Path) -> Self {
-        Self { arquivo: pasta_atelier.join(ARQUIVO_AUDITORIA_TELA), trava: Mutex::new(()) }
+        Self { arquivo: pasta_atelier.join(ARQUIVO_AUDITORIA_TELA), fila: Mutex::new(None) }
     }
 
     pub fn caminho(&self) -> &Path {
         &self.arquivo
     }
 
-    /// Grava uma linha; falha de disco não derruba a sessão (mas é tentada sempre).
+    fn enviar(&self, msg: MsgAuditoria) {
+        let mut g = self.fila.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<MsgAuditoria>();
+            let arquivo = self.arquivo.clone();
+            let criada = std::thread::Builder::new().name("atelier-tela-auditoria".into()).spawn(move || {
+                while let Ok(m) = rx.recv() {
+                    match m {
+                        MsgAuditoria::Linha(l) => gravar_linha_auditoria(&arquivo, &l),
+                        MsgAuditoria::Barreira(ok) => {
+                            let _ = ok.send(());
+                        }
+                    }
+                }
+            });
+            if criada.is_ok() {
+                *g = Some(tx);
+            }
+        }
+        let falhou = match g.as_ref() {
+            Some(tx) => tx.send(msg).err().map(|e| e.0),
+            None => Some(msg),
+        };
+        // sem thread (não deu para criar): grava aqui mesmo, para não perder a linha
+        if let Some(MsgAuditoria::Linha(l)) = falhou {
+            *g = None;
+            drop(g);
+            gravar_linha_auditoria(&self.arquivo, &l);
+        }
+    }
+
+    /// Enfileira uma linha; falha de disco não derruba a sessão (mas é tentada sempre).
     pub fn registrar(&self, evento: &str, sessao_id: &str, peer: &PeerTela, motivo: Option<&str>, extra: serde_json::Value) {
         let linha = json!({
             "em": crate::db::agora(),
@@ -493,16 +681,14 @@ impl AuditoriaTela {
             "motivo": motivo,
             "extra": extra,
         });
-        let _g = self.trava.lock().unwrap_or_else(|e| e.into_inner());
-        if std::fs::metadata(&self.arquivo).map(|m| m.len()).unwrap_or(0) > MAX_BYTES_AUDITORIA {
-            let _ = std::fs::rename(&self.arquivo, self.arquivo.with_extension("log.1"));
-        }
-        if let Some(pai) = self.arquivo.parent() {
-            let _ = std::fs::create_dir_all(pai);
-        }
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&self.arquivo) {
-            let _ = writeln!(f, "{linha}");
-        }
+        self.enviar(MsgAuditoria::Linha(linha.to_string()));
+    }
+
+    /// Espera (até `prazo`) a thread gravar tudo o que já foi registrado. Bloqueante.
+    pub fn aguardar_gravacao(&self, prazo: Duration) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.enviar(MsgAuditoria::Barreira(tx));
+        rx.recv_timeout(prazo).is_ok()
     }
 }
 
@@ -529,6 +715,7 @@ mod testes {
                 habilitada: true,
                 permitir_controle: controle,
                 companions_permitidos: companions.iter().map(|s| s.to_string()).collect(),
+                versao_politica: 1,
             },
             aviso: None,
         }
@@ -546,11 +733,13 @@ mod testes {
                 habilitada: true,
                 permitir_controle: true,
                 companions_permitidos: vec!["b".into(), "a".into(), "a".into(), " ".into()],
+                versao_politica: 999,
             })
             .unwrap();
         assert_eq!(est.aviso, None);
         assert!(est.config.habilitada && est.config.permitir_controle);
         assert_eq!(est.config.companions_permitidos, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(est.config.versao_politica, 1, "a versão vem do chaveiro, nunca da tela");
 
         // outra instância (sem cache) lê igual
         assert_eq!(ArmazemConfigTela::novo(&p, ch.clone()).carregar(), est);
@@ -584,6 +773,110 @@ mod testes {
         assert_eq!(a3.carregar().aviso.as_deref(), Some(AVISO_CHAVEIRO_INDISPONIVEL));
         assert!(a3.salvar(ConfigTelaRemota { habilitada: true, ..Default::default() }).is_err());
         let _ = std::fs::remove_dir_all(&p);
+    }
+
+    #[test]
+    fn versao_politica_impede_restaurar_arquivo_antigo_e_cache_segue_o_conteudo() {
+        let p = pasta();
+        let ch: Arc<dyn CofreChavesRede> = Arc::new(ChaveiroMemoria::novo());
+        let a = ArmazemConfigTela::novo(&p, ch.clone());
+        let caminho = p.join(ARQUIVO_CONFIG_TELA);
+        let v1 = a
+            .salvar(ConfigTelaRemota { habilitada: true, permitir_controle: true, ..Default::default() })
+            .unwrap();
+        assert_eq!(v1.config.versao_politica, 1);
+        let antigo = std::fs::read(&caminho).unwrap();
+        let v2 = a.salvar(ConfigTelaRemota { habilitada: true, ..Default::default() }).unwrap();
+        assert_eq!(v2.config.versao_politica, 2);
+        assert!(!v2.config.permitir_controle);
+        // restaurar o arquivo antigo (selo válido para a v1, mesmo tamanho/mtime não importa): cai fechado
+        std::fs::write(&caminho, &antigo).unwrap();
+        let caiu = a.carregar();
+        assert_eq!(caiu.aviso.as_deref(), Some(AVISO_VERSAO_ANTIGA));
+        assert!(!caiu.config.habilitada && !caiu.config.permitir_controle);
+        assert_eq!(ArmazemConfigTela::novo(&p, ch.clone()).carregar().aviso.as_deref(), Some(AVISO_VERSAO_ANTIGA));
+        // trocar um byte mantendo o tamanho (o antigo cache por mtime+len deixaria passar): o conteúdo é conferido
+        let v3 = a.salvar(ConfigTelaRemota { habilitada: true, ..Default::default() }).unwrap();
+        assert_eq!(v3.aviso, None);
+        let mut bytes = std::fs::read(&caminho).unwrap();
+        let i = bytes.windows(5).position(|w| w == b"false").unwrap();
+        bytes[i..i + 5].copy_from_slice(b"fals ");
+        std::fs::write(&caminho, &bytes).unwrap();
+        assert_ne!(a.carregar().aviso, None);
+        // arquivo acima do teto: nem é lido
+        std::fs::write(&caminho, vec![b' '; (MAX_BYTES_CONFIG_TELA + 1) as usize]).unwrap();
+        assert_eq!(a.carregar().aviso.as_deref(), Some(AVISO_ARQUIVO_CORROMPIDO));
+        let _ = std::fs::remove_dir_all(&p);
+    }
+
+    /// Chaveiro de memória que passa a falhar sob comando.
+    struct ChaveiroInstavel {
+        mem: ChaveiroMemoria,
+        falhar: std::sync::atomic::AtomicBool,
+    }
+
+    impl ChaveiroInstavel {
+        fn conferir(&self) -> ResRede<()> {
+            if self.falhar.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(ErroRede::ChaveiroIndisponivel("simulado".into()));
+            }
+            Ok(())
+        }
+    }
+
+    impl CofreChavesRede for ChaveiroInstavel {
+        fn diagnosticar(&self) -> ResRede<()> {
+            self.conferir()
+        }
+        fn guardar_anel(&self, perfil: &str, anel: &crate::rede::chaveiro::AnelChavesRede) -> ResRede<()> {
+            self.mem.guardar_anel(perfil, anel)
+        }
+        fn carregar_anel(&self, perfil: &str) -> ResRede<Option<crate::rede::chaveiro::AnelChavesRede>> {
+            self.mem.carregar_anel(perfil)
+        }
+        fn apagar_anel(&self, perfil: &str) -> ResRede<()> {
+            self.mem.apagar_anel(perfil)
+        }
+        fn guardar_segredo_local(&self, conta: &str, bytes: &[u8]) -> ResRede<()> {
+            self.conferir()?;
+            self.mem.guardar_segredo_local(conta, bytes)
+        }
+        fn ler_segredo_local(&self, conta: &str) -> ResRede<Option<Zeroizing<Vec<u8>>>> {
+            self.conferir()?;
+            self.mem.ler_segredo_local(conta)
+        }
+    }
+
+    #[test]
+    fn falha_do_chaveiro_invalida_o_cache_na_hora() {
+        let p = pasta();
+        let inst = Arc::new(ChaveiroInstavel { mem: ChaveiroMemoria::novo(), falhar: Default::default() });
+        let ch: Arc<dyn CofreChavesRede> = inst.clone();
+        let a = ArmazemConfigTela::novo(&p, ch.clone()).com_ttl_cache(Duration::ZERO);
+        a.salvar(ConfigTelaRemota { habilitada: true, ..Default::default() }).unwrap();
+        assert!(a.carregar().config.habilitada);
+        inst.falhar.store(true, std::sync::atomic::Ordering::Release);
+        let caiu = a.carregar();
+        assert_eq!(caiu.aviso.as_deref(), Some(AVISO_CHAVEIRO_INDISPONIVEL));
+        assert!(!caiu.config.habilitada, "chaveiro falhou: nada do cache antigo é usado");
+        inst.falhar.store(false, std::sync::atomic::Ordering::Release);
+        assert!(a.carregar().config.habilitada, "a falha não fica em cache");
+        // chave trocada/estragada no chaveiro: cai fechado
+        ch.guardar_segredo_local(CHAVEIRO_REDE_CONTA_SELO_TELA, &[1, 2, 3]).unwrap();
+        assert_eq!(a.carregar().aviso.as_deref(), Some(AVISO_SELO_INVALIDO));
+        let _ = std::fs::remove_dir_all(&p);
+    }
+
+    #[test]
+    fn fingerprint_p256_curto_e_estavel() {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let par = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+        let f = fingerprint_p256(par.public_key().as_ref()).unwrap();
+        assert_eq!(f.len(), 19);
+        assert_eq!(f.split(' ').count(), 4);
+        assert_eq!(f, fingerprint_p256(par.public_key().as_ref()).unwrap());
+        assert!(fingerprint_p256(&[1, 2, 3]).is_err());
     }
 
     #[test]
@@ -714,6 +1007,7 @@ mod testes {
         let p = pasta();
         let a = AuditoriaTela::nova(&p);
         a.registrar("colar_texto", "s1", &peer(PapelDispositivo::Par, "d"), None, json!({ "bytes": 5 }));
+        assert!(a.aguardar_gravacao(Duration::from_secs(5)));
         let t = std::fs::read_to_string(a.caminho()).unwrap();
         let v: serde_json::Value = serde_json::from_str(t.lines().next().unwrap()).unwrap();
         assert_eq!(v["evento"], "colar_texto");

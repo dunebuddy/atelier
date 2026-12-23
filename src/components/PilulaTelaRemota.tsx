@@ -138,18 +138,25 @@ export function PilulaTelaRemota() {
 
     const enviarBounds = () => {
       const el = pilulaRef.current;
-      const w = window.innerWidth;
-      const h = window.innerHeight;
-      if (!el || w <= 0 || h <= 0) return;
+      const tela = window.screen as Screen & { availLeft?: number; availTop?: number };
+      const sw = tela && tela.width > 0 ? tela.width : window.innerWidth;
+      const sh = tela && tela.height > 0 ? tela.height : window.innerHeight;
+      if (!el || sw <= 0 || sh <= 0) return;
       const rect = el.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
 
+      // Coordenadas normalizadas em relação ao monitor físico (descontando availLeft/availTop em monitores secundários)
+      const origemX = Number.isFinite(tela?.availLeft) ? tela.availLeft! : 0;
+      const origemY = Number.isFinite(tela?.availTop) ? tela.availTop! : 0;
+      const winX = Number.isFinite(window.screenX) ? window.screenX - origemX : 0;
+      const winY = Number.isFinite(window.screenY) ? window.screenY - origemY : 0;
+
       // Margem de 4px para proteger a borda da pílula contra cliques tangenciais
       const margem = 4;
-      const x0 = arred4(clamp01((rect.left - margem) / w));
-      const y0 = arred4(clamp01((rect.top - margem) / h));
-      const x1 = arred4(clamp01((rect.right + margem) / w));
-      const y1 = arred4(clamp01((rect.bottom + margem) / h));
+      const x0 = arred4(clamp01((winX + rect.left - margem) / sw));
+      const y0 = arred4(clamp01((winY + rect.top - margem) / sh));
+      const x1 = arred4(clamp01((winX + rect.right + margem) / sw));
+      const y1 = arred4(clamp01((winY + rect.bottom + margem) / sh));
       if (x0 >= x1 || y0 >= y1) return;
 
       const chave = `${x0},${y0},${x1},${y1}`;
@@ -164,11 +171,18 @@ export function PilulaTelaRemota() {
     const obs = typeof ResizeObserver !== "undefined" ? new ResizeObserver(enviarBounds) : null;
     if (pilulaRef.current && obs) obs.observe(pilulaRef.current);
     window.addEventListener("resize", enviarBounds);
+    window.addEventListener("focus", enviarBounds);
+    document.addEventListener("visibilitychange", enviarBounds);
+    // Navegadores/WebViews não disparam evento de movimento da janela; reconfere só enquanto há sessão ativa
+    const timerMovimento = window.setInterval(enviarBounds, 500);
 
     return () => {
       window.cancelAnimationFrame(raf);
+      window.clearInterval(timerMovimento);
       obs?.disconnect();
       window.removeEventListener("resize", enviarBounds);
+      window.removeEventListener("focus", enviarBounds);
+      document.removeEventListener("visibilitychange", enviarBounds);
     };
   }, [sessoes]);
 

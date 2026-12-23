@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 use super::{
-    CANAL_CARGA, CANAL_URGENTE, TTL_VIGENCIA_COMPANION_SEGS, TTL_VIGENCIA_LIBRARIAN_SEGS,
+    CANAL_CARGA, CANAL_TELA, CANAL_URGENTE, TTL_VIGENCIA_COMPANION_SEGS, TTL_VIGENCIA_LIBRARIAN_SEGS,
     TTL_VIGENCIA_PAR_SEGS,
 };
 
@@ -410,6 +410,8 @@ pub fn ordenar_fontes_sync_cofre(candidatos: &[FonteSync]) -> Vec<FonteSync> {
 pub enum CanalTransporte {
     Urgente,
     Carga,
+    /// Portal Remoto de Tela/Janela (#150): sessão dedicada de tiles WebP e entrada remota.
+    Tela,
 }
 
 impl CanalTransporte {
@@ -417,6 +419,7 @@ impl CanalTransporte {
         match self {
             CanalTransporte::Urgente => CANAL_URGENTE,
             CanalTransporte::Carga => CANAL_CARGA,
+            CanalTransporte::Tela => CANAL_TELA,
         }
     }
 
@@ -424,6 +427,7 @@ impl CanalTransporte {
         match b {
             CANAL_URGENTE => Ok(CanalTransporte::Urgente),
             CANAL_CARGA => Ok(CanalTransporte::Carga),
+            CANAL_TELA => Ok(CanalTransporte::Tela),
             outro => Err(ErroRede::FormatoInvalido(format!(
                 "canal de transporte desconhecido: 0x{outro:02x}"
             ))),
@@ -506,6 +510,11 @@ mod testes {
     fn canal_transporte_vai_e_volta() {
         assert_eq!(CanalTransporte::from_byte(CanalTransporte::Urgente.to_byte()).unwrap(), CanalTransporte::Urgente);
         assert_eq!(CanalTransporte::from_byte(CanalTransporte::Carga.to_byte()).unwrap(), CanalTransporte::Carga);
+        assert_eq!(CanalTransporte::from_byte(CanalTransporte::Tela.to_byte()).unwrap(), CanalTransporte::Tela);
+        assert_eq!(CanalTransporte::Urgente.to_byte(), 0x01);
+        assert_eq!(CanalTransporte::Carga.to_byte(), 0x02);
+        assert_eq!(CanalTransporte::Tela.to_byte(), 0x03);
+        assert_eq!(serde_json::to_string(&CanalTransporte::Tela).unwrap(), "\"tela\"");
         assert!(CanalTransporte::from_byte(0xFF).is_err());
     }
 

@@ -85,6 +85,10 @@ use super::sync_cofre::{
     LoteCofre, aplicar_lote_cofre_remoto, ler_lote_cofre_para_peer, validar_limites_lote_cofre,
     validar_lote_cofre_em_memoria,
 };
+use super::tela::QuadroTela;
+use super::tela_captura::FabricaBackendTela;
+use super::tela_seguranca::{ConfigTelaRemota, EstadoConfigTela, PeerTela, TemposTela};
+use super::tela_servidor::{AmbienteHospedeiroTela, IdentidadeHospedeiro, RespostaAbrirTela, ServidorTela};
 use super::sync_p1::{
     aplicar_lote_remoto_com_supressao, caminho_relativo_no_workspace, contar_conflitos_texto_workspace,
     contar_pendencias_workspace, ler_estado_watermark, ler_lote_para_peer, ler_ultimo_seq_recebido,
@@ -888,6 +892,8 @@ pub struct RedeGerente {
     assinaturas_rpc: MapaAssinaturasRpc,
     /// Estado dos RPCs do Companion (entradas opacas, transferências, sinais de atenção, chaves P-256).
     pub(super) companion: EstadoCompanion,
+    /// Portal Remoto de Tela/Janela (#150): sessões de hospedeiro no `CANAL_TELA` e pontes de cliente.
+    portal_tela: Arc<ServidorTela>,
     prox_sub_id: AtomicU64,
     rpcs_cmd_pendentes: Mutex<HashMap<String, ([u8; 32], oneshot::Sender<ConversaCmdResp>)>>,
     bastoes_pendentes: Mutex<HashMap<String, ([u8; 32], oneshot::Sender<ConversaBastaoCeder>)>>,
@@ -947,6 +953,7 @@ impl RedeGerente {
         let caminho_cfg_padrao = pasta_atelier.join(ARQUIVO_CONFIG);
         let estado_cfg = RwLock::new((Arc::clone(&cfg), caminho_cfg_padrao));
         let companion = EstadoCompanion::novo(&pasta_atelier);
+        let portal_tela = Arc::new(ServidorTela::novo(&pasta_atelier, Arc::clone(&chaveiro)));
 
         Self {
             pasta_atelier,
@@ -994,6 +1001,7 @@ impl RedeGerente {
             sujas_tx: Mutex::new(None),
             assinaturas_rpc: Arc::new(Mutex::new(HashMap::new())),
             companion,
+            portal_tela,
             prox_sub_id: AtomicU64::new(1),
             rpcs_cmd_pendentes: Mutex::new(HashMap::new()),
             bastoes_pendentes: Mutex::new(HashMap::new()),
@@ -1072,6 +1080,23 @@ impl RedeGerente {
     pub fn com_watcher_habilitado_teste(mut self, habilitado: bool) -> Self {
         self.watcher_habilitado = habilitado;
         self
+    }
+
+    /// Troca o backend de captura/entrada do Portal de Tela (o `Simulado` nos testes).
+    pub fn com_backend_tela_teste(self, fabrica: Arc<dyn FabricaBackendTela>) -> Self {
+        self.portal_tela.definir_fabrica(fabrica);
+        self
+    }
+
+    /// Encurta os tempos de decaimento/ociosidade do Portal de Tela (testes).
+    pub fn com_tempos_tela_teste(self, tempos: TemposTela) -> Self {
+        self.portal_tela.definir_tempos(tempos);
+        self
+    }
+
+    /// Portal Remoto de Tela/Janela (#150) desta instância.
+    pub fn portal_tela(&self) -> &Arc<ServidorTela> {
+        &self.portal_tela
     }
 
     /// Habilita ou desabilita o discador automático de reconexão P2P (exclusivo para testes de partição).
@@ -3118,6 +3143,7 @@ impl RedeGerente {
             .unwrap_or_default();
         self.revogar_delegacoes_sem_ack(pendentes_ack).await;
         self.parar_ouvintes_e_conexoes().await;
+        self.portal_tela.derrubar_todas("rede_pausada");
         self.invalidar_cache_seguranca_carga();
 
         {
@@ -3249,6 +3275,7 @@ impl RedeGerente {
         // Kill-switch ligado: derruba na hora as assinaturas e transferências do Companion ANTES de reiniciar ouvintes.
         if req.controle_remoto_bloqueado == Some(true) {
             self.encerrar_sessoes_companion();
+            self.portal_tela.derrubar_todas("controle_remoto_bloqueado");
         }
 
         if precisa_reiniciar {
@@ -7207,6 +7234,10 @@ impl RedeGerente {
         };
 
         match entrada {
+            // #150: o canal de tela nunca entra no despachante P1/RPC/carga; vai direto para o Portal de Tela.
+            ConexaoEntrada::Rede(conn) if conn.canal == CanalTransporte::Tela => {
+                self.servir_canal_tela(conn, &identidade).await;
+            }
             ConexaoEntrada::Rede(conn) => {
                 self.registrar_e_servir_conexao_stream(conn, peer_addr, false);
             }
@@ -18374,6 +18405,187 @@ fn proximo_caminho_livre(base_dir: &Path, nome_base: &str) -> PathBuf {
         }
     }
     base_dir.join(format!("{nome_base}-{}", Uuid::new_v4()))
+}
+
+// ---------- Portal Remoto de Tela/Janela (#150, Fatia 1A) ----------
+
+/// Pedido de `POST /api/rede/tela/abrir`: abrir a tela de um `Par` da rede.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ReqAbrirTela {
+    /// `device_id` do `Par` hospedeiro.
+    pub device_id: String,
+    #[serde(default)]
+    pub monitor_id: Option<String>,
+    /// `0`/ausente = sem redução.
+    #[serde(default)]
+    pub largura_max: Option<u16>,
+    #[serde(default)]
+    pub fps_max: Option<u8>,
+    /// Endereço explícito (`ip:porta`); sem ele, usa os endereços conhecidos do par.
+    #[serde(default)]
+    pub endereco: Option<String>,
+}
+
+/// Visão do Portal de Tela para `GET /api/rede/tela/config`.
+#[derive(Clone, Debug, Serialize)]
+pub struct EstadoPortalTelaUi {
+    #[serde(flatten)]
+    pub config: EstadoConfigTela,
+    pub controle_remoto_bloqueado: bool,
+}
+
+impl AmbienteHospedeiroTela for RedeGerente {
+    fn controle_remoto_bloqueado(&self) -> bool {
+        self.cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .preferencias
+            .rede
+            .controle_remoto_bloqueado
+    }
+
+    fn revalidar_peer(&self, device_pub: &[u8; 32]) -> Result<(), String> {
+        self.carregar_contexto_par_rpc_sync(device_pub).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    fn chave_p256_pinada(&self, device_pub: &[u8; 32]) -> Result<Option<Vec<u8>>, String> {
+        self.companion.chave_p256_pinada(device_pub).map_err(|e| e.mensagem.to_string())
+    }
+
+    fn emitir(&self, ev: Value) {
+        self.emitir_tela(ev);
+    }
+}
+
+impl RedeGerente {
+    /// `device_id` deste dispositivo no log de confiança (o que o Companion assina como hospedeiro).
+    fn device_id_no_catalogo(&self, device_pub: &[u8; 32]) -> String {
+        CatalogoDono::abrir(&self.caminho_catalogo())
+            .ok()
+            .and_then(|c| c.obter_dispositivo(device_pub).ok().flatten())
+            .map(|r| r.device_id)
+            .unwrap_or_else(|| hex_minusculo(device_pub))
+    }
+
+    /// Lado hospedeiro de uma conexão `CANAL_TELA`: revalida identidade mTLS + log + dono e entrega ao Portal.
+    async fn servir_canal_tela(
+        self: Arc<Self>,
+        conn: ConexaoAutenticada<tokio_rustls::server::TlsStream<TcpStream>>,
+        identidade: &IdentidadeTransporte,
+    ) {
+        if conn.somente_renovacao {
+            return;
+        }
+        let par_pub = conn.par_pub;
+        let papel_atestado = conn.par_atestado.papel;
+        let dono_peer = conn.par_atestado.dono_id.clone();
+        let proprio_pub = identidade.device_pub();
+        let dono_proprio = identidade.atestado.dono_id.clone();
+        let g = Arc::clone(&self);
+        let ctx = tokio::task::spawn_blocking(move || {
+            let reg = g.carregar_contexto_par_rpc_sync(&par_pub).map(|(r, _, _)| r);
+            (reg, g.device_id_no_catalogo(&proprio_pub))
+        })
+        .await;
+        let Ok((Ok(reg), device_id_proprio)) = ctx else {
+            return; // revogado/suspenso/desconhecido: fecha sem resposta
+        };
+        if reg.papel != papel_atestado {
+            return;
+        }
+        let peer = PeerTela {
+            device_pub: par_pub,
+            device_id: reg.device_id,
+            nome: reg.nome,
+            papel: reg.papel,
+            dono_id: dono_peer,
+        };
+        let ident = IdentidadeHospedeiro { device_id: device_id_proprio, dono_id: dono_proprio };
+        let portal = Arc::clone(&self.portal_tela);
+        let amb: Arc<dyn AmbienteHospedeiroTela> = self;
+        tokio::spawn(portal.atender_hospedeiro(amb, ident, peer, conn.into_inner()));
+    }
+
+    /// Configuração do Portal de Tela (com aviso quando caiu fechado por selo inválido).
+    pub fn tela_config(&self) -> EstadoPortalTelaUi {
+        EstadoPortalTelaUi {
+            config: self.portal_tela.config(),
+            controle_remoto_bloqueado: AmbienteHospedeiroTela::controle_remoto_bloqueado(self),
+        }
+    }
+
+    /// Grava a configuração local selada (desligar derruba as sessões abertas).
+    pub fn tela_salvar_config(&self, cfg: ConfigTelaRemota) -> ResRede<EstadoPortalTelaUi> {
+        self.portal_tela.salvar_config(cfg)?;
+        self.emitir_tela(json!({ "acao": "rede", "evento": "tela_config_mudou" }));
+        Ok(self.tela_config())
+    }
+
+    /// Abre a tela de um `Par` (lado cliente) e devolve `sessao_id` + `ws_token` para o WebSocket local.
+    pub async fn tela_abrir_cliente(self: &Arc<Self>, req: ReqAbrirTela) -> ResRede<RespostaAbrirTela> {
+        let device_id = req.device_id.trim().to_string();
+        if device_id.is_empty() {
+            return Err(ErroRede::Invalido("device_id do hospedeiro é obrigatório".into()));
+        }
+        let fps = req.fps_max.unwrap_or(10);
+        let abrir = QuadroTela::Abrir {
+            monitor_id: req.monitor_id.clone(),
+            largura_max: req.largura_max.unwrap_or(0),
+            fps_max: fps,
+        };
+        // valida o quadro antes de discar (fps fora da faixa etc.)
+        abrir.codificar()?;
+        let g = Arc::clone(self);
+        let alvo = device_id.clone();
+        let (reg, enderecos) = tokio::task::spawn_blocking(move || -> ResRede<(RegistroDispositivo, Vec<String>)> {
+            let cat = CatalogoDono::abrir(&g.caminho_catalogo())?;
+            let estado = cat.reconstruir_estado_atual()?;
+            let reg = estado
+                .dispositivos
+                .values()
+                .find(|r| r.device_id == alvo)
+                .cloned()
+                .ok_or_else(|| ErroRede::Invalido("dispositivo não encontrado na rede".into()))?;
+            if estado.revogados.contains(&reg.device_pub) || reg.status != EstadoDispositivo::Ativo {
+                return Err(ErroRede::DispositivoRevogado("dispositivo revogado ou inativo".into()));
+            }
+            Ok((reg.clone(), reg.enderecos))
+        })
+        .await
+        .map_err(|e| ErroRede::Io(format!("falha ao consultar o catálogo: {e}")))??;
+        if reg.papel != PapelDispositivo::Par {
+            return Err(ErroRede::NaoAutorizado("só a tela de um Par pode ser aberta pelo desktop".into()));
+        }
+        let mut candidatos: Vec<SocketAddr> = Vec::new();
+        if let Some(e) = req.endereco.as_deref() {
+            candidatos.push(e.trim().parse().map_err(|_| ErroRede::Invalido("endereço inválido".into()))?);
+        }
+        if let Some(a) = self.enderecos_escuta_par.lock().unwrap_or_else(|e| e.into_inner()).get(&reg.device_pub) {
+            candidatos.push(*a);
+        }
+        for a in ordenar_enderecos_candidatos(&enderecos, &self.enderecos_ouvintes(), self.permitir_loopback_teste) {
+            if !candidatos.contains(&a) {
+                candidatos.push(a);
+            }
+        }
+        if candidatos.is_empty() {
+            return Err(ErroRede::Transporte("nenhum endereço conhecido para este dispositivo".into()));
+        }
+        let mut ultimo = ErroRede::Transporte("não foi possível conectar".into());
+        for addr in candidatos {
+            match self.conectar_par(addr, CanalTransporte::Tela).await {
+                Ok(conn) if conn.par_pub == reg.device_pub => {
+                    return self
+                        .portal_tela
+                        .abrir_cliente(conn.into_inner(), abrir, reg.device_id.clone(), reg.nome.clone())
+                        .await;
+                }
+                Ok(_) => ultimo = ErroRede::NaoAutorizado("o endereço respondeu com outro dispositivo".into()),
+                Err(e) => ultimo = e,
+            }
+        }
+        Err(ultimo)
+    }
 }
 
 #[cfg(test)]

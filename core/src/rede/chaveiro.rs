@@ -219,6 +219,34 @@ pub trait CofreChavesRede: Send + Sync {
     /// Descarta caches em RAM e libera o disjuntor de chaveiro trancado, para a próxima chamada
     /// consultar o SO de novo. Chamar em ação **explícita** do usuário ("tentar de novo"), nunca em laço.
     fn invalidar_cache(&self) {}
+
+    /// Grava um segredo pequeno **local desta máquina** (nunca sincronizado) na conta `conta`
+    /// (ex.: a chave HMAC do selo da `ConfigTelaRemota`, #150). Sem implementação: falha fechado.
+    fn guardar_segredo_local(&self, conta: &str, _bytes: &[u8]) -> ResRede<()> {
+        Err(ErroRede::ChaveiroIndisponivel(format!(
+            "este chaveiro não guarda segredos locais ('{conta}')"
+        )))
+    }
+
+    /// Lê um segredo local gravado por [`Self::guardar_segredo_local`]; `Ok(None)` se não existir.
+    fn ler_segredo_local(&self, conta: &str) -> ResRede<Option<Zeroizing<Vec<u8>>>> {
+        Err(ErroRede::ChaveiroIndisponivel(format!(
+            "este chaveiro não guarda segredos locais ('{conta}')"
+        )))
+    }
+}
+
+/// Recusa contas de segredo local que colidiriam com as do anel (`<perfil>:meta`, `:idx:`, `:k:`).
+fn conta_segredo_local_valida(conta: &str) -> ResRede<()> {
+    let ok = conta.starts_with(crate::contratos_v1::CHAVEIRO_REDE_PREFIXO_SEGREDO_LOCAL)
+        && conta.len() <= 128
+        && !conta.ends_with(":meta")
+        && !conta.contains(":idx:")
+        && !conta.contains(":k:");
+    if !ok {
+        return Err(ErroRede::Invalido(format!("conta de segredo local inválida: '{conta}'")));
+    }
+    Ok(())
 }
 
 // ---------- particionamento e serialização compacta (entradas <= 1500 bytes) ----------
@@ -826,6 +854,18 @@ impl BackendChaveiro for ChaveiroNativo {
 }
 
 impl CofreChavesRede for ChaveiroNativo {
+    fn guardar_segredo_local(&self, conta: &str, bytes: &[u8]) -> ResRede<()> {
+        conta_segredo_local_valida(conta)?;
+        let _g = self.voo_unico();
+        gravar_seguro(self, conta, bytes)
+    }
+
+    fn ler_segredo_local(&self, conta: &str) -> ResRede<Option<Zeroizing<Vec<u8>>>> {
+        conta_segredo_local_valida(conta)?;
+        let _g = self.voo_unico();
+        self.ler_entrada(conta)
+    }
+
     fn diagnosticar(&self) -> ResRede<()> {
         if self.diagnostico_em_cache() {
             return Ok(());
@@ -956,6 +996,16 @@ impl BackendChaveiro for ChaveiroMemoria {
 }
 
 impl CofreChavesRede for ChaveiroMemoria {
+    fn guardar_segredo_local(&self, conta: &str, bytes: &[u8]) -> ResRede<()> {
+        conta_segredo_local_valida(conta)?;
+        gravar_seguro(self, conta, bytes)
+    }
+
+    fn ler_segredo_local(&self, conta: &str) -> ResRede<Option<Zeroizing<Vec<u8>>>> {
+        conta_segredo_local_valida(conta)?;
+        self.ler_entrada(conta)
+    }
+
     fn diagnosticar(&self) -> ResRede<()> {
         Ok(())
     }

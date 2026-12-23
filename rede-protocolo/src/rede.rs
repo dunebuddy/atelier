@@ -2,6 +2,7 @@ pub mod contratos_v1;
 pub mod cripto;
 pub mod log_dispositivos;
 pub mod pareamento;
+pub mod tela;
 pub mod tipos;
 pub mod transporte;
 pub mod vigencia;
@@ -29,6 +30,9 @@ pub const CANAL_URGENTE: u8 = 0x01;
 
 /// 1º byte pós-autenticação que identifica o canal de carga (chunks P0/P2).
 pub const CANAL_CARGA: u8 = 0x02;
+
+/// 1º byte pós-autenticação que identifica o canal do Portal Remoto de Tela/Janela (#150): tiles WebP + entrada.
+pub const CANAL_TELA: u8 = 0x03;
 
 /// Teto máximo de vigência para um `par` (180 dias).
 pub const TTL_VIGENCIA_PAR_SEGS: i64 = 180 * 86_400;

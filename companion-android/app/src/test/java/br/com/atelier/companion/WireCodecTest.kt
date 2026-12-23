@@ -11,6 +11,7 @@ import br.com.atelier.companion.data.wire.DiffUnificadoWire
 import br.com.atelier.companion.data.wire.EntradaPastaTrabalhoWire
 import br.com.atelier.companion.data.wire.MensagemSwarmWire
 import br.com.atelier.companion.data.wire.OpStreaming
+import br.com.atelier.companion.data.wire.ParRedeWire
 import br.com.atelier.companion.data.wire.PlanoItemWire
 import br.com.atelier.companion.data.wire.QuadroRpc
 import br.com.atelier.companion.data.wire.RpcCompanionRepository
@@ -745,4 +746,68 @@ class WireCodecTest {
                 }
             }
         }
+
+    private val paresDeExemplo =
+        listOf(
+            ParRedeWire("pc-1", "Arch", listOf("192.168.1.10:7478", "100.64.0.1:7478"), true, listOf("ws-a"), true),
+            ParRedeWire("pc-2", "Notebook", emptyList(), false, emptyList()),
+        )
+
+    @Test
+    fun `companion_estado_rede faz round-trip e mantem a chave congelada bancadas_autorizadas`() {
+        val ida =
+            QuadroRpc.CompanionEstadoRede(
+                bancadasAutorizadas = listOf("ws-a", "ws-b"),
+                somenteLeitura = true,
+                paresRede = paresDeExemplo,
+                temaAtivo = "nord",
+            )
+        val json = CodecQuadrosRpc.serializar(ida)
+        val obj = JSONObject(json)
+        assertEquals("companion_estado_rede", obj.getString("tipo"))
+        // contrato v1 congelado: a chave do fio continua "bancadas_autorizadas"
+        assertEquals(2, obj.getJSONArray("bancadas_autorizadas").length())
+        assertFalse(obj.has("workspaces_autorizados"))
+        assertEquals(ida, CodecQuadrosRpc.desserializar(json))
+    }
+
+    @Test
+    fun `companion_estado_rede do desktop tolera campos ausentes e ignora pares sem id`() {
+        val q =
+            CodecQuadrosRpc.desserializar(
+                """{"tipo":"companion_estado_rede","pares_rede":[{"nome":"sem id"},
+                    {"device_id":"pc-9","nome":"Mesa","online":true,"local":false}]}"""
+            ) as QuadroRpc.CompanionEstadoRede
+        assertEquals(emptyList<String>(), q.bancadasAutorizadas)
+        assertFalse(q.somenteLeitura)
+        assertNull(q.temaAtivo)
+        assertEquals(listOf("pc-9"), q.paresRede.map { it.deviceId })
+        assertTrue(q.paresRede.single().online)
+        assertEquals(emptyList<String>(), q.paresRede.single().enderecos)
+    }
+
+    @Test
+    fun `companion_hello_resp le pares_rede e continua valido sem o campo`() {
+        val comPares =
+            CodecQuadrosRpc.desserializar(
+                """{"tipo":"companion_hello_resp","ok":true,"mandatario_device_id":"pc-1","mandatario_nome":"Arch",
+                    "rota":"LAN","vigencia_ate":1,"bancadas_autorizadas":["ws-a"],
+                    "pares_rede":[{"device_id":"pc-1","nome":"Arch","enderecos":["192.168.1.10:7478"],
+                    "online":true,"escopos":["ws-a"],"local":true}]}"""
+            ) as QuadroRpc.CompanionHelloResp
+        val par = comPares.paresRede.single()
+        assertEquals(ParRedeWire("pc-1", "Arch", listOf("192.168.1.10:7478"), true, listOf("ws-a"), true), par)
+
+        val antigo =
+            CodecQuadrosRpc.desserializar(
+                """{"tipo":"companion_hello_resp","ok":true,"mandatario_device_id":"pc-1","mandatario_nome":"Arch",
+                    "rota":"LAN","vigencia_ate":1}"""
+            ) as QuadroRpc.CompanionHelloResp
+        assertEquals(emptyList<ParRedeWire>(), antigo.paresRede)
+        // sem pares o quadro serializado não ganha a chave nova (servidor antigo ignora de qualquer jeito)
+        assertFalse(JSONObject(CodecQuadrosRpc.serializar(antigo)).has("pares_rede"))
+
+        val ida = QuadroRpc.CompanionHelloResp(true, "pc-1", "Arch", "LAN", 1L, paresRede = paresDeExemplo)
+        assertEquals(ida, CodecQuadrosRpc.desserializar(CodecQuadrosRpc.serializar(ida)))
+    }
 }

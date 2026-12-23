@@ -40,6 +40,19 @@ fun interface PonteTransporte {
 
     /** Solicita cancelamento da transferência P0 ativa no transporte. */
     suspend fun cancelarCargaP0() {}
+
+    /**
+     * Guarda no estado pareado (cifrado) os endereços mais frescos dos computadores da rede
+     * (`pares_rede` do hello e do push `companion_estado_rede`), para reconectar em qualquer um.
+     */
+    suspend fun registrarParesRede(pares: List<ParEstado>) {}
+
+    /**
+     * Multi-PC: derruba a conexão atual e conecta no computador [deviceId]. Se ele não responde,
+     * volta a qualquer outro `Par` online. `true` se o transporte ficou conectado (em qualquer PC);
+     * quem chamou descobre o PC efetivo pelo `companion_hello` seguinte.
+     */
+    suspend fun conectarNoPar(deviceId: String): Boolean = false
 }
 
 object PonteTransporteInativa : PonteTransporte {

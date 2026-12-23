@@ -6,6 +6,9 @@ import kotlinx.coroutines.flow.StateFlow
 
 private val SEM_CARGA = MutableStateFlow(false)
 private val SEM_FILA = MutableStateFlow<List<ItemFila>>(emptyList())
+private val SEM_PARES = MutableStateFlow<List<ParRede>>(emptyList())
+private val SEM_WORKSPACES = MutableStateFlow<List<String>>(emptyList())
+private val SEM_ATIVO = MutableStateFlow<String?>(null)
 
 interface CompanionRepository {
     val tema: StateFlow<Tema>
@@ -26,6 +29,22 @@ interface CompanionRepository {
     val canais: StateFlow<List<CanalSwarm>>
     val mensagens: StateFlow<List<MensagemSwarm>>
 
+    /** Computadores `Par` da Rede Pessoal vistos por este celular (Multi-PC); o atual traz `atual = true`. */
+    val paresRede: StateFlow<List<ParRede>>
+        get() = SEM_PARES
+
+    /** Ids dos Workspaces que o PC liberou a este celular; muda ao vivo, sem reconectar. */
+    val workspacesAutorizados: StateFlow<List<String>>
+        get() = SEM_WORKSPACES
+
+    /** Workspace em exibição; `null` enquanto nenhum foi liberado ("Aguardando Workspaces"). */
+    val workspaceAtivo: StateFlow<String?>
+        get() = SEM_ATIVO
+
+    /** `true` quando o PC restringiu este celular a somente leitura. */
+    val somenteLeitura: StateFlow<Boolean>
+        get() = SEM_CARGA
+
     /** Mensagens enviadas com o agente já trabalhando, aguardando a vez ("Na fila"). */
     val fila: StateFlow<List<ItemFila>>
         get() = SEM_FILA
@@ -45,6 +64,15 @@ interface CompanionRepository {
     /** `true` quando a última página anterior falhou: pausa o disparo automático por scroll (o botão manual segue). */
     val erroAnteriores: StateFlow<Boolean>
         get() = SEM_CARGA
+
+    /**
+     * Troca o Workspace ativo: limpa fio, fila e plano do anterior e carrega conversas e Swarm do novo.
+     * Ignora ids que o PC não liberou a este celular.
+     */
+    suspend fun selecionarWorkspace(workspaceId: String) {}
+
+    /** Multi-PC: reconecta no computador [deviceId] da Rede Pessoal (o atual segue valendo se ele não responde). */
+    suspend fun conectarNoPc(deviceId: String) {}
 
     suspend fun parearDemo()
 

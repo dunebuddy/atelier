@@ -70,6 +70,8 @@ class MainActivity : ComponentActivity() {
                                     aoParear = sessao::parearComQrReal,
                                     aoReconectar = sessao::reconectarReal,
                                     aoDesparear = sessao::desparear,
+                                    aoConectarPorNome = sessao::conectarPorNomeOuIp,
+                                    aoCancelarIngresso = sessao::cancelarIngressoDireto,
                                 )
                             } else ConversaHostScreen(sessao, estado)
                         }

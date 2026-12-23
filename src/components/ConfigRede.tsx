@@ -363,6 +363,7 @@ export function SecaoRede({
             candidato_nome: ev.candidato_nome ?? "Novo aparelho",
             candidato_os: ev.candidato_os ?? "",
             papel: ev.papel ?? "par",
+            origem_ip: ev.origem_ip ?? null,
           });
         }
       } else if (ev.evento === "pareamento_concluido") {
@@ -697,7 +698,9 @@ export function SecaoRede({
         avisar(
           metodo === "qr"
             ? "Pedido via QR Code autorizado. Concluindo pareamento…"
-            : "Código de segurança confirmado. Concluindo pareamento…",
+            : metodo === "ingresso_direto"
+              ? "Ingresso direto aceito. Concluindo a conexão…"
+              : "Código de segurança confirmado. Concluindo pareamento…",
         );
       } else {
         avisar("Pareamento recusado.");
@@ -2100,7 +2103,9 @@ export function SecaoRede({
                   <strong>
                     {aprovacaoPendente.metodo === "qr"
                       ? "Pedido via QR Code aguardando sua aprovação"
-                      : "Novo aparelho aguardando aprovação — confira o SAS de 6 dígitos"}
+                      : aprovacaoPendente.metodo === "ingresso_direto"
+                        ? "Aparelho quer conectar ao Warp — confira o código de 6 dígitos"
+                        : "Novo aparelho aguardando aprovação — confira o SAS de 6 dígitos"}
                   </strong>
                   <div className="rede-meta">
                     <span>
@@ -2109,8 +2114,13 @@ export function SecaoRede({
                     </span>
                     <span className="selo cor-purple">{rotuloPapel(aprovacaoPendente.papel)}</span>
                     <span className="selo cor-blue">
-                      {aprovacaoPendente.metodo === "qr" ? "QR Code" : "PAKE"}
+                      {aprovacaoPendente.metodo === "qr"
+                        ? "QR Code"
+                        : aprovacaoPendente.metodo === "ingresso_direto"
+                          ? "Ingresso direto"
+                          : "PAKE"}
                     </span>
+                    {aprovacaoPendente.origem_ip && <span className="selo">IP {aprovacaoPendente.origem_ip}</span>}
                   </div>
                   {aprovacaoPendente.metodo === "qr" ? (
                     <p className="dica" style={{ margin: 0, color: "var(--texto)" }}>

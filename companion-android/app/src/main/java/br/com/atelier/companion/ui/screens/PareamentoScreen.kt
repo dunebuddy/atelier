@@ -9,11 +9,18 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import br.com.atelier.companion.BuildConfig
+import br.com.atelier.companion.model.DesafioIngresso
 import br.com.atelier.companion.platform.network.EstadoPareamento
 import br.com.atelier.companion.platform.qr.LeitorQrDialog
 import br.com.atelier.companion.theme.*
@@ -27,9 +34,16 @@ fun PareamentoScreen(
     aoParear: (String) -> Unit = {},
     aoReconectar: () -> Unit = {},
     aoDesparear: () -> Unit = {},
+    aoConectarPorNome: (String) -> Unit = {},
+    aoCancelarIngresso: () -> Unit = {},
 ) {
-    val ocupado = situacao is EstadoPareamento.Pareando || situacao is EstadoPareamento.Reconectando
+    val ocupado =
+        situacao is EstadoPareamento.Pareando ||
+            situacao is EstadoPareamento.Reconectando ||
+            situacao is EstadoPareamento.Procurando ||
+            situacao is EstadoPareamento.AguardandoAprovacao
     var etapa by rememberSaveable { mutableStateOf("") }
+    var host by rememberSaveable { mutableStateOf("") }
     Column(
         Modifier.fillMaxSize()
             .testTag("tela_pareamento")
@@ -57,6 +71,9 @@ fun PareamentoScreen(
         when (situacao) {
             EstadoPareamento.Pareando -> StatusPareamento("Pareando com o PC…")
             EstadoPareamento.Reconectando -> StatusPareamento("Conectando ao PC…")
+            EstadoPareamento.Procurando -> StatusPareamento("Procurando o PC…")
+            is EstadoPareamento.AguardandoAprovacao ->
+                AguardandoAceite(situacao.desafio, aoCancelarIngresso)
             is EstadoPareamento.Erro ->
                 Text(
                     situacao.mensagem,
@@ -81,7 +98,41 @@ fun PareamentoScreen(
             }
             Spacer(Modifier.height(12.dp))
         }
-        Button(
+        if (situacao !is EstadoPareamento.AguardandoAprovacao) {
+            val podeConectar = !ocupado && host.isNotBlank()
+            OutlinedTextField(
+                host,
+                { host = it },
+                Modifier.fillMaxWidth().testTag("campo_ingresso_direto"),
+                enabled = !ocupado,
+                singleLine = true,
+                shape = formas.medium,
+                leadingIcon = { Icon(Icons.Outlined.Computer, null) },
+                placeholder = { Text("Nome do PC ou IP (ex.: weltall ou 192.168.1.10)") },
+                keyboardOptions =
+                    KeyboardOptions(
+                        keyboardType = KeyboardType.Uri,
+                        imeAction = ImeAction.Go,
+                        autoCorrectEnabled = false,
+                    ),
+                keyboardActions =
+                    KeyboardActions(onGo = { if (podeConectar) aoConectarPorNome(host.trim()) }),
+            )
+            Spacer(Modifier.height(12.dp))
+            Button(
+                { aoConectarPorNome(host.trim()) },
+                Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("btn_ingresso_direto"),
+                enabled = podeConectar,
+                shape = formas.medium,
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            ) {
+                Text("Conectar", textAlign = TextAlign.Center)
+            }
+            Spacer(Modifier.height(20.dp))
+            Text("ou, se preferir", style = tipos.labelMedium, color = cores.textSecondary)
+            Spacer(Modifier.height(12.dp))
+        }
+        OutlinedButton(
             { etapa = "qr" },
             Modifier.fillMaxWidth().heightIn(min = 56.dp),
             enabled = !ocupado,
@@ -90,7 +141,7 @@ fun PareamentoScreen(
         ) {
             Icon(Icons.Outlined.QrCodeScanner, null)
             Spacer(Modifier.width(12.dp))
-            Text("Ler QR Code", textAlign = TextAlign.Center)
+            Text("Ler QR Code", color = cores.textPrimary, textAlign = TextAlign.Center)
         }
         Spacer(Modifier.height(12.dp))
         OutlinedButton(
@@ -122,6 +173,41 @@ fun PareamentoScreen(
             etapa = ""
             aoParear(qrTexto)
         }
+    }
+}
+
+/** Cartão da etapa 2 do ingresso direto: o código para conferir enquanto o PC não aceita. */
+@Composable
+private fun AguardandoAceite(desafio: DesafioIngresso, cancelar: () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth()
+            .padding(bottom = 16.dp)
+            .clip(formas.medium)
+            .background(cores.surfaceRaised)
+            .padding(20.dp)
+            .testTag("cartao_aguardando_aceite"),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(desafio.nomeServidor, style = tipos.titleMedium, textAlign = TextAlign.Center)
+        Text(
+            desafio.sasAgrupado,
+            Modifier.testTag("sas_ingresso_direto"),
+            style =
+                tipos.displaySmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 44.sp,
+                    letterSpacing = 4.sp,
+                ),
+        )
+        Text(
+            "Confirme este código e clique em Aceitar no seu computador",
+            style = tipos.bodyMedium,
+            color = cores.textSecondary,
+            textAlign = TextAlign.Center,
+        )
+        CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+        TextButton(cancelar, Modifier.testTag("btn_cancelar_ingresso")) { Text("Cancelar") }
     }
 }
 

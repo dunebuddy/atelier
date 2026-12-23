@@ -5,6 +5,13 @@ import br.com.atelier.companion.model.*
 internal object Cenario {
     const val painel = "a3f9c21"
     const val canal = "arquitetura"
+    val workspaces = listOf("c0ffee01-demo-a", "c0ffee02-demo-b")
+    val pares =
+        listOf(
+            ParRede("arch", "Arch", listOf("192.168.1.10:7478"), online = true, escopos = workspaces, atual = true),
+            ParRede("notebook", "Notebook", listOf("192.168.1.22:7478"), online = true, escopos = workspaces),
+            ParRede("mesa", "Mesa", emptyList(), online = false, escopos = emptyList()),
+        )
     const val comando = "psql -d custos -v ON_ERROR_STOP=1 -f artefatos/custos.sql"
     val conversas =
         listOf(

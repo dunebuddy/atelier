@@ -28,6 +28,10 @@ class PreviewCompanionRepository(
     override val tarefas = MutableStateFlow(Cenario.tarefas)
     override val canais = MutableStateFlow(Cenario.canais)
     override val mensagens = MutableStateFlow(Cenario.mensagens)
+    override val workspacesAutorizados = MutableStateFlow(Cenario.workspaces)
+    override val workspaceAtivo = MutableStateFlow<String?>(Cenario.workspaces.first())
+    override val somenteLeitura = MutableStateFlow(false)
+    override val paresRede = MutableStateFlow(Cenario.pares)
     override val pergunta =
         MutableStateFlow(
             CartaoPergunta(
@@ -75,6 +79,18 @@ class PreviewCompanionRepository(
                 }
                 decidir(cartao, "expirada")
             }
+        }
+    }
+
+    override suspend fun selecionarWorkspace(workspaceId: String) {
+        if (workspaceId in workspacesAutorizados.value) workspaceAtivo.value = workspaceId
+    }
+
+    override suspend fun conectarNoPc(deviceId: String) {
+        val alvo = paresRede.value.find { it.deviceId == deviceId && it.online } ?: return
+        paresRede.update { l -> l.map { it.copy(atual = it.deviceId == deviceId) } }
+        conexao.update { c ->
+            c?.copy(mandatario = c.mandatario.copy(deviceId = alvo.deviceId, nome = alvo.nome, ultimoContato = agora()))
         }
     }
 

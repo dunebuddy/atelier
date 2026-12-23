@@ -24,6 +24,20 @@ import org.json.JSONTokener
  * Workspace; `tem_workspace` diz se a conversa tem pasta de trabalho (arquivos), não é o Workspace.
  * Renomear qualquer literal quebra o pareamento com PCs na v0.7.5.
  */
+/**
+ * Computador `Par` da Rede Pessoal no fio (`pares_rede` do `companion_hello_resp` e do
+ * `companion_estado_rede`). [escopos] são Workspaces já liberados a este celular que o computador
+ * tem; [local] marca o computador que respondeu a sessão.
+ */
+data class ParRedeWire(
+    val deviceId: String,
+    val nome: String,
+    val enderecos: List<String> = emptyList(),
+    val online: Boolean = false,
+    val escopos: List<String> = emptyList(),
+    val local: Boolean = false,
+)
+
 /** Operação de entrega de `conversa_streaming` no delta v0.6.0. */
 enum class OpStreaming(val wire: String) {
     TUDO("tudo"),
@@ -325,11 +339,31 @@ sealed interface QuadroRpc {
         val erro: String? = null,
         /** Slug do tema ativo no desktop; ausente em servidores antigos. */
         val temaAtivo: String? = null,
+        /** Computadores `Par` da Rede Pessoal (Multi-PC); ausente em servidores antigos. */
+        val paresRede: List<ParRedeWire> = emptyList(),
     ) : QuadroRpc {
         override val tipo: String = TIPO
 
         companion object {
             const val TIPO = "companion_hello_resp"
+        }
+    }
+
+    /**
+     * Push do PC sem pedido (nada de reconectar): mudou o que o celular pode ver, o modo somente
+     * leitura, os computadores da rede ou o tema. Contrato v1 congelado: a chave dos Workspaces
+     * autorizados continua `"bancadas_autorizadas"`.
+     */
+    data class CompanionEstadoRede(
+        val bancadasAutorizadas: List<String>,
+        val somenteLeitura: Boolean,
+        val paresRede: List<ParRedeWire>,
+        val temaAtivo: String? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "companion_estado_rede"
         }
     }
 
@@ -697,6 +731,15 @@ object CodecQuadrosRpc {
                     servidorUnix = obj.optLong("servidor_unix", 0L),
                     erro = obj.optStringOrNull("erro"),
                     temaAtivo = obj.optStringOrNull("tema_ativo")?.trim()?.takeIf { it.isNotEmpty() },
+                    paresRede = lerParesRede(obj),
+                )
+            QuadroRpc.CompanionEstadoRede.TIPO ->
+                QuadroRpc.CompanionEstadoRede(
+                    // contrato v1 congelado: a chave continua "bancadas_autorizadas"
+                    bancadasAutorizadas = obj.optStringList("bancadas_autorizadas"),
+                    somenteLeitura = obj.optBoolean("somente_leitura", false),
+                    paresRede = lerParesRede(obj),
+                    temaAtivo = obj.optStringOrNull("tema_ativo")?.trim()?.takeIf { it.isNotEmpty() },
                 )
             QuadroRpc.ConversaListarReq.TIPO ->
                 QuadroRpc.ConversaListarReq(
@@ -926,6 +969,14 @@ object CodecQuadrosRpc {
                 obj.put("servidor_unix", q.servidorUnix)
                 q.erro?.let { obj.put("erro", it) }
                 q.temaAtivo?.let { obj.put("tema_ativo", it) }
+                if (q.paresRede.isNotEmpty()) obj.put("pares_rede", escreverParesRede(q.paresRede))
+            }
+            is QuadroRpc.CompanionEstadoRede -> {
+                // contrato v1 congelado: a chave continua "bancadas_autorizadas"
+                obj.put("bancadas_autorizadas", JSONArray(q.bancadasAutorizadas))
+                obj.put("somente_leitura", q.somenteLeitura)
+                obj.put("pares_rede", escreverParesRede(q.paresRede))
+                q.temaAtivo?.let { obj.put("tema_ativo", it) }
             }
             is QuadroRpc.ConversaListarReq -> {
                 obj.put("request_uuid", q.requestUuid)
@@ -1115,6 +1166,36 @@ object CodecQuadrosRpc {
                 )
             else -> throw IllegalArgumentException("ação remota desconhecida ou proibida: $nome")
         }
+
+    private fun lerParesRede(obj: JSONObject): List<ParRedeWire> {
+        val arr = obj.optJSONArray("pares_rede") ?: return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            val p = arr.optJSONObject(i) ?: return@mapNotNull null
+            val id = p.optStringOrNull("device_id") ?: return@mapNotNull null
+            ParRedeWire(
+                deviceId = id,
+                nome = p.optStringOrNull("nome") ?: id,
+                enderecos = p.optStringList("enderecos"),
+                online = p.optBoolean("online", false),
+                escopos = p.optStringList("escopos"),
+                local = p.optBoolean("local", false),
+            )
+        }
+    }
+
+    private fun escreverParesRede(pares: List<ParRedeWire>): JSONArray =
+        JSONArray(
+            pares.map { p ->
+                JSONObject().apply {
+                    put("device_id", p.deviceId)
+                    put("nome", p.nome)
+                    put("enderecos", JSONArray(p.enderecos))
+                    put("online", p.online)
+                    put("escopos", JSONArray(p.escopos))
+                    put("local", p.local)
+                }
+            }
+        )
 
     private fun escreverConversaResumo(c: ConversaResumoWire): JSONObject =
         JSONObject()

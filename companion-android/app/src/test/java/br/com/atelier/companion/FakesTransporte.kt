@@ -4,10 +4,13 @@ import br.com.atelier.companion.data.wire.CodecQuadrosRpc
 import br.com.atelier.companion.data.wire.ConversaResumoWire
 import br.com.atelier.companion.data.wire.QuadroRpc
 import br.com.atelier.companion.model.CapacidadesConversa
+import br.com.atelier.companion.data.wire.ParRedeWire
+import br.com.atelier.companion.model.DesafioIngresso
 import br.com.atelier.companion.platform.network.CodigoErroTransporte
 import br.com.atelier.companion.platform.network.ErroTransporte
 import br.com.atelier.companion.platform.network.EstadoPareado
 import br.com.atelier.companion.platform.network.InfoConexao
+import br.com.atelier.companion.platform.network.ParEstado
 import br.com.atelier.companion.platform.network.QrNativo
 import br.com.atelier.companion.platform.network.RotaConexao
 import br.com.atelier.companion.platform.network.TransporteNativo
@@ -69,6 +72,24 @@ class NativoFalso : TransporteNativo {
     var arquivoP0: ByteArray = ByteArray(0)
     var desparearChamado = false
     var workspaces = listOf("bancada-1")
+    var paresRede: List<ParRedeWire> = emptyList()
+
+    /** O PC que responde o hello: o último `conectarPar` com id, ou o mandatário. */
+    @Volatile var pcConectado = "pc-1"
+
+    /** Computadores que o `conectarPar` recebeu (`null` = qualquer um). */
+    val paresConectados = mutableListOf<String?>()
+    val hostsIngresso = mutableListOf<String>()
+    val ingressosCancelados = mutableListOf<String>()
+    val paresAtualizados = mutableListOf<List<ParEstado>>()
+    var erroIngresso: ErroTransporte? = null
+
+    /** Computadores que não respondem ao `conectarPar` com id (o PC pedido está fora do ar). */
+    val paresForaDoAr = mutableSetOf<String>()
+
+    /** O que o PC responde ao pedido direto: "aceitar" ou "recusar" (o cancelamento entra como "cancelar"). */
+    val respostaIngresso = LinkedBlockingQueue<String>()
+    var aceitarIngressoSozinho = true
 
     override fun decodificarQr(texto: String): QrNativo =
         if (texto.startsWith("{")) QrNativo(1, "ab".repeat(32), "cd".repeat(32), listOf("127.0.0.1:1"))
@@ -98,6 +119,68 @@ class NativoFalso : TransporteNativo {
         return InfoConexao("127.0.0.1:1", RotaConexao.LAN, "celular-1", "PC do Paulo", "pc-1", 1_900_000_000)
     }
 
+    override fun conectarPar(
+        estadoJson: String,
+        parDeviceId: String?,
+        enderecosOverride: List<String>,
+    ): InfoConexao {
+        paresConectados += parDeviceId
+        if (parDeviceId != null && parDeviceId in paresForaDoAr) {
+            throw ErroTransporte(CodigoErroTransporte.CONEXAO_INDISPONIVEL, "fora do ar")
+        }
+        chamadasConectar += estadoJson
+        erroConectar?.let { throw it }
+        pcConectado = parDeviceId ?: "pc-1"
+        conectado.set(true)
+        return InfoConexao(
+            "127.0.0.1:1",
+            RotaConexao.LAN,
+            "celular-1",
+            "PC do Paulo",
+            pcConectado,
+            1_900_000_000,
+        )
+    }
+
+    override fun iniciarIngressoDireto(
+        identidadeJson: String,
+        hostOuIp: String,
+        nomeDispositivo: String,
+    ): DesafioIngresso {
+        hostsIngresso += hostOuIp
+        erroIngresso?.let { throw it }
+        return DesafioIngresso("sessao-1", "482917", "PC do Paulo", "127.0.0.1:7478")
+    }
+
+    override fun aguardarAprovacaoIngresso(sessaoId: String): EstadoPareado {
+        if (aceitarIngressoSozinho) respostaIngresso.offer("aceitar")
+        when (respostaIngresso.poll(5, TimeUnit.SECONDS)) {
+            "aceitar" -> {}
+            "cancelar" ->
+                throw ErroTransporte(CodigoErroTransporte.INGRESSO_CANCELADO, "cancelado")
+            else -> throw ErroTransporte(CodigoErroTransporte.INGRESSO_RECUSADO, "recusado")
+        }
+        return EstadoPareado(
+            estadoJson = """{"estado":"pareado","via":"ingresso_direto"}""",
+            deviceId = "celular-1",
+            mandatarioNome = "PC do Paulo",
+            mandatarioDeviceId = "pc-1",
+            vigenciaAte = 1_900_000_000,
+            enderecos = listOf("127.0.0.1:7478"),
+        )
+    }
+
+    override fun cancelarIngressoDireto(sessaoId: String) {
+        ingressosCancelados += sessaoId
+        respostaIngresso.offer("cancelar")
+    }
+
+    override fun atualizarParesEstadoJson(estadoJson: String, pares: List<ParEstado>): EstadoPareado {
+        paresAtualizados += pares
+        val novo = estadoJson.substringBefore("|pares=") + "|pares=" + pares.joinToString(",") { it.deviceId + "@" + it.enderecos.joinToString("+") }
+        return EstadoPareado(novo, "celular-1", "PC do Paulo", "pc-1", 1_900_000_000, emptyList())
+    }
+
     override fun enviarQuadroUrgente(json: String) {
         erroEnviar?.let { throw it }
         enviados += json
@@ -106,12 +189,13 @@ class NativoFalso : TransporteNativo {
                 recebidos += CodecQuadrosRpc.serializar(
                     QuadroRpc.CompanionHelloResp(
                         ok = true,
-                        mandatarioDeviceId = "pc-1",
+                        mandatarioDeviceId = pcConectado,
                         mandatarioNome = "PC do Paulo",
                         rota = "LAN",
                         vigenciaAte = 1_900_000_000,
                         workspacesAutorizados = workspaces,
                         servidorUnix = 1_800_000_000,
+                        paresRede = paresRede,
                     )
                 )
             is QuadroRpc.ConversaListarReq ->

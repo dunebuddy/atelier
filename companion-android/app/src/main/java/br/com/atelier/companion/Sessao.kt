@@ -16,6 +16,7 @@ import br.com.atelier.companion.platform.notifications.TipoAlerta
 import br.com.atelier.companion.platform.network.EstadoPareamento
 import br.com.atelier.companion.platform.network.GerenciadorTransporte
 import br.com.atelier.companion.platform.network.PonteTransporteUniFfi
+import br.com.atelier.companion.platform.network.ResultadoIngresso
 import br.com.atelier.companion.platform.network.ResultadoPareamento
 import br.com.atelier.companion.platform.network.TransporteNativoUniFfi
 import br.com.atelier.companion.platform.security.ArmazemArquivos
@@ -33,6 +34,7 @@ import br.com.atelier.companion.platform.service.CursorAlertasStore
 import br.com.atelier.companion.platform.service.PreferenciasPlataforma
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -161,6 +163,30 @@ class Sessao(private val app: Application) : AndroidViewModel(app) {
     /** Pareia de verdade com o PC do QR (câmera ou colado) e passa para o modo ao vivo. */
     fun parearComQrReal(qrTexto: String) {
         viewModelScope.launch { transporte.parear(qrTexto) }
+    }
+
+    private var ingressoEmCurso: Job? = null
+
+    /**
+     * Conexão rápida por Nome ou IP do PC: bate na porta, mostra o código de 6 dígitos em
+     * [estadoPareamento] e, quando o PC aceita, guarda o pareamento e passa para o modo ao vivo.
+     */
+    fun conectarPorNomeOuIp(hostOuIp: String) {
+        if (ingressoEmCurso?.isActive == true) return
+        ingressoEmCurso =
+            viewModelScope.launch {
+                when (val r = transporte.iniciarIngressoDireto(hostOuIp)) {
+                    is ResultadoIngresso.Desafio ->
+                        transporte.aguardarAprovacaoIngresso(r.desafio.sessaoId)
+                    is ResultadoIngresso.Falha -> {}
+                }
+            }
+    }
+
+    /** Desiste do pedido direto que espera o Aceitar no PC. */
+    fun cancelarIngressoDireto() {
+        val espera = estadoPareamento.value as? EstadoPareamento.AguardandoAprovacao ?: return
+        viewModelScope.launch { transporte.cancelarIngressoDireto(espera.desafio.sessaoId) }
     }
 
     /** Tenta de novo a conexão com o PC já pareado. */

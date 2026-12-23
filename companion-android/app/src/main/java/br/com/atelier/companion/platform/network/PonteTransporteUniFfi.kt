@@ -1,5 +1,6 @@
 package br.com.atelier.companion.platform.network
 
+import br.com.atelier.companion.model.DesafioIngresso
 import br.com.atelier.companion.platform.security.CofreEstadoTransporte
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -44,6 +45,9 @@ class PonteTransporteUniFfi(
     val ultimoErro: StateFlow<ErroTransporte?> = _ultimoErro
 
     private val discagem = Mutex()
+
+    /** Computador escolhido à mão (Multi-PC): reconexões tentam ele primeiro e, se falhar, qualquer um. */
+    @Volatile private var parPreferido: String? = null
     @Volatile private var p0Cancelado = false
 
     val temEstadoPareado: Boolean
@@ -70,6 +74,67 @@ class PonteTransporteUniFfi(
                 cofre.salvarEstado(estado.estadoJson)
                 runCatchingTransporte { abrirConexao(estado.estadoJson) }
                 estado
+            }
+        }
+
+    /**
+     * Ingresso direto, etapa 1: bate na porta do PC por [hostOuIp] (nome, IP ou `host:porta`) e devolve
+     * o código de 6 dígitos para a tela. Nada é gravado até o PC aceitar.
+     */
+    suspend fun iniciarIngressoDireto(hostOuIp: String, nome: String = nomeDispositivo): DesafioIngresso =
+        withContext(io) {
+            val identidade = gerarOuCarregarIdentidade(nome)
+            nativo.iniciarIngressoDireto(identidade, hostOuIp.trim(), nome)
+        }
+
+    /**
+     * Ingresso direto, etapa 2: espera o Aceitar no PC (sem segurar o [discagem], para o cancelamento
+     * e a reconexão não travarem), guarda o estado cifrado e abre a conexão mTLS. Se o pedido passa
+     * mas a conexão falha em seguida, o estado fica salvo e a falha fica em [ultimoErro].
+     */
+    suspend fun aguardarAprovacaoIngresso(sessaoId: String): EstadoPareado =
+        withContext(io) {
+            val estado = nativo.aguardarAprovacaoIngresso(sessaoId)
+            discagem.withLock {
+                cofre.salvarEstado(estado.estadoJson)
+                parPreferido = null
+                runCatchingTransporte { abrirConexao(estado.estadoJson) }
+            }
+            estado
+        }
+
+    /** Aborta o pedido direto e acorda a espera da etapa 2. */
+    suspend fun cancelarIngressoDireto(sessaoId: String) {
+        withContext(io) { nativo.cancelarIngressoDireto(sessaoId) }
+    }
+
+    override suspend fun registrarParesRede(pares: List<ParEstado>) {
+        if (pares.isEmpty()) return
+        withContext(io) {
+            discagem.withLock {
+                val estado = cofre.lerEstado() ?: return@withLock
+                try {
+                    val novo = nativo.atualizarParesEstadoJson(estado, pares)
+                    if (novo.estadoJson != estado) cofre.salvarEstado(novo.estadoJson)
+                } catch (_: ErroTransporte) {
+                    // Endereço velho no estado só atrasa a próxima reconexão; nunca derruba a atual.
+                }
+            }
+        }
+    }
+
+    override suspend fun conectarNoPar(deviceId: String): Boolean =
+        withContext(io) {
+            discagem.withLock {
+                val estado = cofre.lerEstado() ?: return@withLock false
+                desconectar()
+                parPreferido = deviceId
+                if (runCatchingTransporte { abrirConexao(estado, deviceId, recuarParaQualquer = false) }) {
+                    return@withLock true
+                }
+                // O PC pedido não respondeu: segue em qualquer outro para não deixar o celular sem rede.
+                parPreferido = null
+                runCatchingTransporte { abrirConexao(estado, null, recuarParaQualquer = false) }
             }
         }
 
@@ -164,8 +229,23 @@ class PonteTransporteUniFfi(
         cofre.apagarTudo()
     }
 
-    private fun abrirConexao(estadoJson: String) {
-        val info = nativo.conectar(estadoJson, emptyList())
+    /**
+     * Conecta em qualquer `Par` online da Rede Pessoal (ou, com [par], só nele; falhando, volta a
+     * qualquer um quando [recuarParaQualquer]).
+     */
+    private fun abrirConexao(
+        estadoJson: String,
+        par: String? = parPreferido,
+        recuarParaQualquer: Boolean = true,
+    ) {
+        val info =
+            try {
+                nativo.conectarPar(estadoJson, par, emptyList())
+            } catch (e: ErroTransporte) {
+                if (par == null || !recuarParaQualquer) throw e
+                parPreferido = null
+                nativo.conectarPar(estadoJson, null, emptyList())
+            }
         _conexao.value = info
         _ultimoErro.value = null
         _conectado.value = true

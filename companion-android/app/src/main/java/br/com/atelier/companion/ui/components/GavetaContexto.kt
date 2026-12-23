@@ -25,6 +25,7 @@ fun GavetaContexto(
     abrir: (String) -> Unit,
     atender: (PendenciaAtencao) -> Unit,
     swarm: (String) -> Unit,
+    trocarWorkspace: (String) -> Unit = {},
     preferencias: () -> Unit,
 ) {
     var busca by rememberSaveable { mutableStateOf("") }
@@ -32,6 +33,8 @@ fun GavetaContexto(
     val conversas by repo.conversas.collectAsState()
     val pendencias by repo.pendencias.collectAsState()
     val canais by repo.canais.collectAsState()
+    val workspaces by repo.workspacesAutorizados.collectAsState()
+    val workspaceAtivo by repo.workspaceAtivo.collectAsState()
     val filtradas =
         conversas.filter { it.titulo.contains(busca, true) || it.id.contains(busca, true) }
     val atencao =
@@ -57,6 +60,10 @@ fun GavetaContexto(
                 }
             }
             Spacer(Modifier.height(12.dp))
+            if (workspaces.isNotEmpty()) {
+                SeletorWorkspace(workspaces, workspaceAtivo, trocarWorkspace)
+                Spacer(Modifier.height(12.dp))
+            }
             OutlinedTextField(
                 busca,
                 { busca = it },
@@ -186,6 +193,28 @@ fun GavetaContexto(
 }
 
 private const val LIMITE_RECENTES = 10
+
+/** Troca de Workspace com um toque: uma pastilha por Workspace liberado pelo PC. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SeletorWorkspace(workspaces: List<String>, ativo: String?, trocar: (String) -> Unit) {
+    Column(Modifier.testTag("seletor_workspace"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text("Workspaces", style = tipos.labelMedium, color = cores.textSecondary)
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            workspaces.forEach { id ->
+                FilterChip(
+                    selected = id == ativo,
+                    onClick = { if (id != ativo) trocar(id) },
+                    label = { Text(rotuloWorkspace(id, workspaces)) },
+                    modifier = Modifier.testTag("chip_workspace_$id"),
+                )
+            }
+        }
+    }
+}
 
 /** Subtítulo da conversa ativa: `Antigravity · respondendo` / `· aguardando você` / `· ativa`. */
 internal fun detalheDaConversa(c: ConversaResumo, esperando: Boolean): String =

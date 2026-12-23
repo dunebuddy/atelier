@@ -4,6 +4,7 @@ import { SeloDoisTempos } from "./components/DoisTempos";
 import { partesDoLink } from "./links";
 import { abrirJanelaDoWorkspace, ABRIR_AO_CARREGAR, WORKSPACE_DA_JANELA, workspaceNaQuery, codificarWorkspace, decodificarWorkspace, mesmoWorkspace, marcarTrocaLocal, eraTrocaLocal } from "./janela";
 import { desfazerAgora, notificarFalta, PilhaDeAvisos } from "./components/Avisos";
+import { ModalIngressoDireto } from "./components/ModalIngressoDireto";
 import { notificar } from "./notificacoes";
 import { anotar } from "./telemetria";
 import { atender, deveAvisar, EstadoAgente, filaDeEspera, marcarAgente, sessaoEmFoco, verSessoes } from "./agentes";
@@ -1367,6 +1368,7 @@ export default function App() {
         />
       )}
       <PilhaDeAvisos />
+      <ModalIngressoDireto />
       <DialogoConfirmar />
       <DitadoGlobal />
       <SeloDoisTempos />

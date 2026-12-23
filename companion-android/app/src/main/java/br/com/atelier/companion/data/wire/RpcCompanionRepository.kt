@@ -14,12 +14,14 @@ import br.com.atelier.companion.model.ItemFila
 import br.com.atelier.companion.model.MandatarioInfo
 import br.com.atelier.companion.model.MensagemSwarm
 import br.com.atelier.companion.model.NomeAgente
+import br.com.atelier.companion.model.ParRede
 import br.com.atelier.companion.model.PendenciaAtencao
 import br.com.atelier.companion.model.PlanoItem
 import br.com.atelier.companion.model.TarefaOrquestrador
 import br.com.atelier.companion.model.Tema
 import br.com.atelier.companion.model.TipoPendencia
 import br.com.atelier.companion.model.TransferenciaP0
+import br.com.atelier.companion.platform.network.ParEstado
 import br.com.atelier.companion.platform.network.PonteTransporte
 import br.com.atelier.companion.platform.network.RotaRede
 import java.util.Base64
@@ -75,6 +77,19 @@ class RpcCompanionRepository(
     override val eventos = MutableStateFlow<List<EventoConversa>>(emptyList())
     override val emResposta = MutableStateFlow<String?>(null)
     override val fila = MutableStateFlow<List<ItemFila>>(emptyList())
+    override val somenteLeitura = MutableStateFlow(false)
+
+    private val _paresRede = MutableStateFlow<List<ParRede>>(emptyList())
+    override val paresRede: StateFlow<List<ParRede>> = _paresRede
+
+    private val _workspacesAutorizados = MutableStateFlow<List<String>>(emptyList())
+    override val workspacesAutorizados: StateFlow<List<String>> = _workspacesAutorizados
+
+    private val _workspaceAtivo = MutableStateFlow<String?>(workspaceId.ifEmpty { null })
+    override val workspaceAtivo: StateFlow<String?> = _workspaceAtivo
+
+    /** Serializa a troca de Workspace (hello na conexão, push de rede e escolha na gaveta). */
+    private val travaWorkspace = Any()
 
     /** Geração do último envio: só o envio mais recente pode reverter o `emResposta` otimista. */
     @Volatile private var geracaoEnvio = 0L
@@ -184,6 +199,15 @@ class RpcCompanionRepository(
             conexao.update { it?.copy(reconectando = false) }
             return false
         }
+        return apresentarAoPc()
+    }
+
+    /**
+     * Com o transporte de pé: `companion_hello`, estado de rede (Workspaces, somente leitura, PCs,
+     * tema) e, havendo Workspace ativo, `sinal_atencao` e conversas. Sem nenhum Workspace liberado
+     * (ingresso direto recém-aceito) continua conectado, esperando o push `companion_estado_rede`.
+     */
+    private suspend fun apresentarAoPc(): Boolean {
         assinadaId = null
         val esperaHello = CompletableDeferred<QuadroRpc.CompanionHelloResp>()
         helloPendente = esperaHello
@@ -204,21 +228,13 @@ class RpcCompanionRepository(
             return false
         }
 
-        if (workspaceId.isEmpty()) {
-            val descoberta = respHello.workspacesAutorizados.firstOrNull()
-            if (descoberta == null) {
-                _ultimoErroRpc.value =
-                    ErroRpc("sem_workspace", "o PC não liberou nenhum workspace para este celular")
-                conexao.update { it?.copy(reconectando = false) }
-                return false
-            }
-            workspaceId = descoberta
-        }
-
         Tema.nativoPorSlug(respHello.temaAtivo)?.let { temaDesktop.value = it }
+        publicarPares(respHello.paresRede, respHello.mandatarioDeviceId)
+        reconciliarWorkspaces(respHello.workspacesAutorizados)
+        val semWorkspace = workspaceId.isEmpty()
 
         // A tela principal abre assim que `conexao` existe: avisa antes que a lista ainda vem.
-        _carregandoConversas.value = true
+        _carregandoConversas.value = !semWorkspace
         conexao.value =
             EstadoConexao(
                 mandatario =
@@ -231,6 +247,7 @@ class RpcCompanionRepository(
                     ),
                 reconectando = false,
             )
+        if (semWorkspace) return true
 
         // Somente operações idempotentes após conectar/reconectar:
         enviar(QuadroRpc.SinalAtencaoAssinar(workspaceId, _cursorAtencao.value))
@@ -241,6 +258,150 @@ class RpcCompanionRepository(
             escopo.launch { atualizarPlano(ativa) }
         }
         return true
+    }
+
+    /** Publica os computadores da rede e guarda no estado pareado os endereços mais frescos deles. */
+    private fun publicarPares(pares: List<ParRedeWire>, mandatarioDeviceId: String?) {
+        _paresRede.value =
+            pares.map { p ->
+                ParRede(
+                    deviceId = p.deviceId,
+                    nome = p.nome,
+                    enderecos = p.enderecos,
+                    online = p.online || p.local,
+                    escopos = p.escopos,
+                    atual = p.local || p.deviceId == mandatarioDeviceId,
+                )
+            }
+        val guardar =
+            pares
+                .filter { it.enderecos.isNotEmpty() }
+                .map { ParEstado(it.deviceId, it.nome, it.enderecos) }
+        if (guardar.isNotEmpty()) escopo.launch { ponte.registrarParesRede(guardar) }
+    }
+
+    /**
+     * Aplica a lista de Workspaces liberados: mantém o ativo se ainda vale, senão pega o primeiro
+     * disponível (ou nenhum). `true` se o Workspace ativo mudou.
+     */
+    private suspend fun reconciliarWorkspaces(autorizados: List<String>): Boolean {
+        _workspacesAutorizados.value = autorizados
+        val ativo = _workspaceAtivo.value
+        return trocarWorkspace(if (ativo != null && ativo in autorizados) ativo else autorizados.firstOrNull())
+    }
+
+    /**
+     * Troca o Workspace ativo. Saindo de um Workspace, descarta tudo o que era dele (fio, fila, plano,
+     * conversas, pendências, Swarm). Do estado "nenhum" para o primeiro não há o que descartar.
+     */
+    private suspend fun trocarWorkspace(novo: String?): Boolean {
+        val antigoWs: String
+        val assinadaAntes: String?
+        synchronized(travaWorkspace) {
+            if (_workspaceAtivo.value == novo) return false
+            antigoWs = workspaceId
+            assinadaAntes = assinadaId
+            val tinha = antigoWs.isNotEmpty()
+            workspaceId = novo.orEmpty()
+            _workspaceAtivo.value = novo
+            if (tinha) descartarEstadoDoWorkspace()
+        }
+        if (antigoWs.isNotEmpty() && assinadaAntes != null) {
+            // O servidor para de empurrar a conversa do Workspace que saiu.
+            enviar(QuadroRpc.ConversaDesassinar(antigoWs, assinadaAntes))
+        }
+        return true
+    }
+
+    private fun descartarEstadoDoWorkspace() {
+        assinadaId = null
+        _conversaAtiva.value = null
+        conversas.value = emptyList()
+        eventos.value = emptyList()
+        synchronized(brutosPorConversa) { brutosPorConversa.clear() }
+        zerarPaginacao()
+        emResposta.value = null
+        fila.value = emptyList()
+        plano.value = emptyList()
+        limparTarefas()
+        alterados.value = emptyList()
+        canais.value = emptyList()
+        mensagens.value = emptyList()
+        pergunta.value = CartaoPergunta(0L, "", "", emptyList(), textoLivre = false)
+        permissao.value = CartaoPermissao(0L, "", "", "", 0L)
+        geracoesPorConversa.clear()
+        diffsCache.clear()
+        synchronized(pendenciasPorEventoId) {
+            pendenciasPorEventoId.clear()
+            pendencias.value = emptyList()
+        }
+        eventosAtencaoProcessados.clear()
+        _cursorAtencao.value = 0L
+        _carregandoConversas.value = false
+    }
+
+    /** Carrega o Workspace recém-ativo: pendências, conversas e canais do Swarm. */
+    private suspend fun carregarWorkspaceAtivo() {
+        if (workspaceId.isEmpty()) return
+        enviar(QuadroRpc.SinalAtencaoAssinar(workspaceId, _cursorAtencao.value))
+        atualizarConversas()
+        atualizarCanaisSwarm()
+    }
+
+    override suspend fun selecionarWorkspace(workspaceId: String) {
+        if (workspaceId !in _workspacesAutorizados.value) return
+        seguro("workspace_trocar_erro") {
+            if (trocarWorkspace(workspaceId)) carregarWorkspaceAtivo()
+        }
+    }
+
+    override suspend fun conectarNoPc(deviceId: String) {
+        // Regra de ouro: NUNCA reenviar comandos mutantes pendentes ao reconectar.
+        cancelarComandosMutantesPendentes("troca_de_pc")
+        emResposta.value = null
+        fila.value = emptyList()
+        limparTarefas()
+        conexao.update { it?.copy(reconectando = true) }
+        val voltou =
+            try {
+                ponte.conectarNoPar(deviceId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                false
+            }
+        if (!voltou) {
+            _ultimoErroRpc.value =
+                ErroRpc("trocar_pc_erro", "Não consegui conectar nesse computador agora.")
+            conexao.update { it?.copy(reconectando = false) }
+            return
+        }
+        val conectou = seguroBool("trocar_pc_erro") { apresentarAoPc() }
+        val efetivo = conexao.value?.mandatario?.deviceId
+        if (conectou && efetivo != null && efetivo != deviceId) {
+            _ultimoErroRpc.value =
+                ErroRpc(
+                    "trocar_pc_erro",
+                    "Esse computador não respondeu; segui conectado em ${conexao.value?.mandatario?.nome}.",
+                )
+        }
+    }
+
+    /** Push `companion_estado_rede`: atualiza Workspaces, somente leitura, PCs e tema sem reconectar. */
+    private suspend fun processarEstadoRede(q: QuadroRpc.CompanionEstadoRede) {
+        val leituraAntes = somenteLeitura.value
+        val autorizadosAntes = _workspacesAutorizados.value
+        Tema.nativoPorSlug(q.temaAtivo)?.let { temaDesktop.value = it }
+        somenteLeitura.value = q.somenteLeitura
+        publicarPares(q.paresRede, conexao.value?.mandatario?.deviceId)
+        val trocou = reconciliarWorkspaces(q.bancadasAutorizadas)
+        if (workspaceId.isEmpty()) return
+        // O recarregamento pede resposta ao PC: não pode rodar dentro do laço que as recebe.
+        if (trocou) {
+            escopo.launch { seguro("workspace_trocar_erro") { carregarWorkspaceAtivo() } }
+        } else if (q.somenteLeitura != leituraAntes || q.bancadasAutorizadas != autorizadosAntes) {
+            escopo.launch { seguro("conversa_listar_erro") { atualizarConversas() } }
+        }
     }
 
     /** Seleciona e assina o streaming de uma conversa específica. */
@@ -573,6 +734,16 @@ class RpcCompanionRepository(
             _ultimoErroRpc.value = ErroRpc(codigo, e.message ?: "falha de transporte")
         }
     }
+
+    private suspend fun seguroBool(codigo: String, bloco: suspend () -> Boolean): Boolean =
+        try {
+            bloco()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            _ultimoErroRpc.value = ErroRpc(codigo, e.message ?: "falha de transporte")
+            false
+        }
 
     override suspend fun parearDemo() {
         conectar(RotaRede.LAN)
@@ -986,6 +1157,7 @@ class RpcCompanionRepository(
     private suspend fun processarQuadroRecebido(quadro: QuadroRpc) {
         when (quadro) {
             is QuadroRpc.CompanionHelloResp -> helloPendente?.complete(quadro)
+            is QuadroRpc.CompanionEstadoRede -> processarEstadoRede(quadro)
             is QuadroRpc.ConversaCmdResp -> pendentes.remove(quadro.requestUuid)?.complete(quadro)
             is QuadroRpc.ConversaListarResp ->
                 pendentes.remove(quadro.requestUuid)?.complete(quadro)

@@ -1,5 +1,7 @@
 package br.com.atelier.companion.platform.network
 
+import br.com.atelier.companion.model.DesafioIngresso
+
 enum class CodigoErroTransporte {
     FALHA_LOCAL,
     QR_INVALIDO,
@@ -14,6 +16,9 @@ enum class CodigoErroTransporte {
     TRANSFERENCIA_INVALIDA,
     TRANSFERENCIA_RECUSADA,
     TRANSFERENCIA_EM_ANDAMENTO,
+    INGRESSO_RECUSADO,
+    INGRESSO_CANCELADO,
+    INGRESSO_INEXISTENTE,
 }
 
 /** Erro do transporte nativo; [message] já vem em português, pronta para a tela. */
@@ -27,6 +32,15 @@ data class QrNativo(
     val enderecos: List<String>,
 )
 
+/** Computador `Par` da Rede Pessoal guardado no estado pareado (Multi-PC), com os endereços conhecidos. */
+data class ParEstado(
+    val deviceId: String,
+    val nome: String,
+    val enderecos: List<String>,
+    /** `true` no computador que fez o pareamento; ignorado ao atualizar os endereços. */
+    val mandatario: Boolean = false,
+)
+
 data class EstadoPareado(
     val estadoJson: String,
     val deviceId: String,
@@ -34,6 +48,7 @@ data class EstadoPareado(
     val mandatarioDeviceId: String,
     val vigenciaAte: Long,
     val enderecos: List<String>,
+    val pares: List<ParEstado> = emptyList(),
 )
 
 data class InfoConexao(
@@ -60,8 +75,41 @@ interface TransporteNativo {
     @Throws(ErroTransporte::class)
     fun parearComQr(identidadeJson: String, qrTexto: String, nomeDispositivo: String): EstadoPareado
 
+    /** Só autentica o computador mandatário; para a rede inteira use [conectarPar]. */
     @Throws(ErroTransporte::class)
     fun conectar(estadoJson: String, enderecosOverride: List<String> = emptyList()): InfoConexao
+
+    /**
+     * Conecta a um computador `Par` da Rede Pessoal (Multi-PC). Com [parDeviceId] só esse computador
+     * autentica; sem ele, qualquer `Par` ativo e online da rede (LAN, depois Tailscale, depois outra).
+     */
+    @Throws(ErroTransporte::class)
+    fun conectarPar(
+        estadoJson: String,
+        parDeviceId: String?,
+        enderecosOverride: List<String> = emptyList(),
+    ): InfoConexao
+
+    /**
+     * Ingresso direto, etapa 1: bate na porta do PC por nome ou IP e devolve o código de 6 dígitos
+     * para o celular mostrar enquanto o usuário clica Aceitar no PC.
+     */
+    @Throws(ErroTransporte::class)
+    fun iniciarIngressoDireto(
+        identidadeJson: String,
+        hostOuIp: String,
+        nomeDispositivo: String,
+    ): DesafioIngresso
+
+    /** Ingresso direto, etapa 2: bloqueia até o Aceitar/Recusar no PC (ou o cancelamento). */
+    @Throws(ErroTransporte::class) fun aguardarAprovacaoIngresso(sessaoId: String): EstadoPareado
+
+    /** Aborta o pedido direto e acorda [aguardarAprovacaoIngresso], se estiver esperando. */
+    fun cancelarIngressoDireto(sessaoId: String)
+
+    /** Junta os endereços descobertos da rede ao estado e devolve o estado novo para persistir. */
+    @Throws(ErroTransporte::class)
+    fun atualizarParesEstadoJson(estadoJson: String, pares: List<ParEstado>): EstadoPareado
 
     @Throws(ErroTransporte::class) fun enviarQuadroUrgente(json: String)
 

@@ -25,6 +25,7 @@ fun ConversaHostScreen(sessao: Sessao, estado: EstadoConexao) {
     val conversas by repo.conversas.collectAsState()
     val pendencias by repo.pendencias.collectAsState()
     val carregando by repo.carregandoConversas.collectAsState()
+    val workspaces by repo.workspacesAutorizados.collectAsState()
     var id by rememberSaveable { mutableStateOf<String?>(conversas.firstOrNull()?.id) }
     // Lista vazia (ainda carregando ou workspace sem conversa) ou `id` que sumiu: nunca lança.
     val conversa = escolherConversa(conversas, id)
@@ -99,6 +100,10 @@ fun ConversaHostScreen(sessao: Sessao, estado: EstadoConexao) {
                     { abrirConversa(it) },
                     ::atender,
                     ::abrirSwarm,
+                    trocarWorkspace = { ws ->
+                        id = null
+                        escopo.launch { repo.selecionarWorkspace(ws) }
+                    },
                 ) {
                     preferencias = true
                 }
@@ -114,6 +119,10 @@ fun ConversaHostScreen(sessao: Sessao, estado: EstadoConexao) {
                 { preferencias = true },
                 carregando,
             )
+            if (workspaces.isEmpty()) {
+                AguardandoWorkspaces()
+                return@Column
+            }
             if (conversa == null) {
                 SemConversa(carregando) { escopo.launch { repo.recarregarConversas() } }
                 return@Column
@@ -151,6 +160,34 @@ fun ConversaHostScreen(sessao: Sessao, estado: EstadoConexao) {
     arquivo?.let { VisualizadorArquivoScreen(repo, it) { arquivo = null } }
     swarm?.let { SwarmScreen(sessao, it) { swarm = null } }
     if (preferencias) FolhaConexao(sessao, estado) { preferencias = false }
+}
+
+/**
+ * Conectado, mas o PC ainda não liberou nenhum Workspace a este celular (ingresso direto recém-aceito).
+ * Sem erro e sem reiniciar: o push `companion_estado_rede` preenche a tela assim que o Paulo liberar.
+ */
+@Composable
+private fun AguardandoWorkspaces() {
+    Column(
+        Modifier.fillMaxSize().padding(margem).testTag("aguardando_workspaces"),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+        Spacer(Modifier.height(16.dp))
+        Text(
+            "Conectado ao Warp. Libere um Workspace para este celular em qualquer PC da rede — ele aparece aqui na hora.",
+            style = tipos.titleMedium,
+            textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "Conectado ao Warp · Aguardando você autorizar um Workspace em qualquer PC da rede",
+            style = tipos.labelMedium,
+            color = cores.textSecondary,
+            textAlign = TextAlign.Center,
+        )
+    }
 }
 
 /** Corpo da tela enquanto não há conversa a mostrar; cabeçalho e gaveta continuam acessíveis. */

@@ -6,6 +6,7 @@ import br.com.atelier.companion.data.wire.OpStreaming
 import br.com.atelier.companion.data.wire.ProjecaoConversa
 import br.com.atelier.companion.data.wire.QuadroRpc
 import br.com.atelier.companion.data.wire.RpcCompanionRepository
+import br.com.atelier.companion.model.Tema
 import br.com.atelier.companion.platform.network.PonteTransporte
 import br.com.atelier.companion.platform.network.RotaRede
 import java.util.concurrent.CopyOnWriteArrayList
@@ -22,6 +23,7 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -215,6 +217,9 @@ class ConversaStreamingRealTest {
 
         var respostaPlano: ((QuadroRpc.ConversaPlanoReq) -> QuadroRpc.ConversaPlanoResp)? = null
 
+        /** Workspaces que o "PC" libera no hello. */
+        var workspacesHello = listOf("banc-1")
+
         override suspend fun reconectar(rota: RotaRede) = true
 
         override suspend fun enviarQuadro(json: String) {
@@ -229,7 +234,7 @@ class ConversaStreamingRealTest {
                             mandatarioNome = "Arch",
                             rota = "LAN",
                             vigenciaAte = 1_900_000_000L,
-                            workspacesAutorizados = listOf("banc-1"),
+                            workspacesAutorizados = workspacesHello,
                         )
                     is QuadroRpc.ConversaCmd -> {
                         aoComando?.invoke(q)
@@ -255,15 +260,19 @@ class ConversaStreamingRealTest {
     private suspend fun aguardar(condicao: () -> Boolean) =
         withTimeout(3_000L) { while (!condicao()) delay(10) }
 
-    private fun comRepo(bloco: suspend (RpcCompanionRepository, Ponte) -> Unit) = runBlocking {
+    private fun comRepo(
+        workspace: String = "banc-1",
+        hello: List<String> = listOf("banc-1"),
+        bloco: suspend (RpcCompanionRepository, Ponte) -> Unit,
+    ) = runBlocking {
         val escopo = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val ponte = Ponte()
+        val ponte = Ponte().also { it.workspacesHello = hello }
         var seq = 0
         val repo =
             RpcCompanionRepository(
                 ponte = ponte,
                 escopo = escopo,
-                workspaceId = "banc-1",
+                workspaceId = workspace,
                 deviceId = "cel-01",
                 timeoutMs = 2_000L,
                 gerarUuid = { "req-${++seq}" },
@@ -784,4 +793,119 @@ class ConversaStreamingRealTest {
         repo.atualizarPlano(conv)
         assertEquals(listOf("Do plano"), repo.tarefas.value.map { it.titulo })
     }
+
+    // ---- push `companion_estado_rede` (Workspaces, somente leitura, PCs e tema ao vivo) ----
+
+    private fun estadoRede(
+        workspaces: List<String>,
+        somenteLeitura: Boolean = false,
+        pares: String = "[]",
+        tema: String? = null,
+    ) =
+        buildString {
+            append("""{"tipo":"companion_estado_rede","bancadas_autorizadas":[""")
+            append(workspaces.joinToString(",") { "\"$it\"" })
+            append("""],"somente_leitura":$somenteLeitura,"pares_rede":$pares""")
+            if (tema != null) append(""","tema_ativo":"$tema"""")
+            append("}")
+        }
+
+    private fun Ponte.enviadasDe(bloco: (QuadroRpc) -> Boolean) = enviadas.count(bloco)
+
+    @Test
+    fun `push libera o primeiro Workspace ao vivo sem reconectar`() =
+        comRepo(workspace = "", hello = emptyList()) { repo, ponte ->
+            // Recém-pareado por ingresso direto: conectado, sem Workspace, sem erro e sem pedir conversas.
+            assertNotNull(repo.conexao.value)
+            assertNull(repo.workspaceAtivo.value)
+            assertEquals(emptyList<String>(), repo.workspacesAutorizados.value)
+            assertFalse(repo.carregandoConversas.value)
+            assertNull(repo.ultimoErroRpc.value)
+            assertEquals(0, ponte.enviadasDe { it is QuadroRpc.ConversaListarReq })
+
+            ponte.recebidas.emit(
+                estadoRede(
+                    listOf("banc-9"),
+                    somenteLeitura = true,
+                    pares =
+                        """[{"device_id":"dev-arch","nome":"Arch","enderecos":["10.0.0.2:7478"],"online":true,
+                            "escopos":["banc-9"],"local":true},
+                           {"device_id":"dev-nb","nome":"Notebook","enderecos":[],"online":false,"escopos":[]}]""",
+                    tema = "nord",
+                )
+            )
+            aguardar { repo.workspaceAtivo.value == "banc-9" }
+            assertEquals(listOf("banc-9"), repo.workspacesAutorizados.value)
+            assertTrue(repo.somenteLeitura.value)
+            assertEquals(listOf("dev-arch", "dev-nb"), repo.paresRede.value.map { it.deviceId })
+            assertTrue(repo.paresRede.value.first().atual)
+            assertFalse(repo.paresRede.value.last().online)
+            assertEquals(Tema.NORD, repo.temaDesktop.value)
+            // Conversas e Swarm do Workspace novo são pedidos na hora, na mesma conexão.
+            aguardar {
+                ponte.enviadas.any { it is QuadroRpc.ConversaListarReq && it.workspaceId == "banc-9" } &&
+                    ponte.enviadas.any { it is QuadroRpc.SwarmCanaisListarReq && it.workspaceId == "banc-9" } &&
+                    ponte.enviadas.any { it is QuadroRpc.SinalAtencaoAssinar && it.workspaceId == "banc-9" }
+            }
+            assertEquals(1, ponte.enviadasDe { it is QuadroRpc.CompanionHello })
+        }
+
+    @Test
+    fun `push com o Workspace ativo ainda autorizado atualiza as conversas quando somente leitura muda`() =
+        comRepo { repo, ponte ->
+            assertFalse(repo.somenteLeitura.value)
+            assertEquals(1, ponte.enviadasDe { it is QuadroRpc.ConversaListarReq })
+            // Só PC/endereço mudou: nada a recarregar.
+            ponte.recebidas.emit(estadoRede(listOf("banc-1")))
+            delay(150)
+            assertEquals(1, ponte.enviadasDe { it is QuadroRpc.ConversaListarReq })
+
+            ponte.recebidas.emit(estadoRede(listOf("banc-1"), somenteLeitura = true))
+            aguardar { repo.somenteLeitura.value }
+            aguardar { ponte.enviadasDe { it is QuadroRpc.ConversaListarReq } == 2 }
+            assertEquals("banc-1", repo.workspaceAtivo.value)
+        }
+
+    @Test
+    fun `push que remove o Workspace ativo escolhe outro e depois cai em Aguardando`() =
+        comRepo(hello = listOf("banc-1", "banc-2")) { repo, ponte ->
+            ponte.recebidas.emit(quadro(snapshot))
+            aguardar { repo.eventos.value.isNotEmpty() }
+            assertEquals("banc-1", repo.workspaceAtivo.value)
+
+            ponte.recebidas.emit(estadoRede(listOf("banc-2")))
+            aguardar { repo.workspaceAtivo.value == "banc-2" }
+            // O fio do Workspace que saiu some; o novo é carregado.
+            assertTrue(repo.eventos.value.isEmpty())
+            assertNull(repo.emResposta.value)
+            aguardar {
+                ponte.enviadas.any { it is QuadroRpc.ConversaListarReq && it.workspaceId == "banc-2" }
+            }
+
+            ponte.recebidas.emit(estadoRede(emptyList()))
+            aguardar { repo.workspaceAtivo.value == null }
+            assertEquals(emptyList<String>(), repo.workspacesAutorizados.value)
+            assertTrue(repo.conversas.value.isEmpty())
+            assertNotNull(repo.conexao.value)
+        }
+
+    @Test
+    fun `selecionarWorkspace limpa fio e fila, carrega o novo e ignora ids nao liberados`() =
+        comRepo(hello = listOf("banc-1", "banc-2")) { repo, ponte ->
+            ponte.recebidas.emit(quadro(snapshot))
+            aguardar { repo.eventos.value.isNotEmpty() }
+            assertEquals(conv, repo.emResposta.value)
+
+            repo.selecionarWorkspace("banc-x")
+            assertEquals("banc-1", repo.workspaceAtivo.value)
+
+            repo.selecionarWorkspace("banc-2")
+            assertEquals("banc-2", repo.workspaceAtivo.value)
+            assertTrue(repo.eventos.value.isEmpty())
+            assertNull(repo.emResposta.value)
+            assertTrue(repo.fila.value.isEmpty())
+            assertTrue(repo.plano.value.isEmpty())
+            assertTrue(ponte.enviadas.any { it is QuadroRpc.ConversaListarReq && it.workspaceId == "banc-2" })
+            assertTrue(ponte.enviadas.any { it is QuadroRpc.SwarmCanaisListarReq && it.workspaceId == "banc-2" })
+        }
 }

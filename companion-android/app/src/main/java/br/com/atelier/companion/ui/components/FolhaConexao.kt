@@ -39,6 +39,10 @@ fun FolhaConexao(sessao: Sessao, estado: EstadoConexao, fechar: () -> Unit) {
     val alertas by sessao.alertasAtivos.collectAsState()
     var aviso by remember { mutableStateOf<String?>(null) }
     val modo by sessao.modo.collectAsState()
+    val pares by sessao.repo.paresRede.collectAsState()
+    val workspaces by sessao.repo.workspacesAutorizados.collectAsState()
+    val workspaceAtivo by sessao.repo.workspaceAtivo.collectAsState()
+    val somenteLeitura by sessao.repo.somenteLeitura.collectAsState()
     val aoVivo = modo == Sessao.Modo.REAL
     var confirmarDesparear by remember { mutableStateOf(false) }
     val fonteGrande = LocalDensity.current.fontScale >= 1.5f
@@ -109,6 +113,78 @@ fun FolhaConexao(sessao: Sessao, estado: EstadoConexao, fechar: () -> Unit) {
                 ) {
                     Text("Desparear este celular", color = cores.sobreErro)
                 }
+            }
+            HorizontalDivider()
+            Secao("Computadores na rede", pares.size.takeIf { it > 0 })
+            if (pares.isEmpty()) {
+                Text(
+                    "Este PC ainda não informou os outros computadores da sua rede.",
+                    style = tipos.bodyMedium,
+                    color = cores.textSecondary,
+                    modifier = Modifier.testTag("sem_pares_rede"),
+                )
+            }
+            pares.forEach { par ->
+                Linha(
+                    Icons.Outlined.Computer,
+                    par.nome,
+                    when {
+                        par.atual -> "Conectado agora"
+                        par.online -> "Online · toque para conectar"
+                        else -> "Offline"
+                    },
+                    destaque = par.atual,
+                    fim = {
+                        if (par.atual) {
+                            Text(
+                                "Conectado",
+                                Modifier.testTag("selo_par_conectado"),
+                                style = tipos.labelMedium,
+                                color = cores.link,
+                            )
+                        } else {
+                            Text(
+                                if (par.online) "online" else "offline",
+                                style = tipos.labelMedium,
+                                color = if (par.online) cores.link else cores.textSecondary,
+                            )
+                        }
+                    },
+                    modifier = Modifier.testTag("par_rede_${par.deviceId}"),
+                ) {
+                    if (!par.atual && par.online && !estado.reconectando) {
+                        sessao.executar { conectarNoPc(par.deviceId) }
+                    }
+                }
+            }
+            HorizontalDivider()
+            Secao("Workspaces autorizados", workspaces.size.takeIf { it > 0 })
+            if (workspaces.isEmpty()) {
+                Text(
+                    "Nenhum liberado ainda. Libere um Workspace para este celular em qualquer PC da rede.",
+                    style = tipos.bodyMedium,
+                    color = cores.textSecondary,
+                )
+            }
+            workspaces.forEach { id ->
+                Linha(
+                    if (id == workspaceAtivo) Icons.Outlined.RadioButtonChecked
+                    else Icons.Outlined.FolderOpen,
+                    rotuloWorkspace(id, workspaces),
+                    if (id == workspaceAtivo) "Em uso" else null,
+                    destaque = id == workspaceAtivo,
+                    modifier = Modifier.testTag("workspace_autorizado_$id"),
+                ) {
+                    if (id != workspaceAtivo) sessao.executar { selecionarWorkspace(id) }
+                }
+            }
+            if (somenteLeitura) {
+                Text(
+                    "Este celular está em somente leitura: acompanha, mas não envia nem aprova.",
+                    style = tipos.labelMedium,
+                    color = cores.textSecondary,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
             }
             HorizontalDivider()
             Secao("Alertas")

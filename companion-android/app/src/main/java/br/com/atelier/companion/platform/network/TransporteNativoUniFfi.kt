@@ -1,9 +1,13 @@
 package br.com.atelier.companion.platform.network
 
 import br.com.atelier.companion.ffi.ErroCompanionFfi
+import br.com.atelier.companion.ffi.EstadoPareadoFfi
+import br.com.atelier.companion.ffi.InfoConexaoFfi
+import br.com.atelier.companion.ffi.ParRedeFfi
 import br.com.atelier.companion.ffi.RotaConexaoFfi
 import br.com.atelier.companion.ffi.SessaoTransporteFfi
 import br.com.atelier.companion.ffi.decodificarQrV1
+import br.com.atelier.companion.model.DesafioIngresso
 
 /** [TransporteNativo] sobre o binding UniFFI gerado (`libatelier_companion_ffi.so` via JNA). */
 class TransporteNativoUniFfi(
@@ -23,33 +27,40 @@ class TransporteNativoUniFfi(
         qrTexto: String,
         nomeDispositivo: String,
     ): EstadoPareado =
-        traduzir {
-            val e = sessao.parearComQr(identidadeJson, qrTexto, nomeDispositivo)
-            EstadoPareado(
-                e.estadoJson,
-                e.deviceId,
-                e.mandatarioNome,
-                e.mandatarioDeviceId,
-                e.vigenciaAte,
-                e.enderecos,
-            )
-        }
+        traduzir { sessao.parearComQr(identidadeJson, qrTexto, nomeDispositivo).paraEstado() }
 
     override fun conectar(estadoJson: String, enderecosOverride: List<String>): InfoConexao =
+        traduzir { sessao.conectar(estadoJson, enderecosOverride).paraInfo() }
+
+    override fun conectarPar(
+        estadoJson: String,
+        parDeviceId: String?,
+        enderecosOverride: List<String>,
+    ): InfoConexao = traduzir { sessao.conectarPar(estadoJson, parDeviceId, enderecosOverride).paraInfo() }
+
+    override fun iniciarIngressoDireto(
+        identidadeJson: String,
+        hostOuIp: String,
+        nomeDispositivo: String,
+    ): DesafioIngresso =
         traduzir {
-            val i = sessao.conectar(estadoJson, enderecosOverride)
-            InfoConexao(
-                i.endereco,
-                when (i.rota) {
-                    RotaConexaoFfi.LAN -> RotaConexao.LAN
-                    RotaConexaoFfi.TAILSCALE -> RotaConexao.TAILSCALE
-                    RotaConexaoFfi.OUTRA -> RotaConexao.OUTRA
-                },
-                i.deviceId,
-                i.mandatarioNome,
-                i.mandatarioDeviceId,
-                i.vigenciaAte,
-            )
+            val d = sessao.iniciarIngressoDireto(identidadeJson, hostOuIp, nomeDispositivo)
+            DesafioIngresso(d.sessaoId, d.sas, d.nomeServidor, d.enderecoResolvido)
+        }
+
+    override fun aguardarAprovacaoIngresso(sessaoId: String): EstadoPareado =
+        traduzir { sessao.aguardarAprovacaoIngresso(sessaoId).paraEstado() }
+
+    override fun cancelarIngressoDireto(sessaoId: String) = sessao.cancelarIngressoDireto(sessaoId)
+
+    override fun atualizarParesEstadoJson(estadoJson: String, pares: List<ParEstado>): EstadoPareado =
+        traduzir {
+            sessao
+                .atualizarParesEstadoJson(
+                    estadoJson,
+                    pares.map { ParRedeFfi(it.deviceId, it.nome, it.enderecos, it.mandatario) },
+                )
+                .paraEstado()
         }
 
     override fun enviarQuadroUrgente(json: String) = traduzir { sessao.enviarQuadroUrgente(json) }
@@ -65,6 +76,31 @@ class TransporteNativoUniFfi(
     override fun estaConectado(): Boolean = sessao.estaConectado()
 
     companion object {
+        private fun EstadoPareadoFfi.paraEstado() =
+            EstadoPareado(
+                estadoJson,
+                deviceId,
+                mandatarioNome,
+                mandatarioDeviceId,
+                vigenciaAte,
+                enderecos,
+                pares.map { ParEstado(it.deviceId, it.nome, it.enderecos, it.mandatario) },
+            )
+
+        private fun InfoConexaoFfi.paraInfo() =
+            InfoConexao(
+                endereco,
+                when (rota) {
+                    RotaConexaoFfi.LAN -> RotaConexao.LAN
+                    RotaConexaoFfi.TAILSCALE -> RotaConexao.TAILSCALE
+                    RotaConexaoFfi.OUTRA -> RotaConexao.OUTRA
+                },
+                deviceId,
+                mandatarioNome,
+                mandatarioDeviceId,
+                vigenciaAte,
+            )
+
         private fun criarSessao(): SessaoTransporteFfi = traduzir { SessaoTransporteFfi.nova() }
 
         private inline fun <T> traduzir(bloco: () -> T): T =
@@ -97,6 +133,9 @@ class TransporteNativoUniFfi(
                 is ErroCompanionFfi.TransferenciaRecusada -> CodigoErroTransporte.TRANSFERENCIA_RECUSADA
                 is ErroCompanionFfi.TransferenciaEmAndamento ->
                     CodigoErroTransporte.TRANSFERENCIA_EM_ANDAMENTO
+                is ErroCompanionFfi.IngressoRecusado -> CodigoErroTransporte.INGRESSO_RECUSADO
+                is ErroCompanionFfi.IngressoCancelado -> CodigoErroTransporte.INGRESSO_CANCELADO
+                is ErroCompanionFfi.IngressoInexistente -> CodigoErroTransporte.INGRESSO_INEXISTENTE
             }
     }
 }

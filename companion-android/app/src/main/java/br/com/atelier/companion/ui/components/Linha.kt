@@ -21,10 +21,11 @@ fun Linha(
     fim: @Composable () -> Unit = {},
     maxLinhas: Int = 3,
     marca: (@Composable () -> Unit)? = null,
+    modifier: Modifier = Modifier,
     aoTocar: () -> Unit,
 ) {
     Row(
-        Modifier.fillMaxWidth()
+        modifier.fillMaxWidth()
             .heightIn(min = 52.dp)
             .clip(formas.small)
             .clickable(onClick = aoTocar)

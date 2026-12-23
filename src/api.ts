@@ -1026,11 +1026,14 @@ export interface DispositivoRedeUi {
 
 export interface PendenteAprovacaoUi {
   sessao_id: string;
-  metodo: "pake" | "qr" | string;
+  /** `"ingresso_direto"`: o celular bateu na porta por Nome/IP e espera o "Aceitar" deste PC. */
+  metodo: "pake" | "qr" | "ingresso_direto" | string;
   sas: string | null;
   candidato_nome: string;
   candidato_os: string;
   papel: PapelDispositivo;
+  /** IP de origem do pedido (só no ingresso direto). */
+  origem_ip?: string | null;
 }
 
 export interface SasClientePendenteUi {
@@ -1291,7 +1294,9 @@ export interface EventoRedeTela {
   papel?: PapelDispositivo;
   rota?: string;
   lado?: string;
-  metodo?: "pake" | "qr" | string;
+  metodo?: "pake" | "qr" | "ingresso_direto" | string;
+  /** IP de origem do pedido (só `pareamento_sas`/`pareamento_erro` do ingresso direto). */
+  origem_ip?: string;
   sessao_id?: string;
   sas?: string | null;
   candidato_nome?: string | null;

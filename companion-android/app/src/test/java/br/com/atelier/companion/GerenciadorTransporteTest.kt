@@ -1,6 +1,8 @@
 package br.com.atelier.companion
 
+import br.com.atelier.companion.data.wire.ParRedeWire
 import br.com.atelier.companion.data.wire.RpcCompanionRepository
+import br.com.atelier.companion.platform.network.ResultadoIngresso
 import br.com.atelier.companion.platform.network.CodigoErroTransporte
 import br.com.atelier.companion.platform.network.ErroTransporte
 import br.com.atelier.companion.platform.network.EstadoPareamento
@@ -11,9 +13,11 @@ import br.com.atelier.companion.platform.security.CofreEstadoTransporte
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -173,5 +177,138 @@ class GerenciadorTransporteTest {
         assertEquals(1f, repo.transferencia.value!!.progresso)
         assertTrue(nativo.descritoresP0.single().contains("\"transferencia_id\":\"t-1\""))
         assertEquals("pasta/a.bin", salvos.single().first)
+    }
+
+    // ---- ingresso direto por Nome/IP (2 etapas) ----
+
+    @Test
+    fun `ingresso direto - bate na porta, mostra o codigo e depois do Aceitar conecta sozinho`() =
+        runBlocking {
+            val g = gerenciador()
+            val r = g.iniciarIngressoDireto("weltall")
+            val desafio = (r as ResultadoIngresso.Desafio).desafio
+            assertEquals("482917", desafio.sas)
+            assertEquals("482 917", desafio.sasAgrupado)
+            assertEquals(listOf("weltall"), nativo.hostsIngresso)
+            assertEquals(EstadoPareamento.AguardandoAprovacao(desafio), g.estado.value)
+            // Etapa 1 não grava nada do pareamento nem abre conexão.
+            assertFalse(g.temPareamentoSalvo)
+            assertNull(g.repositorio.value)
+            assertTrue(nativo.chamadasConectar.isEmpty())
+
+            val fim = g.aguardarAprovacaoIngresso(desafio.sessaoId)
+            assertEquals(ResultadoPareamento.Sucesso, fim)
+            assertTrue(g.temPareamentoSalvo)
+            assertEquals("celular-1", cofre.lerDeviceId())
+            assertEquals("PC do Paulo", g.repositorio.value!!.conexao.value?.mandatario?.nome)
+            assertEquals(EstadoPareamento.Ocioso, g.estado.value)
+            // Conectou em qualquer Par da rede (sem fixar um PC).
+            assertEquals(listOf<String?>(null), nativo.paresConectados)
+        }
+
+    @Test
+    fun `ingresso direto sem Workspace liberado fica conectado e calmo`() = runBlocking {
+        nativo.workspaces = emptyList()
+        val g = gerenciador()
+        val desafio = (g.iniciarIngressoDireto("192.168.1.10") as ResultadoIngresso.Desafio).desafio
+        assertEquals(ResultadoPareamento.Sucesso, g.aguardarAprovacaoIngresso(desafio.sessaoId))
+        val repo = g.repositorio.value!!
+        assertNotNull(repo.conexao.value)
+        assertEquals(emptyList<String>(), repo.workspacesAutorizados.value)
+        assertNull(repo.workspaceAtivo.value)
+        assertEquals(EstadoPareamento.Ocioso, g.estado.value)
+        assertFalse(nativo.enviados.any { it.contains("conversa_listar_req") })
+    }
+
+    @Test
+    fun `ingresso direto cancelado aborta limpo e nao deixa nada salvo`() = runBlocking {
+        nativo.aceitarIngressoSozinho = false
+        val g = gerenciador()
+        val desafio = (g.iniciarIngressoDireto("weltall") as ResultadoIngresso.Desafio).desafio
+        val espera = async(Dispatchers.Default) { g.aguardarAprovacaoIngresso(desafio.sessaoId) }
+        delay(150)
+        g.cancelarIngressoDireto(desafio.sessaoId)
+        val r = withTimeout(3_000) { espera.await() }
+        assertTrue(r is ResultadoPareamento.Falha)
+        assertEquals(listOf("sessao-1"), nativo.ingressosCancelados)
+        assertEquals(EstadoPareamento.Ocioso, g.estado.value)
+        assertFalse(g.temPareamentoSalvo)
+        assertNull(g.repositorio.value)
+    }
+
+    @Test
+    fun `ingresso direto recusado no PC mostra erro claro`() = runBlocking {
+        nativo.aceitarIngressoSozinho = false
+        nativo.respostaIngresso.offer("recusar")
+        val g = gerenciador()
+        val desafio = (g.iniciarIngressoDireto("weltall") as ResultadoIngresso.Desafio).desafio
+        val r = g.aguardarAprovacaoIngresso(desafio.sessaoId) as ResultadoPareamento.Falha
+        assertTrue(r.mensagem.contains("recusou"))
+        assertEquals(EstadoPareamento.Erro(r.mensagem), g.estado.value)
+        assertFalse(g.temPareamentoSalvo)
+    }
+
+    @Test
+    fun `ingresso direto com host invalido ou vazio falha na etapa 1`() = runBlocking {
+        val g = gerenciador()
+        assertTrue(g.iniciarIngressoDireto("   ") is ResultadoIngresso.Falha)
+        assertTrue(nativo.hostsIngresso.isEmpty())
+        nativo.erroIngresso = ErroTransporte(CodigoErroTransporte.ENDERECO_INVALIDO, "x")
+        val r = g.iniciarIngressoDireto("???") as ResultadoIngresso.Falha
+        assertTrue(r.mensagem.contains("nome ou IP"))
+        assertEquals(EstadoPareamento.Erro(r.mensagem), g.estado.value)
+    }
+
+    // ---- Multi-PC: conectarPar ----
+
+    private fun par(id: String, nome: String, online: Boolean = true, local: Boolean = false) =
+        ParRedeWire(id, nome, listOf("10.0.0.${id.last()}:7478"), online, listOf("bancada-1"), local)
+
+    @Test
+    fun `reconexao usa conectarPar em qualquer PC e trocar de PC fixa o escolhido`() = runBlocking {
+        nativo.paresRede = listOf(par("pc-1", "Arch", local = true), par("pc-2", "Notebook"))
+        val g = gerenciador()
+        g.parear("""{"v":1}""")
+        val repo = g.repositorio.value!!
+        assertEquals(listOf<String?>(null), nativo.paresConectados)
+        assertEquals(listOf("pc-1", "pc-2"), repo.paresRede.value.map { it.deviceId })
+        assertTrue(repo.paresRede.value.first { it.deviceId == "pc-1" }.atual)
+
+        // O hello do PC novo marca ele como o local.
+        nativo.paresRede = listOf(par("pc-1", "Arch"), par("pc-2", "Notebook", local = true))
+        g.conectarNoPc("pc-2")
+        assertEquals(listOf<String?>(null, "pc-2"), nativo.paresConectados)
+        assertEquals("pc-2", repo.conexao.value?.mandatario?.deviceId)
+        assertTrue(repo.paresRede.value.first { it.deviceId == "pc-2" }.atual)
+        assertFalse(repo.paresRede.value.first { it.deviceId == "pc-1" }.atual)
+        assertNull(repo.ultimoErroRpc.value)
+    }
+
+    @Test
+    fun `trocar para PC fora do ar volta a qualquer outro e avisa`() = runBlocking {
+        nativo.paresRede = listOf(par("pc-1", "Arch", local = true), par("pc-2", "Notebook"))
+        val g = gerenciador()
+        g.parear("""{"v":1}""")
+        val repo = g.repositorio.value!!
+        nativo.paresForaDoAr += "pc-2"
+        g.conectarNoPc("pc-2")
+        assertEquals(listOf<String?>(null, "pc-2", null), nativo.paresConectados)
+        assertNotNull(repo.conexao.value)
+        assertFalse(repo.conexao.value!!.reconectando)
+        assertEquals("pc-1", repo.conexao.value!!.mandatario.deviceId)
+        assertEquals("trocar_pc_erro", repo.ultimoErroRpc.value?.codigo)
+    }
+
+    @Test
+    fun `pares da rede do hello vao para o estado guardado no cofre`() = runBlocking {
+        nativo.paresRede = listOf(par("pc-1", "Arch", local = true), par("pc-2", "Notebook"))
+        val g = gerenciador()
+        g.parear("""{"v":1}""")
+        withTimeout(3_000) {
+            while (!(cofre.lerEstado() ?: "").contains("|pares=")) delay(10)
+        }
+        val guardados = nativo.paresAtualizados.flatten().associate { it.deviceId to it.enderecos }
+        assertEquals(listOf("10.0.0.2:7478"), guardados["pc-2"])
+        assertTrue(cofre.lerEstado()!!.contains("pc-2@10.0.0.2:7478"))
     }
 }

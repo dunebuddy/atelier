@@ -1,6 +1,7 @@
 package br.com.atelier.companion.platform.network
 
 import br.com.atelier.companion.data.wire.RpcCompanionRepository
+import br.com.atelier.companion.model.DesafioIngresso
 import br.com.atelier.companion.platform.security.CofreEstadoTransporte
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -16,7 +17,20 @@ sealed interface EstadoPareamento {
 
     data object Reconectando : EstadoPareamento
 
+    /** Ingresso direto, etapa 1: procurando o PC pelo nome ou IP digitado. */
+    data object Procurando : EstadoPareamento
+
+    /** Ingresso direto, etapa 2: o celular mostra [desafio] e espera o Aceitar no PC. */
+    data class AguardandoAprovacao(val desafio: DesafioIngresso) : EstadoPareamento
+
     data class Erro(val mensagem: String) : EstadoPareamento
+}
+
+/** Resultado da etapa 1 do ingresso direto. */
+sealed interface ResultadoIngresso {
+    data class Desafio(val desafio: DesafioIngresso) : ResultadoIngresso
+
+    data class Falha(val mensagem: String) : ResultadoIngresso
 }
 
 sealed interface ResultadoPareamento {
@@ -48,6 +62,12 @@ class GerenciadorTransporte(
     val estado: StateFlow<EstadoPareamento> = _estado
 
     private var ponte: PonteTransporteUniFfi? = null
+
+    /** Pedido direto entre as duas etapas: a ponte que bateu na porta e os que o usuário cancelou. */
+    private class IngressoPendente(val ponte: PonteTransporteUniFfi, val desafio: DesafioIngresso)
+
+    private var ingresso: IngressoPendente? = null
+    private val cancelados = HashSet<String>()
 
     /** Há pareamento guardado (sem tocar no Keystore): o app deve abrir em modo real. */
     val temPareamentoSalvo: Boolean
@@ -91,6 +111,80 @@ class GerenciadorTransporte(
         } catch (e: ErroTransporte) {
             falha(mensagemParaUsuario(e))
         }
+    }
+
+    /**
+     * Ingresso direto por Nome/IP, etapa 1: bate na porta do PC e devolve o código de 6 dígitos para a
+     * tela (também em [estado] como [EstadoPareamento.AguardandoAprovacao]). Nada é gravado ainda.
+     */
+    suspend fun iniciarIngressoDireto(hostOuIp: String): ResultadoIngresso {
+        if (hostOuIp.isBlank()) return ResultadoIngresso.Falha("Digite o nome ou o IP do PC.")
+        _estado.value = EstadoPareamento.Procurando
+        return try {
+            val nova = withContext(io) { criarPonte(criarNativo()) }
+            val desafio = nova.iniciarIngressoDireto(hostOuIp)
+            ingresso = IngressoPendente(nova, desafio)
+            _estado.value = EstadoPareamento.AguardandoAprovacao(desafio)
+            ResultadoIngresso.Desafio(desafio)
+        } catch (e: ErroTransporte) {
+            val mensagem = mensagemParaUsuario(e)
+            _estado.value = EstadoPareamento.Erro(mensagem)
+            ResultadoIngresso.Falha(mensagem)
+        }
+    }
+
+    /**
+     * Ingresso direto, etapa 2: espera o Aceitar no PC, guarda o estado no Keystore e conecta sozinho
+     * (o repositório ao vivo assume como no pareamento por QR). Cancelar vira [EstadoPareamento.Ocioso].
+     */
+    suspend fun aguardarAprovacaoIngresso(sessaoId: String): ResultadoPareamento {
+        if (cancelados.remove(sessaoId)) return ResultadoPareamento.Falha("Pedido cancelado.")
+        val pendente = ingresso?.takeIf { it.desafio.sessaoId == sessaoId }
+            ?: return falha("Não há pedido de conexão em andamento.")
+        return try {
+            val pareado = pendente.ponte.aguardarAprovacaoIngresso(sessaoId)
+            ingresso = null
+            withContext(io) { cofre.salvarDeviceId(pareado.deviceId) }
+            descartarAtual(apagarCofre = false)
+            ponte = pendente.ponte
+            val repo =
+                criarRepositorio(pendente.ponte, pareado.deviceId).also { _repositorio.value = it }
+            conectarRepositorio(repo)
+        } catch (e: ErroTransporte) {
+            ingresso = null
+            if (cancelados.remove(sessaoId) || e.codigo == CodigoErroTransporte.INGRESSO_CANCELADO) {
+                _estado.value = EstadoPareamento.Ocioso
+                ResultadoPareamento.Falha("Pedido cancelado.")
+            } else if (
+                e.codigo == CodigoErroTransporte.INGRESSO_RECUSADO ||
+                    e.codigo == CodigoErroTransporte.PAREAMENTO_RECUSADO
+            ) {
+                falha("O PC recusou o pedido ou ele expirou. Tente de novo.")
+            } else {
+                falha(mensagemParaUsuario(e))
+            }
+        }
+    }
+
+    /** Aborta o pedido direto (botão Cancelar): fecha a conexão com o PC e volta ao estado ocioso. */
+    suspend fun cancelarIngressoDireto(sessaoId: String) {
+        val pendente = ingresso?.takeIf { it.desafio.sessaoId == sessaoId } ?: return
+        cancelados.add(sessaoId)
+        ingresso = null
+        _estado.value = EstadoPareamento.Ocioso
+        try {
+            pendente.ponte.cancelarIngressoDireto(sessaoId)
+        } catch (_: ErroTransporte) {
+            // O pedido já tinha caído sozinho; o importante é a tela voltar ao normal.
+        }
+    }
+
+    /**
+     * Multi-PC: troca para o computador [deviceId] da rede. Se ele não responde mas outro sim, segue
+     * conectado no outro e o motivo fica em `ultimoErroRpc` do repositório.
+     */
+    suspend fun conectarNoPc(deviceId: String) {
+        _repositorio.value?.conectarNoPc(deviceId)
     }
 
     /** Tenta de novo a conexão com o PC já pareado (botão "Reconectar" da tela de pareamento). */
@@ -150,6 +244,8 @@ class GerenciadorTransporte(
             when (e.codigo) {
                 CodigoErroTransporte.QR_INVALIDO ->
                     "Esse QR não é de pareamento do Atelier. Gere um novo no PC (Rede → adicionar dispositivo)."
+                CodigoErroTransporte.ENDERECO_INVALIDO ->
+                    "Não entendi esse nome ou IP. Use algo como weltall ou 192.168.1.10."
                 CodigoErroTransporte.PAREAMENTO_RECUSADO ->
                     "O PC recusou o pareamento ou a janela de pareamento foi fechada. Abra uma nova no Atelier do PC e leia o QR de novo."
                 CodigoErroTransporte.CONEXAO_INDISPONIVEL ->

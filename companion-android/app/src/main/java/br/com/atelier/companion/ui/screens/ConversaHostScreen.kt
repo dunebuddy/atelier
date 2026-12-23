@@ -40,7 +40,17 @@ fun ConversaHostScreen(sessao: Sessao, estado: EstadoConexao) {
     var arquivo by rememberSaveable { mutableStateOf<String?>(null) }
     var swarm by rememberSaveable { mutableStateOf<String?>(null) }
     var preferencias by rememberSaveable { mutableStateOf(false) }
+    var telaRemotaAberta by rememberSaveable { mutableStateOf(false) }
+    var telaRemotaParId by rememberSaveable { mutableStateOf<String?>(null) }
+    var telaRemotaParNome by rememberSaveable { mutableStateOf("") }
     var foco by remember { mutableStateOf<TipoPendencia?>(null) }
+
+    fun abrirTelaRemota(parId: String?, parNome: String) {
+        telaRemotaParId = parId
+        telaRemotaParNome = parNome
+        telaRemotaAberta = true
+        escopo.launch { gaveta.close() }
+    }
 
     fun abrirConversa(destino: String, pendencia: TipoPendencia? = null) {
         id = destino
@@ -104,6 +114,13 @@ fun ConversaHostScreen(sessao: Sessao, estado: EstadoConexao) {
                         id = null
                         escopo.launch { repo.selecionarWorkspace(ws) }
                     },
+                    pcConectadoNome = estado.mandatario.nome,
+                    aoVerTela = {
+                        abrirTelaRemota(
+                            estado.mandatario.deviceId.takeIf { it.isNotBlank() },
+                            estado.mandatario.nome,
+                        )
+                    },
                 ) {
                     preferencias = true
                 }
@@ -159,7 +176,23 @@ fun ConversaHostScreen(sessao: Sessao, estado: EstadoConexao) {
     }
     arquivo?.let { VisualizadorArquivoScreen(repo, it) { arquivo = null } }
     swarm?.let { SwarmScreen(sessao, it) { swarm = null } }
-    if (preferencias) FolhaConexao(sessao, estado) { preferencias = false }
+    if (telaRemotaAberta) {
+        TelaRemotaScreen(
+            sessao = sessao,
+            parDeviceId = telaRemotaParId,
+            parNome = telaRemotaParNome.ifBlank { estado.mandatario.nome },
+            onFechar = { telaRemotaAberta = false },
+        )
+    }
+    if (preferencias) {
+        FolhaConexao(
+            sessao = sessao,
+            estado = estado,
+            aoVerTela = { parId, parNome -> abrirTelaRemota(parId, parNome) },
+        ) {
+            preferencias = false
+        }
+    }
 }
 
 /**

@@ -3,6 +3,7 @@
 mod canal_urgente;
 mod enderecos;
 mod parear;
+mod tela;
 mod transferencia;
 
 use std::collections::HashMap;
@@ -10,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use atelier_rede_protocolo::rede::CanalTransporte;
+use atelier_rede_protocolo::rede::tela::QuadroTela;
 use atelier_rede_protocolo::rede::transporte::{OpcoesTransporte, conectar_canal_rede};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::watch;
@@ -19,6 +21,8 @@ use zeroize::Zeroizing;
 use canal_urgente::CanalUrgente;
 use parear::{EstadoLocal, IngressoEmEspera};
 pub use parear::decodificar_qr_v1;
+use tela::CanalTela;
+pub use tela::{EventoTelaFfi, InfoMonitorFfi, SessaoTelaAbertaFfi, TileWebpFfi};
 use transferencia::TransferenciaP0;
 
 uniffi::setup_scaffolding!();
@@ -115,11 +119,14 @@ pub enum ErroCompanionFfi {
     IngressoCancelado,
     #[error("Não existe pedido direto em andamento com esse identificador.")]
     IngressoInexistente,
+    #[error("{0}")]
+    TelaRecusada(String),
 }
 
 struct ConexaoAtiva {
     canal: Arc<CanalUrgente>,
     tarefa: JoinHandle<()>,
+    par_device_id: String,
 }
 
 impl Drop for ConexaoAtiva {
@@ -134,6 +141,23 @@ struct EstadoSessao {
     conexao: Option<ConexaoAtiva>,
 }
 
+struct SessaoTelaAtiva {
+    canal: Arc<CanalTela>,
+    tarefa: JoinHandle<()>,
+}
+
+impl Drop for SessaoTelaAtiva {
+    fn drop(&mut self) {
+        self.tarefa.abort();
+    }
+}
+
+#[derive(Default)]
+struct EstadoTela {
+    geracao: u64,
+    sessao: Option<SessaoTelaAtiva>,
+}
+
 /// Pedido direto registrado entre `iniciar_ingresso_direto` e `aguardar_aprovacao_ingresso`.
 struct IngressoRegistrado {
     espera: Option<IngressoEmEspera>,
@@ -144,9 +168,11 @@ struct IngressoRegistrado {
 #[derive(uniffi::Object)]
 pub struct SessaoTransporteFfi {
     estado: Mutex<EstadoSessao>,
+    tela: Mutex<EstadoTela>,
     ingressos: Mutex<HashMap<String, IngressoRegistrado>>,
     runtime: Runtime,
     discagem: tokio::sync::Mutex<()>,
+    discagem_tela: tokio::sync::Mutex<()>,
 }
 
 #[uniffi::export]
@@ -160,9 +186,11 @@ impl SessaoTransporteFfi {
             .map_err(|_| ErroCompanionFfi::FalhaLocal)?;
         Ok(Arc::new(Self {
             estado: Mutex::default(),
+            tela: Mutex::default(),
             ingressos: Mutex::default(),
             runtime,
             discagem: tokio::sync::Mutex::default(),
+            discagem_tela: tokio::sync::Mutex::default(),
         }))
     }
 
@@ -355,6 +383,216 @@ impl SessaoTransporteFfi {
             .as_ref()
             .is_some_and(|c| c.canal.conectado())
     }
+
+    /// Abre o Portal Remoto de Tela (`CANAL_TELA = 0x03`, independente do canal urgente) no
+    /// computador `par_device_id` escolhido ou, se omitido, no PC atualmente conectado (ou qualquer
+    /// `Par` ativo da rede). A sessão nasce sempre em `"somente_ver"`.
+    pub fn abrir_tela_remota(
+        &self,
+        estado_json: String,
+        par_device_id: Option<String>,
+        enderecos_override: Vec<String>,
+        monitor_id: Option<String>,
+        largura_max: u16,
+        fps_max: u8,
+    ) -> Result<SessaoTelaAbertaFfi, ErroCompanionFfi> {
+        let estado_json = Zeroizing::new(estado_json);
+        let estado_local = EstadoLocal::de_json(&estado_json)?;
+        let (_, confianca_geral) = estado_local.validar_para(None)?;
+        let alvo_id = par_device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| self.par_conectado_id());
+        let exigido = match alvo_id.as_deref() {
+            Some(id) => Some(
+                confianca_geral
+                    .pub_do_par(id)
+                    .ok_or(ErroCompanionFfi::EstadoInvalido)?,
+            ),
+            None => None,
+        };
+        let enderecos_brutos = if !enderecos_override.is_empty() {
+            enderecos_override
+        } else if let Some(id) = alvo_id.as_deref() {
+            let mut lista = estado_local.enderecos_de(id);
+            if exigido == Some(estado_local.mandatario_pub()) {
+                for e in &estado_local.enderecos {
+                    if !lista.contains(e) {
+                        lista.push(e.clone());
+                    }
+                }
+            }
+            lista
+        } else {
+            estado_local.todos_os_enderecos()
+        };
+        let enderecos = enderecos::ordenar(&enderecos_brutos)?;
+        let (identidade, confianca) = estado_local.validar_para(exigido)?;
+        let geracao = self.invalidar_tela();
+        self.runtime.block_on(async {
+            let _discagem = self.discagem_tela.lock().await;
+            for endereco in enderecos {
+                for addr in endereco.resolver().await {
+                    if self.estado_tela().geracao != geracao {
+                        return Err(ErroCompanionFfi::Desconectado);
+                    }
+                    let tentativa = tokio::time::timeout(
+                        tela::PRAZO_CONEXAO_TELA,
+                        conectar_canal_rede(
+                            addr,
+                            CanalTransporte::Tela,
+                            &identidade,
+                            &confianca,
+                            OpcoesTransporte::default(),
+                        ),
+                    )
+                    .await;
+                    let Ok(Ok(conexao)) = tentativa else {
+                        continue;
+                    };
+                    if conexao.somente_renovacao {
+                        continue;
+                    }
+                    let par = confianca
+                        .par(&conexao.par_pub)
+                        .map_err(|_| ErroCompanionFfi::EstadoInvalido)?;
+                    let hospedeiro_device_id = par.device_id.clone();
+                    let (aberta, canal, tarefa) = CanalTela::abrir(
+                        conexao,
+                        hospedeiro_device_id,
+                        monitor_id.clone(),
+                        largura_max,
+                        fps_max,
+                    )
+                    .await?;
+                    let mut est = self.estado_tela();
+                    if est.geracao != geracao {
+                        tarefa.abort();
+                        return Err(ErroCompanionFfi::Desconectado);
+                    }
+                    est.sessao = Some(SessaoTelaAtiva { canal, tarefa });
+                    return Ok(aberta);
+                }
+            }
+            Err(ErroCompanionFfi::ConexaoIndisponivel)
+        })
+    }
+
+    pub fn receber_evento_tela(
+        &self,
+        timeout_ms: u32,
+    ) -> Result<Option<EventoTelaFfi>, ErroCompanionFfi> {
+        let canal = self.canal_tela()?;
+        self.runtime
+            .block_on(canal.receber(Duration::from_millis(u64::from(timeout_ms))))
+    }
+
+    pub fn enviar_ack_tela(&self, geracao: u64) -> Result<(), ErroCompanionFfi> {
+        let canal = self.canal_tela()?;
+        self.runtime.block_on(canal.enviar(QuadroTela::Ack { geracao }))
+    }
+
+    pub fn trocar_monitor_tela(&self, monitor_id: String) -> Result<(), ErroCompanionFfi> {
+        let canal = self.canal_tela()?;
+        self.runtime
+            .block_on(canal.enviar(QuadroTela::TrocarMonitor { monitor_id }))
+    }
+
+    /// Devolve exatamente os bytes canônicos (`atelier-tela-controlar-v1\0` + campos) que o
+    /// Companion assina via ECDSA P-256/SHA-256 para elevar a sessão de tela para `Controlar`.
+    pub fn mensagem_elevar_controle_tela(
+        &self,
+        sessao_id: String,
+        hospedeiro_device_id: String,
+        companion_device_id: String,
+        nonce_cliente: String,
+        expira_em: i64,
+    ) -> Vec<u8> {
+        tela::mensagem_elevar_controle(
+            &sessao_id,
+            &hospedeiro_device_id,
+            &companion_device_id,
+            &nonce_cliente,
+            expira_em,
+        )
+    }
+
+    pub fn elevar_controle_tela(
+        &self,
+        nonce_cliente: String,
+        expira_em: i64,
+        chave_pub_spki_b64: String,
+        assinatura_der_b64: String,
+    ) -> Result<(), ErroCompanionFfi> {
+        let canal = self.canal_tela()?;
+        let quadro = tela::montar_elevar_controle(
+            nonce_cliente,
+            expira_em,
+            chave_pub_spki_b64,
+            assinatura_der_b64,
+        )?;
+        self.runtime.block_on(canal.enviar(quadro))
+    }
+
+    pub fn rebaixar_ver_tela(&self) -> Result<(), ErroCompanionFfi> {
+        let canal = self.canal_tela()?;
+        self.runtime.block_on(canal.enviar(QuadroTela::RebaixarVer))
+    }
+
+    pub fn enviar_mouse_move_tela(&self, x_norm: f32, y_norm: f32) -> Result<(), ErroCompanionFfi> {
+        let canal = self.canal_tela()?;
+        self.runtime
+            .block_on(canal.enviar(tela::quadro_mouse_move(x_norm, y_norm)))
+    }
+
+    pub fn enviar_mouse_botao_tela(
+        &self,
+        botao: u8,
+        pressionado: bool,
+        x_norm: f32,
+        y_norm: f32,
+    ) -> Result<(), ErroCompanionFfi> {
+        let canal = self.canal_tela()?;
+        self.runtime
+            .block_on(canal.enviar(tela::quadro_mouse_botao(botao, pressionado, x_norm, y_norm)))
+    }
+
+    pub fn enviar_roda_tela(&self, dx: i16, dy: i16) -> Result<(), ErroCompanionFfi> {
+        let canal = self.canal_tela()?;
+        self.runtime
+            .block_on(canal.enviar(tela::quadro_roda(dx, dy)))
+    }
+
+    pub fn enviar_tecla_tela(
+        &self,
+        codigo: String,
+        pressionado: bool,
+        mods: u8,
+    ) -> Result<(), ErroCompanionFfi> {
+        let canal = self.canal_tela()?;
+        self.runtime
+            .block_on(canal.enviar(tela::quadro_tecla(codigo, pressionado, mods)))
+    }
+
+    pub fn enviar_colar_texto_tela(&self, texto: String) -> Result<(), ErroCompanionFfi> {
+        let canal = self.canal_tela()?;
+        self.runtime
+            .block_on(canal.enviar(tela::quadro_colar_texto(texto)))
+    }
+
+    pub fn fechar_tela_remota(&self) {
+        let antiga = {
+            let mut est = self.estado_tela();
+            est.geracao = est.geracao.wrapping_add(1);
+            est.sessao.take()
+        };
+        if let Some(sessao) = antiga {
+            sessao.canal.tentar_encerrar();
+            drop(sessao);
+        }
+    }
 }
 
 impl SessaoTransporteFfi {
@@ -405,7 +643,11 @@ impl SessaoTransporteFfi {
                             return Err(ErroCompanionFfi::Desconectado);
                         }
                         let (canal, tarefa) = CanalUrgente::abrir(conexao);
-                        estado.conexao = Some(ConexaoAtiva { canal, tarefa });
+                        estado.conexao = Some(ConexaoAtiva {
+                            canal,
+                            tarefa,
+                            par_device_id: par_device_id.clone(),
+                        });
                         return Ok(InfoConexaoFfi {
                             endereco: addr.to_string(),
                             rota: enderecos::rota(addr.ip()),
@@ -438,5 +680,32 @@ impl SessaoTransporteFfi {
         estado.geracao = estado.geracao.wrapping_add(1);
         estado.conexao = None;
         estado.geracao
+    }
+
+    fn par_conectado_id(&self) -> Option<String> {
+        self.estado()
+            .conexao
+            .as_ref()
+            .filter(|c| c.canal.conectado())
+            .map(|c| c.par_device_id.clone())
+    }
+
+    fn estado_tela(&self) -> MutexGuard<'_, EstadoTela> {
+        self.tela.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn canal_tela(&self) -> Result<Arc<CanalTela>, ErroCompanionFfi> {
+        self.estado_tela()
+            .sessao
+            .as_ref()
+            .map(|s| Arc::clone(&s.canal))
+            .ok_or(ErroCompanionFfi::Desconectado)
+    }
+
+    fn invalidar_tela(&self) -> u64 {
+        let mut est = self.estado_tela();
+        est.geracao = est.geracao.wrapping_add(1);
+        est.sessao = None;
+        est.geracao
     }
 }

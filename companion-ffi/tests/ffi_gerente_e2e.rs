@@ -8,16 +8,24 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use atelier_companion_ffi::{ErroCompanionFfi, ParRedeFfi, SessaoTransporteFfi, decodificar_qr_v1};
+use atelier_companion_ffi::{
+    ErroCompanionFfi, EventoTelaFfi, ParRedeFfi, SessaoTransporteFfi, decodificar_qr_v1,
+};
 use atelier_core::workspace::{self, Config, Workspace};
 use atelier_core::conversa::banco as conversas;
 use atelier_core::db;
 use atelier_core::rede::PapelDispositivo;
 use atelier_core::rede::chaveiro::ChaveiroMemoria;
 use atelier_core::rede::gerente::{AtualizarConfigRede, RedeGerente, ReqEntrarRede, ResultadoEntrarRede};
+use atelier_core::rede::tela::EventoEntradaTela;
+use atelier_core::rede::tela_captura::{FabricaSimulada, TelaSimulada};
+use atelier_core::rede::tela_seguranca::ConfigTelaRemota;
 use atelier_core::rede::tipos::CanalTransporte;
 use atelier_core::sync::identidade::DeviceLocal;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use tokio::runtime::Builder;
 use tokio::sync::{broadcast, oneshot};
 use uuid::Uuid;
@@ -715,4 +723,629 @@ fn multi_pc_celular_pareado_em_um_pc_conecta_no_outro_com_conectar_par() {
     ffi.desconectar();
     desktop.block_on(a.gerente.pausar_rede()).unwrap();
     desktop.block_on(b.gerente.pausar_rede()).unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Onda 3B: Portal Remoto de Tela (`CANAL_TELA = 0x03`) + elevação ECDSA P-256
+// ---------------------------------------------------------------------------------------------
+
+mod p256_teste {
+    use super::*;
+
+    type U256 = [u64; 4]; // little-endian limbs
+
+    const ZERO: U256 = [0, 0, 0, 0];
+    const UM: U256 = [1, 0, 0, 0];
+    const P: U256 = [
+        0xFFFF_FFFF_FFFF_FFFF,
+        0x0000_0000_FFFF_FFFF,
+        0x0000_0000_0000_0000,
+        0xFFFF_FFFF_0000_0001,
+    ];
+    const P_MENOS_2: U256 = [
+        0xFFFF_FFFF_FFFF_FFFD,
+        0x0000_0000_FFFF_FFFF,
+        0x0000_0000_0000_0000,
+        0xFFFF_FFFF_0000_0001,
+    ];
+    const N: U256 = [
+        0xF3B9_CAC2_FC63_2551,
+        0xBCE6_FAAD_A717_9E84,
+        0xFFFF_FFFF_FFFF_FFFF,
+        0xFFFF_FFFF_0000_0000,
+    ];
+    const N_MENOS_2: U256 = [
+        0xF3B9_CAC2_FC63_254F,
+        0xBCE6_FAAD_A717_9E84,
+        0xFFFF_FFFF_FFFF_FFFF,
+        0xFFFF_FFFF_0000_0000,
+    ];
+    const GX: U256 = [
+        0xF4A1_3945_D898_C296,
+        0x7703_7D81_2DEB_33A0,
+        0xF8BC_E6E5_63A4_40F2,
+        0x6B17_D1F2_E12C_4247,
+    ];
+    const GY: U256 = [
+        0xCBB6_4068_37BF_51F5,
+        0x2BCE_3357_6B31_5ECE,
+        0x8EE7_EB4A_7C0F_9E16,
+        0x4FE3_42E2_FE1A_7F9B,
+    ];
+    const A: U256 = [
+        0xFFFF_FFFF_FFFF_FFFC,
+        0x0000_0000_FFFF_FFFF,
+        0x0000_0000_0000_0000,
+        0xFFFF_FFFF_0000_0001,
+    ];
+
+    fn cmp(a: &U256, b: &U256) -> std::cmp::Ordering {
+        for i in (0..4).rev() {
+            match a[i].cmp(&b[i]) {
+                std::cmp::Ordering::Equal => continue,
+                o => return o,
+            }
+        }
+        std::cmp::Ordering::Equal
+    }
+
+    fn add_raw(a: &U256, b: &U256) -> (U256, bool) {
+        let mut r = [0u64; 4];
+        let mut c = 0u128;
+        for i in 0..4 {
+            let s = u128::from(a[i]) + u128::from(b[i]) + c;
+            r[i] = s as u64;
+            c = s >> 64;
+        }
+        (r, c != 0)
+    }
+
+    fn sub_raw(a: &U256, b: &U256) -> (U256, bool) {
+        let mut r = [0u64; 4];
+        let mut borrow = 0u128;
+        for i in 0..4 {
+            let av = u128::from(a[i]);
+            let bv = u128::from(b[i]) + borrow;
+            if av >= bv {
+                r[i] = (av - bv) as u64;
+                borrow = 0;
+            } else {
+                r[i] = ((1u128 << 64) + av - bv) as u64;
+                borrow = 1;
+            }
+        }
+        (r, borrow != 0)
+    }
+
+    fn add_mod(a: &U256, b: &U256, m: &U256) -> U256 {
+        let (r, carry) = add_raw(a, b);
+        if carry || cmp(&r, m) != std::cmp::Ordering::Less {
+            sub_raw(&r, m).0
+        } else {
+            r
+        }
+    }
+
+    fn sub_mod(a: &U256, b: &U256, m: &U256) -> U256 {
+        let (r, borrow) = sub_raw(a, b);
+        if borrow { add_raw(&r, m).0 } else { r }
+    }
+
+    fn bit(a: &U256, idx: usize) -> bool {
+        ((a[idx / 64] >> (idx % 64)) & 1) == 1
+    }
+
+    fn mul_mod(a: &U256, b: &U256, m: &U256) -> U256 {
+        let mut acc = ZERO;
+        for i in (0..256).rev() {
+            acc = add_mod(&acc, &acc, m);
+            if bit(b, i) {
+                acc = add_mod(&acc, a, m);
+            }
+        }
+        acc
+    }
+
+    fn pow_mod(base: &U256, exp: &U256, m: &U256) -> U256 {
+        let mut res = UM;
+        let mut b = *base;
+        for i in 0..256 {
+            if bit(exp, i) {
+                res = mul_mod(&res, &b, m);
+            }
+            b = mul_mod(&b, &b, m);
+        }
+        res
+    }
+
+    fn de_be(bytes: &[u8; 32]) -> U256 {
+        let mut r = [0u64; 4];
+        for i in 0..4 {
+            let off = (3 - i) * 8;
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&bytes[off..off + 8]);
+            r[i] = u64::from_be_bytes(b);
+        }
+        r
+    }
+
+    fn para_be(a: &U256) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for i in 0..4 {
+            let off = (3 - i) * 8;
+            out[off..off + 8].copy_from_slice(&a[i].to_be_bytes());
+        }
+        out
+    }
+
+    #[derive(Clone, Copy)]
+    enum Ponto {
+        Infinito,
+        Afim(U256, U256),
+    }
+
+    fn ponto_duplicar(pt: Ponto) -> Ponto {
+        let Ponto::Afim(x, y) = pt else {
+            return Ponto::Infinito;
+        };
+        if y == ZERO {
+            return Ponto::Infinito;
+        }
+        let x2 = mul_mod(&x, &x, &P);
+        let tres_x2 = add_mod(&add_mod(&x2, &x2, &P), &x2, &P);
+        let num = add_mod(&tres_x2, &A, &P);
+        let den = add_mod(&y, &y, &P);
+        let lam = mul_mod(&num, &pow_mod(&den, &P_MENOS_2, &P), &P);
+        let x3 = sub_mod(&sub_mod(&mul_mod(&lam, &lam, &P), &x, &P), &x, &P);
+        let y3 = sub_mod(&mul_mod(&lam, &sub_mod(&x, &x3, &P), &P), &y, &P);
+        Ponto::Afim(x3, y3)
+    }
+
+    fn ponto_somar(p1: Ponto, p2: Ponto) -> Ponto {
+        match (p1, p2) {
+            (Ponto::Infinito, q) | (q, Ponto::Infinito) => q,
+            (Ponto::Afim(x1, y1), Ponto::Afim(x2, y2)) => {
+                if x1 == x2 {
+                    if y1 == y2 {
+                        return ponto_duplicar(p1);
+                    }
+                    return Ponto::Infinito;
+                }
+                let num = sub_mod(&y2, &y1, &P);
+                let den = sub_mod(&x2, &x1, &P);
+                let lam = mul_mod(&num, &pow_mod(&den, &P_MENOS_2, &P), &P);
+                let x3 = sub_mod(&sub_mod(&mul_mod(&lam, &lam, &P), &x1, &P), &x2, &P);
+                let y3 = sub_mod(&mul_mod(&lam, &sub_mod(&x1, &x3, &P), &P), &y1, &P);
+                Ponto::Afim(x3, y3)
+            }
+        }
+    }
+
+    fn ponto_mul(k: &U256, base: Ponto) -> Ponto {
+        let mut acc = Ponto::Infinito;
+        for i in (0..256).rev() {
+            acc = ponto_duplicar(acc);
+            if bit(k, i) {
+                acc = ponto_somar(acc, base);
+            }
+        }
+        acc
+    }
+
+    fn der_int(bytes: &[u8; 32]) -> Vec<u8> {
+        let mut s = bytes.as_slice();
+        while s.len() > 1 && s[0] == 0 {
+            s = &s[1..];
+        }
+        let mut out = Vec::with_capacity(s.len() + 3);
+        out.push(0x02);
+        if s[0] & 0x80 != 0 {
+            out.push((s.len() + 1) as u8);
+            out.push(0x00);
+        } else {
+            out.push(s.len() as u8);
+        }
+        out.extend_from_slice(s);
+        out
+    }
+
+    pub struct ParP256Teste {
+        d: U256,
+        pub ponto: [u8; 65],
+        pub spki_der: Vec<u8>,
+    }
+
+    impl ParP256Teste {
+        pub fn de_semente(semente: &[u8]) -> Self {
+            let hash: [u8; 32] = Sha256::digest(semente).into();
+            let mut d = de_be(&hash);
+            if cmp(&d, &N) != std::cmp::Ordering::Less {
+                d = sub_raw(&d, &N).0;
+            }
+            if d == ZERO {
+                d = UM;
+            }
+            let Ponto::Afim(qx, qy) = ponto_mul(&d, Ponto::Afim(GX, GY)) else {
+                panic!("ponto P-256 inválido");
+            };
+            let mut ponto = [0u8; 65];
+            ponto[0] = 0x04;
+            ponto[1..33].copy_from_slice(&para_be(&qx));
+            ponto[33..65].copy_from_slice(&para_be(&qy));
+            const PREFIXO_SPKI_P256: [u8; 26] = [
+                0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+                0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+            ];
+            let mut spki_der = Vec::with_capacity(91);
+            spki_der.extend_from_slice(&PREFIXO_SPKI_P256);
+            spki_der.extend_from_slice(&ponto);
+            Self { d, ponto, spki_der }
+        }
+
+        pub fn assinar_der(&self, msg: &[u8]) -> Vec<u8> {
+            let z_bytes: [u8; 32] = Sha256::digest(msg).into();
+            let mut z = de_be(&z_bytes);
+            if cmp(&z, &N) != std::cmp::Ordering::Less {
+                z = sub_raw(&z, &N).0;
+            }
+            let mut h_k = Sha256::new();
+            h_k.update(para_be(&self.d));
+            h_k.update(z_bytes);
+            let k_bytes: [u8; 32] = h_k.finalize().into();
+            let mut k = de_be(&k_bytes);
+            if cmp(&k, &N) != std::cmp::Ordering::Less {
+                k = sub_raw(&k, &N).0;
+            }
+            if k == ZERO {
+                k = UM;
+            }
+            let Ponto::Afim(rx, _) = ponto_mul(&k, Ponto::Afim(GX, GY)) else {
+                panic!("R inválido");
+            };
+            let r = if cmp(&rx, &N) != std::cmp::Ordering::Less {
+                sub_raw(&rx, &N).0
+            } else {
+                rx
+            };
+            let k_inv = pow_mod(&k, &N_MENOS_2, &N);
+            let rd = mul_mod(&r, &self.d, &N);
+            let s = mul_mod(&k_inv, &add_mod(&z, &rd, &N), &N);
+            let mut corpo = der_int(&para_be(&r));
+            corpo.extend_from_slice(&der_int(&para_be(&s)));
+            let mut der = Vec::with_capacity(corpo.len() + 2);
+            der.push(0x30);
+            der.push(corpo.len() as u8);
+            der.extend_from_slice(&corpo);
+            der
+        }
+    }
+}
+
+fn hex_minusculo(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn agora_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn esperar_evento_tela<F>(ffi: &SessaoTransporteFfi, desc: &str, mut pred: F) -> EventoTelaFfi
+where
+    F: FnMut(&EventoTelaFfi) -> bool,
+{
+    let fim = Instant::now() + Duration::from_secs(6);
+    loop {
+        let restante = fim.saturating_duration_since(Instant::now());
+        assert!(!restante.is_zero(), "Prazo esgotado esperando {desc}");
+        if let Some(ev) = ffi
+            .receber_evento_tela(restante.as_millis().clamp(1, 500) as u32)
+            .unwrap()
+            && pred(&ev)
+        {
+            return ev;
+        }
+    }
+}
+
+#[test]
+fn portal_tela_e2e_abertura_quadros_ack_recusa_sem_p256_elevacao_e_entrada() {
+    let _trava = TRAVA_AMBIENTE.lock().unwrap_or_else(|e| e.into_inner());
+    let desktop = construir_desktop();
+    let temp = tempfile::tempdir().unwrap();
+    let pasta = temp.path().to_path_buf();
+    // SAFETY: `TRAVA_AMBIENTE` serializa os testes deste binário.
+    unsafe { std::env::set_var("ATELIER_HOME", &pasta) };
+    atelier_core::cofre::registrar_pasta_isolada(&pasta);
+    let _cofre = CofreDono(pasta.clone());
+
+    let dev = DeviceLocal::carregar_ou_criar_em(&pasta).unwrap();
+    let cfg = Arc::new(RwLock::new(Config::default()));
+    let (tela_tx, mut eventos) = broadcast::channel(512);
+    let simulada = TelaSimulada::nova(&[("m1", 256, 128), ("m2", 128, 128)], [10, 20, 30, 255]);
+    let fabrica = FabricaSimulada::nova(simulada.clone());
+    let gerente = Arc::new(
+        RedeGerente::novo(
+            pasta.clone(),
+            Arc::new(ChaveiroMemoria::novo()),
+            Arc::clone(&cfg),
+            tela_tx,
+        )
+        .com_loopback_teste(true)
+        .com_reconexao_automatica_teste(false)
+        .com_watcher_habilitado_teste(false)
+        .com_backend_tela_teste(Arc::new(fabrica.clone())),
+    );
+    desktop
+        .block_on(gerente.criar_rede_pessoal("tela-e2e".into(), vec!["127.0.0.1".into()], 0))
+        .unwrap();
+
+    // Pareia o Companion por QR.
+    let qr = desktop
+        .block_on(gerente.iniciar_pareamento(PapelDispositivo::Companion, vec![]))
+        .unwrap();
+    let ffi = SessaoTransporteFfi::nova().unwrap();
+    let identidade = ffi.gerar_identidade_json("Pixel Tela E2E".into()).unwrap();
+    let pareado = std::thread::scope(|threads| {
+        let pareia =
+            threads.spawn(|| ffi.parear_com_qr(identidade, qr.qr_payload, "Pixel Tela E2E".into()));
+        let ev = desktop.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let ev = eventos.recv().await.unwrap();
+                    if ev["evento"] == "pareamento_sas" && ev["lado"] == "servidor" {
+                        return ev;
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        });
+        gerente
+            .confirmar_sas(ev["sessao_id"].as_str().unwrap(), true)
+            .unwrap();
+        pareia.join().unwrap().unwrap()
+    });
+
+    // Conecta no canal urgente (prova independência do CANAL_TELA).
+    let info = ffi
+        .conectar_par(pareado.estado_json.clone(), None, Vec::new())
+        .unwrap();
+    assert_eq!(info.mandatario_device_id, dev.device_id);
+    assert!(ffi.esta_conectado());
+
+    // 1) Portal de Tela desligado -> recusa fail-closed `tela_desabilitada`.
+    let err_desligada = ffi
+        .abrir_tela_remota(
+            pareado.estado_json.clone(),
+            None,
+            Vec::new(),
+            None,
+            0,
+            15,
+        )
+        .unwrap_err();
+    match err_desligada {
+        ErroCompanionFfi::TelaRecusada(msg) => {
+            assert!(msg.contains("tela_desabilitada"), "mensagem inesperada: {msg}");
+        }
+        outro => panic!("esperava TelaRecusada(tela_desabilitada), veio {outro:?}"),
+    }
+
+    // 2) Habilita o Portal de Tela para este Companion (com controle liberado).
+    gerente
+        .tela_salvar_config(ConfigTelaRemota {
+            habilitada: true,
+            permitir_controle: true,
+            companions_permitidos: vec![pareado.device_id.clone()],
+            versao_politica: 0,
+        })
+        .unwrap();
+
+    // 3) Abre a sessão no PC atualmente conectado (par_device_id = None -> herda o conectado).
+    let aberta = ffi
+        .abrir_tela_remota(
+            pareado.estado_json.clone(),
+            None,
+            Vec::new(),
+            None,
+            0,
+            15,
+        )
+        .unwrap();
+    assert_eq!(aberta.modo, "somente_ver");
+    assert_eq!(aberta.hospedeiro_device_id, dev.device_id);
+    assert_eq!(aberta.monitor_ativo, "m1");
+    assert_eq!(aberta.monitores.len(), 2);
+    assert_eq!((aberta.largura, aberta.altura), (256, 128));
+
+    // 4) Recebe o primeiro quadro completo WebP e envia ACK.
+    let ev1 = esperar_evento_tela(&ffi, "primeiro quadro", |e| {
+        matches!(e, EventoTelaFfi::Quadro { .. })
+    });
+    let EventoTelaFfi::Quadro {
+        geracao,
+        largura,
+        altura,
+        completo,
+        tiles,
+    } = ev1
+    else {
+        unreachable!()
+    };
+    assert_eq!(geracao, 1);
+    assert_eq!((largura, altura), (256, 128));
+    assert!(completo);
+    assert_eq!(tiles.len(), 2);
+    for t in &tiles {
+        assert_eq!(&t.dados[0..4], b"RIFF");
+        assert_eq!(&t.dados[8..12], b"WEBP");
+    }
+    ffi.enviar_ack_tela(geracao).unwrap();
+
+    // 5) Altera um pedaço da tela simulada -> recebe quadro parcial com 1 tile e envia ACK.
+    simulada.pintar("m1", 8, 8, 24, 24, [240, 20, 30, 255]);
+    let ev2 = esperar_evento_tela(&ffi, "quadro parcial", |e| {
+        matches!(e, EventoTelaFfi::Quadro { geracao: g, .. } if *g > 1)
+    });
+    let EventoTelaFfi::Quadro {
+        geracao: g2,
+        completo: c2,
+        tiles: t2,
+        ..
+    } = ev2
+    else {
+        unreachable!()
+    };
+    assert!(!c2);
+    assert_eq!(t2.len(), 1);
+    assert_eq!((t2[0].x, t2[0].y), (0, 0));
+    ffi.enviar_ack_tela(g2).unwrap();
+
+    // 6) Recusa de elevação sem P-256:
+    //    (a) sem assinatura -> `assinatura_ausente`
+    let exp = agora_unix() + 60;
+    ffi.elevar_controle_tela("nonce-sem-ass".into(), exp, String::new(), String::new())
+        .unwrap();
+    let rec1 = esperar_evento_tela(&ffi, "recusa sem assinatura", |e| {
+        matches!(e, EventoTelaFfi::Estado { .. })
+    });
+    assert_eq!(
+        rec1,
+        EventoTelaFfi::Estado {
+            modo: "somente_ver".into(),
+            motivo: Some("assinatura_ausente".into()),
+            monitor_ativo: "m1".into(),
+        }
+    );
+
+    //    (b) com assinatura P-256 válida mas chave ainda NÃO fixada -> `chave_p256_nao_fixada`
+    let par_p256 = p256_teste::ParP256Teste::de_semente(b"companion-p256-e2e-v1");
+    let spki_b64 = BASE64.encode(&par_p256.spki_der);
+    let msg_nao_fixada = ffi.mensagem_elevar_controle_tela(
+        aberta.sessao_id.clone(),
+        aberta.hospedeiro_device_id.clone(),
+        pareado.device_id.clone(),
+        "nonce-antes-pin".into(),
+        exp,
+    );
+    let ass_nao_fixada = BASE64.encode(par_p256.assinar_der(&msg_nao_fixada));
+    ffi.elevar_controle_tela("nonce-antes-pin".into(), exp, spki_b64.clone(), ass_nao_fixada)
+        .unwrap();
+    let rec2 = esperar_evento_tela(&ffi, "recusa chave não fixada", |e| {
+        matches!(e, EventoTelaFfi::Estado { .. })
+    });
+    assert_eq!(
+        rec2,
+        EventoTelaFfi::Estado {
+            modo: "somente_ver".into(),
+            motivo: Some("chave_p256_nao_fixada".into()),
+            monitor_ativo: "m1".into(),
+        }
+    );
+
+    // Entrada em SomenteVer é descartada pelo hospedeiro.
+    ffi.enviar_mouse_botao_tela(0, true, 0.5, 0.5).unwrap();
+    ffi.enviar_mouse_botao_tela(0, false, 0.5, 0.5).unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(
+        fabrica.entrada.eventos().is_empty(),
+        "entrada em SomenteVer não pode chegar ao injetor"
+    );
+
+    // 7) Fixa a chave P-256 do Companion no hospedeiro (`companion_p256.json`) e eleva para Controlar!
+    let comp_pub = gerente
+        .estado_atual()
+        .unwrap()
+        .dispositivos
+        .iter()
+        .find(|d| d.registro.device_id == pareado.device_id)
+        .expect("companion no log")
+        .registro
+        .device_pub;
+    let mapa_pins = json!({
+        hex_minusculo(&comp_pub): hex_minusculo(&par_p256.ponto),
+    });
+    std::fs::write(pasta.join("companion_p256.json"), mapa_pins.to_string()).unwrap();
+
+    let exp2 = agora_unix() + 90;
+    let msg = ffi.mensagem_elevar_controle_tela(
+        aberta.sessao_id.clone(),
+        aberta.hospedeiro_device_id.clone(),
+        pareado.device_id.clone(),
+        "nonce-elevacao-ok".into(),
+        exp2,
+    );
+    assert!(msg.starts_with(b"atelier-tela-controlar-v1\0"));
+    let ass_b64 = BASE64.encode(par_p256.assinar_der(&msg));
+    ffi.elevar_controle_tela("nonce-elevacao-ok".into(), exp2, spki_b64, ass_b64)
+        .unwrap();
+    let elevado = esperar_evento_tela(&ffi, "elevação aceita", |e| {
+        matches!(e, EventoTelaFfi::Estado { modo, .. } if modo == "controlar")
+    });
+    assert_eq!(
+        elevado,
+        EventoTelaFfi::Estado {
+            modo: "controlar".into(),
+            motivo: None,
+            monitor_ativo: "m1".into(),
+        }
+    );
+
+    // 8) Envia mouse + colar texto e confere no injetor simulado do hospedeiro.
+    ffi.enviar_mouse_move_tela(0.25, 0.5).unwrap();
+    ffi.enviar_mouse_botao_tela(0, true, 0.25, 0.5).unwrap();
+    ffi.enviar_mouse_botao_tela(0, false, 0.25, 0.5).unwrap();
+    ffi.enviar_colar_texto_tela("olá portal android!".into())
+        .unwrap();
+
+    let fim_inj = Instant::now() + Duration::from_secs(5);
+    loop {
+        let evs = fabrica.entrada.eventos();
+        let tem_clique = evs.iter().any(|e| {
+            matches!(
+                e.evento,
+                EventoEntradaTela::MouseBotao {
+                    botao: 0,
+                    pressionado: true,
+                    ..
+                }
+            )
+        });
+        let tem_texto = evs.iter().any(|e| {
+            matches!(
+                &e.evento,
+                EventoEntradaTela::ColarTexto { texto } if texto == "olá portal android!"
+            )
+        });
+        if tem_clique && tem_texto {
+            break;
+        }
+        assert!(Instant::now() < fim_inj, "entradas não chegaram ao injetor: {evs:?}");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    // 9) Troca de monitor e rebaixamento manual para SomenteVer.
+    ffi.trocar_monitor_tela("m2".into()).unwrap();
+    esperar_evento_tela(&ffi, "troca para m2", |e| {
+        matches!(e, EventoTelaFfi::Estado { monitor_ativo, .. } if monitor_ativo == "m2")
+    });
+    ffi.rebaixar_ver_tela().unwrap();
+    esperar_evento_tela(&ffi, "rebaixado para somente_ver", |e| {
+        matches!(e, EventoTelaFfi::Estado { modo, .. } if modo == "somente_ver")
+    });
+
+    // 10) Fecha a sessão de tela: canal urgente permanece ativo e sessão no servidor some.
+    ffi.fechar_tela_remota();
+    assert!(ffi.esta_conectado(), "fechar tela não deve derrubar o canal urgente");
+    let fim_fecha = Instant::now() + Duration::from_secs(5);
+    while !gerente.portal_tela().sessoes().is_empty() {
+        assert!(Instant::now() < fim_fecha, "sessão de tela não fechou no hospedeiro");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    ffi.desconectar();
+    desktop.block_on(gerente.pausar_rede()).unwrap();
 }

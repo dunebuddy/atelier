@@ -32,7 +32,12 @@ import java.time.format.DateTimeFormatter
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun FolhaConexao(sessao: Sessao, estado: EstadoConexao, fechar: () -> Unit) {
+fun FolhaConexao(
+    sessao: Sessao,
+    estado: EstadoConexao,
+    aoVerTela: (parDeviceId: String?, parNome: String) -> Unit = { _, _ -> },
+    fechar: () -> Unit,
+) {
     val tema by sessao.repo.tema.collectAsState()
     val temaDesktop by sessao.repo.temaDesktop.collectAsState()
     val pc = estado.mandatario
@@ -103,8 +108,25 @@ fun FolhaConexao(sessao: Sessao, estado: EstadoConexao, fechar: () -> Unit) {
                 "Vigência de 90 dias · até ${data(pc.vigenciaAte, "dd/MM/yyyy")}",
                 style = tipos.bodyMedium,
             )
-            TextButton({ sessao.executar { reconectar() } }, enabled = !estado.reconectando) {
-                Text(if (estado.reconectando) "Reconectando…" else "Reconectar")
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton({ sessao.executar { reconectar() } }, enabled = !estado.reconectando) {
+                    Text(if (estado.reconectando) "Reconectando…" else "Reconectar")
+                }
+                OutlinedButton(
+                    onClick = {
+                        fechar()
+                        aoVerTela(pc.deviceId.takeIf { it.isNotBlank() }, pc.nome)
+                    },
+                    modifier = Modifier.testTag("btn_ver_tela_atual"),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Icon(Icons.Outlined.DesktopWindows, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Ver tela")
+                }
             }
             if (aoVivo) {
                 TextButton(
@@ -135,19 +157,38 @@ fun FolhaConexao(sessao: Sessao, estado: EstadoConexao, fechar: () -> Unit) {
                     },
                     destaque = par.atual,
                     fim = {
-                        if (par.atual) {
-                            Text(
-                                "Conectado",
-                                Modifier.testTag("selo_par_conectado"),
-                                style = tipos.labelMedium,
-                                color = cores.link,
-                            )
-                        } else {
-                            Text(
-                                if (par.online) "online" else "offline",
-                                style = tipos.labelMedium,
-                                color = if (par.online) cores.link else cores.textSecondary,
-                            )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (par.atual || par.online) {
+                                TextButton(
+                                    onClick = {
+                                        fechar()
+                                        aoVerTela(par.deviceId, par.nome)
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier.testTag("btn_ver_tela_${par.deviceId}"),
+                                ) {
+                                    Icon(Icons.Outlined.DesktopWindows, null, Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Ver tela", style = tipos.labelMedium)
+                                }
+                            }
+                            if (par.atual) {
+                                Text(
+                                    "Conectado",
+                                    Modifier.testTag("selo_par_conectado"),
+                                    style = tipos.labelMedium,
+                                    color = cores.link,
+                                )
+                            } else {
+                                Text(
+                                    if (par.online) "online" else "offline",
+                                    style = tipos.labelMedium,
+                                    color = if (par.online) cores.link else cores.textSecondary,
+                                )
+                            }
                         }
                     },
                     modifier = Modifier.testTag("par_rede_${par.deviceId}"),

@@ -75,6 +75,9 @@ class TransporteNativoUniFfi(
 
     override fun estaConectado(): Boolean = sessao.estaConectado()
 
+    /** Cria o cliente do canal dedicado de tela (`CANAL_TELA = 0x03`) sobre a mesma sessão nativa. */
+    fun clienteTela(): ClienteTelaNativo = ClienteTelaUniFfi(sessao)
+
     companion object {
         private fun EstadoPareadoFfi.paraEstado() =
             EstadoPareado(
@@ -136,6 +139,7 @@ class TransporteNativoUniFfi(
                 is ErroCompanionFfi.IngressoRecusado -> CodigoErroTransporte.INGRESSO_RECUSADO
                 is ErroCompanionFfi.IngressoCancelado -> CodigoErroTransporte.INGRESSO_CANCELADO
                 is ErroCompanionFfi.IngressoInexistente -> CodigoErroTransporte.INGRESSO_INEXISTENTE
+                is ErroCompanionFfi.TelaRecusada -> CodigoErroTransporte.TELA_RECUSADA
             }
     }
 }

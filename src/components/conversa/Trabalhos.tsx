@@ -2,13 +2,15 @@
 // para conversar: quem fala com a equipe é o orquestrador, e o Paulo fala com ele. `Retorno`: o relato de uma tarefa no fio.
 import { useContext, useEffect, useState } from "react";
 import { Check, ChevronDown, Circle, CircleHelp, Clock, ExternalLink, Hand, Hourglass, PackageCheck, RotateCw, Square, X } from "lucide-react";
-import { abrir, falhou } from "../../ui";
-import { BASE } from "../../api";
+import { abrir, avisar, falhou } from "../../ui";
+import { api, BASE } from "../../api";
 import { abrirChamada, IdDaConversa } from "./daConversa";
 import { Pontinhos, Selo, Trabalhando } from "./agentes";
 import { separar, type Ciclo } from "./ciclo";
 import { GrupoRecolhido } from "./GrupoRecolhido";
 import { Pendente } from "./Pendencias";
+import { AvaliacaoPaulo } from "./QualidadeOrquestrador";
+import { resumirCicloTrabalhos, usoDaTarefa } from "./qualidadeOrquestradorLogica";
 import "./orquestrador.css";
 
 export interface Trabalho {
@@ -38,6 +40,16 @@ export interface Trabalho {
   ocioso_seg?: number;
   ocioso_tipo?: "ferramenta_em_curso" | "texto_sem_ferramenta" | "silencio" | null;
   alerta?: "aviso" | "grave" | null;
+  /** a medição da tarefa (#103), quando o núcleo já tem: o tipo, os tokens que o agente informou e o custo equivalente em API */
+  tipo?: string | null;
+  tokens_entrada?: number | null;
+  tokens_saida?: number | null;
+  tokens_cache_leitura?: number | null;
+  tokens_cache_escrita?: number | null;
+  custo_equiv_usd?: number | null;
+  nota_orquestrador?: number | null;
+  nota_paulo?: number | null;
+  voltou_depois?: boolean;
 }
 /** O que o orquestrador aguarda de fora (esperas.rs). `fim` vazio: ainda esperando. */
 export interface Espera {
@@ -201,6 +213,24 @@ function Chamadas({ t }: { t: Trabalho }) {
   );
 }
 
+/** A avaliação rápida do Paulo numa tarefa que acabou: a nota e o "Voltou depois", sem sair do card. */
+type AvaliadaLocal = { nota_paulo?: number | null; voltou_depois?: boolean };
+
+function AvaliacaoRapida({ t, local, aoAvaliar }: { t: Trabalho; local?: AvaliadaLocal; aoAvaliar: (r: AvaliadaLocal) => void }) {
+  const [feito, setFeito] = useState(false);
+  return (
+    <AvaliacaoPaulo
+      nota={local?.nota_paulo !== undefined ? local.nota_paulo : t.nota_paulo ?? null}
+      voltou={local?.voltou_depois !== undefined ? local.voltou_depois : t.voltou_depois ?? false}
+      salvar={(d) => api.avaliarTarefaOrquestrador(t.id, d)}
+      aoSalvar={(r) => {
+        aoAvaliar({ nota_paulo: r.nota_paulo, voltou_depois: r.voltou_depois });
+        if (!feito) { setFeito(true); avisar("Anotado. Isso ajuda o orquestrador a escolher melhor o modelo."); }
+      }}
+    />
+  );
+}
+
 /** As terminadas que aparecem sem pedir. */
 const TERMINADAS = 5;
 
@@ -210,6 +240,8 @@ export function Equipe({ lista, ciclo, parar, reiniciar, permitir, entregar }: P
   const [aberto, setAberto] = useState<number | null>(null);
   useRelogio(lista.some(comAlerta));
   const [todas, setTodas] = useState(false);
+  // o que o Paulo acabou de avaliar, até o evento do núcleo chegar: recolher e reabrir o card não pode apagar as estrelas
+  const [avaliadas, setAvaliadas] = useState<Record<number, AvaliadaLocal>>({});
   // como nas tarefas: quem trabalha no topo, depois a fila, e quem terminou embaixo (a última primeiro)
   const [agora, antes] = separar(lista, ciclo.tarefa);
   const andando = agora.filter((t) => t.estado === "rodando" || t.estado === "esperando");
@@ -223,11 +255,12 @@ export function Equipe({ lista, ciclo, parar, reiniciar, permitir, entregar }: P
       : t.esforco
         ? <span className="orq-trab-esforco" title={esf}>· {nomeDoEsforco(t.esforco_aplicado || t.esforco)}</span>
         : null;
+    const uso = usoDaTarefa(t);
     return (
       <div key={t.id} className={`orq-trab ${t.estado}${aberto === t.id ? " aberto" : ""}`}>
         <button aria-expanded={aberto === t.id} onClick={() => setAberto(aberto === t.id ? null : t.id)}>
           <Selo agente={t.agente} tamanho={18} />
-          <span className="orq-trab-texto"><b>{t.modelo}{seloEsforco}</b><span title={t.tarefa}>{t.tarefa}</span></span>
+          <span className="orq-trab-texto"><b>{t.modelo}{seloEsforco}</b><span title={t.tarefa}>{t.tarefa}</span>{uso && <span className="orq-trab-uso" title="Tokens que o agente informou e custo equivalente na API (não é cobrança)">{uso}</span>}</span>
           {comAlerta(t) && <span className={`orq-trab-alerta ${t.alerta}`} title={tituloDoAlerta(t)}><Clock size={13} /></span>}
           <Icone t={t} />
         </button>
@@ -249,6 +282,7 @@ export function Equipe({ lista, ciclo, parar, reiniciar, permitir, entregar }: P
             {!!t.anteriores?.length && <p className="orq-trab-antes">Antes: {[...t.anteriores].reverse().join(" · ")}</p>}
             {!ativa(t) && t.resultado && <p className="orq-trab-res">{t.resultado}</p>}
             <Chamadas t={t} />
+            {(t.estado === "pronta" || t.estado === "falhou") && t.tipo != null && <AvaliacaoRapida t={t} local={avaliadas[t.id]} aoAvaliar={(r) => setAvaliadas((a) => ({ ...a, [t.id]: { ...a[t.id], ...r } }))} />}
             {comAlerta(t) && t.ocioso_tipo === "texto_sem_ferramenta" && <button className="btn" title="Fecha o turno travado e manda ao orquestrador o que a tarefa já escreveu, como o relato dela" onClick={() => entregar(t)}><PackageCheck size={12} /> Entregar o que escreveu</button>}
             {ativa(t) && <button className="btn" onClick={() => parar(t)}><Square size={10} fill="currentColor" /> {t.estado === "fila" ? "Tirar da fila" : "Parar"}</button>}
             {ativa(t) && t.estado !== "fila" && <button className="btn" onClick={() => reiniciar(t)}><RotateCw size={11} /> Reiniciar sessão</button>}
@@ -257,8 +291,10 @@ export function Equipe({ lista, ciclo, parar, reiniciar, permitir, entregar }: P
       </div>
     );
   };
+  const resumo = resumirCicloTrabalhos(agora);
   return (
     <>
+      {resumo && <div className="orq-ciclo" title="Tokens (entrada + saída) e custo equivalente na API do ciclo atual; não é cobrança">{resumo.texto}</div>}
       {vistas.map(linha)}
       {terminadas.length > TERMINADAS && <button className="orq-trab-todas" onClick={() => setTodas(!todas)}>{todas ? "Mostrar menos" : `Mostrar mais ${terminadas.length - TERMINADAS}`}</button>}
       <GrupoRecolhido titulo="Do ciclo anterior" n={antes.length}>

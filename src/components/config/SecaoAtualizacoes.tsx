@@ -4,12 +4,12 @@
 // o canal é desta máquina: não sincroniza com os outros PCs).
 // A oferta de versão (selo e botão «Atualizar para vX.Y.Z») vem SÓ do `check()` do atualizador do Tauri: a lista do GitHub
 // é histórico e changelog, nunca oferta (pode ter versão velha ou release sem instalador desta plataforma).
-import { Fragment, useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Download, ExternalLink, Loader2, RefreshCw } from "lucide-react";
 import { abrirNoNavegador, api, type Preferencias } from "../../api";
 import { Interruptor } from "../Automacao";
 import { atualizarAgora, procurarAtualizacao, trocarCanalAtualizacao, useEstadoAtualizacao, verificarAtualizacaoSeNecessario } from "../Atualizacao";
-import { CANAL_PADRAO, ehPrerelease, rotuloProgresso, type CanalAtualizacao } from "../../atualizador";
+import { CANAL_PADRAO, ehPrerelease, releaseElegivelMaisNova, rotuloProgresso, type CanalAtualizacao } from "../../atualizador";
 import { BlocoConfig, LinhaConfig } from "./Estrutura";
 
 const URL_RELEASES_API = "https://api.github.com/repos/dunebuddy/atelier/releases?per_page=10";
@@ -191,11 +191,37 @@ export function SecaoAtualizacoes({
   const instalando = progresso !== null;
   const ocupado = verificando || instalando;
   const instaladaEhRc = ehPrerelease(__VERSAO__);
+  // o histórico do GitHub só serve de gatilho: se mostra release elegível mais nova e o atualizador está sem oferta, procura de
+  // verdade (`check()`), no máximo uma vez por (canal, tag) para nunca entrar em loop se o instalador da plataforma ainda não saiu
+  const gatilhos = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!releases || versaoNova || verificando || instalando) return;
+    // só a primeira (a mais nova) elegível: quem está mais de uma versão atrás não dispara uma checagem por release intermediária
+    const nova = releases.find((r) => releaseElegivelMaisNova(r, versaoAtual, canal));
+    if (!nova) return;
+    const chave = `${canal}:${nova.tag_name}`;
+    if (gatilhos.current.has(chave)) return;
+    gatilhos.current.add(chave);
+    verificarAtualizacaoSeNecessario({ forcar: true });
+  }, [releases, canal, versaoAtual, versaoNova, verificando, instalando]);
+  // o `cacheReleases` vem de uma visita anterior: se o botão já oferece uma versão que o histórico não tem, busca de novo (uma vez por versão)
+  const refeitas = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!versaoNova || !releases || carregando) return;
+    if (releases.some((r) => normalizarTag(r.tag_name) === versaoNova)) return;
+    if (refeitas.current.has(versaoNova)) return;
+    refeitas.current.add(versaoNova);
+    void buscarReleases(true);
+  }, [versaoNova, releases, carregando, buscarReleases]);
   const nomeDoCanal = canais.find((c) => c.id === canal)?.nome ?? canal;
 
   const verificarAgora = () => {
     procurarAtualizacao();
     buscarReleases(true);
+  };
+  const atualizarLista = () => {
+    void buscarReleases(true);
+    if (!versaoNova && !ocupado) verificarAtualizacaoSeNecessario({ forcar: true });
   };
   const hora = verificadoEm ? new Date(verificadoEm).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }) : null;
 
@@ -217,7 +243,7 @@ export function SecaoAtualizacoes({
               {instaladaEhRc && <SeloRc titulo="Você está numa versão de pré-lançamento (Release Candidate)" />}
               {versaoNova ? (
                 <span className="tag cor-blue">v{versaoNova} disponível{achadaEhRc && " · RC"}</span>
-              ) : verificadoEm !== null && !erroVerificacao ? (
+              ) : !verificando && verificadoEm !== null && !erroVerificacao ? (
                 <span className="tag cor-green">Atualizado</span>
               ) : null}
             </span>
@@ -325,7 +351,7 @@ export function SecaoAtualizacoes({
             <button
               type="button"
               className="btn"
-              onClick={() => buscarReleases(true)}
+              onClick={atualizarLista}
               disabled={carregando}
               title="Atualizar histórico do GitHub"
             >

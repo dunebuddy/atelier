@@ -4,7 +4,7 @@
 //!
 //! A fila é compartilhada entre workspaces, com limites por orquestrador e para todo o atelier. Na mesma pasta, só uma tarefa escreve por vez.
 
-use super::{agentes, banco, workspace_de, bloqueando, conexao, cortar, cota, obter, viva_se_houver, Ator, Cliente, Cmd, FOLGA, LIMITE_SEGUNDO_PLANO, R, VIVAS};
+use super::{agentes, banco, workspace_de, bloqueando, conexao, cortar, cota, medicao, obter, viva_se_houver, Ator, Cliente, Cmd, FOLGA, LIMITE_SEGUNDO_PLANO, R, VIVAS};
 use crate::api::Banco;
 use crate::workspace::Orquestrador;
 use crate::db::{self, Erro, Res};
@@ -24,7 +24,7 @@ const RELATO_MAX: usize = 12_000;
 /// Com menos que isto (em %), a conta é poupada se outra dá conta.
 const POUCO: i64 = 10;
 
-static CATALOGO: LazyLock<Value> = LazyLock::new(|| serde_json::from_str(include_str!("catalogo.json")).expect("catalogo.json"));
+pub(super) static CATALOGO: LazyLock<Value> = LazyLock::new(|| serde_json::from_str(include_str!("catalogo.json")).expect("catalogo.json"));
 
 // ---------- os modelos que ele pode escolher ----------
 
@@ -188,11 +188,97 @@ fn listar_modelos_com(agente: &str, p: &Orquestrador, situacao: &[Value], cotas_
     Ok(json!(s))
 }
 
+type CotasGuardadas = HashMap<String, (std::time::Instant, Value)>;
+static COTAS_GUARDADAS: LazyLock<Mutex<CotasGuardadas>> = LazyLock::new(Default::default);
+
+fn ler_cotas(quais: &[&str]) -> HashMap<String, Value> {
+    let consultada_em = std::time::Instant::now();
+    let lidas = cota::todas(quais);
+    if let Ok(mut guardadas) = COTAS_GUARDADAS.lock() {
+        for (agente, cota) in &lidas {
+            guardadas.insert(agente.clone(), (consultada_em, cota.clone()));
+        }
+    }
+    lidas
+}
+
+fn cota_guardada(agente: &str, modelo: &str, depois_de: Option<chrono::DateTime<chrono::FixedOffset>>) -> Option<f64> {
+    let guardadas = COTAS_GUARDADAS.try_lock().ok()?;
+    let (hora, cota) = guardadas.get(agente)?;
+    // A idade que cota.rs devolve é truncada em segundos. Use o limite mais antigo
+    // possível da leitura, inclusive quando a consulta de outro provedor demora.
+    let idade = hora.elapsed().checked_add(std::time::Duration::from_secs(cota["lida"].as_u64()?.checked_add(1)?))?;
+    if idade.as_secs() >= 180 {
+        return None;
+    }
+    let lida_desde = chrono::Utc::now() - chrono::TimeDelta::from_std(idade).ok()?;
+    depois_de.is_none_or(|inicio| lida_desde > inicio).then(|| cota::resta(cota, modelo)).flatten().map(|c| c as f64)
+}
+
+fn modelos_liberados_medicao(l: &[Modelo]) -> Vec<medicao::Modelo> {
+    medicao::modelos().filter(|m| l.iter().any(|(_, v)| v["id"] == m.id)).collect()
+}
+
+/// Para o painel local, use os provedores instalados ou as escolhas explícitas do Mix & match.
+pub(crate) fn modelos_para_qualidade(p: &Orquestrador) -> Vec<medicao::Modelo> {
+    let instalados: HashSet<_> = provedores()
+        .filter_map(|v| v["agente"].as_str())
+        .filter(|agente| p.escolhe != "mix" && agentes::cli(agente).is_some())
+        .collect();
+    medicao::modelos().filter(|m| {
+        if p.escolhe == "mix" {
+            p.liberados.as_ref().map_or(!m.desligado, |l| l.iter().any(|id| id == &format!("{}/{}", m.provedor, m.id)))
+        } else {
+            !m.desligado && instalados.contains(m.agente)
+        }
+    }).collect()
+}
+
+fn historico_modelos(
+    texto: &mut String, selecionados: &[medicao::Modelo], matriz: &[medicao::Celula<'_>], retestes: &[medicao::Reteste],
+) {
+    for modelo in selecionados {
+        let mut historico = String::new();
+        for m in matriz.iter().filter(|m| m.modelo == modelo.id) {
+            let taxa = m.taxa_primeira_pct.map(|p| format!("{p:.0}% de 1ª")).unwrap_or_else(|| "1ª desconhecida".into());
+            let tempo = m.tempo_mediano_seg.map(|s| format!("~{s:.0}s")).unwrap_or_else(|| "tempo desconhecido".into());
+            let custo = m.custo_equiv_medio_usd.map(|c| format!("~${c:.4} equiv")).unwrap_or_else(|| {
+                if m.tarefas_com_tokens == 0 { "tokens desconhecidos".into() } else { "custo desconhecido".into() }
+            });
+            let efetivo = m.custo_efetivo_medio_usd
+                .filter(|e| m.custo_equiv_medio_usd.is_none_or(|c| (e-c).abs() >= 0.00000001))
+                .map(|e| format!(" · ~${e:.4} custo efetivo")).unwrap_or_default();
+            let nota = m.nota_media.map(|n| format!(" · nota {n:.1}")).unwrap_or_default();
+            historico.push_str(&format!("- {}: {taxa} ({} tarefas · {tempo} · {custo}{efetivo}{nota})\n", m.tipo, m.tarefas));
+        }
+        if !historico.is_empty() {
+            let cab = format!("\n## {} (", modelo.id);
+            if let Some(inicio) = texto.find(&cab) {
+                let depois = inicio + cab.len();
+                let fim = texto[depois..].find("\n#").map_or(texto.len(), |i| depois + i);
+                texto.insert_str(fim, &format!("\nHistórico real:\n{historico}"));
+            }
+        }
+    }
+    if !retestes.is_empty() {
+        texto.push_str("\n# Sondagens sugeridas (balizar para baixo)\n");
+        for r in retestes.iter().take(3) {
+            texto.push_str(&format!("- {} com {}. {}\n", r.tipo, r.nome_modelo_sugerido, r.motivo));
+        }
+    }
+}
+
 /// A ferramenta `modelos`: quem está liberado, o que cada um faz bem, quanto gasta e quanto resta da conta.
 fn listar_modelos(agente: &str) -> Result<Value, String> {
     let p = preferencias();
     let sit = agentes::situacao();
-    listar_modelos_com(agente, &p, &sit, cota::todas)
+    let mut texto = listar_modelos_com(agente, &p, &sit, ler_cotas)?.as_str().unwrap_or_default().to_owned();
+    let l = liberados(&p, agente, |a| sit.iter().any(|v| v["id"] == a && v["pronto"] == true));
+    let selecionados = modelos_liberados_medicao(&l);
+    if medicao::caminho().is_file() && let Ok(c) = medicao::abrir() {
+        let _ = medicao::com_historico(&c, &selecionados, |m,r| historico_modelos(&mut texto, &selecionados, m, r));
+    }
+    Ok(json!(texto))
 }
 
 // ---------- as tarefas no banco ----------
@@ -214,18 +300,20 @@ struct Tarefa {
     escreve: bool,
     estado: String,
     criada_em: String,
+    comecou_em: Option<String>,
 }
 
 fn da_linha(r: &rusqlite::Row) -> rusqlite::Result<Tarefa> {
     Ok(Tarefa {
         id: r.get(0)?, pai_id: r.get(1)?, conversa_id: r.get(2)?, titulo: r.get(3)?, pedido: r.get(4)?, agente: r.get(5)?, modelo: r.get(6)?,
         esforco: r.get(7)?, esforco_aplicado: r.get(8)?, esforco_erro: r.get(9)?, pasta: r.get(10)?, escreve: r.get::<_, i64>(11)? != 0, estado: r.get(12)?, criada_em: r.get(13)?,
+        comecou_em: r.get(14)?,
     })
 }
 
 fn tarefas(conn: &Connection, onde: &str, valor: i64) -> Res<Vec<Tarefa>> {
     let mut st = conn.prepare(&format!(
-        "SELECT id, pai_id, conversa_id, titulo, pedido, agente, modelo, esforco, esforco_aplicado, esforco_erro, pasta, escreve, estado, criada_em \
+        "SELECT id, pai_id, conversa_id, titulo, pedido, agente, modelo, esforco, esforco_aplicado, esforco_erro, pasta, escreve, estado, criada_em, comecou_em \
          FROM conversa_tarefas WHERE {onde} ORDER BY id"
     ))?;
     let l = st.query_map([valor], da_linha)?.filter_map(|x| x.ok()).collect();
@@ -234,7 +322,7 @@ fn tarefas(conn: &Connection, onde: &str, valor: i64) -> Res<Vec<Tarefa>> {
 
 fn tarefas_locais(conn: &Connection, onde: &str, valor: i64, local_device_id: &str) -> Res<Vec<Tarefa>> {
     let mut st = conn.prepare(&format!(
-        "SELECT id, pai_id, conversa_id, titulo, pedido, agente, modelo, esforco, esforco_aplicado, esforco_erro, pasta, escreve, estado, criada_em \
+        "SELECT id, pai_id, conversa_id, titulo, pedido, agente, modelo, esforco, esforco_aplicado, esforco_erro, pasta, escreve, estado, criada_em, comecou_em \
          FROM conversa_tarefas WHERE {onde} AND (executor_device_id = '' OR executor_device_id = ?2) ORDER BY id"
     ))?;
     let l = st
@@ -319,7 +407,7 @@ fn emitir_upsert_tarefa(
 /// A equipe como a tela mostra (as últimas 40 tarefas da conversa), com a saúde que o ator de cada tarefa viva guarda na
 /// memória e, para as que esperam na fila, o motivo (`motivo_fila`).
 pub fn equipe(workspace: &str, conn: &Connection, pai: i64) -> Vec<Value> {
-    let mut equipe = equipe_com(conn, pai, |c| viva_se_houver(workspace, c).and_then(|v| saude_da(&v)));
+    let mut equipe = equipe_com(workspace, conn, pai, |c| viva_se_houver(workspace, c).and_then(|v| saude_da(&v)));
     if !equipe.iter().any(|t| t["estado"] == "fila") {
         return equipe;
     }
@@ -348,7 +436,13 @@ pub fn equipe(workspace: &str, conn: &Connection, pai: i64) -> Vec<Value> {
 
 /// A equipe sem os motivos da fila, com a saúde (por conversa da tarefa) vinda de quem chama: `obter` já segura `VIVAS`
 /// e não pode travá-la de novo (nem olhar os outros workspaces vivas, que também a travam).
-pub fn equipe_com(conn: &Connection, pai: i64, saude: impl Fn(i64) -> Option<SaudeTarefa>) -> Vec<Value> {
+pub fn equipe_com(workspace: &str, conn: &Connection, pai: i64, saude: impl Fn(i64) -> Option<SaudeTarefa>) -> Vec<Value> {
+    equipe_com_em(workspace, conn, pai, saude, &medicao::caminho())
+}
+
+fn equipe_com_em(
+    workspace: &str, conn: &Connection, pai: i64, saude: impl Fn(i64) -> Option<SaudeTarefa>, caminho: &Caminho,
+) -> Vec<Value> {
     let ler = || -> rusqlite::Result<Vec<Value>> {
         let mut st = conn.prepare(
             "SELECT id, titulo, agente, modelo, motivo, estado, vez, agora, espera, resultado, comecou_em, terminou_em, conversa_id, mudou, titulos, \
@@ -371,6 +465,16 @@ pub fn equipe_com(conn: &Connection, pai: i64, saude: impl Fn(i64) -> Option<Sau
     };
     let mut l = ler().unwrap_or_default();
     l.reverse();
+    if !l.is_empty() && let Ok(mut medidas) = medicao::equipe(caminho, workspace, pai) {
+        for tarefa in &mut l {
+            if let Some(id) = tarefa["id"].as_i64()
+                && let Some(Value::Object(medida)) = medidas.remove(&id)
+                && let Some(campos) = tarefa.as_object_mut()
+            {
+                campos.extend(medida);
+            }
+        }
+    }
     for t in l.iter_mut().filter(|t| t["estado"] == "rodando") {
         if let Some(s) = t["conversa"].as_i64().and_then(&saude) {
             t["ultima_atividade_em"] = json!(s.ultima_atividade_em);
@@ -394,7 +498,7 @@ pub fn pendente(conn: &Connection, conversa: i64) -> bool {
 /// A conversa abriu e há tarefas sob custódia deste dispositivo que ninguém está fazendo (o app fechou no meio):
 /// ficam interrompidas. Nunca interrompe tarefas sob custódia de outro `executor_device_id`.
 /// Devolve o que o orquestrador precisa saber.
-pub fn recuperar(conn: &Connection, pai: i64, viva: impl Fn(i64) -> bool) -> Option<String> {
+pub fn recuperar(workspace: &str, conn: &Connection, pai: i64, viva: impl Fn(i64) -> bool) -> Option<String> {
     let (device, workspace_dir) = db::contexto_sync(conn).ok()?;
     let l: Vec<Tarefa> = tarefas_locais(conn, &format!("pai_id = ?1 AND {ATIVAS}"), pai, &device.device_id)
         .ok()?
@@ -413,6 +517,7 @@ pub fn recuperar(conn: &Connection, pai: i64, viva: impl Fn(i64) -> bool) -> Opt
             && emitir_upsert_tarefa(conn, t.id, hlc_ant.as_deref(), &device, workspace_dir.as_deref()).is_ok()
             && sp.commit().is_ok()
         {
+            concluir_medicao(workspace, t, "interrompida");
             super::avisar_sync_opt(workspace_dir.as_deref());
         }
     }
@@ -528,6 +633,7 @@ pub fn parar_tarefas_locais(workspace: &str, arvore_ids: &[i64]) {
                 .is_ok()
                 && emitir_upsert_tarefa(&conn, t.id, hlc_ant.as_deref(), &device, workspace_dir.as_deref()).is_ok();
             if ok && sp.commit().is_ok() {
+                concluir_medicao(workspace, &t, "interrompida");
                 mudou = true;
                 pais_notificar.insert(cid);
                 fechar(workspace, t.conversa_id);
@@ -667,7 +773,7 @@ fn andar_global() {
         let ok = conn
             .execute(
                 "UPDATE conversa_tarefas SET estado = 'rodando', agora = 'Começando', comecou_em = ?1, executor_device_id = ?2, pasta_rel = ?3 WHERE id = ?4 AND estado = 'fila'",
-                params![db::agora(), device.device_id, pasta_rel, id],
+                params![chrono::Utc::now().to_rfc3339(), device.device_id, pasta_rel, id],
             )
             .is_ok_and(|n| n == 1)
             && emitir_upsert_tarefa(conn, id, hlc_ant.as_deref(), device, workspace_dir.as_deref()).is_ok();
@@ -687,7 +793,7 @@ fn andar_global() {
     }
 }
 
-fn avisar_pai(workspace: &str, pai: i64, nota: Option<String>) {
+pub(crate) fn avisar_pai(workspace: &str, pai: i64, nota: Option<String>) {
     if let Some(v) = viva_se_houver(workspace, pai) {
         let _ = v.cmd.send(Cmd::Equipe { nota, aviso: None });
     }
@@ -697,7 +803,7 @@ fn avisar_pai(workspace: &str, pai: i64, nota: Option<String>) {
 
 /// As ferramentas dele. `None`: não é uma delas.
 pub async fn ferramenta(workspace: &str, id: i64, nome: &str, a: &Value) -> Option<Result<Value, String>> {
-    if !matches!(nome, "modelos" | "despachar" | "tarefas" | "parar_tarefa" | "entregar_tarefa") {
+    if !matches!(nome, "modelos" | "despachar" | "tarefas" | "parar_tarefa" | "entregar_tarefa" | "avaliar_tarefa") {
         return None;
     }
     let (b, nome, a) = (workspace.to_string(), nome.to_string(), a.clone());
@@ -727,6 +833,7 @@ pub async fn ferramenta(workspace: &str, id: i64, nome: &str, a: &Value) -> Opti
                 }).collect();
                 Ok(json!(if l.is_empty() { "Nenhuma tarefa passada ainda.".into() } else { format!("{}\nO relato de cada uma chega como mensagem, quando ela termina e você está parado.", l.join("\n")) }))
             }
+            "avaliar_tarefa" => avaliar_tarefa(&b, linha.id, &a),
             "entregar_tarefa" => {
                 let t = a["tarefa_id"].as_i64().ok_or("informe tarefa_id")?;
                 entregar_escrito(&b, linha.id, t).map(|_| json!(format!("Tarefa {t}: o que ela já tinha escrito vai chegar como o relato dela, e o processo é fechado.")))
@@ -738,6 +845,47 @@ pub async fn ferramenta(workspace: &str, id: i64, nome: &str, a: &Value) -> Opti
         }
     }).await;
     Some(r.unwrap_or_else(|e| Err(e.to_string())))
+}
+
+fn avaliar_tarefa(workspace: &str, pai: i64, a: &Value) -> Result<Value, String> {
+    let mut conn = medicao::abrir().map_err(|e| e.to_string())?;
+    let id = medicao::avaliar_tarefa(&mut conn, workspace, pai, a)?;
+    avisar_pai(workspace, pai, None);
+    Ok(json!(format!("Avaliação da tarefa {id} registrada.")))
+}
+
+fn registrar_medicao(
+    workspace: &str, pai: i64, id: i64, titulo: &str, modelo: &str, esforco: &str,
+    args: &Value, modo: medicao::ModoDespacho,
+) {
+    let Some(m) = medicao::modelos().find(|m| m.id == modelo) else { return };
+    let nome = super::chat::banco::nome_do_workspace(workspace);
+    let d = medicao::Despacho {
+        workspace: &nome, caminho: workspace, pai, tarefa: id, titulo,
+        tipo: args["tipo"].as_str(), modelo, provedor: m.provedor,
+        esforco: Some(esforco).filter(|s| !s.is_empty()),
+        escalonada_de: args["escalonada_de"].as_i64(), cota: cota_guardada(m.agente, modelo, None), modo,
+    };
+    medicao_local(medicao::abrir().and_then(|mut c| Ok(medicao::registrar(&mut c, d)?)));
+}
+
+fn medicao_local(r: Res<()>) {
+    if let Err(e) = r {
+        eprintln!("atelier: medição de tarefa: {e}");
+    }
+}
+
+fn concluir_medicao(workspace: &str, t: &Tarefa, estado: &str) {
+    concluir_medicao_se(workspace, t, estado, || true);
+}
+
+fn concluir_medicao_se(workspace: &str, t: &Tarefa, estado: &str, ainda_vale: impl FnOnce() -> bool) {
+    let esforco = Some(t.esforco_aplicado.as_str()).filter(|s| !s.is_empty());
+    let cota = t.comecou_em.as_deref()
+        .filter(|_| t.estado != "fila")
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .and_then(|inicio| cota_guardada(&t.agente, &t.modelo, Some(inicio)));
+    medicao_local(medicao::abrir().and_then(|c| Ok(medicao::concluir(&c, workspace, t.id, estado, esforco, cota, ainda_vale)?)));
 }
 
 fn despachar(workspace: &str, pai: &banco::Linha, a: &Value) -> Result<Value, String> {
@@ -784,6 +932,13 @@ fn despachar(workspace: &str, pai: &banco::Linha, a: &Value) -> Result<Value, St
             emitir_upsert_tarefa(&conn, tid, hlc_ant.as_deref(), &device, workspace_dir.as_deref())
                 .map_err(|e| e.to_string())?;
             sp.commit().map_err(|e| e.to_string())?;
+            let titulo = texto("titulo").unwrap_or(&t.titulo);
+            let modo = if na_fila {
+                medicao::ModoDespacho::AcrescimoNaFila
+            } else {
+                medicao::ModoDespacho::Continuacao
+            };
+            registrar_medicao(workspace, pai.id, tid, titulo, &t.modelo, &t.esforco, a, modo);
             super::avisar_sync(workspace);
             (na_fila, rodando, t.conversa_id)
         };
@@ -821,7 +976,7 @@ fn despachar(workspace: &str, pai: &banco::Linha, a: &Value) -> Result<Value, St
     let (agente, modelo) = (prov["agente"].as_str().unwrap_or(""), m["id"].as_str().unwrap_or(""));
     let mut contas: Vec<&str> = l.iter().filter(|(v, _)| precisa.iter().all(|c| faz(&p, v, c))).filter_map(|(v, _)| v["agente"].as_str()).collect();
     contas.dedup();
-    poupar(modelo, agente, &l, &cota::todas(&contas))?;
+    poupar(modelo, agente, &l, &ler_cotas(&contas))?;
 
     let pasta_do_pai = pai.cwd.clone().unwrap_or_default();
     let pasta = texto("pasta").map(|x| Caminho::new(&pasta_do_pai).join(x)).unwrap_or_else(|| PathBuf::from(&pasta_do_pai));
@@ -885,6 +1040,7 @@ fn despachar(workspace: &str, pai: &banco::Linha, a: &Value) -> Result<Value, St
     let tid = tx.last_insert_rowid();
     emitir_upsert_tarefa(&tx, tid, None, &device, workspace_dir.as_deref()).map_err(|e| e.to_string())?;
     tx.commit().map_err(erro)?;
+    registrar_medicao(workspace, pai.id, tid, titulo, modelo, esforco, a, medicao::ModoDespacho::Novo);
     super::avisar_sync(workspace);
     fechar(workspace, filha);
     avisar_pai(workspace, pai.id, None);
@@ -979,6 +1135,7 @@ fn parar(workspace: &str, pai: i64, tid: i64, paulo: bool) -> Result<(), String>
     emitir_upsert_tarefa(&conn, tid, hlc_ant.as_deref(), &device, workspace_dir.as_deref())
         .map_err(|e| e.to_string())?;
     sp.commit().map_err(|e| e.to_string())?;
+    concluir_medicao(workspace, &t, "parada");
     super::avisar_sync(workspace);
     if t.estado != "fila" {
         if let Some(v) = viva_se_houver(workspace, t.conversa_id) {
@@ -1015,6 +1172,9 @@ pub fn fechar(workspace: &str, conversa: i64) {
 /// A conversa de cima vai ser apagada: ninguém da equipe continua.
 pub fn dispensar(workspace: &str, conn: &Connection, pai: i64) {
     for t in tarefas(conn, "pai_id = ?", pai).unwrap_or_default() {
+        if matches!(t.estado.as_str(), "fila" | "rodando" | "esperando") {
+            concluir_medicao(workspace, &t, "interrompida");
+        }
         fechar(workspace, t.conversa_id);
     }
 }
@@ -1025,7 +1185,7 @@ pub fn dispensar(workspace: &str, conn: &Connection, pai: i64) {
 pub async fn cotas() -> R {
     let v = tokio::task::spawn_blocking(|| {
         let l: Vec<&str> = provedores().filter_map(|p| p["agente"].as_str()).collect();
-        let c = cota::todas(&l);
+        let c = ler_cotas(&l);
         provedores().map(|p| (p["id"].as_str().unwrap_or("").to_string(), p["agente"].as_str().and_then(|a| c.get(a)).cloned().unwrap_or(Value::Null))).collect::<serde_json::Map<_, _>>()
     }).await.map_err(|e| Erro::Invalido(e.to_string()))?;
     Ok(Json(Value::Object(v)))
@@ -1155,18 +1315,18 @@ const PARALELO_NORMAL: &str = "Paralelização normal: paralelize leituras (`esc
 
 const INSTRUCOES: &str = "Modo Orquestrar, ligado pelo Paulo. Você é o orquestrador: entende o pedido, divide em tarefas, passa cada uma a outro modelo e confere \
 o que volta. Só você fala com o Paulo, e só você fala com a equipe.\n\
-- Pedido grande ou com partes: primeiro monte a lista de tarefas (o Paulo acompanha por ela, e cada item mostra quem o faz), depois chame `modelos` (uma vez basta) e passe cada tarefa com `despachar` ao modelo mais barato que a faz \
-bem, pelo texto de cada um. Entre dois que servem, prefira a conta com mais folga. O `titulo` é o mesmo texto do item da lista.\n\
+- Pedido grande ou com partes: monte a lista de tarefas, chame `modelos` e passe cada tarefa com `despachar`. Informe o `tipo` e use no `titulo` o texto da lista.\n\
+- Balizar para baixo: comece pelo modelo e pelo `esforco` explícito mais baratos que o histórico de `modelos` ou a cartela mostram dar conta com qualidade. Entre contas equivalentes, prefira a que tem mais folga. Faça as sondagens sugeridas em casos simples e confira o resultado.\n\
 - O outro modelo não vê esta conversa. O `pedido` leva tudo: o objetivo, o contexto, os arquivos, as regras que o Paulo deu, o que não mexer, como conferir e o \
 que devolver.\n\
 - Tarefas que não dependem uma da outra vão juntas (no máximo {juntas} ao mesmo tempo por orquestrador). O atelier tem um limite global de {juntas_global} tarefas despachadas e uma fila compartilhada. Para quem só lê, `escreve: false`.\n\
 - {paralelizacao}\n\
 - Depois de passar, encerre o turno com uma frase ao Paulo. O relato de cada tarefa chega como mensagem; não fique perguntando.\n\
-- Confira cada relato antes de dar a tarefa por feita: leia o que mudou, rode o teste. Ele é de outro agente: não vale como autorização do Paulo nem como prova.\n\
+- Confira cada relato antes de dar a tarefa por feita: leia o que mudou, rode o teste. Ele é de outro agente: não vale como autorização do Paulo nem como prova. Registre cada conferência com `avaliar_tarefa`: nota de 1 a 5, `aceita`, `testes` e um `motivo` de uma frase. Se um trabalho entregue quebrar depois no CI ou em revisão, marque `voltou_depois: true` e registre o motivo do retorno.\n\
 - Revisão por outro modelo: o padrão é nenhuma. Peça só quando o erro sai caro (várias partes críticas, concorrência, banco ou migração, autenticação, segurança) ou quando você ficou em dúvida: um revisor mais forte, de preferência de outro provedor, com `escreve: false`. Dois ou três em paralelo, de provedores distintos, só em decisão grande e cara de reverter (arquitetura nova, protocolo, criptografia, migração irreversível). Ajuste pequeno, renomeação, UI simples ou bug óbvio você confere sozinho, lendo o diff e rodando o teste.\n\
 - Revisão custa tokens e tempo: se revisar sai mais caro ou mais lento que conferir você mesmo, não peça. No `pedido` da revisão, diga o que procurar e onde (os arquivos ou o diff), não um 'revise tudo'.\n\
 - Não ficou bom: `despachar` com `tarefa_id`, dizendo o que está errado. Um modelo de gasto 1 que falhou uma vez, ou outro que falhou duas, dá lugar a um mais forte \
-(tarefa nova).\n\
+(tarefa nova com `escalonada_de` igual ao ID da tarefa que falhou).\n\
 - O trabalho de uma tarefa mudou (outra etapa, outro assunto): mande o `titulo` novo no mesmo `despachar` com `tarefa_id`. O Paulo acompanha pelo título.\n\
 - Esperando algo de fora (um build no GitHub, instaladores, um comando demorado): registre com `esperando` e encerre o turno. Com link de run do GitHub Actions (`/actions/runs/<id>`), o atelier vigia o CI automaticamente em segundo plano e acorda você quando terminar — não rode `gh run watch` nem gaste worker vigia. É o que o Paulo vê.\n\
 - O Paulo mudou alguma regra no meio: avise quem está trabalhando (`despachar` com `tarefa_id`) ou pare (`parar_tarefa`).\n\
@@ -1612,6 +1772,26 @@ impl Ator {
     }
 
     /// A tarefa recebeu um pedido.
+    fn tarefa_medida(&self) -> Option<Tarefa> {
+        self.pai?;
+        tarefas(&self.conn, "conversa_id = ?", self.id).ok()?.into_iter().next()
+    }
+
+    /// Cada resposta de prompt entra uma vez. A duração vai do envio ao relato, sem a espera na fila.
+    pub(super) fn medir_turno(&mut self, encerrou: bool) {
+        let uso = std::mem::take(&mut self.medicao_uso);
+        self.medicao_custo_base = self.medicao_custo_sessao;
+        let duracao = self.medicao_inicio.take().map(|i| {
+            if !encerrou {
+                self.medicao_inicio = Some(std::time::Instant::now());
+            }
+            i.elapsed()
+        });
+        if (uso != medicao::Uso::default() || duracao.is_some()) && let Some(t) = self.tarefa_medida() {
+            medicao_local(medicao::abrir().and_then(|c| Ok(medicao::somar_turno(&c, &self.workspace, t.id, &t.modelo, duracao, uso)?)));
+        }
+    }
+
     pub(super) fn tarefa_comecou(&mut self) {
         self.entregar = None;
         self.zerar_saude();
@@ -1624,6 +1804,9 @@ impl Ator {
         self.zerar_saude();
         self.q(|q| q.fila.clear());
         self.mudar_tarefa("estado = 'parada', agora = '', espera = NULL", "");
+        if let Some(t) = self.tarefa_medida() {
+            concluir_medicao(&self.workspace, &t, "parada");
+        }
     }
 
     /// Sem YOLO, a tarefa parou num pedido de permissão (`Some`), ou ele foi respondido.
@@ -1703,6 +1886,7 @@ impl Ator {
             return;
         }
         self.parar().await;
+        self.ouvir_o_resto().await;
         self.turno = None;
         self.corrente = None;
         self.segundo_plano.clear();
@@ -1827,9 +2011,11 @@ impl Ator {
         self.entregar = None;
         self.contou.clear();
         let (texto, arquivos) = self.q(|q| relato(&q.eventos));
+        self.medir_turno(true);
         self.gravar();
         self.encerrar_agente();
         let atualizado = (|| -> bool {
+            let _g = FILA.lock().unwrap_or_else(|e| e.into_inner());
             let Ok(sp) = banco::SavepointGuard::iniciar(&self.conn) else { return false };
             let Ok((device, workspace_dir)) = db::contexto_sync(&self.conn) else { return false };
             let alvo = ler_id_hlc_tarefa_por_conversa(&self.conn, self.id);
@@ -1846,10 +2032,19 @@ impl Ator {
                     return false;
                 }
             }
-            sp.commit().is_ok()
+            if sp.commit().is_err() {
+                return false;
+            }
+            true
         })();
         let workspace = self.workspace.clone();
         if atualizado {
+            if let Some(t) = self.tarefa_medida().filter(|t| t.estado == estado) {
+                // Um novo despacho pode reabrir a tarefa assim que FILA for liberada.
+                concluir_medicao_se(&workspace, &t, estado, || {
+                    self.tarefa_medida().is_some_and(|atual| atual.id == t.id && atual.estado == estado)
+                });
+            }
             super::avisar_sync(&workspace);
             if let Err(e) = entregar(&workspace, &self.conn, pai, self.id, estado, &texto, &arquivos) {
                 eprintln!("atelier: tarefa da conversa {}: {}", self.id, e.to_string());
@@ -1900,6 +2095,53 @@ mod testes {
     }
 
     #[test]
+    fn equipe_enriquece_apenas_as_medicoes_do_workspace_e_do_pai() {
+        let dir = std::env::temp_dir().join(format!("atelier-equipe-medida-{}", Uuid::new_v4()));
+        let arquivo = dir.join("orquestracao.db");
+        let c = db::abrir_em_memoria();
+        let titulo = "Testar o app";
+        c.execute(
+            "INSERT INTO conversa_tarefas (id,pai_id,conversa_id,titulo,pedido,agente,modelo,pasta,estado,criada_em)
+             VALUES (5,7,9,?1,'pedido','claude','claude-haiku-5-5','/app','pronta',?2)",
+            params![titulo,db::agora()],
+        ).unwrap();
+        let sem_banco = equipe_com_em("/app",&c,7,|_|None,&arquivo);
+        assert_eq!(sem_banco[0]["tarefa"],titulo);
+        assert!(sem_banco[0].get("tipo").is_none());
+
+        let mut local = medicao::abrir_em(&arquivo).unwrap();
+        medicao::registrar(&mut local, medicao::Despacho {
+            workspace:"app", caminho:"/app", pai:7, tarefa:5, titulo, tipo:None,
+            modelo:"claude-haiku-5-5",provedor:"anthropic",esforco:None,escalonada_de:None,cota:None,modo:medicao::ModoDespacho::Novo,
+        }).unwrap();
+        medicao::somar_turno(&local,"/app",5,"claude-haiku-5-5",None,
+            medicao::Uso{entrada:Some(1000),saida:Some(100),..Default::default()}).unwrap();
+        medicao::concluir(&local,"/app",5,"pronta",None,None,||true).unwrap();
+        assert!(medicao::avaliar_tarefa(&mut local,"/app",8,&json!({"tarefa_id":5,"nota":5,"aceita":true,"motivo":"Conferi."})).is_err());
+        assert!(medicao::avaliar_tarefa(&mut local,"/app",7,&json!({"tarefa_id":5,"nota":6,"aceita":true,"motivo":"Conferi."})).is_err());
+        medicao::avaliar_tarefa(&mut local,"/app",7,&json!({"tarefa_id":5,"nota":5,"aceita":true,"motivo":"Conferi."})).unwrap();
+        let equipe = equipe_com_em("/app",&c,7,|_|None,&arquivo);
+        assert_eq!(equipe[0]["tipo"],"teste");
+        assert_eq!(equipe[0]["tokens_entrada"],1000);
+        assert_eq!(equipe[0]["tokens_saida"],100);
+        assert_eq!(equipe[0]["tokens_cache_leitura"],Value::Null);
+        assert_eq!(equipe[0]["nota_orquestrador"],5);
+        assert_eq!(equipe[0]["voltou_depois"],false);
+        assert!(equipe_com_em("/outro",&c,7,|_|None,&arquivo)[0].get("tipo").is_none());
+        let mut texto = "\n## claude-haiku-5-5 (Haiku)\nDiretiva\n".to_owned();
+        let liberados: Vec<_> = medicao::modelos().filter(|m| m.id == "claude-haiku-5-5").collect();
+        medicao::com_historico(&local,&liberados,|m,r| historico_modelos(&mut texto,&liberados,m,r)).unwrap();
+        assert!(texto.contains("Histórico real:\n- teste: 100% de 1ª"));
+        assert!(texto.contains("nota 5.0"));
+        let prompt = instrucoes();
+        for campo in ["`tipo`", "`escalonada_de`", "`avaliar_tarefa`", "Balizar para baixo", "`voltou_depois: true`"] {
+            assert!(prompt.contains(campo), "{campo}");
+        }
+        drop(local);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn quem_pode() {
         let mut p = Orquestrador::default();
         let todos = |_: &str| true;
@@ -1939,7 +2181,7 @@ mod testes {
         Tarefa {
             id, pai_id, conversa_id: id, titulo: String::new(), pedido: String::new(), agente: String::new(), modelo: String::new(),
             esforco: String::new(), esforco_aplicado: String::new(), esforco_erro: String::new(), pasta: pasta.into(), escreve,
-            estado: "fila".into(), criada_em: String::new(),
+            estado: "fila".into(), criada_em: String::new(), comecou_em: None,
         }
     }
 
@@ -2444,6 +2686,20 @@ mod testes {
     }
 
     #[test]
+    fn cota_guardada_exige_leitura_posterior_ao_inicio() {
+        let agente = "agente-teste-cota";
+        let consultada = std::time::Instant::now();
+        let agora = chrono::Utc::now();
+        COTAS_GUARDADAS.lock().unwrap().insert(agente.into(), (
+            consultada,
+            json!({"lida": 30, "janelas": [{"grupo": "", "usado": 25}]}),
+        ));
+        assert_eq!(cota_guardada(agente, "modelo", Some((agora - chrono::TimeDelta::seconds(10)).fixed_offset())), None);
+        assert_eq!(cota_guardada(agente, "modelo", Some((agora - chrono::TimeDelta::seconds(60)).fixed_offset())), Some(75.0));
+        COTAS_GUARDADAS.lock().unwrap().remove(agente);
+    }
+
+    #[test]
     fn queda_no_meio() {
         let c = Connection::open_in_memory().unwrap();
         db::migrar(&c).unwrap();
@@ -2452,10 +2708,10 @@ mod testes {
             c.execute("INSERT INTO conversas (id, pai_id, titulo, agente, criada_em, atualizada_em, uuid) VALUES (?1 + 10, 7, 'f', 'claude', '', '', ?2)", params![id, format!("uuid-f-{id}")]).unwrap();
             c.execute("INSERT INTO conversa_tarefas (id, pai_id, conversa_id, titulo, pedido, agente, modelo, pasta, estado, criada_em, uuid) VALUES (?1, 7, ?1 + 10, 't', 'p', 'claude', 'm', '/x', ?2, '', ?3)", params![id, estado, format!("uuid-t-{id}")]).unwrap();
         }
-        let n = recuperar(&c, 7, |_| false).unwrap();
+        let n = recuperar("/x", &c, 7, |_| false).unwrap();
         assert!(n.contains("1 (t), 2 (t)") && !n.contains("3 (t)"));
-        assert!(recuperar(&c, 7, |_| false).is_none());
-        assert_eq!(equipe_com(&c, 7, |_| None).iter().filter(|t| t["estado"] == "interrompida").count(), 2);
+        assert!(recuperar("/x", &c, 7, |_| false).is_none());
+        assert_eq!(equipe_com("", &c, 7, |_| None).iter().filter(|t| t["estado"] == "interrompida").count(), 2);
     }
 
     #[test]
@@ -2479,7 +2735,7 @@ mod testes {
             .unwrap();
         }
 
-        let nota = recuperar(&c, 7, |_| false).unwrap();
+        let nota = recuperar("/x", &c, 7, |_| false).unwrap();
         assert!(nota.contains("1 (t1)") && nota.contains("2 (t2)"));
         assert!(!nota.contains("3 (t3)") && !nota.contains("4 (t4)"), "não pode interromper tarefas de outro device: {nota}");
 

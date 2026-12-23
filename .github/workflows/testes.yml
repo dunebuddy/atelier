@@ -47,6 +47,8 @@ jobs:
         run: bun scripts/teste-agentes.mjs
       - name: Teste da busca e da configuração (buscaConfig)
         run: bun scripts/teste-busca-config.mjs
+      - name: Teste da qualidade do orquestrador (formatos, matriz e resumo do ciclo)
+        run: bun scripts/teste-qualidade-orquestrador.mjs
       - name: Teste do painel e do terminal (apelido, título e rotas)
         run: bun scripts/teste-painel-terminal.mjs
       - name: Teste da normalização das opções de perguntar

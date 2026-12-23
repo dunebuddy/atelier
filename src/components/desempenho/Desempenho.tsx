@@ -11,6 +11,7 @@ import {
   Bot,
   Copy,
   Cpu,
+  Gauge,
   GitCompareArrows,
   LayoutGrid,
   Pause,
@@ -28,6 +29,7 @@ import { Agora } from "./Agora";
 import { Comparador } from "./Comparador";
 import { DetalheEtapa } from "./DetalheEtapa";
 import { AbaAgentes, AbaAplicativo, LenteRotas } from "./Etapas";
+import { QualidadeOrquestrador } from "../conversa/QualidadeOrquestrador";
 import { Recursos } from "./Recursos";
 import {
   analisarRegressao,
@@ -60,7 +62,7 @@ import {
 import { copiarTexto, gerarDiagnosticoGeral } from "./diagnostico";
 import "./desempenho.css";
 
-type AbaPrincipal = "aplicativo" | "agentes" | "maquina";
+type AbaPrincipal = "aplicativo" | "agentes" | "maquina" | "orquestracao";
 
 const POLL_SISTEMA_MS = 4_000;
 const POLL_TELEMETRIA_CURTA_MS = 15_000;
@@ -71,6 +73,7 @@ const NOME_ABA: Record<AbaPrincipal, string> = {
   aplicativo: "Aplicativo",
   agentes: "Agentes",
   maquina: "Máquina",
+  orquestracao: "Orquestração",
 };
 
 interface AlertaResumo {
@@ -379,6 +382,71 @@ export function Desempenho() {
     setZoom({ de: novoDe, ate: novoAte });
   };
 
+  // A barra de abas fica acessível mesmo com a leitura de /api/telemetria carregando ou falhando: Orquestração não depende dela
+  const barraAbas = (
+      <div className="dp-abas-topo">
+        <div className="cfg-abas" role="tablist" aria-label="Domínios de desempenho">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={aba === "aplicativo"}
+            className={`cfg-aba${aba === "aplicativo" ? " ativa" : ""}`}
+            onClick={() => setAba("aplicativo")}
+          >
+            <LayoutGrid size={14} />
+            <span>Aplicativo</span>
+            {analise.alertasApp > 0 && (
+              <span className="cfg-aba-conta dp-aba-alerta">{analise.alertasApp}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={aba === "agentes"}
+            className={`cfg-aba${aba === "agentes" ? " ativa" : ""}`}
+            onClick={() => setAba("agentes")}
+          >
+            <Bot size={14} />
+            <span>Agentes</span>
+            {analise.alertasAgentes > 0 && (
+              <span className="cfg-aba-conta dp-aba-alerta">{analise.alertasAgentes}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={aba === "maquina"}
+            className={`cfg-aba${aba === "maquina" ? " ativa" : ""}`}
+            onClick={() => setAba("maquina")}
+          >
+            <Cpu size={14} />
+            <span>Máquina</span>
+            {analise.alertasMaquina > 0 && (
+              <span className="cfg-aba-conta dp-aba-alerta">{analise.alertasMaquina}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={aba === "orquestracao"}
+            className={`cfg-aba${aba === "orquestracao" ? " ativa" : ""}`}
+            onClick={() => setAba("orquestracao")}
+          >
+            <Gauge size={14} />
+            <span>Orquestração</span>
+          </button>
+        </div>
+
+        {!aoVivo && (
+          <button type="button" className="dp-link-sutil" onClick={() => setAoVivo(true)}>
+            <Play size={11} /> Retomar ao vivo
+          </button>
+        )}
+      </div>
+  );
+
+  const emOrquestracao = aba === "orquestracao";
+
   return (
     <div className="vista desempenho">
       {/* Cabeçalho principal */}
@@ -474,8 +542,8 @@ export function Desempenho() {
         />
       ) : (
         <>
-          {/* Barra de recortes */}
-          <div className="dp-barra-recortes">
+          {/* Barra de recortes (período, versão e computador valem só para a telemetria de desempenho) */}
+          {!emOrquestracao && <div className="dp-barra-recortes">
             <div className="dp-segmento" role="group" aria-label="Período">
               {PRESETS_PERIODO.map((p) => (
                 <button
@@ -554,9 +622,9 @@ export function Desempenho() {
                 )
               )}
             </div>
-          </div>
+          </div>}
 
-          {dados && (
+          {!emOrquestracao && dados && (
             <div className="dp-comparacao-linha">
               <span>{textoComparacao(dados, versao)}</span>
               {!presetInfo?.aoVivoAuto && !zoom && (
@@ -565,10 +633,10 @@ export function Desempenho() {
             </div>
           )}
 
-          {erro && <div className="dp-aviso erro">Não consegui ler as medições: {erro}</div>}
+          {!emOrquestracao && erro && <div className="dp-aviso erro">Não consegui ler as medições: {erro}</div>}
 
           {/* Aviso de coleta desligada com ação inline para religar */}
-          {dados && !dados.ativa && (
+          {!emOrquestracao && dados && !dados.ativa && (
             <div className="dp-aviso">
               <AlertTriangle size={14} />
               <span>A coleta em disco está desligada: exibindo o histórico já guardado.</span>
@@ -580,7 +648,7 @@ export function Desempenho() {
           )}
 
           {/* Aviso discreto de eventos perdidos */}
-          {dados && dados.perdidos > 0 && (
+          {!emOrquestracao && dados && dados.perdidos > 0 && (
             <div className="dp-aviso sutil">
               <AlertTriangle size={13} />
               <span>
@@ -589,8 +657,16 @@ export function Desempenho() {
             </div>
           )}
 
-          {!dados ? (
-            !erro && <div className="vazio-grande">Lendo as medições…</div>
+          {emOrquestracao ? (
+            <>
+              {barraAbas}
+              <QualidadeOrquestrador />
+            </>
+          ) : !dados ? (
+            <>
+              {barraAbas}
+              {!erro && <div className="vazio-grande">Lendo as medições…</div>}
+            </>
           ) : etapaAberta ? (
             <DetalheEtapa
               etapa={etapaAberta}
@@ -631,56 +707,7 @@ export function Desempenho() {
                 )}
               </div>
 
-              {/* 3 Abas limpas [Aplicativo · Agentes · Máquina] */}
-              <div className="dp-abas-topo">
-                <div className="cfg-abas" role="tablist" aria-label="Domínios de desempenho">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={aba === "aplicativo"}
-                    className={`cfg-aba${aba === "aplicativo" ? " ativa" : ""}`}
-                    onClick={() => setAba("aplicativo")}
-                  >
-                    <LayoutGrid size={14} />
-                    <span>Aplicativo</span>
-                    {analise.alertasApp > 0 && (
-                      <span className="cfg-aba-conta dp-aba-alerta">{analise.alertasApp}</span>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={aba === "agentes"}
-                    className={`cfg-aba${aba === "agentes" ? " ativa" : ""}`}
-                    onClick={() => setAba("agentes")}
-                  >
-                    <Bot size={14} />
-                    <span>Agentes</span>
-                    {analise.alertasAgentes > 0 && (
-                      <span className="cfg-aba-conta dp-aba-alerta">{analise.alertasAgentes}</span>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={aba === "maquina"}
-                    className={`cfg-aba${aba === "maquina" ? " ativa" : ""}`}
-                    onClick={() => setAba("maquina")}
-                  >
-                    <Cpu size={14} />
-                    <span>Máquina</span>
-                    {analise.alertasMaquina > 0 && (
-                      <span className="cfg-aba-conta dp-aba-alerta">{analise.alertasMaquina}</span>
-                    )}
-                  </button>
-                </div>
-
-                {!aoVivo && (
-                  <button type="button" className="dp-link-sutil" onClick={() => setAoVivo(true)}>
-                    <Play size={11} /> Retomar ao vivo
-                  </button>
-                )}
-              </div>
+              {barraAbas}
 
               {/* Conteúdo da aba ativa */}
               {aba === "aplicativo" && (

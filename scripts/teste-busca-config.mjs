@@ -125,4 +125,16 @@ teste("busca por rc/canal/release candidate/estavel/beta acha o canal de Atualiz
   assert.equal(item.escopo, "maquina");
 });
 
+teste("busca por qualidade/evals/custo/tokens acha o Orquestrador e o Desempenho", () => {
+  for (const termo of ["qualidade", "evals", "custo", "tokens", "cartela", "roteamento", "benchmark", "acerto", "balizar", "medir"]) {
+    const r = buscarConfig(termo);
+    assert.ok(r.some((x) => x.id === "orquestrador-qualidade" && x.secao === "orquestrador"), `'${termo}' deveria achar Qualidade e roteamento do orquestrador`);
+  }
+  for (const termo of ["qualidade", "evals", "custo", "tokens", "orquestracao"]) {
+    assert.ok(buscarConfig(termo).some((x) => x.id === "desempenho-orquestracao" && x.secao === "desempenho"), `'${termo}' deveria achar a aba Orquestração do Desempenho`);
+  }
+  const item = buscarConfig("qualidade roteamento").find((x) => x.id === "orquestrador-qualidade");
+  assert.equal(item.alvo, "Qualidade e roteamento");
+});
+
 console.log(`${passou} testes passaram.`);

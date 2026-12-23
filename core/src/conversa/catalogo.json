@@ -1,4 +1,5 @@
 {
+  "precos_atualizados_em": "2026-12-23",
   "capacidades": [
     {
       "id": "criar_imagem",
@@ -69,7 +70,13 @@
             "haiku"
           ],
           "gasto": 1,
-          "diretiva": "Use para tarefas pequenas, rápidas e fáceis de conferir: textos curtos, resumos, classificação, achar e ler trechos de código e edições mecânicas. Não use para criar funcionalidades, caçar erros difíceis, decidir arquitetura nem responder fatos de memória. Entregue um pedido fechado e curto, peça para rodar o teste e, se falhar uma vez, passe para o Sonnet 5.5.\n\nBom para:\n- Texto curto: título, resumo, mensagem de commit, tradução simples\n- Classificar, extrair e organizar dados\n- Busca e leitura de código com pergunta bem definida\n- Edição mecânica e pequena, fácil de conferir (renomear, trocar texto)\n- Muitas tarefas pequenas em paralelo\n\nEvitar:\n- Funcionalidade com várias etapas, refatoração, depuração difícil, arquitetura e revisão final\n- Pergunta factual respondida de memória, sem fonte\n- Contexto acima de 100 mil tokens (preço por token 5 vezes maior)\n- Aceitar 'pronto' sem teste: em low e medium às vezes não confere a mudança\n\nEsforço:\nLow, medium, high, xhigh, max. Padrão medium. Usar low para resumo, título e classificação; medium para busca e edição mecânica. Evitar xhigh/max: a Anthropic manda comparar com o Sonnet 5.5 nesses níveis."
+          "diretiva": "Use para tarefas pequenas, rápidas e fáceis de conferir: textos curtos, resumos, classificação, achar e ler trechos de código e edições mecânicas. Não use para criar funcionalidades, caçar erros difíceis, decidir arquitetura nem responder fatos de memória. Entregue um pedido fechado e curto, peça para rodar o teste e, se falhar uma vez, passe para o Sonnet 5.5.\n\nBom para:\n- Texto curto: título, resumo, mensagem de commit, tradução simples\n- Classificar, extrair e organizar dados\n- Busca e leitura de código com pergunta bem definida\n- Edição mecânica e pequena, fácil de conferir (renomear, trocar texto)\n- Muitas tarefas pequenas em paralelo\n\nEvitar:\n- Funcionalidade com várias etapas, refatoração, depuração difícil, arquitetura e revisão final\n- Pergunta factual respondida de memória, sem fonte\n- Contexto acima de 100 mil tokens (preço por token 5 vezes maior)\n- Aceitar 'pronto' sem teste: em low e medium às vezes não confere a mudança\n\nEsforço:\nLow, medium, high, xhigh, max. Padrão medium. Usar low para resumo, título e classificação; medium para busca e edição mecânica. Evitar xhigh/max: a Anthropic manda comparar com o Sonnet 5.5 nesses níveis.",
+          "preco_api": {
+            "entrada": 0.1,
+            "saida": 0.5,
+            "cache_leitura": 0.01,
+            "cache_escrita": 0.125
+          }
         },
         {
           "id": "claude-sonnet-5-5",
@@ -79,7 +86,13 @@
             "sonnet"
           ],
           "gasto": 2,
-          "diretiva": "Escolha padrão para o dia a dia quando o pedido está claro: corrigir erros, criar funcionalidades de tamanho médio, montar telas, escrever documentos e pesquisar. Use esforço médio nas tarefas simples e alto quando houver testes ou casos especiais. Se o pedido for vago, mexer em muitas partes do sistema ou falhar por falta de entendimento, passe para o Opus 5.5.\n\nBom para:\n- Correção pequena e bem descrita\n- Funcionalidade média com escopo claro\n- Interface e ajustes visuais\n- Documentos, slides e planilhas\n- Pesquisa comum com fontes\n- Executar um plano já decidido pelo Opus 5.5 ou pelo Fable 5.2\n\nEvitar:\n- Pedido vago que exige julgamento prolongado\n- Decisão de arquitetura e depuração difícil\n- Refatoração grande sem plano pronto\n- Esforço max: caro e nem sempre melhor\n- Trabalho de segurança ofensiva, que pode ser bloqueado\n\nEsforço:\nLow, medium, high, xhigh, max. Padrão medium no Claude Code e high na API. Usar medium em correção pequena e tela simples; high em funcionalidade média, correção com casos de borda e pesquisa. Evitar max: custa quase o mesmo que o Opus 5.5 max."
+          "diretiva": "Escolha padrão para o dia a dia quando o pedido está claro: corrigir erros, criar funcionalidades de tamanho médio, montar telas, escrever documentos e pesquisar. Use esforço médio nas tarefas simples e alto quando houver testes ou casos especiais. Se o pedido for vago, mexer em muitas partes do sistema ou falhar por falta de entendimento, passe para o Opus 5.5.\n\nBom para:\n- Correção pequena e bem descrita\n- Funcionalidade média com escopo claro\n- Interface e ajustes visuais\n- Documentos, slides e planilhas\n- Pesquisa comum com fontes\n- Executar um plano já decidido pelo Opus 5.5 ou pelo Fable 5.2\n\nEvitar:\n- Pedido vago que exige julgamento prolongado\n- Decisão de arquitetura e depuração difícil\n- Refatoração grande sem plano pronto\n- Esforço max: caro e nem sempre melhor\n- Trabalho de segurança ofensiva, que pode ser bloqueado\n\nEsforço:\nLow, medium, high, xhigh, max. Padrão medium no Claude Code e high na API. Usar medium em correção pequena e tela simples; high em funcionalidade média, correção com casos de borda e pesquisa. Evitar max: custa quase o mesmo que o Opus 5.5 max.",
+          "preco_api": {
+            "entrada": 2,
+            "saida": 10,
+            "cache_leitura": 0.1,
+            "cache_escrita": 2.5
+          }
         },
         {
           "id": "claude-opus-5-5",
@@ -89,7 +102,13 @@
             "opus"
           ],
           "gasto": 3,
-          "diretiva": "Use quando errar sai caro ou o problema exige julgamento: refatoração grande, erro difícil de achar, arquitetura, revisão de código e mudanças que atravessam várias partes do sistema. Comece no esforço médio e suba para alto em revisão e depuração. Não gaste com textos curtos, buscas ou correções simples: passe essas para o Haiku 5.5 ou o Sonnet 5.5.\n\nBom para:\n- Refatoração grande e migração\n- Depuração difícil\n- Arquitetura e planejamento\n- Revisão de código\n- Funcionalidade que atravessa várias partes do sistema ou tem pedido ambíguo\n- Orquestrar e conferir o trabalho de modelos menores\n\nEvitar:\n- Texto curto, busca simples e edição mecânica\n- Correção bem descrita que o Sonnet 5.5 resolve\n- Esforço low para procurar defeitos ou pesquisar\n- Segurança ofensiva e biologia avançada, que podem ser bloqueadas ou trocadas de modelo\n\nEsforço:\nLow, medium, high, xhigh, max. Padrão medium, que serve para quase tudo. Usar high em revisão, depuração difícil e arquitetura. Não usar low para revisão ou pesquisa. Antes de xhigh/max, comparar com o Fable 5.2 em low ou medium."
+          "diretiva": "Use quando errar sai caro ou o problema exige julgamento: refatoração grande, erro difícil de achar, arquitetura, revisão de código e mudanças que atravessam várias partes do sistema. Comece no esforço médio e suba para alto em revisão e depuração. Não gaste com textos curtos, buscas ou correções simples: passe essas para o Haiku 5.5 ou o Sonnet 5.5.\n\nBom para:\n- Refatoração grande e migração\n- Depuração difícil\n- Arquitetura e planejamento\n- Revisão de código\n- Funcionalidade que atravessa várias partes do sistema ou tem pedido ambíguo\n- Orquestrar e conferir o trabalho de modelos menores\n\nEvitar:\n- Texto curto, busca simples e edição mecânica\n- Correção bem descrita que o Sonnet 5.5 resolve\n- Esforço low para procurar defeitos ou pesquisar\n- Segurança ofensiva e biologia avançada, que podem ser bloqueadas ou trocadas de modelo\n\nEsforço:\nLow, medium, high, xhigh, max. Padrão medium, que serve para quase tudo. Usar high em revisão, depuração difícil e arquitetura. Não usar low para revisão ou pesquisa. Antes de xhigh/max, comparar com o Fable 5.2 em low ou medium.",
+          "preco_api": {
+            "entrada": 4,
+            "saida": 20,
+            "cache_leitura": 0.2,
+            "cache_escrita": 5
+          }
         },
         {
           "id": "claude-fable-5-2",
@@ -100,7 +119,13 @@
           ],
           "gasto": 4,
           "desligado": "Vem desligado: em alguns planos da Anthropic, usa créditos pagos em vez do limite da assinatura.",
-          "diretiva": "Reserve para os problemas mais difíceis: quando o Opus 5.5 já tentou e não resolveu, quando a causa de um erro é um mistério ou quando o trabalho vai durar muitas horas. Comece no esforço baixo ou médio. Não use em tarefas comuns nem quando puder gerar cobrança extra sem a pessoa ter autorizado.\n\nBom para:\n- Problema que o Opus 5.5 tentou e não resolveu\n- Causa raiz obscura e investigação de pane\n- Arquitetura com muita incerteza\n- Trabalho autônomo de muitas horas\n- Segunda opinião em decisão crítica\n\nEvitar:\n- Qualquer tarefa rotineira\n- Pesquisa comum: custou bem mais sem ganho medido\n- Conta Pro ou sem créditos autorizados pelo usuário\n- Cibersegurança, biologia e criptografia: alta chance de bloqueio ou troca automática de modelo\n\nEsforço:\nLow, medium, high, xhigh, max. Padrão medium no Claude Code e high na API. Começar em low ou medium; high só no caso mais difícil. Evitar xhigh/max: no Coding Agent Index, high e xhigh empatam em 58 e max cai para 56."
+          "diretiva": "Reserve para os problemas mais difíceis: quando o Opus 5.5 já tentou e não resolveu, quando a causa de um erro é um mistério ou quando o trabalho vai durar muitas horas. Comece no esforço baixo ou médio. Não use em tarefas comuns nem quando puder gerar cobrança extra sem a pessoa ter autorizado.\n\nBom para:\n- Problema que o Opus 5.5 tentou e não resolveu\n- Causa raiz obscura e investigação de pane\n- Arquitetura com muita incerteza\n- Trabalho autônomo de muitas horas\n- Segunda opinião em decisão crítica\n\nEvitar:\n- Qualquer tarefa rotineira\n- Pesquisa comum: custou bem mais sem ganho medido\n- Conta Pro ou sem créditos autorizados pelo usuário\n- Cibersegurança, biologia e criptografia: alta chance de bloqueio ou troca automática de modelo\n\nEsforço:\nLow, medium, high, xhigh, max. Padrão medium no Claude Code e high na API. Começar em low ou medium; high só no caso mais difícil. Evitar xhigh/max: no Coding Agent Index, high e xhigh empatam em 58 e max cai para 56.",
+          "preco_api": {
+            "entrada": 8,
+            "saida": 40,
+            "cache_leitura": 0.2,
+            "cache_escrita": 10
+          }
         }
       ]
     },
@@ -137,7 +162,13 @@
             "gpt-6-luna"
           ],
           "gasto": 1,
-          "diretiva": "Use para tarefas simples e de resposta fácil de conferir: textos curtos, resumos, procurar coisas no código e correções pequenas e bem explicadas. É de longe o mais barato, então comece por ele quando o pedido for claro. Não use para criar funcionalidades, investigar erros difíceis ou tomar decisões; se ele errar uma vez, passe para o Sol.\n\nBom para:\n- Texto curto: título, resumo, mensagem de commit, reescrita simples\n- Busca e leitura de código (só localizar e apontar arquivos)\n- Extrair campos, classificar, transformar formato\n- Correção pequena e mecânica, com resultado fácil de conferir\n- Tarefas repetidas em grande volume\n\nEvitar:\n- Funcionalidade que mexe em vários arquivos\n- Depuração sem causa conhecida\n- Arquitetura, refatoração grande e revisão final\n- Interface que precise ficar bonita\n- Explicação profunda de código sem conferência de um modelo mais forte\n\nEsforço:\nBaixo ou médio, em tarefa bem fechada. Se precisar de alto, passe para o Terra no baixo: rende mais por um custo parecido."
+          "diretiva": "Use para tarefas simples e de resposta fácil de conferir: textos curtos, resumos, procurar coisas no código e correções pequenas e bem explicadas. É de longe o mais barato, então comece por ele quando o pedido for claro. Não use para criar funcionalidades, investigar erros difíceis ou tomar decisões; se ele errar uma vez, passe para o Sol.\n\nBom para:\n- Texto curto: título, resumo, mensagem de commit, reescrita simples\n- Busca e leitura de código (só localizar e apontar arquivos)\n- Extrair campos, classificar, transformar formato\n- Correção pequena e mecânica, com resultado fácil de conferir\n- Tarefas repetidas em grande volume\n\nEvitar:\n- Funcionalidade que mexe em vários arquivos\n- Depuração sem causa conhecida\n- Arquitetura, refatoração grande e revisão final\n- Interface que precise ficar bonita\n- Explicação profunda de código sem conferência de um modelo mais forte\n\nEsforço:\nBaixo ou médio, em tarefa bem fechada. Se precisar de alto, passe para o Terra no baixo: rende mais por um custo parecido.",
+          "preco_api": {
+            "entrada": 0.1,
+            "saida": 0.5,
+            "cache_leitura": 0.01,
+            "cache_escrita": 0.125
+          }
         },
         {
           "id": "gpt-6.1-terra",
@@ -146,7 +177,13 @@
             "gpt-6.1-terra"
           ],
           "gasto": 2,
-          "diretiva": "Use quando a tarefa envolve olhar imagens ou telas, testar um aplicativo clicando, escrever um texto caprichado ou fazer uma correção pequena que dê para conferir. Gasta cerca de metade do Sol por quantidade de texto. Para programar algo maior ou investigar um erro, prefira o Sol, que resolve mais por custo parecido.\n\nBom para:\n- Ler capturas de tela, gráficos e imagens\n- Testar app ou site clicando na tela\n- Texto claro e bem escrito, proposta, adaptação de conteúdo\n- Correção pequena ou média com teste para conferir\n\nEvitar:\n- Refatoração grande e depuração difícil\n- Arquitetura\n- Desenhar interface do zero\n- Esforço max ou xhigh: o Sol medium rende igual ou mais por preço parecido ou menor\n\nEsforço:\nAceita low, medium, high, xhigh, max, ultra. Padrão do CLI: low. Use low para correção delimitada, medium para o resto, high para testar app. Não passe de high: troque para o Sol."
+          "diretiva": "Use quando a tarefa envolve olhar imagens ou telas, testar um aplicativo clicando, escrever um texto caprichado ou fazer uma correção pequena que dê para conferir. Gasta cerca de metade do Sol por quantidade de texto. Para programar algo maior ou investigar um erro, prefira o Sol, que resolve mais por custo parecido.\n\nBom para:\n- Ler capturas de tela, gráficos e imagens\n- Testar app ou site clicando na tela\n- Texto claro e bem escrito, proposta, adaptação de conteúdo\n- Correção pequena ou média com teste para conferir\n\nEvitar:\n- Refatoração grande e depuração difícil\n- Arquitetura\n- Desenhar interface do zero\n- Esforço max ou xhigh: o Sol medium rende igual ou mais por preço parecido ou menor\n\nEsforço:\nAceita low, medium, high, xhigh, max, ultra. Padrão do CLI: low. Use low para correção delimitada, medium para o resto, high para testar app. Não passe de high: troque para o Sol.",
+          "preco_api": {
+            "entrada": 1,
+            "saida": 5,
+            "cache_leitura": 0.05,
+            "cache_escrita": 1.25
+          }
         },
         {
           "id": "gpt-6.2-sol",
@@ -155,7 +192,13 @@
             "gpt-6.2-sol"
           ],
           "gasto": 3,
-          "diretiva": "É a escolha normal para programar: criar funcionalidades, corrigir erros, revisar código, refatorar e pesquisar. Use esforço médio no dia a dia e alto quando a tarefa tiver muitas partes. Não gaste com textos curtos ou buscas simples, que o Luna faz; e passe para o Astra se ele travar ou se o visual da tela for o mais importante.\n\nBom para:\n- Funcionalidade média\n- Correção de erro em projeto existente\n- Revisão de código\n- Refatoração e migração com testes (high)\n- Pesquisa e comparação de fontes (medium ou high)\n- Plano de implementação e arquitetura comum\n- Ajuste em interface que já existe\n\nEvitar:\n- Texto curto e busca simples (Luna resolve)\n- Interface nova que precise de acabamento visual alto\n- Erro que cruza vários serviços ou que já resistiu a uma tentativa\n- Esforço max: no índice de código rendeu menos que xhigh e custou mais\n\nEsforço:\nAceita low, medium, high, xhigh, max, ultra. Padrão do CLI: low. Use medium como padrão do orquestrador; low para correção delimitada; high ou xhigh para refatoração, revisão cuidadosa e depuração. Evite max; ultra cria subagentes e gasta mais."
+          "diretiva": "É a escolha normal para programar: criar funcionalidades, corrigir erros, revisar código, refatorar e pesquisar. Use esforço médio no dia a dia e alto quando a tarefa tiver muitas partes. Não gaste com textos curtos ou buscas simples, que o Luna faz; e passe para o Astra se ele travar ou se o visual da tela for o mais importante.\n\nBom para:\n- Funcionalidade média\n- Correção de erro em projeto existente\n- Revisão de código\n- Refatoração e migração com testes (high)\n- Pesquisa e comparação de fontes (medium ou high)\n- Plano de implementação e arquitetura comum\n- Ajuste em interface que já existe\n\nEvitar:\n- Texto curto e busca simples (Luna resolve)\n- Interface nova que precise de acabamento visual alto\n- Erro que cruza vários serviços ou que já resistiu a uma tentativa\n- Esforço max: no índice de código rendeu menos que xhigh e custou mais\n\nEsforço:\nAceita low, medium, high, xhigh, max, ultra. Padrão do CLI: low. Use medium como padrão do orquestrador; low para correção delimitada; high ou xhigh para refatoração, revisão cuidadosa e depuração. Evite max; ultra cria subagentes e gasta mais.",
+          "preco_api": {
+            "entrada": 2,
+            "saida": 10,
+            "cache_leitura": 0.1,
+            "cache_escrita": 2.5
+          }
         },
         {
           "id": "gpt-6.3-astra",
@@ -164,7 +207,13 @@
             "gpt-6.3-astra"
           ],
           "gasto": 4,
-          "diretiva": "Reserve para o que é difícil ou caro de errar: telas novas que precisam ficar bonitas, erros que ninguém achou, arquitetura e mudanças grandes. Comece no esforço médio e suba para alto só se precisar. Não use em tarefas do dia a dia que o Sol resolve, e diga claramente o que ele não pode mexer.\n\nBom para:\n- Interface nova com acabamento visual\n- Depuração difícil, que cruza vários serviços\n- Arquitetura e decisões caras de desfazer\n- Refatoração ou migração grande de alto risco\n- Revisão final de mudança arriscada\n- Pesquisa com fontes em conflito\n\nEvitar:\n- Texto curto, busca e correção pequena\n- Esforço low para programar: o Sol medium rende mais por custo parecido\n- Deixar solto em ação irreversível sem limite escrito\n- Max e ultra por rotina\n\nEsforço:\nAceita low, medium, high, xhigh, max, ultra. Padrão do CLI: low. Para o orquestrador: medium como padrão, high para os casos difíceis. xhigh e max quase não subiram o índice de código e custam bem mais."
+          "diretiva": "Reserve para o que é difícil ou caro de errar: telas novas que precisam ficar bonitas, erros que ninguém achou, arquitetura e mudanças grandes. Comece no esforço médio e suba para alto só se precisar. Não use em tarefas do dia a dia que o Sol resolve, e diga claramente o que ele não pode mexer.\n\nBom para:\n- Interface nova com acabamento visual\n- Depuração difícil, que cruza vários serviços\n- Arquitetura e decisões caras de desfazer\n- Refatoração ou migração grande de alto risco\n- Revisão final de mudança arriscada\n- Pesquisa com fontes em conflito\n\nEvitar:\n- Texto curto, busca e correção pequena\n- Esforço low para programar: o Sol medium rende mais por custo parecido\n- Deixar solto em ação irreversível sem limite escrito\n- Max e ultra por rotina\n\nEsforço:\nAceita low, medium, high, xhigh, max, ultra. Padrão do CLI: low. Para o orquestrador: medium como padrão, high para os casos difíceis. xhigh e max quase não subiram o índice de código e custam bem mais.",
+          "preco_api": {
+            "entrada": 8,
+            "saida": 40,
+            "cache_leitura": 0.4,
+            "cache_escrita": 10
+          }
         }
       ]
     },
@@ -198,7 +247,13 @@
             "gemini-4-hydrogen"
           ],
           "gasto": 2,
-          "diretiva": "Primeira escolha para o dia a dia: textos curtos, procurar e ler código, correções pequenas e bem explicadas. É o Gemini 4 mais barato e mais rápido; use esforço baixo para texto e busca e médio para correções. Não use para arquitetura, erro difícil ou refatoração grande: nesses casos, ou se ele falhar uma vez, passe para o Neon.\n\nBom para:\n- Texto curto, resumo, título, mensagem de commit (low)\n- Busca e leitura de código, perguntas sobre o repositório (low ou medium)\n- Correção pequena e localizada (medium)\n- Ajuste de interface já definida (high)\n- Rodar testes, atualizar dependências, tarefas repetitivas\n- Pesquisa simples e leitura de muitos documentos (high)\n\nEvitar:\n- Arquitetura e decisões difíceis de desfazer\n- Depuração difícil sem pista\n- Refatoração grande em muitos arquivos\n- Revisão final de código crítico\n- Nível xhigh por hábito: o Neon medium parece render o mesmo em metade do tempo\n\nEsforço:\nBaixo para texto e busca simples, médio para leitura de código e correção pequena. Se precisar de alto, passe para o Neon no médio: custa quase o mesmo, acerta mais e é mais rápido."
+          "diretiva": "Primeira escolha para o dia a dia: textos curtos, procurar e ler código, correções pequenas e bem explicadas. É o Gemini 4 mais barato e mais rápido; use esforço baixo para texto e busca e médio para correções. Não use para arquitetura, erro difícil ou refatoração grande: nesses casos, ou se ele falhar uma vez, passe para o Neon.\n\nBom para:\n- Texto curto, resumo, título, mensagem de commit (low)\n- Busca e leitura de código, perguntas sobre o repositório (low ou medium)\n- Correção pequena e localizada (medium)\n- Ajuste de interface já definida (high)\n- Rodar testes, atualizar dependências, tarefas repetitivas\n- Pesquisa simples e leitura de muitos documentos (high)\n\nEvitar:\n- Arquitetura e decisões difíceis de desfazer\n- Depuração difícil sem pista\n- Refatoração grande em muitos arquivos\n- Revisão final de código crítico\n- Nível xhigh por hábito: o Neon medium parece render o mesmo em metade do tempo\n\nEsforço:\nBaixo para texto e busca simples, médio para leitura de código e correção pequena. Se precisar de alto, passe para o Neon no médio: custa quase o mesmo, acerta mais e é mais rápido.",
+          "preco_api": {
+            "entrada": 1.5,
+            "saida": 7.5,
+            "cache_leitura": 0.075,
+            "cache_escrita": 1.5
+          }
         },
         {
           "id": "gemini-4-neon",
@@ -207,7 +262,13 @@
             "gemini-4-neon"
           ],
           "gasto": 3,
-          "diretiva": "Use quando a tarefa pedir raciocínio de verdade: funcionalidade em vários arquivos, interface nova, refatoração grande, erro difícil, arquitetura, revisão ou pesquisa profunda. Comece no esforço médio para funcionalidades e no alto para o resto; deixe o extra alto para quando o alto falhar. Não use para texto curto, busca ou correção simples, que o Hydrogen faz mais barato.\n\nBom para:\n- Funcionalidade média ou grande em vários arquivos (medium)\n- Interface nova (high)\n- Refatoração grande (high)\n- Depuração difícil (high, depois xhigh)\n- Arquitetura e planejamento (high ou xhigh)\n- Revisão de código e segurança (high)\n- Pesquisa aprofundada (high)\n\nEvitar:\n- Texto curto, busca e correção trivial: o Hydrogen resolve por metade do preço por token\n- Nível low como economia: custo perto do Hydrogen medium, com ganho pequeno\n- Xhigh em tarefa simples: mais lento, gasta mais e pode pensar demais\n- Confiar em fatos sem conferir a fonte\n\nEsforço:\nAceita low, medium, high e xhigh (chamado Extra no app). Use medium para funcionalidade média, high para trabalho difícil e xhigh só se high falhar. Passe o nível sempre explícito: blog, fórum e API dizem que o padrão é high, mas a página de modelos do Antigravity indica medium."
+          "diretiva": "Use quando a tarefa pedir raciocínio de verdade: funcionalidade em vários arquivos, interface nova, refatoração grande, erro difícil, arquitetura, revisão ou pesquisa profunda. Comece no esforço médio para funcionalidades e no alto para o resto; deixe o extra alto para quando o alto falhar. Não use para texto curto, busca ou correção simples, que o Hydrogen faz mais barato.\n\nBom para:\n- Funcionalidade média ou grande em vários arquivos (medium)\n- Interface nova (high)\n- Refatoração grande (high)\n- Depuração difícil (high, depois xhigh)\n- Arquitetura e planejamento (high ou xhigh)\n- Revisão de código e segurança (high)\n- Pesquisa aprofundada (high)\n\nEvitar:\n- Texto curto, busca e correção trivial: o Hydrogen resolve por metade do preço por token\n- Nível low como economia: custo perto do Hydrogen medium, com ganho pequeno\n- Xhigh em tarefa simples: mais lento, gasta mais e pode pensar demais\n- Confiar em fatos sem conferir a fonte\n\nEsforço:\nAceita low, medium, high e xhigh (chamado Extra no app). Use medium para funcionalidade média, high para trabalho difícil e xhigh só se high falhar. Passe o nível sempre explícito: blog, fórum e API dizem que o padrão é high, mas a página de modelos do Antigravity indica medium.",
+          "preco_api": {
+            "entrada": 3,
+            "saida": 15,
+            "cache_leitura": 0.15,
+            "cache_escrita": 3
+          }
         },
         {
           "id": "gemini-4-carbon",
@@ -216,7 +277,13 @@
             "gemini-4-carbon"
           ],
           "gasto": 4,
-          "diretiva": "Reserva para os casos mais difíceis: use só quando o Neon no esforço alto já falhou, ou para uma segunda opinião em arquitetura, revisão crítica ou pesquisa longa. É o mais caro e o mais lento dos Gemini e parece gastar a cota bem mais rápido. Não use para tarefas comuns nem quando a cota do Gemini estiver baixa.\n\nBom para:\n- Segunda opinião quando o Neon em high ou xhigh falhou\n- Arquitetura ou pesquisa longa em que errar custa muito\n- Verificação profunda de um plano ou de uma revisão crítica\n\nEvitar:\n- Qualquer tarefa do dia a dia\n- Tarefa com pressa: é o mais lento dos três\n- Cota Gemini baixa\n- Ser a primeira escolha para código: o Neon empata ou passa na frente por menos\n\nEsforço:\nAceita low, medium (padrão na API) e high; não tem xhigh. Use high, porque só compensa nos casos mais difíceis. Evite low: índice 54 em 18,7 min, contra 55 em 6,3 min do Neon medium."
+          "diretiva": "Reserva para os casos mais difíceis: use só quando o Neon no esforço alto já falhou, ou para uma segunda opinião em arquitetura, revisão crítica ou pesquisa longa. É o mais caro e o mais lento dos Gemini e parece gastar a cota bem mais rápido. Não use para tarefas comuns nem quando a cota do Gemini estiver baixa.\n\nBom para:\n- Segunda opinião quando o Neon em high ou xhigh falhou\n- Arquitetura ou pesquisa longa em que errar custa muito\n- Verificação profunda de um plano ou de uma revisão crítica\n\nEvitar:\n- Qualquer tarefa do dia a dia\n- Tarefa com pressa: é o mais lento dos três\n- Cota Gemini baixa\n- Ser a primeira escolha para código: o Neon empata ou passa na frente por menos\n\nEsforço:\nAceita low, medium (padrão na API) e high; não tem xhigh. Use high, porque só compensa nos casos mais difíceis. Evite low: índice 54 em 18,7 min, contra 55 em 6,3 min do Neon medium.",
+          "preco_api": {
+            "entrada": 4,
+            "saida": 20,
+            "cache_leitura": 0.2,
+            "cache_escrita": 4
+          }
         }
       ]
     }

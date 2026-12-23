@@ -1,11 +1,11 @@
 import { createPortal } from "react-dom";
 import { configuracao, notificar } from "../notificacoes";
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { CircleCheck, Download, Sparkles, X } from "lucide-react";
 import { abrirNoNavegador, api, Preferencias } from "../api";
 import { avisar, falhou, guardar, ler } from "../ui";
 import { procurarModelosNovos } from "../ditado";
-import { criarAtualizador, ehPrerelease, rotuloProgresso, type AtualizacaoTauri, type EstadoAtualizacao, type EventoDownload } from "../atualizador";
+import { criarAtualizador, ehPrerelease, INTERVALO_REVERIFICACAO_MS, rotuloProgresso, type AtualizacaoTauri, type EstadoAtualizacao, type EventoDownload } from "../atualizador";
 
 // Atualização: o app pergunta ao atualizador do Tauri se tem versão nova para esta plataforma. Só instala se o Paulo mandar.
 // Fora do app (navegador de teste) não há atualizador: não faz nada.
@@ -78,9 +78,10 @@ export function useEstadoAtualizacao(): EstadoAtualizacao {
   return useSyncExternalStore(atualizador.assinar, atualizador.estado, atualizador.estado);
 }
 
-/** Ao abrir as Configurações → Atualizações: procura se ninguém procurou ainda (a mesma promessa do cartão). */
-export function verificarAtualizacaoSeNecessario() {
-  atualizador.verificarSeNecessario().catch(() => { /* o erro fica em `estado.erro` */ });
+/** Ao abrir as Configurações → Atualizações: procura se nunca procurou ou se a última passou de 1 min e não há oferta
+ *  (a mesma promessa do cartão); `forcar` procura de qualquer jeito. */
+export function verificarAtualizacaoSeNecessario(opcoes?: { ttlMs?: number; forcar?: boolean }) {
+  atualizador.verificarSeNecessario(opcoes).catch(() => { /* o erro fica em `estado.erro` */ });
 }
 
 /** Botão «Atualizar para vX.Y.Z» das Configurações: instala direto o que o atualizador achou; se ainda não procurou,
@@ -95,13 +96,26 @@ export async function atualizarAgora() {
 
 export function AvisoAtualizacao({ prefs }: { prefs: Preferencias | null }) {
   const { versao, prerelease, progresso, indeterminado } = useEstadoAtualizacao();
-  const [fechado, setFechado] = useState(false);
+  // a versão que o Paulo dispensou no cartão ("Agora não", X ou botão direito): a reverificação não a reabre, só uma versão
+  // diferente (ou um pedido manual) faz o cartão voltar
+  const [dispensada, setDispensada] = useState<string | null>(null);
+  // o Paulo pediu a checagem (botão nas Configurações): o cartão abre mesmo com os avisos automáticos desligados ou silenciados
+  const [aberturaManual, setAberturaManual] = useState(false);
   // a versão de antes da atualização: ao reabrir numa versão diferente, avisa que deu certo
   const [atualizado, setAtualizado] = useState<string | null>(() => {
     const antes = ler<string | null>("atualizacao.antes", null);
     guardar("atualizacao.antes", null);
     return antes && antes !== __VERSAO__ ? antes : null;
   });
+
+  // a última versão que foi para o sininho: a reverificação a cada 2 h não repete o mesmo aviso
+  const ultimaNotificada = useRef<string | null>(null);
+  useEffect(() => {
+    if (!versao || ultimaNotificada.current === versao) return;
+    ultimaNotificada.current = versao;
+    notificar({ msg: `Tem versão nova do atelier: ${versao}${ehPrerelease(versao) ? " (RC)" : ""}. Para instalar: Configurações → Atualizações.`, nivel: "info", assunto: "atualizacao" }, true);
+  }, [versao]);
+  const dispensar = () => { setDispensada(versao); setAberturaManual(false); };
 
   const verificar = useCallback(async (manual: boolean) => {
     // a lista de modelos de ditado também mora no GitHub: modelo novo vira aviso
@@ -110,9 +124,8 @@ export function AvisoAtualizacao({ prefs }: { prefs: Preferencias | null }) {
     try {
       const versaoAchada = await atualizador.verificar();
       // vai para o sininho; o cartão só aparece se as notificações de atualização estão ligadas
-      const c = configuracao();
-      if (versaoAchada) notificar({ msg: `Tem versão nova do atelier: ${versaoAchada}${ehPrerelease(versaoAchada) ? " (RC)" : ""}. Para instalar: Configurações → Atualizações.`, nivel: "info", assunto: "atualizacao" }, true);
-      setFechado(!!versaoAchada && !manual && (c.soGuardar || !c.assuntos.atualizacao));
+      // (o sininho é alimentado pelo efeito que observa `versao`, que também cobre o que as Configurações ou a troca de canal acharem)
+      if (versaoAchada && manual) { setDispensada(null); setAberturaManual(true); }
       if (!versaoAchada && manual) avisar("Você já está na versão mais nova.");
     } catch (e) {
       if (manual) falhou(e);
@@ -122,6 +135,12 @@ export function AvisoAtualizacao({ prefs }: { prefs: Preferencias | null }) {
   // ao abrir (se ligado nas Configurações) e quando o Paulo pede
   useEffect(() => {
     if (prefs?.atualizacao?.avisar) verificar(false);
+  }, [prefs?.atualizacao?.avisar, verificar]);
+  // com o atelier aberto o dia todo: reconfere de tempos em tempos (o sininho só avisa de novo se a versão mudar)
+  useEffect(() => {
+    if (!prefs?.atualizacao?.avisar) return;
+    const t = window.setInterval(() => { if (!atualizador.instalando()) void verificar(false); }, INTERVALO_REVERIFICACAO_MS);
+    return () => window.clearInterval(t);
   }, [prefs?.atualizacao?.avisar, verificar]);
   useEffect(() => {
     const f = () => verificar(true);
@@ -154,15 +173,19 @@ export function AvisoAtualizacao({ prefs }: { prefs: Preferencias | null }) {
       pilha,
     );
   }
-  if (!versao || fechado) return null;
+  // o cartão flutuante só abre sozinho com os avisos automáticos ligados e não silenciados; achado pelas Configurações ou pela
+  // troca de canal, a versão fica nelas (e no sininho) sem o cartão pular na tela
+  const c = configuracao();
+  const avisosLigados = !!prefs?.atualizacao?.avisar && !c.soGuardar && !!c.assuntos.atualizacao;
+  if (!versao || dispensada === versao || !(aberturaManual || avisosLigados)) return null;
   const baixando = progresso !== null;
   if (!pilha) return null;
   return createPortal(
-    <div className="cartao-aviso" role="dialog" aria-label="Versão nova" onContextMenu={(e) => { e.preventDefault(); if (!baixando) setFechado(true); }}>
+    <div className="cartao-aviso" role="dialog" aria-label="Versão nova" onContextMenu={(e) => { e.preventDefault(); if (!baixando) dispensar(); }}>
       <div className="ca-cabeca">
         <Sparkles size={16} className="ca-icone" />
         <span className="ca-titulo">Tem versão nova do atelier: {versao}{prerelease && <span className="tag cor-yellow ca-selo-rc" title="Pré-lançamento (Release Candidate)">RC</span>}</span>
-        {!baixando && <button className="btn-icone" title="Fechar" onClick={() => setFechado(true)}><X size={14} /></button>}
+        {!baixando && <button className="btn-icone" title="Fechar" onClick={dispensar}><X size={14} /></button>}
       </div>
       <div className="ca-texto">
         {!baixando
@@ -174,7 +197,7 @@ export function AvisoAtualizacao({ prefs }: { prefs: Preferencias | null }) {
       {baixando && <div className={`ca-barra${indeterminado ? " indeterminada" : ""}`}><span style={{ width: indeterminado ? undefined : `${progresso}%` }} /></div>}
       {!baixando && (
         <div className="ca-acoes">
-          <button className="btn" onClick={() => setFechado(true)}>Agora não</button>
+          <button className="btn" onClick={dispensar}>Agora não</button>
           <button className="btn primario" onClick={instalar}><Download size={14} /> Instalar</button>
         </div>
       )}

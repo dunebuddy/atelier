@@ -1,6 +1,6 @@
 import { lazy, memo, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { Braces, Mail, MailOpen, Pencil, ExternalLink, Globe, MessageSquare, MessagesSquare, Monitor, Undo2,
+import { Braces, MessageSquareDot, Pencil, ExternalLink, Globe, MessageSquare, MessagesSquare, Monitor, Undo2,
 } from "lucide-react";
 import { destacarEmJanela, devolverAba, ROTA_SOLTA } from "./JanelaSolta";
 import { PortalTela } from "./PortalTela";
@@ -721,7 +721,7 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, bancada }: { estado:
                   const nao = ehNaoLida(sessao);
                   return (
                     <button className="menu-item" onClick={() => { setMenu(null); nao ? desmarcarNaoLida(sessao) : marcarNaoLida(sessao); }}>
-                      {nao ? <MailOpen size={14} /> : <Mail size={14} />} {nao ? "Marcar como lida" : "Marcar como não lida"}
+                      {nao ? <MessageSquare size={14} /> : <MessageSquareDot size={14} />} {nao ? "Marcar como lida" : "Marcar como não lida"}
                     </button>
                   );
                 })()}

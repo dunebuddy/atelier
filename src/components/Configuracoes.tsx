@@ -14,7 +14,7 @@ import { SecaoAtalhos } from "./ConfigAtalhos";
 import { SecaoRede } from "./ConfigRede";
 import { SecaoDitado } from "./Ditado";
 import { SecaoConversa } from "./conversa/Config";
-import { SecaoOrquestrador } from "./conversa/Orquestrador";
+import { ALVO_QUALIDADE, SecaoOrquestrador, type PedidoOrquestrador } from "./conversa/Orquestrador";
 import { BlocoConfig, CabecaSecao, SeloEscopo } from "./config/Estrutura";
 import {
   GRUPOS_CONFIG, META_SECAO, resolverInicial,
@@ -52,6 +52,7 @@ const ICONES: Record<IconeSecao, React.ReactNode> = {
 
 export function Configuracoes({
   inicial = "aparencia",
+  modeloInicial,
   tema,
   temas,
   recarregarTemas,
@@ -70,6 +71,8 @@ export function Configuracoes({
   setRecuperacaoPendente,
 }: {
   inicial?: SecaoConfig;
+  /** abre Configurações → Orquestrador direto na página deste modelo (o "Abrir cartela" do Desempenho) */
+  modeloInicial?: { provedor: string; modelo: string; vez: number } | null;
   /** o workspace aberto (para as configurações dele) */
   workspace: Workspace | null;
   prefs: Preferencias | null;
@@ -98,6 +101,13 @@ export function Configuracoes({
       ? { secao: destinoInicial.secao, alvo: destinoInicial.alvo, vez: Date.now() }
       : null,
   );
+  // o que Configurações → Orquestrador deve abrir ao aparecer: a aba Qualidade (vinda da busca) ou a página de um modelo
+  const [pedidoOrq, setPedidoOrq] = useState<PedidoOrquestrador | null>(() =>
+    destinoInicial.secao === "orquestrador" && destinoInicial.alvo === ALVO_QUALIDADE ? { aba: "qualidade", vez: Date.now() } : null,
+  );
+  useEffect(() => {
+    if (modeloInicial) setPedidoOrq({ modelo: { provedor: modeloInicial.provedor, modelo: modeloInicial.modelo }, vez: modeloInicial.vez });
+  }, [modeloInicial]);
   const [caminhoLocal, setCaminhoLocal] = useState<string | null>(configCaminho ?? null);
   const [recarregando, setRecarregando] = useState(false);
   const [erroToml, setErroToml] = useState<string | null>(null);
@@ -143,6 +153,7 @@ export function Configuracoes({
     }
     setBusca("");
     setSecao(destinoInicial.secao);
+    if (destinoInicial.secao === "orquestrador" && destinoInicial.alvo === ALVO_QUALIDADE) setPedidoOrq({ aba: "qualidade", vez: Date.now() });
     if (destinoInicial.abaAgentes) setAbaAgentes(destinoInicial.abaAgentes);
     if (destinoInicial.alvo) {
       setDestaque({ secao: destinoInicial.secao, alvo: destinoInicial.alvo, vez: Date.now() });
@@ -204,6 +215,7 @@ export function Configuracoes({
     setBusca("");
     setSecao(id);
     if (opts?.aba) setAbaAgentes(opts.aba);
+    if (id === "orquestrador" && opts?.alvo === ALVO_QUALIDADE) setPedidoOrq({ aba: "qualidade", vez: Date.now() });
     if (opts?.alvo) {
       setDestaque({ secao: id, alvo: opts.alvo, vez: Date.now() });
     } else {
@@ -521,7 +533,7 @@ export function Configuracoes({
                 )}
 
                 {secao === "orquestrador" && prefs && (
-                  <SecaoOrquestrador prefs={prefs} mudar={mudarPrefs} />
+                  <SecaoOrquestrador prefs={prefs} mudar={mudarPrefs} pedido={pedidoOrq} aoAtenderPedido={() => setPedidoOrq(null)} />
                 )}
 
                 {secao === "agentes" && (

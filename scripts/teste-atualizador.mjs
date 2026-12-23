@@ -2,7 +2,7 @@
 // uma instalação em andamento não é apagada por outra checagem (issues #155) e a troca de canal Estável/RC (issue #152).
 // Roda direto com Node/Bun (transpila via bun ou node --experimental-strip-types).
 import assert from "node:assert/strict";
-import { criarAtualizador, rotuloProgresso, ehPrerelease, CANAL_PADRAO } from "../src/atualizador.ts";
+import { criarAtualizador, rotuloProgresso, ehPrerelease, CANAL_PADRAO, TTL_VERIFICACAO_MS, INTERVALO_REVERIFICACAO_MS, versaoEhMaisNova, releaseElegivelMaisNova } from "../src/atualizador.ts";
 
 let passou = 0;
 async function teste(nome, fn) {
@@ -360,6 +360,88 @@ await teste("sem o campo prerelease, o selo vem da própria versão", async () =
   const { a } = montar(async () => atualizacaoFalsa("0.9.2-rc.3"));
   await a.verificar();
   assert.equal(a.estado().prerelease, true);
+});
+
+await teste("verificarSeNecessario: não re-checa dentro do TTL, re-checa depois dele e acha a versão nova", async () => {
+  assert.equal(TTL_VERIFICACAO_MS, 60_000);
+  assert.equal(INTERVALO_REVERIFICACAO_MS, 2 * 60 * 60 * 1000);
+  let t = 1_000_000;
+  let nova = null;
+  let chamadas = 0;
+  const { a } = montar(async () => { chamadas++; return nova; }, { agora: () => t });
+  assert.equal(await a.verificarSeNecessario(), null);
+  assert.equal(chamadas, 1, "nunca procurou: procura");
+  nova = atualizacaoFalsa("0.9.1");
+  t += 10_000;
+  assert.equal(await a.verificarSeNecessario(), null);
+  assert.equal(chamadas, 1, "10 s depois: dentro do TTL, não procura");
+  t += 51_000;
+  assert.equal(await a.verificarSeNecessario(), "0.9.1");
+  assert.equal(chamadas, 2, "61 s depois: procura e acha");
+  assert.equal(a.estado().versao, "0.9.1");
+});
+
+await teste("verificarSeNecessario: com oferta confirmada não re-checa, salvo forcar", async () => {
+  let t = 0;
+  let chamadas = 0;
+  const { a } = montar(async () => { chamadas++; return atualizacaoFalsa("0.9.1"); }, { agora: () => t });
+  await a.verificar();
+  t += 10 * 60_000;
+  assert.equal(await a.verificarSeNecessario(), "0.9.1");
+  assert.equal(chamadas, 1);
+  await a.verificarSeNecessario({ forcar: true });
+  assert.equal(chamadas, 2);
+});
+
+await teste("verificarSeNecessario: forcar e ttlMs customizado", async () => {
+  let t = 5_000;
+  let chamadas = 0;
+  const { a } = montar(async () => { chamadas++; return null; }, { agora: () => t });
+  await a.verificar();
+  t += 1_000;
+  await a.verificarSeNecessario({ forcar: true });
+  assert.equal(chamadas, 2);
+  t += 1_000;
+  await a.verificarSeNecessario({ ttlMs: 5_000 });
+  assert.equal(chamadas, 2);
+  await a.verificarSeNecessario({ ttlMs: 1_000 });
+  assert.equal(chamadas, 3);
+});
+
+await teste("verificarSeNecessario: instalando nunca procura", async () => {
+  const u = atualizacaoFalsa("0.9.1");
+  let chamadas = 0;
+  const { a } = montar(async () => { chamadas++; return u; });
+  await a.verificar();
+  const inst = a.instalar();
+  assert.equal(await a.verificarSeNecessario({ forcar: true }), "0.9.1");
+  assert.equal(chamadas, 1);
+  u.terminar();
+  await inst;
+});
+
+await teste("versaoEhMaisNova: semver com pré-lançamentos", async () => {
+  assert.equal(versaoEhMaisNova("0.9.1", "0.9.0"), true);
+  assert.equal(versaoEhMaisNova("v0.9.2", "0.9.2-rc.2"), true);
+  assert.equal(versaoEhMaisNova("0.9.2-rc.2", "0.9.2-rc.1"), true);
+  assert.equal(versaoEhMaisNova("0.9.2-rc.1", "0.9.1"), true);
+  assert.equal(versaoEhMaisNova("0.9.2-rc.10", "0.9.2-rc.9"), true);
+  assert.equal(versaoEhMaisNova("0.9.2-rc.1", "0.9.2"), false);
+  assert.equal(versaoEhMaisNova("0.7.4", "0.7.5"), false);
+  assert.equal(versaoEhMaisNova("0.7.5", "0.7.5"), false);
+  assert.equal(versaoEhMaisNova("lixo", "0.7.5"), false);
+});
+
+await teste("releaseElegivelMaisNova: canal release ignora RC; canal rc aceita RC e final; nunca versão menor ou igual", async () => {
+  assert.equal(releaseElegivelMaisNova({ tag_name: "v0.9.1" }, "0.9.0", "release"), true);
+  assert.equal(releaseElegivelMaisNova({ tag_name: "v0.9.2-rc.1", prerelease: true }, "0.9.1", "release"), false);
+  assert.equal(releaseElegivelMaisNova({ tag_name: "v0.9.2-rc.1" }, "0.9.1", "release"), false, "só pela tag também");
+  assert.equal(releaseElegivelMaisNova({ tag_name: "v0.9.2-rc.1", prerelease: true }, "0.9.1", "rc"), true);
+  assert.equal(releaseElegivelMaisNova({ tag_name: "v0.9.2" }, "0.9.2-rc.2", "rc"), true);
+  assert.equal(releaseElegivelMaisNova({ tag_name: "v0.9.2" }, "0.9.2-rc.2", "release"), true);
+  assert.equal(releaseElegivelMaisNova({ tag_name: "v0.9.2-rc.1", prerelease: true }, "0.9.2-rc.2", "rc"), false);
+  assert.equal(releaseElegivelMaisNova({ tag_name: "v0.7.4" }, "0.7.5", "release"), false);
+  assert.equal(releaseElegivelMaisNova({ tag_name: "v0.7.5" }, "0.7.5", "rc"), false);
 });
 
 console.log(`${passou} testes passaram`);

@@ -103,6 +103,8 @@ export default function App() {
   useTrocaDeBancada(palco, ws);
   const [workspaces, setWorkspaces] = useState<Workspaces | null>(null);
   const [config, setConfig] = useState<null | SecaoConfig>(null);
+  const [configModelo, setConfigModelo] = useState<{ provedor: string; modelo: string; vez: number } | null>(null);
+  useEffect(() => { if (config === null) setConfigModelo(null); }, [config]);
   // Chave de Recuperação do Warp (somente RAM — nunca localStorage/sessionStorage)
   const [recuperacaoPendente, setRecuperacaoPendente] = useState<ResultadoCriarRede | null>(null);
   // Previne recarregar/fechar a janela perdendo a Chave de Recuperação antes de o usuário confirmar
@@ -977,7 +979,14 @@ export default function App() {
   };
   // outras telas pedem as Configurações numa seção (ex.: o Comando sem agente → Integrações)
   useEffect(() => {
-    const f = (e: Event) => setConfig(((e as CustomEvent<string>).detail as SecaoConfig) || "aparencia");
+    // `detail`: a seção, ou `{ secao, modelo }` para abrir Configurações → Orquestrador direto na página de um modelo
+    const f = (e: Event) => {
+      const d = (e as CustomEvent<string | { secao?: string; modelo?: { provedor: string; modelo: string } }>).detail;
+      const secao = (typeof d === "string" ? d : d?.secao) as SecaoConfig | undefined;
+      const modelo = typeof d === "object" && d ? d.modelo : undefined;
+      setConfigModelo(modelo ? { ...modelo, vez: Date.now() } : null);
+      setConfig(secao || "aparencia");
+    };
     window.addEventListener("atelier:config", f);
     return () => window.removeEventListener("atelier:config", f);
   }, []);
@@ -1329,6 +1338,7 @@ export default function App() {
         <Suspense fallback={null}>
           <Configuracoes
             inicial={config}
+            modeloInicial={configModelo}
             tema={tema}
             temas={temas}
             recarregarTemas={carregarTemas}

@@ -7,7 +7,7 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, patch, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -277,6 +277,79 @@ impl IntoResponse for Erro {
 
 type R = Result<Json<Value>, Erro>;
 
+fn rotas_medicao(caminho: std::path::PathBuf) -> Router<Banco> {
+    Router::new()
+        .route("/api/orquestrador/qualidade", get(qualidade_orquestracao))
+        .route("/api/orquestrador/medicoes/{id}", patch(avaliar_medicao))
+        .route("/api/orquestrador/tarefas/{tarefa_id}/avaliacao", patch(avaliar_tarefa_orquestrada))
+        .route("/api/orquestrador/sugestoes/dispensar", post(dispensar_sugestao))
+        .layer(Extension(caminho))
+}
+
+#[derive(serde::Deserialize)]
+struct PeriodoQualidade {
+    dias: Option<u32>,
+}
+
+async fn com_medicao(
+    caminho: std::path::PathBuf,
+    f: impl FnOnce(&mut Connection) -> db::Res<Value> + Send + 'static,
+) -> R {
+    tokio::task::spawn_blocking(move || f(&mut crate::conversa::medicao::abrir_em(&caminho)?))
+        .await.map_err(|e| Erro::Invalido(e.to_string()))?.map(Json)
+}
+
+async fn qualidade_orquestracao(
+    State(b): State<Banco>, Query(q): Query<PeriodoQualidade>, Extension(caminho): Extension<std::path::PathBuf>,
+) -> R {
+    let liberados = {
+        let cfg = b.cfg.read().unwrap_or_else(|e| e.into_inner());
+        crate::conversa::orquestra::modelos_para_qualidade(&cfg.preferencias.orquestrador)
+    };
+    com_medicao(caminho, move |conn| {
+        Ok(crate::conversa::medicao::qualidade(conn, q.dias.unwrap_or(30), &liberados)?)
+    }).await
+}
+
+async fn avaliar_medicao(
+    Path(id): Path<i64>, Extension(caminho): Extension<std::path::PathBuf>, Json(d): Json<Value>,
+) -> R {
+    salvar_avaliacao(caminho, id, None, d).await
+}
+
+async fn avaliar_tarefa_orquestrada(
+    State(b): State<Banco>, Path(id): Path<i64>, Extension(caminho): Extension<std::path::PathBuf>, Json(d): Json<Value>,
+) -> R {
+    let workspace = b.workspace_ativo().ok_or_else(|| Erro::Invalido("sem workspace ativo".into()))?;
+    salvar_avaliacao(caminho, id, Some(workspace.caminho), d).await
+}
+
+async fn salvar_avaliacao(caminho: std::path::PathBuf, id: i64, workspace: Option<String>, d: Value) -> R {
+    if !d.is_object() {
+        return Err(Erro::Invalido("informe os campos da avaliação em um objeto".into()));
+    }
+    com_medicao(caminho, move |conn| {
+        let registro = crate::conversa::medicao::avaliar_paulo(conn, id, workspace.as_deref(), &d)?
+            .ok_or_else(|| Erro::NaoEncontrado(format!("medição {id}")))?;
+        crate::conversa::orquestra::avisar_pai(&registro.caminho, registro.pai, None);
+        Ok(json!({"ok": true, "registro": registro}))
+    }).await
+}
+
+async fn dispensar_sugestao(
+    Extension(caminho): Extension<std::path::PathBuf>, Json(d): Json<Value>,
+) -> R {
+    let id = d["id"].as_str().filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| Erro::Invalido("informe id da sugestão".into()))?.to_owned();
+    let amostra = d["amostra"].as_u64().filter(|n| i64::try_from(*n).is_ok())
+        .ok_or_else(|| Erro::Invalido("informe uma amostra inteira não negativa".into()))?;
+    com_medicao(caminho, move |conn| {
+        crate::conversa::medicao::dispensar(conn, &id, amostra)?;
+        Ok(json!({"ok": true}))
+    }).await
+}
+
+
 /// Roda `f` na conexão da bancada deste pedido (a ativa, ou a da janela/agente que pediu).
 fn com<T>(b: &Banco, f: impl FnOnce(&Connection) -> db::Res<T>) -> db::Res<T> {
     let pedida = WORKSPACE_DO_PEDIDO.try_with(|x| x.clone()).ok().flatten();
@@ -400,6 +473,7 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/relatorios", post(salvar_relatorio))
         .route("/api/conversas", get(crate::conversa::listar).post(crate::conversa::criar))
         .route("/api/orquestrador/cotas", get(crate::conversa::orquestra::cotas))
+        .merge(rotas_medicao(crate::conversa::medicao::caminho()))
         .route("/api/conversas/{id}/tarefas/{tarefa}", get(crate::conversa::orquestra::mudancas).post(crate::conversa::orquestra::mexer))
         .route("/api/conversas/{id}/tarefas/{tarefa}/ferramentas", get(crate::conversa::orquestra::ferramentas))
         .route("/api/conversas/{id}/texto", get(crate::conversa::texto))
@@ -3244,6 +3318,100 @@ mod testes_rotas_v2 {
         tcp.read_to_string(&mut resposta).await.unwrap();
         let (cab, corpo) = resposta.split_once("\r\n\r\n").unwrap();
         (cab[9..12].parse().unwrap(), cab.to_lowercase(), serde_json::from_str(corpo).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn rotas_de_qualidade_e_avaliacao_da_orquestracao() {
+        let dir = std::env::temp_dir().join(format!("atelier-qualidade-{}", uuid::Uuid::new_v4()));
+        let caminho = dir.to_string_lossy().to_string();
+        let arquivo = dir.join("telemetria").join("orquestracao.db");
+        let medidas = crate::conversa::medicao::abrir_em(&arquivo).unwrap();
+        let journal: String = medidas.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap();
+        assert_eq!(journal, "wal");
+
+        let mut cfg = Config::default();
+        cfg.acrescentar("Oficina", &caminho).unwrap();
+        cfg.ativa = Some(caminho.clone());
+        let cfg = Arc::new(std::sync::RwLock::new(cfg));
+        let tela = tokio::sync::broadcast::channel(16).0;
+        let rede = Arc::new(crate::rede::gerente::RedeGerente::novo(
+            dir.clone(), Arc::new(crate::rede::chaveiro::ChaveiroMemoria::novo()), cfg.clone(), tokio::sync::broadcast::channel(16).0,
+        ));
+        let banco = Estado::com_rede_para_teste(Connection::open_in_memory().unwrap(), cfg.clone(), tela, rede);
+        let router = rotas_medicao(arquivo).with_state(banco);
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let servidor = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+        let rota = "/api/orquestrador/qualidade";
+        let (http, _, vazio) = pedir(addr, "GET", rota, "", Value::Null).await;
+        assert_eq!(http, 200, "{vazio}");
+        assert_eq!(vazio, json!({
+            "dias":30,"precos_atualizados_em":"2026-12-23",
+            "tipos":["correcao","funcionalidade","tela","teste","revisao","pesquisa","documento","edicao","outro"],
+            "resumo":{"total_tarefas":0,"avaliadas":0,"taxa_primeira_pct":null,"voltas_medias":null,
+                "custo_equiv_total_usd":null,"custo_efetivo_medio_usd":null,
+                "tarefas_com_custo":0,"tarefas_sem_tokens":0,"retornos_depois":0},
+            "matriz":[],"sugestoes":[],"retestes":[],"recentes":[],
+        }));
+        for (p, dia, t, tokens) in [("/outro", "2020-01-01T00:00:00Z".to_string(), 1, None),
+            (caminho.as_str(), chrono::Utc::now().to_rfc3339(), 1, Some(10)),
+            ("/outro", chrono::Utc::now().to_rfc3339(), 317, None)]
+        {
+            medidas.execute(
+                "INSERT INTO tarefas_medidas (workspace,workspace_caminho,conversa_pai,tarefa_id,titulo,tipo,
+                 modelo,provedor,estado,criada_em,tokens_entrada,aceita_primeira,aceita_orquestrador)
+                 VALUES ('Oficina',?1,7,?2,'A tarefa','teste','claude-sonnet-5-5','anthropic','pronta',?3,?4,1,1)",
+                rusqlite::params![p,t,dia,tokens],
+            ).unwrap();
+        }
+        let (http, _, painel) = pedir(addr, "GET", rota, "", Value::Null).await;
+        assert_eq!(http, 200, "{painel}");
+        assert_eq!(painel["resumo"]["total_tarefas"], 2);
+        assert_eq!(painel["matriz"][0]["tokens_entrada_medio"], 10.0);
+        assert_eq!(painel["matriz"][0]["tokens_saida_medio"], Value::Null);
+        assert_eq!(painel["matriz"][0]["tokens_cache_medio"], Value::Null);
+        let (http, _, todos) = pedir(addr, "GET", &format!("{rota}?dias=0"), "", Value::Null).await;
+        assert_eq!(http, 200, "{todos}");
+        assert_eq!(todos["resumo"]["total_tarefas"], 3);
+
+        let tarefa = "/api/orquestrador/tarefas/1/avaliacao";
+        let (http, _, patch) = pedir(addr, "PATCH", tarefa, "", json!({
+            "nota_paulo":2,"motivo_paulo":"Voltou no CI.","voltou_depois":true,"motivo_retorno":"Quebrou."
+        })).await;
+        assert_eq!(http, 200, "{patch}");
+        assert_eq!(patch["registro"]["id"], 2);
+        assert_eq!(patch["registro"]["aceita_primeira"],false);
+        assert_eq!(patch["registro"]["nota_paulo"],2);
+        let (http, _, atualizado) = pedir(addr, "GET", rota, "", Value::Null).await;
+        assert_eq!(http,200);
+        assert_eq!(atualizado["recentes"].as_array().unwrap().iter().find(|r|r["id"]==2).unwrap(), &patch["registro"]);
+        let (http, _, ausente) = pedir(addr, "PATCH", "/api/orquestrador/tarefas/3/avaliacao", "", json!({"nota_paulo":5})).await;
+        assert_eq!(http, 404, "{ausente}");
+        let nota: Option<i64> = medidas.query_row(
+            "SELECT nota_paulo FROM tarefas_medidas WHERE workspace_caminho = '/outro' AND tarefa_id = 317",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(nota, None);
+        cfg.write().unwrap().ativa = None;
+        assert_eq!(pedir(addr, "PATCH", tarefa, "", json!({"nota_paulo":5})).await.0, 400);
+        let id = "/api/orquestrador/medicoes/2";
+        let (http, _, limpo) = pedir(addr, "PATCH", id, "", json!({"nota_paulo":null,"motivo_paulo":null})).await;
+        assert_eq!(http, 200, "{limpo}");
+        assert_eq!(limpo["registro"]["nota_paulo"],Value::Null);
+        assert_eq!(limpo["registro"]["motivo_paulo"],Value::Null);
+        assert_eq!(limpo["registro"]["voltou_depois"],true);
+        assert_eq!(pedir(addr,"PATCH",id,"",json!({"nota_paulo":6})).await.0,400);
+        assert_eq!(pedir(addr,"PATCH","/api/orquestrador/medicoes/999","",json!({})).await.0,404);
+
+        let (http, _, resposta) = pedir(addr,"POST","/api/orquestrador/sugestoes/dispensar","",
+            json!({"id":"subir:claude-sonnet-5-5:teste","amostra":5})).await;
+        assert_eq!((http,resposta),(200,json!({"ok":true})));
+        assert_eq!(medidas.query_row("SELECT amostra_dispensada FROM sugestoes_dispensadas",[],|r|r.get::<_, i64>(0)).unwrap(),5);
+        servidor.abort();
+        let _ = servidor.await;
+        drop(medidas);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

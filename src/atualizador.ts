@@ -36,6 +36,58 @@ export function ehPrerelease(versao: string | null | undefined): boolean {
   return i > 0 && i < v.length - 1;
 }
 
+/** Quanto tempo uma checagem sem oferta vale ao abrir as Configurações → Atualizações (1 min). */
+export const TTL_VERIFICACAO_MS = 60_000;
+/** De quanto em quanto tempo o app confere sozinho, com o atelier aberto (2 h). */
+export const INTERVALO_REVERIFICACAO_MS = 2 * 60 * 60 * 1000;
+
+interface SemverLido { nucleo: number[]; pre: string[] }
+
+function lerSemver(versao: string): SemverLido | null {
+  const v = versao.trim().replace(/^v/i, "").split("+")[0];
+  const i = v.indexOf("-");
+  const nucleo = (i >= 0 ? v.slice(0, i) : v).split(".");
+  if (nucleo.length === 0 || nucleo.some((n) => !/^\d+$/.test(n))) return null;
+  return { nucleo: nucleo.map(Number), pre: i >= 0 ? v.slice(i + 1).split(".") : [] };
+}
+
+/** Compara duas versões semver: <0, 0 ou >0. Uma versão final vale mais que seus `-rc.N`; ilegível vira 0. */
+function compararVersoes(a: string, b: string): number {
+  const x = lerSemver(a);
+  const y = lerSemver(b);
+  if (!x || !y) return 0;
+  for (let k = 0; k < Math.max(x.nucleo.length, y.nucleo.length); k++) {
+    const d = (x.nucleo[k] ?? 0) - (y.nucleo[k] ?? 0);
+    if (d !== 0) return d;
+  }
+  if (x.pre.length === 0 || y.pre.length === 0) return y.pre.length - x.pre.length;
+  for (let k = 0; k < Math.max(x.pre.length, y.pre.length); k++) {
+    const p = x.pre[k];
+    const q = y.pre[k];
+    if (p === undefined) return -1;
+    if (q === undefined) return 1;
+    const pn = /^\d+$/.test(p);
+    const qn = /^\d+$/.test(q);
+    if (pn && qn) { if (Number(p) !== Number(q)) return Number(p) - Number(q); }
+    else if (pn !== qn) return pn ? -1 : 1;
+    else if (p !== q) return p < q ? -1 : 1;
+  }
+  return 0;
+}
+
+/** `true` se `candidata` é estritamente mais nova que `atual` (semver; `0.9.2 > 0.9.2-rc.2 > 0.9.2-rc.1 > 0.9.1`). */
+export function versaoEhMaisNova(candidata: string, atual: string): boolean {
+  return compararVersoes(candidata, atual) > 0;
+}
+
+/** O histórico do GitHub já mostra uma release mais nova que a instalada e elegível para o canal? (`release` ignora pré-lançamentos;
+ *  `rc` aceita finais e `-rc.N`.) Serve SÓ de gatilho para procurar de verdade no `check()`: nunca vira oferta. */
+export function releaseElegivelMaisNova(release: { tag_name: string; prerelease?: boolean }, atual: string, canal: string): boolean {
+  const pre = !!release.prerelease || ehPrerelease(release.tag_name);
+  if (pre && canal !== "rc") return false;
+  return versaoEhMaisNova(release.tag_name, atual);
+}
+
 /** O que o app usa de uma atualização achada (o comando `verificar_atualizacao` do Tauri, com o canal já embutido). */
 export interface AtualizacaoTauri {
   version: string;
@@ -227,10 +279,13 @@ export function criarAtualizador(deps: DepsAtualizador) {
     },
     verificar,
     trocarCanal,
-    /** Procura só se ninguém procurou ainda (ao abrir as Configurações → Atualizações). */
-    verificarSeNecessario(): Promise<string | null> {
-      if (estado.verificadoEm !== null || instalandoAgora) return Promise.resolve(estado.versao);
-      return verificar();
+    /** Procura se nunca procurou, se a última procura passou de `ttlMs` (60 s) ou se `forcar`; com oferta já achada (e sem `forcar`)
+     *  ou instalando, devolve o que há. */
+    verificarSeNecessario(opcoes?: { ttlMs?: number; forcar?: boolean }): Promise<string | null> {
+      if (instalandoAgora) return Promise.resolve(estado.versao);
+      if (estado.versao !== null && !opcoes?.forcar) return Promise.resolve(estado.versao);
+      if (estado.verificadoEm === null || opcoes?.forcar || agora() - estado.verificadoEm >= (opcoes?.ttlMs ?? TTL_VERIFICACAO_MS)) return verificar();
+      return Promise.resolve(estado.versao);
     },
     instalar,
     atualizarAgora,

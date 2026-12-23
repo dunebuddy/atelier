@@ -8,7 +8,7 @@ import {
   AlertTriangle, Hand, Archive, Columns2, ExternalLink, ArrowDown, ArrowDownToLine, ArrowRight, Folder, FolderOpen, Hash, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, Clock, Copy, Download, FileDiff, FileText, GitBranch,
   Globe, Hammer, History, Hourglass, Image as IconeImagem, KeyRound, Laptop, ListChecks, Loader2, Lock, Maximize2, MessageSquare, MessageSquarePlus, MessagesSquare, MonitorCog, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
   PanelRight, PanelRightDashed, Paperclip, AtSign, Slash, Package, Power, Puzzle, Plug, Pencil, Reply, RotateCw, Search, Send, ShieldCheck, Sparkles, Square, SquareTerminal, Trash2, Undo2, Wrench,
-  X, Zap, Waypoints, Mail, MailOpen } from "lucide-react";
+  X, Zap, Waypoints, MessageSquareDot } from "lucide-react";
 import {
   api, BASE, urlDaMiniatura, urlDoArquivo,
   type AcaoConversaRemota, type ConversaMetaBastao, type EstadoRedeUi, type EventoRedeTela, type PreChecagemAssumirUi,
@@ -982,7 +982,7 @@ function Mais({ meta, renomear, sair, mandar, ehRemota }: { meta: Meta; renomear
       {!meta.trabalhando && !esperando && (
         <button className="cv-icone" title={naoLida ? "Marcar como lida" : "Marcar como não lida (volta para a barra de status)"}
           onClick={() => (naoLida ? desmarcarNaoLida(-c.id) : marcarNaoLida(-c.id))}>
-          {naoLida ? <MailOpen size={16} /> : <Mail size={16} />}
+          {naoLida ? <MessageSquare size={16} /> : <MessageSquareDot size={16} />}
         </button>
       )}
     <div className="cv-agente-caixa" ref={ref}>

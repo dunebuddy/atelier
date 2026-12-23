@@ -12,7 +12,7 @@ const MANUAL: &str = include_str!("componentes.md");
 const INSTRUCOES: &str = "Ferramentas da conversa do atelier em que você está (o chat que o Paulo vê). `plano`: a lista de \
 tarefas ao lado do chat. `mostrar`: desenha componentes ricos no chat (gráficos, tabelas, formulários, cartões) a partir de \
 um programa OpenUI Lang; use para números, comparações, passo a passo e formulários, sem esperar o pedido; leia `como_mostrar` uma vez antes do primeiro uso. `perguntar`: pergunta com opções (várias de uma vez em `perguntas`); o chat desenha na ordem em que chega, então escreva o contexto antes de chamar (nunca depois) e, ao retornar, encerre o turno escrevendo apenas `[nada a dizer]` (a tela oculta esse texto sozinha depois do cartão da pergunta; turno com saída vazia dá erro no Antigravity/Gemini); a resposta \
-chega como a próxima mensagem. `dispensar_pergunta`: recolhe uma pergunta sua ainda aberta que a mensagem do Paulo já respondeu ou tornou irrelevante (só depois de uma nova mensagem dele). `conversas`, `ler_conversa`, `buscar_conversas`: as outras conversas da árvore desta bancada (`todas: true`: as do workspace inteiro). `modelos`, `despachar`, `tarefas`, `parar_tarefa`, `entregar_tarefa`: só no modo Orquestrar, para passar \
+chega como a próxima mensagem. `dispensar_pergunta`: recolhe uma pergunta sua ainda aberta que a mensagem do Paulo já respondeu ou tornou irrelevante (só depois de uma nova mensagem dele). `conversas`, `ler_conversa`, `buscar_conversas`: as outras conversas da árvore desta bancada (`todas: true`: as do workspace inteiro). `modelos`, `despachar`, `tarefas`, `parar_tarefa`, `entregar_tarefa`, `avaliar_tarefa`: só no modo Orquestrar, para passar \
 tarefas a outros modelos; `esperando`, também só nele, mostra ao Paulo o que você aguarda de fora. `chat`, `falar`: o Swarm — os outros agentes do atelier, cada um na conversa dele, com endereço `workspace/número` (o que `chat` mostra, nunca o nome). \
 WORKSPACE e BANCADA: workspace é o contêiner de fora (banco/projeto); bancada é a mesa de abas de dentro, onde esta conversa está. \
 Nota de vocabulário (v0.8.0): Workspace (contêiner/banco/pasta) e Bancada (mesa interna de abas/documento) foram invertidos em relação à v0.7.x; notas, documentos e históricos anteriores podem usar os nomes antigos.";
@@ -140,7 +140,9 @@ fn ferramentas() -> Value {
                 "pasta": { "type": "string", "description": "onde ele trabalha (sem: a pasta desta conversa)" },
                 "escreve": { "type": "boolean", "description": "false se ele só lê (pode rodar junto com outros na mesma pasta); padrão true" },
                 "precisa": { "type": "array", "items": { "type": "string", "enum": ["ver_imagem", "criar_imagem", "editar_imagem", "analisar_video", "criar_video", "ouvir_audio", "criar_audio", "ler_pdf", "buscar_web", "usar_navegador"] }, "description": "o que a tarefa exige além de texto e código" },
-                "tarefa_id": { "type": "integer", "description": "continua uma tarefa já passada" }
+                "tarefa_id": { "type": "integer", "description": "continua uma tarefa já passada" },
+                "tipo": { "type": "string", "enum": ["correcao", "funcionalidade", "tela", "teste", "revisao", "pesquisa", "documento", "edicao", "outro"] },
+                "escalonada_de": { "type": "integer", "description": "ID da tarefa que falhou no modelo mais barato" }
             }, "required": ["pedido"] }
         },
         {
@@ -166,6 +168,20 @@ fn ferramentas() -> Value {
             "inputSchema": { "type": "object", "properties": { "conversa": conversa, "tarefa_id": { "type": "integer" } }, "required": ["tarefa_id"] }
         },
         {
+            "name": "avaliar_tarefa",
+            "description": "Só no modo Orquestrar. Registra a conferência do relato da tarefa. Se um trabalho entregue quebrar depois, marque voltou_depois e informe o motivo do retorno.",
+            "inputSchema": { "type": "object", "properties": {
+                "conversa": conversa,
+                "tarefa_id": { "type": "integer" },
+                "nota": { "type": "integer", "minimum": 1, "maximum": 5 },
+                "aceita": { "type": "boolean", "description": "true se o trabalho foi aceito sem precisar refazer ou escalonar" },
+                "testes": { "type": "string", "enum": ["passou", "falhou", "nao_rodou"] },
+                "motivo": { "type": "string", "description": "Uma frase objetiva sobre a avaliação" },
+                "voltou_depois": { "type": "boolean" },
+                "motivo_retorno": { "type": "string" }
+            }, "required": ["tarefa_id", "nota", "aceita", "motivo"] }
+        },
+        {
             "name": "parar_tarefa",
             "description": "Só no modo Orquestrar: para uma tarefa que você passou (na fila ou em andamento).",
             "inputSchema": { "type": "object", "properties": { "conversa": conversa, "tarefa_id": { "type": "integer" } }, "required": ["tarefa_id"] }
@@ -180,6 +196,13 @@ fn de_quem(id_padrao: i64, a: &Value) -> i64 {
 }
 
 fn chamar(id_padrao: i64, nome: &str, a: &Value) -> Result<String, String> {
+    chamar_com(id_padrao, nome, a, |rota, dados| crate::post_api_esperando(rota, dados, 30))
+}
+
+fn chamar_com(
+    id_padrao: i64, nome: &str, a: &Value,
+    post: impl FnOnce(&str, &Value) -> Result<Value, String>,
+) -> Result<String, String> {
     if nome == "como_mostrar" {
         return Ok(MANUAL.to_string());
     }
@@ -187,7 +210,7 @@ fn chamar(id_padrao: i64, nome: &str, a: &Value) -> Result<String, String> {
     if id <= 0 {
         return Err("informe `conversa` (o número da conversa, que vem nas instruções do atelier)".into());
     }
-    let r = crate::post_api_esperando(&format!("/api/conversas/{id}/ferramenta"), &json!({ "nome": nome, "args": a }), 30)?;
+    let r = post(&format!("/api/conversas/{id}/ferramenta"), &json!({ "nome": nome, "args": a }))?;
     if r["ok"] == true {
         Ok(match &r["resultado"] {
             Value::String(s) => s.clone(),
@@ -271,6 +294,29 @@ mod testes {
         let falar = tool(&l, "falar")["description"].as_str().unwrap();
         assert!(falar.contains("workspace/número"), "{falar}");
         assert!(!l.to_string().contains("bancada/número"));
+    }
+
+    #[test]
+    fn avaliar_tarefa_publica_o_esquema_e_encaminha_todos_os_campos() {
+        let l = ferramentas();
+        let schema = &tool(&l, "avaliar_tarefa")["inputSchema"];
+        assert_eq!(schema["required"], json!(["tarefa_id", "nota", "aceita", "motivo"]));
+        assert_eq!(schema["properties"]["nota"]["minimum"], 1);
+        assert_eq!(schema["properties"]["nota"]["maximum"], 5);
+        assert_eq!(schema["properties"]["testes"]["enum"], json!(["passou", "falhou", "nao_rodou"]));
+        assert_eq!(tool(&l, "despachar")["inputSchema"]["properties"]["escalonada_de"]["type"], "integer");
+        assert_eq!(tool(&l, "despachar")["inputSchema"]["properties"]["tipo"]["enum"].as_array().unwrap().len(), 9);
+        let args = json!({
+            "conversa":9, "tarefa_id":7, "nota":4, "aceita":true, "testes":"passou",
+            "motivo":"Conferi o relato.", "voltou_depois":true, "motivo_retorno":"O CI falhou."
+        });
+        let resposta = chamar_com(0, "avaliar_tarefa", &args, |rota, dados| {
+            assert_eq!(rota, "/api/conversas/9/ferramenta");
+            assert_eq!(dados, &json!({"nome":"avaliar_tarefa","args":args}));
+            Ok(json!({"ok": true, "resultado": "Avaliação da tarefa 7 registrada."}))
+        }).unwrap();
+        assert!(resposta.contains("7"));
+        assert!(chamar_com(9,"avaliar_tarefa",&args,|_,_| Ok(json!({"ok":false,"erro":"sem medição"}))).is_err());
     }
 
     #[test]

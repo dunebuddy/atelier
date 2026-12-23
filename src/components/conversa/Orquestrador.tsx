@@ -1,6 +1,6 @@
 // Configurações → Orquestrador: regras e limites, modelos por provedor, cotas, texto de cada modelo e capacidades.
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, Check, ChevronRight, Download, Layers, ListChecks, Loader2, Minus, Pencil, Undo2 } from "lucide-react";
+import { ArrowLeft, BarChart3, Check, ChevronRight, Download, Layers, ListChecks, Loader2, Minus, Pencil, Undo2 } from "lucide-react";
 import { BASE, type Preferencias } from "../../api";
 import { avisar, falhou, quando } from "../../ui";
 import { Interruptor } from "../Automacao";
@@ -8,6 +8,7 @@ import { AbasConfig, BlocoConfig, LinhaConfig } from "../config/Estrutura";
 import { nomeDo, Selo } from "./agentes";
 import { apiConversa, type SituacaoAgente } from "./Conversa";
 import { CAPACIDADES, FAZ, PROVEDORES, type CapacidadeId, type ModeloOrq, type ProvedorId, type ProvedorOrq } from "./modelosOrquestrador";
+import { QualidadeOrquestrador } from "./QualidadeOrquestrador";
 import "./orquestrador.css";
 
 type PrefsOrq = { escolhe: string; liberados: string[]; vetados: string[]; diretivas: Record<string, string>; ligado: boolean; juntas?: number; juntas_global?: number; guarda_comandos?: boolean; paralelizacao?: string };
@@ -20,7 +21,22 @@ const resumo = (t: string) => t.split(/\n\s*\n/)[0];
 interface CotaOrq { janelas: { nome: string; usado: number; volta?: string | null }[]; acabou?: boolean }
 type Cotas = Partial<Record<ProvedorId, CotaOrq | null>>;
 
-export function SecaoOrquestrador({ prefs, mudar: mudarPrefs }: { prefs: Preferencias; mudar: (d: Partial<Preferencias>) => void }) {
+/** O bloco que a busca das Configurações leva à aba Qualidade e roteamento. */
+export const ALVO_QUALIDADE = "Qualidade e roteamento";
+
+/** O que quem abriu Configurações → Orquestrador pediu: a aba Qualidade e roteamento, ou direto a página de um modelo. */
+export interface PedidoOrquestrador {
+  aba?: "qualidade";
+  modelo?: { provedor: string; modelo: string };
+  vez: number;
+}
+
+export function SecaoOrquestrador({ prefs, mudar: mudarPrefs, pedido, aoAtenderPedido }: {
+  prefs: Preferencias;
+  mudar: (d: Partial<Preferencias>) => void;
+  pedido?: PedidoOrquestrador | null;
+  aoAtenderPedido?: () => void;
+}) {
   const p: PrefsOrq = { ...prefs.orquestrador, liberados: prefs.orquestrador.liberados ?? DE_FABRICA };
   const [cotas, setCotas] = useState<Cotas | null>(null);
   const [situacao, setSituacao] = useState<SituacaoAgente[] | null>(null);
@@ -51,7 +67,7 @@ export function SecaoOrquestrador({ prefs, mudar: mudarPrefs }: { prefs: Prefere
     }
   };
   const situacaoDe = (agente: string) => situacao?.find((x) => x.id === agente);
-  const [aba, setAba] = useState<"modelos" | "capacidades">("modelos");
+  const [aba, setAba] = useState<"modelos" | "capacidades" | "qualidade">(pedido?.aba ?? "modelos");
   const [aberto, setAberto] = useState<{ prov: ProvedorOrq; m: ModeloOrq } | null>(null);
   const topo = useRef<HTMLDivElement>(null);
   const rolou = useRef(0);
@@ -67,6 +83,21 @@ export function SecaoOrquestrador({ prefs, mudar: mudarPrefs }: { prefs: Prefere
   const corpo = () => topo.current?.closest<HTMLElement>(".config-corpo");
   const abrir = (x: typeof aberto) => { if (x) rolou.current = corpo()?.scrollTop ?? 0; setAberto(x); };
   useEffect(() => { corpo()?.scrollTo({ top: aberto ? 0 : rolou.current }); }, [aberto]);
+  // "Abrir cartela" numa sugestão da aba Qualidade: leva direto à página do modelo
+  const abrirModelo = (provedor: string, modelo: string) => {
+    const prov = PROVEDORES.find((x) => x.id === provedor);
+    const m = prov?.modelos.find((x) => x.id === modelo || chaveDe(prov.id, x.id) === modelo);
+    if (prov && m) abrir({ prov, m });
+    else avisar("Esse modelo não está mais na cartela.");
+  };
+  // pedido de fora (a busca das Configurações, o "Abrir cartela" do Desempenho): vale uma vez só
+  useEffect(() => {
+    if (!pedido) return;
+    if (pedido.aba) setAba(pedido.aba);
+    if (pedido.modelo) { setAba("modelos"); abrirModelo(pedido.modelo.provedor, pedido.modelo.modelo); }
+    aoAtenderPedido?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pedido]);
 
   if (aberto) {
     const k = chaveDe(aberto.prov.id, aberto.m.id);
@@ -212,10 +243,13 @@ export function SecaoOrquestrador({ prefs, mudar: mudarPrefs }: { prefs: Prefere
         abas={[
           { id: "modelos", rotulo: "Modelos por provedor", icone: <Layers size={14} /> },
           { id: "capacidades", rotulo: "O que cada um consegue fazer", icone: <ListChecks size={14} /> },
+          { id: "qualidade", rotulo: "Qualidade e roteamento", icone: <BarChart3 size={14} /> },
         ]}
       />
 
-      {aba === "modelos" ? (
+      {aba === "qualidade" ? (
+        <QualidadeOrquestrador aoAbrirModelo={abrirModelo} />
+      ) : aba === "modelos" ? (
         <div className="orq-provs">
           {PROVEDORES.map((prov) => {
             const s = situacaoDe(prov.agente);

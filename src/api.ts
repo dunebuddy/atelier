@@ -450,6 +450,127 @@ async function reqComCache<T>(rota: string, query = ""): Promise<T> {
   return dados as T;
 }
 
+// ── Qualidade do orquestrador (#103): cada tarefa medida, a matriz tipo × modelo e as sugestões para a cartela ──
+export type TipoTrabalhoOrq =
+  | "correcao" | "funcionalidade" | "tela" | "teste"
+  | "revisao" | "pesquisa" | "documento" | "edicao" | "outro";
+
+export interface ResumoQualidadeOrq {
+  total_tarefas: number;
+  avaliadas: number;
+  taxa_primeira_pct: number | null;
+  voltas_medias: number | null;
+  custo_equiv_total_usd: number | null;
+  custo_efetivo_medio_usd: number | null;
+  tarefas_com_custo: number;
+  tarefas_sem_tokens: number;
+  retornos_depois: number;
+}
+
+export interface LinhaMatrizOrq {
+  modelo: string;
+  provedor: string;
+  nome_modelo: string;
+  gasto: number;
+  tipo: TipoTrabalhoOrq | string;
+  esforco_comum: string | null;
+  tarefas: number;
+  avaliadas: number;
+  aceitas_primeira: number;
+  /** as tarefas com desfecho: o denominador de `aceitas_primeira` e de `taxa_primeira_pct` */
+  desfechos?: number;
+  taxa_primeira_pct: number | null;
+  escalonadas: number;
+  retornos_depois: number;
+  voltas_medias: number | null;
+  tempo_mediano_seg: number | null;
+  nota_media: number | null;
+  custo_equiv_medio_usd: number | null;
+  custo_efetivo_medio_usd: number | null;
+  tarefas_com_tokens: number;
+  /** consumo médio de tokens por tarefa (só das que informaram); ausente ou `null`: desconhecido */
+  tokens_entrada_medio?: number | null;
+  tokens_saida_medio?: number | null;
+  tokens_cache_medio?: number | null;
+  cota_delta_medio_pct: number | null;
+}
+
+export interface SugestaoCartelaOrq {
+  id: string;
+  acao: "subir" | "baixar" | "retestar";
+  modelo: string;
+  provedor: string;
+  nome_modelo: string;
+  tipo: string;
+  modelo_alvo: string | null;
+  nome_modelo_alvo: string | null;
+  amostra: number;
+  taxa_primeira_pct: number | null;
+  nota_media: number | null;
+  resumo: string;
+}
+
+export interface RetesteOrq {
+  tipo: string;
+  modelo_sugerido: string;
+  nome_modelo_sugerido: string;
+  tarefas_desde_ultimo: number;
+  motivo: string;
+}
+
+export interface RegistroTarefaOrq {
+  id: number;
+  tarefa_id: number;
+  workspace: string;
+  titulo: string;
+  tipo: string;
+  modelo: string;
+  provedor: string;
+  nome_modelo: string;
+  esforco: string | null;
+  estado: string;
+  voltas: number;
+  escalonada_de: number | null;
+  escalonada_para: number | null;
+  duracao_seg: number | null;
+  tokens_entrada: number | null;
+  tokens_saida: number | null;
+  tokens_cache_leitura: number | null;
+  tokens_cache_escrita: number | null;
+  custo_equiv_usd: number | null;
+  custo_cadeia_usd: number | null;
+  cota_delta_pct: number | null;
+  aceita_primeira: boolean | null;
+  testes: "passou" | "falhou" | "nao_rodou" | null;
+  nota_orquestrador: number | null;
+  motivo_orquestrador: string | null;
+  nota_paulo: number | null;
+  motivo_paulo: string | null;
+  voltou_depois: boolean;
+  motivo_retorno: string | null;
+  criada_em: string;
+  concluida_em: string | null;
+}
+
+export interface RelatorioQualidadeOrq {
+  dias: number;
+  precos_atualizados_em: string | null;
+  resumo: ResumoQualidadeOrq;
+  tipos: string[];
+  matriz: LinhaMatrizOrq[];
+  sugestoes: SugestaoCartelaOrq[];
+  retestes: RetesteOrq[];
+  recentes: RegistroTarefaOrq[];
+}
+
+/** O que o Paulo pode dizer de uma tarefa: a nota (1 a 5) com o motivo, e se ela deu defeito depois. */
+export interface AvaliacaoPauloOrq {
+  nota_paulo?: number | null;
+  motivo_paulo?: string | null;
+  voltou_depois?: boolean;
+  motivo_retorno?: string | null;
+}
+
 export const api = {
   esquema: () => reqComCache<Esquema>("/esquema"),
 
@@ -640,6 +761,15 @@ export const api = {
   configInfo: () => req<{ caminho: string; existe: boolean }>("GET", "/config"),
   preferencias: () => req<Preferencias>("GET", "/preferencias"),
   mudarPreferencias: (d: Partial<Preferencias>) => req<Preferencias>("PATCH", "/preferencias", d),
+  /** Qualidade do orquestrador na janela de `dias` (0 = todo o histórico). */
+  qualidadeOrquestrador: (dias = 30) => req<RelatorioQualidadeOrq>("GET", `/orquestrador/qualidade?dias=${dias}`),
+  avaliarMedicaoOrquestrador: (id: number, dados: AvaliacaoPauloOrq) =>
+    req<{ ok: boolean; registro: RegistroTarefaOrq }>("PATCH", `/orquestrador/medicoes/${id}`, dados),
+  avaliarTarefaOrquestrador: (tarefaId: number, dados: AvaliacaoPauloOrq) =>
+    req<{ ok: boolean; registro: RegistroTarefaOrq }>("PATCH", `/orquestrador/tarefas/${tarefaId}/avaliacao`, dados),
+  dispensarSugestaoOrquestrador: (id: string, amostra: number) =>
+    req<{ ok: boolean }>("POST", "/orquestrador/sugestoes/dispensar", { id, amostra }),
+
   /** O canal de atualização desta instalação e o catálogo de canais (só desta máquina: não sincroniza). */
   canalAtualizacao: () => req<{ canal: string; canais: CanalAtualizacao[]; padrao: string }>("GET", "/atualizacao/canal"),
   mudarCanalAtualizacao: (canal: string) => req<{ canal: string; canais: CanalAtualizacao[]; padrao: string }>("PATCH", "/atualizacao/canal", { canal }),

@@ -15,6 +15,7 @@ pub mod agentes;
 pub mod banco;
 pub mod chat;
 pub mod cota;
+pub mod medicao;
 pub mod cross_os;
 pub mod desfazer;
 mod erros;
@@ -596,9 +597,9 @@ fn obter(workspace: &str, id: i64) -> Result<Arc<Viva>, Erro> {
     let _ = banco::finalizar_eventos_pendentes_sync(&conn, id);
     let linha = banco::ler(&conn, id)?;
     let eventos = banco::eventos(&conn, id)?;
-    let nota = orquestra::recuperar(&conn, id, |c| vivas.contains_key(&(chave(workspace), c)));
+    let nota = orquestra::recuperar(workspace, &conn, id, |c| vivas.contains_key(&(chave(workspace), c)));
     // `VIVAS` está presa aqui: a saúde sai de `vivas`, sem travar de novo. Os motivos da fila (outras bancadas vivas) vêm no `rodar`.
-    let equipe = orquestra::equipe_com(&conn, id, |c| vivas.get(&(chave(workspace), c)).and_then(|v| orquestra::saude_da(v)));
+    let equipe = orquestra::equipe_com(workspace, &conn, id, |c| vivas.get(&(chave(workspace), c)).and_then(|v| orquestra::saude_da(v)));
     // ao carregar ninguém espera resposta de formulário nem de permissão: só as perguntas continuam
     let pendencias = pendencias::calcular(&eventos, |_, _| false, &equipe, &linha.estado["equipe_ignorada"]);
     let (tx, rx) = mpsc::unbounded_channel();
@@ -862,6 +863,10 @@ struct Ator {
     avisado: Option<&'static str>,
     /// quando a mensagem saiu para o agente, para a telemetria: até a primeira resposta e o turno inteiro
     enviado_em: Option<Instant>,
+    medicao_inicio: Option<Instant>,
+    medicao_uso: medicao::Uso,
+    medicao_custo_sessao: Option<f64>,
+    medicao_custo_base: Option<f64>,
     respondeu: bool,
     /// o agente precisou ser aberto para esta mensagem
     partida_fria: bool,
@@ -1057,6 +1062,7 @@ impl Ator {
             viva, conn, workspace, id, uuid, cliente: None, entrada: None, sessao_viva: None, agente_vivo: agente, yolo_vivo: false, aceita_imagem: true, turno: None, fora_do_turno: false, quebrar_bloco: false,
             precisa_historico, carregando: false, corrente: None, ferramentas: HashMap::new(), nota, planejar_aplicado: None, formularios: HashMap::new(),
             compactacoes: HashMap::new(), permissoes: HashMap::new(), sujos: BTreeSet::new(), streaming_sem_sync: BTreeSet::new(), linha_suja: false,
+            medicao_inicio: None, medicao_uso: Default::default(), medicao_custo_sessao: None, medicao_custo_base: None,
             ultimo_sinal: Instant::now(), enviado_em: None, respondeu: false, partida_fria: false, sem_tela: None, teve_tela: false, aba_fechada: false, sem_uso: None, falhou_ao_gravar: false, avisado: None, empurrada: None, segundo_plano: vec![], proximo_componente: n as u64 + 1,
             orquestrar_aplicado: false, pai, entregar: None, contou: String::new(), contou_em: Instant::now(), ultima_atividade: Instant::now(), ultima_atividade_iso: db::agora(), alerta_enviado: None, vigia: Default::default(), chat: Default::default(),
             mcp_logins: HashMap::new(), mcp_sem_login: BTreeSet::new(), mudo: None, mcp_fim: None,
@@ -1106,6 +1112,7 @@ impl Ator {
                 }
             }
         }
+        self.medir_turno(true);
         self.encerrar_agente();
         self.gravar();
         // o histórico sai aqui, e a memória dele volta ao sistema
@@ -1263,6 +1270,8 @@ impl Ator {
             self.mudar_evento(i, |e| e["resposta"] = json!("cancelado"));
         }
         self.parar().await;
+        self.ouvir_o_resto().await;
+        self.medir_turno(true);
         self.turno = None;
         self.corrente = None;
         self.q(|q| { q.trabalhando = false; q.iniciando = false; });
@@ -1486,6 +1495,8 @@ impl Ator {
         if forcar_parar {
             if self.turno.is_some() || self.q(|q| q.trabalhando || q.iniciando) {
                 self.parar().await;
+                self.ouvir_o_resto().await;
+                self.medir_turno(true);
                 self.turno = None;
                 self.corrente = None;
                 self.q(|q| {
@@ -2203,6 +2214,8 @@ impl Ator {
         }
         self.entrada = None;
         self.sessao_viva = None;
+        self.medicao_custo_base = None;
+        self.medicao_custo_sessao = None;
         self.segundo_plano.clear();
         // sem o agente, ninguém recebe a resposta: deixa de ser pendência
         self.permissoes.clear();
@@ -2819,6 +2832,7 @@ impl Ator {
         self.quebrar_bloco = oculto || retorno.is_some();
         self.q(|q| q.sugestao = None);
         if self.filha() {
+            self.medicao_inicio.get_or_insert_with(Instant::now);
             self.tarefa_comecou();
         }
         // o índice da mensagem do Paulo no fio: só dela sai a nota das perguntas abertas
@@ -3107,6 +3121,9 @@ impl Ator {
         self.zerar_saude();
         let motivo = match r {
             Ok(v) => {
+                if self.filha() {
+                    self.medicao_uso.atualizar(medicao::Uso::ler(&v));
+                }
                 let m = v["stopReason"].as_str().unwrap_or("end_turn").to_string();
                 match m.as_str() {
                     "cancelled" => { self.aviso("Parado.", "info"); }
@@ -3125,6 +3142,7 @@ impl Ator {
                 "erro".into()
             }
         };
+        self.medir_turno(false);
         self.mcp_fim = Some((motivo.clone(), Instant::now()));
         // um comando interrompido no meio também mudou o que mudou
         let abertos: Vec<usize> = self.q(|q| q.eventos.iter().enumerate().filter(|(_, e)| e["id"].as_str().is_some_and(|t| self.vigia.aberto(t))).map(|(i, _)| i).collect());
@@ -3401,6 +3419,22 @@ impl Ator {
                 self.plano(vec![], &agente);
             }
             "usage_update" => {
+                if self.filha() {
+                    let mut medida = medicao::Uso::ler(u);
+                    // O objeto cost do ACP é o acumulado da sessão.
+                    if u["cost"].is_object() && let Some(custo) = medida.custo_usd {
+                        self.medicao_custo_sessao = Some(custo);
+                        if self.turno.is_some() && !self.carregando {
+                            let base = self.medicao_custo_base.unwrap_or_default();
+                            medida.custo_usd = Some(if custo >= base { custo - base } else { custo });
+                        } else {
+                            self.medicao_custo_base = Some(custo);
+                        }
+                    }
+                    if self.turno.is_some() && !self.carregando {
+                        self.medicao_uso.atualizar(medida);
+                    }
+                }
                 let uso = json!({ "usado": u["used"], "total": u["size"], "custo": u["cost"] });
                 self.mudar_estado("uso", uso);
             }

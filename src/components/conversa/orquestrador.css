@@ -190,3 +190,78 @@
 .orq-trab-mais .orq-trab-ocio { color: var(--t-orange); }
 .orq-trab-mais .orq-trab-ocio.grave { font-weight: 600; }
 .cv-tarefas .cv-execucoes { flex-shrink: 0; font-size: 11px; color: var(--texto-3); font-variant-numeric: tabular-nums; }
+
+/* Qualidade e roteamento (#103) */
+.orq-q-janela { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.orq-q-seg { display: inline-flex; border: 1px solid var(--borda); border-radius: 8px; overflow: hidden; }
+.orq-q-seg button { padding: 4px 10px; font-size: 12px; color: var(--texto-2); }
+.orq-q-seg button + button { border-left: 1px solid var(--borda); }
+.orq-q-seg button:hover { background: var(--hover); color: var(--texto); }
+.orq-q-seg button.ativa { background: color-mix(in srgb, var(--acento-suave) 55%, var(--bg)); color: var(--texto); font-weight: 600; }
+.orq-q-resumo { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+.orq-q-cartao { display: flex; flex-direction: column; gap: 2px; padding: 11px 13px; border: 1px solid var(--borda); border-radius: 9px; background: var(--bg); min-width: 0; }
+.orq-q-cartao small { font-size: 11.5px; color: var(--texto-3); }
+.orq-q-cartao b { font-size: 21px; font-weight: 600; line-height: 1.25; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.orq-q-cartao b.alerta, .orq-q-matriz .alerta, .orq-q-rec-motivo.alerta { color: var(--t-orange); }
+.orq-q-cartao span { font-size: 12px; color: var(--texto-2); line-height: 1.35; }
+.orq-q-cartao em { font-style: normal; font-size: 11.5px; line-height: 1.35; color: var(--t-orange); }
+.orq-q-nota { margin: 10px 0 0; font-size: 11.5px; color: var(--texto-3); }
+.orq-q-vazio { margin: 0; padding: 14px 4px; font-size: 13px; line-height: 1.5; color: var(--texto-2); }
+.orq-q-tipo { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px; line-height: 17px; white-space: nowrap; background: var(--c-blue); color: var(--t-blue); }
+
+.orq-q-sugestoes, .orq-q-recentes, .orq-q-retestes ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.orq-q-sug { padding: 10px 12px; border: 1px solid var(--borda); border-radius: 9px; background: var(--bg); }
+.orq-q-sug-topo { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
+.orq-q-sug p { margin: 6px 0; font-size: 12.5px; line-height: 1.5; color: var(--texto-2); }
+.orq-q-sug-pe { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.orq-q-sug-pe > span { flex: 1; min-width: 160px; font-size: 11.5px; color: var(--texto-3); }
+.orq-q-sug-pe .btn { font-size: 12px; padding: 3px 9px; }
+.orq-q-selo { display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; line-height: 18px; }
+.orq-q-selo.subir { background: var(--c-green); color: var(--t-green); }
+.orq-q-selo.baixar { background: var(--c-purple); color: var(--t-purple); }
+.orq-q-selo.retestar { background: var(--c-yellow); color: var(--t-yellow); }
+.orq-q-retestes { margin-top: 12px; padding: 9px 12px; border-radius: 9px; background: var(--bg-fundo); font-size: 12.5px; }
+.orq-q-retestes > b { display: block; margin-bottom: 5px; font-size: 12px; font-weight: 600; color: var(--texto-2); }
+.orq-q-retestes ul { gap: 3px; }
+.orq-q-retestes li { color: var(--texto-2); line-height: 1.5; }
+.orq-q-retestes small { color: var(--texto-3); font-size: 11.5px; }
+
+.orq-q-filtro { display: flex; margin-bottom: 10px; }
+.orq-q-filtro label { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--texto-2); }
+.orq-q-rolagem { overflow-x: auto; border: 1px solid var(--borda); border-radius: 9px; }
+.orq-q-tabela { width: 100%; min-width: 880px; border-collapse: collapse; font-size: 12.5px; }
+.orq-q-tabela th, .orq-q-tabela td { padding: 7px 10px; text-align: left; vertical-align: top; border-top: 1px solid var(--borda); }
+.orq-q-tabela thead th { border-top: 0; background: var(--bg-fundo); font-weight: 600; font-size: 11.5px; color: var(--texto-2); white-space: nowrap; padding: 0; }
+.orq-q-tabela thead th button { display: inline-flex; align-items: center; gap: 4px; width: 100%; padding: 7px 10px; font: inherit; color: inherit; text-align: left; }
+.orq-q-tabela thead th.num button { justify-content: flex-end; }
+.orq-q-tabela thead th button:hover { color: var(--texto); }
+.orq-q-tabela td.num, .orq-q-tabela th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.orq-q-tabela td small { display: block; font-size: 11px; color: var(--texto-3); line-height: 1.35; }
+.orq-q-tabela td small.alerta { color: var(--t-orange); }
+.orq-q-tabela td b { font-weight: 550; margin-right: 6px; }
+
+.orq-q-rec { padding: 9px 12px; border: 1px solid var(--borda); border-radius: 9px; background: var(--bg); display: flex; flex-direction: column; gap: 4px; }
+.orq-q-rec.voltou { border-color: var(--b-orange); }
+.orq-q-rec-topo { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 13px; }
+.orq-q-rec-topo b { font-weight: 550; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.orq-q-rec-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 11.5px; color: var(--texto-3); }
+.orq-q-rec-meta .bom { color: var(--t-green); display: inline-flex; align-items: center; gap: 2px; }
+.orq-q-rec-motivo { margin: 0; font-size: 12px; line-height: 1.45; color: var(--texto-2); overflow-wrap: anywhere; }
+
+/* as estrelas e o "Voltou depois" (também no card da equipe, nas tarefas concluídas) */
+.orq-aval { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 2px; }
+.orq-estrelas { display: inline-flex; }
+.orq-estrelas button { display: grid; place-items: center; width: 20px; height: 20px; color: var(--texto-3); }
+.orq-estrelas button:hover { color: var(--t-yellow); }
+.orq-estrelas button.cheia { color: var(--t-yellow); }
+.orq-estrelas button:disabled { opacity: .6; cursor: default; }
+.orq-aval-motivo, .orq-voltou { display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--borda); font-size: 11.5px; line-height: 18px; color: var(--texto-3); }
+.orq-aval-motivo:hover, .orq-voltou:hover { color: var(--texto); background: var(--hover); }
+.orq-voltou.ligado { background: var(--c-orange); border-color: var(--b-orange); color: var(--t-orange); }
+.orq-aval-frase { flex: 1; min-width: 160px; max-width: 320px; padding: 2px 8px; font-size: 12px; }
+.orq-trab-mais .orq-aval { margin: 6px 0 2px; }
+.orq-trab-mais .orq-aval .orq-voltou, .orq-trab-mais .orq-aval .orq-aval-motivo { margin: 0; font-size: 11px; }
+
+/* tokens e custo ao vivo na linha da tarefa e o resumo do ciclo */
+.orq-trab-texto > .orq-trab-uso { font-size: 11px; color: var(--texto-3); font-variant-numeric: tabular-nums; opacity: .85; }
+.orq-ciclo { margin: 0 0 4px; padding: 3px 8px; font-size: 11.5px; color: var(--texto-3); font-variant-numeric: tabular-nums; }

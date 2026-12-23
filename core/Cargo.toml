@@ -18,6 +18,17 @@ rede = [
     "dep:data-encoding",
     "dep:notify",
     "dep:ring",
+    # Portal Remoto de Tela (#150): captura e entrada user-space. Linux: Wayland (wlroots/Niri) em Rust puro, sem
+    # libwayland, e X11 via x11rb (RustConnection, já no Cargo.lock pelo global-hotkey); Windows: GDI + SendInput.
+    "dep:wayland-client",
+    "dep:wayland-protocols-wlr",
+    "dep:wayland-protocols-misc",
+    "dep:x11rb",
+    "windows/Win32_Graphics_Gdi",
+    "windows/Win32_UI_Input_KeyboardAndMouse",
+    "windows/Win32_UI_WindowsAndMessaging",
+    # #150: `OpenInputDesktop` detecta a estação trancada (as sessões de tela caem)
+    "windows/Win32_System_StationsAndDesktops",
 ]
 
 [dependencies]
@@ -75,6 +86,14 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = ["c
 [target.'cfg(windows)'.dependencies]
 # terminal que mata a árvore inteira (Job Object) e iniciar com o sistema (chave Run); a mesma versão do Tauri
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Registry", "Win32_Security", "Win32_System_Console"] }
+
+# Portal Remoto de Tela (#150, feature `rede`): `zwlr_screencopy_v1` + `zwlr_virtual_pointer_v1` + `zwp_virtual_keyboard_v1`
+# falados em Rust puro (backend `wayland-backend` sem `client_system`: zero libwayland/pkg-config), e X11 (`get_image` + XTEST)
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols-wlr = { version = "0.3", features = ["client"], optional = true }
+wayland-protocols-misc = { version = "0.3", features = ["client"], optional = true }
+x11rb = { version = "0.13", default-features = false, features = ["randr", "xtest"], optional = true }
 
 # registro de queda: a saída de erro do processo vai para o erros.log (queda.rs)
 [target.'cfg(unix)'.dependencies]

@@ -36,6 +36,13 @@ pub const CHAVEIRO_COFRE_PREFIXO_CONTA: &str = "bancada:";
 /// Serviço do chaveiro do sistema que guarda as chaves da Rede Pessoal.
 pub const CHAVEIRO_REDE_SERVICO: &str = "atelier-rede";
 
+/// Prefixo das contas de segredo **local** (nunca sincronizado) no serviço `atelier-rede` do chaveiro.
+/// Novo na v0.8.x (#150): não existia na v0.7.5.
+pub const CHAVEIRO_REDE_PREFIXO_SEGREDO_LOCAL: &str = "local:";
+
+/// Conta do chaveiro com a chave HMAC-SHA256 do selo de integridade da `ConfigTelaRemota` (#150).
+pub const CHAVEIRO_REDE_CONTA_SELO_TELA: &str = "local:tela_selo_v1";
+
 /// Tipo curto da chave de workspace na conta do chaveiro da rede (`<perfil>:k:b:<escopo>:<versão>`).
 pub const CHAVEIRO_REDE_TIPO_WORKSPACE: &str = "b";
 

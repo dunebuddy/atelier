@@ -311,7 +311,7 @@ export function fecharGrupo(e: EstadoPainel, mi: number): EstadoPainel {
 export const rotaDe = (j: Janela): Rota => j.hist[j.pos];
 
 /** Terminal e arquivos não navegam para outra coisa: o que se abre "nele" vai para uma janela nova. */
-export const fixa = (r: Rota) => r.v === "terminal" || r.v === "arquivos" || r.v === "pastas" || r.v === "site" || r.v === "conversa" || r.v === "chat" || r.v === "dados";
+export const fixa = (r: Rota) => r.v === "terminal" || r.v === "arquivos" || r.v === "pastas" || r.v === "site" || r.v === "conversa" || r.v === "chat" || r.v === "dados" || r.v === "tela";
 
 export function novaJanela(r: Rota, largura = 2): Janela {
   return { id: novoId(), hist: [r], pos: 0, largura };
@@ -423,7 +423,11 @@ export function fecharJanelas(e: EstadoPainel, qual: string, mi = e.foco): Estad
 export function janelaCom(e: EstadoPainel, r: Rota): { mi: number; j: Janela } | null {
   const norm = (c: string) => c.replaceAll("\\", "/").toLowerCase();
   const igual = (x: Rota) =>
-    r.v === "arquivos" && r.arquivo ? x.v === "arquivos" && !!x.arquivo && norm(x.arquivo) === norm(r.arquivo) : chaveRota(x) === chaveRota(r);
+    r.v === "arquivos" && r.arquivo
+      ? x.v === "arquivos" && !!x.arquivo && norm(x.arquivo) === norm(r.arquivo)
+      : r.v === "tela"
+        ? x.v === "tela" && x.peer === r.peer
+        : chaveRota(x) === chaveRota(r);
   for (let mi = 0; mi < e.metades.length; mi++) {
     const j = e.metades[mi].janelas.find((x) => igual(rotaDe(x)));
     if (j) return { mi, j };

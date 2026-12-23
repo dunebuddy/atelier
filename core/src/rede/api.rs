@@ -8,7 +8,8 @@
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{Path, Request, State};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -22,8 +23,11 @@ use crate::api::Estado;
 use super::PORTA_PADRAO;
 use super::gerente::{
     AtualizarConfigRede, WorkspaceRedeUi, EstadoRedeUi, HandoffResolvidoUi, PreChecagemAssumirUi,
-    ReqEntrarRede, ResultadoAssumir, ResultadoCriarRede, listar_interfaces_elegiveis,
+    ReqAbrirTela, ReqEntrarRede, ResultadoAssumir, ResultadoCriarRede, listar_interfaces_elegiveis,
 };
+use super::tela::QuadroTela;
+use super::tela_seguranca::{AreaProtegida, ConfigTelaRemota, RetanguloProtegido};
+use super::tela_servidor::{ComandoWsTela, SaidaClienteTela};
 use super::rpc::{AcaoConversaRemota, ConversaCmdResp, HandoffTelaInfo};
 use super::tipos::{ErroRede, PapelDispositivo};
 use super::transporte::{decodificar_hex, igual_tempo_constante};
@@ -195,9 +199,21 @@ pub fn rotas(estado: Arc<Estado>) -> Router<Arc<Estado>> {
             Arc::clone(&estado),
             invalidar_cache_estado_apos_mutacao,
         ))
-        .route_layer(middleware::from_fn_with_state(estado, exigir_token_janela));
+        .route_layer(middleware::from_fn_with_state(Arc::clone(&estado), exigir_token_janela));
 
-    leitura.merge(mutantes)
+    // Portal Remoto de Tela (#150): TODAS as rotas (inclusive as de leitura) exigem `x-atelier-rede-token`, que só a
+    // janela do app conhece (nunca o MCP nem agentes). O WebSocket de quadros não leva cabeçalho (o navegador não
+    // deixa): autentica pelo `ws_token` efêmero de uso único devolvido por `POST /api/rede/tela/abrir`.
+    let tela = Router::new()
+        .route("/api/rede/tela/config", get(tela_obter_config).post(tela_salvar_config))
+        .route("/api/rede/tela/sessoes", get(tela_sessoes))
+        .route("/api/rede/tela/desconectar", post(tela_desconectar))
+        .route("/api/rede/tela/pilula_bounds", post(tela_pilula_bounds))
+        .route("/api/rede/tela/abrir", post(tela_abrir))
+        .route_layer(middleware::from_fn_with_state(estado, exigir_token_janela));
+    let tela_ws = Router::new().route("/api/rede/tela/ws/{ponte_id}", get(tela_ws));
+
+    leitura.merge(mutantes).merge(tela).merge(tela_ws)
 }
 
 #[derive(Deserialize)]
@@ -696,6 +712,165 @@ async fn resolver_handoff(
     .await
     .map_err(|e| ErroRede::Io(format!("falha ao resolver handoff: {e}")))??;
     Ok(Json(res))
+}
+
+// ---------- Portal Remoto de Tela (#150) ----------
+
+async fn tela_obter_config(State(estado): State<Arc<Estado>>) -> ResApi<Value> {
+    let rede = Arc::clone(&estado.rede);
+    let v = tokio::task::spawn_blocking(move || rede.tela_config())
+        .await
+        .map_err(|e| ErroRede::Io(format!("falha ao ler a configuração de tela: {e}")))?;
+    Ok(Json(serde_json::to_value(v).unwrap_or_default()))
+}
+
+async fn tela_salvar_config(State(estado): State<Arc<Estado>>, Json(req): Json<ConfigTelaRemota>) -> ResApi<Value> {
+    let rede = Arc::clone(&estado.rede);
+    let v = tokio::task::spawn_blocking(move || rede.tela_salvar_config(req))
+        .await
+        .map_err(|e| ErroRede::Io(format!("falha ao salvar a configuração de tela: {e}")))??;
+    Ok(Json(serde_json::to_value(v).unwrap_or_default()))
+}
+
+async fn tela_sessoes(State(estado): State<Arc<Estado>>) -> ResApi<Value> {
+    let portal = estado.rede.portal_tela();
+    Ok(Json(json!({
+        "sessoes": portal.sessoes(),
+        "clientes": portal.sessoes_cliente(),
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct ReqDesconectarTela {
+    /// Sessão de hospedeiro (pílula).
+    #[serde(default)]
+    sessao_id: Option<String>,
+    /// Ponte de cliente local (visor), o `ponte_id` de `POST /api/rede/tela/abrir`.
+    #[serde(default)]
+    ponte_id: Option<String>,
+}
+
+async fn tela_desconectar(State(estado): State<Arc<Estado>>, body: Bytes) -> ResApi<Value> {
+    let req: ReqDesconectarTela = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        ReqDesconectarTela::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| ErroRede::FormatoInvalido(format!("corpo JSON inválido: {e}")))?
+    };
+    let portal = estado.rede.portal_tela();
+    let limpo = |v: &Option<String>| v.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let derrubadas = match (limpo(&req.sessao_id), limpo(&req.ponte_id)) {
+        (None, Some(p)) => usize::from(portal.cliente_fechar(&p)),
+        (Some(id), p) => {
+            let mut n = usize::from(portal.derrubar(&id, "desconectada_no_hospedeiro"));
+            n += usize::from(portal.cliente_fechar(p.as_deref().unwrap_or(&id)));
+            n
+        }
+        (None, None) => portal.derrubar_todas("desconectada_no_hospedeiro"),
+    };
+    Ok(Json(json!({ "ok": true, "derrubadas": derrubadas })))
+}
+
+#[derive(Deserialize)]
+struct ReqPilulaTela {
+    #[serde(default)]
+    limpar: bool,
+    #[serde(default)]
+    x0: Option<f32>,
+    #[serde(default)]
+    y0: Option<f32>,
+    #[serde(default)]
+    x1: Option<f32>,
+    #[serde(default)]
+    y1: Option<f32>,
+    #[serde(default)]
+    monitor_id: Option<String>,
+}
+
+async fn tela_pilula_bounds(State(estado): State<Arc<Estado>>, Json(req): Json<ReqPilulaTela>) -> ResApi<Value> {
+    let area = if req.limpar {
+        None
+    } else {
+        let (Some(x0), Some(y0), Some(x1), Some(y1)) = (req.x0, req.y0, req.x1, req.y1) else {
+            return Err(ErroRede::Invalido("informe x0, y0, x1 e y1 (ou limpar: true)".into()).into());
+        };
+        Some(AreaProtegida { retangulo: RetanguloProtegido { x0, y0, x1, y1 }, monitor_id: req.monitor_id })
+    };
+    estado.rede.portal_tela().definir_area_protegida(area)?;
+    Ok(Json(json!({ "ok": true, "area": estado.rede.portal_tela().area_protegida() })))
+}
+
+async fn tela_abrir(State(estado): State<Arc<Estado>>, Json(req): Json<ReqAbrirTela>) -> ResApi<Value> {
+    let r = estado.rede.tela_abrir_cliente(req).await?;
+    Ok(Json(serde_json::to_value(r).unwrap_or_default()))
+}
+
+#[derive(Deserialize)]
+struct QueryWsTela {
+    token: String,
+}
+
+async fn tela_ws(
+    State(estado): State<Arc<Estado>>,
+    Path(ponte_id): Path<String>,
+    Query(q): Query<QueryWsTela>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let portal = Arc::clone(estado.rede.portal_tela());
+    // o `ponte_id` é o id LOCAL da ponte (nunca o `sessao_id` que o hospedeiro escolheu)
+    let canais = match portal.cliente_tomar_canal(&ponte_id, &q.token) {
+        Ok(c) => c,
+        Err(e) => return ErroApiRede(e).into_response(),
+    };
+    ws.max_message_size(super::tela::MAX_COLAR_TEXTO_BYTES * 2)
+        .on_upgrade(move |socket| ponte_ws_tela(socket, canais, portal, ponte_id))
+}
+
+/// Ponte WebSocket local ↔ canal de tela: quadros binários (já validados) para o Canvas e comandos JSON
+/// ([`ComandoWsTela`]) de volta. O `Ack` de cada quadro vem do **visor**, depois de desenhar (`{"tipo":"ack"}`): é o
+/// backpressure de ponta a ponta (o hospedeiro nunca tem mais que 2 quadros em voo, nem o navegador na fila).
+async fn ponte_ws_tela(
+    mut socket: WebSocket,
+    (tx, mut rx): (tokio::sync::mpsc::Sender<QuadroTela>, tokio::sync::mpsc::Receiver<SaidaClienteTela>),
+    portal: Arc<super::tela_servidor::ServidorTela>,
+    ponte_id: String,
+) {
+    loop {
+        tokio::select! {
+            saida = rx.recv() => match saida {
+                Some(SaidaClienteTela::Binario(b)) => {
+                    if socket.send(Message::Binary(b.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Some(SaidaClienteTela::Texto(v)) => {
+                    let fim = v["tipo"] == "encerrada";
+                    if socket.send(Message::Text(v.to_string().into())).await.is_err() || fim {
+                        break;
+                    }
+                }
+                None => break,
+            },
+            msg = socket.recv() => match msg {
+                Some(Ok(Message::Text(t))) => match serde_json::from_str::<ComandoWsTela>(t.as_str()) {
+                    Ok(c) => {
+                        let fechar = c == ComandoWsTela::Fechar;
+                        if tx.send(c.para_quadro()).await.is_err() || fechar {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let v = json!({ "tipo": "erro", "codigo": "comando_invalido", "mensagem": e.to_string() });
+                        if socket.send(Message::Text(v.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                },
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            },
+        }
+    }
+    portal.cliente_fechar(&ponte_id);
 }
 
 #[cfg(test)]

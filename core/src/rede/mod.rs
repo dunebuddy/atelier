@@ -1,6 +1,7 @@
 //! Rede Pessoal do Atelier (v0.5.0): identidade em 2 níveis, criptografia AEAD/HPKE,
 //! log assinado de dispositivos, atestado de vigência autorrenovável, transporte mTLS
-//! em 2 canais, pareamento PAKE/QR e descoberta cega em LAN.
+//! em 3 canais (urgente, carga e, desde a #150, o Portal Remoto de Tela), pareamento PAKE/QR
+//! e descoberta cega em LAN.
 //!
 //! Compilado somente quando a feature `rede` está ativa (habilitada no app desktop
 //! `src-tauri`, desabilitada no binário leve `atelier-mcp`).
@@ -21,6 +22,14 @@ pub mod sync_catalogo;
 pub mod sync_chat;
 pub mod sync_cofre;
 pub mod sync_p1;
+pub mod tela_captura;
+pub mod tela_entrada;
+#[cfg(target_os = "linux")]
+mod tela_linux;
+pub mod tela_seguranca;
+pub mod tela_servidor;
+#[cfg(target_os = "windows")]
+mod tela_windows;
 pub mod watcher;
 
 pub use atelier_rede_protocolo::rede::*;

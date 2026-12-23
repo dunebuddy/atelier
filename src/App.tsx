@@ -45,6 +45,7 @@ import { bate, definirAtalhos, doPainel } from "./atalhos";
 import { ouvirTeclasDaJanela } from "./teclasDaJanela";
 import { definirAgentePadrao } from "./components/conversa/agentes";
 import { BarraStatus, diasAutoArquivar, SeletorBancada, VisaoGeralBancadas } from "./components/Bancadas";
+import { PilulaTelaRemota } from "./components/PilulaTelaRemota";
 
 /** Devolve `prev` quando `novo` tem o mesmo conteúdo: o setState não refaz o App (nem os efeitos que dependem dele). */
 function mesmoConteudo<T>(prev: T, novo: T): T {
@@ -84,6 +85,7 @@ function rotuloSimples(r: Rota): string {
     case "conversa": return "Conversa";
     case "chat": return "Swarm";
     case "dados": return r.titulo;
+    case "tela": return `Tela · ${r.nome}`;
     default: return r.v;
   }
 }
@@ -728,6 +730,7 @@ export default function App() {
   useEffect(() => {
     const f = (e: Event) => {
       const d = (e as CustomEvent<{ rota: Rota; nova?: boolean; outro?: boolean; achar?: boolean }>).detail;
+      if (d.rota.v === "tela") setConfig(null);
       if (d.achar) {
         setVerWs(false);
         setWs((w) => w && W.mostrar(w, d.rota));
@@ -736,7 +739,7 @@ export default function App() {
       // Ctrl+Alt+clique (barra lateral, busca...) ou pedido explícito (referência do checklist): no outro painel
       if (d.outro || cliqueNoOutro()) setPainel((s) => {
         // a mesma chamada já aberta volta para a frente, em vez de outra aba
-        const ja = d.rota.v === "dados" ? P.janelaCom(s, d.rota) : null;
+        const ja = d.rota.v === "dados" || d.rota.v === "tela" ? P.janelaCom(s, d.rota) : null;
         return ja ? P.ativar(s, ja.mi, ja.j.id) : P.abrirNoOutro(s, d.rota);
       });
       else (d.nova ? abrirAoLado : ir)(d.rota);
@@ -1337,6 +1340,7 @@ export default function App() {
       <ComandoAgente descricao={descricaoTela} />
       <PedidosDosAgentes />
       <BarraStatus ws={ws} irAoAgente={irAoAgente} />
+      <PilulaTelaRemota />
       <CapturaGlobal prefs={prefs} />
       <VisualizadorDeImagem />
       <EscolherAgente />

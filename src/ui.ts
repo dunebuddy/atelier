@@ -29,7 +29,9 @@ export type Rota =
   /** conversa com os agentes (ACP), da bancada de um documento */
   | { v: "conversa"; id: number }
   /** o chat dos agentes: os canais em que o Paulo e eles conversam */
-  | { v: "chat" };
+  | { v: "chat" }
+  /** Portal Remoto de Tela/Janela (#150): visor Canvas 2D de outro PC da rede */
+  | { v: "tela"; peer: string; nome: string };
 
 /** Abre uma rota de qualquer lugar (um chip de relação, a barra lateral, o MCP). `nova`: ao lado, sem trocar a atual.
  *  `outro`: na outra metade do painel (a referência fica à vista ao lado do que você está fazendo). */

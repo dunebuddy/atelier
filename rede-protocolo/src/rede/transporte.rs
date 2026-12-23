@@ -1104,7 +1104,7 @@ async fn autenticar_servidor_rede_ate(
     }
 
     // 6. Configurar TCP_NODELAY conforme o canal escolhido pelo cliente.
-    let nodelay = matches!(payload_cli.canal, CanalTransporte::Urgente);
+    let nodelay = matches!(payload_cli.canal, CanalTransporte::Urgente | CanalTransporte::Tela);
     stream
         .get_ref()
         .0
@@ -1150,7 +1150,7 @@ pub async fn conectar_canal_rede(
         .map_err(|_| ErroRede::Timeout(format!("tempo esgotado ao conectar TCP em {endereco}")))?
         .map_err(|e| ErroRede::Transporte(format!("falha ao conectar TCP em {endereco}: {e}")))?;
 
-    let nodelay = matches!(canal, CanalTransporte::Urgente);
+    let nodelay = matches!(canal, CanalTransporte::Urgente | CanalTransporte::Tela);
     tcp.set_nodelay(nodelay)
         .map_err(|e| ErroRede::Io(format!("falha ao configurar TCP_NODELAY={nodelay}: {e}")))?;
 

@@ -17,6 +17,11 @@ pub const ESCOPO_PREFIXO_CANAL_WIRE: &str = "canal:";
 /// Nome serializado de [`crate::rede::TipoChave::Bancada`] (JSON e AAD de envelope de chave).
 pub const TIPO_CHAVE_WORKSPACE_WIRE: &str = "bancada";
 
+/// Domínio da mensagem canônica assinada (ECDSA P-256, Android Keystore biométrico) pelo Companion para
+/// elevar uma sessão do Portal Remoto de Tela para `Controlar` (#150, v0.8.x). Novo na v0.8.x: não existia
+/// na v0.7.5, mas, como todo literal de fio, só muda com migração explícita.
+pub const DOMINIO_ASSINATURA_TELA_CONTROLAR: &[u8] = b"atelier-tela-controlar-v1\0";
+
 /// Monta o escopo de fio de um workspace: `"bancada:<id>"`.
 pub fn escopo_workspace(bancada_id: &str) -> String {
     format!("{ESCOPO_PREFIXO_WORKSPACE_WIRE}{bancada_id}")
@@ -45,5 +50,6 @@ mod testes {
         assert_eq!(escopo_workspace("x"), "bancada:x");
         assert_eq!(escopo_cofre("x"), "cofre:x");
         assert_eq!(escopo_canal("x"), "canal:x");
+        assert_eq!(DOMINIO_ASSINATURA_TELA_CONTROLAR, b"atelier-tela-controlar-v1\0");
     }
 }
